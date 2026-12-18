@@ -209,81 +209,6 @@ static int run_sync_status(const char* bin, char* const argv[]) {
   return -1;
 }
 
-static bool run_prepare_shell(
-    const char* updater_bin,
-    const char* user_data_dir,
-    const char* bundled_shell,
-    const char* version_file,
-    char* out_shell_dir,
-    size_t out_shell_sz,
-    char* out_verify_ver,
-    size_t out_verify_sz) {
-  int pipefd[2];
-  if (pipe(pipefd) != 0) return false;
-
-  posix_spawn_file_actions_t actions;
-  if (posix_spawn_file_actions_init(&actions) != 0) {
-    close(pipefd[0]);
-    close(pipefd[1]);
-    return false;
-  }
-  posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null", O_RDONLY, 0);
-  posix_spawn_file_actions_adddup2(&actions, pipefd[1], STDOUT_FILENO);
-  posix_spawn_file_actions_addopen(&actions, STDERR_FILENO, "/dev/null", O_WRONLY, 0);
-  posix_spawn_file_actions_addclose(&actions, pipefd[0]);
-  posix_spawn_file_actions_addclose(&actions, pipefd[1]);
-
-  char* argv[] = {
-      (char*)updater_bin,
-      (char*)"prepare-shell",
-      (char*)"--user-data-dir",
-      (char*)user_data_dir,
-      (char*)"--bundled-shell-dir",
-      (char*)bundled_shell,
-      (char*)"--version-file",
-      (char*)version_file,
-      NULL,
-  };
-
-  pid_t child = 0;
-  int rc = posix_spawn(&child, updater_bin, &actions, NULL, argv, environ);
-  posix_spawn_file_actions_destroy(&actions);
-  close(pipefd[1]);
-  if (rc != 0) {
-    close(pipefd[0]);
-    return false;
-  }
-
-  char buf[PATH_MAX * 2];
-  size_t total = 0;
-  ssize_t n = 0;
-  while (total + 1 < sizeof(buf) &&
-         (n = read(pipefd[0], buf + total, sizeof(buf) - 1 - total)) > 0) {
-    total += (size_t)n;
-  }
-  buf[total] = '\0';
-  close(pipefd[0]);
-
-  int status = 0;
-  while (waitpid(child, &status, 0) < 0 && errno == EINTR) {}
-  if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
-    return false;
-  }
-
-  out_shell_dir[0] = '\0';
-  out_verify_ver[0] = '\0';
-  char* saveptr = NULL;
-  for (char* line = strtok_r(buf, "\r\n", &saveptr); line != NULL;
-       line = strtok_r(NULL, "\r\n", &saveptr)) {
-    if (strncmp(line, "SHELL_DIR=", 10) == 0) {
-      snprintf(out_shell_dir, out_shell_sz, "%s", line + 10);
-    } else if (strncmp(line, "VERIFY_VER=", 11) == 0) {
-      snprintf(out_verify_ver, out_verify_sz, "%s", line + 11);
-    }
-  }
-  return out_shell_dir[0] != '\0';
-}
-
 // P1-5: Wait for any in-flight exit-time swap holding apply.lock to finish before exec'ing Chromium.
 // Returns true if the bundle at app_dir changed inode while waiting (caller should re-exec new launcher).
 static bool wait_for_inflight_swap(const char* user_data_dir, const char* app_dir) {
@@ -344,9 +269,6 @@ int main(int argc, char** argv) {
 
   char updater_bin[PATH_MAX];
   snprintf(updater_bin, sizeof(updater_bin), "%s/zan-updater", macos_dir);
-
-  char bundled_shell[PATH_MAX];
-  snprintf(bundled_shell, sizeof(bundled_shell), "%s/Resources/zan-shell", contents_dir);
 
   char version_file[PATH_MAX];
   snprintf(version_file, sizeof(version_file), "%s/Resources/zan-version.json", contents_dir);
@@ -421,42 +343,8 @@ int main(int argc, char** argv) {
     }
   }
 
-  // 2. Resolve active shell (Layer A vs bundled) and materialize <UserData>/shell-runtime/.
-  char resolved_shell_dir[PATH_MAX];
-  snprintf(resolved_shell_dir, sizeof(resolved_shell_dir), "%s", bundled_shell);
-  char verify_ver[128];
-  verify_ver[0] = '\0';
-
-  bool inject_shell =
-      !has_flag(argc, argv, "--zan-shell-dir") && file_exists(bundled_shell);
-  if (inject_shell && has_updater) {
-    char prepared[PATH_MAX];
-    if (run_prepare_shell(updater_bin, user_data_dir, bundled_shell, version_file,
-                          prepared, sizeof(prepared), verify_ver, sizeof(verify_ver))) {
-      snprintf(resolved_shell_dir, sizeof(resolved_shell_dir), "%s", prepared);
-    }
-  }
-
-  char shell_flag[PATH_MAX + 32];
-  snprintf(shell_flag, sizeof(shell_flag), "--zan-shell-dir=%s", resolved_shell_dir);
-
-  // 3. Spawn detached boot verifier (P0-4 + P1-B) and background update checker (P1-8).
+  // 2. Spawn the background update checker (P1-8).
   if (has_updater) {
-    if (verify_ver[0] != '\0') {
-      char* verify_argv[] = {
-          updater_bin,
-          (char*)"verify-boot",
-          (char*)"--user-data-dir",
-          user_data_dir,
-          (char*)"--shell-version",
-          verify_ver,
-          (char*)"--pid",
-          self_pid_str,
-          NULL,
-      };
-      spawn_detached(updater_bin, verify_argv);
-    }
-
     char* check_argv[] = {
         updater_bin,
         (char*)"check",
@@ -485,8 +373,7 @@ int main(int argc, char** argv) {
       !has_flag(argc, argv, "--no-first-run") &&
       !has_flag(argc, argv, "--force-first-run");
 
-  int new_argc = argc + (inject_shell ? 1 : 0) + (inject_user_data ? 1 : 0) +
-                 (inject_no_first_run ? 1 : 0);
+  int new_argc = argc + (inject_user_data ? 1 : 0) + (inject_no_first_run ? 1 : 0);
   char** new_argv = (char**)calloc((size_t)new_argc + 1, sizeof(char*));
   if (!new_argv) {
     fprintf(stderr, "ZanLauncher: out of memory\n");
@@ -495,9 +382,6 @@ int main(int argc, char** argv) {
 
   int idx = 0;
   new_argv[idx++] = chromium_bin;
-  if (inject_shell) {
-    new_argv[idx++] = shell_flag;
-  }
   if (inject_user_data) {
     new_argv[idx++] = user_data_flag;
   }

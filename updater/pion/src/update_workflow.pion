@@ -18,7 +18,6 @@ struct UpdateContext {
 
 enum ReleasePlan {
   NoUpdate(String)
-  Shell(PlatformArtifact, ShellArtifact)
   Binary(PlatformArtifact, Option[DeltaArtifact])
 }
 
@@ -32,10 +31,6 @@ fn select_release_plan(manifest : Manifest, bundle : BundleVersion, effective : 
   let artifact = match manifest.platforms.get(bundle.platform) {
     Some(artifact) => artifact
     None => return Err("manifest missing platform " + bundle.platform)
-  }
-  if manifest.shell is Some(shell) && !manifest.shell_updates_paused && !manifest.shell_denylist.contains(manifest.version) &&
-  shell.engine_version == bundle.engine_version && compare_semver(bundle.version, manifest.min_binary_version)? >= 0 {
-    return Ok(ReleasePlan::Shell(artifact, shell))
   }
   Ok(ReleasePlan::Binary(artifact, eligible_delta(artifact, bundle.version, artifact.archive.size)))
 }
@@ -110,17 +105,11 @@ fn write_workflow_status(
     available_version: version, layer, downloaded_bytes: downloaded,
     full_archive_bytes, total_bytes: total, checked_at: format_updater_time(ctx.now)?, message,
   })
-  write_update_status(w, ctx.user_data, status)
+  write_update_status(ctx.user_data, status)
 }
 
-// The shell reads its copy same-origin from shell-runtime when that exists.
-fn write_update_status(w : World, user_data : String, status : String) -> Result[Unit, String] {
-  mac_write_json(update_status_file(user_data), status)?
-  let shell = path_join(user_data, "shell-runtime")
-  if fs::stat(w, shell) is Ok(info) && info.kind is fs::FileKind::Dir {
-    mac_write_json(path_join(shell, "update-status.json"), status)?
-  }
-  Ok(())
+fn write_update_status(user_data : String, status : String) -> Result[Unit, String] {
+  mac_write_json(update_status_file(user_data), status)
 }
 
 fn fetch_update_envelope(w : World, ctx : UpdateContext) -> Result[FetchedEnvelope, String] {
@@ -148,29 +137,6 @@ fn verified_release_for_update(
   }
   mac_write_json(update_state_file(ctx.user_data), marshal_client_state(state))?
   Ok((envelope, verified))
-}
-
-fn effective_release_version(w : World, ctx : UpdateContext, manifest : Manifest) -> String {
-  let path = active_shell_path(ctx.user_data)
-  let raw = match read_optional_updater_file(w, path) {
-    Ok(Some(raw)) => raw
-    _ => return ctx.bundle.version
-  }
-  let fields = match parse_json_obj(raw) { Ok(fields) => fields, Err(_) => return ctx.bundle.version }
-  let version = obj_str(fields, "version").unwrap_or("")
-  if manifest.shell_updates_paused || manifest.shell_denylist.contains(version) {
-    let _ = fs::remove_file(w, path)
-    if valid_shell_version_path(version).is_ok() {
-      let _ = fs::remove_all(w, path_join(shell_version_dir(ctx.user_data), version))
-    }
-    return ctx.bundle.version
-  }
-  let engine = obj_str(fields, "engineVersion").unwrap_or("")
-  let failures = match shell_boot_failures(fields) {
-    Ok(count) => count
-    Err(_) => return ctx.bundle.version
-  }
-  if shell_is_eligible(version, engine, failures, ctx.bundle) { version } else { ctx.bundle.version }
 }
 
 fn normalized_running_bundle(w : World, ctx : UpdateContext) -> String {
@@ -348,12 +314,7 @@ fn check_and_stage_release(
     }
   }
   let release = verified.manifest
-  let effective = match with_shell_state_lock(w, ctx.user_data, fn() -> Result[String, String] {
-    Ok(effective_release_version(w, ctx, release))
-  }) {
-    Ok(version) => version
-    Err(error) => return workflow_failure(w, ctx, ctx.bundle.version, error)
-  }
+  let effective = ctx.bundle.version
   if machine {
     return match machine_check(w, ctx, envelope, release, effective, previous.device_bucket) {
       Ok(value) => Ok(value)
@@ -365,12 +326,6 @@ fn check_and_stage_release(
     Ok(ReleasePlan::NoUpdate(message)) => {
       write_workflow_status(w, ctx, effective, UpdateState::UpToDate, message=message)?
       Ok(None)
-    }
-    Ok(ReleasePlan::Shell(artifact, shell)) => {
-      match stage_release_shell(w, ctx, release, artifact, shell, envelope.base_url, effective) {
-        Ok(_) => Ok(None)
-        Err(error) => workflow_failure(w, ctx, effective, error, version=release.version)
-      }
     }
     Ok(ReleasePlan::Binary(artifact, delta)) => stage_binary_release(w, ctx, release, envelope.base_url, effective, artifact, delta)
   }

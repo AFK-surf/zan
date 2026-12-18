@@ -1,4 +1,4 @@
-///| ZanLauncher.exe: finds the active app directory and shell, starts Chrome
+///| ZanLauncher.exe: finds the active app directory, starts Chrome
 ///| with the launcher's own command line (everything from an unquoted
 ///| `--single-argument` on is passed through byte for byte), then starts the
 ///| updater in the background. Exit codes: 127 when Chrome cannot start, 126
@@ -139,13 +139,10 @@ fn extract_user_data_dir(args : Array[String], fallback : String) -> String {
   fallback
 }
 
-fn build_windows_chrome_cmdline(chrome : String, shell : String, user_data : String, raw : String) -> String {
+fn build_windows_chrome_cmdline(chrome : String, user_data : String, raw : String) -> String {
   let (before, tail) = split_windows_command_line(raw)
   let out = StringBuilder::new()
   out.write_string(quote_windows_arg(chrome))
-  if !has_arg_prefix(before, "--zan-shell-dir") && shell != "" {
-    out.write_string(" " + quote_windows_arg("--zan-shell-dir=" + shell))
-  }
   if !has_arg_prefix(before, "--user-data-dir") && user_data != "" {
     out.write_string(" " + quote_windows_arg("--user-data-dir=" + user_data))
   }
@@ -155,20 +152,6 @@ fn build_windows_chrome_cmdline(chrome : String, shell : String, user_data : Str
   for arg in before { out.write_string(" " + quote_windows_arg(arg)) }
   if tail != "" { out.write_string(" " + tail) }
   out.to_string()
-}
-
-// The shell the launcher hands Chrome; any failure falls back to the bundled one.
-fn launcher_shell(w : World, user_data : String, bundle : BundleVersion, bundled : String) -> (String, String) {
-  with_shell_state_lock(w, user_data, fn() -> Result[(String, String), String] {
-    let (source, verify) = select_launcher_shell(w, user_data, bundle, bundled)?
-    Ok((materialize_shell_runtime(w, user_data, source)?, verify))
-  }).unwrap_or((bundled, ""))
-}
-
-fn launcher_bundle(w : World, version_file : String) -> BundleVersion {
-  let fallback = BundleVersion::{ version: "0.0.0", engine_version: "", platform: "" }
-  let parsed = if version_file == "" { fallback } else { read_bundle_version_file(w, version_file).unwrap_or(fallback) }
-  if parsed.version == "" { BundleVersion::{ ..parsed, version: "0.0.0" } } else { parsed }
 }
 
 // Legacy per-user layouts: drop old app-* directories once no browser runs
@@ -199,7 +182,6 @@ fn run_launcher(w : World) -> Int {
   }
   let root = if resolved.is_machine { path_dir(resolved.dir) } else { exe_dir }
   let chrome = path_join(resolved.dir, "chrome.exe")
-  let bundled = path_join(resolved.dir, "zan-shell")
   let version_file = path_join(resolved.dir, "zan-version.json")
   let updater = resolve_updater_exe(w, exe_dir, resolved.dir, resolved.is_machine)
   let raw = win_ops::raw_command_line().unwrap_or("")
@@ -207,22 +189,14 @@ fn run_launcher(w : World) -> Int {
   let fallback = updater_default_user_data(w).unwrap_or("")
   let user_data = extract_user_data_dir(before, fallback)
   if !resolved.is_machine && resolved.active != "" { cleanup_old_windows_versions(w, user_data, root, resolved.active) }
-  let (shell, verify) = if fs::stat(w, bundled).is_ok() {
-    launcher_shell(w, user_data, launcher_bundle(w, version_file), bundled)
-  } else {
-    ("", "")
-  }
-  let cmdline = build_windows_chrome_cmdline(chrome, shell, user_data, raw)
-  let pid = match win_ops::spawn_raw_cmdline(chrome, cmdline, LAUNCH_PROBE_MS) {
+  let cmdline = build_windows_chrome_cmdline(chrome, user_data, raw)
+  match win_ops::spawn_raw_cmdline(chrome, cmdline, LAUNCH_PROBE_MS) {
     Err(_) => return LAUNCH_SPAWN_FAILED
     Ok((_, Some(code))) if code != 0 => return LAUNCH_EARLY_CRASH
-    Ok((pid, _)) => pid
+    Ok(_) => ()
   }
   if resolved.is_machine { cleanup_legacy_per_user_install(w, root, user_data) }
   if fs::stat(w, updater).is_ok() {
-    if verify != "" {
-      spawn_background(w, [updater, "verify-boot", "--user-data-dir", user_data, "--shell-version", verify, "--pid", pid.to_string()])
-    }
     spawn_background(w, [updater, "check", "--user-data-dir", user_data, "--bundle-dir", resolved.dir,
       "--install-root", root, "--version-file", version_file, "--startup-delay", "15s", "--min-interval", "4h"])
   }

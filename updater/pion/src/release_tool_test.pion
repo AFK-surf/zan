@@ -2,7 +2,6 @@
 import "argp"
 import "base64"
 import "fs"
-import "fs_ops"
 import "strs"
 
 fn run_release(w : World, argv : Array[String]) -> Result[String, String] {
@@ -29,7 +28,6 @@ test "release tool declaration and required flags match the Go tool" (w : World)
   debug_assert(argp::check(release_tool_spec()).is_ok(), "argument table is consistent")
   let cases = [
     (["keygen"], "--out-priv is required"),
-    (["shell-pack", "--out", "x"], "--shell-dir and --out are required"),
     (["tree-hash", "--platform", "win32-x64"], "--dir is required"),
     (["delta", "--old-dir", "a", "--new-dir", "b"], "all flags (--old-dir, --new-dir, --platform, --from-version, --to-version, --out) are required"),
     (["apply-delta", "--old-dir", "a"], "--old-dir, --delta, and --out-dir are required"),
@@ -103,26 +101,8 @@ test "keygen writes a usable key and never replaces one" (w : World) {
   let _ = fs::remove_all(w, root)
 }
 
-test "shell-pack enforces the Go shell bounds and apply-delta may be unpinned" (w : World) {
-  let root = mk_tmp(w, "release-shell-delta")
-  let shell = path_join(root, "shell")
-  write_fake(w, path_join(shell, "app.js"), "js")
-  let out = path_join(root, "shell.tar.gz")
-  debug_assert(run_release(w, ["shell-pack", "--shell-dir", shell, "--out", out]) is Err(e) && e.contains("missing index.html"), "index required")
-  write_fake(w, path_join(shell, "index.html"), "index")
-  must_ok(fs_result(fs_ops::symlink("index.html", path_join(shell, "alias"))))
-  debug_assert(run_release(w, ["shell-pack", "--shell-dir", shell, "--out", out]) is Err(e) && e.contains("symlinks not allowed"), "links refused")
-  must_ok(io_result(fs::remove_file(w, path_join(shell, "alias"))))
-  for i in 0..<512 { write_fake(w, path_join(shell, "f/" + i.to_string()), "") }
-  debug_assert(run_release(w, ["shell-pack", "--shell-dir", shell, "--out", out]) is Err(e) && e.contains("safety bounds"), "file count bounded")
-  must_ok(io_result(fs::remove_all(w, path_join(shell, "f"))))
-  let printed = must_ok(run_release(w, ["shell-pack", "--shell-dir", shell, "--out", out]))
-  let digest = must_ok(hash_bundle_file(w, out))
-  debug_assert(printed.contains("\"sha256\": \"" + digest.sha256 + "\"") && printed.contains("\"size\": " + digest.size.to_string()), printed)
-  let unpacked = path_join(root, "unpacked")
-  must_ok(io_result(fs::create_dir_all(w, unpacked)))
-  must_ok(unpack_shell_archive(out, unpacked))
-
+test "apply-delta may be unpinned" (w : World) {
+  let root = mk_tmp(w, "release-delta")
   let before = path_join(root, "old")
   let after = path_join(root, "new")
   write_fake(w, path_join(before, "a"), "one")

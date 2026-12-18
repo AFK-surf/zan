@@ -144,7 +144,9 @@ test("Stage 3C-1 release packaging scripts and release.yml have zero shell/publi
   assert.equal(releaseYml.split("--remote-lib ui/out/libzan_remote.dylib").length, 3);
   assert.ok(releaseYml.includes("zan_invar_shell.dll"), "release.yml must package zan_invar_shell.dll");
   assert.ok(!releaseYml.includes("zan-shell-public"), "release.yml must not upload/download legacy zan-shell-public");
-  assert.ok(pubR2.includes("Native GPU release: omitting legacy Layer A shell archive"), "publish-r2-release.mjs must support shell-less native GPU releases");
+  for (const retired of ["shell-pack", "--shell-dir", "zan-shell-"]) {
+    assert.ok(!pubR2.includes(retired), `publish-r2-release.mjs must not publish a retired Layer A ${retired}`);
+  }
 });
 
 test("Stage 3C-2 completely removed tracked legacy React shell/ and WebUI C++ registration", () => {
@@ -883,12 +885,11 @@ test("CdpClient works with zero-dependency RFC 6455 WS and respects enablePageDo
   }
 });
 
-test("zan-launcher-mac.c skips legacy --zan-shell-dir when bundled zan-shell is absent, injects --no-first-run (A02), and executes cleanly on macOS", () => {
+test("zan-launcher-mac.c never injects the retired --zan-shell-dir, injects --no-first-run (A02), and executes cleanly on macOS", () => {
   const launcherC = fs.readFileSync(path.join(scriptDir, "zan-launcher-mac.c"), "utf8");
-  assert.ok(
-    launcherC.includes('!has_flag(argc, argv, "--zan-shell-dir") && file_exists(bundled_shell)'),
-    "zan-launcher-mac.c must only inject --zan-shell-dir when bundled zan-shell exists",
-  );
+  for (const retired of ["--zan-shell-dir", "prepare-shell", "verify-boot", "zan-shell"]) {
+    assert.ok(!launcherC.includes(retired), `zan-launcher-mac.c must not reference retired Layer A ${retired}`);
+  }
   if (process.platform === "darwin") {
     const tmpApp = fs.mkdtempSync(path.join(os.tmpdir(), "zan-launcher-mac-test-"));
     try {

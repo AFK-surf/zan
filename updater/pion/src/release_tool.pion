@@ -15,9 +15,6 @@ fn release_tool_spec() -> argp::Spec {
   .sub("keygen", "Generate an Ed25519 release signing key")
   .opt("key-id", "", "ID", "Key identifier").default("zan-rel-2026-01")
   .opt("out-priv", "", "PATH", "Output path for base64 Ed25519 private key (0600)")
-  .sub("shell-pack", "Pack the shell into a deterministic tar.gz")
-  .opt("shell-dir", "", "DIR", "Path to shell/public")
-  .opt("out", "", "PATH", "Output zan-shell-<ver>.tar.gz path")
   .sub("tree-hash", "Print a bundle tree hash")
   .opt("dir", "", "DIR", "Bundle root directory")
   .opt("platform", "", "PLATFORM", "Target platform (e.g. darwin-arm64 or win32-x64)")
@@ -313,13 +310,6 @@ fn release_setup_pack(w : World, args : argp::Matches) -> Result[String, String]
 fn run_release_command(w : World, args : argp::Matches) -> Result[String, String] {
   match args.sub() {
     "keygen" => release_keygen(w, args)
-    "shell-pack" => {
-      let dir = release_arg(args, "shell-dir")
-      let out = release_arg(args, "out")
-      if dir == "" || out == "" { return Err("--shell-dir and --out are required") }
-      let (sha256, size) = pack_shell_archive(w, dir, out)?
-      release_json([release_str("path", out), release_str("sha256", sha256), release_int("size", size)])
-    }
     "tree-hash" => {
       let dir = release_arg(args, "dir")
       if dir == "" { return Err("--dir is required") }

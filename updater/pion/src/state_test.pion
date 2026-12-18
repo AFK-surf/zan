@@ -8,7 +8,6 @@ test "update state enum round-trip and C++ wire normalization" {
     UpdateState::Downloading,
     UpdateState::Installing,
     UpdateState::StagedApp,
-    UpdateState::StagedShell,
     UpdateState::UpToDate,
     UpdateState::Error,
     UpdateState::ManifestExpired,

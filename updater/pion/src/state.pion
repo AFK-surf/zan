@@ -6,14 +6,14 @@
 import "json"
 
 pub enum UpdateState {
-  Idle; Checking; Downloading; Installing; StagedApp; StagedShell
+  Idle; Checking; Downloading; Installing; StagedApp
   UpToDate; Error; ManifestExpired; PermissionRequired; ReadonlyInstall; Unsupported
 }
 
 pub fn UpdateState::wire_name(self : UpdateState) -> String {
   match self {
     Idle => "idle"; Checking => "checking"; Downloading => "downloading"; Installing => "installing"
-    StagedApp => "staged_app"; StagedShell => "staged_shell"; UpToDate => "up_to_date"; Error => "error"
+    StagedApp => "staged_app"; UpToDate => "up_to_date"; Error => "error"
     ManifestExpired => "manifest_expired"; PermissionRequired => "permission_required"
     ReadonlyInstall => "readonly_install"; Unsupported => "unsupported"
   }
@@ -23,7 +23,7 @@ pub fn parse_update_state(raw : String) -> Option[UpdateState] {
   match raw {
     "idle" => Some(UpdateState::Idle); "checking" => Some(UpdateState::Checking)
     "downloading" => Some(UpdateState::Downloading); "installing" => Some(UpdateState::Installing)
-    "staged_app" | "ready" => Some(UpdateState::StagedApp); "staged_shell" => Some(UpdateState::StagedShell)
+    "staged_app" | "ready" => Some(UpdateState::StagedApp)
     "up_to_date" | "up-to-date" => Some(UpdateState::UpToDate); "error" => Some(UpdateState::Error)
     "manifest_expired" => Some(UpdateState::ManifestExpired); "permission_required" => Some(UpdateState::PermissionRequired)
     "readonly_install" => Some(UpdateState::ReadonlyInstall); "unsupported" => Some(UpdateState::Unsupported)
@@ -33,6 +33,7 @@ pub fn parse_update_state(raw : String) -> Option[UpdateState] {
 
 pub fn normalize_update_state(raw : String) -> String {
   match raw {
+    // A status written by a retired WebUI Layer A build may still say staged_shell.
     "ready" | "staged_app" | "staged_shell" => "ready"
     "up-to-date" | "up_to_date" => "up-to-date"
     "error" | "manifest_expired" | "permission_required" | "readonly_install" => "error"

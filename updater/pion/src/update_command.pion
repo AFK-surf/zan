@@ -33,13 +33,6 @@ fn updater_command_spec() -> argp::Spec {
   .opt("wait-pid", "", "PID", "Browser PID").int()
   .opt("running-bundle-dir", "", "DIR", "Path of the currently running bundle")
   .opt("timeout", "", "DURATION", "Maximum wait").default("30s")
-  .sub("prepare-shell", "Prepare the shell for the launcher")
-  .opt("bundled-shell-dir", "", "DIR", "Bundled shell directory").required()
-  .opt("version-file", "", "PATH", "Path to zan-version.json")
-  .sub("verify-boot", "Verify that a new shell started successfully")
-  .opt("shell-version", "", "VERSION", "Shell version being verified").required()
-  .opt("pid", "", "PID", "Browser PID").int().required()
-  .opt("hold", "", "DURATION", "Minimum survival duration").default("8s")
   .sub("status", "Read the current update status")
   .done()
 }
@@ -230,28 +223,6 @@ fn updater_relaunch_command(w : World, args : argp::Matches, user_data : String)
   Ok(0)
 }
 
-fn updater_prepare_shell(w : World, args : argp::Matches, user_data : String) -> Result[Int, String] {
-  let bundled = args.str("bundled-shell-dir").unwrap_or("")
-  if bundled == "" { return Err("prepare-shell requires --bundled-shell-dir") }
-  let default_bundle = BundleVersion::{ version: "0.0.0", engine_version: "", platform: "" }
-  let version_file = args.str("version-file").unwrap_or("")
-  let parsed = if version_file == "" { default_bundle } else { read_bundle_version_file(w, version_file).unwrap_or(default_bundle) }
-  let bundle = if parsed.version == "" { BundleVersion::{ ..parsed, version: "0.0.0" } } else { parsed }
-  // The launcher always gets a shell: any failure falls back to the bundled one.
-  let (shell, verify) = with_shell_state_lock(w, user_data, fn() -> Result[(String, String), String] {
-    let (source, verify) = select_launcher_shell(w, user_data, bundle, bundled)?
-    Ok((materialize_shell_runtime(w, user_data, source)?, verify))
-  }).unwrap_or((bundled, ""))
-  io_result(os::stdout_write_str(w, "SHELL_DIR=" + shell + "\nVERIFY_VER=" + verify + "\n"))?
-  Ok(0)
-}
-
-fn updater_verify_shell(w : World, args : argp::Matches, user_data : String) -> Result[Int, String] {
-  let hold = updater_wait_ms(args.str("hold").unwrap_or("8s"))?
-  verify_launcher_shell_boot(w, user_data, args.str("shell-version").unwrap_or(""), args.int("pid").unwrap_or(0), hold)?
-  Ok(0)
-}
-
 fn execute_updater_command(w : World, args : argp::Matches, trust : UpdaterTrust) -> Result[Int, String] {
   if args.sub() == "machine-apply" { return machine_apply_command(w, args, trust) }
   let user_data = match args.str("user-data-dir") {
@@ -264,14 +235,12 @@ fn execute_updater_command(w : World, args : argp::Matches, trust : UpdaterTrust
     "apply" => updater_apply_command(w, args, user_data)
     "watch" => updater_watch_command(w, args, user_data)
     "relaunch" => updater_relaunch_command(w, args, user_data)
-    "prepare-shell" => updater_prepare_shell(w, args, user_data)
-    "verify-boot" => updater_verify_shell(w, args, user_data)
     _ => Err("unknown updater subcommand")
   }
 }
 
 fn maybe_updater_command(w : World, argv : Array[String], trust : UpdaterTrust) -> Option[Int] {
-  if argv.length() < 2 || !["machine-apply", "check", "status", "apply", "watch", "relaunch", "prepare-shell", "verify-boot"].contains(argv[1]) { return None }
+  if argv.length() < 2 || !["machine-apply", "check", "status", "apply", "watch", "relaunch"].contains(argv[1]) { return None }
   let parsed = argp::parse(updater_command_spec(), argv, fn(name : String) -> Option[String] { env_get(w, name) })
   match parsed {
     Err(exit) => {

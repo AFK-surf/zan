@@ -212,7 +212,7 @@ fn machine_settle(w : World, data : String, applied : PendingAppUpdate) -> Resul
     if mac_read_pending(w, data)? is Some(p) && marshal_pending_app_update(p) == marshal_pending_app_update(applied) {
       machine_drop_pending(w, data, p)?
       let version = p.version
-      write_update_status(w, data, marshal_update_status(UpdateStatus::{
+      write_update_status(data, marshal_update_status(UpdateStatus::{
         state: "up_to_date", current_version: version, bundle_version: version, available_version: "",
         layer: "", downloaded_bytes: 0L, full_archive_bytes: 0L, total_bytes: 0L,
         checked_at: format_updater_time(clock_now_ms(w) / 1000L)?, message: "Zan " + version + " is up to date.",

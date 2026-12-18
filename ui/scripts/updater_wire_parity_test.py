@@ -308,29 +308,12 @@ def main() -> None:
         if pionc or prebuilt is not None:
             ud = tmp / "ud_verify"
             (ud / "updates").mkdir(parents=True)
-            (ud / "shell-updates").mkdir(parents=True)
-            (ud / "updates/pending.json").write_text(json.dumps({
-                "version": "0.3.2",
-                "fromVersion": "0.3.0",
-                "method": "delta",
-                "downloadedBytes": 12_000_000,
-                "fullArchiveBytes": 180_000_000,
+            # A status a retired WebUI Layer A build left behind, read back through the real updater CLI.
+            (ud / "updates/status.json").write_text(json.dumps({
+                "state": "staged_app", "currentVersion": "0.3.1", "bundleVersion": "0.3.0",
+                "availableVersion": "0.3.2", "layer": "shell",
             }), encoding="utf-8")
-            (ud / "shell-updates/active.json").write_text(json.dumps({
-                "version": "0.3.1",
-                "engineVersion": "159.0.8154.59",
-                "sha256": "abc",
-                "pendingVerify": True,
-                "bootFailures": 0,
-            }), encoding="utf-8")
-            subprocess.check_call([
-                str(updater_bin), "verify-boot",
-                "--user-data-dir", str(ud),
-                "--pid", str(os.getpid()),
-                "--shell-version", "0.3.1",
-                "--hold", "10ms",
-            ])
-            st = json.loads((ud / "updates/status.json").read_text(encoding="utf-8"))
+            st = json.loads(subprocess.check_output([str(updater_bin), "status", "--user-data-dir", str(ud)]))
             # Native GPU build keeps authoritative bundle_version 0.3.0 while preserving staged Layer B 0.3.2:
             assert run_cpp(cpp_bin, bundle_ver="0.3.0", is_mac=True, status_obj=st, staged=mac_pend)[:5] == (
                 "ready", "0.3.0", "0.3.2", "delta", 93

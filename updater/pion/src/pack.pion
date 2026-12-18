@@ -3,7 +3,6 @@
 ///| each file is read in bounded chunks while it is compressed.
 import "crypto"
 import "flate"
-import "fs"
 import "fs_ops"
 import "tar"
 import "zip"
@@ -33,25 +32,22 @@ fn pack_file_chunks(root : String, e : BundleEntry, write : (Bytes) -> Result[Un
   closed
 }
 
-// Shell archives have no wrapper directory and fixed 0644/0755 modes, as the
-// Go release tool writes them, at the strongest compression.
 fn pack_tar_gz(
-  root : String, wrapper : String, tree : BundleTree, sink : (Bytes) -> Result[Unit, String], shell : Bool = false,
+  root : String, wrapper : String, tree : BundleTree, sink : (Bytes) -> Result[Unit, String],
 ) -> Result[Unit, String] {
-  let level = if shell { 9 } else { PACK_GZIP_LEVEL }
-  let gzip = archive_result(flate::GzipStreamEncoder::new(level), flate::flate_error_message)?
+  let gzip = archive_result(flate::GzipStreamEncoder::new(PACK_GZIP_LEVEL), flate::flate_error_message)?
   let writer = tar::StreamWriter::new(fn(chunk : Bytes) -> Result[Unit, String] {
     sink(archive_result(gzip.write(chunk), flate::flate_error_message)?)
   })
   let tar_result = fn(r : Result[Unit, tar::TarError]) -> Result[Unit, String] { archive_result(r, tar::error_message) }
-  if !shell { tar_result(writer.write_header(tar::Header::dir(wrapper + "/")))? }
+  tar_result(writer.write_header(tar::Header::dir(wrapper + "/")))?
   for e in tree.entries {
-    let name = if shell { e.path } else { wrapper + "/" + e.path }
+    let name = wrapper + "/" + e.path
     match e.kind {
       fs_ops::FileKind::Dir => tar_result(writer.write_header(tar::Header::dir(name + "/")))?
       fs_ops::FileKind::Link => tar_result(writer.write_header(tar::Header::symlink(name, e.link_target)))?
       fs_ops::FileKind::File => {
-        let mode = if e.executable && !shell { 493L } else { 420L }
+        let mode = if e.executable { 493L } else { 420L }
         tar_result(writer.write_header(tar::Header::{ ..tar::Header::new(name, e.size), mode }))?
         pack_file_chunks(root, e, fn(chunk : Bytes) -> Result[Unit, String] { tar_result(writer.write_data(chunk)) })?
       }
@@ -116,56 +112,4 @@ pub fn pack_bundle_archive(w : World, root : String, destination : String, forma
   }
   if result is Err(_) { let _ = fs_ops::unlink_under_nofollow(dest_dir, dest_name) }
   result
-}
-
-///| Packs a shell directory as the Go release tool does: a root `index.html`,
-///| no links, at most 512 files and 32 MiB. The archive replaces `out` once
-///| complete; the result is its SHA-256 and size.
-pub fn pack_shell_archive(w : World, shell_dir : String, out : String) -> Result[(String, Int64), String] {
-  if out == "" || out.ends_with("/") || out.ends_with("\\") { return Err("archive destination must name a file") }
-  let tree = scan_bundle_tree(w, clean_path(shell_dir), "")?
-  let mut files = 0
-  let mut bytes = 0L
-  let mut index = false
-  for e in tree.entries {
-    match e.kind {
-      fs_ops::FileKind::Dir => ()
-      fs_ops::FileKind::File => {
-        files = files + 1
-        bytes = bytes + e.size
-        if e.path == "index.html" { index = true }
-      }
-      _ => return Err("symlinks not allowed in shell bundle: " + e.path)
-    }
-  }
-  if !index { return Err("shell directory " + shell_dir + " missing index.html") }
-  if files > 512 || bytes > MAX_SHELL_ARCHIVE_BYTES {
-    return Err("shell bundle exceeds safety bounds (" + files.to_string() + " files, " + bytes.to_string() + " bytes)")
-  }
-  let out = clean_path(out)
-  fs_result(fs_ops::mkdir_p(path_dir(out), mode=493))?
-  let file = io_result(fs::create_temp(w, path_dir(out), ".zan-shell-pack-*"))?
-  let hash = crypto::Sha256::new()
-  let mut size = 0L
-  let written = pack_tar_gz(clean_path(shell_dir), "", tree, fn(chunk : Bytes) -> Result[Unit, String] {
-    hash.update(chunk)
-    size = size + chunk.length().to_int64()
-    io_result(fs::write_all(w, file, chunk))
-  }, shell=true)
-  let synced = match written {
-    Ok(_) => io_result(fs::sync(w, file))
-    Err(e) => Err(e)
-  }
-  let closed = io_result(fs::close(w, file))
-  let result = match (synced, closed) {
-    (Ok(_), Ok(_)) => match fs_result(fs_ops::chmod(file.path, 420)) {
-      Ok(_) => io_result(fs::rename(w, file.path, out))
-      Err(e) => Err(e)
-    }
-    (Err(e), _) => Err(e)
-    (_, Err(e)) => Err(e)
-  }
-  if result is Err(_) { let _ = fs::remove_file(w, file.path) }
-  result?
-  Ok((hash.finalize_hex(), size))
 }
