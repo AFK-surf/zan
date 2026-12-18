@@ -43,6 +43,7 @@ bool IsHostShowingMember(BrowserWindowInterface* host);
 
 struct PopupSurface;
 class HeartbeatWindow;
+class ZanContentWindowDragController;
 class ZanEmptyNtpController;
 class ZanInvarSidebar;
 class ZanOverlayWidget;
@@ -204,6 +205,10 @@ class ZanShellView : public views::View,
   raw_ptr<views::View> extension_popup_anchor_ = nullptr;
   std::unique_ptr<ZanInvarSidebar> invar_sidebar_;
   std::unique_ptr<HeartbeatWindow> heartbeat_;
+  std::unique_ptr<ZanContentWindowDragController> content_window_drag_;
+  raw_ptr<views::View> multi_contents_view_ = nullptr;
+  base::ScopedObservation<views::View, views::ViewObserver>
+      multi_contents_view_observation_{this};
 #if BUILDFLAG(IS_WIN)
   std::unique_ptr<ZanWinTextureProbeHost> win_texture_probe_;
 #endif
