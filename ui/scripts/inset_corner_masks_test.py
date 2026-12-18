@@ -12,9 +12,13 @@ Compiles and executes three production layers under `-std=c++20 -Wall -Wextra -W
        rounded like the web layer, neighbours meeting on a whole pixel, clipped card == the web's pixels.
   2. Real production `zan_inset_corner_masks.cc`:
      - 8 LAYER_TEXTURED click-through a11y-invisible pieces, LTR & RTL `OnPaint` (AA difference clip of
-       the pixel-snapped card, frame fill in corners, `0 3px 8px` shadow), light/dark shadow density,
+       the pixel-snapped card, frame fill in corners, `0 1px 6px` shadow), light/dark shadow density,
        idempotent repaint skip, Space switch `SetColor`, real page -> empty window -> real page painting
        8 / 0 / 8 with no layout, and `Detach()`.
+     - Non-Aura (macOS) pieces: the same 8, shadow alone, no frame fill over the card's corners.
+     - The card's side shadow in the sidebar's resize strip while the docked sidebar claims the frame
+       gap: placed beside the card, faded out across the strip, hidden when the strip leaves the card or
+       the page is hidden, both teardown orders.
   3. Real extracted `multi_contents_view.cc` V3 anonymous-namespace helpers from `engine/patches/0004-sidebar-and-frame.patch`:
      - Compiles cleanly against M159 `MultiContentsView` class layout (no undeclared `kSplitViewContentRoundedCorners`).
      - Custom image theme (`LAYER_TEXTURED`) + opaque Space color returns `std::nullopt` (`mask=0`).
@@ -146,6 +150,66 @@ int Run() {
         "Custom image theme (no solid color) disables corner mask");
   check(!zan::ShouldUseInsetCornerMask(false, true, false, false, true, true),
         "Disabled zan shell disables corner mask");
+  // The card shadow is the same matrix on every platform.
+  check(zan::ShouldUseInsetCardShadow(true, true, false, false, true),
+        "Single-pane normal non-fullscreen with solid frame color draws the card shadow (macOS too)");
+  check(!zan::ShouldUseInsetCardShadow(true, true, false, true, true) &&
+            !zan::ShouldUseInsetCardShadow(true, true, true, false, true) &&
+            !zan::ShouldUseInsetCardShadow(true, false, false, false, true) &&
+            !zan::ShouldUseInsetCardShadow(true, true, false, false, false) &&
+            !zan::ShouldUseInsetCardShadow(false, true, false, false, true),
+        "Split View, fullscreen, popup, image theme and no shell draw no card shadow");
+  {
+    // Arc 1.170, light Space: the frame is darkened 11.6% beside the card,
+    // 7.8% above it and 14.3% below it, and is clear 7 DIP out.
+    const double alpha = zan::kZanCardShadowAlphaOnLight / 255.0;
+    const auto at = [&](double out) {
+      return alpha * 0.5 * std::erfc(out / (zan::kZanCardShadowSigma * std::sqrt(2.0)));
+    };
+    check(std::abs(at(0.0) - 0.116) < 0.01, "Side shadow is Arc's at the card's edge");
+    check(std::abs(at(zan::kZanCardShadowOffsetY) - 0.078) < 0.015,
+          "Top shadow is Arc's at the card's edge");
+    check(std::abs(at(-zan::kZanCardShadowOffsetY) - 0.143) < 0.015,
+          "Bottom shadow is Arc's at the card's edge");
+    check(at(7.0) < 0.005, "Side shadow is gone 7 DIP out");
+    check(at(zan::kZanCardShadowReach - zan::kZanCardShadowOffsetY) < 0.004,
+          "Bottom shadow is under 1/255 where the 8 DIP gutter ends");
+  }
+  {
+    // The sidebar's 4 DIP resize strip against the card's left side: the
+    // docked sidebar claimed the frame gap, so the card starts where the strip
+    // ends. The card is 8 DIP below the strip's top, as in the window.
+    const zan::InsetRect strip{0, 0, 4, 800};
+    const auto piece = zan::ComputeCardSideShadowPiece(
+        strip, zan::InsetRect{4, 8, 1028, 784}, 10.0f, false);
+    check(piece.visible && piece.bounds_in_host == (zan::InsetRect{0, 0, 4, 800}),
+          "Side piece fills the strip one shadow reach past the card's top and bottom");
+    check(piece.container_in_tile == (zan::InsetRect{4, 8, 1028, 784}) &&
+              piece.radius == 10.0f,
+          "Side piece draws the whole card's shadow from where the card is");
+    const auto tall = zan::ComputeCardSideShadowPiece(
+        zan::InsetRect{0, 0, 4, 900}, zan::InsetRect{4, 40, 1028, 700}, 10.0f, false);
+    check(tall.bounds_in_host == (zan::InsetRect{0, 32, 4, 716}) &&
+              tall.container_in_tile == (zan::InsetRect{4, 8, 1028, 700}),
+          "A strip taller than the card is covered beside the card only");
+    check(!zan::ComputeCardSideShadowPiece(strip, zan::InsetRect{12, 8, 1020, 784},
+                                           10.0f, false).visible,
+          "A frame gap between strip and card: the card's own left strip draws there");
+    check(!zan::ComputeCardSideShadowPiece(strip, zan::InsetRect{-236, 8, 1272, 784},
+                                           10.0f, false).visible,
+          "A strip floating over the page has no side piece");
+    check(!zan::ComputeCardSideShadowPiece(strip, zan::InsetRect{}, 10.0f, false).visible &&
+              !zan::ComputeCardSideShadowPiece(strip, zan::InsetRect{4, 8, 1028, 784},
+                                               0.0f, false).visible,
+          "No card, no side piece");
+    // RTL: the card is painted to the strip's left; the piece stores it logical.
+    const auto rtl = zan::ComputeCardSideShadowPiece(
+        strip, zan::InsetRect{-1028, 8, 1028, 784}, 10.0f, true);
+    check(rtl.visible &&
+              zan::MirrorContainerInTileForPaint(4, rtl.container_in_tile, true) ==
+                  (zan::InsetRect{-1028, 8, 1028, 784}),
+          "RTL: the piece paints the card where it is, left of the strip");
+  }
 
   // 2. Hardware clip radius
   check(zan::ComputeHardwareClipRadius(10.0f, true) == 6.0f,
@@ -805,6 +869,61 @@ struct SkColor4f {
   SkColor argb = 0;
   static SkColor4f FromColor(SkColor c) { return {c}; }
 };
+namespace SkColors {
+inline constexpr SkColor4f kTransparent{0x00000000};
+inline constexpr SkColor4f kBlack{0xFF000000};
+}
+""",
+    "third_party/skia/include/core/SkBlendMode.h": """
+#pragma once
+enum class SkBlendMode { kSrcOver, kDstIn };
+""",
+    "third_party/skia/include/core/SkTileMode.h": """
+#pragma once
+enum class SkTileMode { kClamp };
+""",
+    "cc/paint/paint_shader.h": """
+#pragma once
+#include "third_party/skia/include/core/SkColor.h"
+#include "third_party/skia/include/core/SkPoint.h"
+#include "third_party/skia/include/core/SkTileMode.h"
+namespace cc {
+// A two-stop linear gradient, as the pieces make it.
+struct PaintShader {
+  bool set = false;
+  SkPoint from{}, to{};
+  SkColor4f from_color{}, to_color{};
+  static PaintShader MakeLinearGradient(const SkPoint* points,
+                                        const SkColor4f* colors,
+                                        const SkScalar* /*pos*/,
+                                        int /*count*/,
+                                        SkTileMode /*mode*/) {
+    return {true, points[0], points[1], colors[0], colors[1]};
+  }
+};
+}
+""",
+    "base/functional/callback.h": "#pragma once\n#include <functional>\n#include <utility>\nnamespace base {\n"
+    + stubs.BASE_REPEATING_CLOSURE + "}  // namespace base\n",
+    "base/functional/bind.h": """
+#pragma once
+#include "base/functional/callback.h"
+namespace base {
+template <typename T>
+struct UnretainedWrapper { T* ptr; };
+template <typename T>
+UnretainedWrapper<T> Unretained(T* ptr) { return {ptr}; }
+template <typename C>
+RepeatingClosure BindRepeating(void (C::*method)(), UnretainedWrapper<C> receiver) {
+  return RepeatingClosure([method, ptr = receiver.ptr] { (ptr->*method)(); });
+}
+}
+""",
+    "ui/views/view_class_properties.h": """
+#pragma once
+namespace views {
+inline constexpr int kViewIgnoredByLayoutKey = 1;
+}
 """,
     "third_party/skia/include/core/SkClipOp.h": """
 #pragma once
@@ -879,6 +998,8 @@ class DrawLooperBuilder {
     "cc/paint/paint_flags.h": """
 #pragma once
 #include "cc/paint/draw_looper.h"
+#include "cc/paint/paint_shader.h"
+#include "third_party/skia/include/core/SkBlendMode.h"
 #include "third_party/skia/include/core/SkColor.h"
 namespace cc {
 class PaintFlags {
@@ -888,10 +1009,14 @@ class PaintFlags {
   void setStyle(Style s) { style_ = s; }
   void setColor(SkColor c) { color_ = c; }
   void setLooper(DrawLooper l) { looper_ = l; }
+  void setBlendMode(SkBlendMode m) { blend_ = m; }
+  void setShader(PaintShader s) { shader_ = s; }
   bool aa_ = false;
   Style style_ = kStroke_Style;
   SkColor color_ = 0;
   DrawLooper looper_{};
+  SkBlendMode blend_ = SkBlendMode::kSrcOver;
+  PaintShader shader_{};
 };
 }
 """,
@@ -903,7 +1028,7 @@ class PaintFlags {
 #include "third_party/skia/include/core/SkRRect.h"
 namespace cc {
 struct RecordedOp {
-  enum Kind { kClipRRect, kDrawColor, kDrawRRect, kClipRect };
+  enum Kind { kClipRRect, kDrawColor, kDrawRRect, kClipRect, kDrawRect };
   Kind kind;
   SkRRect rrect{};
   SkClipOp clip_op = SkClipOp::kIntersect;
@@ -930,6 +1055,12 @@ class PaintCanvas {
   void drawRRect(const SkRRect& rrect, const PaintFlags& flags) {
     RecordedOp rec{RecordedOp::kDrawRRect};
     rec.rrect = rrect;
+    rec.flags = flags;
+    ops_.push_back(rec);
+  }
+  void drawRect(const SkRect& rect, const PaintFlags& flags) {
+    RecordedOp rec{RecordedOp::kDrawRect};
+    rec.rrect.rect = rect;
     rec.flags = flags;
     ops_.push_back(rec);
   }
@@ -1148,6 +1279,20 @@ class View {
     children_.push_back(std::move(v));
     return raw;
   }
+  // Like the real View: a view added under a widget is told so.
+  template <typename T>
+  T* AddChildViewAt(std::unique_ptr<T> v, size_t index) {
+    T* raw = v.get();
+    raw->parent_ = this;
+    children_.insert(children_.begin() + index, std::move(v));
+    if (GetWidget()) raw->AddedToWidget();
+    return raw;
+  }
+  virtual void AddedToWidget() {}
+  virtual void RemovedFromWidget() {}
+  template <typename K, typename V>
+  void SetProperty(K /*key*/, V value) { ignored_by_layout_ = value; }
+  bool ignored_by_layout_ = false;
   View* parent() { return parent_; }
   const View* parent() const { return parent_; }
   void SetID(int id) { id_ = id; }
@@ -1401,7 +1546,7 @@ struct CompactWindow {
     widget.root_view_ = root.get();
     views::View* browser_view = root->AddChildView(std::make_unique<views::View>());
     mcv = browser_view->AddChildView(std::make_unique<views::View>());
-    masks.AttachToHost(mcv);
+    masks.AttachToHost(mcv, /*masks_corners=*/true);
     frame = root->AddChildView(std::make_unique<views::View>());
     bar = frame->AddChildView(std::make_unique<views::View>());
     bar->SetPaintToLayer();
@@ -1512,10 +1657,10 @@ void TestBarCardCutout() {
           "Outside the card the tile is the bar's colour");
     check(ops[2].kind == cc::RecordedOp::kDrawRRect &&
               ops[2].flags.looper_.layers.size() == 1 &&
-              ops[2].flags.looper_.layers[0].offset.fY == 3.0f &&
-              ops[2].flags.looper_.layers[0].blur_sigma == 4.0f &&
+              ops[2].flags.looper_.layers[0].offset.fY == 1.0f &&
+              ops[2].flags.looper_.layers[0].blur_sigma == 3.0f &&
               ops[2].flags.looper_.layers[0].color.argb == 0x3D000000,
-          "Same 0 3px 8px card shadow as the card's own tiles");
+          "Same 0 1px 6px card shadow as the card's own tiles");
   }
 
   // 2. Unchanged Sync does not repaint; a Space colour change does, with the
@@ -1839,13 +1984,210 @@ void TestBarCardCutout() {
   window2->masks.Detach();
   w.masks.Detach();
 }
+
+// macOS: CoreAnimation rounds the card's corners, so no piece repaints the
+// frame; all 8 still carry the shadow.
+void TestShadowOnlyPieces() {
+  base::i18n::g_is_rtl = false;
+  views::View host;
+  views::View pane;
+  zan::ZanInsetCornerMasks masks;
+  masks.AttachToHost(&host, /*masks_corners=*/false);
+  check(host.children_.size() == 8, "Non-Aura still has all 8 pieces");
+  views::ProposedLayout layout;
+  const gfx::Rect pane_rect(8, 8, 1000, 800);
+  layout.child_layouts.emplace_back(&pane, true, pane_rect);
+  masks.PopulateChildLayouts(gfx::Rect(0, 0, 1016, 816), true, 10.0f, true,
+                             pane_rect, &layout.child_layouts);
+  masks.SyncFromAppliedLayout(layout, &pane, true, 10.0f, 0xFFF1EFEC);
+  for (const auto& cl : layout.child_layouts) {
+    cl.child_view->SetVisible(cl.visible);
+    cl.child_view->SetBoundsRect(cl.bounds);
+  }
+  for (size_t i = 0; i < 8; ++i) {
+    views::View* piece = host.children_[i].get();
+    check(piece->GetVisible(), "Non-Aura piece visible");
+    gfx::Canvas canvas;
+    piece->OnPaint(&canvas);
+    const auto& ops = canvas.ops();
+    check(ops.size() == 2 && ops[0].kind == cc::RecordedOp::kClipRRect &&
+              ops[0].clip_op == SkClipOp::kDifference &&
+              ops[0].rrect.rx == 10.0f &&
+              ops[1].kind == cc::RecordedOp::kDrawRRect &&
+              ops[1].flags.looper_.layers.size() == 1 &&
+              ops[1].flags.looper_.layers[0].color.argb == 0x3D000000,
+          "Non-Aura piece: the card clipped out at its 10 DIP radius, then the shadow, no frame fill");
+  }
+  masks.Detach();
+}
+
+// A window with the docked sidebar's region ending in the 4 DIP resize strip,
+// and MultiContentsView starting where the strip ends: the sidebar claimed the
+// frame gap, so the card has no left gutter of its own.
+struct ClaimedWindow {
+  views::Widget widget;
+  std::unique_ptr<views::View> root = std::make_unique<views::View>();
+  views::View* region = nullptr;
+  views::View* strip = nullptr;
+  views::View* mcv = nullptr;
+  views::View pane;
+  views::View* web = nullptr;
+  zan::ZanInsetCornerMasks masks;
+
+  explicit ClaimedWindow(bool masks_corners) {
+    root->widget_ = &widget;
+    widget.root_view_ = root.get();
+    region = root->AddChildView(std::make_unique<views::View>());
+    strip = region->AddChildView(std::make_unique<views::View>());
+    mcv = root->AddChildView(std::make_unique<views::View>());
+    masks.AttachToHost(mcv, masks_corners);
+    web = pane.AddChildView(std::make_unique<views::View>());
+    web->meta_.type_name_ = "ContentsWebView";
+  }
+
+  // `gap`: MultiContentsView's own left gutter (0 while the gap is claimed).
+  void LayOut(int region_w, int gap, SkColor frame = 0xFFF1EFEC, int card_h = 784) {
+    root->SetBoundsRect(gfx::Rect(0, 0, 1280, 800));
+    region->SetBoundsRect(gfx::Rect(0, 0, region_w, 800));
+    strip->SetBoundsRect(gfx::Rect(region_w - 4, 0, 4, 800));
+    mcv->SetBoundsRect(gfx::Rect(region_w, 0, 1280 - region_w, 800));
+    views::ProposedLayout layout;
+    const gfx::Rect pane_rect(gap, 8, 1280 - region_w - gap - 8, card_h);
+    layout.child_layouts.emplace_back(&pane, true, pane_rect);
+    masks.PopulateChildLayouts(gfx::Rect(0, 0, 1280 - region_w, 800), true,
+                               10.0f, true, pane_rect, &layout.child_layouts);
+    masks.SyncFromAppliedLayout(layout, &pane, true, 10.0f, frame);
+    for (const auto& cl : layout.child_layouts) {
+      cl.child_view->SetVisible(cl.visible);
+      cl.child_view->SetBoundsRect(cl.bounds);
+    }
+  }
+};
+
+void TestCardSideShadow() {
+  for (const bool masks_corners : {true, false}) {
+    base::i18n::g_is_rtl = false;
+    auto window = std::make_unique<ClaimedWindow>(masks_corners);
+    ClaimedWindow& w = *window;
+    w.strip->AddChildView(std::make_unique<views::View>());  // the resize grip
+    views::View* side = zan::AddCardSideShadow(w.strip);
+    check(side && w.strip->children_.size() == 2 &&
+              w.strip->children_[0].get() == side,
+          "Side shadow is the strip's first child: the resize bar is drawn over it");
+    check(side->ignored_by_layout_, "Side shadow is left out of the strip's layout");
+    check(side->layer() && side->layer()->type_ == ui::LAYER_TEXTURED &&
+              !side->layer()->fills_opaquely_ &&
+              !side->GetCanProcessEventsWithinSubtree() &&
+              side->GetViewAccessibility().invisible_,
+          "Side shadow is a translucent click-through layer hidden from a11y");
+    check(!side->GetVisible(), "No card laid out yet: no side shadow");
+
+    w.LayOut(/*region_w=*/248, /*gap=*/0);
+    check(side->GetVisible() && side->bounds() == gfx::Rect(0, 0, 4, 800),
+          "Claimed gap: the side shadow fills the strip beside the card");
+    {
+      gfx::Canvas canvas;
+      side->OnPaint(&canvas);
+      const auto& ops = canvas.ops();
+      check(ops.size() == 3, "Side shadow: clip + shadow + fade, never a frame fill");
+      check(ops[0].kind == cc::RecordedOp::kClipRRect &&
+                ops[0].clip_op == SkClipOp::kDifference &&
+                ops[0].rrect.rect.x == 4.0f && ops[0].rrect.rect.y == 8.0f &&
+                ops[0].rrect.rect.w == 1024.0f && ops[0].rrect.rect.h == 784.0f &&
+                ops[0].rrect.rx == 10.0f,
+            "The card starts at the strip's right edge, 8 DIP down, at its 10 DIP radius");
+      check(ops[1].kind == cc::RecordedOp::kDrawRRect &&
+                ops[1].flags.looper_.layers.size() == 1 &&
+                ops[1].flags.looper_.layers[0].offset.fY == 1.0f &&
+                ops[1].flags.looper_.layers[0].blur_sigma == 3.0f &&
+                ops[1].flags.looper_.layers[0].color.argb == 0x3D000000,
+            "Same 0 1px 6px shadow as the card's own pieces");
+      const auto& fade = ops[2];
+      check(fade.kind == cc::RecordedOp::kDrawRect &&
+                fade.flags.blend_ == SkBlendMode::kDstIn &&
+                fade.rrect.rect.w == 4.0f && fade.rrect.rect.h == 800.0f &&
+                fade.flags.shader_.set && fade.flags.shader_.from.fX == 0.0f &&
+                fade.flags.shader_.to.fX == 4.0f &&
+                fade.flags.shader_.from_color.argb == 0x00000000 &&
+                fade.flags.shader_.to_color.argb == 0xFF000000,
+            "The shadow is whole at the card and gone at the strip's far edge");
+    }
+
+    // The card grows without its top-left tile moving.
+    w.LayOut(248, 0, 0xFFF1EFEC, /*card_h=*/700);
+    check(side->GetVisible() && side->bounds() == gfx::Rect(0, 0, 4, 716),
+          "A shorter card: the side shadow ends one reach below it");
+    w.LayOut(248, 0);
+
+    // Space switch to a dark frame: denser shadow, with no layout.
+    w.masks.SetColor(0xFF1A1D24);
+    {
+      gfx::Canvas canvas;
+      side->OnPaint(&canvas);
+      check(canvas.ops().size() == 3 &&
+                canvas.ops()[1].flags.looper_.layers[0].color.argb == 0x66000000,
+            "Dark frame: the side shadow follows the card's 0.40");
+    }
+    w.masks.SetColor(0xFFF1EFEC);
+
+    // Empty window: the page is hidden with no layout.
+    w.web->SetVisible(false);
+    check(!side->GetVisible(), "Page hidden: no side shadow");
+    w.web->SetVisible(true);
+    check(side->GetVisible(), "Page back: side shadow back");
+
+    // The sidebar gives the gap back (collapsing, Split View, side panel):
+    // the card's own left strip draws there instead.
+    w.LayOut(240, /*gap=*/8);
+    check(!side->GetVisible(), "Unclaimed gap: no side shadow in the strip");
+    w.LayOut(248, 0);
+    check(side->GetVisible(), "Claimed again: side shadow back");
+
+    // The strip alone moves over the page (sidebar floating): no layout of the card.
+    w.strip->SetBoundsRect(gfx::Rect(300, 0, 4, 800));
+    check(!side->GetVisible(), "Strip off the card's edge: no side shadow");
+    w.strip->SetBoundsRect(gfx::Rect(244, 0, 4, 800));
+    check(side->GetVisible(), "Strip back at the card's edge: side shadow back");
+
+    // RTL: the strip is painted right of the card.
+    base::i18n::g_is_rtl = true;
+    w.LayOut(248, 0);
+    check(side->GetVisible(), "RTL: side shadow beside the card");
+    {
+      gfx::Canvas canvas;
+      side->OnPaint(&canvas);
+      const auto& ops = canvas.ops();
+      check(ops.size() == 3 && ops[0].rrect.rect.x == -1024.0f &&
+                ops[2].flags.shader_.from_color.argb == 0xFF000000 &&
+                ops[2].flags.shader_.to_color.argb == 0x00000000,
+            "RTL: the card is left of the strip and the shadow fades to the right");
+    }
+    base::i18n::g_is_rtl = false;
+    w.LayOut(248, 0);
+
+    if (masks_corners) {
+      // The card's pieces go first (MultiContentsView destroyed before the sidebar).
+      w.masks.Detach();
+      w.mcv->children_.clear();
+      check(!side->GetVisible(), "Card tiles deleted: side shadow hidden, nothing dangling");
+      w.strip->SetBoundsRect(gfx::Rect(240, 0, 4, 800));
+    } else {
+      // The sidebar goes first: the tile must not call into the dead view.
+      w.region->children_.clear();
+      w.masks.SetColor(0xFF1A1D24);
+      w.web->SetVisible(false);
+      w.web->SetVisible(true);
+      w.masks.Detach();
+    }
+  }
+}
 }  // namespace
 
 int main() {
   views::View host;
   views::View active_pane;
   zan::ZanInsetCornerMasks masks;
-  masks.AttachToHost(&host);
+  masks.AttachToHost(&host, /*masks_corners=*/true);
   check(host.children_.size() == 8, "AttachToHost adds 4 corner tiles + 4 shadow strips");
   for (const auto& child : host.children_) {
     check(child->layer() && child->layer()->type_ == ui::LAYER_TEXTURED,
@@ -1909,9 +2251,9 @@ int main() {
     check(shadow.flags.looper_.layers.size() == 1,
           "Looper holds the shadow only, never the card itself");
     const auto& layer = shadow.flags.looper_.layers[0];
-    check(layer.offset.fX == 0.0f && layer.offset.fY == 3.0f &&
-              layer.blur_sigma == 4.0f,
-          "Shadow is 0 3px 8px (sigma 4)");
+    check(layer.offset.fX == 0.0f && layer.offset.fY == 1.0f &&
+              layer.blur_sigma == 3.0f,
+          "Shadow is 0 1px 6px (sigma 3)");
     check(layer.color.argb == 0x3D000000, "Light frame shadow is rgba(0,0,0,0.24)");
     check(layer.flags == cc::DrawLooper::kOverrideAlphaFlag,
           "Shadow offset and blur follow the canvas scale");
@@ -2042,7 +2384,7 @@ int main() {
     auto* web = pane.AddChildView(std::make_unique<views::View>());
     web->meta_.type_name_ = "ContentsWebView";
     zan::ZanInsetCornerMasks masks2;
-    masks2.AttachToHost(&host2);
+    masks2.AttachToHost(&host2, /*masks_corners=*/true);
     views::ProposedLayout l2;
     l2.child_layouts.emplace_back(&pane, true, pane0);
     masks2.PopulateChildLayouts(host_rect, true, 10.0f, pane.GetVisible(), pane0,
@@ -2079,7 +2421,7 @@ int main() {
     web->SetVisible(false);
     zan::ZanInsetCornerMasks masks3;
     views::View host3;
-    masks3.AttachToHost(&host3);
+    masks3.AttachToHost(&host3, /*masks_corners=*/true);
     views::ProposedLayout l3;
     l3.child_layouts.emplace_back(&pane, true, pane0);
     masks3.PopulateChildLayouts(host_rect, true, 10.0f, true, pane0,
@@ -2125,7 +2467,7 @@ int main() {
       }
 
       zan::ZanInsetCornerMasks masks5;
-      masks5.AttachToHost(&host5);
+      masks5.AttachToHost(&host5, /*masks_corners=*/true);
       masks5.SetEmptyCanvasView(canvas_view);
       views::ProposedLayout l5;
       l5.child_layouts.emplace_back(&pane, true, pane0);
@@ -2169,7 +2511,7 @@ int main() {
     check(web->observers_.empty(), "Detach stops observing");
     zan::ZanInsetCornerMasks masks4;
     views::View host4;
-    masks4.AttachToHost(&host4);
+    masks4.AttachToHost(&host4, /*masks_corners=*/true);
     {
       views::View short_pane;
       auto* short_web = short_pane.AddChildView(std::make_unique<views::View>());
@@ -2190,6 +2532,10 @@ int main() {
 
   // 8. The card's top edge redrawn under the Windows compact header bar.
   TestBarCardCutout();
+
+  // 9. Non-Aura pieces and the side shadow in the sidebar's resize strip.
+  TestShadowOnlyPieces();
+  TestCardSideShadow();
 
   std::printf("INSET_CORNER_MASKS_RUNTIME_PASS checks=%d\n", g_checks);
   return 0;
