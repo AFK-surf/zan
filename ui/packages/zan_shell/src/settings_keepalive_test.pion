@@ -31,7 +31,7 @@ fn ka_alive_nodes() -> Int {
 }
 
 fn ka_face_y(t : ui::Tester) -> Double {
-  let wash = shell_ui::shell_wash_strong(false)
+  let wash = shell_ui::sp_selected_face(false)
   for d in t.drawn() {
     if d.ground == wash && d.h >= 28.0 && d.h <= 34.0 && d.w > 100.0 {
       return d.y
