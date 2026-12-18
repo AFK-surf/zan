@@ -454,6 +454,12 @@ pub fn shell_frame_theme_payload_blended(
   shell_frame_theme_payload(mixed, false, dark, grain)
 }
 
+///| The frame's color stops for theme `t` as a Space with it draws them, light or `dark`: what a preview of another
+///| Space (the Library's column) is drawn on.
+pub fn shell_space_stops_of(t : proto::SpaceTheme, dark : Bool) -> Array[Int64] {
+  st_stops_of(t, dark)
+}
+
 fn st_stops_of(t : proto::SpaceTheme, dark : Bool) -> Array[Int64] {
   let out : Array[Int64] = []
   for p in t.points {

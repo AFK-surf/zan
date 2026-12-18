@@ -46,14 +46,17 @@ pub fn zan_lib_rail_w(sidebar_w : Double) -> Double {
   if sidebar_w <= 0.0 || sidebar_w >= 300.0 { 88.0 } else { 48.0 }
 }
 
-/// How much wider than the docked sidebar the Library wants the surface: what the sidebar lacks of ZAN_LIB_MIN_W, as
+/// How much wider than the docked sidebar the Library wants the surface for its section `sec`: what the sidebar lacks
+/// of ZAN_LIB_MIN_W (of its Spaces' columns, where they are wider), as
 /// far as the window leaves ZAN_LIB_PAGE_PEEK of the page in it. None where the host cannot move the page aside, for
 /// a floating sidebar (it lies over the page already) or the Icon Rail.
-pub fn zan_lib_push_want(store : SidebarStore, root : view::View) -> Int {
+pub fn zan_lib_push_want(store : SidebarStore, root : view::View, sec~ : String = "") -> Int {
   if !store.sidebar_push_capable.get() || !store.sidebar_pinned.get() || store.sidebar_mode.get() == SIDEBAR_MODE_ICON_RAIL { return 0 }
   let base = store.sidebar_content_w(root)
   if base <= 0.0 { return 0 }
-  let need = ZAN_LIB_MIN_W - base
+  // (the Spaces: a column each, whole, where the window has room for them)
+  let cols = if sec == "spaces" { zan_lib_cols_w(store.space_ids.get().length()) } else { 0.0 }
+  let need = (if cols > ZAN_LIB_MIN_W { cols } else { ZAN_LIB_MIN_W }) - base
   let window = store.window_width.get().to_double()
   let room = if window > 0.0 { window - (root.window_w() - store.push_extra(root)) - ZAN_LIB_PAGE_PEEK } else { need }
   let extra = if need < room { need } else { room }
@@ -565,7 +568,7 @@ pub fn build_zan_library(
   // closes), asked again as that changes (the window resized under it); the Library keeps the width it had while it
   // goes.
   let asked = signals::ref_new(0)
-  slot.reacts(fn() { if open() { zan_lib_push_want(store, root) } else { -1 } }, fn(want : Int) -> Unit {
+  slot.reacts(fn() { if open() { zan_lib_push_want(store, root, sec=shown.get()) } else { -1 } }, fn(want : Int) -> Unit {
     let extra = if want > 0 { want } else { 0 }
     if want >= 0 { store.library_push.set(extra) }
     if extra != asked.v && store.sidebar_push_capable.untracked() {
@@ -573,6 +576,25 @@ pub fn build_zan_library(
       (store.invoke)("setSidebarPush", json_obj_int("extra", extra))
     }
   }, at_start=true)
+  // A column's menu, and its theme: the editor is the window's Space's, so another Space is gone to first and the
+  // editor opened once the window shows it.
+  let space_menu = LibSpaceMenu::new()
+  let theme_for = signals::ref_new("")
+  let edit_theme = fn(sid : String) -> Unit {
+    if store.active_space_id.untracked() == sid {
+      zan_open_space_theme(store)
+    } else {
+      theme_for.v = sid
+      handle_sidebar_intent(store, shell_ui::ShellIntent::SelectSpace(sid))
+    }
+  }
+  slot.reacts(fn() { store.active_space_id.get() }, fn(id : String) -> Unit {
+    if theme_for.v != "" {
+      let due = theme_for.v == id
+      theme_for.v = ""
+      if due { zan_open_space_theme(store) }
+    }
+  }, at_start=false)
   slot.show(open, leave=200.0, fn(lv : view::View) -> Unit {
     // (the search field, as it is made)
     let field_v : signals::Ref[Option[view::View]] = signals::ref_new(None)
@@ -737,7 +759,12 @@ pub fn build_zan_library(
           page.show(fn() { keys.get().length() == 0 }, at_once=true, fn(e : view::View) -> Unit {
             zan_lib_empty(e, sec, glyph, fn() { ff.text().trim() })
           })
-          page.show(fn() { keys.get().length() > 0 }, at_once=true, fn(lst : view::View) -> Unit {
+          // (the Spaces side by side, a column each, where the Library is wide enough for one; else the list)
+          let cols = fn() { sec == "spaces" && zan_lib_cols_on(zan_lib_w(store, root)) }
+          page.show(fn() { keys.get().length() > 0 && cols() }, at_once=true, fn(strip : view::View) -> Unit {
+            build_zan_lib_space_cols(strip, lv, store, model, fn() { keys.get() }, space_menu)
+          })
+          page.show(fn() { keys.get().length() > 0 && !cols() }, at_once=true, fn(lst : view::View) -> Unit {
             let sc = view::Scroll::new()
             let _ = lst.fill().box(fn(vp : view::View) -> Unit {
               list_now.v = Some((sc, vp))
@@ -781,6 +808,8 @@ pub fn build_zan_library(
     let se = store.space_edit
     cs_icon_picker(lv, se.menu_at, se.picker, se.emoji_query, fn() { se.icon.get() }, fn(icon : String) { zan_space_edit_pick(store, icon) },
       fn() { zan_space_edit_picker_close(store) }, on=fn() { se.place.get() == "library" })
+    build_zan_lib_space_menu(lv, store, space_menu, edit_theme)
+    lv.owns(fn() { space_menu.close() }) |> ignore
     arrive()
   })
 }

@@ -1,0 +1,166 @@
+// The Library's Spaces as columns: where the Library is wide enough for one beside its rail each Space is a column on
+// its own ground listing what it holds, the page moved aside for as many as the window has room for; a press on one
+// goes to it; its pen, its icon, its … and a secondary press edit it where it is (name, icon, theme, Delete Space asked
+// again). A sidebar the host cannot move the page for keeps the list.
+
+import "shell_ui"
+import "ui"
+import "view"
+
+/// The Library's three Spaces (two of the Profile in use, one of another) on a host that edits Spaces and moves the
+/// page aside, in a window `window` wide, the surface `docked` wide without the push it shows (0: none).
+fn lib_cols_store(id : Int, calls : Array[String], window~ : Int = 1280, docked~ : Int = 240, active~ : String = "") -> SidebarStore {
+  let store = SidebarStore::new(id, fn(m : String, p : String) { if m != "setFrameColor" { calls.push(m + ":" + p) } }, fn(_, _, _, _) { () })
+  store.apply_snapshot(lib_cols_snapshot(window, docked, active))
+  store
+}
+
+fn lib_cols_snapshot(window : Int, docked : Int, active : String) -> SidebarSnapshot {
+  let push = if docked > 0 { ",\"sidebarPushDocked\":\{docked}" } else { "" }
+  let snap = lib_snapshot(extra=",\"hostCaps\":{\"sidebarPushV1\":true,\"updateSpaceV1\":true}" + push + ",\"sidebarWidth\":240,\"sidebarPresentation\":\"pinned\",\"windowWidth\":\{window},\"windowHeight\":720")
+  if active != "" { SidebarSnapshot::{ ..snap, active_space_id: active } } else { snap }
+}
+
+fn lib_cols_open(t : ui::Tester) -> Unit {
+  lib_open(t, section="Spaces")
+}
+
+test "Library Spaces columns: a 240pt sidebar asks for three columns' width; each Space a 240pt column in order, 24pt apart, on its own ground, listing its tabs" {
+  with_zan_test_globals(fn() {
+    debug_assert(zan_lib_cols_w(1) == 372.0 && zan_lib_cols_w(3) == 900.0 && zan_lib_cols_w(7) == 1956.0, "the widths of 1, 3 and 7 columns")
+    debug_assert(!zan_lib_cols_on(320.0) && zan_lib_cols_on(372.0) && zan_lib_cols_on(ZAN_LIB_MIN_W), "columns from where one fits")
+    // (asked for as the section is shown: 900 - 240)
+    let asks : Array[String] = []
+    let narrow = lib_cols_store(5801, asks, docked=0)
+    let tn = lib_tester(narrow, 240.0)
+    tn.draw()
+    lib_cols_open(tn)
+    debug_assert(lib_push_calls(asks) == ["setSidebarPush:{\"extra\":176}", "setSidebarPush:{\"extra\":660}"], "the Library's width, then the columns': " + asks.join(" "))
+    tn.dispose()
+    // (a window with room for less: all it can give, the columns scrolled across)
+    let small : Array[String] = []
+    let tight = lib_cols_store(5802, small, window=800, docked=0)
+    let ts = lib_tester(tight, 240.0)
+    ts.draw()
+    lib_cols_open(ts)
+    debug_assert(lib_push_calls(small).length() == 2 && lib_push_calls(small)[1] == "setSidebarPush:{\"extra\":504}", "held to the window: " + small.join(" "))
+    ts.dispose()
+
+    let calls : Array[String] = []
+    let store = lib_cols_store(5803, calls)
+    let t = lib_tester(store, 900.0)
+    t.draw()
+    lib_cols_open(t)
+    let mut last = 88.0
+    for name in ["Home", "Work", "Reading"] {
+      let col = t.get(view::Role::Group, label="Space " + name + " Column")
+      let (cx, _, cw, ch) = col.rect
+      debug_assert(cw == ZAN_LIB_COL_W && ch > 400.0, "'\{name}': a column 240pt wide, as tall as the Library has (\{cw}x\{ch})")
+      debug_assert(if last == 88.0 { cx >= last + 12.0 } else { cx == last + ZAN_LIB_COL_GAP }, "'\{name}': after the one before, 24pt apart (\{cx} after \{last})")
+      last = cx + cw
+      debug_assert(t.query(view::Role::Button, label="Space " + name, within=col) is Some(_) && t.query(view::Role::Button, label="Open Space " + name, within=col) is Some(_), "'\{name}': its name and what it holds, each a press to it")
+    }
+    debug_assert(last <= 900.0, "all three inside the Library (\{last})")
+    let ground = fn(sid : String) { shell_ui::shell_space_stops_of(zan_space_theme_of(store, sid), false)[0] }
+    debug_assert(ground("sp-a") != ground("sp-b") && ground("sp-b") != ground("sp-c"), "each on its own Space's ground")
+    // (the Space shown lists its two tabs; one of another Profile says where its tabs are)
+    for txt in ["Alpha", "Beta", "Current", "Studio", "Its tabs are in another Profile"] {
+      debug_assert(t.find(txt) is Some(_), "'\{txt}' in its column")
+    }
+    debug_assert(lib_rows(t, "Space ") == ["Space Home", "Space Work", "Space Reading"] || lib_rows(t, "Space ").length() == 3, "one press to each Space, its column's (no list beside them): " + lib_rows(t, "Space ").join(","))
+    fd_audit(t, "library spaces columns 900")
+    // (found by name: the others' columns go)
+    t.act(view::Role::TextField, view::Action::SetText("wor"), label="Search Library")
+    t.run_for(200.0)
+    debug_assert(t.query(view::Role::Group, label="Space Work Column") is Some(_) && t.query(view::Role::Group, label="Space Home Column") is None, "the search leaves the Spaces it finds")
+    t.dispose()
+  })
+}
+
+test "Library Spaces columns: a press goes to the Space and closes the Library; only the Profile in use's Spaces are edited; the pen renames in the column" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let store = lib_cols_store(5804, calls)
+    let t = lib_tester(store, 900.0)
+    t.draw()
+    lib_cols_open(t)
+    for name in ["Home", "Work"] {
+      for lbl in ["Edit Space " + name, "Change Icon of Space " + name, "More for Space " + name] {
+        debug_assert(t.query(view::Role::Button, label=lbl) is Some(_), "'\{lbl}' on its column")
+      }
+    }
+    for lbl in ["Edit Space Reading", "Change Icon of Space Reading", "More for Space Reading"] {
+      debug_assert(t.query(view::Role::Button, label=lbl) is None, "'\{lbl}': another Profile's Space is not edited here")
+    }
+    calls.clear()
+    t.click(view::Role::Button, label="Edit Space Work")
+    t.run_for(200.0)
+    let work = t.get(view::Role::Group, label="Space Work Column")
+    debug_assert(t.query(view::Role::Group, label="Edit Space Work", within=work) is Some(_), "the editor in its column")
+    t.act(view::Role::TextField, view::Action::SetText("Office"), label="Space Name")
+    t.key(ui::key_enter)
+    t.run_for(100.0)
+    debug_assert(calls == ["updateSpace:" + json_obj_update_space("sp-b", Some("Office"), None)], "the name sent once: " + calls.join(","))
+    // (left: Escape closes the editor, the column's head back)
+    zan_space_edit_close(store)
+    t.run_for(100.0)
+    calls.clear()
+    t.click(view::Role::Button, label="Open Space Work")
+    t.run_for(400.0)
+    debug_assert(calls.contains("showProfileInWindow:" + json_obj_space_switch("Default", "sp-b")) && !store.library_open.get(), "gone to, the Library closed: " + calls.join(","))
+    debug_assert(lib_push_calls(calls) == ["setSidebarPush:{\"extra\":0}"], "the page back as it closes: " + calls.join(","))
+    t.dispose()
+  })
+}
+
+test "Library Spaces columns: … and a secondary press open the Space's menu; its theme (another Space gone to first), Delete Space asked again, never the last one" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let store = lib_cols_store(5805, calls)
+    let t = lib_tester(store, 900.0)
+    t.draw()
+    lib_cols_open(t)
+    calls.clear()
+    // The Space shown: its theme editor at once.
+    t.click(view::Role::Button, label="More for Space Home")
+    t.run_for(300.0)
+    let menu = t.get(view::Role::Menu, label="Space")
+    for lbl in ["Rename…", "Edit Theme Color…", "Delete Space"] {
+      debug_assert(t.query(view::Role::Button, label=lbl, within=menu) is Some(_), "'\{lbl}' in the menu")
+    }
+    fd_audit(t, "library spaces column menu")
+    t.click(view::Role::Button, label="Edit Theme Color…")
+    t.run_for(300.0)
+    debug_assert(calls == ["openCommandOverlay:" + json_obj_overlay("spaceTheme", "all")] && t.query(view::Role::Menu, label="Space") is None, "the shown Space's theme, the menu closed: " + calls.join(","))
+    // Another Space: gone to, its theme editor once the window shows it.
+    calls.clear()
+    let (wx, wy, ww, wh) = t.get(view::Role::Group, label="Space Work Column").rect
+    t.right_click(wx + ww / 2.0, wy + wh - 80.0)
+    t.run_for(300.0)
+    debug_assert(t.query(view::Role::Menu, label="Space") is Some(_), "a secondary press on the column opens its menu")
+    t.click(view::Role::Button, label="Edit Theme Color…")
+    t.run_for(300.0)
+    debug_assert(calls == ["showProfileInWindow:" + json_obj_space_switch("Default", "sp-b")], "the Space gone to first: " + calls.join(","))
+    store.apply_snapshot(lib_cols_snapshot(1280, 240, "sp-b"))
+    t.run_for(100.0)
+    debug_assert(calls.length() == 2 && calls[1] == "openCommandOverlay:" + json_obj_overlay("spaceTheme", "all"), "its theme once it is shown: " + calls.join(","))
+    // Delete Space: asked again in the menu, Cancel leaves it, the second press deletes.
+    calls.clear()
+    t.click(view::Role::Button, label="More for Space Home")
+    t.run_for(300.0)
+    t.click(view::Role::Button, label="Delete Space")
+    t.run_for(200.0)
+    debug_assert(calls.length() == 0 && t.find("“Home” will be deleted. Its tabs move to another Space.") is Some(_), "asked again, nothing sent: " + calls.join(","))
+    t.click(view::Role::Button, label="Cancel")
+    t.run_for(300.0)
+    debug_assert(calls.length() == 0 && t.query(view::Role::Menu, label="Space") is None, "Cancel: closed, nothing sent")
+    t.click(view::Role::Button, label="More for Space Home")
+    t.run_for(300.0)
+    t.click(view::Role::Button, label="Delete Space")
+    t.run_for(200.0)
+    t.click(view::Role::Button, label="Delete Home")
+    t.run_for(300.0)
+    debug_assert(calls == ["deleteSpace:" + json_obj_str("id", "sp-a")], "deleted on the second press: " + calls.join(","))
+    t.dispose()
+  })
+}
