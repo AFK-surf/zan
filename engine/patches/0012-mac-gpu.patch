@@ -305,10 +305,10 @@ index f826d21e53b54bc74e038890258b71155dd22d1c..e8ea0541ba87bf4ffcd8f1eed7e379d5
 
  // Asynchronously synchronize the put and get offsets of both processes.
 diff --git a/gpu/ipc/service/BUILD.gn b/gpu/ipc/service/BUILD.gn
-index a283079f181f2d1a621c3b4092134c44a3d34b53..0710e4cac4dd073c7a0954e522f2a61470d4f606 100644
+index 42cc1f5130fc1fa0194b42da2f1130fc01700ca6..8ddfe1e7fe369e4c53e704ddaf7291196cd2e762 100644
 --- a/gpu/ipc/service/BUILD.gn
 +++ b/gpu/ipc/service/BUILD.gn
-@@ -121,7 +121,13 @@
+@@ -123,7 +123,13 @@ component("service") {
      ]
      deps += [ "//ui/accelerated_widget_mac" ]
      if (is_mac) {
@@ -323,7 +323,7 @@ index a283079f181f2d1a621c3b4092134c44a3d34b53..0710e4cac4dd073c7a0954e522f2a614
        deps += [
          "//ui/display",
          "//ui/display/types",
-@@ -130,6 +136,7 @@
+@@ -132,6 +138,7 @@ component("service") {
        frameworks = [
          "CoreGraphics.framework",
          "IOSurface.framework",
@@ -332,13 +332,13 @@ index a283079f181f2d1a621c3b4092134c44a3d34b53..0710e4cac4dd073c7a0954e522f2a614
          "QuartzCore.framework",
        ]
 diff --git a/gpu/ipc/service/shared_image_stub.cc b/gpu/ipc/service/shared_image_stub.cc
-index 8d07e4d989a53b2bd4330b16afac0a158a896dea..c64d2b324747f1f783161a4121070154932b6ec1 100644
+index e1147de9b88a9f5a19fc35932c10632069473831..53a48df92ab9d02b2ff2b136a42fc34a09e77e41 100644
 --- a/gpu/ipc/service/shared_image_stub.cc
 +++ b/gpu/ipc/service/shared_image_stub.cc
 @@ -36,6 +36,13 @@
  #include "ui/gfx/win/d3d_shared_fence.h"
  #endif
-
+ 
 +#if BUILDFLAG(IS_MAC)
 +#include "gpu/ipc/common/zan/zan_shared_image.h"
 +#include "gpu/ipc/service/zan/zan_gpu_api.h"
@@ -347,11 +347,11 @@ index 8d07e4d989a53b2bd4330b16afac0a158a896dea..c64d2b324747f1f783161a4121070154
 +#endif
 +
  namespace {
-
+ 
  constexpr char kSICreationFailureError[] =
-@@ -155,6 +162,9 @@ SharedImageStub::SharedImageStub(GpuChannel* channel, int32_t route_id)
+@@ -67,6 +74,9 @@ SharedImageStub::SharedImageStub(GpuChannel* channel, int32_t route_id)
  }
-
+ 
  SharedImageStub::~SharedImageStub() {
 +#if BUILDFLAG(IS_MAC)
 +  zan_.reset();
@@ -359,10 +359,10 @@ index 8d07e4d989a53b2bd4330b16afac0a158a896dea..c64d2b324747f1f783161a4121070154
    channel_->scheduler()->DestroySequence(sequence_);
    if (factory_ && factory_->HasImages()) {
      // Some of the backings might require a current GL context to be destroyed.
-@@ -239,6 +249,23 @@ void SharedImageStub::ExecuteDeferredRequest(
+@@ -151,6 +161,23 @@ void SharedImageStub::ExecuteDeferredRequest(
            std::move(request->get_create_shared_image_pool()));
        break;
-
+ 
 +#if BUILDFLAG(IS_MAC)
 +    case mojom::DeferredSharedImageRequest::Tag::kZanFrame: {
 +      if (!ZanAllowed(channel_->client_type())) {
@@ -383,7 +383,7 @@ index 8d07e4d989a53b2bd4330b16afac0a158a896dea..c64d2b324747f1f783161a4121070154
      case mojom::DeferredSharedImageRequest::Tag::kDestroySharedImagePool:
        OnDestroySharedImagePool(
            std::move(request->get_destroy_shared_image_pool()));
-@@ -315,6 +342,14 @@ void SharedImageStub::OnCreateSharedImage(
+@@ -227,6 +254,14 @@ void SharedImageStub::OnCreateSharedImage(
      OnError();
      return;
    }
@@ -396,11 +396,11 @@ index 8d07e4d989a53b2bd4330b16afac0a158a896dea..c64d2b324747f1f783161a4121070154
 +  }
 +#endif
  }
-
+ 
  void SharedImageStub::OnCreateSharedImageWithData(
-@@ -470,6 +507,10 @@ void SharedImageStub::OnAddReference(const Mailbox& mailbox) {
+@@ -382,6 +417,10 @@ void SharedImageStub::OnAddReference(const Mailbox& mailbox) {
  }
-
+ 
  void SharedImageStub::OnDestroySharedImage(const Mailbox& mailbox) {
 +#if BUILDFLAG(IS_MAC)
 +  if (zan_)
@@ -410,13 +410,13 @@ index 8d07e4d989a53b2bd4330b16afac0a158a896dea..c64d2b324747f1f783161a4121070154
    bool needs_gl =
        HasGLES2ReadOrWriteUsage(factory_->GetUsageForMailbox(mailbox));
 diff --git a/gpu/ipc/service/shared_image_stub.h b/gpu/ipc/service/shared_image_stub.h
-index 49662ddc69aa0bdff7db0f53d5759ec35b2b0cb9..5be1e42d36f51a34b7b80f2d9abbb62aa8f37bc4 100644
+index e8564a22f15ded3561e4c57200d2c452aabddc6f..5e75b7d9b8f3e41da827e01e59e0375e1b5bc94e 100644
 --- a/gpu/ipc/service/shared_image_stub.h
 +++ b/gpu/ipc/service/shared_image_stub.h
-@@ -29,8 +29,11 @@
+@@ -29,8 +29,11 @@ class D3DSharedFence;
  struct GpuFenceHandle;
  }  // namespace gfx
-
+ 
  namespace gpu {
 +#if BUILDFLAG(IS_MAC)
 +class ZanGpuService;
@@ -425,7 +425,7 @@ index 49662ddc69aa0bdff7db0f53d5759ec35b2b0cb9..5be1e42d36f51a34b7b80f2d9abbb62a
  struct Mailbox;
  class GpuChannel;
  class GpuChannelSharedImageInterface;
-@@ -154,8 +157,11 @@
+@@ -144,8 +147,11 @@ class GPU_IPC_SERVICE_EXPORT SharedImageStub {
        gpu_channel_shared_image_interface_;
    const SequenceId sequence_;
    scoped_refptr<SharedContextState> context_state_;
@@ -433,7 +433,7 @@ index 49662ddc69aa0bdff7db0f53d5759ec35b2b0cb9..5be1e42d36f51a34b7b80f2d9abbb62a
 +#if BUILDFLAG(IS_MAC)
 +  std::unique_ptr<ZanGpuService> zan_;
 +#endif
-
+ 
    scoped_refptr<MemoryTracker> memory_tracker_;
-
+ 
    // Holds shared memory used in initial data uploads.
