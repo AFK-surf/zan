@@ -87,16 +87,22 @@ class Browser:
         no_dumps(self.profile)
         print(stage, roles, flush=True)
 
-    def control(self, label, *, sidebar=False):
+    def control(self, label, *, sidebar=False, control_type=None):
         def unique():
-            matches = self.desktop.sidebar_buttons(label) if sidebar else self.desktop.find(label)
+            if sidebar:
+                matches = self.desktop.sidebar_buttons(label)
+            elif control_type is not None:
+                matches = self.desktop.find(label, control_type=control_type)
+            else:
+                matches = self.desktop.find(label)
             if len(matches) > 1:
                 raise RuntimeError(f"Ambiguous visible native control: {label}")
             return matches[0] if matches else None
         return until(label, unique, self.proc)
 
-    def click(self, label, *, witness=None, invoke=False, preflight=None, before_dispatch=None):
-        control = self.control(label, sidebar=witness is not None and witness[1] == "sidebar")
+    def click(self, label, *, witness=None, invoke=False, preflight=None, before_dispatch=None, control_type=None):
+        control = self.control(label, sidebar=witness is not None and witness[1] == "sidebar",
+                               control_type=control_type)
         TRACE.finish()
         scope = nullcontext()
         if witness and TRACE.enabled:
@@ -153,8 +159,11 @@ class Browser:
         if sys.platform == "win32":
             # A newly activated Profile can have focus in its web contents.
             # Use the native sidebar rather than sending a shortcut to that page.
-            self.click("Zan Menu")
-            self.click("Settings")
+            # Scope to Button/MenuItem and Invoke so a tab still titled
+            # "Settings" (e.g. chrome://settings/ navigating to chrome://version/)
+            # cannot divert a pointer click onto another menu row ("Save Page As…").
+            self.click("Zan Menu", control_type="Button")
+            self.click("Settings", control_type="MenuItem", invoke=True)
         else:
             self.desktop.settings()
 

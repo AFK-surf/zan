@@ -192,14 +192,15 @@ class DesktopInput:
             if not _is_transient_uia_error(error):
                 raise
 
-    def find(self, label, *, within=None, buttons_only=False):
+    def find(self, label, *, within=None, buttons_only=False, control_type=None):
         # Closing a native menu can invalidate its UIA provider between the
         # enumeration and bounds query. Require a fresh complete enumeration.
+        want_type = "Button" if buttons_only else control_type
         for attempt in range(3):
             try:
                 roots = self.roots() if within is None else [within]
                 return [el for root in roots for el in root.descendants(title=label)
-                        if (not buttons_only or el.element_info.control_type == "Button")
+                        if (want_type is None or el.element_info.control_type == want_type)
                         and el.is_visible() and el.rectangle().width() > 0 and el.rectangle().height() > 0]
             except (COMError, KeyError) as error:
                 if not _is_transient_uia_error(error) or attempt == 2:
@@ -289,8 +290,7 @@ class DesktopInput:
             if win32process.GetWindowThreadProcessId(win32gui.WindowFromPoint(point))[1] != self.pid:
                 raise RuntimeError("Fullscreen sidebar trigger is obscured")
             mouse.move(coords=point)
-        browser.click("Zan Menu")
-        browser.click("Settings")
+        browser.open_settings()
 
     def fullscreen(self):
         self.shortcut("{F11}")
