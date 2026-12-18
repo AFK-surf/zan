@@ -1,7 +1,7 @@
 ///| The Spaces at the sidebar's foot (and on the Icon Rail) as Arc's Space bar draws them: one button for each Space,
 ///| its icon in it (a glyph, an emoji, or for a Space with none a small dot, as Arc 1.170.0 draws one), the active
-///| Space's in its own color and the others gray (an emoji faded). Arc spreads few Spaces apart (about 34pt between
-///| them, measured on 1.170.0) and packs more closer down to SPACE_ICON_PITCH_MIN (23pt); once room/n < 23pt, all
+///| Space's in its own color and the others gray (an emoji grayed and faded). Arc spreads few Spaces apart (about 34pt
+///| between them, measured on 1.170.0) and packs more closer down to SPACE_ICON_PITCH_MIN (23pt); once room/n < 23pt, all
 ///| Spaces sit in an elastic-width row with constant edge-to-edge gap (first and last dots stay fixed): collapsed dot
 ///| cells have width SPACE_ICON_COMPACT_DOT (4.5pt) and the expanded icon cell has width SPACE_ICON_COMPACT_ICON
 ///| (16pt), pushing adjacent dots smoothly apart. At rest only the active Space is expanded; hovering any slot in the
@@ -42,7 +42,8 @@ pub let SPACE_ICON_COMPACT_ICON : Double = IC_MD
 ///| Minimum edge-to-edge gap between compact slots before falling back to scrolling (4.5 + 7.5 = 12pt dot pitch).
 pub let SPACE_ICON_COMPACT_GAP_MIN : Double = 7.5
 
-///| How much of an emoji shows on a Space not active in full-icon mode (Arc fades them as it grays the glyphs).
+///| How much of an emoji shows on a Space not active in full-icon mode, drawn in grays (View::saturation 0) as the
+///| glyphs are: about as much as their tertiary gray weighs beside it, no more.
 pub let SPACE_ICON_EMOJI_REST : Double = 0.45
 
 ///| How long a Space's icon takes to switch color/state in full-icon mode.
@@ -615,6 +616,12 @@ fn space_icons(
                             rest + (1.0 - rest) * l
                           }
                         }
+                      }))
+                      // (in full-icon mode an emoji not active is drawn in grays, its colors back as it becomes active;
+                      // the pointer only lifts its opacity, as it only deepens a glyph's gray. In compact mode a revealed
+                      // icon keeps its own colors, as a revealed glyph takes its Space's vivid ink)
+                      .saturation(view::Live::By(fn() {
+                        if compact() || shell_space_icon_glyph(icon_by()) is Some(_) { 1.0 } else { lit(m) }
                       }))
                       // (an emoji's ink a gray, as never seen: its own colors are drawn)
                       shell_space_icon_mark(m, icon_by, size=IC_MD, color_by=fn() {
