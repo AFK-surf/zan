@@ -8,6 +8,8 @@ keyboard = extract_slice(host, "  content::KeyboardEventProcessingResult PreHand
 kind = extract_slice(host, 'constexpr char kBarKind[]', 'ZanInvarLoader* LoaderFor(')
 retry = extract_slice(host, '    do {\n      surface_ = owner_->attach_ex()', '    SetTitle(')
 reclaim = extract_slice(host, '  bool ReclaimBarSlot()', '  uint64_t SurfaceKey()')
+media = extract_slice(host, "  void RequestMediaAccessPermission(", "  void OnStoreChanged(").replace(" override", "")
+bounds_anchor = extract_slice(host, "  void OnWidgetBoundsChanged(", "  void OnWidgetActivationChanged(").replace(" override", "")
 patch = (REPO_ROOT / "engine/patches/0001-startup-and-crash.patch").read_text()
 startup = "\n".join(line[1:] for line in patch.splitlines() if line.startswith("+"))
 route = extract_slice(startup, "  if (!tabs.empty() && !is_incognito_or_guest", "#endif")
@@ -17,10 +19,68 @@ compile_and_run(r'''
 #include <cassert>
 #include <string_view>
 #include <vector>
+#include <functional>
+#include <memory>
+#include <utility>
+namespace gfx { struct Rect {}; }
+namespace views { struct Widget {}; }
+namespace url { struct Origin {}; }
+namespace blink::mojom {
+struct StreamDevicesSet {};
+enum class MediaStreamRequestResult { OK, INVALID_STATE };
+enum class MediaStreamType { DEVICE_AUDIO_CAPTURE, DEVICE_VIDEO_CAPTURE };
+}
 namespace content {
 struct WebContents {};
+struct RenderFrameHost {};
+struct MediaStreamRequest {};
+struct MediaResponseCallback {
+  std::function<void(blink::mojom::StreamDevicesSet,
+                     blink::mojom::MediaStreamRequestResult,
+                     void*)> fn;
+  void Run(blink::mojom::StreamDevicesSet s,
+           blink::mojom::MediaStreamRequestResult r,
+           void* ui) && {
+    fn(s, r, ui);
+  }
+};
 enum class KeyboardEventProcessingResult { NOT_HANDLED, HANDLED };
 }
+namespace permissions {
+struct PermissionRequestManager {
+  int anchor_updates = 0;
+  void UpdateAnchor() { ++anchor_updates; }
+  static PermissionRequestManager* instance;
+  static content::WebContents* expected_wc;
+  static PermissionRequestManager* FromWebContents(content::WebContents* wc) {
+    return wc == expected_wc ? instance : nullptr;
+  }
+};
+PermissionRequestManager* PermissionRequestManager::instance = nullptr;
+content::WebContents* PermissionRequestManager::expected_wc = nullptr;
+}
+struct MediaCaptureDevicesDispatcher {
+  int processed = 0;
+  int checked = 0;
+  bool check_result = true;
+  static MediaCaptureDevicesDispatcher* GetInstance() {
+    static MediaCaptureDevicesDispatcher inst;
+    return &inst;
+  }
+  void ProcessMediaAccessRequest(content::WebContents*,
+                                 const content::MediaStreamRequest&,
+                                 content::MediaResponseCallback cb) {
+    ++processed;
+    std::move(cb).Run(blink::mojom::StreamDevicesSet(),
+                      blink::mojom::MediaStreamRequestResult::OK, nullptr);
+  }
+  bool CheckMediaAccessPermission(content::RenderFrameHost*,
+                                  const url::Origin&,
+                                  blink::mojom::MediaStreamType) {
+    ++checked;
+    return check_result;
+  }
+};
 namespace blink { struct WebInputEvent { enum class Type { kRawKeyDown, kKeyUp }; }; }
 using Type = blink::WebInputEvent::Type;
 namespace input {
@@ -67,6 +127,8 @@ struct Host {
 ''' + reclaim + r'''
   Window window;
   Window* widget_ = &window;
+  std::unique_ptr<content::WebContents> contents_ = std::make_unique<content::WebContents>();
+  bool before_unload_ = false;
   bool menu_open_ = false;
   int menu_close_seq_ = 0, pushes = 0, closes = 0, attempts = 0;
   int surface_ = -1, kHost = 0, succeed_on = 4;
@@ -84,6 +146,8 @@ struct Host {
     return true;
   }
 ''' + keyboard + r'''
+''' + media + r'''
+''' + bounds_anchor + r'''
 };
 namespace chrome::startup { enum class IsProcessStartup { kYes, kNo }; }
 using Startup = chrome::startup::IsProcessStartup;
@@ -167,6 +231,41 @@ int main() {
   assert(Select({1,2}, Startup::kYes, prefs).tabs == Tabs{2});
   assert(Select({1}, Startup::kYes, prefs, 0).tabs == Tabs{1});
   assert(Select({1}, Startup::kYes, prefs, 1, true).tabs == Tabs{1});
+  auto* dispatcher = MediaCaptureDevicesDispatcher::GetInstance();
+  blink::mojom::MediaStreamRequestResult media_result =
+      blink::mojom::MediaStreamRequestResult::INVALID_STATE;
+  host.RequestMediaAccessPermission(
+      host.contents_.get(), content::MediaStreamRequest{},
+      content::MediaResponseCallback{[&](blink::mojom::StreamDevicesSet,
+          blink::mojom::MediaStreamRequestResult r, void*) { media_result = r; }});
+  assert(dispatcher->processed == 1 &&
+         media_result == blink::mojom::MediaStreamRequestResult::OK);
+  host.before_unload_ = true;
+  media_result = blink::mojom::MediaStreamRequestResult::OK;
+  host.RequestMediaAccessPermission(
+      host.contents_.get(), content::MediaStreamRequest{},
+      content::MediaResponseCallback{[&](blink::mojom::StreamDevicesSet,
+          blink::mojom::MediaStreamRequestResult r, void*) { media_result = r; }});
+  assert(dispatcher->processed == 1 &&
+         media_result == blink::mojom::MediaStreamRequestResult::INVALID_STATE);
+  host.before_unload_ = false;
+  content::WebContents other_wc;
+  media_result = blink::mojom::MediaStreamRequestResult::OK;
+  host.RequestMediaAccessPermission(
+      &other_wc, content::MediaStreamRequest{},
+      content::MediaResponseCallback{[&](blink::mojom::StreamDevicesSet,
+          blink::mojom::MediaStreamRequestResult r, void*) { media_result = r; }});
+  assert(dispatcher->processed == 1 &&
+         media_result == blink::mojom::MediaStreamRequestResult::INVALID_STATE);
+  assert(host.CheckMediaAccessPermission(
+             nullptr, url::Origin{},
+             blink::mojom::MediaStreamType::DEVICE_VIDEO_CAPTURE) &&
+         dispatcher->checked == 1);
+  permissions::PermissionRequestManager prm;
+  permissions::PermissionRequestManager::instance = &prm;
+  permissions::PermissionRequestManager::expected_wc = host.contents_.get();
+  host.OnWidgetBoundsChanged(nullptr, gfx::Rect{});
+  assert(prm.anchor_updates == 1);
 }
 ''', "little_zan_host")
 print("LITTLE_ZAN_HOST_PASS keyboard slot-pressure cold/warm startup (Mock host)")
