@@ -293,16 +293,22 @@ else
   # Drain all background jobs before removing scratch dirs, even on early failure.
   trap 'wait 2>/dev/null || true; rm -rf "$GATE_DIR" "$TMP_BIN" "$LEAK_BIN" "$SELF_DIR"' EXIT
 
-  # On macOS CI (--macos-only skips step 1b), run the real Chrome v10+v11 CommonCrypto+sqlite3 and localStorage fixture tests.
+  # On macOS CI (--macos-only skips step 1b), run the real Chrome v10+v11 CommonCrypto+sqlite3 and localStorage fixture
+  # tests. They need none of the builds below, so they run beside them; they are drained before the leak measurement.
+  ARC_IMPORT_PID=""
   if [ "$STEPS" = macos ]; then
-    "${CXX:-clang++}" -std=c++20 -Wall -Wextra -Werror -Wunsafe-buffer-usage -fsanitize=address,undefined \
-      -fno-omit-frame-pointer -I"$ROOT/engine/overlay" "$ROOT/ui/scripts/arc_import_cookies_policy_test.cc" \
-      -lsqlite3 -o "$SELF_DIR/arc_import_cookies_policy_test"
-    "$SELF_DIR/arc_import_cookies_policy_test"
-    "${CXX:-clang++}" -std=c++20 -Wall -Wextra -Werror -Wunsafe-buffer-usage -fsanitize=address,undefined \
-      -fno-omit-frame-pointer -I"$ROOT/engine/overlay" "$ROOT/ui/scripts/arc_import_localstorage_policy_test.cc" \
-      -lsqlite3 -o "$SELF_DIR/arc_import_localstorage_policy_test"
-    "$SELF_DIR/arc_import_localstorage_policy_test"
+    (
+      set -euo pipefail
+      "${CXX:-clang++}" -std=c++20 -Wall -Wextra -Werror -Wunsafe-buffer-usage -fsanitize=address,undefined \
+        -fno-omit-frame-pointer -I"$ROOT/engine/overlay" "$ROOT/ui/scripts/arc_import_cookies_policy_test.cc" \
+        -lsqlite3 -o "$SELF_DIR/arc_import_cookies_policy_test"
+      "$SELF_DIR/arc_import_cookies_policy_test"
+      "${CXX:-clang++}" -std=c++20 -Wall -Wextra -Werror -Wunsafe-buffer-usage -fsanitize=address,undefined \
+        -fno-omit-frame-pointer -I"$ROOT/engine/overlay" "$ROOT/ui/scripts/arc_import_localstorage_policy_test.cc" \
+        -lsqlite3 -o "$SELF_DIR/arc_import_localstorage_policy_test"
+      "$SELF_DIR/arc_import_localstorage_policy_test"
+    ) >"$SELF_DIR/arc-import.out" 2>&1 &
+    ARC_IMPORT_PID=$!
   fi
 
   # Build and verify libzan_invar_gpu.dylib alongside the independent remote/shell cdylibs and AppKit harnesses.
@@ -345,8 +351,9 @@ else
   #    The long form (stretches of 400 rounds against 3 KB a round) runs after the short one when this branch
   #    changes one of LEAK_LONG_PATHS, and when that cannot be told (no merge base with origin/main here). It does
   #    not stand in for the short one: the smallest stretch is judged, and a step down that a 60-round stretch stays
-  #    clear of can sink a 400-round one under its limit. ZAN_LEAK_LONG=1 or 0 says so outright (CI does, from its
-  #    changed paths).
+  #    clear of can sink a 400-round one under its limit. Both run in the same process for each surface
+  #    (ZAN_LEAK_BOTH=1): the short form first, then the long one on the same warm window. ZAN_LEAK_LONG=1 or 0 says
+  #    so outright (CI does, from its changed paths).
   LEAK_LONG="${ZAN_LEAK_LONG:-}"
   if [ -z "$LEAK_LONG" ]; then
     if BASE="$(git -C "$ROOT" merge-base origin/main HEAD 2>/dev/null)"; then
@@ -361,7 +368,7 @@ else
     exit 1
   fi
 
-  # Overlap Pion tests, appkit_smoke (mostly waiting in pump()), and the 10 leak-gate self-checks,
+  # Overlap Pion tests, appkit_smoke (mostly waiting in pump()), and the 14 leak-gate self-checks,
   # then drain every background job before entering the formal leak measurement below.
   run_pion_tests >"$SELF_DIR/pion-tests.out" 2>&1 &
   PION_TEST_PID=$!
@@ -370,14 +377,15 @@ else
 
   #    First that the gate can fail, in a few rounds each: a setting that is not valid, a memory reading that fails
   #    (named by surface and stretch), and memory kept on one surface, which must fail that surface and no other.
-  #    The 6 instant arg-validation checks run side by side; the 4 dlopen/Cocoa-window checks run in bounded pairs
+  #    The 10 instant arg-validation checks run side by side; the 4 dlopen/Cocoa-window checks run in bounded pairs
   #    (max 2 at a time) so they overlap with appkit_smoke without flooding a 3-core runner with Metal processes.
   SELF_CHECKS=()
   leak_gate_fails() { # <exit code> <what its one FAIL line must hold> <settings...>
     local n="${#SELF_CHECKS[@]}"
     printf '%s\n%s\n%s\n' "$1" "$2" "${*:3}" >"$SELF_DIR/$n.want"
-    # (ZAN_LEAK_SURFACE= first: one set outside would measure one surface, and a check could pass or fail for that)
-    (rc=0; env ZAN_LEAK_SURFACE= "${@:3}" "$LEAK_BIN" "$DYLIB" >"$SELF_DIR/$n.out" 2>&1 || rc=$?
+    # (ZAN_LEAK_SURFACE=, ZAN_LEAK_LONG= and ZAN_LEAK_BOTH= first: one set outside, as CI sets ZAN_LEAK_LONG, would
+    # change what a check measures, and it could pass or fail for that)
+    (rc=0; env ZAN_LEAK_SURFACE= ZAN_LEAK_LONG= ZAN_LEAK_BOTH= "${@:3}" "$LEAK_BIN" "$DYLIB" >"$SELF_DIR/$n.out" 2>&1 || rc=$?
       echo "$rc" >"$SELF_DIR/$n.rc") &
     SELF_CHECKS+=("$!")
   }
@@ -401,6 +409,10 @@ else
     ZAN_LEAK_SELFTEST_KB=4096 ZAN_LEAK_SELFTEST_SURFACE="overlay"
   leak_gate_fails 80 "toast keeps at least" ZAN_LEAK_WARM=4 ZAN_LEAK_STRETCH=4 ZAN_LEAK_LIMIT_KB=1000 \
     ZAN_LEAK_SELFTEST_KB=4096 ZAN_LEAK_SELFTEST_SURFACE="toast"
+  leak_gate_fails 2 'ZAN_LEAK_BOTH=yes is not' ZAN_LEAK_BOTH=yes
+  leak_gate_fails 2 'ZAN_LEAK_BOTH=1 cannot be combined with' ZAN_LEAK_BOTH=1 ZAN_LEAK_LONG=1
+  leak_gate_fails 2 'ZAN_LEAK_BOTH=1 cannot be combined with' ZAN_LEAK_BOTH=1 ZAN_LEAK_STRETCH=10
+  leak_gate_fails 2 'ZAN_LEAK_BOTH=1 cannot be combined with' ZAN_LEAK_BOTH=1 ZAN_LEAK_LIMIT_KB=5
 
   # Ensure libzan_invar_gpu.dylib build + export check + mac_gpu_test.sh succeeded before remote_test.sh uses it.
   GPU_RC=0
@@ -427,13 +439,14 @@ else
   if [ "$SELF_FAILED" != 0 ]; then
     exit 1
   fi
-  if [ "${#SELF_CHECKS[@]}" != 10 ]; then
-    echo "ERROR: leak gate self-check: ${#SELF_CHECKS[@]} checks ran, want 10" >&2
+  if [ "${#SELF_CHECKS[@]}" != 14 ]; then
+    echo "ERROR: leak gate self-check: ${#SELF_CHECKS[@]} checks ran, want 14" >&2
     exit 1
   fi
-  echo "LEAK_GATE_SELF_CHECK_OK: 10/10 failed as they must"
+  echo "LEAK_GATE_SELF_CHECK_OK: 14/14 failed as they must"
 
-  # Drain appkit_smoke and Pion tests completely before formal leak measurements (0 background jobs allowed).
+  # Drain appkit_smoke, Pion tests and the arc_import tests completely before formal leak measurements (0 background
+  # jobs allowed).
   SMOKE_RC=0
   wait "$SMOKE_PID" || SMOKE_RC=$?
   cat "$SELF_DIR/appkit-smoke.out" 2>/dev/null || true
@@ -448,24 +461,47 @@ else
     echo "ERROR: Pion tests failed (exit $PION_TEST_RC)" >&2
     exit "$PION_TEST_RC"
   fi
+  if [ -n "$ARC_IMPORT_PID" ]; then
+    ARC_IMPORT_RC=0
+    wait "$ARC_IMPORT_PID" || ARC_IMPORT_RC=$?
+    cat "$SELF_DIR/arc-import.out" 2>/dev/null || true
+    if [ "$ARC_IMPORT_RC" != 0 ]; then
+      echo "ERROR: arc_import policy tests failed (exit $ARC_IMPORT_RC)" >&2
+      exit "$ARC_IMPORT_RC"
+    fi
+  fi
   #    Then the real measurement, each surface in a process of its own, side by side: phys_footprint is the process's
   #    own, so one surface's rounds are not in another's readings. Once all three have ended, each one's JSON line
   #    (and any FAIL line) is printed in turn, and any one that did not exit 0 fails this script with its exit code.
-  run_leak_gate_parallel() { # <ZAN_LEAK_LONG: 0 or 1>
-    local long="$1" surface n rc pids=() measure_rc=0
+  run_leak_gate_parallel() { # <mode: 0 (the short form) or both (the short form, then the long one)>
+    local mode="$1" surface n rc out pids=() measure_rc=0
     for surface in sidebar overlay toast; do
-      (rc=0; ZAN_LEAK_LONG="$long" ZAN_LEAK_SURFACE="$surface" "$LEAK_BIN" "$DYLIB" \
-        >"$SELF_DIR/measure-$long-$surface.out" 2>&1 || rc=$?; echo "$rc" >"$SELF_DIR/measure-$long-$surface.rc") &
+      if [ "$mode" = both ]; then
+        (rc=0; env ZAN_LEAK_LONG= ZAN_LEAK_BOTH=1 ZAN_LEAK_SURFACE="$surface" "$LEAK_BIN" "$DYLIB" \
+          >"$SELF_DIR/measure-$mode-$surface.out" 2>&1 || rc=$?; echo "$rc" >"$SELF_DIR/measure-$mode-$surface.rc") &
+      else
+        (rc=0; env ZAN_LEAK_LONG=0 ZAN_LEAK_BOTH= ZAN_LEAK_SURFACE="$surface" "$LEAK_BIN" "$DYLIB" \
+          >"$SELF_DIR/measure-$mode-$surface.out" 2>&1 || rc=$?; echo "$rc" >"$SELF_DIR/measure-$mode-$surface.rc") &
+      fi
       pids+=("$!")
     done
     for n in "${!pids[@]}"; do
       wait "${pids[$n]}" || true
     done
     for surface in sidebar overlay toast; do
-      rc="$(cat "$SELF_DIR/measure-$long-$surface.rc" 2>/dev/null || echo none)"
-      cat "$SELF_DIR/measure-$long-$surface.out" 2>/dev/null || true
+      rc="$(cat "$SELF_DIR/measure-$mode-$surface.rc" 2>/dev/null || echo none)"
+      out="$(cat "$SELF_DIR/measure-$mode-$surface.out" 2>/dev/null || true)"
+      [ -z "$out" ] || printf '%s\n' "$out"
+      # (both forms judged, or the run fails: a long form that silently did not run would pass)
+      if [ "$rc" = 0 ] && [ "$mode" = both ] && {
+        ! grep -qF -- "\"limit_kb_per_round\":10,\"warm\":${ZAN_LEAK_WARM:-100},\"stretch\":60," <<<"$out" ||
+          ! grep -qF -- "\"limit_kb_per_round\":3,\"warm\":${ZAN_LEAK_WARM:-100},\"stretch\":400," <<<"$out"
+      }; then
+        echo "ERROR: leak gate: $surface (ZAN_LEAK_BOTH=1) exited 0 without both the short form's and the long form's JSON line" >&2
+        rc=1
+      fi
       if [ "$rc" != 0 ]; then
-        echo "ERROR: leak gate: $surface (ZAN_LEAK_LONG=$long) exited $rc" >&2
+        echo "ERROR: leak gate: $surface (mode $mode) exited $rc" >&2
         if [ "$measure_rc" = 0 ]; then
           case "$rc" in ''|*[!0-9]*) measure_rc=1 ;; *) measure_rc="$rc" ;; esac
         fi
@@ -475,8 +511,9 @@ else
       exit "$measure_rc"
     fi
   }
-  run_leak_gate_parallel 0
   if [ "$LEAK_LONG" = "1" ]; then
-    run_leak_gate_parallel 1
+    run_leak_gate_parallel both
+  else
+    run_leak_gate_parallel 0
   fi
 fi
