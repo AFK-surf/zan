@@ -10,7 +10,6 @@ import "icons"
 import "json"
 import "lg"
 import "paint"
-import "pixels"
 import "shell_ui"
 import "signals"
 import "text"
@@ -797,11 +796,13 @@ fn arc_radio(p : view::View, on : () -> Bool) -> Unit {
 }
 
 ///| A pill that is a radio-style choice (for browser and profile selection).
-fn arc_choice_pill(g : view::View, icon : String, label : String, under : () -> String, on : () -> Bool, pick : () -> Unit, h~ : Double = 52.0) -> Unit {
+fn arc_choice_pill(g : view::View, icon : String, label : String, under : () -> String, on : () -> Bool, pick : () -> Unit, h~ : Double = 52.0, source_id~ : String = "") -> Unit {
   let _ = headless::toggle(g, headless::ToggleKind::Button, fn() { label }, on, fn(_) { pick() }, fn(p : view::View, tg : headless::Toggle) -> Unit {
     let _ = p.focus_ring(view::Live::By(fn() { let t = ui::tree_theme(); Some((t.focus_w, t.focus_gap, lg::surface_in(p).accent)) }))
     arc_pill_look(p, on, fn() { tg.hovered() }, h, fn(i : view::View) -> Unit {
-      if icon != "" {
+      if source_id != "" {
+        source_icon_view(i, fn() { source_id }, shell_ui::IC_MD)
+      } else if icon != "" {
         let _ = shell_ui::shell_icon(i, icon, size=shell_ui::IC_MD, color_by=fn() { lg::surface_in(i).ink })
       }
       arc_two_lines(i, fn() { label }, under, fn(s) { s.ink_secondary }, fn() { false })
@@ -922,16 +923,6 @@ fn arc_zan_mark(cx : Double, cy : Double, k : Double, ink : Int64) -> Array[pain
    paint::line([(cx - 8.25 * k, cy - 7.6 * k), (cx + 8.25 * k, cy - 7.6 * k), (cx - 8.25 * k, cy + 7.6 * k), (cx + 8.25 * k, cy + 7.6 * k)], width=2.2 * k, color=ink)]
 }
 
-///| Arc's mark (Simple Icons, CC0; 24 by 24): filled even-odd, it draws as the outline of Arc's ribbon `A`.
-let arc_mark : String = "M23.9371 8.5089c.1471-.7147.0367-1.4661-.3364-2.0967-.4203-.7094-1.1035-1.1876-1.9075-1.3506a2.9178 2.9178 0 0 0-.5623-.0578h-.0105c-1.3768 0-2.5329.988-2.8061 2.3385-.1629.7935-.4782 1.5607-.9196 2.2701a.263.263 0 0 1-.2363.1205.2627.2627 0 0 1-.2209-.1468l-2.8587-5.9906c-.3626-.762-1.0142-1.361-1.8235-1.5975-1.3873-.4099-2.8166.2838-3.4052 1.524L5.897 9.7333c-.0788.1629-.31.1576-.3784-.0053v-.0052a2.8597 2.8597 0 0 0-2.6642-1.7972c-.3784 0-.7515.0736-1.1088.2207-1.4714.6148-2.1283 2.349-1.5187 3.8203.557 1.3295 1.4714 2.5855 2.659 3.668.084.0788.1103.1997.063.3048l-.9563 2.0074c-.6727 1.4188-.1314 3.1477 1.2664 3.8571.4099.2049.846.31 1.298.31 1.1035 0 2.123-.6411 2.5959-1.6395l.825-1.7289a.254.254 0 0 1 .3048-.1366c1.0037.2732 2.0127.4204 3.0058.4204 1.1193 0 2.2229-.1682 3.2896-.4782a.2626.2626 0 0 1 .3101.1366l.8145 1.7131c.4834 1.0195 1.4924 1.7131 2.6169 1.7184.4572 0 .8986-.0999 1.3138-.3101 1.403-.7094 1.939-2.4435 1.2664-3.8676L19.875 15.787c-.0473-.1051-.0263-.226.0578-.3048 1.9864-1.8497 3.4525-4.2723 4.0043-6.9733ZM6.2121 20.0172a1.835 1.835 0 0 1-.6764.7622 1.8352 1.8352 0 0 1-.9788.2835c-.2733 0-.5518-.063-.8093-.1891-.9038-.4467-1.2454-1.5713-.8093-2.4804l.7935-1.6658c.0684-.1471.2575-.1997.3837-.1051.1681.1209.3415.2365.5202.3521.6989.4467 1.4293.825 2.1808 1.1351.1419.0578.205.2154.1419.352l-.7462 1.5555Zm5.0763-2.0442c-4.2092 0-8.6548-2.8534-10.1262-6.4951a1.8286 1.8286 0 0 1 1.009-2.3805c.2259-.0893.4571-.1366.683-.1366.7252 0 1.4084.431 1.6974 1.1456.9196 2.2806 4.0043 4.2092 6.7368 4.2092.4204 0 .8408-.042 1.256-.1156a.2643.2643 0 0 1 .2837.1419l1.3768 2.9007c.0683.1471-.0105.3205-.1629.3626-.8986.2365-1.8182.3678-2.7536.3678Zm-.599-4.9291.6358-1.3348c.0526-.1051.205-.1051.2575 0l.6201 1.3033c.042.0841-.0158.1891-.1051.2049-.268.0368-.536.0578-.7988.0578a5.0634 5.0634 0 0 1-.4887-.0263c-.1103-.0157-.1629-.1208-.1208-.2049Zm8.4604 7.8246a1.831 1.831 0 0 1-2.0329-.2788 1.8292 1.8292 0 0 1-.4316-.5778l-4.987-10.4836c-.0998-.2102-.3994-.2102-.4939 0l-1.545 3.2529a.2623.2623 0 0 1-.3205.1366c-1.051-.3626-2.0495-.9774-2.7904-1.7184a.2552.2552 0 0 1-.0473-.2943l3.3421-7.031c.1156-.247.2943-.4677.5203-.6201 1.051-.6884 2.2806-.2575 2.7378.7041l6.8577 14.4248c.4309.9144.0946 2.0389-.8093 2.4856Zm-1.4451-9.6481a.258.258 0 0 1 .0315-.2732c.783-1.0037 1.3558-2.1756 1.6028-3.421.1734-.867.9354-1.4714 1.7919-1.4714.1472 0 .2943.0158.4467.0526.9722.2417 1.5344 1.2507 1.3295 2.2333-.4835 2.3017-1.6816 4.3879-3.3159 6.0222-.1313.1314-.3468.0946-.4256-.0683l-1.4609-3.0742Z"
-
-///| Arc's mark `size` across, its top left at (x, y).
-fn arc_mark_shapes(ink : Int64, x : Double, y : Double, size : Double) -> Array[paint::Shape] {
-  let outlines = pixels::svg_path(arc_mark, 4.0)
-  for sub in outlines { for i in 0..<sub.0.length() { sub.0[i] = (if i % 2 == 0 { x } else { y }) + sub.0[i] * size / 24.0 } }
-  [paint::shape_of(outlines, fill=ink, even_odd=true)]
-}
-
 let arc_card_w : Double = 256.0
 let arc_art_h : Double = 112.0
 let arc_card_h : Double = 236.0
@@ -952,19 +943,12 @@ fn arc_art(ink : Int64, ground : Int64) -> Array[paint::Line] {
 }
 
 ///| The blueprint (source browser's mark, then Zan's): the card's top, and the window's first picture.
-fn arc_blueprint_for(p : view::View, is_arc : () -> Bool) -> Unit {
+fn arc_blueprint_for(p : view::View, source_id : () -> String) -> Unit {
   let _ = p.height(arc_art_h).width(arc_card_w).lines(fn() { arc_art(lg::surface_in(p).ink_secondary, lg::surface_in(p).card) })
-  p.show(is_arc, at_once=true, fn(m : view::View) -> Unit {
-    let _ = m.over(true).points(false).shapes(fn() { arc_mark_shapes(lg::surface_in(m).ink_secondary, 38.0, 34.0, 44.0) })
-  })
-  p.show(fn() { !is_arc() }, at_once=true, fn(m : view::View) -> Unit {
+  let _ = p.box(fn(m : view::View) -> Unit {
     let _ = m.over(true, edges=(Some(38.0), Some(34.0), None, None)).width(44.0).height(44.0).center().points(false)
-    let _ = shell_ui::shell_icon(m, shell_ui::ICON_GLOBE, size=28.0, color_by=fn() { lg::surface_in(m).ink_secondary })
+    source_icon_view(m, source_id, 44.0, fallback_size=28.0, fallback_ink=fn(s) { s.ink_secondary })
   })
-}
-
-fn arc_blueprint(p : view::View) -> Unit {
-  arc_blueprint_for(p, fn() { true })
 }
 
 ///| The wash: soft discs blurred into each other, light or dark as the window is.
@@ -1079,9 +1063,13 @@ fn arc_art_side(art : view::View, store : SidebarStore, aw : () -> Double, h : (
   })
   let cx = fn() { 40.0 + (aw() - 40.0) / 2.0 }
   let cy = fn() { h() * 0.5 }
-  let is_arc_visual = fn() {
+  let active_source_id = fn() -> String {
     let a = st()
-    if a.step == ARC_STEP_SOURCE { a.picked_source_id == "arc" } else { a.has_arc_data }
+    if a.step == ARC_STEP_SOURCE {
+      if a.picked_source_id != "" { a.picked_source_id } else { a.source_id }
+    } else {
+      a.source_id
+    }
   }
   art.show(fn() { step() == ARC_STEP_SOURCE || step() == ARC_STEP_PICK }, at_once=true, fn(p : view::View) -> Unit {
     let _ = p.over(true).points(false)
@@ -1091,7 +1079,7 @@ fn arc_art_side(art : view::View, store : SidebarStore, aw : () -> Double, h : (
       arc_bubble(p, fn() { cx() + ox }, fn() { cy() + oy }, br, ic, aw, h)
     }
     arc_float(p, fn() { cx() - arc_card_w / 2.0 }, fn() { cy() - arc_art_h / 2.0 }, arc_card_w, arc_art_h, 16.0, aw, h, fn(c : view::View) -> Unit {
-      arc_blueprint_for(c, is_arc_visual)
+      arc_blueprint_for(c, active_source_id)
     })
   })
   art.show(fn() { step() == ARC_STEP_KEYCHAIN }, at_once=true, fn(p : view::View) -> Unit {
@@ -1102,11 +1090,9 @@ fn arc_art_side(art : view::View, store : SidebarStore, aw : () -> Double, h : (
   })
   art.show(fn() { step() == ARC_STEP_IMPORT }, at_once=true, fn(p : view::View) -> Unit {
     let _ = p.over(true).points(false)
-    p.show(fn() { st().has_arc_data }, at_once=true, fn(m : view::View) -> Unit {
-      let _ = m.over(true).points(false).shapes(fn() { arc_mark_shapes(lg::surface_in(m).ink_secondary, cx() - 64.0, cy() - 8.0, 128.0) })
-    })
-    p.show(fn() { !st().has_arc_data }, at_once=true, fn(m : view::View) -> Unit {
-      let _ = m.over(true).points(false).lines(fn() { arc_zan_mark(cx(), cy() + 48.0, 1.8, lg::surface_in(m).ink_secondary) })
+    let _ = p.box(fn(m : view::View) -> Unit {
+      let _ = m.over_at(fn() { (Some(cx() - 32.0), Some(cy() + 24.0), None, None) }).width(64.0).height(64.0).center().points(false)
+      source_icon_view(m, fn() { st().source_id }, 64.0, fallback_size=40.0, fallback_ink=fn(s) { s.ink_secondary })
     })
     for i in 0..<4 {
       let _ = p.box(fn(d : view::View) -> Unit {
@@ -1212,13 +1198,13 @@ fn arc_steps(left : view::View, store : SidebarStore, close : () -> Unit) -> Uni
           else if s.profiles.length() > 1 { arc_plural(s.profiles.length(), "profile") }
           else if s.profiles.length() == 1 && s.profiles[0].name != "" { s.profiles[0].name }
           else { "Default" }
-        arc_choice_pill(cell, shell_ui::ICON_GLOBE, s.name, fn() { under }, fn() { picked_s.has(s.id) }, fn() {
+        arc_choice_pill(cell, "", s.name, fn() { under }, fn() { picked_s.has(s.id) }, fn() {
           let a = store.arc_import.get()
           let def_prof = if s.has_arc_data || s.profiles.length() == 0 { "" } else { s.profiles[0].id }
           picked_s.set([s.id])
           picked_p.set(if def_prof == "" { [] } else { [def_prof] })
           store.arc_import.set(ArcImport::{ ..a, picked_source_id: s.id, picked_profile_id: def_prof })
-        }, h=50.0)
+        }, h=50.0, source_id=s.id)
       })
       for s in sources {
         if s.profiles.length() > 1 {
@@ -1576,7 +1562,7 @@ pub fn build_arc_import_card(
     let _ = slot.over(true, edges=(None, None, Some(24.0), Some(24.0))).width(arc_card_w).moves_window(false)
     let _ = shell_ui::shell_card_rim(lg::surface_card_node(slot, fn(c : view::View) -> Unit {
       let _ = c.box(fn(art : view::View) -> Unit {
-        arc_blueprint_for(art, fn() { st().has_arc_data })
+        arc_blueprint_for(art, fn() { st().source_id })
         let _ = art.box(fn(x : view::View) -> Unit {
           let _ = x.over(true, edges=(None, Some(14.0), Some(14.0), None))
           let _ = shell_ui::sk_icon_button(x, fn() { "Close " + card_title() }, "", shell_ui::ICON_CLOSE, fn() { arc_put_away(store) })

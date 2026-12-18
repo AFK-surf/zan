@@ -933,3 +933,53 @@ test "Import Firefox family: source picker, multi-profile, Bookmarks/History onl
     t_otr.dispose()
   })
 }
+
+test "Import source icons: catalog coverage, unknown fallback, and blueprint switching" {
+  with_zan_test_globals(fn() {
+    // 1. Every catalog source (14/14) has a valid bundled PNG icon; unknown IDs have none.
+    let catalog : Array[String] = [
+      "arc", "chrome", "chrome-beta", "chrome-canary", "edge", "brave", "vivaldi",
+      "opera", "chromium", "dia", "firefox", "zen", "librewolf", "floorp",
+    ]
+    debug_assert(source_icon_ids().length() == 14, "14 catalog source icons")
+    for id in catalog {
+      debug_assert(source_icon_has(id), "catalog source has icon: " + id)
+      match source_icon_bytes(id) {
+        Some(png) => debug_assert(
+          png.length() > 64 && png[0] == b'\x89' && png[1] == b'P' && png[2] == b'N' && png[3] == b'G',
+          "valid PNG header for " + id,
+        )
+        None => debug_assert(false, "missing PNG bytes for " + id)
+      }
+    }
+    debug_assert(!source_icon_has("unknown-browser") && source_icon_bytes("unknown-browser") is None, "unknown source falls back to globe")
+
+    // 2. Source picker renders known sources with registered images, unknown source with globe fallback,
+    //    and clicking another source updates the blueprint selection cleanly in light & dark modes.
+    let multi = "{\"sourceId\":\"chrome\",\"sourceName\":\"Chrome\",\"family\":\"chromium\",\"profile\":\"Default\",\"profileName\":\"Personal\",\"hasArcData\":false,\"bookmarks\":10,\"history\":20,\"platform\":\"macos\",\"isDefaultBrowser\":false,\"sources\":[" +
+      "{\"id\":\"chrome\",\"name\":\"Chrome\",\"family\":\"chromium\",\"hasArcData\":false,\"profiles\":[{\"id\":\"Default\",\"name\":\"Personal\"}]}," +
+      "{\"id\":\"firefox\",\"name\":\"Firefox\",\"family\":\"firefox\",\"hasArcData\":false,\"profiles\":[{\"id\":\"ff.default\",\"name\":\"default\"}]}," +
+      "{\"id\":\"future-browser\",\"name\":\"Future Browser\",\"family\":\"chromium\",\"hasArcData\":false,\"profiles\":[{\"id\":\"Default\",\"name\":\"Default\"}]}" +
+      "]}"
+    for dark in [false, true] {
+      let tone = if dark { "dark" } else { "light" }
+      let calls : Array[(String, String)] = []
+      let (store, t) = ai_modal(21010 + (if dark { 1 } else { 0 }), dark, calls, found=multi, w=900.0, h=560.0)
+      debug_assert(store.arc_import.get().step == ARC_STEP_SOURCE && store.arc_import.get().picked_source_id == "chrome", tone + ": starts on chrome")
+      debug_assert(ui::has_image(source_icon_key("chrome")) && ui::has_image(source_icon_key("firefox")), tone + ": detected source icons registered")
+      debug_assert(!ui::has_image(source_icon_key("future-browser")), tone + ": unknown source does not register image")
+      ai_audit(t, "source-icons-chrome-" + tone)
+      // Switch to Firefox -> blueprint follows selected source.
+      t.click(.Button, label="Firefox")
+      t.run_for(150.0)
+      debug_assert(store.arc_import.get().picked_source_id == "firefox", tone + ": switched to firefox")
+      ai_audit(t, "source-icons-firefox-" + tone)
+      // Switch to unknown future source -> blueprint falls back to globe without fault.
+      t.click(.Button, label="Future Browser")
+      t.run_for(150.0)
+      debug_assert(store.arc_import.get().picked_source_id == "future-browser" && !ui::has_image(source_icon_key("future-browser")), tone + ": switched to unknown fallback")
+      ai_audit(t, "source-icons-unknown-" + tone)
+      t.dispose()
+    }
+  })
+}
