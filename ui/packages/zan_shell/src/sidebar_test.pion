@@ -5639,7 +5639,7 @@ test "PR #148 R2 Astra probes: ShouldCopyTabUrl NTP parity, fade-in first-frame 
     ts.assert_shadow_clip(sigma=2.5, include_viewport=true, label="pr148-r2-short-240x320-menu")
     ts.dispose()
 
-    // 4. 16-Space and 32-Space 240pt sidebar (too many for icons: dots) stay under default fanout_limit=64, never clip foot buttons, and switch Spaces from the dots
+    // 4. 16-Space and 32-Space 240pt sidebar (horizontally scrollable icon strip) stay under default fanout_limit=64, never clip foot buttons, and switch Spaces from visible icons
     for total_spaces in [16, 32] {
       let sp_calls : Array[String] = []
       let sp_store = SidebarStore::new(14810 + total_spaces, fn(m, p) { sp_calls.push(m + ":" + p) }, fn(_, _, _, _) { () })
@@ -5657,13 +5657,20 @@ test "PR #148 R2 Astra probes: ShouldCopyTabUrl NTP parity, fade-in first-frame 
       let (lx, _, lw, _) = tsp.get(view::Role::Button, label="Library").rect
       let (rx, _, _, _) = tsp.get(view::Role::Button, label="Create New").rect
       let (s0x, _, s0w, _) = tsp.get(view::Role::Button, label="Space S0").rect
-      // (five dots and no More Spaces: the smallest at the end says more lie beyond; the last one shown moves the
-      // window on)
       debug_assert(tsp.query(view::Role::Button, label="More Spaces") is None, "\{total_spaces} Spaces: no More Spaces button")
       let (s4x, _, s4w, _) = tsp.get(view::Role::Button, label="Space S4").rect
-      debug_assert(s4x >= lx + lw && s4x + s4w <= rx && tsp.query(view::Role::Button, label="Space S5") is None, "\{total_spaces} Spaces: Space S0..S4 inside the foot strip")
+      debug_assert(s0x >= lx + lw - 0.01 && s4x >= lx + lw - 0.01 && s4x + s4w <= rx + 0.01, "\{total_spaces} Spaces: visible slots S0..S4 inside the foot strip (\{s0x}, \{s4x}+\{s4w} in \{lx + lw}..\{rx})")
+      debug_assert(s0w >= shell_ui::SPACE_ICON_COMPACT_ICON, "\{total_spaces} Spaces: active compact scroll cell width >= 16pt (\{s0w})")
       tsp.click(view::Role::Button, label="Space S4")
-      debug_assert(sp_calls.contains("showProfileInWindow:{\"id\":\"Default\",\"spaceId\":\"s4\"}"), "\{total_spaces} Spaces: the last dot shown switches to Space S4")
+      debug_assert(sp_calls.contains("showProfileInWindow:{\"id\":\"Default\",\"spaceId\":\"s4\"}"), "\{total_spaces} Spaces: clicking Space S4 switches to it")
+      // Switching to the last Space stays under default fanout_limit=64 and scrolls it into view
+      sp_store.apply_snapshot(parse_snapshot_json(
+        "{\"windowId\":\"w-sp-\{total_spaces}\",\"activeProfileId\":\"Default\",\"activeSpaceId\":\"s\{total_spaces - 1}\",\"activeTabId\":1,\"activeUrl\":\"https://example.org/\",\"sidebarWidth\":240,\"spaces\":" + sp_json + ",\"tabs\":[{\"id\":1,\"title\":\"Home\",\"url\":\"https://example.org/\",\"spaceId\":\"s\{total_spaces - 1}\"}]}",
+      ))
+      tsp.run_for(500.0)
+      let (lastx, _, lastw, _) = tsp.get(view::Role::Button, label="Space S\{total_spaces - 1}").rect
+      debug_assert(lastx >= lx + lw - 0.5 && lastx + lastw <= rx + 0.5, "\{total_spaces} Spaces: active last Space scrolled into strip (\{lastx}..\{lastx + lastw} in \{lx + lw}..\{rx})")
+      debug_assert(tsp.fanout_faults().length() == 0, "\{total_spaces} Spaces: fanout <= 64 (\{tsp.fanout_faults().join(" | ")})")
       tsp.dispose()
     }
 
