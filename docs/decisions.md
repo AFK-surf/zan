@@ -1,0 +1,106 @@
+# Zan Decisions (ADR + PDR)
+
+Accepted architecture (ADR) and product (PDR) decisions. Read this before changing the existing architecture, packaging/release flow, or product interaction shape.
+
+| ID | Type | Title | Status | Date | Ref |
+|---|---|---|---|---|---|
+| ADR-001 | Arch | Prebuilt Chromium host + native Pion/Invar GPU shell over C ABI v1 | Accepted | 2026-12-08 | `docs/architecture.md` |
+| ADR-002 | Arch | macOS split remote UI host + GPU-process Metal replay | Accepted | 2026-12-17 | #590, #631, #640 |
+| ADR-003 | Arch | Standard Git patch queue replaces the JS patch applier | Accepted | 2026-12-12 | #378, #662 |
+| ADR-004 | Arch | Pure Pion updater + single-file Windows installer (`ZANSFX02`) | Accepted | 2026-12-18 | #706, #710, #712, #713 |
+| ADR-005 | Arch | Two-step macOS notarization + R2 release distribution | Accepted | 2026-12-18 | #716 |
+| ADR-006 | Arch | Layer ownership gate: zero silent Invar/Pion workarounds | Accepted | 2026-12-18 | `AGENTS.md` |
+| ADR-007 | Arch | Keep `zan_invar_view_win.cc` fallback until shared texture supports WARP | Accepted | 2026-12-18 | `zan_invar_texture_view_win.cc` |
+| PDR-001 | Product | Headerless Arc-style Peek card + floating right 3-disc rail | Accepted | 2026-12-16 | #620 |
+| PDR-002 | Product | Sidebar: Expanded/Hidden only; no icon rail, no right Web App sidebar | Accepted | 2026-12-16 | #580, #576 |
+| PDR-003 | Product | Native Arc-style top address toolbar + Little Zan link window | Accepted | 2026-12-17 | #601, #645 |
+| PDR-004 | Product | Reference-first UX parity + permanent exclusions | Accepted | 2026-12-18 | `AGENTS.md` |
+
+Rules:
+- Add an entry in the same PR that lands a new architecture, packaging/release, or product-shape decision; never renumber IDs.
+- A changed decision gets a new entry with `Supersedes: <ID>`; mark the old one `Superseded by <ID>` and leave its text intact.
+- Never revert an `Accepted` decision without explicit owner approval and a superseding entry.
+- Refs are PR numbers, commit SHAs on `main`, or repo paths only.
+
+---
+
+## ADR-001 — Prebuilt Chromium host + native Pion/Invar GPU shell over C ABI v1
+
+- **Status**: Accepted · **Date**: 2026-12-08 · **Ref**: `docs/architecture.md`, `engine/overlay/chrome/browser/ui/zan/zan_invar_abi.h`
+- **Decision**: The engine is a prebuilt upstream `//chrome` with a manifest-checked patch queue and C++ overlay. All Zan chrome (sidebar, top bar, Command Bar, Settings, NTP, Peek rail, toasts, menus, drag cards) is drawn by Pion + Invar directly on Metal / D3D11, loaded behind the versioned C ABI (`ZAN_INVAR_ABI_VERSION = 1`) with capability bits.
+- **Why**: UI and updater PRs iterate in minutes without compiling Chromium; one native renderer on every platform.
+- **Consequences**: No React, no WebUI, no Views-drawn custom UI. New host/shell features add a `ZAN_INVAR_CAP_*` bit so a host and an older/newer shell library degrade safely. Prefer reusing `shell_ui` primitives.
+
+## ADR-002 — macOS split remote UI host + GPU-process Metal replay
+
+- **Status**: Accepted · **Date**: 2026-12-17 · **Ref**: `d580248e` (#590), `9e2f2ec5` (#631), `a57096fb` (#640)
+- **Decision**: On macOS the browser process loads `libzan_remote.dylib` (input + frame encoding, one shared remote UI host for all surfaces); only the GPU process loads `libzan_invar_gpu.dylib` and replays frames on Metal. Every native UI surface routes through the shared GPU process, with per-surface GPU submissions.
+- **Why**: Keeps Metal work out of the browser process and matches Chromium's process model; one host instead of one per surface.
+- **Consequences**: Remote frame leases are decoupled from Viz scanout buffers (`a57096fb`). New macOS surfaces must go through the remote host, never a direct in-process Metal layer.
+
+## ADR-003 — Standard Git patch queue replaces the JS patch applier
+
+- **Status**: Accepted · **Date**: 2026-12-12 · **Ref**: `544a7ad8` (#378), `30278dcd` (#662), `engine/patches/manifest.json`
+- **Decision**: Chromium changes live as domain-scoped `git diff --full-index` patches `engine/patches/NNNN-*.patch` (currently `0001`–`0013`), applied with `git apply` by `engine/scripts/patch-manifest.mjs`; the manifest declares the patch order and the full upstream write surface. Chromium rolls replay the queue with Git (`engine/scripts/roll-chromium.mjs`).
+- **Why**: Standard, reviewable, all-or-nothing patches instead of string edits in `apply-patches.mjs`; rolls conflict in Git, not in a custom applier.
+- **Supersedes**: the node-entry applier `engine/scripts/apply-patches.mjs` (removed).
+- **Consequences**: Undeclared upstream writes fail `patch-manifest.mjs check` / `cold-check`. One patch per domain; keep logic in `engine/overlay/` and patches minimal.
+
+## ADR-004 — Pure Pion updater + single-file Windows installer (`ZANSFX02`)
+
+- **Status**: Accepted · **Date**: 2026-12-18 · **Ref**: `32563cea` (#706), `74121f4c` (#713), `c70a53d9` (#712), `cfc2e24d` (#710)
+- **Decision**: The updater, release tool and Windows installer are pure Pion (`updater/pion/` and `installer/ui/`). Windows ships one per-machine self-extracting installer (`ZANSFX02`), packed with zstd v0.3.0 at level 19 with a 32 MiB window.
+- **Why**: One language and toolchain for UI, updater and installer; smaller installer; no Go or NSIS toolchain in CI.
+- **Supersedes**: the Go updater (`32563cea`), WebUI Layer A shell update paths (`74121f4c`), the NSIS installer (`c70a53d9`).
+- **Consequences**: Do not reintroduce Go, NSIS or WebUI update code. Installer/updater changes are verified by the PF64 SFX acceptance suite.
+
+## ADR-005 — Two-step macOS notarization + R2 release distribution
+
+- **Status**: Accepted · **Date**: 2026-12-18 · **Ref**: `5c868206` (#716), `.github/workflows/release.yml`
+- **Decision**: Every release run signs and notarizes macOS in two separate bare `notarytool` steps (`Notarize Zan.app`, then `Notarize Zan.dmg`), as the org CI policy requires. Releases create a Git tag `v<version>`; binaries and `latest.json` are distributed from R2 (a GitHub Release is opt-in). Live publishing needs explicit owner approval.
+- **Why**: Notarization cannot be skipped by an input; R2 serves full and incremental feeds without GitHub Release limits.
+- **Consequences**: GCP builds are used only to update the Chromium host, batched into one Windows build (VM and disk destroyed after); never for ordinary PRs or compile checks.
+
+## ADR-006 — Layer ownership gate: zero silent Invar/Pion workarounds
+
+- **Status**: Accepted · **Date**: 2026-12-18 · **Ref**: `AGENTS.md` (Infra boundary)
+- **Decision**: Gaps in Invar or Pion are fixed upstream first. An unavoidable P0 stopgap must carry `// INFRA-WORKAROUND(invar|pion): <root cause & exit condition>` and is never copied into a second module.
+- **Why**: Silent workarounds fork platform behavior, hide framework bugs and outlive their cause.
+- **Consequences**: Every pion/invar pin bump retires the workarounds it supersedes; every PR review enforces the gate.
+
+## ADR-007 — Keep `zan_invar_view_win.cc` fallback until shared texture supports WARP
+
+- **Status**: Accepted · **Date**: 2026-12-18 · **Ref**: `engine/overlay/chrome/browser/ui/zan/zan_invar_view_win.cc`, `engine/overlay/chrome/browser/ui/zan/zan_invar_texture_view_win.cc`
+- **Decision**: The legacy Windows view path stays. `zan_invar_texture_view_win.cc` rejects attach when the context, adapter LUID or WARP software renderer check fails and falls back to it. Windows real-browser CI runs Chromium on WARP (`--use-angle=d3d11-warp`, `ui/scripts/real_browser/profiles.py`) and depends on that path.
+- **Why**: Removing the fallback would break Windows CI and software-rendered machines.
+- **Consequences**: Retire the fallback only after the shared-texture path is verified on hardware, WARP and LUID-mismatch configurations; record that as a superseding entry.
+
+## PDR-001 — Headerless Arc-style Peek card + floating right 3-disc rail
+
+- **Status**: Accepted · **Date**: 2026-12-16 · **Ref**: `c4454a2a` (#620)
+- **Decision**: Peek is a headerless card with 12pt rounded corners; Close, Open as Tab and Split View are three floating discs on a rail outside the card's right edge. Shift+Click link-origin zoom motion and page `beforeunload` are kept; Esc, `×`, scrim click and Cmd+W close directly with no second-confirmation pill.
+- **Why**: Matches real Arc; the header cost 41pt of page and duplicated the rail's controls.
+- **Supersedes**: the 41pt built-in top header (`25abe992`, `de5e2b36`).
+- **Consequences**: Do not bring the Peek top header back.
+
+## PDR-002 — Sidebar: Expanded/Hidden only; no icon rail, no right Web App sidebar
+
+- **Status**: Accepted · **Date**: 2026-12-16 · **Ref**: `39745378` (#580), `1c5f8de7` (#576)
+- **Decision**: The sidebar is either expanded (left, Arc-style) or hidden. The collapsed icon rail is disabled (`kCollapsedSidebarEnabled = false`; persisted `"icon_rail"` resolves to Arc) and its Settings rows are hidden. The right-hand Edge-style Web App sidebar is removed (ABI bit 7 stays reserved).
+- **Why**: Fewer sidebar modes to keep at Arc parity; one left sidebar layout.
+- **Supersedes**: icon rail on the right edge (`233f4622`); right Web App sidebar (`bcddf1f1`, `6f826fad`).
+- **Consequences**: Re-enabling the icon rail or a right sidebar needs a new PDR.
+
+## PDR-003 — Native Arc-style top address toolbar + Little Zan link window
+
+- **Status**: Accepted · **Date**: 2026-12-17 · **Ref**: `30880e18` (#601), `69fb97c0` (#645)
+- **Decision**: Browser windows host a native Arc-style top address toolbar drawn by the shell. Links opened from other apps go to Little Zan: a small window drawn on its Space's frame that zooms out of the link and stays in front of a starting Zan.
+- **Why**: Matches Arc's toolbar and external-link flow without WebUI.
+- **Consequences**: Toolbar and Little Zan stay native GPU surfaces in real Chromium windows.
+
+## PDR-004 — Reference-first UX parity + permanent exclusions
+
+- **Status**: Accepted · **Date**: 2026-12-18 · **Ref**: `AGENTS.md` (Reference & real-window parity, Clean-room), `ui/scripts/check-pr-budget.sh` (Widevine gate)
+- **Decision**: Real Arc and Zen behavior is the reference for UI and interaction; no "Inspired by Arc & Zen" copy in the product UI. Permanently out of scope: Widevine DRM, a built-in ad blocker, a 1Password onboarding UI, Chromium binary size slimming, and migrating legacy user-data directories.
+- **Why**: Copying proven behavior beats inventing it; the excluded items are owner decisions, not backlog.
+- **Consequences**: Clean-room only: never copy code from Kaze or restrictive browsers. Proposals for excluded items are declined unless a new PDR supersedes this one.
