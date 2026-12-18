@@ -2,6 +2,7 @@
 #define CHROME_BROWSER_UI_ZAN_ZAN_ARC_IMPORT_EXTRA_H_
 
 #include <cstdint>
+#include <map>
 #include <optional>
 #include <string>
 #include <vector>
@@ -59,7 +60,8 @@ std::vector<std::string> ArcProfiles(const base::FilePath& user_data);
 base::DictValue ReadArcExtras(const arc::BrowserSource& source,
                               const base::FilePath& root,
                               const std::string& profile_dir,
-                              bool quiet = false);
+                              bool quiet = false,
+                              std::map<std::string, base::FilePath>* ext_profiles_out = nullptr);
 
 }  // namespace zan
 

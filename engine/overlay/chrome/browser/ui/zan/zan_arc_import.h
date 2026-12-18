@@ -10,12 +10,14 @@
 
 #include "base/files/file_path.h"
 #include "base/functional/callback.h"
+#include "base/functional/callback_helpers.h"
 #include "base/memory/raw_ptr.h"
 #include "base/memory/scoped_refptr.h"
 #include "base/memory/weak_ptr.h"
 #include "base/scoped_observation.h"
 #include "base/values.h"
 #include "chrome/browser/profiles/profile_observer.h"
+#include "chrome/browser/ui/zan/zan_arc_import_extdata_policy.h"
 #include "chrome/browser/ui/zan/zan_arc_import_policy.h"
 #include "chrome/browser/ui/zan/zan_import_sources_policy.h"
 #include "components/password_manager/core/browser/password_store/password_store_consumer.h"
@@ -53,6 +55,7 @@ class ZanArcImport : public ui::SelectFileDialog::Listener,
   struct AddressWaiterDeleter {
     void operator()(AddressLoadWaiter* p) const;
   };
+  struct ExtDataRunData;
   struct SecretsBundle;
 
   // `on_progress`: the import's progress changed (the snapshot's `arcImportProgress`); must not run it in place.
@@ -123,13 +126,19 @@ class ZanArcImport : public ui::SelectFileDialog::Listener,
   // (after this), so the run answers now and lets go of the opened logins.
   void OnProfileWillBeDestroyed(Profile* profile) override;
   void QueueExtensions(const base::DictValue& params, Profile* profile, ReplyCallback reply);
+  void OnExtensionDataCopied(base::WeakPtr<Profile> profile,
+                             base::ScopedClosureRunner copy_guard,
+                             ReplyCallback reply,
+                             std::unique_ptr<ExtDataRunData> data);
   static void SetDefaultBrowser(ReplyCallback reply);
 
   void Replied(bool is_run, ReplyCallback reply, bool ok, const base::Value& result);
   std::string source_id_, run_id_;
   base::WeakPtr<Profile> active_profile_, source_profile_, run_profile_;
   std::set<std::string> preview_;
+  std::map<std::string, base::FilePath> preview_ext_profiles_;
   bool busy_ = false, updating_extensions_ = false, custom_root_ = false;
+  arc::ExtDataCopyGate copying_extension_data_;
   raw_ptr<const arc::BrowserSource> source_ = &arc::DefaultSource();
   std::string source_profile_dir_;
   base::FilePath root_;  // the folder of the StorableSidebar.json picked here, if any

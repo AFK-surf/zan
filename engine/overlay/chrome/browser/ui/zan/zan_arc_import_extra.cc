@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <map>
 #include <optional>
 #include <set>
 #include <string>
@@ -30,6 +31,7 @@
 #include "chrome/browser/ui/zan/zan_arc_import.h"
 #include "chrome/browser/ui/zan/zan_arc_import_autofill.h"
 #include "chrome/browser/ui/zan/zan_arc_import_cookies.h"
+#include "chrome/browser/ui/zan/zan_arc_import_extdata.h"
 #include "chrome/browser/ui/zan/zan_arc_import_extra_policy.h"
 #include "chrome/browser/ui/zan/zan_arc_import_firefox.h"
 #include "chrome/browser/ui/zan/zan_arc_import_indexeddb.h"
@@ -43,6 +45,8 @@
 #include "components/history/core/browser/history_types.h"
 #include "components/history/core/browser/url_row.h"
 #include "components/keyed_service/core/service_access_type.h"
+#include "components/version_info/version_info.h"
+#include "content/public/browser/storage_partition.h"
 #include "extensions/browser/extension_registry.h"
 #include "extensions/browser/extension_system.h"
 #include "extensions/browser/pending_extension_manager.h"
@@ -156,8 +160,11 @@ bool Query(const base::FilePath& file, base::cstring_view query, int64_t since, 
 }
 
 // The extensions of one Arc profile, a `__MSG_` name read from the extension's own manifest and default locale.
-void AddProfileExtensions(const base::FilePath& profile, std::vector<arc::Extension>& out) {
+void AddProfileExtensions(const base::FilePath& profile,
+                          std::vector<arc::Extension>& out,
+                          std::map<std::string, base::FilePath>* ext_profiles_out) {
   if (out.size() >= arc::kMaxExtensions) return;
+  const size_t before = out.size();
   std::vector<arc::Extension> found;
   for (const auto* file : {FILE_PATH_LITERAL("Secure Preferences"), FILE_PATH_LITERAL("Preferences")}) {
     if (const std::optional<arc::Json> prefs = ReadArcJson(profile.Append(file))) arc::AddExtensions(*prefs, found);
@@ -175,6 +182,11 @@ void AddProfileExtensions(const base::FilePath& profile, std::vector<arc::Extens
                                                   : std::nullopt;
     if (manifest) e.name = arc::LocalizedName(*manifest, messages ? &*messages : nullptr);
   });
+  if (ext_profiles_out) {
+    for (size_t i = before; i < out.size(); ++i) {
+      ext_profiles_out->emplace(out[i].id, profile);
+    }
+  }
 }
 
 // Blocking: recent visits for `source` (`profile_dir` empty: every profile) as history rows.
@@ -348,7 +360,8 @@ std::vector<std::string> ArcProfiles(const base::FilePath& user_data) {
 base::DictValue ReadArcExtras(const arc::BrowserSource& source,
                               const base::FilePath& root,
                               const std::string& profile_dir,
-                              bool quiet) {
+                              bool quiet,
+                              std::map<std::string, base::FilePath>* ext_profiles_out) {
   if (arc::IsFirefoxFamily(source)) {
     const FirefoxHistoryScan hist = CountFirefoxHistory(root, profile_dir, NowUs());
     const FirefoxPasswordsScan pw = CountFirefoxPasswords(root, profile_dir);
@@ -368,6 +381,7 @@ base::DictValue ReadArcExtras(const arc::BrowserSource& source,
     if (!ls.error.empty()) result.Set("localStorageError", ls.error);
     result.Set("indexedDbAvailable", false);
     result.Set("sitePermissions", 0);
+    result.Set("extensionDataAvailable", false);
     result.Set("extensions", base::ListValue());
     result.Set("platform", kPlatform);
     result.Set("isDefaultBrowser", shell_integration::GetDefaultBrowser() == shell_integration::IS_DEFAULT);
@@ -405,7 +419,7 @@ base::DictValue ReadArcExtras(const arc::BrowserSource& source,
                         history += std::max<int64_t>(s.ColumnInt64(0), 0);
                         return true;
                       });
-    AddProfileExtensions(profile, found);
+    AddProfileExtensions(profile, found, ext_profiles_out);
   }
   base::ListValue extensions;
   for (const arc::Extension& e : arc::FinishExtensions(std::move(found))) {
@@ -435,6 +449,9 @@ base::DictValue ReadArcExtras(const arc::BrowserSource& source,
   const SitePermissionsScanSummary sp = CountArcSitePermissions(source, user_data, profile_dir);
   result.Set("sitePermissions", sp.count);
   if (!sp.error.empty()) result.Set("sitePermissionsError", sp.error);
+  const ExtDataScanSummary ext_data = ProbeArcExtensionData(source, user_data, profiles);  // (existence probe only)
+  result.Set("extensionDataAvailable", ext_data.available);
+  if (!ext_data.error.empty()) result.Set("extensionDataError", ext_data.error);
   result.Set("extensions", std::move(extensions));
   result.Set("platform", kPlatform);
   result.Set("isDefaultBrowser", shell_integration::GetDefaultBrowser() == shell_integration::IS_DEFAULT);
@@ -639,6 +656,15 @@ void ZanArcImport::Respond(bool dismissed, uint64_t, std::string, base::DictValu
 }
 
 void ZanArcImport::QueueExtensions(const base::DictValue& params, Profile* profile, ReplyCallback reply) {
+  if (!copying_extension_data_.TryBegin()) {
+    std::move(reply).Run(false, base::Value("extension_data_busy"));
+    return;
+  }
+  base::ScopedClosureRunner copy_guard(base::BindOnce(
+      [](base::WeakPtr<ZanArcImport> self) {
+        if (self) self->copying_extension_data_.Finish();
+      },
+      weak_factory_.GetWeakPtr()));
   const base::ListValue* list = params.FindList("ids");
   std::vector<std::string> ids;
   bool strings = list != nullptr;
@@ -662,11 +688,64 @@ void ZanArcImport::QueueExtensions(const base::DictValue& params, Profile* profi
     std::move(reply).Run(false, base::Value("extensions_unavailable"));
     return;
   }
+
+  // Copy extension data on a blocking worker BEFORE queuing Web Store installs so Chromium never
+  // opens a live LevelDB store concurrently with our copy, and already-installed extensions are skipped.
+  const base::FilePath user_data = SourceUserDataDir(*source_, root_);
+  const base::FilePath fallback_profile = SourceProfilePath(user_data, source_profile_dir_);
+  std::vector<ExtDataCopyRequest> requests;
+  requests.reserve(ids.size());
+  for (const std::string& id : ids) {
+    const bool installed =
+        registry->GetExtensionById(id, extensions::ExtensionRegistry::EVERYTHING) != nullptr ||
+        pending->IsIdPending(id);
+    const auto it = preview_ext_profiles_.find(id);
+    const base::FilePath src_profile = it != preview_ext_profiles_.end() ? it->second : fallback_profile;
+    requests.push_back(ExtDataCopyRequest{id, src_profile, installed});
+  }
+  auto* partition = profile->GetDefaultStoragePartition();
+  const base::FilePath target_idb_dir =
+      partition && !partition->GetPath().empty() ? partition->GetPath().Append(FILE_PATH_LITERAL("IndexedDB"))
+                                                 : base::FilePath();
+  const arc::IndexedDbTargetMode target_mode = ActiveZanIndexedDbMode();
+  const int zan_major = version_info::GetMajorVersionNumberAsInt();
+  base::ThreadPool::PostTaskAndReplyWithResult(
+      FROM_HERE, {base::MayBlock(), base::TaskPriority::USER_VISIBLE, base::TaskShutdownBehavior::SKIP_ON_SHUTDOWN},
+      base::BindOnce(&CopyArcExtensionData, source_.get(), user_data, std::move(requests), profile->GetPath(),
+                     target_idb_dir, target_mode, zan_major),
+      base::BindOnce(&ZanArcImport::OnExtensionDataCopied, weak_factory_.GetWeakPtr(), profile->GetWeakPtr(),
+                     std::move(copy_guard), std::move(reply)));
+}
+
+void ZanArcImport::OnExtensionDataCopied(base::WeakPtr<Profile> profile_weak,
+                                         base::ScopedClosureRunner copy_guard,
+                                         ReplyCallback reply,
+                                         std::unique_ptr<ExtDataRunData> data) {
+  copy_guard.RunAndReset();
+  Profile* profile = profile_weak.get();
+  if (!profile || profile->ShutdownStarted() ||
+      profile->lifecycle_state() != Profile::LifecycleState::kRegistered) {
+    std::move(reply).Run(false, base::Value("profile_not_ready"));
+    return;
+  }
+  auto* system = extensions::ExtensionSystem::Get(profile);
+  extensions::PendingExtensionManager* pending = extensions::PendingExtensionManager::Get(profile);
+  extensions::ExtensionUpdater* updater = extensions::ExtensionUpdater::Get(profile);
+  extensions::ExtensionRegistry* registry = extensions::ExtensionRegistry::Get(profile);
+  if (!system || !system->is_ready() || !pending || !updater || !updater->enabled() || !registry) {
+    std::move(reply).Run(false, base::Value("extensions_unavailable"));
+    return;
+  }
+  if (!data) {
+    data = std::make_unique<ExtDataRunData>();
+    data->status = arc::ExtDataStatus::kCopyFailed;
+  }
+
   // From the Chrome Web Store's update URL, as an acknowledged external install (so it stays on), then fetched now.
   extensions::ExtensionUpdater::CheckParams check;
   check.install_immediately = true;
   check.fetch_priority = extensions::DownloadFetchPriority::kForeground;
-  for (const std::string& id : ids) {
+  for (const std::string& id : data->install_ids) {
     if (!registry->GetExtensionById(id, extensions::ExtensionRegistry::EVERYTHING) && !pending->IsIdPending(id) &&
         pending->AddFromExternalUpdateUrl(id, std::string(), extension_urls::GetWebstoreUpdateUrl(),
                                           extensions::mojom::ManifestLocation::kExternalPrefDownload,
@@ -678,7 +757,10 @@ void ZanArcImport::QueueExtensions(const base::DictValue& params, Profile* profi
   if (queued > 0) {
     // Consume submitted choices before calling into the updater. A second click
     // cannot enqueue them again, even if CheckNow finishes synchronously.
-    for (const auto& id : check.ids) preview_.erase(id);
+    for (const auto& id : check.ids) {
+      preview_.erase(id);
+      preview_ext_profiles_.erase(id);
+    }
     if (source_profile_.get() == profile && !profile->ShutdownStarted() &&
         profile->lifecycle_state() == Profile::LifecycleState::kRegistered && g_browser_process &&
         !g_browser_process->IsShuttingDown() && system->is_ready() && updater->enabled()) {
@@ -693,7 +775,18 @@ void ZanArcImport::QueueExtensions(const base::DictValue& params, Profile* profi
       updater->CheckNow(std::move(check));
     }
   }
-  std::move(reply).Run(true, base::Value(base::DictValue().Set("queued", queued)));
+  const arc::ExtDataSummary summary = arc::SummarizeExtData(data->status, data->idb_version_status, data->tally);
+  base::DictValue out;
+  out.Set("queued", queued);
+  out.Set("extensionDataImported", data->tally.extensions_imported);
+  out.Set("extensionDataSkippedInstalled", data->tally.extensions_skipped_installed);
+  out.Set("extensionDataSkippedExisting", data->tally.extensions_skipped_existing);
+  out.Set("extensionDataSkipped", data->tally.SkippedOther());
+  out.Set("extensionDataFailed", data->tally.extensions_failed);
+  out.Set("extensionDataLimitReached", data->tally.limit_reached);
+  if (!summary.error.empty()) out.Set("extensionDataError", summary.error);
+  if (!summary.idb_error.empty()) out.Set("extensionDataIdbError", summary.idb_error);
+  std::move(reply).Run(true, base::Value(std::move(out)));
 }
 
 void ZanArcImport::SetDefaultBrowser(ReplyCallback reply) {

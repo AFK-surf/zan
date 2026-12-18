@@ -61,6 +61,7 @@ struct ZanArcImport::Scan {
   bool full_disk_access_required = false;
   std::vector<arc::Pref> prefs;
   base::DictValue extras;  // history, extensions and platform capabilities
+  std::map<std::string, base::FilePath> ext_profiles;
 };
 
 namespace {
@@ -327,7 +328,7 @@ std::unique_ptr<ZanArcImport::Scan> ReadScan(const arc::BrowserSource* source,
       }
     }
     scan->prefs = ReadSafePrefs(user_data.Append(FILE_PATH_LITERAL("Default")));
-    if (extras) scan->extras = ReadArcExtras(*source, root, "", quiet);
+    if (extras) scan->extras = ReadArcExtras(*source, root, "", quiet, &scan->ext_profiles);
     return scan;
   }
 
@@ -398,7 +399,7 @@ std::unique_ptr<ZanArcImport::Scan> ReadScan(const arc::BrowserSource* source,
   if (kinds.search_engines && !quiet) {
     scan->search_engines_error = ReadChromiumSearchEngines(*source, root, profile_dir, scan->assets.engines);
   }
-  if (extras) scan->extras = ReadArcExtras(*source, root, profile_dir, quiet);
+  if (extras) scan->extras = ReadArcExtras(*source, root, profile_dir, quiet, &scan->ext_profiles);
   return scan;
 }
 
@@ -576,6 +577,7 @@ void ZanArcImport::ProfileChanged(Profile* active) {
   custom_root_ = false;
   root_ = {};
   preview_.clear();
+  preview_ext_profiles_.clear();
   if (pick_reply_) FileSelectionCanceled();
 }
 
@@ -594,6 +596,7 @@ void ZanArcImport::Scanned(ReplyCallback reply, std::unique_ptr<Scan> scan) {
     source_ = scan->source;
     source_profile_dir_ = scan->profile_dir;
     root_ = scan->root;
+    preview_ext_profiles_ = std::move(scan->ext_profiles);
     if (const auto* list = scan->extras.FindList("extensions")) {
       for (const auto& item : *list) {
         if (const auto* id = item.GetDict().FindString("id")) preview_.insert(*id);
@@ -608,7 +611,8 @@ void ZanArcImport::Handle(const std::string& method, const base::DictValue& para
                           const base::ListValue& favorites, gfx::NativeWindow window,
                           content::WebContents* contents, ReplyCallback reply) {
   ZanSharedStore* store = ZanSharedStore::GetInstance();
-  const bool busy = busy_ || (method == "arcImportExtensions" && updating_extensions_);
+  const bool busy =
+      busy_ || (method == "arcImportExtensions" && (updating_extensions_ || copying_extension_data_.in_flight));
   if (busy || !store || !g_browser_process || g_browser_process->IsShuttingDown() ||
       !profile || profile->ShutdownStarted()) {
     std::move(reply).Run(false, base::Value(busy ? "busy" : "unavailable"));
@@ -624,6 +628,7 @@ void ZanArcImport::Handle(const std::string& method, const base::DictValue& para
                          std::move(reply));
   if (method == "arcImportScan") {
     preview_.clear();
+    preview_ext_profiles_.clear();
     const bool quiet = params.FindBool("quiet").value_or(false);
     const std::string* req_src = params.FindString("source");
     const std::string* req_prof = params.FindString("profile");
@@ -700,6 +705,7 @@ void ZanArcImport::Handle(const std::string& method, const base::DictValue& para
                         }, std::move(reply)));
   } else {
     preview_.clear();
+    preview_ext_profiles_.clear();
     ClearDialog();
     dialog_ = ui::SelectFileDialog::Create(this, std::make_unique<ChromeSelectFilePolicy>(contents));
     if (!dialog_) {

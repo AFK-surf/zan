@@ -119,6 +119,18 @@ pub struct ArcImport {
   pub addresses_error : String
   pub search_engines_error : String
   pub fda_required : Bool
+  pub ext_data_available : Bool
+  pub ext_data_error : String
+  pub ext_data_idb_error : String
+  pub ext_replied : Bool
+  pub ext_pending_count : Int
+  pub ext_queued : Int
+  pub ext_data_imported : Int
+  pub ext_data_skipped_installed : Int
+  pub ext_data_skipped_existing : Int
+  pub ext_data_skipped : Int
+  pub ext_data_failed : Int
+  pub ext_data_limit_reached : Bool
   ///| Set as the default browser: 0 not asked, 1 asking, 2 done, 3 Windows' settings opened for it, 4 not yet (a Mac's
   ///| question said no to: it can be asked again).
   pub made_default : Int
@@ -145,7 +157,10 @@ pub fn arc_import_idle() -> ArcImport {
     cookies_skipped: 0, cookies_skipped_app_bound: 0, cookies_skipped_container: 0, cookies_error: "", local_storage_available: false,
     local_storage_entries: 0, local_storage_skipped: 0, local_storage_error: "", local_storage_limit_reached: false,
     local_storage_legacy: false, indexed_db_available: false, indexed_db_skipped: 0, indexed_db_non_default_skipped: 0, indexed_db_error: "",
-    indexed_db_limit_reached: false, bookmarks_error: "", history_error: "", site_permissions_error: "", spaces_error: "", addresses_existing: 0, addresses_error: "", search_engines_error: "", fda_required: false, made_default: 0,
+    indexed_db_limit_reached: false, bookmarks_error: "", history_error: "", site_permissions_error: "", spaces_error: "", addresses_existing: 0, addresses_error: "", search_engines_error: "", fda_required: false,
+    ext_data_available: false, ext_data_error: "", ext_data_idb_error: "", ext_replied: false, ext_pending_count: 0,
+    ext_queued: 0, ext_data_imported: 0, ext_data_skipped_installed: 0, ext_data_skipped_existing: 0,
+    ext_data_skipped: 0, ext_data_failed: 0, ext_data_limit_reached: false, made_default: 0,
     source_id: "arc", source_name: "Arc", source_family: "chromium", profile_id: "", profile_name: "", has_arc_data: true,
     keychain_service: "Arc Safe Storage", sources: [], picked_source_id: "", picked_profile_id: "",
   }
@@ -445,6 +460,44 @@ fn arc_idb_short_reason(code : String) -> String {
   else { "databases failed" }
 }
 
+fn arc_ext_data_partial(a : ArcImport) -> Bool {
+  a.ext_data_error != "" || a.ext_data_idb_error != "" || a.ext_data_failed > 0 || a.ext_data_limit_reached
+}
+
+fn arc_ext_done_sentence(a : ArcImport) -> String {
+  if !a.ext_replied {
+    if a.ext_pending_count > 0 && a.ext_data_available {
+      return " Installing " + arc_plural(a.ext_pending_count, "extension") + "…"
+    }
+    return ""
+  }
+  let partial = arc_ext_data_partial(a)
+  let poss = fn(n : Int) { if n == 1 { "its" } else { "their" } }
+  let poss_cap = fn(n : Int) { if n == 1 { "Its" } else { "Their" } }
+  if a.ext_queued > 0 && a.ext_data_imported > 0 {
+    let base = if a.ext_data_imported >= a.ext_queued {
+      " Installing " + arc_plural(a.ext_queued, "extension") + " with " + poss(a.ext_queued) + " saved data."
+    } else {
+      " Installing " + arc_plural(a.ext_queued, "extension") + ", " + arc_num(a.ext_data_imported) + " with " + poss(a.ext_data_imported) + " saved data."
+    }
+    if partial { base + " Some extension data couldn’t be copied." } else { base }
+  } else if a.ext_queued > 0 && a.ext_data_error == "extension_data_permission_denied" {
+    " Installing " + arc_plural(a.ext_queued, "extension") + ". " + poss_cap(a.ext_queued) + " saved data was skipped because permission was denied."
+  } else if a.ext_queued > 0 && (a.ext_data_error == "extension_data_source_newer" || a.ext_data_idb_error == "indexed_db_source_newer") {
+    " Installing " + arc_plural(a.ext_queued, "extension") + ". " + poss_cap(a.ext_queued) + " databases were skipped because " + a.source_name + " is newer than Zan."
+  } else if a.ext_queued > 0 && partial {
+    " Installing " + arc_plural(a.ext_queued, "extension") + ". Some extension data couldn’t be imported."
+  } else if a.ext_queued > 0 {
+    " Installing " + arc_plural(a.ext_queued, "extension") + "."
+  } else if a.ext_data_skipped_installed > 0 {
+    " Selected extensions are already installed in Zan."
+  } else if a.ext_data_error != "" {
+    " Extensions could not be installed."
+  } else {
+    ""
+  }
+}
+
 fn arc_kind_value(c : ArcCounts, key : String) -> String {
   if key == "spaces" { arc_plural(c.spaces, "Space") + " · " + arc_plural(c.pinned, "tab") }
   else if key == "cookies" {
@@ -703,7 +756,10 @@ pub fn arc_import_next(store : SidebarStore, close : () -> Unit) -> Unit {
     let ids : Array[String] = []
     for e in a.extensions { if !store.arc_ext_off.peek(e.0) && ids.length() < 50 { ids.push(e.0) } }
     if ids.length() > 0 {
-      arc_set(store, ArcImport::{ ..a, step: ARC_STEP_DONE }, "arcImportExtensions", json::to_string(ArcExtensionParams::{ ids, }))
+      arc_set(store, ArcImport::{ ..a, step: ARC_STEP_DONE, ext_replied: false, ext_pending_count: ids.length(),
+        ext_queued: 0, ext_data_imported: 0, ext_data_skipped_installed: 0, ext_data_skipped_existing: 0,
+        ext_data_skipped: 0, ext_data_failed: 0, ext_data_limit_reached: false,
+        ext_data_error: "", ext_data_idb_error: "" }, "arcImportExtensions", json::to_string(ArcExtensionParams::{ ids, }))
     }
   } else if a.step == ARC_STEP_DONE {
     arc_put_away(store)
@@ -714,7 +770,31 @@ pub fn arc_import_next(store : SidebarStore, close : () -> Unit) -> Unit {
 ///| The host's answer to `arcImportScan` / `arcImportPick` / `arcImportRun` / `setDefaultBrowser`.
 pub fn arc_import_reply(store : SidebarStore, method : String, ok : Bool, payload : String) -> Unit {
   let cur = store.arc_import.get()
-  if method == "arcImportDismiss" || method == "arcImportExtensions" || method == "arcImportOpenFullDiskAccess" || cur.phase == ARC_HIDDEN {
+  if method == "arcImportDismiss" || method == "arcImportOpenFullDiskAccess" || cur.phase == ARC_HIDDEN {
+    return
+  }
+  if method == "arcImportExtensions" {
+    let v = json::parse(payload).unwrap_or(json::JsonValue::JNull)
+    let code = json::as_str(v).unwrap_or("")
+    let said = fn(key : String) { json::as_str(json::obj_get(v, key).unwrap_or(json::JsonValue::JNull)).unwrap_or("") }
+    let ext_err = if !ok {
+      if code != "" { code } else if said("extensionDataError") != "" { said("extensionDataError") } else { "extension_data_copy_failed" }
+    } else { said("extensionDataError") }
+    let limit = json::as_bool(json::obj_get(v, "extensionDataLimitReached").unwrap_or(json::JsonValue::JNull)).unwrap_or(false)
+    store.arc_import.set(ArcImport::{
+      ..cur,
+      ext_replied: true,
+      ext_pending_count: 0,
+      ext_queued: if ok { arc_count(v, "queued") } else { 0 },
+      ext_data_imported: if ok { arc_count(v, "extensionDataImported") } else { 0 },
+      ext_data_skipped_installed: if ok { arc_count(v, "extensionDataSkippedInstalled") } else { 0 },
+      ext_data_skipped_existing: if ok { arc_count(v, "extensionDataSkippedExisting") } else { 0 },
+      ext_data_skipped: if ok { arc_count(v, "extensionDataSkipped") } else { 0 },
+      ext_data_failed: if ok { arc_count(v, "extensionDataFailed") } else { 0 },
+      ext_data_limit_reached: ok && limit,
+      ext_data_error: ext_err,
+      ext_data_idb_error: if ok { said("extensionDataIdbError") } else { "" },
+    })
     return
   }
   if method == "setDefaultBrowser" {
@@ -861,6 +941,8 @@ pub fn arc_import_reply(store : SidebarStore, method : String, ok : Bool, payloa
     let sp_err = said("spacesError")
     let addr_err = said("addressesError")
     let se_err = said("searchEnginesError")
+    let ext_data_avail = json::as_bool(json::obj_get(v, "extensionDataAvailable").unwrap_or(json::JsonValue::JNull)).unwrap_or(false)
+    let ext_data_err = said("extensionDataError")
     store.arc_off.set([])
     store.arc_ext_off.set([])
     store.arc_import.set(ArcImport::{
@@ -875,6 +957,9 @@ pub fn arc_import_reply(store : SidebarStore, method : String, ok : Bool, payloa
       bookmarks_error: bm_err, history_error: hist_err, pw_error: said("passwordsError"),
       site_permissions_error: said("sitePermissionsError"), spaces_error: sp_err,
       addresses_existing: 0, addresses_error: addr_err, search_engines_error: se_err, fda_required,
+      ext_data_available: ext_data_avail, ext_data_error: ext_data_err, ext_data_idb_error: "",
+      ext_replied: false, ext_pending_count: 0, ext_queued: 0, ext_data_imported: 0, ext_data_skipped_installed: 0,
+      ext_data_skipped_existing: 0, ext_data_skipped: 0, ext_data_failed: 0, ext_data_limit_reached: false,
       sources, picked_source_id, picked_profile_id,
     })
   }
@@ -1738,8 +1823,9 @@ fn arc_steps(left : view::View, store : SidebarStore, close : () -> Unit) -> Uni
     let spaces_msg = if a.spaces_error != "" { " " + arc_spaces_sentence(a.spaces_error) } else { "" }
     let addr = if a.addresses_error != "" { " " + arc_addresses_sentence(a.addresses_error) } else { "" }
     let se = if a.search_engines_error != "" { " " + arc_search_engines_sentence(a.search_engines_error) } else { "" }
-    let head = if s != "" { "Imported " + s + "." } else if spaces_msg == "" && pw == "" && ck == "" && ck_container == "" && ls == "" && idb == "" && bm == "" && hist == "" && sp == "" && addr == "" && se == "" { "Zan is ready when you are." } else { "" }
-    (head + spaces_msg + pw + addr + ck + ls + idb + sp + bm + hist + se + ck_container).trim()
+    let ext = arc_ext_done_sentence(a)
+    let head = if s != "" { "Imported " + s + "." } else if spaces_msg == "" && pw == "" && ck == "" && ck_container == "" && ls == "" && idb == "" && bm == "" && hist == "" && sp == "" && addr == "" && se == "" && ext == "" { "Zan is ready when you are." } else { "" }
+    (head + spaces_msg + pw + addr + ck + ls + idb + sp + bm + hist + se + ck_container + ext).trim()
   }, fn(b : view::View) -> Unit {
     b.show(fn() { !st().is_default }, at_once=true, fn(r : view::View) -> Unit {
       let set = fn() { st().made_default == 2 }

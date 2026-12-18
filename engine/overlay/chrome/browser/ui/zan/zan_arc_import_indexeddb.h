@@ -23,6 +23,45 @@ struct IndexedDbScanSummary {
   std::string error;  // empty when ok or missing; independent reason code otherwise
 };
 
+// Shared atomic directory-tree copy primitives (no symlinks, skips `LOCK`, before/after snapshot check,
+// same-filesystem `.zan-import-*` staging, all-or-nothing rename + rollback, stale temp cleanup).
+// Reused by both site IndexedDB import and Chromium extension data import.
+enum class TreeScanStatus {
+  kOk,
+  kOverLimit,
+  kError,
+};
+
+enum class DirCopyResult {
+  kOk,
+  kChanged,
+  kFailed,
+};
+
+struct DirCopyPair {
+  base::FilePath src;
+  base::FilePath tmp;
+  base::FilePath fin;
+};
+
+TreeScanStatus ScanImportDirTree(const base::FilePath& root_dir,
+                                 size_t max_files,
+                                 size_t max_bytes,
+                                 size_t& file_count_out,
+                                 size_t& total_bytes_out,
+                                 bool& has_sqlite_db_file_out);
+
+DirCopyResult StageAndCommitDirCopies(const std::vector<DirCopyPair>& pairs, size_t max_files, size_t max_bytes);
+
+void CleanupStaleImportTempDirs(const base::FilePath& target_dir);
+
+arc::IndexedDbTargetMode ActiveZanIndexedDbMode();
+
+arc::IndexedDbStatus ReadSourceIndexedDbVersionStatus(const arc::BrowserSource& source,
+                                                      const base::FilePath& user_data,
+                                                      const base::FilePath& profile_path,
+                                                      int zan_chromium_major);
+
 // Blocking, never asks for Keychain/DPAPI and never enumerates or copies database files:
 // probes whether `<profile>/IndexedDB/` exists and contains at least one origin directory.
 IndexedDbScanSummary ProbeArcIndexedDb(const arc::BrowserSource& source,
