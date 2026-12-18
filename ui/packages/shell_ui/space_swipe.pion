@@ -59,6 +59,9 @@ pub struct ShellSpaceSwipe {
   // (how far the fingers went across, the wheel's own way: above 0 toward the next Space)
   priv mut raw : Double
   priv mut width : Double
+  // (haptic state per swipe gesture: crossed commit threshold, or hit rubber-band wall toward no Space)
+  priv mut crossed : Bool
+  priv mut wall_hit : Bool
 }
 
 ///| A sweep of `model`'s Spaces, at rest.
@@ -74,6 +77,8 @@ pub fn ShellSpaceSwipe::new(model : ShellModel) -> ShellSpaceSwipe {
     wait_cancel: space_swipe_never,
     raw: 0.0,
     width: 0.0,
+    crossed: false,
+    wall_hit: false,
   }
 }
 
@@ -265,6 +270,8 @@ fn ShellSpaceSwipe::attach(
       self.width = w
       self.snap_to = ""
       self.from.set(from)
+      self.crossed = false
+      self.wall_hit = false
       // (caught as it springs back: from where it is)
       let x = self.way.value_at(pager.cause_at())
       self.raw = if x.abs() < w { 0.0 - x } else { 0.0 }
@@ -276,15 +283,36 @@ fn ShellSpaceSwipe::attach(
       let pid = if step == 0 { "" } else { space_swipe_beside(model, self.from.get(), step) }
       self.peek.set((pid, step))
       self.way.put(space_swipe_follow(self.raw, pid != "", self.width))
+      if pid != "" {
+        let past = self.raw.abs() >= SPACE_SWIPE_COMMIT * self.width
+        if past && !self.crossed {
+          self.crossed = true
+          ui::haptic(ui::Haptic::TextHandleMove)
+        } else if !past && self.crossed {
+          self.crossed = false
+        }
+      } else if step != 0 {
+        self.crossed = false
+        if !self.wall_hit && self.raw.abs() >= self.width * SPACE_SWIPE_STRETCH {
+          self.wall_hit = true
+          ui::haptic(ui::Haptic::TextHandleMove)
+        }
+      }
     },
     fn(v : Double, lifted : Bool) -> Unit {
       let raw = self.raw
+      let was_crossed = self.crossed
       let (pid, step) = self.peek.get()
       self.raw = 0.0
+      self.crossed = false
+      self.wall_hit = false
       let from = self.from.get()
       // (the Space beside still there and still beside it, the Space it began on still the one shown)
       let ok = pid != "" && model.active_space_id() == from && space_swipe_beside(model, from, step) == pid
       if lifted && ok && space_swipe_commits(raw, v, self.width) {
+        if !was_crossed {
+          ui::haptic(ui::Haptic::Confirm)
+        }
         // (on to the Space beside at the speed the fingers let go, the host asked for it at once)
         (self.wait_cancel)()
         self.landed.set(pid)
