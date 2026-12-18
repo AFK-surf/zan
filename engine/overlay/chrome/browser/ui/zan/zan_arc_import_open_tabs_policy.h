@@ -44,7 +44,6 @@ inline constexpr uint8_t kCmdSetPinnedState = 12;
 inline constexpr uint8_t kCmdTabClosed = 16;
 inline constexpr uint8_t kCmdWindowClosed = 17;
 inline constexpr uint8_t kCmdNavPruned = 24;
-inline constexpr std::string_view kMozLz4Magic("mozLz40\0", 8);
 
 enum class OpenTabsStatus {
   kOk, kMissing, kPermissionDenied, kEncrypted, kUnsupportedVersion, kRunningIncomplete, kReadFailed,
@@ -315,10 +314,10 @@ inline OpenTabsParseResult ParseChromiumSession(std::string_view bytes, bool sou
 }
 
 // Decompresses a Mozilla mozLz40 container (`"mozLz40\0"` + uint32 LE uncompressed size + raw LZ4 block).
-inline OpenTabsStatus DecompressMozLz4(std::string_view input,
-                                       std::string& output,
-                                       size_t max_output = kMaxMozLz4OutputBytes,
-                                       bool source_running_hint = false) {
+inline OpenTabsStatus DecompressOpenTabsMozLz4(std::string_view input,
+                                               std::string& output,
+                                               size_t max_output = kMaxMozLz4OutputBytes,
+                                               bool source_running_hint = false) {
   output.clear();
   if (input.size() < 12u || input.substr(0, 8u) != kMozLz4Magic) return detail::FailStatus(source_running_hint);
   const uint32_t expected = detail::ReadU32Le(input, 8u);

@@ -34,7 +34,6 @@ inline constexpr size_t kMaxZenSessionCompressedBytes = 16u << 20;    // 16 MiB
 inline constexpr size_t kMaxZenSessionDecompressedBytes = 32u << 20;  // 32 MiB
 inline constexpr size_t kMaxZenSpaces = 128;
 inline constexpr size_t kMaxZenFolders = 1024;
-inline constexpr std::string_view kMozLz4Magic("mozLz40\0", 8);
 inline constexpr std::string_view kZenSelectableIconPrefix = "chrome://browser/skin/zen-icons/selectable/";
 
 // Used to detect older Zen profiles that still store workspaces/pins in `places.sqlite` without `zen-sessions.jsonlz4`.

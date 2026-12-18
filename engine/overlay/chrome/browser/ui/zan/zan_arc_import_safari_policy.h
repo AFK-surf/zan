@@ -10,6 +10,7 @@
 #include <set>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -104,47 +105,41 @@ inline void AddSafariBookmarks(const Json& root, std::set<std::string>& seen, st
   const Json* top_children = root.Get("Children");
   if (!top_children || top_children->type != Json::Type::kList) return;
 
-  struct Frame {
-    const Json* node;
-    std::vector<std::string> path;
-    bool is_top_level;
-  };
-
-  std::vector<Frame> stack;
+  std::vector<std::tuple<const Json*, std::vector<std::string>, bool>> stack;
   for (size_t i = top_children->items.size(); i > 0; --i) {
-    stack.push_back(Frame{&top_children->items.at(i - 1), {}, true});
+    stack.emplace_back(&top_children->items.at(i - 1), std::vector<std::string>{}, true);
   }
 
   while (!stack.empty() && out.size() < kMaxImportedUrls) {
-    Frame f = std::move(stack.back());
+    auto [node, path, is_top_level] = std::move(stack.back());
     stack.pop_back();
-    if (!f.node || f.node->type != Json::Type::kDict) continue;
+    if (!node || node->type != Json::Type::kDict) continue;
 
-    const std::string type = StrOr(f.node, {"WebBookmarkType"});
+    const std::string type = StrOr(node, {"WebBookmarkType"});
     if (type == kSafariTypeProxy) continue;
 
     if (type == kSafariTypeLeaf) {
-      const std::string url = SafeUrl(StrOr(f.node, {"URLString"}));
+      const std::string url = SafeUrl(StrOr(node, {"URLString"}));
       if (url.empty() || !seen.insert(url).second) continue;
-      std::string title = CleanTitle(StrOr(f.node, {"URIDictionary", "title"}));
-      if (title.empty()) title = CleanTitle(StrOr(f.node, {"Title"}));
-      out.push_back(Bookmark{std::move(f.path), title.empty() ? url : title, url});
+      std::string title = CleanTitle(StrOr(node, {"URIDictionary", "title"}));
+      if (title.empty()) title = CleanTitle(StrOr(node, {"Title"}));
+      out.push_back(Bookmark{std::move(path), title.empty() ? url : title, url});
       continue;
     }
 
     if (type != kSafariTypeList) continue;
-    const Json* children = f.node->Get("Children");
+    const Json* children = node->Get("Children");
     if (!children || children->type != Json::Type::kList) continue;
 
-    const std::string raw_title = StrOr(f.node, {"Title"});
-    const bool is_reading_list = f.is_top_level && raw_title == kSafariReadingListTitle;
-    if (!is_reading_list && Flag(*f.node, "ShouldOmitFromUI")) continue;
-    if (f.path.size() >= kMaxTreeDepth) continue;
+    const std::string raw_title = StrOr(node, {"Title"});
+    const bool is_reading_list = is_top_level && raw_title == kSafariReadingListTitle;
+    if (!is_reading_list && Flag(*node, "ShouldOmitFromUI")) continue;
+    if (path.size() >= kMaxTreeDepth) continue;
 
     std::string folder_name;
-    if (f.is_top_level && raw_title == kSafariBookmarksBarTitle) {
+    if (is_top_level && raw_title == kSafariBookmarksBarTitle) {
       folder_name = "Bookmarks Bar";
-    } else if (f.is_top_level && raw_title == kSafariBookmarksMenuTitle) {
+    } else if (is_top_level && raw_title == kSafariBookmarksMenuTitle) {
       folder_name = "Bookmarks Menu";
     } else if (is_reading_list) {
       folder_name = "Reading List";
@@ -153,9 +148,9 @@ inline void AddSafariBookmarks(const Json& root, std::set<std::string>& seen, st
       if (folder_name.empty()) folder_name = "Folder";
     }
 
-    f.path.push_back(std::move(folder_name));
+    path.push_back(std::move(folder_name));
     for (size_t i = children->items.size(); i > 0; --i) {
-      stack.push_back(Frame{&children->items.at(i - 1), f.path, false});
+      stack.emplace_back(&children->items.at(i - 1), path, false);
     }
   }
 }
