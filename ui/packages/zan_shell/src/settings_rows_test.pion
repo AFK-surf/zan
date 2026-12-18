@@ -100,7 +100,7 @@ test "Settings rows: Two Settings each keep their own tips: rows A builds after 
     let (gx, gy, gw, gh) = t.get(view::Role::Button, label="General").rect
     t.tap(gx + gw / 2.0, gy + gh / 2.0)
     t.run_for(400.0)
-    t.draw()
+    settings_page(t, "Profiles")
     rows_rest_on(t, "Rename Profile Work")
     debug_assert(t.query(view::Role::Tooltip, label="Rename") is Some(_), "A's row must show its tip")
     t.dispose()

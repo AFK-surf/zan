@@ -90,7 +90,7 @@ pub fn shell_icon_names() -> Array[String] {
     "palette", "palette-filled", "panel-left", "panel-right", "pause", "pen", "pin", "pin-filled", "play", "plus",
     "refresh", "search", "search-filled", "settings", "settings-filled", "shield", "shield-filled", "sidebar",
     "sidebar-filled", "sliders", "sparkles-filled", "square", "star", "star-filled", "sun", "tab", "terminal",
-    "trash", "undo", "user", "video", "volume", "volume-filled", "volume-mute", "volume-mute-filled", "window-filled", "zap",
+    "trash", "undo", "user", "user-filled", "video", "volume", "volume-filled", "volume-mute", "volume-mute-filled", "window-filled", "zap",
     "zap-filled", "heart-filled", "bell-filled", "home-filled", "sun-filled", "mail-filled", "chat-filled",
     "calendar-filled", "server-filled", "key-filled", "tag-filled", "users-filled", "video-filled", "image-filled",
     "mic-filled", "terminal-filled", "send-filled",

@@ -134,8 +134,10 @@ local	settings-create	Button/About	0	activate	-
 local	settings-create	Button/Boosts	0	activate	-
 local	settings-create	Button/Clear	0	activate	-
 local	settings-create	Button/General	0	activate	-
+local	settings-create	Button/Profiles	0	activate	-
 local	settings-create	Button/Rename Profile Home	0	activate	-
 local	settings-create	Button/Shortcuts	0	activate	-
+local	settings-create	Button/Spaces	0	activate	-
 local	settings-create	TextField/Filter Settings	0	activate	-
 local	settings-create	TextField/New Profile Name	0	activate	-
 local	settings-delete	Button/About	0	activate	-
@@ -144,8 +146,10 @@ local	settings-delete	Button/Cancel Delete Profile	0	activate	-
 local	settings-delete	Button/Clear	0	activate	-
 local	settings-delete	Button/Delete Profile Home	0	activate	-
 local	settings-delete	Button/General	0	activate	-
+local	settings-delete	Button/Profiles	0	activate	-
 local	settings-delete	Button/Rename Profile Home	0	activate	-
 local	settings-delete	Button/Shortcuts	0	activate	-
+local	settings-delete	Button/Spaces	0	activate	-
 local	settings-delete	TextField/Filter Settings	0	activate	-
 local	settings-delete	TextField/New Profile Name	0	activate	-
 local	settings-profiles	Button/About	0	activate	-
@@ -154,9 +158,11 @@ local	settings-profiles	Button/Clear	0	activate	-
 local	settings-profiles	Button/Delete Profile Home	0	activate	-
 local	settings-profiles	Button/Delete Profile RenamedProfile	0	activate	-
 local	settings-profiles	Button/General	0	activate	-
+local	settings-profiles	Button/Profiles	0	activate	-
 local	settings-profiles	Button/Rename Profile Home	0	activate	-
 local	settings-profiles	Button/Rename Profile RenamedProfile	0	activate	-
 local	settings-profiles	Button/Shortcuts	0	activate	-
+local	settings-profiles	Button/Spaces	0	activate	-
 local	settings-profiles	TextField/Filter Settings	0	activate	-
 local	settings-profiles	TextField/New Profile Name	0	activate	-
 local	settings-rename-secondary	Button/About	0	activate	-
@@ -165,8 +171,10 @@ local	settings-rename-secondary	Button/Cancel Rename Profile	0	activate	-
 local	settings-rename-secondary	Button/Clear	0	activate	-
 local	settings-rename-secondary	Button/Delete Profile Home	0	activate	-
 local	settings-rename-secondary	Button/General	0	activate	-
+local	settings-rename-secondary	Button/Profiles	0	activate	-
 local	settings-rename-secondary	Button/Rename Profile Home	0	activate	-
 local	settings-rename-secondary	Button/Shortcuts	0	activate	-
+local	settings-rename-secondary	Button/Spaces	0	activate	-
 local	settings-rename-secondary	TextField/Filter Settings	0	activate	-
 local	settings-rename-secondary	TextField/New Profile Name	0	activate	-
 local	settings-rename-secondary	TextField/Rename Profile	0	activate	-
@@ -197,6 +205,8 @@ local	virtual-top	Button/Hide Pinned Tabs of Work	0	activate	-
 local	virtual-top	Button/Library	0	activate	-
 local	virtual-top	Button/Scroll to Bottom	0	activate	-
 local	virtual-top	Button/Zan Menu	0	activate	-
+local	settings-chromium	Button/Profiles	0	activate	-
+local	settings-chromium	Button/Spaces	0	activate	-
 local	settings-chromium	TextField/Filter Settings	0	activate	-
 local	settings-chromium	Button/Clear	0	activate	-
 local	settings-chromium	Button/General	0	activate	-

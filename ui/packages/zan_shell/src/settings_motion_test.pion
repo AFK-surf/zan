@@ -129,13 +129,13 @@ test "Settings: the selected face slides between pages with no jump, and turned 
     let start = mo_face_y(t)
     debug_assert(start >= 0.0, "the selected face is drawn on General")
     let ys : Array[Double] = [start]
-    t.click(view::Role::Button, label="About")
+    t.click(view::Role::Button, label="Spaces")
     for _ in 0..<2 {
       t.frame(ms=16.0)
       ys.push(mo_face_y(t))
     }
     let turned_at = ys[ys.length() - 1]
-    debug_assert(turned_at > start + 8.0 && turned_at < start + 72.0 - 4.0, "after 2 frames it is on its way to About: \{start} -> \{turned_at}")
+    debug_assert(turned_at > start + 8.0 && turned_at < start + 72.0 - 4.0, "after 2 frames it is on its way to Spaces: \{start} -> \{turned_at}")
     t.click(view::Role::Button, label="General")
     for _ in 0..<20 {
       t.frame(ms=16.0)
@@ -146,7 +146,7 @@ test "Settings: the selected face slides between pages with no jump, and turned 
       let dy = (ys[i] - ys[i - 1]).abs()
       // (two rows, 72pt, on the strong ease-out over 120ms: its first 16ms frame covers under half, 36pt; a jump is a
       // frame covering most of it)
-      debug_assert(dy <= 36.0, "no jump between frames (About is 72pt from General): frame \{i} \{ys[i - 1]} -> \{ys[i]}")
+      debug_assert(dy <= 36.0, "no jump between frames (Spaces is 72pt from General): frame \{i} \{ys[i - 1]} -> \{ys[i]}")
       i += 1
     }
     debug_assert((ys[3] - turned_at).abs() <= 36.0, "turned back, it goes from where it was: \{turned_at} -> \{ys[3]}")

@@ -1290,8 +1290,8 @@ fn ov_space_icon_btn(parent : view::View, label : () -> String, act : () -> Unit
 let ov_kw_appearance : String = "general appearance theme light dark system color mode"
 let ov_kw_chrome : String = "general chrome; sidebar & toolbar; top address toolbar; expand sidebar on hover"
 let ov_kw_little_zan : String = "general little zan; open external links in little zan; external links quick window"
-let ov_kw_profiles : String = "general profiles profile switch rename delete add account"
-let ov_kw_spaces : String = "general spaces space workspace switch create add delete"
+let ov_kw_profiles : String = "profiles profile switch rename delete add account"
+let ov_kw_spaces : String = "spaces space workspace switch create add delete"
 let ov_kw_folders : String = "general folders folder create add delete move tab"
 let ov_kw_favorites : String = "general favorites favorite star pin remove add current tab"
 let ov_kw_chromium : String = "general browsing data & privacy; history; downloads; bookmarks; passwords & privacy; chromium settings; search engine; cookies; site permissions; clear browsing data; extensions"
@@ -1299,7 +1299,7 @@ let ov_kw_extensions : String = "general extensions extension add-ons addons pin
 
 fn ov_general_has_match(store : SidebarStore, query : String) -> Bool {
   let m = fn(kw : String) -> Bool { shell_ui::shell_settings_matches_filter(query, kw) }
-  if m(ov_kw_appearance) || m(ov_kw_chrome) || m(ov_kw_little_zan) || m(ov_kw_profiles) || m(ov_kw_spaces) || m(ov_kw_chromium) || m(ov_kw_extensions) {
+  if m(ov_kw_appearance) || m(ov_kw_chrome) || m(ov_kw_little_zan) || m(ov_kw_chromium) || m(ov_kw_extensions) {
     return true
   }
   if !store.is_off_the_record.get() && (m(ov_kw_folders) || m(ov_kw_favorites) || arc_import_matches(store, query)) {
@@ -1308,8 +1308,6 @@ fn ov_general_has_match(store : SidebarStore, query : String) -> Bool {
   false
 }
 
-/// Renders Zan's live Chrome, Profiles, and Spaces sections inside Tahoe
-/// Settings General tab using ONLY flat non-glass `shell_settings_*` helpers.
 fn ov_clear_settings_submodes(store : SidebarStore) -> Unit {
   store.rename_profile_id.set("")
   store.rename_profile_field.set("")
@@ -1356,6 +1354,8 @@ fn ov_settings_list(
   })
 }
 
+/// Renders Zan's live Chrome sections inside Tahoe Settings General tab using ONLY flat non-glass
+/// `shell_settings_*` helpers (as its Profiles and Spaces pages are, below).
 fn build_zan_settings_extra_general(
   parent : view::View,
   store : SidebarStore,
@@ -1460,10 +1460,49 @@ fn build_zan_settings_extra_general(
     },
   )
 
-  // 2. Profiles group (OTR/Guest windows show a read-only footnote and hide mutation controls).
+  // 2b. Little Zan external links routing (off by default, backed by `zan.little_zan_external_links`).
+  shell_ui::shell_settings_group(
+    parent,
+    "Little Zan",
+    "Open links clicked in other apps in a lightweight Little Zan window instead of your main browser.",
+    fn() { matches(ov_kw_little_zan) },
+    fn(g : view::View) -> Unit {
+      shell_ui::shell_settings_row(
+        g,
+        shell_ui::ICON_ZAP,
+        "Open external links in Little Zan",
+        fn(tr : view::View) -> Unit {
+          let _ = shell_ui::shell_settings_toggle(
+            tr,
+            fn() { store.little_zan_external_links.get() },
+            fn(next : Bool) -> Unit {
+              (store.invoke)("setPref", json_obj_set_pref_bool("zan.little_zan_external_links", next))
+            },
+            fn() {
+              if store.little_zan_external_links.get() {
+                "Open external links in Little Zan: On"
+              } else {
+                "Open external links in Little Zan: Off"
+              }
+            },
+          )
+        },
+        group=0,
+      )
+    },
+  )
+
+  build_zan_settings_general_lists(parent, store, filter_q)
+}
+
+/// The Profiles page of Settings: every profile, switched to, renamed and deleted, and a new one added.
+fn build_zan_settings_profiles(parent : view::View, store : SidebarStore, filter_q : () -> String) -> Unit {
+  let matches = fn(kw : String) -> Bool { shell_ui::shell_settings_matches_filter(filter_q(), kw) }
+
+  // The profiles (OTR/Guest windows show a read-only footnote and hide mutation controls).
   shell_ui::shell_settings_group_dyn(
     parent,
-    "Profiles",
+    "",
     fn() {
       if store.is_off_the_record.get() {
         "Profile switching, renaming, and deletion are unavailable in Guest or Incognito windows."
@@ -1693,43 +1732,16 @@ fn build_zan_settings_extra_general(
       })
     },
   )
+}
 
-  // 2b. Little Zan external links routing (off by default, backed by `zan.little_zan_external_links`).
+/// The Spaces page of Settings: every Space, switched to, its name and icon edited, deleted, and a new one added.
+fn build_zan_settings_spaces(parent : view::View, store : SidebarStore, filter_q : () -> String) -> Unit {
+  let matches = fn(kw : String) -> Bool { shell_ui::shell_settings_matches_filter(filter_q(), kw) }
+
+  // Every Space, of every profile.
   shell_ui::shell_settings_group(
     parent,
-    "Little Zan",
-    "Open links clicked in other apps in a lightweight Little Zan window instead of your main browser.",
-    fn() { matches(ov_kw_little_zan) },
-    fn(g : view::View) -> Unit {
-      shell_ui::shell_settings_row(
-        g,
-        shell_ui::ICON_ZAP,
-        "Open external links in Little Zan",
-        fn(tr : view::View) -> Unit {
-          let _ = shell_ui::shell_settings_toggle(
-            tr,
-            fn() { store.little_zan_external_links.get() },
-            fn(next : Bool) -> Unit {
-              (store.invoke)("setPref", json_obj_set_pref_bool("zan.little_zan_external_links", next))
-            },
-            fn() {
-              if store.little_zan_external_links.get() {
-                "Open external links in Little Zan: On"
-              } else {
-                "Open external links in Little Zan: Off"
-              }
-            },
-          )
-        },
-        group=0,
-      )
-    },
-  )
-
-  // 3. Spaces group.
-  shell_ui::shell_settings_group(
-    parent,
-    "Spaces",
+    "",
     "",
     fn() { matches(ov_kw_spaces) },
     fn(g : view::View) -> Unit {
@@ -1963,6 +1975,11 @@ fn build_zan_settings_extra_general(
       })
     },
   )
+}
+
+/// The rest of General, after Little Zan: Folders, Favorites, Extensions and what Chromium keeps.
+fn build_zan_settings_general_lists(parent : view::View, store : SidebarStore, filter_q : () -> String) -> Unit {
+  let matches = fn(kw : String) -> Bool { shell_ui::shell_settings_matches_filter(filter_q(), kw) }
 
   // 4. Folders group (live Create / Add Active Tab / Delete CRUD).
   shell_ui::shell_settings_group(
@@ -3224,11 +3241,9 @@ pub fn build_overlay_view(root : view::View, store : SidebarStore) -> Unit {
         if moved { store.status_notice.set("") }
         if moved && tab != shell_ui::SETTINGS_TAB_BOOSTS { boosts_ask_echo.v = "" }
         if tab != shell_ui::SETTINGS_TAB_BOOSTS { store.boost_confirm_host.set("") }
-        if tab != shell_ui::SETTINGS_TAB_GENERAL {
-          if moved { ov_clear_settings_submodes(store) }
-          return
-        }
-        if is_otr || !shell_ui::shell_settings_matches_filter(q, ov_kw_profiles) {
+        // (a rename, a delete asked or a Space's editor is its own page's, and goes with it)
+        if moved { ov_clear_settings_submodes(store) }
+        if tab == shell_ui::SETTINGS_TAB_PROFILES && (is_otr || !shell_ui::shell_settings_matches_filter(q, ov_kw_profiles)) {
           if store.rename_profile_id.untracked() != "" {
             store.rename_profile_id.set("")
             store.rename_profile_field.set("")
@@ -3239,7 +3254,7 @@ pub fn build_overlay_view(root : view::View, store : SidebarStore) -> Unit {
             store.status_notice.set("")
           }
         }
-        if !shell_ui::shell_settings_matches_filter(q, ov_kw_spaces) {
+        if tab == shell_ui::SETTINGS_TAB_SPACES && !shell_ui::shell_settings_matches_filter(q, ov_kw_spaces) {
           if store.confirm_delete_space_id.untracked() != "" {
             store.confirm_delete_space_id.set("")
             store.status_notice.set("")
@@ -3259,6 +3274,10 @@ pub fn build_overlay_view(root : view::View, store : SidebarStore) -> Unit {
     },
     extra_general=Some(fn(v : view::View, q : () -> String) -> Unit { build_zan_settings_extra_general(v, store, q) }),
     general_has_match=Some(fn(q : String) -> Bool { ov_general_has_match(store, q) }),
+    extra_profiles=Some(fn(v : view::View, q : () -> String) -> Unit { build_zan_settings_profiles(v, store, q) }),
+    profiles_has_match=Some(fn(q : String) -> Bool { shell_ui::shell_settings_matches_filter(q, ov_kw_profiles) }),
+    extra_spaces=Some(fn(v : view::View, q : () -> String) -> Unit { build_zan_settings_spaces(v, store, q) }),
+    spaces_has_match=Some(fn(q : String) -> Bool { shell_ui::shell_settings_matches_filter(q, ov_kw_spaces) }),
     extra_boosts=Some(fn(v : view::View, q : () -> String) -> Unit { build_zan_settings_boosts(v, store, q) }),
     boosts_has_match=Some(fn(q : String) -> Bool { boosts_has_match(store, q) }),
     extra_about=Some(fn(v : view::View, q : () -> String) -> Unit { build_zan_settings_extra_about(v, store, q) }),
@@ -3270,7 +3289,7 @@ pub fn build_overlay_view(root : view::View, store : SidebarStore) -> Unit {
     open_seq=fn() { store.overlay_seq.get() },
     banner=Some(fn(pane : view::View) -> Unit {
       pane.show(
-        fn() { let tab = settings_tab.get(); (tab == shell_ui::SETTINGS_TAB_GENERAL || tab == shell_ui::SETTINGS_TAB_BOOSTS) && store.status_notice.get() != "" },
+        fn() { let tab = settings_tab.get(); tab != shell_ui::SETTINGS_TAB_SHORTCUTS && tab != shell_ui::SETTINGS_TAB_ABOUT && store.status_notice.get() != "" },
         at_once=true,
         fn(wrap : view::View) -> Unit {
           let _ = wrap.padding(view::Live::Is((20.0, 0.0, 20.0, 8.0))).rigid()
