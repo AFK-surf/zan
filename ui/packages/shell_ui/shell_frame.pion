@@ -5515,6 +5515,7 @@ pub fn build_embedded_sidebar(
   rail~ : Option[ShellRail] = None,
   window_frame~ : Option[() -> (Double, Double, Double, Double)] = None,
   cover~ : Option[ShellCover] = None,
+  on_frame_theme~ : Option[(String) -> Unit] = None,
 ) -> Unit {
   let model = shell_model_with_space_mode(model)
   let covered = match cover { Some(c) => c.on, None => fn() { false } }
@@ -5557,11 +5558,76 @@ pub fn build_embedded_sidebar(
   lg::provide_dark_by(root, fn() { Some((model.dark)()) })
 
   let swipe = ShellSpaceSwipe::new(model)
-  let frame_stops = swipe.stops(root, shell_frame_stops_shown(root, model, fn() { frame_built.v }, snap=fn() { swipe.snaps() }))
-  let _ = root.ground(view::Live::By(fn() { frame_stops()[0] })).fill()
+  let base_stops = shell_frame_stops_shown(root, model, fn() { frame_built.v }, snap=fn() { swipe.snaps() })
   let paper = signals::computed(fn(_) -> Bool { shell_space_uses_sidebar_paper(model) })
   let sidebar_paper = fn() { paper.get() }
-  build_space_theme_ground(root, model, stops_by=frame_stops, sidebar_paper=sidebar_paper, window_frame=window_frame)
+  let base_paper = sidebar_paper
+  let base_grain_followed = shell_follow(root, fn() { shell_space_theme(model).grain }, instant=fn() { shell_space_theme_editing(model) || swipe.snaps() })
+  let frame_vis = swipe.visual(root, base_stops, base_paper, base_grain_followed)
+  let frame_stops = fn() { frame_vis().0 }
+  let frame_paper_alpha = fn() { frame_vis().1 }
+  let frame_grain = fn() { frame_vis().2 }
+  let _ = root.ground(view::Live::By(fn() { frame_stops()[0] })).fill()
+  build_space_theme_ground(
+    root,
+    model,
+    stops_by=frame_stops,
+    sidebar_paper=fn() { frame_paper_alpha() > 0.001 },
+    paper_alpha=Some(frame_paper_alpha),
+    grain_by=Some(fn() { shell_grain_alpha(frame_grain()) }),
+    window_frame=window_frame,
+  )
+  // Publish active Space swipe progress for this browser window so sibling surfaces (blank/NTP canvas)
+  // transition their background in lockstep with the sidebar.
+  let last_swipe_win : signals::Ref[String] = signals::ref_new("")
+  root.reacts(
+    fn() { (space_theme_window.get(), swipe.state(root)) },
+    fn(st) {
+      let (win, sw) = st
+      if last_swipe_win.v != "" && last_swipe_win.v != win {
+        space_swipe_theme_put(last_swipe_win.v, None)
+      }
+      last_swipe_win.v = win
+      if win == "" { return }
+      match sw {
+        Some((from_id, to_id, progress)) =>
+          space_swipe_theme_put(win, Some(SpaceSwipeTheme::{ window: win, from_id, to_id, progress }))
+        None => space_swipe_theme_put(win, None)
+      }
+    },
+    at_start=false,
+  )
+  let _ = root.owns(fn() {
+    if last_swipe_win.v != "" {
+      space_swipe_theme_put(last_swipe_win.v, None)
+      last_swipe_win.v = ""
+    }
+  })
+  // Sync live Space frame theme (including in-flight two-finger Space swipe transitions) to the host window.
+  match on_frame_theme {
+    Some(emit_frame) => {
+      let host_vis = swipe.visual(
+        root,
+        fn() { shell_space_frame_stops(model) },
+        base_paper,
+        fn() { shell_space_theme(model).grain },
+      )
+      let last_frame_theme_json : signals::Ref[String] = signals::ref_new("")
+      root.reacts(
+        fn() -> String {
+          let (stops, pa, gr) = host_vis()
+          shell_frame_theme_payload_blended(stops, pa, (model.dark)(), gr)
+        },
+        fn(payload : String) -> Unit {
+          if payload == last_frame_theme_json.v { return }
+          last_frame_theme_json.v = payload
+          emit_frame(payload)
+        },
+        at_start=true,
+      )
+    }
+    None => ()
+  }
 
   let build_arc = fn(host : view::View) -> Unit {
     let tabs_scroll = view::Scroll::new()
