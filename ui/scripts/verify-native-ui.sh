@@ -171,6 +171,7 @@ extra_cc_srcs = {
 }
 extra_cc_libs = {
     "arc_import_cookies_policy_test.cc": ["-lsqlite3"],
+    "arc_import_firefox_policy_test.cc": ["-lsqlite3"],
     "arc_import_localstorage_policy_test.cc": ["-lsqlite3"],
 } if sys.platform == "darwin" else {}
 # Start the static shell gates and slowest harnesses first (matching ui/scripts/run_win_tests.py)
@@ -311,6 +312,10 @@ else
         -fno-omit-frame-pointer -I"$ROOT/engine/overlay" "$ROOT/ui/scripts/arc_import_indexeddb_policy_test.cc" \
         -o "$SELF_DIR/arc_import_indexeddb_policy_test"
       "$SELF_DIR/arc_import_indexeddb_policy_test"
+      "${CXX:-clang++}" -std=c++20 -Wall -Wextra -Werror -Wunsafe-buffer-usage -fsanitize=address,undefined \
+        -fno-omit-frame-pointer -I"$ROOT/engine/overlay" "$ROOT/ui/scripts/arc_import_firefox_policy_test.cc" \
+        -lsqlite3 -o "$SELF_DIR/arc_import_firefox_policy_test"
+      "$SELF_DIR/arc_import_firefox_policy_test"
     ) >"$SELF_DIR/arc-import.out" 2>&1 &
     ARC_IMPORT_PID=$!
   fi

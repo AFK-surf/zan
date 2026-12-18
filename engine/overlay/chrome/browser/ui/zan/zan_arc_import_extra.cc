@@ -30,6 +30,7 @@
 #include "chrome/browser/ui/zan/zan_arc_import.h"
 #include "chrome/browser/ui/zan/zan_arc_import_cookies.h"
 #include "chrome/browser/ui/zan/zan_arc_import_extra_policy.h"
+#include "chrome/browser/ui/zan/zan_arc_import_firefox.h"
 #include "chrome/browser/ui/zan/zan_arc_import_indexeddb.h"
 #include "chrome/browser/ui/zan/zan_arc_import_localstorage.h"
 #include "chrome/browser/ui/zan/zan_arc_import_passwords.h"
@@ -178,25 +179,29 @@ std::unique_ptr<ZanArcImport::Read> ReadHistory(const arc::BrowserSource* source
                                                 base::FilePath root,
                                                 std::string profile_dir) {
   auto read = std::make_unique<ZanArcImport::Read>();
-  const base::FilePath user_data = SourceUserDataDir(*source, root);
   const int64_t now = NowUs();
   std::vector<arc::Visit> visits;
-  const std::vector<std::string> profiles =
-      source->has_arc_proprietary && profile_dir.empty() ? ArcProfiles(user_data)
-                                                         : std::vector<std::string>{profile_dir};
-  for (const std::string& dir : profiles) {
-    size_t kept = 0, seen = 0;
-    const bool ok =
-        Query(SourceProfilePath(user_data, dir).Append(FILE_PATH_LITERAL("History")), kHistorySql,
-              now - arc::kHistoryDays * arc::kDayUs, [&](sql::Statement& s) {
-                const std::string url = s.ColumnString(0), title = s.ColumnString(1);
-                if (auto v = arc::TakeVisit(url, title, s.ColumnInt64(2), s.ColumnInt64(3), s.ColumnInt64(4), now)) {
-                  visits.push_back(std::move(*v));
-                  ++kept;
-                }
-                return kept < arc::kMaxHistory && ++seen < arc::kMaxHistoryRowsRead;
-              });
-    if (!ok) read->error = "history_read_failed";
+  if (arc::IsFirefoxFamily(*source)) {
+    read->error = ReadFirefoxHistory(root, profile_dir, now, visits);
+  } else {
+    const base::FilePath user_data = SourceUserDataDir(*source, root);
+    const std::vector<std::string> profiles =
+        source->has_arc_proprietary && profile_dir.empty() ? ArcProfiles(user_data)
+                                                           : std::vector<std::string>{profile_dir};
+    for (const std::string& dir : profiles) {
+      size_t kept = 0, seen = 0;
+      const bool ok =
+          Query(SourceProfilePath(user_data, dir).Append(FILE_PATH_LITERAL("History")), kHistorySql,
+                now - arc::kHistoryDays * arc::kDayUs, [&](sql::Statement& s) {
+                  const std::string url = s.ColumnString(0), title = s.ColumnString(1);
+                  if (auto v = arc::TakeVisit(url, title, s.ColumnInt64(2), s.ColumnInt64(3), s.ColumnInt64(4), now)) {
+                    visits.push_back(std::move(*v));
+                    ++kept;
+                  }
+                  return kept < arc::kMaxHistory && ++seen < arc::kMaxHistoryRowsRead;
+                });
+      if (!ok) read->error = "history_read_failed";
+    }
   }
   std::stable_sort(visits.begin(), visits.end(),
                    [](const arc::Visit& a, const arc::Visit& b) { return a.time_us > b.time_us; });
@@ -338,6 +343,23 @@ std::vector<std::string> ArcProfiles(const base::FilePath& user_data) {
 base::DictValue ReadArcExtras(const arc::BrowserSource& source,
                               const base::FilePath& root,
                               const std::string& profile_dir) {
+  if (arc::IsFirefoxFamily(source)) {
+    const FirefoxHistoryScan hist = CountFirefoxHistory(root, profile_dir, NowUs());
+    base::DictValue result;
+    if (!hist.error.empty()) result.Set("historyError", hist.error);
+    result.Set("historyEstimated", true);
+    result.Set("history", hist.count);
+    result.Set("passwords", 0);
+    result.Set("passwordsAvailable", false);
+    result.Set("cookies", 0);
+    result.Set("cookiesAvailable", false);
+    result.Set("localStorageAvailable", false);
+    result.Set("indexedDbAvailable", false);
+    result.Set("extensions", base::ListValue());
+    result.Set("platform", kPlatform);
+    result.Set("isDefaultBrowser", shell_integration::GetDefaultBrowser() == shell_integration::IS_DEFAULT);
+    return result;
+  }
   const base::FilePath user_data = SourceUserDataDir(source, root);
   const std::vector<std::string> profiles =
       source.has_arc_proprietary && profile_dir.empty() ? ArcProfiles(user_data)
@@ -524,6 +546,16 @@ void ZanArcImport::FinishRun() {
     }
   }
   result.Set("boostsSkipped", run_result_.FindInt("boostsSkipped").value_or(0));
+  if (const auto* bm_err = run_result_.FindString("bookmarksError"); bm_err && !bm_err->empty()) {
+    result.Set("bookmarksError", *bm_err);
+  }
+  if (const auto it = progress_.find("history"); it != progress_.end()) {
+    const auto* status = it->second.FindString("status");
+    const auto* hist_err = it->second.FindString("error");
+    if (status && *status == "error" && hist_err && !hist_err->empty()) {
+      result.Set("historyError", *hist_err);
+    }
+  }
   result.Merge(passwords_result_.Clone());
   result.Merge(cookies_result_.Clone());
   result.Merge(local_storage_result_.Clone());
