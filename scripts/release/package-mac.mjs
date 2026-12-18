@@ -12,6 +12,13 @@
  *   node scripts/release/package-mac.mjs [--version 0.3.3] [--out-dir dist/darwin-arm64]
  *     [--remote-lib path] [--invar-gpu-lib path] [--skip-build]
  *     [--require-signing] [--require-notarization]
+ *     [--stage all|build-app|build-dmg|finalize-dmg --stage-dir <dir>]
+ *
+ * `--stage all` (the default) does everything in one run, notarizing through notary-mac.mjs. The other stages split
+ * that run around Apple's two notarizations so CI can submit each in a step of its own (org ci-policy,
+ * docs/ci-template.md of AFK-surf/pion): build-app leaves the signed Zan.app and Zan-notarize.zip in --stage-dir;
+ * build-dmg staples the app, writes the .tar.gz and the signed .dmg; finalize-dmg staples and verifies the .dmg,
+ * writes its .sha256 and removes --stage-dir.
  */
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -41,6 +48,30 @@ export const MAC_APP_ICON_PATH = path.join(scriptDir, "zan.icns");
 export const MAC_APP_ICON_ASSETS_PATH = path.join(scriptDir, "Assets.car");
 export const MAC_APP_ICON_BUNDLE_PATH = path.join(scriptDir, "Zan.icon");
 export const MAC_APP_ICON_NAME = "Zan";
+
+export const PACKAGE_STAGES = ["all", "build-app", "build-dmg", "finalize-dmg"];
+
+// `--stage <name>` and `--stage-dir <dir>` (or `--flag=value`): every stage but `all` works in a directory that
+// outlives the run, so it must be named.
+export function parseStageArgs(args) {
+  const read = (name) => {
+    const idx = args.indexOf(name);
+    if (idx >= 0) {
+      if (idx + 1 >= args.length || args[idx + 1].startsWith("--")) throw new Error(`${name} needs a value`);
+      return args[idx + 1];
+    }
+    const prefixed = args.find((a) => a.startsWith(`${name}=`));
+    return prefixed === undefined ? "" : prefixed.slice(name.length + 1);
+  };
+  const stage = read("--stage") || "all";
+  if (!PACKAGE_STAGES.includes(stage)) {
+    throw new Error(`--stage must be one of ${PACKAGE_STAGES.join(", ")}, got "${stage}"`);
+  }
+  const stageDir = read("--stage-dir");
+  if (stage !== "all" && !stageDir) throw new Error(`--stage ${stage} needs --stage-dir`);
+  if (stage === "all" && stageDir) throw new Error("--stage-dir is only for --stage build-app, build-dmg or finalize-dmg");
+  return { stage, stageDir };
+}
 
 function run(cmd, cmdArgs, opts = {}) {
   execFileSync(cmd, cmdArgs, { stdio: "inherit", ...opts });
@@ -131,6 +162,15 @@ if (process.platform !== "darwin") {
 const manifest = JSON.parse(fs.readFileSync(path.join(rootDir, "engine-manifest.json"), "utf8"));
 
 const args = process.argv.slice(2);
+let stage;
+let stageDir;
+try {
+  ({ stage, stageDir } = parseStageArgs(args));
+} catch (err) {
+  console.error(`ERROR: ${err.message}`);
+  process.exit(1);
+}
+const buildsApp = stage === "all" || stage === "build-app";
 function readFlag(name, fallback = "") {
   const idx = args.indexOf(name);
   if (idx >= 0 && idx + 1 < args.length) return args[idx + 1];
@@ -304,6 +344,27 @@ function sleepSync(seconds) {
   execFileSync("/bin/sleep", [String(seconds)], { stdio: "ignore" });
 }
 
+const shouldNotarize = isDeveloperId && Boolean(notaryProfile) && Boolean(signKeychain);
+if (requireNotarization && !shouldNotarize) {
+  throw new Error("Notarization required, but Developer ID / notary profile / keychain missing.");
+}
+// Every stage reads and writes these; only `all` works in a directory of its own.
+const stageRoot = stage === "all" ? fs.mkdtempSync(path.join(os.tmpdir(), "zan-mac-release-")) : path.resolve(stageDir);
+const appPath = path.join(stageRoot, "Zan.app");
+const appZipPath = path.join(stageRoot, "Zan-notarize.zip");
+const releaseToolPath = path.join(stageRoot, "zan-release-tool");
+const dmgPath = path.join(outDir, `Zan-${version}-darwin-arm64.dmg`);
+if (stage === "build-app") {
+  if (fs.existsSync(stageRoot) && fs.readdirSync(stageRoot).length > 0) {
+    throw new Error(`--stage-dir ${stageRoot} must be empty or absent for --stage build-app`);
+  }
+  fs.mkdirSync(stageRoot, { recursive: true });
+} else if (stage !== "all" && !fs.existsSync(appPath)) {
+  throw new Error(`--stage ${stage}: no Zan.app in ${stageRoot} (run --stage build-app first)`);
+}
+
+// Steps 1-6 and the notarization upload: assemble, sign and check Zan.app in stageRoot.
+function buildApp() {
 // 1. Build Pion + Invar native GPU shell library unless --skip-build
 if (!skipBuild) {
   if (process.platform !== "darwin") {
@@ -370,9 +431,6 @@ const resolvedEngineVersion = resolveHostEngineVersion(hostAppSrc, "darwin", {
   manifestEngineVersion: manifest.engineVersion,
 });
 
-const stageRoot = fs.mkdtempSync(path.join(os.tmpdir(), "zan-mac-release-"));
-try {
-  const appPath = path.join(stageRoot, "Zan.app");
   console.log(`Cloning ${path.basename(hostAppSrc)} -> Zan.app ...`);
   run("ditto", [hostAppSrc, appPath]);
 
@@ -406,7 +464,7 @@ try {
   buildPionTool({ pkg: "updater", out: updaterOut });
   fs.chmodSync(updaterOut, 0o755);
   // The release tool hashes the stapled bundle below.
-  const releaseTool = buildPionTool({ out: path.join(stageRoot, "zan-release-tool") });
+  buildPionTool({ out: releaseToolPath });
 
   // 5. Patch Info.plist for Zan branding, executable selection, and dedicated CrProductDirName.
   // When the pinned Chromium binary contains ZAN_LAUNCHER_TRAMPOLINE_V1, Chromium itself is
@@ -633,38 +691,37 @@ try {
   }
   console.log("Verified Zan.app signature (--deep --strict).");
 
-  // 7. Stage-1 notarization: notarize & staple Zan.app BEFORE building .tar.gz and .dmg
-  // so both the dragged-out Zan.app and the archive carry an offline Gatekeeper ticket.
-  const shouldNotarize = isDeveloperId && Boolean(notaryProfile) && Boolean(signKeychain);
-  if (requireNotarization && !shouldNotarize) {
-    throw new Error("Notarization required, but Developer ID / notary profile / keychain missing.");
-  }
+  // 7. Stage-1 notarization upload: Zan.app is notarized (and stapled in buildDmg) BEFORE the .tar.gz and .dmg are
+  // built, so both the dragged-out Zan.app and the archive carry an offline Gatekeeper ticket.
   if (shouldNotarize) {
-    const appZipPath = path.join(stageRoot, "Zan-notarize.zip");
-    console.log("Stage 1: submitting Zan.app for Apple notarization ...");
     run("ditto", ["-c", "-k", "--sequesterRsrc", "--keepParent", appPath, appZipPath]);
-    try {
-      notarizeFile(appZipPath);
-    } finally {
-      fs.rmSync(appZipPath, { force: true });
-    }
+  }
+}
+
+// Steps 8-9 up to the DMG signature: staple the notarized app, hash it, and start the .tar.gz (tarPromise; it runs
+// beside the DMG's notarization in `all`).
+let tarChild = null;
+let tarPromise = null;
+function buildDmg() {
+  // The upload copy has served its purpose (notarized, or never made): keep it out of the stage from here on.
+  fs.rmSync(appZipPath, { force: true });
+  if (shouldNotarize) {
     staple(appPath);
     run("spctl", ["--assess", "--type", "execute", "-vv", appPath]);
   }
 
   fs.mkdirSync(outDir, { recursive: true });
 
-  // 8 & 9. Compute canonical treeSha256 from stapled Zan.app (P1-7), then run .tar.gz archive creation
-  // concurrently with Stage-2 DMG creation & notarization (Zan.app is read-only after Stage-1 staple).
-  const treeHash = execFileSync(releaseTool, ["tree-hash", "--platform", "darwin-arm64", "--dir", appPath], {
+  // 8. Compute canonical treeSha256 from stapled Zan.app (P1-7), then run .tar.gz archive creation
+  // concurrently with the DMG (Zan.app is read-only after Stage-1 staple).
+  const treeHash = execFileSync(releaseToolPath, ["tree-hash", "--platform", "darwin-arm64", "--dir", appPath], {
     encoding: "utf8",
   }).trim();
   fs.writeFileSync(path.join(outDir, `Zan-${version}-darwin-arm64.tree-sha256`), `${treeHash}\n`);
   console.log(`Tree SHA-256: ${treeHash}`);
   const tarPath = path.join(outDir, `Zan-${version}-darwin-arm64.tar.gz`);
   const tarGzipLevel = process.env.ZAN_TAR_GZIP_LEVEL || "4";
-  let tarChild = null;
-  const tarPromise = new Promise((resolve, reject) => {
+  tarPromise = new Promise((resolve, reject) => {
     // macOS /usr/bin/tar is bsdtar, which ignores the GZIP env var; pass --options gzip:compression-level=<N>.
     tarChild = spawn(
       "tar",
@@ -687,106 +744,131 @@ try {
       resolve();
     });
   });
+  // An error below must not leave the tar running.
+  tarPromise.catch(() => {});
 
-  // 9. Stage-2 DMG: package stapled Zan.app + /Applications, sign, notarize, staple, and Gatekeeper-verify
-  try {
-    if (!skipDmg) {
-      const dmgStage = path.join(stageRoot, "dmg-root");
-      fs.mkdirSync(dmgStage, { recursive: true });
+  // 9. Stage-2 DMG: package stapled Zan.app + /Applications and sign it
+  if (!skipDmg) {
+    const dmgStage = path.join(stageRoot, "dmg-root");
+    fs.rmSync(dmgStage, { recursive: true, force: true });
+    fs.mkdirSync(dmgStage, { recursive: true });
+    try {
+      // APFS copy-on-write clone is near-instant (~50ms) and avoids duplicating ~500 MB on disk.
+      run("cp", ["-cR", appPath, path.join(dmgStage, "Zan.app")]);
+    } catch {
+      run("ditto", [appPath, path.join(dmgStage, "Zan.app")]);
+    }
+    fs.symlinkSync("/Applications", path.join(dmgStage, "Applications"));
+
+    const dmgZlibLevel = process.env.ZAN_DMG_ZLIB_LEVEL || "4";
+    let dmgCreated = false;
+    for (const waitSec of [0, 5, 10, 15]) {
+      sleepSync(waitSec);
+      fs.rmSync(dmgPath, { force: true });
       try {
-        // APFS copy-on-write clone is near-instant (~50ms) and avoids duplicating ~500 MB on disk.
-        run("cp", ["-cR", appPath, path.join(dmgStage, "Zan.app")]);
+        run("hdiutil", [
+          "create",
+          "-volname",
+          `Zan ${version}`,
+          "-srcfolder",
+          dmgStage,
+          "-ov",
+          "-format",
+          "UDZO",
+          "-imagekey",
+          `zlib-level=${dmgZlibLevel}`,
+          dmgPath,
+        ]);
+        dmgCreated = true;
+        break;
       } catch {
-        run("ditto", [appPath, path.join(dmgStage, "Zan.app")]);
+        console.warn("hdiutil create failed (often transient Resource busy on macOS CI); retrying...");
       }
-      fs.symlinkSync("/Applications", path.join(dmgStage, "Applications"));
-
-      const dmgPath = path.join(outDir, `Zan-${version}-darwin-arm64.dmg`);
-      const dmgZlibLevel = process.env.ZAN_DMG_ZLIB_LEVEL || "4";
-      let dmgCreated = false;
-      for (const waitSec of [0, 5, 10, 15]) {
-        sleepSync(waitSec);
-        fs.rmSync(dmgPath, { force: true });
-        try {
-          run("hdiutil", [
-            "create",
-            "-volname",
-            `Zan ${version}`,
-            "-srcfolder",
-            dmgStage,
-            "-ov",
-            "-format",
-            "UDZO",
-            "-imagekey",
-            `zlib-level=${dmgZlibLevel}`,
-            dmgPath,
-          ]);
-          dmgCreated = true;
-          break;
-        } catch {
-          console.warn("hdiutil create failed (often transient Resource busy on macOS CI); retrying...");
-        }
-      }
-      if (!dmgCreated) {
-        throw new Error(`hdiutil create failed after retries for ${path.basename(dmgPath)}`);
-      }
-      // `hdiutil verify` right after `create` can hit EAGAIN ("Resource temporarily
-      // unavailable"; seen 32 ms after create on a CI runner, holder not identified).
-      // Retrying never skips verification: the last attempt's failure still fails the build.
-      const verifyWaits = [0, 3, 6, 12];
-      for (const [i, waitSec] of verifyWaits.entries()) {
-        sleepSync(waitSec);
-        try {
-          run("hdiutil", ["verify", dmgPath]);
-          break;
-        } catch (err) {
-          if (i === verifyWaits.length - 1) throw err;
-          console.warn("hdiutil verify failed (often transient right after create); retrying...");
-        }
-      }
-
-      if (isDeveloperId) {
-        codesignTarget(dmgPath, { withJitEntitlements: false, hardenedRuntime: false });
-        run("codesign", ["--verify", "--strict", "-vv", dmgPath]);
-        if (shouldNotarize) {
-          console.log(`Stage 2: submitting ${path.basename(dmgPath)} for Apple notarization ...`);
-          notarizeFile(dmgPath);
-          staple(dmgPath);
-          run("spctl", ["--assess", "--type", "open", "--context", "context:primary-signature", "-vv", dmgPath]);
-
-          // Mount final DMG and confirm the inner Zan.app carries its offline ticket and passes Gatekeeper.
-          const verifyMount = path.join(stageRoot, "dmg-verify-mnt");
-          fs.mkdirSync(verifyMount, { recursive: true });
-          run("hdiutil", ["attach", dmgPath, "-nobrowse", "-readonly", "-mountpoint", verifyMount]);
-          try {
-            const mountedApp = path.join(verifyMount, "Zan.app");
-            run("xcrun", ["stapler", "validate", mountedApp], { timeout: 30_000, killSignal: "SIGKILL" });
-            run("codesign", ["--verify", "--deep", "--strict", mountedApp]);
-            run("spctl", ["--assess", "--type", "execute", "-vv", mountedApp]);
-          } finally {
-            try {
-              run("hdiutil", ["detach", verifyMount, "-force"]);
-            } catch {
-              // ignore
-            }
-          }
-        }
-      }
-
-      const dmgSha = writeSha256(dmgPath);
-      console.log(`Packaged: ${dmgPath}`);
-      console.log(`SHA-256:  ${dmgSha}`);
     }
-    await tarPromise;
-  } catch (err) {
-    if (tarChild && tarChild.exitCode === null) {
-      tarChild.kill("SIGTERM");
+    fs.rmSync(dmgStage, { recursive: true, force: true });
+    if (!dmgCreated) {
+      throw new Error(`hdiutil create failed after retries for ${path.basename(dmgPath)}`);
     }
-    await tarPromise.catch(() => {});
-    throw err;
+    // `hdiutil verify` right after `create` can hit EAGAIN ("Resource temporarily
+    // unavailable"; seen 32 ms after create on a CI runner, holder not identified).
+    // Retrying never skips verification: the last attempt's failure still fails the build.
+    const verifyWaits = [0, 3, 6, 12];
+    for (const [i, waitSec] of verifyWaits.entries()) {
+      sleepSync(waitSec);
+      try {
+        run("hdiutil", ["verify", dmgPath]);
+        break;
+      } catch (err) {
+        if (i === verifyWaits.length - 1) throw err;
+        console.warn("hdiutil verify failed (often transient right after create); retrying...");
+      }
+    }
+
+    if (isDeveloperId) {
+      codesignTarget(dmgPath, { withJitEntitlements: false, hardenedRuntime: false });
+      run("codesign", ["--verify", "--strict", "-vv", dmgPath]);
+    }
   }
+}
+
+// After the DMG's notarization: staple and Gatekeeper-verify it, check the app inside, and write its .sha256.
+function finalizeDmg() {
+  if (skipDmg) return;
+  if (isDeveloperId && shouldNotarize) {
+    staple(dmgPath);
+    run("spctl", ["--assess", "--type", "open", "--context", "context:primary-signature", "-vv", dmgPath]);
+
+    // Mount final DMG and confirm the inner Zan.app carries its offline ticket and passes Gatekeeper.
+    const verifyMount = path.join(stageRoot, "dmg-verify-mnt");
+    fs.mkdirSync(verifyMount, { recursive: true });
+    run("hdiutil", ["attach", dmgPath, "-nobrowse", "-readonly", "-mountpoint", verifyMount]);
+    try {
+      const mountedApp = path.join(verifyMount, "Zan.app");
+      run("xcrun", ["stapler", "validate", mountedApp], { timeout: 30_000, killSignal: "SIGKILL" });
+      run("codesign", ["--verify", "--deep", "--strict", mountedApp]);
+      run("spctl", ["--assess", "--type", "execute", "-vv", mountedApp]);
+    } finally {
+      try {
+        run("hdiutil", ["detach", verifyMount, "-force"]);
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  const dmgSha = writeSha256(dmgPath);
+  console.log(`Packaged: ${dmgPath}`);
+  console.log(`SHA-256:  ${dmgSha}`);
+}
+
+let finished = false;
+try {
+  if (buildsApp) buildApp();
+  if (stage === "all" && shouldNotarize) {
+    console.log("Stage 1: submitting Zan.app for Apple notarization ...");
+    notarizeFile(appZipPath);
+    fs.rmSync(appZipPath, { force: true });
+  }
+  if (stage === "all" || stage === "build-dmg") {
+    buildDmg();
+    if (stage === "all" && shouldNotarize && !skipDmg) {
+      console.log(`Stage 2: submitting ${path.basename(dmgPath)} for Apple notarization ...`);
+      notarizeFile(dmgPath);
+    }
+  }
+  if (stage === "all" || stage === "finalize-dmg") finalizeDmg();
+  if (tarPromise) await tarPromise;
+  finished = true;
 } finally {
-  fs.rmSync(stageRoot, { recursive: true, force: true });
+  if (!finished && tarChild && tarChild.exitCode === null) {
+    tarChild.kill("SIGTERM");
+  }
+  if (tarPromise) await tarPromise.catch(() => {});
+  // `all` always cleans up; a staged run keeps stageRoot for the next stage (or a look after a failure) until
+  // finalize-dmg has finished.
+  if (stage === "all" || (stage === "finalize-dmg" && finished)) {
+    fs.rmSync(stageRoot, { recursive: true, force: true });
+  }
 }
 }
 

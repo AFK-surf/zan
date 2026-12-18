@@ -32,11 +32,15 @@ limit = 100 * 1024**2
 dest = Path.cwd() / ".pion"
 
 
+# A transient failure (timeout, refused connection, HTTP 408/429/5xx) is tried up to 3 more times, 2 s apart, none
+# started after 50 s, each try at most 20 s: a network blip on GitHub's release CDN does not fall back to the
+# 2-minute source bootstrap. A 404 (no package for this commit) still fails at once.
 def download(url, path, size):
     subprocess.run([
         "curl", "-q", "-fsSL", "--proto", "=https", "--connect-timeout", "5",
-        "--max-time", "20", "--max-filesize", str(size), "-o", path, url,
-    ], check=True, timeout=25)
+        "--max-time", "20", "--retry", "3", "--retry-delay", "2", "--retry-connrefused", "--retry-max-time", "50",
+        "--max-filesize", str(size), "-o", path, url,
+    ], check=True, timeout=75)
     if not 0 < path.stat().st_size <= size:
         sys.exit("Invalid Pion download size")
 

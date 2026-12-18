@@ -86,7 +86,7 @@ class MacGpuContract(unittest.TestCase):
         self.assertIn('"Contents", "Frameworks", "libzan_invar_gpu.dylib"', pack)
         self.assertLess(pack.index("codesignTarget(gpuDylibOut, { withJitEntitlements: false"),
                         pack.index("codesignTarget(appPath,"))
-        self.assertEqual(release.count("--invar-gpu-lib ui/out/libzan_invar_gpu.dylib"), 2)
+        self.assertEqual(release.count("--invar-gpu-lib ui/out/libzan_invar_gpu.dylib"), 1)
 
 
 if __name__ == "__main__":

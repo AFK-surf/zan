@@ -28,6 +28,7 @@ class InstallTest(unittest.TestCase):
         curl = self.base / "curl"
         curl.write_text("""#!/bin/sh
 set -eu
+printf '%s\n' "$*" >> "$FIXTURES/curl-args"
 while [ "$1" != "-o" ]; do shift; done
 case "$3" in
   https://github.com/AFK-surf/pion/releases/download/ci-toolchains-a/*)
@@ -99,6 +100,11 @@ esac
     def test_macos(self):
         self.package(MAC)
         self.install(MAC, True)
+        # every download rides out a transient network error instead of falling back to the source bootstrap
+        calls = (self.base / "curl-args").read_text().splitlines()
+        self.assertEqual(len(calls), 2)
+        for call in calls:
+            self.assertIn("--retry 3 --retry-delay 2 --retry-connrefused --retry-max-time 50", call)
         for path in ("out/pionc2", "out/qbe", "out/libpionrt.a", "out/libpionrt_simd.a", "std/os/pion.toml"):
             mode = stat.S_IMODE((self.dest / path).stat().st_mode)
             self.assertEqual(mode, 0o755 if path in ("out/pionc2", "out/qbe") else 0o644)

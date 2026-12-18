@@ -181,7 +181,9 @@ import sys
 text = open(sys.argv[1], encoding="utf-8").read()
 required_snippets = [
     "Import AFK Developer ID signing keychain",
-    "Package, sign, and notarize Zan.app & Zan.dmg",
+    "Notarize Zan.app",
+    "Notarize Zan.dmg",
+    "Staple and verify Zan.dmg",
     "needs.browser-mac.result == 'success' && needs.browser-win.result == 'success'",
     'select(.status == "completed" and .conclusion == "success") | .run_attempt',
     'python3 .github/scripts/browser_desktops.py stage "$SOURCE_RUN" "$SOURCE_ATTEMPT"',
