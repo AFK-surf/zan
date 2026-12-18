@@ -112,6 +112,19 @@ inline constexpr bool ShouldUseInsetCornerMask(bool shell_enabled,
          is_aura_platform;
 }
 
+// The card's corners are concentric with the window's: the window radius
+// less the gutter between the window edge and the card, never below the
+// fixed inset radius.
+inline float ConcentricInsetCornerRadius(double window_radius,
+                                         int frame_inset) {
+  if (!std::isfinite(window_radius) || window_radius <= 0) {
+    return kZanInsetCornerRadius;
+  }
+  return std::max(kZanInsetCornerRadius,
+                  static_cast<float>(window_radius) -
+                      static_cast<float>(frame_inset));
+}
+
 inline constexpr float ComputeHardwareClipRadius(float visual_radius,
                                                  bool use_aa_corner_mask) {
   if (visual_radius <= 0.0f) {

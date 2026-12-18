@@ -9,33 +9,11 @@
 #include "chrome/browser/ui/views/frame/browser_frame_view.h"
 #include "chrome/browser/ui/views/frame/browser_view.h"
 #include "chrome/browser/ui/zan/zan_overlay_corner_policy.h"
+#include "chrome/browser/ui/zan/zan_window_corner_radius.h"
 #include "ui/gfx/native_ui_types.h"
-
-// Allow hosts built with older SDKs to use the public macOS 27 API.
-#ifndef __MAC_27_0
-@protocol ZanViewCornerRadii
-@property(readonly) CGFloat topLeft;
-@end
-@interface NSView (ZanWindowCorners)
-@property(readonly) NSObject<ZanViewCornerRadii>* effectiveCornerRadii;
-@end
-#endif
 
 namespace zan {
 namespace {
-
-std::optional<double> WindowRadius(NSWindow* window) {
-  if (@available(macOS 27, *)) {
-    // The full-size content view has the frame's four equal radii, even
-    // when its backing layer reports a zero cornerRadius.
-    NSView* content = window.contentView;
-    if ([content respondsToSelector:@selector(effectiveCornerRadii)]) {
-      if (auto* radii = content.effectiveCornerRadii)
-        return radii.topLeft;
-    }
-  }
-  return std::nullopt;
-}
 
 void ClipOverlay(NSWindow* overlay,
                  NSWindow* parent,
@@ -58,7 +36,8 @@ void ClipOverlay(NSWindow* overlay,
   // would miss its four sibling scrim bands.
   const CGSize size = layer.bounds.size;
   const CGFloat radius = OverlayCornerRadius(
-      is_popup, is_fullscreen, WindowRadius(parent), frame_radius,
+      is_popup, is_fullscreen,
+      SystemWindowCornerRadius(gfx::NativeWindow(parent)), frame_radius,
       parent.backingScaleFactor, std::min(size.width, size.height));
   [CATransaction begin];
   [CATransaction setDisableActions:YES];

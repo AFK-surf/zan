@@ -15,7 +15,8 @@
       "engine/patches/0010-toolbar-webui.patch",
       "engine/patches/0011-internal-page-first-paint.patch",
       "engine/patches/0012-mac-gpu.patch",
-      "engine/patches/0013-mac-frame-receipt.patch"
+      "engine/patches/0013-mac-frame-receipt.patch",
+      "engine/patches/0014-mac-continuous-corners.patch"
     ]
   },
   "upstreamPatches": [
@@ -110,7 +111,28 @@
     "gpu/command_buffer/service/shared_image/shared_image_manager.h",
     "gpu/ipc/service/BUILD.gn",
     "gpu/ipc/service/shared_image_stub.cc",
-    "gpu/ipc/service/shared_image_stub.h"
+    "gpu/ipc/service/shared_image_stub.h",
+    "cc/trees/occlusion_tracker.cc",
+    "chrome/browser/ui/views/frame/contents_container_view.cc",
+    "components/viz/common/viz_utils.cc",
+    "components/viz/service/display/ca_layer_overlay.cc",
+    "components/viz/service/display/occlusion_culler.cc",
+    "components/viz/service/display/overlay_candidate.h",
+    "components/viz/service/display/overlay_candidate_factory.cc",
+    "components/viz/service/display/skia_renderer.cc",
+    "components/viz/service/display/surface_aggregator.cc",
+    "components/viz/service/display_embedder/output_presenter_gl.cc",
+    "ui/accelerated_widget_mac/ca_renderer_layer_tree.h",
+    "ui/accelerated_widget_mac/ca_renderer_layer_tree.mm",
+    "ui/compositor/layer_animation_element.cc",
+    "ui/gfx/geometry/mask_filter_info.cc",
+    "ui/gfx/geometry/mask_filter_info.h",
+    "ui/gfx/geometry/rounded_corners_f.cc",
+    "ui/gfx/geometry/rounded_corners_f.h",
+    "ui/gfx/mojom/mask_filter_info.mojom",
+    "ui/gfx/mojom/mask_filter_info_mojom_traits.cc",
+    "ui/gfx/mojom/mask_filter_info_mojom_traits.h",
+    "ui/gl/ca_renderer_layer_params.h"
   ],
   "upstreamReadOnly": [
     "content/gpu/gpu_child_thread.cc",

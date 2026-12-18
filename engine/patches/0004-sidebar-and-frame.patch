@@ -1901,7 +1901,7 @@ index 563a91145c5feafe896c1d25a03bf5238840e3d2..e3162a852c609a80f42fabe4ba55346d
  
  #endif  // CHROME_BROWSER_UI_VIEWS_FRAME_MULTI_CONTENTS_DROP_TARGET_VIEW_H_
 diff --git a/chrome/browser/ui/views/frame/multi_contents_view.cc b/chrome/browser/ui/views/frame/multi_contents_view.cc
-index fce93f3a13464e03f9848107e92dd27ed1609b3d..93ab373a4722837f24da218ea53b7cdecb41ee63 100644
+index fce93f3a13464e03f9848107e92dd27ed1609b3d..6f2030d207dc3290b0fc40216668801f4ecb0f64 100644
 --- a/chrome/browser/ui/views/frame/multi_contents_view.cc
 +++ b/chrome/browser/ui/views/frame/multi_contents_view.cc
 @@ -19,6 +19,9 @@
@@ -1914,7 +1914,7 @@ index fce93f3a13464e03f9848107e92dd27ed1609b3d..93ab373a4722837f24da218ea53b7cde
  #include "chrome/browser/ui/views/frame/contents_container_view.h"
  #include "chrome/browser/ui/views/frame/contents_separator.h"
  #include "chrome/browser/ui/views/frame/contents_web_view.h"
-@@ -43,10 +46,34 @@
+@@ -43,10 +46,35 @@
  #include "content/public/common/url_constants.h"
  #include "ui/base/metadata/metadata_impl_macros.h"
  #include "ui/base/ozone_buildflags.h"
@@ -1936,6 +1936,7 @@ index fce93f3a13464e03f9848107e92dd27ed1609b3d..93ab373a4722837f24da218ea53b7cde
 +#include "chrome/browser/ui/zan/zan_inset_corner_masks.h"
 +#include "chrome/browser/ui/zan/zan_inset_corner_policy.h"
 +#include "chrome/browser/ui/zan/zan_sidebar_resize_grip.h"
++#include "chrome/browser/ui/zan/zan_window_corner_radius.h"
 +#include "content/public/browser/web_contents_observer.h"
  #include "ui/compositor/layer.h"
 +#include "ui/compositor/layer_solid_color.h"
@@ -1949,7 +1950,7 @@ index fce93f3a13464e03f9848107e92dd27ed1609b3d..93ab373a4722837f24da218ea53b7cde
  #include "ui/views/layout/flex_layout_types.h"
  #include "ui/views/layout/layout_types.h"
  #include "ui/views/layout/proposed_layout.h"
-@@ -63,6 +90,461 @@ void MultiContentsView::ContentsSeparators::Reset() {
+@@ -63,6 +91,491 @@ void MultiContentsView::ContentsSeparators::Reset() {
    corner_separator = nullptr;
  }
  
@@ -1959,6 +1960,37 @@ index fce93f3a13464e03f9848107e92dd27ed1609b3d..93ab373a4722837f24da218ea53b7cde
 +#else
 +constexpr bool kZanUseAuraCornerMask = false;
 +#endif
++
++// The single card's corner radius (DIP). macOS: concentric with the window
++// frame (the system's window radius less the frame gutter), never below the
++// fixed inset radius. Elsewhere: the fixed inset radius.
++float ZanInsetCardRadius([[maybe_unused]] const BrowserView* browser_view) {
++#if BUILDFLAG(IS_MAC)
++  const views::Widget* widget =
++      browser_view ? browser_view->GetWidget() : nullptr;
++  if (widget) {
++    if (const std::optional<double> window_radius =
++            zan::SystemWindowCornerRadius(widget->GetNativeWindow())) {
++      return zan::ConcentricInsetCornerRadius(*window_radius,
++                                              zan::kPageFrameInsetDip);
++    }
++  }
++#endif
++  return zan::kZanInsetCornerRadius;
++}
++
++// The single card's clip. macOS cuts it with the window frame's continuous
++// curve in the compositor, so every frame theme gets it, and the shadow
++// pieces (zan_inset_corner_masks.cc) follow the same curve.
++gfx::RoundedCornersF ZanInsetCardCorners(const BrowserView* browser_view,
++                                         bool use_mask) {
++  gfx::RoundedCornersF corners(zan::ComputeHardwareClipRadius(
++      ZanInsetCardRadius(browser_view), use_mask));
++#if BUILDFLAG(IS_MAC)
++  corners.set_continuous(true);
++#endif
++  return corners;
++}
 +
 +class ZanBackdropWebContentsObserver : public content::WebContentsObserver {
 + public:
@@ -2211,8 +2243,7 @@ index fce93f3a13464e03f9848107e92dd27ed1609b3d..93ab373a4722837f24da218ea53b7cde
 +  }
 +  const bool use_mask =
 +      ShouldUseZanCornerMask(browser_view, bg_view, /*is_in_split=*/false);
-+  return gfx::RoundedCornersF(
-+      zan::ComputeHardwareClipRadius(zan::kZanInsetCornerRadius, use_mask));
++  return ZanInsetCardCorners(browser_view, use_mask);
 +}
 +
 +template <typename ContainerVec>
@@ -2411,7 +2442,7 @@ index fce93f3a13464e03f9848107e92dd27ed1609b3d..93ab373a4722837f24da218ea53b7cde
  MultiContentsView::MultiContentsView(
      BrowserView* browser_view,
      std::unique_ptr<MultiContentsViewDelegate> delegate)
-@@ -77,6 +559,166 @@ MultiContentsView::MultiContentsView(
+@@ -77,6 +590,166 @@ MultiContentsView::MultiContentsView(
  
    background_view_ =
        AddChildView(std::make_unique<MultiContentsBackgroundView>(browser_view));
@@ -2578,7 +2609,7 @@ index fce93f3a13464e03f9848107e92dd27ed1609b3d..93ab373a4722837f24da218ea53b7cde
  
    contents_container_views_.push_back(
        AddChildView(std::make_unique<ContentsContainerView>(browser_view_)));
-@@ -133,6 +775,42 @@ MultiContentsView::MultiContentsView(
+@@ -133,6 +806,42 @@ MultiContentsView::MultiContentsView(
                                   kLensOverlayViewElementId);
    lens_overlay_view->SetVisible(false);
    lens_overlay_view->SetLayoutManager(std::make_unique<views::FillLayout>());
@@ -2621,7 +2652,7 @@ index fce93f3a13464e03f9848107e92dd27ed1609b3d..93ab373a4722837f24da218ea53b7cde
    lens_overlay_view_ = AddChildView(std::move(lens_overlay_view));
  
    for (auto& contents_container_view : contents_container_views_) {
-@@ -183,6 +861,7 @@ MultiContentsView::MultiContentsView(
+@@ -183,6 +892,7 @@ MultiContentsView::MultiContentsView(
  }
  
  MultiContentsView::~MultiContentsView() {
@@ -2629,7 +2660,7 @@ index fce93f3a13464e03f9848107e92dd27ed1609b3d..93ab373a4722837f24da218ea53b7cde
    // Clear the map and vectors before `RemoveAllChildViews()` to avoid having
    // dangling pointers.
    container_focusable_map_.clear();
-@@ -217,18 +896,34 @@ ContentsContainerView* MultiContentsView::GetInactiveContentsContainerView()
+@@ -217,18 +927,34 @@ ContentsContainerView* MultiContentsView::GetInactiveContentsContainerView()
  }
  
  const gfx::RoundedCornersF& MultiContentsView::GetBackgroundRadii() const {
@@ -2667,7 +2698,7 @@ index fce93f3a13464e03f9848107e92dd27ed1609b3d..93ab373a4722837f24da218ea53b7cde
      GetInactiveContentsContainerView()->SetRoundedCorners(
          gfx::RoundedCornersF());
    }
-@@ -438,6 +1133,13 @@ double MultiContentsView::CalculateRatioWithSnapPoints(
+@@ -438,6 +1164,13 @@ double MultiContentsView::CalculateRatioWithSnapPoints(
  
  void MultiContentsView::OnThemeChanged() {
    views::View::OnThemeChanged();
@@ -2681,7 +2712,7 @@ index fce93f3a13464e03f9848107e92dd27ed1609b3d..93ab373a4722837f24da218ea53b7cde
    UpdateContentsBorderAndOverlay();
  }
  
-@@ -507,12 +1209,30 @@ views::ProposedLayout MultiContentsView::CalculateProposedLayout(
+@@ -507,12 +1240,30 @@ views::ProposedLayout MultiContentsView::CalculateProposedLayout(
  
    gfx::Rect available_space = gfx::Rect(width, height);
  
@@ -2714,7 +2745,7 @@ index fce93f3a13464e03f9848107e92dd27ed1609b3d..93ab373a4722837f24da218ea53b7cde
      available_space =
          CalculateDropTargetLayout(available_space, layouts.child_layouts);
    }
-@@ -520,8 +1240,23 @@ views::ProposedLayout MultiContentsView::CalculateProposedLayout(
+@@ -520,8 +1271,23 @@ views::ProposedLayout MultiContentsView::CalculateProposedLayout(
    available_space =
        CalculateSeparatorLayouts(available_space, layouts.child_layouts);
  
@@ -2739,7 +2770,7 @@ index fce93f3a13464e03f9848107e92dd27ed1609b3d..93ab373a4722837f24da218ea53b7cde
    }
    ViewSizes sizes = GetViewSizes(available_space);
  
-@@ -550,6 +1285,72 @@ views::ProposedLayout MultiContentsView::CalculateProposedLayout(
+@@ -550,6 +1316,73 @@ views::ProposedLayout MultiContentsView::CalculateProposedLayout(
    layouts.child_layouts.emplace_back(contents_container_views_[1].get(),
                                       contents_container_views_[1]->GetVisible(),
                                       end_rect);
@@ -2783,7 +2814,8 @@ index fce93f3a13464e03f9848107e92dd27ed1609b3d..93ab373a4722837f24da218ea53b7cde
 +    }
 +    if (zan_state->corner_masks) {
 +      zan_state->corner_masks->PopulateChildLayouts(
-+          gfx::Rect(width, height), use_pieces, zan::kZanInsetCornerRadius,
++          gfx::Rect(width, height), use_pieces,
++          ZanInsetCardRadius(browser_view_),
 +          active_visible, active_rect, &layouts.child_layouts);
 +    }
 +    if (zan_state->center_frame) {
@@ -2812,7 +2844,7 @@ index fce93f3a13464e03f9848107e92dd27ed1609b3d..93ab373a4722837f24da218ea53b7cde
    layouts.child_layouts.emplace_back(lens_overlay_view_.get(),
                                       lens_overlay_view_->GetVisible(),
                                       gfx::Rect(width, height));
-@@ -561,6 +1362,35 @@ views::ProposedLayout MultiContentsView::CalculateProposedLayout(
+@@ -561,6 +1394,35 @@ views::ProposedLayout MultiContentsView::CalculateProposedLayout(
  void MultiContentsView::BeforeApplyLayout(const views::ProposedLayout& layout) {
    UpdateTopSeparatorLayer(layout);
  
@@ -2842,13 +2874,13 @@ index fce93f3a13464e03f9848107e92dd27ed1609b3d..93ab373a4722837f24da218ea53b7cde
 +              .value_or(SK_ColorTRANSPARENT);
 +      zan_state->corner_masks->SyncFromAppliedLayout(
 +          layout, GetActiveContentsContainerView(), use_pieces,
-+          zan::kZanInsetCornerRadius, frame_color);
++          ZanInsetCardRadius(browser_view_), frame_color);
 +    }
 +  }
    if (!target_content_bounds_) {
      for (auto& contents : contents_container_views_) {
        contents->SetTargetContentBounds(std::nullopt);
-@@ -635,7 +1465,8 @@ void MultiContentsView::UpdateTopSeparatorLayer(
+@@ -635,7 +1497,8 @@ void MultiContentsView::UpdateTopSeparatorLayer(
  gfx::Rect MultiContentsView::CalculateDropTargetLayout(
      const gfx::Rect& available_space,
      views::ProposedLayout::ChildLayoutList& child_layouts) const {
@@ -2858,7 +2890,7 @@ index fce93f3a13464e03f9848107e92dd27ed1609b3d..93ab373a4722837f24da218ea53b7cde
    if (!drop_target_view_->GetVisible()) {
      child_layouts.emplace_back(drop_target_view_.get(), false, gfx::Rect());
      return available_space;
-@@ -664,6 +1495,21 @@ gfx::Rect MultiContentsView::CalculateDropTargetLayout(
+@@ -664,6 +1527,21 @@ gfx::Rect MultiContentsView::CalculateDropTargetLayout(
    }
    drop_target_bounds.Subtract(remaining_space);
  
@@ -2880,7 +2912,7 @@ index fce93f3a13464e03f9848107e92dd27ed1609b3d..93ab373a4722837f24da218ea53b7cde
    child_layouts.emplace_back(drop_target_view_.get(), true, drop_target_bounds);
    return remaining_space;
  }
-@@ -695,7 +1541,9 @@ gfx::Rect MultiContentsView::CalculateSeparatorLayouts(
+@@ -695,7 +1573,9 @@ gfx::Rect MultiContentsView::CalculateSeparatorLayouts(
        contents_separators_.should_show_top,
        gfx::Rect(available_space.origin(), {width, separator_height}));
  
@@ -2890,7 +2922,7 @@ index fce93f3a13464e03f9848107e92dd27ed1609b3d..93ab373a4722837f24da218ea53b7cde
        drop_target_view_->side() == MultiContentsDropTargetView::DropSide::START;
    const int leading_separator_width =
        should_show_leading
-@@ -706,6 +1554,7 @@ gfx::Rect MultiContentsView::CalculateSeparatorLayouts(
+@@ -706,6 +1586,7 @@ gfx::Rect MultiContentsView::CalculateSeparatorLayouts(
        gfx::Rect(available_space.origin(), {leading_separator_width, height}));
  
    const bool should_show_trailing =
@@ -2898,7 +2930,7 @@ index fce93f3a13464e03f9848107e92dd27ed1609b3d..93ab373a4722837f24da218ea53b7cde
        drop_target_view_->side() == MultiContentsDropTargetView::DropSide::END;
  
    const int trailing_separator_width =
-@@ -812,13 +1661,18 @@ void MultiContentsView::UpdateContentsBorderAndOverlay() {
+@@ -812,13 +1693,18 @@ void MultiContentsView::UpdateContentsBorderAndOverlay() {
    for (auto& contents_container_view : contents_container_views_) {
      const bool is_active =
          contents_container_view->contents_view() == GetActiveContentsView();

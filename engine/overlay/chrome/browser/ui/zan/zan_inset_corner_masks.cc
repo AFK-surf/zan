@@ -8,6 +8,7 @@
 #include "base/functional/bind.h"
 #include "base/functional/callback.h"
 #include "base/i18n/rtl.h"
+#include "build/build_config.h"
 #include "cc/paint/draw_looper.h"
 #include "cc/paint/paint_canvas.h"
 #include "cc/paint/paint_flags.h"
@@ -15,6 +16,7 @@
 #include "third_party/skia/include/core/SkBlendMode.h"
 #include "chrome/browser/ui/zan/zan_frame_theme_view.h"
 #include "third_party/skia/include/core/SkClipOp.h"
+#include "third_party/skia/include/core/SkPath.h"
 #include "third_party/skia/include/core/SkPoint.h"
 #include "third_party/skia/include/core/SkRRect.h"
 #include "third_party/skia/include/core/SkRect.h"
@@ -24,6 +26,8 @@
 #include "ui/base/metadata/metadata_types.h"
 #include "ui/compositor/layer.h"
 #include "ui/gfx/canvas.h"
+#include "ui/gfx/geometry/mask_filter_info.h"
+#include "ui/gfx/geometry/rrect_f.h"
 #include "ui/gfx/geometry/vector2d_f.h"
 #include "ui/gfx/scoped_canvas.h"
 #include "ui/views/accessibility/view_accessibility.h"
@@ -219,6 +223,11 @@ class ZanCornerMaskView : public views::View {
     const SkRRect card = SkRRect::MakeRectXY(
         SkRect::MakeLTRB(edges.left, edges.top, edges.right, edges.bottom),
         radius, radius);
+#if BUILDFLAG(IS_MAC)
+    // The compositor clips the card with continuous corners on macOS
+    // (multi_contents_view.cc ZanInsetCardCorners): cut and shadow that curve.
+    const SkPath card_shape = gfx::ContinuousRRectPath(gfx::RRectF(card));
+#endif
 
     // Everything is drawn outside the card, so the frame fill and the shadow
     // can never tint a web pixel. A single rounded-rect clip is evaluated in
@@ -235,7 +244,12 @@ class ZanCornerMaskView : public views::View {
                            static_cast<SkScalar>(h)),
           SkClipOp::kIntersect, /*do_anti_alias=*/false);
     }
+#if BUILDFLAG(IS_MAC)
+    sk_canvas->clipPath(card_shape, SkClipOp::kDifference,
+                        /*do_anti_alias=*/true);
+#else
     sk_canvas->clipRRect(card, SkClipOp::kDifference, /*do_anti_alias=*/true);
+#endif
     if (fills_frame_) {
       if (theme_.has_value() && theme_->IsTextured()) {
         gfx::Point origin;
@@ -262,7 +276,11 @@ class ZanCornerMaskView : public views::View {
     flags.setStyle(cc::PaintFlags::kFill_Style);
     flags.setColor(SK_ColorBLACK);
     flags.setLooper(looper.Detach());
+#if BUILDFLAG(IS_MAC)
+    sk_canvas->drawPath(card_shape, flags);
+#else
     sk_canvas->drawRRect(card, flags);
+#endif
 
     if (fades_out_) {
       // Keep all of the shadow at the card's side of the piece and none of it
