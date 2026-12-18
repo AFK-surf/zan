@@ -1307,10 +1307,23 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: ${{ runner.temp }}/pion-cas
-          key: zan-macos-ui-pion-cas-v2-${{ env.MACOS_TC_ID }}-${{ steps.deps.outputs.pion_rev }}-${{ steps.deps.outputs.invar_rev }}-${{ hashFiles('ui/packages/**', 'ui/scripts/deps-icons.sh', 'ui/scripts/gen_icon_pack.py', 'ui/scripts/icon_map.txt', 'ui/scripts/icon_pack_empty/**') }}
+          key: zan-macos-ui-pion-cas-v2-${{ env.MACOS_TC_ID }}-${{ steps.deps.outputs.pion_rev }}-${{ steps.deps.outputs.invar_rev }}-${{ hashFiles('ui/packages/**', 'updater/pion/**', 'ui/scripts/deps-icons.sh', 'ui/scripts/gen_icon_pack.py', 'ui/scripts/icon_map.txt', 'ui/scripts/icon_pack_empty/**') }}
           restore-keys: |
             zan-macos-ui-pion-cas-v2-${{ env.MACOS_TC_ID }}-${{ steps.deps.outputs.pion_rev }}-${{ steps.deps.outputs.invar_rev }}-
             zan-macos-ui-pion-cas-v2-${{ env.MACOS_TC_ID }}-${{ steps.deps.outputs.pion_rev }}-
+
+      # The updater's macOS-only tests (rename_exchange swap, quarantine cleared with xattr -drs, AppTranslocation)
+      # are skipped on the Linux and Windows updater jobs: this is the one runner where they run.
+      - name: Test Pion updater on macOS
+        env:
+          PIONC: ${{ github.workspace }}/.pion/out/pionc2
+          PION_QBE: ${{ github.workspace }}/.pion/out/qbe
+          PION_RT_LIB: ${{ github.workspace }}/.pion/out/libpionrt.a
+          PION_SRC: ${{ github.workspace }}/ui/deps/pion
+          PION_CACHE_DIR: ${{ runner.temp }}/pion-cas
+        run: |
+          chmod +x "$PIONC" "$PION_QBE"
+          "$PIONC" test --locked --json updater/pion
 
       - name: Run Pion+Invar tests, build cdylib, and run AppKit smoke
         env:

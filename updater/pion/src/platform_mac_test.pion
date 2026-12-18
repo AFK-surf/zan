@@ -178,3 +178,44 @@ test "mac apply keeps com.apple.quarantine when verification fails" (w : World) 
   debug_assert(mac_has_quarantine(w, pending.install_path), "untouched install keeps quarantine")
   let _ = fs::remove_all(w, root)
 }
+
+fn mac_set_link_quarantine(w : World, path : String) -> Unit {
+  let _ = must_ok(run_updater_tool(w, ["/usr/bin/xattr", "-w", "-s", "com.apple.quarantine", "00c1;00000000;Zan;", path]))
+}
+
+fn mac_link_has_quarantine(w : World, path : String) -> Bool {
+  match proc::output(w, ["/usr/bin/xattr", "-p", "-s", "com.apple.quarantine", path], proc::spawn_options(), proc::output_options()) {
+    Ok(out) => out.status.success()
+    Err(_) => false
+  }
+}
+
+test "mac apply finishing a recorded swap clears quarantine on links but never outside the bundle" (w : World) {
+  if os::os_name() != "macos" { return }
+  let root = mk_tmp(w, "mac-swapped-quarantine")
+  let pending = mac_fixture(w, root)
+  // The helper stopped after the exchange and after recording it: only status and quarantine remain.
+  must_ok(io_result(fs::rename_exchange(w, pending.staged_path, pending.install_path)))
+  must_ok(mac_write_json(mac_pending_path(root), marshal_pending_app_update(PendingAppUpdate::{ ..pending, swapped: true })))
+  let child = path_join(pending.install_path, "Contents/Versions/new")
+  let outside = path_join(root, "outside.txt")
+  write_fake(w, outside, "not part of the bundle")
+  let outer_link = path_join(pending.install_path, "Contents/Resources/outside")
+  let inner_link = path_join(pending.install_path, "Contents/Versions/current")
+  write_fake(w, path_join(pending.install_path, "Contents/Resources/keep"), "")
+  let _ = must_ok(run_updater_tool(w, ["/bin/ln", "-s", outside, outer_link]))
+  let _ = must_ok(run_updater_tool(w, ["/bin/ln", "-s", "new", inner_link]))
+  for path in [pending.install_path, child, outside] { mac_set_quarantine(w, path) }
+  for link in [outer_link, inner_link] { mac_set_link_quarantine(w, link) }
+  debug_assert(mac_link_has_quarantine(w, outer_link) && mac_link_has_quarantine(w, inner_link), "links start quarantined")
+  mac_fixture_apply(w, root, pending)
+  let status = must_ok(parse_update_status(must_ok(read_text(w, path_join(root, "updates/status.json")))))
+  debug_assert(status.state == "up_to_date" && status.current_version == pending.version, "recorded swap finishes")
+  debug_assert(fs::stat(w, mac_pending_path(root)).is_err(), "pending cleaned")
+  debug_assert(!mac_has_quarantine(w, pending.install_path), "swapped bundle quarantine cleared")
+  debug_assert(!mac_has_quarantine(w, child), "swapped child quarantine cleared")
+  debug_assert(!mac_link_has_quarantine(w, outer_link), "link to outside loses its own quarantine")
+  debug_assert(!mac_link_has_quarantine(w, inner_link), "link inside loses its own quarantine")
+  debug_assert(mac_has_quarantine(w, outside), "file outside the bundle keeps quarantine")
+  let _ = fs::remove_all(w, root)
+}

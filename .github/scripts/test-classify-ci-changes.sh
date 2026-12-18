@@ -159,9 +159,23 @@ assert_case "pr-docs-and-site-only" pull_request "${BASE_SHA}" "" "${HEAD}" fals
 assert_case "push-main-docs-and-site-only" push "" "${BASE_SHA}" "${HEAD}" false false false false
 
 # 2. updater / installer -> updater + installer only (must NOT occupy macos-15 ui)
-HEAD="$(commit_paths updater/pion/src/update_command.pion)"
+HEAD="$(commit_paths updater/pion/src/manifest.pion)"
 assert_case "pr-updater-no-ui" pull_request "${BASE_SHA}" "" "${HEAD}" true true false false
 assert_case "push-main-updater-no-ui" push "" "${BASE_SHA}" "${HEAD}" true true false false
+
+# 2a. ...except the updater's macOS branches: native-ui runs updater/pion's tests on macos-15, where its macOS-only
+#     tests run (quarantine through xattr), so those files turn ui on, and no browser. Every updater/pion/src file that
+#     branches on macOS is held to that.
+HEAD="$(commit_paths updater/pion/src/platform_mac.pion)"
+assert_case "pr-updater-mac-platform" pull_request "${BASE_SHA}" "" "${HEAD}" true true true false
+assert_case "merge-group-updater-mac-platform" merge_group "${BASE_SHA}" "" "${HEAD}" true true true false
+assert_case "push-main-updater-mac-platform" push "" "${BASE_SHA}" "${HEAD}" true true true false
+HEAD="$(commit_paths updater/pion/src/platform_mac_test.pion)"
+assert_case "merge-group-updater-mac-platform-test" merge_group "${BASE_SHA}" "" "${HEAD}" true true true false
+while IFS= read -r MAC_PATH; do
+  HEAD="$(commit_paths "${MAC_PATH}")"
+  assert_case "merge-group-updater-macos-branch ${MAC_PATH}" merge_group "${BASE_SHA}" "" "${HEAD}" true true true false
+done < <(git -C "${ROOT}" grep -l -F '"macos"' -- 'updater/pion/src/*.pion')
 
 HEAD="$(commit_paths updater/pion/src/machine_client.pion)"
 assert_case "push-main-updater-client-no-ui" push "" "${BASE_SHA}" "${HEAD}" true true false false
