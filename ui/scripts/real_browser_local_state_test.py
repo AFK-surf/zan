@@ -105,5 +105,99 @@ class TraceDeleteTest(unittest.TestCase):
         browser.check.assert_called_once_with("delete")
 
 
+class LocalStateOverlapOrderTest(unittest.TestCase):
+    """Profile Local State writes run before the ~13-15s single-window checks so the 10s timer overlaps."""
+
+    def test_trace_schedules_create_and_rename_before_drag_and_delete_after(self):
+        events = []
+        browser = mock.MagicMock()
+        browser.proc.poll.return_value = None
+        browser.desktop.find.return_value = []
+        browser.settings.side_effect = lambda *a, **k: events.append("settings")
+        browser.click.side_effect = lambda label, **k: events.append(f"click:{label}")
+
+        from contextlib import contextmanager
+
+        @contextmanager
+        def ctx(*a, **k):
+            yield browser
+
+        @contextmanager
+        def tmp_ctx(prefix):
+            with tempfile.TemporaryDirectory(prefix=prefix) as d:
+                yield Path(d)
+
+        with mock.patch.object(profiles.TRACE, "enabled", True), \
+                mock.patch.object(profiles.TRACE, "check_complete", lambda: events.append("trace_complete")), \
+                mock.patch.object(profiles, "scratch", tmp_ctx), \
+                mock.patch.object(profiles, "launch", ctx), \
+                mock.patch.object(profiles, "catalog", lambda _p: {"Default": {"name": "Your Zan"}}), \
+                mock.patch.object(profiles, "case_create", lambda _b, persisted=True: (events.append(f"create:{persisted}"), None)[1]), \
+                mock.patch.object(profiles, "case_rename", lambda _b, _c: events.append("rename")), \
+                mock.patch.object(profiles, "case_drag_before", lambda _b: events.append("drag")), \
+                mock.patch.object(profiles, "check_navigation", lambda _b, _u, **k: events.append("nav")), \
+                mock.patch.object(profiles.app_menu, "check_pages", lambda _b, _u, **k: events.append("app_menu")), \
+                mock.patch.object(profiles, "case_compact_spaces", lambda _b: events.append("compact_spaces")), \
+                mock.patch.object(profiles, "case_switch", lambda _b, _o, _m: events.append("switch")), \
+                mock.patch.object(profiles, "case_delete", lambda _b, _c=None: events.append("delete")):
+            profiles.check_profiles(Path("/bin/true"), Path("/tmp/lib"))
+
+        self.assertEqual(events, [
+            "settings", "create:False", "rename", "click:Close Settings",
+            "drag", "nav", "app_menu", "compact_spaces",
+            "settings", "switch", "delete", "trace_complete",
+        ])
+
+    def test_profiles_schedules_create_before_check_tabs_and_reads_id_after(self):
+        events = []
+        browser = mock.MagicMock()
+        browser.proc.poll.return_value = None
+        browser.desktop.find.return_value = []
+        browser.settings.side_effect = lambda *a, **k: events.append("settings")
+        browser.click.side_effect = lambda label, **k: events.append(f"click:{label}")
+        browser.profile_id.side_effect = lambda name: (events.append(f"profile_id:{name}"), "Profile 1" if name == profiles.NAME else "Default")[1]
+
+        from contextlib import contextmanager
+
+        @contextmanager
+        def ctx(*a, **k):
+            yield browser
+
+        @contextmanager
+        def tmp_ctx(prefix):
+            with tempfile.TemporaryDirectory(prefix=prefix) as d:
+                yield Path(d)
+
+        @contextmanager
+        def provider_ctx():
+            yield ("http://127.0.0.1:0", None)
+
+        with mock.patch.object(profiles.TRACE, "enabled", False), \
+                mock.patch.object(profiles, "verify_recovery", lambda *a: events.append("recovery")), \
+                mock.patch.object(profiles, "search_provider", provider_ctx), \
+                mock.patch.object(profiles, "only_page", lambda _b: {"targetId": "t1"}), \
+                mock.patch.object(profiles, "check_search", lambda *a: events.append("search")), \
+                mock.patch.object(profiles, "check_windows", lambda *a: events.append("windows")), \
+                mock.patch.object(profiles, "check_navigation", lambda *a, **k: events.append("nav")), \
+                mock.patch.object(profiles, "scratch", tmp_ctx), \
+                mock.patch.object(profiles, "launch", ctx), \
+                mock.patch.object(profiles, "catalog", lambda _p: {"Default": {"name": "Your Zan"}}), \
+                mock.patch.object(profiles, "case_create", lambda _b, persisted=True: (events.append(f"create:{persisted}"), None)[1]), \
+                mock.patch.object(profiles, "check_tabs", lambda _b, _u: events.append("check_tabs")), \
+                mock.patch.object(profiles, "switch_rename_editor", lambda _b, orig: (events.append("switch_editor"), "HandoffHome")[1]), \
+                mock.patch.object(profiles, "case_rename", lambda _b, cid: events.append(f"rename:{cid}")), \
+                mock.patch.object(profiles, "case_switch", lambda _b, _o, _m: events.append("switch")), \
+                mock.patch.object(profiles, "names_on_disk", lambda _p: {"Default": "HandoffHome", "Profile 1": profiles.RENAMED}), \
+                mock.patch.object(profiles, "case_delete", lambda _b, cid=None: events.append(f"delete:{cid}")), \
+                mock.patch.object(profiles, "check_active_profile_path", lambda _b, pid: events.append(f"path:{pid}")), \
+                mock.patch.object(profiles.subprocess, "run", lambda *a, **k: events.append("e2e")):
+            profiles.check_profiles(Path("/bin/true"), Path("/tmp/lib"))
+
+        self.assertLess(events.index("create:False"), events.index("check_tabs"))
+        self.assertLess(events.index("check_tabs"), events.index(f"profile_id:{profiles.NAME}"))
+        self.assertIn("rename:Profile 1", events)
+        self.assertIn("delete:Profile 1", events)
+
+
 if __name__ == "__main__":
     unittest.main()
