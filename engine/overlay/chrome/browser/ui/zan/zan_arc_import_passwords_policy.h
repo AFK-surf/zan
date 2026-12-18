@@ -11,6 +11,7 @@
 #include <string>
 #include <string_view>
 #include <tuple>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -26,6 +27,7 @@ inline constexpr size_t kMaxLoginRowsRead = 50'000;
 inline constexpr std::string_view kMacService = "Arc Safe Storage";
 inline constexpr std::string_view kMacAccount = "Arc";
 inline constexpr std::string_view kMacSalt = "saltysalt";
+inline constexpr std::string_view kMacCustomSalt = "pepper";  // macOS v11 (KeychainKeyProviderUserDataDirProtection)
 inline constexpr uint32_t kMacIterations = 1003;
 inline constexpr size_t kMacKeyBytes = 16;  // AES-128-CBC
 inline constexpr size_t kWinKeyBytes = 32;  // AES-256-GCM
@@ -145,33 +147,50 @@ enum class KeyStatus { kOk, kDenied, kNotFound, kFailed };
 
 // macOS: the key from the Keychain item's secret, as Chromium derives its own.
 template <class C>
-bool MacKey(std::string_view secret, C& c, Secret& key) {
-  if (!secret.empty() && c.Pbkdf2Sha1(secret, kMacSalt, kMacIterations, key.Resize(kMacKeyBytes))) return true;
+bool MacKeyWithSalt(std::string_view secret, std::string_view salt, C& c, Secret& key) {
+  if (!secret.empty() && c.Pbkdf2Sha1(secret, salt, kMacIterations, key.Resize(kMacKeyBytes))) return true;
   key.Clear();
   return false;
 }
 
-// One `password_value` into `out` (left empty unless kOk). macOS `v10`: AES-128-CBC, an IV of 16 spaces. Windows
-// `v10` / `v11`: AES-256-GCM, a 12-byte nonce, the 16-byte tag last. Windows `v20` is App-Bound: only Arc's own
-// elevated service can open it.
 template <class C>
-Opened Open(Os os, std::string_view blob, std::string_view key, C& c, Secret& out) {
+bool MacKey(std::string_view secret, C& c, Secret& key) {
+  return MacKeyWithSalt(secret, kMacSalt, c, key);
+}
+
+// One sealed value into `out` (left empty unless kOk). macOS `v10` (saltysalt) / `v11` (pepper): AES-128-CBC, an IV of
+// 16 spaces. Windows `v10` / `v11`: AES-256-GCM, a 12-byte nonce, the 16-byte tag last. Windows `v20` is App-Bound:
+// only the source browser's own elevated service can open it.
+template <class C>
+Opened OpenWithAltKey(Os os,
+                      std::string_view blob,
+                      std::string_view key,
+                      std::string_view mac_v11_key,
+                      C& c,
+                      Secret& out,
+                      bool allow_empty = false) {
   out.Clear();
   const std::string_view version = blob.substr(0, 3), body = blob.substr(std::min<size_t>(3, blob.size()));
   if (os == Os::kWin && version == "v20") return Opened::kAppBound;
   bool ok = false;
-  if (os == Os::kMac && version == "v10" && key.size() == kMacKeyBytes) {
+  if (os == Os::kMac && (version == "v10" || version == "v11")) {
+    const std::string_view active_key = version == "v11" ? mac_v11_key : key;
     const std::string iv(kBlockBytes, ' ');
-    ok = !body.empty() && body.size() % kBlockBytes == 0 && c.AesCbcDecrypt(key, iv, body, out.Resize(body.size())) &&
-         StripPkcs7(out);
+    ok = active_key.size() == kMacKeyBytes && !body.empty() && body.size() % kBlockBytes == 0 &&
+         c.AesCbcDecrypt(active_key, iv, body, out.Resize(body.size())) && StripPkcs7(out);
   } else if (os == Os::kWin && (version == "v10" || version == "v11") && key.size() == kWinKeyBytes &&
              body.size() > kNonceBytes + kTagBytes) {
     ok = c.AesGcmOpen(key, body.substr(0, kNonceBytes), body.substr(kNonceBytes),
                       out.Resize(body.size() - kNonceBytes - kTagBytes));
   }
-  ok = ok && !out.view().empty();
+  ok = ok && (allow_empty || !out.view().empty());
   if (!ok) out.Clear();
   return ok ? Opened::kOk : Opened::kFailed;
+}
+
+template <class C>
+Opened Open(Os os, std::string_view blob, std::string_view key, C& c, Secret& out) {
+  return OpenWithAltKey(os, blob, key, {}, c, out, false);
 }
 
 struct Tally {
@@ -194,11 +213,14 @@ KeyStatus OpenAll(Os os, const std::vector<Login>& logins, WipeFn wipe, KeyFn ke
     }
   }
   if (sealed.empty()) return KeyStatus::kOk;
-  Secret key(wipe), plain(wipe);
-  const KeyStatus status = key_fn(key);
+  Secret key(wipe), mac_v11(wipe), plain(wipe);
+  const KeyStatus status = [&] {
+    if constexpr (std::is_invocable_r_v<KeyStatus, KeyFn, Secret&, Secret&>) return key_fn(key, mac_v11);
+    else return key_fn(key);
+  }();
   if (status != KeyStatus::kOk) return status;
   for (const Login* l : sealed) {
-    Opened o = Open(os, l->blob, key.view(), c, plain);
+    Opened o = OpenWithAltKey(os, l->blob, key.view(), mac_v11.view(), c, plain, false);
     if (o == Opened::kOk && !take(*l, plain.view())) o = Opened::kFailed;
     t.Record(o);
     plain.Clear();

@@ -20,6 +20,7 @@
 #include "chrome/browser/browser_process.h"
 #include "chrome/browser/profiles/profile.h"
 #include "chrome/browser/ui/select_file_policy/chrome_select_file_policy.h"
+#include "chrome/browser/ui/zan/zan_arc_import_cookies.h"
 #include "chrome/browser/ui/zan/zan_arc_import_extra.h"
 #include "chrome/browser/ui/zan/zan_arc_import_extra_policy.h"
 #include "chrome/browser/ui/zan/zan_arc_import_policy.h"
@@ -134,11 +135,14 @@ base::FilePath ResolveSourceRoot(const arc::BrowserSource& source) {
 bool ProfileHasData(const base::FilePath& profile_path) {
   if (base::IsLink(profile_path) || !base::DirectoryExists(profile_path)) return false;
   for (const auto* file : {FILE_PATH_LITERAL("Bookmarks"), FILE_PATH_LITERAL("History"),
-                           FILE_PATH_LITERAL("Login Data"), FILE_PATH_LITERAL("Preferences"),
-                           FILE_PATH_LITERAL("Secure Preferences")}) {
+                           FILE_PATH_LITERAL("Login Data"), FILE_PATH_LITERAL("Cookies"),
+                           FILE_PATH_LITERAL("Preferences"), FILE_PATH_LITERAL("Secure Preferences")}) {
     const base::FilePath p = profile_path.Append(file);
     if (!base::IsLink(p) && base::PathExists(p)) return true;
   }
+  const base::FilePath net_cookies =
+      profile_path.Append(FILE_PATH_LITERAL("Network")).Append(FILE_PATH_LITERAL("Cookies"));
+  if (!base::IsLink(net_cookies) && base::PathExists(net_cookies)) return true;
   return false;
 }
 
@@ -581,7 +585,7 @@ void ZanArcImport::Handle(const std::string& method, const base::DictValue& para
     run_profile_ = profile->GetWeakPtr();
     run_source_ = target;
     run_profile_dir_ = profile_dir;
-    Begin(selection.core, selection.history, selection.passwords);
+    Begin(selection.core, selection.history, selection.passwords, selection.cookies);
     auto run = base::BindOnce(&ZanArcImport::Run, weak_factory_.GetWeakPtr(), selection.core, profile_id,
                               favorites.Clone(),
                               base::BindOnce(&ZanArcImport::AfterCore, weak_factory_.GetWeakPtr(), std::move(reply)));

@@ -25,6 +25,7 @@
 #include "chrome/browser/password_manager/factories/profile_password_store_factory.h"
 #include "chrome/browser/profiles/profile.h"
 #include "chrome/browser/ui/zan/zan_arc_import.h"
+#include "chrome/browser/ui/zan/zan_arc_import_cookies.h"
 #include "chrome/browser/ui/zan/zan_arc_import_extra.h"
 #include "chrome/browser/ui/zan/zan_arc_import_passwords_policy.h"
 #include "components/keyed_service/core/service_access_type.h"
@@ -38,6 +39,7 @@
 #include "third_party/boringssl/src/include/openssl/aes.h"
 #include "third_party/boringssl/src/include/openssl/evp.h"
 #include "third_party/boringssl/src/include/openssl/mem.h"
+#include "third_party/boringssl/src/include/openssl/sha.h"
 #include "url/gurl.h"
 
 #if BUILDFLAG(IS_MAC)
@@ -59,12 +61,17 @@
 
 namespace zan {
 
-// What a worker opened of Arc's saved logins, handed to the UI thread to store.
+// What a worker opened of the source's saved logins, handed to the UI thread to store.
 struct ZanArcImport::Logins {
   std::vector<password_manager::StoredCredential> logins;
   arc::Tally tally;
   arc::KeyStatus key = arc::KeyStatus::kOk;
   bool complete = true;
+};
+
+struct ZanArcImport::SecretsBundle {
+  std::unique_ptr<ZanArcImport::Logins> logins;
+  std::unique_ptr<ZanArcImport::CookiesRead> cookies;
 };
 
 namespace {
@@ -80,45 +87,21 @@ constexpr arc::Os kOs = arc::Os::kOther;
 constexpr base::cstring_view kLoginQuery = arc::kLoginSql;
 constexpr base::cstring_view kLoginCountQuery = arc::kLoginCountSql;
 
-// BoringSSL's ciphers for arc::Open.
-struct Bssl {
-  static const uint8_t* In(std::string_view s) { return reinterpret_cast<const uint8_t*>(s.data()); }
-  static uint8_t* Out(std::span<char> s) { return reinterpret_cast<uint8_t*>(s.data()); }
+const uint8_t* BsslIn(std::string_view s) {
+  return reinterpret_cast<const uint8_t*>(s.data());
+}
+uint8_t* BsslOut(std::span<char> s) {
+  return reinterpret_cast<uint8_t*>(s.data());
+}
 
-  bool Pbkdf2Sha1(std::string_view secret, std::string_view salt, uint32_t iterations, std::span<char> out) {
-    return PKCS5_PBKDF2_HMAC_SHA1(secret.data(), secret.size(), In(salt), salt.size(), iterations, out.size(),
-                                  Out(out)) == 1;
-  }
-  bool AesCbcDecrypt(std::string_view key, std::string_view iv, std::string_view in, std::span<char> out) {
-    AES_KEY aes;
-    std::array<uint8_t, arc::kBlockBytes> chain;
-    if (iv.size() != chain.size() || out.size() != in.size() ||
-        AES_set_decrypt_key(In(key), static_cast<unsigned>(key.size() * 8), &aes) != 0) {
-      return false;
-    }
-    std::ranges::copy(iv, chain.begin());
-    AES_cbc_encrypt(In(in), Out(out), in.size(), &aes, chain.data(), AES_DECRYPT);
-    OPENSSL_cleanse(&aes, sizeof(aes));
-    return true;
-  }
-  bool AesGcmOpen(std::string_view key, std::string_view nonce, std::string_view sealed, std::span<char> out) {
-    bssl::ScopedEVP_AEAD_CTX ctx;  // (its cleanup wipes the key schedule)
-    size_t len = 0;
-    return EVP_AEAD_CTX_init(ctx.get(), EVP_aead_aes_256_gcm(), In(key), key.size(), EVP_AEAD_DEFAULT_TAG_LENGTH,
-                             nullptr) == 1 &&
-           EVP_AEAD_CTX_open(ctx.get(), Out(out), &len, out.size(), In(nonce), nonce.size(), In(sealed),
-                             sealed.size(), nullptr, 0) == 1 &&
-           len == out.size();
-  }
-};
-
-// Source browser's key into `key`. macOS asks the person first to let Zan read the source's "<Browser> Safe Storage"
-// Keychain item; Windows opens Local State's DPAPI-sealed key as this Windows user.
+// Source browser's key into `key` (and `mac_v11_key` on macOS). macOS asks the person once to let Zan read
+// "<Browser> Safe Storage"; Windows opens Local State's DPAPI-sealed key as this Windows user.
 arc::KeyStatus SourceKey([[maybe_unused]] const base::FilePath& user_data,
                          [[maybe_unused]] std::string_view service,
                          [[maybe_unused]] std::string_view account,
-                         [[maybe_unused]] Bssl& c,
-                         [[maybe_unused]] arc::Secret& key) {
+                         [[maybe_unused]] BsslCipher& c,
+                         [[maybe_unused]] arc::Secret& key,
+                         [[maybe_unused]] arc::Secret& mac_v11_key) {
 #if BUILDFLAG(IS_MAC)
   const base::apple::ScopedCFTypeRef<CFStringRef> cf_service(
       CFStringCreateWithBytes(kCFAllocatorDefault, reinterpret_cast<const UInt8*>(service.data()),
@@ -142,7 +125,9 @@ arc::KeyStatus SourceKey([[maybe_unused]] const base::FilePath& user_data,
   const base::span<const uint8_t> bytes = base::apple::CFDataToSpan(data);
   arc::Secret secret(&OPENSSL_cleanse);
   std::ranges::copy(bytes, secret.Resize(bytes.size()).begin());
-  return arc::MacKey(secret.view(), c, key) ? arc::KeyStatus::kOk : arc::KeyStatus::kFailed;
+  const bool ok = arc::MacKey(secret.view(), c, key) &&
+                  arc::MacKeyWithSalt(secret.view(), arc::kMacCustomSalt, c, mac_v11_key);
+  return ok ? arc::KeyStatus::kOk : arc::KeyStatus::kFailed;
 #elif BUILDFLAG(IS_WIN)
   const base::FilePath local_state = user_data.Append(FILE_PATH_LITERAL("Local State"));
   if (base::IsLink(user_data) || base::IsLink(local_state)) return arc::KeyStatus::kNotFound;
@@ -236,10 +221,78 @@ password_manager::StoredCredential Credential(const arc::Login& l, std::u16strin
   return c;
 }
 
-// Blocking: saved logins for `source`, opened with its key, which is asked for only when there are some.
-std::unique_ptr<ZanArcImport::Logins> ReadArcLogins(const arc::BrowserSource* source,
-                                                    base::FilePath root,
-                                                    std::string profile_dir) {
+// Blocking: reads passwords and/or cookies with one shared SourceKey so macOS Keychain prompts at most once.
+std::unique_ptr<ZanArcImport::SecretsBundle> ReadSecrets(const arc::BrowserSource* source,
+                                                         base::FilePath root,
+                                                         std::string profile_dir,
+                                                         bool want_passwords,
+                                                         bool want_cookies) {
+  auto bundle = std::make_unique<ZanArcImport::SecretsBundle>();
+  const base::FilePath user_data = SourceUserDataDir(*source, root);
+  SharedSourceKey shared_key(user_data, source);
+  if (want_passwords) bundle->logins = ReadArcLoginsWithKey(source, root, profile_dir, shared_key);
+  if (want_cookies) bundle->cookies = ReadArcCookiesWithKey(source, root, profile_dir, shared_key);
+  return bundle;
+}
+
+}  // namespace
+
+bool BsslCipher::Pbkdf2Sha1(std::string_view secret, std::string_view salt, uint32_t iterations, std::span<char> out) {
+  return PKCS5_PBKDF2_HMAC_SHA1(secret.data(), secret.size(), BsslIn(salt), salt.size(), iterations, out.size(),
+                                BsslOut(out)) == 1;
+}
+
+bool BsslCipher::AesCbcDecrypt(std::string_view key, std::string_view iv, std::string_view in, std::span<char> out) {
+  AES_KEY aes;
+  std::array<uint8_t, arc::kBlockBytes> chain;
+  if (iv.size() != chain.size() || out.size() != in.size() ||
+      AES_set_decrypt_key(BsslIn(key), static_cast<unsigned>(key.size() * 8), &aes) != 0) {
+    return false;
+  }
+  std::ranges::copy(iv, chain.begin());
+  AES_cbc_encrypt(BsslIn(in), BsslOut(out), in.size(), &aes, chain.data(), AES_DECRYPT);
+  OPENSSL_cleanse(&aes, sizeof(aes));
+  return true;
+}
+
+bool BsslCipher::AesGcmOpen(std::string_view key, std::string_view nonce, std::string_view sealed, std::span<char> out) {
+  bssl::ScopedEVP_AEAD_CTX ctx;  // (its cleanup wipes the key schedule)
+  size_t len = 0;
+  return EVP_AEAD_CTX_init(ctx.get(), EVP_aead_aes_256_gcm(), BsslIn(key), key.size(), EVP_AEAD_DEFAULT_TAG_LENGTH,
+                           nullptr) == 1 &&
+         EVP_AEAD_CTX_open(ctx.get(), BsslOut(out), &len, out.size(), BsslIn(nonce), nonce.size(), BsslIn(sealed),
+                           sealed.size(), nullptr, 0) == 1 &&
+         len == out.size();
+}
+
+bool BsslCipher::Sha256(std::string_view in, std::span<char, 32> out) {
+  SHA256(BsslIn(in), in.size(), BsslOut(out));
+  return true;
+}
+
+SharedSourceKey::SharedSourceKey(const base::FilePath& user_data, const arc::BrowserSource* source)
+    : user_data_(user_data), source_(source), key_(&OPENSSL_cleanse), mac_v11_key_(&OPENSSL_cleanse) {}
+
+SharedSourceKey::~SharedSourceKey() = default;
+
+arc::KeyStatus SharedSourceKey::Get(arc::Secret& key_out, arc::Secret* mac_v11_out) {
+  if (!attempted_) {
+    attempted_ = true;
+    status_ = SourceKey(user_data_, source_->mac_keychain_service, source_->mac_keychain_account, cipher_, key_,
+                        mac_v11_key_);
+  }
+  if (status_ != arc::KeyStatus::kOk) return status_;
+  std::ranges::copy(key_.view(), key_out.Resize(key_.view().size()).begin());
+  if (mac_v11_out && !mac_v11_key_.view().empty()) {
+    std::ranges::copy(mac_v11_key_.view(), mac_v11_out->Resize(mac_v11_key_.view().size()).begin());
+  }
+  return arc::KeyStatus::kOk;
+}
+
+std::unique_ptr<ZanArcImport::Logins> ReadArcLoginsWithKey(const arc::BrowserSource* source,
+                                                           const base::FilePath& root,
+                                                           const std::string& profile_dir,
+                                                           SharedSourceKey& shared_key) {
   auto read = std::make_unique<ZanArcImport::Logins>();
   const base::FilePath user_data = SourceUserDataDir(*source, root);
   const std::vector<std::string> profiles =
@@ -247,14 +300,10 @@ std::unique_ptr<ZanArcImport::Logins> ReadArcLogins(const arc::BrowserSource* so
                                                          : std::vector<std::string>{profile_dir};
   std::vector<arc::Login> logins;
   read->complete = ReadLogins(user_data, profiles, logins);
-  Bssl c;
   const int64_t now = base::Time::Now().ToDeltaSinceWindowsEpoch().InMicroseconds();
   read->key = arc::OpenAll(
       kOs, logins, &OPENSSL_cleanse,
-      [&](arc::Secret& key) {
-        return SourceKey(user_data, source->mac_keychain_service, source->mac_keychain_account, c, key);
-      },
-      c,
+      [&](arc::Secret& key, arc::Secret& mac_v11) { return shared_key.Get(key, &mac_v11); }, shared_key.cipher(),
       [&](const arc::Login& l, std::string_view plain) {
         if (!base::IsStringUTF8(plain)) return false;
         read->logins.push_back(Credential(l, base::UTF8ToUTF16(plain), now));
@@ -263,8 +312,6 @@ std::unique_ptr<ZanArcImport::Logins> ReadArcLogins(const arc::BrowserSource* so
       read->tally);
   return read;
 }
-
-}  // namespace
 
 int CountArcPasswords(const base::FilePath& user_data, const std::vector<std::string>& profiles) {
   int64_t count = 0;
@@ -278,19 +325,37 @@ int CountArcPasswords(const base::FilePath& user_data, const std::vector<std::st
   return static_cast<int>(std::min<int64_t>(count, arc::kMaxPasswords));
 }
 
-void ZanArcImport::Passwords() {
-  if (!passwords_) return FinishRun();
-  if (!core_error_.empty()) return PasswordsDone("error", 0, core_error_);
-  // Never an Incognito window's: its password store is its regular Profile's.
-  if (!run_profile_ || run_profile_->ShutdownStarted() || run_profile_->IsOffTheRecord()) {
-    return PasswordsDone("error", 0, "profile_not_ready");
+void ZanArcImport::Secrets() {
+  if (!passwords_ && !cookies_) return FinishRun();
+  if (!core_error_.empty()) {
+    if (passwords_) SetProgress("passwords", "error", 0, core_error_);
+    if (cookies_) SetProgress("cookies", "error", 0, core_error_);
+    return FinishRun();
   }
-  SetProgress("passwords", "running");
+  // Never an Incognito window's: its stores are its regular Profile's.
+  if (!run_profile_ || run_profile_->ShutdownStarted() || run_profile_->IsOffTheRecord()) {
+    if (passwords_) SetProgress("passwords", "error", 0, "profile_not_ready");
+    if (cookies_) SetProgress("cookies", "error", 0, "profile_not_ready");
+    return FinishRun();
+  }
+  if (passwords_) SetProgress("passwords", "running");
+  if (cookies_) SetProgress("cookies", "running");
   if (!base::ThreadPool::PostTaskAndReplyWithResult(
           FROM_HERE, {base::MayBlock(), base::TaskPriority::USER_VISIBLE, base::TaskShutdownBehavior::SKIP_ON_SHUTDOWN},
-          base::BindOnce(&ReadArcLogins, run_source_, run_root_, run_profile_dir_),
-          base::BindOnce(&ZanArcImport::PasswordsRead, weak_factory_.GetWeakPtr()))) {
-    PasswordsDone("error", 0, "passwords_unavailable");
+          base::BindOnce(&ReadSecrets, run_source_, run_root_, run_profile_dir_, passwords_, cookies_),
+          base::BindOnce(&ZanArcImport::SecretsRead, weak_factory_.GetWeakPtr()))) {
+    if (passwords_) SetProgress("passwords", "error", 0, "passwords_unavailable");
+    if (cookies_) SetProgress("cookies", "error", 0, "cookies_unavailable");
+    FinishRun();
+  }
+}
+
+void ZanArcImport::SecretsRead(std::unique_ptr<SecretsBundle> bundle) {
+  pending_cookies_ = bundle ? std::move(bundle->cookies) : nullptr;
+  if (passwords_) {
+    PasswordsRead(bundle && bundle->logins ? std::move(bundle->logins) : std::make_unique<Logins>());
+  } else {
+    Cookies();
   }
 }
 
@@ -318,6 +383,7 @@ void ZanArcImport::OnProfileWillBeDestroyed(Profile*) {
   pending_profile_obs_.Reset();
   pending_store_.reset();  // (a late answer is then not this run's)
   pending_logins_.clear();
+  pending_cookies_.reset();
   PasswordsDone("error", 0, "profile_not_ready");
 }
 
@@ -374,7 +440,7 @@ void ZanArcImport::OnGetPasswordStoreResultsOrErrorFrom(
 
 void ZanArcImport::PasswordsDone(std::string status, int count, std::string error) {
   SetProgress("passwords", status.c_str(), count, error);
-  FinishRun();
+  Cookies();
 }
 
 }  // namespace zan

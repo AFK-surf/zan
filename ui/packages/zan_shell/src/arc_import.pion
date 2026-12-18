@@ -62,6 +62,7 @@ pub struct ArcCounts {
   pub settings : Int
   pub history : Int
   pub passwords : Int
+  pub cookies : Int
   ///| Arc's own: Boosts, Air Traffic Control's rules, search engines (a host that reads them says).
   pub boosts : Int
   pub atc : Int
@@ -83,6 +84,11 @@ pub struct ArcImport {
   pub denied : Bool
   ///| Passwords Arc holds that could not be read (Windows' app-bound ones).
   pub pw_skipped : Int
+  ///| Cookies status from scan/run (keychain denied, skipped/app-bound counts, honest error reason code).
+  pub cookies_denied : Bool
+  pub cookies_skipped : Int
+  pub cookies_skipped_app_bound : Int
+  pub cookies_error : String
   ///| Set as the default browser: 0 not asked, 1 asking, 2 done, 3 Windows' settings opened for it, 4 not yet (a Mac's
   ///| question said no to: it can be asked again).
   pub made_default : Int
@@ -99,18 +105,19 @@ pub struct ArcImport {
   pub picked_profile_id : String
 }
 
-let arc_none : ArcCounts = ArcCounts::{ spaces: 0, pinned: 0, favorites: 0, archived: 0, bookmarks: 0, settings: 0, history: 0, passwords: 0, boosts: 0, atc: 0, engines: 0 }
+let arc_none : ArcCounts = ArcCounts::{ spaces: 0, pinned: 0, favorites: 0, archived: 0, bookmarks: 0, settings: 0, history: 0, passwords: 0, cookies: 0, boosts: 0, atc: 0, engines: 0 }
 
 pub fn arc_import_idle() -> ArcImport {
   ArcImport::{
     phase: ARC_IDLE, held: arc_none, counts: arc_none, error: "", step: 0, extensions: [], platform: "",
-    is_default: false, denied: false, pw_skipped: 0, made_default: 0,
+    is_default: false, denied: false, pw_skipped: 0, cookies_denied: false, cookies_skipped: 0,
+    cookies_skipped_app_bound: 0, cookies_error: "", made_default: 0,
     source_id: "arc", source_name: "Arc", profile_id: "", profile_name: "", has_arc_data: true,
     keychain_service: "Arc Safe Storage", sources: [], picked_source_id: "", picked_profile_id: "",
   }
 }
 
-let arc_kw : String = "general import from another browser arc chrome edge brave vivaldi opera dia; import…; browser migrate move switch spaces pinned tabs bookmarks favorites history passwords extensions archive preferences"
+let arc_kw : String = "general import from another browser arc chrome edge brave vivaldi opera dia; import…; browser migrate move switch spaces pinned tabs bookmarks favorites history passwords cookies extensions archive preferences"
 
 pub fn arc_import_matches(store : SidebarStore, query : String) -> Bool {
   !store.is_off_the_record.get() && shell_ui::shell_settings_matches_filter(query, arc_kw)
@@ -120,8 +127,8 @@ pub fn arc_import_matches(store : SidebarStore, query : String) -> Bool {
 let arc_kinds : Array[(String, String, String)] = [
   ("spaces", "Spaces & Tabs", shell_ui::ICON_LAYERS), ("bookmarks", "Bookmarks", shell_ui::ICON_BOOKMARK),
   ("history", "History", shell_ui::ICON_CLOCK), ("passwords", "Passwords", shell_ui::ICON_LOCK),
-  ("favorites", "Favorites", shell_ui::ICON_STAR), ("archive", "Archive & Settings", shell_ui::ICON_ARCHIVE),
-  ("extras", "Boosts & Rules", shell_ui::ICON_ZAP),
+  ("cookies", "Cookies", shell_ui::ICON_GLOBE), ("favorites", "Favorites", shell_ui::ICON_STAR),
+  ("archive", "Archive & Settings", shell_ui::ICON_ARCHIVE), ("extras", "Boosts & Rules", shell_ui::ICON_ZAP),
 ]
 
 ///| Each kind's word in an import, a signal of its own (the pill it is read by woken alone): "" waiting, "running",
@@ -147,6 +154,7 @@ fn arc_kinds_for_source(c : ArcCounts, has_arc_data : Bool) -> Array[(String, St
       ("bookmarks", "Bookmarks", shell_ui::ICON_BOOKMARK),
       ("history", "History", shell_ui::ICON_CLOCK),
       ("passwords", "Passwords", shell_ui::ICON_LOCK),
+      ("cookies", "Cookies", shell_ui::ICON_GLOBE),
       ("archive", "Settings", shell_ui::ICON_SETTINGS),
     ]
   }
@@ -156,7 +164,7 @@ fn arc_kinds_for_source(c : ArcCounts, has_arc_data : Bool) -> Array[(String, St
 }
 
 fn arc_kind_allowed(has_arc_data : Bool, key : String) -> Bool {
-  has_arc_data || key == "bookmarks" || key == "history" || key == "passwords" || key == "archive"
+  has_arc_data || key == "bookmarks" || key == "history" || key == "passwords" || key == "cookies" || key == "archive"
 }
 
 fn arc_has_multiple_choices(sources : Array[ImportSource]) -> Bool {
@@ -180,8 +188,19 @@ fn arc_plural(n : Int, one : String) -> String {
 
 fn arc_kind_count(c : ArcCounts, key : String) -> Int {
   if key == "spaces" { c.spaces + c.pinned } else if key == "bookmarks" { c.bookmarks } else if key == "history" { c.history }
-  else if key == "passwords" { c.passwords } else if key == "favorites" { c.favorites } else if key == "archive" { c.archived + c.settings }
+  else if key == "passwords" { c.passwords } else if key == "cookies" { c.cookies }
+  else if key == "favorites" { c.favorites } else if key == "archive" { c.archived + c.settings }
   else { c.boosts + c.atc + c.engines }
+}
+
+fn arc_cookie_reason(code : String) -> String {
+  if code == "cookies_permission_denied" { "Permission denied" }
+  else if code == "cookies_unsupported_version" { "Unsupported version" }
+  else if code == "cookies_keychain_denied" { "Skipped (Keychain denied)" }
+  else if code == "cookies_key_not_found" || code == "cookies_key_unavailable" { "Key unavailable" }
+  else if code == "cookies_v20_locked" { "Locked by browser" }
+  else if code == "cookies_decrypt_failed" { "Could not decrypt" }
+  else { "Not brought over" }
 }
 
 fn arc_kind_value(c : ArcCounts, key : String) -> String {
@@ -201,7 +220,7 @@ pub fn arc_summary(c : ArcCounts, most~ : Int = 9) -> String {
   let parts : Array[String] = []
   let mut more = false
   for p in [(c.spaces, "Space"), (c.pinned, "tab"), (c.favorites, "Favorite"), (c.bookmarks, "bookmark"), (c.history, "history item"),
-      (c.passwords, "password"), (c.archived, "archived tab"), (c.settings, "setting"), (c.boosts, "Boost"), (c.atc, "Air Traffic Control rule"),
+      (c.passwords, "password"), (c.cookies, "cookie"), (c.archived, "archived tab"), (c.settings, "setting"), (c.boosts, "Boost"), (c.atc, "Air Traffic Control rule"),
       (c.engines, "search engine")] {
     if p.0 > 0 && parts.length() == most { more = true }
     if p.0 > 0 && parts.length() < most { parts.push(arc_plural(p.0, p.1)) }
@@ -220,9 +239,17 @@ fn arc_any_on(store : SidebarStore, a : ArcImport) -> Bool {
   false
 }
 
-///| The Mac asks for its keychain before Arc's passwords come over.
+///| The Mac asks for its keychain before the source's passwords or cookies come over.
 fn arc_asks_keychain(store : SidebarStore, a : ArcImport) -> Bool {
-  a.platform == "macos" && arc_on(store, a, "passwords")
+  a.platform == "macos" && (arc_on(store, a, "passwords") || arc_on(store, a, "cookies"))
+}
+
+fn arc_keychain_copy(store : SidebarStore, a : ArcImport) -> (String, String, String) {
+  let pw = arc_on(store, a, "passwords")
+  let ck = arc_on(store, a, "cookies")
+  if pw && ck { ("logins", "Passwords and cookies", "Skip both") }
+  else if ck { ("cookies", "Cookies", "Skip cookies") }
+  else { ("passwords", "Passwords", "Skip passwords") }
 }
 
 ///| How an import ended: 0 all of it, 1 some of it (a kind refused or denied), 2 none of it.
@@ -246,6 +273,7 @@ struct ArcRunParams {
   bookmarks : Bool
   history : Bool
   passwords : Bool
+  cookies : Bool
   archive : Bool
   settings : Bool
   boosts : Bool
@@ -264,6 +292,7 @@ struct ArcRunSourceParams {
   bookmarks : Bool
   history : Bool
   passwords : Bool
+  cookies : Bool
   archive : Bool
   settings : Bool
   boosts : Bool
@@ -306,10 +335,13 @@ pub fn arc_import_pick(store : SidebarStore) -> Unit {
   }
 }
 
-///| The import of what stays on (passwords too, unless skipped); with nothing left on, back to the pick.
-fn arc_run(store : SidebarStore, skip_passwords : Bool) -> Unit {
+///| The import of what stays on (passwords/cookies too, unless skipped); with nothing left on, back to the pick.
+fn arc_run(store : SidebarStore, skip_keychain : Bool) -> Unit {
   let a = store.arc_import.get()
-  if skip_passwords { store.arc_off.add("passwords") }
+  if skip_keychain {
+    store.arc_off.add("passwords")
+    store.arc_off.add("cookies")
+  }
   if !arc_any_on(store, a) {
     store.arc_import.set(ArcImport::{ ..a, step: ARC_STEP_PICK })
     return
@@ -319,18 +351,21 @@ fn arc_run(store : SidebarStore, skip_passwords : Bool) -> Unit {
   let payload = if a.source_id == "arc" && a.profile_id == "" {
     json::to_string(ArcRunParams::{
       spaces: on("spaces"), favorites: on("favorites"), bookmarks: on("bookmarks"), history: on("history"),
-      passwords: on("passwords"), archive: on("archive") && a.held.archived > 0, settings: on("archive") && a.held.settings > 0,
-      boosts: on("extras") && a.held.boosts > 0, atc_rules: on("extras") && a.held.atc > 0, search_engines: on("extras") && a.held.engines > 0,
+      passwords: on("passwords"), cookies: on("cookies"), archive: on("archive") && a.held.archived > 0,
+      settings: on("archive") && a.held.settings > 0, boosts: on("extras") && a.held.boosts > 0,
+      atc_rules: on("extras") && a.held.atc > 0, search_engines: on("extras") && a.held.engines > 0,
     })
   } else {
     json::to_string(ArcRunSourceParams::{
       source: a.source_id, profile: a.profile_id,
       spaces: on("spaces"), favorites: on("favorites"), bookmarks: on("bookmarks"), history: on("history"),
-      passwords: on("passwords"), archive: on("archive") && a.held.archived > 0, settings: on("archive") && a.held.settings > 0,
-      boosts: on("extras") && a.held.boosts > 0, atc_rules: on("extras") && a.held.atc > 0, search_engines: on("extras") && a.held.engines > 0,
+      passwords: on("passwords"), cookies: on("cookies"), archive: on("archive") && a.held.archived > 0,
+      settings: on("archive") && a.held.settings > 0, boosts: on("extras") && a.held.boosts > 0,
+      atc_rules: on("extras") && a.held.atc > 0, search_engines: on("extras") && a.held.engines > 0,
     })
   }
-  arc_set(store, ArcImport::{ ..a, phase: ARC_IMPORTING, step: ARC_STEP_IMPORT, error: "", denied: false, pw_skipped: 0 },
+  arc_set(store, ArcImport::{ ..a, phase: ARC_IMPORTING, step: ARC_STEP_IMPORT, error: "", denied: false, pw_skipped: 0,
+    cookies_denied: false, cookies_skipped: 0, cookies_skipped_app_bound: 0, cookies_error: "" },
     "arcImportRun", payload)
 }
 
@@ -403,9 +438,11 @@ pub fn arc_import_reply(store : SidebarStore, method : String, ok : Bool, payloa
     spaces: arc_count(v, "spaces"), pinned: arc_count(v, "pinned"), favorites: arc_count(v, "favorites"),
     archived: arc_count(v, "archived"), bookmarks: arc_count(v, "bookmarks"), settings: arc_count(v, "settings"),
     history: arc_count(v, "history"),
-    // (a look's passwords that cannot come over, `passwordsAvailable` false, count as none)
+    // (a look's passwords/cookies that cannot come over, `*Available` false, count as none)
     passwords: if method != "arcImportRun" && json::as_bool(json::obj_get(v, "passwordsAvailable").unwrap_or(json::JsonValue::JNull)) == Some(false) { 0 }
       else { arc_count(v, "passwords") },
+    cookies: if method != "arcImportRun" && json::as_bool(json::obj_get(v, "cookiesAvailable").unwrap_or(json::JsonValue::JNull)) == Some(false) { 0 }
+      else { arc_count(v, "cookies") },
     boosts: arc_count(v, "boosts"), atc: arc_count(v, "atcRules"), engines: arc_count(v, "searchEngines"),
   }
   let found = ok && arc_summary(counts) != ""
@@ -413,14 +450,25 @@ pub fn arc_import_reply(store : SidebarStore, method : String, ok : Bool, payloa
   if method == "arcImportRun" {
     let error = if ok { "" } else if code != "" { code } else if said("error") != "" { said("error") } else { "import_failed" }
     let denied = json::as_bool(json::obj_get(v, "passwordsDenied").unwrap_or(json::JsonValue::JNull)).unwrap_or(false)
+    let cookies_denied = json::as_bool(json::obj_get(v, "cookiesDenied").unwrap_or(json::JsonValue::JNull)).unwrap_or(false)
+    let cookies_error = said("cookiesError")
     // (each kind's last word: what the host said, else as the answer says; what came to none of a refused import refused)
     for k in arc_kinds {
       let w = arc_word(store, k.0)
       if arc_on(store, cur, k.0) && (w == "" || w == "running") {
-        arc_say(store, k.0, if k.0 == "passwords" && denied { "denied" } else if !ok && arc_kind_count(counts, k.0) == 0 { "error" } else { "done" })
+        arc_say(store, k.0,
+          if k.0 == "passwords" && denied { "denied" }
+          else if k.0 == "cookies" && cookies_denied { "denied" }
+          else if k.0 == "cookies" && cookies_error != "" { "error" }
+          else if !ok && arc_kind_count(counts, k.0) == 0 { "error" }
+          else { "done" })
       }
     }
-    store.arc_import.set(ArcImport::{ ..cur, phase: ARC_DONE, counts, error, denied, pw_skipped: arc_count(v, "passwordsSkipped") })
+    store.arc_import.set(ArcImport::{
+      ..cur, phase: ARC_DONE, counts, error, denied, pw_skipped: arc_count(v, "passwordsSkipped"),
+      cookies_denied, cookies_skipped: arc_count(v, "cookiesSkipped"),
+      cookies_skipped_app_bound: arc_count(v, "cookiesSkippedAppBound"), cookies_error,
+    })
   } else if !ok && code == "pick_cancelled" {
     store.arc_import.set(ArcImport::{ ..cur, phase: if arc_summary(cur.held) != "" { ARC_FOUND } else { ARC_MISSING } })
   } else if !ok && code != "arc_not_found" {
@@ -476,6 +524,7 @@ pub fn arc_import_reply(store : SidebarStore, method : String, ok : Bool, payloa
       extensions: exts, platform: said("platform"),
       is_default: json::as_bool(json::obj_get(v, "isDefaultBrowser").unwrap_or(json::JsonValue::JNull)).unwrap_or(false),
       source_id, source_name, profile_id, profile_name, has_arc_data, keychain_service,
+      cookies_error: said("cookiesError"),
       sources, picked_source_id, picked_profile_id,
     })
   }
@@ -1028,7 +1077,11 @@ fn arc_steps(left : view::View, store : SidebarStore, close : () -> Unit) -> Uni
         // (what the source holds stays as found while it shows; the pill reads its own switch alone)
         let c = signals::untracked(fn() { st().held })
         let none = arc_kind_count(c, k.0) == 0
-        let under = if none { "None found" } else { arc_kind_value(c, k.0) }
+        let scan_err = if k.0 == "cookies" { signals::untracked(fn() { st().cookies_error }) } else { "" }
+        let under = if none {
+          if scan_err != "" { arc_cookie_reason(scan_err) } else { "None found" }
+        } else if k.0 == "cookies" { "Stay signed in" }
+        else { arc_kind_value(c, k.0) }
         arc_check_pill(cell, k.2, k.1, fn() { under }, fn() { !none && !store.arc_off.has(k.0) }, fn(on : Bool) -> Unit {
             if on { store.arc_off.remove(k.0) } else { store.arc_off.add(k.0) }
           }, disabled=fn() { none }, h=50.0)
@@ -1053,11 +1106,15 @@ fn arc_steps(left : view::View, store : SidebarStore, close : () -> Unit) -> Uni
       }
     })
   })
-  // 2. The Mac's keychain.
-  arc_page(left, fn() { step() == ARC_STEP_KEYCHAIN }, fn() { "Allow access to " + st().source_name + " passwords" },
-    fn() { "Your Mac asks next for the password you log in with. Enter it, then click Always Allow. Passwords stay on this Mac." },
-    fn(_b) { () }, fn(f : view::View) -> Unit {
-    arc_button(f, fn() { "Skip passwords" }, fn() { arc_run(store, true) }, main=false, w=150.0)
+  // 2. The Mac's keychain (covers passwords, cookies, or both — macOS prompts at most once).
+  arc_page(left, fn() { step() == ARC_STEP_KEYCHAIN }, fn() {
+    let a = st()
+    "Allow access to " + a.source_name + " " + arc_keychain_copy(store, a).0
+  }, fn() {
+    "Your Mac asks next for the password you log in with. Enter it, then click Always Allow. " +
+      arc_keychain_copy(store, st()).1 + " stay on this Mac."
+  }, fn(_b) { () }, fn(f : view::View) -> Unit {
+    arc_button(f, fn() { arc_keychain_copy(store, st()).2 }, fn() { arc_run(store, true) }, main=false, w=150.0)
     arc_button(f, fn() { "Continue" }, next, keeps=Some(left))
   })
   // 3. Each kind as it comes over.
@@ -1088,8 +1145,12 @@ fn arc_steps(left : view::View, store : SidebarStore, close : () -> Unit) -> Uni
         let _ = shell_ui::shell_icon(p, k.2, size=shell_ui::IC_MD, color_by=fn() { lg::surface_in(p).ink })
         arc_two_lines(p, fn() { k.1 }, fn() {
           let s = status()
-          if s == "denied" { "Skipped (Keychain denied)" } else if s == "skipped" { "Skipped" } else if s == "error" { "Not brought over" }
+          if s == "denied" { "Skipped (Keychain denied)" } else if s == "skipped" { "Skipped" }
+          else if s == "error" && k.0 == "cookies" { arc_cookie_reason(st().cookies_error) }
+          else if s == "error" { "Not brought over" }
           else if s == "done" && k.0 == "passwords" && st().pw_skipped > 0 { value() + " · " + arc_num(st().pw_skipped) + " skipped" }
+          else if s == "done" && k.0 == "cookies" && st().cookies_skipped_app_bound > 0 { value() + " · " + arc_num(st().cookies_skipped_app_bound) + " locked" }
+          else if s == "done" && k.0 == "cookies" && st().cookies_skipped > 0 { value() + " · " + arc_num(st().cookies_skipped) + " skipped" }
           else if s == "done" { value() } else { "" }
         }, fn(s) { if status() == "denied" { s.warning } else if status() == "error" { s.danger } else { s.ink_secondary } }, fn() { false })
         p.show(fn() { status() == "running" }, at_once=true, fn(r : view::View) -> Unit { arc_spinner(r) })
@@ -1142,12 +1203,30 @@ fn arc_steps(left : view::View, store : SidebarStore, close : () -> Unit) -> Uni
   arc_page(left, fn() { step() == ARC_STEP_DONE }, fn() { "You’re all set" }, fn() {
     let a = st()
     let denied = arc_word(store, "passwords") == "denied"
-    // (passwords said once: in the line, or on their own where some were skipped)
-    let s = arc_summary(if denied || a.pw_skipped > 0 { ArcCounts::{ ..a.counts, passwords: 0 } } else { a.counts }, most=5)
+    let ck_denied = arc_word(store, "cookies") == "denied" || a.cookies_denied
+    let ck_err = arc_word(store, "cookies") == "error"
+    let ck_locked = a.cookies_skipped_app_bound > 0
+    // (passwords/cookies said once: in the line, or on their own where skipped/locked/denied/errored)
+    let sum_counts = ArcCounts::{
+      ..a.counts,
+      passwords: if denied || a.pw_skipped > 0 { 0 } else { a.counts.passwords },
+      cookies: if ck_denied || ck_locked || ck_err { 0 } else { a.counts.cookies },
+    }
+    let s = arc_summary(sum_counts, most=5)
     let pw = if denied { " Passwords skipped (Keychain denied)." }
       else if a.pw_skipped > 0 { " " + arc_plural(a.counts.passwords, "password") + " imported · " + arc_num(a.pw_skipped) + " skipped (system-protected)." } else { "" }
-    let head = if s != "" { "Imported " + s + "." } else if pw == "" { "Zan is ready when you are." } else { "" }
-    (head + pw).trim()
+    let ck = if ck_denied { " Cookies skipped (Keychain denied)." }
+      else if ck_locked {
+        if a.counts.cookies > 0 { " " + arc_plural(a.counts.cookies, "cookie") + " imported. This browser locks some cookies on Windows, so they couldn’t be imported." }
+        else { " This browser locks cookies on Windows, so they couldn’t be imported." }
+      } else if ck_err {
+        if a.cookies_error == "cookies_permission_denied" { " Cookies skipped (permission denied)." }
+        else if a.cookies_error == "cookies_unsupported_version" { " Cookies skipped (unsupported format)." }
+        else if a.cookies_error == "cookies_key_not_found" || a.cookies_error == "cookies_key_unavailable" { " Cookies skipped (encryption key unavailable)." }
+        else { " Cookies could not be imported." }
+      } else { "" }
+    let head = if s != "" { "Imported " + s + "." } else if pw == "" && ck == "" { "Zan is ready when you are." } else { "" }
+    (head + pw + ck).trim()
   }, fn(b : view::View) -> Unit {
     b.show(fn() { !st().is_default }, at_once=true, fn(r : view::View) -> Unit {
       let set = fn() { st().made_default == 2 }
@@ -1181,7 +1260,7 @@ fn arc_steps(left : view::View, store : SidebarStore, close : () -> Unit) -> Uni
 ///| Settings > General: one row; its button opens the window in Settings' place.
 pub fn build_arc_import(parent : view::View, store : SidebarStore, matches : (String) -> Bool) -> Unit {
   shell_ui::shell_settings_group_dyn(parent, "Import", fn() {
-    "Spaces, tabs, bookmarks, history, passwords and extensions. The other browser’s files are not changed, and importing again adds no copies."
+    "Spaces, tabs, bookmarks, history, passwords, cookies and extensions. The other browser’s files are not changed, and importing again adds no copies."
   }, fn() { matches(arc_kw) && !store.is_off_the_record.get() }, fn(g : view::View) -> Unit {
     shell_ui::shell_settings_row(g, shell_ui::ICON_DOWNLOAD, "Import from Another Browser", fn(tr : view::View) -> Unit {
       let _ = shell_ui::sk_button(tr, fn() { "Import from Another Browser…" }, fn() { arc_import_open(store) }, kind=shell_ui::SkButton::Primary,

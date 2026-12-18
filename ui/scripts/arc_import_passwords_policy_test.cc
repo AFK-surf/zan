@@ -656,6 +656,66 @@ void TestLoginData() {
 }
 #endif  // ZAN_TEST_WITH_OPENSSL_SQLITE
 
+void TestMacV11Password() {
+  FakeCipher c;
+  Secret k10(&CheckedWipe), k11(&CheckedWipe);
+  assert(MacKey("mock_password", c, k10));
+  assert(MacKeyWithSalt("mock_password", kMacCustomSalt, c, k11));
+  auto seal = [&](std::string_view tag, std::string_view key, std::string_view text) {
+    std::string padded(text);
+    const size_t pad = kBlockBytes - (padded.size() % kBlockBytes);
+    padded.append(pad, static_cast<char>(pad));
+    return std::string(tag) + FakeCipher::Cbc(key, std::string(kBlockBytes, ' '), padded);
+  };
+  Login l10;
+  l10.url = "https://a.example/login";
+  l10.realm = "https://a.example/";
+  l10.user = "alice";
+  l10.blob = seal("v10", k10.view(), "pw-v10");
+  Login l11;
+  l11.url = "https://b.example/login";
+  l11.realm = "https://b.example/";
+  l11.user = "bob";
+  l11.blob = seal("v11", k11.view(), "pw-v11");
+
+  // OpenAll with dual-key callback opens both macOS v10 (saltysalt) and v11 (pepper) passwords.
+  std::vector<std::string> got;
+  Tally t;
+  const KeyStatus ks = OpenAll(
+      Os::kMac, {l10, l11}, &CheckedWipe,
+      [&](Secret& key, Secret& mac_v11) {
+        std::ranges::copy(k10.view(), key.Resize(k10.view().size()).begin());
+        std::ranges::copy(k11.view(), mac_v11.Resize(k11.view().size()).begin());
+        return KeyStatus::kOk;
+      },
+      c,
+      [&](const Login&, std::string_view plain) {
+        got.emplace_back(plain);
+        return true;
+      },
+      t);
+  assert(ks == KeyStatus::kOk && t.imported == 2 && t.failed == 0 && t.app_bound == 0);
+  assert(got == (std::vector<std::string>{"pw-v10", "pw-v11"}));
+
+  // Without mac_v11 key, v11 fails cleanly while v10 still succeeds.
+  Tally t_single;
+  std::vector<std::string> got_single;
+  const KeyStatus ks2 = OpenAll(
+      Os::kMac, {l10, l11}, &CheckedWipe,
+      [&](Secret& key) {
+        std::ranges::copy(k10.view(), key.Resize(k10.view().size()).begin());
+        return KeyStatus::kOk;
+      },
+      c,
+      [&](const Login&, std::string_view plain) {
+        got_single.emplace_back(plain);
+        return true;
+      },
+      t_single);
+  assert(ks2 == KeyStatus::kOk && t_single.imported == 1 && t_single.failed == 1);
+  assert(got_single == (std::vector<std::string>{"pw-v10"}));
+}
+
 }  // namespace
 
 int main() {
@@ -667,6 +727,7 @@ int main() {
   TestAddable();
   TestRows();
   TestRetry();
+  TestMacV11Password();
 #if defined(ZAN_TEST_WITH_OPENSSL_SQLITE)
   TestMacKat();
   TestWindowsKat();
