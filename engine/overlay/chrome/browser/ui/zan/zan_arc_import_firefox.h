@@ -2,6 +2,7 @@
 #define CHROME_BROWSER_UI_ZAN_ZAN_ARC_IMPORT_FIREFOX_H_
 
 #include <cstdint>
+#include <map>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -15,6 +16,7 @@
 #include "chrome/browser/ui/zan/zan_arc_import_localstorage.h"
 #include "chrome/browser/ui/zan/zan_arc_import_passwords.h"
 #include "chrome/browser/ui/zan/zan_arc_import_policy.h"
+#include "chrome/browser/ui/zan/zan_arc_import_proprietary.h"
 #include "chrome/browser/ui/zan/zan_import_sources_policy.h"
 
 namespace zan {
@@ -32,6 +34,12 @@ struct FirefoxHistoryScan {
 struct FirefoxPasswordsScan {
   int count = 0;
   bool available = false;
+  std::string error;
+};
+
+struct ZenWorkspacesRead {
+  arc::Plan plan;
+  std::map<std::string, std::string> icons;
   std::string error;
 };
 
@@ -74,6 +82,11 @@ FirefoxPasswordsScan CountFirefoxPasswords(const base::FilePath& root, std::stri
 
 // Blocking: unlocks `key4.db` (empty primary password) and decrypts `logins.json` into shared `ZanArcImport::Logins`.
 std::unique_ptr<ZanArcImport::Logins> ReadFirefoxLogins(const base::FilePath& root, std::string_view profile_id);
+
+// Blocking: reads Zen 1.27b workspaces, Essentials, and pinned tabs from `zen-sessions.jsonlz4`.
+ZenWorkspacesRead ReadZenWorkspaces(const base::FilePath& root,
+                                    std::string_view profile_id,
+                                    arc::assets::Decode decode);
 
 }  // namespace zan
 

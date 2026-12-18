@@ -51,6 +51,7 @@ struct ZanArcImport::Scan {
   base::ListValue detected_sources;
   arc::Plan plan;
   arc::assets::Assets assets;
+  std::string spaces_error;
   std::vector<arc::Bookmark> bookmarks;
   std::string bookmarks_error;
   std::vector<arc::Pref> prefs;
@@ -332,6 +333,12 @@ std::unique_ptr<ZanArcImport::Scan> ReadScan(const arc::BrowserSource* source,
     FirefoxBookmarksRead bm = ReadFirefoxBookmarks(root, profile_dir);
     scan->bookmarks = std::move(bm.bookmarks);
     scan->bookmarks_error = std::move(bm.error);
+    if (arc::HasZenWorkspaces(*source)) {
+      ZenWorkspacesRead zw = ReadZenWorkspaces(root, profile_dir, Decode);
+      scan->plan = std::move(zw.plan);
+      scan->assets.icons = std::move(zw.icons);
+      scan->spaces_error = std::move(zw.error);
+    }
     if (extras) scan->extras = ReadArcExtras(*source, root, profile_dir);
     return scan;
   }
@@ -446,6 +453,7 @@ void Answer(ZanArcImport::ReplyCallback reply, std::unique_ptr<ZanArcImport::Sca
                    .Set("bookmarks", n(scan->bookmarks.size()))
                    .Set("settings", n(scan->prefs.size())));
   if (!scan->bookmarks_error.empty()) counts.Set("bookmarksError", scan->bookmarks_error);
+  if (!scan->spaces_error.empty()) counts.Set("spacesError", scan->spaces_error);
   if (!scan->detected_sources.empty()) counts.Set("sources", std::move(scan->detected_sources));
   scan->assets.Count(counts);
   std::move(reply).Run(true, base::Value(std::move(counts)));
@@ -775,6 +783,11 @@ void ZanArcImport::Run(arc::Kinds kinds, std::string profile_id,
   auto global = Upserts("spaces", std::move(spaces));
   if (!scan->assets.Apply(profile, global, own, state->data))
     Failed(state->data, "searchEngines", "search_not_ready");
+  if ((kinds.spaces || kinds.favorites) && !scan->spaces_error.empty()) {
+    if (kinds.spaces) Failed(state->data, "spaces", scan->spaces_error);
+    if (kinds.favorites) Failed(state->data, "favorites", scan->spaces_error);
+    state->data.Set("spacesError", scan->spaces_error);
+  }
   if (kinds.bookmarks && !scan->bookmarks_error.empty()) {
     Failed(state->data, "bookmarks", scan->bookmarks_error);
     state->data.Set("bookmarksError", scan->bookmarks_error);

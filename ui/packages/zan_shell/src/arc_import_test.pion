@@ -1344,3 +1344,131 @@ test "Import Site Permissions: Chromium only, placed after Site Data, hidden whe
     t_otr.dispose()
   })
 }
+
+let ai_zen_workspaces_found : String = "{\"sourceId\":\"zen\",\"sourceName\":\"Zen\",\"family\":\"firefox\",\"profile\":\"Profile0\",\"profileName\":\"test.zen\",\"hasArcData\":false,\"keychainService\":\"\",\"spaces\":2,\"pinned\":4,\"favorites\":2,\"archived\":0,\"bookmarks\":42,\"settings\":0,\"history\":318,\"passwords\":24,\"passwordsAvailable\":true,\"cookies\":120,\"cookiesAvailable\":true,\"localStorageAvailable\":true,\"indexedDbAvailable\":false,\"extensions\":[],\"platform\":\"macos\",\"isDefaultBrowser\":false}"
+
+test "Import Zen workspaces: Spaces & Favorites checked, absent for missing/non-Zen, reason codes, private hidden" {
+  with_zan_test_globals(fn() {
+    let assert_no_internal = fn(t : ui::Tester, tag : String) {
+      for prefix in ["spaces_", "bookmarks_", "history_", "passwords_", "cookies_", "local_storage_"] {
+        debug_assert(t.find_last(prefix) is None, tag + ": internal code leaked: " + prefix)
+      }
+    }
+
+    // 1. Zen category, result, and done pages (light & dark): Spaces & Tabs, Bookmarks, History, Passwords, Site Data, Favorites.
+    let mut id = 21250
+    for dark in [false, true] {
+      id += 1
+      let tone = if dark { "dark" } else { "light" }
+      let calls : Array[(String, String)] = []
+      let (store, t) = ai_modal(id, dark, calls, found=ai_zen_workspaces_found)
+      debug_assert(t.get(.Checkbox, label="Spaces & Tabs").check == Some(view::Check::On), tone + ": Spaces & Tabs on")
+      debug_assert(t.find_last("2 Spaces · 4 tabs") is Some(_), tone + ": Spaces & Tabs subtitle")
+      debug_assert(t.get(.Checkbox, label="Bookmarks").check == Some(view::Check::On), tone + ": Bookmarks on")
+      debug_assert(t.get(.Checkbox, label="History").check == Some(view::Check::On), tone + ": History on")
+      debug_assert(t.get(.Checkbox, label="Passwords").check == Some(view::Check::On), tone + ": Passwords on")
+      debug_assert(t.get(.Checkbox, label="Site Data").check == Some(view::Check::On), tone + ": Site Data on")
+      debug_assert(t.get(.Checkbox, label="Favorites").check == Some(view::Check::On), tone + ": Favorites on")
+      for absent in ["Archive & Settings", "Settings", "Boosts & Rules"] {
+        debug_assert(t.query(.Checkbox, label=absent) is None, tone + ": " + absent + " hidden for Zen")
+      }
+      debug_assert(t.query(.Button, label="Import") is Some(_), tone + ": Zen goes straight to Import (no Keychain)")
+      assert_no_internal(t, "zen-pick-" + tone)
+      ai_audit(t, "import-zen-pick-" + tone)
+
+      t.click(.Button, label="Import")
+      t.run_for(200.0)
+      debug_assert(store.arc_import.get().step == ARC_STEP_IMPORT, tone + ": skipped Keychain")
+      debug_assert(ai_calls(calls, "arcImportRun") == ["{\"source\":\"zen\",\"profile\":\"Profile0\",\"spaces\":true,\"favorites\":true,\"bookmarks\":true,\"history\":true,\"passwords\":true,\"cookies\":true,\"localStorage\":true,\"indexedDb\":false,\"sitePermissions\":false,\"archive\":false,\"settings\":false,\"boosts\":false,\"atcRules\":false,\"searchEngines\":false}"],
+        tone + ": Zen run payload: " + ai_calls(calls, "arcImportRun").join(" | "))
+      ai_answer(store, "arcImportRun", true, "{\"spaces\":2,\"pinned\":4,\"favorites\":2,\"bookmarks\":42,\"history\":318,\"passwords\":24,\"cookies\":120,\"localStorageSites\":12,\"siteDataSites\":12}")
+      t.run_for(250.0)
+      debug_assert(t.find_last("Import complete") is Some(_) && t.query(.Group, label="Spaces & Tabs: done") is Some(_) && t.query(.Group, label="Passwords: done") is Some(_) && t.query(.Group, label="Favorites: done") is Some(_),
+        tone + ": Zen result page marks Spaces & Tabs, Passwords, and Favorites done")
+      debug_assert(t.find_last("2 Spaces · 4 tabs") is Some(_), tone + ": Zen result Spaces subtitle")
+      assert_no_internal(t, "zen-import-" + tone)
+      ai_audit(t, "import-zen-import-" + tone)
+
+      t.click(.Button, label="Continue")
+      t.run_for(250.0)
+      debug_assert(t.find_last("You’re all set") is Some(_) && t.find_last("Imported 2 Spaces · 4 tabs · 2 Favorites · 42 bookmarks · 318 history items and more.") is Some(_),
+        tone + ": Zen done summary uses Arc copy")
+      assert_no_internal(t, "zen-done-" + tone)
+      ai_audit(t, "import-zen-done-" + tone)
+      t.dispose()
+    }
+
+    // 2. Zen with missing zen-sessions.jsonlz4 (0 spaces, 0 favorites, no error): Spaces & Favorites are hidden.
+    {
+      let zen_no_sessions = "{\"sourceId\":\"zen\",\"sourceName\":\"Zen\",\"family\":\"firefox\",\"profile\":\"Profile0\",\"profileName\":\"test.zen\",\"hasArcData\":false,\"keychainService\":\"\",\"spaces\":0,\"pinned\":0,\"favorites\":0,\"archived\":0,\"bookmarks\":12,\"settings\":0,\"history\":40,\"passwords\":0,\"cookies\":0,\"localStorageAvailable\":false,\"indexedDbAvailable\":false,\"platform\":\"macos\",\"isDefaultBrowser\":false}"
+      let calls : Array[(String, String)] = []
+      let (_s, t) = ai_modal(21260, false, calls, found=zen_no_sessions)
+      debug_assert(t.query(.Checkbox, label="Spaces & Tabs") is None && t.query(.Checkbox, label="Favorites") is None,
+        "missing zen-sessions.jsonlz4 hides Spaces & Favorites")
+      debug_assert(t.query(.Checkbox, label="Bookmarks") is Some(_) && t.query(.Checkbox, label="History") is Some(_),
+        "Bookmarks & History still shown")
+      t.dispose()
+    }
+
+    // 3. Other Firefox-family sources (LibreWolf, Floorp) never show Spaces & Favorites even if counts were non-zero.
+    for pair in [("librewolf", "LibreWolf"), ("floorp", "Floorp")] {
+      let other_ff = "{\"sourceId\":\"" + pair.0 + "\",\"sourceName\":\"" + pair.1 + "\",\"family\":\"firefox\",\"profile\":\"Profile0\",\"profileName\":\"default\",\"hasArcData\":false,\"keychainService\":\"\",\"spaces\":2,\"pinned\":4,\"favorites\":2,\"bookmarks\":10,\"history\":20,\"platform\":\"macos\",\"isDefaultBrowser\":false}"
+      let calls : Array[(String, String)] = []
+      let (_s, t) = ai_modal(21265, false, calls, found=other_ff)
+      debug_assert(t.query(.Checkbox, label="Spaces & Tabs") is None && t.query(.Checkbox, label="Favorites") is None,
+        pair.1 + " never shows Spaces or Favorites")
+      t.dispose()
+    }
+
+    // 4. Scan-time & run-time honest reason codes for permission denied, unrecognized format, and read failure.
+    let scan_errs : Array[(String, String, String)] = [
+      ("scan_eperm", "spaces_permission_denied", "Permission denied"),
+      ("scan_fmt", "spaces_unsupported_format", "Unrecognized format"),
+      ("scan_read", "spaces_read_failed", "Spaces unreadable"),
+    ]
+    for i in 0..<scan_errs.length() {
+      let (tag, code, subtitle) = scan_errs[i]
+      let payload = "{\"sourceId\":\"zen\",\"sourceName\":\"Zen\",\"family\":\"firefox\",\"profile\":\"Profile0\",\"profileName\":\"test.zen\",\"hasArcData\":false,\"spaces\":0,\"pinned\":0,\"favorites\":0,\"spacesError\":\"" + code + "\",\"bookmarks\":10,\"history\":20,\"platform\":\"macos\",\"isDefaultBrowser\":false}"
+      let calls : Array[(String, String)] = []
+      let (_s, t) = ai_modal(21270 + i, false, calls, found=payload)
+      debug_assert(t.get(.Checkbox, label="Spaces & Tabs").disabled, tag + ": Spaces pill disabled on scan error")
+      debug_assert(t.find_last(subtitle) is Some(_), tag + ": scan pill shows " + subtitle)
+      assert_no_internal(t, tag)
+      t.dispose()
+    }
+
+    let run_errs : Array[(String, String, String, String)] = [
+      ("run_eperm", "{\"spaces\":0,\"pinned\":0,\"favorites\":0,\"bookmarks\":42,\"history\":318,\"spacesError\":\"spaces_permission_denied\",\"error\":\"spaces_permission_denied\"}",
+        "Permission denied", "Imported 42 bookmarks · 318 history items. Spaces were skipped because permission was denied."),
+      ("run_fmt", "{\"spaces\":0,\"pinned\":0,\"favorites\":0,\"bookmarks\":42,\"history\":318,\"spacesError\":\"spaces_unsupported_format\",\"error\":\"spaces_unsupported_format\"}",
+        "Unrecognized format", "Imported 42 bookmarks · 318 history items. Spaces were skipped because Zan doesn’t recognize this Zen data format."),
+      ("run_read", "{\"spaces\":0,\"pinned\":0,\"favorites\":0,\"bookmarks\":42,\"history\":318,\"spacesError\":\"spaces_read_failed\",\"error\":\"spaces_read_failed\"}",
+        "Spaces unreadable", "Imported 42 bookmarks · 318 history items. Spaces could not be imported."),
+    ]
+    for i in 0..<run_errs.length() {
+      let (tag, reply, pill_text, done_text) = run_errs[i]
+      let calls : Array[(String, String)] = []
+      let (ss, tt) = ai_modal(21280 + i, false, calls, found=ai_zen_workspaces_found)
+      tt.click(.Button, label="Import")
+      ai_answer(ss, "arcImportRun", false, reply)
+      tt.run_for(200.0)
+      debug_assert(tt.query(.Group, label="Spaces & Tabs: error") is Some(_) && tt.find_last(pill_text) is Some(_),
+        tag + ": result pill shows " + pill_text)
+      assert_no_internal(tt, tag + "-import")
+      tt.click(.Button, label="Continue")
+      tt.run_for(200.0)
+      debug_assert(tt.find_last(done_text) is Some(_), tag + ": done shows " + done_text)
+      assert_no_internal(tt, tag + "-done")
+      tt.dispose()
+    }
+
+    // 5. Private window hides Zen import.
+    let s_otr = SidebarStore::new(21290, fn(_, _) { () }, fn(_, _, _, _) { () })
+    let t_otr = ui::Tester::tree(fn(root) { build_overlay_view(root, s_otr) }, w=940.0, h=760.0, theme=lg::ui_theme)
+    s_otr.apply_snapshot(ai_snap(false, otr=true))
+    t_otr.run_for(250.0)
+    debug_assert(t_otr.query(.Dialog, label="Import from Zen") is None && !arc_import_matches(s_otr, "zen"),
+      "private window hides Zen workspaces import")
+    t_otr.dispose()
+  })
+}

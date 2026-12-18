@@ -10,6 +10,7 @@
 #include <utility>
 #include <vector>
 
+#include "base/containers/span.h"
 #include "base/files/file.h"
 #include "base/files/file_enumerator.h"
 #include "base/files/file_util.h"
@@ -20,6 +21,7 @@
 #include "chrome/browser/ui/zan/zan_arc_import_extra.h"
 #include "chrome/browser/ui/zan/zan_arc_import_firefox_passwords_policy.h"
 #include "chrome/browser/ui/zan/zan_arc_import_firefox_sitedata_policy.h"
+#include "chrome/browser/ui/zan/zan_arc_import_zen_policy.h"
 #include "sql/database.h"
 #include "sql/statement.h"
 #include "third_party/blink/public/common/storage_key/storage_key.h"
@@ -61,7 +63,7 @@ std::vector<arc::FirefoxProfile> ReadProfilesIni(const base::FilePath& root) {
 bool FirefoxProfileHasData(const base::FilePath& dir) {
   if (dir.empty() || base::IsLink(dir) || !base::DirectoryExists(dir)) return false;
   for (const auto* file : {FILE_PATH_LITERAL("places.sqlite"), FILE_PATH_LITERAL("cookies.sqlite"),
-                           FILE_PATH_LITERAL("webappsstore.sqlite")}) {
+                           FILE_PATH_LITERAL("webappsstore.sqlite"), FILE_PATH_LITERAL("zen-sessions.jsonlz4")}) {
     const base::FilePath p = dir.Append(file);
     if (!base::IsLink(p) && base::PathExists(p)) return true;
   }
@@ -719,6 +721,78 @@ std::unique_ptr<ZanArcImport::Logins> ReadFirefoxLogins(const base::FilePath& ro
     read->key = arc::KeyStatus::kUnsupportedVersion;
   }
   return read;
+}
+
+ZenWorkspacesRead ReadZenWorkspaces(const base::FilePath& root,
+                                    std::string_view profile_id,
+                                    arc::assets::Decode decode) {
+  ZenWorkspacesRead result;
+  const base::FilePath dir = ResolveFirefoxProfileDir(root, profile_id);
+  if (dir.empty()) return result;
+
+  const base::FilePath session_path = dir.Append(FILE_PATH_LITERAL("zen-sessions.jsonlz4"));
+  if (base::IsLink(session_path)) {
+    result.error = std::string(arc::ZenSessionsErrorCode(arc::ZenSessionsStatus::kReadFailed));
+    return result;
+  }
+
+  base::File file(session_path, base::File::FLAG_OPEN | base::File::FLAG_READ);
+  if (!file.IsValid()) {
+    const base::File::Error err = file.error_details();
+    if (err == base::File::FILE_ERROR_ACCESS_DENIED) {
+      result.error = std::string(arc::ZenSessionsErrorCode(arc::ZenSessionsStatus::kPermissionDenied));
+      return result;
+    }
+    if (err == base::File::FILE_ERROR_NOT_FOUND) {
+      // Detect older Zen formats (`zen-workspaces.json` or `places.sqlite` `zen_workspaces`/`zen_pins` tables)
+      // and report honestly as unrecognized format rather than silently returning 0.
+      const base::FilePath legacy_json = dir.Append(FILE_PATH_LITERAL("zen-workspaces.json"));
+      if (!base::IsLink(legacy_json) && base::PathExists(legacy_json)) {
+        result.error = std::string(arc::ZenSessionsErrorCode(arc::ZenSessionsStatus::kUnsupportedFormat));
+        return result;
+      }
+      bool has_legacy_tables = false;
+      const base::FilePath places = dir.Append(FILE_PATH_LITERAL("places.sqlite"));
+      OpenArcDatabase(places, "FirefoxImporter", arc::kMaxPlacesBytes, [&](sql::Database& db) -> arc::QueryResult {
+        sql::Statement s(db.GetUniqueStatement(base::cstring_view(arc::kZenLegacyTablesSql)));
+        if (!s.is_valid()) return {false, 0, 0};
+        has_legacy_tables = s.Step();
+        return {s.Succeeded() || has_legacy_tables, has_legacy_tables ? 1u : 0u, 0};
+      });
+      if (has_legacy_tables) {
+        result.error = std::string(arc::ZenSessionsErrorCode(arc::ZenSessionsStatus::kUnsupportedFormat));
+      }
+      return result;
+    }
+    result.error = std::string(arc::ZenSessionsErrorCode(arc::ZenSessionsStatus::kReadFailed));
+    return result;
+  }
+
+  base::File::Info info;
+  if (!file.GetInfo(&info) || info.is_directory || info.size < 0 ||
+      static_cast<size_t>(info.size) > arc::kMaxZenSessionCompressedBytes) {
+    result.error = std::string(arc::ZenSessionsErrorCode(arc::ZenSessionsStatus::kReadFailed));
+    return result;
+  }
+  std::string compressed(static_cast<size_t>(info.size), '\0');
+  if (info.size > 0 && !file.ReadAtCurrentPosAndCheck(base::as_writable_byte_span(compressed))) {
+    result.error = std::string(arc::ZenSessionsErrorCode(arc::ZenSessionsStatus::kReadFailed));
+    return result;
+  }
+
+  std::string decompressed;
+  if (!arc::DecompressMozLz4(compressed, decompressed) || !base::IsStringUTF8(decompressed)) {
+    result.error = std::string(arc::ZenSessionsErrorCode(arc::ZenSessionsStatus::kUnsupportedFormat));
+    return result;
+  }
+  const std::optional<arc::Json> parsed = decode(decompressed);
+  if (!parsed || !arc::ParseZenSessions(*parsed, result.plan, result.icons)) {
+    result.plan = arc::Plan{};
+    result.icons.clear();
+    result.error = std::string(arc::ZenSessionsErrorCode(arc::ZenSessionsStatus::kUnsupportedFormat));
+    return result;
+  }
+  return result;
 }
 
 }  // namespace zan
