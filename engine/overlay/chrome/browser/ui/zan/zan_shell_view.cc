@@ -856,6 +856,9 @@ bool ZanShellView::HandleBrowserShortcut(const std::string& action) {
   if (!browser_) {
     return false;
   }
+  if (const int space = SpaceIndexFromShortcutAction(action); space >= 0) {
+    return invar_sidebar_ && invar_sidebar_->HandleSelectSpaceShortcut(space);
+  }
   BrowserWindowInterface* active_browser = browser_;
   if (auto* mgr = ZanWindowGroupManager::GetInstance()) {
     if (ZanWindowGroup* group = mgr->GetGroupForHost(browser_)) {

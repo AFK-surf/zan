@@ -171,6 +171,12 @@ class ZanInvarSidebar : public TabStripModelObserver,
   // Handles Ctrl/Cmd+W on an active pinned tab (Zen unload-switch policy).
   // Returns true if the active tab was pinned and handled (consumed).
   bool HandleClosePinnedTabShortcut();
+  // Shows the window's Nth Space (0-based, in the order the snapshot lists
+  // them) as picking it in the sidebar does. False where there is none.
+  bool HandleSelectSpaceShortcut(int index);
+  // Whether this window's Spaces have keys: not in a private or guest window,
+  // which shows no other Profile.
+  bool SpaceShortcutsAvailable() const;
   // The address capsule in the command overlay's space (the client area), for
   // the address popover to open from; none when the sidebar shows none.
   std::optional<AddressAnchorRect> AddressAnchorInOverlay() const;
