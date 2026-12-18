@@ -20,14 +20,17 @@ jobs:
   ci-policy:
     # Org-wide CI policy gate: explicit job timeouts, no shards, main-branch cache warm-up, main runs never
     # cancelled, and no heavy cache saves from pull requests.
-    uses: AFK-surf/pion/.github/workflows/reusable-ci-policy.yml@9074c1b98d5a0709a0bccccf143e131339c7abd4
+    uses: AFK-surf/pion/.github/workflows/reusable-ci-policy.yml@ccda76fd5ad6317cb820e911767f9b7c1dc7bb85
     with:
-      policy-ref: 9074c1b98d5a0709a0bccccf143e131339c7abd4
+      policy-ref: ccda76fd5ad6317cb820e911767f9b7c1dc7bb85
       # Release-only jobs (tag / workflow_dispatch) package, sign and notarize for 6-8 minutes and publish to R2
       # for up to 15; PR and main CI jobs keep their own tighter caps (3-20).
       max-timeout: 25
       # The one job that waits on Apple may run to 45 (release.yml says why); every step of it that is not the
       # notarization keeps an explicit limit of its own.
       allow-notarize-timeouts: release.yml:macos-arm64
+      # The release's desktop checks run their two suites (profiles, layout) as two jobs on one runner label, each
+      # under its 5-minute limit; folding them into one job is a change of its own.
+      allow-legacy-shards: browser-desktops.yml:desktop=2
       require-timing: true
       forbid-pr-cache-save: true

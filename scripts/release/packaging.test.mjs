@@ -21,7 +21,9 @@ import {
   MAC_APP_ICON_BUNDLE_PATH,
   MAC_APP_ICON_NAME,
   MAC_APP_ICON_PATH,
+  PACKAGE_STAGES,
   installMacAppIcon,
+  parseStageArgs,
 } from "./package-mac.mjs";
 import { CdpClient } from "../../engine/scripts/e2e-cdp-client.mjs";
 import { ensureMacAxHelper, selectSingleNativeWindow } from "../../engine/scripts/e2e-ax-helper.mjs";
@@ -141,12 +143,80 @@ test("Stage 3C-1 release packaging scripts and release.yml have zero shell/publi
   assert.ok(!pkgWin.includes("--zan-shell-dir"), "package-win.mjs must not emit legacy --zan-shell-dir");
   assert.ok(pkgWin.includes("package-win-sfx.mjs"), "package-win.mjs must support ZANSFX02 installer packaging");
   assert.ok(!releaseYml.includes("libzan_invar_shell.dylib"));
-  assert.equal(releaseYml.split("--remote-lib ui/out/libzan_remote.dylib").length, 3);
+  assert.equal(releaseYml.split("--remote-lib ui/out/libzan_remote.dylib").length, 2);
   assert.ok(releaseYml.includes("zan_invar_shell.dll"), "release.yml must package zan_invar_shell.dll");
   assert.ok(!releaseYml.includes("zan-shell-public"), "release.yml must not upload/download legacy zan-shell-public");
   for (const retired of ["shell-pack", "--shell-dir", "zan-shell-"]) {
     assert.ok(!pubR2.includes(retired), `publish-r2-release.mjs must not publish a retired Layer A ${retired}`);
   }
+});
+
+test("package-mac.mjs --stage: all by default, the split stages need --stage-dir, anything else is refused", () => {
+  assert.deepEqual(PACKAGE_STAGES, ["all", "build-app", "build-dmg", "finalize-dmg"]);
+  assert.deepEqual(parseStageArgs([]), { stage: "all", stageDir: "" });
+  assert.deepEqual(parseStageArgs(["--version", "1.2.3", "--skip-build"]), { stage: "all", stageDir: "" });
+  for (const stage of ["build-app", "build-dmg", "finalize-dmg"]) {
+    assert.deepEqual(parseStageArgs(["--stage", stage, "--stage-dir", "/tmp/s"]), { stage, stageDir: "/tmp/s" });
+    assert.deepEqual(parseStageArgs([`--stage=${stage}`, "--stage-dir=/tmp/s"]), { stage, stageDir: "/tmp/s" });
+    assert.throws(() => parseStageArgs(["--stage", stage]), new RegExp(`--stage ${stage} needs --stage-dir`));
+  }
+  assert.throws(
+    () => parseStageArgs(["--stage", "notarize", "--stage-dir", "/tmp/s"]),
+    /--stage must be one of all, build-app, build-dmg, finalize-dmg, got "notarize"/,
+  );
+  assert.throws(() => parseStageArgs(["--stage", "--stage-dir", "/tmp/s"]), /--stage needs a value/);
+  assert.throws(() => parseStageArgs(["--stage-dir", "/tmp/s"]), /--stage-dir is only for/);
+});
+
+test("release.yml macOS job: build the app, notarize it alone, staple and build the DMG, notarize it alone, staple and verify", () => {
+  const yml = fs.readFileSync(path.join(rootDir, ".github/workflows/release.yml"), "utf8");
+  const job = yml.slice(yml.indexOf("\n  macos-arm64:\n"), yml.indexOf("\n  windows-x64:\n"));
+  const names = [...job.matchAll(/^      - name: (.+)$/gm)].map((m) => m[1]);
+  const order = [
+    "Import AFK Developer ID signing keychain",
+    "Build and sign Zan.app",
+    "Notarize Zan.app",
+    "Staple Zan.app and build Zan.dmg",
+    "Notarize Zan.dmg",
+    "Staple and verify Zan.dmg",
+    "Cleanup AFK signing keychain",
+  ];
+  assert.deepEqual(names.filter((n) => order.includes(n)), order);
+  const step = (name) => {
+    const at = job.indexOf(`      - name: ${name}\n`);
+    assert.ok(at >= 0, `missing step ${name}`);
+    const next = job.indexOf("\n      - ", at + 1);
+    return job.slice(at, next < 0 ? undefined : next);
+  };
+  const cond = "github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/')";
+  assert.ok(job.includes(`timeout-minutes: \${{ (${cond}) && 45 || 25 }}`), "45 minutes only on a tag or dispatch");
+  for (const [name, file] of [["Notarize Zan.app", "ZAN_APP_NOTARIZE_ZIP"], ["Notarize Zan.dmg", "ZAN_DMG_PATH"]]) {
+    const body = step(name);
+    assert.ok(body.includes(`if: ${cond}\n`), `${name} runs under the condition that gives the job its 45 minutes`);
+    assert.ok(!/timeout-minutes|continue-on-error|shell:/.test(body), `${name}: no step limit, continue-on-error or shell`);
+    const run = body.slice(body.indexOf("run: >-") + "run: >-".length).trim().split(/\s+/).join(" ");
+    assert.equal(
+      run,
+      `xcrun notarytool submit "$${file}" --keychain-profile "$ZAN_MACOS_NOTARY_PROFILE" --keychain "$ZAN_MACOS_KEYCHAIN" --wait`,
+    );
+  }
+  for (const [name, stage] of [
+    ["Build and sign Zan.app", "build-app"],
+    ["Staple Zan.app and build Zan.dmg", "build-dmg"],
+    ["Staple and verify Zan.dmg", "finalize-dmg"],
+  ]) {
+    const body = step(name);
+    const args = body.replace(/\\\n/g, " ").split(/\s+/).join(" ");
+    assert.ok(args.includes(`package-mac.mjs --stage ${stage} --stage-dir "\${ZAN_MAC_STAGE}"`), `${name} runs --stage ${stage}`);
+    assert.ok(args.includes("--require-signing") && args.includes("--require-notarization"), `${name} refuses an unsigned build`);
+    assert.match(body, /timeout-minutes: [1-9]\d*\n/, `${name} has a limit of its own`);
+  }
+  assert.ok(!yml.includes("REQUIRE_AFK_SIGNING") && !yml.includes("use_afk_signing"), "every release signs and notarizes");
+  assert.ok(
+    job.includes("ZAN_APP_NOTARIZE_ZIP: ${{ runner.temp }}/zan-mac-stage/Zan-notarize.zip"),
+    "the app's notarization uploads the zip build-app leaves in the stage directory",
+  );
+  assert.ok(job.includes("ZAN_DMG_PATH: dist/darwin-arm64/Zan-${{ needs.resolve-version.outputs.version }}-darwin-arm64.dmg"));
 });
 
 test("Stage 3C-2 completely removed tracked legacy React shell/ and WebUI C++ registration", () => {
