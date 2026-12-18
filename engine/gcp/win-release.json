@@ -1,0 +1,20 @@
+{
+  "_doc": "Company GCP (afk-internal) Linux-cross-Win warm snapshot config for manual Windows engine host releases (engine-release-win.yml).",
+  "project": "afk-internal",
+  "region": "us-central1",
+  "zone": "us-central1-c",
+  "vpc": "zan-build-vpc",
+  "subnet": "zan-build-us-central1",
+  "router": "zan-build-router",
+  "nat": "zan-build-nat",
+  "gcsBucket": "zan-build-afk-internal",
+  "gcsPrefix": "win-release",
+  "workerServiceAccount": "zan-bake-gcs@afk-internal.iam.gserviceaccount.com",
+  "snapshot": "zan-linux-win-m160-warm-20261218-8195-45",
+  "machineTypes": ["c2d-highcpu-56", "c2d-highcpu-32"],
+  "diskType": "pd-ssd",
+  "diskSizeGb": 320,
+  "maxRunMinutes": 40,
+  "chromiumVersion": "160.0.8195.45",
+  "chromiumCommit": "c939902b6dafdbe4085a31c5703569f2efd56588"
+}

@@ -1,0 +1,402 @@
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+import { readPatchSurface } from "./build-mac-host.mjs";
+import {
+  cleanupGcpResources,
+  finalizeWinHostArtifacts,
+  inferPrevWinEngineVersion,
+  loadReleaseConfig,
+  parseReleaseArgs,
+  renderVmStartupScript,
+  resolveBuildCommit,
+  resourceNames,
+  runWinRelease,
+  validateBashSyntax,
+} from "./gcp-win-release.mjs";
+
+const repoDir = path.resolve(path.dirname(new URL(import.meta.url).pathname), "..", "..");
+
+test("loadReleaseConfig reads company afk-internal config without personal account fields", () => {
+  const cfg = loadReleaseConfig(repoDir);
+  assert.equal(cfg.project, "afk-internal");
+  assert.equal(cfg.region, "us-central1");
+  assert.equal(cfg.zone, "us-central1-c");
+  assert.equal(cfg.gcsBucket, "zan-build-afk-internal");
+  assert.equal(cfg.gcsPrefix, "win-release");
+  assert.equal(cfg.workerServiceAccount, "zan-bake-gcs@afk-internal.iam.gserviceaccount.com");
+  assert.deepEqual(cfg.machineTypes, ["c2d-highcpu-56", "c2d-highcpu-32"]);
+  assert.equal("account" in cfg, false);
+});
+
+test("parseReleaseArgs supports dynamic defaults, prev-zip inference, and cleanup validation", () => {
+  const manifest = JSON.parse(fs.readFileSync(path.join(repoDir, "engine-manifest.json"), "utf8"));
+  const ver = fs.readFileSync(path.join(repoDir, "engine", "VERSION"), "utf8").trim();
+
+  const defaults = parseReleaseArgs([], { repoDir, nowSec: () => 1700000000 });
+  assert.equal(defaults.engineVersion, `${manifest.appVersion}-m${ver}`);
+  assert.equal(defaults.ref, "HEAD");
+  assert.equal(defaults.runId, "rel-1700000000");
+  assert.equal(defaults.uploadR2, false);
+  assert.equal(defaults.dryRun, false);
+  assert.equal(defaults.cleanup, false);
+
+  const fromPrevVer = parseReleaseArgs(["--prev-engine-version", "0.5.8-m160.0.8195.45", "--upload-r2", "--dry-run"], {
+    repoDir,
+    nowSec: () => 1700000001,
+  });
+  assert.equal(fromPrevVer.prevEngineVersion, "0.5.8-m160.0.8195.45");
+  assert.equal(
+    fromPrevVer.prevZip,
+    `${defaults.r2BaseUrl}/0.5.8-m160.0.8195.45/zan-engine-0.5.8-m160.0.8195.45-win32-x64.zip`,
+  );
+  assert.equal(fromPrevVer.uploadR2, true);
+  assert.equal(fromPrevVer.dryRun, true);
+
+  assert.equal(
+    inferPrevWinEngineVersion("https://engine.zan.bz/0.5.8-m160.0.8195.45/zan-engine-0.5.8-m160.0.8195.45-win32-x64.zip"),
+    "0.5.8-m160.0.8195.45",
+  );
+  assert.throws(() => parseReleaseArgs(["--cleanup"], { repoDir }), /--cleanup requires --run-id/);
+});
+
+test("renderVmStartupScript includes all zanOwnedDirs, passes bash -n, and has no hardcoded v058 or 160.0.8195.45", () => {
+  const srcText = fs.readFileSync(path.join(repoDir, "engine", "scripts", "gcp-win-release.mjs"), "utf8");
+  assert.equal(/v058/.test(srcText), false, "gcp-win-release.mjs must not hardcode v058");
+  assert.equal(/160\.0\.8195\.45/.test(srcText), false, "gcp-win-release.mjs must not hardcode 160.0.8195.45");
+  assert.equal(/--account/.test(srcText), false, "gcp-win-release.mjs must not hardcode --account");
+
+  const surface = readPatchSurface(repoDir);
+  assert.ok(surface.zanOwnedDirs.length >= 5);
+  const rendered = renderVmStartupScript({
+    gcsBucket: "zan-build-afk-internal",
+    gcsPrefix: "win-release",
+    chromiumVersion: "161.0.9999.1",
+    expectedChromiumCommit: "a".repeat(40),
+    zanOwnedDirs: surface.zanOwnedDirs,
+    upstreamDirAdditions: surface.upstreamDirAdditions,
+  });
+
+  validateBashSyntax(rendered);
+  for (const dir of surface.zanOwnedDirs) {
+    assert.ok(rendered.includes(dir), `rendered startup script missing zanOwnedDir: ${dir}`);
+  }
+  for (const file of surface.upstreamDirAdditions) {
+    assert.ok(rendered.includes(file), `rendered startup script missing upstreamDirAddition: ${file}`);
+  }
+  assert.ok(rendered.includes("161.0.9999.1"));
+  assert.equal(rendered.includes("160.0.8195.45"), false);
+  assert.equal(rendered.includes("v058"), false);
+  assert.ok(rendered.includes("SetEnv.x64.json"));
+  assert.ok(rendered.includes("ZAN_DEFAULT_NATIVE_GPU_V1"));
+  assert.ok(rendered.includes("Customize Zan"));
+  assert.ok(rendered.includes('if grep -a -q "Customize Chromium"'));
+  assert.equal(rendered.includes("! grep"), false, "must not use ! grep under set -e");
+  assert.ok(rendered.includes("chrome_renderer.dll"));
+});
+
+test("dry-run validates bash -n and outputs plan without calling gcloud", async () => {
+  const opts = parseReleaseArgs(
+    ["--dry-run", "--engine-version", "0.5.9-m160.0.8195.45", "--run-id", "gh12345-1", "--ref", "HEAD"],
+    { repoDir },
+  );
+  const commands = [];
+  const logs = [];
+  const res = await runWinRelease(opts, {
+    run: (cmd, args, runOpts) => {
+      commands.push([cmd, ...args]);
+      if (cmd === "gcloud") throw new Error("gcloud must not be invoked during --dry-run");
+      if (cmd === "git" && args.includes("--porcelain")) return "";
+      if (cmd === "git" && args.includes("rev-parse")) return `${"1".repeat(40)}\n`;
+      return execFileSync(cmd, args, runOpts);
+    },
+    log: (m) => logs.push(m),
+  });
+
+  assert.equal(res.dryRun, true);
+  assert.equal(res.plan.startupScriptSyntaxOk, true);
+  assert.equal(res.plan.vm, "zan-win-gh12345-1");
+  assert.equal(res.plan.bootDisk, "zan-win-gh12345-1-boot");
+  assert.equal(res.plan.gcsUri, "gs://zan-build-afk-internal/win-release/gh12345-1");
+  assert.ok(commands.some(([cmd, flag]) => cmd === "bash" && flag === "-n"));
+  assert.equal(commands.some(([cmd]) => cmd === "gcloud"), false);
+  assert.equal(logs.length, 1);
+});
+
+test("resolveBuildCommit rejects dirty engine/ or engine-manifest.json when --ref HEAD", () => {
+  const opts = parseReleaseArgs(["--ref", "HEAD"], { repoDir });
+  assert.throws(
+    () =>
+      resolveBuildCommit(opts, (cmd, args) => {
+        if (cmd === "git" && args.includes("--porcelain")) return " M engine/VERSION\n";
+        return `${"2".repeat(40)}\n`;
+      }),
+    /dirty Zan tree/,
+  );
+
+  // Explicit commit ref skips working-tree dirty check.
+  const explicitOpts = parseReleaseArgs(["--ref", "3".repeat(40)], { repoDir });
+  const sha = resolveBuildCommit(explicitOpts, (cmd, args) => {
+    if (cmd === "git" && args.includes("--porcelain")) throw new Error("should not check working tree for explicit ref");
+    return `${"3".repeat(40)}\n`;
+  });
+  assert.equal(sha, "3".repeat(40));
+});
+
+test("cleanupGcpResources skips shared router/NAT without markers, deletes them with markers, and fails --cleanup on real errors", async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "zan-gcp-cleanup-test-"));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const opts = parseReleaseArgs(["--cleanup", "--run-id", "GH_999-2", "--out-dir", tmp], { repoDir });
+  const expected = resourceNames(opts.config, "GH_999-2");
+  const notFoundRun = (calls) => (cmd, args) => {
+    assert.equal(cmd, "gcloud");
+    assert.equal(args.some((a) => a.startsWith("--account")), false);
+    calls.push(args);
+    if (args.includes("delete")) {
+      const err = new Error("not found");
+      err.stderr = "ERROR: The resource was not found";
+      throw err;
+    }
+    return "";
+  };
+
+  // Without markers: must NOT touch shared router or NAT.
+  const callsNoMark = [];
+  const resNoMark = cleanupGcpResources(opts, { run: notFoundRun(callsNoMark), log: () => {}, sleep: () => {} });
+  assert.equal(resNoMark.errors.length, 0);
+  assert.equal(fs.existsSync(resNoMark.auditPath), true);
+  assert.ok(callsNoMark.some((a) => a[1] === "instances" && a[2] === "delete" && a[3] === expected.vm));
+  assert.ok(callsNoMark.some((a) => a[1] === "disks" && a[2] === "delete" && a[3] === expected.bootDisk));
+  assert.equal(
+    callsNoMark.some((a) => a[1] === "routers" && a.includes("delete")),
+    false,
+    "must not delete shared router/NAT without markers",
+  );
+  assert.ok(callsNoMark.some((a) => a[0] === "storage" && a[1] === "rm" && a[3] === expected.gcsUri));
+
+  // With markers: deletes NAT and router and removes markers.
+  const routerMark = path.join(tmp, `.created-router-${expected.safeId}`);
+  const natMark = path.join(tmp, `.created-nat-${expected.safeId}`);
+  fs.writeFileSync(routerMark, "", "utf8");
+  fs.writeFileSync(natMark, "", "utf8");
+  const callsMarked = [];
+  const resMarked = cleanupGcpResources(opts, { run: notFoundRun(callsMarked), log: () => {}, sleep: () => {} });
+  assert.equal(resMarked.errors.length, 0);
+  assert.ok(callsMarked.some((a) => a[1] === "routers" && a[2] === "nats" && a[3] === "delete" && a[4] === opts.config.nat));
+  assert.ok(callsMarked.some((a) => a[1] === "routers" && a[2] === "delete" && a[3] === opts.config.router));
+  assert.equal(fs.existsSync(routerMark), false);
+  assert.equal(fs.existsSync(natMark), false);
+
+  // Non-NOT_FOUND error during --cleanup must reject rather than silently exiting 0.
+  await assert.rejects(
+    () =>
+      runWinRelease(opts, {
+        run: (cmd, args) => {
+          if (args[1] === "instances" && args[2] === "delete") {
+            const err = new Error("permission denied");
+            err.stderr = "ERROR: PERMISSION_DENIED";
+            throw err;
+          }
+          return "";
+        },
+        log: () => {},
+        sleep: () => {},
+      }),
+    /GCP cleanup failed/,
+  );
+});
+
+test("finalizeWinHostArtifacts verifies zip, skips oversized delta (delta >= full), and emits win32-x64 manifest snippet", async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "zan-win-finalize-test-"));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+
+  const hostDir = path.join(tmp, "stage", "zan-host-win32-x64");
+  fs.mkdirSync(hostDir, { recursive: true });
+  fs.writeFileSync(path.join(hostDir, "chrome.exe"), "MZ-chrome-exe");
+  fs.writeFileSync(path.join(hostDir, "chrome.dll"), "MZ-chrome-dll");
+  fs.writeFileSync(path.join(hostDir, "chrome_elf.dll"), "MZ-chrome-elf");
+
+  const zipPath = path.join(tmp, "out", "zan-engine-0.5.9-m160.0.8195.45-win32-x64.zip");
+  const prevZip = path.join(tmp, "zan-engine-0.5.8-m160.0.8195.45-win32-x64.zip");
+  fs.mkdirSync(path.dirname(zipPath), { recursive: true });
+  execFileSync("python3", [
+    "-c",
+    `import os, sys, zipfile
+root, out = sys.argv[1], sys.argv[2]
+with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as zf:
+  for fn in sorted(os.listdir(root)):
+    zf.write(os.path.join(root, fn), f"zan-host-win32-x64/{fn}")`,
+    hostDir,
+    zipPath,
+  ]);
+  fs.copyFileSync(zipPath, prevZip);
+
+  const opts = parseReleaseArgs(
+    [
+      "--engine-version",
+      "0.5.9-m160.0.8195.45",
+      "--out-dir",
+      path.join(tmp, "out"),
+      "--prev-zip",
+      prevZip,
+    ],
+    { repoDir },
+  );
+
+  const logs = [];
+  const fakeReceipt = {
+    schemaVersion: 2,
+    source: "receipt",
+    artifactSha256: "a".repeat(64),
+    zanCommit: "1".repeat(40),
+    zanTree: "2".repeat(40),
+    chromiumCommit: opts.expectedChromiumCommit,
+    overlayDigest: `git-tree:${"3".repeat(40)}`,
+    patchDigest: `sha256:${"4".repeat(64)}`,
+    gnProfile: "default",
+    gnArgsSha256: "5".repeat(64),
+    platform: "win32-x64",
+  };
+
+  const res = await finalizeWinHostArtifacts(opts, {
+    zipPath,
+    resolvedSha: "1".repeat(40),
+    log: (m) => logs.push(m),
+    buildDelta: ({ deltaOut, deltaUrl }) => {
+      fs.writeFileSync(deltaOut, Buffer.alloc(999_999));
+      return {
+        fromEngineVersion: "0.5.8-m160.0.8195.45",
+        fromTreeSha256: "d".repeat(64),
+        toTreeSha256: "c".repeat(64),
+        url: deltaUrl,
+        sha256: "e".repeat(64),
+        size: 999_999,
+        format: "zdelta-v1",
+      };
+    },
+    buildRecordFn: (sha256) => ({ ...fakeReceipt, artifactSha256: sha256 }),
+  });
+
+  assert.equal(res.snippet.platform, "win32-x64");
+  assert.equal(res.snippet.url, "0.5.9-m160.0.8195.45/zan-engine-0.5.9-m160.0.8195.45-win32-x64.zip");
+  assert.equal(res.snippet.treeSha256, "c".repeat(64));
+  assert.equal(res.snippet.symbolsUrl, "");
+  assert.equal(res.snippet.build.source, "receipt");
+  assert.equal(res.snippet.build.artifactSha256, res.snippet.sha256);
+  assert.deepEqual(res.snippet.deltas, []);
+  assert.equal(fs.existsSync(path.join(tmp, "out", "win32-x64-from-0.5.8-m160.0.8195.45.zdelta")), false);
+  assert.equal(fs.existsSync(res.snippetPath), true);
+  assert.ok(logs.some((l) => l.includes("Skipping .zdelta")));
+});
+
+test("parseReleaseArgs parses --deadline-minutes and rejects non-positive integers", () => {
+  const defaults = parseReleaseArgs([], { repoDir });
+  assert.equal(defaults.deadlineMinutes, defaults.config.maxRunMinutes);
+
+  const custom = parseReleaseArgs(["--deadline-minutes", "17"], { repoDir });
+  assert.equal(custom.deadlineMinutes, 17);
+
+  const eqForm = parseReleaseArgs(["--deadline-minutes=12"], { repoDir });
+  assert.equal(eqForm.deadlineMinutes, 12);
+
+  for (const bad of ["0", "-5", "1.5", "abc", ""]) {
+    assert.throws(() => parseReleaseArgs(["--deadline-minutes", bad], { repoDir }), /Invalid --deadline-minutes/);
+  }
+
+  const wf = fs.readFileSync(path.join(repoDir, ".github", "workflows", "engine-release-win.yml"), "utf8");
+  assert.ok(wf.includes("./.github/actions/setup-linux-pion"), "workflow must setup Linux pionc");
+  assert.ok(wf.includes("--deadline-minutes 17"), "workflow must pass --deadline-minutes 17");
+  assert.ok(wf.includes("ZAN_AFK_GCP_WIF_PROVIDER"), "workflow must use dedicated afk-internal WIF var");
+  assert.ok(wf.includes("ZAN_AFK_GCP_CI_SA"), "workflow must use dedicated afk-internal SA var");
+  assert.equal(wf.includes("ZAN_GCP_WIF_PROVIDER"), false, "workflow must not reuse legacy ZAN_GCP_WIF_PROVIDER");
+  assert.equal(wf.includes("ZAN_GCP_CI_SA"), false, "workflow must not reuse legacy ZAN_GCP_CI_SA");
+});
+
+test("runWinRelease fails fast (including --dry-run) on snapshot mismatch and before GCP on missing R2 env", async () => {
+  const baseRun = (cmd, args, runOpts) => {
+    if (cmd === "gcloud") throw new Error("gcloud must not be called on fail-fast");
+    if (cmd === "git" && args.includes("archive")) throw new Error("git archive must not be called on fail-fast");
+    if (cmd === "git" && args.includes("--porcelain")) return "";
+    if (cmd === "git" && args.includes("rev-parse")) return `${"1".repeat(40)}\n`;
+    return execFileSync(cmd, args, runOpts);
+  };
+
+  const verMismatch = parseReleaseArgs(["--ref", "HEAD", "--dry-run"], { repoDir });
+  verMismatch.config = { ...verMismatch.config, chromiumVersion: "161.0.9999.0" };
+  await assert.rejects(() => runWinRelease(verMismatch, { run: baseRun, log: () => {}, env: {} }), /Warm snapshot config mismatch/);
+
+  const commitMismatch = parseReleaseArgs(["--ref", "HEAD"], { repoDir });
+  commitMismatch.config = { ...commitMismatch.config, chromiumCommit: "f".repeat(40) };
+  await assert.rejects(() => runWinRelease(commitMismatch, { run: baseRun, log: () => {}, env: {} }), /Warm snapshot config mismatch/);
+
+  const missingR2 = parseReleaseArgs(["--ref", "HEAD", "--upload-r2"], { repoDir });
+  await assert.rejects(
+    () => runWinRelease(missingR2, { run: baseRun, log: () => {}, env: { CLOUDFLARE_ACCOUNT_ID: "acct" } }),
+    /--upload-r2 requires CLOUDFLARE_ACCOUNT_ID/,
+  );
+  await assert.rejects(
+    () => runWinRelease(missingR2, { run: baseRun, log: () => {}, env: { ZAN_ENGINE_CF_API_TOKEN: "tok" } }),
+    /--upload-r2 requires CLOUDFLARE_ACCOUNT_ID/,
+  );
+});
+
+test("runWinRelease exits poll loop immediately when Spot VM returns NOT_FOUND and runs cleanup", async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "zan-gcp-preempt-test-"));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+
+  const opts = parseReleaseArgs(["--ref", "HEAD", "--run-id", "preempt-1", "--out-dir", tmp, "--deadline-minutes", "17"], { repoDir });
+  let describeCalls = 0;
+  let buildLogCpCalls = 0;
+  let cleanupDeleteCalled = false;
+  let createInstanceArgs = null;
+
+  const mockRun = (cmd, args, runOpts) => {
+    if (cmd === "git" && args.includes("--porcelain")) return "";
+    if (cmd === "git" && args.includes("rev-parse")) return `${"1".repeat(40)}\n`;
+    if (cmd === "git" && args.includes("archive")) {
+      const outIdx = args.indexOf("-o");
+      fs.writeFileSync(args[outIdx + 1], "fake-tar-gz");
+      return "";
+    }
+    if (cmd === "bash" && args[0] === "-n") return execFileSync(cmd, args, runOpts);
+    if (cmd === "gcloud") {
+      if (args[0] === "compute" && args[1] === "instances" && args[2] === "create") {
+        createInstanceArgs = args;
+        return "";
+      }
+      if (args[0] === "compute" && args[1] === "disks" && args[2] === "describe") return "READY\n";
+      if (args[0] === "compute" && args[1] === "instances" && args[2] === "describe") {
+        describeCalls++;
+        const err = new Error("Command failed");
+        err.stderr = "ERROR: (gcloud.compute.instances.describe) Could not fetch resource: The resource was not found (NOT_FOUND)";
+        throw err;
+      }
+      if (args[0] === "storage" && args[1] === "ls") throw new Error("matched no objects");
+      if (args[0] === "storage" && args[1] === "cp" && args[2].endsWith("/build.log")) {
+        buildLogCpCalls++;
+        throw new Error("not found");
+      }
+      if (args[0] === "storage" && args[1] === "cp" && args[2].endsWith("/RESULT.json")) {
+        throw new Error("not found");
+      }
+      if (args[0] === "compute" && args[1] === "instances" && args[2] === "delete") {
+        cleanupDeleteCalled = true;
+      }
+      return "";
+    }
+    return "";
+  };
+
+  await assert.rejects(
+    () => runWinRelease(opts, { run: mockRun, log: () => {}, sleep: () => {}, env: {} }),
+    /vmState=DELETED \(preempted\/deleted\)/,
+  );
+  assert.equal(describeCalls, 1, "poll loop must exit on first NOT_FOUND without looping until deadline");
+  assert.ok(createInstanceArgs?.includes("--max-run-duration=1320s"), "Spot VM must set --max-run-duration=(deadline+5)*60s");
+  assert.ok(buildLogCpCalls >= 1, "must attempt best-effort build.log download on VM deletion");
+  assert.equal(cleanupDeleteCalled, true, "finally block must still run cleanupGcpResources");
+  assert.equal(fs.existsSync(path.join(tmp, "gcp-audit.txt")), true);
+});
