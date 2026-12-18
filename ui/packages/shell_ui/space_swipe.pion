@@ -396,7 +396,7 @@ fn build_space_page_drawn(
           let _ = tile.width(Some(SP_16)).height(Some(SP_16)).rigid().alpha(if t.discarded { 0.55 } else { 1.0 })
           let _ = shell_favicon_tile(tile, fn() { t.url }, size=SP_16, scope_by=model.favicon_scope, alone=false, dark_by=model.dark)
         })
-      }, t.title, fn() { if t.unloaded || t.discarded { dimmed() } else { shell_frame_ink(model.dark()) } }, edge + indent + SP_8 + 4.0 / 3.0, SP_10, 400)
+      }, t.title, fn() { if t.unloaded || t.discarded { dimmed() } else { shell_frame_ink(model.dark()) } }, edge + indent + SP_8 + 4.0 / 3.0, SP_10, TX_ROW_WEIGHT)
     }
     let by_id : Map[String, (ShellFolderItem, Array[ShellTabItem])] = Map::new()
     let children : Map[String, Array[String]] = Map::new()
@@ -506,7 +506,7 @@ fn build_space_page_drawn(
         let _ = lead.width(Some(SP_16)).height(Some(SP_16)).rigid().center()
         let _ = shell_icon(lead, ICON_PLUS, size=IC_MD, color_by=dimmed)
       })
-    }, "New Tab", dimmed, edge + SP_10, 9.0, 400)
+    }, "New Tab", dimmed, edge + SP_10, 9.0, TX_ROW_WEIGHT)
     for t in content.today {
       tab(t, SP_0)
     }

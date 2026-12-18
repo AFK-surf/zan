@@ -44,6 +44,8 @@ pub let TX_HEADLINE : Double = 17.0
 pub let TX_TITLE3 : Double = 22.0
 ///| A sidebar row's words (tab titles, the address, folders, New Tab): Zen's 13.75px tab font on macOS.
 pub let TX_ROW : Double = 13.75
+///| Their weight (tab titles, New Tab; a folder's name is heavier).
+pub let TX_ROW_WEIGHT : Int = 500
 
 ///| Icon glyph sizes (pt): micro badges, small indicators, compact controls, standard chrome, empty states, hero marks.
 pub let IC_XS : Double = 10.0

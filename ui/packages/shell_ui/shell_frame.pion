@@ -2224,6 +2224,7 @@ fn build_tab_row_by(
             let words = <ui::Text
               in={fw}
               size={TX_ROW}
+              weight={TX_ROW_WEIGHT}
               color_by=>{if row_unloaded_c.get() || row_discarded_c.get() { sidebar_dimmed_ink(model.dark(), shell_space_uses_sidebar_paper(model)) } else { shell_frame_ink(model.dark()) }}
               text_by=>{tab_title()}
             />
@@ -3402,7 +3403,7 @@ fn build_tab_drag_ghost(sb : view::View, model : ShellModel, dr : TabDrag) -> Un
     shell_tab_tile(g, model, fn() { url }, fn() { false })
     let _ = g.box(fn(tw : view::View) -> Unit {
       let _ = tw.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_width(view::Live::Is(Some(0.0))).cut()
-      let _ = <ui::Text in={tw} size={TX_ROW} color_by=>{shell_frame_ink(model.dark())} text={title} />.allow_ellipsis(view::Live::Is(true))
+      let _ = <ui::Text in={tw} size={TX_ROW} weight={TX_ROW_WEIGHT} color_by=>{shell_frame_ink(model.dark())} text={title} />.allow_ellipsis(view::Live::Is(true))
     })
   })
 }
@@ -3455,7 +3456,7 @@ fn sidebar_plain_row(
   on_press : () -> Unit,
   leading : (view::View) -> Unit,
   on_menu~ : Option[(view::View, view::Menu, Bool) -> Unit] = None,
-  weight~ : Int = 400,
+  weight~ : Int = TX_ROW_WEIGHT,
   secondary_ink~ : Option[() -> Int64] = None,
   card~ : () -> Bool = fn() { false },
   edge~ : Double = SP_0,
