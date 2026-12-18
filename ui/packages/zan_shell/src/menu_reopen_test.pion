@@ -1,0 +1,255 @@
+// Right clicks in a row: a menu (or Site Controls, or a Library column's menu) open over the sidebar never swallows the
+// next secondary press. Its scrim closes it and hands the press to what lies under it (View::menu_behind), so another
+// row's menu opens at once; a right click on the same row opens its menu anew at the new point; the keys asking again
+// for the open menu still close it (zan_menu_toggles).
+
+import "lg"
+import "ui"
+import "view"
+
+fn mr_snapshot(favorites~ : String = "[{\"id\":\"fa\",\"title\":\"Fav Alpha\",\"url\":\"https://fa.test/\"},{\"id\":\"fb\",\"title\":\"Fav Beta\",\"url\":\"https://fb.test/\"}]") -> SidebarSnapshot {
+  parse_snapshot_json(
+    "{\"activeProfileId\":\"Default\",\"activeSpaceId\":\"s0\",\"activeTabId\":1,\"spaces\":[{\"id\":\"s0\",\"name\":\"Work\",\"profileId\":\"Default\"}]," +
+    "\"profiles\":[{\"id\":\"Default\",\"name\":\"Personal\",\"active\":true}]," +
+    "\"favorites\":" + favorites + "," +
+    "\"folders\":[{\"id\":\"f\",\"name\":\"Reading\",\"spaceId\":\"s0\",\"items\":[]}]," +
+    "\"tabs\":[{\"id\":1,\"title\":\"Alpha\",\"url\":\"https://alpha.test/\",\"spaceId\":\"s0\"},{\"id\":2,\"title\":\"Beta\",\"url\":\"https://beta.test/\",\"spaceId\":\"s0\"}]}",
+  )
+}
+
+fn mr_store(id : Int, calls : Array[String]) -> SidebarStore {
+  let store = SidebarStore::new(id, fn(m : String, p : String) { if m != "setFrameColor" && m != "setAddressAnchor" { calls.push(m + ":" + p) } }, fn(_, _, _, _) { () })
+  store.apply_snapshot(mr_snapshot())
+  store
+}
+
+fn mr_tester(store : SidebarStore) -> ui::Tester {
+  let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_sidebar_view(root, store) }, w=240.0, h=720.0, theme=lg::ui_theme, fanout_limit=64)
+  t.run_for(200.0)
+  t
+}
+
+/// Right-clicks `label` `dx` in from its left edge, half way down; the point clicked.
+fn mr_right(t : ui::Tester, label : String, dx~ : Double = 42.0) -> (Double, Double) {
+  let (x, y, _, h) = t.get(view::Role::Button, label=label).rect
+  let at = (x + dx, y + h / 2.0)
+  t.right_click(at.0, at.1)
+  t.run_for(250.0)
+  at
+}
+
+fn mr_menu(store : SidebarStore) -> String {
+  store.context_menu_kind.untracked() + ":" + store.context_menu_target_id.untracked()
+}
+
+///| The menu opened where it was asked (`at`, the point pressed), and one card shown.
+fn mr_menu_at(t : ui::Tester, store : SidebarStore, at : (Double, Double), tag : String) -> Unit {
+  let (ax, ay) = (store.context_menu_anchor_x.untracked(), store.context_menu_anchor_y.untracked())
+  debug_assert(ax == at.0 && ay == at.1, tag + ": the menu at the pointer (\{at.0}, \{at.1}), got (\{ax}, \{ay})")
+  debug_assert(t.all(view::Role::Region, label="Sidebar Context Menu").length() == 1, tag + ": one menu shown")
+}
+
+test "consecutive right clicks: tab to tab, tab to folder, folder to tab, each opening at once where it was pressed" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let store = mr_store(6101, calls)
+    let t = mr_tester(store)
+    // (each card hangs right of and down from its pointer: the next press lands left of it, on the row under the scrim)
+    let a = mr_right(t, "Alpha", dx=40.0)
+    debug_assert(mr_menu(store) == "tab:1", "Alpha's menu: " + mr_menu(store))
+    mr_menu_at(t, store, a, "Alpha")
+    // (the scrim over the sidebar takes the next right click: it hands it to Beta under it)
+    let b = mr_right(t, "Beta", dx=30.0)
+    debug_assert(mr_menu(store) == "tab:2", "Beta's menu at once over Alpha's: " + mr_menu(store))
+    mr_menu_at(t, store, b, "Beta")
+    let _ = mr_right(t, "Reading", dx=20.0)
+    debug_assert(mr_menu(store) == "folder:f", "the folder's menu at once over Beta's: " + mr_menu(store))
+    let a2 = mr_right(t, "Alpha", dx=10.0)
+    debug_assert(mr_menu(store) == "tab:1", "back to Alpha's from the folder's: " + mr_menu(store))
+    mr_menu_at(t, store, a2, "Alpha again")
+    // (a left click on the scrim still only closes it)
+    let (x, y, _, h) = t.get(view::Role::Button, label="Beta").rect
+    t.tap(x + 4.0, y + h / 2.0)
+    t.run_for(250.0)
+    debug_assert(store.context_menu_kind.untracked() == "", "a left click on the scrim closes it: " + mr_menu(store))
+    debug_assert(t.query(view::Role::Region, label="Sidebar Context Menu") is None, "closed")
+    t.dispose()
+  })
+}
+
+test "consecutive right clicks: the same row again opens its menu anew at the new point, never closes it" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let store = mr_store(6102, calls)
+    let t = mr_tester(store)
+    for label in ["Alpha", "Reading"] {
+      // (a card is never further right than the sidebar lets it be, 36pt in a 240pt one: each press left of the one before)
+      let first = mr_right(t, label, dx=30.0)
+      mr_menu_at(t, store, first, label + " first")
+      let again = mr_right(t, label, dx=20.0)
+      debug_assert(store.context_menu_kind.untracked() != "", label + ": the second right click keeps a menu open")
+      mr_menu_at(t, store, again, label + " again")
+      let third = mr_right(t, label, dx=10.0)
+      mr_menu_at(t, store, third, label + " a third time")
+      t.key(ui::key_escape)
+      t.run_for(250.0)
+      debug_assert(store.context_menu_kind.untracked() == "", label + ": Escape closes it")
+    }
+    t.dispose()
+  })
+}
+
+test "consecutive right clicks: the Space's menu on the empty end hands the next right click to a tab, and a tab's to the empty end" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let store = mr_store(6103, calls)
+    let t = mr_tester(store)
+    let (lx, ly, _, lh) = t.get(view::Role::Group, label="Tabs").rect
+    t.right_click(lx + 40.0, ly + lh - 40.0)
+    t.run_for(250.0)
+    debug_assert(mr_menu(store) == "space:s0", "the empty end opens the Space's menu: " + mr_menu(store))
+    // (left of the Space's card, which hangs from the pointer)
+    let _ = mr_right(t, "Alpha", dx=20.0)
+    debug_assert(mr_menu(store) == "tab:1", "Alpha's menu at once over the Space's: " + mr_menu(store))
+    t.right_click(lx + 10.0, ly + lh - 40.0)
+    t.run_for(250.0)
+    debug_assert(mr_menu(store) == "space:s0", "the Space's menu at once over Alpha's: " + mr_menu(store))
+    t.dispose()
+  })
+}
+
+test "consecutive right clicks: Favorite to Favorite, a Favorite to a tab, a tab to a Favorite" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let favs : Array[String] = []
+    for i in 0..<12 { favs.push("{\"id\":\"f\{i}\",\"title\":\"Fav \{i}\",\"url\":\"https://f\{i}.test/\"}") }
+    let store = SidebarStore::new(6104, fn(m : String, p : String) { if m != "setFrameColor" && m != "setAddressAnchor" { calls.push(m + ":" + p) } }, fn(_, _, _, _) { () })
+    store.apply_snapshot(mr_snapshot(favorites="[" + favs.join(",") + "]"))
+    let t = mr_tester(store)
+    let mid = fn(r : (Double, Double, Double, Double)) -> (Double, Double) { (r.0 + r.2 / 2.0, r.1 + r.3 / 2.0) }
+    let first = t.get(view::Role::Button, label="Fav 0").rect
+    let last = t.get(view::Role::Button, label="Fav 11").rect
+    let (alx, aly, _, alh) = t.get(view::Role::Button, label="Alpha").rect
+    // (a Favorite's card spans the sidebar from its tile's top down: the last row's leaves the first row clear)
+    let (lx, ly) = mid(last)
+    t.right_click(lx, ly)
+    t.run_for(250.0)
+    debug_assert(mr_menu(store) == "favorite:f11", "Fav 11's menu: " + mr_menu(store))
+    let (_, cy, _, _) = t.get(view::Role::Region, label="Sidebar Context Menu").rect
+    debug_assert(first.1 + first.3 <= cy, "Fav 0 clear above Fav 11's card (\{first.1 + first.3} vs \{cy})")
+    let (fx, fy) = mid(first)
+    t.right_click(fx, fy)
+    t.run_for(250.0)
+    debug_assert(mr_menu(store) == "favorite:f0", "Fav 0's menu at once over Fav 11's: " + mr_menu(store))
+    // (a tab's row, left of the card's 8pt margin)
+    t.right_click(alx + 4.0, aly + alh / 2.0)
+    t.run_for(250.0)
+    debug_assert(mr_menu(store) == "tab:1", "a tab's menu at once over a Favorite's: " + mr_menu(store))
+    let (_, ty, _, _) = t.get(view::Role::Region, label="Sidebar Context Menu").rect
+    debug_assert(last.1 + last.3 <= ty, "Fav 11 clear above the tab's card (\{last.1 + last.3} vs \{ty})")
+    t.right_click(lx, ly)
+    t.run_for(250.0)
+    debug_assert(mr_menu(store) == "favorite:f11", "a Favorite's menu at once over a tab's: " + mr_menu(store))
+    t.dispose()
+  })
+}
+
+test "consecutive right clicks: the keys asking again for the open menu close it; a right click never does" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let store = mr_store(6105, calls)
+    store.select_context_menu("tab", "1")
+    debug_assert(zan_menu_toggles(store, "tab", "1", true), "the keys again on the open menu's row close it")
+    debug_assert(!zan_menu_toggles(store, "tab", "1", false), "a right click on the open menu's row opens it anew")
+    debug_assert(!zan_menu_toggles(store, "tab", "2", true) && !zan_menu_toggles(store, "folder", "1", true), "another row's menu: never a close")
+    store.select_context_menu("favorite", "fa")
+    debug_assert(zan_menu_toggles(store, "favorite", "fa", true) && !zan_menu_toggles(store, "favorite", "fa", false), "a Favorite's alike")
+  })
+}
+
+test "consecutive right clicks: the host's popup on a tab, right-clicked again on that tab, is closed and opened again at the new point" {
+  let calls : Array[(String, String)] = []
+  let st = SidebarStore::new(6106, fn(m, p) { calls.push((m, p)) }, fn(_, _, _, _) { () })
+  st.apply_snapshot(parse_snapshot_json(review_snapshot(false, "")))
+  let t = ui::Tester::tree(fn(root) { build_sidebar_view(root, st) }, w=180.0, h=600.0, theme=lg::ui_theme)
+  t.run_for(150.0)
+  review_open(st, t, calls)
+  debug_assert(st.popup.presented.untracked() && mr_menu(st) == "tab:1", "the host's popup shows Opener's menu")
+  calls.clear()
+  let (x, y, _, h) = t.get(view::Role::Button, label="Opener").rect
+  t.right_click(x + 20.0, y + h / 2.0 + 3.0)
+  t.run_for(100.0)
+  debug_assert(mr_menu(st) == "tab:1", "Opener's menu kept, not toggled shut: " + mr_menu(st))
+  debug_assert(calls.length() == 1 && calls[0].0 == "popupClose", "the popup before let go first: " + calls.length().to_string())
+  st.track_invoke(3L, "popupClose")
+  st.handle_invoke_reply(3L, true, "true")
+  st.apply_snapshot(parse_snapshot_json(review_snapshot(false, review_receipt("outside"))))
+  t.run_for(100.0)
+  debug_assert(mr_menu(st) == "tab:1", "the old popup's receipt leaves the new opening: " + mr_menu(st))
+  debug_assert(calls.length() == 2 && calls[1].0 == "popupGeometry", "the new one asks for the work area")
+  st.track_invoke(4L, "popupGeometry")
+  st.handle_invoke_reply(4L, true, "{\"x\":0,\"y\":0,\"w\":920,\"h\":720}")
+  t.run_for(100.0)
+  debug_assert(calls.length() == 3 && calls[2].0 == "popupOpen", "and opens")
+  let raw = calls[2].1
+  let packet = raw.slice(0, raw.length() - 1) + ",\"windowId\":\"A\",\"generation\":15,\"workAreaLocalDip\":{\"x\":0,\"y\":0,\"w\":920,\"h\":720}}"
+  guard sj_popup_menu(SnapJson::new(packet)) is Some(menu) else { panic("invalid emitted menu") }
+  debug_assert(menu.anchor.x == (x + 20.0).to_int() && menu.anchor.y == (y + h / 2.0 + 3.0).to_int() && !menu.keyboard,
+    "at the new point: (\{menu.anchor.x}, \{menu.anchor.y})")
+  t.dispose()
+}
+
+test "consecutive right clicks: a Library column's menu hands the next right click to another column" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let store = lib_cols_store(6108, calls)
+    let t = lib_tester(store, 900.0)
+    t.draw()
+    lib_cols_open(t)
+    let col = fn(label : String) -> (Double, Double) {
+      let (x, y, w, h) = t.get(view::Role::Group, label=label).rect
+      (x + w / 2.0, y + h - 80.0)
+    }
+    // (the menu's layer is modal: what lies under it is out of the semantics tree while it is open)
+    let (wx, wy) = col("Space Work Column")
+    let (hx, hy) = col("Space Home Column")
+    t.right_click(wx, wy)
+    t.run_for(300.0)
+    let first = t.get(view::Role::Menu, label="Space").rect
+    t.right_click(hx, hy)
+    t.run_for(300.0)
+    let menus = t.all(view::Role::Menu, label="Space")
+    debug_assert(menus.length() == 1, "one column menu, got \{menus.length()}")
+    let now = menus[0].rect
+    debug_assert(now.0 != first.0, "Home's menu opened where Home was pressed: \{now.0} vs Work's \{first.0}")
+    // (the same column again: anew at the new point)
+    t.right_click(hx, hy - 40.0)
+    t.run_for(300.0)
+    debug_assert(t.all(view::Role::Menu, label="Space").length() == 1, "the same column again keeps one menu open")
+    t.dispose()
+  })
+}
+
+test "consecutive right clicks: Site Controls open, a right click on a tab closes them and opens the tab's menu" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let ids : Array[(String, Int64)] = []
+    let store = si_store(6109, calls, ids)
+    store.apply_snapshot(si_snapshot("https://a.test/"))
+    let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_sidebar_view(root, store) }, w=240.0, h=720.0, theme=lg::ui_theme)
+    t.run_for(200.0)
+    si_open(t)
+    debug_assert(store.extensions_menu_open.untracked(), "Site Controls open")
+    let panel = t.get(.Dialog, label="Site Controls").rect
+    let (x, y, w, h) = t.get(view::Role::Button, label="Mail").rect
+    // (a point on the row the panel does not cover)
+    let py = y + h / 2.0
+    let px = if py > panel.1 && py < panel.1 + panel.3 && x + 20.0 >= panel.0 { panel.0 - 4.0 } else { x + 20.0 }
+    debug_assert(px > x && px < x + w, "a point of the row out of the panel")
+    t.right_click(px, py)
+    t.run_for(300.0)
+    debug_assert(!store.extensions_menu_open.untracked(), "Site Controls closed")
+    debug_assert(mr_menu(store) == "tab:1", "the tab's menu at once: " + mr_menu(store))
+    t.dispose()
+  })
+}

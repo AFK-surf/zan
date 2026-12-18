@@ -2061,8 +2061,9 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
         next_kind = "tabs"
         target = batch_target_of(store.snapshot.untracked(), store.tab_selection.ids.untracked())
       }
-      if store.context_menu_kind.untracked() == next_kind &&
-          store.context_menu_target_id.untracked() == target {
+      // (the keys asking again for the menu that is open close it; a right click opens it anew where it was made,
+      // the host's popup of it closed and opened again there: zan_menu_toggles)
+      if zan_menu_toggles(store, next_kind, target, by_keys) {
         store.close_context_menu()
         return
       }
@@ -2085,12 +2086,11 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
       let kind = store.context_menu_kind.get()
       menu_opener.v is Some((opener, true)) && opener == id && (kind == "tab" || kind == "tabs")
     }),
-    on_favorite_context: Some(fn(fid : String, y : Double) -> Unit {
+    on_favorite_context: Some(fn(fid : String, y : Double, by_keys : Bool) -> Unit {
       if fid == "" {
         return
       }
-      if store.context_menu_kind.untracked() == "favorite" &&
-          store.context_menu_target_id.untracked() == fid {
+      if zan_menu_toggles(store, "favorite", fid, by_keys) {
         store.close_context_menu()
         return
       }
@@ -2102,7 +2102,7 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
       store.select_context_menu("favorite", fid)
     }),
     on_folder_context: Some(fn(fid : String, button : view::View, m : view::Menu, by_keys : Bool) -> Unit {
-      if store.context_menu_kind.untracked() == "folder" && store.context_menu_target_id.untracked() == fid {
+      if zan_menu_toggles(store, "folder", fid, by_keys) {
         store.close_context_menu()
         return
       }

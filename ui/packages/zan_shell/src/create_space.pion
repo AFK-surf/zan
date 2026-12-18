@@ -275,6 +275,8 @@ fn cs_menu_card(layer : view::View, at : signals::Signal[(Double, Double, Bool)]
     let _ = m.box(fn(scrim : view::View) -> Unit {
       let _ = scrim.over(true).on_press(fn() { view::transition(close) }).hides(true)
       .says(Some(view::said(view::Role::Button, label="Dismiss")))
+      // (a secondary press closes it and is asked of what lies under it: another column's or Space's menu opens at once)
+      .on_menu(fn(m : view::Menu) -> Unit { view::transition(close); scrim.menu_behind(m) })
     })
     let _ = m.box(fn(card : view::View) -> Unit {
       // (inside the view, 4pt in from each side: a short view keeps the card whole on it, its top or bottom pulled in)

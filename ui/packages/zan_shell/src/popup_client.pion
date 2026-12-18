@@ -88,6 +88,13 @@ fn SidebarStore::select_context_menu(self : SidebarStore, kind : String, target 
   self.context_menu_kind.set(kind)
 }
 
+///| Whether asking for the `kind` menu of `target` closes it: only as the keys ask again for the one that is open (its
+///| button's Menu key or Shift+F10 toggles it). A right click on the same row opens it anew where it was made, as a
+///| system menu does: the menu before (the host's popup included) is let go and another made at the new point.
+fn zan_menu_toggles(store : SidebarStore, kind : String, target : String, by_keys : Bool) -> Bool {
+  by_keys && store.context_menu_kind.untracked() == kind && store.context_menu_target_id.untracked() == target
+}
+
 fn SidebarStore::begin_popup(self : SidebarStore, kind : String, target : String,
     button : view::View, root : view::View, x : Double, y : Double, keyboard : Bool, refocus_id~ : String = target) -> Unit {
   self.cancel_popup_request()
