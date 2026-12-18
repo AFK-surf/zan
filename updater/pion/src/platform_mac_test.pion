@@ -123,3 +123,58 @@ test "mac relaunch binds a translocated target to its original installation" (w 
   debug_assert(mac_relaunch_install(w, path_join(root, "Zan Other.app"), pending) is None, "shared user data does not bind another install")
   let _ = fs::remove_all(w, root)
 }
+
+fn mac_set_quarantine(w : World, path : String) -> Unit {
+  let _ = must_ok(run_updater_tool(w, ["/usr/bin/xattr", "-w", "com.apple.quarantine", "00c1;00000000;Zan;", path]))
+}
+
+fn mac_has_quarantine(w : World, path : String) -> Bool {
+  match proc::output(w, ["/usr/bin/xattr", "-p", "com.apple.quarantine", path], proc::spawn_options(), proc::output_options()) {
+    Ok(out) => out.status.success()
+    Err(_) => false
+  }
+}
+
+test "mac apply clears com.apple.quarantine after verified swap and recovery" (w : World) {
+  if os::os_name() != "macos" { return }
+  let root = mk_tmp(w, "mac-clear-quarantine")
+  let pending = mac_fixture(w, root)
+  let staged_child = path_join(pending.staged_path, "Contents/Versions/new")
+  let installed_child = path_join(pending.install_path, "Contents/Versions/new")
+  mac_set_quarantine(w, pending.staged_path)
+  mac_set_quarantine(w, staged_child)
+  debug_assert(mac_has_quarantine(w, pending.staged_path), "staged bundle starts quarantined")
+  debug_assert(mac_has_quarantine(w, staged_child), "staged child starts quarantined")
+  mac_fixture_apply(w, root, pending)
+  expect_mac_fixture_installed(w, root, pending)
+  debug_assert(!mac_has_quarantine(w, pending.install_path), "installed bundle quarantine cleared")
+  debug_assert(!mac_has_quarantine(w, installed_child), "installed child quarantine cleared")
+  let _ = fs::remove_all(w, root)
+
+  // Recovery after interrupted exchange also clears quarantine before finishing.
+  let recover_root = mk_tmp(w, "mac-recover-quarantine")
+  let recover = mac_fixture(w, recover_root)
+  let recover_child = path_join(recover.install_path, "Contents/Versions/new")
+  must_ok(io_result(fs::rename_exchange(w, recover.staged_path, recover.install_path)))
+  mac_set_quarantine(w, recover.install_path)
+  mac_set_quarantine(w, recover_child)
+  mac_fixture_apply(w, recover_root, recover)
+  expect_mac_fixture_installed(w, recover_root, recover)
+  debug_assert(!mac_has_quarantine(w, recover.install_path), "recovered bundle quarantine cleared")
+  debug_assert(!mac_has_quarantine(w, recover_child), "recovered child quarantine cleared")
+  let _ = fs::remove_all(w, recover_root)
+}
+
+test "mac apply keeps com.apple.quarantine when verification fails" (w : World) {
+  if os::os_name() != "macos" { return }
+  let root = mk_tmp(w, "mac-keep-quarantine")
+  let pending = mac_fixture(w, root)
+  let staged_child = path_join(pending.staged_path, "Contents/Versions/new")
+  write_fake(w, staged_child, "changed after staging")
+  mac_set_quarantine(w, pending.staged_path)
+  mac_set_quarantine(w, pending.install_path)
+  debug_assert(mac_apply_pending(w, root, pending.install_path, 0, "", false) is Err(_), "tampered staging rejected")
+  debug_assert(mac_has_quarantine(w, pending.staged_path), "rejected staged bundle keeps quarantine")
+  debug_assert(mac_has_quarantine(w, pending.install_path), "untouched install keeps quarantine")
+  let _ = fs::remove_all(w, root)
+}

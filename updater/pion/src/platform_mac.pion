@@ -172,7 +172,19 @@ fn mac_cleanup_check_artifacts(w : World, user_data : String, install : String) 
   }
 }
 
+fn mac_clear_quarantine(w : World, path : String) -> Unit {
+  if os::os_name() != "macos" || path == "" { return }
+  if fs::stat(w, path) is Err(_) { return }
+  let _ = proc::output(
+    w,
+    ["/usr/bin/xattr", "-dr", "com.apple.quarantine", path],
+    proc::spawn_options(),
+    proc::output_options(),
+  )
+}
+
 fn mac_finish_swap(w : World, user_data : String, pending : PendingAppUpdate) -> Result[Unit, String] {
+  mac_clear_quarantine(w, pending.install_path)
   let checked_at = match time::Timestamp::from_second(clock_now_ms(w) / 1000L) {
     Ok(t) => t.to_rfc3339()
     Err(_) => return Err("invalid update status time")
