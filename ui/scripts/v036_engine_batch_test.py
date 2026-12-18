@@ -1,22 +1,12 @@
 #!/usr/bin/env python3
-"""Production C++20 regression tests for v0.3.6 core engine/ C++ batch.
+"""Production C++20 regression test for `ZanInvarSidebar` pin and audio notifications.
 
-Extracts and runs REAL production code from:
-  1. `zan_invar_sidebar.h` & `zan_invar_sidebar.cc`:
-     - `OnTabPinnedStateChanged` compiled under BOTH `CHROME_VERSION_MAJOR=159`
-       (`TabInterface*, int`) and `CHROME_VERSION_MAJOR=160` (`tabs::TabHandle`)
-       verifying exact `override` signature + snapshot push.
-     - M160 audio-only notifications publish the current mute and audible bits
-       for a changed background tab, without a selection or command event.
-  2. `zan_shell_view.cc`:
-     - `ZanShellView::CopyCurrentUrl` + `OnCopyCurrentUrlVerified` compiled under
-       BOTH desktop (`IS_CHROMEOS=0`) and ChromeOS (`IS_CHROMEOS=1`), verifying:
-         a) sharing disabled by policy -> `false`, 0 writes, 0 toasts;
-         b) `about:blank` / `chrome://newtab/` -> `false`, 0 writes, 0 toasts;
-         c) valid URL -> `true`, clipboard written, toast shown;
-         d) Windows clipboard acquire failure (`seq_delta=0`) -> `false`, 0 writes, 0 toasts;
-         e) Windows `EmptyClipboard()` succeeds (`seq_delta=1`) + `SetClipboardData()`
-            fails (empty read-back) -> `false`, 0 writes, 0 toasts!
+Extracts the M160 `OnTabPinnedStateChanged(tabs::TabHandle)` / `OnTabAudioChanged`
+overrides from `zan_invar_sidebar.{h,cc}` (the pinned engine is M160, so only that
+branch is compiled) and verifies the snapshot push, coalescing, and that audio-only
+notifications publish the current mute and audible bits for a background tab without
+a selection or command event. (`ZanShellView::CopyCurrentUrl` is covered by
+multiprofile_ux_test.py's copy-URL probe.)
 """
 
 from pathlib import Path
@@ -25,11 +15,10 @@ import re
 import sys
 
 import chromium_test_stubs as stubs
-from cpp_host_harness import ZAN_DIR, compile_and_run, extract_slice as take, with_probes
+from cpp_host_harness import ZAN_DIR, compile_and_run, extract_slice as take
 
 SIDEBAR_H = (ZAN_DIR / "zan_invar_sidebar.h").read_text(encoding="utf-8")
 SIDEBAR_CC = (ZAN_DIR / "zan_invar_sidebar.cc").read_text(encoding="utf-8")
-SHELL_VIEW_CC = (ZAN_DIR / "zan_shell_view.cc").read_text(encoding="utf-8")
 
 
 PIN_HDR_BLOCK = re.search(
@@ -40,14 +29,7 @@ PIN_CC_BLOCK = re.search(
     SIDEBAR_CC,
     re.S,
 )
-assert PIN_HDR_BLOCK and PIN_CC_BLOCK, "Missing CHROME_VERSION_MAJOR >= 160 dual-compat OnTabPinnedStateChanged"
-
-COPY_CURRENT_URL_FN = take(
-    SHELL_VIEW_CC,
-    "void ZanShellView::CopyCurrentUrl(",
-    "bool ZanShellView::ShowCommandOverlay(",
-)
-
+assert PIN_HDR_BLOCK and PIN_CC_BLOCK, "Missing CHROME_VERSION_MAJOR >= 160 OnTabPinnedStateChanged"
 
 def make_m160_pin_harness() -> str:
     general = take(SIDEBAR_CC, "void ZanInvarSidebar::OnTabChangedAt(", "#if CHROME_VERSION_MAJOR")
@@ -113,12 +95,8 @@ class TabHandle {
 class TabStripModelObserver {
  public:
   virtual ~TabStripModelObserver() = default;
-#if CHROME_VERSION_MAJOR >= 160
   virtual void OnTabPinnedStateChanged(tabs::TabHandle) {}
   virtual void OnTabAudioChanged(tabs::TabInterface*) {}
-#else
-  virtual void OnTabPinnedStateChanged(tabs::TabInterface*, int) {}
-#endif
 };
 
 enum class TabChangeType { kAll };
@@ -170,17 +148,11 @@ int main() {
   auto& tabs = sidebar.tabs;
   auto& snapshots = ZanInvarLoader::Get()->snapshots;
   TabStripModelObserver* obs = &sidebar;
-#if CHROME_VERSION_MAJOR >= 160
   obs->OnTabPinnedStateChanged(tabs::TabHandle(&tabs[0]));
   obs->OnTabPinnedStateChanged(tabs::TabHandle(nullptr));
-#else
-  obs->OnTabPinnedStateChanged(&tabs[0], 0);
-  obs->OnTabPinnedStateChanged(nullptr, 0);
-#endif
   assert(sidebar.builds == 2);
   assert(snapshots == std::vector<std::string>{"000000"});
 
-#if CHROME_VERSION_MAJOR >= 160
   sidebar.builds = 0;
   snapshots.clear();
   auto& timer = sidebar.snapshot_coalesce_timer_;
@@ -227,199 +199,15 @@ int main() {
   assert(sidebar.builds == 8);
   timer.Fire();
   assert(sidebar.builds == 9 && timer.starts == 9 && snapshots == expected);
-#endif
   std::cout << "ON_TAB_PINNED_M" << CHROME_VERSION_MAJOR << "_PASS\n";
 }
 """
 
 
-def make_copy_url_harness() -> str:
-    return f"""
-{stubs.STD_INCLUDES}
-#include "chrome/browser/ui/zan/zan_toast_policy.h"
-
-#define BUILDFLAG(X) BUILDFLAG_##X
-#define BUILDFLAG_IS_ANDROID 0
-
-namespace copy_url {{
-namespace prefs {{
-inline constexpr const char* kDesktopSharingHubEnabled = "desktop_sharing_hub_enabled";
-}}
-inline constexpr int IDC_COPY_URL = 35001;
-
-struct GURL {{
-  std::string s;
-  bool valid = true;
-  bool is_valid() const {{ return valid && !s.empty(); }}
-  bool IsAboutBlank() const {{ return s == "about:blank"; }}
-  const std::string& spec() const {{ return s; }}
-}};
-
-{stubs.COPY_URL_CALLBACKS}
-
-enum class ClipboardMode {{ kOk, kAcquireFail, kEmptyOnlyFail }};
-static std::u16string g_clipboard_text;
-static ClipboardMode g_clipboard_mode = ClipboardMode::kOk;
-static const std::u16string& ReadClipboardText() {{ return g_clipboard_text; }}
-{stubs.CLIPBOARD}
-namespace ui {{
-struct ScopedClipboardWriter {{
-  explicit ScopedClipboardWriter(ClipboardBuffer) {{}}
-  void WriteText(const std::u16string& text) {{
-    if (g_clipboard_mode == ClipboardMode::kAcquireFail) {{
-      return;
-    }}
-    if (g_clipboard_mode == ClipboardMode::kEmptyOnlyFail) {{
-      g_clipboard_text.clear();
-      ++g_clipboard_seq;
-      return;
-    }}
-    g_clipboard_text = text;
-    ++g_clipboard_writes;
-    ++g_clipboard_seq;
-  }}
-}};
-}}  // namespace ui
-
-struct PrefService {{
-  bool sharing_enabled = true;
-  bool GetBoolean(const char*) const {{ return sharing_enabled; }}
-}};
-struct Profile {{
-  PrefService prefs;
-  const PrefService* GetPrefs() const {{ return &prefs; }}
-}};
-{stubs.COPY_URL_CONTENTS}
-struct TabStripModel {{
-  content::WebContents* active = nullptr;
-  content::WebContents* GetActiveWebContents() {{ return active; }}
-}};
-struct BrowserWindowInterface {{
-  Profile profile;
-  TabStripModel model;
-  bool copy_cmd_enabled = true;
-  Profile* GetProfile() {{ return &profile; }}
-  TabStripModel* GetTabStripModel() {{ return &model; }}
-}};
-namespace chrome {{
-bool IsCommandEnabled(BrowserWindowInterface* b, int) {{
-  return b && b->copy_cmd_enabled;
-}}
-}}  // namespace chrome
-struct ZanWindowGroup {{
-  BrowserWindowInterface* member = nullptr;
-  BrowserWindowInterface* active_member() {{ return member; }}
-}};
-struct ZanWindowGroupManager {{
-  static inline ZanWindowGroupManager* inst = nullptr;
-  ZanWindowGroup* group = nullptr;
-  static ZanWindowGroupManager* GetInstance() {{ return inst; }}
-  ZanWindowGroup* GetGroupForHost(BrowserWindowInterface*) {{ return group; }}
-}};
-
-using zan::ShouldCopyTabUrl;
-inline bool IsEmptyPlaceholderTab(const content::WebContents*) {{ return false; }}
-
-class ZanShellView {{
- public:
-  BrowserWindowInterface* browser_ = nullptr;
-  int toast_count_ = 0;
-  std::string last_toast_;
-  void ShowToast(const std::string& msg) {{
-    ++toast_count_;
-    last_toast_ = msg;
-  }}
-  void CopyCurrentUrl(base::OnceCallback<void(bool)> done);
-  void OnCopyCurrentUrlVerified(std::u16string expected,
-                                base::OnceCallback<void(bool)> done,
-                                std::u16string actual);
-  base::WeakPtrFactory<ZanShellView> weak_factory_{{this}};
-}};
-
-{COPY_CURRENT_URL_FN}
-
-static bool RunCopySync(ZanShellView& view) {{
-  bool called = false;
-  bool result = false;
-  view.CopyCurrentUrl(base::OnceCallback<void(bool)>(
-      [&called, &result](bool ok) {{
-        called = true;
-        result = ok;
-      }}));
-  assert(called);
-  return result;
-}}
-
-int Run() {{
-  BrowserWindowInterface host;
-  BrowserWindowInterface member;
-  ZanWindowGroup group{{&member}};
-  ZanWindowGroupManager mgr{{&group}};
-  ZanWindowGroupManager::inst = &mgr;
-
-  content::WebContents wc;
-  member.model.active = &wc;
-
-  ZanShellView view;
-  view.browser_ = &host;
-
-  // 1. Member sharing disabled -> returns false, 0 clipboard writes, 0 toasts.
-  wc.visible = GURL{{"https://example.org/docs", true}};
-  member.profile.prefs.sharing_enabled = false;
-  member.copy_cmd_enabled = false;
-  assert(!RunCopySync(view));
-  assert(g_clipboard_writes == 0 && view.toast_count_ == 0);
-
-  // 2. Member sharing enabled, but about:blank / chrome://newtab -> returns false.
-  member.profile.prefs.sharing_enabled = true;
-  member.copy_cmd_enabled = true;
-  wc.visible = GURL{{"about:blank", true}};
-  assert(!RunCopySync(view));
-  wc.visible = GURL{{"chrome://newtab/", true}};
-  assert(!RunCopySync(view));
-  assert(g_clipboard_writes == 0 && view.toast_count_ == 0);
-
-  // 3. Valid web URL -> returns true, writes clipboard, shows toast.
-  g_clipboard_mode = ClipboardMode::kOk;
-  wc.visible = GURL{{"https://example.org/docs", true}};
-  assert(RunCopySync(view));
-  assert(g_clipboard_writes == 1 && view.toast_count_ == 1);
-  assert(g_clipboard_text == u"https://example.org/docs");
-  assert(view.last_toast_ == "Copied current URL!");
-
-  // 4. Windows clipboard acquisition failure (seq_delta == 0) -> returns false, 0 writes, 0 toasts, preserves prior text.
-  g_clipboard_mode = ClipboardMode::kAcquireFail;
-  wc.visible = GURL{{"https://example.org/next", true}};
-  assert(!RunCopySync(view));
-  assert(g_clipboard_writes == 1 && view.toast_count_ == 1);
-  assert(g_clipboard_text == u"https://example.org/docs");
-
-  // 5. Windows EmptyClipboard succeeded (seq_delta == 1) + SetClipboardData failed (clipboard empty) -> returns false, 0 writes, 0 toasts!
-  g_clipboard_mode = ClipboardMode::kEmptyOnlyFail;
-  const int seq_before = g_clipboard_seq;
-  wc.visible = GURL{{"https://example.org/empty-fail", true}};
-  assert(!RunCopySync(view));
-  assert(g_clipboard_seq - seq_before == 1);
-  assert(g_clipboard_writes == 1 && view.toast_count_ == 1);
-  assert(g_clipboard_text.empty());
-
-  std::cout << "COPY_CURRENT_URL_RPC_PASS (IS_CHROMEOS=" << BUILDFLAG_IS_CHROMEOS << ")\\n";
-  return 0;
-}}
-}}  // namespace copy_url
-#undef BUILDFLAG
-#undef BUILDFLAG_IS_ANDROID
-"""
-
-
 def main() -> int:
     with TemporaryDirectory() as td:
-        tmp = Path(td)
-        code = with_probes(make_m160_pin_harness(), copy_url=make_copy_url_harness())
-        # The pin probe only branches on Chrome version, the copy probe only on ChromeOS.
-        for major, chromeos in ((159, 0), (160, 1)):
-            compile_and_run(code, f"pin_copy_m{major}", tmp_dir=tmp,
-                            defines=[f"CHROME_VERSION_MAJOR={major}", f"BUILDFLAG_IS_CHROMEOS={chromeos}"])
+        compile_and_run(make_m160_pin_harness(), "pin_m160", tmp_dir=Path(td),
+                        defines=["CHROME_VERSION_MAJOR=160"])
     return 0
 
 

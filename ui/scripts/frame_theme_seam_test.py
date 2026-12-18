@@ -7,17 +7,12 @@ left/right sidebar layouts:
      math to <= 1 RGB unit per channel.
   2. Across the sidebar/frame seam (x = sidebar_w - 1 vs x = sidebar_w), gradient RGB delta
      is <= 1 and grain phase is continuous.
-  3. Optionally renders 4x-magnified before/after seam comparison PNGs when `--out-dir` is given.
 """
 
-import argparse
 import math
 import os
-import struct
 import subprocess
-import sys
 import tempfile
-import zlib
 from pathlib import Path
 
 from cpp_host_harness import cxx_command
@@ -129,114 +124,6 @@ def pion_paper_grain_tile() -> list[int]:
         if (state & 0xFF) < 48:
             alphas[i] = 13 - ((state >> 8) & 0x3)
     return alphas
-
-
-def pion_paper_grain_tile_legacy() -> list[int]:
-    """Previous 0.5.1 / R1 paper grain (232px / 155pt / 31.25% / alpha 18..21) for Before vs After render."""
-    n = 232
-    alphas = [0] * (n * n)
-    state = 0x396F7A19
-    for i in range(n * n):
-        state ^= (state << 13) & 0xFFFFFFFF
-        state ^= (state >> 17) & 0xFFFFFFFF
-        state ^= (state << 5) & 0xFFFFFFFF
-        if (state & 0xFF) < 80:
-            alphas[i] = 21 - ((state >> 8) & 0x3)
-    return alphas
-
-
-def write_png(path: Path, width: int, height: int, rgb_bytes: bytes) -> None:
-    def chunk(tag: bytes, data: bytes) -> bytes:
-        crc = zlib.crc32(tag + data) & 0xFFFFFFFF
-        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", crc)
-
-    raw = bytearray()
-    stride = width * 3
-    for y in range(height):
-        raw.append(0)
-        raw.extend(rgb_bytes[y * stride : (y + 1) * stride])
-    ihdr = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
-    png = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", zlib.compress(bytes(raw), 6)) + chunk(b"IEND", b"")
-    path.write_bytes(png)
-
-
-def render_seam_comparison(out_path: Path, dark: bool, mode: str) -> None:
-    """Renders a 4x magnified Before (top) vs After (bottom) seam comparison PNG."""
-    win_w, win_h = 1280, 720
-    seam_x = 240
-    # Crop [seam_x - 70 .. seam_x + 70) x [120 .. 220) => 140 x 100 logical DIP, scaled 4x -> 560 x 400 each half.
-    crop_x0, crop_w = seam_x - 70, 140
-    crop_y0, crop_h = 120, 100
-    scale = 4
-    divider = 8
-    out_w = crop_w * scale
-    out_h = crop_h * scale * 2 + divider
-    buf = bytearray(out_w * out_h * 3)
-
-    paper_stops = pion_paper_stops(dark)
-    paper_grain = pion_paper_grain_tile()
-    solid_border = (0x1B, 0x1B, 0x1B) if dark else (0xEC, 0xEA, 0xE4)
-    card_bg = (0x20, 0x20, 0x22) if dark else (0xFA, 0xFA, 0xF7)
-    stops3 = [(0xF6, 0xD9, 0xC6), (0xD0, 0xF0, 0xDC), (0xC8, 0xDC, 0xF8)]
-
-    def sample_paper_grain(wx: int, wy: int) -> int:
-        mx = (wx % 128.0) / 128.0
-        my = (wy % 128.0) / 128.0
-        tx = min(255, int(math.floor(mx * 256.0)))
-        ty = min(255, int(math.floor(my * 256.0)))
-        return paper_grain[ty * 256 + tx]
-
-    def sample_pixel(wx: int, wy: int, is_after: bool) -> tuple[int, int, int]:
-        # Webview card starts 8 DIP right of seam_x with 10 DIP rounded top-left corner at y = 140.
-        card_x0 = seam_x + 8
-        card_y0 = 140
-        if wx >= card_x0 and wy >= card_y0:
-            dx = max(0, (card_x0 + 10) - wx)
-            dy = max(0, (card_y0 + 10) - wy)
-            if dx * dx + dy * dy <= 10 * 10:
-                return card_bg
-        if not is_after and wx >= seam_x:
-            return solid_border
-        if mode == "paper":
-            if not is_after:
-                # Old behavior: sidebar squashed 465/1630 crop into [0..seam_x).
-                nx = min(1.0, wx / max(1.0, seam_x - 1.0)) * (465.0 / 1630.0)
-            else:
-                nx = wx / (win_w - 1.0)
-            ny = wy / (win_h - 1.0)
-            base = pion_eval_paper(paper_stops, nx, ny)
-            ga = sample_paper_grain(wx, wy) / 255.0
-            return tuple(max(0, min(255, int(round(c * (1.0 - ga))))) for c in base)
-        else:
-            if not is_after:
-                nx = min(1.0, wx / max(1.0, seam_x - 1.0))
-            else:
-                nx = wx / (win_w - 1.0)
-            ny = wy / (win_h - 1.0)
-            return pion_eval_custom(stops3, nx, ny)
-
-    for half, is_after in enumerate((False, True)):
-        y_off = half * (crop_h * scale + divider)
-        for cy in range(crop_h):
-            for cx in range(crop_w):
-                r, g, b = sample_pixel(crop_x0 + cx, crop_y0 + cy, is_after)
-                for sy in range(scale):
-                    py = y_off + cy * scale + sy
-                    row_start = (py * out_w + cx * scale) * 3
-                    for sx in range(scale):
-                        idx = row_start + sx * 3
-                        buf[idx] = r
-                        buf[idx + 1] = g
-                        buf[idx + 2] = b
-    # Neutral divider line between Before (top) and After (bottom).
-    div_y0 = crop_h * scale
-    for py in range(div_y0, div_y0 + divider):
-        for px in range(out_w):
-            idx = (py * out_w + px) * 3
-            buf[idx] = 0xD0
-            buf[idx + 1] = 0x38
-            buf[idx + 2] = 0x38
-    write_png(out_path, out_w, out_h, bytes(buf))
 
 
 def verify_cpp_pion_parity() -> int:
@@ -353,83 +240,8 @@ int main() {
     return checked
 
 
-def render_grain_before_after_2x(out_path: Path) -> None:
-    """Renders 2x Retina Before (old 232px/155pt/31%/21 + hard seam) vs After (256px/128pt/18.8%/13 + seamless)."""
-    win_w, win_h = 1280, 720
-    seam_x = 240
-    # 360 x 180 logical DIP at 2x => 720 x 360 physical pixels per half (exact 1:1 Retina pixel density).
-    crop_x0, crop_w = 100, 360
-    crop_y0, crop_h = 40, 180
-    scale = 2
-    divider = 6
-    out_w = crop_w * scale
-    out_h = crop_h * scale * 2 + divider
-    buf = bytearray(out_w * out_h * 3)
-
-    paper_stops = pion_paper_stops(False)
-    grain_old = pion_paper_grain_tile_legacy()
-    grain_new = pion_paper_grain_tile()
-    solid_border = (0xEC, 0xEA, 0xE4)
-    card_bg = (0xFA, 0xFA, 0xF7)
-
-    for half, is_after in enumerate((False, True)):
-        y_off = half * (crop_h * scale + divider)
-        for py in range(crop_h * scale):
-            wy = crop_y0 + py / scale
-            for px in range(crop_w * scale):
-                wx = crop_x0 + px / scale
-                card_x0 = seam_x + 8
-                card_y0 = 56
-                in_card = False
-                if wx >= card_x0 and wy >= card_y0:
-                    dx = max(0.0, (card_x0 + 10.0) - wx)
-                    dy = max(0.0, (card_y0 + 10.0) - wy)
-                    if dx * dx + dy * dy <= 100.0:
-                        in_card = True
-                if in_card:
-                    r, g, b = card_bg
-                elif not is_after and wx >= seam_x:
-                    r, g, b = solid_border
-                else:
-                    if not is_after:
-                        nx = min(1.0, wx / max(1.0, seam_x - 1.0)) * (465.0 / 1630.0)
-                        tx = min(231, int(math.floor(((wx % 155.0) / 155.0) * 232.0)))
-                        ty = min(231, int(math.floor(((wy % 155.0) / 155.0) * 232.0)))
-                        ga = grain_old[ty * 232 + tx] / 255.0
-                    else:
-                        nx = wx / (win_w - 1.0)
-                        tx = min(255, int(math.floor(((wx % 128.0) / 128.0) * 256.0)))
-                        ty = min(255, int(math.floor(((wy % 128.0) / 128.0) * 256.0)))
-                        ga = grain_new[ty * 256 + tx] / 255.0
-                    ny = wy / (win_h - 1.0)
-                    base = pion_eval_paper(paper_stops, nx, ny)
-                    r, g, b = (max(0, min(255, int(round(c * (1.0 - ga))))) for c in base)
-                idx = ((y_off + py) * out_w + px) * 3
-                buf[idx] = r
-                buf[idx + 1] = g
-                buf[idx + 2] = b
-    div_y0 = crop_h * scale
-    for py in range(div_y0, div_y0 + divider):
-        for px in range(out_w):
-            idx = (py * out_w + px) * 3
-            buf[idx] = 0xD0
-            buf[idx + 1] = 0x38
-            buf[idx + 2] = 0x38
-    write_png(out_path, out_w, out_h, bytes(buf))
-
-
 def main() -> None:
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--out-dir", type=Path, default=None)
-    args = parser.parse_args()
-
     checked = verify_cpp_pion_parity()
-    if args.out_dir is not None:
-        args.out_dir.mkdir(parents=True, exist_ok=True)
-        render_grain_before_after_2x(args.out_dir / "paper-grain-before-after-2x.png")
-        render_seam_comparison(args.out_dir / "seam-4x-paper-light.png", dark=False, mode="paper")
-        render_seam_comparison(args.out_dir / "seam-4x-paper-dark.png", dark=True, mode="paper")
-        render_seam_comparison(args.out_dir / "seam-4x-3stop-light.png", dark=False, mode="3stop")
     print(f"FRAME_THEME_SEAM_PARITY_PASS checks={checked}")
 
 

@@ -552,6 +552,67 @@ int main() {
     Check(!w.sidebar, "re-entrant destroy inside RemoveSplit exited cleanly");
   }
 
+  // 8. A drag sequence end to end over the real handlers (one push each):
+  //    pair, swap within the split, a third tab refused with the limit toast,
+  //    unsplit before the former partner, a pair across the pinned boundary
+  //    (placement aligned to the target), and unsplit + unpin + folder + move.
+  {
+    World w;
+    w.AddTab(1, "https://a.test", true, "s1", "");
+    w.AddTab(2, "https://b.test", false, "s1", "");
+    w.AddTab(3, "https://c.test", false, "s1", "f1");
+    w.AddTab(4, "https://d.test", false, "s1", "");
+    w.model->active = 0;
+    auto& sb = *w.sidebar;
+    auto& tabs = w.model->tabs;
+    auto at = [&](int id) { return *sb.FindTabIndexById(w.model.get(), id); };
+    auto tab = [&](int id) -> TabStripModel::Entry& { return tabs[static_cast<size_t>(at(id))]; };
+    auto folder = [&](int id) { return sb.tab_placements_by_profile_["Default"][id].folder_id; };
+    auto run = [&](const char* method, base::DictValue p) {
+      sb.pushes = 0;
+      sb.Dispatch(w.model.get(), method, p);
+      return sb.last_ok;
+    };
+    auto pair = [&](int source, int target, const char* side) {
+      base::DictValue p;
+      p.Set("sourceId", source);
+      p.Set("targetId", target);
+      p.Set("side", side);
+      return run("pairSplitTabs", std::move(p));
+    };
+
+    Check(pair(4, 2, "left") && sb.pushes == 1 && at(4) + 1 == at(2), "pair 4 left of 2");
+    Check(!tab(4).split.empty() && tab(4).split == tab(2).split, "4 and 2 share a split");
+    Check(w.model->GetActiveWebContents()->id == 4, "activates the source when neither was shown");
+
+    Check(pair(4, 2, "right") && sb.pushes == 1 && at(2) + 1 == at(4), "same split: swapped in one push");
+
+    Check(!pair(3, 4, "right") && sb.toasts == 1 && sb.pushes == 0 && tab(3).split.empty(),
+          "a third tab onto a split is refused with the limit toast, no push");
+
+    base::DictValue out;
+    out.Set("id", 4);
+    out.Set("unsplit", true);
+    out.Set("beforeId", 2);
+    Check(run("moveTab", std::move(out)) && sb.pushes == 1, "unsplit 4 before its former partner");
+    Check(tab(4).split.empty() && tab(2).split.empty() && at(4) + 1 == at(2), "both unsplit, 4 before 2");
+
+    Check(pair(3, 1, "left") && sb.pushes == 1 && at(3) == 0 && at(1) == 1, "unpinned 3 left of pinned 1");
+    Check(tab(3).pinned && tab(1).pinned && folder(3).empty(), "3 aligned to 1: pinned, out of f1");
+
+    base::DictValue back;
+    back.Set("id", 3);
+    back.Set("unsplit", true);
+    back.Set("pinned", false);
+    back.Set("folderId", "f1");
+    back.Set("spaceId", "s1");
+    back.Set("beforeId", 2);
+    Check(run("moveTab", std::move(back)) && sb.pushes == 1, "unsplit + unpin + folder + move in one push");
+    Check(!tab(3).pinned && tab(3).split.empty() && tab(1).split.empty() && folder(3) == "f1" &&
+              at(3) + 1 == at(2),
+          "3 unpinned, unsplit, in f1, right before 2");
+  }
+
   std::cout << "SPLIT_DRAG_HOST_TEST_OK: " << g_checks << " checks passed\n";
   return 0;
 }

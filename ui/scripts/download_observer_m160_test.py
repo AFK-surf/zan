@@ -82,23 +82,7 @@ OnceClosure BindOnce(void (C::*m)(), C* obj) {
 template <typename T>
 using raw_ptr = T*;
 """,
-    "base/scoped_observation.h": r"""
-#pragma once
-namespace base {
-template <typename Source, typename Observer>
-class ScopedObservation {
- public:
-  explicit ScopedObservation(Observer* obs) : obs_(obs) {}
-  ~ScopedObservation() { Reset(); }
-  void Observe(Source* src) { Reset(); src_ = src; if (src_) src_->AddObserver(obs_); }
-  void Reset() { if (src_) { src_->RemoveObserver(obs_); src_ = nullptr; } }
-  bool IsObserving() const { return src_ != nullptr; }
- private:
-  Observer* obs_;
-  Source* src_ = nullptr;
-};
-}  // namespace base
-""",
+    "base/scoped_observation.h": "#pragma once\nnamespace base {\n" + stubs.BASE_SCOPED_OBSERVATION + "}  // namespace base\n",
     "base/scoped_multi_source_observation.h": r"""
 #pragma once
 #include <set>

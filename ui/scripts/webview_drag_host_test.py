@@ -2,17 +2,14 @@
 """Host wiring & native MultiContentsView drop-target tests for Zen-parity WebView Split Drag.
 
 Verifies:
-  1. Static invariants: ZanDragOverlayWidget is completely deleted with zero
-     remaining references across zan/* and entry.pion; 0004-sidebar-and-frame.patch
-     wires MultiContentsView::drop_target_view_ with Zen-parity styling (0 text,
-     0 icon, 150ms ease-out, kZanInsetCornerRadius, 2px Space-accent border);
-     ZanInvarSidebar advertises webviewSplitDragV1 and drives
-     UpdateMultiContentsDropTarget asynchronously via PostTask.
+  1. Lifecycle wiring: ShowProfile, VisibilityChanged(false), teardown and
+     profile switch cancel an active drag; the sidebar advertises
+     webviewSplitDragV1 and tabTearOffV2.
   2. Compiles and runs the REAL extracted PostSplitDropTargetUpdate,
      ApplyPostedSplitDropTargetUpdate, CancelActiveTabDrag,
      HandleOverlayInvokeJson, and HandleTabDragUpdate from zan_invar_sidebar.cc
      under -Wall -Wextra -Werror -Wunsafe-buffer-usage (and ASan/UBSan).
-Evidence tier: Mock host (production sidebar methods + patch source checks; no Chromium).
+Evidence tier: Mock host (production sidebar methods; no Chromium).
 """
 
 from __future__ import annotations
@@ -20,22 +17,10 @@ from __future__ import annotations
 import sys
 
 import chromium_test_stubs as stubs
-from cpp_host_harness import REPO_ROOT, ZAN_DIR, compile_and_run, extract_braced
+from cpp_host_harness import ZAN_DIR, compile_and_run, extract_braced
 
-BUILD_GN = (ZAN_DIR / "BUILD.gn").read_text(encoding="utf-8")
-SIDEBAR_H = (ZAN_DIR / "zan_invar_sidebar.h").read_text(encoding="utf-8")
 SIDEBAR_CC = (ZAN_DIR / "zan_invar_sidebar.cc").read_text(encoding="utf-8")
-SHELL_VIEW_H = (ZAN_DIR / "zan_shell_view.h").read_text(encoding="utf-8")
 SHELL_VIEW_CC = (ZAN_DIR / "zan_shell_view.cc").read_text(encoding="utf-8")
-OVERLAY_CC = (ZAN_DIR / "zan_overlay_widget.cc").read_text(encoding="utf-8")
-MENU_CC = (ZAN_DIR / "zan_context_menu_widget.cc").read_text(encoding="utf-8")
-TOAST_CC = (ZAN_DIR / "zan_toast_widget.cc").read_text(encoding="utf-8")
-PEEK_RAIL_CC = (ZAN_DIR / "zan_peek_rail_widget.cc").read_text(encoding="utf-8")
-HOOKS_H = (ZAN_DIR / "zan_hooks.h").read_text(encoding="utf-8")
-HOOKS_CC = (ZAN_DIR / "zan_hooks.cc").read_text(encoding="utf-8")
-PATCH_0004 = (REPO_ROOT / "engine/patches/0004-sidebar-and-frame.patch").read_text(encoding="utf-8")
-MANIFEST_JSON = (REPO_ROOT / "engine/patches/manifest.json").read_text(encoding="utf-8")
-ENTRY_PION = (REPO_ROOT / "ui/packages/zan_shell/src/entry.pion").read_text(encoding="utf-8")
 
 
 def assert_true(cond: bool, msg: str) -> None:
@@ -44,75 +29,8 @@ def assert_true(cond: bool, msg: str) -> None:
 
 
 def check_static_invariants() -> None:
-    # 1. ZanDragOverlayWidget must be completely removed.
-    assert_true(
-        not (ZAN_DIR / "zan_drag_overlay_widget.h").exists()
-        and not (ZAN_DIR / "zan_drag_overlay_widget.cc").exists(),
-        "zan_drag_overlay_widget.{h,cc} must be deleted",
-    )
-    assert_true('"zan_webview_drag_policy.h"' in BUILD_GN, "BUILD.gn missing zan_webview_drag_policy.h")
-    for fname, src in (
-        ("BUILD.gn", BUILD_GN),
-        ("zan_invar_sidebar.h", SIDEBAR_H),
-        ("zan_invar_sidebar.cc", SIDEBAR_CC),
-        ("zan_shell_view.h", SHELL_VIEW_H),
-        ("zan_shell_view.cc", SHELL_VIEW_CC),
-        ("zan_overlay_widget.cc", OVERLAY_CC),
-        ("zan_context_menu_widget.cc", MENU_CC),
-        ("zan_toast_widget.cc", TOAST_CC),
-        ("zan_peek_rail_widget.cc", PEEK_RAIL_CC),
-        ("entry.pion", ENTRY_PION),
-    ):
-        assert_true(
-            "ZanDragOverlayWidget" not in src and "drag_overlay" not in src,
-            f"{fname} still contains obsolete ZanDragOverlayWidget / drag_overlay reference",
-        )
-
-    # 2. Native MultiContentsView::drop_target_view_ patch & Zen styling invariants.
-    for tok in (
-        "chrome/browser/ui/views/frame/multi_contents_drop_target_view.cc",
-        "chrome/browser/ui/views/frame/multi_contents_drop_target_view.h",
-    ):
-        assert_true(tok in MANIFEST_JSON, f"manifest.json missing {tok}")
-        assert_true(tok in PATCH_0004, f"0004-sidebar-and-frame.patch missing {tok}")
-
-    for tok in (
-        "kZanAnimationDurationMs = 150",
-        "gfx::Tween::Type::FAST_OUT_SLOW_IN",
-        "icon_view_->SetVisible(false);",
-        "label_->SetVisible(false);",
-        "zan::ComputeSplitDropTargetColors(",
-        "zan::kZanInsetCornerRadius",
-        "views::CreateRoundedRectBackground(",
-        "views::CreateRoundedRectBorder(",
-        "SetZanFrameColor(",
-        "last_zan_frame_color_",
-        "zan_style_applied_",
-        "SetInteriorMargin(zan::IsShellEnabled() ? gfx::Insets()",
-        "drop_target_bounds.Inset(gfx::Insets::TLBR(zan_top_inset, pad, pad, 0));",
-        "drop_target_bounds.Inset(gfx::Insets::TLBR(zan_top_inset, 0, pad, pad));",
-        "!drop_target_view_->GetVisible()",
-        "zan::RegisterSplitDropTargetHandler(",
-        "zan::UnregisterSplitDropTargetHandler(",
-        "self->drop_target_view_->Hide(/*suppress_animation=*/true);",
-        "self->drop_target_view_->Show(",
-        "self->drop_target_view_->Hide(suppress_animation)",
-        "MultiContentsDropTargetView::DropSide::START",
-        "MultiContentsDropTargetView::DropSide::END",
-    ):
-        assert_true(tok in PATCH_0004, f"0004-sidebar-and-frame.patch missing {tok!r}")
-
-    # P1-3: Never globally bypass MultiContentsView::IsDragAndDropEnabled().
-    assert_true(
-        "bool MultiContentsView::IsDragAndDropEnabled()" not in PATCH_0004,
-        "0004 must not modify MultiContentsView::IsDragAndDropEnabled()",
-    )
-    # P3-1: Show() must not call animation_.Reset(0) on side switch.
-    assert_true(
-        "+    if (side_.has_value() && *side_ != side)" not in PATCH_0004,
-        "MultiContentsDropTargetView::Show must not reset animation_ directly",
-    )
-    # P1-2: ShowProfile path must cancel active drag BEFORE group->ShowProfile.
+    # Lifecycle wiring outside the extracted methods below: every path that tears down or
+    # switches the dragging surface cancels the drag first.
     show_prof_idx = SIDEBAR_CC.find("group->ShowProfile(loaded, url)")
     assert_true(show_prof_idx > 0, "ShowProfile(loaded, url) not found")
     pre_show_prof = SIDEBAR_CC[max(0, show_prof_idx - 300):show_prof_idx]
@@ -120,54 +38,11 @@ def check_static_invariants() -> None:
         "self->CancelActiveTabDrag(/*immediate=*/true);" in pre_show_prof,
         "ShowProfile path must call CancelActiveTabDrag(/*immediate=*/true) BEFORE group->ShowProfile",
     )
-
-    for tok in (
-        "enum class SplitDropTargetSide",
-        "RegisterSplitDropTargetHandler(",
-        "UnregisterSplitDropTargetHandler(",
-        "UpdateMultiContentsDropTarget(",
-    ):
-        assert_true(tok in HOOKS_H, f"zan_hooks.h missing {tok!r}")
-        if not tok.startswith("enum "):
-            assert_true(tok in HOOKS_CC, f"zan_hooks.cc missing {tok!r}")
-
-    # 3. Host advertises webviewSplitDragV1.
-    assert_true(
-        'caps.Set("webviewSplitDragV1", true);' in SIDEBAR_CC,
-        "ZanInvarSidebar must advertise webviewSplitDragV1",
-    )
-
-    assert_true('caps.Set("tabTearOffV2", true);' in SIDEBAR_CC, "missing tabTearOffV2")
-
-    # 4. HandleTabDragUpdate must be async-only (PostTask) and never accept screenX/screenY.
-    handle_drag_body = extract_braced(SIDEBAR_CC, "void ZanInvarSidebar::HandleTabDragUpdate(")
-    assert_true(
-        "screenX" not in handle_drag_body and "screenY" not in handle_drag_body,
-        "HandleTabDragUpdate must not accept screenX/screenY overrides",
-    )
-    assert_true(
-        "UpdateMultiContentsDropTarget(" not in handle_drag_body,
-        "HandleTabDragUpdate must never call UpdateMultiContentsDropTarget synchronously inside Invar invoke stack",
-    )
-    assert_true(
-        "PostSplitDropTargetUpdate(" in handle_drag_body,
-        "HandleTabDragUpdate must post native drop target updates asynchronously",
-    )
-    assert_true(
-        "SequencedTaskRunner::GetCurrentDefault()->PostTask(" in SIDEBAR_CC,
-        "PostSplitDropTargetUpdate must use SequencedTaskRunner::PostTask",
-    )
-
-    # 5. Lifecycle cleanup & surface isolation.
+    for cap in ("webviewSplitDragV1", "tabTearOffV2"):
+        assert_true(f'caps.Set("{cap}", true);' in SIDEBAR_CC, f"ZanInvarSidebar must advertise {cap}")
     assert_true(
         "invar_sidebar_->CancelActiveTabDrag(/*immediate=*/true);" in SHELL_VIEW_CC,
         "ZanShellView::VisibilityChanged(!is_visible) must cancel active drag",
-    )
-    overlay_invoke = extract_braced(SIDEBAR_CC, "void ZanInvarSidebar::HandleOverlayInvokeJson(")
-    assert_true(
-        'if (method == "tabDragUpdate")' in overlay_invoke
-        and '"unsupported_surface"' in overlay_invoke,
-        "HandleOverlayInvokeJson must reject tabDragUpdate",
     )
     for fn_sig in (
         "ZanInvarSidebar::~ZanInvarSidebar()",

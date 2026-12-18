@@ -106,6 +106,7 @@ class ScopedObservation {
   }
   bool IsObserving() const { return src_ != nullptr; }
   bool IsObservingSource(Source* src) const { return src_ == src; }
+  Source* GetSource() const { return src_; }
 
  private:
   Observer* obs_;
