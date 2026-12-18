@@ -364,8 +364,6 @@ test("package-win.mjs refuses cross-arch Mach-O DLL and refuses 0-UI SFX packagi
         "--skip-build",
         "--invar-lib",
         peDll,
-        "--installer-format",
-        "sfx",
         "--sfx-ui",
         path.join(tmp, "does-not-exist-ui.exe"),
       ],
@@ -378,10 +376,9 @@ test("package-win.mjs refuses cross-arch Mach-O DLL and refuses 0-UI SFX packagi
   }
 });
 
-test("Windows packaging links the Zan icon + version resource into every shipped executable and the NSIS installer", () => {
+test("Windows packaging links the Zan icon + version resource into every shipped executable", () => {
   const pkgWin = fs.readFileSync(path.join(scriptDir, "package-win.mjs"), "utf8");
   const pkgSfx = fs.readFileSync(path.join(scriptDir, "package-win-sfx.mjs"), "utf8");
-  const nsi = fs.readFileSync(path.join(scriptDir, "zan-installer.nsi"), "utf8");
 
   // Every shipped executable goes through buildWinPionExe with the release version; an executable
   // built without it has an empty version resource and the generic icon (the 0.3.6 ZanLauncher.exe defect).
@@ -396,15 +393,6 @@ test("Windows packaging links the Zan icon + version resource into every shipped
       assert.ok(text.includes(line), `${rc}: ${line}`);
     }
   }
-
-  assert.ok(nsi.includes('!define MUI_ICON "${STAGEDIR}\\zan.ico"') && nsi.includes('!define MUI_UNICON "${STAGEDIR}\\zan.ico"'));
-  assert.ok(nsi.indexOf("!define MUI_ICON") < nsi.indexOf("!insertmacro MUI_PAGE_WELCOME"), "MUI icons must be defined before the pages");
-  assert.ok(nsi.includes('VIProductVersion "${VERSION_NUM}"') && nsi.includes('VIFileVersion "${VERSION_NUM}"'));
-  for (const key of ["ProductName", "CompanyName", "FileDescription", "FileVersion", "ProductVersion", "LegalCopyright", "OriginalFilename", "InternalName"]) {
-    assert.ok(nsi.includes(`VIAddVersionKey "${key}" "`), `zan-installer.nsi must set ${key}`);
-  }
-  // NSIS rejects a non-numeric VIProductVersion, so prerelease versions need the numeric form.
-  assert.ok(pkgWin.includes('`-DVERSION_NUM=${version.split("-")[0]}.0`'));
 });
 
 test("macOS packaging ships layered Zan.icon + Assets.car + HIG zan.icns, installs before codesign, and sets CFBundleIconName", () => {

@@ -5,7 +5,7 @@
  * RFC 3161 timestamp, then verifies every file with Get-AuthenticodeSignature: a valid, timestamped signature
  * of the Zan publisher, or of its own vendor for the few files that ship already signed.
  *
- * Usage (package-win.mjs imports this; zan-installer.nsi runs it on the uninstaller, release.yml on an install):
+ * Usage (package-win.mjs and package-win-sfx.mjs import this; release.yml runs --verify on an install):
  *   node scripts/release/sign-win.mjs [--require-signing] <file>...
  *   node scripts/release/sign-win.mjs --verify <file or directory>...
  *
@@ -294,10 +294,9 @@ function withoutStackFrames(text) {
 }
 
 /**
- * Returns `{ enabled, reason, credentialEnv, signFiles(files), signTree(dir) }`. Building it already fails when
+ * Returns `{ enabled, reason, signFiles(files), signTree(dir) }`. Building it already fails when
  * signing is asked for but cannot be done here (credentials, platform, Jsign without CERTUMCLOUD), before
- * anything is packaged. Only Jsign is handed the credentials; `credentialEnv` is for the one other process that
- * must pass them on, makensis running this script on the uninstaller.
+ * anything is packaged. Only Jsign is handed the credentials.
  */
 export function createWinSigner({
   env = process.env,
@@ -314,7 +313,6 @@ export function createWinSigner({
     return {
       enabled: false,
       reason: config.reason,
-      credentialEnv: {},
       async signFiles() {},
       async signTree() {},
     };
@@ -388,13 +386,7 @@ export function createWinSigner({
     verify(alreadySigned);
   }
 
-  const credentialEnv = {
-    CERTUM_SIMPLYSIGN_USER: config.user,
-    CERTUM_SIMPLYSIGN_TOTP_SECRET: config.rawSecret,
-    ...(config.card ? { CERTUM_SIMPLYSIGN_CARD: config.card } : {}),
-    ...(config.alias ? { CERTUM_SIMPLYSIGN_ALIAS: config.alias } : {}),
-  };
-  return { enabled: true, reason: "", credentialEnv, signFiles, signTree };
+  return { enabled: true, reason: "", signFiles, signTree };
 }
 
 function verifyPaths(paths) {

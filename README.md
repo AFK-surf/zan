@@ -4,7 +4,7 @@ An open-source desktop browser inspired by [Arc](https://arc.net) and [Zen Brows
 
 ## Download & Release Notes
 
-- Download **macOS (Apple Silicon, signed & notarized DMG)** or **Windows (x64, SHA-256 verified NSIS installer)** from [zan-surf.pages.dev](https://zan-surf.pages.dev).
+- Download **macOS (Apple Silicon, signed & notarized DMG)** or **Windows (x64, Authenticode-signed ZANSFX02 installer)** from [zan-surf.pages.dev](https://zan-surf.pages.dev).
 - See what changed in every release in [CHANGELOG.md](CHANGELOG.md) or on [zan-surf.pages.dev/changelog](https://zan-surf.pages.dev/changelog).
 
 ## Highlights
