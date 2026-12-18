@@ -336,7 +336,7 @@ fn ov_build_static_actions(mac : Bool, ready : Bool) -> Array[(String, String, S
     ("space_theme", "Edit Space Theme…", ""),
     ("save_page", "Save Page…", proto::shortcut_save_page(mac)),
     ("check_for_updates", "Check for Updates", ""),
-    ("import_arc", "Import from Arc…", ""),
+    ("import_arc", "Import from Another Browser…", ""),
   ]
   if ready {
     actions.push(("restart_to_update", "Restart to Update Zan", ""))

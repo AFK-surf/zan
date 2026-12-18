@@ -164,16 +164,21 @@ void AddProfileExtensions(const base::FilePath& profile, std::vector<arc::Extens
   });
 }
 
-// Blocking: Arc's most recent visits (every profile's, each URL once) as history rows.
-std::unique_ptr<ZanArcImport::Read> ReadHistory(base::FilePath root) {
+// Blocking: recent visits for `source` (`profile_dir` empty: every profile) as history rows.
+std::unique_ptr<ZanArcImport::Read> ReadHistory(const arc::BrowserSource* source,
+                                                base::FilePath root,
+                                                std::string profile_dir) {
   auto read = std::make_unique<ZanArcImport::Read>();
-  const base::FilePath user_data = root.Append(FILE_PATH_LITERAL("User Data"));
+  const base::FilePath user_data = SourceUserDataDir(*source, root);
   const int64_t now = NowUs();
   std::vector<arc::Visit> visits;
-  for (const std::string& dir : ArcProfiles(user_data)) {
+  const std::vector<std::string> profiles =
+      source->has_arc_proprietary && profile_dir.empty() ? ArcProfiles(user_data)
+                                                         : std::vector<std::string>{profile_dir};
+  for (const std::string& dir : profiles) {
     size_t kept = 0, seen = 0;
     const bool ok =
-        Query(user_data.AppendASCII(dir).Append(FILE_PATH_LITERAL("History")), kHistorySql,
+        Query(SourceProfilePath(user_data, dir).Append(FILE_PATH_LITERAL("History")), kHistorySql,
               now - arc::kHistoryDays * arc::kDayUs, [&](sql::Statement& s) {
                 const std::string url = s.ColumnString(0), title = s.ColumnString(1);
                 if (auto v = arc::TakeVisit(url, title, s.ColumnInt64(2), s.ColumnInt64(3), s.ColumnInt64(4), now)) {
@@ -256,19 +261,36 @@ bool QueryArc(const base::FilePath& file,
       });
 }
 
+base::FilePath SourceUserDataDir(const arc::BrowserSource& source, const base::FilePath& root) {
+#if BUILDFLAG(IS_WIN)
+  const std::string_view sub = source.win_user_data_subdir;
+#else
+  const std::string_view sub = source.mac_user_data_subdir;
+#endif
+  return sub.empty() ? root : root.AppendASCII(sub);
+}
+
+base::FilePath SourceProfilePath(const base::FilePath& user_data, const std::string& dir) {
+  return dir.empty() ? user_data : user_data.AppendASCII(dir);
+}
+
 std::vector<std::string> ArcProfiles(const base::FilePath& user_data) {
   const std::optional<arc::Json> state = ReadArcJson(user_data.Append(FILE_PATH_LITERAL("Local State")));
   return arc::ProfileDirs(state ? &*state : nullptr);
 }
 
-base::DictValue ReadArcExtras(const base::FilePath& root) {
-  const base::FilePath user_data = root.Append(FILE_PATH_LITERAL("User Data"));
-  const std::vector<std::string> profiles = ArcProfiles(user_data);
+base::DictValue ReadArcExtras(const arc::BrowserSource& source,
+                              const base::FilePath& root,
+                              const std::string& profile_dir) {
+  const base::FilePath user_data = SourceUserDataDir(source, root);
+  const std::vector<std::string> profiles =
+      source.has_arc_proprietary && profile_dir.empty() ? ArcProfiles(user_data)
+                                                        : std::vector<std::string>{profile_dir};
   int64_t history = 0;
   bool complete = true;
   std::vector<arc::Extension> found;
   for (const std::string& dir : profiles) {
-    const base::FilePath profile = user_data.AppendASCII(dir);
+    const base::FilePath profile = SourceProfilePath(user_data, dir);
     complete &= Query(profile.Append(FILE_PATH_LITERAL("History")), kHistoryCountSql,
                       NowUs() - arc::kHistoryDays * arc::kDayUs, [&history](sql::Statement& s) {
                         history += std::max<int64_t>(s.ColumnInt64(0), 0);
@@ -359,7 +381,8 @@ void ZanArcImport::AfterCore(ReplyCallback reply, bool ok, const base::Value& re
   SetProgress("history", "running");
   if (!base::ThreadPool::PostTaskAndReplyWithResult(
           FROM_HERE, {base::MayBlock(), base::TaskPriority::USER_VISIBLE, base::TaskShutdownBehavior::SKIP_ON_SHUTDOWN},
-          base::BindOnce(&ReadHistory, run_root_), base::BindOnce(&ZanArcImport::Store, weak_factory_.GetWeakPtr()))) {
+          base::BindOnce(&ReadHistory, run_source_, run_root_, run_profile_dir_),
+          base::BindOnce(&ZanArcImport::Store, weak_factory_.GetWeakPtr()))) {
     Stored(0, "history_unavailable");
   }
 }

@@ -198,10 +198,10 @@ test "Import from Arc's window: skips what has nothing to say, Arc not found, re
     s3.apply_snapshot(ai_snap(false, sc="all"))
     t3.run_for(300.0)
     debug_assert(ai_calls(c3, "arcImportScan").length() == 0 && t3.query(.Checkbox, label="History") is None, "Settings: no look, no switches")
-    t3.type_text("Import from Arc")
+    t3.type_text("Import from Another Browser")
     t3.run_for(300.0)
     ai_audit(t3, "arc-settings-row")
-    t3.click(.Button, label="Import from Arc…")
+    t3.click(.Button, label="Import from Another Browser…")
     t3.run_for(300.0)
     debug_assert(ai_calls(c3, "arcImportScan") == ["{}"] && t3.query(.Dialog, label="Import from Arc") is Some(_), "the row opens the window")
     // Closed (×, or Escape): back to Settings, the overlay kept.
@@ -209,8 +209,8 @@ test "Import from Arc's window: skips what has nothing to say, Arc not found, re
     t3.run_for(300.0)
     t3.click(.Button, label="Close Import from Arc")
     t3.run_for(400.0)
-    debug_assert(t3.query(.Dialog, label="Import from Arc") is None && t3.query(.Button, label="Import from Arc…") is Some(_) && ai_calls(c3, "overlayClose").length() == 0, "closed: back in Settings")
-    t3.click(.Button, label="Import from Arc…")
+    debug_assert(t3.query(.Dialog, label="Import from Arc") is None && t3.query(.Button, label="Import from Another Browser…") is Some(_) && ai_calls(c3, "overlayClose").length() == 0, "closed: back in Settings")
+    t3.click(.Button, label="Import from Another Browser…")
     t3.run_for(300.0)
     t3.key(ui::key_escape)
     t3.run_for(400.0)
@@ -221,7 +221,7 @@ test "Import from Arc's window: skips what has nothing to say, Arc not found, re
     let t4 = ui::Tester::tree(fn(root) { build_overlay_view(root, s4) }, w=940.0, h=760.0, theme=lg::ui_theme)
     s4.apply_snapshot(ai_snap(false, otr=true))
     t4.run_for(300.0)
-    debug_assert(t4.query(.Button, label="Import from Arc…") is None && t4.query(.Dialog, label="Import from Arc") is None && !arc_import_matches(s4, "arc"), "private: nothing")
+    debug_assert(t4.query(.Button, label="Import from Another Browser…") is None && t4.query(.Dialog, label="Import from Arc") is None && !arc_import_matches(s4, "arc"), "private: nothing")
     let ids : Array[String] = []
     for a in ov_builtin_actions(s4) { ids.push(a.0) }
     debug_assert(!ids.contains("import_arc"), "private: the Command Bar has no Import from Arc…")
@@ -243,7 +243,7 @@ test "Import from Arc card: at the empty tab's bottom right once Arc is found; I
       let tag = "arc-card-" + (if dark { "dark" } else { "light" })
       let calls : Array[(String, String)] = []
       let (store, t) = ai_ntp(20700, dark, calls)
-      debug_assert(ai_calls(calls, "arcImportScan") == ["{}"] && t.query(.Group, label="Import from Arc") is None, tag + ": a quiet look, nothing shown yet")
+      debug_assert(ai_calls(calls, "arcImportScan") == ["{\"quiet\":true}"] && t.query(.Group, label="Import from Arc") is None, tag + ": a quiet look, nothing shown yet")
       ai_answer(store, "arcImportScan", true, ai_found)
       t.run_for(300.0)
       let card = t.get(.Group, label="Import from Arc").rect
@@ -273,7 +273,7 @@ test "Import from Arc card: at the empty tab's bottom right once Arc is found; I
       if card == "" {
         s4.apply_snapshot(ai_ntp_snap(false))
         t4.run_for(100.0)
-        debug_assert(ai_calls(c4, "arcImportScan") == ["{}"], "the look once the store is read")
+        debug_assert(ai_calls(c4, "arcImportScan") == ["{\"quiet\":true}"], "the look once the store is read")
       }
       t4.dispose()
     }
@@ -412,5 +412,89 @@ test "Arc Import at 768x720 and resized from 1100x720 to 768x720 keeps all illus
       }
       t.dispose()
     }
+  })
+}
+
+let ai_multi_sources : String = "{\"sourceId\":\"arc\",\"sourceName\":\"Arc\",\"profile\":\"\",\"profileName\":\"\",\"hasArcData\":true,\"keychainService\":\"Arc Safe Storage\",\"spaces\":4,\"pinned\":37,\"favorites\":8,\"archived\":20,\"bookmarks\":214,\"settings\":7,\"history\":1240,\"passwords\":64,\"platform\":\"macos\",\"isDefaultBrowser\":false,\"sources\":[{\"id\":\"arc\",\"name\":\"Arc\",\"hasArcData\":true,\"keychainService\":\"Arc Safe Storage\",\"profiles\":[{\"id\":\"\",\"name\":\"\"}]},{\"id\":\"chrome\",\"name\":\"Chrome\",\"hasArcData\":false,\"keychainService\":\"Chrome Safe Storage\",\"profiles\":[{\"id\":\"Default\",\"name\":\"Personal\"},{\"id\":\"Profile 1\",\"name\":\"Work\"}]},{\"id\":\"brave\",\"name\":\"Brave\",\"hasArcData\":false,\"keychainService\":\"Brave Safe Storage\",\"profiles\":[{\"id\":\"Default\",\"name\":\"Default\"}]}]}"
+let ai_chrome_found : String = "{\"sourceId\":\"chrome\",\"sourceName\":\"Chrome\",\"profile\":\"Profile 1\",\"profileName\":\"Work\",\"hasArcData\":false,\"keychainService\":\"Chrome Safe Storage\",\"spaces\":0,\"pinned\":0,\"favorites\":0,\"archived\":0,\"bookmarks\":85,\"settings\":4,\"history\":640,\"passwords\":28,\"platform\":\"macos\",\"isDefaultBrowser\":false}"
+let ai_single_chrome : String = "{\"sourceId\":\"chrome\",\"sourceName\":\"Chrome\",\"profile\":\"Default\",\"profileName\":\"Personal\",\"hasArcData\":false,\"keychainService\":\"Chrome Safe Storage\",\"spaces\":0,\"pinned\":0,\"favorites\":0,\"archived\":0,\"bookmarks\":42,\"settings\":3,\"history\":310,\"passwords\":12,\"platform\":\"macos\",\"isDefaultBrowser\":false,\"sources\":[{\"id\":\"chrome\",\"name\":\"Chrome\",\"hasArcData\":false,\"keychainService\":\"Chrome Safe Storage\",\"profiles\":[{\"id\":\"Default\",\"name\":\"Personal\"}]}]}"
+
+test "Import from Chromium browsers: multi-source picker, single-source skip, non-Arc categories, private window" {
+  with_zan_test_globals(fn() {
+    let mut id = 20850
+    for dark in [false, true] {
+      id += 1
+      let tone = if dark { "dark" } else { "light" }
+      let calls : Array[(String, String)] = []
+      let (store, t) = ai_modal(id, dark, calls, found=ai_multi_sources)
+      // 1. Multiple sources detected -> browser picker step before category pick.
+      debug_assert(store.arc_import.get().step == ARC_STEP_SOURCE, tone + ": opens on browser picker")
+      debug_assert(t.query(.Dialog, label="Import from another browser") is Some(_), tone + ": dialog label")
+      debug_assert(t.query(.Button, label="Arc") is Some(_) && t.query(.Button, label="Chrome") is Some(_) && t.query(.Button, label="Brave") is Some(_), tone + ": detected browsers listed")
+      ai_audit(t, "import-sources-" + tone)
+      // Select Chrome -> profile picker appears; choose Work and continue.
+      t.click(.Button, label="Chrome")
+      t.run_for(150.0)
+      debug_assert(t.query(.Button, label="Personal") is Some(_) && t.query(.Button, label="Work") is Some(_), tone + ": Chrome profiles shown")
+      ai_audit(t, "import-sources-profiles-" + tone)
+      t.click(.Button, label="Work")
+      t.run_for(100.0)
+      t.click(.Button, label="Continue")
+      t.run_for(150.0)
+      debug_assert(ai_calls(calls, "arcImportScan").length() == 2 && ai_calls(calls, "arcImportScan")[1] == "{\"source\":\"chrome\",\"profile\":\"Profile 1\"}", tone + ": scans selected browser+profile")
+      ai_answer(store, "arcImportScan", true, ai_chrome_found)
+      t.run_for(300.0)
+      // 2. Non-Arc category page: title updates, Arc-proprietary categories are hidden.
+      debug_assert(store.arc_import.get().step == ARC_STEP_PICK, tone + ": entered category pick")
+      debug_assert(t.query(.Dialog, label="Import from Chrome") is Some(_), tone + ": source-aware title")
+      debug_assert(t.query(.Checkbox, label="Spaces & Tabs") is None && t.query(.Checkbox, label="Favorites") is None &&
+        t.query(.Checkbox, label="Archive & Settings") is None && t.query(.Checkbox, label="Boosts & Rules") is None, tone + ": no Arc-only categories")
+      for k in ["Bookmarks", "History", "Passwords", "Settings"] {
+        debug_assert(t.get(.Checkbox, label=k).check == Some(view::Check::On), tone + ": " + k + " on")
+      }
+      debug_assert(t.query(.Button, label="Choose another browser") is Some(_), tone + ": back to browser picker link")
+      ai_audit(t, "import-chrome-pick-" + tone)
+      // Continue -> macOS Keychain step uses Chrome's name and Safe Storage service; Return runs with source+profile.
+      t.click(.Button, label="Continue")
+      t.run_for(250.0)
+      debug_assert(t.find_last("Allow access to Chrome passwords") is Some(_) && t.find_last("Zan wants to use your confidential information stored in “Chrome Safe Storage” in your keychain.") is Some(_), tone + ": Chrome keychain copy")
+      ai_audit(t, "import-chrome-keychain-" + tone)
+      t.enter()
+      t.run_for(250.0)
+      debug_assert(ai_calls(calls, "arcImportRun") == ["{\"source\":\"chrome\",\"profile\":\"Profile 1\",\"spaces\":false,\"favorites\":false,\"bookmarks\":true,\"history\":true,\"passwords\":true,\"archive\":false,\"settings\":true,\"boosts\":false,\"atcRules\":false,\"searchEngines\":false}"],
+        tone + ": run payload: " + ai_calls(calls, "arcImportRun").join(" | "))
+      t.dispose()
+    }
+    // 3. Single source + single profile skips ARC_STEP_SOURCE straight to ARC_STEP_PICK.
+    let c_single : Array[(String, String)] = []
+    let (s_single, t_single) = ai_modal(20860, false, c_single, found=ai_single_chrome)
+    debug_assert(s_single.arc_import.get().step == ARC_STEP_PICK, "single source skips browser picker")
+    debug_assert(t_single.query(.Dialog, label="Import from Chrome") is Some(_), "single Chrome title")
+    debug_assert(t_single.query(.Checkbox, label="Spaces & Tabs") is None && t_single.query(.Checkbox, label="Bookmarks") is Some(_), "single Chrome categories")
+    debug_assert(t_single.query(.Button, label="Choose another browser") is None && t_single.query(.Button, label="Choose another folder…") is None, "single non-Arc has no extra link")
+    ai_audit(t_single, "import-single-chrome")
+    t_single.dispose()
+    // 4. Quiet NTP card scan with only Chrome present: sends quiet:true, no sources list, card title is "Import from Chrome".
+    let ai_chrome_quiet = "{\"sourceId\":\"chrome\",\"sourceName\":\"Chrome\",\"profile\":\"Default\",\"profileName\":\"Personal\",\"hasArcData\":false,\"keychainService\":\"Chrome Safe Storage\",\"spaces\":0,\"pinned\":0,\"favorites\":0,\"archived\":0,\"bookmarks\":42,\"settings\":3,\"history\":310,\"passwords\":12,\"platform\":\"macos\",\"isDefaultBrowser\":false}"
+    for dark in [false, true] {
+      let tone = if dark { "dark" } else { "light" }
+      let c_ntp : Array[(String, String)] = []
+      let (s_ntp, t_ntp) = ai_ntp(20865 + (if dark { 1 } else { 0 }), dark, c_ntp)
+      debug_assert(ai_calls(c_ntp, "arcImportScan") == ["{\"quiet\":true}"], tone + ": quiet scan flag sent")
+      ai_answer(s_ntp, "arcImportScan", true, ai_chrome_quiet)
+      t_ntp.run_for(300.0)
+      debug_assert(s_ntp.arc_import.get().sources.length() == 0 && s_ntp.arc_import.get().step == 0, tone + ": quiet scan keeps no sources list and stays off modal")
+      debug_assert(t_ntp.query(.Group, label="Import from Chrome") is Some(_) && t_ntp.query(.Group, label="Import from Arc") is None, tone + ": Chrome NTP card title")
+      debug_assert(t_ntp.query(.Button, label="Import from Chrome Now") is Some(_) && t_ntp.query(.Button, label="Close Import from Chrome") is Some(_), tone + ": Chrome NTP card buttons")
+      ai_audit(t_ntp, "ntp-card-chrome-" + tone)
+      t_ntp.dispose()
+    }
+    // 5. Private window never opens import or matches Chromium browser names.
+    let s_otr = SidebarStore::new(20861, fn(_, _) { () }, fn(_, _, _, _) { () })
+    let t_otr = ui::Tester::tree(fn(root) { build_overlay_view(root, s_otr) }, w=940.0, h=760.0, theme=lg::ui_theme)
+    s_otr.apply_snapshot(ai_snap(false, otr=true))
+    t_otr.run_for(300.0)
+    debug_assert(t_otr.query(.Dialog, label="Import from another browser") is None && t_otr.query(.Dialog, label="Import from Chrome") is None && !arc_import_matches(s_otr, "chrome"), "private window hides multi-browser import")
+    t_otr.dispose()
   })
 }

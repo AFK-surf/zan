@@ -112,17 +112,24 @@ struct Bssl {
   }
 };
 
-// Arc's key into `key`. macOS asks the person first to let Zan read Arc's "Arc Safe Storage" Keychain item (the
-// query crypto::apple::KeychainV2::FindGenericPassword makes for Chromium's own, which only Objective-C++ can
-// include); Windows opens Local State's DPAPI-sealed key as this Windows user.
-arc::KeyStatus ArcKey([[maybe_unused]] const base::FilePath& user_data,
-                      [[maybe_unused]] Bssl& c,
-                      [[maybe_unused]] arc::Secret& key) {
+// Source browser's key into `key`. macOS asks the person first to let Zan read the source's "<Browser> Safe Storage"
+// Keychain item; Windows opens Local State's DPAPI-sealed key as this Windows user.
+arc::KeyStatus SourceKey([[maybe_unused]] const base::FilePath& user_data,
+                         [[maybe_unused]] std::string_view service,
+                         [[maybe_unused]] std::string_view account,
+                         [[maybe_unused]] Bssl& c,
+                         [[maybe_unused]] arc::Secret& key) {
 #if BUILDFLAG(IS_MAC)
+  const base::apple::ScopedCFTypeRef<CFStringRef> cf_service(
+      CFStringCreateWithBytes(kCFAllocatorDefault, reinterpret_cast<const UInt8*>(service.data()),
+                              static_cast<CFIndex>(service.size()), kCFStringEncodingUTF8, false));
+  const base::apple::ScopedCFTypeRef<CFStringRef> cf_account(
+      CFStringCreateWithBytes(kCFAllocatorDefault, reinterpret_cast<const UInt8*>(account.data()),
+                              static_cast<CFIndex>(account.size()), kCFStringEncodingUTF8, false));
+  if (!cf_service || !cf_account) return arc::KeyStatus::kFailed;
   std::array<const void*, 5> keys = {kSecClass, kSecAttrService, kSecAttrAccount, kSecReturnData, kSecMatchLimit};
-  std::array<const void*, 5> values = {kSecClassGenericPassword, CFSTR("Arc Safe Storage"), CFSTR("Arc"),
+  std::array<const void*, 5> values = {kSecClassGenericPassword, cf_service.get(), cf_account.get(),
                                        kCFBooleanTrue, kSecMatchLimitOne};
-  static_assert(arc::kMacService == "Arc Safe Storage" && arc::kMacAccount == "Arc");
   const base::apple::ScopedCFTypeRef<CFDictionaryRef> query(
       CFDictionaryCreate(kCFAllocatorDefault, keys.data(), values.data(), static_cast<CFIndex>(keys.size()),
                          &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks));
@@ -180,12 +187,14 @@ bool Canonical(arc::Login& l) {
   return true;
 }
 
-// Every profile's saved logins, one per (realm, username, page); false if a Login Data there could not be read.
-bool ReadLogins(const base::FilePath& user_data, std::vector<arc::Login>& out) {
+// Selected profiles' saved logins, one per (realm, username, page); false if a Login Data there could not be read.
+bool ReadLogins(const base::FilePath& user_data,
+                const std::vector<std::string>& profiles,
+                std::vector<arc::Login>& out) {
   bool complete = true;
   std::vector<arc::Login> rows;
-  for (const std::string& dir : ArcProfiles(user_data)) {
-    const base::FilePath file = user_data.AppendASCII(dir).Append(FILE_PATH_LITERAL("Login Data"));
+  for (const std::string& dir : profiles) {
+    const base::FilePath file = SourceProfilePath(user_data, dir).Append(FILE_PATH_LITERAL("Login Data"));
     if (!base::PathExists(file)) continue;  // (a profile that never saved one)
     complete &= QueryArc(file, "Passwords", kLoginQuery, std::nullopt, [&rows](sql::Statement& s) {
       arc::Login l{.url = s.ColumnString(0),
@@ -227,16 +236,25 @@ password_manager::StoredCredential Credential(const arc::Login& l, std::u16strin
   return c;
 }
 
-// Blocking: Arc's saved logins, opened with Arc's key, which is asked for only when there are some.
-std::unique_ptr<ZanArcImport::Logins> ReadArcLogins(base::FilePath root) {
+// Blocking: saved logins for `source`, opened with its key, which is asked for only when there are some.
+std::unique_ptr<ZanArcImport::Logins> ReadArcLogins(const arc::BrowserSource* source,
+                                                    base::FilePath root,
+                                                    std::string profile_dir) {
   auto read = std::make_unique<ZanArcImport::Logins>();
-  const base::FilePath user_data = root.Append(FILE_PATH_LITERAL("User Data"));
+  const base::FilePath user_data = SourceUserDataDir(*source, root);
+  const std::vector<std::string> profiles =
+      source->has_arc_proprietary && profile_dir.empty() ? ArcProfiles(user_data)
+                                                         : std::vector<std::string>{profile_dir};
   std::vector<arc::Login> logins;
-  read->complete = ReadLogins(user_data, logins);
+  read->complete = ReadLogins(user_data, profiles, logins);
   Bssl c;
   const int64_t now = base::Time::Now().ToDeltaSinceWindowsEpoch().InMicroseconds();
   read->key = arc::OpenAll(
-      kOs, logins, &OPENSSL_cleanse, [&](arc::Secret& key) { return ArcKey(user_data, c, key); }, c,
+      kOs, logins, &OPENSSL_cleanse,
+      [&](arc::Secret& key) {
+        return SourceKey(user_data, source->mac_keychain_service, source->mac_keychain_account, c, key);
+      },
+      c,
       [&](const arc::Login& l, std::string_view plain) {
         if (!base::IsStringUTF8(plain)) return false;
         read->logins.push_back(Credential(l, base::UTF8ToUTF16(plain), now));
@@ -251,7 +269,7 @@ std::unique_ptr<ZanArcImport::Logins> ReadArcLogins(base::FilePath root) {
 int CountArcPasswords(const base::FilePath& user_data, const std::vector<std::string>& profiles) {
   int64_t count = 0;
   for (const std::string& dir : profiles) {
-    QueryArc(user_data.AppendASCII(dir).Append(FILE_PATH_LITERAL("Login Data")), "Passwords", kLoginCountQuery,
+    QueryArc(SourceProfilePath(user_data, dir).Append(FILE_PATH_LITERAL("Login Data")), "Passwords", kLoginCountQuery,
              std::nullopt, [&count](sql::Statement& s) {
                count += std::max<int64_t>(s.ColumnInt64(0), 0);
                return true;
@@ -270,7 +288,7 @@ void ZanArcImport::Passwords() {
   SetProgress("passwords", "running");
   if (!base::ThreadPool::PostTaskAndReplyWithResult(
           FROM_HERE, {base::MayBlock(), base::TaskPriority::USER_VISIBLE, base::TaskShutdownBehavior::SKIP_ON_SHUTDOWN},
-          base::BindOnce(&ReadArcLogins, run_root_),
+          base::BindOnce(&ReadArcLogins, run_source_, run_root_, run_profile_dir_),
           base::BindOnce(&ZanArcImport::PasswordsRead, weak_factory_.GetWeakPtr()))) {
     PasswordsDone("error", 0, "passwords_unavailable");
   }

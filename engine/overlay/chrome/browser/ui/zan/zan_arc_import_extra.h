@@ -11,6 +11,7 @@
 #include "base/strings/cstring_view.h"
 #include "base/values.h"
 #include "chrome/browser/ui/zan/zan_arc_import_policy.h"
+#include "chrome/browser/ui/zan/zan_import_sources_policy.h"
 #include "sql/database.h"
 
 namespace sql {
@@ -31,11 +32,19 @@ bool QueryArc(const base::FilePath& file,
               std::optional<int64_t> since,
               base::FunctionRef<bool(sql::Statement&)> row);
 
+// Directory holding Local State and profile folders for `source` under `root`.
+base::FilePath SourceUserDataDir(const arc::BrowserSource& source, const base::FilePath& root);
+
+// Path to a profile directory under `user_data` (`dir` empty: `user_data` itself, for root-level Opera installs).
+base::FilePath SourceProfilePath(const base::FilePath& user_data, const std::string& dir);
+
 // Arc's profile folders under its User Data ("Default", "Profile 1", ...), from its Local State.
 std::vector<std::string> ArcProfiles(const base::FilePath& user_data);
 
-// Blocking scan of Arc history, saved-login count and extension metadata.
-base::DictValue ReadArcExtras(const base::FilePath& root);
+// Blocking scan of history, saved-login count and extension metadata for `source` (`profile_dir` empty: all profiles).
+base::DictValue ReadArcExtras(const arc::BrowserSource& source,
+                              const base::FilePath& root,
+                              const std::string& profile_dir);
 
 }  // namespace zan
 
