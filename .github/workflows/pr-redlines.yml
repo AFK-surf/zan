@@ -2,7 +2,7 @@ name: PR Red-Line & Patch Budget Gate
 
 # Unconditional on every PR and push to main (intentionally no path filter)
 # so changes anywhere in the repository (e.g. stray `.tsx`/`.jsx`, `shell/`, or
-# workflow edits) can never bypass zero-React/WebUI and <= 33 patch-budget checks.
+# workflow edits) can never bypass zero-React/WebUI and patch-manifest checks.
 # In the merge queue it checks the queued group as it would land on main (merge_group.base_sha..head_sha); the
 # per-PR rules (the single-domain diff cap) stay with the pull request itself, and so does a push to main that lands
 # more than one commit (a batch the queue merged at once).
@@ -38,7 +38,7 @@ jobs:
         with:
           node-version: 24
 
-      - name: Enforce zero-React/WebUI red lines & <= 33 patch budget
+      - name: Enforce zero-React/WebUI red lines & patch manifest
         env:
           EVENT_NAME: ${{ github.event_name }}
           PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}

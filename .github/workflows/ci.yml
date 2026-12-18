@@ -95,7 +95,7 @@ jobs:
   updater:
     # PRs run Linux and Windows updater checks. The merge queue tests affected desktops and installers before landing.
     # Scheduled runs warm main's caches. Manual runs exercise the full matrix.
-    name: Go Updater Tests & Cross-Compile
+    name: Pion Updater Tests
     needs: changes
     if: needs.changes.outputs.updater == 'true'
     runs-on: ubuntu-latest
@@ -317,7 +317,7 @@ jobs:
           fi
 
   updater-win:
-    name: Go Updater Tests (Windows)
+    name: Pion Updater Tests (Windows)
     needs: changes
     if: needs.changes.outputs.updater_win == 'true'
     runs-on: windows-latest

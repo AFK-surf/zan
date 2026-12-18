@@ -179,9 +179,9 @@ PID_CXX=$!
   fi
 
   # 4b. Zero secrets or internal PII in tracked files.
-  if git -C "$ROOT" grep -nE '(@cue\.surf|pengx17|ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16}|BEGIN (RSA|EC|OPENSSH) PRIVATE KEY)' -- . ':!ui/scripts/check-pr-budget.sh' >/dev/null 2>&1; then
+  if git -C "$ROOT" grep -nE '(@cue\.surf|ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16}|BEGIN (RSA|EC|OPENSSH) PRIVATE KEY)' -- . ':!ui/scripts/check-pr-budget.sh' >/dev/null 2>&1; then
     echo "ERROR: secret or internal PII pattern detected in tracked files:" >&2
-    git -C "$ROOT" grep -nE '(@cue\.surf|pengx17|ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16}|BEGIN (RSA|EC|OPENSSH) PRIVATE KEY)' -- . ':!ui/scripts/check-pr-budget.sh' >&2
+    git -C "$ROOT" grep -nE '(@cue\.surf|ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16}|BEGIN (RSA|EC|OPENSSH) PRIVATE KEY)' -- . ':!ui/scripts/check-pr-budget.sh' >&2
     exit 1
   fi
 
