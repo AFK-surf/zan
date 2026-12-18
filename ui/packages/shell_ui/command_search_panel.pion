@@ -778,16 +778,33 @@ pub fn shell_palette_left(column_left : Double, column_w : Double) -> Double {
   if column_w > pw { column_left + (column_w - pw) / 2.0 } else { column_left + SP_8 }
 }
 
-///| Ground of the palette card (`shell_palette_panel`): opaque white, opaque #1A1A1A in dark.
+///| Corner radius of the centered New Tab / Address palette.
+pub let SHELL_PALETTE_CENTERED_RADIUS : Double = 15.0
+
+///| Width of the centered New Tab / Address palette in a column `avail` wide:
+///| min(2/3 of the column, 750pt), at least min(90%, 682pt).
+pub fn shell_centered_palette_w(avail : Double) -> Double {
+  dmath::max(dmath::min(avail / 1.5, 750.0), dmath::min(0.9 * avail, 682.0))
+}
+
+///| Left edge of the centered New Tab / Address palette over (`column_left`, `column_w`).
+pub fn shell_centered_palette_left(column_left : Double, column_w : Double) -> Double {
+  column_left + (column_w - shell_centered_palette_w(column_w)) / 2.0
+}
+
+///| Solid-mode fallback ground of the palette card (`shell_palette_panel`): opaque white, opaque #1A1A1A in dark.
 pub fn shell_palette_ground(dark : Bool) -> Int64 {
   if dark { 0x1A1A1AFFL } else { 0xFFFFFFFFL }
 }
 
-///| The one palette surface: Zen's floating URL bar (`#urlbar[zen-floating-urlbar]`), a card of its colors (white,
-///| #1A1A1A) with its 0.5pt outline and deep shadow (`shell_float_rim`), `width_by` wide; its corner radius supplied
-///| by the caller (12pt for command and tab search), rows 12pt in. No glass: every palette (address, Command Bar,
-///| Tab Search) is this. Fully opaque (`shell_palette_ground`): nothing blurs the page under it, so at Zen's acrylic
-///| 0.95 / 0.92 the page's words and pictures stood sharp behind the rows.
+///| Subtle translucent frosted-glass tint for the palette card (~85% opaque white / #1E1E1E).
+pub fn shell_palette_glass_tint(dark : Bool) -> Int64 {
+  if dark { 0x1E1E1ED9L } else { 0xFFFFFFD9L }
+}
+
+///| The one palette surface: a single-layer frosted glass card (`lg::liquid_dialog_shell_node`, subtle translucent
+///| veil via `shell_palette_glass_tint`, solid fallback `shell_palette_ground` under reduced transparency) with
+///| `shell_float_rim`, `width_by` wide and `radius` corners.
 ///| `rests` and `enters`: where its top left is in the window and how it comes in, for its rim (`shell_float_rim`).
 ///| `halo`: the address popover's deep soft halo (`address_popover_halo`) in place of the rim's, and no hairline under
 ///| its field (`shell_palette_rule`).
@@ -801,6 +818,7 @@ pub fn shell_palette_panel(
   dark_by? : () -> Bool,
   enters? : () -> (Double, Double, Double),
   halo~ : Bool = false,
+  frosted~ : Bool = false,
 ) -> view::View {
   let eff_dark = match dark_by {
     Some(f) => f
@@ -819,39 +837,74 @@ pub fn shell_palette_panel(
         }
         shell_address_popover_halo_insets(x, y, width_by(), ch, parent.window_w(), parent.window_h())
       }))
-      .radius(radius)
+      .radius(dmath::max(SP_0, radius - ADDRESS_POPOVER_HALO_SIDE))
       .points(false)
-      .ground(view::Live::By(fn() { shell_palette_ground(eff_dark()) }))
       .shadow(view::Live::By(fn() { address_popover_halo(eff_dark()) }))
       .shadow_outside(true)
     })
   }
-  let card = parent.box(fn(card : view::View) -> Unit {
-    if dark_by is Some(_) {
-      lg::provide_dark_by(card, fn() { Some(eff_dark()) })
+  let mut card_out : Option[view::View] = None
+  let build_card = fn(host : view::View) -> Unit {
+    let card = if frosted {
+      lg::liquid_dialog_shell_node(
+        host,
+        radius=radius,
+        solid=fn() { shell_palette_ground(eff_dark()) },
+        tint_light=shell_palette_glass_tint(false),
+        tint_dark=shell_palette_glass_tint(true),
+        fn(card : view::View) -> Unit {
+          if halo {
+            palette_in_popover.provide_is(card, true)
+          }
+          let _ = card
+          .width(view::Live::By(fn() { Some(width_by()) }))
+          .gap(view::Live::Is(SP_0))
+          match outer {
+            Some(f) => f(card)
+            None => ()
+          }
+          body(card)
+        },
+      )
+    } else {
+      host.box(fn(card : view::View) -> Unit {
+        if halo {
+          palette_in_popover.provide_is(card, true)
+        }
+        let _ = card
+        .width(view::Live::By(fn() { Some(width_by()) }))
+        .radius(view::Live::Is(radius))
+        .clips(view::Live::Is(true))
+        .gap(view::Live::Is(SP_0))
+        .ground(view::Live::By(fn() { shell_palette_ground(eff_dark()) }))
+        match outer {
+          Some(f) => f(card)
+          None => ()
+        }
+        body(card)
+      })
     }
-    if halo {
-      palette_in_popover.provide_is(card, true)
+    if card_observer.untracked(card) is Some(observer) {
+      (observer.card)(card, rests, false, halo)
     }
-    let _ = card
-    .width(view::Live::By(fn() { Some(width_by()) }))
-    .radius(view::Live::Is(radius))
-    .clips(view::Live::Is(true))
-    .gap(view::Live::Is(SP_0))
-    .ground(view::Live::By(fn() { shell_palette_ground(eff_dark()) }))
-    match outer {
-      Some(f) => f(card)
-      None => ()
+    let rimmed = if halo {
+      shell_float_rim(card, rests, dark_by=eff_dark, cast=address_popover_contact)
+    } else {
+      shell_float_rim(card, rests, dark_by=eff_dark, enters?=enters)
     }
-    body(card)
-  })
-  if card_observer.untracked(card) is Some(observer) {
-    (observer.card)(card, rests, false, halo)
+    card_out = Some(rimmed)
   }
-  if halo {
-    shell_float_rim(card, rests, dark_by=eff_dark, cast=address_popover_contact)
+  if dark_by is Some(_) {
+    let _ = parent.box(fn(theme_scope : view::View) -> Unit {
+      lg::provide_dark_by(theme_scope, fn() { Some(eff_dark()) })
+      build_card(theme_scope)
+    })
   } else {
-    shell_float_rim(card, rests, dark_by=eff_dark, enters?=enters)
+    build_card(parent)
+  }
+  match card_out {
+    Some(c) => c
+    None => parent
   }
 }
 
@@ -1022,6 +1075,7 @@ pub fn build_command_bar_overlay(
         "Command Bar Search",
         fn() { hints_open.get() },
         fn() { hints_open.set(!hints_open.untracked()) },
+        show_info=true,
         submitted=fn(t : String) -> Unit { (props.on_submit)(t) },
         setup=fn(in_row : view::View) -> Unit {
           let _ = in_row
@@ -1087,8 +1141,8 @@ pub fn build_command_bar_overlay(
           at_start=false,
         )
         let _ = shell_scroll_box(rows_wrap, scroll=list_scroll, dark_by=model.dark, fn(rows : view::View) -> Unit {
-          // (Zen's results: 12pt in from the card, 4pt apart, so no lit row stands in its corners)
-          let _ = rows.gap(view::Live::Is(SP_4)).padding(view::Live::Is((SP_12, SP_0, SP_12, SP_12)))
+          // (results aligned with the 16pt divider inset, 4pt apart)
+          let _ = rows.gap(view::Live::Is(SP_4)).padding(view::Live::Is((SP_16, SP_0, SP_16, SP_16)))
           let mut cslot = 0
           while cslot < proto::COMMAND_BAR_MAX_ITEMS {
           let cidx = cslot

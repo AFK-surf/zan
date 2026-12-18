@@ -8,12 +8,12 @@ fn ap_overlay_json(intent : String, anchor : String, dark~ : Bool = false) -> St
   "{\"windowId\":\"popover\",\"sidebarWidth\":240,\"darkMode\":\{dark},\"overlay\":{\"open\":true,\"seq\":1,\"intent\":\"\{intent}\",\"scope\":\"all\",\"initialQuery\":\"https://www.example.com/feed\"\{a}}}"
 }
 
-///| The opaque palette card drawn: (x, y, w, radius).
+///| The frosted-glass palette card drawn: (x, y, w, radius).
 fn ap_card(t : ui::Tester, dark : Bool) -> (Double, Double, Double, Double) {
-  let ground = if dark { 0x1A1A1AFFL } else { 0xFFFFFFFFL }
+  let want_tint = shell_ui::shell_palette_glass_tint(dark)
   let mut found = (-1.0, -1.0, -1.0, -1.0)
   for card in t.drawn() {
-    if card.ground == ground && card.w > 100.0 && card.h > 40.0 {
+    if card.glass is Some(g) && g.tint == want_tint && card.w > 100.0 && card.h > 40.0 {
       found = (card.x, card.y, card.w, card.radius)
     }
   }
@@ -154,13 +154,13 @@ test "Address popover: its rows follow its field with no hairline, light and dar
     }
     let (t2, store2) = ap_with_rows("newTab", false)
     debug_assert(tst_omni_items(store2).length() >= 2, "newTab: rows shown")
-    // (Zen's hairline right under the centered palette's 62pt field, 10pt in from either side)
+    // (hairline right under the centered palette's 62pt field, 16pt in from either side to align with the list)
     let (cx, cy, cw, _) = ap_card(t2, false)
     let mut rules = 0
     for d in t2.drawn() {
       if d.ground == 0x00000012L && d.h == 1.0 {
         rules += 1
-        debug_assert(d.y == cy + 62.0 && d.x == cx + 10.0 && d.w == cw - 20.0, "hairline at x=\{d.x} y=\{d.y} w=\{d.w}, card at \{cx},\{cy} \{cw} wide")
+        debug_assert(d.y == cy + 62.0 && d.x == cx + 16.0 && d.w == cw - 32.0, "hairline at x=\{d.x} y=\{d.y} w=\{d.w}, card at \{cx},\{cy} \{cw} wide")
       }
     }
     debug_assert(rules == 1, "the centered palette keeps Zen's one hairline under its field, got \{rules}")
@@ -214,19 +214,13 @@ test "Address popover: in a short window its first frame and its keyboard hints 
     // (its first frame with rows, before anything settles further)
     t.assert_shadow_clip(sigma=2.5, include_viewport=true, label="short window, first frame")
     debug_assert(t.contrast_faults().length() == 0, "contrast: " + t.contrast_faults().join("; "))
-    t.click(view::Role::Button, label="Keyboard Hints")
-    t.run_for(250.0)
+    debug_assert(t.query(view::Role::Button, label="Keyboard Hints") is None, "address popover must not show trailing info button")
     let mut card_h = 0.0
     for d in t.drawn() {
-      if d.ground == 0xFFFFFFFFL && d.w == 360.0 && d.radius == 12.0 { card_h = d.h }
+      if d.glass is Some(_) && d.w == 360.0 && d.radius == 12.0 { card_h = d.h }
     }
-    debug_assert(card_h > 0.0 && y + card_h <= 360.0 - 12.0 + 0.5, "the card, hints open, ends 12pt above the window's foot: top \{y}, \{card_h} tall")
-    let mut hint_rules = 0
-    for d in t.drawn() {
-      if d.ground == 0x00000012L && d.h == 1.0 && d.y > y { hint_rules += 1 }
-    }
-    debug_assert(hint_rules == 1, "the hints keep their own hairline in the popover, got \{hint_rules}")
-    t.assert_shadow_clip(sigma=2.5, include_viewport=true, label="short window, hints open")
+    debug_assert(card_h > 0.0 && y + card_h <= 360.0 - 12.0 + 0.5, "the card ends 12pt above the window's foot: top \{y}, \{card_h} tall")
+    t.assert_shadow_clip(sigma=2.5, include_viewport=true, label="short window")
     t.dispose()
   })
 }

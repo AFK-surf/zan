@@ -290,7 +290,7 @@ test "Import from Arc card: at the empty tab's bottom right once Arc is found; I
     debug_assert(ai_calls(c5, "arcImportScan").length() == 2, "another Profile: looked at again")
     t5.dispose()
     // Never over the ⌘T bar or past the window's edge: a narrow or low window, none.
-    for size in [(700.0, 440.0), (1000.0, 330.0), (290.0, 700.0)] {
+    for size in [(700.0, 400.0), (1000.0, 330.0), (290.0, 700.0)] {
       let c6 : Array[(String, String)] = []
       let (s6, t6) = ai_ntp(20715, false, c6, w=size.0, h=size.1)
       ai_answer(s6, "arcImportScan", true, ai_found)

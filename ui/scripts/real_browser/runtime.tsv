@@ -124,7 +124,6 @@ local	app-menu	Button/Hide Pinned Tabs of Work	0	activate	-
 local	app-menu	Button/Library	0	activate	-
 local	app-menu	Button/Zan Menu	0	activate	-
 local	app-menu	Region/Sidebar Context Menu	0	activate	-
-local	new-tab-page	Button/Keyboard Hints	0	activate	-
 local	new-tab-page	TextField/Search or Enter URL	0	activate	-
 local	settings-create	Button/About	0	activate	-
 local	settings-create	Button/Boosts	0	activate	-

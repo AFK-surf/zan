@@ -191,10 +191,9 @@ test "Arc Blank Page design-system surface: 3-stop gradient, Light/Dark contrast
       theme=lg::ui_theme,
     )
     t_short.draw()
-    t_short.click(view::Role::Button, label="Keyboard Hints")
-    t_short.draw()
+    debug_assert(t_short.query(view::Role::Button, label="Keyboard Hints") is None, "NTP field must not show trailing info button")
     let (_cx, cy, _cw, ch) = t_short.get(view::Role::Region, label="Command Bar").rect
-    debug_assert(cy + ch <= 240.5, "short 320x240 NTP card with Keyboard Hints must fit inside viewport (got bottom=\{cy + ch})")
+    debug_assert(cy + ch <= 240.5, "short 320x240 NTP card must fit inside viewport (got bottom=\{cy + ch})")
     t_short.dispose()
   })
 }
@@ -237,24 +236,26 @@ test "Arc Blank Page per-surface dark_by paints Dark Command Bar (0x1A1A1AFF) ev
     t.draw()
     let (rx, ry, rw, rh) = t.get(view::Role::Region, label="Command Bar").rect
     let mut saw_dark_card = false
-    for dr in t.drawn_rects() {
-      let (dx, dy, dw, dh, fill) = dr
-      if (dx - rx).abs() < 2.0 && (dy - ry).abs() < 2.0 && (dw - rw).abs() < 2.0 && (dh - rh).abs() < 2.0 && fill == 0x1A1A1AFFL {
-        saw_dark_card = true
+    for d in t.drawn() {
+      if (d.x - rx).abs() < 2.0 && (d.y - ry).abs() < 2.0 && (d.w - rw).abs() < 2.0 && (d.h - rh).abs() < 2.0 {
+        if d.glass is Some(g) && g.tint == shell_palette_glass_tint(true) {
+          saw_dark_card = true
+        }
       }
     }
-    debug_assert(!lg::is_dark() && saw_dark_card, "Dark surface must paint Command Bar ground 0x1A1A1AFF even when global lg::is_dark() is false")
+    debug_assert(!lg::is_dark() && saw_dark_card, "Dark surface must paint Command Bar dark glass tint even when global lg::is_dark() is false")
     debug_assert(t.contrast_faults().length() == 0, "per-surface Dark Command Bar contrast_faults == 0 under global Light")
     dark_sig.set(false)
     t.draw()
     let mut saw_light_card = false
-    for dr in t.drawn_rects() {
-      let (dx, dy, dw, dh, fill) = dr
-      if (dx - rx).abs() < 2.0 && (dy - ry).abs() < 2.0 && (dw - rw).abs() < 2.0 && (dh - rh).abs() < 2.0 && fill == 0xFFFFFFFFL {
-        saw_light_card = true
+    for d in t.drawn() {
+      if (d.x - rx).abs() < 2.0 && (d.y - ry).abs() < 2.0 && (d.w - rw).abs() < 2.0 && (d.h - rh).abs() < 2.0 {
+        if d.glass is Some(g) && g.tint == shell_palette_glass_tint(false) {
+          saw_light_card = true
+        }
       }
     }
-    debug_assert(saw_light_card && t.contrast_faults().length() == 0, "flipping per-surface dark_sig to false restores Light 0xFFFFFFFF with contrast=0")
+    debug_assert(saw_light_card && t.contrast_faults().length() == 0, "flipping per-surface dark_sig to false restores Light glass tint with contrast=0")
     t.dispose()
 
     // PR #164 R1 P2/P3: Dark NTP with 20 scrolled rows + Keyboard Hints focused under global Light keeps white scrollbar thumb (0xFFFFFF42) and dark focus ring (0x0A84FF)!
@@ -309,23 +310,6 @@ test "Arc Blank Page per-surface dark_by paints Dark Command Bar (0x1A1A1AFF) ev
     let after_thumb = thumb_colors()
     debug_assert(before_thumb != "" && before_thumb == after_thumb, "dark surface scrollbar thumb must keep surface ink under global Light (before=\{before_thumb}, after=\{after_thumb})")
     ui::set_pointing(None)
-    t20.click(view::Role::TextField, label="Search or Enter URL")
-    t20.tab()
-    t20.draw()
-    let (hx, hy, hw, hh) = t20.get(view::Role::Button, label="Keyboard Hints").rect
-    let mut saw_dark_ring = false
-    let mut saw_light_ring = false
-    for v in t20.drawn_instances() {
-      if (v[0] + v[2] / 2.0 - (hx + hw / 2.0)).abs() < 1.0 &&
-          (v[1] + v[3] / 2.0 - (hy + hh / 2.0)).abs() < 1.0 &&
-          v[2] >= 32.0 {
-        let ch_byte = fn(k : Int) { (v[k] * 255.0).round().to_int64() }
-        let col = (ch_byte(12) << 24) | (ch_byte(13) << 16) | (ch_byte(14) << 8) | ch_byte(15)
-        if col == 0x0A84FFFFL { saw_dark_ring = true }
-        if col == 0x007AFFFFL { saw_light_ring = true }
-      }
-    }
-    debug_assert(saw_dark_ring && !saw_light_ring, "dark surface Keyboard Hints focus ring must stay 0x0A84FF under global Light")
     t20.dispose()
 
     // PR #164 R2 P3: Command Bar result row keyboard focus ring keeps surface accent (0x0091FF dark / 0x0088FF light) under opposite global theme!
@@ -547,7 +531,7 @@ test "shell_ui zero-global-theme: Settings pane+shadow, sidebar mount isolation,
         let side = i
         let _ = root.box(fn(branch : view::View) -> Unit {
           lg::provide_dark_by(branch, fn() { Some(if side == 0 { !flip.get() } else { flip.get() }) })
-          let _ = shell_palette_panel(branch, fn() { 176.0 }, rests=fn() { (0.0, 0.0) }, fn(card : view::View) -> Unit {
+          let _ = shell_palette_panel(branch, fn() { 176.0 }, rests=fn() { (0.0, 0.0) }, frosted=true, fn(card : view::View) -> Unit {
             let _ = card.height(view::Live::Is(Some(80.0)))
             shell_palette_rule(card)
           })
@@ -560,12 +544,12 @@ test "shell_ui zero-global-theme: Settings pane+shadow, sidebar mount isolation,
       let mut rp = 0L
       let mut lr = 0L
       let mut rr = 0L
-      for r in t_sib.drawn_rects() {
-        if r.4 == 0x1A1A1AFFL || r.4 == 0xFFFFFFFFL {
-          if r.0 < 100.0 { lp = r.4 } else { rp = r.4 }
+      for d in t_sib.drawn() {
+        if d.glass is Some(g) && (g.tint == shell_palette_glass_tint(true) || g.tint == shell_palette_glass_tint(false)) {
+          if d.x < 100.0 { lp = g.tint } else { rp = g.tint }
         }
-        if r.2 > 100.0 && r.3 == 1.0 {
-          if r.0 < 100.0 { lr = r.4 } else { rr = r.4 }
+        if d.w > 100.0 && d.h == 1.0 {
+          if d.x < 100.0 { lr = d.ground } else { rr = d.ground }
         }
       }
       (lp, rp, lr, rr)
@@ -578,8 +562,8 @@ test "shell_ui zero-global-theme: Settings pane+shadow, sidebar mount isolation,
     t_sib.dispose()
     lg::set_dark(None)
     debug_assert(
-      sib_before == (0x1A1A1AFFL, 0xFFFFFFFFL, 0xFFFFFF14L, 0x00000012L) &&
-        sib_flipped == (0xFFFFFFFFL, 0x1A1A1AFFL, 0x00000012L, 0xFFFFFF14L) &&
+      sib_before == (shell_palette_glass_tint(true), shell_palette_glass_tint(false), 0xFFFFFF14L, 0x00000012L) &&
+        sib_flipped == (shell_palette_glass_tint(false), shell_palette_glass_tint(true), 0x00000012L, 0xFFFFFF14L) &&
         sib_after == sib_flipped,
       "sibling palette panels/rules with omitted dark_by must follow lg::provide_dark_by and ignore global lg::set_dark",
     )
@@ -595,7 +579,7 @@ test "shell_ui zero-global-theme: Settings pane+shadow, sidebar mount isolation,
           if side == 0 {
             lg::provide_dark(branch, Some(false))
           }
-          let _ = shell_palette_panel(branch, fn() { 176.0 }, rests=fn() { (0.0, 0.0) }, dark_by=fn() { if side == 0 { !flip2.get() } else { flip2.get() } }, fn(card : view::View) -> Unit {
+          let _ = shell_palette_panel(branch, fn() { 176.0 }, rests=fn() { (0.0, 0.0) }, dark_by=fn() { if side == 0 { !flip2.get() } else { flip2.get() } }, frosted=true, fn(card : view::View) -> Unit {
             let _ = card.height(view::Live::Is(Some(80.0)))
             shell_palette_rule(card)
           })
@@ -608,12 +592,12 @@ test "shell_ui zero-global-theme: Settings pane+shadow, sidebar mount isolation,
       let mut rp = 0L
       let mut lr = 0L
       let mut rr = 0L
-      for r in t_exp.drawn_rects() {
-        if r.4 == 0x1A1A1AFFL || r.4 == 0xFFFFFFFFL {
-          if r.0 < 100.0 { lp = r.4 } else { rp = r.4 }
+      for d in t_exp.drawn() {
+        if d.glass is Some(g) && (g.tint == shell_palette_glass_tint(true) || g.tint == shell_palette_glass_tint(false)) {
+          if d.x < 100.0 { lp = g.tint } else { rp = g.tint }
         }
-        if r.2 > 100.0 && r.3 == 1.0 {
-          if r.0 < 100.0 { lr = r.4 } else { rr = r.4 }
+        if d.w > 100.0 && d.h == 1.0 {
+          if d.x < 100.0 { lr = d.ground } else { rr = d.ground }
         }
       }
       (lp, rp, lr, rr)
@@ -626,8 +610,8 @@ test "shell_ui zero-global-theme: Settings pane+shadow, sidebar mount isolation,
     t_exp.dispose()
     lg::set_dark(None)
     debug_assert(
-      exp_before == (0x1A1A1AFFL, 0xFFFFFFFFL, 0xFFFFFF14L, 0x00000012L) &&
-        exp_flipped == (0xFFFFFFFFL, 0x1A1A1AFFL, 0x00000012L, 0xFFFFFF14L) &&
+      exp_before == (shell_palette_glass_tint(true), shell_palette_glass_tint(false), 0xFFFFFF14L, 0x00000012L) &&
+        exp_flipped == (shell_palette_glass_tint(false), shell_palette_glass_tint(true), 0x00000012L, 0xFFFFFF14L) &&
         exp_after == exp_flipped,
       "explicit dark_by on shell_palette_panel must provide dark theme to default child controls",
     )

@@ -519,6 +519,20 @@ fn ov_omni_own_first(matches : Array[OmniMatchItem]) -> Array[OmniMatchItem] {
   own
 }
 
+/// Returns the Space name when `tab_space_id` belongs to a different Space than `active_space_id`,
+/// or "" when the tab is in the active Space (or space metadata is unavailable).
+fn zan_other_space_name(snap : SidebarSnapshot, active_space_id : String, tab_space_id : String) -> String {
+  if tab_space_id == "" || active_space_id == "" || tab_space_id == active_space_id {
+    return ""
+  }
+  for sp in snap.spaces {
+    if sp.id == tab_space_id {
+      return sp.name
+    }
+  }
+  ""
+}
+
 fn ov_build_omnibox_base_for_query(
   store : SidebarStore,
   q : String,
@@ -529,6 +543,8 @@ fn ov_build_omnibox_base_for_query(
   let trimmed = q.trim()
   let ql = ov_ascii_lower(trimmed)
   let snap = store.snapshot.get()
+  let active_sp = store.active_space_id.get()
+  let eff_space = if active_sp != "" { active_sp } else { snap.active_space_id }
   let items : Array[proto::OmniSuggestItem] = []
   let sm_items : Array[OmniSmItem] = []
   let seen_urls : Map[String, Bool] = Map::new()
@@ -545,12 +561,13 @@ fn ov_build_omnibox_base_for_query(
     let title = tab_display_title(t)
     if ql == "" || ov_contains_ci(title, ql) || ov_contains_ci(t.url, ql) {
       let tid_s = t.id.to_string()
+      let other_space = zan_other_space_name(snap, eff_space, t.space_id)
       items.push(proto::OmniSuggestItem::{
         category: proto::OmniSuggestCategory::SwitchTab,
         title,
         url: t.url,
         subtitle: t.url,
-        badge_label: "Switch to tab",
+        badge_label: if other_space != "" { other_space } else { "Switch to Tab" },
         section_title: "Open Tabs",
         tab_id: tid_s,
         visits: 1,

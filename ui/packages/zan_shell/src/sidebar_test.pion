@@ -3125,28 +3125,17 @@ test "Omnibox selected contrast (T0/T100 Light+Dark), Ctrl+T built-in commands, 
     t2.draw()
     t2.run_for(200.0)
     t2.draw()
-    t2.act(view::Role::Button, view::Action::Activate, label="Keyboard Hints")
-    t2.draw()
-    t2.run_for(200.0)
-    t2.draw()
-    // Verify Keyboard Hints footer stays strictly inside 545pt, 400pt, AND 200pt viewports
+    debug_assert(t2.query(view::Role::Button, label="Keyboard Hints") is None, "newTab field must not show trailing info button")
+    // Verify the palette card stays strictly inside 545pt, 400pt, AND 200pt viewports
     // (proving the scrollable rows container never overflows the window):
     for vh in [545.0, 400.0, 200.0] {
       t2.resize(1000.0, vh)
       t2.draw()
       t2.run_for(200.0)
       t2.draw()
-      let mut hints_checked = 0
-      for wd in t2.drawn_words_found() {
-        let (d, _, _, txt, _) = wd
-        if txt == "Navigate" || txt == "Open" || txt == "Esc" || txt == "Close" {
-          debug_assert(d.y + d.h <= vh, "Keyboard Hints must stay inside viewport h=" + vh.to_string() + ": " + txt + " bottom=" + (d.y + d.h).to_string())
-          hints_checked = hints_checked + 1
-        }
-      }
-      debug_assert(hints_checked == 4, "Expected all 4 Keyboard Hints labels inside viewport h=" + vh.to_string() + ", got " + hints_checked.to_string())
+      let (_, cy, _, ch) = t2.get(view::Role::Region, label="Omnibox Suggestions").rect
+      debug_assert(cy + ch <= vh + 0.5, "palette card must stay inside viewport h=" + vh.to_string() + ": bottom=" + (cy + ch).to_string())
     }
-    t2.act(view::Role::Button, view::Action::Activate, label="Hide Keyboard Hints")
     t2.resize(1000.0, 200.0)
     t2.draw()
     t2.run_for(200.0)
@@ -6144,21 +6133,24 @@ test "PR #155 - per-surface dark_by isolates dark overlay card from light sideba
       ov.run_for(400.0)
       ov.draw()
       let (x, y, w, h) = ov.get(view::Role::Region, label="Omnibox Suggestions").rect
-      for dr in ov.drawn_rects() {
-        let (dx, dy, dw, dh, c) = dr
-        if (x - dx).abs() < 2.0 && (y - dy).abs() < 2.0 && (w - dw).abs() < 2.0 && (h - dh).abs() < 2.0 &&
-        (c == 0x1A1A1AFFL || c == 0xFFFFFFFFL) {
-          return c
+      let dark_tint = shell_ui::shell_palette_glass_tint(true)
+      let light_tint = shell_ui::shell_palette_glass_tint(false)
+      for d in ov.drawn() {
+        if (x - d.x).abs() < 2.0 && (y - d.y).abs() < 2.0 && (w - d.w).abs() < 2.0 && (h - d.h).abs() < 2.0 {
+          if d.glass is Some(g) && (g.tint == dark_tint || g.tint == light_tint) {
+            return g.tint
+          }
         }
       }
       0L
     }
+    let want_dark_tint = shell_ui::shell_palette_glass_tint(true)
     let g0 = card_ground()
-    debug_assert(g0 == 0x1A1A1AFFL, "initial dark overlay card must be 0x1A1A1AFF (got \{g0})")
+    debug_assert(g0 == want_dark_tint, "initial dark overlay card must use dark frosted tint (got \{g0})")
     // Flipping sidebar B to light updates global lg::set_dark(false), but dark overlay A must keep dark card & zero contrast faults!
     b.apply_snapshot(parse_snapshot_json("{\"darkMode\":false}"))
     let g1 = card_ground()
-    debug_assert(g1 == 0x1A1A1AFFL, "overlay card must stay dark 0x1A1A1AFF after sidebar flips light (got \{g1})")
+    debug_assert(g1 == want_dark_tint, "overlay card must stay dark frosted tint after sidebar flips light (got \{g1})")
     let faults = ov.contrast_faults()
     debug_assert(faults.length() == 0, "dark overlay must have zero contrast faults when another surface flips light: " + faults.join(" | "))
     ov.dispose()

@@ -5159,8 +5159,9 @@ fn palette_rows(items : Array[proto::OmniSuggestItem]) -> Array[ShellOmniboxRow]
     if r.section_header != "" {
       section = proto::omni_suggest_utf8_lower(r.section_header)
     }
+    let keep_tab_badge = r.kind is proto::OmniSuggestCategory::SwitchTab
     let badge = proto::omni_suggest_utf8_lower(r.badge_label)
-    let redundant = badge == "" || section.contains(badge) || badge.contains(section) && section != ""
+    let redundant = !keep_tab_badge && (badge == "" || section.contains(badge) || badge.contains(section) && section != "")
     out.push(ShellOmniboxRow::{
       ..r,
       badge_label: if redundant { "" } else { r.badge_label },
@@ -5170,11 +5171,15 @@ fn palette_rows(items : Array[proto::OmniSuggestItem]) -> Array[ShellOmniboxRow]
   out
 }
 
-///| The trailing action a palette row names: an open tab always says "Switch to Tab" (Arc); a command shows its
-///| shortcut instead; any other row names what Enter does only while it is the selected one.
-fn omnibox_row_action(kind : proto::OmniSuggestCategory, selected : Bool) -> String {
-  match kind {
-    proto::OmniSuggestCategory::SwitchTab => "Switch to Tab"
+///| The trailing action a palette row names: an open tab in the current Space says "Switch to Tab", while an open tab
+///| in another Space shows that Space's name (Arc); a command shows its shortcut instead; any other row names what
+///| Enter does only while it is the selected one.
+fn omnibox_row_action(row : ShellOmniboxRow, selected : Bool) -> String {
+  match row.kind {
+    proto::OmniSuggestCategory::SwitchTab => {
+      let b = row.badge_label.trim()
+      if b != "" && b != "Tab" && b != "Switch to tab" { b } else { "Switch to Tab" }
+    }
     proto::OmniSuggestCategory::Action => ""
     _ if !selected => ""
     proto::OmniSuggestCategory::Calc => "Copy"
@@ -5260,16 +5265,13 @@ pub fn build_omnibox_palette(
         let pal_w = fn() -> Double {
           match placed_in(layer) {
             Some((_, _, aw)) => aw
-            None => {
-              let w = column_w()
-              dmath::max(dmath::min(w / 1.5, 750.0), dmath::min(0.9 * w, 682.0))
-            }
+            None => shell_centered_palette_w(column_w())
           }
         }
         let pal_left = fn() -> Double {
           match placed_in(layer) {
             Some((x, _, _)) => x
-            None => column_left() + (column_w() - pal_w()) / 2.0
+            None => shell_centered_palette_left(column_left(), column_w())
           }
         }
         let pal_top = fn() -> Double {
@@ -5305,8 +5307,9 @@ pub fn build_omnibox_palette(
             pal_w,
             rests=fn() { (pal_left(), pal_top()) },
             enters=rise,
-            radius=if anchored { ADDRESS_POPOVER_RADIUS } else { 15.0 },
+            radius=if anchored { ADDRESS_POPOVER_RADIUS } else { SHELL_PALETTE_CENTERED_RADIUS },
             halo=anchored,
+            frosted=true,
             dark_by=model.dark,
             outer=fn(glass : view::View) -> Unit {
               omni_panel_ref.v = Some(glass)
@@ -5436,7 +5439,7 @@ pub fn build_omnibox_palette(
                           detail: fn() {
                             if is_tab() || is_glyph() { "" } else { let (host, rest) = shell_url_parts(row_sig.get().subtitle); let shown = host + rest; if shown == "" { "" } else { "— " + shown } }
                           },
-                          action: fn() { omnibox_row_action(kind(), is_sel()) },
+                          action: fn() { omnibox_row_action(row_sig.get(), is_sel()) },
                           // A command row (Cmd+K's catalog) shows its shortcut, as in the Command Bar.
                           hint: fn() { if kind() is proto::OmniSuggestCategory::Action { row_sig.get().subtitle } else { "" } },
                           leading: fn(lead : view::View, selected : () -> Bool) -> Unit {
