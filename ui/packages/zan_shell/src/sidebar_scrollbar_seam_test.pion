@@ -208,8 +208,10 @@ fn collect_foreground_boxes(t : ui::Tester, surface_w : Double) -> Array[(Double
     if card.alpha <= 0.01 || card.w <= 0.5 || card.h <= 0.5 { continue }
     let painted = card.ground != 0L || card.words != "" || card.runs.length() > 0 || card.shadow.2 != 0L || card.halo.1 != 0L
     if !painted { continue }
-    // Skip full-surface frame background layers (covering entire surface_w x 760).
+    // Skip full-surface frame background layers (covering entire surface_w x 760), and the full-height ground of what
+    // takes the whole sidebar's place inside the seam (the Library's: 235pt wide beside a 9pt seam, as with none).
     if card.x <= 0.5 && card.w >= surface_w - 0.5 && card.h >= 759.0 { continue }
+    if card.x <= 0.5 && (card.w - 235.0).abs() <= 0.5 && card.h >= 759.0 { continue }
     // Skip scrollbar thumb.
     if (card.w - 3.0).abs() < 0.1 && (card.radius - 1.5).abs() < 0.1 && card.h >= 28.0 { continue }
     out.push((card.x, card.w, card.y, card.h))

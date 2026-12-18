@@ -561,7 +561,7 @@ test "Stage 3A R2 probes: same-profile Space/Folder scoping, 240x480 8-favorites
     t_short.click(view::Role::Button, label="Library")
     t_short.run_for(400.0)
     let (_, py, _, ph) = t_short.get(view::Role::Group, label="Library").rect
-    debug_assert(py >= 0.0 && py + ph <= sy && t_short.query(view::Role::Button, label="All Downloads") is None, "the Library stays inside 240x480, above the foot, with no All Downloads")
+    debug_assert(py >= 0.0 && py + ph <= 480.0 && py + ph > sy && t_short.query(view::Role::Button, label="All Downloads") is None, "the Library stays inside 240x480, in the sidebar's place, with no All Downloads")
     t_short.key(ui::key_escape)
     t_short.run_for(400.0)
 

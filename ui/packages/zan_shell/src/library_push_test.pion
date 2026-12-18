@@ -47,7 +47,7 @@ test "Library push: a 240pt sidebar asks the host for the 176pt it lacks of 416p
     t.click(view::Role::Button, label="Boosts")
     t.run_for(300.0)
     debug_assert(lib_push_calls(calls).length() == 1, "one ask while it stays open: " + calls.join(" "))
-    t.click(view::Role::Button, label="Back to Tabs")
+    t.click(view::Role::Button, label="Library")
     t.run_for(50.0)
     debug_assert(lib_push_calls(calls) == ["setSidebarPush:{\"extra\":176}", "setSidebarPush:{\"extra\":0}"], "the page comes back as the Library closes: " + calls.join(" "))
     debug_assert(store.library_push.get() == 176, "the Library keeps its width while it goes")
@@ -115,10 +115,10 @@ test "Library push: while the host shows the push (the surface 416pt, the sideba
     debug_assert(lib_push_calls(calls) == ["setSidebarPush:{\"extra\":176}"], "asked for what it lacks of its docked width: " + calls.join(" "))
     let (lx, _, lw, _) = t.get(view::Role::Group, label="Library").rect
     debug_assert(lx == 0.0 && lw == 416.0, "the Library across the surface (\{lx} \{lw})")
-    for lbl in ["Toggle Sidebar", "Library", "Create New"] {
-      let (bx, _, bw, _) = t.get(view::Role::Button, label=lbl).rect
-      debug_assert(bx + bw <= 240.0, "'\{lbl}' still inside the docked sidebar under it (\{bx} \{bw})")
-    }
+    // (of the sidebar only the way out of the Library is left, where a 240pt sidebar has it)
+    let (bx, _, bw, _) = t.get(view::Role::Button, label="Library").rect
+    debug_assert(bx + bw <= 240.0, "'Library' still inside the docked sidebar (\{bx} \{bw})")
+    debug_assert(t.query(view::Role::Button, label="Toggle Sidebar") is None && t.query(view::Role::Button, label="Create New") is None, "the top row and the foot's other buttons gone under it")
     fd_audit(t, "library pushed 416")
     t.dispose()
   })

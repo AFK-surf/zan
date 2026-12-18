@@ -4921,7 +4921,7 @@ fn build_sidebar_contents(
 
   // 5. Space bar: optional host leading pill(s), the Spaces' icons in the center (the active one in its color), and
   //    trailing search/action icon(s) on the right — one clean 40pt row.
-  build_space_carousel_bar(outer, model, emit, leading_slot=bar_leading_slot, trailing_slot=bar_trailing_slot, reserved=bar_reserved, bar_inset=bar_inset, trailing_seam=trailing_seam, swipe~)
+  build_space_carousel_bar(outer, model, emit, leading_slot=bar_leading_slot, trailing_slot=bar_trailing_slot, reserved=bar_reserved, bar_inset=bar_inset, trailing_seam=trailing_seam, swipe~, covered~)
 
   // 6. The held tab row, drawn last over the whole sidebar (outside the tab list's clip).
   build_tab_drag_ghost(outer, model, dr)
@@ -5085,8 +5085,14 @@ fn build_space_carousel_bar(
   bar_inset~ : () -> Double = fn() { SP_0 },
   trailing_seam~ : () -> Double = fn() { SP_0 },
   swipe~ : Option[ShellSpaceSwipe] = None,
+  covered~ : () -> Bool = fn() { false },
 ) -> Unit {
   let tips = space_tips_new()
+  // (under a cover only the leading button stays: the Spaces and the trailing buttons go with the sidebar)
+  let gives_up = fn(v : view::View) -> Unit {
+    let shown = shell_fade(v, fn() { !covered() }, duration_ms=120.0)
+    let _ = v.presses(view::Live::By(fn() { !covered() })).in_use(view::Live::By(fn() { !covered() })).hides(view::Live::By(covered)).alpha(view::Live::By(shown))
+  }
   let _ = sb.box(fn(bar : view::View) -> Unit {
     let _ = bar
     .row(view::Live::Is(true))
@@ -5110,6 +5116,7 @@ fn build_space_carousel_bar(
       .row(view::Live::Is(true))
       .lines_up(view::Live::Is(Some(view::Along::Middle)))
       .lies_along(view::Live::Is(view::Lies::Middle))
+      gives_up(strip)
       // (the room between the host's buttons: every Space's icon, centered when all fit, horizontally scrollable beyond)
       let room = fn() -> Double {
         let ww = strip.window_w()
@@ -5120,6 +5127,7 @@ fn build_space_carousel_bar(
     })
     let _ = bar.box(fn(right : view::View) -> Unit {
       let _ = right.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(SP_0)).rigid()
+      gives_up(right)
       match trailing_slot {
         Some(cb) => cb(right)
         None => ()
@@ -5472,12 +5480,16 @@ pub fn build_omnibox_palette(
   })
 }
 
-///| What the host lays over the sidebar between its top row and its foot's bar (the Library): while `on`, all it covers
-///| takes no press, no keyboard focus and is read out by none; `build` makes it in its slot (as wide as the sidebar),
-///| told where the top row ends down from the sidebar's top.
+///| What the host lays over the whole sidebar in its place (the Library, as Arc's): while `on`, the sidebar's top row
+///| (its toggle, Back / Forward / Reload, what the host put in it), its address, its rows, and its foot's Spaces and
+///| trailing buttons are not shown, take no press, no keyboard focus and are read out by none; only the foot's leading
+///| button stays, over the cover (the way out of it). `build` makes it in its slot (as wide as the sidebar, from the
+///| sidebar's top inset to its foot), told how far down from the sidebar's top the slot starts and the top row it
+///| lies over: the room over its buttons (down to the traffic lights' middle line, where the window has them) and
+///| the height of the buttons' own row under that.
 pub struct ShellCover {
   pub on : () -> Bool
-  pub build : (view::View, () -> Double) -> Unit
+  pub build : (view::View, () -> Double, () -> (Double, Double)) -> Unit
 }
 
 ///| building a page column. Reuses the exact Space-tinted frame ground,
@@ -5652,6 +5664,10 @@ pub fn build_embedded_sidebar(
         }))
         .moves_window(view::Live::Is(true))
         .says(view::Live::Is(Some(view::said(view::Role::Toolbar, label="Browser Toolbar"))))
+        // (given up to what the host lays over the sidebar: ShellCover)
+        .presses(view::Live::By(fn() { !covered() }))
+        .in_use(view::Live::By(fn() { !covered() }))
+        .hides(view::Live::By(covered))
 
         // (what the host puts before the sidebar toggle: Zen's `...` app menu button)
         match top_leading_slot {
@@ -5684,16 +5700,17 @@ pub fn build_embedded_sidebar(
               spacer.reacts(fn() {
                 let buttons = extra_right()
                 let trailing = eff_trailing_inset() + (if buttons > 0.0 { buttons } else { 0.0 })
-                ((root.window_w() - eff_trailing_seam(), eff_leading_inset(), eff_top_inset(), trailing), extra_left(), toolbar_height() + lights_pad())
-              }, fn(state : ((Double, Double, Double, Double), Double, Double)) -> Unit {
-                let (quad, ext_l, row_h) = state
+                ((root.window_w() - eff_trailing_seam(), eff_leading_inset(), eff_top_inset(), trailing), extra_left(), toolbar_height() + lights_pad(), covered())
+              }, fn(state : ((Double, Double, Double, Double), Double, Double, Bool)) -> Unit {
+                let (quad, ext_l, row_h, under_cover) = state
                 let (ww, inset, top_y, ext_r) = quad
                 let eff_w = if ww > 0.0 { ww } else { 240.0 }
                 let lead = if inset > SP_8 { inset } else { SP_8 }
                 // Drag strip spans the empty space between Toggle Sidebar (32pt, after what `top_leading_slot` holds: `top_leading_reserved`) and Back/Forward/Reload (3 * 32pt = 96pt) plus any inline extension buttons.
                 let rx = lead + (if ext_l > 0.0 { ext_l } else { 0.0 }) + SP_32
                 let reserved_right = SP_32 * 3.0 + ext_r
-                let rw = if eff_w > rx + reserved_right { eff_w - rx - reserved_right } else { 0.0 }
+                // (no strip under a cover: what the cover puts on this row takes its own presses)
+                let rw = if !under_cover && eff_w > rx + reserved_right { eff_w - rx - reserved_right } else { 0.0 }
                 report_drag(rx, top_y, rw, row_h)
               })
             }
@@ -5770,12 +5787,12 @@ pub fn build_embedded_sidebar(
           sidebar_paper=sidebar_paper,
           windows_flyout=windows_flyout,
           covered=covered,
-          // (the cover reaches out over the sidebar's own edges, from where its top row ends down to the foot's bar)
+          // (the cover reaches out over the sidebar's own edges, from its top row down to its foot)
           cover_slot=match cover {
             Some(c) => Some(fn(outer : view::View) -> Unit {
               let _ = outer.box(fn(slot : view::View) -> Unit {
-                let _ = slot.over_at(view::Live::By(fn() { (Some(SP_0 - SP_8), Some(SP_0), Some(SP_0 - eff_trailing_inset()), Some(SP_32 + SP_4)) }))
-                (c.build)(slot, fn() { eff_top_inset() + toolbar_height() + lights_pad() + SP_4 })
+                let _ = slot.over_at(view::Live::By(fn() { (Some(SP_0 - SP_8), Some(SP_0 - (toolbar_height() + lights_pad() + SP_4)), Some(SP_0 - eff_trailing_inset()), Some(SP_0 - SP_6)) }))
+                (c.build)(slot, eff_top_inset, fn() { (lights_pad(), toolbar_height()) })
               })
             })
             None => None
