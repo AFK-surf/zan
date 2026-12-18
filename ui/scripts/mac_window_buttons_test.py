@@ -82,6 +82,11 @@ struct ZanShellView : views::WidgetObserver {
   ~ZanShellView() override;
   base::WeakPtrFactory<ZanShellView> weak_factory_{this};
   BUTTON_MEMBERS
+  struct Resettable {
+    void reset() {}
+    void Reset() {}
+  } content_window_drag_, multi_contents_view_observation_;
+  void* multi_contents_view_ = nullptr;
   struct Observation {
     views::Widget* widget;
     const views::Widget* GetSource() const { return widget; }
