@@ -436,6 +436,23 @@ bool TryHandleBrowserShortcut(const BrowserWindowInterface* browser,
   return handler.Run(action) || block_fallback;
 }
 
+bool TryHandleSpaceShortcut(const BrowserWindowInterface* browser, int index) {
+  const std::string action = SpaceShortcutAction(index);
+  if (!browser || action.empty() || !IsShellEnabled() || g_bypass_depth > 0) {
+    return false;
+  }
+  const BrowserWindowInterface* target = GetHostForMemberBrowser(browser);
+  if (!target) {
+    target = browser;
+  }
+  auto it = ShortcutHandlerMap().find(target);
+  if (it == ShortcutHandlerMap().end() || !it->second.handler) {
+    return false;
+  }
+  ShortcutHandler handler = it->second.handler;
+  return handler.Run(action);
+}
+
 uint64_t RegisterToastHandler(const BrowserWindowInterface* browser,
                               ToastHandler handler) {
   if (!browser || !handler) {

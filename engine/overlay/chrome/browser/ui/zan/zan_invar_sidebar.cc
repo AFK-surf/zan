@@ -6367,10 +6367,17 @@ base::DictValue ZanInvarSidebar::BuildSnapshot() const {
   }
   snap.Set("profiles", std::move(profiles_out));
 
+  const bool space_keys = SpaceShortcutsAvailable();
   base::ListValue spaces_out;
   for (const base::Value& item : cached_spaces_) {
     if (const base::DictValue* sp = item.GetIfDict()) {
       base::DictValue out;
+      // (the keys HandleSelectSpaceShortcut answers, by the same count)
+      if (std::string keys = SpaceShortcutLabel(
+              static_cast<int>(spaces_out.size()), BUILDFLAG(IS_MAC));
+          space_keys && !keys.empty()) {
+        out.Set("shortcut", std::move(keys));
+      }
       if (const std::string* id = sp->FindString("id")) {
         out.Set("id", *id);
       }
@@ -6977,6 +6984,35 @@ bool ZanInvarSidebar::HandleCloseTabWithPolicy(
       }
       return true;
     }
+  }
+  return false;
+}
+
+bool ZanInvarSidebar::SpaceShortcutsAvailable() const {
+  Profile* profile = browser_ ? browser_->GetProfile() : nullptr;
+  return profile && !profile->IsOffTheRecord() && !profile->IsGuestSession();
+}
+
+bool ZanInvarSidebar::HandleSelectSpaceShortcut(int index) {
+  if (!SpaceShortcutsAvailable()) {
+    return false;
+  }
+  int at = 0;
+  for (const base::Value& item : cached_spaces_) {
+    const base::DictValue* sp = item.GetIfDict();
+    if (!sp || at++ != index) {
+      continue;
+    }
+    const std::string* id = sp->FindString("id");
+    if (!id || id->empty()) {
+      return false;
+    }
+    base::DictValue params;
+    params.Set("id", EffectiveSpaceProfileId(*sp));
+    params.Set("spaceId", *id);
+    HandleInvokeJson(0, 0, "showProfileInWindow",
+                     base::WriteJson(params).value_or("{}"));
+    return true;
   }
   return false;
 }

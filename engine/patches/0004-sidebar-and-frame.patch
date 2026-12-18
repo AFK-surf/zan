@@ -87,7 +87,7 @@ index c5d86ed07676b4a91959662c14c6c4ce0cf7cc82..55919a2ba686fff199a90af6d8c12c26
      ":contents_container_view",
      ":contents_separator",
 diff --git a/chrome/browser/ui/views/frame/browser_view.cc b/chrome/browser/ui/views/frame/browser_view.cc
-index 12c6d09eab416c302c88c92a849fdfd3ae07145c..cd598b1118b817d0e22c616c57e416f71e65159e 100644
+index 12c6d09eab416c302c88c92a849fdfd3ae07145c..a243469d6705a40a9b924e0cab20b6efd8d535e9 100644
 --- a/chrome/browser/ui/views/frame/browser_view.cc
 +++ b/chrome/browser/ui/views/frame/browser_view.cc
 @@ -3,6 +3,14 @@
@@ -564,7 +564,7 @@ index 12c6d09eab416c302c88c92a849fdfd3ae07145c..cd598b1118b817d0e22c616c57e416f7
  
    EnsureFocusOrder();
  
-@@ -5163,6 +5438,32 @@ bool BrowserView::AcceleratorPressed(const ui::Accelerator& accelerator) {
+@@ -5163,6 +5438,47 @@ bool BrowserView::AcceleratorPressed(const ui::Accelerator& accelerator) {
    }
  #endif
  
@@ -574,6 +574,21 @@ index 12c6d09eab416c302c88c92a849fdfd3ae07145c..cd598b1118b817d0e22c616c57e416f7
 +  // Host's command_updater instead of the active Route D Member's profile).
 +  if (zan::IsShellEnabled() && !IsRunningInForcedAppMode() &&
 +      browser()->GetType() == BrowserWindowInterface::Type::TYPE_NORMAL) {
++    // ZAN_SPACE_SHORTCUTS: the keys of the window's Nth Space have no command
++    // id of Chromium's; all nine are Zan's, whether or not a Space answers.
++    if (const int space =
++            zan::SpaceShortcutIndex(accelerator.key_code(), ui::VKEY_1);
++        space >= 0 &&
++        accelerator ==
++            ui::Accelerator(accelerator.key_code(),
++                            zan::SpaceShortcutModifier(BUILDFLAG(IS_MAC),
++                                                       ui::EF_CONTROL_DOWN,
++                                                       ui::EF_ALT_DOWN))) {
++      if (!accelerator.IsRepeat()) {
++        zan::TryHandleSpaceShortcut(browser_, space);
++      }
++      return true;
++    }
 +    if (auto it = accelerator_table_.find(accelerator);
 +        it != accelerator_table_.end()) {
 +      if (it->second == IDC_COPY_URL) {
@@ -597,7 +612,7 @@ index 12c6d09eab416c302c88c92a849fdfd3ae07145c..cd598b1118b817d0e22c616c57e416f7
    int command_id;
    // Though AcceleratorManager should not send unknown |accelerator| to us, it's
    // still possible the command cannot be executed now.
-@@ -5217,7 +5518,7 @@ void BrowserView::LoadingAnimationCallback(base::TimeTicks timestamp) {
+@@ -5217,7 +5533,7 @@ void BrowserView::LoadingAnimationCallback(base::TimeTicks timestamp) {
      return;
    }
  
@@ -606,7 +621,7 @@ index 12c6d09eab416c302c88c92a849fdfd3ae07145c..cd598b1118b817d0e22c616c57e416f7
      // Loading animations are shown in the tab for tabbed windows. Update them
      // even if the tabstrip isn't currently visible so they're in the right
      // state when it returns.
-@@ -5684,14 +5985,60 @@ void BrowserView::LoadAccelerators() {
+@@ -5684,14 +6000,72 @@ void BrowserView::LoadAccelerators() {
      }
  #endif
 
@@ -662,6 +677,18 @@ index 12c6d09eab416c302c88c92a849fdfd3ae07145c..cd598b1118b817d0e22c616c57e416f7
 +        ui::Accelerator(ui::VKEY_C, ui::EF_CONTROL_DOWN | ui::EF_SHIFT_DOWN),
 +        IDC_COPY_URL, true);
 +#endif
++    // ZAN_SPACE_SHORTCUTS: Ctrl+1..9 on macOS, Alt+1..9 elsewhere (where
++    // Ctrl+1..9 are the tabs'). AcceleratorPressed answers them itself.
++    for (int space = 0; space < zan::kSpaceShortcutCount; ++space) {
++      const ui::Accelerator accel(
++          static_cast<ui::KeyboardCode>(ui::VKEY_1 + space),
++          zan::SpaceShortcutModifier(BUILDFLAG(IS_MAC), ui::EF_CONTROL_DOWN,
++                                     ui::EF_ALT_DOWN));
++      if (!accelerator_table_.contains(accel)) {
++        focus_manager->RegisterAccelerator(
++            accel, ui::AcceleratorManager::kNormalPriority, this);
++      }
++    }
 +  }
 +
  #if BUILDFLAG(IS_MAC)

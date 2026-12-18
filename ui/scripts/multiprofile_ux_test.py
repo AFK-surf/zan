@@ -56,6 +56,7 @@ HARNESS_CODE = (
 #include "chrome/browser/ui/zan/zan_frame_drag_policy.h"
 #include "chrome/browser/ui/zan/zan_frame_theme_policy.h"
 #include "chrome/browser/ui/zan/zan_sidebar_mode_policy.h"
+#include "chrome/browser/ui/zan/zan_space_shortcut_policy.h"
 #include "chrome/browser/ui/zan/zan_toast_policy.h"
 
 #define BUILDFLAG(x) 0

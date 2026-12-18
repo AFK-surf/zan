@@ -12,6 +12,7 @@
 #include "chrome/browser/ui/zan/zan_frame_drag_policy.h"
 #include "chrome/browser/ui/zan/zan_frame_theme_policy.h"
 #include "chrome/browser/ui/zan/zan_sidebar_mode_policy.h"
+#include "chrome/browser/ui/zan/zan_space_shortcut_policy.h"
 
 class BrowserWindowInterface;
 class Profile;
@@ -76,6 +77,9 @@ void UnregisterShortcutHandler(const BrowserWindowInterface* browser,
                                uint64_t token);
 bool TryHandleBrowserShortcut(const BrowserWindowInterface* browser,
                               int command_id);
+// The keys of the Nth Space (0-based) pressed in `browser`: its shell (its
+// host's, for a member) shows that Space. False where no Space answered.
+bool TryHandleSpaceShortcut(const BrowserWindowInterface* browser, int index);
 
 uint64_t RegisterToastHandler(const BrowserWindowInterface* browser,
                               ToastHandler handler);
