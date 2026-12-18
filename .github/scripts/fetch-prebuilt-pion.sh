@@ -24,6 +24,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 import zipfile
 
 _, url, name, target, revision = sys.argv
@@ -34,13 +35,26 @@ dest = Path.cwd() / ".pion"
 
 # A transient failure (timeout, refused connection, HTTP 408/429/5xx) is tried up to 3 more times, 2 s apart, none
 # started after 50 s, each try at most 20 s: a network blip on GitHub's release CDN does not fall back to the
-# 2-minute source bootstrap. A 404 (no package for this commit) still fails at once.
+# 2-minute source bootstrap. curl's --retry does not cover TLS handshake resets (35) or mid-transfer drops (52, 56),
+# so retry those here without --retry-all-errors. A 404 (exit 22, no package for this commit) still fails at once.
+TRANSIENT_CURL_EXITS = (35, 52, 56)
+
+
 def download(url, path, size):
-    subprocess.run([
-        "curl", "-q", "-fsSL", "--proto", "=https", "--connect-timeout", "5",
-        "--max-time", "20", "--retry", "3", "--retry-delay", "2", "--retry-connrefused", "--retry-max-time", "50",
-        "--max-filesize", str(size), "-o", path, url,
-    ], check=True, timeout=75)
+    deadline = time.monotonic() + 50
+    for attempt in range(4):
+        try:
+            subprocess.run([
+                "curl", "-q", "-fsSL", "--proto", "=https", "--connect-timeout", "5",
+                "--max-time", "20", "--retry", "3", "--retry-delay", "2", "--retry-connrefused", "--retry-max-time", "50",
+                "--max-filesize", str(size), "-o", path, url,
+            ], check=True, timeout=75)
+            break
+        except subprocess.CalledProcessError as err:
+            path.unlink(missing_ok=True)
+            if err.returncode not in TRANSIENT_CURL_EXITS or attempt == 3 or time.monotonic() + 2 >= deadline:
+                raise
+            time.sleep(2)
     if not 0 < path.stat().st_size <= size:
         sys.exit("Invalid Pion download size")
 
