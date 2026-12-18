@@ -35,6 +35,60 @@ std::string ReadTextFile(const fs::path& p) {
   return std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
 }
 
+struct MiniJson {
+  std::string_view s;
+  size_t i = 0;
+  void Ws() {
+    while (i < s.size() && (s[i] == ' ' || s[i] == '\n' || s[i] == '\r' || s[i] == '\t')) ++i;
+  }
+  std::string Str() {
+    std::string out;
+    for (++i; i < s.size() && s[i] != '"'; ++i) out.push_back(s[i]);
+    if (i < s.size()) ++i;
+    return out;
+  }
+  Json Value() {
+    Ws();
+    Json j;
+    if (i >= s.size()) return j;
+    if (s[i] == '{' || s[i] == '[') {
+      const bool dict = s[i] == '{';
+      j.type = dict ? Json::Type::kDict : Json::Type::kList;
+      for (++i, Ws(); i < s.size() && s[i] != (dict ? '}' : ']'); Ws()) {
+        if (dict) {
+          j.keys.push_back(Str());
+          Ws();
+          if (i < s.size() && s[i] == ':') ++i;
+        }
+        j.items.push_back(Value());
+        Ws();
+        if (i < s.size() && s[i] == ',') ++i;
+      }
+      if (i < s.size()) ++i;
+    } else if (s[i] == '"') {
+      j.type = Json::Type::kString;
+      j.string = Str();
+    } else if (s.substr(i, 4) == "true" || s.substr(i, 5) == "false") {
+      j.type = Json::Type::kBool;
+      j.boolean = s[i] == 't';
+      i += j.boolean ? 4 : 5;
+    } else if (s.substr(i, 4) == "null") {
+      j.type = Json::Type::kNull;
+      i += 4;
+    } else {
+      j.type = Json::Type::kNumber;
+      size_t used = 0;
+      j.number = std::stod(std::string(s.substr(i)), &used);
+      i += used;
+    }
+    return j;
+  }
+};
+
+Json ParseMiniJson(std::string_view text) {
+  return MiniJson{text}.Value();
+}
+
 void TestOriginIdentifierParsing() {
   // Standard http/https origins, subdomains, explicit & default-port normalization.
   const auto p1 = ParseOriginIdentifier("https_example.com_0");
@@ -128,24 +182,98 @@ void TestLastVersionAndSourceCatalog() {
   assert(!ParseChromiumMajorVersion("160.0.1.2.3").has_value());
   assert(!ParseChromiumMajorVersion("abc.1.2.3").has_value());
 
-  assert(CheckIndexedDbSourceVersion(true, "159.0.8154.108", 160) == IndexedDbStatus::kOk);
-  assert(CheckIndexedDbSourceVersion(true, "160.0.8195.19", 160) == IndexedDbStatus::kOk);
-  assert(CheckIndexedDbSourceVersion(true, "161.0.0.0", 160) == IndexedDbStatus::kSourceNewer);
-  assert(CheckIndexedDbSourceVersion(true, std::nullopt, 160) == IndexedDbStatus::kSourceVersionUnknown);
-  assert(CheckIndexedDbSourceVersion(true, "garbage", 160) == IndexedDbStatus::kSourceVersionUnknown);
-  assert(CheckIndexedDbSourceVersion(false, "159.0.8154.108", 160) == IndexedDbStatus::kSourceVersionUnknown);
+  assert(CheckIndexedDbSourceVersion(IndexedDbVersionSource::kLastVersion, "159.0.8154.108", 160) ==
+         IndexedDbStatus::kOk);
+  assert(CheckIndexedDbSourceVersion(IndexedDbVersionSource::kLastVersion, "160.0.8195.19", 160) ==
+         IndexedDbStatus::kOk);
+  assert(CheckIndexedDbSourceVersion(IndexedDbVersionSource::kLastVersion, "161.0.0.0", 160) ==
+         IndexedDbStatus::kSourceNewer);
+  assert(CheckIndexedDbSourceVersion(IndexedDbVersionSource::kLastVersion, std::nullopt, 160) ==
+         IndexedDbStatus::kSourceVersionUnknown);
+  assert(CheckIndexedDbSourceVersion(IndexedDbVersionSource::kLastVersion, "garbage", 160) ==
+         IndexedDbStatus::kSourceVersionUnknown);
+  assert(CheckIndexedDbSourceVersion(IndexedDbVersionSource::kNone, "159.0.8154.108", 160) ==
+         IndexedDbStatus::kSourceVersionUnknown);
 
-  // Verify browser source catalog `last_version_is_chromium_major` flags.
-  assert(FindSource("chrome")->last_version_is_chromium_major);
-  assert(FindSource("chrome-beta")->last_version_is_chromium_major);
-  assert(FindSource("chrome-canary")->last_version_is_chromium_major);
-  assert(FindSource("edge")->last_version_is_chromium_major);
-  assert(FindSource("brave")->last_version_is_chromium_major);
-  assert(FindSource("chromium")->last_version_is_chromium_major);
-  assert(!FindSource("arc")->last_version_is_chromium_major);
-  assert(!FindSource("vivaldi")->last_version_is_chromium_major);
-  assert(!FindSource("opera")->last_version_is_chromium_major);
-  assert(!FindSource("dia")->last_version_is_chromium_major);
+  // Preferences-based version source (Opera: extensions.last_opera_version).
+  const Json opera_ok = ParseMiniJson(R"({"extensions":{"last_opera_version":"159.0.8154.59"}})");
+  const Json opera_eq = ParseMiniJson(R"({"extensions":{"last_opera_version":"160.0.8195.19"}})");
+  const Json opera_newer = ParseMiniJson(R"({"extensions":{"last_opera_version":"161.0.0.1"}})");
+  const Json opera_missing = ParseMiniJson(R"({"extensions":{"last_chrome_version":"159.0.8154.59"}})");
+  const Json opera_malformed = ParseMiniJson(R"({"extensions":{"last_opera_version":"not-a-version"}})");
+  const Json opera_wrong_type = ParseMiniJson(R"({"extensions":{"last_opera_version":159}})");
+
+  assert(ExtractPreferencesChromiumVersion(nullptr, IndexedDbVersionSource::kPreferencesLastOperaVersion) ==
+         std::nullopt);
+  assert(ExtractPreferencesChromiumVersion(&opera_ok, IndexedDbVersionSource::kLastVersion) == std::nullopt);
+  assert(ExtractPreferencesChromiumVersion(&opera_ok, IndexedDbVersionSource::kPreferencesLastOperaVersion) ==
+         "159.0.8154.59");
+  assert(CheckIndexedDbSourceVersion(
+             IndexedDbVersionSource::kPreferencesLastOperaVersion,
+             ExtractPreferencesChromiumVersion(&opera_ok, IndexedDbVersionSource::kPreferencesLastOperaVersion),
+             160) == IndexedDbStatus::kOk);
+  assert(CheckIndexedDbSourceVersion(
+             IndexedDbVersionSource::kPreferencesLastOperaVersion,
+             ExtractPreferencesChromiumVersion(&opera_eq, IndexedDbVersionSource::kPreferencesLastOperaVersion),
+             160) == IndexedDbStatus::kOk);
+  assert(CheckIndexedDbSourceVersion(
+             IndexedDbVersionSource::kPreferencesLastOperaVersion,
+             ExtractPreferencesChromiumVersion(&opera_newer, IndexedDbVersionSource::kPreferencesLastOperaVersion),
+             160) == IndexedDbStatus::kSourceNewer);
+  assert(CheckIndexedDbSourceVersion(
+             IndexedDbVersionSource::kPreferencesLastOperaVersion,
+             ExtractPreferencesChromiumVersion(&opera_missing, IndexedDbVersionSource::kPreferencesLastOperaVersion),
+             160) == IndexedDbStatus::kSourceVersionUnknown);
+  assert(CheckIndexedDbSourceVersion(
+             IndexedDbVersionSource::kPreferencesLastOperaVersion,
+             ExtractPreferencesChromiumVersion(&opera_malformed, IndexedDbVersionSource::kPreferencesLastOperaVersion),
+             160) == IndexedDbStatus::kSourceVersionUnknown);
+  assert(CheckIndexedDbSourceVersion(
+             IndexedDbVersionSource::kPreferencesLastOperaVersion,
+             ExtractPreferencesChromiumVersion(&opera_wrong_type, IndexedDbVersionSource::kPreferencesLastOperaVersion),
+             160) == IndexedDbStatus::kSourceVersionUnknown);
+
+  // Verify every row of kBrowserSources (all 14 entries).
+  assert(kBrowserSources.size() == 14);
+  assert(FindSource("arc")->idb_version_source == IndexedDbVersionSource::kLastVersion);
+  assert(FindSource("chrome")->idb_version_source == IndexedDbVersionSource::kLastVersion);
+  assert(FindSource("chrome-beta")->idb_version_source == IndexedDbVersionSource::kLastVersion);
+  assert(FindSource("chrome-canary")->idb_version_source == IndexedDbVersionSource::kLastVersion);
+  assert(FindSource("edge")->idb_version_source == IndexedDbVersionSource::kLastVersion);
+  assert(FindSource("brave")->idb_version_source == IndexedDbVersionSource::kLastVersion);
+  assert(FindSource("vivaldi")->idb_version_source == IndexedDbVersionSource::kLastVersion);
+  assert(FindSource("opera")->idb_version_source == IndexedDbVersionSource::kPreferencesLastOperaVersion);
+  assert(FindSource("chromium")->idb_version_source == IndexedDbVersionSource::kLastVersion);
+  assert(FindSource("dia")->idb_version_source == IndexedDbVersionSource::kLastVersion);
+  assert(FindSource("firefox")->idb_version_source == IndexedDbVersionSource::kNone);
+  assert(FindSource("zen")->idb_version_source == IndexedDbVersionSource::kNone);
+  assert(FindSource("librewolf")->idb_version_source == IndexedDbVersionSource::kNone);
+  assert(FindSource("floorp")->idb_version_source == IndexedDbVersionSource::kNone);
+
+  // Real trimmed fixtures captured from official macOS installers (2026-12-18).
+  const Json real_opera_prefs =
+      ParseMiniJson(ReadTextFile(fs::path(FixturePath("opera_indexeddb_version_test/Default/Preferences"))));
+  const auto real_opera_ver =
+      ExtractPreferencesChromiumVersion(&real_opera_prefs, FindSource("opera")->idb_version_source);
+  assert(real_opera_ver == "159.0.8154.59");
+  assert(ParseChromiumMajorVersion(*real_opera_ver) == 159);
+  assert(CheckIndexedDbSourceVersion(FindSource("opera")->idb_version_source, real_opera_ver, 160) ==
+         IndexedDbStatus::kOk);
+  assert(CheckIndexedDbSourceVersion(FindSource("opera")->idb_version_source, real_opera_ver, 158) ==
+         IndexedDbStatus::kSourceNewer);
+
+  const std::string real_vivaldi_lv =
+      ReadTextFile(fs::path(FixturePath("vivaldi_indexeddb_version_test/Last Version")));
+  assert(ParseChromiumMajorVersion(real_vivaldi_lv) == 156);
+  assert(CheckIndexedDbSourceVersion(FindSource("vivaldi")->idb_version_source, real_vivaldi_lv, 160) ==
+         IndexedDbStatus::kOk);
+  const Json real_vivaldi_prefs =
+      ParseMiniJson(ReadTextFile(fs::path(FixturePath("vivaldi_indexeddb_version_test/Default/Preferences"))));
+  assert(StrOr(&real_vivaldi_prefs, {"extensions", "last_chrome_version"}) == "156.0.8078.151");
+
+  const std::string real_dia_lv = ReadTextFile(fs::path(FixturePath("dia_indexeddb_version_test/Last Version")));
+  assert(ParseChromiumMajorVersion(real_dia_lv) == 159);
+  assert(CheckIndexedDbSourceVersion(FindSource("dia")->idb_version_source, real_dia_lv, 160) == IndexedDbStatus::kOk);
 }
 
 void TestPlanningMergingExistingLimitsAndSummaries() {
@@ -315,8 +443,9 @@ void TestRealChromeFixturesAndFilesystemCopy() {
   const fs::path ldb_root(FixturePath("chrome_indexeddb_leveldb_test"));
   const std::string ldb_lv = ReadTextFile(ldb_root / "Last Version");
   assert(ParseChromiumMajorVersion(ldb_lv) == 159);
-  assert(CheckIndexedDbSourceVersion(true, ldb_lv, 160) == IndexedDbStatus::kOk);
-  assert(CheckIndexedDbSourceVersion(true, ldb_lv, 158) == IndexedDbStatus::kSourceNewer);
+  assert(CheckIndexedDbSourceVersion(IndexedDbVersionSource::kLastVersion, ldb_lv, 160) == IndexedDbStatus::kOk);
+  assert(CheckIndexedDbSourceVersion(IndexedDbVersionSource::kLastVersion, ldb_lv, 158) ==
+         IndexedDbStatus::kSourceNewer);
 
   const fs::path ldb_idb = ldb_root / "Default" / "IndexedDB";
   std::vector<IndexedDbDirStats> ldb_stats;
