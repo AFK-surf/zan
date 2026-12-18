@@ -768,7 +768,8 @@ test "Import IndexedDB: site count union, reason codes, keychain skip still impo
       t.dispose()
     }
 
-    // 2b. Arc source with unknown IndexedDB version while cookies & localStorage succeed (light & dark).
+    // 2b. Arc source imports IndexedDB cleanly once Last Version matches (light & dark), and still skips when
+    //     Last Version is missing/unreadable (version unknown).
     let ai_arc_cookies_ls_idb = "{\"sourceId\":\"arc\",\"sourceName\":\"Arc\",\"profile\":\"\",\"profileName\":\"\",\"hasArcData\":true,\"keychainService\":\"Arc Safe Storage\",\"spaces\":4,\"pinned\":12,\"favorites\":5,\"archived\":0,\"bookmarks\":85,\"settings\":4,\"history\":640,\"passwords\":28,\"cookies\":120,\"cookiesAvailable\":true,\"localStorageAvailable\":true,\"indexedDbAvailable\":true,\"platform\":\"macos\",\"isDefaultBrowser\":false}"
     for dark in [false, true] {
       let tone = if dark { "dark" } else { "light" }
@@ -778,16 +779,68 @@ test "Import IndexedDB: site count union, reason codes, keychain skip still impo
       t.run_for(200.0)
       t.enter()
       t.run_for(200.0)
-      ai_answer(store, "arcImportRun", true, "{\"spaces\":4,\"pinned\":12,\"favorites\":5,\"bookmarks\":85,\"history\":640,\"passwords\":28,\"cookies\":120,\"localStorageSites\":34,\"indexedDbSites\":0,\"siteDataSites\":34,\"indexedDbError\":\"indexed_db_source_version_unknown\",\"settings\":4}")
+      ai_answer(store, "arcImportRun", true, "{\"spaces\":4,\"pinned\":12,\"favorites\":5,\"bookmarks\":85,\"history\":640,\"passwords\":28,\"cookies\":120,\"localStorageSites\":20,\"indexedDbSites\":18,\"siteDataSites\":34,\"settings\":4}")
       t.run_for(250.0)
-      debug_assert(t.find_last("Some of it didn’t come over") is Some(_) && t.query(.Group, label="Site Data: denied") is Some(_) && t.find_last("120 cookies · 34 sites") is Some(_), tone + ": Arc partial pill keeps counts in warning state")
-      debug_assert(t.find_last("Site databases were skipped because Zan can’t tell which version of Arc saved them.") is Some(_), tone + ": plain-language Arc unknown-version explanation")
-      assert_no_internal_codes(t, "idb-arc-unknown-import-" + tone)
-      ai_audit(t, "import-idb-arc-unknown-import-" + tone)
+      debug_assert(t.find_last("Import complete") is Some(_) && t.query(.Group, label="Site Data: done") is Some(_) && t.find_last("120 cookies · 34 sites") is Some(_), tone + ": Arc imports IndexedDB cleanly")
+      assert_no_internal_codes(t, "idb-arc-ok-import-" + tone)
+      ai_audit(t, "import-idb-arc-ok-import-" + tone)
       t.click(.Button, label="Continue")
       t.run_for(250.0)
-      debug_assert(t.find_last("Site databases were skipped because Zan can’t tell which version of Arc saved them.") is Some(_), tone + ": Arc done shows unknown version")
-      assert_no_internal_codes(t, "idb-arc-unknown-done-" + tone)
+      debug_assert(t.find_last("You’re all set") is Some(_) && t.find_last("Imported 4 Spaces · 12 tabs · 5 Favorites · 85 bookmarks · 640 history items and more.") is Some(_) && t.find_last("Site databases were skipped") is None, tone + ": Arc done shows all imported")
+      assert_no_internal_codes(t, "idb-arc-ok-done-" + tone)
+      ai_audit(t, "import-idb-arc-ok-done-" + tone)
+      t.dispose()
+    }
+    {
+      let calls : Array[(String, String)] = []
+      let (store, t) = ai_modal(20954, false, calls, found=ai_arc_cookies_ls_idb)
+      t.click(.Button, label="Continue")
+      t.run_for(200.0)
+      t.enter()
+      t.run_for(200.0)
+      ai_answer(store, "arcImportRun", true, "{\"spaces\":4,\"pinned\":12,\"favorites\":5,\"bookmarks\":85,\"history\":640,\"passwords\":28,\"cookies\":120,\"localStorageSites\":34,\"indexedDbSites\":0,\"siteDataSites\":34,\"indexedDbError\":\"indexed_db_source_version_unknown\",\"settings\":4}")
+      t.run_for(250.0)
+      debug_assert(t.find_last("Some of it didn’t come over") is Some(_) && t.query(.Group, label="Site Data: denied") is Some(_) && t.find_last("120 cookies · 34 sites") is Some(_), "Arc missing Last Version still warns")
+      debug_assert(t.find_last("Site databases were skipped because Zan can’t tell which version of Arc saved them.") is Some(_), "Arc missing Last Version copy")
+      assert_no_internal_codes(t, "idb-arc-missing-lv")
+      t.dispose()
+    }
+
+    // 2c. Newly verified Chromium source (Opera) imports IndexedDB cleanly when version is known (light & dark),
+    //     and still skips with unknown-version copy when Preferences version field is missing.
+    let ai_opera_cookies_ls_idb = "{\"sourceId\":\"opera\",\"sourceName\":\"Opera\",\"profile\":\"Default\",\"profileName\":\"Default\",\"hasArcData\":false,\"keychainService\":\"Opera Safe Storage\",\"spaces\":0,\"pinned\":0,\"favorites\":0,\"archived\":0,\"bookmarks\":85,\"settings\":4,\"history\":640,\"passwords\":28,\"cookies\":120,\"cookiesAvailable\":true,\"localStorageAvailable\":true,\"indexedDbAvailable\":true,\"platform\":\"macos\",\"isDefaultBrowser\":false}"
+    for dark in [false, true] {
+      let tone = if dark { "dark" } else { "light" }
+      let calls : Array[(String, String)] = []
+      let (store, t) = ai_modal(20956 + (if dark { 1 } else { 0 }), dark, calls, found=ai_opera_cookies_ls_idb)
+      t.click(.Button, label="Continue")
+      t.run_for(200.0)
+      t.enter()
+      t.run_for(200.0)
+      ai_answer(store, "arcImportRun", true, "{\"bookmarks\":85,\"history\":640,\"passwords\":28,\"cookies\":120,\"localStorageSites\":20,\"indexedDbSites\":18,\"siteDataSites\":34,\"settings\":4}")
+      t.run_for(250.0)
+      debug_assert(t.find_last("Import complete") is Some(_) && t.query(.Group, label="Site Data: done") is Some(_) && t.find_last("120 cookies · 34 sites") is Some(_), tone + ": Opera imports IndexedDB cleanly")
+      assert_no_internal_codes(t, "idb-opera-ok-import-" + tone)
+      ai_audit(t, "import-idb-opera-ok-import-" + tone)
+      t.click(.Button, label="Continue")
+      t.run_for(250.0)
+      debug_assert(t.find_last("Imported 85 bookmarks · 640 history items · 28 passwords · 120 cookies · 34 sites and more.") is Some(_), tone + ": Opera done shows all imported")
+      assert_no_internal_codes(t, "idb-opera-ok-done-" + tone)
+      ai_audit(t, "import-idb-opera-ok-done-" + tone)
+      t.dispose()
+    }
+    {
+      let calls : Array[(String, String)] = []
+      let (store, t) = ai_modal(20958, false, calls, found=ai_opera_cookies_ls_idb)
+      t.click(.Button, label="Continue")
+      t.run_for(200.0)
+      t.enter()
+      t.run_for(200.0)
+      ai_answer(store, "arcImportRun", true, "{\"bookmarks\":85,\"history\":640,\"passwords\":28,\"cookies\":120,\"localStorageSites\":34,\"indexedDbSites\":0,\"siteDataSites\":34,\"indexedDbError\":\"indexed_db_source_version_unknown\",\"settings\":4}")
+      t.run_for(250.0)
+      debug_assert(t.find_last("Some of it didn’t come over") is Some(_) && t.query(.Group, label="Site Data: denied") is Some(_), "Opera missing version still warns")
+      debug_assert(t.find_last("Site databases were skipped because Zan can’t tell which version of Opera saved them.") is Some(_), "Opera missing version copy")
+      assert_no_internal_codes(t, "idb-opera-missing-ver")
       t.dispose()
     }
 

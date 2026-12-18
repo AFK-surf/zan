@@ -229,15 +229,25 @@ std::unique_ptr<ZanArcImport::IndexedDbRunData> CopyArcIndexedDb(const arc::Brow
     return out;
   }
 
-  // Conservative version gate: verify `<User Data>/Last Version` before touching any IndexedDB directory.
-  const base::FilePath lv_path = user_data.Append(FILE_PATH_LITERAL("Last Version"));
-  std::string lv_text;
-  std::optional<std::string_view> lv_opt;
-  if (!base::IsLink(lv_path) && base::ReadFileToStringWithMaxSize(lv_path, &lv_text, 128)) {
-    lv_opt = lv_text;
+  // Conservative version gate: verify the source browser's Chromium major version before touching any IndexedDB dir.
+  std::string version_text;
+  std::optional<arc::Json> prefs_json;
+  std::optional<std::string_view> version_opt;
+  if (source->idb_version_source == arc::IndexedDbVersionSource::kLastVersion) {
+    const base::FilePath lv_path = user_data.Append(FILE_PATH_LITERAL("Last Version"));
+    if (!base::IsLink(lv_path) && base::ReadFileToStringWithMaxSize(lv_path, &version_text, 128)) {
+      version_opt = version_text;
+    }
+  } else if (source->idb_version_source == arc::IndexedDbVersionSource::kPreferencesLastOperaVersion) {
+    const base::FilePath pref_path = profile_path.Append(FILE_PATH_LITERAL("Preferences"));
+    if (!base::IsLink(pref_path)) {
+      prefs_json = ReadArcJson(pref_path);
+      version_opt = arc::ExtractPreferencesChromiumVersion(prefs_json ? &*prefs_json : nullptr,
+                                                           source->idb_version_source);
+    }
   }
   const arc::IndexedDbStatus ver_status =
-      arc::CheckIndexedDbSourceVersion(source->last_version_is_chromium_major, lv_opt, zan_chromium_major);
+      arc::CheckIndexedDbSourceVersion(source->idb_version_source, version_opt, zan_chromium_major);
   if (ver_status != arc::IndexedDbStatus::kOk) {
     out->status = ver_status;
     return out;

@@ -12,6 +12,9 @@
 #include <utility>
 #include <vector>
 
+#include "chrome/browser/ui/zan/zan_arc_import_policy.h"
+#include "chrome/browser/ui/zan/zan_import_sources_policy.h"
+
 // Chromium-family IndexedDB import policy: first-party origin identifier parsing (matching
 // storage/common/database/database_identifier.cc), LevelDB+Blob / SQLite entry classification and merging,
 // Zan rollout-stage backend selection (matching content/browser/indexed_db/instance/bucket_context.cc:229-285),
@@ -223,15 +226,26 @@ inline std::optional<int> ParseChromiumMajorVersion(std::string_view text) {
   return major;
 }
 
-// Conservative version gate: skip all IndexedDB when source browser does not write Chromium major version to
-// `Last Version`, when `Last Version` is unreadable/malformed, or when source major > Zan's Chromium major.
-inline IndexedDbStatus CheckIndexedDbSourceVersion(bool source_uses_chromium_major,
-                                                   std::optional<std::string_view> last_version_text,
+// Extracts the Chromium version string from a parsed `<profile>/Preferences` JSON according to `source`.
+inline std::optional<std::string_view> ExtractPreferencesChromiumVersion(const Json* prefs,
+                                                                         IndexedDbVersionSource source) {
+  if (!prefs) return std::nullopt;
+  if (source == IndexedDbVersionSource::kPreferencesLastOperaVersion) {
+    const Json* node = prefs->Path({"extensions", "last_opera_version"});
+    if (node && node->Str() && !node->Str()->empty()) return *node->Str();
+  }
+  return std::nullopt;
+}
+
+// Conservative version gate: skip all IndexedDB when the source browser has no verified Chromium version source,
+// when the version text is missing/malformed, or when source major > Zan's Chromium major.
+inline IndexedDbStatus CheckIndexedDbSourceVersion(IndexedDbVersionSource source,
+                                                   std::optional<std::string_view> version_text,
                                                    int zan_chromium_major) {
-  if (zan_chromium_major < 1 || !source_uses_chromium_major || !last_version_text) {
+  if (zan_chromium_major < 1 || source == IndexedDbVersionSource::kNone || !version_text) {
     return IndexedDbStatus::kSourceVersionUnknown;
   }
-  const std::optional<int> src_major = ParseChromiumMajorVersion(*last_version_text);
+  const std::optional<int> src_major = ParseChromiumMajorVersion(*version_text);
   if (!src_major) return IndexedDbStatus::kSourceVersionUnknown;
   if (*src_major > zan_chromium_major) return IndexedDbStatus::kSourceNewer;
   return IndexedDbStatus::kOk;
