@@ -30,6 +30,7 @@
 #include "chrome/browser/ui/zan/zan_arc_import.h"
 #include "chrome/browser/ui/zan/zan_arc_import_cookies.h"
 #include "chrome/browser/ui/zan/zan_arc_import_extra_policy.h"
+#include "chrome/browser/ui/zan/zan_arc_import_localstorage.h"
 #include "chrome/browser/ui/zan/zan_arc_import_passwords.h"
 #include "chrome/browser/ui/zan/zan_shared_store.h"
 #include "components/history/core/browser/history_backend.h"
@@ -70,9 +71,11 @@ constexpr char kPlatform[] = "other";
 
 // Progress order, and each core category's key in the import's answer.
 constexpr std::pair<const char*, const char*> kCategories[] = {
-    {"spaces", "spaces"},       {"pinned", "pinned"},         {"favorites", "favorites"}, {"bookmarks", "bookmarks"},
-    {"history", "history"},     {"passwords", "passwords"},   {"cookies", "cookies"},     {"archive", "archived"},
-    {"settings", "settings"},   {"boosts", "boosts"},         {"atcRules", "atcRules"},   {"searchEngines", "searchEngines"}};
+    {"spaces", "spaces"},       {"pinned", "pinned"},         {"favorites", "favorites"},
+    {"bookmarks", "bookmarks"}, {"history", "history"},       {"passwords", "passwords"},
+    {"cookies", "cookies"},     {"localStorage", "localStorageSites"},
+    {"archive", "archived"},    {"settings", "settings"},     {"boosts", "boosts"},
+    {"atcRules", "atcRules"},   {"searchEngines", "searchEngines"}};
 
 constexpr base::cstring_view kHistorySql =
     "SELECT url, title, visit_count, typed_count, last_visit_time FROM urls WHERE hidden = 0 AND "
@@ -365,6 +368,9 @@ base::DictValue ReadArcExtras(const arc::BrowserSource& source,
   result.Set("cookies", cookies.count);
   result.Set("cookiesAvailable", cookies.count > 0 && std::string_view(kPlatform) != "other");
   if (!cookies.error.empty()) result.Set("cookiesError", cookies.error);
+  const LocalStorageScanSummary ls = ProbeArcLocalStorage(source, user_data, profile_dir);  // (existence probe only)
+  result.Set("localStorageAvailable", ls.available);
+  if (!ls.error.empty()) result.Set("localStorageError", ls.error);
   result.Set("extensions", std::move(extensions));
   result.Set("platform", kPlatform);
   result.Set("isDefaultBrowser", shell_integration::GetDefaultBrowser() == shell_integration::IS_DEFAULT);
@@ -394,7 +400,7 @@ void ZanArcImport::SetProgress(const std::string& category, const char* status, 
   if (on_progress_) on_progress_.Run();  // (posts the snapshot: nothing here runs inside it)
 }
 
-void ZanArcImport::Begin(const arc::Kinds& kinds, bool history, bool passwords, bool cookies) {
+void ZanArcImport::Begin(const arc::Kinds& kinds, bool history, bool passwords, bool cookies, bool local_storage) {
   progress_.clear();
   history_ = history;
   const std::pair<const char*, bool> on[] = {{"spaces", kinds.spaces},       {"pinned", kinds.spaces},
@@ -406,10 +412,12 @@ void ZanArcImport::Begin(const arc::Kinds& kinds, bool history, bool passwords, 
   if (!history) SetProgress("history", "skipped");
   passwords_ = passwords;
   cookies_ = cookies;
+  local_storage_ = local_storage;
   pending_profile_obs_.Reset();
   pending_store_.reset();
   pending_logins_.clear();
   pending_cookies_.reset();
+  pending_local_storage_.reset();
   passwords_result_ =
       base::DictValue().Set("passwordsDenied", false).Set("passwordsSkipped", 0).Set("passwordsSkippedAppBound", 0);
   cookies_result_ = base::DictValue()
@@ -419,8 +427,17 @@ void ZanArcImport::Begin(const arc::Kinds& kinds, bool history, bool passwords, 
                         .Set("cookiesExisting", 0)
                         .Set("cookiesExpired", 0)
                         .Set("cookiesRejected", 0);
+  local_storage_result_ = base::DictValue()
+                              .Set("localStorageSites", 0)
+                              .Set("localStorageEntries", 0)
+                              .Set("localStorageExisting", 0)
+                              .Set("localStorageOverQuota", 0)
+                              .Set("localStorageSkipped", 0)
+                              .Set("localStorageFailed", 0)
+                              .Set("localStorageLimitReached", false);
   if (!passwords) SetProgress("passwords", "skipped");
   if (!cookies) SetProgress("cookies", "skipped");
+  if (!local_storage) SetProgress("localStorage", "skipped");
 }
 
 void ZanArcImport::AfterCore(ReplyCallback reply, bool ok, const base::Value& result) {
@@ -489,6 +506,7 @@ void ZanArcImport::FinishRun() {
   result.Set("boostsSkipped", run_result_.FindInt("boostsSkipped").value_or(0));
   result.Merge(passwords_result_.Clone());
   result.Merge(cookies_result_.Clone());
+  result.Merge(local_storage_result_.Clone());
   result.Set("categories", Categories());
   result.Set("partial", outcome.Partial());
   result.Set("ok", !outcome.failed);

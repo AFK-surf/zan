@@ -81,7 +81,7 @@ test "Import from Arc's window: pick, the keychain, each kind as it comes over, 
       ai_audit(t, tag + "-keychain")
       t.enter()
       t.run_for(300.0)
-      debug_assert(ai_calls(calls, "arcImportRun") == ["{\"spaces\":true,\"favorites\":true,\"bookmarks\":false,\"history\":true,\"passwords\":true,\"cookies\":false,\"archive\":true,\"settings\":true,\"boosts\":false,\"atcRules\":false,\"searchEngines\":false}"],
+      debug_assert(ai_calls(calls, "arcImportRun") == ["{\"spaces\":true,\"favorites\":true,\"bookmarks\":false,\"history\":true,\"passwords\":true,\"cookies\":false,\"localStorage\":false,\"archive\":true,\"settings\":true,\"boosts\":false,\"atcRules\":false,\"searchEngines\":false}"],
         tag + ": what stays on: " + ai_calls(calls, "arcImportRun").join(" | "))
       // 3. Each kind's word as the host says it; the keychain refused, passwords skipped, the rest goes on.
       store.apply_snapshot(ai_snap(dark, extra=",\"arcImportProgress\":[{\"category\":\"spaces\",\"status\":\"done\",\"count\":4},{\"category\":\"pinned\",\"status\":\"done\",\"count\":37},{\"category\":\"favorites\",\"status\":\"done\",\"count\":8},{\"category\":\"bookmarks\",\"status\":\"skipped\",\"count\":0},{\"category\":\"history\",\"status\":\"running\",\"count\":0}]"))
@@ -133,7 +133,7 @@ test "Import from Arc's window: skips what has nothing to say, Arc not found, re
     debug_assert(t.get(.Button, label="Import").disabled, "all off: nothing to import")
     t.click(.Checkbox, label="Passwords")
     t.click(.Button, label="Import")
-    debug_assert(ai_calls(calls, "arcImportRun") == ["{\"spaces\":false,\"favorites\":false,\"bookmarks\":false,\"history\":false,\"passwords\":true,\"cookies\":false,\"archive\":false,\"settings\":false,\"boosts\":false,\"atcRules\":false,\"searchEngines\":false}"], ai_calls(calls, "arcImportRun").join(" | "))
+    debug_assert(ai_calls(calls, "arcImportRun") == ["{\"spaces\":false,\"favorites\":false,\"bookmarks\":false,\"history\":false,\"passwords\":true,\"cookies\":false,\"localStorage\":false,\"archive\":false,\"settings\":false,\"boosts\":false,\"atcRules\":false,\"searchEngines\":false}"], ai_calls(calls, "arcImportRun").join(" | "))
     ai_answer(store, "arcImportRun", true, "{\"passwords\":2,\"passwordsSkipped\":1}")
     t.run_for(200.0)
     debug_assert(t.query(.Group, label="Passwords: done") is Some(_), "an older host: done once answered")
@@ -461,7 +461,7 @@ test "Import from Chromium browsers: multi-source picker, single-source skip, no
       ai_audit(t, "import-chrome-keychain-" + tone)
       t.enter()
       t.run_for(250.0)
-      debug_assert(ai_calls(calls, "arcImportRun") == ["{\"source\":\"chrome\",\"profile\":\"Profile 1\",\"spaces\":false,\"favorites\":false,\"bookmarks\":true,\"history\":true,\"passwords\":true,\"cookies\":false,\"archive\":false,\"settings\":true,\"boosts\":false,\"atcRules\":false,\"searchEngines\":false}"],
+      debug_assert(ai_calls(calls, "arcImportRun") == ["{\"source\":\"chrome\",\"profile\":\"Profile 1\",\"spaces\":false,\"favorites\":false,\"bookmarks\":true,\"history\":true,\"passwords\":true,\"cookies\":false,\"localStorage\":false,\"archive\":false,\"settings\":true,\"boosts\":false,\"atcRules\":false,\"searchEngines\":false}"],
         tone + ": run payload: " + ai_calls(calls, "arcImportRun").join(" | "))
       t.dispose()
     }
@@ -510,7 +510,7 @@ test "Import Cookies: default checked, single keychain step for passwords & cook
       let calls : Array[(String, String)] = []
       let (store, t) = ai_modal(id, dark, calls, found=ai_chrome_cookies)
       // 1. Cookies appears and is checked by default with "Stay signed in" subtitle.
-      debug_assert(t.get(.Checkbox, label="Cookies").check == Some(view::Check::On), tone + ": Cookies checked by default")
+      debug_assert(t.get(.Checkbox, label="Site Data").check == Some(view::Check::On), tone + ": Cookies checked by default")
       debug_assert(t.find_last("Stay signed in") is Some(_), tone + ": Cookies subtitle")
       ai_audit(t, "import-cookies-pick-" + tone)
       // 2. Both Passwords and Cookies checked -> single Keychain step covering both, one arcImportRun call.
@@ -524,12 +524,12 @@ test "Import Cookies: default checked, single keychain step for passwords & cook
       t.enter()
       t.run_for(250.0)
       debug_assert(ai_calls(calls, "arcImportRun").length() == 1, tone + ": single run call")
-      debug_assert(ai_calls(calls, "arcImportRun")[0] == "{\"source\":\"chrome\",\"profile\":\"Default\",\"spaces\":false,\"favorites\":false,\"bookmarks\":true,\"history\":true,\"passwords\":true,\"cookies\":true,\"archive\":false,\"settings\":true,\"boosts\":false,\"atcRules\":false,\"searchEngines\":false}",
+      debug_assert(ai_calls(calls, "arcImportRun")[0] == "{\"source\":\"chrome\",\"profile\":\"Default\",\"spaces\":false,\"favorites\":false,\"bookmarks\":true,\"history\":true,\"passwords\":true,\"cookies\":true,\"localStorage\":false,\"archive\":false,\"settings\":true,\"boosts\":false,\"atcRules\":false,\"searchEngines\":false}",
         tone + ": cookies=true in run payload")
       // 3. Success result page.
       ai_answer(store, "arcImportRun", true, "{\"bookmarks\":85,\"history\":640,\"passwords\":28,\"cookies\":120,\"settings\":4}")
       t.run_for(250.0)
-      debug_assert(t.query(.Group, label="Cookies: done") is Some(_) && t.find_last("120") is Some(_), tone + ": cookies done pill")
+      debug_assert(t.query(.Group, label="Site Data: done") is Some(_) && t.find_last("120") is Some(_), tone + ": cookies done pill")
       t.click(.Button, label="Continue")
       t.run_for(250.0)
       debug_assert(t.find_last("Imported 85 bookmarks · 640 history items · 28 passwords · 120 cookies · 4 settings.") is Some(_), tone + ": cookies in done summary")
@@ -557,7 +557,7 @@ test "Import Cookies: default checked, single keychain step for passwords & cook
       t_win.run_for(200.0)
       ai_answer(s_win, "arcImportRun", false, "{\"bookmarks\":85,\"history\":640,\"cookies\":0,\"cookiesSkipped\":45,\"cookiesSkippedAppBound\":45,\"cookiesError\":\"cookies_v20_locked\",\"error\":\"cookies_v20_locked\"}")
       t_win.run_for(250.0)
-      debug_assert(t_win.query(.Group, label="Cookies: error") is Some(_) && t_win.find_last("Locked by browser") is Some(_), tone + ": Windows v20 locked pill")
+      debug_assert(t_win.query(.Group, label="Site Data: error") is Some(_) && t_win.find_last("Locked by browser") is Some(_), tone + ": Windows v20 locked pill")
       t_win.click(.Button, label="Continue")
       t_win.run_for(250.0)
       debug_assert(t_win.find_last("Imported 85 bookmarks · 640 history items. This browser locks cookies on Windows, so they couldn’t be imported.") is Some(_), tone + ": Windows v20 locked done text")
@@ -589,7 +589,123 @@ test "Import Cookies: default checked, single keychain step for passwords & cook
     // 7. Scan-time EPERM shows "Permission denied" on pick pill (never silently "None found").
     let c_perm : Array[(String, String)] = []
     let (_, t_perm) = ai_modal(20898, false, c_perm, found="{\"sourceId\":\"chrome\",\"sourceName\":\"Chrome\",\"profile\":\"Default\",\"profileName\":\"Personal\",\"hasArcData\":false,\"bookmarks\":12,\"cookies\":0,\"cookiesAvailable\":false,\"cookiesError\":\"cookies_permission_denied\",\"platform\":\"macos\"}")
-    debug_assert(t_perm.get(.Checkbox, label="Cookies").disabled && t_perm.find_last("Permission denied") is Some(_), "scan EPERM shows honest reason")
+    debug_assert(t_perm.get(.Checkbox, label="Site Data").disabled && t_perm.find_last("Permission denied") is Some(_), "scan EPERM shows honest reason")
     t_perm.dispose()
+  })
+}
+
+let ai_chrome_cookies_and_ls : String = "{\"sourceId\":\"chrome\",\"sourceName\":\"Chrome\",\"profile\":\"Default\",\"profileName\":\"Personal\",\"hasArcData\":false,\"keychainService\":\"Chrome Safe Storage\",\"spaces\":0,\"pinned\":0,\"favorites\":0,\"archived\":0,\"bookmarks\":85,\"settings\":4,\"history\":640,\"passwords\":28,\"cookies\":120,\"cookiesAvailable\":true,\"localStorageAvailable\":true,\"platform\":\"macos\",\"isDefaultBrowser\":false}"
+
+test "Import localStorage: Site Data label, both halves counts, keychain skip/deny still imports site data, reason codes, private hidden" {
+  with_zan_test_globals(fn() {
+    let mut id = 20900
+    for dark in [false, true] {
+      id += 1
+      let tone = if dark { "dark" } else { "light" }
+      let calls : Array[(String, String)] = []
+      let (store, t) = ai_modal(id, dark, calls, found=ai_chrome_cookies_and_ls)
+      // 1. Renamed checkbox with "Stay signed in" subtitle.
+      debug_assert(t.get(.Checkbox, label="Site Data").check == Some(view::Check::On), tone + ": checked by default")
+      debug_assert(t.find_last("Stay signed in") is Some(_), tone + ": subtitle kept")
+      ai_audit(t, "import-ls-pick-" + tone)
+      // 2. Continue -> Keychain -> Continue -> both cookies and localStorage succeed.
+      t.click(.Button, label="Continue")
+      t.run_for(250.0)
+      t.enter()
+      t.run_for(250.0)
+      debug_assert(ai_calls(calls, "arcImportRun")[0] == "{\"source\":\"chrome\",\"profile\":\"Default\",\"spaces\":false,\"favorites\":false,\"bookmarks\":true,\"history\":true,\"passwords\":true,\"cookies\":true,\"localStorage\":true,\"archive\":false,\"settings\":true,\"boosts\":false,\"atcRules\":false,\"searchEngines\":false}",
+        tone + ": both cookies and localStorage requested")
+      ai_answer(store, "arcImportRun", true, "{\"bookmarks\":85,\"history\":640,\"passwords\":28,\"cookies\":120,\"localStorageSites\":34,\"localStorageEntries\":420,\"settings\":4}")
+      t.run_for(250.0)
+      debug_assert(t.query(.Group, label="Site Data: done") is Some(_) && t.find_last("120 cookies · 34 sites") is Some(_), tone + ": both halves count")
+      ai_audit(t, "import-ls-both-ok-import-" + tone)
+      t.click(.Button, label="Continue")
+      t.run_for(250.0)
+      debug_assert(t.find_last("Imported 85 bookmarks · 640 history items · 28 passwords · 120 cookies · 34 sites and more.") is Some(_), tone + ": done summary includes sites")
+      ai_audit(t, "import-ls-both-ok-done-" + tone)
+      t.dispose()
+    }
+
+    // 3. Skipping Keychain on macOS still imports localStorage (cookies=false, localStorage=true), no green tick.
+    let c_skip : Array[(String, String)] = []
+    let (s_skip, t_skip) = ai_modal(20910, false, c_skip, found=ai_chrome_cookies_and_ls)
+    for k in ["Bookmarks", "History", "Passwords", "Settings"] { t_skip.click(.Checkbox, label=k) }
+    t_skip.click(.Button, label="Continue")
+    t_skip.run_for(200.0)
+    debug_assert(s_skip.arc_import.get().step == ARC_STEP_KEYCHAIN, "keychain step shown")
+    t_skip.click(.Button, label="Skip cookies")
+    t_skip.run_for(250.0)
+    debug_assert(ai_calls(c_skip, "arcImportRun") == ["{\"source\":\"chrome\",\"profile\":\"Default\",\"spaces\":false,\"favorites\":false,\"bookmarks\":false,\"history\":false,\"passwords\":false,\"cookies\":false,\"localStorage\":true,\"archive\":false,\"settings\":false,\"boosts\":false,\"atcRules\":false,\"searchEngines\":false}"],
+      "skipping keychain still runs localStorage: " + ai_calls(c_skip, "arcImportRun").join(" | "))
+    ai_answer(s_skip, "arcImportRun", true, "{\"cookies\":0,\"localStorageSites\":34,\"localStorageEntries\":420}")
+    t_skip.run_for(250.0)
+    debug_assert(t_skip.query(.Group, label="Site Data: denied") is Some(_) && t_skip.find_last("34 sites · cookies skipped") is Some(_), "pill shows sites imported & cookies skipped without green tick")
+    t_skip.click(.Button, label="Continue")
+    t_skip.run_for(200.0)
+    debug_assert(t_skip.find_last("Imported 34 sites. Cookies skipped.") is Some(_), "done summary shows sites & cookies skipped")
+    t_skip.dispose()
+
+    // 4. Keychain denied on Cookies, localStorage still succeeds (light & dark): no green tick, explicit "cookies denied".
+    for dark in [false, true] {
+      let tone = if dark { "dark" } else { "light" }
+      let c_den : Array[(String, String)] = []
+      let (s_den, t_den) = ai_modal(20915 + (if dark { 1 } else { 0 }), dark, c_den, found=ai_chrome_cookies_and_ls)
+      t_den.click(.Button, label="Continue")
+      t_den.run_for(200.0)
+      t_den.enter()
+      t_den.run_for(200.0)
+      ai_answer(s_den, "arcImportRun", true, "{\"bookmarks\":85,\"history\":640,\"passwords\":28,\"cookies\":0,\"cookiesDenied\":true,\"cookiesError\":\"cookies_keychain_denied\",\"localStorageSites\":34,\"localStorageEntries\":420,\"settings\":4}")
+      t_den.run_for(250.0)
+      debug_assert(t_den.find_last("Some of it didn’t come over") is Some(_) && t_den.query(.Group, label="Site Data: denied") is Some(_) && t_den.find_last("34 sites · cookies denied") is Some(_), tone + ": partial import pill without green tick")
+      ai_audit(t_den, "import-ls-ck-denied-import-" + tone)
+      t_den.click(.Button, label="Continue")
+      t_den.run_for(250.0)
+      debug_assert(t_den.find_last("Imported 85 bookmarks · 640 history items · 28 passwords · 34 sites · 4 settings. Cookies skipped (Keychain denied).") is Some(_), tone + ": done summary")
+      ai_audit(t_den, "import-ls-ck-denied-done-" + tone)
+      t_den.dispose()
+    }
+
+    // 5. Cookies succeeded, localStorage failed -> no green tick, explicit "site data unreadable".
+    let c_half : Array[(String, String)] = []
+    let (s_half, t_half) = ai_modal(20918, false, c_half, found=ai_chrome_cookies_and_ls)
+    t_half.click(.Button, label="Continue")
+    t_half.run_for(200.0)
+    t_half.enter()
+    t_half.run_for(200.0)
+    ai_answer(s_half, "arcImportRun", false, "{\"bookmarks\":85,\"cookies\":120,\"localStorageSites\":0,\"localStorageError\":\"local_storage_read_failed\",\"error\":\"local_storage_read_failed\"}")
+    t_half.run_for(250.0)
+    debug_assert(t_half.query(.Group, label="Site Data: error") is Some(_) && t_half.find_last("120 cookies · site data unreadable") is Some(_), "half failure names site data unreadable")
+    t_half.dispose()
+
+    // 6. Honest localStorage reason codes (localStorage-only skips Keychain step directly to Import).
+    let ls_only = "{\"sourceId\":\"chrome\",\"sourceName\":\"Chrome\",\"profile\":\"Default\",\"profileName\":\"Personal\",\"hasArcData\":false,\"bookmarks\":10,\"cookies\":0,\"localStorageAvailable\":true,\"platform\":\"macos\",\"isDefaultBrowser\":false}"
+    let ls_cases : Array[(String, String, String, String)] = [
+      ("ls_eperm", "{\"bookmarks\":10,\"cookies\":0,\"localStorageSites\":0,\"localStorageError\":\"local_storage_permission_denied\",\"error\":\"local_storage_permission_denied\"}", "Permission denied", "Imported 10 bookmarks. Site data skipped (permission denied)."),
+      ("ls_ver", "{\"bookmarks\":10,\"cookies\":0,\"localStorageSites\":0,\"localStorageError\":\"local_storage_unsupported_version\",\"error\":\"local_storage_unsupported_version\"}", "Unsupported version", "Imported 10 bookmarks. Site data skipped (unsupported format)."),
+      ("ls_read", "{\"bookmarks\":10,\"cookies\":0,\"localStorageSites\":0,\"localStorageError\":\"local_storage_read_failed\",\"error\":\"local_storage_read_failed\"}", "Site data unreadable", "Imported 10 bookmarks. Site data could not be imported."),
+      ("ls_limit", "{\"bookmarks\":10,\"cookies\":0,\"localStorageSites\":5000,\"localStorageLimitReached\":true}", "5,000 sites", "Imported 10 bookmarks · 5,000 sites. Some site data was skipped (size limit reached)."),
+    ]
+    for i in 0..<ls_cases.length() {
+      let (tag, reply, pill_text, done_text) = ls_cases[i]
+      let cc : Array[(String, String)] = []
+      let (ss, tt) = ai_modal(20920 + i, false, cc, found=ls_only)
+      debug_assert(tt.query(.Button, label="Import") is Some(_), tag + ": no keychain when only localStorage")
+      tt.click(.Button, label="Import")
+      ai_answer(ss, "arcImportRun", tag == "ls_limit", reply)
+      tt.run_for(200.0)
+      debug_assert(tt.find_last(pill_text) is Some(_), tag + ": pill shows " + pill_text)
+      tt.click(.Button, label="Continue")
+      tt.run_for(200.0)
+      debug_assert(tt.find_last(done_text) is Some(_), tag + ": done shows " + done_text)
+      tt.dispose()
+    }
+
+    // 7. Private window hides import and does not match localstorage/site data.
+    let s_otr = SidebarStore::new(20930, fn(_, _) { () }, fn(_, _, _, _) { () })
+    let t_otr = ui::Tester::tree(fn(root) { build_overlay_view(root, s_otr) }, w=940.0, h=760.0, theme=lg::ui_theme)
+    s_otr.apply_snapshot(ai_snap(false, otr=true))
+    t_otr.run_for(250.0)
+    debug_assert(t_otr.query(.Dialog, label="Import from Chrome") is None && !arc_import_matches(s_otr, "localstorage") && !arc_import_matches(s_otr, "site data"), "private window hides localStorage import")
+    t_otr.dispose()
   })
 }

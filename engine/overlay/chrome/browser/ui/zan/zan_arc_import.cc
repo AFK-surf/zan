@@ -143,6 +143,11 @@ bool ProfileHasData(const base::FilePath& profile_path) {
   const base::FilePath net_cookies =
       profile_path.Append(FILE_PATH_LITERAL("Network")).Append(FILE_PATH_LITERAL("Cookies"));
   if (!base::IsLink(net_cookies) && base::PathExists(net_cookies)) return true;
+  const base::FilePath ls_sqlite = profile_path.Append(FILE_PATH_LITERAL("LocalStorage"));
+  if (!base::IsLink(ls_sqlite) && base::PathExists(ls_sqlite)) return true;
+  const base::FilePath ls_ldb =
+      profile_path.Append(FILE_PATH_LITERAL("Local Storage")).Append(FILE_PATH_LITERAL("leveldb"));
+  if (!base::IsLink(ls_ldb) && base::DirectoryExists(ls_ldb)) return true;
   return false;
 }
 
@@ -585,7 +590,7 @@ void ZanArcImport::Handle(const std::string& method, const base::DictValue& para
     run_profile_ = profile->GetWeakPtr();
     run_source_ = target;
     run_profile_dir_ = profile_dir;
-    Begin(selection.core, selection.history, selection.passwords, selection.cookies);
+    Begin(selection.core, selection.history, selection.passwords, selection.cookies, selection.local_storage);
     auto run = base::BindOnce(&ZanArcImport::Run, weak_factory_.GetWeakPtr(), selection.core, profile_id,
                               favorites.Clone(),
                               base::BindOnce(&ZanArcImport::AfterCore, weak_factory_.GetWeakPtr(), std::move(reply)));

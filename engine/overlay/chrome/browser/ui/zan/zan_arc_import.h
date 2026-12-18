@@ -19,6 +19,7 @@
 #include "chrome/browser/ui/zan/zan_import_sources_policy.h"
 #include "components/password_manager/core/browser/password_store/password_store_consumer.h"
 #include "components/password_manager/core/browser/password_store/password_store_interface.h"
+#include "components/services/storage/public/mojom/storage_usage_info.mojom-forward.h"
 #include "net/cookies/canonical_cookie.h"
 #include "ui/shell_dialogs/select_file_dialog.h"
 
@@ -43,6 +44,7 @@ class ZanArcImport : public ui::SelectFileDialog::Listener,
   struct Read;
   struct Logins;
   struct CookiesRead;
+  struct LocalStorageReadData;
   struct SecretsBundle;
 
   // `on_progress`: the import's progress changed (the snapshot's `arcImportProgress`); must not run it in place.
@@ -73,7 +75,7 @@ class ZanArcImport : public ui::SelectFileDialog::Listener,
   void FileSelected(const ui::SelectedFileInfo& file, int index) override;
   void FileSelectionCanceled() override;
   // Resolve all requested categories before dismissing the card.
-  void Begin(const arc::Kinds& kinds, bool history, bool passwords, bool cookies);
+  void Begin(const arc::Kinds& kinds, bool history, bool passwords, bool cookies, bool local_storage);
   void SetProgress(const std::string& category, const char* status, int count = 0, const std::string& error = "");
   void AfterCore(ReplyCallback reply, bool ok, const base::Value& result);
   base::ListValue Categories() const;
@@ -89,6 +91,10 @@ class ZanArcImport : public ui::SelectFileDialog::Listener,
   void Cookies();
   void CookiesExisting(const net::CookieList& existing);
   void CookiesDone(std::string status, int count, std::string error);
+  void LocalStorage();
+  void LocalStorageRead(std::unique_ptr<LocalStorageReadData> read);
+  void LocalStorageExisting(std::vector<storage::mojom::StorageUsageInfoPtr> usage);
+  void LocalStorageDone(std::string status, int count, std::string error);
   // What the run's password store already holds, so that nothing there is replaced.
   void OnGetPasswordStoreResultsOrErrorFrom(
       password_manager::PasswordStoreInterface* store,
@@ -115,11 +121,13 @@ class ZanArcImport : public ui::SelectFileDialog::Listener,
   const arc::BrowserSource* run_source_ = &arc::DefaultSource();
   std::string run_profile_dir_;
   base::FilePath run_root_;
-  bool history_ = false, passwords_ = false, cookies_ = false;
+  bool history_ = false, passwords_ = false, cookies_ = false, local_storage_ = false;
   std::string core_error_;            // why the core import read nothing (then neither do history and passwords)
   base::DictValue passwords_result_;  // passwordsDenied / Skipped / SkippedAppBound / Existing / Hint, for the answer
   base::DictValue cookies_result_;    // cookiesDenied / Skipped / SkippedAppBound / Existing / Expired / Rejected / Error
+  base::DictValue local_storage_result_;  // localStorageSites / Entries / Existing / OverQuota / Skipped / LimitReached / Error
   std::unique_ptr<CookiesRead> pending_cookies_;
+  std::unique_ptr<LocalStorageReadData> pending_local_storage_;
   scoped_refptr<password_manager::PasswordStoreInterface> pending_store_;  // asked what it holds
   std::vector<password_manager::StoredCredential> pending_logins_;         // Arc's, opened, to add after
   std::string pending_status_, pending_error_;
