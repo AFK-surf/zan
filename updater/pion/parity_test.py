@@ -53,7 +53,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 PION_PKG_DIR = ROOT / "updater" / "pion"
-LIVE_MANIFEST = "https://zan-surf.pages.dev/r/latest.json"
+LIVE_MANIFEST = "https://zan.bz/r/latest.json"
 ORACLE_DIR = PION_PKG_DIR / "testdata" / "go-oracle"
 
 # Archives the checks write carry no clock: a recording matches its inputs by digest.

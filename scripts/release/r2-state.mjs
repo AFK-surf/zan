@@ -11,7 +11,7 @@ import crypto from "node:crypto";
 
 export const CF_R2_OBJECT_NOT_FOUND_CODE = 10007;
 
-export function buildR2ObjectRequest(relKey, { dryRun = false, accountId = "", apiToken = "", bucket = "zan-releases", publicBaseUrl = "https://zan-surf.pages.dev/r", apiBaseUrl = "https://api.cloudflare.com/client/v4" } = {}) {
+export function buildR2ObjectRequest(relKey, { dryRun = false, accountId = "", apiToken = "", bucket = "zan-releases", publicBaseUrl = "https://zan.bz/r", apiBaseUrl = "https://api.cloudflare.com/client/v4" } = {}) {
   const encodedKey = relKey.split("/").map(encodeURIComponent).join("/");
   if (!dryRun) {
     if (!accountId || !apiToken) {

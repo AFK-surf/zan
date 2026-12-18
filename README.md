@@ -1,5 +1,5 @@
 <p align="center">
-  <a href="https://zan-surf.pages.dev"><img src="site/public/og.jpg" width="880" alt="Zan, an open-source browser on Chromium with a native GPU interface"></a>
+  <a href="https://zan.bz"><img src="site/public/og.jpg" width="880" alt="Zan, an open-source browser on Chromium with a native GPU interface"></a>
 </p>
 
 <p align="center">
@@ -8,8 +8,8 @@
 </p>
 
 <p align="center">
-  <a href="https://zan-surf.pages.dev"><b>Download</b></a>
-  &nbsp;·&nbsp; <a href="https://zan-surf.pages.dev/about">About</a>
+  <a href="https://zan.bz"><b>Download</b></a>
+  &nbsp;·&nbsp; <a href="https://zan.bz/about">About</a>
   &nbsp;·&nbsp; <a href="CHANGELOG.md">Changelog</a>
   &nbsp;·&nbsp; <a href="docs/architecture.md">Architecture</a>
   <br>
