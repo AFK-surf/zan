@@ -579,6 +579,7 @@ pub fn build_zan_library(
   // A column's menu, and its theme: the editor is the window's Space's, so another Space is gone to first and the
   // editor opened once the window shows it.
   let space_menu = LibSpaceMenu::new()
+  let space_drag = LibSpaceDrag::new()
   let theme_for = signals::ref_new("")
   let edit_theme = fn(sid : String) -> Unit {
     if store.active_space_id.untracked() == sid {
@@ -762,7 +763,7 @@ pub fn build_zan_library(
           // (the Spaces side by side, a column each, where the Library is wide enough for one; else the list)
           let cols = fn() { sec == "spaces" && zan_lib_cols_on(zan_lib_w(store, root)) }
           page.show(fn() { keys.get().length() > 0 && cols() }, at_once=true, fn(strip : view::View) -> Unit {
-            build_zan_lib_space_cols(strip, lv, store, model, fn() { keys.get() }, space_menu)
+            build_zan_lib_space_cols(strip, lv, store, model, fn() { keys.get() }, space_menu, space_drag)
           })
           page.show(fn() { keys.get().length() > 0 && !cols() }, at_once=true, fn(lst : view::View) -> Unit {
             let sc = view::Scroll::new()
@@ -808,7 +809,7 @@ pub fn build_zan_library(
     let se = store.space_edit
     cs_icon_picker(lv, se.menu_at, se.picker, se.emoji_query, fn() { se.icon.get() }, fn(icon : String) { zan_space_edit_pick(store, icon) },
       fn() { zan_space_edit_picker_close(store) }, on=fn() { se.place.get() == "library" })
-    build_zan_lib_space_menu(lv, store, space_menu, edit_theme)
+    build_zan_lib_space_menu(lv, store, space_menu, edit_theme, space_drag, fn() { keys.get() })
     lv.owns(fn() { space_menu.close() }) |> ignore
     arrive()
   })

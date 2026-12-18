@@ -47,10 +47,11 @@ fn PopupClient::set_opening(self : PopupClient, req : Option[PopupAttempt]) -> U
   self.pending.set(req is Some(_))
 }
 
-///| What the host says it can do: (popupV1, tabBatchV1, tabBatchV2, webviewSplitDragV1, updateSpaceV1, siteInfoV2, privateWindowV1, sidebarTransientDismissV1, sidebarPushV1).
-fn sj_host_caps(j : SnapJson) -> (Bool, Bool, Bool, Bool, Bool, Bool, Bool, Bool, Bool) {
-  if !sj_begin_object(j) { return (false, false, false, false, false, false, false, false, false) }
+///| What the host says it can do: (popupV1, tabBatchV1, tabBatchV2, webviewSplitDragV1, updateSpaceV1, siteInfoV2, privateWindowV1, sidebarTransientDismissV1, sidebarPushV1, reorderSpacesV1).
+fn sj_host_caps(j : SnapJson) -> (Bool, Bool, Bool, Bool, Bool, Bool, Bool, Bool, Bool, Bool) {
+  if !sj_begin_object(j) { return (false, false, false, false, false, false, false, false, false, false) }
   let mut push = false
+  let mut reorder = false
   let mut dismiss = false
   let mut private_window = false
   let mut popup = false
@@ -69,9 +70,10 @@ fn sj_host_caps(j : SnapJson) -> (Bool, Bool, Bool, Bool, Bool, Bool, Bool, Bool
     else if sj_key_eq(j, "sidebarTransientDismissV1") { dismiss = sj_read_bool(j, false) }
     else if sj_key_eq(j, "privateWindowV1") { private_window = sj_read_bool(j, false) }
     else if sj_key_eq(j, "sidebarPushV1") { push = sj_read_bool(j, false) }
+    else if sj_key_eq(j, "reorderSpacesV1") { reorder = sj_read_bool(j, false) }
     else { sj_skip(j) }
   }
-  (popup, batch, batch2, webview_split_drag, update_space, site_info_v2, private_window, dismiss, push)
+  (popup, batch, batch2, webview_split_drag, update_space, site_info_v2, private_window, dismiss, push, reorder)
 }
 
 fn popup_id(epoch : Int) -> String { "sidebar-" + epoch.to_string() }

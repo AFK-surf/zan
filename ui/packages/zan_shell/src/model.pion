@@ -253,6 +253,8 @@ pub struct SidebarSnapshot {
   ///| (`sidebarPushDocked`, 0 otherwise).
   pub sidebar_push_capable : Bool
   pub sidebar_push_docked : Int
+  ///| The host puts a Profile's Spaces in a new order (`reorderSpaces`, hostCaps.reorderSpacesV1).
+  pub reorder_spaces_capable : Bool
   ///| The host opens a new window and a private one from the sidebar (`newWindow`, `newIncognitoWindow`): its
   ///| `canOpenWindow` / `canOpenIncognito`, each counted only beside hostCaps.privateWindowV1 (an older host: neither).
   pub can_open_window : Bool
@@ -329,7 +331,7 @@ pub struct SidebarSnapshot {
 pub fn SidebarSnapshot::empty() -> SidebarSnapshot {
   SidebarSnapshot::{
     sidebar_transient_dismiss_capable:false, sidebar_dismiss_seq:0,
-    popup_capable:false, tab_batch_capable:false, tab_batch_v2:false, webview_split_drag_capable:false, update_space_capable:false, sidebar_push_capable:false, sidebar_push_docked:0, popup_surface:None, popup_closed:None,
+    popup_capable:false, tab_batch_capable:false, tab_batch_v2:false, webview_split_drag_capable:false, update_space_capable:false, sidebar_push_capable:false, sidebar_push_docked:0, reorder_spaces_capable:false, popup_surface:None, popup_closed:None,
     can_open_window: false, can_open_incognito: false,
     window_id: "",
     active_profile_id: "",
@@ -1097,6 +1099,7 @@ pub fn parse_snapshot_packet(raw : String) -> SnapshotPacket {
   let mut update_space_capable = false
   let mut sidebar_push_capable = false
   let mut sidebar_push_docked = 0
+  let mut reorder_spaces_capable = false
   let mut private_window_v1 = false
   let mut can_open_window = false
   let mut can_open_incognito = false
@@ -1220,8 +1223,9 @@ pub fn parse_snapshot_packet(raw : String) -> SnapshotPacket {
     else if sj_key_eq(j, "sidebarDismissSeq") { sidebar_dismiss_seq = sj_read_int(j, 0) }
     else if sj_key_eq(j, "sidebarPushDocked") { sidebar_push_docked = sj_read_int(j, 0) }
     else if sj_key_eq(j, "hostCaps") {
-      let (p, b, b2, wsd, us, si2, pw, dismiss, push) = sj_host_caps(j)
+      let (p, b, b2, wsd, us, si2, pw, dismiss, push, reorder) = sj_host_caps(j)
       sidebar_push_capable = push
+      reorder_spaces_capable = reorder
       sidebar_transient_dismiss_capable = dismiss
       popup_capable = p
       tab_batch_capable = b
@@ -1286,6 +1290,7 @@ pub fn parse_snapshot_packet(raw : String) -> SnapshotPacket {
     sidebar_transient_dismiss_capable, sidebar_dismiss_seq,
     popup_capable, tab_batch_capable, tab_batch_v2, webview_split_drag_capable, update_space_capable,
     sidebar_push_capable, sidebar_push_docked: if sidebar_push_capable && sidebar_push_docked > 0 { sidebar_push_docked } else { 0 },
+    reorder_spaces_capable,
     popup_surface, popup_closed,
     can_open_window: private_window_v1 && can_open_window, can_open_incognito: private_window_v1 && can_open_incognito,
     window_id, active_profile_id, active_space_id, is_off_the_record, favicon_scope,
@@ -1485,6 +1490,14 @@ pub fn json_obj_update_space(id : String, name : Option[String], icon : Option[S
   if icon is Some(i) {
     jw_field(sb, "icon", i)
   }
+  jw_end(sb)
+}
+
+/// Encodes `{"ids": [...]}` for `reorderSpaces`: the Profile in use's Spaces in their new order.
+pub fn json_obj_reorder_spaces(ids : Array[String]) -> String {
+  let sb = StringBuilder()
+  jw_key(sb, "ids")
+  json::write_array(sb, ids)
   jw_end(sb)
 }
 
