@@ -20,8 +20,10 @@
 #include "base/task/sequenced_task_runner.h"
 #include "build/build_config.h"
 #include "chrome/browser/browser_process.h"
+#include "chrome/browser/content_settings/page_specific_content_settings_delegate.h"
 #include "chrome/browser/lifetime/application_lifetime_desktop.h"
 #include "chrome/browser/lifetime/browser_shutdown.h"
+#include "chrome/browser/media/webrtc/media_capture_devices_dispatcher.h"
 #include "chrome/browser/profiles/keep_alive/profile_keep_alive_types.h"
 #include "chrome/browser/profiles/keep_alive/scoped_profile_keep_alive.h"
 #include "chrome/browser/profiles/profile.h"
@@ -45,14 +47,17 @@
 #include "chrome/browser/ui/zan/zan_toast_widget.h"
 #include "chrome/browser/ui/zan/zan_window_group.h"
 #include "chrome/common/chrome_switches.h"
+#include "components/content_settings/browser/page_specific_content_settings.h"
 #include "components/input/native_web_keyboard_event.h"
 #include "components/javascript_dialogs/app_modal_dialog_manager.h"
 #include "components/keep_alive_registry/keep_alive_registry.h"
 #include "components/keep_alive_registry/keep_alive_types.h"
 #include "components/keep_alive_registry/scoped_keep_alive.h"
+#include "components/permissions/permission_request_manager.h"
 #include "components/prefs/pref_service.h"
 #include "content/public/browser/invalidate_type.h"
 #include "content/public/browser/keyboard_event_processing_result.h"
+#include "content/public/browser/media_stream_request.h"
 #include "content/public/browser/navigation_controller.h"
 #include "content/public/browser/navigation_handle.h"
 #include "content/public/browser/web_contents.h"
@@ -60,6 +65,7 @@
 #include "content/public/common/content_switches.h"
 #include "content/public/common/referrer.h"
 #include "third_party/blink/public/common/input/web_input_event.h"
+#include "third_party/blink/public/mojom/mediastream/media_stream.mojom.h"
 #include "third_party/skia/include/core/SkColor.h"
 #include "ui/base/accelerators/accelerator.h"
 #include "ui/base/base_window.h"
@@ -234,6 +240,15 @@ class LittleZan final : public views::WidgetDelegate,
     widget_->CenterWindow(gfx::Size(1080, 760));
     contents_->SetDelegate(this);
     page_->SetWebContents(contents_.get());
+    if (!content_settings::PageSpecificContentSettings::
+            GetDelegateForWebContents(contents_.get())) {
+      content_settings::PageSpecificContentSettings::CreateForWebContents(
+          contents_.get(),
+          std::make_unique<PageSpecificContentSettingsDelegate>(
+              contents_.get()));
+    }
+    permissions::PermissionRequestManager::CreateForWebContents(
+        contents_.get());
     if (!AttachInvarNativeViewPlatform(bar_, NativeBar(), false,
                                        SurfaceKey())) {
       return false;
@@ -377,6 +392,16 @@ class LittleZan final : public views::WidgetDelegate,
   void OnViewBoundsChanged(views::View*) override { Layout(); }
   void OnViewThemeChanged(views::View*) override { Push(); }
 
+  void OnWidgetBoundsChanged(views::Widget*, const gfx::Rect&) override {
+    if (contents_) {
+      if (auto* permissions =
+              permissions::PermissionRequestManager::FromWebContents(
+                  contents_.get())) {
+        permissions->UpdateAnchor();
+      }
+    }
+  }
+
   void OnWidgetActivationChanged(views::Widget*, bool active) override {
     if (!active && menu_open_) {
       ++menu_close_seq_;
@@ -437,6 +462,28 @@ class LittleZan final : public views::WidgetDelegate,
   }
 
   void CloseContents(content::WebContents*) override { widget_->Close(); }
+
+  void RequestMediaAccessPermission(
+      content::WebContents* web_contents,
+      const content::MediaStreamRequest& request,
+      content::MediaResponseCallback callback) override {
+    if (before_unload_ || !web_contents || web_contents != contents_.get()) {
+      std::move(callback).Run(
+          blink::mojom::StreamDevicesSet(),
+          blink::mojom::MediaStreamRequestResult::INVALID_STATE, nullptr);
+      return;
+    }
+    MediaCaptureDevicesDispatcher::GetInstance()->ProcessMediaAccessRequest(
+        web_contents, request, std::move(callback));
+  }
+
+  bool CheckMediaAccessPermission(
+      content::RenderFrameHost* render_frame_host,
+      const url::Origin& security_origin,
+      blink::mojom::MediaStreamType type) override {
+    return MediaCaptureDevicesDispatcher::GetInstance()
+        ->CheckMediaAccessPermission(render_frame_host, security_origin, type);
+  }
 
   void OnStoreChanged(uintptr_t, const base::DictValue&) {
     ZanSharedStore::GetInstance()->ReadState(
@@ -668,6 +715,7 @@ class LittleZan final : public views::WidgetDelegate,
       }
       return false;
     }
+    auto promoted = contents_->GetWeakPtr();
     contents_->SetDelegate(nullptr);
     weak_target->GetTabStripModel()->AppendWebContents(std::move(contents_),
                                                        true);
@@ -678,6 +726,13 @@ class LittleZan final : public views::WidgetDelegate,
       window->GetWindow()->Show();
       if (window) {
         window->GetWindow()->Activate();
+      }
+    }
+    if (promoted) {
+      if (auto* permissions =
+              permissions::PermissionRequestManager::FromWebContents(
+                  promoted.get())) {
+        permissions->UpdateAnchor();
       }
     }
     return true;

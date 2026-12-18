@@ -35,6 +35,7 @@ source_set("crash_recovery") {
     "//chrome/browser/profiles:profile",
     "//chrome/browser/profiles/keep_alive",
     "//chrome/common:constants",
+    "//components/permissions",
     "//components/prefs",
     "//content/public/common",
   ]
@@ -281,6 +282,7 @@ source_set("zan") {
     "//chrome/browser:shell_integration",
     "//chrome/browser/autocomplete",
     "//chrome/browser/bookmarks",
+    "//chrome/browser/content_settings",
     "//chrome/browser/content_settings:content_settings_factory",
     "//chrome/browser/extensions",
     "//chrome/browser/favicon",

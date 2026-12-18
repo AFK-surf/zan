@@ -375,6 +375,20 @@ test("Little Zan handles bar focus and reuses hidden Route D members", () => {
   assert.match(sidebar, /member.first == profile && !member.second->IsDeleteScheduled/);
 });
 
+test("Little Zan attaches PermissionRequestManager and delegates media permissions", () => {
+  const host = squash(overlay("zan_little_zan.cc"));
+  const build = overlay("BUILD.gn");
+  inOrder(host, "page_->SetWebContents(contents_.get())",
+          "PageSpecificContentSettings::CreateForWebContents(",
+          "permissions::PermissionRequestManager::CreateForWebContents(");
+  assert.ok(host.includes("void RequestMediaAccessPermission("));
+  assert.ok(host.includes("MediaCaptureDevicesDispatcher::GetInstance()->ProcessMediaAccessRequest("));
+  assert.ok(host.includes("bool CheckMediaAccessPermission("));
+  assert.ok(host.includes("permissions->UpdateAnchor()"));
+  assert.ok(build.includes('"//chrome/browser/content_settings"'));
+  assert.ok(build.includes('"//components/permissions"'));
+});
+
 test("sidebar overlay declares its Chromium header dependencies", () => {
   const h = overlay("zan_invar_sidebar.h");
   for (const include of ["base/memory/raw_ptr_exclusion.h", "chrome/browser/ui/zan/zan_hooks.h"]) {
