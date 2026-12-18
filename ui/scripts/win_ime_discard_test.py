@@ -9,6 +9,8 @@ import subprocess
 import sys
 import tempfile
 
+from cpp_host_harness import cas_build, exe_name
+
 
 def main() -> int:
     root = pathlib.Path(__file__).resolve().parents[2]
@@ -98,17 +100,20 @@ int main(void) {
         td_path = pathlib.Path(td)
         (td_path / "discard.inc").write_text(discard_fn, encoding="utf-8")
         c_file = td_path / "harness.c"
-        bin_file = td_path / "harness"
+        bin_file = td_path / exe_name("harness")
         c_file.write_text(harness, encoding="utf-8")
-        comp = subprocess.run(
+        def _capture(cmd):
+            p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+            return p.returncode, p.stdout or ""
+        comp_rc, comp_out, _ = cas_build(
             [cc, "-Wall", "-Wextra", "-Werror", "-U__APPLE__", f"-I{win_ime_dir}", str(c_file), "-o", str(bin_file)],
-            capture_output=True,
-            text=True,
+            bin_file,
+            work=td_path,
+            run=_capture,
         )
-        if comp.returncode != 0:
-            print(comp.stdout, end="")
-            print(comp.stderr, file=sys.stderr, end="")
-            return comp.returncode
+        if comp_rc != 0:
+            print(comp_out, file=sys.stderr, end="")
+            return comp_rc
         run = subprocess.run([str(bin_file)], capture_output=True, text=True)
         print(run.stdout, end="")
         if run.returncode != 0:

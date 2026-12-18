@@ -143,25 +143,39 @@ PID_MANIFEST=$!
     done
     # Each header needs a fresh translation unit: an earlier include must not hide a missing one.
     jobs="$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 1)"
-    python3 - "$CXX_BIN" "$jobs" "$ROOT/engine/overlay" "${inputs[@]}" <<'PYTHON'
+    python3 - "$CXX_BIN" "$jobs" "$ROOT/engine/overlay" "$ROOT/ui/scripts" "${inputs[@]}" <<'PYTHON'
 from concurrent.futures import ThreadPoolExecutor
+import os
 import subprocess
 import sys
 
-compiler, jobs, overlay, *inputs = sys.argv[1:]
+compiler, jobs, overlay, scripts_dir, *inputs = sys.argv[1:]
+cas_syntax_check = None
+if os.environ.get("ZAN_CPP_CAS_DIR") and os.path.isfile(os.path.join(scripts_dir, "cpp_host_harness.py")):
+    sys.path.insert(0, scripts_dir)
+    from cpp_host_harness import cas_syntax_check
+
+def run_stderr(cmd):
+    proc = subprocess.run(cmd, stderr=subprocess.PIPE)
+    return proc.returncode, proc.stderr.decode("utf-8", "replace")
 
 def check(path):
     flags = ["-std=c++20", "-Wunsafe-buffer-usage", "-Werror"]
     if path.endswith(".h"):
         flags.extend(["-x", "c++"])
-    return subprocess.run([compiler, *flags, "-fsyntax-only", "-I" + overlay, path], stderr=subprocess.PIPE)
+    cmd = [compiler, *flags, "-fsyntax-only", "-I" + overlay, path]
+    if cas_syntax_check is not None:
+        rc, err, _ = cas_syntax_check(cmd, run=run_stderr)
+        return rc, err
+    return run_stderr(cmd)
 
 failed = False
 with ThreadPoolExecutor(max_workers=max(1, min(4, int(jobs)))) as pool:
     # map yields results in input order even when compilers finish out of order.
-    for result in pool.map(check, inputs):
-        sys.stderr.buffer.write(result.stderr)
-        failed |= result.returncode != 0
+    for rc, err in pool.map(check, inputs):
+        if err:
+            sys.stderr.write(err)
+        failed |= rc != 0
 sys.exit(failed)
 PYTHON
     echo "UNSAFE_BUFFER_CHECK_OK"

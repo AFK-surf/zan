@@ -5,7 +5,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 
-from cpp_host_harness import cxx_command
+from cpp_host_harness import cas_check_call, cxx_command, exe_name
 from patch_sources import patch_source
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -56,8 +56,8 @@ if __name__ == "__main__":
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as work:
         src = Path(work) / "fullscreen_sidebar.cc"
-        exe = src.with_suffix("")
+        exe = Path(work) / exe_name(src.stem)
         src.write_text(generate(args.chromium_src))
-        subprocess.run([*cxx_command(os.environ.get("CXX", "c++")), "-std=c++20",
-                        "-I" + str(ROOT / "engine/overlay"), str(src), "-o", str(exe)], check=True)
+        cas_check_call([*cxx_command(os.environ.get("CXX", "c++")), "-std=c++20",
+                        "-I" + str(ROOT / "engine/overlay"), str(src), "-o", str(exe)], exe, work=work)
         subprocess.run([str(exe)], check=True)

@@ -4,7 +4,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 
-from cpp_host_harness import cxx_command
+from cpp_host_harness import cas_check_call, cxx_command
 from chromium_test_stubs import STD_INCLUDES
 
 repo = Path(__file__).resolve().parents[2]
@@ -244,6 +244,6 @@ with tempfile.TemporaryDirectory() as tmp:
     path = Path(tmp) / "child.cc"
     path.write_text(cpp)
     exe = path.with_suffix(".exe")
-    subprocess.run([*cxx_command(os.environ.get("CXX", "c++")), "-std=c++20", "-Wall", "-Wextra",
-                    "-Werror", "-I" + str(overlay), str(path), "-o", str(exe)], check=True)
+    cas_check_call([*cxx_command(os.environ.get("CXX", "c++")), "-std=c++20", "-Wall", "-Wextra",
+                    "-Werror", "-I" + str(overlay), str(path), "-o", str(exe)], exe, work=tmp)
     subprocess.run([str(exe)], check=True)

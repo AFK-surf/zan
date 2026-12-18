@@ -5,7 +5,7 @@ import subprocess
 import sys
 import tempfile
 
-from cpp_host_harness import cxx_command
+from cpp_host_harness import cas_check_call, cxx_command, exe_name
 
 root = pathlib.Path(__file__).resolve().parents[2]
 zan = root / "engine/overlay/chrome/browser/ui/zan"
@@ -24,9 +24,9 @@ with tempfile.TemporaryDirectory() as tmp:
                     'int main() { zan::NotePopupPointerRequestPlatform(nullptr); '
                     'zan::FinishPopupPointerPlatform(nullptr,false); zan::ResetPopupPointerPlatform(nullptr); '
                     'return zan::PointerStartedInSidebarPlatform(nullptr,false); }')
-    exe = work / "probe"
-    subprocess.run([*cxx_command(cxx), "-std=c++20", "-I"+tmp, str(main),
-                    str(zan / "zan_invar_view_stub.cc"), "-o", str(exe)], check=True)
+    exe = work / exe_name("probe")
+    cas_check_call([*cxx_command(cxx), "-std=c++20", "-I"+tmp, str(main),
+                    str(zan / "zan_invar_view_stub.cc"), "-o", str(exe)], exe, work=work)
     subprocess.run([str(exe)], check=True)
     if sys.platform == "darwin":
         mac = (zan / "zan_invar_view_mac.mm").read_text()

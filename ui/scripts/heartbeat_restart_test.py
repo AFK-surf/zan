@@ -5,7 +5,7 @@ import os
 import subprocess
 import tempfile
 
-from cpp_host_harness import cxx_command
+from cpp_host_harness import cas_check_call, cxx_command, exe_name
 
 source = r'''
 #include "desktop.hpp"
@@ -52,9 +52,9 @@ repo = Path(__file__).resolve().parents[2]
 with tempfile.TemporaryDirectory() as tmp:
     tmp = Path(tmp)
     cpp = tmp / 'recorder.cc'
-    exe = tmp / 'recorder'
+    exe = tmp / exe_name('recorder')
     cpp.write_text(source)
-    subprocess.run([*cxx_command(os.environ.get('CXX','c++')), '-std=c++20', '-pthread', '-Wall', '-Wextra', '-Werror', '-I', str(repo/'ui/packages/frame_log'), str(cpp), '-o', str(exe)], check=True)
+    cas_check_call([*cxx_command(os.environ.get('CXX','c++')), '-std=c++20', '-pthread', '-Wall', '-Wextra', '-Werror', '-I', str(repo/'ui/packages/frame_log'), str(cpp), '-o', str(exe)], exe, work=tmp)
     def launch(path, operation):
         proc = subprocess.run([str(exe), str(path), operation], stdout=subprocess.PIPE, check=False)
         assert proc.returncode == (7 if operation == 'pending-direct-unclean' else 0)

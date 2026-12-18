@@ -183,6 +183,8 @@ extra_cc_libs = {
 # so they do not tail-run alone on one core after shorter tests finish.
 RUN_FIRST = (
     "check-pr-budget.sh",
+    "cpp_host_harness_test.py",
+    "native_ci_test.py",
     "audit-surface-theme.sh",
     "updater_wire_parity_test.py",
     "vts_hover_probe_test.py",

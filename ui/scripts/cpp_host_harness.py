@@ -323,14 +323,26 @@ class _Build:
     def sources(self) -> list[str]:
         out: list[str] = []
         skip = False
+        expect_lang = False
+        explicit_lang = False
         for arg in self.cmd[1:]:
+            if expect_lang:
+                explicit_lang = arg != "none"
+                expect_lang = False
+                continue
             if skip:
                 skip = False
+                continue
+            if arg == "-x":
+                expect_lang = True
+                continue
+            if arg.startswith("-x") and len(arg) > 2:
+                explicit_lang = arg[2:] != "none"
                 continue
             if arg in ("-o", "-MF", "-include", *_INCLUDE_FLAGS):
                 skip = True
                 continue
-            if not arg.startswith("-") and arg.lower().endswith(_SOURCE_EXTS):
+            if not arg.startswith("-") and arg != self.out and (explicit_lang or arg.lower().endswith(_SOURCE_EXTS)):
                 out.append(arg)
         return out
 
@@ -654,6 +666,125 @@ def _default_run(cmd: list[str]) -> tuple[int, str]:
 
 
 _CAS_ERRORS = (OSError, ValueError, KeyError, TypeError, AttributeError, subprocess.SubprocessError)
+_EMPTY_SHA256 = hashlib.sha256(b"").hexdigest()
+
+
+def _lookup_check(cas: str, build: _Build, key: str) -> bool:
+    """Return True when a prior zero-output syntax check for `key` still holds; False on any doubt."""
+    mpath = _manifest_path(cas, key)
+    if not os.path.isfile(mpath):
+        return False
+    with open(mpath, encoding="utf-8") as f:
+        manifest = json.load(f)
+    if not _valid_manifest(manifest, key) or manifest["blob"] != _EMPTY_SHA256:
+        return False
+    real_deps = []
+    for name, digest in manifest["deps"]:
+        path = build.denorm(name)
+        if _sha256_file(path) != digest:
+            return False
+        real_deps.append(path)
+    if build.shadow_probes(real_deps) != manifest["probes"]:
+        return False
+    blob = _blob_path(cas, _EMPTY_SHA256)
+    if not os.path.isfile(blob) or _sha256_file(blob) != _EMPTY_SHA256:
+        return False
+    _cas_used(key, _EMPTY_SHA256)
+    return True
+
+
+def _store_check(cas: str, build: _Build, key: str, deps: Sequence[str]) -> bool:
+    roots = build.user_roots()
+    tokens = _UNCACHEABLE + (_NAMES_ITSELF if build.work is not None else ())
+    entries: dict[str, str] = {}
+    for dep in deps:
+        name = build.norm_path(dep)
+        if name in entries:
+            continue
+        with open(dep, "rb") as f:
+            data = f.read()
+        entries[name] = hashlib.sha256(data).hexdigest()
+        a = os.path.normcase(os.path.abspath(dep))
+        if any(a.startswith(r + os.sep) for r in roots) and any(t in data for t in tokens):
+            return False
+    blob = _blob_path(cas, _EMPTY_SHA256)
+    os.makedirs(os.path.dirname(blob), exist_ok=True)
+    if not (os.path.isfile(blob) and _sha256_file(blob) == _EMPTY_SHA256):
+        _atomic_write(blob, data=b"")
+    manifest = {
+        "schema": CAS_SCHEMA,
+        "key": key,
+        "deps": sorted([k, v] for k, v in entries.items()),
+        "probes": build.shadow_probes(list(deps)),
+        "blob": _EMPTY_SHA256,
+    }
+    mpath = _manifest_path(cas, key)
+    os.makedirs(os.path.dirname(mpath), exist_ok=True)
+    _atomic_write(mpath, json.dumps(manifest, sort_keys=True).encode())
+    _cas_used(key, _EMPTY_SHA256)
+    return True
+
+
+def cas_syntax_check(
+    cmd: Sequence[str],
+    *,
+    work: str | Path | None = None,
+    run: Callable[[list[str]], tuple[int, str]] = _default_run,
+) -> tuple[int, str, str]:
+    """Run a `-fsyntax-only` compiler check through ZAN_CPP_CAS_DIR with the same input/header invalidation
+    contract as `cas_build`. Only a clean (rc=0, empty output) check is cached."""
+    cas = os.environ.get(CAS_DIR_ENV)
+    if not cas:
+        rc, output = run(list(cmd))
+        return rc, output, "bypass"
+    build = _Build(cmd, "", work)
+    if not build.eligible():
+        rc, output = run(list(cmd))
+        _cas_record("fail" if rc != 0 else "bypass")
+        return rc, output, "fail" if rc != 0 else "bypass"
+    key = None
+    try:
+        key = build.key()
+        if _lookup_check(cas, build, key):
+            _cas_record("hit")
+            return 0, "", "hit"
+    except _CAS_ERRORS:
+        key = key if isinstance(key, str) else None
+    fd, depfile = tempfile.mkstemp(suffix=".d")
+    os.close(fd)
+    try:
+        rc, output = run([*build.cmd, "-MD", "-MF", depfile])
+        if rc != 0:
+            _cas_record("fail")
+            return rc, output, "fail"
+        kind = "bypass"
+        if not output:
+            try:
+                deps = _scan_deps(build, depfile, run) if key else None
+                if deps and _store_check(cas, build, key, deps):
+                    kind = "miss"
+            except _CAS_ERRORS:
+                kind = "bypass"
+        _cas_record(kind)
+        return rc, output, kind
+    finally:
+        try:
+            os.remove(depfile)
+        except OSError:
+            pass
+
+
+def cas_check_call(
+    cmd: Sequence[str],
+    out: str | Path,
+    *,
+    work: str | Path | None = None,
+) -> str:
+    """Compile `cmd` -> `out` via `cas_build`, raising `CalledProcessError` on non-zero exit."""
+    rc, _, kind = cas_build(cmd, out, work=work)
+    if rc != 0:
+        raise subprocess.CalledProcessError(rc, list(cmd))
+    return kind
 
 
 def cas_build(
