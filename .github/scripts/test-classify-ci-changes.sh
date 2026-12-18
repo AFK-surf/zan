@@ -1264,7 +1264,7 @@ rb_case() { # <name> <want exit> <what its log must hold, or ""> <what it says w
     mkdir -p "${rb}/$(dirname -- "${file}")"
     seq 1 "${lines}" | sed 's/^/batch line /' >> "${rb}/${file}"
     git -C "${rb}" add -- "${file}"
-    git -C "${rb}" -c user.name="Peng Xiao" -c user.email=pengxiao@outlook.com commit -q -m "${message}"
+    git -C "${rb}" -c user.name="Test" -c user.email=test@example.com commit -q -m "${message}"
   done
   (cd "${rb}" && env -i PATH="${PATH}" HOME="${HOME}" CXX="${STUB_CXX}" EVENT_NAME=push PUSH_BEFORE_SHA="${base}" \
     bash -e "${WORK}/redlines-run.sh") > "${rb}.log" 2>&1 || rc=$?
@@ -1464,8 +1464,8 @@ group, warm = run("merge_group", head_branch="gh-readonly-queue/main/pr-1"), run
 mac = "Native GPU UI (Pion+Invar macOS Tests & AppKit Smoke)"
 offline = "Native UI Offline Tests (C++20 Sanitizers & Python)"
 win = "Native GPU UI (Pion+Invar Windows DLL & Win32 Embed Smoke)"
-linux = "Go Updater Tests & Cross-Compile"
-writers = [mac, offline, win, linux, "Go Updater Tests (Windows)", "Windows Single-File Pion+Invar SFX E2E Smoke",
+linux = "Pion Updater Tests"
+writers = [mac, offline, win, linux, "Pion Updater Tests (Windows)", "Windows Single-File Pion+Invar SFX E2E Smoke",
            "Patch Manifest Cold Check"]
 verified = {"updater", "updater_win", "installer", "ui", "patch_cold"}
 full = verified | {"browser", "leak_long"}

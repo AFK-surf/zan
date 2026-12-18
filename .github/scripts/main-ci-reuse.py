@@ -12,8 +12,8 @@ from urllib.parse import urlsplit
 
 WORKFLOW = "CI (Native UI & Updater)"
 GROUP_WRITERS = {
-    "updater": {"Go Updater Tests & Cross-Compile"},
-    "updater_win": {"Go Updater Tests (Windows)"},
+    "updater": {"Pion Updater Tests"},
+    "updater_win": {"Pion Updater Tests (Windows)"},
     "installer": {"Windows Single-File Pion+Invar SFX E2E Smoke"},
     "ui": {"Native GPU UI (Pion+Invar macOS Tests & AppKit Smoke)",
            "Native UI Offline Tests (C++20 Sanitizers & Python)",
