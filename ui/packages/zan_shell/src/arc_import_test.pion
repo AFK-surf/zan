@@ -289,13 +289,14 @@ test "Import from Arc card: at the empty tab's bottom right once Arc is found; I
     t5.run_for(100.0)
     debug_assert(ai_calls(c5, "arcImportScan").length() == 2, "another Profile: looked at again")
     t5.dispose()
-    // Never over the ⌘T bar or past the window's edge: a narrow or low window, none.
-    for size in [(700.0, 400.0), (1000.0, 330.0), (290.0, 700.0)] {
+    // Never past the window's edge: a narrow or low window, none; a small one with room (no bar on an empty tab), there.
+    for size in [(1000.0, 280.0), (290.0, 700.0), (700.0, 400.0)] {
       let c6 : Array[(String, String)] = []
       let (s6, t6) = ai_ntp(20715, false, c6, w=size.0, h=size.1)
       ai_answer(s6, "arcImportScan", true, ai_found)
       t6.run_for(300.0)
-      debug_assert(t6.query(.Group, label="Import from Arc") is None, "no room: \{size.0}x\{size.1}")
+      let shown = t6.query(.Group, label="Import from Arc") is Some(_)
+      debug_assert(shown == (size.0 == 700.0), "room for the card: \{size.0}x\{size.1} (shown=\{shown})")
       t6.dispose()
     }
     // Private windows: no look at all.

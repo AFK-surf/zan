@@ -1259,11 +1259,10 @@ int main(int argc, const char **argv) {
       [winI close];
     }
 
-    // Gate 16: Arc Blank Page ("ntp") synchronous zero-frame AppKit IME discard across
-    // Profile switch (case 0), blank-tab switch (case 1), and same-tab about:blank -> regular URL
-    // navigation (case 3: deactivates surface, rejects unmark/Return, recovers on re-entry),
-    // while passive refresh (case 2) preserves IME.
-    for (int g16 = 0; g16 < 4; g16++) {
+    // Gate 16: the Arc Blank Page ("ntp") is its canvas alone: typed keys and Return reach no field (zero
+    // omniboxQuery / navigate) on a blank tab or with no active tab, and Cmd+T / Cmd+L on it (the host counts them up in
+    // `ntpFocusSeq`) open the overlay's New Tab palette once each.
+    {
       NSWindow *winNtp = [[NSWindow alloc] initWithContentRect:NSMakeRect(160, 160, 960, 680)
                                                      styleMask:NSWindowStyleMaskTitled
                                                        backing:NSBackingStoreBuffered
@@ -1272,171 +1271,65 @@ int main(int argc, const char **argv) {
       int sidNtp = attach("ntp", 3, 0, &vt, "winNtp");
       NSView *boxNtp = (__bridge NSView *)nv(sidNtp);
       if (sidNtp <= 0 || !boxNtp) {
-        fprintf(stderr, "FAIL: Gate 16 — ntp attach failed (case %d)\n", g16);
+        fprintf(stderr, "FAIL: Gate 16 — ntp attach failed\n");
         return 60;
       }
       boxNtp.frame = winNtp.contentView.bounds;
       boxNtp.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
       [winNtp.contentView addSubview:boxNtp];
       [winNtp makeKeyAndOrderFront:nil];
-      const char *ntpSnapB =
+      const char *ntpSnaps[] = {
           "{\"windowId\":\"N\",\"activeProfileId\":\"B\",\"activeTabId\":100,"
-          "\"activeUrl\":\"about:blank\",\"tabs\":[{\"id\":1,\"title\":\"Alpha\",\"url\":\"https://a.example/\"}]}";
-      push(sidNtp, ntpSnapB, (uint32_t)strlen(ntpSnapB));
-      pump(0.20);
-      NSView<NSTextInputClient> *vNtp = (id)boxNtp.subviews.lastObject;
-      [winNtp makeFirstResponder:vNtp];
-      pump(0.15);
-      [vNtp insertText:@"before" replacementRange:NSMakeRange(NSNotFound, 0)];
-      pump(0.15);
-      [vNtp setMarkedText:@"中" selectedRange:NSMakeRange(1, 0) replacementRange:NSMakeRange(NSNotFound, 0)];
-      pump(0.15);
-      if (![vNtp hasMarkedText]) {
-        fprintf(stderr, "FAIL: Gate 16 — precondition setMarkedText did not enter marked state (case %d)\n", g16);
-        return 61;
-      }
-      int stopsBefore = g_omnibox_stop_count;
-      const char *ntpSnapNext = NULL;
-      if (g16 == 0) {
-        ntpSnapNext =
-            "{\"windowId\":\"N\",\"activeProfileId\":\"C\",\"activeTabId\":100,"
-            "\"activeUrl\":\"about:blank\",\"tabs\":[{\"id\":1,\"title\":\"Alpha\",\"url\":\"https://a.example/\"}]}";
-      } else if (g16 == 1) {
-        ntpSnapNext =
-            "{\"windowId\":\"N\",\"activeProfileId\":\"B\",\"activeTabId\":101,"
-            "\"activeUrl\":\"about:blank\",\"tabs\":[{\"id\":1,\"title\":\"Alpha\",\"url\":\"https://a.example/\"}]}";
-      } else if (g16 == 2) {
-        ntpSnapNext = ntpSnapB;
-      } else {
-        ntpSnapNext =
-            "{\"windowId\":\"N\",\"activeProfileId\":\"B\",\"activeTabId\":100,"
-            "\"activeUrl\":\"https://destination.example/\",\"tabs\":[{\"id\":1,\"title\":\"Alpha\",\"url\":\"https://a.example/\"}]}";
-      }
-      push(sidNtp, ntpSnapNext, (uint32_t)strlen(ntpSnapNext));
-      // Zero frame pumps between push_snapshot and unmarkText!
-      BOOL markedAtReturn = [vNtp hasMarkedText];
-      int queriesBeforeUnmark = g_omnibox_query_count;
-      int navBeforeReturn = g_nav_count;
-      [vNtp unmarkText];
-      pump(0.20);
-      if (g16 == 3) {
-        NSEvent *ret = [NSEvent keyEventWithType:NSEventTypeKeyDown
-                                        location:NSZeroPoint
-                                   modifierFlags:0
-                                       timestamp:NSProcessInfo.processInfo.systemUptime
-                                    windowNumber:winNtp.windowNumber
-                                         context:nil
-                                      characters:@"\r"
-                     charactersIgnoringModifiers:@"\r"
-                                       isARepeat:NO
-                                         keyCode:36];
-        [vNtp keyDown:ret];
-        pump(0.15);
-      }
-      NSString *mirrorAfter = (NSString *)[vNtp valueForKey:@"mirror"];
-      if (g16 == 2) {
-        if (!markedAtReturn) {
-          fprintf(stderr, "FAIL: Gate 16 case 2 — passive NTP refresh cleared active IME\n");
-          return 62;
-        }
-      } else {
-        if (markedAtReturn || g_omnibox_stop_count <= stopsBefore ||
-            g_omnibox_query_count != queriesBeforeUnmark ||
-            (g16 == 3 && g_nav_count != navBeforeReturn) ||
-            (mirrorAfter && mirrorAfter.length > 0)) {
-          fprintf(stderr, "FAIL: Gate 16 case %d — at_return=%d stopDelta=%d qDelta=%d navDelta=%d mirror=%s\n",
-                  g16, markedAtReturn, g_omnibox_stop_count - stopsBefore,
-                  g_omnibox_query_count - queriesBeforeUnmark,
-                  g_nav_count - navBeforeReturn,
-                  mirrorAfter ? mirrorAfter.UTF8String : "");
-          return 63;
-        }
-      }
-      [boxNtp removeFromSuperview];
-      detach(sidNtp);
-      [winNtp close];
-    }
-
-    // Gate 16b (PR #179 R2 P2): No-active-tab (`activeTabId: -1, activeUrl: "", tabs: []`) from
-    // both initial snapshot (kind=0) and after an active blank tab (kind=1) emits ZERO omniboxQuery,
-    // discards any OS IME composition synchronously when a valid blank tab arrives, emits ZERO
-    // stale navigation on unmark+Return, and accepts clean first new input.
-    for (int kind = 0; kind < 2; kind++) {
-      NSWindow *winNoTab = [[NSWindow alloc] initWithContentRect:NSMakeRect(160, 160, 960, 680)
-                                                       styleMask:NSWindowStyleMaskTitled
-                                                         backing:NSBackingStoreBuffered
-                                                           defer:NO];
-      winNoTab.releasedWhenClosed = NO;
-      int sidNoTab = attach("ntp", 3, 0, &vt, "winNoTab");
-      NSView *boxNoTab = (__bridge NSView *)nv(sidNoTab);
-      if (sidNoTab <= 0 || !boxNoTab) {
-        fprintf(stderr, "FAIL: Gate 16b — ntp attach failed (kind %d)\n", kind);
-        return 64;
-      }
-      boxNoTab.frame = winNoTab.contentView.bounds;
-      boxNoTab.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
-      [winNoTab.contentView addSubview:boxNoTab];
-      [winNoTab makeKeyAndOrderFront:nil];
-      const char *ntpSnapValid =
-          "{\"windowId\":\"N\",\"activeProfileId\":\"B\",\"activeTabId\":100,"
-          "\"activeUrl\":\"about:blank\",\"tabs\":[{\"id\":100,\"url\":\"about:blank\"},{\"id\":1,\"title\":\"Alpha\",\"url\":\"https://a.example/\"}]}";
-      const char *ntpSnapEmpty =
-          "{\"windowId\":\"N\",\"activeProfileId\":\"B\",\"activeTabId\":-1,\"activeUrl\":\"\",\"tabs\":[]}";
-      if (kind == 0) {
-        push(sidNoTab, ntpSnapEmpty, (uint32_t)strlen(ntpSnapEmpty));
-      } else {
-        push(sidNoTab, ntpSnapValid, (uint32_t)strlen(ntpSnapValid));
-        pump(0.20);
-        push(sidNoTab, ntpSnapEmpty, (uint32_t)strlen(ntpSnapEmpty));
-      }
-      pump(0.20);
-      NSView<NSTextInputClient> *vNoTab = (id)boxNoTab.subviews.lastObject;
-      [winNoTab makeFirstResponder:vNoTab];
-      pump(0.10);
-      int qBefore = g_omnibox_query_count;
-      [vNoTab insertText:@"orphan" replacementRange:NSMakeRange(NSNotFound, 0)];
-      pump(0.10);
-      [vNoTab setMarkedText:@"中" selectedRange:NSMakeRange(1, 0) replacementRange:NSMakeRange(NSNotFound, 0)];
-      pump(0.10);
-      int noTabQueries = g_omnibox_query_count - qBefore;
-      push(sidNoTab, ntpSnapValid, (uint32_t)strlen(ntpSnapValid));
-      BOOL markedAtNewTab = [vNoTab hasMarkedText];
-      [vNoTab unmarkText];
-      pump(0.18);
+          "\"activeUrl\":\"about:blank\",\"tabs\":[{\"id\":1,\"title\":\"Alpha\",\"url\":\"https://a.example/\"}]}",
+          "{\"windowId\":\"N\",\"activeProfileId\":\"B\",\"activeTabId\":-1,\"activeUrl\":\"\",\"tabs\":[]}",
+      };
       NSEvent *ret = [NSEvent keyEventWithType:NSEventTypeKeyDown
                                       location:NSZeroPoint
                                  modifierFlags:0
                                      timestamp:NSProcessInfo.processInfo.systemUptime
-                                  windowNumber:winNoTab.windowNumber
+                                  windowNumber:winNtp.windowNumber
                                        context:nil
                                     characters:@"\r"
                    charactersIgnoringModifiers:@"\r"
                                      isARepeat:NO
                                        keyCode:36];
-      int navBefore = g_nav_count;
-      [vNoTab keyDown:ret];
+      for (int k = 0; k < 2; k++) {
+        push(sidNtp, ntpSnaps[k], (uint32_t)strlen(ntpSnaps[k]));
+        pump(0.20);
+        NSView<NSTextInputClient> *vNtp = (id)boxNtp.subviews.lastObject;
+        [winNtp makeFirstResponder:vNtp];
+        pump(0.10);
+        int qBefore = g_omnibox_query_count, navBefore = g_nav_count, ovBefore = g_open_overlay_count;
+        [vNtp insertText:@"orphan" replacementRange:NSMakeRange(NSNotFound, 0)];
+        [vNtp keyDown:ret];
+        pump(0.20);
+        if (g_omnibox_query_count != qBefore || g_nav_count != navBefore || g_open_overlay_count != ovBefore) {
+          fprintf(stderr, "FAIL: Gate 16 snapshot %d — the blank page took typing: qDelta=%d navDelta=%d ovDelta=%d\n", k,
+                  g_omnibox_query_count - qBefore, g_nav_count - navBefore, g_open_overlay_count - ovBefore);
+          return 61;
+        }
+      }
+      // An empty window's placeholder: Cmd+T / Cmd+L counted up by the host opens the New Tab palette once each.
+      const char *ntpFocus[] = {
+          "{\"windowId\":\"N\",\"activeProfileId\":\"B\",\"activeTabId\":-1,\"activeUrl\":\"\",\"activeIsPlaceholder\":true,\"ntpFocusSeq\":0,\"tabs\":[]}",
+          "{\"windowId\":\"N\",\"activeProfileId\":\"B\",\"activeTabId\":-1,\"activeUrl\":\"\",\"activeIsPlaceholder\":true,\"ntpFocusSeq\":1,\"tabs\":[]}",
+          "{\"windowId\":\"N\",\"activeProfileId\":\"B\",\"activeTabId\":-1,\"activeUrl\":\"\",\"activeIsPlaceholder\":true,\"ntpFocusSeq\":2,\"tabs\":[]}",
+      };
+      push(sidNtp, ntpFocus[0], (uint32_t)strlen(ntpFocus[0]));
       pump(0.15);
-      int unexpectedNav = g_nav_count - navBefore;
-      if (noTabQueries != 0 || markedAtNewTab || unexpectedNav != 0) {
-        fprintf(stderr, "FAIL: Gate 16b kind %d — noTabQueries=%d markedAtNewTab=%d unexpectedNav=%d payload=%s\n",
-                kind, noTabQueries, markedAtNewTab, unexpectedNav, g_last_nav);
-        return 65;
+      for (int k = 1; k < 3; k++) {
+        int ovBefore = g_open_overlay_count;
+        push(sidNtp, ntpFocus[k], (uint32_t)strlen(ntpFocus[k]));
+        pump_until(^BOOL { return g_open_overlay_count > ovBefore; }, 5.0);
+        if (g_open_overlay_count != ovBefore + 1 || !strstr(g_last_open_overlay, "\"newTab\"")) {
+          fprintf(stderr, "FAIL: Gate 16 — ntpFocusSeq %d opened %d palettes (last %s)\n", k,
+                  g_open_overlay_count - ovBefore, g_last_open_overlay);
+          return 62;
+        }
       }
-      // First new input after entering the valid blank tab must work normally.
-      int navBeforeFresh = g_nav_count;
-      g_last_nav[0] = '\0';
-      [vNoTab insertText:@"fresh" replacementRange:NSMakeRange(NSNotFound, 0)];
-      pump_until(^BOOL { return [[(id)vNoTab valueForKey:@"mirror"] isEqualToString:@"fresh"]; }, 5.0);
-      [vNoTab keyDown:ret];
-      pump_until(^BOOL { return g_nav_count > navBeforeFresh; }, 5.0);
-      if (g_nav_count - navBeforeFresh != 1 || strcmp(g_last_nav, "{\"url\":\"fresh\"}") != 0) {
-        fprintf(stderr, "FAIL: Gate 16b kind %d — fresh input failed (navDelta=%d payload=%s)\n",
-                kind, g_nav_count - navBeforeFresh, g_last_nav);
-        return 66;
-      }
-      [boxNoTab removeFromSuperview];
-      detach(sidNoTab);
-      [winNoTab close];
+      [boxNtp removeFromSuperview];
+      detach(sidNtp);
+      [winNtp close];
     }
 
     // Gate 17 (PR #183 R2 P2): inline autocomplete tells AppKit its picked suffix in the same

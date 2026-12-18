@@ -940,11 +940,11 @@ pub fn build_arc_import(parent : view::View, store : SidebarStore, matches : (St
 }
 
 ///| At the empty tab's bottom right once a quiet look found Arc's data, until used or put away: its Import opens the
-///| window. Only where it clears the centred ⌘T bar with its hints and rows (48pt each): a narrow or low window, none.
+///| window. Only where the window has room for it (24pt in from its edges); none while the New Tab palette or any
+///| other overlay is open over the empty tab.
 pub fn build_arc_import_card(
   root : view::View,
   store : SidebarStore,
-  rows : () -> Int,
   on_card_rect~ : Option[((Double, Double, Double, Double)) -> Unit] = None,
 ) -> Unit {
   let st = fn() { store.arc_import.get() }
@@ -958,10 +958,7 @@ pub fn build_arc_import_card(
     if now.1 && store.arc_import.get().phase == ARC_IDLE { arc_set(store, ArcImport::{ ..arc_import_idle(), phase: ARC_SCANNING }, "arcImportScan", "{}") }
   })
   let clear = fn() {
-    let (w, h) = (root.window_w(), root.window_h())
-    let bar_right = shell_ui::shell_centered_palette_left(0.0, w) + shell_ui::shell_centered_palette_w(w)
-    let bar_bottom = shell_ui::shell_palette_top(h) + 62.0 + 56.0 + 48.0 * rows().to_double() + 16.0
-    w >= arc_card_w + 48.0 && h >= arc_card_h + 48.0 && (w - 24.0 - arc_card_w >= bar_right + 16.0 || h - 24.0 - arc_card_h >= bar_bottom)
+    root.window_w() >= arc_card_w + 48.0 && root.window_h() >= arc_card_h + 48.0
   }
   let card_shown = fn() -> Bool {
     !zan_window_has_open_overlay(store) && store.arc_card.get() == 0 &&

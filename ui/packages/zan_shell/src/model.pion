@@ -1771,8 +1771,6 @@ pub struct SidebarStore {
   pub omnibox_req_seq : signals::Ref[Int]
   pub omnibox_active : signals::Ref[Bool]
   pub omnibox_reject_epoch : signals::Signal[Int]
-  pub ntp_surface_active : signals::Ref[Bool]
-  pub ntp_reset_epoch : signals::Signal[Int]
   pub active_is_placeholder : signals::Signal[Bool]
   pub ntp_focus_seq : signals::Signal[Int]
   pub update_status : signals::Signal[UpdateStatusState]
@@ -2000,7 +1998,7 @@ pub fn SidebarStore::next_omnibox_req_seq(self : SidebarStore) -> Int {
   let wid = snap.window_id
   let valid_wid = zan_valid_window_id(wid)
   let mut base = self.omnibox_req_seq.v
-  if valid_wid || self.ntp_surface_active.v {
+  if valid_wid {
     if snap.omnibox_seq > base {
       base = snap.omnibox_seq
     }
@@ -2136,8 +2134,6 @@ pub fn SidebarStore::new(
     omnibox_req_seq: signals::ref_new(0),
     omnibox_active: signals::ref_new(false),
     omnibox_reject_epoch: signals::signal(0),
-    ntp_surface_active: signals::ref_new(false),
-    ntp_reset_epoch: signals::signal(0),
     active_is_placeholder: signals::signal(false),
     ntp_focus_seq: signals::signal(0),
     update_status: signals::signal(UpdateStatusState::empty()),
@@ -3404,8 +3400,6 @@ fn SidebarStore::apply_snapshot_inner(self : SidebarStore, snap : SidebarSnapsho
     self.has_host_dark_mode.set(false)
   }
   let prev_active_tab_id = self.active_tab_id.untracked()
-  let prev_active_url = self.active_url.untracked()
-  let prev_is_placeholder = self.active_is_placeholder.untracked()
   self.active_tab_id.set(snap.active_tab_id)
   self.active_url.set(snap.active_url)
   self.active_is_placeholder.set(snap.active_is_placeholder)
@@ -3532,21 +3526,12 @@ fn SidebarStore::apply_snapshot_inner(self : SidebarStore, snap : SidebarSnapsho
   let overlay_session_changed =
     (snap.overlay.open && (!was_open || snap.overlay.seq != prev_overlay_seq || snap.active_profile_id != self.overlay_profile_id.v)) ||
     (was_open && !snap.overlay.open)
-  let prev_ntp_active = had_snapshot && ntp_target_is_blank(prev_active_tab_id, prev_active_url, is_placeholder=prev_is_placeholder)
-  let cur_ntp_active = ntp_target_is_blank(snap.active_tab_id, snap.active_url, is_placeholder=snap.active_is_placeholder)
-  let ntp_tab_changed = self.ntp_surface_active.v && had_snapshot && snap.active_tab_id != prev_active_tab_id
-  let ntp_blank_changed = self.ntp_surface_active.v && prev_ntp_active != cur_ntp_active
-  let ntp_context_reset = self.ntp_surface_active.v && (profile_changed || ntp_tab_changed || ntp_blank_changed)
-  if profile_changed || overlay_session_changed || ntp_tab_changed || ntp_blank_changed {
+  if profile_changed || overlay_session_changed {
     // Synchronously discard any active OS IME marked/composition text on the embedded
     // surface BEFORE push_snapshot returns — covering Profile switches (with or without
-    // simultaneous overlay.seq changes), overlay session open/reopen/close boundaries,
-    // and NTP blank-tab or blank<->regular URL transitions, while leaving passive
-    // same-Profile same-tab refreshes untouched.
+    // simultaneous overlay.seq changes) and overlay session open/reopen/close boundaries,
+    // while leaving passive same-Profile same-tab refreshes untouched.
     zan_discard_surface_ime(self.surface_id)
-  }
-  if ntp_context_reset {
-    self.ntp_reset_epoch.set(self.ntp_reset_epoch.untracked() + 1)
   }
   self.overlay_open.set(snap.overlay.open)
   if snap.overlay.open && (!was_open || snap.overlay.seq != self.last_overlay_seq.v) {
@@ -3620,13 +3605,9 @@ fn SidebarStore::apply_snapshot_inner(self : SidebarStore, snap : SidebarSnapsho
   if snap.omnibox_seq > 0 {
     zan_observe_window_omnibox_seq(snap.window_id, snap.omnibox_seq)
   }
-  let ntp_on_blank = self.ntp_surface_active.v && cur_ntp_active
-  let reopened_or_switched = if snap.overlay.open {
-    !was_open || snap.overlay.seq != prev_overlay_seq || profile_switched_while_open
-  } else {
-    ntp_context_reset
-  }
-  if !snap.overlay.open && !ntp_on_blank {
+  let reopened_or_switched = snap.overlay.open &&
+    (!was_open || snap.overlay.seq != prev_overlay_seq || profile_switched_while_open)
+  if !snap.overlay.open {
     self.omnibox_active.v = false
     if self.omnibox_result_seq.untracked() != 0 {
       self.omnibox_result_seq.set(0)

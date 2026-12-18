@@ -67,13 +67,13 @@ test "Address popover: a new tab, an older host (no capsule) and a window too na
     // Cmd+T is never anchored, even were a capsule sent.
     let (t1, _) = ap_open("newTab", capsule, 1280.0)
     let (x1, _, w1, r1) = ap_card(t1, false)
-    // (centered on the page column beside the 240pt sidebar: 240 + 1040 / 2 = 760)
-    debug_assert((w1 - ag_palette_w(1040.0)).abs() < 0.01 && (x1 + w1 / 2.0 - 760.0).abs() < 0.01 && r1 == 15.0, "newTab: x=\{x1} w=\{w1} r=\{r1}")
+    // (centered on the whole window, sidebar and all, as Arc's: 1280 / 2 = 640)
+    debug_assert((w1 - ag_palette_w(1280.0)).abs() < 0.01 && (x1 + w1 / 2.0 - 640.0).abs() < 0.01 && r1 == 15.0, "newTab: x=\{x1} w=\{w1} r=\{r1}")
     t1.dispose()
     // An older host sends no anchor: as before.
     let (t2, s2) = ap_open("navigate", "", 1280.0)
     let (x2, _, w2, r2) = ap_card(t2, false)
-    debug_assert(s2.overlay_anchor.untracked().w == 0 && (w2 - ag_palette_w(1040.0)).abs() < 0.01 && (x2 + w2 / 2.0 - 760.0).abs() < 0.01 && r2 == 15.0, "no anchor: x=\{x2} w=\{w2} r=\{r2}")
+    debug_assert(s2.overlay_anchor.untracked().w == 0 && (w2 - ag_palette_w(1280.0)).abs() < 0.01 && (x2 + w2 / 2.0 - 640.0).abs() < 0.01 && r2 == 15.0, "no anchor: x=\{x2} w=\{w2} r=\{r2}")
     t2.dispose()
     // A narrow window shortens it to 12pt inside the window (its halo drawn in on both sides); under 320pt it is
     // centered instead.
