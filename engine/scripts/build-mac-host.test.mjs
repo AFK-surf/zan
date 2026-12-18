@@ -1,0 +1,343 @@
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+import {
+  assertCleanZanEngineTree,
+  buildManifestSnippet,
+  collectPatchPaths,
+  inferPrevEngineVersion,
+  parseBuildArgs,
+  readPatchSurface,
+  resolveDeveloperDir,
+  restoreUnchangedMtimes,
+  runMacHostBuild,
+  shouldKeepDelta,
+  snapshotTreeFiles,
+} from "./build-mac-host.mjs";
+
+const repoDir = path.resolve(path.dirname(new URL(import.meta.url).pathname), "..", "..");
+
+test("resolveDeveloperDir follows flag > ZAN_DEVELOPER_DIR > DEVELOPER_DIR > Xcode_27 > Xcode", () => {
+  const existsOnly = (...allowed) => (p) => allowed.includes(p);
+  assert.equal(
+    resolveDeveloperDir({
+      flagValue: "/Custom/Xcode/Developer",
+      env: { ZAN_DEVELOPER_DIR: "/Env1", DEVELOPER_DIR: "/Env2" },
+      existsSync: existsOnly("/Applications/Xcode_27.app/Contents/Developer"),
+    }),
+    "/Custom/Xcode/Developer",
+  );
+  assert.equal(
+    resolveDeveloperDir({
+      env: { ZAN_DEVELOPER_DIR: "/Env1", DEVELOPER_DIR: "/Env2" },
+      existsSync: existsOnly("/Applications/Xcode_27.app/Contents/Developer"),
+    }),
+    "/Env1",
+  );
+  assert.equal(
+    resolveDeveloperDir({
+      env: { DEVELOPER_DIR: "/Env2" },
+      existsSync: existsOnly("/Applications/Xcode_27.app/Contents/Developer"),
+    }),
+    "/Env2",
+  );
+  assert.equal(
+    resolveDeveloperDir({
+      env: {},
+      existsSync: existsOnly(
+        "/Applications/Xcode_27.app/Contents/Developer",
+        "/Applications/Xcode.app/Contents/Developer",
+      ),
+    }),
+    "/Applications/Xcode_27.app/Contents/Developer",
+  );
+  assert.equal(
+    resolveDeveloperDir({
+      env: {},
+      existsSync: existsOnly("/Applications/Xcode.app/Contents/Developer"),
+    }),
+    "/Applications/Xcode.app/Contents/Developer",
+  );
+  assert.equal(resolveDeveloperDir({ env: {}, existsSync: () => false }), "");
+});
+
+test("parseBuildArgs computes dynamic defaults without hardcoded user paths", () => {
+  const manifest = JSON.parse(fs.readFileSync(path.join(repoDir, "engine-manifest.json"), "utf8"));
+  const ver = fs.readFileSync(path.join(repoDir, "engine", "VERSION"), "utf8").trim();
+
+  const defaults = parseBuildArgs([], {
+    repoDir,
+    env: {},
+    homeDir: "/Users/alice",
+    cpuCount: 24,
+    existsSync: (p) => p === "/Applications/Xcode_27.app/Contents/Developer",
+  });
+  assert.equal(defaults.chromiumSrc, "/Users/alice/zan-chromium/src");
+  assert.equal(defaults.depotTools, "/Users/alice/depot_tools");
+  assert.equal(defaults.developerDir, "/Applications/Xcode_27.app/Contents/Developer");
+  assert.equal(defaults.engineVersion, `${manifest.appVersion}-m${ver}`);
+  assert.equal(defaults.outDir, path.join(repoDir, "dist", "engine-host"));
+  assert.equal(defaults.jobs, 12);
+  assert.equal(defaults.expectedChromiumCommit, manifest.chromiumCommit);
+
+  const custom = parseBuildArgs(
+    [
+      "--chromium-src", "/Volumes/work/chromium/src",
+      "--depot-tools=/Volumes/work/depot_tools",
+      "--engine-version", "0.5.9-m160.0.8195.45",
+      "--jobs", "6",
+      "--prev-tarball", "/tmp/zan-engine-0.5.8-m160.0.8195.45-darwin-arm64.tar.gz",
+      "--allow-chromium-commit", "0123456789abcdef0123456789abcdef01234567",
+      "--skip-compile",
+      "--dry-run",
+    ],
+    { repoDir, env: { ZAN_CHROMIUM_SRC: "/ignored" }, homeDir: "/Users/alice", cpuCount: 4, existsSync: () => false },
+  );
+  assert.equal(custom.chromiumSrc, "/Volumes/work/chromium/src");
+  assert.equal(custom.depotTools, "/Volumes/work/depot_tools");
+  assert.equal(custom.engineVersion, "0.5.9-m160.0.8195.45");
+  assert.equal(custom.jobs, 6);
+  assert.equal(custom.prevEngineVersion, "0.5.8-m160.0.8195.45");
+  assert.equal(custom.expectedChromiumCommit, "0123456789abcdef0123456789abcdef01234567");
+  assert.equal(custom.skipCompile, true);
+  assert.equal(custom.dryRun, true);
+});
+
+test("dry-run prints plan without invoking external commands", () => {
+  const opts = parseBuildArgs(["--dry-run", "--engine-version", "0.5.9-m160.0.8195.45"], {
+    repoDir,
+    env: {},
+    homeDir: "/Users/bob",
+    cpuCount: 8,
+    existsSync: () => false,
+  });
+  let ran = 0;
+  const logs = [];
+  const res = runMacHostBuild(opts, {
+    run: () => { ran++; return ""; },
+    log: (m) => logs.push(m),
+  });
+  assert.equal(ran, 0);
+  assert.equal(res.dryRun, true);
+  assert.equal(res.plan.jobs, 8);
+  assert.match(res.plan.tarballPath, /zan-engine-0\.5\.9-m160\.0\.8195\.45-darwin-arm64\.tar\.gz$/);
+  assert.equal(logs.length, 1);
+});
+
+test("shouldKeepDelta skips delta when delta.size >= full.size and logs reason", () => {
+  const logs = [];
+  assert.equal(shouldKeepDelta({ size: 200 }, 200, (m) => logs.push(m)), false);
+  assert.equal(shouldKeepDelta({ size: 250 }, 200, (m) => logs.push(m)), false);
+  assert.equal(logs.length, 2);
+  assert.match(logs[0], /Skipping \.zdelta.*200 bytes >= full tarball 200 bytes/);
+  assert.equal(shouldKeepDelta({ size: 199 }, 200, (m) => logs.push(m)), true);
+});
+
+test("snapshotTreeFiles and restoreUnchangedMtimes preserve mtime only for unchanged files", (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "zan-mtime-test-"));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const unchanged = path.join(tmp, "a.cc");
+  const changed = path.join(tmp, "b.cc");
+  fs.writeFileSync(unchanged, "int a = 1;\n");
+  fs.writeFileSync(changed, "int b = 1;\n");
+  const oldTime = new Date("2025-01-02T03:04:05.000Z");
+  fs.utimesSync(unchanged, oldTime, oldTime);
+  fs.utimesSync(changed, oldTime, oldTime);
+
+  const snap = snapshotTreeFiles(tmp, ["a.cc", "b.cc"]);
+  // Simulate patch rewrite bumping mtimes to now
+  fs.writeFileSync(unchanged, "int a = 1;\n");
+  fs.writeFileSync(changed, "int b = 2;\n");
+
+  const stats = restoreUnchangedMtimes(tmp, snap);
+  assert.deepEqual(stats, { checked: 2, restored: 1 });
+  assert.equal(Math.round(fs.statSync(unchanged).mtimeMs / 1000), Math.round(oldTime.getTime() / 1000));
+  assert.notEqual(Math.round(fs.statSync(changed).mtimeMs / 1000), Math.round(oldTime.getTime() / 1000));
+});
+
+test("buildManifestSnippet produces canonical darwin-arm64 manifest structure with build receipt", () => {
+  const receipt = {
+    schemaVersion: 2,
+    source: "receipt",
+    artifactSha256: "a".repeat(64),
+    zanCommit: "1".repeat(40),
+    zanTree: "2".repeat(40),
+    chromiumCommit: "3".repeat(40),
+    overlayDigest: `git-tree:${"4".repeat(40)}`,
+    patchDigest: `sha256:${"5".repeat(64)}`,
+    gnProfile: "default",
+    gnArgsSha256: "6".repeat(64),
+    platform: "darwin-arm64",
+  };
+  const snippet = buildManifestSnippet({
+    engineVersion: "0.5.9-m160.0.8195.45",
+    tarballPath: "/tmp/out/zan-engine-0.5.9-m160.0.8195.45-darwin-arm64.tar.gz",
+    sha256: "a".repeat(64),
+    size: 170_000_000,
+    treeSha256: "b".repeat(64),
+    buildRecord: receipt,
+    deltas: [],
+  });
+  assert.deepEqual(snippet, {
+    platform: "darwin-arm64",
+    url: "0.5.9-m160.0.8195.45/zan-engine-0.5.9-m160.0.8195.45-darwin-arm64.tar.gz",
+    sha256: "a".repeat(64),
+    size: 170_000_000,
+    treeSha256: "b".repeat(64),
+    symbolsUrl: "",
+    build: receipt,
+    deltas: [],
+  });
+});
+
+test("skip-compile flow verifies host structure, drops oversized delta, and writes manifest snippet", (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "zan-mac-build-flow-"));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const ver = fs.readFileSync(path.join(repoDir, "engine", "VERSION"), "utf8").trim();
+  const chromiumSrc = path.join(tmp, "chromium", "src");
+  const appDir = path.join(chromiumSrc, "out", "Release", "Chromium.app");
+  const fwDir = path.join(appDir, "Contents", "Frameworks", "Chromium Framework.framework", "Versions", ver);
+  fs.mkdirSync(path.join(appDir, "Contents", "MacOS"), { recursive: true });
+  fs.mkdirSync(fwDir, { recursive: true });
+  const writeExec = (p, body = "bin") => {
+    fs.mkdirSync(path.dirname(p), { recursive: true });
+    fs.writeFileSync(p, body);
+    fs.chmodSync(p, 0o755);
+  };
+  writeExec(path.join(appDir, "Contents", "MacOS", "Chromium"));
+  writeExec(path.join(fwDir, "Chromium Framework"));
+  for (const h of ["Chromium Helper", "Chromium Helper (GPU)", "Chromium Helper (Renderer)", "Chromium Helper (Alerts)"]) {
+    writeExec(path.join(fwDir, "Helpers", `${h}.app`, "Contents", "MacOS", h));
+  }
+  fs.writeFileSync(path.join(chromiumSrc, "out", "Release", "args.gn"), "enable_stripping = true\n");
+
+  const prevTar = path.join(tmp, "zan-engine-0.5.8-m160.0.8195.45-darwin-arm64.tar.gz");
+  execFileSync("tar", ["-C", path.join(chromiumSrc, "out", "Release"), "-czf", prevTar, "Chromium.app"]);
+
+  const outDir = path.join(tmp, "out");
+  const opts = parseBuildArgs(
+    [
+      "--chromium-src", chromiumSrc,
+      "--out-dir", outDir,
+      "--engine-version", "0.5.9-m160.0.8195.45",
+      "--prev-tarball", prevTar,
+      "--skip-compile",
+    ],
+    { repoDir, env: {}, homeDir: tmp, cpuCount: 4, existsSync: () => false },
+  );
+
+  const logs = [];
+  let receiptCalls = 0;
+  const res = runMacHostBuild(opts, {
+    run: (cmd, args, runOpts) => {
+      if (cmd === "git" && args.includes("status") && args.includes("--porcelain")) return "";
+      if (cmd === "git" && args.includes("rev-parse") && args.includes("HEAD")) {
+        return `${opts.expectedChromiumCommit}\n`;
+      }
+      if (cmd === "bash" && args[0].endsWith("package-mac.sh")) {
+        const rawTar = path.join(args[2], `zan-host-${args[3]}-darwin-arm64.tar.gz`);
+        execFileSync("tar", ["-C", path.dirname(args[1]), "-czf", rawTar, path.basename(args[1])]);
+        return "";
+      }
+      return execFileSync(cmd, args, runOpts);
+    },
+    log: (m) => logs.push(m),
+    computeTreeSha256: () => "c".repeat(64),
+    buildRecordFn: () => {
+      receiptCalls++;
+      return { source: "receipt" };
+    },
+    buildDelta: ({ deltaOut, deltaUrl }) => {
+      fs.writeFileSync(deltaOut, Buffer.alloc(999_999));
+      return {
+        fromEngineVersion: "0.5.8-m160.0.8195.45",
+        fromTreeSha256: "d".repeat(64),
+        toTreeSha256: "c".repeat(64),
+        url: deltaUrl,
+        sha256: "e".repeat(64),
+        size: 999_999,
+        format: "zdelta-v1",
+      };
+    },
+  });
+
+  assert.equal(res.dryRun, false);
+  assert.equal(res.snippet.platform, "darwin-arm64");
+  assert.equal(res.snippet.treeSha256, "c".repeat(64));
+  assert.equal(receiptCalls, 0);
+  assert.equal("build" in res.snippet, false);
+  assert.ok(logs.some((l) => l.includes("--skip-compile: omitting build receipt (local packaging only)")));
+  assert.deepEqual(res.snippet.deltas, []);
+  assert.equal(fs.existsSync(path.join(outDir, "darwin-arm64-from-0.5.8-m160.0.8195.45.zdelta")), false);
+  assert.equal(fs.existsSync(res.snippetPath), true);
+  assert.ok(logs.some((l) => l.includes("Skipping .zdelta")));
+});
+
+test("receipt authenticity gate rejects dirty Zan tree and mismatched Chromium HEAD even on --skip-compile", () => {
+  assert.throws(
+    () => assertCleanZanEngineTree(repoDir, () => " M engine/overlay/chrome/browser/ui/zan/foo.cc\n"),
+    /dirty Zan tree/,
+  );
+
+  const opts = parseBuildArgs(["--skip-compile", "--chromium-src", "/tmp/fake-chromium/src"], {
+    repoDir,
+    env: {},
+    homeDir: "/tmp",
+    cpuCount: 4,
+    existsSync: () => false,
+  });
+
+  assert.throws(
+    () =>
+      runMacHostBuild(opts, {
+        run: (cmd, args) => {
+          if (cmd === "git" && args.includes("--porcelain")) return " M engine-manifest.json\n";
+          return "";
+        },
+        log: () => {},
+      }),
+    /dirty Zan tree/,
+  );
+
+  assert.throws(
+    () =>
+      runMacHostBuild(opts, {
+        run: (cmd, args) => {
+          if (cmd === "git" && args.includes("--porcelain")) return "";
+          if (cmd === "git" && args.includes("rev-parse")) return `${"f".repeat(40)}\n`;
+          return "";
+        },
+        log: () => {},
+      }),
+    /Chromium HEAD .* does not match expected commit/,
+  );
+});
+
+test("readPatchSurface reads all zanOwnedDirs dynamically and collectPatchPaths rejects unexpected Chromium diffs", () => {
+  const surface = readPatchSurface(repoDir);
+  assert.ok(surface.zanOwnedDirs.length >= 5);
+  assert.ok(surface.zanOwnedDirs.includes("gpu/ipc/service/zan"));
+  assert.ok(surface.upstreamDirAdditions.length >= 1);
+
+  assert.throws(
+    () => collectPatchPaths(repoDir, "/tmp/nonexistent-chromium", () => "chrome/browser/unrelated_local_edit.cc\n"),
+    /unexpected local Chromium modifications/,
+  );
+});
+
+test("inferPrevEngineVersion returns empty string for non-standard tarball names without silent fallback", () => {
+  assert.equal(inferPrevEngineVersion("/tmp/zan-engine-0.5.8-m160.0.8195.45-darwin-arm64.tar.gz"), "0.5.8-m160.0.8195.45");
+  assert.equal(inferPrevEngineVersion("/tmp/custom-prev.tar.gz"), "");
+
+  const opts = parseBuildArgs(["--prev-tarball", "/tmp/custom-prev.tar.gz"], {
+    repoDir,
+    env: {},
+    homeDir: "/tmp",
+    cpuCount: 4,
+    existsSync: () => false,
+  });
+  assert.equal(opts.prevEngineVersion, "");
+});
