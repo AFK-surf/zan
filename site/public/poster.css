@@ -713,7 +713,7 @@
 .zn-crop { display: block; height: clamp(560px, 80svh, 720px); padding: 8px; }
 /* the page fills the window's room by stretching in it, not by a percentage of a height its aspect ratio gives
    (WebKit took that 100% from the frame, padding and all, and the page ran past the frame's foot) */
-@media (min-width: 761px) {
+@media (min-width: 600px) {
   .zn-crop { display: grid; grid-template: minmax(0, 1fr) / minmax(0, 1fr); }
 }
 .br {
@@ -798,7 +798,8 @@
 .bst:has(.bp-on input:checked):has(#bs-150:checked) .br { --sp-zoom: 1.5; }
 
 /* The Boost card, hung in the window's top right. It is solid, not drawn in line: the wire scene's washes and lifts
-   on the window (.try .zn) are put back here to the shell's own. */
+   on the window (.try .zn) are put back here to the shell's own. Corners are concentric with its 8 of padding:
+   20 outside, 12 for what meets its edge (the head's round buttons, Boost On), 8 for the keys inside. */
 .try .stage { --bp-wash: var(--zw-wash); --bp-lift: var(--zw-lift); }
 .try .bp { --zw-wash: var(--bp-wash); --zw-lift: var(--bp-lift); }
 .bp {
@@ -810,7 +811,7 @@
   gap: 8px;
   width: 208px;
   padding: 8px;
-  border-radius: 12px;
+  border-radius: 20px;
   background: var(--zw-pal);
   color: var(--zw-pal-ink);
   font: 400 13px/1.25 var(--font);
@@ -824,16 +825,21 @@
 .bp button:disabled { cursor: default; }
 .bp input:not([type="range"]) { position: absolute; width: 1px; height: 1px; margin: 0; opacity: 0; pointer-events: none; }
 .bp label { position: relative; cursor: pointer; }
-.bp fieldset { min-width: 0; margin: 0; padding: 0; border: 0; }
+/* (a fieldset's own padding goes; one that is a card, .bp-faces, puts its own back, so this stays at 0,0,1 below it) */
+.bp :where(fieldset) { min-width: 0; margin: 0; padding: 0; border: 0; }
 .bp label:has(input:focus-visible), .bp-pill:has(input:focus-visible) { outline: 2px solid var(--zn-accent); outline-offset: 1px; }
-.bp-head { position: relative; display: grid; place-items: center; height: 26px; }
+.bp-head { position: relative; display: grid; place-items: center; height: 24px; }
 .bp-site { display: flex; align-items: center; gap: 6px; font-weight: 600; }
 .bp-site img { width: 16px; height: 16px; }
-.bp-back, .bp-wipe { position: absolute; top: 1px; display: grid; place-items: center; width: 24px; height: 24px; padding: 0; border-radius: 12px; background: var(--zw-wash); }
+.bp-back, .bp-wipe { position: absolute; top: 0; display: grid; place-items: center; width: 24px; height: 24px; padding: 0; border-radius: 12px; background: var(--zw-wash); transition: background-color 150ms var(--ease-ui); }
+.bp-back:hover, .bp-wipe:hover:not(:disabled) { background: var(--aw-half); }
 .bp-back { left: 0; }
 .bp-wipe { right: 0; }
 .bp-back .ic, .bp-wipe .ic { width: 14px; height: 14px; }
-.bp-wipe:disabled { opacity: 0.4; }
+/* a disabled key keeps its ground whole, as boost_key and boost_round do: only its mark goes to the tertiary ink
+   (the mark faded as one, so where its strokes cross they do not darken) */
+.bp { --bp-off: 0.3; }
+.bp-wipe:disabled .ic { opacity: var(--bp-off); }
 
 /* the color pad: a rainbow ring round a quiet square, as Arc's */
 .bp-pad {
@@ -870,19 +876,20 @@
   pointer-events: none;
 }
 .bp-keys { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }
-.bp-key { display: grid; place-items: center; height: 32px; border-radius: 8px; background: var(--zw-wash); color: var(--zw-pal-ink); transition: background-color 150ms var(--ease-ui), box-shadow 150ms var(--ease-ui); }
+.bp-key { display: grid; place-items: center; height: 32px; padding: 0; border-radius: 8px; background: var(--zw-wash); color: var(--zw-pal-ink); transition: background-color 150ms var(--ease-ui), box-shadow 150ms var(--ease-ui); }
 .bp-key:hover:not(:disabled) { background: var(--aw-half); }
 .bp-key:has(input:checked) { background: var(--zw-card); color: var(--zn-accent-ink); box-shadow: var(--zw-lift), 0 1px 3px rgba(0, 0, 0, 0.08); }
-.bp-key:disabled { color: var(--zw-pal-quiet); opacity: 0.5; }
+.bp-key:disabled .ic { opacity: var(--bp-off); }
 .bp-tune { display: none; gap: 2px; }
 .bp:has([name="tune"]:checked) .bp-tune { display: grid; }
 .bp-tune label { display: flex; align-items: center; gap: 8px; height: 28px; padding: 0 4px; cursor: default; }
 .bp-tune .ic { width: 14px; height: 14px; color: var(--zw-pal-quiet); }
 .bp-tune input { flex: 1; width: 0; min-width: 0; height: 18px; margin: 0; accent-color: var(--zn-accent); }
 .bp-tune input:disabled { opacity: 0.4; }
-.bp-faces { display: grid; grid-template-columns: repeat(5, 1fr); gap: 2px; padding: 4px 4px 2px; border-radius: 10px; background: var(--zw-card); box-shadow: var(--zw-lift), 0 1px 3px rgba(0, 0, 0, 0.06); }
-.bp-faces label { display: grid; place-items: center; height: 30px; border-radius: 10px; color: var(--zw-card-ink-2); font-size: 14px; }
-.bp-faces label:hover { background: var(--zw-wash); }
+/* the faces' card: 4 in all round (the name's line ends it), so a face picked is a 8-cornered chip inside a 12 */
+.bp-faces { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 2px; padding: 4px 4px 2px; border-radius: 12px; background: var(--zw-card); box-shadow: var(--zw-lift), 0 1px 3px rgba(0, 0, 0, 0.06); }
+.bp-faces label { display: grid; place-items: center; height: 30px; border-radius: 8px; color: var(--zw-card-ink-2); font-size: 14px; transition: background-color 150ms var(--ease-ui), color 150ms var(--ease-ui); }
+.bp-faces label:hover { background: var(--zw-wash); color: var(--zw-card-ink); }
 .bp-faces label:has(input:checked) { background: var(--aw-half); color: var(--zw-card-ink); }
 .f-orig { font-family: Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif; }
 .f-sans { font-weight: 600; }
@@ -907,15 +914,18 @@
 .bp-size:has(#bs-150:checked) [for="bs-75"], .bp-case:has(#bc-0:checked) [for="bc-1"], .bp-case:has(#bc-1:checked) [for="bc-2"],
 .bp-case:has(#bc-2:checked) [for="bc-0"] { display: grid; }
 .bp-size:not(:has(#bs-100:checked)), .bp-case:not(:has(#bc-0:checked)) { background: var(--zn-accent); color: #fff; }
+.bp-pill, .bp-bar, .bp-on { transition: background-color 150ms var(--ease-ui), color 150ms var(--ease-ui); }
 .bp-bar { display: flex; align-items: center; justify-content: space-between; height: 34px; padding: 0 12px; border-radius: 8px; background: var(--zw-wash); font-weight: 500 !important; }
 .bp-bar:hover { background: var(--aw-half); }
 .bp-rule { display: block; height: 1px; margin: 2px -8px; background: var(--zw-pal-rule); }
-.bp-on { display: flex; align-items: center; gap: 8px; height: 36px; padding: 0 12px; border-radius: 12px; background: var(--zw-wash); font-weight: 600; transition: background-color 150ms var(--ease-ui), color 150ms var(--ease-ui); }
+.bp-on { display: flex; align-items: center; gap: 8px; height: 36px; padding: 0 12px; border-radius: 12px; background: var(--zw-wash); font-weight: 600; }
+.bp-on:hover { background: var(--aw-half); }
 .bp-on span { flex: 1; }
 .bp-on:has(input:checked) { background: var(--zn-accent); color: #fff; }
+.bp-on:has(input:checked):hover, .bp-go:hover:not(:disabled) { background: color-mix(in srgb, var(--zn-accent) 88%, #000); }
 .bp-on:has(input:checked) .off, .bp-on:not(:has(input:checked)) .on, .bp-on:not(:has(input:checked)) .ic { display: none; }
 /* Zap's page of the card */
-.bp-zap-card { display: flex; align-items: center; gap: 8px; height: 44px; padding: 0 6px 0 10px; border-radius: 10px; background: var(--zw-wash); }
+.bp-zap-card { display: flex; align-items: center; gap: 8px; height: 44px; padding: 0 9px 0 10px; border-radius: 12px; background: var(--zw-wash); }
 .bp-zap-card > span { display: grid; flex: 1; min-width: 0; }
 .bp-zap-card b { font-weight: 500; }
 .bp-zap-card small { color: var(--zw-pal-quiet); font-size: 10px; }
@@ -925,10 +935,17 @@
 .bp-go:disabled { opacity: 0.4; }
 .bp-zap-row { display: flex; align-items: center; gap: 4px; height: 28px; padding-left: 4px; }
 .bp-n { flex: 1; min-width: 0; color: var(--zw-pal-quiet); font-size: 11px; }
-.bp-undo, .bp-reset { display: grid; place-items: center; height: 24px; min-width: 24px; padding: 0 8px; border-radius: 7px; background: var(--zw-wash); font-size: 12px; }
+.bp-undo, .bp-reset { display: grid; place-items: center; height: 24px; min-width: 24px; padding: 0 8px; border-radius: 8px; background: var(--zw-wash); font-size: 12px; transition: background-color 150ms var(--ease-ui); }
+.bp-undo:hover:not(:disabled), .bp-reset:hover:not(:disabled) { background: var(--aw-half); }
+/* on a touch screen the small round buttons take a finger's width round them (44), not only what is drawn */
+@media (pointer: coarse) {
+  .bp-undo, .bp-reset { position: relative; }
+  .bp-back::after, .bp-wipe::after, .bp-undo::after, .bp-reset::after { content: ""; position: absolute; inset: -10px -6px; }
+}
 .bp-undo { padding: 0; }
 .bp-undo .ic { width: 14px; height: 14px; }
-.bp-undo:disabled, .bp-reset:disabled { opacity: 0.4; }
+.bp-undo:disabled .ic { opacity: var(--bp-off); }
+.bp-reset:disabled { color: color-mix(in srgb, currentColor 30%, transparent); }
 .bp-gone { display: grid; gap: 4px; margin: 0; padding: 0; list-style: none; }
 .bp-gone li { height: 22px; padding: 0 8px; border-radius: 8px; background: var(--zw-wash); color: var(--zw-pal-quiet); font-size: 10.5px; line-height: 22px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .bp-gone:empty { display: none; }
@@ -1135,20 +1152,12 @@
 @media (max-width: 760px) {
   .zn { height: auto; }
   .try-peek .zn-page { height: min(560px, 74svh); }
-  .zn-crop { height: auto; display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; }
-  .zn-crop > .zn-page { height: 300px; }
   .br { --pv: 0.5; }
   /* where the site sets its wide headline, its hero ends a hair above the page's foot: the demo's white top would
      show there as a strip under a tinted or dark page, so it starts below the foot (Zap still brings it up) */
   @container (min-width: 641px) {
     .br-demo img { margin-top: 3em; }
   }
-  .bp { position: relative; inset: auto; width: auto; padding: 8px; box-shadow: 0 0 0 0.5px rgba(0, 0, 0, 0.12); }
-  .bp-main { grid-template-columns: minmax(0, 0.82fr) minmax(0, 1fr); align-items: start; column-gap: 10px; }
-  .bp-pad { grid-row: 1 / span 4; }
-  .bp-keys, .bp-tune, .bp-faces, .bp-pills { grid-column: 2; }
-  .bp-bar, .bp-rule, .bp-on { grid-column: 1 / -1; }
-  .bp-faces label { font-size: 13px; }
   .zn-theme { grid-template-columns: minmax(0, 1fr); padding: 8px; }
   .zn-view { display: grid; grid-template-columns: 240px minmax(0, 1fr); column-gap: 8px; height: 470px; padding: 8px 8px 8px 0; zoom: 0.44; border-radius: calc(12px / 0.44); overflow: hidden; }
   .zn-view > .zn-page { border-radius: calc(12px / 0.44 - 8px); }
@@ -1860,7 +1869,7 @@
   .bp, .st { top: 16px; }
 }
 /* the Boost card never hangs out of its window: where it is short, the color pad gives up height first */
-@media (min-width: 761px) {
+@media (min-width: 600px) {
   .bp { display: flex; flex-direction: column; max-height: calc(100% - 68px - 16px); }
   .bp-main { display: flex; flex-direction: column; min-height: 0; }
   .bp-main > *, .bp-zap { flex: none; }
@@ -1869,11 +1878,11 @@
     .bp { max-height: calc(100% - 32px); }
   }
 }
-/* Where the Boost card hangs over the page (not on phones, where it sits below), bridge.surf is set in the room the
+/* Where the Boost card hangs over the page at the window's right (not on phones, where it floats at the page's foot), bridge.surf is set in the room the
    card leaves: its words centered in the page beside the card, and sized so the whole first screen fits the page
    the window has, as the site would at that size. (The card is 208 wide, 16 in from the right, 16 of air beside it;
    lengths inside the page are divided by its zoom, which Text Size changes, so the room stays the card's.) */
-@media (min-width: 761px) {
+@media (min-width: 600px) {
   .zn-crop.bst { container: win / size; }
   /* (the hero's height in its own type is about 30.5; its widest line, "Bridge Intent", about 26, or 16.5 where the
      page's own narrow layout sets the headline smaller; 100cqh is the window, 100cqw the page) */
@@ -1892,10 +1901,37 @@
   .bst .br-bar.br-tight .br-nav { display: none; }
   .bst .br-bar.br-tight .br-btn { margin-left: auto; }
 }
-@media (min-width: 761px) {
+@media (min-width: 600px) {
   @container (max-width: 640px) {
     .bst .br-hero { font-size: calc(clamp(10px, min(calc((100cqh - 16px - 3.75rem) / 30.5), calc((100cqw - 288px / (var(--pv, 1) * var(--sp-zoom, 1))) / 16.5)), 1em) * var(--fit, 1)); }
   }
+}
+/* Narrow windows and tablets (600 to 760): the same window and card as wide, the page a scaled preview inside it. */
+@media (min-width: 600px) and (max-width: 760px) {
+  .zn-crop.bst { height: clamp(560px, 80svh, 680px); }
+  /* the page at its own scale, as on a wide window: at half scale its first screen took only the window's top half */
+  .bst .br { --pv: 1; }
+}
+/* Phones: still a card floating over the page, not a panel under it. The page takes the window, its first screen
+   in the top 296; the card floats over the rest, 10 in from the page's sides and foot, the page going on round and
+   under it (so the page grows with the card, never the card past the window). The card is set in two columns: the
+   pad beside the keys, faces and pills, then Zap and Boost On side by side, each meeting a corner (12 in a 20). */
+@media (max-width: 599px) {
+  .zn-crop.bst { display: grid; grid-template: 296px auto / minmax(0, 1fr); gap: 0; height: auto; }
+  /* (the page asks no room of its own, so the window is the 296 and the card's, and the page is stretched over both) */
+  .zn-crop.bst > .zn-page { grid-area: 1 / 1 / 3 / 2; height: auto; min-height: 0; contain: size; }
+  .bst .bp { position: relative; inset: auto; grid-area: 2 / 1; align-self: end; width: auto; margin: 0 10px 10px; }
+  /* under the card the page is its own ground: the demo's slivers round the card's edges were only noise */
+  .bst .br-demo { display: none; }
+  .bp-main { grid-template-columns: minmax(0, 0.82fr) minmax(0, 1fr); align-items: start; column-gap: 8px; }
+  .bp-pad { grid-row: 1 / span 3; }
+  .bp:has([name="tune"]:checked) .bp-pad { grid-row: 1 / span 4; }
+  .bp-keys, .bp-tune, .bp-faces, .bp-pills { grid-column: 2; }
+  .bp-faces label { font-size: 13px; }
+  .bp-rule { display: none; }
+  .bp-bar { grid-column: 1; height: 36px; border-radius: 12px; }
+  .bp-on { grid-column: 2; }
+  .bp-main:has(> .bp-bar[hidden]) .bp-on { grid-column: 1 / -1; }
 }
 /* the download page behind the Library ends softly, not on a cut */
 .try .zl-page img { -webkit-mask-image: linear-gradient(#000 70%, transparent 98%); mask-image: linear-gradient(#000 70%, transparent 98%); }

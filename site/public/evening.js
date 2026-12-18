@@ -519,6 +519,7 @@
   // logo, links and button, each at its own width, are wider than what is left between its ends, the links go,
   // as on the site's own narrow layout. (Its own units throughout, inside the page's zoom.)
   var brBar = brSite.querySelector(".br-bar");
+  var cardBelow = window.matchMedia("(max-width: 599px)");
   function fitBar() {
     brBar.classList.remove("br-tight");
     if (!brBar.offsetHeight) return;
@@ -536,7 +537,14 @@
     if (heroWide() > 1) f = largestFit(0.4, 1, function () { return heroWide() <= 1; });
     function length() { return heroEnd(top) + foot; }
     hr = brHero.getBoundingClientRect(); top = hr.top;
-    room = brSite.getBoundingClientRect().bottom - top; foot = 0.3 * (hr.bottom - top - heroEnd(top));
+    var sr = brSite.getBoundingClientRect();
+    room = sr.bottom - top; foot = 0.3 * (hr.bottom - top - heroEnd(top));
+    // on a phone the card floats over the page's foot (poster.css): the page's room ends 8 above the card. The
+    // card is outside the page's zoom, so what it covers is taken as a share of the page's height, in either scale.
+    if (cardBelow.matches) {
+      var pr = brPage.getBoundingClientRect(), fr = form.getBoundingClientRect();
+      if (pr.height > 0 && fr.top < pr.bottom) room -= (pr.bottom - fr.top + 8) / pr.height * sr.height;
+    }
     full = length();
     if (!(room > 0) || full <= room) return;
     hs.setProperty("--sp", "0.3");
