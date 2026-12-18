@@ -11,28 +11,41 @@
 // package-win.mjs passes its own signer. Run directly, the Certum SimplySign credentials
 // of sign-win.mjs in the environment turn signing on:
 //   node scripts/release/package-win-sfx.mjs --src <stagedDir> --version <ver> --out <out.exe>
-//     [--ui <zan-setup-ui.exe>] [--scope machine] [--require-signing | --skip-signing]
+//     [--ui <zan-setup-ui.exe>] [--scope machine] [--packer <zan-release-tool.exe>] [--stub <zan-setup.exe>]
+//     [--require-signing | --skip-signing]
 //
 // --scope machine builds the per-machine installer (updater/pion/setup/machine:
 // %ProgramFiles%\Zan); without it the per-user one.
+//
+// --packer and --stub hand in binaries the caller already built, so a run that packs several installers
+// builds them once: the packer is the release tool (updater/pion, buildPionTool), the stub what
+// buildWinPionExe makes of setup (or setup/machine) at this --version. Either must exist; neither skips the
+// signing or the --verify read-back below. Without them both are built here, as for a release.
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { createWinSigner, CREDENTIAL_ENV_KEYS } from "./sign-win.mjs";
-import { buildWinPionExe } from "./win-pion-build.mjs";
+import { buildPionTool, buildWinPionExe } from "./win-pion-build.mjs";
 
 const UNSIGNED = { enabled: false, async signFiles() {} };
 
 /**
  * Packs `src` into the installer `outPath`, which exists afterwards only if it could be read back the way
  * its own stub reads it. `signer` is a createWinSigner() result; `tools` replaces the Pion builds and the
- * packer in tests.
+ * packer in tests. `packerExe` and `stubExe` are prebuilt binaries to use instead of building them.
  */
-export async function packWinSfx({ src, version, outPath, uiExe = "", scope = "user", signer = UNSIGNED, tools = {} }) {
+export async function packWinSfx({ src, version, outPath, uiExe = "", scope = "user", signer = UNSIGNED, tools = {}, packerExe = undefined, stubExe: givenStubExe = undefined }) {
   // An installer of an earlier run must not pass for this one's if anything below fails.
   fs.rmSync(outPath, { force: true });
+  // A prebuilt binary that is not there (or given as nothing) is an error, never a reason to build one or to
+  // pack without it.
+  for (const [flag, file] of [["--packer", packerExe], ["--stub", givenStubExe]]) {
+    if (file !== undefined && (typeof file !== "string" || !file || !fs.statSync(file, { throwIfNoEntry: false })?.isFile())) {
+      throw new Error(`packWinSfx: ${flag} ${typeof file === "string" && file ? file : JSON.stringify(file)} is not a file`);
+    }
+  }
   if (scope !== "user" && scope !== "machine") {
     throw new Error(`packWinSfx: unknown installer scope ${JSON.stringify(scope)} (expected "user" or "machine")`);
   }
@@ -41,15 +54,16 @@ export async function packWinSfx({ src, version, outPath, uiExe = "", scope = "u
   if (exposed.length > 0) {
     throw new Error(`packWinSfx starts pionc and the packer from this environment: take ${exposed.join(", ")} out of it first.`);
   }
-  const run = { buildWinPionExe, execFileSync, ...tools };
+  const run = { buildPionTool, buildWinPionExe, execFileSync, ...tools };
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "zan-sfx-pack-"));
   try {
-    const stubExe = path.join(tmpDir, "zan-setup.exe");
-    // The release tool is updater/pion under this name; `setup-pack` is its packer.
-    const packBin = path.join(tmpDir, process.platform === "win32" ? "zan-release-tool.exe" : "zan-release-tool");
+    const stubExe = givenStubExe || path.join(tmpDir, "zan-setup.exe");
+    // The release tool is updater/pion under this name; `setup-pack` is its packer. It ships nothing of its
+    // own and links no resources, so it is built in place, without a version.
+    const packBin = packerExe || path.join(tmpDir, process.platform === "win32" ? "zan-release-tool.exe" : "zan-release-tool");
 
-    run.buildWinPionExe({ pkg: scope === "machine" ? "setup/machine" : "setup", out: stubExe, version });
-    run.buildWinPionExe({ pkg: ".", out: packBin, version });
+    if (!givenStubExe) run.buildWinPionExe({ pkg: scope === "machine" ? "setup/machine" : "setup", out: stubExe, version });
+    if (!packerExe) run.buildPionTool({ pkg: ".", out: packBin });
 
     const packArgs = ["--stub", stubExe, "--src", src, "--version", version, "--out", outPath];
     if (!signer.enabled) {
@@ -88,9 +102,21 @@ export async function packWinSfx({ src, version, outPath, uiExe = "", scope = "u
 }
 
 function parseArgs(argv) {
-  const out = { src: "", version: "", outPath: "", uiExe: "", scope: "user" };
+  const out = { src: "", version: "", outPath: "", uiExe: "", scope: "user", packerExe: undefined, stubExe: undefined, argError: "" };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
+    if (a === "--packer" || a === "--stub") {
+      // Given, these name a file: a missing or empty value, or the next option in its place, is an error (after
+      // the rest is read, so --out is still known and cleared), never the same as leaving the option out.
+      const next = argv[i + 1];
+      if (next === undefined || next === "" || next.startsWith("--")) {
+        out.argError ||= `${a} needs a file`;
+        if (next === "") i++;
+      } else {
+        out[a === "--packer" ? "packerExe" : "stubExe"] = path.resolve(argv[++i]);
+      }
+      continue;
+    }
     if (a === "--src" && argv[i + 1]) out.src = path.resolve(argv[++i]);
     else if (a === "--version" && argv[i + 1]) out.version = argv[++i];
     else if (a === "--out" && argv[i + 1]) out.outPath = path.resolve(argv[++i]);
@@ -107,9 +133,10 @@ if (process.argv[1] && fs.realpathSync(path.resolve(process.argv[1])) === fileUR
     // Whatever stops this run, also before packWinSfx is reached (arguments, credentials, Jsign), an installer
     // of an earlier run is not left at --out to pass for this one's.
     if (opts.outPath) fs.rmSync(opts.outPath, { force: true });
+    if (opts.argError) throw new Error(opts.argError);
     if (!opts.src || !opts.version || !opts.outPath) {
       throw new Error(
-        "Usage: node scripts/release/package-win-sfx.mjs --src <stagedDir> --version <ver> --out <out.exe> [--ui <zan-setup-ui.exe>] [--scope machine] [--require-signing | --skip-signing]",
+        "Usage: node scripts/release/package-win-sfx.mjs --src <stagedDir> --version <ver> --out <out.exe> [--ui <zan-setup-ui.exe>] [--scope machine] [--packer <zan-release-tool.exe>] [--stub <zan-setup.exe>] [--require-signing | --skip-signing]",
       );
     }
     const signer = createWinSigner({
@@ -124,7 +151,8 @@ if (process.argv[1] && fs.realpathSync(path.resolve(process.argv[1])) === fileUR
         ? "Authenticode signing: enabled (Certum SimplySign through Jsign)."
         : `Authenticode signing: skipped (${signer.reason}); the installer will be unsigned.`,
     );
-    await packWinSfx({ ...opts, signer });
+    const { argError: _, ...packOpts } = opts;
+    await packWinSfx({ ...packOpts, signer });
   } catch (err) {
     console.error(`ERROR: ${err.message}`);
     process.exit(1);

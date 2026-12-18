@@ -664,11 +664,12 @@ function fakeSfxTools(events, { failVerify = false } = {}) {
   const arg = (args, name) => args[args.indexOf(name) + 1];
   const credentialsInEnv = () => CREDENTIAL_ENV_KEYS.some((key) => process.env[key] !== undefined);
   return {
+    buildPionTool: (opts) => {
+      assert.equal(opts.pkg, ".", "the packer is the release tool");
+      events.push({ step: "build-packer", credentialsInEnv: credentialsInEnv() });
+    },
     buildWinPionExe: (opts) => {
-      if (opts.pkg === ".") {
-        events.push({ step: "build-packer", version: opts.version, credentialsInEnv: credentialsInEnv() });
-        return;
-      }
+      assert.notEqual(opts.pkg, ".", "the packer ships nothing and is built without a version");
       events.push({ step: "build-stub", pkg: opts.pkg, version: opts.version, credentialsInEnv: credentialsInEnv() });
       writePe(opts.out);
     },

@@ -455,8 +455,9 @@ test("Windows packaging links the Zan icon + version resource into every shipped
   // Every shipped executable goes through buildWinPionExe with the release version; an executable
   // built without it has an empty version resource and the generic icon (the 0.3.6 ZanLauncher.exe defect).
   const builds = [...`${pkgWin}\n${pkgSfx}`.matchAll(/buildWinPionExe\(\{ pkg: ([^,]+), out: ([^}]+?), version \}\)/g)].map((m) => m[1]);
-  // (and the packer, which ships nothing of its own)
-  assert.deepEqual(builds, ['"launcher"', '"updater"', 'scope === "machine" ? "setup/machine" : "setup"', '"."']);
+  assert.deepEqual(builds, ['"launcher"', '"updater"', 'scope === "machine" ? "setup/machine" : "setup"']);
+  // (the packer, which ships nothing of its own, is the release tool built in place)
+  assert.ok(pkgSfx.includes('run.buildPionTool({ pkg: ".", out: packBin })'), "the packer is built with buildPionTool");
   assert.ok(!/buildPionTool\(\{ pkg: "(launcher|updater|setup)/.test(pkgWin + pkgSfx), "no shipped executable without resources");
   const res = path.join(scriptDir, "..", "..", "updater", "pion", "res");
   for (const [rc, description, filename] of [["launcher.rc", "Zan", "ZanLauncher.exe"], ["updater.rc", "Zan Updater", "zan-updater.exe"], ["setup.rc", "Zan Setup", "Zan-Setup.exe"]]) {

@@ -54,11 +54,24 @@ export function buildPionTool({ pkg = ".", out, pionc = process.env.PIONC || "pi
   return target;
 }
 
+const USAGE = "usage: node scripts/release/win-pion-build.mjs <package> <version> <out.exe>\n" +
+  "       node scripts/release/win-pion-build.mjs --tool <package> <out>   (buildPionTool: in place, no version)";
+
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  const [pkg, version, out] = process.argv.slice(2);
-  if (!pkg || !version || !out) {
-    console.error("usage: node scripts/release/win-pion-build.mjs <package> <version> <out.exe>");
-    process.exit(2);
+  const argv = process.argv.slice(2);
+  if (argv[0] === "--tool") {
+    const [, pkg, out] = argv;
+    if (!pkg || !out || argv.length !== 3) {
+      console.error(USAGE);
+      process.exit(2);
+    }
+    buildPionTool({ pkg, out });
+  } else {
+    const [pkg, version, out] = argv;
+    if (!pkg || !version || !out) {
+      console.error(USAGE);
+      process.exit(2);
+    }
+    buildWinPionExe({ pkg, out, version });
   }
-  buildWinPionExe({ pkg, out, version });
 }

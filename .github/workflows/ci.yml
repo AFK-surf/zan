@@ -555,7 +555,39 @@ jobs:
         with:
           pion_rev: ${{ steps.deps.outputs.pion_rev }}
 
+      # native-ui-win saves this pinned Invar checkout (WebView2 SDK fetched into it) on main: restore only, never
+      # save here, and use it only at the pinned revision with a clean tree; anything else checks Invar out as before.
+      - name: Restore pinned Invar and Pion std (native-ui-win cache)
+        id: native-deps
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ui/deps/invar
+            ui/deps/pion
+          key: zan-native-deps-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.deps.outputs.invar_rev }}-${{ steps.deps.outputs.pion_rev }}
+
+      - name: Use the cached Invar checkout
+        id: cached-invar
+        if: steps.native-deps.outputs.cache-hit == 'true'
+        shell: bash
+        env:
+          INVAR_REV: ${{ steps.deps.outputs.invar_rev }}
+        run: |
+          set -euo pipefail
+          head="$(git -C ui/deps/invar rev-parse HEAD 2>/dev/null || true)"
+          # Untracked files count too: the WebView2 SDK is the one thing fetched into it, and packages/host/.gitignore ignores it.
+          dirty="$(git -C ui/deps/invar status --porcelain 2>/dev/null || echo unreadable)"
+          if [ "$head" != "$INVAR_REV" ] || [ -n "$dirty" ] || [ -e installer/deps/invar ]; then
+            echo "::warning title=Invar cache::cached ui/deps/invar is at ${head:-nothing} (dirty: ${dirty:-no}), not a clean $INVAR_REV; checking out instead"
+            exit 0
+          fi
+          mkdir -p installer/deps
+          mv ui/deps/invar installer/deps/invar
+          echo "used=true" >> "$GITHUB_OUTPUT"
+          echo "installer/deps/invar <- cached ui/deps/invar at $head"
+
       - name: Checkout pinned AFK-surf/invar
+        if: steps.cached-invar.outputs.used != 'true'
         uses: actions/checkout@v4
         with:
           repository: AFK-surf/invar
@@ -565,9 +597,17 @@ jobs:
 
       - name: Fetch WebView2 SDK header for Invar Windows host
         shell: bash
+        env:
+          CACHED_INVAR: ${{ steps.cached-invar.outputs.used }}
         run: |
           set -euo pipefail
-          . .github/scripts/ensure-win-unzip.sh
+          # The cached checkout already holds the SDK (fetch-webview2.sh keeps it): the unzip shim and its smoke
+          # test only matter to a download, and the smoke test still runs on every merge group.
+          if [ "${GITHUB_EVENT_NAME}" = "merge_group" ] || [ "${CACHED_INVAR:-}" != "true" ]; then
+            . .github/scripts/ensure-win-unzip.sh
+          else
+            ENSURE_WIN_UNZIP_INSTALLED=0
+          fi
           if [ "${GITHUB_EVENT_NAME}" = "merge_group" ] || [ "$ENSURE_WIN_UNZIP_INSTALLED" = "1" ]; then
             _smoke="$(mktemp -d "$(cygpath -u "$RUNNER_TEMP")/unzip-smoke.XXXXXX")"
             trap 'rm -rf "$_smoke"' EXIT
@@ -624,7 +664,13 @@ jobs:
       - name: Test & Build Real Windows Pion+Invar zan-setup-ui.exe (MSVC D3D11)
         shell: cmd
         run: |
+          rem What vcvars64.bat adds or changes, as JSON for the next step only (not GITHUB_ENV): there Use-PionToolchain would
+          rem otherwise run vswhere and vcvars64.bat again to set exactly these variables. Runner and step variables never go in.
+          node -e "require('fs').writeFileSync(require('path').join(process.env.RUNNER_TEMP,'zan-env-before.json'),JSON.stringify(process.env))"
+          if errorlevel 1 exit /b 1
           call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat"
+          if errorlevel 1 exit /b 1
+          node -e "const fs=require('fs'),path=require('path'),t=process.env.RUNNER_TEMP,b=path.join(t,'zan-env-before.json'),before=JSON.parse(fs.readFileSync(b,'utf8'));fs.rmSync(b);const skip=(k)=>k.startsWith('=')||/^(GITHUB_|ACTIONS_|RUNNER_)/i.test(k)||k.toUpperCase()==='PROMPT';const delta=Object.fromEntries(Object.entries(process.env).filter(([k,v])=>!skip(k)&&before[k]!==v));if(!delta.VSCMD_VER)throw new Error('vcvars64.bat set no VSCMD_VER');fs.writeFileSync(path.join(t,'zan-msvc-env.json'),JSON.stringify(delta))"
           if errorlevel 1 exit /b 1
           set "PATH=C:\Program Files\LLVM\bin;%PATH%"
           set "CC=C:\Program Files\LLVM\bin\clang.exe"
@@ -676,7 +722,7 @@ jobs:
                 $proc = [System.Diagnostics.Process]::Start($psi)
                 $outTask = $proc.StandardOutput.ReadToEndAsync()
                 $errTask = $proc.StandardError.ReadToEndAsync()
-                $running += [pscustomobject]@{ Task = $t; Proc = $proc; OutTask = $outTask; ErrTask = $errTask }
+                $running += [pscustomobject]@{ Task = $t; Proc = $proc; OutTask = $outTask; ErrTask = $errTask; Clock = [Diagnostics.Stopwatch]::StartNew() }
               }
               $still = @()
               $progressed = $false
@@ -688,6 +734,7 @@ jobs:
                   $outText = $r.OutTask.GetAwaiter().GetResult()
                   $errText = $r.ErrTask.GetAwaiter().GetResult()
                   $r.Proc.Dispose()
+                  Write-Host ("  {0}: exit {1}, {2:N1}s" -f $r.Task.Name, $rc, $r.Clock.Elapsed.TotalSeconds)
                   if ($r.Task.PrintOutput -or $rc -ne 0) {
                     if ($outText) { Write-Host $outText.TrimEnd("`r", "`n") }
                     if ($errText) { Write-Host $errText.TrimEnd("`r", "`n") }
@@ -708,8 +755,29 @@ jobs:
             if ($failed.Count -gt 0) { throw ("Parallel step failure: " + ($failed -join "; ")) }
           }
 
+          # What the previous step's vcvars64.bat added or changed (the step's own GITHUB_* files never in it):
+          # Use-PionToolchain then has nothing left to set up. PATH keeps this step's own entries too.
+          $toolchainClock = [Diagnostics.Stopwatch]::StartNew()
+          $msvcEnvFile = Join-Path $env:RUNNER_TEMP "zan-msvc-env.json"
+          $msvcEnv = $null
+          try {
+            if (-not $env:VSCMD_VER -and (Test-Path -LiteralPath $msvcEnvFile)) {
+              $msvcEnv = Get-Content -Raw -LiteralPath $msvcEnvFile | ConvertFrom-Json -AsHashtable
+              foreach ($k in @($msvcEnv.Keys)) {
+                if ($k -eq "PATH") {
+                  $own = @($env:PATH -split ";" | Where-Object { $_ -and ($msvcEnv[$k] -split ";") -notcontains $_ })
+                  $env:PATH = (@($msvcEnv[$k]) + $own) -join ";"
+                } else {
+                  [Environment]::SetEnvironmentVariable($k, [string]$msvcEnv[$k])
+                }
+              }
+            }
+          } finally {
+            Remove-Item -LiteralPath $msvcEnvFile -Force -ErrorAction SilentlyContinue
+          }
           . scripts/release/win-pion-env.ps1
           Use-PionToolchain (Resolve-Path ".").Path
+          Write-Host ("Use-PionToolchain {0} ms (vcvars64.bat environment from the previous step: {1})" -f $toolchainClock.ElapsedMilliseconds, [bool]$msvcEnv)
           $realLauncher = Join-Path $work "ZanLauncher.exe"
           # chrome.exe stand-in: writes its arguments, space-joined, to chrome-launched.ok beside itself.
           $probeSrc = Join-Path $work "chrome_probe.c"
@@ -738,11 +806,108 @@ jobs:
           "int main(void) { return 42; }" | Set-Content -Path $crashSrc -Encoding UTF8
           $chromeCrash = Join-Path $work "chrome_crash.exe"
 
-          Invoke-ParallelSteps @(
-            @{ Name = "pion-launcher"; Exe = "node"; Args = @("scripts/release/win-pion-build.mjs", "launcher", "0.3.4", $realLauncher); Cwd = (Resolve-Path ".").Path; PrintOutput = $false },
+          # The pipe_bridge.c matrix helpers of step 9, built with everything else below.
+          $pbWork = Join-Path $work "pb-matrix"
+          New-Item -ItemType Directory -Force -Path $pbWork | Out-Null
+          $cnt1 = Join-Path $pbWork "cnt1.txt"
+          $cnt2 = Join-Path $pbWork "cnt2.txt"
+          $pbBuildTasks = @()
+          function Queue-PbHelper($name, $code, [string[]]$libs = @()) {
+            $src = Join-Path $pbWork "$name.c"
+            $bin = Join-Path $pbWork "$name.exe"
+            $code | Set-Content -Path $src -Encoding UTF8
+            $script:pbBuildTasks += @{ Name = "pb-$name"; Exe = $env:CC; Args = (@("-O1", "-D_CRT_SECURE_NO_WARNINGS", $src, "-o", $bin) + $libs); Cwd = $pbWork; PrintOutput = $false }
+            return $bin
+          }
+          $hOk = Queue-PbHelper "h_ok" "int main(void) { return 0; }"
+          $h126 = Queue-PbHelper "h_126" "int main(void) { return 126; }"
+          $h127 = Queue-PbHelper "h_127" "int main(void) { return 127; }"
+          $hNt = Queue-PbHelper "h_nt" "#include <windows.h>`nint main(void) { ExitProcess(0xC0000135); }"
+          $hSlowOk = Queue-PbHelper "h_slow_ok" @'
+          #include <windows.h>
+          #include <stdio.h>
+          int main(void) {
+            FILE *f = fopen("cnt1.txt", "ab");
+            if (f) { fputs("1\n", f); fclose(f); }
+            Sleep(600);
+            return 0;
+          }
+          '@
+          $hSlowFail = Queue-PbHelper "h_slow_fail" @'
+          #include <windows.h>
+          #include <stdio.h>
+          int main(void) {
+            FILE *f = fopen("cnt2.txt", "ab");
+            if (f) { fputs("1\n", f); fclose(f); }
+            Sleep(500);
+            return 126;
+          }
+          '@
+          # Exits 0 only when ZAN_LAUNCHER_STRICT_CURRENT=1 sits in the case-insensitively sorted environment block.
+          $hEnv = Queue-PbHelper "h_env" @'
+          #include <windows.h>
+          #include <wchar.h>
+          #include <wctype.h>
+          static const wchar_t *target = L"ZAN_LAUNCHER_STRICT_CURRENT";
+          static int cmp_upper(const wchar_t *name, size_t len) {
+            for (size_t i = 0;; i++) {
+              wchar_t a = i < len ? towupper(name[i]) : 0, b = target[i];
+              if (a != b || !a) return (int)a - (int)b;
+            }
+          }
+          int main(void) {
+            wchar_t value[8];
+            if (GetEnvironmentVariableW(target, value, 8) != 1 || value[0] != L'1') return 9;
+            wchar_t *block = GetEnvironmentStringsW();
+            int strict = -1, i = 0;
+            for (wchar_t *p = block; *p; p += wcslen(p) + 1, i++) {
+              wchar_t *eq = wcschr(p, L'=');
+              if (p[0] != L'=' && eq && cmp_upper(p, (size_t)(eq - p)) == 0) { strict = i; break; }
+            }
+            if (strict < 0) return 10;
+            i = 0;
+            for (wchar_t *p = block; *p; p += wcslen(p) + 1, i++) {
+              wchar_t *eq = p[0] == L'=' ? NULL : wcschr(p, L'=');
+              if (!eq || eq == p) continue;
+              int c = cmp_upper(p, (size_t)(eq - p));
+              if ((c < 0 && i > strict) || (c > 0 && i < strict)) return 10;
+            }
+            return 0;
+          }
+          '@
+          # Exits 0 only without administrator rights and at medium integrity or below.
+          $adminSrc = @'
+          #include <windows.h>
+          #include <shlobj.h>
+          int main(void) {
+            if (IsUserAnAdmin()) return 7;
+            HANDLE token;
+            if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) return 9;
+            BYTE buf[256];
+            DWORD n;
+            if (!GetTokenInformation(token, TokenIntegrityLevel, buf, sizeof buf, &n)) return 9;
+            PSID sid = ((TOKEN_MANDATORY_LABEL *)buf)->Label.Sid;
+            return *GetSidSubAuthority(sid, *GetSidSubAuthorityCount(sid) - 1) > 0x2000 ? 8 : 0;
+          }
+          '@
+          $hAdmin = Queue-PbHelper "h_admin" $adminSrc @("-lshell32", "-ladvapi32")
+
+          # Every binary once, Pion first (the long builds): the launcher, the release tool (the packer) and the
+          # user Setup stub per version, which the three package-win-sfx.mjs runs below share (--packer, --stub).
+          $repoDir = (Resolve-Path ".").Path
+          $releaseTool = Join-Path $work "zan-release-tool.exe"
+          $stub34 = Join-Path $work "zan-setup-0.3.4.exe"
+          $stub35 = Join-Path $work "zan-setup-0.3.5.exe"
+          $buildClock = [Diagnostics.Stopwatch]::StartNew()
+          Invoke-ParallelSteps (@(
+            @{ Name = "pion-launcher"; Exe = "node"; Args = @("scripts/release/win-pion-build.mjs", "launcher", "0.3.4", $realLauncher); Cwd = $repoDir; PrintOutput = $false },
+            @{ Name = "pion-release-tool"; Exe = "node"; Args = @("scripts/release/win-pion-build.mjs", "--tool", ".", $releaseTool); Cwd = $repoDir; PrintOutput = $false },
+            @{ Name = "pion-setup-034"; Exe = "node"; Args = @("scripts/release/win-pion-build.mjs", "setup", "0.3.4", $stub34); Cwd = $repoDir; PrintOutput = $false },
+            @{ Name = "pion-setup-035"; Exe = "node"; Args = @("scripts/release/win-pion-build.mjs", "setup", "0.3.5", $stub35); Cwd = $repoDir; PrintOutput = $false },
             @{ Name = "c-chrome-probe"; Exe = $env:CC; Args = @("-O1", "-D_CRT_SECURE_NO_WARNINGS", $probeSrc, "-o", $chromeProbe); Cwd = $work; PrintOutput = $false },
             @{ Name = "c-chrome-crash"; Exe = $env:CC; Args = @("-O1", $crashSrc, "-o", $chromeCrash); Cwd = $work; PrintOutput = $false }
-          )
+          ) + $pbBuildTasks) 4
+          Write-Host ("built 4 Pion executables and $(2 + $pbBuildTasks.Count) C helpers in {0:N1}s" -f $buildClock.Elapsed.TotalSeconds)
 
           function Make-Stage($ver, $chromeBin = $chromeProbe, $dirName = "stage-$ver") {
             $d = Join-Path $work $dirName
@@ -760,13 +925,15 @@ jobs:
           $sfx35 = Join-Path $work "Zan-Setup-0.3.5-win32-x64.exe"
           $sfxBroken = Join-Path $work "Zan-Setup-0.3.4-broken.exe"
 
-          # Pack all three single-file self-contained SFX installers in parallel
-          $repoDir = (Resolve-Path ".").Path
+          # Pack all three single-file self-contained SFX installers in parallel, through package-win-sfx.mjs and its
+          # --verify read-back, with the packer and stubs built above
+          $packClock = [Diagnostics.Stopwatch]::StartNew()
           Invoke-ParallelSteps @(
-            @{ Name = "pack-sfx-034"; Exe = "node"; Args = @("scripts/release/package-win-sfx.mjs", "--src", $stage34, "--version", "0.3.4", "--ui", $uiExe, "--out", $sfx34); Cwd = $repoDir; PrintOutput = $true },
-            @{ Name = "pack-sfx-035"; Exe = "node"; Args = @("scripts/release/package-win-sfx.mjs", "--src", $stage35, "--version", "0.3.5", "--ui", $uiExe, "--out", $sfx35); Cwd = $repoDir; PrintOutput = $true },
-            @{ Name = "pack-sfx-broken"; Exe = "node"; Args = @("scripts/release/package-win-sfx.mjs", "--src", $stageBroken, "--version", "0.3.4", "--ui", $uiExe, "--out", $sfxBroken); Cwd = $repoDir; PrintOutput = $true }
+            @{ Name = "pack-sfx-034"; Exe = "node"; Args = @("scripts/release/package-win-sfx.mjs", "--src", $stage34, "--version", "0.3.4", "--ui", $uiExe, "--packer", $releaseTool, "--stub", $stub34, "--out", $sfx34); Cwd = $repoDir; PrintOutput = $true },
+            @{ Name = "pack-sfx-035"; Exe = "node"; Args = @("scripts/release/package-win-sfx.mjs", "--src", $stage35, "--version", "0.3.5", "--ui", $uiExe, "--packer", $releaseTool, "--stub", $stub35, "--out", $sfx35); Cwd = $repoDir; PrintOutput = $true },
+            @{ Name = "pack-sfx-broken"; Exe = "node"; Args = @("scripts/release/package-win-sfx.mjs", "--src", $stageBroken, "--version", "0.3.4", "--ui", $uiExe, "--packer", $releaseTool, "--stub", $stub34, "--out", $sfxBroken); Cwd = $repoDir; PrintOutput = $true }
           ) 3
+          Write-Host ("packed 3 SFX installers in {0:N1}s" -f $packClock.Elapsed.TotalSeconds)
 
           # Copy ONLY the single candidate EXE into an isolated Downloads folder (zero sidecars)
           $dlDir = Join-Path $work "downloads"
@@ -963,92 +1130,7 @@ jobs:
           $pBrokenUninst = Start-Process -FilePath (Join-Path $brokenDir "Uninstall.exe") -ArgumentList "--uninstall", "/S" -Wait -PassThru
           if ($pBrokenUninst.ExitCode -ne 0) { throw "Broken-engine uninstall failed with $($pBrokenUninst.ExitCode)" }
 
-          # 9. Native Windows pipe_bridge.c launch exit-code & in-flight timeout-retry matrix
-          $pbWork = Join-Path $work "pb-matrix"
-          New-Item -ItemType Directory -Force -Path $pbWork | Out-Null
-          $cnt1 = Join-Path $pbWork "cnt1.txt"
-          $cnt2 = Join-Path $pbWork "cnt2.txt"
-          $pbBuildTasks = @()
-          function Queue-PbHelper($name, $code, [string[]]$libs = @()) {
-            $src = Join-Path $pbWork "$name.c"
-            $bin = Join-Path $pbWork "$name.exe"
-            $code | Set-Content -Path $src -Encoding UTF8
-            $script:pbBuildTasks += @{ Name = "pb-$name"; Exe = $env:CC; Args = (@("-O1", "-D_CRT_SECURE_NO_WARNINGS", $src, "-o", $bin) + $libs); Cwd = $pbWork; PrintOutput = $false }
-            return $bin
-          }
-          $hOk = Queue-PbHelper "h_ok" "int main(void) { return 0; }"
-          $h126 = Queue-PbHelper "h_126" "int main(void) { return 126; }"
-          $h127 = Queue-PbHelper "h_127" "int main(void) { return 127; }"
-          $hNt = Queue-PbHelper "h_nt" "#include <windows.h>`nint main(void) { ExitProcess(0xC0000135); }"
-          $hSlowOk = Queue-PbHelper "h_slow_ok" @'
-          #include <windows.h>
-          #include <stdio.h>
-          int main(void) {
-            FILE *f = fopen("cnt1.txt", "ab");
-            if (f) { fputs("1\n", f); fclose(f); }
-            Sleep(600);
-            return 0;
-          }
-          '@
-          $hSlowFail = Queue-PbHelper "h_slow_fail" @'
-          #include <windows.h>
-          #include <stdio.h>
-          int main(void) {
-            FILE *f = fopen("cnt2.txt", "ab");
-            if (f) { fputs("1\n", f); fclose(f); }
-            Sleep(500);
-            return 126;
-          }
-          '@
-          # Exits 0 only when ZAN_LAUNCHER_STRICT_CURRENT=1 sits in the case-insensitively sorted environment block.
-          $hEnv = Queue-PbHelper "h_env" @'
-          #include <windows.h>
-          #include <wchar.h>
-          #include <wctype.h>
-          static const wchar_t *target = L"ZAN_LAUNCHER_STRICT_CURRENT";
-          static int cmp_upper(const wchar_t *name, size_t len) {
-            for (size_t i = 0;; i++) {
-              wchar_t a = i < len ? towupper(name[i]) : 0, b = target[i];
-              if (a != b || !a) return (int)a - (int)b;
-            }
-          }
-          int main(void) {
-            wchar_t value[8];
-            if (GetEnvironmentVariableW(target, value, 8) != 1 || value[0] != L'1') return 9;
-            wchar_t *block = GetEnvironmentStringsW();
-            int strict = -1, i = 0;
-            for (wchar_t *p = block; *p; p += wcslen(p) + 1, i++) {
-              wchar_t *eq = wcschr(p, L'=');
-              if (p[0] != L'=' && eq && cmp_upper(p, (size_t)(eq - p)) == 0) { strict = i; break; }
-            }
-            if (strict < 0) return 10;
-            i = 0;
-            for (wchar_t *p = block; *p; p += wcslen(p) + 1, i++) {
-              wchar_t *eq = p[0] == L'=' ? NULL : wcschr(p, L'=');
-              if (!eq || eq == p) continue;
-              int c = cmp_upper(p, (size_t)(eq - p));
-              if ((c < 0 && i > strict) || (c > 0 && i < strict)) return 10;
-            }
-            return 0;
-          }
-          '@
-          # Exits 0 only without administrator rights and at medium integrity or below.
-          $adminSrc = @'
-          #include <windows.h>
-          #include <shlobj.h>
-          int main(void) {
-            if (IsUserAnAdmin()) return 7;
-            HANDLE token;
-            if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) return 9;
-            BYTE buf[256];
-            DWORD n;
-            if (!GetTokenInformation(token, TokenIntegrityLevel, buf, sizeof buf, &n)) return 9;
-            PSID sid = ((TOKEN_MANDATORY_LABEL *)buf)->Label.Sid;
-            return *GetSidSubAuthority(sid, *GetSidSubAuthorityCount(sid) - 1) > 0x2000 ? 8 : 0;
-          }
-          '@
-          $hAdmin = Queue-PbHelper "h_admin" $adminSrc @("-lshell32", "-ladvapi32")
-          Invoke-ParallelSteps $pbBuildTasks 4
+          # 9. Native Windows pipe_bridge.c launch exit-code & in-flight timeout-retry matrix (helpers built up front)
           $strictDir = Join-Path $pbWork "strict-inst"
           New-Item -ItemType Directory -Force -Path $strictDir | Out-Null
           Copy-Item $hEnv (Join-Path $strictDir "ZanLauncher.exe")

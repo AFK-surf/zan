@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -87,6 +88,30 @@ test("buildPionTool builds the package in place, after making room for the outpu
     buildPionTool({ out: path.join(tmp, "a", "b", "tool"), run: (cmd, args) => calls.push(args[2]) });
     assert.equal(calls.at(-1), pionDir, "the release tool is updater/pion itself");
     assert.ok(fs.existsSync(path.join(tmp, "a", "b")));
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("the CLI's --tool builds with buildPionTool, in place and without a version", () => {
+  const script = path.join(scriptDir, "win-pion-build.mjs");
+  for (const argv of [["--tool"], ["--tool", "."], ["--tool", ".", "out", "extra"]]) {
+    const res = spawnSync(process.execPath, [script, ...argv], { encoding: "utf8" });
+    assert.equal(res.status, 2, `usage error for ${argv.join(" ")}`);
+    assert.match(res.stderr, /--tool <package> <out>/);
+  }
+  if (process.platform === "win32") return;
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "zan-pion-tool-cli-"));
+  try {
+    // A stand-in pionc that records its arguments.
+    const pionc = path.join(tmp, "pionc");
+    const log = path.join(tmp, "args.txt");
+    fs.writeFileSync(pionc, `#!/bin/sh\nprintf '%s\\n' "$@" > '${log}'\n`, { mode: 0o755 });
+    const out = path.join(tmp, "bin", "zan-release-tool");
+    const res = spawnSync(process.execPath, [script, "--tool", ".", out], { encoding: "utf8", env: { ...process.env, PIONC: pionc } });
+    assert.equal(res.status, 0, res.stderr);
+    const pionDir = path.resolve(scriptDir, "..", "..", "updater", "pion");
+    assert.deepEqual(fs.readFileSync(log, "utf8").trim().split("\n"), ["build", "--locked", path.join(pionDir, "."), "-o", out]);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
