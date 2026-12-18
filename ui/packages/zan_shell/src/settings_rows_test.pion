@@ -448,3 +448,107 @@ test "Settings toolbar uses the saved preference while the native toolbar is hid
     t.dispose()
   })
 }
+
+fn fmt_rect(r : (Double, Double, Double, Double)) -> String {
+  "(\{r.0},\{r.1},\{r.2},\{r.3})"
+}
+
+fn assert_settings_button_face_h(t : ui::Tester, tag : String, label : String) -> (Double, Double, Double, Double) {
+  let r = t.get(view::Role::Button, label=label).rect
+  let mut found : Option[(Double, Double, Double, Double)] = None
+  for d in t.drawn() {
+    if (d.ground & 0xFFL) != 0L && (d.radius - 7.0).abs() < 0.5 && (d.x - r.0).abs() < 1.0 && (d.w - r.2).abs() < 1.0 && d.y >= r.1 - 1.0 && d.y + d.h <= r.1 + r.3 + 1.0 {
+      found = Some((d.x, d.y, d.w, d.h))
+    }
+  }
+  match found {
+    Some(f) => {
+      debug_assert(
+        (f.3 - shell_ui::SK_CTRL_H).abs() < 0.01,
+        "\{tag}: button face must be \{shell_ui::SK_CTRL_H}pt tall (\{label}=\{fmt_rect(f)})",
+      )
+      f
+    }
+    None => {
+      debug_assert(false, "\{tag}: expected drawn 7pt-radius button face for \{label}")
+      (0.0, 0.0, 0.0, 0.0)
+    }
+  }
+}
+
+fn assert_settings_button_pair_aligned(t : ui::Tester, tag : String, a_label : String, b_label : String) -> Unit {
+  let ra = t.get(view::Role::Button, label=a_label).rect
+  let rb = t.get(view::Role::Button, label=b_label).rect
+  debug_assert(
+    (ra.1 - rb.1).abs() < 0.01 && (ra.3 - rb.3).abs() < 0.01,
+    "\{tag}: hit rects must share y and h (\{a_label}=\{fmt_rect(ra)}, \{b_label}=\{fmt_rect(rb)})",
+  )
+  let fa = assert_settings_button_face_h(t, tag, a_label)
+  let fb = assert_settings_button_face_h(t, tag, b_label)
+  debug_assert(
+    (fa.1 - fb.1).abs() < 0.01,
+    "\{tag}: both button faces must align on top y (\{a_label}=\{fmt_rect(fa)}, \{b_label}=\{fmt_rect(fb)})",
+  )
+}
+
+fn assert_settings_field_centered_with(t : ui::Tester, tag : String, field_label : String, btn_label : String) -> Unit {
+  let rf = t.get(view::Role::TextField, label=field_label).rect
+  let fb = assert_settings_button_face_h(t, tag, btn_label)
+  let df = (rf.1 + rf.3 / 2.0) - (fb.1 + fb.3 / 2.0)
+  debug_assert(
+    df.abs() <= 0.5,
+    "\{tag}: field \{field_label}=\{fmt_rect(rf)} center must match \{btn_label}=\{fmt_rect(fb)} (delta=\{df}pt)",
+  )
+}
+
+test "Settings rows: inline confirm and rename button pairs share 28pt visual height and vertical alignment across Spaces, Profiles, and Boosts" {
+  with_zan_test_globals(fn() {
+    let (t, store) = rows_open(19460, "all")
+    store.apply_snapshot(parse_snapshot_json(look_snapshot(false, "up-to-date", "all").replace("\"windowId\":\"w-look\"", "\"windowId\":\"w-look-19460\",\"hostCaps\":{\"updateSpaceV1\":true}")))
+    t.run_for(200.0)
+    t.draw()
+    // 0. General: Import row primary button uses standard 28pt SK_CTRL_H.
+    let _ = t.scroll_all_to_end()
+    t.run_for(200.0)
+    t.draw()
+    let _ = assert_settings_button_face_h(t, "general-import", "Import from Another Browser…")
+    // 1. Spaces: confirm delete (Delete + Cancel) and inline rename (field + Save + Cancel).
+    settings_page(t, "Spaces")
+    t.click(view::Role::Button, label="Delete Space Reading")
+    t.run_for(200.0)
+    t.draw()
+    assert_settings_button_pair_aligned(t, "spaces-delete", "Confirm Delete Space Reading", "Cancel Delete Space")
+    t.click(view::Role::Button, label="Cancel Delete Space")
+    t.run_for(200.0)
+    t.click(view::Role::Button, label="Edit Space Work")
+    t.run_for(200.0)
+    t.draw()
+    assert_settings_button_pair_aligned(t, "spaces-rename", "Save Space Work", "Cancel Editing Space")
+    assert_settings_field_centered_with(t, "spaces-rename", "Space Name", "Save Space Work")
+    t.click(view::Role::Button, label="Cancel Editing Space")
+    t.run_for(200.0)
+    // 2. Profiles: confirm delete (Delete + Cancel) and inline rename (field + Save + Cancel).
+    settings_page(t, "Profiles")
+    t.click(view::Role::Button, label="Delete Profile Personal")
+    t.run_for(200.0)
+    t.draw()
+    assert_settings_button_pair_aligned(t, "profiles-delete", "Confirm Delete Profile Personal", "Cancel Delete Profile")
+    t.click(view::Role::Button, label="Cancel Delete Profile")
+    t.run_for(200.0)
+    t.click(view::Role::Button, label="Rename Profile Work")
+    t.run_for(200.0)
+    t.draw()
+    assert_settings_button_pair_aligned(t, "profiles-rename", "Save Rename Profile Work", "Cancel Rename Profile")
+    assert_settings_field_centered_with(t, "profiles-rename", "Rename Profile", "Save Rename Profile Work")
+    t.dispose()
+    // 3. Boosts: row Edit button is 28pt alongside Delete icon, and confirm delete (Delete + Cancel) aligns at 28pt.
+    let calls : Array[(String, String)] = []
+    let (_, tb) = bs_open(19461, false, boost_docs_json + "," + bs_news_json, calls)
+    let _ = assert_settings_button_face_h(tb, "boosts-row-edit", "Edit Boost news.example.com")
+    tb.click(view::Role::Button, label="Delete Boost news.example.com")
+    tb.run_for(200.0)
+    tb.draw()
+    assert_settings_button_pair_aligned(tb, "boosts-delete", "Confirm Delete Boost news.example.com", "Cancel Delete Boost news.example.com")
+    tb.dispose()
+  })
+}

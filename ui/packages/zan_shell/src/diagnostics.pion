@@ -159,7 +159,7 @@ fn diagnostic_pages(box : view::View, page : signals::Signal[Int], count : Int, 
   diagnostic_summary(box, fn() { contents(page.get()).replace(",", ", ") })
   if count > 1 {
     let _ = box.box(fn(row : view::View) -> Unit {
-      let _ = row.row(true).padding((0.0, 8.0, 0.0, 0.0)).gap(8.0)
+      let _ = row.row(true).lines_up(Some(view::Along::Middle)).padding((0.0, 8.0, 0.0, 0.0)).gap(8.0)
       row.show(fn() { page.get() > 0 }, at_once=true, fn(prev : view::View) -> Unit {
         let _ = shell_ui::shell_settings_secondary(prev, fn() { "Previous page" }, fn() { page.set(page.untracked() - 1) })
       })

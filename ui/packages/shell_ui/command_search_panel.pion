@@ -375,6 +375,7 @@ fn cmd_field_row(
       .basis(view::Live::Is(Some(SP_0)))
       .min_width(view::Live::Is(Some(SP_0)))
       .height(view::Live::Is(Some(SP_24)))
+      .lies_along(view::Live::Is(view::Lies::Middle))
       .clips(view::Live::Is(true))
       .lays_out_alone()
       let _ = ui::field(

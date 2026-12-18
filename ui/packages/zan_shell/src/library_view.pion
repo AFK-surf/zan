@@ -369,7 +369,7 @@ fn zan_lib_space_editor(host : view::View, layer : view::View, store : SidebarSt
       }) |> ignore
     })
     row.show(wide, at_once=true, fn(bs : view::View) -> Unit {
-      let _ = bs.row(view::Live::Is(true)).gap(view::Live::Is(2.0)).rigid()
+      let _ = bs.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(2.0)).rigid()
       zan_dl_icon_btn(bs, fn() { "Save Space" }, fn() { shell_ui::ICON_CHECK }, fn() { zan_space_edit_submit(store) })
       zan_dl_icon_btn(bs, fn() { "Cancel Editing Space" }, fn() { shell_ui::ICON_CLOSE }, fn() { zan_space_edit_close(store) })
     })
@@ -390,7 +390,7 @@ fn zan_lib_row_for(host : view::View, layer : view::View, store : SidebarStore, 
       h=ZAN_LIB_DL_ROW_H, acts_w=fn() { (zan_dl_acts_w(it()) - 8.0).max(0.0) }, by_name=true,
       acts=fn(a) {
         a.pick(fn() { it().state }, at_once=true, fn(acts : view::View, state : String) -> Unit {
-          let _ = acts.row(view::Live::Is(true)).gap(view::Live::Is(2.0))
+          let _ = acts.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(2.0))
           if state == "in_progress" {
             zan_dl_icon_btn(acts, fn() { (if it().is_paused { "Resume " } else { "Pause " }) + it().filename },
               fn() { if it().is_paused { shell_ui::ICON_PLAY } else { shell_ui::ICON_PAUSE } },

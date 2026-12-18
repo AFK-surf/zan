@@ -1251,8 +1251,9 @@ fn ov_flat_settings_input(
     .basis(view::Live::Is(Some(0.0)))
     .min_width(view::Live::Is(Some(120.0)))
     .height(view::Live::Is(Some(28.0)))
+    .lies_along(view::Live::Is(view::Lies::Middle))
     // (bare, in an add bar: its words start where the rows' titles above it do, no inset of their own)
-    .padding(view::Live::Is((if bare { 0.0 } else { 10.0 }, 4.0, 10.0, 4.0)))
+    .padding(view::Live::Is((if bare { 0.0 } else { 10.0 }, 0.0, 10.0, 0.0)))
     .radius(view::Live::Is(if bare { 0.0 } else { 8.0 }))
     .clips(view::Live::Is(true))
     .ground(view::Live::By(fn() { if bare { 0L } else { shell_ui::sk_fill(lg::is_dark_in(box)) } }))
@@ -1667,7 +1668,7 @@ fn build_zan_settings_profiles(parent : view::View, store : SidebarStore, filter
 
               // Right side: Switch / Rename / 2-step Delete.
               row.show(fn() { !is_renaming() }, at_once=true, fn(acts : view::View) -> Unit {
-                let _ = acts.row(view::Live::Is(true)).gap(view::Live::Is(8.0)).rigid()
+                let _ = acts.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(8.0)).rigid()
                 acts.show(fn() { is_active() && !is_confirming() }, at_once=true, fn(sw : view::View) -> Unit {
                   shell_ui::shell_settings_action_gap(sw)
                 })
@@ -1720,7 +1721,7 @@ fn build_zan_settings_profiles(parent : view::View, store : SidebarStore, filter
                   )
                 })
                 acts.show(is_confirming, at_once=true, fn(cf : view::View) -> Unit {
-                  let _ = cf.row(view::Live::Is(true)).gap(view::Live::Is(6.0))
+                  let _ = cf.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(6.0))
                   let _ = shell_ui::shell_settings_danger(
                     cf,
                     fn() { "Confirm Delete Profile " + pr_now().name },
@@ -1887,7 +1888,7 @@ fn build_zan_settings_spaces(parent : view::View, store : SidebarStore, filter_q
                 />.allow_ellipsis(view::Live::Is(true))
               })
               let _ = lbl_wrap.box(fn(acts : view::View) -> Unit {
-                let _ = acts.row(view::Live::Is(true)).gap(view::Live::Is(8.0)).rigid()
+                let _ = acts.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(8.0)).rigid()
                 let is_confirming_space = fn() { store.confirm_delete_space_id.get() == sid_now() }
                 // (another Profile's Space: its pen's column kept, empty, the rows' actions in line)
                 acts.show(fn() { !zan_space_can_edit(store, sid_now()) && !is_confirming_space() }, at_once=true, fn(ed : view::View) -> Unit {
@@ -1947,7 +1948,7 @@ fn build_zan_settings_spaces(parent : view::View, store : SidebarStore, filter_q
                   )
                 })
                 acts.show(is_confirming_space, at_once=true, fn(cf : view::View) -> Unit {
-                  let _ = cf.row(view::Live::Is(true)).gap(view::Live::Is(6.0))
+                  let _ = cf.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(6.0))
                   let _ = shell_ui::shell_settings_danger(
                     cf,
                     fn() { "Confirm Delete Space " + sp_now().name },
@@ -2047,7 +2048,7 @@ fn build_zan_settings_general_lists(parent : view::View, store : SidebarStore, f
               />.allow_ellipsis(view::Live::Is(true))
             })
             let _ = row.box(fn(acts : view::View) -> Unit {
-              let _ = acts.row(view::Live::Is(true)).gap(view::Live::Is(8.0)).rigid()
+              let _ = acts.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(8.0)).rigid()
               let _ = shell_ui::shell_settings_icon_action(
                 acts,
                 fn() { "Add Active Tab to Folder " + fl_now().name },

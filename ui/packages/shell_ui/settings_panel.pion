@@ -1257,7 +1257,7 @@ pub fn build_settings_panel(
                       }
                     />
                     let _ = emp.box(fn(acts : view::View) -> Unit {
-                      let _ = acts.row(view::Live::Is(true)).gap(view::Live::Is(SP_6)).padding(view::Live::Is((SP_0, SP_6, SP_0, SP_0)))
+                      let _ = acts.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(SP_6)).padding(view::Live::Is((SP_0, SP_6, SP_0, SP_0)))
                       for c in cats {
                         acts.show(
                           fn() { c.idx != props.active_tab.get() && has_match(c.idx, filter_query().trim()) },
@@ -1325,15 +1325,16 @@ pub fn shell_settings_danger(parent : view::View, label : () -> String, on_press
   sk_button(parent, label, on_press, kind=SkButton::Danger, text_by?=text_by)
 }
 
-///| A row's small outlined action (Cancel beside a confirming step), 64pt at least so a row's actions keep columns.
+///| A row's outlined action (Cancel beside a confirming or rename step), matching `shell_settings_primary` /
+///| `shell_settings_danger` (`SK_CTRL_H` = 28pt) and 64pt at least so a row's actions keep columns.
 pub fn shell_settings_action(parent : view::View, label : () -> String, on_press : () -> Unit, text_by~ : () -> String) -> view::View {
-  sk_button(parent, label, on_press, kind=SkButton::Secondary, text_by=text_by, small=true, min_w=64.0)
+  sk_button(parent, label, on_press, kind=SkButton::Secondary, text_by=text_by, min_w=64.0)
 }
 
 ///| An empty column `slot_w` wide where a row has no such action (the next action keeps its column).
 pub fn shell_settings_action_gap(parent : view::View, slot_w~ : Double = SK_CTRL_H) -> Unit {
   let _ = parent.box(fn(gap : view::View) -> Unit {
-    let _ = gap.width(view::Live::Is(Some(slot_w))).height(view::Live::Is(Some(SK_CTRL_H - SP_4))).shrink(view::Live::Is(0.0)).points(view::Live::Is(false))
+    let _ = gap.width(view::Live::Is(Some(slot_w))).height(view::Live::Is(Some(SK_CTRL_H))).shrink(view::Live::Is(0.0)).points(view::Live::Is(false))
   })
 }
 

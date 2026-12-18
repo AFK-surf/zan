@@ -316,7 +316,7 @@ fn bs_editor(parent : view::View, store : SidebarStore, host : String, is_asking
           text_by=>{if is_asking() { "Delete this Boost and everything it changes?" } else { "Set them in the sidebar's Boost card." }} />.allow_ellipsis(true)
       })
       row.show(fn() { !is_asking() }, at_once=true, fn(acts : view::View) -> Unit {
-        let _ = acts.row(true).gap(8.0).rigid()
+        let _ = acts.row(true).lines_up(Some(view::Along::Middle)).gap(8.0).rigid()
         let _ = shell_ui::sk_button(acts, fn() { "Reset Style of " + host }, fn() {
           let b = cur()
           boost_put(store, BoostItem::{ ..BoostItem::blank(host), enabled: b.enabled, zapped_selectors: b.zapped_selectors,
@@ -327,7 +327,7 @@ fn bs_editor(parent : view::View, store : SidebarStore, host : String, is_asking
         let _ = shell_ui::sk_button(acts, fn() { "Delete This Boost " + host }, fn() { store.boost_confirm_host.set(host) }, kind=shell_ui::SkButton::Danger, text_by=fn() { "Delete Boost" }, small=true, min_w=64.0)
       })
       row.show(is_asking, at_once=true, fn(cf : view::View) -> Unit {
-        let _ = cf.row(true).gap(8.0).rigid()
+        let _ = cf.row(true).lines_up(Some(view::Along::Middle)).gap(8.0).rigid()
         let _ = shell_ui::sk_button(cf, fn() { "Cancel Delete This Boost " + host }, fn() { store.boost_confirm_host.set("") }, text_by=fn() { "Cancel" }, small=true, min_w=64.0)
         let _ = shell_ui::sk_button(cf, fn() { "Confirm Delete This Boost " + host }, fn() { boosts_delete(store, host) }, kind=shell_ui::SkButton::Danger, text_by=fn() { "Delete" }, small=true, min_w=64.0)
       })
@@ -363,9 +363,9 @@ fn bs_row(slot : view::View, store : SidebarStore, it : signals::Signal[(Int, Bo
     row.show(fn() { !is_asking() }, at_once=true, fn(acts : view::View) -> Unit {
       let _ = acts.row(true).gap(8.0).rigid().lines_up(Some(view::Along::Middle))
       let _ = shell_ui::sk_switch(acts, fn() { b().enabled }, fn(on) { boost_turn(store, host, on) }, fn() { "Boost " + host })
-      let _ = shell_ui::sk_button(acts, fn() { (if is_open() { "Done Editing " } else { "Edit Boost " }) + host }, fn() {
+      let _ = shell_ui::shell_settings_action(acts, fn() { (if is_open() { "Done Editing " } else { "Edit Boost " }) + host }, fn() {
         boosts_edit(store, if store.boost_edit_host.untracked() == host { "" } else { host })
-      }, text_by=fn() { if is_open() { "Done" } else { "Edit" } }, small=true, min_w=64.0)
+      }, text_by=fn() { if is_open() { "Done" } else { "Edit" } })
       let _ = shell_ui::shell_settings_icon_action(acts, fn() { "Delete Boost " + host }, fn() { store.boost_confirm_host.set(host) }, "trash", "Delete", danger=true)
     })
     row.show(is_asking, at_once=true, fn(cf : view::View) -> Unit {
