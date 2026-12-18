@@ -1647,8 +1647,8 @@ fn shell_fade_overflow(box : view::View, words : view::View, soft~ : Double = SP
   }))
 }
 
-///| A tab's site tile, or a monochrome spinner ring in its place while the page loads (same 16pt box, so the row
-///| never reflows; a static partial ring under reduced motion).
+///| A tab's site tile, or its skeleton in its place while the page loads (same 16pt box, so the row never reflows; a
+///| still plate under reduced motion).
 fn shell_tab_tile(
   parent : view::View,
   model : ShellModel,
@@ -1663,38 +1663,37 @@ fn shell_tab_tile(
       let _ = tile.over(view::Live::Is(true))
       let _ = shell_favicon_tile(tile, host_by, size=SP_16, awaits_icon~, scope_by=model.favicon_scope, alone=false, dark_by=model.dark)
     })
-    slot.show(loading, fn(sp : view::View) -> Unit {
-      let _ = sp.over(view::Live::Is(true))
-      shell_spinner(sp, model, SP_16)
+    slot.show(loading, fn(sk : view::View) -> Unit {
+      let _ = sk.over(view::Live::Is(true))
+      shell_favicon_skeleton(sk, model, SP_16)
     })
   })
 }
 
-///| A monochrome spinner `size` big: a faint ring with a dot running round it once a second.
-pub fn shell_spinner(parent : view::View, model : ShellModel, size : Double) -> Unit {
-  let _ = parent.box(fn(ring : view::View) -> Unit {
-    let _ = ring
-    .width(view::Live::Is(Some(size - SP_2)))
-    .height(view::Live::Is(Some(size - SP_2)))
-    .radius(view::Live::Is((size - SP_2) / 2.0))
-    .center()
+///| How long one breath of a loading site tile's skeleton takes.
+pub let SHELL_FAVICON_SKELETON_MS : Double = 1200.0
+
+///| How much of the frame's ink a loading site tile's skeleton takes at `phase` (0..1) of one breath: from 0.10 up
+///| to 0.22 and back, on a cosine (so a breath ends where the next begins).
+pub fn shell_favicon_skeleton_alpha(phase : Double) -> Double {
+  0.10 + 0.12 * (0.5 - 0.5 * dmath::cos(phase * 2.0 * 3.141592653589793))
+}
+
+///| The skeleton of a site tile `size` big, shown while its page loads: the tile's own box and corner (so the icon
+///| swaps in place) filled with a faint ink that breathes; still at mid-breath under reduced motion.
+pub fn shell_favicon_skeleton(parent : view::View, model : ShellModel, size : Double) -> Unit {
+  let _ = parent.box(fn(plate : view::View) -> Unit {
+    let _ = plate
+    .width(view::Live::Is(Some(size)))
+    .height(view::Live::Is(Some(size)))
+    .shrink(view::Live::Is(0.0))
+    .radius(view::Live::Is(shell_tile_radius(size)))
     .points(view::Live::Is(false))
-    .edge(view::Live::By(fn() { (SP_2, lg::alpha(shell_frame_ink_tertiary(model.dark()), 0.45)) }))
     .says(view::Live::Is(Some(view::said(view::Role::Status, label="Loading"))))
-    let _ = ring.box(fn(dot : view::View) -> Unit {
-      let r = (size - SP_2) / 2.0 - 1.0
-      let _ = dot
-      .width(view::Live::Is(Some(SP_4)))
-      .height(view::Live::Is(Some(SP_4)))
-      .radius(view::Live::Is(SP_2))
-      .points(view::Live::Is(false))
-      .ground(view::Live::By(fn() { shell_frame_ink_secondary(model.dark()) }))
-      .offset(view::Live::By(fn() {
-        let p = if ui::reduced_motion() { 0.125 } else { dot.cycle(1000.0) }
-        let a = p * 2.0 * 3.141592653589793
-        (r * dmath::sin(a), 0.0 - r * dmath::cos(a))
-      }))
-    })
+    .ground(view::Live::By(fn() {
+      let phase = if ui::reduced_motion() { 0.5 } else { plate.cycle(SHELL_FAVICON_SKELETON_MS) }
+      lg::alpha(shell_frame_ink(model.dark()), shell_favicon_skeleton_alpha(phase))
+    }))
   })
 }
 
@@ -4048,7 +4047,7 @@ fn build_sidebar_contents(
                 fn() { fav_sig.get().loading },
                 fn(slot : view::View, is_loading : Bool) -> Unit {
                   if is_loading {
-                    shell_spinner(slot, model, SP_16)
+                    shell_favicon_skeleton(slot, model, SP_16)
                   } else {
                     let _ = shell_favicon_tile(
                       slot,

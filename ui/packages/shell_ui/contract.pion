@@ -312,7 +312,7 @@ pub struct ShellTabItem {
   pub active : Bool
   pub playing_audio : Bool
   pub muted : Bool
-  ///| The page is loading: the site tile turns into a spinner ring.
+  ///| The page is loading: the site tile turns into its breathing skeleton.
   pub loading : Bool
   ///| Non-empty identifier shared by tabs in the same Chromium Split View group.
   pub split_id : String

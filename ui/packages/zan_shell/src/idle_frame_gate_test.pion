@@ -41,7 +41,7 @@ fn ifg_assert_strict_zero_hz(t : ui::Tester, label : String) -> Unit {
   )
 }
 
-test "7-tab idle sidebar settles to strict 0 Hz, tears down loading spinners without leaked cycles, and passes Apple UI contrast gates" {
+test "7-tab idle sidebar settles to strict 0 Hz, tears down loading skeletons without leaked cycles, and passes Apple UI contrast gates" {
   with_zan_test_globals(fn() {
     for dark in [false, true] {
       let tone = if dark { "dark" } else { "light" }
@@ -69,10 +69,16 @@ test "7-tab idle sidebar settles to strict 0 Hz, tears down loading spinners wit
           saw_paced = true
         }
       }
-      debug_assert(saw_cycle && saw_paced, "7tab-loading-\{tone}: expected active paced spinner cycle (saw_cycle=\{saw_cycle}, saw_paced=\{saw_paced}, paced=\{t.frames_paced()}, why=\{t.wanted_why()})")
+      debug_assert(saw_cycle && saw_paced, "7tab-loading-\{tone}: expected active paced skeleton cycle (saw_cycle=\{saw_cycle}, saw_paced=\{saw_paced}, paced=\{t.frames_paced()}, why=\{t.wanted_why()})")
+      // (a loading tab's site tile is its skeleton: the tile's own 16pt box, so the icon swaps in place)
+      match t.query(view::Role::Status, label="Loading") {
+        Some(n) => debug_assert(n.rect.2 == 16.0 && n.rect.3 == 16.0, "7tab-loading-\{tone}: skeleton is the 16pt tile, got \{n.rect.2}x\{n.rect.3}")
+        None => debug_assert(false, "7tab-loading-\{tone}: a loading tab shows its skeleton")
+      }
+      debug_assert((shell_ui::shell_favicon_skeleton_alpha(0.0) - 0.10).abs() < 0.000001 && (shell_ui::shell_favicon_skeleton_alpha(0.5) - 0.22).abs() < 0.000001 && (shell_ui::shell_favicon_skeleton_alpha(1.0) - 0.10).abs() < 0.000001, "a breath runs 10% -> 22% -> 10% ink")
 
       // Clear loading back to false (as ShouldShowLoadingUI() does when main load finishes):
-      // spinner must unmount immediately with 0/60 unwanted frames and 0 leaked cycle readers.
+      // skeleton must unmount immediately with 0/60 unwanted frames and 0 leaked cycle readers.
       st.apply_snapshot(parse_snapshot_json(ifg_7tab_snapshot(dark, false, false)))
       t.draw()
       ifg_assert_strict_zero_hz(t, "7tab-after-loading-\{tone}")
