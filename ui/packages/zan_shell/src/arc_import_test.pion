@@ -81,7 +81,7 @@ test "Import from Arc's window: pick, the keychain, each kind as it comes over, 
       ai_audit(t, tag + "-keychain")
       t.enter()
       t.run_for(300.0)
-      debug_assert(ai_calls(calls, "arcImportRun") == ["{\"spaces\":true,\"favorites\":true,\"bookmarks\":false,\"history\":true,\"passwords\":true,\"cookies\":false,\"localStorage\":false,\"archive\":true,\"settings\":true,\"boosts\":false,\"atcRules\":false,\"searchEngines\":false}"],
+      debug_assert(ai_calls(calls, "arcImportRun") == ["{\"spaces\":true,\"favorites\":true,\"bookmarks\":false,\"history\":true,\"passwords\":true,\"cookies\":false,\"localStorage\":false,\"indexedDb\":false,\"archive\":true,\"settings\":true,\"boosts\":false,\"atcRules\":false,\"searchEngines\":false}"],
         tag + ": what stays on: " + ai_calls(calls, "arcImportRun").join(" | "))
       // 3. Each kind's word as the host says it; the keychain refused, passwords skipped, the rest goes on.
       store.apply_snapshot(ai_snap(dark, extra=",\"arcImportProgress\":[{\"category\":\"spaces\",\"status\":\"done\",\"count\":4},{\"category\":\"pinned\",\"status\":\"done\",\"count\":37},{\"category\":\"favorites\",\"status\":\"done\",\"count\":8},{\"category\":\"bookmarks\",\"status\":\"skipped\",\"count\":0},{\"category\":\"history\",\"status\":\"running\",\"count\":0}]"))
@@ -133,7 +133,7 @@ test "Import from Arc's window: skips what has nothing to say, Arc not found, re
     debug_assert(t.get(.Button, label="Import").disabled, "all off: nothing to import")
     t.click(.Checkbox, label="Passwords")
     t.click(.Button, label="Import")
-    debug_assert(ai_calls(calls, "arcImportRun") == ["{\"spaces\":false,\"favorites\":false,\"bookmarks\":false,\"history\":false,\"passwords\":true,\"cookies\":false,\"localStorage\":false,\"archive\":false,\"settings\":false,\"boosts\":false,\"atcRules\":false,\"searchEngines\":false}"], ai_calls(calls, "arcImportRun").join(" | "))
+    debug_assert(ai_calls(calls, "arcImportRun") == ["{\"spaces\":false,\"favorites\":false,\"bookmarks\":false,\"history\":false,\"passwords\":true,\"cookies\":false,\"localStorage\":false,\"indexedDb\":false,\"archive\":false,\"settings\":false,\"boosts\":false,\"atcRules\":false,\"searchEngines\":false}"], ai_calls(calls, "arcImportRun").join(" | "))
     ai_answer(store, "arcImportRun", true, "{\"passwords\":2,\"passwordsSkipped\":1}")
     t.run_for(200.0)
     debug_assert(t.query(.Group, label="Passwords: done") is Some(_), "an older host: done once answered")
@@ -461,7 +461,7 @@ test "Import from Chromium browsers: multi-source picker, single-source skip, no
       ai_audit(t, "import-chrome-keychain-" + tone)
       t.enter()
       t.run_for(250.0)
-      debug_assert(ai_calls(calls, "arcImportRun") == ["{\"source\":\"chrome\",\"profile\":\"Profile 1\",\"spaces\":false,\"favorites\":false,\"bookmarks\":true,\"history\":true,\"passwords\":true,\"cookies\":false,\"localStorage\":false,\"archive\":false,\"settings\":true,\"boosts\":false,\"atcRules\":false,\"searchEngines\":false}"],
+      debug_assert(ai_calls(calls, "arcImportRun") == ["{\"source\":\"chrome\",\"profile\":\"Profile 1\",\"spaces\":false,\"favorites\":false,\"bookmarks\":true,\"history\":true,\"passwords\":true,\"cookies\":false,\"localStorage\":false,\"indexedDb\":false,\"archive\":false,\"settings\":true,\"boosts\":false,\"atcRules\":false,\"searchEngines\":false}"],
         tone + ": run payload: " + ai_calls(calls, "arcImportRun").join(" | "))
       t.dispose()
     }
@@ -524,7 +524,7 @@ test "Import Cookies: default checked, single keychain step for passwords & cook
       t.enter()
       t.run_for(250.0)
       debug_assert(ai_calls(calls, "arcImportRun").length() == 1, tone + ": single run call")
-      debug_assert(ai_calls(calls, "arcImportRun")[0] == "{\"source\":\"chrome\",\"profile\":\"Default\",\"spaces\":false,\"favorites\":false,\"bookmarks\":true,\"history\":true,\"passwords\":true,\"cookies\":true,\"localStorage\":false,\"archive\":false,\"settings\":true,\"boosts\":false,\"atcRules\":false,\"searchEngines\":false}",
+      debug_assert(ai_calls(calls, "arcImportRun")[0] == "{\"source\":\"chrome\",\"profile\":\"Default\",\"spaces\":false,\"favorites\":false,\"bookmarks\":true,\"history\":true,\"passwords\":true,\"cookies\":true,\"localStorage\":false,\"indexedDb\":false,\"archive\":false,\"settings\":true,\"boosts\":false,\"atcRules\":false,\"searchEngines\":false}",
         tone + ": cookies=true in run payload")
       // 3. Success result page.
       ai_answer(store, "arcImportRun", true, "{\"bookmarks\":85,\"history\":640,\"passwords\":28,\"cookies\":120,\"settings\":4}")
@@ -613,7 +613,7 @@ test "Import localStorage: Site Data label, both halves counts, keychain skip/de
       t.run_for(250.0)
       t.enter()
       t.run_for(250.0)
-      debug_assert(ai_calls(calls, "arcImportRun")[0] == "{\"source\":\"chrome\",\"profile\":\"Default\",\"spaces\":false,\"favorites\":false,\"bookmarks\":true,\"history\":true,\"passwords\":true,\"cookies\":true,\"localStorage\":true,\"archive\":false,\"settings\":true,\"boosts\":false,\"atcRules\":false,\"searchEngines\":false}",
+      debug_assert(ai_calls(calls, "arcImportRun")[0] == "{\"source\":\"chrome\",\"profile\":\"Default\",\"spaces\":false,\"favorites\":false,\"bookmarks\":true,\"history\":true,\"passwords\":true,\"cookies\":true,\"localStorage\":true,\"indexedDb\":false,\"archive\":false,\"settings\":true,\"boosts\":false,\"atcRules\":false,\"searchEngines\":false}",
         tone + ": both cookies and localStorage requested")
       ai_answer(store, "arcImportRun", true, "{\"bookmarks\":85,\"history\":640,\"passwords\":28,\"cookies\":120,\"localStorageSites\":34,\"localStorageEntries\":420,\"settings\":4}")
       t.run_for(250.0)
@@ -635,7 +635,7 @@ test "Import localStorage: Site Data label, both halves counts, keychain skip/de
     debug_assert(s_skip.arc_import.get().step == ARC_STEP_KEYCHAIN, "keychain step shown")
     t_skip.click(.Button, label="Skip cookies")
     t_skip.run_for(250.0)
-    debug_assert(ai_calls(c_skip, "arcImportRun") == ["{\"source\":\"chrome\",\"profile\":\"Default\",\"spaces\":false,\"favorites\":false,\"bookmarks\":false,\"history\":false,\"passwords\":false,\"cookies\":false,\"localStorage\":true,\"archive\":false,\"settings\":false,\"boosts\":false,\"atcRules\":false,\"searchEngines\":false}"],
+    debug_assert(ai_calls(c_skip, "arcImportRun") == ["{\"source\":\"chrome\",\"profile\":\"Default\",\"spaces\":false,\"favorites\":false,\"bookmarks\":false,\"history\":false,\"passwords\":false,\"cookies\":false,\"localStorage\":true,\"indexedDb\":false,\"archive\":false,\"settings\":false,\"boosts\":false,\"atcRules\":false,\"searchEngines\":false}"],
       "skipping keychain still runs localStorage: " + ai_calls(c_skip, "arcImportRun").join(" | "))
     ai_answer(s_skip, "arcImportRun", true, "{\"cookies\":0,\"localStorageSites\":34,\"localStorageEntries\":420}")
     t_skip.run_for(250.0)
@@ -706,6 +706,139 @@ test "Import localStorage: Site Data label, both halves counts, keychain skip/de
     s_otr.apply_snapshot(ai_snap(false, otr=true))
     t_otr.run_for(250.0)
     debug_assert(t_otr.query(.Dialog, label="Import from Chrome") is None && !arc_import_matches(s_otr, "localstorage") && !arc_import_matches(s_otr, "site data"), "private window hides localStorage import")
+    t_otr.dispose()
+  })
+}
+
+let ai_chrome_cookies_ls_idb : String = "{\"sourceId\":\"chrome\",\"sourceName\":\"Chrome\",\"profile\":\"Default\",\"profileName\":\"Personal\",\"hasArcData\":false,\"keychainService\":\"Chrome Safe Storage\",\"spaces\":0,\"pinned\":0,\"favorites\":0,\"archived\":0,\"bookmarks\":85,\"settings\":4,\"history\":640,\"passwords\":28,\"cookies\":120,\"cookiesAvailable\":true,\"localStorageAvailable\":true,\"indexedDbAvailable\":true,\"platform\":\"macos\",\"isDefaultBrowser\":false}"
+
+test "Import IndexedDB: site count union, reason codes, keychain skip still imports, private hidden" {
+  with_zan_test_globals(fn() {
+    let mut id = 20940
+    for dark in [false, true] {
+      id += 1
+      let tone = if dark { "dark" } else { "light" }
+      let calls : Array[(String, String)] = []
+      let (store, t) = ai_modal(id, dark, calls, found=ai_chrome_cookies_ls_idb)
+      t.click(.Button, label="Continue")
+      t.run_for(250.0)
+      t.enter()
+      t.run_for(250.0)
+      debug_assert(ai_calls(calls, "arcImportRun")[0] == "{\"source\":\"chrome\",\"profile\":\"Default\",\"spaces\":false,\"favorites\":false,\"bookmarks\":true,\"history\":true,\"passwords\":true,\"cookies\":true,\"localStorage\":true,\"indexedDb\":true,\"archive\":false,\"settings\":true,\"boosts\":false,\"atcRules\":false,\"searchEngines\":false}",
+        tone + ": cookies + localStorage + indexedDb requested: " + ai_calls(calls, "arcImportRun")[0])
+      // 1. Site count uses union (localStorage 20 + indexedDb 18 -> union 34 sites).
+      ai_answer(store, "arcImportRun", true, "{\"bookmarks\":85,\"history\":640,\"passwords\":28,\"cookies\":120,\"localStorageSites\":20,\"indexedDbSites\":18,\"siteDataSites\":34,\"settings\":4}")
+      t.run_for(250.0)
+      debug_assert(t.query(.Group, label="Site Data: done") is Some(_) && t.find_last("120 cookies · 34 sites") is Some(_), tone + ": union site count on pill")
+      ai_audit(t, "import-idb-all-ok-import-" + tone)
+      t.click(.Button, label="Continue")
+      t.run_for(250.0)
+      debug_assert(t.find_last("Imported 85 bookmarks · 640 history items · 28 passwords · 120 cookies · 34 sites and more.") is Some(_), tone + ": union site count on done")
+      ai_audit(t, "import-idb-all-ok-done-" + tone)
+      t.dispose()
+    }
+
+    let assert_no_internal_codes = fn(t : ui::Tester, tag : String) {
+      for prefix in ["indexed_db_", "local_storage_", "cookies_"] {
+        debug_assert(t.find_last(prefix) is None, tag + ": internal code leaked into UI: " + prefix)
+      }
+    }
+
+    // 2. IndexedDB skipped due to newer browser while cookies & localStorage succeed (light & dark):
+    //    pill shows imported counts in warning (denied) state, no green tick, plain-language explanation, zero internal codes.
+    for dark in [false, true] {
+      let tone = if dark { "dark" } else { "light" }
+      let calls : Array[(String, String)] = []
+      let (store, t) = ai_modal(20950 + (if dark { 1 } else { 0 }), dark, calls, found=ai_chrome_cookies_ls_idb)
+      t.click(.Button, label="Continue")
+      t.run_for(200.0)
+      t.enter()
+      t.run_for(200.0)
+      ai_answer(store, "arcImportRun", true, "{\"bookmarks\":85,\"history\":640,\"passwords\":28,\"cookies\":120,\"localStorageSites\":34,\"indexedDbSites\":0,\"siteDataSites\":34,\"indexedDbError\":\"indexed_db_source_newer\",\"settings\":4}")
+      t.run_for(250.0)
+      debug_assert(t.find_last("Some of it didn’t come over") is Some(_) && t.query(.Group, label="Site Data: denied") is Some(_) && t.find_last("120 cookies · 34 sites") is Some(_), tone + ": partial pill keeps counts in warning state")
+      debug_assert(t.find_last("Site databases were skipped because Chrome is newer than Zan.") is Some(_), tone + ": plain-language newer-browser explanation")
+      assert_no_internal_codes(t, "idb-newer-import-" + tone)
+      ai_audit(t, "import-idb-newer-import-" + tone)
+      t.click(.Button, label="Continue")
+      t.run_for(250.0)
+      debug_assert(t.find_last("Imported 85 bookmarks · 640 history items · 28 passwords · 120 cookies · 34 sites and more. Site databases were skipped because Chrome is newer than Zan.") is Some(_), tone + ": done shows newer browser")
+      assert_no_internal_codes(t, "idb-newer-done-" + tone)
+      ai_audit(t, "import-idb-newer-done-" + tone)
+      t.dispose()
+    }
+
+    // 2b. Arc source with unknown IndexedDB version while cookies & localStorage succeed (light & dark).
+    let ai_arc_cookies_ls_idb = "{\"sourceId\":\"arc\",\"sourceName\":\"Arc\",\"profile\":\"\",\"profileName\":\"\",\"hasArcData\":true,\"keychainService\":\"Arc Safe Storage\",\"spaces\":4,\"pinned\":12,\"favorites\":5,\"archived\":0,\"bookmarks\":85,\"settings\":4,\"history\":640,\"passwords\":28,\"cookies\":120,\"cookiesAvailable\":true,\"localStorageAvailable\":true,\"indexedDbAvailable\":true,\"platform\":\"macos\",\"isDefaultBrowser\":false}"
+    for dark in [false, true] {
+      let tone = if dark { "dark" } else { "light" }
+      let calls : Array[(String, String)] = []
+      let (store, t) = ai_modal(20952 + (if dark { 1 } else { 0 }), dark, calls, found=ai_arc_cookies_ls_idb)
+      t.click(.Button, label="Continue")
+      t.run_for(200.0)
+      t.enter()
+      t.run_for(200.0)
+      ai_answer(store, "arcImportRun", true, "{\"spaces\":4,\"pinned\":12,\"favorites\":5,\"bookmarks\":85,\"history\":640,\"passwords\":28,\"cookies\":120,\"localStorageSites\":34,\"indexedDbSites\":0,\"siteDataSites\":34,\"indexedDbError\":\"indexed_db_source_version_unknown\",\"settings\":4}")
+      t.run_for(250.0)
+      debug_assert(t.find_last("Some of it didn’t come over") is Some(_) && t.query(.Group, label="Site Data: denied") is Some(_) && t.find_last("120 cookies · 34 sites") is Some(_), tone + ": Arc partial pill keeps counts in warning state")
+      debug_assert(t.find_last("Site databases were skipped because Zan can’t tell which version of Arc saved them.") is Some(_), tone + ": plain-language Arc unknown-version explanation")
+      assert_no_internal_codes(t, "idb-arc-unknown-import-" + tone)
+      ai_audit(t, "import-idb-arc-unknown-import-" + tone)
+      t.click(.Button, label="Continue")
+      t.run_for(250.0)
+      debug_assert(t.find_last("Site databases were skipped because Zan can’t tell which version of Arc saved them.") is Some(_), tone + ": Arc done shows unknown version")
+      assert_no_internal_codes(t, "idb-arc-unknown-done-" + tone)
+      t.dispose()
+    }
+
+    // 3. Skipping Keychain on macOS still imports IndexedDB (cookies=false, localStorage=true, indexedDb=true).
+    let c_skip : Array[(String, String)] = []
+    let (s_skip, t_skip) = ai_modal(20955, false, c_skip, found=ai_chrome_cookies_ls_idb)
+    for k in ["Bookmarks", "History", "Passwords", "Settings"] { t_skip.click(.Checkbox, label=k) }
+    t_skip.click(.Button, label="Continue")
+    t_skip.run_for(200.0)
+    t_skip.click(.Button, label="Skip cookies")
+    t_skip.run_for(250.0)
+    debug_assert(ai_calls(c_skip, "arcImportRun") == ["{\"source\":\"chrome\",\"profile\":\"Default\",\"spaces\":false,\"favorites\":false,\"bookmarks\":false,\"history\":false,\"passwords\":false,\"cookies\":false,\"localStorage\":true,\"indexedDb\":true,\"archive\":false,\"settings\":false,\"boosts\":false,\"atcRules\":false,\"searchEngines\":false}"],
+      "skipping keychain still runs indexedDb: " + ai_calls(c_skip, "arcImportRun").join(" | "))
+    ai_answer(s_skip, "arcImportRun", true, "{\"cookies\":0,\"localStorageSites\":10,\"indexedDbSites\":12,\"siteDataSites\":18}")
+    t_skip.run_for(250.0)
+    debug_assert(t_skip.query(.Group, label="Site Data: denied") is Some(_) && t_skip.find_last("18 sites · cookies skipped") is Some(_), "keychain skip shows union sites & cookies skipped")
+    t_skip.dispose()
+
+    // 4. All IndexedDB reason codes (IndexedDB-only: 0 cookies + 0 localStorage + 0 indexedDb -> pill shows short reason; zero internal codes).
+    let idb_only = "{\"sourceId\":\"chrome\",\"sourceName\":\"Chrome\",\"profile\":\"Default\",\"profileName\":\"Personal\",\"hasArcData\":false,\"bookmarks\":10,\"cookies\":0,\"localStorageAvailable\":false,\"indexedDbAvailable\":true,\"platform\":\"macos\",\"isDefaultBrowser\":false}"
+    let idb_cases : Array[(String, Bool, String, String, String)] = [
+      ("idb_newer", true, "{\"bookmarks\":10,\"cookies\":0,\"indexedDbSites\":0,\"siteDataSites\":0,\"indexedDbError\":\"indexed_db_source_newer\"}", "Skipped (newer browser)", "Imported 10 bookmarks. Site databases were skipped because Chrome is newer than Zan."),
+      ("idb_unknown", true, "{\"bookmarks\":10,\"cookies\":0,\"indexedDbSites\":0,\"siteDataSites\":0,\"indexedDbError\":\"indexed_db_source_version_unknown\"}", "Skipped (unknown version)", "Imported 10 bookmarks. Site databases were skipped because Zan can’t tell which version of Chrome saved them."),
+      ("idb_eperm", false, "{\"bookmarks\":10,\"cookies\":0,\"indexedDbSites\":0,\"siteDataSites\":0,\"indexedDbError\":\"indexed_db_permission_denied\",\"error\":\"indexed_db_permission_denied\"}", "Permission denied", "Imported 10 bookmarks. Site databases skipped (permission denied)."),
+      ("idb_read", false, "{\"bookmarks\":10,\"cookies\":0,\"indexedDbSites\":0,\"siteDataSites\":0,\"indexedDbError\":\"indexed_db_read_failed\",\"error\":\"indexed_db_read_failed\"}", "Databases unreadable", "Imported 10 bookmarks. Site databases could not be imported."),
+      ("idb_copy", false, "{\"bookmarks\":10,\"cookies\":0,\"indexedDbSites\":0,\"siteDataSites\":0,\"indexedDbError\":\"indexed_db_copy_failed\",\"error\":\"indexed_db_copy_failed\"}", "Databases not copied", "Imported 10 bookmarks. Site databases could not be imported."),
+      ("idb_limit", true, "{\"bookmarks\":10,\"cookies\":0,\"indexedDbSites\":1000,\"siteDataSites\":1000,\"indexedDbLimitReached\":true}", "1,000 sites", "Imported 10 bookmarks · 1,000 sites. Some site databases were skipped (size limit reached)."),
+    ]
+    for i in 0..<idb_cases.length() {
+      let (tag, ok, reply, pill_text, done_text) = idb_cases[i]
+      let cc : Array[(String, String)] = []
+      let (ss, tt) = ai_modal(20960 + i, false, cc, found=idb_only)
+      debug_assert(tt.query(.Button, label="Import") is Some(_), tag + ": no keychain when only indexedDb")
+      tt.click(.Button, label="Import")
+      ai_answer(ss, "arcImportRun", ok, reply)
+      tt.run_for(200.0)
+      debug_assert(tt.find_last(pill_text) is Some(_), tag + ": pill shows " + pill_text)
+      assert_no_internal_codes(tt, tag + "-import")
+      tt.click(.Button, label="Continue")
+      tt.run_for(200.0)
+      debug_assert(tt.find_last(done_text) is Some(_), tag + ": done shows " + done_text)
+      assert_no_internal_codes(tt, tag + "-done")
+      tt.dispose()
+    }
+
+    // 5. Private window hides import and does not match indexeddb.
+    let s_otr = SidebarStore::new(20970, fn(_, _) { () }, fn(_, _, _, _) { () })
+    let t_otr = ui::Tester::tree(fn(root) { build_overlay_view(root, s_otr) }, w=940.0, h=760.0, theme=lg::ui_theme)
+    s_otr.apply_snapshot(ai_snap(false, otr=true))
+    t_otr.run_for(250.0)
+    debug_assert(t_otr.query(.Dialog, label="Import from Chrome") is None && !arc_import_matches(s_otr, "indexeddb"), "private window hides IndexedDB import")
     t_otr.dispose()
   })
 }

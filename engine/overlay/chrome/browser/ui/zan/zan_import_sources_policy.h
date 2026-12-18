@@ -42,44 +42,56 @@ struct BrowserSource {
   bool has_arc_proprietary;
   // True when single-profile installs may place Bookmarks/History/Login Data directly in user_data root (Opera).
   bool allow_root_profile;
+  // True only when verified that `<User Data>/Last Version` writes Chromium's major version as its first segment
+  // (conservative gate for IndexedDB format compatibility; unverified sources are false -> version_unknown).
+  bool last_version_is_chromium_major;
 };
 
 // Primary-source citations for every entry:
 // - Arc: existing zan_arc_import.cc:99-117; Firefox ChromeMigrationUtils.sys.mjs:356-368,384 &
-//   ChromeProfileMigrator.sys.mjs:1461-1463.
+//   ChromeProfileMigrator.sys.mjs:1461-1463. `Last Version` format unverified (false).
 // - Chrome / Chrome Beta / Chrome Canary / Chromium: Chromium M160 docs/user_data_dir.md and
 //   components/os_crypt/common/keychain_password_mac.mm:34-40 (GOOGLE_CHROME_BRANDING vs Chromium).
-// - Edge / Vivaldi: Firefox ChromeMigrationUtils.sys.mjs:376,381,391,399 & ChromeProfileMigrator.sys.mjs:1317-1318,
-//   1437-1438; cross-checked with brave/brave-core chromium_src/components/os_crypt/common/keychain_password_mac.mm.
+//   `Last Version` writes `version_info::GetVersionNumber()` = Chromium `MAJOR.MINOR.BUILD.PATCH`
+//   (M160 chrome/browser/downgrade/downgrade_manager.cc:233-237) -> true.
+// - Edge: Firefox ChromeMigrationUtils.sys.mjs:376,391 & ChromeProfileMigrator.sys.mjs:1317-1318;
+//   Edge's major version tracks Chromium's milestone and writes it to `Last Version` via DowngradeManager -> true.
 // - Brave: paths from Firefox ChromeMigrationUtils.sys.mjs:369-371,385-387; Keychain ("Brave Safe Storage" / "Brave")
 //   from brave/brave-core chromium_src/components/os_crypt/common/keychain_password_mac.mm:55-56,87.
+//   `Last Version` keeps `PRODUCT_VERSION = "@MAJOR@.@MINOR@.@BUILD@.@PATCH@"` where `@MAJOR@` is
+//   `chrome_version_major` (brave/brave-core patches/base-version_info-version_info_values.h.version.patch &
+//   build/config.gni:84-86; downgrade_manager.cc unpatched) -> true.
+// - Vivaldi: Firefox ChromeMigrationUtils.sys.mjs:381,399 & ChromeProfileMigrator.sys.mjs:1437-1438;
+//   Vivaldi uses its own major version (e.g. 7.x), not Chromium's -> false.
 // - Opera: paths from Firefox ChromeMigrationUtils.sys.mjs:379,398; Keychain from ChromeProfileMigrator.sys.mjs:
 //   1380-1381 & brave/brave-core keychain_password_mac.mm:52,83; both subdir profiles and root-level profile data
 //   supported per Firefox OperaProfileMigrator.getSourceProfiles() (ChromeProfileMigrator.sys.mjs:1383-1392).
+//   Opera uses its own major version (e.g. 115.x on Chromium 130), not Chromium's -> false.
 // - Dia: Zen Browser src/browser/components/migration/ChromeMigrationUtils-sys-mjs.patch:8-18 (Windows MSIX Store
 //   package TheBrowserCompany.Dia_* only), line 26 (macOS ~/Library/Application Support/Dia/User Data), and
 //   src/zen/migration/ZenProfileMigrators.sys.mjs:176-178 ("Dia Safe Storage" / "Dia").
+//   `Last Version` format unverified (false).
 inline constexpr std::array<BrowserSource, 10> kBrowserSources = {{
     {"arc", "Arc", "Arc", "User Data", WinBase::kStoreOrLocalAppData, "Arc", "TheBrowserCompany.Arc_", "User Data",
-     "Arc Safe Storage", "Arc", true, false},
+     "Arc Safe Storage", "Arc", true, false, false},
     {"chrome", "Chrome", "Google/Chrome", "", WinBase::kLocalAppData, "Google\\Chrome", "", "User Data",
-     "Chrome Safe Storage", "Chrome", false, false},
+     "Chrome Safe Storage", "Chrome", false, false, true},
     {"chrome-beta", "Chrome Beta", "Google/Chrome Beta", "", WinBase::kLocalAppData, "Google\\Chrome Beta", "",
-     "User Data", "Chrome Safe Storage", "Chrome", false, false},
+     "User Data", "Chrome Safe Storage", "Chrome", false, false, true},
     {"chrome-canary", "Chrome Canary", "Google/Chrome Canary", "", WinBase::kLocalAppData, "Google\\Chrome SxS", "",
-     "User Data", "Chrome Safe Storage", "Chrome", false, false},
+     "User Data", "Chrome Safe Storage", "Chrome", false, false, true},
     {"edge", "Microsoft Edge", "Microsoft Edge", "", WinBase::kLocalAppData, "Microsoft\\Edge", "", "User Data",
-     "Microsoft Edge Safe Storage", "Microsoft Edge", false, false},
+     "Microsoft Edge Safe Storage", "Microsoft Edge", false, false, true},
     {"brave", "Brave", "BraveSoftware/Brave-Browser", "", WinBase::kLocalAppData, "BraveSoftware\\Brave-Browser", "",
-     "User Data", "Brave Safe Storage", "Brave", false, false},
+     "User Data", "Brave Safe Storage", "Brave", false, false, true},
     {"vivaldi", "Vivaldi", "Vivaldi", "", WinBase::kLocalAppData, "Vivaldi", "", "User Data", "Vivaldi Safe Storage",
-     "Vivaldi", false, false},
+     "Vivaldi", false, false, false},
     {"opera", "Opera", "com.operasoftware.Opera", "", WinBase::kRoamingAppData, "Opera Software\\Opera Stable", "", "",
-     "Opera Safe Storage", "Opera", false, true},
+     "Opera Safe Storage", "Opera", false, true, false},
     {"chromium", "Chromium", "Chromium", "", WinBase::kLocalAppData, "Chromium", "", "User Data",
-     "Chromium Safe Storage", "Chromium", false, false},
+     "Chromium Safe Storage", "Chromium", false, false, true},
     {"dia", "Dia", "Dia", "User Data", WinBase::kStoreOnly, "Dia", "TheBrowserCompany.Dia_", "User Data",
-     "Dia Safe Storage", "Dia", false, false},
+     "Dia Safe Storage", "Dia", false, false, false},
 }};
 
 inline const BrowserSource& DefaultSource() {

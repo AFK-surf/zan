@@ -148,6 +148,8 @@ bool ProfileHasData(const base::FilePath& profile_path) {
   const base::FilePath ls_ldb =
       profile_path.Append(FILE_PATH_LITERAL("Local Storage")).Append(FILE_PATH_LITERAL("leveldb"));
   if (!base::IsLink(ls_ldb) && base::DirectoryExists(ls_ldb)) return true;
+  const base::FilePath idb_dir = profile_path.Append(FILE_PATH_LITERAL("IndexedDB"));
+  if (!base::IsLink(idb_dir) && base::DirectoryExists(idb_dir)) return true;
   return false;
 }
 
@@ -590,7 +592,8 @@ void ZanArcImport::Handle(const std::string& method, const base::DictValue& para
     run_profile_ = profile->GetWeakPtr();
     run_source_ = target;
     run_profile_dir_ = profile_dir;
-    Begin(selection.core, selection.history, selection.passwords, selection.cookies, selection.local_storage);
+    Begin(selection.core, selection.history, selection.passwords, selection.cookies, selection.local_storage,
+          selection.indexed_db);
     auto run = base::BindOnce(&ZanArcImport::Run, weak_factory_.GetWeakPtr(), selection.core, profile_id,
                               favorites.Clone(),
                               base::BindOnce(&ZanArcImport::AfterCore, weak_factory_.GetWeakPtr(), std::move(reply)));
