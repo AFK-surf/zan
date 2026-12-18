@@ -11,6 +11,7 @@ cc_flags = ["-O2", "-I../../../engine/overlay/chrome/browser/ui/zan"]
 frame_log = { path = "../frame_log" }
 json = { std = true }
 strs = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "dd407b1af28bd711c633ba11795def5af1c72439", subdir = "packages/strs" }
+codec = { path = "../../deps/invar/packages/codec" }
 collections = { path = "../../deps/invar/packages/collections" }
 headless = { path = "../../deps/invar/packages/headless" }
 headless_core = { path = "../../deps/invar/packages/headless_core" }
