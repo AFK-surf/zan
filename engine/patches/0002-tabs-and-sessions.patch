@@ -472,7 +472,7 @@ index 858b0716678bf3e46546f8f4163c5b456ab32879..f492336865eb940bb5e7db8f2d9631b3
        ":tab_model",
        ":tab_strip",
 diff --git a/chrome/browser/ui/tabs/tab_strip_model.cc b/chrome/browser/ui/tabs/tab_strip_model.cc
-index c8c2b057b154e7c31cb04b627750198084647c0c..63ced81703f9ab3cff246ddaad282ad0819d2713 100644
+index c8c2b057b154e7c31cb04b627750198084647c0c..1ac9aa8eab6ba1ce6b6f55dc76c403bdce4655b8 100644
 --- a/chrome/browser/ui/tabs/tab_strip_model.cc
 +++ b/chrome/browser/ui/tabs/tab_strip_model.cc
 @@ -3,6 +3,8 @@
@@ -534,7 +534,7 @@ index c8c2b057b154e7c31cb04b627750198084647c0c..63ced81703f9ab3cff246ddaad282ad0
 +              content::WebContents::CreateParams(profile_));
 +      zan::MarkAsEmptyPlaceholderTab(wc.get());
 +      zan_placeholder = wc.get();
-+      AppendWebContents(std::move(wc), /*foreground=*/true);
++      AppendWebContents(std::move(wc), /*foreground=*/false);
 +      if (!zan_ref) {
 +        return;
 +      }
@@ -607,7 +607,7 @@ index c8c2b057b154e7c31cb04b627750198084647c0c..63ced81703f9ab3cff246ddaad282ad0
 +              content::WebContents::CreateParams(profile_));
 +      zan::MarkAsEmptyPlaceholderTab(wc.get());
 +      zan_placeholder = wc.get();
-+      AppendWebContents(std::move(wc), /*foreground=*/true);
++      AppendWebContents(std::move(wc), /*foreground=*/false);
 +      if (!zan_ref) {
 +        return;
 +      }

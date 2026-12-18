@@ -429,6 +429,35 @@ test("Windows shell dialogs never treat a WS_CHILD member window as their owner"
   assert.ok(!/default_extension, owner,/.test(select), "the raw owner must not reach DoSelectFileOnDialogTaskRunner");
 });
 
+// Closing the last tab pre-inserts the invisible placeholder in the BACKGROUND: activating it before the closing tab
+// leaves the strip hides then re-shows the page around an async beforeunload (a #F4F4F6 frame, then the old page
+// again) and pushes the first empty-NTP snapshot while the closing tab is still in the model.
+// (CloseTabs' own signature sits in a hunk header, so its pre-insert is anchored on the guard only it carries.)
+const placeholderInsertFlags = (source) => {
+  assert.equal(source.split("zan::MarkAsEmptyPlaceholderTab(wc.get());").length - 1, 2, "exactly the ExecuteCloseTabs and CloseTabs pre-inserts");
+  return ["void TabStripModel::ExecuteCloseTabs(", "if (!reentrancy_guard_ && !closing_all_) {"].map((anchor) => {
+    const body = after(source, anchor);
+    const mark = body.indexOf("zan::MarkAsEmptyPlaceholderTab(wc.get());");
+    assert.ok(mark >= 0, `${anchor} must mark a pre-inserted placeholder`);
+    const append = body.slice(mark).match(/^[^\n]*\n\s*zan_placeholder = wc\.get\(\);\n\s*AppendWebContents\(std::move\(wc\), \/\*foreground=\*\/(true|false)\);/);
+    assert.ok(append, `${anchor} must append the placeholder right after marking it`);
+    return append[1];
+  });
+};
+
+test("the last-tab close placeholder is appended in the background", () => {
+  assert.deepEqual(placeholderInsertFlags(postImage("chrome/browser/ui/tabs/tab_strip_model.cc")), ["false", "false"]);
+});
+
+test("a foreground last-tab close placeholder fails the contract", () => {
+  const source = postImage("chrome/browser/ui/tabs/tab_strip_model.cc");
+  const flipped = source.replaceAll("AppendWebContents(std::move(wc), /*foreground=*/false);", "AppendWebContents(std::move(wc), /*foreground=*/true);");
+  assert.notEqual(flipped, source);
+  assert.deepEqual(placeholderInsertFlags(flipped), ["true", "true"]);
+  const unmarked = source.replace("zan::MarkAsEmptyPlaceholderTab(wc.get());", "");
+  assert.throws(() => placeholderInsertFlags(unmarked), assert.AssertionError);
+});
+
 test("each declared behavior contract names runnable tests", () => {
   for (const c of manifest.contracts) {
     for (const id of [...c.positiveTestIds, ...c.negativeTestIds]) {

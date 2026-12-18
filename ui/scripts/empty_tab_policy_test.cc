@@ -43,6 +43,16 @@ struct MockHostLog {
   int window_destroyed_calls = 0;
   int will_close_all_tabs_calls = 0;
   int snapshot_pushes = 0;
+  // One entry per visible active-tab switch (TabStripModel::OnChange with
+  // active_tab_changed): the newly active tab and how many real tabs were
+  // still in the strip at that moment.
+  struct ActiveSwitch {
+    int new_active_id = 0;
+    bool new_active_is_placeholder = false;
+    int remaining_real_tabs = 0;
+  };
+  std::vector<ActiveSwitch> active_switches;
+  std::set<int> ever_active_ids;
 };
 
 struct MockBrowser {
@@ -121,10 +131,39 @@ struct MockBrowser {
 
   void SyncSnapshot() { ++log->snapshot_pushes; }
 
+  // Mirrors TabStripModel::OnChange(selection.active_tab_changed()): one
+  // notification per mutation batch, so intermediate selection-model churn
+  // inside CloseWebContentses is never visible.
+  void NotifyActiveIfChanged(const MockWebContents* before) {
+    MockWebContents* after = ActiveWebContents();
+    if (after && after != before) {
+      log->active_switches.push_back({.new_active_id = after->id,
+                                      .new_active_is_placeholder =
+                                          after->is_placeholder,
+                                      .remaining_real_tabs = RealTabCount()});
+      log->ever_active_ids.insert(after->id);
+    }
+  }
+
+  // Mirrors RemoveTabFromIndexImpl selection bookkeeping: removing a tab left
+  // of the active one keeps the same active tab; removing the active one
+  // selects its neighbour.
+  void EraseTabAt(int idx) {
+    tabs.erase(tabs.begin() + idx);
+    if (tabs.empty()) {
+      active_index = -1;
+    } else if (idx < active_index) {
+      --active_index;
+    } else if (active_index >= static_cast<int>(tabs.size())) {
+      active_index = static_cast<int>(tabs.size()) - 1;
+    }
+  }
+
   MockWebContents* AppendWebContents(const std::string& url,
                                      bool is_placeholder,
                                      bool pinned = false,
-                                     bool async_beforeunload = false) {
+                                     bool async_beforeunload = false,
+                                     bool foreground = true) {
     if (reentrancy_guard_) {
       ++log->reentrancy_violations;
     }
@@ -138,8 +177,14 @@ struct MockBrowser {
     wc->pinned = pinned;
     wc->async_beforeunload_pending = async_beforeunload;
     MockWebContents* raw = wc.get();
+    MockWebContents* before = ActiveWebContents();
     tabs.push_back(std::move(wc));
-    active_index = static_cast<int>(tabs.size()) - 1;
+    // Mirrors AppendWebContents(foreground): ADD_ACTIVE only when foreground;
+    // the first tab of an empty strip is always active.
+    if (foreground || active_index < 0) {
+      active_index = static_cast<int>(tabs.size()) - 1;
+    }
+    NotifyActiveIfChanged(before);
     log->events.push_back(is_placeholder ? "insert_placeholder"
                                          : "insert_real:" + url);
 
@@ -235,7 +280,13 @@ struct MockBrowser {
           .has_non_placeholder_target = has_real,
       };
       if (zan::ShouldInsertPlaceholderBeforeClose(in)) {
-        placeholder = AppendWebContents("about:blank", /*is_placeholder=*/true);
+        // Mirrors production: the placeholder is appended in the BACKGROUND so
+        // the closing tab stays active (no hide/show round trip) until it is
+        // actually removed.
+        placeholder = AppendWebContents("about:blank", /*is_placeholder=*/true,
+                                        /*pinned=*/false,
+                                        /*async_beforeunload=*/false,
+                                        /*foreground=*/false);
       }
     }
     reentrancy_guard_ = true;
@@ -284,7 +335,13 @@ struct MockBrowser {
       };
       if (zan::ShouldInsertPlaceholderBeforeClose(in)) {
         std::vector<MockWebContents*> handles = items;
-        placeholder = AppendWebContents("about:blank", /*is_placeholder=*/true);
+        // Mirrors production: the placeholder is appended in the BACKGROUND so
+        // the closing tab stays active (no hide/show round trip) until it is
+        // actually removed.
+        placeholder = AppendWebContents("about:blank", /*is_placeholder=*/true,
+                                        /*pinned=*/false,
+                                        /*async_beforeunload=*/false,
+                                        /*foreground=*/false);
         items.clear();
         for (MockWebContents* h : handles) {
           if (MockWebContents* wc = ResolveHandleInThisModel(h);
@@ -307,6 +364,7 @@ struct MockBrowser {
       log->events.push_back("WillCloseAllTabs");
     }
 
+    MockWebContents* active_before_batch = ActiveWebContents();
     // Close each target unless its renderer has an async beforeunload pending.
     // Note: in M160, tabs awaiting async beforeunload remain in the strip when
     // CloseTabs returns, and renderer reply arrives later via ResolveAsyncBeforeUnload.
@@ -326,12 +384,7 @@ struct MockBrowser {
                                 ? "close_placeholder"
                                 : "close_real:" + target->url);
       target->destroyed = true;
-      tabs.erase(tabs.begin() + idx);
-      if (tabs.empty()) {
-        active_index = -1;
-      } else if (active_index >= static_cast<int>(tabs.size())) {
-        active_index = static_cast<int>(tabs.size()) - 1;
-      }
+      EraseTabAt(idx);
     }
 
     if (tabs.empty()) {
@@ -344,6 +397,7 @@ struct MockBrowser {
       return;
     }
 
+    NotifyActiveIfChanged(active_before_batch);
     SyncSnapshot();
     CleanupPlaceholderIfRealTabsRemain(placeholder);
   }
@@ -396,16 +450,16 @@ struct MockBrowser {
   std::unique_ptr<MockWebContents> DetachAt(int idx) {
     assert(idx >= 0 && idx < static_cast<int>(tabs.size()));
     auto wc = std::move(tabs[static_cast<size_t>(idx)]);
-    tabs.erase(tabs.begin() + idx);
+    MockWebContents* before = ActiveWebContents();
+    EraseTabAt(idx);
     if (tabs.empty()) {
-      active_index = -1;
       unload_state_ = UnloadState::kUnloadCompleted;
       log->events.push_back("DetachLast->TabStripEmpty->DestroyWindow");
       ++log->window_destroyed_calls;
       window_destroyed_ = true;
       *browser_alive_token = false;
-    } else if (active_index >= static_cast<int>(tabs.size())) {
-      active_index = static_cast<int>(tabs.size()) - 1;
+    } else {
+      NotifyActiveIfChanged(before);
     }
     return wc;
   }
@@ -1112,6 +1166,116 @@ void TestEmptyCanvasPolicy() {
   assert(!zan::ShouldPrunePlaceholderOnInsert(false, true, true));
 }
 
+// 9. Last-tab close must never flash: the pre-inserted placeholder is appended
+//    in the BACKGROUND, so the closing page stays active (zero hide/show round
+//    trips) while beforeunload is pending or cancelled, and the strip switches
+//    exactly once, straight to the placeholder, only after the last real tab
+//    has left the model (no stale closing tab in the first empty-NTP snapshot).
+void TestLastTabCloseNeverFlashesPlaceholder() {
+  auto ids_of_placeholders_ever_active = [](const MockHostLog& log,
+                                            const MockBrowser& win) {
+    int n = 0;
+    for (const auto& t : win.tabs) {
+      if (t->is_placeholder && log.ever_active_ids.count(t->id) != 0) {
+        ++n;
+      }
+    }
+    return n;
+  };
+
+  // 9a. Async beforeunload, user allows: 0 switches while pending, exactly 1
+  //     switch on BeforeUnloadACK(proceed=true), with 0 real tabs left.
+  {
+    MockHostLog log;
+    MockBrowser win;
+    win.log = &log;
+    MockWebContents* dirty =
+        win.AppendWebContents("https://async-leave.test", false, false,
+                              /*async_beforeunload=*/true);
+    log.active_switches.clear();
+    log.ever_active_ids.clear();
+
+    win.CloseWebContentsAt(0, CloseFlag::kCreateHistoricalTab);
+    assert(log.active_switches.empty());
+    assert(log.ever_active_ids.empty());
+    assert(win.ActiveWebContents() == dirty);
+    assert(win.tabs.size() == 1 && win.RealTabCount() == 1);
+
+    win.ResolveAsyncBeforeUnload(dirty, /*allow_close=*/true);
+    assert(log.active_switches.size() == 1);
+    assert(log.active_switches[0].new_active_is_placeholder);
+    assert(log.active_switches[0].remaining_real_tabs == 0);
+    assert(!win.window_destroyed_);
+    assert(win.tabs.size() == 1 && win.ActiveWebContents()->is_placeholder);
+  }
+
+  // 9b. Async beforeunload, user cancels: 0 switches end to end.
+  {
+    MockHostLog log;
+    MockBrowser win;
+    win.log = &log;
+    MockWebContents* dirty =
+        win.AppendWebContents("https://async-stay.test", false, false,
+                              /*async_beforeunload=*/true);
+    log.active_switches.clear();
+    log.ever_active_ids.clear();
+
+    win.CloseWebContentsAt(0, CloseFlag::kCreateHistoricalTab);
+    win.ResolveAsyncBeforeUnload(dirty, /*allow_close=*/false);
+    win.DrainTasks();
+    assert(log.active_switches.empty());
+    assert(log.ever_active_ids.empty());
+    assert(win.tabs.size() == 1 && win.ActiveWebContents() == dirty);
+  }
+
+  // 9c. No beforeunload, synchronous close: exactly 1 switch, taken after the
+  //     real tab has been removed.
+  {
+    MockHostLog log;
+    MockBrowser win;
+    win.log = &log;
+    win.AppendWebContents("https://sync.test", false);
+    log.active_switches.clear();
+    log.ever_active_ids.clear();
+
+    win.ExecuteCommand("close_tab");
+    assert(log.active_switches.size() == 1);
+    assert(log.active_switches[0].new_active_is_placeholder);
+    assert(log.active_switches[0].remaining_real_tabs == 0);
+    assert(win.tabs.size() == 1 && win.ActiveWebContents()->is_placeholder);
+  }
+
+  // 9d. Close the whole strip where one tab has a pending beforeunload: the
+  //     placeholder is inserted and cleaned up in the background and is never
+  //     the active tab; focus lands on the still-open dirty tab.
+  {
+    MockHostLog log;
+    MockBrowser win;
+    win.log = &log;
+    MockWebContents* clean = win.AppendWebContents("https://clean.test", false);
+    MockWebContents* dirty =
+        win.AppendWebContents("https://dirty-batch.test", false, false,
+                              /*async_beforeunload=*/true);
+    win.active_index = win.IndexOf(clean);
+    const int first_placeholder_id = win.next_tab_id;
+    log.active_switches.clear();
+    log.ever_active_ids.clear();
+
+    win.ExecuteCloseTabs({clean, dirty}, CloseFlag::kCreateHistoricalTab);
+    win.DrainTasks();
+    assert(win.tabs.size() == 1 && win.ActiveWebContents() == dirty);
+    assert(log.ever_active_ids.count(first_placeholder_id) == 0);
+    for (const auto& sw : log.active_switches) {
+      assert(!sw.new_active_is_placeholder);
+    }
+    assert(ids_of_placeholders_ever_active(log, win) == 0);
+
+    win.ResolveAsyncBeforeUnload(dirty, /*allow_close=*/false);
+    assert(log.ever_active_ids.count(first_placeholder_id) == 0);
+    assert(win.tabs.size() == 1 && win.ActiveWebContents() == dirty);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -1123,10 +1287,12 @@ int main() {
   TestRouteDHostVisibilityOwnership();
   TestStartupAndNewWindowEmptyPlaceholderPolicy();
   TestEmptyCanvasPolicy();
+  TestLastTabCloseNeverFlashesPlaceholder();
   std::puts(
-      "empty_tab_policy_test: PASS (8 contract suites, CloseTabs + "
+      "empty_tab_policy_test: PASS (9 contract suites, CloseTabs + "
       "OnWindowClosing + async beforeunload + M160 guard/promotion + foreign "
       "handle + WeakPtr<Browser> cleanup + Route D visibility ownership + "
-      "startup/new-window placeholder + empty-state inset canvas card)");
+      "startup/new-window placeholder + empty-state inset canvas card + "
+      "background last-tab placeholder)");
   return 0;
 }
