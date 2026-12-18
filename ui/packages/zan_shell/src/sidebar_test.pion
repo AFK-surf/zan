@@ -494,6 +494,7 @@ test "Stage 3A parity: folders, favorites star/remove, mute, archive drawer rest
     lg::assert_apple_ui(tov, label="zan-settings-3a-light", allow_large_overlay=true)
     tov.click(view::Role::Switch, label="Expand Sidebar on Hover: Off")
     debug_assert(ov_calls.contains("setSidebarExpandOnHover:{\"enabled\":true}"), "Settings toggles Expand Sidebar on Hover")
+    settings_page(tov, "Profiles")
     tov.click(view::Role::Button, label="Switch to Profile Personal")
     debug_assert(ov_calls.contains("showProfileInWindow:{\"id\":\"Profile 1\"}"), "Settings switches Profile")
     ov_store.new_profile_field.set("QA Profile")
@@ -590,6 +591,7 @@ test "Stage 3A R2 probes: same-profile Space/Folder scoping, 240x480 8-favorites
       corners_held=false,
     )
     t_sp.draw()
+    settings_page(t_sp, "Spaces")
     sp_store.new_space_field.set("Design")
     settings_field_enter(t_sp, "New Space Name")
     debug_assert(
@@ -602,6 +604,7 @@ test "Stage 3A R2 probes: same-profile Space/Folder scoping, 240x480 8-favorites
       "{\"windowId\":\"win-sp\",\"activeProfileId\":\"Default\",\"overlay\":{\"open\":true,\"seq\":2,\"intent\":\"settings\",\"scope\":\"all\",\"initialQuery\":\"\"},\"spaces\":[{\"id\":\"sp-des\",\"name\":\"Design\",\"profileId\":\"Default\"},{\"id\":\"sp-work\",\"name\":\"Work\",\"profileId\":\"Default\"}],\"tabs\":[]}",
     ))
     t_sp.draw()
+    settings_page(t_sp, "Spaces")
     sp_calls.clear()
     tap_ax_btn(t_sp, "Delete Space Design")
     t_sp.draw()
@@ -756,6 +759,7 @@ test "Stage 3B-2a deleteProfile: sole & OTR hide Delete, 2-step named confirm, c
       "{\"activeProfileId\":\"Default\",\"isOffTheRecord\":false,\"profiles\":[{\"id\":\"Default\",\"name\":\"Personal\",\"active\":true}],\"spaces\":[{\"id\":\"work\",\"name\":\"Work\",\"profileId\":\"Default\"}],\"overlay\":{\"open\":true,\"seq\":1,\"intent\":\"settings\"}}",
     ))
     t.draw()
+    settings_page(t, "Profiles")
     debug_assert(
       t.query(view::Role::Button, label="Delete Profile Personal") is None,
       "sole Profile must hide Delete Profile button",
@@ -766,6 +770,7 @@ test "Stage 3B-2a deleteProfile: sole & OTR hide Delete, 2-step named confirm, c
       "{\"activeProfileId\":\"Default\",\"isOffTheRecord\":true,\"profiles\":[{\"id\":\"Default\",\"name\":\"Personal\",\"active\":true},{\"id\":\"Profile 1\",\"name\":\"Work\",\"active\":false}],\"spaces\":[{\"id\":\"work\",\"name\":\"Work\",\"profileId\":\"Default\"}],\"overlay\":{\"open\":true,\"seq\":2,\"intent\":\"settings\"}}",
     ))
     t.draw()
+    settings_page(t, "Profiles")
     debug_assert(
       t.query(view::Role::Button, label="Delete Profile Work") is None,
       "OTR/Guest window must hide Delete Profile button",
@@ -776,6 +781,7 @@ test "Stage 3B-2a deleteProfile: sole & OTR hide Delete, 2-step named confirm, c
       "{\"activeProfileId\":\"Default\",\"isOffTheRecord\":false,\"profiles\":[{\"id\":\"Default\",\"name\":\"Personal\",\"active\":true},{\"id\":\"Profile 1\",\"name\":\"Work\",\"active\":false}],\"spaces\":[{\"id\":\"work\",\"name\":\"Work\",\"profileId\":\"Default\"}],\"overlay\":{\"open\":true,\"seq\":3,\"intent\":\"settings\"}}",
     ))
     t.draw()
+    settings_page(t, "Profiles")
     lg::assert_apple_ui(t, label="zan-settings-delete-profile-light", allow_large_overlay=true)
     lg::set_dark(Some(true))
     t.draw()
@@ -898,6 +904,7 @@ test "Stage 3B-2b multi-profile UX: footer display name, Switch closes overlay, 
       "{\"activeProfileId\":\"Default\",\"isOffTheRecord\":false,\"profiles\":[{\"id\":\"Default\",\"name\":\"Personal\",\"active\":true},{\"id\":\"Profile 1\",\"name\":\"WorkQA\",\"active\":false}],\"spaces\":[{\"id\":\"home\",\"name\":\"Home\",\"profileId\":\"Default\"}],\"overlay\":{\"open\":true,\"seq\":1,\"intent\":\"settings\"}}",
     ))
     t_ov.draw()
+    settings_page(t_ov, "Profiles")
     lg::assert_apple_ui(t_ov, label="zan-settings-rename-profile-light", allow_large_overlay=true)
     lg::set_dark(Some(true))
     t_ov.draw()
@@ -937,6 +944,7 @@ test "Stage 3B-2b multi-profile UX: footer display name, Switch closes overlay, 
       "{\"activeProfileId\":\"Default\",\"isOffTheRecord\":false,\"profiles\":[{\"id\":\"Default\",\"name\":\"Personal\",\"active\":true},{\"id\":\"Profile 1\",\"name\":\"WorkQA\",\"active\":false}],\"spaces\":[{\"id\":\"home\",\"name\":\"Home\",\"profileId\":\"Default\"}],\"overlay\":{\"open\":true,\"seq\":1,\"intent\":\"settings\"}}",
     ))
     t_ov.draw()
+    settings_page(t_ov, "Profiles")
 
     // 3. Inline Rename Profile: empty name rejected locally; valid name dispatches renameProfile.
     ov_calls.clear()
@@ -988,6 +996,7 @@ test "Stage 3B-2b multi-profile UX: footer display name, Switch closes overlay, 
       "{\"activeProfileId\":\"Default\",\"isOffTheRecord\":true,\"profiles\":[{\"id\":\"Default\",\"name\":\"Personal\",\"active\":true}],\"spaces\":[],\"overlay\":{\"open\":true,\"seq\":2,\"intent\":\"settings\"}}",
     ))
     t_ov.draw()
+    settings_page(t_ov, "Profiles")
     debug_assert(
       t_ov.query(view::Role::Button, label="Rename Profile Personal") is None,
       "OTR/Guest window hides Rename Profile button",
@@ -1141,7 +1150,7 @@ test "PR #63 R2 gates: live search re-filtering, Folder/Favorite CRUD, StopLoadi
     store.handle_invoke_reply(102L, true, "true")
     debug_assert(calls.contains("overlayClose:{}"), "Succeeded Space switch closes overlay")
 
-    // 3. Settings: ONLY General / Shortcuts / About, ZERO Sidebar Width, ZERO Farview branding, live Folder & Favorite CRUD, Chromium Settings!
+    // 3. Settings: ONLY General / Profiles / Spaces / Boosts / Shortcuts / About, ZERO Sidebar Width, ZERO Farview branding, live Folder & Favorite CRUD, Chromium Settings!
     store.apply_snapshot(parse_snapshot_json(
       "{\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-a\",\"activeTabId\":102,\"activeUrl\":\"https://docs.example.com\",\"spaces\":[{\"id\":\"sp-a\",\"name\":\"Alpha\",\"profileId\":\"Default\"},{\"id\":\"sp-b\",\"name\":\"Beta\",\"profileId\":\"Profile 1\"}],\"favorites\":[{\"id\":\"fav-1\",\"title\":\"Docs\",\"url\":\"https://docs.example.com\"}],\"folders\":[{\"id\":\"fld-1\",\"name\":\"Research\",\"spaceId\":\"sp-a\",\"collapsed\":false}],\"overlay\":{\"open\":true,\"seq\":6,\"intent\":\"settings\",\"scope\":\"all\",\"initialQuery\":\"\"},\"tabs\":[{\"id\":102,\"title\":\"Docs\",\"url\":\"https://docs.example.com\"}]}",
     ))
@@ -1149,6 +1158,7 @@ test "PR #63 R2 gates: live search re-filtering, Folder/Favorite CRUD, StopLoadi
     debug_assert(t.query(view::Role::Button, label="General") is Some(_), "Settings has General")
     debug_assert(t.query(view::Role::Button, label="Shortcuts") is Some(_), "Settings has Shortcuts")
     debug_assert(t.query(view::Role::Button, label="About") is Some(_), "Settings has About")
+    debug_assert(t.query(view::Role::Button, label="Profiles") is Some(_) && t.query(view::Role::Button, label="Spaces") is Some(_), "Settings has Profiles and Spaces, each a page of its own")
     debug_assert(t.query(view::Role::Button, label="Privacy") is None, "Settings drops unwired Privacy tab")
     debug_assert(t.query(view::Role::Button, label="Search") is None, "Settings drops unwired Search tab")
     debug_assert(t.query(view::Role::Button, label="Downloads") is None, "Settings drops unwired Downloads tab")
@@ -1166,11 +1176,13 @@ test "PR #63 R2 gates: live search re-filtering, Folder/Favorite CRUD, StopLoadi
     debug_assert(!lg::is_dark(), "Theme: Light switches shell back to light mode")
     t.click(view::Role::Radio, label="System")
 
+    settings_page(t, "Spaces")
     // Settings Space switch also waits for reply before closing
     calls.clear()
     t.act(view::Role::Button, view::Action::Activate, label="Switch to Space Beta")
     debug_assert(calls.contains("showProfileInWindow:{\"id\":\"Profile 1\",\"spaceId\":\"sp-b\"}"), "Settings Space switch dispatches RPC")
     debug_assert(!calls.contains("overlayClose:{}"), "Settings Space switch waits for reply before closing")
+    settings_page(t, "General")
 
     // Settings Folders & Favorites CRUD (all 4 RPCs)
     calls.clear()
@@ -1851,10 +1863,13 @@ test "Computer Use rubric R1-R6: 240pt sidebar New Folder 2-row bounds, Esc dism
       theme=lg::ui_theme,
     )
     tov.draw()
+    settings_page(tov, "Profiles")
     settings_field_enter(tov, "New Profile Name")
     debug_assert(ov_calls.length() == 0 && ov_store.status_notice.get() == "Enter a profile name", "empty Add Profile sets notice")
+    settings_page(tov, "Spaces")
     settings_field_enter(tov, "New Space Name")
     debug_assert(ov_calls.length() == 0 && ov_store.status_notice.get() == "Enter a space name", "empty Add Space sets notice")
+    settings_page(tov, "General")
     settings_field_enter(tov, "New Folder Name")
     debug_assert(ov_calls.length() == 0 && ov_store.status_notice.get() == "Enter a folder name", "empty Add Folder sets notice")
 
@@ -1863,6 +1878,7 @@ test "Computer Use rubric R1-R6: 240pt sidebar New Folder 2-row bounds, Esc dism
       "{\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-a\",\"activeTabId\":10,\"isOffTheRecord\":true,\"overlay\":{\"open\":true,\"seq\":2,\"intent\":\"settings\",\"scope\":\"all\",\"initialQuery\":\"\"},\"profiles\":[{\"id\":\"Default\",\"name\":\"Guest\",\"active\":true}],\"spaces\":[{\"id\":\"sp-a\",\"name\":\"Work\",\"profileId\":\"Default\"}],\"tabs\":[{\"id\":10,\"title\":\"Docs\",\"url\":\"https://docs.example.com\"}]}",
     ))
     tov.draw()
+    settings_page(tov, "Profiles")
     debug_assert(tov.find("Guest / Incognito window") is Some(_), "OTR Settings Profiles card renders read-only row")
     debug_assert(tov.query(view::Role::TextField, label="New Profile Name") is None, "OTR Settings hides adding a Profile")
     tov.dispose()
@@ -2045,8 +2061,10 @@ test "Win11 Computer Use G2/G5/G6 fixes: unhovered tab right-edge click never cl
     let tf = ui::Tester::tree(fn(root : view::View) -> Unit { build_overlay_view(root, f_store) }, w=900.0, h=700.0, theme=lg::ui_theme)
     tf.run_for(250.0)
     debug_assert(tf.query(view::Role::Radio, label="Light") is Some(_), "Settings starts on General")
+    settings_page(tf, "Spaces")
     // Single active Space shows Active badge and hides Switch button.
     debug_assert(tf.query(view::Role::Button, label="Switch to Space QA Space") is None, "Active Space must hide Switch button")
+    settings_page(tf, "General")
     // Type "z" (briefly matches About's "Zan"), then "zzzzzz" (matches nothing) -> restores General!
     let fnode = tf.get(view::Role::TextField, label="Filter Settings")
     tf.act_on(fnode, view::Action::SetText("z"))
@@ -2132,6 +2150,7 @@ test "PR #85 R1 Astra probes: canceled down + AX close, 250ms hold, cross-profil
     xp1.apply_snapshot(parse_snapshot_json("{\"activeProfileId\":\"Default\",\"overlay\":{\"open\":true,\"seq\":1,\"intent\":\"settings\"},\"spaces\":[{\"id\":\"foreign\",\"name\":\"Office\",\"profileId\":\"Other\"},{\"id\":\"own\",\"name\":\"Home\",\"profileId\":\"Default\"}]}"))
     let txp1 = ui::Tester::tree(fn(root : view::View) -> Unit { build_overlay_view(root, xp1) }, w=900.0, h=700.0, theme=lg::ui_theme)
     txp1.run_for(250.0)
+    settings_page(txp1, "Spaces")
     debug_assert(txp1.query(view::Role::Button, label="Switch to Space Office") is Some(_), "foreign Office must keep Switch button")
     debug_assert(txp1.query(view::Role::Button, label="Switch to Space Home") is None, "own Home must be Active and hide Switch")
     txp1.dispose()
@@ -2141,6 +2160,7 @@ test "PR #85 R1 Astra probes: canceled down + AX close, 250ms hold, cross-profil
     xp2.apply_snapshot(parse_snapshot_json("{\"activeProfileId\":\"Default\",\"overlay\":{\"open\":true,\"seq\":1,\"intent\":\"settings\"},\"spaces\":[{\"id\":\"foreign\",\"name\":\"Office\",\"profileId\":\"Other\"}]}"))
     let txp2 = ui::Tester::tree(fn(root : view::View) -> Unit { build_overlay_view(root, xp2) }, w=900.0, h=700.0, theme=lg::ui_theme)
     txp2.run_for(250.0)
+    settings_page(txp2, "Spaces")
     debug_assert(txp2.query(view::Role::Button, label="Switch to Space Office") is Some(_), "foreign Office must keep Switch when active profile has no spaces")
     txp2.dispose()
 
@@ -2354,6 +2374,7 @@ test "Computer Use Click-Graph C1-C5: sidebar inline Escape, mutual exclusion, d
     st_open(1)
     let tst = ui::Tester::tree(fn(root : view::View) -> Unit { build_overlay_view(root, st_store) }, w=900.0, h=700.0, theme=lg::ui_theme)
     tst.run_for(250.0)
+    settings_page(tst, "Profiles")
 
     // Click Rename Profile Work -> empty Save shows validation notice -> Cancel clears notice & closes rename.
     tst.act(view::Role::Button, view::Action::Activate, label="Rename Profile Work")
@@ -2386,12 +2407,15 @@ test "Computer Use Click-Graph C1-C5: sidebar inline Escape, mutual exclusion, d
       "{\"activeProfileId\":\"p1\",\"activeSpaceId\":\"sp-1\",\"overlay\":{\"open\":true,\"seq\":1,\"intent\":\"settings\"},\"profiles\":[{\"id\":\"p1\",\"name\":\"Personal\",\"active\":true},{\"id\":\"p2\",\"name\":\"Work\",\"active\":false}],\"spaces\":[{\"id\":\"sp-1\",\"name\":\"Main\",\"profileId\":\"p1\"},{\"id\":\"sp-2\",\"name\":\"Spare\",\"profileId\":\"p1\"}]}",
     ))
     tst.draw()
+    settings_page(tst, "Spaces")
     tst.act(view::Role::Button, view::Action::Activate, label="Delete Space Spare")
     tst.draw()
     debug_assert(st_store.confirm_delete_space_id.get() == "sp-2", "Delete Space arms confirmation")
+    // (each on its own page: leaving Spaces for Profiles lets its asked delete go)
+    settings_page(tst, "Profiles")
     tst.act(view::Role::Button, view::Action::Activate, label="Delete Profile Work")
     tst.draw()
-    debug_assert(st_store.confirm_delete_space_id.get() == "" && st_store.confirm_delete_profile_id.get() == "p2", "Delete Profile clears prior Delete Space confirmation")
+    debug_assert(st_store.confirm_delete_space_id.get() == "" && st_store.confirm_delete_profile_id.get() == "p2", "Leaving Spaces clears its Delete Space confirmation before Delete Profile is asked")
     debug_assert(tst.query(view::Role::Button, label="Confirm Delete Space Spare") is None, "Never two live Delete Confirm buttons at once")
     debug_assert(tst.query(view::Role::Button, label="Confirm Delete Profile Work") is Some(_), "Delete radiates Confirm Delete danger button")
     tst.key(ui::key_escape)
@@ -2422,38 +2446,41 @@ test "Computer Use Click-Graph C1-C5: sidebar inline Escape, mutual exclusion, d
       "{\"activeProfileId\":\"p1\",\"activeSpaceId\":\"sp-1\",\"overlay\":{\"open\":true,\"seq\":3,\"intent\":\"settings\"},\"profiles\":[{\"id\":\"p1\",\"name\":\"Personal\",\"active\":true},{\"id\":\"p2\",\"name\":\"Work\",\"active\":false}],\"spaces\":[{\"id\":\"sp-1\",\"name\":\"Main\",\"profileId\":\"p1\"},{\"id\":\"sp-2\",\"name\":\"Spare\",\"profileId\":\"p1\"}]}",
     ))
     tst.draw()
+    settings_page(tst, "Profiles")
     tst.act(view::Role::Button, view::Action::Activate, label="Rename Profile Work")
     tst.draw()
     tst.act(view::Role::TextField, view::Action::SetText("   "), label="Rename Profile")
     tst.act(view::Role::Button, view::Action::Activate, label="Save Rename Profile Work")
     tst.draw()
     debug_assert(tst.find("Enter a valid profile name") is Some(_), "Invalid rename displays error banner")
+    settings_page(tst, "Spaces")
     tst.act(view::Role::Button, view::Action::Activate, label="Delete Space Spare")
     tst.draw()
     debug_assert(tst.find("Enter a valid profile name") is None && st_store.rename_profile_field.text() == "", "Switching from Rename to Delete Space clears stale rename draft and error banner")
     tst.act(view::Role::Button, view::Action::Activate, label="Cancel Delete Space")
     tst.draw()
-    debug_assert(tst.find("Enter a valid profile name") is None && st_store.confirm_delete_space_id.get() == "", "General remains clean after cancelling Delete Space")
+    debug_assert(tst.find("Enter a valid profile name") is None && st_store.confirm_delete_space_id.get() == "", "Spaces remains clean after cancelling Delete Space")
 
-    // PR #97 R1 Astra P2-1: leaving General (to About) clears Delete Space confirmation so 1st Escape closes Settings.
+    // PR #97 R1 Astra P2-1: leaving Spaces (to About) clears Delete Space confirmation so 1st Escape closes Settings.
     tst.act(view::Role::Button, view::Action::Activate, label="Delete Space Spare")
     tst.draw()
     debug_assert(st_store.confirm_delete_space_id.get() == "sp-2", "Delete Space armed before switching to About")
     tst.click(view::Role::Button, label="About")
     tst.draw()
-    debug_assert(st_store.confirm_delete_space_id.get() == "", "Switching to About clears General-scoped Delete Space confirmation")
+    debug_assert(st_store.confirm_delete_space_id.get() == "", "Switching to About clears Spaces-scoped Delete Space confirmation")
     st_calls.clear()
     tst.key(ui::key_escape)
     tst.run_for(250.0)
     debug_assert(st_calls.contains("overlayClose:{}"), "1st Escape on About closes Settings immediately without hidden-confirm swallow")
 
-    // PR #97 R2 Astra P2: filtering out Spaces/Profiles on General clears hidden confirmation/rename so 1st Escape closes Settings and clearing filter restores plain Delete.
+    // PR #97 R2 Astra P2: filtering out Spaces/Profiles on their pages clears hidden confirmation/rename so 1st Escape closes Settings and clearing filter restores plain Delete.
     st_open(4)
     tst.run_for(250.0)
     st_store.apply_snapshot(parse_snapshot_json(
       "{\"activeProfileId\":\"p1\",\"activeSpaceId\":\"sp-1\",\"overlay\":{\"open\":true,\"seq\":4,\"intent\":\"settings\"},\"profiles\":[{\"id\":\"p1\",\"name\":\"Personal\",\"active\":true},{\"id\":\"p2\",\"name\":\"Work\",\"active\":false}],\"spaces\":[{\"id\":\"sp-1\",\"name\":\"Main\",\"profileId\":\"p1\"},{\"id\":\"sp-2\",\"name\":\"Spare\",\"profileId\":\"p1\"}]}",
     ))
     tst.draw()
+    settings_page(tst, "Spaces")
     tst.act(view::Role::Button, view::Action::Activate, label="Delete Space Spare")
     tst.draw()
     debug_assert(st_store.confirm_delete_space_id.get() == "sp-2", "Delete Space armed before filtering")
@@ -2463,6 +2490,7 @@ test "Computer Use Click-Graph C1-C5: sidebar inline Escape, mutual exclusion, d
     tst.act(view::Role::TextField, view::Action::SetText(""), label="Filter Settings")
     tst.draw()
     debug_assert(tst.query(view::Role::Button, label="Delete Space Spare") is Some(_) && tst.query(view::Role::Button, label="Confirm Delete Space Spare") is None, "Clearing filter restores plain Delete Space button")
+    settings_page(tst, "Profiles")
     tst.act(view::Role::Button, view::Action::Activate, label="Delete Profile Work")
     tst.draw()
     debug_assert(st_store.confirm_delete_profile_id.get() == "p2", "Delete Profile armed before filtering")

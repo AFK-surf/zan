@@ -6,6 +6,13 @@ import "ui"
 
 /// The app override is separate from Invar's override. Favicon fixtures own
 /// their named profile scopes, so removing those scopes preserves other data.
+/// Goes to Settings' page `name` (its row beside the pane, or its cell of a narrow window's strip), settled.
+fn settings_page(t : ui::Tester, name : String) -> Unit {
+  t.click(view::Role::Button, label=name)
+  t.run_for(400.0)
+  t.draw()
+}
+
 fn with_zan_test_globals(run : () -> Unit, favicon_scopes~ : Array[String] = []) -> Unit {
   let appearance = zan_theme_override.untracked()
   let boost_ask = zan_boost_ask.untracked()

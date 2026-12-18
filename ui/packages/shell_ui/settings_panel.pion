@@ -4,7 +4,8 @@
 ///|   content pane of grouped inset lists (caption above, solid card, footnote below). A veil inside the glass
 ///|   keeps the sidebar's words on a steady ground whatever page is under it.
 ///| - Icons are line glyphs alone, neutral ink; the accent only marks state. Controls and motion: `settings_kit`.
-///| - Categories shown are strictly live & Chromium-backed: General, Shortcuts, About.
+///| - Categories shown are strictly live & Chromium-backed: General, Profiles, Spaces, Boosts, Shortcuts, About
+///|   (Profiles, Spaces and Boosts where the panel is given them).
 ///| - Below 640pt the sidebar collapses into a compact labeled strip above the pane.
 ///| - `headless::dialog` provides focus trap and Escape close (respecting IME preedit), paired with the Close Settings button (outside scrim clicks keep Settings open).
 
@@ -17,6 +18,8 @@ import "ui"
 import "view"
 
 pub let SETTINGS_TAB_GENERAL : Int = 0
+pub let SETTINGS_TAB_PROFILES : Int = 1
+pub let SETTINGS_TAB_SPACES : Int = 2
 pub let SETTINGS_TAB_BOOSTS : Int = 3
 pub let SETTINGS_TAB_SHORTCUTS : Int = 6
 pub let SETTINGS_TAB_ABOUT : Int = 7
@@ -126,9 +129,16 @@ struct SpCategory {
   name : String
 }
 
-///| The pages, Boosts among them where the panel is given one (`extra_boosts`).
-fn sp_categories(boosts : Bool) -> Array[SpCategory] {
+///| The pages, Profiles, Spaces and Boosts among them where the panel is given one (`extra_profiles`, `extra_spaces`,
+///| `extra_boosts`).
+fn sp_categories(profiles : Bool, spaces : Bool, boosts : Bool) -> Array[SpCategory] {
   let cats = [SpCategory::{ idx: SETTINGS_TAB_GENERAL, group: 0, icon: "settings", name: "General" }]
+  if profiles {
+    cats.push(SpCategory::{ idx: SETTINGS_TAB_PROFILES, group: 0, icon: "user", name: "Profiles" })
+  }
+  if spaces {
+    cats.push(SpCategory::{ idx: SETTINGS_TAB_SPACES, group: 0, icon: "layers", name: "Spaces" })
+  }
   if boosts {
     cats.push(SpCategory::{ idx: SETTINGS_TAB_BOOSTS, group: 0, icon: "palette", name: "Boosts" })
   }
@@ -198,16 +208,21 @@ fn sp_matches_filter(query : String, haystack : String) -> Bool {
   sp_ascii_lower(haystack).contains(q)
 }
 
-fn sp_tab_has_match(tab : Int, q : String, general_has_match : Option[(String) -> Bool], boosts_has_match : Option[(String) -> Bool]) -> Bool {
+///| Whether page `tab` has anything for `q`: a page the panel is given answers by its own `check` (`given`), else by
+///| its name.
+fn sp_tab_has_match(tab : Int, q : String, general_has_match : Option[(String) -> Bool], given : Array[(Int, String, Option[(String) -> Bool])]) -> Bool {
+  for g in given {
+    if g.0 == tab {
+      return match g.2 {
+        Some(check) => check(q)
+        None => sp_matches_filter(q, g.1)
+      }
+    }
+  }
   if tab == SETTINGS_TAB_GENERAL {
     match general_has_match {
       Some(check) => check(q)
       None => sp_matches_filter(q, sp_kw_general)
-    }
-  } else if tab == SETTINGS_TAB_BOOSTS {
-    match boosts_has_match {
-      Some(check) => check(q)
-      None => sp_matches_filter(q, "boosts")
     }
   } else if tab == SETTINGS_TAB_SHORTCUTS {
     sp_matches_filter(q, sp_kw_shortcuts())
@@ -852,6 +867,10 @@ pub fn build_settings_panel(
   props : SettingsPanelProps,
   extra_general~ : Option[(view::View, () -> String) -> Unit] = None,
   general_has_match~ : Option[(String) -> Bool] = None,
+  extra_profiles~ : Option[(view::View, () -> String) -> Unit] = None,
+  profiles_has_match~ : Option[(String) -> Bool] = None,
+  extra_spaces~ : Option[(view::View, () -> String) -> Unit] = None,
+  spaces_has_match~ : Option[(String) -> Bool] = None,
   extra_boosts~ : Option[(view::View, () -> String) -> Unit] = None,
   boosts_has_match~ : Option[(String) -> Bool] = None,
   extra_about~ : Option[(view::View, () -> String) -> Unit] = None,
@@ -882,8 +901,13 @@ pub fn build_settings_panel(
     }
   }
   let is_narrow = fn() -> Bool { live_win_w() < sp_narrow_breakpoint }
-  let cats = sp_categories(extra_boosts is Some(_))
-  let has_match = fn(tab : Int, q : String) -> Bool { sp_tab_has_match(tab, q, general_has_match, boosts_has_match) }
+  let cats = sp_categories(extra_profiles is Some(_), extra_spaces is Some(_), extra_boosts is Some(_))
+  let given = [
+    (SETTINGS_TAB_PROFILES, "profiles", profiles_has_match),
+    (SETTINGS_TAB_SPACES, "spaces", spaces_has_match),
+    (SETTINGS_TAB_BOOSTS, "boosts", boosts_has_match),
+  ]
+  let has_match = fn(tab : Int, q : String) -> Bool { sp_tab_has_match(tab, q, general_has_match, given) }
   let filter_query = fn() -> String {
     match props.filter_field {
       Some(f) => f.text()
@@ -1233,6 +1257,8 @@ pub fn build_settings_panel(
               pane.reacts(fn() { props.active_tab.get() }, fn(tab : Int) -> Unit {
                 let from = sp_cat_pos(cats, last_tab.v)
                 last_tab.v = tab
+                // (each page from its top: a list scrolled down is not where the next page starts)
+                pane_scroll.put(0.0)
                 if !signals::untracked(props.open) || picks.v == page_seen.v {
                   page_way.put(1.0)
                   return
@@ -1283,9 +1309,11 @@ pub fn build_settings_panel(
                     None => ()
                   }
                 })
-                match extra_boosts {
-                  Some(cb) => tab_view(SETTINGS_TAB_BOOSTS, fn(v) { cb(v, filter_query) })
-                  None => ()
+                for page in [(SETTINGS_TAB_PROFILES, extra_profiles), (SETTINGS_TAB_SPACES, extra_spaces), (SETTINGS_TAB_BOOSTS, extra_boosts)] {
+                  match page.1 {
+                    Some(cb) => tab_view(page.0, fn(v) { cb(v, filter_query) })
+                    None => ()
+                  }
                 }
                 tab_view(SETTINGS_TAB_SHORTCUTS, fn(v) { sp_build_shortcuts(v, filter_query) })
                 tab_view(SETTINGS_TAB_ABOUT, fn(v) {

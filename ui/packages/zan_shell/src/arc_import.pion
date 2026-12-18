@@ -139,7 +139,7 @@ pub fn arc_import_idle() -> ArcImport {
   }
 }
 
-let arc_kw : String = "general import from another browser arc chrome edge brave vivaldi opera dia firefox; import…; browser migrate move switch spaces pinned tabs bookmarks favorites history passwords cookies site data localstorage indexeddb extensions archive preferences"
+let arc_kw : String = "general import from another browser arc chrome edge brave vivaldi opera dia firefox; import…; browser migrate move switch pinned tabs bookmarks favorites history passwords cookies site data localstorage indexeddb extensions archive preferences"
 
 pub fn arc_import_matches(store : SidebarStore, query : String) -> Bool {
   !store.is_off_the_record.get() && shell_ui::shell_settings_matches_filter(query, arc_kw)

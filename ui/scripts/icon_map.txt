@@ -98,6 +98,7 @@ pin-filled          IconPin                       filled
 settings-filled     IconSettingsGear1             filled
 shield-filled       IconShield                    filled
 star-filled         IconStar                      filled
+user-filled         IconUser                      filled
 volume-filled       IconVolumeFull                filled
 volume-mute-filled  IconVolumeOff                 filled
 
