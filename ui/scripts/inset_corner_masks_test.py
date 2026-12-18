@@ -219,6 +219,18 @@ int Run() {
   check(zan::ComputeHardwareClipRadius(0.0f, true) == 0.0f,
         "Zero visual radius maps to zero clip");
 
+  // 2b. macOS card radius: concentric with the window, never under 10 DIP.
+  check(zan::ConcentricInsetCornerRadius(26.0, 8) == 18.0f,
+        "A 26 DIP window radius less the 8 DIP gutter gives an 18 DIP card");
+  check(zan::ConcentricInsetCornerRadius(15.0, 8) == zan::kZanInsetCornerRadius,
+        "A small window radius keeps the fixed 10 DIP card radius");
+  check(zan::ConcentricInsetCornerRadius(0.0, 8) == zan::kZanInsetCornerRadius,
+        "A square window keeps the fixed card radius");
+  check(zan::ConcentricInsetCornerRadius(
+            std::numeric_limits<double>::quiet_NaN(), 8) ==
+            zan::kZanInsetCornerRadius,
+        "A non-finite window radius keeps the fixed card radius");
+
   // 3. The web layer's 1-bit clip arc must stay hidden under the smooth mask
   // arc even where the mask is snapped up to 0.75 px outward of a far edge that
   // falls between pixels. The two arcs are closest where the clip arc ends
@@ -929,6 +941,15 @@ inline constexpr int kViewIgnoredByLayoutKey = 1;
 #pragma once
 enum class SkClipOp { kDifference, kIntersect };
 """,
+    # The macOS branch (continuous corners from ui/gfx) is compiled out here.
+    "build/build_config.h": """
+#pragma once
+#define BUILDFLAG(flag) (BUILDFLAG_##flag)
+#define BUILDFLAG_IS_MAC 0
+""",
+    "third_party/skia/include/core/SkPath.h": "#pragma once\n",
+    "ui/gfx/geometry/mask_filter_info.h": "#pragma once\n",
+    "ui/gfx/geometry/rrect_f.h": "#pragma once\n",
     "third_party/skia/include/core/SkPoint.h": """
 #pragma once
 #include "third_party/skia/include/core/SkColor.h"
@@ -2552,6 +2573,9 @@ def run_mcv_v4_helper_probe(compiler: str, tmp_path: pathlib.Path):
 
     probe_src = f"""
 #define USE_AURA 1
+// The helpers' macOS branches (continuous, concentric corners) need AppKit.
+#define BUILDFLAG(flag) (BUILDFLAG_##flag)
+#define BUILDFLAG_IS_MAC 0
 {stubs.STD_INCLUDES}#include <array>
 
 #include "zan_empty_tab_policy.h"

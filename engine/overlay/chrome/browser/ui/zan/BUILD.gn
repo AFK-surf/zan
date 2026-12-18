@@ -140,11 +140,18 @@ source_set("zan_inset_corners") {
     "zan_frame_theme_view.h",
     "zan_inset_corner_masks.h",
     "zan_inset_corner_policy.h",
+    "zan_window_corner_radius.h",
   ]
   sources = [
     "zan_frame_theme_view.cc",
     "zan_inset_corner_masks.cc",
   ]
+  if (is_mac) {
+    sources += [ "zan_window_corner_radius_mac.mm" ]
+    frameworks = [ "AppKit.framework" ]
+  } else {
+    sources += [ "zan_window_corner_radius.cc" ]
+  }
   public_deps = [
     ":zan_sidebar_resize",
     "//base",

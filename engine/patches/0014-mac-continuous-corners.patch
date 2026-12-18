@@ -1,0 +1,643 @@
+diff --git a/cc/trees/occlusion_tracker.cc b/cc/trees/occlusion_tracker.cc
+index 24b72fe0d68461593f5cd6e6d4ac95e7b26efc09..843f847c70e197a22a1b00bbc1ad5b89f8f3d678 100644
+--- a/cc/trees/occlusion_tracker.cc
++++ b/cc/trees/occlusion_tracker.cc
+@@ -36,7 +36,8 @@ gfx::Rect ClipRectWithRoundedCornersToEnclosedRect(
+     return rect;
+   }
+   using Corner = gfx::RRectF::Corner;
+-  const gfx::RRectF& rrect = mask_filter_info.rounded_corner_bounds();
++  // Continuous corners reach further along the edges than circular ones.
++  const gfx::RRectF rrect = mask_filter_info.ConservativeRoundedCornerBounds();
+   const float top = std::max(rrect.GetCornerRadii(Corner::kUpperLeft).y(),
+                              rrect.GetCornerRadii(Corner::kUpperRight).y());
+   const float bottom = std::max(rrect.GetCornerRadii(Corner::kLowerLeft).y(),
+diff --git a/chrome/browser/ui/views/frame/contents_container_view.cc b/chrome/browser/ui/views/frame/contents_container_view.cc
+index f5d16db04285668d58a8bb655553493f6146baee..7341ac7ae45b11306ca35b69575b9e728e752f97 100644
+--- a/chrome/browser/ui/views/frame/contents_container_view.cc
++++ b/chrome/browser/ui/views/frame/contents_container_view.cc
+@@ -257,19 +257,23 @@ void ContentsContainerView::SetBorderRoundedCornersFrom(
+       (current_devtools_docked_placement_ == DevToolsDockedPlacement::kBottom ||
+        current_devtools_docked_placement_ == DevToolsDockedPlacement::kRight);
+ 
+-  const gfx::RoundedCornersF content_upper_rounded_corners =
++  gfx::RoundedCornersF content_upper_rounded_corners =
+       gfx::RoundedCornersF{
+           devtools_in_upper_left ? 0 : corner_radii.upper_left(),
+           devtools_in_upper_right ? 0 : corner_radii.upper_right(), 0, 0};
+-  const gfx::RoundedCornersF content_lower_rounded_corners =
++  gfx::RoundedCornersF content_lower_rounded_corners =
+       gfx::RoundedCornersF{
+           0, 0, devtools_in_lower_right ? 0 : corner_radii.lower_right(),
+           devtools_in_lower_left ? 0 : corner_radii.lower_left()};
+-  const gfx::RoundedCornersF content_rounded_corners = gfx::RoundedCornersF{
++  gfx::RoundedCornersF content_rounded_corners = gfx::RoundedCornersF{
+       devtools_in_upper_left ? 0 : corner_radii.upper_left(),
+       devtools_in_upper_right ? 0 : corner_radii.upper_right(),
+       devtools_in_lower_right ? 0 : corner_radii.lower_right(),
+       devtools_in_lower_left ? 0 : corner_radii.lower_left()};
++  // Zan: the derived radii keep the corner curve (continuous on macOS).
++  content_upper_rounded_corners.set_continuous(corner_radii.continuous());
++  content_lower_rounded_corners.set_continuous(corner_radii.continuous());
++  content_rounded_corners.set_continuous(corner_radii.continuous());
+ 
+   auto radii = new_tab_footer_view_ && new_tab_footer_view_->GetVisible()
+                    ? content_upper_rounded_corners
+diff --git a/components/viz/common/viz_utils.cc b/components/viz/common/viz_utils.cc
+index 9322a3156bbd6a81e09bb057c1d289162c3b4f84..ba4dc4802a256ae357a65bfa3364a84d0ce2e2fd 100644
+--- a/components/viz/common/viz_utils.cc
++++ b/components/viz/common/viz_utils.cc
+@@ -122,8 +122,9 @@ bool QuadRoundedCornersBoundsIntersects(const DrawQuad* quad,
+     return false;
+   }
+ 
+-  const gfx::RRectF& rounded_corner_bounds =
+-      mask_filter_info.rounded_corner_bounds();
++  // Continuous corners reach further along the edges than circular ones.
++  const gfx::RRectF rounded_corner_bounds =
++      mask_filter_info.ConservativeRoundedCornerBounds();
+ 
+   const gfx::RRectF::Corner corners[] = {
+       gfx::RRectF::Corner::kUpperLeft, gfx::RRectF::Corner::kUpperRight,
+diff --git a/components/viz/service/display/ca_layer_overlay.cc b/components/viz/service/display/ca_layer_overlay.cc
+index fc18af0cc47f9ccc144bbdfdfc42e55e1caa8dc1..d8e36d7122674832a6fe448e722428b3dbd3de79 100644
+--- a/components/viz/service/display/ca_layer_overlay.cc
++++ b/components/viz/service/display/ca_layer_overlay.cc
+@@ -506,6 +506,8 @@ class CALayerOverlayProcessorInternal {
+     ca_layer_overlay->clip_rect = quad->shared_quad_state->clip_rect;
+     ca_layer_overlay->rounded_corners =
+         quad->shared_quad_state->mask_filter_info.rounded_corner_bounds();
++    ca_layer_overlay->rounded_corners_continuous =
++        quad->shared_quad_state->mask_filter_info.continuous_corners();
+     ca_layer_overlay->transform =
+         quad->shared_quad_state->quad_to_target_transform;
+ 
+diff --git a/components/viz/service/display/occlusion_culler.cc b/components/viz/service/display/occlusion_culler.cc
+index 408d70746fa287b19fc5e204752641180edfdc13..a64fd71d72e71f6caf93d3a21c5f9219a532d143 100644
+--- a/components/viz/service/display/occlusion_culler.cc
++++ b/components/viz/service/display/occlusion_culler.cc
+@@ -367,7 +367,7 @@ void OcclusionCuller::RemoveOverdrawQuads(AggregatedFrame* frame) {
+           // rounded corner adjusted occluding region.
+           if (last_sqs->mask_filter_info.HasRoundedCorners()) {
+             sqs_region_in_target.Intersect(GetOccludingRegionForRRectF(
+-                last_sqs->mask_filter_info.rounded_corner_bounds(),
++                last_sqs->mask_filter_info.ConservativeRoundedCornerBounds(),
+                 settings_.generate_complex_occluder_for_rounded_corners,
+                 settings_.minumum_quad_size_with_rounded_corners));
+           }
+diff --git a/components/viz/service/display/overlay_candidate.h b/components/viz/service/display/overlay_candidate.h
+index dc644344bdae09d1129b7294eb99ddb1082649c7..004f6032d8dc88fe9e1f2288432199d709dd00cb 100644
+--- a/components/viz/service/display/overlay_candidate.h
++++ b/components/viz/service/display/overlay_candidate.h
+@@ -250,6 +250,9 @@ class VIZ_SERVICE_EXPORT OverlayCandidate {
+ 
+   // Specifies the rounded corners of overlay candidate, in target space.
+   gfx::RRectF rounded_corners;
++  // The rounded corners follow the continuous curve (see
++  // gfx::RoundedCornersF::continuous()).
++  bool rounded_corners_continuous = false;
+ 
+ #if BUILDFLAG(IS_APPLE)
+   // Layers in a non-zero sorting context exist in the same 3D space and should
+diff --git a/components/viz/service/display/overlay_candidate_factory.cc b/components/viz/service/display/overlay_candidate_factory.cc
+index d0377af906960137d79660b4941189c3a085fc87..9816dda583b32b415cb886247fc28422eaf62a08 100644
+--- a/components/viz/service/display/overlay_candidate_factory.cc
++++ b/components/viz/service/display/overlay_candidate_factory.cc
+@@ -461,6 +461,8 @@ OverlayCandidate::CandidateStatus OverlayCandidateFactory::FromDrawQuadResource(
+       return CandidateStatus::kFailMaskFilterNotSupported;
+     }
+     candidate.rounded_corners = sqs->mask_filter_info.rounded_corner_bounds();
++    candidate.rounded_corners_continuous =
++        sqs->mask_filter_info.continuous_corners();
+   }
+ 
+   return CandidateStatus::kSuccess;
+diff --git a/components/viz/service/display/skia_renderer.cc b/components/viz/service/display/skia_renderer.cc
+index 1b6cecb269ee48004da75819c01023950540312a..e47ab58c67365de4405ad18d7c644726f6a5c409 100644
+--- a/components/viz/service/display/skia_renderer.cc
++++ b/components/viz/service/display/skia_renderer.cc
+@@ -1736,9 +1736,16 @@ void SkiaRenderer::PrepareCanvas(
+   }
+ 
+   if (mask_filter_info.has_value()) {
+-    current_canvas_->clipRRect(
+-        static_cast<SkRRect>(mask_filter_info->rounded_corner_bounds()),
+-        /*doAntiAlias=*/true);
++    if (mask_filter_info->continuous_corners() &&
++        mask_filter_info->HasRoundedCorners()) {
++      current_canvas_->clipPath(
++          gfx::ContinuousRRectPath(mask_filter_info->rounded_corner_bounds()),
++          /*doAntiAlias=*/true);
++    } else {
++      current_canvas_->clipRRect(
++          static_cast<SkRRect>(mask_filter_info->rounded_corner_bounds()),
++          /*doAntiAlias=*/true);
++    }
+ 
+     if (mask_filter_info->HasGradientMask())
+       PrepareGradient(mask_filter_info);
+diff --git a/components/viz/service/display/surface_aggregator.cc b/components/viz/service/display/surface_aggregator.cc
+index 88a2fb0914ff2643ebbf5ff912b0a261a2f424b0..8a3735015e3ee51d14039c9bc0f0230cf5974f37 100644
+--- a/components/viz/service/display/surface_aggregator.cc
++++ b/components/viz/service/display/surface_aggregator.cc
+@@ -139,7 +139,7 @@ struct MaskFilterInfoExt {
+       // filter info that has fast rounded corners set can be merged into the
+       // embedding render pass. So, if they don't intersect with the "toplevel"
+       // rounded corners, we can merge.
+-      if (!mask_filter_info.rounded_corner_bounds().Contains(
++      if (!mask_filter_info.ConservativeRoundedCornerBounds().Contains(
+               rounded_corner_bounds)) {
+         return false;
+       }
+diff --git a/components/viz/service/display_embedder/output_presenter_gl.cc b/components/viz/service/display_embedder/output_presenter_gl.cc
+index 44650d96eb2507565ea06cbf8667adf5f3a04227..1933d3f28b1377376c1ac03ebcfd35ca3033b88e 100644
+--- a/components/viz/service/display_embedder/output_presenter_gl.cc
++++ b/components/viz/service/display_embedder/output_presenter_gl.cc
+@@ -156,25 +156,27 @@ void OutputPresenterGL::ScheduleOverlayPlane(
+     io_surface_color_space = access->representation()->color_space();
+     backpressure_fences = access->GetBackpressureFences();
+   }
+-  presenter_->ScheduleCALayer(
+-      ui::CARendererLayerParams(
+-          overlay_plane_candidate.clip_rect.has_value(),
+-          overlay_plane_candidate.clip_rect.value_or(gfx::Rect()),
+-          overlay_plane_candidate.rounded_corners,
+-          overlay_plane_candidate.sorting_context_id,
+-          std::get<gfx::Transform>(overlay_plane_candidate.transform),
+-          io_surface, io_surface_color_space, overlay_plane_candidate.uv_rect,
+-          gfx::ToEnclosingRect(overlay_plane_candidate.display_rect),
+-          overlay_plane_candidate.color.value_or(SkColors::kTransparent),
+-          overlay_plane_candidate.edge_aa_mask, overlay_plane_candidate.opacity,
+-          overlay_plane_candidate.nearest_neighbor_filter,
+-          overlay_plane_candidate.hdr_metadata,
+-          overlay_plane_candidate.protected_video_type,
+-          overlay_plane_candidate.is_render_pass_draw_quad,
+-          overlay_plane_candidate.backdrop_filters,
+-          overlay_plane_candidate.backdrop_filter_bounds,
+-          overlay_plane_candidate.backdrop_filter_clip),
+-      std::move(backpressure_fences));
++  ui::CARendererLayerParams ca_layer_params(
++      overlay_plane_candidate.clip_rect.has_value(),
++      overlay_plane_candidate.clip_rect.value_or(gfx::Rect()),
++      overlay_plane_candidate.rounded_corners,
++      overlay_plane_candidate.sorting_context_id,
++      std::get<gfx::Transform>(overlay_plane_candidate.transform),
++      io_surface, io_surface_color_space, overlay_plane_candidate.uv_rect,
++      gfx::ToEnclosingRect(overlay_plane_candidate.display_rect),
++      overlay_plane_candidate.color.value_or(SkColors::kTransparent),
++      overlay_plane_candidate.edge_aa_mask, overlay_plane_candidate.opacity,
++      overlay_plane_candidate.nearest_neighbor_filter,
++      overlay_plane_candidate.hdr_metadata,
++      overlay_plane_candidate.protected_video_type,
++      overlay_plane_candidate.is_render_pass_draw_quad,
++      overlay_plane_candidate.backdrop_filters,
++      overlay_plane_candidate.backdrop_filter_bounds,
++      overlay_plane_candidate.backdrop_filter_clip);
++  ca_layer_params.rounded_corners_continuous =
++      overlay_plane_candidate.rounded_corners_continuous;
++  presenter_->ScheduleCALayer(std::move(ca_layer_params),
++                              std::move(backpressure_fences));
+ 
+ #endif
+ }
+diff --git a/ui/accelerated_widget_mac/ca_renderer_layer_tree.h b/ui/accelerated_widget_mac/ca_renderer_layer_tree.h
+index 14099c516d190c0df84a71d9df0ccf8f7377cf14..6a5590a6e86a8f2bff340429f49b924d98f2694e 100644
+--- a/ui/accelerated_widget_mac/ca_renderer_layer_tree.h
++++ b/ui/accelerated_widget_mac/ca_renderer_layer_tree.h
+@@ -155,6 +155,7 @@ class ACCELERATED_WIDGET_MAC_EXPORT CARendererLayerTree {
+                         bool is_clipped,
+                         gfx::Rect clip_rect,
+                         gfx::RRectF rounded_corner_bounds,
++                        bool rounded_corners_continuous,
+                         unsigned sorting_context_id,
+                         bool is_singleton_sorting_context);
+ 
+@@ -181,6 +182,7 @@ class ACCELERATED_WIDGET_MAC_EXPORT CARendererLayerTree {
+     bool is_clipped_ = false;
+     gfx::Rect clip_rect_;
+     gfx::RRectF rounded_corner_bounds_;
++    bool rounded_corners_continuous_ = false;
+     unsigned sorting_context_id_ = 0;
+     bool is_singleton_sorting_context_ = false;
+     CALayer* __strong clipping_ca_layer_;
+diff --git a/ui/accelerated_widget_mac/ca_renderer_layer_tree.mm b/ui/accelerated_widget_mac/ca_renderer_layer_tree.mm
+index eac01daa85645d58692009a8ed104a10cbf5f0cc..468215352d4e8ac367801f40eb5fcc7246c28797 100644
+--- a/ui/accelerated_widget_mac/ca_renderer_layer_tree.mm
++++ b/ui/accelerated_widget_mac/ca_renderer_layer_tree.mm
+@@ -116,7 +116,8 @@ bool GetCALayerCornerRadius(const gfx::RRectF& rrect,
+ // otherwise. See GetCALayerCornerRadius().
+ bool ApplyCornerRadiusToCALayer(CALayer* layer,
+                                 const gfx::RRectF& rrect,
+-                                float scale_factor) {
++                                float scale_factor,
++                                bool continuous = false) {
+   float corner_radius = 0.0f;
+   CACornerMask corner_mask = 0;
+   if (!GetCALayerCornerRadius(rrect, &corner_radius, &corner_mask)) {
+@@ -124,6 +125,8 @@ bool ApplyCornerRadiusToCALayer(CALayer* layer,
+   }
+   layer.cornerRadius = corner_radius / scale_factor;
+   layer.maskedCorners = corner_mask;
++  layer.cornerCurve =
++      continuous ? kCACornerCurveContinuous : kCACornerCurveCircular;
+   return true;
+ }
+ 
+@@ -135,6 +138,7 @@ bool ApplyCornerRadiusToCALayer(CALayer* layer,
+ // different rendering pathway).
+ void ClipCALayerToRRectF(CALayer* layer,
+                          const gfx::RRectF& rrect,
++                         bool continuous,
+                          float scale_factor) {
+   // Do common configuration regardless of RRectF type.
+   gfx::RectF dip_rounded_corner_bounds = gfx::RectF(rrect.rect());
+@@ -147,7 +151,7 @@ void ClipCALayerToRRectF(CALayer* layer,
+   layer.sublayerTransform = CATransform3DMakeTranslation(
+       -dip_rounded_corner_bounds.x(), -dip_rounded_corner_bounds.y(), 0);
+ 
+-  CHECK(ApplyCornerRadiusToCALayer(layer, rrect, scale_factor));
++  CHECK(ApplyCornerRadiusToCALayer(layer, rrect, scale_factor, continuous));
+ }
+ 
+ base::apple::ScopedCFTypeRef<CGPathRef> CreatePathForRRect(gfx::RRectF rrect,
+@@ -851,12 +855,14 @@ CARendererLayerTree::ClipAndSortingLayer::ClipAndSortingLayer(
+     bool is_clipped,
+     gfx::Rect clip_rect,
+     gfx::RRectF rounded_corner_bounds_arg,
++    bool rounded_corners_continuous,
+     unsigned sorting_context_id,
+     bool is_singleton_sorting_context)
+     : parent_layer_(parent_layer),
+       is_clipped_(is_clipped),
+       clip_rect_(clip_rect),
+       rounded_corner_bounds_(rounded_corner_bounds_arg),
++      rounded_corners_continuous_(rounded_corners_continuous),
+       sorting_context_id_(sorting_context_id),
+       is_singleton_sorting_context_(is_singleton_sorting_context) {}
+ 
+@@ -1034,7 +1040,9 @@ bool CARendererLayerTree::RootLayer::AddContentLayer(
+         (current_layer.is_clipped_ != params.is_clipped ||
+          current_layer.clip_rect_ != params.clip_rect ||
+          current_layer.rounded_corner_bounds_ !=
+-             params.rounded_corner_bounds)) {
++             params.rounded_corner_bounds ||
++         current_layer.rounded_corners_continuous_ !=
++             params.rounded_corners_continuous)) {
+       DLOG(ERROR) << "CALayer changed clip inside non-zero sorting context.";
+       return false;
+     }
+@@ -1043,6 +1051,8 @@ bool CARendererLayerTree::RootLayer::AddContentLayer(
+         current_layer.is_clipped_ == params.is_clipped &&
+         current_layer.clip_rect_ == params.clip_rect &&
+         current_layer.rounded_corner_bounds_ == params.rounded_corner_bounds &&
++        current_layer.rounded_corners_continuous_ ==
++            params.rounded_corners_continuous &&
+         current_layer.sorting_context_id_ == params.sorting_context_id) {
+       needs_new_clip_and_sorting_layer = false;
+     }
+@@ -1050,7 +1060,8 @@ bool CARendererLayerTree::RootLayer::AddContentLayer(
+   if (needs_new_clip_and_sorting_layer) {
+     clip_and_sorting_layers_.emplace_back(
+         this, params.is_clipped, params.clip_rect, params.rounded_corner_bounds,
+-        params.sorting_context_id, is_singleton_sorting_context);
++        params.rounded_corners_continuous, params.sorting_context_id,
++        is_singleton_sorting_context);
+   }
+   clip_and_sorting_layers_.back().AddContentLayer(params);
+   return true;
+@@ -1168,16 +1179,18 @@ void CARendererLayerTree::ClipAndSortingLayer::CommitToCA(
+   }
+ 
+   if (!old_layer_ ||
+-      old_layer_->rounded_corner_bounds_ != rounded_corner_bounds_) {
++      old_layer_->rounded_corner_bounds_ != rounded_corner_bounds_ ||
++      old_layer_->rounded_corners_continuous_ != rounded_corners_continuous_) {
+     if (!rounded_corner_bounds_.IsEmpty()) {
+       ClipCALayerToRRectF(rounded_corner_ca_layer_, rounded_corner_bounds_,
+-                          tree()->scale_factor_);
++                          rounded_corners_continuous_, tree()->scale_factor_);
+     } else {
+       rounded_corner_ca_layer_.masksToBounds = false;
+       rounded_corner_ca_layer_.position = CGPointZero;
+       rounded_corner_ca_layer_.bounds = CGRectZero;
+       rounded_corner_ca_layer_.sublayerTransform = CATransform3DIdentity;
+       rounded_corner_ca_layer_.cornerRadius = 0;
++      rounded_corner_ca_layer_.cornerCurve = kCACornerCurveCircular;
+     }
+   }
+ 
+diff --git a/ui/compositor/layer_animation_element.cc b/ui/compositor/layer_animation_element.cc
+index 314bc3182ed767b5b24378f0b63438186433f759..70c0de2987ba057dc93fb997adf8ea82c64fab21 100644
+--- a/ui/compositor/layer_animation_element.cc
++++ b/ui/compositor/layer_animation_element.cc
+@@ -334,17 +334,19 @@ class RoundedCornersTransition : public LayerAnimationElement {
+   }
+ 
+   bool OnProgress(double t, LayerAnimationDelegate* delegate) override {
++    gfx::RoundedCornersF corners(
++        gfx::Tween::FloatValueBetween(t, start_.upper_left(),
++                                      target_.upper_left()),
++        gfx::Tween::FloatValueBetween(t, start_.upper_right(),
++                                      target_.upper_right()),
++        gfx::Tween::FloatValueBetween(t, start_.lower_right(),
++                                      target_.lower_right()),
++        gfx::Tween::FloatValueBetween(t, start_.lower_left(),
++                                      target_.lower_left()));
++    // The corner curve does not interpolate: animate in the target's.
++    corners.set_continuous(target_.continuous());
+     delegate->SetRoundedCornersFromAnimation(
+-        gfx::RoundedCornersF(
+-            gfx::Tween::FloatValueBetween(t, start_.upper_left(),
+-                                          target_.upper_left()),
+-            gfx::Tween::FloatValueBetween(t, start_.upper_right(),
+-                                          target_.upper_right()),
+-            gfx::Tween::FloatValueBetween(t, start_.lower_right(),
+-                                          target_.lower_right()),
+-            gfx::Tween::FloatValueBetween(t, start_.lower_left(),
+-                                          target_.lower_left())),
+-        PropertyChangeReason::FROM_ANIMATION);
++        corners, PropertyChangeReason::FROM_ANIMATION);
+     return true;
+   }
+ 
+diff --git a/ui/gfx/geometry/mask_filter_info.cc b/ui/gfx/geometry/mask_filter_info.cc
+index 80fd0c7b23ec471c2520b9df22705296e2ea75db..e611e4b77513140035bcdf4a5cdd9aed2359f613 100644
+--- a/ui/gfx/geometry/mask_filter_info.cc
++++ b/ui/gfx/geometry/mask_filter_info.cc
+@@ -4,8 +4,12 @@
+ 
+ #include "ui/gfx/geometry/mask_filter_info.h"
+ 
++#include <algorithm>
++#include <iterator>
++
+ #include "base/strings/string_number_conversions.h"
+ #include "third_party/skia/include/core/SkMatrix.h"
++#include "third_party/skia/include/core/SkPathBuilder.h"
+ #include "ui/gfx/geometry/axis_transform2d.h"
+ #include "ui/gfx/geometry/skia_conversions.h"
+ #include "ui/gfx/geometry/transform.h"
+@@ -62,6 +66,95 @@ void MaskFilterInfo::ApplyTransform(const AxisTransform2d& transform) {
+   }
+ }
+ 
++RRectF MaskFilterInfo::ConservativeRoundedCornerBounds() const {
++  if (!continuous_corners_ || !HasRoundedCorners()) {
++    return rounded_corner_bounds_;
++  }
++  constexpr float kExtent = RoundedCornersF::kContinuousCornerExtent;
++  SkVector radii[4];
++  const RRectF::Corner corners[4] = {
++      RRectF::Corner::kUpperLeft, RRectF::Corner::kUpperRight,
++      RRectF::Corner::kLowerRight, RRectF::Corner::kLowerLeft};
++  // Capped as ContinuousRRectPath() caps them, so no two widened corners
++  // overlap and setRectRadii() keeps them as they are.
++  const RectF& rect = rounded_corner_bounds_.rect();
++  const float max_rx = rect.width() / (2.0f * kExtent);
++  const float max_ry = rect.height() / (2.0f * kExtent);
++  for (int i = 0; i < 4; ++i) {
++    const Vector2dF r = rounded_corner_bounds_.GetCornerRadii(corners[i]);
++    radii[i] = SkVector::Make(std::min(r.x(), max_rx) * kExtent,
++                              std::min(r.y(), max_ry) * kExtent);
++  }
++  SkRRect widened;
++  widened.setRectRadii(RectFToSkRect(rounded_corner_bounds_.rect()), radii);
++  return RRectF(widened);
++}
++
++SkPath ContinuousRRectPath(const RRectF& rrect) {
++  constexpr float kExtent = RoundedCornersF::kContinuousCornerExtent;
++  // One corner, from the incoming edge to the outgoing one: (along the
++  // incoming edge, along the outgoing edge) from the corner point, in radii.
++  static constexpr SkPoint kCorner[] = {
++      {kExtent, 0.0f},
++      {1.08849323f, 0.0f},
++      {0.86840689f, 0.0f},
++      {0.63149399f, 0.07491139f},
++      {0.37282392f, 0.16906013f},
++      {0.16906013f, 0.37282392f},
++      {0.07491139f, 0.63149399f},
++      {0.0f, 0.86840689f},
++      {0.0f, 1.08849323f},
++      {0.0f, kExtent},
++  };
++  const RectF rect = rrect.rect();
++  const float max_rx = rect.width() / (2.0f * kExtent);
++  const float max_ry = rect.height() / (2.0f * kExtent);
++  struct CornerFrame {
++    RRectF::Corner corner;
++    SkPoint origin;
++    // Unit vectors from the corner point back along the incoming edge and
++    // along the outgoing edge; whether the incoming edge is horizontal.
++    SkVector in;
++    SkVector out;
++    bool in_is_horizontal;
++  };
++  const CornerFrame frames[] = {
++      {RRectF::Corner::kUpperRight, {rect.right(), rect.y()}, {-1, 0},
++       {0, 1}, true},
++      {RRectF::Corner::kLowerRight, {rect.right(), rect.bottom()},
++       {0, -1}, {-1, 0}, false},
++      {RRectF::Corner::kLowerLeft, {rect.x(), rect.bottom()}, {1, 0},
++       {0, -1}, true},
++      {RRectF::Corner::kUpperLeft, {rect.x(), rect.y()}, {0, 1}, {1, 0},
++       false},
++  };
++  SkPathBuilder builder;
++  bool first = true;
++  for (const CornerFrame& f : frames) {
++    const Vector2dF radii = rrect.GetCornerRadii(f.corner);
++    const float rx = std::min(radii.x(), max_rx);
++    const float ry = std::min(radii.y(), max_ry);
++    const float r_in = f.in_is_horizontal ? rx : ry;
++    const float r_out = f.in_is_horizontal ? ry : rx;
++    SkPoint p[std::size(kCorner)];
++    for (size_t i = 0; i < std::size(kCorner); ++i) {
++      p[i] = f.origin + f.in * (kCorner[i].x() * r_in) +
++             f.out * (kCorner[i].y() * r_out);
++    }
++    if (first) {
++      builder.moveTo(p[0]);
++      first = false;
++    } else {
++      builder.lineTo(p[0]);
++    }
++    for (size_t i = 1; i + 2 < std::size(kCorner); i += 3) {
++      builder.cubicTo(p[i], p[i + 1], p[i + 2]);
++    }
++  }
++  builder.close();
++  return builder.detach();
++}
++
+ std::string MaskFilterInfo::ToString() const {
+   std::string result = "MaskFilterInfo{" + rounded_corner_bounds_.ToString();
+ 
+@@ -73,6 +166,10 @@ std::string MaskFilterInfo::ToString() const {
+     result += ", clip_id=" + base::NumberToString(clip_id_.value());
+   }
+ 
++  if (continuous_corners_) {
++    result += ", continuous";
++  }
++
+   result += "}";
+ 
+   return result;
+diff --git a/ui/gfx/geometry/mask_filter_info.h b/ui/gfx/geometry/mask_filter_info.h
+index 86bba5acef7beab25ee0f0d2de981c0440b8d9b8..3abb7a411562ef42c69477c03a999bc78c1ebc59 100644
+--- a/ui/gfx/geometry/mask_filter_info.h
++++ b/ui/gfx/geometry/mask_filter_info.h
+@@ -8,6 +8,7 @@
+ #include <optional>
+ 
+ #include "base/component_export.h"
++#include "third_party/skia/include/core/SkPath.h"
+ #include "ui/gfx/geometry/linear_gradient.h"
+ #include "ui/gfx/geometry/rect_f.h"
+ #include "ui/gfx/geometry/rrect_f.h"
+@@ -28,7 +29,9 @@ class COMPONENT_EXPORT(GEOMETRY_SKIA) MaskFilterInfo {
+   MaskFilterInfo(const RectF& bounds,
+                  const RoundedCornersF& radii,
+                  const gfx::LinearGradient& gradient_mask)
+-      : rounded_corner_bounds_(bounds, radii), gradient_mask_(gradient_mask) {}
++      : rounded_corner_bounds_(bounds, radii),
++        gradient_mask_(gradient_mask),
++        continuous_corners_(radii.continuous()) {}
+   MaskFilterInfo(const MaskFilterInfo& copy) = default;
+   ~MaskFilterInfo() = default;
+ 
+@@ -55,6 +58,19 @@ class COMPONENT_EXPORT(GEOMETRY_SKIA) MaskFilterInfo {
+     return gradient_mask_ && !gradient_mask_->IsEmpty();
+   }
+ 
++  // True if the rounded corners follow the continuous curve of macOS window
++  // corners (see RoundedCornersF::continuous()) instead of circular arcs.
++  bool continuous_corners() const { return continuous_corners_; }
++  void set_continuous_corners(bool continuous) {
++    continuous_corners_ = continuous;
++  }
++
++  // The rounded corner bounds with each radius widened to how far the corner
++  // reaches along its edges, so the circular rrect lies within the real mask.
++  // Use it to ask what the mask leaves untouched (occlusion, whether a quad
++  // touches a corner). Same as rounded_corner_bounds() for circular corners.
++  RRectF ConservativeRoundedCornerBounds() const;
++
+   void set_clip_id(int clip_id) { clip_id_ = clip_id; }
+ 
+   const std::optional<int>& clip_id() const { return clip_id_; }
+@@ -82,8 +98,17 @@ class COMPONENT_EXPORT(GEOMETRY_SKIA) MaskFilterInfo {
+   std::optional<gfx::LinearGradient> gradient_mask_;
+ 
+   std::optional<int> clip_id_;
++
++  bool continuous_corners_ = false;
+ };
+ 
++// The outline of `rrect` with continuous corners: the curve CoreAnimation
++// draws for kCACornerCurveContinuous, so a mask drawn with it matches what a
++// CALayer with that corner curve clips natively. Each corner is three cubics
++// reaching RoundedCornersF::kContinuousCornerExtent times its radius along
++// each edge; each radius is capped so that no two corners overlap.
++COMPONENT_EXPORT(GEOMETRY_SKIA) SkPath ContinuousRRectPath(const RRectF& rrect);
++
+ // This is declared here for use in gtest-based unit tests but is defined in
+ // the //ui/gfx:test_support target. Depend on that to use this in your unit
+ // test. This should not be used in production code - call ToString() instead.
+diff --git a/ui/gfx/geometry/rounded_corners_f.cc b/ui/gfx/geometry/rounded_corners_f.cc
+index 4ef7a9489922ed558ea4b5447de1ed06d7b31427..74fc6e353efbc328764450d66c54a112141cf674 100644
+--- a/ui/gfx/geometry/rounded_corners_f.cc
++++ b/ui/gfx/geometry/rounded_corners_f.cc
+@@ -10,8 +10,9 @@ namespace gfx {
+ 
+ std::string RoundedCornersF::ToString() const {
+   // Print members in the same order of the constructor parameters.
+-  return base::StringPrintf("%f,%f,%f,%f", upper_left_, upper_right_,
+-                            lower_right_, lower_left_);
++  return base::StringPrintf("%f,%f,%f,%f%s", upper_left_, upper_right_,
++                            lower_right_, lower_left_,
++                            continuous_ ? ",continuous" : "");
+ }
+ 
+ }  // namespace gfx
+diff --git a/ui/gfx/geometry/rounded_corners_f.h b/ui/gfx/geometry/rounded_corners_f.h
+index 9de0c928187e79f349a9e52be14baa710781592b..3802dbfefbaa96946c4f40e8c1de2e856336fcc5 100644
+--- a/ui/gfx/geometry/rounded_corners_f.h
++++ b/ui/gfx/geometry/rounded_corners_f.h
+@@ -74,6 +74,15 @@ class COMPONENT_EXPORT(GEOMETRY) RoundedCornersF {
+         lower_left_ * scale);
+   }
+ 
++  // How the corners are cut: a circular arc (the default) or the continuous
++  // curve of macOS window corners (CALayer's kCACornerCurveContinuous), whose
++  // curvature ramps in from the straight edge instead of jumping to 1/r. A
++  // continuous corner of radius r reaches kContinuousCornerExtent * r along
++  // each edge.
++  static constexpr float kContinuousCornerExtent = 1.52866483f;
++  constexpr bool continuous() const { return continuous_; }
++  void set_continuous(bool continuous) { continuous_ = continuous; }
++
+   friend bool operator==(const RoundedCornersF&,
+                          const RoundedCornersF&) = default;
+ 
+@@ -91,6 +100,7 @@ class COMPONENT_EXPORT(GEOMETRY) RoundedCornersF {
+   float upper_right_ = 0.0f;
+   float lower_right_ = 0.0f;
+   float lower_left_ = 0.0f;
++  bool continuous_ = false;
+ };
+ 
+ inline RoundedCornersF ScaleRoundedCorners(RoundedCornersF corners,
+diff --git a/ui/gfx/mojom/mask_filter_info.mojom b/ui/gfx/mojom/mask_filter_info.mojom
+index 4b5148a62c8a2e18e8fad83c1c84f3e1a319f5fa..7d9dc78e173c3939f58d8166d0f96f198a92edc6 100644
+--- a/ui/gfx/mojom/mask_filter_info.mojom
++++ b/ui/gfx/mojom/mask_filter_info.mojom
+@@ -12,4 +12,6 @@ struct MaskFilterInfo {
+   gfx.mojom.RRectF rounded_corner_bounds;
+   gfx.mojom.LinearGradient? gradient_mask;
+   int32? clip_id;
++  // The corners follow the continuous (macOS window) curve.
++  bool continuous_corners;
+ };
+diff --git a/ui/gfx/mojom/mask_filter_info_mojom_traits.cc b/ui/gfx/mojom/mask_filter_info_mojom_traits.cc
+index 582f6fbf9d2ab25c819c046016f220df8b3c2986..76b6b9ec3e9b24f762a10a54e1ad98e0fc93ae56 100644
+--- a/ui/gfx/mojom/mask_filter_info_mojom_traits.cc
++++ b/ui/gfx/mojom/mask_filter_info_mojom_traits.cc
+@@ -21,6 +21,7 @@ bool StructTraits<gfx::mojom::MaskFilterInfoDataView, gfx::MaskFilterInfo>::
+     *out = gfx::MaskFilterInfo(bounds, gradient_mask.value());
+   else
+     *out = gfx::MaskFilterInfo(bounds);
++  out->set_continuous_corners(data.continuous_corners());
+   auto clip_id = data.clip_id();
+   if (clip_id.has_value()) {
+     out->set_clip_id(clip_id.value());
+diff --git a/ui/gfx/mojom/mask_filter_info_mojom_traits.h b/ui/gfx/mojom/mask_filter_info_mojom_traits.h
+index 6367306d8468a310710fa7ee1d1b05c5eb6d2710..2e6f6a216172d7c320c4147b12a12c06e50e1c16 100644
+--- a/ui/gfx/mojom/mask_filter_info_mojom_traits.h
++++ b/ui/gfx/mojom/mask_filter_info_mojom_traits.h
+@@ -28,6 +28,10 @@ struct StructTraits<gfx::mojom::MaskFilterInfoDataView, gfx::MaskFilterInfo> {
+     return info.clip_id();
+   }
+ 
++  static bool continuous_corners(const gfx::MaskFilterInfo& info) {
++    return info.continuous_corners();
++  }
++
+   static bool Read(gfx::mojom::MaskFilterInfoDataView data,
+                    gfx::MaskFilterInfo* out);
+ };
+diff --git a/ui/gl/ca_renderer_layer_params.h b/ui/gl/ca_renderer_layer_params.h
+index dce701fa20d7b5c74b2a8b292157ea016f22f7aa..6a33593aa57d11bdcea01f50d128b912850939f7 100644
+--- a/ui/gl/ca_renderer_layer_params.h
++++ b/ui/gl/ca_renderer_layer_params.h
+@@ -89,6 +89,9 @@ struct GL_EXPORT CARendererLayerParams {
+   bool is_clipped;
+   const gfx::Rect clip_rect;
+   const gfx::RRectF rounded_corner_bounds;
++  // `rounded_corner_bounds` follows the continuous curve
++  // (kCACornerCurveContinuous) instead of circular arcs.
++  bool rounded_corners_continuous = false;
+   unsigned sorting_context_id;
+   const gfx::Transform transform;
+   gfx::ScopedIOSurface io_surface;
