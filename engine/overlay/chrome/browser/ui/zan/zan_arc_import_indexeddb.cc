@@ -365,7 +365,7 @@ std::unique_ptr<ZanArcImport::IndexedDbRunData> CopyArcIndexedDb(const arc::Brow
 }
 
 void ZanArcImport::IndexedDb() {
-  if (!indexed_db_) return FinishRun();
+  if (!indexed_db_) return SitePermissions();
   if (!core_error_.empty()) return IndexedDbDone("error", 0, core_error_);
   Profile* profile = run_profile_.get();
   if (!profile || profile->ShutdownStarted() || profile->IsOffTheRecord()) {
@@ -415,7 +415,7 @@ void ZanArcImport::IndexedDbCopied(std::unique_ptr<IndexedDbRunData> data) {
 
 void ZanArcImport::IndexedDbDone(std::string status, int count, std::string error) {
   SetProgress("indexedDb", status.c_str(), count, error);
-  FinishRun();
+  SitePermissions();
 }
 
 }  // namespace zan

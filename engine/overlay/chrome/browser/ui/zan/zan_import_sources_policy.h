@@ -217,6 +217,7 @@ inline Selection FilterSelectionForSource(const BrowserSource& source, Selection
   if (IsFirefoxFamily(source)) {
     sel.core.settings = false;
     sel.indexed_db = false;
+    sel.site_permissions = false;
   }
   return sel;
 }

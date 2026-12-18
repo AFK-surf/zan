@@ -1,0 +1,44 @@
+{
+  "profile": {
+    "content_settings": {
+      "exceptions": {
+        "notifications": {
+          "http://127.0.0.1:45123,*": {
+            "last_modified": "13442082600961370",
+            "setting": 1
+          }
+        },
+        "geolocation": {
+          "http://127.0.0.1:45123,*": {
+            "last_modified": "13442082600961449",
+            "setting": 2
+          }
+        },
+        "media_stream_camera": {
+          "http://127.0.0.1:45123,*": {
+            "last_modified": "13442082600961468",
+            "setting": 1
+          }
+        },
+        "popups": {
+          "http://127.0.0.1:45123,*": {
+            "last_modified": "13442082600961484",
+            "setting": 1
+          }
+        },
+        "sound": {
+          "http://127.0.0.1:45123,*": {
+            "last_modified": "13442082600961495",
+            "setting": 2
+          }
+        },
+        "cookies": {
+          "http://localhost:45124,*": {
+            "last_modified": "13442082600961522",
+            "setting": 2
+          }
+        }
+      }
+    }
+  }
+}
