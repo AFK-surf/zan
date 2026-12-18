@@ -165,6 +165,7 @@ PID_MANIFEST=$!
       "$ROOT/engine/overlay/chrome/browser/ui/zan/zan_tab_tearoff_policy.h" \
       "$ROOT/engine/overlay/chrome/browser/ui/zan/zan_peek_motion_policy.h" \
       "$ROOT/engine/overlay/chrome/browser/ui/zan/zan_peek_motion_policy.cc" \
+      "$ROOT/engine/overlay/chrome/browser/ui/zan/zan_peek_sheet_policy.h" \
       "$ROOT/engine/overlay/chrome/browser/ui/zan/zan_peek_rail_policy.h" \
       "$ROOT/engine/overlay/chrome/browser/ui/zan/zan_peek_rail_lease.h" \
       "$ROOT/engine/overlay/chrome/browser/ui/zan/zan_essentials_policy.h" \

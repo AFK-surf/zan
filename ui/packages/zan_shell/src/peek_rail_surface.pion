@@ -75,6 +75,8 @@ pub fn peek_rail_from_root(root : json::JsonValue) -> shell_ui::PeekRailState {
         path: jv_str(m, "path", empty.path),
         loading: jv_bool(m, "loading", false),
         show_split: jv_bool(m, "showSplit", empty.show_split),
+        show_nav: jv_bool(m, "showNav", empty.show_nav),
+        show_expand: jv_bool(m, "showExpand", empty.show_expand),
         confirming: jv_bool(m, "confirming", false),
         dark: jv_bool(m, "dark", false),
         accent: jv_int64(m, "accent", empty.accent),
@@ -82,7 +84,11 @@ pub fn peek_rail_from_root(root : json::JsonValue) -> shell_ui::PeekRailState {
         pill_gap: jv_double(m, "pillGap"),
         pill_label: jv_double(m, "pillLabel"),
         pill_words: jv_double(m, "pillWords"),
-        bar_height: jv_pos_double_or(m, "barHeight", empty.bar_height),
+        bar_height: jv_pos_double_or(
+          m,
+          "barHeight",
+          if mode == "sheet" { shell_ui::PEEK_SHEET_HEIGHT } else { empty.bar_height },
+        ),
         width: jv_double(m, "width"),
         button_size: jv_pos_double_or(m, "buttonSize", default_btn),
         // An older host says nothing of where the buttons go: the legacy rail's place for all three.

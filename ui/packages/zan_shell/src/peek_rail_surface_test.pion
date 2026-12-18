@@ -82,5 +82,20 @@ test "Peek header wire JSON decodes mode, navigation flags, URL parts, split tog
         }
       None => panic("legacy empty mode payload must decode")
     }
+
+    // Dia's bar (`mode: "sheet"`): 40pt by default, what the host dropped as the card narrowed said, the rest shown.
+    let sheet_raw = "{\"peekRailOnly\":true,\"peekRail\":{\"lease\":9,\"mode\":\"sheet\",\"width\":296,\"showSplit\":false,\"showNav\":false,\"back\":8,\"host\":\"en.wikipedia.org\",\"path\":\"/wiki/Website\"}}"
+    match parse_peek_rail_json(sheet_raw) {
+      Some(s) =>
+        if s.mode != "sheet" || s.bar_height != shell_ui::PEEK_SHEET_HEIGHT || s.width != 296.0 || s.show_split ||
+          s.show_nav || !s.show_expand || s.back != shell_ui::PEEK_OFF || s.host != "en.wikipedia.org" {
+          panic("sheet wire JSON fields mismatch")
+        }
+      None => panic("sheet payload must decode")
+    }
+    match parse_peek_rail_json("{\"peekRailOnly\":true,\"peekRail\":{\"mode\":\"header\"}}") {
+      Some(s) => if !s.show_nav || !s.show_expand { panic("an older host's header keeps every button") }
+      None => panic("header payload must decode")
+    }
   })
 }

@@ -1,6 +1,9 @@
-///| Peek's floating right action rail (Arc style): Close, Open as Tab and Split View as 34pt dark translucent circles
-///| stacked vertically outside the top-right edge of the headerless Peek card (`mode == "rail"`, with 32pt legacy
-///| defaults for `mode == ""` and the 41pt header bar preserved for `mode == "header"` hosts). High-contrast white
+///| Peek's controls. `mode == "sheet"`: Dia's bar along the card's own top (40pt, no divider, its ground the card's;
+///| Back, Forward, Reload and the address on the left, Open as Tab, Split View and Close on the right, 28pt buttons 6pt
+///| in from the card's edges with corners concentric to its 12pt ones), as zan_peek_sheet_policy.h lays it out.
+///| Older hosts: `mode == "rail"`, the floating right action rail (Arc style): Close, Open as Tab and Split View as 34pt
+///| dark translucent circles stacked outside the top-right edge of the headerless card (32pt legacy defaults for
+///| `mode == ""`); `mode == "header"`, the 41pt header bar of v0.5.3 hosts. High-contrast white
 ///| glyphs on dark translucent discs (`#1A1A1ED6` light frame / `#28282CE0` dark frame) with a 1pt light hairline rim
 ///| and soft drop shadow (`sigma=4.0, dy=1.5`). Esc in a focused field turns Close into a red pill (`#DC3545`) whose
 ///| white "Confirm" label slides out. Display only: the host's native buttons laid over these take the pointer, the
@@ -54,6 +57,12 @@ pub let PEEK_HEADER_EDGE_PAD : Double = 10.0
 pub let PEEK_HEADER_NAV_GAP : Double = 4.0
 pub let PEEK_HEADER_ACTION_GAP : Double = 6.0
 pub let PEEK_HEADER_URL_GAP : Double = 12.0
+///| Dia's bar (`mode == "sheet"`, zan_peek_sheet_policy.h): 40pt, buttons 6pt in (`kInset`), 8pt apart (`kGap`),
+///| corners 12 - 6 = 6pt; the address 12pt (`kUrlGap`) from what is beside it.
+pub let PEEK_SHEET_HEIGHT : Double = 40.0
+pub let PEEK_SHEET_INSET : Double = 6.0
+pub let PEEK_SHEET_GAP : Double = 8.0
+pub let PEEK_SHEET_BTN_RADIUS : Double = 6.0
 pub let PEEK_HEADER_LIGHT_BG : Int64 = 0xFFFFFFFFL
 pub let PEEK_HEADER_DARK_BG : Int64 = 0x1B1D1FFFL
 pub let PEEK_HEADER_LIGHT_DIVIDER : Int64 = 0xF2F2F2FFL
@@ -90,6 +99,10 @@ pub struct PeekRailState {
   pub loading : Bool
   /// Whether the Split View action button is visible in header mode.
   pub show_split : Bool
+  /// Sheet mode: whether Back, Forward and Reload, and Open as Tab, are laid out (the host drops them, Split View
+  /// first, as the card narrows; older hosts say nothing: shown).
+  pub show_nav : Bool
+  pub show_expand : Bool
   pub confirming : Bool
   pub dark : Bool
   pub accent : Int64
@@ -126,6 +139,8 @@ pub fn PeekRailState::empty() -> PeekRailState {
     path: "",
     loading: false,
     show_split: true,
+    show_nav: true,
+    show_expand: true,
     confirming: false,
     dark: false,
     accent: 0x0A84FFFFL,
@@ -226,9 +241,35 @@ pub fn peek_rail_ink(s : PeekRailState, flags : Int, confirm : Bool) -> Int64 {
   if peek_flag(flags, PEEK_OFF) { lg::alpha(ink, 0.4) } else { ink }
 }
 
-///| Resolved header height (falls back to 41pt when host sends <= 0).
+///| Resolved header height (falls back to 41pt, or 40pt in sheet mode, when host sends <= 0).
 pub fn peek_header_height(s : PeekRailState) -> Double {
-  if s.bar_height > 0.0 { s.bar_height } else { PEEK_HEADER_HEIGHT }
+  if s.bar_height > 0.0 { s.bar_height } else if peek_is_sheet(s) { PEEK_SHEET_HEIGHT } else { PEEK_HEADER_HEIGHT }
+}
+
+pub fn peek_is_sheet(s : PeekRailState) -> Bool {
+  s.mode == "sheet"
+}
+
+///| The bar's spacing (edge pad, between navigation buttons, between actions), its buttons' corner and its bottom
+///| divider: Dia's sheet bar, or the v0.5.3 header's.
+pub fn peek_bar_pad(s : PeekRailState) -> Double {
+  if peek_is_sheet(s) { PEEK_SHEET_INSET } else { PEEK_HEADER_EDGE_PAD }
+}
+
+pub fn peek_bar_nav_gap(s : PeekRailState) -> Double {
+  if peek_is_sheet(s) { PEEK_SHEET_GAP } else { PEEK_HEADER_NAV_GAP }
+}
+
+pub fn peek_bar_action_gap(s : PeekRailState) -> Double {
+  if peek_is_sheet(s) { PEEK_SHEET_GAP } else { PEEK_HEADER_ACTION_GAP }
+}
+
+pub fn peek_bar_btn_radius(s : PeekRailState) -> Double {
+  if peek_is_sheet(s) { PEEK_SHEET_BTN_RADIUS } else { PEEK_HEADER_BTN_RADIUS }
+}
+
+pub fn peek_bar_divider(s : PeekRailState) -> Double {
+  if peek_is_sheet(s) { 0.0 } else { 1.0 }
 }
 
 ///| Solid top-bar surface background.
@@ -266,10 +307,11 @@ pub fn peek_header_fill(s : PeekRailState, flags : Int, confirm : Bool) -> Int64
   }
 }
 
-///| Header icon and Confirm text ink: monochrome neutral at rest, 34% alpha when disabled, white on Confirm pill.
+///| Header icon and Confirm text ink: monochrome neutral at rest, white on Confirm pill; disabled at 34% alpha (the
+///| sheet's at 56%, still 3:1 on its ground in light and dark: a Back with no history reads as off, not as missing).
 pub fn peek_header_ink(s : PeekRailState, flags : Int, confirm : Bool) -> Int64 {
   let ink = if confirm { 0xFFFFFFFFL } else if s.dark { PEEK_HEADER_DARK_ICON } else { PEEK_HEADER_LIGHT_ICON }
-  if peek_flag(flags, PEEK_OFF) { lg::alpha(ink, 0.34) } else { ink }
+  if peek_flag(flags, PEEK_OFF) { lg::alpha(ink, if peek_is_sheet(s) { 0.56 } else { 0.34 }) } else { ink }
 }
 
 ///| Header button border: 2pt accent focus ring when keyboard-focused, otherwise none.
@@ -488,13 +530,13 @@ fn build_peek_header_button(
       }))
       .radius(view::Live::By(fn() {
         let s = state.get()
-        if s.confirming || peek_header_pill_extra(s) > 0.0 { PEEK_HEADER_BUTTON / 2.0 } else { PEEK_HEADER_BTN_RADIUS }
+        if s.confirming || peek_header_pill_extra(s) > 0.0 { PEEK_HEADER_BUTTON / 2.0 } else { peek_bar_btn_radius(s) }
       }))
     } else {
       let _ = b
       .width(view::Live::Is(Some(PEEK_HEADER_BUTTON)))
       .center()
-      .radius(view::Live::Is(PEEK_HEADER_BTN_RADIUS))
+      .radius(view::Live::By(fn() { peek_bar_btn_radius(state.get()) }))
     }
     match visible_by {
       Some(vis) => {
@@ -576,23 +618,30 @@ fn build_peek_header(parent : view::View, state : signals::Signal[PeekRailState]
     .clips(view::Live::Is(true))
     .points(view::Live::Is(false))
 
-    // Top 40pt control strip (barHeight - 1pt bottom divider): exact 0.0pt hit-target geometry.
+    // The control strip (barHeight, less the header's 1pt bottom divider): exact 0.0pt hit-target geometry.
     let _ = bar.box(fn(strip : view::View) -> Unit {
       let _ = strip
       .row(view::Live::Is(true))
       .fills_across(view::Live::Is(true))
-      .height(view::Live::By(fn() { Some(ui::dmax(0.0, peek_header_height(state.get()) - 1.0)) }))
-      .padding(view::Live::Is((PEEK_HEADER_EDGE_PAD, 0.0, PEEK_HEADER_EDGE_PAD, 0.0)))
+      .height(view::Live::By(fn() {
+        let s = state.get()
+        Some(ui::dmax(0.0, peek_header_height(s) - peek_bar_divider(s)))
+      }))
+      .padding(view::Live::By(fn() {
+        let p = peek_bar_pad(state.get())
+        (p, 0.0, p, 0.0)
+      }))
       .lines_up(view::Live::Is(Some(view::Along::Middle)))
       .clips(view::Live::Is(true))
       .points(view::Live::Is(false))
 
-      // Left navigation cluster: back (x=10), forward (x=42), reload/stop (x=74).
+      // Left navigation cluster: back, forward, reload/stop (header: x=10, 42, 74; sheet: x=6, 42, 78).
       let _ = strip.box(fn(nav : view::View) -> Unit {
         let _ = nav
         .row(view::Live::Is(true))
         .rigid()
-        .gap(view::Live::Is(PEEK_HEADER_NAV_GAP))
+        .laid_nowhere(view::Live::By(fn() { !state.get().show_nav }))
+        .gap(view::Live::By(fn() { peek_bar_nav_gap(state.get()) }))
         .lines_up(view::Live::Is(Some(view::Along::Middle)))
         .points(view::Live::Is(false))
         build_peek_header_button(nav, state, fn(s) { s.back }, fn(_) { ICON_BACK }, false)
@@ -651,10 +700,17 @@ fn build_peek_header(parent : view::View, state : signals::Signal[PeekRailState]
         let _ = actions
         .row(view::Live::Is(true))
         .rigid()
-        .gap(view::Live::Is(PEEK_HEADER_ACTION_GAP))
+        .gap(view::Live::By(fn() { peek_bar_action_gap(state.get()) }))
         .lines_up(view::Live::Is(Some(view::Along::Middle)))
         .points(view::Live::Is(false))
-        build_peek_header_button(actions, state, fn(s) { s.expand }, fn(_) { "expand" }, false)
+        build_peek_header_button(
+          actions,
+          state,
+          fn(s) { s.expand },
+          fn(_) { "expand" },
+          false,
+          visible_by=fn() { state.get().show_expand },
+        )
         build_peek_header_button(
           actions,
           state,
@@ -667,10 +723,11 @@ fn build_peek_header(parent : view::View, state : signals::Signal[PeekRailState]
       })
     })
 
-    // Bottom 1pt hairline divider.
+    // Bottom 1pt hairline divider (header mode; the sheet's bar runs straight into the page, as Dia's).
     let _ = bar.box(fn(sep : view::View) -> Unit {
       let _ = sep
       .fills_across(view::Live::Is(true))
+      .laid_nowhere(view::Live::By(fn() { peek_bar_divider(state.get()) <= 0.0 }))
       .height(view::Live::Is(Some(1.0)))
       .shrink(view::Live::Is(0.0))
       .ground(view::Live::By(fn() { peek_header_divider(state.get()) }))
@@ -696,15 +753,18 @@ fn build_peek_legacy_rail(parent : view::View, state : signals::Signal[PeekRailS
   })
 }
 
-///| Mounts Peek's native GPU controls for `kind = "peek_rail"`: renders the unified 41pt header bar when
-///| `mode == "header"`, and safely falls back to the legacy vertical 3-disc rail for older hosts.
+///| Mounts Peek's native GPU controls for `kind = "peek_rail"`: the bar along the card's top when `mode` is "sheet"
+///| (Dia's) or "header" (v0.5.3's), else the vertical 3-disc rail of the hosts between.
 pub fn build_peek_rail(root : view::View, state : signals::Signal[PeekRailState]) -> Unit {
   let _ = root
   .fill()
   .ground(view::Live::Is(0L))
   .points(view::Live::Is(false))
   root.pick(
-    fn() { state.get().mode == "header" },
+    fn() {
+      let mode = state.get().mode
+      mode == "header" || mode == "sheet"
+    },
     fn(slot : view::View, is_header : Bool) -> Unit {
       if is_header {
         build_peek_header(slot, state)

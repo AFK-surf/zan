@@ -1,0 +1,203 @@
+import "lg"
+import "signals"
+import "ui"
+import "view"
+import "test_state"
+
+// Dia's bar (mode "sheet") as zan_peek_sheet_policy.h lays it out: every expected rect below is the one
+// ui/scripts/peek_sheet_policy_test.cc checks LayOutSheet for, to 0.0pt.
+
+fn sheet_state(
+  width~ : Double = 800.0,
+  dark~ : Bool = false,
+  show_nav~ : Bool = true,
+  show_expand~ : Bool = true,
+  show_split~ : Bool = true,
+) -> PeekRailState {
+  {
+    ..PeekRailState::empty(),
+    mode: "sheet",
+    dark,
+    width,
+    bar_height: PEEK_SHEET_HEIGHT,
+    host: "en.wikipedia.org",
+    path: "/wiki/Website",
+    url: "https://en.wikipedia.org/wiki/Website",
+    show_nav,
+    show_expand,
+    show_split,
+  }
+}
+
+fn sheet_hovered(s : PeekRailState) -> PeekRailState {
+  { ..s, back: PEEK_HOVER, forward: PEEK_HOVER, reload: PEEK_HOVER, expand: PEEK_HOVER, split: PEEK_HOVER, close: PEEK_HOVER }
+}
+
+fn sheet_case(state : signals::Signal[PeekRailState], w : Double) -> ui::Tester {
+  let t = ui::Tester::tree(fn(r : view::View) -> Unit { build_peek_rail(r, state) }, w=w, h=40.0, theme=lg::ui_theme, corners_held=false)
+  t.draw()
+  t.frames(10, ms=16.0)
+  t
+}
+
+// The filled 28pt-high button rects, left to right (the Confirm pill wider).
+fn sheet_buttons(t : ui::Tester) -> Array[(Double, Double, Double, Double, Int64)] {
+  let out : Array[(Double, Double, Double, Double, Int64)] = []
+  for r in t.drawn_rects() {
+    if r.3 >= 27.5 && r.3 <= 28.5 && r.2 >= 27.5 && r.4 != 0L {
+      out.push(r)
+    }
+  }
+  out
+}
+
+fn sheet_near(a : Double, b : Double) -> Bool {
+  let d = a - b
+  (if d < 0.0 { -d } else { d }) <= 0.1
+}
+
+fn sheet_expect_xs(t : ui::Tester, xs : Array[Double], what : String) -> Unit {
+  let b = sheet_buttons(t)
+  if b.length() != xs.length() {
+    panic("\{what}: expected \{xs.length()} buttons, got \{b.length()}")
+  }
+  for i, x in xs {
+    if !sheet_near(b[i].0, x) || !sheet_near(b[i].1, 6.0) || !sheet_near(b[i].3, 28.0) {
+      panic("\{what}: button \{i} expected at (\{x}, 6) 28 high, got (\{b[i].0}, \{b[i].1}, \{b[i].2}, \{b[i].3})")
+    }
+  }
+}
+
+fn sheet_expect_url(t : ui::Tester, x : Double, right : Double, what : String) -> Unit {
+  match t.rect_of("en.wikipedia.org") {
+    Some((ux, uy, uw, uh)) =>
+    if !sheet_near(ux, x) || ux + uw > right + 0.5 || uy < 0.0 || uy + uh > 40.0 {
+      panic("\{what}: address (\{ux}, \{uy}, \{uw}, \{uh}) must start at \{x} and end by \{right}")
+    }
+    None => panic("\{what}: the address is not drawn")
+  }
+}
+
+test "Peek sheet: Dia's 40pt bar, no divider, buttons 6pt in with 6pt corners, exactly where the host lays them" {
+  test_state::isolated(fn() {
+    let state = signals::signal(sheet_hovered(sheet_state()))
+    let t = sheet_case(state, 800.0)
+    let mut saw_bar = false
+    for r in t.drawn_rects() {
+      if sheet_near(r.0, 0.0) && sheet_near(r.1, 0.0) && sheet_near(r.2, 800.0) && sheet_near(r.3, 40.0) &&
+      r.4 == PEEK_HEADER_LIGHT_BG {
+        saw_bar = true
+      }
+      if sheet_near(r.3, 1.0) && r.2 > 100.0 {
+        panic("the sheet's bar draws no divider, got (\{r.0}, \{r.1}, \{r.2}, \{r.3})")
+      }
+    }
+    if !saw_bar {
+      panic("expected the 800x40 bar on the card's own ground")
+    }
+    let mut top_corners = false
+    let mut button_corners = 0
+    for c in t.drawn_rect_corners() {
+      let k = c.5
+      if sheet_near(c.2, 800.0) && sheet_near(c.3, 40.0) && sheet_near(k.0, 12.0) && sheet_near(k.1, 12.0) &&
+      sheet_near(k.2, 0.0) && sheet_near(k.3, 0.0) {
+        top_corners = true
+      }
+      if sheet_near(c.2, 28.0) && sheet_near(c.3, 28.0) && sheet_near(k.0, 6.0) && sheet_near(k.3, 6.0) {
+        button_corners += 1
+      }
+    }
+    if !top_corners || button_corners != 6 {
+      panic("bar corners 12/12/0/0 and six 6pt button corners (concentric: 12 - 6): \{top_corners}, \{button_corners}")
+    }
+    // LayOutSheet(1000, 760, split): back 6, forward 42, reload 78; expand 694, split 730, close 766.
+    sheet_expect_xs(t, [6.0, 42.0, 78.0, 694.0, 730.0, 766.0], "800pt card")
+    sheet_expect_url(t, 118.0, 682.0, "800pt card")
+
+    // No Split View: Open as Tab next to Close.
+    state.set(sheet_hovered(sheet_state(show_split=false)))
+    t.frames(2, ms=16.0)
+    sheet_expect_xs(t, [6.0, 42.0, 78.0, 730.0, 766.0], "no split")
+
+    // Confirm (host's close_extra 63.6 -> lround 64): Close widens to the left, the rest moves with it.
+    state.set({ ..sheet_hovered(sheet_state()), confirming: true, pill_gap: 8.0, pill_label: 55.6, pill_words: 50.0 })
+    t.frames(20, ms=16.0)
+    let b = sheet_buttons(t)
+    if b.length() != 6 || !sheet_near(b[5].0, 702.0) || !sheet_near(b[5].2, 92.0) || !sheet_near(b[4].0, 666.0) ||
+    !sheet_near(b[3].0, 630.0) {
+      panic("Confirm: close (702, 92 wide), split 666, expand 630")
+    }
+    if t.find("Confirm") is None {
+      panic("Confirm words must show in the pill")
+    }
+    t.dispose()
+  })
+}
+
+test "Peek sheet: what gives way as the card narrows matches the host (split, then navigation, then Open as Tab)" {
+  test_state::isolated(fn() {
+    // Card 296 (panel 320): no split; nav and expand kept, the address 96pt.
+    let state = signals::signal(sheet_hovered(sheet_state(width=296.0, show_split=false)))
+    let t = sheet_case(state, 296.0)
+    sheet_expect_xs(t, [6.0, 42.0, 78.0, 226.0, 262.0], "card 296")
+    sheet_expect_url(t, 118.0, 214.0, "card 296")
+    t.dispose()
+    // Card 295: the navigation gone, the address from 18.
+    let s2 = signals::signal(sheet_hovered(sheet_state(width=295.0, show_split=false, show_nav=false)))
+    let t2 = sheet_case(s2, 295.0)
+    sheet_expect_xs(t2, [225.0, 261.0], "card 295")
+    sheet_expect_url(t2, 18.0, 213.0, "card 295")
+    t2.dispose()
+    // Card 195: Close alone.
+    let s3 = signals::signal(sheet_hovered(sheet_state(width=195.0, show_split=false, show_nav=false, show_expand=false)))
+    let t3 = sheet_case(s3, 195.0)
+    sheet_expect_xs(t3, [161.0], "card 195")
+    sheet_expect_url(t3, 18.0, 149.0, "card 195")
+    t3.dispose()
+  })
+}
+
+test "Peek sheet: light and dark contrast_faults == 0, assert_shadow_clip, states, and the old modes untouched" {
+  test_state::isolated(fn() {
+    let state = signals::signal(sheet_state())
+    let t = sheet_case(state, 800.0)
+    t.assert_shadow_clip(sigma=2.5, include_viewport=true, label="peek sheet light")
+    let lf = t.contrast_faults()
+    if lf.length() != 0 {
+      panic("peek sheet light contrast_faults != 0: " + lf.join(" | "))
+    }
+    state.set({ ..sheet_state(), loading: true, back: PEEK_OFF, forward: PEEK_OFF, reload: PEEK_HOVER, expand: PEEK_FOCUS })
+    t.frames(10, ms=16.0)
+    let lh = t.contrast_faults()
+    if lh.length() != 0 {
+      panic("peek sheet light states contrast_faults != 0: " + lh.join(" | "))
+    }
+    state.set({ ..sheet_state(dark=true), back: PEEK_OFF, forward: PEEK_OFF, close: PEEK_PRESS | PEEK_HOVER, split: PEEK_HOVER })
+    t.frames(10, ms=16.0)
+    let mut dark_bg = false
+    for r in t.drawn_rects() {
+      if sheet_near(r.2, 800.0) && sheet_near(r.3, 40.0) && r.4 == PEEK_HEADER_DARK_BG {
+        dark_bg = true
+      }
+    }
+    if !dark_bg {
+      panic("dark bar on the card's dark ground #1B1D1F")
+    }
+    t.assert_shadow_clip(sigma=2.5, include_viewport=true, label="peek sheet dark")
+    let df = t.contrast_faults()
+    if df.length() != 0 {
+      panic("peek sheet dark contrast_faults != 0: " + df.join(" | "))
+    }
+    t.dispose()
+    // The v0.5.3 header and the rail keep their metrics.
+    let header = { ..PeekRailState::empty(), mode: "header" }
+    if peek_header_height(header) != PEEK_HEADER_HEIGHT || peek_bar_pad(header) != 10.0 || peek_bar_divider(header) != 1.0 ||
+    peek_bar_btn_radius(header) != 7.0 || peek_bar_nav_gap(header) != 4.0 || peek_bar_action_gap(header) != 6.0 {
+      panic("header mode metrics changed")
+    }
+    let sheet = { ..PeekRailState::empty(), mode: "sheet", bar_height: 0.0 }
+    if peek_header_height(sheet) != 40.0 || peek_bar_pad(sheet) != 6.0 || peek_bar_divider(sheet) != 0.0 {
+      panic("sheet metrics")
+    }
+  })
+}

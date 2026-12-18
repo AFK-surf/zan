@@ -693,7 +693,7 @@ printf '%s\\n' "$*" >> "$CXX_CALLS"
       address_anchor_policy.h arc_import_policy.h arc_import_extra_policy.h arc_import_passwords_policy.h
       arc_import_proprietary_policy.h boost_policy.h updater_policy.h webview_drag_policy.h
       download_policy.h split_drag_policy.h tab_batch_policy.h
-      tab_tearoff_policy.h peek_motion_policy.h peek_motion_policy.cc peek_rail_policy.h
+      tab_tearoff_policy.h peek_motion_policy.h peek_motion_policy.cc peek_sheet_policy.h peek_rail_policy.h
       peek_rail_lease.h essentials_policy.h pinned_tab_policy.h site_controls_policy.h
       space_theme_policy.h invar_mount.h
     `.trim().split(/\s+/).map((file) => {
