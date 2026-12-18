@@ -6,6 +6,21 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.5.7] - 2026-12-18
+
+### Added & Improved
+- **New Tab palette (#739)**: Unified the New Tab palette geometry and frosted glass, added Space selection, and labels results that live in another Space.
+- **Sidebar (#725, #730, #732, #733, #738)**: Switches Spaces on a horizontal mouse wheel, shows the tab close button without an enter animation, sharpens the active tab card’s contrast across themes, and sets tab titles, New Tab, Library and Create New at weight 500.
+- **Space theme editor (#728)**: Added trackpad scrolling and haptic feedback to the Space theme editor and the Space swipe.
+- **Address field (#737)**: Page actions take the field’s corner instead of a circle.
+- **Little Zan (#724)**: Breathes a load pill under the domain in place of the full-width loading line and quiets the Profile tag.
+- **Settings (#731)**: Names the Chromium Settings entry and adds it to the Command Bar.
+- **Updater & installer (#706, #710, #712, #713, #729)**: Moved the release scripts and CI to the Pion updater and deleted the Go updater, retired the NSIS installer and the WebUI update paths, packs the Windows SFX with zstd `v0.3.0` at level 19, and clears `com.apple.quarantine` after a verified macOS bundle swap.
+- **Website (#736, #740)**: Added the `/about` page and restored the Boost popover layout, font card padding and disabled key states.
+
+### Engine
+- Reuses the `0.5.6` `darwin-arm64` and `win32-x64` hosts on Chromium `160.0.8195.19` (`b67c1d17`) with Pion `ccda76fd` and Invar `8854b58d`; the Little Zan permission prompts (#723) and editable domain (#742) need the next host rebuild.
+
 ## [0.5.6] - 2026-12-17
 
 ### Added & Improved

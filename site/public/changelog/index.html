@@ -31,6 +31,26 @@
   </header>
 
   <main class="cl-list">
+    <article class="cl-entry" id="v0.5.7">
+      <div class="cl-meta">
+        <span class="cl-ver">v0.5.7</span>
+        <time class="cl-date" datetime="2026-12-18">December 18, 2026</time>
+        <span class="cl-chip">Chromium 160</span>
+      </div>
+      <h2 class="cl-summary">New Tab palette and sidebar polish, Space switching on the mouse wheel, pure Pion updater</h2>
+      <ul class="cl-items">
+        <li><strong>New Tab palette (#739)</strong>: Unified the New Tab palette geometry and frosted glass, added Space selection, and labels results that live in another Space.</li>
+        <li><strong>Sidebar (#725, #730, #732, #733, #738)</strong>: Switches Spaces on a horizontal mouse wheel, shows the tab close button without an enter animation, sharpens the active tab card’s contrast across themes, and sets tab titles, New Tab, Library and Create New at weight 500.</li>
+        <li><strong>Space theme editor (#728)</strong>: Added trackpad scrolling and haptic feedback to the Space theme editor and the Space swipe.</li>
+        <li><strong>Address field (#737)</strong>: Page actions take the field’s corner instead of a circle.</li>
+        <li><strong>Little Zan (#724)</strong>: Breathes a load pill under the domain in place of the full-width loading line and quiets the Profile tag.</li>
+        <li><strong>Settings (#731)</strong>: Names the Chromium Settings entry and adds it to the Command Bar.</li>
+        <li><strong>Updater &amp; installer (#706, #710, #712, #713, #729)</strong>: Moved the release scripts and CI to the Pion updater and deleted the Go updater, retired the NSIS installer and the WebUI update paths, packs the Windows SFX with zstd <code>v0.3.0</code> at level 19, and clears <code>com.apple.quarantine</code> after a verified macOS bundle swap.</li>
+        <li><strong>Website (#736, #740)</strong>: Added the <code>/about</code> page and restored the Boost popover layout, font card padding and disabled key states.</li>
+        <li><strong>Engine</strong>: Reuses the <code>0.5.6</code> <code>darwin-arm64</code> and <code>win32-x64</code> hosts on Chromium <code>160.0.8195.19</code> (<code>b67c1d17</code>) with Pion <code>ccda76fd</code> and Invar <code>8854b58d</code>; the Little Zan permission prompts (#723) and editable domain (#742) need the next host rebuild.</li>
+      </ul>
+    </article>
+
     <article class="cl-entry" id="v0.5.6">
       <div class="cl-meta">
         <span class="cl-ver">v0.5.6</span>
