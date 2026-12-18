@@ -211,7 +211,7 @@ fn rail_tab_of(model : ShellModel, id : String) -> ShellTabItem {
   }
 }
 
-///| One site tile of the rail: the 16pt icon (a spinner while it loads) centred on a 40 × 36 face. `rest` is its wash at
+///| One site tile of the rail: the 16pt icon (its skeleton while it loads) centred on a 40 × 36 face. `rest` is its wash at
 ///| rest (an Essential's), the selected card while `active`, `hover` washed in over either. In a Split View's card
 ///| (`paired`) the card is the selected one: the tile in focus takes the focused pane's wash instead, with no lift, and
 ///| the card's corner (its 2pt rim is too thin for a smaller concentric one).
@@ -286,7 +286,7 @@ fn rail_tile(
         .alpha(view::Live::By(fn() { if dimmed() { 0.55 } else { 1.0 } }))
         icon.pick(loading, fn(slot : view::View, is_loading : Bool) -> Unit {
           if is_loading {
-            shell_spinner(slot, model, SP_16)
+            shell_favicon_skeleton(slot, model, SP_16)
           } else {
             let _ = shell_favicon_tile(
               slot,

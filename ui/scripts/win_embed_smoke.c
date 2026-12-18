@@ -1182,7 +1182,7 @@ static int count_diff_pixels(const uint8_t* a, const uint8_t* b, int w, int h, i
 // Regression gate for invar#1180: hiding the only remaining sidebar surface while
 // another embedded surface ("toast") detaches drives win_closed()->tell_state()
 // to set app_visible()=false. Re-showing the sidebar child HWND must recover
-// app_visible() and resume autonomous shell_spinner repaints via WM_TIMER alone
+// app_visible() and resume autonomous loading-skeleton repaints via WM_TIMER alone
 // (zero fn_push, zero fn_tick, zero mouse/keyboard input).
 static int check_spinner_recovery_after_hidden_detach(
     const wchar_t* host_class,
