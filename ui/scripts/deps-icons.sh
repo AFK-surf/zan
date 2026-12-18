@@ -2,8 +2,10 @@
 # Writes the icon pack ui/packages/shell_ui and installer/ui draw their icons from: ui/deps/icon_pack and
 # installer/deps/icon_pack (both gitignored; fetch-deps.sh runs this).
 #
-#   bash ui/scripts/deps-icons.sh                  # default: Central Icons by Iconists (Zan's own builds)
-#   ZAN_ICONS=invar bash ui/scripts/deps-icons.sh  # the empty pack: invar's own MIT icons by the same names, no network
+#   bash ui/scripts/deps-icons.sh                      # default: SF Symbols on macOS, Central Icons on Windows/Linux
+#   ZAN_ICONS=central bash ui/scripts/deps-icons.sh    # Central Icons by Iconists (Zan's own builds)
+#   ZAN_ICONS=sfsymbols bash ui/scripts/deps-icons.sh  # Apple SF Symbols (macOS build host only)
+#   ZAN_ICONS=invar bash ui/scripts/deps-icons.sh      # the empty pack: invar's own MIT icons by the same names, no network
 #
 # Central Icons are licensed to AFK for its products (https://iconists.co/license): they may be drawn in Zan's own
 # builds, but the icons themselves must not be handed on. So they are never committed here: this script fetches the
@@ -15,7 +17,13 @@ ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 VER=1.2.31
 OUTLINED_SHA256=689659109abf03f0de5fd9dbc4bf8ad20403780229737a02f9305455e8257618
 FILLED_SHA256=e3f4b3ea0abb099b86474af691f6f0ba242d461b1c3c7303bcfc106407b0b84d
-MODE="${ZAN_ICONS:-central}"
+if [ -n "${ZAN_ICONS:-}" ]; then
+  MODE="$ZAN_ICONS"
+elif [ "$(uname -s)" = Darwin ]; then
+  MODE="sfsymbols"
+else
+  MODE="central"
+fi
 
 PY=""
 for c in python3 python; do
@@ -88,8 +96,18 @@ case "$MODE" in
     fi
     "$PY" -I "$ROOT/ui/scripts/gen_icon_pack.py" "$STAGE/pack" "$CACHE/outlined/package" "$CACHE/filled/package"
     ;;
+  sfsymbols)
+    if [ "$(uname -s)" != Darwin ]; then
+      echo "deps-icons: ZAN_ICONS=sfsymbols is only supported on macOS (Darwin)" >&2
+      exit 1
+    fi
+    [ -n "$PY" ] || { echo "deps-icons: ZAN_ICONS=sfsymbols needs Python 3.8+" >&2; exit 1; }
+    command -v swift >/dev/null 2>&1 || { echo "deps-icons: ZAN_ICONS=sfsymbols needs swift on macOS" >&2; exit 1; }
+    swift "$ROOT/ui/scripts/extract_sf_symbols.swift" "$ROOT/ui/scripts/icon_map_sf.txt" "$STAGE/sf_symbols.json"
+    "$PY" -I "$ROOT/ui/scripts/gen_icon_pack.py" --sfsymbols "$STAGE/pack" "$STAGE/sf_symbols.json"
+    ;;
   *)
-    echo "deps-icons: ZAN_ICONS must be central or invar, got $MODE" >&2
+    echo "deps-icons: ZAN_ICONS must be central, sfsymbols, or invar, got $MODE" >&2
     exit 1
     ;;
 esac
@@ -119,5 +137,10 @@ publish() {
   rm -rf "$old"
 }
 publish "$ROOT/ui/deps/icon_pack"
-publish "$ROOT/installer/deps/icon_pack"
-echo "deps-icons: ui/deps/icon_pack, installer/deps/icon_pack ($MODE)"
+if [ "$MODE" = sfsymbols ]; then
+  # Apple SF Symbols are licensed strictly for Apple platforms; never write them into Windows-only installer/deps.
+  echo "deps-icons: ui/deps/icon_pack ($MODE)"
+else
+  publish "$ROOT/installer/deps/icon_pack"
+  echo "deps-icons: ui/deps/icon_pack, installer/deps/icon_pack ($MODE)"
+fi

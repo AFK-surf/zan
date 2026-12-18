@@ -1,6 +1,11 @@
 """Optical alignment regression tests for ui/scripts/gen_icon_pack.py and ui/scripts/icon_map.txt."""
 import importlib.util
+import json
 import math
+import shutil
+import statistics
+import subprocess
+import sys
 import tarfile
 import tempfile
 import unittest
@@ -176,6 +181,85 @@ class IconOpticalAlignmentTest(unittest.TestCase):
                             0.55,
                             f"{name} ({comp}): {axis} drift d_box={d_box:+.2f}, d_mass={d_mass:+.2f}",
                         )
+
+
+    def test_sf_icon_map_matches_central_names_and_styles(self):
+        central = gen_icon_pack.read_map()
+        sf = gen_icon_pack.read_sf_map()
+        self.assertEqual([(n, s) for n, _, s in sf], [(n, s) for n, _, s in central])
+
+    def test_calibrate_sf_weights_preserves_proportions_and_fits_frame(self):
+        # Compact symbol (16x16 raw) stays smaller than a full 22x22 symbol (never stretched up to fill).
+        small = {w: [([(_rect_outline(0.0, 0.0, 16.0, 16.0), True)], True, False, False, 1.0)] for w in gen_icon_pack.SF_WEIGHTS}
+        large = {w: [([(_rect_outline(0.0, 0.0, 22.0, 22.0), True)], True, False, False, 1.0)] for w in gen_icon_pack.SF_WEIGHTS}
+        cal_small = gen_icon_pack.calibrate_sf_weights(small, "outlined")
+        cal_large = gen_icon_pack.calibrate_sf_weights(large, "outlined")
+        ms = gen_icon_pack.measure_layers(cal_small["regular"])
+        ml = gen_icon_pack.measure_layers(cal_large["regular"])
+        self.assertLess(ms["max_dim"], ml["max_dim"] - 2.0)
+        self.assertAlmostEqual(ms["cx"], 12.0, delta=0.05)
+        self.assertAlmostEqual(ms["cy"], 12.0, delta=0.05)
+        # Oversized wide symbol (32x18 raw) clamps cleanly into [2.0, 22.0] across all 4 weights.
+        wide = {w: [([(_rect_outline(-2.0, 0.0, 30.0, 18.0), True)], True, False, False, 1.0)] for w in gen_icon_pack.SF_WEIGHTS}
+        cal_wide = gen_icon_pack.calibrate_sf_weights(wide, "filled")
+        for w in gen_icon_pack.SF_WEIGHTS:
+            mw = gen_icon_pack.measure_layers(cal_wide[w])
+            self.assertGreaterEqual(mw["min_x"], gen_icon_pack.OPTICAL_FRAME_MIN)
+            self.assertLessEqual(mw["max_x"], gen_icon_pack.OPTICAL_FRAME_MAX)
+            self.assertGreaterEqual(mw["min_y"], gen_icon_pack.OPTICAL_FRAME_MIN)
+            self.assertLessEqual(mw["max_y"], gen_icon_pack.OPTICAL_FRAME_MAX)
+            self.assertLessEqual(mw["max_dim"], gen_icon_pack.OPTICAL_MAX_SPAN)
+
+    @unittest.skipUnless(sys.platform == "darwin" and shutil.which("swift"), "SF Symbols extraction runs on macOS")
+    def test_sf_symbols_scale_calibration_and_fill_ratio_audit(self):
+        # Extract all 172 mapped SF Symbols across 4 weights and verify:
+        # 1. Global scale keeps the 8-icon baseline median max_dim within <= 5% of Central Icons (18.0).
+        # 2. Every symbol x weight has healthy filled-area/bbox-area ratio (catches broken SMask cutouts like ladybug.fill).
+        with tempfile.TemporaryDirectory() as td:
+            sf_json = Path(td) / "sf.json"
+            subprocess.run(
+                ["swift", str(SCRIPTS / "extract_sf_symbols.swift"), str(SCRIPTS / "icon_map_sf.txt"), str(sf_json)],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            syms = json.loads(sf_json.read_text(encoding="utf-8"))["symbols"]
+        sf_rows = gen_icon_pack.read_sf_map()
+        sf_by_name = {n: (sym, st) for n, sym, st in sf_rows}
+
+        bench = ("plus", "close", "chevron-left", "arrow-left", "refresh", "panel-left", "search", "trash")
+        central_target_median = 18.0
+        sf_dims = []
+        for n in bench:
+            sym, st = sf_by_name[n]
+            raw_w = {w: gen_icon_pack._sf_layers_from_svg(syms[sym][w]) for w in gen_icon_pack.SF_WEIGHTS}
+            cal = gen_icon_pack.calibrate_sf_weights(raw_w, st)
+            sf_dims.append(gen_icon_pack.measure_layers(cal["regular"])["max_dim"])
+        sf_median = statistics.median(sf_dims)
+        rel_diff = abs(sf_median - central_target_median) / central_target_median
+        self.assertLessEqual(
+            rel_diff,
+            0.05,
+            f"SF baseline median {sf_median:.3f} differs from Central {central_target_median:.3f} by {rel_diff * 100:.2f}% (> 5%)",
+        )
+
+        # Fill-ratio guard across all 172 x 4 icons:
+        # Filled solid icons must have area/bbox >= 0.22 (except wireframe-only SF glyphs without .fill),
+        # and outlined icons >= 0.08. Specifically assert ladybug.fill (regression test for SMask overwrite) >= 0.40.
+        wireframe_filled_allow = {
+            "command-filled", "globe-filled", "search-filled", "sidebar-filled", "sparkles-filled",
+            "window-filled", "git-filled", "laptop-filled", "fingerprint-filled", "headphones-filled",
+        }
+        for name, sym, style in sf_rows:
+            for w in gen_icon_pack.SF_WEIGHTS:
+                layers = gen_icon_pack._sf_layers_from_svg(syms[sym][w])
+                m = gen_icon_pack.measure_layers(layers)
+                area = abs(sum(gen_icon_pack._poly_area_centroid(pts)[0] for ol, _, _, _, _ in layers for pts, _ in ol))
+                ratio = area / max(1e-6, m["w"] * m["h"])
+                if name == "bug-filled":
+                    self.assertGreaterEqual(ratio, 0.40, f"bug-filled ({sym}, {w}) fill ratio {ratio:.3f} < 0.40 (SMask cutout regression)")
+                floor = 0.08 if (style == "outlined" or name in wireframe_filled_allow) else 0.22
+                self.assertGreaterEqual(ratio, floor, f"{name} ({sym}, {w}) fill ratio {ratio:.3f} < {floor}")
 
 
 if __name__ == "__main__":

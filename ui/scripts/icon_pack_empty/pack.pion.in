@@ -20,3 +20,8 @@ pub fn pack_shapes(name : String, scale : Double, ink : Int64, width : Double) -
   let _ = (name, scale, ink, width)
   None
 }
+
+pub fn pack_shapes_weighted(name : String, scale : Double, ink : Int64, width : Double, weight : Int) -> Option[Array[paint::Shape]] {
+  let _ = (name, scale, ink, width, weight)
+  None
+}

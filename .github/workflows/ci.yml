@@ -1261,15 +1261,6 @@ jobs:
             ui/deps/pion
           key: zan-native-deps-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.deps.outputs.invar_rev }}-${{ steps.deps.outputs.pion_rev }}
 
-      # Central Icons' two npm archives (deps-icons.sh checks their SHA-256 before every use): main saves them once
-      # per deps-icons.sh revision, so no other run goes to npm.
-      - name: Restore Central Icons archives
-        id: central-icons
-        uses: actions/cache/restore@v4
-        with:
-          path: ui/deps/icon_pack_src
-          key: zan-central-icons-v1-${{ runner.os }}-${{ hashFiles('ui/scripts/deps-icons.sh') }}
-
       - name: Checkout pinned Invar
         run: |
           set -euo pipefail
@@ -1282,14 +1273,6 @@ jobs:
           CLANG_ID="$(clang --version | head -n 1 | tr -cs 'A-Za-z0-9._-' '-' | sed 's/-$//')"
           SDK_ID="$(xcrun --show-sdk-version 2>/dev/null || echo unknown)"
           echo "MACOS_TC_ID=${CLANG_ID}-sdk${SDK_ID}" >> "$GITHUB_ENV"
-
-      - name: Save Central Icons archives (main only)
-        id: central-icons-save
-        if: github.ref == 'refs/heads/main' && steps.central-icons.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
-        with:
-          path: ui/deps/icon_pack_src
-          key: ${{ steps.central-icons.outputs.cache-primary-key }}
 
       - name: Save pinned Invar and Pion std (main only)
         id: native-deps-save
@@ -1307,7 +1290,7 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: ${{ runner.temp }}/pion-cas
-          key: zan-macos-ui-pion-cas-v2-${{ env.MACOS_TC_ID }}-${{ steps.deps.outputs.pion_rev }}-${{ steps.deps.outputs.invar_rev }}-${{ hashFiles('ui/packages/**', 'updater/pion/**', 'ui/scripts/deps-icons.sh', 'ui/scripts/gen_icon_pack.py', 'ui/scripts/icon_map.txt', 'ui/scripts/icon_pack_empty/**') }}
+          key: zan-macos-ui-pion-cas-v2-${{ env.MACOS_TC_ID }}-${{ steps.deps.outputs.pion_rev }}-${{ steps.deps.outputs.invar_rev }}-${{ hashFiles('ui/packages/**', 'updater/pion/**', 'ui/scripts/deps-icons.sh', 'ui/scripts/gen_icon_pack.py', 'ui/scripts/icon_map.txt', 'ui/scripts/icon_map_sf.txt', 'ui/scripts/extract_sf_symbols.swift', 'ui/scripts/icon_pack_empty/**') }}
           restore-keys: |
             zan-macos-ui-pion-cas-v2-${{ env.MACOS_TC_ID }}-${{ steps.deps.outputs.pion_rev }}-${{ steps.deps.outputs.invar_rev }}-
             zan-macos-ui-pion-cas-v2-${{ env.MACOS_TC_ID }}-${{ steps.deps.outputs.pion_rev }}-

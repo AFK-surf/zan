@@ -837,7 +837,7 @@ printf '%s\\n' "$*" >> "$CXX_CALLS"
       env: { ...fetchEnv, ZAN_ICONS: "nope" },
     });
     assert.notEqual(badIcons.status, 0);
-    assert.match(`${badIcons.stdout}\n${badIcons.stderr}`, /ZAN_ICONS must be central or invar/);
+    assert.match(`${badIcons.stdout}\n${badIcons.stderr}`, /ZAN_ICONS must be central, sfsymbols, or invar/);
 
     // Clean fresh clone with rev == remote HEAD (invarShaV2 = v2) -> succeeds with v2 files checked out
     fs.rmSync(invarDir, { recursive: true, force: true });

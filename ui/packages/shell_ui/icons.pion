@@ -1,7 +1,8 @@
 ///| Vector icon catalog for Zan's native GPU shell UI (adapted from Farview shell_ui, MIT).
-///| Every icon is drawn through `shell_icon_shapes`: from the icon pack `ui/deps/icon_pack` (Central Icons by
-///| Iconists in Zan's own builds, `bash ui/scripts/deps-icons.sh`), else from invar's open `packages/icons` by the
-///| same name. Outlined is the default; a `<name>-filled` marks a state or a selection (ui/scripts/icon_map.txt).
+///| Every icon is drawn through `shell_icon_shapes`: from the icon pack `ui/deps/icon_pack` (Apple SF Symbols on
+///| macOS and Central Icons by Iconists on Windows/Linux in Zan's own builds, `bash ui/scripts/deps-icons.sh`), else
+///| from invar's open `packages/icons` by the same name. Outlined is the default; a `<name>-filled` marks a state or
+///| a selection (ui/scripts/icon_map.txt, ui/scripts/icon_map_sf.txt).
 ///| Never call `icons::icon_node` / `icons::Icon` / `icons::icon_shapes` directly in shell_ui.
 
 import "dmath"
@@ -103,7 +104,7 @@ pub fn shell_icon_names() -> Array[String] {
   names
 }
 
-///| The name of the icon pack this build draws: "central" or "invar".
+///| The name of the icon pack this build draws: "sfsymbols", "central", or "invar".
 pub fn shell_icon_pack() -> String {
   icon_pack::pack_name()
 }
@@ -118,14 +119,14 @@ pub fn shell_icon_shapes(
   if !(size > 0.0) {
     return []
   }
-  let w = match weight {
-    Thin => 1.35
-    Regular => 1.75
-    Medium => 2.0
-    Semibold => 2.25
+  let (w, weight_idx) = match weight {
+    Thin => (1.35, 0)
+    Regular => (1.75, 1)
+    Medium => (2.0, 2)
+    Semibold => (2.25, 3)
   }
   let scale = size / 24.0
-  match icon_pack::pack_shapes(name, scale, ink, ui::dmax(1.0, w * icon_pack::pack_stroke_ratio() * scale)) {
+  match icon_pack::pack_shapes_weighted(name, scale, ink, ui::dmax(1.0, w * icon_pack::pack_stroke_ratio() * scale), weight_idx) {
     Some(shapes) => return shapes
     None => ()
   }

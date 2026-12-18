@@ -27,6 +27,7 @@ INPUTS = ("ui/deps.env", "installer/deps.env", "updater/pion/pion.toml", "update
 # inputs, so unrelated commits do not invalidate every cache on main.
 UPDATER_PATHS = ("updater/",)
 ICON_PACK_PATHS = ("ui/scripts/deps-icons.sh", "ui/scripts/gen_icon_pack.py", "ui/scripts/icon_map.txt",
+                   "ui/scripts/icon_map_sf.txt", "ui/scripts/extract_sf_symbols.swift",
                    "ui/scripts/icon_pack_empty/")
 GROUP_PATHS = {
     "updater": UPDATER_PATHS,

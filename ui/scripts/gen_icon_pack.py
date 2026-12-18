@@ -2,11 +2,12 @@
 """Write the icon pack package (ui/deps/icon_pack, gitignored) that ui/packages/shell_ui and installer/ui draw from.
 
     python3 ui/scripts/gen_icon_pack.py OUT_DIR OUTLINED_DIR FILLED_DIR  # Central Icons, from the unpacked npm packages
+    python3 ui/scripts/gen_icon_pack.py --sfsymbols OUT_DIR SF_JSON      # Apple SF Symbols, macOS build host only
     (the empty pack, invar's own icons, is ui/scripts/icon_pack_empty/, copied by ui/scripts/deps-icons.sh)
 
-Adapted from AFK-surf/farview tools/gen_icon_pack.py (MIT). Only the names in ui/scripts/icon_map.txt are taken from
-the Central Icons packages: their license (Iconists) allows the icons in an end product but not handing the set on,
-so the generated source must never be committed. ui/scripts/deps-icons.sh calls this; see its header.
+Adapted from AFK-surf/farview tools/gen_icon_pack.py (MIT). Only the names in ui/scripts/icon_map.txt (or
+ui/scripts/icon_map_sf.txt) are generated: neither set may be redistributed as standalone icons, so the generated
+source must never be committed. ui/scripts/deps-icons.sh calls this; see its header.
 """
 import json
 import math
@@ -26,6 +27,24 @@ OPTICAL_HULL_MAX_FILLED = 18.4
 OPTICAL_FLOOR_MAX = 16.0
 OPTICAL_SCALE_MIN = 0.83
 OPTICAL_SCALE_MAX = 1.16
+
+# Uniform global scale applied to SF Symbols extracted at 20pt before optical frame clamping:
+# calibrated so the 8-icon baseline (plus, close, chevron-left, arrow-left, refresh, panel-left, search, trash)
+# matches Central Icons' 18.0 median max_dim on the 24x24 grid within <= 5% while preserving relative proportions.
+SF_GLOBAL_SCALE = 0.96
+SF_WEIGHTS = ("light", "regular", "medium", "semibold")
+
+
+def read_sf_map():
+    rows = []
+    for line in (ROOT / "ui/scripts/icon_map_sf.txt").read_text(encoding="utf-8").splitlines():
+        line = line.split("#", 1)[0].split()
+        if line:
+            name, sym, style = line
+            if style not in ("outlined", "filled"):
+                raise SystemExit(f"icon_map_sf.txt: {name}: style must be outlined or filled")
+            rows.append((name, sym, style))
+    return rows
 
 
 def read_map():
@@ -501,6 +520,88 @@ def calibrate_layers(layers, style):
     return out
 
 
+def calibrate_sf_weights(weight_layers, style):
+    """Normalize a 4-weight SF Symbol family onto the 24x24 optical frame while preserving relative proportions.
+
+    All 4 weights (light, regular, medium, semibold) share the same global scale (`SF_GLOBAL_SCALE`) and the same
+    optical scale/centering derived from `regular`, so symbols keep Apple's designed relative sizes (no per-icon
+    stretching) and switching weight never shifts the glyph. Only oversized symbols (e.g. wide slash/laptop glyphs)
+    are scaled down to fit `[OPTICAL_FRAME_MIN, OPTICAL_FRAME_MAX]` and `OPTICAL_HULL_MAX_*`.
+    """
+    reg0 = weight_layers["regular"]
+    m_reg0 = measure_layers(reg0)
+    if m_reg0["max_dim"] <= 1e-6:
+        return weight_layers
+    hull_max = OPTICAL_HULL_MAX_OUTLINED if style == "outlined" else OPTICAL_HULL_MAX_FILLED
+
+    # 1. Apply uniform global scale and center Regular on (12, 12) for all 4 weights.
+    cx0, cy0 = m_reg0["cx"], m_reg0["cy"]
+    base = {
+        w: _transform_layers(layers, cx0, cy0, SF_GLOBAL_SCALE, 12.0 - cx0, 12.0 - cy0)
+        for w, layers in weight_layers.items()
+    }
+    m_reg = measure_layers(base["regular"])
+
+    # 2. Only shrink (never enlarge) if Regular exceeds OPTICAL_MAX_SPAN or hull_max.
+    def solve_feasible(layers, cx, cy, metric_key, target, lo, hi):
+        for _ in range(24):
+            mid = 0.5 * (lo + hi)
+            if measure_layers(_transform_layers(layers, cx, cy, mid, 0.0, 0.0))[metric_key] <= target:
+                lo = mid
+            else:
+                hi = mid
+        return lo
+
+    s = 1.0
+    if m_reg["max_dim"] > OPTICAL_MAX_SPAN:
+        s = min(s, solve_feasible(base["regular"], m_reg["cx"], m_reg["cy"], "max_dim", OPTICAL_MAX_SPAN, 0.1, 1.0))
+    if m_reg["hull_d"] > hull_max:
+        s = min(s, solve_feasible(base["regular"], m_reg["cx"], m_reg["cy"], "hull_d", hull_max, 0.1, 1.0))
+
+    reg_s = base["regular"] if s == 1.0 else _transform_layers(base["regular"], m_reg["cx"], m_reg["cy"], s, 0.0, 0.0)
+    ms = measure_layers(reg_s)
+
+    def soft_axis_shift(c_v, m_v):
+        d_box = c_v - 12.0
+        d_mass = m_v - 12.0
+        if d_box * d_mass > 0.0:
+            raw = -0.5 * (d_box + d_mass)
+            shift = max(-d_box, min(0.0, raw)) if d_box > 0.0 else min(-d_box, max(0.0, raw))
+        else:
+            shift = 0.0
+        return 0.0 if abs(shift) < 0.02 else shift
+
+    tx = _clamp_axis_shift(ms["min_x"], ms["max_x"], ms["cx"], soft_axis_shift(ms["cx"], ms["mass_cx"]))
+    ty = _clamp_axis_shift(ms["min_y"], ms["max_y"], ms["cy"], soft_axis_shift(ms["cy"], ms["mass_cy"]))
+
+    # 3. Apply shared (s, tx, ty) to all weights, then enforce hard [2.0, 22.0] frame per weight.
+    result = {}
+    for w, layers in base.items():
+        cand = _transform_layers(layers, m_reg["cx"], m_reg["cy"], s, tx, ty)
+        mc = measure_layers(cand)
+        if not _fits_frame(mc):
+            if mc["w"] <= OPTICAL_MAX_SPAN and mc["h"] <= OPTICAL_MAX_SPAN:
+                adj_x = max(0.0, OPTICAL_FRAME_MIN - mc["min_x"]) - max(0.0, mc["max_x"] - OPTICAL_FRAME_MAX)
+                adj_y = max(0.0, OPTICAL_FRAME_MIN - mc["min_y"]) - max(0.0, mc["max_y"] - OPTICAL_FRAME_MAX)
+                cand = _transform_layers(cand, 12.0, 12.0, 1.0, adj_x, adj_y)
+                mc = measure_layers(cand)
+            if not _fits_frame(mc):
+                lo, hi = 0.1, 1.0
+                for _ in range(28):
+                    mid = 0.5 * (lo + hi)
+                    trial = _transform_layers(cand, mc["cx"], mc["cy"], mid, 12.0 - mc["cx"], 12.0 - mc["cy"])
+                    if _fits_frame(measure_layers(trial)):
+                        lo = mid
+                    else:
+                        hi = mid
+                cand = _transform_layers(cand, mc["cx"], mc["cy"], lo, 12.0 - mc["cx"], 12.0 - mc["cy"])
+                mc = measure_layers(cand)
+            if not _fits_frame(mc):
+                raise ValueError(f"SF symbol ({w}) failed to fit [{OPTICAL_FRAME_MIN}, {OPTICAL_FRAME_MAX}]")
+        result[w] = cand
+    return result
+
+
 # ---- Central Icons React modules ------------------------------------------------------------------------------------
 
 ELEMENT = re.compile(r'createElement\("([a-z]+)",\{([^{}]*)\}')
@@ -626,8 +727,107 @@ def generate(out, outlined, filled):
         lines.append(f'    "{name}" => Some([')
         lines += pion_shapes(layers)
         lines.append("    ])")
-    lines += ["    _ => None", "  }", "}", ""]
+    lines += [
+        "    _ => None",
+        "  }",
+        "}",
+        "",
+        "pub fn pack_shapes_weighted(name : String, scale : Double, ink : Int64, width : Double, weight : Int) -> Option[Array[paint::Shape]] {",
+        "  let _ = weight",
+        "  pack_shapes(name, scale, ink, width)",
+        "}",
+        "",
+    ]
     write_lf(src / "pack.pion", "\n".join(lines))
+
+
+def _sf_layers_from_svg(d):
+    outlines = parse_path(d, Outlines())
+    outlines = [(pts, True) for pts, _ in outlines if len(pts) >= 3]
+    if not outlines:
+        raise ValueError("empty SF symbol path")
+    return [(outlines, True, False, False, 1.0)]
+
+
+def generate_sfsymbols(out, sf_json_path):
+    src = out / "src"
+    src.mkdir(parents=True, exist_ok=True)
+    write_lf(
+        out / "pion.toml",
+        '[package]\nname = "icon_pack"\nversion = "0.1.0"\n'
+        + 'license = "LicenseRef-Apple-SF-Symbols"\n'
+        + '\n[dependencies]\npaint = { path = "../invar/packages/paint" }\n'
+    )
+    payload = json.loads(Path(sf_json_path).read_text(encoding="utf-8"))
+    sym_data = payload["symbols"]
+    rows = read_sf_map()
+
+    # Calibrate each (name, sym, style) across all 4 weights.
+    calibrated = {}
+    for name, sym, style in rows:
+        if sym not in sym_data:
+            raise SystemExit(f"{name} ({sym}): missing from {sf_json_path}")
+        try:
+            raw_weights = {w: _sf_layers_from_svg(sym_data[sym][w]) for w in SF_WEIGHTS}
+            calibrated[name] = calibrate_sf_weights(raw_weights, style)
+        except (ValueError, KeyError) as error:
+            raise SystemExit(f"{name} ({sym}, {style}): {error}")
+
+    pack_lines = [
+        HEADER,
+        "// Apple SF Symbols (macOS build host only, generated via SwiftUI ImageRenderer + CoreGraphics PDF scanner):",
+        "// licensed by Apple strictly for software running on Apple platforms; never committed. Names: ui/scripts/icon_map_sf.txt.",
+        'import "paint"',
+        "",
+        COMMON,
+        'pub fn pack_name() -> String {\n  "sfsymbols"\n}',
+        "",
+        "/// SF Symbols are filled outlines (no stroke scaling needed); ratio is 1.0 so stroke-based weight selection matches.",
+        "pub fn pack_stroke_ratio() -> Double {\n  1.0\n}",
+        "",
+        "pub fn pack_names() -> Array[String] {",
+        "  [",
+        *[f"    {json.dumps(n)}," for n, _, _ in rows],
+        "  ]",
+        "}",
+        "",
+        "pub fn pack_shapes_weighted(name : String, scale : Double, ink : Int64, width : Double, weight : Int) -> Option[Array[paint::Shape]] {",
+        "  let _ = width",
+        "  match weight {",
+        "    0 => pack_shapes_light(name, scale, ink)",
+        "    1 => pack_shapes_regular(name, scale, ink)",
+        "    2 => pack_shapes_medium(name, scale, ink)",
+        "    _ => pack_shapes_semibold(name, scale, ink)",
+        "  }",
+        "}",
+        "",
+        "pub fn pack_shapes(name : String, scale : Double, ink : Int64, width : Double) -> Option[Array[paint::Shape]] {",
+        "  let w_idx = if scale > 0.0 {",
+        "    let stroke_24 = width / scale",
+        "    if stroke_24 < 1.55 { 0 } else if stroke_24 < 1.875 { 1 } else if stroke_24 < 2.125 { 2 } else { 3 }",
+        "  } else {",
+        "    1",
+        "  }",
+        "  pack_shapes_weighted(name, scale, ink, width, w_idx)",
+        "}",
+        "",
+    ]
+    write_lf(src / "pack.pion", "\n".join(pack_lines))
+
+    for w in SF_WEIGHTS:
+        w_lines = [
+            HEADER,
+            'import "paint"',
+            "",
+            f"fn pack_shapes_{w}(name : String, scale : Double, ink : Int64) -> Option[Array[paint::Shape]] {{",
+            "  match name {",
+        ]
+        for name, _, _ in rows:
+            w_lines.append(f'    "{name}" => Some([')
+            w_lines += pion_shapes(calibrated[name][w])
+            w_lines.append("    ])")
+        w_lines += ["    _ => None", "  }", "}", ""]
+        write_lf(src / f"weight_{w}.pion", "\n".join(w_lines))
 
 
 if __name__ == "__main__":
@@ -640,6 +840,8 @@ if __name__ == "__main__":
                     raise SystemExit(f"Invalid icon component: {comp}")
             write_lf(Path(sys.argv[2]) / (style + ".list"),
                      "".join(f"package/{comp}/index.mjs\n" for comp in components))
+    elif len(sys.argv) == 4 and sys.argv[1] == "--sfsymbols":
+        generate_sfsymbols(Path(sys.argv[2]), Path(sys.argv[3]))
     elif len(sys.argv) == 4:
         generate(Path(sys.argv[1]), Path(sys.argv[2]), Path(sys.argv[3]))
     else:

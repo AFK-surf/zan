@@ -277,8 +277,8 @@ jobs:
           set -euo pipefail
           chmod +x "$PIONC" "$PION_QBE"
           bash ui/scripts/fetch-deps.sh
-          # A release draws Central Icons, never the empty invar pack (ZAN_ICONS=invar)
-          grep -q '"central"' ui/deps/icon_pack/src/pack.pion || { echo "ui/deps/icon_pack is not Central Icons" >&2; exit 1; }
+          # A macOS release draws Apple SF Symbols, never the empty invar pack (ZAN_ICONS=invar)
+          grep -q '"sfsymbols"' ui/deps/icon_pack/src/pack.pion || { echo "ui/deps/icon_pack is not SF Symbols" >&2; exit 1; }
           bash ui/scripts/verify-native-ui.sh
 
       - name: Import AFK Developer ID signing keychain
