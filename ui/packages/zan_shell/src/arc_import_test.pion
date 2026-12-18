@@ -1784,3 +1784,121 @@ test "Import from Safari: source picker with icon, Full Disk Access guidance, bo
     t_otr.dispose()
   })
 }
+
+let ai_chrome_extdata_found : String = "{\"sourceId\":\"chrome\",\"sourceName\":\"Chrome\",\"profile\":\"Default\",\"profileName\":\"Personal\",\"hasArcData\":false,\"bookmarks\":42,\"history\":318,\"settings\":4,\"extensionDataAvailable\":true,\"platform\":\"windows\",\"isDefaultBrowser\":false,\"extensions\":[{\"id\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"name\":\"1Password\"},{\"id\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"name\":\"uBlock Origin Lite\"},{\"id\":\"cccccccccccccccccccccccccccccccc\",\"name\":\"Refined GitHub\"}]}"
+
+test "Import Chromium extension data: all success, partial failure, already installed skipped, private hidden, no internal codes" {
+  with_zan_test_globals(fn() {
+    let assert_no_ext_internal = fn(t : ui::Tester, tag : String) {
+      for raw in ["extension_data_permission_denied", "extension_data_copy_failed", "extension_data_read_failed",
+          "extension_data_source_newer", "extension_data_source_version_unknown", "indexed_db_source_newer",
+          "extension_data_busy", "extensions_unavailable", "profile_not_ready"] {
+        debug_assert(t.find_last(raw) is None, tag + ": internal code leaked: " + raw)
+      }
+    }
+
+    // 1. All success (light & dark): Done summary sentence shows extensions + data count (no duplicate Extensions card).
+    let mut id = 21400
+    for dark in [false, true] {
+      id += 1
+      let tone = if dark { "dark" } else { "light" }
+      let calls : Array[(String, String)] = []
+      let (store, t) = ai_modal(id, dark, calls, found=ai_chrome_extdata_found)
+      debug_assert(store.arc_import.get().ext_data_available, tone + ": scan reports extensionDataAvailable")
+      t.click(.Button, label="Import")
+      t.run_for(200.0)
+      ai_answer(store, "arcImportRun", true, "{\"bookmarks\":42,\"history\":318,\"settings\":4}")
+      t.run_for(250.0)
+      t.click(.Button, label="Continue")
+      t.run_for(250.0)
+      debug_assert(t.find_last("Bring your extensions with you") is Some(_), tone + ": extensions step")
+      t.click(.Button, label="Install extensions")
+      t.run_for(200.0)
+      debug_assert(ai_calls(calls, "arcImportExtensions").length() == 1, tone + ": arcImportExtensions invoked")
+      // Pending copy appears immediately on Done page before host replies (prevents layout jump).
+      debug_assert(t.find_last("Imported 42 bookmarks · 318 history items · 4 settings. Installing 3 extensions…") is Some(_), tone + ": pending sentence before reply")
+      ai_answer(store, "arcImportExtensions", true,
+        "{\"queued\":12,\"extensionDataImported\":9,\"extensionDataSkippedInstalled\":0,\"extensionDataSkippedExisting\":0,\"extensionDataSkipped\":0,\"extensionDataFailed\":0,\"extensionDataLimitReached\":false}")
+      t.run_for(250.0)
+      debug_assert(t.query(.Group, label="Extensions: done") is None, tone + ": no extra Extensions card on Done page")
+      debug_assert(t.find_last("Imported 42 bookmarks · 318 history items · 4 settings. Installing 12 extensions, 9 with their saved data.") is Some(_), tone + ": done summary sentence")
+      assert_no_ext_internal(t, "extdata-ok-" + tone)
+      ai_audit(t, "import-extdata-ok-" + tone)
+      t.dispose()
+    }
+
+    // 2. Partial failure (light & dark): plain-language sentence, zero internal codes.
+    for dark in [false, true] {
+      id += 1
+      let tone = if dark { "dark" } else { "light" }
+      let calls : Array[(String, String)] = []
+      let (store, t) = ai_modal(id, dark, calls, found=ai_chrome_extdata_found)
+      t.click(.Button, label="Import")
+      ai_answer(store, "arcImportRun", true, "{\"bookmarks\":42,\"history\":318,\"settings\":4}")
+      t.run_for(200.0)
+      t.click(.Button, label="Continue")
+      t.run_for(200.0)
+      t.click(.Button, label="Install extensions")
+      ai_answer(store, "arcImportExtensions", true,
+        "{\"queued\":12,\"extensionDataImported\":7,\"extensionDataFailed\":2,\"extensionDataError\":\"extension_data_copy_failed\"}")
+      t.run_for(250.0)
+      debug_assert(t.query(.Group, label="Extensions: partial") is None, tone + ": no extra Extensions card on Done page")
+      debug_assert(t.find_last("Imported 42 bookmarks · 318 history items · 4 settings. Installing 12 extensions, 7 with their saved data. Some extension data couldn’t be copied.") is Some(_), tone + ": partial done sentence")
+      assert_no_ext_internal(t, "extdata-partial-" + tone)
+      ai_audit(t, "import-extdata-partial-" + tone)
+      t.dispose()
+    }
+
+    // 3. Equal counts, singular, no-data, already installed skipped, permission denied, newer-browser IDB skip, other partial, busy rejection.
+    let ext_cases : Array[(String, Bool, String, String)] = [
+      ("all_equal", true,
+        "{\"queued\":12,\"extensionDataImported\":12}",
+        "Imported 42 bookmarks · 318 history items · 4 settings. Installing 12 extensions with their saved data."),
+      ("singular_equal", true,
+        "{\"queued\":1,\"extensionDataImported\":1}",
+        "Imported 42 bookmarks · 318 history items · 4 settings. Installing 1 extension with its saved data."),
+      ("no_data", true,
+        "{\"queued\":3,\"extensionDataImported\":0}",
+        "Imported 42 bookmarks · 318 history items · 4 settings. Installing 3 extensions."),
+      ("installed_skip", true,
+        "{\"queued\":0,\"extensionDataImported\":0,\"extensionDataSkippedInstalled\":3}",
+        "Imported 42 bookmarks · 318 history items · 4 settings. Selected extensions are already installed in Zan."),
+      ("perm_denied", true,
+        "{\"queued\":3,\"extensionDataImported\":0,\"extensionDataError\":\"extension_data_permission_denied\"}",
+        "Imported 42 bookmarks · 318 history items · 4 settings. Installing 3 extensions. Their saved data was skipped because permission was denied."),
+      ("source_newer", true,
+        "{\"queued\":3,\"extensionDataImported\":0,\"extensionDataError\":\"extension_data_source_newer\",\"extensionDataIdbError\":\"indexed_db_source_newer\"}",
+        "Imported 42 bookmarks · 318 history items · 4 settings. Installing 3 extensions. Their databases were skipped because Chrome is newer than Zan."),
+      ("other_partial", true,
+        "{\"queued\":3,\"extensionDataImported\":0,\"extensionDataError\":\"extension_data_read_failed\"}",
+        "Imported 42 bookmarks · 318 history items · 4 settings. Installing 3 extensions. Some extension data couldn’t be imported."),
+      ("busy_reject", false,
+        "\"extension_data_busy\"",
+        "Imported 42 bookmarks · 318 history items · 4 settings. Extensions could not be installed."),
+    ]
+    for i in 0..<ext_cases.length() {
+      let (tag, ok, reply, done_text) = ext_cases[i]
+      let cc : Array[(String, String)] = []
+      let (ss, tt) = ai_modal(21420 + i, false, cc, found=ai_chrome_extdata_found)
+      tt.click(.Button, label="Import")
+      ai_answer(ss, "arcImportRun", true, "{\"bookmarks\":42,\"history\":318,\"settings\":4}")
+      tt.run_for(200.0)
+      tt.click(.Button, label="Continue")
+      tt.run_for(200.0)
+      tt.click(.Button, label="Install extensions")
+      ai_answer(ss, "arcImportExtensions", ok, reply)
+      tt.run_for(250.0)
+      debug_assert(tt.find_last(done_text) is Some(_), tag + ": done " + done_text)
+      assert_no_ext_internal(tt, tag)
+      tt.dispose()
+    }
+
+    // 4. Private window hides extension import completely.
+    let s_otr = SidebarStore::new(21430, fn(_, _) { () }, fn(_, _, _, _) { () })
+    let t_otr = ui::Tester::tree(fn(root) { build_overlay_view(root, s_otr) }, w=940.0, h=760.0, theme=lg::ui_theme)
+    s_otr.apply_snapshot(ai_snap(false, otr=true))
+    t_otr.run_for(250.0)
+    debug_assert(t_otr.query(.Dialog, label="Import from Chrome") is None && !arc_import_matches(s_otr, "extensions"), "private window hides extension import")
+    t_otr.dispose()
+  })
+}

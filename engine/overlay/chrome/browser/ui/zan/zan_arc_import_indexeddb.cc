@@ -77,12 +77,6 @@ arc::IndexedDbStatus ProbeIndexedDbDir(const base::FilePath& idb_dir, bool& has_
 
 using TreeSnapshot = std::map<base::FilePath::StringType, std::pair<int64_t, base::Time>>;
 
-enum class TreeScanStatus {
-  kOk,
-  kOverLimit,
-  kError,
-};
-
 // Recursively snapshots regular files under `root_dir`, rejecting symlinks and skipping `LOCK`.
 TreeScanStatus SnapshotDirTree(const base::FilePath& root_dir,
                                TreeSnapshot& out,
@@ -124,20 +118,16 @@ TreeScanStatus SnapshotDirTree(const base::FilePath& root_dir,
   return TreeScanStatus::kOk;
 }
 
-// Copies a single IndexedDB directory into `dst_dir` (same filesystem as target), verifying the source tree
+// Copies a single directory into `dst_dir` (same filesystem as target), verifying the source tree
 // did not change during copy (source browser running). Returns kOk, kChanged, or kFailed.
-enum class DirCopyResult {
-  kOk,
-  kChanged,
-  kFailed,
-};
-
-DirCopyResult CopyIndexedDbDir(const base::FilePath& src_dir, const base::FilePath& dst_dir) {
+DirCopyResult CopyTreeDir(const base::FilePath& src_dir,
+                          const base::FilePath& dst_dir,
+                          size_t max_files,
+                          size_t max_bytes) {
   TreeSnapshot before;
   size_t total_bytes = 0;
   bool dummy_sq = false;
-  if (SnapshotDirTree(src_dir, before, total_bytes, dummy_sq, arc::kMaxIndexedDbSiteFiles,
-                      arc::kMaxIndexedDbSiteBytes) != TreeScanStatus::kOk ||
+  if (SnapshotDirTree(src_dir, before, total_bytes, dummy_sq, max_files, max_bytes) != TreeScanStatus::kOk ||
       before.empty()) {
     return DirCopyResult::kFailed;
   }
@@ -157,24 +147,11 @@ DirCopyResult CopyIndexedDbDir(const base::FilePath& src_dir, const base::FilePa
   }
   TreeSnapshot after;
   size_t after_bytes = 0;
-  if (SnapshotDirTree(src_dir, after, after_bytes, dummy_sq, arc::kMaxIndexedDbSiteFiles,
-                      arc::kMaxIndexedDbSiteBytes) != TreeScanStatus::kOk ||
+  if (SnapshotDirTree(src_dir, after, after_bytes, dummy_sq, max_files, max_bytes) != TreeScanStatus::kOk ||
       before != after) {
     return DirCopyResult::kChanged;
   }
   return DirCopyResult::kOk;
-}
-
-void CleanupStaleTempDirs(const base::FilePath& target_idb_dir) {
-  if (base::IsLink(target_idb_dir) || !base::DirectoryExists(target_idb_dir)) return;
-  base::FileEnumerator it(target_idb_dir, /*recursive=*/false,
-                          base::FileEnumerator::DIRECTORIES | base::FileEnumerator::FILES);
-  for (base::FilePath p = it.Next(); !p.empty(); p = it.Next()) {
-    if (base::IsLink(p)) continue;
-    if (arc::IsIndexedDbTempName(p.BaseName().AsUTF8Unsafe())) {
-      base::DeletePathRecursively(p);
-    }
-  }
 }
 
 int CountNonDefaultIndexedDbBuckets(const base::FilePath& profile_path) {
@@ -190,6 +167,64 @@ int CountNonDefaultIndexedDbBuckets(const base::FilePath& profile_path) {
   return count;
 }
 
+}  // namespace
+
+TreeScanStatus ScanImportDirTree(const base::FilePath& root_dir,
+                                 size_t max_files,
+                                 size_t max_bytes,
+                                 size_t& file_count_out,
+                                 size_t& total_bytes_out,
+                                 bool& has_sqlite_db_file_out) {
+  TreeSnapshot snap;
+  total_bytes_out = 0;
+  has_sqlite_db_file_out = false;
+  const TreeScanStatus st = SnapshotDirTree(root_dir, snap, total_bytes_out, has_sqlite_db_file_out,
+                                            max_files, max_bytes);
+  file_count_out = snap.size();
+  return st;
+}
+
+DirCopyResult StageAndCommitDirCopies(const std::vector<DirCopyPair>& pairs, size_t max_files, size_t max_bytes) {
+  std::vector<base::FilePath> staged_tmps;
+  staged_tmps.reserve(pairs.size());
+  for (const DirCopyPair& pair : pairs) {
+    const base::FilePath parent = pair.tmp.DirName();
+    if (base::IsLink(parent) || !base::CreateDirectory(parent)) {
+      for (const base::FilePath& tmp : staged_tmps) base::DeletePathRecursively(tmp);
+      return DirCopyResult::kFailed;
+    }
+    staged_tmps.push_back(pair.tmp);
+    const DirCopyResult copy_res = CopyTreeDir(pair.src, pair.tmp, max_files, max_bytes);
+    if (copy_res != DirCopyResult::kOk) {
+      for (const base::FilePath& tmp : staged_tmps) base::DeletePathRecursively(tmp);
+      return copy_res;
+    }
+  }
+  std::vector<base::FilePath> committed;
+  committed.reserve(pairs.size());
+  for (const DirCopyPair& pair : pairs) {
+    if (base::PathExists(pair.fin) || !base::Move(pair.tmp, pair.fin)) {
+      for (const base::FilePath& fin : committed) base::DeletePathRecursively(fin);
+      for (const base::FilePath& tmp : staged_tmps) base::DeletePathRecursively(tmp);
+      return DirCopyResult::kFailed;
+    }
+    committed.push_back(pair.fin);
+  }
+  return DirCopyResult::kOk;
+}
+
+void CleanupStaleImportTempDirs(const base::FilePath& target_dir) {
+  if (base::IsLink(target_dir) || !base::DirectoryExists(target_dir)) return;
+  base::FileEnumerator it(target_dir, /*recursive=*/false,
+                          base::FileEnumerator::DIRECTORIES | base::FileEnumerator::FILES);
+  for (base::FilePath p = it.Next(); !p.empty(); p = it.Next()) {
+    if (base::IsLink(p)) continue;
+    if (arc::IsIndexedDbTempName(p.BaseName().AsUTF8Unsafe())) {
+      base::DeletePathRecursively(p);
+    }
+  }
+}
+
 arc::IndexedDbTargetMode ActiveZanIndexedDbMode() {
   if (base::FeatureList::IsEnabled(features::kIdbSqliteBackingStore)) {
     return arc::IndexedDbTargetMode::kSqliteOnly;
@@ -197,7 +232,28 @@ arc::IndexedDbTargetMode ActiveZanIndexedDbMode() {
   return arc::IndexedDbTargetMode::kLevelDbPrefer;
 }
 
-}  // namespace
+arc::IndexedDbStatus ReadSourceIndexedDbVersionStatus(const arc::BrowserSource& source,
+                                                      const base::FilePath& user_data,
+                                                      const base::FilePath& profile_path,
+                                                      int zan_chromium_major) {
+  std::string version_text;
+  std::optional<arc::Json> prefs_json;
+  std::optional<std::string_view> version_opt;
+  if (source.idb_version_source == arc::IndexedDbVersionSource::kLastVersion) {
+    const base::FilePath lv_path = user_data.Append(FILE_PATH_LITERAL("Last Version"));
+    if (!base::IsLink(lv_path) && base::ReadFileToStringWithMaxSize(lv_path, &version_text, 128)) {
+      version_opt = version_text;
+    }
+  } else if (source.idb_version_source == arc::IndexedDbVersionSource::kPreferencesLastOperaVersion) {
+    const base::FilePath pref_path = profile_path.Append(FILE_PATH_LITERAL("Preferences"));
+    if (!base::IsLink(pref_path)) {
+      prefs_json = ReadArcJson(pref_path);
+      version_opt = arc::ExtractPreferencesChromiumVersion(prefs_json ? &*prefs_json : nullptr,
+                                                           source.idb_version_source);
+    }
+  }
+  return arc::CheckIndexedDbSourceVersion(source.idb_version_source, version_opt, zan_chromium_major);
+}
 
 IndexedDbScanSummary ProbeArcIndexedDb(const arc::BrowserSource& source,
                                        const base::FilePath& user_data,
@@ -220,7 +276,7 @@ std::unique_ptr<ZanArcImport::IndexedDbRunData> CopyArcIndexedDb(const arc::Brow
   const base::FilePath profile_path = SourceProfilePath(user_data, IndexedDbProfileDir(*source, profile_dir));
   const base::FilePath src_idb_dir = IndexedDbDirPath(profile_path);
 
-  CleanupStaleTempDirs(target_idb_dir);
+  CleanupStaleImportTempDirs(target_idb_dir);
 
   bool has_entries = false;
   const arc::IndexedDbStatus probe = ProbeIndexedDbDir(src_idb_dir, has_entries);
@@ -230,24 +286,8 @@ std::unique_ptr<ZanArcImport::IndexedDbRunData> CopyArcIndexedDb(const arc::Brow
   }
 
   // Conservative version gate: verify the source browser's Chromium major version before touching any IndexedDB dir.
-  std::string version_text;
-  std::optional<arc::Json> prefs_json;
-  std::optional<std::string_view> version_opt;
-  if (source->idb_version_source == arc::IndexedDbVersionSource::kLastVersion) {
-    const base::FilePath lv_path = user_data.Append(FILE_PATH_LITERAL("Last Version"));
-    if (!base::IsLink(lv_path) && base::ReadFileToStringWithMaxSize(lv_path, &version_text, 128)) {
-      version_opt = version_text;
-    }
-  } else if (source->idb_version_source == arc::IndexedDbVersionSource::kPreferencesLastOperaVersion) {
-    const base::FilePath pref_path = profile_path.Append(FILE_PATH_LITERAL("Preferences"));
-    if (!base::IsLink(pref_path)) {
-      prefs_json = ReadArcJson(pref_path);
-      version_opt = arc::ExtractPreferencesChromiumVersion(prefs_json ? &*prefs_json : nullptr,
-                                                           source->idb_version_source);
-    }
-  }
   const arc::IndexedDbStatus ver_status =
-      arc::CheckIndexedDbSourceVersion(source->idb_version_source, version_opt, zan_chromium_major);
+      ReadSourceIndexedDbVersionStatus(*source, user_data, profile_path, zan_chromium_major);
   if (ver_status != arc::IndexedDbStatus::kOk) {
     out->status = ver_status;
     return out;
@@ -319,41 +359,22 @@ std::unique_ptr<ZanArcImport::IndexedDbRunData> CopyArcIndexedDb(const arc::Brow
   }
 
   for (const arc::IndexedDbSitePlan& plan : plans) {
-    // Stage all directories for this site into `.zan-import-*` siblings first.
-    std::vector<base::FilePath> staged_tmps;
-    DirCopyResult copy_res = DirCopyResult::kOk;
+    std::vector<DirCopyPair> pairs;
+    pairs.reserve(plan.dirs.size());
     for (const arc::IndexedDbDirCopy& d : plan.dirs) {
-      const base::FilePath src = src_idb_dir.Append(base::FilePath::FromUTF8Unsafe(d.src_name));
-      const base::FilePath tmp = target_idb_dir.Append(base::FilePath::FromUTF8Unsafe(d.temp_name));
-      staged_tmps.push_back(tmp);
-      copy_res = CopyIndexedDbDir(src, tmp);
-      if (copy_res != DirCopyResult::kOk) break;
+      pairs.push_back(DirCopyPair{
+          src_idb_dir.Append(base::FilePath::FromUTF8Unsafe(d.src_name)),
+          target_idb_dir.Append(base::FilePath::FromUTF8Unsafe(d.temp_name)),
+          target_idb_dir.Append(base::FilePath::FromUTF8Unsafe(d.final_name)),
+      });
     }
-    if (copy_res != DirCopyResult::kOk) {
-      for (const base::FilePath& tmp : staged_tmps) base::DeletePathRecursively(tmp);
-      if (copy_res == DirCopyResult::kChanged) {
-        ++out->tally.sites_changed;
-      } else {
-        ++out->tally.sites_failed;
-      }
+    const DirCopyResult res =
+        StageAndCommitDirCopies(pairs, arc::kMaxIndexedDbSiteFiles, arc::kMaxIndexedDbSiteBytes);
+    if (res == DirCopyResult::kChanged) {
+      ++out->tally.sites_changed;
       continue;
     }
-
-    // Atomically commit all staged dirs for this site; roll back all on any rename failure.
-    std::vector<base::FilePath> committed;
-    bool commit_ok = true;
-    for (const arc::IndexedDbDirCopy& d : plan.dirs) {
-      const base::FilePath tmp = target_idb_dir.Append(base::FilePath::FromUTF8Unsafe(d.temp_name));
-      const base::FilePath fin = target_idb_dir.Append(base::FilePath::FromUTF8Unsafe(d.final_name));
-      if (base::PathExists(fin) || !base::Move(tmp, fin)) {
-        commit_ok = false;
-        break;
-      }
-      committed.push_back(fin);
-    }
-    if (!commit_ok) {
-      for (const base::FilePath& fin : committed) base::DeletePathRecursively(fin);
-      for (const base::FilePath& tmp : staged_tmps) base::DeletePathRecursively(tmp);
+    if (res != DirCopyResult::kOk) {
       ++out->tally.sites_failed;
       continue;
     }

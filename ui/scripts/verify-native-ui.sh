@@ -322,6 +322,10 @@ else
         -o "$SELF_DIR/arc_import_indexeddb_policy_test"
       "$SELF_DIR/arc_import_indexeddb_policy_test"
       "${CXX:-clang++}" -std=c++20 -Wall -Wextra -Werror -Wunsafe-buffer-usage -fsanitize=address,undefined \
+        -fno-omit-frame-pointer -I"$ROOT/engine/overlay" "$ROOT/ui/scripts/arc_import_extdata_policy_test.cc" \
+        -o "$SELF_DIR/arc_import_extdata_policy_test"
+      "$SELF_DIR/arc_import_extdata_policy_test"
+      "${CXX:-clang++}" -std=c++20 -Wall -Wextra -Werror -Wunsafe-buffer-usage -fsanitize=address,undefined \
         -fno-omit-frame-pointer -I"$ROOT/engine/overlay" "$ROOT/ui/scripts/arc_import_firefox_policy_test.cc" \
         -lsqlite3 -o "$SELF_DIR/arc_import_firefox_policy_test"
       "$SELF_DIR/arc_import_firefox_policy_test"
