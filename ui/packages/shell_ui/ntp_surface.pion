@@ -69,16 +69,16 @@ pub fn build_ntp_surface(
     .moves_window(view::Live::Is(true))
   })
 
-  // Centered floating Arc command/URL card.
+  // Centered floating Arc command/URL card (unified with open-window Cmd+T palette geometry & look).
   let pal_w = fn() -> Double {
     let w = root.window_w()
-    shell_palette_w(if w > 0.0 { w } else { 960.0 })
+    shell_centered_palette_w(if w > 0.0 { w } else { 960.0 })
   }
   let pal_left = fn() -> Double {
     let w = root.window_w()
-    shell_palette_left(SP_0, if w > 0.0 { w } else { 960.0 })
+    shell_centered_palette_left(SP_0, if w > 0.0 { w } else { 960.0 })
   }
-  let pal_top = fn() -> Double { shell_ntp_panel_top(root.window_h()) }
+  let pal_top = fn() -> Double { shell_palette_top(root.window_h()) }
   let has_rows = fn() -> Bool {
     let s = model.omnibox_suggest()
     s.open && s.items.length() > 0
@@ -115,6 +115,8 @@ pub fn build_ntp_surface(
       anchor_wrap,
       pal_w,
       rests=fn() { (pal_left(), pal_top()) },
+      radius=SHELL_PALETTE_CENTERED_RADIUS,
+      frosted=true,
       dark_by=model.dark,
       outer=fn(glass : view::View) -> Unit {
         let _ = glass
@@ -173,10 +175,7 @@ pub fn build_ntp_surface(
           card.show(has_rows, fn(rows_wrap : view::View) -> Unit {
             let list_scroll = view::Scroll::new()
             let max_h = fn() -> Double {
-              let h = root.window_h()
-              let eff = if h > 0.0 { h } else { 720.0 }
-              let avail = eff - shell_ntp_panel_top(eff) - 62.0 - (if hints_open.get() { 56.0 } else { SP_0 }) - SP_16
-              if avail > 0.0 { avail } else { 0.0 }
+              shell_palette_rows_max_h(root.window_h(), hints_open.get())
             }
             let _ = rows_wrap
             .max_height(view::Live::By(fn() { Some(max_h()) }))
@@ -192,7 +191,7 @@ pub fn build_ntp_surface(
               at_start=true,
             )
             let _ = shell_scroll_box(rows_wrap, scroll=list_scroll, dark_by=model.dark, fn(rows : view::View) -> Unit {
-              let _ = rows.gap(view::Live::Is(SP_4)).padding(view::Live::Is((SP_12, SP_0, SP_12, SP_12)))
+              let _ = rows.gap(view::Live::Is(SP_4)).padding(view::Live::Is((SP_16, SP_0, SP_16, SP_16)))
               rows.each(
                 fn() -> Array[ShellOmniboxRow] { palette_rows(model.omnibox_suggest().items) },
                 fn(r : ShellOmniboxRow) -> String { r.key },
@@ -212,9 +211,9 @@ pub fn build_ntp_surface(
                       label: fn() { row_sig.get().title },
                       title: fn() { row_sig.get().title },
                       detail: fn() {
-                        if is_tab() || is_glyph() { "" } else { shell_url_parts(row_sig.get().subtitle).0 }
+                        if is_tab() || is_glyph() { "" } else { let (host, rest) = shell_url_parts(row_sig.get().subtitle); let shown = host + rest; if shown == "" { "" } else { "— " + shown } }
                       },
-                      action: fn() { omnibox_row_action(kind(), is_sel()) },
+                      action: fn() { omnibox_row_action(row_sig.get(), is_sel()) },
                       hint: fn() { if kind() is proto::OmniSuggestCategory::Action { row_sig.get().subtitle } else { "" } },
                       leading: fn(lead : view::View, selected : () -> Bool) -> Unit {
                         lead.show(is_glyph, at_once=true, fn(g : view::View) -> Unit {

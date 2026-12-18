@@ -137,7 +137,8 @@ fn ntp_build_items(
   let trimmed = q.trim()
   let ql = ov_ascii_lower(trimmed)
   let snap = store.snapshot.get()
-  let eff_space = store.active_space_id.get()
+  let active_sp = store.active_space_id.get()
+  let eff_space = if active_sp != "" { active_sp } else { snap.active_space_id }
   let items : Array[proto::OmniSuggestItem] = []
   let seen_urls : Map[String, Bool] = Map::new()
   let max_tabs = if ql == "" { 4 } else { 3 }
@@ -150,19 +151,17 @@ fn ntp_build_items(
     if t.id == snap.active_tab_id || ntp_is_blank_url(t.url) {
       continue
     }
-    if ql == "" && eff_space != "" && t.space_id != "" && t.space_id != eff_space {
-      continue
-    }
     let matched = ql == "" ||
       ov_ascii_lower(t.title).contains(ql) ||
       ov_ascii_lower(t.url).contains(ql)
     if matched {
+      let other_space = zan_other_space_name(snap, eff_space, t.space_id)
       items.push(proto::OmniSuggestItem::{
         category: proto::OmniSuggestCategory::SwitchTab,
         title: if t.title != "" { t.title } else { t.url },
         url: t.url,
         subtitle: t.url,
-        badge_label: "Tab",
+        badge_label: if other_space != "" { other_space } else { "Switch to Tab" },
         section_title: "Open Tabs",
         tab_id: t.id.to_string(),
         visits: 0,

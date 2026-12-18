@@ -31,9 +31,9 @@ test "Ctrl+T caret stands as tall as its 17pt line, middled on the input row, an
       t.draw()
       let tag = if dark { "dark" } else { "light" }
       let accent = lg::surface_for(dark).accent
-      // (the 62pt input row's middle: its trailing 40pt Keyboard Hints button is middled on it)
-      let (_, hy, _, hh) = t.get(view::Role::Button, label="Keyboard Hints").rect
-      let row_mid = hy + hh / 2.0
+      // (the 62pt input row's middle: 31pt below the palette card's top)
+      let (_, cy, _, _) = t.get(view::Role::Region, label="Omnibox Suggestions").rect
+      let row_mid = cy + 31.0
       let font = 17.0
 
       let check = fn(state : String) -> Unit {
