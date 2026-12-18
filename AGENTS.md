@@ -6,7 +6,7 @@ Run before every PR:
 
 Irreducible rules (not mechanically checkable locally):
 - **Decisions**: Read `docs/decisions.md` before changing architecture, packaging/release, or product interaction shape; never revert an `Accepted` decision without explicit owner approval and a superseding entry.
-- **Git**: Single commit authored/committed with the contributor's own Git identity (never a bot; no `Co-Authored-By`); merge via GitHub Merge Queue (`enqueuePullRequest`; never `--squash`, never `HEAD:`, never force-push `main` or move `v*` tags).
+- **Git**: One commit per PR; merge via GitHub Merge Queue (`enqueuePullRequest`; never `--squash`, never `HEAD:`, never force-push `main` or move `v*` tags).
 - **Clean-room & releases**: Never copy code from Kaze or restrictive browsers. Batch C++ changes into one GCP Windows build (destroy VM + disk after); never publish live releases or R2 `latest.json` without explicit owner approval.
 - **Review**: 1 domain per PR; split if review keeps finding P0/P1 issues in the same subsystem; label evidence `Real Chromium <ver>` vs `Mock host`.
 - **Reference & real-window parity**: Never invent UI or interaction designs from scratch—inspect real Arc or Zen (`github.com/zen-browser/desktop`) source/captures first (trigger zones, motion, layout coupling, and what NOT to draw). Any feature coupling chrome with web pages (drag-to-split, sidebars, overlays) must integrate with the real Chromium `BrowserView`/`MultiContentsView` window view and be verified on a real browser window, never Mock-host canvas alone.
