@@ -5385,6 +5385,17 @@ test "Zen 1.25.1b parity: 3x2 Essentials, 14pt folder indent, 2em title fade, ho
     let mut actions = 0
     for n in t.all(view::Role::Button, within=host_words) { if n.label != "Address Bar" { actions += 1 } }
     debug_assert(actions == 2, "the address field holds Copy Current URL and Site Controls only: \{actions}")
+    // A page action's lit face takes the field's own 8pt corner (26pt, 5pt in from its end), not a circle.
+    let (sx, sy, sw, sh) = t.get(view::Role::Button, label="Site Controls").rect
+    t.move_to(sx + sw / 2.0, sy + sh / 2.0)
+    t.run_for(250.0)
+    let mut face_r = -1.0
+    for d in t.drawn() {
+      if d.w == 26.0 && d.h == 26.0 && d.x >= sx - 0.5 && d.x + d.w <= sx + sw + 0.5 { face_r = d.radius }
+    }
+    debug_assert(face_r == 8.0, "Site Controls' lit face follows the address field's 8pt corner: \{face_r}")
+    t.move_to(120.0, 700.0)
+    t.run_for(250.0)
     let (cx, cy, _, ch) = t.get(view::Role::Button, label="Clear Today tabs").rect
     let mut line_end = -1.0
     for r in t.drawn_rects() {
