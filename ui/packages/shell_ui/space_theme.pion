@@ -146,6 +146,51 @@ pub fn space_theme_draft_on(sid : String) -> Option[proto::SpaceTheme] {
   }
 }
 
+///| A Space swipe in progress in browser window `window`: from Space `from_id` toward Space `to_id`, at `progress`
+///| in 0..1. Shared across surfaces of the same browser window (sidebar, blank/NTP canvas) so the whole window
+///| transitions its background together while swiping.
+pub struct SpaceSwipeTheme {
+  pub window : String
+  pub from_id : String
+  pub to_id : String
+  pub progress : Double
+}
+
+///| Active Space swipes, at most one per browser window.
+pub let space_swipe_themes : signals::Signal[Array[SpaceSwipeTheme]] = signals::signal_by([], same=fn(_a, _b) { false })
+
+///| Window `window`'s active Space swipe, if any.
+pub fn space_swipe_theme_of(window : String) -> Option[SpaceSwipeTheme] {
+  if window == "" { return None }
+  for d in space_swipe_themes.get() { if d.window == window { return Some(d) } }
+  None
+}
+
+///| Updates or clears window `window`'s active Space swipe, skipping redundant writes.
+pub fn space_swipe_theme_put(window : String, d : Option[SpaceSwipeTheme]) -> Unit {
+  if window == "" { return }
+  let cur = space_swipe_themes.untracked()
+  let mut same = false
+  match d {
+    None => {
+      same = true
+      for x in cur { if x.window == window { same = false } }
+    }
+    Some(v) => {
+      for x in cur {
+        if x.window == window && x.from_id == v.from_id && x.to_id == v.to_id && (x.progress - v.progress).abs() < 0.0001 {
+          same = true
+        }
+      }
+    }
+  }
+  if same { return }
+  let out : Array[SpaceSwipeTheme] = []
+  for x in cur { if x.window != window { out.push(x) } }
+  if d is Some(v) { out.push(v) }
+  space_swipe_themes.set(out)
+}
+
 fn st_theme_of_item(it : ShellSpaceItem) -> proto::SpaceTheme {
   if it.theme.is_unset() {
     let (x, y) = proto::space_theme_position_of(it.accent_rgba)
@@ -334,6 +379,79 @@ fn st_space_stops(model : ShellModel, sid : String) -> Array[Int64] {
     if item.id == sid { return st_stops_of(st_theme_of_item(item), model.dark()) }
   }
   shell_space_frame_stops(model)
+}
+
+fn st_space_uses_paper(model : ShellModel, sid : String) -> Bool {
+  if shell_private_on() { return false }
+  for item in model.spaces() {
+    if item.id == sid { return space_item_uses_paper(item) }
+  }
+  false
+}
+
+fn st_space_grain(model : ShellModel, sid : String) -> Double {
+  if shell_private_on() { return 0.0 }
+  for item in model.spaces() {
+    if item.id == sid { return st_theme_of_item(item).grain }
+  }
+  0.0
+}
+
+///| Computes `(stops, paper_alpha, grain)` for a frame surface while optionally swiping from `from_id` toward `to_id`
+///| at `progress` in 0..1. When one side is Paper and the other is tinted, `paper_alpha` crossfades the Paper layer
+///| directly over the tinted Space's stops for a linear 1:1 transition.
+pub fn shell_space_swipe_visual(
+  model : ShellModel,
+  from_id : String,
+  to_id : String,
+  progress : Double,
+  base_stops : () -> Array[Int64],
+  base_paper : () -> Bool,
+  base_grain : () -> Double,
+) -> (Array[Int64], Double, Double) {
+  if shell_private_on() {
+    return ([SHELL_PRIVATE_FRAME], 0.0, 0.0)
+  }
+  if progress <= 0.0 || to_id == "" {
+    let p = base_paper()
+    return (base_stops(), if p { 1.0 } else { 0.0 }, if p { 0.0 } else { base_grain() })
+  }
+  let p = dmath::clamp(progress, 0.0, 1.0)
+  let active = model.active_space_id()
+  let from_paper = if from_id == active { base_paper() } else { st_space_uses_paper(model, from_id) }
+  let to_paper = st_space_uses_paper(model, to_id)
+  let from_stops = if from_id == active { base_stops() } else { st_space_stops(model, from_id) }
+  let to_stops = st_space_stops(model, to_id)
+  let from_grain = if from_paper { 0.0 } else if from_id == active { base_grain() } else { st_space_grain(model, from_id) }
+  let to_grain = if to_paper { 0.0 } else { st_space_grain(model, to_id) }
+  if from_paper && to_paper {
+    (from_stops, 1.0, 0.0)
+  } else if from_paper {
+    (to_stops, 1.0 - p, to_grain * p)
+  } else if to_paper {
+    (from_stops, p, from_grain * (1.0 - p))
+  } else {
+    (st_mix_stops(from_stops, to_stops, p), 0.0, from_grain + (to_grain - from_grain) * p)
+  }
+}
+
+///| Host `setFrameColor` payload for `(stops, paper_alpha, dark, grain)`: exact Paper at >= 0.999, exact tinted at
+///| <= 0.001, and a smooth gradient blend against the Paper warm/cool endpoints in between.
+pub fn shell_frame_theme_payload_blended(
+  stops : Array[Int64],
+  paper_alpha : Double,
+  dark : Bool,
+  grain : Double,
+) -> String {
+  if paper_alpha >= 0.999 {
+    return shell_frame_theme_payload(stops, true, dark, 0.0)
+  }
+  if paper_alpha <= 0.001 {
+    return shell_frame_theme_payload(stops, false, dark, grain)
+  }
+  let (warm, cool) = sidebar_paper_colors(dark)
+  let mixed = st_mix_stops(stops, [warm, cool], paper_alpha)
+  shell_frame_theme_payload(mixed, false, dark, grain)
 }
 
 fn st_stops_of(t : proto::SpaceTheme, dark : Bool) -> Array[Int64] {
@@ -663,19 +781,26 @@ pub fn build_space_theme_ground(
   model : ShellModel,
   stops_by? : () -> Array[Int64],
   sidebar_paper~ : () -> Bool = fn() { false },
+  paper_alpha~ : Option[() -> Double] = None,
+  grain_by~ : Option[() -> Double] = None,
   window_frame~ : Option[() -> (Double, Double, Double, Double)] = None,
 ) -> Unit {
   let stops = match stops_by {
     Some(f) => f
     None => fn() -> Array[Int64] { shell_space_frame_stops(model) }
   }
+  let paper_a = match paper_alpha {
+    Some(f) => f
+    None => fn() -> Double { if sidebar_paper() { 1.0 } else { 0.0 } }
+  }
+  let paper_on = fn() -> Bool { paper_a() > 0.001 }
   let size = fn() -> (Double, Double) {
     let _ = root.laid_size_told()
     root.laid_size()
   }
   let full_frame = fn() -> (Double, Double, Double, Double) {
     let (lw, lh) = size()
-    space_theme_full_frame(match window_frame { Some(f) => f(), None => (0.0, 0.0, 0.0, 0.0) }, lw, lh, sidebar_paper())
+    space_theme_full_frame(match window_frame { Some(f) => f(), None => (0.0, 0.0, 0.0, 0.0) }, lw, lh, paper_on())
   }
   let full_origin = fn() -> (Double, Double) {
     let (ox, oy, _, _) = full_frame()
@@ -729,7 +854,7 @@ pub fn build_space_theme_ground(
           }))
         })
       })
-      canvas.show(sidebar_paper, at_once=true, fn(paper : view::View) -> Unit {
+      canvas.show(paper_on, at_once=true, fn(paper : view::View) -> Unit {
         let key = fn(dark : Bool) { if dark { "zan-sidebar-paper-dark" } else { "zan-sidebar-paper-light" } }
         let register = fn() {
           let dark = model.dark()
@@ -743,15 +868,19 @@ pub fn build_space_theme_ground(
         let _ = paper
         .over(view::Live::Is(true))
         .points(view::Live::Is(false))
+        .alpha(view::Live::By(paper_a))
         .image(view::Live::By(fn() { Some((key(model.dark()), "", 0)) }))
       })
     })
-    layer.show(sidebar_paper, at_once=true, fn(grain : view::View) {
-      st_grain_tiles(grain, size, fn() { 1.0 }, paper=true, origin=full_origin)
+    layer.show(paper_on, at_once=true, fn(grain : view::View) {
+      st_grain_tiles(grain, size, paper_a, paper=true, origin=full_origin)
     })
     // The custom Space's own grain strength follows its settings.
-    let grain_a = shell_follow(layer, fn() { shell_grain_alpha(shell_space_theme(model).grain) }, instant=fn() { shell_space_theme_editing(model) })
-    layer.show(fn() { !sidebar_paper() && grain_a() > 0.0 }, fn(gr : view::View) {
+    let grain_a = match grain_by {
+      Some(f) => f
+      None => shell_follow(layer, fn() { shell_grain_alpha(shell_space_theme(model).grain) }, instant=fn() { shell_space_theme_editing(model) })
+    }
+    layer.show(fn() { paper_a() < 0.999 && grain_a() > 0.001 }, fn(gr : view::View) {
       st_grain_tiles(gr, size, grain_a, origin=full_origin)
     })
   })

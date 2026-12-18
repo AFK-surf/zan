@@ -271,3 +271,184 @@ test "space theme: Blossom sidebar Search... (light 50%) and Library Space Name 
     tl20.dispose()
   })
 }
+
+
+test "space swipe: mid-swipe syncs host setFrameColor, sibling NTP canvas, cancel snap-back, commit, and multi-window isolation" {
+  with_zan_test_globals(fn() {
+    let pink_theme = "{\"points\":[{\"x\":0.93,\"y\":0.34,\"color\":\"#EA9AB2\"}],\"mode\":\"light\",\"grain\":0.0,\"intensity\":0.7}"
+    let blue_theme = "{\"points\":[{\"x\":0.55,\"y\":0.35,\"color\":\"#3A6FD8\"}],\"mode\":\"light\",\"grain\":0.6,\"intensity\":0.7}"
+    let mk_snap = fn(wid : String, active : String) -> String {
+      "{\"windowId\":\"" + wid + "\",\"darkMode\":false,\"activeProfileId\":\"Default\",\"activeSpaceId\":\"" + active + "\",\"activeTabId\":1," +
+      "\"activeIsPlaceholder\":true,\"activeUrl\":\"about:blank\"," +
+      "\"spaces\":[{\"id\":\"spA\",\"name\":\"Pink\",\"profileId\":\"Default\",\"theme\":" + pink_theme + "}," +
+      "{\"id\":\"spB\",\"name\":\"Blue\",\"profileId\":\"Default\",\"theme\":" + blue_theme + "}]," +
+      "\"profiles\":[{\"id\":\"Default\",\"name\":\"Personal\",\"active\":true}]," +
+      "\"tabs\":[{\"id\":1,\"title\":\"New Tab\",\"url\":\"about:blank\",\"spaceId\":\"" + active + "\",\"isPlaceholder\":true}]}"
+    }
+    lg::set_dark(Some(false))
+
+    let frames : Array[String] = []
+    let selected : Array[String] = []
+    let store_sb = SidebarStore::new(7330, fn(m, payload) {
+      if m == "setFrameColor" { frames.push(payload) }
+      if m == "showProfileInWindow" { selected.push(payload) }
+    }, fn(_, _, _, _) { () })
+    let store_ntp = SidebarStore::new(7331, fn(_, _) { () }, fn(_, _, _, _) { () })
+
+    let t = ui::Tester::tree(fn(root) {
+      let _ = root.row(true).fill()
+      let _ = root.box(fn(sb) {
+        let _ = sb.width(Some(240.0)).height(Some(720.0)).rigid()
+        build_sidebar_view(sb, store_sb)
+      })
+      let _ = root.box(fn(ntp) {
+        let _ = ntp.width(Some(720.0)).height(Some(720.0)).rigid()
+        build_ntp_view(ntp, store_ntp)
+      })
+    }, w=960.0, h=720.0, theme=lg::ui_theme)
+
+    store_sb.apply_snapshot(parse_snapshot_json(mk_snap("w-swipe-1", "spA")))
+    store_ntp.apply_snapshot(parse_snapshot_json(mk_snap("w-swipe-1", "spA")))
+    t.run_for(300.0)
+
+    let box_ground = fn(w : Double) -> Int64 {
+      for d in t.drawn() {
+        if d.w == w && d.h == 720.0 && (d.ground & 0xFFL) == 0xFFL { return d.ground }
+      }
+      0L
+    }
+    let sweep_steps = fn(dxs : Array[Double]) -> Unit {
+      t.advance(8.0)
+      t.wheel_phase(120.0, 300.0, 0.0, 5, dx=0.0)
+      for d in dxs {
+        t.advance(8.0)
+        t.wheel_phase(120.0, 300.0, 0.0, 1, dx=d)
+      }
+    }
+    let rest_frame = frames[frames.length() - 1]
+    let rest_sb_bg = box_ground(240.0)
+    let rest_ntp_bg = box_ground(720.0)
+    debug_assert(rest_sb_bg != 0L && rest_sb_bg == rest_ntp_bg,
+      "sidebar and NTP start on identical spA ground: sb=\{rest_sb_bg} ntp=\{rest_ntp_bg}")
+    debug_assert(shell_ui::space_swipe_theme_of("w-swipe-1") is None, "no active swipe at rest")
+
+    // 1. Two-finger drag halfway (~120pt of 240pt) from spA toward spB (fingers still down).
+    sweep_steps([20.0, 20.0, 20.0, 20.0, 20.0, 20.0])
+    t.frames(2, ms=16.0)
+
+    guard shell_ui::space_swipe_theme_of("w-swipe-1") is Some(sw) else {
+      panic("expected active space_swipe_theme mid-swipe")
+    }
+    debug_assert(sw.from_id == "spA" && sw.to_id == "spB" && sw.progress > 0.35 && sw.progress < 0.65,
+      "mid-swipe state: from=\{sw.from_id} to=\{sw.to_id} p=\{sw.progress}")
+    let mid_frame = frames[frames.length() - 1]
+    debug_assert(mid_frame != rest_frame, "setFrameColor must update mid-swipe: still \{mid_frame}")
+    debug_assert(!mid_frame.contains("\"grain\":0,"), "mid-swipe grain should interpolate above 0: \{mid_frame}")
+
+    let mid_sb_bg = box_ground(240.0)
+    let mid_ntp_bg = box_ground(720.0)
+    debug_assert(mid_sb_bg != rest_sb_bg && mid_ntp_bg == mid_sb_bg,
+      "same-window NTP canvas must match sidebar ground mid-swipe: sb=\{mid_sb_bg} ntp=\{mid_ntp_bg}")
+
+    // 2. Pull back below commit threshold and lift still -> springs back to spA.
+    for _ in 0..<5 {
+      t.advance(8.0)
+      t.wheel_phase(120.0, 300.0, 0.0, 1, dx=-18.0)
+    }
+    t.advance(80.0)
+    t.wheel_phase(120.0, 300.0, 0.0, 2, dx=0.0)
+    t.run_for(800.0)
+    debug_assert(shell_ui::space_swipe_theme_of("w-swipe-1") is None, "swipe state cleared after cancel")
+    debug_assert(frames[frames.length() - 1] == rest_frame, "setFrameColor returns to spA after cancel")
+    debug_assert(box_ground(720.0) == rest_ntp_bg, "NTP returns to spA ground after cancel")
+
+    // 3. Swipe past commit threshold and lift -> commits to spB, both host frame and NTP settle on spB.
+    sweep_steps([24.0, 24.0, 24.0, 24.0, 24.0])
+    t.advance(80.0)
+    t.wheel_phase(120.0, 300.0, 0.0, 2, dx=0.0)
+    t.frames(1, ms=16.0)
+    debug_assert(selected.length() >= 1, "commit emits showProfileInWindow")
+    store_sb.apply_snapshot(parse_snapshot_json(mk_snap("w-swipe-1", "spB")))
+    store_ntp.apply_snapshot(parse_snapshot_json(mk_snap("w-swipe-1", "spB")))
+    t.run_for(800.0)
+    debug_assert(shell_ui::space_swipe_theme_of("w-swipe-1") is None, "swipe state cleared after commit settle")
+    let end_frame = frames[frames.length() - 1]
+    debug_assert(end_frame != rest_frame && end_frame != mid_frame && end_frame.contains("\"grain\":0.6"),
+      "setFrameColor settles on spB: \{end_frame}")
+    let end_ntp_bg = box_ground(720.0)
+    debug_assert(end_ntp_bg != rest_ntp_bg && end_ntp_bg != mid_ntp_bg && end_ntp_bg == box_ground(240.0),
+      "NTP settles on spB ground matching sidebar")
+    t.dispose()
+
+    // 4. Multi-window isolation: another window's active swipe does not affect w-swipe-2's NTP canvas.
+    let store_other = SidebarStore::new(7332, fn(_, _) { () }, fn(_, _, _, _) { () })
+    let t_other = ui::Tester::tree(fn(root) { build_ntp_view(root, store_other) }, w=720.0, h=720.0, theme=lg::ui_theme)
+    store_other.apply_snapshot(parse_snapshot_json(mk_snap("w-swipe-2", "spA")))
+    t_other.run_for(300.0)
+    let other_ground = fn() -> Int64 {
+      for d in t_other.drawn() {
+        if d.w == 720.0 && d.h == 720.0 && (d.ground & 0xFFL) == 0xFFL { return d.ground }
+      }
+      0L
+    }
+    let before_other = other_ground()
+    shell_ui::space_swipe_theme_put("w-swipe-1", Some(shell_ui::SpaceSwipeTheme::{
+      window: "w-swipe-1", from_id: "spA", to_id: "spB", progress: 0.5,
+    }))
+    t_other.frames(2, ms=16.0)
+    debug_assert(other_ground() == before_other, "other window NTP stays untouched during w-swipe-1 swipe")
+    shell_ui::space_swipe_theme_put("w-swipe-1", None)
+    t_other.dispose()
+  })
+}
+
+test "space swipe: Paper <-> Tinted blends host setFrameColor stops and cleans up on sidebar dispose" {
+  with_zan_test_globals(fn() {
+    let pink_theme = "{\"points\":[{\"x\":0.93,\"y\":0.34,\"color\":\"#EA9AB2\"}],\"mode\":\"light\",\"grain\":0.0,\"intensity\":0.7}"
+    let paper_rgba = proto::space_theme_point_at(proto::paper_theme_spot.0, proto::paper_theme_spot.1).rgba
+    let r = ((paper_rgba >> 24) & 0xFFL).to_int()
+    let g = ((paper_rgba >> 16) & 0xFFL).to_int()
+    let b = ((paper_rgba >> 8) & 0xFFL).to_int()
+    let hex2 = fn(v : Int) -> String {
+      let digits = "0123456789ABCDEF"
+      let hi = (v >> 4) & 15
+      let lo = v & 15
+      digits.slice(hi, hi + 1) + digits.slice(lo, lo + 1)
+    }
+    let paper_color = "#" + hex2(r) + hex2(g) + hex2(b)
+    let paper_theme = "{\"points\":[{\"x\":0.5,\"y\":0.5,\"color\":\"" + paper_color + "\"}],\"mode\":\"light\",\"grain\":0.0,\"intensity\":0.5}"
+    let snap = "{\"windowId\":\"w-swipe-paper\",\"darkMode\":false,\"activeProfileId\":\"Default\",\"activeSpaceId\":\"spPaper\",\"activeTabId\":1," +
+      "\"activeIsPlaceholder\":true,\"activeUrl\":\"about:blank\"," +
+      "\"spaces\":[{\"id\":\"spPaper\",\"name\":\"Paper\",\"profileId\":\"Default\",\"theme\":" + paper_theme + "}," +
+      "{\"id\":\"spPink\",\"name\":\"Pink\",\"profileId\":\"Default\",\"theme\":" + pink_theme + "}]," +
+      "\"profiles\":[{\"id\":\"Default\",\"name\":\"Personal\",\"active\":true}]," +
+      "\"tabs\":[{\"id\":1,\"title\":\"New Tab\",\"url\":\"about:blank\",\"spaceId\":\"spPaper\",\"isPlaceholder\":true}]}"
+    lg::set_dark(Some(false))
+
+    let frames : Array[String] = []
+    let store = SidebarStore::new(7333, fn(m, payload) {
+      if m == "setFrameColor" { frames.push(payload) }
+    }, fn(_, _, _, _) { () })
+    let t = ui::Tester::tree(fn(root) { build_sidebar_view(root, store) }, w=240.0, h=720.0, theme=lg::ui_theme)
+    store.apply_snapshot(parse_snapshot_json(snap))
+    t.run_for(300.0)
+    debug_assert(frames[frames.length() - 1].contains("\"paper\":true"),
+      "resting Paper emits paper:true: \{frames[frames.length() - 1]}")
+
+    // Mid-swipe from Paper toward Pink: host frame switches to blended 2-stop gradient (paper:false).
+    t.advance(8.0)
+    t.wheel_phase(120.0, 300.0, 0.0, 5, dx=0.0)
+    for _ in 0..<6 {
+      t.advance(8.0)
+      t.wheel_phase(120.0, 300.0, 0.0, 1, dx=20.0)
+    }
+    t.frames(2, ms=16.0)
+    let mid = frames[frames.length() - 1]
+    debug_assert(mid.contains("\"paper\":false"), "mid-swipe Paper->Tinted blends stops with paper:false: \{mid}")
+    debug_assert(shell_ui::space_swipe_theme_of("w-swipe-paper") is Some(_), "active swipe published for w-swipe-paper")
+
+    // Disposing the sidebar mid-swipe must clear the window's shared swipe state.
+    t.dispose()
+    debug_assert(shell_ui::space_swipe_theme_of("w-swipe-paper") is None, "dispose clears active swipe state")
+  })
+}

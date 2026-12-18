@@ -1972,28 +1972,6 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
   // slots (Extensions tray, the Library, inline creators, context menu)
   // inherit this surface's effective theme without mutating global lg::set_dark().
   lg::provide_dark_by(root, fn() { Some((spaced.dark)()) })
-  // Sync Space frame color + full-window theme spec (Paper/gradient + grain)
-  // to Chromium host frame surfaces so MultiContentsBackgroundView, resize
-  // seam, Windows corner masks, and titlebar match the active Space seamlessly.
-  let last_frame_theme_json : signals::Ref[String] = signals::ref_new("")
-  root.reacts(
-    fn() -> String {
-      shell_ui::shell_frame_theme_payload(
-        shell_ui::shell_space_frame_stops(spaced),
-        shell_ui::shell_space_uses_sidebar_paper(spaced),
-        (spaced.dark)(),
-        shell_ui::shell_space_theme(spaced).grain,
-      )
-    },
-    fn(payload : String) -> Unit {
-      if payload == last_frame_theme_json.v {
-        return
-      }
-      last_frame_theme_json.v = payload
-      (store.invoke)("setFrameColor", payload)
-    },
-    at_start=true,
-  )
   let controls_opener : signals::Ref[Option[(view::NodeId, Bool)]] = ui::ref_new(None)
   let address_cap : signals::Ref[Option[(view::NodeId, Bool)]] = ui::ref_new(None)
   let base_hooks = shell_ui::ShellHostHooks::empty()
@@ -2225,6 +2203,9 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
       expand: fn() { (store.invoke)("setSidebarMode", json_obj_str("mode", SIDEBAR_MODE_ARC)) },
     }),
     window_frame=Some(sidebar_frame),
+    on_frame_theme=Some(fn(payload : String) -> Unit {
+      (store.invoke)("setFrameColor", payload)
+    }),
     cover=Some(shell_ui::ShellCover::{
       on: fn() { store.library_open.get() },
       build: fn(slot, top) { build_zan_library(slot, root, store, spaced, top, trailing, sidebar_frame, library_opener) },

@@ -37,6 +37,7 @@ fn with_zan_test_globals(run : () -> Unit, favicon_scopes~ : Array[String] = [])
     for p in saved_omni_refs { zan_omnibox_refs_by_window[p.0] = p.1 }
     shell_ui::space_theme_preview.set(None)
     shell_ui::space_theme_drafts.set([])
+    shell_ui::space_swipe_themes.set([])
   })
 }
 

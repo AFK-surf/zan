@@ -2039,6 +2039,7 @@ pub fn SidebarStore::new(
   shell_ui::space_theme_preview.set_broadcast(true)
   // (as does the theme it picks for a Space being created, on the sidebar's Create a Space)
   shell_ui::space_theme_drafts.set_broadcast(true)
+  shell_ui::space_swipe_themes.set_broadcast(true)
   SidebarStore::{
     popup:PopupClient::new(),
     tab_selection:shell_ui::ShellTabSelection::new(),

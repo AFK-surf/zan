@@ -83,6 +83,10 @@ pub fn build_ntp_view(
   store : SidebarStore,
   on_drag_around~ : Option[(Double, Double, Double, Double, Double, Double, Double, Double, Double, Double) -> Unit] = None,
 ) -> Unit {
+  // Bind this blank/NTP surface to its browser window so Create a Space drafts and Space swipe transitions
+  // from the sidebar paint across the right-hand canvas in lockstep.
+  root.reacts(fn() { store.snapshot.get().window_id }, fn(w) { shell_ui::space_theme_window.set(w) }, at_start=true)
+
   // Per-surface dark mode is derived directly inside `zan_store_to_shell_model` from
   // `(store.theme_override, store.has_host_dark_mode, store.dark_mode)` so multiple NTP
   // hosts in the same process never clobber each other via process-global `lg::set_dark`.

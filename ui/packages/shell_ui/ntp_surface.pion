@@ -17,20 +17,38 @@ pub fn build_ntp_surface(
 ) -> Unit {
   let model = shell_model_with_space_mode(model)
   let built : signals::Ref[Bool] = signals::ref_new(false)
-  let frame_stops = shell_frame_stops_shown(root, model, fn() { built.v })
+  let swipe_snaps = fn() -> Bool {
+    match signals::untracked(fn() { space_swipe_theme_of(space_theme_window.get()) }) {
+      Some(sw) => sw.to_id == signals::untracked(model.active_space_id)
+      None => false
+    }
+  }
+  let base_stops = shell_frame_stops_shown(root, model, fn() { built.v }, snap=swipe_snaps)
+  let paper = signals::computed(fn(_) -> Bool { shell_space_uses_sidebar_paper(model) })
+  let base_paper = fn() { paper.get() }
+  let base_grain = shell_follow(root, fn() { shell_space_theme(model).grain }, instant=fn() { shell_space_theme_editing(model) || swipe_snaps() })
+  let frame_vis = fn() -> (Array[Int64], Double, Double) {
+    match space_swipe_theme_of(space_theme_window.get()) {
+      Some(sw) => shell_space_swipe_visual(model, sw.from_id, sw.to_id, sw.progress, base_stops, base_paper, base_grain)
+      None => shell_space_swipe_visual(model, "", "", 0.0, base_stops, base_paper, base_grain)
+    }
+  }
   // Use the private frame immediately, including while regular Space colors are easing.
-  let stops_fn = fn() { if shell_private_on() { [SHELL_PRIVATE_FRAME] } else { frame_stops() } }
+  let stops_fn = fn() { if shell_private_on() { [SHELL_PRIVATE_FRAME] } else { frame_vis().0 } }
+  let paper_alpha = fn() { if shell_private_on() { 0.0 } else { frame_vis().1 } }
+  let grain_a = fn() { if shell_private_on() { 0.0 } else { shell_grain_alpha(frame_vis().2) } }
   let _ = root
   .fill()
   .clips(view::Live::Is(true))
   .says(view::Live::Is(Some(view::said(view::Role::Region, label="New Tab"))))
   let _ = root.ground(view::Live::By(fn() { stops_fn()[0] }))
-  let paper = signals::computed(fn(_) -> Bool { shell_space_uses_sidebar_paper(model) })
   build_space_theme_ground(
     root,
     model,
     stops_by=stops_fn,
-    sidebar_paper=fn() { paper.get() },
+    sidebar_paper=fn() { paper_alpha() > 0.001 },
+    paper_alpha=Some(paper_alpha),
+    grain_by=Some(grain_a),
     window_frame=Some(fn() {
       let _ = root.laid_size_told()
       let (w, h) = root.laid_size()

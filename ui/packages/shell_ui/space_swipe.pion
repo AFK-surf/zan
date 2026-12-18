@@ -155,6 +155,37 @@ pub fn ShellSpaceSwipe::snaps(self : ShellSpaceSwipe) -> Bool {
   self.snap_to != "" && signals::untracked(self.model.active_space_id) == self.snap_to
 }
 
+///| Active swipe transition `(from_id, to_id, progress)` as `n` draws it, or `None` when at rest or stretching
+///| toward no Space.
+pub fn ShellSpaceSwipe::state(self : ShellSpaceSwipe, n : view::View) -> Option[(String, String, Double)] {
+  let x = self.shift(n)
+  if x == 0.0 { return None }
+  let (pid, _) = self.peek.get()
+  if pid == "" { return None }
+  let p = self.progress(n)
+  if p <= 0.0 { return None }
+  Some((self.from.get(), pid, p))
+}
+
+///| The frame's `(stops, paper_alpha, grain)` as `n` draws them: `base_*` at rest, and smoothly interpolated toward
+///| the adjacent Space while the page is moved.
+pub fn ShellSpaceSwipe::visual(
+  self : ShellSpaceSwipe,
+  n : view::View,
+  base_stops : () -> Array[Int64],
+  base_paper : () -> Bool,
+  base_grain : () -> Double,
+) -> () -> (Array[Int64], Double, Double) {
+  fn() -> (Array[Int64], Double, Double) {
+    match self.state(n) {
+      Some((from_id, to_id, p)) =>
+        shell_space_swipe_visual(self.model, from_id, to_id, p, base_stops, base_paper, base_grain)
+      None =>
+        shell_space_swipe_visual(self.model, "", "", 0.0, base_stops, base_paper, base_grain)
+    }
+  }
+}
+
 ///| The frame's color stops as `n` draws them: `base`'s at rest, and while the page is moved the Space it began on's
 ///| going over to the Space beside's as far as the page has.
 pub fn ShellSpaceSwipe::stops(self : ShellSpaceSwipe, n : view::View, base : () -> Array[Int64]) -> () -> Array[Int64] {
