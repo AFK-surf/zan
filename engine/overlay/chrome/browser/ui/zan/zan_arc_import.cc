@@ -631,7 +631,7 @@ void ZanArcImport::Handle(const std::string& method, const base::DictValue& para
     run_source_ = target;
     run_profile_dir_ = profile_dir;
     Begin(selection.core, selection.history, selection.passwords, selection.cookies, selection.local_storage,
-          selection.indexed_db);
+          selection.indexed_db, selection.site_permissions);
     auto run = base::BindOnce(&ZanArcImport::Run, weak_factory_.GetWeakPtr(), selection.core, profile_id,
                               favorites.Clone(),
                               base::BindOnce(&ZanArcImport::AfterCore, weak_factory_.GetWeakPtr(), std::move(reply)));

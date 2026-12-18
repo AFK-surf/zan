@@ -47,6 +47,7 @@ class ZanArcImport : public ui::SelectFileDialog::Listener,
   struct CookiesRead;
   struct LocalStorageReadData;
   struct IndexedDbRunData;
+  struct SitePermissionsReadData;
   struct SecretsBundle;
 
   // `on_progress`: the import's progress changed (the snapshot's `arcImportProgress`); must not run it in place.
@@ -77,7 +78,8 @@ class ZanArcImport : public ui::SelectFileDialog::Listener,
   void FileSelected(const ui::SelectedFileInfo& file, int index) override;
   void FileSelectionCanceled() override;
   // Resolve all requested categories before dismissing the card.
-  void Begin(const arc::Kinds& kinds, bool history, bool passwords, bool cookies, bool local_storage, bool indexed_db);
+  void Begin(const arc::Kinds& kinds, bool history, bool passwords, bool cookies, bool local_storage, bool indexed_db,
+             bool site_permissions);
   void SetProgress(const std::string& category, const char* status, int count = 0, const std::string& error = "");
   void AfterCore(ReplyCallback reply, bool ok, const base::Value& result);
   base::ListValue Categories() const;
@@ -100,6 +102,9 @@ class ZanArcImport : public ui::SelectFileDialog::Listener,
   void IndexedDb();
   void IndexedDbCopied(std::unique_ptr<IndexedDbRunData> data);
   void IndexedDbDone(std::string status, int count, std::string error);
+  void SitePermissions();
+  void SitePermissionsRead(std::unique_ptr<SitePermissionsReadData> data);
+  void SitePermissionsDone(std::string status, int count, std::string error);
   // What the run's password store already holds, so that nothing there is replaced.
   void OnGetPasswordStoreResultsOrErrorFrom(
       password_manager::PasswordStoreInterface* store,
@@ -126,12 +131,14 @@ class ZanArcImport : public ui::SelectFileDialog::Listener,
   raw_ptr<const arc::BrowserSource> run_source_ = &arc::DefaultSource();
   std::string run_profile_dir_;
   base::FilePath run_root_;
-  bool history_ = false, passwords_ = false, cookies_ = false, local_storage_ = false, indexed_db_ = false;
+  bool history_ = false, passwords_ = false, cookies_ = false, local_storage_ = false, indexed_db_ = false,
+       site_permissions_ = false;
   std::string core_error_;            // why the core import read nothing (then neither do history and passwords)
   base::DictValue passwords_result_;  // passwordsDenied / Skipped / SkippedAppBound / Existing / Hint, for the answer
   base::DictValue cookies_result_;    // cookiesDenied / Skipped / SkippedAppBound / Existing / Expired / Rejected / Error
   base::DictValue local_storage_result_;  // localStorageSites / Entries / Existing / OverQuota / Skipped / LimitReached / Error
   base::DictValue indexed_db_result_;     // indexedDbSites / Existing / Skipped / Failed / NonDefaultSkipped / LimitReached / Error
+  base::DictValue site_permissions_result_;  // sitePermissions / Existing / Skipped / Error
   std::set<std::string> imported_site_origins_;  // union of origins imported via localStorage and/or IndexedDB
   std::unique_ptr<CookiesRead> pending_cookies_;
   std::unique_ptr<LocalStorageReadData> pending_local_storage_;

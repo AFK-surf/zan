@@ -34,6 +34,7 @@
 #include "chrome/browser/ui/zan/zan_arc_import_indexeddb.h"
 #include "chrome/browser/ui/zan/zan_arc_import_localstorage.h"
 #include "chrome/browser/ui/zan/zan_arc_import_passwords.h"
+#include "chrome/browser/ui/zan/zan_arc_import_site_permissions.h"
 #include "chrome/browser/ui/zan/zan_shared_store.h"
 #include "components/history/core/browser/history_backend.h"
 #include "components/history/core/browser/history_service.h"
@@ -76,7 +77,7 @@ constexpr std::pair<const char*, const char*> kCategories[] = {
     {"spaces", "spaces"},       {"pinned", "pinned"},         {"favorites", "favorites"},
     {"bookmarks", "bookmarks"}, {"history", "history"},       {"passwords", "passwords"},
     {"cookies", "cookies"},     {"localStorage", "localStorageSites"},
-    {"indexedDb", "indexedDbSites"},
+    {"indexedDb", "indexedDbSites"}, {"sitePermissions", "sitePermissions"},
     {"archive", "archived"},    {"settings", "settings"},     {"boosts", "boosts"},
     {"atcRules", "atcRules"},   {"searchEngines", "searchEngines"}};
 
@@ -361,6 +362,7 @@ base::DictValue ReadArcExtras(const arc::BrowserSource& source,
     result.Set("localStorageAvailable", ls.available);
     if (!ls.error.empty()) result.Set("localStorageError", ls.error);
     result.Set("indexedDbAvailable", false);
+    result.Set("sitePermissions", 0);
     result.Set("extensions", base::ListValue());
     result.Set("platform", kPlatform);
     result.Set("isDefaultBrowser", shell_integration::GetDefaultBrowser() == shell_integration::IS_DEFAULT);
@@ -404,6 +406,9 @@ base::DictValue ReadArcExtras(const arc::BrowserSource& source,
   const IndexedDbScanSummary idb = ProbeArcIndexedDb(source, user_data, profile_dir);  // (existence probe only)
   result.Set("indexedDbAvailable", idb.available);
   if (!idb.error.empty()) result.Set("indexedDbError", idb.error);
+  const SitePermissionsScanSummary sp = CountArcSitePermissions(source, user_data, profile_dir);
+  result.Set("sitePermissions", sp.count);
+  if (!sp.error.empty()) result.Set("sitePermissionsError", sp.error);
   result.Set("extensions", std::move(extensions));
   result.Set("platform", kPlatform);
   result.Set("isDefaultBrowser", shell_integration::GetDefaultBrowser() == shell_integration::IS_DEFAULT);
@@ -438,7 +443,8 @@ void ZanArcImport::Begin(const arc::Kinds& kinds,
                          bool passwords,
                          bool cookies,
                          bool local_storage,
-                         bool indexed_db) {
+                         bool indexed_db,
+                         bool site_permissions) {
   progress_.clear();
   imported_site_origins_.clear();
   history_ = history;
@@ -453,6 +459,7 @@ void ZanArcImport::Begin(const arc::Kinds& kinds,
   cookies_ = cookies;
   local_storage_ = local_storage;
   indexed_db_ = indexed_db;
+  site_permissions_ = site_permissions;
   pending_profile_obs_.Reset();
   pending_store_.reset();
   pending_logins_.clear();
@@ -485,10 +492,15 @@ void ZanArcImport::Begin(const arc::Kinds& kinds,
                            .Set("indexedDbFailed", 0)
                            .Set("indexedDbNonDefaultSkipped", 0)
                            .Set("indexedDbLimitReached", false);
+  site_permissions_result_ = base::DictValue()
+                                 .Set("sitePermissions", 0)
+                                 .Set("sitePermissionsExisting", 0)
+                                 .Set("sitePermissionsSkipped", 0);
   if (!passwords) SetProgress("passwords", "skipped");
   if (!cookies) SetProgress("cookies", "skipped");
   if (!local_storage) SetProgress("localStorage", "skipped");
   if (!indexed_db) SetProgress("indexedDb", "skipped");
+  if (!site_permissions) SetProgress("sitePermissions", "skipped");
 }
 
 void ZanArcImport::AfterCore(ReplyCallback reply, bool ok, const base::Value& result) {
@@ -569,6 +581,7 @@ void ZanArcImport::FinishRun() {
   result.Merge(cookies_result_.Clone());
   result.Merge(local_storage_result_.Clone());
   result.Merge(indexed_db_result_.Clone());
+  result.Merge(site_permissions_result_.Clone());
   result.Set("siteDataSites", static_cast<int>(imported_site_origins_.size()));
   result.Set("categories", Categories());
   result.Set("partial", outcome.Partial());
