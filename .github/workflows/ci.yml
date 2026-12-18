@@ -296,13 +296,12 @@ jobs:
           key: ${{ steps.pion-cas.outputs.cache-primary-key }}
 
       - name: Prune superseded updater Pion CAS caches (main keeps 2)
-        if: steps.pion-cas-save.outcome == 'success' || github.event_name == 'pull_request' || github.event_name == 'merge_group'
+        if: steps.pion-cas-save.outcome == 'success'
         continue-on-error: true
         timeout-minutes: 1
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-          PRUNE_DRY_RUN: ${{ github.ref != 'refs/heads/main' && '1' || '0' }}
         run: sh .github/scripts/ci-prune-caches.sh "$(( $(date +%s) + 50 ))" 2 "zan-linux-updater-pion-cas-v2-${LINUX_TC_ID}-"
 
       - name: Check 60s duration target
@@ -434,13 +433,12 @@ jobs:
           key: ${{ steps.pion-cas.outputs.cache-primary-key }}
 
       - name: Prune superseded updater Pion CAS caches (main keeps 2)
-        if: steps.pion-cas-save.outcome == 'success' || github.event_name == 'pull_request' || github.event_name == 'merge_group'
+        if: steps.pion-cas-save.outcome == 'success'
         continue-on-error: true
         timeout-minutes: 1
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-          PRUNE_DRY_RUN: ${{ github.ref != 'refs/heads/main' && '1' || '0' }}
         run: sh .github/scripts/ci-prune-caches.sh "$(( $(date +%s) + 50 ))" 2 "zan-win-updater-pion-cas-v2-${WIN_TC_ID}-"
 
       - name: Check 60s duration target
@@ -1151,15 +1149,14 @@ jobs:
           path: ${{ runner.temp }}\pion-cas
           key: ${{ steps.pion-cas.outputs.cache-primary-key }}
 
-      # main keeps the newest 2 CAS snapshots of this toolchain; merge groups only list what main would delete.
+      # main keeps the newest 2 CAS snapshots of this toolchain; it runs only after main saved a fresh snapshot.
       - name: Prune superseded Windows installer Pion CAS (main keeps 2)
-        if: steps.pion-cas-save.outcome == 'success' || steps.central-icons-save.outcome == 'success' || github.event_name == 'merge_group'
+        if: steps.pion-cas-save.outcome == 'success' || steps.central-icons-save.outcome == 'success'
         continue-on-error: true
         timeout-minutes: 1
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-          PRUNE_DRY_RUN: ${{ github.event_name == 'merge_group' && '1' || '0' }}
         run: sh .github/scripts/ci-prune-caches.sh "$(( $(date +%s) + 50 ))" 2 "zan-win-pion-cas-v2-${WIN_TC_ID}-" "zan-central-icons-v1-${RUNNER_OS}-"
 
       - name: Check 60s duration target
@@ -1358,14 +1355,13 @@ jobs:
           path: ${{ runner.temp }}/pion-cas
           key: ${{ steps.pion-cas.outputs.cache-primary-key }}
 
-      # main keeps the newest 2 CAS snapshots of this toolchain; merge groups only list what main would delete.
+      # main keeps the newest 2 CAS snapshots of this toolchain; it runs only after main saved a fresh snapshot.
       - name: Prune superseded macOS UI caches (main keeps 2 per prefix)
-        if: steps.native-deps-save.outcome == 'success' || steps.pion-cas-save.outcome == 'success' || steps.central-icons-save.outcome == 'success' || github.event_name == 'merge_group'
+        if: steps.native-deps-save.outcome == 'success' || steps.pion-cas-save.outcome == 'success' || steps.central-icons-save.outcome == 'success'
         continue-on-error: true
         timeout-minutes: 1
         env:
           GH_TOKEN: ${{ github.token }}
-          PRUNE_DRY_RUN: ${{ github.event_name == 'merge_group' && '1' || '0' }}
         run: sh .github/scripts/ci-prune-caches.sh "$(( $(date +%s) + 50 ))" 2 "zan-macos-ui-pion-cas-v2-${MACOS_TC_ID}-" "zan-native-deps-v1-${RUNNER_OS}-${RUNNER_ARCH}-" "zan-central-icons-v1-${RUNNER_OS}-"
 
       - name: Check 60s duration target
@@ -1465,14 +1461,13 @@ jobs:
       - name: Run the offline native UI gates (verify-native-ui.sh --offline-only)
         run: bash ui/scripts/verify-native-ui.sh --offline-only
 
-      # main keeps the newest 2 native-deps snapshots; merge groups only list what main would delete.
+      # main keeps the newest 2 native-deps snapshots; it runs only after main saved a fresh snapshot.
       - name: Prune superseded Linux native-deps caches (main keeps 2)
-        if: steps.native-deps-save.outcome == 'success' || github.event_name == 'merge_group'
+        if: steps.native-deps-save.outcome == 'success'
         continue-on-error: true
         timeout-minutes: 1
         env:
           GH_TOKEN: ${{ github.token }}
-          PRUNE_DRY_RUN: ${{ github.event_name == 'merge_group' && '1' || '0' }}
         run: sh .github/scripts/ci-prune-caches.sh "$(( $(date +%s) + 50 ))" 2 "zan-native-deps-v1-${RUNNER_OS}-${RUNNER_ARCH}-"
 
       - name: Check 60s duration target
@@ -1695,15 +1690,14 @@ jobs:
           path: ${{ runner.temp }}\pion-cas
           key: ${{ steps.pion-cas.outputs.cache-primary-key }}
 
-      # main keeps the newest 2 CAS snapshots of this toolchain; merge groups only list what main would delete.
+      # main keeps the newest 2 CAS snapshots of this toolchain; it runs only after main saved a fresh snapshot.
       - name: Prune superseded Windows UI caches (main keeps 2 per prefix)
-        if: steps.native-deps-save.outcome == 'success' || steps.pion-cas-save.outcome == 'success' || steps.central-icons-save.outcome == 'success' || github.event_name == 'merge_group'
+        if: steps.native-deps-save.outcome == 'success' || steps.pion-cas-save.outcome == 'success' || steps.central-icons-save.outcome == 'success'
         continue-on-error: true
         timeout-minutes: 1
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-          PRUNE_DRY_RUN: ${{ github.event_name == 'merge_group' && '1' || '0' }}
         run: sh .github/scripts/ci-prune-caches.sh "$(( $(date +%s) + 50 ))" 2 "zan-win-ui-pion-cas-v2-${WIN_TC_ID}-" "zan-native-deps-v2-${RUNNER_OS}-${RUNNER_ARCH}-" "zan-central-icons-v1-${RUNNER_OS}-"
 
       - name: Check 60s duration target

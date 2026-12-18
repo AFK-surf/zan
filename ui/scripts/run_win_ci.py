@@ -210,6 +210,7 @@ def run_lane_b(
     python_exe: str = sys.executable,
     boost_file: str = "",
     updater_bin: str = "",
+    updater_ready_file: str = "",
 ) -> tuple[int, str, float]:
     """Offline Windows C++20 and Python test harness lane."""
     started = time.monotonic()
@@ -219,6 +220,8 @@ def run_lane_b(
     }
     if updater_bin:
         set_vars["ZAN_PREBUILT_UPDATER_BIN"] = updater_bin
+    if updater_ready_file:
+        set_vars["ZAN_PREBUILT_UPDATER_READY_FILE"] = updater_ready_file
     if boost_file:
         set_vars["ZAN_WIN_TEST_BOOST_FILE"] = boost_file
         set_vars["ZAN_WIN_TEST_BOOST_WORKERS"] = base_env.get("ZAN_WIN_TEST_BOOST_WORKERS") or "4"
@@ -238,8 +241,8 @@ def prebuild_updater(
     *,
     cwd: str | None = None,
 ) -> tuple[int, str, float, str]:
-    """Build zan-updater once before the lanes run, so Lane A stays the only PION_CACHE_DIR writer while they
-    overlap and updater_wire_parity_test.py (Lane B) runs the binary instead of building it beside Lane A."""
+    """Build zan-updater once, ahead of Lane A on the same thread, so only one pionc writes PION_CACHE_DIR at a time
+    and updater_wire_parity_test.py (Lane B) runs the binary instead of building it beside Lane A."""
     started = time.monotonic()
     pionc = base_env.get("PIONC")
     if not pionc:
@@ -253,6 +256,20 @@ def prebuild_updater(
     return rc, out, time.monotonic() - started, updater_bin
 
 
+def _write_ready_file(path: str, ok: bool) -> None:
+    """Atomically publish the prebuild outcome ("ok" or "fail") that Lane B waits on before updater_wire_parity_test.py."""
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write("ok\n" if ok else "fail\n")
+    os.replace(tmp, path)
+
+
+def _print_block(title: str, out: str) -> None:
+    print(title, flush=True)
+    if out:
+        print(out, end="" if out.endswith("\n") else "\n", flush=True)
+
+
 def run_win_ci(
     base_env: Mapping[str, str] | None = None,
     *,
@@ -264,17 +281,32 @@ def run_win_ci(
     started = time.monotonic()
     with tempfile.TemporaryDirectory(prefix="zan_win_ci_boost_") as boost_dir:
         boost_file = os.path.join(boost_dir, "lane_a_done")
-        rc_u, out_u, secs_u, updater_bin = prebuild_updater(env, boost_dir, cwd=cwd)
-        if updater_bin:
-            print(f"=== Prebuild zan-updater (rc={rc_u}, {secs_u:.1f}s) ===", flush=True)
-            if out_u:
-                print(out_u, end="" if out_u.endswith("\n") else "\n", flush=True)
-        if rc_u != 0:
-            print(f"WIN_CI_LANES: prebuild updater {secs_u:.1f}s (rc={rc_u}); lanes not started", flush=True)
-            return _normalize_exit_code(rc_u)
+        updater_bin = ""
+        updater_ready_file = ""
+        if env.get("PIONC"):
+            updater_bin = os.path.join(boost_dir, "zan-updater.exe" if os.name == "nt" else "zan-updater")
+            updater_ready_file = os.path.join(boost_dir, "updater_ready")
+        prebuild: dict[str, object] = {"rc": 0, "secs": 0.0}
 
-        def run_lane_a_and_signal() -> tuple[int, str, float]:
+        # Lane A's thread builds zan-updater and only then runs Lane A, so one pionc writes PION_CACHE_DIR at a time;
+        # Lane B starts at once, holding back only updater_wire_parity_test.py until updater_ready_file says how the
+        # build went. That file is written whatever happens here, so Lane B never waits forever.
+        def run_prebuild_then_lane_a() -> tuple[int, str, float] | None:
             try:
+                rc_u = 1
+                try:
+                    rc_u, out_u, secs_u, _ = prebuild_updater(env, boost_dir, cwd=cwd)
+                    prebuild.update(rc=rc_u, secs=secs_u)
+                    if updater_bin:
+                        _print_block(f"=== Prebuild zan-updater (rc={rc_u}, {secs_u:.1f}s) ===", out_u)
+                finally:
+                    if updater_ready_file:
+                        try:
+                            _write_ready_file(updater_ready_file, rc_u == 0)
+                        except OSError as exc:
+                            print(f"WARNING: could not write {updater_ready_file}: {exc}", flush=True)
+                if rc_u != 0:
+                    return None
                 return run_lane_a(env, cwd=cwd, python_exe=python_exe)
             finally:
                 try:
@@ -284,20 +316,29 @@ def run_win_ci(
                     pass
 
         with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
-            fut_a = pool.submit(run_lane_a_and_signal)
+            fut_a = pool.submit(run_prebuild_then_lane_a)
             fut_b = pool.submit(
                 run_lane_b, env, cwd=cwd, python_exe=python_exe, boost_file=boost_file, updater_bin=updater_bin,
+                updater_ready_file=updater_ready_file,
             )
-            rc_a, out_a, secs_a = fut_a.result()
+            lane_a = fut_a.result()
             rc_b, out_b, secs_b = fut_b.result()
     total = time.monotonic() - started
+    rc_u = int(prebuild["rc"])
+    secs_u = float(prebuild["secs"])
 
-    print(f"=== Lane A: Pion tests, zan_invar_shell.dll & Win32 embed smoke (rc={rc_a}, {secs_a:.1f}s) ===", flush=True)
-    if out_a:
-        print(out_a, end="" if out_a.endswith("\n") else "\n", flush=True)
-    print(f"=== Lane B: Offline C++20 & Python tests (rc={rc_b}, {secs_b:.1f}s) ===", flush=True)
-    if out_b:
-        print(out_b, end="" if out_b.endswith("\n") else "\n", flush=True)
+    if lane_a is None:
+        _print_block(f"=== Lane B: Offline C++20 & Python tests (rc={rc_b}, {secs_b:.1f}s) ===", out_b)
+        print(
+            f"WIN_CI_LANES: prebuild updater {secs_u:.1f}s (rc={rc_u}); Lane A not started, "
+            f"Lane B {secs_b:.1f}s (rc={rc_b}), total {total:.1f}s",
+            flush=True,
+        )
+        return _normalize_exit_code(rc_u)
+    rc_a, out_a, secs_a = lane_a
+
+    _print_block(f"=== Lane A: Pion tests, zan_invar_shell.dll & Win32 embed smoke (rc={rc_a}, {secs_a:.1f}s) ===", out_a)
+    _print_block(f"=== Lane B: Offline C++20 & Python tests (rc={rc_b}, {secs_b:.1f}s) ===", out_b)
     print(
         f"WIN_CI_LANES: prebuild updater {secs_u:.1f}s, Lane A {secs_a:.1f}s (rc={rc_a}), "
         f"Lane B {secs_b:.1f}s (rc={rc_b}), total {total:.1f}s",
