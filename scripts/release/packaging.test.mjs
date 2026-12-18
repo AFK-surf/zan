@@ -590,6 +590,32 @@ test("macOS packaging ships layered Zan.icon + Assets.car + HIG zan.icns, instal
   }
 });
 
+// check-pr-budget.sh discovers every zan_*_policy.h by glob (single source of truth) plus a few
+// fixed pure modules; each must get its own -Wunsafe-buffer-usage -Werror translation unit.
+function assertUnsafeBufferCalls(repo, log) {
+  const overlay = path.join(repo, "engine/overlay");
+  const zanDir = path.join(overlay, "chrome/browser/ui/zan");
+  const calls = log.trim().split("\n").filter(Boolean);
+  const compiled = new Set();
+  for (const line of calls) {
+    const m = line.match(/^-std=c\+\+20 -Wunsafe-buffer-usage -Werror( -x c\+\+)? -fsyntax-only -I(\S+) (\S+)$/);
+    assert.ok(m, `unexpected compiler invocation: ${line}`);
+    const [, language, include, file] = m;
+    assert.equal(include, overlay);
+    assert.equal(path.dirname(file), zanDir);
+    assert.equal(Boolean(language), file.endsWith(".h"), `-x c++ must be set for headers only: ${line}`);
+    assert.ok(fs.existsSync(file), `compiled input missing: ${file}`);
+    assert.ok(!compiled.has(file), `compiled twice: ${file}`);
+    compiled.add(file);
+  }
+  const policies = fs.readdirSync(zanDir).filter((f) => /^zan_.+_policy\.h$/.test(f));
+  assert.ok(policies.length > 0);
+  for (const f of policies) {
+    assert.ok(compiled.has(path.join(zanDir, f)), `${f} is not compiled by check-pr-budget.sh`);
+  }
+  assert.ok(compiled.size > policies.length, "fixed non-policy modules must be compiled too");
+}
+
 test("pr-redlines.yml runs unconditionally with zero paths filter and check-pr-budget.sh --require-base fails loud, reports verifier_added, and catches stale local invar checkout", async () => {
   const prRedlinesYml = fs.readFileSync(path.join(rootDir, ".github/workflows/pr-redlines.yml"), "utf8");
   assert.ok(!/^\s*paths\s*:/m.test(prRedlinesYml), "pr-redlines.yml must NOT have a paths: filter");
@@ -620,12 +646,7 @@ printf '%s\\n' "$*" >> "$CXX_CALLS"
     assert.equal(okRes.status, 0, `${okRes.stdout}\n${okRes.stderr}`);
     assert.match(okRes.stdout, /PR_BUDGET_STATS: non_test_added=\d+ \(target <= 1200\) verifier_added=\d+/);
     assert.match(okRes.stdout, /UNSAFE_BUFFER_CHECK_OK/);
-    const okRecorded = fs.readFileSync(okCalls, "utf8").trim().split("\n").filter(Boolean);
-    assert.ok(okRecorded.length >= 33, `expected >= 33 compiler invocations, got ${okRecorded.length}`);
-    for (const line of okRecorded) {
-      assert.match(line, /-std=c\+\+20 -Wunsafe-buffer-usage -Werror\b/);
-      assert.match(line, /(?:^|\s)-fsyntax-only(?:\s|$)/);
-    }
+    assertUnsafeBufferCalls(rootDir, fs.readFileSync(okCalls, "utf8"));
   } finally {
     fs.rmSync(okCxxDir, { recursive: true, force: true });
   }
@@ -687,21 +708,6 @@ printf '%s\\n' "$*" >> "$CXX_CALLS"
 if [ "$1" = --version ]; then echo clang; exit 0; fi
 printf '%s\\n' "$*" >> "$CXX_CALLS"
 `, { mode: 0o755 });
-    const expected = `
-      profile_gate.cc win_layout_policy.h compact_header_policy.h frame_drag_policy.h
-      frame_theme_policy.h inset_corner_policy.h sidebar_resize_policy.h sidebar_mode_policy.h
-      vsync_pump_policy.h favicon_policy.h extensions_policy.h omnibox_policy.h
-      address_anchor_policy.h arc_import_policy.h arc_import_extra_policy.h arc_import_passwords_policy.h
-      arc_import_proprietary_policy.h boost_policy.h updater_policy.h webview_drag_policy.h
-      download_policy.h split_drag_policy.h tab_batch_policy.h
-      tab_tearoff_policy.h peek_motion_policy.h peek_motion_policy.cc peek_rail_policy.h
-      peek_rail_lease.h essentials_policy.h pinned_tab_policy.h site_controls_policy.h
-      space_theme_policy.h invar_mount.h
-    `.trim().split(/\s+/).map((file) => {
-      const language = file === "profile_gate.cc" ? "" : " -x c++";
-      const overlay = path.join(tmpRepo, "engine/overlay");
-      return `-std=c++20 -Wunsafe-buffer-usage -Werror${language} -fsyntax-only -I${overlay} ${overlay}/chrome/browser/ui/zan/zan_${file}`;
-    }).sort();
     const checkSyntheticBudget = () => {
       fs.writeFileSync(calls, "");
       const result = spawnSync("bash", [path.join(tmpRepo, "ui/scripts/check-pr-budget.sh"), "--require-base", "HEAD"], {
@@ -709,9 +715,15 @@ printf '%s\\n' "$*" >> "$CXX_CALLS"
       });
       assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`);
       assert.match(result.stdout, /UNSAFE_BUFFER_CHECK_OK/);
-      assert.deepEqual(fs.readFileSync(calls, "utf8").trim().split("\n").sort(), expected);
+      assertUnsafeBufferCalls(tmpRepo, fs.readFileSync(calls, "utf8"));
       return result;
     };
+
+    // A newly added policy header is compiled without editing check-pr-budget.sh.
+    const fakePolicy = path.join(tmpRepo, "engine/overlay/chrome/browser/ui/zan/zan_fake_policy.h");
+    fs.writeFileSync(fakePolicy, "#pragma once\n");
+    checkSyntheticBudget();
+    fs.rmSync(fakePolicy);
 
     // (1) Add 3 lines to probe-sample.mjs -> non_test_added=0, verifier_added=3
     fs.appendFileSync(path.join(tmpRepo, "engine/scripts/probe-sample.mjs"), "const a = 1;\nconst b = 2;\nconst c = 3;\n");
