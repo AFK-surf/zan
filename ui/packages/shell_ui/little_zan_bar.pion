@@ -3,12 +3,14 @@
 ///| The window is a browser window's in small: the bar lies on the frame of the Space the page opens in (its colors,
 ///| gradient and grain, `little_zan_frame`), and the host draws the same frame around the page, a rounded card.
 ///| Matches Arc's Little Arc minimal 41pt bar: physical leading/trailing window-control insets,
-///| subtle Profile capsule on the left, optically centered domain in the middle, copy-link icon
+///| subtle Profile capsule on the left, optically centered domain in the middle (a pill breathing under it while
+///| the page loads, `little_zan_load_alpha`), copy-link icon
 ///| button and split `[ Open in <Space>  ⌘O | ∨ ]` capsule on the right. Clicking the chevron
 ///| opens the Space selector card using the shell's `shell_menu_show` / `shell_menu_reveal`
 ///| (120/90ms Arc curve, reduced-motion safe) and notifies the host (`on_menu_open`) on mount
 ///| and actual layer teardown so the transparent surface expands over the WebView while open.
 
+import "dmath"
 import "headless"
 import "lg"
 import "proto"
@@ -31,6 +33,16 @@ pub let LITTLE_ZAN_MENU_GAP : Double = 4.0
 pub let LITTLE_ZAN_MENU_MAX_LIST_H : Double = 248.0
 let LITTLE_ZAN_MENU_BOTTOM_MARGIN : Double = 12.0
 let LITTLE_ZAN_COPY_FEEDBACK_MS : Double = 1400.0
+///| The pill that breathes under the domain while the page loads (Little Arc's: 43 x 4pt, 9% ink, the domain
+///| lifted above its resting line). It comes over 420ms and goes over 320ms: unhurried, the domain rising and settling with it.
+pub let LITTLE_ZAN_LOAD_W : Double = 40.0
+pub let LITTLE_ZAN_LOAD_H : Double = 3.0
+pub let LITTLE_ZAN_LOAD_BOTTOM : Double = 4.0
+pub let LITTLE_ZAN_LOAD_LIFT : Double = 4.5
+pub let LITTLE_ZAN_LOAD_IN_MS : Double = 420.0
+pub let LITTLE_ZAN_LOAD_OUT_MS : Double = 320.0
+pub let LITTLE_ZAN_LOAD_BREATH_MS : Double = 1400.0
+let LITTLE_ZAN_LOAD_GROW : Double = 0.86
 
 #derive(Eq)
 pub struct LittleZanSpace {
@@ -120,6 +132,22 @@ fn little_zan_pill_wash(dark : Bool, pressed : Bool) -> Int64 {
   } else {
     if dark { 0xFFFFFF12L } else { 0x0000000AL }
   }
+}
+
+///| How much of the frame's ink the load pill takes at `phase` (0..1) of one breath: from 0.12 up to 0.30 and
+///| back, on a cosine (so a breath ends where the next begins).
+pub fn little_zan_load_alpha(phase : Double) -> Double {
+  0.12 + 0.18 * lz_load_breath(phase)
+}
+
+///| How big the load pill is drawn at `phase` of one breath: it swells from 0.72 of its size to all of it as it
+///| darkens, and back (a breath is of its size as of its ink).
+pub fn little_zan_load_scale(phase : Double) -> Double {
+  0.72 + 0.28 * lz_load_breath(phase)
+}
+
+fn lz_load_breath(phase : Double) -> Double {
+  0.5 - 0.5 * dmath::cos(phase * 2.0 * 3.141592653589793)
 }
 
 ///| Display domain shown centered in the Little Zan bar: host if given, else parsed from URL.
@@ -531,12 +559,13 @@ pub fn build_little_zan_bar(
             .max_width(view::Live::By(fn() { Some(layout_c.get().profile_max_w) }))
             .padding((SP_8, 0.0, SP_10, 0.0)).gap(5.0).radius(LITTLE_ZAN_PROFILE_H / 2.0)
             .clips(true).rigid().points(false)
-            .ground(view::Live::By(fn() { shell_wash(dark()) }))
+            // (a quiet tag, not a control: half the frame's wash, and its name in the weight and ink of its glyph)
+            .ground(view::Live::By(fn() { lg::alpha(shell_wash(dark()), 0.5) }))
           let _ = shell_icon(pill, ICON_USER, size=IC_SM, color_by=fn() { shell_frame_ink_secondary(dark()) })
           let _ = pill.box(fn(tw : view::View) -> Unit {
             let _ = tw.shrink(1.0).min_width(0.0).clips(true).points(false)
-            let _ = <ui::Text in={tw} size={TX_FOOTNOTE} weight={500} lines={1}
-              color_by=>{shell_frame_ink(dark())}
+            let _ = <ui::Text in={tw} size={TX_FOOTNOTE} weight={400} lines={1}
+              color_by=>{shell_frame_ink_secondary(dark())}
               text_by=>{state.get().profile_name.trim()} />.allow_ellipsis(true)
           })
         })
@@ -562,11 +591,44 @@ pub fn build_little_zan_bar(
               else { (0.0, 0.0, 0.0, 0.0) }
             }
           }))
+        // The domain, and under it the pill that breathes while the page loads. The pill comes as the domain
+        // rises to make room, and goes as it settles back: both drawn on one eased presence (an offset, a fade),
+        // so the bar is laid out once and nothing beside the domain moves.
         let _ = center_wrap.box(fn(dom : view::View) -> Unit {
-          let _ = dom.shrink(1.0).min_width(0.0).clips(true).points(false)
-          let _ = <ui::Text in={dom} size={TX_BODY} weight={500} lines={1}
-            color_by=>{shell_frame_ink(dark())}
-            text_by=>{little_zan_display_host(state.get())} />.allow_ellipsis(true)
+          let _ = dom.row(true).height(LITTLE_ZAN_CTRL_H).shrink(1.0).min_width(LITTLE_ZAN_LOAD_W)
+            .lines_up(view::Along::Middle).lies_along(view::Lies::Middle).clips(true).points(false)
+          let load_t = shell_fade_asym(dom, fn() { state.get().loading },
+            in_ms=LITTLE_ZAN_LOAD_IN_MS, out_ms=LITTLE_ZAN_LOAD_OUT_MS)
+          let _ = dom.box(fn(tw : view::View) -> Unit {
+            let _ = tw.shrink(1.0).min_width(0.0).clips(true).points(false)
+              .offset(view::Live::By(fn() { (0.0, 0.0 - LITTLE_ZAN_LOAD_LIFT * load_t()) }))
+            let _ = <ui::Text in={tw} size={TX_BODY} weight={500} lines={1}
+              color_by=>{shell_frame_ink(dark())}
+              text_by=>{little_zan_display_host(state.get())} />.allow_ellipsis(true)
+          })
+          let _ = dom.box(fn(rail : view::View) -> Unit {
+            let _ = rail.over(true, edges=(Some(0.0), None, Some(0.0), Some(LITTLE_ZAN_LOAD_BOTTOM)))
+              .row(true).height(LITTLE_ZAN_LOAD_H).lies_along(view::Lies::Middle).points(false)
+            let _ = rail.box(fn(pill : view::View) -> Unit {
+              let _ = pill.width(LITTLE_ZAN_LOAD_W).height(LITTLE_ZAN_LOAD_H).radius(LITTLE_ZAN_LOAD_H / 2.0)
+                .rigid().points(false)
+                .says(view::Live::By(fn() {
+                  if state.get().loading { Some(view::said(view::Role::Status, label="Loading")) } else { None }
+                }))
+                .ground(view::Live::By(fn() {
+                  let t = load_t()
+                  // (at rest the breath is not read: no frame is asked for)
+                  if t <= 0.001 { return 0L }
+                  let phase = if ui::reduced_motion() { 0.5 } else { pill.cycle(LITTLE_ZAN_LOAD_BREATH_MS) }
+                  lg::alpha(shell_frame_ink(dark()), t * little_zan_load_alpha(phase))
+                }))
+                .scale(view::Live::By(fn() {
+                  let t = load_t()
+                  if ui::reduced_motion() || t <= 0.001 { return 1.0 }
+                  (LITTLE_ZAN_LOAD_GROW + (1.0 - LITTLE_ZAN_LOAD_GROW) * t) * little_zan_load_scale(pill.cycle(LITTLE_ZAN_LOAD_BREATH_MS))
+                }), about=view::Pivot::At(0.5, 0.5))
+            })
+          })
         })
       })
 
@@ -697,16 +759,6 @@ pub fn build_little_zan_bar(
           chevron_ref.v = Some(chev)
         })
       })
-    })
-
-    // Bottom 1pt line while the page is loading, in the target Space's accent (none at rest: the page is a card
-    // on the frame, as in a browser window).
-    let _ = bar.box(fn(sep : view::View) -> Unit {
-      let _ = sep.fills_across(true).height(1.0).rigid().points(false)
-        .ground(view::Live::By(fn() {
-          let s = state.get()
-          if s.loading { little_zan_space_ink(little_zan_target_space(s).accent_rgba, dark()) } else { 0L }
-        }))
     })
   })
 

@@ -702,9 +702,48 @@ test "little_zan_bar: the bar lies on the target Space's frame and tells the hos
   t.run_for(50.0)
   debug_assert(frames.length() == 1, "loading tells no frame")
   st.set(LittleZanState::{ ..st.untracked(), loading: false, target_space_id: "sp-dusk", window_h: 760.0 })
-  t.run_for(50.0)
+  // (long enough for the load pill to go: the bar is at rest after)
+  t.run_for(LITTLE_ZAN_LOAD_OUT_MS + 50.0)
   debug_assert(frames.length() == 2 && frames[1] == shell_frame_theme_payload(f_dusk.stops, false, true, 0.3), "told the new target's frame: \{frames.join(" | ")}")
   debug_assert(frames[1].contains("\"dark\":true") && frames[1].contains("\"grain\":0.3"), "payload carries appearance and grain: \{frames[1]}")
   debug_assert(t.contrast_faults().length() == 0, "themed dark frame contrast: \{t.contrast_faults().join("; ")}")
   lz_assert_zero_hz(t, "themed frame at rest")
+}
+
+test "little_zan_bar: a pill breathes under the domain while the page loads, the domain rising for it, and the bar idles at 0 Hz after" {
+  debug_assert((little_zan_load_alpha(0.0) - 0.12).abs() < 0.000001, "a breath starts at 12% ink")
+  debug_assert((little_zan_load_alpha(0.5) - 0.30).abs() < 0.000001, "a breath peaks at 30% ink")
+  debug_assert((little_zan_load_alpha(1.0) - 0.12).abs() < 0.000001, "a breath ends where the next begins")
+  debug_assert((little_zan_load_scale(0.0) - 0.72).abs() < 0.000001 && (little_zan_load_scale(0.5) - 1.0).abs() < 0.000001, "a breath is of the pill's size too")
+  for dark in [false, true] {
+    let tone = if dark { "dark" } else { "light" }
+    let (t, st, _mo) = lz_mount(lz_sample_state(dark))
+    t.run_for(200.0)
+    t.draw()
+    debug_assert(t.query(view::Role::Status, label="Loading") is None, "\{tone}: no pill at rest")
+    lz_assert_zero_hz(t, "\{tone} at rest")
+    let open0 = lz_node_rect(t, view::Role::Button, "Open in Personal")
+    let dom0 = t.rect_of("github.com").unwrap_or((0.0, 0.0, 0.0, 0.0))
+
+    st.set(LittleZanState::{ ..st.untracked(), loading: true })
+    t.run_for(LITTLE_ZAN_LOAD_IN_MS + 80.0)
+    t.draw()
+    let (px, py, pw, ph) = lz_node_rect(t, view::Role::Status, "Loading")
+    // (as drawn: somewhere in its breath, between 0.72 of its size and all of it)
+    debug_assert(pw >= LITTLE_ZAN_LOAD_W * 0.72 - 0.5 && pw <= LITTLE_ZAN_LOAD_W + 0.5 && (ph / pw - LITTLE_ZAN_LOAD_H / LITTLE_ZAN_LOAD_W).abs() <= 0.005, "\{tone}: pill is \{pw} x \{ph}")
+    let dom1 = t.rect_of("github.com").unwrap_or((0.0, 0.0, 0.0, 0.0))
+    debug_assert(((px + pw / 2.0) - (dom1.0 + dom1.2 / 2.0)).abs() <= 1.0, "\{tone}: pill sits under the middle of the domain")
+    debug_assert(py + ph <= LITTLE_ZAN_BAR_H - LITTLE_ZAN_LOAD_BOTTOM && py >= dom1.1 + dom1.3 - 6.0, "\{tone}: pill at y=\{py} lies under the domain inside the bar")
+    debug_assert((dom1.0 - dom0.0).abs() <= 0.5 && (dom1.2 - dom0.2).abs() <= 0.5, "\{tone}: the domain keeps its place across the bar")
+    debug_assert(lz_node_rect(t, view::Role::Button, "Open in Personal") == open0, "\{tone}: loading reflows nothing beside the domain")
+    debug_assert(t.wanted_after() == 0.0, "\{tone}: the pill breathes while the page loads (a frame wanted: \{t.wanted_why()})")
+    let cf = t.contrast_faults()
+    debug_assert(cf.length() == 0, "\{tone} loading contrast faults: \{cf.join("; ")}")
+
+    st.set(LittleZanState::{ ..st.untracked(), loading: false })
+    t.run_for(LITTLE_ZAN_LOAD_OUT_MS + 80.0)
+    t.draw()
+    debug_assert(t.query(view::Role::Status, label="Loading") is None, "\{tone}: the pill is gone once the page has loaded")
+    lz_assert_zero_hz(t, "\{tone} after loading")
+  }
 }
