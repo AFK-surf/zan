@@ -174,6 +174,8 @@ bool UnpackCookiePlaintext(int db_version,
 struct CookieTally {
   int imported = 0;
   int app_bound = 0;
+  int container_skipped = 0;          // Firefox userContextId containers (noted on done page, not an error)
+  int partitioned_other_skipped = 0;  // Firefox partitionKey/privateBrowsingId (diagnostic only, not shown in UI)
   int failed = 0;
   int bad_rows = 0;
   int expired = 0;

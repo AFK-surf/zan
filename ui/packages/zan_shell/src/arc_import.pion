@@ -92,12 +92,14 @@ pub struct ArcImport {
   pub cookies_skipped_keychain : Bool
   pub cookies_skipped : Int
   pub cookies_skipped_app_bound : Int
+  pub cookies_skipped_container : Int
   pub cookies_error : String
   pub local_storage_available : Bool
   pub local_storage_entries : Int
   pub local_storage_skipped : Int
   pub local_storage_error : String
   pub local_storage_limit_reached : Bool
+  pub local_storage_legacy : Bool
   pub indexed_db_available : Bool
   pub indexed_db_skipped : Int
   pub indexed_db_non_default_skipped : Int
@@ -128,9 +130,9 @@ pub fn arc_import_idle() -> ArcImport {
   ArcImport::{
     phase: ARC_IDLE, held: arc_none, counts: arc_none, error: "", step: 0, extensions: [], platform: "",
     is_default: false, denied: false, pw_skipped: 0, cookies_denied: false, cookies_skipped_keychain: false,
-    cookies_skipped: 0, cookies_skipped_app_bound: 0, cookies_error: "", local_storage_available: false,
+    cookies_skipped: 0, cookies_skipped_app_bound: 0, cookies_skipped_container: 0, cookies_error: "", local_storage_available: false,
     local_storage_entries: 0, local_storage_skipped: 0, local_storage_error: "", local_storage_limit_reached: false,
-    indexed_db_available: false, indexed_db_skipped: 0, indexed_db_non_default_skipped: 0, indexed_db_error: "",
+    local_storage_legacy: false, indexed_db_available: false, indexed_db_skipped: 0, indexed_db_non_default_skipped: 0, indexed_db_error: "",
     indexed_db_limit_reached: false, bookmarks_error: "", history_error: "", made_default: 0,
     source_id: "arc", source_name: "Arc", source_family: "chromium", profile_id: "", profile_name: "", has_arc_data: true,
     keychain_service: "Arc Safe Storage", sources: [], picked_source_id: "", picked_profile_id: "",
@@ -167,16 +169,21 @@ fn arc_say(store : SidebarStore, key : String, word : String) -> Unit {
   match store.arc_words.get(key) { Some(w) => if w.untracked() != word { w.set(word) }; None => () }
 }
 
-///| The kinds a look found worth a pill: Arc shows all six (+ extras when non-zero); Firefox-family shows Bookmarks
-///| and History; non-Arc Chromium shows Chromium-common kinds.
-fn arc_kinds_for_source(c : ArcCounts, has_arc_data : Bool, family : String) -> Array[(String, String, String)] {
-  if family == "firefox" {
-    return [
+///| The kinds a look found worth a pill: Arc shows all six (+ extras when non-zero); Firefox-family shows Bookmarks,
+///| History, and Site Data (when cookies/localStorage or a site-data error is present); non-Arc Chromium shows
+///| Chromium-common kinds.
+fn arc_kinds_for_source(a : ArcImport) -> Array[(String, String, String)] {
+  if a.source_family == "firefox" {
+    let out : Array[(String, String, String)] = [
       ("bookmarks", "Bookmarks", shell_ui::ICON_BOOKMARK),
       ("history", "History", shell_ui::ICON_CLOCK),
     ]
+    if a.held.cookies > 0 || a.local_storage_available || a.cookies_error != "" || a.local_storage_error != "" {
+      out.push(("cookies", "Site Data", shell_ui::ICON_GLOBE))
+    }
+    return out
   }
-  if !has_arc_data {
+  if !a.has_arc_data {
     return [
       ("bookmarks", "Bookmarks", shell_ui::ICON_BOOKMARK),
       ("history", "History", shell_ui::ICON_CLOCK),
@@ -186,12 +193,12 @@ fn arc_kinds_for_source(c : ArcCounts, has_arc_data : Bool, family : String) -> 
     ]
   }
   let out : Array[(String, String, String)] = []
-  for k in arc_kinds { if k.0 != "extras" || arc_kind_count(c, k.0) > 0 { out.push(k) } }
+  for k in arc_kinds { if k.0 != "extras" || arc_kind_count(a.held, k.0) > 0 { out.push(k) } }
   out
 }
 
 fn arc_kind_allowed(has_arc_data : Bool, family : String, key : String) -> Bool {
-  if family == "firefox" { return key == "bookmarks" || key == "history" }
+  if family == "firefox" { return key == "bookmarks" || key == "history" || key == "cookies" }
   has_arc_data || key == "bookmarks" || key == "history" || key == "passwords" || key == "cookies" || key == "archive"
 }
 
@@ -372,9 +379,9 @@ fn arc_any_on(store : SidebarStore, a : ArcImport) -> Bool {
   false
 }
 
-///| The Mac asks for its keychain before the source's passwords or cookies come over (localStorage needs no keychain).
+///| The Mac asks for its keychain before Chromium-family passwords or cookies come over (Firefox cookies & localStorage are plaintext).
 fn arc_asks_keychain(store : SidebarStore, a : ArcImport) -> Bool {
-  a.platform == "macos" && (arc_on(store, a, "passwords") || (arc_on(store, a, "cookies") && a.held.cookies > 0))
+  a.platform == "macos" && a.source_family != "firefox" && (arc_on(store, a, "passwords") || (arc_on(store, a, "cookies") && a.held.cookies > 0))
 }
 
 fn arc_keychain_copy(store : SidebarStore, a : ArcImport) -> (String, String, String) {
@@ -518,8 +525,8 @@ fn arc_run(store : SidebarStore, skip_keychain : Bool) -> Unit {
   }
   arc_set(store, ArcImport::{ ..a, phase: ARC_IMPORTING, step: ARC_STEP_IMPORT, error: "", denied: false, pw_skipped: 0,
     cookies_denied: false, cookies_skipped_keychain: ck_skipped_kc, cookies_skipped: 0, cookies_skipped_app_bound: 0,
-    cookies_error: "", local_storage_entries: 0, local_storage_skipped: 0, local_storage_error: "",
-    local_storage_limit_reached: false, indexed_db_skipped: 0, indexed_db_non_default_skipped: 0,
+    cookies_skipped_container: 0, cookies_error: "", local_storage_entries: 0, local_storage_skipped: 0, local_storage_error: "",
+    local_storage_limit_reached: false, local_storage_legacy: false, indexed_db_skipped: 0, indexed_db_non_default_skipped: 0,
     indexed_db_error: "", indexed_db_limit_reached: false, bookmarks_error: "", history_error: "" },
     "arcImportRun", payload)
 }
@@ -611,9 +618,11 @@ pub fn arc_import_reply(store : SidebarStore, method : String, ok : Bool, payloa
     let error = if ok { "" } else if code != "" { code } else if said("error") != "" { said("error") } else { "import_failed" }
     let denied = json::as_bool(json::obj_get(v, "passwordsDenied").unwrap_or(json::JsonValue::JNull)).unwrap_or(false)
     let cookies_denied = json::as_bool(json::obj_get(v, "cookiesDenied").unwrap_or(json::JsonValue::JNull)).unwrap_or(false)
+    let ck_container = arc_count(v, "cookiesSkippedContainer")
     let cookies_error = said("cookiesError")
     let ls_error = said("localStorageError")
     let ls_limit = json::as_bool(json::obj_get(v, "localStorageLimitReached").unwrap_or(json::JsonValue::JNull)).unwrap_or(false)
+    let ls_legacy = json::as_bool(json::obj_get(v, "localStorageLegacy").unwrap_or(json::JsonValue::JNull)).unwrap_or(false)
     let idb_error = said("indexedDbError")
     let idb_limit = json::as_bool(json::obj_get(v, "indexedDbLimitReached").unwrap_or(json::JsonValue::JNull)).unwrap_or(false)
     let bm_error = said("bookmarksError")
@@ -638,10 +647,10 @@ pub fn arc_import_reply(store : SidebarStore, method : String, ok : Bool, payloa
     store.arc_import.set(ArcImport::{
       ..cur, phase: ARC_DONE, counts, error, denied, pw_skipped: arc_count(v, "passwordsSkipped"),
       cookies_denied, cookies_skipped: arc_count(v, "cookiesSkipped"),
-      cookies_skipped_app_bound: arc_count(v, "cookiesSkippedAppBound"), cookies_error,
+      cookies_skipped_app_bound: arc_count(v, "cookiesSkippedAppBound"), cookies_skipped_container: ck_container, cookies_error,
       local_storage_entries: arc_count(v, "localStorageEntries"),
       local_storage_skipped: arc_count(v, "localStorageSkipped"),
-      local_storage_error: ls_error, local_storage_limit_reached: ls_limit,
+      local_storage_error: ls_error, local_storage_limit_reached: ls_limit, local_storage_legacy: ls_legacy,
       indexed_db_skipped: arc_count(v, "indexedDbSkipped"),
       indexed_db_non_default_skipped: arc_count(v, "indexedDbNonDefaultSkipped"),
       indexed_db_error: idb_error, indexed_db_limit_reached: idb_limit,
@@ -1243,7 +1252,7 @@ fn arc_steps(left : view::View, store : SidebarStore, close : () -> Unit) -> Uni
     })
     b.show(fn() { st().phase == ARC_FOUND }, at_once=true, fn(g0 : view::View) -> Unit {
       let _ = g0.fill()
-      let kinds = signals::untracked(fn() { arc_kinds_for_source(st().held, st().has_arc_data, st().source_family) })
+      let kinds = signals::untracked(fn() { arc_kinds_for_source(st()) })
       let _ = ui::scroll_box(g0, fn(g : view::View) -> Unit {
       let _ = g.grid(fn() { kinds.length() }, min_col_w=150.0, gap=8.0, max_cols=2, fn(cell : view::View, i : Int) -> Unit {
         let k = kinds[i]
@@ -1316,7 +1325,7 @@ fn arc_steps(left : view::View, store : SidebarStore, close : () -> Unit) -> Uni
     else { a.source_name + "’s data could not be brought over" + why + ". Nothing in Zan was changed." }
   }, fn(b : view::View) -> Unit {
     let picked : Array[(String, String, String)] = []
-    for k in signals::untracked(fn() { arc_kinds_for_source(st().held, st().has_arc_data, st().source_family) }) {
+    for k in signals::untracked(fn() { arc_kinds_for_source(st()) }) {
       if signals::untracked(fn() { arc_on(store, st(), k.0) }) { picked.push(k) }
     }
     let _ = ui::scroll_box(b, fn(sc : view::View) -> Unit {
@@ -1374,6 +1383,7 @@ fn arc_steps(left : view::View, store : SidebarStore, close : () -> Unit) -> Uni
           else if s == "done" && k.0 == "passwords" && a.pw_skipped > 0 { value() + " · " + arc_num(a.pw_skipped) + " skipped" }
           else if s == "done" && k.0 == "cookies" && a.cookies_skipped_app_bound > 0 { value() + " · " + arc_num(a.cookies_skipped_app_bound) + " locked" }
           else if s == "done" && k.0 == "cookies" && a.cookies_skipped > 0 { value() + " · " + arc_num(a.cookies_skipped) + " skipped" }
+          else if s == "done" && k.0 == "cookies" && value() == "" && a.cookies_skipped_container > 0 { "None found" }
           else if s == "done" { value() } else { "" }
         }
         let under_ink = fn(s : lg::SurfacePalette) { if status() == "denied" { s.warning } else if status() == "error" { s.danger } else { s.ink_secondary } }
@@ -1468,11 +1478,15 @@ fn arc_steps(left : view::View, store : SidebarStore, close : () -> Unit) -> Uni
         else if a.cookies_error == "cookies_key_not_found" || a.cookies_error == "cookies_key_unavailable" { " Cookies skipped (encryption key unavailable)." }
         else { " Cookies could not be imported." }
       } else { "" }
+    let ck_container = if a.cookies_skipped_container > 0 && !ck_denied && !a.cookies_skipped_keychain {
+        " Cookies in " + a.source_name + " containers were not imported."
+      } else { "" }
     let ls = if ls_err {
         if a.local_storage_error == "local_storage_permission_denied" { " Site data skipped (permission denied)." }
         else if a.local_storage_error == "local_storage_unsupported_version" { " Site data skipped (unsupported format)." }
         else { " Site data could not be imported." }
-      } else if a.local_storage_limit_reached { " Some site data was skipped (size limit reached)." }
+      } else if a.local_storage_legacy { " Older " + a.source_name + " site data format could not be imported." }
+      else if a.local_storage_limit_reached { " Some site data was skipped (size limit reached)." }
       else { "" }
     let idb = if idb_err {
         " " + arc_idb_sentence(a.indexed_db_error, a.source_name)
@@ -1480,8 +1494,8 @@ fn arc_steps(left : view::View, store : SidebarStore, close : () -> Unit) -> Uni
       else { "" }
     let bm = if a.bookmarks_error != "" { " " + arc_bookmarks_sentence(a.bookmarks_error) } else { "" }
     let hist = if a.history_error != "" { " " + arc_history_sentence(a.history_error) } else { "" }
-    let head = if s != "" { "Imported " + s + "." } else if pw == "" && ck == "" && ls == "" && idb == "" && bm == "" && hist == "" { "Zan is ready when you are." } else { "" }
-    (head + pw + ck + ls + idb + bm + hist).trim()
+    let head = if s != "" { "Imported " + s + "." } else if pw == "" && ck == "" && ck_container == "" && ls == "" && idb == "" && bm == "" && hist == "" { "Zan is ready when you are." } else { "" }
+    (head + pw + ck + ls + idb + bm + hist + ck_container).trim()
   }, fn(b : view::View) -> Unit {
     b.show(fn() { !st().is_default }, at_once=true, fn(r : view::View) -> Unit {
       let set = fn() { st().made_default == 2 }

@@ -2,13 +2,17 @@
 #define CHROME_BROWSER_UI_ZAN_ZAN_ARC_IMPORT_FIREFOX_H_
 
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <vector>
 
 #include "base/files/file_path.h"
+#include "chrome/browser/ui/zan/zan_arc_import.h"
+#include "chrome/browser/ui/zan/zan_arc_import_cookies.h"
 #include "chrome/browser/ui/zan/zan_arc_import_extra_policy.h"
 #include "chrome/browser/ui/zan/zan_arc_import_firefox_policy.h"
+#include "chrome/browser/ui/zan/zan_arc_import_localstorage.h"
 #include "chrome/browser/ui/zan/zan_arc_import_policy.h"
 #include "chrome/browser/ui/zan/zan_import_sources_policy.h"
 
@@ -43,6 +47,20 @@ std::string ReadFirefoxHistory(const base::FilePath& root,
                                std::string_view profile_id,
                                int64_t now_chromium_us,
                                std::vector<arc::Visit>& out);
+
+// Blocking: counts non-expired default-container cookies in `cookies.sqlite` (plaintext, no Keychain).
+CookieScanSummary CountFirefoxCookies(const base::FilePath& root, std::string_view profile_id);
+
+// Blocking: reads cookies from `cookies.sqlite` into the shared `CookiesRead` model for `ZanArcImport::Cookies()`.
+std::unique_ptr<ZanArcImport::CookiesRead> ReadFirefoxCookies(const base::FilePath& root, std::string_view profile_id);
+
+// Blocking: existence probe only (never opens SQLite) for LSNG `storage/default/*/ls/data.sqlite` or legacy
+// `webappsstore.sqlite`.
+LocalStorageScanSummary ProbeFirefoxLocalStorage(const base::FilePath& root, std::string_view profile_id);
+
+// Blocking: reads LSNG `storage/default/<origin>/ls/data.sqlite` into the shared `LocalStorageReadData` model.
+std::unique_ptr<ZanArcImport::LocalStorageReadData> ReadFirefoxLocalStorage(const base::FilePath& root,
+                                                                            std::string profile_id);
 
 }  // namespace zan
 

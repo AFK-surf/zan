@@ -179,6 +179,7 @@ source_set("zan") {
     "zan_arc_import_firefox.cc",
     "zan_arc_import_firefox.h",
     "zan_arc_import_firefox_policy.h",
+    "zan_arc_import_firefox_sitedata_policy.h",
     "zan_arc_import_indexeddb.cc",
     "zan_arc_import_indexeddb.h",
     "zan_arc_import_indexeddb_policy.h",

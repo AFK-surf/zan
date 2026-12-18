@@ -39,6 +39,9 @@ std::unique_ptr<ZanArcImport::CookiesRead> ReadArcCookiesWithKey(const arc::Brow
                                                                  const std::string& profile_dir,
                                                                  SharedSourceKey& shared_key);
 
+// Builds a `net::CanonicalCookie` from a source-neutral `arc::CookieRow` and plaintext value.
+std::unique_ptr<net::CanonicalCookie> BuildCanonicalCookie(const arc::CookieRow& r, std::string_view value);
+
 }  // namespace zan
 
 #endif  // CHROME_BROWSER_UI_ZAN_ZAN_ARC_IMPORT_COOKIES_H_
