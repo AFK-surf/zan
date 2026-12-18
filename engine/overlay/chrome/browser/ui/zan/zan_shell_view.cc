@@ -27,6 +27,7 @@
 #include "chrome/browser/ui/tabs/vertical_tab_strip_state.h"
 #include "chrome/browser/ui/tabs/vertical_tab_strip_state_controller.h"
 #include "chrome/browser/ui/views/frame/shadow_frame_view.h"
+#include "chrome/browser/ui/zan/zan_content_window_drag.h"
 #include "chrome/browser/ui/zan/zan_extensions_policy.h"
 #include "chrome/browser/ui/zan/zan_frame_spacing.h"
 #include "chrome/browser/ui/zan/zan_heartbeat.h"
@@ -174,6 +175,9 @@ ZanShellView::ZanShellView(
 }
 
 ZanShellView::~ZanShellView() {
+  content_window_drag_.reset();
+  multi_contents_view_observation_.Reset();
+  multi_contents_view_ = nullptr;
 #if BUILDFLAG(IS_MAC)
   mac_window_buttons_.reset();
 #endif
@@ -604,6 +608,14 @@ void ZanShellView::SetDraggableRegion(SkRegion region) {
 }
 
 void ZanShellView::BindEmptyNtpHost(views::View* multi_contents_view) {
+  multi_contents_view_observation_.Reset();
+  multi_contents_view_ = multi_contents_view;
+  if (multi_contents_view_) {
+    multi_contents_view_observation_.Observe(multi_contents_view_);
+  }
+  if (content_window_drag_) {
+    content_window_drag_->SetViewportView(multi_contents_view_);
+  }
   if (empty_ntp_) {
     empty_ntp_->BindMultiContentsView(multi_contents_view);
   }
@@ -697,8 +709,12 @@ void ZanShellView::OnEvent(const ui::Event& event) {
 
 void ZanShellView::OnWidgetActivationChanged(views::Widget*, bool active) {
   RefreshTopToolbar(browser_);
-  if (!active)
+  if (!active) {
     DismissSidebarTransientPopovers();
+    if (content_window_drag_) {
+      content_window_drag_->ResetDragState();
+    }
+  }
 }
 
 void ZanShellView::ResetSidebarObservation() {
@@ -711,6 +727,7 @@ void ZanShellView::ResetSidebarObservation() {
 }
 
 void ZanShellView::OnWidgetDestroying(views::Widget*) {
+  content_window_drag_.reset();
 #if BUILDFLAG(IS_MAC)
   // Drop frame observers before AppKit tears down the titlebar.
   mac_window_buttons_.reset();
@@ -744,6 +761,8 @@ void ZanShellView::AddedToWidget() {
   }
 #endif
   heartbeat_ = HeartbeatWindow::Observe(GetWidget());
+  content_window_drag_ = CreateContentWindowDragController(
+      this, browser_, GetWidget(), multi_contents_view_);
   root_view_observation_.Reset();
   last_root_view_size_ = gfx::Size();
   if (views::Widget* widget = GetWidget(); widget && widget->GetRootView()) {
@@ -795,6 +814,7 @@ void ZanShellView::RemovedFromWidget() {
   last_sidebar_origin_ = gfx::Point();
   has_sidebar_origin_ = false;
   heartbeat_.reset();
+  content_window_drag_.reset();
 #if BUILDFLAG(IS_WIN)
   win_texture_probe_.reset();
   win_flyout_texture_active_ = false;
@@ -823,6 +843,9 @@ void ZanShellView::OnThemeChanged() {
 }
 
 void ZanShellView::OnViewBoundsChanged(views::View* observed_view) {
+  if (!root_view_observation_.IsObservingSource(observed_view)) {
+    return;
+  }
   if (observed_view && observed_view->size() != last_root_view_size_) {
     last_root_view_size_ = observed_view->size();
     if (invar_sidebar_) {
@@ -835,6 +858,13 @@ void ZanShellView::OnViewBoundsChanged(views::View* observed_view) {
 void ZanShellView::OnViewIsDeleting(views::View* observed_view) {
   if (root_view_observation_.IsObservingSource(observed_view)) {
     root_view_observation_.Reset();
+  }
+  if (multi_contents_view_observation_.IsObservingSource(observed_view)) {
+    multi_contents_view_observation_.Reset();
+    multi_contents_view_ = nullptr;
+    if (content_window_drag_) {
+      content_window_drag_->SetViewportView(nullptr);
+    }
   }
 }
 

@@ -72,6 +72,7 @@ source_set("zan_switches") {
 source_set("zan_hooks") {
   public = [
     "zan_compact_header_policy.h",
+    "zan_content_window_drag_policy.h",
     "zan_empty_tab_policy.h",
     "zan_essentials_policy.h",
     "zan_frame_drag_policy.h",
@@ -196,6 +197,7 @@ source_set("zan") {
     "zan_download_policy.h",
     "zan_drag_card_widget.cc",
     "zan_drag_card_widget.h",
+    "zan_content_window_drag.h",
     "zan_empty_ntp_controller.cc",
     "zan_empty_ntp_controller.h",
     "zan_extension_actions.cc",
@@ -399,6 +401,7 @@ source_set("zan") {
   ]
   if (is_mac) {
     sources += [
+      "zan_content_window_drag_mac.mm",
       "zan_invar_view_mac.mm",
       "zan_overlay_corner_policy.h",
       "zan_overlay_widget_mac.mm",
@@ -431,6 +434,7 @@ source_set("zan") {
     ]
   } else if (is_win) {
     sources += [
+      "zan_content_window_drag_win.cc",
       "zan_invar_texture_view_win.cc",
       "zan_invar_texture_view_win.h",
       "zan_invar_view_win.cc",
@@ -454,6 +458,9 @@ source_set("zan") {
       "dwmapi.lib",
     ]
   } else {
-    sources += [ "zan_invar_view_stub.cc" ]
+    sources += [
+      "zan_content_window_drag_stub.cc",
+      "zan_invar_view_stub.cc",
+    ]
   }
 }
