@@ -54,6 +54,27 @@ def catalog(profile):
     return json.loads(raw).get("profile", {}).get("info_cache", {})
 
 
+# Chromium commits Local State on a 10s timer, and at once on a clean exit.
+# The Settings rows are drawn from ProfileAttributesStorage, which updates
+# Local State in memory before a created or renamed row shows. So a check that
+# only needs the name on disk eventually reads it after Browser.close instead
+# of waiting out the timer while the browser runs.
+def names_on_disk(profile):
+    """Profile names by ID in Local State, read after the browser exited cleanly."""
+    names = {k: v.get("name") for k, v in until("Local State after shutdown", lambda: catalog(profile)).items()}
+    if not names.get("Default"):
+        raise RuntimeError(f"Default Profile missing from Local State after shutdown: {names}")
+    return names
+
+
+def only_id(names, name):
+    """The one non-Default Profile ID with this name, when it is the only secondary Profile."""
+    others = {k: v for k, v in names.items() if k != "Default"}
+    if list(others.values()) != [name]:
+        return None
+    return next(iter(others))
+
+
 class Browser:
     def __init__(self, proc, profile, ws, desktop, launch_title):
         self.launch_title = launch_title
@@ -269,16 +290,17 @@ def case_delete_folder(browser, retained):
     browser.check("folder deleted")
 
 
-def case_create(browser):
+def case_create(browser, persisted=True):
     browser.fill("New Profile Name", NAME)
     browser.submit("New Profile Name", witness=("case_create", "settings-create"))
     browser.control("Rename Profile " + NAME)
-    profile_id = browser.profile_id(NAME)
+    # Without `persisted` the caller reads the new ID from disk later on.
+    profile_id = browser.profile_id(NAME) if persisted else None
     browser.check("create")
     return profile_id
 
 
-def switch_rename_editor(browser, original, second):
+def switch_rename_editor(browser, original):
     browser.click("Rename Profile " + NAME)
     browser.fill("Rename Profile", "Unsaved draft")
     print("Secondary Profile draft open; moving to active Profile", flush=True)
@@ -297,9 +319,10 @@ def switch_rename_editor(browser, original, second):
     changed = "HandoffHome"
     browser.fill("Rename Profile", changed)
     browser.click("Save Rename Profile " + original)
-    if browser.profile_id(changed) != "Default" or browser.profile_id(NAME) != second:
-        raise AssertionError("Editor handoff wrote a different Profile")
-    browser.check("editor moved to active Profile; both persisted identities verified")
+    browser.control("Switch to Profile " + NAME)
+    browser.control("Rename Profile " + changed)
+    # Which Profile on disk took which name is checked after shutdown (check_profiles).
+    browser.check("editor moved to active Profile")
     return changed
 
 
@@ -311,8 +334,8 @@ def case_rename(browser, profile_id):
     browser.fill("Rename Profile", RENAMED)
     browser.click("Save Rename Profile " + NAME, witness=("case_rename", "settings-rename-secondary"))
     browser.control("Switch to Profile " + RENAMED)
-    if browser.profile_id(RENAMED) != profile_id:
-        raise RuntimeError("Rename changed the persisted profile identity")
+    # The persisted identity is checked on disk later: after shutdown
+    # (check_profiles), or before deletion under the action trace (case_delete).
     browser.check("rename")
 
 
@@ -346,7 +369,8 @@ def check_active_profile_path(browser, expected_id):
     return target
 
 
-def case_switch(browser, original):
+def case_switch(browser, original, ids):
+    # `ids` maps each Profile name to the ID already known for it.
     for target, previous in ((RENAMED, original), (original, RENAMED)):
         switch = "Switch to Profile " + target
         witness = ("case_switch", "settings-profiles") if target == RENAMED else None
@@ -359,12 +383,18 @@ def case_switch(browser, original):
         if browser.desktop.find(switch):
             raise RuntimeError("Target profile still offers Switch after it became active")
         if not TRACE.enabled:
-            check_active_profile_path(browser, browser.profile_id(target))
+            check_active_profile_path(browser, ids[target])
     browser.check("switch")
 
 
-def case_delete(browser, profile_id):
-    if browser.profile_id(RENAMED) != profile_id:
+def case_delete(browser, profile_id=None):
+    if profile_id is None:
+        # Created and renamed in this same session: wait for the one Local
+        # State commit that carries both, so removal below is seen on disk.
+        profile_id = until("renamed secondary Profile on disk",
+                           lambda: only_id({k: v.get("name") for k, v in catalog(browser.profile).items()}, RENAMED),
+                           browser.proc)
+    elif browser.profile_id(RENAMED) != profile_id:
         raise RuntimeError("Renamed profile identity changed before deletion")
     for action in ("Delete Profile ", "Confirm Delete Profile "):
         witness = ("case_delete", "settings-delete") if action.startswith("Confirm") else None
@@ -579,13 +609,15 @@ def check_member_pages(browser, host_target, active_target):
 def member_case(start, profile, until):
     with start(profile_id="Default", title="Standalone A") as browser:
         browser.settings()
-        original = until("original profile name",
-                         lambda: catalog(profile).get("Default", {}).get("name"), browser.proc)
-        member_id = case_create(browser)
+        case_create(browser, persisted=False)
         browser.fill("Filter Settings", "Toolbar")
         layout.set_toolbar(browser, until, True)
         layout.open_layout(browser)
         layout.set_toolbar(browser, until, False)
+    names = names_on_disk(profile)
+    original, member_id = names["Default"], only_id(names, NAME)
+    if member_id is None:
+        raise RuntimeError(f"Expected one created Profile {NAME} on disk after shutdown: {names}")
     with start(profile_id=member_id, title="Standalone B") as browser:
         layout.open_layout(browser)
         layout.set_toolbar(browser, until, True)
@@ -791,16 +823,22 @@ def check_profiles(exe, lib):
             browser.settings()
             original = until("original profile name",
                              lambda: catalog(profile).get("Default", {}).get("name"), browser.proc)
-            created = case_create(browser)
+            # The action trace runs a dedicated library; Browser profiles checks
+            # the same Profile actions on disk with the production one.
+            created = case_create(browser, persisted=not TRACE.enabled)
             if not TRACE.enabled:
-                original = switch_rename_editor(browser, original, created)
+                original = switch_rename_editor(browser, original)
             case_rename(browser, created)
-            case_switch(browser, original)
+            case_switch(browser, original, {RENAMED: created, original: "Default"})
             if TRACE.enabled:
-                case_delete(browser, created)
+                case_delete(browser)
         if TRACE.enabled:
             TRACE.check_complete()
             return
+        names = names_on_disk(profile)
+        if names.get("Default") != original or only_id(names, RENAMED) != created:
+            raise RuntimeError(f"Editor handoff or rename wrote a different Profile: {names}")
+        print("Both renamed Profiles persisted under their own IDs:", names, flush=True)
         with launch(exe, profile, lib) as browser:
             browser.settings()
             case_delete(browser, created)
