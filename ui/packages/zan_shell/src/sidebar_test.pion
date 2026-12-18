@@ -6388,7 +6388,7 @@ test "PR #155 - per-surface dark_by isolates dark overlay card from light sideba
     debug_assert(!lg::is_dark(), "omitted darkMode after Dark -> System must release global dark override back to light window")
     t_rel.dispose()
 
-    // PR #170 R1 P3: Dark sidebar pinned extension badge & Update Ready pill actually draw #0973DF (never #075FB8) under global Light!
+    // PR #170 R1 P3: Dark sidebar pinned extension badge actually draws #0973DF (never #075FB8) under global Light!
     lg::set_dark(Some(false))
     let dark_sb = SidebarStore::new(704, fn(_, _) { () }, fn(_, _, _, _) { () })
     dark_sb.apply_snapshot(parse_snapshot_json(
@@ -6413,7 +6413,8 @@ test "PR #155 - per-surface dark_by isolates dark overlay card from light sideba
       if c == 0x0973DFFFL { dark_accent_count += 1 }
       if c == 0x075FB8FFL { leaked_accent_count += 1 }
     }
-    debug_assert(dark_accent_count >= 2 && leaked_accent_count == 0, "dark sidebar badge + update pill must draw #0973DF (>=2), never #075FB8: got dark=\{dark_accent_count} leaked=\{leaked_accent_count}")
+    // (the Update pill is clear glass on this Paper Space, no accent fill of its own: only the badge draws the accent)
+    debug_assert(dark_accent_count >= 1 && leaked_accent_count == 0, "dark sidebar badge must draw #0973DF, never #075FB8: got dark=\{dark_accent_count} leaked=\{leaked_accent_count}")
     t_badge.dispose()
     lg::set_dark(None)
 
