@@ -40,7 +40,11 @@
 namespace zan {
 
 struct ZanArcImport::Scan {
+  const arc::BrowserSource* source = &arc::DefaultSource();
   base::FilePath root;
+  std::string profile_dir;
+  std::string profile_name;
+  base::ListValue detected_sources;
   arc::Plan plan;
   arc::assets::Assets assets;
   std::vector<arc::Bookmark> bookmarks;
@@ -96,74 +100,233 @@ std::optional<arc::Json> ReadArcJson(const base::FilePath& path) {
 
 namespace {
 
-base::FilePath DefaultArcRoot() {
+base::FilePath ResolveSourceRoot(const arc::BrowserSource& source) {
 #if BUILDFLAG(IS_MAC)
-  return base::GetHomeDir().Append("Library/Application Support/Arc");
+  return base::GetHomeDir().Append("Library/Application Support").Append(source.mac_rel_dir);
 #elif BUILDFLAG(IS_WIN)
-  // The Store package (TheBrowserCompany.Arc_<publisher id>), else %LOCALAPPDATA%\Arc.
+  if (source.win_base == arc::WinBase::kRoamingAppData) {
+    base::FilePath roaming;
+    if (!base::PathService::Get(base::DIR_ROAMING_APP_DATA, &roaming)) return {};
+    return roaming.Append(base::FilePath::FromUTF8Unsafe(source.win_rel_dir));
+  }
   base::FilePath local;
   if (!base::PathService::Get(base::DIR_LOCAL_APP_DATA, &local)) return {};
-  base::FileEnumerator packages(local.Append(L"Packages"), false,
-                                base::FileEnumerator::DIRECTORIES, L"TheBrowserCompany.Arc_*");
-  for (base::FilePath p = packages.Next(); !p.empty(); p = packages.Next()) {
-    if (base::PathExists(p.Append(L"LocalCache\\Local\\Arc\\StorableSidebar.json"))) {
-      return p.Append(L"LocalCache\\Local\\Arc");
+  if ((source.win_base == arc::WinBase::kStoreOrLocalAppData || source.win_base == arc::WinBase::kStoreOnly) &&
+      !source.win_store_prefix.empty()) {
+    const std::wstring pattern = base::UTF8ToWide(std::string(source.win_store_prefix) + "*");
+    base::FileEnumerator packages(local.Append(L"Packages"), false, base::FileEnumerator::DIRECTORIES, pattern);
+    for (base::FilePath p = packages.Next(); !p.empty(); p = packages.Next()) {
+      const base::FilePath candidate = p.Append(L"LocalCache\\Local")
+                                           .Append(base::FilePath::FromUTF8Unsafe(source.win_rel_dir));
+      const base::FilePath marker = source.has_arc_proprietary
+                                        ? candidate.Append(L"StorableSidebar.json")
+                                        : SourceUserDataDir(source, candidate);
+      if (base::PathExists(marker)) return candidate;
     }
+    if (source.win_base == arc::WinBase::kStoreOnly) return {};
   }
-  return local.Append(L"Arc");
+  return local.Append(base::FilePath::FromUTF8Unsafe(source.win_rel_dir));
 #else
   return {};
 #endif
 }
 
-// Blocking: reads Arc's files under `root` (Arc's own place when empty).
-std::unique_ptr<ZanArcImport::Scan> ReadScan(base::FilePath root, bool extras, arc::Kinds kinds) {
-  root = root.empty() ? DefaultArcRoot() : root;
-  std::optional<arc::Json> sidebar;
-  if (!root.empty()) sidebar = ReadArcJson(root.Append(FILE_PATH_LITERAL("StorableSidebar.json")));
-  if (!sidebar) return nullptr;
-  auto scan = std::make_unique<ZanArcImport::Scan>();
-  scan->root = root;
-  scan->plan = arc::ParseSidebar(*sidebar);
-  scan->assets = arc::assets::Read(root, *sidebar, kinds, Decode);
-  if (auto archive = ReadArcJson(root.Append(FILE_PATH_LITERAL("StorableArchiveItems.json")))) {
-    arc::AddArchive(*archive, scan->plan);
+bool ProfileHasData(const base::FilePath& profile_path) {
+  if (base::IsLink(profile_path) || !base::DirectoryExists(profile_path)) return false;
+  for (const auto* file : {FILE_PATH_LITERAL("Bookmarks"), FILE_PATH_LITERAL("History"),
+                           FILE_PATH_LITERAL("Login Data"), FILE_PATH_LITERAL("Preferences"),
+                           FILE_PATH_LITERAL("Secure Preferences")}) {
+    const base::FilePath p = profile_path.Append(file);
+    if (!base::IsLink(p) && base::PathExists(p)) return true;
   }
-  // Every Arc profile's bookmarks ("Default", "Profile 1", ...: a fixed order).
-  const base::FilePath user_data = root.Append(FILE_PATH_LITERAL("User Data"));
-  std::vector<base::FilePath> profiles;
-  base::FileEnumerator dirs(user_data, false, base::FileEnumerator::DIRECTORIES);
-  for (base::FilePath p = dirs.Next(); !p.empty(); p = dirs.Next()) {
-    const std::string name = p.BaseName().AsUTF8Unsafe();
-    if (name == "Default" || name.starts_with("Profile ")) profiles.push_back(p);
+  return false;
+}
+
+std::vector<arc::SourceProfile> ExistingProfiles(const arc::BrowserSource& source, const base::FilePath& user_data) {
+  if (base::IsLink(user_data) || !base::DirectoryExists(user_data)) return {};
+  const base::FilePath local_state = user_data.Append(FILE_PATH_LITERAL("Local State"));
+  const std::optional<arc::Json> state = base::IsLink(local_state) ? std::nullopt : ReadArcJson(local_state);
+  std::vector<arc::SourceProfile> out;
+  for (arc::SourceProfile& p : arc::ParseProfiles(state ? &*state : nullptr)) {
+    if (ProfileHasData(user_data.AppendASCII(p.dir))) out.push_back(std::move(p));
   }
-  std::sort(profiles.begin(), profiles.end());
-  std::set<std::string> seen;
-  for (const base::FilePath& p : profiles) {
-    if (auto marks = ReadArcJson(p.Append(FILE_PATH_LITERAL("Bookmarks")))) {
-      arc::AddBookmarks(*marks, seen, scan->bookmarks);
+  if (out.empty() && source.allow_root_profile && ProfileHasData(user_data)) {
+    out.push_back(arc::SourceProfile{"", "Default"});
+  }
+  return out;
+}
+
+struct DetectedSource {
+  const arc::BrowserSource* source;
+  std::vector<arc::SourceProfile> profiles;
+};
+
+// `first_only`: quiet NTP card probe stops at the first browser whose data directory exists without touching the rest.
+std::vector<DetectedSource> DetectSources(bool first_only) {
+  std::vector<DetectedSource> out;
+  for (const arc::BrowserSource& s : arc::kBrowserSources) {
+    const base::FilePath root = ResolveSourceRoot(s);
+    if (root.empty() || base::IsLink(root)) continue;
+    if (s.has_arc_proprietary) {
+      const base::FilePath sidebar = root.Append(FILE_PATH_LITERAL("StorableSidebar.json"));
+      if (!base::IsLink(sidebar) && base::PathExists(sidebar)) {
+        out.push_back(DetectedSource{&s, {arc::SourceProfile{"", ""}}});
+        if (first_only) break;
+      }
+      continue;
+    }
+    const base::FilePath user_data = SourceUserDataDir(s, root);
+    if (base::IsLink(user_data) || !base::DirectoryExists(user_data)) continue;
+    std::vector<arc::SourceProfile> profiles = ExistingProfiles(s, user_data);
+    if (!profiles.empty()) {
+      out.push_back(DetectedSource{&s, std::move(profiles)});
+      if (first_only) break;
     }
   }
-  if (auto prefs = ReadArcJson(user_data.Append(FILE_PATH_LITERAL("Default"))
-                                   .Append(FILE_PATH_LITERAL("Preferences")))) {
-    scan->prefs = arc::ParsePreferences(*prefs);
-    std::erase_if(scan->prefs, [](const arc::Pref& p) {  // a real local folder, no link
+  return out;
+}
+
+base::ListValue EncodeDetectedSources(const std::vector<DetectedSource>& detected) {
+  base::ListValue list;
+  for (const DetectedSource& d : detected) {
+    base::ListValue profs;
+    for (const arc::SourceProfile& p : d.profiles) {
+      profs.Append(base::DictValue().Set("id", p.dir).Set("name", p.name));
+    }
+    list.Append(base::DictValue()
+                    .Set("id", d.source->id)
+                    .Set("name", d.source->name)
+                    .Set("hasArcData", d.source->has_arc_proprietary)
+                    .Set("keychainService", d.source->mac_keychain_service)
+                    .Set("profiles", std::move(profs)));
+  }
+  return list;
+}
+
+std::vector<arc::Pref> ReadSafePrefs(const base::FilePath& profile_path) {
+  std::vector<arc::Pref> prefs;
+  const base::FilePath pref_file = profile_path.Append(FILE_PATH_LITERAL("Preferences"));
+  if (base::IsLink(pref_file)) return prefs;
+  if (auto parsed = ReadArcJson(pref_file)) {
+    prefs = arc::ParsePreferences(*parsed);
+    std::erase_if(prefs, [](const arc::Pref& p) {  // a real local folder, no link
       const base::FilePath dir = base::FilePath::FromUTF8Unsafe(p.value.string);
       return p.kind == arc::PrefKind::kDirectory &&
              (!dir.IsAbsolute() || dir.ReferencesParent() || base::IsLink(dir) || !base::DirectoryExists(dir));
     });
   }
-  if (extras) scan->extras = ReadArcExtras(root);
+  return prefs;
+}
+
+// Blocking: reads `source`'s files (`source == nullptr`: auto-detect installed Chromium-family browsers).
+std::unique_ptr<ZanArcImport::Scan> ReadScan(const arc::BrowserSource* source,
+                                             base::FilePath custom_root,
+                                             std::string profile_dir,
+                                             bool detect_sources,
+                                             bool quiet,
+                                             bool extras,
+                                             arc::Kinds kinds) {
+  base::ListValue detected_list;
+  std::string profile_name;
+  if (detect_sources && custom_root.empty()) {
+    const std::vector<DetectedSource> detected = DetectSources(quiet);
+    if (!quiet) detected_list = EncodeDetectedSources(detected);
+    if (!source) {
+      if (detected.empty()) return nullptr;
+      source = detected.front().source;
+      if (!detected.front().profiles.empty()) {
+        profile_dir = detected.front().profiles.front().dir;
+        profile_name = detected.front().profiles.front().name;
+      }
+    } else if (!source->has_arc_proprietary) {
+      for (const DetectedSource& d : detected) {
+        if (d.source == source) {
+          for (const arc::SourceProfile& p : d.profiles) {
+            if (p.dir == profile_dir) profile_name = p.name;
+          }
+          if (profile_dir.empty() && !d.profiles.empty()) {
+            profile_dir = d.profiles.front().dir;
+            profile_name = d.profiles.front().name;
+          }
+        }
+      }
+    }
+  }
+  if (!source) source = &arc::DefaultSource();
+  const base::FilePath root = custom_root.empty() ? ResolveSourceRoot(*source) : custom_root;
+  if (root.empty() || base::IsLink(root)) return nullptr;
+
+  auto scan = std::make_unique<ZanArcImport::Scan>();
+  scan->source = source;
+  scan->root = root;
+  scan->detected_sources = std::move(detected_list);
+
+  if (source->has_arc_proprietary) {
+    std::optional<arc::Json> sidebar = ReadArcJson(root.Append(FILE_PATH_LITERAL("StorableSidebar.json")));
+    if (!sidebar) return nullptr;
+    scan->plan = arc::ParseSidebar(*sidebar);
+    scan->assets = arc::assets::Read(root, *sidebar, kinds, Decode);
+    if (auto archive = ReadArcJson(root.Append(FILE_PATH_LITERAL("StorableArchiveItems.json")))) {
+      arc::AddArchive(*archive, scan->plan);
+    }
+    // Every Arc profile's bookmarks ("Default", "Profile 1", ...: a fixed order).
+    const base::FilePath user_data = SourceUserDataDir(*source, root);
+    std::vector<base::FilePath> profiles;
+    base::FileEnumerator dirs(user_data, false, base::FileEnumerator::DIRECTORIES);
+    for (base::FilePath p = dirs.Next(); !p.empty(); p = dirs.Next()) {
+      const std::string name = p.BaseName().AsUTF8Unsafe();
+      if (name == "Default" || name.starts_with("Profile ")) profiles.push_back(p);
+    }
+    std::sort(profiles.begin(), profiles.end());
+    std::set<std::string> seen;
+    for (const base::FilePath& p : profiles) {
+      if (auto marks = ReadArcJson(p.Append(FILE_PATH_LITERAL("Bookmarks")))) {
+        arc::AddBookmarks(*marks, seen, scan->bookmarks);
+      }
+    }
+    scan->prefs = ReadSafePrefs(user_data.Append(FILE_PATH_LITERAL("Default")));
+    if (extras) scan->extras = ReadArcExtras(*source, root, "");
+    return scan;
+  }
+
+  // Non-Arc Chromium browser: read only the chosen profile (Opera may also store profile files directly in root).
+  if (profile_dir.empty() && !source->allow_root_profile) profile_dir = "Default";
+  if (!profile_dir.empty() && !arc::IsSafeProfileDir(profile_dir)) return nullptr;
+  const base::FilePath user_data = SourceUserDataDir(*source, root);
+  const base::FilePath profile_path = SourceProfilePath(user_data, profile_dir);
+  if (base::IsLink(user_data) || base::IsLink(profile_path) || !base::DirectoryExists(profile_path)) return nullptr;
+  scan->profile_dir = profile_dir;
+  if (profile_name.empty()) {
+    for (const arc::SourceProfile& p : ExistingProfiles(*source, user_data)) {
+      if (p.dir == profile_dir) profile_name = p.name;
+    }
+  }
+  scan->profile_name = profile_name.empty() ? (profile_dir.empty() ? "Default" : profile_dir) : profile_name;
+  std::set<std::string> seen;
+  const base::FilePath bm_file = profile_path.Append(FILE_PATH_LITERAL("Bookmarks"));
+  if (!base::IsLink(bm_file)) {
+    if (auto marks = ReadArcJson(bm_file)) arc::AddBookmarks(*marks, seen, scan->bookmarks);
+  }
+  scan->prefs = ReadSafePrefs(profile_path);
+  if (extras) scan->extras = ReadArcExtras(*source, root, profile_dir);
   return scan;
 }
 
-void LookFor(base::FilePath root, bool extras, arc::Kinds kinds,
+void LookFor(const arc::BrowserSource* source,
+             base::FilePath custom_root,
+             std::string profile_dir,
+             bool detect_sources,
+             bool quiet,
+             bool extras,
+             arc::Kinds kinds,
              base::OnceCallback<void(std::unique_ptr<ZanArcImport::Scan>)> then) {
   auto [posted, rejected] = base::SplitOnceCallback(std::move(then));
   if (!base::ThreadPool::PostTaskAndReplyWithResult(
-      FROM_HERE,
-      {base::MayBlock(), base::TaskPriority::USER_VISIBLE, base::TaskShutdownBehavior::SKIP_ON_SHUTDOWN},
-      base::BindOnce(&ReadScan, std::move(root), extras, kinds), std::move(posted))) {
+          FROM_HERE,
+          {base::MayBlock(), base::TaskPriority::USER_VISIBLE, base::TaskShutdownBehavior::SKIP_ON_SHUTDOWN},
+          base::BindOnce(&ReadScan, source, std::move(custom_root), std::move(profile_dir), detect_sources, quiet,
+                         extras, kinds),
+          std::move(posted))) {
     std::move(rejected).Run(nullptr);
   }
 }
@@ -177,8 +340,10 @@ base::Value PrefValue(const arc::Json& j) {
                                        : base::Value(j.string);
 }
 
-// Bookmarks not yet bookmarked anywhere, under Other bookmarks > "Imported from Arc": how many (-1: not loaded).
-int ImportBookmarks(bookmarks::BookmarkModel* model, const std::vector<arc::Bookmark>& marks) {
+// Bookmarks not yet bookmarked anywhere, under Other bookmarks > `folder_name`: how many (-1: not loaded).
+int ImportBookmarks(bookmarks::BookmarkModel* model,
+                    const std::vector<arc::Bookmark>& marks,
+                    const std::string& folder_name) {
   if (marks.empty()) return 0;
   if (!model || !model->loaded()) return -1;
   auto folder = [model](const BookmarkNode* parent,
@@ -188,12 +353,13 @@ int ImportBookmarks(bookmarks::BookmarkModel* model, const std::vector<arc::Book
     }
     return model->AddFolder(parent, parent->children().size(), title);
   };
+  const std::u16string root_title = base::UTF8ToUTF16(folder_name);
   const BookmarkNode* top = nullptr;
   int added = 0;
   for (const arc::Bookmark& mark : marks) {
     const GURL url(mark.url);
     if (url.is_valid() && !model->IsBookmarked(url)) {
-      const BookmarkNode* parent = top = top ? top : folder(model->other_node(), u"Imported from Arc");
+      const BookmarkNode* parent = top = top ? top : folder(model->other_node(), root_title);
       for (const std::string& name : mark.path) parent = folder(parent, base::UTF8ToUTF16(name));
       model->AddURL(parent, parent->children().size(), base::UTF8ToUTF16(mark.title), url);
       ++added;
@@ -220,11 +386,18 @@ void Answer(ZanArcImport::ReplyCallback reply, std::unique_ptr<ZanArcImport::Sca
   auto n = [](size_t v) { return static_cast<int>(v); };
   base::DictValue counts = std::move(scan->extras);
   counts.Merge(base::DictValue()
+                   .Set("sourceId", scan->source->id)
+                   .Set("sourceName", scan->source->name)
+                   .Set("profile", scan->profile_dir)
+                   .Set("profileName", scan->profile_name)
+                   .Set("hasArcData", scan->source->has_arc_proprietary)
+                   .Set("keychainService", scan->source->mac_keychain_service)
                    .Set("spaces", n(plan.spaces.size())).Set("pinned", n(plan.pinned))
                    .Set("favorites", n(plan.favorites.size()))
                    .Set("archived", n(plan.today + plan.archived.size()))
                    .Set("bookmarks", n(scan->bookmarks.size()))
                    .Set("settings", n(scan->prefs.size())));
+  if (!scan->detected_sources.empty()) counts.Set("sources", std::move(scan->detected_sources));
   scan->assets.Count(counts);
   std::move(reply).Run(true, base::Value(std::move(counts)));
 }
@@ -303,6 +476,9 @@ void ZanArcImport::ProfileChanged(Profile* active) {
   active_profile_ = active ? active->GetWeakPtr() : base::WeakPtr<Profile>();
   source_id_.clear();
   source_profile_ = {};
+  source_ = &arc::DefaultSource();
+  source_profile_dir_.clear();
+  custom_root_ = false;
   root_ = {};
   preview_.clear();
   if (pick_reply_) FileSelectionCanceled();
@@ -320,6 +496,8 @@ void ZanArcImport::Replied(bool is_run, ReplyCallback reply, bool ok, const base
 
 void ZanArcImport::Scanned(ReplyCallback reply, std::unique_ptr<Scan> scan) {
   if (source_profile_ && !source_profile_->ShutdownStarted() && scan) {
+    source_ = scan->source;
+    source_profile_dir_ = scan->profile_dir;
     root_ = scan->root;
     if (const auto* list = scan->extras.FindList("extensions")) {
       for (const auto& item : *list) {
@@ -351,16 +529,65 @@ void ZanArcImport::Handle(const std::string& method, const base::DictValue& para
                          std::move(reply));
   if (method == "arcImportScan") {
     preview_.clear();
-    Look(base::BindOnce(&ZanArcImport::Scanned, weak_factory_.GetWeakPtr(), std::move(reply)), true);
+    const bool quiet = params.FindBool("quiet").value_or(false);
+    const std::string* req_src = params.FindString("source");
+    const std::string* req_prof = params.FindString("profile");
+    const arc::BrowserSource* target = nullptr;
+    std::string profile_dir;
+    if (req_src && !req_src->empty()) {
+      target = arc::FindSource(*req_src);
+      if (!target) {
+        std::move(reply).Run(false, base::Value("unknown_source"));
+        return;
+      }
+      if (req_prof && !req_prof->empty()) {
+        if (!arc::IsSafeProfileDir(*req_prof)) {
+          std::move(reply).Run(false, base::Value("invalid_profile"));
+          return;
+        }
+        profile_dir = *req_prof;
+      }
+      custom_root_ = false;
+      root_ = {};
+    } else if (custom_root_) {
+      target = &arc::DefaultSource();
+    }
+    Look(target, std::move(profile_dir), !custom_root_, quiet,
+         base::BindOnce(&ZanArcImport::Scanned, weak_factory_.GetWeakPtr(), std::move(reply)), true);
   } else if (method == "arcImportRun") {
-    const auto selection = arc::Select([&params](const char* key) { return params.FindBool(key); });
+    const std::string* req_src = params.FindString("source");
+    const std::string* req_prof = params.FindString("profile");
+    const arc::BrowserSource* target = source_;
+    std::string profile_dir = source_profile_dir_;
+    if (req_src && !req_src->empty()) {
+      target = arc::FindSource(*req_src);
+      if (!target) {
+        std::move(reply).Run(false, base::Value("unknown_source"));
+        return;
+      }
+      profile_dir.clear();
+    }
+    if (req_prof && !req_prof->empty()) {
+      if (!arc::IsSafeProfileDir(*req_prof)) {
+        std::move(reply).Run(false, base::Value("invalid_profile"));
+        return;
+      }
+      profile_dir = *req_prof;
+    }
+    if (target->has_arc_proprietary) profile_dir.clear();
+    const auto selection = arc::FilterSelectionForSource(
+        *target, arc::Select([&params](const char* key) { return params.FindBool(key); }));
     run_id_ = profile_id;
     run_profile_ = profile->GetWeakPtr();
+    run_source_ = target;
+    run_profile_dir_ = profile_dir;
     Begin(selection.core, selection.history, selection.passwords);
     auto run = base::BindOnce(&ZanArcImport::Run, weak_factory_.GetWeakPtr(), selection.core, profile_id,
                               favorites.Clone(),
                               base::BindOnce(&ZanArcImport::AfterCore, weak_factory_.GetWeakPtr(), std::move(reply)));
-    auto start = base::BindOnce(&LookFor, root_, false, selection.core, std::move(run));
+    const base::FilePath custom = (custom_root_ && target->has_arc_proprietary) ? root_ : base::FilePath();
+    auto start = base::BindOnce(&LookFor, target, custom, profile_dir, false, false, false, selection.core,
+                                std::move(run));
     if (selection.core.search_engines) arc::assets::WithSearchLoaded(profile, std::move(start));
     else std::move(start).Run();
   } else if (method == "arcImportExtensions") {
@@ -393,7 +620,11 @@ void ZanArcImport::FileSelected(const ui::SelectedFileInfo& file, int) {
   if (!pick_reply_) return;
   if (!source_profile_ || source_profile_->ShutdownStarted()) return FileSelectionCanceled();
   root_ = file.path().DirName();
-  Look(base::BindOnce(&ZanArcImport::Scanned, weak_factory_.GetWeakPtr(), std::move(pick_reply_)), true);
+  custom_root_ = true;
+  source_ = &arc::DefaultSource();
+  source_profile_dir_.clear();
+  Look(&arc::DefaultSource(), "", false, false,
+       base::BindOnce(&ZanArcImport::Scanned, weak_factory_.GetWeakPtr(), std::move(pick_reply_)), true);
 }
 
 void ZanArcImport::FileSelectionCanceled() {
@@ -401,10 +632,16 @@ void ZanArcImport::FileSelectionCanceled() {
   if (pick_reply_) std::move(pick_reply_).Run(false, base::Value("pick_cancelled"));
 }
 
-void ZanArcImport::Look(base::OnceCallback<void(std::unique_ptr<Scan>)> then, bool extras) {
-  arc::Kinds preview;
-  preview.boosts = preview.atc_rules = preview.search_engines = true;
-  LookFor(root_, extras, preview, std::move(then));
+void ZanArcImport::Look(const arc::BrowserSource* source,
+                        std::string profile_dir,
+                        bool detect_sources,
+                        bool quiet,
+                        base::OnceCallback<void(std::unique_ptr<Scan>)> then,
+                        bool extras) {
+  const arc::Kinds preview = source ? arc::PreviewKindsForSource(*source)
+                                    : arc::PreviewKindsForSource(arc::DefaultSource());
+  const base::FilePath custom = (custom_root_ && (!source || source->has_arc_proprietary)) ? root_ : base::FilePath();
+  LookFor(source, custom, std::move(profile_dir), detect_sources, quiet, extras, preview, std::move(then));
 }
 
 void ZanArcImport::Run(arc::Kinds kinds, std::string profile_id,
@@ -465,7 +702,8 @@ void ZanArcImport::Run(arc::Kinds kinds, std::string profile_id,
     const std::string id = arc::StableId("fav-", t.url);
     if (have.contains(id) || (room > 0 && room--)) favs.Append(tab(t).Set("id", id));
   }
-  const int marks = ImportBookmarks(BookmarkModelFactory::GetForBrowserContext(profile), scan->bookmarks);
+  const int marks = ImportBookmarks(BookmarkModelFactory::GetForBrowserContext(profile), scan->bookmarks,
+                                    arc::BookmarkFolderName(*scan->source));
   // Preferences: only over Zan's default value, of the same type and editable under policy.
   int applied = 0;
   PrefService* prefs = profile->GetPrefs();

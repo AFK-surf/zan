@@ -16,6 +16,7 @@
 #include "base/values.h"
 #include "chrome/browser/profiles/profile_observer.h"
 #include "chrome/browser/ui/zan/zan_arc_import_policy.h"
+#include "chrome/browser/ui/zan/zan_import_sources_policy.h"
 #include "components/password_manager/core/browser/password_store/password_store_consumer.h"
 #include "components/password_manager/core/browser/password_store/password_store_interface.h"
 #include "ui/shell_dialogs/select_file_dialog.h"
@@ -56,7 +57,12 @@ class ZanArcImport : public ui::SelectFileDialog::Listener,
 
  private:
   // Read the chosen source off-thread. Only a preview needs extra metadata.
-  void Look(base::OnceCallback<void(std::unique_ptr<Scan>)> then, bool extras = false);
+  void Look(const arc::BrowserSource* source,
+            std::string profile_dir,
+            bool detect_sources,
+            bool quiet,
+            base::OnceCallback<void(std::unique_ptr<Scan>)> then,
+            bool extras = false);
   void Scanned(ReplyCallback reply, std::unique_ptr<Scan> scan);
   void Run(arc::Kinds kinds, std::string profile_id,
            base::ListValue favorites, ReplyCallback reply, std::unique_ptr<Scan> scan);
@@ -92,12 +98,16 @@ class ZanArcImport : public ui::SelectFileDialog::Listener,
   std::string source_id_, run_id_;
   base::WeakPtr<Profile> active_profile_, source_profile_, run_profile_;
   std::set<std::string> preview_;
-  bool busy_ = false, updating_extensions_ = false;
+  bool busy_ = false, updating_extensions_ = false, custom_root_ = false;
+  const arc::BrowserSource* source_ = &arc::DefaultSource();
+  std::string source_profile_dir_;
   base::FilePath root_;  // the folder of the StorableSidebar.json picked here, if any
   scoped_refptr<ui::SelectFileDialog> dialog_;
   ReplyCallback pick_reply_;
   base::RepeatingClosure on_progress_;
   std::map<std::string, base::DictValue> progress_;
+  const arc::BrowserSource* run_source_ = &arc::DefaultSource();
+  std::string run_profile_dir_;
   base::FilePath run_root_;
   bool history_ = false, passwords_ = false;
   std::string core_error_;            // why the core import read nothing (then neither do history and passwords)

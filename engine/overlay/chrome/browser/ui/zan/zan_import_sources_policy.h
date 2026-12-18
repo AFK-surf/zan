@@ -1,0 +1,165 @@
+#ifndef CHROME_BROWSER_UI_ZAN_ZAN_IMPORT_SOURCES_POLICY_H_
+#define CHROME_BROWSER_UI_ZAN_ZAN_IMPORT_SOURCES_POLICY_H_
+
+#include <algorithm>
+#include <array>
+#include <cstddef>
+#include <map>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include "chrome/browser/ui/zan/zan_arc_import_extra_policy.h"
+#include "chrome/browser/ui/zan/zan_arc_import_policy.h"
+
+// Chromium-family browser source catalog, profile discovery parsing, and source-aware category filtering.
+// Pure C++20 with no Chromium headers so offline ASan/UBSan tests run across macOS, Linux, and Windows.
+namespace zan::arc {
+
+enum class WinBase {
+  kLocalAppData,
+  kRoamingAppData,
+  kStoreOrLocalAppData,
+  kStoreOnly,
+};
+
+struct BrowserSource {
+  std::string_view id;
+  std::string_view name;
+  // Relative to ~/Library/Application Support on macOS.
+  std::string_view mac_rel_dir;
+  // Subdirectory holding Local State and profile dirs on macOS ("" when directly under mac_rel_dir).
+  std::string_view mac_user_data_subdir;
+  WinBase win_base;
+  // Relative to win_base on Windows (also used under Packages/<prefix>*/LocalCache/Local/ for Store apps).
+  std::string_view win_rel_dir;
+  // MSIX package family prefix under %LOCALAPPDATA%\Packages\ when win_base is Store-based.
+  std::string_view win_store_prefix;
+  // Subdirectory holding Local State and profile dirs on Windows ("" when directly under win_rel_dir).
+  std::string_view win_user_data_subdir;
+  std::string_view mac_keychain_service;
+  std::string_view mac_keychain_account;
+  bool has_arc_proprietary;
+  // True when single-profile installs may place Bookmarks/History/Login Data directly in user_data root (Opera).
+  bool allow_root_profile;
+};
+
+// Primary-source citations for every entry:
+// - Arc: existing zan_arc_import.cc:99-117; Firefox ChromeMigrationUtils.sys.mjs:356-368,384 &
+//   ChromeProfileMigrator.sys.mjs:1461-1463.
+// - Chrome / Chrome Beta / Chrome Canary / Chromium: Chromium M160 docs/user_data_dir.md and
+//   components/os_crypt/common/keychain_password_mac.mm:34-40 (GOOGLE_CHROME_BRANDING vs Chromium).
+// - Edge / Vivaldi: Firefox ChromeMigrationUtils.sys.mjs:376,381,391,399 & ChromeProfileMigrator.sys.mjs:1317-1318,
+//   1437-1438; cross-checked with brave/brave-core chromium_src/components/os_crypt/common/keychain_password_mac.mm.
+// - Brave: paths from Firefox ChromeMigrationUtils.sys.mjs:369-371,385-387; Keychain ("Brave Safe Storage" / "Brave")
+//   from brave/brave-core chromium_src/components/os_crypt/common/keychain_password_mac.mm:55-56,87.
+// - Opera: paths from Firefox ChromeMigrationUtils.sys.mjs:379,398; Keychain from ChromeProfileMigrator.sys.mjs:
+//   1380-1381 & brave/brave-core keychain_password_mac.mm:52,83; both subdir profiles and root-level profile data
+//   supported per Firefox OperaProfileMigrator.getSourceProfiles() (ChromeProfileMigrator.sys.mjs:1383-1392).
+// - Dia: Zen Browser src/browser/components/migration/ChromeMigrationUtils-sys-mjs.patch:8-18 (Windows MSIX Store
+//   package TheBrowserCompany.Dia_* only), line 26 (macOS ~/Library/Application Support/Dia/User Data), and
+//   src/zen/migration/ZenProfileMigrators.sys.mjs:176-178 ("Dia Safe Storage" / "Dia").
+inline constexpr std::array<BrowserSource, 10> kBrowserSources = {{
+    {"arc", "Arc", "Arc", "User Data", WinBase::kStoreOrLocalAppData, "Arc", "TheBrowserCompany.Arc_", "User Data",
+     "Arc Safe Storage", "Arc", true, false},
+    {"chrome", "Chrome", "Google/Chrome", "", WinBase::kLocalAppData, "Google\\Chrome", "", "User Data",
+     "Chrome Safe Storage", "Chrome", false, false},
+    {"chrome-beta", "Chrome Beta", "Google/Chrome Beta", "", WinBase::kLocalAppData, "Google\\Chrome Beta", "",
+     "User Data", "Chrome Safe Storage", "Chrome", false, false},
+    {"chrome-canary", "Chrome Canary", "Google/Chrome Canary", "", WinBase::kLocalAppData, "Google\\Chrome SxS", "",
+     "User Data", "Chrome Safe Storage", "Chrome", false, false},
+    {"edge", "Microsoft Edge", "Microsoft Edge", "", WinBase::kLocalAppData, "Microsoft\\Edge", "", "User Data",
+     "Microsoft Edge Safe Storage", "Microsoft Edge", false, false},
+    {"brave", "Brave", "BraveSoftware/Brave-Browser", "", WinBase::kLocalAppData, "BraveSoftware\\Brave-Browser", "",
+     "User Data", "Brave Safe Storage", "Brave", false, false},
+    {"vivaldi", "Vivaldi", "Vivaldi", "", WinBase::kLocalAppData, "Vivaldi", "", "User Data", "Vivaldi Safe Storage",
+     "Vivaldi", false, false},
+    {"opera", "Opera", "com.operasoftware.Opera", "", WinBase::kRoamingAppData, "Opera Software\\Opera Stable", "", "",
+     "Opera Safe Storage", "Opera", false, true},
+    {"chromium", "Chromium", "Chromium", "", WinBase::kLocalAppData, "Chromium", "", "User Data",
+     "Chromium Safe Storage", "Chromium", false, false},
+    {"dia", "Dia", "Dia", "User Data", WinBase::kStoreOnly, "Dia", "TheBrowserCompany.Dia_", "User Data",
+     "Dia Safe Storage", "Dia", false, false},
+}};
+
+inline const BrowserSource& DefaultSource() {
+  return kBrowserSources[0];
+}
+
+inline const BrowserSource* FindSource(std::string_view id) {
+  for (const BrowserSource& s : kBrowserSources) {
+    if (s.id == id) return &s;
+  }
+  return nullptr;
+}
+
+inline std::string BookmarkFolderName(const BrowserSource& source) {
+  return "Imported from " + std::string(source.name);
+}
+
+// Plain profile folder name under a Chromium User Data directory ("Default", "Profile 1", ...).
+inline bool IsSafeProfileDir(std::string_view d) {
+  return !d.empty() && d.size() <= 64 && d.front() != '.' &&
+         std::all_of(d.begin(), d.end(), [](char c) {
+           return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == ' ' || c == '_' ||
+                  c == '-';
+         });
+}
+
+struct SourceProfile {
+  std::string dir;
+  std::string name;
+};
+
+// Profiles listed in Local State's `profile.info_cache`, with display names ("Default" first, then sorted by dir).
+// Falls back to a single "Default" entry when Local State is missing or lists none.
+inline std::vector<SourceProfile> ParseProfiles(const Json* local_state) {
+  const Json* cache = local_state ? local_state->Path({"profile", "info_cache"}) : nullptr;
+  std::map<std::string, std::string> by_dir;
+  for (size_t i = 0; cache && cache->type == Json::Type::kDict && i < cache->keys.size(); ++i) {
+    const std::string& d = cache->keys.at(i);
+    if (!IsSafeProfileDir(d) || by_dir.size() >= 32) continue;
+    const Json& entry = cache->items.at(i);
+    std::string label = CleanTitle(StrOr(&entry, {"name"}));
+    if (label.empty()) label = CleanTitle(StrOr(&entry, {"shortcut_name"}));
+    if (label.empty()) label = d;
+    by_dir.emplace(d, std::move(label));
+  }
+  if (by_dir.empty()) return {{"Default", "Default"}};
+  std::vector<SourceProfile> out;
+  out.reserve(by_dir.size());
+  if (auto it = by_dir.find("Default"); it != by_dir.end()) {
+    out.push_back(SourceProfile{it->first, it->second});
+    by_dir.erase(it);
+  }
+  for (auto& [dir, name] : by_dir) {
+    out.push_back(SourceProfile{dir, std::move(name)});
+  }
+  return out;
+}
+
+// Non-Arc sources only support Chromium-common categories (bookmarks, settings, history, passwords).
+// Arc retains every category including Spaces, Favorites, Archive, Boosts, ATC rules, and search engines.
+inline Selection FilterSelectionForSource(const BrowserSource& source, Selection sel) {
+  if (source.has_arc_proprietary) return sel;
+  sel.core.spaces = false;
+  sel.core.favorites = false;
+  sel.core.archive = false;
+  sel.core.boosts = false;
+  sel.core.atc_rules = false;
+  sel.core.search_engines = false;
+  return sel;
+}
+
+inline Kinds PreviewKindsForSource(const BrowserSource& source) {
+  if (source.has_arc_proprietary) {
+    Kinds k;
+    k.boosts = k.atc_rules = k.search_engines = true;
+    return k;
+  }
+  return Kinds{false, false, true, false, true, false, false, false};
+}
+
+}  // namespace zan::arc
+
+#endif  // CHROME_BROWSER_UI_ZAN_ZAN_IMPORT_SOURCES_POLICY_H_
