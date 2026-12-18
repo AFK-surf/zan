@@ -218,11 +218,13 @@ pub let SHELL_MAC_CAPTION_H : Double = 46.0
 
 ///| How far the sidebar's top row moves its buttons down so that their middle is the traffic lights' (macOS, the
 ///| lights on that row: a leading inset from the host and no native strip above, `native_top` 0); 0 elsewhere.
-pub fn shell_traffic_light_row_pad(leading_inset : Double, native_top : Double) -> Double {
-  if shell_platform_owns_window_keys() || leading_inset <= 0.0 || native_top > 0.0 {
+///| `caption_h` is the band Chromium centers the lights in: its 46pt caption, or the top toolbar's 40pt while that
+///| is shown beside the sidebar (a real Zan window's capture: the lights' middle is the toolbar buttons', 20pt down).
+pub fn shell_traffic_light_row_pad(leading_inset : Double, native_top : Double, caption_h~ : Double = SHELL_MAC_CAPTION_H) -> Double {
+  if shell_platform_owns_window_keys() || leading_inset <= 0.0 || native_top > 0.0 || caption_h <= SHELL_TOP_ROW_H {
     return 0.0
   }
-  (SHELL_MAC_CAPTION_H - SHELL_TOP_ROW_H) / 2.0
+  (caption_h - SHELL_TOP_ROW_H) / 2.0
 }
 
 ///| Computes dynamic macOS traffic-light clearance (supports deterministic test/shot override).
@@ -5497,6 +5499,7 @@ pub fn build_embedded_sidebar(
   trailing_inset~ : Option[() -> Double] = None,
   trailing_seam~ : Option[() -> Double] = None,
   show_address~ : Option[() -> Bool] = None,
+  lights_caption~ : Option[() -> Double] = None,
   on_drag_rect~ : Option[(Double, Double, Double, Double) -> Unit] = None,
   footer_slot~ : Option[(view::View) -> Unit] = None,
   bar_leading_slot~ : Option[(view::View) -> Unit] = None,
@@ -5540,12 +5543,14 @@ pub fn build_embedded_sidebar(
     if native > minimum { native } else { minimum }
   }
   // (macOS: the traffic lights share the top row, and Chromium centers them in its 46pt caption, 23pt down: the row's
-  // buttons take the same middle. None where a native toolbar strip above holds the lights, or on Windows / Linux.)
+  // buttons take the same middle; in the top toolbar's 40pt (`lights_caption`) while that is shown beside the sidebar.
+  // None where a native toolbar strip above holds the lights, or on Windows / Linux.)
   let lights_pad = fn() -> Double {
     // (a floating flyout is already moved down by the host's flyout inset, the lights not on its row)
     if !(model.dock)().sidebar_open { return SP_0 }
     let native = match top_inset { Some(f) => f(); None => SP_0 }
-    shell_traffic_light_row_pad(eff_leading_inset(), native)
+    let caption = match lights_caption { Some(f) => f(); None => SHELL_MAC_CAPTION_H }
+    shell_traffic_light_row_pad(eff_leading_inset(), native, caption_h=caption)
   }
 
   lg::provide_dark_by(root, fn() { Some((model.dark)()) })
