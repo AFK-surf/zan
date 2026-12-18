@@ -13,6 +13,7 @@
 #include "chrome/browser/ui/zan/zan_arc_import_extra_policy.h"
 #include "chrome/browser/ui/zan/zan_arc_import_firefox_policy.h"
 #include "chrome/browser/ui/zan/zan_arc_import_localstorage.h"
+#include "chrome/browser/ui/zan/zan_arc_import_passwords.h"
 #include "chrome/browser/ui/zan/zan_arc_import_policy.h"
 #include "chrome/browser/ui/zan/zan_import_sources_policy.h"
 
@@ -25,6 +26,12 @@ struct FirefoxBookmarksRead {
 
 struct FirefoxHistoryScan {
   int count = 0;
+  std::string error;
+};
+
+struct FirefoxPasswordsScan {
+  int count = 0;
+  bool available = false;
   std::string error;
 };
 
@@ -61,6 +68,12 @@ LocalStorageScanSummary ProbeFirefoxLocalStorage(const base::FilePath& root, std
 // Blocking: reads LSNG `storage/default/<origin>/ls/data.sqlite` into the shared `LocalStorageReadData` model.
 std::unique_ptr<ZanArcImport::LocalStorageReadData> ReadFirefoxLocalStorage(const base::FilePath& root,
                                                                             std::string profile_id);
+
+// Blocking: counts HTML logins in `logins.json` without opening `key4.db` or decrypting (for scan preview).
+FirefoxPasswordsScan CountFirefoxPasswords(const base::FilePath& root, std::string_view profile_id);
+
+// Blocking: unlocks `key4.db` (empty primary password) and decrypts `logins.json` into shared `ZanArcImport::Logins`.
+std::unique_ptr<ZanArcImport::Logins> ReadFirefoxLogins(const base::FilePath& root, std::string_view profile_id);
 
 }  // namespace zan
 

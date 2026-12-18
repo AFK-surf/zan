@@ -172,6 +172,7 @@ extra_cc_srcs = {
 extra_cc_libs = {
     "arc_import_cookies_policy_test.cc": ["-lsqlite3"],
     "arc_import_firefox_policy_test.cc": ["-lsqlite3"],
+    "arc_import_firefox_passwords_policy_test.cc": ["-lsqlite3"],
     "arc_import_firefox_sitedata_policy_test.cc": ["-lsqlite3"],
     "arc_import_localstorage_policy_test.cc": ["-lsqlite3"],
 } if sys.platform == "darwin" else {}
@@ -321,6 +322,10 @@ else
         -fno-omit-frame-pointer -I"$ROOT/engine/overlay" "$ROOT/ui/scripts/arc_import_firefox_sitedata_policy_test.cc" \
         -lsqlite3 -o "$SELF_DIR/arc_import_firefox_sitedata_policy_test"
       "$SELF_DIR/arc_import_firefox_sitedata_policy_test"
+      clang++ -std=c++20 -Wall -Wextra -Werror -Wunsafe-buffer-usage -fsanitize=address,undefined \
+        -fno-omit-frame-pointer -I"$ROOT/engine/overlay" "$ROOT/ui/scripts/arc_import_firefox_passwords_policy_test.cc" \
+        -lsqlite3 -o "$SELF_DIR/arc_import_firefox_passwords_policy_test"
+      "$SELF_DIR/arc_import_firefox_passwords_policy_test"
     ) >"$SELF_DIR/arc-import.out" 2>&1 &
     ARC_IMPORT_PID=$!
   fi

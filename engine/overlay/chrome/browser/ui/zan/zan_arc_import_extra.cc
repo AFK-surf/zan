@@ -345,14 +345,16 @@ base::DictValue ReadArcExtras(const arc::BrowserSource& source,
                               const std::string& profile_dir) {
   if (arc::IsFirefoxFamily(source)) {
     const FirefoxHistoryScan hist = CountFirefoxHistory(root, profile_dir, NowUs());
+    const FirefoxPasswordsScan pw = CountFirefoxPasswords(root, profile_dir);
     const CookieScanSummary cookies = CountFirefoxCookies(root, profile_dir);
     const LocalStorageScanSummary ls = ProbeFirefoxLocalStorage(root, profile_dir);
     base::DictValue result;
     if (!hist.error.empty()) result.Set("historyError", hist.error);
     result.Set("historyEstimated", true);
     result.Set("history", hist.count);
-    result.Set("passwords", 0);
-    result.Set("passwordsAvailable", false);
+    result.Set("passwords", pw.count);
+    result.Set("passwordsAvailable", pw.available);
+    if (!pw.error.empty()) result.Set("passwordsError", pw.error);
     result.Set("cookies", cookies.count);
     result.Set("cookiesAvailable", cookies.count > 0);
     if (!cookies.error.empty()) result.Set("cookiesError", cookies.error);

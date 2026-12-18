@@ -13,13 +13,17 @@
 #include "base/files/file.h"
 #include "base/files/file_enumerator.h"
 #include "base/files/file_util.h"
+#include "base/strings/string_util.h"
+#include "base/strings/utf_string_conversions.h"
 #include "base/time/time.h"
 #include "chrome/browser/ui/zan/zan_arc_import_cookies.h"
 #include "chrome/browser/ui/zan/zan_arc_import_extra.h"
+#include "chrome/browser/ui/zan/zan_arc_import_firefox_passwords_policy.h"
 #include "chrome/browser/ui/zan/zan_arc_import_firefox_sitedata_policy.h"
 #include "sql/database.h"
 #include "sql/statement.h"
 #include "third_party/blink/public/common/storage_key/storage_key.h"
+#include "third_party/boringssl/src/include/openssl/mem.h"
 
 namespace zan {
 
@@ -539,6 +543,180 @@ std::unique_ptr<ZanArcImport::LocalStorageReadData> ReadFirefoxLocalStorage(cons
       continue;
     }
     read->sites.push_back(LocalStorageSitePayload{std::move(*key), std::move(site.entries)});
+  }
+  return read;
+}
+
+namespace {
+
+OpenDbStatus ProbeFirefoxJsonFile(const base::FilePath& path, size_t max_bytes) {
+  if (base::IsLink(path) || base::IsLink(path.DirName())) return OpenDbStatus::kError;
+  base::File f(path, base::File::FLAG_OPEN | base::File::FLAG_READ);
+  if (!f.IsValid()) {
+    if (f.error_details() == base::File::FILE_ERROR_NOT_FOUND) return OpenDbStatus::kMissing;
+    if (f.error_details() == base::File::FILE_ERROR_ACCESS_DENIED) return OpenDbStatus::kPermissionDenied;
+    return OpenDbStatus::kError;
+  }
+  base::File::Info info;
+  if (!f.GetInfo(&info) || info.is_directory || info.size < 0 || static_cast<size_t>(info.size) > max_bytes) {
+    return OpenDbStatus::kError;
+  }
+  return OpenDbStatus::kOk;
+}
+
+}  // namespace
+
+FirefoxPasswordsScan CountFirefoxPasswords(const base::FilePath& root, std::string_view profile_id) {
+  const base::FilePath dir = ResolveFirefoxProfileDir(root, profile_id);
+  if (dir.empty()) return {};
+  const base::FilePath logins_path = dir.Append(FILE_PATH_LITERAL("logins.json"));
+  const OpenDbStatus st = ProbeFirefoxJsonFile(logins_path, arc::kMaxFirefoxLoginsJsonBytes);
+  if (st == OpenDbStatus::kMissing) return {};
+  if (st == OpenDbStatus::kPermissionDenied) return {0, false, "passwords_permission_denied"};
+  if (st != OpenDbStatus::kOk) return {0, false, "passwords_read_failed"};
+  const std::optional<arc::Json> json = ReadArcJson(logins_path);
+  if (!json) return {0, false, "passwords_read_failed"};
+  const arc::FirefoxLoginsParsed parsed = arc::ParseFirefoxLoginsJson(*json);
+  if (!parsed.ok) return {0, false, "passwords_read_failed"};
+  const int count = static_cast<int>(std::min<size_t>(parsed.entries.size(), arc::kMaxPasswords));
+  return {count, count > 0, ""};
+}
+
+std::unique_ptr<ZanArcImport::Logins> ReadFirefoxLogins(const base::FilePath& root, std::string_view profile_id) {
+  auto read = std::make_unique<ZanArcImport::Logins>();
+  const base::FilePath dir = ResolveFirefoxProfileDir(root, profile_id);
+  if (dir.empty()) return read;
+
+  const base::FilePath logins_path = dir.Append(FILE_PATH_LITERAL("logins.json"));
+  const OpenDbStatus json_st = ProbeFirefoxJsonFile(logins_path, arc::kMaxFirefoxLoginsJsonBytes);
+  if (json_st == OpenDbStatus::kMissing) return read;
+  if (json_st == OpenDbStatus::kPermissionDenied) {
+    read->key = arc::KeyStatus::kPermissionDenied;
+    return read;
+  }
+  if (json_st != OpenDbStatus::kOk) {
+    read->complete = false;
+    return read;
+  }
+  const std::optional<arc::Json> json = ReadArcJson(logins_path);
+  if (!json) {
+    read->complete = false;
+    return read;
+  }
+  const arc::FirefoxLoginsParsed parsed = arc::ParseFirefoxLoginsJson(*json);
+  if (!parsed.ok) {
+    read->complete = false;
+    return read;
+  }
+  if (parsed.entries.empty()) return read;
+
+  const base::FilePath key4_path = dir.Append(FILE_PATH_LITERAL("key4.db"));
+  const base::FilePath key3_path = dir.Append(FILE_PATH_LITERAL("key3.db"));
+  if (!base::PathExists(key4_path) && base::PathExists(key3_path) && !base::IsLink(key3_path)) {
+    read->key = arc::KeyStatus::kLegacyFormat;
+    return read;
+  }
+
+  std::string global_salt, item2;
+  std::vector<arc::Key4PrivateRow> priv_rows;
+  const OpenDbStatus db_st =
+      OpenArcDatabase(key4_path, "FirefoxImporter", arc::kMaxFirefoxKey4DbBytes, [&](sql::Database& db) -> arc::QueryResult {
+        global_salt.clear();
+        item2.clear();
+        priv_rows.clear();
+        {
+          sql::Statement s(db.GetUniqueStatement(base::cstring_view(arc::kFirefoxKey4MetaSql)));
+          if (!s.is_valid()) return {false, 0, 0};
+          if (s.Step()) {
+            global_salt = s.ColumnBlobAsString(0);
+            item2 = s.ColumnBlobAsString(1);
+          }
+          if (!s.Succeeded()) return {false, 0, 0};
+        }
+        {
+          sql::Statement s(db.GetUniqueStatement(base::cstring_view(arc::kFirefoxKey4PrivateSql)));
+          if (!s.is_valid()) return {false, 0, 0};
+          size_t n = 0;
+          while (s.Step()) {
+            priv_rows.push_back({s.ColumnBlobAsString(0), s.ColumnBlobAsString(1)});
+            if (++n >= 64) break;
+          }
+          return {s.Succeeded(), n, 0};
+        }
+      });
+  if (db_st == OpenDbStatus::kMissing) {
+    read->key = arc::KeyStatus::kNotFound;
+    return read;
+  }
+  if (db_st == OpenDbStatus::kPermissionDenied) {
+    read->key = arc::KeyStatus::kPermissionDenied;
+    return read;
+  }
+  if (db_st != OpenDbStatus::kOk) {
+    read->key = arc::KeyStatus::kFailed;
+    return read;
+  }
+
+  BsslCipher cipher;
+  arc::FirefoxSdrKeys sdr_keys(&OPENSSL_cleanse);
+  read->key = arc::UnlockFirefoxKey4(global_salt, item2, priv_rows, &OPENSSL_cleanse, cipher, sdr_keys);
+  if (read->key != arc::KeyStatus::kOk) return read;
+
+  // Decrypt usernames first so `KeepNewest` deduplicates on (realm, username, url), then decrypt passwords on demand.
+  std::vector<arc::Login> rows;
+  rows.reserve(parsed.entries.size());
+  arc::Secret user_plain(&OPENSSL_cleanse);
+  bool saw_unsupported_oid = false;
+  for (const arc::FirefoxLoginEntry& e : parsed.entries) {
+    std::string username;
+    if (!e.enc_username.empty()) {
+      const arc::FirefoxBlobStatus u_st = arc::DecryptFirefoxSdr(e.enc_username, sdr_keys, cipher, user_plain);
+      if (u_st == arc::FirefoxBlobStatus::kUnsupportedOid) {
+        saw_unsupported_oid = true;
+        read->tally.Record(arc::Opened::kFailed);
+        continue;
+      }
+      if (u_st != arc::FirefoxBlobStatus::kOk || !base::IsStringUTF8(user_plain.view())) {
+        user_plain.Clear();
+        read->tally.Record(arc::Opened::kFailed);
+        continue;
+      }
+      username.assign(user_plain.view());
+      user_plain.Clear();
+    }
+    arc::Login l{.url = e.hostname,
+                 .realm = {},
+                 .action = e.form_submit_url,
+                 .user_element = e.username_field,
+                 .user = std::move(username),
+                 .password_element = e.password_field,
+                 .blob = e.enc_password,
+                 .created = e.created_us,
+                 .used = e.used_us};
+    if (CanonicalizeLogin(l)) rows.push_back(std::move(l));
+  }
+
+  const int64_t now = base::Time::Now().ToDeltaSinceWindowsEpoch().InMicroseconds();
+  std::vector<arc::Login> kept = arc::KeepNewest(std::move(rows), now);
+  arc::Secret pw_plain(&OPENSSL_cleanse);
+  for (const arc::Login& l : kept) {
+    const arc::FirefoxBlobStatus p_st = arc::DecryptFirefoxSdr(l.blob, sdr_keys, cipher, pw_plain);
+    if (p_st == arc::FirefoxBlobStatus::kUnsupportedOid) {
+      saw_unsupported_oid = true;
+      read->tally.Record(arc::Opened::kFailed);
+      continue;
+    }
+    if (p_st != arc::FirefoxBlobStatus::kOk || pw_plain.view().empty() || !base::IsStringUTF8(pw_plain.view())) {
+      pw_plain.Clear();
+      read->tally.Record(arc::Opened::kFailed);
+      continue;
+    }
+    read->logins.push_back(BuildStoredCredential(l, base::UTF8ToUTF16(pw_plain.view()), now));
+    pw_plain.Clear();
+    read->tally.Record(arc::Opened::kOk);
+  }
+  if (read->tally.imported == 0 && saw_unsupported_oid) {
+    read->key = arc::KeyStatus::kUnsupportedVersion;
   }
   return read;
 }

@@ -1085,3 +1085,104 @@ test "Import Firefox site data: Site Data checked, no keychain, container skippe
     t_otr.dispose()
   })
 }
+
+let ai_firefox_passwords_found : String = "{\"sourceId\":\"firefox\",\"sourceName\":\"Firefox\",\"family\":\"firefox\",\"profile\":\"Profile0\",\"profileName\":\"Personal\",\"hasArcData\":false,\"keychainService\":\"\",\"spaces\":0,\"pinned\":0,\"favorites\":0,\"archived\":0,\"bookmarks\":42,\"settings\":0,\"history\":318,\"passwords\":28,\"passwordsAvailable\":true,\"cookies\":120,\"cookiesAvailable\":true,\"localStorageAvailable\":true,\"indexedDbAvailable\":false,\"extensions\":[],\"platform\":\"macos\",\"isDefaultBrowser\":false}"
+
+test "Import Firefox passwords: Passwords checked, no keychain, Primary Password CSV hint, legacy key3, errors, private hidden" {
+  with_zan_test_globals(fn() {
+    let assert_no_internal = fn(t : ui::Tester, tag : String) {
+      for prefix in ["passwords_", "cookies_", "local_storage_", "bookmarks_", "history_", "indexed_db_"] {
+        debug_assert(t.find_last(prefix) is None, tag + ": internal code leaked: " + prefix)
+      }
+    }
+
+    // 1. Category page shows Passwords checked by default (light & dark); no Keychain step on macOS.
+    let mut id = 21200
+    for dark in [false, true] {
+      id += 1
+      let tone = if dark { "dark" } else { "light" }
+      let calls : Array[(String, String)] = []
+      let (store, t) = ai_modal(id, dark, calls, found=ai_firefox_passwords_found)
+      debug_assert(t.get(.Checkbox, label="Bookmarks").check == Some(view::Check::On), tone + ": Bookmarks on")
+      debug_assert(t.get(.Checkbox, label="History").check == Some(view::Check::On), tone + ": History on")
+      debug_assert(t.get(.Checkbox, label="Passwords").check == Some(view::Check::On), tone + ": Passwords on")
+      debug_assert(t.get(.Checkbox, label="Site Data").check == Some(view::Check::On), tone + ": Site Data on")
+      debug_assert(t.query(.Button, label="Import") is Some(_), tone + ": Firefox passwords use key4.db -> no Keychain -> Import button")
+      ai_audit(t, "import-ff-pw-pick-" + tone)
+      t.click(.Button, label="Import")
+      t.run_for(200.0)
+      debug_assert(store.arc_import.get().step == ARC_STEP_IMPORT, tone + ": skipped Keychain step")
+      debug_assert(ai_calls(calls, "arcImportRun") == ["{\"source\":\"firefox\",\"profile\":\"Profile0\",\"spaces\":false,\"favorites\":false,\"bookmarks\":true,\"history\":true,\"passwords\":true,\"cookies\":true,\"localStorage\":true,\"indexedDb\":false,\"archive\":false,\"settings\":false,\"boosts\":false,\"atcRules\":false,\"searchEngines\":false}"],
+        tone + ": Firefox passwords run payload: " + ai_calls(calls, "arcImportRun").join(" | "))
+      ai_answer(store, "arcImportRun", true, "{\"bookmarks\":42,\"history\":318,\"passwords\":28,\"cookies\":120,\"localStorageSites\":34,\"siteDataSites\":34}")
+      t.run_for(250.0)
+      debug_assert(t.find_last("Import complete") is Some(_) && t.query(.Group, label="Passwords: done") is Some(_) && t.find_last("28") is Some(_),
+        tone + ": all-ok Passwords result line")
+      assert_no_internal(t, tone + "-pw-ok")
+      ai_audit(t, "import-ff-pw-ok-" + tone)
+      t.click(.Button, label="Continue")
+      t.run_for(250.0)
+      debug_assert(t.find_last("Imported 42 bookmarks · 318 history items · 28 passwords · 120 cookies · 34 sites.") is Some(_), tone + ": all-ok done summary")
+      t.dispose()
+    }
+
+    // 2. Primary Password set -> orange no-tick (`denied`), plain-language explanation + CSV export guidance on result & done pages.
+    {
+      let calls : Array[(String, String)] = []
+      let (store, t) = ai_modal(21210, false, calls, found=ai_firefox_passwords_found)
+      t.click(.Button, label="Import")
+      t.run_for(200.0)
+      ai_answer(store, "arcImportRun", true, "{\"bookmarks\":42,\"history\":318,\"passwords\":0,\"passwordsPrimaryPassword\":true,\"passwordsError\":\"passwords_primary_password\",\"cookies\":120,\"localStorageSites\":34,\"siteDataSites\":34}")
+      t.run_for(250.0)
+      debug_assert(t.find_last("Some of it didn’t come over") is Some(_), "primary-pw partial heading")
+      debug_assert(t.query(.Group, label="Passwords: denied") is Some(_), "primary-pw uses denied (warning) state")
+      debug_assert(t.find_last("Primary Password set") is Some(_), "primary-pw pill reason")
+      debug_assert(t.find_last("Passwords skipped because Firefox has a Primary Password. Export a CSV from Firefox to import them.") is Some(_), "primary-pw result CSV guidance")
+      assert_no_internal(t, "primary-pw-import")
+      ai_audit(t, "import-ff-pw-primary-import")
+      t.click(.Button, label="Continue")
+      t.run_for(250.0)
+      debug_assert(t.find_last("Imported 42 bookmarks · 318 history items · 120 cookies · 34 sites. Passwords skipped (Firefox Primary Password). Export a CSV from Firefox to import them into Zan.") is Some(_), "primary-pw done summary")
+      assert_no_internal(t, "primary-pw-done")
+      ai_audit(t, "import-ff-pw-primary-done")
+      t.dispose()
+    }
+
+    // 3. Legacy key3.db (orange warning `denied` + `Old format`, partial heading), Firefox skipped (`could not be read`),
+    //    and error codes (no internal codes leaked).
+    let ff_pw_cases : Array[(String, Bool, String, String, String, String)] = [
+      ("pw_legacy", true, "{\"bookmarks\":42,\"history\":318,\"passwords\":0,\"passwordsLegacy\":true,\"cookies\":120,\"localStorageSites\":34,\"siteDataSites\":34}",
+        "Passwords: denied", "Old format", "Imported 42 bookmarks · 318 history items · 120 cookies · 34 sites. Older Firefox password format could not be imported."),
+      ("pw_skipped", true, "{\"bookmarks\":42,\"history\":318,\"passwords\":25,\"passwordsSkipped\":3,\"cookies\":120,\"localStorageSites\":34,\"siteDataSites\":34}",
+        "Passwords: done", "25 · 3 could not be read", "Imported 42 bookmarks · 318 history items · 120 cookies · 34 sites. 25 passwords imported · 3 could not be read."),
+      ("pw_ver", false, "{\"bookmarks\":42,\"history\":318,\"passwords\":0,\"passwordsError\":\"passwords_unsupported_version\",\"error\":\"passwords_unsupported_version\",\"cookies\":120,\"localStorageSites\":34,\"siteDataSites\":34}",
+        "Passwords: error", "Unsupported version", "Imported 42 bookmarks · 318 history items · 120 cookies · 34 sites. Passwords skipped (unsupported format)."),
+      ("pw_eperm", false, "{\"bookmarks\":42,\"history\":318,\"passwords\":0,\"passwordsError\":\"passwords_permission_denied\",\"error\":\"passwords_permission_denied\",\"cookies\":120,\"localStorageSites\":34,\"siteDataSites\":34}",
+        "Passwords: error", "Permission denied", "Imported 42 bookmarks · 318 history items · 120 cookies · 34 sites. Passwords were skipped because permission was denied."),
+    ]
+    for i in 0..<ff_pw_cases.length() {
+      let (tag, ok, reply, group_label, pill_text, done_text) = ff_pw_cases[i]
+      let cc : Array[(String, String)] = []
+      let (ss, tt) = ai_modal(21220 + i, false, cc, found=ai_firefox_passwords_found)
+      tt.click(.Button, label="Import")
+      ai_answer(ss, "arcImportRun", ok, reply)
+      tt.run_for(200.0)
+      debug_assert(tt.query(.Group, label=group_label) is Some(_), tag + ": group is " + group_label)
+      debug_assert(tt.find_last(pill_text) is Some(_), tag + ": pill shows " + pill_text)
+      assert_no_internal(tt, tag + "-import")
+      tt.click(.Button, label="Continue")
+      tt.run_for(200.0)
+      debug_assert(tt.find_last(done_text) is Some(_), tag + ": done shows " + done_text)
+      assert_no_internal(tt, tag + "-done")
+      tt.dispose()
+    }
+
+    // 4. Private window hides Firefox passwords import.
+    let s_otr = SidebarStore::new(21230, fn(_, _) { () }, fn(_, _, _, _) { () })
+    let t_otr = ui::Tester::tree(fn(root) { build_overlay_view(root, s_otr) }, w=940.0, h=760.0, theme=lg::ui_theme)
+    s_otr.apply_snapshot(ai_snap(false, otr=true))
+    t_otr.run_for(250.0)
+    debug_assert(t_otr.query(.Dialog, label="Import from Firefox") is None && !arc_import_matches(s_otr, "passwords"), "private window hides Firefox passwords import")
+    t_otr.dispose()
+  })
+}
