@@ -25,14 +25,61 @@
 #include "extensions/buildflags/buildflags.h"
 #include "extensions/common/extension.h"
 #include "third_party/skia/include/core/SkBitmap.h"
+#include "ui/gfx/geometry/insets.h"
+#include "ui/gfx/geometry/rounded_corners_f.h"
 #include "ui/gfx/image/image.h"
+#include "ui/views/border.h"
 #include "ui/views/bubble/bubble_border.h"
 #include "ui/views/bubble/bubble_dialog_delegate_view.h"
+#include "ui/views/bubble/bubble_frame_view.h"
+#include "ui/views/controls/native/native_view_host.h"
+#include "ui/views/controls/webview/webview.h"
 #include "ui/views/view.h"
+#include "ui/views/view_utils.h"
 #include "ui/views/widget/widget.h"
 #include "url/gurl.h"
 
 namespace zan {
+
+namespace {
+
+// ExtensionPopup ships square (`set_use_round_corners(false)`). Its frame and
+// web contents already exist once ShowPopup returns, so restyle them in place:
+// the frame border first, then the native web contents clip to the same radii.
+void StyleExtensionPopupBubble(views::BubbleDialogDelegate* bubble) {
+  if (!bubble) {
+    return;
+  }
+  const ExtensionPopupStyle style = GetExtensionPopupStyle();
+  const gfx::RoundedCornersF radii(
+      static_cast<float>(style.corner_radius_dip));
+  bubble->set_use_round_corners(true);
+  bubble->set_corner_radius(style.corner_radius_dip);
+  if (views::BubbleFrameView* frame = bubble->GetBubbleFrameView()) {
+    if (views::BubbleBorder* border = frame->bubble_border()) {
+      border->set_md_shadow_elevation(style.shadow_elevation);
+      border->set_draw_border_stroke(style.draw_border_stroke);
+      frame->SetRoundedCorners(radii);
+      frame->InvalidateLayout();
+    }
+  }
+  if (auto* web_view = views::AsViewClass<views::WebView>(
+          bubble->GetInitiallyFocusedView());
+      web_view && web_view->holder()) {
+    const bool clipped = web_view->holder()->SetNativeViewCornerRadii(radii);
+    if (!clipped) {
+      // Same fallback as ExtensionPopup::AddedToWidget: keep the unclipped
+      // page out of the rounded corners.
+      if (views::View* contents = bubble->GetContentsView()) {
+        contents->SetBorder(views::CreateEmptyBorder(gfx::Insets::TLBR(
+            style.corner_radius_dip, 0, style.corner_radius_dip, 0)));
+      }
+    }
+  }
+  bubble->SizeToContents();
+}
+
+}  // namespace
 
 class ZanExtensionsBridge::IconEntry
     : public extensions::ExtensionActionIconFactory::Observer {
@@ -369,6 +416,11 @@ bool ZanExtensionsBridge::TriggerAction(BrowserWindowInterface* browser,
             }
           },
           weak_factory_.GetWeakPtr(), show_seq));
+  if (views::BubbleDialogDelegate* bubble =
+          views::BubbleDialogDelegate::GetAnchoredDialog(
+              views::BubbleAnchor(anchor_view))) {
+    StyleExtensionPopupBubble(bubble);
+  }
   return true;
 }
 

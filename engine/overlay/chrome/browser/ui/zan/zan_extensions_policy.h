@@ -21,6 +21,21 @@ struct ExtensionActionMeta {
   bool has_popup = false;
 };
 
+// Zan floating-surface frame for extension action popups. Chromium's
+// ExtensionPopup turns rounded corners off; Zan restores the shell's 12pt rim
+// (PDR-001), an elevation-16 Material shadow and the 1px theme-aware
+// `ui::kColorBubbleBorder` stroke, which BubbleBorder drops by default once an
+// MD elevation is set.
+struct ExtensionPopupStyle {
+  int corner_radius_dip = 12;
+  int shadow_elevation = 16;
+  bool draw_border_stroke = true;
+};
+
+inline constexpr ExtensionPopupStyle GetExtensionPopupStyle() {
+  return ExtensionPopupStyle{};
+}
+
 struct ExtensionAnchorRect {
   int x = 0;
   int y = 0;
