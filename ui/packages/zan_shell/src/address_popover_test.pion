@@ -8,12 +8,12 @@ fn ap_overlay_json(intent : String, anchor : String, dark~ : Bool = false) -> St
   "{\"windowId\":\"popover\",\"sidebarWidth\":240,\"darkMode\":\{dark},\"overlay\":{\"open\":true,\"seq\":1,\"intent\":\"\{intent}\",\"scope\":\"all\",\"initialQuery\":\"https://www.example.com/feed\"\{a}}}"
 }
 
-///| The frosted-glass palette card drawn: (x, y, w, radius).
+///| The opaque palette card drawn: (x, y, w, radius).
 fn ap_card(t : ui::Tester, dark : Bool) -> (Double, Double, Double, Double) {
-  let want_tint = shell_ui::shell_palette_glass_tint(dark)
+  let ground = shell_ui::shell_palette_ground(dark)
   let mut found = (-1.0, -1.0, -1.0, -1.0)
   for card in t.drawn() {
-    if card.glass is Some(g) && g.tint == want_tint && card.w > 100.0 && card.h > 40.0 {
+    if card.glass is None && card.ground == ground && card.alpha == 1.0 && card.w > 100.0 && card.h > 40.0 {
       found = (card.x, card.y, card.w, card.radius)
     }
   }
@@ -217,7 +217,7 @@ test "Address popover: in a short window its first frame and its keyboard hints 
     debug_assert(t.query(view::Role::Button, label="Keyboard Hints") is None, "address popover must not show trailing info button")
     let mut card_h = 0.0
     for d in t.drawn() {
-      if d.glass is Some(_) && d.w == 360.0 && d.radius == 12.0 { card_h = d.h }
+      if d.ground == 0xFFFFFFFFL && d.w == 360.0 && d.radius == 12.0 { card_h = d.h }
     }
     debug_assert(card_h > 0.0 && y + card_h <= 360.0 - 12.0 + 0.5, "the card ends 12pt above the window's foot: top \{y}, \{card_h} tall")
     t.assert_shadow_clip(sigma=2.5, include_viewport=true, label="short window")
