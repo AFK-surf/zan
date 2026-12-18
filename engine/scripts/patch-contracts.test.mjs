@@ -417,6 +417,18 @@ test("the popup creation guard precedes the prewarm pool and its fast paths", ()
   inOrder(create, "return nullptr;", "if (IsPrewarm(reason))");
 });
 
+test("Windows shell dialogs never treat a WS_CHILD member window as their owner", () => {
+  const base = postImage("ui/shell_dialogs/base_shell_dialog_win.cc");
+  const begin = base.split("BaseShellDialogImpl::BeginRun(")[1].split("void BaseShellDialogImpl::EndRun")[0];
+  inOrder(begin, "owner = ResolveRootOwner(owner);", "CHECK(!owner || owner == GetAncestor(owner, GA_ROOT),");
+  const running = base.split("bool BaseShellDialogImpl::IsRunningDialogForOwner(HWND owner) const {")[1];
+  inOrder(running, "owner = ResolveRootOwner(owner);", "GetOwners().find(owner)");
+  assert.ok(base.includes("SetOwnerEnabled(ResolveRootOwner(owner), false);"));
+  const select = postImage("ui/shell_dialogs/select_file_dialog_win.cc");
+  inOrder(select, "BeginRun(owner);", "HWND dialog_owner = run_state->owner;", "default_extension, dialog_owner,", "std::move(run_state)");
+  assert.ok(!/default_extension, owner,/.test(select), "the raw owner must not reach DoSelectFileOnDialogTaskRunner");
+});
+
 test("each declared behavior contract names runnable tests", () => {
   for (const c of manifest.contracts) {
     for (const id of [...c.positiveTestIds, ...c.negativeTestIds]) {

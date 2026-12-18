@@ -25,6 +25,8 @@
     "chrome/browser/ui/startup/BUILD.gn",
     "chrome/browser/ui/startup/infobar_utils.cc",
     "chrome/browser/app_controller_mac.mm",
+    "ui/shell_dialogs/base_shell_dialog_win.cc",
+    "ui/shell_dialogs/select_file_dialog_win.cc",
     "chrome/browser/ui/startup/startup_browser_creator_impl.cc",
     "chrome/browser/ui/views/frame/BUILD.gn",
     "chrome/browser/ui/views/frame/browser_view.cc",
@@ -211,6 +213,23 @@
       "negativeTestIds": [
         "engine/scripts/patch-contracts.test.mjs#Zan shuts off AIM and rejects suppressed WebUI before creation or display",
         "engine/scripts/patch-contracts.test.mjs#the popup creation guard precedes the prewarm pool and its fast paths"
+      ]
+    },
+    {
+      "id": "win-shell-dialog-root-owner",
+      "sideEffect": "Resolve a WS_CHILD member-profile owner to its root before tracking, disabling or showing a Windows shell dialog, so base_shell_dialog_win.cc's top-level CHECK holds.",
+      "guardSymbol": "ResolveRootOwner",
+      "writes": {
+        "engine/patches/0001-startup-and-crash.patch": [
+          "ui/shell_dialogs/base_shell_dialog_win.cc",
+          "ui/shell_dialogs/select_file_dialog_win.cc"
+        ]
+      },
+      "positiveTestIds": [
+        "ui/scripts/win_shell_dialog_owner_test.py"
+      ],
+      "negativeTestIds": [
+        "engine/scripts/patch-contracts.test.mjs#Windows shell dialogs never treat a WS_CHILD member window as their owner"
       ]
     }
   ]
