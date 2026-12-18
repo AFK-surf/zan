@@ -315,10 +315,64 @@ class DesktopInput:
         win32gui.EnumWindows(collect, None)
         return titles
 
+    def open_site_controls(self, until, proc, *, clock=time.monotonic, retry_after=1.0):
+        # Closing a page or menu can lag focus or push a tab-switch snapshot that
+        # dismisses Site Controls. Confirm the panel is open and retry if dismissed.
+        last = dict(focused=False, hovered=False, invokes=0,
+                    site_controls=[], dismiss_seen=False, dialog_seen=False)
+        last_invoke = None
+
+        def advance():
+            nonlocal last_invoke
+            try:
+                dismiss = self.find("Dismiss Site Controls", buttons_only=True)
+                dialog = self.find("Site Controls", control_type="Window")
+                last["dismiss_seen"] = bool(dismiss)
+                last["dialog_seen"] = bool(dialog)
+                if dismiss and dialog:
+                    return True
+                focused = self.focus()
+                last["focused"] = focused
+                if not focused:
+                    return None
+                controls = self.sidebar_buttons("Site Controls")
+                if not last["hovered"] or not controls:
+                    addresses = self.sidebar_buttons("Address Bar")
+                    if len(addresses) == 1:
+                        self.hover(addresses[0])
+                        last["hovered"] = True
+                        controls = self.sidebar_buttons("Site Controls")
+                enabled = [bool(el.element_info.element.CurrentIsEnabled) for el in controls]
+                last["site_controls"] = enabled
+                if len(controls) > 1:
+                    raise RuntimeError("Ambiguous native extension button Site Controls")
+                if len(controls) == 1 and enabled[0]:
+                    now = clock()
+                    if last_invoke is None or now - last_invoke >= retry_after:
+                        controls[0].iface_invoke.Invoke()
+                        last["invokes"] += 1
+                        last_invoke = now
+            except (COMError, KeyError) as error:
+                if not _is_transient_uia_error(error):
+                    raise
+            return None
+
+        try:
+            return until("focused sidebar and open Site Controls panel", advance, proc)
+        except Exception:
+            print("Site Controls open failed:", last, self.diagnostics(), flush=True)
+            raise
+
     def tab_buttons(self):
-        return [(el.window_text(), el) for group in self.find("Tabs")
-                for el in group.descendants(control_type="Button")
-                if el.is_visible() and el.rectangle().width() > 0 and el.rectangle().height() > 0]
+        for attempt in range(3):
+            try:
+                return [(el.window_text(), el) for group in self.find("Tabs")
+                        for el in group.descendants(control_type="Button")
+                        if el.is_visible() and el.rectangle().width() > 0 and el.rectangle().height() > 0]
+            except (COMError, KeyError) as error:
+                if not _is_transient_uia_error(error) or attempt == 2:
+                    raise
+                time.sleep(.05)
 
     def quit_browser(self):
         self.shortcut("%{F4}")

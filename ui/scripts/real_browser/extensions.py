@@ -138,10 +138,7 @@ def popup_action(browser, label, until):
 
 def open_panel(browser, until):
     # The address field shows its actions only while the sidebar is hovered.
-    if sys.platform == "darwin":
-        return browser.desktop.open_site_controls(until, browser.proc)
-    browser.desktop.hover(browser.control("Address Bar"))
-    press(browser, "Site Controls", until)
+    return browser.desktop.open_site_controls(until, browser.proc)
 
 
 def toggle_pin(browser, until, expected):

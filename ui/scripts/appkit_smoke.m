@@ -139,10 +139,25 @@ static void on_drag_rects(void *ctx, const ZanInvarRect *r, uint32_t n) {
 
 static void pump(double sec) {
   NSDate *until = [NSDate dateWithTimeIntervalSinceNow:sec];
-  while (until.timeIntervalSinceNow > 0) {
+  int turns = 0;
+  while (until.timeIntervalSinceNow > 0 || turns < 3) {
     [[NSRunLoop mainRunLoop] runMode:NSDefaultRunLoopMode
                           beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.008]];
+    turns++;
   }
+}
+
+static BOOL pump_until(BOOL (^pred)(void), double timeout_sec) {
+  if (pred()) return YES;
+  NSDate *until = [NSDate dateWithTimeIntervalSinceNow:timeout_sec];
+  int turns = 0;
+  while (until.timeIntervalSinceNow > 0 || turns < 8) {
+    [[NSRunLoop mainRunLoop] runMode:NSDefaultRunLoopMode
+                          beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.008]];
+    turns++;
+    if (pred()) return YES;
+  }
+  return pred();
 }
 
 static void click_button_center(NSView *v, NSString *label) {
@@ -281,13 +296,13 @@ int main(int argc, const char **argv) {
         "\"tabs\":[{\"id\":22,\"title\":\"WindowBetaTab\",\"url\":\"https://beta.test\"}]}";
     push(sidA, snapA, (uint32_t)strlen(snapA));
     push(sidB, snapB, (uint32_t)strlen(snapB));
-    for (int w = 0; w < 40 && (!g_drag_seen_a || !g_drag_seen_b); w++) {
-      pump(0.05);
-    }
-    pump(0.25);
-
+    pump_until(^BOOL { return g_drag_seen_a && g_drag_seen_b; }, 5.0);
     NSView<NSTextInputClient> *vA = (id)boxA.subviews.lastObject;
     NSView<NSTextInputClient> *vB = (id)boxB.subviews.lastObject;
+    pump_until(^BOOL {
+      (void)[vA accessibilityChildren];
+      return ax_find_button(vA, @"Reload") != nil;
+    }, 5.0);
 
     // Gate 1: Drag rect excludes Reload at (210, 26), and Reload click fires reload!
     if (!(g_last_drag_w > 0 && g_last_drag_x + g_last_drag_w < 200.0)) {
@@ -297,12 +312,9 @@ int main(int argc, const char **argv) {
     }
     double dragW240 = g_last_drag_w;
     click_button_center(vA, @"Reload");
-    for (int r = 0; r < 10 && g_reload_count < 1; r++) {
-      pump(0.05);
-    }
-    if (g_reload_count < 1) {
+    if (!pump_until(^BOOL { return g_reload_count >= 1; }, 2.5)) {
       click_button_center(vA, @"Reload");
-      pump(0.15);
+      pump_until(^BOOL { return g_reload_count >= 1; }, 2.5);
     }
     if (g_reload_count < 1) {
       fprintf(stderr, "FAIL: Gate 1 — clicking the center of Reload did not invoke reload\n");
@@ -330,16 +342,19 @@ int main(int argc, const char **argv) {
     }
 
     // Gate 3: Clicking Farview's non-glass Address Bar capsule opens the navigate Omnibox Palette!
-    (void)[vA accessibilityChildren];
-    pump(0.15);
-    id addrBtn = ax_find_button(vA, @"Address Bar");
+    __block id addrBtn = nil;
+    pump_until(^BOOL {
+      (void)[vA accessibilityChildren];
+      addrBtn = ax_find_button(vA, @"Address Bar");
+      return addrBtn != nil;
+    }, 5.0);
     if (!addrBtn) {
       fprintf(stderr, "FAIL: Gate 3 — Farview Address Bar capsule AXButton missing\n");
       return 13;
     }
     int ovOpenBefore = g_open_overlay_count;
     [addrBtn accessibilityPerformPress];
-    pump(0.15);
+    pump_until(^BOOL { return g_open_overlay_count >= ovOpenBefore + 1; }, 5.0);
     if (g_open_overlay_count != ovOpenBefore + 1 ||
         strstr(g_last_open_overlay, "\"navigate\"") == NULL) {
       fprintf(stderr, "FAIL: Gate 3 — Address Bar capsule did not open navigate overlay (delta=%d payload=%s)\n",
@@ -349,7 +364,7 @@ int main(int argc, const char **argv) {
 
     // Gate 5: Resize 240 -> 320 updates drag rect width dynamically!
     [winA setContentSize:NSMakeSize(320, 800)];
-    pump(0.20);
+    pump_until(^BOOL { return g_last_drag_w > dragW240 + 60.0; }, 5.0);
     if (!(g_last_drag_w > dragW240 + 60.0)) {
       fprintf(stderr, "FAIL: Gate 5 — drag rect width did not track resize 240->320 (%g -> %g)\n",
               dragW240, g_last_drag_w);
@@ -357,9 +372,10 @@ int main(int argc, const char **argv) {
     }
 
     // Gate 6: Per-window macOS AX children > 0 with strictly distinct labels per window!
-    (void)[vA accessibilityChildren];
-    (void)[vB accessibilityChildren];
-    pump(0.20);
+    pump_until(^BOOL {
+      return [vA accessibilityChildren].count > 0 && [vB accessibilityChildren].count > 0 &&
+             ax_tree_contains(vA, @"WindowAlphaTab") && ax_tree_contains(vB, @"WindowBetaTab");
+    }, 5.0);
     NSArray *kidsA = [vA accessibilityChildren];
     NSArray *kidsB = [vB accessibilityChildren];
     BOOL hasAlpha = ax_tree_contains(vA, @"WindowAlphaTab") && !ax_tree_contains(vA, @"WindowBetaTab");
@@ -376,19 +392,22 @@ int main(int argc, const char **argv) {
         "\"spaces\":[{\"id\":\"home\",\"name\":\"Home\"},{\"id\":\"work\",\"name\":\"Work\",\"profileId\":\"Profile 1\"}],"
         "\"tabs\":[]}";
     push(sidB, legacySpaces, (uint32_t)strlen(legacySpaces));
-    pump(0.20);
-    (void)[vB accessibilityChildren];
-    pump(0.15);
-    id homeSpaceBtn = ax_find_button(vB, @"Space Home");
+    __block id homeSpaceBtn = nil;
+    pump_until(^BOOL {
+      (void)[vB accessibilityChildren];
+      homeSpaceBtn = ax_find_button(vB, @"Space Home");
+      return homeSpaceBtn != nil;
+    }, 5.0);
     if (!homeSpaceBtn) {
       fprintf(stderr, "FAIL: Gate 8 — Farview Space carousel missing Space Home button\n");
       return 19;
     }
-    [homeSpaceBtn accessibilityPerformPress];
-    pump(0.15);
-    if (strstr(g_last_profile_switch, "\"Default\"") == NULL) {
-      fprintf(stderr, "FAIL: Gate 8 — legacy Home space targeted wrong profile: %s\n",
-              g_last_profile_switch);
+    g_last_profile_switch[0] = '\0';
+    BOOL homeSpaceOk = [homeSpaceBtn accessibilityPerformPress];
+    pump_until(^BOOL { return g_last_profile_switch[0] != '\0'; }, 5.0);
+    if (!homeSpaceOk || strstr(g_last_profile_switch, "\"Default\"") == NULL) {
+      fprintf(stderr, "FAIL: Gate 8 — legacy Home space targeted wrong profile (ok=%d): %s\n",
+              homeSpaceOk, g_last_profile_switch);
       return 19;
     }
 
@@ -438,7 +457,7 @@ int main(int argc, const char **argv) {
         "\"overlay\":{\"open\":true,\"seq\":1,\"intent\":\"command\",\"scope\":\"all\",\"initialQuery\":\"\"},"
         "\"tabs\":[{\"id\":33,\"title\":\"Blank\",\"url\":\"about:blank\"}]}";
     push(sidOv, ovProfile2, (uint32_t)strlen(ovProfile2));
-    pump(0.15);
+    pump_until(^BOOL { return [[(id)vOv valueForKey:@"mirror"] length] == 0; }, 5.0);
     NSString *ovAfterProfile = [vOv valueForKey:@"mirror"] ?: @"";
     if (ovAfterProfile.length != 0) {
       fprintf(stderr, "FAIL: Gate 7 — stale Default overlay draft leaked into Profile 2 (mirror=%s)\n",
@@ -454,7 +473,7 @@ int main(int argc, const char **argv) {
     push(sidOv, ovSnapSubmit, (uint32_t)strlen(ovSnapSubmit));
     pump(0.15);
     [vOv insertText:@"你好Overlay" replacementRange:NSMakeRange(NSNotFound, 0)];
-    pump(0.15);
+    pump_until(^BOOL { return [[(id)vOv valueForKey:@"mirror"] isEqualToString:@"你好Overlay"]; }, 5.0);
     int navBeforeOv = g_nav_count;
     int closeBeforeOv = g_overlay_close_count;
     NSEvent *ovRet = [NSEvent keyEventWithType:NSEventTypeKeyDown
@@ -468,7 +487,7 @@ int main(int argc, const char **argv) {
                                      isARepeat:NO
                                        keyCode:36];
     [vOv keyDown:ovRet];
-    pump(0.15);
+    pump_until(^BOOL { return g_nav_count >= navBeforeOv + 1 && g_overlay_close_count >= closeBeforeOv + 1; }, 5.0);
     if (g_nav_count != navBeforeOv + 1 || strstr(g_last_nav, "你好Overlay") == NULL ||
         g_overlay_close_count < closeBeforeOv + 1) {
       fprintf(stderr, "FAIL: Gate 9 — overlay Return did not submit+close (navDelta=%d closeDelta=%d last=%s)\n",
@@ -486,11 +505,11 @@ int main(int argc, const char **argv) {
     push(sidOv, ovTabs, (uint32_t)strlen(ovTabs));
     pump(0.20);
     [vOv insertText:@"WindowAlphaTab" replacementRange:NSMakeRange(NSNotFound, 0)];
-    pump(0.10);
+    pump_until(^BOOL { return [[(id)vOv valueForKey:@"mirror"] isEqualToString:@"WindowAlphaTab"]; }, 5.0);
     int navBeforeTabs = g_nav_count;
     g_activate_tab_id = -1;
     [vOv keyDown:ovRet];
-    pump(0.15);
+    pump_until(^BOOL { return g_activate_tab_id != -1 || g_nav_count != navBeforeTabs; }, 5.0);
     if (g_nav_count != navBeforeTabs || g_activate_tab_id != 11) {
       fprintf(stderr, "FAIL: Gate 10a — scope=tabs Enter expected activateTab(11) & 0 navigate (navDelta=%d tab=%d)\n",
               g_nav_count - navBeforeTabs, g_activate_tab_id);
@@ -503,11 +522,12 @@ int main(int argc, const char **argv) {
         "\"overlay\":{\"open\":true,\"seq\":3,\"intent\":\"navigate\",\"scope\":\"all\",\"initialQuery\":\"https://old.example/path\"},"
         "\"tabs\":[{\"id\":11,\"title\":\"WindowAlphaTab\",\"url\":\"https://old.example/path\"}]}";
     push(sidOv, ovCmdL, (uint32_t)strlen(ovCmdL));
-    pump(0.20);
+    pump_until(^BOOL { return [[(id)vOv valueForKey:@"mirror"] isEqualToString:@"https://old.example/path"]; }, 5.0);
     [vOv insertText:@"new.example" replacementRange:NSMakeRange(NSNotFound, 0)];
-    pump(0.10);
+    pump_until(^BOOL { return [[(id)vOv valueForKey:@"mirror"] isEqualToString:@"new.example"]; }, 5.0);
+    int navBeforeCmdL = g_nav_count;
     [vOv keyDown:ovRet];
-    pump(0.15);
+    pump_until(^BOOL { return g_nav_count > navBeforeCmdL; }, 5.0);
     if (strcmp(g_last_nav, "{\"url\":\"new.example\"}") != 0) {
       fprintf(stderr, "FAIL: Gate 10b — Cmd+L did not replace prefilled URL (lastNav=%s)\n", g_last_nav);
       return 23;
@@ -519,7 +539,7 @@ int main(int argc, const char **argv) {
         "\"overlay\":{\"open\":true,\"seq\":4,\"intent\":\"newTab\",\"scope\":\"all\",\"initialQuery\":\"\"},"
         "\"tabs\":[]}";
     push(sidOv, ovCmdT, (uint32_t)strlen(ovCmdT));
-    pump(0.20);
+    pump_until(^BOOL { return [[(id)vOv valueForKey:@"mirror"] length] == 0; }, 5.0);
     int ctBefore = g_create_tab_count;
     int closeBeforeEmpty = g_overlay_close_count;
     [vOv keyDown:ovRet];
@@ -531,9 +551,9 @@ int main(int argc, const char **argv) {
 
     // The same field must still accept a destination without reopening or refocusing.
     [vOv insertText:@"https://reading.example/" replacementRange:NSMakeRange(NSNotFound, 0)];
-    pump(0.10);
+    pump_until(^BOOL { return [[(id)vOv valueForKey:@"mirror"] isEqualToString:@"https://reading.example/"]; }, 5.0);
     [vOv keyDown:ovRet];
-    pump(0.15);
+    pump_until(^BOOL { return g_create_tab_count >= ctBefore + 1 && g_overlay_close_count >= closeBeforeEmpty + 1; }, 5.0);
     if (g_create_tab_count != ctBefore + 1 || g_overlay_close_count != closeBeforeEmpty + 1) {
       fprintf(stderr, "FAIL: Gate 10c — typing a destination after empty Enter must create and close once\n");
       return 24;
@@ -556,9 +576,9 @@ int main(int argc, const char **argv) {
         "\"overlay\":{\"open\":true,\"seq\":7,\"intent\":\"navigate\",\"scope\":\"all\",\"initialQuery\":\"https://old.example\"},"
         "\"tabs\":[{\"id\":11,\"title\":\"Docs One\",\"url\":\"https://docs1.example\"},{\"id\":42,\"title\":\"Docs Two\",\"url\":\"https://docs2.example\"}]}";
     push(sidOv, ovCmdLArrow, (uint32_t)strlen(ovCmdLArrow));
-    pump(0.20);
+    pump_until(^BOOL { return [[(id)vOv valueForKey:@"mirror"] isEqualToString:@"https://old.example"]; }, 5.0);
     [vOv insertText:@"Docs" replacementRange:NSMakeRange(NSNotFound, 0)];
-    pump(0.10);
+    pump_until(^BOOL { return [[(id)vOv valueForKey:@"mirror"] isEqualToString:@"Docs"]; }, 5.0);
     [vOv keyDown:ovDown];
     pump(0.05);
     [vOv keyDown:ovDown];
@@ -566,7 +586,7 @@ int main(int argc, const char **argv) {
     int navBeforeLArrow = g_nav_count;
     g_activate_tab_id = -1;
     [vOv keyDown:ovRet];
-    pump(0.15);
+    pump_until(^BOOL { return g_activate_tab_id != -1 || g_nav_count != navBeforeLArrow; }, 5.0);
     if (g_nav_count != navBeforeLArrow || g_activate_tab_id != 42) {
       fprintf(stderr, "FAIL: Gate 10f — Cmd+L Arrow+Return expected activateTab(42) & 0 navigate (navDelta=%d tab=%d)\n",
               g_nav_count - navBeforeLArrow, g_activate_tab_id);
@@ -579,9 +599,9 @@ int main(int argc, const char **argv) {
         "\"overlay\":{\"open\":true,\"seq\":8,\"intent\":\"newTab\",\"scope\":\"all\",\"initialQuery\":\"\"},"
         "\"tabs\":[{\"id\":11,\"title\":\"Docs One\",\"url\":\"https://docs1.example\"},{\"id\":42,\"title\":\"Docs Two\",\"url\":\"https://docs2.example\"}]}";
     push(sidOv, ovCmdTArrow, (uint32_t)strlen(ovCmdTArrow));
-    pump(0.20);
+    pump_until(^BOOL { return [[(id)vOv valueForKey:@"mirror"] length] == 0; }, 5.0);
     [vOv insertText:@"Docs" replacementRange:NSMakeRange(NSNotFound, 0)];
-    pump(0.10);
+    pump_until(^BOOL { return [[(id)vOv valueForKey:@"mirror"] isEqualToString:@"Docs"]; }, 5.0);
     [vOv keyDown:ovDown];
     pump(0.05);
     [vOv keyDown:ovDown];
@@ -589,7 +609,7 @@ int main(int argc, const char **argv) {
     int ctBeforeTArrow = g_create_tab_count;
     g_activate_tab_id = -1;
     [vOv keyDown:ovRet];
-    pump(0.15);
+    pump_until(^BOOL { return g_activate_tab_id != -1 || g_create_tab_count != ctBeforeTArrow; }, 5.0);
     if (g_create_tab_count != ctBeforeTArrow || g_activate_tab_id != 42) {
       fprintf(stderr, "FAIL: Gate 10g — Cmd+T Arrow+Return expected activateTab(42) & 0 createTab (ctDelta=%d tab=%d)\n",
               g_create_tab_count - ctBeforeTArrow, g_activate_tab_id);
@@ -603,17 +623,19 @@ int main(int argc, const char **argv) {
         "\"overlay\":{\"open\":true,\"seq\":9,\"intent\":\"command\",\"scope\":\"all\",\"initialQuery\":\"\"},"
         "\"tabs\":[{\"id\":11,\"title\":\"WindowAlphaTab\",\"url\":\"https://alpha.test\"}]}";
     push(sidOv, ovAxCmd, (uint32_t)strlen(ovAxCmd));
-    pump(0.20);
-    (void)[vOv accessibilityChildren];
-    pump(0.20);
-    id reloadBtn = ax_find_button(vOv, @"Reload");
+    __block id reloadBtn = nil;
+    pump_until(^BOOL {
+      (void)[vOv accessibilityChildren];
+      reloadBtn = ax_find_button(vOv, @"Reload");
+      return reloadBtn != nil;
+    }, 5.0);
     if (!reloadBtn) {
       fprintf(stderr, "FAIL: Gate 10d — Command Palette AX tree missing Reload AXButton\n");
       return 25;
     }
     int relBeforeAx = g_reload_count;
     [reloadBtn accessibilityPerformPress];
-    pump(0.15);
+    pump_until(^BOOL { return g_reload_count >= relBeforeAx + 1; }, 5.0);
     if (g_reload_count != relBeforeAx + 1) {
       fprintf(stderr, "FAIL: Gate 10d — Reload AXPress did not fire executeCommand(reload)\n");
       return 26;
@@ -625,11 +647,14 @@ int main(int argc, const char **argv) {
         "\"overlay\":{\"open\":true,\"seq\":10,\"intent\":\"settings\",\"scope\":\"all\",\"initialQuery\":\"\"},"
         "\"tabs\":[]}";
     push(sidOv, ovAxSet, (uint32_t)strlen(ovAxSet));
-    pump(0.20);
-    (void)[vOv accessibilityChildren];
-    pump(0.20);
-    id tbBtn = ax_find_button(vOv, @"Top Address Toolbar: Hidden");
-    id doneBtn = ax_find_button(vOv, @"Close Settings");
+    __block id tbBtn = nil;
+    __block id doneBtn = nil;
+    pump_until(^BOOL {
+      (void)[vOv accessibilityChildren];
+      tbBtn = ax_find_button(vOv, @"Top Address Toolbar: Hidden");
+      doneBtn = ax_find_button(vOv, @"Close Settings");
+      return tbBtn != nil && doneBtn != nil;
+    }, 5.0);
     if (!tbBtn || !doneBtn) {
       fprintf(stderr, "FAIL: Gate 10e — Settings AX tree missing toolbar/Close Settings AX controls (tb=%p done=%p)\n",
               tbBtn, doneBtn);
@@ -637,7 +662,7 @@ int main(int argc, const char **argv) {
     }
     int tbBefore = g_top_toolbar_toggle_count;
     [tbBtn accessibilityPerformPress];
-    pump(0.15);
+    pump_until(^BOOL { return g_top_toolbar_toggle_count >= tbBefore + 1; }, 5.0);
     if (g_top_toolbar_toggle_count != tbBefore + 1) {
       fprintf(stderr, "FAIL: Gate 10e — Settings toolbar AXPress did not fire setTopToolbarVisible\n");
       return 28;
@@ -668,11 +693,13 @@ int main(int argc, const char **argv) {
         "\"overlay\":{\"open\":true,\"seq\":1,\"intent\":\"command\",\"scope\":\"tabs\",\"initialQuery\":\"\"},"
         "\"tabs\":[{\"id\":11,\"title\":\"Tab A\",\"url\":\"https://a.example\"}]}";
     push(sidReuseA, ovReuseA, (uint32_t)strlen(ovReuseA));
-    pump(0.20);
     NSView *vReuseA = boxReuseA.subviews.lastObject;
-    (void)[vReuseA accessibilityChildren];
-    pump(0.20);
-    id oldTabABtn = ax_find_button(vReuseA, @"Switch to Tab A");
+    __block id oldTabABtn = nil;
+    pump_until(^BOOL {
+      (void)[vReuseA accessibilityChildren];
+      oldTabABtn = ax_find_button(vReuseA, @"Switch to Tab A");
+      return oldTabABtn != nil;
+    }, 5.0);
     if (!oldTabABtn) {
       fprintf(stderr, "FAIL: Gate 11 — Profile A overlay missing Switch to Tab A AXButton\n");
       return 31;
@@ -694,10 +721,13 @@ int main(int argc, const char **argv) {
         "\"overlay\":{\"open\":true,\"seq\":1,\"intent\":\"command\",\"scope\":\"tabs\",\"initialQuery\":\"\"},"
         "\"tabs\":[{\"id\":42,\"title\":\"Tab B\",\"url\":\"https://b.example\"}]}";
     push(sidReuseB, ovReuseB, (uint32_t)strlen(ovReuseB));
-    pump(0.20);
     NSView *vReuseB = boxReuseB.subviews.lastObject;
-    (void)[vReuseB accessibilityChildren];
-    pump(0.20);
+    __block id newTabBBtn = nil;
+    pump_until(^BOOL {
+      (void)[vReuseB accessibilityChildren];
+      newTabBBtn = ax_find_button(vReuseB, @"Switch to Tab B");
+      return newTabBBtn != nil;
+    }, 5.0);
 
     NSString *staleLabel = [oldTabABtn accessibilityLabel];
     NSArray *staleViewKids = [vReuseA accessibilityChildren];
@@ -712,13 +742,12 @@ int main(int argc, const char **argv) {
               stalePressOk, g_activate_tab_id, g_overlay_close_count - closeBeforeStale);
       return 33;
     }
-    id newTabBBtn = ax_find_button(vReuseB, @"Switch to Tab B");
     if (!newTabBBtn) {
       fprintf(stderr, "FAIL: Gate 11 — Profile B overlay missing Switch to Tab B AXButton\n");
       return 34;
     }
     BOOL freshPressOk = [newTabBBtn accessibilityPerformPress];
-    pump(0.15);
+    pump_until(^BOOL { return g_activate_tab_id != -1; }, 5.0);
     if (!freshPressOk || g_activate_tab_id != 42) {
       fprintf(stderr, "FAIL: Gate 11 — Profile B Tab B AXPress failed (press=%d tab=%d)\n",
               freshPressOk, g_activate_tab_id);
@@ -751,10 +780,17 @@ int main(int argc, const char **argv) {
         "\"overlay\":{\"open\":true,\"seq\":1,\"intent\":\"command\",\"scope\":\"tabs\",\"initialQuery\":\"\"},"
         "\"tabs\":%@}", tabs12];
     push(sidFilter, ovTs12.UTF8String, (uint32_t)strlen(ovTs12.UTF8String));
-    pump(0.25);
     NSView<NSTextInputClient> *vFilter = (id)boxFilter.subviews.lastObject;
+    pump_until(^BOOL {
+      (void)[vFilter accessibilityChildren];
+      return ax_find_button(vFilter, @"Switch to Tab 1") != nil;
+    }, 5.0);
     [vFilter insertText:@"Tab 5" replacementRange:NSMakeRange(NSNotFound, 0)];
-    pump(0.25);
+    pump_until(^BOOL {
+      (void)[vFilter accessibilityChildren];
+      return ax_find_button(vFilter, @"Switch to Tab 1") == nil &&
+             ax_find_button(vFilter, @"Switch to Tab 5") != nil;
+    }, 5.0);
     if (ax_find_button(vFilter, @"Switch to Tab 1") != nil) {
       fprintf(stderr, "FAIL: Gate 12 — Tab Search kept stale Tab 1 after typing Tab 5\n");
       return 36;
@@ -766,7 +802,7 @@ int main(int argc, const char **argv) {
     }
     g_activate_tab_id = -1;
     BOOL tab5Ok = [tab5Btn accessibilityPerformPress];
-    pump(0.20);
+    pump_until(^BOOL { return g_activate_tab_id != -1; }, 5.0);
     if (!tab5Ok || g_activate_tab_id != 5) {
       fprintf(stderr, "FAIL: Gate 12 — Tab Search filtered Tab 5 press failed (ok=%d id=%d)\n",
               tab5Ok, g_activate_tab_id);
@@ -804,13 +840,17 @@ int main(int argc, const char **argv) {
         "{\"id\":2,\"title\":\"Tab 2\",\"url\":\"https://example.test/2\"},"
         "{\"id\":3,\"title\":\"Tab 3\",\"url\":\"https://example.test/3\"}]}";
     push(sidR4, snapR4, (uint32_t)strlen(snapR4));
-    pump(0.25);
     NSView *vR4 = boxR4.subviews.lastObject;
-    (void)[vR4 accessibilityChildren];
-    pump(0.20);
-    id libBtnR4 = ax_find_button(vR4, @"Library");
-    id newBtnR4 = ax_find_button(vR4, @"Create New");
-    id sp1BtnR4 = ax_find_button(vR4, @"Space Work 1");
+    __block id libBtnR4 = nil;
+    __block id newBtnR4 = nil;
+    __block id sp1BtnR4 = nil;
+    pump_until(^BOOL {
+      (void)[vR4 accessibilityChildren];
+      libBtnR4 = ax_find_button(vR4, @"Library");
+      newBtnR4 = ax_find_button(vR4, @"Create New");
+      sp1BtnR4 = ax_find_button(vR4, @"Space Work 1");
+      return libBtnR4 != nil && newBtnR4 != nil && sp1BtnR4 != nil;
+    }, 5.0);
     if (!libBtnR4 || !newBtnR4 || !sp1BtnR4) {
       fprintf(stderr, "FAIL: Gate 13 — 6-Space 240pt bottom bar missing Library/Create New/Space Work 1\n");
       return 39;
@@ -824,15 +864,19 @@ int main(int argc, const char **argv) {
     // The archive lives in the Library laid over the sidebar: its Archived Tabs reachable and readable there, then the
     // Library closed again.
     BOOL libOk = [libBtnR4 accessibilityPerformPress];
-    pump(0.45);
-    (void)[vR4 accessibilityChildren];
-    pump(0.10);
-    id arcBtnR4 = ax_find_button(vR4, @"Archived Tabs");
+    __block id arcBtnR4 = nil;
+    pump_until(^BOOL {
+      (void)[vR4 accessibilityChildren];
+      arcBtnR4 = ax_find_button(vR4, @"Archived Tabs");
+      return arcBtnR4 != nil;
+    }, 5.0);
     BOOL arcOk = arcBtnR4 != nil && [arcBtnR4 accessibilityPerformPress];
-    pump(0.35);
-    (void)[vR4 accessibilityChildren];
-    pump(0.10);
-    id resBtnR4 = ax_find_button(vR4, @"Restore C1");
+    __block id resBtnR4 = nil;
+    pump_until(^BOOL {
+      (void)[vR4 accessibilityChildren];
+      resBtnR4 = ax_find_button(vR4, @"Restore C1");
+      return resBtnR4 != nil;
+    }, 5.0);
     if (!libOk || !arcOk || !resBtnR4) {
       fprintf(stderr, "FAIL: Gate 13 — Library missing Archived Tabs/Restore C1 (press=%d archived=%d)\n", libOk, arcOk);
       return 40;
@@ -845,12 +889,13 @@ int main(int argc, const char **argv) {
       return 40;
     }
     [libBtnR4 accessibilityPerformPress];
-    pump(0.45);
-    (void)[vR4 accessibilityChildren];
-    pump(0.10);
+    pump_until(^BOOL {
+      (void)[vR4 accessibilityChildren];
+      return ax_find_button(vR4, @"Archived Tabs") == nil;
+    }, 5.0);
     g_last_profile_switch[0] = '\0';
     BOOL sp1Ok = [sp1BtnR4 accessibilityPerformPress];
-    pump(0.20);
+    pump_until(^BOOL { return g_last_profile_switch[0] != '\0'; }, 5.0);
     if (!sp1Ok || strstr(g_last_profile_switch, "\"spaceId\":\"Work 1\"") == NULL) {
       fprintf(stderr, "FAIL: Gate 13 — 6-Space Space Work 1 AXPress failed (ok=%d switch=%s)\n",
               sp1Ok, g_last_profile_switch);
@@ -1118,18 +1163,20 @@ int main(int argc, const char **argv) {
       const char *deltaSnap =
           "{\"overlayOnly\":true,\"overlay\":{\"open\":true,\"intent\":\"command\",\"scope\":\"tabs\",\"initialQuery\":\"DeltaWire\",\"seq\":2}}";
       push(sidOvD, deltaSnap, (uint32_t)strlen(deltaSnap));
-      pump(0.15);
       NSView *vOvD = boxOvD.subviews.lastObject;
-      (void)[vOvD accessibilityChildren];
-      pump(0.10);
-      id tabBtn = ax_find_button(vOvD, @"Switch to DeltaWireTab");
+      __block id tabBtn = nil;
+      pump_until(^BOOL {
+        (void)[vOvD accessibilityChildren];
+        tabBtn = ax_find_button(vOvD, @"Switch to DeltaWireTab");
+        return tabBtn != nil;
+      }, 5.0);
       if (!tabBtn) {
         fprintf(stderr, "FAIL: Gate 14 — overlayOnly delta dropped base tab DeltaWireTab\n");
         return 55;
       }
       g_activate_tab_id = -1;
       [tabBtn accessibilityPerformPress];
-      pump(0.10);
+      pump_until(^BOOL { return g_activate_tab_id != -1; }, 5.0);
       if (g_activate_tab_id != 77) {
         fprintf(stderr, "FAIL: Gate 14 — pressing DeltaWireTab after overlayOnly delta activated %d (want 77)\n",
                 g_activate_tab_id);
@@ -1379,9 +1426,9 @@ int main(int argc, const char **argv) {
       int navBeforeFresh = g_nav_count;
       g_last_nav[0] = '\0';
       [vNoTab insertText:@"fresh" replacementRange:NSMakeRange(NSNotFound, 0)];
-      pump(0.10);
+      pump_until(^BOOL { return [[(id)vNoTab valueForKey:@"mirror"] isEqualToString:@"fresh"]; }, 5.0);
       [vNoTab keyDown:ret];
-      pump(0.15);
+      pump_until(^BOOL { return g_nav_count > navBeforeFresh; }, 5.0);
       if (g_nav_count - navBeforeFresh != 1 || strcmp(g_last_nav, "{\"url\":\"fresh\"}") != 0) {
         fprintf(stderr, "FAIL: Gate 16b kind %d — fresh input failed (navDelta=%d payload=%s)\n",
                 kind, g_nav_count - navBeforeFresh, g_last_nav);
