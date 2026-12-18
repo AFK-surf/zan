@@ -779,26 +779,35 @@ class NativeCI(unittest.TestCase):
         return steps
 
     @classmethod
-    def _check_pion_cas_pack_guards(cls, workflow_text: str) -> list[str]:
+    def _check_pion_cas_pack_guards(cls, workflow_text: str, repo_root: Path | None = None) -> list[str]:
         errors: list[str] = []
+        root = repo_root if repo_root is not None else SCRIPTS.parent.parent
         specs = {
             "win-installer-smoke": {
                 "shell": "cmd",
                 "binary": "pionc_win_s3.exe",
                 "browser_gated": False,
-                "required_locks": ("installer/deps/invar/pion.lock", "updater/pion/pion.toml"),
+                "required_locks": ("installer/ui/pion.lock", "updater/pion/pion.toml"),
             },
             "native-ui": {
                 "shell": "bash",
                 "binary": ".pion/out/pionc2",
                 "browser_gated": True,
-                "required_locks": (),
+                "required_locks": (
+                    "ui/packages/shell_ui/pion.lock",
+                    "ui/packages/zan_shell/pion.lock",
+                    "updater/pion/pion.lock",
+                ),
             },
             "native-ui-win": {
                 "shell": "cmd",
                 "binary": "pionc_win_s3.exe",
                 "browser_gated": True,
-                "required_locks": (),
+                "required_locks": (
+                    "ui/packages/shell_ui/pion.lock",
+                    "ui/packages/zan_shell/pion.lock",
+                    "updater/pion/updater/pion.lock",
+                ),
             },
         }
         for job_name, spec in specs.items():
@@ -847,12 +856,15 @@ class NativeCI(unittest.TestCase):
                     errors.append(f"{job_name}: pion-cas-pack must gate --used-since on ZAN_BROWSER_CHANGED")
                 if spec["shell"] == "cmd" and ") else (" not in run_body:
                     errors.append(f"{job_name}: cmd pion-cas-pack must keep a browser=false branch without --used-since")
-                if "--locks" in run_body:
-                    errors.append(f"{job_name}: pion-cas-pack must omit --locks while shell_ui/zan_shell lack pion.lock")
             else:
                 if "--used-since" not in run_body or "PION_CAS_SINCE" not in run_body:
                     errors.append(f"{job_name}: pion-cas-pack must pass --used-since with PION_CAS_SINCE")
-                m_locks = re.search(r"--locks\s+([^\s'\"]+)", run_body)
+
+            pack_lines = [line for line in run_body.splitlines() if "cache pack-ci" in line]
+            if not pack_lines:
+                errors.append(f"{job_name}: pion-cas-pack has no cache pack-ci command line")
+            for line in pack_lines:
+                m_locks = re.search(r"--locks\s+([^\s'\"()]+)", line)
                 if not m_locks:
                     errors.append(f"{job_name}: pion-cas-pack must pass --locks")
                 else:
@@ -860,6 +872,9 @@ class NativeCI(unittest.TestCase):
                     for req in spec["required_locks"]:
                         if req not in locks:
                             errors.append(f"{job_name}: pion-cas-pack --locks missing {req}")
+            for req in spec["required_locks"]:
+                if not (root / req).is_file():
+                    errors.append(f"{job_name}: required lockfile {req} is missing from repo")
 
             save_if = save.get("if", "")
             if "steps.pion-cas-pack.outcome == 'success'" not in save_if:
@@ -867,12 +882,17 @@ class NativeCI(unittest.TestCase):
         return errors
 
     def test_ci_workflow_pion_cas_pack_guards_and_negative_controls(self):
-        ci_yml = (SCRIPTS.parent.parent / ".github/workflows/ci.yml").read_text(encoding="utf-8")
-        self.assertEqual(self._check_pion_cas_pack_guards(ci_yml), [])
+        repo_root = SCRIPTS.parent.parent
+        ci_yml = (repo_root / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+        self.assertEqual(self._check_pion_cas_pack_guards(ci_yml, repo_root), [])
+
+        # build-mac-remote.sh synthesizes a temporary zan_shell package; it must copy pion.lock so pack-ci stays offline.
+        remote_script = (SCRIPTS / "build-mac-remote.sh").read_text(encoding="utf-8")
+        self.assertIn('cp ui/packages/zan_shell/pion.lock "$pkg/pion.lock"', remote_script)
 
         # Negative controls: each single regression must be caught.
         mutated_drop_testbin = ci_yml.replace("--drop-ssa --locks", "--drop-ssa --drop-testbin --locks", 1)
-        self.assertTrue(any("--drop-testbin" in e for e in self._check_pion_cas_pack_guards(mutated_drop_testbin)))
+        self.assertTrue(any("--drop-testbin" in e for e in self._check_pion_cas_pack_guards(mutated_drop_testbin, repo_root)))
 
         mutated_pr_pack = ci_yml.replace(
             "      - name: Pack macOS Pion CAS (main only)\n"
@@ -883,7 +903,7 @@ class NativeCI(unittest.TestCase):
             "        if: steps.pion-cas.outputs.cache-hit != 'true'",
             1,
         )
-        self.assertTrue(any("main && !cache-hit" in e for e in self._check_pion_cas_pack_guards(mutated_pr_pack)))
+        self.assertTrue(any("main && !cache-hit" in e for e in self._check_pion_cas_pack_guards(mutated_pr_pack, repo_root)))
 
         mutated_unconditional_since = ci_yml.replace(
             "          if [ \"$ZAN_BROWSER_CHANGED\" = \"true\" ]; then\n"
@@ -892,14 +912,31 @@ class NativeCI(unittest.TestCase):
             "          pack_args+=(--used-since \"$PION_CAS_SINCE\")",
             1,
         )
-        self.assertTrue(any("ZAN_BROWSER_CHANGED" in e for e in self._check_pion_cas_pack_guards(mutated_unconditional_since)))
+        self.assertTrue(any("ZAN_BROWSER_CHANGED" in e for e in self._check_pion_cas_pack_guards(mutated_unconditional_since, repo_root)))
 
-        mutated_missing_lock = ci_yml.replace(
-            "--locks installer/deps/invar/pion.lock,updater/pion/pion.toml",
+        mutated_missing_installer_lock = ci_yml.replace(
+            "--locks installer/ui/pion.lock,updater/pion/pion.toml",
             "--locks updater/pion/pion.toml",
             1,
         )
-        self.assertTrue(any("installer/deps/invar/pion.lock" in e for e in self._check_pion_cas_pack_guards(mutated_missing_lock)))
+        self.assertTrue(any("installer/ui/pion.lock" in e for e in self._check_pion_cas_pack_guards(mutated_missing_installer_lock, repo_root)))
+
+        mutated_missing_macos_lock = ci_yml.replace(
+            "--locks ui/packages/shell_ui/pion.lock,ui/packages/zan_shell/pion.lock,updater/pion/pion.lock",
+            "--locks ui/packages/zan_shell/pion.lock,updater/pion/pion.lock",
+            1,
+        )
+        self.assertTrue(any("native-ui: pion-cas-pack --locks missing ui/packages/shell_ui/pion.lock" in e for e in self._check_pion_cas_pack_guards(mutated_missing_macos_lock, repo_root)))
+
+        mutated_missing_win_else_lock = ci_yml.replace(
+            "--locks ui/packages/shell_ui/pion.lock,ui/packages/zan_shell/pion.lock,updater/pion/updater/pion.lock --json",
+            "--locks ui/packages/shell_ui/pion.lock,updater/pion/updater/pion.lock --json",
+            1,
+        )
+        self.assertTrue(any("native-ui-win: pion-cas-pack --locks missing ui/packages/zan_shell/pion.lock" in e for e in self._check_pion_cas_pack_guards(mutated_missing_win_else_lock, repo_root)))
+
+        # Missing lockfile on disk must also be caught.
+        self.assertTrue(any("missing from repo" in e for e in self._check_pion_cas_pack_guards(ci_yml, self.root)))
 
         mutated_save_if = ci_yml.replace(
             "      - name: Save Windows Pion CAS (main only)\n"
@@ -911,7 +948,7 @@ class NativeCI(unittest.TestCase):
             1,
         )
         self.assertNotEqual(mutated_save_if, ci_yml)
-        self.assertTrue(any("pion-cas-pack.outcome == 'success'" in e for e in self._check_pion_cas_pack_guards(mutated_save_if)))
+        self.assertTrue(any("pion-cas-pack.outcome == 'success'" in e for e in self._check_pion_cas_pack_guards(mutated_save_if, repo_root)))
 
 
 if __name__ == "__main__":

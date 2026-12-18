@@ -23,6 +23,7 @@ c_sources = ["../../native/zan_remote.m"]
 cc_flags = ["-O2", "-fobjc-arc", "-fno-autolink", "-I../../../engine/overlay", "-I../../../engine/overlay/chrome/browser/ui/zan", "-I../../deps/invar/packages/host_remote/native"]
 flags = ["-Wl,-install_name,@rpath/libzan_remote.dylib", "-Wl,-exported_symbol,_zan_remote_v1"]
 TOML
+cp ui/packages/zan_shell/pion.lock "$pkg/pion.lock"
 # RTLD_LOCAL isolates C exports, but Objective-C class names are process-wide.
 cat >"$pkg/remote-cc" <<'CC'
 #!/bin/sh
