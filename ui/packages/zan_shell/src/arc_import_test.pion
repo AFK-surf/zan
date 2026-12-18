@@ -842,3 +842,94 @@ test "Import IndexedDB: site count union, reason codes, keychain skip still impo
     t_otr.dispose()
   })
 }
+
+let ai_multi_with_firefox : String = "{\"sourceId\":\"arc\",\"sourceName\":\"Arc\",\"family\":\"chromium\",\"profile\":\"\",\"profileName\":\"\",\"hasArcData\":true,\"keychainService\":\"Arc Safe Storage\",\"spaces\":2,\"pinned\":8,\"favorites\":3,\"archived\":0,\"bookmarks\":40,\"settings\":2,\"history\":120,\"passwords\":0,\"platform\":\"macos\",\"isDefaultBrowser\":false,\"sources\":[{\"id\":\"arc\",\"name\":\"Arc\",\"family\":\"chromium\",\"hasArcData\":true,\"keychainService\":\"Arc Safe Storage\",\"profiles\":[{\"id\":\"\",\"name\":\"\"}]},{\"id\":\"chrome\",\"name\":\"Chrome\",\"family\":\"chromium\",\"hasArcData\":false,\"keychainService\":\"Chrome Safe Storage\",\"profiles\":[{\"id\":\"Default\",\"name\":\"Personal\"}]},{\"id\":\"firefox\",\"name\":\"Firefox\",\"family\":\"firefox\",\"hasArcData\":false,\"keychainService\":\"\",\"profiles\":[{\"id\":\"Profile1\",\"name\":\"Work\"},{\"id\":\"Profile0\",\"name\":\"Personal\"}]},{\"id\":\"zen\",\"name\":\"Zen\",\"family\":\"firefox\",\"hasArcData\":false,\"keychainService\":\"\",\"profiles\":[{\"id\":\"Profile0\",\"name\":\"default-release\"}]}]}"
+let ai_firefox_found : String = "{\"sourceId\":\"firefox\",\"sourceName\":\"Firefox\",\"family\":\"firefox\",\"profile\":\"Profile0\",\"profileName\":\"Personal\",\"hasArcData\":false,\"keychainService\":\"\",\"spaces\":0,\"pinned\":0,\"favorites\":0,\"archived\":0,\"bookmarks\":42,\"settings\":0,\"history\":318,\"passwords\":0,\"passwordsAvailable\":false,\"cookies\":0,\"cookiesAvailable\":false,\"localStorageAvailable\":false,\"indexedDbAvailable\":false,\"extensions\":[],\"platform\":\"macos\",\"isDefaultBrowser\":false}"
+
+test "Import Firefox family: source picker, multi-profile, Bookmarks/History only, no keychain, reason codes, private hidden" {
+  with_zan_test_globals(fn() {
+    let mut id = 20980
+    for dark in [false, true] {
+      id += 1
+      let tone = if dark { "dark" } else { "light" }
+      let calls : Array[(String, String)] = []
+      let (store, t) = ai_modal(id, dark, calls, found=ai_multi_with_firefox)
+      // 1. Source picker shows Arc, Chrome, Firefox (2 profiles), Zen.
+      debug_assert(t.query(.Button, label="Firefox") is Some(_) && t.query(.Button, label="Zen") is Some(_), tone + ": Firefox & Zen listed")
+      ai_audit(t, "import-ff-sources-" + tone)
+      // Pick Firefox -> default profile (Profile1 / Work) preselected; switch to Profile0 / Personal.
+      t.click(.Button, label="Firefox")
+      t.run_for(200.0)
+      debug_assert(store.arc_import.get().picked_profile_id == "Profile1" && t.query(.Button, label="Work") is Some(_) && t.query(.Button, label="Personal") is Some(_), tone + ": Install-default profile preselected")
+      t.click(.Button, label="Personal")
+      t.run_for(200.0)
+      debug_assert(store.arc_import.get().picked_profile_id == "Profile0", tone + ": switched Firefox profile")
+      t.click(.Button, label="Continue")
+      t.run_for(200.0)
+      debug_assert(ai_calls(calls, "arcImportScan").length() == 2 && ai_calls(calls, "arcImportScan")[1] == "{\"source\":\"firefox\",\"profile\":\"Profile0\"}",
+        tone + ": scanned chosen Firefox profile: " + ai_calls(calls, "arcImportScan").join(" | "))
+      ai_answer(store, "arcImportScan", true, ai_firefox_found)
+      t.run_for(250.0)
+      // 2. Category page: ONLY Bookmarks and History (no Site Data, Passwords, Settings, Spaces, Favorites).
+      debug_assert(t.get(.Checkbox, label="Bookmarks").check == Some(view::Check::On), tone + ": Bookmarks on")
+      debug_assert(t.get(.Checkbox, label="History").check == Some(view::Check::On), tone + ": History on")
+      for absent in ["Site Data", "Passwords", "Settings", "Spaces & Tabs", "Favorites", "Archive & Settings"] {
+        debug_assert(t.query(.Checkbox, label=absent) is None, tone + ": " + absent + " hidden for Firefox")
+      }
+      debug_assert(t.query(.Button, label="Import") is Some(_), tone + ": no keychain step -> button says Import")
+      ai_audit(t, "import-ff-pick-" + tone)
+      // 3. Run import directly without Keychain -> Done directly without Extensions.
+      t.click(.Button, label="Import")
+      t.run_for(200.0)
+      debug_assert(ai_calls(calls, "arcImportRun") == ["{\"source\":\"firefox\",\"profile\":\"Profile0\",\"spaces\":false,\"favorites\":false,\"bookmarks\":true,\"history\":true,\"passwords\":false,\"cookies\":false,\"localStorage\":false,\"indexedDb\":false,\"archive\":false,\"settings\":false,\"boosts\":false,\"atcRules\":false,\"searchEngines\":false}"],
+        tone + ": Firefox run payload: " + ai_calls(calls, "arcImportRun").join(" | "))
+      ai_answer(store, "arcImportRun", true, "{\"bookmarks\":42,\"history\":318}")
+      t.run_for(250.0)
+      debug_assert(t.find_last("Import complete") is Some(_) && t.query(.Group, label="Bookmarks: done") is Some(_) && t.query(.Group, label="History: done") is Some(_), tone + ": Firefox import complete")
+      ai_audit(t, "import-ff-import-" + tone)
+      t.click(.Button, label="Continue")
+      t.run_for(250.0)
+      debug_assert(t.find_last("You’re all set") is Some(_) && t.find_last("Imported 42 bookmarks · 318 history items.") is Some(_), tone + ": Firefox done summary")
+      ai_audit(t, "import-ff-done-" + tone)
+      t.dispose()
+    }
+
+    // 4. Honest human-readable reason codes on result & done pages; zero internal codes leaked.
+    let assert_no_ff_codes = fn(t : ui::Tester, tag : String) {
+      for prefix in ["bookmarks_", "history_"] {
+        debug_assert(t.find_last(prefix) is None, tag + ": internal code leaked: " + prefix)
+      }
+    }
+    let ff_err_cases : Array[(String, String, String, String)] = [
+      ("bm_eperm", "{\"bookmarks\":0,\"history\":318,\"bookmarksError\":\"bookmarks_permission_denied\",\"error\":\"bookmarks_permission_denied\"}", "Permission denied", "Imported 318 history items. Bookmarks were skipped because permission was denied."),
+      ("bm_ver", "{\"bookmarks\":0,\"history\":318,\"bookmarksError\":\"bookmarks_unsupported_version\",\"error\":\"bookmarks_unsupported_version\"}", "Unsupported version", "Imported 318 history items. Bookmarks skipped (unsupported format)."),
+      ("bm_read", "{\"bookmarks\":0,\"history\":318,\"bookmarksError\":\"bookmarks_read_failed\",\"error\":\"bookmarks_read_failed\"}", "Bookmarks unreadable", "Imported 318 history items. Bookmarks could not be imported."),
+      ("hist_eperm", "{\"bookmarks\":42,\"history\":0,\"historyError\":\"history_permission_denied\",\"error\":\"history_permission_denied\"}", "Permission denied", "Imported 42 bookmarks. History was skipped because permission was denied."),
+      ("hist_ver", "{\"bookmarks\":42,\"history\":0,\"historyError\":\"history_unsupported_version\",\"error\":\"history_unsupported_version\"}", "Unsupported version", "Imported 42 bookmarks. History skipped (unsupported format)."),
+      ("hist_read", "{\"bookmarks\":42,\"history\":0,\"historyError\":\"history_read_failed\",\"error\":\"history_read_failed\"}", "History unreadable", "Imported 42 bookmarks. History could not be imported."),
+    ]
+    for i in 0..<ff_err_cases.length() {
+      let (tag, reply, pill_text, done_text) = ff_err_cases[i]
+      let cc : Array[(String, String)] = []
+      let (ss, tt) = ai_modal(20990 + i, false, cc, found=ai_firefox_found)
+      tt.click(.Button, label="Import")
+      ai_answer(ss, "arcImportRun", false, reply)
+      tt.run_for(200.0)
+      debug_assert(tt.find_last(pill_text) is Some(_), tag + ": pill shows " + pill_text)
+      assert_no_ff_codes(tt, tag + "-import")
+      tt.click(.Button, label="Continue")
+      tt.run_for(200.0)
+      debug_assert(tt.find_last(done_text) is Some(_), tag + ": done shows " + done_text)
+      assert_no_ff_codes(tt, tag + "-done")
+      tt.dispose()
+    }
+
+    // 5. Private window hides Firefox/Zen import and does not match firefox/zen keywords.
+    let s_otr = SidebarStore::new(20999, fn(_, _) { () }, fn(_, _, _, _) { () })
+    let t_otr = ui::Tester::tree(fn(root) { build_overlay_view(root, s_otr) }, w=940.0, h=760.0, theme=lg::ui_theme)
+    s_otr.apply_snapshot(ai_snap(false, otr=true))
+    t_otr.run_for(250.0)
+    debug_assert(t_otr.query(.Dialog, label="Import from Firefox") is None && !arc_import_matches(s_otr, "firefox") && !arc_import_matches(s_otr, "zen"), "private window hides Firefox/Zen import")
+    t_otr.dispose()
+  })
+}

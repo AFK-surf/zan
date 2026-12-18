@@ -12,9 +12,14 @@
 #include "chrome/browser/ui/zan/zan_arc_import_extra_policy.h"
 #include "chrome/browser/ui/zan/zan_arc_import_policy.h"
 
-// Chromium-family browser source catalog, profile discovery parsing, and source-aware category filtering.
+// Browser source catalog (Chromium & Firefox families), profile discovery parsing, and source-aware category filtering.
 // Pure C++20 with no Chromium headers so offline ASan/UBSan tests run across macOS, Linux, and Windows.
 namespace zan::arc {
+
+enum class BrowserFamily {
+  kChromium,
+  kFirefox,
+};
 
 enum class WinBase {
   kLocalAppData,
@@ -26,6 +31,7 @@ enum class WinBase {
 struct BrowserSource {
   std::string_view id;
   std::string_view name;
+  BrowserFamily family;
   // Relative to ~/Library/Application Support on macOS.
   std::string_view mac_rel_dir;
   // Subdirectory holding Local State and profile dirs on macOS ("" when directly under mac_rel_dir).
@@ -71,28 +77,51 @@ struct BrowserSource {
 //   package TheBrowserCompany.Dia_* only), line 26 (macOS ~/Library/Application Support/Dia/User Data), and
 //   src/zen/migration/ZenProfileMigrators.sys.mjs:176-178 ("Dia Safe Storage" / "Dia").
 //   `Last Version` format unverified (false).
-inline constexpr std::array<BrowserSource, 10> kBrowserSources = {{
-    {"arc", "Arc", "Arc", "User Data", WinBase::kStoreOrLocalAppData, "Arc", "TheBrowserCompany.Arc_", "User Data",
-     "Arc Safe Storage", "Arc", true, false, false},
-    {"chrome", "Chrome", "Google/Chrome", "", WinBase::kLocalAppData, "Google\\Chrome", "", "User Data",
-     "Chrome Safe Storage", "Chrome", false, false, true},
-    {"chrome-beta", "Chrome Beta", "Google/Chrome Beta", "", WinBase::kLocalAppData, "Google\\Chrome Beta", "",
+// - Firefox: mozilla-central toolkit/xre/nsXREDirProvider.cpp:1592-1622 (MOZ_APP_VENDOR=Mozilla,
+//   MOZ_APP_BASENAME=Firefox -> macOS ~/Library/Application Support/Firefox, Windows %APPDATA%\Mozilla\Firefox) and
+//   Chromium M160 chrome/common/importer/firefox_importer_utils_mac.mm:16 & firefox_importer_utils_win.cc:75-80.
+//   Firefox Developer Edition & Nightly share the same data directory and profiles.ini.
+// - Zen: zen-browser/desktop surfer.json:4 ("appId": "zen" -> MOZ_APP_PROFILE=zen) + nsXREDirProvider.cpp:1602-1614
+//   (macOS ~/Library/Application Support/zen, Windows %APPDATA%\zen).
+// - LibreWolf: librewolf-community/browser/common source_files/browser/branding/librewolf/configure.sh:10
+//   (MOZ_APP_PROFILE=librewolf) + nsXREDirProvider.cpp:1602-1614 (macOS ~/Library/Application Support/librewolf,
+//   Windows %APPDATA%\librewolf).
+// - Floorp: Floorp-Projects/Floorp-core browser/branding/official/configure.sh:6 (MOZ_APP_PROFILE=Floorp) +
+//   nsXREDirProvider.cpp:1602-1614 (macOS ~/Library/Application Support/Floorp, Windows %APPDATA%\Floorp).
+inline constexpr std::array<BrowserSource, 14> kBrowserSources = {{
+    {"arc", "Arc", BrowserFamily::kChromium, "Arc", "User Data", WinBase::kStoreOrLocalAppData, "Arc",
+     "TheBrowserCompany.Arc_", "User Data", "Arc Safe Storage", "Arc", true, false, false},
+    {"chrome", "Chrome", BrowserFamily::kChromium, "Google/Chrome", "", WinBase::kLocalAppData, "Google\\Chrome", "",
      "User Data", "Chrome Safe Storage", "Chrome", false, false, true},
-    {"chrome-canary", "Chrome Canary", "Google/Chrome Canary", "", WinBase::kLocalAppData, "Google\\Chrome SxS", "",
-     "User Data", "Chrome Safe Storage", "Chrome", false, false, true},
-    {"edge", "Microsoft Edge", "Microsoft Edge", "", WinBase::kLocalAppData, "Microsoft\\Edge", "", "User Data",
-     "Microsoft Edge Safe Storage", "Microsoft Edge", false, false, true},
-    {"brave", "Brave", "BraveSoftware/Brave-Browser", "", WinBase::kLocalAppData, "BraveSoftware\\Brave-Browser", "",
-     "User Data", "Brave Safe Storage", "Brave", false, false, true},
-    {"vivaldi", "Vivaldi", "Vivaldi", "", WinBase::kLocalAppData, "Vivaldi", "", "User Data", "Vivaldi Safe Storage",
-     "Vivaldi", false, false, false},
-    {"opera", "Opera", "com.operasoftware.Opera", "", WinBase::kRoamingAppData, "Opera Software\\Opera Stable", "", "",
-     "Opera Safe Storage", "Opera", false, true, false},
-    {"chromium", "Chromium", "Chromium", "", WinBase::kLocalAppData, "Chromium", "", "User Data",
-     "Chromium Safe Storage", "Chromium", false, false, true},
-    {"dia", "Dia", "Dia", "User Data", WinBase::kStoreOnly, "Dia", "TheBrowserCompany.Dia_", "User Data",
-     "Dia Safe Storage", "Dia", false, false, false},
+    {"chrome-beta", "Chrome Beta", BrowserFamily::kChromium, "Google/Chrome Beta", "", WinBase::kLocalAppData,
+     "Google\\Chrome Beta", "", "User Data", "Chrome Safe Storage", "Chrome", false, false, true},
+    {"chrome-canary", "Chrome Canary", BrowserFamily::kChromium, "Google/Chrome Canary", "", WinBase::kLocalAppData,
+     "Google\\Chrome SxS", "", "User Data", "Chrome Safe Storage", "Chrome", false, false, true},
+    {"edge", "Microsoft Edge", BrowserFamily::kChromium, "Microsoft Edge", "", WinBase::kLocalAppData,
+     "Microsoft\\Edge", "", "User Data", "Microsoft Edge Safe Storage", "Microsoft Edge", false, false, true},
+    {"brave", "Brave", BrowserFamily::kChromium, "BraveSoftware/Brave-Browser", "", WinBase::kLocalAppData,
+     "BraveSoftware\\Brave-Browser", "", "User Data", "Brave Safe Storage", "Brave", false, false, true},
+    {"vivaldi", "Vivaldi", BrowserFamily::kChromium, "Vivaldi", "", WinBase::kLocalAppData, "Vivaldi", "", "User Data",
+     "Vivaldi Safe Storage", "Vivaldi", false, false, false},
+    {"opera", "Opera", BrowserFamily::kChromium, "com.operasoftware.Opera", "", WinBase::kRoamingAppData,
+     "Opera Software\\Opera Stable", "", "", "Opera Safe Storage", "Opera", false, true, false},
+    {"chromium", "Chromium", BrowserFamily::kChromium, "Chromium", "", WinBase::kLocalAppData, "Chromium", "",
+     "User Data", "Chromium Safe Storage", "Chromium", false, false, true},
+    {"dia", "Dia", BrowserFamily::kChromium, "Dia", "User Data", WinBase::kStoreOnly, "Dia", "TheBrowserCompany.Dia_",
+     "User Data", "Dia Safe Storage", "Dia", false, false, false},
+    {"firefox", "Firefox", BrowserFamily::kFirefox, "Firefox", "", WinBase::kRoamingAppData, "Mozilla\\Firefox", "", "",
+     "", "", false, false, false},
+    {"zen", "Zen", BrowserFamily::kFirefox, "zen", "", WinBase::kRoamingAppData, "zen", "", "", "", "", false, false,
+     false},
+    {"librewolf", "LibreWolf", BrowserFamily::kFirefox, "librewolf", "", WinBase::kRoamingAppData, "librewolf", "", "",
+     "", "", false, false, false},
+    {"floorp", "Floorp", BrowserFamily::kFirefox, "Floorp", "", WinBase::kRoamingAppData, "Floorp", "", "", "", "",
+     false, false, false},
 }};
+
+inline bool IsFirefoxFamily(const BrowserSource& source) {
+  return source.family == BrowserFamily::kFirefox;
+}
 
 inline const BrowserSource& DefaultSource() {
   return kBrowserSources[0];
@@ -150,7 +179,8 @@ inline std::vector<SourceProfile> ParseProfiles(const Json* local_state) {
   return out;
 }
 
-// Non-Arc sources only support Chromium-common categories (bookmarks, settings, history, passwords).
+// Non-Arc Chromium sources support bookmarks, settings, history, passwords, and site data.
+// Firefox-family sources currently support bookmarks and history (cookies, localStorage, and passwords follow).
 // Arc retains every category including Spaces, Favorites, Archive, Boosts, ATC rules, and search engines.
 inline Selection FilterSelectionForSource(const BrowserSource& source, Selection sel) {
   if (source.has_arc_proprietary) return sel;
@@ -160,6 +190,13 @@ inline Selection FilterSelectionForSource(const BrowserSource& source, Selection
   sel.core.boosts = false;
   sel.core.atc_rules = false;
   sel.core.search_engines = false;
+  if (IsFirefoxFamily(source)) {
+    sel.core.settings = false;
+    sel.passwords = false;
+    sel.cookies = false;
+    sel.local_storage = false;
+    sel.indexed_db = false;
+  }
   return sel;
 }
 
@@ -168,6 +205,9 @@ inline Kinds PreviewKindsForSource(const BrowserSource& source) {
     Kinds k;
     k.boosts = k.atc_rules = k.search_engines = true;
     return k;
+  }
+  if (IsFirefoxFamily(source)) {
+    return Kinds{false, false, true, false, false, false, false, false};
   }
   return Kinds{false, false, true, false, true, false, false, false};
 }

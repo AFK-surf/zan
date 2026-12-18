@@ -23,6 +23,7 @@
 #include "chrome/browser/ui/zan/zan_arc_import_cookies.h"
 #include "chrome/browser/ui/zan/zan_arc_import_extra.h"
 #include "chrome/browser/ui/zan/zan_arc_import_extra_policy.h"
+#include "chrome/browser/ui/zan/zan_arc_import_firefox.h"
 #include "chrome/browser/ui/zan/zan_arc_import_policy.h"
 #include "chrome/browser/ui/zan/zan_arc_import_proprietary.h"
 #include "chrome/browser/ui/zan/zan_essentials_policy.h"
@@ -49,6 +50,7 @@ struct ZanArcImport::Scan {
   arc::Plan plan;
   arc::assets::Assets assets;
   std::vector<arc::Bookmark> bookmarks;
+  std::string bookmarks_error;
   std::vector<arc::Pref> prefs;
   base::DictValue extras;  // history, extensions and platform capabilities
 };
@@ -186,6 +188,14 @@ std::vector<DetectedSource> DetectSources(bool first_only) {
       }
       continue;
     }
+    if (arc::IsFirefoxFamily(s)) {
+      std::vector<arc::SourceProfile> profiles = ExistingFirefoxProfiles(root);
+      if (!profiles.empty()) {
+        out.push_back(DetectedSource{&s, std::move(profiles)});
+        if (first_only) break;
+      }
+      continue;
+    }
     const base::FilePath user_data = SourceUserDataDir(s, root);
     if (base::IsLink(user_data) || !base::DirectoryExists(user_data)) continue;
     std::vector<arc::SourceProfile> profiles = ExistingProfiles(s, user_data);
@@ -207,6 +217,7 @@ base::ListValue EncodeDetectedSources(const std::vector<DetectedSource>& detecte
     list.Append(base::DictValue()
                     .Set("id", d.source->id)
                     .Set("name", d.source->name)
+                    .Set("family", arc::IsFirefoxFamily(*d.source) ? "firefox" : "chromium")
                     .Set("hasArcData", d.source->has_arc_proprietary)
                     .Set("keychainService", d.source->mac_keychain_service)
                     .Set("profiles", std::move(profs)));
@@ -297,6 +308,29 @@ std::unique_ptr<ZanArcImport::Scan> ReadScan(const arc::BrowserSource* source,
     }
     scan->prefs = ReadSafePrefs(user_data.Append(FILE_PATH_LITERAL("Default")));
     if (extras) scan->extras = ReadArcExtras(*source, root, "");
+    return scan;
+  }
+
+  if (arc::IsFirefoxFamily(*source)) {
+    if (!profile_dir.empty() && !arc::IsSafeProfileDir(profile_dir)) return nullptr;
+    const std::vector<arc::SourceProfile> ff_profiles = ExistingFirefoxProfiles(root);
+    if (profile_dir.empty() && !ff_profiles.empty()) {
+      profile_dir = ff_profiles.front().dir;
+      profile_name = ff_profiles.front().name;
+    }
+    const base::FilePath profile_path = ResolveFirefoxProfileDir(root, profile_dir);
+    if (profile_path.empty()) return nullptr;
+    if (profile_name.empty()) {
+      for (const arc::SourceProfile& p : ff_profiles) {
+        if (p.dir == profile_dir) profile_name = p.name;
+      }
+    }
+    scan->profile_dir = profile_dir;
+    scan->profile_name = profile_name.empty() ? (profile_dir.empty() ? "Default" : profile_dir) : profile_name;
+    FirefoxBookmarksRead bm = ReadFirefoxBookmarks(root, profile_dir);
+    scan->bookmarks = std::move(bm.bookmarks);
+    scan->bookmarks_error = std::move(bm.error);
+    if (extras) scan->extras = ReadArcExtras(*source, root, profile_dir);
     return scan;
   }
 
@@ -399,6 +433,7 @@ void Answer(ZanArcImport::ReplyCallback reply, std::unique_ptr<ZanArcImport::Sca
   counts.Merge(base::DictValue()
                    .Set("sourceId", scan->source->id)
                    .Set("sourceName", scan->source->name)
+                   .Set("family", arc::IsFirefoxFamily(*scan->source) ? "firefox" : "chromium")
                    .Set("profile", scan->profile_dir)
                    .Set("profileName", scan->profile_name)
                    .Set("hasArcData", scan->source->has_arc_proprietary)
@@ -408,6 +443,7 @@ void Answer(ZanArcImport::ReplyCallback reply, std::unique_ptr<ZanArcImport::Sca
                    .Set("archived", n(plan.today + plan.archived.size()))
                    .Set("bookmarks", n(scan->bookmarks.size()))
                    .Set("settings", n(scan->prefs.size())));
+  if (!scan->bookmarks_error.empty()) counts.Set("bookmarksError", scan->bookmarks_error);
   if (!scan->detected_sources.empty()) counts.Set("sources", std::move(scan->detected_sources));
   scan->assets.Count(counts);
   std::move(reply).Run(true, base::Value(std::move(counts)));
@@ -737,8 +773,12 @@ void ZanArcImport::Run(arc::Kinds kinds, std::string profile_id,
   auto global = Upserts("spaces", std::move(spaces));
   if (!scan->assets.Apply(profile, global, own, state->data))
     Failed(state->data, "searchEngines", "search_not_ready");
-  if (marks < 0) {
+  if (kinds.bookmarks && !scan->bookmarks_error.empty()) {
+    Failed(state->data, "bookmarks", scan->bookmarks_error);
+    state->data.Set("bookmarksError", scan->bookmarks_error);
+  } else if (marks < 0) {
     Failed(state->data, "bookmarks", "bookmarks_not_ready");
+    state->data.Set("bookmarksError", "bookmarks_not_ready");
   }
   const uintptr_t origin = reinterpret_cast<uintptr_t>(this);
   const bool has_favs = !favs.empty();

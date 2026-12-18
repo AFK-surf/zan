@@ -28,7 +28,7 @@ Json Dict(std::initializer_list<std::pair<std::string, Json>> pairs) {
 }
 
 void TestCatalogIntegrity() {
-  assert(kBrowserSources.size() == 10);
+  assert(kBrowserSources.size() == 14);
   assert(DefaultSource().id == "arc");
   assert(DefaultSource().has_arc_proprietary);
 
@@ -38,8 +38,14 @@ void TestCatalogIntegrity() {
     assert(!s.name.empty());
     assert(!s.mac_rel_dir.empty());
     assert(!s.win_rel_dir.empty());
-    assert(!s.mac_keychain_service.empty());
-    assert(!s.mac_keychain_account.empty());
+    if (!IsFirefoxFamily(s)) {
+      assert(!s.mac_keychain_service.empty());
+      assert(!s.mac_keychain_account.empty());
+    } else {
+      assert(!s.has_arc_proprietary);
+      assert(s.mac_keychain_service.empty());
+      assert(s.win_base == WinBase::kRoamingAppData);
+    }
     assert(ids.insert(s.id).second);
     assert(FindSource(s.id) == &s);
     if (s.id == "arc") {
@@ -82,6 +88,23 @@ void TestCatalogIntegrity() {
   assert(dia && dia->mac_user_data_subdir == "User Data" && dia->win_user_data_subdir == "User Data");
   assert(dia->win_base == WinBase::kStoreOnly && dia->win_store_prefix == "TheBrowserCompany.Dia_");
   assert(dia->mac_keychain_service == "Dia Safe Storage" && dia->mac_keychain_account == "Dia");
+
+  const BrowserSource* firefox = FindSource("firefox");
+  assert(firefox && IsFirefoxFamily(*firefox) && firefox->mac_rel_dir == "Firefox" &&
+         firefox->win_rel_dir == "Mozilla\\Firefox" && firefox->win_base == WinBase::kRoamingAppData);
+  assert(BookmarkFolderName(*firefox) == "Imported from Firefox");
+
+  const BrowserSource* zen = FindSource("zen");
+  assert(zen && IsFirefoxFamily(*zen) && zen->mac_rel_dir == "zen" && zen->win_rel_dir == "zen" &&
+         zen->win_base == WinBase::kRoamingAppData);
+  assert(BookmarkFolderName(*zen) == "Imported from Zen");
+
+  const BrowserSource* librewolf = FindSource("librewolf");
+  assert(librewolf && IsFirefoxFamily(*librewolf) && librewolf->mac_rel_dir == "librewolf" &&
+         librewolf->win_rel_dir == "librewolf");
+
+  const BrowserSource* floorp = FindSource("floorp");
+  assert(floorp && IsFirefoxFamily(*floorp) && floorp->mac_rel_dir == "Floorp" && floorp->win_rel_dir == "Floorp");
 }
 
 void TestParseProfiles() {
@@ -161,6 +184,18 @@ void TestFilterSelectionForSource() {
   assert(!chrome_preview.spaces && !chrome_preview.favorites && !chrome_preview.archive);
   assert(!chrome_preview.boosts && !chrome_preview.atc_rules && !chrome_preview.search_engines);
   assert(chrome_preview.bookmarks && chrome_preview.settings);
+
+  // Firefox-family sources currently keep only bookmarks and history.
+  const BrowserSource* firefox = FindSource("firefox");
+  assert(firefox != nullptr);
+  const Selection ff_sel = FilterSelectionForSource(*firefox, all);
+  assert(!ff_sel.core.spaces && !ff_sel.core.favorites && !ff_sel.core.archive && !ff_sel.core.settings);
+  assert(!ff_sel.core.boosts && !ff_sel.core.atc_rules && !ff_sel.core.search_engines);
+  assert(ff_sel.core.bookmarks && ff_sel.history);
+  assert(!ff_sel.passwords && !ff_sel.cookies && !ff_sel.local_storage && !ff_sel.indexed_db);
+
+  const Kinds ff_preview = PreviewKindsForSource(*firefox);
+  assert(ff_preview.bookmarks && !ff_preview.settings && !ff_preview.spaces);
 }
 
 }  // namespace
