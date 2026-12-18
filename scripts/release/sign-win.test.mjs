@@ -284,7 +284,7 @@ test("without credentials the signer does nothing on any platform and never star
     await signer.signTree(tmp);
     await signer.signFiles([target]);
     assert.deepEqual(fs.readFileSync(target), before);
-    assert.deepEqual(signer.credentialEnv, {});
+    assert.equal("credentialEnv" in signer, false);
     assert.deepEqual(tools.calls, { help: 0, sign: [], verify: [], envs: [] });
   }));
 
@@ -457,11 +457,7 @@ test("the Certum credentials reach Jsign as its storepass and no other process",
     }
     assert.equal(tools.calls.envs[0].env[STOREPASS_ENV], undefined, "the --help probe gets no storepass");
     assert.equal(tools.calls.envs[1].env[STOREPASS_ENV], `${USER}|${SEED}`);
-    assert.deepEqual(signer.credentialEnv, {
-      CERTUM_SIMPLYSIGN_USER: USER,
-      CERTUM_SIMPLYSIGN_TOTP_SECRET: SEED,
-      CERTUM_SIMPLYSIGN_ALIAS: "Zan",
-    });
+    assert.equal("credentialEnv" in signer, false);
     assert.deepEqual(withoutSigningCredentials(env), { ZAN_JSIGN_JAR: env.ZAN_JSIGN_JAR, PATH: "kept" });
   }));
 
@@ -549,21 +545,11 @@ test("package-win.mjs signs the payload before hashing and packing it, and Setup
   const signTree = at("await signer.signTree(payloadDir);");
   const treeHash = at('"tree-hash"');
   const zip = at("const zipPromise");
-  const makensis = at("await runAsync(makensis, nsisArgs, { env: { ...process.env, ...signer.credentialEnv } });");
-  const signSetup = at("await signer.signFiles([exeOut]);");
-  const setupSha = at("writeSha256(exeOut)", makensis);
   assert.ok(lastPayloadWrite < signTree, "the payload is complete before it is signed");
-  assert.ok(signTree < treeHash && signTree < zip && signTree < makensis, "tree hash, zip and installer are made from the signed payload");
-  assert.ok(makensis < signSetup && signSetup < setupSha, "Setup.exe is signed after makensis and before its .sha256 is written");
-  assert.equal(src.split("await signer.signFiles([exeOut]);").length, 2);
-
-  const uninstDefine = at("-DUNINST_SIGN_CMD=");
-  assert.match(src.slice(src.lastIndexOf("\n", src.lastIndexOf("if (", uninstDefine)), uninstDefine), /if \(signer\.enabled\) \{\s*nsisArgs\.push\(`$/);
-  assert.ok(src.includes('"sign-win.mjs")}" --require-signing`'), "the uninstaller hook fails closed");
+  assert.ok(signTree < treeHash && signTree < zip, "tree hash and zip are made from the signed payload");
   assert.ok(at("createWinSigner({") < at("assertNativeInvarLib(invarLibPath"), "signing is refused before anything is built");
   // The ZANSFX02 installer goes through the same signer, in this process: packWinSfx signs what it packs and
   // the installer, and nothing it starts is handed the credentials.
-  assert.ok(!src.includes("not supported with --installer-format sfx"), "a signed ZANSFX02 installer is no longer refused");
   const packSfx = at('await packWinSfx({ src: payloadDir, version, outPath: exeOut, uiExe: sfxUiPath, scope: "machine", signer });');
   assert.ok(signTree < packSfx && packSfx < at("writeSha256(exeOut)", packSfx), "the ZANSFX02 installer is packed from the signed payload and signed before its .sha256 is written");
   assert.ok(!src.includes('"package-win-sfx.mjs")'), "package-win-sfx.mjs is not started as a process of its own, which would need the credentials");
@@ -573,10 +559,7 @@ test("package-win.mjs signs the payload before hashing and packing it, and Setup
   for (const child of ["function run(", "function runAsync(", "assertNativeInvarLib(invarLibPath", "ensureWinHostCache()", "buildWinPionExe({", "buildPionTool({", "packWinSfx({"]) {
     assert.ok(dropCredentials < at(child), `the credentials leave the environment before ${child}`);
   }
-  assert.equal(src.split("credentialEnv").length, 2, "only makensis is handed the credentials back");
-
-  const nsi = fs.readFileSync(path.join(scriptDir, "zan-installer.nsi"), "utf8");
-  assert.match(nsi, /!ifdef UNINST_SIGN_CMD\r?\n\s*!uninstfinalize '\$\{UNINST_SIGN_CMD\} "%1"' = 0\r?\n!endif/);
+  assert.ok(!src.includes("credentialEnv"), "no child process is ever handed the credentials back");
 });
 
 test("package-win.mjs and the sign-win.mjs CLI refuse to continue unsigned when signing is required", () => {

@@ -214,16 +214,7 @@ PID_CXX=$!
     exit 1
   fi
 
-  # 4b. Windows NSIS installer must stay on LZMA (never switch to zlib).
-  NSI="$ROOT/scripts/release/zan-installer.nsi"
-  if [ -f "$NSI" ]; then
-    if ! grep -qE '^SetCompressor.*lzma$' "$NSI" || grep -qE '^SetCompressor.*zlib' "$NSI"; then
-      echo "ERROR: scripts/release/zan-installer.nsi must keep LZMA compression (zlib forbidden)." >&2
-      exit 1
-    fi
-  fi
-
-  # 4c. Zero secrets or internal PII in tracked files.
+  # 4b. Zero secrets or internal PII in tracked files.
   if git -C "$ROOT" grep -nE '(@cue\.surf|pengx17|ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16}|BEGIN (RSA|EC|OPENSSH) PRIVATE KEY)' -- . ':!ui/scripts/check-pr-budget.sh' >/dev/null 2>&1; then
     echo "ERROR: secret or internal PII pattern detected in tracked files:" >&2
     git -C "$ROOT" grep -nE '(@cue\.surf|pengx17|ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16}|BEGIN (RSA|EC|OPENSSH) PRIVATE KEY)' -- . ':!ui/scripts/check-pr-budget.sh' >&2

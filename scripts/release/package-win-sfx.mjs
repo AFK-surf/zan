@@ -14,7 +14,7 @@
 //     [--ui <zan-setup-ui.exe>] [--scope machine] [--require-signing | --skip-signing]
 //
 // --scope machine builds the per-machine installer (updater/pion/setup/machine:
-// %ProgramFiles%\Zan, the layout of zan-installer.nsi); without it the per-user one.
+// %ProgramFiles%\Zan); without it the per-user one.
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";

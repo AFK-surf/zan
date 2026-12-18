@@ -856,8 +856,8 @@ if "--repository" in sys.argv[2:]:  # the scan itself, held to what is known to 
     ):
         if ("browser", must) not in held:
             sys.exit(f"the scan of what the native UI and the real browser cases read no longer finds {must}")
-    if "scripts/release/zan-installer.nsi" not in reach(updater_win_roots):
-        sys.exit("the scan of what the Windows updater job reads no longer finds scripts/release/zan-installer.nsi")
+    if "scripts/release/package-win-sfx.mjs" not in reach(updater_win_roots):
+        sys.exit("the scan of what the Windows updater job reads no longer finds scripts/release/package-win-sfx.mjs")
 for key, path in sorted(held):
     if not path.endswith(".md"):  # documentation switches nothing on, wherever it is
         print(f"{key}\t{path}")
@@ -893,7 +893,7 @@ ZAN_DIR=engine/overlay/chrome/browser/ui/zan
 for REL in engine/VERSION engine-manifest.json "${ZAN_DIR}/zan_invar_abi.h" "${ZAN_DIR}/zan_angle.h" "${ZAN_DIR}/zan_inner.h" \
   "${ZAN_DIR}/zan_unused.h" "${ZAN_DIR}/zan_pieces.cc" "${ZAN_DIR}/zan_slash.cc" engine/scripts/apply-patches.mjs \
   engine/scripts/tool.mjs engine/gn/win.gn ui/deps.env ui/scripts/by_name_test.py ui/scripts/by_from_test.py \
-  ui/scripts/pkg/__init__.py ui/scripts/unread_test.py scripts/release/zan-installer.nsi updater/pion/pion.toml; do
+  ui/scripts/pkg/__init__.py ui/scripts/unread_test.py scripts/release/package-win-sfx.mjs updater/pion/pion.toml; do
   scan_file "${REL}" "fixture"
 done
 scan_file "${ZAN_DIR}/zan_quoted.h" '#include "zan_inner.h"'
@@ -916,7 +916,7 @@ scan_file updater/pion/src/paths_test.pion '///| reads beside the package' \
   'let engine = path_join("..", "..", "..", "engine")' \
   'fn under(name : String) -> String { path_join(path_join("..", "..", "..", "ui"), name) }' \
   'let scripts = path_join("..", "..", "..", "scripts")' \
-  'let own = path_join("..", "..", "..", "scripts", "release", "zan-installer.nsi")'
+  'let own = path_join("..", "..", "..", "scripts", "release", "package-win-sfx.mjs")'
 scan_file scripts/release/test-win-machine-installer.ps1 '$manifest = Join-Path $repoRoot "engine-manifest.json"'
 python3 "${WORK}/held_scan.py" "${SCAN}" > "${WORK}/scanned.txt"
 SCAN_WANT="$(printf '%s\n' \

@@ -7,15 +7,15 @@
  * embeds `zan_invar_shell.dll` (Pion + Invar native GPU UI) alongside `chrome.exe`, writes
  * windowless Launch Zan.vbs & zan.cmd launchers with dedicated `%LOCALAPPDATA%\Zan\User Data`,
  * produces `Zan-<version>-win32-x64.zip`, and builds `Zan-Setup-<version>-win32-x64.exe`
- * (the per-machine ZANSFX02 native GPU installer by default, or the NSIS one with `--installer-format nsis`).
+ * (the per-machine ZANSFX02 native GPU installer).
  * With the Certum SimplySign credentials of sign-win.mjs in the environment, every unsigned .exe/.dll of the
- * payload is Authenticode-signed before the zip and the installer are built from it, the uninstaller while NSIS
- * compiles (for ZANSFX02: the uninstaller and the embedded UI before they are packed), and Setup.exe before its
- * .sha256 is written; without them the package is unsigned.
+ * payload is Authenticode-signed before the zip and the installer are built from it, the uninstaller and the
+ * embedded UI before they are packed by ZANSFX02, and Setup.exe before its .sha256 is written; without them
+ * the package is unsigned.
  *
  * Usage:
  *   node scripts/release/package-win.mjs [--version 0.3.3] [--out-dir dist/win32-x64]
- *     [--invar-lib ui/out/zan_invar_shell.dll] [--installer-format nsis|sfx] [--sfx-ui <exe>]
+ *     [--invar-lib ui/out/zan_invar_shell.dll] [--sfx-ui <exe>]
  *     [--skip-build] [--skip-installer] [--require-signing | --skip-signing]
  */
 import crypto from "node:crypto";
@@ -55,7 +55,6 @@ const invarLibPath = path.resolve(
 );
 const chromiumDirArg = readFlag("--chromium-dir", process.env.ZAN_CHROMIUM_DIR || "");
 const engineVersionOverride = readFlag("--engine-version", process.env.ZAN_ENGINE_VERSION || "");
-const installerFormat = readFlag("--installer-format", process.env.ZAN_WIN_INSTALLER_FORMAT || "sfx").toLowerCase();
 const sfxUiArg = readFlag("--sfx-ui", process.env.ZAN_SFX_UI || "");
 const sfxUiPath = sfxUiArg
   ? path.resolve(rootDir, sfxUiArg)
@@ -73,7 +72,7 @@ try {
   console.error(`ERROR: ${err.message}`);
   process.exit(1);
 }
-// The signer keeps the credentials; nothing started from here on (engine sync, Go, tar, makensis) inherits them.
+// The signer keeps the credentials; nothing started from here on (engine sync, pionc, tar) inherits them.
 for (const key of CREDENTIAL_ENV_KEYS) {
   delete process.env[key];
 }
@@ -131,25 +130,6 @@ function findChromeRoot(dir) {
   return null;
 }
 
-function findMakensis() {
-  const candidates = [
-    process.env.MAKENSIS,
-    "makensis",
-    "makensis.exe",
-    "C:\\Program Files (x86)\\NSIS\\makensis.exe",
-    "C:\\Program Files\\NSIS\\makensis.exe",
-  ].filter(Boolean);
-  for (const bin of candidates) {
-    try {
-      execFileSync(bin, ["-VERSION"], { stdio: "ignore" });
-      return bin;
-    } catch {
-      // try next
-    }
-  }
-  return null;
-}
-
 async function ensureWinHostCache() {
   const entry = manifest.artifacts?.["win32-x64"];
   if (!entry?.url || !entry?.sha256) {
@@ -184,7 +164,7 @@ if (!skipBuild) {
 }
 assertNativeInvarLib(invarLibPath, "win32");
 
-if (installerFormat === "sfx" && !skipInstaller) {
+if (!skipInstaller) {
   if (!fs.existsSync(sfxUiPath)) {
     if (!skipBuild && process.platform === "win32") {
       console.log(`Building ZANSFX02 native GPU installer UI (${sfxUiPath}) ...`);
@@ -195,7 +175,7 @@ if (installerFormat === "sfx" && !skipInstaller) {
   }
   if (!fs.existsSync(sfxUiPath)) {
     throw new Error(
-      `--installer-format sfx requires an embedded UI binary at ${sfxUiPath} ` +
+      `ZANSFX02 installer packaging requires an embedded UI binary at ${sfxUiPath} ` +
         `(pass --sfx-ui <zan-setup-ui.exe> or set ZAN_SFX_UI); refusing to produce a broken 0-UI installer.`,
     );
   }
@@ -280,7 +260,7 @@ try {
   fs.writeFileSync(path.join(outDir, `Zan-${version}-win32-x64.tree-sha256`), `${treeHash}\n`);
   console.log(`Tree SHA-256: ${treeHash}`);
 
-  // 3 & 4. Create portable zip and one-click NSIS installer (.exe) concurrently.
+  // 3 & 4. Create portable zip and one-click ZANSFX02 installer (.exe) concurrently.
   // Both read from the immutable payloadDir, so running them in parallel takes the zip off the critical path.
   const zipOut = path.join(outDir, `Zan-${version}-win32-x64.zip`);
   fs.rmSync(zipOut, { force: true });
@@ -309,58 +289,20 @@ try {
     console.log(`SHA-256:               ${zipSha}`);
   })();
 
-  const nsisPromise = (async () => {
+  const sfxPromise = (async () => {
     if (skipInstaller) return;
     const exeOut = path.join(outDir, `Zan-Setup-${version}-win32-x64.exe`);
     fs.rmSync(exeOut, { force: true });
-    if (installerFormat === "sfx") {
-      console.log(`Building ZANSFX02 native GPU installer (${path.basename(exeOut)}) ...`);
-      // Signs the uninstaller and the UI it packs, then the installer, and reads the signed installer back.
-      // The release installer is the per-machine one: %ProgramFiles%\Zan, the layout zan-installer.nsi installs.
-      await packWinSfx({ src: payloadDir, version, outPath: exeOut, uiExe: sfxUiPath, scope: "machine", signer });
-      const exeSha = writeSha256(exeOut);
-      console.log(`Packaged installer:    ${exeOut}`);
-      console.log(`SHA-256:               ${exeSha}`);
-      return;
-    }
-    const makensis = findMakensis();
-    if (!makensis) {
-      throw new Error("makensis not found (install NSIS 3.x or pass --skip-installer for portable zip only)");
-    }
-
-    const nsiFile = path.join(scriptDir, "zan-installer.nsi");
-    const nsiLines = fs.readFileSync(nsiFile, "utf8").split(/\r?\n/);
-    for (let i = 0; i < nsiLines.length; i++) {
-      const t = nsiLines[i].trim();
-      if ((t.startsWith(";") || t.startsWith("#")) && /\\\s*$/.test(nsiLines[i])) {
-        throw new Error(
-          `NSIS script ${nsiFile}:${i + 1} has a comment ending with '\\' (swallows next instruction)`,
-        );
-      }
-    }
-    console.log(`Building Windows one-click installer (${path.basename(exeOut)}) ...`);
-    const nsisArgs = [
-      `-DVERSION=${version}`,
-      `-DVERSION_NUM=${version.split("-")[0]}.0`,
-      `-DSTAGEDIR=${payloadDir}`,
-      `-DOUTFILE=${exeOut}`,
-    ];
-    if (process.env.ZAN_NSIS_SOLID_LZMA === "1") {
-      nsisArgs.push("-DZAN_SOLID_LZMA");
-    }
-    if (signer.enabled) {
-      nsisArgs.push(`-DUNINST_SIGN_CMD="${process.execPath}" "${path.join(scriptDir, "sign-win.mjs")}" --require-signing`);
-    }
-    nsisArgs.push(nsiFile);
-    // makensis alone gets the credentials back, to hand them to the uninstaller hook it runs.
-    await runAsync(makensis, nsisArgs, { env: { ...process.env, ...signer.credentialEnv } });
-    await signer.signFiles([exeOut]);
+    console.log(`Building ZANSFX02 native GPU installer (${path.basename(exeOut)}) ...`);
+    // Signs the uninstaller and the UI it packs, then the installer, and reads the signed installer back.
+    // The release installer is the per-machine one (%ProgramFiles%\Zan).
+    await packWinSfx({ src: payloadDir, version, outPath: exeOut, uiExe: sfxUiPath, scope: "machine", signer });
     const exeSha = writeSha256(exeOut);
     console.log(`Packaged installer:    ${exeOut}`);
     console.log(`SHA-256:               ${exeSha}`);
   })();
 
-  const results = await Promise.allSettled([zipPromise, nsisPromise]);
+  const results = await Promise.allSettled([zipPromise, sfxPromise]);
   const firstErr = results.find((r) => r.status === "rejected");
   if (firstErr) {
     throw firstErr.reason;

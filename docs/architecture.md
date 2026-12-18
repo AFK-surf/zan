@@ -224,7 +224,7 @@ flowchart TD
   PackWin["scripts/release/package-win.mjs"]
 
   OutMac["Zan.app + DMG + .tar.gz (Developer ID signed & notarized, zan-version.json)"]
-  OutWin["Zan-<ver>-win32-x64.zip + Zan-Setup-<ver>-win32-x64.exe (Authenticode signed, ZANSFX02 / NSIS)"]
+  OutWin["Zan-<ver>-win32-x64.zip + Zan-Setup-<ver>-win32-x64.exe (Authenticode signed, ZANSFX02)"]
   ReleaseR2["Release R2 + Ed25519-signed latest.json (full + .zdelta end-user auto-updates)"]
 
   Manifest --> Sync
@@ -251,7 +251,7 @@ flowchart TD
 | **Build native GPU UI** | `bash ui/scripts/verify-native-ui.sh` | Compiles `zan_shell` + `shell_ui` with pinned Pion & Invar (`ui/deps.env`), runs unit/snapshot/leak tests, and outputs `ui/out/libzan_remote.dylib` and `ui/out/libzan_invar_gpu.dylib` or `ui/out/zan_invar_shell.dll`. |
 | **Test local UI against pinned host** | `python3 ui/scripts/real_browser/profiles.py --ui ui/out/$(python3 ui/scripts/real_browser/mac_candidate.py)` on macOS | The current 0.5.3 engine pin still needs its local test ABI. Remote engines use a disposable copy with the candidate UI and GPU libraries in Frameworks. Windows uses `--zan-invar-lib=<path-to-dll>`. |
 | **Package macOS app** | `node scripts/release/package-mac.mjs` | Combines `.engine/` host + `Contents/Frameworks/libzan_remote.dylib` + `Contents/Frameworks/libzan_invar_gpu.dylib` + native arm64 `ZanLauncher` + `zan-version.json` (`engineBuild` receipt), signs inside-out with scoped entitlements, optionally notarizes & staples DMG. |
-| **Package Windows app** | `node scripts/release/package-win.mjs` | Combines `.engine/` host + `zan_invar_shell.dll` alongside `chrome.exe` + Pion updater/installers (`zan-setup` ZANSFX02 or NSIS) + `zan-version.json`, Authenticode-signs payload & installer when configured. |
+| **Package Windows app** | `node scripts/release/package-win.mjs` | Combines `.engine/` host + `zan_invar_shell.dll` alongside `chrome.exe` + Pion updater/installer (`zan-setup` ZANSFX02) + `zan-version.json`, Authenticode-signs payload & installer when configured. |
 | **Test an unpublished host locally** | Pass `--chromium-dir <path>` to `package-mac.mjs` / `package-win.mjs` | Packages directly from a local `out/Release` build without needing R2 upload first (`engineBuild` is marked `null` for override hosts). |
 | **End-user auto-update** | `updater/` (`zan-updater`) + `scripts/release/publish-r2-release.mjs` | Verifies Ed25519 signature on `latest.json`, checks SHA-256 & byte size, applies `.zdelta` binary patches or full archives cleanly across releases. |
 
