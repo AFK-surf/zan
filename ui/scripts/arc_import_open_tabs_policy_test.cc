@@ -348,19 +348,19 @@ void TestSnssSynthetic() {
 
 void TestMozLz4EdgeCases() {
   std::string out;
-  assert(DecompressMozLz4("short", out) == OpenTabsStatus::kReadFailed);
-  assert(DecompressMozLz4("short", out, kMaxMozLz4OutputBytes, true) == OpenTabsStatus::kRunningIncomplete);
+  assert(DecompressOpenTabsMozLz4("short", out) == OpenTabsStatus::kReadFailed);
+  assert(DecompressOpenTabsMozLz4("short", out, kMaxMozLz4OutputBytes, true) == OpenTabsStatus::kRunningIncomplete);
   // Decompression bomb header (expected > max_output)
   std::string bomb(kMozLz4Magic);
   PushU32(bomb, 1024u);
-  assert(DecompressMozLz4(bomb, out, 64u) == OpenTabsStatus::kReadFailed);
+  assert(DecompressOpenTabsMozLz4(bomb, out, 64u) == OpenTabsStatus::kReadFailed);
   // Valid literal + overlapping RLE match: "ab" + copy offset 2 len 6 -> "abababab"
   std::string rle(kMozLz4Magic);
   PushU32(rle, 8u);
   rle.push_back(static_cast<char>((2u << 4) | 2u));  // 2 literals, match len 2+4=6
   rle.append("ab");
   PushU16(rle, 2u);
-  assert(DecompressMozLz4(rle, out) == OpenTabsStatus::kOk);
+  assert(DecompressOpenTabsMozLz4(rle, out) == OpenTabsStatus::kOk);
   assert(out == "abababab");
   // Offset 0 -> invalid
   std::string bad_off(kMozLz4Magic);
@@ -368,7 +368,7 @@ void TestMozLz4EdgeCases() {
   bad_off.push_back(static_cast<char>((2u << 4) | 0u));
   bad_off.append("ab");
   PushU16(bad_off, 0u);
-  assert(DecompressMozLz4(bad_off, out) == OpenTabsStatus::kReadFailed);
+  assert(DecompressOpenTabsMozLz4(bad_off, out) == OpenTabsStatus::kReadFailed);
 }
 
 void TestFinalizeAndSelection() {
@@ -427,7 +427,7 @@ void TestRealChromeFixture() {
 void TestRealFirefoxFixture() {
   const std::string data = ReadFile(FixturePath("firefox_session_test/Profiles/test.firefox/sessionstore.jsonlz4"));
   std::string json_text;
-  assert(DecompressMozLz4(data, json_text) == OpenTabsStatus::kOk);
+  assert(DecompressOpenTabsMozLz4(data, json_text) == OpenTabsStatus::kOk);
   MiniJsonParser parser{json_text};
   Json root;
   assert(parser.ParseValue(root));
@@ -445,7 +445,7 @@ void TestRealZenFixture() {
   for (std::string_view file : {"sessionstore.jsonlz4", "zen-sessions.jsonlz4"}) {
     const std::string data = ReadFile(FixturePath(std::string("zen_session_test/Profiles/test.zen/") + std::string(file)));
     std::string json_text;
-    assert(DecompressMozLz4(data, json_text) == OpenTabsStatus::kOk);
+    assert(DecompressOpenTabsMozLz4(data, json_text) == OpenTabsStatus::kOk);
     MiniJsonParser parser{json_text};
     Json root;
     assert(parser.ParseValue(root));

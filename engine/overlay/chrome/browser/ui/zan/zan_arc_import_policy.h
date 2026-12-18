@@ -30,6 +30,7 @@ inline constexpr size_t kMaxImportedUrls = 5000;
 inline constexpr size_t kMaxTitleBytes = 256;
 inline constexpr char kDefaultSpaceId[] = "thebrowser.company.defaultPersonalSpaceID";
 inline constexpr double kCocoaEpochSeconds = 978307200.0;  // 2001-01-01, Foundation's reference date
+inline constexpr std::string_view kMozLz4Magic("mozLz40\0", 8);
 
 struct Json {
   enum class Type { kNull, kBool, kNumber, kString, kList, kDict };

@@ -155,7 +155,7 @@ std::unique_ptr<ZanArcImport::OpenTabsReadData> ReadFirefoxOpenTabs(const base::
     return out;
   }
   std::string json_text;
-  st = arc::DecompressMozLz4(raw, json_text, arc::kMaxMozLz4OutputBytes, out->source_running);
+  st = arc::DecompressOpenTabsMozLz4(raw, json_text, arc::kMaxMozLz4OutputBytes, out->source_running);
   if (st != arc::OpenTabsStatus::kOk) {
     out->status = st;
     return out;
