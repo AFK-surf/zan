@@ -1,70 +1,94 @@
-# Zan
+<p align="center">
+  <a href="https://zan-surf.pages.dev"><img src="site/public/og.jpg" width="880" alt="Zan, an open-source browser on Chromium with a native GPU interface"></a>
+</p>
 
-An open-source desktop browser inspired by [Arc](https://arc.net) and [Zen Browser](https://zen-browser.app), built on Chromium (`//chrome`) with a native GPU interface written in [Pion](https://github.com/AFK-surf/pion) and [Invar](https://github.com/AFK-surf/invar).
+<p align="center">
+  A browser to open first thing and leave open all day: fast, complete and quiet.<br>
+  No account. No built-in AI.
+</p>
 
-## Download & Release Notes
+<p align="center">
+  <a href="https://zan-surf.pages.dev"><b>Download</b></a>
+  &nbsp;·&nbsp; <a href="https://zan-surf.pages.dev/about">About</a>
+  &nbsp;·&nbsp; <a href="CHANGELOG.md">Changelog</a>
+  &nbsp;·&nbsp; <a href="docs/architecture.md">Architecture</a>
+  <br>
+  <sub>macOS on Apple Silicon, signed and notarized &nbsp;·&nbsp; Windows x64, Authenticode-signed single-file installer</sub>
+</p>
 
-- Download **macOS (Apple Silicon, signed & notarized DMG)** or **Windows (x64, Authenticode-signed ZANSFX02 installer)** from [zan-surf.pages.dev](https://zan-surf.pages.dev).
-- See what changed in every release in [CHANGELOG.md](CHANGELOG.md) or on [zan-surf.pages.dev/changelog](https://zan-surf.pages.dev/changelog).
+<br>
 
-## Highlights
+## Everything a daily browser needs
 
-- **Native GPU UI**: Vertical sidebar, compact auto-hide mode, Spaces, Split View, Command Palette, and Settings rendered directly on Metal / D3D11 with zero WebUI or React overhead.
-- **Full Chromium compatibility**: Built directly on upstream `//chrome` with native multi-process sandboxing, Chrome Web Store MV3 extensions, Passkeys, and Autofill.
-- **Verified incremental updates**: Ed25519-signed update manifests (`latest.json`) with SHA-256 and size verification for full update archives and `.zdelta` binary patches on macOS and Windows.
+Your day lives in a sidebar instead of a tab strip, with the tools to arrange it.
 
-## Architecture & Chromium Host
+<table>
+  <tr>
+    <td width="50%" valign="top"><b>Sidebar</b><br>Pinned tabs, Favorites and nested folders in one column that can hide until you need it.</td>
+    <td width="50%" valign="top"><b>Spaces</b><br>A set of tabs for each part of your day, each with a Space Theme of its own.</td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top"><b>Split view</b><br>Two pages side by side in one window.</td>
+    <td width="50%" valign="top"><b>Peek</b><br>Open a link over the page you are on, and close it without losing your place.</td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top"><b>Command palette</b><br>Find a tab in any Space, open a site or run a command from the keyboard.</td>
+    <td width="50%" valign="top"><b>Boosts</b><br>Restyle any site with colors, fonts, Zap to hide what you don't want, and custom CSS.</td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top"><b>Library</b><br>Downloads, Spaces, Boosts and archived tabs in one searchable drawer.</td>
+    <td width="50%" valign="top"><b>Import from Arc</b><br>Bring over Spaces, pinned tabs, Favorites, Boosts and saved passwords in one step.</td>
+  </tr>
+</table>
 
-Zan decouples the **prebuilt Chromium (`//chrome`) host** from the **native GPU UI shell** across a versioned C ABI (`zan_invar_abi.h`), so UI and updater changes build and ship in minutes without recompiling Chromium:
+Zan leaves some things out on purpose. It never asks you to sign in, and there is no assistant panel or chatbot inside it; add the AI tools you choose as extensions. It ships without Widevine DRM, so some streaming services will not play protected video, and it has no built-in ad blocker, mobile app or sync.
 
-```mermaid
-flowchart LR
-  Host["Chromium Host (engine/ -> .engine/)"]
-  UI["Native GPU UI Shell (ui/ -> native host libraries)"]
-  Upd["Pion Updater & Launcher (updater/ + installer/)"]
-  Pack["Release Packagers (package-mac.mjs / package-win.mjs)"]
-  App["Signed Zan App + Ed25519 .zdelta Updates"]
+## Two programs, one window
 
-  Host -->|".zdelta / R2 via sync-engine.mjs"| Pack
-  UI -->|"C ABI v1 (Metal / D3D11)"| Pack
-  Upd --> Pack
-  Pack --> App
-```
+<p align="center">
+  <img src="docs/assets/two-programs.svg" width="880" alt="The Zan interface, written in Pion and drawn by Invar, meets Chromium's own //chrome at a small, versioned C ABI">
+</p>
 
-See **[Architecture & Chromium Host Integration](docs/architecture.md)** for full diagrams covering the runtime C ABI boundary, patch-queue & GN build pipeline (macOS Apple Silicon native and Windows x64 native / Linux cross-compilation), provenance receipts, `.zdelta` binary diffs, and local/CI packaging integration.
+The parts you touch all day are not a web page running inside the browser. There is no React and no WebUI in them: they are written in [Pion](https://github.com/AFK-surf/pion) and drawn by [Invar](https://github.com/AFK-surf/invar) straight on the GPU, with Metal on macOS and Direct3D on Windows.
 
-## Project Structure
+Underneath is Chromium's own browser, `//chrome` at the version pinned in [`engine/VERSION`](engine/VERSION), not an Electron or CEF shell around a web view. Pages, Chrome Web Store extensions, Passkeys, Autofill and the multi-process sandbox behave the way they do in Chrome.
 
-- `docs/` — [Architecture & Chromium host build/integration guide](docs/architecture.md).
-- `ui/` — Native GPU browser UI (`zan_shell`, `shell_ui`, `proto`) built with Pion + Invar (`libzan_remote.dylib` + `libzan_invar_gpu.dylib` on macOS, `zan_invar_shell.dll` on Windows).
-- `engine/` — Chromium version pin (`engine/VERSION`), minimal C++ host overlay (`engine/overlay/chrome/browser/ui/zan/`), and standard patches (`engine/patches/*.patch`, applied with `node engine/scripts/patch-manifest.mjs apply --src <chromium/src>`). Chromium source is never committed to Git.
-- `updater/` — Cross-platform Pion auto-updater (`zan-updater`), native launchers, Windows single-file installer (`zan-setup`) and release tool (`updater/pion`).
-- `installer/` — Native GPU Windows installer UI.
-- `site/` — Static download page and Cloudflare Pages R2 release proxy.
+The two meet at a small, versioned C ABI ([`zan_invar_abi.h`](engine/overlay/chrome/browser/ui/zan/zan_invar_abi.h)), so the interface and the updater ship in small, fast releases without a Chromium rebuild. Updates arrive as `.zdelta` patches, and Zan checks each one against an Ed25519 signature before applying it. [docs/architecture.md](docs/architecture.md) walks through the whole pipeline.
 
-## Development
+## Repository
 
-Prerequisites: **Clang / C++20**, **Node.js 24 LTS**, and the pinned **Pion** toolchain (`ui/deps.env`).
+| Path | What lives there |
+| :-- | :-- |
+| [`ui/`](ui) | The native interface (`zan_shell`, `shell_ui`, `proto`), built with Pion and Invar |
+| [`engine/`](engine) | Chromium version pin, a small C++ host overlay and the patch queue. Chromium source is never committed |
+| [`updater/`](updater) | Pion auto-updater, launchers, the `ZANSFX02` single-file Windows installer and the release tool |
+| [`installer/`](installer) | The Windows installer's native GPU interface |
+| [`site/`](site) | The download site and its Cloudflare Pages release proxy |
+| [`docs/`](docs) | [Architecture](docs/architecture.md) and the [decision log](docs/decisions.md) |
+
+## Build from source
+
+You need **Clang with C++20**, **Node.js 24 LTS** and the pinned **Pion** toolchain (`ui/deps.env`).
 
 ```bash
 git clone https://github.com/AFK-surf/zan.git
 cd zan
 
-# Fetch pinned Invar dependency and the icon pack (Central Icons by Iconists, licensed to AFK and never
+# Fetch the pinned Invar dependency and the icon pack (Central Icons by Iconists, licensed to AFK and never
 # committed; ZAN_ICONS=invar draws Invar's own MIT icons instead, with no network)
 bash ui/scripts/fetch-deps.sh
 
-# Run native UI unit tests and build the shared library
+# Run the native UI unit tests and build the shared library
 bash ui/scripts/verify-native-ui.sh
 
 # Run the updater tests
 "$PIONC" test --locked updater/pion
 ```
 
-## Design & Acknowledgments
-
-Zan's vertical sidebar, Spaces, Essentials, floating Command Bar, and calm workspace ergonomics are deeply inspired by **[Arc](https://arc.net)** (The Browser Company) and **[Zen Browser](https://zen-browser.app)** — reimagined from first principles as a native GPU interface directly on Chromium.
+`bash ui/scripts/check-pr-budget.sh` runs on every pull request. Read [AGENTS.md](AGENTS.md) and [docs/decisions.md](docs/decisions.md) before sending one.
 
 ## License
 
-MIT — see [LICENSE](LICENSE).
+MIT. See [LICENSE](LICENSE).
+
+<p align="center"><br><img src="site/public/assets/zan-logo-96.webp" width="40" alt=""></p>
