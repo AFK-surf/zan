@@ -138,7 +138,16 @@ inline bool StripPkcs7(Secret& s) {
 
 enum class Os { kMac, kWin, kOther };
 enum class Opened { kOk, kAppBound, kFailed };
-enum class KeyStatus { kOk, kDenied, kNotFound, kFailed };
+enum class KeyStatus {
+  kOk,
+  kDenied,
+  kNotFound,
+  kFailed,
+  kPrimaryPassword,
+  kUnsupportedVersion,
+  kPermissionDenied,
+  kLegacyFormat,
+};
 
 // `C`, each false on failure:
 //   bool Pbkdf2Sha1(string_view secret, string_view salt, uint32_t iterations, span<char> out);
@@ -259,6 +268,12 @@ struct PasswordsResult {
 inline PasswordsResult Summarize(bool complete, KeyStatus key, const Tally& t) {
   const std::string hint = t.app_bound > 0 ? "passwords_v20_csv_hint" : "";
   if (key == KeyStatus::kDenied) return {"denied", "passwords_keychain_denied", hint};
+  if (key == KeyStatus::kPrimaryPassword) {
+    return {"denied", "passwords_primary_password", "passwords_primary_password_csv_hint"};
+  }
+  if (key == KeyStatus::kPermissionDenied) return {"error", "passwords_permission_denied", hint};
+  if (key == KeyStatus::kUnsupportedVersion) return {"error", "passwords_unsupported_version", hint};
+  if (key == KeyStatus::kLegacyFormat) return {"denied", "", "passwords_legacy_format"};
   if (key == KeyStatus::kNotFound) return {"error", "passwords_key_not_found", hint};
   if (key == KeyStatus::kFailed) return {"error", "passwords_key_unavailable", hint};
   if (t.imported == 0 && t.app_bound > 0) return {"error", hint, hint};

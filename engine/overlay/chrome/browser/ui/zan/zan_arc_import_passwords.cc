@@ -39,7 +39,10 @@
 #include "sql/statement.h"
 #include "third_party/boringssl/src/include/openssl/aead.h"
 #include "third_party/boringssl/src/include/openssl/aes.h"
+#include "third_party/boringssl/src/include/openssl/cipher.h"
+#include "third_party/boringssl/src/include/openssl/digest.h"
 #include "third_party/boringssl/src/include/openssl/evp.h"
+#include "third_party/boringssl/src/include/openssl/hmac.h"
 #include "third_party/boringssl/src/include/openssl/mem.h"
 #include "third_party/boringssl/src/include/openssl/sha.h"
 #include "url/gurl.h"
@@ -62,14 +65,6 @@
 #endif
 
 namespace zan {
-
-// What a worker opened of the source's saved logins, handed to the UI thread to store.
-struct ZanArcImport::Logins {
-  std::vector<password_manager::StoredCredential> logins;
-  arc::Tally tally;
-  arc::KeyStatus key = arc::KeyStatus::kOk;
-  bool complete = true;
-};
 
 struct ZanArcImport::SecretsBundle {
   std::unique_ptr<ZanArcImport::Logins> logins;
@@ -193,7 +188,7 @@ bool ReadLogins(const base::FilePath& user_data,
                    .blob = s.ColumnBlobAsString(5),
                    .created = s.ColumnInt64(6),
                    .used = s.ColumnInt64(7)};
-      if (arc::LoginRowOk(l.url, l.blob) && Canonical(l)) rows.push_back(std::move(l));
+      if (arc::LoginRowOk(l.url, l.blob) && CanonicalizeLogin(l)) rows.push_back(std::move(l));
       return rows.size() < arc::kMaxLoginRowsRead;
     });
   }
@@ -231,6 +226,7 @@ std::unique_ptr<ZanArcImport::SecretsBundle> ReadSecrets(const arc::BrowserSourc
                                                          bool want_cookies) {
   auto bundle = std::make_unique<ZanArcImport::SecretsBundle>();
   if (arc::IsFirefoxFamily(*source)) {
+    if (want_passwords) bundle->logins = ReadFirefoxLogins(root, profile_dir);
     if (want_cookies) bundle->cookies = ReadFirefoxCookies(root, profile_dir);
     return bundle;
   }
@@ -243,9 +239,25 @@ std::unique_ptr<ZanArcImport::SecretsBundle> ReadSecrets(const arc::BrowserSourc
 
 }  // namespace
 
+bool CanonicalizeLogin(arc::Login& l) {
+  return Canonical(l);
+}
+
+password_manager::StoredCredential BuildStoredCredential(const arc::Login& l, std::u16string password, int64_t now) {
+  return Credential(l, std::move(password), now);
+}
+
 bool BsslCipher::Pbkdf2Sha1(std::string_view secret, std::string_view salt, uint32_t iterations, std::span<char> out) {
   return PKCS5_PBKDF2_HMAC_SHA1(secret.data(), secret.size(), BsslIn(salt), salt.size(), iterations, out.size(),
                                 BsslOut(out)) == 1;
+}
+
+bool BsslCipher::Pbkdf2HmacSha256(std::string_view secret,
+                                  std::string_view salt,
+                                  uint32_t iterations,
+                                  std::span<char> out) {
+  return PKCS5_PBKDF2_HMAC(secret.data(), secret.size(), BsslIn(salt), salt.size(), iterations, EVP_sha256(),
+                           out.size(), BsslOut(out)) == 1;
 }
 
 bool BsslCipher::AesCbcDecrypt(std::string_view key, std::string_view iv, std::string_view in, std::span<char> out) {
@@ -271,9 +283,38 @@ bool BsslCipher::AesGcmOpen(std::string_view key, std::string_view nonce, std::s
          len == out.size();
 }
 
+bool BsslCipher::Des3CbcDecrypt(std::string_view key, std::string_view iv, std::string_view in, std::span<char> out) {
+  if (key.size() != 24 || iv.size() != 8 || out.size() != in.size() || in.empty() || in.size() % 8 != 0) {
+    return false;
+  }
+  bssl::ScopedEVP_CIPHER_CTX ctx;
+  int n1 = 0, n2 = 0;
+  return EVP_DecryptInit_ex(ctx.get(), EVP_des_ede3_cbc(), nullptr, BsslIn(key), BsslIn(iv)) == 1 &&
+         EVP_CIPHER_CTX_set_padding(ctx.get(), 0) == 1 &&
+         EVP_DecryptUpdate(ctx.get(), BsslOut(out), &n1, BsslIn(in), static_cast<int>(in.size())) == 1 &&
+         EVP_DecryptFinal_ex(ctx.get(), BsslOut(out.subspan(static_cast<size_t>(n1))), &n2) == 1 &&
+         static_cast<size_t>(n1 + n2) == out.size();
+}
+
+bool BsslCipher::Sha1(std::string_view in, std::span<char, 20> out) {
+  SHA1(BsslIn(in), in.size(), BsslOut(out));
+  return true;
+}
+
 bool BsslCipher::Sha256(std::string_view in, std::span<char, 32> out) {
   SHA256(BsslIn(in), in.size(), BsslOut(out));
   return true;
+}
+
+bool BsslCipher::Sha384(std::string_view in, std::span<char, 48> out) {
+  SHA384(BsslIn(in), in.size(), BsslOut(out));
+  return true;
+}
+
+bool BsslCipher::HmacSha1(std::string_view key, std::string_view data, std::span<char, 20> out) {
+  unsigned int len = 0;
+  return HMAC(EVP_sha1(), key.data(), key.size(), BsslIn(data), data.size(), BsslOut(out), &len) != nullptr &&
+         len == 20;
 }
 
 SharedSourceKey::SharedSourceKey(const base::FilePath& user_data, const arc::BrowserSource* source)
@@ -370,8 +411,11 @@ void ZanArcImport::SecretsRead(std::unique_ptr<SecretsBundle> bundle) {
 void ZanArcImport::PasswordsRead(std::unique_ptr<Logins> read) {
   const arc::PasswordsResult result = arc::Summarize(read->complete, read->key, read->tally);
   passwords_result_.Set("passwordsDenied", read->key == arc::KeyStatus::kDenied);
+  passwords_result_.Set("passwordsPrimaryPassword", read->key == arc::KeyStatus::kPrimaryPassword);
+  passwords_result_.Set("passwordsLegacy", read->key == arc::KeyStatus::kLegacyFormat);
   passwords_result_.Set("passwordsSkipped", read->tally.Skipped());
   passwords_result_.Set("passwordsSkippedAppBound", read->tally.app_bound);
+  if (!result.error.empty()) passwords_result_.Set("passwordsError", result.error);
   if (!result.hint.empty()) passwords_result_.Set("passwordsHint", result.hint);
   // The run's own Profile, resolved now: never the window's current one.
   Profile* profile = run_profile_.get();
