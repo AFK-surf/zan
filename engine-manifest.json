@@ -3,7 +3,7 @@
   "engineVersion": "0.5.8-m160.0.8195.45",
   "chromiumVersion": "160.0.8195.45",
   "chromiumCommit": "c939902b6dafdbe4085a31c5703569f2efd56588",
-  "r2BaseUrl": "https://pub-a8365f3a4c89469281ad9e896e8ba74d.r2.dev",
+  "r2BaseUrl": "https://engine.zan.bz",
   "artifacts": {
     "darwin-arm64": {
       "platform": "darwin-arm64",
