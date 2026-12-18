@@ -59,6 +59,7 @@ palette             IconColorPalette              outlined
 panel-left          IconSidebarSimpleLeftSquare   outlined
 panel-right         IconSidebarSimpleRightSquare  outlined
 pen                 IconPencilLine                outlined
+picture-in-picture  IconPictureInPicture          outlined
 pin                 IconPin                       outlined
 plus                IconPlusLarge                 outlined
 refresh             IconArrowRotateClockwise      outlined

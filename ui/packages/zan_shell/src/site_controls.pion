@@ -344,6 +344,7 @@ fn site_permission_label(key : String) -> String {
   else if key == "geolocation" { "Location" }
   else if key == "notifications" { "Notifications" }
   else if key == "clipboard" { "Clipboard" }
+  else if key == "auto_pip" { "Auto PiP" }
   else { key }
 }
 
@@ -353,6 +354,7 @@ fn site_permission_icon(key : String) -> String {
   else if key == "geolocation" { shell_ui::ICON_PIN }
   else if key == "notifications" { "bell" }
   else if key == "clipboard" { shell_ui::ICON_COPY }
+  else if key == "auto_pip" { shell_ui::ICON_PIP }
   else { shell_ui::ICON_SHIELD }
 }
 
@@ -381,7 +383,8 @@ fn site_permission_state_color(dark : Bool, state : String) -> Int64 {
 }
 
 /// A permission's row: its disc (in the allowed color while the page uses it), its name, its state as a control that
-/// turns it, and Reset where it is not Ask (its place kept where it is, so every row's state ends on one line).
+/// turns it, and Reset where the site has its own setting (not where it follows the default, e.g. Zan's default Allow
+/// for Auto Picture-in-Picture), its place kept where it is, so every row's state ends on one line.
 fn site_permission_row(slot : view::View, store : SidebarStore, perm_by : () -> SitePermissionItem, dark_by~ : () -> Bool) -> Unit {
   site_row(slot, store, fn(row : view::View) -> Unit {
     let _ = row.box(fn(lead : view::View) -> Unit {
@@ -405,7 +408,7 @@ fn site_permission_row(slot : view::View, store : SidebarStore, perm_by : () -> 
       }, dark_by=dark_by, ink=fn() { site_permission_state_color(dark_by(), perm_by().state) })
       let _ = ctls.box(fn(rs : view::View) -> Unit {
         let _ = rs.width(site_ctl_h).height(site_ctl_h).rigid()
-        rs.show(fn() { perm_by().state != "ask" }, at_once=true, fn(reset : view::View) -> Unit {
+        rs.show(fn() { perm_by().is_non_default }, at_once=true, fn(reset : view::View) -> Unit {
           let _ = site_ctl_icon(reset, fn() { "Reset " + site_permission_label(perm_by().key) }, shell_ui::ICON_UNDO, fn(_) {
             let p = signals::untracked(perm_by)
             (store.invoke)("setSitePermission", json_obj_str2("key", p.key, "state", "ask"))

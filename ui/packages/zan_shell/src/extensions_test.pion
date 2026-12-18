@@ -483,3 +483,65 @@ test "Site Controls: live site permissions toggle/reset and PWA install/open row
     }
   })
 }
+
+fn auto_pip_snapshot(state : String, in_use : Bool, non_default : Bool) -> SidebarSnapshot {
+  parse_snapshot_json("{\"activeProfileId\":\"Default\",\"activeSpaceId\":\"s0\",\"activeTabId\":1,\"activeUrl\":\"https://video.example/watch\",\"activeSecurityLevel\":\"secure\",\"activeSitePermissions\":[{\"key\":\"auto_pip\",\"state\":\"\{state}\",\"inUse\":\{in_use},\"isNonDefault\":\{non_default}},{\"key\":\"camera\",\"state\":\"ask\",\"inUse\":true,\"isNonDefault\":false}],\"spaces\":[{\"id\":\"s0\",\"name\":\"S0\",\"profileId\":\"Default\"}],\"tabs\":[{\"id\":1,\"title\":\"Video\",\"url\":\"https://video.example/watch\",\"spaceId\":\"s0\"}]}")
+}
+
+test "Site Controls: Auto PiP shows Reset only for the site's own setting, toggles and resets it (Light+Dark, 160/260)" {
+  with_zan_test_globals(fn() {
+    // Zan's default Allow is no site exception: nothing for Reset to clear.
+    let following = auto_pip_snapshot("allow", true, false)
+    debug_assert(following.active_site_permissions.length() == 2, "auto_pip is a supported key")
+    debug_assert(!following.active_site_permissions[0].is_non_default, "isNonDefault: false is read as sent")
+    // An older host sends no isNonDefault: any Allow/Block reads as the site's own (Reset shown, as before).
+    let legacy = parse_snapshot_json("{\"activeSitePermissions\":[{\"key\":\"auto_pip\",\"state\":\"allow\",\"inUse\":true},{\"key\":\"camera\",\"state\":\"ask\",\"inUse\":true}]}")
+    debug_assert(legacy.active_site_permissions[0].is_non_default && !legacy.active_site_permissions[1].is_non_default, "missing isNonDefault falls back to state != ask")
+    let blocked = auto_pip_snapshot("block", false, true)
+    for dark in [false, true] {
+      for width in [160, 260] {
+        let calls : Array[String] = []
+        let store = SidebarStore::new(6150, fn(m, p) { calls.push(m + ":" + p) }, fn(_, _, _, _) { () })
+        lg::set_dark(Some(dark))
+        let t = ui::Tester::tree(fn(root) { build_sidebar_view(root, store) }, w=width.to_double(), h=if width < 222 { 900.0 } else { 620.0 }, platform=3, keys=3, dark=dark, theme=lg::ui_theme, fanout_limit=64)
+        for step in [0, 1] {
+          let snap = if step == 0 { following } else { blocked }
+          store.apply_snapshot(SidebarSnapshot::{ ..snap, dark_mode: dark, has_dark_mode: true })
+          t.run_for(250.0)
+          site_controls_open_by_pointer(t)
+          let panel = t.get(.Dialog, label="Site Controls")
+          let tag = "auto_pip step=\{step} \{width}/dark=\{dark}"
+          if step == 0 {
+            debug_assert(t.query(.Button, label="Auto PiP: Allow", within=panel) is Some(_), tag + ": Allow pill")
+            debug_assert(t.query(.Button, label="Reset Auto PiP", within=panel) is None, tag + ": no Reset on the default Allow")
+          } else {
+            debug_assert(t.query(.Button, label="Auto PiP: Blocked", within=panel) is Some(_), tag + ": Blocked pill")
+            debug_assert(t.query(.Button, label="Reset Auto PiP", within=panel) is Some(_), tag + ": Reset for the site's own Block")
+          }
+          debug_assert(t.query(.Button, label="Reset Camera", within=panel) is None, tag + ": Camera at Ask has no Reset")
+          for b in t.all(.Button, within=panel) {
+            debug_assert(rect_inside(b.rect, panel.rect) && seen_whole(t, b), b.label + " fits inside panel at " + tag)
+          }
+          t.assert_shadow_clip(sigma=2.5, include_viewport=true)
+          debug_assert(t.contrast_faults().length() == 0, tag + " contrast: " + t.contrast_faults().join(" | "))
+          debug_assert(t.fanout_faults().length() == 0, tag + " fanout")
+          lg::assert_apple_ui(t, label="site_controls_auto_pip_\{step}_\{width}_\{dark}")
+          calls.clear()
+          if step == 0 {
+            t.click(.Button, label="Auto PiP: Allow")
+            t.draw()
+            debug_assert(calls.contains("setSitePermission:{\"key\":\"auto_pip\",\"state\":\"block\"}") && store.extensions_menu_open.get(), tag + ": Allow -> Block in place: " + calls.join(","))
+          } else {
+            t.click(.Button, label="Reset Auto PiP")
+            t.draw()
+            debug_assert(calls.contains("setSitePermission:{\"key\":\"auto_pip\",\"state\":\"ask\"}") && store.extensions_menu_open.get(), tag + ": Reset clears the site's own setting in place: " + calls.join(","))
+          }
+          // (put the panel away before the next snapshot reopens it)
+          store.extensions_menu_open.set(false)
+          t.run_for(250.0)
+        }
+        t.dispose()
+      }
+    }
+  })
+}

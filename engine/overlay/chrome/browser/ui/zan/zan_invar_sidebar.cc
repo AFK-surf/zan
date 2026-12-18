@@ -656,7 +656,9 @@ class ZanInvarSidebar::ActiveContentSettingsObserver
         content_type_set.Contains(ContentSettingsType::MEDIASTREAM_MIC) ||
         content_type_set.Contains(ContentSettingsType::GEOLOCATION) ||
         content_type_set.Contains(ContentSettingsType::NOTIFICATIONS) ||
-        content_type_set.Contains(ContentSettingsType::CLIPBOARD_READ_WRITE)) {
+        content_type_set.Contains(ContentSettingsType::CLIPBOARD_READ_WRITE) ||
+        content_type_set.Contains(
+            ContentSettingsType::AUTO_PICTURE_IN_PICTURE)) {
       owner_->ScheduleCoalescedSnapshot();
     }
   }
@@ -1608,6 +1610,11 @@ void ZanInvarSidebar::RelayoutForSidebarMode() {
 }
 
 void ZanInvarSidebar::BindTopToolbarPreference(Profile* profile) {
+  // Zan allows Automatic Picture-in-Picture by default (one-shot migration).
+  EnsureAutoPipDefaultApplied(browser_->GetProfile());
+  if (profile && profile != browser_->GetProfile()) {
+    EnsureAutoPipDefaultApplied(profile);
+  }
   // Keep the host's own setting current even while its toolbar is suppressed.
   PrefService* host_prefs = TopToolbarPrefsFor(browser_->GetProfile());
   if (host_prefs && !toolbar_pref_.prefs()) {
@@ -4608,6 +4615,18 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
     return;
   }
 
+  if (method == "setAutoPipEnabled") {
+    auto enabled = params.FindBool("enabled");
+    if (!enabled ||
+        !SetAutoPipDefaultEnabled(active_browser->GetProfile(), *enabled)) {
+      Reply(reply_surface_id, req_id, false, base::Value("invalid_auto_pip"));
+      return;
+    }
+    PushSnapshot();
+    Reply(reply_surface_id, req_id, true, base::Value(*enabled));
+    return;
+  }
+
   if (method == "selectFavorite" || method == "unloadFavorite" ||
       method == "resetFavorite" || method == "toggleFavoriteMute" ||
       method == "splitFavorite") {
@@ -6386,6 +6405,8 @@ base::DictValue ZanInvarSidebar::BuildSnapshot() const {
   const auto* prefs = TopToolbarPrefsFor(active ? active->GetProfile() : nullptr);
   snap.Set("littleZanExternalLinks",
            prefs && prefs->GetBoolean(kLittleZanExternalLinks));
+  snap.Set("autoPipEnabled",
+           GetAutoPipDefaultEnabled(active ? active->GetProfile() : nullptr));
   snap.Set("topToolbarRequiresOwnWindow", GetActiveBrowser() != browser_);
   if (shell_view_) {
     snap.Set("sidebarPresentation",
