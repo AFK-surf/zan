@@ -289,6 +289,7 @@ arc::LocalStorageDbStatus ReadLevelDbEntries(const base::FilePath& leveldb_dir,
 
 struct LocalStorageWriteState {
   std::vector<mojo::Remote<blink::mojom::StorageArea>> areas;
+  std::vector<std::string> site_origins;
   std::vector<int> site_written;
   int entries_written = 0;
   int entries_failed = 0;
@@ -338,7 +339,7 @@ std::unique_ptr<ZanArcImport::LocalStorageReadData> ReadArcLocalStorage(const ar
 }
 
 void ZanArcImport::LocalStorage() {
-  if (!local_storage_) return FinishRun();
+  if (!local_storage_) return IndexedDb();
   if (!core_error_.empty()) return LocalStorageDone("error", 0, core_error_);
   Profile* profile = run_profile_.get();
   if (!profile || profile->ShutdownStarted() || profile->IsOffTheRecord()) {
@@ -422,6 +423,10 @@ void ZanArcImport::LocalStorageExisting(std::vector<storage::mojom::StorageUsage
 
   auto state = base::MakeRefCounted<base::RefCountedData<LocalStorageWriteState>>();
   state->data.areas.resize(fresh.size());
+  state->data.site_origins.reserve(fresh.size());
+  for (const LocalStorageSitePayload& site : fresh) {
+    state->data.site_origins.push_back(site.storage_key.origin().Serialize());
+  }
   state->data.site_written.assign(fresh.size(), 0);
   const arc::LocalStorageDbStatus db_status = read->db_status;
   const arc::LocalStorageTally base_tally = read->tally;
@@ -433,8 +438,11 @@ void ZanArcImport::LocalStorageExisting(std::vector<storage::mojom::StorageUsage
              arc::LocalStorageDbStatus db_st, arc::LocalStorageTally t) {
             if (!self) return;
             int sites_ok = 0;
-            for (int w : st->data.site_written) {
-              if (w > 0) ++sites_ok;
+            for (size_t i = 0; i < st->data.site_written.size(); ++i) {
+              if (st->data.site_written[i] > 0) {
+                ++sites_ok;
+                self->imported_site_origins_.insert(st->data.site_origins[i]);
+              }
             }
             t.sites_imported = sites_ok;
             t.entries_imported = st->data.entries_written;
@@ -487,7 +495,7 @@ void ZanArcImport::LocalStorageExisting(std::vector<storage::mojom::StorageUsage
 
 void ZanArcImport::LocalStorageDone(std::string status, int count, std::string error) {
   SetProgress("localStorage", status.c_str(), count, error);
-  FinishRun();
+  IndexedDb();
 }
 
 }  // namespace zan
