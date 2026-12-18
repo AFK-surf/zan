@@ -1040,6 +1040,18 @@ html.js-tour { overflow-anchor: none; }
   .night .foot { align-items: center; padding-top: 58px; }
 }
 
+@media (max-width: 400px) {
+  .top { padding: 0 16px; }
+  .top-nav { gap: 0; }
+  .top-nav a { padding: 6px 8px; }
+  .brand { flex-shrink: 0; }
+}
+/* Three links and the full mark do not fit at 320: the mark keeps the cat and the star, its word is read, not shown */
+@media (max-width: 359px) {
+  .top-nav a { font-size: 13px; }
+  .page-top .brand span { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+}
+
 @media (max-width: 380px) {
   .night-cta { gap: 8px; }
   .night-cta .btn { font-size: 15px; padding-inline: 12px; }

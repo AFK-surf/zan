@@ -271,17 +271,20 @@
   text-align: center;
   padding: 0 16px clamp(20px, 3.5svh, 48px);
 }
+/* Four short claims, one line; two pairs on two lines where one does not fit, so no star is left at a line's end. */
 .promise {
   display: inline-flex;
   gap: .8em;
   align-items: center;
+  justify-content: center;
   font-size: clamp(16px, 1.6vw, 23px);
   font-weight: 700;
   letter-spacing: -.015em;
   text-decoration: none;
   margin-bottom: 1em;
 }
-.promise span { color: #ffa456; }
+.promise span { display: inline-flex; gap: .8em; align-items: center; white-space: nowrap; }
+.promise i { font-style: normal; color: #ffa456; }
 .downloads { gap: 18px; }
 .dl {
   display: grid;
@@ -340,8 +343,14 @@
   .dl-sub, .dl-meta, .dl-other { font-size: 13px; }
   .dl-meta { margin-top: 14px; }
 }
+@media (max-width: 679px) {
+  .promise { flex-direction: column; gap: .3em; line-height: 1.3; }
+  .promise-join { display: none; }
+}
 @media (max-width: 359px) {
   .masthead { gap: 4vw; font-size: 13px; }
+  .promise { font-size: 15px; }
+  .promise span { gap: .6em; }
   .dl-title { font-size: 17px; }
 }
 /* One sunset, from the last page to the black cat. */

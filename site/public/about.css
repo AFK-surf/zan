@@ -1,0 +1,197 @@
+/* About (/about): the changelog's paper, ink and type, set wider. One section leads (performance); the rest are
+   quiet rows of a heading beside its text, ruled by hairlines. */
+
+.ab {
+  flex: 1;
+  width: 100%;
+  max-width: 1040px;
+  margin: 0 auto;
+  padding: 0 var(--gutter) 40px;
+}
+.ab code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 0.88em;
+  padding: 1px 5px;
+  border-radius: 6px;
+  background: var(--line);
+}
+.ab a:not(.ab-btn) { color: var(--ink); text-underline-offset: 3px; text-decoration-thickness: 1px; }
+.ab a:not(.ab-btn):hover { color: var(--accent-text); }
+.ab-repo { white-space: nowrap; }
+
+.ab-head { padding: 56px 0 40px; }
+.ab-title { max-width: 12ch; font-size: clamp(44px, 8vw, 96px); text-wrap: balance; }
+.ab-lead {
+  max-width: 34em;
+  margin: 24px 0 0;
+  font-size: clamp(17px, 1.6vw, 20px);
+  line-height: 1.55;
+  color: var(--ink-2);
+  text-wrap: pretty;
+}
+
+/* Performance: the one section that leads, its words beside the picture of the two programs */
+.ab-perf {
+  display: grid;
+  grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr);
+  gap: 32px 56px;
+  align-items: center;
+  padding: 48px 0 56px;
+  border-top: 3px solid var(--ink);
+}
+.ab-big {
+  margin: 0 0 20px;
+  font-size: clamp(30px, 3.6vw, 44px);
+  line-height: 1.08;
+  font-weight: 750;
+  letter-spacing: -0.03em;
+  text-wrap: balance;
+}
+.ab-perf-copy p { margin: 0 0 16px; font-size: 17px; line-height: 1.6; color: var(--ink-2); text-wrap: pretty; }
+.ab-perf-copy .ab-sign { margin: 24px 0 0; padding-top: 16px; border-top: 1px solid var(--line); font-size: 15px; }
+
+.ab-stack { margin: 0; display: flex; flex-direction: column; }
+.ab-layer {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 20px 24px;
+  border-radius: 20px;
+}
+.ab-layer b { font-size: 20px; font-weight: 700; letter-spacing: -0.02em; }
+.ab-layer span { font-size: 14px; line-height: 1.45; }
+.ab-ui {
+  color: #fff7e0;
+  background: linear-gradient(135deg, #320a7e, #7c1f83 58%, #cb3866);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.18), 0 12px 32px -16px rgba(50, 10, 126, 0.55);
+}
+.ab-ui span { color: rgba(255, 247, 224, 0.82); }
+.ab-engine { border: 1px solid var(--line); background: color-mix(in srgb, var(--ink) 4%, transparent); }
+.ab-engine span { color: var(--ink-2); }
+.ab-engine code { font-size: 13px; }
+.ab-seam {
+  position: relative;
+  display: flex;
+  justify-content: center;
+  height: 48px;
+  align-items: center;
+}
+.ab-seam::before {
+  content: "";
+  position: absolute;
+  inset: 0 50%;
+  border-left: 1px dashed color-mix(in srgb, var(--ink) 35%, transparent);
+}
+.ab-seam span {
+  position: relative;
+  padding: 2px 10px;
+  border-radius: 99px;
+  background: var(--paper);
+  border: 1px solid var(--line);
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--accent-text);
+}
+.ab-stack figcaption { margin-top: 16px; font-size: 14px; line-height: 1.5; color: var(--ink-2); text-wrap: pretty; }
+
+/* The quiet rows */
+.ab-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1.6fr);
+  gap: 16px 56px;
+  padding: 40px 0;
+  border-top: 1px solid var(--line);
+}
+.ab-row h2 {
+  margin: 0;
+  font-size: 24px;
+  line-height: 1.2;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  text-wrap: balance;
+}
+.ab-body p { margin: 0 0 16px; font-size: 17px; line-height: 1.6; color: var(--ink-2); text-wrap: pretty; }
+.ab-body > :last-child { margin-bottom: 0; }
+
+.ab-ticks { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 8px; }
+.ab-ticks li { position: relative; padding-left: 24px; font-size: 16px; font-weight: 600; }
+.ab-ticks li::before {
+  content: "";
+  position: absolute;
+  left: 2px;
+  top: 0.42em;
+  width: 10px;
+  height: 6px;
+  border: solid var(--accent-text);
+  border-width: 0 0 2px 2px;
+  rotate: -45deg;
+}
+
+.ab-tools {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0 32px;
+  margin: 24px 0 0;
+}
+.ab-tools div { padding: 12px 0; border-top: 1px solid var(--line); }
+.ab-tools dt { font-size: 16px; font-weight: 650; }
+.ab-tools dd { margin: 4px 0 0; font-size: 15px; line-height: 1.5; color: var(--ink-2); text-wrap: pretty; }
+
+.ab-body .ab-limits {
+  margin-top: 24px;
+  padding: 16px 20px;
+  border-radius: 14px;
+  background: color-mix(in srgb, var(--ink) 5%, transparent);
+  font-size: 15px;
+}
+
+.ab-end { padding: 56px 0 24px; border-top: 3px solid var(--ink); text-align: center; }
+.ab-end h2 {
+  margin: 0;
+  font-size: clamp(28px, 3.2vw, 40px);
+  line-height: 1.1;
+  font-weight: 750;
+  letter-spacing: -0.03em;
+  text-wrap: balance;
+}
+.ab-cta { display: flex; flex-wrap: wrap; justify-content: center; gap: 12px; margin: 24px 0 0; }
+.ab-btn {
+  display: inline-flex;
+  align-items: center;
+  min-height: 48px;
+  padding: 0 24px;
+  border-radius: 99px;
+  border: 1px solid color-mix(in srgb, var(--ink) 30%, transparent);
+  font-size: 16px;
+  font-weight: 650;
+  text-decoration: none;
+  transition: background-color 150ms var(--ease-ui), border-color 150ms var(--ease-ui), transform 150ms var(--ease-ui);
+}
+.ab-btn:hover { border-color: var(--ink); background: var(--line); }
+.ab-btn:active { transform: scale(0.98); }
+.ab-btn-ink { background: var(--ink); color: var(--paper); border-color: var(--ink); }
+.ab-btn-ink:hover { background: color-mix(in srgb, var(--ink) 86%, var(--paper)); }
+
+@media (prefers-color-scheme: dark) {
+  .ab-ui { box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.22), 0 12px 32px -16px rgba(0, 0, 0, 0.7); }
+}
+
+@media (max-width: 860px) {
+  .ab-perf, .ab-row { grid-template-columns: minmax(0, 1fr); }
+  .ab-perf { gap: 32px; }
+}
+@media (max-width: 560px) {
+  .ab-head { padding: 32px 0 32px; }
+  .ab-perf { padding: 32px 0 40px; }
+  .ab-row { padding: 32px 0; gap: 12px; }
+  .ab-row h2 { font-size: 22px; }
+  .ab-tools { grid-template-columns: minmax(0, 1fr); }
+  .ab-layer { padding: 16px 20px; }
+  .ab-body .ab-limits { padding: 16px; }
+  .ab-end { padding-top: 40px; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ab-btn { transition: none; }
+  .ab-btn:active { transform: none; }
+}
