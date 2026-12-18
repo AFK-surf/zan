@@ -171,7 +171,7 @@ index 02afcf24ad5e6a63f4023c95b61c1fea04e7dd29..5a148fde98ca7e784bbf6d131cca661c
            IsWebUIGlicButtonEnabled());
  }
 diff --git a/chrome/browser/ui/views/omnibox/BUILD.gn b/chrome/browser/ui/views/omnibox/BUILD.gn
-index 711ea22906dce445e37fac93e44def11c1af3026..c4888c58d60b9e804e6a4fe5c0b18b33da604805 100644
+index 258320ca483d4ae583811e08554ce7df209e0442..9a26ebc358dd9617795185d6ea5ba1b1aa8d4865 100644
 --- a/chrome/browser/ui/views/omnibox/BUILD.gn
 +++ b/chrome/browser/ui/views/omnibox/BUILD.gn
 @@ -170,6 +170,7 @@ source_set("impl") {
@@ -183,7 +183,7 @@ index 711ea22906dce445e37fac93e44def11c1af3026..c4888c58d60b9e804e6a4fe5c0b18b33
      "//chrome/browser/ui/webui/omnibox_popup",
      "//chrome/browser/ui/webui/searchbox",
 diff --git a/chrome/browser/ui/views/omnibox/omnibox_popup_presenter_base.cc b/chrome/browser/ui/views/omnibox/omnibox_popup_presenter_base.cc
-index 1861314950d450af5cc81aecd0d11398390fe577..23ebf3e7f11d354f32a206cb3043ced402420173 100644
+index f2efc929a687f7ec15dd8d013bd0045de4139469..212891e12196d6932620d5c244ae7d28d3aa0724 100644
 --- a/chrome/browser/ui/views/omnibox/omnibox_popup_presenter_base.cc
 +++ b/chrome/browser/ui/views/omnibox/omnibox_popup_presenter_base.cc
 @@ -29,20 +29,22 @@
@@ -209,7 +209,7 @@ index 1861314950d450af5cc81aecd0d11398390fe577..23ebf3e7f11d354f32a206cb3043ced4
  #include "ui/views/metadata/view_factory.h"
  #include "ui/views/view_class_properties.h"
  #include "ui/views/view_utils.h"
-@@ -113,21 +115,31 @@ OmniboxPopupPresenterBase::OmniboxPopupPresenterBase(
+@@ -139,21 +141,31 @@ OmniboxPopupPresenterBase::OmniboxPopupPresenterBase(
  OmniboxPopupPresenterBase::~OmniboxPopupPresenterBase() {
    pool_client_.reset();
    ReleaseWidget();
@@ -241,7 +241,7 @@ index 1861314950d450af5cc81aecd0d11398390fe577..23ebf3e7f11d354f32a206cb3043ced4
            web_contents &&
            web_contents->GetVisibility() == content::Visibility::HIDDEN) {
          web_contents->WasShown();
-@@ -231,20 +243,29 @@ void OmniboxPopupPresenterBase::OnVisualStateReady(
+@@ -257,20 +269,29 @@ void OmniboxPopupPresenterBase::OnVisualStateReady(
  
    has_logged_first_content_ready_ = true;
    is_deferred_ = false;
@@ -271,7 +271,7 @@ index 1861314950d450af5cc81aecd0d11398390fe577..23ebf3e7f11d354f32a206cb3043ced4
    }
    // If the derived class requests hiding for the initial layout pass, make the
    // widget transparent until we receive a valid content height.
-@@ -473,20 +494,23 @@ void OmniboxPopupPresenterBase::SetWebUIContent(
+@@ -500,20 +521,23 @@ void OmniboxPopupPresenterBase::SetWebUIContent(
    // down browser window creation. `Show()` creates it on demand.
    if (base::FeatureList::IsEnabled(
            omnibox::kOmniboxWebUIPopupCreateWidgetOnShow)) {
@@ -295,7 +295,7 @@ index 1861314950d450af5cc81aecd0d11398390fe577..23ebf3e7f11d354f32a206cb3043ced4
        }
      } else if (auto* content = pool_client_->TakeAndAdoptIdleWebUIContents(
                     OmniboxPopupWebUIPoolClient::ContentSource::
-@@ -540,20 +564,23 @@ bool OmniboxPopupPresenterBase::CanReleaseWebUIContents() {
+@@ -567,20 +591,23 @@ bool OmniboxPopupPresenterBase::CanReleaseWebUIContents() {
    return content && !IsShown() && !is_open_ && !IsClosePrevented() &&
           content->CanReleaseContentsWrapper();
  }
@@ -319,13 +319,13 @@ index 1861314950d450af5cc81aecd0d11398390fe577..23ebf3e7f11d354f32a206cb3043ced4
                "prefix", GetPopupMetricPrefix());
    std::unique_ptr<OmniboxPopupWebUIBaseContent> content =
        CreateWebUIContent(std::move(contents));
-@@ -584,34 +611,38 @@ OmniboxPopupPresenterBase::GetWebUIContentCreationStrategy(
-   return WebUIContentCreationStrategy::kEager;
- }
- 
- OmniboxPopupPresenterBase::WebUIContentCreationStrategy
+@@ -615,34 +642,38 @@ OmniboxPopupPresenterBase::WebUIContentCreationStrategy
  OmniboxPopupPresenterBase::GetDeferredWebUIContentCreationStrategy() const {
    return WebUIContentCreationStrategy::kAfterWindowPresentation;
+ }
+ 
+ bool OmniboxPopupPresenterBase::ShouldDeferPrewarmUntilFirstTabPaint() const {
+   return false;
  }
  
  void OmniboxPopupPresenterBase::ApplyWebUIContentCreationStrategy(
@@ -359,14 +359,14 @@ index 1861314950d450af5cc81aecd0d11398390fe577..23ebf3e7f11d354f32a206cb3043ced4
      case WebUIContentCreationStrategy::kAfterWindowPresentation:
      case WebUIContentCreationStrategy::kOnOmniboxFocus:
        CreateWebUIContentAfterWindowPresentation();
-@@ -664,20 +695,23 @@ void OmniboxPopupPresenterBase::OnBrowserWindowPresented() {
-   // Post rather than create inline, so that the WebContents is not created
-   // inside the presentation feedback callback.
-   base::SingleThreadTaskRunner::GetCurrentDefault()->PostTask(
-       FROM_HERE,
-       base::BindOnce(base::IgnoreResult(
-                          &OmniboxPopupPresenterBase::GetOrCreateWebUIContent),
-                      weak_factory_.GetWeakPtr(), reason));
+@@ -740,20 +771,23 @@ void OmniboxPopupPresenterBase::RunDeferredPrewarm(CreationReason reason) {
+   if (views::Widget* browser_widget = GetBrowserWidget();
+       browser_widget &&
+       (browser_widget->IsClosed() || !browser_widget->IsVisible() ||
+        browser_widget->IsMinimized())) {
+     return;
+   }
+   GetOrCreateWebUIContent(reason);
  }
  
  void OmniboxPopupPresenterBase::OnOmniboxFocused() {
@@ -384,7 +384,7 @@ index 1861314950d450af5cc81aecd0d11398390fe577..23ebf3e7f11d354f32a206cb3043ced4
            base::IgnoreResult(
                &OmniboxPopupPresenterBase::GetOrCreateWebUIContent),
 diff --git a/chrome/browser/ui/omnibox/BUILD.gn b/chrome/browser/ui/omnibox/BUILD.gn
-index bbabe138b2e7244aa506e3089585c7fc9c1cc187..9eb08fb9289129193cf533b124fd52aea64ed77e 100644
+index c37edac4c5e6d2d78b07b51035620d97e2ddec77..0e7e475eacf231d94fe37f62b57ff51d7911b48d 100644
 --- a/chrome/browser/ui/omnibox/BUILD.gn
 +++ b/chrome/browser/ui/omnibox/BUILD.gn
 @@ -111,6 +111,7 @@ source_set("impl") {
@@ -564,20 +564,20 @@ index 0bf5b0e521edb4bf56e6eacac405eca784589206..fe208ddd9f07d95ad1465d6240e8b3a1
      auto* web_contents = GetWrappedWebContents();
      if (!web_contents) {
 diff --git a/chrome/browser/ui/views/omnibox/omnibox_popup_presenter_base.h b/chrome/browser/ui/views/omnibox/omnibox_popup_presenter_base.h
-index b4f062ca7e65a61541c1581f08b8ae1d47016a95..c8b8bb542ec3ba84201534c6498cd3038dc7d7fb 100644
+index 04ad77dfb73b8a99834f05fd41e91fdf32928ec5..6abfdad4badb98b786e580492f7c7057dfd6421f 100644
 --- a/chrome/browser/ui/views/omnibox/omnibox_popup_presenter_base.h
 +++ b/chrome/browser/ui/views/omnibox/omnibox_popup_presenter_base.h
-@@ -150,8 +150,7 @@ class OmniboxPopupPresenterBase
-   // an idle popup from another browser window of the profile instead, and
-   // skips prewarming (`kEager`, `kAfterWindowPresentation`) when another
-   // window already has a popup of this kind; it then returns null.
+@@ -154,8 +154,7 @@ class OmniboxPopupPresenterBase
+   // skips prewarming (`kEager`, `kAfterWindowPresentation`,
+   // `kAfterFirstTabPaint`) when another window already has a popup of this
+   // kind; it then returns null.
 -  // Otherwise returns null only for unit-test presenters without WebUI
 -  // content.
 +  // Also returns null for a suppressed Zan popup or a test without WebUI.
    OmniboxPopupWebUIBaseContent* GetOrCreateWebUIContent(CreationReason reason);
  
    // OmniboxPopupWebUIPoolHost:
-@@ -382,6 +381,7 @@ class OmniboxPopupPresenterBase
+@@ -395,6 +394,7 @@ class OmniboxPopupPresenterBase
                                               bool is_first_show);
  
    LocationBar* location_bar() const { return location_bar_.get(); }
@@ -586,10 +586,10 @@ index b4f062ca7e65a61541c1581f08b8ae1d47016a95..c8b8bb542ec3ba84201534c6498cd303
    OmniboxController* controller() const { return controller_.get(); }
  
 diff --git a/chrome/browser/ui/views/omnibox/omnibox_popup_aim_presenter.cc b/chrome/browser/ui/views/omnibox/omnibox_popup_aim_presenter.cc
-index 18b9744563ea9522aba8df9586b4d537232936e4..b8407f003a984d0d24faebc64c578cf065d14bc9 100644
+index 77a463f1cc9c0953859946b29fa7e88ac210141c..59e679f295ee7661ba09f53e9b23ae6acfaabbd0 100644
 --- a/chrome/browser/ui/views/omnibox/omnibox_popup_aim_presenter.cc
 +++ b/chrome/browser/ui/views/omnibox/omnibox_popup_aim_presenter.cc
-@@ -39,6 +39,9 @@ OmniboxPopupAimPresenter::OmniboxPopupAimPresenter(
+@@ -43,6 +43,9 @@ OmniboxPopupAimPresenter::OmniboxPopupAimPresenter(
  OmniboxPopupAimPresenter::~OmniboxPopupAimPresenter() = default;
  
  void OmniboxPopupAimPresenter::Show() {
@@ -599,7 +599,7 @@ index 18b9744563ea9522aba8df9586b4d537232936e4..b8407f003a984d0d24faebc64c578cf0
    const bool was_shown = IsShown();
    OmniboxPopupPresenterBase::Show();
    if (!was_shown && IsShown()) {
-@@ -70,6 +73,9 @@ OmniboxPopupState OmniboxPopupAimPresenter::GetSharedPopupKind() const {
+@@ -74,6 +77,9 @@ OmniboxPopupState OmniboxPopupAimPresenter::GetSharedPopupKind() const {
  std::unique_ptr<OmniboxPopupWebUIBaseContent>
  OmniboxPopupAimPresenter::CreateWebUIContent(
      std::unique_ptr<WebUIContentsWrapperT<OmniboxPopupUI>> contents) {
