@@ -154,6 +154,8 @@ void TestFilterSelectionForSource() {
       true,
       true,
       true,
+      true,
+      true,
   };
 
   // Arc keeps every category intact.
@@ -161,9 +163,10 @@ void TestFilterSelectionForSource() {
   assert(arc_sel.core.spaces && arc_sel.core.favorites && arc_sel.core.bookmarks);
   assert(arc_sel.core.archive && arc_sel.core.settings && arc_sel.core.boosts);
   assert(arc_sel.core.atc_rules && arc_sel.core.search_engines);
-  assert(arc_sel.history && arc_sel.passwords && arc_sel.cookies);
+  assert(arc_sel.history && arc_sel.passwords && arc_sel.addresses && arc_sel.cookies);
 
-  // Non-Arc strips Arc-proprietary categories and keeps bookmarks, settings, history, passwords, cookies.
+  // Non-Arc Chromium strips Arc-proprietary categories and keeps bookmarks, settings, history, passwords, addresses,
+  // search engines, and site data.
   const BrowserSource* chrome = FindSource("chrome");
   assert(chrome != nullptr);
   const Selection chrome_sel = FilterSelectionForSource(*chrome, all);
@@ -172,11 +175,12 @@ void TestFilterSelectionForSource() {
   assert(!chrome_sel.core.archive);
   assert(!chrome_sel.core.boosts);
   assert(!chrome_sel.core.atc_rules);
-  assert(!chrome_sel.core.search_engines);
+  assert(chrome_sel.core.search_engines);
   assert(chrome_sel.core.bookmarks);
   assert(chrome_sel.core.settings);
   assert(chrome_sel.history);
   assert(chrome_sel.passwords);
+  assert(chrome_sel.addresses);
   assert(chrome_sel.cookies);
 
   const Kinds arc_preview = PreviewKindsForSource(DefaultSource());
@@ -184,17 +188,17 @@ void TestFilterSelectionForSource() {
 
   const Kinds chrome_preview = PreviewKindsForSource(*chrome);
   assert(!chrome_preview.spaces && !chrome_preview.favorites && !chrome_preview.archive);
-  assert(!chrome_preview.boosts && !chrome_preview.atc_rules && !chrome_preview.search_engines);
+  assert(!chrome_preview.boosts && !chrome_preview.atc_rules && chrome_preview.search_engines);
   assert(chrome_preview.bookmarks && chrome_preview.settings);
 
-  // Firefox-family sources keep bookmarks, history, passwords, cookies, and localStorage (IndexedDB excluded).
+  // Firefox-family sources keep bookmarks, history, passwords, cookies, and localStorage (addresses/search engines/IDB excluded).
   const BrowserSource* firefox = FindSource("firefox");
   assert(firefox != nullptr);
   const Selection ff_sel = FilterSelectionForSource(*firefox, all);
   assert(!ff_sel.core.spaces && !ff_sel.core.favorites && !ff_sel.core.archive && !ff_sel.core.settings);
   assert(!ff_sel.core.boosts && !ff_sel.core.atc_rules && !ff_sel.core.search_engines);
   assert(ff_sel.core.bookmarks && ff_sel.history && ff_sel.passwords && ff_sel.cookies && ff_sel.local_storage);
-  assert(!ff_sel.indexed_db);
+  assert(!ff_sel.addresses && !ff_sel.indexed_db);
 
   const Kinds ff_preview = PreviewKindsForSource(*firefox);
   assert(ff_preview.bookmarks && !ff_preview.settings && !ff_preview.spaces);

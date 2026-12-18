@@ -62,6 +62,7 @@ pub struct ArcCounts {
   pub settings : Int
   pub history : Int
   pub passwords : Int
+  pub addresses : Int
   pub cookies : Int
   pub local_storage_sites : Int
   pub indexed_db_sites : Int
@@ -113,6 +114,9 @@ pub struct ArcImport {
   pub history_error : String
   pub site_permissions_error : String
   pub spaces_error : String
+  pub addresses_existing : Int
+  pub addresses_error : String
+  pub search_engines_error : String
   ///| Set as the default browser: 0 not asked, 1 asking, 2 done, 3 Windows' settings opened for it, 4 not yet (a Mac's
   ///| question said no to: it can be asked again).
   pub made_default : Int
@@ -130,7 +134,7 @@ pub struct ArcImport {
   pub picked_profile_id : String
 }
 
-let arc_none : ArcCounts = ArcCounts::{ spaces: 0, pinned: 0, favorites: 0, archived: 0, bookmarks: 0, settings: 0, history: 0, passwords: 0, cookies: 0, local_storage_sites: 0, indexed_db_sites: 0, site_data_sites: 0, site_permissions: 0, boosts: 0, atc: 0, engines: 0 }
+let arc_none : ArcCounts = ArcCounts::{ spaces: 0, pinned: 0, favorites: 0, archived: 0, bookmarks: 0, settings: 0, history: 0, passwords: 0, addresses: 0, cookies: 0, local_storage_sites: 0, indexed_db_sites: 0, site_data_sites: 0, site_permissions: 0, boosts: 0, atc: 0, engines: 0 }
 
 pub fn arc_import_idle() -> ArcImport {
   ArcImport::{
@@ -139,13 +143,13 @@ pub fn arc_import_idle() -> ArcImport {
     cookies_skipped: 0, cookies_skipped_app_bound: 0, cookies_skipped_container: 0, cookies_error: "", local_storage_available: false,
     local_storage_entries: 0, local_storage_skipped: 0, local_storage_error: "", local_storage_limit_reached: false,
     local_storage_legacy: false, indexed_db_available: false, indexed_db_skipped: 0, indexed_db_non_default_skipped: 0, indexed_db_error: "",
-    indexed_db_limit_reached: false, bookmarks_error: "", history_error: "", site_permissions_error: "", spaces_error: "", made_default: 0,
+    indexed_db_limit_reached: false, bookmarks_error: "", history_error: "", site_permissions_error: "", spaces_error: "", addresses_existing: 0, addresses_error: "", search_engines_error: "", made_default: 0,
     source_id: "arc", source_name: "Arc", source_family: "chromium", profile_id: "", profile_name: "", has_arc_data: true,
     keychain_service: "Arc Safe Storage", sources: [], picked_source_id: "", picked_profile_id: "",
   }
 }
 
-let arc_kw : String = "general import from another browser arc chrome edge brave vivaldi opera dia firefox; import…; browser migrate move switch pinned tabs bookmarks favorites history passwords cookies site data localstorage indexeddb site permissions extensions archive preferences"
+let arc_kw : String = "general import from another browser arc chrome edge brave vivaldi opera dia firefox; import…; browser migrate move switch pinned tabs bookmarks favorites history passwords addresses autofill search engines cookies site data localstorage indexeddb site permissions extensions archive preferences"
 
 pub fn arc_import_matches(store : SidebarStore, query : String) -> Bool {
   !store.is_off_the_record.get() && shell_ui::shell_settings_matches_filter(query, arc_kw)
@@ -155,6 +159,7 @@ pub fn arc_import_matches(store : SidebarStore, query : String) -> Bool {
 let arc_kinds : Array[(String, String, String)] = [
   ("spaces", "Spaces & Tabs", shell_ui::ICON_LAYERS), ("bookmarks", "Bookmarks", shell_ui::ICON_BOOKMARK),
   ("history", "History", shell_ui::ICON_CLOCK), ("passwords", "Passwords", shell_ui::ICON_LOCK),
+  ("addresses", "Addresses", shell_ui::ICON_USER),
   ("cookies", "Site Data", shell_ui::ICON_GLOBE), ("sitePermissions", "Site Permissions", shell_ui::ICON_SHIELD),
   ("favorites", "Favorites", shell_ui::ICON_STAR),
   ("archive", "Archive & Settings", shell_ui::ICON_ARCHIVE), ("extras", "Boosts & Rules", shell_ui::ICON_ZAP),
@@ -203,18 +208,26 @@ fn arc_kinds_for_source(a : ArcImport) -> Array[(String, String, String)] {
       ("bookmarks", "Bookmarks", shell_ui::ICON_BOOKMARK),
       ("history", "History", shell_ui::ICON_CLOCK),
       ("passwords", "Passwords", shell_ui::ICON_LOCK),
-      ("cookies", "Site Data", shell_ui::ICON_GLOBE),
     ]
+    if a.held.addresses > 0 || a.addresses_error != "" {
+      out.push(("addresses", "Addresses", shell_ui::ICON_USER))
+    }
+    out.push(("cookies", "Site Data", shell_ui::ICON_GLOBE))
     if a.held.site_permissions > 0 || a.site_permissions_error != "" {
       out.push(("sitePermissions", "Site Permissions", shell_ui::ICON_SHIELD))
     }
     out.push(("archive", "Settings", shell_ui::ICON_SETTINGS))
+    if a.held.engines > 0 || a.search_engines_error != "" {
+      out.push(("extras", "Search Engines", shell_ui::ICON_SEARCH))
+    }
     return out
   }
   let out : Array[(String, String, String)] = []
   for k in arc_kinds {
+    if k.0 == "addresses" && a.held.addresses == 0 && a.addresses_error == "" { continue }
     if k.0 == "sitePermissions" && a.held.site_permissions <= 0 && a.site_permissions_error == "" { continue }
-    if k.0 != "extras" || arc_kind_count(a.held, k.0) > 0 { out.push(k) }
+    if k.0 == "extras" && arc_kind_count(a.held, k.0) == 0 && a.search_engines_error == "" { continue }
+    out.push(k)
   }
   out
 }
@@ -224,8 +237,8 @@ fn arc_kind_allowed(has_arc_data : Bool, family : String, source_id : String, ke
     if source_id == "zen" && (key == "spaces" || key == "favorites") { return true }
     return key == "bookmarks" || key == "history" || key == "passwords" || key == "cookies"
   }
-  has_arc_data || key == "bookmarks" || key == "history" || key == "passwords" || key == "cookies" ||
-    key == "sitePermissions" || key == "archive"
+  has_arc_data || key == "bookmarks" || key == "history" || key == "passwords" || key == "addresses" ||
+    key == "cookies" || key == "sitePermissions" || key == "archive" || key == "extras"
 }
 
 fn arc_has_multiple_choices(sources : Array[ImportSource]) -> Bool {
@@ -244,7 +257,7 @@ fn arc_num(n : Int) -> String {
 }
 
 fn arc_plural(n : Int, one : String) -> String {
-  arc_num(n) + " " + one + (if n == 1 { "" } else { "s" })
+  arc_num(n) + " " + one + (if n == 1 { "" } else if one.ends_with("s") { "es" } else { "s" })
 }
 
 fn arc_site_count(c : ArcCounts) -> Int {
@@ -253,7 +266,7 @@ fn arc_site_count(c : ArcCounts) -> Int {
 
 fn arc_kind_count(c : ArcCounts, key : String) -> Int {
   if key == "spaces" { c.spaces + c.pinned } else if key == "bookmarks" { c.bookmarks } else if key == "history" { c.history }
-  else if key == "passwords" { c.passwords } else if key == "cookies" { c.cookies + arc_site_count(c) }
+  else if key == "passwords" { c.passwords } else if key == "addresses" { c.addresses } else if key == "cookies" { c.cookies + arc_site_count(c) }
   else if key == "sitePermissions" { c.site_permissions }
   else if key == "favorites" { c.favorites } else if key == "archive" { c.archived + c.settings }
   else { c.boosts + c.atc + c.engines }
@@ -302,7 +315,7 @@ fn arc_is_idb_skipped(code : String) -> Bool {
 fn arc_has_category_reason_copy(code : String) -> Bool {
   code.starts_with("indexed_db_") || code.starts_with("local_storage_") || code.starts_with("cookies_") ||
     code.starts_with("bookmarks_") || code.starts_with("history_") || code.starts_with("passwords_") ||
-    code.starts_with("site_permissions_") || code.starts_with("spaces_")
+    code.starts_with("site_permissions_") || code.starts_with("spaces_") || code.starts_with("addresses_") || code.starts_with("search_engines_") || code == "search_not_ready"
 }
 
 fn arc_passwords_reason(code : String) -> String {
@@ -338,6 +351,36 @@ fn arc_spaces_sentence(code : String) -> String {
   if code == "spaces_permission_denied" { "Spaces were skipped because permission was denied." }
   else if code == "spaces_unsupported_format" { "Spaces were skipped because Zan doesn’t recognize this Zen data format." }
   else { "Spaces could not be imported." }
+}
+
+fn arc_addresses_reason(code : String) -> String {
+  if code == "addresses_permission_denied" { "Permission denied" }
+  else if code == "addresses_unsupported_version" { "Unsupported version" }
+  else if code == "addresses_read_failed" { "Addresses unreadable" }
+  else if code == "addresses_disabled" { "Addresses turned off in Zan" }
+  else if code == "addresses_unavailable" { "Not ready yet" }
+  else { "Not brought over" }
+}
+
+fn arc_search_engines_reason(code : String) -> String {
+  if code == "search_engines_permission_denied" { "Permission denied" }
+  else if code == "search_engines_unsupported_version" { "Unsupported version" }
+  else if code == "search_engines_read_failed" { "Search engines unreadable" }
+  else if code == "search_not_ready" { "Not ready yet" }
+  else { "Not brought over" }
+}
+
+fn arc_addresses_sentence(code : String) -> String {
+  if code == "addresses_permission_denied" { "Addresses were skipped because permission was denied." }
+  else if code == "addresses_unsupported_version" { "Addresses were skipped because Zan doesn’t recognize this browser’s data format." }
+  else if code == "addresses_disabled" { "Addresses were skipped because autofill is turned off in Zan." }
+  else { "Addresses could not be imported." }
+}
+
+fn arc_search_engines_sentence(code : String) -> String {
+  if code == "search_engines_permission_denied" { "Search engines were skipped because permission was denied." }
+  else if code == "search_engines_unsupported_version" { "Search engines were skipped because Zan doesn’t recognize this browser’s data format." }
+  else { "Search engines could not be imported." }
 }
 
 fn arc_bookmarks_reason(code : String) -> String {
@@ -417,7 +460,7 @@ pub fn arc_summary(c : ArcCounts, most~ : Int = 9) -> String {
   let parts : Array[String] = []
   let mut more = false
   for p in [(c.spaces, "Space"), (c.pinned, "tab"), (c.favorites, "Favorite"), (c.bookmarks, "bookmark"), (c.history, "history item"),
-      (c.passwords, "password"), (c.cookies, "cookie"), (arc_site_count(c), "site"), (c.site_permissions, "site permission"), (c.archived, "archived tab"), (c.settings, "setting"), (c.boosts, "Boost"), (c.atc, "Air Traffic Control rule"),
+      (c.passwords, "password"), (c.addresses, "address"), (c.cookies, "cookie"), (arc_site_count(c), "site"), (c.site_permissions, "site permission"), (c.archived, "archived tab"), (c.settings, "setting"), (c.boosts, "Boost"), (c.atc, "Air Traffic Control rule"),
       (c.engines, "search engine")] {
     if p.0 > 0 && parts.length() == most { more = true }
     if p.0 > 0 && parts.length() < most { parts.push(arc_plural(p.0, p.1)) }
@@ -460,7 +503,7 @@ fn arc_outcome(store : SidebarStore, a : ArcImport) -> Int {
   if arc_summary(a.counts) == "" { return 2 }
   if a.error != "" || a.pw_primary_password || a.pw_legacy || a.pw_error != "" || a.cookies_denied || a.cookies_error != "" ||
       a.local_storage_error != "" || a.indexed_db_error != "" || a.bookmarks_error != "" || a.history_error != "" ||
-      a.site_permissions_error != "" || a.spaces_error != "" { return 1 }
+      a.site_permissions_error != "" || a.spaces_error != "" || a.addresses_error != "" || a.search_engines_error != "" { return 1 }
   for k in arc_kinds { let w = arc_word(store, k.0); if w == "error" || w == "denied" { return 1 } }
   0
 }
@@ -478,6 +521,7 @@ struct ArcRunParams {
   bookmarks : Bool
   history : Bool
   passwords : Bool
+  addresses : Bool
   cookies : Bool
   #json(rename = "localStorage")
   local_storage : Bool
@@ -503,6 +547,7 @@ struct ArcRunSourceParams {
   bookmarks : Bool
   history : Bool
   passwords : Bool
+  addresses : Bool
   cookies : Bool
   #json(rename = "localStorage")
   local_storage : Bool
@@ -577,7 +622,7 @@ fn arc_run(store : SidebarStore, skip_keychain : Bool) -> Unit {
   let payload = if a.source_id == "arc" && a.profile_id == "" {
     json::to_string(ArcRunParams::{
       spaces: on("spaces"), favorites: on("favorites"), bookmarks: on("bookmarks"), history: on("history"),
-      passwords: on("passwords"), cookies: run_ck, local_storage: run_ls, indexed_db: run_idb, site_permissions: run_sp,
+      passwords: on("passwords"), addresses: on("addresses"), cookies: run_ck, local_storage: run_ls, indexed_db: run_idb, site_permissions: run_sp,
       archive: on("archive") && a.held.archived > 0, settings: on("archive") && a.held.settings > 0,
       boosts: on("extras") && a.held.boosts > 0, atc_rules: on("extras") && a.held.atc > 0,
       search_engines: on("extras") && a.held.engines > 0,
@@ -586,7 +631,7 @@ fn arc_run(store : SidebarStore, skip_keychain : Bool) -> Unit {
     json::to_string(ArcRunSourceParams::{
       source: a.source_id, profile: a.profile_id,
       spaces: on("spaces"), favorites: on("favorites"), bookmarks: on("bookmarks"), history: on("history"),
-      passwords: on("passwords"), cookies: run_ck, local_storage: run_ls, indexed_db: run_idb, site_permissions: run_sp,
+      passwords: on("passwords"), addresses: on("addresses"), cookies: run_ck, local_storage: run_ls, indexed_db: run_idb, site_permissions: run_sp,
       archive: on("archive") && a.held.archived > 0, settings: on("archive") && a.held.settings > 0,
       boosts: on("extras") && a.held.boosts > 0, atc_rules: on("extras") && a.held.atc > 0,
       search_engines: on("extras") && a.held.engines > 0,
@@ -597,7 +642,7 @@ fn arc_run(store : SidebarStore, skip_keychain : Bool) -> Unit {
     cookies_denied: false, cookies_skipped_keychain: ck_skipped_kc, cookies_skipped: 0, cookies_skipped_app_bound: 0,
     cookies_skipped_container: 0, cookies_error: "", local_storage_entries: 0, local_storage_skipped: 0, local_storage_error: "",
     local_storage_limit_reached: false, local_storage_legacy: false, indexed_db_skipped: 0, indexed_db_non_default_skipped: 0,
-    indexed_db_error: "", indexed_db_limit_reached: false, bookmarks_error: "", history_error: "", site_permissions_error: "", spaces_error: "" },
+    indexed_db_error: "", indexed_db_limit_reached: false, bookmarks_error: "", history_error: "", site_permissions_error: "", spaces_error: "", addresses_existing: 0, addresses_error: "", search_engines_error: "" },
     "arcImportRun", payload)
 }
 
@@ -673,6 +718,7 @@ pub fn arc_import_reply(store : SidebarStore, method : String, ok : Bool, payloa
     // (a look's passwords/cookies that cannot come over, `*Available` false, count as none)
     passwords: if method != "arcImportRun" && json::as_bool(json::obj_get(v, "passwordsAvailable").unwrap_or(json::JsonValue::JNull)) == Some(false) { 0 }
       else { arc_count(v, "passwords") },
+    addresses: arc_count(v, "addresses"),
     cookies: if method != "arcImportRun" && json::as_bool(json::obj_get(v, "cookiesAvailable").unwrap_or(json::JsonValue::JNull)) == Some(false) { 0 }
       else { arc_count(v, "cookies") },
     local_storage_sites: arc_count(v, "localStorageSites"),
@@ -704,6 +750,9 @@ pub fn arc_import_reply(store : SidebarStore, method : String, ok : Bool, payloa
     let hist_error = said("historyError")
     let sp_error = said("sitePermissionsError")
     let spaces_error = said("spacesError")
+    let addr_error = said("addressesError")
+    let addr_existing = arc_count(v, "addressesExisting")
+    let se_error = said("searchEnginesError")
     let ck_partial_err = cookies_error != "" && !cookies_denied
     let idb_skipped = arc_is_idb_skipped(idb_error)
     let idb_hard_err = idb_error != "" && !idb_skipped
@@ -720,6 +769,8 @@ pub fn arc_import_reply(store : SidebarStore, method : String, ok : Bool, payloa
           else if k.0 == "bookmarks" && bm_error != "" { "error" }
           else if k.0 == "history" && hist_error != "" { "error" }
           else if k.0 == "sitePermissions" && sp_error != "" { "error" }
+          else if k.0 == "addresses" && addr_error != "" { "error" }
+          else if k.0 == "extras" && se_error != "" { "error" }
           else if !ok && arc_kind_count(counts, k.0) == 0 { "error" }
           else { "done" })
       }
@@ -736,6 +787,7 @@ pub fn arc_import_reply(store : SidebarStore, method : String, ok : Bool, payloa
       indexed_db_non_default_skipped: arc_count(v, "indexedDbNonDefaultSkipped"),
       indexed_db_error: idb_error, indexed_db_limit_reached: idb_limit,
       bookmarks_error: bm_error, history_error: hist_error, site_permissions_error: sp_error, spaces_error,
+      addresses_existing: addr_existing, addresses_error: addr_error, search_engines_error: se_error,
     })
   } else if !ok && code == "pick_cancelled" {
     store.arc_import.set(ArcImport::{ ..cur, phase: if arc_summary(cur.held) != "" { ARC_FOUND } else { ARC_MISSING } })
@@ -789,6 +841,8 @@ pub fn arc_import_reply(store : SidebarStore, method : String, ok : Bool, payloa
     let bm_err = said("bookmarksError")
     let hist_err = said("historyError")
     let sp_err = said("spacesError")
+    let addr_err = said("addressesError")
+    let se_err = said("searchEnginesError")
     store.arc_off.set([])
     store.arc_ext_off.set([])
     store.arc_import.set(ArcImport::{
@@ -802,6 +856,7 @@ pub fn arc_import_reply(store : SidebarStore, method : String, ok : Bool, payloa
       indexed_db_available: idb_available, indexed_db_error: said("indexedDbError"),
       bookmarks_error: bm_err, history_error: hist_err, pw_error: said("passwordsError"),
       site_permissions_error: said("sitePermissionsError"), spaces_error: sp_err,
+      addresses_existing: 0, addresses_error: addr_err, search_engines_error: se_err,
       sources, picked_source_id, picked_profile_id,
     })
   }
@@ -985,7 +1040,7 @@ fn arc_page(left : view::View, when : () -> Bool, title : () -> String, line : (
       body(b)
     })
     let _ = page.box(fn(f : view::View) -> Unit {
-      let _ = f.row(true).gap(10.0).lines_up(Some(view::Along::Middle))
+      let _ = f.row(true).gap(10.0).lines_up(Some(view::Along::Middle)).shrink(0.0)
       foot(f)
     })
   })
@@ -1254,7 +1309,7 @@ pub fn build_arc_import_modal(root : view::View, store : SidebarStore, open : ()
           arc_art_side(art, store, fn() { w() - lw() + 40.0 }, h)
         })
         let _ = c.box(fn(left : view::View) -> Unit {
-          let _ = left.width(view::Live::By(fn() { Some(lw()) })).shrink(0.0).padding((36.0, 44.0, 36.0, 26.0))
+          let _ = left.width(view::Live::By(fn() { Some(lw()) })).height(view::Live::By(fn() { Some(h()) })).min_height(0.0).shrink(0.0).padding((36.0, 44.0, 36.0, 26.0))
           arc_steps(left, store, close_now)
         })
         c.show(fn() { !busy() }, at_once=true, fn(x : view::View) -> Unit {
@@ -1336,7 +1391,7 @@ fn arc_steps(left : view::View, store : SidebarStore, close : () -> Unit) -> Uni
     b.show(fn() { st().phase == ARC_FOUND }, at_once=true, fn(g0 : view::View) -> Unit {
       let _ = g0.fill()
       let kinds = signals::untracked(fn() { arc_kinds_for_source(st()) })
-      let _ = ui::scroll_box(g0, fn(g : view::View) -> Unit {
+      let _ = shell_ui::shell_scroll_box(g0, fn(g : view::View) -> Unit {
       let _ = g.grid(fn() { kinds.length() }, min_col_w=150.0, gap=8.0, max_cols=2, fn(cell : view::View, i : Int) -> Unit {
         let k = kinds[i]
         // (what the source holds stays as found while it shows; the pill reads its own switch alone)
@@ -1350,6 +1405,8 @@ fn arc_steps(left : view::View, store : SidebarStore, close : () -> Unit) -> Uni
         let pw_scan_err = if k.0 == "passwords" { signals::untracked(fn() { st().pw_error }) } else { "" }
         let sp_scan_err = if k.0 == "sitePermissions" { signals::untracked(fn() { st().site_permissions_error }) } else { "" }
         let spaces_scan_err = if k.0 == "spaces" { signals::untracked(fn() { st().spaces_error }) } else { "" }
+        let addr_scan_err = if k.0 == "addresses" { signals::untracked(fn() { st().addresses_error }) } else { "" }
+        let se_scan_err = if k.0 == "extras" { signals::untracked(fn() { st().search_engines_error }) } else { "" }
         let under = if none {
           if scan_err != "" { arc_cookie_reason(scan_err) }
           else if ls_scan_err != "" { arc_ls_reason(ls_scan_err) }
@@ -1359,6 +1416,8 @@ fn arc_steps(left : view::View, store : SidebarStore, close : () -> Unit) -> Uni
           else if pw_scan_err != "" { arc_passwords_reason(pw_scan_err) }
           else if sp_scan_err != "" { arc_site_perms_reason(sp_scan_err) }
           else if spaces_scan_err != "" { arc_spaces_reason(spaces_scan_err) }
+          else if addr_scan_err != "" { arc_addresses_reason(addr_scan_err) }
+          else if se_scan_err != "" { arc_search_engines_reason(se_scan_err) }
           else { "None found" }
         } else if k.0 == "cookies" { "Stay signed in" }
         else { arc_kind_value(c, k.0) }
@@ -1421,7 +1480,7 @@ fn arc_steps(left : view::View, store : SidebarStore, close : () -> Unit) -> Uni
     for k in signals::untracked(fn() { arc_kinds_for_source(st()) }) {
       if signals::untracked(fn() { arc_on(store, st(), k.0) }) { picked.push(k) }
     }
-    let _ = ui::scroll_box(b, fn(sc : view::View) -> Unit {
+    let _ = shell_ui::shell_scroll_box(b, fn(sc : view::View) -> Unit {
     let _ = sc.grid(fn() { picked.length() }, min_col_w=150.0, gap=8.0, max_cols=2, fn(cell : view::View, i : Int) -> Unit {
       let k = picked[i]
       let status = fn() { arc_word(store, k.0) }
@@ -1477,6 +1536,8 @@ fn arc_steps(left : view::View, store : SidebarStore, close : () -> Unit) -> Uni
           else if s == "error" && k.0 == "bookmarks" && a.bookmarks_error != "" { arc_bookmarks_reason(a.bookmarks_error) }
           else if s == "error" && k.0 == "history" && a.history_error != "" { arc_history_reason(a.history_error) }
           else if s == "error" && k.0 == "sitePermissions" && a.site_permissions_error != "" { arc_site_perms_reason(a.site_permissions_error) }
+          else if s == "error" && k.0 == "addresses" && a.addresses_error != "" { arc_addresses_reason(a.addresses_error) }
+          else if s == "error" && k.0 == "extras" && a.search_engines_error != "" { arc_search_engines_reason(a.search_engines_error) }
           else if s == "error" { "Not brought over" }
           else if s == "done" && k.0 == "passwords" && a.pw_skipped > 0 {
             value() + " · " + arc_num(a.pw_skipped) + (if a.source_family == "firefox" { " could not be read" } else { " skipped" })
@@ -1607,8 +1668,10 @@ fn arc_steps(left : view::View, store : SidebarStore, close : () -> Unit) -> Uni
     let hist = if a.history_error != "" { " " + arc_history_sentence(a.history_error) } else { "" }
     let sp = if a.site_permissions_error != "" { " " + arc_site_perms_sentence(a.site_permissions_error) } else { "" }
     let spaces_msg = if a.spaces_error != "" { " " + arc_spaces_sentence(a.spaces_error) } else { "" }
-    let head = if s != "" { "Imported " + s + "." } else if spaces_msg == "" && pw == "" && ck == "" && ck_container == "" && ls == "" && idb == "" && bm == "" && hist == "" && sp == "" { "Zan is ready when you are." } else { "" }
-    (head + spaces_msg + pw + ck + ls + idb + bm + hist + sp + ck_container).trim()
+    let addr = if a.addresses_error != "" { " " + arc_addresses_sentence(a.addresses_error) } else { "" }
+    let se = if a.search_engines_error != "" { " " + arc_search_engines_sentence(a.search_engines_error) } else { "" }
+    let head = if s != "" { "Imported " + s + "." } else if spaces_msg == "" && pw == "" && ck == "" && ck_container == "" && ls == "" && idb == "" && bm == "" && hist == "" && sp == "" && addr == "" && se == "" { "Zan is ready when you are." } else { "" }
+    (head + spaces_msg + pw + addr + ck + ls + idb + sp + bm + hist + se + ck_container).trim()
   }, fn(b : view::View) -> Unit {
     b.show(fn() { !st().is_default }, at_once=true, fn(r : view::View) -> Unit {
       let set = fn() { st().made_default == 2 }

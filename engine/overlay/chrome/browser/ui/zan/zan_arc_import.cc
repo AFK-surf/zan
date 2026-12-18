@@ -21,6 +21,7 @@
 #include "chrome/browser/browser_process.h"
 #include "chrome/browser/profiles/profile.h"
 #include "chrome/browser/ui/select_file_policy/chrome_select_file_policy.h"
+#include "chrome/browser/ui/zan/zan_arc_import_autofill.h"
 #include "chrome/browser/ui/zan/zan_arc_import_cookies.h"
 #include "chrome/browser/ui/zan/zan_arc_import_extra.h"
 #include "chrome/browser/ui/zan/zan_arc_import_extra_policy.h"
@@ -54,6 +55,7 @@ struct ZanArcImport::Scan {
   std::string spaces_error;
   std::vector<arc::Bookmark> bookmarks;
   std::string bookmarks_error;
+  std::string search_engines_error;
   std::vector<arc::Pref> prefs;
   base::DictValue extras;  // history, extensions and platform capabilities
 };
@@ -141,7 +143,8 @@ bool ProfileHasData(const base::FilePath& profile_path) {
   if (base::IsLink(profile_path) || !base::DirectoryExists(profile_path)) return false;
   for (const auto* file : {FILE_PATH_LITERAL("Bookmarks"), FILE_PATH_LITERAL("History"),
                            FILE_PATH_LITERAL("Login Data"), FILE_PATH_LITERAL("Cookies"),
-                           FILE_PATH_LITERAL("Preferences"), FILE_PATH_LITERAL("Secure Preferences")}) {
+                           FILE_PATH_LITERAL("Web Data"), FILE_PATH_LITERAL("Preferences"),
+                           FILE_PATH_LITERAL("Secure Preferences")}) {
     const base::FilePath p = profile_path.Append(file);
     if (!base::IsLink(p) && base::PathExists(p)) return true;
   }
@@ -310,7 +313,7 @@ std::unique_ptr<ZanArcImport::Scan> ReadScan(const arc::BrowserSource* source,
       }
     }
     scan->prefs = ReadSafePrefs(user_data.Append(FILE_PATH_LITERAL("Default")));
-    if (extras) scan->extras = ReadArcExtras(*source, root, "");
+    if (extras) scan->extras = ReadArcExtras(*source, root, "", quiet);
     return scan;
   }
 
@@ -362,7 +365,10 @@ std::unique_ptr<ZanArcImport::Scan> ReadScan(const arc::BrowserSource* source,
     if (auto marks = ReadArcJson(bm_file)) arc::AddBookmarks(*marks, seen, scan->bookmarks);
   }
   scan->prefs = ReadSafePrefs(profile_path);
-  if (extras) scan->extras = ReadArcExtras(*source, root, profile_dir);
+  if (kinds.search_engines && !quiet) {
+    scan->search_engines_error = ReadChromiumSearchEngines(*source, root, profile_dir, scan->assets.engines);
+  }
+  if (extras) scan->extras = ReadArcExtras(*source, root, profile_dir, quiet);
   return scan;
 }
 
@@ -454,6 +460,7 @@ void Answer(ZanArcImport::ReplyCallback reply, std::unique_ptr<ZanArcImport::Sca
                    .Set("settings", n(scan->prefs.size())));
   if (!scan->bookmarks_error.empty()) counts.Set("bookmarksError", scan->bookmarks_error);
   if (!scan->spaces_error.empty()) counts.Set("spacesError", scan->spaces_error);
+  if (!scan->search_engines_error.empty()) counts.Set("searchEnginesError", scan->search_engines_error);
   if (!scan->detected_sources.empty()) counts.Set("sources", std::move(scan->detected_sources));
   scan->assets.Count(counts);
   std::move(reply).Run(true, base::Value(std::move(counts)));
@@ -639,7 +646,7 @@ void ZanArcImport::Handle(const std::string& method, const base::DictValue& para
     run_source_ = target;
     run_profile_dir_ = profile_dir;
     Begin(selection.core, selection.history, selection.passwords, selection.cookies, selection.local_storage,
-          selection.indexed_db, selection.site_permissions);
+          selection.indexed_db, selection.site_permissions, selection.addresses);
     auto run = base::BindOnce(&ZanArcImport::Run, weak_factory_.GetWeakPtr(), selection.core, profile_id,
                               favorites.Clone(),
                               base::BindOnce(&ZanArcImport::AfterCore, weak_factory_.GetWeakPtr(), std::move(reply)));
@@ -781,8 +788,14 @@ void ZanArcImport::Run(arc::Kinds kinds, std::string profile_id,
                                                  .Set("bookmarks", std::max(marks, 0)).Set("settings", applied));
   base::DictValue own = Upserts("folders", std::move(folders), "archivedTabs", std::move(archived));
   auto global = Upserts("spaces", std::move(spaces));
-  if (!scan->assets.Apply(profile, global, own, state->data))
+  const bool search_ok = scan->assets.Apply(profile, global, own, state->data);
+  if (kinds.search_engines && !scan->search_engines_error.empty()) {
+    Failed(state->data, "searchEngines", scan->search_engines_error);
+    state->data.Set("searchEnginesError", scan->search_engines_error);
+  } else if (!search_ok) {
     Failed(state->data, "searchEngines", "search_not_ready");
+    state->data.Set("searchEnginesError", "search_not_ready");
+  }
   if ((kinds.spaces || kinds.favorites) && !scan->spaces_error.empty()) {
     if (kinds.spaces) Failed(state->data, "spaces", scan->spaces_error);
     if (kinds.favorites) Failed(state->data, "favorites", scan->spaces_error);

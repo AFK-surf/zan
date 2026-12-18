@@ -170,6 +170,7 @@ extra_cc_srcs = {
     "peek_motion_policy_test.cc": [f"{root}/engine/overlay/chrome/browser/ui/zan/zan_peek_motion_policy.cc"],
 }
 extra_cc_libs = {
+    "arc_import_autofill_policy_test.cc": ["-lsqlite3"],
     "arc_import_cookies_policy_test.cc": ["-lsqlite3"],
     "arc_import_firefox_policy_test.cc": ["-lsqlite3"],
     "arc_import_firefox_passwords_policy_test.cc": ["-lsqlite3"],
@@ -303,6 +304,10 @@ else
   if [ "$STEPS" = macos ]; then
     (
       set -euo pipefail
+      "${CXX:-clang++}" -std=c++20 -Wall -Wextra -Werror -Wunsafe-buffer-usage -fsanitize=address,undefined \
+        -fno-omit-frame-pointer -I"$ROOT/engine/overlay" "$ROOT/ui/scripts/arc_import_autofill_policy_test.cc" \
+        -lsqlite3 -o "$SELF_DIR/arc_import_autofill_policy_test"
+      "$SELF_DIR/arc_import_autofill_policy_test"
       "${CXX:-clang++}" -std=c++20 -Wall -Wextra -Werror -Wunsafe-buffer-usage -fsanitize=address,undefined \
         -fno-omit-frame-pointer -I"$ROOT/engine/overlay" "$ROOT/ui/scripts/arc_import_cookies_policy_test.cc" \
         -lsqlite3 -o "$SELF_DIR/arc_import_cookies_policy_test"
