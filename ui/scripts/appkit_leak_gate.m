@@ -35,7 +35,13 @@
 // Nothing passes by not being measured: a setting that is not a whole number in its range, a surface that does not
 // attach and a memory reading that fails each end the run with an error (which surface, which stretch).
 //
-// Settings (environment): ZAN_LEAK_LONG 0 or 1; ZAN_LEAK_WARM rounds before the first reading (100);
+// ZAN_LEAK_BOTH=1 judges both forms in one process: after the warm rounds, each surface is judged in the short form
+// (with its own second measurement) and, when it passes, at once in the long form on the same window (with its own
+// second measurement), so the long form pays no second start and no second warm-up; a surface over the short limit
+// is not measured in the long form. It cannot be combined with ZAN_LEAK_LONG, ZAN_LEAK_STRETCH or ZAN_LEAK_LIMIT_KB,
+// and it prints the short form's JSON line, then the long form's when a surface was measured in it.
+//
+// Settings (environment): ZAN_LEAK_BOTH 0 or 1; ZAN_LEAK_LONG 0 or 1; ZAN_LEAK_WARM rounds before the first reading (100);
 // ZAN_LEAK_STRETCH rounds a stretch, at least 1 (60, long 400); ZAN_LEAK_LIMIT_KB at least 1 (10, long 3);
 // ZAN_LEAK_SURFACE sidebar, overlay or toast to measure that one alone (unset: all three). Each surface is measured
 // the same way alone as among the three: its own window, its own warm rounds and stretches, and phys_footprint is
@@ -49,8 +55,8 @@
 // no window is made key, so nothing comes to the front or takes the keyboard.
 //
 // Usage: appkit_leak_gate <libzan_invar_shell.dylib>
-// Prints one JSON line last, and only when every surface was measured (the one named, or all three); exit 0 when each
-// is under the limit, 80 when one is over; 2 for a wrong usage or setting, 3 when the library does not load, 4 when a
+// Prints one JSON line last (with ZAN_LEAK_BOTH=1, the short form's and then the long form's), and only when every
+// surface was measured (the one named, or all three); exit 0 when each is under the limit, 80 when one is over; 2 for a wrong usage or setting, 3 when the library does not load, 4 when a
 // surface does not attach, 5 when the process's memory cannot be read.
 
 #include "zan_invar_abi.h"
@@ -95,7 +101,7 @@ static _Noreturn void die(int code, const char *fmt, ...) {
 static int selftest_kb, selftest_kind = KINDS, selftest_blind, readings;
 
 // The process's phys_footprint in KB, read before stretch 1 (`stretch` 0) or after stretch `stretch` of the first or
-// second measurement of a surface. A reading that fails ends the run: taken as 0 it made every slope 0, and a pass.
+// second measurement of a surface (with ZAN_LEAK_BOTH=1, the long form's are the third and fourth). A reading that fails ends the run: taken as 0 it made every slope 0, and a pass.
 static double footprint_kb(int kind, int measurement, int stretch) {
   task_vm_info_data_t info;
   mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
@@ -213,11 +219,42 @@ static double measure(NSWindow *win, int kind, NSString *snap, int stretch, int 
   return least;
 }
 
+// One form judged on a surface whose window has had its warm rounds: three stretches, three more when the smallest is
+// over `limit`; the surface's JSON member into `out` (and a FAIL line when it is over). Returns YES when it is over.
+static BOOL judge(NSWindow *win, int kind, NSString *snap, int stretch, double limit, int measurement, NSMutableString *out) {
+  double first[STRETCHES] = {0}, again[STRETCHES] = {0};
+  double least = measure(win, kind, snap, stretch, measurement, first);
+  // (over the limit: once more, and it fails only when it is over again)
+  BOOL retried = least > limit;
+  double least2 = retried ? measure(win, kind, snap, stretch, measurement + 1, again) : least;
+  BOOL over = least > limit && least2 > limit;
+  if (over) {
+    fprintf(stderr,
+            "FAIL: Leak gate: %s keeps at least %.1f KB a round once attached and detached, in every stretch "
+            "(%.1f %.1f %.1f, then %.1f %.1f %.1f; limit %.0f)\n",
+            kind_names[kind], least < least2 ? least : least2, first[0], first[1], first[2], again[0], again[1], again[2], limit);
+  }
+  [out appendFormat:@"%s\"%s\":{\"kb_per_round\":%.1f,\"stretches\":[%.1f,%.1f,%.1f]", out.length ? "," : "", kind_names[kind], least,
+                    first[0], first[1], first[2]];
+  if (retried) [out appendFormat:@",\"again\":[%.1f,%.1f,%.1f]", again[0], again[1], again[2]];
+  [out appendFormat:@",\"over\":%s}", over ? "true" : "false"];
+  return over;
+}
+
+static const char *nonempty_env(const char *name) {
+  const char *v = getenv(name);
+  return v && *v ? v : NULL;
+}
+
 int main(int argc, const char **argv) {
   @autoreleasepool {
     if (argc < 2) {
       fprintf(stderr, "Usage: %s <libzan_invar_shell.dylib>\n", argv[0]);
       return 2;
+    }
+    int is_both = env_int("ZAN_LEAK_BOTH", 0, 0, 1);
+    if (is_both && (nonempty_env("ZAN_LEAK_LONG") || nonempty_env("ZAN_LEAK_STRETCH") || nonempty_env("ZAN_LEAK_LIMIT_KB"))) {
+      die(2, "ZAN_LEAK_BOTH=1 cannot be combined with ZAN_LEAK_LONG, ZAN_LEAK_STRETCH or ZAN_LEAK_LIMIT_KB");
     }
     int is_long = env_int("ZAN_LEAK_LONG", 0, 0, 1);
     int warm = env_int("ZAN_LEAK_WARM", 100, 0, 100000), stretch = env_int("ZAN_LEAK_STRETCH", is_long ? 400 : 60, 1, 100000);
@@ -250,8 +287,10 @@ int main(int argc, const char **argv) {
     vt = (ZanInvarHostVtable){sizeof(vt), 0, on_invoke, on_drag_rects, NULL};
 
     static const NSSize sizes[KINDS] = {{240, 200}, {320, 160}, {360, 64}};
-    NSMutableString *out = [NSMutableString string];
-    BOOL ok = YES;
+    // (with ZAN_LEAK_BOTH=1, `stretch` and `limit` are the short form's; the long form's are these)
+    enum { LONG_STRETCH = 400, LONG_LIMIT_KB = 3 };
+    NSMutableString *out = [NSMutableString string], *out_long = [NSMutableString string];
+    BOOL ok = YES, ok_long = YES;
     for (int kind = 0; kind < KINDS; kind++) {
       if (only != KINDS && kind != only) continue;
       NSWindow *win = [[NSWindow alloc] initWithContentRect:NSMakeRect(40, 40, sizes[kind].width, sizes[kind].height)
@@ -266,27 +305,22 @@ int main(int argc, const char **argv) {
       [win orderBack:nil];
       NSString *snap = snapshot(kind);
       for (int k = 0; k < warm; k++) one_round(win, kind, snap);
-      double first[STRETCHES] = {0}, again[STRETCHES] = {0};
-      double least = measure(win, kind, snap, stretch, 1, first);
-      // (over the limit: once more, and it fails only when it is over again)
-      BOOL retried = least > limit;
-      double least2 = retried ? measure(win, kind, snap, stretch, 2, again) : least;
-      [win close];
-      BOOL over = least > limit && least2 > limit;
-      if (over) {
+      if (judge(win, kind, snap, stretch, limit, 1, out)) {
         ok = NO;
-        fprintf(stderr,
-                "FAIL: Leak gate: %s keeps at least %.1f KB a round once attached and detached, in every stretch "
-                "(%.1f %.1f %.1f, then %.1f %.1f %.1f; limit %.0f)\n",
-                kind_names[kind], least < least2 ? least : least2, first[0], first[1], first[2], again[0], again[1], again[2], limit);
+      } else if (is_both && judge(win, kind, snap, LONG_STRETCH, LONG_LIMIT_KB, 3, out_long)) {
+        // (the long form on the same window, warm and settled: only for a surface the short form passed, so one
+        // surface never has two FAIL lines)
+        ok_long = NO;
       }
-      [out appendFormat:@"%s\"%s\":{\"kb_per_round\":%.1f,\"stretches\":[%.1f,%.1f,%.1f]", out.length ? "," : "", kind_names[kind], least,
-                        first[0], first[1], first[2]];
-      if (retried) [out appendFormat:@",\"again\":[%.1f,%.1f,%.1f]", again[0], again[1], again[2]];
-      [out appendFormat:@",\"over\":%s}", over ? "true" : "false"];
+      [win close];
     }
     printf("{\"ok\":%s,\"limit_kb_per_round\":%.0f,\"warm\":%d,\"stretch\":%d,%s}\n", ok ? "true" : "false", limit, warm, stretch,
            out.UTF8String);
+    if (out_long.length) {
+      printf("{\"ok\":%s,\"limit_kb_per_round\":%d,\"warm\":%d,\"stretch\":%d,%s}\n", ok_long ? "true" : "false", LONG_LIMIT_KB,
+             warm, LONG_STRETCH, out_long.UTF8String);
+    }
+    ok = ok && ok_long;
     return ok ? 0 : 80;
   }
 }
