@@ -91,6 +91,10 @@ template<class T> auto BindRepeating(void (T::*method)(), T* target) {
 }
 }
 using BrowserWindowInterface = Browser;
+// The auto-PiP one-shot migration rides the same binding (auto_pip_host_test.py
+// exercises it); here it only has to reach every bound profile.
+std::map<Profile*, int> auto_pip_ensured;
+void EnsureAutoPipDefaultApplied(Profile* profile) { ++auto_pip_ensured[profile]; }
 KEY
 PROFILE_PREFS
 class ZanInvarSidebar {
@@ -137,6 +141,7 @@ int main(int argc, char** argv) {
   first.Start();
   peer.Start();
   separate.Start();
+  assert(auto_pip_ensured[&a] >= 2 && auto_pip_ensured[&b] >= 1);
   first.attached_to_host_view_ = peer.attached_to_host_view_ = true;
   if (string(argv[1]) == "save") {
     assert(!host.visible && !second.visible && !other.visible);

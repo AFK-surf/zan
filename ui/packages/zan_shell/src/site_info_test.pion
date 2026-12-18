@@ -421,7 +421,7 @@ test "Site Controls with Site Info V2 never outgrows its window: what lies betwe
         lg::set_dark(Some(dark))
         let t = ui::Tester::tree(fn(root) { build_sidebar_view(root, store) }, w=size.0, h=size.1, platform=3, keys=3, dark=dark, theme=lg::ui_theme, fanout_limit=64)
         let tag = "fits_\{size.0}x\{size.1}_\{dark}"
-        store.apply_snapshot(SidebarSnapshot::{ ..si_snapshot("https://mail.example/", security=si_mixed), active_site_permissions: [SitePermissionItem::{ key: "camera", state: "allow", in_use: true }], dark_mode: dark, has_dark_mode: true })
+        store.apply_snapshot(SidebarSnapshot::{ ..si_snapshot("https://mail.example/", security=si_mixed), active_site_permissions: [SitePermissionItem::{ key: "camera", state: "allow", in_use: true, is_non_default: true }], dark_mode: dark, has_dark_mode: true })
         t.run_for(200.0)
         si_open(t)
         store.handle_invoke_reply(si_last_id(ids, "getSiteDataSummary"), true, si_summary)

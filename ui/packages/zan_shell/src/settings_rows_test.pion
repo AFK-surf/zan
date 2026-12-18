@@ -221,6 +221,7 @@ test "Settings rows: each new entry asks the host for its own page, command or s
       ("all", "history", view::Role::Button, "Open History", "overlayClose:{}"),
       ("all", "Extensions", view::Role::Button, "Manage Extensions", "executeCommand:{\"command\":\"openExtensions\"}"),
       ("all", "Extensions", view::Role::Switch, "Pin Ad Blocker in the sidebar: On", "setExtensionPinned:{\"id\":\"ext-a\",\"pinned\":false}"),
+      ("all", "picture", view::Role::Switch, "Automatic Picture-in-Picture: On", "setAutoPipEnabled:{\"enabled\":false}"),
       ("about", "", view::Role::Button, "Source", "createTab:{\"url\":\"https://github.com/AFK-surf/zan\"}"),
       ("about", "", view::Role::Button, "Open-Source Notices", "createTab:{\"url\":\"chrome://credits\"}"),
       ("about", "", view::Role::Button, "Report an Issue", "createTab:{\"url\":\"https://github.com/AFK-surf/zan/issues/new\"}"),
@@ -398,6 +399,32 @@ test "Settings search: every card title and row name shown on each page, typed a
     }
     debug_assert(seen >= 20, "the walk must find Settings' titles (found \{seen})")
     debug_assert(missed.length() == 0, "typed as shown, these find nothing (\{missed.length()} of \{seen}):\n" + missed.join("\n"))
+  })
+}
+
+test "Settings rows: Automatic Picture-in-Picture follows the host's default, and Incognito/Guest windows do not show it" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let (t, store) = rows_open(19452, "all", calls=calls)
+    t.type_text("picture")
+    t.run_for(300.0)
+    t.draw()
+    debug_assert(store.auto_pip_enabled.get(), "an older host that sends no autoPipEnabled reads Zan's default On")
+    debug_assert(t.find("Media") is Some(_), "the Media card is found by \"picture\"")
+    let base = look_snapshot(false, "up-to-date", "all")
+    store.apply_snapshot(parse_snapshot_json(base.replace("\"windowId\":\"w-look\"", "\"windowId\":\"w-look\",\"autoPipEnabled\":false")))
+    t.run_for(300.0)
+    t.draw()
+    calls.clear()
+    t.click(view::Role::Switch, label="Automatic Picture-in-Picture: Off")
+    t.run_for(100.0)
+    debug_assert(calls.contains("setAutoPipEnabled:{\"enabled\":true}"), "Off turns it on: " + calls.join(" | "))
+    store.apply_snapshot(parse_snapshot_json(base.replace("\"windowId\":\"w-look\"", "\"windowId\":\"w-look\",\"isOffTheRecord\":true")))
+    t.run_for(400.0)
+    t.draw()
+    debug_assert(t.query(view::Role::Switch, label="Automatic Picture-in-Picture: On") is None, "Incognito/Guest hide the switch")
+    debug_assert(t.query(view::Role::Switch, label="Automatic Picture-in-Picture: Off") is None, "Incognito/Guest hide the switch")
+    t.dispose()
   })
 }
 

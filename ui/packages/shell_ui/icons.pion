@@ -62,6 +62,8 @@ pub let ICON_FILE_TEXT : String = "file-text"
 pub let ICON_FILE_CODE : String = "file-code"
 pub let ICON_IMAGE : String = "image"
 pub let ICON_VIDEO : String = "video"
+///| Automatic Picture-in-Picture (Settings and Site Controls).
+pub let ICON_PIP : String = "picture-in-picture"
 pub let ICON_GRID : String = "layout-grid"
 
 ///| States and selections, drawn filled (beside each one's outlined action glyph above).
@@ -87,7 +89,7 @@ pub fn shell_icon_names() -> Array[String] {
     "eye", "eye-off", "file", "file-code", "file-filled", "file-text", "folder", "folder-filled", "folder-plus", "globe",
     "globe-filled", "image", "inbox-filled", "info", "info-filled", "keyboard-filled", "layers", "layers-filled",
     "layout-grid", "link", "list", "lock", "lock-filled", "menu", "mic", "moon", "moon-filled", "more-horizontal",
-    "palette", "palette-filled", "panel-left", "panel-right", "pause", "pen", "pin", "pin-filled", "play", "plus",
+    "palette", "palette-filled", "panel-left", "panel-right", "pause", "pen", "picture-in-picture", "pin", "pin-filled", "play", "plus",
     "refresh", "search", "search-filled", "settings", "settings-filled", "shield", "shield-filled", "sidebar",
     "sidebar-filled", "sliders", "sparkles-filled", "square", "star", "star-filled", "sun", "tab", "terminal",
     "trash", "undo", "user", "user-filled", "video", "volume", "volume-filled", "volume-mute", "volume-mute-filled", "window-filled", "zap",
@@ -140,6 +142,9 @@ pub fn shell_icon_shapes(
     shapes
   } else if name.ends_with("-filled") {
     shell_icon_shapes(name.slice(0, name.length() - 7), size, ink, weight=weight)
+  } else if name == ICON_PIP {
+    // (invar has no Picture-in-Picture glyph: its video camera stands in for it)
+    icons::icon_shapes(ICON_VIDEO, size, ink, weight=weight)
   } else {
     for g in SHELL_SPACE_ICONS {
       if g.0 == name && g.2 != "" { return shell_icon_shapes(g.2, size, ink, weight=weight) }

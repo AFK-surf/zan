@@ -25,12 +25,19 @@ using zan::SitePwaState;
 using zan::SitePwaStateToString;
 
 void TestPermissionKeys() {
-  assert(kAllSitePermissionKeys.size() == 5);
+  assert(kAllSitePermissionKeys.size() == 6);
   assert(IsSupportedPermissionKey("camera"));
   assert(IsSupportedPermissionKey("microphone"));
   assert(IsSupportedPermissionKey("geolocation"));
   assert(IsSupportedPermissionKey("notifications"));
   assert(IsSupportedPermissionKey("clipboard"));
+  assert(IsSupportedPermissionKey("auto_pip"));
+  assert(ParseSitePermissionKey("auto_pip") ==
+         SitePermissionKey::kAutoPictureInPicture);
+  assert(SitePermissionKeyToString(SitePermissionKey::kAutoPictureInPicture) ==
+         "auto_pip");
+  assert(!IsSupportedPermissionKey("auto-pip"));
+  assert(!IsSupportedPermissionKey("pip"));
 
   assert(!IsSupportedPermissionKey(""));
   assert(!IsSupportedPermissionKey("Camera"));
@@ -71,6 +78,37 @@ void TestPermissionSettingsAndTransitions() {
          SitePermissionSetting::kAsk);
   assert(ComputeNextPermissionSetting(SitePermissionSetting::kAsk, true) ==
          SitePermissionSetting::kAsk);
+}
+
+void TestAutoPipDefault() {
+  using zan::AutoPipDefaultSettingForToggle;
+  using zan::IsAutoPipDefaultEnabled;
+  using zan::ShouldApplyAutoPipDefaultAllow;
+  static_assert(std::string_view(zan::kAutoPipDefaultAppliedPref) ==
+                "zan.auto_pip_default_applied");
+
+  // First run of a regular profile still on Chromium's Ask: migrate to Allow.
+  assert(ShouldApplyAutoPipDefaultAllow(true, false,
+                                        SitePermissionSetting::kAsk));
+  // A default the user already chose is never overwritten.
+  assert(!ShouldApplyAutoPipDefaultAllow(true, false,
+                                         SitePermissionSetting::kBlock));
+  assert(!ShouldApplyAutoPipDefaultAllow(true, false,
+                                         SitePermissionSetting::kAllow));
+  // Once applied, a later Ask (e.g. reset) is never rewritten.
+  assert(!ShouldApplyAutoPipDefaultAllow(true, true,
+                                         SitePermissionSetting::kAsk));
+  // Incognito / guest / system profiles are never migrated.
+  assert(!ShouldApplyAutoPipDefaultAllow(false, false,
+                                         SitePermissionSetting::kAsk));
+
+  assert(IsAutoPipDefaultEnabled(true, SitePermissionSetting::kAllow));
+  assert(!IsAutoPipDefaultEnabled(true, SitePermissionSetting::kAsk));
+  assert(!IsAutoPipDefaultEnabled(true, SitePermissionSetting::kBlock));
+  assert(!IsAutoPipDefaultEnabled(false, SitePermissionSetting::kAllow));
+
+  assert(AutoPipDefaultSettingForToggle(true) == SitePermissionSetting::kAllow);
+  assert(AutoPipDefaultSettingForToggle(false) == SitePermissionSetting::kBlock);
 }
 
 void TestPermissionExposureFilter() {
@@ -231,6 +269,7 @@ void TestOriginValidation() {
 int main() {
   TestPermissionKeys();
   TestPermissionSettingsAndTransitions();
+  TestAutoPipDefault();
   TestPermissionExposureFilter();
   TestPwaStatesAndActions();
   TestOriginValidation();

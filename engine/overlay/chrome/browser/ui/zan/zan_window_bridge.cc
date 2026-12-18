@@ -9,6 +9,7 @@
 #include "chrome/app/chrome_command_ids.h"
 #include "chrome/browser/certificate_viewer.h"
 #include "chrome/browser/content_settings/host_content_settings_map_factory.h"
+#include "chrome/browser/picture_in_picture/auto_picture_in_picture_tab_helper.h"
 #include "chrome/browser/profiles/profile.h"
 #include "chrome/browser/ssl/chrome_security_state_util.h"
 #include "chrome/browser/ui/browser_commands.h"
@@ -26,6 +27,7 @@
 #include "components/content_settings/core/common/content_settings.h"
 #include "components/content_settings/core/common/content_settings_pattern.h"
 #include "components/content_settings/core/common/content_settings_types.h"
+#include "components/prefs/pref_service.h"
 #include "components/security_state/core/security_state.h"
 #include "components/web_modal/web_contents_modal_dialog_manager.h"
 #include "components/web_modal/web_contents_modal_dialog_manager_delegate.h"
@@ -76,6 +78,8 @@ ContentSettingsType ToContentSettingsType(SitePermissionKey key) {
       return ContentSettingsType::NOTIFICATIONS;
     case SitePermissionKey::kClipboard:
       return ContentSettingsType::CLIPBOARD_READ_WRITE;
+    case SitePermissionKey::kAutoPictureInPicture:
+      return ContentSettingsType::AUTO_PICTURE_IN_PICTURE;
   }
   return ContentSettingsType::DEFAULT;
 }
@@ -101,6 +105,25 @@ ContentSetting ToContentSetting(SitePermissionSetting setting) {
       return CONTENT_SETTING_DEFAULT;
   }
   return CONTENT_SETTING_DEFAULT;
+}
+
+// Chromium forbids SetDefaultContentSetting on an off-the-record map, so every
+// default read/write below goes through a regular profile only.
+HostContentSettingsMap* RegularProfileSettingsMap(Profile* profile) {
+  if (!profile || !profile->IsRegularProfile()) {
+    return nullptr;
+  }
+  return HostContentSettingsMapFactory::GetForProfile(profile);
+}
+
+// The page registered an auto-PiP handler, or is in (auto) PiP right now.
+bool IsAutoPipInUse(content::WebContents* wc) {
+  if (wc->HasPictureInPictureVideo() || wc->HasPictureInPictureDocument()) {
+    return true;
+  }
+  auto* auto_pip = AutoPictureInPictureTabHelper::FromWebContents(wc);
+  return auto_pip && (auto_pip->HasAutoPictureInPictureBeenRegistered() ||
+                      auto_pip->IsInAutoPictureInPicture());
 }
 
 GURL EffectiveSiteControlsUrl(content::WebContents* wc) {
@@ -239,7 +262,10 @@ base::ListValue GetSitePermissions(content::WebContents* wc) {
         info.primary_pattern != ContentSettingsPattern::Wildcard() ||
         info.secondary_pattern != ContentSettingsPattern::Wildcard();
     const bool in_use =
-        pscs && (pscs->IsContentAllowed(type) || pscs->IsContentBlocked(type));
+        key == SitePermissionKey::kAutoPictureInPicture
+            ? IsAutoPipInUse(wc)
+            : pscs &&
+                  (pscs->IsContentAllowed(type) || pscs->IsContentBlocked(type));
     const SitePermissionEntry entry{
         key, FromContentSetting(raw), in_use, is_non_default};
     if (!ShouldExposeSitePermissionEntry(entry)) {
@@ -249,6 +275,7 @@ base::ListValue GetSitePermissions(content::WebContents* wc) {
     item.Set("key", std::string(SitePermissionKeyToString(entry.key)));
     item.Set("state", std::string(SitePermissionSettingToString(entry.state)));
     item.Set("inUse", entry.in_use);
+    item.Set("isNonDefault", entry.is_non_default);
     out.Append(std::move(item));
   }
   return out;
@@ -347,6 +374,53 @@ bool SetSitePermission(content::WebContents* wc,
   }
   const ContentSettingsType type = ToContentSettingsType(key);
   map->SetContentSettingDefaultScope(url, url, type, ToContentSetting(setting));
+  return true;
+}
+
+void EnsureAutoPipDefaultApplied(Profile* profile) {
+  HostContentSettingsMap* map = RegularProfileSettingsMap(profile);
+  PrefService* prefs = map ? profile->GetPrefs() : nullptr;
+  if (!prefs || !prefs->FindPreference(kAutoPipDefaultAppliedPref)) {
+    return;
+  }
+  const bool already_applied = prefs->GetBoolean(kAutoPipDefaultAppliedPref);
+  if (already_applied) {
+    return;
+  }
+  const ContentSetting current = map->GetDefaultContentSetting(
+      ContentSettingsType::AUTO_PICTURE_IN_PICTURE);
+  if (ShouldApplyAutoPipDefaultAllow(/*is_regular_profile=*/true,
+                                     already_applied,
+                                     FromContentSetting(current))) {
+    map->SetDefaultContentSetting(ContentSettingsType::AUTO_PICTURE_IN_PICTURE,
+                                  CONTENT_SETTING_ALLOW);
+  }
+  prefs->SetBoolean(kAutoPipDefaultAppliedPref, true);
+}
+
+bool GetAutoPipDefaultEnabled(Profile* profile) {
+  HostContentSettingsMap* map = RegularProfileSettingsMap(profile);
+  if (!map) {
+    return false;
+  }
+  return IsAutoPipDefaultEnabled(
+      /*is_regular_profile=*/true,
+      FromContentSetting(map->GetDefaultContentSetting(
+          ContentSettingsType::AUTO_PICTURE_IN_PICTURE)));
+}
+
+bool SetAutoPipDefaultEnabled(Profile* profile, bool enabled) {
+  HostContentSettingsMap* map = RegularProfileSettingsMap(profile);
+  if (!map) {
+    return false;
+  }
+  map->SetDefaultContentSetting(
+      ContentSettingsType::AUTO_PICTURE_IN_PICTURE,
+      ToContentSetting(AutoPipDefaultSettingForToggle(enabled)));
+  PrefService* prefs = profile->GetPrefs();
+  if (prefs && prefs->FindPreference(kAutoPipDefaultAppliedPref)) {
+    prefs->SetBoolean(kAutoPipDefaultAppliedPref, true);
+  }
   return true;
 }
 

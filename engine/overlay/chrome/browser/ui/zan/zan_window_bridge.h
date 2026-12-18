@@ -9,6 +9,7 @@
 #include "chrome/browser/ui/zan/zan_site_controls_policy.h"
 
 class BrowserWindowInterface;
+class Profile;
 
 namespace content {
 class WebContents;
@@ -45,6 +46,15 @@ bool SetSitePermission(content::WebContents* wc,
                        SitePermissionKey key,
                        SitePermissionSetting setting);
 bool TriggerPwaAction(BrowserWindowInterface* browser, SitePwaAction action);
+
+// Zan allows Automatic Picture-in-Picture by default. Migrates a regular
+// profile's default from Ask to Allow once (never over a user's Allow/Block,
+// never again after `kAutoPipDefaultAppliedPref`); a no-op otherwise.
+void EnsureAutoPipDefaultApplied(Profile* profile);
+// Settings' global switch: On only while a regular profile's default is Allow.
+bool GetAutoPipDefaultEnabled(Profile* profile);
+// Sets the default to Allow (on) or Block (off); false for non-regular profiles.
+bool SetAutoPipDefaultEnabled(Profile* profile, bool enabled);
 
 }  // namespace zan
 

@@ -716,10 +716,10 @@ index 1cc76e0201b5c90bfe98b4fba7f539810922d44e..d0b1a44b7ed02b527646d0de172ba1a0
  
    // The model for tab groups hosted within this TabStripModel.
 diff --git a/chrome/browser/ui/tabs/tab_strip_prefs.cc b/chrome/browser/ui/tabs/tab_strip_prefs.cc
-index 9a855747c23c7f62e34b71004df2cb68850cd7d0..bd6d2b2d6d539d56e185600059ba36c00301125e 100644
+index 9a855747c23c7f62e34b71004df2cb68850cd7d0..e059a920dda6e7c1aac5e8937df9055c16716c61 100644
 --- a/chrome/browser/ui/tabs/tab_strip_prefs.cc
 +++ b/chrome/browser/ui/tabs/tab_strip_prefs.cc
-@@ -25,7 +25,11 @@ void RegisterProfilePrefs(user_prefs::PrefRegistrySyncable* registry) {
+@@ -25,7 +25,12 @@ void RegisterProfilePrefs(user_prefs::PrefRegistrySyncable* registry) {
    registry->RegisterBooleanPref(prefs::kOrganizerPanelPinnedToTabstrip, true);
    registry->RegisterBooleanPref(prefs::kEverythingMenuPinnedToTabstrip, true);
    registry->RegisterBooleanPref(prefs::kTabScrollButtonsPinnedToTabstrip, true);
@@ -727,6 +727,7 @@ index 9a855747c23c7f62e34b71004df2cb68850cd7d0..bd6d2b2d6d539d56e185600059ba36c0
 +  registry->RegisterBooleanPref(prefs::kVerticalTabsEnabled, true);  // ZAN_DEFAULT_VERTICAL_TABS
 +  registry->RegisterBooleanPref("zan.top_toolbar_visible", false);
 +  registry->RegisterBooleanPref("zan.little_zan_external_links", false);
++  registry->RegisterBooleanPref("zan.auto_pip_default_applied", false);
 +  registry->RegisterStringPref("zan.sidebar_mode", "arc");
 +  registry->RegisterStringPref("zan.sidebar_side", "left");
    registry->RegisterBooleanPref(prefs::kVerticalTabsExpandOnHoverEnabled, true);

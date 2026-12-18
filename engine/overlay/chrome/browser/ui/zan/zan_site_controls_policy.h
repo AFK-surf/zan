@@ -15,20 +15,28 @@ namespace zan {
 
 inline constexpr size_t kMaxSiteControlsUrlBytes = 4096;
 
+// One-shot profile pref: set once Zan has migrated the Automatic
+// Picture-in-Picture default from Ask to Allow (or the user picked a default
+// from Settings), so a later explicit choice is never overwritten again.
+inline constexpr char kAutoPipDefaultAppliedPref[] =
+    "zan.auto_pip_default_applied";
+
 enum class SitePermissionKey {
   kCamera,
   kMicrophone,
   kGeolocation,
   kNotifications,
   kClipboard,
+  kAutoPictureInPicture,
 };
 
-inline constexpr std::array<SitePermissionKey, 5> kAllSitePermissionKeys = {
+inline constexpr std::array<SitePermissionKey, 6> kAllSitePermissionKeys = {
     SitePermissionKey::kCamera,
     SitePermissionKey::kMicrophone,
     SitePermissionKey::kGeolocation,
     SitePermissionKey::kNotifications,
     SitePermissionKey::kClipboard,
+    SitePermissionKey::kAutoPictureInPicture,
 };
 
 constexpr std::string_view SitePermissionKeyToString(
@@ -44,6 +52,8 @@ constexpr std::string_view SitePermissionKeyToString(
       return "notifications";
     case SitePermissionKey::kClipboard:
       return "clipboard";
+    case SitePermissionKey::kAutoPictureInPicture:
+      return "auto_pip";
   }
   return "";
 }
@@ -64,6 +74,9 @@ constexpr std::optional<SitePermissionKey> ParseSitePermissionKey(
   }
   if (raw == "clipboard") {
     return SitePermissionKey::kClipboard;
+  }
+  if (raw == "auto_pip") {
+    return SitePermissionKey::kAutoPictureInPicture;
   }
   return std::nullopt;
 }
@@ -120,6 +133,30 @@ constexpr SitePermissionSetting ComputeNextPermissionSetting(
       return SitePermissionSetting::kAllow;
   }
   return SitePermissionSetting::kAllow;
+}
+
+// Zan allows Automatic Picture-in-Picture by default: migrate a regular
+// profile's default once, only while it is still Chromium's Ask, so a default
+// the user already set to Allow or Block is never overwritten.
+constexpr bool ShouldApplyAutoPipDefaultAllow(
+    bool is_regular_profile,
+    bool already_applied,
+    SitePermissionSetting current_default) noexcept {
+  return is_regular_profile && !already_applied &&
+         current_default == SitePermissionSetting::kAsk;
+}
+
+// Settings' global switch reads On only for an Allow default.
+constexpr bool IsAutoPipDefaultEnabled(
+    bool is_regular_profile,
+    SitePermissionSetting current_default) noexcept {
+  return is_regular_profile && current_default == SitePermissionSetting::kAllow;
+}
+
+constexpr SitePermissionSetting AutoPipDefaultSettingForToggle(
+    bool enabled) noexcept {
+  return enabled ? SitePermissionSetting::kAllow
+                 : SitePermissionSetting::kBlock;
 }
 
 struct SitePermissionEntry {
