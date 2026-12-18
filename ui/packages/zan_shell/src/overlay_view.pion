@@ -3286,6 +3286,13 @@ pub fn build_overlay_view(root : view::View, store : SidebarStore) -> Unit {
       ov_close(store)
     }),
     focus_filter=fn() { settings_tab.untracked() == shell_ui::SETTINGS_TAB_GENERAL },
+    shortcuts=Some(shell_ui::SettingsShortcuts::{
+      editable: fn() { store.snapshot.get().shortcuts is Some(_) },
+      custom: fn() { store.snapshot.get().shortcuts.unwrap_or([]) },
+      on_set: fn(id : String, keys : String) -> Unit { (store.invoke)("setShortcut", json_obj_str2("id", id, "keys", keys)) },
+      on_reset: fn() -> Unit { (store.invoke)("resetShortcuts", "{}") },
+      on_recording: fn(on : Bool) -> Unit { (store.invoke)("setShortcutRecording", json_obj_bool("active", on)) },
+    }),
     open_seq=fn() { store.overlay_seq.get() },
     banner=Some(fn(pane : view::View) -> Unit {
       pane.show(

@@ -1,0 +1,559 @@
+///| Settings' Shortcuts page, after Cue's shortcut setting (its `settings-shortcut` component): each chord is a row of
+///| raised keycaps (a face over a ridge) that is pressed to record another.
+///|
+///| - Pressed, the caps rock and wait (accent). A chord with Ctrl, Alt or the command key shows in green while held and
+///|   is kept as it is let go. Esc gives up, Delete clears, as the badge on the caps' corner does.
+///| - A chord another command has is refused: its caps in red, who has it said under them.
+///| - Where the host keeps no shortcuts of the person's (`SettingsShortcuts` not given, or not `editable`) the caps
+///|   only say the keys.
+
+import "dmath"
+import "headless"
+import "lg"
+import "proto"
+import "signals"
+import "ui"
+import "view"
+
+///| A keycap's face, its ridge under it showing SK_CAP_RIDGE (the cap pressed: down by 1), and how far the caps rock
+///| (radians, Cue's 1.6 degrees) over SK_CAP_ROCK_MS there and back while they wait for keys.
+pub let SK_CAP : Double = 26.0
+pub let SK_CAP_RIDGE : Double = 2.0
+pub let SK_CAP_ROCK : Double = 0.0279
+pub let SK_CAP_ROCK_MS : Double = 300.0
+
+///| What a keycap shows: at rest, waiting for keys, a chord held, a chord refused.
+pub let SK_CAP_IDLE : Int = 0
+pub let SK_CAP_WAITS : Int = 1
+pub let SK_CAP_HELD : Int = 2
+pub let SK_CAP_REFUSED : Int = 3
+
+///| A chord: the modifiers held (`ui::mod_*`) and its key as its cap says it ("T", ",", "←", "Space"); no key, none.
+#derive(Eq)
+pub struct SkChord {
+  pub mods : Int
+  pub key : String
+}
+
+pub fn sk_chord_none() -> SkChord {
+  SkChord::{ mods: 0, key: "" }
+}
+
+fn sk_mod_of_cap(cap : String) -> Int {
+  if cap == "⌃" || cap == "Ctrl" { ui::mod_ctrl }
+  else if cap == "⌥" || cap == "Alt" { ui::mod_alt }
+  else if cap == "⇧" || cap == "Shift" { ui::mod_shift_key }
+  else if cap == "⌘" || cap == "Cmd" || cap == "Win" { ui::mod_cmd }
+  else { 0 }
+}
+
+///| The keys named apart from their caps where a host is told them, and their caps.
+let SK_KEY_NAMES : Array[(String, String)] = [("Left", "←"), ("Right", "→"), ("Up", "↑"), ("Down", "↓")]
+
+///| The chord `label` says: as Settings writes one (`⇧⌘T`, `Ctrl+Shift+T`) or as a host is told one (`Shift+Cmd+T`,
+///| `Alt+Left`).
+pub fn sk_chord_of(label : String) -> SkChord {
+  let mut mods = 0
+  let mut key = ""
+  for cap in shell_shortcut_caps(label.trim()) {
+    let m = sk_mod_of_cap(cap)
+    if m != 0 {
+      mods = mods | m
+    } else {
+      key = cap
+      for n in SK_KEY_NAMES {
+        if n.0 == cap { key = n.1 }
+      }
+    }
+  }
+  if key == "" { sk_chord_none() } else { SkChord::{ mods, key } }
+}
+
+///| A chord's caps, modifiers first as the platform orders them (⌃⌥⇧⌘; Ctrl, Alt, Shift, Win).
+pub fn sk_chord_caps(c : SkChord, mac : Bool) -> Array[String] {
+  let caps : Array[String] = []
+  if (c.mods & ui::mod_ctrl) != 0 { caps.push(if mac { "⌃" } else { "Ctrl" }) }
+  if (c.mods & ui::mod_alt) != 0 { caps.push(if mac { "⌥" } else { "Alt" }) }
+  if (c.mods & ui::mod_shift_key) != 0 { caps.push(if mac { "⇧" } else { "Shift" }) }
+  if (c.mods & ui::mod_cmd) != 0 { caps.push(if mac { "⌘" } else { "Win" }) }
+  if c.key != "" { caps.push(c.key) }
+  caps
+}
+
+///| A chord as a host is told it and tells it: `Ctrl+Alt+Shift+Cmd+<key>`, a letter upper-case, an arrow by its name;
+///| "" for none.
+pub fn sk_chord_wire(c : SkChord) -> String {
+  if c.key == "" {
+    return ""
+  }
+  let parts : Array[String] = []
+  if (c.mods & ui::mod_ctrl) != 0 { parts.push("Ctrl") }
+  if (c.mods & ui::mod_alt) != 0 { parts.push("Alt") }
+  if (c.mods & ui::mod_shift_key) != 0 { parts.push("Shift") }
+  if (c.mods & ui::mod_cmd) != 0 { parts.push("Cmd") }
+  let mut key = c.key
+  for n in SK_KEY_NAMES {
+    if n.1 == c.key { key = n.0 }
+  }
+  parts.push(key)
+  parts.join("+")
+}
+
+let SK_KEY_CHARS : String = "!\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`ABCDEFGHIJKLMNOPQRSTUVWXYZ{|}~"
+
+///| The key a chord can end in, by its code (a host's: `ui::key_of_char`, the arrows, the space bar), as its cap says it.
+pub fn sk_key_of_code(code : Int) -> Option[String] {
+  if code == ui::key_space { Some("Space") }
+  else if code == ui::key_code_left { Some("←") }
+  else if code == ui::key_code_right { Some("→") }
+  else if code == ui::key_code_up { Some("↑") }
+  else if code == ui::key_code_down { Some("↓") }
+  else if code >= 1033 && code <= 1126 { Some(SK_KEY_CHARS.slice(code - 1033, code - 1032)) }
+  else { None }
+}
+
+///| (face, edge, ridge, words) of a keycap in `state`: opaque, the words 4.5:1 or more on the face.
+fn sk_cap_look(state : Int, dark : Bool) -> (Int64, Int64, Int64, Int64) {
+  let face = if dark { 0x2C2C2EFFL } else { 0xFFFFFFFFL }
+  if state == SK_CAP_WAITS {
+    let accent = lg::surface_for(dark).accent
+    (face, accent, accent, shell_accent_text_for(dark))
+  } else if state == SK_CAP_HELD {
+    (0x1F7A35FFL, 0x2FA04EFFL, 0x2FA04EFFL, 0xFFFFFFFFL)
+  } else if state == SK_CAP_REFUSED {
+    (0xD70015FFL, 0xD70015FFL, 0xD70015FFL, 0xFFFFFFFFL)
+  } else {
+    let rim = if dark { 0x48484AFFL } else { 0xD4D4D9FFL }
+    (face, rim, rim, sk_ink_soft(dark))
+  }
+}
+
+///| One keycap: `cap` on a face SK_CAP square (wider for a word) over its ridge. `state`: what it shows (SK_CAP_*);
+///| `held`: its control pressed at rest, the face down on its ridge. Waiting, it rocks about its middle.
+pub fn sk_keycap(
+  parent : view::View,
+  cap : String,
+  state~ : () -> Int = fn() { SK_CAP_IDLE },
+  held~ : () -> Bool = fn() { false },
+) -> Unit {
+  let shown = if cap == "Space" { "␣" } else { cap }
+  let wide = shown.length() > 1
+  let _ = parent.box(fn(shell : view::View) -> Unit {
+    let _ = shell.height(view::Live::Is(Some(SK_CAP))).min_width(view::Live::Is(Some(SK_CAP))).shrink(view::Live::Is(0.0)).points(view::Live::Is(false))
+    if !wide {
+      let _ = shell.width(view::Live::Is(Some(SK_CAP)))
+    }
+    let look = fn() { sk_cap_look(state(), lg::is_dark_in(shell)) }
+    let rock = fn() -> Double {
+      if state() != SK_CAP_WAITS || ui::reduced_motion() { 0.0 } else { SK_CAP_ROCK * dmath::sin(6.283185307179586 * shell.cycle(SK_CAP_ROCK_MS)) }
+    }
+    let _ = shell.box(fn(ridge : view::View) -> Unit {
+      let _ = ridge
+      .over(view::Live::Is(true))
+      .radius(view::Live::Is(SP_6))
+      .ground(view::Live::By(fn() { look().2 }))
+      .offset(view::Live::By(fn() {
+        let s = state()
+        (SP_0, if s == SK_CAP_REFUSED { SP_0 } else if s == SK_CAP_HELD { 1.0 } else { SK_CAP_RIDGE })
+      }))
+      .turn(view::Live::By(rock))
+    })
+    let _ = shell.box(fn(k : view::View) -> Unit {
+      let sunk = sk_follow(k, fn() { if held() && state() == SK_CAP_IDLE && !ui::reduced_motion() { 1.0 } else { 0.0 } }, ms=MO_RELEASE_MS)
+      let _ = k
+      .height(view::Live::Is(Some(SK_CAP)))
+      .min_width(view::Live::Is(Some(SK_CAP)))
+      .padding(view::Live::Is(if wide { (SP_6, SP_0, SP_6, SP_0) } else { (SP_0, SP_0, SP_0, SP_0) }))
+      .radius(view::Live::Is(SP_6))
+      .center()
+      .ground(view::Live::By(fn() { look().0 }))
+      .edge(view::Live::By(fn() { (1.0, look().1) }))
+      .offset(view::Live::By(fn() { (SP_0, sunk()) }))
+      .turn(view::Live::By(rock))
+      let _ = <ui::Text in={k} size={TX_FOOTNOTE} weight={500} lines={1} color_by=>{look().3} text={shown} />.turn(view::Live::By(rock))
+    })
+  })
+}
+
+///| What the host keeps of the person's shortcuts, and is told of them. `custom`: (id, chord as `sk_chord_wire` writes
+///| it, "" none) of each command whose chord is not its default; `on_set`: a command given a chord (or none);
+///| `on_recording`: keys are waited for, so the host runs no command for them meanwhile.
+pub struct SettingsShortcuts {
+  pub editable : () -> Bool
+  pub custom : () -> Array[(String, String)]
+  pub on_set : (String, String) -> Unit
+  pub on_reset : () -> Unit
+  pub on_recording : (Bool) -> Unit
+}
+
+struct SpShortcutItem {
+  id : String
+  action : String
+  keys : String
+}
+
+struct SpShortcutGroup {
+  title : String
+  items : Array[SpShortcutItem]
+}
+
+pub fn sp_zan_shortcut_groups_for(mac : Bool) -> Array[SpShortcutGroup] {
+  let mod_k = fn(k : String) -> String { proto::shortcut_mod_label(mac, k) }
+  let smod_k = fn(k : String) -> String { proto::shortcut_shift_mod_label(mac, k) }
+  let amod_k = fn(k : String) -> String { proto::shortcut_alt_mod_label(mac, k) }
+  let cmd_items : Array[SpShortcutItem] = [
+    SpShortcutItem::{ id: "commandBar", action: "Command Bar", keys: mod_k("K") },
+    SpShortcutItem::{ id: "searchTabs", action: "Search Open Tabs", keys: smod_k("A") },
+    SpShortcutItem::{ id: "toggleSidebar", action: "Toggle Sidebar", keys: proto::shortcut_toggle_sidebar(mac) },
+    SpShortcutItem::{ id: "savePage", action: "Save Page", keys: proto::shortcut_save_page(mac) },
+    SpShortcutItem::{ id: "findInPage", action: "Find in Page", keys: mod_k("F") },
+  ]
+  if mac {
+    cmd_items.push(SpShortcutItem::{ id: "settings", action: "Settings", keys: mod_k(",") })
+  }
+  cmd_items.push(SpShortcutItem::{
+    id: "devTools",
+    action: "Developer Tools",
+    keys: if mac { amod_k("I") } else { smod_k("I") },
+  })
+  [
+    SpShortcutGroup::{
+      title: "NAVIGATION & TABS",
+      items: [
+        SpShortcutItem::{ id: "focusAddressBar", action: "Focus Address Bar", keys: mod_k("L") },
+        SpShortcutItem::{ id: "newTab", action: "New Tab", keys: mod_k("T") },
+        SpShortcutItem::{ id: "closeTab", action: "Close Tab", keys: mod_k("W") },
+        SpShortcutItem::{ id: "reopenClosedTab", action: "Reopen Closed Tab", keys: smod_k("T") },
+        SpShortcutItem::{ id: "reload", action: "Reload Page", keys: mod_k("R") },
+        SpShortcutItem::{ id: "back", action: "Back", keys: if mac { mod_k("[") } else { "Alt+←" } },
+        SpShortcutItem::{ id: "forward", action: "Forward", keys: if mac { mod_k("]") } else { "Alt+→" } },
+      ],
+    },
+    SpShortcutGroup::{
+      title: "COMMANDS & WORKSPACE",
+      items: cmd_items,
+    },
+  ]
+}
+
+fn sp_zan_shortcut_groups() -> Array[SpShortcutGroup] {
+  sp_zan_shortcut_groups_for(proto::keys_are_macos(ui::platform()))
+}
+
+///| A row of the page: its command, what its caps show (`state`, SK_CAP_*), the chord held or refused (`chord`, its
+///| key's code in `code`) and who has a chord refused (`taken_by`). Each row its own, so a row's change redraws its own
+///| caps alone.
+struct SpRow {
+  it : SpShortcutItem
+  state : signals::Signal[Int]
+  chord : signals::Signal[SkChord]
+  code : signals::Ref[Int]
+  taken_by : signals::Signal[String]
+}
+
+///| The page's state: its rows, which of them waits for keys or shows a refusal (`busy`, "" none), and what was set
+///| here that the host has not told back yet (`ahead`).
+struct SpKeys {
+  host : Option[SettingsShortcuts]
+  mac : Bool
+  rows : Array[SpRow]
+  busy : signals::Ref[String]
+  ahead : signals::Signal[Array[(String, String)]]
+}
+
+fn SpKeys::editable(self : SpKeys) -> Bool {
+  match self.host {
+    Some(h) => (h.editable)()
+    None => false
+  }
+}
+
+///| The chord `it` has: what was set here, else what the host keeps, else its default.
+fn SpKeys::chord(self : SpKeys, it : SpShortcutItem) -> SkChord {
+  for a in self.ahead.get() {
+    if a.0 == it.id { return sk_chord_of(a.1) }
+  }
+  match self.host {
+    Some(h) => {
+      for c in (h.custom)() {
+        if c.0 == it.id { return sk_chord_of(c.1) }
+      }
+    }
+    None => ()
+  }
+  sk_chord_of(it.keys)
+}
+
+fn SpKeys::tell_recording(self : SpKeys, on : Bool) -> Unit {
+  match self.host { Some(h) => (h.on_recording)(on); None => () }
+}
+
+///| The row that waits for keys or shows a refusal put at rest; the host told where keys were waited for.
+fn SpKeys::rest(self : SpKeys) -> Unit {
+  let id = self.busy.v
+  if id == "" {
+    return
+  }
+  self.busy.v = ""
+  for r in self.rows {
+    if r.it.id == id {
+      let waited = r.state.get() != SK_CAP_REFUSED
+      r.state.set(SK_CAP_IDLE)
+      r.chord.set(sk_chord_none())
+      r.taken_by.set("")
+      if waited { self.tell_recording(false) }
+    }
+  }
+}
+
+fn SpKeys::start(self : SpKeys, row : SpRow) -> Unit {
+  self.rest()
+  self.busy.v = row.it.id
+  row.state.set(SK_CAP_WAITS)
+  self.tell_recording(true)
+}
+
+///| `row` given `chord` (none: cleared): refused where another command has it, else told to the host and shown at once.
+fn SpKeys::keep(self : SpKeys, row : SpRow, chord : SkChord) -> Unit {
+  let it = row.it
+  let was = self.chord(it)
+  self.rest()
+  if chord.key != "" {
+    for o in self.rows {
+      if o.it.id != it.id && self.chord(o.it) == chord {
+        self.busy.v = it.id
+        row.chord.set(chord)
+        row.taken_by.set(o.it.action)
+        row.state.set(SK_CAP_REFUSED)
+        return
+      }
+    }
+  }
+  if chord == was {
+    return
+  }
+  match self.host {
+    Some(h) => {
+      let wire = sk_chord_wire(chord)
+      let next : Array[(String, String)] = []
+      for a in self.ahead.get() {
+        if a.0 != it.id { next.push(a) }
+      }
+      next.push((it.id, wire))
+      self.ahead.set(next)
+      (h.on_set)(it.id, wire)
+    }
+    None => ()
+  }
+}
+
+///| The caps a row shows: the chord held or refused; while its keys are waited for the modifiers held, else what it
+///| has; two dashes for none.
+fn SpKeys::caps(self : SpKeys, row : SpRow) -> Array[String] {
+  let s = row.state.get()
+  let chord = if s == SK_CAP_HELD || s == SK_CAP_REFUSED {
+    row.chord.get()
+  } else if s == SK_CAP_WAITS {
+    let mods = ui::key_modifiers() & (ui::mod_ctrl | ui::mod_alt | ui::mod_shift_key | ui::mod_cmd)
+    if mods != 0 { SkChord::{ mods, key: "" } } else { self.chord(row.it) }
+  } else {
+    self.chord(row.it)
+  }
+  let caps = sk_chord_caps(chord, self.mac)
+  if caps.length() == 0 { ["-", "-"] } else { caps }
+}
+
+///| A row's chord as caps that are pressed to record another (Cue's `SettingsShortcut`).
+fn sp_shortcut_control(parent : view::View, st : SpKeys, row : SpRow) -> Unit {
+  let it = row.it
+  let state = fn() { row.state.get() }
+  let waits = fn() -> Bool { let s = row.state.get(); s == SK_CAP_WAITS || s == SK_CAP_HELD }
+  let _ = parent.box(fn(field : view::View) -> Unit {
+    let _ = field.lines_up(view::Live::Is(Some(view::Along::End))).gap(view::Live::Is(SP_4)).shrink(view::Live::Is(0.0))
+    let _ = field.box(fn(ctl : view::View) -> Unit {
+      let _ = headless::button(
+        ctl,
+        fn() {
+          let said = if waits() { "Press shortcut" } else {
+            let c = st.chord(it)
+            if c.key == "" { "Not set" } else { sk_chord_caps(c, st.mac).join(" ") }
+          }
+          it.action + ": " + said
+        },
+        fn(v : view::View) -> Unit {
+          if !waits() {
+            st.start(row)
+            let _ = v.ask_focus()
+          }
+        },
+        fn(b : view::View, btn : headless::Button) -> Unit {
+          let _ = b.radius(view::Live::Is(SP_6)).padding(view::Live::Is((SP_0, SP_0, SP_0, SK_CAP_RIDGE)))
+          shell_focus_ring(b, fn() { btn.focus_shown() }, SP_6)
+          b.pick(fn() { st.caps(row) }, at_once=true, fn(v : view::View, caps : Array[String]) -> Unit {
+            let _ = v.row(view::Live::Is(true)).gap(view::Live::Is(SP_4))
+            for cap in caps {
+              sk_keycap(v, cap, state=state, held=fn() { btn.pressed() })
+            }
+          })
+          let _ = b.on_focused_key_first(fn(k : view::Key) -> Bool {
+            if !waits() || k.code == ui::key_tab {
+              return false
+            }
+            if k.code == ui::key_escape {
+              st.rest()
+              return true
+            }
+            if (k.code == ui::key_code_backspace || k.code == ui::key_code_delete) && k.mods == 0 {
+              if st.chord(it).key != "" { st.keep(row, sk_chord_none()) } else { st.rest() }
+              return true
+            }
+            let mods = k.mods & (ui::mod_ctrl | ui::mod_alt | ui::mod_shift_key | ui::mod_cmd)
+            match sk_key_of_code(k.code) {
+              // (a chord needs Ctrl, Alt or the command key: Shift alone types)
+              Some(key) if (mods & (ui::mod_ctrl | ui::mod_alt | ui::mod_cmd)) != 0 => {
+                row.code.v = k.code
+                row.chord.set(SkChord::{ mods, key })
+                row.state.set(SK_CAP_HELD)
+              }
+              _ => row.state.set(SK_CAP_WAITS)
+            }
+            true
+          })
+          let _ = ui::on_key_up(b, fn(k : view::Key) -> Bool {
+            if row.state.get() != SK_CAP_HELD || k.code != row.code.v {
+              return false
+            }
+            st.keep(row, row.chord.get())
+            true
+          })
+          // (the chord's modifiers let go before its key, or a key whose release a platform keeps to itself: kept as
+          // the key's own release keeps it)
+          b.reacts(fn() { row.state.get() == SK_CAP_HELD && (ui::key_modifiers() & (ui::mod_ctrl | ui::mod_alt | ui::mod_cmd)) == 0 }, fn(let_go : Bool) -> Unit {
+            if let_go { st.keep(row, row.chord.get()) }
+          }, at_start=false)
+          // (its keys no longer its own, the focus gone elsewhere: given up)
+          b.reacts(fn() { b.focus_within() }, fn(on : Bool) -> Unit {
+            if !on && waits() { st.rest() }
+          }, at_start=false)
+        },
+      )
+      // (waiting with a chord to clear: Clear on the caps' top right corner, as Delete does)
+      ctl.show(fn() { state() == SK_CAP_WAITS && st.chord(it).key != "" }, at_once=true, fn(c : view::View) -> Unit {
+        let _ = c
+        .over(view::Live::Is(true), edges=(None, Some(-SP_8 + 1.0), Some(-SP_8 + 1.0), None))
+        .width(view::Live::Is(Some(SP_16)))
+        .height(view::Live::Is(Some(SP_16)))
+        .radius(view::Live::Is(SP_8))
+        .center()
+        .ground(view::Live::By(fn() { lg::surface_in(c).ink }))
+        .edge(view::Live::By(fn() { (1.5, lg::surface_in(c).card) }))
+        .says(view::Live::Is(Some(view::said(view::Role::Button, label="Clear shortcut"))))
+        .on_press(fn() { st.keep(row, sk_chord_none()) })
+        let _ = c.box(fn(bar : view::View) -> Unit {
+          let _ = bar
+          .width(view::Live::Is(Some(SP_8 - 1.0)))
+          .height(view::Live::Is(Some(1.5)))
+          .radius(view::Live::Is(0.75))
+          .points(view::Live::Is(false))
+          .ground(view::Live::By(fn() { lg::surface_in(bar).card }))
+        })
+      })
+    })
+    field.show(fn() { state() == SK_CAP_REFUSED }, at_once=true, fn(e : view::View) -> Unit {
+      <ui::Text in={e} size={TX_FOOTNOTE} lines={1} color_by=>{lg::surface_in(e).danger} text_by=>{"Already used by " + row.taken_by.get() + "."} />
+    })
+  })
+}
+
+///| A row's chord as caps that only say it.
+fn sp_shortcut_caps(row : view::View, mac : Bool, it : SpShortcutItem) -> Unit {
+  let _ = row.box(fn(kc : view::View) -> Unit {
+    let caps = sk_chord_caps(sk_chord_of(it.keys), mac)
+    let _ = kc
+    .row(view::Live::Is(true))
+    .gap(view::Live::Is(SP_4))
+    .shrink(view::Live::Is(0.0))
+    .padding(view::Live::Is((SP_0, SP_0, SP_0, SK_CAP_RIDGE)))
+    .says(view::Live::Is(Some(view::said(view::Role::Text, label=it.action + ": " + caps.join(" ")))))
+    for cap in caps {
+      sk_keycap(kc, cap)
+    }
+  })
+}
+
+fn sp_build_shortcuts(parent : view::View, q : () -> String, host : Option[SettingsShortcuts]) -> Unit {
+  let groups = sp_zan_shortcut_groups()
+  let rows : Array[SpRow] = []
+  for g in groups {
+    for it in g.items {
+      rows.push(SpRow::{ it, state: signals::signal(SK_CAP_IDLE), chord: signals::signal(sk_chord_none()), code: ui::ref_new(0), taken_by: signals::signal("") })
+    }
+  }
+  let st = SpKeys::{ host, mac: proto::keys_are_macos(ui::platform()), rows, busy: ui::ref_new(""), ahead: signals::signal([]) }
+  // (the page gone with keys still waited for: the host told they are not)
+  let _ = parent.owns(fn() { signals::untracked(fn() { st.rest() }) })
+  match host {
+    // (the host's word of what it keeps: nothing set here is ahead of it any more)
+    Some(h) => parent.reacts(fn() { (h.custom)() }, fn(_c : Array[(String, String)]) -> Unit { st.ahead.set([]) }, at_start=false)
+    None => ()
+  }
+  let mut at = 0
+  let mut gi = 0
+  while gi < groups.length() {
+    let grp = groups[gi]
+    let first = at
+    at += grp.items.length()
+    let last = gi == groups.length() - 1
+    let kw = "shortcuts keyboard " + grp.title + " " + sp_sentence_case(grp.title)
+    sp_group_dyn(
+      parent,
+      sp_sentence_case(grp.title),
+      fn() {
+        if !last { "" }
+        else if st.editable() { "Click a shortcut, then press the new keys. Esc cancels, Delete clears." }
+        else { "Shortcuts can't be customized yet." }
+      },
+      fn() -> Bool {
+        let qq = q()
+        if sp_matches_filter(qq, kw) {
+          return true
+        }
+        for it in grp.items {
+          if sp_matches_filter(qq, it.action) {
+            return true
+          }
+        }
+        false
+      },
+      fn(g : view::View) -> Unit {
+        let mut i = 0
+        while i < grp.items.length() {
+          let it = grp.items[i]
+          let r = rows[first + i]
+          if i > 0 {
+            sp_rule(g, inset_tile=false)
+          }
+          let _ = g.box(fn(row : view::View) -> Unit {
+            sp_row_layout(row)
+            sp_row_label(row, fn() { it.action })
+            row.pick(fn() { st.editable() }, at_once=true, fn(v : view::View, editable : Bool) -> Unit {
+              let _ = v.shrink(view::Live::Is(0.0))
+              if editable { sp_shortcut_control(v, st, r) } else { sp_shortcut_caps(v, st.mac, it) }
+            })
+          })
+          i += 1
+        }
+      },
+    )
+    gi += 1
+  }
+}
+
+///| Reset All to Defaults, beside the page's title: there while the host keeps shortcuts, pressable while any is not
+///| its default.
+fn sp_shortcuts_reset(hdr : view::View, shown : () -> Bool, host : SettingsShortcuts) -> Unit {
+  hdr.show(fn() { shown() && (host.editable)() }, at_once=true, fn(v : view::View) -> Unit {
+    let _ = v.height(view::Live::Is(Some(SP_32))).center().shrink(view::Live::Is(0.0))
+    let _ = sk_button(v, fn() { "Reset All to Defaults" }, host.on_reset, small=true, disabled=fn() { (host.custom)().length() == 0 })
+  })
+}

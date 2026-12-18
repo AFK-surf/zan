@@ -1,0 +1,243 @@
+// Settings' Shortcuts page (settings_shortcuts.pion): chords as a host is told them, and recording one: waiting,
+// held, kept, refused, cleared, given up, reset; read-only where the host keeps none.
+
+import "lg"
+import "proto"
+import "signals"
+import "ui"
+import "view"
+import "test_state"
+
+test "shortcut chords: read from Settings' and a host's words, written back for a host, and as caps" {
+  let cmd_shift_t = SkChord::{ mods: ui::mod_cmd | ui::mod_shift_key, key: "T" }
+  debug_assert(sk_chord_of("⇧⌘T") == cmd_shift_t, "⇧⌘T")
+  debug_assert(sk_chord_of("Shift+Cmd+T") == cmd_shift_t, "Shift+Cmd+T")
+  debug_assert(sk_chord_of("Ctrl+Shift+T") == SkChord::{ mods: ui::mod_ctrl | ui::mod_shift_key, key: "T" }, "Ctrl+Shift+T")
+  debug_assert(sk_chord_of("Alt+←") == SkChord::{ mods: ui::mod_alt, key: "←" }, "Alt+←")
+  debug_assert(sk_chord_of("Alt+Left") == sk_chord_of("Alt+←"), "Alt+Left is Alt+←")
+  debug_assert(sk_chord_of("") == sk_chord_none(), "none")
+  debug_assert(sk_chord_wire(cmd_shift_t) == "Shift+Cmd+T", "wire \{sk_chord_wire(cmd_shift_t)}")
+  debug_assert(sk_chord_wire(sk_chord_of("Alt+→")) == "Alt+Right", "wire of an arrow")
+  debug_assert(sk_chord_wire(sk_chord_none()) == "", "wire of none")
+  debug_assert(sk_chord_caps(cmd_shift_t, true) == ["⇧", "⌘", "T"], "mac caps")
+  debug_assert(sk_chord_caps(sk_chord_of("Ctrl+Alt+Shift+,"), false) == ["Ctrl", "Alt", "Shift", ","], "windows caps")
+  debug_assert(sk_key_of_code(ui::key_of_char('y')) == Some("Y"), "y is Y")
+  debug_assert(sk_key_of_code(ui::key_of_char('[')) == Some("["), "[")
+  debug_assert(sk_key_of_code(ui::key_space) == Some("Space"), "space")
+  debug_assert(sk_key_of_code(ui::key_code_left) == Some("←"), "left")
+  debug_assert(sk_key_of_code(ui::key_code_enter) is None && sk_key_of_code(ui::key_escape) is None, "Enter and Esc end no chord")
+  // every default is a chord of its own, on both platforms
+  for mac in [false, true] {
+    let seen : Array[SkChord] = []
+    for g in sp_zan_shortcut_groups_for(mac) {
+      for it in g.items {
+        let c = sk_chord_of(it.keys)
+        debug_assert(c.key != "" && c.mods != 0, "\{it.action}: \{it.keys} is a chord")
+        debug_assert(!seen.contains(c), "\{it.action}: \{it.keys} is no other command's")
+        debug_assert(sk_chord_of(sk_chord_wire(c)) == c, "\{it.action}: \{it.keys} comes back from a host as it went")
+        seen.push(c)
+      }
+    }
+  }
+}
+
+struct KeysHost {
+  editable : signals::Signal[Bool]
+  custom : signals::Signal[Array[(String, String)]]
+  calls : signals::Ref[Array[String]]
+  open : signals::Signal[Bool]
+}
+
+fn keys_panel(dark : Bool, editable : Bool, w~ : Double = 1280.0, h~ : Double = 900.0) -> (ui::Tester, KeysHost) {
+  let host = KeysHost::{ editable: signals::signal(editable), custom: signals::signal([]), calls: ui::ref_new([]), open: signals::signal(true) }
+  let tab = signals::signal(SETTINGS_TAB_SHORTCUTS)
+  let t = ui::Tester::tree(
+    fn(root : view::View) -> Unit {
+      build_settings_panel(
+        root,
+        SettingsPanelProps::{
+          open: fn() { host.open.get() },
+          dark: fn() { dark },
+          active_tab: tab,
+          filter_field: None,
+          on_close: fn() -> Unit { host.open.set(false) },
+        },
+        shortcuts=Some(SettingsShortcuts::{
+          editable: fn() { host.editable.get() },
+          custom: fn() { host.custom.get() },
+          on_set: fn(id : String, keys : String) -> Unit { host.calls.v.push("set " + id + " " + keys) },
+          on_reset: fn() -> Unit { host.calls.v.push("reset") },
+          on_recording: fn(on : Bool) -> Unit { host.calls.v.push("recording \{on}") },
+        }),
+      )
+    },
+    w=w,
+    h=h,
+    theme=lg::ui_theme,
+  )
+  t.run_for(400.0)
+  t.draw()
+  (t, host)
+}
+
+// (the faces of the keycaps drawn: each (ground, how far it is turned))
+fn keys_faces(t : ui::Tester) -> Array[(Int64, Double)] {
+  let out : Array[(Int64, Double)] = []
+  for d in t.drawn() {
+    if d.h == SK_CAP && d.w >= SK_CAP && d.radius == 6.0 && d.edge.0 == 1.0 {
+      out.push((d.ground, d.turn))
+    }
+  }
+  out
+}
+
+fn keys_says(t : ui::Tester, words : String) -> Bool {
+  for d in t.drawn() {
+    if d.words == words { return true }
+  }
+  false
+}
+
+fn keys_count(t : ui::Tester, ground : Int64) -> Int {
+  let mut n = 0
+  for f in keys_faces(t) {
+    if f.0 == ground { n += 1 }
+  }
+  n
+}
+
+test "Shortcuts: a chord is recorded as Cue records one (waiting, held, kept), refused where taken, cleared, given up and reset" {
+  test_state::isolated(fn() {
+    let mac = proto::keys_are_macos(ui::platform())
+    let m = if mac { ui::mod_cmd } else { ui::mod_ctrl }
+    let said = fn(c : String) { sk_chord_caps(sk_chord_of(c), mac).join(" ") }
+    for dark in [false, true] {
+      let tone = if dark { "dark" } else { "light" }
+      let (t, host) = keys_panel(dark, true)
+      let new_tab = "New Tab: " + said(proto::shortcut_mod_label(mac, "T"))
+      debug_assert(t.query(view::Role::Button, label=new_tab) is Some(_), "\{tone}: New Tab's chord is a button saying it")
+      debug_assert(t.contrast_faults().length() == 0, "\{tone} at rest: \{t.contrast_faults().join("; ")}")
+      lg::assert_apple_ui(t, label="shortcuts-rest-" + tone)
+      debug_assert(t.get(view::Role::Button, label="Reset All to Defaults").disabled, "\{tone}: nothing to reset yet")
+
+      // pressed: its keys waited for, the caps rocking, Clear on their corner
+      t.click(view::Role::Button, label=new_tab)
+      t.run_for(80.0)
+      t.draw()
+      debug_assert(host.calls.v == ["recording true"], "\{tone}: the host is told keys are waited for, got \{host.calls.v.join(", ")}")
+      debug_assert(t.query(view::Role::Button, label="New Tab: Press shortcut") is Some(_), "\{tone}: it says it waits")
+      debug_assert(t.query(view::Role::Button, label="Clear shortcut") is Some(_), "\{tone}: Clear is offered")
+      let mut rocking = 0
+      for f in keys_faces(t) {
+        if f.1 != 0.0 { rocking += 1 }
+      }
+      debug_assert(rocking == 2, "\{tone}: New Tab's two caps rock and no other, got \{rocking}")
+      debug_assert(t.contrast_faults().length() == 0, "\{tone} waiting: \{t.contrast_faults().join("; ")}")
+
+      // a chord held: green, nothing kept yet
+      t.key(ui::key_of_char('y'), mods=m | ui::mod_shift_key)
+      t.draw()
+      debug_assert(keys_count(t, 0x1F7A35FFL) == 3, "\{tone}: the chord held shows as three green caps, got \{keys_count(t, 0x1F7A35FFL)}")
+      debug_assert(host.calls.v.length() == 1, "\{tone}: nothing is kept while the chord is held")
+      debug_assert(t.contrast_faults().length() == 0, "\{tone} held: \{t.contrast_faults().join("; ")}")
+
+      // let go: kept, told to the host, shown at once
+      t.key_release(ui::key_of_char('y'), mods=m | ui::mod_shift_key)
+      t.run_for(80.0)
+      let kept = if mac { "Shift+Cmd+Y" } else { "Ctrl+Shift+Y" }
+      debug_assert(host.calls.v == ["recording true", "recording false", "set newTab " + kept], "\{tone}: kept, got \{host.calls.v.join(", ")}")
+      let new_tab_now = "New Tab: " + said(kept)
+      debug_assert(t.query(view::Role::Button, label=new_tab_now) is Some(_), "\{tone}: the new chord shows before the host answers")
+      debug_assert(keys_count(t, 0x1F7A35FFL) == 0, "\{tone}: no cap stays green")
+      host.custom.set([("newTab", kept)])
+      t.draw()
+      debug_assert(t.query(view::Role::Button, label=new_tab_now) is Some(_), "\{tone}: and as the host tells it back")
+      debug_assert(!t.get(view::Role::Button, label="Reset All to Defaults").disabled, "\{tone}: there is something to reset")
+
+      // another command's chord: refused, said who has it, nothing told
+      host.calls.v = []
+      t.click(view::Role::Button, label=new_tab_now)
+      t.key(ui::key_of_char('w'), mods=m)
+      t.key_release(ui::key_of_char('w'), mods=m)
+      t.run_for(80.0)
+      t.draw()
+      debug_assert(host.calls.v == ["recording true", "recording false"], "\{tone}: a taken chord is not kept, got \{host.calls.v.join(", ")}")
+      debug_assert(keys_count(t, 0xD70015FFL) == 2, "\{tone}: the chord refused shows red, got \{keys_count(t, 0xD70015FFL)}")
+      debug_assert(keys_says(t, "Already used by Close Tab."), "\{tone}: who has it is said")
+      debug_assert(t.contrast_faults().length() == 0, "\{tone} refused: \{t.contrast_faults().join("; ")}")
+
+      // pressed again: waited for anew; Esc gives up and leaves Settings open
+      host.calls.v = []
+      t.click(view::Role::Button, label=new_tab_now)
+      t.draw()
+      debug_assert(!keys_says(t, "Already used by Close Tab."), "\{tone}: the refusal goes as its keys are waited for again")
+      t.key(ui::key_escape)
+      t.draw()
+      debug_assert(host.open.get(), "\{tone}: Esc gives the recording up, not Settings")
+      debug_assert(host.calls.v == ["recording true", "recording false"], "\{tone}: Esc keeps nothing, got \{host.calls.v.join(", ")}")
+      debug_assert(t.query(view::Role::Button, label=new_tab_now) is Some(_), "\{tone}: its chord is as it was")
+
+      // a key alone is no chord; the modifiers let go before the key keep the chord all the same
+      host.calls.v = []
+      t.click(view::Role::Button, label=new_tab_now)
+      t.key(ui::key_of_char('j'))
+      t.draw()
+      debug_assert(keys_count(t, 0x1F7A35FFL) == 0, "\{tone}: J alone is no chord")
+      t.key(ui::key_of_char('j'), mods=m | ui::mod_alt)
+      t.key_release(ui::key_of_char('j'), mods=0)
+      t.run_for(80.0)
+      let kept_j = if mac { "Alt+Cmd+J" } else { "Ctrl+Alt+J" }
+      debug_assert(host.calls.v == ["recording true", "recording false", "set newTab " + kept_j], "\{tone}: kept as the modifiers go, got \{host.calls.v.join(", ")}")
+      host.custom.set([("newTab", kept_j)])
+      t.draw()
+
+      // Delete clears; the caps say none
+      host.calls.v = []
+      t.click(view::Role::Button, label="New Tab: " + said(kept_j))
+      t.key(ui::key_code_backspace)
+      t.run_for(80.0)
+      t.draw()
+      debug_assert(host.calls.v == ["recording true", "recording false", "set newTab "], "\{tone}: cleared, got \{host.calls.v.join(", ")}")
+      debug_assert(t.query(view::Role::Button, label="New Tab: Not set") is Some(_), "\{tone}: it says it has none")
+      host.custom.set([("newTab", "")])
+      t.draw()
+      debug_assert(t.contrast_faults().length() == 0, "\{tone} cleared: \{t.contrast_faults().join("; ")}")
+
+      // the focus gone elsewhere gives up; Reset tells the host
+      host.calls.v = []
+      t.click(view::Role::Button, label="New Tab: Not set")
+      t.click(view::Role::Button, label="Reset All to Defaults")
+      t.draw()
+      debug_assert(host.calls.v == ["recording true", "recording false", "reset"], "\{tone}: reset, got \{host.calls.v.join(", ")}")
+      host.custom.set([])
+      t.draw()
+      debug_assert(t.query(view::Role::Button, label=new_tab) is Some(_), "\{tone}: back to its default")
+      lg::assert_apple_ui(t, label="shortcuts-end-" + tone)
+      t.dispose()
+    }
+  })
+}
+
+test "Shortcuts: where the host keeps none the caps only say the keys, at 1280 and 360 (Light+Dark)" {
+  test_state::isolated(fn() {
+    for dark in [false, true] {
+      for size in [(1280.0, 900.0), (360.0, 640.0)] {
+        let (t, host) = keys_panel(dark, false, w=size.0, h=size.1)
+        let tag = "\{if dark { "dark" } else { "light" }} \{size.0}"
+        debug_assert(t.query(view::Role::Button, label="Reset All to Defaults") is None, "\{tag}: no Reset")
+        debug_assert(keys_says(t, "Shortcuts can't be customized yet."), "\{tag}: said so")
+        debug_assert(keys_faces(t).length() >= 20, "\{tag}: the chords show as keycaps, got \{keys_faces(t).length()}")
+        debug_assert(t.contrast_faults().length() == 0, "\{tag}: \{t.contrast_faults().join("; ")}")
+        if size.0 > 640.0 { lg::assert_apple_ui(t, label="shortcuts-still-" + tag) }
+        // the host comes to keep them: the same rows become pressable
+        host.editable.set(true)
+        t.draw()
+        debug_assert(t.query(view::Role::Button, label="Reset All to Defaults") is Some(_), "\{tag}: Reset once it does")
+        debug_assert(t.contrast_faults().length() == 0, "\{tag} editable: \{t.contrast_faults().join("; ")}")
+        if size.0 > 640.0 { lg::assert_apple_ui(t, label="shortcuts-editable-" + tag) }
+        debug_assert(host.calls.v.length() == 0, "\{tag}: nothing told to the host by looking")
+        t.dispose()
+      }
+    }
+  })
+}

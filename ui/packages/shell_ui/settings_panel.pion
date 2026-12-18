@@ -37,60 +37,6 @@ pub struct SettingsPanelProps {
   pub on_close : () -> Unit
 }
 
-struct SpShortcutItem {
-  action : String
-  keys : String
-}
-
-struct SpShortcutGroup {
-  title : String
-  items : Array[SpShortcutItem]
-}
-
-pub fn sp_zan_shortcut_groups_for(mac : Bool) -> Array[SpShortcutGroup] {
-  let mod_k = fn(k : String) -> String { proto::shortcut_mod_label(mac, k) }
-  let smod_k = fn(k : String) -> String { proto::shortcut_shift_mod_label(mac, k) }
-  let amod_k = fn(k : String) -> String { proto::shortcut_alt_mod_label(mac, k) }
-  let cmd_items : Array[SpShortcutItem] = [
-    SpShortcutItem::{ action: "Command Bar", keys: mod_k("K") },
-    SpShortcutItem::{ action: "Search Open Tabs", keys: smod_k("A") },
-    SpShortcutItem::{ action: "Toggle Sidebar", keys: proto::shortcut_toggle_sidebar(mac) },
-    SpShortcutItem::{ action: "Save Page", keys: proto::shortcut_save_page(mac) },
-    SpShortcutItem::{ action: "Find in Page", keys: mod_k("F") },
-  ]
-  if mac {
-    cmd_items.push(SpShortcutItem::{ action: "Settings", keys: mod_k(",") })
-  }
-  cmd_items.push(SpShortcutItem::{
-    action: "Developer Tools",
-    keys: if mac { amod_k("I") } else { smod_k("I") },
-  })
-  [
-    SpShortcutGroup::{
-      title: "NAVIGATION & TABS",
-      items: [
-        SpShortcutItem::{ action: "Focus Address Bar", keys: mod_k("L") },
-        SpShortcutItem::{ action: "New Tab", keys: mod_k("T") },
-        SpShortcutItem::{ action: "Close Tab", keys: mod_k("W") },
-        SpShortcutItem::{ action: "Reopen Closed Tab", keys: smod_k("T") },
-        SpShortcutItem::{ action: "Reload Page", keys: mod_k("R") },
-        SpShortcutItem::{
-          action: "Back and Forward",
-          keys: if mac { mod_k("[") + "  " + mod_k("]") } else { "Alt+←  Alt+→" },
-        },
-      ],
-    },
-    SpShortcutGroup::{
-      title: "COMMANDS & WORKSPACE",
-      items: cmd_items,
-    },
-  ]
-}
-
-fn sp_zan_shortcut_groups() -> Array[SpShortcutGroup] {
-  sp_zan_shortcut_groups_for(proto::keys_are_macos(ui::platform()))
-}
-
 ///| A row's or page's icon: a line glyph alone in a 24pt column (no tile behind it: one shape fewer, and nothing
 ///| greyed over the glass).
 fn sp_filled_tile(
@@ -443,33 +389,6 @@ fn sp_group(
   })
 }
 
-fn sp_shortcut_combos(keys : String) -> Array[Array[String]] {
-  let out : Array[Array[String]] = []
-  for combo in keys.split("  ") {
-    let c = combo.trim()
-    if c == "" {
-      continue
-    }
-    out.push(shell_shortcut_caps(c))
-  }
-  out
-}
-
-fn sp_keycaps(parent : view::View, keys : String) -> Unit {
-  let _ = parent.box(fn(kc_row : view::View) -> Unit {
-    let _ = kc_row.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).shrink(view::Live::Is(0.0)).gap(view::Live::Is(SP_8))
-    let combos = sp_shortcut_combos(keys)
-    let mut ci = 0
-    while ci < combos.length() {
-      if ci > 0 {
-        <ui::Text in={kc_row} size={TX_FOOTNOTE} color_by=>{lg::surface_in(kc_row).ink_secondary} text="or" />
-      }
-      sk_keys(kc_row, combos[ci])
-      ci += 1
-    }
-  })
-}
-
 fn sp_sentence_case(title : String) -> String {
   let low = sp_ascii_lower(title)
   let sb = StringBuilder::new()
@@ -489,49 +408,6 @@ fn sp_sentence_case(title : String) -> String {
     upper.slice(c - 0x61, c - 0x60) + lower.slice(1, lower.length())
   } else {
     lower
-  }
-}
-
-fn sp_build_shortcuts(parent : view::View, q : () -> String) -> Unit {
-  let groups = sp_zan_shortcut_groups()
-  let mut gi = 0
-  while gi < groups.length() {
-    let grp = groups[gi]
-    let kw = "shortcuts keyboard " + grp.title + " " + sp_sentence_case(grp.title)
-    let footnote = if gi == groups.length() - 1 { "Shortcuts can't be customized yet." } else { "" }
-    sp_group(
-      parent,
-      sp_sentence_case(grp.title),
-      footnote,
-      fn() -> Bool {
-        let qq = q()
-        if sp_matches_filter(qq, kw) {
-          return true
-        }
-        for it in grp.items {
-          if sp_matches_filter(qq, it.action) {
-            return true
-          }
-        }
-        false
-      },
-      fn(g : view::View) -> Unit {
-        let mut i = 0
-        while i < grp.items.length() {
-          let it = grp.items[i]
-          if i > 0 {
-            sp_rule(g, inset_tile=false)
-          }
-          let _ = g.box(fn(row : view::View) -> Unit {
-            sp_row_layout(row)
-            sp_row_label(row, fn() { it.action })
-            sp_keycaps(row, it.keys)
-          })
-          i += 1
-        }
-      },
-    )
-    gi += 1
   }
 }
 
@@ -906,6 +782,7 @@ pub fn build_settings_panel(
   on_escape~ : Option[() -> Bool] = None,
   focus_filter~ : () -> Bool = fn() { true },
   open_seq~ : () -> Int = fn() { 0 },
+  shortcuts~ : Option[SettingsShortcuts] = None,
 ) -> Unit {
   let live_win_w = fn() -> Double {
     let _ = root.laid_size_told()
@@ -1303,7 +1180,12 @@ pub fn build_settings_panel(
                 .lies_along(view::Live::Is(view::Lies::Middle))
                 .margin(view::Live::Is((SP_0, SP_8, SP_0, SP_0)))
                 .padding(view::Live::Is((SP_20, SP_0, SP_8, SP_0)))
-                let _ = shell_panel_header(hdr, fn() { sp_category(cats, props.active_tab.get()).name }, "Close Settings", close_now)
+                let _ = shell_panel_header(hdr, fn() { sp_category(cats, props.active_tab.get()).name }, "Close Settings", close_now, trailing=fn(tr : view::View) -> Unit {
+                  match shortcuts {
+                    Some(h) => sp_shortcuts_reset(tr, fn() { props.active_tab.get() == SETTINGS_TAB_SHORTCUTS }, h)
+                    None => ()
+                  }
+                })
 
               })
 
@@ -1342,7 +1224,7 @@ pub fn build_settings_panel(
                     None => ()
                   }
                 }
-                tab_view(SETTINGS_TAB_SHORTCUTS, fn(v) { sp_build_shortcuts(v, filter_query) })
+                tab_view(SETTINGS_TAB_SHORTCUTS, fn(v) { sp_build_shortcuts(v, filter_query, shortcuts) })
                 tab_view(SETTINGS_TAB_ABOUT, fn(v) {
                   sp_build_about(v, filter_query, extra_about=extra_about, open_url=open_url)
                 })
