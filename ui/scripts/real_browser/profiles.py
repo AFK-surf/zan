@@ -798,6 +798,12 @@ def case_compact_spaces(browser):
     browser.check("compact spaces")
 
 
+def close_settings(browser, description="Settings closed"):
+    browser.click("Close Settings")
+    until(description, lambda: not browser.desktop.find("Filter Settings")
+          and not browser.desktop.find("Close Settings"), browser.proc)
+
+
 def check_profiles(exe, lib):
     start = time.monotonic()
     if not TRACE.enabled:
@@ -813,25 +819,31 @@ def check_profiles(exe, lib):
         if TRACE.enabled:
             seed_compact_spaces(profile)
         with launch(exe, profile, lib, title=title) as browser:
-            if not TRACE.enabled:
-                check_tabs(browser, until)
-            else:
+            # Schedule the secondary Profile Local State write before the ~13–15s of
+            # single-window checks so Chromium's 10s JsonPrefStore commit timer elapses
+            # in the background instead of stalling profile_id() / case_delete() later.
+            browser.settings()
+            original = until("original profile name",
+                             lambda: catalog(profile).get("Default", {}).get("name"), browser.proc)
+            created = case_create(browser, persisted=False)
+            if TRACE.enabled:
+                case_rename(browser, created)
+                close_settings(browser, "Settings closed before trace cases")
                 case_drag_before(browser)
                 check_navigation(browser, until, before_input=TRACE.finish)
                 app_menu.check_pages(browser, until, settings=True)
                 case_compact_spaces(browser)
-            browser.settings()
-            original = until("original profile name",
-                             lambda: catalog(profile).get("Default", {}).get("name"), browser.proc)
-            # The action trace runs a dedicated library; Browser profiles checks
-            # the same Profile actions on disk with the production one.
-            created = case_create(browser, persisted=not TRACE.enabled)
-            if not TRACE.enabled:
-                original = switch_rename_editor(browser, original)
-            case_rename(browser, created)
-            case_switch(browser, original, {RENAMED: created, original: "Default"})
-            if TRACE.enabled:
+                browser.settings()
+                case_switch(browser, original, {RENAMED: created, original: "Default"})
                 case_delete(browser)
+            else:
+                close_settings(browser, "Settings closed before tab checks")
+                check_tabs(browser, until)
+                browser.settings()
+                created = browser.profile_id(NAME)
+                original = switch_rename_editor(browser, original)
+                case_rename(browser, created)
+                case_switch(browser, original, {RENAMED: created, original: "Default"})
         if TRACE.enabled:
             TRACE.check_complete()
             return

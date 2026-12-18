@@ -1329,6 +1329,17 @@ jobs:
             zan-macos-ui-pion-cas-v2-${{ env.MACOS_TC_ID }}-${{ steps.deps.outputs.pion_rev }}-${{ steps.deps.outputs.invar_rev }}-
             zan-macos-ui-pion-cas-v2-${{ env.MACOS_TC_ID }}-${{ steps.deps.outputs.pion_rev }}-
 
+      # Compiled binaries for the 12 macOS arc_import_*_policy_test.cc ASan harnesses, content-addressed by
+      # cpp_host_harness.py (every binary still runs; a build is reused only when all its inputs are unchanged).
+      - name: Restore macOS C++ test CAS
+        id: cpp-cas
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/zan-cpp-cas
+          key: zan-macos-cpp-cas-v1-${{ env.MACOS_TC_ID }}-${{ hashFiles('ui/scripts/**', 'engine/**', 'ui/packages/**', 'ui/deps.env') }}
+          restore-keys: |
+            zan-macos-cpp-cas-v1-${{ env.MACOS_TC_ID }}-
+
       # The updater's macOS-only tests (rename_exchange swap, quarantine cleared with xattr -drs, AppTranslocation)
       # are skipped on the Linux and Windows updater jobs: this is the one runner where they run.
       - name: Test Pion updater on macOS
@@ -1348,6 +1359,7 @@ jobs:
           PION_QBE: ${{ github.workspace }}/.pion/out/qbe
           PION_RT_LIB: ${{ github.workspace }}/.pion/out/libpionrt.a
           PION_CACHE_DIR: ${{ runner.temp }}/pion-cas
+          ZAN_CPP_CAS_DIR: ${{ runner.temp }}/zan-cpp-cas
           ZAN_BUILD_TRACE: ${{ needs.changes.outputs.browser == 'true' && '1' || '0' }}
           ZAN_LEAK_LONG: ${{ needs.changes.outputs.leak_long == 'true' && '1' || '0' }}
         run: |
@@ -1403,14 +1415,22 @@ jobs:
           path: ${{ runner.temp }}/pion-cas
           key: ${{ steps.pion-cas.outputs.cache-primary-key }}
 
+      - name: Save macOS C++ test CAS (main only)
+        id: cpp-cas-save
+        if: github.ref == 'refs/heads/main' && steps.cpp-cas.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/zan-cpp-cas
+          key: ${{ steps.cpp-cas.outputs.cache-primary-key }}
+
       # main keeps the newest 2 CAS snapshots of this toolchain; it runs only after main saved a fresh snapshot.
       - name: Prune superseded macOS UI caches (main keeps 2 per prefix)
-        if: steps.native-deps-save.outcome == 'success' || steps.pion-cas-save.outcome == 'success' || steps.central-icons-save.outcome == 'success'
+        if: steps.native-deps-save.outcome == 'success' || steps.pion-cas-save.outcome == 'success' || steps.central-icons-save.outcome == 'success' || steps.cpp-cas-save.outcome == 'success'
         continue-on-error: true
         timeout-minutes: 1
         env:
           GH_TOKEN: ${{ github.token }}
-        run: sh .github/scripts/ci-prune-caches.sh "$(( $(date +%s) + 50 ))" 2 "zan-macos-ui-pion-cas-v2-${MACOS_TC_ID}-" "zan-native-deps-v1-${RUNNER_OS}-${RUNNER_ARCH}-" "zan-central-icons-v1-${RUNNER_OS}-"
+        run: sh .github/scripts/ci-prune-caches.sh "$(( $(date +%s) + 50 ))" 2 "zan-macos-ui-pion-cas-v2-${MACOS_TC_ID}-" "zan-native-deps-v1-${RUNNER_OS}-${RUNNER_ARCH}-" "zan-central-icons-v1-${RUNNER_OS}-" "zan-macos-cpp-cas-v1-${MACOS_TC_ID}-"
 
       - name: Check 60s duration target
         if: always()
