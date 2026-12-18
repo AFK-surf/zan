@@ -31,6 +31,24 @@
   </header>
 
   <main class="cl-list">
+    <article class="cl-entry" id="v0.5.8">
+      <div class="cl-meta">
+        <span class="cl-ver">v0.5.8</span>
+        <time class="cl-date" datetime="2026-12-18">December 18, 2026</time>
+        <span class="cl-chip">Chromium 160</span>
+      </div>
+      <h2 class="cl-summary">Browser import from Chromium and Firefox families, a Space-column Library, on-demand New Tab palette, Chromium 160.0.8195.45 hosts</h2>
+      <ul class="cl-items">
+        <li><strong>Browser import (#750, #761, #766, #772, #779, #780)</strong>: Extended browser import to Chromium-family browsers (bookmarks, history, cookies, localStorage, and IndexedDB) and Firefox-family browsers (bookmarks and history), with official browser icons for each import source.</li>
+        <li><strong>Library (#769, #770, #771, #776, #777, #778)</strong>: Shows each Space as an editable column inside a 416pt Library that replaces the sidebar and pushes the web page aside instead of resizing it, with drag-and-drop and column-menu Space reordering.</li>
+        <li><strong>New Tab &amp; empty canvas (#747, #783)</strong>: Empty tabs no longer show an inline input field; the New Tab palette opens on demand centered on the whole window with a deeper shadow and an opaque light/dark ground over web pages.</li>
+        <li><strong>Sidebar, menus &amp; Spaces (#748, #751, #752, #756, #757, #760, #787)</strong>: Right-clicking an open sidebar, Library, Site Controls, or Little Zan menu scrim dismisses it and opens the menu under the pointer at once; adds <code>Ctrl+1..9</code> (macOS) / <code>Alt+1..9</code> (Windows) Space shortcuts and Space tooltips showing Profile and shortcut; elastic-width overflow Space bar; synchronized Space swipe backgrounds; muted inactive emoji Space icons; breathing favicon loading skeleton; Liquid Glass Update pill.</li>
+        <li><strong>Window frame, extensions &amp; Little Zan (#723, #742, #749, #754, #759, #768, #774)</strong>: Supports Arc-style window drag from top blank web content; draws the web card’s shadow on macOS and beside the docked sidebar; gives extension popups the Zan 12pt rounded frame, soft shadow, and hairline stroke; ships Little Zan permission prompts, editable top-bar domain, and open/close zoom animation; owns Windows shell dialogs by the root of member-profile windows.</li>
+        <li><strong>Settings (#791, #792, #795)</strong>: Gives Profiles and Spaces their own pages beside General, raises the light Settings window’s contrast for the pane, filter field, and selected page, and drops the outline from an off switch’s thumb in Light.</li>
+        <li><strong>Engine</strong>: Rebuilt <code>darwin-arm64</code> and <code>win32-x64</code> hosts on Chromium <code>160.0.8195.45</code> (<code>113c1465</code>) with Pion <code>ccda76fd</code>, Invar <code>85603db2</code>, and a <code>0.5.6 → 0.5.8</code> macOS <code>.zdelta</code> patch (<code>142.3 MiB</code>; Windows uses the full <code>212.0 MiB</code> package). Post-cut engine fixes (Firefox cookies/localStorage #781, background last-tab close placeholder #786, Firefox saved passwords #788, sidebar resize bar corner inset #789, and Arc <code>%s</code> keyword search #790) will ship in the next host rebuild.</li>
+      </ul>
+    </article>
+
     <article class="cl-entry" id="v0.5.7">
       <div class="cl-meta">
         <span class="cl-ver">v0.5.7</span>

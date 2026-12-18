@@ -6,6 +6,19 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.5.8] - 2026-12-18
+
+### Added & Improved
+- **Browser import (#750, #761, #766, #772, #779, #780)**: Extended browser import to Chromium-family browsers (bookmarks, history, cookies, localStorage, and IndexedDB) and Firefox-family browsers (bookmarks and history), with official browser icons for each import source.
+- **Library (#769, #770, #771, #776, #777, #778)**: Shows each Space as an editable column inside a 416pt Library that replaces the sidebar and pushes the web page aside instead of resizing it, with drag-and-drop and column-menu Space reordering.
+- **New Tab & empty canvas (#747, #783)**: Empty tabs no longer show an inline input field; the New Tab palette opens on demand centered on the whole window with a deeper shadow and an opaque light/dark ground over web pages.
+- **Sidebar, menus & Spaces (#748, #751, #752, #756, #757, #760, #787)**: Right-clicking an open sidebar, Library, Site Controls, or Little Zan menu scrim dismisses it and opens the menu under the pointer at once; adds `Ctrl+1..9` (macOS) / `Alt+1..9` (Windows) Space shortcuts and Space tooltips showing Profile and shortcut; elastic-width overflow Space bar; synchronized Space swipe backgrounds; muted inactive emoji Space icons; breathing favicon loading skeleton; Liquid Glass Update pill.
+- **Window frame, extensions & Little Zan (#723, #742, #749, #754, #759, #768, #774)**: Supports Arc-style window drag from top blank web content; draws the web card’s shadow on macOS and beside the docked sidebar; gives extension popups the Zan 12pt rounded frame, soft shadow, and hairline stroke; ships Little Zan permission prompts, editable top-bar domain, and open/close zoom animation; owns Windows shell dialogs by the root of member-profile windows.
+- **Settings (#791, #792, #795)**: Gives Profiles and Spaces their own pages beside General, raises the light Settings window’s contrast for the pane, filter field, and selected page, and drops the outline from an off switch’s thumb in Light.
+
+### Engine
+- Rebuilt `darwin-arm64` and `win32-x64` hosts on Chromium `160.0.8195.45` (`113c1465`) with Pion `ccda76fd`, Invar `85603db2`, and a `0.5.6 → 0.5.8` macOS `.zdelta` patch (`142.3 MiB`; Windows uses the full `212.0 MiB` package). Post-cut engine fixes (Firefox cookies/localStorage #781, background last-tab close placeholder #786, Firefox saved passwords #788, sidebar resize bar corner inset #789, and Arc `%s` keyword search #790) will ship in the next host rebuild.
+
 ## [0.5.7] - 2026-12-18
 
 ### Added & Improved
