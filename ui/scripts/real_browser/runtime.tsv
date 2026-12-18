@@ -50,11 +50,18 @@ gap:historical	site-controls	Button/Reload	0	activate	executeCommand
 gap:historical	site-controls	Button/Site Data and Permissions	0	activate	createTab
 gap:historical	site-controls	Button/Site Information: Secure	0	activate	createTab
 gap:historical	site-controls	Button/Site Settings	0	activate	createTab
-gap:historical	site-controls	Button/Space S0	0	activate	showProfileInWindow
-gap:historical	site-controls	Button/Space S1	0	activate	showProfileInWindow
-gap:historical	site-controls	Button/Space S2	0	activate	showProfileInWindow
-gap:historical	site-controls	Button/Space S3	0	activate	showProfileInWindow
-gap:historical	site-controls	Button/Space S4	0	activate	showProfileInWindow
+case_space_s0	site-controls	Button/Space S0	0	activate	showProfileInWindow
+case_space_s1	site-controls	Button/Space S1	0	activate	showProfileInWindow
+case_space_s2	site-controls	Button/Space S2	0	activate	showProfileInWindow
+case_space_s3	site-controls	Button/Space S3	0	activate	showProfileInWindow
+case_space_s4	site-controls	Button/Space S4	0	activate	showProfileInWindow
+case_space_s5	site-controls	Button/Space S5	0	activate	showProfileInWindow
+case_space_s6	site-controls	Button/Space S6	0	activate	showProfileInWindow
+case_space_s7	site-controls	Button/Space S7	0	activate	showProfileInWindow
+case_space_s8	site-controls	Button/Space S8	0	activate	showProfileInWindow
+case_space_s9	site-controls	Button/Space S9	0	activate	showProfileInWindow
+case_space_s10	site-controls	Button/Space S10	0	activate	showProfileInWindow
+case_space_s11	site-controls	Button/Space S11	0	activate	showProfileInWindow
 gap:historical	site-controls	Button/Toggle Sidebar	0	activate	toggleSidebar
 gap:historical	site-controls	Button/Tool 0	0	activate	triggerExtensionAction
 gap:historical	tab-menu	Button/1Password	0	activate	triggerExtensionAction

@@ -746,6 +746,26 @@ def case_drag_before(browser):
     until("drag fixture removed", lambda: not browser.desktop.find("Row 2"), browser.proc)
 
 
+def seed_compact_spaces(profile):
+    zan = profile / "Zan"
+    zan.mkdir(parents=True, exist_ok=True)
+    theme = {
+        "points": [{"x": 0.5, "y": 0.5, "color": "#4F86F7"}],
+        "mode": "auto",
+        "grain": 0.0,
+        "intensity": 0.5,
+    }
+    spaces = [{"id": f"s{i}", "name": f"S{i}", "profileId": "Default", "theme": theme} for i in range(12)]
+    (zan / "global.json").write_text(json.dumps({"spaces": spaces}), encoding="utf8")
+
+
+def case_compact_spaces(browser):
+    for i in (*range(1, 12), 0):
+        browser.click(f"Space S{i}", witness=(f"case_space_s{i}", "site-controls"), invoke=True)
+        browser.control(f"Hide Pinned Tabs of S{i}")
+    browser.check("compact spaces")
+
+
 def check_profiles(exe, lib):
     start = time.monotonic()
     if not TRACE.enabled:
@@ -758,6 +778,8 @@ def check_profiles(exe, lib):
                 check_navigation(browser, until, before_input=TRACE.finish, original_id=original_id)
     with scratch("zan-profiles-") as profile:
         title = "Row 1" if TRACE.enabled else "Profile smoke"
+        if TRACE.enabled:
+            seed_compact_spaces(profile)
         with launch(exe, profile, lib, title=title) as browser:
             if not TRACE.enabled:
                 check_tabs(browser, until)
@@ -765,6 +787,7 @@ def check_profiles(exe, lib):
                 case_drag_before(browser)
                 check_navigation(browser, until, before_input=TRACE.finish)
                 app_menu.check_pages(browser, until, settings=True)
+                case_compact_spaces(browser)
             browser.settings()
             original = until("original profile name",
                              lambda: catalog(profile).get("Default", {}).get("name"), browser.proc)

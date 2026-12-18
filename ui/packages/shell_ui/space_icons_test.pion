@@ -1,19 +1,66 @@
-test "space icons: Arc's spacing, about 34pt apart for few Spaces, closer for more, dots once 23pt would not hold them" {
-  debug_assert(space_icons_pitch(1, 160.0) == Some(SPACE_ICON_PITCH_MAX), "one Space: 34pt")
-  debug_assert(space_icons_pitch(3, 160.0) == Some(SPACE_ICON_PITCH_MAX), "three Spaces in 160pt: 34pt apart")
-  debug_assert(space_icons_pitch(5, 160.0) == Some(32.0), "five in 160pt: 32pt apart")
-  debug_assert(space_icons_pitch(6, 160.0) == Some(26.0), "six in 160pt: 26pt apart, whole points")
-  debug_assert(space_icons_pitch(7, 160.0) is None && space_icons_pitch(8, 160.0) is None, "seven or eight in 160pt: dots")
-  debug_assert(space_icons_pitch(8, 192.0) == Some(24.0), "eight in 192pt: 24pt apart")
+test "space icons: Arc's spacing, 23..34pt full icons, 12..22pt compact dot-icon mode, 12pt scroll floor" {
+  debug_assert(space_icons_pitch(1, 160.0) == SPACE_ICON_PITCH_MAX && !space_icons_compact(1, 160.0), "one Space: 34pt full")
+  debug_assert(space_icons_pitch(3, 160.0) == SPACE_ICON_PITCH_MAX && !space_icons_compact(3, 160.0), "three Spaces in 160pt: 34pt full")
+  debug_assert(space_icons_pitch(5, 160.0) == 32.0 && !space_icons_compact(5, 160.0), "five in 160pt: 32pt full")
+  debug_assert(space_icons_pitch(6, 160.0) == 26.0 && !space_icons_compact(6, 160.0), "six in 160pt: 26pt full")
+  debug_assert(space_icons_pitch(7, 160.0) == 22.0 && space_icons_compact(7, 160.0), "seven in 160pt: 22pt compact")
+  debug_assert(space_icons_pitch(8, 160.0) == 20.0 && space_icons_compact(8, 160.0), "eight in 160pt: 20pt compact")
+  debug_assert(space_icons_pitch(8, 124.0) == 15.0 && space_icons_compact(8, 124.0), "eight in 124pt: 15pt compact")
+  debug_assert(space_icons_pitch(15, 124.0) == SPACE_ICON_COMPACT_PITCH_MIN && space_icons_compact(15, 124.0), "fifteen in 124pt: 12pt scroll floor")
+  debug_assert(space_icons_pitch(8, 192.0) == 24.0 && !space_icons_compact(8, 192.0), "eight in 192pt: 24pt full")
   for n in 1..<40 {
-    for r in [32.0, 80.0, 160.0, 240.0, 400.0] {
-      match space_icons_pitch(n, r) {
-        Some(p) => debug_assert(p >= SPACE_ICON_PITCH_MIN && p <= SPACE_ICON_PITCH_MAX && p * n.to_double() <= r, "\{n} in \{r}: \{p}")
-        None => debug_assert(n.to_double() * SPACE_ICON_PITCH_MIN > r, "\{n} in \{r}: dots only where icons would not fit")
+    for r in [32.0, 80.0, 124.0, 160.0, 240.0, 400.0] {
+      let p = space_icons_pitch(n, r)
+      let c = space_icons_compact(n, r)
+      debug_assert(p >= SPACE_ICON_COMPACT_PITCH_MIN && p <= SPACE_ICON_PITCH_MAX, "\{n} in \{r}: \{p}")
+      if !c {
+        debug_assert(p >= SPACE_ICON_PITCH_MIN && p * n.to_double() <= r, "\{n} in \{r}: full icons fit (\{p})")
+      } else if n.to_double() * SPACE_ICON_COMPACT_PITCH_MIN <= r {
+        debug_assert(p < SPACE_ICON_PITCH_MIN && p * n.to_double() <= r, "\{n} in \{r}: compact fits without scroll (\{p})")
+      } else {
+        debug_assert(p == SPACE_ICON_COMPACT_PITCH_MIN, "\{n} in \{r}: clamped to 12pt scroll floor (\{p})")
       }
     }
   }
-  debug_assert(space_icons_on_rail(5) && !space_icons_on_rail(6), "the rail: icons up to five")
+  debug_assert(space_icons_rail_height(0) == 0.0 && !space_icons_rail_compact(0), "rail: 0 Spaces")
+  debug_assert(space_icons_rail_height(3) == 3.0 * SPACE_ICON_RAIL_PITCH && !space_icons_rail_compact(3) && space_icons_rail_pitch(3) == SPACE_ICON_RAIL_PITCH, "rail: 3 Spaces full")
+  debug_assert(space_icons_rail_height(5) == 5.0 * SPACE_ICON_RAIL_PITCH && !space_icons_rail_compact(5) && space_icons_rail_pitch(5) == SPACE_ICON_RAIL_PITCH, "rail: 5 Spaces full")
+  debug_assert(space_icons_rail_height(8) == 5.0 * SPACE_ICON_RAIL_PITCH && space_icons_rail_compact(8) && space_icons_rail_pitch(8) == 17.0, "rail: 8 Spaces compact 17pt")
+  debug_assert(space_icons_rail_height(15) == 5.0 * SPACE_ICON_RAIL_PITCH && space_icons_rail_compact(15) && space_icons_rail_pitch(15) == SPACE_ICON_COMPACT_PITCH_MIN, "rail: 15 Spaces 12pt scroll floor")
+  // Hover slot along a 156pt strip with 8 compact slots spanning 124pt (centered, margin 16pt, step 15.5pt)
+  debug_assert(space_icons_hover_slot(0.0, 8, 124.0, 156.0, 0.0, scrolls=false) == 0, "left margin clamps to slot 0")
+  debug_assert(space_icons_hover_slot(16.0 + 4.0 * 15.5 + 7.0, 8, 124.0, 156.0, 0.0, scrolls=false) == 4, "slot 4")
+  debug_assert(space_icons_hover_slot(155.0, 8, 124.0, 156.0, 0.0, scrolls=false) == 7, "right margin clamps to slot 7")
+  // Scrolled 15 slots (min span 184pt, step ~12.27pt, scroll=24pt)
+  debug_assert(space_icons_hover_slot(6.0, 15, 124.0, 156.0, 24.0, scrolls=true) == 2, "scrolled offset maps to slot 2")
+}
+
+test "space icons: Arc elastic-width compact layout gap, center distances, and scroll floor" {
+  // 8 Spaces in 124pt: W_icon=16, W_dot=4.5 -> gap = (124 - 16 - 7*4.5) / 7 = 76.5/7 = 10.92857pt
+  debug_assert(!space_icons_compact_scrolls(8, 124.0), "8 Spaces in 124pt fit without scrolling")
+  let g8 = space_icons_compact_gap(8, 124.0)
+  debug_assert((g8 - 76.5 / 7.0).abs() < 0.001, "8 Spaces gap=(room-W_icon-(n-1)*W_dot)/(n-1) (got \{g8})")
+  let dd = SPACE_ICON_COMPACT_DOT + g8
+  let di = (SPACE_ICON_COMPACT_DOT + SPACE_ICON_COMPACT_ICON) / 2.0 + g8
+  debug_assert((di - dd - (SPACE_ICON_COMPACT_ICON - SPACE_ICON_COMPACT_DOT) / 2.0).abs() < 0.001, "icon-dot center dist = dot-dot + (W_icon - W_dot)/2")
+  // 15 Spaces in 124pt: min span = 16 + 14*12 = 184 > 124 -> scrolls with gap floored at 7.5pt
+  debug_assert(space_icons_compact_scrolls(15, 124.0), "15 Spaces in 124pt scroll")
+  debug_assert(space_icons_compact_gap(15, 124.0) == SPACE_ICON_COMPACT_GAP_MIN, "15 Spaces gap floored at 7.5pt")
+  debug_assert(!space_icons_rail_compact_scrolls(8) && space_icons_rail_compact_scrolls(15), "rail: 8 compact fits, 15 scrolls")
+}
+
+test "space icons: scroll target brings active icon into view with edge-fade margin and stays put when visible" {
+  // 15 Spaces at 12pt in 156pt viewport: total 180pt, max scroll 24pt
+  debug_assert(space_icons_scroll_target(0, 15, 12.0, 156.0, 0.0) == 0.0, "first at start stays 0")
+  debug_assert(space_icons_scroll_target(14, 15, 12.0, 156.0, 0.0) == 24.0, "last scrolls to max")
+  debug_assert(space_icons_scroll_target(0, 15, 12.0, 156.0, 24.0) == 0.0, "first scrolls back to 0")
+  // 30 Spaces at 12pt in 156pt viewport: total 360pt, max scroll 204pt
+  let mid = space_icons_scroll_target(15, 30, 12.0, 156.0, 0.0)
+  debug_assert(mid == 48.0, "Space 15 scrolled into view with 12pt margin (got \{mid})")
+  let back = space_icons_scroll_target(3, 30, 12.0, 156.0, 204.0)
+  debug_assert(back == 24.0, "Space 3 scrolled back into view with 12pt margin (got \{back})")
+  // Fits without scrolling: always 0
+  debug_assert(space_icons_scroll_target(7, 8, 15.0, 156.0, 0.0) == 0.0, "8 compact Spaces: 0 scroll")
 }
 
 test "space icons: the active Space's ink is its color reading at 3:1 on the frame, Paper's the frame's ink" {

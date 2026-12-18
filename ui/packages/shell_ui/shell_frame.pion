@@ -5061,8 +5061,8 @@ fn sidebar_takeover_host(outer : view::View, hooks : Option[ShellHostHooks]) -> 
 }
 
 ///| The sidebar's foot (Zen's `#zen-sidebar-foot-buttons`, 32pt, 4pt apart): the host's button at its start, every
-///| Space in the middle (Arc's Space bar) as its icon where they all fit (space_icons.pion), else as at most five dots
-///| round the active one (space_dots.pion), as many as the strip holds, the host's buttons at its end. `reserved`: the width the host's buttons and the foot's
+///| Space in the middle (Arc's Space bar) as its icon (space_icons.pion), centered when they all fit and scrolling
+///| horizontally between the foot's buttons when they overflow. `reserved`: the width the host's buttons and the foot's
 ///| margins take beside the strip (80 for one button at each end, 36 more for each other) as docked; `bar_inset`,
 ///| what the sidebar's side insets take beyond that now (a floating sidebar's wider one).
 fn build_space_carousel_bar(
@@ -5095,24 +5095,18 @@ fn build_space_carousel_bar(
       .shrink(view::Live::Is(1.0))
       .basis(view::Live::Is(Some(SP_0)))
       .min_width(view::Live::Is(Some(SP_0)))
-      .height(view::Live::Is(Some(SP_32)))
+      .height(view::Live::Is(Some(SP_32 + SP_4)))
+      .margin(view::Live::Is((SP_0, SP_0, SP_0, SP_0 - SP_4)))
       .row(view::Live::Is(true))
       .lines_up(view::Live::Is(Some(view::Along::Middle)))
       .lies_along(view::Live::Is(view::Lies::Middle))
-      .gap(view::Live::Is(3.0))
-      .cut()
-      // (the room between the host's buttons: every Space's icon where they all fit, else as many dots as it
-      // holds, five at most, the smallest at an end saying more Spaces lie beyond it)
+      // (the room between the host's buttons: every Space's icon, centered when all fit, horizontally scrollable beyond)
       let room = fn() -> Double {
         let ww = strip.window_w()
         let eff_w = if ww > 0.0 { ww - trailing_seam() } else { SHELL_SIDEBAR_W_WIDE }
         dmath::max(SP_32, eff_w - reserved - bar_inset())
       }
-      let dots_cap = fn() -> Int {
-        let c = (room() / SPACE_DOT_PITCH).floor().to_int()
-        if c > SPACE_DOTS_MAX { SPACE_DOTS_MAX } else if c < 1 { 1 } else { c }
-      }
-      space_bar(strip, model, emit, tips~, room~, dots_cap~, swipe~)
+      space_bar(strip, model, emit, tips~, room~, swipe~)
     })
     let _ = bar.box(fn(right : view::View) -> Unit {
       let _ = right.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(SP_0)).rigid()

@@ -1,6 +1,7 @@
 // The Spaces' icons at the sidebar's foot, as Arc's Space bar: every Space a button with its icon (a glyph, an emoji,
 // or a dot for none), the active one in its color, the others gray (an emoji faded), few spread about 34pt apart and
-// more packed closer; dots once 23pt apart would not hold them all (space_dots_test.pion).
+// more packed closer down to 23pt; beyond that the strip scrolls horizontally (and the Icon Rail vertically) with soft
+// edge fades, always keeping the active Space's icon in view.
 
 import "lg"
 import "shell_ui"
@@ -63,11 +64,13 @@ fn spi_marks(t : ui::Tester) -> Array[(Int, String, Int64, Double, Double, Doubl
   for d in t.drawn() {
     let cx = d.x + d.w / 2.0
     let cy = d.y + d.h / 2.0
-    let what = if d.shapes.length() > 0 && (d.tint & 0xFFL) > 0L {
+    let what = if d.alpha <= 0.001 {
+      ""
+    } else if d.shapes.length() > 0 && (d.tint & 0xFFL) > 0L {
       "glyph"
     } else if d.words != "" {
       "emoji"
-    } else if d.w == shell_ui::SPACE_ICON_DOT && d.h == d.w && d.radius > 0.0 && (d.ground & 0xFFL) > 0L {
+    } else if d.w >= shell_ui::SPACE_ICON_COMPACT_DOT - 0.1 && d.w <= shell_ui::SPACE_ICON_DOT + 0.1 && d.h == d.w && d.radius > 0.0 && (d.ground & 0xFFL) > 0L {
       "dot"
     } else {
       ""
@@ -173,7 +176,7 @@ test "Space icons: 1, 3 and 5 Spaces at 240pt, 6 and 8 at 320pt, glyph, emoji an
   })
 }
 
-test "Space icons: few spread 34pt apart, more packed closer, dots once they would be closer than 23pt, back to icons as the sidebar widens" {
+test "Space icons: 8 Spaces at 240pt use Arc compact dot-icon bar (no scroll, hover reveals icon, 200ms crossfade on switch & swipe) and 15 Spaces fall back to 12pt scroll in light and dark" {
   with_zan_test_globals(fn() {
     let p3 = {
       let store = SidebarStore::new(7802, fn(_, _) { () }, fn(_, _, _, _) { () })
@@ -185,23 +188,236 @@ test "Space icons: few spread 34pt apart, more packed closer, dots once they wou
       p
     }
     debug_assert(p3 == shell_ui::SPACE_ICON_PITCH_MAX, "three Spaces 34pt apart (\{p3})")
-    // (eight at 240pt: dots; at 320pt: icons, closer than three's)
-    let store = SidebarStore::new(7803, fn(_, _) { () }, fn(_, _, _, _) { () })
-    store.apply_snapshot(parse_snapshot_json(spi_snapshot(8, 0, width=240)))
-    let t = spi_tester(store, 240.0)
-    t.run_for(400.0)
-    let narrow = spi_buttons(t)
-    debug_assert(narrow.length() == 5 && narrow[0].3 == shell_ui::SPACE_DOT_PITCH, "eight at 240pt: five dots (\{narrow.length()} of \{narrow[0].3}pt)")
-    for m in spi_marks(t) { debug_assert(m.1 == "dot", "eight at 240pt: no glyph or emoji drawn (\{spi_fmt(spi_marks(t))})") }
-    t.dispose()
-    let store2 = SidebarStore::new(7804, fn(_, _) { () }, fn(_, _, _, _) { () })
-    store2.apply_snapshot(parse_snapshot_json(spi_snapshot(8, 3, width=320)))
-    let t2 = spi_tester(store2, 320.0)
-    t2.run_for(400.0)
-    let wide = spi_buttons(t2)
-    debug_assert(wide.length() == 8 && wide[0].3 < p3 && wide[0].3 >= shell_ui::SPACE_ICON_PITCH_MIN, "eight at 320pt: all eight as icons, closer (\{wide.length()} of \{wide[0].3}pt)")
-    spi_assert_rest(t2, 8, 3, false, 320.0, "eight at 320pt")
-    t2.dispose()
+    // 1) 8 Spaces @240pt: compact mode, ALL 8 fit without scrolling, active shows colored icon, rest uniform 4.5pt gray dots
+    for dark in [false, true] {
+      let store = SidebarStore::new(7810 + (if dark { 50 } else { 0 }), fn(_, _) { () }, fn(_, _, _, _) { () })
+      store.apply_snapshot(parse_snapshot_json(spi_snapshot(8, 0, dark=dark, width=240)))
+      let t = spi_tester(store, 240.0)
+      t.run_for(400.0)
+      let (lx, _, lw, _) = t.get(view::Role::Button, label="Library").rect
+      let (rx, _, _, _) = t.get(view::Role::Button, label="Create New").rect
+      let rest_ink = shell_ui::space_icon_rest_ink(dark, 0.0)
+      let mut first_dot_cx = -1.0
+      let mut last_dot_cx = -1.0
+      let g8 = shell_ui::space_icons_compact_gap(8, 124.0)
+      let want_dot_w = shell_ui::SPACE_ICON_COMPACT_DOT + g8
+      let want_icon_w = shell_ui::SPACE_ICON_COMPACT_ICON + g8
+      for active in [0, 4, 7] {
+        store.apply_snapshot(parse_snapshot_json(spi_snapshot(8, active, dark=dark, width=240)))
+        t.run_for(400.0)
+        let bs = spi_buttons(t)
+        debug_assert(bs.length() == 8, "8 Spaces (dark=\{dark}): all 8 slots present (\{bs.length()})")
+        // Elastic-width compact cells: dot cells are W_dot+gap, active icon cell is W_icon+gap
+        for k in 0..<8 {
+          let want_w = if k == active { want_icon_w } else { want_dot_w }
+          debug_assert((bs[k].3 - want_w).abs() < 0.25, "8 Spaces active=\{active}: slot \{k} width=\{bs[k].3} vs \{want_w}")
+        }
+        // Equal edge-to-edge gaps, and dot-icon center dist = dot-dot center dist + (W_icon - W_dot)/2
+        if active == 4 {
+          let dd = (bs[2].1 + bs[2].3 / 2.0) - (bs[1].1 + bs[1].3 / 2.0)
+          let di = (bs[4].1 + bs[4].3 / 2.0) - (bs[3].1 + bs[3].3 / 2.0)
+          let diff = (shell_ui::SPACE_ICON_COMPACT_ICON - shell_ui::SPACE_ICON_COMPACT_DOT) / 2.0
+          debug_assert((di - dd - diff).abs() < 0.25, "8 Spaces: icon-dot center dist (\{di}) = dot-dot (\{dd}) + \{diff}")
+          first_dot_cx = bs[0].1 + bs[0].3 / 2.0
+          last_dot_cx = bs[7].1 + bs[7].3 / 2.0
+        }
+        // All 8 fit cleanly between Library and Create New (no scroll overflow)
+        debug_assert(bs[0].1 >= lx + lw - 0.5 && bs[7].1 + bs[7].3 <= rx + 0.5, "8 Spaces: all 8 fit in strip without scrolling")
+        let ms = spi_marks(t)
+        for k in 0..<8 {
+          let mut found_dot = false
+          let mut found_icon = false
+          for m in ms {
+            if m.0 == k {
+              if m.1 == "dot" { found_dot = true }
+              if m.1 == "glyph" || m.1 == "emoji" { found_icon = true }
+            }
+          }
+          if k == active {
+            let want_icon = spi_icon(k) != ""
+            debug_assert(found_icon == want_icon && found_dot == !want_icon, "8 Spaces active \{active} (dark=\{dark}): active Space \{k} shows its icon (icon=\{found_icon}, dot=\{found_dot})")
+          } else {
+            debug_assert(found_dot && !found_icon, "8 Spaces active \{active} (dark=\{dark}): inactive Space \{k} is a dot only (dot=\{found_dot}, icon=\{found_icon})")
+          }
+        }
+        // Uniform gray dot ink for inactive Spaces
+        for m in ms {
+          if m.0 != active && m.1 == "dot" {
+            debug_assert(m.2 == rest_ink, "8 Spaces: inactive dot \{m.0} uses uniform rest gray (\{m.2} vs \{rest_ink})")
+          }
+        }
+        debug_assert(t.scroll_faults().length() == 0, "8 Spaces: 0 scroll faults")
+        debug_assert(t.fanout_faults().length() == 0, "8 Spaces: fanout <= 64")
+        match t.idle_said() {
+          Some(why) => debug_assert(false, "8 Spaces active \{active}: idle at rest (\{why})")
+          None => ()
+        }
+      }
+      // Hovering inside the strip on Space 3 (with Space 4 active):
+      // First & last dot centers stay fixed; Space 3 expands (4.5 -> 16pt) & Space 4 collapses (16 -> 4.5pt) over 190ms ease-out!
+      store.apply_snapshot(parse_snapshot_json(spi_snapshot(8, 4, dark=dark, width=240)))
+      t.run_for(400.0)
+      let bs_before = spi_buttons(t)
+      let b3 = bs_before[3]
+      let b4_cx_before = bs_before[4].1 + bs_before[4].3 / 2.0
+      let strip_cy = b3.2 + b3.4 / 2.0
+      t.move_to(b3.1 + b3.3 / 2.0, strip_cy)
+      // Mid-transition (~96ms): both Space 3 and Space 4 are mid-width and partially visible; first & last dots stay fixed!
+      t.run_for(96.0)
+      let bs_mid = spi_buttons(t)
+      debug_assert((bs_mid[0].1 + bs_mid[0].3 / 2.0 - first_dot_cx).abs() < 0.25, "8 Spaces: first dot stays fixed mid-transition")
+      debug_assert((bs_mid[7].1 + bs_mid[7].3 / 2.0 - last_dot_cx).abs() < 0.25, "8 Spaces: last dot stays fixed mid-transition")
+      debug_assert(bs_mid[3].3 > want_dot_w + 2.0 && bs_mid[3].3 < want_icon_w - 1.0, "8 Spaces: Space 3 expands mid-190ms (\{bs_mid[3].3})")
+      debug_assert(bs_mid[4].3 > want_dot_w + 1.0 && bs_mid[4].3 < want_icon_w - 2.0, "8 Spaces: Space 4 collapses mid-190ms (\{bs_mid[4].3})")
+      // Settle after 250ms: Space 3 is full-color glyph at W_icon+gap, Space 4 is W_dot+gap, NO tooltip!
+      t.run_for(250.0)
+      debug_assert(t.query(view::Role::Tooltip, label="Space 3") is None, "8 Spaces compact (dark=\{dark}): no tooltip in compact mode")
+      let bs_after = spi_buttons(t)
+      debug_assert((bs_after[0].1 + bs_after[0].3 / 2.0 - first_dot_cx).abs() < 0.25, "8 Spaces: first dot stays fixed after hover")
+      debug_assert((bs_after[7].1 + bs_after[7].3 / 2.0 - last_dot_cx).abs() < 0.25, "8 Spaces: last dot stays fixed after hover")
+      debug_assert((bs_after[3].3 - want_icon_w).abs() < 0.25, "8 Spaces: hovered Space 3 expanded to W_icon+gap")
+      debug_assert((bs_after[4].3 - want_dot_w).abs() < 0.25, "8 Spaces: former active Space 4 collapsed to W_dot+gap")
+      let b4_cx_after = bs_after[4].1 + bs_after[4].3 / 2.0
+      debug_assert((b4_cx_after - b4_cx_before).abs() > 4.0, "8 Spaces: Space 4 center shifted smoothly as Space 3 expanded")
+      let mut s3_glyph = false
+      let mut s3_color = 0L
+      let mut s4_dot = false
+      for m in spi_marks(t) {
+        if m.0 == 3 && m.1 == "glyph" { s3_glyph = true; s3_color = m.2 }
+        if m.0 == 4 && m.1 == "dot" { s4_dot = true }
+      }
+      debug_assert(s3_glyph && s3_color != rest_ink && s4_dot, "8 Spaces (dark=\{dark}): hovered Space 3 full-color glyph, Space 4 dot")
+      // Click-switch (Space 4 -> Space 3): Space 3 stays full immediately; old active Space 4 snaps to 2x dot (no icon fade) and shrinks over ~110ms
+      store.apply_snapshot(parse_snapshot_json(spi_snapshot(8, 3, dark=dark, width=240)))
+      t.frame(ms=16.0)
+      let bs_click = spi_buttons(t)
+      let b4_click_cx = bs_click[4].1 + bs_click[4].3 / 2.0
+      let mut s4_emoji_on_click = false
+      let mut s4_dot_w_16 = 0.0
+      for d in t.drawn() {
+        let cx = d.x + d.w / 2.0
+        let cy = d.y + d.h / 2.0
+        if (cy - strip_cy).abs() > 16.0 { continue }
+        if d.words != "" && d.alpha > 0.05 && (cx - b4_click_cx).abs() < 6.0 { s4_emoji_on_click = true }
+        if d.w >= shell_ui::SPACE_ICON_COMPACT_DOT - 0.2 && d.w <= shell_ui::SPACE_ICON_COMPACT_DOT * 2.1 && (d.h - d.w).abs() < 0.2 && d.radius > 0.0 && (cx - b4_click_cx).abs() < 2.0 {
+          s4_dot_w_16 = d.w
+        }
+      }
+      debug_assert(!s4_emoji_on_click, "8 Spaces (dark=\{dark}): old active Space 4 has zero icon fade-out on click")
+      debug_assert(s4_dot_w_16 > shell_ui::SPACE_ICON_COMPACT_DOT * 1.4, "8 Spaces (dark=\{dark}): old active Space 4 pops to ~2x dot on click (w@16ms=\{s4_dot_w_16})")
+      t.run_for(300.0)
+      // Leaving the strip keeps active Space 3 expanded and Space 4 as normal 4.5pt dot
+      t.move_to(4.0, 4.0)
+      t.run_for(300.0)
+      let mut s3_glyph_after = false
+      let mut s4_dot_after = false
+      for m in spi_marks(t) {
+        if m.0 == 3 && m.1 == "glyph" { s3_glyph_after = true }
+        if m.0 == 4 && m.1 == "dot" { s4_dot_after = true }
+      }
+      debug_assert(s3_glyph_after && s4_dot_after, "8 Spaces (dark=\{dark}): leaving strip keeps active Space 3 icon and Space 4 dot")
+      t.dispose()
+    }
+    // 2) 15 Spaces @240pt: extreme fallback (room/15 < 12pt -> 12pt pitch + horizontal scroll)
+    for dark in [false, true] {
+      let calls : Array[String] = []
+      let store = SidebarStore::new(7825 + (if dark { 50 } else { 0 }), fn(m, p) { calls.push(m + ":" + p) }, fn(_, _, _, _) { () })
+      store.apply_snapshot(parse_snapshot_json(spi_snapshot(15, 0, dark=dark, width=240)))
+      let t = spi_tester(store, 240.0)
+      t.run_for(400.0)
+      let (lx, ly, lw, lh) = t.get(view::Role::Button, label="Library").rect
+      let (rx, _, _, _) = t.get(view::Role::Button, label="Create New").rect
+      let strip_l = lx + lw
+      let strip_r = rx
+      let bs0 = spi_buttons(t)
+      debug_assert(bs0.length() == 15, "15 Spaces at 240pt: all 15 slots exist (\{bs0.length()})")
+      debug_assert((bs0[1].3 - (shell_ui::SPACE_ICON_COMPACT_DOT + shell_ui::SPACE_ICON_COMPACT_GAP_MIN)).abs() < 0.1, "15 Spaces at 240pt: inactive dot 12pt cell (\{bs0[1].3})")
+      debug_assert((bs0[0].3 - (shell_ui::SPACE_ICON_COMPACT_ICON + shell_ui::SPACE_ICON_COMPACT_GAP_MIN)).abs() < 0.1, "15 Spaces at 240pt: active icon cell (\{bs0[0].3})")
+      debug_assert(bs0[14].1 + bs0[14].3 > strip_r + 1.0, "15 Spaces: overflows right before scroll")
+      // Horizontal wheel over strip scrolls strip WITHOUT switching Space
+      calls.clear()
+      let x0_before = bs0[0].1
+      t.wheel_with((strip_l + strip_r) / 2.0, ly + lh / 2.0, 60.0, 0.0, 0)
+      t.run_for(400.0)
+      debug_assert(spi_buttons(t)[0].1 < x0_before - 5.0, "15 Spaces: horizontal wheel scrolls strip")
+      debug_assert(calls.length() == 0, "15 Spaces: scrolling strip never switches Space (\{calls.join(", ")})")
+      for active in [14, 7, 0] {
+        store.apply_snapshot(parse_snapshot_json(spi_snapshot(15, active, dark=dark, width=240)))
+        t.run_for(600.0)
+        let b = t.get(view::Role::Button, label="Space Space \{active}").rect
+        debug_assert(b.0 >= strip_l - 0.5 && b.0 + b.2 <= strip_r + 0.5, "15 Spaces (dark=\{dark}): Space \{active} scrolled into strip (\{b.0}..\{b.0 + b.2} in \{strip_l}..\{strip_r})")
+        debug_assert(t.fanout_faults().length() == 0, "15 Spaces: fanout <= 64")
+        match t.idle_said() {
+          Some(why) => debug_assert(false, "15 Spaces active \{active}: idle at rest (\{why})")
+          None => ()
+        }
+      }
+      t.dispose()
+    }
+    // 3) Two-finger horizontal swipe on the page area still switches Spaces and crossfades dot <-> icon
+    let sw_calls : Array[String] = []
+    let sw_store = SidebarStore::new(7890, fn(m, p) { sw_calls.push(m + ":" + p) }, fn(_, _, _, _) { () })
+    sw_store.apply_snapshot(parse_snapshot_json(spi_snapshot(8, 0, width=240)))
+    let tw = spi_tester(sw_store, 240.0)
+    tw.run_for(400.0)
+    tw.advance(8.0)
+    tw.wheel_phase(120.0, 300.0, 0.0, 5, dx=0.0)
+    for _ in 0..<8 {
+      tw.advance(8.0)
+      tw.wheel_phase(120.0, 300.0, 0.0, 1, dx=14.0)
+    }
+    tw.frame(ms=16.0)
+    // Mid-swipe: Space 1 (emoji) is partially crossfaded in as an icon!
+    let mut mid_s1_emoji = false
+    for m in spi_marks(tw) {
+      if m.0 == 1 && m.1 == "emoji" && m.3 > 0.05 && m.3 < 0.95 { mid_s1_emoji = true }
+    }
+    debug_assert(mid_s1_emoji, "8 Spaces compact swipe: mid-swipe reveals Space 1 emoji partially")
+    for _ in 0..<4 {
+      tw.advance(8.0)
+      tw.wheel_phase(120.0, 300.0, 0.0, 1, dx=14.0)
+    }
+    tw.advance(8.0)
+    tw.wheel_phase(120.0, 300.0, 0.0, 2, dx=0.0)
+    tw.run_for(500.0)
+    debug_assert(sw_calls.contains("showProfileInWindow:" + json_obj_space_switch("Default", "s1")), "page swipe still switches Space in compact mode (\{sw_calls.join(", ")})")
+    tw.dispose()
+    // 4) Initial mount with active Space 14 (last) immediately places Space 14 inside the visible strip
+    let last_store = SidebarStore::new(7891, fn(_, _) { () }, fn(_, _, _, _) { () })
+    last_store.apply_snapshot(parse_snapshot_json(spi_snapshot(15, 14, width=240)))
+    let tl = spi_tester(last_store, 240.0)
+    tl.run_for(200.0)
+    let (llx, _, llw, _) = tl.get(view::Role::Button, label="Library").rect
+    let (lrx, _, _, _) = tl.get(view::Role::Button, label="Create New").rect
+    let b14 = tl.get(view::Role::Button, label="Space Space 14").rect
+    debug_assert(b14.0 >= llx + llw - 0.5 && b14.0 + b14.2 <= lrx + 0.5, "initial mount with Space 14 active places it in view (\{b14.0}..\{b14.0 + b14.2} in \{llx + llw}..\{lrx})")
+    tl.dispose()
+    // 5) Icon Rail with 15 Spaces caps height at 140pt (5 * 28), uses 12pt compact scroll, and keeps active icon in view
+    if COLLAPSED_SIDEBAR_ENABLED {
+      let rail_store = SidebarStore::new(7892, fn(_, _) { () }, fn(_, _, _, _) { () })
+      let rail_snap = fn(active : Int) -> String {
+        let sps : Array[String] = []
+        for k in 0..<15 {
+          sps.push("{\"id\":\"s\{k}\",\"name\":\"Space \{k}\",\"profileId\":\"Default\",\"icon\":\"\{spi_icon(k)}\"}")
+        }
+        "{\"windowId\":\"w-rail\",\"darkMode\":false,\"activeProfileId\":\"Default\",\"activeSpaceId\":\"s\{active}\",\"activeTabId\":1,\"sidebarMode\":\{SIDEBAR_MODE_ICON_RAIL},\"sidebarWidth\":60,\"profiles\":[{\"id\":\"Default\",\"name\":\"Default\",\"active\":true}],\"spaces\":[" +
+        sps.join(",") +
+        "],\"tabs\":[{\"id\":1,\"title\":\"Tab 1\",\"url\":\"https://t1.example\",\"spaceId\":\"s\{active}\"}]}"
+      }
+      rail_store.apply_snapshot(parse_snapshot_json(rail_snap(0)))
+      let tr = spi_tester(rail_store, 60.0)
+      tr.run_for(400.0)
+      let (_, nty, _, nth) = tr.get(view::Role::Button, label="New Tab").rect
+      let r0 = tr.get(view::Role::Button, label="Space Space 0").rect
+      debug_assert(r0.2 == 32.0 && (r0.3 - (shell_ui::SPACE_ICON_COMPACT_ICON + shell_ui::SPACE_ICON_COMPACT_GAP_MIN)).abs() < 0.1, "rail 15 Spaces: active compact button (\{r0.2}x\{r0.3})")
+      debug_assert(r0.1 >= nty + nth - 0.5, "rail: Space 0 below New Tab")
+      debug_assert(tr.scroll_faults().length() == 0, "rail: 0 scroll faults")
+      rail_store.apply_snapshot(parse_snapshot_json(rail_snap(14)))
+      tr.run_for(600.0)
+      let r14 = tr.get(view::Role::Button, label="Space Space 14").rect
+      debug_assert(r14.1 >= nty + nth - 0.5 && r14.1 + r14.3 <= 720.0 + 0.5, "rail: Space 14 scrolled into view")
+      tr.dispose()
+    }
   })
 }
 

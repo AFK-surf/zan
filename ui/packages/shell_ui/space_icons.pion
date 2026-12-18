@@ -1,52 +1,281 @@
 ///| The Spaces at the sidebar's foot (and on the Icon Rail) as Arc's Space bar draws them: one button for each Space,
 ///| its icon in it (a glyph, an emoji, or for a Space with none a small dot, as Arc 1.170.0 draws one), the active
 ///| Space's in its own color and the others gray (an emoji faded). Arc spreads few Spaces apart (about 34pt between
-///| them, measured on 1.170.0) and packs more closer, sharing the room between its foot's buttons (26.5pt for eight,
-///| 23.7pt for nine, in a 262pt sidebar), all of them always shown; where even SPACE_ICON_PITCH_MIN each would not hold
-///| them all, the foot shows the Spaces as dots instead (space_dots.pion).
+///| them, measured on 1.170.0) and packs more closer down to SPACE_ICON_PITCH_MIN (23pt); once room/n < 23pt, all
+///| Spaces sit in an elastic-width row with constant edge-to-edge gap (first and last dots stay fixed): collapsed dot
+///| cells have width SPACE_ICON_COMPACT_DOT (4.5pt) and the expanded icon cell has width SPACE_ICON_COMPACT_ICON
+///| (16pt), pushing adjacent dots smoothly apart. At rest only the active Space is expanded; hovering any slot in the
+///| strip expands that slot and collapses the active Space via independent 190ms ease-out transitions (width, opacity
+///| crossfade, and 0.7->1 / 1->0.8 icon scale, no blur, no cursor-distance offset). Clicking a Space keeps the new
+///| icon full and immediately turns the old active Space into a 2x dot that shrinks back to 1x over ~110ms while its
+///| cell width narrows over 150ms. Only when the minimum edge-to-edge gap (7.5pt) overflows `room` does the strip
+///| scroll with soft edge fades.
 
 import "dmath"
 import "headless"
 import "lg"
+import "motion"
 import "proto"
 import "signals"
 import "ui"
 import "view"
 
-///| The closest the icons are along the foot (Arc packs nine Spaces 23.7pt apart) and the farthest apart they spread
+///| The closest full-icon pitch along the foot (Arc packs nine Spaces 23.7pt apart) and the farthest apart they spread
 ///| (Arc's three, about 34pt apart).
 pub let SPACE_ICON_PITCH_MIN : Double = 23.0
 pub let SPACE_ICON_PITCH_MAX : Double = 34.0
 
-///| How far apart the icons are down the Icon Rail, and the most it shows as icons (as many as it shows dots).
+///| The minimum compact pitch (dot-icon mode) before falling back to scrolling.
+pub let SPACE_ICON_COMPACT_PITCH_MIN : Double = 12.0
+
+///| How far apart the full icons are down the Icon Rail, and the most full icons shown before compact mode / capping.
 pub let SPACE_ICON_RAIL_PITCH : Double = 28.0
 pub let SPACE_ICON_RAIL_MAX : Int = 5
 
 ///| A Space's hover face (the frame's icon buttons' 28pt, radius 6, narrower where the icons are packed closer).
 pub let SPACE_ICON_FACE : Double = 28.0
 
-///| The dot a Space with no icon of its own is drawn as.
+///| The dot a Space with no icon of its own is drawn as (and the smaller uniform dot for inactive Spaces in compact mode).
 pub let SPACE_ICON_DOT : Double = 6.0
+pub let SPACE_ICON_COMPACT_DOT : Double = 4.5
+pub let SPACE_ICON_COMPACT_ICON : Double = IC_MD
+///| Minimum edge-to-edge gap between compact slots before falling back to scrolling (4.5 + 7.5 = 12pt dot pitch).
+pub let SPACE_ICON_COMPACT_GAP_MIN : Double = 7.5
 
-///| How much of an emoji shows on a Space not active (Arc fades them as it grays the glyphs).
+///| How much of an emoji shows on a Space not active in full-icon mode (Arc fades them as it grays the glyphs).
 pub let SPACE_ICON_EMOJI_REST : Double = 0.45
 
-///| How long a Space's icon takes to take its color, or give it up, as the active Space changes.
-pub let SPACE_ICON_MS : Double = 200.0
+///| How long a Space's icon takes to switch color/state in full-icon mode.
+pub let SPACE_ICON_MS : Double = 110.0
 
-///| How far apart `n` Spaces' icons are in `room` along the foot: as far as Arc spreads them at most, closer as
-///| more must fit, whole points; None where they would be closer than SPACE_ICON_PITCH_MIN (dots then).
-pub fn space_icons_pitch(n : Int, room : Double) -> Option[Double] {
-  if n <= 0 {
-    return Some(SPACE_ICON_PITCH_MAX)
-  }
-  let p = (room / n.to_double()).floor()
-  if p < SPACE_ICON_PITCH_MIN { None } else if p > SPACE_ICON_PITCH_MAX { Some(SPACE_ICON_PITCH_MAX) } else { Some(p) }
+///| Arc compact elastic-row transition timings (measured from Arc Screen Recording-11.mp4):
+///| 190ms ease-out for hover/leave width+opacity+scale; 150ms cell width settle and 110ms 2x->1x dot shrink on click.
+pub let SPACE_ICON_COMPACT_MS : Double = 190.0
+pub let SPACE_ICON_COMPACT_CLICK_MS : Double = 150.0
+pub let SPACE_ICON_DOT_POP_SCALE : Double = 2.0
+pub let SPACE_ICON_DOT_POP_MS : Double = 110.0
+pub let SPACE_ICON_SCALE_IN_MIN : Double = 0.7
+pub let SPACE_ICON_SCALE_OUT_MIN : Double = 0.8
+
+///| Extra vertical breathing room (above and below the strip) that keeps the compact lens active.
+pub let SPACE_ICON_LENS_PAD_Y : Double = 4.0
+
+///| Clearance kept past the soft-fade edge when scrolling an interior active Space into view.
+pub let SPACE_ICON_SCROLL_MARGIN : Double = 12.0
+
+///| Whether `n` Spaces in `room` enter Arc's compact dot-icon mode (room/n < SPACE_ICON_PITCH_MIN).
+pub fn space_icons_compact(n : Int, room : Double) -> Bool {
+  n > 0 && (room / n.to_double()).floor() < SPACE_ICON_PITCH_MIN
 }
 
-///| Whether the Icon Rail shows its `n` Spaces as icons (else as dots).
-pub fn space_icons_on_rail(n : Int) -> Bool {
-  n <= SPACE_ICON_RAIL_MAX
+///| How far apart `n` Spaces are in `room` along the foot: 23..34pt in full-icon mode, 12..22pt in compact dot-icon
+///| mode, floored at SPACE_ICON_COMPACT_PITCH_MIN (12pt) beyond which the strip scrolls horizontally.
+pub fn space_icons_pitch(n : Int, room : Double) -> Double {
+  if n <= 0 {
+    return SPACE_ICON_PITCH_MAX
+  }
+  dmath::clamp((room / n.to_double()).floor(), SPACE_ICON_COMPACT_PITCH_MIN, SPACE_ICON_PITCH_MAX)
+}
+
+///| The height of the Icon Rail's Spaces viewport: hugging up to SPACE_ICON_RAIL_MAX icons, capped there.
+pub fn space_icons_rail_height(n : Int) -> Double {
+  if n <= 0 {
+    return 0.0
+  }
+  let vis = if n < SPACE_ICON_RAIL_MAX { n } else { SPACE_ICON_RAIL_MAX }
+  vis.to_double() * SPACE_ICON_RAIL_PITCH
+}
+
+///| Whether the Icon Rail enters compact dot-icon mode (more than SPACE_ICON_RAIL_MAX Spaces).
+pub fn space_icons_rail_compact(n : Int) -> Bool {
+  n > SPACE_ICON_RAIL_MAX
+}
+
+///| The vertical pitch on the Icon Rail: SPACE_ICON_RAIL_PITCH when all fit, else capped-height / n down to 12pt
+///| (beyond which the column scrolls vertically).
+pub fn space_icons_rail_pitch(n : Int) -> Double {
+  if n <= SPACE_ICON_RAIL_MAX {
+    return SPACE_ICON_RAIL_PITCH
+  }
+  let cap_h = SPACE_ICON_RAIL_MAX.to_double() * SPACE_ICON_RAIL_PITCH
+  dmath::max(SPACE_ICON_COMPACT_PITCH_MIN, (cap_h / n.to_double()).floor())
+}
+
+///| Minimum total span of `n` compact slots (1 expanded icon + `n - 1` dots with `SPACE_ICON_COMPACT_GAP_MIN` gaps).
+pub fn space_icons_compact_min_span(n : Int) -> Double {
+  if n <= 0 {
+    return 0.0
+  }
+  if n == 1 {
+    return SPACE_ICON_COMPACT_ICON
+  }
+  SPACE_ICON_COMPACT_ICON + (n - 1).to_double() * (SPACE_ICON_COMPACT_DOT + SPACE_ICON_COMPACT_GAP_MIN)
+}
+
+///| Whether `n` compact Spaces overflow `room` and must scroll with `SPACE_ICON_COMPACT_GAP_MIN` edge-to-edge gaps.
+pub fn space_icons_compact_scrolls(n : Int, room : Double) -> Bool {
+  space_icons_compact(n, room) && space_icons_compact_min_span(n) > room
+}
+
+///| Edge-to-edge gap between adjacent compact slots at rest: `(room - W_icon - (n - 1) * W_dot) / (n - 1)`,
+///| floored at `SPACE_ICON_COMPACT_GAP_MIN` when scrolling.
+pub fn space_icons_compact_gap(n : Int, room : Double) -> Double {
+  if n <= 1 {
+    return 0.0
+  }
+  let raw = (room - SPACE_ICON_COMPACT_ICON - (n - 1).to_double() * SPACE_ICON_COMPACT_DOT) / (n - 1).to_double()
+  dmath::max(SPACE_ICON_COMPACT_GAP_MIN, raw)
+}
+
+///| Whether the Icon Rail's compact column overflows its capped height and must scroll vertically.
+pub fn space_icons_rail_compact_scrolls(n : Int) -> Bool {
+  space_icons_rail_compact(n) && space_icons_compact_min_span(n) > space_icons_rail_height(n)
+}
+
+///| Discrete hovered slot index (`0..n-1`) along a strip of length `span` containing `n` slots over `content_span`
+///| (or scrolled at `pitch` when `scrolls` is true); `-1` when empty. Uses fixed uniform slot partitions so expanding
+///| a slot under a stationary cursor never shifts hit boundaries.
+pub fn space_icons_hover_slot(pos : Double, n : Int, content_span : Double, span : Double, scroll_off : Double, scrolls~ : Bool, centered~ : Bool = true) -> Int {
+  if n <= 0 || content_span <= 0.0 {
+    return -1
+  }
+  let along = if scrolls {
+    pos + scroll_off
+  } else if centered && content_span <= span {
+    pos - (span - content_span) / 2.0
+  } else {
+    pos
+  }
+  let total = if scrolls { space_icons_compact_min_span(n) } else { content_span }
+  let step = total / n.to_double()
+  let idx = (along / step).floor().to_int()
+  if idx < 0 { 0 } else if idx >= n { n - 1 } else { idx }
+}
+
+///| The scroll offset that brings the `active`-th of `n` slots into a viewport `viewport` long, starting from
+///| `current`: unchanged when already comfortably inside (with edge-fade clearance for interior items), clamped to
+///| `[0, max(0, total - viewport)]`. In compact scroll mode (`compact=true`), each dot step is `12pt` and the active
+///| icon is `16pt` wide (`total = (n - 1) * 12 + 16`).
+pub fn space_icons_scroll_target(active : Int, n : Int, pitch : Double, viewport : Double, current : Double, compact~ : Bool = false) -> Double {
+  if n <= 0 || pitch <= 0.0 || viewport <= 0.0 {
+    return 0.0
+  }
+  let stride = if compact { SPACE_ICON_COMPACT_DOT + SPACE_ICON_COMPACT_GAP_MIN } else { pitch }
+  let item_w = if compact { SPACE_ICON_COMPACT_ICON + SPACE_ICON_COMPACT_GAP_MIN } else { pitch }
+  let total = if compact { space_icons_compact_min_span(n) + SPACE_ICON_COMPACT_GAP_MIN } else { n.to_double() * pitch }
+  let most = dmath::max(0.0, total - viewport)
+  let cur = dmath::clamp(current, 0.0, most)
+  if most <= 0.0 || active < 0 || active >= n {
+    return cur
+  }
+  let start = active.to_double() * stride
+  let end = start + item_w
+  let margin = if active == 0 || active == n - 1 {
+    0.0
+  } else {
+    dmath::min(SPACE_ICON_SCROLL_MARGIN, dmath::max(0.0, (viewport - item_w) / 2.0))
+  }
+  if start - margin < cur {
+    dmath::clamp(start - margin, 0.0, most)
+  } else if end + margin > cur + viewport {
+    dmath::clamp(end + margin - viewport, 0.0, most)
+  } else {
+    cur
+  }
+}
+
+///| A Space slot in the icon strip: its index among all the Spaces, and the Space.
+struct SpaceIconSlot {
+  at : Int
+  item : ShellSpaceItem
+}
+
+impl Eq for SpaceIconSlot {
+  fn equal(self : SpaceIconSlot, other : SpaceIconSlot) -> Bool {
+    self.at == other.at && self.item == other.item
+  }
+}
+
+///| The index of the active Space among `model`'s Spaces, -1 where it is none of them.
+fn space_active_index(model : ShellModel) -> Int {
+  let all = model.spaces()
+  let id = model.active_space_id()
+  for i in 0..<all.length() {
+    if all[i].id == id {
+      return i
+    }
+  }
+  -1
+}
+
+///| The Spaces' tips: one at a time, beside the icon the pointer rests on (or the keyboard is on), its Space's name.
+///| Suppressed in compact dot-icon mode (matching Arc, which never shows tooltips on the dot strip).
+struct SpaceTips {
+  group : headless::TooltipGroup[String]
+  shown : signals::Signal[Option[String]]
+  anchors : signals::Ref[Array[(String, view::View)]]
+  mut enabled : () -> Bool
+}
+
+fn space_tips_new() -> SpaceTips {
+  let shown : signals::Signal[Option[String]] = signals::signal(None)
+  SpaceTips::{
+    group: headless::TooltipGroup::new(fn() { shown.get() }, fn(k) { shown.set(k) }),
+    shown,
+    anchors: signals::ref_new([]),
+    enabled: fn() { true },
+  }
+}
+
+///| `node` shows the name of the Space `id` as its tip.
+fn SpaceTips::add(self : SpaceTips, node : view::View, id : String) -> Unit {
+  let kept : Array[(String, view::View)] = []
+  for a in self.anchors.v {
+    if a.1.alive() && a.0 != id {
+      kept.push(a)
+    }
+  }
+  kept.push((id, node))
+  self.anchors.v = kept
+  self.group.trigger(node, id)
+  // (Escape closes a tip the keyboard opened)
+  node.on_focused_key(fn(k) {
+    if k.mods != 0 || k.code != ui::key_escape || self.shown.get() != Some(id) { return false }
+    self.group.dismiss()
+    true
+  }) |> ignore
+}
+
+///| The layer the tip shows in (`parent` all over, drawn over what comes before it), on `side` of its icon.
+fn SpaceTips::layer(self : SpaceTips, parent : view::View, model : ShellModel, side : view::Side, trailing_seam~ : () -> Double = fn() { SP_0 }) -> Unit {
+  let _ = parent.box(fn(layer : view::View) -> Unit {
+    let _ = layer.over(view::Live::Is(true)).points(view::Live::Is(false))
+    layer.switch_by(fn() { if (self.enabled)() { self.shown.get() } else { None } }, fn(v : view::View, k : Option[String]) -> Unit {
+      guard k is Some(id) else { return }
+      for a in self.anchors.v {
+        if a.0 == id && a.1.alive() {
+          let anchor = a.1.id()
+          let name = fn() -> String {
+            for s in model.spaces() {
+              if s.id == id {
+                return s.name
+              }
+            }
+            ""
+          }
+          let _ = headless::tooltip_bubble(v, name, fn(b : view::View) -> Unit {
+            let _ = b.beside(anchor, side=side, along=view::Along::Middle, offset=SP_6, padding=SP_8).points(view::Live::Is(false))
+            // (inside the sidebar, whatever its width and the name's: as wide as it leaves, its shadow the menus'
+            // tight one, drawn whole in the 8pt round it)
+            let _ = lg::liquid_tooltip_bubble_node(b, name)
+            .max_width(view::Live::By(fn() { Some(dmath::clamp(b.window_w() - trailing_seam() - SP_16, SP_32, 240.0)) }))
+            .shadow(view::Live::By(fn() { shell_popover_shadow(model.dark(), room=SP_8) }))
+          })
+          return
+        }
+      }
+    })
+  })
 }
 
 ///| A Space's icon ink as the active one, its theme `theme`: the theme's color, made to read at 3:1 at least on the
@@ -79,71 +308,249 @@ pub fn space_icon_rest_ink(dark : Bool, hover : Double) -> Int64 {
 
 ///| The theme a Space's icon takes its color from: the active Space's as drawn now (an edit's preview included),
 ///| another's as kept.
-fn space_icon_theme(model : ShellModel, item : ShellSpaceItem) -> proto::SpaceTheme {
-  if item.id == model.active_space_id() { shell_space_theme(model) } else { st_theme_of_item(item) }
+fn space_icon_theme(model : ShellModel, item : ShellSpaceItem, active : Bool) -> proto::SpaceTheme {
+  if active { shell_space_theme(model) } else { st_theme_of_item(item) }
 }
 
-///| The Spaces' icons in `parent`: every Space, each a `pitch()` by `cross` button (`vertical`: a column of them,
-///| `pitch()` tall), their tips in `tips` where it is given; a sweep's Space beside taking its color as far as the
-///| page has gone over to it.
+///| Discrete pointer hover state shared by the strip and its Space slots (O(1) fanout via `Keyed[Int]`).
+struct SpaceHover {
+  active : signals::Signal[Bool]
+  key : signals::Keyed[Int]
+}
+
+///| The Spaces' icons in `parent`: full-icon buttons at `pitch()` when `!compact()`; in `compact()` mode, an elastic
+///| row with constant edge-to-edge gaps (`Lies::Between` over `span()` when all fit, or `SPACE_ICON_COMPACT_GAP_MIN`
+///| when scrolling) where each slot independently animates its cell width (`4.5pt <-> 16pt`), icon/dot opacity
+///| crossfade, and icon scale (`0.7->1` / `1->0.8`) over a 190ms ease-out curve. Clicking a Space snaps the old active
+///| icon directly to a 2x dot that shrinks back to 1x over 110ms while its width narrows over 150ms.
 fn space_icons(
   parent : view::View,
   model : ShellModel,
   emit : (ShellIntent) -> Unit,
   tips? : SpaceTips,
   pitch~ : () -> Double,
+  compact~ : () -> Bool,
+  scrolls~ : () -> Bool,
+  span~ : () -> Double,
+  hover~ : SpaceHover,
   cross~ : Double,
   vertical~ : Bool = false,
   swipe~ : Option[ShellSpaceSwipe] = None,
 ) -> Unit {
-  let dots_now = fn() -> Array[SpaceDot] {
+  let slots_now = fn() -> Array[SpaceIconSlot] {
     // (a private window has no Spaces to move between: Arc's Incognito foot)
     if shell_private_on() { return [] }
     let all = model.spaces()
-    let out : Array[SpaceDot] = []
+    let out : Array[SpaceIconSlot] = []
     for i in 0..<all.length() {
-      out.push(SpaceDot::{ at: i, item: all[i] })
+      out.push(SpaceIconSlot::{ at: i, item: all[i] })
     }
     out
   }
   let _ = parent.box(fn(track : view::View) -> Unit {
-    let _ = track.rigid().row(view::Live::Is(!vertical)).lines_up(view::Live::Is(Some(view::Along::Middle)))
+    let track_span = fn() -> Double {
+      let n = model.spaces().length()
+      span() + space_icons_compact_gap(n, span())
+    }
+    let _ = track
+    .rigid()
+    .row(view::Live::Is(!vertical))
+    .lines_up(view::Live::Is(Some(view::Along::Middle)))
+    .width(view::Live::By(fn() {
+      if !vertical && compact() && !scrolls() { Some(track_span()) } else { None }
+    }))
+    .height(view::Live::By(fn() {
+      if vertical && compact() && !scrolls() { Some(track_span()) } else { None }
+    }))
+    .lies_along(view::Live::By(fn() {
+      if compact() && !scrolls() { view::Lies::Between } else { view::Lies::Start }
+    }))
+    // (one keyed signal for the active Space so switching among 15-32+ Spaces wakes only the two icons changing state)
+    let active_key : signals::Keyed[String] = signals::keyed()
+    let snapped = fn() { match swipe { Some(sw) => sw.snaps(), None => false } }
+    track.reacts(model.active_space_id, fn(id : String) -> Unit {
+      active_key.set(if id != "" { [id] } else { [] })
+    })
+    let ease_out = motion::cubic_bezier(0.0, 0.0, 0.58, 1.0)
+    let hover_spec = motion::tween_to(duration=SPACE_ICON_COMPACT_MS, ease=ease_out)
+    let click_w_spec = motion::tween_to(duration=SPACE_ICON_COMPACT_CLICK_MS, ease=ease_out)
+    let dot_pop_spec = motion::tween_to(duration=SPACE_ICON_DOT_POP_MS, ease=ease_out)
     track.each(
-      dots_now,
-      fn(d : SpaceDot) -> String { d.item.id },
-      fn(slot : view::View, dot_sig : signals::Signal[SpaceDot]) -> Unit {
-        let id = dot_sig.untracked().item.id
-        let is_active = fn() { dot_sig.get().item.id == model.active_space_id() }
+      slots_now,
+      fn(d : SpaceIconSlot) -> String { d.item.id },
+      fn(slot : view::View, slot_sig : signals::Signal[SpaceIconSlot]) -> Unit {
+        let id = slot_sig.untracked().item.id
+        let is_active = fn() { active_key.has(id) }
         let _ = headless::button(
           slot,
-          fn() { "Space " + dot_sig.get().item.name },
-          fn(_e) -> Unit { emit(ShellIntent::SelectSpace(dot_sig.untracked().item.id)) },
+          fn() { "Space " + slot_sig.get().item.name },
+          fn(_e) -> Unit { emit(ShellIntent::SelectSpace(slot_sig.untracked().item.id)) },
           fn(b : view::View, btn : headless::Button) -> Unit {
             let hover_t = shell_fade_asym(b, fn() { btn.hovered() || btn.pressed() || btn.focus_shown() })
-            // (a sweep brought the Space in already: its color there at once, as the frame's)
-            let snapped = fn() { match swipe { Some(sw) => sw.snaps(), None => false } }
+            // (a sweep brought the Space in already: its color/icon there at once, as the frame's)
             let on_t = shell_fade(b, is_active, duration_ms=SPACE_ICON_MS, instant_on=snapped, instant_off=snapped)
-            // (how much the icon is the active one's: while a sweep moves the page, leaning toward the Space beside
-            // as far as the page has gone)
+            // (compact mode independent per-slot elastic width + opacity/scale transition + click 2x dot pop)
+            let init_act = signals::untracked(is_active)
+            let was_active : signals::Ref[Bool] = signals::ref_new(init_act)
+            let was_lit : signals::Ref[Bool] = signals::ref_new(init_act)
+            let entering : signals::Ref[Bool] = signals::ref_new(init_act)
+            let w_way = motion::NodeWay::new(if init_act { 1.0 } else { 0.0 })
+            let v_way = motion::NodeWay::new(if init_act { 1.0 } else { 0.0 })
+            let dot_scale_way = motion::NodeWay::new(1.0)
+            b.reacts(
+              fn() -> (Bool, Bool, Bool) {
+                let comp = compact()
+                let act = is_active()
+                if !comp {
+                  return (false, act, act)
+                }
+                let lit_now = if hover.active.get() {
+                  hover.key.has(slot_sig.get().at) || btn.focus_shown()
+                } else {
+                  act || btn.focus_shown()
+                }
+                (true, act, lit_now)
+              },
+              fn(st : (Bool, Bool, Bool)) -> Unit {
+                let (comp, act, lit_now) = st
+                let prev_act = was_active.v
+                let prev_lit = was_lit.v
+                was_active.v = act
+                was_lit.v = lit_now
+                let target = if lit_now { 1.0 } else { 0.0 }
+                if !comp {
+                  w_way.put(if act { 1.0 } else { 0.0 })
+                  v_way.put(if act { 1.0 } else { 0.0 })
+                  dot_scale_way.put(1.0)
+                  return
+                }
+                if snapped() || ui::reduced_motion() {
+                  w_way.put(target)
+                  v_way.put(target)
+                  dot_scale_way.put(1.0)
+                  return
+                }
+                if act != prev_act {
+                  if act {
+                    if lit_now {
+                      // New active Space: icon immediately full (no fade-in), width settles over 150ms
+                      entering.v = true
+                      v_way.put(1.0)
+                      dot_scale_way.put(1.0)
+                      w_way.go(b, 1.0, click_w_spec)
+                    }
+                  } else {
+                    // Old active Space: no icon fade-out, immediately 2x dot shrinking to 1x over ~110ms, width narrows over 150ms
+                    entering.v = false
+                    v_way.put(0.0)
+                    dot_scale_way.go_from(b, SPACE_ICON_DOT_POP_SCALE, 1.0, dot_pop_spec)
+                    w_way.go(b, 0.0, click_w_spec)
+                  }
+                  return
+                }
+                if lit_now != prev_lit {
+                  entering.v = lit_now
+                  w_way.go(b, target, hover_spec)
+                  v_way.go(b, target, hover_spec)
+                }
+              },
+              at_start=false,
+            )
+            // (how much the slot is the active one's in full-icon mode: while a sweep moves the page, leaning toward
+            // the Space beside as far as the page has gone)
             let lit = fn(v : view::View) -> Double {
               match swipe {
                 Some(sw) =>
                 match sw.dots_at(v) {
-                  Some(a) => dmath::clamp(1.0 - (dot_sig.get().at.to_double() - a).abs(), 0.0, 1.0)
+                  Some(a) => dmath::clamp(1.0 - (slot_sig.get().at.to_double() - a).abs(), 0.0, 1.0)
                   None => on_t()
                 }
                 None => on_t()
               }
             }
+            let width_t = fn(v : view::View) -> Double {
+              if !compact() {
+                1.0
+              } else {
+                match swipe {
+                  Some(sw) =>
+                  match sw.dots_at(v) {
+                    Some(a) => dmath::clamp(1.0 - (slot_sig.get().at.to_double() - a).abs(), 0.0, 1.0)
+                    None => dmath::clamp(w_way.shown(v), 0.0, 1.0)
+                  }
+                  None => dmath::clamp(w_way.shown(v), 0.0, 1.0)
+                }
+              }
+            }
+            // (in compact mode: 0 = uniform gray dot, 1 = full-color sharp Space icon)
+            let icon_reveal = fn(v : view::View) -> Double {
+              if !compact() {
+                1.0
+              } else {
+                match swipe {
+                  Some(sw) =>
+                  match sw.dots_at(v) {
+                    Some(a) => dmath::clamp(1.0 - (slot_sig.get().at.to_double() - a).abs(), 0.0, 1.0)
+                    None => dmath::clamp(v_way.shown(v), 0.0, 1.0)
+                  }
+                  None => dmath::clamp(v_way.shown(v), 0.0, 1.0)
+                }
+              }
+            }
+            let icon_scale = fn(v : view::View) -> Double {
+              if !compact() {
+                1.0
+              } else {
+                let rev = icon_reveal(v)
+                let lo = if entering.v { SPACE_ICON_SCALE_IN_MIN } else { SPACE_ICON_SCALE_OUT_MIN }
+                lo + (1.0 - lo) * rev
+              }
+            }
+            let dot_scale = fn(v : view::View) -> Double {
+              if compact() { dot_scale_way.shown(v) } else { 1.0 }
+            }
+            // (in compact mode, revealed glyphs always use their own Space's full vivid color, never gray rest ink)
             let ink = fn(v : view::View) -> Int64 {
               let d = model.dark()
-              let it = dot_sig.get().item
-              shell_mix(space_icon_rest_ink(d, hover_t()), space_icon_active_ink(space_icon_theme(model, it), d), lit(v))
+              let it = slot_sig.get().item
+              let act = is_active()
+              if compact() {
+                space_icon_active_ink(space_icon_theme(model, it, act), d)
+              } else {
+                let l = lit(v)
+                if !act && l <= 0.0 {
+                  space_icon_rest_ink(d, hover_t())
+                } else {
+                  shell_mix(space_icon_rest_ink(d, hover_t()), space_icon_active_ink(space_icon_theme(model, it, act), d), l)
+                }
+              }
             }
-            let side = fn() -> Double { dmath::min(SPACE_ICON_FACE, dmath::min(pitch(), cross)) }
+            let side = fn() -> Double {
+              if compact() {
+                SPACE_ICON_COMPACT_ICON
+              } else {
+                dmath::min(SPACE_ICON_FACE, dmath::min(pitch(), cross))
+              }
+            }
+            let half_gap = fn() -> Double {
+              if !compact() {
+                0.0
+              } else {
+                let n = model.spaces().length()
+                space_icons_compact_gap(n, span()) / 2.0
+              }
+            }
+            let slot_extent = fn(v : view::View) -> Double {
+              if compact() {
+                let core = SPACE_ICON_COMPACT_DOT + (SPACE_ICON_COMPACT_ICON - SPACE_ICON_COMPACT_DOT) * width_t(v)
+                core + 2.0 * half_gap()
+              } else {
+                pitch()
+              }
+            }
             let _ = b
-            .width(view::Live::By(fn() { Some(if vertical { cross } else { pitch() }) }))
-            .height(view::Live::By(fn() { Some(if vertical { pitch() } else { cross }) }))
+            .width(view::Live::By(fn() { Some(if vertical { cross } else { slot_extent(b) }) }))
+            .height(view::Live::By(fn() { Some(if vertical { slot_extent(b) } else { cross }) }))
             .center()
             if tips is Some(tt) {
               tt.add(b, id)
@@ -156,37 +563,93 @@ fn space_icons(
               .radius(view::Live::Is(SP_6))
               .points(view::Live::Is(false))
               .center()
-              .ground(view::Live::By(fn() { lg::alpha(shell_wash(model.dark()), hover_t()) }))
+              .ground(view::Live::By(fn() {
+                if compact() { 0L } else { lg::alpha(shell_wash(model.dark()), hover_t()) }
+              }))
               shell_press(face, fn() { btn.pressed() })
               shell_focus_ring(face, fn() { btn.focus_shown() }, SP_6)
-              let icon_by = fn() { dot_sig.get().item.icon }
+              let icon_by = fn() { slot_sig.get().item.icon }
               face.pick(fn() { shell_space_icon_own(icon_by()) }, at_once=true, contents=true, fn(mark : view::View, own : Bool) -> Unit {
                 if own {
-                  let _ = mark.box(fn(m : view::View) -> Unit {
-                    // (an emoji keeps its colors: faded instead while not active)
-                    let _ = m
+                  let _ = mark.box(fn(stack : view::View) -> Unit {
+                    let _ = stack
+                    .width(view::Live::Is(Some(IC_MD)))
+                    .height(view::Live::Is(Some(IC_MD)))
                     .points(view::Live::Is(false))
-                    .alpha(view::Live::By(fn() {
-                      let ic = icon_by()
-                      if shell_space_icon_glyph(ic) is Some(_) { 1.0 } else {
-                        let l = lit(m)
-                        let rest = SPACE_ICON_EMOJI_REST + (1.0 - SPACE_ICON_EMOJI_REST) * 0.5 * hover_t()
-                        rest + (1.0 - rest) * l
-                      }
-                    }))
-                    // (an emoji's ink a gray, as never seen: its own colors are drawn)
-                    shell_space_icon_mark(m, icon_by, size=IC_MD, color_by=fn() {
-                      if shell_space_icon_glyph(icon_by()) is Some(_) { ink(m) } else { shell_frame_ink(model.dark()) }
+                    .center()
+                    // (compact dot layer: centered in cell, alpha = 1 - v, scales 2x -> 1x on click deactivation)
+                    let _ = stack.box(fn(dot_wrap : view::View) -> Unit {
+                      let _ = dot_wrap
+                      .over(view::Live::Is(true), edges=(Some(SP_0), Some(SP_0), Some(SP_0), Some(SP_0)))
+                      .points(view::Live::Is(false))
+                      .center()
+                      let _ = dot_wrap.box(fn(dot : view::View) -> Unit {
+                        let _ = dot
+                        .width(view::Live::Is(Some(SPACE_ICON_COMPACT_DOT)))
+                        .height(view::Live::Is(Some(SPACE_ICON_COMPACT_DOT)))
+                        .radius(view::Live::Is(SPACE_ICON_COMPACT_DOT / 2.0))
+                        .points(view::Live::Is(false))
+                        .scale(view::Live::By(fn() { dot_scale(dot) }))
+                        .alpha(view::Live::By(fn() { dmath::clamp(1.0 - icon_reveal(dot), 0.0, 1.0) }))
+                        .ground(view::Live::By(fn() { space_icon_rest_ink(model.dark(), 0.0) }))
+                      })
+                    })
+                    // (icon layer: centered in cell, full color, alpha = v, scale 0.7->1 in / 1->0.8 out, no blur)
+                    let _ = stack.box(fn(m : view::View) -> Unit {
+                      let _ = m
+                      .over(view::Live::Is(true), edges=(Some(SP_0), Some(SP_0), Some(SP_0), Some(SP_0)))
+                      .points(view::Live::Is(false))
+                      .center()
+                      .scale(view::Live::By(fn() { icon_scale(m) }))
+                      .alpha(view::Live::By(fn() {
+                        let rev = icon_reveal(m)
+                        if compact() {
+                          rev
+                        } else {
+                          let ic = icon_by()
+                          if shell_space_icon_glyph(ic) is Some(_) {
+                            1.0
+                          } else {
+                            let l = lit(m)
+                            let rest = SPACE_ICON_EMOJI_REST + (1.0 - SPACE_ICON_EMOJI_REST) * 0.5 * hover_t()
+                            rest + (1.0 - rest) * l
+                          }
+                        }
+                      }))
+                      // (an emoji's ink a gray, as never seen: its own colors are drawn)
+                      shell_space_icon_mark(m, icon_by, size=IC_MD, color_by=fn() {
+                        if shell_space_icon_glyph(icon_by()) is Some(_) { ink(m) } else { shell_frame_ink(model.dark()) }
+                      })
                     })
                   })
                 } else {
                   let _ = mark.box(fn(dot : view::View) -> Unit {
+                    let dot_d = fn() -> Double {
+                      if compact() {
+                        SPACE_ICON_COMPACT_DOT + (SPACE_ICON_DOT - SPACE_ICON_COMPACT_DOT) * icon_reveal(dot)
+                      } else {
+                        SPACE_ICON_DOT
+                      }
+                    }
                     let _ = dot
-                    .width(view::Live::Is(Some(SPACE_ICON_DOT)))
-                    .height(view::Live::Is(Some(SPACE_ICON_DOT)))
-                    .radius(view::Live::Is(SPACE_ICON_DOT / 2.0))
+                    .width(view::Live::By(fn() { Some(dot_d()) }))
+                    .height(view::Live::By(fn() { Some(dot_d()) }))
+                    .radius(view::Live::By(fn() { dot_d() / 2.0 }))
                     .points(view::Live::Is(false))
-                    .ground(view::Live::By(fn() { ink(dot) }))
+                    .scale(view::Live::By(fn() { dot_scale(dot) }))
+                    .ground(view::Live::By(fn() {
+                      if compact() {
+                        let d = model.dark()
+                        let rev = icon_reveal(dot)
+                        if rev <= 0.0 {
+                          space_icon_rest_ink(d, 0.0)
+                        } else {
+                          shell_mix(space_icon_rest_ink(d, 0.0), ink(dot), rev)
+                        }
+                      } else {
+                        ink(dot)
+                      }
+                    }))
                   })
                 }
               })
@@ -199,38 +662,164 @@ fn space_icons(
   })
 }
 
-///| The Spaces at the foot in `strip`: as icons where they all fit in `room()` (space_icons_pitch), else as at most
-///| `cap()` dots round the active one (space_dots).
+///| Keeps the active Space inside the scrollable viewport on mount (instant) and on every Space switch
+///| (spring-scrolled, or instant under reduced motion).
+fn space_icons_follow_active(
+  vp : view::View,
+  sc : view::Scroll,
+  model : ShellModel,
+  count : () -> Int,
+  pitch : () -> Double,
+  compact : () -> Bool,
+  viewport : () -> Double,
+) -> Unit {
+  let mounted : signals::Ref[Bool] = signals::ref_new(false)
+  vp.reacts(
+    fn() { (space_active_index(model), count(), pitch(), compact(), viewport()) },
+    fn(now : (Int, Int, Double, Bool, Double)) -> Unit {
+      let (idx, n, p, comp, r) = now
+      let cur = signals::untracked(fn() { sc.drawn_now() })
+      let want = space_icons_scroll_target(idx, n, p, r, cur, compact=comp)
+      if !mounted.v {
+        mounted.v = true
+        sc.put(want)
+      } else if (want - cur).abs() > 0.5 {
+        sc.spring_to(want)
+      }
+    },
+  )
+}
+
+///| Tracks the discrete hovered slot over `zone` (with `SPACE_ICON_LENS_PAD_Y` cross-axis breathing room) and writes
+///| into `SpaceHover` (`active` + `Keyed[Int]` for O(1) fanout).
+fn space_icons_attach_hover(
+  zone : view::View,
+  sc : view::Scroll,
+  count : () -> Int,
+  compact : () -> Bool,
+  scrolls : () -> Bool,
+  content_span : () -> Double,
+  vertical~ : Bool,
+  centered~ : Bool,
+) -> SpaceHover {
+  let active : signals::Signal[Bool] = signals::signal(false)
+  active.set_broadcast(true)
+  let key : signals::Keyed[Int] = signals::keyed()
+  zone.reacts(
+    fn() -> Int {
+      if !compact() {
+        return -1
+      }
+      zone.pointer_piece(fn(px : Double, py : Double) -> Int {
+        let (_, _, zw, zh) = zone.laid_window_now()
+        if zw <= 0.0 || zh <= 0.0 {
+          return -1
+        }
+        let in_zone = if vertical {
+          px >= 0.0 - SPACE_ICON_LENS_PAD_Y && px <= zw + SPACE_ICON_LENS_PAD_Y && py >= 0.0 && py <= zh
+        } else {
+          px >= 0.0 && px <= zw && py >= 0.0 - SPACE_ICON_LENS_PAD_Y && py <= zh + SPACE_ICON_LENS_PAD_Y
+        }
+        if !in_zone {
+          return -1
+        }
+        let pos = if vertical { py } else { px }
+        let span = if vertical { zh } else { zw }
+        space_icons_hover_slot(pos, count(), content_span(), span, sc.drawn_now(), scrolls=scrolls(), centered~)
+      })
+    },
+    fn(idx : Int) -> Unit {
+      active.set(idx >= 0)
+      key.set(if idx >= 0 { [idx] } else { [] })
+    },
+  )
+  SpaceHover::{ active, key }
+}
+
+///| The Spaces at the foot in `strip`: full icons when room/n >= 23pt; Arc's elastic-width compact dot-icon bar
+///| (constant edge-to-edge gap, 190ms ease-out hover/leave width+opacity+scale, 2x dot pop on click, zero tooltips)
+///| when room/n < 23pt; horizontally scrollable with soft edge fades only past the 7.5pt minimum gap floor.
 fn space_bar(
   strip : view::View,
   model : ShellModel,
   emit : (ShellIntent) -> Unit,
   tips~ : SpaceTips,
   room~ : () -> Double,
-  dots_cap~ : () -> Int,
   swipe~ : Option[ShellSpaceSwipe] = None,
 ) -> Unit {
   let count = fn() -> Int { if shell_private_on() { 0 } else { model.spaces().length() } }
-  let icons = signals::computed(fn(_) -> Bool { space_icons_pitch(count(), room()) is Some(_) })
-  strip.pick(fn() { icons.get() }, at_once=true, contents=true, fn(v : view::View, as_icons : Bool) -> Unit {
-    if as_icons {
-      let pitch = fn() -> Double { space_icons_pitch(count(), room()).unwrap_or(SPACE_ICON_PITCH_MIN) }
-      space_icons(v, model, emit, tips=tips, pitch~, cross=SP_32, swipe~)
-    } else {
-      space_dots(v, model, emit, tips=tips, cap=dots_cap, pitch=fn() { SPACE_DOT_PITCH }, cross=SP_32, swipe~)
+  let pitch_sig = signals::computed(fn(_) -> Double { space_icons_pitch(count(), room()) })
+  pitch_sig.set_broadcast(true)
+  let compact_sig = signals::computed(fn(_) -> Bool { space_icons_compact(count(), room()) })
+  compact_sig.set_broadcast(true)
+  let scrolls_sig = signals::computed(fn(_) -> Bool { space_icons_compact_scrolls(count(), room()) })
+  scrolls_sig.set_broadcast(true)
+  let pitch = fn() -> Double { pitch_sig.get() }
+  let compact = fn() -> Bool { compact_sig.get() }
+  let scrolls = fn() -> Bool { scrolls_sig.get() }
+  tips.enabled = fn() { !compact() }
+  let sc = view::Scroll::across()
+  let hover = space_icons_attach_hover(strip, sc, count, compact, scrolls, room, vertical=false, centered=true)
+  let _ = strip.box(fn(vp : view::View) -> Unit {
+    let _ = vp
+    .height(view::Live::Is(Some(SP_32 + SP_4)))
+    .scrolls(
+      sc,
+      fn(body : view::View) -> Unit {
+        let _ = body
+        .min_width(view::Live::By(fn() { Some(dmath::min(room(), SP_32 + SP_4)) }))
+        .height(view::Live::Is(Some(SP_32 + SP_4)))
+        .padding(view::Live::Is((SP_0, SP_0, SP_0, SP_4)))
+        .row(view::Live::Is(true))
+        .lines_up(view::Live::Is(Some(view::Along::Middle)))
+        .lies_along(view::Live::Is(view::Lies::Middle))
+        space_icons(body, model, emit, tips=tips, pitch~, compact~, scrolls~, span=room, hover~, cross=SP_32, swipe~)
+      },
+      slop=ui::touch_slop(),
+      fill=false,
+      fades=true,
+    )
+    let shown_w = fn() -> Double {
+      let (_, _, w, _) = vp.laid_window_now()
+      if w > 0.0 { w } else { room() }
     }
+    space_icons_follow_active(vp, sc, model, count, pitch, compact, shown_w)
   })
 }
 
-///| The Spaces on the Icon Rail in `foot`: a column of icons where there are few enough (space_icons_on_rail),
-///| else at most five dots round the active one. No tips, as the rail has none: the page is beside it.
+///| The Spaces on the Icon Rail in `foot`: full icons up to SPACE_ICON_RAIL_MAX, elastic-width compact dot-icon column
+///| inside the capped height past that, scrolling vertically with soft edge fades only past the 7.5pt minimum gap.
 fn space_rail(foot : view::View, model : ShellModel, emit : (ShellIntent) -> Unit) -> Unit {
-  let icons = signals::computed(fn(_) -> Bool { space_icons_on_rail(if shell_private_on() { 0 } else { model.spaces().length() }) })
-  foot.pick(fn() { icons.get() }, at_once=true, contents=true, fn(v : view::View, as_icons : Bool) -> Unit {
-    if as_icons {
-      space_icons(v, model, emit, pitch=fn() { SPACE_ICON_RAIL_PITCH }, cross=SP_32, vertical=true)
-    } else {
-      space_dots(v, model, emit, pitch=fn() { SPACE_DOT_RAIL_PITCH }, cross=SP_32, vertical=true)
-    }
+  let count = fn() -> Int { if shell_private_on() { 0 } else { model.spaces().length() } }
+  let rail_h = fn() -> Double { space_icons_rail_height(count()) }
+  let pitch_sig = signals::computed(fn(_) -> Double { space_icons_rail_pitch(count()) })
+  pitch_sig.set_broadcast(true)
+  let compact_sig = signals::computed(fn(_) -> Bool { space_icons_rail_compact(count()) })
+  compact_sig.set_broadcast(true)
+  let scrolls_sig = signals::computed(fn(_) -> Bool { space_icons_rail_compact_scrolls(count()) })
+  scrolls_sig.set_broadcast(true)
+  let pitch = fn() -> Double { pitch_sig.get() }
+  let compact = fn() -> Bool { compact_sig.get() }
+  let scrolls = fn() -> Bool { scrolls_sig.get() }
+  foot.show(fn() { count() > 0 }, at_once=true, fn(host : view::View) -> Unit {
+    let sc = view::Scroll::new()
+    let _ = host.box(fn(vp : view::View) -> Unit {
+      let hover = space_icons_attach_hover(vp, sc, count, compact, scrolls, rail_h, vertical=true, centered=false)
+      let _ = vp
+      .width(view::Live::Is(Some(SP_32)))
+      .height(view::Live::By(fn() { Some(rail_h()) }))
+      .rigid()
+      .scrolls(
+        sc,
+        fn(body : view::View) -> Unit {
+          let _ = body.width(view::Live::Is(Some(SP_32))).lines_up(view::Live::Is(Some(view::Along::Middle)))
+          space_icons(body, model, emit, pitch~, compact~, scrolls~, span=rail_h, hover~, cross=SP_32, vertical=true)
+        },
+        slop=ui::touch_slop(),
+        fill=false,
+        fades=true,
+      )
+      space_icons_follow_active(vp, sc, model, count, pitch, compact, rail_h)
+    })
   })
 }
