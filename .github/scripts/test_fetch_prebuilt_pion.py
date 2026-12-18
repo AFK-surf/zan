@@ -30,6 +30,15 @@ class InstallTest(unittest.TestCase):
 set -eu
 printf '%s\n' "$*" >> "$FIXTURES/curl-args"
 while [ "$1" != "-o" ]; do shift; done
+if [ -s "$FIXTURES/curl-exits" ]; then
+  IFS= read -r code < "$FIXTURES/curl-exits"
+  tail -n +2 "$FIXTURES/curl-exits" > "$FIXTURES/curl-exits.next"
+  mv "$FIXTURES/curl-exits.next" "$FIXTURES/curl-exits"
+  if [ "$code" != "0" ]; then
+    printf 'partial' > "$2"
+    exit "$code"
+  fi
+fi
 case "$3" in
   https://github.com/AFK-surf/pion/releases/download/ci-toolchains-a/*)
     cp "$FIXTURES/${3##*/}" "$2" ;;
@@ -108,6 +117,27 @@ esac
         for path in ("out/pionc2", "out/qbe", "out/libpionrt.a", "out/libpionrt_simd.a", "std/os/pion.toml"):
             mode = stat.S_IMODE((self.dest / path).stat().st_mode)
             self.assertEqual(mode, 0o755 if path in ("out/pionc2", "out/qbe") else 0o644)
+
+    def test_transient_tls_and_reset_retries(self):
+        self.package(WIN)
+        (self.base / "curl-exits").write_text("35\n56\n0\n52\n")
+        self.install(WIN, True)
+        calls = (self.base / "curl-args").read_text().splitlines()
+        self.assertEqual(len(calls), 5)
+
+    def test_transient_retry_exhausted(self):
+        self.package(WIN)
+        (self.base / "curl-exits").write_text("35\n35\n35\n35\n")
+        self.install(WIN, False)
+        calls = (self.base / "curl-args").read_text().splitlines()
+        self.assertEqual(len(calls), 4)
+
+    def test_http_404_does_not_retry(self):
+        self.package(WIN)
+        (self.base / "curl-exits").write_text("22\n")
+        self.install(WIN, False)
+        calls = (self.base / "curl-args").read_text().splitlines()
+        self.assertEqual(len(calls), 1)
 
     def test_unavailable_or_invalid_request(self):
         self.install(MAC)
