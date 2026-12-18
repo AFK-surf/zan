@@ -9,7 +9,6 @@ $ErrorActionPreference = "Stop"
 
 $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path
 . (Join-Path $PSScriptRoot "win-pion-env.ps1")
-Use-PionToolchain $repoRoot
 $pf64 = [Environment]::GetFolderPath([Environment+SpecialFolder]::ProgramFiles)
 $installDir = Join-Path $pf64 "Zan"
 $work = Join-Path $env:RUNNER_TEMP ("zan-pf64-accept-" + [Guid]::NewGuid().ToString("N").Substring(0, 8))
@@ -20,15 +19,96 @@ $stdPassPlain = "ZanTest!" + [Guid]::NewGuid().ToString("N").Substring(0, 12) + 
 $stdUserCreated = $false
 $heldProc = $null
 
-# Windows PowerShell 5.1 with its own module path: pwsh 7 exports PSModulePath with its module dirs first.
-function Invoke-WindowsPowerShell([string[]]$Arguments) {
-  $prevModulePath = $env:PSModulePath
-  Remove-Item Env:\PSModulePath -ErrorAction SilentlyContinue
-  try {
-    & powershell.exe -NoProfile -NonInteractive -InputFormat None @Arguments
-  } finally {
-    $env:PSModulePath = $prevModulePath
+# T6's standard user goes through netapi32 in this process: the LocalAccounts cmdlets need Windows PowerShell 5.1
+# (a powershell.exe start, or in pwsh 7 a WinPSCompatSession). The password is only ever a string in this
+# process's memory: no command line, environment or log sees it.
+$netApiSource = @'
+[StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+public struct USER_INFO_1 {
+  public string usri1_name;
+  public string usri1_password;
+  public uint usri1_password_age;
+  public uint usri1_priv;
+  public string usri1_home_dir;
+  public string usri1_comment;
+  public uint usri1_flags;
+  public string usri1_script_path;
+}
+[StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+public struct LOCALGROUP_MEMBERS_INFO_3 {
+  public string lgrmi3_domainandname;
+}
+[DllImport("netapi32.dll", CharSet = CharSet.Unicode)]
+public static extern uint NetUserAdd(string servername, uint level, ref USER_INFO_1 buf, out uint parm_err);
+[DllImport("netapi32.dll", CharSet = CharSet.Unicode)]
+public static extern uint NetUserDel(string servername, string username);
+[DllImport("netapi32.dll", CharSet = CharSet.Unicode)]
+public static extern uint NetLocalGroupAddMembers(string servername, string groupname, uint level, LOCALGROUP_MEMBERS_INFO_3[] buf, uint totalentries);
+'@
+
+# Runs in a runspace of its own, behind the builds and T1-T5: compiles the netapi32 declarations, creates the
+# user as New-LocalUser -PasswordNeverExpires -UserMayNotChangePassword + Add-LocalGroupMember -Group Users did
+# (a normal account at user privilege, flags UF_SCRIPT | UF_NORMAL_ACCOUNT | UF_DONT_EXPIRE_PASSWD |
+# UF_PASSWD_CANT_CHANGE = 0x10241, in builtin Users found by its SID S-1-5-32-545, whose name follows the OS
+# language), then logs it on once with its profile: Windows builds that profile from C:\Users\Default, and
+# Start-Process -LoadUserProfile does not return until it has (~18 s on the runner). Returns the logon's process.
+$stdUserSetup = {
+  param([string]$netApiSource, [string]$name, [string]$password, [string]$exe, [string]$dir, [string]$errFile)
+  $ErrorActionPreference = "Stop"
+  $clock = [Diagnostics.Stopwatch]::StartNew()
+  Add-Type -Namespace ZanTest -Name NetApi -MemberDefinition $netApiSource
+  $addTypeMs = $clock.ElapsedMilliseconds
+  $rc = [ZanTest.NetApi]::NetUserDel($null, $name)
+  if ($rc -ne 0 -and $rc -ne 2221) { throw "NetUserDel $name failed: $rc" } # 2221: NERR_UserNotFound
+  $info = New-Object ZanTest.NetApi+USER_INFO_1
+  $info.usri1_name = $name
+  $info.usri1_password = $password
+  $info.usri1_priv = 1 # USER_PRIV_USER
+  $info.usri1_flags = 0x10241
+  $parmErr = [uint32]0
+  $rc = [ZanTest.NetApi]::NetUserAdd($null, 1, [ref]$info, [ref]$parmErr)
+  $info.usri1_password = $null
+  if ($rc -ne 0) { throw "ASSERTION FAILED (setup): NetUserAdd $name failed: $rc (parm $parmErr)" }
+  $usersSid = New-Object Security.Principal.SecurityIdentifier([Security.Principal.WellKnownSidType]::BuiltinUsersSid, $null)
+  $usersGroup = $usersSid.Translate([Security.Principal.NTAccount]).Value.Split("\")[-1]
+  $member = New-Object ZanTest.NetApi+LOCALGROUP_MEMBERS_INFO_3
+  $member.lgrmi3_domainandname = "$env:COMPUTERNAME\$name"
+  $rc = [ZanTest.NetApi]::NetLocalGroupAddMembers($null, $usersGroup, 3, @($member), 1)
+  if ($rc -ne 0 -and $rc -ne 1378) { throw "ASSERTION FAILED (setup): NetLocalGroupAddMembers $usersGroup $name failed: $rc" } # 1378: ERROR_MEMBER_IN_ALIAS
+  $userMs = $clock.ElapsedMilliseconds - $addTypeMs
+  $cred = New-Object System.Management.Automation.PSCredential("$env:COMPUTERNAME\$name", (ConvertTo-SecureString $password -AsPlainText -Force))
+  $password = $null
+  $proc = Start-Process -FilePath $exe -ArgumentList @("-NoProfile", "-Command", "exit 0") -Credential $cred -LoadUserProfile -WindowStyle Hidden -WorkingDirectory $dir -RedirectStandardError $errFile -PassThru
+  $null = $proc.Handle # keeps ExitCode readable after exit
+  [pscustomobject]@{ Proc = $proc; AddTypeMs = $addTypeMs; UserMs = $userMs; LogonMs = $clock.ElapsedMilliseconds - $addTypeMs - $userMs }
+}
+$stdSetupPs = $null
+$stdSetupRun = $null
+
+# Waits for the setup runspace (once) and returns its result; throws what it threw.
+function Wait-StdUserSetup {
+  if ($null -eq $script:stdSetupResult) {
+    try {
+      $script:stdSetupResult = @($script:stdSetupPs.EndInvoke($script:stdSetupRun))[0]
+    } finally {
+      $script:stdSetupPs.Dispose()
+      $script:stdSetupPs = $null
+    }
+    if ($null -eq $script:stdSetupResult) { throw "ASSERTION FAILED (setup): the standard-user setup returned nothing" }
   }
+  return $script:stdSetupResult
+}
+$stdSetupResult = $null
+
+# Deletes the local user; one that does not exist is already gone.
+function Remove-StdUser([string]$name) {
+  if (-not ("ZanTest.NetApi" -as [type])) {
+    if ($script:stdSetupResult) { throw "NetUserDel is not declared in this runspace: $name was not removed" }
+    return # the setup never got as far as declaring NetUserAdd
+  }
+  $rc = [ZanTest.NetApi]::NetUserDel($null, $name)
+  if ($rc -ne 0 -and $rc -ne 2221) { throw "NetUserDel $name failed: $rc" }
+  Write-Host "standard user $name removed (NetUserDel $rc)"
 }
 $stdWarmupErr = $null
 $buildProcs = @()
@@ -105,45 +185,23 @@ try {
   # Clean any pre-existing installDir
   Remove-IfExists $installDir
 
-  # T6's disposable standard user exists from the start: Windows builds its profile from C:\Users\Default
-  # the first time it logs on, so a no-op logon in the background does that behind the builds and T1-T5.
+  # T6's disposable standard user exists from the start, and has its profile by T6: its setup and first logon
+  # run in their own runspace behind the toolchain setup, the builds and T1-T5.
   $secPass = ConvertTo-SecureString $stdPassPlain -AsPlainText -Force
-  # LocalAccounts runs natively in Windows PowerShell 5.1; imported into pwsh 7 it starts a WinPSCompatSession
-  # (~27 s before the first build). The password reaches the child through its environment, not its command line.
-  $setupUserPs1 = Join-Path $work "setup-std-user.ps1"
-  Set-Content -Path $setupUserPs1 -Encoding UTF8 -Value @'
-param([Parameter(Mandatory)][string]$UserName)
-$ErrorActionPreference = 'Stop'
-$sec = ConvertTo-SecureString $env:ZAN_STD_TEST_PASS -AsPlainText -Force
-if (Get-LocalUser -Name $UserName -ErrorAction SilentlyContinue) {
-  Remove-LocalUser -Name $UserName
-}
-New-LocalUser -Name $UserName -Password $sec -PasswordNeverExpires -UserMayNotChangePassword | Out-Null
-Add-LocalGroupMember -Group 'Users' -Member $UserName
-'@
-  $prevStdPass = $env:ZAN_STD_TEST_PASS
-  $env:ZAN_STD_TEST_PASS = $stdPassPlain
-  # Removed in finally even when setup fails halfway.
-  $stdUserCreated = $true
-  try {
-    Invoke-WindowsPowerShell @("-ExecutionPolicy", "Bypass", "-File", $setupUserPs1, "-UserName", $stdUser)
-    if ($LASTEXITCODE -ne 0) {
-      throw "ASSERTION FAILED (setup): LocalAccounts user setup failed (exit=$LASTEXITCODE)"
-    }
-  } finally {
-    if ($null -eq $prevStdPass) {
-      Remove-Item Env:\ZAN_STD_TEST_PASS -ErrorAction SilentlyContinue
-    } else {
-      $env:ZAN_STD_TEST_PASS = $prevStdPass
-    }
-  }
   $cred = New-Object System.Management.Automation.PSCredential("$env:COMPUTERNAME\$stdUser", $secPass)
   $stdWarmupErr = Join-Path $env:PUBLIC "zan-std-warmup-err.txt"
   Remove-Item $stdWarmupErr -Force -ErrorAction SilentlyContinue
-  $stdWarmup = Start-Process -FilePath (Get-Process -Id $PID).Path -ArgumentList @("-NoProfile", "-Command", "exit 0") -Credential $cred -LoadUserProfile -WindowStyle Hidden -WorkingDirectory $env:PUBLIC -RedirectStandardError $stdWarmupErr -PassThru
-  $null = $stdWarmup.Handle # keeps ExitCode readable after exit
-  $buildProcs += $stdWarmup
+  # Removed in finally even when setup fails halfway.
+  $stdUserCreated = $true
   $stdWarmupStarted = Get-Date
+  $stdSetupPs = [powershell]::Create()
+  [void]$stdSetupPs.AddScript($stdUserSetup).AddArgument($netApiSource).AddArgument($stdUser).AddArgument($stdPassPlain).AddArgument((Get-Process -Id $PID).Path).AddArgument($env:PUBLIC).AddArgument($stdWarmupErr)
+  $stdSetupRun = $stdSetupPs.BeginInvoke()
+  $stdPassPlain = $null # the setup runspace and $secPass hold what is still needed
+
+  $setupClock = [Diagnostics.Stopwatch]::StartNew()
+  Use-PionToolchain $repoRoot
+  Write-Host ("setup: Use-PionToolchain {0} ms" -f $setupClock.ElapsedMilliseconds)
 
   # 1. Build real ZanLauncher.exe, zan-updater.exe, and a probe chrome.exe
   $machineE2e = Join-Path $repoRoot "scripts\release\win_machine_e2e.py"
@@ -204,11 +262,12 @@ int wmain(int argc, wchar_t **argv) {
 }
 '@ | Set-Content -Path $probeSrc -Encoding UTF8
 
-  # The release builds of ZanLauncher.exe and zan-updater.exe, as win-pion-build.mjs makes them.
+  # The release builds of ZanLauncher.exe and zan-updater.exe, as win-pion-build.mjs makes them, and the release
+  # tool as buildPionTool does (in place: it links no resources), which every package-win-sfx.mjs below packs with.
   $pionBuild = Join-Path $repoRoot "scripts\release\win-pion-build.mjs"
   $releaseTool = Join-Path $toolsBinDir "zan-release-tool.exe"
   Wait-Builds @(
-    Start-Build "pion zan-release-tool" "node" @($pionBuild, ".", "0.4.6", $releaseTool) $repoRoot
+    Start-Build "pion zan-release-tool" "node" @($pionBuild, "--tool", ".", $releaseTool) $repoRoot
     Start-Build "chrome probe" $env:CC @("-O1", "-D_CRT_SECURE_NO_WARNINGS", "-D_WINSOCK_DEPRECATED_NO_WARNINGS", $probeSrc, "-o", $chromeBin, "-lshell32", "-ladvapi32") $work
     Start-Build "pion launcher" "node" @($pionBuild, "launcher", "0.4.6", $launcherBin) $repoRoot
     Start-Build "pion updater" "node" @($pionBuild, "updater", "0.4.6", $updaterBin) $repoRoot
@@ -237,11 +296,12 @@ int wmain(int argc, wchar_t **argv) {
   }
 
   # The release packaging path (package-win-sfx.mjs), unsigned, without the embedded UI: /S never starts it.
-  # It packs in throwaway temp directories of its own, so several run side by side.
+  # It packs in throwaway temp directories of its own, so several run side by side, all with the one release
+  # tool built above (--packer) instead of each building its own.
   function Start-Setup([string]$ver, [string]$lBin = "", [string]$uBin = "", [string]$suffix = "") {
     $stage = New-Stage $ver $lBin $uBin $suffix
     $outExe = Get-SetupOut $ver $suffix
-    $b = Start-Build "package-win-sfx.mjs --scope machine $ver$suffix" "node" @((Join-Path $repoRoot "scripts\release\package-win-sfx.mjs"), "--src", $stage, "--version", $ver, "--out", $outExe, "--scope", "machine", "--skip-signing") $repoRoot
+    $b = Start-Build "package-win-sfx.mjs --scope machine $ver$suffix" "node" @((Join-Path $repoRoot "scripts\release\package-win-sfx.mjs"), "--src", $stage, "--version", $ver, "--out", $outExe, "--scope", "machine", "--packer", $releaseTool, "--skip-signing") $repoRoot
     $b.Out = $outExe
     return $b
   }
@@ -293,7 +353,7 @@ try {
 }
 '@
   @(
-    'param([string]$work, [string]$repoRoot, [string]$chromeBin)'
+    'param([string]$work, [string]$repoRoot, [string]$chromeBin, [string]$releaseTool)'
     '$ErrorActionPreference = "Stop"'
     '$buildProcs = @()'
     @("Start-Build", "Wait-Builds", "New-Stage", "Get-SetupOut", "Start-Setup") | ForEach-Object {
@@ -301,7 +361,7 @@ try {
     }
     $e2ePipelineBody
   ) -join "`n" | Set-Content -Path $e2ePipelineScript -Encoding UTF8
-  $e2ePipeline = Start-Build "e2e pipeline" (Get-Process -Id $PID).Path @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", $e2ePipelineScript, "-work", $work, "-repoRoot", $repoRoot, "-chromeBin", $chromeBin) $work
+  $e2ePipeline = Start-Build "e2e pipeline" (Get-Process -Id $PID).Path @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", $e2ePipelineScript, "-work", $work, "-repoRoot", $repoRoot, "-chromeBin", $chromeBin, "-releaseTool", $releaseTool) $work
 
   # T1: Reject custom /D= root
   $customDir = Join-Path $work "CustomRoot"
@@ -389,8 +449,12 @@ try {
   Write-Host "PASS T5b: the release root updater trusts no test key and runs no unsigned Setup"
 
   # T6: Real standard-user ACL enforcement (write/rename/delete fail) + standard-user launch with own Profile
+  $waitClock = [Diagnostics.Stopwatch]::StartNew()
+  $stdSetup = Wait-StdUserSetup
+  $stdWarmup = $stdSetup.Proc
   $stdWarmup.WaitForExit()
-  Write-Host ("standard-user profile warmup: exit {0}, {1:N1}s since start" -f $stdWarmup.ExitCode, ((Get-Date) - $stdWarmupStarted).TotalSeconds)
+  Write-Host ("setup: standard user $stdUser (netapi32): Add-Type {0} ms, NetUserAdd+group {1} ms, profile logon {2} ms" -f $stdSetup.AddTypeMs, $stdSetup.UserMs, $stdSetup.LogonMs)
+  Write-Host ("standard-user profile warmup: exit {0}, {1:N1}s since start, T6 waited {2} ms for it" -f $stdWarmup.ExitCode, ((Get-Date) - $stdWarmupStarted).TotalSeconds, $waitClock.ElapsedMilliseconds)
   if ($stdWarmup.ExitCode -ne 0) {
     if (Test-Path $stdWarmupErr) { Write-Host (Get-Content $stdWarmupErr -Raw) }
     throw "ASSERTION FAILED (T6: standard user profile warmup failed): exit=$($stdWarmup.ExitCode)"
@@ -1029,25 +1093,43 @@ Set-Content -Path '$t13Out' -Value 'PASS_T13_ALL' -Encoding UTF8
   Write-Host "PASS T14: self-signed (signtool) SFX install 0.4.7 -> upgrade 0.4.8 -> signed Uninstall.exe removal"
   Write-Host "ALL_PF64_MACHINE_INSTALLER_TESTS_PASSED"
 } finally {
-  foreach ($bp in $buildProcs) {
-    if (-not $bp.HasExited -and $bp.Id -gt 0) {
-      & taskkill.exe /T /F /PID $bp.Id 2>&1 | Out-Null
+  # Each cleanup on its own: one that throws never skips the next, above all the user's removal.
+  # The user is not deleted under a setup still creating it, nor its logon left running.
+  try {
+    if ($stdSetupPs) { $null = Wait-StdUserSetup }
+  } catch { Write-Host "::warning title=Standard user setup::$($_.Exception.Message)" }
+  try {
+    if ($stdSetupResult -and $stdSetupResult.Proc) { $buildProcs += $stdSetupResult.Proc }
+    foreach ($bp in $buildProcs) {
+      if (-not $bp.HasExited -and $bp.Id -gt 0) {
+        & taskkill.exe /T /F /PID $bp.Id 2>&1 | Out-Null
+      }
     }
-  }
-  if ($heldProc -and -not $heldProc.HasExited) {
-    Stop-Process -Id $heldProc.Id -Force -ErrorAction SilentlyContinue
-  }
-  if ($signCert) {
-    Remove-Item -LiteralPath "Cert:\CurrentUser\My\$($signCert.Thumbprint)" -ErrorAction SilentlyContinue
-  }
-  Remove-IfExists $installDir
-  $progDataCleanup = Join-Path ([Environment]::GetFolderPath([Environment+SpecialFolder]::CommonApplicationData)) "Zan"
-  Remove-IfExists $progDataCleanup
-  if ($stdWarmupErr) {
-    Remove-Item $stdWarmupErr -Force -ErrorAction SilentlyContinue
-  }
-  if ($stdUserCreated) {
-    Invoke-WindowsPowerShell @("-Command", "Remove-LocalUser -Name '$stdUser' -ErrorAction SilentlyContinue")
-  }
+    if ($heldProc -and -not $heldProc.HasExited) {
+      Stop-Process -Id $heldProc.Id -Force -ErrorAction SilentlyContinue
+    }
+  } catch { Write-Host "::warning title=Process cleanup::$($_.Exception.Message)" }
+  try {
+    if ($signCert) {
+      Remove-Item -LiteralPath "Cert:\CurrentUser\My\$($signCert.Thumbprint)" -ErrorAction SilentlyContinue
+    }
+  } catch { Write-Host "::warning title=Certificate cleanup::$($_.Exception.Message)" }
+  try {
+    Remove-IfExists $installDir
+    $progDataCleanup = Join-Path ([Environment]::GetFolderPath([Environment+SpecialFolder]::CommonApplicationData)) "Zan"
+    Remove-IfExists $progDataCleanup
+  } catch { Write-Host "::warning title=Install cleanup::$($_.Exception.Message)" }
+  try {
+    if ($stdWarmupErr) {
+      Remove-Item $stdWarmupErr -Force -ErrorAction SilentlyContinue
+    }
+  } catch { Write-Host "::warning title=Warmup log cleanup::$($_.Exception.Message)" }
+  try {
+    if ($stdUserCreated) { Remove-StdUser $stdUser }
+  } catch { Write-Host "::warning title=Standard user::$($_.Exception.Message)" }
+  try {
+    if ($secPass) { $secPass.Dispose() }
+  } catch { Write-Host "::warning title=Standard user password::$($_.Exception.Message)" }
   Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue
 }
+
