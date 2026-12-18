@@ -3,7 +3,7 @@
 
 from __future__ import annotations
 
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from contextlib import ExitStack
 import json
 import os
@@ -532,20 +532,35 @@ def test_cas_syntax_check_and_explicit_lang() -> None:
                 assert exc.returncode != 0
 
 
+_PARALLEL_COMPILE_SUITES = (
+    test_compile_and_run,
+    test_cas_build,
+    test_cas_admission,
+    test_cas_scratch_file_names_itself,
+    test_cas_mock_headers_and_scratch_dirs,
+    test_cas_concurrent_writers_and_prune,
+    test_cas_syntax_check_and_explicit_lang,
+)
+
+
+def _run_suite(fn) -> None:
+    fn()
+
+
 def main() -> int:
-    test_extract_slice()
-    test_extract_braced()
-    test_platform_helpers()
-    test_linker_flags()
-    test_compile_and_run()
-    test_parse_depfile()
-    test_cas_build()
-    test_cas_admission()
-    test_cas_scratch_file_names_itself()
-    test_cas_build_disabled_runs_command_as_is()
-    test_cas_mock_headers_and_scratch_dirs()
-    test_cas_concurrent_writers_and_prune()
-    test_cas_syntax_check_and_explicit_lang()
+    # Fast pure-Python suites run in-process; independent clang++-invoking CAS suites
+    # run in isolated worker processes so os.environ patches stay strictly per-suite.
+    workers = max(1, min(os.cpu_count() or 2, 4, len(_PARALLEL_COMPILE_SUITES)))
+    with ProcessPoolExecutor(max_workers=workers) as pool:
+        futures = [pool.submit(_run_suite, fn) for fn in _PARALLEL_COMPILE_SUITES]
+        test_extract_slice()
+        test_extract_braced()
+        test_platform_helpers()
+        test_linker_flags()
+        test_parse_depfile()
+        test_cas_build_disabled_runs_command_as_is()
+        for fut in futures:
+            fut.result()
     print("CPP_HOST_HARNESS_TEST_OK (13 suites passed)")
     return 0
 

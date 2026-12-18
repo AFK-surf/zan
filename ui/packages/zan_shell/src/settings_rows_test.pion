@@ -371,17 +371,15 @@ test "Settings search: every card title and row name shown on each page, typed a
         }
       }
       t.dispose()
+      let (tq, _) = rows_open(id + 1, page)
+      if via != "" {
+        tq.click(view::Role::Button, label=via)
+        tq.run_for(400.0)
+      }
       for w in titles {
         seen += 1
-        id += 1
-        let (tq, _) = rows_open(id, page)
-        if via != "" {
-          tq.click(view::Role::Button, label=via)
-          tq.run_for(400.0)
-        }
         // (set on the field itself: About opens with the field unfocused, where typing would reach nothing)
         tq.act(view::Role::TextField, view::Action::SetText(w), label="Filter Settings")
-        tq.run_for(300.0)
         tq.draw()
         debug_assert(tq.get(view::Role::TextField, label="Filter Settings").value == w, "the search field must hold \"\{w}\"")
         let mut found = rows_shows(tq, w)
@@ -394,8 +392,9 @@ test "Settings search: every card title and row name shown on each page, typed a
         if !found {
           missed.push(page + "/" + via + ": " + w)
         }
-        tq.dispose()
       }
+      tq.dispose()
+      id += titles.length() + 1
     }
     debug_assert(seen >= 20, "the walk must find Settings' titles (found \{seen})")
     debug_assert(missed.length() == 0, "typed as shown, these find nothing (\{missed.length()} of \{seen}):\n" + missed.join("\n"))

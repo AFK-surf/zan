@@ -4117,15 +4117,29 @@ int Run() {
 
 
 def main() -> int:
+    from concurrent.futures import ThreadPoolExecutor
+    import os
+
     methods = extract_helper_methods()
     probe_code = HARNESS.replace("METHODS", methods).replace("ZanVtsHelper::", "Harness::")
     with tempfile.TemporaryDirectory(prefix="zan_vts_hover_probe_") as td:
         td_path = pathlib.Path(td)
-        compile_and_run(probe_code, "probe_mac_cocoa", tmp_dir=td_path, defines=["TEST_IS_MAC=1"])
-        run_child_hwnd_serializer_probe(td_path)
-        run_input_subclass_probe(td_path)
-        run_zen_curve_continuity_probe(td_path)
-        run_toggle_sidebar_probe(td_path, probe_code)
+        probes = [
+            ("mac_cocoa", lambda d: compile_and_run(probe_code, "probe_mac_cocoa", tmp_dir=d, defines=["TEST_IS_MAC=1"])),
+            ("child_hwnd", run_child_hwnd_serializer_probe),
+            ("input_subclass", run_input_subclass_probe),
+            ("zen_curve", run_zen_curve_continuity_probe),
+            ("toggle_sidebar", lambda d: run_toggle_sidebar_probe(d, probe_code)),
+        ]
+        workers = max(1, min(os.cpu_count() or 2, 4, len(probes)))
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futs = []
+            for sub, fn in probes:
+                sub_dir = td_path / sub
+                sub_dir.mkdir()
+                futs.append(pool.submit(fn, sub_dir))
+            for fut in futs:
+                fut.result()
     print("VTS_HOVER_PROBE_TEST_PASS (mac_cocoa + win_aura, hover_off, drag_reject, lock_arbitration, asymmetric_flyout_rgn, sidebar_attach_fallback, post_layout_radii, child_hwnd_serializer, input_subclass, zen_curve_continuity, toggle_sidebar, flyout_present_now)")
     return 0
 
