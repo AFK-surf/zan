@@ -3490,6 +3490,21 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
     return;
   }
 
+  if (method == "setSidebarPush") {
+    // A sidebar panel wider than the sidebar: the page moves aside by `extra`
+    // (0: back) and keeps its size. Only what a docked sidebar can give is
+    // given; the layout clamps it and the snapshot's `sidebarPushDocked` says
+    // while it shows.
+    auto extra = params.FindInt("extra");
+    if (!extra || *extra < 0 || !shell_view_) {
+      Reply(reply_surface_id, req_id, false, base::Value("invalid_extra"));
+      return;
+    }
+    shell_view_->SetSidebarPush(*extra);
+    Reply(reply_surface_id, req_id, true, base::Value(true));
+    return;
+  }
+
   if (method == "setSidebarMode") {
     const std::string* name = params.FindString("mode");
     if (!name || !IsSidebarModeName(*name)) {
@@ -6260,6 +6275,8 @@ base::DictValue ZanInvarSidebar::BuildSnapshot() const {
   caps.Set("updateSpaceV1", true);
   caps.Set("privateWindowV1", true);
   caps.Set("sidebarTransientDismissV1", true);
+  // (setSidebarPush; `sidebarPushDocked`)
+  caps.Set("sidebarPushV1", true);
   snap.Set("hostCaps", std::move(caps));
   if (transient_dismiss_.dismiss_seq() > 0)
     snap.Set("sidebarDismissSeq", transient_dismiss_.dismiss_seq());
@@ -6283,6 +6300,10 @@ base::DictValue ZanInvarSidebar::BuildSnapshot() const {
   snap.Set("leadingInset", leading_inset_);
   if (shell_view_) {
     snap.Set("trailingSeamInset", shell_view_->trailing_seam_inset_dip());
+    if (shell_view_->sidebar_push_docked_width_dip() > 0) {
+      snap.Set("sidebarPushDocked",
+               shell_view_->sidebar_push_docked_width_dip());
+    }
   }
   BrowserView* host_bv =
       browser_ ? BrowserView::GetBrowserViewForBrowser(browser_) : nullptr;

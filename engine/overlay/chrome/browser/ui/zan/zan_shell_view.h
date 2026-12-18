@@ -11,9 +11,12 @@
 #include "base/memory/weak_ptr.h"
 #include "base/scoped_observation.h"
 #include "base/values.h"
+#include "chrome/browser/ui/zan/zan_sidebar_push_policy.h"
 #include "third_party/skia/include/core/SkRegion.h"
 #include "ui/base/metadata/metadata_header_macros.h"
 #include "ui/events/event_observer.h"
+#include "ui/gfx/animation/animation_delegate.h"
+#include "ui/gfx/animation/slide_animation.h"
 #include "ui/gfx/geometry/size.h"
 #include "ui/views/view.h"
 #include "ui/views/view_observer.h"
@@ -60,7 +63,8 @@ class ZanWinTextureProbeHost;
 class ZanShellView : public views::View,
                      public views::ViewObserver,
                      public views::WidgetObserver,
-                     public ui::EventObserver {
+                     public ui::EventObserver,
+                     public gfx::AnimationDelegate {
   METADATA_HEADER(ZanShellView, views::View)
 
  public:
@@ -115,6 +119,17 @@ class ZanShellView : public views::View,
                             ShadowFrameView* shadow);
   void BindEmptyNtpHost(views::View* multi_contents_view);
   std::optional<int> ResizeSidebarToWidth(int width);
+  // A sidebar panel asks for `extra_dip` more than the docked sidebar's width
+  // (0: no more): the page slides aside by as much without being resized
+  // (zan_sidebar_push_policy.h). The layout reads what shows now and says
+  // back what it gave and how wide the shell is without it.
+  void SetSidebarPush(int extra_dip);
+  int sidebar_push_shown_dip() const;
+  bool sidebar_push_active() const;
+  void SetSidebarPushLaidOut(int docked_width_dip);
+  int sidebar_push_docked_width_dip() const {
+    return sidebar_push_docked_width_dip_;
+  }
   views::View* PrepareExtensionPopupAnchor(int x, int y, int w, int h);
   views::View* GetExtensionPopupAnchor() const;
   int reserved_top_caption_height() const;
@@ -136,6 +151,11 @@ class ZanShellView : public views::View,
   // views::ViewObserver:
   void OnViewBoundsChanged(views::View* observed_view) override;
   void OnViewIsDeleting(views::View* observed_view) override;
+
+  // gfx::AnimationDelegate:
+  void AnimationProgressed(const gfx::Animation* animation) override;
+  void AnimationEnded(const gfx::Animation* animation) override;
+  void AnimationCanceled(const gfx::Animation* animation) override;
 
  private:
   void DismissSidebarTransientPopovers();
@@ -181,6 +201,10 @@ class ZanShellView : public views::View,
   int adjacent_toolbar_height_ = 0;
   int leading_caption_inset_ = 0;
   int trailing_seam_inset_dip_ = 0;
+  SidebarPushMove sidebar_push_;
+  gfx::SlideAnimation sidebar_push_slide_{this};
+  // The shell's width without the push while one shows, 0 otherwise.
+  int sidebar_push_docked_width_dip_ = 0;
   bool flyout_layout_active_ = false;
   int flyout_top_corner_radius_dip_ = 0;
   int flyout_bottom_corner_radius_dip_ = 0;
