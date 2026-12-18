@@ -2,7 +2,7 @@
 
 All notable changes to **Zan** are documented in this file.
 
-The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and desktop release notes are published at [zan-surf.pages.dev/changelog](https://zan-surf.pages.dev/changelog).
+The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and desktop release notes are published at [zan.bz/changelog](https://zan.bz/changelog).
 
 ## [Unreleased]
 

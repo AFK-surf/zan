@@ -27,3 +27,24 @@ test "TLS failures before response headers stop after one attempt" (w : World) {
     Ok(_) => panic("handshake unexpectedly succeeded")
   }
 }
+
+test "default release feed tries zan.bz first and falls back to zan-surf.pages.dev" {
+  let bases = default_release_base_urls()
+  debug_assert(bases.length() == 2 && bases[0] == "https://zan.bz/r" && bases[1] == "https://zan-surf.pages.dev/r", bases.join(","))
+  let tried : Array[String] = []
+  let result = first_release_envelope(bases, fn(base : String) -> Result[FetchedEnvelope, String] {
+    tried.push(base)
+    if base == "https://zan.bz/r" { Err("zan.bz unreachable") } else { Ok(FetchedEnvelope::{ body: "{}", base_url: base }) }
+  })
+  debug_assert(tried.join(",") == "https://zan.bz/r,https://zan-surf.pages.dev/r", tried.join(","))
+  match result {
+    Ok(envelope) => debug_assert(envelope.base_url == "https://zan-surf.pages.dev/r", envelope.base_url)
+    Err(e) => panic(e)
+  }
+  let primary : Array[String] = []
+  let first = first_release_envelope(bases, fn(base : String) -> Result[FetchedEnvelope, String] {
+    primary.push(base)
+    Ok(FetchedEnvelope::{ body: "{}", base_url: base })
+  })
+  debug_assert(primary.length() == 1 && first.is_ok(), "a healthy zan.bz never touches the fallback: " + primary.join(","))
+}

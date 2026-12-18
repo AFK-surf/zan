@@ -35,7 +35,7 @@ const scriptDir = path.dirname(fileURLToPath(import.meta.url));
 const rootDir = path.resolve(scriptDir, "..", "..");
 
 const R2_BUCKET = process.env.ZAN_RELEASES_BUCKET || "zan-releases";
-const PUBLIC_BASE_URL = (process.env.ZAN_PUBLIC_RELEASE_BASE_URL || "https://zan-surf.pages.dev/r").replace(/\/$/, "");
+const PUBLIC_BASE_URL = (process.env.ZAN_PUBLIC_RELEASE_BASE_URL || "https://zan.bz/r").replace(/\/$/, "");
 const CF_ACCOUNT_ID = process.env.CLOUDFLARE_ACCOUNT_ID || "";
 const CF_API_TOKEN = process.env.CLOUDFLARE_API_TOKEN || "";
 const DELTA_FALLBACK_RATIO = 0.8;

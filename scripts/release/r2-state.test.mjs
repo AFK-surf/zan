@@ -35,6 +35,12 @@ test("buildR2ObjectRequest always uses documented GET and encodes path segments 
   );
 });
 
+test("buildR2ObjectRequest dry runs read the public feed on zan.bz by default", () => {
+  const req = buildR2ObjectRequest("latest.json", { dryRun: true });
+  assert.equal(req.url, "https://zan.bz/r/latest.json");
+  assert.equal(req.isCfApi, false);
+});
+
 test("isExplicitObjectNotFound accepts CF code 10007 and rejects route-level 404 (code 7003) or HTML", () => {
   assert.equal(
     isExplicitObjectNotFound(404, JSON.stringify({ success: false, errors: [{ code: CF_R2_OBJECT_NOT_FOUND_CODE }] }), true),

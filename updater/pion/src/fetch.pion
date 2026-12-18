@@ -190,19 +190,33 @@ fn read_latest_from(w : World, base : String, allow_http : Bool) -> Result[Fetch
   })
 }
 
-pub fn fetch_latest_envelope(
-  w : World,
-  base_urls : Array[String] = ["https://zan-surf.pages.dev/r"],
-  allow_http : Bool = false,
+// zan.bz is the primary release origin; zan-surf.pages.dev serves the same R2 feed and stays as the fallback.
+fn default_release_base_urls() -> Array[String] {
+  ["https://zan.bz/r", "https://zan-surf.pages.dev/r"]
+}
+
+fn first_release_envelope(
+  base_urls : Array[String],
+  read : (String) -> Result[FetchedEnvelope, String],
 ) -> Result[FetchedEnvelope, String] {
   let mut last = "no release base URLs configured"
   for raw in base_urls {
-    match read_latest_from(w, trim_release_base(raw), allow_http) {
+    match read(trim_release_base(raw)) {
       Ok(envelope) => return Ok(envelope)
       Err(e) => last = e
     }
   }
   Err(last)
+}
+
+pub fn fetch_latest_envelope(
+  w : World,
+  base_urls : Array[String] = default_release_base_urls(),
+  allow_http : Bool = false,
+) -> Result[FetchedEnvelope, String] {
+  first_release_envelope(base_urls, fn(base : String) -> Result[FetchedEnvelope, String] {
+    read_latest_from(w, base, allow_http)
+  })
 }
 
 // RFC 9110 strong entity-tag syntax. A weak or missing validator omits

@@ -6046,7 +6046,7 @@ test "Settings About: Release Notes What's New opens changelog tab and the proje
     calls.clear()
     t.click(view::Role::Button, label="What's New")
     t.draw()
-    debug_assert(calls.contains("createTab:{\"url\":\"https://zan-surf.pages.dev/changelog\"}"), "What's New opens public changelog URL: " + calls.join(","))
+    debug_assert(calls.contains("createTab:{\"url\":\"https://zan.bz/changelog\"}"), "What's New opens public changelog URL: " + calls.join(","))
     debug_assert(calls.contains("overlayClose:{}"), "What's New closes Settings overlay: " + calls.join(","))
     lg::set_dark(None)
     t.dispose()

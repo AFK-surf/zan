@@ -77,6 +77,18 @@ test("serves latest.json with no-cache and immutable releases with attachment he
   assert.equal(await res2.text(), "0123456789abcdef");
 });
 
+test("serves the same feed on zan.bz and the zan-surf.pages.dev fallback", async () => {
+  for (const origin of ["https://zan.bz", "https://zan-surf.pages.dev"]) {
+    const res = await onRequest({
+      request: new Request(`${origin}/r/latest.json`),
+      env: { ZAN_RELEASES: bucket },
+      params: { path: ["latest.json"] },
+    });
+    assert.equal(res.status, 200, origin);
+    assert.equal(await res.text(), '{"schemaVersion":1}', origin);
+  }
+});
+
 test("supports single byte Range (206), invalid Range (416), and If-None-Match (304)", async () => {
   const r206 = await onRequest({
     request: new Request("https://zan-surf.pages.dev/r/releases/0.3.0/Zan-0.3.0-darwin-arm64.dmg", {

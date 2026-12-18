@@ -2467,7 +2467,7 @@ fn build_zan_settings_extra_about(parent : view::View, store : SidebarStore, q :
             tr,
             fn() { "What's New" },
             fn() {
-              (store.invoke)("createTab", json_obj_str("url", "https://zan-surf.pages.dev/changelog"))
+              (store.invoke)("createTab", json_obj_str("url", "https://zan.bz/changelog"))
               ov_close(store)
             },
             text_by=fn() { "What's New" },
