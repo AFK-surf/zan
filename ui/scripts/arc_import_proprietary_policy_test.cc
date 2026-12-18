@@ -132,6 +132,10 @@ void SearchCases() {
   Engine e{"Go", "Go", "https://example.org/?q={searchTerms}"};
   assert(CustomSearch(0, e, 1) && !CustomSearch(1, e, 1));
   assert(!CustomSearch(0, e, 0) && !CustomSearch(0, e, 2));
+  assert(SearchUrlTemplate("https://github.com/search?q=%s") == "https://github.com/search?q={searchTerms}");
+  assert(SearchUrlTemplate("https://x.test/%s/%s") == "https://x.test/{searchTerms}/{searchTerms}");
+  assert(SearchUrlTemplate(e.url) == e.url && SearchUrlTemplate("https://x.test/a%20b") == "https://x.test/a%20b");
+  assert(SearchUrlTemplate("https://x.test/%s?q={searchTerms}") == "https://x.test/%s?q={searchTerms}");
   assert(CanAddSearch(499, false) && !CanAddSearch(500, false) && !CanAddSearch(0, true));
   for (auto key : {"", " ", "go\r", "a\tb", "x\177"})
     assert(!CustomSearch(0, {key, "", e.url}, 1));

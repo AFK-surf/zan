@@ -13,6 +13,7 @@
 #include "chrome/browser/history/top_sites_factory.h"
 #include "chrome/browser/profiles/profile.h"
 #include "chrome/browser/search_engines/template_url_service_factory.h"
+#include "chrome/browser/ui/zan/zan_arc_import_proprietary.h"
 #include "chrome/browser/ui/zan/zan_omnibox_policy.h"
 #include "components/history/core/browser/top_sites.h"
 #include "components/search_engines/template_url_service.h"
@@ -55,6 +56,7 @@ void ZanOmniboxSession::EnsureController(Profile* profile) {
   observation_.Observe(controller_.get());
   profile_observation_.Observe(profile);
   profile_ = profile;
+  arc::assets::RepairSearch(profile);
 }
 
 base::ListValue ZanOmniboxSession::Query(Profile* profile,

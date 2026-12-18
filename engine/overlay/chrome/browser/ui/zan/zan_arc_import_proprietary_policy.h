@@ -127,6 +127,17 @@ inline bool CustomSearch(int64_t prepopulate_id, const Engine& e, int64_t is_act
   return rest.find_first_of("/?#") != 0 && rest.substr(0, rest.find_first_of("/?#")).find('@') == rest.npos;
 }
 
+// A site search saved as `%s` is a fixed URL to Chromium, which substitutes
+// only `{searchTerms}`: typing its keyword (often the host) would open the
+// literal template instead of the site.
+inline std::string SearchUrlTemplate(std::string url) {
+  constexpr std::string_view kTerms = "{searchTerms}";
+  if (url.find(kTerms) != url.npos) return url;
+  for (size_t at = url.find("%s"); at != url.npos; at = url.find("%s", at + kTerms.size()))
+    url.replace(at, 2, kTerms);
+  return url;
+}
+
 inline bool CanAddSearch(size_t count, bool exists) {
   return !exists && count < kMaxSearchEngines;
 }
