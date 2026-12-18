@@ -216,9 +216,21 @@ fn sp_tab_has_match(tab : Int, q : String, general_has_match : Option[(String) -
   }
 }
 
+///| The pane's ground: in light a near-white sheet, two clear steps over the veil, its white cards told by their rim.
 fn sp_pane_ground_for(dark : Bool) -> Int64 {
-  let s = lg::surface_for(dark)
-  if dark { s.canvas } else { s.grouped_bg }
+  if dark { lg::surface_for(dark).canvas } else { 0xF8F9FBFFL }
+}
+
+///| The veil under the pages' names: in light a cool grey well under the pane, so the pane reads as its own sheet by
+///| colour alone and the selected page's white face stands out on it.
+fn sp_nav_veil_for(dark : Bool) -> Int64 {
+  if dark { 0x1C1C1EB3L } else { 0xDFE2E9EBL }
+}
+
+///| The filter field at rest and focused on the veil (ground, hairline): in light a field lighter than the veil (half
+///| white, under the selected page's solid white), whitening when focused; never a grey slab.
+fn sp_filter_grounds_for(dark : Bool) -> (Int64, Int64, Int64) {
+  if dark { (shell_wash(dark), 0xFFFFFF24L, 0x00000000L) } else { (0xFFFFFF80L, 0xFFFFFFD9L, 0x00000012L) }
 }
 
 fn sp_row_layout(row : view::View) -> Unit {
@@ -611,8 +623,14 @@ fn sp_nav_item(
   )
 }
 
+///| The selected page's face: in light the panel's raised white, a full step over the veil; dark keeps the sidebar's
+///| selected wash.
+pub fn sp_selected_face(dark : Bool) -> Int64 {
+  if dark { shell_wash_strong(dark) } else { sk_raised(dark) }
+}
+
 ///| The one selected face of a list of 32pt rows (`across`: a strip of equal cells, 2pt apart), sliding to the `at`th:
-///| the sidebar's selected-tab wash and lift.
+///| `sp_selected_face` with the sidebar's selected-tab lift.
 fn sp_sliding_face(
   list : view::View,
   at : () -> Double,
@@ -631,7 +649,7 @@ fn sp_sliding_face(
     .radius(view::Live::Is(SHELL_ROW_R))
     .points(view::Live::Is(false))
     .offset(view::Live::By(fn() { if across { (slide() * (cell_w() + SP_2), SP_0) } else { (SP_0, slide() * (SP_32 + SP_4)) } }))
-    .ground(view::Live::By(fn() { shell_wash_strong(lg::is_dark_in(face)) }))
+    .ground(view::Live::By(fn() { sp_selected_face(lg::is_dark_in(face)) }))
     .shadow(view::Live::By(fn() { shell_row_lift(lg::is_dark_in(face)) }))
     .shadow_outside(view::Live::Is(true))
   })
@@ -679,13 +697,14 @@ fn sp_strip_item(
 }
 
 fn sp_filter_bar(parent : view::View, ff : ui::Field) -> Unit {
-  shell_search_bar(parent, ff, fn() { "Find a setting" }, "Filter Settings")
+  shell_search_bar(parent, ff, fn() { "Find a setting" }, "Filter Settings", grounds_by=sp_filter_grounds_for)
 }
 
 ///| The search field: a recessed capsule that, focused, rises to the raised face with a hairline and its caret; the
 ///| full focus ring only when the keyboard brought it there (Tab), as every other control here. `on_field`
-///| takes the field's own node as it is made (the keys that move along the list it searches).
-pub fn shell_search_bar(parent : view::View, ff : ui::Field, placeholder_by : () -> String, label : String, on_field? : (view::View) -> Unit) -> Unit {
+///| takes the field's own node as it is made (the keys that move along the list it searches). `grounds_by` gives
+///| its ground at rest, its ground focused and its hairline at rest (by dark), where the frame's wash is too heavy.
+pub fn shell_search_bar(parent : view::View, ff : ui::Field, placeholder_by : () -> String, label : String, on_field? : (view::View) -> Unit, grounds_by? : (Bool) -> (Int64, Int64, Int64)) -> Unit {
   let h = SK_CTRL_H + SP_2
   let _ = parent.box(fn(host : view::View) -> Unit {
     let typed_ref : signals::Ref[Option[view::View]] = ui::ref_new(None)
@@ -702,11 +721,19 @@ pub fn shell_search_bar(parent : view::View, ff : ui::Field, placeholder_by : ()
     // (recessed as the sidebar's address field, never the selected page's white; focused, it deepens and draws a hairline)
     .ground(view::Live::By(fn() {
       let d = lg::is_dark_in(host)
-      shell_mix_rgba(shell_wash(d), if d { 0xFFFFFF24L } else { 0x0000001AL }, lit_t())
+      let (rest, lit) = match grounds_by {
+        Some(f) => (f(d).0, f(d).1)
+        None => (shell_wash(d), if d { 0xFFFFFF24L } else { 0x0000001AL })
+      }
+      shell_mix_rgba(rest, lit, lit_t())
     }))
     .edge(view::Live::By(fn() {
       let d = lg::is_dark_in(host)
-      (0.5, lg::alpha(if d { 0xFFFFFF3DL } else { 0x00000033L }, lit_t()))
+      let rest = match grounds_by {
+        Some(f) => f(d).2
+        None => 0x00000000L
+      }
+      (0.5, shell_mix_rgba(rest, if d { 0xFFFFFF3DL } else { 0x00000033L }, lit_t()))
     }))
     let _ = shell_icon(host, ICON_SEARCH, size=IC_COMPACT, color_by=fn() { sk_ink_soft(lg::is_dark_in(host)) })
     let _ = host.box(fn(fwrap : view::View) -> Unit {
@@ -1183,7 +1210,7 @@ pub fn build_settings_panel(
               .over(view::Live::Is(true))
               .radius(view::Live::Is(shell_r))
               .points(view::Live::Is(false))
-              .ground(view::Live::By(fn() { if lg::is_dark_in(veil) { 0x1C1C1EB3L } else { 0xF7F7FAC7L } }))
+              .ground(view::Live::By(fn() { sp_nav_veil_for(lg::is_dark_in(veil)) }))
             })
 
             // The filter and the pages' names: a column beside the pane, or under 640pt a band above it with the names

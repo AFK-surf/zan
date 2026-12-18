@@ -388,7 +388,7 @@ test "An open Settings follows each new session's focus rule both ways: About ->
 }
 
 fn about_selected_face_y(t : ui::Tester, dark : Bool) -> Double {
-  let wash = shell_ui::shell_wash_strong(dark)
+  let wash = shell_ui::sp_selected_face(dark)
   for d in t.drawn() {
     // Allow minor opening scale transform on the first frame (32pt at rest).
     if d.ground == wash && d.h >= 24.0 && d.h <= 36.0 && d.w > 100.0 {

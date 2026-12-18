@@ -25,7 +25,7 @@ fn mo_words(t : ui::Tester, text : String) -> (Double, Double) {
 
 /// The top of the sidebar's selected face (the sidebar's selected-tab wash, 32pt tall) in the last frame.
 fn mo_face_y(t : ui::Tester) -> Double {
-  let wash = shell_ui::shell_wash_strong(false)
+  let wash = shell_ui::sp_selected_face(false)
   for d in t.drawn() {
     if d.ground == wash && d.h == 32.0 && d.w > 100.0 {
       return d.y
