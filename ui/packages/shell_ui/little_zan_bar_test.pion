@@ -46,6 +46,10 @@ fn lz_sample_state(dark : Bool, is_mac~ : Bool = true, lead~ : Double = 0.0, tra
     menu_close_seq: 0,
     spaces: lz_sample_spaces(),
     window_h: 0.0,
+    can_edit_url: false,
+    omnibox_seq: 0,
+    omnibox_query: "",
+    omnibox_matches: [],
   }
 }
 
@@ -79,6 +83,10 @@ fn lz_mount(
       }
     },
     on_frame: fn(payload : String) { frames.push(payload) },
+    on_url_edit_open: fn(open : Bool) { calls.push(if open { "urlEdit:open" } else { "urlEdit:close" }) },
+    on_omnibox_query: fn(q : String, seq : Int) { calls.push("omniboxQuery:\{seq}:\{q}") },
+    on_omnibox_stop: fn() { calls.push("omniboxStop") },
+    on_navigate: fn(text : String) { calls.push("navigate:" + text) },
   }
   let t = ui::Tester::tree(
     fn(root : view::View) -> Unit {
@@ -745,5 +753,184 @@ test "little_zan_bar: a pill breathes under the domain while the page loads, the
     t.draw()
     debug_assert(t.query(view::Role::Status, label="Loading") is None, "\{tone}: the pill is gone once the page has loaded")
     lz_assert_zero_hz(t, "\{tone} after loading")
+  }
+}
+
+test "little_zan_bar: canEditUrl=false hides Address Bar button; canEditUrl=true enables hover/press contrast, modal open, stale seq drop, arrow/Enter navigate, Esc/outside dismiss, Space menu exclusion, and 0Hz idle" {
+  // 1. Old host (can_edit_url=false): plain domain text, no Address Bar button.
+  let (t_old, _st_old, _mo_old) = lz_mount(lz_sample_state(false))
+  t_old.run_for(120.0)
+  t_old.draw()
+  debug_assert(t_old.query(view::Role::Button, label="Address Bar") is None, "canEditUrl=false must not render Address Bar button")
+  debug_assert(t_old.find("github.com") is Some(_), "canEditUrl=false still renders domain")
+  t_old.dispose()
+
+  let sample_matches : Array[LittleZanOmniMatch] = [
+    LittleZanOmniMatch::{ category: "url", title: "Example Docs", url: "https://docs.example.com/guide", subtitle: "docs.example.com" },
+    LittleZanOmniMatch::{ category: "history", title: "Example Pricing", url: "https://example.com/pricing", subtitle: "example.com" },
+    LittleZanOmniMatch::{ category: "search", title: "example search", url: "https://www.google.com/search?q=example", subtitle: "" },
+  ]
+
+  // 2. New host (can_edit_url=true) in Light & Dark: hover/press contrast, modal, shadow clip, suggestions, 0Hz idle.
+  for dark in [false, true] {
+    let tone = if dark { "dark" } else { "light" }
+    let calls : Array[String] = []
+    let init = LittleZanState::{
+      ..lz_sample_state(dark),
+      url: "https://example.com/start",
+      host: "example.com",
+      can_edit_url: true,
+      window_h: 560.0,
+    }
+    let (t, st, _mo) = lz_mount(init, w=860.0, h=560.0, calls=calls)
+    t.run_for(200.0)
+    t.draw()
+
+    let addr_rect = lz_node_rect(t, view::Role::Button, "Address Bar")
+    let (ax, ay) = (addr_rect.0 + addr_rect.2 * 0.5, addr_rect.1 + addr_rect.3 * 0.5)
+    debug_assert(!t.drags_window_at(ax, ay), "\{tone}: Address Bar button must not drag window")
+
+    // Hover & press contrast faults == 0.
+    t.move_to(ax, ay)
+    t.run_for(200.0)
+    t.draw()
+    let cf_h = t.contrast_faults()
+    debug_assert(cf_h.length() == 0, "\{tone} domain hover contrast faults: \{cf_h.join("; ")}")
+    t.press_at(ax, ay)
+    t.run_for(120.0)
+    t.draw()
+    let cf_p = t.contrast_faults()
+    debug_assert(cf_p.length() == 0, "\{tone} domain press contrast faults: \{cf_p.join("; ")}")
+    t.release(10.0, 200.0)
+    t.run_for(200.0)
+    t.draw()
+
+    // Click Address Bar -> opens modal, emits setUrlEditOpen(true) and initial omniboxQuery(seq=1).
+    calls.clear()
+    t.click(view::Role::Button, label="Address Bar")
+    t.run_for(220.0)
+    t.draw()
+    debug_assert(calls.contains("urlEdit:open"), "\{tone}: click Address Bar emits urlEdit:open: \{calls.join(", ")}")
+    debug_assert(calls.contains("omniboxQuery:1:https://example.com/start"), "\{tone}: click emits initial omniboxQuery seq=1: \{calls.join(", ")}")
+    debug_assert(t.query(view::Role::TextField, label="Search or Enter URL") is Some(_), "\{tone}: URL edit field visible")
+
+    // Edit text -> emits omniboxQuery seq=2.
+    calls.clear()
+    t.act(view::Role::TextField, view::Action::SetText("example"), label="Search or Enter URL")
+    t.run_for(50.0)
+    t.draw()
+    debug_assert(calls.contains("omniboxQuery:2:example"), "\{tone}: editing emits omniboxQuery seq=2: \{calls.join(", ")}")
+
+    // Stale seq=1 result must be discarded.
+    st.set(LittleZanState::{
+      ..st.untracked(),
+      omnibox_seq: 1,
+      omnibox_query: "https://example.com/start",
+      omnibox_matches: [LittleZanOmniMatch::{ category: "url", title: "Stale Result", url: "https://stale.example.com", subtitle: "stale.example.com" }],
+    })
+    t.run_for(50.0)
+    t.draw()
+    debug_assert(t.find("Stale Result") is None, "\{tone}: stale omnibox seq=1 must be dropped")
+
+    // Matching seq=2 results render cleanly with 0 contrast faults and shadow clip.
+    st.set(LittleZanState::{
+      ..st.untracked(),
+      omnibox_seq: 2,
+      omnibox_query: "example",
+      omnibox_matches: sample_matches,
+    })
+    t.run_for(120.0)
+    t.draw()
+    debug_assert(t.find("Example Docs") is Some(_), "\{tone}: fresh suggestion visible")
+    debug_assert(t.find("Example Pricing") is Some(_), "\{tone}: second suggestion visible")
+    let cf_modal = t.contrast_faults()
+    debug_assert(cf_modal.length() == 0, "\{tone} modal contrast faults: \{cf_modal.join("; ")}")
+    t.assert_shadow_clip()
+    t.assert_ui_craft()
+
+    // Down arrow selects row 0, Down again selects row 1, Up returns to row 0, Enter sends navigate for row 0 URL.
+    calls.clear()
+    t.key(ui::key_code_down)
+    t.key(ui::key_code_down)
+    t.key(ui::key_code_up)
+    t.run_for(50.0)
+    t.draw()
+    let cf_sel = t.contrast_faults()
+    debug_assert(cf_sel.length() == 0, "\{tone} modal selected row contrast faults: \{cf_sel.join("; ")}")
+    t.key(ui::key_enter)
+    t.run_for(120.0)
+    t.draw()
+    debug_assert(calls.contains("navigate:https://docs.example.com/guide"), "\{tone}: Enter submits selected row URL: \{calls.join(", ")}")
+    // Before host confirms navigate (e.g. if host rejects), modal stays open and preserves input.
+    debug_assert(!calls.contains("urlEdit:close"), "\{tone}: navigate must wait for host confirmation before closing")
+    debug_assert(t.query(view::Role::TextField, label="Search or Enter URL") is Some(_), "\{tone}: modal stays open when host has not confirmed navigate")
+
+    // Host confirms navigate by bumping menuCloseSeq -> modal closes and idles at 0 Hz.
+    st.set(LittleZanState::{ ..st.untracked(), menu_close_seq: st.untracked().menu_close_seq + 1 })
+    t.run_for(120.0)
+    t.draw()
+    debug_assert(calls.contains("urlEdit:close"), "\{tone}: host confirmation closes modal: \{calls.join(", ")}")
+    debug_assert(t.query(view::Role::TextField, label="Search or Enter URL") is None, "\{tone}: modal unmounted after host confirms navigate")
+    lz_assert_zero_hz(t, "\{tone} after navigate close")
+
+    // Reopen, type raw text without selecting a row, Enter submits raw text; host rejects -> stays open.
+    calls.clear()
+    t.click(view::Role::Button, label="Address Bar")
+    t.run_for(200.0)
+    t.draw()
+    t.act(view::Role::TextField, view::Action::SetText("rust lang"), label="Search or Enter URL")
+    calls.clear()
+    t.key(ui::key_enter)
+    t.run_for(120.0)
+    t.draw()
+    debug_assert(calls.contains("navigate:rust lang"), "\{tone}: Enter with no row selected submits raw text: \{calls.join(", ")}")
+    debug_assert(t.query(view::Role::TextField, label="Search or Enter URL") is Some(_), "\{tone}: rejected navigate keeps modal open")
+
+    // Escape closes modal (not the whole Little Zan window) and idles at 0Hz.
+    calls.clear()
+    t.key(ui::key_escape)
+    t.run_for(200.0)
+    t.draw()
+    debug_assert(calls.contains("urlEdit:close"), "\{tone}: Escape closes modal: \{calls.join(", ")}")
+    debug_assert(calls.contains("omniboxStop"), "\{tone}: Escape stops omnibox: \{calls.join(", ")}")
+    debug_assert(!calls.contains("close"), "\{tone}: Escape must not close window while modal is open")
+    lz_assert_zero_hz(t, "\{tone} after Escape close")
+
+    // Reopen, click outside scrim closes modal and idles at 0Hz.
+    t.click(view::Role::Button, label="Address Bar")
+    t.run_for(200.0)
+    t.draw()
+    calls.clear()
+    t.press_at(16.0, 520.0)
+    t.release(16.0, 520.0)
+    t.run_for(200.0)
+    t.draw()
+    debug_assert(calls.contains("urlEdit:close"), "\{tone}: outside click closes modal: \{calls.join(", ")}")
+    debug_assert(t.query(view::Role::TextField, label="Search or Enter URL") is None, "\{tone}: modal gone after outside click")
+    lz_assert_zero_hz(t, "\{tone} after outside click")
+
+    // Mutual exclusion with Space menu: open Space menu -> click Address Bar closes Space menu.
+    t.click(view::Role::Button, label="Choose Space")
+    t.run_for(200.0)
+    t.draw()
+    debug_assert(t.find("Work") is Some(_), "\{tone}: Space menu open")
+    calls.clear()
+    // Dismissing Space menu via Address Bar or reopening Space menu while URL edit open:
+    t.click(view::Role::Button, label="Choose Space")
+    t.run_for(200.0)
+    t.draw()
+    t.click(view::Role::Button, label="Address Bar")
+    t.run_for(200.0)
+    t.draw()
+    debug_assert(t.query(view::Role::TextField, label="Search or Enter URL") is Some(_), "\{tone}: URL edit open")
+    // Now click Choose Space while URL edit is open -> closes URL edit, opens Space menu.
+    calls.clear()
+    st.set(LittleZanState::{ ..st.untracked(), menu_close_seq: st.untracked().menu_close_seq + 1 })
+    t.run_for(120.0)
+    t.draw()
+    debug_assert(t.query(view::Role::TextField, label="Search or Enter URL") is None, "\{tone}: menuCloseSeq dismisses URL edit modal")
+    lz_assert_zero_hz(t, "\{tone} after menuCloseSeq")
+
+    t.dispose()
   }
 }

@@ -16,9 +16,11 @@
 #include "base/location.h"
 #include "base/memory/raw_ptr.h"
 #include "base/memory/weak_ptr.h"
+#include "base/strings/string_util.h"
 #include "base/strings/utf_string_conversions.h"
 #include "base/task/sequenced_task_runner.h"
 #include "build/build_config.h"
+#include "chrome/browser/autocomplete/autocomplete_classifier_factory.h"
 #include "chrome/browser/browser_process.h"
 #include "chrome/browser/content_settings/page_specific_content_settings_delegate.h"
 #include "chrome/browser/lifetime/application_lifetime_desktop.h"
@@ -41,6 +43,8 @@
 #include "chrome/browser/ui/zan/zan_inset_corner_policy.h"
 #include "chrome/browser/ui/zan/zan_invar_loader.h"
 #include "chrome/browser/ui/zan/zan_invar_sidebar.h"
+#include "chrome/browser/ui/zan/zan_omnibox_policy.h"
+#include "chrome/browser/ui/zan/zan_omnibox_session.h"
 #include "chrome/browser/ui/zan/zan_overlay_widget.h"
 #include "chrome/browser/ui/zan/zan_shared_store.h"
 #include "chrome/browser/ui/zan/zan_switches.h"
@@ -53,6 +57,8 @@
 #include "components/keep_alive_registry/keep_alive_registry.h"
 #include "components/keep_alive_registry/keep_alive_types.h"
 #include "components/keep_alive_registry/scoped_keep_alive.h"
+#include "components/omnibox/browser/autocomplete_classifier.h"
+#include "components/omnibox/browser/autocomplete_match.h"
 #include "components/permissions/permission_request_manager.h"
 #include "components/prefs/pref_service.h"
 #include "content/public/browser/invalidate_type.h"
@@ -66,6 +72,7 @@
 #include "content/public/common/referrer.h"
 #include "third_party/blink/public/common/input/web_input_event.h"
 #include "third_party/blink/public/mojom/mediastream/media_stream.mojom.h"
+#include "third_party/metrics_proto/omnibox_event.pb.h"
 #include "third_party/skia/include/core/SkColor.h"
 #include "ui/base/accelerators/accelerator.h"
 #include "ui/base/base_window.h"
@@ -187,6 +194,9 @@ class LittleZan final : public views::WidgetDelegate,
             content::WebContents::CreateParams(profile))) {}
 
   ~LittleZan() override {
+    if (omnibox_session_) {
+      omnibox_session_->Reset();
+    }
     DetachBar();
     // Init may fail before the widget observer owns teardown.
     if (contents_) {
@@ -370,10 +380,11 @@ class LittleZan final : public views::WidgetDelegate,
     backing_->layer()->SetRoundedCornerRadius(corners);
     page_->SetBoundsRect(page);
     page_->layer()->SetRoundedCornerRadius(corners);
-    // The menu's transparent dismiss layer covers the page without reflow.
-    bar_->SetBounds(0, 0, bounds.width(), menu_open_ ? bounds.height() : top);
-    SyncInvarNativeViewBoundsPlatform(bar_, NativeBar(), 0, 0, menu_open_,
-                                      false, /*force_raise=*/menu_open_,
+    // The overlay's transparent dismiss layer covers the page without reflow.
+    const bool overlay_open = OverlayOpen();
+    bar_->SetBounds(0, 0, bounds.width(), overlay_open ? bounds.height() : top);
+    SyncInvarNativeViewBoundsPlatform(bar_, NativeBar(), 0, 0, overlay_open,
+                                      false, /*force_raise=*/overlay_open,
                                       insets_.second, kLittleZanBarHeight);
 #if BUILDFLAG(IS_MAC)
     SyncRemoteLayer(owner_, surface_, bar_, 0);
@@ -387,6 +398,53 @@ class LittleZan final : public views::WidgetDelegate,
       Push();
     }
     Kick();
+  }
+
+  bool OverlayOpen() const {
+    return LittleZanOverlayOpen(menu_open_, url_edit_open_);
+  }
+
+  void StopOmnibox() {
+    if (omnibox_session_) {
+      omnibox_session_->Stop();
+    }
+    omnibox_seq_ = 0;
+    omnibox_query_.clear();
+    omnibox_matches_.clear();
+  }
+
+  void OnOmniboxResults(const std::string& profile_id,
+                        uint64_t seq,
+                        const std::string& query,
+                        base::ListValue matches) {
+    if (!url_edit_open_ ||
+        !ShouldAcceptOmniboxResult(profile_id_, profile_id, omnibox_seq_,
+                                   seq)) {
+      return;
+    }
+    omnibox_query_ = query;
+    omnibox_matches_ = std::move(matches);
+    Push();
+  }
+
+  GURL ResolveLittleZanNavUrl(const std::string& raw) const {
+    std::string trimmed;
+    base::TrimWhitespaceASCII(raw, base::TRIM_ALL, &trimmed);
+    if (trimmed.empty() || !profile_) {
+      return GURL();
+    }
+    AutocompleteClassifier* classifier =
+        AutocompleteClassifierFactory::GetForProfile(profile_);
+    if (!classifier) {
+      return GURL();
+    }
+    AutocompleteMatch match;
+    classifier->Classify(base::UTF8ToUTF16(trimmed),
+                         /*in_keyword_mode=*/false,
+                         /*allow_exact_keyword_match=*/true,
+                         metrics::OmniboxEventProto::OTHER, &match,
+                         /*alternate_nav_url=*/nullptr);
+    return match.destination_url.is_valid() ? match.destination_url : GURL();
   }
 
   void OnViewBoundsChanged(views::View*) override { Layout(); }
@@ -403,8 +461,9 @@ class LittleZan final : public views::WidgetDelegate,
   }
 
   void OnWidgetActivationChanged(views::Widget*, bool active) override {
-    if (!active && menu_open_) {
+    if (!active && OverlayOpen()) {
       ++menu_close_seq_;
+      StopOmnibox();
       Push();
     } else if (active) {
       Layout();
@@ -415,6 +474,9 @@ class LittleZan final : public views::WidgetDelegate,
     widget->RemoveObserver(this);
     GetContentsView()->RemoveObserver(this);
     weak_.InvalidateWeakPtrs();
+    if (omnibox_session_) {
+      omnibox_session_->Reset();
+    }
     DetachBar();
     if (contents_) {
       page_->SetWebContents(nullptr);
@@ -591,6 +653,14 @@ class LittleZan final : public views::WidgetDelegate,
              entry ? base::UTF16ToUTF8(entry->GetName()) : profile_id_);
     snap.Set("targetSpaceId", target_);
     snap.Set("menuCloseSeq", menu_close_seq_);
+    snap.Set("canEditUrl", true);
+    if (omnibox_seq_ > 0) {
+      base::DictValue omni;
+      omni.Set("seq", static_cast<int>(omnibox_seq_));
+      omni.Set("query", omnibox_query_);
+      omni.Set("matches", omnibox_matches_.Clone());
+      snap.Set("omnibox", std::move(omni));
+    }
     snap.Set("spaces", spaces_.Clone());
     if (auto json = base::WriteJson(snap)) {
       owner_->push_snapshot()(surface_, json->data(), json->size());
@@ -611,7 +681,7 @@ class LittleZan final : public views::WidgetDelegate,
     bool primary = mods == (mac ? 8u : 2u);
     bool promote = primary && code == (mac ? 31u : 1111u);
     if (promote || (primary && code == (mac ? 13u : 1119u)) ||
-        (!mods && code == (mac ? 53u : 17u) && !self->menu_open_)) {
+        (!mods && code == (mac ? 53u : 17u) && !self->OverlayOpen())) {
       base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
           FROM_HERE, base::BindOnce(
                          [](base::WeakPtr<LittleZan> window, bool open) {
@@ -670,10 +740,69 @@ class LittleZan final : public views::WidgetDelegate,
       ok = ValidLittleZanMenu(open, params->FindInt("height").value_or(-1));
       if (ok) {
         menu_open_ = open;
+        if (open) {
+          url_edit_open_ = false;
+          StopOmnibox();
+        }
         Layout();
         if (open && widget_->IsActive()) {
           FocusInvarNativeViewPlatform(bar_, NativeBar());
         }
+      }
+    } else if (method == "setUrlEditOpen" && params &&
+               params->FindBool("open")) {
+      bool open = *params->FindBool("open");
+      url_edit_open_ = open;
+      if (open) {
+        menu_open_ = false;
+      } else {
+        StopOmnibox();
+      }
+      Layout();
+      if (open && widget_->IsActive()) {
+        FocusInvarNativeViewPlatform(bar_, NativeBar());
+      }
+      ok = true;
+    } else if (method == "omniboxQuery" && params) {
+      const std::string query = Field(*params, "query");
+      const int raw_seq = params->FindInt("seq").value_or(0);
+      const uint64_t seq = raw_seq > 0 ? static_cast<uint64_t>(raw_seq) : 0;
+      if (seq > 0 && seq >= omnibox_seq_ && profile_) {
+        if (!omnibox_session_) {
+          omnibox_session_ = std::make_unique<ZanOmniboxSession>(
+              base::BindRepeating(&LittleZan::OnOmniboxResults,
+                                  weak_.GetWeakPtr()));
+        }
+        omnibox_seq_ = seq;
+        omnibox_query_ = query;
+        omnibox_matches_ = omnibox_session_->Query(profile_, profile_id_, seq,
+                                                   query, /*is_new_tab=*/false);
+        Push();
+        ok = true;
+      }
+      if (request && mounted_) {
+        owner_->invoke_reply()(surface_, request, ok, ok ? "true" : "false",
+                               ok ? 4 : 5);
+      }
+      return;
+    } else if (method == "omniboxStop") {
+      StopOmnibox();
+      if (request && mounted_) {
+        owner_->invoke_reply()(surface_, request, true, "true", 4);
+      }
+      return;
+    } else if (method == "navigate" && params && params->FindString("text")) {
+      const GURL target = ResolveLittleZanNavUrl(Field(*params, "text"));
+      if (target.is_valid() && AllowLittleZanNavigation(target.scheme())) {
+        content::NavigationController::LoadURLParams nav(target);
+        nav.transition_type = ui::PAGE_TRANSITION_TYPED;
+        contents_->GetController().LoadURLWithParams(nav);
+        url_edit_open_ = false;
+        ++menu_close_seq_;
+        StopOmnibox();
+        Layout();
+        Push();
+        ok = true;
       }
     } else if (method == "close") {
       ok = true;
@@ -684,7 +813,7 @@ class LittleZan final : public views::WidgetDelegate,
     }
     if (ok && (method == "close" || method == "openInSpace")) {
       widget_->Close();
-    } else if (ok && contents_ && widget_->IsActive() && !menu_open_ &&
+    } else if (ok && contents_ && widget_->IsActive() && !OverlayOpen() &&
                !(params && params->FindBool("keepBarFocus").value_or(false))) {
       page_->RequestFocus();
       contents_->Focus();
@@ -755,7 +884,7 @@ class LittleZan final : public views::WidgetDelegate,
     if (event.GetType() == blink::WebInputEvent::Type::kRawKeyDown) {
       auto key = ui::GetAcceleratorFromNativeWebKeyboardEvent(event);
       if (key.key_code() == ui::VKEY_ESCAPE) {
-        if (!menu_open_ || key.modifiers() != ui::EF_NONE) {
+        if (!OverlayOpen() || key.modifiers() != ui::EF_NONE) {
           return Result::NOT_HANDLED;
         }
         ++menu_close_seq_;
@@ -775,7 +904,7 @@ class LittleZan final : public views::WidgetDelegate,
       content::WebContents*,
       const input::NativeWebKeyboardEvent& event) override {
     if (event.GetType() != blink::WebInputEvent::Type::kRawKeyDown ||
-        menu_open_) {
+        OverlayOpen()) {
       return false;
     }
     auto key = ui::GetAcceleratorFromNativeWebKeyboardEvent(event);
@@ -819,7 +948,12 @@ class LittleZan final : public views::WidgetDelegate,
   std::pair<int, int> insets_;
   int height_ = 0;
   bool menu_open_ = false;
+  bool url_edit_open_ = false;
   int menu_close_seq_ = 0;
+  std::unique_ptr<ZanOmniboxSession> omnibox_session_;
+  uint64_t omnibox_seq_ = 0;
+  std::string omnibox_query_;
+  base::ListValue omnibox_matches_;
   std::string target_;
   base::ListValue spaces_;
   base::CallbackListSubscription changes_;

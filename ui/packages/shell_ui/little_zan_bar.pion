@@ -13,6 +13,7 @@
 import "dmath"
 import "headless"
 import "lg"
+import "motion"
 import "proto"
 import "signals"
 import "ui"
@@ -56,6 +57,14 @@ pub struct LittleZanSpace {
 }
 
 #derive(Eq)
+pub struct LittleZanOmniMatch {
+  pub category : String
+  pub title : String
+  pub url : String
+  pub subtitle : String
+}
+
+#derive(Eq)
 pub struct LittleZanState {
   pub url : String
   pub host : String
@@ -71,6 +80,11 @@ pub struct LittleZanState {
   pub spaces : Array[LittleZanSpace]
   ///| The window's height (the bar's own is 41): the frame's gradient runs over the whole window. 0: not said.
   pub window_h : Double
+  ///| True when the host supports editing the URL in Little Zan (new host); false degrades to plain domain text.
+  pub can_edit_url : Bool
+  pub omnibox_seq : Int
+  pub omnibox_query : String
+  pub omnibox_matches : Array[LittleZanOmniMatch]
 }
 
 pub struct LittleZanCallbacks {
@@ -80,6 +94,10 @@ pub struct LittleZanCallbacks {
   pub on_menu_open : (Bool, Int, Bool) -> Unit
   ///| The frame the host draws around the page changed: the `setFrameColor` payload (`shell_frame_theme_payload`).
   pub on_frame : (String) -> Unit
+  pub on_url_edit_open : (Bool) -> Unit
+  pub on_omnibox_query : (String, Int) -> Unit
+  pub on_omnibox_stop : () -> Unit
+  pub on_navigate : (String) -> Unit
 }
 
 #derive(Eq)
@@ -99,6 +117,7 @@ pub fn LittleZanState::empty() -> LittleZanState {
     url: "", host: "", title: "", loading: false, dark: false, is_mac: true,
     leading_caption_inset: 0.0, trailing_caption_inset: 0.0,
     profile_name: "Default", target_space_id: "", menu_close_seq: 0, spaces: [], window_h: 0.0,
+    can_edit_url: false, omnibox_seq: 0, omnibox_query: "", omnibox_matches: [],
   }
 }
 
@@ -332,6 +351,58 @@ fn lz_space_badge(parent : view::View, sp_by : () -> LittleZanSpace, dark : () -
   })
 }
 
+fn lz_omni_icon(category : String) -> String {
+  if category == "search" { ICON_SEARCH }
+  else if category == "bookmark" { ICON_BOOKMARK }
+  else if category == "history" { ICON_CLOCK }
+  else { ICON_GLOBE }
+}
+
+fn lz_omni_detail(m : LittleZanOmniMatch) -> String {
+  let sub = m.subtitle.trim()
+  let raw = if sub != "" { sub } else { shell_url_parts(m.url).0 }
+  if raw == "" || raw == m.title.trim() { "" } else { "— " + raw }
+}
+
+fn lz_domain_content(
+  dom : view::View,
+  state : signals::Signal[LittleZanState],
+  dark : () -> Bool,
+) -> Unit {
+  let load_t = shell_fade_asym(dom, fn() { state.get().loading },
+    in_ms=LITTLE_ZAN_LOAD_IN_MS, out_ms=LITTLE_ZAN_LOAD_OUT_MS)
+  let _ = dom.box(fn(tw : view::View) -> Unit {
+    let _ = tw.shrink(1.0).min_width(0.0).clips(true).points(false)
+      .offset(view::Live::By(fn() { (0.0, 0.0 - LITTLE_ZAN_LOAD_LIFT * load_t()) }))
+    let _ = <ui::Text in={tw} size={TX_BODY} weight={500} lines={1}
+      color_by=>{shell_frame_ink(dark())}
+      text_by=>{little_zan_display_host(state.get())} />.allow_ellipsis(true)
+  })
+  let _ = dom.box(fn(rail : view::View) -> Unit {
+    let _ = rail.over(true, edges=(Some(0.0), None, Some(0.0), Some(LITTLE_ZAN_LOAD_BOTTOM)))
+      .row(true).height(LITTLE_ZAN_LOAD_H).lies_along(view::Lies::Middle).points(false)
+    let _ = rail.box(fn(pill : view::View) -> Unit {
+      let _ = pill.width(LITTLE_ZAN_LOAD_W).height(LITTLE_ZAN_LOAD_H).radius(LITTLE_ZAN_LOAD_H / 2.0)
+        .rigid().points(false)
+        .says(view::Live::By(fn() {
+          if state.get().loading { Some(view::said(view::Role::Status, label="Loading")) } else { None }
+        }))
+        .ground(view::Live::By(fn() {
+          let t = load_t()
+          // (at rest the breath is not read: no frame is asked for)
+          if t <= 0.001 { return 0L }
+          let phase = if ui::reduced_motion() { 0.5 } else { pill.cycle(LITTLE_ZAN_LOAD_BREATH_MS) }
+          lg::alpha(shell_frame_ink(dark()), t * little_zan_load_alpha(phase))
+        }))
+        .scale(view::Live::By(fn() {
+          let t = load_t()
+          if ui::reduced_motion() || t <= 0.001 { return 1.0 }
+          (LITTLE_ZAN_LOAD_GROW + (1.0 - LITTLE_ZAN_LOAD_GROW) * t) * little_zan_load_scale(pill.cycle(LITTLE_ZAN_LOAD_BREATH_MS))
+        }), about=view::Pivot::At(0.5, 0.5))
+    })
+  })
+}
+
 ///| Mounts the Little Zan 41pt native GPU top bar and its Space selector dropdown over `root`.
 pub fn build_little_zan_bar(
   root : view::View,
@@ -410,6 +481,11 @@ pub fn build_little_zan_bar(
   root.reacts(fn() { spaces_c.get() }, sync_spaces, at_start=false)
 
   let menu_open = menu_open_out.unwrap_or(signals::signal(false))
+  let url_edit_open = signals::signal(false)
+  let url_field = ui::Field::new()
+  let omni_req_seq : signals::Ref[Int] = ui::ref_new(0)
+  let omni_matches : signals::Signal[Array[LittleZanOmniMatch]] = signals::signal([])
+  let omni_sel : signals::Signal[Int] = signals::signal(-1)
   let copied = signals::signal(false)
   let cancel_copy_timer : signals::Ref[() -> Unit] = ui::ref_new(fn() { () })
   let last_close_seq : signals::Ref[Int] = ui::ref_new(state.untracked().menu_close_seq)
@@ -442,6 +518,21 @@ pub fn build_little_zan_bar(
     (cb.on_menu_open)(false, 0, keep_bar_focus)
   }
 
+  let send_omni_query = fn(q : String) -> Unit {
+    omni_req_seq.v = omni_req_seq.v + 1
+    (cb.on_omnibox_query)(q, omni_req_seq.v)
+  }
+
+  let close_url_edit = fn() -> Unit {
+    if !url_edit_open.untracked() { return }
+    url_edit_open.set(false)
+    url_field.let_go()
+    omni_sel.set(-1)
+    omni_matches.set([])
+    (cb.on_omnibox_stop)()
+    (cb.on_url_edit_open)(false)
+  }
+
   let open_menu = fn(by_keys : Bool) -> Unit {
     let s = state.untracked()
     if s.spaces.length() == 0 { return }
@@ -452,6 +543,7 @@ pub fn build_little_zan_bar(
     host_menu_open.v = true
     last_menu_h.v = h
     (cb.on_menu_open)(true, h, false)
+    close_url_edit()
   }
 
   let close_menu_immediate = fn(keep_bar_focus : Bool) -> Unit {
@@ -459,6 +551,36 @@ pub fn build_little_zan_bar(
     if !was_open && !host_menu_open.v { return }
     if was_open { menu_open.set(false) }
     notify_host_closed(keep_bar_focus)
+  }
+
+  let open_url_edit = fn() -> Unit {
+    let s = state.untracked()
+    if !s.can_edit_url { return }
+    let cur_url = s.url
+    url_field.set(cur_url)
+    url_field.pick(0, cur_url.length())
+    omni_sel.set(-1)
+    omni_matches.set([])
+    url_edit_open.set(true)
+    (cb.on_url_edit_open)(true)
+    close_menu_immediate(false)
+    send_omni_query(cur_url)
+    signals::after_flush(fn() {
+      if url_edit_open.untracked() {
+        url_field.focus()
+        url_field.pick(0, url_field.text().length())
+      }
+    })
+  }
+
+  // Keep the modal open until the host accepts `navigate` (and bumps `menuCloseSeq`), so a rejected
+  // navigation (e.g. non-http/https scheme) preserves the user's input instead of discarding it.
+  let submit_url_edit = fn(raw : String) -> Unit {
+    let list = omni_matches.untracked()
+    let sel = omni_sel.untracked()
+    let target = if sel >= 0 && sel < list.length() { list[sel].url } else { raw.trim() }
+    if target == "" { return }
+    (cb.on_navigate)(target)
   }
 
   let close_menu_animated = fn(restore_focus : Bool) -> Unit {
@@ -483,7 +605,16 @@ pub fn build_little_zan_bar(
     if seq != last_close_seq.v {
       last_close_seq.v = seq
       close_menu_immediate(false)
+      close_url_edit()
     }
+  }, at_start=false)
+
+  // Accept omnibox matches strictly for the active request sequence; drop stale or closed-modal responses.
+  root.reacts(fn() { (state.get().omnibox_seq, state.get().omnibox_matches) }, fn(now : (Int, Array[LittleZanOmniMatch])) -> Unit {
+    let (seq, list) = now
+    if !url_edit_open.untracked() || seq <= 0 || seq != omni_req_seq.v { return }
+    omni_matches.set(list)
+    if omni_sel.untracked() >= list.length() { omni_sel.set(-1) }
   }, at_start=false)
 
   // Reduced-motion toggled on mid-exit immediately settles host overlay state.
@@ -512,16 +643,28 @@ pub fn build_little_zan_bar(
       let primary_mod = if s.is_mac { ui::mod_cmd } else { ui::mod_ctrl }
       if k.mods == primary_mod && k.code == ui::key_of_char('o') {
         close_menu_immediate(false)
+        close_url_edit()
         (cb.on_open_in_space)(little_zan_target_space(s).id)
         return true
       }
       if k.mods == primary_mod && k.code == ui::key_of_char('w') {
         close_menu_immediate(false)
+        close_url_edit()
         (cb.on_close)()
         return true
       }
       if k.mods == 0 && k.code == ui::key_escape {
-        if menu_open.untracked() { close_menu_animated(true) } else { (cb.on_close)() }
+        if url_edit_open.untracked() {
+          if cmd_ime_composing(url_field) {
+            url_field.compose("")
+          } else {
+            close_url_edit()
+          }
+        } else if menu_open.untracked() {
+          close_menu_animated(true)
+        } else {
+          (cb.on_close)()
+        }
         return true
       }
       false
@@ -591,44 +734,33 @@ pub fn build_little_zan_bar(
               else { (0.0, 0.0, 0.0, 0.0) }
             }
           }))
-        // The domain, and under it the pill that breathes while the page loads. The pill comes as the domain
-        // rises to make room, and goes as it settles back: both drawn on one eased presence (an offset, a fade),
-        // so the bar is laid out once and nothing beside the domain moves.
-        let _ = center_wrap.box(fn(dom : view::View) -> Unit {
-          let _ = dom.row(true).height(LITTLE_ZAN_CTRL_H).shrink(1.0).min_width(LITTLE_ZAN_LOAD_W)
-            .lines_up(view::Along::Middle).lies_along(view::Lies::Middle).clips(true).points(false)
-          let load_t = shell_fade_asym(dom, fn() { state.get().loading },
-            in_ms=LITTLE_ZAN_LOAD_IN_MS, out_ms=LITTLE_ZAN_LOAD_OUT_MS)
-          let _ = dom.box(fn(tw : view::View) -> Unit {
-            let _ = tw.shrink(1.0).min_width(0.0).clips(true).points(false)
-              .offset(view::Live::By(fn() { (0.0, 0.0 - LITTLE_ZAN_LOAD_LIFT * load_t()) }))
-            let _ = <ui::Text in={tw} size={TX_BODY} weight={500} lines={1}
-              color_by=>{shell_frame_ink(dark())}
-              text_by=>{little_zan_display_host(state.get())} />.allow_ellipsis(true)
-          })
-          let _ = dom.box(fn(rail : view::View) -> Unit {
-            let _ = rail.over(true, edges=(Some(0.0), None, Some(0.0), Some(LITTLE_ZAN_LOAD_BOTTOM)))
-              .row(true).height(LITTLE_ZAN_LOAD_H).lies_along(view::Lies::Middle).points(false)
-            let _ = rail.box(fn(pill : view::View) -> Unit {
-              let _ = pill.width(LITTLE_ZAN_LOAD_W).height(LITTLE_ZAN_LOAD_H).radius(LITTLE_ZAN_LOAD_H / 2.0)
-                .rigid().points(false)
-                .says(view::Live::By(fn() {
-                  if state.get().loading { Some(view::said(view::Role::Status, label="Loading")) } else { None }
-                }))
-                .ground(view::Live::By(fn() {
-                  let t = load_t()
-                  // (at rest the breath is not read: no frame is asked for)
-                  if t <= 0.001 { return 0L }
-                  let phase = if ui::reduced_motion() { 0.5 } else { pill.cycle(LITTLE_ZAN_LOAD_BREATH_MS) }
-                  lg::alpha(shell_frame_ink(dark()), t * little_zan_load_alpha(phase))
-                }))
-                .scale(view::Live::By(fn() {
-                  let t = load_t()
-                  if ui::reduced_motion() || t <= 0.001 { return 1.0 }
-                  (LITTLE_ZAN_LOAD_GROW + (1.0 - LITTLE_ZAN_LOAD_GROW) * t) * little_zan_load_scale(pill.cycle(LITTLE_ZAN_LOAD_BREATH_MS))
-                }), about=view::Pivot::At(0.5, 0.5))
+        // The domain, and under it the pill that breathes while the page loads. When `can_edit_url` is true
+        // (new host), the domain is a clickable Address Bar button matching the main toolbar's hover/press/focus look.
+        center_wrap.pick(fn() { state.get().can_edit_url }, at_once=true, fn(slot : view::View, editable : Bool) -> Unit {
+          let _ = slot.row(true).shrink(1.0).min_width(0.0).lines_up(view::Along::Middle).lies_along(view::Lies::Middle).points(false)
+          if editable {
+            let _ = headless::button(
+              slot,
+              fn() { "Address Bar" },
+              fn(_v : view::View) -> Unit { open_url_edit() },
+              fn(dom : view::View, btn : headless::Button) -> Unit {
+                let hover_t = shell_fade_asym(dom, fn() { btn.hovered() || btn.pressed() })
+                let _ = dom.row(true).height(LITTLE_ZAN_CTRL_H).shrink(1.0).min_width(LITTLE_ZAN_LOAD_W)
+                  .lines_up(view::Along::Middle).lies_along(view::Lies::Middle)
+                  .padding((SP_8, 0.0, SP_8, 0.0)).radius(LITTLE_ZAN_CTRL_R).clips(true).moves_window(false)
+                  .ground(view::Live::By(fn() { lg::alpha(shell_wash_hover(dark()), hover_t()) }))
+                shell_press(dom, fn() { btn.pressed() }, sink=0.015)
+                shell_focus_ring(dom, fn() { btn.focus_shown() }, LITTLE_ZAN_CTRL_R, dark_by=dark)
+                lz_domain_content(dom, state, dark)
+              },
+            )
+          } else {
+            let _ = slot.box(fn(dom : view::View) -> Unit {
+              let _ = dom.row(true).height(LITTLE_ZAN_CTRL_H).shrink(1.0).min_width(LITTLE_ZAN_LOAD_W)
+                .lines_up(view::Along::Middle).lies_along(view::Lies::Middle).clips(true).points(false)
+              lz_domain_content(dom, state, dark)
             })
-          })
+          }
         })
       })
 
@@ -982,6 +1114,172 @@ pub fn build_little_zan_bar(
           signals::after_flush(try_enter_focus)
           let _ = card.on_layout(fn(_x, _y, _w, _h) { try_enter_focus() })
         })
+      })
+    })
+  })
+
+  // Centered URL edit modal overlay (`shell_palette_panel` + `cmd_field_row` + `headless::dialog`).
+  let _ = root.box(fn(url_host : view::View) -> Unit {
+    let _ = url_host.over(true, edges=(Some(0.0), Some(0.0), Some(0.0), Some(0.0)))
+      .moves_window(false)
+      .presses(view::Live::By(fn() { url_edit_open.get() }))
+    url_host.show(fn() { url_edit_open.get() }, at_once=true, fn(layer : view::View) -> Unit {
+      let win_w = fn() -> Double {
+        let w = win_size.get().0
+        if w > 0.0 { w } else { SHELL_PALETTE_W + SP_48 }
+      }
+      let win_h = fn() -> Double {
+        let h = win_size.get().1
+        if h > 0.0 { h } else {
+          let sh = state.get().window_h
+          if sh > 0.0 { sh } else { 560.0 }
+        }
+      }
+      let pal_w = fn() -> Double { shell_palette_w(win_w()) }
+      let pal_at = fn() -> (Double, Double) { (shell_palette_left(0.0, win_w()), shell_palette_top(win_h())) }
+      let reveal = motion::NodeWay::new(if ui::reduced_motion() { 1.0 } else { 0.0 })
+      if !ui::reduced_motion() {
+        shell_go(reveal, layer, 1.0, MO_KEY_MS)
+      }
+      let _ = layer.over(true, edges=(Some(0.0), Some(0.0), Some(0.0), Some(0.0)))
+        .stacked(60).moves_window(false)
+      let _ = layer.box(fn(scrim : view::View) -> Unit {
+        let _ = scrim.over_at(view::Live::Is((Some(SP_0), Some(SP_0), Some(SP_0), Some(SP_0))))
+          .points(true).moves_window(false)
+      })
+      let _ = layer.box(fn(anchor : view::View) -> Unit {
+        let rise = fn() -> (Double, Double, Double) { shell_palette_rise(reveal.shown(anchor)) }
+        let _ = anchor
+          .over_at(view::Live::By(fn() {
+            let (x, y) = pal_at()
+            (Some(x), Some(y), None, None)
+          }))
+          .width(view::Live::By(fn() { Some(pal_w()) }))
+          .alpha(view::Live::By(fn() { reveal.shown(anchor) }))
+          .scale(view::Live::By(fn() { rise().2 }))
+          .offset(view::Live::By(fn() {
+            let (dx, dy, _) = rise()
+            (dx, dy)
+          }))
+        let _ = headless::dialog(
+          anchor,
+          fn() { "Address Bar" },
+          fn() { url_edit_open.get() },
+          close_url_edit,
+          fn(dlg : view::View, _d : headless::Dialog) -> Unit {
+            let _ = dlg.width(view::Live::By(fn() { Some(pal_w()) }))
+            let _ = shell_palette_panel(dlg, pal_w, fn(card : view::View) -> Unit {
+              let _ = card.moves_window(false)
+              cmd_field_row(
+                card,
+                url_field,
+                ICON_SEARCH,
+                PALETTE_PLACEHOLDER,
+                submit_url_edit,
+                fn(in_row : view::View) -> Unit {
+                  let _ = in_row.on_key_first(fn(k : view::Key) -> Bool {
+                    if cmd_ime_composing(url_field) || k.mods != 0 { return false }
+                    let n = omni_matches.untracked().length()
+                    if k.code == ui::key_code_down && n > 0 {
+                      let cur = omni_sel.untracked()
+                      omni_sel.set(if cur < 0 || cur + 1 >= n { 0 } else { cur + 1 })
+                      return true
+                    }
+                    if k.code == ui::key_code_up && n > 0 {
+                      let cur = omni_sel.untracked()
+                      omni_sel.set(if cur <= 0 { n - 1 } else { cur - 1 })
+                      return true
+                    }
+                    false
+                  })
+                },
+                edited=fn(q : String) {
+                  omni_sel.set(-1)
+                  send_omni_query(q)
+                },
+                label="Search or Enter URL",
+                dark_by=dark,
+              )
+              card.show(fn() { omni_matches.get().length() > 0 }, at_once=true, fn(rows_wrap : view::View) -> Unit {
+                let list_scroll = view::Scroll::new()
+                let max_h = fn() -> Double { shell_palette_rows_max_h(win_h(), false) }
+                let _ = rows_wrap.max_height(view::Live::By(fn() { Some(max_h()) })).clips(true).rigid()
+                shell_palette_rule(rows_wrap, dark_by=dark)
+                rows_wrap.reacts(fn() { (omni_sel.get(), win_h()) }, fn(st : (Int, Double)) -> Unit {
+                  shell_palette_scroll_into_view(list_scroll, st.0, max_h(), SP_0)
+                }, at_start=false)
+                let _ = shell_scroll_box(rows_wrap, scroll=list_scroll, dark_by=dark, fn(rows : view::View) -> Unit {
+                  let _ = rows.gap(SP_4).padding((SP_12, SP_0, SP_12, SP_12))
+                  let indexed = fn() -> Array[(Int, LittleZanOmniMatch)] {
+                    let src = omni_matches.get()
+                    let out : Array[(Int, LittleZanOmniMatch)] = []
+                    for i, m in src { out.push((i, m)) }
+                    out
+                  }
+                  rows.each(
+                    indexed,
+                    fn(pair : (Int, LittleZanOmniMatch)) -> String { "\{pair.0}:\{pair.1.url}" },
+                    fn(slot : view::View, pair_sig : signals::Signal[(Int, LittleZanOmniMatch)]) -> Unit {
+                      let is_sel = fn() -> Bool { omni_sel.get() == pair_sig.get().0 }
+                      let accent_fill = fn() -> Int64 {
+                        shell_palette_fill_for(little_zan_target_space(state.get()).accent_rgba, dark=dark())
+                      }
+                      let row_v = headless::button(
+                        slot,
+                        fn() { pair_sig.get().1.title },
+                        fn(_v : view::View) -> Unit {
+                          (cb.on_navigate)(pair_sig.untracked().1.url)
+                        },
+                        fn(row : view::View, btn : headless::Button) -> Unit {
+                          let hover_t = shell_fade_asym(row, fn() { btn.hovered() && !is_sel() })
+                          let _ = row
+                            .row(true).lines_up(view::Along::Middle).height(PALETTE_ROW_H).rigid().lays_out_alone()
+                            .padding((SP_8, SP_0, SP_16, SP_0)).gap(SP_12).radius(SP_6).moves_window(false)
+                            .focus_ring(view::Live::By(lz_focus_ring(dark)))
+                            .ground(view::Live::By(fn() {
+                              if is_sel() { accent_fill() }
+                              else { lg::alpha(lg::surface_for(dark()).row_hover, hover_t()) }
+                            }))
+                          shell_palette_glyph(row, fn() { lz_omni_icon(pair_sig.get().1.category) }, is_sel, dark_by=dark)
+                          let _ = row.box(fn(tw : view::View) -> Unit {
+                            let _ = tw.grow(1.0).basis(0.0).min_width(0.0).row(true).lines_up(view::Along::Middle).gap(SP_8).cut()
+                            let _ = tw.box(fn(t1 : view::View) -> Unit {
+                              let _ = t1.min_width(0.0).shrink(1.0).cut()
+                              let _ = <ui::Text in={t1} size={TX_BODY} weight={500}
+                                color_by=>{if is_sel() { 0xFFFFFFFFL } else { lg::surface_for(dark()).ink }}
+                                text_by=>{pair_sig.get().1.title} />.allow_ellipsis(true)
+                            })
+                            tw.show(fn() { lz_omni_detail(pair_sig.get().1) != "" }, at_once=true, fn(t2 : view::View) -> Unit {
+                              let _ = t2.min_width(0.0).shrink(10.0).cut()
+                              let _ = <ui::Text in={t2} size={TX_BODY} weight={500}
+                                color_by=>{if is_sel() { 0xFFFFFFFFL } else { shell_palette_ink_quiet_for(dark()) }}
+                                text_by=>{lz_omni_detail(pair_sig.get().1)} />.allow_ellipsis(true)
+                            })
+                          })
+                        },
+                      )
+                      let _ = row_v.on_pointer_moved(fn() {
+                        let idx = pair_sig.untracked().0
+                        if omni_sel.untracked() != idx { omni_sel.set(idx) }
+                      })
+                    },
+                  )
+                })
+              })
+            }, rests=pal_at, dark_by=dark, enters=rise)
+          },
+          modal=true,
+          close_on_escape=true,
+          close_on_outside=true,
+          before_dismiss=fn(how : headless::OverlayDismiss) -> Bool {
+            if (how is headless::OverlayDismiss::Escape) && cmd_ime_composing(url_field) {
+              url_field.compose("")
+              true
+            } else {
+              false
+            }
+          },
+        )
       })
     })
   })

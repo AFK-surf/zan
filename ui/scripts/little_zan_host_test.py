@@ -130,6 +130,8 @@ struct Host {
   std::unique_ptr<content::WebContents> contents_ = std::make_unique<content::WebContents>();
   bool before_unload_ = false;
   bool menu_open_ = false;
+  bool url_edit_open_ = false;
+  bool OverlayOpen() const { return menu_open_ || url_edit_open_; }
   int menu_close_seq_ = 0, pushes = 0, closes = 0, attempts = 0;
   int surface_ = -1, kHost = 0, succeed_on = 4;
   void Push() { ++pushes; }
@@ -214,6 +216,12 @@ int main() {
   assert(host.PreHandleKeyboardEvent(nullptr, escape) == K::HANDLED);
   assert(host.menu_close_seq_ == 1 && host.pushes == 1 && host.closes == 1);
   assert(!host.HandleKeyboardEvent(nullptr, escape));
+  host.menu_open_ = false;
+  host.url_edit_open_ = true;
+  assert(host.PreHandleKeyboardEvent(nullptr, escape) == K::HANDLED);
+  assert(host.menu_close_seq_ == 2 && host.pushes == 2 && host.closes == 1);
+  assert(!host.HandleKeyboardEvent(nullptr, escape));
+  host.url_edit_open_ = false;
   assert(host.PreHandleKeyboardEvent(nullptr, Event{27, 1}) == K::NOT_HANDLED);
   assert(host.PreHandleKeyboardEvent(nullptr, Event{'O', 2}) == K::HANDLED);
   assert(host.window.commands == 1);
