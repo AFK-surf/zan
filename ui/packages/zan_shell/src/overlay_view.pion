@@ -317,6 +317,7 @@ fn ov_build_static_actions(mac : Bool, ready : Bool) -> Array[(String, String, S
     ("reload", "Reload", mod_k("R")),
     ("toggle_sidebar", "Toggle Sidebar", proto::shortcut_toggle_sidebar(mac)),
     ("open_settings", "Settings", if mac { mod_k(",") } else { "" }),
+    ("open_chromium_settings", "Chromium Settings", ""),
     ("open_extensions", "Extensions", ""),
     ("reopen_tab", "Reopen Closed Tab", smod_k("T")),
     ("new_window", "New Window", mod_k("N")),
@@ -381,6 +382,9 @@ fn ov_execute_action_id(store : SidebarStore, action_id : String) -> Unit {
     ov_close(store)
   } else if action_id == "open_settings" {
     (store.invoke)("openCommandOverlay", json_obj_overlay("settings", "all"))
+  } else if action_id == "open_chromium_settings" {
+    (store.invoke)("executeCommand", json_obj_str("command", "openSettings"))
+    ov_close(store)
   } else if action_id == "open_extensions" {
     (store.invoke)("executeCommand", json_obj_str("command", "openExtensions"))
     ov_close(store)
@@ -2183,7 +2187,7 @@ fn build_zan_settings_extra_general(
   shell_ui::shell_settings_group(
     parent,
     "Browsing Data & Privacy",
-    "Search engine, cookies, site permissions and clearing browsing data are in Chromium Settings.",
+    "Passwords, search engine, cookies, site permissions and clearing browsing data are in Chromium Settings.",
     fn() { matches(ov_kw_chromium) },
     fn(g : view::View) -> Unit {
       let page_row = fn(a11y : String, icon : String, label : String, command : String) -> Unit {
@@ -2198,7 +2202,7 @@ fn build_zan_settings_extra_general(
       shell_ui::shell_settings_rule(g)
       page_row("Open Bookmarks", shell_ui::ICON_BOOKMARK, "Bookmarks", "openBookmarks")
       shell_ui::shell_settings_rule(g)
-      page_row("Open Passwords & Privacy in Chromium Settings", shell_ui::ICON_SHIELD, "Passwords & Privacy", "openSettings")
+      page_row("Open Chromium Settings", shell_ui::ICON_SETTINGS, "Chromium Settings", "openSettings")
     },
   )
 

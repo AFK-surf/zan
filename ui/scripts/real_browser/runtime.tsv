@@ -203,4 +203,4 @@ case_chromium_close	settings-chromium	Button/Close Settings	0	activate	overlayCl
 case_chromium_history	settings-chromium	Button/Open History	0	activate	executeCommand,overlayClose
 case_chromium_downloads	settings-chromium	Button/Open Downloads	0	activate	executeCommand,overlayClose
 case_chromium_bookmarks	settings-chromium	Button/Open Bookmarks	0	activate	executeCommand,overlayClose
-case_chromium_settings	settings-chromium	Button/Open Passwords & Privacy in Chromium Settings	0	activate	executeCommand,overlayClose
+case_chromium_settings	settings-chromium	Button/Open Chromium Settings	0	activate	executeCommand,overlayClose

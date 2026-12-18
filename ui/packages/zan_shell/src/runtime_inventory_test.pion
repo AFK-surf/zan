@@ -168,7 +168,7 @@ fn inventory_actions(world : World) -> Unit {
           "Open History" => "openHistory"
           "Open Downloads" => "openDownloads"
           "Open Bookmarks" => "openBookmarks"
-          "Open Passwords & Privacy in Chromium Settings" => "openSettings"
+          "Open Chromium Settings" => "openSettings"
           _ => ""
         }
         if command != "" {

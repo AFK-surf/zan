@@ -431,7 +431,7 @@ pub fn shell_omnibox_action_icon(url : String) -> String {
     "new_incognito_window" => ICON_EYE_OFF
     "reload" | "check_for_updates" | "restart_to_update" => ICON_RELOAD
     "toggle_sidebar" => ICON_SIDEBAR
-    "open_settings" => ICON_SETTINGS
+    "open_settings" | "open_chromium_settings" => ICON_SETTINGS
     "open_extensions" | "boost_zap" => ICON_ZAP
     "open_history" => ICON_CLOCK
     "reopen_tab" => ICON_UNDO

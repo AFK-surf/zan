@@ -212,9 +212,9 @@ test "Settings rows: each new entry asks the host for its own page, command or s
   with_zan_test_globals(fn() {
     // (page, what is typed to bring the row into view, the control, what the host must be asked)
     let cases : Array[(String, String, view::Role, String, String)] = [
-      ("all", "Chromium", view::Role::Button, "Open Passwords & Privacy in Chromium Settings", "executeCommand:{\"command\":\"openSettings\"}"),
-      ("all", "site permissions", view::Role::Button, "Open Passwords & Privacy in Chromium Settings", "executeCommand:{\"command\":\"openSettings\"}"),
-      ("all", "clear browsing data", view::Role::Button, "Open Passwords & Privacy in Chromium Settings", "executeCommand:{\"command\":\"openSettings\"}"),
+      ("all", "Chromium", view::Role::Button, "Open Chromium Settings", "executeCommand:{\"command\":\"openSettings\"}"),
+      ("all", "site permissions", view::Role::Button, "Open Chromium Settings", "executeCommand:{\"command\":\"openSettings\"}"),
+      ("all", "clear browsing data", view::Role::Button, "Open Chromium Settings", "executeCommand:{\"command\":\"openSettings\"}"),
       ("all", "history", view::Role::Button, "Open History", "executeCommand:{\"command\":\"openHistory\"}"),
       ("all", "downloads", view::Role::Button, "Open Downloads", "executeCommand:{\"command\":\"openDownloads\"}"),
       ("all", "bookmarks", view::Role::Button, "Open Bookmarks", "executeCommand:{\"command\":\"openBookmarks\"}"),
