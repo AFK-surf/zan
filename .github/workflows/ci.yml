@@ -229,6 +229,9 @@ jobs:
               engine/scripts/e2e-cdp-client.test.mjs \
               engine/scripts/patch-manifest.test.mjs \
               engine/scripts/verify-host-artifacts.test.mjs \
+              engine/scripts/verify-host-pins.test.mjs \
+              engine/scripts/build-mac-host.test.mjs \
+              engine/scripts/upload-engine-r2.test.mjs \
               engine/scripts/roll-chromium.test.mjs \
               engine/scripts/patch-contracts.test.mjs \
               engine/scripts/engine-gn.test.mjs \

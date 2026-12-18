@@ -1,0 +1,178 @@
+import assert from "node:assert/strict";
+import crypto from "node:crypto";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+import { parseUploadArgs, uploadEngineFiles } from "./upload-engine-r2.mjs";
+
+function fakeResponse(status, headers = {}, text = "") {
+  const map = new Map(Object.entries(headers).map(([k, v]) => [k.toLowerCase(), String(v)]));
+  return {
+    ok: status >= 200 && status < 300,
+    status,
+    headers: { get: (k) => map.get(k.toLowerCase()) ?? null },
+    text: async () => text,
+    body: { cancel: async () => {} },
+  };
+}
+
+test("parseUploadArgs honors env defaults, token fallback, and --allow-overwrite", () => {
+  const opts = parseUploadArgs(
+    ["--file", "/tmp/a.tar.gz:0.5.9/a.tar.gz", "--file=/tmp/b.zdelta:0.5.9/deltas/b.zdelta"],
+    { CLOUDFLARE_ACCOUNT_ID: "acct-1", CLOUDFLARE_API_TOKEN: "fallback-tok" },
+  );
+  assert.equal(opts.accountId, "acct-1");
+  assert.equal(opts.apiToken, "fallback-tok");
+  assert.equal(opts.bucket, "zan-engine");
+  assert.equal(opts.r2BaseUrl, "https://engine.zan.bz");
+  assert.equal(opts.allowOverwrite, false);
+  assert.equal(opts.files.length, 2);
+
+  const preferred = parseUploadArgs(["--allow-overwrite", "--file", "/tmp/a.tar.gz:0.5.9/a.tar.gz"], {
+    CLOUDFLARE_ACCOUNT_ID: "acct-1",
+    ZAN_ENGINE_CF_API_TOKEN: "engine-tok",
+    CLOUDFLARE_API_TOKEN: "fallback-tok",
+    ZAN_ENGINE_R2_BUCKET: "custom-bucket",
+    ZAN_ENGINE_R2_BASE_URL: "https://cdn.example.com/",
+  });
+  assert.equal(preferred.apiToken, "engine-tok");
+  assert.equal(preferred.bucket, "custom-bucket");
+  assert.equal(preferred.r2BaseUrl, "https://cdn.example.com");
+  assert.equal(preferred.allowOverwrite, true);
+});
+
+test("dry-run requires no token and makes zero network requests", async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "zan-upload-dry-"));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const file = path.join(tmp, "host.tar.gz");
+  fs.writeFileSync(file, "hello-engine-host");
+  const expectedSha = crypto.createHash("sha256").update("hello-engine-host").digest("hex");
+
+  let calls = 0;
+  const opts = parseUploadArgs(["--dry-run", "--file", `${file}:0.5.9/host.tar.gz`], {});
+  const res = await uploadEngineFiles(opts, {
+    fetchImpl: async () => { calls++; return fakeResponse(200); },
+    log: () => {},
+  });
+  assert.equal(calls, 0);
+  assert.equal(res.length, 1);
+  assert.equal(res[0].dryRun, true);
+  assert.equal(res[0].sha256, expectedSha);
+  assert.equal(res[0].size, 17);
+  assert.equal(res[0].publicUrl, "https://engine.zan.bz/0.5.9/host.tar.gz");
+});
+
+test("refuses to overwrite existing immutable R2 object by default (0 PUTs) and allows with --allow-overwrite", async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "zan-upload-imm-"));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const file = path.join(tmp, "host.tar.gz");
+  fs.writeFileSync(file, "payload-immutable");
+
+  const methods = [];
+  const existingFetch = async (_u, init) => {
+    methods.push(init.method);
+    if (init.method === "HEAD") return fakeResponse(200, { "content-length": 17 });
+    return fakeResponse(200);
+  };
+
+  const baseOpts = parseUploadArgs(["--file", `${file}:0.5.8/host.tar.gz`], {
+    CLOUDFLARE_ACCOUNT_ID: "acct-xyz",
+    ZAN_ENGINE_CF_API_TOKEN: "tok-secret",
+  });
+  await assert.rejects(
+    uploadEngineFiles(baseOpts, { fetchImpl: existingFetch, log: () => {} }),
+    /Refusing to overwrite existing immutable R2 object: 0\.5\.8\/host\.tar\.gz/,
+  );
+  assert.deepEqual(methods, ["HEAD"]);
+
+  methods.length = 0;
+  const overwriteOpts = parseUploadArgs(["--allow-overwrite", "--file", `${file}:0.5.8/host.tar.gz`], {
+    CLOUDFLARE_ACCOUNT_ID: "acct-xyz",
+    ZAN_ENGINE_CF_API_TOKEN: "tok-secret",
+  });
+  const res = await uploadEngineFiles(overwriteOpts, { fetchImpl: existingFetch, log: () => {} });
+  assert.equal(res.length, 1);
+  assert.deepEqual(methods, ["PUT", "HEAD"]);
+});
+
+test("checks absence (404), PUTs with immutable Cache-Control, and verifies HEAD 200 or 405->Range GET 206", async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "zan-upload-real-"));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const f1 = path.join(tmp, "host.tar.gz");
+  const f2 = path.join(tmp, "delta.zdelta");
+  fs.writeFileSync(f1, "payload-one-123456");
+  fs.writeFileSync(f2, "payload-two-987654321");
+
+  const uploaded = new Set();
+  const calls = [];
+  const fakeFetch = async (url, init) => {
+    calls.push({
+      url,
+      method: init.method,
+      auth: init.headers?.Authorization,
+      cacheControl: init.headers?.["Cache-Control"],
+      range: init.headers?.Range,
+    });
+    if (init.method === "PUT") {
+      uploaded.add(path.posix.basename(new URL(url).pathname));
+      return fakeResponse(200, {}, '{"success":true}');
+    }
+    const name = path.posix.basename(new URL(url).pathname);
+    if (!uploaded.has(name)) {
+      if (name === "delta.zdelta" && init.method === "HEAD") return fakeResponse(405);
+      return fakeResponse(404);
+    }
+    if (name === "host.tar.gz" && init.method === "HEAD") {
+      return fakeResponse(200, { "content-length": 18 });
+    }
+    if (name === "delta.zdelta" && init.method === "HEAD") {
+      return fakeResponse(405);
+    }
+    if (name === "delta.zdelta" && init.method === "GET") {
+      return fakeResponse(206, { "content-range": "bytes 0-0/21" });
+    }
+    return fakeResponse(404);
+  };
+
+  const opts = parseUploadArgs(
+    ["--file", `${f1}:0.5.9/host.tar.gz`, "--file", `${f2}:0.5.9/deltas/delta.zdelta`],
+    { CLOUDFLARE_ACCOUNT_ID: "acct-xyz", ZAN_ENGINE_CF_API_TOKEN: "tok-secret" },
+  );
+  const res = await uploadEngineFiles(opts, { fetchImpl: fakeFetch, log: () => {} });
+  assert.equal(res.length, 2);
+  assert.equal(res[0].verified.method, "HEAD");
+  assert.equal(res[1].verified.method, "GET");
+  assert.equal(res[1].verified.status, 206);
+  const puts = calls.filter((c) => c.method === "PUT");
+  assert.equal(puts.length, 2);
+  for (const p of puts) {
+    assert.equal(p.auth, "Bearer tok-secret");
+    assert.equal(p.cacheControl, "public, max-age=31536000, immutable");
+  }
+});
+
+test("fails loudly when PUT returns error or public verification returns wrong length", async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "zan-upload-err-"));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const file = path.join(tmp, "host.tar.gz");
+  fs.writeFileSync(file, "1234567890");
+
+  const opts = parseUploadArgs(["--allow-overwrite", "--file", `${file}:0.5.9/host.tar.gz`], {
+    CLOUDFLARE_ACCOUNT_ID: "acct",
+    ZAN_ENGINE_CF_API_TOKEN: "tok",
+  });
+
+  await assert.rejects(
+    uploadEngineFiles(opts, { fetchImpl: async () => fakeResponse(403, {}, "Forbidden"), log: () => {} }),
+    /HTTP 403/,
+  );
+
+  await assert.rejects(
+    uploadEngineFiles(opts, {
+      fetchImpl: async (_u, init) => (init.method === "PUT" ? fakeResponse(200) : fakeResponse(200, { "content-length": 999 })),
+      log: () => {},
+    }),
+    /size mismatch/,
+  );
+});

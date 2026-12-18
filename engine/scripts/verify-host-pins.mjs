@@ -36,16 +36,103 @@ async function readPin(manifest, id) {
   }
 }
 
-export async function verifyPins(previous, next, read = readPin) {
+function resolvePinUrl(baseUrl, relOrAbs) {
+  if (!relOrAbs) return "";
+  if (/^https?:\/\//i.test(relOrAbs)) return new URL(relOrAbs).href;
+  if (!baseUrl) return relOrAbs;
+  return new URL(relOrAbs, baseUrl.replace(/\/?$/, "/")).href;
+}
+
+function parseExactLength(header, pattern) {
+  const m = typeof header === "string" ? header.trim().match(pattern) : null;
+  if (!m) return null;
+  const n = Number(m[1]);
+  return Number.isSafeInteger(n) && n >= 0 ? n : null;
+}
+
+export async function probePinUrl(urlString, expectedSize, label = "host artifact", fetchImpl = fetch) {
+  const url = new URL(urlString);
+  if (url.protocol !== "https:") throw new Error(`Invalid non-HTTPS URL for ${label}: ${url.href}`);
+  if (!Number.isSafeInteger(expectedSize) || expectedSize <= 0) {
+    throw new Error(`Invalid expected size for ${label}: ${expectedSize}`);
+  }
+  const head = await fetchImpl(url.href, { method: "HEAD", headers: { "Cache-Control": "no-cache" } });
+  try {
+    if (head.status === 200) {
+      const actual = parseExactLength(head.headers?.get?.("content-length"), /^(\d+)$/);
+      if (actual !== expectedSize) {
+        throw new Error(`HEAD size mismatch for ${label} (${url.href}): expected ${expectedSize}, got ${actual ?? "missing"}`);
+      }
+      return { url: url.href, method: "HEAD", status: 200, size: actual };
+    }
+    if (head.status !== 405) {
+      throw new Error(`HEAD HTTP ${head.status} for ${label} (${url.href})`);
+    }
+  } finally {
+    await head.body?.cancel?.().catch(() => {});
+  }
+  const get = await fetchImpl(url.href, {
+    method: "GET",
+    headers: { Range: "bytes=0-0", "Cache-Control": "no-cache" },
+  });
+  try {
+    if (get.status === 206) {
+      const actual = parseExactLength(get.headers?.get?.("content-range"), /^bytes\s+\d+-\d+\/(\d+)$/i);
+      if (actual !== expectedSize) {
+        throw new Error(`Range GET size mismatch for ${label} (${url.href}): expected ${expectedSize}, got ${actual ?? "missing"}`);
+      }
+      return { url: url.href, method: "GET", status: 206, size: actual };
+    }
+    if (get.status === 200) {
+      const actual = parseExactLength(get.headers?.get?.("content-length"), /^(\d+)$/);
+      if (actual !== expectedSize) {
+        throw new Error(`GET size mismatch for ${label} (${url.href}): expected ${expectedSize}, got ${actual ?? "missing"}`);
+      }
+      return { url: url.href, method: "GET", status: 200, size: actual };
+    }
+    throw new Error(`Range GET HTTP ${get.status} for ${label} (${url.href})`);
+  } finally {
+    await get.body?.cancel?.().catch(() => {});
+  }
+}
+
+export async function verifyPins(previous, next, read = readPin, probe = probePinUrl) {
   const reports = [];
+  const baseChanged = (previous.r2BaseUrl ?? "") !== (next.r2BaseUrl ?? "");
   for (const platform of PLATFORMS) {
     const old = previous.artifacts[platform], pin = next.artifacts[platform];
     if (!old?.sha256 || !pin?.sha256) throw new Error("Missing host pin: " + platform);
-    if (old.sha256 === pin.sha256) continue;
+    if (old.sha256 === pin.sha256) {
+      const oldMainUrl = resolvePinUrl(previous.r2BaseUrl, old.url);
+      const nextMainUrl = resolvePinUrl(next.r2BaseUrl, pin.url);
+      if (baseChanged || oldMainUrl !== nextMainUrl) {
+        if (!nextMainUrl) throw new Error(`Missing host URL for ${platform}`);
+        await probe(nextMainUrl, pin.size, `${platform} main artifact`);
+      }
+      const oldDeltasByUrl = new Map(
+        (old.deltas ?? [])
+          .map((d) => [resolvePinUrl(previous.r2BaseUrl, d?.url), d])
+          .filter(([u]) => Boolean(u)),
+      );
+      for (const delta of pin.deltas ?? []) {
+        const nextDeltaUrl = resolvePinUrl(next.r2BaseUrl, delta?.url);
+        const prevDelta = oldDeltasByUrl.get(nextDeltaUrl);
+        if (baseChanged || !prevDelta || prevDelta.sha256 !== delta.sha256 || prevDelta.size !== delta.size) {
+          if (!nextDeltaUrl) throw new Error(`Missing delta URL for ${platform}`);
+          await probe(nextDeltaUrl, delta.size, `${platform} delta ${delta.fromEngineVersion ?? delta.url}`);
+        }
+      }
+      continue;
+    }
     if (!pin.build?.gnProfile || pin.build.gnProfile !== old.build?.gnProfile) throw new Error("No same-profile host baseline: " + platform);
     const id = { platform, role: "host", profile: pin.build.gnProfile };
     const base = await read(previous, id);
     reports.push(compare(await read(next, id), base));
+    for (const delta of pin.deltas ?? []) {
+      const nextDeltaUrl = resolvePinUrl(next.r2BaseUrl, delta?.url);
+      if (!nextDeltaUrl) throw new Error(`Missing delta URL for ${platform}`);
+      await probe(nextDeltaUrl, delta.size, `${platform} delta ${delta.fromEngineVersion ?? delta.url}`);
+    }
   }
   return reports;
 }
