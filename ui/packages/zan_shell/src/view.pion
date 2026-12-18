@@ -4,6 +4,7 @@
 // tab rows, Space carousel bar) with ZERO hand-rolled sidebar controls and ZERO glass.
 
 import "headless"
+import "icons"
 import "lg"
 import "proto"
 import "shell_ui"
@@ -1777,7 +1778,7 @@ fn zan_app_menu_fits(w : Double, ext : Double) -> Bool {
 /// itself (the button's top kept as its distance from the window's foot, so a resize moves the menu with the button;
 /// `below`: under it, for a top button), or with `run` does that at once instead (told whether the keys pressed it);
 /// `held`: what it opened is open (lit, its glyph filled); `adorn` adds to its face; `turns`: its glyph turns an eighth
-/// while its menu is out (`shell_turns_open`: Create New's `+` to an `x`).
+/// while its menu is out (`shell_turns_open`: Create New's `+` to an `x`); `weight`: its open glyph's stroke.
 ///| Where the app menu's New Window and New Private Window show their keycaps (together): from where "New Private
 ///| Window" keeps its whole label beside `Ctrl` `Shift` `N` as CoreText draws it (cut at 300pt, ~20pt to spare at
 ///| 320pt for Segoe UI).
@@ -1797,6 +1798,7 @@ fn zan_foot_btn(
   side~ : Double = 32.0,
   radius~ : Double = 12.0,
   icon_size~ : Double = shell_ui::IC_MD,
+  weight~ : icons::IconWeight = icons::IconWeight::Regular,
   below~ : Bool = false,
   opener~ : Option[signals::Ref[Option[(view::NodeId, Bool)]]] = None,
   run~ : Option[(view::View, Bool) -> Unit] = None,
@@ -1846,7 +1848,7 @@ fn zan_foot_btn(
       shell_ui::shell_focus_ring(b, fn() { btn.focus_shown() }, radius, dark_by=dark_by)
       let glyph = shell_ui::shell_icon_by(b, fn() { if held() { shell_ui::shell_icon_filled(icon) } else { icon } }, size=icon_size, color_by=fn() {
         if held() { shell_ui::shell_frame_ink(dark_by()) } else { shell_ui::shell_frame_ink_secondary(dark_by()) }
-      })
+      }, weight=weight)
       // (Arc's Create New: its `+` turns to an `x` while its menu is out, and back)
       if turns { shell_ui::shell_turns_open(glyph, fn() { store.context_menu_kind.get() == kind }) }
       match adorn { Some(f) => f(b), None => () }
@@ -2192,7 +2194,7 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
     // pointer resting on it lifts the recent downloads over it (downloads_view.pion), and while anything downloads it
     // carries the progress)
     bar_leading_slot=Some(fn(bar : view::View) -> Unit {
-      zan_foot_btn(bar, store, "Library", shell_ui::ICON_ARCHIVE, "library", dark_by=spaced.dark,
+      zan_foot_btn(bar, store, "Library", shell_ui::ICON_ARCHIVE, "library", dark_by=spaced.dark, weight=icons::IconWeight::Medium,
         run=Some(fn(v, by_keys) { zan_library_toggle(store, library_opener, v, by_keys) }), held=fn() { store.library_open.get() },
         adorn=Some(fn(b) { zan_dl_foot_progress(b, store); dl_peek(b) }))
     }),
@@ -2203,10 +2205,10 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
         if store.sidebar_pinned.get() { (0.0, 0.0, 0.0, 0.0) } else { (2.0, 0.0, -2.0, 0.0) }
       })
       right.show(fn() { !store.is_off_the_record.get() }, at_once=true, fn(slot : view::View) -> Unit {
-        zan_foot_btn(slot, store, "Create New", shell_ui::ICON_PLUS, "create", dark_by=spaced.dark, opener=Some(menu_opener), turns=true)
+        zan_foot_btn(slot, store, "Create New", shell_ui::ICON_PLUS, "create", dark_by=spaced.dark, weight=icons::IconWeight::Medium, opener=Some(menu_opener), turns=true)
       })
       right.show(fn() { store.is_off_the_record.get() }, at_once=true, fn(slot : view::View) -> Unit {
-        zan_foot_btn(slot, store, "New Tab", shell_ui::ICON_PLUS, "new_tab", dark_by=spaced.dark,
+        zan_foot_btn(slot, store, "New Tab", shell_ui::ICON_PLUS, "new_tab", dark_by=spaced.dark, weight=icons::IconWeight::Medium,
           run=Some(fn(_v, _keys) { handle_sidebar_intent(store, shell_ui::ShellIntent::NewTab) }))
       })
     }),
