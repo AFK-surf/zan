@@ -503,3 +503,101 @@ test "Paper: the Paper preset kept (one Paper color, no grain) is drawn with the
   debug_assert(!space_item_uses_paper({ ..item, theme: ste_theme(1) }), "another kept theme")
   debug_assert(!space_item_uses_paper({ ..item, accent_rgba: 0x3A6FD8FFL }), "another accent")
 }
+
+test "Space theme editor: trackpad scroll adjusts intensity and grain with detent/end-stop haptics, ignoring momentum" {
+  test_state::isolated(fn() {
+    let c = ste_case(proto::SpaceTheme::{ ..ste_theme(2), intensity: 0.5, grain: 0.5 }, false)
+    let t = c.t
+    let int_r = t.get(view::Role::Slider, label="Intensity").rect
+    let (ix, iy) = (int_r.0 + int_r.2 / 2.0, int_r.1 + int_r.3 / 2.0)
+    let grain_r = t.get(view::Role::Slider, label="Grain").rect
+    let (gx, gy) = (grain_r.0 + grain_r.2 / 2.0, grain_r.1 + grain_r.3 / 2.0)
+
+    // 1. Trackpad right swipe on Intensity (-dx > 0 increases): live preview, ticks, no commit before lift.
+    let h0 = t.haptics().length()
+    t.wheel_phase(ix, iy, 0.0, 5, dx=0.0)
+    for _ in 0..<4 {
+      t.wheel_phase(ix, iy, 0.0, 1, dx=-14.0)
+    }
+    t.frames(2, ms=16.0)
+    debug_assert(c.changes.length() == 0, "no commit while fingers still on trackpad")
+    guard space_theme_preview.get() is Some(p1) else { panic("live preview expected") }
+    debug_assert(p1.theme.intensity > 0.72, "trackpad right swipe increased intensity: \{p1.theme.intensity}")
+    let int_before_lift = p1.theme.intensity
+    let h1 = t.haptics()
+    let mut ticks = 0
+    for k in h0..<h1.length() {
+      if h1[k] == ui::Haptic::TextHandleMove { ticks += 1 }
+    }
+    debug_assert(ticks >= 3, "expected detent ticks while scrolling intensity, got \{ticks}")
+
+    // Lift commits once; momentum (phase 3) after lift is ignored and fires no haptic.
+    t.wheel_phase(ix, iy, 0.0, 2, dx=0.0)
+    let h_after_lift = t.haptics().length()
+    t.wheel_phase(ix, iy, 0.0, 3, dx=-60.0)
+    t.frames(2, ms=16.0)
+    debug_assert(c.changes.length() == 1, "finger lift commits once, got \{c.changes.length()}")
+    debug_assert((c.changes[0].1.intensity - int_before_lift).abs() < 0.0005, "momentum did not move intensity")
+    debug_assert(t.haptics().length() == h_after_lift, "momentum fires no haptic")
+    c.kept.set(c.changes[0].1)
+    t.frames(2, ms=16.0)
+
+    // Pushing to 100% fires Confirm once, and further pushes past 100% do not spam haptics.
+    t.wheel_phase(ix, iy, 0.0, 5, dx=0.0)
+    t.wheel_phase(ix, iy, 0.0, 1, dx=-200.0)
+    let h_end = t.haptics()
+    debug_assert(h_end.length() > 0 && h_end[h_end.length() - 1] == ui::Haptic::Confirm, "hitting 100% intensity fires Confirm")
+    let n_end = h_end.length()
+    t.wheel_phase(ix, iy, 0.0, 1, dx=-80.0)
+    t.wheel_phase(ix, iy, 0.0, 2, dx=0.0)
+    debug_assert(t.haptics().length() == n_end, "pushing past 100% intensity does not repeat haptic")
+    c.kept.set(c.changes[c.changes.length() - 1].1)
+    t.frames(2, ms=16.0)
+
+    // 2. Trackpad vertical scroll on Grain dial (natural scroll up: +dy increases): ticks + end-stop Confirm.
+    let gh0 = t.haptics().length()
+    t.wheel_phase(gx, gy, 0.0, 5, dx=0.0)
+    for _ in 0..<4 {
+      t.wheel_phase(gx, gy, 15.0, 1, dx=0.0)
+    }
+    t.frames(2, ms=16.0)
+    guard space_theme_preview.get() is Some(pg) else { panic("grain preview expected") }
+    debug_assert(pg.theme.grain > 0.78, "trackpad scroll up increased grain: \{pg.theme.grain}")
+    let gh1 = t.haptics()
+    let mut gticks = 0
+    for k in gh0..<gh1.length() {
+      if gh1[k] == ui::Haptic::TextHandleMove { gticks += 1 }
+    }
+    debug_assert(gticks >= 3, "expected dial dot ticks while scrolling grain, got \{gticks}")
+    t.wheel_phase(gx, gy, 0.0, 2, dx=0.0)
+    let gn_lift = t.haptics().length()
+    t.wheel_phase(gx, gy, 80.0, 3, dx=0.0)
+    t.frames(2, ms=16.0)
+    debug_assert(t.haptics().length() == gn_lift, "grain dial ignores momentum phase")
+
+    // Drive grain down to 0% -> Confirm end-stop once.
+    t.wheel_phase(gx, gy, 0.0, 5, dx=0.0)
+    t.wheel_phase(gx, gy, -300.0, 1, dx=0.0)
+    let gh_lo = t.haptics()
+    debug_assert(gh_lo.length() > 0 && gh_lo[gh_lo.length() - 1] == ui::Haptic::Confirm, "hitting 0% grain fires Confirm")
+    let gn_lo = gh_lo.length()
+    t.wheel_phase(gx, gy, -100.0, 1, dx=0.0)
+    t.wheel_phase(gx, gy, 0.0, 2, dx=0.0)
+    debug_assert(t.haptics().length() == gn_lo, "pushing past 0% grain does not repeat haptic")
+
+    // 3. Trackpad horizontal swipe over Presets row flips page once per gesture with haptic.
+    let swatch_r = t.get(view::Role::Button, label="Theme Paper").rect
+    let (sx, sy) = (swatch_r.0 + swatch_r.2 / 2.0, swatch_r.1 + swatch_r.3 / 2.0)
+    let ph0 = t.haptics().length()
+    t.wheel_phase(sx, sy, 0.0, 5, dx=0.0)
+    t.wheel_phase(sx, sy, 0.0, 1, dx=22.0)
+    t.wheel_phase(sx, sy, 0.0, 1, dx=22.0)
+    t.wheel_phase(sx, sy, 0.0, 1, dx=40.0)
+    t.wheel_phase(sx, sy, 0.0, 2, dx=0.0)
+    t.wheel_phase(sx, sy, 0.0, 3, dx=80.0)
+    t.frames(2, ms=16.0)
+    debug_assert(!t.get(view::Role::Button, label="Previous Themes").disabled, "horizontal swipe advanced to page 2")
+    debug_assert(t.haptics().length() == ph0 + 1 && t.haptics()[ph0] == ui::Haptic::TextHandleMove, "preset page flip fired one TextHandleMove haptic")
+    t.dispose()
+  })
+}

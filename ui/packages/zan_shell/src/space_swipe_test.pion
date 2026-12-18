@@ -582,3 +582,44 @@ test "space swipe: back to the Space it began on while the page still goes onto 
     r.t.dispose()
   })
 }
+
+test "space swipe: crossing commit threshold, quick fling, and boundary wall each emit one haptic" {
+  with_zan_test_globals(fn() {
+    // 1. Slow swipe across SPACE_SWIPE_COMMIT (0.32 * 240 = 76.8pt): fires TextHandleMove once; pull back & re-cross fires again.
+    let r = ss_rig(1)
+    let h0 = r.t.haptics().length()
+    r.sweep(ss_n(16, 6.0)) // 96pt > 76.8pt
+    debug_assert(r.t.haptics().length() == h0 + 1 && r.t.haptics()[h0] == ui::Haptic::TextHandleMove, "crossing commit threshold fires one TextHandleMove")
+    // Continuing further does not repeat.
+    for _ in 0..<4 {
+      r.t.wheel_phase(120.0, 300.0, 0.0, 1, dx=6.0)
+      r.t.advance(8.0)
+    }
+    debug_assert(r.t.haptics().length() == h0 + 1, "staying past threshold does not spam haptic")
+    // Pulling back under threshold and lifting cancels with no extra haptic.
+    for _ in 0..<12 {
+      r.t.wheel_phase(120.0, 300.0, 0.0, 1, dx=-6.0)
+      r.t.advance(8.0)
+    }
+    r.lift(rest=60.0)
+    r.t.run_for(500.0)
+    debug_assert(r.t.haptics().length() == h0 + 1, "pulling back cancels without extra haptic")
+
+    // 2. Quick short fling (< 76.8pt, high velocity): commits with Confirm haptic.
+    let h1 = r.t.haptics().length()
+    r.sweep([18.0, 18.0, 18.0])
+    r.lift(rest=0.0)
+    debug_assert(r.switches() == ["s2"], "quick fling switches to s2")
+    debug_assert(r.t.haptics().length() == h1 + 1 && r.t.haptics()[h1] == ui::Haptic::Confirm, "quick fling fires Confirm haptic")
+    r.host_shows(2)
+    r.t.run_for(500.0)
+
+    // 3. Swiping past the last Space (rubber-band wall): fires one TextHandleMove, never repeats while pushing.
+    let h2 = r.t.haptics().length()
+    r.sweep(ss_n(15, 6.0)) // 90pt past last Space (wall threshold 0.16 * 240 = 38.4pt)
+    debug_assert(r.t.haptics().length() == h2 + 1 && r.t.haptics()[h2] == ui::Haptic::TextHandleMove, "rubber-band wall fires one TextHandleMove")
+    r.lift(rest=60.0)
+    r.t.run_for(500.0)
+    r.t.dispose()
+  })
+}

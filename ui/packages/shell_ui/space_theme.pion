@@ -794,6 +794,11 @@ let ST_DIAL_SWEEP : Double = 5.969026041820607 // 342 degrees (19/20 * 2pi)
 let ST_KNOB_W : Double = 7.0
 let ST_KNOB_H : Double = 15.0
 let ST_KEY_STEP : Double = 0.02
+let ST_INTENSITY_TICKS : Int = 21 // 0%, 5%, ..., 100% tactile detents
+let ST_INTENSITY_WHEEL_SPAN : Double = 210.0 // ST_WAVE_W - ST_THUMB_W: 1:1 with thumb travel
+let ST_DIAL_WHEEL_SPAN : Double = 185.0 // ST_DIAL_SWEEP * ST_DIAL_R: 1:1 with dial arc
+let ST_WHEEL_NOTCH_SPAN : Double = 800.0 // one 40pt mouse wheel notch = 5% detent
+let ST_PRESET_SWIPE_THRESHOLD : Double = 36.0
 let st_editor_seq : signals::Ref[Int] = signals::ref_new(0)
 
 pub struct SpaceThemeEditorProps {
@@ -926,11 +931,81 @@ fn st_wave_points(w : Double, h : Double, amp : Double, periods : Double) -> Arr
   pts
 }
 
+///| Tactile detent index along 0..1: 0 at 0.0, `ticks - 1` at 1.0, evenly spaced across the range.
+fn st_detent_index(v : Double, ticks : Int) -> Int {
+  let clamped = st_clamp(v, 0.0, 1.0)
+  let spans = ticks - 1
+  if spans <= 0 { return 0 }
+  (clamped * spans.to_double() + 0.5).floor().to_int()
+}
+
+///| Fires one haptic when moving from `prev` to `next` across a detent or onto an endpoint (0.0 / 1.0).
+fn st_step_haptic(prev : Double, next : Double, ticks : Int) -> Unit {
+  let p = st_clamp(prev, 0.0, 1.0)
+  let n = st_clamp(next, 0.0, 1.0)
+  if (n - p).abs() < 0.0005 { return }
+  let hit_lo = n <= 0.0005 && p > 0.0005
+  let hit_hi = n >= 0.9995 && p < 0.9995
+  if hit_lo || hit_hi {
+    ui::haptic(ui::Haptic::Confirm)
+  } else if st_detent_index(p, ticks) != st_detent_index(n, ticks) {
+    ui::haptic(ui::Haptic::TextHandleMove)
+  }
+}
+
+///| Attaches two-finger trackpad / wheel adjustment to a 0..1 control (`v`): ignores pinch and post-lift momentum,
+///| previews live while fingers move, commits on finger lift (`view::wheel_lift`) or discrete wheel notch.
+fn st_attach_wheel_adjust(
+  v : view::View,
+  value : () -> Double,
+  on_change : (Double) -> Unit,
+  commit : (Double) -> Unit,
+  span : Double,
+) -> Unit {
+  let wheel_dirty : signals::Ref[Bool] = ui::ref_new(false)
+  let _ = v.on_wheel(fn(w : view::Wheel) -> Unit {
+    if (w.mods & (view::wheel_pinch | view::wheel_momentum)) != 0 { return }
+    if (w.mods & view::wheel_lift) != 0 {
+      if wheel_dirty.v {
+        wheel_dirty.v = false
+        commit(signals::untracked(value))
+      }
+      return
+    }
+    let is_notch = (w.mods & view::wheel_notch) != 0
+    let is_trackpad = (w.mods & (view::wheel_fingers | view::wheel_touch)) != 0
+    let raw = if w.dx.abs() >= w.dy.abs() {
+      0.0 - w.dx
+    } else if is_notch {
+      0.0 - w.dy
+    } else {
+      w.dy
+    }
+    if raw == 0.0 { return }
+    let denom = if is_notch { ST_WHEEL_NOTCH_SPAN } else { span }
+    let prev = signals::untracked(value)
+    let next = st_clamp(prev + raw / denom, 0.0, 1.0)
+    if (next - prev).abs() < 0.0005 { return }
+    on_change(next)
+    if is_trackpad {
+      wheel_dirty.v = true
+    } else {
+      wheel_dirty.v = false
+      commit(next)
+    }
+  })
+}
+
 ///| Intensity: a smooth spring wave inside a soft pill track, inked up to a slim white capsule thumb.
 fn st_intensity_slider(parent : view::View, dark : () -> Bool, value : () -> Double, change : (Double) -> Unit, commit : (Double) -> Unit) -> Unit {
-  let _ = headless::slider(parent, fn() { "Intensity" }, value, min=0.0, max=1.0, step=0.01, change, fn(v : view::View, s : headless::Slider) -> Unit {
+  let on_change = fn(next : Double) -> Unit {
+    st_step_haptic(signals::untracked(value), next, ST_INTENSITY_TICKS)
+    change(next)
+  }
+  let _ = headless::slider(parent, fn() { "Intensity" }, value, min=0.0, max=1.0, step=0.01, on_change, fn(v : view::View, s : headless::Slider) -> Unit {
     let _ = v.width(ST_WAVE_W).height(ST_ROW_H).rigid().radius(SP_8)
     .focus_ring(fn() { Some((2.0, 0.0, lg::surface_for(dark()).accent)) })
+    st_attach_wheel_adjust(v, value, on_change, commit, ST_INTENSITY_WHEEL_SPAN)
     let _ = v.box(fn(track : view::View) -> Unit {
       let _ = track.over(true, edges=(Some(SP_0), Some((ST_ROW_H - ST_TRACK_H) / 2.0), Some(SP_0), None)).height(ST_TRACK_H)
       .points(false).radius(ST_TRACK_H / 2.0)
@@ -977,9 +1052,14 @@ fn st_grain_dial(parent : view::View, dark : () -> Bool, value : () -> Double, c
   let angle_of = fn(v : Double) -> Double { ST_DIAL_SWEEP * v }
   let drag_last_a : signals::Ref[Option[Double]] = ui::ref_new(None)
   let drag_accum : signals::Ref[Double] = ui::ref_new(0.0)
-  let _ = headless::slider(parent, fn() { "Grain" }, value, min=0.0, max=1.0, step=0.01, change, fn(v : view::View, s : headless::Slider) -> Unit {
+  let on_change = fn(next : Double) -> Unit {
+    st_step_haptic(signals::untracked(value), next, ST_DIAL_TICKS)
+    change(next)
+  }
+  let _ = headless::slider(parent, fn() { "Grain" }, value, min=0.0, max=1.0, step=0.01, on_change, fn(v : view::View, s : headless::Slider) -> Unit {
     let _ = v.width(ST_DIAL).height(ST_DIAL).rigid().radius(c)
     .focus_ring(fn() { Some((2.0, 0.0, lg::surface_for(dark()).accent)) })
+    st_attach_wheel_adjust(v, value, on_change, commit, ST_DIAL_WHEEL_SPAN)
     let _ = v.box(fn(ring : view::View) -> Unit {
       let _ = ring.over(true).points(false).rects(fn() {
         let d = dark()
@@ -1040,7 +1120,7 @@ fn st_grain_dial(parent : view::View, dark : () -> Bool, value : () -> Double, c
           let v = st_dial_value(a, signals::untracked(value))
           drag_last_a.v = Some(a)
           drag_accum.v = v
-          change(v)
+          on_change(v)
         } else {
           drag_last_a.v = None
         }
@@ -1055,13 +1135,13 @@ fn st_grain_dial(parent : view::View, dark : () -> Bool, value : () -> Double, c
               let delta = st_wrap_pi(a - prev_a)
               drag_last_a.v = Some(a)
               drag_accum.v = drag_accum.v + delta / ST_DIAL_SWEEP
-              change(st_clamp(drag_accum.v, 0.0, 1.0))
+              on_change(st_clamp(drag_accum.v, 0.0, 1.0))
             }
             None => {
               let v = st_dial_value(a, signals::untracked(value))
               drag_last_a.v = Some(a)
               drag_accum.v = v
-              change(v)
+              on_change(v)
             }
           }
         }
@@ -1353,6 +1433,36 @@ pub fn build_space_theme_editor(root : view::View, props : SpaceThemeEditorProps
       let _ = panel.box(fn(row : view::View) -> Unit {
         let _ = row.over(true, edges=(Some(SP_0), Some(ST_INSET + ST_CANVAS + SP_8), Some(SP_0), None)).height(SP_48)
         .row(true).lines_up(Some(view::Along::Middle)).lies_along(view::Lies::Middle).gap(SP_6)
+        let swipe_accum : signals::Ref[Double] = ui::ref_new(0.0)
+        let swipe_flipped : signals::Ref[Bool] = ui::ref_new(false)
+        let _ = row.on_wheel(fn(w : view::Wheel) -> Unit {
+          if (w.mods & (view::wheel_pinch | view::wheel_momentum)) != 0 { return }
+          if (w.mods & (view::wheel_touch | view::wheel_lift)) != 0 {
+            swipe_accum.v = 0.0
+            swipe_flipped.v = false
+            return
+          }
+          if w.dx.abs() <= w.dy.abs() || w.dx == 0.0 { return }
+          if (w.mods & view::wheel_fingers) == 0 {
+            let step = if w.dx > 0.0 { 1 } else { -1 }
+            let next_p = page.untracked() + step
+            if next_p >= 0 && next_p < pages {
+              page.set(next_p)
+              ui::haptic(ui::Haptic::TextHandleMove)
+            }
+            return
+          }
+          swipe_accum.v = swipe_accum.v + w.dx
+          if !swipe_flipped.v && swipe_accum.v.abs() >= ST_PRESET_SWIPE_THRESHOLD {
+            let step = if swipe_accum.v > 0.0 { 1 } else { -1 }
+            let next_p = page.untracked() + step
+            if next_p >= 0 && next_p < pages {
+              page.set(next_p)
+              ui::haptic(ui::Haptic::TextHandleMove)
+            }
+            swipe_flipped.v = true
+          }
+        })
         st_icon_btn(row, "Previous Themes", ICON_BACK, dark, fn() { page.set(page.untracked() - 1) }, disabled=fn() { page.get() <= 0 })
         let _ = row.box(fn(sw : view::View) -> Unit {
           let _ = sw.row(true).lines_up(Some(view::Along::Middle))
