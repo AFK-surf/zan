@@ -69,6 +69,15 @@ pub fn build_context_menu_surface(
         .says(view::Live::Is(Some(view::said(view::Role::Button, label="Dismiss Context Menu"))))
         .cursor(view::Live::Is(Some(view::Cursor::Arrow)))
         .on_press(fn() -> Unit { match outside { Some(f) => f(); None => dismiss(false) } })
+        // (a secondary press on it closes the menu and, in the sidebar, asks what lies under it for its own: a right
+        // click on another row, or the same one elsewhere, opens that menu at once; the host's popup has nothing under
+        // it of the sidebar's, it closes alone)
+        .on_menu(fn(m : view::Menu) -> Unit {
+          match outside {
+            Some(f) => f()
+            None => { dismiss(false); scrim.menu_behind(m) }
+          }
+        })
       })
 
       let anchored = fn() -> Bool {

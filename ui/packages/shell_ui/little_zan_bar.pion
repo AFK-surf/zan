@@ -918,6 +918,8 @@ pub fn build_little_zan_bar(
           .moves_window(false)
           .says(Some(view::said(view::Role::Button, label="Dismiss Space Menu")))
           .cursor(view::Cursor::Arrow).on_press(fn() -> Unit { close_menu_animated(false) })
+          // (a secondary press closes it and is asked of what lies under it in the bar)
+          .on_menu(fn(m : view::Menu) -> Unit { close_menu_animated(false); scrim.menu_behind(m) })
       })
 
       let _ = layer.box(fn(pos : view::View) -> Unit {

@@ -601,6 +601,8 @@ fn build_site_controls_panel(root : view::View, store : SidebarStore, opener : s
       .ground(0x00000001L).says(Some(view::said(.Button, label="Dismiss Site Controls")))
       .cursor(view::Live::Is(Some(view::Cursor::Arrow)))
       .on_press(close)
+      // (a secondary press closes it and is asked of what lies under it: a tab's menu opens at once)
+      .on_menu(fn(m : view::Menu) -> Unit { close(); outside.menu_behind(m) })
     })
     let _ = layer.box(fn(card) {
       let _ = card.beside(id, side=.Bottom, along=.End, offset=4.0, padding=8.0)

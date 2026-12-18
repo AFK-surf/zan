@@ -934,3 +934,22 @@ test "little_zan_bar: canEditUrl=false hides Address Bar button; canEditUrl=true
     t.dispose()
   }
 }
+
+test "little_zan_bar: a right click outside the open Space menu closes it, as a left click does, never swallowed" {
+  let calls : Array[String] = []
+  let (t, _, menu_open) = lz_mount(lz_sample_state(false), calls=calls)
+  t.run_for(120.0)
+  for _ in 0..<2 {
+    t.click(view::Role::Button, label="Choose Space")
+    t.run_for(200.0)
+    debug_assert(menu_open.untracked(), "menu open")
+    calls.clear()
+    // (the scrim's own corner, far from the card that hangs under the chevron)
+    t.right_click(4.0, 300.0)
+    t.run_for(250.0)
+    debug_assert(!menu_open.untracked(), "a right click on the scrim closes the Space menu")
+    debug_assert(calls.contains("menu:close:0"), "the host told it closed: " + calls.join(","))
+    lz_assert_zero_hz(t, "after a right click closed the Space menu")
+  }
+  t.dispose()
+}
