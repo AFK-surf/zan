@@ -2037,7 +2037,7 @@ def check_windows_launcher_resources(pion_launcher: Path, release_launcher: Path
     return 4
 
 
-def check_windows_launcher(pion_launcher: Path, tmp: Path) -> int:
+def check_windows_launcher(pion_launcher: Path, tmp: Path, *, defer_early_exit: bool = False):
     """Pion ZanLauncher.exe starts the Chrome and updater command lines Go's did."""
     # Long path names, as both launchers resolve their own location.
     root = Path(os.path.realpath(tmp)) / "launcher"
@@ -2077,11 +2077,13 @@ def check_windows_launcher(pion_launcher: Path, tmp: Path) -> int:
         lines = log.read_text(encoding="utf-8").splitlines() if log.exists() else []
         return [result.returncode, sorted(line.replace(str(base), "<base>") for line in lines)]
 
+    # `early-exit` asserts launcher.pion's 500 ms early-crash probe window (LAUNCH_PROBE_MS), so keep it out of
+    # the concurrent pool where CPU saturation on 4-core Windows runners can delay fake_process.exe past 500 ms.
+    early_exit_case = ("early-exit", {}, {"ZAN_FAKE_EXIT": "3"}, "", 1, 126)
     cases = [
         ("plain", {}, {}, "--flag", 2, 0),
         ("single-argument", {}, {}, '--single-argument https://example.test/?a="b c"&d=\\"e  x', 2, 0),
         ("quoted", {}, {}, '"--title=a b" x\\\\"y --', 2, 0),
-        ("early-exit", {}, {"ZAN_FAKE_EXIT": "3"}, "", 1, 126),
         ("running", {}, {"ZAN_FAKE_SLEEP_MS": "2000"}, "", 2, 0),
         ("no-chrome", {"chrome": False}, {}, "", 0, 127),
         ("strict-pointer", {"pointer": "app-0.5.4"}, {"ZAN_LAUNCHER_STRICT_CURRENT": "1"}, "", 0, 127),
@@ -2102,6 +2104,10 @@ def check_windows_launcher(pion_launcher: Path, tmp: Path) -> int:
         [lambda c=case: run_case(*c) for case in cases],
         workers=min(len(cases), cpu_workers()),
     ))
+    run_early_exit = lambda: run_case(*early_exit_case)
+    if defer_early_exit:
+        return checks, run_early_exit
+    checks += run_early_exit()
     return checks
 
 
@@ -2588,12 +2594,30 @@ def windows_parity(args, tmp: Path) -> int:
         packed = check_windows_release_tool(tmp)
         return packed + check_setup_engine(tmp / "delta-oracle.exe", tmp)
 
-    return sum(run_concurrently([
+    deferred_early_exit: list = []
+
+    def launcher_checks() -> int:
+        checks, run_early_exit = check_windows_launcher(launcher, tmp, defer_early_exit=True)
+        deferred_early_exit.append(run_early_exit)
+        return checks
+
+    total = sum(run_concurrently([
         pack_and_engine, shell_checks,
         lambda: check_updater_commands(pion, tmp),
-        lambda: check_windows_launcher(launcher, tmp),
+        launcher_checks,
         lambda: check_windows_launcher_resources(launcher, Path(args.launcher_release_bin).resolve(), tmp),
     ], workers=5))
+
+    # Run `early-exit` only after the 5-way parity pool and (when invoked via test-updater-win.py) any overlapping
+    # `pionc test` work have drained, so the 500 ms early-crash probe runs on an uncontended runner.
+    if args.quiet_gate_file:
+        gate = Path(args.quiet_gate_file)
+        deadline = time.monotonic() + 120.0
+        while not gate.exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+    assert len(deferred_early_exit) == 1, "expected deferred early-exit launcher check"
+    total += deferred_early_exit[0]()
+    return total
 
 
 def main() -> None:
@@ -2603,6 +2627,7 @@ def main() -> None:
     ap.add_argument("--machine-setup-bin", help="Prebuilt machine Setup (Windows)")
     ap.add_argument("--launcher-bin", help="Prebuilt Pion ZanLauncher.exe (Windows)")
     ap.add_argument("--launcher-release-bin", help="Pion ZanLauncher.exe built by win-pion-build.mjs as 1.2.3-rc.1")
+    ap.add_argument("--quiet-gate-file", help="File created once outer concurrent CI work finishes before timing-sensitive checks")
     ap.add_argument("--live", action="store_true", help="Also check the current production envelope")
     args = ap.parse_args()
 

@@ -59,12 +59,13 @@ done
 
 # Run standalone non-$lib/non-Metal unit harnesses concurrently beside the first $lib host test,
 # then print their outputs in original order before the Metal/GPU replay phase.
+# little_zan_present_test asserts global WindowServer key-window focus and cross-process Z-order,
+# so never run it concurrently with other AppKit window harnesses (and let verify-native-ui.sh defer
+# it until all background AppKit tests have drained).
 "$tmp/invoke" >"$tmp/invoke.out" 2>&1 &
 run_invoke=$!
 "$tmp/card" >"$tmp/card.out" 2>&1 &
 run_card=$!
-"$tmp/present" >"$tmp/present.out" 2>&1 &
-run_present=$!
 
 "$tmp/host" "$lib" "--user-data-dir=$tmp"
 invoke_rc=0
@@ -78,10 +79,11 @@ test "$card_rc" == 0
 "$tmp/reentry" "$lib"
 "$tmp/bar" "$lib" bar
 "$tmp/bar" "$lib" toolbar
-present_rc=0
-wait "$run_present" || present_rc=$?
-cat "$tmp/present.out"
-test "$present_rc" == 0
+if [ -n "${ZAN_REMOTE_DEFER_PRESENT:-}" ]; then
+  cp "$tmp/present" "$ZAN_REMOTE_DEFER_PRESENT"
+else
+  "$tmp/present"
+fi
 rc=0
 "$tmp/gpu" || rc=$?
 if [[ $rc == 77 && ${GITHUB_ACTIONS:-} == true ]]; then

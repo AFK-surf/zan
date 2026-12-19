@@ -524,7 +524,7 @@ PY
     echo "ERROR: mac GPU build/test failed (exit $GPU_RC)" >&2
     exit "$GPU_RC"
   fi
-  bash "$ROOT/ui/scripts/remote_test.sh"
+  ZAN_REMOTE_DEFER_PRESENT="$SELF_DIR/little_zan_present_test" bash "$ROOT/ui/scripts/remote_test.sh"
 
   SELF_FAILED=0
   for n in "${!SELF_CHECKS[@]}"; do
@@ -581,6 +581,9 @@ PY
       exit "$UPDATE_WINDOW_RC"
     fi
   fi
+  # little_zan_present_test asserts global WindowServer key-window focus and cross-process Z-order
+  # (CGWindowListCopyWindowInfo / PutOthersBack), so run it solo once every concurrent AppKit test has drained.
+  "$SELF_DIR/little_zan_present_test"
   #    Then the real measurement, each surface in a process of its own, side by side: phys_footprint is the process's
   #    own, so one surface's rounds are not in another's readings. Once all three have ended, each one's JSON line
   #    (and any FAIL line) is printed in turn, and any one that did not exit 0 fails this script with its exit code.
