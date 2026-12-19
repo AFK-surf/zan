@@ -269,12 +269,23 @@ fn cs_room(layer : view::View, want : Double) -> Double {
 ///| closes it, coming and going as every menu of the shell does (`shell_menu_show` / `shell_menu_reveal`).
 ///| When `arrow` is true, renders as a single-layer Liquid Glass system popover with an integrated rounded-triangle
 ///| arrow pointing at the anchor's horizontal center.
-fn cs_menu_card(layer : view::View, at : signals::Signal[(Double, Double, Bool, Double)], query : ui::Field, on : () -> Bool, close : () -> Unit, w : () -> Double, body : (view::View) -> Unit, pad~ : Double = CTX_CARD_PAD, arrow~ : Bool = false) -> Unit {
+fn cs_menu_card(layer : view::View, at : signals::Signal[(Double, Double, Bool, Double)], query : ui::Field, on : () -> Bool, close : () -> Unit, w : () -> Double, body : (view::View) -> Unit, pad~ : Double = CTX_CARD_PAD, arrow~ : Bool = false, on_escape~ : Option[() -> Unit] = None) -> Unit {
   shell_ui::shell_menu_show(layer, on, fn(m : view::View) -> Unit {
     // (the modal layer takes the keys: Escape closes it, or ends the search's preedit where one reaches it)
-    let _ = m.over(true).modal(true).on_key(fn(k : view::Key) -> Bool {
+    let _ = m.over(true).modal(on).on_key(fn(k : view::Key) -> Bool {
       if k.mods != 0 || k.code != ui::key_escape { return false }
-      if query.composing() { cs_end_preedit(query) } else { view::transition(close) }
+      if query.composing() {
+        cs_end_preedit(query)
+      } else {
+        match on_escape {
+          Some(f) => {
+            m.modal(false) |> ignore
+            view::transition(f)
+            m.modal(on) |> ignore
+          }
+          None => view::transition(close)
+        }
+      }
       true
     })
   }, fn(m : view::View) -> Unit {
@@ -290,8 +301,8 @@ fn cs_menu_card(layer : view::View, at : signals::Signal[(Double, Double, Bool, 
         let (x, y, up, ax) = at.get()
         let (lw, lh) = match layer.laid_size_told() { Some(sz) => sz; None => (x + w() + 4.0, 0.0) }
         let ch = match card.laid_size_told() { Some((_, h)) => h; None => 0.0 }
-        let top_pad = if arrow { 14.0 } else { 4.0 }
-        (x.min(lw - 4.0 - w()).max(4.0), if lh > 0.0 { y.min(lh - top_pad - ch).max(top_pad) } else { y }, up, ax)
+        let arrow_pad = if arrow { 14.0 } else { 4.0 }
+        (x.min(lw - 4.0 - w()).max(4.0), if lh > 0.0 { y.min(lh - 4.0 - ch).max(arrow_pad) } else { y }, up, ax)
       }
       let _ = card.over_at(fn() {
         let (x, y, up, _) = place()
@@ -379,7 +390,7 @@ fn cs_icon_face(parent : view::View, icon_by : () -> String, size~ : Double, plu
 ///| A Space icon picker's pages in `card`: its Emoji and Icon tabs over the page open (`page`: 1 Emoji, 2 Icon, the
 ///| shell's glyphs), each its search `query` over what it finds, led by No Icon (the Space's default); the one
 ///| picked so far (`picked`) washed, and a cell pressed handed to `pick`. Create a Space's and a Space's own editor.
-fn cs_icon_pages(card : view::View, page : signals::Signal[Int], query : ui::Field, picked : () -> String, pick : (String) -> Unit) -> Unit {
+fn cs_icon_pages(card : view::View, page : signals::Signal[Int], query : ui::Field, picked : () -> String, pick : (String) -> Unit, list_h~ : () -> Double = fn() { CS_CELL * 5.0 + CS_GRID_GAP * 4.0 }) -> Unit {
   // (the page last open, kept as the card goes: closing it leaves it whole as it fades, never collapsed in a frame)
   let p0 = signals::untracked(fn() { page.get() })
   let shown = signals::signal(if p0 != 0 { p0 } else { 1 })
@@ -448,7 +459,7 @@ fn cs_icon_pages(card : view::View, page : signals::Signal[Int], query : ui::Fie
       all
     }
     let _ = pg.box(fn(list : view::View) -> Unit {
-      let _ = list.height(CS_CELL * 5.0 + CS_GRID_GAP * 4.0).clips(true).rigid()
+      let _ = list.height(fn() { Some(list_h()) }).clips(true).rigid()
       list.show(fn() { cells().length() == 0 }, at_once=true, fn(none : view::View) -> Unit {
         let _ = none.over(true).center().points(false)
         let _ = <ui::Text in={none} size={12.0} lines={1} color_by=>{lg::surface_in(none).ink_secondary} text="No matches" />
@@ -492,16 +503,25 @@ let CS_PICKER_H : Double = 8.0 + 24.0 + 6.0 + 28.0 + 4.0 + (CS_CELL * 5.0 + CS_G
 
 ///| A Space icon picker hung in `layer` (a modal card, `at`) while `page` is open (and `on` holds): `cs_icon_pages` in it, `close` on
 ///| Escape or a press beside it.
-fn cs_icon_picker(layer : view::View, at : signals::Signal[(Double, Double, Bool, Double)], page : signals::Signal[Int], query : ui::Field, picked : () -> String, pick : (String) -> Unit, close : () -> Unit, on~ : () -> Bool = fn() { true }) -> Unit {
+fn cs_icon_picker(layer : view::View, at : signals::Signal[(Double, Double, Bool, Double)], page : signals::Signal[Int], query : ui::Field, picked : () -> String, pick : (String) -> Unit, close : () -> Unit, on~ : () -> Bool = fn() { true }, on_escape~ : Option[() -> Unit] = None) -> Unit {
   // (six cells a row, fewer in a narrow sidebar: the card as wide as its whole cells, their gaps and its 8pt sides)
   let w = fn() {
     let n = ((cs_room(layer, CS_PANEL_W) - 16.0 + CS_GRID_GAP) / (CS_CELL + CS_GRID_GAP)).floor().max(4.0)
     16.0 + n * CS_CELL + (n - 1.0) * CS_GRID_GAP
   }
+  let full_list_h = CS_CELL * 5.0 + CS_GRID_GAP * 4.0
+  let chrome_h = CS_PICKER_H - full_list_h
+  let list_h = fn() -> Double {
+    let (_, y, _, _) = at.get()
+    match layer.laid_size_told() {
+      Some((_, lh)) if lh > 0.0 => (lh - y - 4.0 - chrome_h).min(full_list_h).max(CS_CELL * 2.0 + CS_GRID_GAP)
+      _ => full_list_h
+    }
+  }
   cs_menu_card(layer, at, query, fn() { page.get() != 0 && on() }, close, w, fn(card : view::View) -> Unit {
     let _ = card.says(Some(view::said(view::Role::Dialog, label="Space Icon")))
-    cs_icon_pages(card, page, query, picked, pick)
-  }, pad=8.0, arrow=true)
+    cs_icon_pages(card, page, query, picked, pick, list_h=list_h)
+  }, pad=8.0, arrow=true, on_escape=on_escape)
 }
 
 ///| Create a Space's picker under its icon button.

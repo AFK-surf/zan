@@ -68,6 +68,12 @@ pub struct ShellHostHooks {
   ///| While `on` holds, the Space header's name and trailing `...` give way to `body` (inline rename: the Space's
   ///| icon stays on the left, `body` takes the rest of the row with the field and Done).
   pub space_header_rename : Option[ShellSpaceHeaderRename]
+  ///| The Space header's leading icon square (16pt), reported when built so a host popover (e.g. Change Icon) can
+  ///| anchor directly below it.
+  pub on_space_icon_view : Option[(view::View) -> Unit]
+  ///| While it holds, the Space header keeps its Space icon visible (switching back from the hover/folded chevron)
+  ///| and keeps the header pill and `...` button lit.
+  pub space_icon_picker_open : Option[() -> Bool]
   ///| A secondary press on the tab list's empty end, under its last row (never on a row or a button: each row's menu
   ///| is its own, or none): the host's menu for the Space there, from the list and where it was pressed.
   pub on_list_blank_menu : Option[(view::View, view::Menu) -> Unit]
@@ -147,6 +153,8 @@ pub fn ShellHostHooks::empty() -> ShellHostHooks {
     on_space_menu: None,
     space_menu_open: None,
     space_header_rename: None,
+    on_space_icon_view: None,
+    space_icon_picker_open: None,
     on_list_blank_menu: None,
     on_tab_count_click: None,
     hide_demo_export_pdf: false,
@@ -5663,6 +5671,9 @@ fn build_sidebar_contents(
       let space_menu_open = fn() -> Bool {
         hooks is Some(h) && h.space_menu_open is Some(open) && open()
       }
+      let icon_picker_open = fn() -> Bool {
+        hooks is Some(h) && h.space_icon_picker_open is Some(open) && open()
+      }
       let has_space_menu = hooks is Some(h) && h.on_space_menu is Some(_)
       let head_pressed = signals::signal(false)
       let head_id : signals::Signal[Option[view::NodeId]] = signals::signal(None)
@@ -5675,7 +5686,7 @@ fn build_sidebar_contents(
       }
       let row_hovered = fn() -> Bool { row.pointed() || row.pointed_in() }
       let more_wanted = fn() -> Bool {
-        has_space_menu && (row_hovered() || head_focused() || more_focused() || space_menu_open())
+        has_space_menu && (row_hovered() || head_focused() || more_focused() || space_menu_open() || icon_picker_open())
       }
       let more_way = motion::NodeWay::new(if signals::untracked(more_wanted) { 1.0 } else { 0.0 })
       let more_gone = signals::signal(!signals::untracked(more_wanted))
@@ -5702,10 +5713,10 @@ fn build_sidebar_contents(
           let _ = row.at_moment(more_way.end(), fn() { if more_turns.v == turn { more_gone.set(true) } })
         }
       }, at_start=false)
-      let hover_t = shell_fade(row, fn() { row_hovered() || head_pressed.get() || space_menu_open() })
+      let hover_t = shell_fade(row, fn() { row_hovered() || head_pressed.get() || space_menu_open() || icon_picker_open() })
       let chev_t = shell_fade(
         row,
-        fn() { pinned_folded.get() || row_hovered() || head_focused() || more_focused() || space_menu_open() },
+        fn() { !icon_picker_open() && (pinned_folded.get() || row_hovered() || head_focused() || more_focused() || space_menu_open()) },
         duration_ms=SPACE_HEAD_SWAP_MS,
       )
       let open_t = shell_fade(row, fn() { !pinned_folded.get() }, duration_ms=SPACE_HEAD_SWAP_MS)
@@ -5751,6 +5762,7 @@ fn build_sidebar_contents(
           // (one 16pt square in the favicons' column: the Space's icon, and over it the chevron that takes its place,
           // each shrinking a little as it fades out and growing back as it fades in, about the square's middle)
           let _ = h.box(fn(sq : view::View) -> Unit {
+            if hooks is Some(hk) && hk.on_space_icon_view is Some(cb) { cb(sq) }
             let _ = sq.width(view::Live::Is(Some(IC_MD))).height(view::Live::Is(Some(IC_MD))).rigid().points(view::Live::Is(false))
             let _ = sq.box(fn(mark : view::View) -> Unit {
               let _ = mark
