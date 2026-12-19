@@ -78,6 +78,11 @@ class ZanInsetCornerMasks : public views::ViewObserver {
   void SetFrameTheme(std::optional<FrameThemeSpec> theme);
   void SchedulePaintIfTextured();
 
+  // Temporarily hides corner/shadow layers (including side shadow &
+  // bar cutout) during compositor-driven split drop preview without
+  // triggering layout or repaint.
+  void SetPreviewSuppressed(bool suppressed);
+
   // Clears raw child pointers before MultiContentsView destruction.
   void Detach();
 
@@ -140,6 +145,9 @@ class ZanBarCardCutout : public views::ViewObserver {
 
   // The card's page was hidden or shown (empty window).
   void OnCardContentChanged();
+
+  // Temporarily hides bar cutout layers during split drop preview.
+  void OnPreviewSuppressedChanged(bool suppressed);
 
  private:
   void Watch(views::View* top_left, views::View* top_right);

@@ -1112,6 +1112,8 @@ class Layer {
   LayerType type_ = LAYER_TEXTURED;
   bool fills_opaquely_ = true;
   void SetFillsBoundsOpaquely(bool v) { fills_opaquely_ = v; }
+  float opacity_ = 1.0f;
+  void SetOpacity(float o) { opacity_ = o; }
   const Layer* parent() const { return parent_; }
   const gfx::Rect& bounds() const { return bounds_; }
   float device_scale_factor() const { return g_device_scale_factor; }
@@ -2875,6 +2877,15 @@ struct ZanInsetCornerMasks {{
   void SetFrameTheme(std::optional<FrameThemeSpec> t) {{ last_theme = std::move(t); }}
   void SchedulePaintIfTextured() {{ ++textured_paint_calls; }}
   void Detach() {{ detached = true; }}
+  void SetPreviewSuppressed(bool) {{}}
+}};
+struct ZanSplitDropPreviewController {{
+  bool detached = false;
+  void SetFrameColor(std::optional<SkColor>) {{}}
+  void Detach() {{ detached = true; }}
+  bool IsActive() const {{ return false; }}
+  bool IsSuppressingContainerCorners(const void*) const {{ return false; }}
+  void ResetImmediate() {{}}
 }};
 }}  // namespace zan
 

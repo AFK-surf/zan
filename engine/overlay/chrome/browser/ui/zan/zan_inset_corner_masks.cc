@@ -143,6 +143,26 @@ class ZanCornerMaskView : public views::View {
     SchedulePaint();
   }
 
+  void SetPreviewSuppressed(bool suppressed) {
+    if (preview_suppressed_ == suppressed) {
+      return;
+    }
+    preview_suppressed_ = suppressed;
+    if (layer()) {
+      layer()->SetOpacity(suppressed ? 0.0f : 1.0f);
+    }
+    if (cutout_) {
+      cutout_->OnPreviewSuppressedChanged(suppressed);
+    }
+    if (on_preview_suppressed_changed_) {
+      on_preview_suppressed_changed_.Run();
+    }
+  }
+  bool preview_suppressed() const { return preview_suppressed_; }
+  void set_on_preview_suppressed_changed(base::RepeatingClosure cb) {
+    on_preview_suppressed_changed_ = std::move(cb);
+  }
+
   bool content_hidden() const { return content_hidden_; }
   // The bar cutout that copies this tile, told when the page is hidden or
   // shown: neither moves the tile nor changes its visibility.
@@ -312,11 +332,13 @@ class ZanCornerMaskView : public views::View {
   const bool fills_frame_;
   const bool fades_out_;
   bool content_hidden_ = false;
+  bool preview_suppressed_ = false;
   // No limit while empty.
   int first_px_ = 0;
   int end_px_ = 0;
   raw_ptr<ZanBarCardCutout> cutout_ = nullptr;
   base::RepeatingClosure on_card_changed_;
+  base::RepeatingClosure on_preview_suppressed_changed_;
   SkColor color_ = SK_ColorTRANSPARENT;
   std::optional<FrameThemeSpec> theme_;
   gfx::Point last_paint_origin_;
@@ -391,6 +413,7 @@ class ZanCardSideShadowView : public ZanCornerMaskView,
     }
     if (card_tile_) {
       card_tile_->set_on_card_changed(base::RepeatingClosure());
+      card_tile_->set_on_preview_suppressed_changed(base::RepeatingClosure());
       card_tile_->RemoveObserver(this);
     }
     card_tile_ = card_tile;
@@ -398,6 +421,10 @@ class ZanCardSideShadowView : public ZanCornerMaskView,
       card_tile_->AddObserver(this);
       card_tile_->set_on_card_changed(base::BindRepeating(
           &ZanCardSideShadowView::Place, base::Unretained(this)));
+      card_tile_->set_on_preview_suppressed_changed(base::BindRepeating(
+          &ZanCardSideShadowView::SyncPreviewSuppressed,
+          base::Unretained(this)));
+      SyncPreviewSuppressed();
     }
   }
 
@@ -434,6 +461,14 @@ class ZanCardSideShadowView : public ZanCornerMaskView,
     UpdatePaintState(card_tile_ ? card_tile_->color() : SK_ColorTRANSPARENT,
                      card_in_piece, radius);
     SetVisible(radius > 0.0f);
+    SyncPreviewSuppressed();
+  }
+
+  void SyncPreviewSuppressed() {
+    if (layer()) {
+      const bool suppressed = card_tile_ && card_tile_->preview_suppressed();
+      layer()->SetOpacity(suppressed ? 0.0f : 1.0f);
+    }
   }
 
   base::ScopedObservation<views::View, views::ViewObserver>
@@ -598,6 +633,14 @@ void ZanInsetCornerMasks::SetContentHidden(bool hidden) {
   }
 }
 
+void ZanInsetCornerMasks::SetPreviewSuppressed(bool suppressed) {
+  for (ZanCornerMaskView* piece : pieces_) {
+    if (piece) {
+      piece->SetPreviewSuppressed(suppressed);
+    }
+  }
+}
+
 void ZanInsetCornerMasks::Detach() {
   web_view_observation_.Reset();
   empty_canvas_observation_.Reset();
@@ -662,6 +705,15 @@ void ZanBarCardCutout::OnViewLayerBoundsSet(views::View* /*observed_view*/) {
 void ZanBarCardCutout::OnCardContentChanged() {
   if (bar_ && bar_->GetVisible()) {
     Place();
+  }
+}
+
+void ZanBarCardCutout::OnPreviewSuppressedChanged(bool suppressed) {
+  const float opacity = suppressed ? 0.0f : 1.0f;
+  for (ZanCornerMaskView* piece : pieces_) {
+    if (piece && piece->layer()) {
+      piece->layer()->SetOpacity(opacity);
+    }
   }
 }
 
@@ -737,6 +789,10 @@ void ZanBarCardCutout::Place() {
                             specs[i].radius);
     piece->SetFrameTheme(effective_theme);
     piece->SetVisible(specs[i].visible);
+    if (piece->layer()) {
+      piece->layer()->SetOpacity(
+          (card_tile && card_tile->preview_suppressed()) ? 0.0f : 1.0f);
+    }
     piece->SchedulePaintIfTextured();
   }
 
