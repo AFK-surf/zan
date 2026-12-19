@@ -35,13 +35,15 @@ RENAMED = "RenamedProfile"
 
 def until(description, observe, proc=None, seconds=15):
     end = time.monotonic() + seconds
-    while time.monotonic() < end:
+    step = 0.025
+    while (now := time.monotonic()) < end:
         if proc and proc.poll() is not None:
             raise RuntimeError(f"Browser exited ({proc.returncode}) waiting for {description}")
         value = observe()
         if value:
             return value
-        time.sleep(.1)
+        time.sleep(min(step, end - now))
+        step = min(step * 1.5, 0.1)
     raise RuntimeError(f"Timed out waiting for {description}")
 
 

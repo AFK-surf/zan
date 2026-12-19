@@ -45,6 +45,42 @@ jobs:
         shell: bash
         run: echo "JOB_START_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
 
+      - name: Disable Spotlight
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          sudo mdutil -a -i off >/dev/null 2>&1 || true
+          touch "$RUNNER_TEMP/.metadata_never_index" 2>/dev/null || true
+
+      - name: Turn off Defender real-time scan
+        if: runner.os == 'Windows' && inputs.version == ''
+        shell: pwsh
+        run: |
+          $sw = [Diagnostics.Stopwatch]::StartNew()
+          # Registered before checkout and artifact download create them, so no existence check.
+          # Only CI DLL runs turn Defender off; release installer runs keep the runner default.
+          $paths = @($env:GITHUB_WORKSPACE, $env:RUNNER_TEMP, $env:RUNNER_TOOL_CACHE, (Join-Path $env:USERPROFILE ".cache"), $env:LOCALAPPDATA) |
+            Where-Object { $_ }
+          $ps = [powershell]::Create()
+          [void]$ps.AddScript({
+            param($paths)
+            try { Set-MpPreference -DisableRealtimeMonitoring $true -ErrorAction Stop } catch { $err = " ($($_.Exception.Message))" }
+            try { Add-MpPreference -ExclusionPath $paths -ErrorAction Stop; $ex = "excluded $($paths.Count) dirs" }
+            catch { $ex = "exclusions skipped: $($_.Exception.Message)" }
+            try { $rtp = if ((Get-MpComputerStatus).RealTimeProtectionEnabled) { "enabled$err" } else { "disabled" } }
+            catch { $rtp = "unknown: $($_.Exception.Message)" }
+            "Defender rtp=$rtp; $ex"
+          }).AddArgument($paths)
+          $run = $ps.BeginInvoke()
+          if ($run.AsyncWaitHandle.WaitOne(12000)) {
+            Write-Host "$($ps.EndInvoke($run)); configured in $($sw.ElapsedMilliseconds) ms"
+          } else {
+            [void]$ps.BeginStop($null, $null)
+            Write-Host "::warning title=Defender::not configured after $($sw.ElapsedMilliseconds) ms; continuing with the runner default"
+            [Console]::Out.Flush()
+            [Environment]::Exit(0)
+          }
+
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
