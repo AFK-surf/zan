@@ -1738,6 +1738,60 @@ pub fn json_obj_pair_split(source_id : Int, target_id : Int, side : String) -> S
   json::to_string(PairSplitParams::{ source_id, target_id, side })
 }
 
+/// `tabDragUpdate` cancel parameters.
+#derive(Json)
+#json(rename_all = "camelCase")
+struct TabDragCancelParams {
+  phase : String
+}
+
+/// `tabDragUpdate` lightweight phase parameters (move/drop without repeating constant row geometry).
+#derive(Json)
+#json(rename_all = "camelCase")
+struct TabDragPhaseParams {
+  phase : String
+  tab_id : Int
+}
+
+/// `tabDragUpdate` parameters carrying constant sidebar row handover geometry (prepare / first move).
+#derive(Json)
+#json(rename_all = "camelCase")
+struct TabDragGeometryParams {
+  phase : String
+  tab_id : Int
+  row_w : Double
+  row_h : Double
+  grab_x : Double
+  grab_y : Double
+  row_active : Bool
+  row_half : Bool
+  row_discarded : Bool
+  row_bg : String
+}
+
+pub fn json_obj_tab_drag_cancel() -> String {
+  json::to_string(TabDragCancelParams::{ phase: "cancel" })
+}
+
+pub fn json_obj_tab_drag_phase(phase : String, tab_id : Int) -> String {
+  json::to_string(TabDragPhaseParams::{ phase, tab_id })
+}
+
+pub fn json_obj_tab_drag_geometry(phase : String, tab_id : Int, geom : shell_ui::TabDragExtGeometry) -> String {
+  json::to_string(TabDragGeometryParams::{
+    phase,
+    tab_id,
+    row_w: geom.row_w,
+    row_h: geom.row_h,
+    grab_x: geom.grab_x,
+    grab_y: geom.grab_y,
+    row_active: geom.active,
+    row_half: geom.half,
+    row_discarded: geom.discarded,
+    row_bg: shell_ui::drag_card_format_hex_rgba(geom.row_bg),
+  })
+}
+
 /// Encodes `unsplitTab`: the tab leaves its Split View for before `before_id` or `to_index` (each left out when < 0),
 /// Pinned or not (`pinned`), and a folder (`folder_id`, "" for none; with the Space it is in).
 pub fn json_obj_unsplit_tab(tab_id : Int, before_id : Int, to_index : Int, pinned : Option[Bool], folder_id : Option[String], space_id : String) -> String {
@@ -1922,6 +1976,8 @@ pub struct SidebarStore {
   split_ahead_calling : signals::Ref[Bool]
   ///| Last `zone` returned by host `tabDragUpdate` reply (e.g. "webview_left", "cancel").
   pub external_drag_zone : signals::Ref[String]
+  ///| True once the host has confirmed its floating drag card presented a frame (`cardShown: true`).
+  pub external_card_shown : signals::Signal[Bool]
   pub external_drag_epoch : signals::Ref[Int]
   pub tab_count : signals::Signal[Int]
   pub pinned_ids : signals::Signal[Array[Int]]
@@ -2293,6 +2349,7 @@ pub fn SidebarStore::new(
     split_ahead_req: signals::ref_new(-1L),
     split_ahead_calling: signals::ref_new(false),
     external_drag_zone: signals::ref_new(""),
+    external_card_shown: signals::signal(false),
     external_drag_epoch: signals::ref_new(0),
     tab_count: signals::signal(0),
     pinned_ids: signals::signal([]),
@@ -2627,11 +2684,23 @@ pub fn SidebarStore::handle_invoke_reply(
   if method == "tabDragUpdate" {
     if ok && origin_space_epoch == self.external_drag_epoch.v {
       match json::parse(payload_json) {
-        Ok(obj) =>
+        Ok(obj) => {
           match json::obj_get(obj, "zone") {
             Some(json::JsonValue::JStr(z)) => self.external_drag_zone.v = z
             _ => ()
           }
+          match json::obj_get(obj, "cardShown") {
+            Some(json::JsonValue::JBool(shown)) => self.external_card_shown.set(shown)
+            _ =>
+              // Older host without `cardShown` handshake: it shows the floating card whenever `zone != "sidebar"`
+              // (and hides it in `"sidebar"`), so fail-open to `zone != "" && zone != "sidebar"` instead of
+              // leaving the sidebar ghost permanently visible beside the host card.
+              match json::obj_get(obj, "zone") {
+                Some(json::JsonValue::JStr(z)) => self.external_card_shown.set(z != "" && z != "sidebar")
+                _ => ()
+              }
+          }
+        }
         _ => ()
       }
     }

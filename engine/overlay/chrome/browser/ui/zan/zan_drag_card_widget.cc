@@ -3,6 +3,7 @@
 #include <optional>
 #include <utility>
 
+#include "base/functional/bind.h"
 #include "base/json/json_writer.h"
 #include "build/build_config.h"
 #include "chrome/browser/ui/zan/zan_invar_abi.h"
@@ -148,14 +149,52 @@ gfx::NativeWindow ZanDragCardWidget::GetNativeWindow() const {
              : gfx::NativeWindow();
 }
 
+bool ZanDragCardWidget::Prewarm() {
+  if (surface_id_ > 0) {
+    return Owns() || Attach();
+  }
+  return Attach();
+}
+
+bool ZanDragCardWidget::IsPresented() const {
+  if (!widget_ || widget_->IsClosed() || !widget_->IsVisible() ||
+      surface_id_ <= 0 || !owner_) {
+    return false;
+  }
+#if BUILDFLAG(IS_MAC)
+  if (owner_ == ZanInvarLoader::RemoteIfLoaded()) {
+    return presented_ ||
+           (watching_ && RemoteLayerPresented(owner_, surface_id_));
+  }
+#endif
+  return presented_;
+}
+
+void ZanDragCardWidget::OnRemotePresented() {
+#if BUILDFLAG(IS_MAC)
+  if (owner_ && owner_ == ZanInvarLoader::RemoteIfLoaded() &&
+      surface_id_ > 0 && RemoteLayerPresented(owner_, surface_id_)) {
+    presented_ = true;
+  }
+#endif
+}
+
 bool ZanDragCardWidget::Show(const gfx::Point& cursor,
                              const base::DictValue& card,
                              const DragThumbnail& thumbnail) {
   if (surface_id_ <= 0 && !Attach()) {
     return false;
   }
-  const gfx::Rect bounds(cursor.x() - kPopupW / 2, cursor.y() - kPopupH / 2,
-                         kPopupW, kPopupH);
+  const DragCardRowGeometry row_geom{
+      card.FindDouble("rowW").value_or(0.0),
+      card.FindDouble("rowH").value_or(0.0),
+      card.FindDouble("grabX").value_or(0.0),
+      card.FindDouble("grabY").value_or(0.0),
+  };
+  const DragCardPopupBounds planned = PlanDragCardPopupBounds(
+      {static_cast<double>(cursor.x()), static_cast<double>(cursor.y())},
+      row_geom, kCardRoom);
+  const gfx::Rect bounds(planned.x, planned.y, planned.w, planned.h);
   bool placed = false;
   if (widget_->GetWindowBoundsInScreen() != bounds) {
     widget_->SetBounds(bounds);
@@ -165,6 +204,8 @@ bool ZanDragCardWidget::Show(const gfx::Point& cursor,
   // present a frame.
   const bool first_show = !widget_->IsVisible();
   if (first_show) {
+    watching_ = false;
+    presented_ = false;
     widget_->ShowInactive();
     placed = true;
   }
@@ -189,29 +230,51 @@ bool ZanDragCardWidget::Show(const gfx::Point& cursor,
 #endif
   }
   // Pointer motion alone must not reserialize a 64 KiB data URL.
-  if (last_card_ && *last_card_ == card && last_thumbnail_ == thumbnail) {
-    return true;
-  }
-  base::DictValue snapshot = card.Clone();
-  snapshot.Set("thumbnailDataUrl", thumbnail.data_url);
-  snapshot.Set("thumbnailWidth", thumbnail.data_url.empty() ? 0 : thumbnail.width);
-  snapshot.Set("thumbnailHeight", thumbnail.data_url.empty() ? 0 : thumbnail.height);
-  base::DictValue root;
-  root.Set("dragCardOnly", true);
-  root.Set("dragCard", std::move(snapshot));
-  if (std::optional<std::string> payload = base::WriteJson(root)) {
-    last_card_ = card.Clone();
-    last_thumbnail_ = thumbnail;
-    owner_->push_snapshot()(
-        surface_id_, payload->data(), static_cast<uint32_t>(payload->size()));
+  const bool card_changed =
+      !(last_card_ && *last_card_ == card && last_thumbnail_ == thumbnail);
+  if (card_changed) {
+    base::DictValue snapshot = card.Clone();
+    snapshot.Set("thumbnailDataUrl", thumbnail.data_url);
+    snapshot.Set("thumbnailWidth", thumbnail.data_url.empty() ? 0 : thumbnail.width);
+    snapshot.Set("thumbnailHeight", thumbnail.data_url.empty() ? 0 : thumbnail.height);
+    base::DictValue root;
+    root.Set("dragCardOnly", true);
+    root.Set("dragCard", std::move(snapshot));
+    if (std::optional<std::string> payload = base::WriteJson(root)) {
+      last_card_ = card.Clone();
+      last_thumbnail_ = thumbnail;
+      owner_->push_snapshot()(
+          surface_id_, payload->data(), static_cast<uint32_t>(payload->size()));
 #if BUILDFLAG(IS_WIN)
-    ZanWinVsyncPump::Get()->Kick(reinterpret_cast<uint64_t>(this));
+      ZanWinVsyncPump::Get()->Kick(reinterpret_cast<uint64_t>(this));
 #endif
+    }
+  }
+#if BUILDFLAG(IS_MAC)
+  if (owner_ == ZanInvarLoader::RemoteIfLoaded()) {
+    if (!watching_) {
+      WatchRemotePresentation(
+          owner_, surface_id_,
+          base::BindRepeating(&ZanDragCardWidget::OnRemotePresented,
+                              weak_factory_.GetWeakPtr()));
+      watching_ = true;
+    }
+    if (!presented_ && RemoteLayerPresented(owner_, surface_id_)) {
+      presented_ = true;
+    }
+  } else
+#endif
+  {
+    if (!presented_ && owner_->present_now()) {
+      presented_ = owner_->present_now()(surface_id_) != 0;
+    }
   }
   return true;
 }
 
 void ZanDragCardWidget::End(bool popup_going) {
+  watching_ = false;
+  presented_ = false;
   if (!popup_going && widget_ && !widget_->IsClosed() && widget_->IsVisible()) {
     widget_->Hide();
   }

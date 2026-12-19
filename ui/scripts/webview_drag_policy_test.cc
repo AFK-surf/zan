@@ -550,6 +550,39 @@ void TestDropTargetColorContrast() {
         "fallback drop target border is visible");
 }
 
+void TestDragCardRowHandoverBounds() {
+  // Legacy caller (no row geometry): exact 246 x 211 centred on cursor, hidden in kSidebar.
+  zan::DragCardRowGeometry empty{};
+  Check(!zan::ShouldShowDragCard(zan::WebViewDragZone::kSidebar, empty),
+        "legacy caller hides drag card in kSidebar");
+  Check(zan::ShouldShowDragCard(zan::WebViewDragZone::kWebViewLeft, empty),
+        "legacy caller shows drag card in kWebViewLeft");
+  const auto legacy = zan::PlanDragCardPopupBounds({800.0, 400.0}, empty, 18);
+  Check(legacy == zan::DragCardPopupBounds{800 - 123, 400 - 105, 246, 211},
+        "legacy popup bounds unchanged");
+
+  // Row handover: visible even while pointer is inside kSidebar when UI requests a row-handover card
+  // (so a horizontally overflowing row is never clipped by the sidebar edge), with even popup dims and
+  // grab-anchored row top-left matching cursor - (grab_x, grab_y) to 0pt.
+  zan::DragCardRowGeometry row{244.0, 36.0, 40.0, 18.0};
+  Check(zan::ShouldShowDragCard(zan::WebViewDragZone::kSidebar, row),
+        "row-handover drag card shows while pointer is inside kSidebar so overflowing row is never clipped");
+  Check(zan::ShouldShowDragCard(zan::WebViewDragZone::kWebViewCenter, row),
+        "drag card shows once pointer leaves sidebar into kWebViewCenter");
+  const auto b = zan::PlanDragCardPopupBounds({250.0, 200.0}, row, 18);
+  Check((b.w % 2) == 0 && (b.h % 2) == 0, "handover popup has even width and height");
+  Check(b.x + b.w / 2 == 250 && b.y + b.h / 2 == 200, "handover popup centred on cursor");
+  // Row top-left in screen coords: popup_origin + popup_center + (row_w/2 - grab_x) - row_w/2 = cursor - grab.
+  const double screen_row_x = b.x + b.w / 2.0 + (row.row_w / 2.0 - row.grab_x) - row.row_w / 2.0;
+  const double screen_row_y = b.y + b.h / 2.0 + (row.row_h / 2.0 - row.grab_y) - row.row_h / 2.0;
+  Check(std::abs(screen_row_x - (250.0 - 40.0)) < 1e-6 &&
+            std::abs(screen_row_y - (200.0 - 18.0)) < 1e-6,
+        "grab-anchored row aligns to 0pt with sidebar ghost");
+  Check(screen_row_x >= b.x + 18.0 && screen_row_x + row.row_w <= b.x + b.w - 18.0 &&
+            screen_row_y >= b.y + 18.0 && screen_row_y + row.row_h <= b.y + b.h - 18.0,
+        "row fits inside popup with full 18pt shadow room");
+}
+
 }  // namespace
 
 int main() {
@@ -565,6 +598,7 @@ int main() {
   TestNonFiniteCoordinates();
   TestDragCardAndTearOffBounds();
   TestDropTargetColorContrast();
+  TestDragCardRowHandoverBounds();
   std::cout << "WEBVIEW_DRAG_POLICY_TESTS_OK: " << g_checks
             << " checks passed\n";
   return 0;

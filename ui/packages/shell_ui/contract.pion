@@ -542,9 +542,9 @@ pub enum ShellIntent {
   PairSplitTabs(String, String, String)
   ///| A Split View half dropped on its partner: the pair trades sides (the half's tab id).
   SwapSplitTab(String)
-  ///| A sidebar tab drag crossed outside the sidebar bounds (host-driven native split drop target / tear-off):
-  ///| (tab id, phase: "move" | "drop" | "cancel"). Only emitted when `external_tab_drag` is enabled.
-  TabDragExternal(String, String)
+  ///| A sidebar tab drag crossed or approached outside the sidebar bounds (host-driven native split drop target / tear-off):
+  ///| (tab id, phase: "start" | "move" | "drop" | "cancel", row handover geometry). Only emitted when `external_tab_drag` is enabled.
+  TabDragExternal(String, String, TabDragExtGeometry)
   ///| The docked sidebar's width dragged at its edge (0 = back to the default); `commit` on release.
   SetSidebarWidth(Double, Bool)
   NewTab
@@ -589,6 +589,33 @@ pub fn classify_omnibox_security(url : String, editing : Bool) -> OmniboxSecurit
     OmniboxSecurity::InsecureHttp
   } else {
     OmniboxSecurity::InternalPage
+  }
+}
+
+///| Sidebar row geometry passed along `TabDragExternal` so `ZanDragCardWidget` opens at the exact
+///| screen rect of the sidebar ghost (0pt jump) and morphs smoothly from Row -> Upright / Sideways.
+#derive(Eq)
+pub struct TabDragExtGeometry {
+  pub row_w : Double
+  pub row_h : Double
+  pub grab_x : Double
+  pub grab_y : Double
+  pub active : Bool
+  pub half : Bool
+  pub discarded : Bool
+  pub row_bg : Int64
+}
+
+pub fn TabDragExtGeometry::none() -> TabDragExtGeometry {
+  TabDragExtGeometry::{
+    row_w: 0.0,
+    row_h: 0.0,
+    grab_x: 0.0,
+    grab_y: 0.0,
+    active: false,
+    half: false,
+    discarded: false,
+    row_bg: 0L,
   }
 }
 

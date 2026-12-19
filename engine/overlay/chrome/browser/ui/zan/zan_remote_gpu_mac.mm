@@ -1070,7 +1070,7 @@ class RemoteHost final : public gpu::mojom::ZanFrameClient,
         res.synchronization_type =
             viz::TransferableResource::SynchronizationType::kGpuCommandsCompleted;
         s.layer.SetBounds(s.frame_target);
-        const bool watched = static_cast<bool>(s.watch);
+        const bool watched = s.watch && s.watch->ticket();
         s.layer.SetTransferableResource(
             res, base::BindOnce(&RemoteHost::Release, base::Unretained(this),
                                 buffer_id, key, buffer->image, watched),

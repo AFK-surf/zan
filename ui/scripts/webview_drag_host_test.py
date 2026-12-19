@@ -446,12 +446,16 @@ struct ZanDragCardWidget {{
   gfx::NativeWindow GetNativeWindow() const {{ return display::Screen::Get()->popup; }}
   static inline DragThumbnail last_thumbnail;
   static inline bool available = true;
+  static inline bool presented = false;
+  static inline int prewarms = 0;
   static inline int shows = 0;
   static inline int ends = 0;
   static inline gfx::Point last_cursor;
   static inline base::DictValue last_card;
   static bool IsAvailable() {{ return available; }}
   explicit ZanDragCardWidget(views::Widget*) {{}}
+  bool Prewarm() {{ ++prewarms; return true; }}
+  bool IsPresented() const {{ return presented; }}
   bool Show(const gfx::Point& cursor, base::DictValue card, const DragThumbnail& thumbnail) {{
     last_thumbnail = thumbnail;
     ++shows;
@@ -459,7 +463,7 @@ struct ZanDragCardWidget {{
     last_card = std::move(card);
     return true;
   }}
-  void End() {{ ++ends; }}
+  void End() {{ ++ends; presented = false; }}
 }};
 
 struct DropTargetCall {{
@@ -508,6 +512,12 @@ class ZanInvarSidebar {{
     uint64_t drag_session_seq = 0;
     base::WeakPtr<content::WebContents> source;
     std::optional<gfx::Point> cursor;
+    bool prewarm_card = false;
+    DragCardRowGeometry row_geom;
+    bool row_active = false;
+    bool row_half = false;
+    bool row_discarded = false;
+    std::string row_bg;
     base::DictValue card;
     DragThumbnail thumbnail;
     const BrowserWindowInterface* drop_target_browser = nullptr;
@@ -1000,6 +1010,86 @@ int main() {{
   Check(zan::EncodeDragThumbnail({{420, 236, true}}).data_url.empty(), "JPEG failure");
   gfx::JPEGCodec::bytes = 50000;
   Check(zan::EncodeDragThumbnail({{420, 236, true}}).data_url.empty(), "oversize JPEG");
+
+  // 8. Prewarm on "prepare", then hand over with cached row geometry even while pointer is still
+  //    inside sidebar (row overflowing sidebar edge), and flip cardShown=true only after presentation.
+  hit(&browser);
+  screen->cursor = {{250, 300}};  // inside sidebar [100..340)
+  base::DictValue prep_row;
+  prep_row.Set("phase", "prepare");
+  prep_row.Set("tabId", 2);
+  prep_row.Set("rowW", 244.0);
+  prep_row.Set("rowH", 36.0);
+  prep_row.Set("grabX", 40.0);
+  prep_row.Set("grabY", 18.0);
+  prep_row.Set("rowActive", true);
+  prep_row.Set("rowBg", "645E5CFF");
+  const int prewarms_before = zan::ZanDragCardWidget::prewarms;
+  const int shows_before_prep = zan::ZanDragCardWidget::shows;
+  sb.HandleTabDragUpdate(&model, prep_row, 1, 29);
+  Check(sb.last_reply_val.GetIfDict() &&
+            sb.last_reply_val.GetIfDict()->FindBool("cardShown") == false,
+        "prepare replies cardShown=false");
+  runner->RunAll();
+  Check(zan::ZanDragCardWidget::prewarms == prewarms_before + 1 &&
+            zan::ZanDragCardWidget::shows == shows_before_prep,
+        "prepare prewarms drag card without showing popup");
+
+  // Pointer still inside sidebar while UI requests row-handover card (row overflowing sidebar edge):
+  // lightweight move reuses cached row geometry; cardShown stays false until presented!
+  zan::ZanDragCardWidget::presented = false;
+  sb.HandleTabDragUpdate(&model, move_p, 1, 30);
+  Check(sb.last_reply_val.GetIfDict() &&
+            sb.last_reply_val.GetIfDict()->FindBool("cardShown") == false,
+        "cardShown is false before drag card surface presents");
+  runner->RunAll();
+  Check(zan::ZanDragCardWidget::shows == shows_before_prep + 1 &&
+            *zan::ZanDragCardWidget::last_card.FindString("zone") == "sidebar" &&
+            zan::ZanDragCardWidget::last_card.FindDouble("rowW") == 244.0 &&
+            *zan::ZanDragCardWidget::last_card.FindString("rowBg") == "645E5CFF",
+        "lightweight move reuses cached row geometry while row overflows sidebar edge");
+  // Once surface presents, reply reports cardShown=true!
+  zan::ZanDragCardWidget::presented = true;
+  sb.HandleTabDragUpdate(&model, move_p, 1, 301);
+  Check(sb.last_reply_val.GetIfDict() &&
+            sb.last_reply_val.GetIfDict()->FindBool("cardShown") == true,
+        "cardShown flips true only after drag card surface presented");
+  // Verify F frame-coalescing never returns a stale cardShown=true on a new handover:
+  sb.CancelActiveTabDrag(true);
+  runner->RunAll();
+  base::TimeTicks::auto_step_us = 2000;
+  zan::ZanDragCardWidget::presented = false;
+  sb.HandleTabDragUpdate(&model, prep_row, 1, 302);
+  runner->RunAll();
+  sb.HandleTabDragUpdate(&model, move_p, 1, 303);
+  Check(sb.last_reply_val.GetIfDict() &&
+            sb.last_reply_val.GetIfDict()->FindBool("cardShown") == false,
+        "first move after prepare executes immediately with cardShown=false");
+  sb.HandleTabDragUpdate(&model, move_p, 1, 304);  // deferred to frame boundary
+  sb.HandleTabDragUpdate(&model, move_p, 1, 305);  // supersedes 304 -> FlushSupersededDragMoveReply
+  Check(sb.last_reply_val.GetIfDict() &&
+            sb.last_reply_val.GetIfDict()->FindBool("cardShown") == false,
+        "superseded move reply never leaks stale cardShown=true before presentation");
+  runner->RunAll();
+  zan::ZanDragCardWidget::presented = true;
+  sb.OnDragMoveFrameFlush();
+  Check(sb.last_reply_val.GetIfDict() &&
+            sb.last_reply_val.GetIfDict()->FindBool("cardShown") == true,
+        "frame-boundary flush reports live cardShown=true once presented");
+  base::TimeTicks::auto_step_us = 20000;
+
+  // Legacy kSidebar move without row geometry still hides an active drag card:
+  sb.CancelActiveTabDrag(true);
+  runner->RunAll();
+  screen->cursor = {{420, 300}};
+  sb.HandleTabDragUpdate(&model, move_p, 1, 309);
+  runner->RunAll();
+  screen->cursor = {{250, 300}};
+  const int ends_before_legacy_sb = zan::ZanDragCardWidget::ends;
+  sb.HandleTabDragUpdate(&model, move_p, 1, 31);
+  runner->RunAll();
+  Check(zan::ZanDragCardWidget::ends == ends_before_legacy_sb + 1,
+        "legacy kSidebar move without row geometry still hides drag card");
   std::cout << "WEBVIEW_DRAG_HOST_CPP_OK: " << g_checks << " checks passed\\n";
   return 0;
 }}

@@ -50,9 +50,23 @@ pub let DRAG_CARD_THUMB_URL_MAX : Int = 65536
 pub let DRAG_CARD_THUMB_PREFIX : String = "data:image/jpeg;base64,"
 
 ///| Where the card is: over another of the app's windows (released, the tab joins it), out over the desktop (released,
-///| the tab opens in a new window); anything else is over this window.
+///| the tab opens in a new window); over this window's split edges (`webview_left` / `webview_right`) it morphs tall;
+///| inside the sidebar or middle neutral zone it stays/returns to the horizontal tab row shape.
+pub let DRAG_CARD_ZONE_SIDEBAR : String = "sidebar"
+pub let DRAG_CARD_ZONE_SPLIT_LEFT : String = "webview_left"
+pub let DRAG_CARD_ZONE_SPLIT_RIGHT : String = "webview_right"
 pub let DRAG_CARD_ZONE_OTHER_WINDOW : String = "other_window"
 pub let DRAG_CARD_ZONE_NEW_WINDOW : String = "detach_new_window"
+
+///| The three morph shapes of the floating drag card: horizontal sidebar row (at handover & non-split zones),
+///| tall upright card (split-triggerable outer 25% edges, or legacy host without row geometry), and landscape
+///| card (tear-off to new window or move to another window).
+#derive(Eq)
+pub enum DragCardShape {
+  Row
+  Upright
+  Sideways
+}
 
 ///| The capsule naming the window the tab joins: 22pt tall, 10pt (8 + 2) in from the plate's foot and sides,
 ///| near-black on light and dark.
@@ -71,7 +85,7 @@ pub struct DragCardState {
   pub dark : Bool
   ///| Out past the window: the card on its side.
   pub sideways : Bool
-  ///| DRAG_CARD_ZONE_OTHER_WINDOW, DRAG_CARD_ZONE_NEW_WINDOW, or another (over this window).
+  ///| DRAG_CARD_ZONE_* ("sidebar", "webview_left", "webview_right", "other_window", "detach_new_window", ...).
   pub zone : String
   ///| The title of the window the tab joins over `other_window` ("" otherwise).
   pub target_window_title : String
@@ -79,6 +93,16 @@ pub struct DragCardState {
   pub thumbnail_url : String
   pub thumbnail_w : Int
   pub thumbnail_h : Int
+  ///| Sidebar row handover geometry (`row_w <= 0.0` for legacy hosts that always open in upright/sideways card shape).
+  pub row_w : Double
+  pub row_h : Double
+  pub grab_x : Double
+  pub grab_y : Double
+  pub row_active : Bool
+  pub row_half : Bool
+  pub row_discarded : Bool
+  ///| Opaque RGBA fill of the dragged tab row (always active selected-tab card fill, composited over sidebar surface when translucent).
+  pub row_bg : Int64
 }
 
 pub fn DragCardState::empty() -> DragCardState {
@@ -93,7 +117,86 @@ pub fn DragCardState::empty() -> DragCardState {
     thumbnail_url: "",
     thumbnail_w: 0,
     thumbnail_h: 0,
+    row_w: 0.0,
+    row_h: 0.0,
+    grab_x: 0.0,
+    grab_y: 0.0,
+    row_active: false,
+    row_half: false,
+    row_discarded: false,
+    row_bg: 0L,
   }
+}
+
+///| True for the unpopulated prewarm state before the first real drag snapshot arrives.
+pub fn drag_card_is_empty(s : DragCardState) -> Bool {
+  s.title == "" && s.url == "" && s.zone == "" && s.row_w <= 0.0 && s.row_h <= 0.0 && !s.sideways
+}
+
+///| Target shape for `s`: legacy hosts (`row_w <= 0`) keep Upright/Sideways; modern handover starts as Row and
+///| morphs to Upright in split-triggerable zones (`webview_left` / `webview_right`) or Sideways outside the window.
+pub fn drag_card_target_shape(s : DragCardState) -> DragCardShape {
+  if s.sideways {
+    DragCardShape::Sideways
+  } else if s.row_w > 0.0 && s.row_h > 0.0 {
+    if s.zone == DRAG_CARD_ZONE_SPLIT_LEFT || s.zone == DRAG_CARD_ZONE_SPLIT_RIGHT {
+      DragCardShape::Upright
+    } else {
+      DragCardShape::Row
+    }
+  } else {
+    DragCardShape::Upright
+  }
+}
+
+///| Offset from the popup's centre (cursor) to the row's centre at handover (`ct == 0`), so the row's top-left
+///| sits at `cursor - (grab_x, grab_y)` with 0pt jump and smoothly eases to `(0, 0)` as the card morphs.
+pub fn drag_card_handover_offset(s : DragCardState) -> (Double, Double) {
+  if s.row_w > 0.0 && s.row_h > 0.0 {
+    let gx = if s.grab_x < 0.0 { 0.0 } else if s.grab_x > s.row_w { s.row_w } else { s.grab_x }
+    let gy = if s.grab_y < 0.0 { 0.0 } else if s.grab_y > s.row_h { s.row_h } else { s.grab_y }
+    (s.row_w / 2.0 - gx, s.row_h / 2.0 - gy)
+  } else {
+    (0.0, 0.0)
+  }
+}
+
+///| Parses an 8-digit RGBA hex string (`"EAE4DCFF"` or `"#EAE4DCFF"`) into an `Int64` colour (0L on invalid input).
+pub fn drag_card_parse_hex_rgba(raw : String) -> Int64 {
+  let s = if raw.starts_with("#") { raw.slice(1, raw.length()) } else { raw }
+  if s.length() != 8 {
+    return 0L
+  }
+  let mut acc = 0L
+  let mut i = 0
+  while i < 8 {
+    let c = s.code_unit_at(i).to_int()
+    let d = if c >= 48 && c <= 57 {
+      c - 48
+    } else if c >= 65 && c <= 70 {
+      c - 55
+    } else if c >= 97 && c <= 102 {
+      c - 87
+    } else {
+      return 0L
+    }
+    acc = (acc << 4) | d.to_int64()
+    i += 1
+  }
+  acc
+}
+
+///| Formats an RGBA `Int64` colour as an 8-character uppercase hex string (`"EAE4DCFF"`).
+pub fn drag_card_format_hex_rgba(c : Int64) -> String {
+  let hex = "0123456789ABCDEF"
+  let mut out = ""
+  let mut shift = 28
+  while shift >= 0 {
+    let idx = ((c >> shift) & 0xFL).to_int()
+    out = out + hex.slice(idx, idx + 1)
+    shift -= 4
+  }
+  out
 }
 
 pub fn drag_card_fill(s : DragCardState) -> Int64 {
@@ -173,6 +276,60 @@ fn drag_card_lerp(a : Double, b : Double, t : Double) -> Double {
   a + (b - a) * t
 }
 
+fn drag_card_clamp01(v : Double) -> Double {
+  if v < 0.0 { 0.0 } else if v > 1.0 { 1.0 } else { v }
+}
+
+fn drag_card_lerp_rgba(a : Int64, b : Int64, t : Double) -> Int64 {
+  if t <= 0.001 {
+    return a
+  }
+  if t >= 0.999 {
+    return b
+  }
+  // When fading from or to transparent, keep the opaque endpoint's RGB so the card fades cleanly without a muddy mid-gray.
+  let a_eff = if (a & 0xFFL) == 0L { b & 0xFFFFFF00L } else { a }
+  let b_eff = if (b & 0xFFL) == 0L { a & 0xFFFFFF00L } else { b }
+  let mix_ch = fn(shift : Int) -> Int64 {
+    let ca = ((a_eff >> shift) & 0xFFL).to_double()
+    let cb = ((b_eff >> shift) & 0xFFL).to_double()
+    let v = (ca + (cb - ca) * t + 0.5).to_int()
+    let clamped = if v < 0 { 0 } else if v > 255 { 255 } else { v }
+    clamped.to_int64() << shift
+  }
+  mix_ch(24) | mix_ch(16) | mix_ch(8) | mix_ch(0)
+}
+
+fn drag_card_row_fill(s : DragCardState) -> Int64 {
+  if s.row_bg != 0L {
+    s.row_bg
+  } else if s.dark {
+    0x585656FFL
+  } else {
+    0xFFFFFFFFL
+  }
+}
+
+fn drag_card_row_edge(s : DragCardState) -> (Double, Int64) {
+  if !s.row_half {
+    shell_tab_selected_edge(s.dark)
+  } else {
+    (0.0, 0x00000000L)
+  }
+}
+
+fn drag_card_row_shadow(s : DragCardState) -> (Double, Double, Int64) {
+  if !s.row_half {
+    shell_row_lift(s.dark)
+  } else {
+    (0.0, 0.0, 0x00000000L)
+  }
+}
+
+fn drag_card_row_radius(s : DragCardState) -> Double {
+  if s.row_half { SHELL_SPLIT_SLOT_R } else { SHELL_ROW_R }
+}
+
 ///| Mounts the card in the middle of the host's popup (DRAG_CARD_ROOM round the largest shape).
 pub fn build_drag_card(root : view::View, state : signals::Signal[DragCardState]) -> Unit {
   let _ = root
@@ -180,6 +337,9 @@ pub fn build_drag_card(root : view::View, state : signals::Signal[DragCardState]
   .ground(view::Live::Is(0L))
   .points(view::Live::Is(false))
   .center()
+  // 0 sidebar row, 1 card (upright or sideways); the first shape is shown at once.
+  let morph = motion::NodeWay::new(1.0)
+  let morphed = signals::ref_new(false)
   // 0 upright, 1 on its side; the first shape is shown at once.
   let turn = motion::NodeWay::new(0.0)
   let turned = signals::ref_new(false)
@@ -189,12 +349,46 @@ pub fn build_drag_card(root : view::View, state : signals::Signal[DragCardState]
   // The image key the still is handed over as ("" none).
   let thumb_key : signals::Signal[String] = signals::signal("")
   let _ = root.box(fn(card : view::View) -> Unit {
-    card.reacts(fn() { if state.get().sideways { 1.0 } else { 0.0 } }, fn(to : Double) -> Unit {
-      if turned.v {
-        turn.go(card, to, shell_spec(180.0, ease=shell_ease()))
+    card.reacts(fn() {
+      let s = state.get()
+      if drag_card_is_empty(s) {
+        Option::None
       } else {
-        turn.put(to)
-        turned.v = true
+        Some(match drag_card_target_shape(s) {
+          DragCardShape::Row => 0.0
+          DragCardShape::Upright | DragCardShape::Sideways => 1.0
+        })
+      }
+    }, fn(maybe_to : Option[Double]) -> Unit {
+      match maybe_to {
+        None => ()
+        Some(to) =>
+          if morphed.v {
+            morph.go(card, to, shell_spec(180.0, ease=shell_ease()))
+          } else {
+            morph.put(to)
+            morphed.v = true
+          }
+      }
+    }, at_start=true)
+    card.reacts(fn() {
+      let s = state.get()
+      if drag_card_is_empty(s) { Option::None } else { Some(if s.sideways { 1.0 } else { 0.0 }) }
+    }, fn(maybe_to : Option[Double]) -> Unit {
+      match maybe_to {
+        None => ()
+        Some(to) =>
+          if turned.v {
+            if morph.shown(card) <= 0.05 {
+              // Turning while still in Row shape: snap the card aspect so Row -> Sideways morphs directly.
+              turn.put(to)
+            } else {
+              turn.go(card, to, shell_spec(180.0, ease=shell_ease()))
+            }
+          } else {
+            turn.put(to)
+            turned.v = true
+          }
       }
     }, at_start=true)
     card.reacts(fn() {
@@ -231,20 +425,119 @@ pub fn build_drag_card(root : view::View, state : signals::Signal[DragCardState]
         faced.v = true
       }
     }, at_start=true)
+    let ct = fn() -> Double { if ui::reduced_motion() { morph.target() } else { morph.shown(card) } }
     let t = fn() -> Double { if ui::reduced_motion() { turn.target() } else { turn.shown(card) } }
     let f = fn() -> Double { if ui::reduced_motion() { face.target() } else { face.shown(card) } }
+    let plate_w = fn() -> Double {
+      let s = state.get()
+      let cw = drag_card_lerp(DRAG_CARD_UPRIGHT_W, DRAG_CARD_SIDEWAYS_W, t())
+      if s.row_w > 0.0 && s.row_h > 0.0 { drag_card_lerp(s.row_w, cw, ct()) } else { cw }
+    }
+    let plate_h = fn() -> Double {
+      let s = state.get()
+      let ch = drag_card_lerp(DRAG_CARD_UPRIGHT_H, DRAG_CARD_SIDEWAYS_H, t())
+      if s.row_w > 0.0 && s.row_h > 0.0 { drag_card_lerp(s.row_h, ch, ct()) } else { ch }
+    }
     let joins = fn() -> Bool { drag_card_joins_window(state.get()) }
     let _ = card
-    .width(view::Live::By(fn() { Some(drag_card_lerp(DRAG_CARD_UPRIGHT_W, DRAG_CARD_SIDEWAYS_W, t())) }))
-    .height(view::Live::By(fn() { Some(drag_card_lerp(DRAG_CARD_UPRIGHT_H, DRAG_CARD_SIDEWAYS_H, t())) }))
+    .width(view::Live::By(fn() { Some(plate_w()) }))
+    .height(view::Live::By(fn() { Some(plate_h()) }))
     .shrink(view::Live::Is(0.0))
-    .radius(view::Live::Is(DRAG_CARD_RADIUS))
+    .radius(view::Live::By(fn() {
+      let s = state.get()
+      if s.row_w > 0.0 && s.row_h > 0.0 {
+        drag_card_lerp(drag_card_row_radius(s), DRAG_CARD_RADIUS, ct())
+      } else {
+        DRAG_CARD_RADIUS
+      }
+    }))
     .clips(view::Live::Is(true))
     .points(view::Live::Is(false))
-    .ground(view::Live::By(fn() { drag_card_fill(state.get()) }))
-    .edge(view::Live::By(fn() { drag_card_edge(state.get()) }))
-    .shadow(view::Live::By(fn() { drag_card_shadow(state.get()) }))
+    .ground(view::Live::By(fn() {
+      let s = state.get()
+      if s.row_w > 0.0 && s.row_h > 0.0 {
+        drag_card_lerp_rgba(drag_card_row_fill(s), drag_card_fill(s), ct())
+      } else {
+        drag_card_fill(s)
+      }
+    }))
+    .edge(view::Live::By(fn() {
+      let s = state.get()
+      let ce = drag_card_edge(s)
+      if s.row_w > 0.0 && s.row_h > 0.0 {
+        let re = drag_card_row_edge(s)
+        let k = ct()
+        (drag_card_lerp(re.0, ce.0, k), drag_card_lerp_rgba(re.1, ce.1, k))
+      } else {
+        ce
+      }
+    }))
+    .shadow(view::Live::By(fn() {
+      let s = state.get()
+      let cs = drag_card_shadow(s)
+      if s.row_w > 0.0 && s.row_h > 0.0 {
+        let rs = drag_card_row_shadow(s)
+        let k = ct()
+        (drag_card_lerp(rs.0, cs.0, k), drag_card_lerp(rs.1, cs.1, k), drag_card_lerp_rgba(rs.2, cs.2, k))
+      } else {
+        cs
+      }
+    }))
     .shadow_outside(view::Live::Is(true))
+    .offset(view::Live::By(fn() {
+      let s = state.get()
+      let (dx0, dy0) = drag_card_handover_offset(s)
+      let k = 1.0 - ct()
+      (dx0 * k, dy0 * k)
+    }))
+    .alpha(view::Live::By(fn() { if drag_card_is_empty(state.get()) { 0.0 } else { 1.0 } }))
+    // Sidebar row content (16pt favicon + 1-line title, identical to `build_tab_drag_ghost`): fixed at the row's
+    // own size inside the morphing plate so text never wraps or jumps as the card grows tall, fading out cleanly.
+    card.show(fn() { let s = state.get(); s.row_w > 0.0 && s.row_h > 0.0 }, at_once=true, fn(row_box : view::View) -> Unit {
+      let _ = row_box
+      .over_at(view::Live::By(fn() {
+        let s = state.get()
+        let dx = (plate_w() - s.row_w) / 2.0
+        let dy = (plate_h() - s.row_h) / 2.0
+        (Some(dx), Some(dy), Some(dx), Some(dy))
+      }))
+      .row(view::Live::Is(true))
+      .lines_up(view::Live::Is(Some(view::Along::Middle)))
+      .gap(view::Live::By(fn() { if state.get().row_half { SP_6 } else { SP_10 } }))
+      .padding(view::Live::By(fn() {
+        if state.get().row_half { (SP_6, SP_0, SP_6, SP_0) } else { (SP_8 + 4.0 / 3.0, SP_0, SP_8, SP_0) }
+      }))
+      .points(view::Live::Is(false))
+      .alpha(view::Live::By(fn() { drag_card_clamp01(1.0 - ct() * 2.0) }))
+      let _ = row_box.box(fn(slot : view::View) -> Unit {
+        let _ = slot.width(view::Live::Is(Some(SP_16))).height(view::Live::Is(Some(SP_16))).rigid().center()
+        let _ = slot.box(fn(tile : view::View) -> Unit {
+          let _ = tile.over(view::Live::Is(true))
+          let _ = shell_favicon_tile(
+            tile,
+            fn() { state.get().url },
+            size=SP_16,
+            scope_by=fn() { state.get().icon_scope },
+            alone=false,
+            dark_by=fn() { state.get().dark },
+          )
+        })
+      })
+      let _ = row_box.box(fn(tw : view::View) -> Unit {
+        let _ = tw.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_width(view::Live::Is(Some(0.0))).cut()
+        let _ = <ui::Text
+          in={tw}
+          size={TX_ROW}
+          weight={TX_ROW_WEIGHT}
+          lines={1}
+          color_by=>{
+            let s = state.get()
+            shell_tab_title_ink(s.dark, true, true, false, s.row_discarded)
+          }
+          text_by=>{state.get().title}
+        />.allow_ellipsis(view::Live::Is(true))
+      })
+    })
     // Icon and title (and the site's name on its side), room kept at their foot for the capsule: laid out at once at
     // the size of the shape the card turns to, in its middle (the plate cuts what is past it while it grows), so no
     // word slides or wraps again as it turns and none stops dead where the turn ends (an ellipsis let go of bit by bit).
@@ -252,10 +545,8 @@ pub fn build_drag_card(root : view::View, state : signals::Signal[DragCardState]
       let _ = info
       .over_at(view::Live::By(fn() {
         let side = state.get().sideways
-        let dx = (drag_card_lerp(DRAG_CARD_UPRIGHT_W, DRAG_CARD_SIDEWAYS_W, t()) -
-          (if side { DRAG_CARD_SIDEWAYS_W } else { DRAG_CARD_UPRIGHT_W })) / 2.0
-        let dy = (drag_card_lerp(DRAG_CARD_UPRIGHT_H, DRAG_CARD_SIDEWAYS_H, t()) -
-          (if side { DRAG_CARD_SIDEWAYS_H } else { DRAG_CARD_UPRIGHT_H })) / 2.0
+        let dx = (plate_w() - (if side { DRAG_CARD_SIDEWAYS_W } else { DRAG_CARD_UPRIGHT_W })) / 2.0
+        let dy = (plate_h() - (if side { DRAG_CARD_SIDEWAYS_H } else { DRAG_CARD_UPRIGHT_H })) / 2.0
         (Some(dx), Some(dy), Some(dx), Some(dy))
       }))
       .padding(view::Live::By(fn() {
@@ -265,7 +556,10 @@ pub fn build_drag_card(root : view::View, state : signals::Signal[DragCardState]
       .gap(view::Live::Is(8.0))
       .center()
       .points(view::Live::Is(false))
-      .alpha(view::Live::By(fn() { 1.0 - f() }))
+      .alpha(view::Live::By(fn() {
+        let card_alpha = drag_card_clamp01((ct() - 0.35) / 0.65)
+        card_alpha * (1.0 - f())
+      }))
       let _ = shell_favicon_tile(
         info,
         fn() { state.get().url },
@@ -309,7 +603,7 @@ pub fn build_drag_card(root : view::View, state : signals::Signal[DragCardState]
       .points(view::Live::Is(false))
       .ground(view::Live::By(fn() { drag_card_thumb_matte(state.get()) }))
       .edge(view::Live::By(fn() { drag_card_thumb_edge(state.get()) }))
-      .alpha(view::Live::By(f))
+      .alpha(view::Live::By(fn() { f() * ct() }))
       .image(view::Live::By(fn() -> Option[(String, String, Int)] {
         let k = thumb_key.get()
         if k == "" { None } else { Some((k, "", 0)) }
@@ -329,6 +623,7 @@ pub fn build_drag_card(root : view::View, state : signals::Signal[DragCardState]
       .row(view::Live::Is(true))
       .center()
       .points(view::Live::Is(false))
+      .alpha(view::Live::By(ct))
       let _ = foot.box(fn(cap : view::View) -> Unit {
         let _ = cap
         .row(view::Live::Is(true))

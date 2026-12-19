@@ -27,6 +27,14 @@ pub fn parse_drag_card_json(raw : String) -> Option[shell_ui::DragCardState] {
             thumbnail_url: jv_str(m, "thumbnailDataUrl", ""),
             thumbnail_w: jv_int(m, "thumbnailWidth", 0),
             thumbnail_h: jv_int(m, "thumbnailHeight", 0),
+            row_w: jv_double_or(m, "rowW", 0.0),
+            row_h: jv_double_or(m, "rowH", 0.0),
+            grab_x: jv_double_or(m, "grabX", 0.0),
+            grab_y: jv_double_or(m, "grabY", 0.0),
+            row_active: jv_bool(m, "rowActive", false),
+            row_half: jv_bool(m, "rowHalf", false),
+            row_discarded: jv_bool(m, "rowDiscarded", false),
+            row_bg: shell_ui::drag_card_parse_hex_rgba(jv_str(m, "rowBg", "")),
           })
         _ => Some(shell_ui::DragCardState::empty())
       }

@@ -52,6 +52,25 @@ test "outbound json: fixed-field objects" {
   oj_eq(json_obj_move_tab_index(4, 0), "{\"id\":4,\"toIndex\":0}", "index")
   oj_eq(json_obj_pair_split(1, 2, "left"), "{\"sourceId\":1,\"targetId\":2,\"side\":\"left\"}", "pair split")
   oj_eq(json_obj_pair_split(-3, 0, "right"), "{\"sourceId\":-3,\"targetId\":0,\"side\":\"right\"}", "pair split -")
+  oj_eq(json_obj_tab_drag_cancel(), "{\"phase\":\"cancel\"}", "tab drag cancel")
+  oj_eq(json_obj_tab_drag_phase("move", 2), "{\"phase\":\"move\",\"tabId\":2}", "tab drag move")
+  oj_eq(json_obj_tab_drag_phase("drop", 2), "{\"phase\":\"drop\",\"tabId\":2}", "tab drag drop")
+  let g = shell_ui::TabDragExtGeometry::{
+    row_w: 244.0, row_h: 36.0, grab_x: 40.0, grab_y: 18.0,
+    active: false, half: false, discarded: false, row_bg: 0x00000000L,
+  }
+  let gj = json_obj_tab_drag_geometry("prepare", 2, g)
+  match json::parse(gj) {
+    Ok(v) => {
+      if jv_str(v, "phase", "") != "prepare" || jv_int(v, "tabId", 0) != 2 ||
+        jv_double_or(v, "rowW", 0.0) != 244.0 || jv_double_or(v, "rowH", 0.0) != 36.0 ||
+        jv_double_or(v, "grabX", 0.0) != 40.0 || jv_double_or(v, "grabY", 0.0) != 18.0 ||
+        jv_str(v, "rowBg", "") != "00000000" {
+        panic("tab drag geometry round-trip mismatch: " + gj)
+      }
+    }
+    Err(_) => panic("tab drag geometry invalid json: " + gj)
+  }
 }
 
 test "outbound json: optional keys are left out, never null" {

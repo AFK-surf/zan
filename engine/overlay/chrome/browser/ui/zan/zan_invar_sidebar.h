@@ -605,6 +605,12 @@ class ZanInvarSidebar : public TabStripModelObserver,
     uint64_t drag_session_seq = 0;
     base::WeakPtr<content::WebContents> source;
     std::optional<gfx::Point> cursor;
+    bool prewarm_card = false;
+    DragCardRowGeometry row_geom;
+    bool row_active = false;
+    bool row_half = false;
+    bool row_discarded = false;
+    std::string row_bg;
     base::DictValue card;
     DragThumbnail thumbnail;
     // Opaque registry key for whichever Browser's MultiContentsView currently
