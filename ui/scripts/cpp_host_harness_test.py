@@ -212,7 +212,7 @@ class _Cas:
         return kind, subprocess.run([exe]).returncode
 
 
-def test_cas_build() -> None:
+def test_cas_build_core_and_shadow() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         t = _Cas(Path(tmp))
         inc = t.root / "inc"
@@ -245,6 +245,23 @@ def test_cas_build() -> None:
         t.write("inc/sub/v.h", "#pragma once\nconstexpr int kV = 9;\n")
         assert t.build(f"-I{inc}", nested, out="bin/nested") == ("miss", 9)
 
+        counts = harness.cas_stats(t.stats)
+        assert (counts["hit"], counts["miss"], counts["bypass"], counts["fail"]) == (5, 7, 0, 0), counts
+        with mock.patch.dict(os.environ, t.env):
+            assert harness.cas_summary(t.stats) == "cpp_cas hit=5 miss=7 bypass=0 fail=0"
+
+
+def test_cas_build_corruption_and_recovery() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        t = _Cas(Path(tmp))
+        inc = t.root / "inc"
+        early = t.root / "early"
+        t.write("inc/val.h", "#pragma once\nconstexpr int kVal = 4;\n")
+        t.write("early/val.h", "#pragma once\nconstexpr int kVal = 5;\n")
+        src = str(t.write("main.cc", '#include "val.h"\nint main() { return kVal; }\n'))
+        shadow_args = (f"-I{early}", f"-I{inc}", src)
+        assert t.build(*shadow_args) == ("miss", 5)
+
         # A broken manifest (bad JSON, or JSON of the wrong shape), a damaged binary, a dependency that is gone:
         # never a hit, and the build still works.
         build = harness._Build(t.cmd(*shadow_args)[0], t.cmd(*shadow_args)[1], None)
@@ -272,6 +289,19 @@ def test_cas_build() -> None:
         assert t.build(*shadow_args) == ("miss", 5)
         assert t.build(*shadow_args) == ("hit", 5)
 
+        # The linker is part of what a build is: another one is another key.
+        with mock.patch.dict(os.environ, t.env):
+            with mock.patch.object(harness, "_linker_identity", return_value={"realpath": "ld-a"}):
+                key_a = build.key()
+            with mock.patch.object(harness, "_linker_identity", return_value={"realpath": "ld-b"}):
+                key_b = build.key()
+        assert key_a != key_b
+
+
+def test_cas_build_uncacheable_and_multi_src() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        t = _Cas(Path(tmp))
+        inc = t.root / "inc"
         # A build that fails is never kept; one that asks __has_include is never cached.
         bad = t.write("bad.cc", "int main() { return undefined_name; }\n")
         assert t.build(str(bad)) == ("fail", -1)
@@ -296,9 +326,18 @@ def test_cas_build() -> None:
         assert t.build(*pair, out="bin/pair") == ("miss", 7)
 
         counts = harness.cas_stats(t.stats)
-        assert (counts["hit"], counts["miss"], counts["bypass"], counts["fail"]) == (11, 15, 3, 3), counts
+        assert (counts["hit"], counts["miss"], counts["bypass"], counts["fail"]) == (1, 2, 3, 3), counts
         with mock.patch.dict(os.environ, t.env):
-            assert harness.cas_summary(t.stats) == "cpp_cas hit=11 miss=15 bypass=3 fail=3"
+            assert harness.cas_summary(t.stats) == "cpp_cas hit=1 miss=2 bypass=3 fail=3"
+
+
+def test_cas_build_bypass_and_cpath() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        t = _Cas(Path(tmp))
+        inc = t.root / "inc"
+        t.write("inc/val.h", "#pragma once\nconstexpr int kVal = 4;\n")
+        src = str(t.write("main.cc", '#include "val.h"\nint main() { return kVal; }\n'))
+        assert t.build(f"-I{inc}", src, out="bin/edge") == ("miss", 4)
 
         # Outside what the cache accounts for: linked libraries, objects, other header search flags, an -I directory
         # outside the repository and the run, environment that adds headers. Built as asked, never kept.
@@ -340,14 +379,6 @@ def test_cas_build() -> None:
                 assert t.build(empty_src, out=f"bin/cpe{n}", extra_env=env) == ("miss", 22), n
             finally:
                 os.chdir(old_cwd)
-
-        # The linker is part of what a build is: another one is another key.
-        with mock.patch.dict(os.environ, t.env):
-            with mock.patch.object(harness, "_linker_identity", return_value={"realpath": "ld-a"}):
-                key_a = build.key()
-            with mock.patch.object(harness, "_linker_identity", return_value={"realpath": "ld-b"}):
-                key_b = build.key()
-        assert key_a != key_b
 
 
 def test_cas_admission() -> None:
@@ -532,14 +563,44 @@ def test_cas_syntax_check_and_explicit_lang() -> None:
                 assert exc.returncode != 0
 
 
+def test_pch_strict_subset_and_cas_isolation() -> None:
+    """Strict-subset PCH accelerates matching C++ TUs, keeps CAS hits valid after PCH deletion, and never hides missing includes."""
+    import shutil
+
+    with tempfile.TemporaryDirectory(prefix="zan_pch_test_") as tmp:
+        t = _Cas(Path(tmp))
+        pch_dir = t.root / "pch"
+        inc_dir = t.root / "inc"
+        t.write("inc/needs_uint.h", "#pragma once\ninline uint32_t need_u() { return 1; }\n")
+        src = str(t.write("tiny.cc", "#include <cstdint>\nint main() { uint32_t x = 0; return (int)x; }\n"))
+        missing_inc = str(t.write("missing_vec.cc", "#include <cstdint>\nint main() { std::vector<int> v{1}; return (int)v.size(); }\n"))
+        non_self_contained = str(t.write("order.cc", '#include "needs_uint.h"\n#include <cstdint>\nint main() { return (int)need_u() - 1; }\n'))
+        pch_env = {harness.PCH_DIR_ENV: str(pch_dir)}
+        with mock.patch.object(harness, "_PCH_PROFILES", (("tiny", ("cstdint",)),)):
+            assert t.build(src, out="bin/tiny", extra_env=pch_env) == ("miss", 0)
+            if harness.is_clang(harness.cxx_compiler()):
+                assert list(pch_dir.glob("*.pch")), "expected PCH artifact for matching <cstdint> TU"
+            # Removing the temporary PCH directory must NOT invalidate the CAS entry (synthetic PCH header/pch are filtered from deps).
+            shutil.rmtree(pch_dir, ignore_errors=True)
+            assert t.build(src, out="bin/tiny", extra_env=pch_env) == ("hit", 0)
+            # Missing <vector> include must still fail even with PCH enabled (strict-subset soundness).
+            assert t.build(missing_inc, out="bin/missing", extra_env=pch_env) == ("fail", -1)
+            # Local header included BEFORE <cstdint> must NOT have <cstdint> pre-injected by PCH (header self-containment).
+            assert t.build(f"-I{inc_dir}", non_self_contained, out="bin/order", extra_env=pch_env) == ("fail", -1)
+
+
 _PARALLEL_COMPILE_SUITES = (
     test_compile_and_run,
-    test_cas_build,
+    test_cas_build_core_and_shadow,
+    test_cas_build_corruption_and_recovery,
+    test_cas_build_uncacheable_and_multi_src,
+    test_cas_build_bypass_and_cpath,
     test_cas_admission,
     test_cas_scratch_file_names_itself,
     test_cas_mock_headers_and_scratch_dirs,
     test_cas_concurrent_writers_and_prune,
     test_cas_syntax_check_and_explicit_lang,
+    test_pch_strict_subset_and_cas_isolation,
 )
 
 
@@ -561,7 +622,7 @@ def main() -> int:
         test_cas_build_disabled_runs_command_as_is()
         for fut in futures:
             fut.result()
-    print("CPP_HOST_HARNESS_TEST_OK (13 suites passed)")
+    print("CPP_HOST_HARNESS_TEST_OK (17 suites passed)")
     return 0
 
 
