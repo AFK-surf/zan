@@ -8,8 +8,31 @@ MOCK = STD_INCLUDES + r"""#include <array>
 #include "chrome/browser/ui/zan/zan_remote_pool.h"
 #define VLOG(x) if (false) std::clog
 #define LOG(x) std::clog
+#define FROM_HERE 0
+template<class T> using raw_ptr = T*;
 namespace base {
 using ReadOnlySharedMemoryRegion = int;
+struct TimeTicks {};
+int Milliseconds(int t) { return t; }
+struct OneShotTimer {
+  bool running = false;
+  int last_delay = -1;
+  std::function<void()> cb;
+  bool IsRunning() const { return running; }
+  template<class T>
+  void Start(int, int ms, T* p, void (T::*fn)()) {
+    running = true;
+    last_delay = ms;
+    cb = [p, fn] { (p->*fn)(); };
+  }
+  void Stop() { running = false; cb = {}; }
+  void Fire() {
+    assert(running && cb);
+    running = false;
+    auto fn = std::exchange(cb, {});
+    fn();
+  }
+};
 struct RepeatingClosure {
   std::function<void()> f;
   void Run() { f(); }
@@ -79,14 +102,37 @@ struct TransferableResource {
 namespace ui {
 struct Compositor;
 struct CompositorObserver {
+  virtual ~CompositorObserver() = default;
   virtual void OnCompositorVisibilityChanged(Compositor*, bool) = 0;
+  virtual void OnCompositingShuttingDown(Compositor*) = 0;
+};
+struct CompositorAnimationObserver {
+  bool check_active_duration = true;
+  void set_check_active_duration(bool v) { check_active_duration = v; }
+  virtual ~CompositorAnimationObserver() = default;
+  virtual void OnAnimationStep(base::TimeTicks) = 0;
   virtual void OnCompositingShuttingDown(Compositor*) = 0;
 };
 struct Compositor {
   CompositorObserver* observer = nullptr;
+  CompositorAnimationObserver* anim_observer = nullptr;
   bool visible = true;
   bool IsVisible() { return visible; }
-  void Show(bool v) { visible = v; observer->OnCompositorVisibilityChanged(this, v); }
+  void Show(bool v) { visible = v; if (observer) observer->OnCompositorVisibilityChanged(this, v); }
+  void AddAnimationObserver(CompositorAnimationObserver* o) {
+    assert(!anim_observer);
+    anim_observer = o;
+  }
+  void RemoveAnimationObserver(CompositorAnimationObserver* o) {
+    assert(anim_observer == o);
+    anim_observer = nullptr;
+  }
+  void Step() {
+    if (auto* o = anim_observer) o->OnAnimationStep({});
+  }
+  void ShutdownAnimation() {
+    if (auto* o = anim_observer) o->OnCompositingShuttingDown(this);
+  }
 };
 struct LayerSolidColor {};
 struct LayerWithExternalTexture {
@@ -136,39 +182,90 @@ struct RailPresentation {
   bool DeferRelease(Lease) { return false; }
 };
 @STRUCTS@
-struct RemoteHost {
+struct RemoteHost : public ui::CompositorAnimationObserver {
+  static constexpr int kVsyncFallbackMs = 16;
+  RemoteHost() { set_check_active_duration(false); }
+  ~RemoteHost() override { DetachVsync(); }
   uint64_t epoch_ = 1;
   std::map<unsigned, Surface> surfaces_;
-  struct Channel { bool IsLost() { return false; } } channel;
+  struct Channel { bool lost = false; bool IsLost() { return lost; } } channel;
   Channel* channel_ = &channel;
   struct Api {
-    int retired = 0, resized = 0;
+    int retired = 0, resized = 0, invalidated = 0, ticked = 0;
+    std::function<void(int)> on_invalidate;
+    std::function<void()> on_tick;
     void retire(Lease, int) { ++retired; }
     bool resize(int, int, int, float) { ++resized; return true; }
     bool resize_region(int, int, int, float, ZanRemoteRegion) { return false; }
-    void invalidate(int) {}
+    void invalidate(int id) { ++invalidated; if (on_invalidate) on_invalidate(id); }
+    void tick(double) { ++ticked; if (on_tick) on_tick(); }
   };
   std::unique_ptr<Api> api_ = std::make_unique<Api>();
   Api& api = *api_;
   bool receipts_ = true;
+  bool pacing_settling_ = false;
+  bool in_tick_ = false;
+  bool immediate_wake_ = false;
+  bool vsync_wake_ = false;
+  raw_ptr<ui::Compositor> vsync_compositor_ = nullptr;
+  base::OneShotTimer timer_;
+  int& delay = timer_.last_delay;
+  int ticks = 0;
+  bool next_draw_unverified = false;
   std::vector<Reply> sent;
-  int delay = -1;
+  std::vector<std::pair<Reply, gpu::SyncToken>> pending_verifies;
   bool CreateBuffer(Surface&, Pool::Buffer& buffer) {
     buffer.image = std::make_shared<Texture>();
     return true;
   }
   void Send(Action action, Lease key, Pool::Buffer* buffer, int, bool retire = false) {
     assert((action == Action::kUnbind) == !buffer);
-    sent.push_back({key, action, buffer ? buffer->id : 0, retire});
+    Reply reply{key, action, buffer ? buffer->id : 0, retire};
+    sent.push_back(reply);
+    if (action == Action::kDraw && next_draw_unverified) {
+      next_draw_unverified = false;
+      buffer->token = {-int(key.serial)};
+      StartVerify(reply, buffer->token);
+    }
+  }
+  void DispatchVerify(Reply reply, gpu::SyncToken token) {
+    pending_verifies.emplace_back(reply, token);
+  }
+  void Tick() {
+    DetachVsync();
+    timer_.Stop();
+    ++ticks;
+    bool can_tick = false;
+    for (auto& [id, s] : surfaces_)
+      can_tick |= s.Showing() && !s.NeedsBind() && !s.flow.busy();
+    if (!can_tick)
+      return;
+    immediate_wake_ = false;
+    vsync_wake_ = false;
+    in_tick_ = true;
+    api_->tick(0);
+    in_tick_ = false;
+    if (vsync_wake_) {
+      bool any_busy = false;
+      for (const auto& [id, s] : surfaces_)
+        any_busy |= s.flow.busy();
+      if (!any_busy)
+        ScheduleVsync(FindVisibleCompositor());
+    }
   }
   void Lost() { assert(false); }
-  void Schedule(int d = 8) { delay = d; }
   @METHODS@
 };
 @PEEK@
 int main() {
   TestPeekReplacementBeforeCommit();
   TestScanoutPressure();
+  TestWakeSchedulesZeroDelay();
+  TestParallelVerifyBeforeDone();
+  TestDoneBeforeParallelVerifyAndStaleDiscard();
+  TestVsyncPacingIdleDetachAndFailOpen();
+  TestBusyKeypressWakeDoesNotFreeze();
+  TestContinuousPionAnimationVsyncNoFreeze();
   RemoteHost h;
   Surface& s = h.surfaces_[1];
   int wakes = 0;
@@ -252,8 +349,24 @@ if __name__ == "__main__":
     structs = "\n".join(extract_braced(src, sig) + ";" for sig in
                         ("struct Reply", "struct Surface"))
     structs = structs.replace(extract_braced(src, "void Shade("), "void Shade(uint8_t) {}")
-    methods = "\n".join(extract_braced(src, sig) for sig in
-                        ("void Watch(", "Surface* ForReply(", "void Rebind(", "void SubmitNext(", "void Resolve(", "void Release(uint64_t"))
+    methods = "\n".join(extract_braced(src, sig) for sig in (
+        "static void Wake(",
+        "void Schedule(",
+        "ui::Compositor* FindVisibleCompositor(",
+        "void DetachVsync(",
+        "void ScheduleVsync(",
+        "void OnAnimationStep(",
+        "void OnCompositingShuttingDown(ui::Compositor* compositor)",
+        "void StartVerify(",
+        "void OnSyncTokenVerified(",
+        "void HandleDone(",
+        "void Watch(",
+        "Surface* ForReply(",
+        "void Rebind(",
+        "void SubmitNext(",
+        "void Resolve(",
+        "void Release(uint64_t",
+    ))
     peek = Path(__file__).with_name("fixtures") / "zan_remote_gpu_host_test.cc"
     code = MOCK.replace("@STRUCTS@", structs).replace("@METHODS@", methods)
     compile_and_run(code.replace("@PEEK@", peek.read_text(encoding="utf-8")),

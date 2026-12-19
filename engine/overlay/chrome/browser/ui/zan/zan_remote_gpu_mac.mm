@@ -35,6 +35,7 @@
 #include "gpu/ipc/common/zan/zan_shared_image.h"
 #include "mojo/public/cpp/bindings/receiver_set.h"
 #include "ui/compositor/compositor.h"
+#include "ui/compositor/compositor_animation_observer.h"
 #include "ui/compositor/compositor_observer.h"
 #include "ui/compositor/layer_solid_color.h"
 #include "ui/compositor/layer_with_external_texture.h"
@@ -218,6 +219,24 @@ struct Surface final : public ui::CompositorObserver {
   Pool pool;
   std::unique_ptr<RailPresentation> watch;
 
+  struct DrawVerify {
+    Lease key = {};
+    uint64_t buffer_id = 0;
+    gpu::SyncToken token = {};
+    bool active = false;
+    bool verified = false;
+    bool done = false;
+    bool success = false;
+    bool settling = false;
+
+    bool Matches(Lease k, uint64_t id) const {
+      return active && buffer_id == id && key.epoch == k.epoch &&
+             key.generation == k.generation && key.serial == k.serial &&
+             key.surface == k.surface && key.slot == k.slot;
+    }
+  };
+  DrawVerify draw_verify;
+
   base::RepeatingClosure wake;
   base::ScopedObservation<ui::Compositor, ui::CompositorObserver> visibility{this};
 
@@ -310,12 +329,16 @@ struct Surface final : public ui::CompositorObserver {
 
 class RemoteHost final : public gpu::mojom::ZanFrameClient,
                       public gpu::GpuChannelLostObserver,
-                      public viz::ContextLostObserver {
+                      public viz::ContextLostObserver,
+                      public ui::CompositorAnimationObserver {
  public:
   static RemoteHost& Get() {
     static base::NoDestructor<RemoteHost> instance;
     return *instance;
   }
+
+  RemoteHost() { set_check_active_duration(false); }
+  ~RemoteHost() override { DetachVsync(); }
 
   const ZanRemoteApi* Start() {
     auto path = base::apple::OuterBundlePath().AppendASCII(
@@ -365,7 +388,7 @@ class RemoteHost final : public gpu::mojom::ZanFrameClient,
           base::BindRepeating(&RemoteHost::Schedule, base::Unretained(this),
                               0));
     }
-    Schedule();
+    Schedule(0);
   }
 
   bool Presented(int id) const {
@@ -414,13 +437,70 @@ class RemoteHost final : public gpu::mojom::ZanFrameClient,
     }
   }
 
+  static constexpr int kVsyncFallbackMs = 16;
+
   static void Wake(void* context) {
-    static_cast<RemoteHost*>(context)->Schedule();
+    auto* self = static_cast<RemoteHost*>(context);
+    if (self->pacing_settling_)
+      return;
+    if (self->in_tick_) {
+      self->vsync_wake_ = true;
+      return;
+    }
+    self->immediate_wake_ = true;
+    self->Schedule(0);
   }
 
   void Schedule(int delay = 8) {
     if (!delay || !timer_.IsRunning())
       timer_.Start(FROM_HERE, base::Milliseconds(delay), this, &RemoteHost::Tick);
+  }
+
+  ui::Compositor* FindVisibleCompositor(Surface* preferred = nullptr) {
+    if (preferred) {
+      if (auto* c = preferred->layer.GetCompositor(); c && c->IsVisible())
+        return c;
+    }
+    for (auto& [id, s] : surfaces_) {
+      if (s.Showing()) {
+        if (auto* c = s.layer.GetCompositor(); c && c->IsVisible())
+          return c;
+      }
+    }
+    return nullptr;
+  }
+
+  void DetachVsync() {
+    if (!vsync_compositor_)
+      return;
+    vsync_compositor_->RemoveAnimationObserver(this);
+    vsync_compositor_ = nullptr;
+  }
+
+  void ScheduleVsync(ui::Compositor* compositor) {
+    if (compositor && compositor->IsVisible()) {
+      if (vsync_compositor_ != compositor) {
+        DetachVsync();
+        vsync_compositor_ = compositor;
+        vsync_compositor_->AddAnimationObserver(this);
+      }
+    } else {
+      DetachVsync();
+    }
+    Schedule(kVsyncFallbackMs);
+  }
+
+  void OnAnimationStep(base::TimeTicks) override {
+    DetachVsync();
+    timer_.Stop();
+    Tick();
+  }
+
+  void OnCompositingShuttingDown(ui::Compositor* compositor) override {
+    if (compositor != vsync_compositor_)
+      return;
+    DetachVsync();
+    Schedule(0);
   }
 
   void Rebind(Surface& s, int id, bool show) {
@@ -447,6 +527,8 @@ class RemoteHost final : public gpu::mojom::ZanFrameClient,
   }
 
   void Tick() {
+    DetachVsync();
+    timer_.Stop();
     if (channel_ && channel_->IsLost()) {
       Lost();
       return;
@@ -492,9 +574,20 @@ class RemoteHost final : public gpu::mojom::ZanFrameClient,
       }
       return;
     }
+    immediate_wake_ = false;
+    vsync_wake_ = false;
+    in_tick_ = true;
     api_->tick(NSProcessInfo.processInfo.systemUptime * 1000);
+    in_tick_ = false;
     for (auto key : std::exchange(skipped_, {}))
       api_->retire(key, 0);
+    if (vsync_wake_) {
+      bool any_busy = false;
+      for (const auto& [id, s] : surfaces_)
+        any_busy |= s.flow.busy();
+      if (!any_busy)
+        ScheduleVsync(FindVisibleCompositor());
+    }
   }
 
   void Connected(uint64_t epoch, scoped_refptr<gpu::GpuChannelHost> channel) {
@@ -507,7 +600,7 @@ class RemoteHost final : public gpu::mojom::ZanFrameClient,
     }
     channel_ = std::move(channel);
     images_ = channel_->CreateClientSharedImageInterface();
-    Schedule();
+    Schedule(0);
   }
 
   void OnGpuChannelLost() override {
@@ -522,6 +615,10 @@ class RemoteHost final : public gpu::mojom::ZanFrameClient,
 
   void Lost() {
     ++epoch_;
+    DetachVsync();
+    in_tick_ = false;
+    immediate_wake_ = false;
+    vsync_wake_ = false;
     if (provider_) {
       provider_->RemoveObserver(this);
       provider_.reset();
@@ -536,6 +633,7 @@ class RemoteHost final : public gpu::mojom::ZanFrameClient,
       s.binding = {};
       s.pool.Clear();
       s.flow = {};
+      s.draw_verify = {};
       s.resizing = false;
       s.dirty = true;
       s.unbinding = false;
@@ -646,8 +744,8 @@ class RemoteHost final : public gpu::mojom::ZanFrameClient,
     f->surface = key.surface;
     f->slot = key.slot;
     f->packet = std::move(packet);
-    replies_.Add(this, f->client.InitWithNewPipeAndPassReceiver(),
-                 Reply{key, action, buffer ? buffer->id : 0, retire_on_release});
+    Reply reply{key, action, buffer ? buffer->id : 0, retire_on_release};
+    replies_.Add(this, f->client.InitWithNewPipeAndPassReceiver(), reply);
     if (action == Action::kUnbind) {
       // Unbind only touches encoder state, never a consumer's mailbox.
       channel_->SubmitZanFrame(std::move(f), {});
@@ -658,6 +756,13 @@ class RemoteHost final : public gpu::mojom::ZanFrameClient,
       deps.push_back(buffer->token);
     buffer->token = channel_->SubmitZanFrame(std::move(f), std::move(deps));
     buffer->image->UpdateDestructionSyncToken(buffer->token);
+    if (action == Action::kDraw) {
+      if (!buffer->token.verified_flush()) {
+        StartVerify(reply, buffer->token);
+      } else if (auto* surface = ForReply(reply)) {
+        surface->draw_verify = {};
+      }
+    }
   }
 
   Surface* ForReply(Reply reply) {
@@ -670,9 +775,56 @@ class RemoteHost final : public gpu::mojom::ZanFrameClient,
     return &it->second;
   }
 
-  void Done(bool success, bool settling) override {
-    Reply reply = replies_.current_context();
-    replies_.Remove(replies_.current_receiver());
+  void DispatchVerify(Reply reply, gpu::SyncToken token) {
+    // Verification may issue synchronous IPC. Never block the UI on it.
+    base::ThreadPool::PostTaskAndReplyWithResult(
+        FROM_HERE, {base::MayBlock(), base::TaskPriority::USER_BLOCKING},
+        base::BindOnce([](scoped_refptr<gpu::SharedImageInterface> images,
+                          gpu::SyncToken sync) {
+          images->VerifySyncToken(sync);
+          return sync;
+        }, images_, token),
+        base::BindOnce(&RemoteHost::OnSyncTokenVerified,
+                       base::Unretained(this), reply));
+  }
+
+  void StartVerify(Reply reply, gpu::SyncToken token) {
+    auto* surface = ForReply(reply);
+    if (!surface)
+      return;
+    surface->draw_verify = {reply.key, reply.buffer_id, token, true, false,
+                            false, false, false};
+    DispatchVerify(reply, token);
+  }
+
+  void OnSyncTokenVerified(Reply reply, gpu::SyncToken token) {
+    if (reply.key.epoch != epoch_)
+      return;
+    if (!channel_ || channel_->IsLost()) {
+      if (channel_)
+        Lost();
+      return;
+    }
+    auto* surface = ForReply(reply);
+    if (!surface || !surface->draw_verify.Matches(reply.key, reply.buffer_id))
+      return;
+    auto* buffer = surface->pool.FindInUse(reply.buffer_id, reply.key);
+    if (!buffer) {
+      surface->draw_verify = {};
+      return;
+    }
+    surface->draw_verify.token = token;
+    surface->draw_verify.verified = true;
+    buffer->token = token;
+    if (!surface->draw_verify.done)
+      return;
+    const bool success = surface->draw_verify.success;
+    const bool settling = surface->draw_verify.settling;
+    surface->draw_verify = {};
+    Resolve(reply, success, settling, token);
+  }
+
+  void HandleDone(Reply reply, bool success, bool settling) {
     auto key = reply.key;
     auto* surface = ForReply(reply);
     if (!surface)
@@ -684,20 +836,39 @@ class RemoteHost final : public gpu::mojom::ZanFrameClient,
         return;
       token = buffer->token;
     }
-    if (success && reply.action == Action::kDraw && !token.verified_flush()) {
-      // Verification may issue synchronous IPC. Never block the UI on it.
-      base::ThreadPool::PostTaskAndReplyWithResult(
-          FROM_HERE, {base::MayBlock(), base::TaskPriority::USER_BLOCKING},
-          base::BindOnce([](scoped_refptr<gpu::SharedImageInterface> images,
-                            gpu::SyncToken sync) {
-            images->VerifySyncToken(sync);
-            return sync;
-          }, images_, token),
-          base::BindOnce(&RemoteHost::Resolve, base::Unretained(this), reply,
-                         true, settling));
-      return;
+    if (reply.action == Action::kDraw) {
+      if (!success) {
+        surface->draw_verify = {};
+        Resolve(reply, false, settling, token);
+        return;
+      }
+      if (surface->draw_verify.Matches(key, reply.buffer_id)) {
+        if (surface->draw_verify.verified) {
+          token = surface->draw_verify.token;
+          surface->draw_verify = {};
+          Resolve(reply, true, settling, token);
+          return;
+        }
+        surface->draw_verify.done = true;
+        surface->draw_verify.success = true;
+        surface->draw_verify.settling = settling;
+        return;
+      }
+      if (!token.verified_flush()) {
+        StartVerify(reply, token);
+        surface->draw_verify.done = true;
+        surface->draw_verify.success = true;
+        surface->draw_verify.settling = settling;
+        return;
+      }
     }
     Resolve(reply, success, settling, token);
+  }
+
+  void Done(bool success, bool settling) override {
+    Reply reply = replies_.current_context();
+    replies_.Remove(replies_.current_receiver());
+    HandleDone(reply, success, settling);
   }
 
   void Resolve(Reply reply, bool success, bool settling, gpu::SyncToken token) {
@@ -716,6 +887,7 @@ class RemoteHost final : public gpu::mojom::ZanFrameClient,
       s.unbinding = false;
       s.binding = {};
       s.pool.Clear();
+      s.draw_verify = {};
     } else if (action == Action::kRelease) {
       if (!s.pool.ReleaseBuffer(buffer_id, key, token))
         return;
@@ -771,12 +943,19 @@ class RemoteHost final : public gpu::mojom::ZanFrameClient,
                 << " generation=" << key.generation << " serial=" << key.serial
                 << " surface=" << key.surface << " slot=" << key.slot
                 << " target=" << s.frame_target.ToString();
-        if (settling)
+        if (settling) {
+          pacing_settling_ = true;
           api_->invalidate(key.surface);
+          pacing_settling_ = false;
+          ScheduleVsync(FindVisibleCompositor(&s));
+        }
       }
       SubmitNext(s);
     }
-    Schedule(s.NeedsBind() ? 0 : 8);
+    if (s.NeedsBind() || immediate_wake_)
+      Schedule(0);
+    else if (vsync_wake_)
+      ScheduleVsync(FindVisibleCompositor(&s));
   }
 
   void Release(uint64_t buffer_id, Lease key, Image image,
@@ -813,6 +992,11 @@ class RemoteHost final : public gpu::mojom::ZanFrameClient,
   bool connecting_ = false;
   bool receipts_ = false;
   bool lazy_boost_css_ = false;
+  bool pacing_settling_ = false;
+  bool in_tick_ = false;
+  bool immediate_wake_ = false;
+  bool vsync_wake_ = false;
+  raw_ptr<ui::Compositor> vsync_compositor_ = nullptr;
   base::OneShotTimer timer_;
 };
 }  // namespace
