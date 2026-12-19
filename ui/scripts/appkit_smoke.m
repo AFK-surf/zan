@@ -233,7 +233,7 @@ int main(int argc, const char **argv) {
     }
     const uint32_t expected_caps =
         ZAN_INVAR_CAP_OVERLAY_DELTA | ZAN_INVAR_CAP_SITE_ICON |
-        ZAN_INVAR_CAP_PRESENT_NOW;
+        ZAN_INVAR_CAP_PRESENT_NOW | ZAN_INVAR_CAP_OMNIBOX_DELTA;
     if ((caps_fn() & expected_caps) != expected_caps) {
       fprintf(stderr, "FAIL: zan_invar_capabilities()=0x%x missing expected 0x%x\n",
               caps_fn(), expected_caps);

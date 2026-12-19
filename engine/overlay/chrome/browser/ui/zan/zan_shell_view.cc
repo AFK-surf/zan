@@ -370,6 +370,17 @@ bool ZanShellView::IsEmptyNtpShowing() const {
   return empty_ntp_ && empty_ntp_->IsShowing();
 }
 
+bool ZanShellView::CanPushOverlayOmniboxDelta() const {
+  return overlay_ && overlay_->CanPushOmniboxDelta() && !IsEmptyNtpShowing();
+}
+
+void ZanShellView::NotifyOverlayOmniboxUpdated(
+    const base::DictValue& omnibox_dict) {
+  if (overlay_) {
+    overlay_->PushInvarOmniboxDeltaOnly(omnibox_dict);
+  }
+}
+
 void ZanShellView::NotifyOverlaySnapshotUpdated(
     const base::DictValue& base_snapshot,
     bool omnibox_only) {

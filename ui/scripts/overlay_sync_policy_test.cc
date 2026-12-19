@@ -5,13 +5,16 @@
 #include <cstdint>
 #include <cstdio>
 
+#include "chrome/browser/ui/zan/zan_invar_abi.h"
 #include "chrome/browser/ui/zan/zan_omnibox_policy.h"
 
 namespace {
 
+using zan::OverlayOmniboxPushMode;
 using zan::OverlayOpenPushMode;
 using zan::OverlaySnapshotUpdateKind;
 using zan::OverlaySyncState;
+using zan::PlanSidebarOmniboxDispatch;
 using zan::ShouldDeliverOmniboxPostTask;
 using zan::ShouldInvalidateOverlayBase;
 
@@ -173,6 +176,74 @@ void TestWarmHiddenOverlayReclaimDelayBounds() {
   static_assert(zan::kZanHiddenOverlayReclaimDelaySeconds <= 300);
 }
 
+void TestOmniboxDeltaDispatchCapabilityAndFallback() {
+  static_assert(ZAN_INVAR_CAP_OMNIBOX_DELTA == (1u << 7));
+
+  struct FakeSidebarHost {
+    OverlaySyncState sync;
+    uint32_t caps = 0;
+    bool overlay_showing = false;
+    bool empty_ntp_showing = false;
+    bool popup_active = false;
+    int build_snapshot_calls = 0;
+    int omnibox_delta_calls = 0;
+
+    void DispatchOmniboxUpdate() {
+      const bool has_cap = (caps & ZAN_INVAR_CAP_OMNIBOX_DELTA) != 0;
+      const OverlayOmniboxPushMode mode = PlanSidebarOmniboxDispatch(
+          overlay_showing, empty_ntp_showing, popup_active, sync, has_cap);
+      if (mode == OverlayOmniboxPushMode::kOmniboxDeltaOnly) {
+        ++omnibox_delta_calls;
+      } else if (mode == OverlayOmniboxPushMode::kFullSnapshot) {
+        ++build_snapshot_calls;
+      }
+    }
+  };
+
+  // 1) With ZAN_INVAR_CAP_OMNIBOX_DELTA + synced visible overlay: zero BuildSnapshot calls.
+  FakeSidebarHost host;
+  host.caps = ZAN_INVAR_CAP_OVERLAY_DELTA | ZAN_INVAR_CAP_OMNIBOX_DELTA;
+  host.sync.MarkBaseSynced();
+  host.overlay_showing = true;
+  host.DispatchOmniboxUpdate();
+  assert(host.omnibox_delta_calls == 1);
+  assert(host.build_snapshot_calls == 0);
+
+  // 2) Legacy UI without ZAN_INVAR_CAP_OMNIBOX_DELTA: falls back to full BuildSnapshot.
+  host.caps = ZAN_INVAR_CAP_OVERLAY_DELTA;
+  host.DispatchOmniboxUpdate();
+  assert(host.omnibox_delta_calls == 1);
+  assert(host.build_snapshot_calls == 1);
+
+  // 3) Unsynced base snapshot: falls back to full BuildSnapshot even with capability.
+  host.caps = ZAN_INVAR_CAP_OMNIBOX_DELTA;
+  host.sync.Reset();
+  host.DispatchOmniboxUpdate();
+  assert(host.omnibox_delta_calls == 1);
+  assert(host.build_snapshot_calls == 2);
+
+  // 4) Active popup menu on overlay: falls back to full path to preserve popup_owner_ checks.
+  host.sync.MarkBaseSynced();
+  host.popup_active = true;
+  host.DispatchOmniboxUpdate();
+  assert(host.omnibox_delta_calls == 1);
+  assert(host.build_snapshot_calls == 3);
+
+  // 5) Empty NTP showing: falls back to full path so NTP receives the snapshot.
+  host.popup_active = false;
+  host.empty_ntp_showing = true;
+  host.DispatchOmniboxUpdate();
+  assert(host.omnibox_delta_calls == 1);
+  assert(host.build_snapshot_calls == 4);
+
+  // 6) Neither overlay nor empty NTP showing: skip completely (zero calls).
+  host.overlay_showing = false;
+  host.empty_ntp_showing = false;
+  host.DispatchOmniboxUpdate();
+  assert(host.omnibox_delta_calls == 1);
+  assert(host.build_snapshot_calls == 4);
+}
+
 }  // namespace
 
 int main() {
@@ -185,6 +256,7 @@ int main() {
   TestResetForcesFullSnapshotOnRecreate();
   TestOmniboxPostTaskGenerationFence();
   TestWarmHiddenOverlayReclaimDelayBounds();
+  TestOmniboxDeltaDispatchCapabilityAndFallback();
   std::printf("OVERLAY_SYNC_POLICY_TEST_PASS\n");
   return 0;
 }

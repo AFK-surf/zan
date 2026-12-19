@@ -1111,6 +1111,7 @@ fn sj_parse_update_status(j : SnapJson) -> UpdateStatusState {
 pub enum SnapshotPacket {
   OverlayDelta(OverlayState)
   PopupDelta(PopupMenuState)
+  OmniboxDelta(Int, String, Array[OmniMatchItem])
   FullSnapshot(SidebarSnapshot)
   Invalid
 }
@@ -1138,6 +1139,8 @@ pub fn parse_snapshot_packet(raw : String) -> SnapshotPacket {
   let mut popup_closed = None
   let mut popup_surface = None
   let mut is_ov_only = false
+  let mut is_omni_only = false
+  let mut has_omnibox = false
   let mut window_id = ""
   let mut active_profile_id = ""
   let mut active_space_id = ""
@@ -1201,6 +1204,7 @@ pub fn parse_snapshot_packet(raw : String) -> SnapshotPacket {
   let mut shortcuts : Option[Array[(String, String)]] = None
   while sj_next_key(j) {
     if sj_key_eq(j, "overlayOnly") { is_ov_only = sj_read_bool(j, false) }
+    else if sj_key_eq(j, "omniboxOnly") { is_omni_only = sj_read_bool(j, false) }
     else if sj_key_eq(j, "tabs") { tabs = sj_parse_tabs(j) }
     else if sj_key_eq(j, "windowId") { window_id = sj_read_str(j, "") }
     else if sj_key_eq(j, "activeProfileId") { active_profile_id = sj_read_str(j, "") }
@@ -1276,6 +1280,7 @@ pub fn parse_snapshot_packet(raw : String) -> SnapshotPacket {
       omnibox_query = ""
       omnibox_matches = []
       if sj_begin_object(j) {
+        has_omnibox = true
         while sj_next_key(j) {
           if sj_key_eq(j, "seq") { omnibox_seq = sj_read_int(j, 0) }
           else if sj_key_eq(j, "query") { omnibox_query = sj_read_str(j, "") }
@@ -1302,6 +1307,10 @@ pub fn parse_snapshot_packet(raw : String) -> SnapshotPacket {
     else { sj_skip(j) }
   }
   if j.failed || json::finish(j.r, Ok(())) is Err(_) { return SnapshotPacket::Invalid }
+  if is_omni_only {
+    if !has_omnibox { return SnapshotPacket::Invalid }
+    return SnapshotPacket::OmniboxDelta(omnibox_seq, omnibox_query, omnibox_matches)
+  }
   if overlay.open && overlay.intent == "popup" {
     guard popup_surface is Some(menu) && menu.generation == overlay.seq else { return SnapshotPacket::Invalid }
     if is_ov_only { return SnapshotPacket::PopupDelta(menu) }
@@ -2927,6 +2936,50 @@ pub fn SidebarStore::apply_overlay_only(self : SidebarStore, ov : OverlayState) 
       zan_space_edit_drop(self, "settings")
       set_field_if_changed(self.rename_profile_field, "")
       self.omnibox_active.v = false
+      self.omnibox_result_seq.set(0)
+      self.omnibox_result_query.set("")
+      if self.omnibox_matches.untracked().length() > 0 {
+        self.omnibox_matches.set([])
+      }
+    }
+  })
+}
+
+pub fn SidebarStore::apply_omnibox_only(
+  self : SidebarStore,
+  seq : Int,
+  query : String,
+  matches : Array[OmniMatchItem],
+) -> Unit {
+  signals::batch(fn() -> Unit {
+    if seq > 0 {
+      zan_observe_window_omnibox_seq(self.snapshot.untracked().window_id, seq)
+    }
+    if !self.overlay_open.untracked() {
+      self.omnibox_active.v = false
+      if self.omnibox_result_seq.untracked() != 0 {
+        self.omnibox_result_seq.set(0)
+        self.omnibox_result_query.set("")
+        if self.omnibox_matches.untracked().length() > 0 {
+          self.omnibox_matches.set([])
+        }
+      }
+      return
+    }
+    if seq > 0 {
+      let cur_res_seq = self.omnibox_result_seq.untracked()
+      let expected_req = self.omnibox_req_seq.v
+      let seq_ok = if expected_req > 0 {
+        self.omnibox_active.v && seq == expected_req
+      } else {
+        seq >= cur_res_seq
+      }
+      if seq_ok {
+        self.omnibox_result_seq.set(seq)
+        self.omnibox_result_query.set(query)
+        self.omnibox_matches.set(matches)
+      }
+    } else if self.omnibox_result_seq.untracked() != 0 {
       self.omnibox_result_seq.set(0)
       self.omnibox_result_query.set("")
       if self.omnibox_matches.untracked().length() > 0 {

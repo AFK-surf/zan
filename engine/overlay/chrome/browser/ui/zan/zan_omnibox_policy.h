@@ -173,6 +173,12 @@ enum class OverlayOpenPushMode {
   kDeltaOnly,
 };
 
+enum class OverlayOmniboxPushMode {
+  kSkip,
+  kFullSnapshot,
+  kOmniboxDeltaOnly,
+};
+
 // Keep up to `kMaxWarmHiddenOverlays` hidden overlay swapchains warm for 120s
 // before idle teardown (surface-pool pressure still reclaims immediately via
 // `ZanOverlayWidget::ReclaimOneHiddenOverlay()`).
@@ -227,7 +233,36 @@ struct OverlaySyncState {
     }
     return OverlayOpenPushMode::kFullSnapshot;
   }
+
+  OverlayOmniboxPushMode PlanOmniboxPush(bool overlay_showing,
+                                         bool has_omnibox_delta_cap) const {
+    if (!overlay_showing) {
+      return OverlayOmniboxPushMode::kSkip;
+    }
+    if (base_synced && has_omnibox_delta_cap) {
+      return OverlayOmniboxPushMode::kOmniboxDeltaOnly;
+    }
+    return OverlayOmniboxPushMode::kFullSnapshot;
+  }
 };
+
+// Decides whether an omnibox result update from `ZanInvarSidebar` can skip
+// `BuildSnapshot()` completely and push only `{"omniboxOnly":true,"omnibox":{...}}`.
+inline OverlayOmniboxPushMode PlanSidebarOmniboxDispatch(
+    bool overlay_showing,
+    bool empty_ntp_showing,
+    bool popup_active,
+    const OverlaySyncState& overlay_sync_state,
+    bool has_omnibox_delta_cap) {
+  if (!overlay_showing && !empty_ntp_showing) {
+    return OverlayOmniboxPushMode::kSkip;
+  }
+  if (overlay_showing && !empty_ntp_showing && !popup_active) {
+    return overlay_sync_state.PlanOmniboxPush(/*overlay_showing=*/true,
+                                              has_omnibox_delta_cap);
+  }
+  return OverlayOmniboxPushMode::kFullSnapshot;
+}
 
 inline constexpr size_t kMaxEmptyQueryTopSites = 8;
 

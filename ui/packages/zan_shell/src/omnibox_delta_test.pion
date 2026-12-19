@@ -1,0 +1,134 @@
+// Unit tests for lightweight `{"omniboxOnly":true,"omnibox":{...}}` delta decoding
+// and `SidebarStore::apply_omnibox_only` isolation (never touches sidebar/tab signals).
+
+import "signals"
+
+test "parse_snapshot_packet decodes OmniboxDelta including escaped keys and rejects malformed payloads" {
+  let valid = "{\"omniboxOnly\":true,\"omnibox\":{\"seq\":42,\"query\":\"zan\",\"matches\":[{\"category\":\"history\",\"title\":\"Zan Browser\",\"url\":\"https://zan.example/\",\"subtitle\":\"zan.example\",\"fillIntoEdit\":\"https://zan.example/\",\"relevance\":1200}]}}"
+  match parse_snapshot_packet(valid) {
+    SnapshotPacket::OmniboxDelta(seq, query, matches) => {
+      debug_assert(seq == 42 && query == "zan", "seq and query decoded")
+      debug_assert(matches.length() == 1 && matches[0].title == "Zan Browser" && matches[0].url == "https://zan.example/", "match decoded")
+    }
+    _ => debug_assert(false, "valid omniboxOnly payload must decode as OmniboxDelta")
+  }
+
+  let escaped = "{\"omnib\\u006fxOnly\":true,\"omnibox\":{\"seq\":7,\"query\":\"hi\",\"matches\":[]}}"
+  match parse_snapshot_packet(escaped) {
+    SnapshotPacket::OmniboxDelta(seq, query, matches) => {
+      debug_assert(seq == 7 && query == "hi" && matches.length() == 0, "escaped omniboxOnly decodes OmniboxDelta")
+    }
+    _ => debug_assert(false, "escaped omniboxOnly key must decode as OmniboxDelta")
+  }
+
+  // Missing or non-object `omnibox` field must be rejected as Invalid.
+  match parse_snapshot_packet("{\"omniboxOnly\":true}") {
+    SnapshotPacket::Invalid => ()
+    _ => debug_assert(false, "omniboxOnly without omnibox object must return Invalid")
+  }
+  match parse_snapshot_packet("{\"omniboxOnly\":true,\"omnibox\":null}") {
+    SnapshotPacket::Invalid => ()
+    _ => debug_assert(false, "omniboxOnly with null omnibox must return Invalid")
+  }
+  // Truncated / trailing garbage must return Invalid.
+  match parse_snapshot_packet("{\"omniboxOnly\":true,\"omnibox\":{\"seq\":5,\"query\":\"ab") {
+    SnapshotPacket::Invalid => ()
+    _ => debug_assert(false, "truncated omniboxOnly must return Invalid")
+  }
+  match parse_snapshot_packet("{\"omniboxOnly\":true,\"omnibox\":{\"seq\":5}} trailing") {
+    SnapshotPacket::Invalid => ()
+    _ => debug_assert(false, "trailing garbage after omniboxOnly must return Invalid")
+  }
+}
+
+test "SidebarStore::apply_omnibox_only updates omnibox signals without touching tabs, spaces, folders, or snapshot_rev" {
+  with_zan_test_globals(fn() {
+    let store = SidebarStore::new(17099, fn(_, _) { () }, fn(_, _, _, _) { () })
+    let base = "{\"windowId\":\"w-omni-delta\",\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp1\",\"activeTabId\":11,\"activeUrl\":\"https://keep.test/\",\"spaces\":[{\"id\":\"sp1\",\"name\":\"Main\",\"profileId\":\"Default\"}],\"folders\":[{\"id\":\"f1\",\"name\":\"Docs\",\"spaceId\":\"sp1\"}],\"tabs\":[{\"id\":11,\"title\":\"Keep Me\",\"url\":\"https://keep.test/\",\"spaceId\":\"sp1\"}],\"overlay\":{\"open\":true,\"seq\":3,\"intent\":\"newTab\",\"scope\":\"all\",\"initialQuery\":\"\"}}"
+    store.apply_snapshot(parse_snapshot_json(base))
+
+    let snap_runs = signals::ref_new(0)
+    let tab_runs = signals::ref_new(0)
+    let space_runs = signals::ref_new(0)
+    let rev_runs = signals::ref_new(0)
+    let omni_runs = signals::ref_new(0)
+    let snap_obs = signals::computed(fn(_prev : Option[Int]) -> Int {
+      let _ = store.snapshot.get()
+      snap_runs.v = snap_runs.v + 1
+      snap_runs.v
+    })
+    let tab_obs = signals::computed(fn(_prev : Option[Int]) -> Int {
+      let _ = store.active_tab_id.get()
+      tab_runs.v = tab_runs.v + 1
+      tab_runs.v
+    })
+    let space_obs = signals::computed(fn(_prev : Option[Int]) -> Int {
+      let _ = store.active_space_id.get()
+      space_runs.v = space_runs.v + 1
+      space_runs.v
+    })
+    let rev_obs = signals::computed(fn(_prev : Option[Int]) -> Int {
+      let _ = store.snapshot_rev.get()
+      rev_runs.v = rev_runs.v + 1
+      rev_runs.v
+    })
+    let omni_obs = signals::computed(fn(_prev : Option[Int]) -> Int {
+      let _ = store.omnibox_result_seq.get()
+      let _ = store.omnibox_result_query.get()
+      let _ = store.omnibox_matches.get()
+      omni_runs.v = omni_runs.v + 1
+      omni_runs.v
+    })
+
+    // Prime computed observers.
+    let _ = snap_obs.get()
+    let _ = tab_obs.get()
+    let _ = space_obs.get()
+    let _ = rev_obs.get()
+    let _ = omni_obs.get()
+    let snap_before = snap_runs.v
+    let tab_before = tab_runs.v
+    let space_before = space_runs.v
+    let rev_before = rev_runs.v
+    let omni_before = omni_runs.v
+
+    // Active omnibox request seq=10 accepts matching delta.
+    store.omnibox_active.v = true
+    store.omnibox_req_seq.v = 10
+    let m10 = [OmniMatchItem::{ category: "history", title: "Hit 10", url: "https://hit10.test/", subtitle: "hit10.test", fill_into_edit: "https://hit10.test/", relevance: 900 }]
+    store.apply_omnibox_only(10, "hit", m10)
+    debug_assert(store.omnibox_result_seq.untracked() == 10, "matching seq applied")
+    debug_assert(store.omnibox_result_query.untracked() == "hit", "matching query applied")
+    debug_assert(store.omnibox_matches.untracked().length() == 1 && store.omnibox_matches.untracked()[0].title == "Hit 10", "matching rows applied")
+    let _ = omni_obs.get()
+    let _ = snap_obs.get()
+    let _ = tab_obs.get()
+    let _ = space_obs.get()
+    let _ = rev_obs.get()
+    debug_assert(omni_runs.v == omni_before + 1, "omnibox computed ran once")
+    debug_assert(snap_runs.v == snap_before, "snapshot signal untouched")
+    debug_assert(tab_runs.v == tab_before, "active_tab_id signal untouched")
+    debug_assert(space_runs.v == space_before, "active_space_id signal untouched")
+    debug_assert(rev_runs.v == rev_before, "snapshot_rev untouched")
+
+    // Stale seq=9 must be ignored when omnibox_req_seq=10.
+    let m9 = [OmniMatchItem::{ category: "history", title: "Stale 9", url: "https://stale9.test/", subtitle: "", fill_into_edit: "", relevance: 500 }]
+    store.apply_omnibox_only(9, "hi", m9)
+    debug_assert(store.omnibox_result_seq.untracked() == 10 && store.omnibox_result_query.untracked() == "hit", "stale seq dropped")
+    debug_assert(store.omnibox_matches.untracked()[0].title == "Hit 10", "stale matches dropped")
+
+    // Window-level monotonic seq observation advanced past 10.
+    let next_seq = store.next_omnibox_req_seq()
+    debug_assert(next_seq > 10, "window omnibox seq observed delta seq (got \{next_seq})")
+
+    // When overlay is closed, delta clears omnibox state and never populates matches.
+    store.apply_overlay_only(OverlayState::closed())
+    store.apply_omnibox_only(12, "late", m10)
+    debug_assert(store.omnibox_result_seq.untracked() == 0 && store.omnibox_matches.untracked().length() == 0, "closed overlay rejects late omnibox delta")
+    let _ = snap_obs.get()
+    let _ = tab_obs.get()
+    let _ = space_obs.get()
+    let _ = rev_obs.get()
+    debug_assert(snap_runs.v == snap_before && tab_runs.v == tab_before && space_runs.v == space_before && rev_runs.v == rev_before, "sidebar signals still untouched")
+  })
+}

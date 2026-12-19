@@ -622,6 +622,10 @@ fn route_snapshot(surface_id : Int, raw : String) -> Unit {
           ui::in_window(surface_id, fn() -> Unit {
             store.apply_overlay_only(ov)
           })
+        SnapshotPacket::OmniboxDelta(seq, query, matches) =>
+          ui::in_window(surface_id, fn() -> Unit {
+            store.apply_omnibox_only(seq, query, matches)
+          })
         SnapshotPacket::FullSnapshot(snap) =>
           ui::in_window(surface_id, fn() -> Unit {
             store.apply_snapshot(snap)
