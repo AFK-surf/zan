@@ -356,7 +356,7 @@ fn zan_lib_space_editor(host : view::View, layer : view::View, store : SidebarSt
     .gap(view::Live::Is(8.0))
     .says(view::Live::By(fn() { Some(view::said(view::Role::Group, label="Edit Space " + store.space_signal(key_by()).get().name)) }))
     zan_lib_tile_btn(row, fn() { "Space Icon" }, fn(v) {
-      cs_hang(layer, v, se.menu_at, fn() { se.picker.set(if se.picker.get() == 0 { 1 } else { 0 }) }, up_h=CS_PICKER_H)
+      cs_hang(layer, v, se.menu_at, fn() { se.picker.set(if se.picker.get() == 0 { 1 } else { 0 }) }, up_h=CS_PICKER_H, arrow=true)
     }, face=fn(b) { zan_lib_space_tile(b, fn() { zan_space_theme_of(store, key_by()) }, fn() { se.icon.get() }) })
     let _ = row.box(fn(fw : view::View) -> Unit {
       cs_row_look(fw, strong=true)
@@ -446,7 +446,7 @@ fn zan_lib_row_for(host : view::View, layer : view::View, store : SidebarStore, 
           l.show(fn() { zan_space_can_edit(store, key_by()) }, at_once=true, fn(ib : view::View) -> Unit {
             zan_lib_tile_btn(ib, fn() { "Change Icon of Space " + sp().name }, fn(v) {
               let sid = key_by()
-              cs_hang(layer, v, se.menu_at, fn() { zan_space_edit_open(store, "library", sid, SPACE_EDIT_ICON) }, up_h=CS_PICKER_H)
+              cs_hang(layer, v, se.menu_at, fn() { zan_space_edit_open(store, "library", sid, SPACE_EDIT_ICON) }, up_h=CS_PICKER_H, arrow=true)
             })
           })
         },

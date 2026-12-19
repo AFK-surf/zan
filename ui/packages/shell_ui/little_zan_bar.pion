@@ -1159,10 +1159,11 @@ pub fn build_little_zan_bar(
   // Host collapse is driven by the outer leaving layer's actual `owns` teardown (not a fixed timer).
   let _ = root.box(fn(menu_host : view::View) -> Unit {
     let _ = menu_host.over(true, edges=(Some(0.0), Some(0.0), Some(0.0), Some(0.0)))
+      .stacked(50)
       .moves_window(false)
       .presses(view::Live::By(fn() { menu_open.get() }))
     shell_menu_show(menu_host, fn() { menu_open.get() }, fn(layer : view::View) -> Unit {
-      let _ = layer.over(true, edges=(Some(0.0), Some(0.0), Some(0.0), Some(0.0))).stacked(50)
+      let _ = layer.over(true, edges=(Some(0.0), Some(0.0), Some(0.0), Some(0.0)))
         .moves_window(false)
         .owns(fn() {
           if !disposed.v && root.alive() && !menu_open.untracked() && host_menu_open.v {
@@ -1384,6 +1385,7 @@ pub fn build_little_zan_bar(
   // Centered URL edit modal overlay (`shell_palette_panel` + `cmd_field_row` + `headless::dialog`).
   let _ = root.box(fn(url_host : view::View) -> Unit {
     let _ = url_host.over(true, edges=(Some(0.0), Some(0.0), Some(0.0), Some(0.0)))
+      .stacked(60)
       .moves_window(false)
       .presses(view::Live::By(fn() { url_edit_open.get() }))
     url_host.show(fn() { url_edit_open.get() }, at_once=true, fn(layer : view::View) -> Unit {
@@ -1405,7 +1407,7 @@ pub fn build_little_zan_bar(
         shell_go(reveal, layer, 1.0, MO_KEY_MS)
       }
       let _ = layer.over(true, edges=(Some(0.0), Some(0.0), Some(0.0), Some(0.0)))
-        .stacked(60).moves_window(false)
+        .moves_window(false)
       let _ = layer.box(fn(scrim : view::View) -> Unit {
         let _ = scrim.over_at(view::Live::Is((Some(SP_0), Some(SP_0), Some(SP_0), Some(SP_0))))
           .points(true).moves_window(false)

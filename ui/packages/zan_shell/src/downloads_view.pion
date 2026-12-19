@@ -367,7 +367,7 @@ pub fn zan_dl_peek(root : view::View, store : SidebarStore, model : shell_ui::Sh
     ZAN_DLP_RAMP.min((if wh > 0.0 { wh } else { 720.0 }) - foot.get() - 4.0 - list_h() - 16.0).max(0.0)
   }
   let _ = root.box(fn(layer : view::View) -> Unit {
-    let _ = layer.over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), Some(0.0), Some(0.0))).points(view::Live::Is(false)).stacked(view::Live::Is(48))
+    let _ = layer.over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), Some(0.0), Some(0.0))).points(view::Live::Is(false))
     // (in: the wash over 160ms, the rows rising on it; out: the rows fade over 90ms, then the wash over 120ms. No words
     // ever lie over the sidebar's through a wash that is not whole)
     layer.show(fn() { open.get() }, leave=210.0, fn(lv : view::View) -> Unit {

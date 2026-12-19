@@ -116,17 +116,17 @@ pub fn zan_lib_space_move(store : SidebarStore, drag : LibSpaceDrag, ids : Array
 /// The menu of one column: whose it is (none: closed) and where it hangs.
 pub struct LibSpaceMenu {
   pub sid : signals::Signal[String]
-  pub at : signals::Signal[(Double, Double, Bool)]
+  pub at : signals::Signal[(Double, Double, Bool, Double)]
   query : ui::Field
 }
 
 pub fn LibSpaceMenu::new() -> LibSpaceMenu {
-  LibSpaceMenu::{ sid: signals::signal(""), at: signals::signal((0.0, 0.0, false)), query: ui::Field::new() }
+  LibSpaceMenu::{ sid: signals::signal(""), at: signals::signal((0.0, 0.0, false, 0.0)), query: ui::Field::new() }
 }
 
 fn LibSpaceMenu::open(self : LibSpaceMenu, layer : view::View, sid : String, wx : Double, wy : Double) -> Unit {
   let (lx, ly, _, _) = layer.placed_window_now()
-  self.at.set((wx - lx, wy - ly, false))
+  self.at.set((wx - lx, wy - ly, false, wx - lx))
   self.sid.set(sid)
 }
 
@@ -264,7 +264,6 @@ fn zan_lib_space_col(strip : view::View, layer : view::View, store : SidebarStor
     c.reacts(shift, fn(to : Double) -> Unit { shell_ui::shell_go(way, c, to, 180.0, ease=shell_ui::shell_ease_emil()) }, at_start=false)
     let _ = c
     .offset(view::Live::By(fn() { (if drag.sid.get() == sid { drag.dx.get() } else { way.shown(c) }, 0.0) }))
-    .stacked(view::Live::By(fn() { if drag.sid.get() == sid { 40 } else { 0 } }))
     .alpha(view::Live::By(fn() { if drag.sid.get() == sid { 0.92 } else { 1.0 } }))
     let ink = fn() { shell_ui::shell_frame_ink(lg::is_dark_in(c)) }
     // Its head: its icon (a press picks another), its name (a press goes to it), its Profile, its pen.
@@ -294,7 +293,7 @@ fn zan_lib_space_col(strip : view::View, layer : view::View, store : SidebarStor
         let _ = ib.rigid()
         if can {
           zan_lib_tile_btn(ib, fn() { "Change Icon of Space " + sp().name }, fn(v) {
-            cs_hang(layer, v, se.menu_at, fn() { zan_space_edit_open(store, "library", sid, SPACE_EDIT_ICON) }, up_h=CS_PICKER_H)
+            cs_hang(layer, v, se.menu_at, fn() { zan_space_edit_open(store, "library", sid, SPACE_EDIT_ICON) }, up_h=CS_PICKER_H, arrow=true)
           }, face=mark)
         } else {
           let _ = ib.box(fn(sq : view::View) -> Unit {

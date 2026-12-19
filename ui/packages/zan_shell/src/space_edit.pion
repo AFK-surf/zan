@@ -26,7 +26,7 @@ pub struct SpaceEditState {
   pub icon : signals::Signal[String]
   pub name : ui::Field
   pub picker : signals::Signal[Int]
-  pub menu_at : signals::Signal[(Double, Double, Bool)]
+  pub menu_at : signals::Signal[(Double, Double, Bool, Double)]
   pub emoji_query : ui::Field
   ///| What the host said no with; an `updateSpace` on its way (nothing more goes till it answers).
   pub error : signals::Signal[String]
@@ -45,7 +45,7 @@ pub fn SpaceEditState::new() -> SpaceEditState {
     icon: signals::signal(""),
     name: ui::Field::new(),
     picker: signals::signal(0),
-    menu_at: signals::signal((0.0, 0.0, false)),
+    menu_at: signals::signal((0.0, 0.0, false, 0.0)),
     emoji_query: ui::Field::new(),
     error: signals::signal(""),
     busy: signals::signal(false),

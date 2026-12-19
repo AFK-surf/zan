@@ -44,6 +44,7 @@ pub fn build_context_menu_surface(
   let _ = root.box(fn(ctx_host : view::View) -> Unit {
     let _ = ctx_host
     .over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), Some(0.0), Some(0.0)))
+    .stacked(view::Live::Is(50))
     .presses(view::Live::By(is_open))
     // (each opening, or another menu, made anew in the layer: shell_menu_show)
     shell_ui::shell_menu_show(ctx_host, is_open, key_by=fn() { kind_by() + "|" + target_id_by() }, fn(layer : view::View) -> Unit {
@@ -55,7 +56,6 @@ pub fn build_context_menu_surface(
       .height(view::Live::By(fn() {
         Some(area_by().1)
       }))
-      .stacked(view::Live::Is(50))
       .on_key(fn(k) {
         if k.mods != 0 || k.code != ui::key_escape || (kind_by() != "folder" && kind_by() != "tab" && kind_by() != "tabs") { return false }
         context_menu_escape(store, kind_by(), target_id_by(), dismiss)
