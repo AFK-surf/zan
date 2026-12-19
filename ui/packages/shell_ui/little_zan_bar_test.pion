@@ -52,6 +52,9 @@ fn lz_sample_state(dark : Bool, is_mac~ : Bool = true, lead~ : Double = 0.0, tra
     omnibox_matches: [],
     can_go_back: back,
     can_go_forward: forward,
+    win_caption_buttons: false,
+    maximized: false,
+    window_active: true,
   }
 }
 
@@ -91,6 +94,8 @@ fn lz_mount(
     on_navigate: fn(text : String) { calls.push("navigate:" + text) },
     on_go_back: fn() { calls.push("goBack") },
     on_go_forward: fn() { calls.push("goForward") },
+    on_minimize: fn() { calls.push("minimize") },
+    on_toggle_maximize: fn(by_keys : Bool) { calls.push(if by_keys { "toggleMaximize:keys" } else { "toggleMaximize" }) },
   }
   let t = ui::Tester::tree(
     fn(root : view::View) -> Unit {
@@ -1052,4 +1057,215 @@ test "little_zan_bar: Back makes its way in left of the Profile capsule once the
   t.key(ui::key_of_char(']'), mods=ui::mod_ctrl)
   debug_assert(calls.length() == 2 && calls[0] == "goBack" && calls[1] == "goForward", "Ctrl+[ and Ctrl+] on non-mac: \{calls.join(", ")}")
   t.dispose()
+}
+
+fn lz_win_state(dark : Bool, maximized~ : Bool = false, active~ : Bool = true) -> LittleZanState {
+  LittleZanState::{
+    ..lz_sample_state(dark, is_mac=false),
+    win_caption_buttons: true, maximized, window_active: active,
+    host: "www.xiaohongshu.com", url: "https://www.xiaohongshu.com/explore", profile_name: "Work",
+  }
+}
+
+fn lz_with_target(spaces : Array[LittleZanSpace], f : (LittleZanSpace) -> LittleZanSpace) -> Array[LittleZanSpace] {
+  let out : Array[LittleZanSpace] = []
+  for sp in spaces { out.push(if sp.id == "sp-personal" { f(sp) } else { sp }) }
+  out
+}
+
+fn lz_rect_right(r : (Double, Double, Double, Double)) -> Double { r.0 + r.2 }
+
+// The window's buttons and whatever else of the bar may be shown: never one over another.
+fn lz_assert_caption_clear(t : ui::Tester, w : Double, label : String) -> Unit {
+  let min_r = lz_node_rect(t, view::Role::Button, "Minimize")
+  let max_label = if t.query(view::Role::Button, label="Restore") is Some(_) { "Restore" } else { "Maximize" }
+  let max_r = lz_node_rect(t, view::Role::Button, max_label)
+  let close_r = lz_node_rect(t, view::Role::Button, "Close")
+  for pair in [(min_r, w - 138.0), (max_r, w - 92.0), (close_r, w - 46.0)] {
+    let (r, x) = pair
+    debug_assert((r.0 - x).abs() <= 0.5 && (r.2 - 46.0).abs() <= 0.5 && r.1.abs() <= 0.5 && (r.3 - 41.0).abs() <= 0.5,
+      "\{label}: a window button at (\{r.0}, \{r.1}) \{r.2}x\{r.3}, expected x=\{x} 46x41")
+  }
+  for other in ["Copy URL", "Choose Space", "Address Bar"] {
+    match t.query(view::Role::Button, label=other) {
+      Some(n) => if n.rect.2 > 0.5 {
+        debug_assert(lz_rect_right(n.rect) <= w - 138.0 + 0.5, "\{label}: \{other} ends at \{lz_rect_right(n.rect)}, over the window buttons at \{w - 138.0}")
+      }
+      None => ()
+    }
+  }
+  match t.query(view::Role::Button, has="Open in") {
+    Some(n) => debug_assert(lz_rect_right(n.rect) <= w - 138.0 + 0.5, "\{label}: Open in ends at \{lz_rect_right(n.rect)}")
+    None => ()
+  }
+}
+
+test "little_zan_bar: an older host or a Mac (no winCaptionButtons) keeps its insets and draws no window buttons" {
+  for trail in [0.0, 138.0] {
+    let calls : Array[String] = []
+    let (t, _st, _mo) = lz_mount(lz_sample_state(false, is_mac=false, trail=trail), w=1080.0, calls=calls)
+    t.run_for(200.0)
+    t.draw()
+    for key in ["Minimize", "Maximize", "Restore", "Close"] {
+      debug_assert(t.query(view::Role::Button, label=key) is None, "trail \{trail}: no \{key} button without winCaptionButtons")
+    }
+    // (the chevron's end: where the strip's trailing padding, the host's inset and the edge pad, leaves it)
+    let chev = lz_node_rect(t, view::Role::Button, "Choose Space")
+    debug_assert((lz_rect_right(chev) - (1080.0 - trail - LITTLE_ZAN_EDGE_PAD)).abs() <= 1.0, "trail \{trail}: capsule ends at the inset: \{lz_rect_right(chev)}")
+    debug_assert(little_zan_trailing_inset(lz_sample_state(false, trail=trail)) == trail, "the host's inset as said")
+    t.dispose()
+  }
+}
+
+test "little_zan_bar: Windows window buttons sit flush top-right, act through the host, never drag, and say Restore once maximized" {
+  let calls : Array[String] = []
+  let (t, st, _mo) = lz_mount(lz_win_state(false), w=1080.0, h=200.0, calls=calls)
+  t.run_for(200.0)
+  t.draw()
+  lz_assert_caption_clear(t, 1080.0, "wide")
+  debug_assert(little_zan_trailing_inset(st.untracked()) == 138.0, "the bar keeps the three buttons' room")
+  // The capsule ends an edge pad short of Minimize.
+  let chev = lz_node_rect(t, view::Role::Button, "Choose Space")
+  debug_assert((lz_rect_right(chev) - (1080.0 - 138.0 - LITTLE_ZAN_EDGE_PAD)).abs() <= 1.0, "capsule ends 10pt before Minimize: \{lz_rect_right(chev)}")
+  // The domain is centered on the window, the buttons counted in the right side.
+  let (dx, _, dw, _) = t.rect_of("www.xiaohongshu.com").unwrap_or((0.0, 0.0, 0.0, 0.0))
+  debug_assert((dx + dw / 2.0 - 540.0).abs() <= 16.0, "domain optically centered near 540: \{dx + dw / 2.0}")
+  // Never a handle to move the window by; the bar beside them still is one.
+  for key in ["Minimize", "Maximize", "Close"] {
+    let r = lz_node_rect(t, view::Role::Button, key)
+    debug_assert(!t.drags_window_at(r.0 + r.2 / 2.0, r.1 + r.3 / 2.0), "\{key} never drags the window")
+    debug_assert(!t.drags_window_at(r.0 + 2.0, r.1 + 2.0), "\{key}'s corner never drags the window")
+  }
+  debug_assert(t.drags_window_at(300.0, 20.0), "the blank bar drags the window")
+  calls.clear()
+  t.click(view::Role::Button, label="Minimize")
+  t.click(view::Role::Button, label="Maximize")
+  t.click(view::Role::Button, label="Close")
+  debug_assert(calls.join(",") == "minimize,toggleMaximize,close", "each button asks the host once: \{calls.join(",")}")
+  // Maximized: the middle button is Restore, its glyph the two windows.
+  st.set(LittleZanState::{ ..st.untracked(), maximized: true })
+  t.run_for(50.0)
+  t.draw()
+  debug_assert(t.query(view::Role::Button, label="Maximize") is None, "no Maximize once maximized")
+  lz_assert_caption_clear(t, 1080.0, "maximized")
+  calls.clear()
+  t.click(view::Role::Button, label="Restore")
+  debug_assert(calls.join(",") == "toggleMaximize", "Restore asks the same toggle: \{calls.join(",")}")
+  // From the keys: the focused button says so, so the host leaves focus on it.
+  calls.clear()
+  let mut tabs = 0
+  while lz_focused_label(t) != "Restore" && tabs < 16 {
+    t.tab()
+    tabs += 1
+  }
+  debug_assert(lz_focused_label(t) == "Restore", "Restore is a stop in the keys' order")
+  t.key(ui::key_enter)
+  debug_assert(calls.join(",") == "toggleMaximize:keys", "Enter on Restore keeps bar focus: \{calls.join(",")}")
+  t.run_for(200.0)
+  t.draw()
+  t.assert_ui_craft()
+  lz_assert_zero_hz(t, "window buttons at rest")
+  debug_assert(little_zan_caption_glyph(LittleZanCaptionKey::Restore).length() == 1 &&
+    little_zan_caption_glyph(LittleZanCaptionKey::Restore)[0].outlines.length() == 2, "Restore draws two windows")
+  debug_assert(little_zan_caption_glyph(LittleZanCaptionKey::Close, more_contrast=true)[0].width == 1.5, "more contrast draws a heavier pen")
+  t.dispose()
+}
+
+test "little_zan_bar: window buttons hold contrast at rest, hovered, pressed, inactive and under more contrast on light, dark, Paper and gradient Spaces" {
+  let paper = proto::SpaceTheme::{ points: [proto::space_theme_point_at(proto::paper_theme_spot.0, proto::paper_theme_spot.1)], mode: proto::SpaceThemeMode::Light, grain: 0.0, intensity: proto::SPACE_THEME_DEFAULT_INTENSITY }
+  let dusk = proto::SpaceTheme::{ points: [proto::space_theme_point_at(0.72, 0.4), proto::space_theme_point_at(0.08, 0.55)], mode: proto::SpaceThemeMode::Dark, grain: 0.3, intensity: 0.6 }
+  let sunrise = proto::SpaceTheme::{ points: [proto::space_theme_point_at(0.05, 0.25), proto::space_theme_point_at(0.55, 0.3), proto::space_theme_point_at(0.85, 0.2)], mode: proto::SpaceThemeMode::Light, grain: 0.25, intensity: 0.7 }
+  let looks : Array[(String, Bool, proto::SpaceTheme)] = [
+    ("light", false, proto::space_theme_unset()), ("dark", true, proto::space_theme_unset()),
+    ("paper", false, paper), ("dusk", false, dusk), ("sunrise", false, sunrise),
+  ]
+  for look in looks {
+    let (name, dark, theme) = look
+    for active in [true, false] {
+      let base = lz_win_state(dark, active=active)
+      let spaces = lz_with_target(base.spaces, fn(sp) { LittleZanSpace::{ ..sp, theme } })
+      let (t, _st, _mo) = lz_mount(LittleZanState::{ ..base, spaces }, w=1080.0, h=200.0)
+      t.run_for(200.0)
+      t.draw()
+      let tag = "\{name} active=\{active}"
+      let cf = t.contrast_faults()
+      debug_assert(cf.length() == 0, "\{tag} rest: \{cf.join("; ")}")
+      for key in ["Minimize", "Maximize", "Close"] {
+        let r = lz_node_rect(t, view::Role::Button, key)
+        let (cx, cy) = (r.0 + r.2 / 2.0, r.1 + r.3 / 2.0)
+        t.move_to(cx, cy)
+        t.run_for(220.0)
+        t.draw()
+        let ch = t.contrast_faults()
+        debug_assert(ch.length() == 0, "\{tag} \{key} hovered: \{ch.join("; ")}")
+        t.press_at(cx, cy)
+        t.run_for(220.0)
+        t.draw()
+        let cp = t.contrast_faults()
+        debug_assert(cp.length() == 0, "\{tag} \{key} pressed: \{cp.join("; ")}")
+        // (let go off the button: nothing asked of the host)
+        t.release(300.0, 150.0)
+        t.run_for(220.0)
+      }
+      t.set_increase_contrast(true)
+      t.run_for(50.0)
+      t.draw()
+      let cm = t.contrast_faults()
+      debug_assert(cm.length() == 0, "\{tag} more contrast: \{cm.join("; ")}")
+      t.set_increase_contrast(false)
+      t.assert_shadow_clip()
+      t.assert_ui_craft()
+      t.dispose()
+    }
+  }
+}
+
+test "little_zan_bar: window buttons stay whole and clear of Copy and Open in at every width; Copy steps aside first" {
+  for w in [1080.0, 640.0, 420.0, 360.0, 300.0, 260.0, 240.0, 200.0, 170.0] {
+    for long in [false, true] {
+      let s0 = lz_win_state(false)
+      let s = if long {
+        LittleZanState::{ ..s0, profile_name: "Enterprise Workspace Profile", host: "very-long-enterprise-subdomain.documentation.example.org",
+          spaces: lz_with_target(s0.spaces, fn(sp) { LittleZanSpace::{ ..sp, name: "Extraordinarily Long Space Name" } }) }
+      } else { s0 }
+      let (t, _st, _mo) = lz_mount(s, w=w, h=200.0)
+      t.run_for(200.0)
+      t.draw()
+      let tag = "w=\{w} long=\{long}"
+      lz_assert_caption_clear(t, w, tag)
+      let avail = w - LITTLE_ZAN_EDGE_PAD - 138.0 - LITTLE_ZAN_EDGE_PAD
+      let copy_shown = t.query(view::Role::Button, label="Copy URL") is Some(_)
+      debug_assert(copy_shown == (avail >= 88.0), "\{tag}: Copy URL shown=\{copy_shown} with \{avail}pt of room")
+      match t.query(view::Role::Button, label="Choose Space") {
+        Some(n) => debug_assert(avail >= 48.0 && n.rect.0 >= LITTLE_ZAN_EDGE_PAD - 0.5, "\{tag}: the capsule's chevron stays in the bar: \{n.rect.0}")
+        None => debug_assert(avail < 48.0, "\{tag}: the capsule stays while there is room for it (\{avail}pt)")
+      }
+      t.assert_ui_craft()
+      t.dispose()
+    }
+  }
+}
+
+test "little_zan_bar: with window buttons the Space menu still hangs under the split capsule's right edge" {
+  for w in [1080.0, 360.0] {
+    let calls : Array[String] = []
+    let (t, _st, menu_open) = lz_mount(lz_win_state(false), w=w, h=360.0, calls=calls)
+    t.run_for(200.0)
+    t.click(view::Role::Button, label="Choose Space")
+    t.run_for(260.0)
+    t.draw()
+    debug_assert(menu_open.untracked(), "w=\{w}: menu open")
+    let chev = lz_node_rect(t, view::Role::Button, "Choose Space")
+    let card = match t.query(view::Role::Menu, label="Open in Space") {
+      Some(n) => n.rect
+      None => (0.0, 0.0, 0.0, 0.0)
+    }
+    debug_assert((lz_rect_right(card) - lz_rect_right(chev)).abs() <= 1.0,
+      "w=\{w}: menu's right edge \{lz_rect_right(card)} under the capsule's \{lz_rect_right(chev)}, not the window buttons")
+    debug_assert(lz_rect_right(card) <= w - 138.0, "w=\{w}: menu never under the window buttons")
+    let cf = t.contrast_faults()
+    debug_assert(cf.length() == 0, "w=\{w} open menu contrast: \{cf.join("; ")}")
+    t.assert_shadow_clip()
+    t.dispose()
+  }
 }

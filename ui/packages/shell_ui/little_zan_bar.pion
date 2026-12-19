@@ -11,11 +11,15 @@
 ///| opens the Space selector card using the shell's `shell_menu_show` / `shell_menu_reveal`
 ///| (120/90ms Arc curve, reduced-motion safe) and notifies the host (`on_menu_open`) on mount
 ///| and actual layer teardown so the transparent surface expands over the WebView while open.
+///| On Windows (`win_caption_buttons`, said by the host) the bar draws the window's own Minimize / Maximize or Restore
+///| / Close at its trailing end (`lz_caption_keys`), Zen's on Windows, asking the host to act; an older host or a Mac
+///| says nothing of them and keeps its caption insets.
 
 import "dmath"
 import "headless"
 import "lg"
 import "motion"
+import "paint"
 import "proto"
 import "signals"
 import "ui"
@@ -52,6 +56,22 @@ let LITTLE_ZAN_BACK_FADE_MS : Double = 160.0
 ///| so its glyph would otherwise stand a face's padding further from them than the Profile capsule does.
 let LITTLE_ZAN_BACK_PULL : Double = 12.0
 let LITTLE_ZAN_BACK_PULL_MS : Double = 200.0
+
+///| Windows' window buttons, drawn by the bar itself where the host gives it the top of the window (`winCaptionButtons`):
+///| Zen's (Firefox's `.titlebar-button`): a 10pt Segoe Fluent glyph with 18pt either side, 46pt wide and as tall as the
+///| bar, flush with the window's top right corner; their room is the trailing inset the bar keeps clear.
+pub let LITTLE_ZAN_CAPTION_W : Double = 46.0
+pub let LITTLE_ZAN_CAPTION_GLYPH : Double = 10.0
+///| Close lit as Windows lights it (Zen's `.titlebar-close:hover`, hsl(355 86% 49%)), white over it; pressed lighter,
+///| as Zen presses it, but no lighter than keeps the white glyph at 3:1 (hsl(355 82% 62%), 3.5:1; Zen's 69% is 2.9:1).
+pub let LITTLE_ZAN_CLOSE_HOVER : Int64 = 0xE81123FFL
+pub let LITTLE_ZAN_CLOSE_PRESS : Int64 = 0xEE4F5CFFL
+
+///| The room the bar keeps clear at its trailing end: its own window buttons' where it draws them, else what the host
+///| says the system's take (a macOS window in right-to-left, an older Windows host's DWM buttons).
+pub fn little_zan_trailing_inset(s : LittleZanState) -> Double {
+  if s.win_caption_buttons { 3.0 * LITTLE_ZAN_CAPTION_W } else { ui::dmax(0.0, s.trailing_caption_inset) }
+}
 
 fn lz_back_pull(s : LittleZanState) -> Double {
   if s.leading_caption_inset > 0.0 { LITTLE_ZAN_BACK_PULL } else { 0.0 }
@@ -100,6 +120,13 @@ pub struct LittleZanState {
   ///| The page's history has an entry behind it (before it): unset by a host that keeps no history, which draws no Back.
   pub can_go_back : Bool
   pub can_go_forward : Bool
+  ///| The bar draws the window's buttons (Minimize, Maximize or Restore, Close) at its trailing end: said by a Windows
+  ///| host, whose window has no title bar of the system's. Unset by an older host and by the Mac's (the system's lights).
+  pub win_caption_buttons : Bool
+  ///| The window fills its screen: Maximize is Restore. Unset: not.
+  pub maximized : Bool
+  ///| The window is the one keys go to: its buttons' glyphs are lit, else quieter. Unset by an older host: true.
+  pub window_active : Bool
 }
 
 pub struct LittleZanCallbacks {
@@ -115,6 +142,9 @@ pub struct LittleZanCallbacks {
   pub on_navigate : (String) -> Unit
   pub on_go_back : () -> Unit
   pub on_go_forward : () -> Unit
+  pub on_minimize : () -> Unit
+  ///| Maximize, or Restore a maximized window; true where the button was pressed from the keys (focus stays on it).
+  pub on_toggle_maximize : (Bool) -> Unit
 }
 
 #derive(Eq)
@@ -127,7 +157,17 @@ struct LittleZanBarLayout {
   space_max_w : Double
   tight_chrome : Bool
   avail_w : Double
+  ///| Copy URL beside the split capsule: left out where the bar has less room than both take (the capsule, the main
+  ///| action, stays; the right cluster then never outgrows the room it is given, whatever the window's width).
+  show_copy : Bool
+  ///| The right cluster at all: left out where the bar has less room than the split capsule's chevron and a little of
+  ///| its face (a window narrower than any host lets it be; its window buttons alone stay).
+  show_actions : Bool
 }
+
+///| The least room at the bar's trailing side that holds Copy URL beside the split capsule's smallest face.
+let LITTLE_ZAN_COPY_MIN_AVAIL : Double = 88.0
+let LITTLE_ZAN_ACTIONS_MIN_AVAIL : Double = 48.0
 
 pub fn LittleZanState::empty() -> LittleZanState {
   LittleZanState::{
@@ -136,6 +176,7 @@ pub fn LittleZanState::empty() -> LittleZanState {
     profile_name: "Default", target_space_id: "", menu_close_seq: 0, spaces: [], window_h: 0.0,
     can_edit_url: false, omnibox_seq: 0, omnibox_query: "", omnibox_matches: [],
     can_go_back: false, can_go_forward: false,
+    win_caption_buttons: false, maximized: false, window_active: true,
   }
 }
 
@@ -245,20 +286,20 @@ fn little_zan_bar_layout(bar_w : Double, s : LittleZanState) -> LittleZanBarLayo
   let has_profile = s.profile_name.trim() != ""
   let eff_w = if bar_w > 1.0 { bar_w } else { 900.0 }
   let lead_pad = ui::dmax(0.0, s.leading_caption_inset) + LITTLE_ZAN_EDGE_PAD
-  let trail_pad = ui::dmax(0.0, s.trailing_caption_inset) + LITTLE_ZAN_EDGE_PAD
+  let trail_pad = little_zan_trailing_inset(s) + LITTLE_ZAN_EDGE_PAD
   let avail = ui::dmax(0.0, eff_w - lead_pad - trail_pad)
   let kbd_w = if s.is_mac { 38.0 } else { 54.0 }
   if avail >= 440.0 {
     return LittleZanBarLayout::{
       show_profile: has_profile, profile_max_w: 140.0, show_domain: true,
-      show_prefix: true, show_kbd: true, space_max_w: 128.0, tight_chrome: false, avail_w: avail,
+      show_prefix: true, show_kbd: true, space_max_w: 128.0, tight_chrome: false, avail_w: avail, show_copy: true, show_actions: true,
     }
   }
   if avail >= 360.0 {
     let sp_w = ui::dmax(56.0, ui::dmin(104.0, avail - 260.0 - kbd_w))
     return LittleZanBarLayout::{
       show_profile: has_profile, profile_max_w: 100.0, show_domain: true,
-      show_prefix: true, show_kbd: true, space_max_w: sp_w, tight_chrome: false, avail_w: avail,
+      show_prefix: true, show_kbd: true, space_max_w: sp_w, tight_chrome: false, avail_w: avail, show_copy: true, show_actions: true,
     }
   }
   if avail >= 340.0 {
@@ -266,23 +307,26 @@ fn little_zan_bar_layout(bar_w : Double, s : LittleZanState) -> LittleZanBarLayo
     let prof_w = ui::dmax(68.0, ui::dmin(92.0, avail - 256.0))
     return LittleZanBarLayout::{
       show_profile: has_profile, profile_max_w: prof_w, show_domain: true,
-      show_prefix: true, show_kbd: false, space_max_w: sp_w, tight_chrome: false, avail_w: avail,
+      show_prefix: true, show_kbd: false, space_max_w: sp_w, tight_chrome: false, avail_w: avail, show_copy: true, show_actions: true,
     }
   }
   if avail >= 210.0 {
     let sp_w = ui::dmax(48.0, ui::dmin(82.0, avail - 210.0))
     return LittleZanBarLayout::{
       show_profile: false, profile_max_w: 0.0, show_domain: true,
-      show_prefix: true, show_kbd: false, space_max_w: sp_w, tight_chrome: false, avail_w: avail,
+      show_prefix: true, show_kbd: false, space_max_w: sp_w, tight_chrome: false, avail_w: avail, show_copy: true, show_actions: true,
     }
   }
   let show_prefix = avail >= 140.0
   let tight = avail < 168.0
-  let fixed_r = if show_prefix { if tight { 120.0 } else { 126.0 } } else { 68.0 }
+  let show_copy = avail >= LITTLE_ZAN_COPY_MIN_AVAIL
+  // (Copy stepped aside: its button and gap are the Space name's)
+  let fixed_r = (if show_prefix { if tight { 120.0 } else { 126.0 } } else { 68.0 }) - (if show_copy { 0.0 } else { LITTLE_ZAN_CTRL_H + 4.0 })
   let sp_w = ui::dmax(18.0, ui::dmin(72.0, avail - fixed_r))
   LittleZanBarLayout::{
     show_profile: false, profile_max_w: 0.0, show_domain: false,
     show_prefix, show_kbd: false, space_max_w: sp_w, tight_chrome: tight, avail_w: avail,
+    show_copy, show_actions: avail >= LITTLE_ZAN_ACTIONS_MIN_AVAIL,
   }
 }
 
@@ -418,6 +462,142 @@ fn lz_domain_content(
           (LITTLE_ZAN_LOAD_GROW + (1.0 - LITTLE_ZAN_LOAD_GROW) * t) * little_zan_load_scale(pill.cycle(LITTLE_ZAN_LOAD_BREATH_MS))
         }), about=view::Pivot::At(0.5, 0.5))
     })
+  })
+}
+
+///| The points of a line through `pts` with each inner corner (each corner where `closed`) rounded `r`, as a pen draws
+///| Segoe Fluent's window glyphs: each curve a quadratic through the corner, cut in 4.
+fn lz_rounded_line(pts : Array[(Double, Double)], r : Double, closed : Bool) -> Array[Double] {
+  let n = pts.length()
+  let out : Array[Double] = []
+  let toward = fn(a : (Double, Double), b : (Double, Double)) -> (Double, Double) {
+    let dx = b.0 - a.0
+    let dy = b.1 - a.1
+    let len = (dx * dx + dy * dy).sqrt()
+    let k = if len <= 0.0 { 0.0 } else { ui::dmin(r, len / 2.0) / len }
+    (a.0 + dx * k, a.1 + dy * k)
+  }
+  for i in 0..<n {
+    let p = pts[i]
+    let inner = closed || (i > 0 && i < n - 1)
+    if !inner || r <= 0.0 {
+      out.push(p.0)
+      out.push(p.1)
+      continue
+    }
+    let a = toward(p, pts[(i + n - 1) % n])
+    let b = toward(p, pts[(i + 1) % n])
+    for k in 0..=4 {
+      let t = k.to_double() / 4.0
+      let u = 1.0 - t
+      out.push(u * u * a.0 + 2.0 * u * t * p.0 + t * t * b.0)
+      out.push(u * u * a.1 + 2.0 * u * t * p.1 + t * t * b.1)
+    }
+  }
+  out
+}
+
+///| Which of the window's buttons a glyph is for.
+pub enum LittleZanCaptionKey {
+  Minimize
+  Maximize
+  Restore
+  Close
+}
+
+///| The glyph of a window button, Segoe Fluent's (ChromeMinimize, ChromeMaximize, ChromeRestore, ChromeClose) drawn in
+///| a 10pt box with a 1pt pen, corners rounded 1pt; under more contrast the pen is 1.5pt (its `…Contrast` glyphs).
+pub fn little_zan_caption_glyph(key : LittleZanCaptionKey, more_contrast~ : Bool = false) -> Array[paint::Shape] {
+  let pen = if more_contrast { 1.5 } else { 1.0 }
+  let lines : Array[(Array[Double], Bool)] = match key {
+    LittleZanCaptionKey::Minimize => [([0.0, 5.0, 10.0, 5.0], false)]
+    LittleZanCaptionKey::Maximize => [(lz_rounded_line([(0.5, 0.5), (9.5, 0.5), (9.5, 9.5), (0.5, 9.5)], 1.0, true), true)]
+    // (the window behind: its top and right, from the front one's edge to its edge)
+    LittleZanCaptionKey::Restore => [
+      (lz_rounded_line([(0.5, 2.5), (7.5, 2.5), (7.5, 9.5), (0.5, 9.5)], 1.0, true), true),
+      (lz_rounded_line([(2.5, 2.5), (2.5, 0.5), (9.5, 0.5), (9.5, 7.5), (7.5, 7.5)], 1.0, false), false),
+    ]
+    LittleZanCaptionKey::Close => [([0.5, 0.5, 9.5, 9.5], false), ([9.5, 0.5, 0.5, 9.5], false)]
+  }
+  [paint::shape_of(lines, stroke=0x000000FFL, width=pen)]
+}
+
+///| One window button: the 46pt face over the bar's frame, lit with the frame's hover wash (Close: Windows' red, its
+///| glyph white), its glyph quieter while the window is not the one keys go to; never a handle to move the window by.
+fn lz_caption_key(
+  keys : view::View,
+  key_by : () -> LittleZanCaptionKey,
+  label_by : () -> String,
+  act : (Bool) -> Unit,
+  state : signals::Signal[LittleZanState],
+  dark : () -> Bool,
+) -> Unit {
+  let close = signals::untracked(key_by) is LittleZanCaptionKey::Close
+  let _ = headless::button(
+    keys,
+    label_by,
+    fn(v : view::View) -> Unit { act(v.focus_shown()) },
+    fn(b : view::View, btn : headless::Button) -> Unit {
+      let lit_t = shell_fade_asym(b, fn() { btn.hovered() || btn.pressed() })
+      let _ = b.width(LITTLE_ZAN_CAPTION_W).height(LITTLE_ZAN_BAR_H).rigid().center()
+        .moves_window(false).cursor(view::Cursor::Arrow)
+        .ground(view::Live::By(fn() {
+          let t = lit_t()
+          if close {
+            lg::alpha(if btn.pressed() { LITTLE_ZAN_CLOSE_PRESS } else { LITTLE_ZAN_CLOSE_HOVER }, t)
+          } else {
+            let wash = shell_wash_hover(dark())
+            // (pressed: twice the hover's wash, Zen's `--toolbarbutton-background-color-active`; more contrast: twice again)
+            let a = (wash & 0xFFL) * (if btn.pressed() { 2L } else { 1L }) * (if ui::more_contrast() { 2L } else { 1L })
+            lg::alpha((wash & 0xFFFFFF00L) | a, t)
+          }
+        }))
+      // (an inset ring: the face is flush with the window's edges, where one outside it would be cut)
+      b.show(fn() { btn.focus_shown() }, at_once=true, fn(ring : view::View) -> Unit {
+        let _ = ring.over(true).points(false).margin((3.0, 3.0, 3.0, 3.0)).radius(4.0)
+          .edge(view::Live::By(fn() { (2.0, lg::surface_for(dark()).accent) }))
+      })
+      let _ = b.box(fn(glyph : view::View) -> Unit {
+        let _ = glyph.width(LITTLE_ZAN_CAPTION_GLYPH).height(LITTLE_ZAN_CAPTION_GLYPH).rigid().points(false)
+          .shapes(view::Live::By(fn() { little_zan_caption_glyph(key_by(), more_contrast=ui::more_contrast()) }))
+          .tint(view::Live::By(fn() {
+            let d = dark()
+            let more = ui::more_contrast()
+            let ink = if state.get().window_active || more { shell_frame_ink(d) } else { shell_frame_ink_tertiary(d) }
+            let ink = if more { ink | 0xFFL } else { ink }
+            let t = lit_t()
+            if close && t > 0.0 {
+              shell_mix_rgba(ink, 0xFFFFFFFFL, t)
+            } else if t > 0.0 {
+              shell_mix_rgba(ink, shell_frame_ink(d), t)
+            } else {
+              ink
+            }
+          }))
+      })
+    },
+  )
+}
+
+///| The window's buttons at the bar's trailing end, where the host gives them to the bar (`win_caption_buttons`):
+///| Minimize, Maximize (Restore once the window fills its screen) and Close, in Windows' order, flush with the window's
+///| top right corner and as tall as the bar, at every width of the window.
+fn lz_caption_keys(
+  bar : view::View,
+  state : signals::Signal[LittleZanState],
+  cb : LittleZanCallbacks,
+  dark : () -> Bool,
+) -> Unit {
+  bar.show(fn() { state.get().win_caption_buttons }, at_once=true, fn(keys : view::View) -> Unit {
+    let _ = keys.over(true, edges=(None, Some(0.0), Some(0.0), Some(0.0))).row(true).rigid().moves_window(false)
+    lz_caption_key(keys, fn() { LittleZanCaptionKey::Minimize }, fn() { "Minimize" },
+      fn(_keys : Bool) { (cb.on_minimize)() }, state, dark)
+    lz_caption_key(keys,
+      fn() { if state.get().maximized { LittleZanCaptionKey::Restore } else { LittleZanCaptionKey::Maximize } },
+      fn() { if state.get().maximized { "Restore" } else { "Maximize" } },
+      fn(by_keys : Bool) { (cb.on_toggle_maximize)(by_keys) }, state, dark)
+    lz_caption_key(keys, fn() { LittleZanCaptionKey::Close }, fn() { "Close" },
+      fn(_keys : Bool) { (cb.on_close)() }, state, dark)
   })
 }
 
@@ -724,7 +904,7 @@ pub fn build_little_zan_bar(
         .padding(view::Live::By(fn() {
           let s = state.get()
           (ui::dmax(0.0, s.leading_caption_inset) + LITTLE_ZAN_EDGE_PAD - lz_back_pull(s) * back_pull_t(), 0.0,
-           ui::dmax(0.0, s.trailing_caption_inset) + LITTLE_ZAN_EDGE_PAD, 0.0)
+           little_zan_trailing_inset(s) + LITTLE_ZAN_EDGE_PAD, 0.0)
         }))
         .lines_up(view::Along::Middle)
         .lies_along(view::Live::By(fn() { if layout_c.get().show_domain { view::Lies::Start } else { view::Lies::End } }))
@@ -791,7 +971,7 @@ pub fn build_little_zan_bar(
             // (Back's room as far as it has made its way, its share of the strip's gap with it)
             let lw = ui::dmax(0.0, s.leading_caption_inset) + LITTLE_ZAN_EDGE_PAD + (if lay.show_profile { left_w.get() + SP_8 } else { 0.0 })
               + back_w.get() * (1.0 + SP_8 / LITTLE_ZAN_CTRL_H) - lz_back_pull(s) * back_pull_t()
-            let rw = ui::dmax(0.0, s.trailing_caption_inset) + LITTLE_ZAN_EDGE_PAD + right_w.get() + SP_8
+            let rw = little_zan_trailing_inset(s) + LITTLE_ZAN_EDGE_PAD + right_w.get() + SP_8
             let slack = bw - lw - rw - ui::measure_text_width(little_zan_display_host(s), TX_BODY, weight=500) - SP_12
             if slack <= 0.0 || bw <= 0.0 {
               (0.0, 0.0, 0.0, 0.0)
@@ -833,41 +1013,45 @@ pub fn build_little_zan_bar(
       })
 
       // Right action cluster: Copy URL icon button + split `[ Open in <Space> ⌘O | ∨ ]` capsule.
-      let _ = strip.box(fn(right : view::View) -> Unit {
+      strip.show(fn() { layout_c.get().show_actions }, at_once=true, fn(right : view::View) -> Unit {
         let _ = right.row(true).shrink(1.0).min_width(0.0)
+          .owns(fn() { if right_w.untracked() != 0.0 { right_w.set(0.0) } })
           .max_width(view::Live::By(fn() { Some(layout_c.get().avail_w) }))
           .lines_up(view::Along::Middle)
           .gap(view::Live::By(fn() { if layout_c.get().tight_chrome { 4.0 } else { SP_8 } }))
           .moves_window(false)
           .on_layout(fn(_x, _y, w, _h) { if (right_w.untracked() - w).abs() > 0.5 { right_w.set(w) } })
 
-        let _ = headless::button(
-          right,
-          fn() { if copied.get() { "Copied URL" } else { "Copy URL" } },
-          fn(_v : view::View) -> Unit {
-            (cb.on_copy_url)()
-            copied.set(true)
-            (cancel_copy_timer.v)()
-            cancel_copy_timer.v = ui::after(root, LITTLE_ZAN_COPY_FEEDBACK_MS, fn() {
-              cancel_copy_timer.v = fn() { () }
-              copied.set(false)
-            })
-          },
-          fn(b : view::View, btn : headless::Button) -> Unit {
-            let hover_t = sk_face(b, fn() { btn.hovered() }, fn() { btn.pressed() })
-            let _ = b.width(LITTLE_ZAN_CTRL_H).height(LITTLE_ZAN_CTRL_H).radius(LITTLE_ZAN_CTRL_R).rigid().center()
-              .focus_ring(view::Live::By(lz_focus_ring(dark)))
-              .ground(view::Live::By(fn() {
+        right.show(fn() { layout_c.get().show_copy }, at_once=true, fn(copy_slot : view::View) -> Unit {
+          let _ = copy_slot.rigid().points(false)
+          let _ = headless::button(
+            copy_slot,
+            fn() { if copied.get() { "Copied URL" } else { "Copy URL" } },
+            fn(_v : view::View) -> Unit {
+              (cb.on_copy_url)()
+              copied.set(true)
+              (cancel_copy_timer.v)()
+              cancel_copy_timer.v = ui::after(root, LITTLE_ZAN_COPY_FEEDBACK_MS, fn() {
+                cancel_copy_timer.v = fn() { () }
+                copied.set(false)
+              })
+            },
+            fn(b : view::View, btn : headless::Button) -> Unit {
+              let hover_t = sk_face(b, fn() { btn.hovered() }, fn() { btn.pressed() })
+              let _ = b.width(LITTLE_ZAN_CTRL_H).height(LITTLE_ZAN_CTRL_H).radius(LITTLE_ZAN_CTRL_R).rigid().center()
+                .focus_ring(view::Live::By(lz_focus_ring(dark)))
+                .ground(view::Live::By(fn() {
+                  let d = dark()
+                  let t = if btn.pressed() { if d { 0xFFFFFF22L } else { 0x00000018L } } else if d { 0xFFFFFF14L } else { 0x0000000EL }
+                  lg::alpha(t, hover_t())
+                }))
+              let _ = shell_icon_by(b, fn() { if copied.get() { ICON_CHECK } else { ICON_LINK } }, size=IC_COMPACT, color_by=fn() {
                 let d = dark()
-                let t = if btn.pressed() { if d { 0xFFFFFF22L } else { 0x00000018L } } else if d { 0xFFFFFF14L } else { 0x0000000EL }
-                lg::alpha(t, hover_t())
-              }))
-            let _ = shell_icon_by(b, fn() { if copied.get() { ICON_CHECK } else { ICON_LINK } }, size=IC_COMPACT, color_by=fn() {
-              let d = dark()
-              if copied.get() { if d { 0x4ADE80FFL } else { 0x15803DFFL } } else if d { 0xC4C7CEFFL } else { 0x4A4D55FFL }
-            })
-          },
-        )
+                if copied.get() { if d { 0x4ADE80FFL } else { 0x15803DFFL } } else if d { 0xC4C7CEFFL } else { 0x4A4D55FFL }
+              })
+            },
+          )
+        })
 
         let _ = right.box(fn(pill : view::View) -> Unit {
           let _ = pill.row(true).lines_up(view::Along::Middle).height(LITTLE_ZAN_CTRL_H).radius(LITTLE_ZAN_CTRL_R)
@@ -960,6 +1144,8 @@ pub fn build_little_zan_bar(
         })
       })
     })
+
+    lz_caption_keys(bar, state, cb, dark)
   })
 
   // Space selector dropdown overlay (`shell_menu_show` + `shell_menu_reveal`, Arc 120/90ms timing).
@@ -993,7 +1179,7 @@ pub fn build_little_zan_bar(
       let _ = layer.box(fn(pos : view::View) -> Unit {
         let _ = pos.over(true, edges=(None, Some(LITTLE_ZAN_BAR_H + LITTLE_ZAN_MENU_GAP), Some(0.0), None))
           .padding(view::Live::By(fn() {
-            let (right_pad, _, _) = little_zan_menu_card_bounds(win_size.get().0, state.get().trailing_caption_inset)
+            let (right_pad, _, _) = little_zan_menu_card_bounds(win_size.get().0, little_zan_trailing_inset(state.get()))
             (LITTLE_ZAN_MENU_SHADOW_PAD, 0.0, right_pad, LITTLE_ZAN_MENU_SHADOW_PAD)
           })).points(false)
 
@@ -1070,11 +1256,11 @@ pub fn build_little_zan_bar(
           let _ = card.padding((LITTLE_ZAN_MENU_PAD, LITTLE_ZAN_MENU_PAD, LITTLE_ZAN_MENU_PAD, LITTLE_ZAN_MENU_PAD))
             .radius(SP_20).clips(true).rigid().moves_window(false)
             .min_width(view::Live::By(fn() {
-              let (_, min_w, _) = little_zan_menu_card_bounds(win_size.get().0, state.get().trailing_caption_inset)
+              let (_, min_w, _) = little_zan_menu_card_bounds(win_size.get().0, little_zan_trailing_inset(state.get()))
               Some(min_w)
             }))
             .max_width(view::Live::By(fn() {
-              let (_, _, max_w) = little_zan_menu_card_bounds(win_size.get().0, state.get().trailing_caption_inset)
+              let (_, _, max_w) = little_zan_menu_card_bounds(win_size.get().0, little_zan_trailing_inset(state.get()))
               Some(max_w)
             }))
             .cursor(view::Cursor::Arrow).on_press(fn() -> Unit { focused_sid.v = "" })

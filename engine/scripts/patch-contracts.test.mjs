@@ -366,10 +366,42 @@ test("Little Zan registers the mounted surface and raises its menu over the rend
   assert.ok(host.includes("0, 0, overlay_open, false, /*force_raise=*/overlay_open"));
   assert.doesNotMatch(host, /kForceNative|ZAN_INVAR_EMBED_NON_ACTIVATING/);
   for (const required of ["GetClientAreaInsets", "GetDwmFrameInsetsInPixels",
-      "DWMWA_CAPTION_BUTTON_BOUNDS", "HTCAPTION", "new LittleZanFrame"]) {
+      "HTCAPTION", "new LittleZanFrame"]) {
     assert.ok(host.includes(required), required);
   }
   assert.match(overlay("zan_invar_view_win.cc"), /caption_width \? RGN_DIFF : RGN_AND/);
+});
+
+test("Windows Little Zan draws its own window buttons: the whole top row is the bar's", () => {
+  const raw = overlay("zan_little_zan.cc");
+  const host = squash(raw);
+  const policy = overlay("zan_little_zan_policy.h");
+  // DWM keeps a 1 px top frame (corners, shadow, top edge), never the bar's row to draw or hit-test buttons in.
+  assert.ok(policy.includes("kLittleZanDwmTopInset = 1;"));
+  assert.match(host, /GetDwmFrameInsetsInPixels\(gfx::Insets\* insets\) const override \{ .*?\*insets = gfx::Insets::TLBR\(kLittleZanDwmTopInset, 0, 0, 0\);/);
+  // No hole for DWM's buttons: Windows keeps insets_ {0, 0}, so the bar covers its whole row (RGN_AND).
+  assert.doesNotMatch(raw, /DWMWA_CAPTION_BUTTON_BOUNDS|DwmGetWindowAttribute|<dwmapi\.h>/);
+  const layout = after(raw, "  void Layout() {");
+  assert.match(layout.slice(0, layout.indexOf("\n  }")), /#if BUILDFLAG\(IS_MAC\)\s+insets_ = LittleZanCaptionInsets\(widget_.get\(\)\);\s+#endif/);
+  assert.ok(host.includes("insets_.second, kLittleZanBarHeight)"));
+  // Its least width holds the three buttons and the capsule; the window keeps its size controls.
+  assert.match(host, /#if BUILDFLAG\(IS_WIN\) .*?root->SetPreferredSize\(gfx::Size\(kLittleZanMinWidth, kLittleZanBarHeight\)\);/);
+  assert.ok(host.includes("SetHasWindowSizeControls(true)"));
+  // The snapshot tells the bar to draw them (Windows only; an older host says nothing: none drawn), and the window's state.
+  for (const fragment of ['snap.Set("winCaptionButtons", !!BUILDFLAG(IS_WIN))', 'maximized_ = widget_->IsMaximized();',
+       'snap.Set("maximized", maximized_)', 'snap.Set("windowActive", active_)']) {
+    assert.ok(host.includes(fragment), fragment);
+  }
+  // Told again as the window is maximized or restored (any way) and as it gains or loses the keys.
+  const bounds = after(raw, "  void OnWidgetBoundsChanged(");
+  assert.match(bounds.slice(0, bounds.indexOf("\n  }")), /if \(maximized_ != widget_->IsMaximized\(\)\) \{\s+Push\(\);/);
+  const activation = after(raw, "  void OnWidgetActivationChanged(");
+  assert.match(activation.slice(0, activation.indexOf("\n  }")), /active_ = active;[\s\S]*\n    Push\(\);$/);
+  // minimize / toggleMaximize act after the reply; Minimize asks no focus of a window put away.
+  const handle = after(raw, "  void Handle(");
+  inOrder(handle, "owner_->invoke_reply()(surface_, request, ok", "LittleZanWindowActFor(method, widget_->IsMaximized())");
+  assert.match(handle, /act == LittleZanWindowAct::kMaximize\) \{\s+widget_->Maximize\(\);\s+\} else if \(ok && act == LittleZanWindowAct::kRestore\) \{\s+widget_->Restore\(\);/);
+  assert.match(handle, /act == LittleZanWindowAct::kMinimize\) \{\s+(\/\/[^\n]*\s+)*widget_->Minimize\(\);\s+\} else if \(ok && contents_ && widget_->IsActive\(\)/);
 });
 
 test("Little Zan handles bar focus and reuses hidden Route D members", () => {
