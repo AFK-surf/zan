@@ -213,6 +213,7 @@ struct Surface final : public ui::CompositorObserver {
   bool unbinding = false;
   std::unique_ptr<ui::CompositorLock> show_lock;
   Lease binding = {};
+  uint64_t parked_serial = 0;
   std::optional<Lease> parked_cancel;
   RemoteFlow<base::ReadOnlySharedMemoryRegion> flow;
 
@@ -436,6 +437,7 @@ class RemoteHost final : public gpu::mojom::ZanFrameClient,
     auto& s = it->second;
     s.ReleaseShowLock();
     s.parked = true;
+    s.parked_serial = s.binding.serial;
     s.visible = false;
     s.ResetWatch();
     s.Clear();
@@ -554,16 +556,20 @@ class RemoteHost final : public gpu::mojom::ZanFrameClient,
 
   static void Wake(void* context) {
     auto* self = static_cast<RemoteHost*>(context);
-    if (self->pacing_settling_) {
-      self->vsync_wake_ = true;
+    self->wake_pending_ = true;
+    if (self->in_tick_ || self->pacing_settling_)
       return;
-    }
-    if (self->in_tick_) {
-      self->vsync_wake_ = true;
-      return;
-    }
-    self->immediate_wake_ = true;
+    self->wake_immediate_ = true;
     self->Schedule(0);
+  }
+
+  void SchedulePendingWake(Surface* preferred = nullptr) {
+    if (!wake_pending_)
+      return;
+    if (wake_immediate_)
+      Schedule(0);
+    else
+      ScheduleVsync(FindVisibleCompositor(preferred));
   }
 
   void Schedule(int delay = 8) {
@@ -694,20 +700,22 @@ class RemoteHost final : public gpu::mojom::ZanFrameClient,
       }
       return;
     }
-    immediate_wake_ = false;
-    vsync_wake_ = false;
+    wake_pending_ = false;
+    wake_immediate_ = false;
     in_tick_ = true;
     api_->tick(NSProcessInfo.processInfo.systemUptime * 1000);
     in_tick_ = false;
     for (auto key : std::exchange(skipped_, {}))
       api_->retire(key, 0);
-    if (vsync_wake_) {
-      bool any_busy = false;
-      for (const auto& [id, s] : surfaces_)
-        any_busy |= s.flow.busy();
-      if (!any_busy)
-        ScheduleVsync(FindVisibleCompositor());
+    bool any_busy = false;
+    for (auto& [id, s] : surfaces_) {
+      if (ShouldReleaseShowLockAfterPrepareTick(s.preparing, s.flow.busy(),
+                                                s.unbinding))
+        s.ReleaseShowLock();
+      any_busy |= s.flow.busy();
     }
+    if (wake_pending_ && !any_busy)
+      SchedulePendingWake();
   }
 
   void Connected(uint64_t epoch, scoped_refptr<gpu::GpuChannelHost> channel) {
@@ -737,8 +745,9 @@ class RemoteHost final : public gpu::mojom::ZanFrameClient,
     ++epoch_;
     DetachVsync();
     in_tick_ = false;
-    immediate_wake_ = false;
-    vsync_wake_ = false;
+    pacing_settling_ = false;
+    wake_pending_ = false;
+    wake_immediate_ = false;
     if (provider_) {
       provider_->RemoveObserver(this);
       provider_.reset();
@@ -752,6 +761,7 @@ class RemoteHost final : public gpu::mojom::ZanFrameClient,
       s.ResetWatch();
       s.Clear();
       s.binding = {};
+      s.parked_serial = 0;
       s.parked_cancel.reset();
       s.pool.Clear();
       s.flow = {};
@@ -1020,9 +1030,11 @@ class RemoteHost final : public gpu::mojom::ZanFrameClient,
     if (!surface)
       return;
     auto& s = *surface;
+    bool reschedule_now = false;
     if (action == Action::kUnbind) {
       s.unbinding = false;
       s.binding = {};
+      s.parked_serial = 0;
       s.parked_cancel.reset();
       s.pool.Clear();
       s.draw_verify = {};
@@ -1052,6 +1064,7 @@ class RemoteHost final : public gpu::mojom::ZanFrameClient,
         return;
       }
       buffer->token = token;
+      bool keep_show_lock = false;
       if (!success) {
         s.pool.ReleaseBuffer(buffer_id, key, token);
         LOG(ERROR) << "RemoteHost draw rejected epoch=" << epoch_;
@@ -1062,6 +1075,13 @@ class RemoteHost final : public gpu::mojom::ZanFrameClient,
         if (!s.parked || !token.verified_flush())
           s.dirty = true;
         Send(Action::kRelease, key, buffer, {}, /*retire_on_release=*/true);
+      } else if (key.serial <= s.parked_serial) {
+        // A draw started before Park() completed after a quick reopen. Release
+        // its buffer and retire the lease without installing stale pixels or
+        // forcing a full rebind, then let the reopened frame draw.
+        Send(Action::kRelease, key, buffer, {}, /*retire_on_release=*/true);
+        keep_show_lock = s.preparing;
+        reschedule_now = true;
       } else if (s.watch && s.watch->ticket() &&
                  frame->ticket != s.watch->ticket()) {
         // The GPU still had to apply this delta, but its layout was replaced
@@ -1098,13 +1118,14 @@ class RemoteHost final : public gpu::mojom::ZanFrameClient,
           ScheduleVsync(FindVisibleCompositor(&s));
         }
       }
-      s.ReleaseShowLock();
+      if (!keep_show_lock)
+        s.ReleaseShowLock();
       SubmitNext(s);
     }
-    if (s.NeedsBind() || immediate_wake_)
+    if (s.NeedsBind() || reschedule_now)
       Schedule(0);
-    else if (vsync_wake_)
-      ScheduleVsync(FindVisibleCompositor(&s));
+    else
+      SchedulePendingWake(&s);
   }
 
   void Release(uint64_t buffer_id, Lease key, Image image,
@@ -1145,8 +1166,8 @@ class RemoteHost final : public gpu::mojom::ZanFrameClient,
   bool split_header_ = false;
   bool pacing_settling_ = false;
   bool in_tick_ = false;
-  bool immediate_wake_ = false;
-  bool vsync_wake_ = false;
+  bool wake_pending_ = false;
+  bool wake_immediate_ = false;
   raw_ptr<ui::Compositor> vsync_compositor_ = nullptr;
   base::OneShotTimer timer_;
 };
