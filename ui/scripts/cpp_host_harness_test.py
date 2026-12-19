@@ -76,6 +76,17 @@ def test_platform_helpers() -> None:
         assert harness.is_unix_sanitizer_host()
         assert "-fno-omit-frame-pointer" in harness.sanitizer_flags()
         assert harness.exe_name("probe") == "probe"
+    with tempfile.TemporaryDirectory() as td:
+        real_work = Path(td) / "real_work"
+        real_work.mkdir()
+        target = real_work / "mocks" / "a.h"
+        target.parent.mkdir()
+        target.write_text("#pragma once\n", encoding="utf-8")
+        if os.name != "nt":
+            link_work = Path(td) / "link_work"
+            os.symlink(real_work, link_work)
+            b = harness._Build(["clang++", str(target)], str(link_work / "out"), link_work)
+            assert b.norm_path(str(target)) == f"{harness.WORK_TOKEN}/mocks/a.h"
 
 
 def test_linker_flags() -> None:
@@ -609,6 +620,8 @@ def _run_suite(fn) -> None:
 
 
 def main() -> int:
+    # Isolate this self-test's internal scratch compiles from the parent runner's CAS stats.
+    os.environ.pop(harness.CAS_STATS_ENV, None)
     # Fast pure-Python suites run in-process; independent clang++-invoking CAS suites
     # run in isolated worker processes so os.environ patches stay strictly per-suite.
     workers = max(1, min(os.cpu_count() or 2, 4, len(_PARALLEL_COMPILE_SUITES)))

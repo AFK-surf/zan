@@ -294,6 +294,9 @@ run_pion_tests() {
   if [ "${ZAN_BUILD_TRACE:-0}" = 1 ]; then
     (cd "$ROOT" && python3 -B ui/scripts/real_browser/build_trace.py --inventory "$SELF_DIR/inventory.tsv")
   fi
+  if [ "${ZAN_RUN_UPDATER_TESTS:-0}" = 1 ]; then
+    (cd "$ROOT" && "$PIONC" test --locked --json updater/pion)
+  fi
 }
 
 if [ "$(uname -s)" != Darwin ]; then

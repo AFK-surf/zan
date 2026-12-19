@@ -1105,6 +1105,18 @@ class NativeCI(unittest.TestCase):
         self.assertIn('update_window_bundle_smoke.sh', verify_text)
         self.assertLess(verify_text.index('wait "$UPDATE_WINDOW_PID"'), verify_text.index('run_leak_gate_parallel'))
 
+    def test_macos_updater_tests_overlap_in_verify_and_drain_before_leak_gate(self):
+        repo_root = SCRIPTS.parents[1]
+        ci_text = (repo_root / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+        native_ui = self._extract_job_block(ci_text, "native-ui")
+        self.assertIn('ZAN_RUN_UPDATER_TESTS: "1"', native_ui)
+        self.assertNotIn("name: Test Pion updater on macOS", native_ui)
+
+        verify_text = (SCRIPTS / "verify-native-ui.sh").read_text(encoding="utf-8")
+        self.assertIn('ZAN_RUN_UPDATER_TESTS', verify_text)
+        self.assertIn('test --locked --json updater/pion', verify_text)
+        self.assertLess(verify_text.index('wait "$PION_TEST_PID"'), verify_text.index('run_leak_gate_parallel'))
+
 
 if __name__ == "__main__":
     unittest.main()

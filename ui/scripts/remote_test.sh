@@ -2,7 +2,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 tmp=$(mktemp -d)
-trap 'rm -rf "$tmp"' EXIT
+trap 'wait 2>/dev/null || true; rm -rf "$tmp"' EXIT
 export LC_ALL=C
 lib="$PWD/ui/out/libzan_remote.dylib"
 nm "$lib" >"$tmp/names"
@@ -32,24 +32,56 @@ test ! -s "$tmp/conflicts" || { cat "$tmp/conflicts"; exit 1; }
 echo "Remote: no Metal imports, selectors or duplicate Objective-C classes"
 host=ui/deps/invar/packages/host
 flags=(-fobjc-arc -Wall -Werror -Iengine/overlay -Iengine/overlay/chrome/browser/ui/zan)
+
+# All 7 harnesses are independent at compile time (dlopen $lib at run time), so compile them concurrently.
 clang "${flags[@]}" -I"$host/remote" ui/scripts/remote_host_test.m "$host/wire/iv_wire.c" \
-  -framework AppKit -framework Foundation -framework QuartzCore -o "$tmp/host"
-"$tmp/host" "$lib" "--user-data-dir=$tmp"
+  -framework AppKit -framework Foundation -framework QuartzCore -o "$tmp/host" &
+cc_host=$!
 clang "${flags[@]}" -Iui/deps/invar/packages/host_remote/native ui/scripts/remote_invoke_test.m \
-  -Wl,-dead_strip -framework AppKit -framework Foundation -o "$tmp/invoke"
-"$tmp/invoke"
+  -Wl,-dead_strip -framework AppKit -framework Foundation -o "$tmp/invoke" &
+cc_invoke=$!
 clang "${flags[@]}" -Iui/deps/invar/packages/host_remote/native ui/scripts/remote_card_test.m \
-  -Wl,-dead_strip -framework AppKit -framework Foundation -o "$tmp/card"
-"$tmp/card"
-clang "${flags[@]}" ui/scripts/remote_reentry_test.m -framework AppKit -framework Foundation -o "$tmp/reentry"
+  -Wl,-dead_strip -framework AppKit -framework Foundation -o "$tmp/card" &
+cc_card=$!
+clang "${flags[@]}" ui/scripts/remote_reentry_test.m -framework AppKit -framework Foundation -o "$tmp/reentry" &
+cc_reentry=$!
+clang "${flags[@]}" ui/scripts/remote_little_zan_test.m -framework AppKit -framework Foundation -o "$tmp/bar" &
+cc_bar=$!
+clang++ -std=c++20 "${flags[@]}" ui/scripts/little_zan_present_test.mm \
+  -framework AppKit -framework Foundation -framework QuartzCore -o "$tmp/present" &
+cc_present=$!
+clang "${flags[@]}" ui/scripts/remote_gpu_test.m -framework Foundation -framework Metal -o "$tmp/gpu" &
+cc_gpu=$!
+
+for cc_pid in "$cc_host" "$cc_invoke" "$cc_card" "$cc_reentry" "$cc_bar" "$cc_present" "$cc_gpu"; do
+  wait "$cc_pid"
+done
+
+# Run standalone non-$lib/non-Metal unit harnesses concurrently beside the first $lib host test,
+# then print their outputs in original order before the Metal/GPU replay phase.
+"$tmp/invoke" >"$tmp/invoke.out" 2>&1 &
+run_invoke=$!
+"$tmp/card" >"$tmp/card.out" 2>&1 &
+run_card=$!
+"$tmp/present" >"$tmp/present.out" 2>&1 &
+run_present=$!
+
+"$tmp/host" "$lib" "--user-data-dir=$tmp"
+invoke_rc=0
+wait "$run_invoke" || invoke_rc=$?
+cat "$tmp/invoke.out"
+test "$invoke_rc" == 0
+card_rc=0
+wait "$run_card" || card_rc=$?
+cat "$tmp/card.out"
+test "$card_rc" == 0
 "$tmp/reentry" "$lib"
-clang "${flags[@]}" ui/scripts/remote_little_zan_test.m -framework AppKit -framework Foundation -o "$tmp/bar"
 "$tmp/bar" "$lib" bar
 "$tmp/bar" "$lib" toolbar
-clang++ -std=c++20 "${flags[@]}" ui/scripts/little_zan_present_test.mm \
-  -framework AppKit -framework Foundation -framework QuartzCore -o "$tmp/present"
-"$tmp/present"
-clang "${flags[@]}" ui/scripts/remote_gpu_test.m -framework Foundation -framework Metal -o "$tmp/gpu"
+present_rc=0
+wait "$run_present" || present_rc=$?
+cat "$tmp/present.out"
+test "$present_rc" == 0
 rc=0
 "$tmp/gpu" || rc=$?
 if [[ $rc == 77 && ${GITHUB_ACTIONS:-} == true ]]; then

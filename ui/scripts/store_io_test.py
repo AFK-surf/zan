@@ -31,9 +31,9 @@ SIDEBAR_CHANGE_CB_BODY = (
 
 
 HARNESS_CODE = (
-    r"""
-#include "chrome/browser/ui/zan/zan_boost_policy.h"
-""" + stubs.STD_INCLUDES + r"""#include <cctype>
+    stubs.STD_INCLUDES
+    + r"""#include "chrome/browser/ui/zan/zan_boost_policy.h"
+#include <cctype>
 #include <climits>
 #include <filesystem>
 #include <fstream>
