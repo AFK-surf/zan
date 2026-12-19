@@ -51,10 +51,11 @@ pub struct CreateSpaceState {
   ///| The icon picked ("" none) and the Profile the Space goes to ("" the window's).
   pub icon : signals::Signal[String]
   pub profile : signals::Signal[String]
-  ///| The picker open (0 none, 1 Emoji, 2 Icon), the Profile menu open, and where either hangs in the view.
+  ///| The picker open (0 none, 1 Emoji, 2 Icon), the Profile menu open, and where either hangs in the view
+  ///| (`x`, `y`, `up`, `anchor_cx`).
   pub picker : signals::Signal[Int]
   pub profiles_open : signals::Signal[Bool]
-  pub menu_at : signals::Signal[(Double, Double, Bool)]
+  pub menu_at : signals::Signal[(Double, Double, Bool, Double)]
   pub emoji_query : ui::Field
   ///| What went with createSpace, and how far above the view's middle the drawing was: what the landing starts from.
   sent : signals::Ref[CreateSpaceLanding]
@@ -70,7 +71,7 @@ pub fn CreateSpaceState::new() -> CreateSpaceState {
     profile: signals::signal(""),
     picker: signals::signal(0),
     profiles_open: signals::signal(false),
-    menu_at: signals::signal((0.0, 0.0, false)),
+    menu_at: signals::signal((0.0, 0.0, false, 0.0)),
     emoji_query: ui::Field::new(),
     sent: signals::ref_new(CreateSpaceLanding::{ id: "", profile_id: "", icon: "", glow: 0L }),
     rise: signals::ref_new(0.0),
@@ -245,13 +246,16 @@ fn cs_button(parent : view::View, label : () -> String, act : (view::View) -> Un
 
 ///| Opens a menu of the view (`open`) hung below `from`, `x` along it; one about `up_h` tall that has no room below it
 ///| in the view but has above it hangs above `from` instead (`at`: its x, its top or, hung above, its bottom's distance
-///| from the view's bottom, and which).
-fn cs_hang(layer : view::View, from : view::View, at : signals::Signal[(Double, Double, Bool)], open : () -> Unit, up_h~ : Double = 0.0) -> Unit {
+///| from the view's bottom, whether it hangs above, and the anchor's horizontal center in `layer`).
+///| When `arrow` is true, reserves 12pt clearance so the 10pt rounded-triangle tip sits 2pt from the anchor.
+fn cs_hang(layer : view::View, from : view::View, at : signals::Signal[(Double, Double, Bool, Double)], open : () -> Unit, up_h~ : Double = 0.0, arrow~ : Bool = false) -> Unit {
   let (lx, ly, _, lh) = layer.placed_window_now()
-  let (bx, by, _, bh) = from.placed_window_now()
-  let below = by - ly + bh + 6.0
-  let up = up_h > 0.0 && below + up_h > lh - 4.0 && by - ly - 6.0 - up_h >= 4.0
-  at.set((bx - lx, if up { lh - (by - ly) + 6.0 } else { below }, up))
+  let (bx, by, bw, bh) = from.placed_window_now()
+  let gap = if arrow { 12.0 } else { 6.0 }
+  let need_h = if arrow && up_h > 0.0 { up_h + 10.0 } else { up_h }
+  let below = by - ly + bh + gap
+  let up = need_h > 0.0 && below + need_h > lh - 4.0 && by - ly - gap - need_h >= 4.0
+  at.set((bx - lx, if up { lh - (by - ly) + gap } else { below }, up, bx - lx + bw * 0.5))
   open()
 }
 
@@ -263,7 +267,9 @@ fn cs_room(layer : view::View, want : Double) -> Double {
 
 ///| A menu's card at `menu_at`, `w` wide, inside the view: a modal layer (Tab and the keys stay in it) over a scrim that
 ///| closes it, coming and going as every menu of the shell does (`shell_menu_show` / `shell_menu_reveal`).
-fn cs_menu_card(layer : view::View, at : signals::Signal[(Double, Double, Bool)], query : ui::Field, on : () -> Bool, close : () -> Unit, w : () -> Double, body : (view::View) -> Unit, pad~ : Double = CTX_CARD_PAD) -> Unit {
+///| When `arrow` is true, renders as a single-layer Liquid Glass system popover with an integrated rounded-triangle
+///| arrow pointing at the anchor's horizontal center.
+fn cs_menu_card(layer : view::View, at : signals::Signal[(Double, Double, Bool, Double)], query : ui::Field, on : () -> Bool, close : () -> Unit, w : () -> Double, body : (view::View) -> Unit, pad~ : Double = CTX_CARD_PAD, arrow~ : Bool = false) -> Unit {
   shell_ui::shell_menu_show(layer, on, fn(m : view::View) -> Unit {
     // (the modal layer takes the keys: Escape closes it, or ends the search's preedit where one reaches it)
     let _ = m.over(true).modal(true).on_key(fn(k : view::Key) -> Bool {
@@ -281,13 +287,14 @@ fn cs_menu_card(layer : view::View, at : signals::Signal[(Double, Double, Bool)]
     let _ = m.box(fn(card : view::View) -> Unit {
       // (inside the view, 4pt in from each side: a short view keeps the card whole on it, its top or bottom pulled in)
       let place = fn() {
-        let (x, y, up) = at.get()
+        let (x, y, up, ax) = at.get()
         let (lw, lh) = match layer.laid_size_told() { Some(sz) => sz; None => (x + w() + 4.0, 0.0) }
         let ch = match card.laid_size_told() { Some((_, h)) => h; None => 0.0 }
-        (x.min(lw - 4.0 - w()).max(4.0), if lh > 0.0 { y.min(lh - 4.0 - ch).max(4.0) } else { y }, up)
+        let top_pad = if arrow { 14.0 } else { 4.0 }
+        (x.min(lw - 4.0 - w()).max(4.0), if lh > 0.0 { y.min(lh - top_pad - ch).max(top_pad) } else { y }, up, ax)
       }
       let _ = card.over_at(fn() {
-        let (x, y, up) = place()
+        let (x, y, up, _) = place()
         if up { (Some(x), None, None, Some(y)) } else { (Some(x), Some(y), None, None) }
       }).width(fn() { Some(w()) }).rigid()
       .padding((pad, pad, pad, pad))
@@ -296,7 +303,7 @@ fn cs_menu_card(layer : view::View, at : signals::Signal[(Double, Double, Bool)]
       let card_room = fn() -> Double {
         match card.laid_size_told() {
           Some((cw, ch)) => {
-            let (x, y, up) = place()
+            let (x, y, up, _) = place()
             let (rx, ry) = (lx + x, ly + (if up { lh - y - ch } else { y }))
             let (ww, wh) = (card.window_w(), card.window_h())
             rx.min(ww - rx - cw).min(ry.min(wh - ry - ch))
@@ -304,26 +311,44 @@ fn cs_menu_card(layer : view::View, at : signals::Signal[(Double, Double, Bool)]
           None => 0.0
         }
       }
-      let _ = lg::liquid_panel_surface_decorate(
-        card,
-        radius=CTX_CARD_R,
-        solid=fn() { sidebar_menu_ground_for(lg::is_dark_in(card)) },
-        shadow=fn() { shell_ui::shell_popover_shadow(lg::is_dark_in(card), room=card_room()) },
-        solid_edge=fn() { (0.5, shell_ui::shell_popover_edge_color(lg::is_dark_in(card))) },
-      )
-      let _ = card.box(fn(veil : view::View) -> Unit {
-        let _ = veil
-        .over(view::Live::Is(true))
-        .radius(view::Live::Is(CTX_CARD_R))
-        .points(view::Live::Is(false))
-        .ground(view::Live::By(fn() { zan_menu_glass_veil(lg::is_dark_in(veil)) }))
-      })
+      if arrow {
+        let _ = lg::liquid_popover_surface_decorate(
+          card,
+          radius=CTX_CARD_R,
+          solid=fn() { sidebar_menu_ground_for(lg::is_dark_in(card)) },
+          shadow=fn() { shell_ui::shell_popover_shadow(lg::is_dark_in(card), room=card_room()) },
+          solid_edge=fn() { (0.5, shell_ui::shell_popover_edge_color(lg::is_dark_in(card))) },
+          arrow=fn() {
+            let (x, _, up, ax) = place()
+            Some((if up { view::Side::Bottom } else { view::Side::Top }, ax - x))
+          },
+        )
+      } else {
+        let _ = lg::liquid_panel_surface_decorate(
+          card,
+          radius=CTX_CARD_R,
+          solid=fn() { sidebar_menu_ground_for(lg::is_dark_in(card)) },
+          shadow=fn() { shell_ui::shell_popover_shadow(lg::is_dark_in(card), room=card_room()) },
+          solid_edge=fn() { (0.5, shell_ui::shell_popover_edge_color(lg::is_dark_in(card))) },
+        )
+        let _ = card.box(fn(veil : view::View) -> Unit {
+          let _ = veil
+          .over(view::Live::Is(true))
+          .radius(view::Live::Is(CTX_CARD_R))
+          .points(view::Live::Is(false))
+          .ground(view::Live::By(fn() { zan_menu_glass_veil(lg::is_dark_in(veil)) }))
+        })
+      }
       let inner = card.box(fn(b : view::View) -> Unit {
         let _ = b.gap(6.0)
         body(b)
       })
-      // (grown out of the corner that hangs on what opened it)
-      shell_ui::shell_menu_reveal(card, fn() { (0.0, if place().2 { 1.0 } else { 0.0 }) }, body=inner)
+      // (grown out of the arrow tip or the corner that hangs on what opened it)
+      shell_ui::shell_menu_reveal(card, fn() {
+        let (x, _, up, ax) = place()
+        let px = if arrow { ((ax - x) / w().max(1.0)).max(0.0).min(1.0) } else { 0.0 }
+        (px, if up { 1.0 } else { 0.0 })
+      }, body=inner)
     })
   })
 }
@@ -467,7 +492,7 @@ let CS_PICKER_H : Double = 8.0 + 24.0 + 6.0 + 28.0 + 4.0 + (CS_CELL * 5.0 + CS_G
 
 ///| A Space icon picker hung in `layer` (a modal card, `at`) while `page` is open (and `on` holds): `cs_icon_pages` in it, `close` on
 ///| Escape or a press beside it.
-fn cs_icon_picker(layer : view::View, at : signals::Signal[(Double, Double, Bool)], page : signals::Signal[Int], query : ui::Field, picked : () -> String, pick : (String) -> Unit, close : () -> Unit, on~ : () -> Bool = fn() { true }) -> Unit {
+fn cs_icon_picker(layer : view::View, at : signals::Signal[(Double, Double, Bool, Double)], page : signals::Signal[Int], query : ui::Field, picked : () -> String, pick : (String) -> Unit, close : () -> Unit, on~ : () -> Bool = fn() { true }) -> Unit {
   // (six cells a row, fewer in a narrow sidebar: the card as wide as its whole cells, their gaps and its 8pt sides)
   let w = fn() {
     let n = ((cs_room(layer, CS_PANEL_W) - 16.0 + CS_GRID_GAP) / (CS_CELL + CS_GRID_GAP)).floor().max(4.0)
@@ -476,7 +501,7 @@ fn cs_icon_picker(layer : view::View, at : signals::Signal[(Double, Double, Bool
   cs_menu_card(layer, at, query, fn() { page.get() != 0 && on() }, close, w, fn(card : view::View) -> Unit {
     let _ = card.says(Some(view::said(view::Role::Dialog, label="Space Icon")))
     cs_icon_pages(card, page, query, picked, pick)
-  }, pad=8.0)
+  }, pad=8.0, arrow=true)
 }
 
 ///| Create a Space's picker under its icon button.
@@ -599,8 +624,8 @@ pub fn build_create_space(layer : view::View, store : SidebarStore) -> Unit {
     })
     let _ = form.box(fn(row : view::View) -> Unit {
       cs_row_look(row, strong=true)
-      let _ = cs_button(row, fn() { "Space Icon" }, fn(_v) {
-        cs_hang(layer, row, cs.menu_at, fn() { cs.profiles_open.set(false); cs.picker.set(if cs.picker.get() == 0 { 1 } else { 0 }) })
+      let _ = cs_button(row, fn() { "Space Icon" }, fn(v) {
+        cs_hang(layer, v, cs.menu_at, fn() { cs.profiles_open.set(false); cs.picker.set(if cs.picker.get() == 0 { 1 } else { 0 }) }, up_h=CS_PICKER_H, arrow=true)
       }, fn(b, hover_t) {
         // (a circle 4pt in from the row's 12pt corner: it follows it)
         let _ = b.width(24.0).height(24.0).radius(12.0).center().rigid()

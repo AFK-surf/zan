@@ -489,7 +489,25 @@ test "Space icon picker grid: 4pt column and row gaps on Emoji and Icon pages, a
     t.run_for(300.0)
     let (dcx, dcy, dcw, dch) = t.get(view::Role::Dialog, label="Space Icon").rect
     debug_assert(near(dcw, 212.0), "library picker inner width \{dcw} != 212.0 (6 cols * 32 + 5 * 4) at x=\{dcx}")
-    // Picker card uses unified shell_popover_rim: at tight 4pt sidebar room, dy <= 1.0 and light alpha <= 0x18 (no dark bar).
+    // Picker card uses Liquid Glass with an integrated rounded-triangle popover arrow and soft room-aware shadow.
+    let sc = t.scene()
+    let mut saw_glass_arrow = false
+    let mut saw_shadow_arrow = false
+    let mut si = 0
+    while si < sc.ninst {
+      let b = si * 64
+      let k = sc.inst[b + 5].to_double()
+      if k == 6.0 && (sc.inst[b + 2].to_double() - 228.0).abs() < 1.0 && sc.inst[b + 23].to_double() <= -3.0 {
+        saw_glass_arrow = true
+      }
+      if k == 2.0 && (sc.inst[b + 2].to_double() - 228.0).abs() < 1.0 && sc.inst[b + 20].to_double() <= -3.0 {
+        saw_shadow_arrow = true
+      }
+      si += 1
+    }
+    debug_assert(saw_glass_arrow, "Space icon picker must render Liquid Glass with integrated rounded-triangle arrow")
+    debug_assert(saw_shadow_arrow, "Space icon picker outer shadow must carry matching rounded-triangle arrow code")
+    lg::assert_no_nested_glass(t, label="space_icon_picker_glass_arrow")
     let mut saw_picker_shadow = false
     for sh in t.drawn_shadows() {
       if (sh.2 - 228.0).abs() < 1.0 && (sh.3 - (dch + 16.0)).abs() < 2.0 {
