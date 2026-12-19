@@ -13,6 +13,7 @@
 
 #import "components/remote_cocoa/app_shim/native_widget_mac_nswindow.h"
 #include "ui/base/accelerators/accelerator.h"
+#include "ui/events/keycodes/keyboard_codes.h"
 #import "ui/base/cocoa/default_command_dispatcher_delegate.h"
 #include "ui/views/focus/focus_manager.h"
 #include "ui/views/widget/widget.h"
@@ -28,15 +29,20 @@
                (NSEventModifierFlagCommand | NSEventModifierFlagOption |
                 NSEventModifierFlagControl | NSEventModifierFlagShift);
   NSString* key = event.charactersIgnoringModifiers.lowercaseString;
-  if (flags == NSEventModifierFlagCommand &&
-      ([key isEqual:@"w"] || [key isEqual:@"o"])) {
+  // (Cmd+[ and Cmd+]: this window's history, not the Back and Forward of the
+  // History menu, which act on a browser window)
+  ui::KeyboardCode code = [key isEqual:@"w"]   ? ui::VKEY_W
+                          : [key isEqual:@"o"] ? ui::VKEY_O
+                          : [key isEqual:@"["] ? ui::VKEY_OEM_4
+                          : [key isEqual:@"]"] ? ui::VKEY_OEM_6
+                                               : ui::VKEY_UNKNOWN;
+  if (flags == NSEventModifierFlagCommand && code != ui::VKEY_UNKNOWN) {
     auto* widget =
         views::Widget::GetWidgetForNativeWindow(gfx::NativeWindow(window));
     if (widget && widget->GetFocusManager() &&
         (event.isARepeat ||
          widget->GetFocusManager()->ProcessAccelerator(
-             ui::Accelerator([key isEqual:@"w"] ? ui::VKEY_W : ui::VKEY_O,
-                             ui::EF_COMMAND_DOWN)))) {
+             ui::Accelerator(code, ui::EF_COMMAND_DOWN)))) {
       return ui::PerformKeyEquivalentResult::kHandled;
     }
   }

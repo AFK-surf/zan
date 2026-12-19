@@ -281,8 +281,12 @@ class LittleZan final : public views::WidgetDelegate,
     root->AddObserver(this);
     widget_->AddObserver(this);
     auto* focus = widget_->GetFocusManager();
+    static_assert(ui::VKEY_OEM_4 == kLittleZanBackKey &&
+                  ui::VKEY_OEM_6 == kLittleZanForwardKey);
     for (auto key : {ui::Accelerator(ui::VKEY_W, kCommand),
-                     ui::Accelerator(ui::VKEY_O, kCommand)}) {
+                     ui::Accelerator(ui::VKEY_O, kCommand),
+                     ui::Accelerator(ui::VKEY_OEM_4, kCommand),
+                     ui::Accelerator(ui::VKEY_OEM_6, kCommand)}) {
       focus->RegisterAccelerator(key, ui::AcceleratorManager::kHighPriority,
                                  this);
     }
@@ -680,6 +684,8 @@ class LittleZan final : public views::WidgetDelegate,
     snap.Set("targetSpaceId", target_);
     snap.Set("menuCloseSeq", menu_close_seq_);
     snap.Set("canEditUrl", true);
+    snap.Set("canGoBack", contents_->GetController().CanGoBack());
+    snap.Set("canGoForward", contents_->GetController().CanGoForward());
     if (omnibox_seq_ > 0) {
       base::DictValue omni;
       omni.Set("seq", static_cast<int>(omnibox_seq_));
@@ -830,6 +836,8 @@ class LittleZan final : public views::WidgetDelegate,
         Push();
         ok = true;
       }
+    } else if (method == "goBack" || method == "goForward") {
+      ok = GoHistory(method == "goBack" ? -1 : 1);
     } else if (method == "close") {
       ok = true;
     }
@@ -893,9 +901,39 @@ class LittleZan final : public views::WidgetDelegate,
     return true;
   }
 
+  // One step back (-1) or forward (1) in the page's history; false at its end.
+  bool GoHistory(int step) {
+    if (!contents_ || widget_->IsClosed() || before_unload_) {
+      return false;
+    }
+    auto& history = contents_->GetController();
+    if (step < 0 ? !history.CanGoBack() : !history.CanGoForward()) {
+      return false;
+    }
+    if (OverlayOpen()) {
+      menu_open_ = url_edit_open_ = false;
+      ++menu_close_seq_;
+      StopOmnibox();
+      Layout();
+    }
+    if (step < 0) {
+      history.GoBack();
+    } else {
+      history.GoForward();
+    }
+    Push();
+    return true;
+  }
+
   bool CanHandleAccelerators() const override { return contents_ != nullptr; }
 
   bool AcceleratorPressed(const ui::Accelerator& key) override {
+    if (int step = LittleZanHistoryStep(key.key_code())) {
+      if (!key.IsRepeat()) {
+        GoHistory(step);
+      }
+      return true;
+    }
     if (!key.IsRepeat() && contents_ &&
         (key.key_code() != ui::VKEY_O || Promote(target_))) {
       widget_->Close();

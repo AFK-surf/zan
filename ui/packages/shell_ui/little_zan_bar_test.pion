@@ -31,7 +31,7 @@ fn lz_many_spaces(count : Int) -> Array[LittleZanSpace] {
   out
 }
 
-fn lz_sample_state(dark : Bool, is_mac~ : Bool = true, lead~ : Double = 0.0, trail~ : Double = 0.0) -> LittleZanState {
+fn lz_sample_state(dark : Bool, is_mac~ : Bool = true, lead~ : Double = 0.0, trail~ : Double = 0.0, back~ : Bool = false, forward~ : Bool = false) -> LittleZanState {
   LittleZanState::{
     url: "https://github.com/AFK-surf/zan",
     host: "github.com",
@@ -50,6 +50,8 @@ fn lz_sample_state(dark : Bool, is_mac~ : Bool = true, lead~ : Double = 0.0, tra
     omnibox_seq: 0,
     omnibox_query: "",
     omnibox_matches: [],
+    can_go_back: back,
+    can_go_forward: forward,
   }
 }
 
@@ -87,6 +89,8 @@ fn lz_mount(
     on_omnibox_query: fn(q : String, seq : Int) { calls.push("omniboxQuery:\{seq}:\{q}") },
     on_omnibox_stop: fn() { calls.push("omniboxStop") },
     on_navigate: fn(text : String) { calls.push("navigate:" + text) },
+    on_go_back: fn() { calls.push("goBack") },
+    on_go_forward: fn() { calls.push("goForward") },
   }
   let t = ui::Tester::tree(
     fn(root : view::View) -> Unit {
@@ -951,5 +955,101 @@ test "little_zan_bar: a right click outside the open Space menu closes it, as a 
     debug_assert(calls.contains("menu:close:0"), "the host told it closed: " + calls.join(","))
     lz_assert_zero_hz(t, "after a right click closed the Space menu")
   }
+  t.dispose()
+}
+
+test "little_zan_bar: Back makes its way in left of the Profile capsule once there is history, pushing it right without a jump; Cmd/Ctrl+[ and ] go back and forward, forward with no button" {
+  for dark in [false, true] {
+    let tone = if dark { "dark" } else { "light" }
+    let calls : Array[String] = []
+    let (t, st, _mo) = lz_mount(lz_sample_state(dark, lead=80.0), calls=calls)
+    t.run_for(200.0)
+    t.draw()
+    debug_assert(t.query(view::Role::Button, label="Back") is None, "\{tone}: no Back with no history")
+    debug_assert(t.query(view::Role::Button, label="Forward") is None, "\{tone}: never a Forward button")
+    let p0 = t.rect_of("Default").unwrap_or((0.0, 0.0, 0.0, 0.0))
+    let dom0 = t.rect_of("github.com").unwrap_or((0.0, 0.0, 0.0, 0.0))
+    // (the keys do nothing with nowhere to go, and are not let through to the page's window)
+    t.key(ui::key_of_char('['), mods=ui::mod_cmd)
+    t.key(ui::key_of_char(']'), mods=ui::mod_cmd)
+    debug_assert(calls.length() == 0, "\{tone}: no history, no navigation: \{calls.join(", ")}")
+
+    // History behind the page: Back comes in over frames, the capsule moving right a little each frame.
+    st.set(LittleZanState::{ ..st.untracked(), can_go_back: true })
+    let mut last = p0.0
+    let mut steps = 0
+    let mut widest = 0.0
+    for _i in 0..<40 {
+      t.frame(ms=1000.0 / 60.0)
+      let x = t.rect_of("Default").unwrap_or((0.0, 0.0, 0.0, 0.0)).0
+      debug_assert(x >= last - 0.01, "\{tone}: the capsule only moves right as Back comes (\{last} -> \{x})")
+      if x - last > 0.01 { steps += 1 }
+      if x - last > widest { widest = x - last }
+      last = x
+    }
+    t.run_for(200.0)
+    t.draw()
+    let p1 = t.rect_of("Default").unwrap_or((0.0, 0.0, 0.0, 0.0))
+    let (bx, by, bw, bh) = lz_node_rect(t, view::Role::Button, "Back")
+    debug_assert((p1.0 - p0.0 - (LITTLE_ZAN_CTRL_H + SP_8 - 12.0)).abs() <= 0.5, "\{tone}: the capsule rests Back's width and a gap, less its pull toward the window's controls, further right (\{p0.0} -> \{p1.0})")
+    debug_assert(steps >= 5 && widest <= 12.0, "\{tone}: pushed over frames, not at once (\{steps} steps, widest \{widest})")
+    debug_assert((bx - (80.0 + LITTLE_ZAN_EDGE_PAD - 12.0)).abs() <= 0.5 && bw == LITTLE_ZAN_CTRL_H && bh == LITTLE_ZAN_CTRL_H, "\{tone}: Back is a \{bw} x \{bh} square at \{bx}")
+    debug_assert(bx + bw + SP_8 <= p1.0 + 0.5, "\{tone}: Back lies left of the capsule")
+    let dom1 = t.rect_of("github.com").unwrap_or((0.0, 0.0, 0.0, 0.0))
+    debug_assert((dom1.0 - dom0.0).abs() <= 0.5, "\{tone}: the domain keeps the middle of the bar (\{dom0.0} -> \{dom1.0})")
+    debug_assert(!t.drags_window_at(bx + bw / 2.0, by + bh / 2.0), "\{tone}: Back never drags the window")
+    let cf = t.contrast_faults()
+    debug_assert(cf.length() == 0, "\{tone} Back contrast faults: \{cf.join("; ")}")
+    t.assert_ui_craft()
+    lz_assert_zero_hz(t, "\{tone} with Back")
+
+    // Ghost: no face at rest, one under the pointer.
+    t.move_to(bx + bw / 2.0, by + bh / 2.0)
+    t.run_for(220.0)
+    t.draw()
+    let cf_hover = t.contrast_faults()
+    debug_assert(cf_hover.length() == 0, "\{tone} Back hover contrast faults: \{cf_hover.join("; ")}")
+    t.click(view::Role::Button, label="Back")
+    debug_assert(calls.length() == 1 && calls[0] == "goBack", "\{tone}: Back goes back: \{calls.join(", ")}")
+    calls.clear()
+    t.key(ui::key_of_char('['), mods=ui::mod_cmd)
+    t.key(ui::key_of_char(']'), mods=ui::mod_cmd)
+    debug_assert(calls.length() == 1 && calls[0] == "goBack", "\{tone}: Cmd+[ goes back, Cmd+] nowhere with nothing ahead: \{calls.join(", ")}")
+    calls.clear()
+    st.set(LittleZanState::{ ..st.untracked(), can_go_forward: true })
+    t.draw()
+    debug_assert(t.query(view::Role::Button, label="Forward") is None, "\{tone}: forward has no button")
+    t.key(ui::key_of_char(']'), mods=ui::mod_cmd)
+    debug_assert(calls.length() == 1 && calls[0] == "goForward", "\{tone}: Cmd+] goes forward: \{calls.join(", ")}")
+    t.key(ui::key_of_char('['), mods=ui::mod_ctrl)
+    debug_assert(calls.length() == 1, "\{tone}: Ctrl+[ is not the mac's key")
+
+    // Back at the first page: Back goes out the way it came, the capsule back where it was.
+    t.move_to(400.0, 200.0)
+    st.set(LittleZanState::{ ..st.untracked(), can_go_back: false })
+    let mut back_last = p1.0
+    for _i in 0..<40 {
+      t.frame(ms=1000.0 / 60.0)
+      let x = t.rect_of("Default").unwrap_or((0.0, 0.0, 0.0, 0.0)).0
+      debug_assert(x <= back_last + 0.01, "\{tone}: the capsule only moves left as Back goes (\{back_last} -> \{x})")
+      back_last = x
+    }
+    t.run_for(300.0)
+    t.draw()
+    debug_assert(t.query(view::Role::Button, label="Back") is None, "\{tone}: Back is gone at the first page")
+    debug_assert((t.rect_of("Default").unwrap_or((0.0, 0.0, 0.0, 0.0)).0 - p0.0).abs() <= 0.5, "\{tone}: the capsule is back where it was")
+    lz_assert_zero_hz(t, "\{tone} after Back left")
+    t.dispose()
+  }
+
+  // Windows keys, and a bar too narrow for the domain draws no Back (its keys still go).
+  let calls : Array[String] = []
+  let (t, _st, _mo) = lz_mount(lz_sample_state(false, is_mac=false, trail=138.0, back=true, forward=true), w=300.0, h=300.0, calls=calls)
+  t.run_for(200.0)
+  t.draw()
+  debug_assert(t.query(view::Role::Button, label="Back") is None, "narrow: no Back")
+  t.key(ui::key_of_char('['), mods=ui::mod_ctrl)
+  t.key(ui::key_of_char(']'), mods=ui::mod_ctrl)
+  debug_assert(calls.length() == 2 && calls[0] == "goBack" && calls[1] == "goForward", "Ctrl+[ and Ctrl+] on non-mac: \{calls.join(", ")}")
   t.dispose()
 }
