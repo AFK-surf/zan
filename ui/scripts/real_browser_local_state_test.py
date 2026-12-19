@@ -12,6 +12,7 @@ sys.path.insert(0, str(REAL_BROWSER_DIR))
 with mock.patch.dict(sys.modules, {"websocket": mock.MagicMock(), "psutil": mock.MagicMock()}):
     import crashpad
     import profiles
+    import session_recovery
 
 
 def local_state(directory, names):
@@ -132,7 +133,8 @@ class LocalStateOverlapOrderTest(unittest.TestCase):
                 mock.patch.object(profiles.TRACE, "check_complete", lambda: events.append("trace_complete")), \
                 mock.patch.object(profiles, "scratch", tmp_ctx), \
                 mock.patch.object(profiles, "launch", ctx), \
-                mock.patch.object(profiles, "catalog", lambda _p: {"Default": {"name": "Your Zan"}}), \
+                mock.patch.object(profiles, "catalog", lambda _p: {}), \
+                mock.patch.object(profiles, "names_on_disk", lambda _p: (events.append("names_on_disk"), {"Default": "Your Zan"})[1]), \
                 mock.patch.object(profiles, "case_create", lambda _b, persisted=True: (events.append(f"create:{persisted}"), None)[1]), \
                 mock.patch.object(profiles, "case_rename", lambda _b, _c: events.append("rename")), \
                 mock.patch.object(profiles, "case_drag_before", lambda _b: events.append("drag")), \
@@ -141,7 +143,8 @@ class LocalStateOverlapOrderTest(unittest.TestCase):
                 mock.patch.object(profiles.app_menu, "check_command_bar", lambda _b, _u: events.append("command_bar")), \
                 mock.patch.object(profiles, "case_compact_spaces", lambda _b: events.append("compact_spaces")), \
                 mock.patch.object(profiles, "case_switch", lambda _b, _o, _m: events.append("switch")), \
-                mock.patch.object(profiles, "case_delete", lambda _b, _c=None: events.append("delete")):
+                mock.patch.object(profiles, "case_delete", lambda _b, _c=None, wait_disk=True: events.append(f"delete:{wait_disk}")):
+            browser.desktop.rename_profile_names.return_value = ["Your Zan"]
             profiles.check_profiles(Path("/bin/true"), Path("/tmp/lib"))
 
         # (the Zan Menu's Command Bar case on Windows alone, where the sidebar has the menu)
@@ -149,7 +152,7 @@ class LocalStateOverlapOrderTest(unittest.TestCase):
             "settings", "create:False", "rename", "click:Close Settings",
             *(["command_bar"] if sys.platform == "win32" else []),
             "drag", "nav", "app_menu", "compact_spaces",
-            "settings", "switch", "delete", "trace_complete",
+            "settings", "switch", "delete:False", "names_on_disk", "trace_complete",
         ])
 
     def test_profiles_schedules_create_before_check_tabs_and_reads_id_after(self):
@@ -176,6 +179,10 @@ class LocalStateOverlapOrderTest(unittest.TestCase):
         def provider_ctx():
             yield ("http://127.0.0.1:0", None)
 
+        disk_snapshots = iter([
+            {"Default": "HandoffHome", "Profile 1": profiles.RENAMED},
+            {"Default": "HandoffHome"},
+        ])
         with mock.patch.object(profiles.TRACE, "enabled", False), \
                 mock.patch.object(profiles, "verify_recovery", lambda *a: events.append("recovery")), \
                 mock.patch.object(profiles, "search_provider", provider_ctx), \
@@ -185,22 +192,23 @@ class LocalStateOverlapOrderTest(unittest.TestCase):
                 mock.patch.object(profiles, "check_navigation", lambda *a, **k: events.append("nav")), \
                 mock.patch.object(profiles, "scratch", tmp_ctx), \
                 mock.patch.object(profiles, "launch", ctx), \
-                mock.patch.object(profiles, "catalog", lambda _p: {"Default": {"name": "Your Zan"}}), \
+                mock.patch.object(profiles, "catalog", lambda _p: {}), \
                 mock.patch.object(profiles, "case_create", lambda _b, persisted=True: (events.append(f"create:{persisted}"), None)[1]), \
                 mock.patch.object(profiles, "check_tabs", lambda _b, _u: events.append("check_tabs")), \
                 mock.patch.object(profiles, "switch_rename_editor", lambda _b, orig: (events.append("switch_editor"), "HandoffHome")[1]), \
                 mock.patch.object(profiles, "case_rename", lambda _b, cid: events.append(f"rename:{cid}")), \
                 mock.patch.object(profiles, "case_switch", lambda _b, _o, _m: events.append("switch")), \
-                mock.patch.object(profiles, "names_on_disk", lambda _p: {"Default": "HandoffHome", "Profile 1": profiles.RENAMED}), \
-                mock.patch.object(profiles, "case_delete", lambda _b, cid=None: events.append(f"delete:{cid}")), \
+                mock.patch.object(profiles, "names_on_disk", lambda _p: next(disk_snapshots)), \
+                mock.patch.object(profiles, "case_delete", lambda _b, cid=None, wait_disk=True: events.append(f"delete:{cid}:{wait_disk}")), \
                 mock.patch.object(profiles, "check_active_profile_path", lambda _b, pid: events.append(f"path:{pid}")), \
                 mock.patch.object(profiles.subprocess, "run", lambda *a, **k: events.append("e2e")):
+            browser.desktop.rename_profile_names.return_value = ["Your Zan"]
             profiles.check_profiles(Path("/bin/true"), Path("/tmp/lib"))
 
         self.assertLess(events.index("create:False"), events.index("check_tabs"))
         self.assertLess(events.index("check_tabs"), events.index(f"profile_id:{profiles.NAME}"))
         self.assertIn("rename:Profile 1", events)
-        self.assertIn("delete:Profile 1", events)
+        self.assertIn("delete:Profile 1:False", events)
 
 
 class BoundedPollBackoffTest(unittest.TestCase):
@@ -265,6 +273,64 @@ class BoundedPollBackoffTest(unittest.TestCase):
 
         self.assertEqual(sleeps[:6], [0.025, 0.0375, 0.05625, 0.084375, 0.1, 0.1])
         self.assertAlmostEqual(now[0], 12.0, places=6)
+
+
+class InitialProfileNameAndFastDeleteTest(unittest.TestCase):
+    """Avoid idling on Chromium's 10s Local State timer at startup and before immediate shutdown."""
+
+    def test_initial_profile_name_prefers_disk_then_sole_ui_row(self):
+        browser = mock.MagicMock()
+        browser.desktop.rename_profile_names.return_value = ["Your Zan"]
+        with mock.patch.object(profiles, "catalog", lambda _p: {"Default": {"name": "DiskName"}}):
+            self.assertEqual(profiles.initial_profile_name(browser), "DiskName")
+        with mock.patch.object(profiles, "catalog", lambda _p: {}):
+            self.assertEqual(profiles.initial_profile_name(browser), "Your Zan")
+            browser.desktop.rename_profile_names.return_value = []
+            self.assertIsNone(profiles.initial_profile_name(browser))
+            browser.desktop.rename_profile_names.return_value = ["Your Zan", "Other"]
+            self.assertIsNone(profiles.initial_profile_name(browser))
+
+    def test_case_delete_wait_disk_false_checks_ui_without_polling_local_state(self):
+        browser = mock.MagicMock()
+        browser.proc.poll.return_value = None
+        browser.desktop.find.return_value = []
+        catalog_calls = []
+        with mock.patch.object(profiles, "catalog", lambda _p: catalog_calls.append(1) or {}), \
+                mock.patch.object(profiles.time, "sleep"):
+            profiles.case_delete(browser, wait_disk=False)
+        self.assertEqual(catalog_calls, [])
+        browser.click.assert_any_call("Delete Profile " + profiles.RENAMED, invoke=True, witness=None)
+        browser.click.assert_any_call(
+            "Confirm Delete Profile " + profiles.RENAMED,
+            invoke=True,
+            witness=("case_delete", "settings-delete"),
+        )
+        browser.check.assert_called_once_with("delete")
+
+    def test_session_recovery_first_checkpoint_does_not_wait_for_preferences_timer(self):
+        self.assertIsNone(session_recovery.first_session_checkpoint({}, {}))
+        self.assertIsNone(session_recovery.first_session_checkpoint({}, {"Session_1": 8}))
+        self.assertEqual(
+            session_recovery.first_session_checkpoint({}, {"Session_1": 1864}),
+            {"encrypted": {"Session_1": 1864}},
+        )
+        self.assertEqual(
+            session_recovery.first_session_checkpoint({"Session_1": [True, False]}, {}),
+            {"encrypted": {}},
+        )
+        # Final flush still strictly requires exit_type == Crashed and full save-delay/quiet windows.
+        ready, reason, _ = session_recovery.session_flush_status(
+            "Normal",
+            {"Session_1": [True, True]},
+            {"Session_1": 3328},
+            {"Session_1": 1864},
+            True,
+            now=10.0,
+            nav_ready_at=0.0,
+            last_growth_at=5.0,
+        )
+        self.assertFalse(ready)
+        self.assertIn("exit_type Crashed", reason)
 
 
 if __name__ == "__main__":

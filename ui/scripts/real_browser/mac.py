@@ -99,6 +99,18 @@ class DesktopInput:
                 if (role is None or kind == role)
                 and label in (attr(node, "AXTitle"), attr(node, "AXDescription"))]
 
+    def rename_profile_names(self):
+        prefix = "Rename Profile "
+        names = []
+        for node, kind in self.nodes(attr(self.app, "AXWindows") or []):
+            if kind != "AXButton" or attr(node, "AXHidden"):
+                continue
+            for label in (attr(node, "AXTitle"), attr(node, "AXDescription")):
+                if isinstance(label, str) and label.startswith(prefix):
+                    names.append(label[len(prefix):])
+                    break
+        return names
+
     def window_titles(self):
         return [attr(node, "AXTitle") or ""
                 for node, role in self.nodes(attr(self.app, "AXWindows") or []) if role == "AXWindow"]

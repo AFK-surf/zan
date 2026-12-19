@@ -392,6 +392,20 @@ class DesktopInput:
         return [el.window_text() for root in self.roots() for el in root.descendants()
                 if el.is_visible() and el.window_text()]
 
+    def rename_profile_names(self):
+        prefix = "Rename Profile "
+        for attempt in range(3):
+            try:
+                return [
+                    el.window_text()[len(prefix):]
+                    for root in self.roots()
+                    for el in root.descendants(control_type="Button")
+                    if el.is_visible() and el.window_text().startswith(prefix)
+                ]
+            except (COMError, KeyError) as error:
+                if attempt == 2 or not _is_transient_uia_error(error):
+                    raise
+
     def fill(self, el, value):
         self.click(el)
         self.text(value)

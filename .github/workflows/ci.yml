@@ -1405,9 +1405,9 @@ jobs:
           chmod +x "$PIONC" "$PION_QBE"
           "$PIONC" test --locked --json updater/pion
 
-      # The update window zan-updater relaunch starts, run from inside a Zan.app as it ships (where a closed window is
-      # only put away): it must still end with its stdin pipe.
-      - name: Update window ends with its pipe inside Zan.app (macOS)
+      # Build the update window zan-updater relaunch starts (keeps PION_CACHE_DIR single-writer). Its bundle smoke
+      # (which lingers ~8s on ERROR) overlaps with verify-native-ui.sh's build/test phase and drains before leak gate.
+      - name: Build update window (macOS)
         env:
           PIONC: ${{ github.workspace }}/.pion/out/pionc2
           PION_QBE: ${{ github.workspace }}/.pion/out/qbe
@@ -1418,7 +1418,6 @@ jobs:
           mkdir -p installer/deps
           [ -e installer/deps/invar ] || ln -s ../../ui/deps/invar installer/deps/invar
           "$PIONC" build -o "$RUNNER_TEMP/zan-setup-ui" installer/ui
-          bash installer/ui/tests/update_window_bundle_smoke.sh "$RUNNER_TEMP/zan-setup-ui"
 
       - name: Run Pion+Invar tests, build cdylib, and run AppKit smoke
         env:
@@ -1429,6 +1428,7 @@ jobs:
           ZAN_CPP_CAS_DIR: ${{ runner.temp }}/zan-cpp-cas
           ZAN_BUILD_TRACE: ${{ needs.changes.outputs.browser == 'true' && '1' || '0' }}
           ZAN_LEAK_LONG: ${{ needs.changes.outputs.leak_long == 'true' && '1' || '0' }}
+          ZAN_UPDATE_WINDOW_SMOKE_BIN: ${{ runner.temp }}/zan-setup-ui
         run: |
           chmod +x "$PIONC" "$PION_QBE"
           bash ui/scripts/verify-native-ui.sh --macos-only
