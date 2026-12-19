@@ -20,9 +20,9 @@ jobs:
   ci-policy:
     # Org-wide CI policy gate: explicit job timeouts, no shards, main-branch cache warm-up, main runs never
     # cancelled, and no heavy cache saves from pull requests.
-    uses: AFK-surf/pion/.github/workflows/reusable-ci-policy.yml@ccda76fd5ad6317cb820e911767f9b7c1dc7bb85
+    uses: AFK-surf/pion/.github/workflows/reusable-ci-policy.yml@b6a0dfb78664758ffff22344caa97f4632ece025
     with:
-      policy-ref: ccda76fd5ad6317cb820e911767f9b7c1dc7bb85
+      policy-ref: b6a0dfb78664758ffff22344caa97f4632ece025
       # Release-only jobs (tag / workflow_dispatch) package, sign and notarize for 6-8 minutes and publish to R2
       # for up to 15; PR and main CI jobs keep their own tighter caps (3-20).
       max-timeout: 25

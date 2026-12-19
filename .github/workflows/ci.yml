@@ -290,7 +290,7 @@ jobs:
         id: pion-cas-pack
         if: steps.pion-cas.outputs.cache-hit != 'true'
         continue-on-error: ${{ github.ref == 'refs/heads/main' }}
-        run: .pion/out/pionc2 cache pack-ci --cache-dir "$RUNNER_TEMP/pion-cas" --locks updater/pion/pion.toml --used-since "$PION_CAS_SINCE" --json
+        run: .pion/out/pionc2 cache pack-ci --cache-dir "$RUNNER_TEMP/pion-cas" --drop-ssa --drop-testbin --locks updater/pion/pion.toml --used-since "$PION_CAS_SINCE" --json
 
       - name: Save updater Pion CAS (main only)
         id: pion-cas-save
@@ -427,7 +427,7 @@ jobs:
         if: steps.pion-cas.outputs.cache-hit != 'true'
         continue-on-error: ${{ github.ref == 'refs/heads/main' }}
         shell: cmd
-        run: '"%CD%\.pion\out\pionc_win_s3.exe" cache pack-ci --cache-dir "%RUNNER_TEMP%\pion-cas" --locks updater/pion/pion.toml --used-since %PION_CAS_SINCE% --json'
+        run: '"%CD%\.pion\out\pionc_win_s3.exe" cache pack-ci --cache-dir "%RUNNER_TEMP%\pion-cas" --drop-ssa --drop-testbin --locks updater/pion/pion.toml --used-since %PION_CAS_SINCE% --json'
 
       - name: Save updater Pion CAS (main only)
         id: pion-cas-save
@@ -1148,14 +1148,14 @@ jobs:
           Write-Host "WIN_SINGLE_FILE_PION_INVAR_SFX_E2E_PASS"
 
       # Shrinks the Windows installer Pion CAS before main saves it (drops ssa/*.ssa while keeping ssa/*.syms,
-      # transient staging, bare git mirrors, and entries unused in this run; never --drop-testbin on pion@ccda76fd,
-      # which also drops testmeta/ and testbin/*.o).
+      # transient staging, bare git mirrors, and entries unused in this run; on pion@b6a0dfb7+, --drop-testbin
+      # only drops linked test executables while keeping testbin/*.o, testbin/*.reach, testmeta/, and testres/).
       - name: Pack Windows installer Pion CAS (main only)
         id: pion-cas-pack
         if: github.ref == 'refs/heads/main' && steps.pion-cas.outputs.cache-hit != 'true'
         continue-on-error: true
         shell: cmd
-        run: '"%CD%\.pion\out\pionc_win_s3.exe" cache pack-ci --cache-dir "%RUNNER_TEMP%\pion-cas" --drop-ssa --locks installer/ui/pion.lock,updater/pion/pion.toml --used-since %PION_CAS_SINCE% --json'
+        run: '"%CD%\.pion\out\pionc_win_s3.exe" cache pack-ci --cache-dir "%RUNNER_TEMP%\pion-cas" --drop-ssa --drop-testbin --locks installer/ui/pion.lock,updater/pion/pion.toml --used-since %PION_CAS_SINCE% --json'
 
       - name: Save Windows Pion CAS (main only)
         id: pion-cas-save
@@ -1390,7 +1390,8 @@ jobs:
           retention-days: 1
 
       # Shrinks the macOS Pion CAS before main saves it (drops ssa/*.ssa while keeping ssa/*.syms, transient staging,
-      # and bare git mirrors; never --drop-testbin on pion@ccda76fd, which also drops testmeta/ and testbin/*.o).
+      # and bare git mirrors; on pion@b6a0dfb7+, --drop-testbin only drops linked test executables while keeping
+      # testbin/*.o, testbin/*.reach, testmeta/, and testres/).
       # Only pass --used-since when browser=true so browser=false main runs do not evict trace objects.
       - name: Pack macOS Pion CAS (main only)
         id: pion-cas-pack
@@ -1401,7 +1402,7 @@ jobs:
           ZAN_BROWSER_CHANGED: ${{ needs.changes.outputs.browser }}
         run: |
           set -euo pipefail
-          pack_args=(cache pack-ci --cache-dir "$RUNNER_TEMP/pion-cas" --drop-ssa --locks ui/packages/shell_ui/pion.lock,ui/packages/zan_shell/pion.lock,updater/pion/pion.lock --json)
+          pack_args=(cache pack-ci --cache-dir "$RUNNER_TEMP/pion-cas" --drop-ssa --drop-testbin --locks ui/packages/shell_ui/pion.lock,ui/packages/zan_shell/pion.lock,updater/pion/pion.lock --json)
           if [ "$ZAN_BROWSER_CHANGED" = "true" ]; then
             pack_args+=(--used-since "$PION_CAS_SINCE")
           fi
@@ -1792,8 +1793,9 @@ jobs:
           retention-days: 1
 
       # Shrinks the Windows UI Pion CAS before main saves it (drops ssa/*.ssa while keeping ssa/*.syms, transient
-      # staging, and bare git mirrors; never --drop-testbin on pion@ccda76fd, which also drops testmeta/ and
-      # testbin/*.o). Only pass --used-since when browser=true so browser=false main runs do not evict trace objects.
+      # staging, and bare git mirrors; on pion@b6a0dfb7+, --drop-testbin only drops linked test executables while
+      # keeping testbin/*.o, testbin/*.reach, testmeta/, and testres/). Only pass --used-since when browser=true so
+      # browser=false main runs do not evict trace objects.
       - name: Pack Windows UI Pion CAS (main only)
         id: pion-cas-pack
         if: github.ref == 'refs/heads/main' && steps.pion-cas.outputs.cache-hit != 'true'
@@ -1803,9 +1805,9 @@ jobs:
           ZAN_BROWSER_CHANGED: ${{ needs.changes.outputs.browser }}
         run: |
           if "%ZAN_BROWSER_CHANGED%"=="true" (
-            "%CD%\.pion\out\pionc_win_s3.exe" cache pack-ci --cache-dir "%RUNNER_TEMP%\pion-cas" --drop-ssa --locks ui/packages/shell_ui/pion.lock,ui/packages/zan_shell/pion.lock,updater/pion/updater/pion.lock --used-since %PION_CAS_SINCE% --json
+            "%CD%\.pion\out\pionc_win_s3.exe" cache pack-ci --cache-dir "%RUNNER_TEMP%\pion-cas" --drop-ssa --drop-testbin --locks ui/packages/shell_ui/pion.lock,ui/packages/zan_shell/pion.lock,updater/pion/updater/pion.lock --used-since %PION_CAS_SINCE% --json
           ) else (
-            "%CD%\.pion\out\pionc_win_s3.exe" cache pack-ci --cache-dir "%RUNNER_TEMP%\pion-cas" --drop-ssa --locks ui/packages/shell_ui/pion.lock,ui/packages/zan_shell/pion.lock,updater/pion/updater/pion.lock --json
+            "%CD%\.pion\out\pionc_win_s3.exe" cache pack-ci --cache-dir "%RUNNER_TEMP%\pion-cas" --drop-ssa --drop-testbin --locks ui/packages/shell_ui/pion.lock,ui/packages/zan_shell/pion.lock,updater/pion/updater/pion.lock --json
           )
 
       - name: Save Windows Pion CAS (main only)
