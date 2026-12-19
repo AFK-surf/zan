@@ -64,19 +64,20 @@ static int card_axis(double lo, double hi, double limit, double scale, int *orig
   return 0;
 }
 
-// The shadow reaches three sigma plus its fall and the opening lift.
-void zan_remote_card(int wid, double x, double y, double w, double h, int alpha, int halo) {
+// The shadow reaches three sigma plus its fall and any opening lift on each side.
+void zan_remote_card(int wid, double x, double y, double w, double h, int alpha,
+                     double left, double top, double right, double bottom) {
   if (wid <= 0 || wid >= ZAN_MAX_SURFACES) return;
   ZanRemoteBox *box = boxes[wid];
   box.region = (ZanRemoteRegion){0};
   if (!(w > 0 && h > 0) || !isfinite(x) || !isfinite(y) || !isfinite(w) || !isfinite(h)) return;
+  if (!isfinite(left) || !isfinite(top) || !isfinite(right) || !isfinite(bottom) ||
+      left < 0 || top < 0 || right < 0 || bottom < 0) return;
   double scale = box.scale;
   if (!(scale > 0) || !isfinite(scale)) return;
-  double margin = halo ? 48 : 38;
   ZanRemoteRegion r = {.shade = alpha};
-  if (card_axis(x - margin, x + w + margin, box.layout.width, scale, &r.x, &r.width) &&
-      card_axis(y - margin + 6, y + h + margin + (halo ? 14 : 6),
-                box.layout.height, scale, &r.y, &r.height))
+  if (card_axis(x - left, x + w + right, box.layout.width, scale, &r.x, &r.width) &&
+      card_axis(y - top, y + h + bottom, box.layout.height, scale, &r.y, &r.height))
     box.region = r;
 }
 

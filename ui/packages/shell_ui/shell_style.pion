@@ -1356,6 +1356,27 @@ pub fn shell_float_shadow(dark : Bool, room~ : Double = 100.0, deep~ : Bool = fa
   (target_sigma * t, target_dy * t, clamped_a.to_int64())
 }
 
+///| How far a floating card's GPU shadow quad (`3 * sigma + 2` in Invar's shader) plus opening lift reaches
+///| outside its resting bounds: `(left, top, right, bottom)`.
+pub fn shell_shadow_outset(
+  sigma : Double,
+  dy : Double,
+  lift_up~ : Double = 0.0,
+  lift_down~ : Double = 0.0,
+  inset~ : Double = 0.0,
+  bottom_inset? : Double,
+) -> (Double, Double, Double, Double) {
+  let raw_grow = dmath::max(0.0, 3.0 * sigma + 2.0)
+  let side_grow = dmath::max(0.0, raw_grow - inset)
+  let b_inset = match bottom_inset {
+    Some(v) => v
+    None => inset
+  }
+  let top = dmath::max(0.0, side_grow - dy) + dmath::max(0.0, lift_up)
+  let bottom = dmath::max(0.0, raw_grow - b_inset + dy) + dmath::max(0.0, lift_down)
+  (side_grow, top, side_grow, bottom)
+}
+
 ///| The rim every large floating dialog/palette draws (Settings, Command Bar, Tab Search, Space Theme):
 ///| 0.5pt outline and a deep soft shadow (`shell_float_shadow`, sigma up to 12, 4pt down), held proportionally
 ///| to the room the surface has in its window where it rests (2.5 sigma + dy clear of every edge).

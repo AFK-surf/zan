@@ -1092,7 +1092,9 @@ pub fn build_settings_panel(
           fn(shell : view::View) -> Unit {
             // (in the middle of its window, as `body` centres it)
             let rests = fn() { ((live_win_w() - dlg_w()) / 2.0, (live_win_h() - dlg_h()) / 2.0) }
-            if observer is Some(o) { (o.card)(shell, rests, true, false) }
+            if observer is Some(o) {
+              (o.card)(shell, rests, true, shell_shadow_outset(SP_12, SP_4, lift_down=SK_OPEN_LIFT))
+            }
             let _ = shell_float_rim(
               shell,
               rests,

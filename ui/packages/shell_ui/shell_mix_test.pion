@@ -114,3 +114,31 @@ test "unified shadows: shell_popover_shadow and shell_float_shadow scale sigma, 
     }
   }
 }
+
+test "shell_shadow_outset covers 3*sigma+2 plus dy and lift for every floating card shadow configuration" {
+  let near = fn(a : Double, b : Double) -> Bool { (a - b).abs() < 0.001 }
+  let eq4 = fn(got : (Double, Double, Double, Double), want : (Double, Double, Double, Double)) -> Bool {
+    near(got.0, want.0) && near(got.1, want.1) && near(got.2, want.2) && near(got.3, want.3)
+  }
+  // Standard float without and with 4pt opening lift (Command Bar / Tab Search).
+  debug_assert(eq4(shell_shadow_outset(SP_12, SP_4), (38.0, 34.0, 38.0, 42.0)), "standard float without lift")
+  debug_assert(eq4(shell_shadow_outset(SP_12, SP_4, lift_up=4.0), (38.0, 38.0, 38.0, 42.0)), "standard float with 4pt lift_up")
+  // Settings dialog (SK_OPEN_LIFT downward opening offset).
+  debug_assert(eq4(shell_shadow_outset(SP_12, SP_4, lift_down=SK_OPEN_LIFT), (38.0, 34.0, 38.0, 50.0)), "settings float with SK_OPEN_LIFT")
+  // Anchored Address Popover halo (left/top/right inset=4pt, bottom flush=0pt, sigma=18pt, dy=14pt).
+  debug_assert(
+    eq4(
+      shell_shadow_outset(
+        ADDRESS_POPOVER_HALO_SIGMA,
+        ADDRESS_POPOVER_HALO_DY,
+        inset=ADDRESS_POPOVER_HALO_SIDE,
+        bottom_inset=SP_0,
+      ),
+      (52.0, 38.0, 52.0, 70.0),
+    ),
+    "address popover halo outset",
+  )
+  // Centered deep palette (New Tab / Address, sigma=32pt, dy=12pt, with and without 4pt lift_up).
+  debug_assert(eq4(shell_shadow_outset(SP_32, SP_12), (98.0, 86.0, 98.0, 110.0)), "deep palette without lift")
+  debug_assert(eq4(shell_shadow_outset(SP_32, SP_12, lift_up=4.0), (98.0, 90.0, 98.0, 110.0)), "deep palette with 4pt lift_up")
+}

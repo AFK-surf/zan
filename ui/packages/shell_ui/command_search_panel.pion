@@ -861,7 +861,22 @@ pub fn shell_palette_panel(
       body(card)
     })
     if card_observer.untracked(card) is Some(observer) {
-      (observer.card)(card, rests, false, halo)
+      let outset = if halo {
+        shell_shadow_outset(
+          ADDRESS_POPOVER_HALO_SIGMA,
+          ADDRESS_POPOVER_HALO_DY,
+          inset=ADDRESS_POPOVER_HALO_SIDE,
+          bottom_inset=SP_0,
+        )
+      } else {
+        let lift_up = if enters is Some(_) { 4.0 } else { 0.0 }
+        if deep {
+          shell_shadow_outset(SP_32, SP_12, lift_up=lift_up)
+        } else {
+          shell_shadow_outset(SP_12, SP_4, lift_up=lift_up)
+        }
+      }
+      (observer.card)(card, rests, false, outset)
     }
     let rimmed = if halo {
       shell_float_rim(card, rests, dark_by=eff_dark, cast=address_popover_contact)
