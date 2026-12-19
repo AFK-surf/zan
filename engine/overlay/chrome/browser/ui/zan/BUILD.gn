@@ -73,6 +73,7 @@ source_set("zan_hooks") {
   public = [
     "zan_compact_header_policy.h",
     "zan_content_window_drag_policy.h",
+    "zan_delete_space_policy.h",
     "zan_empty_tab_policy.h",
     "zan_essentials_policy.h",
     "zan_frame_drag_policy.h",

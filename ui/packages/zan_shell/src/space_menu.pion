@@ -52,7 +52,7 @@ fn build_space_menu_rows(
           // (its words in the middle of the room the rows left)
           let _ = warning.fill().clips(true).lies_along(view::Lies::Middle).padding((10.0, 0.0, 10.0, 0.0))
           let _ = <ui::Text in={warning} size={13.0} lines={4} color_by=>{lg::surface_in(warning).ink}
-            text_by=>{"“" + name() + "” will be deleted. Its tabs move to another Space."} />.allow_ellipsis(true)
+            text_by=>{"“" + name() + "” and its tabs and folders will be deleted."} />.allow_ellipsis(true)
         })
         sidebar_ctx_row(g, fn() { "Delete Space" }, fn() { "trash" }, fn() {
           let sid = target_by()

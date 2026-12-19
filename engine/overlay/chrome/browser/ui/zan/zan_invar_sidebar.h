@@ -388,6 +388,10 @@ class ZanInvarSidebar : public TabStripModelObserver,
   void SyncBoostManager();
   void OnBoostsChanged();
   void ActivateTabById(int tab_id);
+  void CloseTabsForDeletedSpace(const std::string& deleted_space_id,
+                                const std::string& fallback_space_id,
+                                const std::string& owner_profile_id,
+                                const std::string& prev_active_space_id);
   bool IsActiveHostWindow() const;
   bool IsSiteWindowActive() const;
 

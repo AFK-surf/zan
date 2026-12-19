@@ -906,6 +906,21 @@ struct DualHostStandIn {
   std::map<std::string, std::map<int, Placement>> tab_placements_by_profile_;
 
   std::string GetActiveProfileId() const { return active_profile_id_; }
+  void CloseTabsForDeletedSpace(const std::string& deleted_space_id,
+                                const std::string& /*fallback_space_id*/,
+                                const std::string& owner_profile_id,
+                                const std::string& /*prev_active_space_id*/) {
+    for (auto& [pid_key, pmap] : tab_placements_by_profile_) {
+      if (!owner_profile_id.empty() && pid_key != owner_profile_id) continue;
+      for (auto it = pmap.begin(); it != pmap.end();) {
+        if (it->second.space_id == deleted_space_id) {
+          it = pmap.erase(it);
+        } else {
+          ++it;
+        }
+      }
+    }
+  }
   void RefreshSharedStoreState() { ++events; }
   void Reject(int, const std::string&) { ++rejects; }
   void Resolve(int, base::Value) { ++resolves; }
@@ -1101,6 +1116,50 @@ int main() {
     const string disk = ReadFileText(dir / "global.json");
     Expect(disk.find("arc-atc-first") == string::npos && disk.find("arc-atc-keep") != string::npos &&
            disk.find("__inserted") == string::npos, "persist exact remaining routes");
+  }
+
+  // DeleteSpaceOnIo removes folders (including nested subfolders), tabMetaByUrl,
+  // and archivedTabs of the deleted Space from disk, without moving them into
+  // the fallback Space, while keeping other Spaces' data and global favorites.
+  {
+    auto dir = base_tmp / "delete_space_cleanup";
+    std::filesystem::create_directories(dir / "profiles");
+    base::FilePath root(dir);
+    D init_global{{"spaces", L{D{{"id", "sp-old"}, {"name", "Old"}, {"profileId", "Default"}},
+                               D{{"id", "sp-new"}, {"name", "New"}, {"profileId", "Default"}}}}};
+    base::ImportantFileWriter::WriteFileAtomically(
+        base::FilePath(dir / "global.json"), *base::WriteJson(init_global));
+    D init_prof{
+        {"favorites", L{D{{"id", "fav-1"}, {"url", "https://fav.test/"}}}},
+        {"folders", L{D{{"id", "f-old"}, {"spaceId", "sp-old"}},
+                      D{{"id", "f-old-sub"}, {"parentId", "f-old"}},
+                      D{{"id", "f-new"}, {"spaceId", "sp-new"}}}},
+        {"tabMetaByUrl", D{{"https://old.test/", D{{"spaceId", "sp-old"}}},
+                           {"https://sub.test/", D{{"folderId", "f-old-sub"}}},
+                           {"https://new.test/", D{{"spaceId", "sp-new"}}}}},
+        {"archivedTabs", L{D{{"id", "arch-old"}, {"spaceId", "sp-old"}},
+                           D{{"id", "arch-new"}, {"spaceId", "sp-new"}}}},
+    };
+    base::ImportantFileWriter::WriteFileAtomically(
+        base::FilePath(dir / "profiles" / "Default.json"),
+        *base::WriteJson(init_prof));
+    Store store;
+    auto removed = store.DeleteSpaceOnIo(root, "sp-old");
+    Expect(removed.ok, "DeleteSpaceOnIo succeeds");
+    const string prof_disk = ReadFileText(dir / "profiles" / "Default.json");
+    Expect(prof_disk.find("f-old") == string::npos &&
+               prof_disk.find("f-old-sub") == string::npos &&
+               prof_disk.find("f-new") != string::npos,
+           "DeleteSpaceOnIo removes deleted Space folders and nested subfolders on disk");
+    Expect(prof_disk.find("https://old.test/") == string::npos &&
+               prof_disk.find("https://sub.test/") == string::npos &&
+               prof_disk.find("https://new.test/") != string::npos,
+           "DeleteSpaceOnIo removes deleted Space tabMetaByUrl entries on disk");
+    Expect(prof_disk.find("arch-old") == string::npos &&
+               prof_disk.find("arch-new") != string::npos,
+           "DeleteSpaceOnIo removes deleted Space archivedTabs on disk");
+    Expect(prof_disk.find("fav-1") != string::npos,
+           "DeleteSpaceOnIo preserves global favorites on disk");
   }
 
   // 1. Real POSIX permission-recovery chain (Astra R2 P1 #1):

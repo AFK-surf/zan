@@ -59,9 +59,10 @@ class ZanSharedStore {
                                  uintptr_t origin_id,
                                  WriteCallback callback);
   // Atomically deletes a Space on the FIFO io_runner_: refuses deleting a
-  // Profile's last Space even across concurrent windows, and re-homes folders,
-  // tabMetaByUrl, and archivedTabs in the Space's ACTUAL owner Profile before
-  // updating global.json.
+  // Profile's last Space even across concurrent windows, and removes folders
+  // (including nested subfolders), tabMetaByUrl entries, and archivedTabs
+  // belonging to that Space in its ACTUAL owner Profile before updating
+  // global.json. Global Favorites are untouched.
   void DeleteSpace(const std::string& space_id,
                    uintptr_t origin_id,
                    WriteCallback callback);
