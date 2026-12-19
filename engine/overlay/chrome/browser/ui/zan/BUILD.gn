@@ -83,6 +83,7 @@ source_set("zan_hooks") {
     "zan_sidebar_push_policy.h",
     "zan_site_controls_policy.h",
     "zan_space_shortcut_policy.h",
+    "zan_space_tab_policy.h",
     "zan_space_theme_policy.h",
     "zan_split_drag_policy.h",
     "zan_tab_undo_policy.h",

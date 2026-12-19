@@ -35,6 +35,7 @@
 #include "chrome/browser/ui/zan/zan_shared_store.h"
 #include "chrome/browser/ui/zan/zan_sidebar_dismiss_policy.h"
 #include "chrome/browser/ui/zan/zan_sidebar_mode_policy.h"
+#include "chrome/browser/ui/zan/zan_space_tab_policy.h"
 #include "chrome/browser/ui/zan/zan_split_drag_policy.h"
 #include "chrome/browser/ui/zan/zan_tab_undo_policy.h"
 #include "chrome/browser/ui/zan/zan_tab_batch_policy.h"
@@ -409,6 +410,16 @@ class ZanInvarSidebar : public TabStripModelObserver,
   void SyncBoostManager();
   void OnBoostsChanged();
   void ActivateTabById(int tab_id);
+  void RecordTabForSpaceIfValid(const std::string& profile_id,
+                                const std::string& space_id,
+                                content::WebContents* wc);
+  void RecordCurrentSpaceActiveTab(BrowserWindowInterface* browser,
+                                   const std::string& profile_id,
+                                   const std::string& space_id);
+  bool SyncSpaceToActivatedTab(BrowserWindowInterface* browser,
+                               TabStripModel* model,
+                               content::WebContents* wc);
+  void ActivateTabForActiveSpace(BrowserWindowInterface* browser);
   void CloseTabsForDeletedSpace(const std::string& deleted_space_id,
                                 const std::string& fallback_space_id,
                                 const std::string& owner_profile_id,
@@ -694,6 +705,8 @@ class ZanInvarSidebar : public TabStripModelObserver,
   // for still-open tabs in another Profile's member Browser.
   base::flat_map<std::string, base::flat_map<int, TabPlacement>>
       tab_placements_by_profile_;
+  zan::SpaceActiveTabTracker space_active_tabs_;
+  bool suppress_space_follow_on_activate_ = false;
   zan::TabUndoStack tab_undo_stack_;
   std::unique_ptr<ActiveSecurityObserver> active_security_observer_;
   std::unique_ptr<ActiveContentSettingsObserver>
