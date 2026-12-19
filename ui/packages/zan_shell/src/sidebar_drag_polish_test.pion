@@ -1,0 +1,726 @@
+// Sidebar tab drag: reorder first, a Split View only after a linger, a preview that leaves no room empty, and a
+// dragged copy no row's words show through.
+// - A pointer sweeping across rows (< 100ms each) never shows a pair preview; the rows it passes make way live.
+// - Lingering >= 160ms on a lone row's middle arms its pair preview; left <-> right trade at once, and leaving the
+//   middle drops the preview within 100ms.
+// - Rows are hit where they are drawn: the slot opened for the held tab never pairs, a row that made way pairs where it
+//   is drawn (never the row under where it stood).
+// - The pair preview lays the rows out as the pairing will (the held row's place and any slot opened closed, up or
+//   down the list), the copy's half kept level with its partner every frame as the rows close up, the pointer kept
+//   armed over the middle of where the partner was and is; letting go moves no row, and a refusal leaves none off its place.
+// - The dragged copy is opaque in light and dark: the selected card laid whole over the sidebar's ground.
+
+fn dw_w(t : ui::Tester, label : String) -> Double {
+  t.get(view::Role::Button, label~).rect.2
+}
+
+fn dw_y(t : ui::Tester, label : String) -> Double {
+  t.get(view::Role::Button, label~).rect.1
+}
+
+fn dw_four(calls : Array[String], dark~ : Bool = false) -> SidebarStore {
+  sd_store(calls, [sd_tab(1, "Alpha"), sd_tab(2, "Beta"), sd_tab(3, "Gamma"), sd_tab(4, "Delta")], dark~, active=1,
+    host_back=false)
+}
+
+///| The sidebar's model for `st`, as `build_sidebar_view` makes it.
+fn dw_model(st : SidebarStore) -> shell_ui::ShellModel {
+  shell_ui::shell_model_with_space_mode(zan_store_to_shell_model(st, fn() { false },
+    fn() { shell_ui::ExclusiveState::empty() }, st.url_field, fn() { proto::OmniSuggestState::empty() }))
+}
+
+///| A list of `n` lone tabs "Row 1".."Row n".
+fn dw_long(calls : Array[String], n : Int) -> SidebarStore {
+  let tabs : Array[String] = []
+  for i in 1..<(n + 1) {
+    tabs.push(sd_tab(i, "Row \{i}"))
+  }
+  sd_store(calls, tabs, active=1, host_back=false)
+}
+
+///| The held tab's copy drawn now: the topmost row-sized rounded card.
+fn dw_ghost(t : ui::Tester) -> Option[view::Drawn] {
+  let mut best : Option[view::Drawn] = None
+  for d in t.drawn() {
+    if d.alpha > 0.5 && d.h >= 28.0 && d.h <= 38.0 && d.w >= 50.0 && d.w <= 260.0 && (d.ground & 0xFFL) > 0L &&
+      ((d.radius - shell_ui::SHELL_ROW_R).abs() < 0.5 || (d.radius - shell_ui::SHELL_SPLIT_SLOT_R).abs() < 0.5) {
+      best = Some(d)
+    }
+  }
+  best
+}
+
+///| The middle (y) of the button labelled `label`: a Split View half's, inset in its card, or a row's.
+fn dw_mid(t : ui::Tester, label : String) -> Double {
+  let (_, y, _, h) = t.get(view::Role::Button, label~).rect
+  y + h / 2.0
+}
+
+///| How far the copy's middle is from its partner's, as drawn now.
+fn dw_ghost_off(t : ui::Tester, partner : String) -> Double {
+  match dw_ghost(t) {
+    Some(g) => g.y + g.h / 2.0 - dw_mid(t, partner)
+    None => 1000.0
+  }
+}
+
+test "Drag polish: a pair preview made from below closes the slot it opened, its halves level every frame, held armed" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let st = dw_four(calls)
+    let t = sd_tree(st)
+    t.set_frame_period(1000.0 / 60.0)
+    let a0 = dw_y(t, "Alpha")
+    let (_, by0, bw, bh) = t.get(view::Role::Button, label="Beta").rect
+    let g0 = dw_y(t, "Gamma")
+    let gw = dw_w(t, "Gamma")
+    let (sx, sy) = sd_at(t, "Delta", 0.4, 0.5)
+    let (bx, bty) = sd_at(t, "Beta", 0.5, 0.1)
+    t.move_to(sx, sy)
+    t.press_at(sx, sy)
+    t.hold_move(sx, (sy + bty) / 2.0)
+    t.hold_move(bx, bty)
+    t.run_for(250.0)
+    debug_assert((dw_y(t, "Beta") - (by0 + 40.0)).abs() < 1.0, "Beta made way 40pt down: \{by0} -> \{dw_y(t, "Beta")}")
+    // (over the slot Beta left, where the drop lands: kept, never a pair)
+    t.hold_move(bx + 30.0, by0 + bh / 2.0)
+    t.run_for(300.0)
+    debug_assert((dw_w(t, "Beta") - bw).abs() < 0.5 && (dw_w(t, "Gamma") - gw).abs() < 0.5, "the open slot pairs nothing")
+    debug_assert((dw_y(t, "Beta") - (by0 + 40.0)).abs() < 1.0, "the open slot keeps the drop where it was aimed")
+    // (on Beta's middle where it is drawn now, 40pt down, held still: Beta pairs, never Gamma under where it stood)
+    let (px, py) = (bx + bw * 0.3, by0 + 40.0 + bh / 2.0)
+    t.hold_move(px, py)
+    t.run_for(SD_DWELL_MS)
+    debug_assert(dw_w(t, "Beta") < bw - 1.0, "Beta, drawn there, begins its pair preview: \{dw_w(t, "Beta")}")
+    // (the rows close up: Beta back up into the slot, frame by frame; the copy's half level with it from the moment
+    // it is snapped in, and never more than the rows' own step off it on the way)
+    let mut worst = 0.0
+    for i in 0..<30 {
+      t.run_for(1000.0 / 60.0)
+      let off = dw_ghost_off(t, "Beta")
+      if i >= 10 && off.abs() > worst {
+        worst = off.abs()
+      }
+      debug_assert(t.words_over_faults().length() == 0, "closing frame \{i}: words_over == 0")
+      match dw_ghost(t) {
+        Some(g) => debug_assert((g.ground & 0xFFL) == 0xFFL, "closing frame \{i}: the copy stays opaque as it snaps into its half: \{g.ground}")
+        None => debug_assert(false, "closing frame \{i}: the copy shows")
+      }
+    }
+    debug_assert(worst < 0.5, "the copy's half is level with Beta's every frame once snapped: worst \{worst}pt")
+    debug_assert(dw_w(t, "Beta") < bw * 0.65, "still armed: the pointer stays over where Beta was")
+    debug_assert((dw_w(t, "Gamma") - gw).abs() < 0.5, "Gamma (under the pointer now) previews nothing")
+    debug_assert((dw_y(t, "Alpha") - a0).abs() < 0.5, "Alpha home: \{a0} vs \{dw_y(t, "Alpha")}")
+    debug_assert((dw_mid(t, "Beta") - (by0 + bh / 2.0)).abs() < 0.5, "Beta back up in the slot it opened, no room left: \{by0} vs \{dw_y(t, "Beta")}")
+    debug_assert((dw_y(t, "Gamma") - g0).abs() < 0.5, "Gamma home: \{g0} vs \{dw_y(t, "Gamma")}")
+    // (held still in the preview: nothing asks for a frame)
+    t.run_for(2000.0)
+    match t.idle_said() {
+      Some(why) => debug_assert(false, "held still in the pair preview, nothing asks for a frame: " + why)
+      None => ()
+    }
+    // (left and right trade at once on the same line)
+    let (bx_r, _, _, _) = t.get(view::Role::Button, label="Beta").rect
+    t.hold_move(bx - bw * 0.3, py)
+    t.run_for(140.0)
+    let (bx_l, _, _, _) = t.get(view::Role::Button, label="Beta").rect
+    debug_assert(bx_l > bx_r + 5.0 && dw_w(t, "Beta") < bw * 0.65, "sides trade at once, still armed: \{bx_r} -> \{bx_l}")
+    debug_assert(dw_ghost_off(t, "Beta").abs() < 0.5, "level after trading sides: \{dw_ghost_off(t, "Beta")}")
+    t.hold_move(px, py)
+    t.run_for(200.0)
+    // (let go: the pairing moves no row, its halves where they were drawn)
+    t.release(px, py)
+    debug_assert(calls == ["pairSplitTabs:{\"sourceId\":4,\"targetId\":2,\"side\":\"right\"}"], calls.join(","))
+    for i in 0..<30 {
+      t.run_for(1000.0 / 60.0)
+      debug_assert((dw_y(t, "Alpha") - a0).abs() < 0.5 && (dw_mid(t, "Beta") - (by0 + bh / 2.0)).abs() < 0.5 &&
+        (dw_y(t, "Gamma") - g0).abs() < 0.5, "commit frame \{i}: no row moves: \{dw_y(t, "Alpha")} \{dw_mid(t, "Beta")} \{dw_y(t, "Gamma")}")
+      let wof = t.words_over_faults()
+      debug_assert(wof.length() == 0, "commit frame \{i}: words_over == 0: " + wof.join("; "))
+    }
+    debug_assert(t.fanout_faults().length() == 0, "fanout <= 64")
+    t.dispose()
+  })
+}
+
+test "Drag polish: a pair preview made from above closes the held row's place, with no jump on letting go" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let st = dw_four(calls)
+    let t = sd_tree(st)
+    t.set_frame_period(1000.0 / 60.0)
+    let a0 = dw_y(t, "Alpha")
+    let by0 = dw_y(t, "Beta")
+    let (_, g0, gw, gh) = t.get(view::Role::Button, label="Gamma").rect
+    let d0 = dw_y(t, "Delta")
+    let (sx, sy) = sd_at(t, "Alpha", 0.4, 0.5)
+    let (gx, _) = sd_at(t, "Gamma", 0.7, 0.5)
+    // (down past Beta's foot, onto Gamma's middle where it is drawn: Beta made way up into Alpha's place)
+    t.move_to(sx, sy)
+    t.press_at(sx, sy)
+    for i in 1..=6 {
+      let f = i.to_double() / 6.0
+      t.hold_move(sx + (gx - sx) * f, sy + (g0 + gh / 2.0 - sy) * f)
+    }
+    t.run_for(SD_DWELL_MS)
+    let mut worst = 0.0
+    for i in 0..<30 {
+      t.run_for(1000.0 / 60.0)
+      let off = dw_ghost_off(t, "Gamma")
+      if i >= 10 && off.abs() > worst {
+        worst = off.abs()
+      }
+    }
+    debug_assert(dw_w(t, "Gamma") < gw * 0.65, "Gamma previews the pair, held armed as it rises: \{dw_w(t, "Gamma")}")
+    debug_assert(worst < 0.5, "the copy's half is level with Gamma's every frame once snapped: worst \{worst}pt")
+    // (compact: Beta in Alpha's place, the pair in Beta's, Delta in Gamma's)
+    debug_assert((dw_y(t, "Beta") - a0).abs() < 0.5, "Beta up in Alpha's place: \{a0} vs \{dw_y(t, "Beta")}")
+    debug_assert((dw_mid(t, "Gamma") - (by0 + gh / 2.0)).abs() < 0.5, "the pair up in Beta's place: \{by0} vs \{dw_y(t, "Gamma")}")
+    debug_assert((dw_y(t, "Delta") - g0).abs() < 0.5, "Delta up in Gamma's place, no room left: \{g0} vs \{dw_y(t, "Delta")}")
+    let _ = d0
+    let (rx, ry) = (gx, g0 + gh / 2.0)
+    t.release(rx, ry)
+    debug_assert(calls == ["pairSplitTabs:{\"sourceId\":1,\"targetId\":3,\"side\":\"right\"}"], calls.join(","))
+    for i in 0..<30 {
+      t.run_for(1000.0 / 60.0)
+      debug_assert((dw_y(t, "Beta") - a0).abs() < 0.5 && (dw_mid(t, "Gamma") - (by0 + gh / 2.0)).abs() < 0.5 &&
+        (dw_y(t, "Delta") - g0).abs() < 0.5, "commit frame \{i}: no row moves: \{dw_y(t, "Beta")} \{dw_mid(t, "Gamma")} \{dw_y(t, "Delta")}")
+      let wof = t.words_over_faults()
+      debug_assert(wof.length() == 0, "commit frame \{i}: words_over == 0: " + wof.join("; "))
+    }
+    debug_assert(t.fanout_faults().length() == 0, "fanout <= 64")
+    t.dispose()
+  })
+}
+
+test "Drag polish: an armed preview holds over the middle of where its row was and is, and goes the moment it leaves" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let st = dw_four(calls)
+    let t = sd_tree(st)
+    let (_, by0, bw, bh) = t.get(view::Role::Button, label="Beta").rect
+    let g0 = dw_y(t, "Gamma")
+    let (sx, sy) = sd_at(t, "Delta", 0.4, 0.5)
+    let (bx, bty) = sd_at(t, "Beta", 0.5, 0.1)
+    t.move_to(sx, sy)
+    t.press_at(sx, sy)
+    t.hold_move(sx, (sy + bty) / 2.0)
+    t.hold_move(bx, bty)
+    t.run_for(250.0)
+    let (px, py) = (bx + bw * 0.3, by0 + 40.0 + bh / 2.0)
+    t.hold_move(px, py)
+    t.run_for(SD_DWELL_MS + 300.0)
+    debug_assert(dw_w(t, "Beta") < bw * 0.65, "armed")
+    // (a step down, still in the middle of where Beta was: kept)
+    t.hold_move(px, py + 4.0)
+    t.run_for(200.0)
+    debug_assert(dw_w(t, "Beta") < bw * 0.65, "kept over where Beta was")
+    // (up out of that middle, onto Gamma's top edge where it is drawn now: the preview goes within 100ms, and the rows
+    // make way for a drop before Gamma)
+    t.hold_move(px, by0 + 40.0 + bh * 0.15)
+    t.run_for(100.0)
+    debug_assert((dw_w(t, "Beta") - bw).abs() < 0.5, "out of the band: the preview went within 100ms: \{dw_w(t, "Beta")}")
+    t.run_for(300.0)
+    debug_assert(dw_y(t, "Gamma") > g0 + 30.0, "back to a reorder: Gamma makes way again: \{g0} vs \{dw_y(t, "Gamma")}")
+    t.release(px, dw_y(t, "Gamma") - 2.0)
+    t.run_for(400.0)
+    debug_assert(calls == ["moveTab:{\"id\":4,\"beforeId\":3}"], "a reorder before Gamma: " + calls.join(","))
+    t.dispose()
+  })
+}
+
+test "Drag polish: a pairing the host refuses leaves no row off its place" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let st = sd_store(calls, [sd_tab(1, "Alpha"), sd_tab(2, "Beta"), sd_tab(3, "Gamma"), sd_tab(4, "Delta")], active=1)
+    let t = sd_tree(st)
+    let (_, by0, bw, bh) = t.get(view::Role::Button, label="Beta").rect
+    let g0 = dw_y(t, "Gamma")
+    let d0 = dw_y(t, "Delta")
+    let (sx, sy) = sd_at(t, "Delta", 0.4, 0.5)
+    let (bx, bty) = sd_at(t, "Beta", 0.5, 0.1)
+    t.move_to(sx, sy)
+    t.press_at(sx, sy)
+    t.hold_move(sx, (sy + bty) / 2.0)
+    t.hold_move(bx, bty)
+    t.run_for(250.0)
+    debug_assert((dw_y(t, "Gamma") - (g0 + 40.0)).abs() < 1.0, "Gamma made way for the reorder")
+    let (px, py) = (bx + bw * 0.3, by0 + 40.0 + bh / 2.0)
+    t.hold_move(px, py)
+    t.run_for(SD_DWELL_MS + 200.0)
+    debug_assert((dw_y(t, "Gamma") - g0).abs() < 0.5, "the preview closed the slot: Gamma home")
+    t.release(px, py)
+    debug_assert(calls == ["pairSplitTabs:{\"sourceId\":4,\"targetId\":2,\"side\":\"right\"}"], calls.join(","))
+    t.run_for(400.0)
+    debug_assert((dw_y(t, "Gamma") - g0).abs() < 0.5, "refused: Gamma on its place: \{g0} vs \{dw_y(t, "Gamma")}")
+    debug_assert((dw_y(t, "Beta") - by0).abs() < 0.5, "refused: Beta on its place")
+    debug_assert((dw_y(t, "Delta") - d0).abs() < 0.5, "refused: Delta back on its place: \{d0} vs \{dw_y(t, "Delta")}")
+    debug_assert((dw_w(t, "Beta") - bw).abs() < 0.5, "refused: no half left")
+    t.dispose()
+  })
+}
+
+test "Drag polish: the dragged copy is opaque in light and dark, over rows and bare sidebar alike" {
+  with_zan_test_globals(fn() {
+    for dark in [false, true] {
+      lg::set_dark(Some(dark))
+      let calls : Array[String] = []
+      let st = dw_four(calls, dark~)
+      let t = sd_tree(st)
+      let tag = "drag-copy-\{if dark { "dark" } else { "light" }}"
+      let tree = match ui::view_tree() {
+        Some(vt) => vt
+        None => {
+          debug_assert(false, "view_tree must be active")
+          return
+        }
+      }
+      let (sx, sy) = sd_at(t, "Delta", 0.4, 0.5)
+      let (bx, by) = sd_at(t, "Beta", 0.5, 0.15)
+      t.move_to(sx, sy)
+      t.press_at(sx, sy)
+      // (carried part way over Gamma, then over Beta's top edge: over a row's words each time)
+      t.hold_move(sx, sy - 22.0)
+      t.run_for(200.0)
+      match dw_ghost(t) {
+        Some(g) => debug_assert((g.ground & 0xFFL) == 0xFFL, tag + ": opaque over Gamma: \{g.ground}")
+        None => debug_assert(false, tag + ": the copy shows")
+      }
+      t.hold_move(bx, by)
+      t.run_for(260.0)
+      match dw_ghost(t) {
+        Some(g) => {
+          debug_assert((g.ground & 0xFFL) == 0xFFL, tag + ": opaque over Beta: \{g.ground}")
+          debug_assert(g.shadow.2 != 0L, tag + ": still lifted")
+        }
+        None => debug_assert(false, tag + ": the copy shows over Beta")
+      }
+      let laid_held = tree.work().laid
+      t.run_for(245.0)
+      debug_assert(tree.work().laid - laid_held == 0, tag + ": held still: laid \{tree.work().laid - laid_held}")
+      debug_assert(!lr_drawn_has_blue_drop_line(t), tag + ": no accent line")
+      lg::assert_apple_ui(t, label=tag)
+      let cf = t.contrast_faults()
+      debug_assert(cf.length() == 0, tag + ": contrast_faults == 0, got: " + cf.join("; "))
+      debug_assert(t.words_over_faults().length() == 0, tag + ": words_over == 0")
+      t.release(bx, by)
+      t.run_for(500.0)
+      debug_assert(t.fanout_faults().length() == 0, tag + ": fanout <= 64")
+      t.dispose()
+    }
+    lg::set_dark(None)
+  })
+}
+
+test "Drag polish: reduced motion closes the slot and levels the halves at once" {
+  with_zan_test_globals(fn() {
+    ui::set_reduced_motion(Some(true))
+    let calls : Array[String] = []
+    let st = dw_four(calls)
+    let t = sd_tree(st)
+    let (_, by0, bw, bh) = t.get(view::Role::Button, label="Beta").rect
+    let g0 = dw_y(t, "Gamma")
+    let (sx, sy) = sd_at(t, "Delta", 0.4, 0.5)
+    let (bx, bty) = sd_at(t, "Beta", 0.5, 0.1)
+    t.move_to(sx, sy)
+    t.press_at(sx, sy)
+    t.hold_move(sx, (sy + bty) / 2.0)
+    t.hold_move(bx, bty)
+    t.draw()
+    debug_assert((dw_y(t, "Beta") - (by0 + 40.0)).abs() < 0.5, "made way at once")
+    let (px, py) = (bx + bw * 0.3, by0 + 40.0 + bh / 2.0)
+    t.hold_move(px, py)
+    t.run_for(SD_DWELL_MS)
+    t.draw()
+    debug_assert(dw_w(t, "Beta") < bw * 0.65, "armed")
+    debug_assert((dw_mid(t, "Beta") - (by0 + bh / 2.0)).abs() < 0.5 && (dw_y(t, "Gamma") - g0).abs() < 0.5, "closed up at once")
+    debug_assert(dw_ghost_off(t, "Beta").abs() < 0.5, "level at once: \{dw_ghost_off(t, "Beta")}")
+    t.release(px, py)
+    t.run_for(300.0)
+    ui::set_reduced_motion(None)
+    t.dispose()
+  })
+}
+
+test "Drag polish: a quick sweep across rows' middles never previews a pair, and the rows it passes make way live" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let st = dw_four(calls)
+    let t = sd_tree(st)
+    let aw = dw_w(t, "Alpha")
+    let bw = dw_w(t, "Beta")
+    let gw = dw_w(t, "Gamma")
+    let g0 = dw_y(t, "Gamma")
+    let (sx, sy) = sd_at(t, "Delta", 0.4, 0.5)
+    let (ex, ey) = sd_at(t, "Alpha", 0.8, 0.1)
+    t.move_to(sx, sy)
+    t.press_at(sx, sy)
+    // (12 moves a frame apart, across Gamma's, Beta's and Alpha's middles: about 50ms a row)
+    for i in 1..=12 {
+      let f = i.to_double() / 12.0
+      t.hold_move(sx + (ex - sx) * f, sy + (ey - sy) * f)
+      debug_assert((dw_w(t, "Alpha") - aw).abs() < 0.5 && (dw_w(t, "Beta") - bw).abs() < 0.5 &&
+        (dw_w(t, "Gamma") - gw).abs() < 0.5, "move \{i}: no pair preview while sweeping")
+    }
+    t.run_for(60.0)
+    debug_assert((dw_w(t, "Alpha") - aw).abs() < 0.5, "no pair preview on the row the sweep stopped at the top of")
+    t.run_for(200.0)
+    debug_assert(dw_y(t, "Gamma") > g0 + 30.0, "the rows passed made way: Gamma \{g0} -> \{dw_y(t, "Gamma")}")
+    t.release(ex, ey)
+    t.run_for(400.0)
+    debug_assert(calls == ["moveTab:{\"id\":4,\"beforeId\":1}"], "a sweep reorders: " + calls.join(","))
+    debug_assert(t.fanout_faults().length() == 0, "fanout <= 64")
+    t.dispose()
+  })
+}
+
+test "Drag polish: a linger on a row's middle arms its pair preview, sides trade at once, leaving drops it within 100ms" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let st = dw_four(calls)
+    let t = sd_tree(st)
+    let (bx0, _, bw, _) = t.get(view::Role::Button, label="Beta").rect
+    let (sx, sy) = sd_at(t, "Delta", 0.4, 0.5)
+    let (rx, ry) = sd_at(t, "Beta", 0.8, 0.5)
+    let (lx, ly) = sd_at(t, "Beta", 0.2, 0.5)
+    t.move_to(sx, sy)
+    t.press_at(sx, sy)
+    t.hold_move(rx, ry)
+    t.run_for(100.0)
+    debug_assert((dw_w(t, "Beta") - bw).abs() < 0.5, "no preview 100ms into the linger: \{bw} -> \{dw_w(t, "Beta")}")
+    t.run_for(SD_DWELL_MS + 200.0 - 100.0)
+    debug_assert(dw_w(t, "Beta") < bw * 0.65, "the linger armed the pair preview: \{bw} -> \{dw_w(t, "Beta")}")
+    let (bx_r, _, _, _) = t.get(view::Role::Button, label="Beta").rect
+    debug_assert((bx_r - bx0).abs() < 1.0, "pointer on the right: Beta keeps the left half")
+    // (to the left half: the sides trade at once, no second linger)
+    t.hold_move(lx, ly)
+    t.run_for(40.0)
+    let (bx_l, _, _, _) = t.get(view::Role::Button, label="Beta").rect
+    debug_assert(bx_l > bx0 + 5.0, "Beta moves to the right half without a second linger: \{bx0} -> \{bx_l}")
+    debug_assert(t.words_over_faults().length() == 0, "words_over == 0 while trading sides")
+    // (off the middle, onto its top edge: the preview goes within 100ms, quicker than it came)
+    let (tx, ty) = sd_at(t, "Beta", 0.5, 0.1)
+    t.hold_move(tx, ty)
+    t.run_for(100.0)
+    debug_assert((dw_w(t, "Beta") - bw).abs() < 0.5, "the preview went within 100ms: \{bw} -> \{dw_w(t, "Beta")}")
+    t.run_for(120.0)
+    // (back on the middle: a new linger, nothing at once)
+    t.hold_move(rx, ry + 40.0)
+    t.run_for(60.0)
+    debug_assert((dw_w(t, "Beta") - bw).abs() < 0.5, "a row left and come back to lingers again")
+    t.release(rx, ry + 40.0)
+    t.run_for(400.0)
+    debug_assert(calls.length() == 1 && calls[0].starts_with("moveTab:"), "let go before the linger: a reorder, never a pair: " + calls.join(","))
+    debug_assert(t.fanout_faults().length() == 0, "fanout <= 64")
+    t.dispose()
+  })
+}
+
+test "Drag polish: a Split View half and a folder's tab carried off are hit where rows are drawn" {
+  with_zan_test_globals(fn() {
+    // (a half carried up over Alpha: its pair's row made way 40pt down, and its partner drawn there swaps)
+    let calls : Array[String] = []
+    let st = sd_store(calls, [sd_tab(1, "Alpha"), sd_tab(2, "Left", split="p"), sd_tab(3, "Right", split="p"), sd_tab(4, "Gamma")],
+      active=1, host_back=false)
+    let t = sd_tree(st)
+    let (sx, sy) = sd_at(t, "Right", 0.4, 0.5)
+    let (ax, aty) = sd_at(t, "Alpha", 0.5, 0.1)
+    let (lx, ly) = sd_at(t, "Left", 0.5, 0.5)
+    t.move_to(sx, sy)
+    t.press_at(sx, sy)
+    t.hold_move(ax, (sy + aty) / 2.0)
+    t.hold_move(ax, aty)
+    t.run_for(250.0)
+    debug_assert((dw_y(t, "Left") - (ly - 20.0 + 40.0)).abs() < 8.0, "the pair's row made way down: \{dw_y(t, "Left")}")
+    t.hold_move(lx, ly + 40.0)
+    t.run_for(250.0)
+    t.release(lx, ly + 40.0)
+    t.run_for(400.0)
+    debug_assert(calls == ["swapSplitPanes:{\"id\":3}"], "the partner where it is drawn swaps: " + calls.join(","))
+    t.dispose()
+    // (a folder's tab carried down before Alpha: the folder's rows after it made way up, so where its other tab stood
+    // is the divider now, never the folder)
+    let calls2 : Array[String] = []
+    let folders = "[{\"id\":\"fld\",\"name\":\"Research\",\"spaceId\":\"sp-work\",\"collapsed\":false}]"
+    let st2 = sd_store(calls2, [
+      sd_tab(5, "Inside A", pinned=true, folder="fld"),
+      sd_tab(6, "Inside B", pinned=true, folder="fld"),
+      sd_tab(1, "Alpha"),
+      sd_tab(2, "Beta"),
+    ], folders~, active=1, host_back=false)
+    let t2 = sd_tree(st2)
+    let (fx, fy) = sd_at(t2, "Inside A", 0.4, 0.5)
+    let (bx2, by2) = sd_at(t2, "Inside B", 0.5, 0.5)
+    let (ax2, aty2) = sd_at(t2, "Alpha", 0.5, 0.1)
+    t2.move_to(fx, fy)
+    t2.press_at(fx, fy)
+    t2.hold_move(fx, (fy + aty2) / 2.0)
+    t2.hold_move(ax2, aty2)
+    t2.run_for(250.0)
+    t2.hold_move(bx2, by2)
+    t2.run_for(250.0)
+    t2.release(bx2, by2)
+    t2.run_for(400.0)
+    // (out of the folder, unpinned, before Alpha: the drop goes out)
+    debug_assert(calls2.length() > 0 && calls2[calls2.length() - 1] == "moveTab:{\"id\":5,\"beforeId\":1}",
+      "where Inside B stood is no longer the folder: the drop goes out before Alpha: " + calls2.join(","))
+    t2.dispose()
+  })
+}
+
+test "Drag polish: held still the sidebar is idle, and Escape sends rows home in 120ms" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let st = dw_four(calls)
+    let t = sd_tree(st)
+    let (_, by0, _, _) = t.get(view::Role::Button, label="Beta").rect
+    let (sx, sy) = sd_at(t, "Delta", 0.4, 0.5)
+    let (bx, bty) = sd_at(t, "Beta", 0.5, 0.1)
+    t.move_to(sx, sy)
+    t.press_at(sx, sy)
+    t.hold_move(sx, (sy + bty) / 2.0)
+    t.hold_move(bx, bty)
+    t.run_for(2000.0)
+    match t.idle_said() {
+      Some(why) => debug_assert(false, "held still, nothing asks for a frame: " + why)
+      None => ()
+    }
+    let _ = shell_ui::shell_tab_drag_cancel()
+    t.run_for(130.0)
+    debug_assert((dw_y(t, "Beta") - by0).abs() < 0.5, "Escape: Beta home within 120ms: \{by0} vs \{dw_y(t, "Beta")}")
+    t.release(bx, bty)
+    t.run_for(300.0)
+    debug_assert(calls.length() == 0, "called off: nothing told: " + calls.join(","))
+    t.dispose()
+  })
+}
+
+test "Drag polish: a pairing from above the host refuses sends every row that closed up back home" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    // (the host answers with the list it had: the pairing refused)
+    let st = sd_store(calls, [sd_tab(1, "Alpha"), sd_tab(2, "Beta"), sd_tab(3, "Gamma"), sd_tab(4, "Delta")], active=1)
+    let t = sd_tree(st)
+    let a0 = dw_y(t, "Alpha")
+    let by0 = dw_y(t, "Beta")
+    let (_, g0, gw, gh) = t.get(view::Role::Button, label="Gamma").rect
+    let d0 = dw_y(t, "Delta")
+    let (sx, sy) = sd_at(t, "Alpha", 0.4, 0.5)
+    let (gx, _) = sd_at(t, "Gamma", 0.7, 0.5)
+    t.move_to(sx, sy)
+    t.press_at(sx, sy)
+    for i in 1..=6 {
+      let f = i.to_double() / 6.0
+      t.hold_move(sx + (gx - sx) * f, sy + (g0 + gh / 2.0 - sy) * f)
+    }
+    t.run_for(SD_DWELL_MS + 300.0)
+    debug_assert((dw_y(t, "Beta") - a0).abs() < 0.5 && (dw_y(t, "Delta") - g0).abs() < 0.5,
+      "the preview moved Beta, Gamma and Delta up a row: \{dw_y(t, "Beta")} \{dw_y(t, "Delta")}")
+    t.release(gx, g0 + gh / 2.0)
+    debug_assert(calls == ["pairSplitTabs:{\"sourceId\":1,\"targetId\":3,\"side\":\"right\"}"], calls.join(","))
+    t.run_for(500.0)
+    debug_assert((dw_y(t, "Alpha") - a0).abs() < 0.5, "refused: Alpha back: \{a0} vs \{dw_y(t, "Alpha")}")
+    debug_assert((dw_y(t, "Beta") - by0).abs() < 0.5, "refused: Beta back down: \{by0} vs \{dw_y(t, "Beta")}")
+    debug_assert((dw_y(t, "Gamma") - g0).abs() < 0.5 && (dw_w(t, "Gamma") - gw).abs() < 0.5,
+      "refused: Gamma back down, whole: \{g0} vs \{dw_y(t, "Gamma")}")
+    debug_assert((dw_y(t, "Delta") - d0).abs() < 0.5, "refused: Delta back down: \{d0} vs \{dw_y(t, "Delta")}")
+    debug_assert(t.words_over_faults().length() == 0, "words_over == 0")
+    t.dispose()
+  })
+}
+
+test "Drag polish: let go while the preview is still closing up, the rows carry on along the same curve" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let st = dw_four(calls)
+    let t = sd_tree(st)
+    t.set_frame_period(1000.0 / 60.0)
+    let a0 = dw_y(t, "Alpha")
+    let by0 = dw_y(t, "Beta")
+    let (_, g0, _, gh) = t.get(view::Role::Button, label="Gamma").rect
+    let d0 = dw_y(t, "Delta")
+    let (sx, sy) = sd_at(t, "Alpha", 0.4, 0.5)
+    let (gx, _) = sd_at(t, "Gamma", 0.7, 0.5)
+    t.move_to(sx, sy)
+    t.press_at(sx, sy)
+    for i in 1..=6 {
+      let f = i.to_double() / 6.0
+      t.hold_move(sx + (gx - sx) * f, sy + (g0 + gh / 2.0 - sy) * f)
+    }
+    // (armed, then let go 3 frames into the 150ms close-up)
+    t.run_for(SD_DWELL_MS + 50.0)
+    let mut prev_b = dw_y(t, "Beta")
+    let mut prev_g = dw_mid(t, "Gamma")
+    let mut prev_d = dw_y(t, "Delta")
+    debug_assert(prev_d > g0 + 1.0, "still closing up as it is let go: Delta \{prev_d} vs \{g0}")
+    t.release(gx, g0 + gh / 2.0)
+    debug_assert(calls == ["pairSplitTabs:{\"sourceId\":1,\"targetId\":3,\"side\":\"right\"}"], calls.join(","))
+    // (the most a 60Hz frame moves on the 150ms cubic ease-out over a 40pt row: 40 * 3 / 150 * 16.7 = 13.3pt)
+    for i in 0..<24 {
+      t.run_for(1000.0 / 60.0)
+      let b = dw_y(t, "Beta")
+      let g = dw_mid(t, "Gamma")
+      let d = dw_y(t, "Delta")
+      debug_assert(b <= prev_b + 0.05 && g <= prev_g + 0.05 && d <= prev_d + 0.05,
+        "frame \{i}: rows only rise: \{prev_b}->\{b} \{prev_g}->\{g} \{prev_d}->\{d}")
+      debug_assert(prev_b - b < 13.5 && prev_g - g < 13.5 && prev_d - d < 13.5,
+        "frame \{i}: no jump: \{prev_b - b} \{prev_g - g} \{prev_d - d}")
+      debug_assert(t.words_over_faults().length() == 0, "frame \{i}: words_over == 0")
+      prev_b = b
+      prev_g = g
+      prev_d = d
+    }
+    debug_assert((prev_b - a0).abs() < 0.5 && (prev_g - (by0 + gh / 2.0)).abs() < 0.5 && (prev_d - g0).abs() < 0.5,
+      "settled a row up: \{prev_b} \{prev_g} \{prev_d}")
+    let _ = d0
+    t.dispose()
+  })
+}
+
+test "Drag polish: scrolling the list under an armed preview or a linger never pairs the row that scrolled away from the pointer" {
+  with_zan_test_globals(fn() {
+    for linger_only in [false, true] {
+      let calls : Array[String] = []
+      let st = dw_long(calls, 40)
+      let t = sd_tree(st)
+      let (sx, sy) = sd_at(t, "Row 6", 0.4, 0.5)
+      let (px, py) = sd_at(t, "Row 3", 0.7, 0.5)
+      let r3 = dw_y(t, "Row 3")
+      t.move_to(sx, sy)
+      t.press_at(sx, sy)
+      // (a list that scrolls takes a quick move as a scroll: held still first, the tab is lifted)
+      t.run_for(450.0)
+      for i in 1..=6 {
+        let f = i.to_double() / 6.0
+        t.hold_move(sx + (px - sx) * f, sy + (py - sy) * f)
+      }
+      debug_assert(shell_ui::shell_tab_drag_active(), "lifted Row 6")
+      t.run_for(if linger_only { 60.0 } else { SD_DWELL_MS + 200.0 })
+      // (the list scrolled under the still pointer by more than a row)
+      t.wheel(px, py, 120.0)
+      t.run_for(400.0)
+      let moved = match t.query(view::Role::Button, label="Row 3") {
+        Some(r) => (r.rect.1 - r3).abs()
+        None => 1000.0
+      }
+      debug_assert(moved > 40.0, "the list scrolled more than a row: Row 3 moved \{moved}")
+      t.release(px, py)
+      t.run_for(400.0)
+      // (Row 3 scrolled away from under the pointer: never paired; a row lingered on 160ms once the list stood still
+      // again may be)
+      for c in calls {
+        debug_assert(!c.starts_with("pairSplitTabs:{\"sourceId\":6,\"targetId\":3"),
+          "linger_only=\{linger_only}: Row 3 scrolled away, never paired: " + calls.join(","))
+      }
+      t.dispose()
+    }
+  })
+}
+
+test "Drag polish: a swap aimed, then the list scrolled under it, swaps nothing" {
+  with_zan_test_globals(fn() {
+    let calls2 : Array[String] = []
+    let tabs : Array[String] = [sd_tab(1, "Row 1"), sd_tab(2, "Left", split="p"), sd_tab(3, "Right", split="p")]
+    for i in 4..<40 {
+      tabs.push(sd_tab(i, "Row \{i}"))
+    }
+    let st2 = sd_store(calls2, tabs, active=1, host_back=false)
+    let t2 = sd_tree(st2)
+    let (sx, sy) = sd_at(t2, "Right", 0.4, 0.5)
+    let (lx, ly) = sd_at(t2, "Left", 0.5, 0.5)
+    t2.move_to(sx, sy)
+    t2.press_at(sx, sy)
+    t2.run_for(450.0)
+    t2.hold_move(sx - 20.0, sy)
+    t2.hold_move(lx, ly)
+    t2.run_for(200.0)
+    debug_assert(shell_ui::shell_tab_drag_active(), "the half is held over its partner")
+    t2.wheel(lx, ly, 120.0)
+    t2.run_for(400.0)
+    t2.release(lx, ly)
+    t2.run_for(400.0)
+    for c in calls2 {
+      debug_assert(!c.starts_with("swapSplitPanes:"), "scrolled away from the partner: no swap: " + calls2.join(","))
+    }
+    t2.dispose()
+  })
+}
+
+test "Drag polish: a Split View half's dragged copy is opaque in light and dark" {
+  with_zan_test_globals(fn() {
+    for dark in [false, true] {
+      lg::set_dark(Some(dark))
+      let calls : Array[String] = []
+      let st = sd_store(calls, [sd_tab(1, "Alpha"), sd_tab(2, "Left", split="p"), sd_tab(3, "Right", split="p"), sd_tab(4, "Gamma"),
+        sd_tab(5, "Delta")], dark~, active=1, host_back=false)
+      let t = sd_tree(st)
+      let tag = "half-copy-\{if dark { "dark" } else { "light" }}"
+      let (sx, sy) = sd_at(t, "Right", 0.4, 0.5)
+      let (_, gy) = sd_at(t, "Gamma", 0.5, 0.5)
+      t.move_to(sx, sy)
+      t.press_at(sx, sy)
+      // (carried down over Gamma's words)
+      t.hold_move(sx, (sy + gy) / 2.0)
+      t.hold_move(sx, gy + 4.0)
+      t.run_for(200.0)
+      match dw_ghost(t) {
+        Some(g) => debug_assert((g.ground & 0xFFL) == 0xFFL, tag + ": opaque over Gamma: \{g.ground}")
+        None => debug_assert(false, tag + ": the half's copy shows")
+      }
+      debug_assert(t.words_over_faults().length() == 0, tag + ": words_over == 0")
+      let _ = shell_ui::shell_tab_drag_cancel()
+      t.release(sx, gy + 4.0)
+      t.run_for(400.0)
+      t.dispose()
+    }
+    lg::set_dark(None)
+  })
+}
+
+test "Drag polish: scrolled under an armed preview, the preview goes before the release and nothing lands on the row scrolled away" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let st = dw_long(calls, 40)
+    let t = sd_tree(st)
+    let (_, r4y, r4w, r4h) = t.get(view::Role::Button, label="Row 4").rect
+    let (sx, sy) = sd_at(t, "Row 10", 0.4, 0.5)
+    let (px, pty) = sd_at(t, "Row 4", 0.3, 0.1)
+    t.move_to(sx, sy)
+    t.press_at(sx, sy)
+    // (a list that scrolls takes a quick move as a scroll: held still first, the tab is lifted)
+    t.run_for(450.0)
+    // (onto Row 4's top edge: a drop before Row 4, which makes way 40pt down)
+    for i in 1..=6 {
+      let f = i.to_double() / 6.0
+      t.hold_move(sx + (px - sx) * f, sy + (pty - sy) * f)
+    }
+    t.run_for(250.0)
+    debug_assert((dw_y(t, "Row 4") - (r4y + 40.0)).abs() < 1.0, "Row 4 made way: \{r4y} -> \{dw_y(t, "Row 4")}")
+    // (onto Row 4's middle where it is drawn, lingered on: its pair preview)
+    let py = r4y + 40.0 + r4h / 2.0
+    t.hold_move(px, py)
+    t.run_for(SD_DWELL_MS + 250.0)
+    debug_assert(dw_w(t, "Row 4") < r4w * 0.65, "Row 4 previews the pair: \{dw_w(t, "Row 4")}")
+    // (the list scrolled 80pt under the still pointer)
+    t.wheel(px, py, 80.0)
+    t.run_for(120.0)
+    // (before any release: Row 4's preview is gone, it is whole again, wherever it is now)
+    match t.query(view::Role::Button, label="Row 4") {
+      Some(r) => debug_assert((r.rect.2 - r4w).abs() < 0.5, "scrolled: Row 4's preview went before the release: \{r.rect.2} vs \{r4w}")
+      None => ()
+    }
+    t.run_for(100.0)
+    let moved = match t.query(view::Role::Button, label="Row 4") {
+      Some(r) => (r.rect.1 - r4y).abs()
+      None => 1000.0
+    }
+    debug_assert(moved > 40.0, "the list scrolled more than a row: Row 4 moved \{moved}")
+    t.release(px, py)
+    t.run_for(400.0)
+    for c in calls {
+      debug_assert(!c.starts_with("pairSplitTabs:{\"sourceId\":10,\"targetId\":4"), "never paired with Row 4, scrolled away: " + calls.join(","))
+      debug_assert(!c.contains("\"beforeId\":4"), "never moved before Row 4, the drop aimed before the scroll: " + calls.join(","))
+    }
+    t.dispose()
+  })
+}

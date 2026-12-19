@@ -240,6 +240,12 @@ pub fn shell_wash_hover(dark : Bool) -> Int64 {
   if dark { 0xE2E2E212L } else { 0x10101012L }
 }
 
+///| The held tab's dragged copy: the selected card (`shell_tab_selected`) laid whole over the sidebar's ground, so it
+///| reads as the active row on bare sidebar and hides the rows it passes over (never their words through it).
+pub fn shell_drag_ghost_ground(model : ShellModel) -> Int64 {
+  shell_over_sidebar_ground(model, shell_tab_selected(model))
+}
+
 ///| Focused half-slot inset wash inside an active split-tab group card.
 pub fn shell_split_slot_active_wash(dark : Bool) -> Int64 {
   if dark { 0xFFFFFF20L } else { 0x0E161E18L }

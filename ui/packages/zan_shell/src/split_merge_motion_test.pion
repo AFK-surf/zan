@@ -62,6 +62,8 @@ test "Split merge motion: hover shortens target and dragged tab smoothly with 0 
     t.move_to(sx, sy)
     t.press_at(sx, sy)
     t.hold_move(ex, ey)
+    // (lingered on its middle: the pair preview arms only then)
+    t.run_for(SD_DWELL_MS - 1000.0 / 120.0)
 
     let dt120 = 1000.0 / 120.0
     let mut saw_mid_target_w = false
@@ -135,7 +137,7 @@ test "Split merge motion: left-right switch and pull-out cancel are continuous a
     t.press_at(sx, sy)
     // Enter right half -> target Alpha on left.
     t.hold_move(rx, ry)
-    t.run_for(220.0)
+    t.run_for(SD_DWELL_MS + 220.0)
     let (ax_left, _, aw_half, _) = t.get(view::Role::Button, label="Alpha").rect
     debug_assert(aw_half < aw0 * 0.65, "target shortened on right hover: \{aw0} -> \{aw_half}")
 
@@ -215,7 +217,7 @@ test "Split merge motion: release tightens both halves with < 1pt commit jump an
     t.move_to(sx, sy)
     t.press_at(sx, sy)
     t.hold_move(ex, ey)
-    t.run_for(220.0)
+    t.run_for(SD_DWELL_MS + 220.0)
 
     let (a_pre_x, a_pre_y, a_pre_w, a_pre_h) = t.get(view::Role::Button, label="Alpha").rect
     let a_pre_mid_y = a_pre_y + a_pre_h / 2.0
@@ -342,6 +344,10 @@ test "Split merge motion: reduced motion snaps hover, switch, pull-out, release,
     t.press_at(sx, sy)
     t.hold_move(ex, ey)
     t.draw()
+    let (_, _, aw_lingering, _) = t.get(view::Role::Button, label="Alpha").rect
+    debug_assert((aw_lingering - aw0).abs() < 0.5, "no pair preview before the linger: \{aw0} -> \{aw_lingering}")
+    // (lingered on its middle: the preview arms, at once under reduced motion)
+    t.run_for(SD_DWELL_MS)
     let (_, _, aw_now, _) = t.get(view::Role::Button, label="Alpha").rect
     debug_assert(aw_now < aw0 * 0.65, "reduced motion snaps target to half width immediately: \{aw0} -> \{aw_now}")
     debug_assert(!sm_has_accent_preview(t), "reduced motion: no accent preview")
@@ -380,7 +386,7 @@ test "Split merge motion: hover shows half background on both inactive target an
     t.move_to(sx, sy)
     t.press_at(sx, sy)
     t.hold_move(ex, ey)
-    t.run_for(220.0)
+    t.run_for(SD_DWELL_MS + 220.0)
 
     // Verify inactive target Beta (left half) shows the neutral half background wash while shortened.
     let (bx_h, by_h, bw_h, _) = t.get(view::Role::Button, label="Beta").rect
@@ -395,7 +401,12 @@ test "Split merge motion: hover shows half background on both inactive target an
     }
     debug_assert(target_has_bg, "inactive target half must display hover half background during split preview")
 
-    // Release top-to-bottom drag -> Frame 0 must NOT jump up 40pt to row 0, and Gamma below must NOT jump onto Beta|Alpha!
+    // The preview already lays the rows out as the pairing will: Alpha's place closed, Beta up in row 0, Gamma in row 1.
+    let (_, b_p_y, _, b_p_h) = t.get(view::Role::Button, label="Beta").rect
+    let (_, g_p_y, _, g_p_h) = t.get(view::Role::Button, label="Gamma").rect
+    debug_assert((b_p_y + b_p_h / 2.0 - a_mid0).abs() < 1.0, "preview: Beta up in row 0: \{a_mid0} vs \{b_p_y + b_p_h / 2.0}")
+    debug_assert((g_p_y + g_p_h / 2.0 - b_mid0).abs() < 1.0, "preview: Gamma up in row 1, no room left: \{b_mid0} vs \{g_p_y + g_p_h / 2.0}")
+    // Release top-to-bottom drag -> Frame 0 moves no row: each stays where the preview drew it.
     t.release(ex, ey)
     t.draw()
     let wof0 = t.words_over_faults()
@@ -406,9 +417,10 @@ test "Split merge motion: hover shows half background on both inactive target an
     let b_c_mid = b_c_y + b_c_h / 2.0
     let a_c_mid = a_c_y + a_c_h / 2.0
     let g_c_mid = g_c_y + g_c_h / 2.0
-    debug_assert((b_c_mid - b_mid0).abs() < 1.0, "Frame-0 Beta mid_y must not jump up: \{b_mid0} -> \{b_c_mid}")
-    debug_assert((a_c_mid - b_mid0).abs() < 1.0, "Frame-0 Alpha mid_y must not jump up: \{b_mid0} -> \{a_c_mid}")
-    debug_assert((g_c_mid - g_mid0).abs() < 1.0, "Frame-0 Gamma mid_y must stay at row 2 without jumping onto Beta|Alpha: \{g_mid0} -> \{g_c_mid}")
+    debug_assert((b_c_mid - a_mid0).abs() < 1.0, "Frame-0 Beta mid_y stays where the preview drew it: \{a_mid0} -> \{b_c_mid}")
+    debug_assert((a_c_mid - a_mid0).abs() < 1.0, "Frame-0 Alpha mid_y is the pair's: \{a_mid0} -> \{a_c_mid}")
+    debug_assert((g_c_mid - b_mid0).abs() < 1.0, "Frame-0 Gamma mid_y stays in row 1, never onto Beta|Alpha: \{b_mid0} -> \{g_c_mid}")
+    let _ = g_mid0
 
     // Sample 120Hz frames: paired card glides monotonically from row 1 (b_mid0) up to row 0 (a_mid0) with no jump!
     let dt120 = 1000.0 / 120.0
@@ -428,7 +440,8 @@ test "Split merge motion: hover shows half background on both inactive target an
       prev_mid = cur_mid
     }
     debug_assert((prev_mid - a_mid0).abs() < 1.0, "paired card settled cleanly at row 0: \{a_mid0} vs \{prev_mid}")
-    debug_assert(max_step < 5.0, "120Hz top-down release max step must be smooth (< 5pt), got \{max_step}")
+    // (the preview closed Alpha's place before it was let go: no row has anywhere left to go)
+    debug_assert(max_step < 1.0, "120Hz top-down release: nothing moves after letting go, got a \{max_step}pt step")
     t.dispose()
 
     // 2. Drag inactive Gamma onto active Alpha -> inactive ghost shows half background during preview,
@@ -441,11 +454,22 @@ test "Split merge motion: hover shows half background on both inactive target an
     t2.move_to(gsx, gsy)
     t2.press_at(gsx, gsy)
     t2.hold_move(arx, ary)
-    t2.run_for(220.0)
+    t2.run_for(SD_DWELL_MS + 220.0)
     let mut ghost_has_bg = false
-    let active_half_rgb = shell_ui::shell_split_slot_active_wash(false) & 0xFFFFFF00L
+    // (the active half's wash laid whole over the sidebar's ground, opaque)
+    let want_half = shell_ui::shell_over_sidebar_ground(dw_model(st2), shell_ui::shell_split_slot_active_wash(false))
+    let near = fn(a : Int64, b : Int64) -> Bool {
+      let mut ok = true
+      for sh in [24, 16, 8, 0] {
+        let dc = ((a >> sh) & 0xFFL) - ((b >> sh) & 0xFFL)
+        if dc > 1L || dc < -1L {
+          ok = false
+        }
+      }
+      ok
+    }
     for d in t2.drawn() {
-      if d.alpha > 0.5 && (d.ground & 0xFFL) > 0L && (d.ground & 0xFFFFFF00L) == active_half_rgb {
+      if d.alpha > 0.5 && near(d.ground, want_half) {
         if d.w >= 60.0 && d.w <= 150.0 && d.x > 110.0 {
           ghost_has_bg = true
         }
@@ -500,7 +524,17 @@ test "Split merge motion: top-down release with async host snapshot confirmation
       t.hold_move(sx + (ex - sx) * f, sy + (ey - sy) * f)
       t.run_for(16.666)
     }
-    t.run_for(250.0)
+    t.run_for(SD_DWELL_MS + 250.0)
+    // (the preview already closed Alpha's place: every row starts where it is drawn now)
+    let mid_of = fn(label : String) -> Double {
+      let (_, y, _, h) = t.get(view::Role::Button, label~).rect
+      y + h / 2.0
+    }
+    let b_pre = mid_of("Beta")
+    let g_pre = mid_of("Gamma")
+    let d_pre = mid_of("Delta")
+    debug_assert((b_pre - a_mid0).abs() < 1.0 && (g_pre - b_mid0).abs() < 1.0 && (d_pre - g_mid0).abs() < 1.0,
+      "preview: rows up a row, no room left: \{b_pre} \{g_pre} \{d_pre}")
 
     // Release on Beta right half -> draw_ahead starts unified FLIP for Beta|Alpha + Gamma + Delta.
     t.release(ex, ey)
@@ -518,9 +552,10 @@ test "Split merge motion: top-down release with async host snapshot confirmation
     ))
     t.draw()
 
-    let mut prev_b = b_mid0
-    let mut prev_g = g_mid0
-    let mut prev_d = d_mid0
+    let mut prev_b = b_pre
+    let mut prev_g = g_pre
+    let mut prev_d = d_pre
+    let _ = d_mid0
     let mut max_step_b = 0.0
     let mut max_step_g = 0.0
     let mut max_step_d = 0.0
@@ -545,10 +580,10 @@ test "Split merge motion: top-down release with async host snapshot confirmation
       debug_assert(bm <= prev_b + 0.5, "frame \{i}: Beta must move up monotonically: \{prev_b} -> \{bm}")
       debug_assert(gm <= prev_g + 0.5, "frame \{i}: Gamma must move up monotonically: \{prev_g} -> \{gm}")
       debug_assert(dm <= prev_d + 0.5, "frame \{i}: Delta must move up monotonically: \{prev_d} -> \{dm}")
-      // No row may jump an entire row (~40pt) in a single 60Hz frame!
-      debug_assert(sb < 15.0, "frame \{i}: Beta single-frame jump < 15pt, got \{sb} (\{prev_b} -> \{bm})")
-      debug_assert(sg < 15.0, "frame \{i}: Gamma single-frame jump < 15pt, got \{sg} (\{prev_g} -> \{gm})")
-      debug_assert(sd < 15.0, "frame \{i}: Delta single-frame jump < 15pt, got \{sd} (\{prev_d} -> \{dm})")
+      // (the preview closed Alpha's place before it was let go, the host's confirmation laid out the same: no row moves)
+      debug_assert(sb < 1.0, "frame \{i}: Beta keeps where the preview drew it (< 1pt a frame), got \{sb} (\{prev_b} -> \{bm})")
+      debug_assert(sg < 1.0, "frame \{i}: Gamma keeps where the preview drew it (< 1pt a frame), got \{sg} (\{prev_g} -> \{gm})")
+      debug_assert(sd < 1.0, "frame \{i}: Delta keeps where the preview drew it (< 1pt a frame), got \{sd} (\{prev_d} -> \{dm})")
       // Rows below must stay cleanly separated from the paired card on every frame!
       debug_assert(gm - bm > 34.0, "frame \{i}: Gamma must stay ~40pt below Beta|Alpha, gap=\{gm - bm}")
       debug_assert(dm - gm > 34.0, "frame \{i}: Delta must stay ~40pt below Gamma, gap=\{dm - gm}")
