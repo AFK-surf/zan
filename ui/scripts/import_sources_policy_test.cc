@@ -1,5 +1,7 @@
 #include "chrome/browser/ui/zan/zan_import_sources_policy.h"
 
+#include "chrome/browser/ui/zan/zan_arc_import_firefox_policy.h"
+
 #include <cassert>
 #include <iostream>
 #include <set>
@@ -230,12 +232,78 @@ void TestFilterSelectionForSource() {
   assert(safari_preview.bookmarks && !safari_preview.settings && !safari_preview.spaces);
 }
 
+// Profiles a profiles.ini lists, as ExistingFirefoxProfiles reports them ("" = the file is missing).
+std::vector<SourceProfile> Listed(std::string_view ini) {
+  std::vector<SourceProfile> out;
+  for (const FirefoxProfile& p : ParseFirefoxProfilesIni(ini)) out.push_back(SourceProfile{p.id, p.name});
+  return out;
+}
+
+// Windows Microsoft Store (MSIX) Firefox: `%LOCALAPPDATA%\Packages\Mozilla.Firefox_*\LocalCache\Roaming\
+// Mozilla\Firefox` is probed beside `%APPDATA%\Mozilla\Firefox`. The profiles.ini text below is hand-written
+// (synthetic) in the format Firefox writes (toolkit/profile/nsToolkitProfileService.cpp); packaged Firefox uses the
+// same writer, so its profiles stay IsRelative=1 under its own redirected root. No Store install was available.
+void TestWinStoreFirefox() {
+  const BrowserSource* firefox = FindSource("firefox");
+  assert(firefox->win_store_prefix == "Mozilla.Firefox_" && WinStoreCacheDir(*firefox) == "LocalCache\\Roaming");
+  assert(WinStoreCacheDir(*FindSource("arc")) == "LocalCache\\Local");
+  assert(WinStoreCacheDir(*FindSource("dia")) == "LocalCache\\Local");
+  for (const BrowserSource& s : kBrowserSources) {
+    if (s.id != "arc" && s.id != "dia" && s.id != "firefox") assert(s.win_store_prefix.empty());
+  }
+
+  const std::string_view plain_ini =
+      "[Profile0]\nName=default-release\nIsRelative=1\nPath=Profiles/abcd.default-release\n\n"
+      "[Install308046B0AF4A39CB]\nDefault=Profiles/abcd.default-release\nLocked=1\n";
+  const std::string_view store_ini =
+      "[Install6F193CCC56814779]\nDefault=Profiles/wxyz.default-release\nLocked=1\n\n"
+      "[Profile1]\nName=default\nIsRelative=1\nPath=Profiles/efgh.default\nDefault=1\n\n"
+      "[Profile0]\nName=default-release\nIsRelative=1\nPath=Profiles/wxyz.default-release\n";
+
+  // Only the plain install: unchanged ids and names.
+  const auto plain_only = MergeStoreProfiles(Listed(plain_ini), Listed(""));
+  assert(plain_only.size() == 1 && plain_only[0].dir == "Profile0" && plain_only[0].name == "default-release");
+
+  // Only the Store install: ids carry the prefix, names stay as Firefox shows them, default profile first.
+  const auto store_only = MergeStoreProfiles(Listed(""), Listed(store_ini));
+  assert(store_only.size() == 2);
+  assert(store_only[0].dir == "store-Profile0" && store_only[0].name == "default-release");
+  assert(store_only[1].dir == "store-Profile1" && store_only[1].name == "default");
+
+  // Both: plain profiles first, then the Store's, told apart by name; same ini section ids never collide.
+  const auto both = MergeStoreProfiles(Listed(plain_ini), Listed(store_ini));
+  assert(both.size() == 3);
+  assert(both[0].dir == "Profile0" && both[0].name == "default-release");
+  assert(both[1].dir == "store-Profile0" && both[1].name == "default-release (Store)");
+  assert(both[2].dir == "store-Profile1" && both[2].name == "default (Store)");
+  std::set<std::string> ids;
+  for (const SourceProfile& p : both) {
+    assert(IsSafeProfileDir(p.dir) && ids.insert(p.dir).second);
+    assert(IsStoreProfile(p.dir) == (p.dir != "Profile0"));
+  }
+  assert(StoreProfileSection(both[1].dir) == "Profile0" && StoreProfileSection(both[2].dir) == "Profile1");
+  assert(StoreProfileSection("Profile0") == "Profile0");
+
+  // Package folder present without profiles.ini (e.g. Firefox kept using the real %APPDATA% copy): the folder does
+  // not count (profiles.ini is the marker) and nothing is added.
+  assert(WinStoreMarker(*firefox) == "profiles.ini");
+  assert(WinStoreMarker(*FindSource("arc")) == "StorableSidebar.json" && WinStoreMarker(*FindSource("dia")).empty());
+  const auto empty_package = MergeStoreProfiles(Listed(plain_ini), Listed(""));
+  assert(empty_package.size() == 1 && empty_package[0].dir == "Profile0");
+  assert(MergeStoreProfiles(Listed(""), Listed("")).empty());
+
+  // A prefixed id that would no longer be a safe profile dir is dropped rather than truncated.
+  const auto long_id = MergeStoreProfiles({}, {SourceProfile{std::string(60, 'P'), "long"}});
+  assert(long_id.empty());
+}
+
 }  // namespace
 
 int main() {
   TestCatalogIntegrity();
   TestParseProfiles();
   TestFilterSelectionForSource();
+  TestWinStoreFirefox();
   std::cout << "import_sources_policy_test: ok\n";
   return 0;
 }

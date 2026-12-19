@@ -116,35 +116,39 @@ std::optional<arc::Json> ReadArcJson(const base::FilePath& path) {
 
 namespace {
 
-base::FilePath ResolveSourceRoot(const arc::BrowserSource& source) {
+// `store`: the source's MSIX Store package directory instead of its plain one (Windows only; empty when absent).
+base::FilePath ResolveSourceRoot(const arc::BrowserSource& source, bool store = false) {
 #if BUILDFLAG(IS_MAC)
+  if (store) return {};
   if (arc::IsSafariFamily(source)) {
     return base::GetHomeDir().Append("Library").Append(source.mac_rel_dir);
   }
   return base::GetHomeDir().Append("Library/Application Support").Append(source.mac_rel_dir);
 #elif BUILDFLAG(IS_WIN)
   if (arc::IsSafariFamily(source)) return {};
-  if (source.win_base == arc::WinBase::kRoamingAppData) {
+  if (source.win_base == arc::WinBase::kRoamingAppData && !store) {
     base::FilePath roaming;
     if (!base::PathService::Get(base::DIR_ROAMING_APP_DATA, &roaming)) return {};
     return roaming.Append(base::FilePath::FromUTF8Unsafe(source.win_rel_dir));
   }
   base::FilePath local;
   if (!base::PathService::Get(base::DIR_LOCAL_APP_DATA, &local)) return {};
-  if ((source.win_base == arc::WinBase::kStoreOrLocalAppData || source.win_base == arc::WinBase::kStoreOnly) &&
+  if ((store || source.win_base == arc::WinBase::kStoreOrLocalAppData || source.win_base == arc::WinBase::kStoreOnly) &&
       !source.win_store_prefix.empty()) {
     const std::wstring pattern = base::UTF8ToWide(std::string(source.win_store_prefix) + "*");
     base::FileEnumerator packages(local.Append(L"Packages"), false, base::FileEnumerator::DIRECTORIES, pattern);
     for (base::FilePath p = packages.Next(); !p.empty(); p = packages.Next()) {
-      const base::FilePath candidate = p.Append(L"LocalCache\\Local")
+      const base::FilePath candidate = p.Append(base::FilePath::FromUTF8Unsafe(arc::WinStoreCacheDir(source)))
                                            .Append(base::FilePath::FromUTF8Unsafe(source.win_rel_dir));
-      const base::FilePath marker = source.has_arc_proprietary
-                                        ? candidate.Append(L"StorableSidebar.json")
-                                        : SourceUserDataDir(source, candidate);
+      const std::string_view marker_file = arc::WinStoreMarker(source);
+      const base::FilePath marker = marker_file.empty()
+                                        ? SourceUserDataDir(source, candidate)
+                                        : candidate.Append(base::FilePath::FromUTF8Unsafe(marker_file));
       if (base::PathExists(marker)) return candidate;
     }
     if (source.win_base == arc::WinBase::kStoreOnly) return {};
   }
+  if (store) return {};
   return local.Append(base::FilePath::FromUTF8Unsafe(source.win_rel_dir));
 #else
   return {};
@@ -209,7 +213,8 @@ std::vector<DetectedSource> DetectSources(bool first_only) {
       continue;
     }
     if (arc::IsFirefoxFamily(s)) {
-      std::vector<arc::SourceProfile> profiles = ExistingFirefoxProfiles(root);
+      std::vector<arc::SourceProfile> profiles =
+          arc::MergeStoreProfiles(ExistingFirefoxProfiles(root), ExistingFirefoxProfiles(ResolveSourceRoot(s, true)));
       if (!profiles.empty()) {
         out.push_back(DetectedSource{&s, std::move(profiles)});
         if (first_only) break;
@@ -302,7 +307,7 @@ std::unique_ptr<ZanArcImport::Scan> ReadScan(const arc::BrowserSource* source,
     }
   }
   if (!source) source = &arc::DefaultSource();
-  const base::FilePath root = custom_root.empty() ? ResolveSourceRoot(*source) : custom_root;
+  base::FilePath root = custom_root.empty() ? ResolveSourceRoot(*source) : custom_root;
   if (root.empty() || base::IsLink(root)) return nullptr;
 
   auto scan = std::make_unique<ZanArcImport::Scan>();
@@ -340,10 +345,19 @@ std::unique_ptr<ZanArcImport::Scan> ReadScan(const arc::BrowserSource* source,
 
   if (arc::IsFirefoxFamily(*source)) {
     if (!profile_dir.empty() && !arc::IsSafeProfileDir(profile_dir)) return nullptr;
-    const std::vector<arc::SourceProfile> ff_profiles = ExistingFirefoxProfiles(root);
+    std::vector<arc::SourceProfile> ff_profiles = ExistingFirefoxProfiles(root);
+    if (custom_root.empty()) {
+      ff_profiles =
+          arc::MergeStoreProfiles(std::move(ff_profiles), ExistingFirefoxProfiles(ResolveSourceRoot(*source, true)));
+    }
     if (profile_dir.empty() && !ff_profiles.empty()) {
       profile_dir = ff_profiles.front().dir;
       profile_name = ff_profiles.front().name;
+    }
+    if (custom_root.empty() && arc::IsStoreProfile(profile_dir)) {
+      root = ResolveSourceRoot(*source, true);
+      if (root.empty() || base::IsLink(root)) return nullptr;
+      scan->root = root;
     }
     const base::FilePath profile_path = ResolveFirefoxProfileDir(root, profile_dir);
     if (profile_path.empty()) return nullptr;

@@ -196,6 +196,7 @@ std::vector<arc::SourceProfile> ExistingFirefoxProfiles(const base::FilePath& ro
 }
 
 base::FilePath ResolveFirefoxProfileDir(const base::FilePath& root, std::string_view profile_id) {
+  profile_id = arc::StoreProfileSection(profile_id);  // `root` is already the Store package's for its profiles.
   const std::vector<arc::FirefoxProfile> profiles = ReadProfilesIni(root);
   for (const arc::FirefoxProfile& p : profiles) {
     if (!profile_id.empty() && p.id != profile_id) continue;
