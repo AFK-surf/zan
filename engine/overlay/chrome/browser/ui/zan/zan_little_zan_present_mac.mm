@@ -1,12 +1,15 @@
 // How a Little Zan window comes on screen and goes: it grows out of the place
 // of the link that opened it and shrinks back into it when it closes, and one
-// opened by the link that started Zan keeps the front. AppKit and the policy
-// only, so `ui/scripts/little_zan_present_test.mm` runs this file as it is on
+// opened by the link that started Zan keeps the front, and one opened by a
+// link from another app leaves a running Zan's other windows behind that app.
+// AppKit and the policy only, so `ui/scripts/little_zan_present_test.mm` runs this file as it is on
 // a real window.
 
 #import <Cocoa/Cocoa.h>
 #import <QuartzCore/QuartzCore.h>
 #import <objc/runtime.h>
+
+#include <unistd.h>
 
 #include <algorithm>
 #include <cstdint>
@@ -281,6 +284,105 @@ bool Draw(NSWindow* window, const zan::LittleZanZoom& at) {
 }
 @end
 
+// A link another app opens makes Zan the active app, and the system brings
+// every window of an app it makes active to the front. Zan's other windows go
+// back behind the window of that app, so Little Zan alone comes up over it.
+@interface ZanLittleAlone : NSObject
++ (void)keep:(NSWindow*)window;
+@end
+
+namespace {
+
+// When Zan last became the active app, and the window a link opened just
+// before it did (the link and the activation come in either order). In
+// NSProcessInfo.systemUptime.
+NSTimeInterval g_active_since = -3600;
+__weak NSWindow* g_opened = nil;
+NSTimeInterval g_opened_at = 0;
+
+// Orders every other window of the app that lies over the frontmost window of
+// another app behind that window, in the order they are in.
+void PutOthersBack(NSWindow* window) {
+  NSArray* on_screen = CFBridgingRelease(CGWindowListCopyWindowInfo(
+      kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements,
+      kCGNullWindowID));
+  NSMutableArray<NSWindow*>* raised = [NSMutableArray array];
+  NSInteger other = 0;
+  // (front to back)
+  for (NSDictionary* info in on_screen) {
+    CGRect bounds = CGRectZero;
+    CGRectMakeWithDictionaryRepresentation(
+        (__bridge CFDictionaryRef)info[(__bridge id)kCGWindowBounds], &bounds);
+    // Ordinary windows a person sees: not a menu bar item, a panel above the
+    // rest or an app's unseen helper window.
+    if ([info[(__bridge id)kCGWindowLayer] integerValue] != 0 ||
+        [info[(__bridge id)kCGWindowAlpha] doubleValue] <= 0 ||
+        bounds.size.width < 64 || bounds.size.height < 64) {
+      continue;
+    }
+    const NSInteger number =
+        [info[(__bridge id)kCGWindowNumber] integerValue];
+    if ([info[(__bridge id)kCGWindowOwnerPID] integerValue] != getpid()) {
+      other = number;
+      break;
+    }
+    NSWindow* own = [NSApp windowWithWindowNumber:number];
+    // (a child window goes with its parent)
+    if (own && own != window && !own.parentWindow) {
+      [raised addObject:own];
+    }
+  }
+  if (!other) {
+    return;
+  }
+  for (NSWindow* own in raised.reverseObjectEnumerator) {
+    [own orderWindow:NSWindowBelow relativeTo:other];
+  }
+}
+
+void PutOthersBackSoon(NSWindow* window) {
+  __weak NSWindow* weak = window;
+  // (the system is still ordering the app's windows in, and Little Zan itself)
+  dispatch_async(dispatch_get_main_queue(), ^{
+    NSWindow* strong = weak;
+    if (strong.visible && !strong.miniaturized) {
+      PutOthersBack(strong);
+    }
+  });
+}
+
+}  // namespace
+
+@implementation ZanLittleAlone
+// From the start of the process: the first link must know when Zan became the
+// active app.
++ (void)load {
+  [NSNotificationCenter.defaultCenter
+      addObserverForName:NSApplicationDidBecomeActiveNotification
+                  object:nil
+                   queue:nil
+              usingBlock:^(NSNotification*) {
+                g_active_since = NSProcessInfo.processInfo.systemUptime;
+                NSWindow* opened = g_opened;
+                g_opened = nil;
+                if (opened &&
+                    zan::LittleZanActivatedByLink(
+                        (g_opened_at - g_active_since) * 1000)) {
+                  PutOthersBackSoon(opened);
+                }
+              }];
+}
++ (void)keep:(NSWindow*)window {
+  const NSTimeInterval now = NSProcessInfo.processInfo.systemUptime;
+  if (!NSApp.active) {
+    g_opened = window;
+    g_opened_at = now;
+  } else if (zan::LittleZanActivatedByLink((now - g_active_since) * 1000)) {
+    PutOthersBackSoon(window);
+  }
+}
+@end
+
 namespace zan {
 
 void PresentLittleZanWindow(NSWindow* window, bool from_outside) {
@@ -297,6 +399,7 @@ void PresentLittleZanWindow(NSWindow* window, bool from_outside) {
   // Zan was running if it shows a window of its own already.
   for (NSWindow* other in NSApp.windows) {
     if (other != window && other.visible && other.canBecomeMainWindow) {
+      [ZanLittleAlone keep:window];
       return;
     }
   }

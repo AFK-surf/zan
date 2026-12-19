@@ -41,6 +41,16 @@ int main() {
     assert(!AllowLittleZan(scheme, LittleZanSource::kExternal, true));
   }
 
+  // Zan's other windows go back behind the app the link came from only when
+  // the link is what made Zan the active app.
+  static_assert(zan::LittleZanActivatedByLink(0));
+  static_assert(zan::LittleZanActivatedByLink(zan::kLittleZanActivationMs));
+  static_assert(zan::LittleZanActivatedByLink(-zan::kLittleZanActivationMs));
+  static_assert(!zan::LittleZanActivatedByLink(zan::kLittleZanActivationMs + 1));
+  static_assert(
+      !zan::LittleZanActivatedByLink(-zan::kLittleZanActivationMs - 1));
+  static_assert(!zan::LittleZanActivatedByLink(3600e3));
+
   // A link asking for a new tab or window opens in the window itself, only on
   // a person's click; an in-place navigation needs none.
   using zan::AllowLittleZanOpen;

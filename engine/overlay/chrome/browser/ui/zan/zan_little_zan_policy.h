@@ -185,6 +185,19 @@ constexpr LittleZanFront LittleZanFrontLost(double held_ms,
              : LittleZanFront::kRelease;
 }
 
+// A link another app opens makes a running Zan the active app, and the system
+// brings every window of an app it makes active to the front: the browser
+// window would come up behind Little Zan, over the app the person is in.
+// Zan's other windows go back behind that app's when Zan became the active
+// app with the link (within kLittleZanActivationMs of it, before or after),
+// and stay where they are when Zan was in front already (a link from a
+// launcher's panel over Zan).
+inline constexpr double kLittleZanActivationMs = 1000;
+constexpr bool LittleZanActivatedByLink(double link_ms_after_active) {
+  return link_ms_after_active >= -kLittleZanActivationMs &&
+         link_ms_after_active <= kLittleZanActivationMs;
+}
+
 }  // namespace zan
 
 #endif  // CHROME_BROWSER_UI_ZAN_ZAN_LITTLE_ZAN_POLICY_H_
