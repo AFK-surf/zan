@@ -14,7 +14,7 @@ test "machine delta selects below 80 percent of Setup, binds both versions and c
   let d = DeltaArtifact::{ ..a.deltas[0], from_version: "0.5.4", from_tree_sha256: base.sha256, size: 79L }
   let candidate = PlatformArtifact::{ ..a, installer: FileArtifact::{ ..a.installer, size: 100L }, deltas: [d] }
   let selected = must_ok(machine_delta_for(candidate, "0.5.4"))
-  must_ok(machine_delta_base(w, root, selected))
+  let _ = must_ok(machine_delta_base(w, root, selected))
   debug_assert(machine_delta_for(candidate, "0.5.3").is_err(), "from version")
   let large = PlatformArtifact::{ ..candidate, deltas: [DeltaArtifact::{ ..d, size: 80L }] }
   debug_assert(machine_delta_for(large, "0.5.4").is_err(), "80 percent uses Setup")

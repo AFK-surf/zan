@@ -71,50 +71,106 @@ fn write_completed_relaunch(w : World, path : String, pid : Int) -> Result[Unit,
   mac_write_json(path, json::stringify(json::JsonValue::JObj(fields)))
 }
 
-fn relaunch_apply(w : World, opts : RelaunchOptions) -> String {
+fn write_relaunch_diagnostics(
+  w : World, user_data : String, opts : RelaunchOptions, applied_target : String,
+  wait_pid_ms : Int64, apply_ms : Int64, launch_ms : Int64, total_ms : Int64,
+  ok : Bool, error : String, apply_error : String,
+) -> Unit {
+  if user_data == "" { return }
+  let fields : Array[json::JsonField] = []
+  fields.push(json::field("ok", json::JsonValue::JBool(ok)))
+  jf_s_opt(fields, "error", error)
+  jf_s_opt(fields, "applyError", apply_error)
+  jf_s(fields, "target", opts.target)
+  jf_s(fields, "appliedTarget", applied_target)
+  jf_i(fields, "waitPid", opts.wait_pid.to_int64())
+  jf_i(fields, "waitPidMs", wait_pid_ms)
+  jf_i(fields, "applyMs", apply_ms)
+  jf_i(fields, "launchMs", launch_ms)
+  jf_i(fields, "totalMs", total_ms)
+  jf_i(fields, "completedAtUnix", clock_now_ms(w) / 1000L)
+  let path = path_join(user_data, "updates/last-relaunch.json")
+  let _ = mac_write_json(path, json::stringify(json::JsonValue::JObj(fields)))
+}
+
+fn win_apply_error(result : Result[Int, String]) -> String {
+  match result {
+    Ok(0) => ""
+    Ok(code) => "machine-apply exit " + code.to_string()
+    Err(err) => err
+  }
+}
+
+fn relaunch_apply(w : World, opts : RelaunchOptions) -> (String, String) {
   let deadline = proc::monotonic_ms(w) + 10000L
   while true {
     let pending = match mac_read_pending(w, opts.user_data) {
       Ok(Some(pending)) => pending
-      _ => return opts.target
+      _ => return (opts.target, "")
     }
     if os::is_windows() {
-      if win_apply_pending(w, opts.user_data, pending, path_dir(opts.target)) is Err(error) {
-        let _ = os::stderr_write_str(w, "zan-updater relaunch: " + error + "\n")
+      let err = win_apply_error(win_apply_pending(w, opts.user_data, pending, path_dir(opts.target)))
+      if err != "" {
+        let _ = os::stderr_write_str(w, "zan-updater relaunch: " + err + "\n")
       }
-      return opts.target
+      return (opts.target, err)
     }
     let install = match mac_relaunch_install(w, opts.target, pending) {
       Some(install) => install
-      None => return opts.target
+      None => return (opts.target, "")
     }
     match apply_mac_update(w, opts.user_data, install, 0, opts.running_bundle_dir) {
-      Ok(_) => return install
+      Ok(_) => return (install, "")
       Err(e) => {
         if e is MacApplyError::Busy && proc::monotonic_ms(w) < deadline {
           sleep_ms(w, 100)
           continue
         }
-        let _ = os::stderr_write_str(w, "zan-updater relaunch: apply pending failed: " + e.message() + "\n")
+        let message = e.message()
+        let _ = os::stderr_write_str(w, "zan-updater relaunch: apply pending failed: " + message + "\n")
+        // Go also launches the current installation if application fails.
+        return (opts.target, message)
       }
     }
-    // Go also launches the current installation if application fails.
-    return opts.target
   }
-  opts.target
+  (opts.target, "")
 }
 
 fn relaunch_locked(w : World, opts : RelaunchOptions) -> Result[Unit, String] {
   let done = path_join(opts.user_data, "updates/relaunch-done.json")
   if opts.user_data != "" && completed_relaunch(w, done, opts.wait_pid) { return Ok(()) }
+  let started = proc::monotonic_ms(w)
+  let mut wait_pid_ms = 0L
   if opts.wait_pid > 0 {
+    let wait_started = proc::monotonic_ms(w)
     let timeout = if opts.timeout_ms > 0 { opts.timeout_ms } else { 30000 }
-    if !io_result(proc::pid_wait_exit(w, opts.wait_pid, timeout))? {
-      return Err("timed out waiting for pid " + opts.wait_pid.to_string() + " to exit")
+    let exited = io_result(proc::pid_wait_exit(w, opts.wait_pid, timeout))
+    wait_pid_ms = proc::monotonic_ms(w) - wait_started
+    match exited {
+      Ok(true) => ()
+      Ok(false) => {
+        let err = "timed out waiting for pid " + opts.wait_pid.to_string() + " to exit"
+        write_relaunch_diagnostics(w, opts.user_data, opts, opts.target, wait_pid_ms, 0L, 0L, proc::monotonic_ms(w) - started, false, err, "")
+        return Err(err)
+      }
+      Err(err) => {
+        write_relaunch_diagnostics(w, opts.user_data, opts, opts.target, wait_pid_ms, 0L, 0L, proc::monotonic_ms(w) - started, false, err, "")
+        return Err(err)
+      }
     }
   }
-  let target = if opts.user_data == "" { opts.target } else { relaunch_apply(w, opts) }
-  launch_target(w, target, opts.user_data)?
+  let apply_started = proc::monotonic_ms(w)
+  let (target, apply_error) = if opts.user_data == "" { (opts.target, "") } else { relaunch_apply(w, opts) }
+  let apply_ms = proc::monotonic_ms(w) - apply_started
+  let launch_started = proc::monotonic_ms(w)
+  let launched = launch_target(w, target, opts.user_data)
+  let launch_ms = proc::monotonic_ms(w) - launch_started
+  let total_ms = proc::monotonic_ms(w) - started
+  if launched is Err(err) {
+    write_relaunch_diagnostics(w, opts.user_data, opts, target, wait_pid_ms, apply_ms, launch_ms, total_ms, false, err, apply_error)
+    return Err(err)
+  }
+  write_relaunch_diagnostics(w, opts.user_data, opts, target, wait_pid_ms, apply_ms, launch_ms, total_ms, true, "", apply_error)
   if opts.user_data != "" && opts.wait_pid > 0 {
     let _ = write_completed_relaunch(w, done, opts.wait_pid)
   }

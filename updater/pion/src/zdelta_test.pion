@@ -1,5 +1,6 @@
 import "fs"
 import "fs_ops"
+import "os"
 
 test "delta patch scratch budget includes the pending output file" {
   debug_assert(validate_delta_patch_budget(100L, 65L, 35L).is_ok(), "combined size fits exactly")
@@ -43,5 +44,113 @@ test "delta missing a declared file preserves the destination and removes scratc
   for entry in must_ok(fs_result(fs_ops::read_dir(tmp))) {
     debug_assert(!entry.name.starts_with(".zan-delta-"), "scratch was removed")
   }
+  let _ = fs::remove_all(w, tmp)
+}
+
+fn assert_bundle_trees_equal(actual : BundleTree, expected : BundleTree, label : String) -> Unit {
+  debug_assert(actual.sha256 == expected.sha256, label + ": sha256")
+  debug_assert(actual.entries.length() == expected.entries.length(), label + ": entry count")
+  let mut actual_bytes = 0L
+  let mut expected_bytes = 0L
+  for i in 0..<actual.entries.length() {
+    let a = actual.entries[i]
+    let e = expected.entries[i]
+    debug_assert(a.path == e.path, label + ": path " + a.path)
+    debug_assert(a.executable == e.executable, label + ": executable " + a.path)
+    debug_assert(a.size == e.size, label + ": size " + a.path)
+    debug_assert(a.sha256 == e.sha256, label + ": file sha256 " + a.path)
+    debug_assert(a.link_target == e.link_target, label + ": link_target " + a.path)
+    actual_bytes = actual_bytes + a.size
+    expected_bytes = expected_bytes + e.size
+  }
+  debug_assert(actual_bytes == expected_bytes, label + ": total bytes")
+}
+
+test "in-memory delta tree matches disk scan on POSIX and Windows and checks pre-scanned base" (w : World) {
+  let tmp = mk_tmp(w, "delta-in-memory-tree")
+  // 1. POSIX tree with explicit dir, implicit parent dirs, executable/plain files, copy/add/patch, and symlink.
+  let old_posix = path_join(tmp, "old-posix")
+  let new_posix = path_join(tmp, "new-posix")
+  write_fake(w, path_join(old_posix, "keep/plain.txt"), "unchanged-content")
+  write_fake(w, path_join(old_posix, "bin/tool"), "old-tool-binary-payload-0123456789abcdefghijklmnopqrstuvwxyz")
+  write_fake(w, path_join(new_posix, "keep/plain.txt"), "unchanged-content")
+  write_fake(w, path_join(new_posix, "bin/tool"), "new-tool-binary-payload-0123456789abcdefghijklmnopqrstuvwxyz")
+  write_fake(w, path_join(new_posix, "nested/deep/added.txt"), "brand-new-file")
+  must_ok(io_result(fs::create_dir_all(w, path_join(new_posix, "empty/leaf"))))
+  if !os::is_windows() {
+    must_ok(fs_result(fs_ops::chmod(path_join(old_posix, "bin/tool"), 493)))
+    must_ok(fs_result(fs_ops::chmod(path_join(new_posix, "bin/tool"), 493)))
+    must_ok(fs_result(fs_ops::symlink("keep/plain.txt", path_join(new_posix, "plain-link"))))
+  }
+  let posix_patch = path_join(tmp, "posix.zdelta")
+  let posix_stats = must_ok(build_release_delta(w, old_posix, new_posix, "darwin-arm64", "0.5.8", "0.5.9", posix_patch))
+  let posix_base = must_ok(scan_bundle_tree(w, old_posix, "darwin-arm64", installed=true))
+  let posix_dst = path_join(tmp, "out-posix")
+  let posix_mem = must_ok(apply_release_delta_tree(
+    w, old_posix, posix_patch, posix_dst, posix_stats.to_tree, pre_scanned_base=Some(posix_base),
+  ))
+  let posix_disk = must_ok(scan_bundle_tree(w, posix_dst, "darwin-arm64"))
+  assert_bundle_trees_equal(posix_mem, posix_disk, "darwin-arm64")
+
+  // Tampered pre_scanned_base must be rejected.
+  let bad_base = BundleTree::{ ..posix_base, sha256: sha_repeat("0") }
+  debug_assert(
+    apply_release_delta_tree(w, old_posix, posix_patch, path_join(tmp, "out-bad-base"), posix_stats.to_tree, pre_scanned_base=Some(bad_base))
+    is Err("delta source tree digest mismatch"),
+    "mismatched pre_scanned_base rejects",
+  )
+
+  // Tampered expected_tree must be rejected.
+  debug_assert(
+    apply_release_delta_tree(w, old_posix, posix_patch, path_join(tmp, "out-bad-expected"), sha_repeat("f"), pre_scanned_base=Some(posix_base))
+    is Err("delta target does not match signed tree digest"),
+    "tampered expected_tree rejects",
+  )
+
+  // 2. Windows win32-x64 tree: executable bit must be forced to false even when source files are executable.
+  let old_win = path_join(tmp, "old-win")
+  let new_win = path_join(tmp, "new-win")
+  write_fake(w, path_join(old_win, "chrome.exe"), "old-chrome")
+  write_fake(w, path_join(new_win, "chrome.exe"), "new-chrome")
+  write_fake(w, path_join(new_win, "sub/helper.dll"), "helper-dll")
+  if !os::is_windows() {
+    must_ok(fs_result(fs_ops::chmod(path_join(old_win, "chrome.exe"), 493)))
+    must_ok(fs_result(fs_ops::chmod(path_join(new_win, "chrome.exe"), 493)))
+  }
+  let win_patch = path_join(tmp, "win.zdelta")
+  let win_stats = must_ok(build_release_delta(w, old_win, new_win, "win32-x64", "0.5.8", "0.5.9", win_patch))
+  let win_base = must_ok(scan_bundle_tree(w, old_win, "win32-x64", installed=true))
+  let win_dst = path_join(tmp, "out-win")
+  let win_mem = must_ok(apply_release_delta_tree(
+    w, old_win, win_patch, win_dst, win_stats.to_tree,
+    machine_base=win_stats.from_tree, pre_scanned_base=Some(win_base),
+  ))
+  let win_disk = must_ok(scan_bundle_tree(w, win_dst, "win32-x64"))
+  assert_bundle_trees_equal(win_mem, win_disk, "win32-x64")
+  for entry in win_mem.entries {
+    debug_assert(!entry.executable, "win32-x64 executable bit must be false: " + entry.path)
+  }
+
+  // 3. Manifest with tampered to_tree (matching expected_tree) must still fail with reconstructed digest mismatch.
+  let bad_to_tree = sha_repeat("9")
+  let bad_manifest = DeltaManifest::{
+    platform: "win32-x64", from_version: "0.5.8", to_version: "0.5.9",
+    from_tree: win_base.sha256, to_tree: bad_to_tree,
+    entries: [DeltaEntry::{
+      path: "chrome.exe", op: "copy", executable: true, link_target: "",
+      from_path: "chrome.exe", from_sha: "",
+      to_sha: must_ok(hash_bundle_file(w, path_join(old_win, "chrome.exe"))).sha256,
+      to_size: 10L, payload: "",
+    }],
+  }
+  let bad_patch = must_ok(io_result(fs::create_temp(w, tmp, "bad-tree-*.zdelta")))
+  must_ok(write_delta_archive(w, bad_patch, old_win, tmp, bad_manifest, []))
+  must_ok(io_result(fs::close(w, bad_patch)))
+  debug_assert(
+    apply_release_delta_tree(w, old_win, bad_patch.path, path_join(tmp, "out-bad-to"), bad_to_tree, pre_scanned_base=Some(win_base))
+    is Err("reconstructed delta tree digest mismatch"),
+    "tampered manifest to_tree rejects with reconstructed digest mismatch",
+  )
+
   let _ = fs::remove_all(w, tmp)
 }

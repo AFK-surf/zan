@@ -1,0 +1,116 @@
+import "fs"
+import "fs_ops"
+import "os"
+import "proc"
+
+test "wait_startup_delay aborts quickly when relaunch.lock is held" (w : World) {
+  if os::is_windows() { return }
+  let tmp = mk_tmp(w, "startup-delay-lock")
+  let user_data = path_join(tmp, "profile")
+  let lock_path = path_join(user_data, "updates/relaunch.lock")
+  let ready_path = path_join(tmp, "locked.ready")
+  must_ok(fs_result(fs_ops::mkdir_p(path_dir(lock_path), mode=448)))
+  let script = "import fcntl, os, sys\nf = open(sys.argv[1], 'wb')\nfcntl.flock(f, fcntl.LOCK_EX)\ntry:\n    fcntl.lockf(f, fcntl.LOCK_EX | fcntl.LOCK_NB)\nexcept OSError:\n    pass\nf.write((str(os.getpid()) + '\\n').encode())\nf.flush()\nopen(sys.argv[2], 'w').write('1')\nsys.stdin.read()\n"
+  let child = must_ok(io_result(proc::start(w, ["python3", "-c", script, lock_path, ready_path], proc::SpawnOptions::{
+    ..proc::spawn_options(), stdin: proc::Stdio::Pipe,
+  })))
+  let deadline = proc::monotonic_ms(w) + 5000L
+  while fs::stat(w, ready_path).is_err() && proc::monotonic_ms(w) < deadline {
+    sleep_ms(w, 20)
+  }
+  debug_assert(fs::stat(w, ready_path).is_ok(), "lock holder became ready")
+  debug_assert(wait_startup_delay(w, user_data, 0, 0), "zero delay still proceeds even when relaunch.lock is held")
+  let started = proc::monotonic_ms(w)
+  let proceed = wait_startup_delay(w, user_data, 30000, 0)
+  let elapsed = proc::monotonic_ms(w) - started
+  proc::child_close_stdin(w, child)
+  let _ = proc::child_wait(w, child)
+  proc::child_close(w, child)
+  debug_assert(!proceed, "wait_startup_delay must abort when relaunch.lock is held")
+  debug_assert(elapsed < 1000L, "wait_startup_delay took too long: " + elapsed.to_string() + "ms")
+  let _ = fs::remove_all(w, tmp)
+}
+
+test "wait_startup_delay aborts quickly when watched pid exits" (w : World) {
+  let tmp = mk_tmp(w, "startup-delay-watch")
+  let user_data = path_join(tmp, "profile")
+  let argv = if os::is_windows() { ["cmd.exe", "/d", "/c", "exit", "0"] } else { ["/bin/sh", "-c", "exit 0"] }
+  let child = must_ok(io_result(proc::start(w, argv, proc::spawn_options())))
+  let pid = proc::child_pid(child)
+  let _ = proc::child_wait(w, child)
+  proc::child_close(w, child)
+  let started = proc::monotonic_ms(w)
+  let proceed = wait_startup_delay(w, user_data, 30000, pid)
+  let elapsed = proc::monotonic_ms(w) - started
+  debug_assert(!proceed, "wait_startup_delay must abort when watched pid exits")
+  debug_assert(elapsed < 1000L, "wait_startup_delay took too long: " + elapsed.to_string() + "ms")
+  let _ = fs::remove_all(w, tmp)
+}
+
+test "relaunch_updater writes last-relaunch.json on success and wait_pid timeout" (w : World) {
+  let tmp = mk_tmp(w, "relaunch-diag")
+  let user_data = path_join(tmp, "profile")
+  let target = if os::is_windows() {
+    "C:\\Windows\\System32\\where.exe"
+  } else {
+    let script = path_join(tmp, "fake-zan.sh")
+    write_fake(w, script, "#!/bin/sh\nexit 0\n")
+    must_ok(fs_result(fs_ops::chmod(script, 493)))
+    script
+  }
+
+  // 1. Success path with a quickly-exiting wait_pid.
+  let quick_argv = if os::is_windows() { ["cmd.exe", "/d", "/c", "exit", "0"] } else { ["/bin/sh", "-c", "exit 0"] }
+  let quick = must_ok(io_result(proc::start(w, quick_argv, proc::spawn_options())))
+  let quick_pid = proc::child_pid(quick)
+  let _ = proc::child_wait(w, quick)
+  proc::child_close(w, quick)
+  must_ok(relaunch_updater(w, RelaunchOptions::{
+    user_data, wait_pid: quick_pid, target, running_bundle_dir: "", timeout_ms: 5000,
+  }))
+  let diag_path = path_join(user_data, "updates/last-relaunch.json")
+  let ok_fields = must_ok(parse_json_obj(must_ok(read_text(w, diag_path))))
+  debug_assert(must_ok(obj_bool(ok_fields, "ok")), "success diag ok=true")
+  debug_assert(must_ok(obj_str(ok_fields, "error")) == "", "success diag no error")
+  debug_assert(must_ok(obj_str(ok_fields, "target")) == target, "success diag target")
+  debug_assert(must_ok(obj_str(ok_fields, "appliedTarget")) == target, "success diag appliedTarget")
+  debug_assert(must_ok(obj_i64(ok_fields, "waitPid")) == quick_pid.to_int64(), "success diag waitPid")
+  debug_assert(must_ok(obj_i64(ok_fields, "waitPidMs")) >= 0L, "success diag waitPidMs")
+  debug_assert(must_ok(obj_i64(ok_fields, "applyMs")) >= 0L, "success diag applyMs")
+  debug_assert(must_ok(obj_i64(ok_fields, "launchMs")) >= 0L, "success diag launchMs")
+  debug_assert(must_ok(obj_i64(ok_fields, "totalMs")) >= 0L, "success diag totalMs")
+  debug_assert(must_ok(obj_i64(ok_fields, "completedAtUnix")) > 0L, "success diag completedAtUnix")
+  let done_path = path_join(user_data, "updates/relaunch-done.json")
+  let done_fields = must_ok(parse_json_obj(must_ok(read_text(w, done_path))))
+  debug_assert(must_ok(obj_i64(done_fields, "waitPid")) == quick_pid.to_int64(), "relaunch-done.json preserved")
+
+  // 2. Timeout path with a live wait_pid.
+  let hold_argv = if os::is_windows() { ["cmd.exe", "/d", "/c", "more >nul"] } else { ["/bin/sh", "-c", "cat >/dev/null"] }
+  let holder = must_ok(io_result(proc::start(w, hold_argv, proc::SpawnOptions::{
+    ..proc::spawn_options(), stdin: proc::Stdio::Pipe,
+  })))
+  let hold_pid = proc::child_pid(holder)
+  let timed_out = relaunch_updater(w, RelaunchOptions::{
+    user_data, wait_pid: hold_pid, target, running_bundle_dir: "", timeout_ms: 150,
+  })
+  proc::child_close_stdin(w, holder)
+  let _ = proc::child_wait(w, holder)
+  proc::child_close(w, holder)
+  debug_assert(timed_out.is_err(), "timeout path returns Err")
+  let err_fields = must_ok(parse_json_obj(must_ok(read_text(w, diag_path))))
+  debug_assert(!must_ok(obj_bool(err_fields, "ok")), "timeout diag ok=false")
+  debug_assert(must_ok(obj_str(err_fields, "error")).contains("timed out"), "timeout diag error message")
+  debug_assert(must_ok(obj_i64(err_fields, "waitPid")) == hold_pid.to_int64(), "timeout diag waitPid")
+  debug_assert(must_ok(obj_i64(err_fields, "waitPidMs")) >= 0L, "timeout diag waitPidMs")
+  debug_assert(must_ok(obj_i64(err_fields, "applyMs")) == 0L, "timeout diag applyMs=0")
+  debug_assert(must_ok(obj_i64(err_fields, "launchMs")) == 0L, "timeout diag launchMs=0")
+  debug_assert(must_ok(obj_i64(err_fields, "totalMs")) >= 0L, "timeout diag totalMs")
+  let _ = fs::remove_all(w, tmp)
+}
+
+test "win_apply_error reports non-zero machine-apply exit codes and errors" {
+  debug_assert(win_apply_error(Ok(0)) == "", "exit 0 has no error")
+  debug_assert(win_apply_error(Ok(1223)) == "machine-apply exit 1223", "UAC cancel exit 1223")
+  debug_assert(win_apply_error(Ok(15)) == "machine-apply exit 15", "delta failure exit 15")
+  debug_assert(win_apply_error(Err("pending payload mismatch")) == "pending payload mismatch", "Err propagates message")
+}

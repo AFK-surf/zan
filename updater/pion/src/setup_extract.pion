@@ -13,7 +13,7 @@ fn setup_check_cancel(pipe : SetupPipe) -> Result[Unit, String] {
 
 fn setup_output(
   w : World, parent : fs::Dir, name : String, mode : Int,
-  write : (fs::File) -> Result[Unit, String],
+  write : (fs::File) -> Result[Unit, String], sync : Bool = true,
 ) -> Result[Unit, String] {
   let out = io_result(fs::dir_open_file(w, parent, name, fs::OpenOptions::{
     ..fs::open_options(), create_new: true, nofollow: true, write: true, mode,
@@ -22,9 +22,9 @@ fn setup_output(
     Ok(info) => if info.reparse_tag == 0 && info.kind is fs::FileKind::File { write(out) } else { Err("unsafe output file") }
     Err(e) => Err(e.message)
   }
-  let sync = if result.is_ok() { io_result(fs::sync(w, out)) } else { result }
+  let synced = if sync && result.is_ok() { io_result(fs::sync(w, out)) } else { result }
   let closed = fs::close(w, out)
-  sync?
+  synced?
   io_result(closed)
 }
 
@@ -96,7 +96,7 @@ fn setup_member(
     if i > 0 { let _ = fs::dir_close(w, parent) }
     parent = child?
   }
-  let result = if directory { Ok(()) } else { setup_output(w, parent, parts[count], mode, write) }
+  let result = if directory { Ok(()) } else { setup_output(w, parent, parts[count], mode, write, sync=false) }
   if count > 0 { let _ = fs::dir_close(w, parent) }
   result
 }

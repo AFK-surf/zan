@@ -2,6 +2,7 @@
 import "argp"
 import "fs"
 import "os"
+import "proc"
 
 fn updater_command_spec() -> argp::Spec {
   argp::build("zan-updater").sub_required()
@@ -115,13 +116,45 @@ fn updater_check_locations(w : World, args : argp::Matches) -> Result[(String, S
   Ok((bundle, install, version))
 }
 
+fn relaunch_active(w : World, user_data : String) -> Bool {
+  if os::is_windows() || user_data == "" { return false }
+  match updater_lock_owner(w, path_join(user_data, "updates/relaunch.lock")) {
+    Ok(Some(_)) => true
+    _ => false
+  }
+}
+
+fn wait_startup_delay(w : World, user_data : String, delay_ms : Int, watch_pid : Int) -> Bool {
+  if delay_ms <= 0 { return true }
+  if relaunch_active(w, user_data) { return false }
+  let deadline = proc::monotonic_ms(w) + delay_ms.to_int64()
+  while true {
+    if relaunch_active(w, user_data) { return false }
+    let remaining = deadline - proc::monotonic_ms(w)
+    if remaining <= 0L { break }
+    let slice = if remaining > 250L { 250 } else { remaining.to_int() }
+    if watch_pid > 0 {
+      match proc::pid_wait_exit(w, watch_pid, slice) {
+        Ok(true) => return false
+        Ok(false) => ()
+        Err(_) => sleep_ms(w, slice)
+      }
+    } else {
+      sleep_ms(w, slice)
+    }
+    if relaunch_active(w, user_data) { return false }
+  }
+  true
+}
+
 fn updater_begin_check(w : World, args : argp::Matches, user_data : String) -> Result[Int, String] {
   let force = args.flag("force")
   let interval = updater_duration_ms(args.str("min-interval").unwrap_or("4h"))?
   let delay = updater_wait_ms(args.str("startup-delay").unwrap_or("0"))?
   let now = clock_now_ms(w) / 1000L
   if update_not_due(w, user_data, now, interval, force) { return Ok(0) }
-  if delay > 0 { sleep_ms(w, delay) }
+  let watched = args.int("watch-pid").unwrap_or(0)
+  if !wait_startup_delay(w, user_data, delay, watched) { return Ok(0) }
   let path = path_join(user_data, "updates/check.lock")
   for attempt in 0..<5 {
     if try_updater_lock(w, path)? is Some(lock) {
@@ -129,7 +162,6 @@ fn updater_begin_check(w : World, args : argp::Matches, user_data : String) -> R
       let closed = io_result(fs::close(w, lock))
       let pending = result?
       closed?
-      let watched = args.int("watch-pid").unwrap_or(0)
       if os::os_name() == "macos" && pending is Some(update) && watched > 0 {
         let _ = watch_mac_update(w, user_data, update.install_path, watched, 86400000)
       }

@@ -159,17 +159,17 @@ fn scan_bundle_entries(
   Ok(())
 }
 
-pub fn scan_bundle_tree(w : World, root : String, platform : String, installed : Bool = false) -> Result[BundleTree, String] {
+fn bundle_platform_is_windows(platform : String) -> Bool {
   let normalized = strs::to_lower(trim_go_space(platform))
-  let target_windows = if platform == "" {
+  if platform == "" {
     os::is_windows()
   } else {
     normalized.starts_with("win32") || normalized.starts_with("windows")
   }
-  let allow_linked_chromium = installed && platform == "darwin-arm64"
-  let by_path : Map[String, BundleEntry] = Map()
+}
+
+fn hash_bundle_entries(by_path : Map[String, BundleEntry]) -> Result[BundleTree, String] {
   let entries : Array[BundleEntry] = []
-  scan_bundle_entries(w, root, "", target_windows, allow_linked_chromium, Bytes::new(262144), by_path, Map())?
   let hash = crypto::Sha256::new()
   for path in json::sorted_keys(by_path) {
     let e = by_path[path]
@@ -187,4 +187,12 @@ pub fn scan_bundle_tree(w : World, root : String, platform : String, installed :
     hash.update(row.to_bytes())
   }
   Ok(BundleTree::{ entries, sha256: hash.finalize_hex() })
+}
+
+pub fn scan_bundle_tree(w : World, root : String, platform : String, installed : Bool = false) -> Result[BundleTree, String] {
+  let target_windows = bundle_platform_is_windows(platform)
+  let allow_linked_chromium = installed && platform == "darwin-arm64"
+  let by_path : Map[String, BundleEntry] = Map()
+  scan_bundle_entries(w, root, "", target_windows, allow_linked_chromium, Bytes::new(262144), by_path, Map())?
+  hash_bundle_entries(by_path)
 }

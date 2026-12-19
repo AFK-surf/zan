@@ -248,7 +248,8 @@ fn read_delta_manifest(path : String) -> Result[DeltaManifest, String] {
 fn reconstruct_delta(
   w : World, old_root : String, input : fs_ops::File, stage : BundleExtraction,
   scratch : String, expected_tree : String, release_tool : Bool, machine_base : String,
-) -> Result[String, String] {
+  pre_scanned_base : Option[BundleTree] = None,
+) -> Result[BundleTree, String] {
   let (read, archive, manifest) = open_delta_archive(input)?
   let expected_tree = if expected_tree == "" { manifest.to_tree } else { expected_tree }
   if manifest.to_tree != expected_tree { return Err("delta target does not match signed tree digest") }
@@ -260,7 +261,10 @@ fn reconstruct_delta(
       if entry.op == "symlink" { return Err("links are not allowed in machine deltas") }
     }
   }
-  let installed = scan_bundle_tree(w, old_root, manifest.platform, installed=true)?
+  let installed = match pre_scanned_base {
+    Some(base) => base
+    None => scan_bundle_tree(w, old_root, manifest.platform, installed=true)?
+  }
   if !release_tool && installed.sha256 != manifest.from_tree { return Err("delta source tree digest mismatch") }
   let sources : Map[String, String] = Map()
   for entry in installed.entries {
@@ -313,8 +317,32 @@ fn reconstruct_delta(
     let (rel, target) = link
     fs_result(fs_ops::symlink(target, path_join(stage.root, rel)))?
   }
-  let actual = scan_bundle_tree(w, stage.root, manifest.platform)?.sha256
-  if actual != expected_tree { return Err("reconstructed delta tree digest mismatch") }
+  let target_windows = bundle_platform_is_windows(manifest.platform)
+  let by_path : Map[String, BundleEntry] = Map()
+  for dir in json::sorted_keys(stage.directories) {
+    if by_path.contains(dir) { return Err("duplicate reconstructed bundle path: " + dir) }
+    by_path[dir] = BundleEntry::{ path: dir, kind: fs_ops::FileKind::Dir, executable: false, size: 0L, sha256: "", link_target: "" }
+  }
+  for link in stage.links {
+    let (rel, target) = link
+    if by_path.contains(rel) { return Err("duplicate reconstructed bundle path: " + rel) }
+    by_path[rel] = BundleEntry::{ path: rel, kind: fs_ops::FileKind::Link, executable: false, size: 0L, sha256: "", link_target: target }
+  }
+  for entry in manifest.entries {
+    if entry.op == "copy" || entry.op == "patch" || entry.op == "add" {
+      if by_path.contains(entry.path) { return Err("duplicate reconstructed bundle path: " + entry.path) }
+      by_path[entry.path] = BundleEntry::{
+        path: entry.path,
+        kind: fs_ops::FileKind::File,
+        executable: !target_windows && entry.executable,
+        size: entry.to_size,
+        sha256: entry.to_sha,
+        link_target: "",
+      }
+    }
+  }
+  let actual = hash_bundle_entries(by_path)?
+  if actual.sha256 != expected_tree { return Err("reconstructed delta tree digest mismatch") }
   Ok(actual)
 }
 
@@ -322,10 +350,10 @@ fn reconstruct_delta(
 // match. The release tool works like Go ApplyDelta: the expected tree is
 // optional (the delta's own target is checked instead) and only the base files
 // the delta reads are verified, so a base directory may hold extra files.
-pub fn apply_release_delta(
+fn apply_release_delta_tree(
   w : World, old_root : String, path : String, dst : String, expected_tree : String, release_tool : Bool = false,
-  machine_base : String = "",
-) -> Result[String, String] {
+  machine_base : String = "", pre_scanned_base : Option[BundleTree] = None,
+) -> Result[BundleTree, String] {
   if release_tool && machine_base != "" { return Err("machine deltas require strict verification") }
   if !(release_tool && expected_tree == "") { validate_sha256(expected_tree)? }
   let dst = clean_path(dst)
@@ -334,25 +362,32 @@ pub fn apply_release_delta(
   let result = match fs::create_temp_dir(w, parent, ".zan-delta-*") {
     Err(e) => Err(e.message)
     Ok(scratch) => {
-      let temporary = apply_delta_in_scratch(w, old_root, input, scratch, dst, expected_tree, release_tool, machine_base)
+      let temporary = apply_delta_in_scratch(w, old_root, input, scratch, dst, expected_tree, release_tool, machine_base, pre_scanned_base)
       let _ = fs::remove_all(w, scratch)
       temporary
     }
   }
   let closed = fs_result(input.close())
-  let digest = result?
+  let tree = result?
   closed?
-  Ok(digest)
+  Ok(tree)
+}
+
+pub fn apply_release_delta(
+  w : World, old_root : String, path : String, dst : String, expected_tree : String, release_tool : Bool = false,
+  machine_base : String = "",
+) -> Result[String, String] {
+  Ok(apply_release_delta_tree(w, old_root, path, dst, expected_tree, release_tool=release_tool, machine_base=machine_base)?.sha256)
 }
 
 fn apply_delta_in_scratch(
   w : World, old_root : String, input : fs_ops::File, scratch : String, dst : String, expected : String,
-  release_tool : Bool, machine_base : String,
-) -> Result[String, String] {
+  release_tool : Bool, machine_base : String, pre_scanned_base : Option[BundleTree],
+) -> Result[BundleTree, String] {
   let root = path_join(scratch, "candidate")
   fs_result(fs_ops::mkdir_mode(root, 448))?
   let stage = BundleExtraction::{ root, paths: Map(), directories: Map(), links: [], size: 0L }
-  let digest = reconstruct_delta(w, old_root, input, stage, scratch, expected, release_tool, machine_base)?
+  let tree = reconstruct_delta(w, old_root, input, stage, scratch, expected, release_tool, machine_base, pre_scanned_base=pre_scanned_base)?
   publish_archive_tree(w, root, dst)?
-  Ok(digest)
+  Ok(tree)
 }
