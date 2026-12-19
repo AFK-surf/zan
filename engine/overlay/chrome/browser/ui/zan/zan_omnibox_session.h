@@ -5,17 +5,25 @@
 #include <memory>
 #include <set>
 #include <string>
+#include <vector>
 
 #include "base/functional/callback.h"
 #include "base/memory/raw_ptr.h"
 #include "base/memory/weak_ptr.h"
 #include "base/scoped_observation.h"
+#include "base/task/cancelable_task_tracker.h"
+#include "base/time/time.h"
 #include "base/values.h"
 #include "chrome/browser/profiles/profile_observer.h"
+#include "chrome/browser/ui/zan/zan_omnibox_policy.h"
 #include "components/history/core/browser/history_types.h"
 #include "components/omnibox/browser/autocomplete_controller.h"
 
 class Profile;
+
+namespace history {
+class TopSites;
+}  // namespace history
 
 namespace zan {
 
@@ -60,13 +68,28 @@ class ZanOmniboxSession : public AutocompleteController::Observer,
  private:
   void EnsureController(Profile* profile);
   base::ListValue SerializeCurrentResult() const;
-  base::ListValue SerializeTopSites(
+  std::vector<ZanTopSiteRow> BuildTopSiteRows(
       const history::MostVisitedURLList& urls,
-      const std::set<std::string>& prepopulated_urls) const;
+      const std::set<std::string>& prepopulated_urls,
+      history::TopSites* top_sites) const;
+  static base::ListValue SerializeTopSiteRows(
+      const std::vector<ZanTopSiteRow>& rows);
+  void PublishEmptyRowsIfChanged(std::vector<ZanTopSiteRow> rows);
   void OnTopSitesAvailable(const std::string& profile_id,
                            uint64_t seq,
                            std::set<std::string> prepopulated_urls,
                            const history::MostVisitedURLList& urls);
+  void OnHistoryMostVisitedAvailable(
+      const std::string& profile_id,
+      uint64_t seq,
+      std::set<std::string> prepopulated_urls,
+      std::vector<ZanTopSiteRow> sync_top_sites_rows,
+      history::MostVisitedURLList urls);
+  void OnHistoryFallbackAvailable(const std::string& profile_id,
+                                  uint64_t seq,
+                                  std::set<std::string> prepopulated_urls,
+                                  std::vector<ZanTopSiteRow> live_rows,
+                                  history::QueryResults results);
 
   ResultsCallback on_results_;
   raw_ptr<Profile> profile_ = nullptr;
@@ -78,10 +101,14 @@ class ZanOmniboxSession : public AutocompleteController::Observer,
 
   bool active_ = false;
   bool dispatching_query_ = false;
-  raw_ptr<base::ListValue> sync_top_sites_out_ = nullptr;
+  bool received_live_history_empty_rows_ = false;
+  raw_ptr<std::vector<ZanTopSiteRow>> sync_top_sites_rows_out_ = nullptr;
+  std::vector<ZanTopSiteRow> last_emitted_empty_rows_;
   std::string active_profile_id_;
   uint64_t active_seq_ = 0;
   std::string active_query_;
+  base::TimeTicks last_top_sites_sync_;
+  base::CancelableTaskTracker history_task_tracker_;
   base::WeakPtrFactory<ZanOmniboxSession> top_sites_weak_factory_{this};
 };
 
