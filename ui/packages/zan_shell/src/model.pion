@@ -268,6 +268,9 @@ pub struct SidebarSnapshot {
   pub zoom_percent : Int
   pub is_fullscreen : Bool
   pub app_menu_toggle_seq : Int
+  ///| The macOS menu bar asking for a sidebar panel (`hostUiAction`, counted up in `hostUiActionSeq`); an older host: none.
+  pub host_ui_action_seq : Int
+  pub host_ui_action : String
   pub popup_surface : Option[PopupMenuState]
   pub popup_closed : Option[PopupCloseReceipt]
   pub window_id : String
@@ -349,6 +352,7 @@ pub fn SidebarSnapshot::empty() -> SidebarSnapshot {
     popup_capable:false, tab_batch_capable:false, tab_batch_v2:false, webview_split_drag_capable:false, update_space_capable:false, sidebar_push_capable:false, sidebar_push_docked:0, reorder_spaces_capable:false, popup_surface:None, popup_closed:None,
     can_open_window: false, can_open_incognito: false,
     app_menu_v2: false, zoom_percent: 100, is_fullscreen: false, app_menu_toggle_seq: 0,
+    host_ui_action_seq: 0, host_ui_action: "",
     window_id: "",
     active_profile_id: "",
     active_space_id: "",
@@ -1165,6 +1169,8 @@ pub fn parse_snapshot_packet(raw : String) -> SnapshotPacket {
   let mut zoom_percent = 100
   let mut is_fullscreen = false
   let mut app_menu_toggle_seq = 0
+  let mut host_ui_action_seq = 0
+  let mut host_ui_action = ""
   let mut popup_closed = None
   let mut popup_surface = None
   let mut is_ov_only = false
@@ -1255,6 +1261,8 @@ pub fn parse_snapshot_packet(raw : String) -> SnapshotPacket {
     else if sj_key_eq(j, "zoomPercent") { zoom_percent = sj_read_int(j, 100) }
     else if sj_key_eq(j, "isFullscreen") { is_fullscreen = sj_read_bool(j, false) }
     else if sj_key_eq(j, "appMenuToggleSeq") { app_menu_toggle_seq = sj_read_int(j, 0) }
+    else if sj_key_eq(j, "hostUiActionSeq") { host_ui_action_seq = sj_read_int(j, 0) }
+    else if sj_key_eq(j, "hostUiAction") { host_ui_action = sj_read_str(j, "") }
     else if sj_key_eq(j, "activeSecurityLevel") { active_security_level = sj_read_str(j, "") }
     else if sj_key_eq(j, "activeSitePermissions") { active_site_permissions = sj_parse_site_permissions(j) }
     else if sj_key_eq(j, "activePwaState") {
@@ -1375,6 +1383,7 @@ pub fn parse_snapshot_packet(raw : String) -> SnapshotPacket {
     can_open_window: private_window_v1 && can_open_window, can_open_incognito: private_window_v1 && can_open_incognito,
     app_menu_v2, zoom_percent: if app_menu_v2 && zoom_percent > 0 { zoom_percent } else { 100 },
     is_fullscreen: app_menu_v2 && is_fullscreen, app_menu_toggle_seq: if app_menu_v2 { app_menu_toggle_seq } else { 0 },
+    host_ui_action_seq, host_ui_action,
     window_id, active_profile_id, active_space_id, is_off_the_record, window_translucent, favicon_scope,
     dark_mode, has_dark_mode, active_tab_id, active_url, active_is_placeholder, ntp_focus_seq, active_security_level,
     active_site_permissions, active_pwa_state, active_pwa_name, can_go_back, can_go_forward,
@@ -1859,6 +1868,9 @@ pub struct SidebarStore {
   ///| an ask counted before it, by a surface made anew, is never replayed)
   pub app_menu_toggle_seq : signals::Signal[Int]
   last_app_menu_toggle_seq : signals::Ref[Int]
+  ///| (the macOS menu bar's asks since this surface's first snapshot: (count, ask); view.pion runs each)
+  pub host_ui_action : signals::Signal[(Int, String)]
+  last_host_ui_action_seq : signals::Ref[Int]
   pub can_open_incognito : signals::Signal[Bool]
   ///| Which window command the next `executeCommand` carries (`""`: none), and by request which one each sent
   ///| carries: a refusal names that window, not the call.
@@ -2252,6 +2264,8 @@ pub fn SidebarStore::new(
     is_fullscreen: signals::signal(false),
     app_menu_toggle_seq: signals::signal(0),
     last_app_menu_toggle_seq: signals::ref_new(0),
+    host_ui_action: signals::signal((0, "")),
+    last_host_ui_action_seq: signals::ref_new(0),
     can_open_incognito: signals::signal(false),
     pending_window_command: signals::ref_new(""),
     pending_window_commands: Map::new(),
@@ -3266,6 +3280,14 @@ fn SidebarStore::apply_snapshot_inner(self : SidebarStore, snap : SidebarSnapsho
       self.app_menu_toggle_seq.set(self.app_menu_toggle_seq.untracked() + 1)
     }
     self.last_app_menu_toggle_seq.v = snap.app_menu_toggle_seq
+  }
+  // (an ask counted before this surface's first snapshot is never replayed)
+  if snap.host_ui_action_seq != self.last_host_ui_action_seq.v {
+    if had_snapshot && snap.host_ui_action_seq > self.last_host_ui_action_seq.v && snap.host_ui_action != "" {
+      let (n, _) = self.host_ui_action.untracked()
+      self.host_ui_action.set((n + 1, snap.host_ui_action))
+    }
+    self.last_host_ui_action_seq.v = snap.host_ui_action_seq
   }
   let prev_eff_space = self.last_effective_space_id.v
 

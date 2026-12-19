@@ -6,6 +6,7 @@
 #include <optional>
 #include <set>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "base/callback_list.h"
@@ -28,6 +29,7 @@
 #include "chrome/browser/ui/zan/zan_hooks.h"
 #include "chrome/browser/ui/zan/zan_arc_import_open_tabs_policy.h"
 #include "chrome/browser/ui/zan/zan_invar_abi.h"
+#include "chrome/browser/ui/zan/zan_mac_menu_policy.h"
 #include "chrome/browser/ui/zan/zan_pinned_tab_policy.h"
 #include "chrome/browser/ui/zan/zan_popup.h"
 #include "chrome/browser/ui/zan/zan_shared_store.h"
@@ -200,6 +202,12 @@ class ZanInvarSidebar : public TabStripModelObserver,
   // Whether this window's Spaces have keys: not in a private or guest window,
   // which shows no other Profile.
   bool SpaceShortcutsAvailable() const;
+  // The macOS menu bar (zan_mac_menu_controller.mm): the sidebar of `browser`
+  // (or of its Route D host), what its window says and does for Zan's rows.
+  static ZanInvarSidebar* ForMenuBar(BrowserWindowInterface* browser);
+  mac_menu::Context MenuBarContext() const;
+  std::vector<std::string> MenuBarSpaceNames() const;
+  void RunMenuBarAction(mac_menu::Action action, int index);
   // The address capsule in the command overlay's space (the client area), for
   // the address popover to open from; none when the sidebar shows none.
   std::optional<AddressAnchorRect> AddressAnchorInOverlay() const;
@@ -535,6 +543,11 @@ class ZanInvarSidebar : public TabStripModelObserver,
   raw_ptr<ZanShellView> shell_view_;
   SidebarTransientDismissState transient_dismiss_;
   int app_menu_toggle_seq_ = 0;
+  // A sidebar panel the menu bar asked for (`hostUiAction`, counted up in
+  // `hostUiActionSeq`; zan_mac_menu_policy.h HostUiActionFor).
+  void PushHostUiAction(std::string_view action);
+  int host_ui_action_seq_ = 0;
+  std::string host_ui_action_;
   raw_ptr<BrowserWindowInterface> browser_;
   raw_ptr<tabs::VerticalTabStripStateController> state_controller_;
   raw_ptr<views::NativeViewHost> host_view_;

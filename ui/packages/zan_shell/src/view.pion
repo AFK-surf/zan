@@ -1128,6 +1128,26 @@ fn zan_submit_new_folder(store : SidebarStore, raw : String) -> Unit {
 }
 
 ///| The inline New Folder field at the top of the tabs, its keys given to it; the Library and the other creators shut.
+/// What the macOS menu bar asked the sidebar for (`hostUiAction`, zan_mac_menu_policy.h HostUiActionFor).
+pub fn zan_run_host_ui_action(store : SidebarStore, action : String) -> Unit {
+  if action == "theme:system" || action == "theme:light" || action == "theme:dark" {
+    zan_apply_theme_override(store, if action == "theme:dark" { "dark" } else if action == "theme:light" { "light" } else { "system" })
+    return
+  }
+  // (the rest belong to a window with Spaces: never a private one)
+  if store.is_off_the_record.untracked() { return }
+  if action == "library:spaces" || action == "library:archive" || action == "library:boosts" {
+    store.library_section.set(if action == "library:archive" { "archive" } else if action == "library:boosts" { "boosts" } else { "spaces" })
+    zan_library_open(store)
+  } else if action == "newSpace" {
+    zan_open_create_space(store)
+  } else if action == "newFolder" {
+    zan_open_new_folder(store)
+  } else if action == "clearToday" {
+    handle_sidebar_intent(store, shell_ui::ShellIntent::ClearToday)
+  }
+}
+
 fn zan_open_new_folder(store : SidebarStore) -> Unit {
   store.library_open.set(false)
   zan_close_inline_creators(store)
@@ -2309,6 +2329,11 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
   // (whose Create a Space draft this surface paints: its browser window's, dropped as the surface goes)
   root.reacts(fn() { store.snapshot.get().window_id }, fn(w) { shell_ui::space_theme_window.set(w) }, at_start=true)
   root.owns(fn() { shell_ui::space_theme_draft_put(store.snapshot.untracked().window_id, None) }) |> ignore
+  // The macOS menu bar asking for a panel of the sidebar's own (each ask once, never one made before this surface).
+  root.reacts(fn() { store.host_ui_action.get() }, fn(ask) {
+    let (n, action) = ask
+    if n > 0 { zan_run_host_ui_action(store, action) }
+  }, at_start=false)
   // The active Space's appearance (Light / Dark forced by its theme, Auto: the app's) for this surface and the host
   // frame, as the embedded sidebar draws it.
   let spaced = shell_ui::shell_model_with_space_mode(model)

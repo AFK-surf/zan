@@ -284,6 +284,7 @@ source_set("zan") {
     "zan_invar_sidebar.h",
     "zan_little_zan.cc",
     "zan_little_zan_policy.h",
+    "zan_mac_menu_policy.h",
     "zan_omnibox_policy.h",
     "zan_omnibox_session.cc",
     "zan_omnibox_session.h",
@@ -490,12 +491,15 @@ source_set("zan") {
       "zan_remote_receipt.h",
       "zan_remote_gpu_mac.h",
       "zan_remote_gpu_mac.mm",
+      "zan_mac_menu_controller.h",
+      "zan_mac_menu_controller.mm",
       "zan_mac_sidebar_policy.h",
       "zan_shell_view_mac.mm",
       "zan_window_group_mac.mm",
     ]
     deps += [
       "//cc",
+      "//chrome/browser/app_mode",
       "//chrome/browser/ui/views/frame:browser_frame_view",
       "//components/remote_cocoa/app_shim",
       "//components/remote_cocoa/common:mojo",
