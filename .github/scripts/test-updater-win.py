@@ -44,8 +44,10 @@ def plan(pionc, temp):
     return builds, others
 
 
-def parity_command(temp):
+def parity_command(temp, quiet_gate=None):
     args = [arg for flag, name in PARITY_BINARIES for arg in (flag, str(temp / name))]
+    if quiet_gate is not None:
+        args.extend(["--quiet-gate-file", str(quiet_gate)])
     return [sys.executable, "-X", "utf8", "updater/pion/parity_test.py", *args]
 
 
@@ -62,26 +64,45 @@ def main(argv=None):
     builds, others = plan(pionc, temp)
     # The longest command first, then what parity needs, then the rest.
     commands = [[pionc, "test", "--locked", "--json", PACKAGE], *builds.values(), *others]
+    quiet_gate = temp / f"zan-parity-quiet-{os.getpid()}.ready"
+    quiet_gate.unlink(missing_ok=True)
+    quiet_written = False
+
+    def signal_quiet(state):
+        nonlocal quiet_written
+        if quiet_written:
+            return
+        quiet_written = True
+        quiet_gate.write_text(f"{state}\n", encoding="utf-8")
+
     # Each linker has a distinct output. Stop scheduling on failure and drain
     # running commands (parity included) before the runner can pack or clean up the shared CAS.
-    with ThreadPoolExecutor(4) as pool, ThreadPoolExecutor(1) as parity_pool:
-        futures = [pool.submit(run, cmd) for cmd in commands]
-        build_futures = futures[1:1 + len(builds)]
-        pending, succeeded = set(futures), set()
-        parity = None
-        try:
-            while pending:
-                done, pending = wait(pending, return_when=FIRST_COMPLETED)
-                for future in done:
-                    future.result()
-                    succeeded.add(future)
-                if run_parity_flag and parity is None and succeeded.issuperset(build_futures):
-                    parity = parity_pool.submit(run, parity_command(temp), parity_env())
-                    pending.add(parity)
-        except BaseException:
-            for future in futures:
-                future.cancel()
-            raise
+    try:
+        with ThreadPoolExecutor(4) as pool, ThreadPoolExecutor(1) as parity_pool:
+            futures = [pool.submit(run, cmd) for cmd in commands]
+            pool_futures = set(futures)
+            build_futures = futures[1:1 + len(builds)]
+            pending, succeeded = set(futures), set()
+            parity = None
+            try:
+                while pending:
+                    done, pending = wait(pending, return_when=FIRST_COMPLETED)
+                    for future in done:
+                        future.result()
+                        succeeded.add(future)
+                    if run_parity_flag and parity is None and succeeded.issuperset(build_futures):
+                        parity = parity_pool.submit(run, parity_command(temp, quiet_gate), parity_env())
+                        pending.add(parity)
+                    if pending.isdisjoint(pool_futures):
+                        signal_quiet("ready")
+            except BaseException:
+                for future in futures:
+                    future.cancel()
+                # Release parity's quiet gate immediately so draining it never blocks on a failed/cancelled pool.
+                signal_quiet("abort")
+                raise
+    finally:
+        quiet_gate.unlink(missing_ok=True)
 
 
 if __name__ == "__main__":

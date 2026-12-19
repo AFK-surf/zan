@@ -137,6 +137,55 @@ class Schedule(unittest.TestCase):
         self.assertFalse(any(is_parity(c) for c, _ in fake.calls))
         self.assertEqual(len(fake.calls), 12)
 
+    def test_quiet_gate_releases_only_after_pool_drains(self):
+        gate_seen_during_test = []
+        gate_seen_after_test = []
+        test_done = threading.Event()
+        parity_saw_gate_absent = threading.Event()
+
+        def hold(command):
+            if is_parity(command):
+                gate = Path(command[command.index("--quiet-gate-file") + 1])
+                gate_seen_during_test.append(gate.exists())
+                parity_saw_gate_absent.set()
+                self.assertTrue(test_done.wait(5))
+                deadline = threading.Event()
+                for _ in range(100):
+                    if gate.exists():
+                        break
+                    deadline.wait(0.02)
+                gate_seen_after_test.append(gate.exists())
+            elif command[1] == "test":
+                self.assertTrue(parity_saw_gate_absent.wait(5))
+                test_done.set()
+
+        fake = Fake(hold=hold)
+        self.main(fake, ["--run-parity"])
+        self.assertEqual(gate_seen_during_test, [False])
+        self.assertEqual(gate_seen_after_test, [True])
+
+    def test_quiet_gate_releases_on_pool_failure(self):
+        parity_started = threading.Event()
+        gate_released = []
+
+        def hold(command):
+            if is_parity(command):
+                gate = Path(command[command.index("--quiet-gate-file") + 1])
+                parity_started.set()
+                deadline = threading.Event()
+                for _ in range(100):
+                    if gate.exists():
+                        break
+                    deadline.wait(0.02)
+                gate_released.append(gate.exists())
+            elif command[1] == "test":
+                self.assertTrue(parity_started.wait(5))
+
+        fake = Fake(fail=lambda c: c[1] == "test", hold=hold)
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.main(fake, ["--run-parity"])
+        self.assertEqual(gate_released, [True])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
