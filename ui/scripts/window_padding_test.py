@@ -37,6 +37,7 @@ def generate(chromium):
                                       'SetShouldShowTopSeparator('),
         'NATIVE_LAYOUT': source[start:source.index(' else if (toolbar_visible)', start)],
         'TOP_SEPARATOR': statement(source, '    const bool show_separator = layout_data_->separator_info.'),
+        'COLLAPSED_TOP': source[source.index('  if (!delegate().IsToolbarVisible()) {'):source.index('\n}', source.index('return std::max(exclusion_height, provisional_toolbar_height);'))],
         'PAGE_INSET': statement(mcv, '  const int zan_top_inset ='),
         'VIEWS_HIDDEN': extract_braced(hooks, 'bool IsViewsToolbarHiddenForBrowser('),
     }

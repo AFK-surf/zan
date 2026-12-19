@@ -801,7 +801,7 @@ index 27d263869758b35bb1b47480f81f2086bd2975b6..3389dfa1eec900cf23003ae8226b3633
    // sent to the ExclusiveAccessManager for press-and-hold fullscreen exit.
    // This is only needed on macOS due to AppKit fullscreen transitions leaving
 diff --git a/chrome/browser/ui/views/frame/layout/browser_view_tabbed_layout_impl.cc b/chrome/browser/ui/views/frame/layout/browser_view_tabbed_layout_impl.cc
-index 9a3cbaabc1fc2dc165101dd58b86b833459377e5..ea10f085be9c61ae6ad902bc17d565519c47387d 100644
+index 9a3cbaabc1fc2dc165101dd58b86b833459377e5..b0db6d068c7e87fda6e3be972a5b628297e5d4c4 100644
 --- a/chrome/browser/ui/views/frame/layout/browser_view_tabbed_layout_impl.cc
 +++ b/chrome/browser/ui/views/frame/layout/browser_view_tabbed_layout_impl.cc
 @@ -5,6 +5,7 @@
@@ -1175,7 +1175,12 @@ index 9a3cbaabc1fc2dc165101dd58b86b833459377e5..ea10f085be9c61ae6ad902bc17d56551
    const int height = toolbar_size.height() + bookmark_bar_size.height() +
                       infobar_container_size.height() + contents_size.height();
  
-@@ -781,8 +1001,8 @@ int BrowserViewTabbedLayoutImpl::GetCollapsedVerticalTabStripRelativeTop()
+@@ -777,12 +997,12 @@ int BrowserViewTabbedLayoutImpl::GetCollapsedVerticalTabStripRelativeTop()
+ 
+   // Try to align with toolbar. But if it's not visible, then don't.
+   if (!delegate().IsToolbarVisible()) {
+-    return exclusion_height;
++    return zan::IsShellEnabled() ? 0 : exclusion_height;
    }
  
    // Gets where the bottom of the toolbar will be laid out.
