@@ -2676,7 +2676,6 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
           run=Some(fn(_v, _keys) { handle_sidebar_intent(store, shell_ui::ShellIntent::NewTab) }))
       })
     }),
-    bar_reserved=116.0,
     external_tab_drag=fn() { store.snapshot.untracked().webview_split_drag_capable },
     external_tab_drag_commits=fn() {
       let z = store.external_drag_zone.v
