@@ -285,7 +285,11 @@ void ZanArcImport::OpenTabs() {
     open_tabs_result_.Set("openTabsError", core_error_);
     return OpenTabsDone("error", 0, core_error_);
   }
-  if (!run_profile_ || run_profile_->ShutdownStarted() || !run_open_tabs_writer_) {
+  if (!run_profile_ || run_profile_->ShutdownStarted() || run_profile_->IsOffTheRecord()) {
+    open_tabs_result_.Set("openTabsError", "profile_not_ready");
+    return OpenTabsDone("error", 0, "profile_not_ready");
+  }
+  if (!run_open_tabs_writer_) {
     open_tabs_result_.Set("openTabsError", "open_tabs_unavailable");
     return OpenTabsDone("error", 0, "open_tabs_unavailable");
   }
@@ -300,7 +304,7 @@ void ZanArcImport::OpenTabs() {
 }
 
 void ZanArcImport::OpenTabsRead(std::unique_ptr<OpenTabsReadData> data) {
-  if (!run_profile_ || run_profile_->ShutdownStarted() || !run_open_tabs_writer_) {
+  if (!run_profile_ || run_profile_->ShutdownStarted() || run_profile_->IsOffTheRecord() || !run_open_tabs_writer_) {
     open_tabs_result_.Set("openTabsError", "profile_not_ready");
     return OpenTabsDone("error", 0, "profile_not_ready");
   }

@@ -334,6 +334,39 @@ void TestPreviewAndOutcome() {
   good.Record("skipped", 0);
   assert(good.Dismiss() && !good.failed && !good.Partial());
 }
+
+void TestMissingTerminalCategories() {
+  using namespace zan::arc;
+  assert(IsTerminalProgressStatus("done"));
+  assert(IsTerminalProgressStatus("error"));
+  assert(IsTerminalProgressStatus("skipped"));
+  assert(IsTerminalProgressStatus("denied"));
+  assert(!IsTerminalProgressStatus(""));
+  assert(!IsTerminalProgressStatus("running"));
+
+  const std::vector<std::string_view> expected = {
+      "bookmarks", "history", "passwords", "cookies", "localStorage",
+      "indexedDb", "sitePermissions", "addresses", "formHistory", "openTabs",
+  };
+  std::map<std::string, std::string> all_done;
+  for (std::string_view c : expected) all_done[std::string(c)] = "done";
+  assert(MissingTerminalCategories(expected, all_done).empty());
+
+  // Simulates early exit after Secrets(): downstream checked categories have no entry,
+  // and one category is still "running".
+  const std::map<std::string, std::string> partial = {
+      {"bookmarks", "error"},
+      {"history", "running"},
+      {"passwords", "error"},
+      {"cookies", "denied"},
+      {"localStorage", "skipped"},
+  };
+  const std::vector<std::string_view> missing = MissingTerminalCategories(expected, partial);
+  const std::vector<std::string_view> want = {
+      "history", "indexedDb", "sitePermissions", "addresses", "formHistory", "openTabs",
+  };
+  assert(missing == want);
+}
 }  // namespace
 
 int main() {
@@ -344,5 +377,6 @@ int main() {
   TestRead();
   TestVisitWatermark();
   TestPreviewAndOutcome();
+  TestMissingTerminalCategories();
   std::puts("arc_import_extra_policy_test: all assertions passed");
 }

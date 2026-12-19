@@ -37,6 +37,7 @@ inline constexpr size_t kMaxSafariHistoryBytes = 256u << 20;
 inline constexpr size_t kMaxSafariOriginFileBytes = 64u << 10;
 inline constexpr size_t kMaxSafariLsDbBytes = 64u << 20;
 inline constexpr size_t kMaxSafariCookiePages = 4096;
+inline constexpr size_t kSafariLsProbeDirBudget = 256u;
 
 // `Cookies.binarycookies` format constants (`libyal/dtformats/documentation/Safari Cookies.asciidoc`):
 // - File header: 4-byte magic "cook", BE uint32 num_pages, BE uint32 page_sizes[num_pages]
@@ -129,6 +130,18 @@ inline bool SafariMayReadContainer(bool quiet, bool bm_denied, bool hist_denied)
   return !quiet && !bm_denied && !hist_denied;
 }
 
+// Decides Safari localStorage scan availability from the bounded directory probe.
+// Preserves permission errors; when the probe budget is exhausted without finding a readable DB or
+// permission error, returns available=true so the run phase can scan with its own limits.
+inline LocalStorageScanDecision SummarizeSafariLocalStorageProbe(bool found_db,
+                                                                 bool budget_reached,
+                                                                 bool any_denied) {
+  if (found_db) return {true, ""};
+  if (any_denied) return {false, "local_storage_permission_denied"};
+  if (budget_reached) return {true, ""};
+  return {false, ""};
+}
+
 // Walks a neutral `arc::Json` tree converted from Safari's `Bookmarks.plist`, preserving folder hierarchy
 // and order under `Other bookmarks > Imported from Safari`.
 // - `BookmarksBar` -> "Bookmarks Bar", `BookmarksMenu` -> "Bookmarks Menu",
@@ -199,6 +212,20 @@ inline int64_t SafariTimeToChromiumUs(double cocoa_seconds) {
   const int64_t unix_us_int = static_cast<int64_t>(unix_us);
   if (unix_us_int > std::numeric_limits<int64_t>::max() - kUnixEpochUs) return 0;
   return unix_us_int + kUnixEpochUs;
+}
+
+// Converts a finite positive Safari cookie expiration (Core Data seconds since 2001-01-01) to Chromium
+// Windows-epoch µs. Uses the same full int64_t ceiling as Chromium/Firefox (covering year 9999 etc.)
+// and clamps overflow to INT64_MAX (`base::Time::Max()`) instead of dropping far-future cookies as expired.
+inline int64_t SafariCookieExpiryToChromiumUs(double cocoa_seconds) {
+  if (!std::isfinite(cocoa_seconds) || cocoa_seconds <= 0.0) return 0;
+  const double unix_us = (cocoa_seconds + kCocoaEpochSeconds) * 1'000'000.0;
+  const double max_unix_us =
+      std::nextafter(static_cast<double>(std::numeric_limits<int64_t>::max() - kUnixEpochUs), 0.0);
+  if (!std::isfinite(unix_us) || unix_us >= max_unix_us) {
+    return std::numeric_limits<int64_t>::max();
+  }
+  return static_cast<int64_t>(unix_us) + kUnixEpochUs;
 }
 
 // Converts Chromium Windows-epoch µs to Safari Core Data seconds (for SQL `WHERE visit_time >= ?`).
@@ -474,7 +501,7 @@ inline std::vector<CookieRow> ConvertSafariCookies(const std::vector<SafariCooki
     } else {
       r.has_expires = true;
       r.is_persistent = true;
-      r.expires_utc = SafariTimeToChromiumUs(src.expiration_cocoa);
+      r.expires_utc = SafariCookieExpiryToChromiumUs(src.expiration_cocoa);
       if (r.expires_utc <= 0 || IsCookieExpired(r, now_chromium_us)) {
         ++tally.expired;
         continue;

@@ -352,6 +352,29 @@ void TestBinaryCookiesPolicy() {
   // Session cookie (expiration_cocoa == 0.0), empty path normalized to "/".
   assert(rows[1].host_key == "sess.example" && rows[1].path == "/" && !rows[1].has_expires && !rows[1].is_persistent &&
          rows[1].source_scheme == 1);
+
+  // Far-future expiration (year 9999 = 252423993599s since 2001-01-01) and huge finite overflow
+  // must be preserved (never dropped as expired); pre-2001 negative expiration stays expired.
+  const double year_9999_cocoa = 252423993599.0;
+  const int64_t expected_9999_us =
+      static_cast<int64_t>((year_9999_cocoa + kCocoaEpochSeconds) * 1'000'000.0) + kUnixEpochUs;
+  assert(SafariCookieExpiryToChromiumUs(year_9999_cocoa) == expected_9999_us);
+  assert(SafariCookieExpiryToChromiumUs(1e20) == std::numeric_limits<int64_t>::max());
+  assert(SafariCookieExpiryToChromiumUs(-100.0) == 0);
+
+  const std::string far_blob = MakeBinaryCookies({{
+      MakeCookieRecord(".far.example", "y9999", "/", "keep", kSafariCookieFlagSecure, year_9999_cocoa, now_cocoa - 10.0),
+      MakeCookieRecord(".huge.example", "huge", "/", "clamp", 0u, 1e20, now_cocoa - 10.0),
+      MakeCookieRecord(".old.example", "pre2001", "/", "drop", 0u, -100.0, now_cocoa - 10.0),
+  }});
+  const SafariBinaryCookiesParseResult far_parsed = ParseSafariBinaryCookies(far_blob);
+  assert(far_parsed.ok && far_parsed.records.size() == 3);
+  assert(CountSafariNonExpiredCookies(far_parsed.records, now_us) == 2);
+  CookieTally far_tally;
+  const std::vector<CookieRow> far_rows = ConvertSafariCookies(far_parsed.records, now_us, far_tally);
+  assert(far_rows.size() == 2 && far_tally.expired == 1 && far_tally.bad_rows == 0);
+  assert(far_rows[0].name == "y9999" && far_rows[0].expires_utc == expected_9999_us && far_rows[0].expires_utc > now_us);
+  assert(far_rows[1].name == "huge" && far_rows[1].expires_utc == std::numeric_limits<int64_t>::max());
 }
 
 void TestLocalStorageOriginAndEntryPolicy() {
@@ -389,6 +412,18 @@ void TestLocalStorageOriginAndEntryPolicy() {
   assert(IsValidDomStorageBytes(e.key) && IsValidDomStorageBytes(e.value));
   assert(!DecodeSafariLsEntry("k1", std::string("odd", 3), e));
   assert(!DecodeSafariLsEntry("\xff\xfe", utf16_hi, e));
+
+  // Safari localStorage probe decision: budget exhaustion returns available=true unless permission denied.
+  const LocalStorageScanDecision d_found = SummarizeSafariLocalStorageProbe(/*found_db=*/true, false, false);
+  assert(d_found.available && d_found.error.empty());
+  const LocalStorageScanDecision d_budget = SummarizeSafariLocalStorageProbe(/*found_db=*/false, /*budget_reached=*/true, /*any_denied=*/false);
+  assert(d_budget.available && d_budget.error.empty());
+  const LocalStorageScanDecision d_budget_denied = SummarizeSafariLocalStorageProbe(/*found_db=*/false, /*budget_reached=*/true, /*any_denied=*/true);
+  assert(!d_budget_denied.available && d_budget_denied.error == "local_storage_permission_denied");
+  const LocalStorageScanDecision d_denied = SummarizeSafariLocalStorageProbe(/*found_db=*/false, /*budget_reached=*/false, /*any_denied=*/true);
+  assert(!d_denied.available && d_denied.error == "local_storage_permission_denied");
+  const LocalStorageScanDecision d_empty = SummarizeSafariLocalStorageProbe(/*found_db=*/false, /*budget_reached=*/false, /*any_denied=*/false);
+  assert(!d_empty.available && d_empty.error.empty());
 }
 
 void TestSafariSelectionFilter() {

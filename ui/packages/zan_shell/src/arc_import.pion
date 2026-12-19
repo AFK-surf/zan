@@ -895,7 +895,8 @@ pub fn arc_import_reply(store : SidebarStore, method : String, ok : Bool, payloa
   let ls_available = json::as_bool(json::obj_get(v, "localStorageAvailable").unwrap_or(json::JsonValue::JNull)).unwrap_or(false)
   let idb_available = json::as_bool(json::obj_get(v, "indexedDbAvailable").unwrap_or(json::JsonValue::JNull)).unwrap_or(false)
   let ot_available = json::as_bool(json::obj_get(v, "openTabsAvailable").unwrap_or(json::JsonValue::JNull)).unwrap_or(false)
-  let found = ok && (arc_summary(counts) != "" || ls_available || idb_available || ot_available)
+  let has_data = json::as_bool(json::obj_get(v, "hasData").unwrap_or(json::JsonValue::JNull)).unwrap_or(false)
+  let found = ok && (arc_summary(counts) != "" || ls_available || idb_available || ot_available || has_data)
   let said = fn(key : String) { json::as_str(json::obj_get(v, key).unwrap_or(json::JsonValue::JNull)).unwrap_or("") }
   if method == "arcImportRun" {
     let error = if ok { "" } else if code != "" { code } else if said("error") != "" { said("error") } else { "import_failed" }
@@ -1678,7 +1679,7 @@ fn arc_steps(left : view::View, store : SidebarStore, close : () -> Unit) -> Uni
   arc_page(left, fn() { step() == ARC_STEP_FDA }, fn() {
     "Let Zan read Safari data"
   }, fn() {
-    "macOS protects Safari’s bookmarks and history. Turn on Zan in Full Disk Access. If macOS asks, reopen Zan and import again."
+    "macOS protects Safari’s data. Turn on Zan in Full Disk Access. If macOS asks, reopen Zan and import again."
   }, fn(_b) { () }, fn(f : view::View) -> Unit {
     arc_button(f, fn() { if st().phase == ARC_SCANNING { "Checking…" } else { "Check Again" } }, fn() {
       let a = store.arc_import.get()
@@ -2011,7 +2012,10 @@ pub fn build_arc_import_card(
       let _ = c.box(fn(body : view::View) -> Unit {
         let _ = body.padding((20.0, 4.0, 20.0, 20.0)).gap(4.0)
         arc_text(body, 13.0, card_title, fn(s) { s.ink }, weight=600)
-        arc_text(body, 12.0, fn() { "Bring over " + arc_summary(st().held, most=2) + "." }, fn(s) { s.ink_secondary }, lines=2)
+        arc_text(body, 12.0, fn() {
+          let summary = arc_summary(st().held, most=2)
+          if summary != "" { "Bring over " + summary + "." } else { "Bring over your bookmarks, history, and more." }
+        }, fn(s) { s.ink_secondary }, lines=2)
         let _ = body.box(fn(bar : view::View) -> Unit {
           let _ = bar.padding((0.0, 8.0, 0.0, 0.0)).row(true)
           let _ = shell_ui::sk_button(bar, fn() { card_title() + " Now" }, fn() { (store.invoke)("openCommandOverlay", json_obj_overlay("settings", "import")) },
