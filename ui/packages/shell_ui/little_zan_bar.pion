@@ -5,7 +5,9 @@
 ///| Matches Arc's Little Arc minimal 41pt bar: physical leading/trailing window-control insets,
 ///| subtle Profile capsule on the left, optically centered domain in the middle (a pill breathing under it while
 ///| the page loads, `little_zan_load_alpha`), copy-link icon
-///| button and split `[ Open in <Space>  ⌘O | ∨ ]` capsule on the right. Clicking the chevron
+///| button and split `[ Open in <Space>  ⌘O | ∨ ]` capsule on the right. Once the page has somewhere to go back
+///| to, a ghost Back button makes its way in left of the Profile capsule, pushing it right; forward has no button,
+///| only its keys (Cmd/Ctrl+[ back, Cmd/Ctrl+] forward). Clicking the chevron
 ///| opens the Space selector card using the shell's `shell_menu_show` / `shell_menu_reveal`
 ///| (120/90ms Arc curve, reduced-motion safe) and notifies the host (`on_menu_open`) on mount
 ///| and actual layer teardown so the transparent surface expands over the WebView while open.
@@ -44,6 +46,16 @@ pub let LITTLE_ZAN_LOAD_IN_MS : Double = 420.0
 pub let LITTLE_ZAN_LOAD_OUT_MS : Double = 320.0
 pub let LITTLE_ZAN_LOAD_BREATH_MS : Double = 1400.0
 let LITTLE_ZAN_LOAD_GROW : Double = 0.86
+///| Back fades in as it makes its way along the bar, and out as it goes.
+let LITTLE_ZAN_BACK_FADE_MS : Double = 160.0
+///| Beside the window's own controls (macOS's traffic lights) Back is pulled toward them: its face is empty at rest,
+///| so its glyph would otherwise stand a face's padding further from them than the Profile capsule does.
+let LITTLE_ZAN_BACK_PULL : Double = 12.0
+let LITTLE_ZAN_BACK_PULL_MS : Double = 200.0
+
+fn lz_back_pull(s : LittleZanState) -> Double {
+  if s.leading_caption_inset > 0.0 { LITTLE_ZAN_BACK_PULL } else { 0.0 }
+}
 
 #derive(Eq)
 pub struct LittleZanSpace {
@@ -85,6 +97,9 @@ pub struct LittleZanState {
   pub omnibox_seq : Int
   pub omnibox_query : String
   pub omnibox_matches : Array[LittleZanOmniMatch]
+  ///| The page's history has an entry behind it (before it): unset by a host that keeps no history, which draws no Back.
+  pub can_go_back : Bool
+  pub can_go_forward : Bool
 }
 
 pub struct LittleZanCallbacks {
@@ -98,6 +113,8 @@ pub struct LittleZanCallbacks {
   pub on_omnibox_query : (String, Int) -> Unit
   pub on_omnibox_stop : () -> Unit
   pub on_navigate : (String) -> Unit
+  pub on_go_back : () -> Unit
+  pub on_go_forward : () -> Unit
 }
 
 #derive(Eq)
@@ -118,6 +135,7 @@ pub fn LittleZanState::empty() -> LittleZanState {
     leading_caption_inset: 0.0, trailing_caption_inset: 0.0,
     profile_name: "Default", target_space_id: "", menu_close_seq: 0, spaces: [], window_h: 0.0,
     can_edit_url: false, omnibox_seq: 0, omnibox_query: "", omnibox_matches: [],
+    can_go_back: false, can_go_forward: false,
   }
 }
 
@@ -497,11 +515,21 @@ pub fn build_little_zan_bar(
   let disposed : signals::Ref[Bool] = ui::ref_new(false)
   let right_w = signals::signal(0.0)
   let left_w = signals::signal(0.0)
+  let back_w = signals::signal(0.0)
   let win_size = signals::signal((0.0, 0.0))
 
   let layout_c = signals::computed(fn(_prev : Option[LittleZanBarLayout]) -> LittleZanBarLayout {
     little_zan_bar_layout(win_size.get().0, state.get())
   })
+  // (Back only where the bar has room for the domain: a bar too narrow for that keeps its right controls)
+  // (the host's word is no person's act: told as a transition, so Back makes its way along the bar instead of popping)
+  let back_on = signals::signal(state.untracked().can_go_back && layout_c.untracked().show_domain)
+  root.reacts(fn() { state.get().can_go_back && layout_c.get().show_domain }, fn(on : Bool) -> Unit {
+    if back_on.untracked() != on { view::transition(fn() { back_on.set(on) }) }
+  }, at_start=false)
+
+  // (the strip's leading edge moves toward the window's controls while Back is there, eased with its coming and going)
+  let back_pull_t = shell_fade(root, fn() { back_on.get() }, duration_ms=LITTLE_ZAN_BACK_PULL_MS)
 
   root.owns(fn() {
     disposed.v = true
@@ -653,6 +681,16 @@ pub fn build_little_zan_bar(
         (cb.on_close)()
         return true
       }
+      // History: Back has a button once there is somewhere to go back to, forward only these keys.
+      if k.mods == primary_mod && (k.code == ui::key_of_char('[') || k.code == ui::key_of_char(']')) {
+        let back = k.code == ui::key_of_char('[')
+        if (if back { s.can_go_back } else { s.can_go_forward }) {
+          close_menu_immediate(false)
+          close_url_edit()
+          if back { (cb.on_go_back)() } else { (cb.on_go_forward)() }
+        }
+        return true
+      }
       if k.mods == 0 && k.code == ui::key_escape {
         if url_edit_open.untracked() {
           if cmd_ime_composing(url_field) {
@@ -685,12 +723,40 @@ pub fn build_little_zan_bar(
       let _ = strip.row(true).fills_across(true).height(LITTLE_ZAN_BAR_H - 1.0)
         .padding(view::Live::By(fn() {
           let s = state.get()
-          (ui::dmax(0.0, s.leading_caption_inset) + LITTLE_ZAN_EDGE_PAD, 0.0,
+          (ui::dmax(0.0, s.leading_caption_inset) + LITTLE_ZAN_EDGE_PAD - lz_back_pull(s) * back_pull_t(), 0.0,
            ui::dmax(0.0, s.trailing_caption_inset) + LITTLE_ZAN_EDGE_PAD, 0.0)
         }))
         .lines_up(view::Along::Middle)
         .lies_along(view::Live::By(fn() { if layout_c.get().show_domain { view::Lies::Start } else { view::Lies::End } }))
         .gap(SP_8).moves_window(true)
+
+      // Back, left of the Profile capsule: a ghost button (no face at rest) that makes its way in along the bar
+      // once the page has somewhere to go back to, pushing the capsule right, and out again when it has not.
+      strip.show(fn() { back_on.get() }, fn(slot : view::View) -> Unit {
+        let seen = motion::NodeWay::new(if ui::reduced_motion() { 1.0 } else { 0.0 })
+        shell_go(seen, slot, 1.0, LITTLE_ZAN_BACK_FADE_MS)
+        let _ = slot.row(true).rigid().lines_up(view::Along::Middle).moves_window(false)
+          .alpha(view::Live::By(fn() { seen.shown(slot) }))
+          .on_leaving(fn() { shell_go(seen, slot, 0.0, LITTLE_ZAN_BACK_FADE_MS) })
+          .owns(fn() { if back_w.untracked() != 0.0 { back_w.set(0.0) } })
+        let _ = slot.on_layout(fn(_x, _y, w, _h) { if (back_w.untracked() - w).abs() > 0.5 { back_w.set(w) } })
+        let _ = headless::button(
+          slot,
+          fn() { "Back" },
+          fn(_v : view::View) -> Unit {
+            if state.untracked().can_go_back { (cb.on_go_back)() }
+          },
+          fn(b : view::View, btn : headless::Button) -> Unit {
+            let hover_t = shell_fade_asym(b, fn() { btn.hovered() || btn.pressed() })
+            let _ = b.width(LITTLE_ZAN_CTRL_H).height(LITTLE_ZAN_CTRL_H).radius(LITTLE_ZAN_CTRL_R).rigid().center()
+              .moves_window(false)
+              .ground(view::Live::By(fn() { lg::alpha(shell_wash_hover(dark()), hover_t()) }))
+            shell_press(b, fn() { btn.pressed() })
+            shell_focus_ring(b, fn() { btn.focus_shown() }, LITTLE_ZAN_CTRL_R, dark_by=dark)
+            let _ = shell_icon(b, ICON_BACK, size=IC_MD, color_by=fn() { shell_frame_ink_secondary(dark()) })
+          },
+        )
+      }, along_row=true)
 
       // Left cluster: lightweight Profile capsule (`Default`, etc.). Hidden cleanly on narrow bars.
       strip.show(fn() { layout_c.get().show_profile }, at_once=true, fn(slot : view::View) -> Unit {
@@ -722,7 +788,9 @@ pub fn build_little_zan_bar(
             let s = state.get()
             let bw = win_size.get().0
             let lay = layout_c.get()
+            // (Back's room as far as it has made its way, its share of the strip's gap with it)
             let lw = ui::dmax(0.0, s.leading_caption_inset) + LITTLE_ZAN_EDGE_PAD + (if lay.show_profile { left_w.get() + SP_8 } else { 0.0 })
+              + back_w.get() * (1.0 + SP_8 / LITTLE_ZAN_CTRL_H) - lz_back_pull(s) * back_pull_t()
             let rw = ui::dmax(0.0, s.trailing_caption_inset) + LITTLE_ZAN_EDGE_PAD + right_w.get() + SP_8
             let slack = bw - lw - rw - ui::measure_text_width(little_zan_display_host(s), TX_BODY, weight=500) - SP_12
             if slack <= 0.0 || bw <= 0.0 {

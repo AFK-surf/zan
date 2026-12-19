@@ -336,6 +336,16 @@ test("Little Zan shares its 41 DIP bar with the native macOS window controls", (
   assert.match(host, /if \(previous != insets_\) \{\s+Push\(\);/);
   assert.match(mac, /windowTitlebarLayoutDirection[\s\S]*LittleZanInsets\([\s\S]*right\);/);
   assert.match(mac, /prePerformKeyEquivalent[\s\S]*ProcessAccelerator[\s\S]*kHandled/);
+  // Cmd+[ / Cmd+] move through this window's own history (never the History menu's browser window).
+  for (const fragment of ['isEqual:@"["] ? ui::VKEY_OEM_4', 'isEqual:@"]"] ? ui::VKEY_OEM_6']) {
+    assert.ok(mac.includes(fragment), fragment);
+  }
+  for (const fragment of ["ui::Accelerator(ui::VKEY_OEM_4, kCommand)", "ui::Accelerator(ui::VKEY_OEM_6, kCommand)",
+       'snap.Set("canGoBack", contents_->GetController().CanGoBack())',
+       'snap.Set("canGoForward", contents_->GetController().CanGoForward())',
+       'ok = GoHistory(method == "goBack" ? -1 : 1)', "LittleZanHistoryStep(key.key_code())"]) {
+    assert.ok(host.includes(fragment), fragment);
+  }
   for (const fragment of ["WindowClass::kBrowser", "NSWindowStyleMaskFullSizeContentView",
        "titlebar_appears_transparent = true", "window_title_hidden = true",
        "*height = kLittleZanBarHeight", "standardWindowButton:type"]) {
@@ -368,7 +378,7 @@ test("Little Zan handles bar focus and reuses hidden Route D members", () => {
   assert.ok(host.includes('params->FindInt("height")'));
   assert.match(host, /open && widget_->IsActive\(\)\) \{ FocusInvarNativeViewPlatform/);
   assert.match(host, /widget_->IsActive\(\) && !OverlayOpen\(\) && .*?keepBarFocus.*?page_->RequestFocus/);
-  assert.equal(host.match(/\+\+menu_close_seq_/g).length, 3);
+  assert.equal(host.match(/\+\+menu_close_seq_/g).length, 4);
   const sidebar = after(overlay("zan_invar_sidebar.cc"), "BrowserWindowInterface* LittleZanHost(");
   inOrder(sidebar, "GetSurvivingMembers()", "CreateBrowserWindow(");
   inOrder(sidebar, "group->ShowProfile(profile, GURL())", "SaveWindowSpace(active, space_id)");

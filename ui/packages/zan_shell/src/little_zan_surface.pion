@@ -211,6 +211,8 @@ pub fn parse_little_zan_json(raw : String) -> Option[shell_ui::LittleZanState] {
         omnibox_seq,
         omnibox_query,
         omnibox_matches,
+        can_go_back: jv_bool(body, "canGoBack", false),
+        can_go_forward: jv_bool(body, "canGoForward", false),
       })
     }
     _ => None
@@ -246,6 +248,8 @@ pub fn build_host_little_zan_bar(
       on_navigate: fn(text : String) {
         send("navigate", json_obj_little_zan_navigate(text))
       },
+      on_go_back: fn() { send("goBack", "{}") },
+      on_go_forward: fn() { send("goForward", "{}") },
     },
   )
 }

@@ -244,3 +244,35 @@ test "little_zan_surface: decodes canEditUrl + omnibox matches and emits URL edi
     t.dispose()
   })
 }
+
+test "little_zan_surface: decodes canGoBack / canGoForward (unset by an older host) and emits goBack / goForward" {
+  with_zan_test_globals(fn() {
+    match parse_little_zan_json(lz_wire_snapshot(false)) {
+      Some(s) => debug_assert(!s.can_go_back && !s.can_go_forward, "an older host's snapshot has no history: no Back")
+      None => debug_assert(false, "old snapshot must parse")
+    }
+    let raw = "{\"url\":\"https://example.com/b\",\"host\":\"example.com\",\"title\":\"B\",\"loading\":false,\"dark\":false,\"isMac\":true,\"leadingCaptionInset\":80,\"trailingCaptionInset\":0,\"profileName\":\"Default\",\"targetSpaceId\":\"sp-personal\",\"menuCloseSeq\":0,\"canEditUrl\":true,\"canGoBack\":true,\"canGoForward\":true,\"windowHeight\":560,\"spaces\":[{\"id\":\"sp-personal\",\"name\":\"Personal\",\"icon\":\"icon:heart\",\"accentHex\":\"#D94A38\",\"active\":true}]}"
+    let parsed = parse_little_zan_json(raw)
+    match parsed {
+      Some(s) => debug_assert(s.can_go_back && s.can_go_forward, "canGoBack / canGoForward decoded")
+      None => debug_assert(false, "new snapshot must parse")
+    }
+    let calls : Array[String] = []
+    let sig = signals::signal(parsed.unwrap_or(shell_ui::LittleZanState::empty()))
+    let t = ui::Tester::tree(
+      fn(root : view::View) -> Unit {
+        build_host_little_zan_bar(root, sig, fn(m, p) { calls.push(m + ":" + p) })
+      },
+      w=860.0,
+      h=560.0,
+      theme=lg::ui_theme,
+    )
+    t.run_for(120.0)
+    t.draw()
+    calls.clear()
+    t.click(view::Role::Button, label="Back")
+    t.key(ui::key_of_char(']'), mods=ui::mod_cmd)
+    debug_assert(calls.length() == 2 && calls[0] == "goBack:{}" && calls[1] == "goForward:{}", "goBack then goForward emitted: \{calls.join(", ")}")
+    t.dispose()
+  })
+}

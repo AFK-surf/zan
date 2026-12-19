@@ -37,6 +37,17 @@ constexpr bool AllowLittleZan(std::string_view scheme,
           (source == LittleZanSource::kExternal && external_enabled));
 }
 
+// History keys: Cmd/Ctrl+[ goes back and Cmd/Ctrl+] forward (the US-layout
+// bracket keys, VKEY_OEM_4 and VKEY_OEM_6). The bar draws Back only; forward
+// has these keys alone. Steps through the session history, 0 for any other key.
+inline constexpr int kLittleZanBackKey = 0xDB;
+inline constexpr int kLittleZanForwardKey = 0xDD;
+constexpr int LittleZanHistoryStep(int key_code) {
+  return key_code == kLittleZanBackKey      ? -1
+         : key_code == kLittleZanForwardKey ? 1
+                                            : 0;
+}
+
 // In-window URL editing uses the same http/https gate as opening Little Zan.
 constexpr bool AllowLittleZanNavigation(std::string_view scheme) {
   return AllowLittleZan(scheme, LittleZanSource::kMenu, false);

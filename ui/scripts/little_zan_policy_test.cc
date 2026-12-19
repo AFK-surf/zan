@@ -142,6 +142,12 @@ int main() {
   static_assert(LittleZanFrontLost(-1, false, true) == LittleZanFront::kRelease);
 
   // URL edit navigation only allows http/https and overlay open combines menu + URL edit.
+  // Cmd/Ctrl+[ steps back and +] forward; no other key moves through history.
+  static_assert(zan::LittleZanHistoryStep(0xDB) == -1);
+  static_assert(zan::LittleZanHistoryStep(0xDD) == 1);
+  for (int key : {0, 0x4F, 0x57, 0x1B, 0x25, 0x27, 0xDC}) {
+    assert(zan::LittleZanHistoryStep(key) == 0);
+  }
   static_assert(zan::AllowLittleZanNavigation("http"));
   static_assert(zan::AllowLittleZanNavigation("https"));
   for (auto scheme : {"", "file", "chrome", "data", "javascript", "mailto",
