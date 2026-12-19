@@ -10,25 +10,32 @@ import "view"
 // CSS, the elements zapped off its pages, its colors and type) or deleted. It changes the Boosts by the very calls the
 // sidebar's card makes (`boost_put`, `boost_turn`, `boost_delete`, `boost_zaps`).
 
-/// A window asking its Settings for the Boosts page (the Command Bar's Manage Boosts…, the card's way in): (window,
-/// ask number, still to be taken). Process-shared and told to every surface, the sidebar and the bar being two with
-/// stores of their own; the host keeps only `all`, `about` and `tabs` as Settings' scopes, and an open Settings asked
-/// again within its burst guard is not opened anew, so that window's Settings takes the ask itself: at once if open,
-/// else as it opens.
-pub let zan_settings_boosts_ask : signals::Signal[(String, Int, Bool)] = signals::signal(("", 0, false))
+/// A window asking its Settings for one page the host has no scope of its own for (the Command Bar's Manage Boosts…
+/// and the card's way in: Boosts; the app menu's Keyboard Shortcuts: Shortcuts): (window, ask number, still to be
+/// taken, the page). Process-shared and told to every surface, the sidebar and the bar being two with stores of their
+/// own; the host keeps only `all`, `about`, `import` and `tabs` as Settings' scopes, and an open Settings asked again
+/// within its burst guard is not opened anew, so that window's Settings takes the ask itself: at once if open, else as
+/// it opens.
+pub let zan_settings_page_ask : signals::Signal[(String, Int, Bool, Int)] = signals::signal(("", 0, false, -1))
 
-fn boosts_manage_open(store : SidebarStore) -> Unit {
-  let (_, n, _) = zan_settings_boosts_ask.untracked()
-  zan_settings_boosts_ask.set((store.snapshot.untracked().window_id, n + 1, true))
-  (store.invoke)("openCommandOverlay", json_obj_overlay("settings", "all"))
+/// Asks this window's Settings for `page`, opening it at `ov_scope` (the one the host is told: `all`, or the page's own
+/// where a host may come to keep it).
+fn settings_page_open(store : SidebarStore, page : Int, ov_scope~ : String = "all") -> Unit {
+  let (_, n, _, _) = zan_settings_page_ask.untracked()
+  zan_settings_page_ask.set((store.snapshot.untracked().window_id, n + 1, true, page))
+  (store.invoke)("openCommandOverlay", json_obj_overlay("settings", ov_scope))
 }
 
-/// Takes this window's ask for the Boosts page, if one is waiting.
-fn boosts_ask_take(store : SidebarStore) -> Bool {
-  let (w, n, waiting) = zan_settings_boosts_ask.untracked()
-  if !waiting || w != store.snapshot.untracked().window_id { return false }
-  zan_settings_boosts_ask.set((w, n, false))
-  true
+fn boosts_manage_open(store : SidebarStore) -> Unit {
+  settings_page_open(store, shell_ui::SETTINGS_TAB_BOOSTS)
+}
+
+/// Takes this window's ask for a Settings page, if one is waiting: the page, else -1.
+fn settings_page_ask_take(store : SidebarStore) -> Int {
+  let (w, n, waiting, page) = zan_settings_page_ask.untracked()
+  if !waiting || w != store.snapshot.untracked().window_id { return -1 }
+  zan_settings_page_ask.set((w, n, false, page))
+  page
 }
 
 /// What the Settings page's search finds it by, beside each Boost's own words.

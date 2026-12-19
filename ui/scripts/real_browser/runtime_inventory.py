@@ -5,6 +5,7 @@ from contextlib import contextmanager
 import os
 from pathlib import Path
 import subprocess
+import sys
 
 TABLE = Path(__file__).with_name("runtime.tsv")
 PREFIX = "ZAN_ENTRY\t"
@@ -28,6 +29,11 @@ SURFACES = {
     "toast": "toast",
     "new-tab-page": "ntp",
 }
+
+
+# Fixture states a platform's real browser does not show, and so never observes: the Zan Menu is the sidebar's on
+# Windows alone (macOS keeps its menu bar, view.pion's top_leading_slot), and only Windows and macOS run the trace.
+STATE_PLATFORMS = {"app-menu": ("win32",)}
 
 
 def table(lines):
@@ -64,10 +70,20 @@ def check_debt(current, previous):
             raise ValueError(f"New or changed runtime debt: {key} [{methods}]")
 
 
-def check_receipts(reviewed, observed):
-    expected = {(case, *key, methods) for key, (case, methods) in reviewed.items() if case.startswith("case_")}
+def check_receipts(reviewed, observed, platform=None):
+    """Every reviewed case observed, or with `platform` every case of a state that platform shows."""
+    def shown(state):
+        return platform is None or platform in STATE_PLATFORMS.get(state, (platform,))
+    expected = {(case, *key, methods) for key, (case, methods) in reviewed.items()
+                if case.startswith("case_") and shown(key[0])}
     if expected != observed:
         raise ValueError(f"Missing browser observations: {expected-observed}; unexpected: {observed-expected}")
+
+
+# Plumbing a surface sends on its own, not an action of the input: as a sidebar menu opens or closes, the sidebar tells
+# a host that keeps one (`sidebarTransientDismissV1`) whether a transient popup is out (view.pion), so a press that
+# closes the menu is followed by `setSidebarTransientOpen`. The fixtures' snapshots keep no such host.
+TRANSIENT_PLUMBING = {"setSidebarTransientOpen"}
 
 
 def direct_methods(rows, surface):
@@ -76,6 +92,8 @@ def direct_methods(rows, surface):
         origin, phase, method = row.split("\t")
         if phase not in ("direct", "reply"):
             raise ValueError(f"Unknown bridge phase: {phase}")
+        if method in TRANSIENT_PLUMBING:
+            continue
         if origin == surface and phase == "direct":
             methods.append(method)
     return methods
@@ -101,7 +119,7 @@ class ActionTrace:
 
     def check_complete(self):
         self.finish()
-        check_receipts(self.reviewed, self.observed)
+        check_receipts(self.reviewed, self.observed, platform=sys.platform)
 
     def role(self, case, state, label, action="activate"):
         # A name field is given up by Enter ("enter"); a button or menu item is pressed ("activate").

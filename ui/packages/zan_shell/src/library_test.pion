@@ -169,7 +169,7 @@ test "Library: each row does what the host already does: a Space goes to it and 
     calls.clear()
     t.click(view::Role::Button, label="Manage Boosts")
     t.draw()
-    debug_assert(calls == ["openCommandOverlay:" + json_obj_overlay("settings", "all")] && zan_settings_boosts_ask.get().2, "Manage Boosts asks Settings for its Boosts page: " + calls.join(","))
+    debug_assert(calls == ["openCommandOverlay:" + json_obj_overlay("settings", "all")] && zan_settings_page_ask.get().2, "Manage Boosts asks Settings for its Boosts page: " + calls.join(","))
     calls.clear()
     t.click(view::Role::Button, label="news.example.com, Off · Mono")
     t.draw()

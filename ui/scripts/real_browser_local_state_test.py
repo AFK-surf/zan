@@ -137,13 +137,16 @@ class LocalStateOverlapOrderTest(unittest.TestCase):
                 mock.patch.object(profiles, "case_drag_before", lambda _b: events.append("drag")), \
                 mock.patch.object(profiles, "check_navigation", lambda _b, _u, **k: events.append("nav")), \
                 mock.patch.object(profiles.app_menu, "check_pages", lambda _b, _u, **k: events.append("app_menu")), \
+                mock.patch.object(profiles.app_menu, "check_command_bar", lambda _b, _u: events.append("command_bar")), \
                 mock.patch.object(profiles, "case_compact_spaces", lambda _b: events.append("compact_spaces")), \
                 mock.patch.object(profiles, "case_switch", lambda _b, _o, _m: events.append("switch")), \
                 mock.patch.object(profiles, "case_delete", lambda _b, _c=None: events.append("delete")):
             profiles.check_profiles(Path("/bin/true"), Path("/tmp/lib"))
 
+        # (the Zan Menu's Command Bar case on Windows alone, where the sidebar has the menu)
         self.assertEqual(events, [
             "settings", "create:False", "rename", "click:Close Settings",
+            *(["command_bar"] if sys.platform == "win32" else []),
             "drag", "nav", "app_menu", "compact_spaces",
             "settings", "switch", "delete", "trace_complete",
         ])

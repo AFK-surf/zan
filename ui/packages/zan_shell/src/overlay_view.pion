@@ -3219,6 +3219,9 @@ pub fn build_overlay_view(root : view::View, store : SidebarStore) -> Unit {
     if store.overlay_intent.untracked() == "settings" &&
     store.overlay_scope.untracked() == "about" {
       shell_ui::SETTINGS_TAB_ABOUT
+    } else if store.overlay_intent.untracked() == "settings" &&
+    store.overlay_scope.untracked() == "shortcuts" {
+      shell_ui::SETTINGS_TAB_SHORTCUTS
     } else {
       shell_ui::SETTINGS_TAB_GENERAL
     },
@@ -3228,18 +3231,18 @@ pub fn build_overlay_view(root : view::View, store : SidebarStore) -> Unit {
     if ov_is_settings(store) { settings_filter.text() } else { "" }
   })
   // Sync Settings tab and inline sub-forms BEFORE `build_settings_panel` mounts
-  // `sp_sliding_face`, so opening directly to `scope == "about"` lands flush on
-  // the About row on the very first frame (no 120ms slide from General).
-  // (an ask taken at once by an open Settings, under the Profile it was taken in: the host's own open for that same ask,
-  // coming a tick later as a new seq, keeps Boosts rather than going back to General)
-  let boosts_ask_echo : signals::Ref[String] = signals::ref_new("")
+  // `sp_sliding_face`, so opening directly to `scope == "about"` (or "shortcuts", the app
+  // menu's Keyboard Shortcuts) lands flush on that row on the very first frame (no 120ms slide from General).
+  // (an ask taken at once by an open Settings, under the Profile it was taken in, and its page: the host's own open for
+  // that same ask, coming a tick later as a new seq, keeps that page rather than going back to General)
+  let page_ask_echo : signals::Ref[(String, Int)] = signals::ref_new(("", -1))
   root.reacts(
     fn() { (store.overlay_open.get(), store.overlay_seq.get(), store.active_profile_id.get()) },
     fn(triple : (Bool, Int, String)) -> Unit {
       let (open, _seq, pid) = triple
       if !open {
         signals::untracked(fn() -> Unit {
-          boosts_ask_echo.v = ""
+          page_ask_echo.v = ("", -1)
           reset_field_clean(settings_filter, "")
           boosts_reset(store)
           // (Import from Arc's window goes with it; an import under way goes on, found again on the way back in)
@@ -3254,14 +3257,20 @@ pub fn build_overlay_view(root : view::View, store : SidebarStore) -> Unit {
           reset_field_clean(settings_filter, "")
           if store.overlay_scope.untracked() == "import" && !store.is_off_the_record.untracked() { arc_import_open(store) }
           else if store.arc_import.untracked().step != 0 { store.arc_import.set(ArcImport::{ ..store.arc_import.untracked(), step: 0 }) }
+          let asked = settings_page_ask_take(store)
+          let (echo_pid, echo_page) = page_ask_echo.v
           let want_tab = if store.overlay_scope.untracked() == "about" {
             shell_ui::SETTINGS_TAB_ABOUT
-          } else if boosts_ask_take(store) || (boosts_ask_echo.v != "" && boosts_ask_echo.v == pid) {
-            shell_ui::SETTINGS_TAB_BOOSTS
+          } else if store.overlay_scope.untracked() == "shortcuts" {
+            shell_ui::SETTINGS_TAB_SHORTCUTS
+          } else if asked >= 0 {
+            asked
+          } else if echo_pid != "" && echo_pid == pid {
+            echo_page
           } else {
             shell_ui::SETTINGS_TAB_GENERAL
           }
-          boosts_ask_echo.v = ""
+          page_ask_echo.v = ("", -1)
           boosts_reset(store)
           if settings_tab.untracked() != want_tab {
             settings_tab.set(want_tab)
@@ -3273,15 +3282,16 @@ pub fn build_overlay_view(root : view::View, store : SidebarStore) -> Unit {
     },
     at_start=true,
   )
-  // (this window's Settings already open when asked for Boosts, the host's burst guard opening nothing anew: there at once)
-  root.reacts(fn() { zan_settings_boosts_ask.get() }, fn(_) {
-    if ov_is_settings(store) && boosts_ask_take(store) {
-      reset_field_clean(settings_filter, "")
-      boosts_edit(store, "")
-      boosts_ask_echo.v = store.active_profile_id.untracked()
-      // (after the search's clearing has run its course, which takes Settings back to the page it was searched from)
-      signals::after_flush(fn() { settings_tab.set(shell_ui::SETTINGS_TAB_BOOSTS) })
-    }
+  // (this window's Settings already open when asked for a page, the host's burst guard opening nothing anew: there at once)
+  root.reacts(fn() { zan_settings_page_ask.get() }, fn(_) {
+    if !ov_is_settings(store) { return }
+    let page = settings_page_ask_take(store)
+    if page < 0 { return }
+    reset_field_clean(settings_filter, "")
+    if page == shell_ui::SETTINGS_TAB_BOOSTS { boosts_edit(store, "") }
+    page_ask_echo.v = (store.active_profile_id.untracked(), page)
+    // (after the search's clearing has run its course, which takes Settings back to the page it was searched from)
+    signals::after_flush(fn() { settings_tab.set(page) })
   }, at_start=false)
   let settings_shown_tab : signals::Ref[Int] = signals::ref_new(-1)
   root.reacts(
@@ -3293,7 +3303,7 @@ pub fn build_overlay_view(root : view::View, store : SidebarStore) -> Unit {
         let moved = tab != settings_shown_tab.v
         settings_shown_tab.v = tab
         if moved { store.status_notice.set("") }
-        if moved && tab != shell_ui::SETTINGS_TAB_BOOSTS { boosts_ask_echo.v = "" }
+        if moved && tab != page_ask_echo.v.1 { page_ask_echo.v = ("", -1) }
         if tab != shell_ui::SETTINGS_TAB_BOOSTS { store.boost_confirm_host.set("") }
         // (a rename, a delete asked or a Space's editor is its own page's, and goes with it)
         if moved { ov_clear_settings_submodes(store) }
