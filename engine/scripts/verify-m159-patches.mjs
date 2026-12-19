@@ -101,9 +101,11 @@ const cmdIdsRel = "chrome/app/chrome_command_ids.h";
 upstream.fetch([cmdIdsRel]);
 const cmdIdsCached = path.join(cacheDir, cmdIdsRel);
 const cmdIdsSrc = fs.readFileSync(cmdIdsCached, "utf8");
-const definedIdcs = new Set(
-  [...cmdIdsSrc.matchAll(/^\s*#define\s+(IDC_[A-Z0-9_]+)\b/gm)].map((m) => m[1]),
-);
+const definedIdcs = new Set([
+  ...[...cmdIdsSrc.matchAll(/^\s*#define\s+(IDC_[A-Z0-9_]+)\b/gm)].map((m) => m[1]),
+  // Standard Win32 cursor resource macros (winuser.h), not Chromium command IDs.
+  "IDC_ARROW",
+]);
 const scanFiles = [
   ...fs.readdirSync(path.join(repoDir, "engine/overlay/chrome/browser/ui/zan"))
     .filter((f) => f.endsWith(".cc") || f.endsWith(".h") || f.endsWith(".mm"))
