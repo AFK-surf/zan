@@ -710,7 +710,7 @@ static int check_page_menu(HWND owner, const ZanInvarHostVtable* vt,
   if (!pump_until(menu_measured, NULL, 2500)) return 0;
   SetFocus(owner);
   UINT dpi = GetDpiForWindow(child);
-  LPARAM row = MAKELPARAM(MulDiv(90, dpi, 96), MulDiv(62, dpi, 96));
+  LPARAM row = MAKELPARAM(MulDiv(90, dpi, 96), MulDiv(49, dpi, 96));
   SendMessageW(child, WM_MOUSEMOVE, 0, row);
   SendMessageW(child, WM_LBUTTONDOWN, MK_LBUTTON, row);
   pump_ms(50);
@@ -747,12 +747,12 @@ static int check_page_menu(HWND owner, const ZanInvarHostVtable* vt,
 
 static int menu_measured_epoch_8(void* ctx) {
   (void)ctx;
-  return g_menu_last_epoch == 8 && g_menu_last_h >= 240.0;
+  return g_menu_last_epoch == 8 && g_menu_last_h >= 200.0;
 }
 
 static int menu_measured_epoch_9(void* ctx) {
   (void)ctx;
-  return g_menu_last_epoch == 9 && g_menu_last_h >= 240.0;
+  return g_menu_last_epoch == 9 && g_menu_last_h >= 200.0;
 }
 
 static int check_page_menu_warm_reopen(HWND owner,
@@ -802,7 +802,7 @@ static int check_page_menu_warm_reopen(HWND owner,
   }
   const int open1_ok = (g_menu_measure_count >= 1) &&
                        (g_menu_empty_measure_count == 0) &&
-                       (g_menu_last_h >= 240.0) &&
+                       (g_menu_last_h >= 200.0) &&
                        (g_menu_last_epoch == 7);
   const double h1 = g_menu_last_h;
 
@@ -846,7 +846,7 @@ static int check_page_menu_warm_reopen(HWND owner,
   }
   const int escape_ok = (g_menu_measure_count > before_escape_count) &&
                         (g_menu_empty_measure_count == 0) &&
-                        (g_menu_last_h >= 240.0) &&
+                        (g_menu_last_h >= 200.0) &&
                         (g_menu_last_epoch == 8);
   const double h_escape = g_menu_last_h;
 
@@ -891,7 +891,7 @@ static int check_page_menu_warm_reopen(HWND owner,
   const int open2_ok = client_ok &&
                        (g_menu_measure_count > before_reopen_count) &&
                        (g_menu_empty_measure_count == 0) &&
-                       (g_menu_last_h >= 240.0) &&
+                       (g_menu_last_h >= 200.0) &&
                        (g_menu_last_epoch == 9);
   const double h2 = g_menu_last_h;
   const int ok = open1_ok && (park_empty_count == 0) && escape_ok && open2_ok;

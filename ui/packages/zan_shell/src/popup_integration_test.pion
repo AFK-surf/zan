@@ -97,7 +97,7 @@ test "Popup overlay uses the same menu body, dismisses one level, and preserves 
         let (x,y,w,h) = t.get(view::Role::Region,label="Sidebar Context Menu").rect
         debug_assert(x == 8.0 && y == 8.0 && w == 196.0 && h < 484.0, "compact overlay card")
         t.assert_shadow_clip(sigma=2.5,include_viewport=true,label=kind)
-        lg::assert_no_nested_glass(t,label=kind)
+        lg::assert_no_nested_glass(t,label=kind,allow_large_overlay=true)
         debug_assert(t.contrast_faults().length() == 0, "menu contrast")
         if keys {
           guard ui::view_tree() is Some(tree) else { panic("missing popup tree") }

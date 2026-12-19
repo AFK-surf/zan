@@ -263,7 +263,7 @@ fn cs_room(layer : view::View, want : Double) -> Double {
 
 ///| A menu's card at `menu_at`, `w` wide, inside the view: a modal layer (Tab and the keys stay in it) over a scrim that
 ///| closes it, coming and going as every menu of the shell does (`shell_menu_show` / `shell_menu_reveal`).
-fn cs_menu_card(layer : view::View, at : signals::Signal[(Double, Double, Bool)], query : ui::Field, on : () -> Bool, close : () -> Unit, w : () -> Double, body : (view::View) -> Unit) -> Unit {
+fn cs_menu_card(layer : view::View, at : signals::Signal[(Double, Double, Bool)], query : ui::Field, on : () -> Bool, close : () -> Unit, w : () -> Double, body : (view::View) -> Unit, pad~ : Double = CTX_CARD_PAD) -> Unit {
   shell_ui::shell_menu_show(layer, on, fn(m : view::View) -> Unit {
     // (the modal layer takes the keys: Escape closes it, or ends the search's preedit where one reaches it)
     let _ = m.over(true).modal(true).on_key(fn(k : view::Key) -> Bool {
@@ -290,14 +290,33 @@ fn cs_menu_card(layer : view::View, at : signals::Signal[(Double, Double, Bool)]
         let (x, y, up) = place()
         if up { (Some(x), None, None, Some(y)) } else { (Some(x), Some(y), None, None) }
       }).width(fn() { Some(w()) }).rigid()
-      .padding((8.0, 8.0, 8.0, 8.0)).radius(12.0)
-      .ground(fn() { sidebar_menu_ground_for(lg::is_dark_in(card)) })
+      .padding((pad, pad, pad, pad))
       .cursor(Some(view::Cursor::Arrow))
       let (lx, ly, _, lh) = layer.placed_window_now()
-      let _ = shell_ui::shell_popover_rim(card, fn() {
-        let (x, y, up) = place()
-        let ch = match card.laid_size_told() { Some((_, h)) => h; None => 0.0 }
-        (lx + x, ly + (if up { lh - y - ch } else { y }))
+      let card_room = fn() -> Double {
+        match card.laid_size_told() {
+          Some((cw, ch)) => {
+            let (x, y, up) = place()
+            let (rx, ry) = (lx + x, ly + (if up { lh - y - ch } else { y }))
+            let (ww, wh) = (card.window_w(), card.window_h())
+            rx.min(ww - rx - cw).min(ry.min(wh - ry - ch))
+          }
+          None => 0.0
+        }
+      }
+      let _ = lg::liquid_panel_surface_decorate(
+        card,
+        radius=CTX_CARD_R,
+        solid=fn() { sidebar_menu_ground_for(lg::is_dark_in(card)) },
+        shadow=fn() { shell_ui::shell_popover_shadow(lg::is_dark_in(card), room=card_room()) },
+        solid_edge=fn() { (0.5, shell_ui::shell_popover_edge_color(lg::is_dark_in(card))) },
+      )
+      let _ = card.box(fn(veil : view::View) -> Unit {
+        let _ = veil
+        .over(view::Live::Is(true))
+        .radius(view::Live::Is(CTX_CARD_R))
+        .points(view::Live::Is(false))
+        .ground(view::Live::By(fn() { zan_menu_glass_veil(lg::is_dark_in(veil)) }))
       })
       let inner = card.box(fn(b : view::View) -> Unit {
         let _ = b.gap(6.0)
@@ -457,7 +476,7 @@ fn cs_icon_picker(layer : view::View, at : signals::Signal[(Double, Double, Bool
   cs_menu_card(layer, at, query, fn() { page.get() != 0 && on() }, close, w, fn(card : view::View) -> Unit {
     let _ = card.says(Some(view::said(view::Role::Dialog, label="Space Icon")))
     cs_icon_pages(card, page, query, picked, pick)
-  })
+  }, pad=8.0)
 }
 
 ///| Create a Space's picker under its icon button.

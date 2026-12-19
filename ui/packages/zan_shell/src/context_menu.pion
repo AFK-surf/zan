@@ -107,11 +107,12 @@ pub fn build_context_menu_surface(
       }
       let list_max_h = fn() -> Double {
         let h = area_by().1
-        // Card uses symmetric 8pt padding (16pt vertical) + top_pad (>=8pt) + 8pt bottom shadow room (2.5*2.8+1=8pt).
-        if height_limit is Some(limit) { return (limit() - 32.0).max(0.0) }
+        let pad_v = 2.0 * CTX_CARD_PAD
+        // Card uses symmetric CTX_CARD_PAD padding + top_pad (>=8pt) + 8pt bottom shadow room.
+        if height_limit is Some(limit) { return (limit() - 16.0 - pad_v).max(0.0) }
         // (a foot menu's list takes what lies between the window's top margin and its card's foot)
-        if hung(kind_by()) { return (hung_bottom() - 8.0 - 16.0).max(64.0) }
-        let avail = if anchored() { h - 32.0 } else { h - top_pad() - 24.0 }
+        if hung(kind_by()) { return (hung_bottom() - 8.0 - pad_v).max(64.0) }
+        let avail = if anchored() { h - 16.0 - pad_v } else { h - top_pad() - 8.0 - pad_v }
         if avail > 64.0 { avail } else { 64.0 }
       }
       let _ = layer.box(fn(pos : view::View) -> Unit {
@@ -132,24 +133,28 @@ pub fn build_context_menu_surface(
         .height(view::Live::By(fn() { if hung(kind_by()) { Some((hung_bottom() - 8.0).max(0.0)) } else { None } }))
         .lies_along(view::Live::By(fn() { if hung(kind_by()) { view::Lies::End } else { view::Lies::Start } }))
 
-        // Symmetric 8pt padding around 12pt rows inside a 20pt (ladder) card satisfies corners.pion in both static & scrolling states (20-8=12).
+        // Compact system-style Liquid Glass menu card: 4pt padding around 8pt-radius rows inside a 12pt glass card (12 - 4 = 8 concentric).
         let _ = pos.box(fn(card : view::View) -> Unit {
           let _ = card
-          .padding(view::Live::Is((8.0, 8.0, 8.0, 8.0)))
-          .radius(view::Live::Is(20.0))
-          .clips(view::Live::Is(true))
+          .padding(view::Live::Is((CTX_CARD_PAD, CTX_CARD_PAD, CTX_CARD_PAD, CTX_CARD_PAD)))
           .rigid()
           .cursor(view::Live::Is(Some(view::Cursor::Arrow)))
           .on_press(fn() -> Unit { () })
           .says(view::Live::Is(Some(view::said(view::Role::Region, label="Sidebar Context Menu"))))
-          .ground(view::Live::By(fn() { sidebar_menu_ground_for(lg::is_dark_in(card)) }))
-          .edge(view::Live::By(fn() {
-            (0.5, shell_ui::shell_popover_edge_color(lg::is_dark_in(card)))
-          }))
-          .shadow(view::Live::By(fn() {
-            shell_ui::shell_popover_shadow(lg::is_dark_in(card), room=8.0)
-          }))
-          .shadow_outside(view::Live::Is(true))
+          let _ = lg::liquid_panel_surface_decorate(
+            card,
+            radius=CTX_CARD_R,
+            solid=fn() { sidebar_menu_ground_for(lg::is_dark_in(card)) },
+            shadow=fn() { shell_ui::shell_popover_shadow(lg::is_dark_in(card), room=8.0) },
+            solid_edge=fn() { (0.5, shell_ui::shell_popover_edge_color(lg::is_dark_in(card))) },
+          )
+          let _ = card.box(fn(veil : view::View) -> Unit {
+            let _ = veil
+            .over(view::Live::Is(true))
+            .radius(view::Live::Is(CTX_CARD_R))
+            .points(view::Live::Is(false))
+            .ground(view::Live::By(fn() { zan_menu_glass_veil(lg::is_dark_in(veil)) }))
+          })
           // (one reader of the Space for every row: their washes, dividers and shortcuts take its color)
           zan_menu_hue_ctx.provide_by(card, fn() { zan_menu_hue(store) })
           // It unfolds from what opened it: a foot button (the card's foot), the app menu's button (its top), the
@@ -180,16 +185,13 @@ pub fn build_context_menu_surface(
             }, at_start=true)
           }
           let _ = card.box(fn(sc_wrap : view::View) -> Unit {
-            // (the list reaches out over the card's side inset, its rows back in by it: a divider runs edge to edge,
-            // clipped by the card's own edge, never by the list's)
             let _ = sc_wrap
-            .margin(view::Live::Is((0.0 - CTX_CARD_PAD, 0.0, 0.0 - CTX_CARD_PAD, 0.0)))
             .max_height(view::Live::By(fn() { Some(list_max_h()) }))
             .clips(view::Live::Is(true))
             .rigid()
             reveal(sc_wrap)
             let _ = shell_ui::shell_scroll_box(sc_wrap, dark_by=fn() { lg::is_dark_in(card) }, fn(body : view::View) -> Unit {
-              let _ = body.gap(view::Live::Is(1.0)).padding(view::Live::Is((CTX_CARD_PAD, 0.0, CTX_CARD_PAD, 0.0)))
+              let _ = body.gap(view::Live::Is(1.0))
 
               build_tab_folder_menu_body(body, root, store, kind_by, target_id_by, fn() { dismiss(false) }, keys_by)
               match extra_rows { Some(add_rows) => add_rows(body, list_max_h, kind_by, target_id_by), None => () }

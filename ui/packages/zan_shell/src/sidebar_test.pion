@@ -1833,7 +1833,7 @@ test "Computer Use rubric R1-R6: 240pt sidebar New Folder 2-row bounds, Esc dism
     // 2. 240pt Folder right-click menu with long name stays strictly inside [0, 240) and Escape dismisses it.
     sb_store.context_menu_target_id.set("fld-long")
     sb_store.context_menu_kind.set("folder")
-    tsb.draw()
+    tsb.run_for(200.0)
     for lbl in [
       "Add Tab to Engineering Documentation & Specs",
       "Unpack Engineering Documentation & Specs",

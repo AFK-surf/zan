@@ -275,25 +275,55 @@ pub fn shell_shortcut_caps(c : String) -> Array[String] {
   caps
 }
 
-///| A key chord as quiet keycaps: one cap per key, no outlines. `compact`: a menu row's, 18pt caps 2.5pt apart in
-///| 10.5pt words with a 0.5pt rim; `ink_by`: their words' ink where the row gives its own.
+///| A key chord as raised 3D physical keycaps: one cap per key. `compact`: a menu row's, 17pt raised caps 3pt apart in
+///| 10.5pt words with top-lit bevel gradient, 0.5pt rim and crisp 1pt bottom keycap lip shadow; `ink_by`: their words' ink.
 pub fn sk_keys(parent : view::View, caps : Array[String], compact~ : Bool = false, ink_by~ : Option[(Bool) -> Int64] = None) -> Unit {
   let ink = match ink_by { Some(f) => f; None => sk_ink_soft }
   let _ = parent.box(fn(cb : view::View) -> Unit {
-    let _ = cb.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(if compact { 2.5 } else { SP_4 })).shrink(view::Live::Is(0.0))
+    let _ = cb.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(if compact { 3.0 } else { SP_4 })).shrink(view::Live::Is(0.0))
     for cap in caps {
       let _ = cb.box(fn(k : view::View) -> Unit {
-        let h = if compact { 18.0 } else { SK_KEY_H + SP_2 }
+        let h = if compact { 17.0 } else { SK_KEY_H + SP_2 }
         let _ = k
         .height(view::Live::Is(Some(h)))
         .min_width(view::Live::Is(Some(h)))
         .shrink(view::Live::Is(0.0))
-        .padding(view::Live::Is(if compact { (4.5, SP_0, 4.5, SP_0) } else { (SP_6, SP_0, SP_6, SP_0) }))
-        .radius(view::Live::Is(SP_6 - 1.0))
+        .padding(view::Live::Is(if compact { (4.0, SP_0, 4.0, SP_0) } else { (SP_6, SP_0, SP_6, SP_0) }))
+        .radius(view::Live::Is(if compact { 4.5 } else { SP_6 - 1.0 }))
         .center()
-        .ground(view::Live::By(fn() { sk_fill(lg::is_dark_in(k)) }))
-        .edge(view::Live::By(fn() { if compact { (0.5, if lg::is_dark_in(k) { 0xFFFFFF1AL } else { 0x00000014L }) } else { (0.0, 0L) } }))
-        <ui::Text in={k} size={if compact { 10.5 } else { TX_FOOTNOTE }} weight={500} color_by=>{ink(lg::is_dark_in(k))} text={cap} />
+        .ground(view::Live::By(fn() {
+          let d = lg::is_dark_in(k)
+          if compact {
+            if d { 0x3A3A40D8L } else { 0xFAFAFCEDL }
+          } else {
+            sk_fill(d)
+          }
+        }))
+        .gradient(view::Live::By(fn() {
+          if !compact { return None }
+          let d = lg::is_dark_in(k)
+          Some(paint::linear_gradient(
+            from=if d { 0x4A4A52E0L } else { 0xFFFFFFFFL },
+            to=if d { 0x2F2F35E0L } else { 0xE8E8EDF0L },
+            angle=180.0,
+          ))
+        }))
+        .edge(view::Live::By(fn() {
+          if compact {
+            (0.5, if lg::is_dark_in(k) { 0xFFFFFF36L } else { 0x00000024L })
+          } else {
+            (0.0, 0L)
+          }
+        }))
+        .shadow(view::Live::By(fn() {
+          if compact {
+            if lg::is_dark_in(k) { (0.4, 1.0, 0x00000090L) } else { (0.4, 1.0, 0x0000002CL) }
+          } else {
+            (0.0, 0.0, 0L)
+          }
+        }))
+        .shadow_outside(view::Live::Is(true))
+        <ui::Text in={k} size={if compact { 10.0 } else { TX_FOOTNOTE }} weight={500} color_by=>{ink(lg::is_dark_in(k))} text={cap} />
       })
     }
   })

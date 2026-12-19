@@ -375,7 +375,7 @@ test "page menu surface: a submenu level draws its own rows tight without an ico
       let state = signals::signal(PageMenuState::{ ..PageMenuState::of(pm_test_items(), path=[3, 0], level=1), dark_mode: Some(true) })
       let calls = PmCalls::{ calls: [] }
       let t = pm_tree(state, calls, w=260.0, h=120.0)
-      t.draw()
+      t.run_for(200.0)
       lg::assert_apple_ui(t, label="page submenu dark")
       t.assert_shadow_clip(sigma=2.5, include_viewport=true, label="page submenu dark")
       pm_check(t.find("Back") is None, "level 1 shows only the submenu's rows")
@@ -384,7 +384,7 @@ test "page menu surface: a submenu level draws its own rows tight without an ico
       // The same card with an icon row: its words start 26pt (16pt icon + 10pt gap) further in.
       let iconed = signals::signal(PageMenuState::of([page_menu_cmd(1, "Autofill", icon="code")]))
       let t2 = pm_tree(iconed, calls, w=260.0, h=120.0)
-      t2.draw()
+      t2.run_for(200.0)
       let (ix, _) = pm_at(t2, "Autofill")
       t2.dispose()
       pm_check(ix - ax > 10.0, "no icon column: the submenu's words sit tighter (\{ax} vs \{ix} with icons)")
@@ -492,24 +492,25 @@ test "page menu surface: empty state never measures and 236x32 window escapes fi
       t.draw()
       pm_check(pm_measured_calls(calls).length() == 0, "empty initial state in 236x32 emits 0 pageMenuMeasured")
 
-      // Push 13-item menu (11 cmds + 2 shown seps => natural card 372pt, window 388pt) while window is still 236x32.
+      // Push 13-item menu (11 cmds + 2 shown seps => natural card 320pt, window 336pt) while window is still 236x32.
       state.set(PageMenuState::of(pm_long_items(), epoch=1))
       t.draw()
       let m1 = pm_measured_calls(calls)
       pm_check(m1.length() == 1, "escaping 236x32 emits 1 pageMenuMeasured on frame 1 (got \{m1.length()})")
       let h1 = pm_parse_double_field(m1[0], "h")
+      let want_h = page_menu_natural_card_height(pm_long_items()) + 2.0 * PAGE_MENU_SHADOW_PAD
       pm_check(
-        m1[0].contains("\"epoch\":1") && m1[0].contains("\"level\":0") && h1 == 388.0,
-        "frame 1 from 236x32 reports epoch 1 and full natural height 388 (got \{m1[0]})",
+        m1[0].contains("\"epoch\":1") && m1[0].contains("\"level\":0") && h1 == want_h,
+        "frame 1 from 236x32 reports epoch 1 and full natural height \{want_h} (got \{m1[0]})",
       )
 
-      // Host resizes window to measured (236, 388): all rows lay out with zero redundant measure.
+      // Host resizes window to measured (236, want_h): all rows lay out with zero redundant measure.
       t.resize(236.0, h1)
       t.draw()
       let (_, y_back) = pm_at(t, "Back")
       let (_, y_inspect) = pm_at(t, "Inspect")
       // (drawn on its way in, shell_menu_reveal: MO_MENU_SCALE of where its rows are laid out)
-      pm_check(y_inspect - y_back >= 300.0 * shell_ui::MO_MENU_SCALE, "all 13 items laid out after resize (dy=\{y_inspect - y_back})")
+      pm_check(y_inspect - y_back >= 230.0 * shell_ui::MO_MENU_SCALE, "all 13 items laid out after resize (dy=\{y_inspect - y_back})")
       pm_check(pm_measured_calls(calls).length() == 1, "resizing to reported height emits 0 redundant measures")
       t.dispose()
 
@@ -537,9 +538,10 @@ test "page menu surface: empty state never measures and 236x32 window escapes fi
       pm_check(mw.length() == 1, "escaping 400x32 emits 1 pageMenuMeasured on frame 1 (got \{mw.length()})")
       let ww = pm_parse_double_field(mw[0], "w")
       let hw = pm_parse_double_field(mw[0], "h")
+      let min_win_w = PAGE_MENU_MIN_W + 2.0 * PAGE_MENU_SHADOW_PAD
       pm_check(
-        mw[0].contains("\"epoch\":1") && ww > 236.0 && hw == 388.0,
-        "400x32 frame 1 reports wide w>236 and full h=388 (got \{mw[0]})",
+        mw[0].contains("\"epoch\":1") && ww > min_win_w && hw == want_h,
+        "400x32 frame 1 reports wide w>\{min_win_w} and full h=\{want_h} (got \{mw[0]})",
       )
       tw.dispose()
     })
@@ -574,9 +576,11 @@ test "page menu surface: warm reopen from empty lays out full height and width o
       pm_check(m1.length() == 1, "menu A emits 1 pageMenuMeasured (got \{m1.length()})")
       let w1 = pm_parse_double_field(m1[0], "w")
       let h1 = pm_parse_double_field(m1[0], "h")
+      let want_h = page_menu_natural_card_height(pm_long_items()) + 2.0 * PAGE_MENU_SHADOW_PAD
+      let min_win_w = PAGE_MENU_MIN_W + 2.0 * PAGE_MENU_SHADOW_PAD
       pm_check(
-        m1[0].contains("\"epoch\":1") && w1 > 236.0 && h1 == 388.0,
-        "menu A frame 1 reports epoch 1, wide w>236, h=388 (got \{m1[0]})",
+        m1[0].contains("\"epoch\":1") && w1 > min_win_w && h1 == want_h,
+        "menu A frame 1 reports epoch 1, wide w>\{min_win_w}, h=\{want_h} (got \{m1[0]})",
       )
 
       // Park (WarmMenuPool::Park pushes empty snapshot): must emit zero empty-capsule pageMenuMeasured.
@@ -584,18 +588,20 @@ test "page menu surface: warm reopen from empty lays out full height and width o
       t.draw()
       pm_check(pm_measured_calls(calls).length() == 1, "parking to empty emits 0 empty-capsule pageMenuMeasured")
 
-      // Menu B (8 rows, epoch=2): full height = 8*30 + 7*1 + 16 + 16 = 279pt on frame 1.
-      state.set(PageMenuState::of(pm_numbered_items("Row", 8), epoch=2))
+      // Menu B (8 rows, epoch=2): full height = 8*26 + 7*1 + 8 + 16 = 239pt on frame 1.
+      let items_b = pm_numbered_items("Row", 8)
+      let want_hb = page_menu_natural_card_height(items_b) + 2.0 * PAGE_MENU_SHADOW_PAD
+      state.set(PageMenuState::of(items_b, epoch=2))
       t.draw()
       let (_, y0_b) = pm_at(t, "Row 0")
       let (_, y7_b) = pm_at(t, "Row 7")
-      // (drawn at the start of its way in, shell_menu_reveal: MO_MENU_SCALE of the 217pt its rows are laid out apart)
-      pm_check(y7_b - y0_b >= 210.0 * shell_ui::MO_MENU_SCALE, "menu B lays out all 8 rows on frame 1 (dy=\{y7_b - y0_b})")
+      // (drawn at the start of its way in, shell_menu_reveal: MO_MENU_SCALE of the 189pt its rows are laid out apart)
+      pm_check(y7_b - y0_b >= 165.0 * shell_ui::MO_MENU_SCALE, "menu B lays out all 8 rows on frame 1 (dy=\{y7_b - y0_b})")
       let m2 = pm_measured_calls(calls)
       pm_check(m2.length() == 2, "menu B emits 1 new pageMenuMeasured (got \{m2.length()})")
       pm_check(
-        m2[1].contains("\"epoch\":2") && pm_parse_double_field(m2[1], "h") == 279.0,
-        "menu B frame 1 reports epoch 2 and h=279 (got \{m2[1]})",
+        m2[1].contains("\"epoch\":2") && pm_parse_double_field(m2[1], "h") == want_hb,
+        "menu B frame 1 reports epoch 2 and h=\{want_hb} (got \{m2[1]})",
       )
 
       // Park again, then reopen Menu C (8 rows, identical dimensions to B, epoch=3).
@@ -607,12 +613,12 @@ test "page menu surface: warm reopen from empty lays out full height and width o
       t.draw()
       let (_, y0_c) = pm_at(t, "Same 0")
       let (_, y7_c) = pm_at(t, "Same 7")
-      pm_check(y7_c - y0_c >= 210.0 * shell_ui::MO_MENU_SCALE, "menu C (same size as B) lays out all 8 rows on frame 1 (dy=\{y7_c - y0_c})")
+      pm_check(y7_c - y0_c >= 165.0 * shell_ui::MO_MENU_SCALE, "menu C (same size as B) lays out all 8 rows on frame 1 (dy=\{y7_c - y0_c})")
       let m3 = pm_measured_calls(calls)
       pm_check(m3.length() == 3, "menu C emits 1 new pageMenuMeasured after park (got \{m3.length()})")
       pm_check(
-        m3[2].contains("\"epoch\":3") && pm_parse_double_field(m3[2], "h") == 279.0,
-        "menu C frame 1 reports epoch 3 and h=279 (got \{m3[2]})",
+        m3[2].contains("\"epoch\":3") && pm_parse_double_field(m3[2], "h") == want_hb,
+        "menu C frame 1 reports epoch 3 and h=\{want_hb} (got \{m3[2]})",
       )
       t.dispose()
     })

@@ -211,7 +211,8 @@ test "foot menus: a shortcut in the Space color reads 4.5:1 on its row at rest a
     for dark in [false, true] {
       let ink = zan_menu_key_ink(Some(hue), dark)
       for lit in [0.0, 1.0] {
-        let r = ui::contrast_ratio(ink, zan_menu_row_ground(Some(hue), dark, lit))
+        let bg = lg::over(sidebar_menu_ground_for(dark), zan_menu_row_ground(Some(hue), dark, lit))
+        let r = ui::contrast_ratio(ink, bg)
         debug_assert(r >= 4.5, "Space \{i} dark=\{dark} lit=\{lit}: \{r}")
       }
     }
@@ -252,7 +253,9 @@ test "menus: Move to Folder's list shows 1, 2 and 5 folders whole, and scrolls p
         debug_assert(rh == CTX_ROW_H, "\{n} folders: row \{i} is \{CTX_ROW_H}pt (got \{rh})")
         let mut whole = false
         for a in t.drawn_instances() {
-          if a[0] == rx && a[1] == ry && a[2] == rw && a[3] == rh && a[16] <= rx && a[17] <= ry && a[18] >= rx + rw && a[19] >= ry + rh { whole = true }
+          // (row is clear at rest over the glass card; verify its painted glyph/text lies whole inside the list's clip)
+          if a[0] >= rx - 0.5 && a[1] >= ry - 0.5 && a[0] + a[2] <= rx + rw + 0.5 && a[1] + a[3] <= ry + rh + 0.5 &&
+            a[2] > 0.0 && a[3] > 0.0 && a[16] <= rx && a[17] <= ry && a[18] >= rx + rw && a[19] >= ry + rh { whole = true }
         }
         debug_assert(whole, "\{n} folders: row \{i} (\{ry}..\{ry + rh}) drawn whole inside the list's clip")
       }
