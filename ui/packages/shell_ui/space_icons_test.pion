@@ -81,3 +81,32 @@ test "space icons: the active Space's ink is its color reading at 3:1 on the fra
     debug_assert(r > 2L * g && r > b && r >= 0x90L, "a deep red still red (\{red}, dark \{dark})")
   }
 }
+
+test "space icons: an icon not active weighs what a faded emoji does: a fifth of the frame's ink in light, the tertiary gray in dark, the secondary under the pointer" {
+  // (light: a share of the frame's own ink, so it takes the frame's tint; a quiet gray on it, still seen)
+  let light = space_icon_rest_ink(false, 0.0)
+  debug_assert((light & 0xFFFFFF00L) == (shell_frame_ink(false) & 0xFFFFFF00L), "light: the frame's ink (\{light})")
+  debug_assert(((light & 0xFFL).to_double() / 255.0 - SPACE_ICON_REST_INK).abs() < 0.005, "light: SPACE_ICON_REST_INK of it (\{light & 0xFFL})")
+  for ground in [0xF4F4F4FFL, 0xE1E3E5FFL, 0xDBE5ECFFL] {
+    let seen = ui::contrast_ratio(lg::over(ground, light), ground)
+    debug_assert(seen >= 1.4 && seen < 2.0, "light on \{ground}: quiet, and seen (\{seen})")
+  }
+  // (dark: as it was, the tertiary gray, which a faded emoji weighs with there)
+  debug_assert(space_icon_rest_ink(true, 0.0) == shell_frame_ink_tertiary(true), "dark: the frame's tertiary gray")
+  for dark in [false, true] {
+    let ground = if dark { 0x2C2C2EFFL } else { 0xF4F4F4FFL }
+    let rest = space_icon_rest_ink(dark, 0.0)
+    let over = space_icon_rest_ink(dark, 1.0)
+    debug_assert(over == shell_frame_ink_secondary(dark), "under the pointer the frame's secondary (dark \{dark}: \{over})")
+    debug_assert(ui::contrast_ratio(over, ground) >= 3.0, "under the pointer it reads at 3:1 (dark \{dark}: \{ui::contrast_ratio(over, ground)})")
+    // (easing between them it only deepens, as drawn on the frame)
+    let mut last = ui::contrast_ratio(lg::over(ground, rest), ground)
+    for i in 1..<11 {
+      let now = ui::contrast_ratio(lg::over(ground, space_icon_rest_ink(dark, i.to_double() / 10.0)), ground)
+      debug_assert(now >= last - 0.001, "hover \{i}/10 only deepens (dark \{dark}: \{last} -> \{now})")
+      last = now
+    }
+    // (compact mode's dots keep the tertiary gray)
+    debug_assert(space_icon_dot_ink(dark) == shell_frame_ink_tertiary(dark), "a compact dot: the tertiary gray (dark \{dark})")
+  }
+}
