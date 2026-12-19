@@ -114,7 +114,6 @@
     "gpu/ipc/service/BUILD.gn",
     "gpu/ipc/service/shared_image_stub.cc",
     "gpu/ipc/service/shared_image_stub.h",
-    "cc/trees/occlusion_tracker.cc",
     "chrome/browser/ui/views/frame/contents_container_view.cc",
     "components/viz/common/viz_utils.cc",
     "components/viz/service/display/ca_layer_overlay.cc",

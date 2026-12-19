@@ -6,6 +6,23 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.5.10] - 2026-12-19
+
+### Changed
+- **Switched to Chromium Stable `159.0.8154.113` (`d5259508`)**: Moves Zan from pre-release Chromium `160.0.8195.45` onto the Stable `159` channel for production stability. **Upgrade note for existing `0.5.9` users**: downgrading from Chromium 160 to 159 resets Chromium's `Web Data` database (form autofill, saved payment cards, and custom search engines); bookmarks, browsing history, cookies, saved passwords, localStorage, extensions, and Spaces are preserved intact.
+
+### Added & Improved
+- **Translucent window backdrop**: Adds native macOS vibrancy and Windows 11 Acrylic translucent window backdrops with reduced-transparency and software-renderer fallbacks.
+- **macOS UI responsiveness & anti-flash**: Keeps remote overlay GPU bindings and buffer pools warm while hidden, pre-shows remote overlay frames with a fail-open compositor lock, hides overlays synchronously on `Cmd+F`, routes overlay keyWindow menu commands directly to the browser, adds an incremental Omnibox delta channel to avoid card collapse while typing, and preserves VSync wakeups during settling animations.
+- **Sidebar drag-to-split & Split View**: Lets dragged sidebar tabs follow horizontally with live row displacement and morph smoothly into a split card, uses compositor transform layers and static placeholders for zero-reflow Split View previews, replaces Chromium's split border/notch with an Arc-style 32pt split header, records drag-to-split in a per-window `Cmd+Z` / `Ctrl+Z` undo stack, and reduces UI main-thread overhead during drag.
+- **Menus, Spaces & Library**: Rebuilds the macOS menu bar as `Zan | File | Edit | View | Spaces | Tabs | History | Window | Help`; redesigns the Windows/Linux Zan Menu with an in-place More Tools page plus Zoom, Full Screen, Print, and Exit; deletes Space tabs, folders, and metadata cleanly with a red Delete Space confirmation dialog; adds Space Rename, a trailing `+` button in Library Spaces columns, a Liquid Glass Space icon picker and context menus, quieter inactive Space glyphs in Light mode, and tighter sidebar foot/gap spacing.
+- **Updater & reliability (#871)**: Shows a native `Updating Zan` progress window while relaunch applies an update, speeds up delta/SFX apply, and hardens Windows updater retries, failed-offer recovery, relaunch status reporting, and download stability.
+- **Import, Omnibox, Downloads & Little Zan**: Prevents early `FinishRun` crashes and fixes Safari probe/expiry during import, seeds Omnibox TopSites on history import and live-queries fresh history, keeps concurrent active download rows in stable order, and draws Windows minimize/maximize/close controls in Little Zan's bar.
+
+### Engine
+- Rebuilt `darwin-arm64` (`161.0 MiB`, `0.5.9 → 0.5.10` `.zdelta` `145.6 MiB`, `-9.6%`, built at `3a9a2240`) and `win32-x64` (`211.2 MiB`, `0.5.9 → 0.5.10` `.zdelta` `185.1 MiB`, `-12.4%`, built at `cb40f0f4`) hosts on Chromium Stable `159.0.8154.113` (`d5259508`) hosted on `https://engine.zan.bz` with Pion `b6a0dfb7` and Invar `930e3ac0`.
+- **Post-cut engine commits** (landed on `main` after the `0.5.10` host cut and not included in the `0.5.10` `darwin-arm64` or `win32-x64` host binaries; will ship in the next host rebuild): split-undo neighbor tab anchor (`b4b1fb13`), Little Zan window ordering behind source app on macOS (`a1772d1e`), undo/redo deleting a Space (`83667009`), steady sidebar header vertical position during collapse (`ef891b67`), and docked scrollbar gap on empty placeholder tabs (`d2c7839d`).
+
 ## [0.5.9] - 2026-12-19
 
 ### Added & Improved

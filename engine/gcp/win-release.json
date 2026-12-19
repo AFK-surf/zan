@@ -10,11 +10,11 @@
   "gcsBucket": "zan-build-afk-internal",
   "gcsPrefix": "win-release",
   "workerServiceAccount": "zan-bake-gcs@afk-internal.iam.gserviceaccount.com",
-  "snapshot": "zan-linux-win-m160-warm-20261218-8195-45",
+  "snapshot": "zan-linux-win-m159-warm-20261219-8154-113",
   "machineTypes": ["c2d-highcpu-56", "c2d-highcpu-32"],
   "diskType": "pd-ssd",
   "diskSizeGb": 320,
   "maxRunMinutes": 40,
-  "chromiumVersion": "160.0.8195.45",
-  "chromiumCommit": "c939902b6dafdbe4085a31c5703569f2efd56588"
+  "chromiumVersion": "159.0.8154.113",
+  "chromiumCommit": "d5259508ce2741a8a95a777bc5322901f84ffbf2"
 }

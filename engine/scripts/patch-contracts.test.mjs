@@ -447,7 +447,7 @@ test("sidebar drag target remains an opaque registry key", () => {
 test("the M160 layout hook synchronizes normal window geometry", () => {
   const view = postImage("chrome/browser/ui/views/frame/multi_contents_view.cc");
   const before = after(view, "void MultiContentsView::BeforeApplyLayout(");
-  inOrder(before, "UpdateTopSeparatorLayer(layout)", "SyncZanInsetFrameVisuals(");
+  inOrder(before, "SyncZanInsetFrameVisuals(", "if (!target_content_bounds_)");
   assert.match(before, /const bool is_in_split = IsInSplitView\(\);\s+SyncZanInsetFrameVisuals\([^;]+is_in_split,[^;]+false\);/);
   assert.match(view, /ShouldUseInsetCornerMask\(zan::IsShellEnabled\(\), is_normal,\s*is_fullscreen, is_in_split,/);
 });

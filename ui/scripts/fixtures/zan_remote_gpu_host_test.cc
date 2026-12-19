@@ -735,3 +735,129 @@ void TestParkMultiSurfaceSidebarTickNoDesync() {
   h.timer_.Fire();
   assert(h.surfaces_.count(2) == 0 && h.surfaces_.count(1) == 1);
 }
+
+void TestSettleWakeDoesNotStallAllSurfaces() {
+  // Regression test for P1 wake-loss deadlock:
+  // When pacing_settling_ is true during HandleDone(settling=true), Invar emits
+  // its single sink.wake (scheduled_external=true). Dropping that wake without
+  // arming vsync_wake_ leaves the host idle while Invar stays latched off once
+  // all in-flight draws across multiple surfaces finish with settling=false.
+  struct InvarModel {
+    RemoteHost& h;
+    bool ticking = false;
+    bool scheduled_external = false;
+    bool scheduled_in_tick = false;
+    std::map<int, bool> pending;
+    std::map<int, uint64_t> serial;
+    int wakes_sent = 0;
+    int frames = 0;
+    NSData payload{64};
+    explicit InvarModel(RemoteHost& host) : h(host) {
+      h.api.on_invalidate = [this](int id) { Schedule(id); };
+      h.api.on_tick = [this] { Tick(); };
+    }
+    void Schedule(int id) {
+      pending[id] = true;
+      bool& flag = ticking ? scheduled_in_tick : scheduled_external;
+      if (!flag) {
+        flag = true;
+        ++wakes_sent;
+        RemoteHost::Wake(&h);
+      }
+    }
+    void Tick() {
+      ticking = true;
+      scheduled_in_tick = scheduled_external = false;
+      for (auto& [id, want] : pending) {
+        if (!want) continue;
+        want = false;
+        const uint64_t n = ++serial[id];
+        const Lease key{1, 1, n, unsigned(id), unsigned((n - 1) % 3)};
+        assert(RemoteHost::Packet(&h, key, &payload, n == 1 ? 3 : 1) == 1);
+        ++frames;
+      }
+      ticking = false;
+    }
+  };
+
+  auto last_draw = [](RemoteHost& h, unsigned surface) -> Reply {
+    for (auto it = h.sent.rbegin(); it != h.sent.rend(); ++it) {
+      if (it->action == Action::kDraw && it->key.surface == surface)
+        return *it;
+    }
+    assert(false);
+    return {};
+  };
+
+  RemoteHost h;
+  views::NativeViewHost sidebar_host;
+  views::NativeViewHost overlay_host;
+  sidebar_host.size_ = {240, 800};
+  overlay_host.size_ = {900, 600};
+  h.Sync(1, &sidebar_host, 0);  // B = sidebar
+  h.Sync(2, &overlay_host, 0);  // A = overlay
+  auto& B = h.surfaces_[1];
+  auto& A = h.surfaces_[2];
+  h.timer_.Fire();
+  assert(!A.NeedsBind() && !B.NeedsBind());
+  InvarModel iv(h);
+  int res = 0;
+  auto pump = [&] {
+    if (A.layer.compositor.anim_observer) {
+      A.layer.compositor.Step();
+      return true;
+    }
+    if (B.layer.compositor.anim_observer) {
+      B.layer.compositor.Step();
+      return true;
+    }
+    if (h.timer_.IsRunning()) {
+      h.timer_.Fire();
+      return true;
+    }
+    return false;
+  };
+
+  // 1. Overlay keystroke -> A1 in flight.
+  iv.Schedule(2);
+  h.timer_.Fire();
+  assert(A.flow.busy() && iv.frames == 1 && !iv.scheduled_external);
+  const Reply a1 = last_draw(h, 2);
+
+  // 2. Concurrent invalidations hit overlay + sidebar -> A2 queued, B1 in flight.
+  iv.Schedule(2);
+  iv.Schedule(1);
+  h.timer_.Fire();
+  assert(A.flow.busy() && A.flow.has_pending() && B.flow.busy());
+  assert(!h.immediate_wake_ && !h.vsync_wake_ && !iv.scheduled_external);
+  const Reply b1 = last_draw(h, 1);
+
+  // 3. A1 finishes with settling=true -> HandleDone sets pacing_settling_ and
+  // calls invalidate(2), which triggers Invar's single sink.wake.
+  const int wakes_before = iv.wakes_sent;
+  h.Resolve(a1, true, true, {901});
+  assert(A.layer.PrepareTransferableResource(res) && res == 901);
+  assert(iv.wakes_sent == wakes_before + 1 && iv.scheduled_external && iv.pending[2]);
+  assert(A.flow.busy());
+  const Reply a2 = last_draw(h, 2);
+  assert(a2.key.serial == 2);
+
+  // 4. VSync fires while A2 + B1 are both still in flight.
+  const int api_ticks = h.api.ticked;
+  assert(pump());
+  assert(h.api.ticked == api_ticks);
+
+  // 5. Both draws finish with settling=false: preserved vsync_wake_ must drain
+  // Invar's pending tick instead of leaving scheduled_external permanently latched.
+  h.Resolve(a2, true, false, {902});
+  assert(A.layer.PrepareTransferableResource(res) && res == 902);
+  h.Resolve(b1, true, false, {903});
+  assert(B.layer.PrepareTransferableResource(res) && res == 903);
+  int pumps = 0;
+  while (h.api.ticked == api_ticks && pumps < 8 && pump())
+    ++pumps;
+
+  assert(h.api.ticked > api_ticks);
+  assert(!iv.scheduled_external);
+  assert(!iv.pending[2]);
+}

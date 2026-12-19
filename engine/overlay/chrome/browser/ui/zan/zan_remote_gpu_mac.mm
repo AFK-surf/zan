@@ -554,8 +554,10 @@ class RemoteHost final : public gpu::mojom::ZanFrameClient,
 
   static void Wake(void* context) {
     auto* self = static_cast<RemoteHost*>(context);
-    if (self->pacing_settling_)
+    if (self->pacing_settling_) {
+      self->vsync_wake_ = true;
       return;
+    }
     if (self->in_tick_) {
       self->vsync_wake_ = true;
       return;

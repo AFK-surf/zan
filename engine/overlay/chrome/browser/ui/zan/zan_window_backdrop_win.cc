@@ -65,7 +65,7 @@ bool IsSoftwareRendererWin(ui::Compositor* compositor) {
     if (angle == "d3d11-warp" || angle == "swiftshader" || angle == "swiftshader-webgl") return true;
   }
   auto* gpu = content::GpuDataManager::GetInstance();
-  return !compositor || (gpu && gpu->IsGpuCompositingDisabled());
+  return !compositor || (gpu && !gpu->HardwareAccelerationEnabled());
 }
 
 void ApplyImmersiveDarkMode(HWND hwnd, std::optional<bool> forced_dark) {

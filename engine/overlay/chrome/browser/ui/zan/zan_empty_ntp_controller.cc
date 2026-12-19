@@ -126,7 +126,7 @@ void ZanEmptyNtpController::PushSnapshot(const base::DictValue& base_snapshot) {
   cached_snapshot_ = base_snapshot.Clone();
 #if BUILDFLAG(IS_WIN)
   if (!texture_view_) {
-    cached_snapshot_.Set("windowTranslucent", false);
+    cached_snapshot_->Set("windowTranslucent", false);
   }
 #endif
   PushCachedSnapshotLocked(/*force_push=*/false);

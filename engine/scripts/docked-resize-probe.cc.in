@@ -57,9 +57,10 @@ struct GestureEvent {
 namespace zan {
 struct ZanShellView {
   int w = 0;
-  bool visible = true, floating = false;
+  bool visible = true, floating = false, push_active = false;
   bool GetVisible() const { return visible; }
   bool flyout_layout_active() const { return floating; }
+  bool sidebar_push_active() const { return push_active; }
   int width() const { return w; }
 };
 }

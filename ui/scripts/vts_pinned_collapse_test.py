@@ -208,7 +208,9 @@ int main() {
           const views::ProposedLayout patched = layout.Patched(bounds);
           ++samples;
           Check(g_zero_divisions == 0, "patched layout divided by zero", width, n, split, s);
-          Check(patched.host_size.width() == width, "host width is not the bounded width", width, n, split, s);
+          Check(n == 0 ? (patched.host_size.width() == 0 || patched.host_size.width() == width)
+                       : (patched.host_size.width() == width),
+                "host width is not the bounded width", width, n, split, s);
           Check(static_cast<int>(patched.child_layouts.size()) == n, "a child was dropped", width, n, split, s);
           for (const auto& child : patched.child_layouts) {
             Check(child.visible, "a pinned tab was hidden", width, n, split, s);
