@@ -38,6 +38,9 @@ clang "${flags[@]}" -I"$host/remote" ui/scripts/remote_host_test.m "$host/wire/i
 clang "${flags[@]}" -Iui/deps/invar/packages/host_remote/native ui/scripts/remote_invoke_test.m \
   -Wl,-dead_strip -framework AppKit -framework Foundation -o "$tmp/invoke"
 "$tmp/invoke"
+clang "${flags[@]}" -Iui/deps/invar/packages/host_remote/native ui/scripts/remote_card_test.m \
+  -Wl,-dead_strip -framework AppKit -framework Foundation -o "$tmp/card"
+"$tmp/card"
 clang "${flags[@]}" ui/scripts/remote_reentry_test.m -framework AppKit -framework Foundation -o "$tmp/reentry"
 "$tmp/reentry" "$lib"
 clang "${flags[@]}" ui/scripts/remote_little_zan_test.m -framework AppKit -framework Foundation -o "$tmp/bar"

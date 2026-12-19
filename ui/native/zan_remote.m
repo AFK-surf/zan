@@ -11,6 +11,7 @@
 @property double scale;
 @property BOOL overlay;
 @property ZanRemoteRegion region;
+@property ZanRemoteRegion highWaterRegion;
 @end
 @implementation ZanRemoteBox
 - (NSView *)hitTest:(NSPoint)p {
@@ -69,16 +70,39 @@ void zan_remote_card(int wid, double x, double y, double w, double h, int alpha,
                      double left, double top, double right, double bottom) {
   if (wid <= 0 || wid >= ZAN_MAX_SURFACES) return;
   ZanRemoteBox *box = boxes[wid];
+  if (!box) return;
   box.region = (ZanRemoteRegion){0};
-  if (!(w > 0 && h > 0) || !isfinite(x) || !isfinite(y) || !isfinite(w) || !isfinite(h)) return;
-  if (!isfinite(left) || !isfinite(top) || !isfinite(right) || !isfinite(bottom) ||
-      left < 0 || top < 0 || right < 0 || bottom < 0) return;
+  if (!(w > 0 && h > 0) || !isfinite(x) || !isfinite(y) || !isfinite(w) || !isfinite(h) ||
+      !isfinite(left) || !isfinite(top) || !isfinite(right) || !isfinite(bottom) ||
+      left < 0 || top < 0 || right < 0 || bottom < 0) {
+    box.highWaterRegion = (ZanRemoteRegion){0};
+    return;
+  }
   double scale = box.scale;
-  if (!(scale > 0) || !isfinite(scale)) return;
+  if (!(scale > 0) || !isfinite(scale)) {
+    box.highWaterRegion = (ZanRemoteRegion){0};
+    return;
+  }
   ZanRemoteRegion r = {.shade = alpha};
-  if (card_axis(x - left, x + w + right, box.layout.width, scale, &r.x, &r.width) &&
-      card_axis(y - top, y + h + bottom, box.layout.height, scale, &r.y, &r.height))
-    box.region = r;
+  if (!card_axis(x - left, x + w + right, box.layout.width, scale, &r.x, &r.width) ||
+      !card_axis(y - top, y + h + bottom, box.layout.height, scale, &r.y, &r.height)) {
+    box.highWaterRegion = (ZanRemoteRegion){0};
+    return;
+  }
+  if (alpha != 0) {
+    box.highWaterRegion = (ZanRemoteRegion){0};
+  } else {
+    ZanRemoteRegion prev = box.highWaterRegion;
+    if (prev.width > 0 && prev.height > 0 && prev.shade == 0 &&
+        r.x == prev.x && r.y == prev.y && r.width == prev.width &&
+        r.height < prev.height &&
+        (double)r.y + (double)prev.height <= box.layout.height) {
+      r.height = prev.height;
+    } else {
+      box.highWaterRegion = r;
+    }
+  }
+  box.region = r;
 }
 
 void *zan_remote_parent(void) { return (__bridge void *)parent; }
@@ -178,6 +202,9 @@ static int resize_region(int sid, double w, double h, double scale, ZanRemoteReg
   if (rc != IV_OK) {
     zan_diag_remote(sid, ZAN_DIAG_RESIZE_FAILED, rc, 0);
     return 0;
+  }
+  if (box.layout.width != w || box.layout.height != h || box.scale != target.scale) {
+    box.highWaterRegion = (ZanRemoteRegion){0};
   }
   box.layout = NSMakeSize(w, h);
   box.scale = target.scale;

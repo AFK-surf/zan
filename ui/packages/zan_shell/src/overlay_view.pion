@@ -495,6 +495,25 @@ fn ov_omni_active_matches(store : SidebarStore, trimmed : String) -> Array[OmniM
   }
 }
 
+/// Display-only matches for the omnibox dropdown rows. Preserves the previous
+/// frame's matches while a newer query is in flight within the same active
+/// omnibox session (`0 < res_seq < omnibox_req_seq`) so the card does not
+/// collapse and re-expand on every keystroke. Inline autocomplete and Enter
+/// submission continue to use `ov_omni_active_matches`.
+fn ov_omni_display_matches(store : SidebarStore, trimmed : String) -> Array[OmniMatchItem] {
+  let active = ov_omni_active_matches(store, trimmed)
+  if active.length() > 0 {
+    return active
+  }
+  let res_seq = store.omnibox_result_seq.get()
+  let matches = store.omnibox_matches.get()
+  if trimmed != "" && store.omnibox_active.v && res_seq > 0 && res_seq < store.omnibox_req_seq.v {
+    matches
+  } else {
+    []
+  }
+}
+
 /// Chromium's matches with its default match (`matches[0]`, what Enter does) kept first,
 /// then the person's own (sites visited, bookmarked or typed, and the calculator), then
 /// the engine's searches and suggestions, each group in Chromium's order.
@@ -640,7 +659,7 @@ fn ov_build_omnibox_base_for_query(
   // `Tripo`) once.
   // With nothing typed, the sites the person visits (Zen's empty panel) and none of their past searches when
   // the engine gives any (a calculator answer is not a site); an engine that gives no site still shows its searches.
-  let matches = ov_omni_own_first(ov_omni_active_matches(store, trimmed))
+  let matches = ov_omni_own_first(ov_omni_display_matches(store, trimmed))
   let mut sites_only = false
   for m in matches {
     let c = ov_omni_category_from_wire(m.category)
