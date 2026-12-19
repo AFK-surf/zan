@@ -160,6 +160,10 @@ class DesktopInput:
         self.mouse(self.row_point(node), Q.kCGMouseButtonRight,
                    Q.kCGEventMouseMoved, Q.kCGEventRightMouseDown, Q.kCGEventRightMouseUp)
 
+    def context_menu_at(self, position):
+        self.mouse(position, Q.kCGMouseButtonRight,
+                   Q.kCGEventMouseMoved, Q.kCGEventRightMouseDown, Q.kCGEventRightMouseUp)
+
     def drag(self, start, end, *, steps=8):
         self.require_own_point(start)
         self.require_own_point(end)

@@ -121,7 +121,7 @@ test "Library Spaces columns: a press goes to the Space and closes the Library; 
   })
 }
 
-test "Library Spaces columns: … and a secondary press open the Space's menu; its theme (another Space gone to first), Delete Space asked again, never the last one" {
+test "Library Spaces columns: … and a secondary press open the Space's menu; its theme (another Space gone to first), Delete Space asked in the window's dialog, never the last one" {
   with_zan_test_globals(fn() {
     let calls : Array[String] = []
     let store = lib_cols_store(5805, calls)
@@ -152,23 +152,14 @@ test "Library Spaces columns: … and a secondary press open the Space's menu; i
     store.apply_snapshot(lib_cols_snapshot(1280, 240, "sp-b"))
     t.run_for(100.0)
     debug_assert(calls.length() == 2 && calls[1] == "openCommandOverlay:" + json_obj_overlay("spaceTheme", "all"), "its theme once it is shown: " + calls.join(","))
-    // Delete Space: asked again in the menu, Cancel leaves it, the second press deletes.
+    // Delete Space: the menu closes and the window's dialog is asked for, nothing deleted by the menu itself.
     calls.clear()
     t.click(view::Role::Button, label="More for Space Home")
     t.run_for(300.0)
     t.click(view::Role::Button, label="Delete Space")
-    t.run_for(200.0)
-    debug_assert(calls.length() == 0 && t.find("“Home” and its tabs and folders will be deleted.") is Some(_), "asked again, nothing sent: " + calls.join(","))
-    t.click(view::Role::Button, label="Cancel")
     t.run_for(300.0)
-    debug_assert(calls.length() == 0 && t.query(view::Role::Menu, label="Space") is None, "Cancel: closed, nothing sent")
-    t.click(view::Role::Button, label="More for Space Home")
-    t.run_for(300.0)
-    t.click(view::Role::Button, label="Delete Space")
-    t.run_for(200.0)
-    t.click(view::Role::Button, label="Delete Home")
-    t.run_for(300.0)
-    debug_assert(calls == ["deleteSpace:" + json_obj_str("id", "sp-a")], "deleted on the second press: " + calls.join(","))
+    debug_assert(calls == ["openCommandOverlay:" + json_obj_overlay(ZAN_SPACE_DELETE_INTENT, "all")], "the dialog asked for: " + calls.join(","))
+    debug_assert(t.query(view::Role::Menu, label="Space") is None && zan_space_delete_ask.get().2 == "sp-a", "the menu closed, the ask waiting on the Space")
     t.dispose()
   })
 }

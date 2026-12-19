@@ -1,0 +1,137 @@
+///| The one confirmation a destructive act asks for over the window (Arc's "Delete your Space?" alert): a card in the
+///| middle of the window over a dimmed page, what goes and what goes with it, then Cancel (`esc`) and the red act
+///| (`↵`) at its trailing foot. Modal: Escape, Cancel and a press outside it call it off, Return runs the act (the
+///| keys land on it as it opens), nothing under it takes input while it is open.
+
+import "dmath"
+import "headless"
+import "lg"
+import "signals"
+import "ui"
+import "view"
+
+///| As wide as it is, where the window lets it be (16pt kept from either edge).
+pub let SHELL_CONFIRM_W : Double = 400.0
+
+///| The red of a destructive act that is filled (`shell_danger_btn`'s: white words at 4.5:1 or more, hovered and pressed).
+fn confirm_danger_ground(dark : Bool) -> Int64 {
+  if dark { 0xC41E1EFFL } else { 0xB91C1CFFL }
+}
+
+///| One of its two buttons: 32pt tall, its words then the key that presses it as a quiet cap. `danger`: the act, filled
+///| red with white words; else Cancel, a quiet raised face.
+fn confirm_btn(parent : view::View, label : () -> String, words : String, cap : String, on_press : () -> Unit, danger~ : Bool = false) -> view::View {
+  headless::button(parent, label, fn(_e) -> Unit { on_press() }, fn(b : view::View, btn : headless::Button) -> Unit {
+    let hover_t = shell_fade(b, fn() { btn.hovered() && !btn.pressed() })
+    let press_t = shell_fade(b, fn() { btn.pressed() }, duration_ms=MO_PRESS_MS)
+    b
+    .row(true)
+    .lines_up(Some(view::Along::Middle))
+    .gap(SP_8)
+    .height(SP_32)
+    .padding((SP_12, SP_0, SP_8, SP_0))
+    .shrink(0.0)
+    .radius(SP_8)
+    .focus_ring(view::Live::By(fn() {
+      let t = ui::tree_theme()
+      Some((t.focus_w, t.focus_gap, lg::surface_in(b).accent))
+    }))
+    .ground(view::Live::By(fn() {
+      let d = lg::is_dark_in(b)
+      if danger {
+        let lit = shell_mix(confirm_danger_ground(d), 0xFFFFFFFFL, 0.12 * hover_t())
+        shell_mix(lit, 0x000000FFL, 0.14 * press_t())
+      } else {
+        let base = if d { 0xFFFFFF14L } else { 0xFFFFFFFFL }
+        lg::over(base, lg::alpha(lg::surface_for(d).row_hover, dmath::max(hover_t(), press_t())))
+      }
+    }))
+    .edge(view::Live::By(fn() {
+      if danger { (0.0, 0L) } else { (1.0, if lg::is_dark_in(b) { 0xFFFFFF22L } else { 0x00000020L }) }
+    })) |> ignore
+    shell_press(b, fn() { btn.pressed() })
+    let _ = <ui::Text in={b} size={TX_BODY} weight={500} color_by=>{if danger { 0xFFFFFFFFL } else { lg::surface_in(b).ink }} text={words} />
+    b.box(fn(k : view::View) -> Unit {
+      k
+      // (8pt in from the button's end and its edges, clear of its 8pt corner)
+      .height(SP_16)
+      .min_width(SP_16)
+      .padding((SP_4, SP_0, SP_4, SP_0))
+      .shrink(0.0)
+      .radius(SP_4)
+      .center()
+      .points(false)
+      .ground(view::Live::By(fn() { if danger { 0x00000038L } else { sk_fill(lg::is_dark_in(k)) } })) |> ignore
+      let _ = <ui::Text in={k} size={10.5} weight={600} color_by=>{if danger { 0xFFFFFFFFL } else { sk_ink_soft(lg::is_dark_in(k)) }} text={cap} />
+    }) |> ignore
+  })
+}
+
+///| The confirmation in `root` (a layer over all of its window), there while `open` says: `title` (what is asked) over
+///| `text` (what goes with it), Cancel and the act `act_words` (said as `act_label`, Cancel as `cancel_label`).
+///| `on_cancel` as Escape, Cancel or a press outside calls it off, `on_confirm` as the act is pressed (or Return): each
+///| is to make `open` false. It comes in over MO_DIALOG_MS from MO_DIALOG_SCALE and goes over MO_DIALOG_OUT_MS, taking
+///| no press on its way out.
+pub fn shell_confirm_dialog(
+  root : view::View,
+  open : () -> Bool,
+  title : () -> String,
+  text : () -> String,
+  act_label : () -> String,
+  on_confirm : () -> Unit,
+  on_cancel : () -> Unit,
+  dark_by~ : () -> Bool,
+  act_words~ : String = "Delete",
+  cancel_label~ : () -> String = fn() { "Cancel" },
+) -> Unit {
+  root.show(open, leave=MO_DIALOG_OUT_MS, fn(layer : view::View) -> Unit {
+    layer.over_at((Some(SP_0), Some(SP_0), Some(SP_0), Some(SP_0))) |> ignore
+    lg::provide_dark_by(layer, fn() { Some(dark_by()) })
+    let reveal = shell_reveal(layer, true, enter_ms=MO_DIALOG_MS, exit_ms=MO_DIALOG_OUT_MS, from_scale=MO_DIALOG_SCALE)
+    let cancel = shell_closes(layer, on_cancel)
+    let confirm = shell_closes(layer, on_confirm)
+    let card_w = fn() -> Double {
+      let ww = layer.window_w()
+      if ww > 0.0 { dmath::min(SHELL_CONFIRM_W, dmath::max(SP_128, ww - 2.0 * SP_16)) } else { SHELL_CONFIRM_W }
+    }
+    layer.box(fn(scrim : view::View) -> Unit {
+      scrim
+      .over_at((Some(SP_0), Some(SP_0), Some(SP_0), Some(SP_0)))
+      .points(true)
+      .ground(view::Live::By(fn() { lg::alpha(if dark_by() { 0x00000066L } else { 0x0000002EL }, reveal.progress_on(scrim)) })) |> ignore
+    }) |> ignore
+    let body = layer.box(fn(b : view::View) -> Unit {
+      b.over_at((Some(SP_0), Some(SP_0), Some(SP_0), Some(SP_0))).center() |> ignore
+    })
+    let _ = headless::dialog(
+      body,
+      title,
+      fn() { open() && !layer.leaving() },
+      cancel,
+      fn(dlg : view::View, _d : headless::Dialog) -> Unit {
+        dlg.width(view::Live::By(fn() { Some(card_w()) })) |> ignore
+        reveal.grows(dlg)
+        let rests = fn() -> (Double, Double) {
+          let h = match dlg.laid_size_told() { Some((_, lh)) => lh; None => SP_0 }
+          ((dlg.window_w() - card_w()) / 2.0, (dlg.window_h() - h) / 2.0)
+        }
+        let _ = shell_palette_panel(dlg, card_w, fn(card : view::View) -> Unit {
+          card.padding((SP_20, SP_20, SP_20, SP_16)).gap(SP_6) |> ignore
+          let _ = <ui::Text in={card} size={TX_CALLOUT} weight={600} lines={2} wrap color_by=>{lg::surface_in(card).ink} text_by=>{title()} />.allow_ellipsis(true)
+          let _ = <ui::Text in={card} size={TX_BODY} lines={3} wrap color_by=>{lg::surface_in(card).ink_secondary} text_by=>{text()} />
+          card.box(fn(foot : view::View) -> Unit {
+            foot.row(true).lines_up(Some(view::Along::Middle)).lies_along(view::Lies::End).gap(SP_8).margin((SP_0, SP_12, SP_0, SP_0)) |> ignore
+            let _ = confirm_btn(foot, cancel_label, "Cancel", "esc", cancel)
+            let _ = confirm_btn(foot, act_label, act_words, "↵", confirm, danger=true)
+          }) |> ignore
+        }, rests=rests, radius=SP_16, dark_by=dark_by, enters=fn() { (SP_0, SP_0, reveal.scale_on(dlg)) }, deep=true)
+      },
+      kind=headless::DialogKind::AlertDialog,
+      description=text,
+      modal=true,
+      close_on_escape=true,
+      close_on_outside=true,
+      first_takes=fn(s : view::Said) -> Bool { s.label == signals::untracked(act_label) },
+    )
+  })
+}

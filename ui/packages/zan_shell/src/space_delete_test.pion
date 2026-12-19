@@ -1,0 +1,123 @@
+// Delete Space asked again (space_delete.pion) on the mock host: the window's overlay, opened for a Space this window
+// asked about, shows the dialog in the middle of the window in place of the Command Bar; Cancel, Escape and a press
+// outside send nothing but the overlay's close, Delete (and Return) sends `deleteSpace` once.
+
+import "lg"
+import "shell_ui"
+import "ui"
+import "view"
+
+fn sdx_snapshot(spaces~ : Int = 2, name~ : String = "Work") -> SidebarSnapshot {
+  let sp : Array[String] = []
+  for i in 0..<spaces { sp.push("{\"id\":\"s\{i}\",\"name\":\"\{if i == 0 { name } else { "Home \{i}" }}\",\"profileId\":\"Default\"}") }
+  parse_snapshot_json("{\"windowId\":\"w-del\",\"sidebarWidth\":240,\"activeProfileId\":\"Default\",\"activeSpaceId\":\"s0\",\"spaces\":[" + sp.join(",") + "]," +
+    "\"profiles\":[{\"id\":\"Default\",\"name\":\"Personal\",\"active\":true}]}")
+}
+
+/// The overlay of window `w-del` as the host opens it for the ask (`intent`: what the host made of it), `sid` asked about.
+fn sdx_open(calls : Array[String], w~ : Double = 1280.0, intent~ : String = "command", sid~ : String = "s0", name~ : String = "Work") -> (SidebarStore, ui::Tester) {
+  let store = SidebarStore::new(5701, fn(m : String, p : String) { calls.push(m + ":" + p) }, fn(_, _, _, _) { () })
+  store.apply_snapshot(sdx_snapshot(name~))
+  let t = ui::Tester::tree(fn(root) { build_overlay_view(root, store) }, w=w, h=800.0, theme=lg::ui_theme, fanout_limit=64)
+  t.draw()
+  zan_ask_delete_space(store, sid)
+  store.apply_overlay_only(OverlayState::{ open: true, seq: 1, intent: intent, ov_scope: "all", initial_query: "", anchor: PopupRect::empty() })
+  t.run_for(400.0)
+  calls.clear()
+  (store, t)
+}
+
+test "delete space dialog: in the middle of the window in place of the Command Bar, its words and its two buttons, in both appearances and a narrow window" {
+  with_zan_test_globals(fn() {
+    for intent in ["command", ZAN_SPACE_DELETE_INTENT] {
+      for w in [1280.0, 360.0] {
+        let calls : Array[String] = []
+        let (store, t) = sdx_open(calls, w=w, intent=intent)
+        debug_assert(zan_space_delete_on(store) && !ov_is_command_bar(store), "the dialog's, not the Command Bar's")
+        debug_assert(t.query(view::Role::TextField, label="Command Bar") is None, "no Command Bar under it")
+        let (dx, dy, dw, dh) = t.get(view::Role::AlertDialog, label="Delete “Work” Space?").rect
+        let want_w = shell_ui::SHELL_CONFIRM_W.min(w - 32.0)
+        debug_assert(dw == want_w && (dx + dw / 2.0 - w / 2.0).abs() < 0.6 && (dy + dh / 2.0 - 400.0).abs() < 0.6, "centered at \{w}: \{dx},\{dy} \{dw}x\{dh}")
+        debug_assert(t.find("This will delete all the tabs and folders inside it.") is Some(_), "what goes with it")
+        // (Cancel then Delete at the trailing foot, level, 8pt apart, 20pt in from the card's edge)
+        let c = t.get(view::Role::Button, label="Cancel Delete Space").rect
+        let d = t.get(view::Role::Button, label="Confirm Delete Space Work").rect
+        debug_assert(c.1 == d.1 && c.3 == 32.0 && d.3 == 32.0 && (d.0 - (c.0 + c.2) - 8.0).abs() < 0.01 && (dx + dw - (d.0 + d.2) - 20.0).abs() < 0.01, "the buttons: cancel \{c.0},\{c.1} \{c.2}x\{c.3}, delete \{d.0},\{d.1} \{d.2}x\{d.3}")
+        // (the keys land on Delete as it opens: Return runs it)
+        debug_assert((match t.focused() { Some(n) => n.label, None => "" }) == "Confirm Delete Space Work", "Delete has the keys")
+        t.assert_shadow_clip(sigma=2.5, include_viewport=true, label="space-delete-\{w}")
+        debug_assert(t.contrast_faults().length() == 0, "light contrast: " + t.contrast_faults().join("; "))
+        lg::set_dark(Some(true))
+        t.draw()
+        debug_assert(t.contrast_faults().length() == 0, "dark contrast: " + t.contrast_faults().join("; "))
+        lg::set_dark(Some(false))
+        debug_assert(t.fanout_faults().length() == 0, "no signal feeds more than 64: " + t.fanout_faults().join("; "))
+        t.dispose()
+      }
+    }
+  })
+}
+
+test "delete space dialog: Cancel, Escape and a press outside close it with nothing deleted; Delete and Return delete once" {
+  with_zan_test_globals(fn() {
+    for action in ["Cancel", "Escape", "Outside", "Delete", "Return"] {
+      let calls : Array[String] = []
+      let (store, t) = sdx_open(calls)
+      if action == "Cancel" { t.click(view::Role::Button, label="Cancel Delete Space") }
+      else if action == "Escape" { t.key(ui::key_escape) }
+      else if action == "Outside" { t.tap(40.0, 40.0) }
+      else if action == "Delete" { t.click(view::Role::Button, label="Confirm Delete Space Work") }
+      else { t.key(ui::key_enter) }
+      t.run_for(50.0)
+      let expected = if action == "Delete" || action == "Return" { "deleteSpace:{\"id\":\"s0\"},overlayClose:{}" } else { "overlayClose:{}" }
+      debug_assert(calls.join(",") == expected, action + ": " + calls.join(","))
+      debug_assert(zan_space_delete_ask.get().2 == "" && !zan_space_delete_on(store), action + ": the ask answered")
+      // (it takes no press on its way out, and is gone once the host closes the overlay)
+      t.run_for(400.0)
+      debug_assert(t.query(view::Role::AlertDialog, label="Delete “Work” Space?") is None, action + ": gone")
+      store.apply_overlay_only(OverlayState::closed())
+      t.run_for(100.0)
+      // (the Command Bar opened later is the Command Bar)
+      store.apply_overlay_only(OverlayState::{ open: true, seq: 2, intent: "command", ov_scope: "all", initial_query: "", anchor: PopupRect::empty() })
+      t.run_for(300.0)
+      debug_assert(ov_is_command_bar(store), action + ": the Command Bar is its own again")
+      t.dispose()
+    }
+  })
+}
+
+test "delete space dialog: an ask goes with the overlay it was shown in, with its Space, and never stands in another window" {
+  with_zan_test_globals(fn() {
+    // The overlay closed by the host under it (the window lost, another overlay asked for): the ask is dropped.
+    let calls : Array[String] = []
+    let (store, t) = sdx_open(calls)
+    store.apply_overlay_only(OverlayState::closed())
+    t.run_for(300.0)
+    debug_assert(zan_space_delete_ask.get().2 == "" && calls.length() == 0, "closed under it: dropped, nothing sent: " + calls.join(","))
+    t.dispose()
+    // Opened anew for something else (a new seq): the Command Bar, not the dialog.
+    let (store, t) = sdx_open(calls)
+    store.apply_overlay_only(OverlayState::{ open: true, seq: 2, intent: "command", ov_scope: "all", initial_query: "", anchor: PopupRect::empty() })
+    t.run_for(300.0)
+    debug_assert(zan_space_delete_ask.get().2 == "" && ov_is_command_bar(store) && calls.length() == 0, "opened anew: the Command Bar: " + calls.join(","))
+    t.dispose()
+    // Its Space deleted elsewhere, or the last one left: dropped.
+    let (store, t) = sdx_open(calls)
+    store.apply_snapshot(sdx_snapshot(spaces=1))
+    t.run_for(300.0)
+    debug_assert(zan_space_delete_ask.get().2 == "" && !zan_space_delete_on(store), "the last Space is never asked about")
+    t.dispose()
+    // Another window's ask: this window's Command Bar is untouched.
+    let (store, t) = sdx_open(calls)
+    zan_space_delete_ask.set(("w-other", 9, "s0"))
+    t.run_for(300.0)
+    debug_assert(!zan_space_delete_on(store) && ov_is_command_bar(store), "another window's ask is not this one's")
+    t.dispose()
+    // A long name: the title wraps inside the card, the buttons stay at its foot.
+    let (_, t) = sdx_open(calls, name="Quarterly Planning and Research Notes for the Whole Design Team 2027")
+    let (dx, _, dw, _) = t.get(view::Role::AlertDialog, label="Delete “Quarterly Planning and Research Notes for the Whole Design Team 2027” Space?").rect
+    for d in t.drawn() { if d.words != "" { debug_assert(d.x >= dx && d.x + d.w <= dx + dw + 0.01, "inside the card: " + d.words) } }
+    debug_assert(t.contrast_faults().length() == 0, "long name contrast: " + t.contrast_faults().join("; "))
+    t.dispose()
+  })
+}
