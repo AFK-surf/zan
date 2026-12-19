@@ -59,10 +59,11 @@ test "space menu: a secondary press on the list's empty end opens the Space's me
       let manage_r = t.get(view::Role::Button, label="Manage Spaces…").rect
       let delete_r = t.get(view::Role::Button, label="Delete Space").rect
       let mut rules = 0
+      let inset = CTX_CARD_PAD + 8.0
       for d in t.drawn() {
         if d.h == 1.0 && d.y > py && d.y < py + ph && d.w > pw / 2.0 {
           rules += 1
-          debug_assert(d.x == px && d.w == pw, "divider edge to edge: \{d.x} \{d.w} vs \{px} \{pw}")
+          debug_assert(d.x == px + inset && d.w == pw - 2.0 * inset, "divider inset symmetrically: \{d.x} \{d.w} vs \{px} \{pw}")
           debug_assert(d.y >= manage_r.1 + manage_r.3 - 0.5 && d.y <= delete_r.1 + 0.5, "divider lies between Manage Spaces… and Delete Space: y=\{d.y}")
         }
       }

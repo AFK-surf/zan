@@ -1273,9 +1273,8 @@ fn sidebar_find_fitem(store : SidebarStore, raw_id : String) -> Option[(String, 
   }
 }
 
-/// The sidebar's menus' row: Arc's and Zen's menus give each row room (Arc's at about 34-36pt at the sidebar's
-/// type size), the icon and the words in the ink, a 12pt corner inside the card's 20pt.
-let CTX_ROW_H : Double = 34.0
+/// The sidebar's menus' row: compact system-style density (24pt tall, 8pt concentric corner inside the 12pt glass card).
+let CTX_ROW_H : Double = 24.0
 
 /// The height of a menu's short list of rows 1pt apart (Move to Folder, Move to Space): every row while there are five
 /// or fewer, else five and it scrolls; never less than one row.
@@ -1284,11 +1283,16 @@ fn ctx_sub_list_h(n : Int) -> Double {
 }
 
 /// The space above and below a menu's dividers.
-let CTX_DIVIDER_SPACE : Double = 5.0
+let CTX_DIVIDER_SPACE : Double = 2.5
 
-/// The menu card's inset round its rows: its list reaches out over it at either side, its rows back in by it, so a
-/// divider runs from the card's one edge to the other.
-let CTX_CARD_PAD : Double = 8.0
+/// The menu card's inset round its rows (compact macOS NSMenu padding; 12 - 4 = 8 concentric with row corners).
+let CTX_CARD_PAD : Double = 4.0
+
+/// The menu card's outer corner radius (12pt: matches system NSMenu corners and the lg corner ladder [28, 20, 12]).
+let CTX_CARD_R : Double = 12.0
+
+/// The menu row's inner corner radius (exact concentricity: CTX_CARD_R - CTX_CARD_PAD = 8pt, linked via CornerOf::Follow).
+let CTX_ROW_R : Double = 8.0
 
 /// The active Space's own color for the menus it opens (the lit row's wash and the shortcuts; the dividers stay neutral), None for Paper (no color of its own: the menus keep the neutral ink) or before a Space is known. The
 /// same color the frame takes (`zan_space_preset_at`: the n-th Space of the Profile, the first on Paper).
@@ -1314,12 +1318,13 @@ fn zan_menu_hue_on(hue : Int64, dark : Bool) -> Int64 {
   if dark { shell_ui::shell_mix(hue, 0xFFFFFFFFL, 0.25) } else { hue }
 }
 
-/// A lit row's ground: the Space color's soft wash (Arc), or the ink's 9% where the Space has none.
+/// A lit row's ground over the glass card: clear at rest so the Liquid Glass backdrop shows through, and a soft
+/// translucent wash while hovered or focused (Space tint when colored, neutral ink wash on Paper).
 fn zan_menu_row_ground(hue : Option[Int64], dark : Bool, lit : Double) -> Int64 {
-  let ground = sidebar_menu_ground_for(dark)
+  if lit <= 0.001 { return 0L }
   match hue {
-    Some(h) => lg::over(ground, lg::alpha(zan_menu_hue_on(h, dark), (if dark { 0.26 } else { 0.18 }) * lit))
-    None => lg::over(ground, lg::alpha(lg::surface_for(dark).ink, 0.09 * lit))
+    Some(h) => lg::alpha(zan_menu_hue_on(h, dark), (if dark { 0.26 } else { 0.18 }) * lit)
+    None => lg::alpha(lg::surface_for(dark).ink, (if dark { 0.12 } else { 0.09 }) * lit)
   }
 }
 
@@ -1342,16 +1347,19 @@ fn zan_menu_divider(dark : Bool) -> Int64 {
 /// the secondary ink where the Space has no color.
 fn zan_menu_key_ink(hue : Option[Int64], dark : Bool) -> Int64 {
   match hue {
-    None => lg::surface_for(dark).ink_secondary
+    None => if dark { 0xC7C7CCFFL } else { lg::surface_for(false).ink_secondary }
     Some(h) => {
       let start = zan_menu_hue_on(h, dark)
       let toward = if dark { 0xFFFFFFFFL } else { 0x000000FFL }
-      let rest = zan_menu_row_ground(hue, dark, 0.0)
-      let lit = zan_menu_row_ground(hue, dark, 1.0)
+      let base = sidebar_menu_ground_for(dark)
+      let glass_worst = if dark { 0x6E5862FFL } else { 0xDFDCD8FFL }
+      let rest = lg::over(base, zan_menu_row_ground(hue, dark, 0.0))
+      let lit = lg::over(base, zan_menu_row_ground(hue, dark, 1.0))
+      let lit_glass = lg::over(glass_worst, zan_menu_row_ground(hue, dark, 1.0))
       let mut k = 0
       while k <= 20 {
         let c = shell_ui::shell_mix(start, toward, k.to_double() * 0.05)
-        if ui::contrast_ratio(c, rest) >= 4.6 && ui::contrast_ratio(c, lit) >= 4.6 { return c }
+        if ui::contrast_ratio(c, rest) >= 4.6 && ui::contrast_ratio(c, lit) >= 4.6 && ui::contrast_ratio(c, glass_worst) >= 4.6 && ui::contrast_ratio(c, lit_glass) >= 4.6 { return c }
         k += 1
       }
       toward
@@ -1370,23 +1378,29 @@ fn sidebar_ctx_divider(parent : view::View) -> Unit {
     let _ = sep
     .height(view::Live::Is(Some(1.0)))
     .rigid()
-    // (edge to edge across the card: out over the rows' inset)
-    .margin(view::Live::Is((0.0 - CTX_CARD_PAD, CTX_DIVIDER_SPACE, 0.0 - CTX_CARD_PAD, CTX_DIVIDER_SPACE)))
+    // (inset horizontally like system NSMenu dividers so the glass rim stays unbroken)
+    .margin(view::Live::Is((8.0, CTX_DIVIDER_SPACE, 8.0, CTX_DIVIDER_SPACE)))
     .ground(view::Live::By(fn() { zan_menu_divider(lg::is_dark_in(sep)) }))
   })
 }
 
-/// Zen's panel ground (`--arrowpanel-background`): #F4F4F4 / #1F1F1F.
+/// Zen's panel ground (`--arrowpanel-background`): #F4F4F4 / #1F1F1F (solid-glass fallback).
 fn sidebar_menu_ground_for(dark : Bool) -> Int64 {
   if dark { 0x1F1F1FFFL } else { 0xF4F4F4FFL }
+}
+
+/// Subtle translucent veil over `lg::liquid_panel_glass` (as Settings' `sp_nav_veil_for`): keeps
+/// macOS NSMenu-grade frosting and >= 4.5:1 text contrast over bright white pages or colored cards.
+fn zan_menu_glass_veil(dark : Bool) -> Int64 {
+  if dark { 0x1A1A1E88L } else { 0xF7F7FA78L }
 }
 
 /// How a row of the sidebar's menus looks: `lit` while a pointer is on it or it is pressed (or,
 /// in a keyboard menu, the keys are on it).
 /// The ink of a menu row that destroys something: the danger red, deep enough in light and light enough in dark to
-/// read at 4.5:1 on every menu ground (the Library's grey ones included: #E1E1E1, #323232).
+/// read at 4.5:1 on every menu ground (the Library's glass over colored cards included).
 fn zan_menu_danger_ink(dark : Bool) -> Int64 {
-  if dark { 0xFF7B72FFL } else { 0xB91C1CFFL }
+  if dark { 0xFF9A92FFL } else { 0xB91C1CFFL }
 }
 
 fn sidebar_ctx_row_look(
@@ -1408,17 +1422,17 @@ fn sidebar_ctx_row_look(
     .row(view::Live::Is(true))
     .lines_up(view::Live::Is(Some(view::Along::Middle)))
     .height(view::Live::Is(Some(CTX_ROW_H)))
-    .padding(view::Live::Is((10.0, 0.0, 10.0, 0.0)))
-    .gap(view::Live::Is(10.0))
-    .radius(view::Live::Is(12.0))
+    .padding(view::Live::Is((8.0, 0.0, 8.0, 0.0)))
+    .gap(view::Live::Is(6.0))
     .rigid()
     .ground(view::Live::By(fn() { zan_menu_row_ground(zan_menu_hue_ctx.get(b), lg::is_dark_in(b), hover_t()) }))
     // The scroller clips at the row edges. Paint keyboard focus inside the row's own rounded face.
     .focus_ring(view::Live::By(fn() { Some((2.0, 0.0, lg::surface_in(b).accent)) }))
     .ring_inset(true)
+    shell_ui::shell_link_concentric(b, CTX_CARD_R, CTX_CARD_PAD)
     let _ = b.box(fn(ic : view::View) -> Unit {
-      let _ = ic.width(view::Live::Is(Some(18.0))).height(view::Live::Is(Some(18.0))).rigid().center().points(view::Live::Is(false))
-      let _ = shell_ui::shell_icon_by(ic, icon_by, size=shell_ui::IC_MD, color_by=fn() {
+      let _ = ic.width(view::Live::Is(Some(15.0))).height(view::Live::Is(Some(15.0))).rigid().center().points(view::Live::Is(false))
+      let _ = shell_ui::shell_icon_by(ic, icon_by, size=13.0, color_by=fn() {
         if off_by() { return zan_menu_off_ink(lg::is_dark_in(ic)) }
         match icon_ink { Some(f) => f(ic), None => own_ink(ic) }
       })
@@ -1427,8 +1441,8 @@ fn sidebar_ctx_row_look(
       let _ = lbl.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_width(view::Live::Is(Some(0.0))).clips(view::Live::Is(true)).points(view::Live::Is(false))
       let _ = <ui::Text
         in={lbl}
-        size={13.0}
-        weight={500}
+        size={shell_ui::TX_FOOTNOTE}
+        weight={400}
         lines={1}
         color_by=>{if off_by() { zan_menu_off_ink(lg::is_dark_in(lbl)) } else { own_ink(lbl) }}
         text_by=>{label_by()}
@@ -1454,8 +1468,8 @@ fn sidebar_ctx_row_look(
     match keys_by {
       Some(k_fn) => {
         b.show(fn() { k_fn() != "" }, at_once=true, fn(kr : view::View) -> Unit {
-          // (12pt in from the row's end, past its 12pt corner: the caps stand clear of its curve)
-          let _ = kr.rigid().points(view::Live::Is(false)).margin(view::Live::Is((0.0, 0.0, 2.0, 0.0)))
+          // (8pt row padding already clears the 8pt row corner; no extra right margin needed)
+          let _ = kr.rigid().points(view::Live::Is(false))
           shell_ui::sk_keys(kr, shell_ui::shell_shortcut_caps(signals::untracked(k_fn)), compact=true,
             ink_by=Some(fn(d) { if off_by() { zan_menu_off_ink(d) } else { zan_menu_key_ink(zan_menu_hue_ctx.get(kr), d) } }))
         })
@@ -1575,9 +1589,8 @@ fn zan_menu_zoom_row(
       let hover_t = shell_ui::shell_fade(b, fn() { (it.hovered() || it.pressed() || it.focus_shown()) && !off() })
       let _ = b
       .width(view::Live::Is(Some(w)))
-      .height(view::Live::Is(Some(26.0)))
-      // (4pt inside the row's 12pt corner: 8)
-      .radius(view::Live::Is(8.0))
+      .height(view::Live::Is(Some(20.0)))
+      .radius(view::Live::Is(6.0))
       .rigid()
       .center()
       .ground(view::Live::By(fn() { zan_menu_row_ground(zan_menu_hue_ctx.get(b), lg::is_dark_in(b), hover_t()) }))

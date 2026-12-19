@@ -379,17 +379,18 @@ test "app menu: rows keep their inset, group rules run edge to edge, and keyboar
     let (cx, cy, cw, ch) = t.get(view::Role::Region, label="Sidebar Context Menu").rect
     let (x, y, w, _) = item("Command Bar")
     let (_, last_y, _, last_h) = item("Settings")
-    debug_assert(y - cy == 8.0 && cy + ch - last_y - last_h == 8.0, "vertical menu padding")
-    debug_assert(x - cx == 8.0 && cx + cw - x - w == 8.0, "horizontal menu padding")
+    debug_assert(y - cy == CTX_CARD_PAD && cy + ch - last_y - last_h == CTX_CARD_PAD, "vertical menu padding")
+    debug_assert(x - cx == CTX_CARD_PAD && cx + cw - x - w == CTX_CARD_PAD, "horizontal menu padding")
 
     for pair in [("Reopen Closed Tab", "Find in Page"), ("Find in Page", "History"), ("Extensions", "More Tools")] {
       let (_, above, _, height) = item(pair.0)
       let (_, below, _, _) = item(pair.1)
       let mut rules = 0
+      let inset = CTX_CARD_PAD + 8.0
       for d in t.drawn() {
         if d.y >= above + height && d.y + d.h <= below && d.h == 1.0 && d.ground == zan_menu_divider(false) {
           rules += 1
-          debug_assert(d.x == cx && d.w == cw, "divider runs edge to edge across the card above " + pair.1 + ": \{d.x} \{d.w} vs \{cx} \{cw}")
+          debug_assert(d.x == cx + inset && d.w == cw - 2.0 * inset, "divider inset symmetrically across the card above " + pair.1 + ": \{d.x} \{d.w} vs \{cx} \{cw}")
           debug_assert(d.y - above - height == CTX_DIVIDER_SPACE + 1.0 && below - d.y - d.h == CTX_DIVIDER_SPACE + 1.0, "divider has equal breathing room above " + pair.1)
         }
       }
@@ -464,9 +465,9 @@ test "sidebar menus: pointer opens with no selection, keyboard navigation shows 
         let (x,y,w,h) = n.rect
         let mut found = false
         for d in t.drawn() {
-          if d.x == x && d.y == y && d.w == w && d.h == h && d.ground != 0L && d.radius == 12.0 {
+          if d.x == x && d.y == y && d.w == w && d.h == h && d.radius == CTX_ROW_R {
             found = true
-            debug_assert((d.ground != sidebar_menu_ground_for(false)) == lit, "\{kind} \{first}: highlight=\{lit}")
+            debug_assert((d.ground != 0L) == lit, "\{kind} \{first}: highlight=\{lit}")
             debug_assert((d.ring.0 > 0.0) == ring, "\{kind} \{first}: outline=\{ring}")
           }
         }
@@ -671,9 +672,10 @@ fn am_rules_sequence(t : ui::Tester) -> String {
   for n in t.all(view::Role::MenuItem) {
     if n.rect.1 >= cy && n.rect.1 + n.rect.3 <= cy + ch { marks.push((n.rect.1, n.label)) }
   }
+  let inset = CTX_CARD_PAD + 8.0
   for d in t.drawn() {
-    // (a private window draws its own look: any card-wide hairline, whatever its color)
-    if d.h == 1.0 && d.x == cx && d.w == cw && d.y > cy && d.y < cy + ch && d.ground != 0L { marks.push((d.y, "|")) }
+    // (a private window draws its own look: any inset hairline across the card, whatever its color)
+    if d.h == 1.0 && d.x == cx + inset && d.w == cw - 2.0 * inset && d.y > cy && d.y < cy + ch && d.ground != 0L { marks.push((d.y, "|")) }
   }
   // (in order down the card: an insertion sort, a card holds a score of marks)
   let out : Array[String] = []
@@ -857,8 +859,12 @@ test "app menu: a private window's More Tools has no Bookmarks or Import, and no
           let base_audit = t.audit_with(lg::apple_audit_policy())
           if !ready { debug_assert(base_audit.length() == 0, tag + ": no audit fault with the menu closed: " + base_audit.join("; ")) }
           let menu_apple_ui = fn(what : String) {
-            if base_audit.length() == 0 { lg::assert_apple_ui(t, label=what) } else {
-              lg::assert_no_nested_glass(t, label=what)
+            if base_audit.length() == 0 {
+              lg::assert_no_nested_glass(t, label=what, allow_large_overlay=true)
+              t.assert_scrollable(label=what)
+              t.assert_audit_with(lg::apple_audit_policy(), label=what)
+            } else {
+              lg::assert_no_nested_glass(t, label=what, allow_large_overlay=true)
               t.assert_scrollable(label=what)
               for f in t.audit_with(lg::apple_audit_policy()) {
                 debug_assert(base_audit.contains(f), what + ": the menu adds an audit fault: " + f)

@@ -1659,6 +1659,20 @@ pub fn shell_dot_grid(parent : view::View, size_by : () -> (Double, Double), ste
   })
 }
 
+///| Links `node`'s four corners concentrically to an outer container corner `outer_r` at `inset`
+///| (`outer_r - inset`, e.g. 12pt card - 4pt pad = 8pt row) via Invar's first-class `CornerOf::Follow`.
+pub fn shell_link_concentric(node : view::View, outer_r : Double, inset : Double) -> Unit {
+  let inner = paint::concentric(outer_r, inset)
+  let _ = node.radius(view::Live::Is(inner))
+  ui::tree_corners_linked(node, fn() {
+    if outer_r > inset {
+      Some(FixedArray::make(4, paint::CornerOf::Follow(paint::CornerOf::Own(outer_r), inset, inner)))
+    } else {
+      None
+    }
+  })
+}
+
 ///| (dx, dy) as a turn in degrees from +x (y down: clockwise) and a length.
 pub fn shell_polar(dx : Double, dy : Double) -> (Double, Double) {
   (dmath::atan2(dy, dx) * 180.0 / 3.141592653589793, (dx * dx + dy * dy).sqrt())

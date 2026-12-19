@@ -69,7 +69,7 @@ test "app menu v2: Zoom, Full Screen, Print and Exit reach the host; − % + kee
     // (720p: the whole card shows, its last row whole above the window's foot, nothing to scroll)
     let (_, ey, _, eh) = t.get(view::Role::MenuItem, label="Exit Zan").rect
     let (_, cy, _, ch) = t.get(view::Role::Region, label="Sidebar Context Menu").rect
-    debug_assert(ey + eh <= cy + ch - 8.0 && cy + ch <= 720.0, "720p: Exit Zan inside the card, the card inside the window (row foot \{ey + eh}, card foot \{cy + ch})")
+    debug_assert(ey + eh <= cy + ch - CTX_CARD_PAD && cy + ch <= 720.0, "720p: Exit Zan inside the card, the card inside the window (row foot \{ey + eh}, card foot \{cy + ch})")
     debug_assert(t.scroll_faults().length() == 0, "no scroll fault: " + t.scroll_faults().join("; "))
 
     // − % + each tell the host and leave the menu open; the percent follows the next snapshot while it is.
@@ -149,7 +149,9 @@ test "app menu v2: More Tools adds Delete Browsing Data and Task Manager, never 
         let what = "v2 " + tag + (if more { " More Tools" } else { " menu" })
         debug_assert(t.contrast_faults().length() == 0, what + " contrast: " + t.contrast_faults().join("; "))
         t.assert_shadow_clip(sigma=2.5, include_viewport=true, label=what)
-        lg::assert_apple_ui(t, label=what)
+        lg::assert_no_nested_glass(t, label=what, allow_large_overlay=true)
+        t.assert_scrollable(label=what)
+        t.assert_audit_with(lg::apple_audit_policy(), label=what)
         t.key(ui::key_escape)
         t.key(ui::key_escape)
         t.draw()

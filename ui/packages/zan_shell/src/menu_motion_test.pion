@@ -17,8 +17,9 @@ fn mm_card(t : ui::Tester) -> Option[(Double, Double, Double, Double)] {
 
 /// The card as drawn (it leaves the semantics tree as it starts leaving: what is drawn is what a person sees go).
 fn mm_drawn(t : ui::Tester, dark : Bool) -> Option[(Double, Double, Double, Double)] {
+  let veil = zan_menu_glass_veil(dark)
   for d in t.drawn() {
-    if d.radius >= 18.0 && d.ground == sidebar_menu_ground_for(dark) { return Some((d.x, d.y, d.w, d.h)) }
+    if d.radius == CTX_CARD_R && d.ground == veil { return Some((d.x, d.y, d.w, d.h)) }
   }
   None
 }
@@ -154,9 +155,10 @@ test "menus: reduced motion keeps them their size, the host's popup taking one o
 
 /// The largest card drawn on the menus' ground (the sidebar's menus, Site Controls, Boosts): its rect and opacity.
 fn mm_panel(t : ui::Tester, dark : Bool) -> Option[(Double, Double, Double, Double, Double)] {
+  let veil = zan_menu_glass_veil(dark)
   let mut best : Option[(Double, Double, Double, Double, Double)] = None
   for d in t.drawn() {
-    if d.ground == sidebar_menu_ground_for(dark) && d.w >= 120.0 && d.h >= 60.0 {
+    if (d.ground == sidebar_menu_ground_for(dark) || d.ground == veil) && d.w >= 120.0 && d.h >= 60.0 {
       match best {
         Some((_, _, w, h, _)) if w * h >= d.w * d.h => ()
         _ => best = Some((d.x, d.y, d.w, d.h, d.alpha))

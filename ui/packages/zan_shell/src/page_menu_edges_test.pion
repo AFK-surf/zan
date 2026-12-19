@@ -167,7 +167,7 @@ test "page menu edge: long label" {
     for _ in 0..<1000 { sb.write_string("中文🤖X") }
     state.set(PageMenuState::of([page_menu_cmd(1,sb.to_string(),accel="Ctrl+S",icon="img:not-yet")],epoch=2))
     t.draw()
-    let (x,_) = pm_at(t,"Ctrl+S")
+    let (x,_) = pm_at(t,"S")
     t.draw()
     pm_check(x>0.0 && x<396.0,"x=\{x} \{pm_edge_report(calls)}")
   })
@@ -190,7 +190,7 @@ test "page menu edge: stale rebuild row" {
     state.set(PageMenuState::of([page_menu_sep(),page_menu_sub(2,"sub",[page_menu_cmd(3,"leaf")])],epoch=2,path=[1]))
     t.draw()
     let (_,y) = pm_at(t,"sub")
-    pm_check(calls.has("pageMenuRow","[16,16,"),"report y=\{y} \{pm_edge_report(calls)}")
+    pm_check(calls.has("pageMenuRow","[12,12,"),"report y=\{y} \{pm_edge_report(calls)}")
   })
 }
 

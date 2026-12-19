@@ -97,11 +97,11 @@ pub fn PageMenuState::of(items : Array[PageMenuItem], path~ : Array[Int] = [], l
   PageMenuState::{ epoch, level, items, path, sub_rect: (0.0, 0.0, 0.0, 0.0), icon_scope: "", dark_mode: None, pivot_x: 0.0, pivot_y: 0.0 }
 }
 
-pub let PAGE_MENU_PAD : Double = 8.0
-pub let PAGE_MENU_ROW_H : Double = 30.0
-pub let PAGE_MENU_SEP_H : Double = 7.0
+pub let PAGE_MENU_PAD : Double = 4.0
+pub let PAGE_MENU_ROW_H : Double = 24.0
+pub let PAGE_MENU_SEP_H : Double = 6.0
 pub let PAGE_MENU_GAP : Double = 1.0
-pub let PAGE_MENU_MIN_W : Double = 220.0
+pub let PAGE_MENU_MIN_W : Double = 196.0
 pub let PAGE_MENU_MAX_W : Double = 380.0
 /// The room round the card its window leaves for the shadow (2.5 sigma + offset of `sidebar_menu`'s 2.8/1).
 pub let PAGE_MENU_SHADOW_PAD : Double = 8.0
@@ -569,7 +569,7 @@ fn page_menu_dark(st : PageMenuState, surface_dark : Bool) -> Bool {
 /// bitmap the host could not encode) the row shows the item's initial in its place.
 fn page_menu_icon_cell(parent : view::View, icon : String, label : String, icon_ns : String, ink : () -> Int64) -> Unit {
   let _ = parent.box(fn(ic : view::View) -> Unit {
-    let _ = ic.width(Some(16.0)).height(Some(16.0)).rigid().center().points(false)
+    let _ = ic.width(Some(15.0)).height(Some(15.0)).rigid().center().points(false)
     if icon.starts_with("img:") {
       let key = icon.slice(4, icon.length())
       shell_ui::shell_site_icons_ensure_registered()
@@ -578,7 +578,7 @@ fn page_menu_icon_cell(parent : view::View, icon : String, label : String, icon_
         match got {
           Some(img) => {
             let _ = cell.box(fn(pic : view::View) -> Unit {
-              let _ = pic.width(Some(16.0)).height(Some(16.0)).rigid().points(false)
+              let _ = pic.width(Some(15.0)).height(Some(15.0)).rigid().points(false)
               .image(Some((img, "", 0)))
               .image_contains(true)
             })
@@ -590,12 +590,12 @@ fn page_menu_icon_cell(parent : view::View, icon : String, label : String, icon_
         }
       })
     } else if icon != "" {
-      let _ = shell_ui::shell_icon_by(ic, fn() { icon }, size=shell_ui::IC_COMPACT, color_by=ink)
+      let _ = shell_ui::shell_icon_by(ic, fn() { icon }, size=13.0, color_by=ink)
     }
   })
 }
 
-/// One row, after the sidebar menus' look (`sidebar_ctx_row_look`) at 30pt: 12pt corners, the ink's 9% wash while lit. The
+/// One row, compact system-style (24pt tall, 8pt concentric corner inside the 12pt glass card). The
 /// icon, the accelerator and the chevron keep their width; the words take what is left and are cut short.
 fn page_menu_row(
   parent : view::View,
@@ -612,7 +612,7 @@ fn page_menu_row(
       let _ = sep
       .height(Some(1.0))
       .rigid()
-      .margin((10.0, 3.0, 10.0, 3.0))
+      .margin((8.0, 2.5, 8.0, 2.5))
       .ground(view::Live::By(fn() { shell_ui::shell_divider_color_for(dark()) }))
     })
   }
@@ -623,14 +623,16 @@ fn page_menu_row(
     .row(true)
     .lines_up(Some(view::Along::Middle))
     .height(Some(PAGE_MENU_ROW_H))
-    .padding((10.0, 0.0, 10.0, 0.0))
-    .gap(10.0)
-    .radius(12.0)
+    .padding((8.0, 0.0, 8.0, 0.0))
+    .gap(6.0)
     .rigid()
     .ground(view::Live::By(fn() {
+      let t = hover_t()
+      if t <= 0.001 { return 0L }
       let d = dark()
-      lg::over(sidebar_menu_ground_for(d), lg::alpha(lg::surface_for(d).ink, 0.09 * hover_t()))
+      lg::alpha(lg::surface_for(d).ink, (if d { 0.12 } else { 0.09 }) * t)
     }))
+    shell_ui::shell_link_concentric(b, 12.0, PAGE_MENU_PAD)
     let role = if it.kind == Submenu { view::Role::MenuItem } else { view::Role::Button }
     let _ = b.says(Some(view::said(role, label=it.label)))
     if takes {
@@ -638,15 +640,15 @@ fn page_menu_row(
     }
     let disabled_ink = fn() -> Int64 {
       let d = dark()
-      if d { lg::surface_for(true).ink_tertiary } else { 0x6E6E73FFL }
+      if d { 0xB5B5BAFFL } else { 0x525257FFL }
     }
     let ink = fn() -> Int64 {
       let s = lg::surface_for(dark())
       if it.enabled { s.ink } else { disabled_ink() }
     }
     let ink2 = fn() -> Int64 {
-      let s = lg::surface_for(dark())
-      if it.enabled { s.ink_secondary } else { disabled_ink() }
+      let d = dark()
+      if it.enabled { if d { 0xD1D1D6FFL } else { 0x48484DFFL } } else { disabled_ink() }
     }
     if icons {
       let icon = if (it.kind == Check || it.kind == Radio) && it.checked { shell_ui::ICON_CHECK } else { it.icon }
@@ -654,12 +656,12 @@ fn page_menu_row(
     }
     let _ = b.box(fn(lbl : view::View) -> Unit {
       let _ = lbl.grow(1.0).shrink(1.0).min_width(Some(0.0)).clips(true).points(false)
-      let _ = <ui::Text in={lbl} size={shell_ui::TX_BODY} lines={1} color_by=>{ink()} text={it.label} />.allow_ellipsis(true)
+      let _ = <ui::Text in={lbl} size={shell_ui::TX_FOOTNOTE} lines={1} color_by=>{ink()} text={it.label} />.allow_ellipsis(true)
     })
     if it.accel != "" {
       let _ = b.box(fn(tr : view::View) -> Unit {
-        let _ = tr.rigid().points(false).margin((14.0, 0.0, 0.0, 0.0))
-        let _ = <ui::Text in={tr} size={shell_ui::TX_CAPTION} weight={500} lines={1} color_by=>{ink2()} text={it.accel} />
+        let _ = tr.rigid().points(false).margin((12.0, 0.0, 0.0, 0.0))
+        shell_ui::sk_keys(tr, shell_ui::shell_shortcut_caps(it.accel), compact=true, ink_by=Some(fn(_d) { ink2() }))
       })
     }
     if it.kind == Submenu {
@@ -724,7 +726,7 @@ fn build_page_menu_card_with(
     page_menu_without_pivot(state.get()) == page_menu_without_pivot(next)
   }
   parent.box(fn(card : view::View) -> Unit {
-    let dark_c = signals::computed(fn(_prev) -> Bool { page_menu_dark(state.get(), lg::is_dark_in(card)) })
+    let dark_c = signals::computed(fn(_prev) -> Bool { page_menu_dark(state.get(), lg::is_dark_in(parent)) })
     dark_c.set_broadcast(true)
     let dark = fn() -> Bool { dark_c.get() }
     // Whether the pointer is on row `i` where that row is drawn now (scrolled, or left for a separator, it is not).
@@ -782,19 +784,28 @@ fn build_page_menu_card_with(
       }
       light_row(i)
     }
+    lg::provide_dark_by(card, fn() { Some(dark()) })
     let _ = card
     .padding((PAGE_MENU_PAD, PAGE_MENU_PAD, PAGE_MENU_PAD, PAGE_MENU_PAD))
-    .radius(20.0)
-    .clips(true)
     .rigid()
     .min_width(Some(PAGE_MENU_MIN_W))
     .max_width(Some(PAGE_MENU_MAX_W))
     .says(Some(view::said(view::Role::Menu, label="Page Context Menu")))
-    .ground(view::Live::By(fn() { sidebar_menu_ground_for(dark()) }))
-    .edge(view::Live::By(fn() { (0.5, shell_ui::shell_popover_edge_color(dark())) }))
-    .shadow(view::Live::By(fn() { shell_ui::shell_popover_shadow(dark(), room=8.0) }))
-    .shadow_outside(true)
     .on_wheel(fn(_w) { () })
+    let _ = lg::liquid_panel_surface_decorate(
+      card,
+      radius=12.0,
+      solid=fn() { sidebar_menu_ground_for(dark()) },
+      shadow=fn() { shell_ui::shell_popover_shadow(dark(), room=8.0) },
+      solid_edge=fn() { (0.5, shell_ui::shell_popover_edge_color(dark())) },
+    )
+    let _ = card.box(fn(veil : view::View) -> Unit {
+      let _ = veil
+      .over(view::Live::Is(true))
+      .radius(view::Live::Is(12.0))
+      .points(view::Live::Is(false))
+      .ground(view::Live::By(fn() { zan_menu_glass_veil(dark()) }))
+    })
     // Each opening unfolds from the point the host opened it from (`pivot_x`, `pivot_y`: the pointer, a submenu its
     // parent row's side, wherever the card flipped or was held to the work area) as the sidebar's menus do: the
     // window is kept warm between menus, so its rows arriving is the opening, their going (the window parked, the host
