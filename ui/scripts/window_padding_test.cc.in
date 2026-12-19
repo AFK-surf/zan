@@ -1,6 +1,7 @@
 // Mock host with the production region layout spliced in at build time.
 #include "chrome/browser/ui/zan/zan_win_layout_policy.h"
 #include "chrome/browser/ui/zan/zan_top_toolbar_host_policy.h"
+#include <algorithm>
 #include <cassert>
 #include <cstdio>
 #include <cstdlib>
@@ -13,6 +14,7 @@ struct Rect {
   int x() const { return l; }
   int y() const { return t; }
   int width() const { return w; }
+  int height() const { return h; }
   void set_height(int value) { h = value; }
   int bottom() const { return t + h; }
   int right() const { return l + w; }
@@ -64,6 +66,7 @@ struct Views {
   Ref browser_view, vertical_tab_strip_region_view, bookmark_bar;
   Contents* multi_contents_view;
   views::View* top_container = nullptr;
+  views::View* toolbar = nullptr;
 };
 enum class WindowState { kNormal, kMaximized, kFullscreen };
 enum class TabStripType { kNone, kVertical };
@@ -89,6 +92,8 @@ struct BrowserWindowInterface {
 };
 namespace zan {
 constexpr int kZanShellViewId = 1;
+bool shell_enabled = true;
+bool IsShellEnabled() { return shell_enabled; }
 int TopToolbarHeight(views::View* active, int fallback) {
   return active ? kTopToolbarHeight : fallback;
 }
@@ -142,6 +147,11 @@ struct Harness {
   }
   void Apply(std::optional<gfx::Rect> toolbar_bounds) {
 /* REGION_LAYOUT */
+  }
+  gfx::Rect GetBoundsWithExclusion(int, views::View* v) const { return v ? v->rect : gfx::Rect{}; }
+  int CollapsedRelativeTop(int exclusion_height) {
+    int params = 0;
+/* COLLAPSED_TOP */
   }
 };
 
@@ -219,6 +229,26 @@ int main(int argc, char** argv) {
     assert(region.y() == 40 - 2 * zan::FlyoutWindowInset(false, false));
   }
   std::puts("Native toolbar: y=40, no separators, 8 DIP page inset, RTL and flyout passed");
+  {
+    Harness h;
+    views::View tb{{0, 0, 1000, 46}};
+    h.refs.toolbar = &tb;
+    // Hidden top toolbar with Zan shell: never drop sidebar below macOS traffic lights during collapse/expand.
+    zan::shell_enabled = true;
+    h.toolbar = false;
+    assert(h.CollapsedRelativeTop(38) == 0);
+    // Stock Chromium without Zan shell preserves exclusion_height.
+    zan::shell_enabled = false;
+    assert(h.CollapsedRelativeTop(38) == 38);
+    // Visible top toolbar with Zan shell still aligns collapsed/flyout top to the toolbar.
+    zan::shell_enabled = true;
+    h.toolbar = true;
+    views::View native;
+    h.refs.top_container = &native;
+    assert(h.CollapsedRelativeTop(38) == 40);
+    h.refs.top_container = nullptr;
+    assert(h.CollapsedRelativeTop(38) == 46);
+  }
   int count = 0;
   for (bool rtl : {false,true}) for (int origin : {0,7})
   for (bool fs : {false,true}) for (int bars : {0,1,2}) for (int width : {30,240,243})
