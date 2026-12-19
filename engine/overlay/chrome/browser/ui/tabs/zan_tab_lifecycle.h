@@ -21,6 +21,11 @@ namespace zan {
 // detach so moving a tab back to its original window cannot revive an owner.
 class TabLifecycle {
  public:
+  TabLifecycle();
+  TabLifecycle(const TabLifecycle&) = delete;
+  TabLifecycle& operator=(const TabLifecycle&) = delete;
+  ~TabLifecycle();
+
   void RememberPreview(content::WebContents* preview, tabs::TabInterface* parent);
   content::WebContents* LinkSource(const TabStripModel& strip,
                                    content::WebContents* source) const;

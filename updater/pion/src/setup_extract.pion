@@ -129,7 +129,7 @@ fn setup_unpack(
     seen[key] = true
     if header.size < 0L || header.size > t.uncompressed - total { return Err("payload exceeds declared size") }
     setup_member(w, root, parts, directory, ((header.mode & 511L) | 420L).to_int(), fn(out : fs::File) -> Result[Unit, String] {
-      let copied = archive_result(archive.copy_data(fn(data : Bytes) -> Result[Unit, String] {
+      let copied = match archive_result(archive.copy_data(fn(data : Bytes) -> Result[Unit, String] {
         setup_check_cancel(pipe)?
         io_result(fs::write_all(w, out, data))?
         total += data.length().to_int64()
@@ -140,7 +140,10 @@ fn setup_unpack(
           setup_emit(pipe, SetupEvent::Progress(pct, "Unpacking Zan engine", name))?
         }
         Ok(())
-      }, DELTA_CHUNK), tar::error_message)?
+      }, DELTA_CHUNK), tar::error_message) {
+        Ok(n) => n
+        Err(e) => return if pipe.cancelled() { Err("installation cancelled") } else { Err(e) }
+      }
       if copied != header.size { return Err("incomplete payload file") }
       Ok(())
     })?
@@ -159,7 +162,10 @@ fn setup_extract_payload(
   let dir = setup_directory(w, io_result(fs::open_dir(w, stage))?)?
   let result = setup_unpack(w, file, t, dir, pipe, if machine { 70 } else { 72 })
   let _ = fs::dir_close(w, dir)
-  if result.is_err() { let _ = setup_remove(w, stage, dir=true) }
+  if result.is_err() {
+    let _ = setup_remove(w, stage, dir=true)
+    if pipe.cancelled() { return Err("installation cancelled") }
+  }
   result
 }
 

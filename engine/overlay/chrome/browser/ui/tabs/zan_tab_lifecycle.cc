@@ -17,6 +17,9 @@
 
 namespace zan {
 
+TabLifecycle::TabLifecycle() = default;
+TabLifecycle::~TabLifecycle() = default;
+
 void TabLifecycle::RememberPreview(content::WebContents* preview,
                                    tabs::TabInterface* parent) {
   preview_ = preview->GetWeakPtr();
