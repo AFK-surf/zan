@@ -4,6 +4,9 @@
 // incrementally on a throwaway Spot VM from the warm Linux-cross-Win snapshot, verifies
 // the artifact, optionally builds a gated .zdelta and uploads to R2, and destroys all
 // temporary GCP resources with a post-cleanup audit.
+// Optional flags:
+//   --keep-disk-on-failure  Preserve boot disk if the build fails after disk creation (still deletes VM, self-created NAT/router, and GCS).
+//   --reuse-disk <disk>     Attach an existing READY zan-win-*-boot disk instead of creating one from the warm snapshot (preserved on any failure; deleted on success or --cleanup).
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
@@ -19,6 +22,7 @@ const PLATFORM = "win32-x64";
 const DEFAULT_R2_BASE_URL = "https://engine.zan.bz";
 const DEFAULT_R2_BUCKET = "zan-engine";
 const TRANSIENT_RE = /SSLError|ProxyError|ConnectionError|RemoteDisconnected|UNEXPECTED_EOF|TIMEOUT|503|502|429/i;
+const ZAN_WIN_BOOT_DISK_RE = /^zan-win-[a-z0-9-]+-boot$/;
 
 export function sanitizeRunId(raw) {
   const cleaned = String(raw || "")
@@ -83,6 +87,8 @@ export function parseReleaseArgs(
     uploadR2: false,
     dryRun: false,
     cleanup: false,
+    keepDiskOnFailure: false,
+    reuseDisk: null,
   };
   const valueFlags = new Map([
     ["--config", "config"],
@@ -93,6 +99,7 @@ export function parseReleaseArgs(
     ["--prev-zip", "prevZip"],
     ["--prev-engine-version", "prevEngineVersion"],
     ["--deadline-minutes", "deadlineMinutes"],
+    ["--reuse-disk", "reuseDisk"],
   ]);
 
   for (let i = 0; i < argv.length; i++) {
@@ -100,6 +107,7 @@ export function parseReleaseArgs(
     if (a === "--upload-r2") flags.uploadR2 = true;
     else if (a === "--dry-run") flags.dryRun = true;
     else if (a === "--cleanup") flags.cleanup = true;
+    else if (a === "--keep-disk-on-failure") flags.keepDiskOnFailure = true;
     else if (valueFlags.has(a)) {
       if (i + 1 >= argv.length) throw new Error(`${a} requires a value`);
       flags[valueFlags.get(a)] = argv[++i];
@@ -120,6 +128,14 @@ export function parseReleaseArgs(
 
   if (flags.cleanup && !flags.runId) {
     throw new Error("--cleanup requires --run-id <id>");
+  }
+
+  let reuseDisk = "";
+  if (flags.reuseDisk !== null) {
+    if (flags.reuseDisk.length > 63 || !ZAN_WIN_BOOT_DISK_RE.test(flags.reuseDisk)) {
+      throw new Error(`Invalid --reuse-disk: ${flags.reuseDisk} (must match /^zan-win-[a-z0-9-]+-boot$/ and length <= 63)`);
+    }
+    reuseDisk = flags.reuseDisk;
   }
 
   const rawDeadline = flags.deadlineMinutes !== null ? String(flags.deadlineMinutes) : String(config.maxRunMinutes || 40);
@@ -153,6 +169,8 @@ export function parseReleaseArgs(
     uploadR2: flags.uploadR2,
     dryRun: flags.dryRun,
     cleanup: flags.cleanup,
+    keepDiskOnFailure: flags.keepDiskOnFailure,
+    reuseDisk,
   };
 }
 
@@ -178,6 +196,7 @@ export DEPOT_TOOLS_WIN_TOOLCHAIN_BASE_URL="/b/winsdk_pkg"
 export GYP_MSVS_HASH_3bfcb536c8="784b5367a4"
 
 LOG=/var/log/zan-win-release.log
+: > "$LOG"
 exec >> "$LOG" 2>&1
 
 META="http://metadata.google.internal/computeMetadata/v1"
@@ -390,7 +409,7 @@ gn check out/Release //chrome/browser/ui/zan:* > /tmp/gn_check.log 2>&1 || {
 }
 
 T0=$(date +%s)
-NINJA_STATUS="[%f/%t %es] " autoninja -C out/Release chrome 2>&1 | tee /tmp/ninja_win_release.log
+NINJA_STATUS="[%f/%t %es] " autoninja -C out/Release -k 0 chrome 2>&1 | tee /tmp/ninja_win_release.log
 T1=$(date +%s)
 COMPILE_SECS=$((T1 - T0))
 echo "INCREMENTAL_COMPILE_SECS=$COMPILE_SECS"
@@ -495,9 +514,11 @@ function retryGcloud(args, { run = execFileSync, attempts = 6, delayMs = 4000, s
   throw lastErr;
 }
 
-export function cleanupGcpResources(opts, { run = execFileSync, log = console.log, sleep = sleepMs } = {}) {
+export function cleanupGcpResources(opts, { run = execFileSync, log = console.log, sleep = sleepMs, keepDisk = false } = {}) {
   const { config, runId, outDir } = opts;
   const names = resourceNames(config, runId);
+  const diskName = opts.reuseDisk || names.bootDisk;
+  const preserveDisk = Boolean(keepDisk && !opts.cleanup);
   const delOpts = { run, attempts: 6, delayMs: 4000, sleep, allowNotFound: true };
 
   const routerMark = path.join(outDir, `.created-router-${names.safeId}`);
@@ -505,10 +526,15 @@ export function cleanupGcpResources(opts, { run = execFileSync, log = console.lo
   const delNat = fs.existsSync(natMark);
   const delRouter = fs.existsSync(routerMark);
 
-  log(`=== [CLEANUP] Destroying ${names.vm}, ${names.bootDisk}${delNat ? ", NAT" : ""}${delRouter ? ", router" : ""}, and ${names.gcsUri} ===`);
+  const keepReason = opts.keepDiskOnFailure ? "--keep-disk-on-failure" : "--reuse-disk";
+  if (preserveDisk) {
+    log(`=== [CLEANUP] Destroying ${names.vm}${delNat ? ", NAT" : ""}${delRouter ? ", router" : ""}, and ${names.gcsUri} (keeping boot disk ${diskName} due to ${keepReason}) ===`);
+  } else {
+    log(`=== [CLEANUP] Destroying ${names.vm}, ${diskName}${delNat ? ", NAT" : ""}${delRouter ? ", router" : ""}, and ${names.gcsUri} ===`);
+  }
   const steps = [
     { args: ["compute", "instances", "delete", names.vm, `--zone=${config.zone}`, `--project=${config.project}`, "--quiet"] },
-    { args: ["compute", "disks", "delete", names.bootDisk, `--zone=${config.zone}`, `--project=${config.project}`, "--quiet"] },
+    ...(preserveDisk ? [] : [{ args: ["compute", "disks", "delete", diskName, `--zone=${config.zone}`, `--project=${config.project}`, "--quiet"] }]),
     ...(delNat ? [{ args: ["compute", "routers", "nats", "delete", config.nat, `--router=${config.router}`, `--region=${config.region}`, `--project=${config.project}`, "--quiet"], mark: natMark }] : []),
     ...(delRouter ? [{ args: ["compute", "routers", "delete", config.router, `--region=${config.region}`, `--project=${config.project}`, "--quiet"], mark: routerMark }] : []),
     { args: ["storage", "rm", "-r", names.gcsUri] },
@@ -538,12 +564,24 @@ export function cleanupGcpResources(opts, { run = execFileSync, log = console.lo
       lines.push(`(audit error: ${err.message})`);
     }
   }
+  if (preserveDisk) {
+    const reuseCmd = `node engine/scripts/gcp-win-release.mjs --reuse-disk ${diskName}`;
+    const cleanupCmd = opts.reuseDisk
+      ? `node engine/scripts/gcp-win-release.mjs --cleanup --run-id ${names.safeId} --reuse-disk ${diskName}`
+      : `node engine/scripts/gcp-win-release.mjs --cleanup --run-id ${names.safeId}`;
+    const gcloudDeleteCmd = `gcloud compute disks delete ${diskName} --zone=${config.zone} --project=${config.project} --quiet`;
+    lines.push(`=== [KEPT DISK] Boot disk preserved (${keepReason}) ===`);
+    lines.push(`disk: ${diskName}`);
+    lines.push(`reuse: ${reuseCmd}`);
+    lines.push(`cleanup: ${cleanupCmd}`);
+    lines.push(`gcloud: ${gcloudDeleteCmd}`);
+  }
   const auditText = `${lines.join("\n")}\n`;
   fs.mkdirSync(outDir, { recursive: true });
   const auditPath = path.join(outDir, "gcp-audit.txt");
   fs.writeFileSync(auditPath, auditText, "utf8");
   log(auditText);
-  return { names, auditPath, auditText, errors };
+  return { names, diskName, keptDisk: preserveDisk ? diskName : null, auditPath, auditText, errors };
 }
 
 function defaultComputeWinTreeSha256(extractedDir, run) {
@@ -705,6 +743,7 @@ export async function runWinRelease(
   const resolvedSha = resolveBuildCommit(opts, run);
   const surface = readPatchSurface(opts.repoDir);
   const names = resourceNames(opts.config, opts.runId);
+  const diskName = opts.reuseDisk || names.bootDisk;
   const startupScript = renderVmStartupScript({
     gcsBucket: opts.config.gcsBucket,
     gcsPrefix: opts.config.gcsPrefix,
@@ -729,7 +768,9 @@ export async function runWinRelease(
     resolvedSha,
     runId: names.safeId,
     vm: names.vm,
-    bootDisk: names.bootDisk,
+    bootDisk: diskName,
+    reuseDisk: opts.reuseDisk || null,
+    keepDiskOnFailure: opts.keepDiskOnFailure,
     gcsUri: names.gcsUri,
     outDir: opts.outDir,
     zipPath: zipFinal,
@@ -763,6 +804,7 @@ export async function runWinRelease(
 
   const { config } = opts;
   let primaryErr = null;
+  let diskReadyOnGcp = Boolean(opts.reuseDisk);
   try {
     run("git", ["-C", opts.repoDir, "archive", "--format=tar.gz", "-o", tarPath, resolvedSha, "--", "engine", "engine-manifest.json"]);
     const { sha256: zanTarSha, size: zanTarSize } = hashFile(tarPath);
@@ -789,19 +831,24 @@ export async function runWinRelease(
       fs.writeFileSync(path.join(opts.outDir, `.created-nat-${names.safeId}`), "", "utf8");
     }
 
-    // Create boot disk from warm snapshot and wait until READY.
-    retryGcloud(
-      ["compute", "disks", "create", names.bootDisk, `--project=${config.project}`, `--zone=${config.zone}`, `--source-snapshot=projects/${config.project}/global/snapshots/${config.snapshot}`, `--type=${config.diskType}`, `--size=${config.diskSizeGb}GB`, "--labels=zan-ci=true,zan-purpose=win-host-release", "--quiet"],
-      { run, sleep },
-    );
+    // Prepare boot disk: reuse existing disk or create from warm snapshot, then wait until READY.
+    if (opts.reuseDisk) {
+      log(`Reusing existing boot disk ${diskName} (skipping snapshot create)`);
+    } else {
+      retryGcloud(
+        ["compute", "disks", "create", diskName, `--project=${config.project}`, `--zone=${config.zone}`, `--source-snapshot=projects/${config.project}/global/snapshots/${config.snapshot}`, `--type=${config.diskType}`, `--size=${config.diskSizeGb}GB`, "--labels=zan-ci=true,zan-purpose=win-host-release", "--quiet"],
+        { run, sleep },
+      );
+      diskReadyOnGcp = true;
+    }
     for (let i = 0; i < 120; i++) {
       const st = run(
         "gcloud",
-        ["compute", "disks", "describe", names.bootDisk, `--zone=${config.zone}`, `--project=${config.project}`, "--format=value(status)"],
+        ["compute", "disks", "describe", diskName, `--zone=${config.zone}`, `--project=${config.project}`, "--format=value(status)"],
         { encoding: "utf8" },
       ).trim();
       if (st === "READY") break;
-      if (i === 119) throw new Error(`Disk ${names.bootDisk} did not reach READY (status=${st})`);
+      if (i === 119) throw new Error(`Disk ${diskName} did not reach READY (status=${st})`);
       sleep(5000);
     }
 
@@ -826,7 +873,7 @@ export async function runWinRelease(
               `--network-interface=subnet=${config.subnet},no-address`,
               `--service-account=${config.workerServiceAccount}`,
               "--scopes=https://www.googleapis.com/auth/devstorage.read_write",
-              `--disk=name=${names.bootDisk},boot=yes,auto-delete=no`,
+              `--disk=name=${diskName},boot=yes,auto-delete=no`,
               `--metadata=zan-run-id=${names.safeId},zan-tar-sha=${zanTarSha},serial-port-logging-enable=true`,
               `--metadata-from-file=startup-script=${scriptPath}`,
               "--labels=zan-ci=true,zan-purpose=win-host-release",
@@ -919,7 +966,8 @@ export async function runWinRelease(
     throw err;
   } finally {
     fs.rmSync(stage, { recursive: true, force: true });
-    const cleanupRes = cleanupGcpResources(opts, { run, log, sleep });
+    const keepDisk = Boolean(primaryErr && diskReadyOnGcp && (opts.keepDiskOnFailure || opts.reuseDisk));
+    const cleanupRes = cleanupGcpResources(opts, { run, log, sleep, keepDisk });
     if (cleanupRes.errors.length > 0) {
       const msg = `GCP cleanup failed: ${cleanupRes.errors.join("; ")}`;
       if (primaryErr) log(`ERROR: ${msg}`);
