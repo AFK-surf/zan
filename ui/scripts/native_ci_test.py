@@ -1063,7 +1063,7 @@ class NativeCI(unittest.TestCase):
         for wf_name, job_id in macos_jobs:
             block = self._extract_job_block((workflows / wf_name).read_text(encoding="utf-8"), job_id)
             self.assertTrue(block, f"missing job {job_id} in {wf_name}")
-            self.assertIn("sudo mdutil -a -i off >/dev/null 2>&1 || true", block, f"{wf_name}:{job_id}")
+            self.assertIn("(sudo mdutil -a -i off >/dev/null 2>&1 || true) </dev/null >/dev/null 2>&1 &\n", block, f"{wf_name}:{job_id}")
             self.assertIn('touch "$RUNNER_TEMP/.metadata_never_index" 2>/dev/null || true', block, f"{wf_name}:{job_id}")
             self.assertLess(block.index("mdutil -a -i off"), block.index("actions/checkout@v4"), f"{wf_name}:{job_id}")
 

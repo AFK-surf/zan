@@ -49,11 +49,16 @@ checkout_pinned() {
     mkdir -p "$parent"
     TMP_STAGE="$(mktemp -d "${parent}/.fetch-$(basename "$dest").XXXXXX")"
     trap 'rm -rf "${TMP_STAGE:-}"' EXIT INT TERM
-    git clone --filter=blob:none --no-checkout "$repo" "$TMP_STAGE/repo"
+    # Fetch just the pin, without first cloning branch histories. Invar needs all
+    # blobs at this revision, whereas Pion only materializes std/ and root files.
+    git init -q "$TMP_STAGE/repo"
+    git -C "$TMP_STAGE/repo" remote add origin "$repo"
     if [ -n "$sparse" ]; then
       git -C "$TMP_STAGE/repo" sparse-checkout set "$sparse"
+      git -C "$TMP_STAGE/repo" fetch --depth=1 --no-tags --filter=blob:none origin "$rev"
+    else
+      git -C "$TMP_STAGE/repo" fetch --depth=1 --no-tags origin "$rev"
     fi
-    git -C "$TMP_STAGE/repo" fetch --depth=1 origin "$rev"
     git -C "$TMP_STAGE/repo" checkout --detach --no-overwrite-ignore "$rev"
     if atomic_publish_dir "$TMP_STAGE/repo" "$dest"; then
       rmdir "$TMP_STAGE"
