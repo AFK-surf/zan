@@ -448,6 +448,84 @@ void TestAsyncHistoryCoalescingAndBoundedMemory() {
         "clearing recent 64 of 129 items immediately backfills ids 65..54");
 }
 
+void TestConcurrentInProgressOrderStability() {
+  zan::ZanDownloadTracker tracker;
+
+  // Seed one older historical download so we can verify completed item lands
+  // at the head of the history section.
+  tracker.SeedExistingItem(
+      MakeItem(100, "older.zip", zan::ZanDownloadState::kComplete, 500, 500,
+               900, /*can_open=*/true),
+      /*is_transient=*/false);
+
+  tracker.OnCreated(
+      MakeItem(201, "alpha.iso", zan::ZanDownloadState::kInProgress, 0, 1000,
+               1000),
+      /*is_transient=*/false, /*now_ms=*/1000);
+  tracker.OnCreated(
+      MakeItem(202, "beta.iso", zan::ZanDownloadState::kInProgress, 0, 1000,
+               1100),
+      /*is_transient=*/false, /*now_ms=*/1100);
+
+  auto check_order = [&](const char* stage) {
+    auto snap = tracker.Snapshot();
+    Check(snap.active_count == 2 && snap.items.size() == 3, stage);
+    Check(snap.items[0].id == 202u && snap.items[0].updated_ms == 1100, stage);
+    Check(snap.items[1].id == 201u && snap.items[1].updated_ms == 1000, stage);
+    Check(snap.items[2].id == 100u && snap.items[2].updated_ms == 900, stage);
+  };
+
+  check_order("initial concurrent active order [202, 201]");
+
+  // Alternating progress updates with advancing updated_ms must NOT reorder.
+  tracker.OnUpdated(
+      MakeItem(201, "alpha.iso", zan::ZanDownloadState::kInProgress, 200, 1000,
+               1400),
+      /*is_transient=*/false, /*now_ms=*/1400);
+  check_order("after alpha progress tick with higher updated_ms");
+
+  tracker.OnUpdated(
+      MakeItem(202, "beta.iso", zan::ZanDownloadState::kInProgress, 300, 1000,
+               1700),
+      /*is_transient=*/false, /*now_ms=*/1700);
+  check_order("after beta progress tick with higher updated_ms");
+
+  tracker.OnUpdated(
+      MakeItem(201, "alpha.iso", zan::ZanDownloadState::kInProgress, 450, 1000,
+               2000),
+      /*is_transient=*/false, /*now_ms=*/2000);
+  check_order("after second alpha progress tick");
+
+  // Pause & resume while still kInProgress keep updated_ms locked.
+  tracker.OnUpdated(
+      MakeItem(201, "alpha.iso", zan::ZanDownloadState::kInProgress, 450, 1000,
+               2100, /*can_open=*/false, /*is_paused=*/true),
+      /*is_transient=*/false, /*now_ms=*/2100);
+  check_order("after pausing alpha");
+
+  tracker.OnUpdated(
+      MakeItem(201, "alpha.iso", zan::ZanDownloadState::kInProgress, 450, 1000,
+               2200, /*can_open=*/false, /*is_paused=*/false),
+      /*is_transient=*/false, /*now_ms=*/2200);
+  check_order("after resuming alpha");
+
+  // Completing beta updates its updated_ms to completion time and moves it to
+  // the head of the history section (behind active alpha, ahead of older.zip).
+  tracker.OnUpdated(
+      MakeItem(202, "beta.iso", zan::ZanDownloadState::kComplete, 1000, 1000,
+               2500, /*can_open=*/true, /*is_paused=*/false),
+      /*is_transient=*/false, /*now_ms=*/2500);
+  auto done_snap = tracker.Snapshot();
+  Check(done_snap.active_count == 1 && done_snap.items.size() == 3,
+        "after beta completes: 1 active, 3 total");
+  Check(done_snap.items[0].id == 201u && done_snap.items[0].updated_ms == 1000,
+        "remaining active alpha keeps original start timestamp");
+  Check(done_snap.items[1].id == 202u && done_snap.items[1].updated_ms == 2500,
+        "completed beta updates updated_ms to completion time at head of history");
+  Check(done_snap.items[2].id == 100u && done_snap.items[2].updated_ms == 900,
+        "older historical item remains after newly completed beta");
+}
+
 }  // namespace
 
 int main() {
@@ -456,6 +534,7 @@ int main() {
   TestToastsHistoryCancelAndSanitization();
   TestCapOrderingAndLifecycle();
   TestAsyncHistoryCoalescingAndBoundedMemory();
+  TestConcurrentInProgressOrderStability();
   std::printf("DOWNLOAD_POLICY_PASS checks=%d\n", g_checks);
   return 0;
 }

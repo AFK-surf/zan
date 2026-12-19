@@ -325,3 +325,46 @@ test "Library downloads: keys open it in its search, the arrows light a row and 
     t.dispose()
   })
 }
+
+test "Library downloads: concurrent in_progress rows stay in stable id-descending order across swapped snapshots while history order is untouched" {
+  with_zan_test_globals(fn() {
+    // Two consecutive snapshots from a 0.5.9 host where active items swap every 250ms,
+    // followed by historical items whose non-id order (e.g. id 30 before id 99) must remain untouched.
+    let frame_a = "{\"activeCount\":2,\"aggregatePercent\":30,\"items\":[" + [
+      fd_item(51L, "alpha.iso", "in_progress", 20000000L, 100000000L, 20),
+      fd_item(52L, "beta.iso", "in_progress", 40000000L, 100000000L, 40),
+      fd_item(30L, "recent.pdf", "complete", 1048576L, 1048576L, 100, can_open=true),
+      fd_item(99L, "older-big-id.zip", "cancelled", 524288L, 2097152L, 25),
+    ].join(",") + "]}"
+    let frame_b = "{\"activeCount\":2,\"aggregatePercent\":45,\"items\":[" + [
+      fd_item(52L, "beta.iso", "in_progress", 50000000L, 100000000L, 50),
+      fd_item(51L, "alpha.iso", "in_progress", 40000000L, 100000000L, 40),
+      fd_item(30L, "recent.pdf", "complete", 1048576L, 1048576L, 100, can_open=true),
+      fd_item(99L, "older-big-id.zip", "cancelled", 524288L, 2097152L, 25),
+    ].join(",") + "]}"
+
+    let sa = fd_snapshot(downloads=frame_a)
+    let sb = fd_snapshot(downloads=frame_b)
+    debug_assert(sa.downloads.items.length() == 4 && sb.downloads.items.length() == 4, "4 items parsed")
+    debug_assert(sa.downloads.items[0].id == 52L && sa.downloads.items[1].id == 51L, "frame A leading in_progress sorted by id desc")
+    debug_assert(sb.downloads.items[0].id == 52L && sb.downloads.items[1].id == 51L, "frame B leading in_progress sorted by id desc")
+    debug_assert(sa.downloads.items[2].id == 30L && sa.downloads.items[3].id == 99L, "frame A history order untouched")
+    debug_assert(sb.downloads.items[2].id == 30L && sb.downloads.items[3].id == 99L, "frame B history order untouched")
+
+    let store = SidebarStore::new(5306, fn(_, _) { () }, fn(_, _, _, _) { () })
+    store.apply_snapshot(sa)
+    let t = fd_tester(store, 240.0)
+    t.draw()
+    fd_open(t)
+    let (_, beta_y_a, _, _) = t.get(view::Role::Button, label="Pause beta.iso").rect
+    let (_, alpha_y_a, _, _) = t.get(view::Role::Button, label="Pause alpha.iso").rect
+    debug_assert(beta_y_a < alpha_y_a, "frame A: beta (id 52) renders above alpha (id 51)")
+
+    store.apply_snapshot(sb)
+    t.draw()
+    let (_, beta_y_b, _, _) = t.get(view::Role::Button, label="Pause beta.iso").rect
+    let (_, alpha_y_b, _, _) = t.get(view::Role::Button, label="Pause alpha.iso").rect
+    debug_assert(beta_y_b == beta_y_a && alpha_y_b == alpha_y_a, "swapped host snapshot keeps row Y coordinates identical")
+    t.dispose()
+  })
+}
