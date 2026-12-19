@@ -803,8 +803,17 @@ int main(int argc, char **argv) {
     }
     assert(images && ![icon isEqual:text]);
     [v scrollWheel:[TestWheel new]];
-    [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.4]];
-    NSData *scroll = draw("scroll");
+    // Let Invar's overlay scrollbar hold+fade (900ms + 200ms, driven by host
+    // wall clock in view_logic_at) reach rest before snapshotting across the
+    // GPU process SIGKILL/restart.
+    double settled_deadline = NSProcessInfo.processInfo.systemUptime + 1.25;
+    while (NSProcessInfo.processInfo.systemUptime < settled_deadline) {
+      double remain = settled_deadline - NSProcessInfo.processInfo.systemUptime;
+      [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:remain]];
+    }
+    double scroll_sample = NSProcessInfo.processInfo.systemUptime * 1000;
+    (void)draw_at("scroll-settle", scroll_sample);
+    NSData *scroll = draw_at("scroll", scroll_sample);
     assert(![scroll isEqual:icon]);
     graphics();
     assert(task.isRunning && kill(task.processIdentifier, SIGKILL)==0);
@@ -813,7 +822,7 @@ int main(int argc, char **argv) {
     assert(api->restart(2));
     api->retire(lease, 1);
     launch(argv[2], argv[3]);
-    NSData *replay = draw("replay");
+    NSData *replay = draw_at("replay", scroll_sample);
     assert([scroll isEqual:replay] && glyphs && images);
     [requests.fileHandleForWriting closeFile];
     [task waitUntilExit];
