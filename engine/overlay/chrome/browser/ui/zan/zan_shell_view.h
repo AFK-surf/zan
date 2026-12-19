@@ -94,6 +94,8 @@ class ZanShellView : public views::View,
   PopupSurface FlyoutTextureSurface() const;
   bool IsOverlayShowing() const;
   bool IsEmptyNtpShowing() const;
+  bool CanPushOverlayOmniboxDelta() const;
+  void NotifyOverlayOmniboxUpdated(const base::DictValue& omnibox_dict);
   void NotifyOverlaySnapshotUpdated(const base::DictValue& base_snapshot,
                                     bool omnibox_only = false);
 #if BUILDFLAG(IS_WIN)

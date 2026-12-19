@@ -2873,6 +2873,7 @@ struct ZanOverlayWidget {
   };
   ResetCounter overlay_sync_state_;
   ResetCounter overlay_snapshot_gate_;
+  struct ClearCounter { void clear() {} } last_omnibox_delta_json_;
   std::unique_ptr<int> paint_as_active_lock_;
   void UnregisterHiddenWarm() {}
   void UninstallParentFocusSubclass() {}

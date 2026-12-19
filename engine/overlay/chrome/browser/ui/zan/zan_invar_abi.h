@@ -37,7 +37,9 @@ extern "C" {
 #define ZAN_INVAR_CAP_PRESENTED (1u << 5)
 // Exports zan_invar_present_now(surface_id) for synchronous warm-reopen present.
 #define ZAN_INVAR_CAP_PRESENT_NOW (1u << 6)
-// (1u << 7) reserved (removed edge_rail)
+// The UI decodes `{"omniboxOnly":true,"omnibox":{...}}` lightweight delta
+// payloads so omnibox keystrokes do not rebuild/serialize the full snapshot.
+#define ZAN_INVAR_CAP_OMNIBOX_DELTA (1u << 7)
 // The library builds `kind = "drag_card"` surfaces (a dragged tab's card over the page);
 // asked before attaching one, as for the Peek rail.
 #define ZAN_INVAR_CAP_DRAG_CARD (1u << 8)

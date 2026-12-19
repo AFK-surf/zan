@@ -88,6 +88,8 @@ class ZanOverlayWidget : public views::WidgetObserver {
                       const std::string& payload);
 #endif
   void SetInvarSidebar(ZanInvarSidebar* sidebar);
+  bool CanPushOmniboxDelta() const;
+  void PushInvarOmniboxDeltaOnly(const base::DictValue& omnibox_dict);
   void OnSidebarSnapshotUpdated(
       const base::DictValue& base_snapshot,
       OverlaySnapshotUpdateKind kind = OverlaySnapshotUpdateKind::kBaseState);
@@ -185,6 +187,7 @@ class ZanOverlayWidget : public views::WidgetObserver {
   std::string last_show_signature_;
   OverlaySyncState overlay_sync_state_;
   ZanSnapshotGate overlay_snapshot_gate_;
+  std::string last_omnibox_delta_json_;
   base::OneShotTimer release_hidden_timer_;
 
   base::ScopedMultiSourceObservation<views::Widget, views::WidgetObserver>

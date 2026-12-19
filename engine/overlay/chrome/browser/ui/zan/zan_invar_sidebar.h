@@ -206,6 +206,7 @@ class ZanInvarSidebar : public TabStripModelObserver,
       const base::DictValue& overlay_request,
       bool open,
       int seq);
+  base::DictValue BuildOmniboxPayloadDict() const;
   base::DictValue FlushAndBuildOverlaySnapshot(
       const base::DictValue& overlay_request,
       bool open,
@@ -364,6 +365,7 @@ class ZanInvarSidebar : public TabStripModelObserver,
                         uint64_t seq,
                         const std::string& query,
                         base::ListValue matches);
+  void PushOmniboxUpdateToOverlay();
   void SyncExtensionsBridge();
   void OnExtensionsChanged();
   void SyncDownloadObserver();

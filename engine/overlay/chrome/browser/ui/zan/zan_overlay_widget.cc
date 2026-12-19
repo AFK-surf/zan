@@ -203,6 +203,34 @@ void ZanOverlayWidget::SetInvarSidebar(ZanInvarSidebar* sidebar) {
   invar_sidebar_ = sidebar;
 }
 
+bool ZanOverlayWidget::CanPushOmniboxDelta() const {
+  ZanInvarLoader* loader = OverlayLoader();
+  return invar_surface_id_ > 0 && IsShowing() && popup_owner_.generation == 0 &&
+         loader && loader->is_loaded() &&
+         overlay_sync_state_.PlanOmniboxPush(
+             /*overlay_showing=*/true,
+             loader->HasCapability(ZAN_INVAR_CAP_OMNIBOX_DELTA)) ==
+             OverlayOmniboxPushMode::kOmniboxDeltaOnly;
+}
+
+void ZanOverlayWidget::PushInvarOmniboxDeltaOnly(
+    const base::DictValue& omnibox_dict) {
+  if (!CanPushOmniboxDelta()) {
+    return;
+  }
+  base::DictValue delta;
+  delta.Set("omniboxOnly", true);
+  delta.Set("omnibox", omnibox_dict.Clone());
+  std::optional<std::string> encoded = base::WriteJson(delta);
+  if (!encoded || encoded->empty() || *encoded == last_omnibox_delta_json_) {
+    return;
+  }
+  last_omnibox_delta_json_ = *encoded;
+  OverlayLoader()->push_snapshot()(invar_surface_id_, encoded->data(),
+                                   static_cast<uint32_t>(encoded->size()));
+  KickVsyncPump();
+}
+
 void ZanOverlayWidget::OnSidebarSnapshotUpdated(
     const base::DictValue& base_snapshot,
     OverlaySnapshotUpdateKind kind) {
@@ -260,6 +288,7 @@ void ZanOverlayWidget::PushInvarOverlayDeltaOnly(const base::DictValue& request,
   if (!overlay_snapshot_gate_.ShouldPush(*encoded)) {
     return;
   }
+  last_omnibox_delta_json_.clear();
   loader->push_snapshot()(invar_surface_id_, encoded->data(),
                           static_cast<uint32_t>(encoded->size()));
   if (open) {
@@ -292,6 +321,7 @@ void ZanOverlayWidget::PushInvarOverlayState(
   if (!overlay_snapshot_gate_.ShouldPush(*encoded)) {
     return;
   }
+  last_omnibox_delta_json_.clear();
   OverlayLoader()->push_snapshot()(
       invar_surface_id_, encoded->data(),
       static_cast<uint32_t>(encoded->size()));
@@ -1086,6 +1116,7 @@ void ZanOverlayWidget::EnsureWidget() {
 #endif
   overlay_sync_state_.Reset();
   overlay_snapshot_gate_.Reset();
+  last_omnibox_delta_json_.clear();
   widget_observations_.AddObservation(widget_.get());
   if (!widget_observations_.IsObservingSource(browser_widget)) {
     browser_widget_ = browser_widget;
@@ -1136,6 +1167,7 @@ void ZanOverlayWidget::DestroyWidget() {
   invar_host_ = nullptr;
   overlay_sync_state_.Reset();
   overlay_snapshot_gate_.Reset();
+  last_omnibox_delta_json_.clear();
   widget_.reset();
 }
 
@@ -1474,6 +1506,7 @@ void ZanOverlayWidget::OnWidgetDestroying(views::Widget* widget) {
     invar_host_ = nullptr;
     overlay_sync_state_.Reset();
     overlay_snapshot_gate_.Reset();
+    last_omnibox_delta_json_.clear();
     paint_as_active_lock_.reset();
     base::SequencedTaskRunner::GetCurrentDefault()->DeleteSoon(
         FROM_HERE, std::move(widget_));

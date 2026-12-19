@@ -135,7 +135,7 @@ static int start(void *ctx, void (*wake)(void *), ZanRemotePacket send, uint64_t
   if (zan_invar_init(ZAN_INVAR_ABI_VERSION) <= 0) return 0;
   // Process-wide like the recorder. No borrowed surface or host context.
   iv_remote_set_diagnostic(diagnostic, NULL);
-  return ZAN_REMOTE_WITH_LAZY_BOOST_CSS;
+  return ZAN_REMOTE_WITH_OMNIBOX_DELTA;
 }
 
 static int permits(const char *kind, uint32_t len) {

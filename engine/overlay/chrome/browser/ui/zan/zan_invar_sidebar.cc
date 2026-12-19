@@ -4252,8 +4252,7 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
                           self->shell_view_->IsEmptyNtpShowing())) {
                 return;
               }
-              self->shell_view_->NotifyOverlaySnapshotUpdated(
-                  self->BuildSnapshot(), /*omnibox_only=*/true);
+              self->PushOmniboxUpdateToOverlay();
             },
             weak_factory_.GetWeakPtr(), expected_generation, seq));
     return;
@@ -6188,6 +6187,33 @@ void ZanInvarSidebar::HandleSetDragRects(const ZanInvarRect* rects,
   }
 }
 
+base::DictValue ZanInvarSidebar::BuildOmniboxPayloadDict() const {
+  base::DictValue omni;
+  if (cached_omnibox_seq_ > 0 &&
+      cached_omnibox_profile_id_ == GetActiveProfileId()) {
+    omni.Set("seq", static_cast<int>(cached_omnibox_seq_));
+    omni.Set("query", cached_omnibox_query_);
+    omni.Set("matches", cached_omnibox_matches_.Clone());
+  } else {
+    omni.Set("seq", 0);
+    omni.Set("query", "");
+    omni.Set("matches", base::ListValue());
+  }
+  return omni;
+}
+
+void ZanInvarSidebar::PushOmniboxUpdateToOverlay() {
+  if (!shell_view_) {
+    return;
+  }
+  if (shell_view_->CanPushOverlayOmniboxDelta()) {
+    shell_view_->NotifyOverlayOmniboxUpdated(BuildOmniboxPayloadDict());
+    return;
+  }
+  shell_view_->NotifyOverlaySnapshotUpdated(BuildSnapshot(),
+                                            /*omnibox_only=*/true);
+}
+
 void ZanInvarSidebar::OnOmniboxResults(const std::string& profile_id,
                                        uint64_t seq,
                                        const std::string& query,
@@ -6202,8 +6228,7 @@ void ZanInvarSidebar::OnOmniboxResults(const std::string& profile_id,
   PrefetchFaviconsForMatchList(cached_omnibox_matches_);
   if (shell_view_ && (shell_view_->IsOverlayShowing() ||
                       shell_view_->IsEmptyNtpShowing())) {
-    shell_view_->NotifyOverlaySnapshotUpdated(BuildSnapshot(),
-                                              /*omnibox_only=*/true);
+    PushOmniboxUpdateToOverlay();
   }
 }
 
