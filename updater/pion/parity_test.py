@@ -2104,7 +2104,12 @@ def check_windows_launcher(pion_launcher: Path, tmp: Path, *, defer_early_exit: 
         [lambda c=case: run_case(*c) for case in cases],
         workers=min(len(cases), cpu_workers()),
     ))
-    run_early_exit = lambda: run_case(*early_exit_case)
+    def run_early_exit(*, skip: bool = False) -> int:
+        if skip:
+            ORACLE.value(f"launch:{early_exit_case[0]}")
+            return 0
+        return run_case(*early_exit_case)
+
     if defer_early_exit:
         return checks, run_early_exit
     checks += run_early_exit()
@@ -2573,6 +2578,28 @@ def check_shifted_delta_sizes(go_bin: Path, pion_bin: Path, tmp: Path) -> int:
     return checks
 
 
+def wait_for_quiet_gate(gate: Path, timeout_s: float = 120.0, poll_s: float = 0.05) -> str:
+    """Wait for the outer CI runner's quiet gate file and return 'ready', 'abort', or 'timeout'."""
+    deadline = time.monotonic() + timeout_s
+    while True:
+        if gate.exists():
+            try:
+                state = gate.read_text(encoding="utf-8").strip()
+            except OSError:
+                state = ""
+            if state:
+                return state
+        if time.monotonic() >= deadline:
+            print(
+                f"WARNING: quiet gate {gate} did not appear within {timeout_s:g}s; "
+                "proceeding with early-exit check",
+                file=sys.stderr,
+                flush=True,
+            )
+            return "timeout"
+        time.sleep(poll_s)
+
+
 def windows_parity(args, tmp: Path) -> int:
     pion = Path(args.pion_bin).resolve()
     launcher = Path(args.launcher_bin).resolve()
@@ -2610,12 +2637,18 @@ def windows_parity(args, tmp: Path) -> int:
 
     # Run `early-exit` only after the 5-way parity pool and (when invoked via test-updater-win.py) any overlapping
     # `pionc test` work have drained, so the 500 ms early-crash probe runs on an uncontended runner.
-    if args.quiet_gate_file:
-        gate = Path(args.quiet_gate_file)
-        deadline = time.monotonic() + 120.0
-        while not gate.exists() and time.monotonic() < deadline:
-            time.sleep(0.05)
     assert len(deferred_early_exit) == 1, "expected deferred early-exit launcher check"
+    if args.quiet_gate_file:
+        state = wait_for_quiet_gate(Path(args.quiet_gate_file))
+        if state == "abort":
+            print(
+                f"NOTE: quiet gate {args.quiet_gate_file} signaled abort; "
+                "skipping deferred early-exit check",
+                file=sys.stderr,
+                flush=True,
+            )
+            deferred_early_exit[0](skip=True)
+            return total
     total += deferred_early_exit[0]()
     return total
 

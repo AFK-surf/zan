@@ -1,5 +1,5 @@
 """Offline job, artifact and workflow fixtures. No Actions calls or release builds."""
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from datetime import datetime, timezone
 import hashlib
 import io
@@ -276,6 +276,72 @@ class DesktopTest(unittest.TestCase):
                     self.assertFalse(dest.exists())
                     gates.download(row, dest)
                     self.assertEqual((dest / name).read_text(), "fixture")
+
+    def test_download_retries_transient_failure_and_overwrites_partial_archive(self):
+        row, _ = fixture("win32-x64")
+        with tempfile.TemporaryDirectory() as tmp:
+            archive = Path(tmp, "fixture.zip")
+            with zipfile.ZipFile(archive, "w") as z:
+                z.writestr("good.dll", "fixture")
+            row["digest"] = "sha256:" + hashlib.sha256(archive.read_bytes()).hexdigest()
+            counter = Path(tmp, "attempts.txt")
+            helper = (
+                "import pathlib, sys\n"
+                "c = pathlib.Path(sys.argv[1])\n"
+                "n = int(c.read_text()) + 1 if c.exists() else 1\n"
+                "c.write_text(str(n))\n"
+                "if n == 1:\n"
+                "    sys.stdout.buffer.write(b'corrupt-partial-zip-1')\n"
+                "    sys.stderr.write('read tcp 10.0.0.1:443: operation timed out\\n')\n"
+                "    sys.exit(1)\n"
+                "if n == 2:\n"
+                "    sys.stdout.buffer.write(b'corrupt-partial-zip-2')\n"
+                "    sys.stderr.write('tls handshake timeout\\n')\n"
+                "    sys.exit(1)\n"
+                "sys.stdout.buffer.write(pathlib.Path(sys.argv[2]).read_bytes())\n"
+            )
+            sleeps = []
+            dest = Path(tmp, "out")
+            err = io.StringIO()
+            with patch.object(gates, "api", return_value=[sys.executable, "-c", helper, str(counter), str(archive)]), \
+                    patch.object(gates.time, "sleep", side_effect=sleeps.append), \
+                    redirect_stderr(err):
+                gates.download(row, dest)
+            self.assertEqual(int(counter.read_text()), 3)
+            self.assertEqual(sleeps, [2, 5])
+            self.assertEqual((dest / "good.dll").read_text(), "fixture")
+            log = err.getvalue()
+            self.assertIn("attempt 1/3 failed (exit 1): read tcp 10.0.0.1:443: operation timed out; retrying in 2s", log)
+            self.assertIn("attempt 2/3 failed (exit 1): tls handshake timeout; retrying in 5s", log)
+
+    def test_download_fails_after_exhausting_retries(self):
+        row, _ = fixture("win32-x64")
+        with tempfile.TemporaryDirectory() as tmp:
+            counter = Path(tmp, "attempts.txt")
+            helper = (
+                "import pathlib, sys\n"
+                "c = pathlib.Path(sys.argv[1])\n"
+                "n = int(c.read_text()) + 1 if c.exists() else 1\n"
+                "c.write_text(str(n))\n"
+                "sys.stdout.buffer.write(b'partial-bytes')\n"
+                "sys.stderr.write('read tcp 10.0.0.1:443: operation timed out\\n')\n"
+                "sys.exit(1)\n"
+            )
+            sleeps = []
+            dest = Path(tmp, "out")
+            err = io.StringIO()
+            with patch.object(gates, "api", return_value=[sys.executable, "-c", helper, str(counter)]), \
+                    patch.object(gates.time, "sleep", side_effect=sleeps.append), \
+                    redirect_stderr(err), \
+                    self.assertRaises(subprocess.CalledProcessError):
+                gates.download(row, dest)
+            self.assertEqual(int(counter.read_text()), 3)
+            self.assertEqual(sleeps, [2, 5])
+            self.assertFalse(dest.exists())
+            log = err.getvalue()
+            self.assertIn("attempt 1/3 failed (exit 1): read tcp 10.0.0.1:443: operation timed out; retrying in 2s", log)
+            self.assertIn("attempt 2/3 failed (exit 1): read tcp 10.0.0.1:443: operation timed out; retrying in 5s", log)
+            self.assertIn("attempt 3/3 failed (exit 1): read tcp 10.0.0.1:443: operation timed out", log)
 
     def test_ci_trace_follows_layout_and_counts_toward_wall_clock(self):
         def check(change=lambda a, b: None):
