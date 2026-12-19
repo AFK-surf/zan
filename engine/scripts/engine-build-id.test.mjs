@@ -17,6 +17,7 @@ import {
   checkArtifact,
   checkRebinding,
   checkRecord,
+  computeEngineKey,
   describeBuild,
   engineDrift,
   engineInputs,
@@ -437,3 +438,69 @@ test("package scripts stamp the manifest host's build record into zan-version.js
   assert.deepEqual(BUILD_FIELDS, RECORD_FIELDS.slice(3));
   assert.ok(ENGINE_INPUTS.includes("engine/gn/mac.gn") && ENGINE_INPUTS.includes("engine/gn/win.gn"));
 });
+
+test("computeEngineKey is stable across ui/ commits and changes on any engine input change", () =>
+  withRepo((repo) => {
+    write(repo, "engine/gn/profiles/release.gn", "symbol_level = 1\n");
+    write(repo, "engine/gn/profiles/release.mac.gn", "enable_dsyms = true\n");
+    const c1 = commitAll(repo, "base");
+    const k1 = computeEngineKey(repo, c1, "darwin-arm64", "default");
+    assert.match(k1.key, /^[0-9a-f]{16}$/);
+    assert.equal(k1.schemaVersion, 2);
+    assert.equal(k1.chromiumVersion, "160.0.8195.19");
+    assert.equal(k1.platform, "darwin-arm64");
+    assert.equal(k1.gnProfile, "default");
+
+    // UI-only commit must keep exact same engineKey
+    write(repo, "ui/packages/zan_shell/view.pion", "view v2\n");
+    const cUi = commitAll(repo, "ui change");
+    const kUi = computeEngineKey(repo, cUi, "darwin-arm64", "default");
+    assert.equal(kUi.key, k1.key);
+    assert.notEqual(kUi.zanCommit, k1.zanCommit);
+    assert.notEqual(kUi.zanTree, k1.zanTree);
+
+    // Different platform or gnProfile changes key
+    assert.notEqual(computeEngineKey(repo, cUi, "win32-x64", "default").key, k1.key);
+    assert.notEqual(computeEngineKey(repo, cUi, "darwin-arm64", "release").key, k1.key);
+
+    // Overlay change changes key
+    write(repo, "engine/overlay/chrome/browser/ui/zan/zan_hooks.cc", "int b;\n");
+    const cOverlay = commitAll(repo, "overlay change");
+    const kOverlay = computeEngineKey(repo, cOverlay, "darwin-arm64", "default");
+    assert.notEqual(kOverlay.key, k1.key);
+
+    // Patch change changes key
+    write(repo, "engine/patches/0001-test.patch", "diff\n");
+    const cPatch = commitAll(repo, "patch change");
+    const kPatch = computeEngineKey(repo, cPatch, "darwin-arm64", "default");
+    assert.notEqual(kPatch.key, kOverlay.key);
+
+    // GN args change changes key
+    write(repo, "engine/gn/mac.gn", 'target_os = "mac"\nenable_stripping = true\n');
+    const cGn = commitAll(repo, "gn change");
+    const kGn = computeEngineKey(repo, cGn, "darwin-arm64", "default");
+    assert.notEqual(kGn.key, kPatch.key);
+
+    // chromiumCommit change changes key
+    write(repo, "engine-manifest.json", JSON.stringify(manifestWith(null, { chromiumCommit: "e".repeat(40) })));
+    const cPin = commitAll(repo, "pin change");
+    const kPin = computeEngineKey(repo, cPin, "darwin-arm64", "default");
+    assert.notEqual(kPin.key, kGn.key);
+
+    // CLI `key` and `key --json`
+    const cliPlain = spawnSync(
+      process.execPath,
+      [path.join(scriptDir, "engine-build-id.mjs"), "key", "--repo", repo, "--ref", cPin, "--platform", "darwin-arm64"],
+      { encoding: "utf8" },
+    );
+    assert.equal(cliPlain.status, 0, cliPlain.stderr);
+    assert.equal(cliPlain.stdout, `${kPin.key}\n`);
+
+    const cliJson = spawnSync(
+      process.execPath,
+      [path.join(scriptDir, "engine-build-id.mjs"), "key", "--repo", repo, "--ref", cPin, "--json"],
+      { encoding: "utf8" },
+    );
+    assert.equal(cliJson.status, 0, cliJson.stderr);
+    assert.deepEqual(JSON.parse(cliJson.stdout), kPin);
+  }));

@@ -344,7 +344,7 @@ test("inferPrevEngineVersion returns empty string for non-standard tarball names
   assert.equal(opts.prevEngineVersion, "");
 });
 
-test("buildCompileCommand keeps autoninja by default and switches to siso REAPI cache mode when reapiAddress is set", () => {
+test("buildCompileCommand runs autoninja with requested jobs", () => {
   const defaultOpts = parseBuildArgs(["--jobs", "10"], {
     repoDir,
     env: {},
@@ -352,103 +352,10 @@ test("buildCompileCommand keeps autoninja by default and switches to siso REAPI 
     cpuCount: 16,
     existsSync: () => false,
   });
-  assert.deepEqual(buildCompileCommand(defaultOpts, { existsSync: () => false }), {
+  assert.deepEqual(buildCompileCommand(defaultOpts), {
     bin: "nice",
     args: ["-n", "10", "autoninja", "-j", "10", "-C", "out/Release", "chrome"],
   });
-
-  // Loopback addresses auto-enable -reapi_insecure
-  for (const addr of ["127.0.0.1:9092", "localhost:9092", "[::1]:9092"]) {
-    const loopbackOpts = parseBuildArgs(["--jobs", "8", "--reapi-address", addr], {
-      repoDir,
-      env: {},
-      homeDir: "/Users/alice",
-      cpuCount: 16,
-      existsSync: () => false,
-    });
-    assert.equal(loopbackOpts.reapiInsecure, true);
-    assert.equal(loopbackOpts.reapiInstance, "default_instance");
-    assert.deepEqual(buildCompileCommand(loopbackOpts, { existsSync: () => false }), {
-      bin: "nice",
-      args: [
-        "-n",
-        "10",
-        "siso",
-        "ninja",
-        "-C",
-        "out/Release",
-        "-local_jobs",
-        "8",
-        `-reapi_address=${addr}`,
-        "-reapi_insecure",
-        "-reapi_instance=default_instance",
-        "-re_exec_enable=false",
-        "-re_cache_enable_read=true",
-        "-re_cache_enable_write=true",
-        "chrome",
-      ],
-    });
-  }
-
-  // Remote address defaults to TLS (no -reapi_insecure), prefers local cipd siso, and honors --reapi-read-only
-  const remoteOpts = parseBuildArgs(
-    [
-      "--chromium-src",
-      "/Volumes/work/chromium/src",
-      "--jobs",
-      "6",
-      "--reapi-address",
-      "cache.example.com:443",
-      "--reapi-instance",
-      "zan-prod",
-      "--reapi-read-only",
-    ],
-    { repoDir, env: {}, homeDir: "/Users/alice", cpuCount: 16, existsSync: () => false },
-  );
-  assert.equal(remoteOpts.reapiInsecure, false);
-  assert.equal(remoteOpts.reapiReadOnly, true);
-  const expectedSiso = path.join("/Volumes/work/chromium/src", "third_party", "siso", "cipd", "siso");
-  assert.deepEqual(buildCompileCommand(remoteOpts, { existsSync: (p) => p === expectedSiso }), {
-    bin: "nice",
-    args: [
-      "-n",
-      "10",
-      expectedSiso,
-      "ninja",
-      "-C",
-      "out/Release",
-      "-local_jobs",
-      "6",
-      "-reapi_address=cache.example.com:443",
-      "-reapi_instance=zan-prod",
-      "-re_exec_enable=false",
-      "-re_cache_enable_read=true",
-      "-re_cache_enable_write=false",
-      "chrome",
-    ],
-  });
-
-  // Env fallbacks: ZAN_REAPI_ADDRESS, ZAN_REAPI_INSTANCE, ZAN_REAPI_INSECURE=1
-  const envOpts = parseBuildArgs(["--dry-run"], {
-    repoDir,
-    env: {
-      ZAN_REAPI_ADDRESS: "cache.internal:9092",
-      ZAN_REAPI_INSTANCE: "ci-cache",
-      ZAN_REAPI_INSECURE: "1",
-    },
-    homeDir: "/Users/alice",
-    cpuCount: 8,
-    existsSync: () => false,
-  });
-  assert.equal(envOpts.reapiAddress, "cache.internal:9092");
-  assert.equal(envOpts.reapiInstance, "ci-cache");
-  assert.equal(envOpts.reapiInsecure, true);
-  const dry = runMacHostBuild(envOpts, { run: () => "", log: () => {}, existsSync: () => false });
-  assert.ok(
-    dry.plan.steps.includes(
-      "nice -n 10 siso ninja -C out/Release -local_jobs 8 -reapi_address=cache.internal:9092 -reapi_insecure -reapi_instance=ci-cache -re_exec_enable=false -re_cache_enable_read=true -re_cache_enable_write=true chrome",
-    ),
-  );
 });
 
 test("resolveGitCachePath preserves GIT_CACHE_PATH and falls back to ~/zan-git-cache when present", () => {
