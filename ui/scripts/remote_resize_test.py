@@ -366,6 +366,7 @@ int main() {
   TestParkThenDestroyUnbindsAndErases();
   TestParkTargetChangedOnReopenRebindsCleanly();
   TestParkMultiSurfaceSidebarTickNoDesync();
+  TestSettleWakeDoesNotStallAllSurfaces();
   // Pre-show Prepare(): acquires 16ms CompositorLock, synchronously ticks &
   // dispatches GPU draw while compositor is still invisible, suppresses
   // spurious visibility dirtying on ShowInactive, avoids redundant Sync(),
