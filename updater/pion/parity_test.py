@@ -297,6 +297,8 @@ class Oracle:
 
 
 ORACLE = Oracle()
+# Windows CryptoAPI's Cert:\CurrentUser\My store fails under concurrent New-SelfSignedCertificate calls.
+_WIN_CERT_LOCK = threading.Lock()
 
 
 def run_bin(binary: Path, args: list[str], *, cwd: Path | None = None) -> tuple[int, bytes, bytes]:
@@ -1045,8 +1047,9 @@ pub fn main(w : World) -> Int {
             go_output(go_bin, ["setup-pack-fixture", stub, ui, own if packages else "", payload, exe])
         if packages:
             if os.name == "nt":
-                subprocess.check_call(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass",
-                                       "-File", tmp / "sfx-win" / "sign.ps1", exe])
+                with _WIN_CERT_LOCK:
+                    subprocess.check_call(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass",
+                                           "-File", tmp / "sfx-win" / "sign.ps1", exe])
             else:
                 exe.write_bytes(fake_sign(exe.read_bytes()))
         for idx, tool in enumerate((go_bin, binary)):
@@ -1285,8 +1288,8 @@ def run_umask(binary: Path, args: list[str]) -> subprocess.CompletedProcess:
 
 
 def check_bundle_archives(go_bin: Path, pion_bin: Path, tmp: Path) -> int:
-    checks = 0
-    for format_name, platform in (("tar.gz", "darwin-arm64"), ("zip", "win32-x64")):
+    def check_format(format_name: str, platform: str) -> int:
+        local_checks = 0
         name = "Zan.app" if format_name == "tar.gz" else "Zan"
         source = tmp / ("source-" + format_name) / name
         (source / "bin").mkdir(parents=True)
@@ -1317,7 +1320,7 @@ def check_bundle_archives(go_bin: Path, pion_bin: Path, tmp: Path) -> int:
                 rc_ref, ref, ref_err = run_bin(go_bin, ["tree-hash", str(source), platform])
                 rc_hash, actual, actual_err = run_bin(pion_bin, ["tree-hash", str(result), platform])
                 assert (rc_ref, rc_hash) == (0, 0) and actual == ref, (ref_err, actual_err, ref, actual)
-            checks += 2
+            local_checks += 2
 
         # Pion archives are deterministic and readable by the Python standard library.
         again = tmp / f"from-pion-again.{format_name}"
@@ -1334,7 +1337,14 @@ def check_bundle_archives(go_bin: Path, pion_bin: Path, tmp: Path) -> int:
         kept = again.read_bytes()
         assert run_bin(pion_bin, ["pack-archive", format_name, str(source), str(again)])[0] == 1
         assert again.read_bytes() == kept, "an existing output file is left unchanged"
-        checks += 1
+        local_checks += 1
+        return local_checks
+
+    formats = (("tar.gz", "darwin-arm64"), ("zip", "win32-x64"))
+    checks = sum(run_concurrently(
+        [lambda f=fmt, p=plat: check_format(f, p) for fmt, plat in formats],
+        workers=min(len(formats), cpu_workers()),
+    ))
 
     # Windows archives carry no links; the writer refuses rather than dropping one.
     linked = tmp / "linked-zip" / "Zan"
@@ -1466,7 +1476,8 @@ def check_pack_streaming(go_bin: Path, pion_bin: Path, tmp: Path) -> int:
         "code = subprocess.run(sys.argv[1:]).returncode\n"
         "print(code, resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss)\n"
     )
-    for format_name, platform in (("tar.gz", "darwin-arm64"), ("zip", "win32-x64")):
+
+    def run_one(format_name: str, platform: str) -> str:
         source = tmp / f"large-{format_name}" / "Zan"
         (source / "bin").mkdir(parents=True)
         with open(source / "bin" / "payload", "wb") as payload:
@@ -1478,7 +1489,6 @@ def check_pack_streaming(go_bin: Path, pion_bin: Path, tmp: Path) -> int:
         code, peak = map(int, run.stdout.split())
         peak_bytes = peak if sys.platform == "darwin" else peak * 1024
         assert code == 0 and peak_bytes < size // 2, (format_name, code, peak_bytes, run.stderr)
-        print(f"PACK_STREAM_PEAK format={format_name} input_bytes={size} peak_rss_bytes={peak_bytes}", flush=True)
         result = tmp / f"large-extract-{format_name}"
         rc, out, err = run_bin(go_bin, ["extract-archive", format_name, str(archive), str(result)])
         assert (rc, out) == (0, b""), (format_name, err)
@@ -1487,6 +1497,14 @@ def check_pack_streaming(go_bin: Path, pion_bin: Path, tmp: Path) -> int:
         shutil.rmtree(source.parent)
         shutil.rmtree(result)
         archive.unlink()
+        return f"PACK_STREAM_PEAK format={format_name} input_bytes={size} peak_rss_bytes={peak_bytes}"
+
+    formats = (("tar.gz", "darwin-arm64"), ("zip", "win32-x64"))
+    for line in run_concurrently(
+        [lambda f=fmt, p=plat: run_one(f, p) for fmt, plat in formats],
+        workers=min(len(formats), cpu_workers()),
+    ):
+        print(line, flush=True)
     return 2
 
 
@@ -2011,8 +2029,9 @@ def check_windows_launcher_resources(pion_launcher: Path, release_launcher: Path
         '  foreach ($s in $stores + "Cert:\\CurrentUser\\My") { Remove-Item -Path (Join-Path $s $cert.Thumbprint) -ErrorAction SilentlyContinue }\n'
         '  Remove-Item -Path $cer -ErrorAction SilentlyContinue\n'
         '}\n', encoding="utf-8")
-    status = subprocess.check_output(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(script), str(signed)],
-                                     text=True, timeout=120).strip()
+    with _WIN_CERT_LOCK:
+        status = subprocess.check_output(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(script), str(signed)],
+                                         text=True, timeout=120).strip()
     assert status == "Valid", status
     assert pe_identity(signed) == released and signed.stat().st_size > release_launcher.stat().st_size
     return 4
@@ -2067,7 +2086,7 @@ def check_windows_launcher(pion_launcher: Path, tmp: Path) -> int:
         ("no-chrome", {"chrome": False}, {}, "", 0, 127),
         ("strict-pointer", {"pointer": "app-0.5.4"}, {"ZAN_LAUNCHER_STRICT_CURRENT": "1"}, "", 0, 127),
     ]
-    for name, shape, env, tail, lines, code in cases:
+    def run_case(name, shape, env, tail, lines, code):
         base = root / f"{name}-pion"
         layout(base, pion_launcher, **shape)
         go_code, go_lines = ORACLE.value(f"launch:{name}")
@@ -2077,7 +2096,12 @@ def check_windows_launcher(pion_launcher: Path, tmp: Path) -> int:
         (go_code, go_lines), (pion_code, pion_lines) = outcomes
         assert go_code == pion_code == code, (name, outcomes)
         assert go_lines == pion_lines and len(pion_lines) == lines, (name, outcomes)
-        checks += 1
+        return 1
+
+    checks += sum(run_concurrently(
+        [lambda c=case: run_case(*c) for case in cases],
+        workers=min(len(cases), cpu_workers()),
+    ))
     return checks
 
 
@@ -2392,21 +2416,27 @@ def check_windows_setup_pack(pion_tool: Path, tmp: Path) -> int:
         'finally { Remove-Item -Path ("Cert:\\CurrentUser\\My\\" + $cert.Thumbprint) }\n', encoding="utf-8")
 
     def sign(*files: Path) -> None:
-        subprocess.check_call(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(script), *map(str, files)], timeout=300)
+        with _WIN_CERT_LOCK:
+            subprocess.check_call(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(script), *map(str, files)], timeout=300)
         for f in files:
             assert pe_cert_size(f.read_bytes()) > 0, f"{f} has no certificate table after signing"
     sign(uninstaller)
     pack_tool = [str(pion_tool), "setup-pack"]
     checks = 0
     # Signatures are new on every run, so nothing of Go's applies: Pion packs, verifies,
-    # and refuses a signed installer whose Uninstall.exe is not signed.
-    for kind, extra in (("own", ["--uninstaller", str(uninstaller)]), ("plain", [])):
+    # and refuses a signed installer whose Uninstall.exe is not signed. Pack both first so
+    # one PowerShell cert/signing session signs both outputs instead of two separate starts.
+    packed_cases = [("own", ["--uninstaller", str(uninstaller)]), ("plain", [])]
+    outputs: list[tuple[str, Path]] = []
+    for kind, extra in packed_cases:
         out = root / f"pion-{kind}.exe"
         pack = [*pack_tool, "--stub", str(stub), "--src", str(src.parent), "--version", "0.5.6", "--out", str(out), *extra]
         assert subprocess.run(pack, capture_output=True, timeout=300).returncode == 0, kind
         unsigned = subprocess.run([*pack_tool, "--verify", str(out)], capture_output=True, timeout=300)
         assert unsigned.returncode == 0 and b"signed=false" in unsigned.stdout, (kind, unsigned)
-        sign(out)
+        outputs.append((kind, out))
+    sign(*(out for _, out in outputs))
+    for kind, out in outputs:
         signed = subprocess.run([*pack_tool, "--verify", str(out), "--require-signature"], capture_output=True, timeout=300)
         assert (signed.returncode == 0) == (kind == "own"), (kind, signed)
         assert kind == "plain" or b"signed=true" in signed.stdout, signed
@@ -2563,7 +2593,7 @@ def windows_parity(args, tmp: Path) -> int:
         lambda: check_updater_commands(pion, tmp),
         lambda: check_windows_launcher(launcher, tmp),
         lambda: check_windows_launcher_resources(launcher, Path(args.launcher_release_bin).resolve(), tmp),
-    ], workers=4))
+    ], workers=5))
 
 
 def main() -> None:

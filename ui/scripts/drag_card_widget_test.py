@@ -321,20 +321,29 @@ int main() {
 '''
 
 
+def _run_variant(win: bool) -> str:
+    mocks = dict(MOCKS)
+    mocks["build/build_config.h"] = (
+        "#pragma once\n#define BUILDFLAG(x) BUILDFLAG_##x\n"
+        f"#define BUILDFLAG_IS_WIN {int(win)}\n#define BUILDFLAG_IS_MAC {int(not win)}\n"
+    )
+    return compile_and_run(
+        MAIN,
+        "drag_card_widget_test",
+        unsafe_buffer_usage=True,
+        extra_sources=[ZAN_DIR / "zan_drag_card_widget.cc"],
+        mock_headers=mocks,
+        capture_output=True,
+    )
+
+
 def main() -> int:
-    for win in (False, True):
-        mocks = dict(MOCKS)
-        mocks["build/build_config.h"] = (
-            "#pragma once\n#define BUILDFLAG(x) BUILDFLAG_##x\n"
-            f"#define BUILDFLAG_IS_WIN {int(win)}\n#define BUILDFLAG_IS_MAC {int(not win)}\n"
-        )
-        compile_and_run(
-            MAIN,
-            "drag_card_widget_test",
-            unsafe_buffer_usage=True,
-            extra_sources=[ZAN_DIR / "zan_drag_card_widget.cc"],
-            mock_headers=mocks,
-        )
+    from concurrent.futures import ThreadPoolExecutor
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        futs = [pool.submit(_run_variant, win) for win in (False, True)]
+        for fut in futs:
+            sys.stdout.write(fut.result())
     return 0
 
 

@@ -725,7 +725,7 @@ int main() {
 '''
 
 
-def run_mac() -> None:
+def run_mac() -> str:
     mocks = dict(MOCKS)
     mocks["build/build_config.h"] = mocks["build/build_config.h"].replace(
         "BUILDFLAG_IS_WIN 1", "BUILDFLAG_IS_WIN 0\n#define BUILDFLAG_IS_MAC 1")
@@ -744,13 +744,13 @@ def run_mac() -> None:
   bool EnsureLoaded()""")
     mac = MAIN[:MAIN.index("int main()")].replace(
         "#if !BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC)", "#if !BUILDFLAG(IS_MAC)")
-    compile_and_run(mac + MAC_MAIN, "peek_rail_mac_test",
-                    extra_flags=["-Wno-unused-parameter", "-Wno-unused-function"],
-                    extra_sources=[ZAN_DIR / "zan_peek_rail_widget.cc"], mock_headers=mocks)
+    return compile_and_run(mac + MAC_MAIN, "peek_rail_mac_test",
+                           extra_flags=["-Wno-unused-parameter", "-Wno-unused-function"],
+                           extra_sources=[ZAN_DIR / "zan_peek_rail_widget.cc"], mock_headers=mocks,
+                           capture_output=True)
 
 
-def main() -> int:
-    run_mac()
+def run_win() -> str:
     # The drag card imports MOCKS and supplies its own visibility method.
     mocks = dict(MOCKS)
     widget = "ui/views/widget/widget.h"
@@ -763,13 +763,26 @@ def main() -> int:
     src = (ZAN_DIR / "zan_peek_widget.cc").read_text(encoding="utf-8")
     sync = extract_braced(src, "void SyncRail(const pm::Frame& frame)")
     popup = extract_slice(sync, "if (!present)", "rail_->SetOpacity(invar ? 1.0f : 0.0f);", include_end=True)
-    compile_and_run(
+    return compile_and_run(
         MAIN.replace("@SYNC_POPUP@", popup),
         "peek_rail_widget_test",
         extra_flags=["-Wno-unused-parameter"],
         extra_sources=[ZAN_DIR / "zan_peek_rail_widget.cc"],
         mock_headers=mocks,
+        capture_output=True,
     )
+
+
+def main() -> int:
+    from concurrent.futures import ThreadPoolExecutor
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        mac_fut = pool.submit(run_mac)
+        win_fut = pool.submit(run_win)
+        mac_out = mac_fut.result()
+        win_out = win_fut.result()
+    sys.stdout.write(mac_out)
+    sys.stdout.write(win_out)
     return 0
 
 

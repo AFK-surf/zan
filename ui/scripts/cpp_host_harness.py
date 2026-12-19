@@ -311,6 +311,10 @@ class _Build:
             w = os.path.normcase(os.path.abspath(self.work))
             if a == w or a.startswith(w + os.sep):
                 return WORK_TOKEN + a[len(w):].replace(os.sep, "/")
+            ra = os.path.normcase(os.path.realpath(path))
+            rw = os.path.normcase(os.path.realpath(self.work))
+            if ra == rw or ra.startswith(rw + os.sep):
+                return WORK_TOKEN + ra[len(rw):].replace(os.sep, "/")
         return path
 
     def denorm(self, name: str) -> str:
