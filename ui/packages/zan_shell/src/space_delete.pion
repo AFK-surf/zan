@@ -48,15 +48,29 @@ fn zan_space_delete_on(store : SidebarStore) -> Bool {
 
 /// The dialog in the overlay `root`: there while the overlay is open for it on a Space this window asked about, that
 /// Space still one of several. Cancel, Escape and a press outside close the overlay with nothing sent; Delete sends
-/// `deleteSpace`, once. An ask goes with the overlay it was shown in: closed, or opened anew for something else.
+/// `deleteSpace`, once. An ask goes with the overlay it was shown in: closed, or opened anew for something else. A host
+/// that opens the overlay for the dialog itself names the Space (`initialQuery`: the redo of a deletion).
 fn build_zan_space_delete_dialog(root : view::View, store : SidebarStore, dark_by : () -> Bool) -> Unit {
   let shown_seq : signals::Ref[Option[Int]] = ui::ref_new(None)
+  let host_seq : signals::Ref[Int] = ui::ref_new(-1)
   root.reacts(
     fn() { (store.overlay_open.get(), store.overlay_seq.get(), store.overlay_intent.get(), zan_space_delete_asked(store), store.space_ids.get().length()) },
     fn(now : (Bool, Int, String, String, Int)) -> Unit {
       let (open, seq, intent, sid, spaces) = now
       if sid == "" {
         shown_seq.v = None
+        // The host's own ask (the redo of a Space deletion): its overlay opened for the dialog on the Space it names,
+        // once for that opening.
+        let named = store.overlay_initial_query.v
+        if open && intent == ZAN_SPACE_DELETE_INTENT && named != "" && host_seq.v != seq {
+          host_seq.v = seq
+          if spaces > 1 && store.space_ids.untracked().contains(named) {
+            let (_, n, _) = zan_space_delete_ask.untracked()
+            zan_space_delete_ask.set((store.snapshot.untracked().window_id, n + 1, named))
+          } else {
+            (store.invoke)("overlayClose", "{}")
+          }
+        }
         return
       }
       match shown_seq.v {

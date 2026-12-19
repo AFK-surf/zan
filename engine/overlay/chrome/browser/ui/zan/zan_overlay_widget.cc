@@ -860,7 +860,10 @@ bool ZanOverlayWidget::ShowFromHost(const std::string& intent,
   // created in the sidebar, kept by the shell until the Space is made)
   const bool space_theme =
       intent == "spaceTheme" || intent == "spaceThemeDraft";
-  request.Set("intent", (intent == "navigate" || intent == "newTab" ||
+  // (`confirmDeleteSpace`: the window's Delete Space dialog, asked for by a
+  // Space menu, or by a redo with the Space as `initial_query`)
+  request.Set("intent", (intent == "confirmDeleteSpace" ||
+                         intent == "navigate" || intent == "newTab" ||
                          intent == "settings" || space_theme)
                             ? intent
                             : std::string("command"));

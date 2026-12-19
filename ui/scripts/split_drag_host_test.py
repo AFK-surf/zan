@@ -272,6 +272,11 @@ class ZanInvarSidebar {
                            int32_t reply_surface_id,
                            uint64_t req_id);
   bool HandleUndoTabOperationShortcut();
+  // (a Space deletion's undo and the redo key are the store's and the overlay's: counted here, run in the browser)
+  int space_undos = 0;
+  int redos = 0;
+  bool UndoDeleteSpace(const std::string&, zan::DeleteSpaceUndoRecord) { ++space_undos; return true; }
+  bool HandleRedoTabOperationShortcut() { ++redos; return true; }
   bool HandleUnhandledKey(uint32_t key_code, uint32_t mods);
   void HandleUnsplitTab(TabStripModel* model,
                         const base::DictValue& params,

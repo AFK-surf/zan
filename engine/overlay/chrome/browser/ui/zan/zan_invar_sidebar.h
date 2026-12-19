@@ -189,6 +189,11 @@ class ZanInvarSidebar : public TabStripModelObserver,
   // window (currently drag-to-split pairing). Returns true if an entry was
   // applied, false if the stack had no valid entry.
   bool HandleUndoTabOperationShortcut();
+  // Shift+Cmd+Z / Ctrl+Shift+Z / Ctrl+Y: redoes the operation last undone in
+  // this window. A Space deletion is asked again first (the window's Delete
+  // Space dialog); it deletes only once that is confirmed. Returns true when
+  // there was something to redo.
+  bool HandleRedoTabOperationShortcut();
   // Handles unhandled Cmd/Ctrl shortcuts forwarded from non-text sidebar focus.
   // Returns true when consumed (stopping AppKit menu / Win32 fallback).
   bool HandleUnhandledKey(uint32_t key_code, uint32_t mods);
@@ -408,6 +413,20 @@ class ZanInvarSidebar : public TabStripModelObserver,
                                 const std::string& fallback_space_id,
                                 const std::string& owner_profile_id,
                                 const std::string& prev_active_space_id);
+  // The deleted Space's undo record as it is about to go: the tabs it has open
+  // in this window, in strip order (its snapshot comes with the store's reply).
+  zan::DeleteSpaceUndoRecord CollectDeleteSpaceUndoRecord(
+      const std::string& space_id) const;
+  // The Space is gone: recorded for undo under `pid`, and said in a toast.
+  void OnSpaceDeletedByUser(const std::string& pid,
+                            zan::DeleteSpaceUndoRecord record,
+                            const base::DictValue& applied);
+  // Puts the Space back (ZanSharedStore::RestoreSpace), then its tabs.
+  bool UndoDeleteSpace(const std::string& pid,
+                       zan::DeleteSpaceUndoRecord record);
+  void OnDeletedSpaceRestored(const std::string& pid,
+                              zan::DeleteSpaceUndoRecord record,
+                              const base::DictValue& applied);
   bool IsActiveHostWindow() const;
   bool IsSiteWindowActive() const;
 

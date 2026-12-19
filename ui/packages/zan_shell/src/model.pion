@@ -1949,6 +1949,8 @@ pub struct SidebarStore {
   pub overlay_open : signals::Signal[Bool]
   pub overlay_seq : signals::Signal[Int]
   pub overlay_intent : signals::Signal[String]
+  // What the overlay was opened with (`initialQuery`), as its session began: the Space a host-asked Delete Space dialog is about.
+  pub overlay_initial_query : signals::Ref[String]
   pub overlay_anchor : signals::Signal[PopupRect]
   pub overlay_scope : signals::Signal[String]
   pub overlay_selected_index : signals::Signal[Int]
@@ -2331,6 +2333,7 @@ pub fn SidebarStore::new(
     overlay_open: signals::signal(false),
     overlay_seq: signals::signal(0),
     overlay_intent: signals::signal("command"),
+    overlay_initial_query: signals::ref_new(""),
     overlay_anchor: signals::signal(PopupRect::empty()),
     overlay_scope: signals::signal("all"),
     overlay_selected_index: signals::signal(0),
@@ -3013,6 +3016,7 @@ pub fn SidebarStore::apply_overlay_only(self : SidebarStore, ov : OverlayState) 
     if ov.open && (!was_open || ov.seq != self.last_overlay_seq.v) {
       self.last_overlay_seq.v = ov.seq
       self.overlay_profile_id.v = active_pid
+      self.overlay_initial_query.v = ov.initial_query
       self.overlay_intent.set(ov.intent)
       self.overlay_anchor.set(ov.anchor)
       self.overlay_scope.set(ov.ov_scope)
@@ -3869,6 +3873,7 @@ fn SidebarStore::apply_snapshot_inner(self : SidebarStore, snap : SidebarSnapsho
   if snap.overlay.open && (!was_open || snap.overlay.seq != self.last_overlay_seq.v) {
     self.last_overlay_seq.v = snap.overlay.seq
     self.overlay_profile_id.v = snap.active_profile_id
+    self.overlay_initial_query.v = snap.overlay.initial_query
     self.overlay_intent.set(snap.overlay.intent)
     self.overlay_anchor.set(snap.overlay.anchor)
     self.overlay_scope.set(snap.overlay.ov_scope)

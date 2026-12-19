@@ -84,6 +84,9 @@ bool TryHandleSpaceShortcut(const BrowserWindowInterface* browser, int index);
 // Undoes the latest recorded tab operation (e.g. drag-to-split) for `browser`'s
 // active profile in its owning window. False when nothing valid is on the stack.
 bool TryHandleTabUndoShortcut(const BrowserWindowInterface* browser);
+// Redoes the operation last undone in `browser`'s window (a Space deletion is
+// asked again first). False when there is nothing to redo.
+bool TryHandleTabRedoShortcut(const BrowserWindowInterface* browser);
 
 uint64_t RegisterToastHandler(const BrowserWindowInterface* browser,
                               ToastHandler handler);

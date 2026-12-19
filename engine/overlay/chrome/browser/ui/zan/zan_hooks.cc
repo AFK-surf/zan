@@ -477,6 +477,22 @@ bool TryHandleTabUndoShortcut(const BrowserWindowInterface* browser) {
   return handler.Run("undo_tab_op");
 }
 
+bool TryHandleTabRedoShortcut(const BrowserWindowInterface* browser) {
+  if (!browser || !IsShellEnabled() || g_bypass_depth > 0) {
+    return false;
+  }
+  const BrowserWindowInterface* target = GetHostForMemberBrowser(browser);
+  if (!target) {
+    target = browser;
+  }
+  auto it = ShortcutHandlerMap().find(target);
+  if (it == ShortcutHandlerMap().end() || !it->second.handler) {
+    return false;
+  }
+  ShortcutHandler handler = it->second.handler;
+  return handler.Run("redo_tab_op");
+}
+
 uint64_t RegisterToastHandler(const BrowserWindowInterface* browser,
                               ToastHandler handler) {
   if (!browser || !handler) {

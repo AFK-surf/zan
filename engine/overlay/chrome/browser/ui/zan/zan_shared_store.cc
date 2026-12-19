@@ -1143,11 +1143,19 @@ ZanSharedStore::IoWriteResult ZanSharedStore::DeleteSpaceOnIo(
   bool found_target = false;
   std::string target_owner_pid = "Default";
   base::ListValue remaining;
+  // What this delete removes, for ZanSharedStore::RestoreSpace to put back.
+  base::DictValue snapshot;
+  base::ListValue snap_folders;
+  base::DictValue snap_tab_meta;
+  base::ListValue snap_archived;
+  base::ListValue snap_atc_rules;
   for (const auto& item : *spaces) {
     const auto* dict = item.GetIfDict();
     const std::string* sid = dict ? dict->FindString("id") : nullptr;
     if (sid && *sid == space_id) {
       found_target = true;
+      snapshot.Set("space", dict->Clone());
+      snapshot.Set("index", static_cast<int>(remaining.size()));
       if (const std::string* pid = dict->FindString("profileId");
           pid && !pid->empty()) {
         target_owner_pid = *pid;
@@ -1235,7 +1243,9 @@ ZanSharedStore::IoWriteResult ZanSharedStore::DeleteSpaceOnIo(
           }
         }
         base::ListValue keep_folders;
+        int folder_at = -1;
         for (const base::Value& fitem : *folders) {
+          ++folder_at;
           const base::DictValue* fd = fitem.GetIfDict();
           const std::string* fsp = fd ? fd->FindString("spaceId") : nullptr;
           const std::string* fid = fd ? fd->FindString("id") : nullptr;
@@ -1244,6 +1254,12 @@ ZanSharedStore::IoWriteResult ZanSharedStore::DeleteSpaceOnIo(
               (fid && !fid->empty() && removed_folder_ids.contains(*fid));
           if (drop) {
             prof_changed = true;
+            // (its place in the whole list: put back in this order, each lands
+            // where it was while the list is otherwise as it was)
+            base::DictValue kept;
+            kept.Set("index", folder_at);
+            kept.Set("folder", fitem.Clone());
+            snap_folders.Append(std::move(kept));
           } else {
             keep_folders.Append(fitem.Clone());
           }
@@ -1266,7 +1282,9 @@ ZanSharedStore::IoWriteResult ZanSharedStore::DeleteSpaceOnIo(
           }
         }
         for (const std::string& k : remove_keys) {
-          meta->Remove(k);
+          if (std::optional<base::Value> gone = meta->Extract(k)) {
+            snap_tab_meta.Set(k, std::move(*gone));
+          }
           prof_changed = true;
         }
       }
@@ -1277,6 +1295,7 @@ ZanSharedStore::IoWriteResult ZanSharedStore::DeleteSpaceOnIo(
           const std::string* asp = ad ? ad->FindString("spaceId") : nullptr;
           if (asp && *asp == space_id) {
             prof_changed = true;
+            snap_archived.Append(aitem.Clone());
           } else {
             keep_archived.Append(aitem.Clone());
           }
@@ -1308,7 +1327,11 @@ ZanSharedStore::IoWriteResult ZanSharedStore::DeleteSpaceOnIo(
     for (const auto& rule : *rules) {
       const auto* dict = rule.GetIfDict();
       const auto* target = dict ? dict->FindString("targetSpaceId") : nullptr;
-      if (!target || *target != space_id) keep.Append(rule.Clone());
+      if (!target || *target != space_id) {
+        keep.Append(rule.Clone());
+      } else {
+        snap_atc_rules.Append(rule.Clone());
+      }
     }
     if (keep.size() != rules->size()) {
       global_candidate.Set("atcRules", keep.Clone());
@@ -1336,6 +1359,178 @@ ZanSharedStore::IoWriteResult ZanSharedStore::DeleteSpaceOnIo(
   out.updated_global_patch.Set("deletedSpaceId", space_id);
   out.updated_global_patch.Set("fallbackSpaceId", fallback_space_id);
   out.updated_global_patch.Set("ownerProfileId", target_owner_pid);
+  snapshot.Set("ownerProfileId", target_owner_pid);
+  snapshot.Set("folders", std::move(snap_folders));
+  snapshot.Set("tabMetaByUrl", std::move(snap_tab_meta));
+  snapshot.Set("archivedTabs", std::move(snap_archived));
+  snapshot.Set("atcRules", std::move(snap_atc_rules));
+  out.deleted_snapshot = std::move(snapshot);
+  return out;
+}
+
+ZanSharedStore::IoWriteResult ZanSharedStore::RestoreSpaceOnIo(
+    base::FilePath root,
+    base::DictValue snapshot) {
+  IoWriteResult out;
+  const base::DictValue* space = snapshot.FindDict("space");
+  const std::string* space_id = space ? space->FindString("id") : nullptr;
+  const std::string* owner = snapshot.FindString("ownerProfileId");
+  if (!space_id || space_id->empty() || !owner || !IsSafeProfileId(*owner)) {
+    out.error = "invalid_snapshot";
+    return out;
+  }
+  EnsureGlobalLoadedOnIo(root);
+  if (io_global_status_ != FileStatus::kOk) {
+    out.error = "existing_global_unreadable";
+    return out;
+  }
+  const base::ListValue* spaces = io_global_.FindList("spaces");
+  if (!spaces) {
+    out.error = "existing_global_unreadable";
+    return out;
+  }
+  for (const auto& item : *spaces) {
+    const auto* dict = item.GetIfDict();
+    const std::string* sid = dict ? dict->FindString("id") : nullptr;
+    if (sid && *sid == *space_id) {
+      out.error = "space_exists";
+      return out;
+    }
+  }
+  // The Space comes back to the Profile it was in. A Profile with no state file
+  // yet (nothing of it was ever saved) had nothing taken from it either; one
+  // whose file cannot be read is left alone.
+  EnsureProfileLoadedOnIo(root, *owner);
+  auto st_it = io_profile_status_.find(*owner);
+  if (st_it != io_profile_status_.end() && st_it->second == FileStatus::kError) {
+    out.error = "owner_profile_unreadable";
+    return out;
+  }
+  const bool has_profile_file =
+      st_it != io_profile_status_.end() && st_it->second == FileStatus::kOk;
+
+  // Step 1: the owner Profile's folders, tabMetaByUrl and archivedTabs.
+  base::DictValue prof_candidate =
+      has_profile_file ? io_profiles_[*owner].Clone() : base::DictValue();
+  base::DictValue prof_patch;
+  if (const base::ListValue* gone = snapshot.FindList("folders");
+      gone && !gone->empty()) {
+    base::ListValue folders;
+    if (const base::ListValue* live = prof_candidate.FindList("folders")) {
+      folders = live->Clone();
+    }
+    std::set<std::string> have;
+    for (const base::Value& fitem : folders) {
+      const base::DictValue* fd = fitem.GetIfDict();
+      const std::string* fid = fd ? fd->FindString("id") : nullptr;
+      if (fid) {
+        have.insert(*fid);
+      }
+    }
+    // (in the order they were taken out, each at the place it had in the whole
+    // list, the ones before it already back)
+    for (const base::Value& entry : *gone) {
+      const base::DictValue* ed = entry.GetIfDict();
+      const base::DictValue* folder = ed ? ed->FindDict("folder") : nullptr;
+      const std::string* fid = folder ? folder->FindString("id") : nullptr;
+      if (!fid || fid->empty() || !have.insert(*fid).second) {
+        continue;
+      }
+      const int was_at = ed->FindInt("index").value_or(0);
+      const size_t want = was_at > 0 ? static_cast<size_t>(was_at) : 0;
+      const size_t at = want < folders.size() ? want : folders.size();
+      folders.Insert(folders.begin() + static_cast<ptrdiff_t>(at),
+                     base::Value(folder->Clone()));
+    }
+    prof_patch.Set("folders", std::move(folders));
+  }
+  if (const base::DictValue* gone = snapshot.FindDict("tabMetaByUrl");
+      gone && !gone->empty()) {
+    base::DictValue meta;
+    if (const base::DictValue* live = prof_candidate.FindDict("tabMetaByUrl")) {
+      meta = live->Clone();
+    }
+    for (const auto [k, v] : *gone) {
+      if (!meta.contains(k)) {
+        meta.Set(k, v.Clone());
+      }
+    }
+    prof_patch.Set("tabMetaByUrl", std::move(meta));
+  }
+  if (const base::ListValue* gone = snapshot.FindList("archivedTabs");
+      gone && !gone->empty()) {
+    base::ListValue archived;
+    if (const base::ListValue* live = prof_candidate.FindList("archivedTabs")) {
+      archived = live->Clone();
+    }
+    for (const base::Value& aitem : *gone) {
+      archived.Append(aitem.Clone());
+    }
+    prof_patch.Set("archivedTabs", std::move(archived));
+  }
+  std::optional<base::DictValue> prev_profile_backup;
+  base::FilePath owner_profile_path;
+  if (!prof_patch.empty()) {
+    for (const auto [k, v] : prof_patch) {
+      prof_candidate.Set(k, v.Clone());
+    }
+    auto pjson = base::WriteJson(prof_candidate);
+    owner_profile_path =
+        root.AppendASCII("profiles").AppendASCII(*owner + ".json");
+    if (!pjson || pjson->size() > kMaxStateFileBytes ||
+        !WriteJsonAtomicallyOnIo(owner_profile_path, std::move(*pjson))) {
+      out.error = "owner_profile_update_failed";
+      return out;
+    }
+    if (has_profile_file) {
+      prev_profile_backup = io_profiles_[*owner].Clone();
+    }
+    io_profile_status_[*owner] = FileStatus::kOk;
+    io_profiles_[*owner] = std::move(prof_candidate);
+  }
+
+  // Step 2: global.json; the owner Profile rolled back on failure.
+  base::ListValue restored_spaces = spaces->Clone();
+  const int was_at = snapshot.FindInt("index").value_or(0);
+  const size_t want = was_at > 0 ? static_cast<size_t>(was_at) : 0;
+  const size_t at =
+      want < restored_spaces.size() ? want : restored_spaces.size();
+  restored_spaces.Insert(restored_spaces.begin() + static_cast<ptrdiff_t>(at),
+                         base::Value(space->Clone()));
+  base::DictValue global_candidate = io_global_.Clone();
+  global_candidate.Set("spaces", restored_spaces.Clone());
+  out.updated_global_patch.Set("spaces", std::move(restored_spaces));
+  if (const base::ListValue* gone = snapshot.FindList("atcRules");
+      gone && !gone->empty()) {
+    base::ListValue rules;
+    if (const base::ListValue* live = io_global_.FindList("atcRules")) {
+      rules = live->Clone();
+    }
+    for (const base::Value& rule : *gone) {
+      rules.Append(rule.Clone());
+    }
+    global_candidate.Set("atcRules", rules.Clone());
+    out.updated_global_patch.Set("atcRules", std::move(rules));
+  }
+  auto gjson = base::WriteJson(global_candidate);
+  if (!gjson || gjson->size() > kMaxStateFileBytes ||
+      !WriteJsonAtomicallyOnIo(root.AppendASCII("global.json"),
+                               std::move(*gjson))) {
+    if (prev_profile_backup && !owner_profile_path.empty()) {
+      if (auto rb = base::WriteJson(*prev_profile_backup)) {
+        if (WriteJsonAtomicallyOnIo(owner_profile_path, std::move(*rb))) {
+          io_profiles_[*owner] = std::move(*prev_profile_backup);
+        }
+      }
+    }
+    out.error = "global_update_failed";
+    return out;
+  }
+  io_global_ = std::move(global_candidate);
+  out.ok = true;
+  out.global_updated = true;
+  out.restored_profile_id = *owner;
+  out.restored_profile_patch = std::move(prof_patch);
   return out;
 }
 
@@ -1621,6 +1816,8 @@ void ZanSharedStore::DeleteSpace(const std::string& space_id,
             }
             const uint64_t ver = ++self->version_;
             base::DictValue applied = res.updated_global_patch.Clone();
+            // (to the window that asked alone: what its undo puts back)
+            applied.Set("deletedSnapshot", std::move(res.deleted_snapshot));
             base::DictValue ev;
             ev.Set("version", static_cast<double>(ver));
             ev.Set("scope", "deleteSpace");
@@ -1630,6 +1827,48 @@ void ZanSharedStore::DeleteSpace(const std::string& space_id,
             std::move(cb).Run(true, ver, std::string(), std::move(applied));
           },
           base::Unretained(this), space_id, origin_id, std::move(callback)));
+}
+
+void ZanSharedStore::RestoreSpace(base::DictValue snapshot,
+                                  uintptr_t origin_id,
+                                  WriteCallback callback) {
+  base::FilePath root = ResolveRootDir();
+  if (root.empty()) {
+    std::move(callback).Run(false, version_, "store_root_unavailable",
+                            base::DictValue());
+    return;
+  }
+  io_runner_->PostTaskAndReplyWithResult(
+      FROM_HERE,
+      base::BindOnce(&ZanSharedStore::RestoreSpaceOnIo, base::Unretained(this),
+                     std::move(root), std::move(snapshot)),
+      base::BindOnce(
+          [](ZanSharedStore* self, uintptr_t origin, WriteCallback cb,
+             IoWriteResult res) {
+            if (!res.ok) {
+              std::move(cb).Run(false, self->version_, std::move(res.error),
+                                base::DictValue());
+              return;
+            }
+            // (the Profile's folders before the Space that shows them)
+            if (!res.restored_profile_patch.empty()) {
+              base::DictValue pev;
+              pev.Set("version", static_cast<double>(++self->version_));
+              pev.Set("scope", "profile");
+              pev.Set("profileId", res.restored_profile_id);
+              pev.Set("data", std::move(res.restored_profile_patch));
+              self->change_callbacks_.Notify(origin, pev);
+            }
+            const uint64_t ver = ++self->version_;
+            base::DictValue applied = res.updated_global_patch.Clone();
+            base::DictValue ev;
+            ev.Set("version", static_cast<double>(ver));
+            ev.Set("scope", "global");
+            ev.Set("data", std::move(res.updated_global_patch));
+            self->change_callbacks_.Notify(origin, ev);
+            std::move(cb).Run(true, ver, std::string(), std::move(applied));
+          },
+          base::Unretained(this), origin_id, std::move(callback)));
 }
 
 base::CallbackListSubscription ZanSharedStore::RegisterChangeCallback(
