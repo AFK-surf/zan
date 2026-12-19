@@ -870,37 +870,30 @@ pub fn build_space_theme_ground(
         let (ox, oy) = full_origin()
         (-ox, -oy)
       }))
-      // Two or more stops: the last one comes in from the right.
+      // Two or more stops: the last one comes in from the right (via LinearGradient, never View::fades,
+      // so an ancestor fade mask like the Library downloads peek wash composes cleanly over all stops).
       canvas.show(fn() { stops().length() >= 2 }, fn(g : view::View) -> Unit {
         let _ = g
         .over(view::Live::Is(true))
         .points(view::Live::Is(false))
-        .fades(view::Live::By(fn() { (full_size().0, SP_0, SP_0, SP_0) }))
-        let _ = g.box(fn(solid : view::View) -> Unit {
-          let _ = solid
-          .over(view::Live::Is(true))
-          .points(view::Live::Is(false))
-          .ground(view::Live::By(fn() {
-            let s = stops()
-            s[s.length() - 1]
-          }))
-        })
+        .gradient(view::Live::By(fn() {
+          let s = stops()
+          if s.length() < 2 { return None }
+          let c = s[s.length() - 1]
+          Some(paint::linear_gradient(angle=90.0, from=c & 0xFFFFFF00L, to=c))
+        }))
       })
       // Three stops: the middle one rises from the foot.
       canvas.show(fn() { stops().length() >= 3 }, fn(g : view::View) -> Unit {
         let _ = g
         .over(view::Live::Is(true))
         .points(view::Live::Is(false))
-        .fades(view::Live::By(fn() { (SP_0, full_size().1, SP_0, SP_0) }))
-        let _ = g.box(fn(solid : view::View) -> Unit {
-          let _ = solid
-          .over(view::Live::Is(true))
-          .points(view::Live::Is(false))
-          .ground(view::Live::By(fn() {
-            let s = stops()
-            if s.length() >= 3 { s[1] } else { s[0] }
-          }))
-        })
+        .gradient(view::Live::By(fn() {
+          let s = stops()
+          if s.length() < 3 { return None }
+          let c = s[1]
+          Some(paint::linear_gradient(angle=180.0, from=c & 0xFFFFFF00L, to=c))
+        }))
       })
       canvas.show(paper_on, at_once=true, fn(paper : view::View) -> Unit {
         let key = fn(dark : Bool) { if dark { "zan-sidebar-paper-dark" } else { "zan-sidebar-paper-light" } }

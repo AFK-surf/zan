@@ -134,7 +134,9 @@ let ZAN_DLP_ROW_H : Double = 56.0
 let ZAN_DLP_TILE : Double = 40.0
 let ZAN_DLP_GAP : Double = 0.0
 /// How far above the rows the wash fades out over, and the most rows the preview holds.
-let ZAN_DLP_RAMP : Double = 88.0
+let ZAN_DLP_RAMP : Double = 52.0
+let ZAN_DLP_PAD_TOP : Double = 0.0
+let ZAN_DLP_PAD_BOT : Double = 8.0
 let ZAN_DLP_MAX : Int = 5
 
 /// How long ago `ms_ago` was, as a person says it: `Just now`, `5 minutes ago`, `23 hours ago`, `4 days ago`,
@@ -253,7 +255,7 @@ fn zan_dlp_row(parent : view::View, store : SidebarStore, item : signals::Signal
     .rigid()
     .alpha(view::Live::By(fn() { way.shown(slot) * rows_a() }))
     .offset(view::Live::By(fn() { (0.0, if ui::reduced_motion() { 0.0 } else { 16.0 * (1.0 - way.shown(slot)) }) }))
-    way.go(slot, 1.0, shell_ui::shell_spec(220.0, ease=shell_ui::shell_ease_emil()).delayed(30.0 + signals::untracked(nth).to_double() * 10.0), reduced_fade_ms=shell_ui::MO_REDUCED_MS)
+    way.go(slot, 1.0, shell_ui::shell_spec(220.0, ease=shell_ui::shell_ease_emil()).delayed(100.0 + signals::untracked(nth).to_double() * 10.0), reduced_fade_ms=shell_ui::MO_REDUCED_MS)
     let line = fn() { zan_dl_peek_line(item.get(), ui::wall_ms()) }
     let _ = headless::button(slot, fn() { item.get().filename + ", " + line() }, fn(_v) {
       let it = item.get()
@@ -347,7 +349,7 @@ pub fn zan_dl_peek(root : view::View, store : SidebarStore, model : shell_ui::Sh
   let rows_n = fn() -> Int {
     let n = store.downloads.get().items.length()
     let wh = root.window_h()
-    let room = (if wh > 0.0 { wh } else { 720.0 }) - foot.get() - 4.0 - 8.0 - ZAN_DLP_RAMP - 16.0
+    let room = (if wh > 0.0 { wh } else { 720.0 }) - foot.get() - 8.0 - ZAN_DLP_RAMP - (ZAN_DLP_PAD_TOP + ZAN_DLP_PAD_BOT)
     let fit = (room / (ZAN_DLP_ROW_H + ZAN_DLP_GAP)).floor().to_int()
     n.min(ZAN_DLP_MAX).min(fit.max(1))
   }
@@ -364,7 +366,7 @@ pub fn zan_dl_peek(root : view::View, store : SidebarStore, model : shell_ui::Sh
   // (the fade above the rows: shorter in a window too short for it, never above the window's top)
   let ramp = fn() {
     let wh = root.window_h()
-    ZAN_DLP_RAMP.min((if wh > 0.0 { wh } else { 720.0 }) - foot.get() - 4.0 - list_h() - 16.0).max(0.0)
+    ZAN_DLP_RAMP.min((if wh > 0.0 { wh } else { 720.0 }) - foot.get() - list_h() - (ZAN_DLP_PAD_TOP + ZAN_DLP_PAD_BOT)).max(0.0)
   }
   let _ = root.box(fn(layer : view::View) -> Unit {
     let _ = layer.over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), Some(0.0), Some(0.0))).points(view::Live::Is(false))
@@ -378,30 +380,31 @@ pub fn zan_dl_peek(root : view::View, store : SidebarStore, model : shell_ui::Sh
           shell_ui::shell_go(rows_a, lv, 0.0, 90.0)
           wash_a.go(lv, 0.0, shell_ui::shell_spec(120.0).delayed(90.0), reduced_fade_ms=shell_ui::MO_REDUCED_MS)
         } else {
-          shell_ui::shell_go(wash_a, lv, 1.0, 160.0)
+          shell_ui::shell_go(wash_a, lv, 1.0, 100.0)
           shell_ui::shell_go(rows_a, lv, 1.0, 90.0)
         }
       })
+      let card_h = fn() { list_h() + ZAN_DLP_PAD_TOP + ZAN_DLP_PAD_BOT }
       let _ = lv
       .over(view::Live::Is(true), edges=(Some(0.0), None, Some(0.0), Some(0.0)))
-      .margin(view::Live::By(fn() { (0.0, 0.0, 0.0, foot.get() + 4.0) }))
-      .height(view::Live::By(fn() { Some(list_h() + 16.0 + ramp()) }))
+      .margin(view::Live::By(fn() { (0.0, 0.0, 0.0, foot.get()) }))
+      .height(view::Live::By(fn() { Some(card_h() + ramp()) }))
       .points(view::Live::Is(false))
       // The wash: the sidebar's own ground (the Space's colors, its paper and grain), whole behind the rows, fading out
-      // over the ramp above them.
+      // over the ramp above them, and reaching flush to the foot bar so no tab peeks out beneath it.
       let _ = lv.box(fn(wash : view::View) -> Unit {
         let _ = wash
         .over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), Some(0.0), Some(0.0)))
         .points(view::Live::Is(false))
         .alpha(view::Live::By(fn() { wash_a.shown(lv) }))
-        .fades(view::Live::By(fn() { (0.0, ramp(), 0.0, 0.0) }))
-        zan_sidebar_ground(wash, root, model, window_frame, fn() { root.window_h() - foot.get() - 4.0 - (list_h() + 16.0 + ramp()) })
+        .fades(view::Live::By(fn() { (0.0, ramp() + 8.0, 0.0, 0.0) }))
+        zan_sidebar_ground(wash, root, model, window_frame, fn() { root.window_h() - foot.get() - (card_h() + ramp()) })
       })
       let _ = hc.card(lv, fn() { "Recent Downloads" }, fn(card : view::View) -> Unit {
         let _ = card
         .over(view::Live::Is(true), edges=(Some(0.0), None, Some(0.0), Some(0.0)))
-        .height(view::Live::By(fn() { Some(list_h() + 16.0) }))
-        .padding(view::Live::Is((8.0, 8.0, 8.0, 8.0)))
+        .height(view::Live::By(fn() { Some(card_h()) }))
+        .padding(view::Live::Is((8.0, ZAN_DLP_PAD_TOP, 8.0, ZAN_DLP_PAD_BOT)))
         .gap(view::Live::Is(ZAN_DLP_GAP))
         .cursor(view::Live::Is(Some(view::Cursor::Arrow)))
         card.each(shown, fn(it) { it.id }, fn(row_host, item) {
