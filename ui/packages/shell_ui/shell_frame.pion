@@ -477,6 +477,8 @@ struct TabDrag {
   shift_getters : Map[String, () -> Double]
   ///| current animated shift getters keyed by `row_host.id().at` (for unshifted hit-testing of any row/divider/folder)
   host_shift_getters : Map[Int, () -> Double]
+  ///| where each live-reorder row host's shift is as a node is drawn (followed), by `row_host.id().at`
+  host_shift_shown : Map[Int, (view::View) -> Double]
   ///| remaining shift offsets keyed by list key across a synchronous commit (consumed if a pooled slot rebinds)
   commit_rem : signals::Ref[Map[String, Double]]
   ///| current non-zero live shift targets by list key while dragging
@@ -504,6 +506,8 @@ struct TabDrag {
   favs : signals::Ref[Option[view::View]]
   sb_box : signals::Ref[Option[view::View]]
   list_vp : signals::Ref[Option[view::View]]
+  ///| the tab list's scroll (None: not built)
+  list_scroll : signals::Ref[Option[view::Scroll]]
   divider : signals::Ref[Option[view::View]]
   ///| the room left of the rows that still takes their presses (the window edge, Fitts): docked SP_8, drawer 0
   edge : Double
@@ -549,6 +553,30 @@ struct TabDrag {
   ext_ack_stop : signals::Ref[() -> Unit]
   ///| The pointer is out over the page with the host's card following it: the sidebar's own copy hides once acked.
   ext_out : signals::Signal[Bool]
+  ///| the list key each live-reorder row host is bound to now, by `row_host.id().at` (for its target shift)
+  host_keys : Map[Int, String]
+  ///| the last between-rows target (Pinned/Today, before): kept while the pointer is over the slot it opened or
+  ///| lingers in a row's middle before a Split View arms
+  reorder_aim : signals::Ref[(String, String)]
+  ///| the row whose middle the pointer lingers in now ("" none), the row whose Split View preview it armed by
+  ///| lingering TAB_SPLIT_DWELL_MS there ("" none), and the generation that calls off a stale arming
+  split_dwell_id : signals::Ref[String]
+  split_armed_id : signals::Ref[String]
+  split_dwell_gen : signals::Ref[Int]
+  ///| the window y the armed row was drawn at as it armed (a swap's partner half, as it was aimed): the pointer may stay
+  ///| in the middle of that or of where the row is drawn now (it closes the slot it had made way for) without the
+  ///| preview going
+  split_armed_y : signals::Ref[Double]
+  ///| how far the list was scrolled as the linger began, the preview armed or the swap was aimed: scrolled since, the
+  ///| place told by `split_armed_y` is another row's
+  split_armed_scroll : signals::Ref[Double]
+  ///| a linger just began (`tab_drag_aim`): its arming is to be scheduled (`tab_drag_move`)
+  split_dwell_due : signals::Ref[Bool]
+  ///| rows are easing back home (a drag called off or let go where it was): they go by `tab_drag_return_spec`
+  shift_returning : signals::Ref[Bool]
+  ///| a Split View pairing of these two tabs is committing (None: none): rows of other tabs whose layout does not
+  ///| move glide their live shift home
+  glide_rest : signals::Ref[Option[(String, String)]]
 }
 
 let sidebar_rows : ui::Context[TabDrag] = ui::Context::new(fn() { TabDrag::new(0.0) })
@@ -610,6 +638,7 @@ pub fn shell_tab_rows_snap_shifts() -> Unit {
       }
       dr.shift_targets.v = Map::new()
       dr.shift_aim.v = ("", "")
+      dr.glide_rest.v = None
     }
   }
 }
@@ -721,18 +750,36 @@ fn tab_drop_on_tab(c : String) -> Bool {
   c == TAB_DROP_SPLIT_LEFT || c == TAB_DROP_SPLIT_RIGHT || c == TAB_DROP_SWAP
 }
 
-///| The share of a row's height at its top and at its foot that still drops between rows; between them it pairs.
-let TAB_DROP_EDGE : Double = 0.3
+///| The share of a row's height at its top and at its foot that still drops between rows (14pt of 40pt each); only
+///| the 30% between them (12pt) can pair, and only once the pointer lingers there (TAB_SPLIT_DWELL_MS).
+let TAB_DROP_EDGE : Double = 0.35
 
-///| Smooth quadratic ease-out curve (`1 - (1 - t)^2`) for live sidebar row displacement and cancel return:
-///| strictly decelerating (no S-curve inflection, so phase-shifted adjacent rows never open-then-close),
-///| zero overshoot, and instant snap under reduced motion.
+///| How long the pointer lingers in a lone row's middle before a drop there pairs it into a Split View (ms): a
+///| pointer sweeping across rows to reorder never flashes a split preview, and a release sooner reorders.
+let TAB_SPLIT_DWELL_MS : Double = 160.0
+
+///| Strictly decelerating cubic ease-out (`1 - (1 - t)^3`): no inflection, so phase-shifted adjacent rows never
+///| open-then-close, and no overshoot.
+fn tab_drag_ease_out(t : Double) -> Double {
+  let u = 1.0 - t
+  1.0 - u * u * u
+}
+
+///| Live sidebar row displacement while a tab is held: 150ms cubic ease-out.
 fn tab_drag_shift_spec() -> motion::Spec {
-  motion::tween_to(duration=200.0, ease=fn(t : Double) -> Double { 1.0 - (1.0 - t) * (1.0 - t) })
+  motion::tween_to(duration=150.0, ease=tab_drag_ease_out)
+}
+
+///| Rows easing back home when a drag is called off (Escape, let go outside): 120ms cubic ease-out.
+fn tab_drag_return_spec() -> motion::Spec {
+  motion::tween_to(duration=120.0, ease=tab_drag_ease_out)
 }
 
 ///| Hover split-merge & half-swap motion duration (ms), matching Arc's ~10-frame (160ms) split-preview glide.
 let MO_SPLIT_MERGE_MS : Double = 160.0
+
+///| Leaving a split preview (the pointer off the row's middle): quicker than entering it.
+let MO_SPLIT_EXIT_MS : Double = 100.0
 
 ///| Release tighten & shared split-card fade-in duration (ms).
 let MO_SPLIT_SETTLE_MS : Double = 160.0
@@ -773,6 +820,7 @@ fn TabDrag::new(
     shift_rebasers: Map::new(),
     shift_getters: Map::new(),
     host_shift_getters: Map::new(),
+    host_shift_shown: Map::new(),
     commit_rem: view::ref_new(Map::new()),
     shift_targets: view::ref_new(Map::new()),
     shift_aim: view::ref_new(("", "")),
@@ -789,6 +837,7 @@ fn TabDrag::new(
     favs: view::ref_new(None),
     sb_box: view::ref_new(None),
     list_vp: view::ref_new(None),
+    list_scroll: view::ref_new(None),
     divider: view::ref_new(None),
     edge,
     trailing_seam,
@@ -813,6 +862,16 @@ fn TabDrag::new(
     ext_sent_geom: view::ref_new(None),
     ext_ack_stop: view::ref_new(fn() {}),
     ext_out: signals::signal(false),
+    host_keys: Map::new(),
+    reorder_aim: view::ref_new(("", "")),
+    split_dwell_id: view::ref_new(""),
+    split_armed_id: view::ref_new(""),
+    split_dwell_gen: view::ref_new(0),
+    split_armed_y: view::ref_new(0.0),
+    split_armed_scroll: view::ref_new(0.0),
+    split_dwell_due: view::ref_new(false),
+    shift_returning: view::ref_new(false),
+    glide_rest: view::ref_new(None),
   }
 }
 
@@ -978,8 +1037,108 @@ fn TabDrag::apply_shift_targets(self : TabDrag, next : Map[String, Double], inst
 fn TabDrag::clear_shifts(self : TabDrag, instant~ : Bool = false) -> Unit {
   self.shift_aim.v = ("", "")
   self.pending_commit.v = false
-  if self.shift_targets.v.length() > 0 {
+  self.glide_rest.v = None
+  // (rows going home: quicker than they made way; one left shifted outside the targets, a pairing's rows whose
+  // targets it replaced, goes home too)
+  self.shift_returning.v = true
+  let prev = self.shift_targets.v
+  if prev.length() > 0 {
     self.apply_shift_targets(Map::new(), instant~)
+  }
+  for k in self.shifters.keys() {
+    if prev.get(k) is None {
+      match (self.shift_getters.get(k), self.shifters.get(k)) {
+        (Some(get_cur), Some(sh)) if get_cur().abs() >= 0.05 => sh(0.0, instant)
+        _ => ()
+      }
+    }
+  }
+  self.shift_returning.v = false
+}
+
+///| The live-reorder row host `v` is (or is inside, a few levels up), if any.
+fn TabDrag::shift_host_at(self : TabDrag, v : view::View) -> Int {
+  if self.host_shift_getters.get(v.id().at) is Some(_) {
+    return v.id().at
+  }
+  let mut cur = v.parent()
+  let mut hops = 0
+  while hops < 4 {
+    match cur {
+      Some(p) => {
+        if self.host_shift_getters.get(p.id().at) is Some(_) {
+          return p.id().at
+        }
+        cur = p.parent()
+      }
+      None => break
+    }
+    hops += 1
+  }
+  -1
+}
+
+///| Where the live shift of the row `v` is heading (its target, not where it is on its way: hit tests by it never
+///| feed back on a row still sliding).
+fn TabDrag::target_shift_of(self : TabDrag, v : view::View) -> Double {
+  let at = self.shift_host_at(v)
+  if at < 0 {
+    return 0.0
+  }
+  match self.host_keys.get(at) {
+    Some(k) => self.shift_targets.v.get(k).unwrap_or(0.0)
+    None => 0.0
+  }
+}
+
+///| The window y of row `v` as the rows' live shifts are heading to lay it out (its laid y, less where its shift is
+///| now, plus where its shift is heading).
+fn TabDrag::visual_y_of(self : TabDrag, v : view::View) -> Double {
+  let (_, ry, _, _) = v.laid_window_now()
+  ry - self.current_shift_of(v) + self.target_shift_of(v)
+}
+
+///| Calls off any linger toward a Split View (and any preview it armed).
+fn TabDrag::split_disarm(self : TabDrag) -> Unit {
+  if self.split_dwell_id.v != "" || self.split_armed_id.v != "" || self.split_dwell_due.v {
+    self.split_dwell_id.v = ""
+    self.split_armed_id.v = ""
+    self.split_dwell_due.v = false
+    self.split_dwell_gen.v += 1
+  }
+}
+
+///| Where the live shift of row `v` is as `n` is drawn (followed: what is kept beside the row goes with it frame by
+///| frame).
+fn TabDrag::shift_shown_on(self : TabDrag, v : view::View, n : view::View) -> Double {
+  let at = self.shift_host_at(v)
+  if at < 0 {
+    return 0.0
+  }
+  match self.host_shift_shown.get(at) {
+    Some(f) => f(n)
+    None => 0.0
+  }
+}
+
+///| How far the tab list is scrolled as it is drawn now (0: no list).
+fn TabDrag::scroll_now(self : TabDrag) -> Double {
+  match self.list_scroll.v {
+    Some(sc) => signals::untracked(fn() { sc.drawn_now() })
+    None => 0.0
+  }
+}
+
+///| Whether the list is scrolled as it was when the linger began, the preview armed or the swap was aimed.
+fn TabDrag::scroll_kept(self : TabDrag) -> Bool {
+  (self.scroll_now() - self.split_armed_scroll.v).abs() <= 1.0
+}
+
+///| Whether `v` is laid out in the tab list now (never a row parked in its spare pool).
+fn TabDrag::in_list(self : TabDrag, v : view::View) -> Bool {
+  match self.list_vp.v {
+    Some(vp) => tab_view_attached_to(v, vp)
+    None => v.alive() && v.was_placed()
   }
 }
 
@@ -1035,10 +1194,31 @@ fn TabDrag::rebase_shifts_for_commit(self : TabDrag) -> Map[String, Bool] {
   }
   // Snap any residual returning drag_shift on rows outside `prev` so `shell_tab_rows_settle`'s
   // FLIP animation (`home`) owns the single unified curve from their measured visual `y0` to `y1`.
+  // A Split View pairing leaves these rows where they are laid out: one still shifted (made way for a reorder
+  // aimed before the pointer lingered into a pair) glides its shift home on the live-reorder curve instead, and
+  // the FLIP leaves it be (it never jumps to its place and back).
+  let pair = if ui::reduced_motion() { None } else { self.glide_rest.v }
+  self.glide_rest.v = None
   for k in self.shifters.keys() {
     if prev.get(k) is None {
-      if self.shifters.get(k) is Some(sh) {
-        sh(0.0, true)
+      let cur = match self.shift_getters.get(k) {
+        Some(get_cur) => get_cur()
+        None => 0.0
+      }
+      // (the pair's own rows settle by its card: `TabSplitSettle`)
+      let glide = match pair {
+        Some((a, b)) => !sidebar_key_has_tab(k, a) && !sidebar_key_has_tab(k, b)
+        None => false
+      }
+      match self.shift_rebasers.get(k) {
+        Some(rb) if glide && cur.abs() >= 0.05 => {
+          sidebar_mark_key_tab_ids(k, rebased_ids)
+          rb(0.0)
+        }
+        _ =>
+          if self.shifters.get(k) is Some(sh) {
+            sh(0.0, true)
+          }
       }
     }
   }
@@ -1049,76 +1229,93 @@ fn TabDrag::rebase_shifts_for_commit(self : TabDrag) -> Map[String, Bool] {
   rebased_ids
 }
 
-fn TabDrag::sync_live_shifts(self : TabDrag, model : ShellModel, hid : String, c : String, b : String) -> Unit {
-  // Passing through a tab's middle split-preview band while dragging across rows should not
-  // collapse and re-open already-shifted neighbours on every row crossed.
-  if hid != "" && tab_drop_on_tab(c) {
-    return
+///| Where the rows make way for held tab `hid` aimed between rows at (`c`, `b`): the list's keys, the index of the
+///| held row's own key (-1: it has no slot in the list, a Split View half or a folder's tab) and the index its slot
+///| opens at (-1: none).
+fn TabDrag::shift_plan(self : TabDrag, model : ShellModel, hid : String, c : String, b : String) -> (Array[String], Int, Int) {
+  let keys = signals::untracked(fn() {
+    let aid = (model.active_tab_id)()
+    let active_child = match (model.tab_by_id)(aid) {
+      Some(tab) => (tab.folder_id, aid)
+      None => ("", "")
+    }
+    sidebar_list_keys_of(model, self.folded.v, true, active_child)
+  })
+  let partner = sidebar_split_partner(model, hid)
+  let mut src_idx = -1
+  if partner == "" {
+    let t_key = "t:" + hid
+    let ft_key = "ft:" + hid
+    for i in 0..<keys.length() {
+      if keys[i] == t_key || keys[i] == ft_key {
+        src_idx = i
+        break
+      }
+    }
   }
+  let mut dst_idx = -1
+  if b != "" {
+    for i in 0..<keys.length() {
+      if sidebar_key_has_tab(keys[i], b) {
+        dst_idx = i
+        break
+      }
+    }
+  } else if c == proto::TAB_DROP_TODAY {
+    dst_idx = keys.length()
+  } else if c == proto::TAB_DROP_PINNED {
+    if shell_private_on() {
+      let today_ids = signals::untracked(model.today_tab_ids)
+      if today_ids.length() > 0 {
+        for i in 0..<keys.length() {
+          if sidebar_key_has_tab(keys[i], today_ids[0]) {
+            dst_idx = i
+            break
+          }
+        }
+      }
+      if dst_idx < 0 {
+        dst_idx = keys.length()
+      }
+    } else {
+      for i in 0..<keys.length() {
+        if keys[i] == "__div__" || keys[i] == "__newtab__" {
+          dst_idx = i
+          break
+        }
+      }
+      if dst_idx < 0 {
+        dst_idx = keys.length()
+      }
+    }
+  }
+  (keys, src_idx, dst_idx)
+}
+
+fn TabDrag::sync_live_shifts(self : TabDrag, model : ShellModel, hid : String, c : String, b : String) -> Unit {
   if hid != "" && self.shift_aim.v == (c, b) {
     return
   }
   self.shift_aim.v = (c, b)
   let next : Map[String, Double] = Map::new()
   let between = hid != "" && (c == proto::TAB_DROP_PINNED || c == proto::TAB_DROP_TODAY)
-  if between {
-    let keys = signals::untracked(fn() {
-      let aid = (model.active_tab_id)()
-      let active_child = match (model.tab_by_id)(aid) {
-        Some(tab) => (tab.folder_id, aid)
-        None => ("", "")
+  if hid != "" && (c == TAB_DROP_SPLIT_LEFT || c == TAB_DROP_SPLIT_RIGHT) {
+    // A Split View preview lays the rows out as the pairing will: the held row's own place closed (the rows after it
+    // up by its height), every slot opened for a reorder closed (the rows before it home), so no room is left empty
+    // and letting go moves nothing. (A tab with no place of its own in the list, a Split View half or a folder's,
+    // and a swap leave every row home.)
+    let (keys, src_idx, _) = self.shift_plan(model, hid, c, b)
+    if src_idx >= 0 {
+      let h = if self.held_h.v > 0.0 { self.held_h.v } else { SHELL_ROW_SLOT_H }
+      let mut i = src_idx + 1
+      while i < keys.length() {
+        next.set(keys[i], -h)
+        i += 1
       }
-      sidebar_list_keys_of(model, self.folded.v, true, active_child)
-    })
-    let partner = sidebar_split_partner(model, hid)
+    }
+  } else if between {
+    let (keys, src_idx, dst_idx) = self.shift_plan(model, hid, c, b)
     let h = if self.held_h.v > 0.0 { self.held_h.v } else { SHELL_ROW_SLOT_H }
-    let mut src_idx = -1
-    if partner == "" {
-      let t_key = "t:" + hid
-      let ft_key = "ft:" + hid
-      for i in 0..<keys.length() {
-        if keys[i] == t_key || keys[i] == ft_key {
-          src_idx = i
-          break
-        }
-      }
-    }
-    let mut dst_idx = -1
-    if b != "" {
-      for i in 0..<keys.length() {
-        if sidebar_key_has_tab(keys[i], b) {
-          dst_idx = i
-          break
-        }
-      }
-    } else if c == proto::TAB_DROP_TODAY {
-      dst_idx = keys.length()
-    } else if c == proto::TAB_DROP_PINNED {
-      if shell_private_on() {
-        let today_ids = signals::untracked(model.today_tab_ids)
-        if today_ids.length() > 0 {
-          for i in 0..<keys.length() {
-            if sidebar_key_has_tab(keys[i], today_ids[0]) {
-              dst_idx = i
-              break
-            }
-          }
-        }
-        if dst_idx < 0 {
-          dst_idx = keys.length()
-        }
-      } else {
-        for i in 0..<keys.length() {
-          if keys[i] == "__div__" || keys[i] == "__newtab__" {
-            dst_idx = i
-            break
-          }
-        }
-        if dst_idx < 0 {
-          dst_idx = keys.length()
-        }
-      }
-    }
     if dst_idx >= 0 {
       if src_idx >= 0 {
         if dst_idx < src_idx {
@@ -1149,6 +1346,8 @@ fn TabDrag::sync_live_shifts(self : TabDrag, model : ShellModel, hid : String, c
 
 fn TabDrag::clear(self : TabDrag, landing~ : String = "", keep_held~ : Bool = false, keep_shifts~ : Bool = false, arm_landing~ : Bool = true) -> Unit {
   tab_drag_live.v = None
+  self.split_disarm()
+  self.reorder_aim.v = ("", "")
   if !keep_shifts {
     self.clear_shifts(instant=false)
   }
@@ -1431,9 +1630,11 @@ fn sidebar_next_in(rows : Array[(String, String)], k : Int, c : String, held : S
   ""
 }
 
-fn tab_drag_inside_unshifted(dr : TabDrag, v : view::View, wy : Double, slack : Double) -> (Bool, Double) {
-  let (_, ry, _, h) = v.laid_window_now()
-  let y = ry - dr.current_shift_of(v)
+///| Whether window `wy` is on `v` where it is drawn once the rows making way are there (`TabDrag::visual_y_of`), and
+///| its middle.
+fn tab_drag_inside_drawn(dr : TabDrag, v : view::View, wy : Double, slack : Double) -> (Bool, Double) {
+  let (_, _, _, h) = v.laid_window_now()
+  let y = dr.visual_y_of(v)
   (h > 0.0 && wy >= y - slack && wy < y + h + slack, y + h / 2.0)
 }
 
@@ -1478,8 +1679,131 @@ fn tab_view_visible_in_vp(v : view::View, vp : view::View) -> Bool {
   rh > 0.0 && ry >= vy && ry + rh <= vy + vh
 }
 
+///| Whether window `(wx, wy)` is in the sidebar and in the tab list's room (where a row can be dropped on).
+fn tab_drag_in_list(dr : TabDrag, wx : Double, wy : Double) -> Bool {
+  if tab_drag_outside_sidebar(dr, wx, wy) {
+    return false
+  }
+  match dr.list_vp.v {
+    Some(vp) => {
+      let (lx, ly, lw, lh) = vp.laid_window_now()
+      !(lw > 0.0 && lh > 0.0 && (wx < lx || wx >= lx + lw || wy < ly || wy >= ly + lh))
+    }
+    None => true
+  }
+}
+
 ///| Where the held tab would land with the pointer at window `(wx, wy)`: (container, before). ("", "") over nothing.
+///| A lone row's middle pairs only once the pointer has lingered there TAB_SPLIT_DWELL_MS (`tab_drag_move` arms it);
+///| until then, and over the slot the rows opened for the held tab, the drop stays where it was aimed between rows.
 fn tab_drag_aim(dr : TabDrag, model : ShellModel, wx : Double, wy : Double) -> (String, String) {
+  // (armed: the preview holds while the pointer stays in the middle of where the row was drawn as it armed or of where
+  // it is drawn now, as the rows close the slot they had opened under a still pointer; left and right still trade at
+  // once, and its edges still reorder)
+  // (scrolled since, the row's place as it armed is another row's now; a row no longer in the list or no longer able
+  // to pair: the preview goes and the pointer is hit afresh)
+  let armed = dr.split_armed_id.v
+  let held = dr.id.untracked()
+  if armed != "" {
+    let shown = match dr.rows.get(armed) {
+      Some(rv) => dr.in_list(rv)
+      None => false
+    }
+    if !shown || !dr.scroll_kept() || !tab_drop_pairs_with(model, held) || !tab_drop_pairs_with(model, armed) {
+      // (scrolled: the between-rows drop kept from before is some other place in the list now, never kept either)
+      if !dr.scroll_kept() {
+        dr.reorder_aim.v = ("", "")
+      }
+      dr.split_disarm()
+    }
+  }
+  let armed = dr.split_armed_id.v
+  if armed != "" && tab_drag_in_list(dr, wx, wy) {
+    match dr.rows.get(armed) {
+      Some(rv) if dr.in_list(rv) => {
+        let (rx, _, rw, h) = rv.laid_window_now()
+        let band = h * TAB_DROP_EDGE
+        let in_middle = fn(y : Double) -> Bool { wy >= y + band && wy < y + h - band }
+        if h > 0.0 && (in_middle(dr.split_armed_y.v) || in_middle(dr.visual_y_of(rv))) {
+          let side = if wx < rx + (dr.edge + rw) / 2.0 { TAB_DROP_SPLIT_LEFT } else { TAB_DROP_SPLIT_RIGHT }
+          return (side, armed)
+        }
+      }
+      _ => ()
+    }
+  }
+  let (c, b, core, side) = tab_drag_hit(dr, model, wx, wy)
+  let between = c == proto::TAB_DROP_PINNED || c == proto::TAB_DROP_TODAY
+  dr.reorder_aim.v = if between { (c, b) } else { ("", "") }
+  if core == "" {
+    dr.split_disarm()
+    return (c, b)
+  }
+  if dr.split_armed_id.v == core {
+    // (armed: left and right trade at once, no second linger)
+    return (side, core)
+  }
+  if dr.split_dwell_id.v != core {
+    dr.split_armed_id.v = ""
+    dr.split_armed_scroll.v = dr.scroll_now()
+    dr.split_dwell_id.v = core
+    dr.split_dwell_gen.v += 1
+    dr.split_dwell_due.v = true
+  }
+  (c, b)
+}
+
+///| Arms the Split View preview of the row the pointer began lingering in, TAB_SPLIT_DWELL_MS on (the tree's clock),
+///| if it lingers there still and the tab is still held in the sidebar; any move off that row's middle calls it off.
+fn tab_drag_arm_split_later(dr : TabDrag, model : ShellModel, emit : (ShellIntent) -> Unit) -> Unit {
+  dr.split_dwell_due.v = false
+  guard dr.sb_box.v is Some(sb) && sb.alive() else { return }
+  let gen = dr.split_dwell_gen.v
+  let core = dr.split_dwell_id.v
+  if core == "" {
+    return
+  }
+  let _ = sb.at_moment(sb.cause_at() + TAB_SPLIT_DWELL_MS, fn() {
+    if dr.split_dwell_gen.v != gen || dr.split_dwell_id.v != core || dr.id.untracked() == "" || dr.ext_out.untracked() {
+      return
+    }
+    // (the list scrolled under the linger: another row is under the pointer now, never armed for this one)
+    if !dr.scroll_kept() {
+      dr.reorder_aim.v = ("", "")
+      dr.split_disarm()
+      tab_drag_move(dr, model, emit, dr.at_x.untracked(), dr.at_y.untracked())
+      return
+    }
+    dr.split_armed_id.v = core
+    dr.split_armed_y.v = match dr.rows.get(core) {
+      Some(rv) if rv.alive() => dr.visual_y_of(rv)
+      _ => dr.at_y.untracked()
+    }
+    tab_drag_move(dr, model, emit, dr.at_x.untracked(), dr.at_y.untracked())
+  })
+}
+
+///| The between-rows drop the pointer keeps while it is over no row of its own (the slot the rows opened, a row's
+///| middle it lingers in): the last one aimed, else the held tab's own place, else `fallback`.
+fn tab_drag_kept_aim(dr : TabDrag, rows : Array[(String, String)], held : String, fallback : (String, String)) -> (String, String) {
+  let (kc, _) = dr.reorder_aim.v
+  if kc != "" {
+    return dr.reorder_aim.v
+  }
+  let mut k = 0
+  while k < rows.length() {
+    let (c, id) = rows[k]
+    if id == held {
+      return (c, sidebar_next_in(rows, k, c, held))
+    }
+    k += 1
+  }
+  fallback
+}
+
+///| `tab_drag_aim`'s hit test: (container, before, the lone row whose middle the pointer is in and could pair with
+///| ("" none), the side it would pair on). Rows are hit where their live shifts are heading to draw them.
+fn tab_drag_hit(dr : TabDrag, model : ShellModel, wx : Double, wy : Double) -> (String, String, String, String) {
   let held = dr.id.untracked()
   // Clip every drop target strictly to the visible sidebar window `[0, window_w) × [0, window_h)`
   // (ignoring negative shadow-gutter margins on child scroll viewports) so releasing even 1pt
@@ -1489,7 +1813,7 @@ fn tab_drag_aim(dr : TabDrag, model : ShellModel, wx : Double, wy : Double) -> (
       let ww = sb.window_w() - (dr.trailing_seam)()
       let wh = sb.window_h()
       if ww > 0.0 && wh > 0.0 && (wx < 0.0 || wx >= ww || wy < 0.0 || wy >= wh) {
-        return ("", "")
+        return ("", "", "", "")
       }
     }
     None => ()
@@ -1500,7 +1824,7 @@ fn tab_drag_aim(dr : TabDrag, model : ShellModel, wx : Double, wy : Double) -> (
       let (gx, _, gw, _) = g.laid_window_now()
       let (on, _) = tab_drag_inside(g, wy, SP_4)
       if on && gw > 0.0 && wx >= gx && wx < gx + gw {
-        return (proto::TAB_DROP_FAVORITES, "")
+        return (proto::TAB_DROP_FAVORITES, "", "", "")
       }
     }
     None => ()
@@ -1511,7 +1835,7 @@ fn tab_drag_aim(dr : TabDrag, model : ShellModel, wx : Double, wy : Double) -> (
     Some(vp) => {
       let (lx, ly, lw, lh) = vp.laid_window_now()
       if lw > 0.0 && lh > 0.0 && (wx < lx || wx >= lx + lw || wy < ly || wy >= ly + lh) {
-        return ("", "")
+        return ("", "", "", "")
       }
     }
     None => ()
@@ -1531,19 +1855,27 @@ fn tab_drag_aim(dr : TabDrag, model : ShellModel, wx : Double, wy : Double) -> (
           Some(f) => f()
           None => pv.laid_window_now()
         }
-        let py = py0 - dr.current_shift_of(pv)
-        if pw > 0.0 && wx >= px && wx < px + pw && wy >= py && wy < py + ph {
-          return (TAB_DROP_SWAP, partner)
+        // (where it is drawn once the rows making way are there, as every row is hit; a swap aimed already holds over
+        // where the partner was drawn as it was aimed too, while its row closes the slot it had opened)
+        let py = py0 - dr.current_shift_of(pv) + dr.target_shift_of(pv)
+        let swapping = dr.target.untracked() == TAB_DROP_SWAP && dr.before.untracked() == partner
+        let on_was = swapping && dr.scroll_kept() && wy >= dr.split_armed_y.v && wy < dr.split_armed_y.v + ph
+        if pw > 0.0 && wx >= px && wx < px + pw && ((wy >= py && wy < py + ph) || on_was) {
+          if !swapping || !on_was {
+            dr.split_armed_y.v = py
+            dr.split_armed_scroll.v = dr.scroll_now()
+          }
+          return (TAB_DROP_SWAP, partner, "", "")
         }
       }
       _ => ()
     }
     match dr.rows.get(held) {
       Some(rv) if is_attached(rv) => {
-        let (_, ry0, _, rh) = rv.laid_window_now()
-        let ry = ry0 - dr.current_shift_of(rv)
+        let (_, _, _, rh) = rv.laid_window_now()
+        let ry = dr.visual_y_of(rv)
         if rh > 0.0 && wy >= ry - SP_2 && wy < ry + rh {
-          return ("", "")
+          return ("", "", "", "")
         }
       }
       _ => ()
@@ -1555,7 +1887,7 @@ fn tab_drag_aim(dr : TabDrag, model : ShellModel, wx : Double, wy : Double) -> (
     let mut hit_folder = false
     match dr.folders.get(f.id) {
       Some(fv) if is_attached(fv) => {
-        let (on, _) = tab_drag_inside_unshifted(dr, fv, wy, SP_0)
+        let (on, _) = tab_drag_inside_drawn(dr, fv, wy, SP_0)
         if on {
           hit_folder = true
         }
@@ -1573,7 +1905,7 @@ fn tab_drag_aim(dr : TabDrag, model : ShellModel, wx : Double, wy : Double) -> (
       for ft in ftabs {
         match dr.rows.get(ft.id) {
           Some(rv) if is_attached(rv) => {
-            let (on, _) = tab_drag_inside_unshifted(dr, rv, wy, SP_0)
+            let (on, _) = tab_drag_inside_drawn(dr, rv, wy, SP_0)
             if on {
               hit_folder = true
               break
@@ -1587,9 +1919,9 @@ fn tab_drag_aim(dr : TabDrag, model : ShellModel, wx : Double, wy : Double) -> (
       // Folders are container-membership drop targets only: dropping a tab onto the
       // same folder it already belongs to is a no-op with zero highlight or insertion line.
       if sidebar_tab_folder_id(model, held) == f.id {
-        return ("", "")
+        return ("", "", "", "")
       }
-      return (proto::TAB_DROP_FOLDER + f.id, "")
+      return (proto::TAB_DROP_FOLDER + f.id, "", "", "")
     }
   }
   let rows = signals::untracked(fn() { sidebar_drop_rows_holding(model, held) })
@@ -1599,25 +1931,33 @@ fn tab_drag_aim(dr : TabDrag, model : ShellModel, wx : Double, wy : Double) -> (
   while k < rows.length() {
     let (c, id) = rows[k]
     match dr.rows.get(id) {
-      Some(rv) if is_attached(rv) => {
-        let (_, ry, _, h) = rv.laid_window_now()
-        let y = ry - dr.current_shift_of(rv)
-        if h > 0.0 && id != held {
+      Some(rv) if id != held && is_attached(rv) => {
+        let (rx, _, rw, h) = rv.laid_window_now()
+        // (where the row is drawn once the rows making way are there: the slot they open for the held tab is no
+        // row's, so the drop aimed into it stays put)
+        let y = dr.visual_y_of(rv)
+        if h > 0.0 {
           if y + h > bottom {
             bottom = y + h
             bottom_container = c
           }
-          // (the held row is drawn where the pointer is, not where it stands: it is no target; over the gap it left
-          // there is no target either, so letting go there leaves it where it was)
-          if id != held && wy >= y - SP_2 && wy < y + h {
+          if wy >= y && wy < y + h {
+            let band = h * TAB_DROP_EDGE
+            if wy < y + band {
+              return (c, id, "", "")
+            }
+            if wy >= y + h - band {
+              return (c, sidebar_next_in(rows, k, c, held), "", "")
+            }
+            let mid = if wy < y + h / 2.0 { (c, id) } else { (c, sidebar_next_in(rows, k, c, held)) }
             // (its middle pairs a lone, live tab with another, on the side of the row the pointer is on; a tab already
             // in a Split View, held or under the pointer, only ever drops between rows)
-            let band = h * TAB_DROP_EDGE
-            if wy >= y + band && wy < y + h - band && tab_drop_pairs_with(model, held) && tab_drop_pairs_with(model, id) {
-              let (x, _, w, _) = rv.laid_window_now()
-              return (if wx < x + (dr.edge + w) / 2.0 { TAB_DROP_SPLIT_LEFT } else { TAB_DROP_SPLIT_RIGHT }, id)
+            if !tab_drop_pairs_with(model, held) || !tab_drop_pairs_with(model, id) {
+              return (mid.0, mid.1, "", "")
             }
-            return if wy < y + h / 2.0 { (c, id) } else { (c, sidebar_next_in(rows, k, c, held)) }
+            let side = if wx < rx + (dr.edge + rw) / 2.0 { TAB_DROP_SPLIT_LEFT } else { TAB_DROP_SPLIT_RIGHT }
+            let (kc, kb) = tab_drag_kept_aim(dr, rows, held, mid)
+            return (kc, kb, id, side)
           }
         }
       }
@@ -1627,10 +1967,11 @@ fn tab_drag_aim(dr : TabDrag, model : ShellModel, wx : Double, wy : Double) -> (
   }
   match dr.divider.v {
     Some(dv) if is_attached(dv) => {
-      let (on, mid) = tab_drag_inside_unshifted(dr, dv, wy, SP_2)
-      if on {
-        if wy < mid {
-          return (proto::TAB_DROP_PINNED, "")
+      let (_, _, _, dh) = dv.laid_window_now()
+      let dy = dr.visual_y_of(dv)
+      if dh > 0.0 && wy >= dy - SP_2 && wy < dy + dh + SP_2 {
+        if wy < dy + dh / 2.0 {
+          return (proto::TAB_DROP_PINNED, "", "", "")
         }
         let mut first = ""
         for r in rows {
@@ -1639,23 +1980,40 @@ fn tab_drag_aim(dr : TabDrag, model : ShellModel, wx : Double, wy : Double) -> (
             first = id
           }
         }
-        return (proto::TAB_DROP_TODAY, first)
+        return (proto::TAB_DROP_TODAY, first, "", "")
       }
-      let (_, dy0, _, _) = dv.laid_window_now()
-      let dy = dy0 - dr.current_shift_of(dv)
       if wy > dy && wy >= bottom {
-        return (proto::TAB_DROP_TODAY, "")
+        return (proto::TAB_DROP_TODAY, "", "", "")
       }
     }
     _ => {
       // Divider scrolled out of view in a long virtualized list: releasing below the
       // bottom-most visible Today row still lands at the end of Today.
       if bottom > 0.0 && wy >= bottom && bottom_container == proto::TAB_DROP_TODAY {
-        return (proto::TAB_DROP_TODAY, "")
+        return (proto::TAB_DROP_TODAY, "", "", "")
       }
     }
   }
-  ("", "")
+  // (over New Tab, at the head of Today: the head of Today, never a Pinned drop kept from before)
+  match dr.key_hosts.get("__newtab__") {
+    Some(nv) if is_attached(nv) => {
+      let (on, _) = tab_drag_inside_drawn(dr, nv, wy, SP_0)
+      if on {
+        let mut first = ""
+        for r in rows {
+          let (c, id) = r
+          if first == "" && c == proto::TAB_DROP_TODAY && id != held {
+            first = id
+          }
+        }
+        return (proto::TAB_DROP_TODAY, first, "", "")
+      }
+    }
+    _ => ()
+  }
+  // (over the slot the rows opened for it, or the held row's own place: where it was aimed)
+  let (kc, kb) = tab_drag_kept_aim(dr, rows, held, ("", ""))
+  (kc, kb, "", "")
 }
 
 ///| Whether tab `id` can be paired into a Split View by a drop: a live tab not in one already (nor paired with a
@@ -1739,6 +2097,30 @@ pub fn shell_tab_drag_needs_card(
   row_x < hxl || row_x + row_w > ww - hxr || row_y < hy || row_y + row_h > wh - hy
 }
 
+///| The sidebar's own ground, opaque: the Paper's (as the sidebar draws it), else the frame's first stop.
+fn shell_sidebar_ground_opaque(model : ShellModel) -> Int64 {
+  let dark = model.dark()
+  if shell_space_uses_sidebar_paper(model) {
+    let (warm, cool) = sidebar_paper_colors(dark)
+    (color::mix_rgba_oklab(cool, 0.27, warm) & 0xFFFFFF00L) | 0xFFL
+  } else {
+    let stops = shell_space_frame_stops(model)
+    if stops.length() > 0 {
+      (stops[0] & 0xFFFFFF00L) | 0xFFL
+    } else if dark {
+      0x1B1B1BFFL
+    } else {
+      0xEBEBEBFFL
+    }
+  }
+}
+
+///| `c` laid whole over the sidebar's own ground (`shell_sidebar_ground_opaque`): the same color on bare sidebar, but
+///| opaque, so nothing under it shows through (the held tab's copy in the sidebar, and the host's card out over the page).
+pub fn shell_over_sidebar_ground(model : ShellModel, c : Int64) -> Int64 {
+  if (c & 0xFFL) == 0xFFL { c } else { lg::over(shell_sidebar_ground_opaque(model), c) }
+}
+
 fn tab_drag_ext_geometry(dr : TabDrag, model : ShellModel) -> TabDragExtGeometry {
   let (gx, gy, gw, gh) = dr.ghost_at.v
   if gw <= 0.0 || gh <= 0.0 {
@@ -1751,25 +2133,10 @@ fn tab_drag_ext_geometry(dr : TabDrag, model : ShellModel) -> TabDragExtGeometry
   let grab_y = if ry < 0.0 { 0.0 } else if ry > gh { gh } else { ry }
   let half = dr.ghost_free.v
   let bg = signals::untracked(fn() {
-    let dark = model.dark()
-    let frame_base = if shell_space_uses_sidebar_paper(model) {
-      let (warm, cool) = sidebar_paper_colors(dark)
-      (color::mix_rgba_oklab(cool, 0.27, warm) & 0xFFFFFF00L) | 0xFFL
-    } else {
-      let stops = shell_space_frame_stops(model)
-      if stops.length() > 0 {
-        (stops[0] & 0xFFFFFF00L) | 0xFFL
-      } else if dark {
-        0x1B1B1BFFL
-      } else {
-        0xEBEBEBFFL
-      }
-    }
     if half {
-      lg::over(frame_base, shell_split_slot_active_wash(dark))
+      shell_over_sidebar_ground(model, shell_split_slot_active_wash(model.dark()))
     } else {
-      let sel = shell_tab_selected(model)
-      if (sel & 0xFFL) == 0xFFL { sel } else { lg::over(frame_base, sel) }
+      shell_drag_ghost_ground(model)
     }
   })
   TabDragExtGeometry::{
@@ -1893,6 +2260,9 @@ fn tab_drag_move(dr : TabDrag, model : ShellModel, emit : (ShellIntent) -> Unit,
   dr.before.set(b)
   dr.sync_drop_keyed(model, hid, c, b)
   signals::end_batch_in_turn()
+  if dr.split_dwell_due.v {
+    tab_drag_arm_split_later(dr, model, emit)
+  }
   if (dr.external_enabled)() && hid != "" {
     if tab_drag_needs_external_card(dr, wx, wy) {
       dr.ext_out.set(true)
@@ -2113,6 +2483,9 @@ fn tab_drag_drop(dr : TabDrag, model : ShellModel, emit : (ShellIntent) -> Unit,
   // For a split-pair commit, seed `shift_targets` with the exact committed layout delta (`-held_h`) for every
   // list row below the removed held row so `rebase_shifts_for_commit()` synchronously absorbs their Frame-0
   // shift on the exact same `tab_drag_shift_spec()` wavefront as the paired row's `row_dy` (0 jump, 0 words_over, 0 gaps_steady).
+  // (rows still shifted for a reorder aimed before the pointer lingered into the pair, even with nothing below the held
+  // row to seed: they glide home on the commit, or on the fail-open timeout below, never kept off their place)
+  let had_live_shifts = dr.shift_targets.v.length() > 0
   if will_pair && !ui::reduced_motion() && sidebar_split_partner(model, id) == "" {
     match dr.rows.get(id) {
       Some(hs) if hs.alive() => {
@@ -2138,9 +2511,13 @@ fn tab_drag_drop(dr : TabDrag, model : ShellModel, emit : (ShellIntent) -> Unit,
       _ => ()
     }
   }
-  if (will_move || will_pair) && !ui::reduced_motion() && dr.shift_targets.v.length() > 0 {
+  let holds_shifts = (will_move || will_pair) && !ui::reduced_motion() &&
+    (dr.shift_targets.v.length() > 0 || (will_pair && had_live_shifts))
+  if holds_shifts {
     dr.pending_commit.v = true
   }
+  // (a pairing leaves every row it does not move where it is laid out: one still shifted glides home)
+  dr.glide_rest.v = if will_pair { Some((id, b)) } else { None }
   if id != "" && c != "" {
     tab_settle_scope.v = Some(dr)
     if c == TAB_DROP_SWAP {
@@ -2152,8 +2529,12 @@ fn tab_drag_drop(dr : TabDrag, model : ShellModel, emit : (ShellIntent) -> Unit,
     }
     tab_settle_scope.v = None
   }
-  if dr.shift_targets.v.length() > 0 {
-    if (will_move || will_pair) && !ui::reduced_motion() {
+  // (told at once, or awaiting the host's snapshot: kept for the commit that comes)
+  if !dr.pending_commit.v {
+    dr.glide_rest.v = None
+  }
+  if dr.shift_targets.v.length() > 0 || (holds_shifts && dr.pending_commit.v) {
+    if holds_shifts {
       // Cross-container move or split-pair commit awaits an async host snapshot;
       // hold live shifts across release so rows do not snap back before the snapshot arrives, with a fail-open timeout.
       dr.pending_commit.v = true
@@ -2772,7 +3153,7 @@ fn build_tab_row_by(
         if ui::reduced_motion() {
           split_t.put(0.0)
         } else {
-          split_t.go(slot, 0.0, tab_split_motion_spec(MO_SPLIT_MERGE_MS))
+          split_t.go(slot, 0.0, tab_split_motion_spec(MO_SPLIT_EXIT_MS))
         }
       } else {
         let want_r = if mode == 2 { 1.0 } else { 0.0 }
@@ -4168,12 +4549,12 @@ fn build_split_tab_row_by(
   })
 }
 
-///| The dragged copy of a held tab row: always renders in the active tab card style (`shell_tab_selected` +
-///| `shell_tab_selected_edge` + `shell_row_lift`, or `shell_split_slot_active_wash` for a split half) from the moment
-///| drag starts through release, without switching the active page; when an originally inactive tab lands, its card
-///| eases smoothly back to its real inactive wash over `MO_LAND_MS`. Follows the pointer 1:1 over `sb`, outside the
-///| tab list's scroll clip so it stays visible over Favorites and past the list's ends. Takes no presses (the row's
-///| own gesture holds the pointer).
+///| The dragged copy of a held tab row: always renders in the active tab card style (`shell_drag_ghost_ground`, the
+///| selected card made opaque, + `shell_tab_selected_edge` + `shell_row_lift`, or `shell_split_slot_active_wash` for a
+///| split half) from the moment drag starts through release, without switching the active page; when an originally
+///| inactive tab lands, its card eases smoothly back to its real inactive wash over `MO_LAND_MS`. Follows the pointer
+///| 1:1 over `sb`, outside the tab list's scroll clip so it stays visible over Favorites and past the list's ends.
+///| Takes no presses (the row's own gesture holds the pointer).
 fn build_tab_drag_ghost(sb : view::View, model : ShellModel, dr : TabDrag) -> Unit {
   sb.pick(fn() { if dr.ghost_on.get() { dr.ghost_seq.v } else { 0 } }, at_once=true, fn(g : view::View, seq : Int) -> Unit {
     if seq == 0 {
@@ -4200,6 +4581,9 @@ fn build_tab_drag_ghost(sb : view::View, model : ShellModel, dr : TabDrag) -> Un
     let snap_y = motion::NodeWay::new(gy)
     let snap_w = motion::NodeWay::new(gw)
     let snap_h = motion::NodeWay::new(gh)
+    // (the row a Split View preview pairs it with: its half is kept level with that row as the row slides to close the
+    // slot it made way for, frame by frame)
+    let snap_row = view::ref_new("")
     g.reacts(fn() { (dr.target.get(), dr.before.get()) }, fn(aim : (String, String)) -> Unit {
       let (c, _) = aim
       if !tab_drop_on_tab(c) {
@@ -4207,11 +4591,12 @@ fn build_tab_drag_ghost(sb : view::View, model : ShellModel, dr : TabDrag) -> Un
           snap_t.put(0.0)
           snap_was_pair.v = false
         } else {
-          snap_t.go(g, 0.0, tab_split_motion_spec(MO_SPLIT_MERGE_MS))
+          snap_t.go(g, 0.0, tab_split_motion_spec(MO_SPLIT_EXIT_MS))
         }
         return
       }
       snap_was_pair.v = c == TAB_DROP_SPLIT_LEFT || c == TAB_DROP_SPLIT_RIGHT
+      snap_row.v = aim.1
       match signals::untracked(fn() { tab_split_snap_place(dr) }) {
         Some((tx, ty, tw, th)) =>
           if signals::untracked(ui::reduced_motion) {
@@ -4240,19 +4625,46 @@ fn build_tab_drag_ghost(sb : view::View, model : ShellModel, dr : TabDrag) -> Un
           if signals::untracked(ui::reduced_motion) {
             snap_t.put(0.0)
           } else {
-            snap_t.go(g, 0.0, tab_split_motion_spec(MO_SPLIT_MERGE_MS))
+            snap_t.go(g, 0.0, tab_split_motion_spec(MO_SPLIT_EXIT_MS))
           }
       }
     })
+    // (the paired row's top as it is drawn now, its live shift followed)
+    let pair_y = fn() -> Option[Double] {
+      if snap_row.v == "" {
+        return None
+      }
+      if !snap_was_pair.v {
+        // (a swap: its partner half, as its row's shift is drawn)
+        return match (dr.split_half_base_rects.get(snap_row.v), dr.split_halves.get(snap_row.v)) {
+          (Some(f), Some(pv)) if dr.in_list(pv) => {
+            let (_, hy, hw, _) = f()
+            if hw > 0.0 { Some(hy - dr.current_shift_of(pv) + dr.shift_shown_on(pv, g)) } else { None }
+          }
+          _ => None
+        }
+      }
+      match dr.rows.get(snap_row.v) {
+        Some(slot) if dr.in_list(slot) => {
+          let (_, sy, _, _) = slot.laid_window_now()
+          Some(sy - dr.current_shift_of(slot) + dr.shift_shown_on(slot, g) + SP_2)
+        }
+        _ => None
+      }
+    }
     let ghost_visual = fn() -> (Double, Double, Double, Double) {
       let (hx, hy) = held_at()
       let st = snap_t.shown(g)
       if st <= 0.0001 {
         (hx, hy, gw, gh)
       } else {
+        let ty = match pair_y() {
+          Some(y) => y
+          None => snap_y.shown(g)
+        }
         (
           hx + (snap_x.shown(g) - hx) * st,
-          hy + (snap_y.shown(g) - hy) * st,
+          hy + (ty - hy) * st,
           gw + (snap_w.shown(g) - gw) * st,
           gh + (snap_h.shown(g) - gh) * st,
         )
@@ -4364,15 +4776,17 @@ fn build_tab_drag_ghost(sb : view::View, model : ShellModel, dr : TabDrag) -> Un
       let d = model.dark()
       let lt = land_fade()
       let st = snap_t.shown(g)
+      // (whole, never see-through, a row's or a half's, as it lands and as it snaps into a half too: the rows it
+      // passes under are hidden, their words never mixed with its own)
       let base = if is_half {
-        let on = shell_split_slot_active_wash(d)
-        if lt <= 0.0 { on } else { shell_mix_rgba(on, shell_split_slot_hover_wash(d), lt) }
+        let on = shell_over_sidebar_ground(model, shell_split_slot_active_wash(d))
+        if lt <= 0.0 { on } else { shell_mix_rgba(on, shell_over_sidebar_ground(model, shell_split_slot_hover_wash(d)), lt) }
       } else {
-        let on = shell_tab_selected(model)
-        if lt <= 0.0 { on } else { shell_mix_rgba(on, shell_wash_hover(d), lt) }
+        let on = shell_drag_ghost_ground(model)
+        if lt <= 0.0 { on } else { shell_mix_rgba(on, shell_over_sidebar_ground(model, shell_wash_hover(d)), lt) }
       }
       if snap_was_pair.v && st > 0.0001 {
-        shell_mix_rgba(base, shell_split_slot_active_wash(d), st)
+        shell_mix_rgba(base, shell_over_sidebar_ground(model, shell_split_slot_active_wash(d)), st)
       } else {
         base
       }
@@ -5421,6 +5835,25 @@ fn build_sidebar_contents(
     }
     list_vp.v = Some(scroll_host)
     dr.list_vp.v = Some(scroll_host)
+    dr.list_scroll.v = Some(list_scroll)
+    // (the list scrolled under a held tab: the pointer is over another place in it now. What was aimed from where it
+    // was, a between-rows drop, a linger or an armed Split View preview, goes, and the pointer is hit afresh at once,
+    // so the preview of a row scrolled away never stays up to the release. Told only while a tab is held in the
+    // sidebar, and only past a point of scroll.)
+    let scroll_seen = view::ref_new(0.0)
+    scroll_host.reacts(fn() { list_scroll.drawn_now() }, fn(at : Double) -> Unit {
+      if dr.id.untracked() == "" || dr.ext_out.untracked() {
+        scroll_seen.v = at
+        return
+      }
+      if (at - scroll_seen.v).abs() <= 1.0 {
+        return
+      }
+      scroll_seen.v = at
+      dr.reorder_aim.v = ("", "")
+      dr.split_disarm()
+      tab_drag_move(dr, model, emit, dr.at_x.untracked(), dr.at_y.untracked())
+    }, at_start=true)
     tab_list_views.v.push(scroll_host)
     let _ = scroll_host.owns(fn() {
       let keep : Array[view::View] = []
@@ -5639,7 +6072,7 @@ fn build_sidebar_contents(
         if instant || ui::reduced_motion() {
           row_drag_shift.put(target)
         } else {
-          row_drag_shift.go(row_host, target, tab_drag_shift_spec())
+          row_drag_shift.go(row_host, target, if dr.shift_returning.v { tab_drag_return_spec() } else { tab_drag_shift_spec() })
           if target == 0.0 {
             dr.settled_now.v.push(fn() { row_drag_shift.put(0.0) })
           }
@@ -5658,6 +6091,7 @@ fn build_sidebar_contents(
       }
       let row_shift_get = fn() -> Double { signals::untracked(fn() { row_drag_shift.shown(row_host) }) }
       dr.host_shift_getters.set(row_host.id().at, row_shift_get)
+      dr.host_shift_shown.set(row_host.id().at, fn(n : view::View) -> Double { row_drag_shift.shown(n) })
       let sync_row_key = fn(next_k : String) -> Unit {
         let prev_k = row_bound_key.v
         if prev_k != next_k {
@@ -5685,6 +6119,11 @@ fn build_sidebar_contents(
           }
           row_bound_key.v = next_k
           if next_k != "" {
+            dr.host_keys.set(row_host.id().at, next_k)
+          } else {
+            dr.host_keys.remove(row_host.id().at)
+          }
+          if next_k != "" {
             dr.key_hosts.set(next_k, row_host)
             dr.shifters.set(next_k, row_shifter)
             dr.shift_rebasers.set(next_k, row_rebaser)
@@ -5696,6 +6135,8 @@ fn build_sidebar_contents(
       row_host.reacts(fn() { row_key_c.get() }, sync_row_key, at_start=false)
       let _ = row_host.owns(fn() {
         dr.host_shift_getters.remove(row_host.id().at)
+        dr.host_shift_shown.remove(row_host.id().at)
+        dr.host_keys.remove(row_host.id().at)
         let cur_k = row_bound_key.v
         if cur_k != "" {
           match dr.key_hosts.get(cur_k) {
