@@ -692,7 +692,10 @@ def case_delete_space_menu(browser, name, space_id):
     confirm = "Confirm Delete Space " + name
     last = {}
 
+    last_menu_open = 0.0
+
     def asked():
+        nonlocal last_menu_open
         # (the Space's switch may still be landing: ask again until the dialog names this Space)
         last["dialog"] = {label: len(browser.desktop.find(label)) for label in (confirm, "Cancel Delete Space")}
         if last["dialog"] == {confirm: 1, "Cancel Delete Space": 1}:
@@ -700,11 +703,13 @@ def case_delete_space_menu(browser, name, space_id):
         cancel = browser.desktop.find("Cancel Delete Space")
         if cancel:
             browser.desktop.click(cancel[0])
-        elif not browser.desktop.find("Delete Space"):
+            last_menu_open = 0.0
+        elif delete_item := browser.desktop.find("Delete Space"):
+            browser.desktop.click(delete_item[0])
+            last_menu_open = time.monotonic()
+        elif time.monotonic() - last_menu_open >= .4:
             browser.desktop.context_menu_at(browser.desktop.row_point(lists[0], .85))
-        else:
-            browser.desktop.click(browser.desktop.find("Delete Space")[0])
-        time.sleep(.4)
+            last_menu_open = time.monotonic()
         return False
 
     def removed():

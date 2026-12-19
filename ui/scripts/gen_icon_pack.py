@@ -8,10 +8,15 @@ Adapted from AFK-surf/farview tools/gen_icon_pack.py (MIT). Only the names in ui
 the Central Icons packages: their license (Iconists) allows the icons in an end product but not handing the set on,
 so the generated source must never be committed. ui/scripts/deps-icons.sh calls this; see its header.
 """
+import hashlib
 import json
 import math
+import os
 import re
+import shutil
 import sys
+import tarfile
+import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -507,9 +512,8 @@ ELEMENT = re.compile(r'createElement\("([a-z]+)",\{([^{}]*)\}')
 ATTR = re.compile(r'(\w+):(?:"([^"]*)"|([-\d.]+))')
 
 
-def read_layers(module):
-    """The drawn elements of one icon's index.mjs: those after the svg wrapper (which carries maskId)."""
-    src = module.read_text(encoding="utf-8")  # (the modules carry UTF-8, e.g. a title's emoji)
+def read_layers_text(src):
+    """The drawn elements of one icon's index.mjs text: those after the svg wrapper (which carries maskId)."""
     at = src.rfind('maskId:"')
     if at < 0:
         raise ValueError("no icon body")
@@ -540,6 +544,11 @@ def read_layers(module):
     if not layers:
         raise ValueError("empty icon")
     return layers
+
+
+def read_layers(module):
+    """The drawn elements of one icon's index.mjs: those after the svg wrapper (which carries maskId)."""
+    return read_layers_text(module.read_text(encoding="utf-8"))  # (the modules carry UTF-8, e.g. a title's emoji)
 
 
 def pion_shapes(layers):
@@ -586,18 +595,16 @@ def write_lf(path, text):
         f.write(text)
 
 
-def generate(out, outlined, filled):
-    src = out / "src"
-    src.mkdir(parents=True, exist_ok=True)
-    write_lf(
-        out / "pion.toml",
-        '[package]\nname = "icon_pack"\nversion = "0.1.0"\n'
-        + 'license = "LicenseRef-Iconists"\n'
-        + '\n[dependencies]\npaint = { path = "../invar/packages/paint" }\n'
-    )
-    lines = [HEADER]
-    rows = read_map()
-    lines += [
+PION_TOML = (
+    '[package]\nname = "icon_pack"\nversion = "0.1.0"\n'
+    + 'license = "LicenseRef-Iconists"\n'
+    + '\n[dependencies]\npaint = { path = "../invar/packages/paint" }\n'
+)
+
+
+def _render_pack(rows, load_source):
+    lines = [
+        HEADER,
         "// Central Icons by Iconists (https://iconists.co/central), round-outlined / round-filled, radius 2, stroke 2:",
         "// licensed to AFK for Zan's own builds; not to be redistributed as icons. Names: ui/scripts/icon_map.txt.",
         'import "paint"',
@@ -618,16 +625,112 @@ def generate(out, outlined, filled):
         "  match name {",
     ]
     for name, comp, style in rows:
-        module = (outlined if style == "outlined" else filled) / comp / "index.mjs"
         try:
-            layers = calibrate_layers(read_layers(module), style)
+            layers = calibrate_layers(read_layers_text(load_source(comp, style)), style)
         except (ValueError, KeyError, OSError) as error:
             raise SystemExit(f"{name} ({comp}, {style}): {error}")
         lines.append(f'    "{name}" => Some([')
         lines += pion_shapes(layers)
         lines.append("    ])")
     lines += ["    _ => None", "  }", "}", ""]
-    write_lf(src / "pack.pion", "\n".join(lines))
+    return "\n".join(lines)
+
+
+def generate(out, outlined, filled):
+    src = out / "src"
+    src.mkdir(parents=True, exist_ok=True)
+    write_lf(out / "pion.toml", PION_TOML)
+    rows = read_map()
+    text = _render_pack(
+        rows,
+        lambda comp, style: ((outlined if style == "outlined" else filled) / comp / "index.mjs").read_text(encoding="utf-8"),
+    )
+    write_lf(src / "pack.pion", text)
+
+
+def _verify_tgz_sha256(tgz_path, expected_sha):
+    digest = hashlib.sha256()
+    with open(tgz_path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            digest.update(chunk)
+    got = digest.hexdigest()
+    if got != expected_sha:
+        raise SystemExit(f"deps-icons: {tgz_path} has SHA-256 {got}, expected {expected_sha}")
+
+
+def _load_tgz_modules(tgz_path, components):
+    wanted = {f"package/{comp}/index.mjs": comp for comp in components}
+    found = {}
+    if not wanted:
+        return found
+    with tarfile.open(tgz_path, "r:gz") as archive:
+        for member in archive:
+            comp = wanted.get(member.name)
+            if comp is None:
+                continue
+            stream = archive.extractfile(member)
+            if stream is None:
+                continue
+            found[comp] = stream.read().decode("utf-8")
+            if len(found) == len(wanted):
+                break
+    missing = sorted(set(components) - set(found))
+    if missing:
+        raise SystemExit(f"deps-icons: {tgz_path} missing icon modules: {', '.join(missing)}")
+    return found
+
+
+def _publish_pack(dst, toml_bytes, pack_bytes):
+    toml_path = dst / "pion.toml"
+    pack_path = dst / "src" / "pack.pion"
+    try:
+        if toml_path.read_bytes() == toml_bytes and pack_path.read_bytes() == pack_bytes:
+            return
+    except OSError:
+        pass
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    new_dir = Path(tempfile.mkdtemp(prefix=f"{dst.name}.new.", dir=str(dst.parent)))
+    old_dir = dst.parent / f"{dst.name}.old.{os.getpid()}"
+    try:
+        (new_dir / "src").mkdir(parents=True, exist_ok=True)
+        (new_dir / "pion.toml").write_bytes(toml_bytes)
+        (new_dir / "src" / "pack.pion").write_bytes(pack_bytes)
+        if dst.exists():
+            try:
+                os.rename(dst, old_dir)
+            except OSError:
+                pass
+        try:
+            os.rename(new_dir, dst)
+        except OSError:
+            shutil.rmtree(new_dir, ignore_errors=True)
+            try:
+                if toml_path.read_bytes() == toml_bytes and pack_path.read_bytes() == pack_bytes:
+                    return
+            except OSError:
+                pass
+            raise SystemExit(f"deps-icons: {dst} changed under a concurrent run")
+    finally:
+        shutil.rmtree(old_dir, ignore_errors=True)
+
+
+def generate_from_tgz(outlined_tgz, outlined_sha, filled_tgz, filled_sha, publish_dirs):
+    rows = read_map()
+    by_style = {"outlined": set(), "filled": set()}
+    for _, comp, style in rows:
+        if not re.fullmatch(r"[a-zA-Z0-9_-]+", comp):
+            raise SystemExit(f"Invalid icon component: {comp}")
+        by_style[style].add(comp)
+    _verify_tgz_sha256(outlined_tgz, outlined_sha)
+    _verify_tgz_sha256(filled_tgz, filled_sha)
+    sources = {
+        "outlined": _load_tgz_modules(outlined_tgz, by_style["outlined"]),
+        "filled": _load_tgz_modules(filled_tgz, by_style["filled"]),
+    }
+    toml_bytes = PION_TOML.encode("utf-8")
+    pack_bytes = _render_pack(rows, lambda comp, style: sources[style][comp]).encode("utf-8")
+    for dst in publish_dirs:
+        _publish_pack(Path(dst), toml_bytes, pack_bytes)
 
 
 if __name__ == "__main__":
@@ -640,6 +743,8 @@ if __name__ == "__main__":
                     raise SystemExit(f"Invalid icon component: {comp}")
             write_lf(Path(sys.argv[2]) / (style + ".list"),
                      "".join(f"package/{comp}/index.mjs\n" for comp in components))
+    elif len(sys.argv) >= 7 and sys.argv[1] == "--from-tgz":
+        generate_from_tgz(Path(sys.argv[2]), sys.argv[3], Path(sys.argv[4]), sys.argv[5], sys.argv[6:])
     elif len(sys.argv) == 4:
         generate(Path(sys.argv[1]), Path(sys.argv[2]), Path(sys.argv[3]))
     else:

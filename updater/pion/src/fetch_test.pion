@@ -9,11 +9,13 @@ test "TLS read failures take the transfer retry path after response headers" (w 
   debug_assert(reading.message == "transfer update.zip: unexpected EOF", reading.message)
   debug_assert(reading.receiving_body, "response has started")
   let mut attempts = 0
+  let delays : Array[Int] = []
   let retried = retry_release(w, fn() -> Result[Unit, ReleaseFailure] {
     attempts = attempts + 1
     if attempts == 1 { Err(reading) } else { Ok(()) }
-  })
+  }, on_delay=Some(fn(ms : Int) -> Unit { delays.push(ms) }))
   debug_assert(retried.is_ok() && attempts == 2, "body read failures can resume with the remaining budget")
+  debug_assert(delays.length() == 1 && delays[0] == 200, "first retry backs off 200ms")
 }
 
 test "TLS failures before response headers stop after one attempt" (w : World) {
@@ -170,26 +172,33 @@ test "download_verified_artifact reports progress, resets retries after 256 KiB 
 
   // 1. Progress >= 256 KiB resets consecutive failure count (4 attempts succeed).
   let reset_events : Array[Int64] = []
+  let reset_delays : Array[Int] = []
   let reset_path = must_ok(download_verified_artifact(
     w, base1, "releases/1.0.0/reset.bin", sha600, 600000L, allow_http=true,
     on_progress=Some(fn(done : Int64, _size : Int64) -> Unit { reset_events.push(done) }),
+    on_delay=Some(fn(ms : Int) -> Unit { reset_delays.push(ms) }),
   ))
   let _ = fs::remove_file(w, reset_path)
   debug_assert(reset_events.length() >= 2 && reset_events[reset_events.length() - 1] == 600000L, "reset progress reported")
+  debug_assert(reset_delays.length() == 3 && reset_delays[0] == 500 && reset_delays[1] == 500 && reset_delays[2] == 1000, "reset backoff schedule")
 
   // 2. Cross-origin Range resume drops If-Range and finishes from fallback origin.
   let fb_events : Array[Int64] = []
+  let fb_delays : Array[Int] = []
   let fb_path = must_ok(download_verified_artifact(
     w, base1, "releases/1.0.0/fallback.bin", sha300, 300000L, allow_http=true,
     on_progress=Some(fn(done : Int64, _size : Int64) -> Unit { fb_events.push(done) }),
     fallback_bases=[base2],
+    on_delay=Some(fn(ms : Int) -> Unit { fb_delays.push(ms) }),
   ))
   let _ = fs::remove_file(w, fb_path)
   debug_assert(fb_events.length() >= 2 && fb_events[fb_events.length() - 1] == 300000L, "fallback progress reported")
+  debug_assert(fb_delays.length() == 2 && fb_delays[0] == 500 && fb_delays[1] == 1000, "fallback backoff schedule")
 
   // 3. Fallback returning 200 resets progress to 0 before restarting.
   let mut saw_zero_reset = false
   let mut prev_done = 0L
+  let r200_delays : Array[Int] = []
   let r200_path = must_ok(download_verified_artifact(
     w, base1, "releases/1.0.0/reset200.bin", sha300, 300000L, allow_http=true,
     on_progress=Some(fn(done : Int64, _size : Int64) -> Unit {
@@ -197,23 +206,34 @@ test "download_verified_artifact reports progress, resets retries after 256 KiB 
       prev_done = done
     }),
     fallback_bases=[base2],
+    on_delay=Some(fn(ms : Int) -> Unit { r200_delays.push(ms) }),
   ))
   let _ = fs::remove_file(w, r200_path)
   debug_assert(saw_zero_reset, "HTTP 200 restart emits 0 progress reset")
+  debug_assert(r200_delays.length() == 2 && r200_delays[0] == 500 && r200_delays[1] == 1000, "reset200 backoff schedule")
 
   // 4. Flaky primary progressing 256 KiB per request cannot starve fallback origin.
+  let starve_delays : Array[Int] = []
   let starve_path = must_ok(download_verified_artifact(
     w, base1, "releases/1.0.0/starve.bin", sha_starve, 3932160L, allow_http=true,
     fallback_bases=[base2],
+    on_delay=Some(fn(ms : Int) -> Unit { starve_delays.push(ms) }),
   ))
   let _ = fs::remove_file(w, starve_path)
+  debug_assert(starve_delays.length() == 12, "starve backoff count")
+  for ms in starve_delays { debug_assert(ms == 500, "starve backoff step") }
 
   // 5. Small payload with no fallback still stops at 3 attempts with HTTP 503.
-  let small_res = download_verified_artifact(w, base1, "releases/1.0.0/small.bin", sha10, 10L, allow_http=true)
+  let small_delays : Array[Int] = []
+  let small_res = download_verified_artifact(
+    w, base1, "releases/1.0.0/small.bin", sha10, 10L, allow_http=true,
+    on_delay=Some(fn(ms : Int) -> Unit { small_delays.push(ms) }),
+  )
   match small_res {
     Err(msg) => debug_assert(msg == "GET releases/1.0.0/small.bin: HTTP 503", msg)
     Ok(_) => panic("small failure unexpectedly succeeded")
   }
+  debug_assert(small_delays.length() == 2 && small_delays[0] == 200 && small_delays[1] == 400, "small backoff schedule")
 
   proc::child_close_stdin(w, child)
   let _ = proc::child_wait(w, child)

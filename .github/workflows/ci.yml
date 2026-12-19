@@ -1420,7 +1420,7 @@ jobs:
           ZAN_CPP_CAS_DIR: ${{ runner.temp }}/zan-cpp-cas
           ZAN_BUILD_TRACE: ${{ needs.changes.outputs.browser == 'true' && '1' || '0' }}
           ZAN_LEAK_LONG: ${{ needs.changes.outputs.leak_long == 'true' && '1' || '0' }}
-          ZAN_RUN_UPDATER_TESTS: "1"
+          ZAN_RUN_UPDATER_TESTS: ${{ (needs.changes.outputs.updater == 'true' || github.ref == 'refs/heads/main') && '1' || '0' }}
           ZAN_UPDATE_WINDOW_SMOKE_BIN: ${{ runner.temp }}/zan-setup-ui
         run: |
           chmod +x "$PIONC" "$PION_QBE"

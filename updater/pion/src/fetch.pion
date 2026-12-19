@@ -54,13 +54,21 @@ fn release_transport_failure(e : fetch::FetchError, path : String, action : Stri
   ReleaseFailure::{ message: action + " " + path + ": " + message, retry, receiving_body: received_head }
 }
 
-fn retry_release[T](w : World, transfer : () -> Result[T, ReleaseFailure]) -> Result[T, String] {
+fn retry_release[T](
+  w : World,
+  transfer : () -> Result[T, ReleaseFailure],
+  on_delay : Option[(Int) -> Unit] = None,
+) -> Result[T, String] {
   for attempt = 1; attempt <= 3; attempt = attempt + 1 {
     match transfer() {
       Ok(value) => return Ok(value)
       Err(e) => {
         if !e.retry || attempt == 3 { return Err(e.message) }
-        sleep_ms(w, attempt * 200)
+        let delay = attempt * 200
+        match on_delay {
+          Some(f) => f(delay)
+          None => sleep_ms(w, delay)
+        }
       }
     }
   }
@@ -301,6 +309,7 @@ fn stream_artifact(
   allow_http : Bool,
   on_progress : Option[(Int64, Int64) -> Unit] = None,
   max_attempts : Int = ARTIFACT_MAX_TOTAL_ATTEMPTS,
+  on_delay : Option[(Int) -> Unit] = None,
 ) -> Result[Unit, String] {
   let mut consecutive_fails = 0
   while dl.attempts < max_attempts {
@@ -341,7 +350,10 @@ fn stream_artifact(
       let step = if consecutive_fails == 0 { 500 } else { consecutive_fails * 500 }
       if step > 2000 { 2000 } else { step }
     }
-    sleep_ms(w, delay)
+    match on_delay {
+      Some(f) => f(delay)
+      None => sleep_ms(w, delay)
+    }
   }
   Err("request failed")
 }
@@ -355,6 +367,7 @@ pub fn download_verified_artifact(
   allow_http : Bool = false,
   on_progress : Option[(Int64, Int64) -> Unit] = None,
   fallback_bases : Array[String] = [],
+  on_delay : Option[(Int) -> Unit] = None,
 ) -> Result[String, String] {
   if validate_relative_url(path) is Err(_) { return Err("invalid release path") }
   if size < 0L || size == 9223372036854775807L { return Err("invalid download size") }
@@ -377,7 +390,7 @@ pub fn download_verified_artifact(
       ARTIFACT_MAX_TOTAL_ATTEMPTS
     }
     result = stream_artifact(w, dl, origins[i], path, size, allow_http,
-      on_progress=on_progress, max_attempts=origin_limit)
+      on_progress=on_progress, max_attempts=origin_limit, on_delay=on_delay)
     if result.is_ok() || dl.written == size { break }
     if result is Err(e) && (e == "write " + path + " failed" || e.ends_with(": request canceled")) { break }
   }

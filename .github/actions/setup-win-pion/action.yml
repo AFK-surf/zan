@@ -17,7 +17,8 @@ runs:
         path: |
           .pion/out/pionc_win_s3.exe
           .pion/out/qbe.exe
-        key: zan-pion-windows-x64-${{ inputs.pion_rev }}
+          .pion/runtime
+        key: zan-pion-windows-x64-v2-${{ inputs.pion_rev }}
 
     - name: Try official Windows Pion toolchain
       id: prebuilt
@@ -39,19 +40,6 @@ runs:
         repository: AFK-surf/pion
         ref: ${{ inputs.pion_rev }}
         path: .pion
-        persist-credentials: false
-
-    - name: Checkout pinned AFK-surf/pion runtime headers and std (cached toolchain)
-      if: steps.pion-cache.outputs.cache-hit == 'true'
-      uses: actions/checkout@v4
-      with:
-        repository: AFK-surf/pion
-        ref: ${{ inputs.pion_rev }}
-        path: .pion-rt
-        sparse-checkout: |
-          runtime
-          std
-        filter: blob:none
         persist-credentials: false
 
     - name: Setup MSYS2 for pion bootstrap
@@ -94,4 +82,5 @@ runs:
         path: |
           .pion/out/pionc_win_s3.exe
           .pion/out/qbe.exe
-        key: zan-pion-windows-x64-${{ inputs.pion_rev }}
+          .pion/runtime
+        key: zan-pion-windows-x64-v2-${{ inputs.pion_rev }}

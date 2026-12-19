@@ -247,9 +247,9 @@ class NativeCI(unittest.TestCase):
         self.assertFalse(any("ZAN_PREBUILT_UPDATER_READY_FILE" in e for _, e in lane_a_steps))
         self.assertFalse(any("ZAN_PREBUILT_UPDATER_BIN" in e for _, e in lane_a_steps))
 
-        # Lane B received ZAN_WIN_TEST_WORKERS=3 and cleaned Lane A env vars.
+        # Lane B received ZAN_WIN_TEST_WORKERS=2 and cleaned Lane A env vars.
         self.assertEqual(len(lane_b_steps), 1)
-        self.assertEqual(lane_b_steps[0][1].get("ZAN_WIN_TEST_WORKERS"), "3")
+        self.assertEqual(lane_b_steps[0][1].get("ZAN_WIN_TEST_WORKERS"), "2")
         self.assertNotIn("ZAN_RUNTIME_INVENTORY_OUT", lane_b_steps[0][1])
         self.assertNotIn("INVAR_NO_DCOMP", lane_b_steps[0][1])
         self.assertNotIn("INVAR_ALLOW_OPAQUE_CLEAR", lane_b_steps[0][1])
@@ -1109,7 +1109,7 @@ class NativeCI(unittest.TestCase):
         repo_root = SCRIPTS.parents[1]
         ci_text = (repo_root / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
         native_ui = self._extract_job_block(ci_text, "native-ui")
-        self.assertIn('ZAN_RUN_UPDATER_TESTS: "1"', native_ui)
+        self.assertIn("ZAN_RUN_UPDATER_TESTS: ${{ (needs.changes.outputs.updater == 'true' || github.ref == 'refs/heads/main') && '1' || '0' }}", native_ui)
         self.assertNotIn("name: Test Pion updater on macOS", native_ui)
 
         verify_text = (SCRIPTS / "verify-native-ui.sh").read_text(encoding="utf-8")
