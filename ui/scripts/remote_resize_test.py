@@ -9,6 +9,7 @@ MOCK = STD_INCLUDES + r"""#include <array>
 #include "chrome/browser/ui/zan/zan_remote_pool.h"
 #define VLOG(x) if (false) std::clog
 #define LOG(x) std::clog
+#define CHECK(x) assert(x)
 #define FROM_HERE 0
 template<class T> using raw_ptr = T*;
 struct NSData {
@@ -284,10 +285,16 @@ struct RemoteHost : public ui::CompositorAnimationObserver {
   ~RemoteHost() override { DetachVsync(); }
   uint64_t epoch_ = 1;
   std::map<unsigned, Surface> surfaces_;
-  struct Channel { bool lost = false; bool IsLost() { return lost; } } channel;
-  Channel* channel_ = &channel;
+  struct Channel {
+    bool lost = false;
+    int removed = 0;
+    bool IsLost() { return lost; }
+    void RemoveObserver(void*) { ++removed; }
+  };
+  std::shared_ptr<Channel> channel_ = std::make_shared<Channel>();
   struct Api {
-    int retired = 0, resized = 0, resized_regions = 0, invalidated = 0, ticked = 0;
+    int retired = 0, resized = 0, resized_regions = 0, invalidated = 0, ticked = 0, restarted = 0;
+    uint64_t last_restart_epoch = 0;
     ZanRemoteRegion last_region{};
     std::map<int, ZanRemoteRegion> regions;
     std::vector<std::pair<Lease, int>> retire_log;
@@ -309,11 +316,28 @@ struct RemoteHost : public ui::CompositorAnimationObserver {
     }
     void invalidate(int id) { ++invalidated; if (on_invalidate) on_invalidate(id); }
     void tick(double) { ++ticked; if (on_tick) on_tick(); }
+    bool restart(uint64_t epoch) {
+      ++restarted;
+      last_restart_epoch = epoch;
+      return true;
+    }
   };
   std::unique_ptr<Api> api_ = std::make_unique<Api>();
   Api& api = *api_;
-  struct Provider { void AddObserver(void*) {} } provider_obj_;
-  Provider* provider_ = &provider_obj_;
+  struct Provider {
+    int observers = 0;
+    void AddObserver(void*) { ++observers; }
+    void RemoveObserver(void*) { --observers; }
+  };
+  std::shared_ptr<Provider> provider_ = std::make_shared<Provider>();
+  struct Replies {
+    int clears = 0;
+    void Clear() { ++clears; }
+  } replies_;
+  struct Images {
+    int resets = 0;
+    void reset() { ++resets; }
+  } images_;
   bool connecting_ = false;
   std::vector<Lease> skipped_;
   bool receipts_ = true;
@@ -348,7 +372,6 @@ struct RemoteHost : public ui::CompositorAnimationObserver {
     pending_verifies.emplace_back(reply, token);
   }
   void Connected(uint64_t, void*) {}
-  void Lost() { assert(false); }
   @METHODS@
 };
 @PEEK@
@@ -368,6 +391,11 @@ int main() {
   TestParkMultiSurfaceSidebarTickNoDesync();
   TestSettleWakeDoesNotStallAllSurfaces();
   TestStalePreHideFrameDiscardedAfterQuickReopen();
+  TestGpuChannelLossResetsParkedSerialAndAcceptsNewEpochFrames();
+  TestPrepareShowLockSurvivesResizeUnbindAndTargetChange();
+  TestStalePreHideWithSidebarQueuedFreshFrame();
+  TestStalePreHideResolvesWhileParkedThenReopen();
+  TestStalePreHideSyncOnlyReopen();
   // Pre-show Prepare(): acquires 16ms CompositorLock, synchronously ticks &
   // dispatches GPU draw while compositor is still invisible, suppresses
   // spurious visibility dirtying on ShowInactive, avoids redundant Sync(),
@@ -542,6 +570,7 @@ if __name__ == "__main__":
         "void Prepare(",
         "void Sync(",
         "void Tick(",
+        "void Lost(",
         "static int Packet(",
         "int Reject(",
         "Surface* ForReply(",
