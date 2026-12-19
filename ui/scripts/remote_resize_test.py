@@ -4,14 +4,31 @@ from cpp_host_harness import ZAN_DIR, compile_and_run, extract_braced
 from chromium_test_stubs import STD_INCLUDES
 
 MOCK = STD_INCLUDES + r"""#include <array>
+#include <optional>
 #include "chrome/browser/ui/zan/zan_remote_flow.h"
 #include "chrome/browser/ui/zan/zan_remote_pool.h"
 #define VLOG(x) if (false) std::clog
 #define LOG(x) std::clog
 #define FROM_HERE 0
 template<class T> using raw_ptr = T*;
+struct NSData {
+  size_t length = 16;
+};
 namespace base {
-using ReadOnlySharedMemoryRegion = int;
+struct ReadOnlySharedMemoryRegion;
+struct MappedReadOnlyRegion {
+  int region = 0;
+  struct { void* data() { return nullptr; } } mapping;
+  bool IsValid() const { return true; }
+};
+struct ReadOnlySharedMemoryRegion {
+  int value = 0;
+  ReadOnlySharedMemoryRegion() = default;
+  ReadOnlySharedMemoryRegion(int v) : value(v) {}
+  static MappedReadOnlyRegion Create(size_t sz) {
+    return {int(sz), {}};
+  }
+};
 struct TimeTicks {};
 int Milliseconds(int t) { return t; }
 struct OneShotTimer {
@@ -60,14 +77,27 @@ struct Size {
   bool operator==(const Size&) const = default;
 };
 struct Rect {
+  int x_ = 0, y_ = 0;
   Size s;
-  int x() const { return 0; }
-  int y() const { return 0; }
+  Rect() = default;
+  explicit Rect(Size sz) : s(sz) {}
+  Rect(int x, int y, int w, int h) : x_(x), y_(y), s{w, h} {}
+  int x() const { return x_; }
+  int y() const { return y_; }
   int width() const { return s.w; }
   int height() const { return s.h; }
   Size size() const { return s; }
+  bool IsEmpty() const { return s.IsEmpty(); }
+  bool Contains(const Rect& r) const {
+    return r.x_ >= x_ && r.y_ >= y_ && r.x_ + r.s.w <= x_ + s.w &&
+           r.y_ + r.s.h <= y_ + s.h;
+  }
   bool operator==(const Rect&) const = default;
   int ToString() const { return width(); }
+};
+struct RoundedCornersF {
+  float r = 0;
+  explicit RoundedCornersF(float v) : r(v) {}
 };
 }
 namespace gpu {
@@ -114,10 +144,15 @@ struct CompositorAnimationObserver {
   virtual void OnCompositingShuttingDown(Compositor*) = 0;
 };
 struct Compositor {
+  struct ContextFactory {
+    std::nullptr_t SharedMainThreadRasterContextProvider() { return nullptr; }
+  };
+  ContextFactory factory;
   CompositorObserver* observer = nullptr;
   CompositorAnimationObserver* anim_observer = nullptr;
   bool visible = true;
   bool IsVisible() { return visible; }
+  ContextFactory* context_factory() { return &factory; }
   void Show(bool v) { visible = v; if (observer) observer->OnCompositorVisibilityChanged(this, v); }
   void AddAnimationObserver(CompositorAnimationObserver* o) {
     assert(!anim_observer);
@@ -135,16 +170,27 @@ struct Compositor {
   }
 };
 struct LayerSolidColor {};
+struct LayerWithExternalTexture;
+struct Layer {
+  std::vector<LayerWithExternalTexture*> children;
+  void Add(LayerWithExternalTexture* child);
+  void Remove(LayerWithExternalTexture* child);
+};
+inline Layer g_default_parent;
 struct LayerWithExternalTexture {
+  Layer* parent_ = &g_default_parent;
   gfx::Rect bounds;
   bool visible = true;
+  float scale = 1;
   std::vector<std::function<void(gpu::SyncToken, bool)>> returns;
   int clears = 0;
   bool IsVisible() { return visible; }
   Compositor compositor;
   Compositor* GetCompositor() { return &compositor; }
-  bool parent() { return true; }
-  float device_scale_factor() { return 1; }
+  Layer* parent() { return parent_; }
+  float device_scale_factor() { return scale; }
+  void SetFillsBoundsOpaquely(bool) {}
+  void SetRoundedCornerRadius(gfx::RoundedCornersF) {}
   void SetBounds(gfx::Rect r) { bounds = r; }
   int pending = 0;
   void ClearTexture() {
@@ -165,6 +211,32 @@ struct LayerWithExternalTexture {
   }
   void SchedulePaint(gfx::Rect r) { assert(r.size() == bounds.size()); }
 };
+inline void Layer::Add(LayerWithExternalTexture* child) {
+  children.push_back(child);
+  child->parent_ = this;
+}
+inline void Layer::Remove(LayerWithExternalTexture* child) {
+  std::erase(children, child);
+  if (child->parent_ == this)
+    child->parent_ = nullptr;
+}
+}
+namespace views {
+struct NativeViewHost {
+  ui::Layer layer_;
+  gfx::Size size_;
+  ui::Layer* layer() { return &layer_; }
+  gfx::Size size() const { return size_; }
+};
+}
+namespace content {
+struct GpuChannelEstablishFactory {
+  void EstablishGpuChannel(auto) {}
+};
+inline GpuChannelEstablishFactory* GetGpuChannelEstablishFactory() {
+  static GpuChannelEstablishFactory factory;
+  return &factory;
+}
 }
 struct RailPresentation {
   RailPresentation() = default;
@@ -191,17 +263,35 @@ struct RemoteHost : public ui::CompositorAnimationObserver {
   struct Channel { bool lost = false; bool IsLost() { return lost; } } channel;
   Channel* channel_ = &channel;
   struct Api {
-    int retired = 0, resized = 0, invalidated = 0, ticked = 0;
+    int retired = 0, resized = 0, resized_regions = 0, invalidated = 0, ticked = 0;
+    ZanRemoteRegion last_region{};
+    std::map<int, ZanRemoteRegion> regions;
+    std::vector<std::pair<Lease, int>> retire_log;
     std::function<void(int)> on_invalidate;
     std::function<void()> on_tick;
-    void retire(Lease, int) { ++retired; }
+    void retire(Lease key, int canceled) {
+      ++retired;
+      retire_log.emplace_back(key, canceled);
+    }
     bool resize(int, int, int, float) { ++resized; return true; }
-    bool resize_region(int, int, int, float, ZanRemoteRegion) { return false; }
+    bool resize_region(int, int, int, float, ZanRemoteRegion r) {
+      ++resized_regions;
+      last_region = r;
+      return true;
+    }
+    ZanRemoteRegion region(int id) {
+      auto it = regions.find(id);
+      return it != regions.end() ? it->second : ZanRemoteRegion{};
+    }
     void invalidate(int id) { ++invalidated; if (on_invalidate) on_invalidate(id); }
     void tick(double) { ++ticked; if (on_tick) on_tick(); }
   };
   std::unique_ptr<Api> api_ = std::make_unique<Api>();
   Api& api = *api_;
+  struct Provider { void AddObserver(void*) {} } provider_obj_;
+  Provider* provider_ = &provider_obj_;
+  bool connecting_ = false;
+  std::vector<Lease> skipped_;
   bool receipts_ = true;
   bool pacing_settling_ = false;
   bool in_tick_ = false;
@@ -214,11 +304,13 @@ struct RemoteHost : public ui::CompositorAnimationObserver {
   bool next_draw_unverified = false;
   std::vector<Reply> sent;
   std::vector<std::pair<Reply, gpu::SyncToken>> pending_verifies;
+  int created_buffers = 0;
   bool CreateBuffer(Surface&, Pool::Buffer& buffer) {
+    ++created_buffers;
     buffer.image = std::make_shared<Texture>();
     return true;
   }
-  void Send(Action action, Lease key, Pool::Buffer* buffer, int, bool retire = false) {
+  void Send(Action action, Lease key, Pool::Buffer* buffer, base::ReadOnlySharedMemoryRegion, bool retire = false) {
     assert((action == Action::kUnbind) == !buffer);
     Reply reply{key, action, buffer ? buffer->id : 0, retire};
     sent.push_back(reply);
@@ -231,28 +323,7 @@ struct RemoteHost : public ui::CompositorAnimationObserver {
   void DispatchVerify(Reply reply, gpu::SyncToken token) {
     pending_verifies.emplace_back(reply, token);
   }
-  void Tick() {
-    DetachVsync();
-    timer_.Stop();
-    ++ticks;
-    bool can_tick = false;
-    for (auto& [id, s] : surfaces_)
-      can_tick |= s.Showing() && !s.NeedsBind() && !s.flow.busy();
-    if (!can_tick)
-      return;
-    immediate_wake_ = false;
-    vsync_wake_ = false;
-    in_tick_ = true;
-    api_->tick(0);
-    in_tick_ = false;
-    if (vsync_wake_) {
-      bool any_busy = false;
-      for (const auto& [id, s] : surfaces_)
-        any_busy |= s.flow.busy();
-      if (!any_busy)
-        ScheduleVsync(FindVisibleCompositor());
-    }
-  }
+  void Connected(uint64_t, void*) {}
   void Lost() { assert(false); }
   @METHODS@
 };
@@ -266,6 +337,11 @@ int main() {
   TestVsyncPacingIdleDetachAndFailOpen();
   TestBusyKeypressWakeDoesNotFreeze();
   TestContinuousPionAnimationVsyncNoFreeze();
+  TestParkPreservesBindingAndPoolOnReopen();
+  TestParkInFlightDrawReleasesWithoutDirty();
+  TestParkThenDestroyUnbindsAndErases();
+  TestParkTargetChangedOnReopenRebindsCleanly();
+  TestParkMultiSurfaceSidebarTickNoDesync();
   RemoteHost h;
   Surface& s = h.surfaces_[1];
   int wakes = 0;
@@ -361,12 +437,34 @@ if __name__ == "__main__":
         "void OnSyncTokenVerified(",
         "void HandleDone(",
         "void Watch(",
+        "void Park(",
+        "void Sync(",
+        "void Tick(",
+        "static int Packet(",
+        "int Reject(",
         "Surface* ForReply(",
         "void Rebind(",
         "void SubmitNext(",
         "void Resolve(",
         "void Release(uint64_t",
     ))
+    methods = methods.replace(
+        "void Tick() {",
+        "void Tick() {\n    ++ticks;",
+        1,
+    ).replace(
+        "NSProcessInfo.processInfo.systemUptime * 1000",
+        "0",
+    ).replace(
+        "NSData* bytes = (__bridge NSData*)data;",
+        "NSData* bytes = static_cast<NSData*>(data);",
+    ).replace(
+        "size_t size = bytes.length;",
+        "size_t size = bytes ? bytes->length : 0;",
+    ).replace(
+        "[bytes getBytes:packet.mapping.data() length:size];",
+        "(void)bytes;",
+    )
     peek = Path(__file__).with_name("fixtures") / "zan_remote_gpu_host_test.cc"
     code = MOCK.replace("@STRUCTS@", structs).replace("@METHODS@", methods)
     compile_and_run(code.replace("@PEEK@", peek.read_text(encoding="utf-8")),

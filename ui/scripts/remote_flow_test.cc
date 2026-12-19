@@ -66,4 +66,14 @@ int main() {
     assert(frame.key.serial == i && *frame.packet == static_cast<int>(i));
     assert(blocked.Finish(frame.key));
   }
+  // Same-generation full frame may skip canceled serials; delta frames must stay contiguous.
+  assert(!push(blocked, {1, 2, 5, 3, 1}, false));
+  assert(!push(blocked, {1, 2, 3, 3, 1}, true));
+  assert(push(blocked, {1, 2, 5, 3, 1}, true));
+  assert(blocked.has_pending() && blocked.ready());
+  auto& resumed = blocked.Start();
+  assert(resumed.key.serial == 5 && blocked.Finish(resumed.key));
+  assert(push(blocked, {1, 2, 6, 3, 2}, false));
+  auto& next = blocked.Start();
+  assert(next.key.serial == 6 && blocked.Finish(next.key));
 }

@@ -34,7 +34,9 @@ class RemoteFlow {
     }
     if (last_.serial) {
       if (key.epoch != last_.epoch || key.surface != last_.surface ||
-          key.generation != last_.generation || key.serial != last_.serial + 1)
+          key.generation != last_.generation ||
+          (key.serial != last_.serial + 1 &&
+           !(full && key.serial > last_.serial)))
         return false;
     } else if (!full || key.serial != 1) {
       return false;
@@ -46,6 +48,7 @@ class RemoteFlow {
 
   bool ready() const { return !busy() && !pending_.empty(); }
   bool busy() const { return active_.has_value(); }
+  bool has_pending() const { return !pending_.empty(); }
 
   Frame& Start() {
     active_.emplace(std::move(pending_.front()));

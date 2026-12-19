@@ -103,8 +103,9 @@ struct ZanInvarLoader {
 };
 struct RemoteHost {
   static RemoteHost& Get() { static RemoteHost host; return host; }
-  int sync = 0, watch = 0;
+  int sync = 0, park = 0, watch = 0;
   void Sync(int, void*, int) { ++sync; }
+  void Park(int) { ++park; }
   void Watch(int, base::RepeatingClosure) { ++watch; }
   bool Presented(int) { return true; }
 };
@@ -118,12 +119,16 @@ int main() {
   auto* remote = ZanInvarLoader::RemoteIfLoaded();
   ZanInvarLoader local;
   SyncRemoteLayer(&local, 1, nullptr, 0);
+  ParkRemoteLayer(&local, 1);
   WatchRemotePresentation(&local, 1, {});
   assert(!RemoteLayerPresented(&local, 1));
   SyncRemoteLayer(remote, 1, nullptr, 0);
+  ParkRemoteLayer(remote, 0);
+  ParkRemoteLayer(remote, 1);
   WatchRemotePresentation(remote, 1, {});
   assert(RemoteLayerPresented(remote, 1));
-  assert(RemoteHost::Get().sync == 1 && RemoteHost::Get().watch == 1);
+  assert(RemoteHost::Get().sync == 1 && RemoteHost::Get().park == 1 &&
+         RemoteHost::Get().watch == 1);
 
   static uint64_t seq = 0, due = 0;
   static int presented = 0, retired = 0, canceled = 0, retried = 0;
@@ -234,7 +239,8 @@ int main() {
 if __name__ == "__main__":
     src = (ZAN_DIR / "zan_remote_gpu_mac.mm").read_text(encoding="utf-8")
     owner = "\n".join(extract_braced(src, name) for name in (
-        "void SyncRemoteLayer(", "void WatchRemotePresentation(", "bool RemoteLayerPresented("))
+        "void SyncRemoteLayer(", "void ParkRemoteLayer(",
+        "void WatchRemotePresentation(", "bool RemoteLayerPresented("))
     compile_and_run("#include <memory>\n" + MOCK +
                     extract_braced(src, "class RailPresentation final") + ";\n" +
                     TEST.replace("@OWNER@", owner), "remote_receipt_test")

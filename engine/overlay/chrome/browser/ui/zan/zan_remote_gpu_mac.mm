@@ -7,6 +7,7 @@
 #include <array>
 #include <map>
 #include <memory>
+#include <optional>
 #include <utility>
 
 #include "base/apple/bundle_locations.h"
@@ -206,8 +207,10 @@ struct Surface final : public ui::CompositorObserver {
   float scale = 0;
   bool dirty = true;
   bool visible = false;
+  bool parked = false;
   bool unbinding = false;
   Lease binding = {};
+  std::optional<Lease> parked_cancel;
   RemoteFlow<base::ReadOnlySharedMemoryRegion> flow;
 
   // Sync can run again while the single active draw awaits Done. Only a
@@ -252,12 +255,15 @@ struct Surface final : public ui::CompositorObserver {
 
   bool Showing() {
     auto* compositor = layer.GetCompositor();
-    return layer.parent() && !layout.IsEmpty() && compositor &&
+    return !parked && layer.parent() && !layout.IsEmpty() && compositor &&
            compositor->IsVisible() && layer.IsVisible();
   }
 
-  void OnCompositorVisibilityChanged(ui::Compositor*, bool) override {
-    dirty = true;
+  void OnCompositorVisibilityChanged(ui::Compositor*, bool is_visible) override {
+    if (parked)
+      return;
+    if (!is_visible || !binding.serial)
+      dirty = true;
     wake.Run();
   }
 
@@ -397,12 +403,31 @@ class RemoteHost final : public gpu::mojom::ZanFrameClient,
            it->second.watch->presented();
   }
 
+  void Park(int id) {
+    if (!api_ || id <= 0)
+      return;
+    auto it = surfaces_.find(id);
+    if (it == surfaces_.end())
+      return;
+    auto& s = it->second;
+    s.parked = true;
+    s.visible = false;
+    s.ResetWatch();
+    s.Clear();
+    if (s.flow.has_pending()) {
+      s.flow.DiscardPending([this](Lease key) { api_->retire(key, 1); });
+      s.dirty = true;
+    }
+  }
+
   void Sync(int id, views::NativeViewHost* host, int radius) {
     if (!api_ || id <= 0)
       return;
     auto& s = surfaces_[id];
     if (!s.wake)
       s.wake = base::BindRepeating(&RemoteHost::Schedule, base::Unretained(this), 0);
+    const bool unparking = host && s.parked;
+    s.parked = false;
     if (!host)
       s.watch.reset();
     auto* parent = host ? host->layer() : nullptr;
@@ -424,8 +449,22 @@ class RemoteHost final : public gpu::mojom::ZanFrameClient,
     if (s.NeedsBind())
       s.ResetWatch();
     s.layer.SetRoundedCornerRadius(gfx::RoundedCornersF(std::max(0, radius)));
-    if (s.NeedsBind() || s.visible != s.Showing())
+    const bool warm_unpark = unparking && s.layer.parent() == parent &&
+                             s.layout == size &&
+                             s.scale == s.layer.device_scale_factor() &&
+                             s.binding.serial != 0 && !s.NeedsBind();
+    if (warm_unpark) {
+      if (auto canceled = std::exchange(s.parked_cancel, std::nullopt))
+        api_->retire(*canceled, 1);
+      else
+        api_->invalidate(id);
       Schedule(0);
+    } else {
+      if (auto stale = std::exchange(s.parked_cancel, std::nullopt))
+        api_->retire(*stale, 0);
+      if (s.NeedsBind() || s.visible != s.Showing())
+        Schedule(0);
+    }
   }
 
  private:
@@ -505,6 +544,8 @@ class RemoteHost final : public gpu::mojom::ZanFrameClient,
 
   void Rebind(Surface& s, int id, bool show) {
     s.ResetWatch();
+    if (auto stale = std::exchange(s.parked_cancel, std::nullopt))
+      api_->retire(*stale, 0);
     s.flow.DiscardPending([this](Lease key) { api_->retire(key, 1); });
     // Viz may hold the last mailbox until another swap. Keep it displayed
     // at its original bounds while a fresh generation draws into new images.
@@ -543,7 +584,8 @@ class RemoteHost final : public gpu::mojom::ZanFrameClient,
 
       if (show != s.visible) {
         s.visible = show;
-        s.dirty = true;
+        if (!s.parked && (!show || !s.binding.serial))
+          s.dirty = true;
       }
       if (show && !provider_) {
         provider_ = compositor->context_factory()->SharedMainThreadRasterContextProvider();
@@ -631,6 +673,7 @@ class RemoteHost final : public gpu::mojom::ZanFrameClient,
       s.ResetWatch();
       s.Clear();
       s.binding = {};
+      s.parked_cancel.reset();
       s.pool.Clear();
       s.flow = {};
       s.draw_verify = {};
@@ -650,6 +693,20 @@ class RemoteHost final : public gpu::mojom::ZanFrameClient,
     size_t size = bytes.length;
     auto& self = *static_cast<RemoteHost*>(context);
     auto it = self.surfaces_.find(key.surface);
+    if (it != self.surfaces_.end() && it->second.parked) {
+      if (key.epoch != self.epoch_ || key.slot >= 3)
+        return 0;
+      auto& s = it->second;
+      if (!s.NeedsBind() && s.binding.serial &&
+          key.generation == s.binding.generation) {
+        if (s.parked_cancel)
+          self.skipped_.push_back(*s.parked_cancel);
+        s.parked_cancel = key;
+        return 1;
+      }
+      self.skipped_.push_back(key);
+      return 1;
+    }
     if (it == self.surfaces_.end() || it->second.NeedsBind() ||
         !it->second.visible || !it->second.Showing()) {
       if (it != self.surfaces_.end() && !it->second.Showing())
@@ -718,7 +775,8 @@ class RemoteHost final : public gpu::mojom::ZanFrameClient,
   }
 
   void SubmitNext(Surface& s) {
-    if (s.NeedsBind() || !s.flow.ready() || (s.watch && s.watch->waiting()))
+    if (s.parked || s.NeedsBind() || !s.flow.ready() ||
+        (s.watch && s.watch->waiting()))
       return;
     auto* buffer = s.pool.Acquire(
         [&](Pool::Buffer& fresh) { return CreateBuffer(s, fresh); });
@@ -886,6 +944,7 @@ class RemoteHost final : public gpu::mojom::ZanFrameClient,
     if (action == Action::kUnbind) {
       s.unbinding = false;
       s.binding = {};
+      s.parked_cancel.reset();
       s.pool.Clear();
       s.draw_verify = {};
     } else if (action == Action::kRelease) {
@@ -912,7 +971,8 @@ class RemoteHost final : public gpu::mojom::ZanFrameClient,
         s.dirty = true;
         api_->retire(key, 1);
       } else if (s.dirty || !s.visible || !s.Showing() || !token.verified_flush()) {
-        s.dirty = true;
+        if (!s.parked || !token.verified_flush())
+          s.dirty = true;
         Send(Action::kRelease, key, buffer, {}, /*retire_on_release=*/true);
       } else if (s.watch && s.watch->ticket() &&
                  frame->ticket != s.watch->ticket()) {
@@ -1047,6 +1107,11 @@ void SyncRemoteLayer(ZanInvarLoader* owner,
                      int radius) {
   if (owner && owner == ZanInvarLoader::RemoteIfLoaded())
     RemoteHost::Get().Sync(id, host, radius);
+}
+
+void ParkRemoteLayer(ZanInvarLoader* owner, int id) {
+  if (owner && owner == ZanInvarLoader::RemoteIfLoaded() && id > 0)
+    RemoteHost::Get().Park(id);
 }
 
 void WatchRemotePresentation(ZanInvarLoader* owner,
