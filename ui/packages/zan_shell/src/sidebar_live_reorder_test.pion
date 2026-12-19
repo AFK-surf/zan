@@ -105,7 +105,7 @@ test "Live reorder: adjacent rows displace during drag before release, reverse s
   })
 }
 
-test "Live reorder: lifted inactive tab keeps transparent background while active tab keeps its card" {
+test "Live reorder: lifted inactive and active tabs both show the active card without switching the active page" {
   with_zan_test_globals(fn() {
     let calls : Array[String] = []
     let st = sd_store(
@@ -116,16 +116,21 @@ test "Live reorder: lifted inactive tab keeps transparent background while activ
     )
     let t = sd_tree(st)
 
-    // 1. Drag inactive tab "Gamma" down into empty space below it -> no card background painted at ghost!
+    // 1. Drag inactive tab "Gamma" down into empty space below it -> shows active card without switching page!
     let (gx, gy) = sd_at(t, "Gamma", 0.5, 0.5)
     t.move_to(gx, gy)
     t.press_at(gx, gy)
     t.hold_move(gx, gy + 80.0)
     t.run_for(120.0)
-    debug_assert(!lr_has_selected_card_at(t, gx, gy + 80.0), "inactive dragged tab must NOT gain a white card background")
+    debug_assert(lr_has_selected_card_at(t, gx, gy + 80.0), "inactive dragged tab must show the active card style")
+    debug_assert(calls.length() == 0, "dragging inactive tab must not switch active page: " + calls.join(","))
     let _ = shell_ui::shell_tab_drag_cancel()
     t.release(gx, gy + 80.0)
     t.run_for(300.0)
+    // After landing back home, "Gamma" returns to its real inactive style (not a selected card).
+    t.move_to(gx, 600.0)
+    t.draw()
+    debug_assert(!lr_has_selected_card_at(t, gx, gy), "inactive tab must return to inactive style after landing")
 
     // 2. Drag active tab "Alpha" down into empty space below Gamma -> keeps its active card background!
     let (ax, ay) = sd_at(t, "Alpha", 0.5, 0.5)
@@ -551,50 +556,106 @@ test "Live reorder: Split View half dragged out to Today or Pinned displaces row
   })
 }
 
-test "Live reorder: inactive ghost on multi-stop gradient theme draws no background, border, or shadow instances" {
+test "Live reorder: inactive ghost on multi-stop gradient theme matches active row card (RGBA, border, radius) without switching active tab and returns to inactive on land" {
   with_zan_test_globals(fn() {
+    let calls : Array[String] = []
     let tabs = [sd_tab(1, "A"), sd_tab(2, "B"), sd_tab(3, "C")].join(",")
     let snap = lr_gradient_snapshot(tabs)
-    let st = SidebarStore::new(4299, fn(_, _) { () }, fn(_, _, _, _) { () })
+    let st = SidebarStore::new(4299, fn(m, p) { calls.push(m + ":" + p) }, fn(_, _, _, _) { () })
     st.apply_snapshot(snap)
     let t = sd_tree(st)
+    let (_, ay) = sd_at(t, "A", 0.5, 0.5)
     let (bx, by) = sd_at(t, "B", 0.5, 0.5)
+
+    // 1. Capture active tab "A"'s card rect (RGBA, border width/color, corner radius).
+    t.draw()
+    let mut active_rect : Option[Array[Double]] = None
+    for inst in t.drawn_instances() {
+      let kind = inst[5].to_int()
+      let y = inst[1]
+      let w = inst[2]
+      let h = inst[3]
+      let alpha = inst[11]
+      if kind == 0 && w >= 120.0 && h >= 24.0 && h <= 48.0 && ay >= y && ay <= y + h && alpha > 0.8 {
+        active_rect = Some(inst)
+      }
+    }
+    let ar = match active_rect {
+      Some(v) => v
+      None => panic("active tab A must draw a selected card")
+    }
+
+    // 2. Press and drag inactive tab "B" to 3 distinct open y positions and verify the ghost draws
+    //    the exact same active card RGBA, border width/color, and corner radius, without switching page.
+    calls.clear()
     t.move_to(bx, by)
     t.press_at(bx, by)
-
-    // Drag inactive tab "B" to 3 distinct open y positions below the rows and verify the ghost emits
-    // zero row-sized background rects (kind 0), borders (inst[6] > 0), or shadows (kind 2).
     for ty in [320.0, 420.0, 520.0] {
       t.hold_move(bx, ty)
       t.draw()
 
       let insts = t.drawn_instances()
       let mut found_ghost_glyph = false
+      let mut found_ghost_card = false
+      let mut found_ghost_border = false
       for inst in insts {
         let kind = inst[5].to_int()
         let y = inst[1]
         let w = inst[2]
         let h = inst[3]
         let alpha = inst[11]
-        let border_w = inst[6]
         let near_ty = y >= ty - 35.0 && y <= ty + 20.0
         if (kind == 1 || kind == 3) && near_ty && alpha > 0.1 {
           found_ghost_glyph = true
         }
         if kind == 0 && near_ty && w >= 120.0 && h >= 24.0 && h <= 48.0 {
-          debug_assert(alpha <= 0.001, "inactive ghost must have no background fill at y=\{ty}, got alpha=\{alpha}")
-          debug_assert(border_w <= 0.001, "inactive ghost must have no border at y=\{ty}, got border_w=\{border_w}")
-        }
-        if kind == 2 && near_ty && w >= 100.0 && alpha > 0.001 {
-          panic("inactive ghost must have no shadow at y=\{ty}, got alpha=\{alpha}")
+          if alpha > 0.8 {
+            found_ghost_card = true
+            debug_assert(
+              (inst[8] - ar[8]).abs() < 0.005 && (inst[9] - ar[9]).abs() < 0.005 && (inst[10] - ar[10]).abs() < 0.005 && (inst[11] - ar[11]).abs() < 0.005,
+              "dragged ghost ground RGBA at y=\{ty} must match active row: expected (\{ar[8]},\{ar[9]},\{ar[10]},\{ar[11]}), got (\{inst[8]},\{inst[9]},\{inst[10]},\{inst[11]})",
+            )
+            debug_assert(
+              (inst[4] - ar[4]).abs() < 0.5,
+              "dragged ghost radius at y=\{ty} must match active row: expected \{ar[4]}, got \{inst[4]}",
+            )
+          }
+          if inst[6] > 0.0 && inst[15] > 0.0 {
+            found_ghost_border = true
+            // When a container with children has a border, Invar emits the border ring as a separate
+            // instance pre-composited over its fill (border OVER fill) so the rendered pixel matches
+            // a leaf box's border identically.
+            let over_a = ar[15] + ar[11] * (1.0 - ar[15])
+            let over_r = if over_a > 0.0 { (ar[12] * ar[15] + ar[8] * ar[11] * (1.0 - ar[15])) / over_a } else { 0.0 }
+            let over_g = if over_a > 0.0 { (ar[13] * ar[15] + ar[9] * ar[11] * (1.0 - ar[15])) / over_a } else { 0.0 }
+            let over_b = if over_a > 0.0 { (ar[14] * ar[15] + ar[10] * ar[11] * (1.0 - ar[15])) / over_a } else { 0.0 }
+            let raw_eq = (inst[12] - ar[12]).abs() < 0.005 && (inst[13] - ar[13]).abs() < 0.005 && (inst[14] - ar[14]).abs() < 0.005 && (inst[15] - ar[15]).abs() < 0.005
+            let over_eq = (inst[12] - over_r).abs() < 0.01 && (inst[13] - over_g).abs() < 0.01 && (inst[14] - over_b).abs() < 0.01 && (inst[15] - over_a).abs() < 0.01
+            debug_assert(
+              (inst[6] - ar[6]).abs() < 0.05 && (raw_eq || over_eq),
+              "dragged ghost border at y=\{ty} must match active row",
+            )
+            debug_assert(
+              (inst[4] - ar[4]).abs() < 0.5,
+              "dragged ghost border radius at y=\{ty} must match active row",
+            )
+          }
         }
       }
-      debug_assert(found_ghost_glyph, "inactive ghost text must be visible at y=\{ty}")
+      debug_assert(found_ghost_glyph, "dragged ghost text must be visible at y=\{ty}")
+      debug_assert(found_ghost_card, "dragged ghost must draw active card rect at y=\{ty}")
+      debug_assert(found_ghost_border, "dragged ghost must draw active border ring at y=\{ty}")
     }
+    debug_assert(calls.length() == 0, "dragging inactive tab must not emit selectTab: " + calls.join(","))
 
+    // 3. Cancel / land and verify "B" returns to its real inactive style (no selected card) while "A" remains active.
     let _ = shell_ui::shell_tab_drag_cancel()
     t.release(bx, 520.0)
-    t.run_for(250.0)
+    t.run_for(300.0)
+    t.move_to(bx, 600.0)
+    t.draw()
+    debug_assert(!lr_has_selected_card_at(t, bx, by), "inactive tab B must return to inactive style after landing")
+    debug_assert(lr_has_selected_card_at(t, bx, ay), "active tab A must remain the active card")
     t.dispose()
   })
 }
