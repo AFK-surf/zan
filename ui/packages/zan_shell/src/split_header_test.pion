@@ -1,0 +1,175 @@
+// Unit tests for the Arc-style 32pt per-pane Split View Header (`kind = "split_header"`).
+// Covers JSON decoding, active vs inactive control visibility, all RPC intents,
+// narrow/wide non-overlap craft gates, and light/dark/private contrast == 0.
+
+import "lg"
+import "shell_ui"
+import "signals"
+import "ui"
+import "view"
+
+fn sh_must_parse(raw : String) -> shell_ui::SplitHeaderState {
+  match parse_split_header_json(raw) {
+    Some(st) => st
+    None => {
+      debug_assert(false, "expected valid split_header JSON: " + raw)
+      shell_ui::SplitHeaderState::empty()
+    }
+  }
+}
+
+fn sh_sample_json(active : Bool, dark : Bool, url : String, host : String) -> String {
+  let a = if active { "true" } else { "false" }
+  let d = if dark { "true" } else { "false" }
+  "{\"tabId\":42,\"url\":\"\{url}\",\"host\":\"\{host}\",\"title\":\"Example\",\"canGoBack\":true,\"canGoForward\":false,\"loading\":false,\"isSecure\":true,\"active\":\{a},\"darkMode\":\{d},\"isPrivate\":false}"
+}
+
+fn sh_has_btn(t : ui::Tester, label : String) -> Bool {
+  for b in t.all(view::Role::Button) {
+    if b.label == label { return true }
+  }
+  false
+}
+
+fn sh_rects_overlap(a : (Double, Double, Double, Double), b : (Double, Double, Double, Double)) -> Bool {
+  a.0 < b.0 + b.2 - 0.5 && b.0 < a.0 + a.2 - 0.5 && a.1 < b.1 + b.3 - 0.5 && b.1 < a.1 + a.3 - 0.5
+}
+
+fn sh_assert_no_overlap(t : ui::Tester, w : Double, h : Double, label : String) -> Unit {
+  let buttons = t.all(view::Role::Button)
+  debug_assert(buttons.length() >= 4, "\{label}: expected >= 4 buttons, got \{buttons.length()}")
+  for i in 0..<buttons.length() {
+    let r = buttons[i].rect
+    debug_assert(r.2 > 0.0 && r.3 > 0.0, "\{label}: zero-size button \{buttons[i].label}")
+    debug_assert(
+      r.0 >= -0.5 && r.1 >= -0.5 && r.0 + r.2 <= w + 0.5 && r.1 + r.3 <= h + 0.5,
+      "\{label}: button \{buttons[i].label} out of viewport (\{r.0},\{r.1},\{r.2},\{r.3}) vs \{w}x\{h}",
+    )
+    for j in (i + 1)..<buttons.length() {
+      let o = buttons[j].rect
+      debug_assert(
+        !sh_rects_overlap(r, o),
+        "\{label}: buttons \{buttons[i].label} and \{buttons[j].label} overlap",
+      )
+    }
+  }
+}
+
+test "split_header JSON parsing and URL display" {
+  let st = sh_must_parse(sh_sample_json(true, false, "https://oooo.so/work", "oooo.so"))
+  debug_assert(st.tab_id == "42", "tabId parsed")
+  debug_assert(st.host == "oooo.so", "host parsed")
+  debug_assert(st.can_go_back && !st.can_go_forward, "nav flags parsed")
+  debug_assert(st.active && !st.dark, "active & dark parsed")
+  let (disp, is_ph) = shell_ui::split_header_url_display(st)
+  debug_assert(disp == "oooo.so" && !is_ph, "host display")
+
+  let blank = sh_must_parse("{\"url\":\"chrome://newtab/\",\"title\":\"New Tab\",\"active\":false,\"darkMode\":true}")
+  let (bdisp, bph) = shell_ui::split_header_url_display(blank)
+  debug_assert(bdisp == "New Tab" && bph, "new tab placeholder")
+  debug_assert(!shell_ui::split_header_url_copyable(blank), "new tab not copyable")
+  debug_assert(parse_split_header_json("{invalid") is None, "malformed rejected")
+  debug_assert(parse_split_header_json("[]") is None, "non-object rejected")
+}
+
+test "split_header active vs inactive buttons and RPC dispatch" {
+  with_zan_test_globals(fn() {
+    let sig = signals::signal(sh_must_parse(sh_sample_json(true, false, "https://oooo.so/", "oooo.so")))
+    let calls : Array[(String, String)] = []
+    let t = ui::Tester::tree(
+      fn(root : view::View) -> Unit {
+        build_split_header_surface(root, sig, fn(m : String, p : String) -> Unit {
+          calls.push((m, p))
+        })
+      },
+      w=640.0,
+      h=shell_ui::SPLIT_HEADER_H,
+      theme=lg::ui_theme,
+      fanout_limit=64,
+    )
+    t.draw()
+
+    debug_assert(sh_has_btn(t, "Reload"), "active pane shows Reload")
+    debug_assert(sh_has_btn(t, "Site Controls"), "active pane shows Site Controls")
+    debug_assert(sh_has_btn(t, "Split View"), "active pane shows Split View")
+    debug_assert(sh_has_btn(t, "Close Split Pane"), "active pane shows Close")
+
+    t.act(view::Role::Button, view::Action::Activate, label="Back")
+    t.act(view::Role::Button, view::Action::Activate, label="Reload")
+    t.act(view::Role::Button, view::Action::Activate, label="Copy Link")
+    t.act(view::Role::Button, view::Action::Activate, label="Address Bar")
+    t.act(view::Role::Button, view::Action::Activate, label="Site Controls")
+    t.act(view::Role::Button, view::Action::Activate, label="Split View")
+    t.act(view::Role::Button, view::Action::Activate, label="Close Split Pane")
+    t.draw()
+
+    let names : Array[String] = []
+    for c in calls { names.push(c.0) }
+    debug_assert(names.contains("goBack"), "goBack emitted")
+    debug_assert(names.contains("reload"), "reload emitted")
+    debug_assert(names.contains("copyUrl"), "copyUrl emitted")
+    debug_assert(names.contains("focusAddressBar"), "focusAddressBar emitted")
+    debug_assert(names.contains("openSiteControls"), "openSiteControls emitted")
+    debug_assert(names.contains("toggleSplitView"), "toggleSplitView emitted")
+    debug_assert(names.contains("closePane"), "closePane emitted")
+
+    // Switch to inactive pane: Reload, Site Controls, Split View must be unmounted (not alpha=0)
+    sig.set(sh_must_parse(sh_sample_json(false, false, "https://github.com/AFK-surf/zan", "github.com")))
+    t.draw()
+    debug_assert(!sh_has_btn(t, "Reload"), "inactive pane hides Reload")
+    debug_assert(!sh_has_btn(t, "Site Controls"), "inactive pane hides Site Controls")
+    debug_assert(!sh_has_btn(t, "Split View"), "inactive pane hides Split View")
+    debug_assert(sh_has_btn(t, "Close Split Pane"), "inactive pane keeps Close")
+    sh_assert_no_overlap(t, 640.0, shell_ui::SPLIT_HEADER_H, "inactive-640")
+  })
+}
+
+test "split_header contrast == 0 and zero overlap across themes and widths" {
+  with_zan_test_globals(fn() {
+    let cases : Array[(String, shell_ui::SplitHeaderState)] = [
+      ("light-active", sh_must_parse(sh_sample_json(true, false, "https://oooo.so", "oooo.so"))),
+      ("light-inactive", sh_must_parse(sh_sample_json(false, false, "https://github.com", "github.com"))),
+      ("dark-active", sh_must_parse(sh_sample_json(true, true, "https://oooo.so", "oooo.so"))),
+      ("dark-inactive", sh_must_parse(sh_sample_json(false, true, "https://github.com", "github.com"))),
+      ("private-active", sh_must_parse("{\"url\":\"https://example.com\",\"host\":\"example.com\",\"active\":true,\"darkMode\":true,\"isPrivate\":true}")),
+    ]
+    let widths : Array[Double] = [260.0, 480.0, 720.0]
+    for pair in cases {
+      let (tag, st) = pair
+      for w in widths {
+        let sig = signals::signal(st)
+        let t = ui::Tester::tree(
+          fn(root : view::View) -> Unit {
+            build_split_header_surface(root, sig, fn(_, _) { () })
+          },
+          w=w,
+          h=shell_ui::SPLIT_HEADER_H,
+          theme=lg::ui_theme,
+          dark=shell_ui::split_header_effective_dark(st),
+          fanout_limit=64,
+        )
+        t.draw()
+        let cf = t.contrast_faults()
+        debug_assert(cf.length() == 0, "\{tag} @ \{w}: contrast_faults=\{cf.length()}")
+        sh_assert_no_overlap(t, w, shell_ui::SPLIT_HEADER_H, "\{tag}@\{w}")
+      }
+    }
+  })
+}
+
+test "split_header entry.pion attach, snapshot route, and detach lifecycle" {
+  with_zan_test_globals(fn() {
+    let wid = ui::window_open_here("split_header")
+    register_attached_surface(wid, "split_header")
+    debug_assert(split_headers_by_wid.contains(wid), "split_header registered")
+    match split_headers_by_wid.get(wid) {
+      Some(sig) => {
+        sig.set(sh_must_parse(sh_sample_json(true, true, "https://zan.bz", "zan.bz")))
+        debug_assert(sig.untracked().host == "zan.bz", "snapshot stored")
+      }
+      None => debug_assert(false, "missing split_header signal")
+    }
+    forget_surface(wid)
+    debug_assert(!split_headers_by_wid.contains(wid), "split_header forgotten on detach")
+  })
+}

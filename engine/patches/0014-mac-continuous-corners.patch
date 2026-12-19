@@ -13,10 +13,54 @@ index 24b72fe0d68461593f5cd6e6d4ac95e7b26efc09..843f847c70e197a22a1b00bbc1ad5b89
                               rrect.GetCornerRadii(Corner::kUpperRight).y());
    const float bottom = std::max(rrect.GetCornerRadii(Corner::kLowerLeft).y(),
 diff --git a/chrome/browser/ui/views/frame/contents_container_view.cc b/chrome/browser/ui/views/frame/contents_container_view.cc
-index f5d16db04285668d58a8bb655553493f6146baee..7341ac7ae45b11306ca35b69575b9e728e752f97 100644
+index f5d16db04285668d58a8bb655553493f6146baee..91fc44a1218a56f90dcbc28841cbd664d6d14be5 100644
 --- a/chrome/browser/ui/views/frame/contents_container_view.cc
 +++ b/chrome/browser/ui/views/frame/contents_container_view.cc
-@@ -257,19 +257,23 @@ void ContentsContainerView::SetBorderRoundedCornersFrom(
+@@ -31,6 +31,8 @@
+ #include "chrome/browser/ui/views/frame/top_container_view.h"
+ #include "chrome/browser/ui/views/indigo/indigo_toolbar.h"
+ #include "chrome/browser/ui/views/new_tab_footer/footer_web_view.h"
++#include "chrome/browser/ui/zan/zan_invar_split_header.h"
++#include "chrome/browser/ui/zan/zan_switches.h"
+ #include "chrome/common/chrome_features.h"
+ #include "components/search/ntp_features.h"
+ #include "content/public/browser/web_contents.h"
+@@ -156,6 +158,8 @@ ContentsContainerView::ContentsContainerView(BrowserView* browser_view)
+             .Build());
+   }
+ 
++  zan::InstallSplitHeader(this, browser_view->browser());
++
+   mini_toolbar_ = AddChildView(std::make_unique<MultiContentsViewMiniToolbar>(
+       browser_view, contents_view_));
+ 
+@@ -199,6 +203,25 @@ void ContentsContainerView::UpdateBorderAndOverlay(bool is_in_split,
+   const bool split_changed = is_in_split != is_in_split_;
+   is_in_split_ = is_in_split;
+ 
++  if (zan::IsShellEnabled()) {
++    if (split_changed) {
++      SetBorder(nullptr);
++    }
++    mini_toolbar_->SetVisible(false);
++    container_outline_->SetVisible(false);
++    const bool header_changed = zan::UpdateSplitHeaderState(
++        this, contents_view_ ? contents_view_->web_contents() : nullptr,
++        is_in_split, is_active);
++    if (split_changed || header_changed) {
++      UpdateBorderRoundedCorners();
++      InvalidateLayout();
++    }
++    if (capture_contents_border_view_) {
++      capture_contents_border_view_->SetIsInSplit(is_in_split);
++    }
++    return;
++  }
++
+   if (!is_in_split) {
+     if (split_changed) {
+       SetBorder(nullptr);
+@@ -257,19 +280,23 @@ void ContentsContainerView::SetBorderRoundedCornersFrom(
        (current_devtools_docked_placement_ == DevToolsDockedPlacement::kBottom ||
         current_devtools_docked_placement_ == DevToolsDockedPlacement::kRight);
  
@@ -43,6 +87,44 @@ index f5d16db04285668d58a8bb655553493f6146baee..7341ac7ae45b11306ca35b69575b9e72
  
    auto radii = new_tab_footer_view_ && new_tab_footer_view_->GetVisible()
                     ? content_upper_rounded_corners
+@@ -304,6 +331,21 @@ void ContentsContainerView::SetBorderRoundedCornersFrom(
+   if (glic_border_) {
+     glic_border_->SetRoundedCorners(content_rounded_corners);
+   }
++
++  if (zan::SplitHeaderHeight(this) > 0) {
++    gfx::RoundedCornersF top_radii{corner_radii.upper_left(),
++                                   corner_radii.upper_right(), 0, 0};
++    top_radii.set_continuous(corner_radii.continuous());
++    zan::SetSplitHeaderRoundedCorners(this, top_radii);
++    gfx::RoundedCornersF lower_radii{0, 0, corner_radii.lower_right(),
++                                     corner_radii.lower_left()};
++    lower_radii.set_continuous(corner_radii.continuous());
++    devtools_web_view_->holder()->SetNativeViewCornerRadii(lower_radii);
++    devtools_scrim_view_->SetRoundedCorners(lower_radii);
++    contents_view_->SetBackgroundRadii(lower_radii);
++    contents_view_->holder()->SetNativeViewCornerRadii(lower_radii);
++    contents_scrim_view_->SetRoundedCorners(lower_radii);
++  }
+ }
+ 
+ void ContentsContainerView::UpdateBorderRoundedCorners() {
+@@ -478,6 +520,15 @@ views::ProposedLayout ContentsContainerView::CalculateProposedLayout(
+   }
+ 
+   gfx::Rect full_contents_bounds = GetContentsBounds();
++  if (views::View* split_header = zan::SplitHeaderView(this)) {
++    const int header_h = zan::SplitHeaderHeight(this);
++    layouts.child_layouts.emplace_back(
++        split_header, header_h > 0,
++        header_h > 0 ? gfx::Rect(0, 0, width, header_h) : gfx::Rect());
++    if (header_h > 0) {
++      full_contents_bounds.Inset(gfx::Insets().set_top(header_h));
++    }
++  }
+   gfx::Rect devtools_bounds;
+   // The area contents excluding devtools is drawn (ie |contents_view_|,
+   // |new_tab_footer_view_|, etc).
 diff --git a/components/viz/common/viz_utils.cc b/components/viz/common/viz_utils.cc
 index 9322a3156bbd6a81e09bb057c1d289162c3b4f84..ba4dc4802a256ae357a65bfa3364a84d0ce2e2fd 100644
 --- a/components/viz/common/viz_utils.cc

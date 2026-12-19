@@ -57,6 +57,8 @@ extern "C" {
 #define ZAN_INVAR_CAP_PEEK_ARC_RAIL (1u << 15)
 // The UI can read Boost CSS by RPC when the snapshot includes only its summary.
 #define ZAN_INVAR_CAP_LAZY_BOOST_CSS (1u << 16)
+// The library builds `kind = "split_header"` surfaces (Arc-style 32pt per-pane split headers).
+#define ZAN_INVAR_CAP_SPLIT_HEADER (1u << 17)
 
 typedef struct ZanInvarRect {
   float x;

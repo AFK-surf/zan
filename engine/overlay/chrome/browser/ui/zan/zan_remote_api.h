@@ -16,6 +16,7 @@ enum {
   ZAN_REMOTE_CONTEXT_MENU = 1u << 6,
   ZAN_REMOTE_LITTLE_ZAN = 1u << 7,
   ZAN_REMOTE_TOP_TOOLBAR = 1u << 8,
+  ZAN_REMOTE_SPLIT_HEADER = 1u << 9,
 };
 
 static const struct {
@@ -31,6 +32,7 @@ static const struct {
     {"context_menu", ZAN_REMOTE_CONTEXT_MENU},
     {"little_zan_bar", ZAN_REMOTE_LITTLE_ZAN},
     {"top_toolbar", ZAN_REMOTE_TOP_TOOLBAR},
+    {"split_header", ZAN_REMOTE_SPLIT_HEADER},
 };
 
 typedef struct {
@@ -58,6 +60,7 @@ enum {
   ZAN_REMOTE_WITH_DIAGNOSTICS = 3,
   ZAN_REMOTE_WITH_LAZY_BOOST_CSS = 4,
   ZAN_REMOTE_WITH_OMNIBOX_DELTA = 5,
+  ZAN_REMOTE_WITH_SPLIT_HEADER = 6,
 };
 
 typedef struct {
