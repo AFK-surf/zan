@@ -18,6 +18,26 @@ std::string ReadSafariHistory(const base::FilePath&, int64_t, std::vector<arc::V
   return "";
 }
 
+CookieScanSummary CountSafariCookies(const base::FilePath&, int64_t) {
+  return {};
+}
+
+std::unique_ptr<ZanArcImport::CookiesRead> ReadSafariCookies(const base::FilePath&) {
+  auto read = std::make_unique<ZanArcImport::CookiesRead>();
+  read->db_status = arc::CookieDbStatus::kMissing;
+  return read;
+}
+
+LocalStorageScanSummary ProbeSafariLocalStorage(const base::FilePath&) {
+  return {};
+}
+
+std::unique_ptr<ZanArcImport::LocalStorageReadData> ReadSafariLocalStorage(const base::FilePath&) {
+  auto read = std::make_unique<ZanArcImport::LocalStorageReadData>();
+  read->db_status = arc::LocalStorageDbStatus::kMissing;
+  return read;
+}
+
 bool OpenSafariFullDiskAccessSettings() {
   return false;
 }

@@ -27,6 +27,7 @@
 #include "chrome/browser/ui/zan/zan_arc_import_extra.h"
 #include "chrome/browser/ui/zan/zan_arc_import_firefox.h"
 #include "chrome/browser/ui/zan/zan_arc_import_localstorage_policy.h"
+#include "chrome/browser/ui/zan/zan_arc_import_safari.h"
 #include "components/services/storage/public/cpp/compression.h"
 #include "components/services/storage/public/mojom/local_storage_control.mojom.h"
 #include "components/services/storage/public/mojom/storage_usage_info.mojom.h"
@@ -350,7 +351,9 @@ void ZanArcImport::LocalStorage() {
   SetProgress("localStorage", "running");
   auto task = arc::IsFirefoxFamily(*run_source_)
                   ? base::BindOnce(&ReadFirefoxLocalStorage, run_root_, run_profile_dir_)
-                  : base::BindOnce(&ReadArcLocalStorage, run_source_.get(), run_root_, run_profile_dir_);
+                  : arc::IsSafariFamily(*run_source_)
+                        ? base::BindOnce(&ReadSafariLocalStorage, run_root_)
+                        : base::BindOnce(&ReadArcLocalStorage, run_source_.get(), run_root_, run_profile_dir_);
   if (!base::ThreadPool::PostTaskAndReplyWithResult(
           FROM_HERE, {base::MayBlock(), base::TaskPriority::USER_VISIBLE, base::TaskShutdownBehavior::SKIP_ON_SHUTDOWN},
           std::move(task),

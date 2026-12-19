@@ -2,11 +2,15 @@
 #define CHROME_BROWSER_UI_ZAN_ZAN_ARC_IMPORT_SAFARI_H_
 
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
 #include "base/files/file_path.h"
+#include "chrome/browser/ui/zan/zan_arc_import.h"
+#include "chrome/browser/ui/zan/zan_arc_import_cookies.h"
 #include "chrome/browser/ui/zan/zan_arc_import_extra_policy.h"
+#include "chrome/browser/ui/zan/zan_arc_import_localstorage.h"
 #include "chrome/browser/ui/zan/zan_arc_import_policy.h"
 
 namespace zan {
@@ -38,6 +42,18 @@ SafariHistoryScan CountSafariHistory(const base::FilePath& root, int64_t now_chr
 std::string ReadSafariHistory(const base::FilePath& root,
                               int64_t now_chromium_us,
                               std::vector<arc::Visit>& out);
+
+// Blocking: counts non-expired cookies in Safari's `Cookies.binarycookies` (container path first, legacy fallback).
+CookieScanSummary CountSafariCookies(const base::FilePath& root, int64_t now_chromium_us);
+
+// Blocking: reads Safari's `Cookies.binarycookies` and builds neutral `net::CanonicalCookie` instances.
+std::unique_ptr<ZanArcImport::CookiesRead> ReadSafariCookies(const base::FilePath& root);
+
+// Blocking, existence probe only (never copies or opens SQLite): checks Safari's `WebsiteData/Default` localStorage.
+LocalStorageScanSummary ProbeSafariLocalStorage(const base::FilePath& root);
+
+// Blocking: reads first-party http(s) localStorage from Safari's `WebsiteData/Default/<top>/<opening>/LocalStorage`.
+std::unique_ptr<ZanArcImport::LocalStorageReadData> ReadSafariLocalStorage(const base::FilePath& root);
 
 // Opens macOS System Settings -> Privacy & Security -> Full Disk Access (no-op returning false off macOS).
 bool OpenSafariFullDiskAccessSettings();

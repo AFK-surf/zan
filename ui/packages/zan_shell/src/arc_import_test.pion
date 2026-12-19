@@ -1791,6 +1791,119 @@ test "Import from Safari: source picker with icon, Full Disk Access guidance, bo
   })
 }
 
+let ai_safari_sitedata_found : String = "{\"sourceId\":\"safari\",\"sourceName\":\"Safari\",\"family\":\"safari\",\"profile\":\"\",\"profileName\":\"Default\",\"hasArcData\":false,\"keychainService\":\"\",\"bookmarks\":36,\"history\":240,\"passwords\":0,\"passwordsAvailable\":false,\"cookies\":84,\"cookiesAvailable\":true,\"localStorageAvailable\":true,\"indexedDbAvailable\":false,\"extensions\":[],\"platform\":\"macos\",\"isDefaultBrowser\":false}"
+
+test "Import from Safari: Site Data (cookies & localStorage) pick, run, reason codes, private hidden" {
+  with_zan_test_globals(fn() {
+    let assert_no_internal = fn(t : ui::Tester, tag : String) {
+      for prefix in ["bookmarks_", "history_", "cookies_", "local_storage_", "indexed_db_", "fullDiskAccess"] {
+        debug_assert(t.find_last(prefix) is None, tag + ": internal code leaked: " + prefix)
+      }
+    }
+
+    // 1. Light & dark: Bookmarks + History + Site Data (cookies + localStorage), skipping Keychain.
+    let mut id = 21340
+    for dark in [false, true] {
+      id += 1
+      let tone = if dark { "dark" } else { "light" }
+      let calls : Array[(String, String)] = []
+      let (store, t) = ai_modal(id, dark, calls, found=ai_safari_sitedata_found)
+      debug_assert(store.arc_import.get().step == ARC_STEP_PICK, tone + ": Safari Site Data pick step")
+      debug_assert(t.get(.Checkbox, label="Bookmarks").check == Some(view::Check::On), tone + ": Bookmarks on")
+      debug_assert(t.get(.Checkbox, label="History").check == Some(view::Check::On), tone + ": History on")
+      debug_assert(t.get(.Checkbox, label="Site Data").check == Some(view::Check::On), tone + ": Site Data on")
+      debug_assert(t.query(.Checkbox, label="Passwords") is None && t.query(.Checkbox, label="Settings") is None &&
+        t.query(.Checkbox, label="Site Permissions") is None && t.query(.Checkbox, label="Spaces & Tabs") is None,
+        tone + ": Safari hides unsupported categories")
+      debug_assert(t.query(.Button, label="Import") is Some(_), tone + ": Safari Site Data skips Keychain")
+      assert_no_internal(t, tone + "-safari-sd-pick")
+      ai_audit(t, "import-safari-sd-pick-" + tone)
+
+      t.click(.Button, label="Import")
+      t.run_for(200.0)
+      debug_assert(store.arc_import.get().step == ARC_STEP_IMPORT, tone + ": straight to import")
+      debug_assert(ai_calls(calls, "arcImportRun") == ["{\"source\":\"safari\",\"profile\":\"\",\"spaces\":false,\"favorites\":false,\"bookmarks\":true,\"history\":true,\"passwords\":false,\"addresses\":false,\"cookies\":true,\"localStorage\":true,\"indexedDb\":false,\"sitePermissions\":false,\"openTabs\":false,\"archive\":false,\"settings\":false,\"boosts\":false,\"atcRules\":false,\"searchEngines\":false}"],
+        tone + ": Safari Site Data run payload: " + ai_calls(calls, "arcImportRun").join(" | "))
+      ai_answer(store, "arcImportRun", true, "{\"bookmarks\":36,\"history\":240,\"cookies\":84,\"localStorageSites\":12,\"siteDataSites\":12}")
+      t.run_for(250.0)
+      debug_assert(t.find_last("Import complete") is Some(_) && t.query(.Group, label="Site Data: done") is Some(_),
+        tone + ": Safari Site Data complete")
+      debug_assert(t.find_last("84 cookies · 12 sites") is Some(_), tone + ": Site Data pill value")
+      assert_no_internal(t, tone + "-safari-sd-result")
+      ai_audit(t, "import-safari-sd-result-" + tone)
+
+      t.click(.Button, label="Continue")
+      t.run_for(250.0)
+      debug_assert(t.find_last("Imported 36 bookmarks · 240 history items · 84 cookies · 12 sites.") is Some(_),
+        tone + ": Safari Site Data done summary")
+      assert_no_internal(t, tone + "-safari-sd-done")
+      t.dispose()
+    }
+
+    // 2. Honest reason codes for Safari cookies & localStorage (no internal codes leaked).
+    let err_cases : Array[(String, String, String, String)] = [
+      ("ck_perm", "{\"bookmarks\":36,\"history\":240,\"cookies\":0,\"localStorageSites\":0,\"cookiesError\":\"cookies_permission_denied\"}",
+        "Site Data: error", "Permission denied"),
+      ("ck_read", "{\"bookmarks\":36,\"history\":240,\"cookies\":0,\"localStorageSites\":0,\"cookiesError\":\"cookies_read_failed\"}",
+        "Site Data: error", "Not brought over"),
+      ("ls_perm", "{\"bookmarks\":36,\"history\":240,\"cookies\":84,\"localStorageSites\":0,\"localStorageError\":\"local_storage_permission_denied\"}",
+        "Site Data: error", "site data denied"),
+      ("ls_read", "{\"bookmarks\":36,\"history\":240,\"cookies\":0,\"localStorageSites\":0,\"localStorageError\":\"local_storage_read_failed\"}",
+        "Site Data: error", "Site data unreadable"),
+      ("ls_write", "{\"bookmarks\":36,\"history\":240,\"cookies\":0,\"localStorageSites\":0,\"localStorageError\":\"local_storage_write_failed\"}",
+        "Site Data: error", "Site data not saved"),
+    ]
+    for i in 0..<err_cases.length() {
+      let (tag, reply, group_label, pill_text) = err_cases[i]
+      let cc : Array[(String, String)] = []
+      let (ss, tt) = ai_modal(21350 + i, false, cc, found=ai_safari_sitedata_found)
+      tt.click(.Button, label="Import")
+      ai_answer(ss, "arcImportRun", true, reply)
+      tt.run_for(200.0)
+      debug_assert(tt.query(.Group, label=group_label) is Some(_), tag + ": group is " + group_label)
+      debug_assert(tt.find_last(pill_text) is Some(_), tag + ": pill shows " + pill_text)
+      assert_no_internal(tt, tag + "-import")
+      tt.click(.Button, label="Continue")
+      tt.run_for(200.0)
+      assert_no_internal(tt, tag + "-done")
+      tt.dispose()
+    }
+
+    // 3. localStorage-only Safari scan shows Site Data and runs localStorage without cookies.
+    {
+      let ls_only = "{\"sourceId\":\"safari\",\"sourceName\":\"Safari\",\"family\":\"safari\",\"profile\":\"\",\"profileName\":\"Default\",\"hasArcData\":false,\"keychainService\":\"\",\"bookmarks\":0,\"history\":0,\"cookies\":0,\"cookiesAvailable\":false,\"localStorageAvailable\":true,\"indexedDbAvailable\":false,\"extensions\":[],\"platform\":\"macos\",\"isDefaultBrowser\":false}"
+      let cc : Array[(String, String)] = []
+      let (ss, tt) = ai_modal(21360, false, cc, found=ls_only)
+      debug_assert(tt.get(.Checkbox, label="Site Data").check == Some(view::Check::On), "ls-only Safari shows Site Data")
+      tt.click(.Button, label="Import")
+      tt.run_for(150.0)
+      debug_assert(ai_calls(cc, "arcImportRun") == ["{\"source\":\"safari\",\"profile\":\"\",\"spaces\":false,\"favorites\":false,\"bookmarks\":false,\"history\":false,\"passwords\":false,\"addresses\":false,\"cookies\":false,\"localStorage\":true,\"indexedDb\":false,\"sitePermissions\":false,\"openTabs\":false,\"archive\":false,\"settings\":false,\"boosts\":false,\"atcRules\":false,\"searchEngines\":false}"],
+        "ls-only Safari payload: " + ai_calls(cc, "arcImportRun").join(" | "))
+      tt.dispose()
+    }
+
+    // 4. Bookmarks permission denied -> container not probed, enters FDA guidance, no Site Data shown.
+    {
+      let bm_denied_scan = "{\"sourceId\":\"safari\",\"sourceName\":\"Safari\",\"family\":\"safari\",\"profile\":\"\",\"profileName\":\"Default\",\"hasArcData\":false,\"keychainService\":\"\",\"bookmarks\":0,\"history\":0,\"bookmarksError\":\"bookmarks_permission_denied\",\"cookies\":0,\"cookiesAvailable\":false,\"localStorageAvailable\":false,\"fullDiskAccessRequired\":true,\"platform\":\"macos\",\"isDefaultBrowser\":false}"
+      let cc : Array[(String, String)] = []
+      let (ss, tt) = ai_modal(21362, false, cc, found=bm_denied_scan)
+      debug_assert(ss.arc_import.get().step == ARC_STEP_FDA, "bookmarks denied enters FDA guidance")
+      debug_assert(tt.query(.Checkbox, label="Site Data") is None, "bookmarks denied hides Site Data")
+      assert_no_internal(tt, "safari-bm-denied-fda")
+      tt.dispose()
+    }
+
+    // 5. Private window hides Safari import.
+    let s_otr = SidebarStore::new(21361, fn(_, _) { () }, fn(_, _, _, _) { () })
+    let t_otr = ui::Tester::tree(fn(root) { build_overlay_view(root, s_otr) }, w=940.0, h=760.0, theme=lg::ui_theme)
+    s_otr.apply_snapshot(ai_snap(false, otr=true))
+    t_otr.run_for(250.0)
+    debug_assert(t_otr.query(.Dialog, label="Import from Safari") is None && !arc_import_matches(s_otr, "safari"),
+      "private window hides Safari Site Data import")
+    t_otr.dispose()
+  })
+}
+
 let ai_chrome_extdata_found : String = "{\"sourceId\":\"chrome\",\"sourceName\":\"Chrome\",\"profile\":\"Default\",\"profileName\":\"Personal\",\"hasArcData\":false,\"bookmarks\":42,\"history\":318,\"settings\":4,\"extensionDataAvailable\":true,\"platform\":\"windows\",\"isDefaultBrowser\":false,\"extensions\":[{\"id\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"name\":\"1Password\"},{\"id\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"name\":\"uBlock Origin Lite\"},{\"id\":\"cccccccccccccccccccccccccccccccc\",\"name\":\"Refined GitHub\"}]}"
 
 test "Import Chromium extension data: all success, partial failure, already installed skipped, private hidden, no internal codes" {

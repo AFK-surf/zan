@@ -95,6 +95,77 @@ inline bool IsValidDomStorageBytes(std::string_view bytes) {
   return false;
 }
 
+// Encodes a UTF-8 string into Blink's DOMStorage wire format (`cached_storage_area.cc:721-743`):
+// `0x01` + bytes when pure ASCII; `0x00` + UTF-16LE code units otherwise. Rejects invalid UTF-8.
+inline bool EncodeDomStorageFromUtf8(std::string_view utf8, std::string& out) {
+  out.clear();
+  bool ascii = true;
+  for (char c : utf8) {
+    if (static_cast<unsigned char>(c) >= 0x80u) {
+      ascii = false;
+      break;
+    }
+  }
+  if (ascii) {
+    out.reserve(utf8.size() + 1u);
+    out.push_back('\x01');
+    out.append(utf8);
+    return true;
+  }
+
+  out.reserve(1u + utf8.size() * 2u);
+  out.push_back('\x00');
+  auto emit_u16 = [&](uint16_t u) {
+    out.push_back(static_cast<char>(u & 0xffu));
+    out.push_back(static_cast<char>((u >> 8) & 0xffu));
+  };
+  size_t i = 0;
+  while (i < utf8.size()) {
+    const uint8_t b0 = static_cast<uint8_t>(utf8.at(i));
+    uint32_t cp = 0;
+    if (b0 < 0x80u) {
+      cp = b0;
+      ++i;
+    } else if ((b0 & 0xe0u) == 0xc0u) {
+      if (i + 1 >= utf8.size()) return false;
+      const uint8_t b1 = static_cast<uint8_t>(utf8.at(i + 1));
+      if ((b1 & 0xc0u) != 0x80u) return false;
+      cp = ((static_cast<uint32_t>(b0 & 0x1fu)) << 6) | static_cast<uint32_t>(b1 & 0x3fu);
+      if (cp < 0x80u) return false;  // overlong
+      i += 2;
+    } else if ((b0 & 0xf0u) == 0xe0u) {
+      if (i + 2 >= utf8.size()) return false;
+      const uint8_t b1 = static_cast<uint8_t>(utf8.at(i + 1));
+      const uint8_t b2 = static_cast<uint8_t>(utf8.at(i + 2));
+      if ((b1 & 0xc0u) != 0x80u || (b2 & 0xc0u) != 0x80u) return false;
+      cp = ((static_cast<uint32_t>(b0 & 0x0fu)) << 12) | ((static_cast<uint32_t>(b1 & 0x3fu)) << 6) |
+           static_cast<uint32_t>(b2 & 0x3fu);
+      if (cp < 0x800u || (cp >= 0xd800u && cp <= 0xdfffu)) return false;
+      i += 3;
+    } else if ((b0 & 0xf8u) == 0xf0u) {
+      if (i + 3 >= utf8.size()) return false;
+      const uint8_t b1 = static_cast<uint8_t>(utf8.at(i + 1));
+      const uint8_t b2 = static_cast<uint8_t>(utf8.at(i + 2));
+      const uint8_t b3 = static_cast<uint8_t>(utf8.at(i + 3));
+      if ((b1 & 0xc0u) != 0x80u || (b2 & 0xc0u) != 0x80u || (b3 & 0xc0u) != 0x80u) return false;
+      cp = ((static_cast<uint32_t>(b0 & 0x07u)) << 18) | ((static_cast<uint32_t>(b1 & 0x3fu)) << 12) |
+           ((static_cast<uint32_t>(b2 & 0x3fu)) << 6) | static_cast<uint32_t>(b3 & 0x3fu);
+      if (cp < 0x10000u || cp > 0x10ffffu) return false;
+      i += 4;
+    } else {
+      return false;
+    }
+    if (cp <= 0xffffu) {
+      emit_u16(static_cast<uint16_t>(cp));
+    } else {
+      cp -= 0x10000u;
+      emit_u16(static_cast<uint16_t>(0xd800u + (cp >> 10)));
+      emit_u16(static_cast<uint16_t>(0xdc00u + (cp & 0x3ffu)));
+    }
+  }
+  return true;
+}
+
 // Only http/https origins are imported (chrome://, chrome-extension://, devtools://, file://, etc. are skipped).
 inline bool IsHttpOrHttpsStorageKey(std::string_view serialized_storage_key) {
   return serialized_storage_key.starts_with("http://") || serialized_storage_key.starts_with("https://");
@@ -136,10 +207,11 @@ struct LocalStorageTally {
   int sites_over_quota = 0;
   int sites_skipped_scheme = 0;
   int sites_invalid_key = 0;
+  int sites_third_party_skipped = 0;  // Safari/WebKit third-party partitioned origins (topOrigin != clientOrigin)
   int entries_invalid = 0;
   int entries_failed = 0;
   bool limit_reached = false;
-  int SkippedSites() const { return sites_over_quota + sites_invalid_key; }
+  int SkippedSites() const { return sites_over_quota + sites_invalid_key + sites_third_party_skipped; }
 };
 
 struct LocalStorageLimits {

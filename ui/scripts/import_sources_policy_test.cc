@@ -217,16 +217,15 @@ void TestFilterSelectionForSource() {
   const Kinds ff_preview = PreviewKindsForSource(*firefox);
   assert(ff_preview.bookmarks && !ff_preview.settings && !ff_preview.spaces);
 
-  // Safari (macOS only) keeps bookmarks and history only.
+  // Safari (macOS only) keeps bookmarks, history, cookies, and localStorage.
   const BrowserSource* safari = FindSource("safari");
   assert(safari != nullptr);
   const Selection safari_sel = FilterSelectionForSource(*safari, all);
   assert(!safari_sel.core.spaces && !safari_sel.core.favorites && !safari_sel.core.archive &&
          !safari_sel.core.settings);
   assert(!safari_sel.core.boosts && !safari_sel.core.atc_rules && !safari_sel.core.search_engines);
-  assert(safari_sel.core.bookmarks && safari_sel.history);
-  assert(!safari_sel.passwords && !safari_sel.cookies && !safari_sel.local_storage && !safari_sel.indexed_db &&
-         !safari_sel.site_permissions);
+  assert(safari_sel.core.bookmarks && safari_sel.history && safari_sel.cookies && safari_sel.local_storage);
+  assert(!safari_sel.passwords && !safari_sel.indexed_db && !safari_sel.site_permissions);
 
   const Kinds safari_preview = PreviewKindsForSource(*safari);
   assert(safari_preview.bookmarks && !safari_preview.settings && !safari_preview.spaces);

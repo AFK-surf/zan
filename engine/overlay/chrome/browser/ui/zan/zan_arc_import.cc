@@ -388,7 +388,7 @@ std::unique_ptr<ZanArcImport::Scan> ReadScan(const arc::BrowserSource* source,
     SafariBookmarksRead bm = ReadSafariBookmarks(root);
     scan->bookmarks = std::move(bm.bookmarks);
     scan->bookmarks_error = std::move(bm.error);
-    if (extras) scan->extras = ReadArcExtras(*source, root, "");
+    if (extras) scan->extras = ReadArcExtras(*source, root, "", quiet, nullptr, bm.permission_denied);
     const std::string* hist_err = scan->extras.FindString("historyError");
     const bool hist_denied = hist_err && *hist_err == "history_permission_denied";
     const int hist_count = scan->extras.FindInt("history").value_or(0);
