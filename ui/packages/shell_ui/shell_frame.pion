@@ -6282,6 +6282,11 @@ fn sidebar_takeover_host(outer : view::View, hooks : Option[ShellHostHooks]) -> 
   body
 }
 
+///| How long the foot's Spaces and trailing buttons take to go under a cover, and to come back. A host that puts a
+///| button in the foot with the cover waits this long with it (a fade of its own as long): the room it takes is the
+///| Spaces', and they would be laid out again by what is left, seen, as they go.
+pub let SHELL_FOOT_GIVE_UP_MS : Double = 120.0
+
 ///| The sidebar's foot (Zen's `#zen-sidebar-foot-buttons`, 32pt, 4pt apart): the host's button at its start, every
 ///| Space in the middle (Arc's Space bar) as its icon (space_icons.pion), centered when they all fit and scrolling
 ///| horizontally between the foot's buttons when they overflow. The Spaces are laid out by the room the foot's layout
@@ -6300,7 +6305,7 @@ fn build_space_carousel_bar(
   let tips = space_tips_new()
   // (under a cover only the leading button stays: the Spaces and the trailing buttons go with the sidebar)
   let gives_up = fn(v : view::View) -> Unit {
-    let shown = shell_fade(v, fn() { !covered() }, duration_ms=120.0)
+    let shown = shell_fade(v, fn() { !covered() }, duration_ms=SHELL_FOOT_GIVE_UP_MS)
     let _ = v.presses(view::Live::By(fn() { !covered() })).in_use(view::Live::By(fn() { !covered() })).hides(view::Live::By(covered)).alpha(view::Live::By(shown))
   }
   let _ = sb.box(fn(bar : view::View) -> Unit {

@@ -648,7 +648,39 @@ test "Space icons: the Spaces are laid out by all the room the foot's buttons le
   })
 }
 
-test "Space icons: the Library opened on its Spaces takes of the foot's room for its second button; closed again, the icons are back where they were from the first frame" {
+/// What is drawn of the foot's Spaces and its trailing button, right of `x0` in the row whose middle is `cy`, left to
+/// right: each mark's kind (a glyph "g", an emoji "e", a dot "d") and where it starts, as "g@44.5"; none once they
+/// are not shown.
+fn spi_foot_drawn(t : ui::Tester, x0 : Double, cy : Double) -> Array[String] {
+  let found : Array[(Double, String)] = []
+  for d in t.drawn() {
+    let mx = d.x + d.w / 2.0
+    let my = d.y + d.h / 2.0
+    if (my - cy).abs() > 14.0 || mx < x0 || d.alpha <= 0.001 { continue }
+    let what = if d.shapes.length() > 0 && (d.tint & 0xFFL) > 0L {
+      "g"
+    } else if d.words != "" {
+      "e"
+    } else if d.w >= shell_ui::SPACE_ICON_COMPACT_DOT - 0.1 && d.w <= shell_ui::SPACE_ICON_DOT + 0.1 && d.h == d.w && d.radius > 0.0 && (d.ground & 0xFFL) > 0L {
+      "d"
+    } else {
+      ""
+    }
+    if what == "" { continue }
+    let mut i = found.length()
+    found.push((d.x, what))
+    while i > 0 && found[i - 1].0 > d.x {
+      found[i] = found[i - 1]
+      i -= 1
+    }
+    found[i] = (d.x, what)
+  }
+  let out : Array[String] = []
+  for f in found { out.push("\{f.1}@\{(f.0 * 100.0 + 0.5).floor() / 100.0}") }
+  out
+}
+
+test "Space icons: as the Library opens on its Spaces the foot's Spaces go where they stand, its second button comes once they are gone; closed again, the icons are back where they were from the first frame" {
   with_zan_test_globals(fn() {
     let store = SidebarStore::new(7831, fn(_, _) { () }, fn(_, _, _, _) { () })
     store.apply_snapshot(parse_snapshot_json(spi_snapshot(6, 2)))
@@ -656,8 +688,30 @@ test "Space icons: the Library opened on its Spaces takes of the foot's room for
     t.run_for(400.0)
     let at_rest = spi_buttons(t)
     debug_assert(at_rest.length() == 6 && at_rest[0].3 == 25.0, "six in 240pt: their icons, 25pt apart (\{at_rest[0].3})")
+    let (lx, ly, lw, lh) = t.get(view::Role::Button, label="Library").rect
+    let drawn_at_rest = spi_foot_drawn(t, lx + lw + 1.0, ly + lh / 2.0)
+    debug_assert(drawn_at_rest.length() == 7, "six Spaces' marks and the + drawn at the foot (\{drawn_at_rest.join(" ")})")
     store.library_section.set("spaces")
     zan_library_open(store)
+    // (frame by frame as they go: drawn where they stood, the button that takes of their room not there yet; the
+    // frame it comes, its glyph is all the foot draws past the Library's)
+    let mut fading = 0
+    let mut came = false
+    for f in 0..<12 {
+      if came { break }
+      t.frame(ms=16.0)
+      let now = spi_foot_drawn(t, lx + lw + 1.0, ly + lh / 2.0)
+      if t.query(view::Role::Button, label="Settings") is Some(_) {
+        came = true
+        debug_assert(now.length() == 1, "frame \{f} of the Library opening: the second button come, nothing of the foot's Spaces shows beside its glyph (\{now.join(" ")})")
+      } else {
+        fading += 1
+        for m in now {
+          debug_assert(drawn_at_rest.contains(m), "frame \{f} of the Library opening: what still shows of the foot's Spaces is where it stood (\{now.join(" ")} vs \{drawn_at_rest.join(" ")})")
+        }
+      }
+    }
+    debug_assert(came && fading >= 3, "the Spaces go over several frames, then the second button comes (\{fading} frames, come \{came})")
     t.run_for(600.0)
     debug_assert(t.query(view::Role::Button, label="Settings") is Some(_), "the Library's second button at the foot while it shows its Spaces")
     view::transition(fn() { store.library_open.set(false) })
@@ -686,9 +740,26 @@ fn spi_tab_to(t : ui::Tester, k : Int) -> Bool {
   false
 }
 
+/// How many keyboard rings are drawn round Space `k`'s face (a 2pt line its reach past the face, round corners that
+/// much wider than the face's 6pt); each asserted not cut at the two ends of the row that scrolls the Spaces.
+fn spi_rings(t : ui::Tester, k : Int, tag : String) -> Int {
+  let b = t.get(view::Role::Button, label="Space Space \{k}")
+  let (bx, by, bw, bh) = b.rect
+  let (x0, _, x1, _) = t.seen_bounds_of(b)
+  let mut rings = 0
+  for d in t.drawn() {
+    if d.edge.0 == 2.0 && d.radius == shell_ui::SP_6 + shell_ui::SHELL_FOCUS_RING_REACH && d.alpha > 0.0 &&
+      d.x >= bx - 8.0 && d.x + d.w <= bx + bw + 8.0 && d.y >= by - 8.0 && d.y + d.h <= by + bh + 8.0 {
+      rings += 1
+      debug_assert(d.x >= x0 - 0.01 && d.x + d.w <= x1 + 0.01, "\{tag}: its ring's two sides in what shows of the row (\{d.x}..\{d.x + d.w} in \{x0}..\{x1})")
+    }
+  }
+  rings
+}
+
 test "Space icons: the keyboard's ring round the first Space's face and the last's is not cut at the row's two ends by what scrolls it: icons, dots and a scrolled row, 235 and 240pt" {
   with_zan_test_globals(fn() {
-    for nw in [(4, 240), (5, 240), (6, 240), (6, 235), (7, 240), (8, 240), (12, 235), (15, 240)] {
+    for nw in [(1, 240), (4, 240), (5, 240), (6, 240), (6, 235), (7, 240), (8, 240), (12, 235), (15, 240)] {
       let (n, w) = nw
       for k in [0, n - 1] {
         // (the Space the keyboard is on the active one: of a row of dots its icon alone is shown)
@@ -699,22 +770,66 @@ test "Space icons: the keyboard's ring round the first Space's face and the last
         let tag = "\{n} Spaces at \{w}pt, the keyboard on Space \{k}"
         debug_assert(spi_tab_to(t, k), "\{tag}: Tab reaches it")
         t.run_for(400.0)
-        let b = t.get(view::Role::Button, label="Space Space \{k}")
-        let (bx, by, bw, bh) = b.rect
-        let (x0, _, x1, _) = t.seen_bounds_of(b)
-        // (the ring: a 2pt line its reach past the face, round corners that much wider than the face's 6pt)
-        let mut rings = 0
-        for d in t.drawn() {
-          if d.edge.0 == 2.0 && d.radius == shell_ui::SP_6 + shell_ui::SHELL_FOCUS_RING_REACH && d.alpha > 0.0 &&
-            d.x >= bx - 8.0 && d.x + d.w <= bx + bw + 8.0 && d.y >= by - 8.0 && d.y + d.h <= by + bh + 8.0 {
-            rings += 1
-            debug_assert(d.x >= x0 - 0.01 && d.x + d.w <= x1 + 0.01, "\{tag}: its ring's two sides in what shows of the row (\{d.x}..\{d.x + d.w} in \{x0}..\{x1})")
-          }
-        }
+        let rings = spi_rings(t, k, tag)
         debug_assert(rings == 1, "\{tag}: one ring drawn (\{rings})")
         t.dispose()
       }
     }
+  })
+}
+
+test "Space icons: in a row of dots the keyboard on a Space shows that Space's icon alone, the active one's a dot till it leaves, as the pointer does; the row keeps its length, nothing of it cut" {
+  with_zan_test_globals(fn() {
+    let store = SidebarStore::new(7833, fn(_, _) { () }, fn(_, _, _, _) { () })
+    store.apply_snapshot(parse_snapshot_json(spi_snapshot(8, 4)))
+    let t = spi_tester(store, 240.0)
+    t.run_for(400.0)
+    let (room_x, room) = spi_room(t)
+    let g8 = shell_ui::space_icons_compact_gap(8, room)
+    // (the eight cells with Space `lit`'s icon the one shown: that cell an icon's, the others a dot's, the first and
+    // the last half a gap less; the row from one end of the room to the other)
+    let assert_row = fn(lit : Int, tag : String) -> Unit {
+      let bs = spi_buttons(t)
+      debug_assert(bs.length() == 8, "\{tag}: eight Spaces (\{bs.length()})")
+      for k in 0..<8 {
+        let core = if k == lit { shell_ui::SPACE_ICON_COMPACT_ICON } else { shell_ui::SPACE_ICON_COMPACT_DOT }
+        let want = core + (if k == 0 || k == 7 { g8 / 2.0 } else { g8 })
+        debug_assert((bs[k].3 - want).abs() < 0.25, "\{tag}: Space \{k}'s cell \{want}pt wide (\{bs[k].3})")
+      }
+      debug_assert((bs[0].1 - room_x).abs() < 0.01 && (bs[7].1 + bs[7].3 - (room_x + room)).abs() < 0.01, "\{tag}: the row the room's length, nothing past its ends (\{bs[0].1}..\{bs[7].1 + bs[7].3} in \{room_x}..\{room_x + room})")
+      debug_assert(t.scroll_faults().length() == 0, "\{tag}: nothing to scroll (\{t.scroll_faults().join(" | ")})")
+    }
+    assert_row(4, "at rest")
+    // (the keyboard on the first, one in the middle and the last: each in turn the one icon, its ring whole)
+    for k in [0, 2, 7] {
+      debug_assert(spi_tab_to(t, k), "Tab reaches Space \{k}")
+      t.run_for(400.0)
+      assert_row(k, "the keyboard on Space \{k}")
+      let rings = spi_rings(t, k, "the keyboard on Space \{k}")
+      debug_assert(rings == 1, "the keyboard on Space \{k}: one ring drawn (\{rings})")
+    }
+    // (the pointer over another dot while the keyboard is on the last: the pointer's icon alone, and no ring round
+    // the dot the keyboard's Space is meanwhile)
+    let bs = spi_buttons(t)
+    let cy = bs[0].2 + bs[0].4 / 2.0
+    t.move_to(room_x + 2.5 * room / 8.0, cy)
+    t.run_for(400.0)
+    assert_row(2, "the pointer over Space 2, the keyboard on Space 7")
+    debug_assert(spi_rings(t, 7, "the pointer over Space 2") == 0, "no ring round a dot while the pointer picks the icon")
+    t.move_to(4.0, 4.0)
+    t.run_for(400.0)
+    assert_row(7, "the pointer gone, the keyboard still on Space 7")
+    debug_assert(spi_rings(t, 7, "the pointer gone") == 1, "the keyboard's ring back with its icon")
+    // (the keyboard gone on to the foot's next button: the active Space's icon again)
+    t.tab()
+    t.run_for(400.0)
+    let left = match t.focused() {
+      Some(f) => !f.label.starts_with("Space Space ")
+      None => true
+    }
+    debug_assert(left, "Tab leaves the Spaces")
+    assert_row(4, "the keyboard gone from the Spaces")
+    t.dispose()
   })
 }
 
