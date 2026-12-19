@@ -28,7 +28,8 @@ pub fn zan_open_space_menu(store : SidebarStore, x : Double, y : Double) -> Bool
 ///| The Space's menu's rows (kind "space", `target_by` the Space).
 fn build_space_menu_rows(
   body : view::View, root : view::View, store : SidebarStore,
-  kind_by : () -> String, target_by : () -> String, keys_by : () -> Bool, manage_spaces : () -> Unit,
+  kind_by : () -> String, target_by : () -> String, keys_by : () -> Bool,
+  manage_spaces : () -> Unit, change_icon : (String) -> Unit,
 ) -> Unit {
   body.show(fn() { kind_by() == "space" }, at_once=true, fn(sm : view::View) -> Unit {
     let arrows = sidebar_button_menu(sm)
@@ -44,6 +45,13 @@ fn build_space_menu_rows(
     sidebar_ctx_row(sm, fn() { "Edit Theme Color…" }, fn() { "palette" }, fn() {
       close()
       zan_open_space_theme(store)
+    })
+    sm.show(fn() { zan_space_can_edit(store, target_by()) }, at_once=true, fn(ci : view::View) -> Unit {
+      sidebar_ctx_row(ci, fn() { "Change Icon…" }, fn() { shell_ui::ICON_STAR }, fn() {
+        let sid = target_by()
+        close()
+        change_icon(sid)
+      })
     })
     sidebar_ctx_row(sm, fn() { "New Folder" }, fn() { shell_ui::ICON_FOLDER }, fn() {
       close()
