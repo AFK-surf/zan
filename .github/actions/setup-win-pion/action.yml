@@ -18,7 +18,8 @@ runs:
           .pion/out/pionc_win_s3.exe
           .pion/out/qbe.exe
           .pion/runtime
-        key: zan-pion-windows-x64-v2-${{ inputs.pion_rev }}
+          .pion/std
+        key: zan-pion-windows-x64-v3-${{ inputs.pion_rev }}
 
     - name: Try official Windows Pion toolchain
       id: prebuilt
@@ -83,4 +84,5 @@ runs:
           .pion/out/pionc_win_s3.exe
           .pion/out/qbe.exe
           .pion/runtime
-        key: zan-pion-windows-x64-v2-${{ inputs.pion_rev }}
+          .pion/std
+        key: zan-pion-windows-x64-v3-${{ inputs.pion_rev }}

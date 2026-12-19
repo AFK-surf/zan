@@ -1050,6 +1050,23 @@ class NativeCI(unittest.TestCase):
             out.append(line)
         return "".join(out)
 
+    def test_windows_pion_toolchain_cache_includes_std(self):
+        action = SCRIPTS.parents[1] / ".github/actions/setup-win-pion/action.yml"
+        steps = action.read_text(encoding="utf-8").split("    - name: ")
+        # A cache hit skips both the prebuilt download and source checkout.
+        # Use-PionToolchain needs std even when the compiler and runtime exist.
+        for operation in ("restore", "save"):
+            with self.subTest(operation=operation):
+                matches = [step for step in steps if f"uses: actions/cache/{operation}@v4" in step]
+                self.assertEqual(len(matches), 1)
+                self.assertIn("""        path: |
+          .pion/out/pionc_win_s3.exe
+          .pion/out/qbe.exe
+          .pion/runtime
+          .pion/std
+        key: zan-pion-windows-x64-v3-${{ inputs.pion_rev }}
+""", matches[0])
+
     def test_macos_spotlight_and_windows_defender_guards(self):
         repo_root = SCRIPTS.parents[1]
         workflows = repo_root / ".github" / "workflows"
