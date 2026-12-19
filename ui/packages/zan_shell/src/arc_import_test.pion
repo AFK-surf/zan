@@ -2246,3 +2246,48 @@ test "Import Form History: Chromium 10-category pick & Firefox pick, empty/Safar
     t_otr.dispose()
   })
 }
+
+test "Quiet NTP existence-only probe shows card without counts and Safari FDA copy covers all Safari data" {
+  with_zan_test_globals(fn() {
+    let mut id = 21660
+    // 1. Quiet NTP probe with hasData=true and 0 DB counts (Chrome, Firefox, Safari) shows card with clean fallback subtitle.
+    let quiet_cases : Array[(String, String)] = [
+      ("Import from Chrome", "{\"sourceId\":\"chrome\",\"sourceName\":\"Chrome\",\"family\":\"chromium\",\"profile\":\"Default\",\"profileName\":\"Personal\",\"hasArcData\":false,\"hasData\":true,\"bookmarks\":0,\"settings\":0,\"history\":0,\"passwords\":0,\"cookies\":0,\"platform\":\"macos\",\"isDefaultBrowser\":false}"),
+      ("Import from Firefox", "{\"sourceId\":\"firefox\",\"sourceName\":\"Firefox\",\"family\":\"firefox\",\"profile\":\"Profile0\",\"profileName\":\"Default\",\"hasArcData\":false,\"hasData\":true,\"bookmarks\":0,\"history\":0,\"passwords\":0,\"cookies\":0,\"platform\":\"macos\",\"isDefaultBrowser\":false}"),
+      ("Import from Safari", "{\"sourceId\":\"safari\",\"sourceName\":\"Safari\",\"family\":\"safari\",\"profile\":\"\",\"profileName\":\"Default\",\"hasArcData\":false,\"hasData\":true,\"bookmarks\":0,\"history\":0,\"passwords\":0,\"cookies\":0,\"platform\":\"macos\",\"isDefaultBrowser\":false}"),
+    ]
+    for c in quiet_cases {
+      for dark in [false, true] {
+        id += 1
+        let tone = if dark { "dark" } else { "light" }
+        let calls : Array[(String, String)] = []
+        let (s_ntp, t_ntp) = ai_ntp(id, dark, calls)
+        debug_assert(ai_calls(calls, "arcImportScan") == ["{\"quiet\":true}"], c.0 + " " + tone + ": sends quiet:true")
+        ai_answer(s_ntp, "arcImportScan", true, c.1)
+        t_ntp.run_for(300.0)
+        debug_assert(t_ntp.query(.Group, label=c.0) is Some(_), c.0 + " " + tone + ": card shown from hasData")
+        debug_assert(t_ntp.find_last("Bring over your bookmarks, history, and more.") is Some(_), c.0 + " " + tone + ": fallback subtitle without counts")
+        debug_assert(t_ntp.find_last("Bring over .") is None, c.0 + " " + tone + ": never renders empty summary")
+        ai_audit(t_ntp, "quiet-ntp-" + tone)
+        t_ntp.dispose()
+      }
+    }
+    // 2. Safari FDA page copy reads "macOS protects Safari’s data." and leaks no internal codes.
+    for dark in [false, true] {
+      id += 1
+      let tone = if dark { "dark" } else { "light" }
+      let calls : Array[(String, String)] = []
+      let (s_fda, t_fda) = ai_modal(id, dark, calls, found=ai_safari_fda)
+      debug_assert(s_fda.arc_import.get().step == ARC_STEP_FDA, tone + ": Safari FDA step")
+      debug_assert(t_fda.find_last("macOS protects Safari’s data. Turn on Zan in Full Disk Access. If macOS asks, reopen Zan and import again.") is Some(_), tone + ": updated Safari FDA copy")
+      debug_assert(t_fda.find_last("bookmarks_permission_denied") is None && t_fda.find_last("history_permission_denied") is None, tone + ": no internal codes on FDA page")
+      ai_audit(t_fda, "safari-fda-copy-" + tone)
+      t_fda.dispose()
+    }
+    // 3. Private window never triggers quiet NTP card.
+    let c_otr : Array[(String, String)] = []
+    let (_, t_otr) = ai_ntp(21690, false, c_otr, otr=true)
+    debug_assert(ai_calls(c_otr, "arcImportScan").length() == 0 && t_otr.query(.Group, label="Import from Chrome") is None, "OTR skips quiet NTP scan")
+    t_otr.dispose()
+  })
+}

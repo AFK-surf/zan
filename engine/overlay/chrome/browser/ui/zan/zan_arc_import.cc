@@ -368,14 +368,16 @@ std::unique_ptr<ZanArcImport::Scan> ReadScan(const arc::BrowserSource* source,
     }
     scan->profile_dir = profile_dir;
     scan->profile_name = profile_name.empty() ? (profile_dir.empty() ? "Default" : profile_dir) : profile_name;
-    FirefoxBookmarksRead bm = ReadFirefoxBookmarks(root, profile_dir);
-    scan->bookmarks = std::move(bm.bookmarks);
-    scan->bookmarks_error = std::move(bm.error);
-    if (arc::HasZenWorkspaces(*source)) {
-      ZenWorkspacesRead zw = ReadZenWorkspaces(root, profile_dir, Decode);
-      scan->plan = std::move(zw.plan);
-      scan->assets.icons = std::move(zw.icons);
-      scan->spaces_error = std::move(zw.error);
+    if (!quiet) {
+      FirefoxBookmarksRead bm = ReadFirefoxBookmarks(root, profile_dir);
+      scan->bookmarks = std::move(bm.bookmarks);
+      scan->bookmarks_error = std::move(bm.error);
+      if (arc::HasZenWorkspaces(*source)) {
+        ZenWorkspacesRead zw = ReadZenWorkspaces(root, profile_dir, Decode);
+        scan->plan = std::move(zw.plan);
+        scan->assets.icons = std::move(zw.icons);
+        scan->spaces_error = std::move(zw.error);
+      }
     }
     if (extras) scan->extras = ReadArcExtras(*source, root, profile_dir, quiet);
     return scan;

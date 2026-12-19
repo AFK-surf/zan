@@ -333,32 +333,41 @@ LocalStorageScanSummary ProbeSafariLocalStorage(const base::FilePath& root) {
   if (dir_st == OpenDbStatus::kPermissionDenied) return {false, "local_storage_permission_denied"};
   if (dir_st != OpenDbStatus::kOk) return {false, "local_storage_read_failed"};
 
+  bool found_db = false;
   bool any_denied = false;
+  bool budget_reached = false;
   size_t dirs_checked = 0;
   base::FileEnumerator top_it(default_dir, /*recursive=*/false, base::FileEnumerator::DIRECTORIES,
                               base::FilePath::StringType(), base::FileEnumerator::FolderSearchPolicy::MATCH_ONLY,
                               base::FileEnumerator::ErrorPolicy::STOP_ENUMERATION);
-  for (base::FilePath top_dir = top_it.Next(); !top_dir.empty(); top_dir = top_it.Next()) {
+  for (base::FilePath top_dir = top_it.Next(); !top_dir.empty() && !found_db && !budget_reached;
+       top_dir = top_it.Next()) {
     if (base::IsLink(top_dir)) continue;
     base::FileEnumerator open_it(top_dir, /*recursive=*/false, base::FileEnumerator::DIRECTORIES,
                                  base::FilePath::StringType(), base::FileEnumerator::FolderSearchPolicy::MATCH_ONLY,
                                  base::FileEnumerator::ErrorPolicy::STOP_ENUMERATION);
     for (base::FilePath open_dir = open_it.Next(); !open_dir.empty(); open_dir = open_it.Next()) {
       if (base::IsLink(open_dir)) continue;
-      if (++dirs_checked > 256u) return {false, ""};
+      if (++dirs_checked > arc::kSafariLsProbeDirBudget) {
+        budget_reached = true;
+        break;
+      }
       const base::FilePath ls_dir = open_dir.Append(FILE_PATH_LITERAL("LocalStorage"));
       const base::FilePath db_path = ls_dir.Append(FILE_PATH_LITERAL("localstorage.sqlite3"));
       if (base::IsLink(ls_dir) || base::IsLink(db_path)) continue;
       base::File probe(db_path, base::File::FLAG_OPEN | base::File::FLAG_READ);
-      if (probe.IsValid()) return {true, ""};
+      if (probe.IsValid()) {
+        found_db = true;
+        break;
+      }
       if (probe.error_details() == base::File::FILE_ERROR_ACCESS_DENIED) any_denied = true;
     }
     if (open_it.GetError() == base::File::FILE_ERROR_ACCESS_DENIED) any_denied = true;
   }
-  if (top_it.GetError() == base::File::FILE_ERROR_ACCESS_DENIED || any_denied) {
-    return {false, "local_storage_permission_denied"};
-  }
-  return {false, ""};
+  if (top_it.GetError() == base::File::FILE_ERROR_ACCESS_DENIED) any_denied = true;
+  const arc::LocalStorageScanDecision decision =
+      arc::SummarizeSafariLocalStorageProbe(found_db, budget_reached, any_denied);
+  return {decision.available, decision.error};
 }
 
 std::unique_ptr<ZanArcImport::LocalStorageReadData> ReadSafariLocalStorage(const base::FilePath& root) {

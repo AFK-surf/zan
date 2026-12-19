@@ -270,6 +270,36 @@ void WriteHistory(std::unique_ptr<ZanArcImport::Read> read,
   std::move(done).Run(count, std::move(read->error));
 }
 
+bool HasRegularFile(const base::FilePath& path) {
+  return !path.empty() && !base::IsLink(path) && base::PathExists(path);
+}
+
+bool HasAnyFirefoxDataFile(const base::FilePath& root, std::string_view profile_dir) {
+  const base::FilePath dir = ResolveFirefoxProfileDir(root, profile_dir);
+  if (dir.empty() || base::IsLink(dir)) return false;
+  for (const auto* file : {FILE_PATH_LITERAL("places.sqlite"), FILE_PATH_LITERAL("cookies.sqlite"),
+                           FILE_PATH_LITERAL("logins.json"), FILE_PATH_LITERAL("formhistory.sqlite"),
+                           FILE_PATH_LITERAL("zen-sessions.jsonlz4")}) {
+    if (HasRegularFile(dir.Append(file))) return true;
+  }
+  return false;
+}
+
+bool HasAnyChromiumDataFile(const base::FilePath& user_data, const std::vector<std::string>& profiles) {
+  for (const std::string& dir : profiles) {
+    const base::FilePath profile = SourceProfilePath(user_data, dir);
+    if (base::IsLink(profile)) continue;
+    for (const auto* file : {FILE_PATH_LITERAL("History"), FILE_PATH_LITERAL("Login Data"),
+                             FILE_PATH_LITERAL("Cookies"), FILE_PATH_LITERAL("Web Data"),
+                             FILE_PATH_LITERAL("Bookmarks"), FILE_PATH_LITERAL("Preferences"),
+                             FILE_PATH_LITERAL("Secure Preferences")}) {
+      if (HasRegularFile(profile.Append(file))) return true;
+    }
+    if (HasRegularFile(profile.Append(FILE_PATH_LITERAL("Network")).Append(FILE_PATH_LITERAL("Cookies")))) return true;
+  }
+  return false;
+}
+
 }  // namespace
 
 OpenDbStatus OpenArcDatabase(const base::FilePath& file,
@@ -367,13 +397,16 @@ base::DictValue ReadArcExtras(const arc::BrowserSource& source,
                               std::map<std::string, base::FilePath>* ext_profiles_out,
                               bool safari_bookmarks_denied) {
   if (arc::IsFirefoxFamily(source)) {
-    const FirefoxHistoryScan hist = CountFirefoxHistory(root, profile_dir, NowUs());
-    const FirefoxPasswordsScan pw = CountFirefoxPasswords(root, profile_dir);
-    const CookieScanSummary cookies = CountFirefoxCookies(root, profile_dir);
+    const FirefoxHistoryScan hist = quiet ? FirefoxHistoryScan{} : CountFirefoxHistory(root, profile_dir, NowUs());
+    const FirefoxPasswordsScan pw = quiet ? FirefoxPasswordsScan{} : CountFirefoxPasswords(root, profile_dir);
+    const CookieScanSummary cookies = quiet ? CookieScanSummary{} : CountFirefoxCookies(root, profile_dir);
     const LocalStorageScanSummary ls = ProbeFirefoxLocalStorage(root, profile_dir);
     const FormHistoryScanSummary fh = CountFirefoxFormHistory(root, profile_dir, quiet);
     const OpenTabsScanSummary ot = ProbeOpenTabs(source, root, profile_dir);
     base::DictValue result;
+    if (quiet && (HasAnyFirefoxDataFile(root, profile_dir) || ls.available || ot.available)) {
+      result.Set("hasData", true);
+    }
     if (!hist.error.empty()) result.Set("historyError", hist.error);
     result.Set("historyEstimated", true);
     result.Set("history", hist.count);
@@ -398,7 +431,7 @@ base::DictValue ReadArcExtras(const arc::BrowserSource& source,
     return result;
   }
   if (arc::IsSafariFamily(source)) {
-    const SafariHistoryScan hist = CountSafariHistory(root, NowUs());
+    const SafariHistoryScan hist = quiet ? SafariHistoryScan{} : CountSafariHistory(root, NowUs());
     // Conservative macOS 14+ App Data protection guard (not verified on a real macOS host without FDA):
     // touching `~/Library/Containers/com.apple.Safari/...` without Full Disk Access can trigger a system
     // App Data prompt on every quiet NTP probe or ungranted scan. Only read the container once
@@ -408,6 +441,11 @@ base::DictValue ReadArcExtras(const arc::BrowserSource& source,
     const CookieScanSummary cookies = read_container ? CountSafariCookies(root, NowUs()) : CookieScanSummary{};
     const LocalStorageScanSummary ls = read_container ? ProbeSafariLocalStorage(root) : LocalStorageScanSummary{};
     base::DictValue result;
+    if (quiet && !safari_bookmarks_denied &&
+        (HasRegularFile(root.Append(FILE_PATH_LITERAL("Bookmarks.plist"))) ||
+         HasRegularFile(root.Append(FILE_PATH_LITERAL("History.db"))))) {
+      result.Set("hasData", true);
+    }
     if (!hist.error.empty()) result.Set("historyError", hist.error);
     result.Set("historyEstimated", true);
     result.Set("history", hist.count);
@@ -433,14 +471,16 @@ base::DictValue ReadArcExtras(const arc::BrowserSource& source,
   int64_t history = 0;
   bool complete = true;
   std::vector<arc::Extension> found;
-  for (const std::string& dir : profiles) {
-    const base::FilePath profile = SourceProfilePath(user_data, dir);
-    complete &= Query(profile.Append(FILE_PATH_LITERAL("History")), kHistoryCountSql,
-                      NowUs() - arc::kHistoryDays * arc::kDayUs, [&history](sql::Statement& s) {
-                        history += std::max<int64_t>(s.ColumnInt64(0), 0);
-                        return true;
-                      });
-    AddProfileExtensions(profile, found, ext_profiles_out);
+  if (!quiet) {
+    for (const std::string& dir : profiles) {
+      const base::FilePath profile = SourceProfilePath(user_data, dir);
+      complete &= Query(profile.Append(FILE_PATH_LITERAL("History")), kHistoryCountSql,
+                        NowUs() - arc::kHistoryDays * arc::kDayUs, [&history](sql::Statement& s) {
+                          history += std::max<int64_t>(s.ColumnInt64(0), 0);
+                          return true;
+                        });
+      AddProfileExtensions(profile, found, ext_profiles_out);
+    }
   }
   base::ListValue extensions;
   for (const arc::Extension& e : arc::FinishExtensions(std::move(found))) {
@@ -451,7 +491,7 @@ base::DictValue ReadArcExtras(const arc::BrowserSource& source,
   // This preview counts source rows before URL normalization and destination filtering.
   result.Set("historyEstimated", true);
   result.Set("history", static_cast<int>(std::min<int64_t>(history, arc::kMaxHistory)));
-  const int passwords = CountArcPasswords(user_data, profiles);  // (no key is asked for)
+  const int passwords = quiet ? 0 : CountArcPasswords(user_data, profiles);  // (no key is asked for)
   result.Set("passwords", passwords);
   result.Set("passwordsAvailable", passwords > 0 && std::string_view(kPlatform) != "other");
   const AddressScanSummary addresses = CountArcAddresses(source, user_data, profile_dir, quiet);
@@ -460,7 +500,8 @@ base::DictValue ReadArcExtras(const arc::BrowserSource& source,
   const FormHistoryScanSummary form_history = CountArcFormHistory(source, user_data, profile_dir, quiet);
   result.Set("formHistory", form_history.count);
   if (!form_history.error.empty()) result.Set("formHistoryError", form_history.error);
-  const CookieScanSummary cookies = CountArcCookies(source, user_data, profile_dir);  // (no key is asked for)
+  const CookieScanSummary cookies =
+      quiet ? CookieScanSummary{} : CountArcCookies(source, user_data, profile_dir);  // (no key is asked for)
   result.Set("cookies", cookies.count);
   result.Set("cookiesAvailable", cookies.count > 0 && std::string_view(kPlatform) != "other");
   if (!cookies.error.empty()) result.Set("cookiesError", cookies.error);
@@ -470,15 +511,20 @@ base::DictValue ReadArcExtras(const arc::BrowserSource& source,
   const IndexedDbScanSummary idb = ProbeArcIndexedDb(source, user_data, profile_dir);  // (existence probe only)
   result.Set("indexedDbAvailable", idb.available);
   if (!idb.error.empty()) result.Set("indexedDbError", idb.error);
-  const SitePermissionsScanSummary sp = CountArcSitePermissions(source, user_data, profile_dir);
+  const SitePermissionsScanSummary sp =
+      quiet ? SitePermissionsScanSummary{} : CountArcSitePermissions(source, user_data, profile_dir);
   result.Set("sitePermissions", sp.count);
   if (!sp.error.empty()) result.Set("sitePermissionsError", sp.error);
-  const ExtDataScanSummary ext_data = ProbeArcExtensionData(source, user_data, profiles);  // (existence probe only)
+  const ExtDataScanSummary ext_data =
+      quiet ? ExtDataScanSummary{} : ProbeArcExtensionData(source, user_data, profiles);  // (existence probe only)
   result.Set("extensionDataAvailable", ext_data.available);
   if (!ext_data.error.empty()) result.Set("extensionDataError", ext_data.error);
   const OpenTabsScanSummary ot = ProbeOpenTabs(source, root, profile_dir);  // (existence probe only)
   result.Set("openTabsAvailable", ot.available);
   if (!ot.error.empty()) result.Set("openTabsError", ot.error);
+  if (quiet && (HasAnyChromiumDataFile(user_data, profiles) || ls.available || idb.available || ot.available)) {
+    result.Set("hasData", true);
+  }
   result.Set("extensions", std::move(extensions));
   result.Set("platform", kPlatform);
   result.Set("isDefaultBrowser", shell_integration::GetDefaultBrowser() == shell_integration::IS_DEFAULT);
@@ -598,7 +644,9 @@ void ZanArcImport::AfterCore(ReplyCallback reply, bool ok, const base::Value& re
                             : reason && !reason->empty() ? *reason
                                                          : "import_failed";
   for (const auto& [category, key] : kCategories) {
-    if (!progress_.contains(category) || *progress_.at(category).FindString("status") != "running") continue;
+    const auto it = progress_.find(category);
+    const std::string* st = it != progress_.end() ? it->second.FindString("status") : nullptr;
+    if (!st || *st != "running") continue;
     const bool bad = !ok && (!failed || !failed->is_list() || failed->GetList().contains(key));
     const auto* detail = errors ? errors->FindString(key) : nullptr;
     SetProgress(category, bad ? "error" : "done", run_result_.FindInt(key).value_or(0),
@@ -638,17 +686,42 @@ void ZanArcImport::Stored(int count, std::string error) {
 }
 
 void ZanArcImport::FinishRun() {
+  std::vector<std::string_view> expected;
+  expected.reserve(std::size(kCategories));
+  for (const auto& [category, key] : kCategories) expected.push_back(category);
+  std::map<std::string, std::string> statuses;
+  for (const auto& [cat, entry] : progress_) {
+    if (const auto* st = entry.FindString("status")) statuses.emplace(cat, *st);
+  }
+  for (std::string_view missing : arc::MissingTerminalCategories(expected, statuses)) {
+    progress_[std::string(missing)] = base::DictValue()
+                                          .Set("category", missing)
+                                          .Set("status", "error")
+                                          .Set("count", 0)
+                                          .Set("error", "import_failed");
+  }
   arc::Outcome outcome;
   base::DictValue result;
   for (const auto& [category, key] : kCategories) {
-    const auto& entry = progress_.at(category);
-    const int count = entry.FindInt("count").value_or(0);
-    result.Set(key, count);
-    outcome.Record(*entry.FindString("status"), count);
-    // ("denied" keeps its error code in `categories` only: the person said no, nothing failed)
-    if (const auto* error = entry.FindString("error"); error && *entry.FindString("status") == "error") {
+    const auto it = progress_.find(category);
+    if (it == progress_.end()) {
+      result.Set(key, 0);
+      outcome.Record("error", 0);
       result.EnsureList("failed")->Append(category);
-      if (!result.contains("error")) result.Set("error", *error);
+      if (!result.contains("error")) result.Set("error", "import_failed");
+      continue;
+    }
+    const auto& entry = it->second;
+    const int count = entry.FindInt("count").value_or(0);
+    const std::string* status_ptr = entry.FindString("status");
+    const std::string_view status = status_ptr ? std::string_view(*status_ptr) : std::string_view("error");
+    result.Set(key, count);
+    outcome.Record(status, count);
+    // ("denied" keeps its error code in `categories` only: the person said no, nothing failed)
+    if (status == "error") {
+      const auto* error = entry.FindString("error");
+      result.EnsureList("failed")->Append(category);
+      if (!result.contains("error")) result.Set("error", error && !error->empty() ? *error : "import_failed");
     }
   }
   result.Set("boostsSkipped", run_result_.FindInt("boostsSkipped").value_or(0));

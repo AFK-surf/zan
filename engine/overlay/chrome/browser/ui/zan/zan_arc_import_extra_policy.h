@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <map>
 #include <optional>
 #include <set>
 #include <string>
@@ -265,6 +266,26 @@ struct Outcome {
   bool Partial() const { return failed && (done || changed); }
   bool Dismiss() const { return done && !failed; }
 };
+
+// Terminal statuses a category may end an import run with.
+inline bool IsTerminalProgressStatus(std::string_view status) {
+  return status == "done" || status == "error" || status == "skipped" || status == "denied";
+}
+
+// Returns categories from `expected` that have no terminal status in `statuses` (missing or still "running"),
+// preserving `expected`'s order. Used by `FinishRun()` so no category is dereferenced missing or left hanging.
+inline std::vector<std::string_view> MissingTerminalCategories(
+    const std::vector<std::string_view>& expected,
+    const std::map<std::string, std::string>& statuses) {
+  std::vector<std::string_view> missing;
+  for (std::string_view cat : expected) {
+    const auto it = statuses.find(std::string(cat));
+    if (it == statuses.end() || !IsTerminalProgressStatus(it->second)) {
+      missing.push_back(cat);
+    }
+  }
+  return missing;
+}
 
 }  // namespace zan::arc
 
