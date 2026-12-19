@@ -336,15 +336,27 @@ void ZanOverlayWidget::PushInvarOverlayState(
 }
 
 #if BUILDFLAG(IS_MAC)
+static_assert(kZanIdcNewTab == IDC_NEW_TAB);
 static_assert(kZanIdcFind == IDC_FIND);
 static_assert(kZanIdcFindNext == IDC_FIND_NEXT);
 static_assert(kZanIdcFindPrevious == IDC_FIND_PREVIOUS);
+static_assert(kZanIdcFocusToolbar == IDC_FOCUS_TOOLBAR);
+static_assert(kZanIdcFocusLocation == IDC_FOCUS_LOCATION);
+static_assert(kZanIdcFocusSearch == IDC_FOCUS_SEARCH);
+static_assert(kZanIdcOptions == IDC_OPTIONS);
+static_assert(kZanIdcTabSearch == IDC_TAB_SEARCH);
 static_assert(ShouldDismissOverlayBeforeBrowserCommand(IDC_FIND));
 static_assert(ShouldDismissOverlayBeforeBrowserCommand(IDC_FIND_NEXT));
 static_assert(ShouldDismissOverlayBeforeBrowserCommand(IDC_FIND_PREVIOUS));
+static_assert(ShouldDismissOverlayBeforeBrowserCommand(IDC_CLOSE_TAB));
+static_assert(ShouldDismissOverlayBeforeBrowserCommand(IDC_RELOAD));
+static_assert(ShouldDismissOverlayBeforeBrowserCommand(IDC_PRINT));
+static_assert(!ShouldDismissOverlayBeforeBrowserCommand(IDC_NEW_TAB));
+static_assert(!ShouldDismissOverlayBeforeBrowserCommand(IDC_FOCUS_TOOLBAR));
 static_assert(!ShouldDismissOverlayBeforeBrowserCommand(IDC_FOCUS_LOCATION));
 static_assert(!ShouldDismissOverlayBeforeBrowserCommand(IDC_FOCUS_SEARCH));
-static_assert(!ShouldDismissOverlayBeforeBrowserCommand(IDC_NEW_TAB));
+static_assert(!ShouldDismissOverlayBeforeBrowserCommand(IDC_OPTIONS));
+static_assert(!ShouldDismissOverlayBeforeBrowserCommand(IDC_TAB_SEARCH));
 
 void ZanOverlayWidget::ReplyToOverlay(int address, uint64_t request, bool ok,
                                       const std::string& payload) {
