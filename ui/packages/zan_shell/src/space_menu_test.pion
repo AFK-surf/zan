@@ -418,3 +418,293 @@ test "space menu: Rename… opens inline Space header editor with selected text 
     t.dispose()
   })
 }
+
+fn smx_icon_snapshot(caps~ : Bool = true, icon~ : String = "🪐", profile_id~ : String = "Default", dark~ : Bool = false) -> SidebarSnapshot {
+  let hc = if caps { "\"hostCaps\":{\"updateSpaceV1\":true}," } else { "" }
+  let ic = if icon == "" { "" } else { ",\"icon\":\"" + icon + "\"" }
+  parse_snapshot_json(
+    "{\"windowId\":\"w-smx-icon\",\"darkMode\":\{dark},\{hc}\"activeProfileId\":\"Default\",\"activeSpaceId\":\"s0\",\"activeTabId\":1," +
+    "\"spaces\":[{\"id\":\"s0\",\"name\":\"Work\",\"profileId\":\"\{profile_id}\"\{ic}},{\"id\":\"s1\",\"name\":\"Home\",\"profileId\":\"Default\"}]," +
+    "\"profiles\":[{\"id\":\"Default\",\"name\":\"Personal\",\"active\":true},{\"id\":\"Other\",\"name\":\"Studio\",\"active\":false}]," +
+    "\"folders\":[],\"tabs\":[{\"id\":1,\"title\":\"Alpha\",\"url\":\"https://alpha.test/\",\"spaceId\":\"s0\"}]}",
+  )
+}
+
+test "space menu: Change Icon… is gated by zan_space_can_edit" {
+  with_zan_test_globals(fn() {
+    // 1. Without hostCaps.updateSpaceV1: hidden.
+    let s_no_cap = SidebarStore::new(5610, fn(_, _) { () }, fn(_, _, _, _) { () })
+    s_no_cap.apply_snapshot(smx_icon_snapshot(caps=false))
+    let t1 = ui::Tester::tree(fn(root : view::View) -> Unit { build_sidebar_view(root, s_no_cap) }, w=240.0, h=720.0, theme=lg::ui_theme)
+    t1.draw()
+    let _ = smx_open(t1, s_no_cap)
+    debug_assert(t1.query(view::Role::Button, label="Change Icon…") is None, "hidden without updateSpaceV1")
+    t1.dispose()
+
+    // 2. Space belongs to another Profile: hidden even with updateSpaceV1.
+    let s_other = SidebarStore::new(5611, fn(_, _) { () }, fn(_, _, _, _) { () })
+    s_other.apply_snapshot(smx_icon_snapshot(caps=true, profile_id="Other"))
+    let t2 = ui::Tester::tree(fn(root : view::View) -> Unit { build_sidebar_view(root, s_other) }, w=240.0, h=720.0, theme=lg::ui_theme)
+    t2.draw()
+    let _ = smx_open(t2, s_other)
+    debug_assert(t2.query(view::Role::Button, label="Change Icon…") is None, "hidden for another profile's Space")
+    t2.dispose()
+
+    // 3. Editable Space: shown.
+    let s_ok = SidebarStore::new(5612, fn(_, _) { () }, fn(_, _, _, _) { () })
+    s_ok.apply_snapshot(smx_icon_snapshot(caps=true))
+    let t3 = ui::Tester::tree(fn(root : view::View) -> Unit { build_sidebar_view(root, s_ok) }, w=240.0, h=720.0, theme=lg::ui_theme)
+    t3.draw()
+    let _ = smx_open(t3, s_ok)
+    debug_assert(t3.query(view::Role::Button, label="Change Icon…") is Some(_), "shown for editable Space")
+    t3.dispose()
+  })
+}
+
+test "space menu: Change Icon… switches chevron back to Space icon, opens icon picker below it, saves on pick, and dismisses cleanly" {
+  with_zan_test_globals(fn() {
+    for w in [240.0, 200.0] {
+      for dark in [false, true] {
+        lg::set_dark(Some(dark))
+        let calls : Array[String] = []
+        let store = SidebarStore::new(5620, fn(m : String, p : String) { if m != "setFrameColor" && m != "setAddressAnchor" { calls.push(m + ":" + p) } }, fn(_, _, _, _) { () })
+        store.apply_snapshot(smx_icon_snapshot(caps=true, icon="🪐", dark=dark))
+        let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_sidebar_view(root, store) }, w=w, h=640.0, theme=lg::ui_theme, fanout_limit=64)
+        t.run_for(300.0)
+
+        // Hover Space header -> chevron replaces emoji and `...` appears.
+        let (hx, hy, _, hh) = sh_head(t)
+        t.move_to(hx + 60.0, hy + hh / 2.0)
+        t.run_for(300.0)
+        let (chev_s, chev_g) = sh_square(t)
+        debug_assert(chev_s > 0x80L && chev_g < 0x10L, "hovered header shows chevron before menu (shape \{chev_s}, glyph \{chev_g})")
+
+        // Click `...` -> Space menu opens; click `Change Icon…`.
+        t.click(view::Role::Button, label="Space Options for Work")
+        t.run_for(300.0)
+        debug_assert(store.context_menu_kind.get() == "space", "Space menu open")
+        t.click(view::Role::Button, label="Change Icon…")
+        t.run_for(300.0)
+
+        // Menu closed, Space icon picker open below header icon, chevron switched back to Space's emoji icon.
+        debug_assert(store.context_menu_kind.get() == "", "Space menu closed")
+        debug_assert(store.space_edit.place.get() == "sidebar" && store.space_edit.picker.get() == 1, "sidebar icon picker open")
+        let picker_r = t.get(view::Role::Dialog, label="Space Icon").rect
+        debug_assert(picker_r.1 >= hy + hh / 2.0, "popover anchors below Space header icon (py=\{picker_r.1}, header=\{hy}..\{hy + hh})")
+        debug_assert(picker_r.0 >= 4.0 && picker_r.0 + picker_r.2 <= w - 4.0 + 0.01, "popover inside sidebar width \{w}")
+        let (open_s, open_g) = {
+          let inside = fn(x : Double, y : Double) { x >= hx && x <= hx + 30.0 && y >= hy && y <= hy + hh }
+          let mut shape = 0L
+          for s in t.drawn_shapes() {
+            let (sx, sy, sw, sh, _, c) = s
+            if inside(sx + sw / 2.0, sy + sh / 2.0) && (c & 0xFFL) > shape { shape = c & 0xFFL }
+          }
+          let mut glyph = 0L
+          for draw in t.drawn_order() {
+            let (kind, dx, dy, _, _, opacity) = draw
+            if (kind == 1 || kind == 3 || kind == 7) && inside(dx, dy) {
+              let alpha = (opacity * 255.0).round().to_int64()
+              if alpha > glyph { glyph = alpha }
+            }
+          }
+          (shape, glyph)
+        }
+        debug_assert(open_g > 0x80L && open_s < 0x10L, "chevron switched back to Space emoji icon while picker open (shape \{open_s}, glyph \{open_g})")
+
+        // Contrast, shadow clip, and fanout gates in both Light and Dark.
+        t.assert_shadow_clip(sigma=2.5, include_viewport=true, label="space-icon-picker-\{w}-\{dark}")
+        debug_assert(t.contrast_faults().length() == 0, "picker contrast (w=\{w}, dark=\{dark}): " + t.contrast_faults().join("; "))
+        debug_assert(t.fanout_faults().length() == 0, "picker fanout (w=\{w}, dark=\{dark}): " + t.fanout_faults().join("; "))
+
+        // Escape dismisses without sending updateSpace.
+        t.key(ui::key_escape)
+        t.run_for(300.0)
+        debug_assert(t.query(view::Role::Dialog, label="Space Icon") is None && store.space_edit.id.v == "", "Escape closes sidebar icon picker")
+        debug_assert(calls.length() == 0, "Escape sends nothing: " + calls.join(","))
+
+        // Re-open via blank-area Space menu, click outside scrim to dismiss.
+        let _ = smx_open(t, store)
+        t.click(view::Role::Button, label="Change Icon…")
+        t.run_for(300.0)
+        debug_assert(t.query(view::Role::Dialog, label="Space Icon") is Some(_), "re-opened")
+        t.button_down(w - 20.0, 620.0, 0)
+        t.button_up(w - 20.0, 620.0, 0)
+        t.run_for(300.0)
+        debug_assert(t.query(view::Role::Dialog, label="Space Icon") is None && store.space_edit.id.v == "", "outside click closes picker")
+        debug_assert(calls.length() == 0, "outside click sends nothing")
+
+        // Re-open, switch to Icon tab, pick `star` -> sends updateSpace with icon only.
+        let _ = smx_open(t, store)
+        t.click(view::Role::Button, label="Change Icon…")
+        t.run_for(300.0)
+        t.click(view::Role::Button, label="Icon")
+        t.run_for(100.0)
+        t.click(view::Role::Button, label="star")
+        t.run_for(300.0)
+        debug_assert(t.query(view::Role::Dialog, label="Space Icon") is None, "picking closes popover")
+        debug_assert(calls == ["updateSpace:{\"id\":\"s0\",\"icon\":\"icon:star\"}"], "updateSpace sent: " + calls.join(","))
+        zan_space_edit_reply(store, store.space_edit.epoch.v, true, "{}")
+        t.run_for(100.0)
+        debug_assert(store.space_edit.id.v == "", "host reply closes space_edit")
+
+        // Re-open, then switch active Space -> picker closes automatically.
+        calls.clear()
+        let _ = smx_open(t, store)
+        t.click(view::Role::Button, label="Change Icon…")
+        t.run_for(300.0)
+        debug_assert(t.query(view::Role::Dialog, label="Space Icon") is Some(_), "open before Space switch")
+        let next = smx_icon_snapshot(caps=true, icon="🪐", dark=dark)
+        store.apply_snapshot(SidebarSnapshot::{ ..next, active_space_id: "s1" })
+        t.run_for(300.0)
+        debug_assert(t.query(view::Role::Dialog, label="Space Icon") is None && store.space_edit.id.v == "", "Space switch closes sidebar icon picker")
+        t.dispose()
+      }
+    }
+    lg::set_dark(Some(false))
+  })
+}
+
+test "space menu: Change Icon… failure reports status_notice, releases edit state, restores wheel Space switch, and allows retry" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let rid : signals::Ref[Int64] = signals::ref_new(0L)
+    let store = smx_editable_store(calls, rid)
+    let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_sidebar_view(root, store) }, w=240.0, h=640.0, theme=lg::ui_theme)
+    t.run_for(300.0)
+
+    // Pick `star` -> host refuses with write_failed.
+    let _ = smx_open(t, store)
+    t.click(view::Role::Button, label="Change Icon…")
+    t.run_for(300.0)
+    t.click(view::Role::Button, label="Icon")
+    t.run_for(100.0)
+    t.click(view::Role::Button, label="star")
+    t.run_for(300.0)
+    debug_assert(calls == ["updateSpace:{\"id\":\"s0\",\"icon\":\"icon:star\"}"], "updateSpace sent: " + calls.join(","))
+    debug_assert(rid.v != 0L, "captured updateSpace request id")
+    store.handle_invoke_reply(rid.v, false, "{\"error\":\"write_failed\"}")
+    t.run_for(100.0)
+
+    // Visible status notice shown, edit state fully released.
+    debug_assert(store.status_notice.get() != "", "failure surfaces visible status_notice")
+    debug_assert(store.space_edit.id.v == "" && store.space_edit.place.get() == "", "failure releases sidebar edit state")
+
+    // Horizontal wheel Space switch is no longer locked and switches to s1.
+    calls.clear()
+    t.wheel_phase(120.0, 300.0, 0.0, 4, dx=40.0)
+    t.run_for(300.0)
+    debug_assert(calls.contains("showProfileInWindow:{\"id\":\"Default\",\"spaceId\":\"s1\"}"), "horizontal wheel switches Space after failure: " + calls.join(","))
+
+    // Can re-open Change Icon… immediately to retry.
+    let _ = smx_open(t, store)
+    t.click(view::Role::Button, label="Change Icon…")
+    t.run_for(300.0)
+    debug_assert(t.query(view::Role::Dialog, label="Space Icon") is Some(_) && store.space_edit.place.get() == "sidebar", "can reopen Change Icon… to retry")
+    t.dispose()
+  })
+}
+
+test "space menu: Change Icon… restores focus to Space Options button on Escape only" {
+  with_zan_test_globals(fn() {
+    let store = SidebarStore::new(5631, fn(_, _) { () }, fn(_, _, _, _) { () })
+    store.apply_snapshot(smx_icon_snapshot(caps=true, icon="🪐"))
+    let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_sidebar_view(root, store) }, w=240.0, h=640.0, theme=lg::ui_theme)
+    t.run_for(300.0)
+
+    // Hover Space header to reveal `...`, focus it via keyboard, open Space menu, select Change Icon….
+    let (hx, hy, _, hh) = sh_head(t)
+    t.move_to(hx + 60.0, hy + hh / 2.0)
+    t.run_for(300.0)
+    for _i in 0..<40 {
+      if t.focused() is Some(f) && f.label == "Space Options for Work" { break }
+      t.key(ui::key_tab)
+      t.draw()
+    }
+    debug_assert(t.focused() is Some(f) && f.label == "Space Options for Work", "focused Space Options button")
+    t.key(ui::key_enter)
+    t.run_for(300.0)
+    debug_assert(store.context_menu_kind.get() == "space", "keyboard opened Space menu")
+    t.click(view::Role::Button, label="Change Icon…")
+    t.run_for(300.0)
+    debug_assert(t.query(view::Role::Dialog, label="Space Icon") is Some(_), "icon picker opened")
+
+    // Move pointer away so `...` stays visible solely via focus restoration after Escape.
+    t.move_to(120.0, 500.0)
+    t.key(ui::key_escape)
+    t.run_for(300.0)
+    debug_assert(t.query(view::Role::Dialog, label="Space Icon") is None, "Escape closed picker")
+    let after_esc = match t.focused() { Some(n) => n.label, None => "" }
+    debug_assert(after_esc == "Space Options for Work", "Escape restores focus to Space Options button, got '\{after_esc}'")
+
+    // Re-open from `...` and dismiss via outside scrim click -> must not steal focus back to `...`.
+    t.key(ui::key_enter)
+    t.run_for(300.0)
+    t.click(view::Role::Button, label="Change Icon…")
+    t.run_for(300.0)
+    debug_assert(t.query(view::Role::Dialog, label="Space Icon") is Some(_), "re-opened picker")
+    t.button_down(220.0, 620.0, 0)
+    t.button_up(220.0, 620.0, 0)
+    t.run_for(300.0)
+    debug_assert(t.query(view::Role::Dialog, label="Space Icon") is None, "outside scrim closed picker")
+    let after_scrim = match t.focused() { Some(n) => n.label, None => "" }
+    debug_assert(after_scrim != "Space Options for Work", "outside scrim click must not steal focus back to Space Options, got '\{after_scrim}'")
+    t.dispose()
+  })
+}
+
+test "space menu: Change Icon… arrow clears 36pt Space header pill at 240x640, 240x380, and flips cleanly when low" {
+  with_zan_test_globals(fn() {
+    // 1. Standard (240x640) and short (240x380) windows: popover opens below with arrow tip >= 2pt clear of 36pt pill.
+    for h in [640.0, 380.0] {
+      let store = SidebarStore::new(5632, fn(_, _) { () }, fn(_, _, _, _) { () })
+      store.apply_snapshot(smx_icon_snapshot(caps=true, icon="🪐"))
+      let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_sidebar_view(root, store) }, w=240.0, h=h, theme=lg::ui_theme)
+      t.run_for(300.0)
+      let (_, hy, _, hh) = sh_head(t)
+      let pill_bot = hy + hh - 4.0
+      let _ = smx_open(t, store)
+      t.click(view::Role::Button, label="Change Icon…")
+      t.run_for(300.0)
+      let r = t.get(view::Role::Dialog, label="Space Icon").rect
+      // Dialog is the inner box inside pad=8pt card; top Liquid Glass arrow protrudes 10pt above card top.
+      let card_top = r.1 - 8.0
+      let arrow_tip = card_top - 10.0
+      let card_bot = r.1 + r.3 + 8.0
+      debug_assert(!store.space_edit.menu_at.get().2, "h=\{h}: opens below Space header")
+      debug_assert(arrow_tip >= pill_bot + 2.0 - 0.01, "h=\{h}: arrow tip (\{arrow_tip}) clears 36pt pill bottom (\{pill_bot}) by >= 2pt")
+      debug_assert(card_bot <= h - 4.0 + 0.01, "h=\{h}: card bottom (\{card_bot}) fits inside viewport")
+      t.dispose()
+    }
+
+    // 2. Header pushed down (favorites grid above it) in a 500pt window: flips above with bottom arrow tip >= 2pt clear of pill top.
+    let store_up = SidebarStore::new(5633, fn(_, _) { () }, fn(_, _, _, _) { () })
+    let fav_snap = parse_snapshot_json(
+      "{\"windowId\":\"w-smx-flip\",\"darkMode\":false,\"hostCaps\":{\"updateSpaceV1\":true},\"activeProfileId\":\"Default\",\"activeSpaceId\":\"s0\",\"activeTabId\":10," +
+      "\"spaces\":[{\"id\":\"s0\",\"name\":\"Work\",\"profileId\":\"Default\",\"icon\":\"🪐\"},{\"id\":\"s1\",\"name\":\"Home\",\"profileId\":\"Default\"}]," +
+      "\"profiles\":[{\"id\":\"Default\",\"name\":\"Personal\",\"active\":true}]," +
+      "\"favorites\":[" +
+      "{\"id\":\"f1\",\"title\":\"F1\",\"url\":\"https://f1.test/\"},{\"id\":\"f2\",\"title\":\"F2\",\"url\":\"https://f2.test/\"},{\"id\":\"f3\",\"title\":\"F3\",\"url\":\"https://f3.test/\"}," +
+      "{\"id\":\"f4\",\"title\":\"F4\",\"url\":\"https://f4.test/\"},{\"id\":\"f5\",\"title\":\"F5\",\"url\":\"https://f5.test/\"},{\"id\":\"f6\",\"title\":\"F6\",\"url\":\"https://f6.test/\"}," +
+      "{\"id\":\"f7\",\"title\":\"F7\",\"url\":\"https://f7.test/\"},{\"id\":\"f8\",\"title\":\"F8\",\"url\":\"https://f8.test/\"},{\"id\":\"f9\",\"title\":\"F9\",\"url\":\"https://f9.test/\"}," +
+      "{\"id\":\"f10\",\"title\":\"F10\",\"url\":\"https://f10.test/\"},{\"id\":\"f11\",\"title\":\"F11\",\"url\":\"https://f11.test/\"},{\"id\":\"f12\",\"title\":\"F12\",\"url\":\"https://f12.test/\"}," +
+      "{\"id\":\"f13\",\"title\":\"F13\",\"url\":\"https://f13.test/\"},{\"id\":\"f14\",\"title\":\"F14\",\"url\":\"https://f14.test/\"},{\"id\":\"f15\",\"title\":\"F15\",\"url\":\"https://f15.test/\"}]," +
+      "\"folders\":[],\"tabs\":[{\"id\":10,\"title\":\"Alpha\",\"url\":\"https://alpha.test/\",\"spaceId\":\"s0\"}]}",
+    )
+    store_up.apply_snapshot(fav_snap)
+    let t_up = ui::Tester::tree(fn(root : view::View) -> Unit { build_sidebar_view(root, store_up) }, w=240.0, h=500.0, theme=lg::ui_theme)
+    t_up.run_for(300.0)
+    let (_, hy_up, _, _) = sh_head(t_up)
+    let pill_top = hy_up + 4.0
+    let _ = smx_open(t_up, store_up)
+    t_up.click(view::Role::Button, label="Change Icon…")
+    t_up.run_for(300.0)
+    let r_up = t_up.get(view::Role::Dialog, label="Space Icon").rect
+    let card_top_up = r_up.1 - 8.0
+    let card_bot_up = r_up.1 + r_up.3 + 8.0
+    let arrow_tip_up = card_bot_up + 10.0
+    debug_assert(store_up.space_edit.menu_at.get().2, "flipped above when room below is insufficient (pill_top=\{pill_top})")
+    debug_assert(arrow_tip_up <= pill_top - 2.0 + 0.01, "bottom arrow tip (\{arrow_tip_up}) clears 36pt pill top (\{pill_top}) by >= 2pt")
+    debug_assert(card_top_up >= 4.0 - 0.01, "flipped card top (\{card_top_up}) stays inside viewport")
+    t_up.dispose()
+  })
+}

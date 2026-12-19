@@ -187,7 +187,12 @@ pub fn zan_space_edit_reply(store : SidebarStore, epoch : Int, ok : Bool, payloa
   let se = store.space_edit
   if epoch != se.epoch.v || !se.busy.untracked() { return }
   se.busy.set(false)
+  let sidebar_icon = se.place.untracked() == "sidebar" && se.mode.untracked() == SPACE_EDIT_ICON
   if ok {
+    if sidebar_icon { store.status_notice.set("") }
+    zan_space_edit_close(store)
+  } else if sidebar_icon {
+    store.status_notice.set(format_invoke_error("updateSpace", payload_json))
     zan_space_edit_close(store)
   } else {
     se.error.set(format_invoke_error("updateSpace", payload_json))
