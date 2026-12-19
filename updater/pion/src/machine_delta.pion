@@ -173,11 +173,15 @@ fn machine_grant_sandbox(w : World, dir : String) -> Result[Unit, String] {
 
 fn machine_prepare_delta(
   w : World, cfg : MachineApply, file : String, delta : DeltaArtifact, tree : String, version : String,
+  base : BundleTree,
 ) -> Result[(Array[String], Int64), String] {
   let root = cfg.root
   machine_discard_prepared(w, root)?
   let stage = path_join(root, "Application.staging")
-  let _ = apply_release_delta(w, path_join(root, MACHINE_APP_DIR_NAME), file, stage, tree, machine_base=delta.from_tree_sha256)?
+  let reconstructed = apply_release_delta_tree(
+    w, path_join(root, MACHINE_APP_DIR_NAME), file, stage, tree,
+    machine_base=delta.from_tree_sha256, pre_scanned_base=Some(base),
+  )?
   if !win_regular(w, path_join(stage, "chrome.exe")) ||
   !machine_same(read_bundle_version(w, path_join(stage, "zan-version.json"))?.version, version) {
     return Err("invalid reconstructed Application")
@@ -197,9 +201,7 @@ fn machine_prepare_delta(
   names.push(".zan-installed")
   machine_grant_sandbox(w, stage)?
   let mut total = 0L
-  let files = scan_bundle_tree(w, stage, "win32-x64")?
-  if files.sha256 != tree { return Err("machine tree changed before activation") }
-  for entry in files.entries { total = total + entry.size }
+  for entry in reconstructed.entries { total = total + entry.size }
   Ok((names, total / 1024L))
 }
 
@@ -212,7 +214,10 @@ fn machine_activate_delta(
   let guard_code = machine_delta_guard(w, root)?
   if guard_code != 0 { return Ok(guard_code) }
   if win_app_busy(w, app) { return machine_exit(w, 3, "Zan is running") }
-  if machine_delta_base(w, app, d) is Err(error) { return machine_exit(w, 15, error) }
+  let base = match machine_delta_base(w, app, d) {
+    Ok(tree) => tree
+    Err(error) => return machine_exit(w, 15, error)
+  }
   // Only a complete installation reaches this point, so no previous marker
   // may be overwritten. Setup can resume even if this process is interrupted.
   let marker = path_join(root, ".zan-staging")
@@ -226,7 +231,7 @@ fn machine_activate_delta(
     io_result(fs::remove_file(w, marker))?
     machine_exit(w, code, error)
   }
-  let (names, kb) = match machine_prepare_delta(w, cfg, patch, d, artifact.tree_sha256, version) {
+  let (names, kb) = match machine_prepare_delta(w, cfg, patch, d, artifact.tree_sha256, version, base) {
     Err(error) => return abandon(15, error)
     Ok(prepared) => prepared
   }

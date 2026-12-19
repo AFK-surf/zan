@@ -81,10 +81,10 @@ fn machine_delta_for(artifact : PlatformArtifact, version : String) -> Result[De
   Ok(d)
 }
 
-fn machine_delta_base(w : World, app : String, d : DeltaArtifact) -> Result[Unit, String] {
+fn machine_delta_base(w : World, app : String, d : DeltaArtifact) -> Result[BundleTree, String] {
   let base = scan_bundle_tree(w, app, "win32-x64", installed=true)?
   if base.sha256 != d.from_tree_sha256 { return Err("machine delta base hash mismatch") }
-  Ok(())
+  Ok(base)
 }
 
 fn machine_delta_payload(d : DeltaArtifact) -> FileArtifact {
@@ -158,7 +158,7 @@ fn machine_stage_update(
     if read_optional_updater_file(w, path_join(ctx.user_data, "updates/failed-delta")) is Ok(Some(sha)) && sha == d.sha256 {
       return Err("machine delta failed activation")
     }
-    machine_delta_base(w, path_join(ctx.install, MACHINE_APP_DIR_NAME), d)?
+    let _ = machine_delta_base(w, path_join(ctx.install, MACHINE_APP_DIR_NAME), d)?
     machine_stage_payload(w, ctx, envelope, release, artifact, effective, false, Some(d))
   }
   match attempt() {
