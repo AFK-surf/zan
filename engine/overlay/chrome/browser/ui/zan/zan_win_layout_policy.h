@@ -446,12 +446,13 @@ inline SidebarShellLayout ComputeSidebarShellLayout(
 // clear of the card, Arc parity).
 inline constexpr int kZanClaimedSeamResizeAreaWidthDip = 4;
 
-// Whether the docked left Arc sidebar claims the 8 DIP frame gap beside the web
-// card so its Invar surface reaches `[0, card_left - 4)` and draws the tab
-// list scrollbar inside the gap (Arc parity). The claimed gap is extra layout
-// width on VerticalTabStripRegionView (removed from MultiContentsView's leading
-// inset) and never enters saved user width (`uncollapsed_width`), min/max
-// sidebar width, or window minimum-width policy.
+// Whether the docked left Arc sidebar claims the 8 DIP frame gap beside the
+// page card (web page or empty placeholder card) so its Invar surface reaches
+// `[0, card_left - 4)` and draws the tab list scrollbar inside the gap (Arc
+// parity). The claimed gap is extra layout width on VerticalTabStripRegionView
+// (removed from MultiContentsView's leading inset) and never enters saved user
+// width (`uncollapsed_width`), min/max sidebar width, or window minimum-width
+// policy.
 inline constexpr int ComputeDockedSidebarClaimedGapDip(
     bool zan_inset,
     bool is_member,
@@ -460,11 +461,9 @@ inline constexpr int ComputeDockedSidebarClaimedGapDip(
     bool resizable,
     bool is_in_split,
     bool has_side_panel,
-    bool drop_target_visible,
-    bool empty_canvas_visible) {
+    bool drop_target_visible) {
   if (!zan_inset || is_member || !is_expanded_settled || on_right ||
-      !resizable || is_in_split || has_side_panel || drop_target_visible ||
-      empty_canvas_visible) {
+      !resizable || is_in_split || has_side_panel || drop_target_visible) {
     return 0;
   }
   return kPageFrameInsetDip;
