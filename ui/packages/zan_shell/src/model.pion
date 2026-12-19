@@ -3004,14 +3004,45 @@ pub fn SidebarStore::apply_omnibox_only(
   })
 }
 
+///| Whether `next` preserves the exact sidebar list structure (`draw_ahead` confirmation, e.g. replacing
+///| synthetic `"ahead:*"` split_ids with the host's real split_ids) so in-flight post-drop FLIP animations
+///| must continue smoothly instead of being snapped to rest.
+fn snapshot_matches_ahead_layout(prev : SidebarSnapshot, next : SidebarSnapshot) -> Bool {
+  if prev.active_profile_id != next.active_profile_id || prev.active_space_id != next.active_space_id {
+    return false
+  }
+  let n = prev.tabs.length()
+  if next.tabs.length() != n {
+    return false
+  }
+  for i in 0..<n {
+    let a = prev.tabs[i]
+    let b = next.tabs[i]
+    if a.id != b.id || a.pinned != b.pinned || a.folder_id != b.folder_id || a.space_id != b.space_id {
+      return false
+    }
+    if (a.split_id != "") != (b.split_id != "") {
+      return false
+    }
+    if i + 1 < n {
+      let ap = a.split_id != "" && a.split_id == prev.tabs[i + 1].split_id
+      let bp = b.split_id != "" && b.split_id == next.tabs[i + 1].split_id
+      if ap != bp {
+        return false
+      }
+    }
+  }
+  true
+}
+
 pub fn SidebarStore::apply_snapshot(self : SidebarStore, snap : SidebarSnapshot) -> Unit {
+  let prev = self.snapshot.untracked()
   if !self.split_ahead_on.v {
-    if self.split_ahead_of.v is Some(_) {
+    if self.split_ahead_of.v is Some(_) && !snapshot_matches_ahead_layout(prev, snap) {
       shell_ui::shell_tab_rows_snap_shifts()
     }
     self.split_ahead_of.v = None
   }
-  let prev = self.snapshot.untracked()
   let had = self.has_applied_snapshot.v
   if snapshot_active_tab_closed(had, prev, snap) {
     self.snap_active_tab_id.v = snap.active_tab_id

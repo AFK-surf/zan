@@ -592,6 +592,7 @@ test "Live reorder: inactive ghost on multi-stop gradient theme matches active r
     t.press_at(bx, by)
     for ty in [320.0, 420.0, 520.0] {
       t.hold_move(bx, ty)
+      t.run_for(200.0)
       t.draw()
 
       let insts = t.drawn_instances()
