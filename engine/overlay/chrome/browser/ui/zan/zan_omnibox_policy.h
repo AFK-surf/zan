@@ -3,7 +3,9 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cmath>
 #include <cstdint>
+#include <map>
 #include <set>
 #include <string>
 #include <string_view>
@@ -280,6 +282,17 @@ struct ZanTopSiteRow {
   std::string subtitle;
 };
 
+struct ZanHistoryFallbackEntry {
+  std::string url;
+  std::string title;
+  int visit_count = 1;
+  int typed_count = 0;
+  int64_t last_visit_us = 0;  // µs since Windows epoch (1601-01-01)
+  bool is_prepopulated = false;
+  bool is_default_search_results_page = false;
+  bool is_blocked = false;
+};
+
 inline bool IsAsciiWhitespace(char ch) {
   return ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n';
 }
@@ -395,6 +408,296 @@ inline std::vector<ZanTopSiteRow> FilterAndFormatTopSites(
         .category = std::string(ZanOmniMatchCategoryName(ZanOmniMatchKind::kHistory)),
         .title = std::move(title),
         .url = std::move(url_str),
+        .subtitle = std::move(subtitle),
+    });
+  }
+  return out;
+}
+
+// Extracts a normalized lowercase host key for per-site aggregation, stripping
+// scheme, userinfo, `:port`, and leading `www.`/`mobile.`/`touch.`/`m.` (matching
+// Chromium's VisitSegmentDatabase::ComputeSegmentName) while keeping distinct
+// subdomains separate (e.g. `t.bilibili.com` vs `bilibili.com`).
+inline std::string ExtractTopSiteHostKey(std::string_view raw_url) {
+  std::string_view url = TrimAsciiView(raw_url);
+  if (StartsWithCaseInsensitive(url, "https://")) {
+    url.remove_prefix(8);
+  } else if (StartsWithCaseInsensitive(url, "http://")) {
+    url.remove_prefix(7);
+  } else {
+    return "";
+  }
+  const size_t slash = url.find_first_of("/?#");
+  std::string_view authority =
+      slash == std::string_view::npos ? url : url.substr(0, slash);
+  if (const size_t at = authority.rfind('@'); at != std::string_view::npos) {
+    authority.remove_prefix(at + 1);
+  }
+  if (authority.empty()) {
+    return "";
+  }
+  std::string_view host_view = authority;
+  if (authority.front() == '[') {
+    const size_t close = authority.find(']');
+    if (close == std::string_view::npos) {
+      return "";
+    }
+    host_view = authority.substr(0, close + 1);
+  } else if (const size_t colon = authority.find(':');
+             colon != std::string_view::npos) {
+    host_view = authority.substr(0, colon);
+  }
+  if (host_view.empty() || host_view == "." || host_view == "..") {
+    return "";
+  }
+  std::string host;
+  host.reserve(host_view.size());
+  for (char ch : host_view) {
+    host.push_back(
+        static_cast<char>(std::tolower(static_cast<unsigned char>(ch))));
+  }
+  for (std::string_view prefix : {"www.", "mobile.", "touch.", "m."}) {
+    if (host.size() > prefix.size() && host.starts_with(prefix)) {
+      host.erase(0, prefix.size());
+      break;
+    }
+  }
+  if (host.empty() || host == "." || host == "..") {
+    return "";
+  }
+  return host;
+}
+
+inline bool AreTopSiteRowsEquivalent(const std::vector<ZanTopSiteRow>& a,
+                                     const std::vector<ZanTopSiteRow>& b) {
+  if (a.size() != b.size()) {
+    return false;
+  }
+  for (size_t i = 0; i < a.size(); ++i) {
+    if (a[i].url != b[i].url || a[i].title != b[i].title) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// Once live HistoryService results have been published for the active empty
+// query, a late asynchronous TopSites disk-cache callback must not overwrite
+// them with stale cached rows.
+inline bool ShouldApplyAsyncTopSitesResult(
+    bool received_live_history_empty_rows) {
+  return !received_live_history_empty_rows;
+}
+
+inline constexpr int kMinTopSitesSyncIntervalSeconds = 60;
+
+// Throttles opportunistic `TopSites::SyncWithHistory()` calls from empty
+// omnibox queries so repeated Cmd+T openings do not hammer TopSites while
+// keeping it fresh once loaded (`elapsed_seconds < 0` means never synced yet).
+inline bool ShouldTriggerTopSitesSync(bool rows_differ,
+                                      bool top_sites_loaded,
+                                      int64_t elapsed_seconds) {
+  if (!rows_differ || !top_sites_loaded) {
+    return false;
+  }
+  return elapsed_seconds < 0 ||
+         elapsed_seconds >= kMinTopSitesSyncIntervalSeconds;
+}
+
+// Merges live `TopSites`/`QueryMostVisitedURLs` rows with site-aggregated
+// recent history fallback rows so freshly visited or legacy-migrated profiles
+// (where `segments` has fewer than `max_items` entries) still populate empty
+// Command Bar top sites without duplicate subdomains or noise.
+inline std::vector<ZanTopSiteRow> MergeTopSitesWithHistoryFallback(
+    const std::vector<ZanTopSiteRow>& primary_rows,
+    const std::vector<ZanHistoryFallbackEntry>& history_entries,
+    int64_t now_us,
+    size_t max_items = kMaxEmptyQueryTopSites) {
+  std::vector<ZanTopSiteRow> out;
+  if (max_items == 0) {
+    return out;
+  }
+  const size_t keep_primary = std::min(primary_rows.size(), max_items);
+  out.reserve(max_items);
+  for (size_t i = 0; i < keep_primary; ++i) {
+    out.push_back(primary_rows[i]);
+  }
+  if (out.size() >= max_items) {
+    return out;
+  }
+
+  std::set<std::string> seen_urls;
+  std::set<std::string> seen_hosts;
+  for (const ZanTopSiteRow& row : out) {
+    seen_urls.insert(row.url);
+    const std::string host = ExtractTopSiteHostKey(row.url);
+    if (!host.empty()) {
+      seen_hosts.insert(host);
+    }
+  }
+  // Exclude the entire host of any blocked entry so blocking a site's root URL
+  // prevents its subpages from surfacing via history fallback.
+  for (const ZanHistoryFallbackEntry& entry : history_entries) {
+    if (!entry.is_blocked) {
+      continue;
+    }
+    const std::string host = ExtractTopSiteHostKey(TrimAsciiView(entry.url));
+    if (!host.empty()) {
+      seen_hosts.insert(host);
+    }
+  }
+
+  struct RepCandidate {
+    std::string url;
+    std::string title;
+    int typed_count = 0;
+    int visit_count = 1;
+    int64_t last_visit_us = 0;
+    bool is_root = false;
+    bool has_query = false;
+    size_t path_len = 0;
+  };
+  auto make_rep = [](const std::string& url,
+                     std::string_view title,
+                     int typed_count,
+                     int visit_count,
+                     int64_t last_visit_us) -> RepCandidate {
+    std::string_view rest = url;
+    if (StartsWithCaseInsensitive(rest, "https://")) {
+      rest.remove_prefix(8);
+    } else if (StartsWithCaseInsensitive(rest, "http://")) {
+      rest.remove_prefix(7);
+    }
+    const size_t slash = rest.find_first_of("/?#");
+    std::string_view tail =
+        slash == std::string_view::npos ? std::string_view() : rest.substr(slash);
+    const size_t q = tail.find_first_of("?#");
+    const bool has_query = q != std::string_view::npos;
+    const std::string_view path =
+        has_query ? tail.substr(0, q) : tail;
+    const bool is_root = path.empty() || path == "/";
+    return RepCandidate{
+        .url = url,
+        .title = std::string(title),
+        .typed_count = typed_count,
+        .visit_count = visit_count,
+        .last_visit_us = last_visit_us,
+        .is_root = is_root,
+        .has_query = has_query,
+        .path_len = is_root ? 0 : path.size(),
+    };
+  };
+  auto is_better_rep = [](const RepCandidate& cand,
+                          const RepCandidate& best) -> bool {
+    const bool cand_typed = cand.typed_count > 0;
+    const bool best_typed = best.typed_count > 0;
+    if (cand_typed != best_typed) {
+      return cand_typed;
+    }
+    const bool cand_clean_root = cand.is_root && !cand.has_query;
+    const bool best_clean_root = best.is_root && !best.has_query;
+    if (cand_clean_root != best_clean_root) {
+      return cand_clean_root;
+    }
+    if (cand.typed_count != best.typed_count) {
+      return cand.typed_count > best.typed_count;
+    }
+    if (cand.has_query != best.has_query) {
+      return !cand.has_query;
+    }
+    if (cand.path_len != best.path_len) {
+      return cand.path_len < best.path_len;
+    }
+    if (cand.visit_count != best.visit_count) {
+      return cand.visit_count > best.visit_count;
+    }
+    if (cand.last_visit_us != best.last_visit_us) {
+      return cand.last_visit_us > best.last_visit_us;
+    }
+    return cand.url < best.url;
+  };
+
+  struct HostBucket {
+    double total_score = 0.0;
+    int64_t latest_visit_us = 0;
+    bool has_rep = false;
+    RepCandidate best;
+  };
+
+  constexpr double kDayUsDouble = 86'400'000'000.0;
+  std::map<std::string, HostBucket> buckets;
+  for (const ZanHistoryFallbackEntry& entry : history_entries) {
+    if (entry.is_prepopulated || entry.is_default_search_results_page ||
+        entry.is_blocked) {
+      continue;
+    }
+    const std::string_view trimmed_url = TrimAsciiView(entry.url);
+    if (!IsAllowedTopSiteUrl(trimmed_url)) {
+      continue;
+    }
+    const std::string url_str(trimmed_url);
+    if (seen_urls.contains(url_str)) {
+      continue;
+    }
+    const std::string host_key = ExtractTopSiteHostKey(trimmed_url);
+    if (host_key.empty() || seen_hosts.contains(host_key)) {
+      continue;
+    }
+    const double days_ago =
+        (now_us > 0 && entry.last_visit_us > 0 && now_us > entry.last_visit_us)
+            ? static_cast<double>(now_us - entry.last_visit_us) / kDayUsDouble
+            : 0.0;
+    const double recency = 1.0 + 2.0 / (1.0 + days_ago / 7.0);
+    const int visits = std::max(entry.visit_count, 1);
+    const int typed = std::max(entry.typed_count, 0);
+    const double contribution =
+        recency * (1.0 + std::log(static_cast<double>(visits)) +
+                   2.0 * std::log(1.0 + static_cast<double>(typed)));
+
+    HostBucket& bucket = buckets[host_key];
+    bucket.total_score += contribution;
+    if (entry.last_visit_us > bucket.latest_visit_us) {
+      bucket.latest_visit_us = entry.last_visit_us;
+    }
+    RepCandidate cand =
+        make_rep(url_str, entry.title, typed, visits, entry.last_visit_us);
+    if (!bucket.has_rep || is_better_rep(cand, bucket.best)) {
+      bucket.best = std::move(cand);
+      bucket.has_rep = true;
+    }
+  }
+
+  std::vector<const HostBucket*> ranked;
+  ranked.reserve(buckets.size());
+  for (const auto& [host, bucket] : buckets) {
+    if (bucket.has_rep) {
+      ranked.push_back(&bucket);
+    }
+  }
+  std::sort(ranked.begin(), ranked.end(),
+            [](const HostBucket* a, const HostBucket* b) {
+              if (a->total_score != b->total_score) {
+                return a->total_score > b->total_score;
+              }
+              if (a->latest_visit_us != b->latest_visit_us) {
+                return a->latest_visit_us > b->latest_visit_us;
+              }
+              return a->best.url < b->best.url;
+            });
+
+  for (const HostBucket* bucket : ranked) {
+    if (out.size() >= max_items) {
+      break;
+    }
+    std::string subtitle = FormatTopSiteSubtitle(bucket->best.url);
+    const std::string_view trimmed_title = TrimAsciiView(bucket->best.title);
+    std::string title =
+        trimmed_title.empty() ? subtitle : std::string(trimmed_title);
+    out.push_back(ZanTopSiteRow{
+        .category =
+            std::string(ZanOmniMatchCategoryName(ZanOmniMatchKind::kHistory)),
+        .title = std::move(title),
+        .url = bucket->best.url,
         .subtitle = std::move(subtitle),
     });
   }

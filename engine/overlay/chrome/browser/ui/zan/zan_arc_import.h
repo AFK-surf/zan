@@ -15,6 +15,7 @@
 #include "base/memory/scoped_refptr.h"
 #include "base/memory/weak_ptr.h"
 #include "base/scoped_observation.h"
+#include "base/task/cancelable_task_tracker.h"
 #include "base/values.h"
 #include "chrome/browser/profiles/profile_observer.h"
 #include "chrome/browser/ui/zan/zan_arc_import_extdata_policy.h"
@@ -99,7 +100,7 @@ class ZanArcImport : public ui::SelectFileDialog::Listener,
   void FinishRun();
   void Respond(bool dismissed, uint64_t, std::string, base::DictValue);
   void Store(std::unique_ptr<Read> read);
-  void Stored(int count, std::string error);
+  void Stored(int count, bool refresh_top_sites, std::string error);
   // Saved logins and cookies share one off-thread Keychain / DPAPI read so macOS prompts at most once per run.
   void Secrets();
   void SecretsRead(std::unique_ptr<SecretsBundle> bundle);
@@ -183,6 +184,8 @@ class ZanArcImport : public ui::SelectFileDialog::Listener,
   base::DictValue run_result_;
   OpenTabsWriter run_open_tabs_writer_;
   ReplyCallback run_reply_;
+  base::CancelableTaskTracker history_task_tracker_;
+  base::WeakPtrFactory<ZanArcImport> history_weak_factory_{this};
   base::WeakPtrFactory<ZanArcImport> weak_factory_{this};
 };
 

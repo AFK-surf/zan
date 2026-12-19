@@ -218,6 +218,332 @@ void TestStopClobberedSuppressionOnWarmEmptyQuery() {
   assert(sync_out.size() == 1 && sync_out[0].url == "https://x.com/home");
 }
 
+void TestHostKeyExtractionAndEquivalence() {
+  assert(zan::ExtractTopSiteHostKey("https://www.bilibili.com/video/BV123") ==
+         "bilibili.com");
+  assert(zan::ExtractTopSiteHostKey("HTTPS://WWW.Bilibili.COM:8443/path?a=1") ==
+         "bilibili.com");
+  assert(zan::ExtractTopSiteHostKey("https://m.bilibili.com/video/BV123") ==
+         "bilibili.com");
+  assert(zan::ExtractTopSiteHostKey("https://mobile.bilibili.com/") ==
+         "bilibili.com");
+  assert(zan::ExtractTopSiteHostKey("https://touch.bilibili.com/") ==
+         "bilibili.com");
+  assert(zan::ExtractTopSiteHostKey("https://t.bilibili.com/") ==
+         "t.bilibili.com");
+  assert(zan::ExtractTopSiteHostKey("http://localhost:3000/dashboard") ==
+         "localhost");
+  assert(zan::ExtractTopSiteHostKey("chrome://settings").empty());
+  assert(zan::ExtractTopSiteHostKey("about:blank").empty());
+  assert(zan::ExtractTopSiteHostKey("https://").empty());
+
+  const std::vector<zan::ZanTopSiteRow> a = {
+      {.category = "history",
+       .title = "Bilibili",
+       .url = "https://www.bilibili.com/",
+       .subtitle = "bilibili.com"},
+      {.category = "history",
+       .title = "GitHub",
+       .url = "https://github.com/",
+       .subtitle = "github.com"},
+  };
+  const std::vector<zan::ZanTopSiteRow> same = a;
+  const std::vector<zan::ZanTopSiteRow> reordered = {a[1], a[0]};
+  std::vector<zan::ZanTopSiteRow> title_changed = a;
+  title_changed[0].title = "哔哩哔哩";
+  std::vector<zan::ZanTopSiteRow> url_changed = a;
+  url_changed[1].url = "https://github.com/AFK-surf/zan";
+  const std::vector<zan::ZanTopSiteRow> shorter = {a[0]};
+
+  assert(zan::AreTopSiteRowsEquivalent(a, same));
+  assert(!zan::AreTopSiteRowsEquivalent(a, reordered));
+  assert(!zan::AreTopSiteRowsEquivalent(a, title_changed));
+  assert(!zan::AreTopSiteRowsEquivalent(a, url_changed));
+  assert(!zan::AreTopSiteRowsEquivalent(a, shorter));
+
+  // Late async TopSites cache callback is allowed before live history arrives,
+  // and suppressed once live history has already published for the empty query.
+  assert(zan::ShouldApplyAsyncTopSitesResult(false));
+  assert(!zan::ShouldApplyAsyncTopSitesResult(true));
+
+  // Opportunistic SyncWithHistory throttling: requires rows to differ, TopSites
+  // to be loaded, and either first sync (elapsed < 0) or >= 60s elapsed.
+  assert(!zan::ShouldTriggerTopSitesSync(false, true, -1));
+  assert(!zan::ShouldTriggerTopSitesSync(true, false, -1));
+  assert(zan::ShouldTriggerTopSitesSync(true, true, -1));
+  assert(!zan::ShouldTriggerTopSitesSync(true, true, 0));
+  assert(!zan::ShouldTriggerTopSitesSync(true, true, 59));
+  assert(zan::ShouldTriggerTopSitesSync(true, true, 60));
+  assert(zan::ShouldTriggerTopSitesSync(true, true, 300));
+}
+
+void TestHistoryFallbackMergeAndAggregation() {
+  constexpr int64_t kDayUs = 86'400'000'000;
+  constexpr int64_t kNow = 13'400'000'000'000'000;
+
+  // 1) Primary rows already full (8 items): fallback is never used.
+  std::vector<zan::ZanTopSiteRow> full_primary;
+  for (int i = 0; i < 8; ++i) {
+    full_primary.push_back(zan::ZanTopSiteRow{
+        .category = "history",
+        .title = "Site " + std::to_string(i),
+        .url = "https://site" + std::to_string(i) + ".example.com/",
+        .subtitle = "site" + std::to_string(i) + ".example.com",
+    });
+  }
+  const std::vector<zan::ZanHistoryFallbackEntry> extra_history = {
+      {.url = "https://should-not-appear.example.com/",
+       .title = "Extra",
+       .visit_count = 50,
+       .typed_count = 10,
+       .last_visit_us = kNow,
+       .is_prepopulated = false,
+       .is_default_search_results_page = false,
+       .is_blocked = false},
+  };
+  const auto kept_full =
+      zan::MergeTopSitesWithHistoryFallback(full_primary, extra_history, kNow);
+  assert(zan::AreTopSiteRowsEquivalent(kept_full, full_primary));
+
+  // 2) Zero primary + only prepopulated/SRP/blocked/non-web entries -> empty.
+  const std::vector<zan::ZanHistoryFallbackEntry> noise_only = {
+      {.url = "https://chromewebstore.google.com/",
+       .title = "Chrome Web Store",
+       .visit_count = 10,
+       .typed_count = 0,
+       .last_visit_us = kNow,
+       .is_prepopulated = true,
+       .is_default_search_results_page = false,
+       .is_blocked = false},
+      {.url = "https://www.google.com/search?q=zan",
+       .title = "zan - Google Search",
+       .visit_count = 20,
+       .typed_count = 5,
+       .last_visit_us = kNow,
+       .is_prepopulated = false,
+       .is_default_search_results_page = true,
+       .is_blocked = false},
+      {.url = "https://blocked.example.com/",
+       .title = "Blocked",
+       .visit_count = 99,
+       .typed_count = 20,
+       .last_visit_us = kNow,
+       .is_prepopulated = false,
+       .is_default_search_results_page = false,
+       .is_blocked = true},
+      {.url = "chrome://settings/",
+       .title = "Settings",
+       .visit_count = 30,
+       .typed_count = 10,
+       .last_visit_us = kNow,
+       .is_prepopulated = false,
+       .is_default_search_results_page = false,
+       .is_blocked = false},
+  };
+  assert(zan::MergeTopSitesWithHistoryFallback({}, noise_only, kNow).empty());
+
+  // 3) 222 Bilibili subpages + other sites: Bilibili aggregates into 1 row
+  //    (picking root/typed representative) and ranks #1 without hogging 8 slots.
+  std::vector<zan::ZanHistoryFallbackEntry> mixed = noise_only;
+  for (int i = 0; i < 221; ++i) {
+    mixed.push_back(zan::ZanHistoryFallbackEntry{
+        .url = "https://www.bilibili.com/video/BV" + std::to_string(1000 + i),
+        .title = "Video " + std::to_string(i),
+        .visit_count = 1,
+        .typed_count = 0,
+        .last_visit_us = kNow - (i % 10) * kDayUs,
+        .is_prepopulated = false,
+        .is_default_search_results_page = false,
+        .is_blocked = false,
+    });
+  }
+  mixed.push_back(zan::ZanHistoryFallbackEntry{
+      .url = "https://www.bilibili.com/",
+      .title = "哔哩哔哩",
+      .visit_count = 5,
+      .typed_count = 1,
+      .last_visit_us = kNow - kDayUs,
+      .is_prepopulated = false,
+      .is_default_search_results_page = false,
+      .is_blocked = false,
+  });
+  mixed.push_back(zan::ZanHistoryFallbackEntry{
+      .url = "https://github.com/AFK-surf/zan",
+      .title = "AFK-surf/zan",
+      .visit_count = 12,
+      .typed_count = 3,
+      .last_visit_us = kNow - kDayUs,
+      .is_prepopulated = false,
+      .is_default_search_results_page = false,
+      .is_blocked = false,
+  });
+  mixed.push_back(zan::ZanHistoryFallbackEntry{
+      .url = "https://x.com/home",
+      .title = "Home / X",
+      .visit_count = 4,
+      .typed_count = 0,
+      .last_visit_us = kNow - 2 * kDayUs,
+      .is_prepopulated = false,
+      .is_default_search_results_page = false,
+      .is_blocked = false,
+  });
+  mixed.push_back(zan::ZanHistoryFallbackEntry{
+      .url = "https://rare.example.org/post",
+      .title = "",
+      .visit_count = 1,
+      .typed_count = 0,
+      .last_visit_us = kNow - 40 * kDayUs,
+      .is_prepopulated = false,
+      .is_default_search_results_page = false,
+      .is_blocked = false,
+  });
+
+  const auto merged = zan::MergeTopSitesWithHistoryFallback({}, mixed, kNow);
+  assert(merged.size() == 4);
+  assert(merged[0].url == "https://www.bilibili.com/");
+  assert(merged[0].title == "哔哩哔哩");
+  assert(merged[0].subtitle == "bilibili.com");
+  assert(merged[0].category == "history");
+  assert(merged[1].url == "https://github.com/AFK-surf/zan");
+  assert(merged[2].url == "https://x.com/home");
+  assert(merged[3].url == "https://rare.example.org/post");
+  assert(merged[3].title == "rare.example.org/post");
+
+  // 4) Primary already contains bilibili.com: fallback must NOT add Bilibili
+  //    subpages, but DOES add distinct hosts (including distinct subdomains).
+  const std::vector<zan::ZanTopSiteRow> primary_with_bili = {
+      {.category = "history",
+       .title = "哔哩哔哩",
+       .url = "https://www.bilibili.com/",
+       .subtitle = "bilibili.com"},
+  };
+  mixed.push_back(zan::ZanHistoryFallbackEntry{
+      .url = "https://t.bilibili.com/",
+      .title = "动态首页",
+      .visit_count = 6,
+      .typed_count = 1,
+      .last_visit_us = kNow,
+      .is_prepopulated = false,
+      .is_default_search_results_page = false,
+      .is_blocked = false,
+  });
+  const auto merged_with_primary =
+      zan::MergeTopSitesWithHistoryFallback(primary_with_bili, mixed, kNow);
+  assert(merged_with_primary.size() == 5);
+  assert(merged_with_primary[0].url == "https://www.bilibili.com/");
+  for (size_t i = 1; i < merged_with_primary.size(); ++i) {
+    assert(zan::ExtractTopSiteHostKey(merged_with_primary[i].url) !=
+           "bilibili.com");
+  }
+  bool has_t_bili = false;
+  for (const auto& r : merged_with_primary) {
+    if (r.url == "https://t.bilibili.com/") {
+      has_t_bili = true;
+    }
+  }
+  assert(has_t_bili);
+
+  // 5) Representative selection prefers higher typed_count over shorter path
+  //    among non-root typed URLs on the same host.
+  const std::vector<zan::ZanHistoryFallbackEntry> typed_tie = {
+      {.url = "https://github.com/a",
+       .title = "Short Once",
+       .visit_count = 1,
+       .typed_count = 1,
+       .last_visit_us = kNow,
+       .is_prepopulated = false,
+       .is_default_search_results_page = false,
+       .is_blocked = false},
+      {.url = "https://github.com/AFK-surf/zan",
+       .title = "Zan Repo",
+       .visit_count = 10,
+       .typed_count = 8,
+       .last_visit_us = kNow - kDayUs,
+       .is_prepopulated = false,
+       .is_default_search_results_page = false,
+       .is_blocked = false},
+  };
+  const auto typed_pick =
+      zan::MergeTopSitesWithHistoryFallback({}, typed_tie, kNow);
+  assert(typed_pick.size() == 1);
+  assert(typed_pick[0].url == "https://github.com/AFK-surf/zan");
+
+  // 6) Blocking a site's root URL suppresses all subpages on the same host
+  //    (including mobile prefixes like `m.`), while unrelated hosts remain.
+  const std::vector<zan::ZanHistoryFallbackEntry> blocked_host_case = {
+      {.url = "https://www.bilibili.com/",
+       .title = "哔哩哔哩",
+       .visit_count = 20,
+       .typed_count = 5,
+       .last_visit_us = kNow,
+       .is_prepopulated = false,
+       .is_default_search_results_page = false,
+       .is_blocked = true},
+      {.url = "https://www.bilibili.com/video/BV1",
+       .title = "Video 1",
+       .visit_count = 15,
+       .typed_count = 0,
+       .last_visit_us = kNow,
+       .is_prepopulated = false,
+       .is_default_search_results_page = false,
+       .is_blocked = false},
+      {.url = "https://m.bilibili.com/video/BV2",
+       .title = "Mobile Video 2",
+       .visit_count = 12,
+       .typed_count = 0,
+       .last_visit_us = kNow,
+       .is_prepopulated = false,
+       .is_default_search_results_page = false,
+       .is_blocked = false},
+      {.url = "https://docs.rs/",
+       .title = "Docs.rs",
+       .visit_count = 3,
+       .typed_count = 1,
+       .last_visit_us = kNow,
+       .is_prepopulated = false,
+       .is_default_search_results_page = false,
+       .is_blocked = false},
+  };
+  const auto after_block =
+      zan::MergeTopSitesWithHistoryFallback({}, blocked_host_case, kNow);
+  assert(after_block.size() == 1);
+  assert(after_block[0].url == "https://docs.rs/");
+
+  // 7) Mobile prefix (`m.bilibili.com`) aggregates with `www.bilibili.com` into
+  //    one site row, while `t.bilibili.com` stays distinct.
+  const std::vector<zan::ZanHistoryFallbackEntry> mobile_dedup = {
+      {.url = "https://www.bilibili.com/",
+       .title = "哔哩哔哩",
+       .visit_count = 10,
+       .typed_count = 2,
+       .last_visit_us = kNow,
+       .is_prepopulated = false,
+       .is_default_search_results_page = false,
+       .is_blocked = false},
+      {.url = "https://m.bilibili.com/video/BV9",
+       .title = "Mobile Video",
+       .visit_count = 8,
+       .typed_count = 0,
+       .last_visit_us = kNow,
+       .is_prepopulated = false,
+       .is_default_search_results_page = false,
+       .is_blocked = false},
+      {.url = "https://t.bilibili.com/",
+       .title = "动态首页",
+       .visit_count = 4,
+       .typed_count = 1,
+       .last_visit_us = kNow,
+       .is_prepopulated = false,
+       .is_default_search_results_page = false,
+       .is_blocked = false},
+  };
+  const auto mobile_merged =
+      zan::MergeTopSitesWithHistoryFallback({}, mobile_dedup, kNow);
+  assert(mobile_merged.size() == 2);
+  assert(mobile_merged[0].url == "https://www.bilibili.com/");
+  assert(mobile_merged[1].url == "https://t.bilibili.com/");
+}
+
 }  // namespace
 
 int main() {
@@ -228,6 +554,8 @@ int main() {
   TestStopClobberedSuppressionOnWarmEmptyQuery();
   TestFilteringOrderingDedupAndCap();
   TestEmptyProfileAndStaleSeqRejection();
+  TestHostKeyExtractionAndEquivalence();
+  TestHistoryFallbackMergeAndAggregation();
   std::puts("OMNIBOX_TOP_SITES_POLICY_PASS");
   return 0;
 }

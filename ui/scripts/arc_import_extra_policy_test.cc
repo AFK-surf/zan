@@ -367,6 +367,126 @@ void TestMissingTerminalCategories() {
   };
   assert(missing == want);
 }
+
+void TestSegmentUsagePolicy() {
+  using namespace zan::arc;
+  const int64_t now = kUnixEpochUs + 1'765'000'000'000'000;
+
+  // TakeSegmentUsage: valid http/https, 90-day window, future <= 1 day, non-web rejected,
+  // visit_count <= 0 rejected, large visit_count clamped to 1000.
+  auto u = TakeSegmentUsage("https://www.bilibili.com/", now - 3 * kDayUs, 12, now);
+  assert(u && u->url == "https://www.bilibili.com/" && u->time_slot_us == now - 3 * kDayUs && u->visit_count == 12);
+  u = TakeSegmentUsage("http://example.org/a", now - kHistoryDays * kDayUs, 5000, now);
+  assert(u && u->url == "http://example.org/a" && u->visit_count == 1000);
+  assert(TakeSegmentUsage("https://future.test/", now + kDayUs, 1, now));
+  for (const int64_t t : {now - (kHistoryDays + 1) * kDayUs, now + 2 * kDayUs, int64_t{0}, int64_t{-1}, INT64_MIN}) {
+    assert(!TakeSegmentUsage("https://example.com/", t, 5, now));
+  }
+  for (const int64_t c : {int64_t{0}, int64_t{-1}, INT64_MIN}) {
+    assert(!TakeSegmentUsage("https://example.com/", now, c, now));
+  }
+  for (const char* bad_url : {"javascript:alert(1)", "file:///tmp/a", "chrome://settings", "about:blank", ""}) {
+    assert(!TakeSegmentUsage(bad_url, now, 3, now));
+  }
+  assert(!TakeSegmentUsage("https://example.com/", now, 3, 0));
+
+  // ComputeFallbackSegmentKey: scheme normalized to http://, host lowercased,
+  // www./m./mobile./touch. stripped, query/fragment dropped.
+  assert(ComputeFallbackSegmentKey("https://WWW.Bilibili.com/?spm=1#top") == "http://bilibili.com/");
+  assert(ComputeFallbackSegmentKey("http://m.bilibili.com/") == "http://bilibili.com/");
+  assert(ComputeFallbackSegmentKey("https://mobile.twitter.com/home?lang=en") == "http://twitter.com/home");
+  assert(ComputeFallbackSegmentKey("https://touch.facebook.com") == "http://facebook.com/");
+  assert(ComputeFallbackSegmentKey("https://t.bilibili.com/") == "http://t.bilibili.com/");
+
+  // BuildFallbackSegmentUsages: empty input -> empty; typed > untyped; high visits > low;
+  // dedup by fallback segment key; capped at kMaxFallbackSegments (50).
+  assert(BuildFallbackSegmentUsages({}).empty());
+  const std::vector<Visit> visits = {
+      {"https://untyped-high.test/", "Untyped", 90, 0, now - kDayUs},
+      {"https://www.bilibili.com/?a=1", "Bili Query", 5, 2, now - 2 * kDayUs},
+      {"https://m.bilibili.com/", "Bili Mobile", 20, 4, now - 3 * kDayUs},
+      {"https://github.com/", "GitHub", 30, 10, now - 4 * kDayUs},
+      {"https://untyped-low.test/", "Low", 2, 0, now},
+      {"https://untyped-huge.test/", "Huge", 250, 0, now - 5 * kDayUs},
+  };
+  const auto fb = BuildFallbackSegmentUsages(visits);
+  assert(fb.size() == 5);
+  // `typed > 0` prioritizes site selection, while seeded visit_count uses actual `visits` (clamped to [1, 100])
+  // so typed sites are never under-ranked relative to untyped sites.
+  assert(fb[0].url == "https://github.com/" && fb[0].visit_count == 30);
+  // m.bilibili.com (typed=4) beats www.bilibili.com/?a=1 (typed=2) and deduplicates the segment.
+  assert(fb[1].url == "https://m.bilibili.com/" && fb[1].visit_count == 20);
+  // Untyped sorted by visits descending; visit_count clamped to [1, 100].
+  assert(fb[2].url == "https://untyped-huge.test/" && fb[2].visit_count == 100);
+  assert(fb[3].url == "https://untyped-high.test/" && fb[3].visit_count == 90);
+  assert(fb[4].url == "https://untyped-low.test/" && fb[4].visit_count == 2);
+
+  std::vector<Visit> many_visits;
+  for (int i = 0; i < 80; ++i) {
+    many_visits.push_back({"https://site" + std::to_string(i) + ".example.com/", "S", i + 1, 0, now - i});
+  }
+  assert(BuildFallbackSegmentUsages(many_visits).size() == kMaxFallbackSegments);
+
+  // SelectSegmentUsagesToWrite:
+  // 1) First import: all rows admitted when URLs exist and segments don't exist yet.
+  const std::vector<SegmentUsage> source_usages = {
+      {"https://a.test/", now - 5 * kDayUs, 3},
+      {"https://a.test/", now - 2 * kDayUs, 5},
+      {"https://b.test/", now - 1 * kDayUs, 2},
+      {"https://missing-in-db.test/", now - 1 * kDayUs, 4},
+  };
+  std::set<std::string> db_urls = {"https://a.test/", "https://b.test/"};
+  std::set<std::string> db_segments;
+  auto seg_key = [](const std::string& url) { return ComputeFallbackSegmentKey(url); };
+  auto has_url = [&](const std::string& url) { return db_urls.contains(url); };
+  auto has_seg = [&](const std::string& key) { return db_segments.contains(key); };
+
+  std::map<std::string, int64_t> first_watermarks = {{"https://a.test/", 0}, {"https://b.test/", 0}};
+  const auto run1 = SelectSegmentUsagesToWrite(source_usages, first_watermarks, seg_key, has_url, has_seg);
+  assert(run1.size() == 3);  // missing-in-db.test skipped; both days of a.test + b.test admitted
+  for (const auto& r : run1) db_segments.insert(seg_key(r.url));
+
+  // 2) Second identical import: no fresh URLs and segments already exist -> 0 rows (100% idempotent).
+  const auto run2 = SelectSegmentUsagesToWrite(source_usages, {}, seg_key, has_url, has_seg);
+  assert(run2.empty());
+
+  // 3) Newer visit on a.test: only time_slot_us > prev_watermark is admitted.
+  std::vector<SegmentUsage> updated_usages = source_usages;
+  updated_usages.push_back({"https://a.test/", now, 4});
+  std::map<std::string, int64_t> incremental_watermarks = {{"https://a.test/", now - 2 * kDayUs}};
+  const auto run3 = SelectSegmentUsagesToWrite(updated_usages, incremental_watermarks, seg_key, has_url, has_seg);
+  assert(run3.size() == 1 && run3[0].url == "https://a.test/" && run3[0].time_slot_us == now);
+
+  // 4) Legacy 0.5.9 backfill: URLs already in DB, fresh_prev_watermarks empty, but segments missing.
+  //    All historical days for the missing segment must be admitted in one batch, then 0 on next run.
+  db_segments.clear();
+  const auto backfill1 = SelectSegmentUsagesToWrite(source_usages, {}, seg_key, has_url, has_seg);
+  assert(backfill1.size() == 3);
+  for (const auto& r : backfill1) db_segments.insert(seg_key(r.url));
+  const auto backfill2 = SelectSegmentUsagesToWrite(source_usages, {}, seg_key, has_url, has_seg);
+  assert(backfill2.empty());
+
+  // 5) Fallback path re-import with newer visit & higher cumulative count: passing empty watermarks
+  //    must admit 0 rows for already-existing segments so cumulative counts are never double-added.
+  const std::vector<Visit> updated_fallback_visits = {
+      {"https://a.test/", "A", 85, 10, now},
+  };
+  const auto fb_candidates = BuildFallbackSegmentUsages(updated_fallback_visits);
+  assert(fb_candidates.size() == 1 && fb_candidates[0].visit_count == 85);
+  const auto fb_reimport = SelectSegmentUsagesToWrite(fb_candidates, {}, seg_key, has_url, has_seg);
+  assert(fb_reimport.empty());
+
+  // 6) Existing segment whose representative URL changed (e.g. www.a.test -> a.test) appears in
+  //    fresh_prev_watermarks with prev_watermark == 0: must admit 0 rows (no 90-day replay).
+  db_urls.insert("https://www.a.test/");
+  const std::vector<SegmentUsage> renamed_rep_usages = {
+      {"https://www.a.test/", now - 10 * kDayUs, 4},
+      {"https://www.a.test/", now - 3 * kDayUs, 6},
+  };
+  const std::map<std::string, int64_t> zero_watermark = {{"https://www.a.test/", 0}};
+  const auto renamed_rep_out = SelectSegmentUsagesToWrite(renamed_rep_usages, zero_watermark, seg_key, has_url, has_seg);
+  assert(renamed_rep_out.empty());
+}
 }  // namespace
 
 int main() {
@@ -378,5 +498,6 @@ int main() {
   TestVisitWatermark();
   TestPreviewAndOutcome();
   TestMissingTerminalCategories();
+  TestSegmentUsagePolicy();
   std::puts("arc_import_extra_policy_test: all assertions passed");
 }

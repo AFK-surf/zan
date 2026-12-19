@@ -26,6 +26,7 @@
 #include "chrome/browser/browser_process.h"
 #include "chrome/browser/extensions/updater/extension_updater.h"
 #include "chrome/browser/history/history_service_factory.h"
+#include "chrome/browser/history/top_sites_factory.h"
 #include "chrome/browser/profiles/profile.h"
 #include "chrome/browser/shell_integration.h"
 #include "chrome/browser/ui/zan/zan_arc_import.h"
@@ -43,8 +44,11 @@
 #include "chrome/browser/ui/zan/zan_arc_import_site_permissions.h"
 #include "chrome/browser/ui/zan/zan_shared_store.h"
 #include "components/history/core/browser/history_backend.h"
+#include "components/history/core/browser/history_database.h"
+#include "components/history/core/browser/history_db_task.h"
 #include "components/history/core/browser/history_service.h"
 #include "components/history/core/browser/history_types.h"
+#include "components/history/core/browser/top_sites.h"
 #include "components/history/core/browser/url_row.h"
 #include "components/keyed_service/core/service_access_type.h"
 #include "components/version_info/version_info.h"
@@ -65,6 +69,7 @@ namespace zan {
 // What a worker read off Arc's files for one category, handed to the UI thread to store.
 struct ZanArcImport::Read {
   history::URLRows rows;
+  std::vector<arc::SegmentUsage> segment_usages;
   std::string error;
 };
 
@@ -96,6 +101,13 @@ constexpr base::cstring_view kHistorySql =
 constexpr base::cstring_view kHistoryCountSql =
     "SELECT COUNT(*) FROM urls WHERE hidden = 0 AND last_visit_time >= ? AND "
     "(url LIKE 'http://%' OR url LIKE 'https://%')";
+constexpr base::cstring_view kSegmentUsageSql =
+    "SELECT u.url, su.time_slot, su.visit_count "
+    "FROM segment_usage su "
+    "JOIN segments s ON s.id = su.segment_id "
+    "JOIN urls u ON u.id = s.url_id "
+    "WHERE u.hidden = 0 AND su.time_slot >= ? AND su.visit_count > 0 "
+    "ORDER BY su.time_slot DESC";
 int64_t NowUs() {
   return base::Time::Now().ToDeltaSinceWindowsEpoch().InMicroseconds();
 }
@@ -209,18 +221,64 @@ std::unique_ptr<ZanArcImport::Read> ReadHistory(const arc::BrowserSource* source
         source->has_arc_proprietary && profile_dir.empty() ? ArcProfiles(user_data)
                                                            : std::vector<std::string>{profile_dir};
     for (const std::string& dir : profiles) {
-      size_t kept = 0, seen = 0;
-      const bool ok =
-          Query(SourceProfilePath(user_data, dir).Append(FILE_PATH_LITERAL("History")), kHistorySql,
-                now - arc::kHistoryDays * arc::kDayUs, [&](sql::Statement& s) {
-                  const std::string url = s.ColumnString(0), title = s.ColumnString(1);
-                  if (auto v = arc::TakeVisit(url, title, s.ColumnInt64(2), s.ColumnInt64(3), s.ColumnInt64(4), now)) {
-                    visits.push_back(std::move(*v));
-                    ++kept;
+      const base::FilePath history_db = SourceProfilePath(user_data, dir).Append(FILE_PATH_LITERAL("History"));
+      const int64_t since = now - arc::kHistoryDays * arc::kDayUs;
+      std::vector<arc::Visit> profile_visits;
+      std::vector<arc::SegmentUsage> profile_segments;
+      const OpenDbStatus st = OpenArcDatabase(
+          history_db, "History", /*max_bytes=*/0, [&](sql::Database& db) -> arc::QueryResult {
+            profile_visits.clear();
+            profile_segments.clear();
+            sql::Statement s(db.GetUniqueStatement(kHistorySql));
+            if (!s.is_valid()) return {false, 0, 0};
+            s.BindInt64(0, since);
+            size_t kept = 0, seen = 0;
+            bool capped = false;
+            while (s.Step()) {
+              ++seen;
+              const std::string url = s.ColumnString(0), title = s.ColumnString(1);
+              if (auto v = arc::TakeVisit(url, title, s.ColumnInt64(2), s.ColumnInt64(3), s.ColumnInt64(4), now)) {
+                profile_visits.push_back(std::move(*v));
+                ++kept;
+              }
+              if (kept >= arc::kMaxHistory || seen >= arc::kMaxHistoryRowsRead) {
+                capped = true;
+                break;
+              }
+            }
+            if (!capped && !s.Succeeded()) return {false, seen, 0};
+            // Best-effort in the same DB handle / hot-journal copy: older or minimal databases without
+            // `segments`/`segment_usage` fall back to synthesizing segments from `urls`.
+            if (read->segment_usages.size() < arc::kMaxSegmentUsages && db.DoesTableExist("segments") &&
+                db.DoesTableExist("segment_usage")) {
+              sql::Statement seg_s(db.GetUniqueStatement(kSegmentUsageSql));
+              if (seg_s.is_valid()) {
+                seg_s.BindInt64(0, since);
+                size_t seg_seen = 0;
+                while (seg_s.Step()) {
+                  if (auto u = arc::TakeSegmentUsage(seg_s.ColumnString(0), seg_s.ColumnInt64(1), seg_s.ColumnInt64(2),
+                                                     now)) {
+                    const GURL gurl(u->url);
+                    if (gurl.is_valid()) {
+                      u->url = gurl.spec();
+                      profile_segments.push_back(std::move(*u));
+                    }
                   }
-                  return kept < arc::kMaxHistory && ++seen < arc::kMaxHistoryRowsRead;
-                });
-      if (!ok) read->error = "history_read_failed";
+                  if (read->segment_usages.size() + profile_segments.size() >= arc::kMaxSegmentUsages ||
+                      ++seg_seen >= arc::kMaxSegmentUsageRowsRead) {
+                    break;
+                  }
+                }
+              }
+            }
+            return {true, seen, 0};
+          });
+      if (st != OpenDbStatus::kOk) {
+        read->error = "history_read_failed";
+      } else {
+        for (arc::Visit& v : profile_visits) visits.push_back(std::move(v));
+        for (arc::SegmentUsage& u : profile_segments) read->segment_usages.push_back(std::move(u));
+      }
     }
   }
   std::stable_sort(visits.begin(), visits.end(),
@@ -240,35 +298,118 @@ std::unique_ptr<ZanArcImport::Read> ReadHistory(const arc::BrowserSource* source
   return read;
 }
 
-// One serialized task per import. The visits table (not urls.last_visit_time,
+// One serialized DB task per import. The visits table (not urls.last_visit_time,
 // which AddPagesWithDetails leaves unchanged for existing URLs) is authoritative.
-void WriteHistory(std::unique_ptr<ZanArcImport::Read> read,
-                  base::ScopedClosureRunner on_drop,
-                  base::OnceCallback<void(int, std::string)> done,
-                  history::HistoryBackend* backend,
-                  history::URLDatabase* db) {
-  on_drop.ReplaceClosure({});  // The task started. Only done can now post a result.
-  if (!db || !backend) {
-    std::move(done).Run(0, "history_unavailable");
-    return;
-  }
-  auto latest = [backend](const history::URLRow& row) -> std::optional<base::Time> {
-    auto result = backend->GetMostRecentVisitsForGurl(row.url(), 1, history::VisitQuery404sPolicy::kInclude404s);
-    if (!result.success) {
-      history::URLRow existing;
-      if (backend->GetURL(row.url(), &existing)) return std::nullopt;
-      return base::Time();
+// Also seeds `segments` + `segment_usage` so TopSites reflects imported history immediately.
+class ImportHistoryDBTask : public history::HistoryDBTask {
+ public:
+  ImportHistoryDBTask(std::unique_ptr<ZanArcImport::Read> read,
+                      base::ScopedClosureRunner on_drop,
+                      base::OnceCallback<void(int, bool, std::string)> done)
+      : read_(std::move(read)), on_drop_(std::move(on_drop)), done_(std::move(done)) {}
+
+  ~ImportHistoryDBTask() override = default;
+
+  bool RunOnDBThread(history::HistoryBackend* backend, history::HistoryDatabase* db) override {
+    if (!backend || !db) {
+      error_ = "history_unavailable";
+      return true;
     }
-    return result.visits.empty() ? base::Time() : result.visits.front().visit_time;
-  };
-  const int count = arc::ImportVisits(
-      read->rows, latest,
-      [backend](const history::URLRows& fresh) {
-        backend->AddPagesWithDetails(fresh, history::SOURCE_OS_MIGRATION_IMPORTED);
-      },
-      read->error);
-  std::move(done).Run(count, std::move(read->error));
-}
+    auto latest = [backend](const history::URLRow& row) -> std::optional<base::Time> {
+      auto result = backend->GetMostRecentVisitsForGurl(row.url(), 1, history::VisitQuery404sPolicy::kInclude404s);
+      if (!result.success) {
+        history::URLRow existing;
+        if (backend->GetURL(row.url(), &existing)) return std::nullopt;
+        return base::Time();
+      }
+      return result.visits.empty() ? base::Time() : result.visits.front().visit_time;
+    };
+    std::map<std::string, int64_t> fresh_prev_watermarks;
+    bool wrote_fresh = false;
+    count_ = arc::ImportVisits(
+        read_->rows, latest,
+        [backend, &wrote_fresh](const history::URLRows& fresh) {
+          wrote_fresh = !fresh.empty();
+          backend->AddPagesWithDetails(fresh, history::SOURCE_OS_MIGRATION_IMPORTED);
+        },
+        read_->error,
+        [&](const history::URLRow& row, base::Time prev_time) {
+          const int64_t prev_us = prev_time.is_null() ? 0 : prev_time.ToDeltaSinceWindowsEpoch().InMicroseconds();
+          fresh_prev_watermarks.emplace(row.url().spec(), prev_us);
+        });
+    error_ = std::move(read_->error);
+
+    auto write_segment_usages = [&](const std::vector<arc::SegmentUsage>& candidates,
+                                    const std::map<std::string, int64_t>& watermarks) {
+      const std::vector<arc::SegmentUsage> to_write = arc::SelectSegmentUsagesToWrite(
+          candidates, watermarks,
+          [db](const std::string& url_str) { return db->ComputeSegmentName(GURL(url_str)); },
+          [db](const std::string& url_str) { return db->GetRowForURL(GURL(url_str), nullptr) != 0; },
+          [db](const std::string& seg_name) { return db->GetSegmentNamed(seg_name) != 0; });
+      for (const arc::SegmentUsage& u : to_write) {
+        const GURL url(u.url);
+        const history::URLID url_id = db->GetRowForURL(url, nullptr);
+        if (!url_id) continue;
+        const std::string seg_name = db->ComputeSegmentName(url);
+        if (seg_name.empty()) continue;
+        history::SegmentID seg_id = db->GetSegmentNamed(seg_name);
+        if (!seg_id) seg_id = db->CreateSegment(url_id, seg_name);
+        if (seg_id && db->UpdateSegmentVisitCount(seg_id, TimeOf(u.time_slot_us), u.visit_count)) {
+          ++seeded_segments_;
+        }
+      }
+    };
+
+    std::set<std::string> covered_segments;
+    if (!read_->segment_usages.empty()) {
+      write_segment_usages(read_->segment_usages, fresh_prev_watermarks);
+      for (const arc::SegmentUsage& u : read_->segment_usages) {
+        const std::string seg_name = db->ComputeSegmentName(GURL(u.url));
+        if (!seg_name.empty() && db->GetSegmentNamed(seg_name) != 0) {
+          covered_segments.insert(seg_name);
+        }
+      }
+    }
+    // Synthesize fallback segments when the source had none (Firefox/Zen/Safari or minimal Chromium)
+    // or fewer than 8 distinct segments (e.g. link-click-heavy profiles). Passing empty watermarks ensures
+    // fallback rows only backfill segments missing from `db` and never double-count existing segments.
+    if (covered_segments.size() < 8 && !read_->rows.empty()) {
+      std::vector<arc::Visit> all_visits;
+      all_visits.reserve(read_->rows.size());
+      for (const history::URLRow& row : read_->rows) {
+        all_visits.push_back(arc::Visit{
+            row.url().spec(),
+            base::UTF16ToUTF8(row.title()),
+            row.visit_count(),
+            row.typed_count(),
+            row.last_visit().ToDeltaSinceWindowsEpoch().InMicroseconds(),
+        });
+      }
+      const std::map<std::string, int64_t> empty_watermarks;
+      write_segment_usages(arc::BuildFallbackSegmentUsages(all_visits), empty_watermarks);
+    }
+
+    // HistoryBackend::ScheduleCommit() is private; an empty AddPagesWithDetails() call schedules the
+    // background SQLite transaction commit when this run only backfilled segments.
+    if (!wrote_fresh && seeded_segments_ > 0) {
+      backend->AddPagesWithDetails({}, history::SOURCE_OS_MIGRATION_IMPORTED);
+    }
+    return true;
+  }
+
+  void DoneRunOnMainThread() override {
+    on_drop_.ReplaceClosure({});
+    std::move(done_).Run(count_, seeded_segments_ > 0, std::move(error_));
+  }
+
+ private:
+  std::unique_ptr<ZanArcImport::Read> read_;
+  base::ScopedClosureRunner on_drop_;
+  base::OnceCallback<void(int, bool, std::string)> done_;
+  int count_ = 0;
+  int seeded_segments_ = 0;
+  std::string error_;
+};
 
 bool HasRegularFile(const base::FilePath& path) {
   return !path.empty() && !base::IsLink(path) && base::PathExists(path);
@@ -564,6 +705,8 @@ void ZanArcImport::Begin(const arc::Kinds& kinds,
                          bool addresses,
                          bool form_history,
                          bool open_tabs) {
+  history_weak_factory_.InvalidateWeakPtrs();
+  history_task_tracker_.TryCancelAll();
   progress_.clear();
   imported_site_origins_.clear();
   history_ = history;
@@ -654,33 +797,40 @@ void ZanArcImport::AfterCore(ReplyCallback reply, bool ok, const base::Value& re
   }
   core_error_ = result.is_dict() ? std::string() : error;  // (then nothing more is read)
   if (!history_) return Secrets();
-  if (!result.is_dict()) return Stored(0, error);
-  if (!run_profile_ || run_profile_->ShutdownStarted()) return Stored(0, "profile_not_ready");
+  if (!result.is_dict()) return Stored(0, false, error);
+  if (!run_profile_ || run_profile_->ShutdownStarted()) return Stored(0, false, "profile_not_ready");
   SetProgress("history", "running");
   if (!base::ThreadPool::PostTaskAndReplyWithResult(
           FROM_HERE, {base::MayBlock(), base::TaskPriority::USER_VISIBLE, base::TaskShutdownBehavior::SKIP_ON_SHUTDOWN},
           base::BindOnce(&ReadHistory, run_source_.get(), run_root_, run_profile_dir_),
           base::BindOnce(&ZanArcImport::Store, weak_factory_.GetWeakPtr()))) {
-    Stored(0, "history_unavailable");
+    Stored(0, false, "history_unavailable");
   }
 }
 
 void ZanArcImport::Store(std::unique_ptr<Read> read) {
-  if (!run_profile_ || run_profile_->ShutdownStarted()) return Stored(0, "profile_not_ready");
-  if (read->rows.empty()) return Stored(0, read->error);
+  if (!run_profile_ || run_profile_->ShutdownStarted()) return Stored(0, false, "profile_not_ready");
+  if (read->rows.empty() && read->segment_usages.empty()) return Stored(0, false, read->error);
   auto* service = HistoryServiceFactory::GetForProfile(run_profile_.get(), ServiceAccessType::EXPLICIT_ACCESS);
-  if (!service) return Stored(0, "history_unavailable");
+  if (!service) return Stored(0, false, "history_unavailable");
   service->EnsureBackendInitScheduled();
   // The backend can destroy the queued task without running it. Both paths
-  // post to the UI sequence and the window's WeakPtr cancels either callback.
-  base::ScopedClosureRunner on_drop(base::BindPostTaskToCurrentDefault(
-      base::BindOnce(&ZanArcImport::Stored, weak_factory_.GetWeakPtr(), 0, std::string("history_unavailable"))));
-  service->ScheduleDBTaskForUI(base::BindOnce(
-      &WriteHistory, std::move(read), std::move(on_drop),
-      base::BindPostTaskToCurrentDefault(base::BindOnce(&ZanArcImport::Stored, weak_factory_.GetWeakPtr()))));
+  // deliver on the UI sequence and `history_weak_factory_` invalidates canceled runs.
+  base::ScopedClosureRunner on_drop(base::BindPostTaskToCurrentDefault(base::BindOnce(
+      &ZanArcImport::Stored, history_weak_factory_.GetWeakPtr(), 0, false, std::string("history_unavailable"))));
+  service->ScheduleDBTask(
+      FROM_HERE,
+      std::make_unique<ImportHistoryDBTask>(std::move(read), std::move(on_drop),
+                                            base::BindOnce(&ZanArcImport::Stored, history_weak_factory_.GetWeakPtr())),
+      &history_task_tracker_);
 }
 
-void ZanArcImport::Stored(int count, std::string error) {
+void ZanArcImport::Stored(int count, bool refresh_top_sites, std::string error) {
+  if ((count > 0 || refresh_top_sites) && run_profile_ && !run_profile_->ShutdownStarted()) {
+    if (scoped_refptr<history::TopSites> top_sites = TopSitesFactory::GetForProfile(run_profile_.get())) {
+      top_sites->SyncWithHistory();
+    }
+  }
   SetProgress("history", error.empty() ? "done" : "error", count, error);
   Secrets();
 }

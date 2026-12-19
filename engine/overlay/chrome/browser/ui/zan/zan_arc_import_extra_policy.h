@@ -19,6 +19,9 @@ namespace zan::arc {
 
 inline constexpr size_t kMaxHistory = 5000;
 inline constexpr size_t kMaxHistoryRowsRead = 200'000;
+inline constexpr size_t kMaxSegmentUsages = 5000;
+inline constexpr size_t kMaxSegmentUsageRowsRead = 50'000;
+inline constexpr size_t kMaxFallbackSegments = 50;
 inline constexpr int64_t kHistoryDays = 90;  // what Chromium's history keeps (older visits are dropped on add)
 inline constexpr size_t kMaxExtensions = 200;
 inline constexpr size_t kMaxExtensionInstalls = 50;
@@ -166,6 +169,127 @@ inline std::optional<Visit> TakeVisit(std::string_view url,
                static_cast<int>(std::clamp<int64_t>(typed, 0, 1'000'000)), time_us};
 }
 
+struct SegmentUsage {
+  std::string url;
+  int64_t time_slot_us = 0;  // µs since 1601-01-01
+  int visit_count = 1;
+};
+
+// A row of a Chromium source's `segment_usage` table Zan keeps: http(s), within kHistoryDays and not after tomorrow,
+// with a positive visit count clamped to [1, 1000].
+inline std::optional<SegmentUsage> TakeSegmentUsage(std::string_view url,
+                                                    int64_t time_slot_us,
+                                                    int64_t visit_count,
+                                                    int64_t now_us) {
+  const std::string safe = SafeUrl(std::string(url));
+  if (safe.empty() || now_us <= kUnixEpochUs || time_slot_us < now_us - kHistoryDays * kDayUs ||
+      time_slot_us > now_us + kDayUs || visit_count <= 0) {
+    return std::nullopt;
+  }
+  return SegmentUsage{safe, time_slot_us, static_cast<int>(std::clamp<int64_t>(visit_count, 1, 1000))};
+}
+
+// Lightweight dedup key mirroring Chromium's SegmentDatabase::ComputeSegmentName:
+// normalizes scheme to `http://`, lowercases host, strips leading `www.`/`m.`/`mobile.`/`touch.`,
+// and drops `?query` and `#fragment`.
+inline std::string ComputeFallbackSegmentKey(std::string_view url) {
+  const size_t sep = url.find("://");
+  if (sep == std::string_view::npos) return Lower(url);
+  std::string_view rest = url.substr(sep + 3);
+  if (const size_t cut = rest.find_first_of("?#"); cut != std::string_view::npos) {
+    rest = rest.substr(0, cut);
+  }
+  const size_t slash = rest.find('/');
+  std::string host = Lower(slash == std::string_view::npos ? rest : rest.substr(0, slash));
+  const std::string_view path = slash == std::string_view::npos ? std::string_view("/") : rest.substr(slash);
+  for (std::string_view prefix : {"www.", "mobile.", "touch.", "m."}) {
+    if (host.size() > prefix.size() && host.starts_with(prefix)) {
+      host.erase(0, prefix.size());
+      break;
+    }
+  }
+  if (host.empty()) return "";
+  std::string key = "http://";
+  key.append(host);
+  key.append(path);
+  return key;
+}
+
+// Synthesizes top segment usages from imported visits for Firefox / Zen / Safari
+// or Chromium sources whose `segments`/`segment_usage` tables are absent or empty.
+inline std::vector<SegmentUsage> BuildFallbackSegmentUsages(const std::vector<Visit>& visits,
+                                                            size_t max_sites = kMaxFallbackSegments) {
+  std::vector<SegmentUsage> out;
+  if (visits.empty() || max_sites == 0) return out;
+  std::vector<const Visit*> ranked;
+  ranked.reserve(visits.size());
+  for (const Visit& v : visits) ranked.push_back(&v);
+  std::sort(ranked.begin(), ranked.end(), [](const Visit* a, const Visit* b) {
+    const bool a_typed = a->typed > 0, b_typed = b->typed > 0;
+    if (a_typed != b_typed) return a_typed;
+    if (a->typed != b->typed) return a->typed > b->typed;
+    if (a->visits != b->visits) return a->visits > b->visits;
+    if (a->time_us != b->time_us) return a->time_us > b->time_us;
+    return a->url < b->url;
+  });
+  std::set<std::string> seen_keys;
+  out.reserve(std::min(ranked.size(), max_sites));
+  for (const Visit* v : ranked) {
+    const std::string key = ComputeFallbackSegmentKey(v->url);
+    if (key.empty() || !seen_keys.insert(key).second) continue;
+    // `typed > 0` already prioritized site selection above; seed with actual visit count so typed sites are not
+    // under-ranked relative to untyped sites with higher visit counts.
+    const int count = std::clamp(v->visits, 1, 100);
+    out.push_back(SegmentUsage{v->url, v->time_us, count});
+    if (out.size() >= max_sites) break;
+  }
+  return out;
+}
+
+// Decides whether a single segment_usage row should be written without double-counting:
+// - URL must exist in the target DB (needed to create/link a segment);
+// - If the segment does not exist yet in the target DB, allow all historical rows for it (handles both first import
+//   and legacy-import backfill where `urls` were imported without `segments`);
+// - Otherwise, only allow rows for URLs newly advanced in this run whose pre-write watermark was strictly positive
+//   and whose `time_slot_us` is strictly after that watermark (prevents replaying 90 days if a segment's
+//   representative URL changed and appears with `prev_watermark == 0`).
+inline bool ShouldImportSegmentUsage(const SegmentUsage& usage,
+                                     const std::map<std::string, int64_t>& fresh_prev_watermarks,
+                                     bool url_exists_in_db,
+                                     bool segment_already_exists) {
+  if (!url_exists_in_db) return false;
+  if (!segment_already_exists) return true;
+  const auto it = fresh_prev_watermarks.find(usage.url);
+  if (it == fresh_prev_watermarks.end()) return false;
+  return it->second > 0 && usage.time_slot_us > it->second;
+}
+
+// Batch filter that snapshots initial URL and segment existence BEFORE any writes, so all historical days of a
+// missing segment are admitted in the same run while repeated runs remain 100% idempotent.
+template <class SegmentKeyFn, class HasUrlFn, class HasSegmentFn>
+std::vector<SegmentUsage> SelectSegmentUsagesToWrite(const std::vector<SegmentUsage>& usages,
+                                                     const std::map<std::string, int64_t>& fresh_prev_watermarks,
+                                                     SegmentKeyFn segment_key,
+                                                     HasUrlFn has_url,
+                                                     HasSegmentFn has_segment) {
+  std::map<std::string, bool> url_exists_cache;
+  std::map<std::string, bool> initial_segment_exists;
+  std::vector<SegmentUsage> selected;
+  for (const SegmentUsage& u : usages) {
+    auto [url_it, url_inserted] = url_exists_cache.emplace(u.url, false);
+    if (url_inserted) url_it->second = has_url(u.url);
+    if (!url_it->second) continue;
+    const std::string key = segment_key(u.url);
+    if (key.empty()) continue;
+    auto [seg_it, seg_inserted] = initial_segment_exists.emplace(key, false);
+    if (seg_inserted) seg_it->second = has_segment(key);
+    if (ShouldImportSegmentUsage(u, fresh_prev_watermarks, url_it->second, seg_it->second)) {
+      selected.push_back(u);
+    }
+  }
+  return selected;
+}
+
 // Only JSON booleans count. Preserve the five original defaults for old callers.
 struct Selection {
   Kinds core;
@@ -219,15 +343,17 @@ bool ReadWithFallback(Run run, Copy copy) {
 
 // The target's most recent visit is the persistent per-URL watermark. Read it and
 // verify new visits on the same history sequence as the write, across windows.
-template <class Rows, class Latest, class Write>
-int ImportVisits(const Rows& rows, Latest latest, Write write, std::string& error) {
+template <class Rows, class Latest, class Write, class OnFresh>
+int ImportVisits(const Rows& rows, Latest latest, Write write, std::string& error, OnFresh on_fresh) {
   Rows fresh;
   for (const auto& row : rows) {
     const auto time = latest(row);
     if (!time)
       error = "history_lookup_failed";
-    else if (*time < row.last_visit())
+    else if (*time < row.last_visit()) {
+      on_fresh(row, *time);
       fresh.push_back(row);
+    }
   }
   if (fresh.empty()) return 0;
   write(fresh);
@@ -239,6 +365,11 @@ int ImportVisits(const Rows& rows, Latest latest, Write write, std::string& erro
       error = "history_write_failed";
   }
   return count;
+}
+
+template <class Rows, class Latest, class Write>
+int ImportVisits(const Rows& rows, Latest latest, Write write, std::string& error) {
+  return ImportVisits(rows, std::move(latest), std::move(write), error, [](const auto&, const auto&) {});
 }
 
 // Bound manifest and locale reads across all profiles and both preference files.
