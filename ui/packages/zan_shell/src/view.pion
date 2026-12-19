@@ -1703,6 +1703,7 @@ fn build_sidebar_context_menu(
   menu_opener : signals::Ref[Option[(view::NodeId, Bool)]],
   dismiss : (Bool) -> Unit,
   library_opener : signals::Ref[Option[(view::NodeId, Bool)]],
+  open_space_icon_picker : (String) -> Unit,
 ) -> Unit {
   build_context_menu_surface(root, store,
     fn() { if store.popup.presented.get() { "" } else { store.context_menu_kind.get() } }, fn() { store.context_menu_target_id.get() },
@@ -1748,7 +1749,7 @@ fn build_sidebar_context_menu(
       library_opener.v = None
       store.library_section.set("spaces")
       zan_library_open(store)
-    })
+    }, open_space_icon_picker)
 
     // 5b. App menu (Zen's `...`): the browser's own commands, each with the shortcut it really has.
     // A keyboard menu: the arrows move along its rows, Escape closes it, and so does the
@@ -2367,6 +2368,7 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
   lg::provide_dark_by(root, fn() { Some((spaced.dark)()) })
   let controls_opener : signals::Ref[Option[(view::NodeId, Bool)]] = ui::ref_new(None)
   let address_cap : signals::Ref[Option[(view::NodeId, Bool)]] = ui::ref_new(None)
+  let space_icon_view : signals::Ref[Option[view::NodeId]] = ui::ref_new(None)
   let base_hooks = shell_ui::ShellHostHooks::empty()
   let hooks = shell_ui::ShellHostHooks::{
     ..base_hooks,
@@ -2570,6 +2572,12 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
         })
       }),
     }),
+    on_space_icon_view: Some(fn(icon : view::View) -> Unit {
+      space_icon_view.v = Some(icon.id())
+    }),
+    space_icon_picker_open: Some(fn() {
+      store.space_edit.place.get() == "sidebar" && store.space_edit.picker.get() != 0
+    }),
   }
   // (the recent downloads lifted over the sidebar while the pointer rests on the foot's Library: downloads_view.pion; in
   // the Space's own appearance, as the foot it lies over)
@@ -2725,7 +2733,32 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
       button.ask_focus(visible=visible) |> ignore
     }
   }
-  build_sidebar_context_menu(root, store, menu_opener, dismiss_context_menu, library_opener)
+  // Sidebar Space icon picker popover (opened from Space menu "Change Icon…"), anchored below the Space header icon.
+  let icon_picker_layer = root.box(fn(b : view::View) -> Unit {
+    let _ = b.over_at(view::Live::By(fn() { (Some(0.0), Some(0.0), Some(trailing_seam()), Some(0.0)) })).points(view::Live::Is(false)).stacked(view::Live::Is(49))
+  })
+  let se = store.space_edit
+  cs_icon_picker(icon_picker_layer, se.menu_at, se.picker, se.emoji_query, fn() { se.icon.get() }, fn(icon : String) { zan_space_edit_pick(store, icon) },
+    fn() { zan_space_edit_picker_close(store) }, on=fn() { se.place.get() == "sidebar" })
+  root.reacts(fn() { zan_effective_space_id(store.snapshot.get()) }, fn(_) { zan_space_edit_drop(store, "sidebar") }, at_start=false)
+  root.reacts(fn() { store.library_open.get() }, fn(open) { if open { zan_space_edit_drop(store, "sidebar") } }, at_start=false)
+  root.owns(fn() { zan_space_edit_drop(store, "sidebar") }) |> ignore
+  let open_space_icon_picker = fn(sid : String) -> Unit {
+    if sid == "" || !zan_space_can_edit(store, sid) { return }
+    match space_icon_view.v {
+      Some(id) => match root.tree.view_of(id) {
+        Some(anchor) => cs_hang(icon_picker_layer, anchor, se.menu_at, fn() {
+          // (clear the 36pt Space header pill surrounding the 16pt icon square by 4pt)
+          let (ax, ay, up) = se.menu_at.untracked()
+          se.menu_at.set((ax, ay + 8.0, up))
+          zan_space_edit_open(store, "sidebar", sid, SPACE_EDIT_ICON)
+        }, up_h=CS_PICKER_H)
+        None => { se.menu_at.set((16.0, 120.0, false)); zan_space_edit_open(store, "sidebar", sid, SPACE_EDIT_ICON) }
+      }
+      None => { se.menu_at.set((16.0, 120.0, false)); zan_space_edit_open(store, "sidebar", sid, SPACE_EDIT_ICON) }
+    }
+  }
+  build_sidebar_context_menu(root, store, menu_opener, dismiss_context_menu, library_opener, open_space_icon_picker)
   // Draw above the rows without changing their clipping or hit targets. On
   // macOS the host rounds its own layer and sends no radii to the sidebar.
   let rim_radii = fn() -> (Double, Double) {

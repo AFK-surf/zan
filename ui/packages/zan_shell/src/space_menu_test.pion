@@ -418,3 +418,148 @@ test "space menu: Rename… opens inline Space header editor with selected text 
     t.dispose()
   })
 }
+
+fn smx_icon_snapshot(caps~ : Bool = true, icon~ : String = "🪐", profile_id~ : String = "Default", dark~ : Bool = false) -> SidebarSnapshot {
+  let hc = if caps { "\"hostCaps\":{\"updateSpaceV1\":true}," } else { "" }
+  let ic = if icon == "" { "" } else { ",\"icon\":\"" + icon + "\"" }
+  parse_snapshot_json(
+    "{\"windowId\":\"w-smx-icon\",\"darkMode\":\{dark},\{hc}\"activeProfileId\":\"Default\",\"activeSpaceId\":\"s0\",\"activeTabId\":1," +
+    "\"spaces\":[{\"id\":\"s0\",\"name\":\"Work\",\"profileId\":\"\{profile_id}\"\{ic}},{\"id\":\"s1\",\"name\":\"Home\",\"profileId\":\"Default\"}]," +
+    "\"profiles\":[{\"id\":\"Default\",\"name\":\"Personal\",\"active\":true},{\"id\":\"Other\",\"name\":\"Studio\",\"active\":false}]," +
+    "\"folders\":[],\"tabs\":[{\"id\":1,\"title\":\"Alpha\",\"url\":\"https://alpha.test/\",\"spaceId\":\"s0\"}]}",
+  )
+}
+
+test "space menu: Change Icon… is gated by zan_space_can_edit" {
+  with_zan_test_globals(fn() {
+    // 1. Without hostCaps.updateSpaceV1: hidden.
+    let s_no_cap = SidebarStore::new(5610, fn(_, _) { () }, fn(_, _, _, _) { () })
+    s_no_cap.apply_snapshot(smx_icon_snapshot(caps=false))
+    let t1 = ui::Tester::tree(fn(root : view::View) -> Unit { build_sidebar_view(root, s_no_cap) }, w=240.0, h=720.0, theme=lg::ui_theme)
+    t1.draw()
+    let _ = smx_open(t1, s_no_cap)
+    debug_assert(t1.query(view::Role::Button, label="Change Icon…") is None, "hidden without updateSpaceV1")
+    t1.dispose()
+
+    // 2. Space belongs to another Profile: hidden even with updateSpaceV1.
+    let s_other = SidebarStore::new(5611, fn(_, _) { () }, fn(_, _, _, _) { () })
+    s_other.apply_snapshot(smx_icon_snapshot(caps=true, profile_id="Other"))
+    let t2 = ui::Tester::tree(fn(root : view::View) -> Unit { build_sidebar_view(root, s_other) }, w=240.0, h=720.0, theme=lg::ui_theme)
+    t2.draw()
+    let _ = smx_open(t2, s_other)
+    debug_assert(t2.query(view::Role::Button, label="Change Icon…") is None, "hidden for another profile's Space")
+    t2.dispose()
+
+    // 3. Editable Space: shown.
+    let s_ok = SidebarStore::new(5612, fn(_, _) { () }, fn(_, _, _, _) { () })
+    s_ok.apply_snapshot(smx_icon_snapshot(caps=true))
+    let t3 = ui::Tester::tree(fn(root : view::View) -> Unit { build_sidebar_view(root, s_ok) }, w=240.0, h=720.0, theme=lg::ui_theme)
+    t3.draw()
+    let _ = smx_open(t3, s_ok)
+    debug_assert(t3.query(view::Role::Button, label="Change Icon…") is Some(_), "shown for editable Space")
+    t3.dispose()
+  })
+}
+
+test "space menu: Change Icon… switches chevron back to Space icon, opens icon picker below it, saves on pick, and dismisses cleanly" {
+  with_zan_test_globals(fn() {
+    for w in [240.0, 200.0] {
+      for dark in [false, true] {
+        lg::set_dark(Some(dark))
+        let calls : Array[String] = []
+        let store = SidebarStore::new(5620, fn(m : String, p : String) { if m != "setFrameColor" && m != "setAddressAnchor" { calls.push(m + ":" + p) } }, fn(_, _, _, _) { () })
+        store.apply_snapshot(smx_icon_snapshot(caps=true, icon="🪐", dark=dark))
+        let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_sidebar_view(root, store) }, w=w, h=640.0, theme=lg::ui_theme, fanout_limit=64)
+        t.run_for(300.0)
+
+        // Hover Space header -> chevron replaces emoji and `...` appears.
+        let (hx, hy, _, hh) = sh_head(t)
+        t.move_to(hx + 60.0, hy + hh / 2.0)
+        t.run_for(300.0)
+        let (chev_s, chev_g) = sh_square(t)
+        debug_assert(chev_s > 0x80L && chev_g < 0x10L, "hovered header shows chevron before menu (shape \{chev_s}, glyph \{chev_g})")
+
+        // Click `...` -> Space menu opens; click `Change Icon…`.
+        t.click(view::Role::Button, label="Space Options for Work")
+        t.run_for(300.0)
+        debug_assert(store.context_menu_kind.get() == "space", "Space menu open")
+        t.click(view::Role::Button, label="Change Icon…")
+        t.run_for(300.0)
+
+        // Menu closed, Space icon picker open below header icon, chevron switched back to Space's emoji icon.
+        debug_assert(store.context_menu_kind.get() == "", "Space menu closed")
+        debug_assert(store.space_edit.place.get() == "sidebar" && store.space_edit.picker.get() == 1, "sidebar icon picker open")
+        let picker_r = t.get(view::Role::Dialog, label="Space Icon").rect
+        debug_assert(picker_r.1 >= hy + hh / 2.0, "popover anchors below Space header icon (py=\{picker_r.1}, header=\{hy}..\{hy + hh})")
+        debug_assert(picker_r.0 >= 4.0 && picker_r.0 + picker_r.2 <= w - 4.0 + 0.01, "popover inside sidebar width \{w}")
+        let (open_s, open_g) = {
+          let inside = fn(x : Double, y : Double) { x >= hx && x <= hx + 30.0 && y >= hy && y <= hy + hh }
+          let mut shape = 0L
+          for s in t.drawn_shapes() {
+            let (sx, sy, sw, sh, _, c) = s
+            if inside(sx + sw / 2.0, sy + sh / 2.0) && (c & 0xFFL) > shape { shape = c & 0xFFL }
+          }
+          let mut glyph = 0L
+          for draw in t.drawn_order() {
+            let (kind, dx, dy, _, _, opacity) = draw
+            if (kind == 1 || kind == 3 || kind == 7) && inside(dx, dy) {
+              let alpha = (opacity * 255.0).round().to_int64()
+              if alpha > glyph { glyph = alpha }
+            }
+          }
+          (shape, glyph)
+        }
+        debug_assert(open_g > 0x80L && open_s < 0x10L, "chevron switched back to Space emoji icon while picker open (shape \{open_s}, glyph \{open_g})")
+
+        // Contrast, shadow clip, and fanout gates in both Light and Dark.
+        t.assert_shadow_clip(sigma=2.5, include_viewport=true, label="space-icon-picker-\{w}-\{dark}")
+        debug_assert(t.contrast_faults().length() == 0, "picker contrast (w=\{w}, dark=\{dark}): " + t.contrast_faults().join("; "))
+        debug_assert(t.fanout_faults().length() == 0, "picker fanout (w=\{w}, dark=\{dark}): " + t.fanout_faults().join("; "))
+
+        // Escape dismisses without sending updateSpace.
+        t.key(ui::key_escape)
+        t.run_for(300.0)
+        debug_assert(t.query(view::Role::Dialog, label="Space Icon") is None && store.space_edit.id.v == "", "Escape closes sidebar icon picker")
+        debug_assert(calls.length() == 0, "Escape sends nothing: " + calls.join(","))
+
+        // Re-open via blank-area Space menu, click outside scrim to dismiss.
+        let _ = smx_open(t, store)
+        t.click(view::Role::Button, label="Change Icon…")
+        t.run_for(300.0)
+        debug_assert(t.query(view::Role::Dialog, label="Space Icon") is Some(_), "re-opened")
+        t.button_down(w - 20.0, 620.0, 0)
+        t.button_up(w - 20.0, 620.0, 0)
+        t.run_for(300.0)
+        debug_assert(t.query(view::Role::Dialog, label="Space Icon") is None && store.space_edit.id.v == "", "outside click closes picker")
+        debug_assert(calls.length() == 0, "outside click sends nothing")
+
+        // Re-open, switch to Icon tab, pick `star` -> sends updateSpace with icon only.
+        let _ = smx_open(t, store)
+        t.click(view::Role::Button, label="Change Icon…")
+        t.run_for(300.0)
+        t.click(view::Role::Button, label="Icon")
+        t.run_for(100.0)
+        t.click(view::Role::Button, label="star")
+        t.run_for(300.0)
+        debug_assert(t.query(view::Role::Dialog, label="Space Icon") is None, "picking closes popover")
+        debug_assert(calls == ["updateSpace:{\"id\":\"s0\",\"icon\":\"icon:star\"}"], "updateSpace sent: " + calls.join(","))
+        zan_space_edit_reply(store, store.space_edit.epoch.v, true, "{}")
+        t.run_for(100.0)
+        debug_assert(store.space_edit.id.v == "", "host reply closes space_edit")
+
+        // Re-open, then switch active Space -> picker closes automatically.
+        calls.clear()
+        let _ = smx_open(t, store)
+        t.click(view::Role::Button, label="Change Icon…")
+        t.run_for(300.0)
+        debug_assert(t.query(view::Role::Dialog, label="Space Icon") is Some(_), "open before Space switch")
+        let next = smx_icon_snapshot(caps=true, icon="🪐", dark=dark)
+        store.apply_snapshot(SidebarSnapshot::{ ..next, active_space_id: "s1" })
+        t.run_for(300.0)
+        debug_assert(t.query(view::Role::Dialog, label="Space Icon") is None && store.space_edit.id.v == "", "Space switch closes sidebar icon picker")
+        t.dispose()
+      }
+    }
+    lg::set_dark(Some(false))
+  })
+}
