@@ -593,7 +593,7 @@ test "Space icons: the Spaces are laid out by all the room the foot's buttons le
       for w in [200, 219, 235, 240, 300] {
         let store = SidebarStore::new(7830, fn(_, _) { () }, fn(_, _, _, _) { () })
         store.apply_snapshot(parse_snapshot_json(spi_snapshot(1, 0, width=w, extra=extra)))
-        debug_assert(store.sidebar_pinned.get() == (mode != "floating") && store.effective_trailing_seam() == (if mode == "seam" { 9.0 } else { 0.0 }), "\{mode}: shown as the host says (pinned \{store.sidebar_pinned.get()}, seam \{store.effective_trailing_seam()})")
+        debug_assert(store.sidebar_pinned.get() == (mode != "floating") && store.effective_trailing_seam() == (if mode == "seam" { 2.0 } else { 0.0 }), "\{mode}: shown as the host says (pinned \{store.sidebar_pinned.get()}, seam \{store.effective_trailing_seam()})")
         let t = spi_tester(store, w.to_double())
         for n in [1, 4, 5, 6, 7, 9, 13, 14] {
           let active = n / 2

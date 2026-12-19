@@ -6860,8 +6860,9 @@ pub fn build_embedded_sidebar(
   let build_arc = fn(host : view::View) -> Unit {
     let tabs_scroll = view::Scroll::new()
     let _ = host.box(fn(sb : view::View) -> Unit {
-      // (8pt from the window edge to every row, as Zen's 6pt toolbox padding and 2pt tab margin; 2pt on the page side,
-      // whose card keeps its own 8pt; Zen's 6pt foot. Sections touch, each carrying Zen's own rhythm.)
+      // (8pt from the window edge to every row, as Zen's 6pt toolbox padding and 2pt tab margin; on the page side 2pt
+      // and what the host gives as `trailing_seam`, which the docked sidebar sets so the rows end 8pt from the card
+      // too; Zen's 6pt foot. Sections touch, each carrying Zen's own rhythm.)
       let _ = sb
       .fill()
       .margin(view::Live::By(fn() { (SP_0, SP_0, eff_trailing_seam(), SP_0) }))
