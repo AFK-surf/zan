@@ -289,28 +289,26 @@ test "shell_ui zero-global-theme: Settings pane+shadow, sidebar mount isolation,
     t_dr.hold_move(dcx, dcy + 40.0)
     t_dr.draw()
     debug_assert(shell_tab_drag_active(), "drag ghost must be active")
-    let ghost_expected = lg::over(lg::surface_for(true).card, shell_wash_strong(true))
-    let ghost_wrong = lg::over(lg::surface_for(false).card, shell_wash_strong(true))
-    let mut ghost_rect = (0.0, 0.0, 0.0, 0.0)
-    for r in t_dr.drawn_rects() {
-      let (rx, ry, rw, rh, rc) = r
-      if rw > 120.0 && rh >= 30.0 && rh <= 44.0 && rc == ghost_expected {
-        ghost_rect = (rx, ry, rw, rh)
+    let ink_expected = shell_tab_title_ink(true, shell_space_uses_sidebar_paper(m_dark), false, false, false)
+    let ink_wrong = shell_tab_title_ink(false, shell_space_uses_sidebar_paper(m_dark), false, false, false)
+    let mut ghost_ink_ok = false
+    for d in t_dr.drawn() {
+      if d.words == "Second Tab" && d.alpha > 0.5 && d.ink == ink_expected {
+        ghost_ink_ok = true
       }
     }
-    debug_assert(ghost_rect.2 > 0.0, "dark drag ghost rect present")
+    debug_assert(ghost_ink_ok, "dark drag ghost text present with dark-mode ink")
     lg::set_dark(Some(false))
     t_dr.draw()
     let mut ghost_kept_dark = false
     let mut ghost_flipped_light = false
-    for r in t_dr.drawn_rects() {
-      let (rx, ry, rw, rh, rc) = r
-      if (rx, ry, rw, rh) == ghost_rect {
-        if rc == ghost_expected { ghost_kept_dark = true }
-        if rc == ghost_wrong { ghost_flipped_light = true }
+    for d in t_dr.drawn() {
+      if d.words == "Second Tab" && d.alpha > 0.5 {
+        if d.ink == ink_expected { ghost_kept_dark = true }
+        if d.ink == ink_wrong { ghost_flipped_light = true }
       }
     }
-    debug_assert(ghost_kept_dark && !ghost_flipped_light, "dark drag ghost must stay dark card ground under global Light")
+    debug_assert(ghost_kept_dark && !ghost_flipped_light, "dark drag ghost must keep dark-mode ink under global Light")
     let dr_faults = t_dr.contrast_faults()
     debug_assert(dr_faults.length() == 0, "Dark sidebar dragged tab ghost under global Light must have 0 contrast faults: " + dr_faults.join(" | "))
     let _ = shell_tab_drag_cancel()

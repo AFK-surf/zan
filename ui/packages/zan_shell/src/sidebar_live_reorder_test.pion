@@ -1,0 +1,600 @@
+// Live sidebar tab drag reorder (PR-A):
+// - Rows displace smoothly in real time during drag (before release), with C1 mid-flight reversal at 120Hz.
+// - No 2pt accent insertion line is drawn between rows at any point.
+// - Lifted inactive tabs keep their transparent background (no white card / shadow); active tabs keep their card.
+// - Releasing commits the list order with zero jump (< 1pt single-frame delta across the commit frame).
+// - Escape and drag-outside cancel smoothly return rows home; reduced motion snaps immediately.
+
+fn lr_drawn_has_blue_drop_line(t : ui::Tester) -> Bool {
+  let accent_rgb = lg::surface_for(false).accent & 0xFFFFFF00L
+  let accent_dark_rgb = lg::surface_for(true).accent & 0xFFFFFF00L
+  for r in t.drawn() {
+    // 2pt tall horizontal accent bar across the sidebar width
+    if r.h >= 1.5 && r.h <= 2.6 && r.w > 40.0 && r.alpha > 0.01 && (r.ground & 0xFFL) > 0L {
+      let rgb = r.ground & 0xFFFFFF00L
+      if rgb == accent_rgb || rgb == accent_dark_rgb {
+        return true
+      }
+    }
+  }
+  false
+}
+
+fn lr_has_selected_card_at(t : ui::Tester, cx : Double, cy : Double) -> Bool {
+  // Active tab card in light mode is near-white (R,G,B >= 0xF8); inactive ghost matches sidebar ground (< 0xF0).
+  for r in t.drawn() {
+    if r.h >= 30.0 && r.h <= 42.0 && r.w >= 120.0 && r.alpha > 0.01 && (r.ground & 0xFFL) > 0x40L {
+      let red = (r.ground >> 24) & 0xFFL
+      let green = (r.ground >> 16) & 0xFFL
+      let blue = (r.ground >> 8) & 0xFFL
+      if red >= 0xF8L && green >= 0xF8L && blue >= 0xF8L {
+        if cx >= r.x && cx <= r.x + r.w && cy >= r.y && cy <= r.y + r.h {
+          return true
+        }
+      }
+    }
+  }
+  false
+}
+
+test "Live reorder: adjacent rows displace during drag before release, reverse smoothly at 120Hz, and never draw blue drop lines" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let st = sd_store(
+      calls,
+      [sd_tab(1, "Alpha"), sd_tab(2, "Beta"), sd_tab(3, "Gamma"), sd_tab(4, "Delta")],
+      active=1,
+      host_back=false,
+    )
+    let t = sd_tree(st)
+    let a0 = t.get(view::Role::Button, label="Alpha").rect.1
+    let b0 = t.get(view::Role::Button, label="Beta").rect.1
+    let d0 = t.get(view::Role::Button, label="Delta").rect.1
+
+    let (sx, sy) = sd_at(t, "Gamma", 0.4, 0.5)
+    let (bx, by) = sd_at(t, "Beta", 0.5, 0.1)
+    let (ax, ay) = sd_at(t, "Alpha", 0.5, 0.1)
+
+    t.move_to(sx, sy)
+    t.press_at(sx, sy)
+    // Drag Gamma over Beta's top edge (do NOT release yet).
+    t.hold_move(bx, by)
+    debug_assert(!lr_drawn_has_blue_drop_line(t), "no blue drop line over Beta top edge")
+    t.run_for(250.0)
+    debug_assert(!lr_drawn_has_blue_drop_line(t), "no blue drop line after Beta settles")
+    let b_mid = t.get(view::Role::Button, label="Beta").rect.1
+    let a_mid = t.get(view::Role::Button, label="Alpha").rect.1
+    let d_mid = t.get(view::Role::Button, label="Delta").rect.1
+    debug_assert(b_mid - b0 > 30.0, "Beta must slide down while Gamma is held above it: \{b0} -> \{b_mid}")
+    debug_assert((a_mid - a0).abs() < 0.5, "Alpha must stay put when targeting before Beta: \{a0} -> \{a_mid}")
+    debug_assert((d_mid - d0).abs() < 0.5, "Delta must stay put: \{d0} -> \{d_mid}")
+    debug_assert(calls.length() == 0, "list data must not commit before release")
+
+    // Continue up to Alpha's top edge -> Alpha starts sliding down.
+    t.hold_move(ax, ay)
+    debug_assert(!lr_drawn_has_blue_drop_line(t), "no blue drop line over Alpha top edge")
+    t.run_for(50.0)
+    let a_partial = t.get(view::Role::Button, label="Alpha").rect.1
+    debug_assert(a_partial > a0 + 2.0 && a_partial < a0 + 38.0, "Alpha is mid-flight at 50ms: \{a0} -> \{a_partial}")
+
+    // Mid-flight reversal back down to Beta's top edge: sample at 120Hz and verify continuity (no jump).
+    t.hold_move(bx, by)
+    let dt120 = 1000.0 / 120.0
+    let mut prev_a = t.get(view::Role::Button, label="Alpha").rect.1
+    let mut max_step = 0.0
+    for _ in 0..<48 {
+      t.run_for(dt120)
+      let cur_a = t.get(view::Role::Button, label="Alpha").rect.1
+      let step = (cur_a - prev_a).abs()
+      if step > max_step {
+        max_step = step
+      }
+      prev_a = cur_a
+    }
+    debug_assert(max_step < 4.0, "120Hz reversal step must stay smooth without jump, max_step=\{max_step}")
+    debug_assert((prev_a - a0).abs() < 1.0, "Alpha returned smoothly to original slot: \{a0} vs \{prev_a}")
+    let b_after_rev = t.get(view::Role::Button, label="Beta").rect.1
+    debug_assert((b_after_rev - (b0 + 40.0)).abs() < 1.0, "Beta stayed displaced +40pt: \{b0} -> \{b_after_rev}")
+
+    // Release on Beta's top edge -> commits Gamma before Beta.
+    t.release(bx, by)
+    t.run_for(350.0)
+    debug_assert(calls == ["moveTab:{\"id\":3,\"beforeId\":2}"], "committed moveTab: " + calls.join(","))
+    debug_assert(t.fanout_faults().length() == 0, "fanout <= 64")
+    t.dispose()
+  })
+}
+
+test "Live reorder: lifted inactive tab keeps transparent background while active tab keeps its card" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let st = sd_store(
+      calls,
+      [sd_tab(1, "Alpha"), sd_tab(2, "Beta"), sd_tab(3, "Gamma")],
+      active=1,
+      host_back=false,
+    )
+    let t = sd_tree(st)
+
+    // 1. Drag inactive tab "Gamma" down into empty space below it -> no card background painted at ghost!
+    let (gx, gy) = sd_at(t, "Gamma", 0.5, 0.5)
+    t.move_to(gx, gy)
+    t.press_at(gx, gy)
+    t.hold_move(gx, gy + 80.0)
+    t.run_for(120.0)
+    debug_assert(!lr_has_selected_card_at(t, gx, gy + 80.0), "inactive dragged tab must NOT gain a white card background")
+    let _ = shell_ui::shell_tab_drag_cancel()
+    t.release(gx, gy + 80.0)
+    t.run_for(300.0)
+
+    // 2. Drag active tab "Alpha" down into empty space below Gamma -> keeps its active card background!
+    let (ax, ay) = sd_at(t, "Alpha", 0.5, 0.5)
+    let target_y = gy + 80.0
+    t.move_to(ax, ay)
+    t.press_at(ax, ay)
+    t.hold_move(ax, target_y)
+    t.run_for(120.0)
+    debug_assert(lr_has_selected_card_at(t, ax, target_y), "active dragged tab must keep its active card background")
+    let _ = shell_ui::shell_tab_drag_cancel()
+    t.release(ax, target_y)
+    t.run_for(300.0)
+    t.dispose()
+  })
+}
+
+test "Live reorder: drop commit has zero single-frame jump (< 1pt) for both settled and mid-flight rows" {
+  with_zan_test_globals(fn() {
+    for wait_ms in [350.0, 55.0] {
+      let calls : Array[String] = []
+      let st = sd_store(
+        calls,
+        [sd_tab(1, "Alpha"), sd_tab(2, "Beta"), sd_tab(3, "Gamma"), sd_tab(4, "Delta")],
+        active=1,
+        host_back=false,
+      )
+      let t = sd_tree(st)
+      let a0 = t.get(view::Role::Button, label="Alpha").rect.1
+      let b0 = t.get(view::Role::Button, label="Beta").rect.1
+      let (sx, sy) = sd_at(t, "Gamma", 0.4, 0.5)
+      let (ax, ay) = sd_at(t, "Alpha", 0.5, 0.1)
+
+      t.move_to(sx, sy)
+      t.press_at(sx, sy)
+      t.hold_move(ax, ay)
+      t.run_for(wait_ms)
+
+      let a_pre = t.get(view::Role::Button, label="Alpha").rect.1
+      let b_pre = t.get(view::Role::Button, label="Beta").rect.1
+
+      t.release(ax, ay)
+      // Check immediately on the commit frame (before advancing time)!
+      t.draw()
+      let a_commit = t.get(view::Role::Button, label="Alpha").rect.1
+      let b_commit = t.get(view::Role::Button, label="Beta").rect.1
+      debug_assert(
+        (a_commit - a_pre).abs() < 1.0,
+        "Alpha must not jump on commit frame (wait=\{wait_ms}): \{a_pre} -> \{a_commit}",
+      )
+      debug_assert(
+        (b_commit - b_pre).abs() < 1.0,
+        "Beta must not jump on commit frame (wait=\{wait_ms}): \{b_pre} -> \{b_commit}",
+      )
+
+      // Advance at 120Hz until settled; for settled case every frame delta < 1pt, for mid-flight smooth finish.
+      let dt120 = 1000.0 / 120.0
+      let mut pa = a_commit
+      let mut pb = b_commit
+      for _ in 0..<48 {
+        t.run_for(dt120)
+        let ca = t.get(view::Role::Button, label="Alpha").rect.1
+        let cb = t.get(view::Role::Button, label="Beta").rect.1
+        if wait_ms > 300.0 {
+          debug_assert((ca - pa).abs() < 1.0, "settled Alpha frame delta < 1pt: \{pa} -> \{ca}")
+          debug_assert((cb - pb).abs() < 1.0, "settled Beta frame delta < 1pt: \{pb} -> \{cb}")
+        } else {
+          debug_assert((ca - pa).abs() < 4.0, "mid-flight Alpha finishes smoothly: \{pa} -> \{ca}")
+          debug_assert((cb - pb).abs() < 4.0, "mid-flight Beta finishes smoothly: \{pb} -> \{cb}")
+        }
+        pa = ca
+        pb = cb
+      }
+      debug_assert((pa - (a0 + 40.0)).abs() < 1.0, "Alpha settles at a0+40: \{a0} -> \{pa}")
+      debug_assert((pb - (b0 + 40.0)).abs() < 1.0, "Beta settles at b0+40: \{b0} -> \{pb}")
+      debug_assert(calls == ["moveTab:{\"id\":3,\"beforeId\":1}"], calls.join(","))
+      t.dispose()
+    }
+  })
+}
+
+test "Live reorder: Escape and drag-outside cancel return rows smoothly; reduced motion snaps immediately" {
+  with_zan_test_globals(fn() {
+    // 1. Escape cancel with motion
+    let calls : Array[String] = []
+    let st = sd_store(
+      calls,
+      [sd_tab(1, "Alpha"), sd_tab(2, "Beta"), sd_tab(3, "Gamma")],
+      active=1,
+      host_back=false,
+    )
+    let t = sd_tree(st)
+    let a0 = t.get(view::Role::Button, label="Alpha").rect.1
+    let b0 = t.get(view::Role::Button, label="Beta").rect.1
+    let (sx, sy) = sd_at(t, "Gamma", 0.4, 0.5)
+    let (ax, ay) = sd_at(t, "Alpha", 0.5, 0.1)
+
+    t.move_to(sx, sy)
+    t.press_at(sx, sy)
+    t.hold_move(ax, ay)
+    t.run_for(300.0)
+    debug_assert(t.get(view::Role::Button, label="Alpha").rect.1 > a0 + 35.0, "Alpha shifted before Escape")
+    let _ = shell_ui::shell_tab_drag_cancel()
+    t.release(ax, ay)
+    // Mid-return should be moving smoothly, not snapped
+    t.run_for(32.0)
+    let a_ret = t.get(view::Role::Button, label="Alpha").rect.1
+    debug_assert(a_ret > a0 + 5.0 && a_ret < a0 + 38.0, "Alpha eases back on Escape: \{a0} vs \{a_ret}")
+    t.run_for(350.0)
+    debug_assert((t.get(view::Role::Button, label="Alpha").rect.1 - a0).abs() < 0.5, "Alpha back home")
+    debug_assert((t.get(view::Role::Button, label="Beta").rect.1 - b0).abs() < 0.5, "Beta back home")
+    debug_assert(calls.length() == 0, "Escape emits no calls")
+
+    // 2. Reduced motion snaps immediately on move and cancel
+    ui::set_reduced_motion(Some(true))
+    t.move_to(sx, sy)
+    t.press_at(sx, sy)
+    t.hold_move(ax, ay)
+    t.draw()
+    debug_assert((t.get(view::Role::Button, label="Alpha").rect.1 - (a0 + 40.0)).abs() < 0.5, "reduced motion snaps shift")
+    let _ = shell_ui::shell_tab_drag_cancel()
+    t.release(ax, ay)
+    t.draw()
+    debug_assert((t.get(view::Role::Button, label="Alpha").rect.1 - a0).abs() < 0.5, "reduced motion snaps back")
+    ui::set_reduced_motion(None)
+    t.dispose()
+  })
+}
+
+test "Live reorder: 100+ tabs keeps fanout <= 64 and passes Apple UI, contrast, shadow clip in light and dark" {
+  with_zan_test_globals(fn() {
+    for dark in [false, true] {
+      lg::set_dark(Some(dark))
+      let calls : Array[String] = []
+      let tabs : Array[String] = []
+      for i in 1..<106 {
+        tabs.push(sd_tab(i, "Tab \{i}"))
+      }
+      let st = sd_store(calls, tabs, dark~, active=1, host_back=false)
+      let t = sd_tree(st)
+      let (sx, sy) = sd_at(t, "Tab 4", 0.4, 0.5)
+      let (ex, ey) = sd_at(t, "Tab 2", 0.5, 0.1)
+      t.move_to(sx, sy)
+      t.press_at(sx, sy)
+      t.hold_move(ex, ey)
+      t.run_for(120.0)
+      let tag = "live-reorder-105-\{if dark { "dark" } else { "light" }}"
+      debug_assert(!lr_drawn_has_blue_drop_line(t), tag + ": no blue drop line")
+      debug_assert(t.fanout_faults().length() == 0, tag + ": fanout <= 64")
+      t.assert_shadow_clip(sigma=2.5, label=tag)
+      let cf = t.contrast_faults()
+      debug_assert(cf.length() == 0, tag + ": contrast_faults == 0, got: " + cf.join("; "))
+      // Drag outside sidebar cancels smoothly back to original positions
+      t.hold_move(280.0, ey)
+      t.run_for(250.0)
+      t.release(280.0, ey)
+      t.run_for(300.0)
+      debug_assert(calls.length() == 0, tag + ": outside drop emits no moveTab")
+      t.dispose()
+
+      // Non-scrolling 4-tab sidebar also passes full Apple UI craft audit mid-drag in light and dark.
+      let calls4 : Array[String] = []
+      let st4 = sd_store(calls4, [sd_tab(1, "Alpha"), sd_tab(2, "Beta"), sd_tab(3, "Gamma"), sd_tab(4, "Delta")], dark~, active=1, host_back=false)
+      let t4 = sd_tree(st4)
+      let (s4x, s4y) = sd_at(t4, "Gamma", 0.4, 0.5)
+      let (e4x, e4y) = sd_at(t4, "Alpha", 0.5, 0.1)
+      t4.move_to(s4x, s4y)
+      t4.press_at(s4x, s4y)
+      t4.hold_move(e4x, e4y)
+      t4.run_for(120.0)
+      lg::assert_apple_ui(t4, label="live-reorder-4-\{if dark { "dark" } else { "light" }}")
+      let _ = shell_ui::shell_tab_drag_cancel()
+      t4.release(e4x, e4y)
+      t4.run_for(250.0)
+      t4.dispose()
+    }
+    lg::set_dark(None)
+  })
+}
+
+fn lr_gradient_snapshot(tabs_json : String) -> SidebarSnapshot {
+  let theme_json =
+    "{\"points\":[{\"x\":0.15,\"y\":0.15,\"color\":\"#2A60D8\"},{\"x\":0.5,\"y\":0.85,\"color\":\"#D84080\"},{\"x\":0.85,\"y\":0.2,\"color\":\"#20A870\"}],\"mode\":\"light\",\"grain\":0.4,\"intensity\":1.0}"
+  parse_snapshot_json(
+    "{\"windowId\":\"w-grad-test\",\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-grad\",\"faviconScope\":\"p:GradTest\",\"darkMode\":false,\"canGoBack\":true,\"canGoForward\":false,\"activeTabId\":1,\"activeUrl\":\"https://t1.example\",\"splitActive\":false,\"sidebarWidth\":260,\"profiles\":[{\"id\":\"Default\",\"name\":\"Work\",\"active\":true}],\"spaces\":[{\"id\":\"sp-grad\",\"name\":\"Grad\",\"profileId\":\"Default\",\"accentColor\":\"#2A60D8\",\"theme\":\{theme_json}}],\"favorites\":[],\"folders\":[],\"tabs\":[\{tabs_json}]}",
+  )
+}
+
+test "Live reorder: cross-container Pinned <-> Today (including empty Pinned and container end) displaces divider, New Tab, and rows with zero commit jump" {
+  with_zan_test_globals(fn() {
+    // 1. Pinned -> Today (before TodayB): PinB, divider, New Tab, TodayA all shift UP -40pt before release;
+    //    when host snapshot arrives, every row has < 1pt jump across the commit frame.
+    let calls : Array[String] = []
+    let st = sd_store(
+      calls,
+      [
+        sd_tab(1, "PinA", pinned=true),
+        sd_tab(2, "PinB", pinned=true),
+        sd_tab(3, "TodayA"),
+        sd_tab(4, "TodayB"),
+      ],
+      active=1,
+      host_back=false,
+    )
+    let t = sd_tree(st)
+    let pb0 = t.get(view::Role::Button, label="PinB").rect.1
+    let nt0 = t.get(view::Role::Button, label="New Tab").rect.1
+    let ta0 = t.get(view::Role::Button, label="TodayA").rect.1
+    let tb0 = t.get(view::Role::Button, label="TodayB").rect.1
+
+    let (sx, sy) = sd_at(t, "PinA", 0.4, 0.5)
+    let (ex, ey) = sd_at(t, "TodayB", 0.5, 0.1)
+    t.move_to(sx, sy)
+    t.press_at(sx, sy)
+    t.hold_move(ex, ey)
+    t.run_for(280.0)
+    debug_assert(!lr_drawn_has_blue_drop_line(t), "Pinned->Today: no blue drop line")
+    let pb_pre = t.get(view::Role::Button, label="PinB").rect.1
+    let nt_pre = t.get(view::Role::Button, label="New Tab").rect.1
+    let ta_pre = t.get(view::Role::Button, label="TodayA").rect.1
+    let tb_pre = t.get(view::Role::Button, label="TodayB").rect.1
+    debug_assert((pb_pre - (pb0 - 40.0)).abs() < 1.0, "PinB shifts up -40pt: \{pb0} -> \{pb_pre}")
+    debug_assert((nt_pre - (nt0 - 40.0)).abs() < 1.0, "New Tab shifts up -40pt: \{nt0} -> \{nt_pre}")
+    debug_assert((ta_pre - (ta0 - 40.0)).abs() < 1.0, "TodayA shifts up -40pt: \{ta0} -> \{ta_pre}")
+    debug_assert((tb_pre - tb0).abs() < 1.0, "TodayB stays put: \{tb0} -> \{tb_pre}")
+
+    t.release(ex, ey)
+    // Simulate host applying setTabPinned(false) + moveTab(before=4) and pushing updated snapshot.
+    st.apply_snapshot(
+      split_test_snapshot(
+        false,
+        1,
+        260,
+        [
+          sd_tab(2, "PinB", pinned=true),
+          sd_tab(3, "TodayA"),
+          sd_tab(1, "PinA"),
+          sd_tab(4, "TodayB"),
+        ].join(","),
+      ),
+    )
+    t.draw()
+    let pb_c = t.get(view::Role::Button, label="PinB").rect.1
+    let nt_c = t.get(view::Role::Button, label="New Tab").rect.1
+    let ta_c = t.get(view::Role::Button, label="TodayA").rect.1
+    let tb_c = t.get(view::Role::Button, label="TodayB").rect.1
+    debug_assert((pb_c - pb_pre).abs() < 1.0, "PinB zero commit jump: \{pb_pre} -> \{pb_c}")
+    debug_assert((nt_c - nt_pre).abs() < 1.0, "New Tab zero commit jump: \{nt_pre} -> \{nt_c}")
+    debug_assert((ta_c - ta_pre).abs() < 1.0, "TodayA zero commit jump: \{ta_pre} -> \{ta_c}")
+    debug_assert((tb_c - tb_pre).abs() < 1.0, "TodayB zero commit jump: \{tb_pre} -> \{tb_c}")
+    t.run_for(300.0)
+    t.dispose()
+
+    // 2. Today -> empty Pinned (above divider, b == ""): New Tab & TodayA shift DOWN +40pt; zero commit jump.
+    let calls2 : Array[String] = []
+    let st2 = sd_store(calls2, [sd_tab(1, "TodayA"), sd_tab(2, "TodayB")], active=1, host_back=false)
+    let t2 = sd_tree(st2)
+    let nt2_0 = t2.get(view::Role::Button, label="New Tab").rect.1
+    let ta2_0 = t2.get(view::Role::Button, label="TodayA").rect.1
+    let (s2x, s2y) = sd_at(t2, "TodayB", 0.4, 0.5)
+    // Divider is 22pt tall directly above New Tab; top half targets (TAB_DROP_PINNED, "").
+    let div_top_y = nt2_0 - 18.0
+    t2.move_to(s2x, s2y)
+    t2.press_at(s2x, s2y)
+    t2.hold_move(s2x, div_top_y)
+    t2.run_for(280.0)
+    let nt2_pre = t2.get(view::Role::Button, label="New Tab").rect.1
+    let ta2_pre = t2.get(view::Role::Button, label="TodayA").rect.1
+    debug_assert((nt2_pre - (nt2_0 + 40.0)).abs() < 1.0, "empty Pinned: New Tab shifts +40pt: \{nt2_0} -> \{nt2_pre}")
+    debug_assert((ta2_pre - (ta2_0 + 40.0)).abs() < 1.0, "empty Pinned: TodayA shifts +40pt: \{ta2_0} -> \{ta2_pre}")
+    t2.release(s2x, div_top_y)
+    st2.apply_snapshot(
+      split_test_snapshot(false, 1, 260, [sd_tab(2, "TodayB", pinned=true), sd_tab(1, "TodayA")].join(",")),
+    )
+    t2.draw()
+    let nt2_c = t2.get(view::Role::Button, label="New Tab").rect.1
+    let ta2_c = t2.get(view::Role::Button, label="TodayA").rect.1
+    debug_assert((nt2_c - nt2_pre).abs() < 1.0, "empty Pinned: New Tab zero commit jump: \{nt2_pre} -> \{nt2_c}")
+    debug_assert((ta2_c - ta2_pre).abs() < 1.0, "empty Pinned: TodayA zero commit jump: \{ta2_pre} -> \{ta2_c}")
+    t2.run_for(300.0)
+    t2.dispose()
+  })
+}
+
+test "Live reorder: folder tab dragged out to Today displaces rows and commits with zero jump" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let folders = "[{\"id\":\"fld\",\"name\":\"Research\",\"spaceId\":\"sp-work\",\"collapsed\":false}]"
+    let st = sd_store(
+      calls,
+      [
+        sd_tab(10, "InFolder", pinned=true, folder="fld"),
+        sd_tab(1, "PinA", pinned=true),
+        sd_tab(2, "TodayA"),
+        sd_tab(3, "TodayB"),
+      ],
+      folders~,
+      active=1,
+      host_back=false,
+    )
+    let t = sd_tree(st)
+    let fh0 = t.get(view::Role::Button, label="Research").rect.1
+    let pa0 = t.get(view::Role::Button, label="PinA").rect.1
+    let nt0 = t.get(view::Role::Button, label="New Tab").rect.1
+    let ta0 = t.get(view::Role::Button, label="TodayA").rect.1
+    let tb0 = t.get(view::Role::Button, label="TodayB").rect.1
+
+    let (sx, sy) = sd_at(t, "InFolder", 0.4, 0.5)
+    let (ex, ey) = sd_at(t, "TodayB", 0.5, 0.1)
+    t.move_to(sx, sy)
+    t.press_at(sx, sy)
+    t.hold_move(ex, ey)
+    t.run_for(280.0)
+    let fh_pre = t.get(view::Role::Button, label="Research").rect.1
+    let pa_pre = t.get(view::Role::Button, label="PinA").rect.1
+    let nt_pre = t.get(view::Role::Button, label="New Tab").rect.1
+    let ta_pre = t.get(view::Role::Button, label="TodayA").rect.1
+    let tb_pre = t.get(view::Role::Button, label="TodayB").rect.1
+    debug_assert((fh_pre - fh0).abs() < 1.0, "Folder header stays put: \{fh0} -> \{fh_pre}")
+    debug_assert((pa_pre - (pa0 - 40.0)).abs() < 1.0, "PinA shifts up -40pt: \{pa0} -> \{pa_pre}")
+    debug_assert((nt_pre - (nt0 - 40.0)).abs() < 1.0, "New Tab shifts up -40pt: \{nt0} -> \{nt_pre}")
+    debug_assert((ta_pre - (ta0 - 40.0)).abs() < 1.0, "TodayA shifts up -40pt: \{ta0} -> \{ta_pre}")
+    debug_assert((tb_pre - tb0).abs() < 1.0, "TodayB stays put: \{tb0} -> \{tb_pre}")
+
+    t.release(ex, ey)
+    st.apply_snapshot(
+      split_test_snapshot(
+        false,
+        1,
+        260,
+        [sd_tab(1, "PinA", pinned=true), sd_tab(2, "TodayA"), sd_tab(10, "InFolder"), sd_tab(3, "TodayB")].join(","),
+        folders_json=folders,
+      ),
+    )
+    t.draw()
+    let pa_c = t.get(view::Role::Button, label="PinA").rect.1
+    let nt_c = t.get(view::Role::Button, label="New Tab").rect.1
+    let ta_c = t.get(view::Role::Button, label="TodayA").rect.1
+    let tb_c = t.get(view::Role::Button, label="TodayB").rect.1
+    debug_assert((pa_c - pa_pre).abs() < 1.0, "PinA zero commit jump: \{pa_pre} -> \{pa_c}")
+    debug_assert((nt_c - nt_pre).abs() < 1.0, "New Tab zero commit jump: \{nt_pre} -> \{nt_c}")
+    debug_assert((ta_c - ta_pre).abs() < 1.0, "TodayA zero commit jump: \{ta_pre} -> \{ta_c}")
+    debug_assert((tb_c - tb_pre).abs() < 1.0, "TodayB zero commit jump: \{tb_pre} -> \{tb_c}")
+    t.run_for(300.0)
+    t.dispose()
+  })
+}
+
+test "Live reorder: Split View half dragged out to Today or Pinned displaces rows before release and commits with zero jump" {
+  with_zan_test_globals(fn() {
+    // 1. Split half dragged out to before Delta in Today
+    let calls : Array[String] = []
+    let st = sd_store(
+      calls,
+      [
+        sd_tab(5, "PinA", pinned=true),
+        sd_tab(1, "Left", split="p"),
+        sd_tab(2, "Right", split="p"),
+        sd_tab(3, "Gamma"),
+        sd_tab(4, "Delta"),
+      ],
+      active=3,
+      host_back=false,
+    )
+    let t = sd_tree(st)
+    let g0 = t.get(view::Role::Button, label="Gamma").rect.1
+    let d0 = t.get(view::Role::Button, label="Delta").rect.1
+    let (sx, sy) = sd_at(t, "Right", 0.4, 0.5)
+    let (dx, dy) = sd_at(t, "Delta", 0.5, 0.1)
+    t.move_to(sx, sy)
+    t.press_at(sx, sy)
+    t.hold_move(dx, dy)
+    t.run_for(280.0)
+    let g_pre = t.get(view::Role::Button, label="Gamma").rect.1
+    let d_pre = t.get(view::Role::Button, label="Delta").rect.1
+    debug_assert((g_pre - g0).abs() < 1.0, "Gamma stays put: \{g0} -> \{g_pre}")
+    debug_assert((d_pre - (d0 + 40.0)).abs() < 1.0, "Delta shifts down +40pt before release: \{d0} -> \{d_pre}")
+    t.release(dx, dy)
+    t.draw()
+    let d_c = t.get(view::Role::Button, label="Delta").rect.1
+    debug_assert((d_c - d_pre).abs() < 1.0, "Delta zero commit jump: \{d_pre} -> \{d_c}")
+    t.run_for(300.0)
+    t.dispose()
+
+    // 2. Split half dragged out up to Pinned (before PinA): PinA, New Tab, Left/Right, Gamma, Delta all shift +40pt
+    let calls2 : Array[String] = []
+    let st2 = sd_store(
+      calls2,
+      [
+        sd_tab(5, "PinA", pinned=true),
+        sd_tab(1, "Left", split="p"),
+        sd_tab(2, "Right", split="p"),
+        sd_tab(3, "Gamma"),
+      ],
+      active=3,
+      host_back=false,
+    )
+    let t2 = sd_tree(st2)
+    let p0 = t2.get(view::Role::Button, label="PinA").rect.1
+    let n0 = t2.get(view::Role::Button, label="New Tab").rect.1
+    let g2_0 = t2.get(view::Role::Button, label="Gamma").rect.1
+    let (s2x, s2y) = sd_at(t2, "Right", 0.4, 0.5)
+    let (px, py) = sd_at(t2, "PinA", 0.5, 0.1)
+    t2.move_to(s2x, s2y)
+    t2.press_at(s2x, s2y)
+    t2.hold_move(px, py)
+    t2.run_for(280.0)
+    let p_pre = t2.get(view::Role::Button, label="PinA").rect.1
+    let n_pre = t2.get(view::Role::Button, label="New Tab").rect.1
+    let g2_pre = t2.get(view::Role::Button, label="Gamma").rect.1
+    debug_assert((p_pre - (p0 + 40.0)).abs() < 1.0, "PinA shifts +40pt: \{p0} -> \{p_pre}")
+    debug_assert((n_pre - (n0 + 40.0)).abs() < 1.0, "New Tab shifts +40pt: \{n0} -> \{n_pre}")
+    debug_assert((g2_pre - (g2_0 + 40.0)).abs() < 1.0, "Gamma shifts +40pt: \{g2_0} -> \{g2_pre}")
+    t2.release(px, py)
+    t2.draw()
+    let p_c = t2.get(view::Role::Button, label="PinA").rect.1
+    let n_c = t2.get(view::Role::Button, label="New Tab").rect.1
+    let g2_c = t2.get(view::Role::Button, label="Gamma").rect.1
+    debug_assert((p_c - p_pre).abs() < 1.0, "PinA zero commit jump: \{p_pre} -> \{p_c}")
+    debug_assert((n_c - n_pre).abs() < 1.0, "New Tab zero commit jump: \{n_pre} -> \{n_c}")
+    debug_assert((g2_c - g2_pre).abs() < 1.0, "Gamma zero commit jump: \{g2_pre} -> \{g2_c}")
+    t2.run_for(300.0)
+    t2.dispose()
+  })
+}
+
+test "Live reorder: inactive ghost on multi-stop gradient theme draws no background, border, or shadow instances" {
+  with_zan_test_globals(fn() {
+    let tabs = [sd_tab(1, "A"), sd_tab(2, "B"), sd_tab(3, "C")].join(",")
+    let snap = lr_gradient_snapshot(tabs)
+    let st = SidebarStore::new(4299, fn(_, _) { () }, fn(_, _, _, _) { () })
+    st.apply_snapshot(snap)
+    let t = sd_tree(st)
+    let (bx, by) = sd_at(t, "B", 0.5, 0.5)
+    t.move_to(bx, by)
+    t.press_at(bx, by)
+
+    // Drag inactive tab "B" to 3 distinct open y positions below the rows and verify the ghost emits
+    // zero row-sized background rects (kind 0), borders (inst[6] > 0), or shadows (kind 2).
+    for ty in [320.0, 420.0, 520.0] {
+      t.hold_move(bx, ty)
+      t.draw()
+
+      let insts = t.drawn_instances()
+      let mut found_ghost_glyph = false
+      for inst in insts {
+        let kind = inst[5].to_int()
+        let y = inst[1]
+        let w = inst[2]
+        let h = inst[3]
+        let alpha = inst[11]
+        let border_w = inst[6]
+        let near_ty = y >= ty - 35.0 && y <= ty + 20.0
+        if (kind == 1 || kind == 3) && near_ty && alpha > 0.1 {
+          found_ghost_glyph = true
+        }
+        if kind == 0 && near_ty && w >= 120.0 && h >= 24.0 && h <= 48.0 {
+          debug_assert(alpha <= 0.001, "inactive ghost must have no background fill at y=\{ty}, got alpha=\{alpha}")
+          debug_assert(border_w <= 0.001, "inactive ghost must have no border at y=\{ty}, got border_w=\{border_w}")
+        }
+        if kind == 2 && near_ty && w >= 100.0 && alpha > 0.001 {
+          panic("inactive ghost must have no shadow at y=\{ty}, got alpha=\{alpha}")
+        }
+      }
+      debug_assert(found_ghost_glyph, "inactive ghost text must be visible at y=\{ty}")
+    }
+
+    let _ = shell_ui::shell_tab_drag_cancel()
+    t.release(bx, 520.0)
+    t.run_for(250.0)
+    t.dispose()
+  })
+}
