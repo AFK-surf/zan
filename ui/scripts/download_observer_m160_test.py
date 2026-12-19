@@ -567,6 +567,98 @@ int main() {
           "removing recent 64 of 129 items immediately yields ids 65..54");
   }
 
+  // 6. Concurrent IN_PROGRESS downloads keep stable order across progress ticks
+  //    (both with non-zero start_ms and with start_ms == 0 fallback to NowUnixMs).
+  {
+    auto run_concurrent_case = [](bool with_start_ms) {
+      FakeDownloadManager mgr;
+      Profile prof(&mgr);
+      zan::ZanDownloadObserver obs([]() {}, [](const std::string&) {});
+      obs.SetProfile(&prof);
+
+      FakeDownloadItem first, second;
+      first.id = with_start_ms ? 301 : 401;
+      first.filename = "first.iso";
+      first.state = download::DownloadItem::IN_PROGRESS;
+      first.rx = 0; first.total = 1000;
+      first.start_ms = with_start_ms ? 5000 : 0;
+      first.end_ms = 0;
+
+      second.id = with_start_ms ? 302 : 402;
+      second.filename = "second.iso";
+      second.state = download::DownloadItem::IN_PROGRESS;
+      second.rx = 0; second.total = 1000;
+      second.start_ms = with_start_ms ? 6000 : 0;
+      second.end_ms = 0;
+
+      const double expected_first_ms = with_start_ms ? 5000.0 : 10000.0;
+      const double expected_second_ms = with_start_ms ? 6000.0 : 10100.0;
+
+      mgr.items[first.id] = &first;
+      base::Time::g_now_unix_ms = 10000;
+      base::TimeTicks::g_now_mono_ms = 2000;
+      obs.OnDownloadCreated(&mgr, &first);
+
+      mgr.items[second.id] = &second;
+      base::Time::g_now_unix_ms = 10100;
+      base::TimeTicks::g_now_mono_ms = 2100;
+      obs.OnDownloadCreated(&mgr, &second);
+
+      auto assert_stable = [&](const char* label) {
+        auto snap = obs.BuildSnapshotDict();
+        const auto& items = snap.FindList("items").items;
+        Check(items.size() == 2 &&
+                  items[0].FindInt("id") == static_cast<int>(second.id) &&
+                  items[1].FindInt("id") == static_cast<int>(first.id),
+              label);
+        Check(items[0].m.at("updatedMs").d == expected_second_ms &&
+                  items[1].m.at("updatedMs").d == expected_first_ms,
+              label);
+      };
+
+      assert_stable("initial concurrent IN_PROGRESS order");
+
+      // Alternating progress updates as wall-clock advances must not swap rows.
+      base::Time::g_now_unix_ms = 10500;
+      base::TimeTicks::g_now_mono_ms = 2500;
+      first.rx = 250;
+      obs.OnDownloadUpdated(&first);
+      assert_stable("after first progress update");
+
+      base::Time::g_now_unix_ms = 10800;
+      base::TimeTicks::g_now_mono_ms = 2800;
+      second.rx = 300;
+      obs.OnDownloadUpdated(&second);
+      assert_stable("after second progress update");
+
+      base::Time::g_now_unix_ms = 11100;
+      base::TimeTicks::g_now_mono_ms = 3100;
+      first.rx = 500;
+      obs.OnDownloadUpdated(&first);
+      assert_stable("after alternating first progress update");
+
+      // Completion updates updatedMs to end_ms and moves item after active row.
+      base::Time::g_now_unix_ms = 12500;
+      base::TimeTicks::g_now_mono_ms = 3500;
+      second.state = download::DownloadItem::COMPLETE;
+      second.rx = 1000;
+      second.end_ms = 12000;
+      obs.OnDownloadUpdated(&second);
+      auto done_snap = obs.BuildSnapshotDict();
+      const auto& done_items = done_snap.FindList("items").items;
+      Check(done_items.size() == 2 &&
+                done_items[0].FindInt("id") == static_cast<int>(first.id) &&
+                done_items[1].FindInt("id") == static_cast<int>(second.id),
+            "completed second moves behind active first");
+      Check(done_items[0].m.at("updatedMs").d == expected_first_ms &&
+                done_items[1].m.at("updatedMs").d == 12000.0,
+            "completed item updatedMs switches to end_ms");
+    };
+
+    run_concurrent_case(/*with_start_ms=*/true);
+    run_concurrent_case(/*with_start_ms=*/false);
+  }
+
   std::printf("DOWNLOAD_OBSERVER_M160_PASS checks=%d\n", g_checks);
   return 0;
 }

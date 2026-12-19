@@ -178,6 +178,11 @@ class ZanDownloadTracker {
     TrackedItem& entry = it->second;
     const ZanDownloadItemView prev = entry.view;
     entry.view = view;
+    if (prev.state == ZanDownloadState::kInProgress &&
+        view.state == ZanDownloadState::kInProgress &&
+        prev.updated_ms > 0) {
+      entry.view.updated_ms = prev.updated_ms;
+    }
     const bool immediate = (prev.state != view.state || prev.is_paused != view.is_paused ||
                             prev.can_open != view.can_open || prev.filename != view.filename);
     const bool progress = (prev.received_bytes != view.received_bytes ||

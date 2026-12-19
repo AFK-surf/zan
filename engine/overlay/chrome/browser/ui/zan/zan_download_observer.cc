@@ -22,10 +22,8 @@ int64_t ExistingItemTimestampMs(download::DownloadItem* item) {
   return t.is_null() ? 0 : (t - base::Time::UnixEpoch()).InMilliseconds();
 }
 
-int64_t ItemTimestampMs(download::DownloadItem* item, bool prefer_existing) {
-  if (prefer_existing) {
-    if (const int64_t ts = ExistingItemTimestampMs(item); ts > 0) return ts;
-  }
+int64_t ItemTimestampMs(download::DownloadItem* item) {
+  if (const int64_t ts = ExistingItemTimestampMs(item); ts > 0) return ts;
   return NowUnixMs();
 }
 
@@ -161,7 +159,7 @@ void ZanDownloadObserver::OnDownloadCreated(content::DownloadManager* manager, d
   if (!manager || manager != manager_ || !item || item->IsTransient()) return;
   if (!item_observations_.IsObservingSource(item)) item_observations_.AddObservation(item);
   ApplyEffect(tracker_.OnCreated(
-      BuildItemView(item, ItemTimestampMs(item, /*prefer_existing=*/true)),
+      BuildItemView(item, ItemTimestampMs(item)),
       false, NowMonotonicMs()));
 }
 
@@ -173,10 +171,8 @@ void ZanDownloadObserver::ManagerGoingDown(content::DownloadManager* manager) {
 void ZanDownloadObserver::OnDownloadUpdated(download::DownloadItem* item) {
   if (!item || !manager_) return;
   const bool transient = item->IsTransient();
-  const bool prefer_existing =
-      (item->GetState() != download::DownloadItem::IN_PROGRESS);
   const ZanDownloadEventEffect effect = tracker_.OnUpdated(
-      BuildItemView(item, ItemTimestampMs(item, prefer_existing)), transient,
+      BuildItemView(item, ItemTimestampMs(item)), transient,
       NowMonotonicMs());
   if (transient && item_observations_.IsObservingSource(item)) item_observations_.RemoveObservation(item);
   ApplyEffect(effect);
