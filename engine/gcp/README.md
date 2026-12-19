@@ -50,6 +50,12 @@ node engine/scripts/gcp-win-release.mjs \
   --out-dir dist/engine-host
 ```
 
+Default CLI runs and the CI workflow always destroy every temporary resource (zero residual instances/disks). For manual
+compile-fix iteration, you can pass `--keep-disk-on-failure` and then retry with `--reuse-disk zan-win-<id>-boot`: the
+Spot VM, self-created NAT/router, and GCS staging prefix are still deleted immediately on failure while the warm boot
+disk is preserved. Once iteration finishes, the disk must be removed either by a successful build or by running
+`--cleanup --run-id <id> --reuse-disk <disk>`.
+
 ## Dual-version warm snapshot retention policy
 
 Company GCP (`afk-internal`) maintains **two warm Chromium snapshot slots** at all times:

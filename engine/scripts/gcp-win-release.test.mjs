@@ -43,6 +43,8 @@ test("parseReleaseArgs supports dynamic defaults, prev-zip inference, and cleanu
   assert.equal(defaults.uploadR2, false);
   assert.equal(defaults.dryRun, false);
   assert.equal(defaults.cleanup, false);
+  assert.equal(defaults.keepDiskOnFailure, false);
+  assert.equal(defaults.reuseDisk, "");
 
   const fromPrevVer = parseReleaseArgs(["--prev-engine-version", "0.5.8-m160.0.8195.45", "--upload-r2", "--dry-run"], {
     repoDir,
@@ -95,6 +97,10 @@ test("renderVmStartupScript includes all zanOwnedDirs, passes bash -n, and has n
   assert.ok(rendered.includes("Customize Zan"));
   assert.ok(rendered.includes('if grep -a -q "Customize Chromium"'));
   assert.equal(rendered.includes("! grep"), false, "must not use ! grep under set -e");
+  assert.ok(rendered.includes("autoninja -C out/Release -k 0 chrome"), "must pass -k 0 to autoninja to expose all Windows compile errors in one pass");
+  const truncateIdx = rendered.indexOf(': > "$LOG"');
+  const execLogIdx = rendered.indexOf('exec >> "$LOG" 2>&1');
+  assert.ok(truncateIdx > 0 && execLogIdx > truncateIdx, "startup script must truncate $LOG before redirecting output");
   assert.ok(rendered.includes("chrome_renderer.dll"));
 });
 
@@ -399,4 +405,379 @@ test("runWinRelease exits poll loop immediately when Spot VM returns NOT_FOUND a
   assert.ok(buildLogCpCalls >= 1, "must attempt best-effort build.log download on VM deletion");
   assert.equal(cleanupDeleteCalled, true, "finally block must still run cleanupGcpResources");
   assert.equal(fs.existsSync(path.join(tmp, "gcp-audit.txt")), true);
+});
+
+test("parseReleaseArgs validates --keep-disk-on-failure and --reuse-disk", () => {
+  const keepOpts = parseReleaseArgs(["--keep-disk-on-failure", "--reuse-disk", "zan-win-prev-1-boot"], { repoDir });
+  assert.equal(keepOpts.keepDiskOnFailure, true);
+  assert.equal(keepOpts.reuseDisk, "zan-win-prev-1-boot");
+
+  const eqOpts = parseReleaseArgs(["--reuse-disk=zan-win-a-boot"], { repoDir });
+  assert.equal(eqOpts.reuseDisk, "zan-win-a-boot");
+
+  const maxLenOk = `zan-win-${"a".repeat(50)}-boot`;
+  assert.equal(maxLenOk.length, 63);
+  assert.equal(parseReleaseArgs(["--reuse-disk", maxLenOk], { repoDir }).reuseDisk, maxLenOk);
+
+  const tooLong = `zan-win-${"a".repeat(51)}-boot`;
+  assert.equal(tooLong.length, 64);
+  for (const bad of ["", "a", "prod-db-data", "zan-win-Upper-boot", "zan-win-bad_1-boot", "zan-win-prev-1", tooLong]) {
+    assert.throws(() => parseReleaseArgs(["--reuse-disk", bad], { repoDir }), /Invalid --reuse-disk/);
+    assert.throws(() => parseReleaseArgs([`--reuse-disk=${bad}`], { repoDir }), /Invalid --reuse-disk/);
+  }
+});
+
+test("--keep-disk-on-failure preserves boot disk on failure (while deleting VM, self-created NAT/router, GCS) and still deletes disk on success", async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "zan-gcp-keep-disk-test-"));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+
+  // 1) Failure path: VM/NAT/router/GCS deleted, boot disk preserved with reuse & cleanup commands in log and audit.
+  const failOut = path.join(tmp, "fail");
+  const failOpts = parseReleaseArgs(
+    ["--ref", "HEAD", "--run-id", "keepfail-1", "--out-dir", failOut, "--keep-disk-on-failure"],
+    { repoDir },
+  );
+  const failGcloudCalls = [];
+  const failLogs = [];
+
+  const failRun = (cmd, args, runOpts) => {
+    if (cmd === "git" && args.includes("--porcelain")) return "";
+    if (cmd === "git" && args.includes("rev-parse")) return `${"1".repeat(40)}\n`;
+    if (cmd === "git" && args.includes("archive")) {
+      fs.writeFileSync(args[args.indexOf("-o") + 1], "fake-tar-gz");
+      return "";
+    }
+    if (cmd === "bash" && args[0] === "-n") return execFileSync(cmd, args, runOpts);
+    if (cmd === "gcloud") {
+      failGcloudCalls.push(args);
+      if (args[0] === "compute" && args[1] === "routers" && (args[2] === "describe" || args[3] === "describe")) {
+        throw new Error("not found");
+      }
+      if (args[0] === "compute" && args[1] === "disks" && args[2] === "describe") return "READY\n";
+      if (args[0] === "storage" && args[1] === "ls") return "gs://bucket/RESULT.json\n";
+      if (args[0] === "storage" && args[1] === "cp" && args[2].endsWith("/RESULT.json")) {
+        fs.writeFileSync(
+          args[3],
+          JSON.stringify({ runId: "keepfail-1", ok: false, phase: "gn_gen_and_incremental_compile", error: "compile failed" }),
+        );
+        return "";
+      }
+      return "";
+    }
+    return "";
+  };
+
+  await assert.rejects(
+    () => runWinRelease(failOpts, { run: failRun, log: (m) => failLogs.push(m), sleep: () => {}, env: {} }),
+    /GCP Windows host build failed/,
+  );
+
+  assert.ok(failGcloudCalls.some((a) => a[1] === "instances" && a[2] === "delete" && a[3] === "zan-win-keepfail-1"));
+  assert.equal(
+    failGcloudCalls.some((a) => a[1] === "disks" && a[2] === "delete"),
+    false,
+    "must not delete boot disk when build fails with --keep-disk-on-failure",
+  );
+  assert.ok(failGcloudCalls.some((a) => a[1] === "routers" && a[2] === "nats" && a[3] === "delete"));
+  assert.ok(failGcloudCalls.some((a) => a[1] === "routers" && a[2] === "delete"));
+  assert.ok(failGcloudCalls.some((a) => a[0] === "storage" && a[1] === "rm" && a[3].endsWith("/keepfail-1")));
+
+  const auditText = fs.readFileSync(path.join(failOut, "gcp-audit.txt"), "utf8");
+  for (const text of [auditText, failLogs.join("\n")]) {
+    assert.ok(text.includes("zan-win-keepfail-1-boot"));
+    assert.ok(text.includes("--reuse-disk zan-win-keepfail-1-boot"));
+    assert.ok(text.includes("--cleanup --run-id keepfail-1"));
+    assert.ok(text.includes("gcloud compute disks delete zan-win-keepfail-1-boot"));
+  }
+
+  // 2) Success path: even with --keep-disk-on-failure, boot disk MUST be deleted.
+  const okOut = path.join(tmp, "ok");
+  const okOpts = parseReleaseArgs(
+    ["--ref", "HEAD", "--run-id", "keepok-1", "--out-dir", okOut, "--keep-disk-on-failure"],
+    { repoDir },
+  );
+  const hostStage = path.join(tmp, "host-stage", "zan-host-win32-x64");
+  fs.mkdirSync(hostStage, { recursive: true });
+  fs.writeFileSync(path.join(hostStage, "chrome.exe"), "MZ-exe");
+  fs.writeFileSync(path.join(hostStage, "chrome.dll"), "MZ-dll");
+  fs.writeFileSync(path.join(hostStage, "chrome_elf.dll"), "MZ-elf");
+  const sampleZip = path.join(tmp, "sample-host.zip");
+  execFileSync("python3", [
+    "-c",
+    `import os, sys, zipfile
+root, out = sys.argv[1], sys.argv[2]
+with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as zf:
+  for fn in sorted(os.listdir(root)):
+    zf.write(os.path.join(root, fn), f"zan-host-win32-x64/{fn}")`,
+    hostStage,
+    sampleZip,
+  ]);
+  const sampleSha = execFileSync("shasum", ["-a", "256", sampleZip], { encoding: "utf8" }).split(/\s+/)[0];
+  const sampleBytes = fs.statSync(sampleZip).size;
+
+  const okGcloudCalls = [];
+  const okRun = (cmd, args, runOpts) => {
+    if (cmd === "git" && args.includes("--porcelain")) return "";
+    if (cmd === "git" && args.includes("rev-parse")) return `${"1".repeat(40)}\n`;
+    if (cmd === "git" && args.includes("archive")) {
+      fs.writeFileSync(args[args.indexOf("-o") + 1], "fake-tar-gz");
+      return "";
+    }
+    if (cmd === "bash" && args[0] === "-n") return execFileSync(cmd, args, runOpts);
+    if (cmd === "unzip") return execFileSync(cmd, args, runOpts);
+    if (cmd === "gcloud") {
+      okGcloudCalls.push(args);
+      if (args[0] === "compute" && args[1] === "disks" && args[2] === "describe") return "READY\n";
+      if (args[0] === "storage" && args[1] === "ls") return "gs://bucket/RESULT.json\n";
+      if (args[0] === "storage" && args[1] === "cp" && args[2].endsWith("/RESULT.json")) {
+        fs.writeFileSync(
+          args[3],
+          JSON.stringify({ runId: "keepok-1", ok: true, hostSha256: sampleSha, hostBytes: sampleBytes }),
+        );
+        return "";
+      }
+      if (args[0] === "storage" && args[1] === "cp" && args[2].endsWith("/host.zip")) {
+        fs.copyFileSync(sampleZip, args[3]);
+        return "";
+      }
+      return "";
+    }
+    if (cmd.endsWith("zan-release-tool")) return `${"a".repeat(64)}\n`;
+    return "";
+  };
+
+  const okRes = cleanupGcpResources(okOpts, {
+    run: (cmd, args) => {
+      okGcloudCalls.push(args);
+      return "";
+    },
+    log: () => {},
+    sleep: () => {},
+    keepDisk: false,
+  });
+  assert.equal(okRes.keptDisk, null);
+  assert.ok(okGcloudCalls.some((a) => a[1] === "disks" && a[2] === "delete" && a[3] === "zan-win-keepok-1-boot"));
+
+  const okRunCalls2 = [];
+  const resSuccess = await runWinRelease(okOpts, {
+    run: (cmd, args, runOpts) => {
+      if (cmd === "gcloud") okRunCalls2.push(args);
+      if (cmd === "git" && args.includes("ls-tree")) return execFileSync(cmd, args, runOpts);
+      if (cmd === "git" && args.includes("show")) return execFileSync(cmd, args, runOpts);
+      if (cmd === "git" && args.includes("rev-parse")) {
+        if (args.includes("HEAD^{commit}")) return execFileSync("git", ["-C", repoDir, "rev-parse", "HEAD"], { encoding: "utf8" });
+        return execFileSync(cmd, args, runOpts);
+      }
+      if (path.basename(String(cmd)) === "pionc") return "";
+      return okRun(cmd, args, runOpts);
+    },
+    log: () => {},
+    sleep: () => {},
+    env: {},
+  });
+  assert.equal(resSuccess.snippet.platform, "win32-x64");
+  assert.ok(
+    okRunCalls2.some((a) => a[1] === "disks" && a[2] === "delete" && a[3] === "zan-win-keepok-1-boot"),
+    "successful runWinRelease must delete boot disk even when --keep-disk-on-failure is set",
+  );
+});
+
+test("--reuse-disk skips disks create, attaches reused disk to Spot VM, and --cleanup --reuse-disk deletes it even with --keep-disk-on-failure", async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "zan-gcp-reuse-disk-test-"));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+
+  const reuseDisk = "zan-win-prev-warm-boot";
+  const opts = parseReleaseArgs(
+    ["--ref", "HEAD", "--run-id", "retry-2", "--out-dir", tmp, "--reuse-disk", reuseDisk, "--keep-disk-on-failure"],
+    { repoDir },
+  );
+
+  const gcloudCalls = [];
+  const mockRun = (cmd, args, runOpts) => {
+    if (cmd === "git" && args.includes("--porcelain")) return "";
+    if (cmd === "git" && args.includes("rev-parse")) return `${"1".repeat(40)}\n`;
+    if (cmd === "git" && args.includes("archive")) {
+      fs.writeFileSync(args[args.indexOf("-o") + 1], "fake-tar-gz");
+      return "";
+    }
+    if (cmd === "bash" && args[0] === "-n") return execFileSync(cmd, args, runOpts);
+    if (cmd === "gcloud") {
+      gcloudCalls.push(args);
+      if (args[0] === "compute" && args[1] === "disks" && args[2] === "describe") return "READY\n";
+      if (args[0] === "compute" && args[1] === "instances" && args[2] === "describe") {
+        const err = new Error("not found");
+        err.stderr = "NOT_FOUND";
+        throw err;
+      }
+      if (args[0] === "storage" && args[1] === "ls") throw new Error("matched no objects");
+      if (args[0] === "storage" && args[1] === "cp" && (args[2].endsWith("/RESULT.json") || args[2].endsWith("/build.log"))) {
+        throw new Error("not found");
+      }
+      return "";
+    }
+    return "";
+  };
+
+  await assert.rejects(
+    () => runWinRelease(opts, { run: mockRun, log: () => {}, sleep: () => {}, env: {} }),
+    /vmState=DELETED/,
+  );
+
+  assert.equal(
+    gcloudCalls.some((a) => a[1] === "disks" && a[2] === "create"),
+    false,
+    "--reuse-disk must skip gcloud compute disks create",
+  );
+  assert.ok(
+    gcloudCalls.some((a) => a[1] === "disks" && a[2] === "describe" && a[3] === reuseDisk),
+    "--reuse-disk must check reused disk status",
+  );
+  const createInst = gcloudCalls.find((a) => a[1] === "instances" && a[2] === "create");
+  assert.ok(createInst, "must create Spot VM");
+  assert.ok(
+    createInst.includes(`--disk=name=${reuseDisk},boot=yes,auto-delete=no`),
+    "Spot VM must attach reused disk",
+  );
+  assert.equal(
+    gcloudCalls.some((a) => a[1] === "disks" && a[2] === "delete"),
+    false,
+    "failed run with --keep-disk-on-failure must keep reused disk",
+  );
+  const auditAfterFail = fs.readFileSync(path.join(tmp, "gcp-audit.txt"), "utf8");
+  assert.ok(auditAfterFail.includes(`--cleanup --run-id retry-2 --reuse-disk ${reuseDisk}`));
+
+  // Explicit --cleanup with --reuse-disk (even if --keep-disk-on-failure is also passed) must delete the reused disk.
+  const cleanupOpts = parseReleaseArgs(
+    ["--cleanup", "--run-id", "retry-2", "--out-dir", tmp, "--reuse-disk", reuseDisk, "--keep-disk-on-failure"],
+    { repoDir },
+  );
+  const cleanupCalls = [];
+  await runWinRelease(cleanupOpts, {
+    run: (cmd, args) => {
+      assert.equal(cmd, "gcloud");
+      cleanupCalls.push(args);
+      return "";
+    },
+    log: () => {},
+    sleep: () => {},
+  });
+  assert.ok(cleanupCalls.some((a) => a[1] === "instances" && a[2] === "delete" && a[3] === "zan-win-retry-2"));
+  assert.ok(cleanupCalls.some((a) => a[1] === "disks" && a[2] === "delete" && a[3] === reuseDisk));
+  assert.equal(
+    cleanupCalls.some((a) => a[1] === "disks" && a[2] === "delete" && a[3] === "zan-win-retry-2-boot"),
+    false,
+    "--cleanup --reuse-disk must target the reused disk rather than default bootDisk",
+  );
+});
+
+test("--reuse-disk without --keep-disk-on-failure preserves disk on describe/stockout failures, and pre-disk failure does not report [KEPT DISK]", async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "zan-gcp-reuse-guard-test-"));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+
+  const reuseDisk = "zan-win-existing-1-boot";
+
+  // 1) --reuse-disk WITHOUT --keep-disk-on-failure: disks describe error must not delete the reused disk.
+  const descOut = path.join(tmp, "desc-fail");
+  const descOpts = parseReleaseArgs(
+    ["--ref", "HEAD", "--run-id", "reuse-desc", "--out-dir", descOut, "--reuse-disk", reuseDisk],
+    { repoDir },
+  );
+  const descCalls = [];
+  await assert.rejects(
+    () =>
+      runWinRelease(descOpts, {
+        run: (cmd, args, runOpts) => {
+          if (cmd === "git" && args.includes("--porcelain")) return "";
+          if (cmd === "git" && args.includes("rev-parse")) return `${"1".repeat(40)}\n`;
+          if (cmd === "git" && args.includes("archive")) {
+            fs.writeFileSync(args[args.indexOf("-o") + 1], "fake-tar-gz");
+            return "";
+          }
+          if (cmd === "bash" && args[0] === "-n") return execFileSync(cmd, args, runOpts);
+          if (cmd === "gcloud") {
+            descCalls.push(args);
+            if (args[1] === "disks" && args[2] === "describe") throw new Error("disk temporarily unavailable");
+            return "";
+          }
+          return "";
+        },
+        log: () => {},
+        sleep: () => {},
+        env: {},
+      }),
+    /disk temporarily unavailable/,
+  );
+  assert.equal(
+    descCalls.some((a) => a[1] === "disks" && a[2] === "delete"),
+    false,
+    "--reuse-disk must preserve disk on describe failure even without --keep-disk-on-failure",
+  );
+  assert.ok(fs.readFileSync(path.join(descOut, "gcp-audit.txt"), "utf8").includes("[KEPT DISK]"));
+
+  // 2) --reuse-disk WITHOUT --keep-disk-on-failure: Spot VM stockout must not delete the reused disk.
+  const stockOut = path.join(tmp, "stockout");
+  const stockOpts = parseReleaseArgs(
+    ["--ref", "HEAD", "--run-id", "reuse-stock", "--out-dir", stockOut, "--reuse-disk", reuseDisk],
+    { repoDir },
+  );
+  const stockCalls = [];
+  await assert.rejects(
+    () =>
+      runWinRelease(stockOpts, {
+        run: (cmd, args, runOpts) => {
+          if (cmd === "git" && args.includes("--porcelain")) return "";
+          if (cmd === "git" && args.includes("rev-parse")) return `${"1".repeat(40)}\n`;
+          if (cmd === "git" && args.includes("archive")) {
+            fs.writeFileSync(args[args.indexOf("-o") + 1], "fake-tar-gz");
+            return "";
+          }
+          if (cmd === "bash" && args[0] === "-n") return execFileSync(cmd, args, runOpts);
+          if (cmd === "gcloud") {
+            stockCalls.push(args);
+            if (args[1] === "disks" && args[2] === "describe") return "READY\n";
+            if (args[1] === "instances" && args[2] === "create") throw new Error("ZONE_RESOURCE_POOL_EXHAUSTED");
+            return "";
+          }
+          return "";
+        },
+        log: () => {},
+        sleep: () => {},
+        env: {},
+      }),
+    /Failed to create Spot VM/,
+  );
+  assert.equal(
+    stockCalls.some((a) => a[1] === "disks" && a[2] === "delete"),
+    false,
+    "--reuse-disk must preserve disk on Spot VM stockout even without --keep-disk-on-failure",
+  );
+
+  // 3) --keep-disk-on-failure failing before disks create (git archive failure) must NOT report [KEPT DISK].
+  const preDiskOut = path.join(tmp, "pre-disk");
+  const preDiskOpts = parseReleaseArgs(
+    ["--ref", "HEAD", "--run-id", "predisk-1", "--out-dir", preDiskOut, "--keep-disk-on-failure"],
+    { repoDir },
+  );
+  await assert.rejects(
+    () =>
+      runWinRelease(preDiskOpts, {
+        run: (cmd, args, runOpts) => {
+          if (cmd === "git" && args.includes("--porcelain")) return "";
+          if (cmd === "git" && args.includes("rev-parse")) return `${"1".repeat(40)}\n`;
+          if (cmd === "git" && args.includes("archive")) throw new Error("git archive failed");
+          if (cmd === "bash" && args[0] === "-n") return execFileSync(cmd, args, runOpts);
+          return "";
+        },
+        log: () => {},
+        sleep: () => {},
+        env: {},
+      }),
+    /git archive failed/,
+  );
+  const preDiskAudit = fs.readFileSync(path.join(preDiskOut, "gcp-audit.txt"), "utf8");
+  assert.equal(
+    preDiskAudit.includes("[KEPT DISK]"),
+    false,
+    "pre-disk failure must not report [KEPT DISK] in gcp-audit.txt",
+  );
 });

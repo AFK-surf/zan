@@ -909,14 +909,19 @@ jobs:
           if git rev-parse -q --verify "refs/tags/${TAG}" >/dev/null; then
             verify_tag_commit
           else
-            if gh api -X POST "repos/${GITHUB_REPOSITORY}/git/refs" \
+            if TAG_CREATE_OUT="$(gh api -X POST "repos/${GITHUB_REPOSITORY}/git/refs" \
               -f "ref=refs/tags/${TAG}" \
-              -f "sha=${ARTIFACT_SHA}" >/dev/null 2>&1; then
+              -f "sha=${ARTIFACT_SHA}" 2>&1)"; then
               echo "Created tag ${TAG} -> ${ARTIFACT_SHA}"
             else
-              echo "Tag ${TAG} creation raced; fetching remote ref to verify commit..."
-              git fetch --no-tags origin "refs/tags/${TAG}:refs/tags/${TAG}"
-              verify_tag_commit
+              echo "Tag ${TAG} creation failed; checking remote ref in case creation raced..."
+              if git fetch --no-tags origin "refs/tags/${TAG}:refs/tags/${TAG}"; then
+                echo "Tag ${TAG} already exists remotely (POST returned: ${TAG_CREATE_OUT}); verifying commit..."
+                verify_tag_commit
+              else
+                echo "ERROR: failed to create tag ${TAG} (${ARTIFACT_SHA}): ${TAG_CREATE_OUT}" >&2
+                exit 1
+              fi
             fi
           fi
 
