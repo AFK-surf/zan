@@ -113,6 +113,66 @@ test "win_apply_error reports non-zero machine-apply exit codes and errors" {
   debug_assert(win_apply_error(Ok(1223)) == "machine-apply exit 1223", "UAC cancel exit 1223")
   debug_assert(win_apply_error(Ok(15)) == "machine-apply exit 15", "delta failure exit 15")
   debug_assert(win_apply_error(Err("pending payload mismatch")) == "pending payload mismatch", "Err propagates message")
+  debug_assert(win_relaunch_status_message("machine-apply exit 1223", false).contains("cancelled"), "1223 msg")
+  debug_assert(win_relaunch_status_message("machine-apply exit 3", false).contains("still open"), "3 msg")
+  debug_assert(win_relaunch_status_message("machine-apply exit 4", false).contains("busy"), "4 msg")
+  debug_assert(win_relaunch_status_message("machine-apply exit 15", true).contains("delta update"), "15 delta msg")
+  debug_assert(win_relaunch_status_message("machine-apply exit 15", false).contains("replace its files"), "15 full msg")
+  debug_assert(win_relaunch_status_message("machine-apply exit 17", false).contains("conflicts"), "17 msg")
+  for code in ["12", "13", "14", "16"] {
+    debug_assert(win_relaunch_status_message("machine-apply exit " + code, false).contains("installation folder"), code + " msg")
+  }
+  debug_assert(win_relaunch_status_message("boom", false) == "Update failed: boom", "fallback msg")
+}
+
+test "record_win_relaunch_failure_status writes status.json and ignores foreign-target errors" (w : World) {
+  let tmp = mk_tmp(w, "relaunch-status")
+  let user_data = path_join(tmp, "profile")
+  let app_dir = path_join(tmp, "Application")
+  let target = path_join(app_dir, "chrome.exe")
+  must_ok(fs_result(fs_ops::mkdir_p(app_dir, mode=493)))
+  let pending = PendingAppUpdate::{
+    version: "0.5.9", from_version: "0.5.8", delta_from_version: "0.5.8", engine_version: "m160",
+    tree_sha256: "", staged_path: "", install_path: tmp, running_bundle_path: "",
+    method: "installer", installer_sha256: "", envelope_path: "",
+    downloaded_bytes: 10L, full_archive_bytes: 100L, ready_at: "", swapped: false, resume: false,
+  }
+  record_win_relaunch_failure_status(w, user_data, target, pending, "")
+  record_win_relaunch_failure_status(w, user_data, target, pending, "pending update targets another installation")
+  record_win_relaunch_failure_status(w, user_data, target, pending, "machine update targets another installation")
+  debug_assert(fs::stat(w, update_status_file(user_data)).is_err(), "no status written for empty or foreign-target errors")
+
+  record_win_relaunch_failure_status(w, user_data, target, pending, "machine-apply exit 15")
+  let fallback_status = must_ok(parse_update_status(must_ok(read_text(w, update_status_file(user_data)))))
+  debug_assert(fallback_status.state == "error", "error state")
+  debug_assert(fallback_status.current_version == "0.5.8" && fallback_status.bundle_version == "0.5.8", "fallback from_version")
+  debug_assert(fallback_status.available_version == "0.5.9" && fallback_status.layer == "delta", "delta metadata")
+  debug_assert(fallback_status.full_archive_bytes == 100L, "full archive bytes kept")
+  debug_assert(fallback_status.message.contains("delta update"), "delta failure message")
+
+  write_fake(w, path_join(app_dir, "zan-version.json"), "{\"version\":\"0.5.7\"}")
+  let full_pending = PendingAppUpdate::{ ..pending, delta_from_version: "" }
+  record_win_relaunch_failure_status(w, user_data, target, full_pending, "machine-apply exit 17")
+  let file_status = must_ok(parse_update_status(must_ok(read_text(w, update_status_file(user_data)))))
+  debug_assert(file_status.current_version == "0.5.7" && file_status.layer == "full", "version read from zan-version.json")
+  debug_assert(file_status.message.contains("conflicts"), "conflict message")
+
+  // If a newer offer B replaced pending.json while A was failing, keep B's status.
+  let offer_b = PendingAppUpdate::{ ..pending, version: "0.5.10", installer_sha256: "b" }
+  must_ok(mac_write_json(mac_pending_path(user_data), marshal_pending_app_update(offer_b)))
+  must_ok(write_update_status(user_data, marshal_update_status(UpdateStatus::{
+    ..file_status, state: "staged_app", available_version: "0.5.10", message: "offer B ready",
+  })))
+  record_win_relaunch_failure_status(w, user_data, target, pending, "machine-apply exit 15")
+  let preserved = must_ok(parse_update_status(must_ok(read_text(w, update_status_file(user_data)))))
+  debug_assert(preserved.state == "staged_app" && preserved.available_version == "0.5.10", "keep offer B status")
+
+  // When pending.json still matches offer A, write A's failure status.
+  must_ok(mac_write_json(mac_pending_path(user_data), marshal_pending_app_update(pending)))
+  record_win_relaunch_failure_status(w, user_data, target, pending, "machine-apply exit 15")
+  let overwritten = must_ok(parse_update_status(must_ok(read_text(w, update_status_file(user_data)))))
+  debug_assert(overwritten.state == "error" && overwritten.available_version == "0.5.9", "write matching offer A error")
+  let _ = fs::remove_all(w, tmp)
 }
 
 fn relaunch_ui_pending(w : World, user_data : String, install : String, staged : String, swapped : Bool, method : String) -> Unit {
@@ -235,6 +295,8 @@ test "the update window's failure messages and the machine Setup's stages" {
   debug_assert(relaunch_ui_failure("machine-apply exit 3") == "Another Zan window is still open. Zan reopens on the version you had.", "running")
   debug_assert(relaunch_ui_failure("other processes are still running inside target app bundle").starts_with("Another Zan window"), "mac busy")
   debug_assert(relaunch_ui_failure("machine-apply exit 15") == "Zan couldn’t replace its files. Zan reopens on the version you had.", "other")
+  debug_assert(relaunch_ui_failure("machine-apply exit 4") == "Another Zan installer is busy. Zan reopens on the version you had.", "installer busy")
+  debug_assert(relaunch_ui_failure("machine-apply exit 17") == "This update conflicts with the installed version. Zan reopens on the version you had.", "conflict")
   // Waiting for approval, claimed, writing, moved into place; never back.
   debug_assert(relaunch_machine_level(0, false, false, false) == 0, "nothing yet")
   debug_assert(relaunch_machine_level(0, true, false, false) == 1, "claimed")

@@ -1,4 +1,7 @@
 import "fetch"
+import "fs"
+import "os"
+import "proc"
 
 test "TLS read failures take the transfer retry path after response headers" (w : World) {
   let tls = fetch::FetchError::{ kind: fetch::ErrorKind::Tls, message: "private detail", cause: None }
@@ -47,4 +50,180 @@ test "default release feed tries zan.bz first and falls back to zan-surf.pages.d
     Ok(FetchedEnvelope::{ body: "{}", base_url: base })
   })
   debug_assert(primary.length() == 1 && first.is_ok(), "a healthy zan.bz never touches the fallback: " + primary.join(","))
+}
+
+test "artifact_fallback_bases trims, deduplicates and excludes the active origin" {
+  let defaults = artifact_fallback_bases([], "https://zan.bz/r/")
+  debug_assert(defaults.join(",") == "https://zan-surf.pages.dev/r", defaults.join(","))
+  debug_assert(artifact_fallback_bases([], "http://127.0.0.1:9999").is_empty(), "synthetic origin does not fall back to live CDN")
+  debug_assert(artifact_fallback_bases([], "").is_empty(), "empty origin does not fall back to live CDN")
+  let custom = artifact_fallback_bases(
+    ["https://a.example/r/", "", "https://b.example/r", "https://a.example/r", "https://c.example/r/"],
+    "https://a.example/r",
+  )
+  debug_assert(custom.join(",") == "https://b.example/r,https://c.example/r", custom.join(","))
+}
+
+test "download_verified_artifact reports progress, resets retries after 256 KiB and fails over across origins" (w : World) {
+  if os::is_windows() { return }
+  let tmp = mk_tmp(w, "fetch-resume")
+  let ready = path_join(tmp, "ready.txt")
+  let stats = path_join(tmp, "stats.txt")
+  let script = "import hashlib, http.server, json, sys, threading\n" +
+  "p600 = b'0123456789' * 60000\n" +
+  "p300 = b'abcdefghij' * 30000\n" +
+  "p_starve = b'0123456789abcdef' * (15 * 16384)\n" +
+  "p10 = b'0123456789'\n" +
+  "lock = threading.Lock()\n" +
+  "counts = {}\n" +
+  "if_ranges = []\n" +
+  "ranges = []\n" +
+  "def bump(k):\n" +
+  "  with lock:\n" +
+  "    counts[k] = counts.get(k, 0) + 1\n" +
+  "    return counts[k]\n" +
+  "def send_partial(h, data, n, etag=None):\n" +
+  "  h.send_response(200)\n" +
+  "  h.send_header('Content-Length', str(len(data)))\n" +
+  "  if etag: h.send_header('ETag', etag)\n" +
+  "  h.send_header('Connection', 'close')\n" +
+  "  h.end_headers()\n" +
+  "  h.wfile.write(data[:n])\n" +
+  "  h.wfile.flush()\n" +
+  "  h.close_connection = True\n" +
+  "def send_206(h, data, start, limit=None):\n" +
+  "  body = data[start:] if limit is None else data[start:start+limit]\n" +
+  "  h.send_response(206)\n" +
+  "  h.send_header('Content-Range', f'bytes {start}-{len(data)-1}/{len(data)}')\n" +
+  "  h.send_header('Content-Length', str(len(data) - start))\n" +
+  "  h.send_header('Connection', 'close')\n" +
+  "  h.end_headers()\n" +
+  "  h.wfile.write(body)\n" +
+  "  h.wfile.flush()\n" +
+  "  h.close_connection = True\n" +
+  "def parse_start(h):\n" +
+  "  r = h.headers.get('Range') or ''\n" +
+  "  return int(r[6:-1]) if r.startswith('bytes=') and r.endswith('-') else 0\n" +
+  "def send_status(h, code):\n" +
+  "  h.send_response(code)\n" +
+  "  h.send_header('Content-Length', '0')\n" +
+  "  h.send_header('Connection', 'close')\n" +
+  "  h.end_headers()\n" +
+  "  h.close_connection = True\n" +
+  "class H1(http.server.BaseHTTPRequestHandler):\n" +
+  "  def log_message(self, *a): pass\n" +
+  "  def do_GET(self):\n" +
+  "    n = bump('s1:' + self.path)\n" +
+  "    if self.path == '/releases/1.0.0/reset.bin':\n" +
+  "      if n == 1: send_partial(self, p600, 300000, '\"r1\"')\n" +
+  "      elif n in (2, 3): send_status(self, 503)\n" +
+  "      else: send_206(self, p600, 300000)\n" +
+  "    elif self.path in ('/releases/1.0.0/fallback.bin', '/releases/1.0.0/reset200.bin'):\n" +
+  "      if n == 1: send_partial(self, p300, 100000, '\"s1\"')\n" +
+  "      else: send_status(self, 503)\n" +
+  "    elif self.path == '/releases/1.0.0/starve.bin':\n" +
+  "      if n == 1: send_partial(self, p_starve, 262144, '\"st1\"')\n" +
+  "      else: send_206(self, p_starve, parse_start(self), 262144)\n" +
+  "    elif self.path == '/releases/1.0.0/small.bin':\n" +
+  "      if n == 1: send_partial(self, p10, 4)\n" +
+  "      elif n == 2: send_status(self, 429)\n" +
+  "      else: send_status(self, 503)\n" +
+  "    else: send_status(self, 404)\n" +
+  "class H2(http.server.BaseHTTPRequestHandler):\n" +
+  "  def log_message(self, *a): pass\n" +
+  "  def do_GET(self):\n" +
+  "    bump('s2:' + self.path)\n" +
+  "    with lock:\n" +
+  "      if_ranges.append(self.headers.get('If-Range'))\n" +
+  "      ranges.append(self.headers.get('Range'))\n" +
+  "    if self.path == '/releases/1.0.0/fallback.bin':\n" +
+  "      send_206(self, p300, 100000)\n" +
+  "    elif self.path == '/releases/1.0.0/reset200.bin':\n" +
+  "      send_partial(self, p300, len(p300), '\"s2\"')\n" +
+  "    elif self.path == '/releases/1.0.0/starve.bin':\n" +
+  "      send_206(self, p_starve, parse_start(self))\n" +
+  "    else: send_status(self, 404)\n" +
+  "s1 = http.server.ThreadingHTTPServer(('127.0.0.1', 0), H1)\n" +
+  "s2 = http.server.ThreadingHTTPServer(('127.0.0.1', 0), H2)\n" +
+  "threading.Thread(target=s1.serve_forever, daemon=True).start()\n" +
+  "threading.Thread(target=s2.serve_forever, daemon=True).start()\n" +
+  "lines = [str(s1.server_address[1]), str(s2.server_address[1]),\n" +
+  "  hashlib.sha256(p600).hexdigest(), hashlib.sha256(p300).hexdigest(), hashlib.sha256(p10).hexdigest(),\n" +
+  "  hashlib.sha256(p_starve).hexdigest()]\n" +
+  "open(sys.argv[1], 'w').write('\\n'.join(lines))\n" +
+  "sys.stdin.read()\n" +
+  "open(sys.argv[2], 'w').write(json.dumps({'counts': counts, 'if_ranges': if_ranges, 'ranges': ranges}))\n" +
+  "s1.shutdown(); s2.shutdown()\n"
+  let child = must_ok(io_result(proc::start(w, ["python3", "-c", script, ready, stats], proc::SpawnOptions::{
+    ..proc::spawn_options(), stdin: proc::Stdio::Pipe,
+  })))
+  let deadline = proc::monotonic_ms(w) + 5000L
+  while fs::stat(w, ready).is_err() && proc::monotonic_ms(w) < deadline { sleep_ms(w, 20) }
+  debug_assert(fs::stat(w, ready).is_ok(), "http fixture started")
+  let info = must_ok(read_text(w, ready)).split("\n")
+  let base1 = "http://127.0.0.1:" + info[0]
+  let base2 = "http://127.0.0.1:" + info[1]
+  let sha600 = info[2]
+  let sha300 = info[3]
+  let sha10 = info[4]
+  let sha_starve = info[5]
+
+  // 1. Progress >= 256 KiB resets consecutive failure count (4 attempts succeed).
+  let reset_events : Array[Int64] = []
+  let reset_path = must_ok(download_verified_artifact(
+    w, base1, "releases/1.0.0/reset.bin", sha600, 600000L, allow_http=true,
+    on_progress=Some(fn(done : Int64, _size : Int64) -> Unit { reset_events.push(done) }),
+  ))
+  let _ = fs::remove_file(w, reset_path)
+  debug_assert(reset_events.length() >= 2 && reset_events[reset_events.length() - 1] == 600000L, "reset progress reported")
+
+  // 2. Cross-origin Range resume drops If-Range and finishes from fallback origin.
+  let fb_events : Array[Int64] = []
+  let fb_path = must_ok(download_verified_artifact(
+    w, base1, "releases/1.0.0/fallback.bin", sha300, 300000L, allow_http=true,
+    on_progress=Some(fn(done : Int64, _size : Int64) -> Unit { fb_events.push(done) }),
+    fallback_bases=[base2],
+  ))
+  let _ = fs::remove_file(w, fb_path)
+  debug_assert(fb_events.length() >= 2 && fb_events[fb_events.length() - 1] == 300000L, "fallback progress reported")
+
+  // 3. Fallback returning 200 resets progress to 0 before restarting.
+  let mut saw_zero_reset = false
+  let mut prev_done = 0L
+  let r200_path = must_ok(download_verified_artifact(
+    w, base1, "releases/1.0.0/reset200.bin", sha300, 300000L, allow_http=true,
+    on_progress=Some(fn(done : Int64, _size : Int64) -> Unit {
+      if prev_done > 0L && done == 0L { saw_zero_reset = true }
+      prev_done = done
+    }),
+    fallback_bases=[base2],
+  ))
+  let _ = fs::remove_file(w, r200_path)
+  debug_assert(saw_zero_reset, "HTTP 200 restart emits 0 progress reset")
+
+  // 4. Flaky primary progressing 256 KiB per request cannot starve fallback origin.
+  let starve_path = must_ok(download_verified_artifact(
+    w, base1, "releases/1.0.0/starve.bin", sha_starve, 3932160L, allow_http=true,
+    fallback_bases=[base2],
+  ))
+  let _ = fs::remove_file(w, starve_path)
+
+  // 5. Small payload with no fallback still stops at 3 attempts with HTTP 503.
+  let small_res = download_verified_artifact(w, base1, "releases/1.0.0/small.bin", sha10, 10L, allow_http=true)
+  match small_res {
+    Err(msg) => debug_assert(msg == "GET releases/1.0.0/small.bin: HTTP 503", msg)
+    Ok(_) => panic("small failure unexpectedly succeeded")
+  }
+
+  proc::child_close_stdin(w, child)
+  let _ = proc::child_wait(w, child)
+  proc::child_close(w, child)
+  let recorded = must_ok(read_text(w, stats))
+  debug_assert(recorded.contains("\"s1:/releases/1.0.0/reset.bin\": 4"), recorded)
+  debug_assert(recorded.contains("\"s1:/releases/1.0.0/starve.bin\": 13"), recorded)
+  debug_assert(recorded.contains("\"s2:/releases/1.0.0/starve.bin\": 1"), recorded)
+  debug_assert(recorded.contains("\"s1:/releases/1.0.0/small.bin\": 3"), recorded)
+  debug_assert(recorded.contains("\"if_ranges\": [null, null, null]"), recorded)
+  debug_assert(recorded.contains("\"bytes=100000-\""), recorded)
+  let _ = fs::remove_all(w, tmp)
 }

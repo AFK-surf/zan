@@ -5,6 +5,7 @@ import "fs_ops"
 import "ioerr"
 import "json"
 import "os"
+import "proc"
 
 fn win_absolute(path : String) -> Bool {
   let n = win_volume_len(path, true)
@@ -261,7 +262,10 @@ fn win_download_candidate(
   artifact : PlatformArtifact, payload : UpdatePayload, stage : String,
 ) -> Result[Unit, String] {
   write_workflow_status(w, ctx, effective, UpdateState::Downloading, version=version, layer=payload.method, total=payload.size)?
-  let file = download_verified_artifact(w, base, payload.url, payload.sha, payload.size)?
+  let fallback = artifact_fallback_bases(ctx.base_urls, base)
+  let progress = download_progress_reporter(w, ctx, effective, version, payload.method)
+  let file = download_verified_artifact(w, base, payload.url, payload.sha, payload.size,
+    on_progress=Some(progress), fallback_bases=fallback)?
   let result = if payload.method == "delta" {
     match apply_release_delta(w, ctx.bundle_dir, file, stage, artifact.tree_sha256) {
       Ok(_) => Ok(())
@@ -383,6 +387,19 @@ fn win_register_stage(w : World, root : String, name : String, add : Bool) -> Re
 fn win_app_busy(w : World, dir : String) -> Bool {
   for name in ["chrome.exe", "chrome.dll", "zan_invar_shell.dll"] {
     if win_file_busy(w, path_join(dir, name)) { return true }
+  }
+  false
+}
+
+fn win_wait_app_idle(
+  w : World, dir : String, timeout_ms : Int = 15000, cancelled : () -> Bool = fn() { false },
+) -> Bool {
+  if !win_app_busy(w, dir) { return true }
+  let deadline = proc::monotonic_ms(w) + timeout_ms.to_int64()
+  while proc::monotonic_ms(w) < deadline {
+    if cancelled() { return false }
+    sleep_ms(w, 150)
+    if !win_app_busy(w, dir) { return true }
   }
   false
 }

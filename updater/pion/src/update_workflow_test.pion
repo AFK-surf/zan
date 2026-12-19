@@ -218,3 +218,63 @@ test "mac publication drops a superseded candidate without changing applied stat
   debug_assert(publish_mac_stage(w, ctx, "0.5.4", pending) is Ok(Some(_)), "newer release still publishes")
   let _ = fs::remove_all(w, root)
 }
+
+test "download_progress_reporter throttles updates while preserving resets and completion" (w : World) {
+  let root = mk_tmp(w, "progress-report")
+  let ctx = test_update_context(root)
+  let report = download_progress_reporter(w, ctx, "0.5.4", "0.5.5", "full")
+  report(100L, 1000L)
+  debug_assert(test_read_update_status(w, ctx).downloaded_bytes == 100L, "initial progress written")
+  report(200L, 1000L)
+  debug_assert(test_read_update_status(w, ctx).downloaded_bytes == 100L, "immediate update throttled")
+  report(0L, 1000L)
+  debug_assert(test_read_update_status(w, ctx).downloaded_bytes == 0L, "reset bypasses throttle")
+  report(500L, 1000L)
+  debug_assert(test_read_update_status(w, ctx).downloaded_bytes == 0L, "intermediate update throttled")
+  report(1000L, 1000L)
+  let done = test_read_update_status(w, ctx)
+  debug_assert(done.downloaded_bytes == 1000L && done.total_bytes == 1000L, "completion bypasses throttle")
+  let _ = fs::remove_all(w, root)
+}
+
+test "failed download preserves lastCheckAt while watermark updates; success advances lastCheckAt" (w : World) {
+  let root = mk_tmp(w, "check-last-at")
+  let fixture = match read_text(w, "updater/pion/testdata/production-v0.5.4.json") {
+    Ok(raw) => raw
+    Err(_) => must_ok(read_text(w, "testdata/production-v0.5.4.json"))
+  }
+  let now = must_ok(parse_rfc3339("2026-12-18T00:00:00Z")).secs
+  let prev_checked = "2026-12-01T00:00:00Z"
+  let ctx = UpdateContext::{
+    ..test_update_context(root),
+    bundle: BundleVersion::{ version: "0.5.3", engine_version: "m160", platform: "darwin-arm64" },
+    base_urls: ["://bad"],
+    now,
+  }
+  let prev = ClientState::{
+    high_water_version: "", high_water_published_at: "",
+    revoked_key_ids: [], device_bucket: 0L, last_check_at: prev_checked,
+  }
+  must_ok(mac_write_json(update_state_file(ctx.user_data), marshal_client_state(prev)))
+  let bad_fetch = fn(_w : World, _c : UpdateContext) -> Result[FetchedEnvelope, String] {
+    Ok(FetchedEnvelope::{ body: fixture, base_url: "://bad" })
+  }
+  if os::os_name() == "macos" || os::is_windows() {
+    debug_assert(check_and_stage_release(w, ctx, fetch=bad_fetch).is_err(), "stage failure expected")
+  } else {
+    let (_, _, saved) = must_ok(verified_release_for_update(w, ctx, prev, bad_fetch))
+    debug_assert(saved.last_check_at == prev_checked, "verified release keeps prior lastCheckAt")
+  }
+  let after_fail = must_ok(parse_client_state(must_ok(read_text(w, update_state_file(ctx.user_data)))))
+  debug_assert(after_fail.high_water_version == "0.5.4", "watermark updated immediately")
+  debug_assert(after_fail.last_check_at == prev_checked, "failed download must not advance lastCheckAt")
+
+  let up_to_date = UpdateContext::{
+    ..ctx,
+    bundle: BundleVersion::{ version: "0.5.4", engine_version: "m160", platform: "darwin-arm64" },
+  }
+  let _ = must_ok(check_and_stage_release(w, up_to_date, fetch=bad_fetch))
+  let after_ok = must_ok(parse_client_state(must_ok(read_text(w, update_state_file(ctx.user_data)))))
+  debug_assert(after_ok.last_check_at == must_ok(format_updater_time(now)), "successful check advances lastCheckAt")
+  let _ = fs::remove_all(w, root)
+}

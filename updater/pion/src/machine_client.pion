@@ -112,10 +112,16 @@ fn machine_stage_payload(
   eq_ignore_ascii_case(old.staged_path, exe) && machine_verify_file(w, exe, payload.size, payload.sha256).is_ok()
   if !reuse {
     write_workflow_status(w, ctx, effective, UpdateState::Downloading, version=release.version, layer=layer, total=payload.size)?
-    let tmp = download_verified_artifact(w, envelope.base_url, payload.url, payload.sha256, payload.size)?
+    let fallback = artifact_fallback_bases(ctx.base_urls, envelope.base_url)
+    let progress = download_progress_reporter(w, ctx, effective, release.version, layer)
+    let tmp = download_verified_artifact(w, envelope.base_url, payload.url, payload.sha256, payload.size,
+      on_progress=Some(progress), fallback_bases=fallback)?
     let result = machine_store_setup(w, tmp, exe, payload)
     let _ = fs::remove_file(w, tmp)
     result?
+  }
+  if from != "" && machine_delta_failed(w, ctx.user_data, payload.sha256) {
+    return Err("machine delta failed activation")
   }
   fs_result(fs_ops::write_file_atomic(env, envelope.body.to_bytes(), mode=384))?
   let pending = PendingAppUpdate::{
@@ -140,6 +146,10 @@ fn machine_stage_payload(
   Ok(Some(pending))
 }
 
+fn machine_delta_failed(w : World, data : String, sha : String) -> Bool {
+  sha != "" && read_optional_updater_file(w, path_join(data, "updates/failed-delta")) is Ok(Some(failed)) && failed == sha
+}
+
 fn machine_record_delta_result(data : String, sha : String, code : Int) -> Unit {
   // Do not continually select a patch whose reconstructed binaries failed
   // verification. Busy and cancelled operations can be retried.
@@ -155,7 +165,7 @@ fn machine_stage_update(
   let attempt = fn() -> Result[Option[PendingAppUpdate], String] {
     if resume || !machine_complete(state, ctx.bundle.version) { return Err("machine installation incomplete") }
     let d = machine_delta_for(artifact, ctx.bundle.version)?
-    if read_optional_updater_file(w, path_join(ctx.user_data, "updates/failed-delta")) is Ok(Some(sha)) && sha == d.sha256 {
+    if machine_delta_failed(w, ctx.user_data, d.sha256) {
       return Err("machine delta failed activation")
     }
     let _ = machine_delta_base(w, path_join(ctx.install, MACHINE_APP_DIR_NAME), d)?
@@ -222,6 +232,41 @@ fn machine_settle(w : World, data : String, applied : PendingAppUpdate) -> Resul
   }, retries=80)
 }
 
+fn clear_last_check_at(w : World, data : String) -> Unit {
+  match read_optional_updater_file(w, update_state_file(data)) {
+    Ok(Some(raw)) => match parse_client_state(raw) {
+      Ok(state) => {
+        if state.last_check_at == "" { return }
+        let next = ClientState::{ ..state, last_check_at: "" }
+        let _ = mac_write_json(update_state_file(data), marshal_client_state(next))
+      }
+      Err(_) => ()
+    }
+    _ => ()
+  }
+}
+
+fn machine_same_offer(a : PendingAppUpdate, b : PendingAppUpdate) -> Bool {
+  a.method == b.method && a.version == b.version && a.delta_from_version == b.delta_from_version &&
+  a.installer_sha256 == b.installer_sha256 &&
+  eq_ignore_ascii_case(a.staged_path, b.staged_path) &&
+  eq_ignore_ascii_case(a.envelope_path, b.envelope_path)
+}
+
+fn machine_should_retire_pending_on_exit(code : Int) -> Bool {
+  code != 0 && code != 3 && code != 4 && code != 5 && code != 1223
+}
+
+fn machine_retire_failed_pending(w : World, data : String, failed : PendingAppUpdate) -> Unit {
+  let _ = with_update_lock(w, path_join(data, "updates/check.lock"), fn() -> Result[Unit, String] {
+    if mac_read_pending(w, data)? is Some(p) && machine_same_offer(p, failed) {
+      machine_drop_pending(w, data, p)?
+      clear_last_check_at(w, data)
+    }
+    Ok(())
+  }, retries=200)
+}
+
 fn machine_handoff(w : World, data : String, pending : PendingAppUpdate) -> Result[Int, String] {
   let delta = pending.delta_from_version != ""
   let root = machine_root()?
@@ -231,26 +276,39 @@ fn machine_handoff(w : World, data : String, pending : PendingAppUpdate) -> Resu
   if !eq_ignore_ascii_case(pending.staged_path, exe) || !eq_ignore_ascii_case(pending.envelope_path, env) {
     return Err("pending machine files outside staging")
   }
-  let signed = verify_update_envelope(machine_read(w, env, MAX_RELEASE_MANIFEST_BYTES.to_int())?,
-    production_update_keys()?, empty_machine_watermark(), clock_now_ms(w) / 1000L, false)?
-  let release = signed.manifest
-  if release.paused || release.version != pending.version { return Err("pending release no longer active") }
-  let artifact = match release.platforms.get("win32-x64") {
-    Some(a) => a
-    None => return Err("missing Windows release")
-  }
-  let payload = if delta {
-    let d = machine_delta_for(artifact, pending.delta_from_version)?
-    if d.from_version != pending.delta_from_version || pending.tree_sha256 != artifact.tree_sha256 {
-      return Err("pending delta metadata mismatch")
+  let validate = fn() -> Result[FileArtifact, String] {
+    let signed = verify_update_envelope(machine_read(w, env, MAX_RELEASE_MANIFEST_BYTES.to_int())?,
+      production_update_keys()?, empty_machine_watermark(), clock_now_ms(w) / 1000L, false)?
+    let release = signed.manifest
+    if release.paused || release.version != pending.version { return Err("pending release no longer active") }
+    let artifact = match release.platforms.get("win32-x64") {
+      Some(a) => a
+      None => return Err("missing Windows release")
     }
-    machine_delta_payload(d)
-  } else { artifact.installer }
-  if payload.sha256 != pending.installer_sha256 || payload.size != pending.downloaded_bytes {
-    return Err("pending payload does not match signed release")
+    let payload = if delta {
+      let d = machine_delta_for(artifact, pending.delta_from_version)?
+      if d.from_version != pending.delta_from_version || pending.tree_sha256 != artifact.tree_sha256 {
+        return Err("pending delta metadata mismatch")
+      }
+      machine_delta_payload(d)
+    } else { artifact.installer }
+    if payload.sha256 != pending.installer_sha256 || payload.size != pending.downloaded_bytes {
+      return Err("pending payload does not match signed release")
+    }
+    if delta && machine_delta_failed(w, data, payload.sha256) {
+      return Err("machine delta already failed activation")
+    }
+    machine_verify_file(w, exe, payload.size, payload.sha256)?
+    if !delta { machine_trusts(publisher, exe)? }
+    Ok(payload)
   }
-  machine_verify_file(w, exe, payload.size, payload.sha256)?
-  if !delta { machine_trusts(publisher, exe)? }
+  let payload = match validate() {
+    Ok(p) => p
+    Err(err) => {
+      machine_retire_failed_pending(w, data, pending)
+      return Err(err)
+    }
+  }
   io_result(os::chdir(w, root))?
   let args = ["machine-apply", "--envelope", env, if delta { "--delta" } else { "--installer" }, exe]
   let options = win_ops::ElevateOptions::{ ..win_ops::ElevateOptions::default(), working_dir: root }
@@ -260,7 +318,16 @@ fn machine_handoff(w : World, data : String, pending : PendingAppUpdate) -> Resu
     Ok(code) => code
   }
   if delta { machine_record_delta_result(data, payload.sha256, code) }
-  if code != 0 { return machine_exit(w, code, "elevated updater failed") }
+  if code == 17 && machine_complete(machine_state(w, root), pending.version) {
+    let _ = machine_settle(w, data, pending)
+    return Ok(0)
+  }
+  if code != 0 {
+    if machine_should_retire_pending_on_exit(code) {
+      machine_retire_failed_pending(w, data, pending)
+    }
+    return machine_exit(w, code, "elevated updater failed")
+  }
   if !machine_complete(machine_state(w, root), pending.version) { return Err("machine update did not commit") }
   let _ = machine_settle(w, data, pending)
   Ok(0)

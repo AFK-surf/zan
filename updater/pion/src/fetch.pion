@@ -5,6 +5,9 @@ import "fs"
 import "ioerr"
 
 let MAX_RELEASE_MANIFEST_BYTES : Int64 = 2097152L
+let ARTIFACT_PROGRESS_RESET_BYTES : Int64 = 262144L
+let ARTIFACT_MAX_CONSECUTIVE_FAILS : Int = 3
+let ARTIFACT_MAX_TOTAL_ATTEMPTS : Int = 16
 
 pub struct FetchedEnvelope {
   pub body : String
@@ -195,6 +198,25 @@ fn default_release_base_urls() -> Array[String] {
   ["https://zan.bz/r", "https://zan-surf.pages.dev/r"]
 }
 
+fn artifact_fallback_bases(configured : Array[String], used : String) -> Array[String] {
+  let primary = trim_release_base(used)
+  let source = if configured.is_empty() {
+    let defaults = default_release_base_urls()
+    if !defaults.contains(primary) { return [] }
+    defaults
+  } else {
+    configured
+  }
+  let out : Array[String] = []
+  for raw in source {
+    let candidate = trim_release_base(raw)
+    if candidate != "" && candidate != primary && !out.contains(candidate) {
+      out.push(candidate)
+    }
+  }
+  out
+}
+
 fn first_release_envelope(
   base_urls : Array[String],
   read : (String) -> Result[FetchedEnvelope, String],
@@ -236,13 +258,17 @@ struct ArtifactDownload {
   mut hash : crypto::Sha256
   mut written : Int64
   mut etag : String
+  mut attempts : Int
 }
 
 fn download_size_mismatch(path : String, written : Int64, size : Int64) -> String {
   "download size mismatch for " + path + ": got " + written.to_string() + " want " + size.to_string()
 }
 
-fn accept_artifact_head(w : World, dl : ArtifactDownload, path : String, size : Int64, head : fetch::ResponseHead) -> Result[Unit, String] {
+fn accept_artifact_head(
+  w : World, dl : ArtifactDownload, path : String, size : Int64, head : fetch::ResponseHead,
+  on_progress : Option[(Int64, Int64) -> Unit] = None,
+) -> Result[Unit, String] {
   if head.status == 206 {
     let expected = "bytes " + dl.written.to_string() + "-" + (size - 1L).to_string() + "/" + size.to_string()
     let ranges = fetch::headers_get_all(head.headers, "Content-Range")
@@ -255,6 +281,7 @@ fn accept_artifact_head(w : World, dl : ArtifactDownload, path : String, size : 
       let _ = io_result(fs::seek(w, dl.file, 0L, fs::Whence::Start))?
       dl.hash = crypto::Sha256::new()
       dl.written = 0L
+      if on_progress is Some(report) { report(0L, size) }
     }
     let tag = fetch::headers_get(head.headers, "ETag").unwrap_or("")
     dl.etag = if strong_release_etag(tag) { tag } else { "" }
@@ -272,26 +299,51 @@ fn stream_artifact(
   path : String,
   size : Int64,
   allow_http : Bool,
+  on_progress : Option[(Int64, Int64) -> Unit] = None,
+  max_attempts : Int = ARTIFACT_MAX_TOTAL_ATTEMPTS,
 ) -> Result[Unit, String] {
-  retry_release(w, fn() -> Result[Unit, ReleaseFailure] {
+  let mut consecutive_fails = 0
+  while dl.attempts < max_attempts {
+    dl.attempts = dl.attempts + 1
+    let before = dl.written
     let result = release_transfer(w, base, path, allow_http, dl.written, dl.etag,
-      fn(head : fetch::ResponseHead) -> Result[Unit, String] { accept_artifact_head(w, dl, path, size, head) },
+      fn(head : fetch::ResponseHead) -> Result[Unit, String] {
+        accept_artifact_head(w, dl, path, size, head, on_progress=on_progress)
+      },
       fn(chunk : Bytes) -> Result[Unit, String] {
         let count = chunk.length().to_int64()
         if count > size - dl.written { return Err(download_size_mismatch(path, size + 1L, size)) }
         if fs::write_all(w, dl.file, chunk) is Err(_) { return Err("write " + path + " failed") }
         dl.hash.update_slice(chunk, 0, chunk.length())
         dl.written = dl.written + count
+        if on_progress is Some(report) { report(dl.written, size) }
         Ok(())
       },
     )
-    match result {
-      Err(e) => return Err(ReleaseFailure::{ ..e, retry: e.retry && !(e.receiving_body && dl.written == size) })
-      Ok(_) => ()
+    let failure = match result {
+      Ok(_) => {
+        if dl.written == size { return Ok(()) }
+        release_failure(download_size_mismatch(path, dl.written, size), retry=true)
+      }
+      Err(e) => ReleaseFailure::{ ..e, retry: e.retry && !(e.receiving_body && dl.written == size) }
     }
-    if dl.written != size { return Err(release_failure(download_size_mismatch(path, dl.written, size), retry=true)) }
-    Ok(())
-  })
+    if dl.written - before >= ARTIFACT_PROGRESS_RESET_BYTES {
+      consecutive_fails = 0
+    } else {
+      consecutive_fails = consecutive_fails + 1
+    }
+    if !failure.retry || consecutive_fails >= ARTIFACT_MAX_CONSECUTIVE_FAILS || dl.attempts >= max_attempts {
+      return Err(failure.message)
+    }
+    let delay = if size < ARTIFACT_PROGRESS_RESET_BYTES {
+      consecutive_fails * 200
+    } else {
+      let step = if consecutive_fails == 0 { 500 } else { consecutive_fails * 500 }
+      if step > 2000 { 2000 } else { step }
+    }
+    sleep_ms(w, delay)
+  }
+  Err("request failed")
 }
 
 pub fn download_verified_artifact(
@@ -301,12 +353,34 @@ pub fn download_verified_artifact(
   expected_sha256 : String,
   size : Int64,
   allow_http : Bool = false,
+  on_progress : Option[(Int64, Int64) -> Unit] = None,
+  fallback_bases : Array[String] = [],
 ) -> Result[String, String] {
   if validate_relative_url(path) is Err(_) { return Err("invalid release path") }
   if size < 0L || size == 9223372036854775807L { return Err("invalid download size") }
+  let origins : Array[String] = [trim_release_base(base)]
+  for raw in fallback_bases {
+    let candidate = trim_release_base(raw)
+    if candidate != "" && !origins.contains(candidate) { origins.push(candidate) }
+  }
   let file = io_result(fs::create_temp(w, "", "zan-dl-*"))?
-  let dl = ArtifactDownload::{ file, hash: crypto::Sha256::new(), written: 0L, etag: "" }
-  let result = stream_artifact(w, dl, trim_release_base(base), path, size, allow_http)
+  let dl = ArtifactDownload::{ file, hash: crypto::Sha256::new(), written: 0L, etag: "", attempts: 0 }
+  let mut result : Result[Unit, String] = Err("request failed")
+  for i = 0; i < origins.length(); i = i + 1 {
+    if dl.attempts >= ARTIFACT_MAX_TOTAL_ATTEMPTS { break }
+    if i > 0 { dl.etag = "" }
+    let remaining_fallbacks = origins.length() - 1 - i
+    let reserved = remaining_fallbacks * ARTIFACT_MAX_CONSECUTIVE_FAILS
+    let origin_limit = if ARTIFACT_MAX_TOTAL_ATTEMPTS - reserved > dl.attempts {
+      ARTIFACT_MAX_TOTAL_ATTEMPTS - reserved
+    } else {
+      ARTIFACT_MAX_TOTAL_ATTEMPTS
+    }
+    result = stream_artifact(w, dl, origins[i], path, size, allow_http,
+      on_progress=on_progress, max_attempts=origin_limit)
+    if result.is_ok() || dl.written == size { break }
+    if result is Err(e) && (e == "write " + path + " failed" || e.ends_with(": request canceled")) { break }
+  }
   let closed = io_result(fs::close(w, file))
   let verified = match result {
     Err(e) => Err(e)

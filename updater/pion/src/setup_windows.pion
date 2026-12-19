@@ -87,14 +87,17 @@ fn setup_machine_attempt(
     return setup_fail(engine, 11, "machine installation requires " + root)
   }
   if !(win_ops::is_admin() is Ok(true)) { return setup_fail(engine, 5, "administrator privileges required") }
-  if machine_with_mutex(MACHINE_INSTALL_MUTEX, fn() -> Result[Unit, String] {
+  if machine_with_mutex_wait(w, MACHINE_INSTALL_MUTEX, 5000, fn() -> Result[Unit, String] {
     let pf = path_dir(root)
     if !uninstall { setup_begin(engine)? }
     setup_inspect_parents(engine, pf)?
     setup_inspect(engine, pf, true, required=true)?
     setup_inspect(engine, root, true)?
     setup_machine_locked(w, engine, exe, uninstall, setup_inspect_machine)
-  })? is None { return setup_fail(engine, 4, "machine installer busy") }
+  }, cancelled=engine.pipe.cancelled)? is None {
+    if engine.pipe.cancelled() { return setup_fail(engine, 1, "cancelled") }
+    return setup_fail(engine, 4, "machine installer busy")
+  }
   Ok(())
 }
 
