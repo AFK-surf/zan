@@ -1,7 +1,5 @@
 import "host_remote"
 import "hostapi"
-import "shell_ui"
-import "signals"
 import "ui"
 import "view"
 
@@ -11,36 +9,11 @@ extern "C" fn report_card(wid : Int, x : Double, y : Double, w : Double, h : Dou
 let card_reports : Map[Int, () -> Unit] = Map::new()
 
 fn watch_overlay_card(wid : Int, root : view::View, store : SidebarStore) -> Unit {
-  let shade = signals::ref_new(0)
-  let panels : Map[Bool, () -> Bool] = Map::new()
-  shell_ui::card_observer.provide_is(root, Some(shell_ui::CardObserver::{
-    shade: fn(alpha) { shade.v = alpha },
-    card: fn(card, rests, settings, outset) {
-      let (left, top, right, bottom) = outset
-      panels[settings] = fn() -> Bool {
-        if !card.alive() { return false }
-        let (_, _, w, h) = card.placed_now()
-        let (x, y) = rests()
-        report_card(wid, x, y, w, h, if settings { shade.v } else { 0 }, left, top, right, bottom)
-        true
-      }
-    },
-  }))
+  let report = bind_overlay_card_observer(root, store, fn(x, y, w, h, alpha, left, top, right, bottom) {
+    report_card(wid, x, y, w, h, alpha, left, top, right, bottom)
+  })
   root.owns(fn() { card_reports.remove(wid) })
-  card_reports[wid] = fn() {
-    let settings = ov_is_settings(store)
-    let reported = if settings || ov_is_omnibox(store) || ov_is_command_bar(store) || ov_is_tab_search(store) {
-      match panels.get(settings) {
-        Some(report) => report()
-        None => false
-      }
-    } else {
-      false
-    }
-    if !reported {
-      report_card(wid, 0.0, 0.0, 0.0, 0.0, 0, 0.0, 0.0, 0.0, 0.0)
-    }
-  }
+  card_reports[wid] = report
 }
 
 fn install_shell_host() -> Unit {
