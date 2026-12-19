@@ -1093,6 +1093,18 @@ class NativeCI(unittest.TestCase):
             self.assertTrue(block, f"missing job {installer_job} in ci.yml")
             self.assertNotIn("DisableRealtimeMonitoring", block, f"ci.yml:{installer_job} must keep runner default Defender")
 
+    def test_macos_update_window_smoke_overlaps_and_drains_before_leak_gate(self):
+        repo_root = SCRIPTS.parents[1]
+        ci_text = (repo_root / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+        native_ui = self._extract_job_block(ci_text, "native-ui")
+        self.assertIn('ZAN_UPDATE_WINDOW_SMOKE_BIN: ${{ runner.temp }}/zan-setup-ui', native_ui)
+        self.assertNotIn('bash installer/ui/tests/update_window_bundle_smoke.sh', native_ui)
+
+        verify_text = (SCRIPTS / "verify-native-ui.sh").read_text(encoding="utf-8")
+        self.assertIn('ZAN_UPDATE_WINDOW_SMOKE_BIN', verify_text)
+        self.assertIn('update_window_bundle_smoke.sh', verify_text)
+        self.assertLess(verify_text.index('wait "$UPDATE_WINDOW_PID"'), verify_text.index('run_leak_gate_parallel'))
+
 
 if __name__ == "__main__":
     unittest.main()

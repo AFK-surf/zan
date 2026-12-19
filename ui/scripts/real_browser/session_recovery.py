@@ -35,6 +35,15 @@ def encrypted_deltas(baseline, current):
     }
 
 
+def first_session_checkpoint(plain, encrypted):
+    """Return the first-tab session baseline once BaseSessionService flushes it (~2.5s),
+    without waiting for Preferences' 10s exit_type=Crashed timer (still required by
+    session_flush_status before the abrupt kill)."""
+    if any(size > 8 for size in encrypted.values()) or [True, False] in plain.values():
+        return {"encrypted": encrypted}
+    return None
+
+
 def session_flush_status(
     marker,
     sessions,
@@ -186,10 +195,8 @@ def save_session(exe, profile, lib, server, until):
         until("first native fixture tab", lambda: desktop.find(TITLES["/first"]), proc, 30)
 
         def first_checkpoint():
-            marker, plain, encrypted = fixture_state(profile, urls)
-            if marker == "Crashed" and (any(size > 8 for size in encrypted.values())
-                                        or [True, False] in plain.values()):
-                return {"encrypted": encrypted}
+            _, plain, encrypted = fixture_state(profile, urls)
+            return first_session_checkpoint(plain, encrypted)
 
         first = until("session file for the first native tab", first_checkpoint, proc, 45)
         new, = desktop.find("New Tab")

@@ -315,7 +315,13 @@ else
   # below, so they run beside them in bounded parallel (preserving exact flags and deterministic output order)
   # and are drained before the leak measurement.
   ARC_IMPORT_PID=""
+  UPDATE_WINDOW_PID=""
   if [ "$STEPS" = macos ]; then
+    if [ -n "${ZAN_UPDATE_WINDOW_SMOKE_BIN:-}" ]; then
+      bash "$ROOT/installer/ui/tests/update_window_bundle_smoke.sh" "$ZAN_UPDATE_WINDOW_SMOKE_BIN" \
+        >"$SELF_DIR/update-window-smoke.out" 2>&1 &
+      UPDATE_WINDOW_PID=$!
+    fi
     ROOT="$ROOT" CXX="${CXX:-clang++}" SELF_DIR="$SELF_DIR" python3 - <<'PY' >"$SELF_DIR/arc-import.out" 2>&1 &
 import glob, os, re, subprocess, sys
 from concurrent.futures import ThreadPoolExecutor
@@ -561,6 +567,15 @@ PY
     if [ "$ARC_IMPORT_RC" != 0 ]; then
       echo "ERROR: macOS offline tests failed (exit $ARC_IMPORT_RC)" >&2
       exit "$ARC_IMPORT_RC"
+    fi
+  fi
+  if [ -n "$UPDATE_WINDOW_PID" ]; then
+    UPDATE_WINDOW_RC=0
+    wait "$UPDATE_WINDOW_PID" || UPDATE_WINDOW_RC=$?
+    cat "$SELF_DIR/update-window-smoke.out" 2>/dev/null || true
+    if [ "$UPDATE_WINDOW_RC" != 0 ]; then
+      echo "ERROR: update window bundle smoke failed (exit $UPDATE_WINDOW_RC)" >&2
+      exit "$UPDATE_WINDOW_RC"
     fi
   fi
   #    Then the real measurement, each surface in a process of its own, side by side: phys_footprint is the process's

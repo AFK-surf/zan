@@ -77,6 +77,17 @@ def only_id(names, name):
     return next(iter(others))
 
 
+def initial_profile_name(browser):
+    """Default Profile's display name in Settings, without waiting 10s for the first Local State flush."""
+    disk_name = catalog(browser.profile).get("Default", {}).get("name")
+    if disk_name:
+        return disk_name
+    names = browser.desktop.rename_profile_names()
+    if len(names) == 1 and names[0]:
+        return names[0]
+    return None
+
+
 class Browser:
     def __init__(self, proc, profile, ws, desktop, launch_title):
         self.launch_title = launch_title
@@ -389,23 +400,27 @@ def case_switch(browser, original, ids):
     browser.check("switch")
 
 
-def case_delete(browser, profile_id=None):
+def case_delete(browser, profile_id=None, *, wait_disk=True):
     if profile_id is None:
-        # Created and renamed in this same session: wait for the one Local
-        # State commit that carries both, so removal below is seen on disk.
-        profile_id = until("renamed secondary Profile on disk",
-                           lambda: only_id({k: v.get("name") for k, v in catalog(browser.profile).items()}, RENAMED),
-                           browser.proc)
+        if wait_disk:
+            # Created and renamed in this same session: wait for the one Local
+            # State commit that carries both, so removal below is seen on disk.
+            profile_id = until("renamed secondary Profile on disk",
+                               lambda: only_id({k: v.get("name") for k, v in catalog(browser.profile).items()}, RENAMED),
+                               browser.proc)
     elif browser.profile_id(RENAMED) != profile_id:
         raise RuntimeError("Renamed profile identity changed before deletion")
     for action in ("Delete Profile ", "Confirm Delete Profile "):
         witness = ("case_delete", "settings-delete") if action.startswith("Confirm") else None
         browser.click(action + RENAMED, invoke=True, witness=witness)
     def removed():
-        profiles = catalog(browser.profile)
-        return ("Default" in profiles and profile_id not in profiles
-                and not browser.desktop.find("Rename Profile " + RENAMED))
-    until("profile removed from UI and disk", removed, browser.proc)
+        if wait_disk:
+            profiles = catalog(browser.profile)
+            if "Default" not in profiles or profile_id in profiles:
+                return False
+        return (not browser.desktop.find("Rename Profile " + RENAMED)
+                and not browser.desktop.find("Confirm Delete Profile " + RENAMED))
+    until("profile removed from UI" + (" and disk" if wait_disk else ""), removed, browser.proc)
     browser.check("delete")
 
 
@@ -825,8 +840,7 @@ def check_profiles(exe, lib):
             # single-window checks so Chromium's 10s JsonPrefStore commit timer elapses
             # in the background instead of stalling profile_id() / case_delete() later.
             browser.settings()
-            original = until("original profile name",
-                             lambda: catalog(profile).get("Default", {}).get("name"), browser.proc)
+            original = until("original profile name", lambda: initial_profile_name(browser), browser.proc)
             created = case_create(browser, persisted=False)
             if TRACE.enabled:
                 case_rename(browser, created)
@@ -840,7 +854,7 @@ def check_profiles(exe, lib):
                 case_compact_spaces(browser)
                 browser.settings()
                 case_switch(browser, original, {RENAMED: created, original: "Default"})
-                case_delete(browser)
+                case_delete(browser, wait_disk=False)
             else:
                 close_settings(browser, "Settings closed before tab checks")
                 check_tabs(browser, until)
@@ -850,6 +864,9 @@ def check_profiles(exe, lib):
                 case_rename(browser, created)
                 case_switch(browser, original, {RENAMED: created, original: "Default"})
         if TRACE.enabled:
+            final = names_on_disk(profile)
+            if set(final.keys()) != {"Default"}:
+                raise RuntimeError(f"Deleted profile persisted after trace shutdown: {final}")
             TRACE.check_complete()
             return
         names = names_on_disk(profile)
@@ -858,8 +875,8 @@ def check_profiles(exe, lib):
         print("Both renamed Profiles persisted under their own IDs:", names, flush=True)
         with launch(exe, profile, lib) as browser:
             browser.settings()
-            case_delete(browser, created)
-        final = catalog(profile)
+            case_delete(browser, created, wait_disk=False)
+        final = names_on_disk(profile)
         if created in final or "Default" not in final:
             raise RuntimeError("Deleted profile persisted after shutdown")
         with launch(exe, profile, lib) as browser:
