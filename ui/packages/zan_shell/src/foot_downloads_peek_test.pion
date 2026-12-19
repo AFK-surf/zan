@@ -231,3 +231,49 @@ test "downloads peek: a Space of its own appearance, the other way from the syst
     }
   })
 }
+
+test "downloads peek: height adapts to 1 vs 5 items, reaches flush to the foot, and 3-stop Space theme has no nested top fade" {
+  let appearance = lg::dark_override()
+  with_zan_test_globals(fn() {
+    let day = 86400000.0
+    let ago = fn(d : Double) -> Int64 { (ui::tester_wall - d).to_int64() }
+    let one_dl = "{\"items\":[{\"id\":91,\"filename\":\"Zan-0.5.3-darwin-arm64.dmg\",\"url\":\"https://dl.example/91\",\"state\":\"complete\",\"receivedBytes\":164887776,\"totalBytes\":164887776,\"percent\":100,\"canOpen\":true,\"isPaused\":false,\"updatedMs\":\{ago(3.0 * day)}}],\"activeCount\":0,\"aggregatePercent\":-1}"
+    let tabs_parts : Array[String] = []
+    let mut i = 1
+    while i <= 16 {
+      tabs_parts.push("{\"id\":\{i},\"title\":\"Tab \{i} - Example\",\"url\":\"https://example.com/\{i}\",\"spaceId\":\"sp-a\"}")
+      i += 1
+    }
+    let three_stop_snap = fn(dl : String) -> SidebarSnapshot {
+      parse_snapshot_json(
+        "{\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-a\",\"activeTabId\":1,\"darkMode\":true,\"spaces\":[{\"id\":\"sp-a\",\"name\":\"Main\",\"profileId\":\"Default\",\"theme\":{\"points\":[{\"x\":0.2,\"y\":0.2,\"color\":\"#6e4a32\"},{\"x\":0.8,\"y\":0.5,\"color\":\"#3a2518\"},{\"x\":0.5,\"y\":0.9,\"color\":\"#241810\"}],\"mode\":\"dark\",\"grain\":0.35,\"intensity\":0.85}},{\"id\":\"sp-b\",\"name\":\"Work\",\"profileId\":\"Default\"}],\"tabs\":[" + tabs_parts.join(",") + "],\"downloads\":" + dl + "}"
+      )
+    }
+    let store = SidebarStore::new(5315, fn(_, _) { () }, fn(_, _, _, _) { () })
+    store.has_host_dark_mode.set(true)
+    store.dark_mode.set(true)
+    store.apply_snapshot(three_stop_snap(one_dl))
+    let t = fd_tester(store, 260.0)
+    t.draw()
+    t.run_for(300.0)
+    let (_, foot_y, _, _) = t.get(view::Role::Button, label="Library").rect
+    dp_rest_on(t, "Library")
+    t.run_for(600.0)
+    let (_, gy1, _, gh1) = t.get(view::Role::Group, label="Recent Downloads").rect
+    debug_assert(gh1 == 64.0, "1-item card height should be 64pt (56 row + 8 bottom), got \{gh1}")
+    debug_assert((gy1 + gh1 - foot_y).abs() < 0.5, "card/wash must reach flush to foot_y (got \{gy1 + gh1} vs \{foot_y})")
+    debug_assert(t.words_over_faults().length() == 0, "no words over words on 3-stop full sidebar: " + t.words_over_faults().join("; "))
+    debug_assert(t.contrast_faults().length() == 0, "contrast: " + t.contrast_faults().join("; "))
+    t.assert_shadow_clip(sigma=2.5, include_viewport=true, label="3-stop 1-item peek")
+    lg::assert_apple_ui(t, label="3-stop 1-item peek")
+    // Switch to 5 items: card height adapts to 5 rows (280 + 12 = 292pt).
+    store.apply_snapshot(three_stop_snap(dp_downloads()))
+    t.draw()
+    t.run_for(400.0)
+    let (_, gy5, _, gh5) = t.get(view::Role::Group, label="Recent Downloads").rect
+    debug_assert(gh5 == 288.0, "5-item card height should be 288pt (5*56 + 8), got \{gh5}")
+    debug_assert((gy5 + gh5 - foot_y).abs() < 0.5, "5-item card/wash must still reach flush to foot_y (got \{gy5 + gh5} vs \{foot_y})")
+    t.dispose()
+  })
+  debug_assert(lg::dark_override() == appearance, "preserve appearance override")
+}
