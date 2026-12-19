@@ -135,7 +135,7 @@ jobs:
           restore-keys: |
             zan-linux-updater-pion-cas-v2-${{ env.LINUX_TC_ID }}-${{ steps.deps.outputs.pion_rev }}-
 
-      - name: Check Pion updater protocol against Go's recorded results
+      - name: Check Pion updater protocol against recorded reference results
         env:
           PION_CACHE_DIR: ${{ runner.temp }}/pion-cas
         run: |
@@ -392,7 +392,7 @@ jobs:
           }
           if (!$hash) { throw "Missing embedded Authenticode test fixture" }
 
-      - name: Test Pion updater, WinVerifyTrust and command parity with Go's recorded results on Windows
+      - name: Test Pion updater, WinVerifyTrust and command parity with recorded reference results on Windows
         shell: cmd
         run: |
           set "VSINSTALL="
@@ -1329,7 +1329,7 @@ jobs:
             zan-macos-ui-pion-cas-v2-${{ env.MACOS_TC_ID }}-${{ steps.deps.outputs.pion_rev }}-${{ steps.deps.outputs.invar_rev }}-
             zan-macos-ui-pion-cas-v2-${{ env.MACOS_TC_ID }}-${{ steps.deps.outputs.pion_rev }}-
 
-      # Compiled binaries for the 12 macOS arc_import_*_policy_test.cc ASan harnesses, content-addressed by
+      # Compiled binaries for the auto-discovered macOS arc_import_*_test.cc and Darwin *_test.py harnesses, content-addressed by
       # cpp_host_harness.py (every binary still runs; a build is reused only when all its inputs are unchanged).
       - name: Restore macOS C++ test CAS
         id: cpp-cas

@@ -17,6 +17,7 @@ SCRIPTS = Path(__file__).resolve().parent
 if str(SCRIPTS) not in sys.path:
     sys.path.insert(0, str(SCRIPTS))
 
+import check_contrast_workarounds
 import run_win_ci
 import run_win_tests
 import updater_wire_parity_test
@@ -964,6 +965,61 @@ class NativeCI(unittest.TestCase):
         )
         self.assertNotEqual(mutated_save_if, ci_yml)
         self.assertTrue(any("pion-cas-pack.outcome == 'success'" in e for e in self._check_pion_cas_pack_guards(mutated_save_if, repo_root)))
+
+    def test_contrast_workaround_gate_positive_and_negative(self):
+        pkg_dir = self.root / "ui" / "packages" / "demo" / "src"
+        pkg_dir.mkdir(parents=True)
+
+        # Positive cases: unconditional collection, length == 0, and annotated INFRA-WORKAROUND(invar):
+        clean_file = pkg_dir / "clean_test.pion"
+        clean_file.write_text(
+            'test "collects all faults" {\n'
+            '  for f in t.contrast_faults() {\n'
+            '    out.push(tag + ": " + f)\n'
+            '  }\n'
+            '  debug_assert(t.contrast_faults().length() == 0, "clean")\n'
+            '}\n'
+            'test "annotated workaround passes" {\n'
+            '  // INFRA-WORKAROUND(invar): Tester counts color emoji as monochrome ink; exit when Tester distinguishes color glyphs\n'
+            '  let faults : Array[String] = []\n'
+            '  for f in t.contrast_faults() {\n'
+            '    if !f.starts_with("words") { faults.push(f) }\n'
+            '  }\n'
+            '  debug_assert(faults.length() == 0, "ok")\n'
+            '}\n',
+            encoding="utf-8",
+        )
+        self.assertEqual(check_contrast_workarounds.find_violations(self.root), [])
+
+        # Negative cases: unannotated direct loop filter, diff-against-before filter, and bound-variable filter.
+        bad_file = pkg_dir / "bypass_test.pion"
+        bad_file.write_text(
+            'test "unannotated contains bypass" {\n'
+            '  for fault in t.contrast_faults() {\n'
+            '    debug_assert(!fault.contains("Release"), "bypass: " + fault)\n'
+            '  }\n'
+            '}\n'
+            'test "unannotated before-diff bypass" {\n'
+            '  let before = t.contrast_faults()\n'
+            '  let added : Array[String] = []\n'
+            '  for f in t.contrast_faults() { if !before.contains(f) { added.push(f) } }\n'
+            '}\n'
+            'test "unannotated bound filter" {\n'
+            '  let cf = t.contrast_faults()\n'
+            '  for f in cf {\n'
+            '    if !f.contains("skip") { panic(f) }\n'
+            '  }\n'
+            '}\n',
+            encoding="utf-8",
+        )
+        violations = check_contrast_workarounds.find_violations(self.root)
+        self.assertEqual(len(violations), 3, violations)
+        self.assertIn("bypass_test.pion:2:", violations[0])
+        self.assertIn("bypass_test.pion:9:", violations[1])
+        self.assertIn("bypass_test.pion:13:", violations[2])
+
+        # The real repo must currently have 0 unregistered contrast_faults() filters.
+        self.assertEqual(check_contrast_workarounds.find_violations(SCRIPTS.parents[1]), [])
 
 
 if __name__ == "__main__":
