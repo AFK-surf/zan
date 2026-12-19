@@ -41,6 +41,23 @@ int main() {
     assert(!AllowLittleZan(scheme, LittleZanSource::kExternal, true));
   }
 
+  // A link asking for a new tab or window opens in the window itself, only on
+  // a person's click; an in-place navigation needs none.
+  using zan::AllowLittleZanOpen;
+  using zan::LittleZanTarget;
+  for (auto scheme : {"http", "https"}) {
+    for (bool gesture : {false, true}) {
+      assert(AllowLittleZanOpen(scheme, LittleZanTarget::kCurrent, gesture));
+      assert(AllowLittleZanOpen(scheme, LittleZanTarget::kNewTabOrWindow,
+                                gesture) == gesture);
+      assert(!AllowLittleZanOpen(scheme, LittleZanTarget::kOther, gesture));
+    }
+  }
+  for (auto scheme : {"", "file", "chrome", "data", "javascript", "blob"}) {
+    assert(!AllowLittleZanOpen(scheme, LittleZanTarget::kCurrent, true));
+    assert(!AllowLittleZanOpen(scheme, LittleZanTarget::kNewTabOrWindow, true));
+  }
+
   assert(LittleZanSpaceMatches("Default", "", "legacy"));
   assert(!LittleZanSpaceMatches("Profile 2", "", "legacy"));
   assert(!LittleZanSpaceMatches("Default", "Profile 2", "work"));

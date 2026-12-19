@@ -67,6 +67,8 @@
 #include "content/public/browser/media_stream_request.h"
 #include "content/public/browser/navigation_controller.h"
 #include "content/public/browser/navigation_handle.h"
+#include "content/public/browser/render_frame_host.h"
+#include "content/public/browser/site_instance.h"
 #include "content/public/browser/web_contents.h"
 #include "content/public/browser/web_contents_delegate.h"
 #include "content/public/common/content_switches.h"
@@ -942,8 +944,9 @@ class LittleZan final : public views::WidgetDelegate,
       content::WebContents* source,
       const content::OpenURLParams& params,
       base::OnceCallback<void(content::NavigationHandle&)> callback) override {
-    if (source != contents_.get() || !params.url.SchemeIsHTTPOrHTTPS() ||
-        params.disposition != WindowOpenDisposition::kCurrentTab) {
+    if (source != contents_.get() ||
+        !AllowLittleZanOpen(params.url.scheme(), TargetOf(params.disposition),
+                            params.user_gesture)) {
       return nullptr;
     }
     auto navigation = source->GetController().LoadURLWithParams(
@@ -952,6 +955,51 @@ class LittleZan final : public views::WidgetDelegate,
       std::move(callback).Run(*navigation);
     }
     return source;
+  }
+
+  // target=_blank and window.open(): the page the link asked a new window for
+  // loads in this one, and the window Chromium made for it is dropped.
+  content::WebContents* AddNewContents(
+      content::WebContents* source,
+      std::unique_ptr<content::WebContents> new_contents,
+      const GURL& target_url,
+      WindowOpenDisposition disposition,
+      const blink::mojom::WindowFeatures&,
+      bool user_gesture,
+      bool* was_blocked) override {
+    if (was_blocked) {
+      *was_blocked = true;
+    }
+    if (source != contents_.get() ||
+        !AllowLittleZanOpen(target_url.scheme(), TargetOf(disposition),
+                            user_gesture)) {
+      return nullptr;
+    }
+    // As the link itself would navigate: from the page, not typed by a person
+    // (SameSite cookies, Sec-Fetch-Site), and with no referrer.
+    auto* frame = source->GetPrimaryMainFrame();
+    content::NavigationController::LoadURLParams load(target_url);
+    load.transition_type = ui::PAGE_TRANSITION_LINK;
+    load.is_renderer_initiated = true;
+    load.has_user_gesture = true;
+    load.initiator_origin = frame->GetLastCommittedOrigin();
+    load.source_site_instance = frame->GetSiteInstance();
+    source->GetController().LoadURLWithParams(load);
+    return nullptr;
+  }
+
+  static LittleZanTarget TargetOf(WindowOpenDisposition disposition) {
+    switch (disposition) {
+      case WindowOpenDisposition::kCurrentTab:
+        return LittleZanTarget::kCurrent;
+      case WindowOpenDisposition::kNewForegroundTab:
+      case WindowOpenDisposition::kNewBackgroundTab:
+      case WindowOpenDisposition::kNewWindow:
+      case WindowOpenDisposition::kNewPopup:
+        return LittleZanTarget::kNewTabOrWindow;
+      default:
+        return LittleZanTarget::kOther;
+    }
   }
 
   ScopedKeepAlive keep_alive_{KeepAliveOrigin::PANEL,
