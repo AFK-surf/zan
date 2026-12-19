@@ -1363,6 +1363,12 @@ fn sidebar_menu_ground_for(dark : Bool) -> Int64 {
 
 /// How a row of the sidebar's menus looks: `lit` while a pointer is on it or it is pressed (or,
 /// in a keyboard menu, the keys are on it).
+/// The ink of a menu row that destroys something: the danger red, deep enough in light and light enough in dark to
+/// read at 4.5:1 on every menu ground (the Library's grey ones included: #E1E1E1, #323232).
+fn zan_menu_danger_ink(dark : Bool) -> Int64 {
+  if dark { 0xFF7B72FFL } else { 0xB91C1CFFL }
+}
+
 fn sidebar_ctx_row_look(
   b : view::View,
   lit : () -> Bool,
@@ -1373,8 +1379,11 @@ fn sidebar_ctx_row_look(
   icon_ink~ : Option[(view::View) -> Int64] = None,
   opens~ : Bool = false,
   off_by~ : () -> Bool = fn() { false },
+  danger~ : Bool = false,
 ) -> Unit {
     let hover_t = shell_ui::shell_fade(b, fn() { lit() && !off_by() })
+    // (a row that destroys something: its glyph and words in the danger ink, as macOS's and Arc's menus have it)
+    let own_ink = fn(v : view::View) -> Int64 { if danger { zan_menu_danger_ink(lg::is_dark_in(v)) } else { lg::surface_in(v).ink } }
     let _ = b
     .row(view::Live::Is(true))
     .lines_up(view::Live::Is(Some(view::Along::Middle)))
@@ -1391,7 +1400,7 @@ fn sidebar_ctx_row_look(
       let _ = ic.width(view::Live::Is(Some(18.0))).height(view::Live::Is(Some(18.0))).rigid().center().points(view::Live::Is(false))
       let _ = shell_ui::shell_icon_by(ic, icon_by, size=shell_ui::IC_MD, color_by=fn() {
         if off_by() { return zan_menu_off_ink(lg::is_dark_in(ic)) }
-        match icon_ink { Some(f) => f(ic), None => lg::surface_in(ic).ink }
+        match icon_ink { Some(f) => f(ic), None => own_ink(ic) }
       })
     })
     let _ = b.box(fn(lbl : view::View) -> Unit {
@@ -1401,7 +1410,7 @@ fn sidebar_ctx_row_look(
         size={13.0}
         weight={500}
         lines={1}
-        color_by=>{if off_by() { zan_menu_off_ink(lg::is_dark_in(lbl)) } else { lg::surface_in(lbl).ink }}
+        color_by=>{if off_by() { zan_menu_off_ink(lg::is_dark_in(lbl)) } else { own_ink(lbl) }}
         text_by=>{label_by()}
       />.allow_ellipsis(view::Live::Is(true))
     })
@@ -1489,6 +1498,7 @@ fn sidebar_ctx_row(
   on_press : () -> Unit,
   trailing_by~ : Option[() -> String] = None,
   a11y_by~ : Option[() -> String] = None,
+  danger~ : Bool = false,
 ) -> Unit {
   let a11y_fn = match a11y_by {
     Some(f) => f
@@ -1499,7 +1509,7 @@ fn sidebar_ctx_row(
     a11y_fn,
     fn(_e) -> Unit { on_press() },
     fn(b : view::View, btn : headless::Button) -> Unit {
-      sidebar_ctx_row_look(b, fn() { btn.hovered() || btn.pressed() || btn.focus_shown() }, label_by, icon_by, trailing_by)
+      sidebar_ctx_row_look(b, fn() { btn.hovered() || btn.pressed() || btn.focus_shown() }, label_by, icon_by, trailing_by, danger=danger)
     },
   )
   if sidebar_menu_arrows.try_untracked(parent) is Some(arrows) { arrows.add(row) }

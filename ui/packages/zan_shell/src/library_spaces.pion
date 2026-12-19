@@ -113,28 +113,25 @@ pub fn zan_lib_space_move(store : SidebarStore, drag : LibSpaceDrag, ids : Array
   (store.invoke)("reorderSpaces", json_obj_reorder_spaces(seq))
 }
 
-/// The menu of one column: whose it is (none: closed), where it hangs, whether Delete Space is being asked again.
+/// The menu of one column: whose it is (none: closed) and where it hangs.
 pub struct LibSpaceMenu {
   pub sid : signals::Signal[String]
   pub at : signals::Signal[(Double, Double, Bool)]
-  pub confirming : signals::Signal[Bool]
   query : ui::Field
 }
 
 pub fn LibSpaceMenu::new() -> LibSpaceMenu {
-  LibSpaceMenu::{ sid: signals::signal(""), at: signals::signal((0.0, 0.0, false)), confirming: signals::signal(false), query: ui::Field::new() }
+  LibSpaceMenu::{ sid: signals::signal(""), at: signals::signal((0.0, 0.0, false)), query: ui::Field::new() }
 }
 
 fn LibSpaceMenu::open(self : LibSpaceMenu, layer : view::View, sid : String, wx : Double, wy : Double) -> Unit {
   let (lx, ly, _, _) = layer.placed_window_now()
-  self.confirming.set(false)
   self.at.set((wx - lx, wy - ly, false))
   self.sid.set(sid)
 }
 
 fn LibSpaceMenu::close(self : LibSpaceMenu) -> Unit {
   self.sid.set("")
-  self.confirming.set(false)
 }
 
 /// Whether Space `sid`'s theme is dark as its column draws it (its own mode; Auto: the app's).
@@ -446,61 +443,46 @@ pub fn build_zan_lib_space_cols(host : view::View, layer : view::View, store : S
   })
 }
 
-/// A column's menu, hung where it was asked for: Rename…, Edit Theme Color… | Delete Space, which asks again in place
-/// (never the last Space). `edit_theme` opens the theme editor on the Space.
+/// A column's menu, hung where it was asked for: Rename…, Edit Theme Color… | Delete Space (red; asked again in a
+/// dialog over the window, space_delete.pion; never the last Space). `edit_theme` opens the theme editor on the Space.
 pub fn build_zan_lib_space_menu(layer : view::View, store : SidebarStore, menu : LibSpaceMenu, edit_theme : (String) -> Unit, drag : LibSpaceDrag, keys : () -> Array[String]) -> Unit {
   let close = fn() { menu.close() }
   cs_menu_card(layer, menu.at, menu.query, fn() { menu.sid.get() != "" }, close, fn() { cs_room(layer, 200.0) }, fn(card : view::View) -> Unit {
     let _ = card.gap(1.0).says(Some(view::said(view::Role::Menu, label="Space")))
     let arrows = sidebar_button_menu(card)
     let sid = menu.sid.untracked()
-    let name = fn() { store.space_signal(sid).get().name }
-    let asking = fn() { menu.confirming.get() && store.space_ids.get().length() > 1 }
-    card.pick(asking, at_once=true, fn(g : view::View, now_asking : Bool) -> Unit {
-      let _ = g.gap(1.0)
-      if now_asking {
-        let _ = g.box(fn(warning : view::View) {
-          let _ = warning.padding((10.0, 6.0, 10.0, 6.0))
-          let _ = <ui::Text in={warning} size={13.0} lines={4} wrap color_by=>{lg::surface_in(warning).ink}
-            text_by=>{"“" + name() + "” and its tabs and folders will be deleted."} />
-        })
-        sidebar_ctx_row(g, fn() { "Delete Space" }, fn() { "trash" }, fn() {
-          if asking() { (store.invoke)("deleteSpace", json_obj_str("id", sid)) }
-          close()
-        }, a11y_by=Some(fn() { "Delete " + name() }))
-        sidebar_ctx_row(g, fn() { "Cancel" }, fn() { shell_ui::ICON_CLOSE }, close)
-        return
-      }
-      sidebar_ctx_row(g, fn() { "Rename…" }, fn() { "pen" }, fn() {
+    sidebar_ctx_row(card, fn() { "Rename…" }, fn() { "pen" }, fn() {
+      close()
+      zan_space_edit_open(store, "library", sid, SPACE_EDIT_ROW)
+    })
+    sidebar_ctx_row(card, fn() { "Edit Theme Color…" }, fn() { "palette" }, fn() {
+      close()
+      edit_theme(sid)
+    })
+    // (its place among the Spaces that can be moved: a row each way it can go)
+    let can_go = fn(by : Int) -> Bool {
+      let ids = drag.order(keys())
+      zan_lib_spaces_reorder_on(store) && zan_lib_space_moved(ids, fn(id) { zan_space_can_edit(store, id) }, sid, by) != ids
+    }
+    card.show(fn() { can_go(-1) }, at_once=true, fn(mv : view::View) -> Unit {
+      sidebar_ctx_row(mv, fn() { "Move Left" }, fn() { "arrow-left" }, fn() {
         close()
-        zan_space_edit_open(store, "library", sid, SPACE_EDIT_ROW)
+        zan_lib_space_move(store, drag, signals::untracked(fn() { drag.order(keys()) }), sid, -1)
       })
-      sidebar_ctx_row(g, fn() { "Edit Theme Color…" }, fn() { "palette" }, fn() {
+    })
+    card.show(fn() { can_go(1) }, at_once=true, fn(mv : view::View) -> Unit {
+      sidebar_ctx_row(mv, fn() { "Move Right" }, fn() { "arrow-right" }, fn() {
         close()
-        edit_theme(sid)
+        zan_lib_space_move(store, drag, signals::untracked(fn() { drag.order(keys()) }), sid, 1)
       })
-      // (its place among the Spaces that can be moved: a row each way it can go)
-      let can_go = fn(by : Int) -> Bool {
-        let ids = drag.order(keys())
-        zan_lib_spaces_reorder_on(store) && zan_lib_space_moved(ids, fn(id) { zan_space_can_edit(store, id) }, sid, by) != ids
-      }
-      g.show(fn() { can_go(-1) }, at_once=true, fn(mv : view::View) -> Unit {
-        sidebar_ctx_row(mv, fn() { "Move Left" }, fn() { "arrow-left" }, fn() {
-          close()
-          zan_lib_space_move(store, drag, signals::untracked(fn() { drag.order(keys()) }), sid, -1)
-        })
-      })
-      g.show(fn() { can_go(1) }, at_once=true, fn(mv : view::View) -> Unit {
-        sidebar_ctx_row(mv, fn() { "Move Right" }, fn() { "arrow-right" }, fn() {
-          close()
-          zan_lib_space_move(store, drag, signals::untracked(fn() { drag.order(keys()) }), sid, 1)
-        })
-      })
-      g.show(fn() { store.space_ids.get().length() > 1 }, at_once=true, fn(dw : view::View) -> Unit {
-        let _ = dw.gap(1.0)
-        sidebar_ctx_divider(dw)
-        sidebar_ctx_row(dw, fn() { "Delete Space" }, fn() { "trash" }, fn() { menu.confirming.set(true) })
-      })
+    })
+    card.show(fn() { store.space_ids.get().length() > 1 }, at_once=true, fn(dw : view::View) -> Unit {
+      let _ = dw.gap(1.0)
+      sidebar_ctx_divider(dw)
+      sidebar_ctx_row(dw, fn() { "Delete Space" }, fn() { "trash" }, fn() {
+        close()
+        zan_ask_delete_space(store, sid)
+      }, danger=true)
     })
     signals::untracked(fn() { arrows.focus_first(visible=false) }) |> ignore
   })

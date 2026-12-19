@@ -434,7 +434,7 @@ def stored_spaces(browser):
 def case_create_spaces(browser):
     browser.fill("Filter Settings", "Spaces")
     new_spaces = {}
-    for name in ("MorningSpace", "AfternoonSpace"):
+    for name in ("MorningSpace", "AfternoonSpace", "EveningSpace"):
         browser.fill("New Space Name", name)
         browser.submit("New Space Name")
         space_id = until("saved space " + name, lambda: next(
@@ -444,8 +444,8 @@ def case_create_spaces(browser):
         browser.check("create space " + name)
     for name in new_spaces:
         browser.control("Delete Space " + name)
-    if len(set(new_spaces.values())) != 2:
-        raise AssertionError("The two created spaces must have distinct IDs")
+    if len(set(new_spaces.values())) != 3:
+        raise AssertionError("The three created spaces must have distinct IDs")
     return new_spaces
 
 
@@ -683,6 +683,47 @@ def layout_cases(exe, lib):
             print(f"Layout case {name} took {time.monotonic() - began:.1f}s", flush=True)
 
 
+def case_delete_space_menu(browser, name, space_id):
+    # The Space's own menu, on the empty end of its tab list: Delete Space there asks again in the window's
+    # dialog, drawn by the overlay the host opens for it, and only that dialog's Delete removes the Space.
+    browser.desktop.click(browser.control("Space " + name, sidebar=True))
+    lists = until("one tab list", lambda: (found := browser.desktop.find("Tabs")) and len(found) == 1 and found,
+                  browser.proc)
+    confirm = "Confirm Delete Space " + name
+    last = {}
+
+    def asked():
+        # (the Space's switch may still be landing: ask again until the dialog names this Space)
+        last["dialog"] = {label: len(browser.desktop.find(label)) for label in (confirm, "Cancel Delete Space")}
+        if last["dialog"] == {confirm: 1, "Cancel Delete Space": 1}:
+            return True
+        cancel = browser.desktop.find("Cancel Delete Space")
+        if cancel:
+            browser.desktop.click(cancel[0])
+        elif not browser.desktop.find("Delete Space"):
+            browser.desktop.context_menu_at(browser.desktop.row_point(lists[0], .85))
+        else:
+            browser.desktop.click(browser.desktop.find("Delete Space")[0])
+        time.sleep(.4)
+        return False
+
+    def removed():
+        last["spaces"] = {key: item.get("name") for key, item in stored_spaces(browser).items()}
+        last["after"] = {label: len(browser.desktop.find(label))
+                         for label in (confirm, "Cancel Delete Space", "Command Bar")}
+        return space_id not in last["spaces"] and not any(last["after"].values())
+
+    try:
+        until("Delete Space dialog for " + name, asked, browser.proc)
+        if space_id not in stored_spaces(browser):
+            raise AssertionError("The menu's Delete Space deleted without its dialog")
+        browser.desktop.click(browser.control(confirm))
+        until("space removed by its dialog", removed, browser.proc)
+    finally:
+        print("Space menu deletion", name, last, flush=True)
+    browser.check("delete space from its menu")
+
+
 def check_sidebar_actions(exe, lib):
     # Profile path verification leaves member windows alive. Keep this single-window
     # fixture independent of both that session and the loopback search provider.
@@ -706,6 +747,7 @@ def check_sidebar_actions(exe, lib):
         with launch(exe, profile, lib, extension) as browser:
             # Deleting a space closes Settings to inspect the sole sidebar.
             case_delete_space(browser, spaces)
+            case_delete_space_menu(browser, "EveningSpace", spaces["EveningSpace"])
             browser.settings()
             case_delete_folder(browser, retained)
             browser.click("Close Settings")

@@ -245,6 +245,10 @@ class DesktopInput:
 
     right_click = context_menu
 
+    def context_menu_at(self, position):
+        self.require_own_point(position)
+        self._last_click = send_click(self._user32, position, "right", self._last_click)
+
     def native_address_visible(self):
         # find scopes the exact title to visible, nonempty controls in Zan's Invar windows.
         if any(el.element_info.control_type == "ToolBar" for el in self.find("Top Address Toolbar")):
