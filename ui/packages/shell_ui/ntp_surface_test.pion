@@ -289,8 +289,8 @@ test "shell_ui zero-global-theme: Settings pane+shadow, sidebar mount isolation,
     t_dr.hold_move(dcx, dcy + 40.0)
     t_dr.draw()
     debug_assert(shell_tab_drag_active(), "drag ghost must be active")
-    let ink_expected = shell_tab_title_ink(true, shell_space_uses_sidebar_paper(m_dark), false, false, false)
-    let ink_wrong = shell_tab_title_ink(false, shell_space_uses_sidebar_paper(m_dark), false, false, false)
+    let ink_expected = shell_tab_title_ink(true, shell_space_uses_sidebar_paper(m_dark), true, false, false)
+    let ink_wrong = shell_tab_title_ink(false, shell_space_uses_sidebar_paper(m_dark), true, false, false)
     let mut ghost_ink_ok = false
     for d in t_dr.drawn() {
       if d.words == "Second Tab" && d.alpha > 0.5 && d.ink == ink_expected {

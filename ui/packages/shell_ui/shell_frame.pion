@@ -3574,10 +3574,12 @@ fn build_split_tab_row_by(
   })
 }
 
-///| The dragged copy of a held tab row: inactive tabs are truly transparent (no card, border, or shadow; icon + title
-///| only), active tabs keep their active card, and the copy follows the pointer 1:1 over `sb`, outside the tab list's
-///| scroll clip so it stays visible over Favorites and past the list's ends. Takes no presses (the row's own gesture
-///| holds the pointer).
+///| The dragged copy of a held tab row: always renders in the active tab card style (`shell_tab_selected` +
+///| `shell_tab_selected_edge` + `shell_row_lift`, or `shell_split_slot_active_wash` for a split half) from the moment
+///| drag starts through release, without switching the active page; when an originally inactive tab lands, its card
+///| eases smoothly back to its real inactive wash over `MO_LAND_MS`. Follows the pointer 1:1 over `sb`, outside the
+///| tab list's scroll clip so it stays visible over Favorites and past the list's ends. Takes no presses (the row's
+///| own gesture holds the pointer).
 fn build_tab_drag_ghost(sb : view::View, model : ShellModel, dr : TabDrag) -> Unit {
   sb.pick(fn() { if dr.ghost_on.get() { dr.ghost_seq.v } else { 0 } }, at_once=true, fn(g : view::View, seq : Int) -> Unit {
     if seq == 0 {
@@ -3674,6 +3676,7 @@ fn build_tab_drag_ghost(sb : view::View, model : ShellModel, dr : TabDrag) -> Un
         stop_fallback()
       }
     }, at_start=false)
+    let land_fade = fn() -> Double { if !active && land_to.get() is Some(_) { land.shown(g) } else { 0.0 } }
     let _ = g
     .over(view::Live::Is(true), edges=(Some(SP_0), Some(SP_0), None, None))
     .width(view::Live::By(fn() { Some(match to_now() { Some((_, _, w, _, _, _)) => mix(gw, w); None => gw }) }))
@@ -3693,24 +3696,28 @@ fn build_tab_drag_ghost(sb : view::View, model : ShellModel, dr : TabDrag) -> Un
     }))
     .radius(view::Live::Is(if is_half { SHELL_SPLIT_SLOT_R } else { SHELL_ROW_R }))
     .ground(view::Live::By(fn() {
-      if !active {
-        0x00000000L
-      } else if is_half {
-        shell_split_slot_active_wash(model.dark())
+      let d = model.dark()
+      let lt = land_fade()
+      if is_half {
+        let on = shell_split_slot_active_wash(d)
+        if lt <= 0.0 { on } else { shell_mix_rgba(on, shell_split_slot_hover_wash(d), lt) }
       } else {
-        shell_tab_selected(model)
+        let on = shell_tab_selected(model)
+        if lt <= 0.0 { on } else { shell_mix_rgba(on, shell_wash_hover(d), lt) }
       }
     }))
     .edge(view::Live::By(fn() {
-      if active && !is_half {
-        shell_tab_selected_edge(model.dark())
+      if !is_half {
+        let (w, c) = shell_tab_selected_edge(model.dark())
+        (w, lg::alpha(c, 1.0 - land_fade()))
       } else {
         (0.0, 0x00000000L)
       }
     }))
     .shadow(view::Live::By(fn() {
-      if active && !is_half {
-        shell_row_lift(model.dark())
+      if !is_half {
+        let (dy, b, c) = shell_row_lift(model.dark())
+        (dy, b, lg::alpha(c, 1.0 - land_fade()))
       } else {
         (0.0, 0.0, 0x00000000L)
       }
@@ -3780,7 +3787,7 @@ fn build_tab_drag_ghost(sb : view::View, model : ShellModel, dr : TabDrag) -> Un
         in={tw}
         size={TX_ROW}
         weight={TX_ROW_WEIGHT}
-        color_by=>{shell_tab_title_ink(model.dark(), shell_space_uses_sidebar_paper(model), active, false, discarded)}
+        color_by=>{shell_tab_title_ink(model.dark(), shell_space_uses_sidebar_paper(model), true, false, discarded)}
         text={title}
       />.allow_ellipsis(view::Live::Is(true))
     })
