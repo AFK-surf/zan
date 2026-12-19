@@ -377,7 +377,7 @@ std::unique_ptr<ZanArcImport::Scan> ReadScan(const arc::BrowserSource* source,
       scan->assets.icons = std::move(zw.icons);
       scan->spaces_error = std::move(zw.error);
     }
-    if (extras) scan->extras = ReadArcExtras(*source, root, profile_dir);
+    if (extras) scan->extras = ReadArcExtras(*source, root, profile_dir, quiet);
     return scan;
   }
 
@@ -703,7 +703,8 @@ void ZanArcImport::Handle(const std::string& method, const base::DictValue& para
     run_source_ = target;
     run_profile_dir_ = profile_dir;
     Begin(selection.core, selection.history, selection.passwords, selection.cookies, selection.local_storage,
-          selection.indexed_db, selection.site_permissions, selection.addresses, selection.open_tabs);
+          selection.indexed_db, selection.site_permissions, selection.addresses, selection.form_history,
+          selection.open_tabs);
     run_open_tabs_writer_ = selection.open_tabs ? std::move(open_tabs_writer) : OpenTabsWriter();
     auto run = base::BindOnce(&ZanArcImport::Run, weak_factory_.GetWeakPtr(), selection.core, profile_id,
                               favorites.Clone(),

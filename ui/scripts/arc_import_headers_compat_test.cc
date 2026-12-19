@@ -9,6 +9,7 @@
 #include "chrome/browser/ui/zan/zan_arc_import_firefox_passwords_policy.h"
 #include "chrome/browser/ui/zan/zan_arc_import_firefox_policy.h"
 #include "chrome/browser/ui/zan/zan_arc_import_firefox_sitedata_policy.h"
+#include "chrome/browser/ui/zan/zan_arc_import_form_history_policy.h"
 #include "chrome/browser/ui/zan/zan_arc_import_indexeddb_policy.h"
 #include "chrome/browser/ui/zan/zan_arc_import_localstorage_policy.h"
 #include "chrome/browser/ui/zan/zan_arc_import_open_tabs_policy.h"

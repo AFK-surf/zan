@@ -296,6 +296,7 @@ inline Selection FilterSelectionForSource(const BrowserSource& source, Selection
     sel.core.settings = false;
     sel.core.search_engines = false;
     sel.addresses = false;
+    sel.form_history = false;
     sel.open_tabs = false;
     sel.passwords = false;
     sel.indexed_db = false;

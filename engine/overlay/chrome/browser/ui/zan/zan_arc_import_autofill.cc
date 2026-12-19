@@ -25,12 +25,18 @@
 #include "chrome/browser/ui/zan/zan_arc_import.h"
 #include "chrome/browser/ui/zan/zan_arc_import_autofill_policy.h"
 #include "chrome/browser/ui/zan/zan_arc_import_extra.h"
+#include "chrome/browser/ui/zan/zan_arc_import_firefox.h"
+#include "chrome/browser/ui/zan/zan_arc_import_form_history_policy.h"
+#include "chrome/browser/webdata_services/web_data_service_factory.h"
 #include "components/autofill/core/browser/country_type.h"
 #include "components/autofill/core/browser/data_manager/addresses/address_data_manager.h"
 #include "components/autofill/core/browser/data_manager/personal_data_manager.h"
 #include "components/autofill/core/browser/data_model/addresses/autofill_profile.h"
 #include "components/autofill/core/browser/data_model/addresses/autofill_structured_address_component.h"
 #include "components/autofill/core/browser/field_types.h"
+#include "components/autofill/core/browser/webdata/autocomplete/autocomplete_entry.h"
+#include "components/autofill/core/browser/webdata/autofill_webdata_service.h"
+#include "components/keyed_service/core/service_access_type.h"
 #include "components/search_engines/template_url_data.h"
 #include "sql/database.h"
 #include "sql/statement.h"
@@ -40,6 +46,9 @@ namespace zan {
 
 ZanArcImport::AddressesReadData::AddressesReadData() = default;
 ZanArcImport::AddressesReadData::~AddressesReadData() = default;
+
+ZanArcImport::FormHistoryReadData::FormHistoryReadData() = default;
+ZanArcImport::FormHistoryReadData::~FormHistoryReadData() = default;
 
 // Waits for AddressDataManager initial load to finish, or aborts cleanly on timeout or Profile shutdown.
 class ZanArcImport::AddressLoadWaiter : public autofill::AddressDataManager::Observer, public ProfileObserver {
@@ -114,6 +123,45 @@ constexpr base::cstring_view kModernAddrCountSql =
     "SELECT COUNT(*) FROM addresses WHERE coalesce(record_type,0) IN (0, 1)";
 constexpr base::cstring_view kLocalAddrCountSql = "SELECT COUNT(*) FROM local_addresses";
 constexpr base::cstring_view kContactAddrCountSql = "SELECT COUNT(*) FROM contact_info";
+
+constexpr base::cstring_view kAutofillColsSql = "PRAGMA table_info(autofill)";
+constexpr base::cstring_view kAutofillCountSql =
+    "SELECT COUNT(*) FROM autofill WHERE length(trim(coalesce(name,''))) > 0 AND length(trim(coalesce(value,''))) > 0";
+constexpr base::cstring_view kAutofillSelectSql =
+    "SELECT name, value, coalesce(date_created,0), coalesce(date_last_used,0), coalesce(count,1) "
+    "FROM autofill ORDER BY date_last_used DESC LIMIT 100000";
+
+constexpr base::cstring_view kMozFormHistoryColsSql = "PRAGMA table_info(moz_formhistory)";
+constexpr base::cstring_view kMozFormHistoryCountSql =
+    "SELECT COUNT(*) FROM moz_formhistory "
+    "WHERE fieldname != 'searchbar-history' AND length(trim(coalesce(fieldname,''))) > 0 "
+    "AND length(trim(coalesce(value,''))) > 0";
+constexpr base::cstring_view kMozFormHistorySelectSql =
+    "SELECT fieldname, value, coalesce(timesUsed,1), coalesce(firstUsed,0), coalesce(lastUsed,0) "
+    "FROM moz_formhistory WHERE fieldname != 'searchbar-history' ORDER BY lastUsed DESC LIMIT 100000";
+
+arc::FormHistoryStatus MapFormHistoryOpenStatus(OpenDbStatus st) {
+  switch (st) {
+    case OpenDbStatus::kOk:
+      return arc::FormHistoryStatus::kOk;
+    case OpenDbStatus::kMissing:
+      return arc::FormHistoryStatus::kMissing;
+    case OpenDbStatus::kPermissionDenied:
+      return arc::FormHistoryStatus::kPermissionDenied;
+    case OpenDbStatus::kError:
+      return arc::FormHistoryStatus::kReadFailed;
+  }
+  return arc::FormHistoryStatus::kReadFailed;
+}
+
+int CountQueryBounded(sql::Database& db, base::cstring_view sql, int64_t cap, bool& ok) {
+  sql::Statement s(db.GetUniqueStatement(sql));
+  if (!s.is_valid() || !s.Step()) {
+    ok = false;
+    return 0;
+  }
+  return static_cast<int>(std::clamp<int64_t>(s.ColumnInt64(0), 0, cap));
+}
 
 arc::WebDataStatus MapOpenStatus(OpenDbStatus st) {
   switch (st) {
@@ -374,7 +422,7 @@ std::unique_ptr<ZanArcImport::AddressesReadData> ReadArcAddresses(const arc::Bro
 }
 
 void ZanArcImport::Addresses() {
-  if (!addresses_) return OpenTabs();
+  if (!addresses_) return FormHistory();
   if (!core_error_.empty()) return AddressesDone("error", 0, core_error_);
   Profile* profile = run_profile_.get();
   if (!profile || profile->ShutdownStarted() || profile->IsOffTheRecord()) {
@@ -494,6 +542,249 @@ void ZanArcImport::AddressesDone(std::string status, int count, std::string erro
   address_waiter_.reset();
   pending_addresses_.reset();
   SetProgress("addresses", status.c_str(), count, error);
+  FormHistory();
+}
+
+FormHistoryScanSummary CountArcFormHistory(const arc::BrowserSource& source,
+                                           const base::FilePath& user_data,
+                                           const std::string& profile_dir,
+                                           bool quiet) {
+  FormHistoryScanSummary summary;
+  if (quiet) return summary;  // Quiet NTP probe avoids opening/copying Web Data.
+  arc::FormHistoryStatus worst = arc::FormHistoryStatus::kMissing;
+  for (const std::string& dir : TargetProfiles(source, user_data, profile_dir)) {
+    const base::FilePath db_path = SourceProfilePath(user_data, dir).Append(FILE_PATH_LITERAL("Web Data"));
+    int count = 0;
+    bool unsupported = false;
+    const OpenDbStatus open =
+        OpenArcDatabase(db_path, "FirefoxImporter", arc::kMaxWebDataBytes, [&](sql::Database& db) -> arc::QueryResult {
+          count = 0;
+          unsupported = false;
+          if (!db.DoesTableExist("autofill")) return {true, 0, 0};
+          if (!arc::HasChromiumFormHistoryColumns(TableColumns(db, kAutofillColsSql))) {
+            unsupported = true;
+            return {true, 0, 0};
+          }
+          bool ok = true;
+          count = CountQueryBounded(db, kAutofillCountSql, static_cast<int64_t>(arc::kMaxFormHistory), ok);
+          return {ok, 1, 0};
+        });
+    if (open == OpenDbStatus::kMissing) continue;
+    if (open != OpenDbStatus::kOk) {
+      if (worst == arc::FormHistoryStatus::kMissing) worst = MapFormHistoryOpenStatus(open);
+      continue;
+    }
+    if (unsupported) {
+      if (worst == arc::FormHistoryStatus::kMissing) worst = arc::FormHistoryStatus::kUnsupportedVersion;
+      continue;
+    }
+    worst = arc::FormHistoryStatus::kOk;
+    summary.count = std::min(summary.count + count, static_cast<int>(arc::kMaxFormHistory));
+  }
+  if (summary.count == 0 && worst != arc::FormHistoryStatus::kOk && worst != arc::FormHistoryStatus::kMissing) {
+    summary.error = arc::FormHistoryErrorCode(worst);
+  }
+  return summary;
+}
+
+FormHistoryScanSummary CountFirefoxFormHistory(const base::FilePath& root,
+                                               const std::string& profile_dir,
+                                               bool quiet) {
+  FormHistoryScanSummary summary;
+  if (quiet) return summary;  // Quiet NTP probe avoids opening/copying formhistory.sqlite.
+  const base::FilePath prof = ResolveFirefoxProfileDir(root, profile_dir);
+  if (prof.empty()) return summary;
+  const base::FilePath db_path = prof.Append(FILE_PATH_LITERAL("formhistory.sqlite"));
+  int count = 0;
+  bool unsupported = false;
+  const OpenDbStatus open =
+      OpenArcDatabase(db_path, "FirefoxImporter", arc::kMaxFormHistoryDbBytes,
+                      [&](sql::Database& db) -> arc::QueryResult {
+                        count = 0;
+                        unsupported = false;
+                        if (!db.DoesTableExist("moz_formhistory")) return {true, 0, 0};
+                        if (!arc::HasFirefoxFormHistoryColumns(TableColumns(db, kMozFormHistoryColsSql))) {
+                          unsupported = true;
+                          return {true, 0, 0};
+                        }
+                        bool ok = true;
+                        count = CountQueryBounded(db, kMozFormHistoryCountSql,
+                                                  static_cast<int64_t>(arc::kMaxFormHistory), ok);
+                        return {ok, 1, 0};
+                      });
+  if (open == OpenDbStatus::kMissing) return summary;
+  if (open != OpenDbStatus::kOk) {
+    summary.error = arc::FormHistoryErrorCode(MapFormHistoryOpenStatus(open));
+    return summary;
+  }
+  if (unsupported) {
+    summary.error = arc::FormHistoryErrorCode(arc::FormHistoryStatus::kUnsupportedVersion);
+    return summary;
+  }
+  summary.count = count;
+  return summary;
+}
+
+std::unique_ptr<ZanArcImport::FormHistoryReadData> ReadArcFormHistory(const arc::BrowserSource* source,
+                                                                      base::FilePath root,
+                                                                      std::string profile_dir) {
+  auto out = std::make_unique<ZanArcImport::FormHistoryReadData>();
+  std::vector<arc::FormHistoryEntry> raw;
+  arc::FormHistoryStatus worst = arc::FormHistoryStatus::kMissing;
+  if (arc::IsFirefoxFamily(*source)) {
+    const base::FilePath prof = ResolveFirefoxProfileDir(root, profile_dir);
+    if (!prof.empty()) {
+      const base::FilePath db_path = prof.Append(FILE_PATH_LITERAL("formhistory.sqlite"));
+      bool unsupported = false;
+      std::vector<arc::FormHistoryEntry> batch;
+      size_t batch_read = 0, batch_skipped = 0;
+      const OpenDbStatus open = OpenArcDatabase(
+          db_path, "FirefoxImporter", arc::kMaxFormHistoryDbBytes, [&](sql::Database& db) -> arc::QueryResult {
+            batch.clear();
+            batch_read = 0;
+            batch_skipped = 0;
+            unsupported = false;
+            if (!db.DoesTableExist("moz_formhistory")) return {true, 0, 0};
+            if (!arc::HasFirefoxFormHistoryColumns(TableColumns(db, kMozFormHistoryColsSql))) {
+              unsupported = true;
+              return {true, 0, 0};
+            }
+            sql::Statement s(db.GetUniqueStatement(kMozFormHistorySelectSql));
+            if (!s.is_valid()) return {false, 0, 0};
+            while (s.Step()) {
+              ++batch_read;
+              const std::string fieldname = s.ColumnString(0);
+              const std::string value = s.ColumnString(1);
+              if (auto entry = arc::TakeFirefoxFormHistoryRow(fieldname, value, s.ColumnInt64(2), s.ColumnInt64(3),
+                                                              s.ColumnInt64(4))) {
+                batch.push_back(std::move(*entry));
+              } else {
+                ++batch_skipped;
+              }
+            }
+            return {s.Succeeded(), batch_read, 0};
+          });
+      if (open == OpenDbStatus::kOk) {
+        if (unsupported) {
+          worst = arc::FormHistoryStatus::kUnsupportedVersion;
+        } else {
+          worst = arc::FormHistoryStatus::kOk;
+          out->tally.total_read += batch_read;
+          out->tally.skipped += batch_skipped;
+          for (auto& e : batch) raw.push_back(std::move(e));
+        }
+      } else if (open != OpenDbStatus::kMissing) {
+        worst = MapFormHistoryOpenStatus(open);
+      }
+    }
+  } else {
+    const base::FilePath user_data = SourceUserDataDir(*source, root);
+    for (const std::string& dir : TargetProfiles(*source, user_data, profile_dir)) {
+      const base::FilePath db_path = SourceProfilePath(user_data, dir).Append(FILE_PATH_LITERAL("Web Data"));
+      bool unsupported = false;
+      std::vector<arc::FormHistoryEntry> batch;
+      size_t batch_read = 0, batch_skipped = 0;
+      const OpenDbStatus open = OpenArcDatabase(
+          db_path, "FirefoxImporter", arc::kMaxWebDataBytes, [&](sql::Database& db) -> arc::QueryResult {
+            batch.clear();
+            batch_read = 0;
+            batch_skipped = 0;
+            unsupported = false;
+            if (!db.DoesTableExist("autofill")) return {true, 0, 0};
+            if (!arc::HasChromiumFormHistoryColumns(TableColumns(db, kAutofillColsSql))) {
+              unsupported = true;
+              return {true, 0, 0};
+            }
+            sql::Statement s(db.GetUniqueStatement(kAutofillSelectSql));
+            if (!s.is_valid()) return {false, 0, 0};
+            while (s.Step()) {
+              ++batch_read;
+              const std::string name = s.ColumnString(0);
+              const std::string value = s.ColumnString(1);
+              if (auto entry = arc::TakeChromiumFormHistoryRow(name, value, s.ColumnInt64(2), s.ColumnInt64(3),
+                                                               s.ColumnInt64(4))) {
+                batch.push_back(std::move(*entry));
+              } else {
+                ++batch_skipped;
+              }
+            }
+            return {s.Succeeded(), batch_read, 0};
+          });
+      if (open == OpenDbStatus::kMissing) continue;
+      if (open != OpenDbStatus::kOk) {
+        if (worst == arc::FormHistoryStatus::kMissing) worst = MapFormHistoryOpenStatus(open);
+        continue;
+      }
+      if (unsupported) {
+        if (worst == arc::FormHistoryStatus::kMissing) worst = arc::FormHistoryStatus::kUnsupportedVersion;
+        continue;
+      }
+      worst = arc::FormHistoryStatus::kOk;
+      out->tally.total_read += batch_read;
+      out->tally.skipped += batch_skipped;
+      for (auto& e : batch) raw.push_back(std::move(e));
+    }
+  }
+  out->entries = arc::FinalizeFormHistoryEntries(std::move(raw), out->tally);
+  out->status = out->entries.empty() ? worst : arc::FormHistoryStatus::kOk;
+  return out;
+}
+
+void ZanArcImport::FormHistory() {
+  if (!form_history_) return OpenTabs();
+  if (!core_error_.empty()) return FormHistoryDone("error", 0, core_error_);
+  Profile* profile = run_profile_.get();
+  if (!profile || profile->ShutdownStarted() || profile->IsOffTheRecord()) {
+    return FormHistoryDone("error", 0, "profile_not_ready");
+  }
+  SetProgress("formHistory", "running");
+  if (!base::ThreadPool::PostTaskAndReplyWithResult(
+          FROM_HERE, {base::MayBlock(), base::TaskPriority::USER_VISIBLE, base::TaskShutdownBehavior::SKIP_ON_SHUTDOWN},
+          base::BindOnce(&ReadArcFormHistory, run_source_.get(), run_root_, run_profile_dir_),
+          base::BindOnce(&ZanArcImport::FormHistoryRead, weak_factory_.GetWeakPtr()))) {
+    form_history_result_.Set("formHistoryError", "form_history_unavailable");
+    FormHistoryDone("error", 0, "form_history_unavailable");
+  }
+}
+
+void ZanArcImport::FormHistoryRead(std::unique_ptr<FormHistoryReadData> data) {
+  Profile* profile = run_profile_.get();
+  if (!profile || profile->ShutdownStarted() || profile->IsOffTheRecord()) {
+    return FormHistoryDone("error", 0, "profile_not_ready");
+  }
+  if (!data) {
+    form_history_result_.Set("formHistoryError", "form_history_read_failed");
+    return FormHistoryDone("error", 0, "form_history_read_failed");
+  }
+  const int skipped = static_cast<int>(data->tally.skipped);
+  form_history_result_.Set("formHistorySkipped", skipped);
+  if (data->entries.empty()) {
+    const arc::WebDataDecision dec = arc::SummarizeFormHistory(data->status, 0, skipped);
+    if (!dec.error.empty()) form_history_result_.Set("formHistoryError", dec.error);
+    return FormHistoryDone(dec.status, 0, dec.error);
+  }
+  scoped_refptr<autofill::AutofillWebDataService> web_data =
+      WebDataServiceFactory::GetAutofillWebDataForProfile(profile, ServiceAccessType::EXPLICIT_ACCESS);
+  if (!web_data) {
+    form_history_result_.Set("formHistoryError", "form_history_unavailable");
+    return FormHistoryDone("error", 0, "form_history_unavailable");
+  }
+  std::vector<autofill::AutocompleteEntry> entries;
+  entries.reserve(data->entries.size());
+  for (const arc::FormHistoryEntry& e : data->entries) {
+    entries.emplace_back(autofill::AutocompleteKey(base::UTF8ToUTF16(e.name), base::UTF8ToUTF16(e.value)),
+                         base::Time::FromTimeT(e.date_created_s), base::Time::FromTimeT(e.date_last_used_s));
+  }
+  web_data->UpdateAutocompleteEntries(entries);
+  const int imported = static_cast<int>(entries.size());
+  form_history_result_.Set("formHistory", imported);
+  const arc::WebDataDecision dec = arc::SummarizeFormHistory(data->status, imported, skipped);
+  if (!dec.error.empty()) form_history_result_.Set("formHistoryError", dec.error);
+  FormHistoryDone(dec.status, imported, dec.error);
+}
+
+void ZanArcImport::FormHistoryDone(std::string status, int count, std::string error) {
+  SetProgress("formHistory", status.c_str(), count, error);
   OpenTabs();
 }
 

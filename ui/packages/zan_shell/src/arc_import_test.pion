@@ -81,7 +81,7 @@ test "Import from Arc's window: pick, the keychain, each kind as it comes over, 
       ai_audit(t, tag + "-keychain")
       t.enter()
       t.run_for(300.0)
-      debug_assert(ai_calls(calls, "arcImportRun") == ["{\"spaces\":true,\"favorites\":true,\"bookmarks\":false,\"history\":true,\"passwords\":true,\"addresses\":false,\"cookies\":false,\"localStorage\":false,\"indexedDb\":false,\"sitePermissions\":false,\"openTabs\":false,\"archive\":true,\"settings\":true,\"boosts\":false,\"atcRules\":false,\"searchEngines\":false}"],
+      debug_assert(ai_calls(calls, "arcImportRun") == ["{\"spaces\":true,\"favorites\":true,\"bookmarks\":false,\"history\":true,\"passwords\":true,\"addresses\":false,\"formHistory\":false,\"cookies\":false,\"localStorage\":false,\"indexedDb\":false,\"sitePermissions\":false,\"openTabs\":false,\"archive\":true,\"settings\":true,\"boosts\":false,\"atcRules\":false,\"searchEngines\":false}"],
         tag + ": what stays on: " + ai_calls(calls, "arcImportRun").join(" | "))
       // 3. Each kind's word as the host says it; the keychain refused, passwords skipped, the rest goes on.
       store.apply_snapshot(ai_snap(dark, extra=",\"arcImportProgress\":[{\"category\":\"spaces\",\"status\":\"done\",\"count\":4},{\"category\":\"pinned\",\"status\":\"done\",\"count\":37},{\"category\":\"favorites\",\"status\":\"done\",\"count\":8},{\"category\":\"bookmarks\",\"status\":\"skipped\",\"count\":0},{\"category\":\"history\",\"status\":\"running\",\"count\":0}]"))
@@ -133,7 +133,7 @@ test "Import from Arc's window: skips what has nothing to say, Arc not found, re
     debug_assert(t.get(.Button, label="Import").disabled, "all off: nothing to import")
     t.click(.Checkbox, label="Passwords")
     t.click(.Button, label="Import")
-    debug_assert(ai_calls(calls, "arcImportRun") == ["{\"spaces\":false,\"favorites\":false,\"bookmarks\":false,\"history\":false,\"passwords\":true,\"addresses\":false,\"cookies\":false,\"localStorage\":false,\"indexedDb\":false,\"sitePermissions\":false,\"openTabs\":false,\"archive\":false,\"settings\":false,\"boosts\":false,\"atcRules\":false,\"searchEngines\":false}"], ai_calls(calls, "arcImportRun").join(" | "))
+    debug_assert(ai_calls(calls, "arcImportRun") == ["{\"spaces\":false,\"favorites\":false,\"bookmarks\":false,\"history\":false,\"passwords\":true,\"addresses\":false,\"formHistory\":false,\"cookies\":false,\"localStorage\":false,\"indexedDb\":false,\"sitePermissions\":false,\"openTabs\":false,\"archive\":false,\"settings\":false,\"boosts\":false,\"atcRules\":false,\"searchEngines\":false}"], ai_calls(calls, "arcImportRun").join(" | "))
     ai_answer(store, "arcImportRun", true, "{\"passwords\":2,\"passwordsSkipped\":1}")
     t.run_for(200.0)
     debug_assert(t.query(.Group, label="Passwords: done") is Some(_), "an older host: done once answered")
@@ -461,7 +461,7 @@ test "Import from Chromium browsers: multi-source picker, single-source skip, no
       ai_audit(t, "import-chrome-keychain-" + tone)
       t.enter()
       t.run_for(250.0)
-      debug_assert(ai_calls(calls, "arcImportRun") == ["{\"source\":\"chrome\",\"profile\":\"Profile 1\",\"spaces\":false,\"favorites\":false,\"bookmarks\":true,\"history\":true,\"passwords\":true,\"addresses\":false,\"cookies\":false,\"localStorage\":false,\"indexedDb\":false,\"sitePermissions\":false,\"openTabs\":false,\"archive\":false,\"settings\":true,\"boosts\":false,\"atcRules\":false,\"searchEngines\":false}"],
+      debug_assert(ai_calls(calls, "arcImportRun") == ["{\"source\":\"chrome\",\"profile\":\"Profile 1\",\"spaces\":false,\"favorites\":false,\"bookmarks\":true,\"history\":true,\"passwords\":true,\"addresses\":false,\"formHistory\":false,\"cookies\":false,\"localStorage\":false,\"indexedDb\":false,\"sitePermissions\":false,\"openTabs\":false,\"archive\":false,\"settings\":true,\"boosts\":false,\"atcRules\":false,\"searchEngines\":false}"],
         tone + ": run payload: " + ai_calls(calls, "arcImportRun").join(" | "))
       t.dispose()
     }
@@ -524,7 +524,7 @@ test "Import Cookies: default checked, single keychain step for passwords & cook
       t.enter()
       t.run_for(250.0)
       debug_assert(ai_calls(calls, "arcImportRun").length() == 1, tone + ": single run call")
-      debug_assert(ai_calls(calls, "arcImportRun")[0] == "{\"source\":\"chrome\",\"profile\":\"Default\",\"spaces\":false,\"favorites\":false,\"bookmarks\":true,\"history\":true,\"passwords\":true,\"addresses\":false,\"cookies\":true,\"localStorage\":false,\"indexedDb\":false,\"sitePermissions\":false,\"openTabs\":false,\"archive\":false,\"settings\":true,\"boosts\":false,\"atcRules\":false,\"searchEngines\":false}",
+      debug_assert(ai_calls(calls, "arcImportRun")[0] == "{\"source\":\"chrome\",\"profile\":\"Default\",\"spaces\":false,\"favorites\":false,\"bookmarks\":true,\"history\":true,\"passwords\":true,\"addresses\":false,\"formHistory\":false,\"cookies\":true,\"localStorage\":false,\"indexedDb\":false,\"sitePermissions\":false,\"openTabs\":false,\"archive\":false,\"settings\":true,\"boosts\":false,\"atcRules\":false,\"searchEngines\":false}",
         tone + ": cookies=true in run payload")
       // 3. Success result page.
       ai_answer(store, "arcImportRun", true, "{\"bookmarks\":85,\"history\":640,\"passwords\":28,\"cookies\":120,\"settings\":4}")
@@ -613,7 +613,7 @@ test "Import localStorage: Site Data label, both halves counts, keychain skip/de
       t.run_for(250.0)
       t.enter()
       t.run_for(250.0)
-      debug_assert(ai_calls(calls, "arcImportRun")[0] == "{\"source\":\"chrome\",\"profile\":\"Default\",\"spaces\":false,\"favorites\":false,\"bookmarks\":true,\"history\":true,\"passwords\":true,\"addresses\":false,\"cookies\":true,\"localStorage\":true,\"indexedDb\":false,\"sitePermissions\":false,\"openTabs\":false,\"archive\":false,\"settings\":true,\"boosts\":false,\"atcRules\":false,\"searchEngines\":false}",
+      debug_assert(ai_calls(calls, "arcImportRun")[0] == "{\"source\":\"chrome\",\"profile\":\"Default\",\"spaces\":false,\"favorites\":false,\"bookmarks\":true,\"history\":true,\"passwords\":true,\"addresses\":false,\"formHistory\":false,\"cookies\":true,\"localStorage\":true,\"indexedDb\":false,\"sitePermissions\":false,\"openTabs\":false,\"archive\":false,\"settings\":true,\"boosts\":false,\"atcRules\":false,\"searchEngines\":false}",
         tone + ": both cookies and localStorage requested")
       ai_answer(store, "arcImportRun", true, "{\"bookmarks\":85,\"history\":640,\"passwords\":28,\"cookies\":120,\"localStorageSites\":34,\"localStorageEntries\":420,\"settings\":4}")
       t.run_for(250.0)
@@ -635,7 +635,7 @@ test "Import localStorage: Site Data label, both halves counts, keychain skip/de
     debug_assert(s_skip.arc_import.get().step == ARC_STEP_KEYCHAIN, "keychain step shown")
     t_skip.click(.Button, label="Skip cookies")
     t_skip.run_for(250.0)
-    debug_assert(ai_calls(c_skip, "arcImportRun") == ["{\"source\":\"chrome\",\"profile\":\"Default\",\"spaces\":false,\"favorites\":false,\"bookmarks\":false,\"history\":false,\"passwords\":false,\"addresses\":false,\"cookies\":false,\"localStorage\":true,\"indexedDb\":false,\"sitePermissions\":false,\"openTabs\":false,\"archive\":false,\"settings\":false,\"boosts\":false,\"atcRules\":false,\"searchEngines\":false}"],
+    debug_assert(ai_calls(c_skip, "arcImportRun") == ["{\"source\":\"chrome\",\"profile\":\"Default\",\"spaces\":false,\"favorites\":false,\"bookmarks\":false,\"history\":false,\"passwords\":false,\"addresses\":false,\"formHistory\":false,\"cookies\":false,\"localStorage\":true,\"indexedDb\":false,\"sitePermissions\":false,\"openTabs\":false,\"archive\":false,\"settings\":false,\"boosts\":false,\"atcRules\":false,\"searchEngines\":false}"],
       "skipping keychain still runs localStorage: " + ai_calls(c_skip, "arcImportRun").join(" | "))
     ai_answer(s_skip, "arcImportRun", true, "{\"cookies\":0,\"localStorageSites\":34,\"localStorageEntries\":420}")
     t_skip.run_for(250.0)
@@ -724,7 +724,7 @@ test "Import IndexedDB: site count union, reason codes, keychain skip still impo
       t.run_for(250.0)
       t.enter()
       t.run_for(250.0)
-      debug_assert(ai_calls(calls, "arcImportRun")[0] == "{\"source\":\"chrome\",\"profile\":\"Default\",\"spaces\":false,\"favorites\":false,\"bookmarks\":true,\"history\":true,\"passwords\":true,\"addresses\":false,\"cookies\":true,\"localStorage\":true,\"indexedDb\":true,\"sitePermissions\":false,\"openTabs\":false,\"archive\":false,\"settings\":true,\"boosts\":false,\"atcRules\":false,\"searchEngines\":false}",
+      debug_assert(ai_calls(calls, "arcImportRun")[0] == "{\"source\":\"chrome\",\"profile\":\"Default\",\"spaces\":false,\"favorites\":false,\"bookmarks\":true,\"history\":true,\"passwords\":true,\"addresses\":false,\"formHistory\":false,\"cookies\":true,\"localStorage\":true,\"indexedDb\":true,\"sitePermissions\":false,\"openTabs\":false,\"archive\":false,\"settings\":true,\"boosts\":false,\"atcRules\":false,\"searchEngines\":false}",
         tone + ": cookies + localStorage + indexedDb requested: " + ai_calls(calls, "arcImportRun")[0])
       // 1. Site count uses union (localStorage 20 + indexedDb 18 -> union 34 sites).
       ai_answer(store, "arcImportRun", true, "{\"bookmarks\":85,\"history\":640,\"passwords\":28,\"cookies\":120,\"localStorageSites\":20,\"indexedDbSites\":18,\"siteDataSites\":34,\"settings\":4}")
@@ -852,7 +852,7 @@ test "Import IndexedDB: site count union, reason codes, keychain skip still impo
     t_skip.run_for(200.0)
     t_skip.click(.Button, label="Skip cookies")
     t_skip.run_for(250.0)
-    debug_assert(ai_calls(c_skip, "arcImportRun") == ["{\"source\":\"chrome\",\"profile\":\"Default\",\"spaces\":false,\"favorites\":false,\"bookmarks\":false,\"history\":false,\"passwords\":false,\"addresses\":false,\"cookies\":false,\"localStorage\":true,\"indexedDb\":true,\"sitePermissions\":false,\"openTabs\":false,\"archive\":false,\"settings\":false,\"boosts\":false,\"atcRules\":false,\"searchEngines\":false}"],
+    debug_assert(ai_calls(c_skip, "arcImportRun") == ["{\"source\":\"chrome\",\"profile\":\"Default\",\"spaces\":false,\"favorites\":false,\"bookmarks\":false,\"history\":false,\"passwords\":false,\"addresses\":false,\"formHistory\":false,\"cookies\":false,\"localStorage\":true,\"indexedDb\":true,\"sitePermissions\":false,\"openTabs\":false,\"archive\":false,\"settings\":false,\"boosts\":false,\"atcRules\":false,\"searchEngines\":false}"],
       "skipping keychain still runs indexedDb: " + ai_calls(c_skip, "arcImportRun").join(" | "))
     ai_answer(s_skip, "arcImportRun", true, "{\"cookies\":0,\"localStorageSites\":10,\"indexedDbSites\":12,\"siteDataSites\":18}")
     t_skip.run_for(250.0)
@@ -934,7 +934,7 @@ test "Import Firefox family: source picker, multi-profile, Bookmarks/History onl
       // 3. Run import directly without Keychain -> Done directly without Extensions.
       t.click(.Button, label="Import")
       t.run_for(200.0)
-      debug_assert(ai_calls(calls, "arcImportRun") == ["{\"source\":\"firefox\",\"profile\":\"Profile0\",\"spaces\":false,\"favorites\":false,\"bookmarks\":true,\"history\":true,\"passwords\":false,\"addresses\":false,\"cookies\":false,\"localStorage\":false,\"indexedDb\":false,\"sitePermissions\":false,\"openTabs\":false,\"archive\":false,\"settings\":false,\"boosts\":false,\"atcRules\":false,\"searchEngines\":false}"],
+      debug_assert(ai_calls(calls, "arcImportRun") == ["{\"source\":\"firefox\",\"profile\":\"Profile0\",\"spaces\":false,\"favorites\":false,\"bookmarks\":true,\"history\":true,\"passwords\":false,\"addresses\":false,\"formHistory\":false,\"cookies\":false,\"localStorage\":false,\"indexedDb\":false,\"sitePermissions\":false,\"openTabs\":false,\"archive\":false,\"settings\":false,\"boosts\":false,\"atcRules\":false,\"searchEngines\":false}"],
         tone + ": Firefox run payload: " + ai_calls(calls, "arcImportRun").join(" | "))
       ai_answer(store, "arcImportRun", true, "{\"bookmarks\":42,\"history\":318}")
       t.run_for(250.0)
@@ -1064,7 +1064,7 @@ test "Import Firefox site data: Site Data checked, no keychain, container skippe
       t.click(.Button, label="Import")
       t.run_for(200.0)
       debug_assert(store.arc_import.get().step == ARC_STEP_IMPORT, tone + ": skipped Keychain step")
-      debug_assert(ai_calls(calls, "arcImportRun") == ["{\"source\":\"firefox\",\"profile\":\"Profile0\",\"spaces\":false,\"favorites\":false,\"bookmarks\":true,\"history\":true,\"passwords\":false,\"addresses\":false,\"cookies\":true,\"localStorage\":true,\"indexedDb\":false,\"sitePermissions\":false,\"openTabs\":false,\"archive\":false,\"settings\":false,\"boosts\":false,\"atcRules\":false,\"searchEngines\":false}"],
+      debug_assert(ai_calls(calls, "arcImportRun") == ["{\"source\":\"firefox\",\"profile\":\"Profile0\",\"spaces\":false,\"favorites\":false,\"bookmarks\":true,\"history\":true,\"passwords\":false,\"addresses\":false,\"formHistory\":false,\"cookies\":true,\"localStorage\":true,\"indexedDb\":false,\"sitePermissions\":false,\"openTabs\":false,\"archive\":false,\"settings\":false,\"boosts\":false,\"atcRules\":false,\"searchEngines\":false}"],
         tone + ": Firefox site-data run payload: " + ai_calls(calls, "arcImportRun").join(" | "))
       ai_answer(store, "arcImportRun", true, "{\"bookmarks\":42,\"history\":318,\"cookies\":120,\"localStorageSites\":34,\"siteDataSites\":34}")
       t.run_for(250.0)
@@ -1165,7 +1165,7 @@ test "Import Firefox passwords: Passwords checked, no keychain, Primary Password
       t.click(.Button, label="Import")
       t.run_for(200.0)
       debug_assert(store.arc_import.get().step == ARC_STEP_IMPORT, tone + ": skipped Keychain step")
-      debug_assert(ai_calls(calls, "arcImportRun") == ["{\"source\":\"firefox\",\"profile\":\"Profile0\",\"spaces\":false,\"favorites\":false,\"bookmarks\":true,\"history\":true,\"passwords\":true,\"addresses\":false,\"cookies\":true,\"localStorage\":true,\"indexedDb\":false,\"sitePermissions\":false,\"openTabs\":false,\"archive\":false,\"settings\":false,\"boosts\":false,\"atcRules\":false,\"searchEngines\":false}"],
+      debug_assert(ai_calls(calls, "arcImportRun") == ["{\"source\":\"firefox\",\"profile\":\"Profile0\",\"spaces\":false,\"favorites\":false,\"bookmarks\":true,\"history\":true,\"passwords\":true,\"addresses\":false,\"formHistory\":false,\"cookies\":true,\"localStorage\":true,\"indexedDb\":false,\"sitePermissions\":false,\"openTabs\":false,\"archive\":false,\"settings\":false,\"boosts\":false,\"atcRules\":false,\"searchEngines\":false}"],
         tone + ": Firefox passwords run payload: " + ai_calls(calls, "arcImportRun").join(" | "))
       ai_answer(store, "arcImportRun", true, "{\"bookmarks\":42,\"history\":318,\"passwords\":28,\"cookies\":120,\"localStorageSites\":34,\"siteDataSites\":34}")
       t.run_for(250.0)
@@ -1379,7 +1379,7 @@ test "Import Zen workspaces: Spaces & Favorites checked, absent for missing/non-
       t.click(.Button, label="Import")
       t.run_for(200.0)
       debug_assert(store.arc_import.get().step == ARC_STEP_IMPORT, tone + ": skipped Keychain")
-      debug_assert(ai_calls(calls, "arcImportRun") == ["{\"source\":\"zen\",\"profile\":\"Profile0\",\"spaces\":true,\"favorites\":true,\"bookmarks\":true,\"history\":true,\"passwords\":true,\"addresses\":false,\"cookies\":true,\"localStorage\":true,\"indexedDb\":false,\"sitePermissions\":false,\"openTabs\":false,\"archive\":false,\"settings\":false,\"boosts\":false,\"atcRules\":false,\"searchEngines\":false}"],
+      debug_assert(ai_calls(calls, "arcImportRun") == ["{\"source\":\"zen\",\"profile\":\"Profile0\",\"spaces\":true,\"favorites\":true,\"bookmarks\":true,\"history\":true,\"passwords\":true,\"addresses\":false,\"formHistory\":false,\"cookies\":true,\"localStorage\":true,\"indexedDb\":false,\"sitePermissions\":false,\"openTabs\":false,\"archive\":false,\"settings\":false,\"boosts\":false,\"atcRules\":false,\"searchEngines\":false}"],
         tone + ": Zen run payload: " + ai_calls(calls, "arcImportRun").join(" | "))
       ai_answer(store, "arcImportRun", true, "{\"spaces\":2,\"pinned\":4,\"favorites\":2,\"bookmarks\":42,\"history\":318,\"passwords\":24,\"cookies\":120,\"localStorageSites\":12,\"siteDataSites\":12}")
       t.run_for(250.0)
@@ -1503,7 +1503,7 @@ test "Import Chromium search engines and addresses: pick, run, done, reason code
       t.run_for(250.0)
       t.enter()
       t.run_for(250.0)
-      debug_assert(ai_calls(calls, "arcImportRun")[0] == "{\"source\":\"chrome\",\"profile\":\"Default\",\"spaces\":false,\"favorites\":false,\"bookmarks\":true,\"history\":true,\"passwords\":true,\"addresses\":true,\"cookies\":true,\"localStorage\":true,\"indexedDb\":true,\"sitePermissions\":false,\"openTabs\":false,\"archive\":false,\"settings\":true,\"boosts\":false,\"atcRules\":false,\"searchEngines\":true}",
+      debug_assert(ai_calls(calls, "arcImportRun")[0] == "{\"source\":\"chrome\",\"profile\":\"Default\",\"spaces\":false,\"favorites\":false,\"bookmarks\":true,\"history\":true,\"passwords\":true,\"addresses\":true,\"formHistory\":false,\"cookies\":true,\"localStorage\":true,\"indexedDb\":true,\"sitePermissions\":false,\"openTabs\":false,\"archive\":false,\"settings\":true,\"boosts\":false,\"atcRules\":false,\"searchEngines\":true}",
         tone + ": run payload: " + ai_calls(calls, "arcImportRun")[0])
       ai_answer(store, "arcImportRun", true, "{\"bookmarks\":85,\"history\":640,\"passwords\":28,\"addresses\":2,\"cookies\":120,\"localStorageSites\":12,\"indexedDbSites\":3,\"siteDataSites\":12,\"settings\":4,\"searchEngines\":2}")
       t.run_for(250.0)
@@ -1719,7 +1719,7 @@ test "Import from Safari: source picker with icon, Full Disk Access guidance, bo
       t.click(.Button, label="Import")
       t.run_for(200.0)
       debug_assert(store.arc_import.get().step == ARC_STEP_IMPORT, tone + ": straight to import")
-      debug_assert(ai_calls(calls, "arcImportRun") == ["{\"source\":\"safari\",\"profile\":\"\",\"spaces\":false,\"favorites\":false,\"bookmarks\":true,\"history\":true,\"passwords\":false,\"addresses\":false,\"cookies\":false,\"localStorage\":false,\"indexedDb\":false,\"sitePermissions\":false,\"openTabs\":false,\"archive\":false,\"settings\":false,\"boosts\":false,\"atcRules\":false,\"searchEngines\":false}"],
+      debug_assert(ai_calls(calls, "arcImportRun") == ["{\"source\":\"safari\",\"profile\":\"\",\"spaces\":false,\"favorites\":false,\"bookmarks\":true,\"history\":true,\"passwords\":false,\"addresses\":false,\"formHistory\":false,\"cookies\":false,\"localStorage\":false,\"indexedDb\":false,\"sitePermissions\":false,\"openTabs\":false,\"archive\":false,\"settings\":false,\"boosts\":false,\"atcRules\":false,\"searchEngines\":false}"],
         tone + ": Safari run payload: " + ai_calls(calls, "arcImportRun").join(" | "))
       ai_answer(store, "arcImportRun", true, "{\"bookmarks\":36,\"history\":240}")
       t.run_for(250.0)
@@ -1822,7 +1822,7 @@ test "Import from Safari: Site Data (cookies & localStorage) pick, run, reason c
       t.click(.Button, label="Import")
       t.run_for(200.0)
       debug_assert(store.arc_import.get().step == ARC_STEP_IMPORT, tone + ": straight to import")
-      debug_assert(ai_calls(calls, "arcImportRun") == ["{\"source\":\"safari\",\"profile\":\"\",\"spaces\":false,\"favorites\":false,\"bookmarks\":true,\"history\":true,\"passwords\":false,\"addresses\":false,\"cookies\":true,\"localStorage\":true,\"indexedDb\":false,\"sitePermissions\":false,\"openTabs\":false,\"archive\":false,\"settings\":false,\"boosts\":false,\"atcRules\":false,\"searchEngines\":false}"],
+      debug_assert(ai_calls(calls, "arcImportRun") == ["{\"source\":\"safari\",\"profile\":\"\",\"spaces\":false,\"favorites\":false,\"bookmarks\":true,\"history\":true,\"passwords\":false,\"addresses\":false,\"formHistory\":false,\"cookies\":true,\"localStorage\":true,\"indexedDb\":false,\"sitePermissions\":false,\"openTabs\":false,\"archive\":false,\"settings\":false,\"boosts\":false,\"atcRules\":false,\"searchEngines\":false}"],
         tone + ": Safari Site Data run payload: " + ai_calls(calls, "arcImportRun").join(" | "))
       ai_answer(store, "arcImportRun", true, "{\"bookmarks\":36,\"history\":240,\"cookies\":84,\"localStorageSites\":12,\"siteDataSites\":12}")
       t.run_for(250.0)
@@ -1877,7 +1877,7 @@ test "Import from Safari: Site Data (cookies & localStorage) pick, run, reason c
       debug_assert(tt.get(.Checkbox, label="Site Data").check == Some(view::Check::On), "ls-only Safari shows Site Data")
       tt.click(.Button, label="Import")
       tt.run_for(150.0)
-      debug_assert(ai_calls(cc, "arcImportRun") == ["{\"source\":\"safari\",\"profile\":\"\",\"spaces\":false,\"favorites\":false,\"bookmarks\":false,\"history\":false,\"passwords\":false,\"addresses\":false,\"cookies\":false,\"localStorage\":true,\"indexedDb\":false,\"sitePermissions\":false,\"openTabs\":false,\"archive\":false,\"settings\":false,\"boosts\":false,\"atcRules\":false,\"searchEngines\":false}"],
+      debug_assert(ai_calls(cc, "arcImportRun") == ["{\"source\":\"safari\",\"profile\":\"\",\"spaces\":false,\"favorites\":false,\"bookmarks\":false,\"history\":false,\"passwords\":false,\"addresses\":false,\"formHistory\":false,\"cookies\":false,\"localStorage\":true,\"indexedDb\":false,\"sitePermissions\":false,\"openTabs\":false,\"archive\":false,\"settings\":false,\"boosts\":false,\"atcRules\":false,\"searchEngines\":false}"],
         "ls-only Safari payload: " + ai_calls(cc, "arcImportRun").join(" | "))
       tt.dispose()
     }
@@ -2131,6 +2131,118 @@ test "Open Tabs import: default unchecked, Arc hidden, order, results, reason co
     s_otr.apply_snapshot(ai_snap(false, otr=true))
     t_otr.run_for(250.0)
     debug_assert(t_otr.query(.Dialog, label="Import from Chrome") is None && !arc_import_matches(s_otr, "tabs"), "OTR hides Open Tabs import")
+    t_otr.dispose()
+  })
+}
+
+test "Import Form History: Chromium 10-category pick & Firefox pick, empty/Safari hidden, reason codes, OTR" {
+  with_zan_test_globals(fn() {
+    let assert_no_fh_code = fn(t : ui::Tester, tag : String) {
+      for code in ["form_history_permission_denied", "form_history_unsupported_version", "form_history_read_failed",
+          "form_history_unavailable"] {
+        debug_assert(t.find_last(code) is None, tag + ": raw code leaked: " + code)
+      }
+    }
+    let chrome_10 = "{\"sourceId\":\"chrome\",\"sourceName\":\"Chrome\",\"family\":\"chromium\",\"profile\":\"Default\",\"hasArcData\":false,\"bookmarks\":128,\"history\":840,\"openTabsAvailable\":true,\"passwords\":24,\"addresses\":3,\"formHistory\":42,\"cookies\":120,\"localStorageAvailable\":true,\"sitePermissions\":6,\"settings\":5,\"searchEngines\":2,\"platform\":\"macos\",\"isDefaultBrowser\":false}"
+    let ff_found = "{\"sourceId\":\"firefox\",\"sourceName\":\"Firefox\",\"family\":\"firefox\",\"profile\":\"Profile0\",\"hasArcData\":false,\"bookmarks\":42,\"history\":318,\"openTabsAvailable\":true,\"passwords\":15,\"formHistory\":19,\"cookies\":64,\"localStorageAvailable\":true,\"platform\":\"macos\",\"isDefaultBrowser\":false}"
+
+    // 1. Chrome (10 categories) and Firefox: Form History default checked, light/dark audit, run & done pages.
+    for dark in [false, true] {
+      let tone = if dark { "dark" } else { "light" }
+      let c_ch : Array[(String, String)] = []
+      let (s_ch, t_ch) = ai_modal(21600 + (if dark { 1 } else { 0 }), dark, c_ch, found=chrome_10, w=900.0, h=560.0)
+      debug_assert(t_ch.get(.Checkbox, label="Form History").check == Some(view::Check::On), tone + ": Chrome Form History default checked")
+      debug_assert(t_ch.find_last("42") is Some(_), tone + ": Chrome Form History count shown")
+      ai_audit(t_ch, "form-history-chrome-pick-" + tone)
+      t_ch.click(.Checkbox, label="Passwords")
+      t_ch.click(.Checkbox, label="Site Data")
+      t_ch.click(.Button, label="Import")
+      t_ch.run_for(200.0)
+      let runs_ch = ai_calls(c_ch, "arcImportRun")
+      debug_assert(runs_ch.length() == 1 && runs_ch[0].contains("\"formHistory\":true"), tone + ": Chrome run payload has formHistory:true: " + runs_ch.join("|"))
+      ai_answer(s_ch, "arcImportRun", true, "{\"bookmarks\":128,\"history\":840,\"addresses\":3,\"formHistory\":40,\"formHistorySkipped\":2,\"sitePermissions\":6,\"settings\":5,\"searchEngines\":2}")
+      t_ch.run_for(200.0)
+      debug_assert(t_ch.query(.Group, label="Form History: done") is Some(_), tone + ": Chrome Form History done pill")
+      debug_assert(t_ch.find_last("40 · 2 skipped") is Some(_), tone + ": Chrome Form History skipped count")
+      ai_audit(t_ch, "form-history-chrome-result-" + tone)
+      t_ch.click(.Button, label="Continue")
+      t_ch.run_for(200.0)
+      debug_assert(t_ch.find_last("40 form items") is Some(_), tone + ": Chrome done summary includes form items")
+      t_ch.dispose()
+
+      let c_ff : Array[(String, String)] = []
+      let (s_ff, t_ff) = ai_modal(21610 + (if dark { 1 } else { 0 }), dark, c_ff, found=ff_found, w=900.0, h=560.0)
+      debug_assert(t_ff.get(.Checkbox, label="Form History").check == Some(view::Check::On), tone + ": Firefox Form History default checked")
+      debug_assert(t_ff.find_last("19") is Some(_), tone + ": Firefox Form History count shown")
+      ai_audit(t_ff, "form-history-ff-pick-" + tone)
+      t_ff.click(.Button, label="Import")
+      t_ff.run_for(200.0)
+      let runs_ff = ai_calls(c_ff, "arcImportRun")
+      debug_assert(runs_ff.length() == 1 && runs_ff[0].contains("\"formHistory\":true"), tone + ": Firefox run payload has formHistory:true: " + runs_ff.join("|"))
+      ai_answer(s_ff, "arcImportRun", true, "{\"bookmarks\":42,\"history\":318,\"passwords\":15,\"formHistory\":19,\"cookies\":64,\"localStorageSites\":4}")
+      t_ff.run_for(200.0)
+      debug_assert(t_ff.query(.Group, label="Form History: done") is Some(_), tone + ": Firefox Form History done pill")
+      ai_audit(t_ff, "form-history-ff-result-" + tone)
+      t_ff.click(.Button, label="Continue")
+      t_ff.run_for(200.0)
+      debug_assert(t_ff.find_last("19 form items") is Some(_), tone + ": Firefox done summary includes form items")
+      t_ff.dispose()
+    }
+
+    // 2. Empty formHistory hidden on Chrome & Firefox; Safari never shows Form History even if count > 0.
+    let c_empty : Array[(String, String)] = []
+    let (_, t_empty) = ai_modal(21620, false, c_empty, found="{\"sourceId\":\"chrome\",\"sourceName\":\"Chrome\",\"family\":\"chromium\",\"profile\":\"Default\",\"hasArcData\":false,\"bookmarks\":10,\"formHistory\":0,\"platform\":\"macos\"}")
+    debug_assert(t_empty.query(.Checkbox, label="Form History") is None, "empty Chrome hides Form History")
+    t_empty.dispose()
+
+    let c_ff_empty : Array[(String, String)] = []
+    let (_, t_ff_empty) = ai_modal(21621, false, c_ff_empty, found="{\"sourceId\":\"firefox\",\"sourceName\":\"Firefox\",\"family\":\"firefox\",\"profile\":\"Profile0\",\"hasArcData\":false,\"bookmarks\":10,\"formHistory\":0,\"platform\":\"macos\"}")
+    debug_assert(t_ff_empty.query(.Checkbox, label="Form History") is None, "empty Firefox hides Form History")
+    t_ff_empty.dispose()
+
+    let c_saf : Array[(String, String)] = []
+    let (_, t_saf) = ai_modal(21622, false, c_saf, found="{\"sourceId\":\"safari\",\"sourceName\":\"Safari\",\"family\":\"safari\",\"profile\":\"\",\"hasArcData\":false,\"bookmarks\":10,\"history\":20,\"formHistory\":15,\"platform\":\"macos\"}")
+    debug_assert(t_saf.query(.Checkbox, label="Form History") is None, "Safari never shows Form History")
+    t_saf.dispose()
+
+    // 3. All reason codes map to plain language with zero internal codes shown.
+    let err_cases : Array[(String, String, String)] = [
+      ("form_history_permission_denied", "Permission denied", "Form history was skipped because permission was denied."),
+      ("form_history_unsupported_version", "Unsupported version", "Form history was skipped because Zan doesn’t recognize this browser’s data format."),
+      ("form_history_read_failed", "Form history unreadable", "Form history could not be imported."),
+      ("form_history_unavailable", "Not ready yet", "Form history could not be imported."),
+    ]
+    for i in 0..<err_cases.length() {
+      let (code, pill, sent) = err_cases[i]
+      let cc : Array[(String, String)] = []
+      let (ss, tt) = ai_modal(21630 + i, false, cc, found=ff_found)
+      tt.click(.Button, label="Import")
+      ai_answer(ss, "arcImportRun", false, "{\"bookmarks\":42,\"history\":318,\"formHistory\":0,\"formHistoryError\":\"" + code + "\",\"error\":\"" + code + "\"}")
+      tt.run_for(200.0)
+      debug_assert(tt.query(.Group, label="Form History: error") is Some(_), code + ": error pill state")
+      debug_assert(tt.find_last(pill) is Some(_), code + ": pill copy " + pill)
+      assert_no_fh_code(tt, code + "-import")
+      tt.click(.Button, label="Continue")
+      tt.run_for(200.0)
+      debug_assert(tt.find_last(sent) is Some(_), code + ": done sentence " + sent)
+      assert_no_fh_code(tt, code + "-done")
+      tt.dispose()
+    }
+
+    // 4. Scan-time reason code disables Form History pill with plain language.
+    let c_scan_err : Array[(String, String)] = []
+    let (_, t_scan_err) = ai_modal(21640, false, c_scan_err, found="{\"sourceId\":\"chrome\",\"sourceName\":\"Chrome\",\"family\":\"chromium\",\"profile\":\"Default\",\"hasArcData\":false,\"bookmarks\":10,\"formHistory\":0,\"formHistoryError\":\"form_history_permission_denied\",\"platform\":\"macos\"}")
+    debug_assert(t_scan_err.get(.Checkbox, label="Form History").disabled, "scan error disables Form History")
+    debug_assert(t_scan_err.find_last("Permission denied") is Some(_), "scan error copy")
+    assert_no_fh_code(t_scan_err, "scan-error")
+    t_scan_err.dispose()
+
+    // 5. Private window hides import modal and keyword search.
+    let s_otr = SidebarStore::new(21650, fn(_, _) { () }, fn(_, _, _, _) { () })
+    let t_otr = ui::Tester::tree(fn(root) { build_overlay_view(root, s_otr) }, w=900.0, h=560.0, theme=lg::ui_theme)
+    s_otr.apply_snapshot(ai_snap(false, otr=true))
+    t_otr.run_for(250.0)
+    debug_assert(t_otr.query(.Dialog, label="Import from Chrome") is None && !arc_import_matches(s_otr, "form history"), "OTR hides Form History import")
     t_otr.dispose()
   })
 }
