@@ -103,6 +103,15 @@ struct DictValue : std::map<string, Value> {
   }
   void Set(string s, Value v) { insert_or_assign(std::move(s), std::move(v)); }
   void Remove(string s) { erase(s); }
+  std::optional<Value> Extract(const string& s) {
+    auto it = find(s);
+    if (it == end()) {
+      return std::nullopt;
+    }
+    Value out = std::move(it->second);
+    erase(it);
+    return out;
+  }
   DictValue Clone() const {
     DictValue d;
     for (const auto& [k, v] : *this) d.Set(k, v.Clone());
@@ -256,6 +265,8 @@ struct ZanInvarSidebar {
 """
     + take(SIDEBAR_SRC, "void ZanInvarSidebar::OnActiveProfileChanged(", "bool ZanInvarSidebar::Init()")
     + "\nbool RunDeleteSpaceProfileCleanup(D& prof_candidate, const string& space_id) {\n"
+    # (what DeleteSpaceOnIo keeps of it for RestoreSpace: store_io_test.py checks the round trip)
+    + "  base::ListValue snap_folders;\n  base::DictValue snap_tab_meta;\n  base::ListValue snap_archived;\n"
     + take(STORE_SRC, "      bool prof_changed = false;", "      if (prof_changed)")
     + "  return prof_changed;\n}\n"
     + r"""

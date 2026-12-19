@@ -5756,17 +5756,24 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
       Reply(reply_surface_id, req_id, false, base::Value("missing_id"));
       return;
     }
+    // (what its undo needs of this window, taken before its tabs are closed)
     auto send_write_reply = base::BindOnce(
         [](base::WeakPtr<ZanInvarSidebar> self, int32_t sid, uint64_t rid,
+           std::string undo_pid, zan::DeleteSpaceUndoRecord undo_record,
            bool ok, uint64_t /*ver*/, std::string err,
-           base::DictValue /*applied*/) {
+           base::DictValue applied) {
           if (!self) {
             return;
+          }
+          if (ok) {
+            self->OnSpaceDeletedByUser(undo_pid, std::move(undo_record),
+                                       applied);
           }
           self->Reply(sid, rid, ok,
                       ok ? base::Value(true) : base::Value(std::move(err)));
         },
-        weak_factory_.GetWeakPtr(), reply_surface_id, req_id);
+        weak_factory_.GetWeakPtr(), reply_surface_id, req_id,
+        GetActiveProfileId(), CollectDeleteSpaceUndoRecord(*id));
     // Delegate atomically to ZanSharedStore::DeleteSpace on the FIFO io_runner_
     // so concurrent windows cannot delete the last Space and re-homing always
     // updates the Space's ACTUAL owner Profile on disk.
@@ -6451,6 +6458,9 @@ bool ZanInvarSidebar::HandleUnhandledKey(uint32_t key_code, uint32_t mods) {
   if (zan::IsInvarUnhandledTabUndoKey(BUILDFLAG(IS_MAC), key_code, mods)) {
     return HandleUndoTabOperationShortcut();
   }
+  if (zan::IsInvarUnhandledTabRedoKey(BUILDFLAG(IS_MAC), key_code, mods)) {
+    return HandleRedoTabOperationShortcut();
+  }
   return false;
 }
 
@@ -6609,6 +6619,212 @@ void ZanInvarSidebar::CloseTabsForDeletedSpace(
       }
     }
   }
+}
+
+// Delete Space recorded, undone and redone (zan_tab_undo_policy.h).
+zan::DeleteSpaceUndoRecord ZanInvarSidebar::CollectDeleteSpaceUndoRecord(
+    const std::string& space_id) const {
+  zan::DeleteSpaceUndoRecord record;
+  record.space_id = space_id;
+  record.was_active_space = (active_space_id_ == space_id);
+  BrowserWindowInterface* active_browser = GetActiveBrowser();
+  TabStripModel* model =
+      active_browser ? active_browser->GetTabStripModel() : nullptr;
+  Profile* prof = active_browser ? active_browser->GetProfile() : nullptr;
+  if (!model || !prof || prof->IsOffTheRecord()) {
+    return record;
+  }
+  const std::string pid = ProfileIdFor(prof);
+  const auto p_it = tab_placements_by_profile_.find(pid);
+  for (int i = 0; i < model->count(); ++i) {
+    content::WebContents* wc = model->GetWebContentsAt(i);
+    if (!wc || IsEmptyPlaceholderTab(wc)) {
+      continue;
+    }
+    const int tid = sessions::SessionTabHelper::IdForTab(wc).id();
+    // (an Essential's tab stays, moved to the Space the window falls back to)
+    if (IsTabBoundToEssential(pid, tid)) {
+      continue;
+    }
+    std::string tab_space = active_space_id_;
+    std::string tab_folder;
+    if (p_it != tab_placements_by_profile_.end()) {
+      if (auto pit = p_it->second.find(tid); pit != p_it->second.end()) {
+        if (!pit->second.space_id.empty()) {
+          tab_space = pit->second.space_id;
+        }
+        tab_folder = pit->second.folder_id;
+      }
+    }
+    if (tab_space != space_id) {
+      continue;
+    }
+    const GURL& url = wc->GetVisibleURL();
+    if (!url.is_valid() || url.is_empty()) {
+      continue;
+    }
+    zan::DeletedSpaceTabRecord tab;
+    tab.url = url.spec();
+    tab.pinned = model->IsTabPinned(i);
+    tab.folder_id = std::move(tab_folder);
+    tab.was_active = (i == model->active_index());
+    record.tabs.push_back(std::move(tab));
+  }
+  return record;
+}
+
+void ZanInvarSidebar::OnSpaceDeletedByUser(const std::string& pid,
+                                           zan::DeleteSpaceUndoRecord record,
+                                           const base::DictValue& applied) {
+  const base::DictValue* snapshot = applied.FindDict("deletedSnapshot");
+  std::optional<std::string> json =
+      snapshot ? base::WriteJson(*snapshot) : std::nullopt;
+  if (pid.empty() || !json) {
+    return;
+  }
+  record.snapshot_json = std::move(*json);
+  zan::TabUndoEntry entry;
+  entry.kind = zan::TabUndoOpKind::kDeleteSpace;
+  entry.delete_space = std::move(record);
+  // (a new operation: Push also clears what could be redone, this Space's own
+  // redo included when it is that redo confirmed)
+  tab_undo_stack_.Push(pid, std::move(entry));
+  ShowToastIfActive(zan::FormatSpaceDeletedToast(BUILDFLAG(IS_MAC)));
+}
+
+bool ZanInvarSidebar::UndoDeleteSpace(const std::string& pid,
+                                      zan::DeleteSpaceUndoRecord record) {
+  auto* store = ZanSharedStore::GetInstance();
+  std::optional<base::DictValue> snapshot = base::JSONReader::ReadDict(
+      record.snapshot_json, base::JSON_PARSE_CHROMIUM_EXTENSIONS);
+  if (!store || !snapshot) {
+    return false;
+  }
+  for (const base::Value& item : cached_spaces_) {
+    const base::DictValue* sp = item.GetIfDict();
+    const std::string* sid = sp ? sp->FindString("id") : nullptr;
+    if (sid && *sid == record.space_id) {
+      return false;  // Back already (another window's undo): nothing to do.
+    }
+  }
+  store->RestoreSpace(
+      std::move(*snapshot), reinterpret_cast<uintptr_t>(this),
+      base::BindOnce(
+          [](base::WeakPtr<ZanInvarSidebar> self, std::string undo_pid,
+             zan::DeleteSpaceUndoRecord undo_record, bool ok, uint64_t /*ver*/,
+             std::string /*err*/, base::DictValue applied) {
+            if (self && ok) {
+              self->OnDeletedSpaceRestored(undo_pid, std::move(undo_record),
+                                           applied);
+            }
+          },
+          weak_factory_.GetWeakPtr(), pid, std::move(record)));
+  return true;
+}
+
+void ZanInvarSidebar::OnDeletedSpaceRestored(
+    const std::string& pid,
+    zan::DeleteSpaceUndoRecord record,
+    const base::DictValue& applied) {
+  // (the Space known here before its tabs are placed in it: the store's change
+  // event only asks for a re-read, which lands later)
+  if (const base::ListValue* spaces = applied.FindList("spaces")) {
+    cached_spaces_ = spaces->Clone();
+  }
+  if (shell_view_) {
+    shell_view_->DismissActionToast();
+  }
+  BrowserWindowInterface* active_browser = GetActiveBrowser();
+  Profile* prof = active_browser ? active_browser->GetProfile() : nullptr;
+  TabStripModel* model =
+      active_browser ? active_browser->GetTabStripModel() : nullptr;
+  base::WeakPtr<ZanInvarSidebar> weak = weak_factory_.GetWeakPtr();
+  // Its tabs come back only to the Profile they were in, shown in this window.
+  if (prof && model && !prof->IsOffTheRecord() && ProfileIdFor(prof) == pid) {
+    const bool was_suppressed = suppress_background_tab_toast_;
+    suppress_background_tab_toast_ = true;
+    content::WebContents* to_activate = nullptr;
+    for (const zan::DeletedSpaceTabRecord& tab : record.tabs) {
+      const GURL url(tab.url);
+      if (!url.is_valid()) {
+        continue;
+      }
+      content::WebContents* wc = chrome::AddAndReturnTabAt(
+          active_browser, url, -1, /*foreground=*/false);
+      if (!weak) {
+        return;
+      }
+      if (!wc || GetActiveBrowser() != active_browser ||
+          active_browser->GetTabStripModel() != model) {
+        break;
+      }
+      const int tid = sessions::SessionTabHelper::IdForTab(wc).id();
+      if (tab.pinned) {
+        const int idx = model->GetIndexOfWebContents(wc);
+        if (idx != TabStripModel::kNoTab && !model->IsTabPinned(idx)) {
+          model->SetTabPinned(idx, true);
+          if (!weak) {
+            return;
+          }
+        }
+      }
+      auto& placement = tab_placements_by_profile_[pid][tid];
+      placement.space_id = record.space_id;
+      placement.folder_id = tab.folder_id;
+      SaveSessionTab(wc);
+      if (tab.was_active) {
+        to_activate = wc;
+      }
+    }
+    suppress_background_tab_toast_ = was_suppressed;
+    if (record.was_active_space && GetActiveBrowser() == active_browser &&
+        active_browser->GetTabStripModel() == model) {
+      active_space_id_ = record.space_id;
+      SaveWindowSpace(active_browser, active_space_id_);
+      if (to_activate) {
+        const int idx = model->GetIndexOfWebContents(to_activate);
+        if (idx != TabStripModel::kNoTab) {
+          model->ActivateTabAt(idx);
+          if (!weak) {
+            return;
+          }
+        }
+      }
+    }
+    PushSnapshot();
+    if (!weak) {
+      return;
+    }
+  }
+  zan::TabRedoEntry redo;
+  redo.kind = zan::TabUndoOpKind::kDeleteSpace;
+  redo.space_id = record.space_id;
+  tab_undo_stack_.PushRedo(pid, std::move(redo));
+}
+
+bool ZanInvarSidebar::HandleRedoTabOperationShortcut() {
+  const std::string pid = GetActiveProfileId();
+  if (pid.empty() || !shell_view_) {
+    return false;
+  }
+  std::set<std::string> profile_spaces;
+  (void)EffectiveSpaceId(&profile_spaces);
+  while (auto redo = tab_undo_stack_.PeekRedo(pid)) {
+    // (gone since, or the last one left: there is nothing to delete again)
+    if (redo->kind != zan::TabUndoOpKind::kDeleteSpace ||
+        !profile_spaces.contains(redo->space_id) ||
+        profile_spaces.size() <= 1) {
+      tab_undo_stack_.DropRedo(pid);
+      continue;
+    }
+    // Asked again in the window's dialog: `deleteSpace` from it is what
+    // deletes (and records the new undo, clearing this redo). Called off, the
+    // redo stays.
+    shell_view_->ShowCommandOverlay("confirmDeleteSpace", "all",
+                                    redo->space_id);
+    return true;
+  }
+  return false;
 }
 
 void ZanInvarSidebar::Reply(int32_t target_surface_id,
@@ -9141,6 +9357,12 @@ bool ZanInvarSidebar::HandleUndoTabOperationShortcut() {
   };
 
   while (auto entry = tab_undo_stack_.Pop(pid)) {
+    if (entry->kind == zan::TabUndoOpKind::kDeleteSpace) {
+      if (UndoDeleteSpace(pid, std::move(entry->delete_space))) {
+        return true;
+      }
+      continue;
+    }
     if (entry->kind != zan::TabUndoOpKind::kPairSplit) {
       continue;
     }

@@ -9,19 +9,22 @@
 #include <optional>
 #include <string>
 #include <utility>
+#include <vector>
 
 #include "chrome/browser/ui/zan/zan_split_drag_policy.h"
 
 namespace zan {
 
-// Pure, Chromium-free per-window (profile-isolated) tab operation undo stack
-// and planning policy. Extensible via TabUndoOpKind; currently records
-// drag-to-split pairing operations.
+// Pure, Chromium-free per-window (profile-isolated) operation undo stack and
+// planning policy. Extensible via TabUndoOpKind; records drag-to-split pairing
+// operations and Space deletions. A Space deletion undone can be redone: the
+// redo stack holds which Space, and running it asks again before it deletes.
 
 inline constexpr size_t kDefaultMaxTabUndoEntriesPerProfile = 32;
 
 enum class TabUndoOpKind {
   kPairSplit,
+  kDeleteSpace,
 };
 
 struct PairSplitUndoRecord {
@@ -42,9 +45,35 @@ struct PairSplitUndoRecord {
   std::string prev_active_space_id;
 };
 
+// A tab the deleted Space had open in the window that deleted it: what its
+// undo opens again (by address: the page's own state went with the tab).
+struct DeletedSpaceTabRecord {
+  std::string url;
+  bool pinned = false;
+  std::string folder_id;
+  bool was_active = false;
+};
+
+struct DeleteSpaceUndoRecord {
+  std::string space_id;
+  // ZanSharedStore::DeleteSpace's `deletedSnapshot`, as JSON (kept opaque here).
+  std::string snapshot_json;
+  // In tab strip order.
+  std::vector<DeletedSpaceTabRecord> tabs;
+  // Whether the window was showing the Space as it went (its undo shows it again).
+  bool was_active_space = false;
+};
+
 struct TabUndoEntry {
   TabUndoOpKind kind = TabUndoOpKind::kPairSplit;
   PairSplitUndoRecord pair_split;
+  DeleteSpaceUndoRecord delete_space;
+};
+
+// What an undone operation leaves to be done again.
+struct TabRedoEntry {
+  TabUndoOpKind kind = TabUndoOpKind::kDeleteSpace;
+  std::string space_id;
 };
 
 inline bool IsValidTabUndoEntry(const TabUndoEntry& entry) {
@@ -54,6 +83,9 @@ inline bool IsValidTabUndoEntry(const TabUndoEntry& entry) {
       return r.source_tab_id > 0 && r.target_tab_id > 0 &&
              r.source_tab_id != r.target_tab_id && r.source_prev_index >= 0;
     }
+    case TabUndoOpKind::kDeleteSpace:
+      return !entry.delete_space.space_id.empty() &&
+             !entry.delete_space.snapshot_json.empty();
   }
   return false;
 }
@@ -64,11 +96,13 @@ class TabUndoStack {
       size_t max_entries_per_profile = kDefaultMaxTabUndoEntriesPerProfile)
       : max_entries_per_profile_(max_entries_per_profile) {}
 
+  // A new operation: what was undone before it can no longer be redone.
   void Push(const std::string& profile_id, TabUndoEntry entry) {
     if (profile_id.empty() || max_entries_per_profile_ == 0 ||
         !IsValidTabUndoEntry(entry)) {
       return;
     }
+    redo_by_profile_.erase(profile_id);
     auto& stack = stacks_by_profile_[profile_id];
     stack.push_back(std::move(entry));
     while (stack.size() > max_entries_per_profile_) {
@@ -101,13 +135,57 @@ class TabUndoStack {
 
   void ClearProfile(const std::string& profile_id) {
     stacks_by_profile_.erase(profile_id);
+    redo_by_profile_.erase(profile_id);
   }
 
-  void ClearAll() { stacks_by_profile_.clear(); }
+  void ClearAll() {
+    stacks_by_profile_.clear();
+    redo_by_profile_.clear();
+  }
+
+  // An operation undone, left to be done again.
+  void PushRedo(const std::string& profile_id, TabRedoEntry entry) {
+    if (profile_id.empty() || max_entries_per_profile_ == 0 ||
+        entry.space_id.empty()) {
+      return;
+    }
+    auto& stack = redo_by_profile_[profile_id];
+    stack.push_back(std::move(entry));
+    while (stack.size() > max_entries_per_profile_) {
+      stack.pop_front();
+    }
+  }
+
+  // The next to redo, left on the stack: a redo that asks first is taken off
+  // only once it is done (Push) or can no longer be (DropRedo).
+  std::optional<TabRedoEntry> PeekRedo(const std::string& profile_id) const {
+    auto it = redo_by_profile_.find(profile_id);
+    if (it == redo_by_profile_.end() || it->second.empty()) {
+      return std::nullopt;
+    }
+    return it->second.back();
+  }
+
+  void DropRedo(const std::string& profile_id) {
+    auto it = redo_by_profile_.find(profile_id);
+    if (it == redo_by_profile_.end() || it->second.empty()) {
+      return;
+    }
+    it->second.pop_back();
+    if (it->second.empty()) {
+      redo_by_profile_.erase(it);
+    }
+  }
+
+  size_t RedoSize(const std::string& profile_id) const {
+    auto it = redo_by_profile_.find(profile_id);
+    return it == redo_by_profile_.end() ? 0 : it->second.size();
+  }
 
  private:
   size_t max_entries_per_profile_ = kDefaultMaxTabUndoEntriesPerProfile;
   std::map<std::string, std::deque<TabUndoEntry>> stacks_by_profile_;
+  std::map<std::string, std::deque<TabRedoEntry>> redo_by_profile_;
 };
 
 struct UndoPairSplitLiveState {
@@ -282,6 +360,23 @@ inline bool IsInvarUnhandledTabUndoKey(bool is_mac,
     return mods == 8u && key_code == 6u;
   }
   return mods == 2u && key_code == 0x5Au;
+}
+
+// The redo of the same: Shift+Cmd+Z (macOS: mods=8|1) and Ctrl+Shift+Z or
+// Ctrl+Y (Windows: mods=2|1 with 'Z', mods=2 with 'Y'=0x59).
+inline bool IsInvarUnhandledTabRedoKey(bool is_mac,
+                                       uint32_t key_code,
+                                       uint32_t mods) {
+  if (is_mac) {
+    return mods == 9u && key_code == 6u;
+  }
+  return (mods == 3u && key_code == 0x5Au) || (mods == 2u && key_code == 0x59u);
+}
+
+// What the window says once a Space is deleted, with the key that undoes it.
+inline std::string FormatSpaceDeletedToast(bool is_mac) {
+  return is_mac ? "Space deleted! Use \xE2\x8C\x98Z to undo."
+                : "Space deleted! Use Ctrl+Z to undo.";
 }
 
 }  // namespace zan

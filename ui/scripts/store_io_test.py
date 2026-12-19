@@ -193,6 +193,7 @@ struct DictValue : std::map<string, Value> {
   }
   void Set(string k, Value v) { insert_or_assign(std::move(k), std::move(v)); }
   void Remove(const string& k) { erase(k); }
+  std::optional<Value> Extract(const string& k);
   DictValue Clone() const {
     DictValue out;
     for (const auto& [k, v] : *this) {
@@ -205,6 +206,7 @@ struct DictValue : std::map<string, Value> {
 struct ListValue : std::vector<Value> {
   using std::vector<Value>::vector;
   void Append(Value v) { push_back(std::move(v)); }
+  void Insert(const_iterator pos, Value v) { insert(pos, std::move(v)); }
   ListValue Clone() const {
     ListValue out;
     for (const auto& v : *this) {
@@ -213,6 +215,16 @@ struct ListValue : std::vector<Value> {
     return out;
   }
 };
+
+std::optional<Value> DictValue::Extract(const string& k) {
+  auto it = find(k);
+  if (it == std::map<string, Value>::end()) {
+    return std::nullopt;
+  }
+  Value out = std::move(it->second);
+  erase(it);
+  return out;
+}
 
 Value::Value(const DictValue& d)
     : kind(Kind::kDict), dict_val(std::make_shared<DictValue>(d.Clone())) {}
@@ -749,6 +761,9 @@ struct ZanSharedStore {
     base::DictValue effective_patch;
     bool global_updated = false;
     base::DictValue updated_global_patch;
+    base::DictValue deleted_snapshot;
+    base::DictValue restored_profile_patch;
+    string restored_profile_id;
   };
   struct ChangeCollector {
     std::vector<std::pair<uintptr_t, base::DictValue>> events;
@@ -791,6 +806,7 @@ struct ZanSharedStore {
                                  string profile_id,
                                  base::DictValue patch);
   IoWriteResult DeleteSpaceOnIo(base::FilePath root, string space_id);
+  IoWriteResult RestoreSpaceOnIo(base::FilePath root, base::DictValue snapshot);
   IoWriteResult DeleteProfileOnIo(base::FilePath root,
                                   string profile_id,
                                   string fallback_profile_id);
@@ -1163,6 +1179,67 @@ int main() {
            "DeleteSpaceOnIo removes deleted Space archivedTabs on disk");
     Expect(prof_disk.find("fav-1") != string::npos,
            "DeleteSpaceOnIo preserves global favorites on disk");
+
+    // RestoreSpaceOnIo puts back exactly what that delete took, each where it
+    // was: the Space first again, its folders before the kept one, its
+    // tabMetaByUrl entries and archivedTabs, on disk.
+    Expect(removed.deleted_snapshot.FindInt("index").value_or(-1) == 0 &&
+               removed.deleted_snapshot.FindList("folders") &&
+               removed.deleted_snapshot.FindList("folders")->size() == 2,
+           "DeleteSpaceOnIo returns what it removed");
+    auto gone_again = store.RestoreSpaceOnIo(root, D{{"space", D{{"id", "sp-new"}}}, {"ownerProfileId", "Default"}});
+    Expect(!gone_again.ok && gone_again.error == "space_exists",
+           "RestoreSpaceOnIo refuses a Space that is there");
+    auto restored = store.RestoreSpaceOnIo(root, removed.deleted_snapshot.Clone());
+    Expect(restored.ok && restored.restored_profile_id == "Default", "RestoreSpaceOnIo succeeds");
+    const base::ListValue* back = store.io_global_.FindList("spaces");
+    Expect(back && back->size() == 2 && *(*back)[0].GetIfDict()->FindString("id") == "sp-old" &&
+               *(*back)[0].GetIfDict()->FindString("name") == "Old" &&
+               *(*back)[1].GetIfDict()->FindString("id") == "sp-new",
+           "RestoreSpaceOnIo puts the Space back at its place with its record");
+    const base::ListValue* folders_back = store.io_profiles_["Default"].FindList("folders");
+    Expect(folders_back && folders_back->size() == 3 &&
+               *(*folders_back)[0].GetIfDict()->FindString("id") == "f-old" &&
+               *(*folders_back)[1].GetIfDict()->FindString("id") == "f-old-sub" &&
+               *(*folders_back)[2].GetIfDict()->FindString("id") == "f-new",
+           "RestoreSpaceOnIo puts the folders back in their order");
+    const string prof_back = ReadFileText(dir / "profiles" / "Default.json");
+    Expect(prof_back.find("https://old.test/") != string::npos &&
+               prof_back.find("https://sub.test/") != string::npos &&
+               prof_back.find("arch-old") != string::npos && prof_back.find("arch-new") != string::npos &&
+               prof_back.find("fav-1") != string::npos,
+           "RestoreSpaceOnIo puts tabMetaByUrl and archivedTabs back on disk");
+    Expect(ReadFileText(dir / "global.json").find("sp-old") != string::npos,
+           "RestoreSpaceOnIo writes global.json");
+    auto twice = store.RestoreSpaceOnIo(root, removed.deleted_snapshot.Clone());
+    Expect(!twice.ok && twice.error == "space_exists", "RestoreSpaceOnIo is not run twice");
+    // (deleted again, it goes as whole as the first time: a redo)
+    auto removed2 = store.DeleteSpaceOnIo(root, "sp-old");
+    Expect(removed2.ok && store.io_profiles_["Default"].FindList("folders")->size() == 1,
+           "the restored Space is deleted again whole");
+  }
+
+  // A Profile that never saved anything (no profiles/<id>.json): its Space is
+  // deleted and restored through global.json alone, and no Profile file is made.
+  {
+    auto dir = base_tmp / "delete_space_no_profile_file";
+    std::filesystem::create_directories(dir);
+    base::FilePath root(dir);
+    D init_global{{"spaces", L{D{{"id", "sp-a"}, {"name", "A"}, {"profileId", "Default"}},
+                               D{{"id", "sp-b"}, {"name", "B"}, {"profileId", "Default"}}}}};
+    base::ImportantFileWriter::WriteFileAtomically(
+        base::FilePath(dir / "global.json"), *base::WriteJson(init_global));
+    Store store;
+    auto removed = store.DeleteSpaceOnIo(root, "sp-b");
+    Expect(removed.ok, "DeleteSpaceOnIo succeeds with no Profile file");
+    auto restored = store.RestoreSpaceOnIo(root, removed.deleted_snapshot.Clone());
+    Expect(restored.ok && restored.restored_profile_patch.empty(),
+           "RestoreSpaceOnIo succeeds with no Profile file");
+    const base::ListValue* back = store.io_global_.FindList("spaces");
+    Expect(back && back->size() == 2 && *(*back)[1].GetIfDict()->FindString("id") == "sp-b",
+           "the Space is back at its place");
+    Expect(!std::filesystem::exists(dir / "profiles" / "Default.json"),
+           "no Profile file is made for a Profile that had nothing taken");
   }
 
   // 1. Real POSIX permission-recovery chain (Astra R2 P1 #1):

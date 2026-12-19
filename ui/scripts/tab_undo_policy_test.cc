@@ -444,9 +444,69 @@ void TestShortcutGuards() {
         "Win Ctrl+W does not match");
 }
 
+void TestDeleteSpaceUndoAndRedo() {
+  zan::TabUndoStack stack(4);
+  auto deleted = [](const std::string& sid) {
+    TabUndoEntry e;
+    e.kind = zan::TabUndoOpKind::kDeleteSpace;
+    e.delete_space.space_id = sid;
+    e.delete_space.snapshot_json = "{}";
+    e.delete_space.tabs.push_back({"https://a.test/", true, "f1", true});
+    return e;
+  };
+  TabUndoEntry no_snapshot = deleted("s0");
+  no_snapshot.delete_space.snapshot_json.clear();
+  stack.Push("p", no_snapshot);
+  Check(stack.Empty("p"), "a Space deletion without its snapshot is not recorded");
+
+  stack.Push("p", deleted("s1"));
+  auto top = stack.Pop("p");
+  Check(top && top->kind == zan::TabUndoOpKind::kDeleteSpace &&
+            top->delete_space.space_id == "s1" &&
+            top->delete_space.tabs.size() == 1 &&
+            top->delete_space.tabs[0].pinned &&
+            top->delete_space.tabs[0].folder_id == "f1",
+        "a Space deletion comes back off the stack whole");
+
+  // Undone, it can be redone; the redo stays until it is done or dropped.
+  stack.PushRedo("p", {zan::TabUndoOpKind::kDeleteSpace, "s1"});
+  Check(stack.RedoSize("p") == 1 && stack.PeekRedo("p")->space_id == "s1" &&
+            stack.RedoSize("p") == 1,
+        "PeekRedo leaves the redo where it is (asked again, it may be called off)");
+  Check(!stack.PeekRedo("other"), "redo is per Profile");
+  stack.PushRedo("p", {zan::TabUndoOpKind::kDeleteSpace, ""});
+  Check(stack.RedoSize("p") == 1, "a redo naming no Space is not recorded");
+
+  // Done again (a new deletion pushed), nothing is left to redo.
+  stack.Push("p", deleted("s1"));
+  Check(stack.RedoSize("p") == 0 && !stack.PeekRedo("p"),
+        "a new operation clears what could be redone");
+
+  stack.PushRedo("p", {zan::TabUndoOpKind::kDeleteSpace, "s2"});
+  stack.PushRedo("p", {zan::TabUndoOpKind::kDeleteSpace, "s3"});
+  stack.DropRedo("p");
+  Check(stack.PeekRedo("p")->space_id == "s2", "DropRedo takes the top one off");
+  stack.ClearProfile("p");
+  Check(stack.Empty("p") && stack.RedoSize("p") == 0,
+        "ClearProfile clears undo and redo");
+  stack.PushRedo("q", {zan::TabUndoOpKind::kDeleteSpace, "s9"});
+  stack.ClearAll();
+  Check(stack.RedoSize("q") == 0, "ClearAll clears redo");
+
+  Check(zan::IsInvarUnhandledTabRedoKey(true, 6u, 9u), "macOS Shift+Cmd+Z redoes");
+  Check(!zan::IsInvarUnhandledTabRedoKey(true, 6u, 8u), "macOS Cmd+Z does not redo");
+  Check(zan::IsInvarUnhandledTabRedoKey(false, 0x5Au, 3u), "Win Ctrl+Shift+Z redoes");
+  Check(zan::IsInvarUnhandledTabRedoKey(false, 0x59u, 2u), "Win Ctrl+Y redoes");
+  Check(!zan::IsInvarUnhandledTabRedoKey(false, 0x5Au, 2u), "Win Ctrl+Z does not redo");
+  Check(zan::FormatSpaceDeletedToast(true) == "Space deleted! Use \xE2\x8C\x98Z to undo." &&
+            zan::FormatSpaceDeletedToast(false) == "Space deleted! Use Ctrl+Z to undo.",
+        "the toast names the platform's undo key");
+}
+
 }  // namespace
 
 int main() {
+  TestDeleteSpaceUndoAndRedo();
   TestRoundTripSamePartition();
   TestRoundTripCrossPinFolderSpace();
   TestStaleEntriesDiscardedSafely();

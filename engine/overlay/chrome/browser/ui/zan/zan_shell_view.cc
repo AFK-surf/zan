@@ -975,6 +975,9 @@ bool ZanShellView::HandleBrowserShortcut(const std::string& action) {
   if (action == "undo_tab_op") {
     return invar_sidebar_ && invar_sidebar_->HandleUndoTabOperationShortcut();
   }
+  if (action == "redo_tab_op") {
+    return invar_sidebar_ && invar_sidebar_->HandleRedoTabOperationShortcut();
+  }
   BrowserWindowInterface* active_browser = browser_;
   if (auto* mgr = ZanWindowGroupManager::GetInstance()) {
     if (ZanWindowGroup* group = mgr->GetGroupForHost(browser_)) {

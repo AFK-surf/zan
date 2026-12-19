@@ -67,6 +67,15 @@ class ZanSharedStore {
                    uintptr_t origin_id,
                    WriteCallback callback);
 
+  // Puts back what a DeleteSpace removed, from the `deletedSnapshot` its
+  // callback was given, on the FIFO io_runner_: the Space at its old place,
+  // its folders, tabMetaByUrl entries, archivedTabs and ATC rules, each only
+  // where nothing with that id (or key) has taken its place since. Fails with
+  // `space_exists` when the Space is already there.
+  void RestoreSpace(base::DictValue snapshot,
+                    uintptr_t origin_id,
+                    WriteCallback callback);
+
   base::CallbackListSubscription RegisterChangeCallback(
       ChangeCallbackList::CallbackType callback);
 
@@ -97,6 +106,11 @@ class ZanSharedStore {
     base::DictValue effective_patch;
     bool global_updated = false;
     base::DictValue updated_global_patch;
+    // DeleteSpaceOnIo: all it removed (RestoreSpace's input). RestoreSpaceOnIo:
+    // the owner Profile's keys it wrote, for that Profile's change event.
+    base::DictValue deleted_snapshot;
+    base::DictValue restored_profile_patch;
+    std::string restored_profile_id;
   };
 
   ZanSharedStore();
@@ -122,6 +136,7 @@ class ZanSharedStore {
       std::set<std::string> live_profile_ids,
       std::string fallback_profile_id);
   IoWriteResult DeleteSpaceOnIo(base::FilePath root, std::string space_id);
+  IoWriteResult RestoreSpaceOnIo(base::FilePath root, base::DictValue snapshot);
 
   scoped_refptr<base::SequencedTaskRunner> io_runner_;
   base::FilePath root_dir_;
