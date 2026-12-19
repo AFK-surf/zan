@@ -51,6 +51,7 @@ SHELL_SRC = (ZAN_DIR / "zan_shell_view.cc").read_text(encoding="utf-8")
 HARNESS_CODE = (
     groups.WINDOW_GROUP_PRELUDE
     + r"""
+#include "chrome/browser/ui/zan/zan_space_tab_policy.h"
 namespace base {
 template <class T> struct AutoReset {
   T* ptr;
@@ -414,6 +415,7 @@ struct ZanInvarSidebar {
   TabStripModel* observed_model_ = nullptr;
   std::vector<base::Value> cached_spaces_;
   std::map<string, std::map<int, TabPlacement>> tab_placements_by_profile_;
+  zan::SpaceActiveTabTracker space_active_tabs_;
   std::map<int, PendingArchive> pending_archives_;
   int archive_write_count = 0;
   string last_reply_err;
