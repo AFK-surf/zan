@@ -110,7 +110,14 @@ test "Split drag: a half let go between rows, on Pinned or on a folder leaves it
       sd_tab(4, "Delta"),
     ], folders~, active=3)
     let t = sd_tree(st)
-    sd_drag(t, "Right", sd_at(t, "Delta", 0.5, 0.1))
+    let (rsx, rsy) = sd_at(t, "Right", 0.4, 0.5)
+    let (rdx, rdy) = sd_at(t, "Delta", 0.5, 0.1)
+    t.move_to(rsx, rsy)
+    t.press_at(rsx, rsy)
+    t.hold_move(rdx, rdy)
+    t.run_for(250.0)
+    t.release(rdx, rdy)
+    t.run_for(450.0)
     debug_assert(calls == ["unsplitTab:{\"id\":2,\"beforeId\":4,\"pinned\":false}"], "between Today rows: " + calls.join(","))
     calls.clear()
     // (the middle of a lone row takes no half: it drops between rows, by the row's halves)
@@ -277,6 +284,7 @@ test "Split drag: a half held while a long list scrolls keeps its drag and lets 
     let st = sd_store(calls, tabs, active=10)
     let t = sd_tree(st)
     let (sx, sy) = sd_at(t, "Right", 0.4, 0.5)
+    let (ex, ey) = sd_at(t, "Row 12", 0.5, 0.1)
     t.move_to(sx, sy)
     t.press_at(sx, sy)
     t.hold_move(sx, sy + 60.0)
@@ -290,7 +298,6 @@ test "Split drag: a half held while a long list scrolls keeps its drag and lets 
       t.wheel(sx, sy + 200.0, -400.0)
       t.run_for(120.0)
     }
-    let (ex, ey) = sd_at(t, "Row 12", 0.5, 0.1)
     t.hold_move(ex, ey)
     t.draw()
     t.release(ex, ey)
@@ -510,15 +517,15 @@ test "Split drag: a tab let go between rows lands on its place while the rows it
         active=3, host_back=false)
       let t = sd_tree(st)
       let (_, gy0, _, _) = t.get(view::Role::Button, label="Gamma").rect
-      // Right out of its pair to Delta's top edge: Right goes between Gamma and Delta; Gamma moves up a row
-      // (Left now alone where the pair was) ... and Delta down one.
+      let (_, dy0, _, _) = t.get(view::Role::Button, label="Delta").rect
+      // Right out of its pair to Delta's top edge: Right goes between Gamma and Delta; Delta eases down one row
+      // during drag and finishes monotonically through release with zero jump.
       let (sx, sy) = sd_at(t, "Right", 0.4, 0.5)
       let (ex, ey) = sd_at(t, "Delta", 0.5, 0.1)
       t.move_to(sx, sy)
       t.press_at(sx, sy)
       t.hold_move(ex, ey)
-      t.run_for(120.0)
-      let (_, dy0, _, _) = t.get(view::Role::Button, label="Delta").rect
+      t.run_for(40.0)
       t.release(ex, ey)
       t.run_for(1000.0 / 60.0)
       debug_assert(shell_ui::shell_tab_landing() == !reduced, "landing only with motion (reduced=\{reduced})")

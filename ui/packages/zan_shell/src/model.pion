@@ -2991,6 +2991,9 @@ pub fn SidebarStore::apply_omnibox_only(
 
 pub fn SidebarStore::apply_snapshot(self : SidebarStore, snap : SidebarSnapshot) -> Unit {
   if !self.split_ahead_on.v {
+    if self.split_ahead_of.v is Some(_) {
+      shell_ui::shell_tab_rows_snap_shifts()
+    }
     self.split_ahead_of.v = None
   }
   let prev = self.snapshot.untracked()
@@ -3008,7 +3011,9 @@ pub fn SidebarStore::apply_snapshot(self : SidebarStore, snap : SidebarSnapshot)
   // A tab opened or closed in the Space shown (by its X, Cmd+T / Cmd+W, a link, the host) is told as a transition
   // within the tab list, as Zen animates every tab it opens or closes: the row grows in or closes down the column and
   // the rows under it follow in the same motion. A Space or Profile switched, or the first snapshot, is there at once.
-  if snapshot_tabs_come_or_go(had, prev, snap) {
+  if !self.split_ahead_on.v && had && snap.tabs != prev.tabs && shell_ui::shell_tab_rows_has_pending_shifts() {
+    shell_ui::shell_tab_rows_settle(apply)
+  } else if snapshot_tabs_come_or_go(had, prev, snap) {
     shell_ui::shell_tab_list_transition(apply)
   } else {
     apply()
