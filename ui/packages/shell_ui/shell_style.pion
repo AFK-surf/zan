@@ -1193,8 +1193,13 @@ pub fn ShellSpin::turning(self : ShellSpin) -> Bool {
   }
 }
 
+///| How far a focus ring reaches past the face it is drawn round (shell_focus_ring): what cuts what it holds (a row
+///| that scrolls) keeps that much clear between its edge and a face that can take the keyboard.
+pub let SHELL_FOCUS_RING_REACH : Double = 3.0
+
 ///| Keyboard focus ring on a button's visible face (the rounded rect a person sees, not its larger hit box):
-///| a 2pt accent ring 3pt outside the face, concentric with its `radius`, while `shown` holds. Reading
+///| a 2pt accent ring 3pt outside the face (SHELL_FOCUS_RING_REACH), concentric with its `radius`, while `shown`
+///| holds. Reading
 ///| `Button::focus_shown` inside `shown` also tells the tree that this stop shows its focus (`Tree::focus_blind`).
 ///| Rows whose focusable node is the visible rect itself use `.focus_ring_theme()` on that node instead.
 pub fn shell_focus_ring(
@@ -1207,12 +1212,13 @@ pub fn shell_focus_ring(
     Some(f) => f
     None => fn() { lg::is_dark_in(face) }
   }
+  let out = SP_0 - SHELL_FOCUS_RING_REACH
   face.show(shown, at_once=true, fn(ring : view::View) -> Unit {
     let _ = ring
     .over(view::Live::Is(true))
     .points(view::Live::Is(false))
-    .margin(view::Live::Is((-3.0, -3.0, -3.0, -3.0)))
-    .radius(view::Live::Is(radius + 3.0))
+    .margin(view::Live::Is((out, out, out, out)))
+    .radius(view::Live::Is(radius + SHELL_FOCUS_RING_REACH))
     .edge(view::Live::By(fn() { (2.0, lg::surface_for(eff_dark()).accent) }))
   })
 }

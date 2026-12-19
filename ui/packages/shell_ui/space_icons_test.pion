@@ -110,3 +110,150 @@ test "space icons: an icon not active weighs what a faded emoji does: a fifth of
     debug_assert(space_icon_dot_ink(dark) == shell_frame_ink_tertiary(dark), "a compact dot: the tertiary gray (dark \{dark})")
   }
 }
+
+/// `n` Spaces ("s0" ... named "Space k", a glyph each), the `active`-th active, on an otherwise empty light sidebar.
+fn spi_bar_model(n : Int, active~ : Int = 0) -> ShellModel {
+  let spaces : Array[ShellSpaceItem] = []
+  for k in 0..<n {
+    spaces.push(ShellSpaceItem::{ id: "s\{k}", name: "Space \{k}", accent_rgba: 0xB58A70FFL, theme: proto::space_theme_unset(), icon: "icon:flask", profile: "", shortcut: "" })
+  }
+  let suggest = signals::signal_by(proto::OmniSuggestState::empty(), same=fn(_a, _b) { false })
+  ShellModel::{
+    ..ntp_test_model(ui::Field::new(), suggest),
+    omnibox_editing: fn() { false },
+    dark: fn() { false },
+    spaces: fn() { spaces },
+    active_space_id: fn() { "s\{active}" },
+  }
+}
+
+/// One of a host's foot buttons, as the foot sees it: 32pt square, named `label`.
+fn spi_bar_button(parent : view::View, label : String) -> Unit {
+  let _ = parent.box(fn(b : view::View) -> Unit {
+    let _ = b
+    .width(view::Live::Is(Some(SP_32)))
+    .height(view::Live::Is(Some(SP_32)))
+    .rigid()
+    .says(view::Live::Is(Some(view::said(view::Role::Button, label=label))))
+  })
+}
+
+/// The Space buttons shown, by index: (x, y, w, h).
+fn spi_bar_cells(t : ui::Tester, n : Int) -> Array[(Double, Double, Double, Double)] {
+  let out : Array[(Double, Double, Double, Double)] = []
+  for k in 0..<n {
+    out.push(t.get(view::Role::Button, label="Space Space \{k}").rect)
+  }
+  out
+}
+
+test "space bar: laid out by the room the foot's layout leaves between the host's buttons; a button leaving the foot gives its room to the Spaces, six dots become six icons" {
+  test_state::isolated(fn() {
+    let model = spi_bar_model(6)
+    // (the foot as the sidebar holds it: 8pt in from its start, 2pt from the page's side)
+    let downloads = signals::signal(true)
+    let t = ui::Tester::tree(
+      fn(root : view::View) -> Unit {
+        let _ = root.box(fn(sb : view::View) -> Unit {
+          let _ = sb.fill().padding(view::Live::Is((SP_8, SP_0, SP_2, SP_6)))
+          build_space_carousel_bar(
+            sb,
+            model,
+            fn(_i) { () },
+            leading_slot=Some(fn(bar : view::View) -> Unit {
+              spi_bar_button(bar, "Library")
+              bar.show(fn() { downloads.get() }, at_once=true, fn(slot : view::View) -> Unit {
+                let _ = slot.rigid()
+                spi_bar_button(slot, "Downloads")
+              })
+            }),
+            trailing_slot=Some(fn(right : view::View) -> Unit { spi_bar_button(right, "Create New") }),
+          )
+        })
+      },
+      w=240.0,
+      h=80.0,
+      theme=lg::ui_theme,
+    )
+    t.run_for(300.0)
+    // (a focus ring's reach kept clear at each end of what the buttons leave: the Spaces' room)
+    let ring = SHELL_FOCUS_RING_REACH
+    // (two buttons at its start, as the foot was: 124pt between Downloads and Create New, 118pt of room, 19pt a
+    // Space, dots)
+    let (dx, _, dw, _) = t.get(view::Role::Button, label="Downloads").rect
+    let (rx, _, _, _) = t.get(view::Role::Button, label="Create New").rect
+    debug_assert(rx - 4.0 - (dx + dw + 4.0) == 124.0, "two buttons: 124pt between them (\{dx + dw + 4.0}..\{rx - 4.0})")
+    let dots = spi_bar_cells(t, 6)
+    debug_assert(space_icons_compact(6, 118.0) && (dots[1].2 - (SPACE_ICON_COMPACT_DOT + space_icons_compact_gap(6, 118.0))).abs() < 0.01, "six in 118pt: dots (\{dots[1].2})")
+    debug_assert((dots[0].0 - (dx + dw + 4.0 + ring)).abs() < 0.01 && (dots[5].0 + dots[5].2 - (rx - 4.0 - ring)).abs() < 0.01, "the dots' row from Downloads to Create New, 4pt and a ring's reach off each (\{dots[0].0}..\{dots[5].0 + dots[5].2})")
+    // (Downloads gone, as it went into the Library's button: its 36pt are the Spaces', 160pt between the buttons,
+    // 154pt of room, 25pt a Space, icons)
+    downloads.set(false)
+    t.frame(ms=16.0)
+    let (lx, _, lw, _) = t.get(view::Role::Button, label="Library").rect
+    debug_assert(t.query(view::Role::Button, label="Downloads") is None && rx - 4.0 - (lx + lw + 4.0) == 160.0, "one button: 160pt between Library and Create New")
+    let icons = spi_bar_cells(t, 6)
+    for k in 0..<6 {
+      debug_assert(icons[k].2 == 25.0 && icons[k].0 == lx + lw + 4.0 + 5.0 + 25.0 * k.to_double(), "one button, first frame: Space \{k} an icon's 25pt cell in the middle of the 160pt (\{icons[k].0}+\{icons[k].2})")
+    }
+    // (and back: the room follows whatever the host puts there)
+    downloads.set(true)
+    t.frame(ms=16.0)
+    let again = spi_bar_cells(t, 6)
+    for k in 0..<6 {
+      debug_assert(again[k].0 == dots[k].0 && again[k].2 == dots[k].2, "two buttons again, first frame: Space \{k} the dot it was (\{again[k].0}+\{again[k].2} vs \{dots[k].0}+\{dots[k].2})")
+    }
+    debug_assert(t.scroll_faults().length() == 0, "nothing to scroll: \{t.scroll_faults().join(" | ")}")
+    t.dispose()
+  })
+}
+
+test "space rail: six to eleven Spaces are dots down the rail's five-icon height, the first mark at its top and the last at its foot, none cut off" {
+  test_state::isolated(fn() {
+    for n in [6, 8, 11] {
+      for active in [0, n / 2, n - 1] {
+        let model = spi_bar_model(n, active=active)
+        let t = ui::Tester::tree(
+          fn(root : view::View) -> Unit {
+            let _ = root.box(fn(foot : view::View) -> Unit {
+              let _ = foot.rigid().lines_up(view::Live::Is(Some(view::Along::Middle)))
+              space_rail(foot, model, fn(_i) { () })
+            })
+          },
+          w=48.0,
+          h=400.0,
+          theme=lg::ui_theme,
+        )
+        t.run_for(300.0)
+        let tag = "rail, \{n} Spaces, Space \{active} active"
+        let h = space_icons_rail_height(n)
+        debug_assert(space_icons_rail_compact(n) && !space_icons_rail_compact_scrolls(n) && h == 140.0, "\{tag}: dots that fit in 140pt")
+        let cells = spi_bar_cells(t, n)
+        let gap = space_icons_compact_gap(n, h)
+        debug_assert(cells[0].1 == 0.0 && (cells[n - 1].1 + cells[n - 1].3 - h).abs() < 0.01, "\{tag}: the column is the rail's height, top to foot (\{cells[0].1}..\{cells[n - 1].1 + cells[n - 1].3})")
+        for k in 0..<n {
+          let core = if k == active { SPACE_ICON_COMPACT_ICON } else { SPACE_ICON_COMPACT_DOT }
+          let want = core + (if k == 0 || k == n - 1 { gap / 2.0 } else { gap })
+          debug_assert((cells[k].3 - want).abs() < 0.01, "\{tag}: Space \{k}'s cell \{want}pt tall (\{cells[k].3})")
+        }
+        // (every dot drawn whole inside the rail: n - 1 of them, 4.5pt, the first and the last at its two ends
+        // where the active Space is not)
+        let mut seen = 0
+        let mut top = 1.0e9
+        let mut foot = -1.0e9
+        for d in t.drawn() {
+          if d.alpha > 0.5 && d.w == SPACE_ICON_COMPACT_DOT && d.h == d.w && d.radius > 0.0 && (d.ground & 0xFFL) > 0L {
+            seen += 1
+            if d.y < top { top = d.y }
+            if d.y + d.h > foot { foot = d.y + d.h }
+          }
+        }
+        debug_assert(seen == n - 1 && top >= -0.01 && foot <= h + 0.01, "\{tag}: \{n - 1} dots, all inside the rail (\{seen} from \{top} to \{foot})")
+        if active != 0 { debug_assert(top.abs() < 0.01, "\{tag}: the first dot at the rail's top (\{top})") }
+        if active != n - 1 { debug_assert((foot - h).abs() < 0.01, "\{tag}: the last dot at the rail's foot (\{foot})") }
+        debug_assert(t.scroll_faults().length() == 0, "\{tag}: nothing to scroll: \{t.scroll_faults().join(" | ")}")
+        t.dispose()
+      }
+    }
+  })
+}

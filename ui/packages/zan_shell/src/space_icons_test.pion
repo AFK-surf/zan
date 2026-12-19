@@ -21,7 +21,9 @@ fn spi_icon(k : Int) -> String {
 /// the `active`-th active.
 /// (`keys`: the keys the host binds to each of the first nine Spaces, its place after them, as `⌃` gives `⌃1`; ""
 /// binds none. `profile`: the one Profile's name. `long`: rather long names.)
-fn spi_snapshot(n : Int, active : Int, dark~ : Bool = false, width~ : Int = 240, keys~ : String = "", profile~ : String = "Default", long~ : Bool = false) -> String {
+/// `extra`: more of the snapshot's own keys, each led by its comma (how the host shows the sidebar, the gap it keeps
+/// beside the page).
+fn spi_snapshot(n : Int, active : Int, dark~ : Bool = false, width~ : Int = 240, keys~ : String = "", profile~ : String = "Default", long~ : Bool = false, extra~ : String = "") -> String {
   let colors = ["#D11149", "#1A8FE3", "#2E9E5B", "#8E44AD", "#E67E22", "#16A085", "#C0392B", "#2C3E50"]
   let sps : Array[String] = []
   for k in 0..<n {
@@ -30,7 +32,7 @@ fn spi_snapshot(n : Int, active : Int, dark~ : Bool = false, width~ : Int = 240,
     let bound = if keys != "" && k < 9 { ",\"shortcut\":\"\{keys}\{k + 1}\"" } else { "" }
     sps.push("{\"id\":\"s\{k}\",\"name\":\"\{name}\",\"profileId\":\"Default\",\"icon\":\"\{spi_icon(k)}\"\{bound}\{theme}}")
   }
-  "{\"windowId\":\"w-icons\",\"darkMode\":\{dark},\"activeProfileId\":\"Default\",\"activeSpaceId\":\"s\{active}\",\"activeTabId\":1,\"sidebarWidth\":\{width},\"profiles\":[{\"id\":\"Default\",\"name\":\"\{profile}\",\"active\":true}],\"spaces\":[" +
+  "{\"windowId\":\"w-icons\",\"darkMode\":\{dark},\"activeProfileId\":\"Default\",\"activeSpaceId\":\"s\{active}\",\"activeTabId\":1,\"sidebarWidth\":\{width}\{extra},\"profiles\":[{\"id\":\"Default\",\"name\":\"\{profile}\",\"active\":true}],\"spaces\":[" +
   sps.join(",") +
   "],\"tabs\":[{\"id\":1,\"title\":\"Tab 1\",\"url\":\"https://t1.example\",\"spaceId\":\"s\{active}\"}]}"
 }
@@ -58,6 +60,65 @@ fn spi_buttons(t : ui::Tester) -> Array[(Int, Double, Double, Double, Double)] {
     }
   }
   out
+}
+
+/// What holds node `id`, from it up to the window's root.
+fn spi_holders(id : view::NodeId) -> Array[view::View] {
+  let out : Array[view::View] = []
+  match ui::view_tree() {
+    Some(tr) => {
+      let mut at = tr.view_of(id)
+      while at is Some(v) {
+        out.push(v)
+        at = v.parent()
+      }
+    }
+    None => ()
+  }
+  out
+}
+
+/// A glyph or words drawn in the rectangle `r` (its middle in it, shown or not), if any is: what a button there holds.
+fn spi_drawn_in(t : ui::Tester, r : (Double, Double, Double, Double)) -> Option[view::NodeId] {
+  for d in t.drawn() {
+    if d.shapes.length() == 0 && d.words == "" { continue }
+    let cx = d.x + d.w / 2.0
+    let cy = d.y + d.h / 2.0
+    if cx >= r.0 && cx <= r.0 + r.2 && cy >= r.1 && cy <= r.1 + r.3 { return Some(d.id) }
+  }
+  None
+}
+
+/// The strip the foot gives its Spaces, as the layout left it: where the part of the foot's bar that holds them starts
+/// and how wide it is (x, width). Found in the tree alone, as what the bar holds on the way down to a Space's button
+/// (the bar: the first thing that holds both a Space's button and the Library's): nothing here says how many buttons
+/// the foot has, how wide they are or what is between them.
+fn spi_strip(t : ui::Tester) -> (Double, Double) {
+  guard spi_drawn_in(t, t.get(view::Role::Button, label="Space Space 0").rect) is Some(in_space) &&
+    spi_drawn_in(t, t.get(view::Role::Button, label="Library").rect) is Some(in_library) else {
+    debug_assert(false, "a Space's button and the Library's each draw something")
+    return (0.0, 0.0)
+  }
+  let space = spi_holders(in_space)
+  let library = spi_holders(in_library)
+  for i in 1..<space.length() {
+    let id = space[i].id()
+    for h in library {
+      if h.id().at == id.at && h.id().gen == id.gen {
+        let (x, _, w, _) = space[i - 1].laid_window_now()
+        return (x, w)
+      }
+    }
+  }
+  debug_assert(false, "the foot's bar holds both the Spaces and the Library's button")
+  (0.0, 0.0)
+}
+
+/// The room the Spaces are laid out in (x, width): the strip but a focus ring's reach at each of its ends, kept clear
+/// so the ring round the first Space's face and the last's is drawn whole in what scrolls the row.
+fn spi_room(t : ui::Tester) -> (Double, Double) {
+  let (x, w) = spi_strip(t)
+  (x + shell_ui::SHELL_FOCUS_RING_REACH, w - 2.0 * shell_ui::SHELL_FOCUS_RING_REACH)
 }
 
 /// The saturation node `id` is drawn at: its own times every node's above it (View::saturation composes down).
@@ -226,10 +287,12 @@ fn spi_assert_rest(t : ui::Tester, n : Int, active : Int, dark : Bool, w : Doubl
   let _ = w
 }
 
-test "Space icons: 1, 3 and 5 Spaces at 240pt, 6 and 8 at 320pt, glyph, emoji and none, first, middle and last active, light and dark" {
+test "Space icons: 1, 3, 5 and 6 Spaces at 240pt, 6 at the 235pt a sidebar is by default, 8 at 320pt, glyph, emoji and none, first, middle and last active, light and dark" {
   with_zan_test_globals(fn() {
     for dark in [false, true] {
-      for nw in [(1, 240), (3, 240), (5, 240), (6, 320), (8, 320)] {
+      // (six in a sidebar as wide as it comes, and in 240pt: 24 and 25pt apart between the foot's two buttons, where
+      // they were dots while the foot still kept the room of a button it no longer has)
+      for nw in [(1, 240), (3, 240), (5, 240), (6, 240), (6, 235), (8, 320)] {
         let (n, w) = nw
         let calls : Array[String] = []
         let store = SidebarStore::new(7801, fn(m, p) { calls.push(m + ":" + p) }, fn(_, _, _, _) { () })
@@ -274,7 +337,13 @@ test "Space icons: 8 Spaces at 240pt use Arc compact dot-icon bar (no scroll, ho
       let rest_ink = shell_ui::space_icon_dot_ink(dark)
       let mut first_dot_cx = -1.0
       let mut last_dot_cx = -1.0
-      let g8 = shell_ui::space_icons_compact_gap(8, 124.0)
+      // (the strip is all there is between the foot's two buttons, 4pt off each: 160pt of a 240pt sidebar; the
+      // Spaces' room in it, a focus ring's 3pt clear at each end, 154pt)
+      let (strip_x, strip_w) = spi_strip(t)
+      debug_assert((strip_x - (lx + lw + 4.0)).abs() < 0.01 && (strip_x + strip_w - (rx - 4.0)).abs() < 0.01 && strip_w == 160.0, "8 Spaces: the Spaces' strip is all there is between Library and Create New (\{strip_x}+\{strip_w} in \{lx + lw}..\{rx})")
+      let (room_x, room) = spi_room(t)
+      debug_assert(room == 154.0, "8 Spaces: 154pt of room (\{room})")
+      let g8 = shell_ui::space_icons_compact_gap(8, room)
       let want_dot_w = shell_ui::SPACE_ICON_COMPACT_DOT + g8
       let want_icon_w = shell_ui::SPACE_ICON_COMPACT_ICON + g8
       for active in [0, 4, 7] {
@@ -282,11 +351,13 @@ test "Space icons: 8 Spaces at 240pt use Arc compact dot-icon bar (no scroll, ho
         t.run_for(400.0)
         let bs = spi_buttons(t)
         debug_assert(bs.length() == 8, "8 Spaces (dark=\{dark}): all 8 slots present (\{bs.length()})")
-        // Elastic-width compact cells: dot cells are W_dot+gap, active icon cell is W_icon+gap
+        // Elastic-width compact cells: dot cells are W_dot+gap, active icon cell is W_icon+gap; the first and the last
+        // have no gap past the row's ends (half a gap less), their marks at the room's two edges
         for k in 0..<8 {
-          let want_w = if k == active { want_icon_w } else { want_dot_w }
+          let want_w = (if k == active { want_icon_w } else { want_dot_w }) - (if k == 0 || k == 7 { g8 / 2.0 } else { 0.0 })
           debug_assert((bs[k].3 - want_w).abs() < 0.25, "8 Spaces active=\{active}: slot \{k} width=\{bs[k].3} vs \{want_w}")
         }
+        debug_assert((bs[0].1 - room_x).abs() < 0.01 && (bs[7].1 + bs[7].3 - (room_x + room)).abs() < 0.01, "8 Spaces active=\{active}: the row is the room's width, edge to edge (\{bs[0].1}..\{bs[7].1 + bs[7].3} in \{room_x}..\{room_x + room})")
         // Equal edge-to-edge gaps, and dot-icon center dist = dot-dot center dist + (W_icon - W_dot)/2
         if active == 4 {
           let dd = (bs[2].1 + bs[2].3 / 2.0) - (bs[1].1 + bs[1].3 / 2.0)
@@ -504,6 +575,145 @@ test "Space icons: 8 Spaces at 240pt use Arc compact dot-icon bar (no scroll, ho
       let r14 = tr.get(view::Role::Button, label="Space Space 14").rect
       debug_assert(r14.1 >= nty + nth - 0.5 && r14.1 + r14.3 <= 720.0 + 0.5, "rail: Space 14 scrolled into view")
       tr.dispose()
+    }
+  })
+}
+
+test "Space icons: the Spaces are laid out by all the room the foot's buttons leave them, never dots while their icons fit: docked, beside the scrollbar's gap and floating, 200 to 300pt, 1 to 14 Spaces" {
+  with_zan_test_globals(fn() {
+    let mut icons = 0
+    let mut dots = 0
+    let mut scrolled = 0
+    for mode in ["pinned", "seam", "floating"] {
+      let extra = if mode == "seam" {
+        ",\"sidebarPresentation\":\"pinned\",\"trailingSeamInset\":9"
+      } else {
+        ",\"sidebarPresentation\":\"\{mode}\""
+      }
+      for w in [200, 219, 235, 240, 300] {
+        let store = SidebarStore::new(7830, fn(_, _) { () }, fn(_, _, _, _) { () })
+        store.apply_snapshot(parse_snapshot_json(spi_snapshot(1, 0, width=w, extra=extra)))
+        debug_assert(store.sidebar_pinned.get() == (mode != "floating") && store.effective_trailing_seam() == (if mode == "seam" { 9.0 } else { 0.0 }), "\{mode}: shown as the host says (pinned \{store.sidebar_pinned.get()}, seam \{store.effective_trailing_seam()})")
+        let t = spi_tester(store, w.to_double())
+        for n in [1, 4, 5, 6, 7, 9, 13, 14] {
+          let active = n / 2
+          store.apply_snapshot(parse_snapshot_json(spi_snapshot(n, active, width=w, extra=extra)))
+          t.run_for(400.0)
+          let tag = "\{mode} \{w}pt, \{n} Spaces"
+          let (lx, _, lw, _) = t.get(view::Role::Button, label="Library").rect
+          let (rx, _, _, _) = t.get(view::Role::Button, label="Create New").rect
+          // (the Spaces' strip is what the two buttons leave: nothing of it kept back beside them, but the bar's own
+          // 4pt from each and the 2pt a floating sidebar moves its + out by; their room in it, a focus ring's reach
+          // clear at each end)
+          let (strip_x, strip_w) = spi_strip(t)
+          debug_assert(strip_x - (lx + lw) >= 0.0 && strip_x - (lx + lw) <= 4.01 && rx - (strip_x + strip_w) >= 0.0 && rx - (strip_x + strip_w) <= 6.01, "\{tag}: all between the foot's buttons is the Spaces' strip (\{strip_x}+\{strip_w} in \{lx + lw}..\{rx})")
+          let (sx, room) = spi_room(t)
+          let bs = spi_buttons(t)
+          debug_assert(bs.length() == n, "\{tag}: every Space a button (\{bs.length()})")
+          let first = bs[0].1
+          let last = bs[n - 1].1 + bs[n - 1].3
+          if (room / n.to_double()).floor() >= shell_ui::SPACE_ICON_PITCH_MIN {
+            // (23pt each at least: their icons, as far apart as the room lets them up to 34pt, in its middle)
+            icons += 1
+            let pitch = shell_ui::space_icons_pitch(n, room)
+            for b in bs {
+              debug_assert(b.3 == pitch, "\{tag}: icons \{pitch}pt apart with \{room}pt of room, not dots (Space \{b.0}: \{b.3})")
+            }
+            debug_assert(first >= sx - 0.01 && last <= sx + room + 0.01 && ((first + last) / 2.0 - (sx + room / 2.0)).abs() <= 0.5, "\{tag}: in the middle of their room (\{first}..\{last} in \{sx}+\{room})")
+            for m in spi_marks(t) {
+              let want = if spi_icon(m.0) == "" { "dot" } else if spi_icon(m.0).starts_with("icon:") { "glyph" } else { "emoji" }
+              debug_assert(m.1 == want, "\{tag}: Space \{m.0} shows its \{want} (\{m.1})")
+            }
+          } else if shell_ui::space_icons_compact_min_span(n) <= room {
+            // (too many for that: Arc's dots, all of the room from the first one's edge to the last one's)
+            dots += 1
+            debug_assert((first - sx).abs() < 0.01 && (last - (sx + room)).abs() < 0.01, "\{tag}: the dots' row is the room's, edge to edge (\{first}..\{last} in \{sx}+\{room})")
+            debug_assert(t.scroll_faults().length() == 0, "\{tag}: nothing to scroll (\{t.scroll_faults().join(" | ")})")
+          } else {
+            // (too many for dots 12pt apart: the row scrolls, the active Space's icon in what shows of it)
+            scrolled += 1
+            let b = bs[active]
+            debug_assert(b.1 >= sx - 0.5 && b.1 + b.3 <= sx + room + 0.5, "\{tag}: the active Space in view (\{b.1}..\{b.1 + b.3} in \{sx}+\{room})")
+          }
+          debug_assert(t.fanout_faults().length() == 0, "\{tag} fan-out <= 64: \{t.fanout_faults().join(" | ")}")
+          match t.idle_said() {
+            Some(why) => debug_assert(false, "\{tag}: at rest nothing asks for a frame (\{why})")
+            None => ()
+          }
+        }
+        t.dispose()
+      }
+    }
+    debug_assert(icons > 0 && dots > 0 && scrolled > 0, "icons, dots and a scrolled row each seen (\{icons}, \{dots}, \{scrolled})")
+  })
+}
+
+test "Space icons: the Library opened on its Spaces takes of the foot's room for its second button; closed again, the icons are back where they were from the first frame" {
+  with_zan_test_globals(fn() {
+    let store = SidebarStore::new(7831, fn(_, _) { () }, fn(_, _, _, _) { () })
+    store.apply_snapshot(parse_snapshot_json(spi_snapshot(6, 2)))
+    let t = spi_tester(store, 240.0)
+    t.run_for(400.0)
+    let at_rest = spi_buttons(t)
+    debug_assert(at_rest.length() == 6 && at_rest[0].3 == 25.0, "six in 240pt: their icons, 25pt apart (\{at_rest[0].3})")
+    store.library_section.set("spaces")
+    zan_library_open(store)
+    t.run_for(600.0)
+    debug_assert(t.query(view::Role::Button, label="Settings") is Some(_), "the Library's second button at the foot while it shows its Spaces")
+    view::transition(fn() { store.library_open.set(false) })
+    t.frame(ms=16.0)
+    debug_assert(t.query(view::Role::Button, label="Settings") is None, "gone with the Library")
+    let back = spi_buttons(t)
+    debug_assert(back.length() == 6, "the six back at the foot (\{back.length()})")
+    for i, b in back {
+      debug_assert(b.1 == at_rest[i].1 && b.3 == at_rest[i].3, "first frame after the Library: Space \{i} where it was, its icon's room back with the button gone (\{b.1}+\{b.3} vs \{at_rest[i].1}+\{at_rest[i].3})")
+    }
+    t.run_for(400.0)
+    spi_assert_rest(t, 6, 2, false, 240.0, "back from the Library")
+    t.dispose()
+  })
+}
+
+/// The keyboard brought to Space `k`'s button, Tab by Tab; whether it came there.
+fn spi_tab_to(t : ui::Tester, k : Int) -> Bool {
+  for _ in 0..<80 {
+    t.tab()
+    match t.focused() {
+      Some(f) => if f.label == "Space Space \{k}" { return true }
+      None => ()
+    }
+  }
+  false
+}
+
+test "Space icons: the keyboard's ring round the first Space's face and the last's is not cut at the row's two ends by what scrolls it: icons, dots and a scrolled row, 235 and 240pt" {
+  with_zan_test_globals(fn() {
+    for nw in [(4, 240), (5, 240), (6, 240), (6, 235), (7, 240), (8, 240), (12, 235), (15, 240)] {
+      let (n, w) = nw
+      for k in [0, n - 1] {
+        // (the Space the keyboard is on the active one: of a row of dots its icon alone is shown)
+        let store = SidebarStore::new(7832, fn(_, _) { () }, fn(_, _, _, _) { () })
+        store.apply_snapshot(parse_snapshot_json(spi_snapshot(n, k, width=w)))
+        let t = spi_tester(store, w.to_double())
+        t.run_for(400.0)
+        let tag = "\{n} Spaces at \{w}pt, the keyboard on Space \{k}"
+        debug_assert(spi_tab_to(t, k), "\{tag}: Tab reaches it")
+        t.run_for(400.0)
+        let b = t.get(view::Role::Button, label="Space Space \{k}")
+        let (bx, by, bw, bh) = b.rect
+        let (x0, _, x1, _) = t.seen_bounds_of(b)
+        // (the ring: a 2pt line its reach past the face, round corners that much wider than the face's 6pt)
+        let mut rings = 0
+        for d in t.drawn() {
+          if d.edge.0 == 2.0 && d.radius == shell_ui::SP_6 + shell_ui::SHELL_FOCUS_RING_REACH && d.alpha > 0.0 &&
+            d.x >= bx - 8.0 && d.x + d.w <= bx + bw + 8.0 && d.y >= by - 8.0 && d.y + d.h <= by + bh + 8.0 {
+            rings += 1
+            debug_assert(d.x >= x0 - 0.01 && d.x + d.w <= x1 + 0.01, "\{tag}: its ring's two sides in what shows of the row (\{d.x}..\{d.x + d.w} in \{x0}..\{x1})")
+          }
+        }
+        debug_assert(rings == 1, "\{tag}: one ring drawn (\{rings})")
+        t.dispose()
+      }
     }
   })
 }

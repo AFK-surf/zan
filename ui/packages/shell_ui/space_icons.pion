@@ -2,7 +2,10 @@
 ///| its icon in it (a glyph, an emoji, or for a Space with none a small dot, as Arc 1.170.0 draws one), the active
 ///| Space's in its own color and the others gray (an emoji grayed and faded). Arc spreads few Spaces apart (about 34pt
 ///| between them, measured on 1.170.0) and packs more closer down to SPACE_ICON_PITCH_MIN (23pt); once room/n < 23pt, all
-///| Spaces sit in an elastic-width row with constant edge-to-edge gap (first and last dots stay fixed): collapsed dot
+///| Spaces sit in an elastic-width row with constant edge-to-edge gap, all of `room` from the first mark's edge to the
+///| last's (first and last dots stay fixed: at the foot some 16.5pt from its buttons' glyphs, where Arc's row ends
+///| about 15.5pt from them however wide the sidebar, 14pt apart in one and 12.5pt in a narrower, Screen Recording-10
+///| and -11): collapsed dot
 ///| cells have width SPACE_ICON_COMPACT_DOT (4.5pt) and the expanded icon cell has width SPACE_ICON_COMPACT_ICON
 ///| (16pt), pushing adjacent dots smoothly apart. At rest only the active Space is expanded; hovering any slot in the
 ///| strip expands that slot and collapses the active Space via independent 190ms ease-out transitions (width, opacity
@@ -450,7 +453,8 @@ struct SpaceHover {
 }
 
 ///| The Spaces' icons in `parent`: full-icon buttons at `pitch()` when `!compact()`; in `compact()` mode, an elastic
-///| row with constant edge-to-edge gaps (`Lies::Between` over `span()` when all fit, or `SPACE_ICON_COMPACT_GAP_MIN`
+///| row with constant edge-to-edge gaps (`Lies::Between` over `span()` when all fit, the first mark's edge to the
+///| last's all of `span()`; or `SPACE_ICON_COMPACT_GAP_MIN`
 ///| when scrolling) where each slot independently animates its cell width (`4.5pt <-> 16pt`), icon/dot opacity
 ///| crossfade, and icon scale (`0.7->1` / `1->0.8`) over a 190ms ease-out curve. Clicking a Space snaps the old active
 ///| icon directly to a 2x dot that shrinks back to 1x over 110ms while its width narrows over 150ms.
@@ -479,19 +483,17 @@ fn space_icons(
     out
   }
   let _ = parent.box(fn(track : view::View) -> Unit {
-    let track_span = fn() -> Double {
-      let n = model.spaces().length()
-      span() + space_icons_compact_gap(n, span())
-    }
+    // (a compact row that fits is `span()` and no more, from the first mark's edge to the last's: all of the room it
+    // is given, nothing of a slot past it)
     let _ = track
     .rigid()
     .row(view::Live::Is(!vertical))
     .lines_up(view::Live::Is(Some(view::Along::Middle)))
     .width(view::Live::By(fn() {
-      if !vertical && compact() && !scrolls() { Some(track_span()) } else { None }
+      if !vertical && compact() && !scrolls() { Some(span()) } else { None }
     }))
     .height(view::Live::By(fn() {
-      if vertical && compact() && !scrolls() { Some(track_span()) } else { None }
+      if vertical && compact() && !scrolls() { Some(span()) } else { None }
     }))
     .lies_along(view::Live::By(fn() {
       if compact() && !scrolls() { view::Lies::Between } else { view::Lies::Start }
@@ -665,18 +667,26 @@ fn space_icons(
                 dmath::min(SPACE_ICON_FACE, dmath::min(pitch(), cross))
               }
             }
-            let half_gap = fn() -> Double {
+            // (a compact slot's cell: its mark, and half the gap to the slot beside it on each side it has one. The
+            // first and the last of a row that fits have none past the row's ends, their marks at its two edges; one
+            // that scrolls keeps the half gap at both, as its scrolling counts it: space_icons_scroll_target)
+            let half_gaps = fn() -> (Double, Double) {
               if !compact() {
-                0.0
-              } else {
-                let n = model.spaces().length()
-                space_icons_compact_gap(n, span()) / 2.0
+                return (SP_0, SP_0)
               }
+              let n = model.spaces().length()
+              let half = space_icons_compact_gap(n, span()) / 2.0
+              if scrolls() {
+                return (half, half)
+              }
+              let at = slot_sig.get().at
+              (if at > 0 { half } else { SP_0 }, if at < n - 1 { half } else { SP_0 })
             }
             let slot_extent = fn(v : view::View) -> Double {
               if compact() {
                 let core = SPACE_ICON_COMPACT_DOT + (SPACE_ICON_COMPACT_ICON - SPACE_ICON_COMPACT_DOT) * width_t(v)
-                core + 2.0 * half_gap()
+                let (before, after) = half_gaps()
+                before + core + after
               } else {
                 pitch()
               }
@@ -684,6 +694,11 @@ fn space_icons(
             let _ = b
             .width(view::Live::By(fn() { Some(if vertical { cross } else { slot_extent(b) }) }))
             .height(view::Live::By(fn() { Some(if vertical { slot_extent(b) } else { cross }) }))
+            // (the mark in the middle of what the half gaps leave of the cell)
+            .padding(view::Live::By(fn() {
+              let (before, after) = half_gaps()
+              if vertical { (SP_0, before, SP_0, after) } else { (before, SP_0, after, SP_0) }
+            }))
             .center()
             if tips is Some(tt) {
               tt.add(b, id)
@@ -885,15 +900,19 @@ fn space_icons_attach_hover(
 ///| The Spaces at the foot in `strip`: full icons when room/n >= 23pt; Arc's elastic-width compact dot-icon bar
 ///| (constant edge-to-edge gap, 190ms ease-out hover/leave width+opacity+scale, 2x dot pop on click, zero tooltips)
 ///| when room/n < 23pt; horizontally scrollable with soft edge fades only past the 7.5pt minimum gap floor.
+///| `strip_w`: how wide `strip` is laid out (the foot gives it as its layout does: build_space_carousel_bar). The
+///| Spaces' room is that less a focus ring's reach at each end: what scrolls the row cuts what it holds, and the ring
+///| round the first Space's face and the last's is drawn whole in what is kept clear.
 fn space_bar(
   strip : view::View,
   model : ShellModel,
   emit : (ShellIntent) -> Unit,
   tips~ : SpaceTips,
-  room~ : () -> Double,
+  strip_w~ : () -> Double,
   swipe~ : Option[ShellSpaceSwipe] = None,
 ) -> Unit {
   let count = fn() -> Int { if shell_private_on() { 0 } else { model.spaces().length() } }
+  let room = fn() -> Double { dmath::max(SP_32, strip_w() - 2.0 * SHELL_FOCUS_RING_REACH) }
   let pitch_sig = signals::computed(fn(_) -> Double { space_icons_pitch(count(), room()) })
   pitch_sig.set_broadcast(true)
   let compact_sig = signals::computed(fn(_) -> Bool { space_icons_compact(count(), room()) })
@@ -913,9 +932,14 @@ fn space_bar(
       sc,
       fn(body : view::View) -> Unit {
         let _ = body
-        .min_width(view::Live::By(fn() { Some(dmath::min(room(), SP_32 + SP_4)) }))
+        .min_width(view::Live::By(fn() { Some(dmath::min(strip_w(), SP_32 + SP_4)) }))
         .height(view::Live::Is(Some(SP_32 + SP_4)))
-        .padding(view::Live::Is((SP_0, SP_0, SP_0, SP_4)))
+        // (the ring's reach kept clear at each end of a row that fits; one that scrolls runs to the strip's edges,
+        // its cells' half gaps at its own two ends)
+        .padding(view::Live::By(fn() {
+          let end = if scrolls() { SP_0 } else { SHELL_FOCUS_RING_REACH }
+          (end, SP_0, end, SP_4)
+        }))
         .row(view::Live::Is(true))
         .lines_up(view::Live::Is(Some(view::Along::Middle)))
         .lies_along(view::Live::Is(view::Lies::Middle))
@@ -927,7 +951,7 @@ fn space_bar(
     )
     let shown_w = fn() -> Double {
       let (_, _, w, _) = vp.laid_window_now()
-      if w > 0.0 { w } else { room() }
+      if w > 0.0 { w } else { strip_w() }
     }
     space_icons_follow_active(vp, sc, model, count, pitch, compact, shown_w)
   })
