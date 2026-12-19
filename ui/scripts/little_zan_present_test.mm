@@ -1,10 +1,13 @@
 // Runs zan_little_zan_present_mac.mm, the file the browser builds, on a real
 // AppKit window shaped as Little Zan's (a full-size content view under a clear
 // title bar): the window itself, corners and shadow, grows out of the link's
-// place and comes to rest on its frame, and one opened by the link that started the app takes the
-// front back from a window that opens by itself after it.
+// place and comes to rest on its frame, one opened by the link that started the app takes the
+// front back from a window that opens by itself after it, and one opened by a
+// link from another app sends the running app's other windows back behind
+// that app's window.
 //
 //   little_zan_present_test [--shots <dir>]
+//   little_zan_present_test --other     (the other app: a window of its own)
 //
 // --shots slows the zoom ten times and saves what is on screen at each tenth
 // of it.
@@ -24,11 +27,33 @@
 // window, so the front is read from the order of the windows.)
 @interface FrontApp : NSApplication
 @end
+static bool g_app_active = true;
 @implementation FrontApp
 - (BOOL)isActive {
-  return YES;
+  return g_app_active;
 }
 @end
+
+// The ordinary windows on screen, front to back, as the window server has them.
+static NSArray<NSNumber*>* OnScreen() {
+  NSArray* list = CFBridgingRelease(CGWindowListCopyWindowInfo(
+      kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements,
+      kCGNullWindowID));
+  NSMutableArray<NSNumber*>* numbers = [NSMutableArray array];
+  for (NSDictionary* info in list) {
+    if ([info[(__bridge id)kCGWindowLayer] integerValue] == 0) {
+      [numbers addObject:info[(__bridge id)kCGWindowNumber]];
+    }
+  }
+  return numbers;
+}
+// Whether window `upper` lies over window `lower` on screen.
+static bool Above(NSInteger upper, NSInteger lower) {
+  NSArray<NSNumber*>* order = OnScreen();
+  const NSUInteger a = [order indexOfObject:@(upper)];
+  const NSUInteger b = [order indexOfObject:@(lower)];
+  return a != NSNotFound && b != NSNotFound && a < b;
+}
 
 static bool Over(NSWindow* upper, NSWindow* lower) {
   return [NSApp.orderedWindows indexOfObject:upper] <
@@ -126,6 +151,30 @@ int main(int argc, char** argv) {
     NSString* shots = nil;
     if (argc == 3 && !strcmp(argv[1], "--shots")) {
       shots = @(argv[2]);
+    }
+    if (argc == 2 && !strcmp(argv[1], "--other")) {
+      // Another app: one window, shown over what is there; its number on
+      // stdout. Lives until its stdin closes.
+      [NSApplication sharedApplication];
+      [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
+      const NSRect area = NSScreen.screens.firstObject.visibleFrame;
+      NSWindow* window = MakeWindow(
+          NSMakeRect(NSMidX(area) - 300, NSMidY(area) - 200, 600, 400), false);
+      window.title = @"Another app";
+      [window orderFrontRegardless];
+      printf("%ld\n", static_cast<long>(window.windowNumber));
+      fflush(stdout);
+      [NSFileHandle.fileHandleWithStandardInput
+          waitForDataInBackgroundAndNotify];
+      [NSNotificationCenter.defaultCenter
+          addObserverForName:NSFileHandleDataAvailableNotification
+                      object:nil
+                       queue:nil
+                  usingBlock:^(NSNotification*) {
+                    exit(0);
+                  }];
+      [NSApp run];
+      return 0;
     }
     [FrontApp sharedApplication];
     [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
@@ -315,6 +364,98 @@ int main(int argc, char** argv) {
     Spin(0.3);
     Check(browser.keyWindow && Over(browser, menu),
           "a link opened from the menu holds nothing");
+    [menu close];
+
+    // 3. Alone over another app. The person is in another app, its window
+    // over the running app's browser window.
+    [browser makeKeyAndOrderFront:nil];
+    NSTask* app = [[NSTask alloc] init];
+    app.executableURL = [NSURL fileURLWithPath:@(argv[0])];
+    app.arguments = @[ @"--other" ];
+    NSPipe* out = [NSPipe pipe];
+    NSPipe* in = [NSPipe pipe];
+    app.standardOutput = out;
+    app.standardInput = in;
+    Check([app launchAndReturnError:nil], "the other app starts");
+    NSData* line = out.fileHandleForReading.availableData;
+    const NSInteger other =
+        [[NSString alloc] initWithData:line encoding:NSUTF8StringEncoding]
+            .integerValue;
+    for (int i = 0; i < 20 && !Above(other, browser.windowNumber); ++i) {
+      Spin(0.1);
+    }
+    if (!Above(other, browser.windowNumber)) {
+      printf("SKIP alone: another app's window could not be shown over this "
+             "one's\n");
+    } else {
+      // Its link makes this app the active one: the system brings the browser
+      // window to the front, then Little Zan opens.
+      const auto link = [&](bool active_first) {
+        NSWindow* opened = MakeWindow(asked, true);
+        const auto activate = [&] {
+          [browser orderFrontRegardless];
+          for (int i = 0; i < 20 && !Above(browser.windowNumber, other); ++i) {
+            Spin(0.05);
+          }
+          Check(Above(browser.windowNumber, other),
+                "the system brought the browser window over the other app");
+          g_app_active = true;
+          [NSNotificationCenter.defaultCenter
+              postNotificationName:NSApplicationDidBecomeActiveNotification
+                            object:NSApp];
+        };
+        g_app_active = false;
+        if (active_first) {
+          activate();
+        }
+        // The active app's new window comes to the front. This process is
+        // not the active one for the system, which would leave a window it
+        // only orders front behind the other app's key window.
+        [opened orderFrontRegardless];
+        zan::PresentLittleZanWindow(opened, /*from_outside=*/true);
+        if (!active_first) {
+          activate();
+        }
+        for (int i = 0; i < 40 && !(Above(opened.windowNumber, other) &&
+                                    Above(other, browser.windowNumber));
+             ++i) {
+          Spin(0.05);
+        }
+        NSArray<NSNumber*>* order = OnScreen();
+        printf("alone (%s): Little Zan %lu, other app %lu, browser %lu of %lu\n",
+               active_first ? "active, then the link" : "the link, then active",
+               (unsigned long)[order indexOfObject:@(opened.windowNumber)],
+               (unsigned long)[order indexOfObject:@(other)],
+               (unsigned long)[order indexOfObject:@(browser.windowNumber)],
+               (unsigned long)order.count);
+        return opened;
+      };
+      for (bool active_first : {true, false}) {
+        NSWindow* opened = link(active_first);
+        Check(Above(opened.windowNumber, other) &&
+                  Above(other, browser.windowNumber),
+              active_first
+                  ? "Little Zan alone over the other app (active, then the link)"
+                  : "Little Zan alone over the other app (the link, then active)");
+        Check(browser.visible && !browser.miniaturized,
+              "the browser window is behind, not hidden");
+        [opened close];
+        Spin(0.1);
+      }
+      // The app was the active one already (a launcher's panel over it): its
+      // windows stay where they are.
+      g_active_since -= 60;
+      [browser orderFrontRegardless];
+      NSWindow* panel_link = MakeWindow(asked, true);
+      [panel_link makeKeyAndOrderFront:nil];
+      zan::PresentLittleZanWindow(panel_link, /*from_outside=*/true);
+      Spin(0.5);
+      Check(Above(browser.windowNumber, other),
+            "an app that was in front keeps its windows in front");
+      [panel_link close];
+    }
+    [in.fileHandleForWriting closeFile];
+    [app waitUntilExit];
     printf("Little Zan presentation passed\n");
   }
   return 0;
