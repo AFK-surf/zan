@@ -7,6 +7,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
 import zipfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "ui/scripts/real_browser"))
@@ -46,6 +47,9 @@ def artifact(rows, run, attempt, platform, release, expected=None, *, trace=Fals
     return row
 
 
+DOWNLOAD_RETRY_DELAYS = (2, 5)
+
+
 def download(row, dest, platform=None, *, trace=False):
     bash = "bash"
     if sys.platform == "win32":
@@ -56,8 +60,34 @@ def download(row, dest, platform=None, *, trace=False):
                 "Expected an absolute Git Bash executable in ZAN_GIT_BASH")
     with tempfile.TemporaryDirectory() as tmp:
         archive = Path(tmp, "candidate.zip")
-        with archive.open("wb") as out:
-            subprocess.run(api(f"artifacts/{row['id']}/zip"), stdout=out, check=True)
+        cmd = api(f"artifacts/{row['id']}/zip")
+        max_attempts = len(DOWNLOAD_RETRY_DELAYS) + 1
+        for attempt in range(1, max_attempts + 1):
+            try:
+                with archive.open("wb") as out:
+                    subprocess.run(cmd, stdout=out, stderr=subprocess.PIPE, check=True)
+                break
+            except subprocess.CalledProcessError as exc:
+                err = (exc.stderr.decode("utf-8", errors="replace")
+                       if isinstance(exc.stderr, (bytes, bytearray)) else (exc.stderr or "")).strip()
+                detail = f": {err}" if err else ""
+                if attempt < max_attempts:
+                    delay = DOWNLOAD_RETRY_DELAYS[attempt - 1]
+                    print(
+                        f"artifact {row['id']} download attempt {attempt}/{max_attempts} failed "
+                        f"(exit {exc.returncode}){detail}; retrying in {delay}s",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                    time.sleep(delay)
+                else:
+                    print(
+                        f"artifact {row['id']} download attempt {attempt}/{max_attempts} failed "
+                        f"(exit {exc.returncode}){detail}",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                    raise
         subprocess.run([bash, ".github/scripts/verify-reuse-run-sha.sh", "--verify-zip-digest",
                         row["name"], str(row["id"]), row["digest"], archive.as_posix()], check=True)
         with zipfile.ZipFile(archive) as z:

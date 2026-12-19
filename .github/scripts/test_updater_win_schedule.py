@@ -1,11 +1,15 @@
 #!/usr/bin/env python3
 """Offline checks for test-updater-win.py scheduling, with every command faked."""
+from contextlib import redirect_stderr
 import importlib.util
+import io
+import json
 import os
 from pathlib import Path
 import subprocess
 import tempfile
 import threading
+from types import SimpleNamespace
 import unittest
 from unittest import mock
 
@@ -185,6 +189,82 @@ class Schedule(unittest.TestCase):
         with self.assertRaises(subprocess.CalledProcessError):
             self.main(fake, ["--run-parity"])
         self.assertEqual(gate_released, [True])
+
+    def test_parity_wait_for_quiet_gate_states_and_timeout_warning(self):
+        parity_path = Path(__file__).resolve().parents[2] / "updater" / "pion" / "parity_test.py"
+        p_spec = importlib.util.spec_from_file_location("updater_parity_test", parity_path)
+        parity_mod = importlib.util.module_from_spec(p_spec)
+        p_spec.loader.exec_module(parity_mod)
+
+        for state in ("ready", "abort"):
+            gate = self.temp / f"gate-{state}.ready"
+            gate.write_text(f"{state}\n", encoding="utf-8")
+            err = io.StringIO()
+            with redirect_stderr(err):
+                self.assertEqual(parity_mod.wait_for_quiet_gate(gate, timeout_s=1.0, poll_s=0.01), state)
+            self.assertEqual(err.getvalue(), "")
+
+        missing = self.temp / "gate-missing.ready"
+        err = io.StringIO()
+        with redirect_stderr(err):
+            self.assertEqual(parity_mod.wait_for_quiet_gate(missing, timeout_s=0.02, poll_s=0.005), "timeout")
+        self.assertIn("WARNING: quiet gate", err.getvalue())
+        self.assertIn("proceeding with early-exit check", err.getvalue())
+
+    def test_parity_abort_consumes_early_exit_oracle_and_passes_finish(self):
+        repo_root = Path(__file__).resolve().parents[2]
+        parity_path = repo_root / "updater" / "pion" / "parity_test.py"
+        p_spec = importlib.util.spec_from_file_location("updater_parity_test_abort", parity_path)
+        parity_mod = importlib.util.module_from_spec(p_spec)
+        p_spec.loader.exec_module(parity_mod)
+
+        # Load the real Windows launcher oracle and keep the two values exercised by check_windows_launcher + abort.
+        launcher_oracle = json.loads(
+            (repo_root / "updater/pion/testdata/go-oracle/windows/check_windows_launcher.1.json").read_text(encoding="utf-8")
+        )
+        oracle = parity_mod.Oracle()
+        oracle.calls["check_windows_launcher"] = {
+            "value:go-launcher-subsystem": list(launcher_oracle["value:go-launcher-subsystem"]),
+            "value:launch:early-exit": list(launcher_oracle["value:launch:early-exit"]),
+        }
+
+        dummy_bin = self.temp / "dummy.exe"
+        dummy_bin.write_bytes(b"MZ")
+        gate = self.temp / "quiet-abort.ready"
+        gate.write_text("abort\n", encoding="utf-8")
+        args = SimpleNamespace(
+            pion_bin=str(dummy_bin),
+            launcher_bin=str(dummy_bin),
+            launcher_release_bin=str(dummy_bin),
+            setup_bin=str(dummy_bin),
+            machine_setup_bin=str(dummy_bin),
+            quiet_gate_file=str(gate),
+        )
+        run_dir = self.temp / "parity-run"
+        run_dir.mkdir()
+
+        def selective_run_concurrently(fns, workers=None):
+            # Execute windows_parity's 5-way pool, skip the 6 non-early-exit Windows subprocess cases in check_windows_launcher.
+            return [fn() for fn in fns] if workers == 5 else []
+
+        err = io.StringIO()
+        with mock.patch.object(parity_mod, "ORACLE", oracle), \
+                mock.patch.object(parity_mod, "windows_delta_oracle"), \
+                mock.patch.object(parity_mod, "check_windows_legacy_cleanup", return_value=0), \
+                mock.patch.object(parity_mod, "check_windows_setup_host", return_value=0), \
+                mock.patch.object(parity_mod, "check_windows_release_tool", return_value=0), \
+                mock.patch.object(parity_mod, "check_setup_engine", return_value=0), \
+                mock.patch.object(parity_mod, "check_updater_commands", return_value=0), \
+                mock.patch.object(parity_mod, "check_windows_launcher_resources", return_value=0), \
+                mock.patch.object(parity_mod, "build_fake_process", return_value=dummy_bin), \
+                mock.patch.object(parity_mod, "pe_subsystem", return_value=2), \
+                mock.patch.object(parity_mod, "run_concurrently", side_effect=selective_run_concurrently), \
+                redirect_stderr(err):
+            total = parity_mod.windows_parity(args, run_dir)
+            oracle.finish()
+
+        self.assertEqual(total, 1)
+        self.assertIn("signaled abort; skipping deferred early-exit check", err.getvalue())
 
 
 if __name__ == "__main__":
