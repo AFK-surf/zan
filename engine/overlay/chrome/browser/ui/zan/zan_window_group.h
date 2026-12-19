@@ -49,16 +49,6 @@ bool IsMemberAttachedToHostPlatform(views::Widget* member_widget,
 void DetachMemberWindowPlatform(views::Widget* member_widget,
                                 views::Widget* host_widget);
 
-#if BUILDFLAG(IS_MAC)
-// Wraps macOS App Menu "Settings..." (`IDC_OPTIONS` / `showPreferences:`) with
-// a target that delegates `validateUserInterfaceItem:` to `AppController` (so
-// popups, modals, and 0-window states keep identical M159 enablement) while
-// routing Cmd+, and menu clicks on key Host/Member normal windows through
-// `zan::TryHandleBrowserShortcut(..., IDC_OPTIONS)` to open the owning Host's
-// native Settings overlay.
-void EnsureMacSettingsMenuRouting();
-#endif
-
 // Shared reconciliation retry flag set when ZanSharedStore::DeleteProfile fails
 // on permanent removal and cleared by ZanInvarSidebar::MaybeReconcileOrphanedProfiles.
 bool& OrphanReconcileNeeded();

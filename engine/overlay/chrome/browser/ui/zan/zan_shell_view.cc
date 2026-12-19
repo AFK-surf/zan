@@ -104,9 +104,6 @@ ZanShellView::ZanShellView(
   toast_handler_token_ = RegisterToastHandler(
       browser_,
       base::BindRepeating(&ZanShellView::ShowToast, base::Unretained(this)));
-#if BUILDFLAG(IS_MAC)
-  EnsureMacSettingsMenuRouting();
-#endif
 
   invar_host_ = AddChildView(std::make_unique<views::NativeViewHost>());
 #if BUILDFLAG(IS_WIN)

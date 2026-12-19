@@ -1400,17 +1400,7 @@ fn build_zan_settings_extra_general(
             tr,
             [("system", "System"), ("light", "Light"), ("dark", "Dark")],
             fn() { store.theme_override.get() },
-            fn(key : String) -> Unit {
-              let prev = store.theme_override.untracked()
-              store.theme_override.set(key)
-              if key == "dark" {
-                lg::set_dark(Some(true)) // theme-global-ok: the person's app-wide Theme choice in Settings
-              } else if key == "light" {
-                lg::set_dark(Some(false)) // theme-global-ok: the person's app-wide Theme choice in Settings
-              } else if prev == "dark" || prev == "light" {
-                lg::set_dark(None) // theme-global-ok: the person's app-wide Theme choice in Settings
-              }
-            },
+            fn(key : String) -> Unit { zan_apply_theme_override(store, key) },
             "Theme",
           )
         },
@@ -3522,4 +3512,20 @@ fn ov_settings_scope_tab(asked : String, off_the_record : Bool) -> Option[Int] {
   else if asked == "profiles" { Some(if off_the_record { shell_ui::SETTINGS_TAB_GENERAL } else { shell_ui::SETTINGS_TAB_PROFILES }) }
   else if asked == "general" { Some(shell_ui::SETTINGS_TAB_GENERAL) }
   else { None }
+}
+
+/// The app-wide Theme ("system" | "light" | "dark") from Settings › General or the macOS menu bar's View › Appearance;
+/// the host is told so the menu bar ticks it (an older host refuses the call and changes nothing).
+pub fn zan_apply_theme_override(store : SidebarStore, key : String) -> Unit {
+  if key != "system" && key != "light" && key != "dark" { return }
+  let prev = store.theme_override.untracked()
+  store.theme_override.set(key)
+  if key == "dark" {
+    lg::set_dark(Some(true)) // theme-global-ok: the person's app-wide Theme choice in Settings
+  } else if key == "light" {
+    lg::set_dark(Some(false)) // theme-global-ok: the person's app-wide Theme choice in Settings
+  } else if prev == "dark" || prev == "light" {
+    lg::set_dark(None) // theme-global-ok: the person's app-wide Theme choice in Settings
+  }
+  (store.invoke)("setThemeOverride", json_obj_str("theme", key))
 }

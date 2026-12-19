@@ -148,6 +148,14 @@ namespace {
 
 constexpr char kTopToolbarVisiblePref[] = "zan.top_toolbar_visible";
 
+// The Theme picked in Settings (`setThemeOverride`), for View › Appearance's
+// tick in the macOS menu bar: one for the process, as the sidebar's own
+// `zan_theme_override` is.
+std::string& MenuBarThemeOverride() {
+  static base::NoDestructor<std::string> theme("system");
+  return *theme;
+}
+
 PrefService* TopToolbarPrefsFor(Profile* profile) {
   return profile && profile->IsRegularProfile() ? profile->GetPrefs() : nullptr;
 }
@@ -4236,6 +4244,18 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
     return;
   }
 
+  if (method == "setThemeOverride") {
+    // (Settings' Theme, for View › Appearance's tick in the macOS menu bar)
+    const std::string* theme = params.FindString("theme");
+    if (!theme || (*theme != "system" && *theme != "light" && *theme != "dark")) {
+      Reply(reply_surface_id, req_id, false, base::Value("invalid_theme"));
+      return;
+    }
+    MenuBarThemeOverride() = *theme;
+    Reply(reply_surface_id, req_id, true, base::Value(true));
+    return;
+  }
+
   if (method == "openCommandOverlay") {
     const std::string* intent = params.FindString("intent");
     const std::string* scope = params.FindString("scope");
@@ -6663,6 +6683,10 @@ base::DictValue ZanInvarSidebar::BuildSnapshot() const {
     snap.Set("sidebarDismissSeq", transient_dismiss_.dismiss_seq());
   if (app_menu_toggle_seq_ > 0)
     snap.Set("appMenuToggleSeq", app_menu_toggle_seq_);
+  if (host_ui_action_seq_ > 0) {
+    snap.Set("hostUiActionSeq", host_ui_action_seq_);
+    snap.Set("hostUiAction", host_ui_action_);
+  }
   BrowserWindowInterface* active = GetActiveBrowser();
   snap.Set("canOpenIncognito",
            browser_ && IsWindowCommandEnabled(browser_, active,
@@ -7525,6 +7549,173 @@ bool ZanInvarSidebar::HandleSelectSpaceShortcut(int index) {
     return true;
   }
   return false;
+}
+
+// static
+ZanInvarSidebar* ZanInvarSidebar::ForMenuBar(BrowserWindowInterface* browser) {
+  return FindSidebarForBrowser(browser);
+}
+
+mac_menu::Context ZanInvarSidebar::MenuBarContext() const {
+  mac_menu::Context c;
+  c.has_window = browser_ != nullptr;
+  c.is_private = !SpaceShortcutsAvailable();
+  c.update_ready = cached_update_status_.state == "ready";
+  c.top_toolbar_visible = TopToolbarPreferredVisible(GetActiveBrowser());
+  c.theme = mac_menu::ParseTheme(MenuBarThemeOverride());
+  for (const base::Value& item : cached_spaces_) {
+    const std::string* id = item.is_dict() ? item.GetDict().FindString("id")
+                                           : nullptr;
+    c.active_space = id && *id == active_space_id_ ? c.space_count
+                                                   : c.active_space;
+    ++c.space_count;
+  }
+  BrowserWindowInterface* active = GetActiveBrowser();
+  TabStripModel* model = active ? active->GetTabStripModel() : nullptr;
+  if (!model || model->active_index() == TabStripModel::kNoTab) return c;
+  const int index = model->active_index();
+  c.in_split = model->GetSplitForTab(index).has_value();
+  content::WebContents* wc = model->GetWebContentsAt(index);
+  if (!wc || IsEmptyPlaceholderTab(wc)) return c;
+  c.page_empty = false;
+  c.page_internal = !wc->GetVisibleURL().SchemeIsHTTPOrHTTPS();
+  c.tab_pinned = model->IsTabPinned(index);
+  c.tab_muted = wc->IsAudioMuted();
+  c.tab_unloaded = IsTabDiscarded(wc);
+  const std::string pid = GetActiveProfileId();
+  const int tab_id = sessions::SessionTabHelper::IdForTab(wc).id();
+  c.tab_favorite = IsTabBoundToEssential(pid, tab_id);
+  if (auto p_it = tab_placements_by_profile_.find(pid);
+      p_it != tab_placements_by_profile_.end() &&
+      p_it->second.contains(tab_id)) {
+    c.tab_has_pinned_url = !p_it->second.at(tab_id).pinned_url.empty();
+  }
+  return c;
+}
+
+std::vector<std::string> ZanInvarSidebar::MenuBarSpaceNames() const {
+  std::vector<std::string> names;
+  if (!SpaceShortcutsAvailable()) {
+    return names;  // (a private window lists no other Profile's Spaces)
+  }
+  for (const base::Value& item : cached_spaces_) {
+    const std::string* name =
+        item.is_dict() ? item.GetDict().FindString("name") : nullptr;
+    names.push_back(name && !name->empty()
+                        ? *name
+                        : "Space " + base::NumberToString(names.size() + 1));
+  }
+  return names;
+}
+
+void ZanInvarSidebar::PushHostUiAction(std::string_view action) {
+  // (the Theme and Clear open nothing: the page keeps its focus)
+  const bool panel = action != "clearToday" && !action.starts_with("theme:");
+  if (action.starts_with("theme:")) {
+    MenuBarThemeOverride() = std::string(action.substr(6));
+  }
+  if (panel && shell_view_) {
+    // (a panel shows in the sidebar: out, nothing over it)
+    if (state_controller_ && state_controller_->IsCollapsed()) {
+      shell_view_->HandleBrowserShortcut("toggle_sidebar");
+    }
+    if (shell_view_->overlay() && shell_view_->overlay()->IsShowing()) {
+      shell_view_->overlay()->Hide();
+    }
+  }
+  ++host_ui_action_seq_;
+  host_ui_action_ = std::string(action);
+  PushSnapshot();
+  if (void* native = panel ? NativePopupOpenerView(true) : nullptr) {
+    FocusInvarNativeViewPlatform(host_view_, native);
+  }
+}
+
+void ZanInvarSidebar::RunMenuBarAction(mac_menu::Action action, int index) {
+  using mac_menu::Action;
+  const mac_menu::Context c = MenuBarContext();
+  if (!mac_menu::Evaluate(action, c, index).enabled) return;
+  if (std::string_view ui = mac_menu::HostUiActionFor(action); !ui.empty()) {
+    PushHostUiAction(ui);
+    return;
+  }
+  // Every other row runs what the sidebar's own control for it runs.
+  auto invoke = [this](const char* method, base::DictValue args = {}) {
+    HandleInvokeJson(0, 0, method, base::WriteJson(args).value_or("{}"));
+  };
+  auto call = [&](const char* method, const char* key, auto value) {
+    base::DictValue args;
+    args.Set(key, value);
+    invoke(method, std::move(args));
+  };
+  auto overlay = [&](const char* intent, const char* scope) {
+    base::DictValue args;
+    args.Set("intent", intent);
+    args.Set("scope", scope);
+    invoke("openCommandOverlay", std::move(args));
+  };
+  BrowserWindowInterface* active = GetActiveBrowser();
+  TabStripModel* model = active ? active->GetTabStripModel() : nullptr;
+  content::WebContents* wc = model ? model->GetActiveWebContents() : nullptr;
+  const int tab_id = wc ? sessions::SessionTabHelper::IdForTab(wc).id() : -1;
+  auto on_tab = [&](const char* method, const char* flag = nullptr,
+                    bool value = false) {
+    base::DictValue args;
+    args.Set("id", tab_id);
+    if (flag) args.Set(flag, value);
+    invoke(method, std::move(args));
+  };
+  switch (action) {
+    case Action::kAbout: return overlay("settings", "about");
+    case Action::kSettings: return overlay("settings", "all");
+    case Action::kImport: return overlay("settings", "import");
+    case Action::kBoostSite: return overlay("settings", "boosts");
+    case Action::kManageSpaces: return overlay("settings", "spaces");
+    case Action::kKeyboardShortcuts: return overlay("settings", "shortcuts");
+    case Action::kEditSpaceTheme: return overlay("spaceTheme", "all");
+    case Action::kDeleteBrowsingData:
+      return call("executeCommand", "command", "clearBrowsingData");
+    case Action::kBookmarks:
+      return call("executeCommand", "command", "openBookmarks");
+    case Action::kToggleSplit: return invoke("toggleSplit");
+    case Action::kSwapSplit: return invoke("swapSplitPanes");
+    case Action::kCheckForUpdates:
+      if (c.update_ready) return invoke("restartToUpdate");
+      invoke("checkForUpdates");
+      return overlay("settings", "about");
+    case Action::kToggleTopToolbar:
+      return call("setTopToolbarVisible", "visible", !c.top_toolbar_visible);
+    case Action::kNextSpace:
+    case Action::kPreviousSpace:
+      HandleSelectSpaceShortcut(mac_menu::StepSpace(
+          c.active_space, c.space_count, action == Action::kNextSpace ? 1 : -1));
+      return;
+    case Action::kSelectSpace:
+      HandleSelectSpaceShortcut(index);
+      return;
+    case Action::kTogglePin:
+      return on_tab("setTabPinned", "pinned", !c.tab_pinned);
+    case Action::kToggleMute:
+      return on_tab("setTabMuted", "muted", !c.tab_muted);
+    case Action::kUnloadTab: return on_tab("unloadTab");
+    case Action::kResetPinnedTab: return on_tab("resetPinnedTab");
+    case Action::kArchiveTab: return on_tab("archiveTab");
+    case Action::kToggleFavorite: {
+      if (!c.tab_favorite) return call("addFavorite", "tabId", tab_id);
+      // (the Favorite the tab is bound to, as the sidebar's own row removes)
+      auto p_it = tab_placements_by_profile_.find(GetActiveProfileId());
+      if (p_it == tab_placements_by_profile_.end()) return;
+      if (auto pit = p_it->second.find(tab_id);
+          pit != p_it->second.end() && !pit->second.essential_id.empty()) {
+        call("removeFavorite", "id", pit->second.essential_id);
+      }
+      return;
+    }
+    case Action::kReleaseNotes:
+      return call("createTab", "url", std::string(mac_menu::kReleaseNotesUrl));
+    default:
+      return;
+  }
 }
 
 bool ZanInvarSidebar::HandleClosePinnedTabShortcut() {

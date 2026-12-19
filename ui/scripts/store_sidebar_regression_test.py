@@ -155,7 +155,9 @@ bool IsCommandEnabled(BrowserWindowInterface* browser, int command) {
 D WindowCapabilities(BrowserWindowInterface* browser_,
                      BrowserWindowInterface* current,
                      zan::SidebarTransientDismissState transient_dismiss_ = {},
-                     int app_menu_toggle_seq_ = 0) {
+                     int app_menu_toggle_seq_ = 0,
+                     int host_ui_action_seq_ = 0,
+                     std::string host_ui_action_ = {}) {
   auto GetActiveBrowser = [current] { return current; };
   D snap, caps;
 """
@@ -416,6 +418,12 @@ int main() {
     D updated = WindowCapabilities(&host, &member, dismiss);
     Expect(updated.Find("sidebarDismissSeq") && updated.Find("sidebarDismissSeq")->number == 1,
            "dismissal sequence reaches the snapshot");
+    // The macOS menu bar's ask for a sidebar panel: none until asked, then counted with what it asks.
+    Expect(!absent.Find("hostUiActionSeq") && !absent.Find("hostUiAction"), "no panel asked on initial snapshot");
+    D asked = WindowCapabilities(&host, &member, {}, 0, 3, "library:archive");
+    Expect(asked.Find("hostUiActionSeq") && asked.Find("hostUiActionSeq")->number == 3 &&
+               asked.FindString("hostUiAction") && *asked.FindString("hostUiAction") == "library:archive",
+           "the menu bar's ask reaches the snapshot");
     Expect(absent.FindBool("canOpenWindow") == false &&
                absent.FindBool("canOpenIncognito") == false,
            "absent browser cannot open either window");

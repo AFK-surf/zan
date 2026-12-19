@@ -399,22 +399,26 @@ index 23a56131e3f17654eec61d54b9fdc8577657e1c4..0a40e89d2902ef0cce3bad3fe2b6ed15
        (behavior == BrowserOpenBehavior::USE_EXISTING_AND_OVERWRITE_ACTIVE_TAB
             ? (TabOverWrite::kYes)
 diff --git a/chrome/browser/app_controller_mac.mm b/chrome/browser/app_controller_mac.mm
-index 4772cd2202fc0931fba308dfa8ec5d36299459e7..fd8280e25e361074e859939d9ff4c5b13bce7a5d 100644
+index 4772cd2202fc0931fba308dfa8ec5d36299459e7..c2c3021490c5ddced84a5163380af30a1e69e003 100644
 --- a/chrome/browser/app_controller_mac.mm
 +++ b/chrome/browser/app_controller_mac.mm
-@@ -153,6 +153,11 @@
+@@ -153,6 +153,15 @@
  #include "ui/native_theme/native_theme.h"
  #include "url/gurl.h"
  
 +namespace zan {
 +bool RouteLittleZanExternalLinks(Profile* profile, StartupTabs& tabs,
 +                                 const base::CommandLine& command);
++// zan_mac_menu_controller.mm: Zan's own menu bar (Zan shell only).
++bool InstallZanMacMainMenu();
++bool IsZanMacMainMenuInstalled();
++void SetZanHistoryMenuItemsAttached(bool attached);
 +}  // namespace zan
 +
  namespace {
  
  // True while AppController is calling chrome::NewEmptyWindow(). We need a
-@@ -424,7 +429,7 @@ base::FilePath GetStartupProfilePathMac() {
+@@ -424,7 +433,7 @@ base::FilePath GetStartupProfilePathMac() {
    return profile_path_info.path;
  }
  
@@ -423,7 +427,51 @@ index 4772cd2202fc0931fba308dfa8ec5d36299459e7..fd8280e25e361074e859939d9ff4c5b1
                                           Profile* profile);
  
  void OpenStartupTabsInBrowser(StartupTabs tabs) {
-@@ -2660,7 +2665,7 @@ void UpdateProfileInUse(Profile* profile) {
+@@ -916,6 +925,11 @@ - (void)mainMenuCreated {
+   // Set up the command updater for when there are no windows open
+   [self initMenuState];
+ 
++  // Zan's menu bar has Spaces in place of the Profiles menu.
++  if (zan::InstallZanMacMainMenu()) {
++    return;
++  }
++
+   // Initialize the Profile menu.
+   [self initProfileMenu];
+ }
+@@ -1131,7 +1145,9 @@ - (void)windowDidBecomeMain:(NSNotification*)notify {
+   // subscription each time a window becomes the main.
+   _verticalTabSubscription = {};
+ 
+-  if (browser->GetType() == BrowserWindowInterface::Type::TYPE_NORMAL) {
++  // (Zan's Tabs menu is its own: no Tab menu bridge or its retitling)
++  if (browser->GetType() == BrowserWindowInterface::Type::TYPE_NORMAL &&
++      !zan::IsZanMacMainMenuInstalled()) {
+     if (!_tabMenuBridge) {
+       _tabMenuBridge = std::make_unique<TabMenuBridge>(
+           [[NSApp mainMenu] itemWithTag:IDC_TAB_MENU]);
+@@ -2308,6 +2324,8 @@ - (void)setLastProfile:(Profile*)profile {
+   if (_lastProfile == nullptr)
+     return;
+ 
++  // (Zan's menu bar has no Bookmarks menu to bridge)
++  if (!zan::IsZanMacMainMenuInstalled()) {
+   auto& entry = _profileBookmarkMenuBridgeMap[profile->GetPath()];
+   if (!entry || !entry->GetProfile()) {
+     // This creates a deep copy, but only the first 3 items in the root menu
+@@ -2329,8 +2347,11 @@ - (void)setLastProfile:(Profile*)profile {
+   // No need to |BuildMenu| here.  It is done lazily upon menu access.
+   bookmarkItem.submenu = _bookmarkMenuBridge->BookmarkMenu();
+   bookmarkItem.hidden = hidden;
++  }
+ 
++  zan::SetZanHistoryMenuItemsAttached(false);
+   _historyMenuBridge = std::make_unique<HistoryMenuBridge>(_lastProfile);
++  zan::SetZanHistoryMenuItemsAttached(true);
+   _historyMenuBridge->BuildMenu();
+ 
+ 
+@@ -2660,7 +2681,7 @@ void UpdateProfileInUse(Profile* profile) {
    [AppController.sharedController setLastProfile:profile];
  }
  
@@ -432,7 +480,7 @@ index 4772cd2202fc0931fba308dfa8ec5d36299459e7..fd8280e25e361074e859939d9ff4c5b1
                                           Profile* profile) {
    if (!profile)
      return;  // No suitable profile to open the URLs, do nothing.
-@@ -2669,6 +2674,12 @@ void OpenStartupTabsInBrowserWithProfile(const StartupTabs& tabs,
+@@ -2669,6 +2690,12 @@ void OpenStartupTabsInBrowserWithProfile(const StartupTabs& tabs,
      profile = ProfileManager::MaybeForceOffTheRecordMode(
          profile->GetOriginalProfile());
    }

@@ -45,7 +45,7 @@ from cpp_host_harness import (
 
 HOOKS_SRC = (ZAN_DIR / "zan_hooks.cc").read_text(encoding="utf-8")
 GROUP_SRC = (ZAN_DIR / "zan_window_group.cc").read_text(encoding="utf-8")
-GROUP_MAC_SRC = (ZAN_DIR / "zan_window_group_mac.mm").read_text(encoding="utf-8")
+MAC_MENU_SRC = (ZAN_DIR / "zan_mac_menu_controller.mm").read_text(encoding="utf-8")
 OVERLAY_SRC = (ZAN_DIR / "zan_overlay_widget.cc").read_text(encoding="utf-8")
 SIDEBAR_SRC = (ZAN_DIR / "zan_invar_sidebar.cc").read_text(encoding="utf-8")
 SHELL_VIEW_SRC = (ZAN_DIR / "zan_shell_view.cc").read_text(encoding="utf-8")
@@ -1299,17 +1299,16 @@ int main() {
 )
 
 
-def run_mac_settings_menu_probe(cxx: str) -> None:
-    """Compile and run the REAL ZanMacSettingsMenuTarget Objective-C++ wrapper on macOS."""
-    wrapper = take(
-        GROUP_MAC_SRC,
-        "@interface ZanMacSettingsMenuTarget",
-        "\nnamespace zan {\n\nvoid EnsureMacSettingsMenuRouting()",
+def run_mac_menu_front_sidebar_probe(cxx: str) -> None:
+    """Compile and run the REAL macOS menu bar window resolution (FrontSidebar)."""
+    resolver = take(
+        MAC_MENU_SRC,
+        "// The window under the menu bar's Zan sidebar",
+        "}  // namespace\n\n@interface ZanMacMenuController",
     )
     probe_src = (
         r"""
 #import <Cocoa/Cocoa.h>
-#import <objc/message.h>
 #include <cstdio>
 #include <cstdlib>
 #include <string>
@@ -1322,6 +1321,7 @@ def run_mac_settings_menu_probe(cxx: str) -> None:
 
 @interface ProbeApp : NSObject
 @property(nonatomic, strong) NSWindow* keyWindow;
+@property(nonatomic, strong) NSWindow* mainWindow;
 @end
 @implementation ProbeApp
 @end
@@ -1336,10 +1336,6 @@ static ProbeWindow* g_overlay_win = nil;
 static ProbeWindow* g_peek_win = nil;
 static ProbeWindow* g_popup_win = nil;
 static ProbeWindow* g_sheet_win = nil;
-static int g_zan_handled = 0;
-static int g_stock_fallback = 0;
-static int g_validate_calls = 0;
-static BOOL g_stock_validate_result = YES;
 
 namespace gfx {
 struct NativeWindow {
@@ -1365,12 +1361,12 @@ struct Widget {
 }  // namespace views
 
 struct BrowserView {
-  bool is_zan_normal = true;
+  int sidebar = 0;  // 0: a window with no Zan sidebar (a popup)
   BrowserView* browser() { return this; }
   static BrowserView* GetBrowserViewForNativeWindow(gfx::NativeWindow nw) {
-    static BrowserView host_bv{true};
-    static BrowserView member_bv{true};
-    static BrowserView popup_bv{false};
+    static BrowserView host_bv{1};
+    static BrowserView member_bv{1};  // (a Route D member: its host's sidebar)
+    static BrowserView popup_bv{0};
     if (nw.win == reinterpret_cast<NSWindow*>(g_host_win)) return &host_bv;
     if (nw.win == reinterpret_cast<NSWindow*>(g_member_win)) return &member_bv;
     if (nw.win == reinterpret_cast<NSWindow*>(g_popup_win)) return &popup_bv;
@@ -1378,31 +1374,25 @@ struct BrowserView {
   }
 };
 
-constexpr int IDC_OPTIONS = 40015;
 namespace zan {
-bool TryHandleBrowserShortcut(BrowserView* b, int cmd) {
-  if (!b || !b->is_zan_normal || cmd != IDC_OPTIONS) return false;
-  ++g_zan_handled;
-  return true;
+struct ZanInvarSidebar {
+  static ZanInvarSidebar* ForMenuBar(BrowserView* b) {
+    static ZanInvarSidebar host_sidebar;
+    return b && b->sidebar ? &host_sidebar : nullptr;
+  }
+};
+bool IsMemberBrowser(BrowserView* b) {
+  return b == BrowserView::GetBrowserViewForNativeWindow(
+                  gfx::NativeWindow(reinterpret_cast<NSWindow*>(g_member_win)));
 }
 }  // namespace zan
 
-@interface StockAppController : NSObject <NSUserInterfaceValidations>
-- (IBAction)showPreferences:(id)sender;
-@end
-@implementation StockAppController
-- (BOOL)validateUserInterfaceItem:(id<NSValidatedUserInterfaceItem>)item {
-  ++g_validate_calls;
-  return [item action] == @selector(showPreferences:) ? g_stock_validate_result : NO;
-}
-- (IBAction)showPreferences:(id)sender {
-  (void)sender;
-  ++g_stock_fallback;
-}
-@end
+namespace {
 """
-        + wrapper
+        + resolver
         + r"""
+}  // namespace
+
 int main() {
   @autoreleasepool {
     g_app = [ProbeApp new];
@@ -1415,45 +1405,44 @@ int main() {
     g_popup_win = [ProbeWindow new];
     g_sheet_win = [ProbeWindow new];
     g_sheet_win.parentWindow = reinterpret_cast<NSWindow*>(g_host_win);
+    zan::ZanInvarSidebar* host = zan::ZanInvarSidebar::ForMenuBar(
+        BrowserView::GetBrowserViewForNativeWindow(
+            gfx::NativeWindow(reinterpret_cast<NSWindow*>(g_host_win))));
 
-    StockAppController* orig = [StockAppController new];
-    ZanMacSettingsMenuTarget* target =
-        [[ZanMacSettingsMenuTarget alloc] initWithOrigTarget:orig
-                                                  origAction:@selector(showPreferences:)];
-    NSMenuItem* item = [[NSMenuItem alloc] initWithTitle:@"Settings..."
-                                                  action:@selector(showPreferences:)
-                                           keyEquivalent:@","];
-    item.target = target;
-    g_stock_validate_result = YES;
-    if (![target validateMenuItem:item] || g_validate_calls != 1) {
-      std::fprintf(stderr, "FAIL: validateMenuItem did not delegate YES to AppController\n");
-      return 1;
-    }
-    g_stock_validate_result = NO;
-    if ([target validateMenuItem:item] || g_validate_calls != 2) {
-      std::fprintf(stderr, "FAIL: validateMenuItem did not delegate NO to AppController\n");
-      return 1;
-    }
-
-    auto check = [&](const char* label, ProbeWindow* key, bool expect_zan) {
-      g_zan_handled = 0;
-      g_stock_fallback = 0;
+    auto check = [&](const char* label, ProbeWindow* key, ProbeWindow* main,
+                     bool expect_sidebar) {
       g_app.keyWindow = reinterpret_cast<NSWindow*>(key);
-      [target showPreferences:item];
-      if (g_zan_handled != int(expect_zan) || g_stock_fallback != int(!expect_zan)) {
-        std::fprintf(stderr, "FAIL %s: zan=%d stock=%d (expected zan=%d)\n",
-                     label, g_zan_handled, g_stock_fallback, int(expect_zan));
+      g_app.mainWindow = reinterpret_cast<NSWindow*>(main);
+      zan::ZanInvarSidebar* got = FrontSidebar();
+      if ((got == host) != expect_sidebar || (!expect_sidebar && got)) {
+        std::fprintf(stderr, "FAIL %s: sidebar=%p (expected %d)\n", label,
+                     static_cast<void*>(got), int(expect_sidebar));
         std::exit(1);
       }
     };
-    check("Host", g_host_win, true);
-    check("Member", g_member_win, true);
-    check("ZanOverlayWidget", g_overlay_win, true);
-    check("ZanPeekWidget", g_peek_win, true);
-    check("Popup", g_popup_win, false);
-    check("SystemSheet", g_sheet_win, false);
-    check("NoWindow", nil, false);
-    std::printf("MAC_SETTINGS_MENU_PROBE_PASS cases=9\n");
+    check("Host", g_host_win, nil, true);
+    check("Member", g_member_win, nil, true);
+    check("ZanOverlayWidget", g_overlay_win, nil, true);
+    check("ZanPeekWidget", g_peek_win, nil, true);
+    check("Popup", g_popup_win, nil, false);
+    check("SystemSheet", g_sheet_win, nil, false);
+    check("NoWindow", nil, nil, false);
+    check("MainOnly", nil, g_host_win, true);
+    // Window rows: a Route D member (borderless child) acts on its host.
+    g_member_win.parentWindow = reinterpret_cast<NSWindow*>(g_host_win);
+    auto window_for = [&](ProbeWindow* key) {
+      g_app.keyWindow = reinterpret_cast<NSWindow*>(key);
+      g_app.mainWindow = nil;
+      return reinterpret_cast<ProbeWindow*>(ResolveWindowTarget());
+    };
+    if (window_for(g_member_win) != g_host_win || window_for(g_host_win) != g_host_win ||
+        window_for(g_overlay_win) != g_host_win || window_for(g_peek_win) != g_host_win ||
+        window_for(g_popup_win) != g_popup_win || window_for(g_sheet_win) != g_sheet_win ||
+        window_for(nil) != nil) {
+      std::fprintf(stderr, "FAIL: ResolveWindowTarget\n");
+      std::exit(1);
+    }
+    std::printf("MAC_MENU_FRONT_SIDEBAR_PROBE_PASS cases=15\n");
     return 0;
   }
 }
@@ -1461,8 +1450,8 @@ int main() {
     )
     compile_and_run(
         probe_src,
-        "mac_settings_menu_probe",
-        prefix="zan_mac_settings_menu_",
+        "mac_menu_front_sidebar_probe",
+        prefix="zan_mac_menu_front_sidebar_",
         suffix=".mm",
         include_overlay=False,
         extra_flags=["-fobjc-arc", "-framework", "Cocoa"],
@@ -3398,7 +3387,7 @@ def main() -> int:
         "overlay_focus_subclass_probe", defines=["IS_CHROMEOS=1"], cxx=cxx,
     )
     if platform.system() == "Darwin":
-        run_mac_settings_menu_probe(cxx)
+        run_mac_menu_front_sidebar_probe(cxx)
     compile_and_run(
         with_probes(HARNESS_CODE, omnibox=make_overlay_omnibox_teardown_probe(),
                     toast=make_toast_widget_abi_and_teardown_probe(), shortcut=shortcut),
