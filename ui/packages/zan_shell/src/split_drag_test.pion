@@ -30,17 +30,29 @@ fn sd_tree(st : SidebarStore, w~ : Double = 260.0) -> ui::Tester {
   t
 }
 
+///| How long a test lingers on a lone row's middle before a drop there pairs it (TAB_SPLIT_DWELL_MS, 160ms, and a
+///| frame's slack): the Split View preview arms only then.
+let SD_DWELL_MS : Double = 170.0
+
 ///| A point `fx`, `fy` of the way across and down the button labelled `label`.
 fn sd_at(t : ui::Tester, label : String, fx : Double, fy : Double) -> (Double, Double) {
   let (x, y, w, h) = t.get(view::Role::Button, label~).rect
   (x + w * fx, y + h * fy)
 }
 
-///| Drags `from` (pressed 40% across its middle) to `to`, holding it there one frame before letting go.
+///| Drags `from` (pressed 40% across its middle) to `to` in 12 moves, lingering there SD_DWELL_MS (a row's middle
+///| pairs only after a linger) before letting go.
 fn sd_drag(t : ui::Tester, from : String, to : (Double, Double)) -> Unit {
   let (sx, sy) = sd_at(t, from, 0.4, 0.5)
   let (ex, ey) = to
-  t.drag(sx, sy, ex, ey, steps=12)
+  t.move_to(sx, sy)
+  t.press_at(sx, sy)
+  for i in 1..=12 {
+    let f = i.to_double() / 12.0
+    t.hold_move(sx + (ex - sx) * f, sy + (ey - sy) * f)
+  }
+  t.run_for(SD_DWELL_MS)
+  t.release(ex, ey)
   // (its copy landed and the list's rows settled)
   t.run_for(450.0)
 }
@@ -222,7 +234,7 @@ test "Split drag previews pass Apple UI, contrast, shadow clip and fanout in lig
           t.move_to(sx, sy)
           t.press_at(sx, sy)
           t.hold_move(ex, ey)
-          t.run_for(200.0)
+          t.run_for(SD_DWELL_MS + 200.0)
           let tag = "split-drag-\{label}-\{if dark { "dark" } else { "light" }}-\{width}"
           lg::assert_apple_ui(t, label=tag)
           t.assert_shadow_clip(sigma=2.5, label=tag)
@@ -298,9 +310,11 @@ test "Split drag: a half held while a long list scrolls keeps its drag and lets 
       t.wheel(sx, sy + 200.0, -400.0)
       t.run_for(120.0)
     }
-    t.hold_move(ex, ey)
+    // (rows are hit where they are drawn: Row 12 made way 40pt down for the drop before Row 11 the half was first
+    // carried to, so its top edge is 40pt under where it stood)
+    t.hold_move(ex, ey + 40.0)
     t.draw()
-    t.release(ex, ey)
+    t.release(ex, ey + 40.0)
     t.run_for(220.0)
     debug_assert(calls == ["unsplitTab:{\"id\":2,\"beforeId\":12,\"pinned\":false}"], "let go after scrolling: " + calls.join(","))
     debug_assert(t.fanout_faults().length() == 0, "fanout <= 64")
@@ -356,7 +370,7 @@ fn sd_drop_frame(t : ui::Tester, from : String, to : (Double, Double)) -> Unit {
   t.hold_move((sx + ex) / 2.0, (sy + ey) / 2.0)
   t.draw()
   t.hold_move(ex, ey)
-  t.run_for(120.0)
+  t.run_for(SD_DWELL_MS + 120.0)
   t.release(ex, ey)
   t.draw()
 }
@@ -397,7 +411,9 @@ test "Split drag: the frame a drop lets go on already shows the pair made, swapp
       active=3, host_back=false)
     let t3 = sd_tree(st3)
     let (_, ly0, lw0, lh0) = t3.get(view::Role::Button, label="Left").rect
-    sd_drop_frame(t3, "Right", sd_at(t3, "Delta", 0.5, 0.1))
+    // (Delta's top edge where it is drawn: made way 40pt down for the drop before Gamma the half passes first)
+    let (dex, dey) = sd_at(t3, "Delta", 0.5, 0.1)
+    sd_drop_frame(t3, "Right", (dex, dey + 40.0))
     let (_, ly3, lw3, lh3) = t3.get(view::Role::Button, label="Left").rect
     let (_, ry3, _, _) = t3.get(view::Role::Button, label="Right").rect
     let (_, gy3, _, _) = t3.get(view::Role::Button, label="Gamma").rect
@@ -584,7 +600,7 @@ test "Split drag: a tab pressed again while its copy still lands on it is grabbe
   })
 }
 
-test "Split drag R6: a tab paired with one below it: the card rises from where that tab stood, never jumps" {
+test "Split drag R6: a tab paired with one below it: the card rises from where that tab stood as it is previewed, never jumps" {
   with_zan_test_globals(fn() {
     let calls : Array[String] = []
     let st = sd_store(calls, [sd_tab(1, "Alpha"), sd_tab(2, "Beta"), sd_tab(3, "Gamma"), sd_tab(4, "Delta")], active=4, host_back=false)
@@ -595,9 +611,16 @@ test "Split drag R6: a tab paired with one below it: the card rises from where t
     t.move_to(sx, sy)
     t.press_at(sx, sy)
     t.hold_move(ex, ey)
-    t.run_for(120.0)
-    t.release(ex, ey)
+    t.set_frame_period(1000.0 / 60.0)
+    t.run_for(SD_DWELL_MS - 10.0)
+    // (the preview closes Alpha's place: Gamma rises a row while it is still held, then letting go moves it no more)
     let mids : Array[Double] = []
+    for _ in 0..<20 {
+      t.run_for(1000.0 / 60.0)
+      let (_, y, _, h) = t.get(view::Role::Button, label="Gamma").rect
+      mids.push(y + h / 2.0)
+    }
+    t.release(ex, ey)
     for _ in 0..<20 {
       t.run_for(1000.0 / 60.0)
       let (_, y, _, h) = t.get(view::Role::Button, label="Gamma").rect
@@ -609,6 +632,9 @@ test "Split drag R6: a tab paired with one below it: the card rises from where t
     debug_assert(first > last + 10.0, "and rises there, not at once: \{first} -> \{last}")
     for i in 1..<mids.length() {
       debug_assert(mids[i] <= mids[i - 1] + 0.01 && mids[i] >= last - 0.01, "rising only, never past its place")
+    }
+    for i in 20..<mids.length() {
+      debug_assert((mids[i] - last).abs() < 0.5, "let go: no more moving, frame \{i - 20}: \{mids[i]} vs \{last}")
     }
     debug_assert(calls.contains("pairSplitTabs:{\"sourceId\":1,\"targetId\":3,\"side\":\"right\"}"), calls.join(","))
     t.dispose()

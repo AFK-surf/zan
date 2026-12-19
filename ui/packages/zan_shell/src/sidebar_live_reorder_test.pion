@@ -77,8 +77,10 @@ test "Live reorder: adjacent rows displace during drag before release, reverse s
     let a_partial = t.get(view::Role::Button, label="Alpha").rect.1
     debug_assert(a_partial > a0 + 2.0 && a_partial < a0 + 38.0, "Alpha is mid-flight at 50ms: \{a0} -> \{a_partial}")
 
-    // Mid-flight reversal back down to Beta's top edge: sample at 120Hz and verify continuity (no jump).
-    t.hold_move(bx, by)
+    // Mid-flight reversal back down to Beta's top edge, where Beta is drawn now (made way 40pt down for the drop
+    // before Alpha: rows are hit where they are drawn, never where they stood): sample at 120Hz and verify
+    // continuity (no jump).
+    t.hold_move(bx, by + 40.0)
     let dt120 = 1000.0 / 120.0
     let mut prev_a = t.get(view::Role::Button, label="Alpha").rect.1
     let mut max_step = 0.0
@@ -91,13 +93,14 @@ test "Live reorder: adjacent rows displace during drag before release, reverse s
       }
       prev_a = cur_a
     }
-    debug_assert(max_step < 4.0, "120Hz reversal step must stay smooth without jump, max_step=\{max_step}")
+    // (rows make way on `tab_drag_shift_spec`, 150ms cubic ease-out: at most 40 * 3 / 150 * 8.33 = 6.67pt a 120Hz frame)
+    debug_assert(max_step < 7.0, "120Hz reversal step must stay smooth without jump, max_step=\{max_step}")
     debug_assert((prev_a - a0).abs() < 1.0, "Alpha returned smoothly to original slot: \{a0} vs \{prev_a}")
     let b_after_rev = t.get(view::Role::Button, label="Beta").rect.1
     debug_assert((b_after_rev - (b0 + 40.0)).abs() < 1.0, "Beta stayed displaced +40pt: \{b0} -> \{b_after_rev}")
 
     // Release on Beta's top edge -> commits Gamma before Beta.
-    t.release(bx, by)
+    t.release(bx, by + 40.0)
     t.run_for(350.0)
     debug_assert(calls == ["moveTab:{\"id\":3,\"beforeId\":2}"], "committed moveTab: " + calls.join(","))
     debug_assert(t.fanout_faults().length() == 0, "fanout <= 64")
@@ -585,6 +588,9 @@ test "Live reorder: inactive ghost on multi-stop gradient theme matches active r
       None => panic("active tab A must draw a selected card")
     }
 
+    // (the copy's card: the active card laid whole over the sidebar's own ground)
+    let want = shell_ui::shell_drag_ghost_ground(dw_model(st))
+    let ch = fn(sh : Int) -> Double { ((want >> sh) & 0xFFL).to_double() / 255.0 }
     // 2. Press and drag inactive tab "B" to 3 distinct open y positions and verify the ghost draws
     //    the exact same active card RGBA, border width/color, and corner radius, without switching page.
     calls.clear()
@@ -599,6 +605,7 @@ test "Live reorder: inactive ghost on multi-stop gradient theme matches active r
       let mut found_ghost_glyph = false
       let mut found_ghost_card = false
       let mut found_ghost_border = false
+      let mut gf = (0.0, 0.0, 0.0, 0.0)
       for inst in insts {
         let kind = inst[5].to_int()
         let y = inst[1]
@@ -612,9 +619,11 @@ test "Live reorder: inactive ghost on multi-stop gradient theme matches active r
         if kind == 0 && near_ty && w >= 120.0 && h >= 24.0 && h <= 48.0 {
           if alpha > 0.8 {
             found_ghost_card = true
+            gf = (inst[8], inst[9], inst[10], inst[11])
             debug_assert(
-              (inst[8] - ar[8]).abs() < 0.005 && (inst[9] - ar[9]).abs() < 0.005 && (inst[10] - ar[10]).abs() < 0.005 && (inst[11] - ar[11]).abs() < 0.005,
-              "dragged ghost ground RGBA at y=\{ty} must match active row: expected (\{ar[8]},\{ar[9]},\{ar[10]},\{ar[11]}), got (\{inst[8]},\{inst[9]},\{inst[10]},\{inst[11]})",
+              // (the active row's card laid whole over the sidebar's ground: its color, opaque, never see-through)
+              (inst[8] - ch(24)).abs() < 0.005 && (inst[9] - ch(16)).abs() < 0.005 && (inst[10] - ch(8)).abs() < 0.005 && (inst[11] - 1.0).abs() < 0.005,
+              "dragged ghost ground at y=\{ty} must be the active row's card made opaque: want (\{ch(24)},\{ch(16)},\{ch(8)},1), active (\{ar[8]},\{ar[9]},\{ar[10]},\{ar[11]}), got (\{inst[8]},\{inst[9]},\{inst[10]},\{inst[11]})",
             )
             debug_assert(
               (inst[4] - ar[4]).abs() < 0.5,
@@ -626,10 +635,12 @@ test "Live reorder: inactive ghost on multi-stop gradient theme matches active r
             // When a container with children has a border, Invar emits the border ring as a separate
             // instance pre-composited over its fill (border OVER fill) so the rendered pixel matches
             // a leaf box's border identically.
-            let over_a = ar[15] + ar[11] * (1.0 - ar[15])
-            let over_r = if over_a > 0.0 { (ar[12] * ar[15] + ar[8] * ar[11] * (1.0 - ar[15])) / over_a } else { 0.0 }
-            let over_g = if over_a > 0.0 { (ar[13] * ar[15] + ar[9] * ar[11] * (1.0 - ar[15])) / over_a } else { 0.0 }
-            let over_b = if over_a > 0.0 { (ar[14] * ar[15] + ar[10] * ar[11] * (1.0 - ar[15])) / over_a } else { 0.0 }
+            // (over the copy's own fill: the active card made opaque)
+            let (fr, fg, fb, fa) = if gf.3 > 0.0 { gf } else { (inst[8], inst[9], inst[10], inst[11]) }
+            let over_a = ar[15] + fa * (1.0 - ar[15])
+            let over_r = if over_a > 0.0 { (ar[12] * ar[15] + fr * fa * (1.0 - ar[15])) / over_a } else { 0.0 }
+            let over_g = if over_a > 0.0 { (ar[13] * ar[15] + fg * fa * (1.0 - ar[15])) / over_a } else { 0.0 }
+            let over_b = if over_a > 0.0 { (ar[14] * ar[15] + fb * fa * (1.0 - ar[15])) / over_a } else { 0.0 }
             let raw_eq = (inst[12] - ar[12]).abs() < 0.005 && (inst[13] - ar[13]).abs() < 0.005 && (inst[14] - ar[14]).abs() < 0.005 && (inst[15] - ar[15]).abs() < 0.005
             let over_eq = (inst[12] - over_r).abs() < 0.01 && (inst[13] - over_g).abs() < 0.01 && (inst[14] - over_b).abs() < 0.01 && (inst[15] - over_a).abs() < 0.01
             debug_assert(
