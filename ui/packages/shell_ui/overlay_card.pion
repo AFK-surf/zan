@@ -2,7 +2,7 @@ import "ui"
 import "view"
 
 pub struct CardObserver {
-  card : (view::View, () -> (Double, Double), Bool, Bool) -> Unit
+  card : (view::View, () -> (Double, Double), Bool, (Double, Double, Double, Double)) -> Unit
   shade : (Int) -> Unit
 }
 

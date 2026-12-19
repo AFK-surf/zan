@@ -262,13 +262,47 @@ static void test_scales(void) {
   api->detach(1);
 }
 
+static void assert_shadows_contained(const char *label, ZanRemoteRegion r,
+                                     double *out_max_sigma, double out_card[4]) {
+  unsigned shadows = 0;
+  double max_sigma = 0.0;
+  double card[4] = {0, 0, 0, 0};
+  for (unsigned i = 0; i < frame.instance_count; ++i) {
+    const float *inst = instances + (size_t)i * IV_INSTANCE_FLOATS;
+    if ((int)lroundf(inst[5]) != 2) continue;
+    ++shadows;
+    double ix = inst[0], iy = inst[1], iw = inst[2], ih = inst[3];
+    double sigma = fabs((double)inst[7]);
+    double grow = sigma * 3.0 + 2.0;
+    double sx0 = fmax(0.0, ix - grow);
+    double sy0 = fmax(0.0, iy - grow);
+    double sx1 = fmin(1440.0, ix + iw + grow);
+    double sy1 = fmin(840.0, iy + ih + grow);
+    assert((double)r.x <= sx0 && (double)r.y <= sy0 &&
+           (double)(r.x + r.width) >= sx1 && (double)(r.y + r.height) >= sy1);
+    if (sigma > max_sigma) {
+      max_sigma = sigma;
+      double dy = inst[12] > 0.0f ? (double)inst[13] : 0.0;
+      card[0] = ix;
+      card[1] = iy - dy;
+      card[2] = iw;
+      card[3] = ih;
+    }
+  }
+  assert(shadows > 0);
+  printf("REMOTE_REGION_SHADOW %s region=(%d,%d %dx%d) shadows=%u max_sigma=%.2f\n",
+         label, r.x, r.y, r.width, r.height, shadows, max_sigma);
+  if (out_max_sigma) *out_max_sigma = max_sigma;
+  if (out_card) memcpy(out_card, card, sizeof(card));
+}
+
 static void test_regions(NSView *box, double ms) {
   box.frame = NSMakeRect(0, 0, 1440, 840);
   ZanRemoteRegion full = {0, 0, 1440, 840, 0};
   assert(api->resize(1, 1440, 840, 2));
   ZanRemoteRegion r = layout_frame(ms, full);
   unsigned seq = 2;
-  for (NSString *intent in @[@"settings", @"navigate", @"command"]) {
+  for (NSString *intent in @[@"settings", @"navigate", @"newTab", @"command"]) {
     if (seq > 2) {
       show(intent, seq, YES);
       r = layout_frame(ms += 400, full);
@@ -277,6 +311,15 @@ static void test_regions(NSView *box, double ms) {
     assert(r.x + r.width < 1440 && r.y + r.height < 840);
     assert(!((r.x | r.y | r.width | r.height) & 7));
     assert((seq == 2) == (r.shade != 0));
+    double max_sigma = 0.0, card[4] = {0};
+    assert_shadows_contained(intent.UTF8String, r, &max_sigma, card);
+    if ([intent isEqualToString:@"navigate"] || [intent isEqualToString:@"newTab"]) {
+      assert(max_sigma >= 31.9);
+      assert(card[0] - (double)r.x >= 98.0);
+      assert((double)(r.x + r.width) - (card[0] + card[2]) >= 98.0);
+      assert(card[1] - (double)r.y >= 86.0);
+      assert((double)(r.y + r.height) - (card[1] + card[3]) >= 110.0);
+    }
     assert(api->resize_region(1, 1440, 840, 2, r));
     assert(NSEqualSizes(box.subviews.lastObject.frame.size, box.frame.size));
     ZanRemoteRegion next = layout_frame(ms += 400, r);
@@ -285,15 +328,16 @@ static void test_regions(NSView *box, double ms) {
     assert(api->resize(1, 1440, 840, 2));
     ++seq;
   }
-  const char anchored[] = "{\"overlayOnly\":true,\"overlay\":{\"open\":true,\"seq\":5,"
+  const char anchored[] = "{\"overlayOnly\":true,\"overlay\":{\"open\":true,\"seq\":6,"
                           "\"intent\":\"navigate\",\"scope\":\"all\","
                           "\"anchor\":{\"x\":12,\"y\":62,\"w\":212,\"h\":32}}}";
   api->snapshot(1, anchored, sizeof(anchored) - 1);
   r = layout_frame(ms += 400, full);
   assert(r.x == 0 && r.width > 0 && r.width < 540 && !r.shade);
+  assert_shadows_contained("anchored", r, NULL, NULL);
   assert(api->resize_region(1, 1440, 840, 2, r));
   assert(!layout_frame(ms + 400, r).shade);
-  puts("REMOTE_REGION_OK full input, aligned 2x settings + search, anchored address, single shade");
+  puts("REMOTE_REGION_OK full input, aligned 2x settings + search + newTab, anchored address, single shade");
 }
 
 static void test_overlay(const char *exe, const char *lib) {
