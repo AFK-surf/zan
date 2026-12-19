@@ -70,6 +70,7 @@
 #include "chrome/browser/ui/zan/zan_favicon_fetcher.h"
 #include "chrome/browser/ui/zan/zan_favicon_policy.h"
 #include "chrome/browser/ui/zan/zan_invar_loader.h"
+#include "chrome/browser/ui/zan/zan_invar_split_header.h"
 #include "chrome/browser/ui/zan/zan_invar_top_toolbar.h"
 #include "chrome/browser/ui/zan/zan_top_toolbar_host_policy.h"
 #include "chrome/browser/ui/zan/zan_little_zan_policy.h"
@@ -2513,8 +2514,13 @@ void ZanInvarSidebar::SetInsets(int top_inset, int leading_inset) {
 }
 
 void ZanInvarSidebar::SyncTopToolbar(const base::DictValue& snapshot) {
-  if (IsAttached())
+  if (IsAttached()) {
     UpdateTopToolbar(browser_, weak_factory_.GetWeakPtr(), snapshot);
+    UpdateSplitHeadersForBrowser(
+        browser_, weak_factory_.GetWeakPtr(),
+        snapshot.FindBool("darkMode").value_or(false),
+        snapshot.FindBool("isOffTheRecord").value_or(false));
+  }
 }
 
 void ZanInvarSidebar::CloseTopToolbarPopups(views::View* anchor) {

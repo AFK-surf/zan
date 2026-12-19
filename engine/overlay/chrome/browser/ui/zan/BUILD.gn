@@ -196,6 +196,7 @@ source_set("zan_inset_corners") {
 
 source_set("zan") {
   public = [
+    "zan_invar_split_header.h",
     "zan_shell_view.h",
     "zan_top_toolbar.h",
   ]
@@ -323,6 +324,9 @@ source_set("zan") {
     "zan_top_toolbar_host_policy.h",
     "zan_invar_top_toolbar.cc",
     "zan_invar_top_toolbar.h",
+    "zan_invar_split_header.cc",
+    "zan_invar_split_header.h",
+    "zan_split_header_policy.h",
     "zan_window_bridge.cc",
     "zan_window_bridge.h",
     "zan_window_group.cc",

@@ -1,0 +1,45 @@
+#include "chrome/browser/ui/zan/zan_split_header_policy.h"
+
+#include <cassert>
+#include <cstdint>
+
+int main() {
+  using namespace zan;
+  static_assert(ZAN_INVAR_CAP_SPLIT_HEADER == (1u << 17));
+  static_assert(kSplitHeaderHeight == 32);
+
+  for (unsigned mask = 0; mask < 8; ++mask) {
+    const uint32_t caps =
+        (mask & 1) ? ZAN_INVAR_CAP_SPLIT_HEADER : ZAN_INVAR_CAP_TOP_TOOLBAR;
+    assert(UseNativeSplitHeader(caps, (mask & 2) != 0, (mask & 4) != 0) ==
+           (mask == 7));
+  }
+
+  using enum SplitHeaderIntent;
+  const SplitHeaderAnchor empty{};
+  assert(SplitHeaderRoute("activatePane", 0, empty, 500) == kActivate);
+  assert(SplitHeaderRoute("goBack", 0, empty, 500) == kBack);
+  assert(SplitHeaderRoute("goForward", 0, empty, 500) == kForward);
+  assert(SplitHeaderRoute("reload", 0, empty, 500) == kReload);
+  assert(SplitHeaderRoute("stopLoading", 0, empty, 500) == kStop);
+  assert(SplitHeaderRoute("copyUrl", 0, empty, 500) == kCopy);
+  assert(SplitHeaderRoute("toggleSplitView", 0, empty, 500) == kSplit);
+  assert(SplitHeaderRoute("closePane", 0, empty, 500) == kClose);
+  assert(!SplitHeaderRoute("unknown", 0, empty, 500).has_value());
+  assert(!SplitHeaderRoute("closePane", 1, empty, 500).has_value());
+
+  const SplitHeaderAnchor ok{120, 4, 180, 24};
+  assert(SplitHeaderRoute("focusAddressBar", 4, ok, 500) == kAddress);
+  assert(SplitHeaderRoute("openSiteControls", 4, ok, 500) == kSite);
+  assert(!SplitHeaderRoute("focusAddressBar", 3, ok, 500).has_value());
+  assert(!SplitHeaderRoute("focusAddressBar", 4, SplitHeaderAnchor{-1, 4, 10, 20},
+                           500)
+              .has_value());
+  assert(!SplitHeaderRoute("focusAddressBar", 4, SplitHeaderAnchor{490, 4, 20, 20},
+                           500)
+              .has_value());
+  assert(!SplitHeaderRoute("focusAddressBar", 4, SplitHeaderAnchor{10, 10, 20, 25},
+                           500)
+              .has_value());
+  return 0;
+}

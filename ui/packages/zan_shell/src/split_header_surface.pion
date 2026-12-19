@@ -1,0 +1,91 @@
+// Native GPU Arc-style Split View Header surface (`kind = "split_header"`).
+// Decodes flat JSON snapshots via `std/json`, renders via `shell_ui::build_split_header`,
+// and dispatches upward RPC intents through `invoke_host`.
+
+import "json"
+import "shell_ui"
+import "signals"
+import "view"
+
+#derive(Json)
+struct SplitHeaderRectParams { x : Int; y : Int; w : Int; h : Int }
+
+fn sh_jv_id_str(m : json::JsonValue, key : String) -> String {
+  match json::obj_get(m, key) {
+    Some(json::JsonValue::JInt(n)) => n.to_string()
+    Some(json::JsonValue::JStr(s)) => s
+    _ => ""
+  }
+}
+
+fn sh_jv_bool_opt(m : json::JsonValue, key : String) -> Option[Bool] {
+  match json::obj_get(m, key) {
+    Some(json::JsonValue::JBool(b)) => Some(b)
+    _ => None
+  }
+}
+
+fn sh_jv_double_opt(m : json::JsonValue, key : String) -> Option[Double] {
+  match json::obj_get(m, key) {
+    Some(json::JsonValue::JInt(n)) => Some(n.to_double())
+    Some(json::JsonValue::JFloat(d)) => Some(d)
+    _ => None
+  }
+}
+
+/// Decodes a flat JSON snapshot (or `{"splitHeader":{...}}`) for `kind = "split_header"`.
+pub fn parse_split_header_json(raw : String) -> Option[shell_ui::SplitHeaderState] {
+  match json::parse(raw) {
+    Ok(root) if root is json::JsonValue::JObj(_) => {
+      let m = match json::obj_get(root, "splitHeader") {
+        Some(sub) if sub is json::JsonValue::JObj(_) => sub
+        _ => root
+      }
+      let empty = shell_ui::SplitHeaderState::empty()
+      let url = jv_str(m, "url", empty.url)
+      let is_secure = sh_jv_bool_opt(m, "isSecure").unwrap_or(!url.trim().starts_with("http://"))
+      let dark = sh_jv_bool_opt(m, "dark").unwrap_or(jv_bool(m, "darkMode", jv_bool(root, "darkMode", empty.dark)))
+      Some(shell_ui::SplitHeaderState::{
+        tab_id: sh_jv_id_str(m, "tabId"),
+        url,
+        host: jv_str(m, "host", ""),
+        title: jv_str(m, "title", ""),
+        can_go_back: jv_bool(m, "canGoBack", false),
+        can_go_forward: jv_bool(m, "canGoForward", false),
+        loading: jv_bool(m, "loading", false),
+        is_secure,
+        active: jv_bool(m, "active", true),
+        dark,
+        is_private: jv_bool(m, "isPrivate", jv_bool(m, "isOffTheRecord", false)),
+        corner_radius: sh_jv_double_opt(m, "cornerRadius").unwrap_or(empty.corner_radius),
+      })
+    }
+    _ => None
+  }
+}
+
+fn sh_rect_json(x : Double, y : Double, w : Double, h : Double) -> String {
+  json::to_string(SplitHeaderRectParams::{ x: x.to_int(), y: y.to_int(), w: w.to_int(), h: h.to_int() })
+}
+
+/// Mounts the `kind = "split_header"` surface and forwards user intents to Chromium via `invoke`.
+pub fn build_split_header_surface(
+  root : view::View,
+  state : signals::Signal[shell_ui::SplitHeaderState],
+  invoke : (String, String) -> Unit,
+) -> Unit {
+  shell_ui::build_split_header(root, state, fn(intent : shell_ui::SplitHeaderIntent) -> Unit {
+    match intent {
+      shell_ui::SplitHeaderIntent::ActivatePane => invoke("activatePane", "{}")
+      shell_ui::SplitHeaderIntent::GoBack => invoke("goBack", "{}")
+      shell_ui::SplitHeaderIntent::GoForward => invoke("goForward", "{}")
+      shell_ui::SplitHeaderIntent::Reload => invoke("reload", "{}")
+      shell_ui::SplitHeaderIntent::StopLoading => invoke("stopLoading", "{}")
+      shell_ui::SplitHeaderIntent::CopyUrl => invoke("copyUrl", "{}")
+      shell_ui::SplitHeaderIntent::FocusAddressBar(x, y, w, h) => invoke("focusAddressBar", sh_rect_json(x, y, w, h))
+      shell_ui::SplitHeaderIntent::OpenSiteControls(x, y, w, h) => invoke("openSiteControls", sh_rect_json(x, y, w, h))
+      shell_ui::SplitHeaderIntent::ToggleSplitView => invoke("toggleSplitView", "{}")
+      shell_ui::SplitHeaderIntent::ClosePane => invoke("closePane", "{}")
+    }
+  })
+}
