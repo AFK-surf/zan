@@ -85,15 +85,18 @@ BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID reserved) {
 #include <objc/runtime.h>
 #define ZAN_INVAR_EXPORT __attribute__((visibility("default")))
 extern void* mb_embed_view(int32_t wid);
-typedef void (*zan_mb_unhandled_key_fn)(int32_t wid,
-                                        int32_t keycode,
-                                        int32_t mods);
-extern void mb_embed_set_unhandled_key(zan_mb_unhandled_key_fn fn);
 #else
 #define ZAN_INVAR_EXPORT __attribute__((visibility("default")))
 #endif
 
 #if defined(_WIN32) || defined(__APPLE__)
+typedef int32_t (*zan_mb_unhandled_key_handler_fn)(int32_t wid,
+                                                   int32_t keycode,
+                                                   int32_t mods,
+                                                   void* context);
+extern void mb_embed_set_unhandled_key_handler(
+    zan_mb_unhandled_key_handler_fn fn,
+    void* context);
 // Invar's embed flags, presented receipts, and synchronous warm-reopen
 // primitives (`win.h`, `mac_embed.h`, `embed_flags.h`).
 #define ZAN_HAS_PRESENTED 1
@@ -170,17 +173,60 @@ static char* copy_n_cstr(const char* ptr, uint32_t len) {
   return buf;
 }
 
+#if defined(__APPLE__) || defined(_WIN32)
+static int32_t zan_bridge_on_invar_unhandled_key(int32_t wid,
+                                                 int32_t keycode,
+                                                 int32_t mods,
+                                                 void* context) {
+  (void)context;
+  if (wid <= 0 || wid >= ZAN_MAX_SURFACES || !g_hosts[wid].active ||
+      !g_hosts[wid].vtable.on_unhandled_key) {
+    return 0;
+  }
+  void* ctx = g_hosts[wid].host_ctx;
+  if ((g_hosts[wid].vtable.host_flags &
+       ZAN_INVAR_HOST_FLAG_UNHANDLED_KEY_CONSUMES) == 0u) {
 #if defined(__APPLE__)
-static void zan_bridge_on_invar_unhandled_key(int32_t wid,
-                                              int32_t keycode,
-                                              int32_t mods) {
+    // Legacy macOS host (host_flags == 0): invoke and discard return register
+    // so uninitialized w0 from a `void` callback cannot swallow Cmd shortcuts.
+    (void)g_hosts[wid].vtable.on_unhandled_key(ctx, (uint32_t)keycode,
+                                               (uint32_t)mods);
+#endif
+    return 0;
+  }
+  int32_t (*cb)(void*, uint32_t, uint32_t) =
+      g_hosts[wid].vtable.on_unhandled_key;
+  return cb(ctx, (uint32_t)keycode, (uint32_t)mods) != 0 ? 1 : 0;
+}
+#endif
+
+#if defined(__APPLE__) && defined(ZAN_REMOTE)
+// Legacy void callback adapter for older hosts whose `vtable.host_flags` does
+// not set `ZAN_INVAR_HOST_FLAG_UNHANDLED_KEY_CONSUMES`. Ignores the return
+// register so garbage in w0 cannot swallow AppKit Cmd shortcuts.
+static void zan_bridge_on_invar_unhandled_key_void(int32_t wid,
+                                                   int32_t keycode,
+                                                   int32_t mods) {
   if (wid <= 0 || wid >= ZAN_MAX_SURFACES || !g_hosts[wid].active ||
       !g_hosts[wid].vtable.on_unhandled_key) {
     return;
   }
-  void (*cb)(void*, uint32_t, uint32_t) = g_hosts[wid].vtable.on_unhandled_key;
   void* ctx = g_hosts[wid].host_ctx;
-  cb(ctx, (uint32_t)keycode, (uint32_t)mods);
+  (void)g_hosts[wid].vtable.on_unhandled_key(ctx, (uint32_t)keycode,
+                                             (uint32_t)mods);
+}
+#endif
+
+#if defined(_WIN32)
+static int g_unhandled_key_handler_registered = 0;
+
+static void maybe_register_unhandled_key_handler(
+    const ZanInvarHostVtable* vt) {
+  if (!g_unhandled_key_handler_registered && vt && vt->on_unhandled_key &&
+      (vt->host_flags & ZAN_INVAR_HOST_FLAG_UNHANDLED_KEY_CONSUMES) != 0u) {
+    g_unhandled_key_handler_registered = 1;
+    mb_embed_set_unhandled_key_handler(zan_bridge_on_invar_unhandled_key, NULL);
+  }
 }
 #endif
 
@@ -189,10 +235,13 @@ ZAN_INVAR_EXPORT int32_t zan_invar_init(uint32_t abi_version) {
     return -1;
   }
   memset(g_hosts, 0, sizeof(g_hosts));
+#if defined(_WIN32)
+  g_unhandled_key_handler_registered = 0;
+#endif
   int32_t ok = zan_pion_init();
 #if defined(__APPLE__) && !defined(ZAN_REMOTE)
   if (ok > 0) {
-    mb_embed_set_unhandled_key(zan_bridge_on_invar_unhandled_key);
+    mb_embed_set_unhandled_key_handler(zan_bridge_on_invar_unhandled_key, NULL);
   }
 #endif
   return ok;
@@ -313,6 +362,9 @@ ZAN_INVAR_EXPORT int32_t zan_invar_attach_ex(const char* surface_kind,
   g_hosts[sid].active = 1;
   g_hosts[sid].vtable = *vtable;
   g_hosts[sid].host_ctx = host_ctx;
+#if defined(_WIN32)
+  maybe_register_unhandled_key_handler(vtable);
+#endif
   return sid;
 }
 
@@ -370,6 +422,7 @@ ZAN_INVAR_EXPORT int32_t zan_invar_attach_texture(
   g_hosts[sid].vtable = vtable->base;
   g_hosts[sid].on_texture_ready = vtable->on_texture_ready;
   g_hosts[sid].host_ctx = host_ctx;
+  maybe_register_unhandled_key_handler(&vtable->base);
   if (!g_tex_ready_registered) {
     g_tex_ready_registered = 1;
     mb_embed_set_texture_ready_callback(zan_bridge_on_invar_texture_ready);

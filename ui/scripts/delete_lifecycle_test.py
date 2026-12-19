@@ -472,6 +472,9 @@ struct SidebarHarness : public ProfileManagerObserver,
   bool last_reply_ok = false;
   string last_reply_err;
   base::flat_map<string, base::flat_map<int, int>> tab_placements_by_profile_;
+  struct {
+    void ClearProfile(const string&) {}
+  } tab_undo_stack_;
   base::ListValue cached_favorites_;
   base::ListValue cached_folders_;
   base::ListValue cached_archived_tabs_;

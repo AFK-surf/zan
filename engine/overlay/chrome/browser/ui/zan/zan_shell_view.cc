@@ -121,6 +121,9 @@ ZanShellView::ZanShellView(
     invar_texture_view_->SetDragRectsCallback(base::BindRepeating(
         &ZanShellView::OnWinFlyoutTextureDragRects,
         weak_factory_.GetWeakPtr()));
+    invar_texture_view_->SetUnhandledKeyCallback(base::BindRepeating(
+        &ZanShellView::OnWinFlyoutTextureUnhandledKey,
+        weak_factory_.GetWeakPtr()));
     invar_texture_view_->SetHaltedCallback(base::BindRepeating(
         &ZanShellView::OnWinFlyoutTextureHalted, weak_factory_.GetWeakPtr()));
     invar_texture_view_->SetFrameStateCallback(base::BindRepeating(
@@ -434,6 +437,11 @@ void ZanShellView::OnWinFlyoutTextureDragRects(const ZanInvarRect* rects,
   if (invar_sidebar_) {
     invar_sidebar_->HandleTextureSetDragRects(rects, count);
   }
+}
+
+bool ZanShellView::OnWinFlyoutTextureUnhandledKey(uint32_t key_code,
+                                                  uint32_t mods) {
+  return invar_sidebar_ && invar_sidebar_->HandleUnhandledKey(key_code, mods);
 }
 
 void ZanShellView::SyncWinFlyoutTextureHost(ShadowFrameView* shadow) {
@@ -966,6 +974,9 @@ bool ZanShellView::HandleBrowserShortcut(const std::string& action) {
   }
   if (const int space = SpaceIndexFromShortcutAction(action); space >= 0) {
     return invar_sidebar_ && invar_sidebar_->HandleSelectSpaceShortcut(space);
+  }
+  if (action == "undo_tab_op") {
+    return invar_sidebar_ && invar_sidebar_->HandleUndoTabOperationShortcut();
   }
   BrowserWindowInterface* active_browser = browser_;
   if (auto* mgr = ZanWindowGroupManager::GetInstance()) {

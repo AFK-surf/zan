@@ -46,19 +46,29 @@ void zan_pion_put_site_icon(const char* k, const char* h, const uint8_t* p, int3
   g_put_site_icon_last_len = n;
 }
 void* mb_embed_view(int32_t w) { (void)w; return 0; }
-#if defined(__APPLE__)
-typedef void (*probe_unhandled_key_fn)(int32_t wid, int32_t keycode, int32_t mods);
+#if defined(__APPLE__) || defined(_WIN32)
+typedef int32_t (*probe_unhandled_key_fn)(int32_t wid,
+                                          int32_t keycode,
+                                          int32_t mods,
+                                          void* context);
 static probe_unhandled_key_fn g_unhandled_key_fn = 0;
+static void* g_unhandled_key_ctx = 0;
 static void* g_unhandled_ctx = 0;
 static uint32_t g_unhandled_code = 0;
 static uint32_t g_unhandled_mods = 0;
 static int g_unhandled_calls = 0;
-void mb_embed_set_unhandled_key(probe_unhandled_key_fn fn) { g_unhandled_key_fn = fn; }
-static void ProbeUnhandledKey(void* ctx, uint32_t code, uint32_t mods) {
+static int32_t g_unhandled_ret = 0;
+void mb_embed_set_unhandled_key_handler(probe_unhandled_key_fn fn,
+                                        void* context) {
+  g_unhandled_key_fn = fn;
+  g_unhandled_key_ctx = context;
+}
+static int32_t ProbeUnhandledKey(void* ctx, uint32_t code, uint32_t mods) {
   g_unhandled_ctx = ctx;
   g_unhandled_code = code;
   g_unhandled_mods = mods;
   ++g_unhandled_calls;
+  return g_unhandled_ret;
 }
 #endif
 #if defined(_WIN32) || defined(__APPLE__)
@@ -557,22 +567,62 @@ int main(void) {
 
   Check((zan_invar_capabilities() & ZAN_INVAR_CAP_LITTLE_ZAN_BAR) != 0,
         "little_zan_bar capability advertised");
-#if defined(__APPLE__)
-  Check(g_unhandled_key_fn != 0, "macOS init registers mb_embed_set_unhandled_key");
+#if defined(__APPLE__) || defined(_WIN32)
+#if defined(_WIN32)
+  Check(g_unhandled_key_fn == 0,
+        "init does not register mb_embed_set_unhandled_key_handler on Windows before a consuming host attaches");
+#else
+  Check(g_unhandled_key_fn != 0,
+        "init registers mb_embed_set_unhandled_key_handler on macOS");
+#endif
+  int legacy_ctx = 0;
+  const ZanInvarHostVtable legacy_vt = {
+      sizeof(ZanInvarHostVtable), 0u, Invoke, 0, ProbeUnhandledKey};
+  Check(zan_invar_attach("little_zan_bar", 14, 1, &legacy_vt, &legacy_ctx) == 5,
+        "legacy host (host_flags=0) attaches cleanly");
+#if defined(_WIN32)
+  Check(g_unhandled_key_fn == 0,
+        "legacy Windows host (host_flags=0) does not register mb_embed_set_unhandled_key_handler");
+#endif
   int lz_ctx = 0;
-  const ZanInvarHostVtable lz_vt = {sizeof(ZanInvarHostVtable), 0, Invoke, 0, ProbeUnhandledKey};
-  Check(zan_invar_attach("little_zan_bar", 14, 1, &lz_vt, &lz_ctx) == 5,
-        "little_zan_bar attaches cleanly");
+  const ZanInvarHostVtable lz_vt = {
+      sizeof(ZanInvarHostVtable), ZAN_INVAR_HOST_FLAG_UNHANDLED_KEY_CONSUMES,
+      Invoke, 0, ProbeUnhandledKey};
+  g_next_attach_sid = 6;
+  Check(zan_invar_attach("sidebar", 7, 1, &lz_vt, &lz_ctx) == 6,
+        "consuming host attaches cleanly");
+  Check(g_unhandled_key_fn != 0,
+        "consuming host registers mb_embed_set_unhandled_key_handler");
   g_unhandled_calls = 0;
-  g_unhandled_key_fn(5, 31, 8);
+  g_unhandled_ret = 1;
+  Check(g_unhandled_key_fn(5, 6, 8, g_unhandled_key_ctx) == 0,
+        "legacy surface (host_flags=0) never consumes shortcut");
+#if defined(_WIN32)
+  Check(g_unhandled_calls == 0,
+        "legacy Windows surface callback not invoked through consuming handler");
+#else
+  Check(g_unhandled_calls == 1 && g_unhandled_ctx == &legacy_ctx,
+        "legacy macOS surface still receives void callback without consuming");
+#endif
+  g_unhandled_calls = 0;
+  g_unhandled_ret = 0;
+  Check(g_unhandled_key_fn(6, 31, 8, g_unhandled_key_ctx) == 0,
+        "unhandled key returns 0 when host passes through");
   Check(g_unhandled_calls == 1 && g_unhandled_ctx == &lz_ctx &&
             g_unhandled_code == 31u && g_unhandled_mods == 8u,
-        "unhandled key forwards to active little_zan_bar host_vtable");
-  g_unhandled_key_fn(0, 13, 8);
-  g_unhandled_key_fn(ZAN_MAX_SURFACES, 13, 8);
+        "unhandled key forwards to active consuming host_vtable");
+  g_unhandled_ret = 1;
+  Check(g_unhandled_key_fn(6, 6, 8, g_unhandled_key_ctx) == 1,
+        "unhandled key returns 1 when host consumes shortcut");
+  Check(g_unhandled_key_fn(0, 13, 8, g_unhandled_key_ctx) == 0,
+        "invalid wid 0 returns 0");
+  Check(g_unhandled_key_fn(ZAN_MAX_SURFACES, 13, 8, g_unhandled_key_ctx) == 0,
+        "out-of-range wid returns 0");
   zan_invar_detach(5);
-  g_unhandled_key_fn(5, 53, 0);
-  Check(g_unhandled_calls == 1,
+  zan_invar_detach(6);
+  Check(g_unhandled_key_fn(6, 53, 0, g_unhandled_key_ctx) == 0,
+        "detached surface returns 0");
+  Check(g_unhandled_calls == 2,
         "unhandled key ignores bad/detached surface ids");
 #endif
   if (g_bad) {

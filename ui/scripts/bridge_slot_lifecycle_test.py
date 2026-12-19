@@ -121,6 +121,11 @@ static void mb_embed_set_flags(int32_t wid, int32_t flags) {
   g_last_flags = flags;
   say("set_flags");
 }
+typedef int32_t (*zan_mb_unhandled_key_handler_fn)(int32_t wid, int32_t keycode, int32_t mods, void* context);
+static void mb_embed_set_unhandled_key_handler(zan_mb_unhandled_key_handler_fn fn, void* context) {
+  (void)fn;
+  (void)context;
+}
 static void* mb_embed_view(int32_t wid) { (void)wid; return &g_wnd; }
 static int (*g_slot_live)(int32_t sid);
 static int32_t zan_pion_attach(const char* kind, int32_t clear_bg, int32_t lease) { (void)kind; (void)clear_bg; (void)lease; say("pion attach"); return g_next_sid; }

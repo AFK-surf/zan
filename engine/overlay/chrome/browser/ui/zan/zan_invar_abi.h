@@ -70,9 +70,17 @@ typedef void (*zan_invar_texture_ready_fn)(void* host_ctx, int32_t surface_id,
                                            uint64_t gen, int32_t pw, int32_t ph,
                                            uint64_t frame_serial);
 
+// Host capability flags passed in `ZanInvarHostVtable::host_flags` (formerly
+// `reserved`; 0 on all older hosts).
+// When set, `on_unhandled_key` returns nonzero if the host consumed the
+// shortcut (stopping platform menu / DefWindowProc fallback) or 0 to pass
+// through. Older hosts leave `host_flags == 0` with a `void` callback; the UI
+// MUST ignore the return register and use the legacy pass-through path.
+#define ZAN_INVAR_HOST_FLAG_UNHANDLED_KEY_CONSUMES (1u << 0)
+
 typedef struct ZanInvarHostVtable {
   uint32_t struct_size;
-  uint32_t reserved;
+  uint32_t host_flags;
   void (*invoke_json)(void* host_ctx,
                       uint64_t req_id,
                       const char* method,
@@ -82,7 +90,10 @@ typedef struct ZanInvarHostVtable {
   void (*set_drag_rects)(void* host_ctx,
                          const ZanInvarRect* rects,
                          uint32_t count);
-  void (*on_unhandled_key)(void* host_ctx, uint32_t key_code, uint32_t mods);
+  // Returns nonzero if the host consumed the shortcut when
+  // `host_flags & ZAN_INVAR_HOST_FLAG_UNHANDLED_KEY_CONSUMES` is set, or 0 to
+  // let dispatch continue.
+  int32_t (*on_unhandled_key)(void* host_ctx, uint32_t key_code, uint32_t mods);
 } ZanInvarHostVtable;
 
 // Extended host vtable for headless DXGI shared-texture surfaces.

@@ -223,7 +223,8 @@ class LittleZan final : public views::WidgetDelegate,
   bool Init() {
     owner_ = LoaderFor(kBarKind);
     static constexpr ZanInvarHostVtable kHost = {
-        sizeof(ZanInvarHostVtable), 0, &Invoke, nullptr, &UnhandledKey};
+        sizeof(ZanInvarHostVtable), ZAN_INVAR_HOST_FLAG_UNHANDLED_KEY_CONSUMES,
+        &Invoke, nullptr, &UnhandledKey};
     do {
       surface_ = owner_->attach_ex()(kBarKind, sizeof(kBarKind) - 1,
                                      /*clear_bg=*/1, /*flags=*/0, &kHost, this);
@@ -740,7 +741,7 @@ class LittleZan final : public views::WidgetDelegate,
   }
   void LoadingStateChanged(content::WebContents*, bool) override { Push(); }
 
-  static void UnhandledKey(void* ctx, uint32_t code, uint32_t mods) {
+  static int32_t UnhandledKey(void* ctx, uint32_t code, uint32_t mods) {
     auto* self = static_cast<LittleZan*>(ctx);
     // Invar's macOS embed callback reports NSEvent hardware key codes.
     constexpr bool mac = BUILDFLAG(IS_MAC);
@@ -758,6 +759,7 @@ class LittleZan final : public views::WidgetDelegate,
                          },
                          self->weak_.GetWeakPtr(), promote));
     }
+    return 0;
   }
 
   static void Invoke(void* ctx,

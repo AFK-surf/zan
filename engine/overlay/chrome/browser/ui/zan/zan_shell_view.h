@@ -195,6 +195,7 @@ class ZanShellView : public views::View,
                                     const std::string& method,
                                     const std::string& params_json);
   void OnWinFlyoutTextureDragRects(const ZanInvarRect* rects, uint32_t count);
+  bool OnWinFlyoutTextureUnhandledKey(uint32_t key_code, uint32_t mods);
 #endif
   void OnCopyCurrentUrlVerified(std::u16string expected,
                                 base::OnceCallback<void(bool)> done,

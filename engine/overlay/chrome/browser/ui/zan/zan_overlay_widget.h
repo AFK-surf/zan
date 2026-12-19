@@ -118,9 +118,9 @@ class ZanOverlayWidget : public views::WidgetObserver {
   static void OnInvarSetDragRectsThunk(void* host_ctx,
                                        const ZanInvarRect* rects,
                                        uint32_t count);
-  static void OnInvarUnhandledKeyThunk(void* host_ctx,
-                                       uint32_t key_code,
-                                       uint32_t mods);
+  static int32_t OnInvarUnhandledKeyThunk(void* host_ctx,
+                                          uint32_t key_code,
+                                          uint32_t mods);
 
   views::Widget* GetBrowserWidget() const;
   void EnsureWidget();

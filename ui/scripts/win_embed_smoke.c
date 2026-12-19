@@ -147,10 +147,11 @@ static void on_set_drag_rects(void* host_ctx,
   }
 }
 
-static void on_unhandled_key(void* host_ctx, uint32_t key_code, uint32_t mods) {
+static int32_t on_unhandled_key(void* host_ctx, uint32_t key_code, uint32_t mods) {
   (void)host_ctx;
   (void)key_code;
   (void)mods;
+  return 0;
 }
 
 typedef int (*smoke_pred_fn)(void* ctx);
