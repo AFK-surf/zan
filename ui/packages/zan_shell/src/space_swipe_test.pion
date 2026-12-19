@@ -394,6 +394,11 @@ fn SsRig::ground(self : SsRig) -> Int64 {
   0L
 }
 
+/// Ink `ink` as it shows laid over `ground` (in light an icon not active is drawn in a share of the frame's ink).
+fn ss_over(ground : Int64, ink : Int64) -> Int64 {
+  shell_ui::shell_mix((ground & 0xFFFFFF00L) | 0xFFL, (ink & 0xFFFFFF00L) | 0xFFL, (ink & 0xFFL).to_double() / 255.0)
+}
+
 /// How far color `c` is from `a` toward `b`, by its red, green and blue (0 at `a`, 1 at `b`).
 fn ss_between(a : Int64, b : Int64, c : Int64) -> Double {
   let mut num = 0.0
@@ -424,8 +429,10 @@ test "space swipe: the frame's color and the foot's Space icons go over to the S
     r.t.frame(ms=16.0)
     let half = ss_between(home, play, r.ground())
     debug_assert(half > 0.4 && half < 0.6, "the color half way to Play's (\{half})")
-    let h_home = ss_between(home_lit, gray, r.dot_ink("Home"))
-    let h_play = ss_between(gray, play_lit, r.dot_ink("Play"))
+    // (as the icons show on the ground under them: the gray is a share of the frame's ink, a Space's color whole)
+    let under = r.ground()
+    let h_home = ss_between(ss_over(under, home_lit), ss_over(under, gray), ss_over(under, r.dot_ink("Home")))
+    let h_play = ss_between(ss_over(under, gray), ss_over(under, play_lit), ss_over(under, r.dot_ink("Play")))
     debug_assert(h_home > 0.3 && h_home < 0.7 && h_play > 0.3 && h_play < 0.7, "the icons lean to Play (\{h_home} \{h_play})")
     debug_assert(r.t.fanout_faults().length() == 0, "fan-out <= 64: \{r.t.fanout_faults().join(" | ")}")
     r.lift(rest=60.0)

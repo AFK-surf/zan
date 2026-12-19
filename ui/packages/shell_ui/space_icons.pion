@@ -43,8 +43,15 @@ pub let SPACE_ICON_COMPACT_ICON : Double = IC_MD
 pub let SPACE_ICON_COMPACT_GAP_MIN : Double = 7.5
 
 ///| How much of an emoji shows on a Space not active in full-icon mode, drawn in grays (View::saturation 0) as the
-///| glyphs are: about as much as their tertiary gray weighs beside it, no more.
+///| glyphs are. A glyph's and a dot's ink beside it weighs what it does there (space_icon_rest_ink).
 pub let SPACE_ICON_EMOJI_REST : Double = 0.45
+
+///| How much of the frame's ink a glyph or a dot is drawn in on a Space not active in full-icon mode on a light
+///| frame: an emoji in grays is mostly light, so faded to SPACE_ICON_EMOJI_REST it is pale there, and the frame's
+///| tertiary gray beside it far heavier (about two and a half times it, measured over the icons' boxes); a fifth of
+///| the frame's ink weighs as it does. (On a dark frame the same emoji is bright, and the tertiary gray already weighs
+///| with it.)
+pub let SPACE_ICON_REST_INK : Double = 0.20
 
 ///| How long a Space's icon takes to switch color/state in full-icon mode.
 pub let SPACE_ICON_MS : Double = 110.0
@@ -412,9 +419,22 @@ pub fn space_icon_active_ink(theme : proto::SpaceTheme, dark : Bool) -> Int64 {
   c
 }
 
-///| A Space's icon ink not active: the frame's tertiary gray, its secondary under the pointer.
+///| A Space's icon ink not active in full-icon mode, a glyph's or a dot's: what a faded emoji weighs beside it, in
+///| light SPACE_ICON_REST_INK of the frame's ink (it takes the frame's own tint), in dark the frame's tertiary gray;
+///| the frame's secondary under the pointer.
 pub fn space_icon_rest_ink(dark : Bool, hover : Double) -> Int64 {
-  shell_mix(shell_frame_ink_tertiary(dark), shell_frame_ink_secondary(dark), hover)
+  let rest = if dark {
+    shell_frame_ink_tertiary(true)
+  } else {
+    lg::alpha((shell_frame_ink(false) & 0xFFFFFF00L) | 0xFFL, SPACE_ICON_REST_INK)
+  }
+  shell_mix_rgba(rest, shell_frame_ink_secondary(dark), hover)
+}
+
+///| The ink of the dot a Space not active is drawn as in compact mode: the frame's tertiary gray (a 4.5pt dot, with
+///| no emoji beside it to weigh with).
+pub fn space_icon_dot_ink(dark : Bool) -> Int64 {
+  shell_frame_ink_tertiary(dark)
 }
 
 ///| The theme a Space's icon takes its color from: the active Space's as drawn now (an edit's preview included),
@@ -497,7 +517,9 @@ fn space_icons(
           fn() { "Space " + slot_sig.get().item.name },
           fn(_e) -> Unit { emit(ShellIntent::SelectSpace(slot_sig.untracked().item.id)) },
           fn(b : view::View, btn : headless::Button) -> Unit {
-            let hover_t = shell_fade_asym(b, fn() { btn.hovered() || btn.pressed() || btn.focus_shown() })
+            // (under the pointer, pressed, or with the keyboard on it: its ink deepens, and a glyph is no longer muted)
+            let lifted = fn() { btn.hovered() || btn.pressed() || btn.focus_shown() }
+            let hover_t = shell_fade_asym(b, lifted)
             // (a sweep brought the Space in already: its color/icon there at once, as the frame's)
             let on_t = shell_fade(b, is_active, duration_ms=SPACE_ICON_MS, instant_on=snapped, instant_off=snapped)
             // (compact mode independent per-slot elastic width + opacity/scale transition + click 2x dot pop)
@@ -632,7 +654,7 @@ fn space_icons(
                 if !act && l <= 0.0 {
                   space_icon_rest_ink(d, hover_t())
                 } else {
-                  shell_mix(space_icon_rest_ink(d, hover_t()), space_icon_active_ink(space_icon_theme(model, it, act), d), l)
+                  shell_mix_rgba(space_icon_rest_ink(d, hover_t()), space_icon_active_ink(space_icon_theme(model, it, act), d), l)
                 }
               }
             }
@@ -702,7 +724,7 @@ fn space_icons(
                         .points(view::Live::Is(false))
                         .scale(view::Live::By(fn() { dot_scale(dot) }))
                         .alpha(view::Live::By(fn() { dmath::clamp(1.0 - icon_reveal(dot), 0.0, 1.0) }))
-                        .ground(view::Live::By(fn() { space_icon_rest_ink(model.dark(), 0.0) }))
+                        .ground(view::Live::By(fn() { space_icon_dot_ink(model.dark()) }))
                       })
                     })
                     // (icon layer: centered in cell, full color, alpha = v, scale 0.7->1 in / 1->0.8 out, no blur)
@@ -733,6 +755,13 @@ fn space_icons(
                       .saturation(view::Live::By(fn() {
                         if compact() || shell_space_icon_glyph(icon_by()) is Some(_) { 1.0 } else { lit(m) }
                       }))
+                      // (in light a glyph not active is drawn in a fifth of the frame's ink, fainter on purpose than an
+                      // icon is asked to stand off its ground, and says so while it rests; in its Space's color, under
+                      // the pointer or the keyboard, and in dark, it is held to an icon's 3:1 as ever. An emoji says
+                      // nothing: it is no icon drawn in an ink)
+                      .muted_icon(view::Live::By(fn() {
+                        !compact() && !model.dark() && !is_active() && shell_space_icon_glyph(icon_by()) is Some(_) && !lifted()
+                      }))
                       // (an emoji's ink a gray, as never seen: its own colors are drawn)
                       shell_space_icon_mark(m, icon_by, size=IC_MD, color_by=fn() {
                         if shell_space_icon_glyph(icon_by()) is Some(_) { ink(m) } else { shell_frame_ink(model.dark()) }
@@ -759,9 +788,9 @@ fn space_icons(
                         let d = model.dark()
                         let rev = icon_reveal(dot)
                         if rev <= 0.0 {
-                          space_icon_rest_ink(d, 0.0)
+                          space_icon_dot_ink(d)
                         } else {
-                          shell_mix(space_icon_rest_ink(d, 0.0), ink(dot), rev)
+                          shell_mix(space_icon_dot_ink(d), ink(dot), rev)
                         }
                       } else {
                         ink(dot)
