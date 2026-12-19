@@ -683,6 +683,7 @@ printf '%s\\n' "$*" >> "$CXX_CALLS"
     fs.copyFileSync(path.join(rootDir, "ui/scripts/check-pr-budget.sh"), path.join(tmpRepo, "ui/scripts/check-pr-budget.sh"));
     fs.copyFileSync(path.join(rootDir, "ui/scripts/check_win_sdk_headers.py"), path.join(tmpRepo, "ui/scripts/check_win_sdk_headers.py"));
     fs.copyFileSync(path.join(rootDir, "ui/scripts/check_retired_name.py"), path.join(tmpRepo, "ui/scripts/check_retired_name.py"));
+    fs.copyFileSync(path.join(rootDir, "ui/scripts/check_contrast_workarounds.py"), path.join(tmpRepo, "ui/scripts/check_contrast_workarounds.py"));
     fs.copyFileSync(path.join(rootDir, "ui/scripts/fetch-deps.sh"), path.join(tmpRepo, "ui/scripts/fetch-deps.sh"));
     // fetch-deps.sh ends with deps-icons.sh: the offline empty pack here (ZAN_ICONS=invar), Central needs npm.
     for (const rel of ["ui/scripts/deps-icons.sh", "ui/scripts/gen_icon_pack.py", "ui/scripts/icon_map.txt", "ui/scripts/icon_pack_empty"]) {

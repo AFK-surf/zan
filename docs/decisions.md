@@ -42,7 +42,7 @@ Rules:
 ## ADR-003 — Standard Git patch queue replaces the JS patch applier
 
 - **Status**: Accepted · **Date**: 2026-12-12 · **Ref**: `544a7ad8` (#378), `30278dcd` (#662), `engine/patches/manifest.json`
-- **Decision**: Chromium changes live as domain-scoped `git diff --full-index` patches `engine/patches/NNNN-*.patch` (currently `0001`–`0013`), applied with `git apply` by `engine/scripts/patch-manifest.mjs`; the manifest declares the patch order and the full upstream write surface. Chromium rolls replay the queue with Git (`engine/scripts/roll-chromium.mjs`).
+- **Decision**: Chromium changes live as domain-scoped `git diff --full-index` patches `engine/patches/NNNN-*.patch` (ordered by `engine/patches/manifest.json`), applied with `git apply` by `engine/scripts/patch-manifest.mjs`; the manifest declares the patch order and the full upstream write surface. Chromium rolls replay the queue with Git (`engine/scripts/roll-chromium.mjs`).
 - **Why**: Standard, reviewable, all-or-nothing patches instead of string edits in `apply-patches.mjs`; rolls conflict in Git, not in a custom applier.
 - **Supersedes**: the node-entry applier `engine/scripts/apply-patches.mjs` (removed).
 - **Consequences**: Undeclared upstream writes fail `patch-manifest.mjs check` / `cold-check`. One patch per domain; keep logic in `engine/overlay/` and patches minimal.

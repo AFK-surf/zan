@@ -240,6 +240,8 @@ PID_CXX=$!
   fi
   # 4j. The retired UI framework's old name only where ui/scripts/retired-name-allowlist.json says why.
   python3 "$ROOT/ui/scripts/check_retired_name.py" "$ROOT"
+  # 4k. Filtering contrast_faults() in ui/packages/**/*_test.pion requires // INFRA-WORKAROUND(invar):
+  python3 "$ROOT/ui/scripts/check_contrast_workarounds.py" "$ROOT"
   echo "REDLINE_LINT_GATES_OK"
 ) > "$STAGE_DIR/lint.out" 2> "$STAGE_DIR/lint.err" &
 PID_LINT=$!

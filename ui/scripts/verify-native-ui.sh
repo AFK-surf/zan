@@ -143,7 +143,7 @@ mkdir -p "$GATE_TMP"
 # preserving deterministic output order (shell gates first, then auto-discovered tests).
 ROOT="$ROOT" CXX="$CXX_BIN" GATE_DIR="$GATE_DIR" TMPDIR="$GATE_TMP" \
 PR_BUDGET_BASE="$PR_BUDGET_BASE" SANITIZE_FLAGS_STR="${SANITIZE_FLAGS[*]:-}" python3 - <<'PY'
-import glob, os, subprocess, sys
+import glob, os, re, subprocess, sys
 from concurrent.futures import ThreadPoolExecutor
 
 root = os.environ["ROOT"]
@@ -169,16 +169,17 @@ extra_cc_srcs = {
     "profile_gate_test.cc": [f"{root}/engine/overlay/chrome/browser/ui/zan/zan_profile_gate.cc"],
     "peek_motion_policy_test.cc": [f"{root}/engine/overlay/chrome/browser/ui/zan/zan_peek_motion_policy.cc"],
 }
-extra_cc_libs = {
-    "arc_import_autofill_policy_test.cc": ["-lsqlite3"],
-    "arc_import_cookies_policy_test.cc": ["-lsqlite3"],
-    "arc_import_firefox_policy_test.cc": ["-lsqlite3"],
-    "arc_import_firefox_passwords_policy_test.cc": ["-lsqlite3"],
-    "arc_import_firefox_sitedata_policy_test.cc": ["-lsqlite3"],
-    "arc_import_localstorage_policy_test.cc": ["-lsqlite3"],
-    "arc_import_zen_policy_test.cc": ["-lsqlite3"],
-    "arc_import_safari_policy_test.cc": ["-lsqlite3", "-framework", "CoreFoundation"],
-} if sys.platform == "darwin" else {}
+def darwin_cc_libs(src_path):
+    if sys.platform != "darwin":
+        return []
+    with open(src_path, encoding="utf-8", errors="replace") as fh:
+        txt = fh.read()
+    libs = []
+    if re.search(r"^\s*#\s*include\s*<sqlite3\.h>", txt, re.M):
+        libs.append("-lsqlite3")
+    if re.search(r"^\s*#\s*include\s*<CoreFoundation/", txt, re.M):
+        libs.extend(["-framework", "CoreFoundation"])
+    return libs
 # Start the static shell gates and slowest harnesses first (matching ui/scripts/run_win_tests.py)
 # so they do not tail-run alone on one core after shorter tests finish.
 RUN_FIRST = (
@@ -208,7 +209,7 @@ for src in cc_tests:
     name = base[:-3]
     out_bin = os.path.join(gate_dir, name)
     srcs = [*extra_cc_srcs.get(base, []), src]
-    libs = extra_cc_libs.get(base, [])
+    libs = darwin_cc_libs(src)
     tasks.append((name, src, [CasBuild([*base_cxx, *srcs, *libs, "-o", out_bin], out_bin), [out_bin]], True))
 for script in py_tests:
     tasks.append((os.path.basename(script)[:-3], script, [[sys.executable, script]], True))
@@ -301,13 +302,16 @@ else
   # Drain all background jobs before removing scratch dirs, even on early failure.
   trap 'wait 2>/dev/null || true; rm -rf "$GATE_DIR" "$TMP_BIN" "$LEAK_BIN" "$SELF_DIR"' EXIT
 
-  # On macOS CI (--macos-only skips step 1b), run the real Chrome v10+v11 CommonCrypto+sqlite3 and localStorage fixture
-  # tests. They need none of the builds below, so they run beside them in bounded parallel (preserving exact flags and
-  # deterministic output order); they are drained before the leak measurement.
+  # On macOS CI (--macos-only skips step 1b), auto-discover and run all arc_import_*_test.cc harnesses
+  # (including real Chrome v10+v11 CommonCrypto+sqlite3, Safari CoreFoundation, and header-compat suites)
+  # plus all Darwin-gated *_test.py harnesses (mac_window_buttons, popup_host, popup_pointer, multiprofile_ux,
+  # zan_invar_bridge_lease) skipped or partially skipped on Linux --offline-only. They need none of the builds
+  # below, so they run beside them in bounded parallel (preserving exact flags and deterministic output order)
+  # and are drained before the leak measurement.
   ARC_IMPORT_PID=""
   if [ "$STEPS" = macos ]; then
     ROOT="$ROOT" CXX="${CXX:-clang++}" SELF_DIR="$SELF_DIR" python3 - <<'PY' >"$SELF_DIR/arc-import.out" 2>&1 &
-import os, subprocess, sys
+import glob, os, re, subprocess, sys
 from concurrent.futures import ThreadPoolExecutor
 
 root = os.environ["ROOT"]
@@ -320,29 +324,48 @@ base = [
     cxx, "-std=c++20", "-Wall", "-Wextra", "-Werror", "-Wunsafe-buffer-usage",
     "-fsanitize=address,undefined", "-fno-omit-frame-pointer", f"-I{root}/engine/overlay",
 ]
-suites = [
-    ("arc_import_autofill_policy_test", ["-lsqlite3"]),
-    ("arc_import_cookies_policy_test", ["-lsqlite3"]),
-    ("arc_import_localstorage_policy_test", ["-lsqlite3"]),
-    ("arc_import_indexeddb_policy_test", []),
-    ("arc_import_extdata_policy_test", []),
-    ("arc_import_firefox_policy_test", ["-lsqlite3"]),
-    ("arc_import_firefox_sitedata_policy_test", ["-lsqlite3"]),
-    ("arc_import_firefox_passwords_policy_test", ["-lsqlite3"]),
-    ("arc_import_site_permissions_policy_test", []),
-    ("arc_import_zen_policy_test", ["-lsqlite3"]),
-    ("arc_import_safari_policy_test", ["-lsqlite3", "-framework", "CoreFoundation"]),
-    ("arc_import_open_tabs_policy_test", []),
+DARWIN_PY_RE = re.compile(
+    r"""(?:sys\.platform\s*[!=]=\s*["']darwin["']"""
+    r"""|platform\.system\(\)\s*[!=]=\s*["']Darwin["']"""
+    r"""|sys_name\s*[!=]=\s*["']Darwin["'])"""
+)
+
+def darwin_cc_libs(src_path):
+    with open(src_path, encoding="utf-8", errors="replace") as fh:
+        txt = fh.read()
+    libs = []
+    if re.search(r"^\s*#\s*include\s*<sqlite3\.h>", txt, re.M):
+        libs.append("-lsqlite3")
+    if re.search(r"^\s*#\s*include\s*<CoreFoundation/", txt, re.M):
+        libs.extend(["-framework", "CoreFoundation"])
+    return libs
+
+cc_suites = [
+    ("cc", os.path.basename(src)[:-3], src, darwin_cc_libs(src))
+    for src in sorted(glob.glob(f"{root}/ui/scripts/arc_import_*_test.cc"))
 ]
+py_suites = []
+for script in sorted(glob.glob(f"{root}/ui/scripts/*_test.py")):
+    base_name = os.path.basename(script)
+    if base_name == "native_ci_test.py":
+        continue
+    with open(script, encoding="utf-8", errors="replace") as fh:
+        if DARWIN_PY_RE.search(fh.read()):
+            py_suites.append(("py", base_name[:-3], script, []))
+
+suites = cc_suites + py_suites
 
 def capture(cmd):
-    proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=180)
     return proc.returncode, proc.stdout or ""
 
 def run_one(item):
-    name, libs = item
+    kind, name, path, libs = item
+    if kind == "py":
+        rc, out = capture([sys.executable, path])
+        return name, rc, out
     out_bin = os.path.join(self_dir, name)
-    cmd = [*base, f"{root}/ui/scripts/{name}.cc", *libs, "-o", out_bin]
+    cmd = [*base, path, *libs, "-o", out_bin]
     rc, out, _ = cas_build(cmd, out_bin, run=capture)
     if rc != 0:
         return name, rc, out
@@ -350,8 +373,14 @@ def run_one(item):
     return name, rc2, out + out2
 
 workers = max(1, min(os.cpu_count() or 2, 3))
+indexed = list(enumerate(suites))
 with ThreadPoolExecutor(max_workers=workers) as pool:
-    results = list(pool.map(run_one, suites))
+    # Start the largest harnesses first so they do not tail-run alone on one core.
+    futures = {
+        idx: pool.submit(run_one, item)
+        for idx, item in sorted(indexed, key=lambda pair: -os.path.getsize(pair[1][2]))
+    }
+    results = [futures[idx].result() for idx in range(len(suites))]
 
 failed = False
 for name, rc, out in results:
@@ -363,6 +392,7 @@ for name, rc, out in results:
         failed = True
 if failed:
     sys.exit(1)
+print(f"MACOS_OFFLINE_TESTS_OK: {len(cc_suites)} arc_import C++ + {len(py_suites)} Darwin Python passed")
 PY
     ARC_IMPORT_PID=$!
   fi
@@ -522,7 +552,7 @@ PY
     wait "$ARC_IMPORT_PID" || ARC_IMPORT_RC=$?
     cat "$SELF_DIR/arc-import.out" 2>/dev/null || true
     if [ "$ARC_IMPORT_RC" != 0 ]; then
-      echo "ERROR: arc_import policy tests failed (exit $ARC_IMPORT_RC)" >&2
+      echo "ERROR: macOS offline tests failed (exit $ARC_IMPORT_RC)" >&2
       exit "$ARC_IMPORT_RC"
     fi
   fi

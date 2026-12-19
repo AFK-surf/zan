@@ -6023,12 +6023,8 @@ test "Settings About: Release Notes What's New opens changelog tab and the proje
     t.type_text("changelog")
     t.draw()
     debug_assert(has_drawn("Release") && has_drawn("Notes"), "About shows Release Notes row")
-    for fault in t.contrast_faults() {
-      debug_assert(
-        !fault.contains("Release") && !fault.contains("What's New"),
-        "new Settings About rows must have 0 text contrast faults in Light: " + fault,
-      )
-    }
+    let lf = t.contrast_faults()
+    debug_assert(lf.length() == 0, "Settings About Light contrast == 0: " + lf.join(" | "))
 
     // Direct About tab in Dark mode passes full contrast_faults == 0, and What's New dispatches createTab + overlayClose.
     lg::set_dark(Some(true))

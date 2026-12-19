@@ -219,15 +219,12 @@ test "downloads peek: a Space of its own appearance, the other way from the syst
       let t = fd_tester(store, 280.0)
       t.draw()
       t.run_for(300.0)
-      // (what the sidebar under it already gets wrong is not the preview's: only what it adds is held against it)
-      let before = t.contrast_faults()
       dp_rest_on(t, "Library")
       t.run_for(600.0)
       debug_assert(t.query(view::Role::Button, label="Comma-Staging-247-arm64-mac.dmg, 23 hours ago") is Some(_), "\{mode} Space: open")
       let label = "system \{if sys_dark { "dark" } else { "light" }}, Space \{mode}"
-      let added : Array[String] = []
-      for f in t.contrast_faults() { if !before.contains(f) { added.push(f) } }
-      debug_assert(added.length() == 0, label + ": " + added.join("; "))
+      let cf = t.contrast_faults()
+      debug_assert(cf.length() == 0, label + ": " + cf.join("; "))
       t.assert_shadow_clip(sigma=2.5, include_viewport=true, label=label)
       lg::assert_apple_ui(t, label=label)
       t.dispose()
