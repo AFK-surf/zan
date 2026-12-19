@@ -6,12 +6,14 @@ import path from "node:path";
 import test from "node:test";
 import {
   assertCleanZanEngineTree,
+  buildCompileCommand,
   buildManifestSnippet,
   collectPatchPaths,
   inferPrevEngineVersion,
   parseBuildArgs,
   readPatchSurface,
   resolveDeveloperDir,
+  resolveGitCachePath,
   restoreUnchangedMtimes,
   runMacHostBuild,
   shouldKeepDelta,
@@ -340,4 +342,204 @@ test("inferPrevEngineVersion returns empty string for non-standard tarball names
     existsSync: () => false,
   });
   assert.equal(opts.prevEngineVersion, "");
+});
+
+test("buildCompileCommand keeps autoninja by default and switches to siso REAPI cache mode when reapiAddress is set", () => {
+  const defaultOpts = parseBuildArgs(["--jobs", "10"], {
+    repoDir,
+    env: {},
+    homeDir: "/Users/alice",
+    cpuCount: 16,
+    existsSync: () => false,
+  });
+  assert.deepEqual(buildCompileCommand(defaultOpts, { existsSync: () => false }), {
+    bin: "nice",
+    args: ["-n", "10", "autoninja", "-j", "10", "-C", "out/Release", "chrome"],
+  });
+
+  // Loopback addresses auto-enable -reapi_insecure
+  for (const addr of ["127.0.0.1:9092", "localhost:9092", "[::1]:9092"]) {
+    const loopbackOpts = parseBuildArgs(["--jobs", "8", "--reapi-address", addr], {
+      repoDir,
+      env: {},
+      homeDir: "/Users/alice",
+      cpuCount: 16,
+      existsSync: () => false,
+    });
+    assert.equal(loopbackOpts.reapiInsecure, true);
+    assert.equal(loopbackOpts.reapiInstance, "default_instance");
+    assert.deepEqual(buildCompileCommand(loopbackOpts, { existsSync: () => false }), {
+      bin: "nice",
+      args: [
+        "-n",
+        "10",
+        "siso",
+        "ninja",
+        "-C",
+        "out/Release",
+        "-local_jobs",
+        "8",
+        `-reapi_address=${addr}`,
+        "-reapi_insecure",
+        "-reapi_instance=default_instance",
+        "-re_exec_enable=false",
+        "-re_cache_enable_read=true",
+        "-re_cache_enable_write=true",
+        "chrome",
+      ],
+    });
+  }
+
+  // Remote address defaults to TLS (no -reapi_insecure), prefers local cipd siso, and honors --reapi-read-only
+  const remoteOpts = parseBuildArgs(
+    [
+      "--chromium-src",
+      "/Volumes/work/chromium/src",
+      "--jobs",
+      "6",
+      "--reapi-address",
+      "cache.example.com:443",
+      "--reapi-instance",
+      "zan-prod",
+      "--reapi-read-only",
+    ],
+    { repoDir, env: {}, homeDir: "/Users/alice", cpuCount: 16, existsSync: () => false },
+  );
+  assert.equal(remoteOpts.reapiInsecure, false);
+  assert.equal(remoteOpts.reapiReadOnly, true);
+  const expectedSiso = path.join("/Volumes/work/chromium/src", "third_party", "siso", "cipd", "siso");
+  assert.deepEqual(buildCompileCommand(remoteOpts, { existsSync: (p) => p === expectedSiso }), {
+    bin: "nice",
+    args: [
+      "-n",
+      "10",
+      expectedSiso,
+      "ninja",
+      "-C",
+      "out/Release",
+      "-local_jobs",
+      "6",
+      "-reapi_address=cache.example.com:443",
+      "-reapi_instance=zan-prod",
+      "-re_exec_enable=false",
+      "-re_cache_enable_read=true",
+      "-re_cache_enable_write=false",
+      "chrome",
+    ],
+  });
+
+  // Env fallbacks: ZAN_REAPI_ADDRESS, ZAN_REAPI_INSTANCE, ZAN_REAPI_INSECURE=1
+  const envOpts = parseBuildArgs(["--dry-run"], {
+    repoDir,
+    env: {
+      ZAN_REAPI_ADDRESS: "cache.internal:9092",
+      ZAN_REAPI_INSTANCE: "ci-cache",
+      ZAN_REAPI_INSECURE: "1",
+    },
+    homeDir: "/Users/alice",
+    cpuCount: 8,
+    existsSync: () => false,
+  });
+  assert.equal(envOpts.reapiAddress, "cache.internal:9092");
+  assert.equal(envOpts.reapiInstance, "ci-cache");
+  assert.equal(envOpts.reapiInsecure, true);
+  const dry = runMacHostBuild(envOpts, { run: () => "", log: () => {}, existsSync: () => false });
+  assert.ok(
+    dry.plan.steps.includes(
+      "nice -n 10 siso ninja -C out/Release -local_jobs 8 -reapi_address=cache.internal:9092 -reapi_insecure -reapi_instance=ci-cache -re_exec_enable=false -re_cache_enable_read=true -re_cache_enable_write=true chrome",
+    ),
+  );
+});
+
+test("resolveGitCachePath preserves GIT_CACHE_PATH and falls back to ~/zan-git-cache when present", () => {
+  assert.equal(
+    resolveGitCachePath({
+      env: { GIT_CACHE_PATH: "/Volumes/ssd/git-cache" },
+      homeDir: "/Users/alice",
+      existsSync: () => true,
+    }),
+    "/Volumes/ssd/git-cache",
+  );
+  assert.equal(
+    resolveGitCachePath({
+      env: {},
+      homeDir: "/Users/alice",
+      existsSync: (p) => p === "/Users/alice/zan-git-cache",
+    }),
+    "/Users/alice/zan-git-cache",
+  );
+  assert.equal(
+    resolveGitCachePath({
+      env: {},
+      homeDir: "/Users/alice",
+      existsSync: () => false,
+    }),
+    "",
+  );
+});
+
+test("manifest-out writes manifest JSON to nested path and buildEnv forwards GIT_CACHE_PATH", (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "zan-mac-manifest-out-"));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const ver = fs.readFileSync(path.join(repoDir, "engine", "VERSION"), "utf8").trim();
+  const chromiumSrc = path.join(tmp, "chromium", "src");
+  const appDir = path.join(chromiumSrc, "out", "Release", "Chromium.app");
+  const fwDir = path.join(appDir, "Contents", "Frameworks", "Chromium Framework.framework", "Versions", ver);
+  fs.mkdirSync(path.join(appDir, "Contents", "MacOS"), { recursive: true });
+  fs.mkdirSync(fwDir, { recursive: true });
+  const writeExec = (p, body = "bin") => {
+    fs.mkdirSync(path.dirname(p), { recursive: true });
+    fs.writeFileSync(p, body);
+    fs.chmodSync(p, 0o755);
+  };
+  writeExec(path.join(appDir, "Contents", "MacOS", "Chromium"));
+  writeExec(path.join(fwDir, "Chromium Framework"));
+  for (const h of ["Chromium Helper", "Chromium Helper (GPU)", "Chromium Helper (Renderer)", "Chromium Helper (Alerts)"]) {
+    writeExec(path.join(fwDir, "Helpers", `${h}.app`, "Contents", "MacOS", h));
+  }
+  fs.writeFileSync(path.join(chromiumSrc, "out", "Release", "args.gn"), "enable_stripping = true\n");
+  const gitCacheDir = path.join(tmp, "zan-git-cache");
+  fs.mkdirSync(gitCacheDir, { recursive: true });
+
+  const outDir = path.join(tmp, "out");
+  const manifestOut = path.join(tmp, "nested", "dir", "darwin-arm64.json");
+  const opts = parseBuildArgs(
+    [
+      "--chromium-src",
+      chromiumSrc,
+      "--out-dir",
+      outDir,
+      "--manifest-out",
+      manifestOut,
+      "--engine-version",
+      "0.5.9-m160.0.8195.45",
+      "--skip-compile",
+    ],
+    { repoDir, env: {}, homeDir: tmp, cpuCount: 4, existsSync: fs.existsSync },
+  );
+  assert.equal(opts.gitCachePath, gitCacheDir);
+
+  let seenGitCacheEnv = "";
+  const res = runMacHostBuild(opts, {
+    run: (cmd, args, runOpts) => {
+      if (cmd === "git" && args.includes("status") && args.includes("--porcelain")) return "";
+      if (cmd === "git" && args.includes("rev-parse") && args.includes("HEAD")) {
+        return `${opts.expectedChromiumCommit}\n`;
+      }
+      if (cmd === "bash" && args[0].endsWith("package-mac.sh")) {
+        seenGitCacheEnv = runOpts?.env?.GIT_CACHE_PATH || "";
+        const rawTar = path.join(args[2], `zan-host-${args[3]}-darwin-arm64.tar.gz`);
+        execFileSync("tar", ["-C", path.dirname(args[1]), "-czf", rawTar, path.basename(args[1])]);
+        return "";
+      }
+      return execFileSync(cmd, args, runOpts);
+    },
+    log: () => {},
+    computeTreeSha256: () => "c".repeat(64),
+  });
+
+  assert.equal(seenGitCacheEnv, gitCacheDir);
+  assert.equal(res.manifestOut, manifestOut);
+  assert.equal(fs.existsSync(manifestOut), true);
+  assert.deepEqual(JSON.parse(fs.readFileSync(manifestOut, "utf8")), res.snippet);
 });
