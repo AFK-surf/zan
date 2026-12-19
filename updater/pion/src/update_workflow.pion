@@ -3,6 +3,7 @@ import "fs"
 import "fs_ops"
 import "ioerr"
 import "os"
+import "proc"
 import "rand"
 import "time"
 
@@ -116,10 +117,46 @@ fn fetch_update_envelope(w : World, ctx : UpdateContext) -> Result[FetchedEnvelo
   if ctx.base_urls.is_empty() { fetch_latest_envelope(w) } else { fetch_latest_envelope(w, base_urls=ctx.base_urls) }
 }
 
+fn download_progress_reporter(
+  w : World, ctx : UpdateContext, effective : String, version : String, layer : String,
+  mac : Bool = false,
+) -> (Int64, Int64) -> Unit {
+  let mut last_ms = -1000L
+  let mut last_done = -1L
+  fn(done : Int64, size : Int64) -> Unit {
+    let now_ms = proc::monotonic_ms(w)
+    let finished = size > 0L && done == size
+    let reset = done < last_done
+    if !finished && !reset && last_done >= 0L && now_ms - last_ms < 400L { return }
+    last_ms = now_ms
+    last_done = done
+    if mac {
+      let _ = with_apply_lock(w, ctx.user_data, fn() -> Result[Unit, String] {
+        if mac_already_installed(w, ctx, version)? { return Ok(()) }
+        write_workflow_status(w, ctx, effective, UpdateState::Downloading,
+          version=version, layer=layer, downloaded=done, total=size)
+      }, retries=0, busy=Some(()))
+    } else {
+      let _ = write_workflow_status(w, ctx, effective, UpdateState::Downloading,
+        version=version, layer=layer, downloaded=done, total=size)
+    }
+  }
+}
+
+fn record_check_completed(w : World, ctx : UpdateContext, state : ClientState) -> Unit {
+  match format_updater_time(ctx.now) {
+    Ok(checked_at) => {
+      let next = ClientState::{ ..state, last_check_at: checked_at }
+      let _ = mac_write_json(update_state_file(ctx.user_data), marshal_client_state(next))
+    }
+    Err(_) => ()
+  }
+}
+
 fn verified_release_for_update(
   w : World, ctx : UpdateContext, previous : ClientState,
   fetch : (World, UpdateContext) -> Result[FetchedEnvelope, String],
-) -> Result[(FetchedEnvelope, VerifiedManifest), String] {
+) -> Result[(FetchedEnvelope, VerifiedManifest, ClientState), String] {
   let envelope = fetch(w, ctx)?
   let published = previous.high_water_published_at
   let watermark = Watermark::{
@@ -133,10 +170,10 @@ fn verified_release_for_update(
     high_water_version: verified.manifest.version,
     high_water_published_at: format_updater_time(parse_rfc3339(verified.manifest.published_at)?.secs)?,
     revoked_key_ids: verified.revoked_key_ids,
-    last_check_at: format_updater_time(ctx.now)?,
+    last_check_at: previous.last_check_at,
   }
   mac_write_json(update_state_file(ctx.user_data), marshal_client_state(state))?
-  Ok((envelope, verified))
+  Ok((envelope, verified, state))
 }
 
 fn normalized_running_bundle(w : World, ctx : UpdateContext) -> String {
@@ -167,7 +204,10 @@ fn stage_selected_bundle(
   artifact : PlatformArtifact, payload : UpdatePayload,
 ) -> Result[Option[PendingAppUpdate], String] {
   if !mac_stage_progress(w, ctx, release.version, effective, payload, UpdateState::Downloading)? { return Ok(None) }
-  let downloaded = download_verified_artifact(w, fetched_base, payload.url, payload.sha, payload.size)?
+  let fallback = artifact_fallback_bases(ctx.base_urls, fetched_base)
+  let progress = download_progress_reporter(w, ctx, effective, release.version, payload.method, mac=true)
+  let downloaded = download_verified_artifact(w, fetched_base, payload.url, payload.sha, payload.size,
+    on_progress=Some(progress), fallback_bases=fallback)?
   let parent = mac_staging_root(ctx.user_data)
   let result = stage_downloaded_bundle(w, ctx, release, effective, artifact, payload, parent, downloaded)
   let _ = fs::remove_file(w, downloaded)
@@ -303,7 +343,7 @@ fn check_and_stage_release(
 ) -> Result[Option[PendingAppUpdate], String] {
   let previous = load_updater_state(w, ctx.user_data)?
   write_workflow_status(w, ctx, ctx.bundle.version, UpdateState::Checking)?
-  let (envelope, verified) = match verified_release_for_update(w, ctx, previous, fetch) {
+  let (envelope, verified, saved_state) = match verified_release_for_update(w, ctx, previous, fetch) {
     Ok(value) => value
     Err(error) => {
       if error.starts_with("ERR_MANIFEST_EXPIRED") {
@@ -317,7 +357,10 @@ fn check_and_stage_release(
   let effective = ctx.bundle.version
   if machine {
     return match machine_check(w, ctx, envelope, release, effective, previous.device_bucket) {
-      Ok(value) => Ok(value)
+      Ok(value) => {
+        record_check_completed(w, ctx, saved_state)
+        Ok(value)
+      }
       Err(error) => workflow_failure(w, ctx, effective, error, version=release.version)
     }
   }
@@ -325,9 +368,14 @@ fn check_and_stage_release(
     Err(error) => workflow_failure(w, ctx, effective, error)
     Ok(ReleasePlan::NoUpdate(message)) => {
       write_workflow_status(w, ctx, effective, UpdateState::UpToDate, message=message)?
+      record_check_completed(w, ctx, saved_state)
       Ok(None)
     }
-    Ok(ReleasePlan::Binary(artifact, delta)) => stage_binary_release(w, ctx, release, envelope.base_url, effective, artifact, delta)
+    Ok(ReleasePlan::Binary(artifact, delta)) => {
+      let result = stage_binary_release(w, ctx, release, envelope.base_url, effective, artifact, delta)
+      if result.is_ok() { record_check_completed(w, ctx, saved_state) }
+      result
+    }
   }
 }
 

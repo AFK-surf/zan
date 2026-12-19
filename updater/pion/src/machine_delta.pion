@@ -55,6 +55,7 @@ fn machine_swap_files(
   w : World, root : String, names : Array[String],
   commit : () -> Result[Unit, String], rename_file : (String, String) -> Result[Unit, String],
   prepared : String = "",
+  undo_file : Option[(String, String) -> Result[Unit, String]] = None,
 ) -> Result[Unit, (Bool, String)] {
   let moves : Array[(String, String)] = []
   let advance = fn(src : String, dst : String) -> Result[Unit, String] {
@@ -81,12 +82,16 @@ fn machine_swap_files(
   }
   let result = install()
   if result is Err(reason) {
+    let undo_move = match undo_file {
+      Some(f) => f
+      None => rename_file
+    }
     let errors : Array[String] = []
     let mut i = moves.length()
     while i > 0 {
       i = i - 1
       let (src, dst) = moves[i]
-      if rename_file(dst, src) is Err(e) { errors.push(e) }
+      if undo_move(dst, src) is Err(e) { errors.push(e) }
     }
     if !errors.is_empty() {
       return Err((false, "rollback failed: " + errors.join(", ") + " after " + reason + ". Run Zan Setup to repair."))
@@ -213,7 +218,7 @@ fn machine_activate_delta(
   let app = path_join(root, MACHINE_APP_DIR_NAME)
   let guard_code = machine_delta_guard(w, root)?
   if guard_code != 0 { return Ok(guard_code) }
-  if win_app_busy(w, app) { return machine_exit(w, 3, "Zan is running") }
+  if !win_wait_app_idle(w, app, timeout_ms=15000) { return machine_exit(w, 3, "Zan is running") }
   let base = match machine_delta_base(w, app, d) {
     Ok(tree) => tree
     Err(error) => return machine_exit(w, 15, error)
@@ -235,13 +240,29 @@ fn machine_activate_delta(
     Err(error) => return abandon(15, error)
     Ok(prepared) => prepared
   }
-  if win_app_busy(w, app) { return abandon(3, "Zan is running") }
+  if !win_wait_app_idle(w, app, timeout_ms=5000) { return abandon(3, "Zan is running") }
   let commit = fn() -> Result[Unit, String] { machine_register_update(reg, version, kb) }
+  let mut swap_busy = false
   let rename_file = fn(src : String, dst : String) -> Result[Unit, String] {
-    win_result(win_ops::move_file_ex(src, dst, false, false))
+    match win_move_file_retry(w, src, dst, timeout_ms=5000) {
+      Ok(_) => Ok(())
+      Err((busy, msg)) => {
+        if busy { swap_busy = true }
+        Err(msg)
+      }
+    }
   }
-  match machine_swap_files(w, root, names, commit, rename_file) {
-    Err((true, reason)) => return abandon(15, reason)
+  let undo_file = fn(src : String, dst : String) -> Result[Unit, String] {
+    match win_move_file_retry(w, src, dst, timeout_ms=5000) {
+      Ok(_) => Ok(())
+      Err((_, msg)) => Err(msg)
+    }
+  }
+  match machine_swap_files(w, root, names, commit, rename_file, undo_file=Some(undo_file)) {
+    Err((true, reason)) => {
+      if swap_busy || win_app_busy(w, app) { return abandon(3, "Zan is running: " + reason) }
+      return abandon(15, reason)
+    }
     Err((false, reason)) => return machine_exit(w, 15, reason)
     Ok(_) => ()
   }
@@ -268,7 +289,7 @@ fn machine_private_delta(
   machine_private_copy(w, file, patch, machine_delta_payload(d))?
   // The private copy did not hold the installer mutex. Reclassify before
   // mutating anything and keep it through the final receipt.
-  let result = machine_with_mutex(cfg.mutex, fn() -> Result[Int, String] {
+  let result = machine_with_mutex_wait(w, cfg.mutex, 5000, fn() -> Result[Int, String] {
     let state = machine_protected_state(w, cfg.root)?
     let version = next.high_water_version
     match machine_plan(state, version, artifact.installer.sha256, high) {

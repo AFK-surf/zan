@@ -2,6 +2,7 @@
 import "crypto"
 import "fs"
 import "os"
+import "proc"
 import "win_ops"
 
 let MAX_MACHINE_SETUP : Int64 = 536870912L
@@ -9,6 +10,48 @@ let MACHINE_INSTALL_MUTEX : String = "Global\\ZanMachineInstallerLock"
 
 fn win_result[T](value : Result[T, win_ops::WinOpsError]) -> Result[T, String] {
   match value { Ok(v) => Ok(v), Err(e) => Err(e.message()) }
+}
+
+fn win_is_sharing_move_error(e : win_ops::WinOpsError) -> Bool {
+  match e {
+    win_ops::WinOpsError::OsError(code, _) => code == 32L || code == 33L
+    _ => false
+  }
+}
+
+fn win_is_retryable_move_error(e : win_ops::WinOpsError) -> Bool {
+  match e {
+    win_ops::WinOpsError::OsError(code, _) => code == 5L || code == 32L || code == 33L
+    _ => false
+  }
+}
+
+fn win_move_file_retry_with(
+  w : World, timeout_ms : Int, cancelled : () -> Bool,
+  move_once : () -> Result[Unit, win_ops::WinOpsError],
+) -> Result[Unit, (Bool, String)] {
+  let deadline = proc::monotonic_ms(w) + timeout_ms.to_int64()
+  while true {
+    match move_once() {
+      Ok(_) => return Ok(())
+      Err(e) => {
+        if !win_is_retryable_move_error(e) { return Err((false, e.message())) }
+        if cancelled() || proc::monotonic_ms(w) >= deadline {
+          return Err((win_is_sharing_move_error(e), e.message()))
+        }
+        sleep_ms(w, 150)
+      }
+    }
+  }
+  Err((false, "move failed"))
+}
+
+fn win_move_file_retry(
+  w : World, src : String, dst : String, timeout_ms : Int = 5000, cancelled : () -> Bool = fn() { false },
+) -> Result[Unit, (Bool, String)] {
+  win_move_file_retry_with(w, timeout_ms, cancelled, fn() {
+    win_ops::move_file_ex(src, dst, false, false)
+  })
 }
 
 fn machine_root() -> Result[String, String] {

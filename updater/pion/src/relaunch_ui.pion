@@ -31,10 +31,14 @@ pub fn relaunch_ui_program(w : World) -> String {
 
 /// What the window says of a failed apply (its title: the update did not finish).
 fn relaunch_ui_failure(apply_error : String) -> String {
-  if apply_error.contains("exit 1223") || apply_error.contains("cancelled") {
+  if win_apply_exit_is(apply_error, 1223) || apply_error.contains("cancelled") {
     "Administrator approval was cancelled." + RELAUNCH_REOPENS
-  } else if apply_error.contains("exit 3") || apply_error.contains("still running") {
+  } else if win_apply_exit_is(apply_error, 3) || apply_error.contains("still running") {
     "Another Zan window is still open." + RELAUNCH_REOPENS
+  } else if win_apply_exit_is(apply_error, 4) {
+    "Another Zan installer is busy." + RELAUNCH_REOPENS
+  } else if win_apply_exit_is(apply_error, 17) {
+    "This update conflicts with the installed version." + RELAUNCH_REOPENS
   } else {
     "Zan couldn’t replace its files." + RELAUNCH_REOPENS
   }

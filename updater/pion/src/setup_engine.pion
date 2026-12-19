@@ -60,7 +60,9 @@ fn setup_candidate(state : MachineState, version : String, sha : String, silent 
 }
 
 fn setup_idle(w : World, engine : SetupEngine) -> Result[Unit, String] {
-  if engine.machine && win_app_busy(w, path_join(engine.root, MACHINE_APP_DIR_NAME)) {
+  if engine.machine && !win_wait_app_idle(w, path_join(engine.root, MACHINE_APP_DIR_NAME),
+    timeout_ms=15000, cancelled=engine.pipe.cancelled) {
+    if engine.pipe.cancelled() { return setup_fail(engine, 1, "cancelled") }
     return setup_fail(engine, 3, "Zan is running")
   }
   Ok(())
@@ -174,14 +176,38 @@ fn setup_install_open(
     setup_emit(engine.pipe, SetupEvent::Progress(94, "Registering Windows integration", "Shortcuts and registration"))?
     setup_register(shell, root, t.version, engine.machine, t.uncompressed / 1024L, engine.desktop)
   }
+  let mut swap_busy = false
   let rename_file = fn(src : String, dst : String) -> Result[Unit, String] {
-    if os::is_windows() { win_result(win_ops::move_file_ex(src, dst, false, false)) } else { io_result(fs::rename_noreplace(w, src, dst)) }
+    if os::is_windows() {
+      match win_move_file_retry(w, src, dst, timeout_ms=5000, cancelled=engine.pipe.cancelled) {
+        Ok(_) => Ok(())
+        Err((busy, msg)) => {
+          if busy { swap_busy = true }
+          Err(msg)
+        }
+      }
+    } else {
+      io_result(fs::rename_noreplace(w, src, dst))
+    }
+  }
+  let undo_file = fn(src : String, dst : String) -> Result[Unit, String] {
+    if os::is_windows() {
+      match win_move_file_retry(w, src, dst, timeout_ms=5000) {
+        Ok(_) => Ok(())
+        Err((_, msg)) => Err(msg)
+      }
+    } else {
+      io_result(fs::rename_noreplace(w, src, dst))
+    }
   }
   let result = match setup_prepare(w, engine, file, t, prepared, previous) {
     Err(e) => Err((true, e))
-    Ok(names) => machine_swap_files(w, root, names, commit, rename_file, prepared=if engine.machine { "" } else { prepared })
+    Ok(names) => machine_swap_files(w, root, names, commit, rename_file,
+      prepared=if engine.machine { "" } else { prepared }, undo_file=Some(undo_file))
   }
   if result is Err((restored, reason)) {
+    if restored && engine.machine && !engine.pipe.cancelled() &&
+    (swap_busy || win_app_busy(w, path_join(root, MACHINE_APP_DIR_NAME))) { engine.code = 3 }
     // A failed undo needs its original backups and staging marker for repair.
     if restored && abandon() is Err(e) { return Err(reason + ", cleanup failed: " + e) }
     return Err(reason)

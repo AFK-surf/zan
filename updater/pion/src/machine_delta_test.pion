@@ -199,3 +199,179 @@ test "Windows signed machine delta checks the private patch and publisher, rotat
   must_ok(win_result(win_ops::reg_delete_tree(reg.hive, reg.key)))
   must_ok(io_result(fs::remove_all(w, dir)))
 }
+
+test "machine exit classification, busy move errors and failed pending retirement" (w : World) {
+  for code in [0, 3, 4, 5, 1223] {
+    debug_assert(!machine_should_retire_pending_on_exit(code), "keep pending for exit " + code.to_string())
+  }
+  for code in [1, 2, 12, 13, 14, 15, 16, 17, 23] {
+    debug_assert(machine_should_retire_pending_on_exit(code), "retire pending for exit " + code.to_string())
+  }
+  for code in [5L, 32L, 33L] {
+    debug_assert(win_is_retryable_move_error(win_ops::WinOpsError::OsError(code, "retry")), "retryable code " + code.to_string())
+  }
+  debug_assert(!win_is_sharing_move_error(win_ops::WinOpsError::OsError(5L, "denied")), "access denied is not sharing conflict")
+  for code in [32L, 33L] {
+    debug_assert(win_is_sharing_move_error(win_ops::WinOpsError::OsError(code, "sharing")), "sharing code " + code.to_string())
+  }
+  for err in [
+    win_ops::WinOpsError::OsError(2L, "missing"),
+    win_ops::WinOpsError::OsError(80L, "exists"),
+    win_ops::WinOpsError::OsError(183L, "already exists"),
+    win_ops::WinOpsError::Unsupported,
+    win_ops::WinOpsError::UnsafeAcl("acl"),
+  ] {
+    debug_assert(!win_is_retryable_move_error(err), "non-retryable error: " + err.message())
+    debug_assert(!win_is_sharing_move_error(err), "non-sharing error: " + err.message())
+  }
+  let mut transient_tries = 0
+  let transient_ok = win_move_file_retry_with(w, 2000, fn() { false }, fn() {
+    transient_tries = transient_tries + 1
+    if transient_tries == 1 { Err(win_ops::WinOpsError::OsError(5L, "transient denied")) } else { Ok(()) }
+  })
+  debug_assert(transient_ok is Ok(()) && transient_tries == 2, "transient access denied retries and succeeds")
+  let mut denied_tries = 0
+  let persistent_denied = win_move_file_retry_with(w, 100, fn() { false }, fn() {
+    denied_tries = denied_tries + 1
+    Err(win_ops::WinOpsError::OsError(5L, "persistent denied"))
+  })
+  debug_assert(persistent_denied is Err((false, _)) && denied_tries >= 1, "persistent access denied is not misclassified as sharing busy")
+  let persistent_sharing = win_move_file_retry_with(w, 100, fn() { false }, fn() {
+    Err(win_ops::WinOpsError::OsError(32L, "sharing violation"))
+  })
+  debug_assert(persistent_sharing is Err((true, _)), "persistent sharing violation remains busy=true")
+  let root = mk_tmp(w, "machine-retire")
+  let data = path_join(root, "profile")
+  let (patch, env) = must_ok(machine_paths(data, "0.5.9", from="0.5.8"))
+  must_ok(io_result(fs::create_dir_all(w, path_dir(patch))))
+  write_fake(w, patch, "delta-bytes")
+  write_fake(w, env, "{}")
+  let state = ClientState::{
+    high_water_version: "0.5.9", high_water_published_at: "2026-12-19T00:00:00Z",
+    revoked_key_ids: ["old-key"], device_bucket: 42L, last_check_at: "2026-12-19T01:00:00Z",
+  }
+  must_ok(mac_write_json(update_state_file(data), marshal_client_state(state)))
+  let pending = PendingAppUpdate::{
+    version: "0.5.9", from_version: "0.5.8", delta_from_version: "0.5.8", engine_version: "m160",
+    tree_sha256: sha_repeat("a"), staged_path: patch, install_path: root, running_bundle_path: "",
+    method: "installer", installer_sha256: sha_repeat("b"), envelope_path: env,
+    downloaded_bytes: 11L, full_archive_bytes: 100L, ready_at: "2026-12-19T01:00:00Z",
+    swapped: false, resume: false,
+  }
+  must_ok(mac_write_json(mac_pending_path(data), marshal_pending_app_update(pending)))
+  let other = PendingAppUpdate::{ ..pending, installer_sha256: sha_repeat("c") }
+  machine_retire_failed_pending(w, data, other)
+  debug_assert(fs::lstat(w, mac_pending_path(data)).is_ok() && fs::lstat(w, patch).is_ok() && fs::lstat(w, env).is_ok(),
+    "do not retire concurrently replaced pending offer")
+  let untouched = must_ok(parse_client_state(must_ok(read_text(w, update_state_file(data)))))
+  debug_assert(untouched.last_check_at == state.last_check_at, "keep lastCheckAt when offer changed")
+  let refreshed = PendingAppUpdate::{ ..pending, ready_at: "2026-12-19T02:00:00Z" }
+  must_ok(mac_write_json(mac_pending_path(data), marshal_pending_app_update(refreshed)))
+  machine_retire_failed_pending(w, data, pending)
+  debug_assert(fs::lstat(w, mac_pending_path(data)).is_err() && fs::lstat(w, patch).is_err() && fs::lstat(w, env).is_err(),
+    "retire matching failed pending offer even after ready_at refresh")
+  machine_record_delta_result(data, pending.installer_sha256, 15)
+  debug_assert(machine_delta_failed(w, data, pending.installer_sha256), "failed-delta recorded and detected")
+  debug_assert(!machine_delta_failed(w, data, other.installer_sha256), "different delta hash unaffected")
+  let cleared = must_ok(parse_client_state(must_ok(read_text(w, update_state_file(data)))))
+  debug_assert(cleared.last_check_at == "", "clear lastCheckAt so background check retries")
+  debug_assert(cleared.high_water_version == state.high_water_version &&
+    cleared.high_water_published_at == state.high_water_published_at &&
+    cleared.revoked_key_ids == state.revoked_key_ids &&
+    cleared.device_bucket == state.device_bucket, "preserve watermark, revocations and rollout bucket")
+  let _ = fs::remove_all(w, root)
+}
+
+test "machine_swap_files uses dedicated undo_file so rollback retries ignore forward cancellation" (w : World) {
+  let root = mk_tmp(w, "swap-undo-retry")
+  let names = [MACHINE_APP_DIR_NAME, "ZanLauncher.exe"]
+  write_fake(w, path_join(root, "Application/chrome.exe"), "old-app")
+  write_fake(w, path_join(root, "Application.staging/chrome.exe"), "new-app")
+  write_fake(w, path_join(root, "ZanLauncher.exe"), "old-launcher")
+  write_fake(w, path_join(root, "ZanLauncher.exe.new"), "new-launcher")
+  let before = must_ok(scan_bundle_tree(w, root, "win32-x64")).sha256
+  let mut fwd_calls = 0
+  let mut undo_calls = 0
+  let mut cancelled = false
+  let rename_file = fn(src : String, dst : String) -> Result[Unit, String] {
+    fwd_calls = fwd_calls + 1
+    if fwd_calls == 2 {
+      cancelled = true
+      return Err("cancelled")
+    }
+    io_result(fs::rename_noreplace(w, src, dst))
+  }
+  let undo_file = fn(src : String, dst : String) -> Result[Unit, String] {
+    debug_assert(cancelled, "undo runs after cancellation")
+    undo_calls = undo_calls + 1
+    let mut tries = 0
+    match win_move_file_retry_with(w, 2000, fn() { false }, fn() {
+      tries = tries + 1
+      if undo_calls == 1 && tries == 1 { return Err(win_ops::WinOpsError::OsError(32L, "transient rollback busy")) }
+      match fs::rename_noreplace(w, src, dst) {
+        Ok(_) => Ok(())
+        Err(e) => Err(win_ops::WinOpsError::OsError(2L, e.message))
+      }
+    }) {
+      Ok(_) => Ok(())
+      Err((_, msg)) => Err(msg)
+    }
+  }
+  let outcome = machine_swap_files(w, root, names, fn() { Ok(()) }, rename_file, undo_file=Some(undo_file))
+  debug_assert(outcome is Err((true, "cancelled")), "rollback succeeded cleanly despite transient busy")
+  debug_assert(undo_calls == 1, "undo callback used for reverse move")
+  debug_assert(must_ok(scan_bundle_tree(w, root, "win32-x64")).sha256 == before, "tree fully restored")
+  let _ = fs::remove_all(w, root)
+}
+
+test "Windows retries transient busy file, app idle and mutex locks" (w : World) {
+  if !os::is_windows() { return }
+  let root = mk_tmp(w, "win-retry")
+  let locked_app = path_join(root, "chrome.exe")
+  write_fake(w, locked_app, "app")
+  let ready = path_join(root, "app.ready")
+  let script = "$f=[IO.File]::Open('" + locked_app.replace("'", "''") + "','Open','ReadWrite','None');" +
+  "Set-Content -Path '" + ready.replace("'", "''") + "' -Value '1';Start-Sleep -Milliseconds 450;$f.Close()"
+  let holder = must_ok(io_result(proc::start(w, ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script], proc::spawn_options())))
+  let wait_ready = proc::monotonic_ms(w) + 5000L
+  while fs::lstat(w, ready).is_err() && proc::monotonic_ms(w) < wait_ready { sleep_ms(w, 20) }
+  debug_assert(fs::lstat(w, ready).is_ok(), "app lock held")
+  debug_assert(!win_wait_app_idle(w, root, timeout_ms=100), "short timeout reports busy")
+  debug_assert(win_wait_app_idle(w, root, timeout_ms=4000), "wait succeeds once handle closes")
+  let _ = proc::child_wait(w, holder)
+  proc::child_close(w, holder)
+
+  let src = path_join(root, "src.txt")
+  let dst = path_join(root, "dst.txt")
+  let move_ready = path_join(root, "move.ready")
+  write_fake(w, src, "payload")
+  let mscript = "$f=[IO.File]::Open('" + src.replace("'", "''") + "','Open','ReadWrite','None');" +
+  "Set-Content -Path '" + move_ready.replace("'", "''") + "' -Value '1';Start-Sleep -Milliseconds 450;$f.Close()"
+  let mholder = must_ok(io_result(proc::start(w, ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", mscript], proc::spawn_options())))
+  let wait_move = proc::monotonic_ms(w) + 5000L
+  while fs::lstat(w, move_ready).is_err() && proc::monotonic_ms(w) < wait_move { sleep_ms(w, 20) }
+  debug_assert(fs::lstat(w, move_ready).is_ok(), "source lock held")
+  debug_assert(win_move_file_retry(w, src, dst, timeout_ms=100) is Err((true, _)), "busy move reports busy=true")
+  must_ok(match win_move_file_retry(w, src, dst, timeout_ms=4000) {
+    Ok(_) => Ok(())
+    Err((_, msg)) => Err(msg)
+  })
+  debug_assert(must_ok(read_text(w, dst)) == "payload", "retried move succeeded")
+  let _ = proc::child_wait(w, mholder)
+  proc::child_close(w, mholder)
+
+  let id = must_ok(io_result(rand::random_hex(w, 12)))
+  let mutex = "Local\\ZanRetryTest-" + id
+  let mx_ready = path_join(root, "mx.ready")
+  let xscript = "$m=[Threading.Mutex]::new($false,'" + mutex + "');[void]$m.WaitOne();" +
+  "Set-Content -Path '" + mx_ready.replace("'", "''") + "' -Value '1';Start-Sleep -Milliseconds 450;$m.ReleaseMutex();$m.Dispose()"
+  let xholder = must_ok(io_result(proc::start(w, ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", xscript], proc::spawn_options())))
+  let wait_mx = proc::monotonic_ms(w) + 5000L
+  while fs::lstat(w, mx_ready).is_err() && proc::monotonic_ms(w) < wait_mx { sleep_ms(w, 20) }
+  debug_assert(fs::lstat(w, mx_ready).is_ok(), "mutex held")
+  debug_assert(must_ok(machine_with_mutex_wait(w, mutex, 100, fn() { Ok(1) })) is None, "short mutex wait returns None")
+  debug_assert(must_ok(machine_with_mutex_wait(w, mutex, 4000, fn() { Ok(42) })) == Some(42), "mutex wait acquires after release")
+  let _ = proc::child_wait(w, xholder)
+  proc::child_close(w, xholder)
+  let _ = fs::remove_all(w, root)
+}

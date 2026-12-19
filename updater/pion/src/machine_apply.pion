@@ -42,6 +42,27 @@ fn machine_with_mutex[T](name : String, action : () -> Result[T, String]) -> Res
   Ok(Some(result?))
 }
 
+fn machine_with_mutex_wait[T](
+  w : World, name : String, timeout_ms : Int, action : () -> Result[T, String],
+  cancelled : () -> Bool = fn() { false },
+) -> Result[Option[T], String] {
+  let deadline = proc::monotonic_ms(w) + timeout_ms.to_int64()
+  while true {
+    match win_result(win_ops::NamedMutex::try_acquire(name))? {
+      Some(lock) => {
+        let result = action()
+        let _ = lock.release()
+        return Ok(Some(result?))
+      }
+      None => {
+        if cancelled() || proc::monotonic_ms(w) >= deadline { return Ok(None) }
+        sleep_ms(w, 150)
+      }
+    }
+  }
+  Ok(None)
+}
+
 fn machine_receipt(w : World, cfg : MachineApply, path : String, mark : Watermark) -> Result[Unit, String] {
   if !machine_complete(machine_protected_state(w, cfg.root)?, mark.high_water_version) {
     return Err("machine installation incomplete after Setup")
@@ -80,7 +101,7 @@ fn machine_apply_locked(
   let next = Watermark::{
     ..revoked, high_water_version: release.version, high_water_published_at: format_updater_time(parse_rfc3339(release.published_at)?.secs)?,
   }
-  let decision = machine_with_mutex(cfg.mutex, fn() -> Result[(MachinePlan, MachineState), String] {
+  let decision = machine_with_mutex_wait(w, cfg.mutex, 5000, fn() -> Result[(MachinePlan, MachineState), String] {
     let state = machine_protected_state(w, cfg.root)?
     let plan = machine_plan(state, release.version, payload.sha256, mark.high_water_version)
     if plan is MachinePlan::Receipt { machine_receipt(w, cfg, path, next)? }
