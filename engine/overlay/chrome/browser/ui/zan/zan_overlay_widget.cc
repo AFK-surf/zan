@@ -862,8 +862,11 @@ bool ZanOverlayWidget::ShowFromHost(const std::string& intent,
                          intent == "settings" || space_theme)
                             ? intent
                             : std::string("command"));
+  // (Settings pages the Zan Menu and the macOS menu bar open directly)
   request.Set("scope", (scope == "tabs" || scope == "about" ||
-                        scope == "import")
+                        scope == "import" || scope == "shortcuts" ||
+                        scope == "spaces" || scope == "profiles" ||
+                        scope == "boosts" || scope == "general")
                            ? scope
                            : std::string("all"));
   if (!initial_query.empty()) {

@@ -684,3 +684,24 @@ test "app menu Keyboard Shortcuts reaches Settings › Shortcuts on a host that 
     }
   })
 }
+
+test "Settings opened at `spaces`, `boosts`, `profiles` and `general` (the menus' direct rows) land on that page on the first frame; a private window's `profiles` lands on General" {
+  with_zan_test_globals(fn() {
+    let mut id = 18930
+    for c in [("spaces", "Spaces", false), ("boosts", "Boosts", false), ("profiles", "Profiles", false), ("general", "General", false), ("profiles", "General", true)] {
+      let (asked, page, private) = c
+      id += 1
+      let store = SidebarStore::new(id, fn(_, _) { () }, fn(_, _, _, _) { () })
+      let raw = about_snapshot(false, "up-to-date", ov_scope=asked, seq=1, open=true)
+      let snap = if private { "{\"isOffTheRecord\":true," + raw.slice(1, raw.length()) } else { raw }
+      store.apply_snapshot(parse_snapshot_json(snap))
+      let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_overlay_view(root, store) }, w=1280.0, h=900.0, theme=lg::ui_theme)
+      t.frame(ms=16.0)
+      let (_, sy, _, _) = t.get(view::Role::Button, label=page).rect
+      // (a private window takes its own dark look)
+      let face = about_selected_face_y(t, private)
+      debug_assert(face >= 0.0 && (face - sy).abs() <= 1.0, asked + (if private { " (private)" } else { "" }) + " first frame: selected capsule y=\{face} must sit on " + page + " y=\{sy}")
+      t.dispose()
+    }
+  })
+}

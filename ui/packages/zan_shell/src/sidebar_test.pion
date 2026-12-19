@@ -4262,7 +4262,7 @@ test "Zen sidebar right-click context menu (Tab, Favorite, Folder item) passes A
     t.right_click(rf.0 + rf.2 * 0.5, rf.1 + rf.3 * 0.5)
     t.draw()
     calls.clear()
-    t.act(view::Role::Button, view::Action::Activate, label="Remove from Essentials")
+    t.act(view::Role::Button, view::Action::Activate, label="Remove from Favorites")
     debug_assert(calls.contains("removeFavorite:{\"id\":\"99\"}"), "Favorite Remove dispatches removeFavorite: " + calls.join(","))
 
     // 5. Right-clicking unloaded saved folder bookmark ("Saved Guide") opens fitem menu:
@@ -7588,19 +7588,19 @@ test "Essentials 12-tile cross-Space live tabs, states, context menu, and Apple 
         t.right_click(mx + mw * 0.5, my + mh * 0.5)
         t.run_for(250.0)
         debug_assert(t.query(view::Role::Button, label="Unload Tab") is Some(_), "live Essential menu shows Unload Tab")
-        debug_assert(t.query(view::Role::Button, label="Reset Essential") is Some(_), "bound Essential menu shows Reset Essential")
+        debug_assert(t.query(view::Role::Button, label="Reset Favorite") is Some(_), "bound Essential menu shows Reset Favorite")
         debug_assert(t.query(view::Role::Button, label="Mute") is Some(_), "audible Essential menu shows Mute")
         debug_assert(t.query(view::Role::Button, label="Split View") is Some(_), "Essential menu shows Split View")
-        debug_assert(t.query(view::Role::Button, label="Remove from Essentials") is Some(_), "Essential menu shows Remove from Essentials")
+        debug_assert(t.query(view::Role::Button, label="Remove from Favorites") is Some(_), "Essential menu shows Remove from Favorites")
         t.act(view::Role::Button, view::Action::Activate, label="Unload Tab")
         debug_assert(calls.contains("unloadFavorite:{\"id\":\"e2\"}"), "Unload Tab dispatches unloadFavorite")
-        // Right-click on discarded Essential ("Docs"): hides Unload Tab, shows Reset Essential.
+        // Right-click on discarded Essential ("Docs"): hides Unload Tab, shows Reset Favorite.
         let (dx, dy, dw, dh) = t.get(view::Role::Button, label="Docs").rect
         t.right_click(dx + dw * 0.5, dy + dh * 0.5)
         t.run_for(250.0)
         debug_assert(t.query(view::Role::Button, label="Unload Tab") is None, "discarded Essential hides Unload Tab")
-        t.act(view::Role::Button, view::Action::Activate, label="Reset Essential")
-        debug_assert(calls.contains("resetFavorite:{\"id\":\"e4\"}"), "Reset Essential dispatches resetFavorite")
+        t.act(view::Role::Button, view::Action::Activate, label="Reset Favorite")
+        debug_assert(calls.contains("resetFavorite:{\"id\":\"e4\"}"), "Reset Favorite dispatches resetFavorite")
         // Right-click on muted Essential ("Video"): shows Unmute and dispatches toggleFavoriteMute.
         let (vx, vy, vw, vh) = t.get(view::Role::Button, label="Video").rect
         t.right_click(vx + vw * 0.5, vy + vh * 0.5)

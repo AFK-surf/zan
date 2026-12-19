@@ -1325,6 +1325,12 @@ fn zan_menu_key_ink(hue : Option[Int64], dark : Bool) -> Int64 {
   }
 }
 
+/// A row's words and glyph while it takes no press (Zoom and Print on the empty tab): the secondary ink, which still
+/// reads (4.5:1) on the menu's ground, so the row says what it is and that it waits for a page.
+fn zan_menu_off_ink(dark : Bool) -> Int64 {
+  lg::surface_for(dark).ink_secondary
+}
+
 fn sidebar_ctx_divider(parent : view::View) -> Unit {
   let _ = parent.box(fn(sep : view::View) -> Unit {
     let _ = sep
@@ -1352,8 +1358,9 @@ fn sidebar_ctx_row_look(
   keys_by~ : Option[() -> String] = None,
   icon_ink~ : Option[(view::View) -> Int64] = None,
   opens~ : Bool = false,
+  off_by~ : () -> Bool = fn() { false },
 ) -> Unit {
-    let hover_t = shell_ui::shell_fade(b, fn() { lit() })
+    let hover_t = shell_ui::shell_fade(b, fn() { lit() && !off_by() })
     let _ = b
     .row(view::Live::Is(true))
     .lines_up(view::Live::Is(Some(view::Along::Middle)))
@@ -1369,6 +1376,7 @@ fn sidebar_ctx_row_look(
     let _ = b.box(fn(ic : view::View) -> Unit {
       let _ = ic.width(view::Live::Is(Some(18.0))).height(view::Live::Is(Some(18.0))).rigid().center().points(view::Live::Is(false))
       let _ = shell_ui::shell_icon_by(ic, icon_by, size=shell_ui::IC_MD, color_by=fn() {
+        if off_by() { return zan_menu_off_ink(lg::is_dark_in(ic)) }
         match icon_ink { Some(f) => f(ic), None => lg::surface_in(ic).ink }
       })
     })
@@ -1379,7 +1387,7 @@ fn sidebar_ctx_row_look(
         size={13.0}
         weight={500}
         lines={1}
-        color_by=>{lg::surface_in(lbl).ink}
+        color_by=>{if off_by() { zan_menu_off_ink(lg::is_dark_in(lbl)) } else { lg::surface_in(lbl).ink }}
         text_by=>{label_by()}
       />.allow_ellipsis(view::Live::Is(true))
     })
@@ -1406,7 +1414,7 @@ fn sidebar_ctx_row_look(
           // (12pt in from the row's end, past its 12pt corner: the caps stand clear of its curve)
           let _ = kr.rigid().points(view::Live::Is(false)).margin(view::Live::Is((0.0, 0.0, 2.0, 0.0)))
           shell_ui::sk_keys(kr, shell_ui::shell_shortcut_caps(signals::untracked(k_fn)), compact=true,
-            ink_by=Some(fn(d) { zan_menu_key_ink(zan_menu_hue_ctx.get(kr), d) }))
+            ink_by=Some(fn(d) { if off_by() { zan_menu_off_ink(d) } else { zan_menu_key_ink(zan_menu_hue_ctx.get(kr), d) } }))
         })
       }
       None => ()
@@ -1483,6 +1491,123 @@ fn sidebar_ctx_row(
   if sidebar_menu_arrows.try_untracked(parent) is Some(arrows) { arrows.add(row) }
 }
 
+/// The Zan Menu's Zoom row (Zen's and Chrome's own): the page's zoom with − and + either side of its percent (pressed: back
+/// to 100%), and at its end Full Screen in or out. − % + leave the menu open, the percent following the page as each
+/// one lands (`zoomPercent`); Full Screen closes it. Each of the four is an item of the menu: ↓ comes onto the first
+/// that takes the keys, ← and → move along the row (no wrap), and ↑ / ↓ from any of them leave it for the rows
+/// `above` and `below`, never stepping through the rest of the row. `off_by`: no page to zoom (the empty tab): − % +
+/// take no press and read as such, Full Screen still does.
+fn zan_menu_zoom_row(
+  menu : headless::Menu,
+  parent : view::View,
+  store : SidebarStore,
+  stay : (String) -> Unit,
+  close : (String) -> () -> Unit,
+  above~ : () -> Option[view::NodeId],
+  below~ : () -> Option[view::NodeId],
+  off_by~ : () -> Bool,
+) -> Unit {
+  // (the row's cells, in order, each with when it takes no keys)
+  let cells : Array[(view::NodeId, () -> Bool)] = []
+  let full = fn() { store.is_fullscreen.get() }
+  let to = fn(v : view::View, id : Option[view::NodeId]) -> Bool {
+    match id { Some(n) => match v.tree.view_of(n) { Some(r) => r.ask_focus(visible=true), None => false }, None => false }
+  }
+  let along = fn(v : view::View, step : Int) -> Bool {
+    let mut at = -1
+    for i, c in cells { if c.0 == v.id() { at = i } }
+    if at < 0 { return true }
+    let mut i = at + step
+    while i >= 0 && i < cells.length() {
+      let (id, off) = cells[i]
+      if !off() { return to(v, Some(id)) }
+      i += step
+    }
+    // (at the row's end: the focus stays)
+    true
+  }
+  let cell = fn(row : view::View, label_by : () -> String, w : Double, off : () -> Bool, act : () -> Unit, draw : (view::View) -> Unit) -> Unit {
+    let v = menu.item(row, label_by, fn(_v) { act() }, fn(b : view::View, it : headless::MenuItem) -> Unit {
+      let hover_t = shell_ui::shell_fade(b, fn() { (it.hovered() || it.pressed() || it.focus_shown()) && !off() })
+      let _ = b
+      .width(view::Live::Is(Some(w)))
+      .height(view::Live::Is(Some(26.0)))
+      // (4pt inside the row's 12pt corner: 8)
+      .radius(view::Live::Is(8.0))
+      .rigid()
+      .center()
+      .ground(view::Live::By(fn() { zan_menu_row_ground(zan_menu_hue_ctx.get(b), lg::is_dark_in(b), hover_t()) }))
+      .focus_ring(view::Live::By(fn() { Some((2.0, 0.0, lg::surface_in(b).accent)) }))
+      .ring_inset(true)
+      draw(b)
+    }, disabled=off)
+    cells.push((v.id(), off))
+    v.on_focused_key(fn(k) {
+      if k.mods != 0 { return false }
+      if k.code == ui::key_code_left { along(v, -1) }
+      else if k.code == ui::key_code_right { along(v, 1) }
+      else if k.code == ui::key_code_up { to(v, above()) }
+      else if k.code == ui::key_code_down { to(v, below()) }
+      else { false }
+    }) |> ignore
+  }
+  let ink_of = fn(v : view::View, off : () -> Bool) -> Int64 {
+    if off() { zan_menu_off_ink(lg::is_dark_in(v)) } else { lg::surface_in(v).ink }
+  }
+  let glyph = fn(name_by : () -> String, off : () -> Bool) -> (view::View) -> Unit {
+    fn(b : view::View) { shell_ui::shell_icon_by(b, name_by, size=shell_ui::IC_SM, color_by=fn() { ink_of(b, off) }) |> ignore }
+  }
+  let _ = parent.box(fn(row : view::View) -> Unit {
+    // (the row's own icon and name line up with every other row's; its cells reach to 4pt from its end)
+    let _ = row
+    .row(view::Live::Is(true))
+    .lines_up(view::Live::Is(Some(view::Along::Middle)))
+    .height(view::Live::Is(Some(CTX_ROW_H)))
+    .padding(view::Live::Is((10.0, 0.0, 4.0, 0.0)))
+    .rigid()
+    .points(view::Live::Is(false))
+    let _ = row.box(fn(ic : view::View) -> Unit {
+      let _ = ic.width(view::Live::Is(Some(18.0))).height(view::Live::Is(Some(18.0))).rigid().center().points(view::Live::Is(false))
+      let _ = shell_ui::shell_icon(ic, shell_ui::ICON_ZOOM, size=shell_ui::IC_MD, color_by=fn() { ink_of(ic, off_by) })
+    })
+    let _ = row.box(fn(lbl : view::View) -> Unit {
+      let _ = lbl.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_width(view::Live::Is(Some(0.0))).clips(view::Live::Is(true)).points(view::Live::Is(false))
+        .margin(view::Live::Is((10.0, 0.0, 2.0, 0.0)))
+      let _ = <ui::Text
+        in={lbl}
+        size={13.0}
+        weight={500}
+        lines={1}
+        color_by=>{ink_of(lbl, off_by)}
+        text_by=>{"Zoom"}
+      />.allow_ellipsis(view::Live::Is(true))
+    })
+    // (− and + 24pt, the percent 40: "100%" and "500%" alike, so the row never moves as it changes; at 240pt the
+    // name keeps its whole word beside them)
+    cell(row, fn() { "Zoom Out" }, 24.0, off_by, fn() { stay("zoomOut") }, glyph(fn() { shell_ui::ICON_MINUS }, off_by))
+    cell(row, fn() { "Reset Zoom to 100%" }, 40.0, off_by, fn() { stay("zoomReset") }, fn(b) {
+      let _ = <ui::Text
+        in={b}
+        size={12.0}
+        weight={500}
+        lines={1}
+        color_by=>{ink_of(b, off_by)}
+        text_by=>{store.zoom_percent.get().to_string() + "%"}
+      />
+    })
+    cell(row, fn() { "Zoom In" }, 24.0, off_by, fn() { stay("zoomIn") }, glyph(fn() { shell_ui::ICON_PLUS }, off_by))
+    // (a quiet rule between the page's zoom and the window's full screen)
+    let _ = row.box(fn(sep : view::View) -> Unit {
+      let _ = sep.width(view::Live::Is(Some(1.0))).height(view::Live::Is(Some(16.0))).rigid().points(view::Live::Is(false))
+        .margin(view::Live::Is((2.0, 0.0, 2.0, 0.0)))
+        .ground(view::Live::By(fn() { zan_menu_divider(lg::is_dark_in(sep)) }))
+    })
+    let on = fn() { false }
+    cell(row, fn() { if full() { "Exit Full Screen" } else { "Enter Full Screen" } }, 26.0, on, close("fullscreen"),
+      glyph(fn() { if full() { shell_ui::ICON_FULLSCREEN_EXIT } else { shell_ui::ICON_FULLSCREEN } }, on))
+  })
+}
+
 /// A row of a keyboard menu (`headless::menu`): the arrows move the focus along its rows, so the
 /// row the keys are on is lit as a hovered one is.
 fn sidebar_menu_item(
@@ -1496,6 +1621,8 @@ fn sidebar_menu_item(
   a11y_by~ : Option[() -> String] = None,
   icon_ink~ : Option[(view::View) -> Int64] = None,
   opens~ : Bool = false,
+  // (while true the row takes no press and no focus, and reads as such: Print on the empty tab)
+  off_by~ : () -> Bool = fn() { false },
 ) -> view::View {
   let a11y_fn = match a11y_by {
     Some(f) => f
@@ -1506,8 +1633,9 @@ fn sidebar_menu_item(
     a11y_fn,
     fn(_v) -> Unit { on_press() },
     fn(b : view::View, it : headless::MenuItem) -> Unit {
-      sidebar_ctx_row_look(b, fn() { it.hovered() || it.pressed() || it.focus_shown() }, label_by, icon_by, trailing_by, keys_by~, icon_ink~, opens~)
+      sidebar_ctx_row_look(b, fn() { it.hovered() || it.pressed() || it.focus_shown() }, label_by, icon_by, trailing_by, keys_by~, icon_ink~, opens~, off_by~)
     },
+    disabled=off_by,
   )
 }
 
@@ -1617,9 +1745,23 @@ fn build_sidebar_context_menu(
               sidebar_menu_item(menu, w, fn() { "New Private Window" }, fn() { shell_ui::ICON_EYE_OFF }, open_window(true), keys_by=keys_from(proto::shortcut_shift_mod_label(mac, "N"), ZAN_WINDOW_KEYS_W)) |> ignore
             })
             // (as long a label beside three caps: from the same width as the window rows')
-            sidebar_menu_item(menu, panel, fn() { "Reopen Closed Tab" }, fn() { shell_ui::ICON_UNDO }, run("restoreTab"), keys_by=keys_from(proto::shortcut_shift_mod_label(mac, "T"), ZAN_WINDOW_KEYS_W)) |> ignore
+            let reopen = sidebar_menu_item(menu, panel, fn() { "Reopen Closed Tab" }, fn() { shell_ui::ICON_UNDO }, run("restoreTab"), keys_by=keys_from(proto::shortcut_shift_mod_label(mac, "T"), ZAN_WINDOW_KEYS_W))
+            let reopen_id = reopen.id()
+            let find_id : signals::Ref[Option[view::NodeId]] = signals::ref_new(None)
             sidebar_ctx_divider(panel)
-            sidebar_menu_item(menu, panel, fn() { "Find in Page" }, fn() { shell_ui::ICON_SEARCH }, run("find"), keys_by=keys(proto::shortcut_mod_label(mac, "F"))) |> ignore
+            // (a host that zooms, prints and goes full screen for it: Zoom over Find in Page, Print under it; the empty
+            // tab has no page to zoom or print, and says so)
+            let no_page = fn() { store.active_is_placeholder.get() }
+            panel.show(fn() { store.app_menu_v2.get() }, at_once=true, fn(z : view::View) -> Unit {
+              zan_menu_zoom_row(menu, z, store, fn(command) { (store.invoke)("executeCommand", json_obj_str("command", command)) }, run,
+                above=fn() { Some(reopen_id) }, below=fn() { find_id.v }, off_by=no_page)
+            })
+            let find = sidebar_menu_item(menu, panel, fn() { "Find in Page" }, fn() { shell_ui::ICON_SEARCH }, run("find"), keys_by=keys(proto::shortcut_mod_label(mac, "F")))
+            find_id.v = Some(find.id())
+            panel.show(fn() { store.app_menu_v2.get() }, at_once=true, fn(pr : view::View) -> Unit {
+              sidebar_menu_item(menu, pr, fn() { "Print…" }, fn() { shell_ui::ICON_PRINTER }, run("print"), keys_by=keys(proto::shortcut_mod_label(mac, "P")),
+                a11y_by=Some(fn() { "Print" }), off_by=no_page) |> ignore
+            })
             sidebar_ctx_divider(panel)
             sidebar_menu_item(menu, panel, fn() { "History" }, fn() { shell_ui::ICON_CLOCK }, run("openHistory"), keys_by=keys(proto::shortcut_mod_label(mac, "H"))) |> ignore
             sidebar_menu_item(menu, panel, fn() { "Downloads" }, fn() { shell_ui::ICON_DOWNLOAD }, run("openDownloads"), keys_by=keys(proto::shortcut_mod_label(mac, "J"))) |> ignore
@@ -1639,6 +1781,12 @@ fn build_sidebar_context_menu(
               true
             }) |> ignore
             sidebar_menu_item(menu, panel, fn() { "Settings" }, fn() { shell_ui::ICON_SETTINGS }, open_overlay("settings"), keys_by=keys(proto::shortcut_mod_label(mac, ","))) |> ignore
+            // (last, apart: the whole browser closes)
+            panel.show(fn() { store.app_menu_v2.get() }, at_once=true, fn(x : view::View) -> Unit {
+              let _ = x.gap(1.0)
+              sidebar_ctx_divider(x)
+              sidebar_menu_item(menu, x, fn() { "Exit Zan" }, fn() { shell_ui::ICON_DOOR }, run("exit")) |> ignore
+            })
             // (back from More Tools: the focus on its row again, shown where the keys turned back; else as it opened)
             match turned.v {
               Some(keyed) => sidebar_enter_menu(panel, root, store, true, fn() { focus_id(panel, more_id.v, keyed) })
@@ -1676,9 +1824,17 @@ fn build_sidebar_context_menu(
               let _ = g.gap(view::Live::Is(1.0))
               sidebar_menu_item(menu, g, fn() { "Bookmarks" }, fn() { shell_ui::ICON_BOOKMARK }, run("openBookmarks"), keys_by=keys_from(proto::shortcut_shift_mod_label(mac, "O"), ZAN_WINDOW_KEYS_W)) |> ignore
               sidebar_menu_item(menu, g, fn() { "Import Browser Data…" }, fn() { shell_ui::ICON_DOWNLOAD }, open_settings_at("import")) |> ignore
+              g.show(fn() { store.app_menu_v2.get() }, at_once=true, fn(d : view::View) -> Unit {
+                sidebar_menu_item(menu, d, fn() { "Delete Browsing Data…" }, fn() { shell_ui::ICON_TRASH }, run("clearBrowsingData"),
+                  keys_by=keys_from(proto::shortcut_shift_mod_label(mac, "Del"), ZAN_WINDOW_KEYS_W), a11y_by=Some(fn() { "Delete Browsing Data" })) |> ignore
+              })
               sidebar_ctx_divider(g)
             })
             sidebar_menu_item(menu, panel, fn() { "Developer Tools" }, fn() { shell_ui::ICON_TERMINAL }, run("toggleDevTools"), keys_by=keys_from(proto::shortcut_shift_mod_label(mac, "I"), ZAN_WINDOW_KEYS_W)) |> ignore
+            panel.show(fn() { store.app_menu_v2.get() }, at_once=true, fn(tm : view::View) -> Unit {
+              sidebar_menu_item(menu, tm, fn() { "Task Manager" }, fn() { shell_ui::ICON_ACTIVITY }, run("taskManager"),
+                keys_by=if mac { None } else { keys_from("Shift+Esc", ZAN_WINDOW_KEYS_W) }) |> ignore
+            })
             // (Shortcuts is a page the host keeps no scope for: asked of this window's Settings itself, `shortcuts` told
             // the host for one that comes to keep it)
             sidebar_menu_item(menu, panel, fn() { "Keyboard Shortcuts" }, fn() { shell_ui::ICON_COMMAND }, fn() {
@@ -1963,11 +2119,11 @@ fn zan_foot_btn(
   // (the glyph it shows while `held`, where that is not its own filled: the Library's button is the arrow back out of
   // the Library, its name the same)
   held_icon~ : Option[String] = None,
+  // (the host's asks to toggle its menu from the keys, Alt+F / F10: each one after the button is made opens it as Enter
+  // on it would, or closes it)
+  toggles_by~ : Option[() -> Int] = None,
 ) -> Unit {
-  shell_ui::shell_menu_button(
-    parent,
-    fn() { label },
-    fn(v : view::View, by_keys : Bool) -> Unit {
+  let press = fn(v : view::View, by_keys : Bool) -> Unit {
       if run is Some(act) {
         act(v, by_keys)
         return
@@ -1992,8 +2148,21 @@ fn zan_foot_btn(
         None => ()
       }
       store.select_context_menu(kind, "")
-    },
+  }
+  shell_ui::shell_menu_button(
+    parent,
+    fn() { label },
+    press,
     fn(b : view::View, btn : headless::Button) -> Unit {
+      match toggles_by {
+        Some(seq) => b.reacts(seq, fn(_n : Int) {
+          let closing = store.context_menu_kind.untracked() == kind
+          press(b, true)
+          // (closed from the keys, as Escape does: the focus back on the button, shown)
+          if closing { b.ask_focus(visible=true) |> ignore }
+        }, at_start=false)
+        None => ()
+      }
       // (lit while held, but not as the way out of what it holds: an arrow back is plain till the pointer is on it)
       let hover_t = shell_ui::shell_fade(b, fn() { btn.hovered() || btn.pressed() || store.context_menu_kind.get() == kind || (held() && held_icon is None) })
       let _ = b
@@ -2323,6 +2492,7 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
         top.show(fn() { zan_app_menu_fits(store.sidebar_content_w(root), 0.0) }, at_once=true, fn(slot : view::View) -> Unit {
           let _ = slot.rigid()
           zan_foot_btn(slot, store, "Zan Menu", shell_ui::ICON_MORE, "app", dark_by=spaced.dark, side=zan_app_menu_btn_side(), radius=6.0, icon_size=shell_ui::IC_MD, below=true, opener=Some(menu_opener),
+            toggles_by=Some(fn() { store.app_menu_toggle_seq.get() }),
             adorn=Some(fn(b) { zan_update_dot(b, store, spaced.dark) }))
         })
       })

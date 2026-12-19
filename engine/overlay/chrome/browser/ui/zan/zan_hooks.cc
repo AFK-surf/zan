@@ -9,6 +9,7 @@
 
 #include "base/no_destructor.h"
 #include "base/supports_user_data.h"
+#include "build/build_config.h"
 #include "chrome/app/chrome_command_ids.h"
 #include "chrome/browser/headless/headless_mode_util.h"
 #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
@@ -208,6 +209,12 @@ const char* MapCommandIdToAction(int command_id) {
       return "pin_tab";
     case IDC_FIND:
       return "find";
+#if !BUILDFLAG(IS_MAC)
+    // Alt+F / Alt+E and F10: the sidebar's Zan Menu (zan_shell_view.cc).
+    case IDC_SHOW_APP_MENU:
+    case IDC_FOCUS_MENU_BAR:
+      return "show_app_menu";
+#endif
     default:
       return nullptr;
   }

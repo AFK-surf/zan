@@ -154,7 +154,8 @@ bool IsCommandEnabled(BrowserWindowInterface* browser, int command) {
     + r"""
 D WindowCapabilities(BrowserWindowInterface* browser_,
                      BrowserWindowInterface* current,
-                     zan::SidebarTransientDismissState transient_dismiss_ = {}) {
+                     zan::SidebarTransientDismissState transient_dismiss_ = {},
+                     int app_menu_toggle_seq_ = 0) {
   auto GetActiveBrowser = [current] { return current; };
   D snap, caps;
 """

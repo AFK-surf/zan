@@ -214,6 +214,14 @@ int ResolveCommandId(const std::string& command) {
   if (command == "openHistory") return IDC_SHOW_HISTORY;
   if (command == "find") return IDC_FIND;
   if (command == "savePage") return IDC_SAVE_PAGE;
+  if (command == "zoomIn") return IDC_ZOOM_PLUS;
+  if (command == "zoomOut") return IDC_ZOOM_MINUS;
+  if (command == "zoomReset") return IDC_ZOOM_NORMAL;
+  if (command == "fullscreen") return IDC_FULLSCREEN;
+  if (command == "print") return IDC_PRINT;
+  if (command == "clearBrowsingData") return IDC_CLEAR_BROWSING_DATA;
+  if (command == "taskManager") return IDC_TASK_MANAGER;
+  if (command == "exit") return IDC_EXIT;
   return 0;
 }
 
@@ -1976,6 +1984,14 @@ void ZanInvarSidebar::DismissTransientPopovers() {
   if (shell_view_)
     shell_view_->SetSidebarTransientOpen(false);
   PushSnapshot();
+}
+
+void ZanInvarSidebar::ToggleAppMenuFromShortcut() {
+  ++app_menu_toggle_seq_;
+  PushSnapshot();
+  if (void* native = NativePopupOpenerView(/*require_drawn=*/true)) {
+    FocusInvarNativeViewPlatform(host_view_, native);
+  }
 }
 
 void ZanInvarSidebar::OnRemovedFromWidget() {
@@ -3941,9 +3957,20 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
         return;
       }
     }
+    // Full screen sizes the Host's own top-level window; a Route D member is
+    // a child laid over its content (zan_empty_tab_policy.h).
+    BrowserWindowInterface* target =
+        ExecutesOnHostWindow(*cmd) ? browser_.get() : active_browser;
+    // Chromium DCHECKs a command is enabled before running it (Print under a
+    // policy, Task Manager in a kiosk, Exit with no profile...).
+    if (!target || !chrome::IsCommandEnabled(target, cmd_id)) {
+      Reply(reply_surface_id, req_id, false, base::Value("command_disabled"));
+      return;
+    }
+    // Exit and Full Screen can tear down or rebuild this window synchronously.
     base::WeakPtr<ZanInvarSidebar> self = weak_factory_.GetWeakPtr();
     ScopedBypassShortcutIntercept bypass;
-    const bool executed = chrome::ExecuteCommand(active_browser, cmd_id);
+    const bool executed = chrome::ExecuteCommand(target, cmd_id);
     if (self) {
       self->Reply(reply_surface_id, req_id, executed, base::Value(executed));
     }
@@ -6450,9 +6477,15 @@ base::DictValue ZanInvarSidebar::BuildSnapshot() const {
   caps.Set("sidebarTransientDismissV1", true);
   // (setSidebarPush; `sidebarPushDocked`)
   caps.Set("sidebarPushV1", true);
+  // (the Zan Menu's Layer 2 rows: zoom, full screen, print, delete browsing
+  // data, task manager and exit by `executeCommand`; `zoomPercent`,
+  // `isFullscreen`; Alt+F / F10 by `appMenuToggleSeq`)
+  caps.Set("appMenuV2", true);
   snap.Set("hostCaps", std::move(caps));
   if (transient_dismiss_.dismiss_seq() > 0)
     snap.Set("sidebarDismissSeq", transient_dismiss_.dismiss_seq());
+  if (app_menu_toggle_seq_ > 0)
+    snap.Set("appMenuToggleSeq", app_menu_toggle_seq_);
   BrowserWindowInterface* active = GetActiveBrowser();
   snap.Set("canOpenIncognito",
            browser_ && IsWindowCommandEnabled(browser_, active,
@@ -6487,6 +6520,9 @@ base::DictValue ZanInvarSidebar::BuildSnapshot() const {
   BrowserView* host_bv =
       browser_ ? BrowserView::GetBrowserViewForBrowser(browser_) : nullptr;
   snap.Set("darkMode", IsHostDark(host_bv));
+  // (the Host's top-level window: what the Zan Menu's Full Screen toggles)
+  snap.Set("isFullscreen",
+           host_bv && host_bv->GetWidget() && host_bv->IsFullscreen());
   snap.Set("topToolbarVisible",
            host_bv ? host_bv->IsToolbarVisible()
                    : !IsTopToolbarHiddenForBrowser(browser_));
@@ -6854,8 +6890,19 @@ base::DictValue ZanInvarSidebar::BuildSnapshot() const {
     BrowserWindowInterface* ph_browser = GetActiveBrowser();
     TabStripModel* ph_model =
         ph_browser ? ph_browser->GetTabStripModel() : nullptr;
-    snap.Set("activeIsPlaceholder",
-             ph_model && IsEmptyPlaceholderTab(ph_model->GetActiveWebContents()));
+    content::WebContents* ph_wc =
+        ph_model ? ph_model->GetActiveWebContents() : nullptr;
+    const bool placeholder = ph_model && IsEmptyPlaceholderTab(ph_wc);
+    snap.Set("activeIsPlaceholder", placeholder);
+    // (ActiveZoomObserver schedules a snapshot as the level changes)
+    int zoom_percent = 100;
+    if (ph_wc && !placeholder) {
+      if (auto* zc = zoom::ZoomController::FromWebContents(ph_wc)) {
+        zoom_percent = static_cast<int>(std::lround(
+            blink::ZoomLevelToZoomFactor(zc->GetZoomLevel()) * 100.0));
+      }
+    }
+    snap.Set("zoomPercent", zoom_percent);
   }
   if (active_site_security.empty()) {
     active_site_security = GetSiteSecurityInfo(nullptr, active_security_level);

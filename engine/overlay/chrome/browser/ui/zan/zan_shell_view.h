@@ -165,6 +165,10 @@ class ZanShellView : public views::View,
   void OnEvent(const ui::Event& event) override;
   void OnWidgetActivationChanged(views::Widget* widget, bool active) override;
   void OnWidgetDestroying(views::Widget* widget) override;
+  void OnWidgetShowStateChanged(views::Widget* widget) override;
+  // Tells the sidebar the window went into or out of full screen (the Zan
+  // Menu's Full Screen row says which way it goes), however the change came.
+  void NoteFullscreenChange();
 
   void SyncInsets();
 #if BUILDFLAG(IS_MAC)
@@ -229,6 +233,7 @@ class ZanShellView : public views::View,
   bool win_flyout_texture_active_ = false;
 #endif
   raw_ptr<views::View> extension_popup_anchor_ = nullptr;
+  bool last_fullscreen_ = false;
   std::unique_ptr<ZanInvarSidebar> invar_sidebar_;
   std::unique_ptr<HeartbeatWindow> heartbeat_;
   std::unique_ptr<ZanContentWindowDragController> content_window_drag_;

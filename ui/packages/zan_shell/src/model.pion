@@ -261,6 +261,13 @@ pub struct SidebarSnapshot {
   ///| `canOpenWindow` / `canOpenIncognito`, each counted only beside hostCaps.privateWindowV1 (an older host: neither).
   pub can_open_window : Bool
   pub can_open_incognito : Bool
+  ///| The host runs the Zan Menu's Layer 2 rows (hostCaps.appMenuV2): zoom, full screen, print, Delete Browsing Data,
+  ///| Task Manager and Exit (`executeCommand`), says the page's zoom (`zoomPercent`) and whether its window is full
+  ///| screen (`isFullscreen`), and counts Alt+F / F10 up (`appMenuToggleSeq`). An older host: none of them.
+  pub app_menu_v2 : Bool
+  pub zoom_percent : Int
+  pub is_fullscreen : Bool
+  pub app_menu_toggle_seq : Int
   pub popup_surface : Option[PopupMenuState]
   pub popup_closed : Option[PopupCloseReceipt]
   pub window_id : String
@@ -341,6 +348,7 @@ pub fn SidebarSnapshot::empty() -> SidebarSnapshot {
     sidebar_transient_dismiss_capable:false, sidebar_dismiss_seq:0,
     popup_capable:false, tab_batch_capable:false, tab_batch_v2:false, webview_split_drag_capable:false, update_space_capable:false, sidebar_push_capable:false, sidebar_push_docked:0, reorder_spaces_capable:false, popup_surface:None, popup_closed:None,
     can_open_window: false, can_open_incognito: false,
+    app_menu_v2: false, zoom_percent: 100, is_fullscreen: false, app_menu_toggle_seq: 0,
     window_id: "",
     active_profile_id: "",
     active_space_id: "",
@@ -1153,6 +1161,10 @@ pub fn parse_snapshot_packet(raw : String) -> SnapshotPacket {
   let mut private_window_v1 = false
   let mut can_open_window = false
   let mut can_open_incognito = false
+  let mut app_menu_v2 = false
+  let mut zoom_percent = 100
+  let mut is_fullscreen = false
+  let mut app_menu_toggle_seq = 0
   let mut popup_closed = None
   let mut popup_surface = None
   let mut is_ov_only = false
@@ -1240,6 +1252,9 @@ pub fn parse_snapshot_packet(raw : String) -> SnapshotPacket {
     else if sj_key_eq(j, "activeUrl") { active_url = sj_read_str(j, "") }
     else if sj_key_eq(j, "activeIsPlaceholder") { active_is_placeholder = sj_read_bool(j, false) }
     else if sj_key_eq(j, "ntpFocusSeq") { ntp_focus_seq = sj_read_int(j, 0) }
+    else if sj_key_eq(j, "zoomPercent") { zoom_percent = sj_read_int(j, 100) }
+    else if sj_key_eq(j, "isFullscreen") { is_fullscreen = sj_read_bool(j, false) }
+    else if sj_key_eq(j, "appMenuToggleSeq") { app_menu_toggle_seq = sj_read_int(j, 0) }
     else if sj_key_eq(j, "activeSecurityLevel") { active_security_level = sj_read_str(j, "") }
     else if sj_key_eq(j, "activeSitePermissions") { active_site_permissions = sj_parse_site_permissions(j) }
     else if sj_key_eq(j, "activePwaState") {
@@ -1281,7 +1296,8 @@ pub fn parse_snapshot_packet(raw : String) -> SnapshotPacket {
     else if sj_key_eq(j, "sidebarDismissSeq") { sidebar_dismiss_seq = sj_read_int(j, 0) }
     else if sj_key_eq(j, "sidebarPushDocked") { sidebar_push_docked = sj_read_int(j, 0) }
     else if sj_key_eq(j, "hostCaps") {
-      let (p, b, b2, wsd, us, si2, pw, dismiss, push, reorder) = sj_host_caps(j)
+      let (p, b, b2, wsd, us, si2, pw, dismiss, push, reorder, am2) = sj_host_caps(j)
+      app_menu_v2 = am2
       sidebar_push_capable = push
       reorder_spaces_capable = reorder
       sidebar_transient_dismiss_capable = dismiss
@@ -1357,6 +1373,8 @@ pub fn parse_snapshot_packet(raw : String) -> SnapshotPacket {
     reorder_spaces_capable,
     popup_surface, popup_closed,
     can_open_window: private_window_v1 && can_open_window, can_open_incognito: private_window_v1 && can_open_incognito,
+    app_menu_v2, zoom_percent: if app_menu_v2 && zoom_percent > 0 { zoom_percent } else { 100 },
+    is_fullscreen: app_menu_v2 && is_fullscreen, app_menu_toggle_seq: if app_menu_v2 { app_menu_toggle_seq } else { 0 },
     window_id, active_profile_id, active_space_id, is_off_the_record, window_translucent, favicon_scope,
     dark_mode, has_dark_mode, active_tab_id, active_url, active_is_placeholder, ntp_focus_seq, active_security_level,
     active_site_permissions, active_pwa_state, active_pwa_name, can_go_back, can_go_forward,
@@ -1779,6 +1797,14 @@ pub struct SidebarStore {
   pub window_translucent : signals::Signal[Bool]
   ///| The snapshot's `can_open_window` / `can_open_incognito`: where New Window and New Private Window are offered.
   pub can_open_window : signals::Signal[Bool]
+  ///| The snapshot's Zan Menu Layer 2 (`app_menu_v2`, `zoom_percent`, `is_fullscreen`, `app_menu_toggle_seq`): view.pion.
+  pub app_menu_v2 : signals::Signal[Bool]
+  pub zoom_percent : signals::Signal[Int]
+  pub is_fullscreen : signals::Signal[Bool]
+  ///| (Alt+F / F10: the times the host asked since this surface's first snapshot, each one a toggle of the Zan Menu;
+  ///| an ask counted before it, by a surface made anew, is never replayed)
+  pub app_menu_toggle_seq : signals::Signal[Int]
+  last_app_menu_toggle_seq : signals::Ref[Int]
   pub can_open_incognito : signals::Signal[Bool]
   ///| Which window command the next `executeCommand` carries (`""`: none), and by request which one each sent
   ///| carries: a refusal names that window, not the call.
@@ -2165,6 +2191,11 @@ pub fn SidebarStore::new(
     is_off_the_record: signals::signal(false),
     window_translucent: signals::signal(false),
     can_open_window: signals::signal(false),
+    app_menu_v2: signals::signal(false),
+    zoom_percent: signals::signal(100),
+    is_fullscreen: signals::signal(false),
+    app_menu_toggle_seq: signals::signal(0),
+    last_app_menu_toggle_seq: signals::ref_new(0),
     can_open_incognito: signals::signal(false),
     pending_window_command: signals::ref_new(""),
     pending_window_commands: Map::new(),
@@ -3161,6 +3192,12 @@ fn SidebarStore::apply_snapshot_inner(self : SidebarStore, snap : SidebarSnapsho
     self.last_sidebar_dismiss_seq.v = snap.sidebar_dismiss_seq
     if had_snapshot { self.dismiss_transient_popovers() }
   }
+  if snap.app_menu_toggle_seq != self.last_app_menu_toggle_seq.v {
+    if had_snapshot && snap.app_menu_toggle_seq > self.last_app_menu_toggle_seq.v {
+      self.app_menu_toggle_seq.set(self.app_menu_toggle_seq.untracked() + 1)
+    }
+    self.last_app_menu_toggle_seq.v = snap.app_menu_toggle_seq
+  }
   let prev_eff_space = self.last_effective_space_id.v
 
   // Resolve effective active Space for the current Profile (matching Sidebar.tsx scoping).
@@ -3672,6 +3709,9 @@ fn SidebarStore::apply_snapshot_inner(self : SidebarStore, snap : SidebarSnapsho
   self.arc_card.set(snap.arc_card)
   match snap.arc_progress { Some(p) => arc_import_progress(self, p); None => () }
   self.can_open_window.set(snap.can_open_window)
+  self.app_menu_v2.set(snap.app_menu_v2)
+  self.zoom_percent.set(snap.zoom_percent)
+  self.is_fullscreen.set(snap.is_fullscreen)
   self.can_open_incognito.set(snap.can_open_incognito)
   let next_scope = if snap.favicon_scope != "" {
     snap.favicon_scope

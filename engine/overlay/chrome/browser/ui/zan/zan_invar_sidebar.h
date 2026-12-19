@@ -185,6 +185,10 @@ class ZanInvarSidebar : public TabStripModelObserver,
   // Shows the window's Nth Space (0-based, in the order the snapshot lists
   // them) as picking it in the sidebar does. False where there is none.
   bool HandleSelectSpaceShortcut(int index);
+  // Alt+F / F10 (Windows, Linux): counts `appMenuToggleSeq` up and pushes it,
+  // for the sidebar to open its Zan Menu from the keys (or close it). Focuses
+  // the sidebar's surface so the menu's rows take the keys that follow.
+  void ToggleAppMenuFromShortcut();
   // Whether this window's Spaces have keys: not in a private or guest window,
   // which shows no other Profile.
   bool SpaceShortcutsAvailable() const;
@@ -519,6 +523,7 @@ class ZanInvarSidebar : public TabStripModelObserver,
 
   raw_ptr<ZanShellView> shell_view_;
   SidebarTransientDismissState transient_dismiss_;
+  int app_menu_toggle_seq_ = 0;
   raw_ptr<BrowserWindowInterface> browser_;
   raw_ptr<tabs::VerticalTabStripStateController> state_controller_;
   raw_ptr<views::NativeViewHost> host_view_;

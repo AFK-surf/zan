@@ -808,12 +808,18 @@ inline bool ShouldForwardChildHwndKeyToParent(uint32_t vk,
     return false;
   }
   if (is_syskey || (alt && !ctrl)) {
-    // Alt+Shift+Y (Vertical Tabs toggle), Alt+D (focus address bar).
-    // Never intercept Alt+F4 (OS close) or plain Alt menu activation.
+    // Alt+Shift+Y (Vertical Tabs toggle), Alt+D (focus address bar), Alt+F /
+    // Alt+E (the Zan Menu). Never intercept Alt+F4 (OS close) or plain Alt
+    // menu activation.
     if (shift && vk == 'Y') {
       return true;
     }
-    if (!shift && vk == 'D') {
+    if (!shift && (vk == 'D' || vk == 'F' || vk == 'E')) {
+      return true;
+    }
+    // F10 alone (a WM_SYSKEYDOWN without Alt): the Zan Menu. Shift+F10 stays
+    // the sidebar's own context-menu key.
+    if (!alt && !shift && vk == 0x79) {
       return true;
     }
     return false;
@@ -866,8 +872,9 @@ inline bool ShouldForwardChildHwndKeyToParent(uint32_t vk,
     }
   }
   if (!ctrl && !alt && !shift) {
-    // Function keys: F5 (Reload), F11 (Fullscreen), F12 (DevTools).
-    return vk == 0x74 || vk == 0x7A || vk == 0x7B;
+    // Function keys: F5 (Reload), F10 (the Zan Menu), F11 (Fullscreen),
+    // F12 (DevTools).
+    return vk == 0x74 || vk == 0x79 || vk == 0x7A || vk == 0x7B;
   }
   return false;
 }
