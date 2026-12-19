@@ -154,9 +154,14 @@ ${want}"
 
 part_paths() { # sections 1-5b: what each path switches on
 # 1. Docs / site / unrelated metadata -> all false
-HEAD="$(commit_paths docs/architecture.md site/index.html scripts/site/build.mjs CHANGELOG.md LICENSE .gitignore .github/workflows/pages.yml .github/workflows/pr-redlines.yml)"
+HEAD="$(commit_paths docs/architecture.md site/index.html scripts/site/build.mjs CHANGELOG.md LICENSE .gitignore .github/workflows/pages.yml)"
 assert_case "pr-docs-and-site-only" pull_request "${BASE_SHA}" "" "${HEAD}" false false false false
 assert_case "push-main-docs-and-site-only" push "" "${BASE_SHA}" "${HEAD}" false false false false
+
+# 1b. pr-redlines.yml -> Linux updater (packaging.test.mjs and test-classify-ci-changes.sh test it)
+HEAD="$(commit_paths .github/workflows/pr-redlines.yml)"
+assert_case "pr-redlines-yml" pull_request "${BASE_SHA}" "" "${HEAD}" linux false false false
+assert_case "push-main-pr-redlines-yml" push "" "${BASE_SHA}" "${HEAD}" linux false false false
 
 # 2. updater / installer -> updater + installer only (must NOT occupy macos-15 ui)
 HEAD="$(commit_paths updater/pion/src/manifest.pion)"
@@ -224,6 +229,9 @@ assert_case "pr-ui-proto" pull_request "${BASE_SHA}" "" "${HEAD}" false false tr
 
 HEAD="$(commit_paths ui/scripts/verify-native-ui.sh)"
 assert_case "pr-ui-verify-script" pull_request "${BASE_SHA}" "" "${HEAD}" linux false true true true
+
+HEAD="$(commit_paths ui/scripts/check-pr-budget.sh)"
+assert_case "pr-ui-check-pr-budget" pull_request "${BASE_SHA}" "" "${HEAD}" linux false true true false
 
 HEAD="$(commit_paths "ui/packages/zan_shell/src/侧栏.pion")"
 assert_case "pr-ui-non-ascii-path" pull_request "${BASE_SHA}" "" "${HEAD}" false false true true
@@ -324,7 +332,7 @@ for OFFLINE in ui/scripts/store_io_test.py ui/scripts/win_layout_policy_test.cc 
 done
 for KEPT in ui/scripts/real_browser/profiles.py ui/scripts/real_browser/userdata_test.py ui/scripts/real_browser/deep/probe_test.cc \
   ui/scripts/helpers/shared_test.py ui/scripts/run_win_tests.py ui/scripts/win_embed_smoke.c ui/scripts/appkit_smoke.m \
-  ui/scripts/fetch-deps.sh ui/scripts/check-pr-budget.sh ui/scripts/store_io_test.py.bak ui/scripts/store_io_test.pyc \
+  ui/scripts/fetch-deps.sh ui/scripts/store_io_test.py.bak ui/scripts/store_io_test.pyc \
   ui/scripts/store_io_tests.py ui/scripts/window_padding_test.cc.inc ui/packages/zan_shell/src/store_test.py \
   ui/scriptsx_test.py; do
   HEAD="$(commit_paths "${KEPT}")"

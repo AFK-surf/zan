@@ -110,7 +110,7 @@ while IFS= read -r -d '' p; do
   seen=1
   printf '%s\n' "${p}" >&2
   case "${p}" in
-    docs/*|site/*|scripts/site/*|*.md|LICENSE|.gitignore|.github/workflows/pages.yml|.github/workflows/pr-redlines.yml)
+    docs/*|site/*|scripts/site/*|*.md|LICENSE|.gitignore|.github/workflows/pages.yml)
       ;;
     ui/deps.env|installer/deps.env)
       # Both updater parity steps also read the Pion pin from ui/deps.env.
@@ -160,8 +160,8 @@ while IFS= read -r -d '' p; do
       ui=true
       browser=true
       ;;
-    ui/scripts/verify-native-ui.sh)
-      # a ui/* path, and what answers leak_long below: updater runs test-classify-ci-changes.sh, which holds it to its list
+    ui/scripts/verify-native-ui.sh|ui/scripts/check-pr-budget.sh)
+      # a ui/* path, and what answers leak_long / PR red-line tests: updater runs test-classify-ci-changes.sh & packaging.test.mjs
       updater=true
       ui=true
       browser=true
@@ -179,8 +179,8 @@ while IFS= read -r -d '' p; do
       ui=true
       browser=true
       ;;
-    .github/scripts/classify-ci-changes.sh|.github/scripts/test-classify-ci-changes.sh|.github/scripts/integration-required.py)
-      # the Linux updater job runs test-classify-ci-changes.sh, which also holds integration-required.py to ci.yml
+    .github/scripts/classify-ci-changes.sh|.github/scripts/test-classify-ci-changes.sh|.github/scripts/integration-required.py|.github/workflows/pr-redlines.yml)
+      # the Linux updater job runs test-classify-ci-changes.sh and packaging.test.mjs (which tests pr-redlines.yml)
       updater=true
       ;;
     *)

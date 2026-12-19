@@ -30,6 +30,10 @@ on:
         description: 'Let named artifacts exceed the size gate: "<platform>/<role>[,...]: <reason>" (e.g. "win32-x64/installer: Chromium 161 adds X")'
         type: string
         default: ""
+      allow_channel_mismatch:
+        description: "Allow releasing a Chromium milestone ahead of Chromium Dash Stable (provide a non-empty reason)"
+        type: string
+        default: ""
 
 permissions:
   contents: read
@@ -120,8 +124,21 @@ jobs:
 
       - name: Run release script & patch unit tests
         run: |
-          node --test engine/scripts/patch-manifest.test.mjs engine/scripts/verify-host-artifacts.test.mjs engine/scripts/patch-contracts.test.mjs engine/scripts/engine-gn.test.mjs engine/scripts/engine-build-id.test.mjs scripts/release/provision-profile-mac.test.mjs scripts/release/notary-mac.test.mjs scripts/release/packaging.test.mjs scripts/release/sign-win.test.mjs scripts/release/r2-state.test.mjs scripts/release/r2-s3.test.mjs scripts/release/publish-r2-release.test.mjs scripts/release/size-gate.test.mjs
+          node --test engine/scripts/patch-manifest.test.mjs engine/scripts/verify-host-artifacts.test.mjs engine/scripts/patch-contracts.test.mjs engine/scripts/engine-gn.test.mjs engine/scripts/engine-build-id.test.mjs scripts/release/provision-profile-mac.test.mjs scripts/release/notary-mac.test.mjs scripts/release/packaging.test.mjs scripts/release/sign-win.test.mjs scripts/release/r2-state.test.mjs scripts/release/r2-s3.test.mjs scripts/release/publish-r2-release.test.mjs scripts/release/size-gate.test.mjs scripts/release/check-chromium-channel.test.mjs
           bash .github/scripts/test-verify-reuse-run-sha.sh
+
+      - name: Verify Chromium Stable channel
+        if: ${{ steps.ver.outputs.reuse_run_id == '' }}
+        env:
+          INPUT_PUBLISH_RELEASE: ${{ inputs.publish_release }}
+          INPUT_ALLOW_CHANNEL_MISMATCH: ${{ inputs.allow_channel_mismatch }}
+        run: |
+          set -euo pipefail
+          STRICT_ARGS=()
+          if [[ "${GITHUB_EVENT_NAME}" == "push" || "${INPUT_PUBLISH_RELEASE}" == "true" ]]; then
+            STRICT_ARGS=(--strict-network)
+          fi
+          node scripts/release/check-chromium-channel.mjs "${STRICT_ARGS[@]}"
 
       # The release ships the hosts engine-manifest.json names; list the engine sources at this commit they were not
       # built from (job summary and warnings). Fails only on an unsound record. A reused run shipped the hosts of its
@@ -721,6 +738,7 @@ jobs:
           TARGET_SHA: ${{ github.sha }}
           INPUT_PUBLISH_RELEASE: ${{ inputs.publish_release }}
           INPUT_REQUIRE_WIN_SIGNING: ${{ inputs.require_win_signing }}
+          INPUT_ALLOW_CHANNEL_MISMATCH: ${{ inputs.allow_channel_mismatch }}
         run: |
           set -euo pipefail
           RUN_JSON="$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${REUSE_RUN_ID}")"
@@ -786,6 +804,10 @@ jobs:
 
           # The reused artifacts carry the hosts RUN_SHA's manifest names: report their provenance against that commit.
           node engine/scripts/engine-drift.mjs --fetch --manifest "${RUNNER_TEMP}/reused-engine-manifest.json" --head "${RUN_SHA}"
+          git show "${RUN_SHA}:engine/VERSION" > "${RUNNER_TEMP}/reused-engine-VERSION"
+          node scripts/release/check-chromium-channel.mjs --strict-network \
+            --version-file "${RUNNER_TEMP}/reused-engine-VERSION" \
+            --manifest "${RUNNER_TEMP}/reused-engine-manifest.json"
 
           echo "attempt=$RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
 

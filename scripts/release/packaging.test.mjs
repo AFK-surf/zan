@@ -1790,3 +1790,129 @@ print(json.dumps(out))
     assert.match(offWindows.stderr, /Windows only/);
   }
 });
+
+test("pr-redlines.yml wires ZAN_ENGINE_FREEZE and check-pr-budget.sh enforces ENGINE_INPUTS freeze without manifest bypass", () => {
+  const prRedlinesYml = fs.readFileSync(path.join(rootDir, ".github/workflows/pr-redlines.yml"), "utf8");
+  assert.ok(
+    prRedlinesYml.includes("ZAN_ENGINE_FREEZE: ${{ vars.ZAN_ENGINE_FREEZE }}"),
+    "pr-redlines.yml must pass vars.ZAN_ENGINE_FREEZE to check-pr-budget.sh",
+  );
+
+  if (process.platform === "win32") return;
+
+  const tmpRepo = fs.mkdtempSync(path.join(os.tmpdir(), "zan-engine-freeze-"));
+  try {
+    fs.mkdirSync(path.join(tmpRepo, "ui/scripts"), { recursive: true });
+    fs.mkdirSync(path.join(tmpRepo, "engine/scripts"), { recursive: true });
+    for (const rel of [
+      "ui/scripts/check-pr-budget.sh",
+      "ui/scripts/check_win_sdk_headers.py",
+      "ui/scripts/check_retired_name.py",
+      "ui/scripts/check_contrast_workarounds.py",
+      "engine/scripts/patch-manifest.mjs",
+      "engine/scripts/patch-manifest.test.mjs",
+      "engine/scripts/verify-child-probe-binding.mjs",
+      "engine/scripts/engine-build-id.mjs",
+      "engine/scripts/gen-args.mjs",
+      "engine/patches",
+      "engine/overlay",
+      "engine/gn",
+      "engine/VERSION",
+      "engine-manifest.json",
+    ]) {
+      fs.cpSync(path.join(rootDir, rel), path.join(tmpRepo, rel), { recursive: true });
+    }
+    fs.writeFileSync(path.join(tmpRepo, "ui/hello.txt"), "base\n", "utf8");
+
+    const stubCxx = path.join(tmpRepo, "stub-cxx");
+    fs.writeFileSync(stubCxx, '#!/bin/sh\nif [ "$1" = --version ]; then echo clang; exit 0; fi\nexit 0\n', { mode: 0o755 });
+
+    execFileSync("git", ["init", "-q"], { cwd: tmpRepo });
+    execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: tmpRepo });
+    execFileSync("git", ["config", "user.name", "Test"], { cwd: tmpRepo });
+    execFileSync("git", ["add", "."], { cwd: tmpRepo });
+    execFileSync("git", ["commit", "-q", "-m", "base"], { cwd: tmpRepo });
+    const baseSha = execFileSync("git", ["rev-parse", "HEAD"], { cwd: tmpRepo, encoding: "utf8" }).trim();
+
+    const runBudget = (extraEnv = {}, extraArgs = []) =>
+      spawnSync("bash", [path.join(tmpRepo, "ui/scripts/check-pr-budget.sh"), "--require-base", ...extraArgs, baseSha], {
+        encoding: "utf8",
+        env: { ...process.env, CXX: stubCxx, ZAN_ENGINE_FREEZE: "", EVENT_NAME: "pull_request", ...extraEnv },
+      });
+
+    const resetBase = () => execFileSync("git", ["reset", "--hard", "-q", baseSha], { cwd: tmpRepo });
+
+    // (1) Every ENGINE_INPUTS category must be blocked under ZAN_ENGINE_FREEZE:
+    //     engine/overlay/*, engine/patches/*, engine/gn/*, engine/VERSION, engine/scripts/gen-args.mjs
+    const frozenMutations = [
+      ["engine/overlay/chrome/browser/ui/zan/zan_switches.cc", "\n// freeze gate mutation\n"],
+      ["engine/patches/0001-startup-and-crash.patch", "\n# freeze gate mutation\n"],
+      ["engine/gn/common.gn", "\n# freeze gate mutation\n"],
+      ["engine/VERSION", ""],
+      ["engine/scripts/gen-args.mjs", "\n// freeze gate mutation\n"],
+    ];
+    for (const [rel, suffix] of frozenMutations) {
+      resetBase();
+      if (rel === "engine/VERSION") {
+        fs.writeFileSync(path.join(tmpRepo, rel), "160.0.8195.45\n", "utf8");
+      } else {
+        fs.appendFileSync(path.join(tmpRepo, rel), suffix);
+      }
+      execFileSync("git", ["add", rel], { cwd: tmpRepo });
+      execFileSync("git", ["commit", "-q", "-m", `touch ${rel}`], { cwd: tmpRepo });
+
+      const blocked = runBudget({ ZAN_ENGINE_FREEZE: "0.5.11 release cut in progress" });
+      assert.notEqual(blocked.status, 0, `${rel} must be blocked while ZAN_ENGINE_FREEZE is active`);
+      assert.match(`${blocked.stdout}\n${blocked.stderr}`, /ZAN_ENGINE_FREEZE is active \(0\.5\.11 release cut in progress\)/);
+      assert.ok(`${blocked.stdout}\n${blocked.stderr}`.includes(rel), `output must name ${rel}`);
+    }
+
+    // (2) Deleting a file inside ENGINE_INPUTS is also blocked.
+    resetBase();
+    execFileSync("git", ["rm", "-q", "engine/gn/win.gn"], { cwd: tmpRepo });
+    execFileSync("git", ["commit", "-q", "-m", "delete gn file"], { cwd: tmpRepo });
+    const delBlocked = runBudget({ ZAN_ENGINE_FREEZE: "0.5.11 release cut in progress" });
+    assert.notEqual(delBlocked.status, 0, "deleting a frozen ENGINE_INPUTS file must be blocked");
+    assert.match(`${delBlocked.stdout}\n${delBlocked.stderr}`, /engine\/gn\/win\.gn/);
+
+    // (3) Overlay change tests: unset/whitespace freeze passes, merge_group blocks, manifest piggyback STILL blocks, push passes.
+    resetBase();
+    fs.appendFileSync(path.join(tmpRepo, "engine/overlay/chrome/browser/ui/zan/zan_switches.cc"), "\n// freeze gate test\n");
+    execFileSync("git", ["add", "engine/overlay/chrome/browser/ui/zan/zan_switches.cc"], { cwd: tmpRepo });
+    execFileSync("git", ["commit", "-q", "-m", "touch overlay"], { cwd: tmpRepo });
+
+    assert.equal(runBudget({ ZAN_ENGINE_FREEZE: "" }).status, 0);
+    assert.equal(runBudget({ ZAN_ENGINE_FREEZE: "   \t " }).status, 0);
+
+    const mergeGroupBlocked = runBudget(
+      { ZAN_ENGINE_FREEZE: "0.5.11 release cut in progress", EVENT_NAME: "merge_group" },
+      ["--merge-group"],
+    );
+    assert.notEqual(mergeGroupBlocked.status, 0, "merge_group must be blocked while ZAN_ENGINE_FREEZE is active");
+    assert.match(`${mergeGroupBlocked.stdout}\n${mergeGroupBlocked.stderr}`, /ZAN_ENGINE_FREEZE is active/);
+
+    // Post-merge push event is allowed.
+    const pushAllowed = runBudget({ ZAN_ENGINE_FREEZE: "0.5.11 release cut in progress", EVENT_NAME: "push" });
+    assert.equal(pushAllowed.status, 0, `${pushAllowed.stdout}\n${pushAllowed.stderr}`);
+
+    // Touching engine-manifest.json does NOT bypass ZAN_ENGINE_FREEZE (no merge-queue piggyback loophole).
+    const manifestPath = path.join(tmpRepo, "engine-manifest.json");
+    const manifestObj = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
+    manifestObj.appVersion = "0.5.11";
+    fs.writeFileSync(manifestPath, `${JSON.stringify(manifestObj, null, 2)}\n`, "utf8");
+    execFileSync("git", ["add", "engine-manifest.json"], { cwd: tmpRepo });
+    execFileSync("git", ["commit", "-q", "-m", "piggyback engine-manifest.json"], { cwd: tmpRepo });
+    const piggybackBlocked = runBudget({ ZAN_ENGINE_FREEZE: "0.5.11 release cut in progress", EVENT_NAME: "pull_request" });
+    assert.notEqual(piggybackBlocked.status, 0, "engine-manifest.json must not exempt ENGINE_INPUTS changes");
+
+    // (4) Pure ui/ change is allowed even while ZAN_ENGINE_FREEZE is active.
+    resetBase();
+    fs.appendFileSync(path.join(tmpRepo, "ui/hello.txt"), "ui tweak\n");
+    execFileSync("git", ["add", "ui/hello.txt"], { cwd: tmpRepo });
+    execFileSync("git", ["commit", "-q", "-m", "ui only"], { cwd: tmpRepo });
+    const uiOnly = runBudget({ ZAN_ENGINE_FREEZE: "0.5.11 release cut in progress", EVENT_NAME: "pull_request" });
+    assert.equal(uiOnly.status, 0, `${uiOnly.stdout}\n${uiOnly.stderr}`);
+  } finally {
+    fs.rmSync(tmpRepo, { recursive: true, force: true });
+  }
+});
