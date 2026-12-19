@@ -1,0 +1,565 @@
+// Smooth sidebar tab drag split-merge & half-swap motion (PR-B):
+// - Hovering a dragged lone tab over the middle of another lone tab smoothly shortens the target row to its half
+//   and smoothly shortens & moves the dragged ghost to the other half, with 0 accent stroke/tint and 0 extra card.
+// - Switching left <-> right and pulling out of the middle band are C1 continuous at 120Hz.
+// - Releasing tightens both halves inward and fades in the shared split row background with < 1pt commit-frame jump
+//   and pixel/layout parity with a resting split row.
+// - Half swap (TAB_DROP_SWAP) smoothly trades halves with 0 accent stroke/tint and < 1pt commit jump.
+// - Zero words_over faults on every 120Hz frame; reduced motion snaps directly.
+
+fn sm_has_accent_preview(t : ui::Tester) -> Bool {
+  let acc_light = lg::surface_for(false).accent & 0xFFFFFF00L
+  let acc_dark = lg::surface_for(true).accent & 0xFFFFFF00L
+  for d in t.drawn() {
+    if d.alpha <= 0.01 {
+      continue
+    }
+    if d.h >= 24.0 && d.h <= 42.0 && d.w >= 40.0 {
+      if (d.ground & 0xFFL) > 0L {
+        let rgb = d.ground & 0xFFFFFF00L
+        if rgb == acc_light || rgb == acc_dark {
+          return true
+        }
+      }
+      if d.edge.0 > 0.0 && (d.edge.1 & 0xFFL) > 0L {
+        let ergb = d.edge.1 & 0xFFFFFF00L
+        if ergb == acc_light || ergb == acc_dark {
+          return true
+        }
+      }
+    }
+  }
+  false
+}
+
+///| Locates the visible ghost rect drawn in the overlay (topmost rounded row rect, active or transparent inactive).
+fn sm_find_ghost_rect(t : ui::Tester, _title : String) -> Option[(Double, Double, Double, Double)] {
+  let mut best : Option[(Double, Double, Double, Double)] = None
+  for d in t.drawn() {
+    if d.alpha > 0.5 && d.h >= 28.0 && d.h <= 38.0 && d.w >= 50.0 && d.w <= 260.0 {
+      if (d.radius - shell_ui::SHELL_ROW_R).abs() < 0.5 || (d.radius - shell_ui::SHELL_SPLIT_SLOT_R).abs() < 0.5 {
+        best = Some((d.x, d.y, d.w, d.h))
+      }
+    }
+  }
+  best
+}
+
+test "Split merge motion: hover shortens target and dragged tab smoothly with 0 accent preview and 0 words_over" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let st = sd_store(
+      calls,
+      [sd_tab(1, "Alpha Long Tab Title"), sd_tab(2, "Beta"), sd_tab(3, "Gamma Long Title"), sd_tab(4, "Delta")],
+      active=1,
+      host_back=false,
+    )
+    let t = sd_tree(st)
+    let (ax0, ay0, aw0, _) = t.get(view::Role::Button, label="Alpha Long Tab Title").rect
+    let (sx, sy) = sd_at(t, "Gamma Long Title", 0.4, 0.5)
+    let (ex, ey) = sd_at(t, "Alpha Long Tab Title", 0.8, 0.5)
+
+    t.move_to(sx, sy)
+    t.press_at(sx, sy)
+    t.hold_move(ex, ey)
+
+    let dt120 = 1000.0 / 120.0
+    let mut saw_mid_target_w = false
+    let mut saw_mid_ghost_w = false
+    let mut prev_tw = aw0
+    let mut max_tw_step = 0.0
+
+    for i in 0..<30 {
+      t.run_for(dt120)
+      debug_assert(!sm_has_accent_preview(t), "frame \{i}: must never draw accent stroke or tint preview")
+      let wof = t.words_over_faults()
+      debug_assert(wof.length() == 0, "frame \{i}: words_over must be 0, got: " + wof.join("; "))
+      let (_, _, tw, _) = t.get(view::Role::Button, label="Alpha Long Tab Title").rect
+      let step = (tw - prev_tw).abs()
+      if step > max_tw_step {
+        max_tw_step = step
+      }
+      if tw < aw0 - 15.0 && tw > aw0 * 0.62 {
+        saw_mid_target_w = true
+      }
+      match sm_find_ghost_rect(t, "Gamma Long Title") {
+        Some((_, _, gw, _)) =>
+          if gw < aw0 - 20.0 && gw > aw0 * 0.58 {
+            saw_mid_ghost_w = true
+          }
+        None => ()
+      }
+      prev_tw = tw
+    }
+
+    let (ax1, _, aw1, _) = t.get(view::Role::Button, label="Alpha Long Tab Title").rect
+    debug_assert(aw1 < aw0 * 0.65 && aw1 > aw0 * 0.40, "target row shortened to ~half width: \{aw0} -> \{aw1}")
+    debug_assert((ax1 - ax0).abs() < 2.0, "target stays on left when pointer on right: \{ax0} -> \{ax1}")
+    debug_assert(saw_mid_target_w, "target row width must transition smoothly through intermediate values")
+    debug_assert(saw_mid_ghost_w, "dragged ghost width must transition smoothly through intermediate values")
+    debug_assert(max_tw_step < 25.0, "120Hz target shrink step must be continuous, max_tw_step=\{max_tw_step}")
+
+    match sm_find_ghost_rect(t, "Gamma Long Title") {
+      Some((gx1, gy1, gw1, _)) => {
+        debug_assert(gw1 < aw0 * 0.60 && gw1 > aw0 * 0.35, "ghost shortened to ~half width: \{gw1}")
+        debug_assert(gx1 > ax1 + aw1 - 4.0, "ghost sits on right half beside target: gx=\{gx1} target_end=\{ax1 + aw1}")
+        debug_assert((gy1 - (ay0 + 2.0)).abs() < 2.0, "ghost aligns vertically with target row: gy=\{gy1} vs \{ay0 + 2.0}")
+      }
+      None => debug_assert(false, "dragged ghost must stay visible while hovered over target")
+    }
+
+    let _ = shell_ui::shell_tab_drag_cancel()
+    t.release(ex, ey)
+    t.run_for(300.0)
+    debug_assert(t.fanout_faults().length() == 0, "fanout <= 64")
+    t.dispose()
+  })
+}
+
+test "Split merge motion: left-right switch and pull-out cancel are continuous at 120Hz with 0 words_over" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let st = sd_store(
+      calls,
+      [sd_tab(1, "Alpha"), sd_tab(2, "Beta"), sd_tab(3, "Gamma")],
+      active=1,
+      host_back=false,
+    )
+    let t = sd_tree(st)
+    let (ax0, _, aw0, _) = t.get(view::Role::Button, label="Alpha").rect
+    let (sx, sy) = sd_at(t, "Gamma", 0.4, 0.5)
+    let (rx, ry) = sd_at(t, "Alpha", 0.8, 0.5)
+    let (lx, ly) = sd_at(t, "Alpha", 0.2, 0.5)
+
+    t.move_to(sx, sy)
+    t.press_at(sx, sy)
+    // Enter right half -> target Alpha on left.
+    t.hold_move(rx, ry)
+    t.run_for(220.0)
+    let (ax_left, _, aw_half, _) = t.get(view::Role::Button, label="Alpha").rect
+    debug_assert(aw_half < aw0 * 0.65, "target shortened on right hover: \{aw0} -> \{aw_half}")
+
+    // Switch to left half -> target Alpha smoothly slides to right half.
+    t.hold_move(lx, ly)
+    let dt120 = 1000.0 / 120.0
+    let mut prev_x = ax_left
+    let mut max_step = 0.0
+    let mut sum_step = 0.0
+    let mut active_frames = 0
+    for i in 0..<30 {
+      t.run_for(dt120)
+      debug_assert(!sm_has_accent_preview(t), "switch frame \{i}: no accent preview")
+      let wof = t.words_over_faults()
+      debug_assert(wof.length() == 0, "switch frame \{i}: words_over == 0: " + wof.join("; "))
+      let (cur_x, _, _, _) = t.get(view::Role::Button, label="Alpha").rect
+      let step = (cur_x - prev_x).abs()
+      if step > 0.1 {
+        sum_step += step
+        active_frames += 1
+      }
+      if step > max_step {
+        max_step = step
+      }
+      prev_x = cur_x
+    }
+    let ax_right = prev_x
+    debug_assert(ax_right > ax_left + 80.0, "target moved to right half: \{ax_left} -> \{ax_right}")
+    let avg_step = if active_frames > 0 { sum_step / active_frames.to_double() } else { 0.0 }
+    debug_assert(active_frames >= 8, "left-right switch must animate across >= 8 frames at 120Hz, got \{active_frames}")
+    debug_assert(max_step < avg_step * 2.5 + 2.0, "switch max_step=\{max_step} must stay continuous (avg=\{avg_step})")
+
+    // Pull out below target row (cancel split merge) -> target smoothly expands back to full width.
+    let (ox, oy) = sd_at(t, "Beta", 0.5, 0.9)
+    t.hold_move(ox, oy)
+    let mut prev_w = t.get(view::Role::Button, label="Alpha").rect.2
+    let mut max_w_step = 0.0
+    let mut expand_frames = 0
+    for i in 0..<30 {
+      t.run_for(dt120)
+      let wof = t.words_over_faults()
+      debug_assert(wof.length() == 0, "pull-out frame \{i}: words_over == 0: " + wof.join("; "))
+      let cur_w = t.get(view::Role::Button, label="Alpha").rect.2
+      let step = (cur_w - prev_w).abs()
+      if step > 0.1 {
+        expand_frames += 1
+      }
+      if step > max_w_step {
+        max_w_step = step
+      }
+      prev_w = cur_w
+    }
+    debug_assert((prev_w - aw0).abs() < 1.0, "target expanded back to full width: \{aw0} vs \{prev_w}")
+    debug_assert(expand_frames >= 8, "pull-out must animate across >= 8 frames at 120Hz, got \{expand_frames}")
+    debug_assert(max_w_step < 25.0, "pull-out expand step continuous: max=\{max_w_step}")
+
+    let _ = shell_ui::shell_tab_drag_cancel()
+    t.release(ox, oy)
+    t.run_for(250.0)
+    t.dispose()
+  })
+}
+
+test "Split merge motion: release tightens both halves with < 1pt commit jump and matches resting split row" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let st = sd_store(
+      calls,
+      [sd_tab(1, "Alpha"), sd_tab(2, "Beta"), sd_tab(3, "Gamma")],
+      active=1,
+      host_back=false,
+    )
+    let t = sd_tree(st)
+    let (sx, sy) = sd_at(t, "Gamma", 0.4, 0.5)
+    let (ex, ey) = sd_at(t, "Alpha", 0.8, 0.5)
+
+    t.move_to(sx, sy)
+    t.press_at(sx, sy)
+    t.hold_move(ex, ey)
+    t.run_for(220.0)
+
+    let (a_pre_x, a_pre_y, a_pre_w, a_pre_h) = t.get(view::Role::Button, label="Alpha").rect
+    let a_pre_mid_y = a_pre_y + a_pre_h / 2.0
+    let g_pre = sm_find_ghost_rect(t, "Gamma")
+    debug_assert(g_pre is Some(_), "ghost visible before release")
+    let (g_pre_x, g_pre_y, g_pre_w, g_pre_h) = match g_pre {
+      Some(r) => r
+      None => (0.0, 0.0, 0.0, 0.0)
+    }
+    let g_pre_mid_y = g_pre_y + g_pre_h / 2.0
+
+    // Release -> synchronous PairSplitTabs commit.
+    t.release(ex, ey)
+    t.draw()
+    debug_assert(calls == ["pairSplitTabs:{\"sourceId\":3,\"targetId\":1,\"side\":\"right\"}"], calls.join(","))
+
+    let (a_c_x, a_c_y, _, a_c_h) = t.get(view::Role::Button, label="Alpha").rect
+    let (g_c_x, g_c_y, g_c_w, g_c_h) = t.get(view::Role::Button, label="Gamma").rect
+    // Commit-frame vertical center and horizontal position must jump < 1pt!
+    debug_assert(((a_c_y + a_c_h / 2.0) - a_pre_mid_y).abs() < 1.0, "Alpha mid_y commit jump < 1pt: pre=(\{a_pre_x},\{a_pre_y},\{a_pre_w},\{a_pre_h}) commit=(\{a_c_x},\{a_c_y},\{a_c_h})")
+    debug_assert(((g_c_y + g_c_h / 2.0) - g_pre_mid_y).abs() < 1.0, "Gamma mid_y commit jump < 1pt")
+    debug_assert((g_c_x - g_pre_x).abs() < 1.5, "Gamma x commit jump < 1.5pt: \{g_pre_x} -> \{g_c_x}")
+    debug_assert((g_c_w - g_pre_w).abs() < 2.0, "Gamma w commit jump < 2pt: \{g_pre_w} -> \{g_c_w}")
+    debug_assert(a_c_h > 32.0, "release starts near full row height before tightening: h=\{a_c_h}")
+    let _ = (a_pre_x, a_pre_w, a_c_x)
+
+    // Animate release tighten at 120Hz -> 0 words_over, height tightens to 30pt (SHELL_ROW_H - 2*SHELL_SPLIT_GROUP_PAD).
+    let dt120 = 1000.0 / 120.0
+    for i in 0..<30 {
+      t.run_for(dt120)
+      let wof = t.words_over_faults()
+      debug_assert(wof.length() == 0, "release frame \{i}: words_over == 0: " + wof.join("; "))
+    }
+    let (a_end_x, a_end_y, a_end_w, a_end_h) = t.get(view::Role::Button, label="Alpha").rect
+    let (g_end_x, g_end_y, g_end_w, g_end_h) = t.get(view::Role::Button, label="Gamma").rect
+    debug_assert((a_end_h - 30.0).abs() < 0.5, "Alpha tightened to final split half height 30pt: \{a_end_h}")
+    debug_assert((g_end_h - 30.0).abs() < 0.5, "Gamma tightened to final split half height 30pt: \{g_end_h}")
+
+    // Compare against a freshly built resting split row with identical tabs.
+    let ref_calls : Array[String] = []
+    let ref_st = sd_store(
+      ref_calls,
+      [sd_tab(1, "Alpha", split="p"), sd_tab(3, "Gamma", split="p"), sd_tab(2, "Beta")],
+      active=1,
+      host_back=false,
+    )
+    let ref_t = sd_tree(ref_st)
+    let (ra_x, ra_y, ra_w, ra_h) = ref_t.get(view::Role::Button, label="Alpha").rect
+    let (rg_x, rg_y, rg_w, rg_h) = ref_t.get(view::Role::Button, label="Gamma").rect
+    debug_assert((a_end_x - ra_x).abs() < 0.5 && (a_end_y - ra_y).abs() < 0.5 && (a_end_w - ra_w).abs() < 0.5 && (a_end_h - ra_h).abs() < 0.5,
+      "Alpha end rect matches resting split row: (\{a_end_x},\{a_end_y},\{a_end_w},\{a_end_h}) vs (\{ra_x},\{ra_y},\{ra_w},\{ra_h})")
+    debug_assert((g_end_x - rg_x).abs() < 0.5 && (g_end_y - rg_y).abs() < 0.5 && (g_end_w - rg_w).abs() < 0.5 && (g_end_h - rg_h).abs() < 0.5,
+      "Gamma end rect matches resting split row: (\{g_end_x},\{g_end_y},\{g_end_w},\{g_end_h}) vs (\{rg_x},\{rg_y},\{rg_w},\{rg_h})")
+
+    ref_t.dispose()
+    t.dispose()
+  })
+}
+
+test "Split merge motion: half swap trades sides smoothly with 0 accent preview, < 1pt commit jump, and 0 words_over" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let st = sd_store(
+      calls,
+      [sd_tab(1, "Left", split="p"), sd_tab(2, "Right", split="p"), sd_tab(3, "Gamma")],
+      active=1,
+      host_back=false,
+    )
+    let t = sd_tree(st)
+    let (lx0, _, _, _) = t.get(view::Role::Button, label="Left").rect
+    let (rx0, _, _, _) = t.get(view::Role::Button, label="Right").rect
+    let (sx, sy) = sd_at(t, "Left", 0.4, 0.5)
+    let (ex, ey) = sd_at(t, "Right", 0.6, 0.5)
+
+    t.move_to(sx, sy)
+    t.press_at(sx, sy)
+    t.hold_move(ex, ey)
+
+    let dt120 = 1000.0 / 120.0
+    let mut saw_mid = false
+    for i in 0..<30 {
+      t.run_for(dt120)
+      debug_assert(!sm_has_accent_preview(t), "swap frame \{i}: must never draw accent stroke/tint")
+      let wof = t.words_over_faults()
+      debug_assert(wof.length() == 0, "swap frame \{i}: words_over == 0: " + wof.join("; "))
+      let (cur_rx, _, _, _) = t.get(view::Role::Button, label="Right").rect
+      if cur_rx < rx0 - 15.0 && cur_rx > lx0 + 15.0 {
+        saw_mid = true
+      }
+    }
+    let (r_pre_x, _, _, _) = t.get(view::Role::Button, label="Right").rect
+    debug_assert(saw_mid, "partner Right must slide smoothly across toward Left's slot")
+    debug_assert((r_pre_x - lx0).abs() < 2.0, "partner Right settled into Left's slot: \{r_pre_x} vs \{lx0}")
+
+    t.release(ex, ey)
+    t.draw()
+    debug_assert(calls == ["swapSplitPanes:{\"id\":1}"], calls.join(","))
+    let (r_c_x, _, _, _) = t.get(view::Role::Button, label="Right").rect
+    let (l_c_x, _, _, _) = t.get(view::Role::Button, label="Left").rect
+    debug_assert((r_c_x - r_pre_x).abs() < 1.0, "Right commit jump < 1pt: \{r_pre_x} -> \{r_c_x}")
+    debug_assert((l_c_x - rx0).abs() < 1.5, "Left landed in Right's slot with < 1.5pt jump: \{l_c_x} vs \{rx0}")
+    t.run_for(250.0)
+    debug_assert(t.words_over_faults().length() == 0, "swap end words_over == 0")
+    t.dispose()
+  })
+}
+
+test "Split merge motion: reduced motion snaps hover, switch, pull-out, release, and swap directly" {
+  with_zan_test_globals(fn() {
+    ui::set_reduced_motion(Some(true))
+    let calls : Array[String] = []
+    let st = sd_store(
+      calls,
+      [sd_tab(1, "Alpha"), sd_tab(2, "Beta"), sd_tab(3, "Gamma")],
+      active=1,
+      host_back=false,
+    )
+    let t = sd_tree(st)
+    let (_, _, aw0, _) = t.get(view::Role::Button, label="Alpha").rect
+    let (sx, sy) = sd_at(t, "Gamma", 0.4, 0.5)
+    let (ex, ey) = sd_at(t, "Alpha", 0.8, 0.5)
+
+    t.move_to(sx, sy)
+    t.press_at(sx, sy)
+    t.hold_move(ex, ey)
+    t.draw()
+    let (_, _, aw_now, _) = t.get(view::Role::Button, label="Alpha").rect
+    debug_assert(aw_now < aw0 * 0.65, "reduced motion snaps target to half width immediately: \{aw0} -> \{aw_now}")
+    debug_assert(!sm_has_accent_preview(t), "reduced motion: no accent preview")
+    debug_assert(t.words_over_faults().length() == 0, "reduced motion hover: words_over == 0")
+
+    t.release(ex, ey)
+    t.draw()
+    let (_, _, _, a_h) = t.get(view::Role::Button, label="Alpha").rect
+    debug_assert((a_h - 30.0).abs() < 0.5, "reduced motion release snaps to 30pt split half immediately: \{a_h}")
+    debug_assert(t.words_over_faults().length() == 0, "reduced motion release: words_over == 0")
+    ui::set_reduced_motion(None)
+    t.dispose()
+  })
+}
+
+test "Split merge motion: hover shows half background on both inactive target and inactive ghost, and top-down release has zero Frame-0 jump" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let st = sd_store(
+      calls,
+      [sd_tab(1, "Alpha"), sd_tab(2, "Beta"), sd_tab(3, "Gamma")],
+      active=1,
+      host_back=false,
+    )
+    let t = sd_tree(st)
+    let (_, ay0, _, ah0) = t.get(view::Role::Button, label="Alpha").rect
+    let (_, by0, _, bh0) = t.get(view::Role::Button, label="Beta").rect
+    let (_, gy0, _, gh0) = t.get(view::Role::Button, label="Gamma").rect
+    let a_mid0 = ay0 + ah0 / 2.0
+    let b_mid0 = by0 + bh0 / 2.0
+    let g_mid0 = gy0 + gh0 / 2.0
+
+    // 1. Drag active Alpha (row 0) down onto inactive Beta (row 1, right half).
+    let (sx, sy) = sd_at(t, "Alpha", 0.4, 0.5)
+    let (ex, ey) = sd_at(t, "Beta", 0.78, 0.5)
+    t.move_to(sx, sy)
+    t.press_at(sx, sy)
+    t.hold_move(ex, ey)
+    t.run_for(220.0)
+
+    // Verify inactive target Beta (left half) shows the neutral half background wash while shortened.
+    let (bx_h, by_h, bw_h, _) = t.get(view::Role::Button, label="Beta").rect
+    let mut target_has_bg = false
+    let hover_rgb = shell_ui::shell_wash_hover(false) & 0xFFFFFF00L
+    for d in t.drawn() {
+      if d.alpha > 0.5 && (d.ground & 0xFFL) > 0L && (d.ground & 0xFFFFFF00L) == hover_rgb {
+        if d.w >= 60.0 && d.w <= bw_h + 4.0 && d.y >= by_h - 2.0 && d.y <= by_h + 10.0 && d.x <= bx_h + 20.0 {
+          target_has_bg = true
+        }
+      }
+    }
+    debug_assert(target_has_bg, "inactive target half must display hover half background during split preview")
+
+    // Release top-to-bottom drag -> Frame 0 must NOT jump up 40pt to row 0, and Gamma below must NOT jump onto Beta|Alpha!
+    t.release(ex, ey)
+    t.draw()
+    let wof0 = t.words_over_faults()
+    debug_assert(wof0.length() == 0, "Frame-0 top-down release must have 0 words_over: " + wof0.join("; "))
+    let (_, b_c_y, _, b_c_h) = t.get(view::Role::Button, label="Beta").rect
+    let (_, a_c_y, _, a_c_h) = t.get(view::Role::Button, label="Alpha").rect
+    let (_, g_c_y, _, g_c_h) = t.get(view::Role::Button, label="Gamma").rect
+    let b_c_mid = b_c_y + b_c_h / 2.0
+    let a_c_mid = a_c_y + a_c_h / 2.0
+    let g_c_mid = g_c_y + g_c_h / 2.0
+    debug_assert((b_c_mid - b_mid0).abs() < 1.0, "Frame-0 Beta mid_y must not jump up: \{b_mid0} -> \{b_c_mid}")
+    debug_assert((a_c_mid - b_mid0).abs() < 1.0, "Frame-0 Alpha mid_y must not jump up: \{b_mid0} -> \{a_c_mid}")
+    debug_assert((g_c_mid - g_mid0).abs() < 1.0, "Frame-0 Gamma mid_y must stay at row 2 without jumping onto Beta|Alpha: \{g_mid0} -> \{g_c_mid}")
+
+    // Sample 120Hz frames: paired card glides monotonically from row 1 (b_mid0) up to row 0 (a_mid0) with no jump!
+    let dt120 = 1000.0 / 120.0
+    let mut prev_mid = b_c_mid
+    let mut max_step = 0.0
+    for i in 0..<36 {
+      t.run_for(dt120)
+      let wof = t.words_over_faults()
+      debug_assert(wof.length() == 0, "top-down release frame \{i}: words_over == 0: " + wof.join("; "))
+      let (_, cy, _, ch) = t.get(view::Role::Button, label="Beta").rect
+      let cur_mid = cy + ch / 2.0
+      let step = (cur_mid - prev_mid).abs()
+      if step > max_step {
+        max_step = step
+      }
+      debug_assert(cur_mid <= prev_mid + 0.05, "top-down release must rise monotonically: \{prev_mid} -> \{cur_mid}")
+      prev_mid = cur_mid
+    }
+    debug_assert((prev_mid - a_mid0).abs() < 1.0, "paired card settled cleanly at row 0: \{a_mid0} vs \{prev_mid}")
+    debug_assert(max_step < 5.0, "120Hz top-down release max step must be smooth (< 5pt), got \{max_step}")
+    t.dispose()
+
+    // 2. Drag inactive Gamma onto active Alpha -> inactive ghost shows half background during preview,
+    //    and returns to transparent when pulled out to normal reorder.
+    let calls2 : Array[String] = []
+    let st2 = sd_store(calls2, [sd_tab(1, "Alpha"), sd_tab(2, "Beta"), sd_tab(3, "Gamma")], active=1, host_back=false)
+    let t2 = sd_tree(st2)
+    let (gsx, gsy) = sd_at(t2, "Gamma", 0.4, 0.5)
+    let (arx, ary) = sd_at(t2, "Alpha", 0.78, 0.5)
+    t2.move_to(gsx, gsy)
+    t2.press_at(gsx, gsy)
+    t2.hold_move(arx, ary)
+    t2.run_for(220.0)
+    let mut ghost_has_bg = false
+    let active_half_rgb = shell_ui::shell_split_slot_active_wash(false) & 0xFFFFFF00L
+    for d in t2.drawn() {
+      if d.alpha > 0.5 && (d.ground & 0xFFL) > 0L && (d.ground & 0xFFFFFF00L) == active_half_rgb {
+        if d.w >= 60.0 && d.w <= 150.0 && d.x > 110.0 {
+          ghost_has_bg = true
+        }
+      }
+    }
+    debug_assert(ghost_has_bg, "dragged ghost must display active half background during split preview")
+    // Pull out below Beta -> ghost returns to active full-row card wash (not stuck in split-half wash).
+    let (ox, oy) = sd_at(t2, "Beta", 0.5, 0.92)
+    t2.hold_move(ox, oy)
+    t2.run_for(220.0)
+    let mut ghost_full_after = false
+    for d in t2.drawn() {
+      if d.alpha > 0.5 && (d.ground & 0xFFL) > 0L && d.w > 180.0 && d.y > oy - 25.0 && d.y < oy + 25.0 {
+        ghost_full_after = true
+      }
+    }
+    debug_assert(ghost_full_after, "dragged ghost must return to active full-row card outside split preview")
+    let _ = shell_ui::shell_tab_drag_cancel()
+    t2.release(ox, oy)
+    t2.run_for(250.0)
+    t2.dispose()
+  })
+}
+
+test "Split merge motion: top-down release with async host snapshot confirmation keeps rows below on unified FLIP curve with 0 words_over" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let st = sd_store(
+      calls,
+      [sd_tab(1, "Alpha"), sd_tab(2, "Beta"), sd_tab(3, "Gamma"), sd_tab(4, "Delta")],
+      active=1,
+      host_back=false,
+    )
+    let t = sd_tree(st)
+    t.set_frame_period(1000.0 / 60.0)
+    let (_, ay0, _, ah0) = t.get(view::Role::Button, label="Alpha").rect
+    let (_, by0, _, bh0) = t.get(view::Role::Button, label="Beta").rect
+    let (_, gy0, _, gh0) = t.get(view::Role::Button, label="Gamma").rect
+    let (_, dy0, _, dh0) = t.get(view::Role::Button, label="Delta").rect
+    let a_mid0 = ay0 + ah0 / 2.0
+    let b_mid0 = by0 + bh0 / 2.0
+    let g_mid0 = gy0 + gh0 / 2.0
+    let d_mid0 = dy0 + dh0 / 2.0
+
+    let (sx, sy) = sd_at(t, "Alpha", 0.4, 0.5)
+    let (ex, ey) = sd_at(t, "Beta", 0.78, 0.5)
+    t.move_to(sx, sy)
+    t.press_at(sx, sy)
+    // Gradual 60Hz drag like real Zan window.
+    for s in 1..<21 {
+      let f = s.to_double() / 20.0
+      t.hold_move(sx + (ex - sx) * f, sy + (ey - sy) * f)
+      t.run_for(16.666)
+    }
+    t.run_for(250.0)
+
+    // Release on Beta right half -> draw_ahead starts unified FLIP for Beta|Alpha + Gamma + Delta.
+    t.release(ex, ey)
+    // Host (Chromium) confirms pairSplitTabs with real split_id before the animation finishes!
+    st.apply_snapshot(split_test_snapshot(
+      false,
+      1,
+      260,
+      [
+        sd_tab(2, "Beta", split="real-sp-1"),
+        sd_tab(1, "Alpha", split="real-sp-1"),
+        sd_tab(3, "Gamma"),
+        sd_tab(4, "Delta"),
+      ].join(","),
+    ))
+    t.draw()
+
+    let mut prev_b = b_mid0
+    let mut prev_g = g_mid0
+    let mut prev_d = d_mid0
+    let mut max_step_b = 0.0
+    let mut max_step_g = 0.0
+    let mut max_step_d = 0.0
+    for i in 0..<20 {
+      if i > 0 {
+        t.run_for(1000.0 / 60.0)
+      }
+      let wof = t.words_over_faults()
+      debug_assert(wof.length() == 0, "async-confirm frame \{i}: words_over == 0: " + wof.join("; "))
+      let (_, by, _, bh) = t.get(view::Role::Button, label="Beta").rect
+      let (_, gy, _, gh) = t.get(view::Role::Button, label="Gamma").rect
+      let (_, dy, _, dh) = t.get(view::Role::Button, label="Delta").rect
+      let bm = by + bh / 2.0
+      let gm = gy + gh / 2.0
+      let dm = dy + dh / 2.0
+      let sb = (bm - prev_b).abs()
+      let sg = (gm - prev_g).abs()
+      let sd = (dm - prev_d).abs()
+      if sb > max_step_b { max_step_b = sb }
+      if sg > max_step_g { max_step_g = sg }
+      if sd > max_step_d { max_step_d = sd }
+      debug_assert(bm <= prev_b + 0.5, "frame \{i}: Beta must move up monotonically: \{prev_b} -> \{bm}")
+      debug_assert(gm <= prev_g + 0.5, "frame \{i}: Gamma must move up monotonically: \{prev_g} -> \{gm}")
+      debug_assert(dm <= prev_d + 0.5, "frame \{i}: Delta must move up monotonically: \{prev_d} -> \{dm}")
+      // No row may jump an entire row (~40pt) in a single 60Hz frame!
+      debug_assert(sb < 15.0, "frame \{i}: Beta single-frame jump < 15pt, got \{sb} (\{prev_b} -> \{bm})")
+      debug_assert(sg < 15.0, "frame \{i}: Gamma single-frame jump < 15pt, got \{sg} (\{prev_g} -> \{gm})")
+      debug_assert(sd < 15.0, "frame \{i}: Delta single-frame jump < 15pt, got \{sd} (\{prev_d} -> \{dm})")
+      // Rows below must stay cleanly separated from the paired card on every frame!
+      debug_assert(gm - bm > 34.0, "frame \{i}: Gamma must stay ~40pt below Beta|Alpha, gap=\{gm - bm}")
+      debug_assert(dm - gm > 34.0, "frame \{i}: Delta must stay ~40pt below Gamma, gap=\{dm - gm}")
+      prev_b = bm
+      prev_g = gm
+      prev_d = dm
+    }
+    debug_assert((prev_b - a_mid0).abs() < 1.0, "Beta|Alpha settled at row 0: \{a_mid0} vs \{prev_b}")
+    debug_assert((prev_g - b_mid0).abs() < 1.0, "Gamma settled at row 1: \{b_mid0} vs \{prev_g}")
+    debug_assert((prev_d - g_mid0).abs() < 1.0, "Delta settled at row 2: \{g_mid0} vs \{prev_d}")
+    let _ = (max_step_b, max_step_g, max_step_d)
+    t.dispose()
+  })
+}

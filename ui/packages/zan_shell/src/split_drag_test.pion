@@ -370,8 +370,11 @@ test "Split drag: the frame a drop lets go on already shows the pair made, swapp
     sd_drop_frame(t, "Gamma", sd_at(t, "Alpha", 0.8, 0.5))
     let (ax, ay, aw, _) = t.get(view::Role::Button, label="Alpha").rect
     let (gx, gy, _, _) = t.get(view::Role::Button, label="Gamma").rect
-    debug_assert((ay - gy).abs() < 1.0 && gx >= ax + aw - 0.5, "drop frame: Alpha | Gamma side by side (\{ax},\{ay}) (\{gx},\{gy})")
+    // Mid-flight release preserves the ghost's live position (< 1pt jump) and tightens smoothly into the row;
+    // both halves are already in the paired split row (never 80pt apart as separate rows before).
+    debug_assert((ay - gy).abs() < 8.0 && gx >= ax + aw - 4.0, "drop frame: Alpha | Gamma side by side (\{ax},\{ay}) (\{gx},\{gy})")
     debug_assert(calls.contains("pairSplitTabs:{\"sourceId\":3,\"targetId\":1,\"side\":\"right\"}"), calls.join(","))
+    t.run_for(200.0)
     for _ in 0..<12 {
       t.draw()
       let (_, ay2, _, _) = t.get(view::Role::Button, label="Alpha").rect
