@@ -16,6 +16,7 @@ using zan::OverlaySnapshotUpdateKind;
 using zan::OverlaySyncState;
 using zan::PlanSidebarOmniboxDispatch;
 using zan::ShouldDeliverOmniboxPostTask;
+using zan::ShouldHideOverlayBeforeShortcut;
 using zan::ShouldInvalidateOverlayBase;
 
 void TestOmniboxCloseLateCallbackDoesNotDirtyBase() {
@@ -244,6 +245,42 @@ void TestOmniboxDeltaDispatchCapabilityAndFallback() {
   assert(host.build_snapshot_calls == 4);
 }
 
+void TestFindShortcutHidesVisibleOverlayAndPassesThrough() {
+  struct FakeShellShortcutRouter {
+    bool overlay_showing = false;
+    int hide_calls = 0;
+
+    bool HandleShortcut(std::string_view action) {
+      if (action == "find") {
+        if (ShouldHideOverlayBeforeShortcut(action, overlay_showing)) {
+          ++hide_calls;
+          overlay_showing = false;
+        }
+        return false;
+      }
+      return true;
+    }
+  };
+
+  FakeShellShortcutRouter router;
+  // Cmd+K open -> Cmd+F: synchronously hides overlay, returns false so
+  // Chromium opens FindBar immediately with zero overlap/flicker.
+  router.overlay_showing = true;
+  assert(!router.HandleShortcut("find"));
+  assert(router.hide_calls == 1);
+  assert(!router.overlay_showing);
+
+  // Overlay already hidden -> Cmd+F: no-op hide, still returns false.
+  assert(!router.HandleShortcut("find"));
+  assert(router.hide_calls == 1);
+
+  // Other shortcuts do not trigger the find pre-hide helper.
+  assert(!ShouldHideOverlayBeforeShortcut("command_palette", true));
+  assert(!ShouldHideOverlayBeforeShortcut("focus_location", true));
+  assert(!ShouldHideOverlayBeforeShortcut("new_tab", true));
+  assert(!ShouldHideOverlayBeforeShortcut("", true));
+}
+
 }  // namespace
 
 int main() {
@@ -257,6 +294,7 @@ int main() {
   TestOmniboxPostTaskGenerationFence();
   TestWarmHiddenOverlayReclaimDelayBounds();
   TestOmniboxDeltaDispatchCapabilityAndFallback();
+  TestFindShortcutHidesVisibleOverlayAndPassesThrough();
   std::printf("OVERLAY_SYNC_POLICY_TEST_PASS\n");
   return 0;
 }

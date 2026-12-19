@@ -9,6 +9,10 @@ class NativeViewHost;
 
 namespace zan {
 class ZanInvarLoader;
+void PrepareRemoteLayer(ZanInvarLoader* owner,
+                        int id,
+                        views::NativeViewHost* host,
+                        int radius);
 void SyncRemoteLayer(ZanInvarLoader* owner,
                      int id,
                      views::NativeViewHost* host,

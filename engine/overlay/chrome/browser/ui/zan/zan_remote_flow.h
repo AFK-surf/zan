@@ -79,6 +79,46 @@ class RemoteFlow {
   std::deque<Frame> pending_;
 };
 
+// Pure pre-show compositor lock policy for macOS remote GPU surfaces.
+// Holding a bounded fail-open ui::CompositorLock during PrepareRemoteLayer()
+// prevents an empty Frame #0 from claiming VSync #1 before the first texture
+// resolves, while immediately releasing the lock if no GPU work is in flight.
+inline bool CanRemoteSurfaceProduceFrame(bool parked,
+                                         bool has_parent,
+                                         bool layout_empty,
+                                         bool has_compositor,
+                                         bool compositor_visible,
+                                         bool layer_visible,
+                                         bool preparing) {
+  return !parked && has_parent && !layout_empty && has_compositor &&
+         ((compositor_visible && layer_visible) || preparing);
+}
+
+inline bool ShouldHoldShowLockOnPrepare(bool already_showing,
+                                        bool has_host,
+                                        bool has_parent,
+                                        bool layout_empty,
+                                        bool has_compositor) {
+  return !already_showing && has_host && has_parent && !layout_empty &&
+         has_compositor;
+}
+
+inline bool ShouldReleaseShowLockAfterPrepareTick(bool preparing,
+                                                  bool draw_in_flight,
+                                                  bool unbinding) {
+  return preparing && !draw_in_flight && !unbinding;
+}
+
+inline bool ShouldSkipVisibilityDirtyWhilePreparing(bool is_visible,
+                                                    bool preparing) {
+  return is_visible && preparing;
+}
+
+inline bool ShouldReleaseShowLockOnUnbindDone(bool preparing,
+                                              bool can_produce_frame) {
+  return !preparing || !can_produce_frame;
+}
+
 }  // namespace zan
 
 #endif

@@ -112,7 +112,12 @@ struct Texture {
   void UpdateDestructionSyncToken(gpu::SyncToken t) { token = t.value; }
 };
 using Image = std::shared_ptr<Texture>;
+using zan::CanRemoteSurfaceProduceFrame;
 using zan::RemoteFlow;
+using zan::ShouldHoldShowLockOnPrepare;
+using zan::ShouldReleaseShowLockAfterPrepareTick;
+using zan::ShouldReleaseShowLockOnUnbindDone;
+using zan::ShouldSkipVisibilityDirtyWhilePreparing;
 using Pool = zan::RemoteBufferPool<Image, gpu::SyncToken>;
 using Lease = ZanRemoteLease;
 enum class Action { kDraw, kRelease, kUnbind };
@@ -131,6 +136,16 @@ struct TransferableResource {
 }
 namespace ui {
 struct Compositor;
+struct CompositorLock {
+  int* counter = nullptr;
+  int timeout_ms = 0;
+  CompositorLock(int* c, int ms) : counter(c), timeout_ms(ms) {
+    if (counter) ++(*counter);
+  }
+  ~CompositorLock() {
+    if (counter) --(*counter);
+  }
+};
 struct CompositorObserver {
   virtual ~CompositorObserver() = default;
   virtual void OnCompositorVisibilityChanged(Compositor*, bool) = 0;
@@ -151,7 +166,13 @@ struct Compositor {
   CompositorObserver* observer = nullptr;
   CompositorAnimationObserver* anim_observer = nullptr;
   bool visible = true;
+  int active_locks = 0;
+  int last_lock_timeout_ms = 0;
   bool IsVisible() { return visible; }
+  std::unique_ptr<CompositorLock> GetCompositorLock(void*, int timeout_ms) {
+    last_lock_timeout_ms = timeout_ms;
+    return std::make_unique<CompositorLock>(&active_locks, timeout_ms);
+  }
   ContextFactory* context_factory() { return &factory; }
   void Show(bool v) { visible = v; if (observer) observer->OnCompositorVisibilityChanged(this, v); }
   void AddAnimationObserver(CompositorAnimationObserver* o) {
@@ -172,7 +193,9 @@ struct Compositor {
 struct LayerSolidColor {};
 struct LayerWithExternalTexture;
 struct Layer {
+  bool visible = true;
   std::vector<LayerWithExternalTexture*> children;
+  void SetVisible(bool v) { visible = v; }
   void Add(LayerWithExternalTexture* child);
   void Remove(LayerWithExternalTexture* child);
 };
@@ -184,7 +207,8 @@ struct LayerWithExternalTexture {
   float scale = 1;
   std::vector<std::function<void(gpu::SyncToken, bool)>> returns;
   int clears = 0;
-  bool IsVisible() { return visible; }
+  // Mirror Chromium ui::Layer::IsVisible() walking parent chain to root_layer.
+  bool IsVisible() { return visible && (!parent_ || parent_->visible); }
   Compositor compositor;
   Compositor* GetCompositor() { return &compositor; }
   Layer* parent() { return parent_; }
@@ -342,6 +366,74 @@ int main() {
   TestParkThenDestroyUnbindsAndErases();
   TestParkTargetChangedOnReopenRebindsCleanly();
   TestParkMultiSurfaceSidebarTickNoDesync();
+  // Pre-show Prepare(): acquires 16ms CompositorLock, synchronously ticks &
+  // dispatches GPU draw while compositor is still invisible, suppresses
+  // spurious visibility dirtying on ShowInactive, avoids redundant Sync(),
+  // and releases lock immediately on Resolve() or fail-open when idle.
+  {
+    RemoteHost ph;
+    views::NativeViewHost host;
+    host.size_ = {640, 420};
+    ph.Sync(7, &host, 0);
+    Surface& ps = ph.surfaces_[7];
+    ps.layer.compositor.visible = true;
+    ph.Tick();
+    assert(!ps.NeedsBind());
+    const Lease k1{1, 1, 1, 7, 0};
+    assert(ps.flow.Push(k1, true, 1, 0, 0));
+    ph.SubmitNext(ps);
+    ph.Resolve(ph.sent.back(), true, false, {1});
+    assert(ps.binding.serial == 1);
+    ph.Park(7);
+    // Simulate NativeWidgetMacNSWindowHost::OnVisibilityChanged(false):
+    // both compositor->SetVisible(false) AND root_layer->SetVisible(false)
+    // so s.layer.IsVisible() walks parent chain and returns false.
+    host.layer_.SetVisible(false);
+    ps.layer.compositor.visible = false;
+    assert(ps.parked && !ps.layer.IsVisible() && !ps.Showing() &&
+           ps.layer.compositor.active_locks == 0);
+
+    // Warm Prepare() with GPU packet produced during synchronous Tick() even
+    // while ancestor root_layer is still hidden (layer.IsVisible() == false).
+    ph.api.on_tick = [&] {
+      NSData data{16};
+      assert(RemoteHost::Packet(&ph, {1, 1, 2, 7, 1}, &data, 3) == 1);
+    };
+    const size_t sent_before = ph.sent.size();
+    ph.Prepare(7, &host, 0);
+    assert(ps.preparing && ps.show_lock && ps.layer.compositor.active_locks == 1);
+    assert(ps.layer.compositor.last_lock_timeout_ms == 16);
+    assert(ph.sent.size() == sent_before + 1 && ph.sent.back().action == Action::kDraw);
+    // ShowInactive makes root_layer and compositor visible: must not dirty or rebind.
+    host.layer_.SetVisible(true);
+    ps.layer.compositor.Show(true);
+    assert(ps.layer.IsVisible() && !ps.dirty && !ph.timer_.IsRunning());
+    // Sync() after ShowInactive with unchanged geometry/scale is a no-op.
+    const int inv_before = ph.api.invalidated;
+    ph.Sync(7, &host, 0);
+    assert(ph.api.invalidated == inv_before && !ph.timer_.IsRunning());
+    // Resolve() installs texture and immediately releases CompositorLock.
+    ph.Resolve(ph.sent.back(), true, false, {2});
+    assert(!ps.preparing && !ps.show_lock && ps.layer.compositor.active_locks == 0);
+
+    // Fail-open guard: Prepare() when Tick() produces no draw releases lock immediately.
+    ph.Park(7);
+    host.layer_.SetVisible(false);
+    ps.layer.compositor.visible = false;
+    ph.api.on_tick = {};
+    ph.Prepare(7, &host, 0);
+    assert(!ps.preparing && !ps.show_lock && ps.layer.compositor.active_locks == 0);
+
+    // Re-entrancy guard: Prepare() called while in_tick_ releases lock and schedules.
+    ph.Park(7);
+    host.layer_.SetVisible(false);
+    ps.layer.compositor.visible = false;
+    ph.in_tick_ = true;
+    ph.Prepare(7, &host, 0);
+    ph.in_tick_ = false;
+    assert(!ps.preparing && !ps.show_lock && ps.layer.compositor.active_locks == 0);
+    assert(ph.timer_.IsRunning() && ph.timer_.last_delay == 0);
+  }
   RemoteHost h;
   Surface& s = h.surfaces_[1];
   int wakes = 0;
@@ -438,6 +530,8 @@ if __name__ == "__main__":
         "void HandleDone(",
         "void Watch(",
         "void Park(",
+        "bool ConfigureSurface(",
+        "void Prepare(",
         "void Sync(",
         "void Tick(",
         "static int Packet(",
