@@ -55,6 +55,7 @@ HARNESS_CODE = (
     stubs.STD_INCLUDES + r"""
 #include "chrome/browser/ui/zan/zan_frame_drag_policy.h"
 #include "chrome/browser/ui/zan/zan_frame_theme_policy.h"
+#include "chrome/browser/ui/zan/zan_overlay_command_policy.h"
 #include "chrome/browser/ui/zan/zan_sidebar_mode_policy.h"
 #include "chrome/browser/ui/zan/zan_space_shortcut_policy.h"
 #include "chrome/browser/ui/zan/zan_toast_policy.h"
@@ -73,7 +74,7 @@ constexpr int IDC_NEW_WINDOW = 34000;
 constexpr int IDC_NEW_INCOGNITO_WINDOW = 34001;
 constexpr int IDC_NEW_TAB = 34014;
 constexpr int IDC_SAVE_PAGE = 35004;
-constexpr int IDC_TAB_SEARCH = 40275;
+constexpr int IDC_TAB_SEARCH = 52500;
 constexpr int IDC_TOGGLE_VERTICAL_TABS = 40299;
 constexpr int IDC_OPTIONS = 40015;
 constexpr int IDC_HELP_PAGE_VIA_KEYBOARD = 40019;
@@ -95,6 +96,8 @@ constexpr int IDC_SHOW_DOWNLOADS = 40012;
 constexpr int IDC_SHOW_BOOKMARK_MANAGER = 40011;
 constexpr int IDC_SHOW_HISTORY = 40010;
 constexpr int IDC_FIND = 37000;
+constexpr int IDC_FIND_NEXT = 37001;
+constexpr int IDC_FIND_PREVIOUS = 37002;
 constexpr int IDC_FULLSCREEN = 34030;
 constexpr int IDC_EXIT = 34031;
 constexpr int IDC_PRINT = 35003;
@@ -857,6 +860,40 @@ int main() {
                                          "new_tab", "search_tabs",
                                          "toggle_sidebar", "open_settings"}),
          "1h: all 6 shortcut commands forwarded with exact action names");
+  for (int id : {IDC_FIND, IDC_FIND_NEXT, IDC_FIND_PREVIOUS}) {
+    Expect(TryHandleBrowserShortcut(&host, id) && handled.back() == "find",
+           "1h1: Find / Find Next / Find Previous route to find action on host");
+    Expect(TryHandleBrowserShortcut(&member, id) && handled.back() == "find",
+           "1h1: Find / Find Next / Find Previous route to find action on member");
+  }
+  // Anti-drift guard: every command mapped to a ShowFromHost overlay action
+  // must skip pre-dismissal in zan_overlay_command_policy.h, while every
+  // non-overlay action must dismiss the overlay first.
+  const auto is_overlay_retargeting_action = [](const string& action) {
+    return action == "focus_location" || action == "command_palette" ||
+           action == "new_tab" || action == "search_tabs" ||
+           action == "open_settings";
+  };
+  for (int id : {IDC_FOCUS_LOCATION, IDC_FOCUS_SEARCH, IDC_NEW_TAB,
+                 IDC_TAB_SEARCH, IDC_OPTIONS, IDC_FIND, IDC_FIND_NEXT,
+                 IDC_FIND_PREVIOUS, IDC_CLOSE_TAB, IDC_RELOAD,
+                 IDC_RELOAD_BYPASSING_CACHE, IDC_STOP, IDC_BACK, IDC_FORWARD,
+                 IDC_DUPLICATE_TAB, IDC_WINDOW_PIN_TAB, IDC_PIN_TARGET_TAB,
+                 IDC_COPY_URL, IDC_TOGGLE_VERTICAL_TABS}) {
+    const char* action = MapCommandIdToAction(id);
+    Expect(action != nullptr,
+           "1h1b: command in anti-drift table must be mapped by MapCommandIdToAction");
+    const bool retargets_overlay = is_overlay_retargeting_action(action);
+    Expect(ShouldDismissOverlayBeforeBrowserCommand(id) == !retargets_overlay,
+           "1h1b: ShouldDismissOverlayBeforeBrowserCommand must stay aligned with ShowFromHost actions");
+  }
+  Expect(!ShouldDismissOverlayBeforeBrowserCommand(IDC_FOCUS_TOOLBAR),
+         "1h1c: IDC_FOCUS_TOOLBAR retargets focus_location and must not pre-dismiss overlay");
+  for (int id : {IDC_PRINT, IDC_NEW_WINDOW, IDC_NEW_INCOGNITO_WINDOW,
+                 IDC_SAVE_PAGE}) {
+    Expect(ShouldDismissOverlayBeforeBrowserCommand(id),
+           "1h1d: non-intercepted browser commands must pre-dismiss overlay");
+  }
   Expect(ResolveCommandId("savePage") == IDC_SAVE_PAGE &&
              ResolveCommandId("stop") == IDC_STOP &&
              ResolveCommandId("openSettings") == IDC_OPTIONS,

@@ -216,7 +216,7 @@ int main() {
           &host, (__bridge void*)box,
           base::RepeatingCallback<bool(int)>([&](int cmd) {
             validated.push_back(cmd);
-            return cmd == 37000 || cmd == 39000 || cmd == 39001 || cmd == 34014;
+            return cmd == 37000 || cmd == 39001 || cmd == 39002 || cmd == 34014;
           }),
           base::RepeatingCallback<void(int)>([&](int cmd) {
             executed.push_back(cmd);
@@ -329,9 +329,9 @@ int main() {
 
         FakeMenuItem* item = [[FakeMenuItem alloc] init];
         item.itemAction = @selector(commandDispatch:);
-        item.itemTag = 39000;  // IDC_FOCUS_LOCATION
+        item.itemTag = 39001;  // IDC_FOCUS_LOCATION
         [container commandDispatch:item];
-        assert(executed_cmd == 39000);
+        assert(executed_cmd == 39001);
         assert(box.superview == nil);
         assert(host.detach_count == 1);
       }
@@ -362,8 +362,9 @@ int main() {
     }
 
     // 5. End-to-end AppKit commandDispatch -> ZanOverlayWidget::ExecuteBrowserCommand:
-    //    IDC_FIND / IDC_FIND_NEXT / IDC_FIND_PREVIOUS must Hide() before ExecuteCommand,
-    //    while IDC_FOCUS_LOCATION / IDC_NEW_TAB must NEVER Hide() beforehand.
+    //    Non-overlay commands (IDC_FIND*, IDC_CLOSE_TAB, IDC_RELOAD, IDC_PRINT)
+    //    must Hide() before ExecuteCommand, while IDC_FOCUS_LOCATION /
+    //    IDC_FOCUS_SEARCH / IDC_NEW_TAB must NEVER Hide() beforehand.
     {
       views::NativeViewHost host;
       host.widget = &fake_widget;
@@ -374,17 +375,31 @@ int main() {
       overlay.browser_ = &host_browser;
       overlay.showing = true;
 
+      constexpr int kIdcReload = 33002;
+      constexpr int kIdcNewTab = 34014;
+      constexpr int kIdcCloseTab = 34015;
+      constexpr int kIdcPrint = 35003;
       constexpr int kIdcFind = 37000;
       constexpr int kIdcFindNext = 37001;
       constexpr int kIdcFindPrevious = 37002;
-      constexpr int kIdcFocusLocation = 39000;
-      constexpr int kIdcNewTab = 34014;
+      constexpr int kIdcFocusToolbar = 39000;
+      constexpr int kIdcFocusLocation = 39001;
+      constexpr int kIdcFocusSearch = 39002;
+      constexpr int kIdcOptions = 40015;
+      constexpr int kIdcTabSearch = 52500;
       chrome::g_enabled.clear();
       chrome::g_enabled.insert({&host_browser, kIdcFind});
       chrome::g_enabled.insert({&host_browser, kIdcFindNext});
       chrome::g_enabled.insert({&host_browser, kIdcFindPrevious});
+      chrome::g_enabled.insert({&host_browser, kIdcCloseTab});
+      chrome::g_enabled.insert({&host_browser, kIdcReload});
+      chrome::g_enabled.insert({&host_browser, kIdcPrint});
+      chrome::g_enabled.insert({&host_browser, kIdcFocusToolbar});
       chrome::g_enabled.insert({&host_browser, kIdcFocusLocation});
+      chrome::g_enabled.insert({&host_browser, kIdcFocusSearch});
       chrome::g_enabled.insert({&host_browser, kIdcNewTab});
+      chrome::g_enabled.insert({&host_browser, kIdcOptions});
+      chrome::g_enabled.insert({&host_browser, kIdcTabSearch});
 
       const bool ok = zan::MountOverlayViewPlatform(
           &host, (__bridge void*)box,
@@ -406,8 +421,9 @@ int main() {
         showing_at_exec = overlay.showing;
       };
 
-      // IDC_FIND / IDC_FIND_NEXT / IDC_FIND_PREVIOUS -> Hide() then ExecuteCommand.
-      for (int cmd : {kIdcFind, kIdcFindNext, kIdcFindPrevious}) {
+      // Non-overlay commands -> Hide() then ExecuteCommand.
+      for (int cmd : {kIdcFind, kIdcFindNext, kIdcFindPrevious, kIdcCloseTab,
+                      kIdcReload, kIdcPrint}) {
         overlay.showing = true;
         window.fakeVisible = YES;
         chrome::g_events.clear();
@@ -423,8 +439,9 @@ int main() {
                 std::vector<std::string>{"hide", "exec:" + std::to_string(cmd)}));
       }
 
-      // IDC_FOCUS_LOCATION / IDC_NEW_TAB -> ExecuteCommand without prior Hide().
-      for (int cmd : {kIdcFocusLocation, kIdcNewTab}) {
+      // Overlay-retargeting commands (ShowFromHost) -> ExecuteCommand without prior Hide().
+      for (int cmd : {kIdcFocusToolbar, kIdcFocusLocation, kIdcFocusSearch,
+                      kIdcNewTab, kIdcOptions, kIdcTabSearch}) {
         overlay.showing = true;
         window.fakeVisible = YES;
         const int hides_before = overlay.hide_count;

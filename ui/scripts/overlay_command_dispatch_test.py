@@ -159,21 +159,33 @@ class ZanOverlayWidget {
 }  // namespace zan
 
 int main() {
+  constexpr int kIdcReload = 33002;
+  constexpr int kIdcNewTab = 34014;
+  constexpr int kIdcCloseTab = 34015;
+  constexpr int kIdcPrint = 35003;
   constexpr int kIdcFind = 37000;
   constexpr int kIdcFindNext = 37001;
   constexpr int kIdcFindPrevious = 37002;
-  constexpr int kIdcNewTab = 34014;
-  constexpr int kIdcFocusLocation = 39000;
-  constexpr int kIdcFocusSearch = 39001;
+  constexpr int kIdcFocusToolbar = 39000;
+  constexpr int kIdcFocusLocation = 39001;
+  constexpr int kIdcFocusSearch = 39002;
+  constexpr int kIdcOptions = 40015;
+  constexpr int kIdcTabSearch = 52500;
 
-  // Policy unit checks.
+  // Policy unit checks: default-dismiss everything except overlay-retargeting commands.
   static_assert(zan::ShouldDismissOverlayBeforeBrowserCommand(kIdcFind));
   static_assert(zan::ShouldDismissOverlayBeforeBrowserCommand(kIdcFindNext));
   static_assert(zan::ShouldDismissOverlayBeforeBrowserCommand(kIdcFindPrevious));
+  static_assert(zan::ShouldDismissOverlayBeforeBrowserCommand(kIdcCloseTab));
+  static_assert(zan::ShouldDismissOverlayBeforeBrowserCommand(kIdcReload));
+  static_assert(zan::ShouldDismissOverlayBeforeBrowserCommand(kIdcPrint));
+  static_assert(zan::ShouldDismissOverlayBeforeBrowserCommand(0));
+  static_assert(!zan::ShouldDismissOverlayBeforeBrowserCommand(kIdcNewTab));
+  static_assert(!zan::ShouldDismissOverlayBeforeBrowserCommand(kIdcFocusToolbar));
   static_assert(!zan::ShouldDismissOverlayBeforeBrowserCommand(kIdcFocusLocation));
   static_assert(!zan::ShouldDismissOverlayBeforeBrowserCommand(kIdcFocusSearch));
-  static_assert(!zan::ShouldDismissOverlayBeforeBrowserCommand(kIdcNewTab));
-  static_assert(!zan::ShouldDismissOverlayBeforeBrowserCommand(0));
+  static_assert(!zan::ShouldDismissOverlayBeforeBrowserCommand(kIdcOptions));
+  static_assert(!zan::ShouldDismissOverlayBeforeBrowserCommand(kIdcTabSearch));
 
   BrowserWindowInterface host_browser;
   BrowserWindowInterface member_browser;
@@ -183,7 +195,14 @@ int main() {
   chrome::g_enabled.insert({&host_browser, kIdcFind});
   chrome::g_enabled.insert({&host_browser, kIdcFindNext});
   chrome::g_enabled.insert({&host_browser, kIdcFindPrevious});
+  chrome::g_enabled.insert({&host_browser, kIdcCloseTab});
+  chrome::g_enabled.insert({&host_browser, kIdcReload});
+  chrome::g_enabled.insert({&host_browser, kIdcPrint});
   chrome::g_enabled.insert({&host_browser, kIdcNewTab});
+  chrome::g_enabled.insert({&host_browser, kIdcFocusToolbar});
+  chrome::g_enabled.insert({&host_browser, kIdcFocusSearch});
+  chrome::g_enabled.insert({&host_browser, kIdcOptions});
+  chrome::g_enabled.insert({&host_browser, kIdcTabSearch});
   chrome::g_enabled.insert({&member_browser, kIdcFocusLocation});
   chrome::g_enabled.insert({&member_browser, kIdcFind});
 
@@ -232,8 +251,10 @@ int main() {
   assert(chrome::g_executed[0].second == kIdcFind);
   assert((chrome::g_events == std::vector<std::string>{"hide", "exec:37000"}));
 
-  // IDC_FIND_NEXT / IDC_FIND_PREVIOUS also dismiss before execute.
-  for (int cmd : {kIdcFindNext, kIdcFindPrevious}) {
+  // IDC_FIND_NEXT / IDC_FIND_PREVIOUS / IDC_CLOSE_TAB / IDC_RELOAD / IDC_PRINT
+  // also dismiss before execute.
+  for (int cmd :
+       {kIdcFindNext, kIdcFindPrevious, kIdcCloseTab, kIdcReload, kIdcPrint}) {
     overlay.showing = true;
     chrome::g_events.clear();
     showing_at_exec = true;
@@ -244,16 +265,20 @@ int main() {
             std::vector<std::string>{"hide", "exec:" + std::to_string(cmd)}));
   }
 
-  // IDC_NEW_TAB must NOT dismiss overlay before executing.
-  overlay.showing = true;
-  const int hides_before_new_tab = overlay.hide_count;
-  chrome::g_events.clear();
-  showing_at_exec = false;
-  overlay.ExecuteBrowserCommand(kIdcNewTab);
-  assert(overlay.showing);
-  assert(showing_at_exec);
-  assert(overlay.hide_count == hides_before_new_tab);
-  assert((chrome::g_events == std::vector<std::string>{"exec:34014"}));
+  // Overlay-retargeting commands (ShowFromHost) must NOT dismiss overlay before executing.
+  for (int cmd : {kIdcNewTab, kIdcFocusToolbar, kIdcFocusSearch, kIdcOptions,
+                  kIdcTabSearch}) {
+    overlay.showing = true;
+    const int hides_before = overlay.hide_count;
+    chrome::g_events.clear();
+    showing_at_exec = false;
+    overlay.ExecuteBrowserCommand(cmd);
+    assert(overlay.showing);
+    assert(showing_at_exec);
+    assert(overlay.hide_count == hides_before);
+    assert((chrome::g_events ==
+            std::vector<std::string>{"exec:" + std::to_string(cmd)}));
+  }
 
   // Active member browser via invar_sidebar_->GetActiveBrowser() takes precedence,
   // and IDC_FOCUS_LOCATION must NOT dismiss overlay before executing.
@@ -270,7 +295,7 @@ int main() {
   assert(overlay.hide_count == hides_before_focus);
   assert(chrome::g_executed.back().first == &member_browser);
   assert(chrome::g_executed.back().second == kIdcFocusLocation);
-  assert((chrome::g_events == std::vector<std::string>{"exec:39000"}));
+  assert((chrome::g_events == std::vector<std::string>{"exec:39001"}));
 
   // Target is resolved BEFORE Hide() so state changes inside Hide() do not
   // reroute execution away from the pre-resolved live member browser.

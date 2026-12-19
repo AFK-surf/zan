@@ -208,6 +208,8 @@ const char* MapCommandIdToAction(int command_id) {
     case IDC_PIN_TARGET_TAB:
       return "pin_tab";
     case IDC_FIND:
+    case IDC_FIND_NEXT:
+    case IDC_FIND_PREVIOUS:
       return "find";
 #if !BUILDFLAG(IS_MAC)
     // Alt+F / Alt+E and F10: the sidebar's Zan Menu (zan_shell_view.cc).
