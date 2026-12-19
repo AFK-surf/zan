@@ -842,13 +842,13 @@ updater_win_roots.add("scripts/release/test-win-machine-installer.ps1")
 SYNC = "engine/scripts/sync-engine.mjs"
 
 def sync_line(line):
-    """None for a line that runs no sync (a comment may name it), else whether it is one sync passed --no-delta."""
+    """None for a line that runs no sync (a comment may name it), else (no_delta, no_dev) for one sync call."""
     try:
         words = shlex.shlex(line, posix=True, punctuation_chars=True)  # a shell's words: comments off, operators apart
         words.whitespace_split = True
         words = list(words)
     except ValueError:
-        return False  # a quote left open: not a line whose words can be told
+        return (False, False)  # a quote left open: not a line whose words can be told
     runs = [i for i, word in enumerate(words) if "sync-engine.mjs" in word]
     if not runs:
         return None
@@ -857,16 +857,21 @@ def sync_line(line):
         if word and not word.strip(";&|()<>"):
             arguments = arguments[:i]
             break
-    return len(runs) == 1 and "--no-delta" in arguments
+    return (len(runs) == 1 and "--no-delta" in arguments, len(runs) == 1 and "--dev" not in arguments)
 
 syncs = [
-    sync_line(line) for p in reach(browser_roots) if p in tracked and p != SYNC and not p.endswith(".md")
+    sync_line(line) for p in reach(browser_roots, [(SYNC, "")]) if p in tracked and p != SYNC and not p.endswith(".md")
     for line in text(p).splitlines() if "sync-engine.mjs" in line
 ]
 syncs = [said for said in syncs if said is not None]
-no_delta = [(SYNC, "updater/")] if syncs and all(syncs) else []
+unread_sync = []
+if syncs and all(nd for nd, _ in syncs):
+    unread_sync.append((SYNC, "updater/"))
+if syncs and all(nv for _, nv in syncs):
+    unread_sync.append((SYNC, "engine/scripts/engine-build-id.mjs"))
+    unread_sync.append((SYNC, "engine/scripts/ensure-mac-host.mjs"))
 
-held = {("browser", p) for p in included | reach(browser_roots, no_delta)}
+held = {("browser", p) for p in included | reach(browser_roots, unread_sync)}
 held |= {("updater_win", p) for p in reach(updater_win_roots) if not p.startswith(own)}
 if "--repository" in sys.argv[2:]:  # the scan itself, held to what is known to be read today
     for must in (

@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import crypto from "node:crypto";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
@@ -22,6 +23,172 @@ const manifestPath = path.resolve(rootDir, readFlag("--manifest", "engine-manife
 const engineBaseDir = path.resolve(rootDir, readFlag("--engine-dir", ".engine"));
 const platformKey = readFlag("--platform", `${process.platform}-${process.arch}`);
 const skipDelta = argv.includes("--no-delta") || process.env.ZAN_SYNC_NO_DELTA === "1";
+const devMode = argv.includes("--dev");
+const devRef = readFlag("--dev-ref", "HEAD");
+const repoDir = path.resolve(rootDir, readFlag("--repo", rootDir));
+
+const headers = {};
+if (process.env.ZAN_R2_TOKEN) {
+  headers.Authorization = `Bearer ${process.env.ZAN_R2_TOKEN}`;
+}
+
+function expandHome(p) {
+  if (!p) return "";
+  if (p === "~") return os.homedir();
+  if (p.startsWith("~/")) return path.join(os.homedir(), p.slice(2));
+  return p;
+}
+
+function resolveHostsDir() {
+  const explicit = readFlag("--hosts-dir", "") || process.env.ZAN_LOCAL_HOSTS_DIR || "";
+  if (explicit) return path.resolve(expandHome(explicit));
+  const defaultDir = path.join(os.homedir(), "zan-hosts");
+  return fs.existsSync(defaultDir) ? defaultDir : "";
+}
+
+function resolveArtifactUrl(relOrAbs, baseUrl) {
+  return relOrAbs.startsWith("http")
+    ? relOrAbs
+    : `${baseUrl.replace(/\/+$/, "")}/${relOrAbs.replace(/^\/+/, "")}`;
+}
+
+async function downloadAndVerify(url, dstPath, expectedSha) {
+  const res = await fetch(url, { headers });
+  if (!res.ok || !res.body) {
+    throw new Error(`Download failed: HTTP ${res.status} ${res.statusText}`);
+  }
+  const hash = crypto.createHash("sha256");
+  const out = fs.createWriteStream(dstPath);
+  const readable = Readable.fromWeb(res.body);
+  readable.on("data", (chunk) => hash.update(chunk));
+  await pipeline(readable, out);
+  const actualSha = hash.digest("hex");
+  if (actualSha !== expectedSha) {
+    throw new Error(`SHA-256 mismatch: expected ${expectedSha}, got ${actualSha}`);
+  }
+}
+
+function unpackArchive(archivePath, ext, extractDir) {
+  if (ext === ".zip") {
+    if (process.platform === "win32") {
+      // Git Bash puts GNU tar before System32; GNU tar treats "D:\..." as a remote host and cannot unzip .zip.
+      const winTar = path.join(process.env.SystemRoot || "C:\\Windows", "System32", "tar.exe");
+      execFileSync(fs.existsSync(winTar) ? winTar : "tar", ["-xf", archivePath, "-C", extractDir], {
+        stdio: "inherit",
+      });
+    } else {
+      execFileSync("unzip", ["-q", archivePath, "-d", extractDir], { stdio: "inherit" });
+    }
+  } else if (ext === ".tar.gz") {
+    execFileSync("tar", ["-xzf", archivePath, "-C", extractDir], { stdio: "inherit" });
+  } else {
+    execFileSync("tar", ["--zstd", "-xf", archivePath, "-C", extractDir], { stdio: "inherit" });
+  }
+}
+
+function swapIntoCache(extractDir, cacheDir) {
+  const oldDir = `${cacheDir}.old-${process.pid}`;
+  if (fs.existsSync(cacheDir)) {
+    fs.renameSync(cacheDir, oldDir);
+  }
+  try {
+    fs.renameSync(extractDir, cacheDir);
+  } catch (err) {
+    if (fs.existsSync(oldDir) && !fs.existsSync(cacheDir)) {
+      fs.renameSync(oldDir, cacheDir);
+    }
+    throw err;
+  }
+  fs.rmSync(oldDir, { recursive: true, force: true });
+  if (process.platform === "win32") {
+    try {
+      execFileSync(
+        "icacls",
+        [cacheDir, "/grant", "*S-1-15-2-1:(OI)(CI)(RX)", "*S-1-15-2-2:(OI)(CI)(RX)", "/T", "/Q"],
+        { stdio: "ignore" },
+      );
+    } catch {
+      console.warn("Warning: failed to grant AppContainer RX ACL on Windows host cache.");
+    }
+  }
+}
+
+if (devMode) {
+  const { SHA256_RE, computeEngineKey } = await import("./engine-build-id.mjs");
+  const manifest = fs.existsSync(manifestPath) ? JSON.parse(fs.readFileSync(manifestPath, "utf8")) : {};
+  const r2BaseUrl = (readFlag("--r2-base-url", "") || manifest.r2BaseUrl || "https://engine.zan.bz").replace(/\/+$/, "");
+  const keyInfo = computeEngineKey(repoDir, devRef, platformKey);
+  const engineKey = keyInfo.key;
+  const devVersion = `dev-${engineKey}`;
+  const engineRoot = path.join(engineBaseDir, devVersion);
+  const cacheDir = path.join(engineRoot, platformKey);
+  const markerPath = path.join(cacheDir, ".sha256");
+
+  if (fs.existsSync(markerPath) && SHA256_RE.test(fs.readFileSync(markerPath, "utf8").trim())) {
+    console.log(`Zan dev host ${devVersion} (${platformKey}) is up to date.`);
+    process.exit(0);
+  }
+
+  fs.mkdirSync(engineRoot, { recursive: true });
+  const stageDir = fs.mkdtempSync(path.join(engineRoot, `.stage-${platformKey}-`));
+  const extractDir = path.join(stageDir, "unpacked");
+  fs.mkdirSync(extractDir, { recursive: true });
+
+  try {
+    const hostsDir = resolveHostsDir();
+    const localHostDir = hostsDir ? path.join(hostsDir, engineKey) : "";
+    const localBuildJsonPath = localHostDir ? path.join(localHostDir, "build.json") : "";
+    if (
+      localHostDir &&
+      fs.existsSync(path.join(localHostDir, ".ready")) &&
+      fs.existsSync(localBuildJsonPath) &&
+      fs.existsSync(path.join(localHostDir, "Chromium.app"))
+    ) {
+      const localBuild = JSON.parse(fs.readFileSync(localBuildJsonPath, "utf8"));
+      if (!SHA256_RE.test(localBuild?.sha256 || "")) {
+        throw new Error(`Invalid sha256 in local host build.json: ${localBuildJsonPath}`);
+      }
+      fs.cpSync(path.join(localHostDir, "Chromium.app"), path.join(extractDir, "Chromium.app"), {
+        recursive: true,
+        verbatimSymlinks: true,
+      });
+      fs.copyFileSync(localBuildJsonPath, path.join(extractDir, "build.json"));
+      fs.writeFileSync(path.join(extractDir, ".sha256"), `${localBuild.sha256}\n`);
+      swapIntoCache(extractDir, cacheDir);
+      console.log(`Synced Zan dev host ${devVersion} (${platformKey}) from local hosts ${localHostDir} to ${cacheDir}`);
+      process.exit(0);
+    }
+
+    const buildJsonUrl = `${r2BaseUrl}/dev/${engineKey}/build.json`;
+    const metaRes = await fetch(buildJsonUrl, { headers });
+    if (!metaRes.ok) {
+      console.error(
+        `Dev host for engineKey ${engineKey} (${platformKey}, ref=${devRef}) not found at ${buildJsonUrl} (HTTP ${metaRes.status}).\n` +
+          `Build and upload it first:\n` +
+          `  node engine/scripts/ensure-mac-host.mjs --ref ${devRef} --upload-r2`,
+      );
+      process.exit(1);
+    }
+    const buildJson = await metaRes.json();
+    if (!buildJson?.url || !SHA256_RE.test(buildJson?.sha256 || "")) {
+      throw new Error(`Invalid dev host build.json at ${buildJsonUrl}: missing valid url or sha256`);
+    }
+
+    const archiveUrl = resolveArtifactUrl(buildJson.url, r2BaseUrl);
+    const ext = archiveUrl.endsWith(".zip") ? ".zip" : archiveUrl.endsWith(".tar.gz") ? ".tar.gz" : ".tar.zst";
+    const archivePath = path.join(stageDir, `host${ext}`);
+    console.log(`Downloading ${archiveUrl} ...`);
+    await downloadAndVerify(archiveUrl, archivePath, buildJson.sha256);
+    unpackArchive(archivePath, ext, extractDir);
+    fs.writeFileSync(path.join(extractDir, "build.json"), `${JSON.stringify(buildJson, null, 2)}\n`);
+    fs.writeFileSync(path.join(extractDir, ".sha256"), `${buildJson.sha256}\n`);
+    swapIntoCache(extractDir, cacheDir);
+    console.log(`Synced Zan dev host ${devVersion} (${platformKey}) from R2 to ${cacheDir}`);
+    process.exit(0);
+  } finally {
+    fs.rmSync(stageDir, { recursive: true, force: true });
+  }
+}
 
 const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
 const entry = manifest.artifacts?.[platformKey];
@@ -40,33 +207,6 @@ const markerPath = path.join(cacheDir, ".sha256");
 if (fs.existsSync(markerPath) && fs.readFileSync(markerPath, "utf8").trim() === entry.sha256) {
   console.log(`Zan host ${manifest.engineVersion} (${platformKey}) is up to date.`);
   process.exit(0);
-}
-
-const headers = {};
-if (process.env.ZAN_R2_TOKEN) {
-  headers.Authorization = `Bearer ${process.env.ZAN_R2_TOKEN}`;
-}
-
-function resolveArtifactUrl(relOrAbs) {
-  return relOrAbs.startsWith("http")
-    ? relOrAbs
-    : `${manifest.r2BaseUrl.replace(/\/$/, "")}/${relOrAbs.replace(/^\//, "")}`;
-}
-
-async function downloadAndVerify(url, dstPath, expectedSha) {
-  const res = await fetch(url, { headers });
-  if (!res.ok || !res.body) {
-    throw new Error(`Download failed: HTTP ${res.status} ${res.statusText}`);
-  }
-  const hash = crypto.createHash("sha256");
-  const out = fs.createWriteStream(dstPath);
-  const readable = Readable.fromWeb(res.body);
-  readable.on("data", (chunk) => hash.update(chunk));
-  await pipeline(readable, out);
-  const actualSha = hash.digest("hex");
-  if (actualSha !== expectedSha) {
-    throw new Error(`SHA-256 mismatch: expected ${expectedSha}, got ${actualSha}`);
-  }
 }
 
 function newestPionMtime(dir) {
@@ -131,7 +271,7 @@ async function tryIncrementalDeltaSync(stageDir, extractDir) {
       continue;
     }
 
-    const deltaUrl = resolveArtifactUrl(d.url);
+    const deltaUrl = resolveArtifactUrl(d.url, manifest.r2BaseUrl);
     const deltaPath = path.join(stageDir, "engine.zdelta");
     const sizeNote = typeof d.size === "number" && d.size > 0 ? ` (${(d.size / (1024 * 1024)).toFixed(2)} MB)` : "";
     console.log(
@@ -159,7 +299,7 @@ async function tryIncrementalDeltaSync(stageDir, extractDir) {
 
 fs.mkdirSync(engineRoot, { recursive: true });
 const stageDir = fs.mkdtempSync(path.join(engineRoot, `.stage-${platformKey}-`));
-const archiveUrl = resolveArtifactUrl(entry.url);
+const archiveUrl = resolveArtifactUrl(entry.url, manifest.r2BaseUrl);
 const ext = archiveUrl.endsWith(".zip") ? ".zip" : archiveUrl.endsWith(".tar.gz") ? ".tar.gz" : ".tar.zst";
 const archivePath = path.join(stageDir, `host${ext}`);
 const extractDir = path.join(stageDir, "unpacked");
@@ -170,22 +310,7 @@ try {
   if (!syncedByDelta) {
     console.log(`Downloading ${archiveUrl} ...`);
     await downloadAndVerify(archiveUrl, archivePath, entry.sha256);
-
-    if (ext === ".zip") {
-      if (process.platform === "win32") {
-        // Git Bash puts GNU tar before System32; GNU tar treats "D:\..." as a remote host and cannot unzip .zip.
-        const winTar = path.join(process.env.SystemRoot || "C:\\Windows", "System32", "tar.exe");
-        execFileSync(fs.existsSync(winTar) ? winTar : "tar", ["-xf", archivePath, "-C", extractDir], {
-          stdio: "inherit",
-        });
-      } else {
-        execFileSync("unzip", ["-q", archivePath, "-d", extractDir], { stdio: "inherit" });
-      }
-    } else if (ext === ".tar.gz") {
-      execFileSync("tar", ["-xzf", archivePath, "-C", extractDir], { stdio: "inherit" });
-    } else {
-      execFileSync("tar", ["--zstd", "-xf", archivePath, "-C", extractDir], { stdio: "inherit" });
-    }
+    unpackArchive(archivePath, ext, extractDir);
   }
 
   fs.writeFileSync(path.join(extractDir, ".sha256"), `${entry.sha256}\n`);
@@ -193,30 +318,7 @@ try {
     fs.writeFileSync(path.join(extractDir, ".tree-sha256"), `${entry.treeSha256}\n`);
   }
 
-  const oldDir = `${cacheDir}.old-${process.pid}`;
-  if (fs.existsSync(cacheDir)) {
-    fs.renameSync(cacheDir, oldDir);
-  }
-  try {
-    fs.renameSync(extractDir, cacheDir);
-  } catch (err) {
-    if (fs.existsSync(oldDir) && !fs.existsSync(cacheDir)) {
-      fs.renameSync(oldDir, cacheDir);
-    }
-    throw err;
-  }
-  fs.rmSync(oldDir, { recursive: true, force: true });
-  if (process.platform === "win32") {
-    try {
-      execFileSync(
-        "icacls",
-        [cacheDir, "/grant", "*S-1-15-2-1:(OI)(CI)(RX)", "*S-1-15-2-2:(OI)(CI)(RX)", "/T", "/Q"],
-        { stdio: "ignore" },
-      );
-    } catch {
-      console.warn("Warning: failed to grant AppContainer RX ACL on Windows host cache.");
-    }
-  }
+  swapIntoCache(extractDir, cacheDir);
   console.log(
     `Synced Zan host ${manifest.engineVersion} (${platformKey}) via ${syncedByDelta ? "incremental delta" : "full archive"} to ${cacheDir}`,
   );

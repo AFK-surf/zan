@@ -162,6 +162,36 @@ export function recordFor(repo, rev, platform, artifactSha256, source, gnProfile
   return { schemaVersion: SCHEMA_VERSION, source, artifactSha256, ...describeBuild(repo, rev, platform, { gnProfile }) };
 }
 
+// Deterministic 16-hex content key derived solely from git inputs that determine the compiled host binary
+// (no Chromium checkout required).
+export function computeEngineKey(repoDir, ref = "HEAD", platform = "darwin-arm64", gnProfile = "default") {
+  const desc = describeBuild(repoDir, ref, platform, { gnProfile, schemaVersion: SCHEMA_VERSION });
+  const chromiumVersion = showAt(repoDir, desc.zanCommit, "engine/VERSION").trim();
+  const payload = {
+    schemaVersion: SCHEMA_VERSION,
+    chromiumCommit: desc.chromiumCommit,
+    overlayDigest: desc.overlayDigest,
+    patchDigest: desc.patchDigest,
+    gnArgsSha256: desc.gnArgsSha256,
+    platform: desc.platform,
+    gnProfile: desc.gnProfile,
+  };
+  const key = crypto.createHash("sha256").update(JSON.stringify(payload)).digest("hex").slice(0, 16);
+  return {
+    key,
+    schemaVersion: SCHEMA_VERSION,
+    zanCommit: desc.zanCommit,
+    zanTree: desc.zanTree,
+    chromiumVersion,
+    chromiumCommit: desc.chromiumCommit,
+    overlayDigest: desc.overlayDigest,
+    patchDigest: desc.patchDigest,
+    gnProfile: desc.gnProfile,
+    gnArgsSha256: desc.gnArgsSha256,
+    platform: desc.platform,
+  };
+}
+
 // Every reason the record of `platform`'s artifact in `manifest` cannot be trusted as written: its shape, its binding
 // to the artifact, platform and Chromium pin, an allowed profile and digest version, and every git-derived field.
 // Returns [] for a sound record. The CLI and the tests both go through here.
@@ -236,18 +266,34 @@ if (isMain) {
   const args = process.argv.slice(2);
   const flag = (name, fallback) => {
     const i = args.indexOf(name);
-    return i >= 0 && i + 1 < args.length ? args[i + 1] : fallback;
+    if (i >= 0 && i + 1 < args.length) return args[i + 1];
+    const eq = args.find((a) => a.startsWith(`${name}=`));
+    return eq ? eq.slice(name.length + 1) : fallback;
   };
-  const repo = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
-  const platform = flag("--platform");
-  const source = flag("--source", "receipt");
+  const defaultRepo = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
+  const repo = path.resolve(flag("--repo", defaultRepo));
   const gnProfile = flag("--gn-profile", "default");
-  if (!GN_PROFILES.includes(gnProfile) || args[0] !== "describe" || !PLATFORMS.includes(platform) || !SOURCES.includes(source) || !flag("--artifact-sha256")) {
-    console.error(
-      "Usage: node engine/scripts/engine-build-id.mjs describe --platform <darwin-arm64|win32-x64> --artifact-sha256 <hex> [--commit REV] [--source receipt|backfill] [--gn-profile default|release]",
-    );
-    process.exit(2);
+  if (args[0] === "key") {
+    const platform = flag("--platform", "darwin-arm64");
+    const ref = flag("--ref", "HEAD");
+    if (!GN_PROFILES.includes(gnProfile) || !PLATFORMS.includes(platform)) {
+      console.error(
+        "Usage: node engine/scripts/engine-build-id.mjs key [--ref HEAD] [--platform darwin-arm64|win32-x64] [--gn-profile default|release] [--repo PATH] [--json]",
+      );
+      process.exit(2);
+    }
+    const info = computeEngineKey(repo, ref, platform, gnProfile);
+    process.stdout.write(args.includes("--json") ? `${JSON.stringify(info, null, 2)}\n` : `${info.key}\n`);
+  } else {
+    const platform = flag("--platform");
+    const source = flag("--source", "receipt");
+    if (!GN_PROFILES.includes(gnProfile) || args[0] !== "describe" || !PLATFORMS.includes(platform) || !SOURCES.includes(source) || !flag("--artifact-sha256")) {
+      console.error(
+        "Usage: node engine/scripts/engine-build-id.mjs <describe|key> ...",
+      );
+      process.exit(2);
+    }
+    const record = recordFor(repo, flag("--commit", "HEAD"), platform, flag("--artifact-sha256"), source, gnProfile);
+    process.stdout.write(`${JSON.stringify(record, null, 2)}\n`);
   }
-  const record = recordFor(repo, flag("--commit", "HEAD"), platform, flag("--artifact-sha256"), source, gnProfile);
-  process.stdout.write(`${JSON.stringify(record, null, 2)}\n`);
 }

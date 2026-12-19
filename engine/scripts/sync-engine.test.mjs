@@ -8,6 +8,7 @@ import test from "node:test";
 import { execFile, execFileSync } from "node:child_process";
 import { promisify } from "node:util";
 import { fileURLToPath } from "node:url";
+import { computeEngineKey } from "./engine-build-id.mjs";
 
 const execFileAsync = promisify(execFile);
 
@@ -166,6 +167,167 @@ test("sync-engine.mjs upgrades cached base engine incrementally via .zdelta and 
       platform,
     ]);
     assert.deepEqual(serverHits, ["/0.3.1-test/deltas/v0-to-v1.zdelta", "/0.3.1-test/host.tar.gz"]);
+  } finally {
+    if (server) {
+      server.closeAllConnections?.();
+      await new Promise((r) => server.close(r));
+    }
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("sync-engine.mjs --dev supports local hosts fast path, R2 download + SHA-256 check, SHA mismatch, and 404 hint", async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "zan-sync-dev-test-"));
+  const rootDir = path.resolve(scriptDir, "..", "..");
+  const platform = "darwin-arm64";
+  const keyInfo = computeEngineKey(rootDir, "HEAD", platform);
+  const engineKey = keyInfo.key;
+  const serverHits = [];
+  let server;
+  try {
+    // 1. Local hosts fast path (0 network calls)
+    const hostsDir = path.join(tmp, "hosts");
+    const localHostDir = path.join(hostsDir, engineKey);
+    fs.mkdirSync(path.join(localHostDir, "Chromium.app", "Contents", "MacOS"), { recursive: true });
+    fs.writeFileSync(path.join(localHostDir, "Chromium.app", "Contents", "MacOS", "Chromium"), "local-dev-host");
+    const localSha = "a".repeat(64);
+    fs.writeFileSync(
+      path.join(localHostDir, "build.json"),
+      JSON.stringify({ sha256: localSha, url: `dev/${engineKey}/zan-engine-${platform}.tar.gz` }),
+    );
+    fs.writeFileSync(path.join(localHostDir, ".ready"), `${engineKey}\n`);
+
+    const engineDirLocal = path.join(tmp, "engine-local");
+    await execFileAsync(process.execPath, [
+      syncScript,
+      "--dev",
+      "--platform",
+      platform,
+      "--engine-dir",
+      engineDirLocal,
+      "--hosts-dir",
+      hostsDir,
+      "--r2-base-url",
+      "http://127.0.0.1:1",
+    ]);
+    assert.equal(
+      fs.readFileSync(
+        path.join(engineDirLocal, `dev-${engineKey}`, platform, "Chromium.app", "Contents", "MacOS", "Chromium"),
+        "utf8",
+      ),
+      "local-dev-host",
+    );
+    assert.equal(
+      fs.readFileSync(path.join(engineDirLocal, `dev-${engineKey}`, platform, ".sha256"), "utf8").trim(),
+      localSha,
+    );
+
+    // 2. R2 fetch + SHA-256 verification
+    const r2Src = path.join(tmp, "r2-src");
+    fs.mkdirSync(path.join(r2Src, "Chromium.app", "Contents", "MacOS"), { recursive: true });
+    fs.writeFileSync(path.join(r2Src, "Chromium.app", "Contents", "MacOS", "Chromium"), "r2-dev-host");
+    const r2Tar = path.join(tmp, "r2-dev.tar.gz");
+    execFileSync("tar", ["-C", r2Src, "-czf", r2Tar, "Chromium.app"]);
+    const r2Sha = sha256File(r2Tar);
+
+    let mode = "ok";
+    server = http.createServer((req, res) => {
+      serverHits.push(req.url);
+      if (mode === "404") {
+        res.statusCode = 404;
+        res.end("not found");
+        return;
+      }
+      if (req.url === `/dev/${engineKey}/build.json`) {
+        res.setHeader("Content-Type", "application/json");
+        res.end(
+          JSON.stringify({
+            engineKey,
+            url: `dev/${engineKey}/zan-engine-${platform}.tar.gz`,
+            sha256: mode === "bad-sha" ? "0".repeat(64) : r2Sha,
+          }),
+        );
+        return;
+      }
+      if (req.url === `/dev/${engineKey}/zan-engine-${platform}.tar.gz`) {
+        fs.createReadStream(r2Tar).pipe(res);
+        return;
+      }
+      res.statusCode = 404;
+      res.end("not found");
+    });
+    await new Promise((r) => server.listen(0, "127.0.0.1", r));
+    const baseUrl = `http://127.0.0.1:${server.address().port}`;
+    const emptyHostsDir = path.join(tmp, "empty-hosts");
+
+    const engineDirR2 = path.join(tmp, "engine-r2");
+    await execFileAsync(process.execPath, [
+      syncScript,
+      "--dev",
+      "--platform",
+      platform,
+      "--engine-dir",
+      engineDirR2,
+      "--hosts-dir",
+      emptyHostsDir,
+      "--r2-base-url",
+      baseUrl,
+    ]);
+    assert.deepEqual(serverHits, [
+      `/dev/${engineKey}/build.json`,
+      `/dev/${engineKey}/zan-engine-${platform}.tar.gz`,
+    ]);
+    assert.equal(
+      fs.readFileSync(
+        path.join(engineDirR2, `dev-${engineKey}`, platform, "Chromium.app", "Contents", "MacOS", "Chromium"),
+        "utf8",
+      ),
+      "r2-dev-host",
+    );
+
+    // 3. SHA mismatch fails loudly
+    mode = "bad-sha";
+    const engineDirBad = path.join(tmp, "engine-bad");
+    await assert.rejects(
+      () =>
+        execFileAsync(process.execPath, [
+          syncScript,
+          "--dev",
+          "--platform",
+          platform,
+          "--engine-dir",
+          engineDirBad,
+          "--hosts-dir",
+          emptyHostsDir,
+          "--r2-base-url",
+          baseUrl,
+        ]),
+      (err) => /SHA-256 mismatch/.test(err.stderr || err.message),
+    );
+
+    // 4. 404 gives actionable error with engineKey and ensure-mac-host command
+    mode = "404";
+    const engineDir404 = path.join(tmp, "engine-404");
+    await assert.rejects(
+      () =>
+        execFileAsync(process.execPath, [
+          syncScript,
+          "--dev",
+          "--dev-ref",
+          "HEAD",
+          "--platform",
+          platform,
+          "--engine-dir",
+          engineDir404,
+          "--hosts-dir",
+          emptyHostsDir,
+          "--r2-base-url",
+          baseUrl,
+        ]),
+      (err) =>
+        (err.stderr || "").includes(engineKey) &&
+        (err.stderr || "").includes("node engine/scripts/ensure-mac-host.mjs --ref HEAD --upload-r2"),
+    );
   } finally {
     if (server) {
       server.closeAllConnections?.();
