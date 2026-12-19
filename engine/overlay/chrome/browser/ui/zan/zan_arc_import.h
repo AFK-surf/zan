@@ -53,6 +53,7 @@ class ZanArcImport : public ui::SelectFileDialog::Listener,
   struct IndexedDbRunData;
   struct SitePermissionsReadData;
   struct AddressesReadData;
+  struct FormHistoryReadData;
   class AddressLoadWaiter;
   struct AddressWaiterDeleter {
     void operator()(AddressLoadWaiter* p) const;
@@ -91,7 +92,7 @@ class ZanArcImport : public ui::SelectFileDialog::Listener,
   void FileSelectionCanceled() override;
   // Resolve all requested categories before dismissing the card.
   void Begin(const arc::Kinds& kinds, bool history, bool passwords, bool cookies, bool local_storage, bool indexed_db,
-             bool site_permissions, bool addresses, bool open_tabs);
+             bool site_permissions, bool addresses, bool form_history, bool open_tabs);
   void SetProgress(const std::string& category, const char* status, int count = 0, const std::string& error = "");
   void AfterCore(ReplyCallback reply, bool ok, const base::Value& result);
   base::ListValue Categories() const;
@@ -121,6 +122,9 @@ class ZanArcImport : public ui::SelectFileDialog::Listener,
   void AddressesRead(std::unique_ptr<AddressesReadData> data);
   void AddressesApply();
   void AddressesDone(std::string status, int count, std::string error);
+  void FormHistory();
+  void FormHistoryRead(std::unique_ptr<FormHistoryReadData> data);
+  void FormHistoryDone(std::string status, int count, std::string error);
   void OpenTabs();
   void OpenTabsRead(std::unique_ptr<OpenTabsReadData> data);
   void OpenTabsDone(std::string status, int count, std::string error);
@@ -157,7 +161,7 @@ class ZanArcImport : public ui::SelectFileDialog::Listener,
   std::string run_profile_dir_;
   base::FilePath run_root_;
   bool history_ = false, passwords_ = false, cookies_ = false, local_storage_ = false, indexed_db_ = false,
-       site_permissions_ = false, addresses_ = false, open_tabs_ = false;
+       site_permissions_ = false, addresses_ = false, form_history_ = false, open_tabs_ = false;
   std::string core_error_;            // why the core import read nothing (then neither do history and passwords)
   base::DictValue passwords_result_;  // passwordsDenied / Skipped / SkippedAppBound / Existing / Hint, for the answer
   base::DictValue cookies_result_;    // cookiesDenied / Skipped / SkippedAppBound / Existing / Expired / Rejected / Error
@@ -165,6 +169,7 @@ class ZanArcImport : public ui::SelectFileDialog::Listener,
   base::DictValue indexed_db_result_;     // indexedDbSites / Existing / Skipped / Failed / NonDefaultSkipped / LimitReached / Error
   base::DictValue site_permissions_result_;  // sitePermissions / Existing / Skipped / Error
   base::DictValue addresses_result_;         // addresses / addressesExisting / addressesError
+  base::DictValue form_history_result_;      // formHistory / formHistorySkipped / formHistoryError
   base::DictValue open_tabs_result_;      // openTabsPinned / Skipped / Truncated / Error
   std::set<std::string> imported_site_origins_;  // union of origins imported via localStorage and/or IndexedDB
   std::unique_ptr<CookiesRead> pending_cookies_;

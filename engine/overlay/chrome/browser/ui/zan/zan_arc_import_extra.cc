@@ -85,7 +85,7 @@ constexpr std::pair<const char*, const char*> kCategories[] = {
     {"spaces", "spaces"},       {"pinned", "pinned"},         {"favorites", "favorites"},
     {"bookmarks", "bookmarks"}, {"history", "history"},       {"openTabs", "openTabs"},
     {"passwords", "passwords"},
-    {"addresses", "addresses"}, {"cookies", "cookies"},       {"localStorage", "localStorageSites"},
+    {"addresses", "addresses"}, {"formHistory", "formHistory"}, {"cookies", "cookies"},       {"localStorage", "localStorageSites"},
     {"indexedDb", "indexedDbSites"}, {"sitePermissions", "sitePermissions"},
     {"archive", "archived"},    {"settings", "settings"},     {"boosts", "boosts"},
     {"atcRules", "atcRules"},   {"searchEngines", "searchEngines"}};
@@ -371,6 +371,7 @@ base::DictValue ReadArcExtras(const arc::BrowserSource& source,
     const FirefoxPasswordsScan pw = CountFirefoxPasswords(root, profile_dir);
     const CookieScanSummary cookies = CountFirefoxCookies(root, profile_dir);
     const LocalStorageScanSummary ls = ProbeFirefoxLocalStorage(root, profile_dir);
+    const FormHistoryScanSummary fh = CountFirefoxFormHistory(root, profile_dir, quiet);
     const OpenTabsScanSummary ot = ProbeOpenTabs(source, root, profile_dir);
     base::DictValue result;
     if (!hist.error.empty()) result.Set("historyError", hist.error);
@@ -381,6 +382,8 @@ base::DictValue ReadArcExtras(const arc::BrowserSource& source,
     result.Set("passwords", pw.count);
     result.Set("passwordsAvailable", pw.available);
     if (!pw.error.empty()) result.Set("passwordsError", pw.error);
+    result.Set("formHistory", fh.count);
+    if (!fh.error.empty()) result.Set("formHistoryError", fh.error);
     result.Set("cookies", cookies.count);
     result.Set("cookiesAvailable", cookies.count > 0);
     if (!cookies.error.empty()) result.Set("cookiesError", cookies.error);
@@ -410,6 +413,7 @@ base::DictValue ReadArcExtras(const arc::BrowserSource& source,
     result.Set("history", hist.count);
     result.Set("passwords", 0);
     result.Set("passwordsAvailable", false);
+    result.Set("formHistory", 0);
     result.Set("cookies", cookies.count);
     result.Set("cookiesAvailable", cookies.count > 0);
     if (!cookies.error.empty()) result.Set("cookiesError", cookies.error);
@@ -453,6 +457,9 @@ base::DictValue ReadArcExtras(const arc::BrowserSource& source,
   const AddressScanSummary addresses = CountArcAddresses(source, user_data, profile_dir, quiet);
   result.Set("addresses", addresses.count);
   if (!addresses.error.empty()) result.Set("addressesError", addresses.error);
+  const FormHistoryScanSummary form_history = CountArcFormHistory(source, user_data, profile_dir, quiet);
+  result.Set("formHistory", form_history.count);
+  if (!form_history.error.empty()) result.Set("formHistoryError", form_history.error);
   const CookieScanSummary cookies = CountArcCookies(source, user_data, profile_dir);  // (no key is asked for)
   result.Set("cookies", cookies.count);
   result.Set("cookiesAvailable", cookies.count > 0 && std::string_view(kPlatform) != "other");
@@ -509,6 +516,7 @@ void ZanArcImport::Begin(const arc::Kinds& kinds,
                          bool indexed_db,
                          bool site_permissions,
                          bool addresses,
+                         bool form_history,
                          bool open_tabs) {
   progress_.clear();
   imported_site_origins_.clear();
@@ -526,6 +534,7 @@ void ZanArcImport::Begin(const arc::Kinds& kinds,
   indexed_db_ = indexed_db;
   site_permissions_ = site_permissions;
   addresses_ = addresses;
+  form_history_ = form_history;
   open_tabs_ = open_tabs;
   run_open_tabs_writer_.Reset();
   pending_profile_obs_.Reset();
@@ -567,9 +576,11 @@ void ZanArcImport::Begin(const arc::Kinds& kinds,
                                  .Set("sitePermissionsExisting", 0)
                                  .Set("sitePermissionsSkipped", 0);
   addresses_result_ = base::DictValue().Set("addresses", 0).Set("addressesExisting", 0);
+  form_history_result_ = base::DictValue().Set("formHistory", 0).Set("formHistorySkipped", 0);
   open_tabs_result_ = base::DictValue().Set("openTabsPinned", 0).Set("openTabsSkipped", 0).Set("openTabsTruncated", 0);
   if (!passwords) SetProgress("passwords", "skipped");
   if (!addresses) SetProgress("addresses", "skipped");
+  if (!form_history) SetProgress("formHistory", "skipped");
   if (!cookies) SetProgress("cookies", "skipped");
   if (!local_storage) SetProgress("localStorage", "skipped");
   if (!indexed_db) SetProgress("indexedDb", "skipped");
@@ -660,6 +671,7 @@ void ZanArcImport::FinishRun() {
   result.Merge(indexed_db_result_.Clone());
   result.Merge(site_permissions_result_.Clone());
   result.Merge(addresses_result_.Clone());
+  result.Merge(form_history_result_.Clone());
   result.Merge(open_tabs_result_.Clone());
   result.Set("siteDataSites", static_cast<int>(imported_site_origins_.size()));
   result.Set("categories", Categories());

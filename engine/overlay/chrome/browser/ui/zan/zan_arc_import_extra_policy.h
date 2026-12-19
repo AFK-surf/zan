@@ -169,7 +169,7 @@ inline std::optional<Visit> TakeVisit(std::string_view url,
 struct Selection {
   Kinds core;
   bool history, passwords, cookies = false, local_storage = false, indexed_db = false, site_permissions = false,
-       addresses = false, open_tabs = false;
+       addresses = false, form_history = false, open_tabs = false;
 };
 
 template <class FindBool>
@@ -185,6 +185,7 @@ Selection Select(FindBool get) {
           get("indexedDb").value_or(cookies),
           get("sitePermissions").value_or(false),
           get("addresses").value_or(false),
+          get("formHistory").value_or(false),
           get("openTabs").value_or(false)};
 }
 
