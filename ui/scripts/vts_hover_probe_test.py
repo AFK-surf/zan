@@ -35,6 +35,7 @@ HARNESS = r'''
 #include <cstdio>
 #include <optional>
 #include "chrome/browser/ui/zan/zan_fullscreen_sidebar.h"
+#include "chrome/browser/ui/zan/zan_inset_corner_policy.h"
 #include "chrome/browser/ui/zan/zan_win_layout_policy.h"
 
 #define BUILDFLAG(X) BUILDFLAG_##X
@@ -930,6 +931,7 @@ def make_post_layout_radii_timing_probe() -> str:
     probe = stubs.STD_INCLUDES + r'''#include <array>
 #include <cmath>
 #include "chrome/browser/ui/zan/zan_sidebar_mode_policy.h"
+#include "chrome/browser/ui/zan/zan_inset_corner_policy.h"
 #include "chrome/browser/ui/zan/zan_win_layout_policy.h"
 
 namespace radii {
@@ -1454,6 +1456,7 @@ def run_child_hwnd_serializer_probe(td: pathlib.Path) -> None:
 #include "chrome/browser/ui/zan/zan_popup.h"
 using UINT32 = uint32_t;
 #include "chrome/browser/ui/zan/zan_compact_header_policy.h"
+#include "chrome/browser/ui/zan/zan_inset_corner_policy.h"
 #include "chrome/browser/ui/zan/zan_win_layout_policy.h"
 
 ''' + WIN_FLYOUT_TYPES + r'''
@@ -2022,6 +2025,7 @@ def run_input_subclass_probe(td: pathlib.Path) -> None:
     body += win_src[win_src.index("void SetInvarPopupShortcutTarget("):win_src.index("void NotifyMemberWindowRaisedPlatform(")]
     body += win_src[win_src.index("void SetInvarChildBlurCallback("):win_src.index("bool AttachInvarNativeViewPlatform(")]
     probe = stubs.STD_INCLUDES + r'''
+#include "chrome/browser/ui/zan/zan_inset_corner_policy.h"
 #include "chrome/browser/ui/zan/zan_win_layout_policy.h"
 #include "chrome/browser/ui/zan/zan_popup.h"
 
@@ -3332,6 +3336,7 @@ def make_flyout_present_now_probe() -> str:
 #include "chrome/browser/ui/zan/zan_popup.h"
 using UINT32 = uint32_t;
 #include "chrome/browser/ui/zan/zan_compact_header_policy.h"
+#include "chrome/browser/ui/zan/zan_inset_corner_policy.h"
 #include "chrome/browser/ui/zan/zan_win_layout_policy.h"
 #include "chrome/browser/ui/zan/zan_little_zan_policy.h"
 #include "chrome/browser/ui/zan/zan_texture_embed_policy.h"
@@ -4050,8 +4055,10 @@ int Run() {
   assert(g_events.empty());
   const auto page_key = reinterpret_cast<uintptr_t>(page);
   assert(ChildFlyoutRegions().at(page_key).clip_top_px == 24);
-  assert(ChildFlyoutRegions().at(page_key).top_radius_px == 0);
-  assert(ChildFlyoutRegions().at(page_key).bottom_radius_px == 0);
+  // The empty page is a card: its windowed child is cut to the card's corners.
+  assert(ChildFlyoutRegions().at(page_key).top_radius_px > 0);
+  assert(ChildFlyoutRegions().at(page_key).bottom_radius_px ==
+         ChildFlyoutRegions().at(page_key).top_radius_px);
   w.fullscreen = true;
   ntp->SyncBounds();
   assert(!g_wins[page].has_rgn && !ChildFlyoutRegions().contains(page_key));
@@ -4060,8 +4067,8 @@ int Run() {
   assert(ChildFlyoutRegions().at(page_key).clip_top_px == 24);
   ntp->topbar_bottom_ = 0;
   ntp->SyncBounds();
-  assert(!ChildFlyoutRegions().contains(page_key));
-  assert(!g_wins[page].has_rgn && g_wins[page].y == 8 && g_wins[page].h == 600);
+  assert(ChildFlyoutRegions().at(page_key).clip_top_px == 0);
+  assert(g_wins[page].has_rgn && g_wins[page].y == 8 && g_wins[page].h == 600);
   ntp->host_->drawn = false;
   ntp->SyncMount();  // Unmount must synchronously notify the shell after clearing IDs.
   assert(!g_wins[page].visible && (mounts == std::vector<bool>{true, false}));

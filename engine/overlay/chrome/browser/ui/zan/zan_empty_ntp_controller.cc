@@ -7,7 +7,9 @@
 
 #include "base/json/json_writer.h"
 #include "build/build_config.h"
+#include "chrome/browser/ui/zan/zan_frame_spacing.h"
 #include "chrome/browser/ui/zan/zan_hooks.h"
+#include "chrome/browser/ui/zan/zan_inset_corner_policy.h"
 #include "chrome/browser/ui/zan/zan_invar_abi.h"
 #include "chrome/browser/ui/zan/zan_invar_loader.h"
 #include "chrome/browser/ui/zan/zan_invar_sidebar.h"
@@ -17,6 +19,7 @@
 #include "ui/views/widget/widget.h"
 #if BUILDFLAG(IS_MAC)
 #include "chrome/browser/ui/zan/zan_remote_gpu_mac.h"
+#include "chrome/browser/ui/zan/zan_window_corner_radius.h"
 #endif
 #if BUILDFLAG(IS_WIN)
 #include "base/compiler_specific.h"
@@ -31,6 +34,26 @@
 #endif
 
 namespace zan {
+
+#if !BUILDFLAG(IS_WIN)
+// The empty page card's corner radius (DIP), the web card's: on macOS
+// concentric with the window frame, elsewhere the fixed inset radius. Square
+// in fullscreen, where the page has no frame round it.
+int EmptyPageCardRadiusDip(const views::NativeViewHost* host) {
+  const views::Widget* widget = host ? host->GetWidget() : nullptr;
+  if (!widget || widget->IsFullscreen()) {
+    return 0;
+  }
+#if BUILDFLAG(IS_MAC)
+  if (const std::optional<double> window_radius =
+          SystemWindowCornerRadius(widget->GetNativeWindow())) {
+    return static_cast<int>(std::lround(
+        ConcentricInsetCornerRadius(*window_radius, kPageFrameInsetDip)));
+  }
+#endif
+  return static_cast<int>(kZanInsetCornerRadius);
+}
+#endif
 
 ZanEmptyNtpController::ZanEmptyNtpController(NtpInvoke on_invoke,
                                              MountChanged mount_changed)
@@ -509,10 +532,13 @@ void ZanEmptyNtpController::SyncBounds() {
   }
 #else
   auto mount = weak_factory_.GetWeakPtr();
-  SyncInvarNativeViewBoundsPlatform(host_.get(), native, 0, 0, false);
+  // The empty page is a card as a web page is, with the same corners.
+  const int radius = EmptyPageCardRadiusDip(host_.get());
+  SyncInvarNativeViewBoundsPlatform(host_.get(), native, radius, radius,
+                                    radius > 0);
 #if BUILDFLAG(IS_MAC)
   if (mount && OwnsView()) {
-    SyncRemoteLayer(owner_, surface_id_, host_.get(), 0);
+    SyncRemoteLayer(owner_, surface_id_, host_.get(), radius);
   }
 #endif
 #endif

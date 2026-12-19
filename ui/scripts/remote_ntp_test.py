@@ -61,11 +61,13 @@ bool AttachInvarNativeViewPlatform(Host*, void*, bool) { return true; }
 void DetachInvarNativeViewPlatform(Host*, void*) {}
 void SetEmptyNtpMountedForView(void*, bool) {}
 void FocusInvarNativeViewPlatform(Host*, void*) {}
+// The empty page card's corners reach both the native view's clip and the remote layer.
+int EmptyPageCardRadiusDip(Host*) { return 12; }
 void SyncInvarNativeViewBoundsPlatform(Host*, void*, int top, int bottom, bool flyout) {
-  assert(top == 0 && bottom == 0 && !flyout);
+  assert(top == 12 && bottom == 12 && flyout);
 }
 void SyncRemoteLayer(ZanInvarLoader* owner, int id, Host* host, int r) {
-  assert(owner->view && id == 1 && r == 0);
+  assert(owner->view && id == 1 && r == (host ? 12 : 0));
   if (owner == &remote) remote.layers += host ? 1 : -1;
 }
 struct ZanEmptyNtpController {

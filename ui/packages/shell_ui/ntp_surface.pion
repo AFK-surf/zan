@@ -1,12 +1,30 @@
 ///| Arc-style Blank Page / New Tab Page surface (pure Pion + Invar GPU, zero WebUI / zero Chrome NTP).
 ///|
-///| Renders only the Space-tinted ambient canvas, as Arc's empty window: no field of its own. The New Tab palette
-///| (Cmd+T, centered on the whole window) is opened by hand over it, from the overlay.
+///| Renders the empty page card, as Arc's empty window: the frame's ground lifted toward white, with no field of its
+///| own. The New Tab palette (Cmd+T, centered on the whole window) is opened by hand over it, from the overlay.
 
 import "signals"
 import "view"
 
-///| Builds the full-canvas Arc-style Blank Page / New Tab Page surface: the frame's ground, dragging the window.
+///| The empty page card's lift over the frame's ground, measured on Arc 1.170.0: a light frame goes 68% of the way
+///| to white (frame 230/224/237, card 247/245/249), so its gradient still shows through; a dark frame 10% (Arc's
+///| Incognito frame 0x0D0F13 under its page 0x25262A, which a private window takes exactly).
+pub let SHELL_EMPTY_CARD_LIFT_LIGHT : Int64 = 0xFFFFFFADL
+pub let SHELL_EMPTY_CARD_LIFT_DARK : Int64 = 0xFFFFFF1AL
+
+///| The empty page card's fill over the frame's ground (`SHELL_EMPTY_CARD_LIFT_LIGHT`).
+pub fn shell_empty_card_fill(private : Bool, dark : Bool) -> Int64 {
+  if private {
+    SHELL_PRIVATE_CANVAS
+  } else if dark {
+    SHELL_EMPTY_CARD_LIFT_DARK
+  } else {
+    SHELL_EMPTY_CARD_LIFT_LIGHT
+  }
+}
+
+///| Builds the full-canvas Arc-style Blank Page / New Tab Page surface: the page card over the frame's ground, dragging
+///| the window. The host rounds the card and casts its shadow in the frame round it, as it does for a web page.
 ///| - `window_frame`: given this canvas's laid size, where it starts in the window and the window's size (left, top,
 ///|   width, height), so the frame's full-window paper or Space gradient and grain run on under it as one surface
 ///|   (`build_space_theme_ground`'s `window_frame`, as the sidebar and the host's frame strip draw them).
@@ -56,6 +74,13 @@ pub fn build_ntp_surface(
     }),
   )
   built.v = true
+
+  // The card: the frame's ground lifted, so the empty page reads as the page's place and not as more frame.
+  let _ = root.box(fn(card : view::View) -> Unit {
+    let _ = card
+    .over(view::Live::Is(true), edges=(Some(SP_0), Some(SP_0), Some(SP_0), Some(SP_0)))
+    .ground(view::Live::By(fn() { shell_empty_card_fill(shell_private_on(), (model.dark)()) }))
+  })
 
   // The whole empty canvas drags the browser window natively.
   let _ = root.box(fn(drag_bg : view::View) -> Unit {

@@ -42,12 +42,14 @@ inline constexpr int kZanInsetTopRightTileViewId = 0x5A414E52;  // 'ZANR'
 // synchronously without depending on MultiContentsView headers.
 inline constexpr int kZanEmptyCanvasViewId = 0x5A414E45;        // 'ZANE'
 
-// Only the web page owns a card. The empty backdrop takes precedence during
-// a swap, even before the placeholder WebView has been hidden.
+// The card is drawn (its shadow, its corners, a bar's cutout over it) while
+// either the web page or the empty page (Arc's empty window keeps the card)
+// is in it. With both hidden (a Route D member Profile over the Host) there is
+// no card.
 inline constexpr bool ShouldInsetCornerMasksPaintCard(
     bool web_view_visible,
     bool empty_canvas_visible) noexcept {
-  return web_view_visible && !empty_canvas_visible;
+  return web_view_visible || empty_canvas_visible;
 }
 
 struct InsetRect {

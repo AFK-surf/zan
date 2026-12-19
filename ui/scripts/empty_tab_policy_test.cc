@@ -1147,8 +1147,8 @@ void TestEmptyCanvasPolicy() {
 
   // 8b. Corner masks & top-bar cutout active_visible synergy
   assert(zan::ShouldInsetCornerMasksPaintCard(/*web=*/true, /*empty=*/false));
-  assert(!zan::ShouldInsetCornerMasksPaintCard(/*web=*/false, /*empty=*/true));
-  assert(!zan::ShouldInsetCornerMasksPaintCard(/*web=*/true, /*empty=*/true));
+  assert(zan::ShouldInsetCornerMasksPaintCard(/*web=*/false, /*empty=*/true));
+  assert(zan::ShouldInsetCornerMasksPaintCard(/*web=*/true, /*empty=*/true));
   assert(!zan::ShouldInsetCornerMasksPaintCard(/*web=*/false, /*empty=*/false));
 
   // Unloaded-pinned-tab placeholder invariant: when any real tab remains in
