@@ -98,6 +98,16 @@ int main() {
     assert(near(half.scale, (mid.scale + zan::kLittleZanZoomStartScale) / 2) &&
            near(half.opacity, mid.opacity / 2));
     static_assert(zan::kLittleZanShrinkMs == 180);
+    // The ease-out it runs on: all the way in its time, ahead of the clock.
+    assert(near(zan::LittleZanShrinkProgress(-5), 0) &&
+           near(zan::LittleZanShrinkProgress(zan::kLittleZanShrinkMs), 1) &&
+           near(zan::LittleZanShrinkProgress(900), 1));
+    static_assert(zan::LittleZanShrinkProgress(90) > 0.6 &&
+                  zan::LittleZanShrinkProgress(90) < 0.8);
+    for (double ms = 0, last = 0; ms <= zan::kLittleZanShrinkMs; ms += 10) {
+      assert(zan::LittleZanShrinkProgress(ms) >= last);
+      last = zan::LittleZanShrinkProgress(ms);
+    }
   }
 
   // The link that starts Zan: Little Zan takes the front back from the

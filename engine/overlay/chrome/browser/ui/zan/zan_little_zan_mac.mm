@@ -46,9 +46,7 @@
 
 namespace zan {
 
-void PresentLittleZanWindow(NSWindow* window,
-                            uint32_t frame_argb,
-                            bool from_outside);
+void PresentLittleZanWindow(NSWindow* window, bool from_outside);
 
 bool DismissLittleZanWindow(NSWindow* window, void (^done)());
 
@@ -59,11 +57,9 @@ bool DismissLittleZan(views::Widget* widget, base::RepeatingClosure done) {
                                 });
 }
 
-void PresentLittleZan(views::Widget* widget,
-                      uint32_t frame_argb,
-                      bool from_outside) {
+void PresentLittleZan(views::Widget* widget, bool from_outside) {
   PresentLittleZanWindow(widget->GetNativeWindow().GetNativeNSWindow(),
-                         frame_argb, from_outside);
+                         from_outside);
 }
 
 class LittleZanNativeWidget final : public views::NativeWidgetMac {

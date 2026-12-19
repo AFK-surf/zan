@@ -1,13 +1,13 @@
 // Runs zan_little_zan_present_mac.mm, the file the browser builds, on a real
 // AppKit window shaped as Little Zan's (a full-size content view under a clear
-// title bar): the window grows out of the link's place and comes to rest as
-// it was made, and one opened by the link that started the app takes the
+// title bar): the window itself, corners and shadow, grows out of the link's
+// place and comes to rest on its frame, and one opened by the link that started the app takes the
 // front back from a window that opens by itself after it.
 //
 //   little_zan_present_test [--shots <dir>]
 //
-// --shots slows the zoom ten times (the layer's own clock, nothing in the
-// tested file) and saves what is on screen at each tenth of it.
+// --shots slows the zoom ten times and saves what is on screen at each tenth
+// of it.
 #import <Cocoa/Cocoa.h>
 #import <QuartzCore/QuartzCore.h>
 
@@ -85,6 +85,26 @@ static NSWindow* MakeWindow(NSRect frame, bool little) {
   return window;
 }
 
+// How the window server draws the window: `scale` times its size, its middle
+// at (mid_x, mid_y) in AppKit's screen coordinates.
+extern "C" CGError CGSGetWindowTransform(int connection,
+                                         uint32_t window,
+                                         CGAffineTransform* transform);
+struct Drawn {
+  double scale = 0, mid_x = 0, mid_y = 0;
+};
+static Drawn DrawnOf(NSWindow* window) {
+  CGAffineTransform to_window;
+  Check(CGSGetWindowTransform(CGSMainConnectionID(),
+                              static_cast<uint32_t>(window.windowNumber),
+                              &to_window) == kCGErrorSuccess,
+        "the window server tells how it draws the window");
+  const double scale = 1 / to_window.a;
+  return {scale, -to_window.tx * scale + scale * NSWidth(window.frame) / 2,
+          NSMaxY(NSScreen.screens.firstObject.frame) + to_window.ty * scale -
+              scale * NSHeight(window.frame) / 2};
+}
+
 static void Shot(NSString* dir, NSRect area, int index) {
   NSScreen* screen = NSScreen.screens.firstObject;
   NSString* rect = [NSString
@@ -117,84 +137,80 @@ int main(int argc, char** argv) {
     const NSRect asked = NSMakeRect(NSMidX(screen) - 380, NSMidY(screen) - 260,
                                     760, 520);
 
-    // 1. The zoom, on the file's own function with the link's place given.
+    // 1. The zoom, on the file's own motion with the link's place given.
     NSWindow* little = MakeWindow(asked, true);
     const NSRect frame = little.frame;
     // The link: low and left of the window, where the pointer is not.
     const NSPoint link = NSMakePoint(NSMinX(frame) - 120, NSMinY(frame) - 60);
     NSColor* ground = little.backgroundColor;
     const BOOL opaque = little.opaque, shadow = little.hasShadow;
-    CALayer* layer = WindowLayer(little);
-    Check(layer != nil, "the frame view has a layer");
     const double slow = shots ? 10 : 1;
-    layer.speed = 1 / slow;
     [little makeKeyAndOrderFront:nil];
-    ZoomFromLink(little, 0xFFD6CCEEu, link);
+    Spin(0.1);  // (the window server places it)
+    const Drawn made = DrawnOf(little);
+    Check(std::abs(made.scale - 1) < 1e-6 &&
+              std::abs(made.mid_x - NSMidX(frame)) < 0.01 &&
+              std::abs(made.mid_y - NSMidY(frame)) < 0.01,
+          "a window at rest is read as drawn on its frame");
+    ZanLittleMotion* motion = MotionOf(little);
+    motion.link = link;
+    motion.slow = slow;
+    const CFTimeInterval began = CACurrentMediaTime();
+    [motion zoom:little];
     if (NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion) {
       // The person's setting (and a CI desktop's): the window opens in place.
-      Check([layer animationForKey:@"zanLittleZoom"] == nil &&
-                little.opaque == opaque && little.hasShadow == shadow &&
-                [little.backgroundColor isEqual:ground],
+      Check(!motion.zooming && std::abs(DrawnOf(little).scale - 1) < 1e-6 &&
+                little.alphaValue == 1,
             "Reduce Motion: no zoom, the window untouched");
       printf("SKIP zoom: Reduce Motion is on\n");
     } else {
-      Check([layer animationForKey:@"zanLittleZoom"] != nil, "zoom is added");
-      Check(!little.opaque && !little.hasShadow, "clear and shadowless meanwhile");
-      Check(NSEqualRects(little.frame, frame), "the window's own frame never moves");
-      [CATransaction flush];
-      // (the zoom starts as it is committed)
-      const CFTimeInterval began = CACurrentMediaTime();
-      CALayer* top = layer;
-      while (top.superlayer) {
-        top = top.superlayer;
-      }
+      Check(motion.zooming, "the zoom runs");
       double last_scale = 0;
       for (int i = 0; i <= 10; ++i) {
         if (i) {
           Spin(zan::kLittleZanZoomMs / 1000 / 10 * slow);
         }
         if (shots) {
-          Shot(shots, NSInsetRect(NSUnionRect(frame, NSMakeRect(link.x, link.y, 1, 1)), -40, -40), i);
+          Shot(shots, NSInsetRect(NSUnionRect(frame, NSMakeRect(link.x, link.y, 1, 1)), -60, -60), i);
         }
-        CALayer* shown = layer.presentationLayer;
-        const CGRect box = [shown convertRect:shown.bounds
-                                      toLayer:top.presentationLayer];
-        const double scale = CGRectGetWidth(box) / NSWidth(frame);
-        const double mid_x = NSMinX(frame) + CGRectGetMidX(box);
-        const double mid_y = NSMinY(frame) + CGRectGetMidY(box);
+        const Drawn drawn = DrawnOf(little);
         // (a busy machine samples late: the policy is asked at the time it is)
         const double ms = (CACurrentMediaTime() - began) * 1000 / slow;
         const auto want = zan::LittleZanZoomAt(ms, link.x, link.y, NSMidX(frame),
                                                NSMidY(frame));
         printf("zoom %3.0f ms: scale %.3f (policy %.3f) middle %.0f,%.0f (policy "
                "%.0f,%.0f) opacity %.2f\n",
-               ms, scale, want.scale, mid_x, mid_y, want.cx, want.cy,
-               shown.opacity);
+               ms, drawn.scale, want.scale, drawn.mid_x, drawn.mid_y, want.cx,
+               want.cy, little.alphaValue);
         // Within what a late frame or two of the curve's steepest part move it.
-        Check(std::abs(scale - want.scale) < 0.25 &&
-                  std::abs(mid_x - want.cx) < 0.25 * std::abs(NSMidX(frame) - link.x) + 2 &&
-                  std::abs(mid_y - want.cy) < 0.25 * std::abs(NSMidY(frame) - link.y) + 2,
+        Check(std::abs(drawn.scale - want.scale) < 0.25 &&
+                  std::abs(drawn.mid_x - want.cx) < 0.25 * std::abs(NSMidX(frame) - link.x) + 2 &&
+                  std::abs(drawn.mid_y - want.cy) < 0.25 * std::abs(NSMidY(frame) - link.y) + 2,
               "follows the policy's curve");
         if (i == 0) {
-          Check(std::abs(scale - zan::kLittleZanZoomStartScale) < 0.08,
+          Check(std::abs(drawn.scale - zan::kLittleZanZoomStartScale) < 0.08,
                 "starts small");
-          Check(std::abs(mid_x - link.x) < 60 && std::abs(mid_y - link.y) < 60,
+          Check(std::abs(drawn.mid_x - link.x) < 60 && std::abs(drawn.mid_y - link.y) < 60,
                 "starts at the link");
         }
-        Check(scale + 0.02 >= last_scale && scale <= 1.001, "only grows");
-        last_scale = scale;
+        Check(drawn.scale + 0.02 >= last_scale && drawn.scale <= 1.001, "only grows");
+        Check(little.alphaValue > 0, "never unseen");
+        // The window itself is what moves: its corners and its shadow are its
+        // own all the way, and nothing is left to put back.
+        Check(little.opaque == opaque && little.hasShadow == shadow &&
+                  [little.backgroundColor isEqual:ground] &&
+                  NSEqualRects(little.frame, frame),
+              "the window stays as it was made while it moves");
+        last_scale = drawn.scale;
       }
       Spin(0.2 * slow);
-      Check([layer animationForKey:@"zanLittleZoom"] == nil, "zoom is gone");
-      Check(CATransform3DIsIdentity(layer.presentationLayer.transform) ||
-                CATransform3DEqualToTransform(layer.presentationLayer.transform,
-                                              layer.transform),
-            "at rest the layer is AppKit's own again");
-      Check(little.opaque == opaque && little.hasShadow == shadow &&
-                [little.backgroundColor isEqual:ground],
-            "the window is as it was made");
+      const Drawn rest = DrawnOf(little);
+      Check(!motion.zooming && std::abs(rest.scale - 1) < 1e-6 &&
+                std::abs(rest.mid_x - NSMidX(frame)) < 0.01 &&
+                std::abs(rest.mid_y - NSMidY(frame)) < 0.01 &&
+                little.alphaValue == 1,
+            "comes to rest on its frame, fully seen");
     }
-    layer.speed = 1;
     [little close];
 
     // 1b. As Chromium shows it: the window is held at alphaValue 0 until its
@@ -202,27 +218,28 @@ int main(int argc, char** argv) {
     // link when it closes.
     if (!NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion) {
       NSWindow* held = MakeWindow(asked, true);
-      CALayer* held_layer = WindowLayer(held);
+      ZanLittleMotion* held_motion = MotionOf(held);
       held.alphaValue = 0;
       [held makeKeyAndOrderFront:nil];
-      zan::PresentLittleZanWindow(held, 0xFFD6CCEEu, /*from_outside=*/false);
+      zan::PresentLittleZanWindow(held, /*from_outside=*/false);
       Spin(0.3);
-      Check([held_layer animationForKey:@"zanLittleZoom"] == nil,
+      Check(!held_motion.zooming && held.alphaValue == 0,
             "no zoom while the window is not seen");
       // NativeWidgetNSWindowBridge, as the first frame arrives.
       held.alphaValue = 1;
       [NSNotificationCenter.defaultCenter
           postNotificationName:NSWindowDidChangeOcclusionStateNotification
                         object:held];
-      Check([held_layer animationForKey:@"zanLittleZoom"] != nil,
+      Check(held_motion.zooming && DrawnOf(held).scale < 0.5,
             "the zoom starts as the window is seen");
       Spin(zan::kLittleZanZoomMs / 1000 + 0.2);
-      Check([held_layer animationForKey:@"zanLittleZoom"] == nil && held.hasShadow,
+      Check(!held_motion.zooming && std::abs(DrawnOf(held).scale - 1) < 1e-6 &&
+                held.alphaValue == 1 && held.hasShadow,
             "the zoom ends with the window as it was made");
 
       const NSRect held_frame = held.frame;
       // (slowed ten times so a busy machine still samples the curve)
-      held_layer.speed = 0.1;
+      held_motion.slow = 10;
       __block bool done = false;
       Check(zan::DismissLittleZanWindow(held, ^{
               done = true;
@@ -231,40 +248,28 @@ int main(int argc, char** argv) {
       Check(!zan::DismissLittleZanWindow(held, ^{
             }),
             "once");
-      Check(held.ignoresMouseEvents && !held.hasShadow,
-            "a shrinking window is clear and takes no clicks");
-      [CATransaction flush];
-      CALayer* top = held_layer;
-      while (top.superlayer) {
-        top = top.superlayer;
-      }
+      Check(held.ignoresMouseEvents && held.hasShadow,
+            "a shrinking window takes no clicks and keeps its shadow");
       double last_scale = 2;
       for (int i = 1; i <= 6; ++i) {
         Spin(zan::kLittleZanShrinkMs / 1000 / 5 * 10);
-        CALayer* shown = held_layer.presentationLayer;
-        const CGRect box = [shown convertRect:shown.bounds
-                                      toLayer:top.presentationLayer];
-        const double scale = CGRectGetWidth(box) / NSWidth(held_frame);
-        printf("shrink %d: scale %.3f middle %.0f,%.0f opacity %.2f\n", i, scale,
-               NSMinX(held_frame) + CGRectGetMidX(box),
-               NSMinY(held_frame) + CGRectGetMidY(box), shown.opacity);
-        Check(scale <= last_scale + 0.02, "only shrinks");
+        const Drawn drawn = DrawnOf(held);
+        printf("shrink %d: scale %.3f middle %.0f,%.0f opacity %.2f\n", i,
+               drawn.scale, drawn.mid_x, drawn.mid_y, held.alphaValue);
+        Check(drawn.scale <= last_scale + 0.02, "only shrinks");
         if (i == 1) {
-          Check(scale > zan::kLittleZanZoomStartScale + 0.1, "starts at full size");
+          Check(drawn.scale > zan::kLittleZanZoomStartScale + 0.1,
+                "starts at full size");
         }
-        last_scale = scale;
+        last_scale = drawn.scale;
       }
-      CALayer* shown = held_layer.presentationLayer;
-      const CGRect box = [shown convertRect:shown.bounds
-                                    toLayer:top.presentationLayer];
-      const NSPoint mouse = NSEvent.mouseLocation;
-      Check(std::abs(CGRectGetWidth(box) / NSWidth(held_frame) -
-                     zan::kLittleZanZoomStartScale) < 0.02 &&
-                std::abs(NSMinX(held_frame) + CGRectGetMidX(box) - mouse.x) < 4 &&
-                std::abs(NSMinY(held_frame) + CGRectGetMidY(box) - mouse.y) < 4 &&
-                shown.opacity < 0.01,
+      const Drawn gone = DrawnOf(held);
+      const NSPoint mouse = held_motion.link;
+      Check(std::abs(gone.scale - zan::kLittleZanZoomStartScale) < 0.02 &&
+                std::abs(gone.mid_x - mouse.x) < 4 &&
+                std::abs(gone.mid_y - mouse.y) < 4 && held.alphaValue < 0.01 &&
+                NSEqualRects(held.frame, held_frame),
             "ends small and gone at the link, and stays so");
-      Spin(0.2);
       Check(done, "then it is told to close");
       [held close];
     }
@@ -273,7 +278,7 @@ int main(int argc, char** argv) {
     // The link started the app: no window of its own is shown yet.
     little = MakeWindow(asked, true);
     [little makeKeyAndOrderFront:nil];
-    zan::PresentLittleZanWindow(little, 0xFFD6CCEEu, /*from_outside=*/true);
+    zan::PresentLittleZanWindow(little, /*from_outside=*/true);
     Spin(0.4);
     if (!little.keyWindow) {
       // A desktop that gives a test process no key window has no front to hold.
@@ -292,7 +297,7 @@ int main(int argc, char** argv) {
     // The app was running (its browser window is shown): no hold.
     NSWindow* later = MakeWindow(asked, true);
     [later makeKeyAndOrderFront:nil];
-    zan::PresentLittleZanWindow(later, 0xFFD6CCEEu, /*from_outside=*/true);
+    zan::PresentLittleZanWindow(later, /*from_outside=*/true);
     Spin(0.4);
     [browser makeKeyAndOrderFront:nil];
     Spin(0.3);
@@ -304,7 +309,7 @@ int main(int argc, char** argv) {
     [browser orderOut:nil];
     NSWindow* menu = MakeWindow(asked, true);
     [menu makeKeyAndOrderFront:nil];
-    zan::PresentLittleZanWindow(menu, 0xFFD6CCEEu, /*from_outside=*/false);
+    zan::PresentLittleZanWindow(menu, /*from_outside=*/false);
     Spin(0.4);
     [browser makeKeyAndOrderFront:nil];
     Spin(0.3);

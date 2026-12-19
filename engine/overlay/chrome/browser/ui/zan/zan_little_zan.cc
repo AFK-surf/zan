@@ -107,7 +107,7 @@
 namespace zan {
 views::NativeWidget* CreateLittleZanNativeWidget(views::Widget*);
 std::pair<int, int> LittleZanCaptionInsets(views::Widget*);
-void PresentLittleZan(views::Widget*, uint32_t frame_argb, bool from_outside);
+void PresentLittleZan(views::Widget*, bool from_outside);
 // Shrinks the window back into the link it came from, then runs `done`; false
 // when it closes as it is (Reduce Motion, hidden, full screen, ...).
 bool DismissLittleZan(views::Widget*, base::RepeatingClosure done);
@@ -311,7 +311,7 @@ class LittleZan final : public views::WidgetDelegate,
     }
 #if BUILDFLAG(IS_MAC)
     if (self) {
-      PresentLittleZan(widget_.get(), frame_.solid_argb, from_outside);
+      PresentLittleZan(widget_.get(), from_outside);
     }
 #endif
     if (self) {
