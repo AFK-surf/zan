@@ -7,7 +7,7 @@ COOKIE = "zan_window_fixture"
 
 def new_window(desktop, private):
     if sys.platform == "win32":
-        # The Windows Zan menu has no New Window or New Incognito Window item.
+        # The Windows Zan menu has no New Window or New Private Window item.
         desktop.shortcut("^+n" if private else "^n")
         return
     from mac import attr
@@ -15,8 +15,8 @@ def new_window(desktop, private):
     file_menu, = [item for item in attr(bar, "AXChildren") if attr(item, "AXTitle") == "File"]
     desktop.click(file_menu)
     menu, = attr(file_menu, "AXChildren")
-    label = "New Incognito Window" if private else "New Window"
-    item, = [child for child in attr(menu, "AXChildren") if attr(child, "AXTitle") == label]
+    labels = ("New Private Window", "New Incognito Window") if private else ("New Window",)
+    item, = [child for child in attr(menu, "AXChildren") if attr(child, "AXTitle") in labels]
     desktop.click(item)
 
 

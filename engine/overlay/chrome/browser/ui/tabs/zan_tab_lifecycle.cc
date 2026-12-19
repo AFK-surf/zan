@@ -17,6 +17,15 @@
 
 namespace zan {
 
+namespace {
+
+int IndexOfTabHandle(const TabStripModel& strip, tabs::TabHandle handle) {
+  tabs::TabInterface* tab = handle.Get();
+  return tab ? strip.GetIndexOfTab(tab) : TabStripModel::kNoTab;
+}
+
+}  // namespace
+
 TabLifecycle::TabLifecycle() = default;
 TabLifecycle::~TabLifecycle() = default;
 
@@ -34,7 +43,9 @@ content::WebContents* TabLifecycle::LinkSource(const TabStripModel& strip,
       strip.GetIndexOfWebContents(source) != TabStripModel::kNoTab) {
     return source;
   }
-  return preview_parent_ && strip.ContainsTab(*preview_parent_)
+  return preview_parent_ &&
+                 IndexOfTabHandle(strip, *preview_parent_) !=
+                     TabStripModel::kNoTab
              ? preview_parent_->Get()->GetContents()
              : nullptr;
 }
@@ -54,10 +65,12 @@ int TabLifecycle::OpenRelated(const TabStripModel& strip,
   }
   auto parent = strip.GetTabAtIndex(index)->GetHandle();
   auto latest = last_related_.find(parent);
-  const bool has_previous =
-      latest != last_related_.end() && strip.ContainsTab(latest->second);
+  const int previous_index =
+      latest != last_related_.end() ? IndexOfTabHandle(strip, latest->second)
+                                    : TabStripModel::kNoTab;
+  const bool has_previous = previous_index != TabStripModel::kNoTab;
   if (has_previous) {
-    index = strip.GetIndexOfTab(latest->second);
+    index = previous_index;
     owner_.erase(latest->second);
   }
   // A background tab receives an owner only when it starts a related series.
@@ -184,12 +197,17 @@ std::optional<bool> TabLifecycle::BackWithoutHistory(content::WebContents* conte
   }
   const auto& owners = strip->zan_lifecycle().owner_;
   auto owner = owners.find(tab->GetHandle());
-  if (owner == owners.end() || !strip->ContainsTab(owner->second)) {
+  if (owner == owners.end() ||
+      IndexOfTabHandle(*strip, owner->second) == TabStripModel::kNoTab) {
     return false;
   }
   if (close) {
-    strip->CloseTab(tab->GetHandle(), TabCloseTypes::CLOSE_USER_GESTURE |
-                                      TabCloseTypes::CLOSE_CREATE_HISTORICAL_TAB);
+    const int tab_index = strip->GetIndexOfTab(tab);
+    if (tab_index != TabStripModel::kNoTab) {
+      strip->CloseWebContentsAt(tab_index,
+                                TabCloseTypes::CLOSE_USER_GESTURE |
+                                    TabCloseTypes::CLOSE_CREATE_HISTORICAL_TAB);
+    }
   }
   return true;
 }

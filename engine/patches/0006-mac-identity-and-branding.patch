@@ -120,10 +120,10 @@ index 686da413362f5b3acd72bd1cf78601fc5ad67c18..2dfbc624975a3a06339d935e311aaeb7
      error_message = "Can't find native messaging host " + host_name;
    }
 diff --git a/chrome/browser/webauthn/chrome_web_authentication_delegate.cc b/chrome/browser/webauthn/chrome_web_authentication_delegate.cc
-index b446fbbba63383dd57e653b093ed8a593798265a..20c3ed39b75561fce07d5a71e4421e5a3a806c99 100644
+index 5a6c4b8d03867d643844664750f3a655bbeb53c0..eedd42c1e62bec90278113928ed694620cf86d63 100644
 --- a/chrome/browser/webauthn/chrome_web_authentication_delegate.cc
 +++ b/chrome/browser/webauthn/chrome_web_authentication_delegate.cc
-@@ -394,7 +394,7 @@ ChromeWebAuthenticationDelegate::TouchIdAuthenticatorConfig
+@@ -392,7 +392,7 @@ ChromeWebAuthenticationDelegate::TouchIdAuthenticatorConfig
  ChromeWebAuthenticationDelegate::TouchIdAuthenticatorConfigForProfile(
      Profile* profile) {
    constexpr char kKeychainAccessGroup[] =
@@ -197,7 +197,7 @@ index 74413e10aaeef9a863af3b0a6087f62ae4abcada..635bf878a0246a3ae3d799fdb1b72d55
    def NameOrOffset(self):
      key = 'name' if 'name' in self.attrs else 'offset'
 diff --git a/chrome/browser/ui/views/frame/browser_window_property_manager_win.cc b/chrome/browser/ui/views/frame/browser_window_property_manager_win.cc
-index f30fa63a0cfcb15c279f3dee67a2244fed4e2439..9893d5321dbe22c3aad9dc6d8c32d070fc2d1ffe 100644
+index f81af1cfc88ba6187ca85a2eac28802c2ccbd949..b5db91a450df6eb05f2269796be02099e3532d20 100644
 --- a/chrome/browser/ui/views/frame/browser_window_property_manager_win.cc
 +++ b/chrome/browser/ui/views/frame/browser_window_property_manager_win.cc
 @@ -4,8 +4,12 @@
@@ -213,7 +213,7 @@ index f30fa63a0cfcb15c279f3dee67a2244fed4e2439..9893d5321dbe22c3aad9dc6d8c32d070
  #include "base/strings/utf_string_conversions.h"
  #include "base/win/windows_version.h"
  #include "chrome/browser/browser_process.h"
-@@ -17,9 +21,11 @@
+@@ -16,9 +20,11 @@
  #include "chrome/browser/ui/browser_init_state.h"
  #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
  #include "chrome/browser/ui/views/frame/browser_view.h"
@@ -225,7 +225,7 @@ index f30fa63a0cfcb15c279f3dee67a2244fed4e2439..9893d5321dbe22c3aad9dc6d8c32d070
  #include "components/prefs/pref_service.h"
  #include "extensions/browser/extension_registry.h"
  #include "ui/base/win/shell.h"
-@@ -72,6 +78,31 @@ void BrowserWindowPropertyManager::UpdateWindowProperties() {
+@@ -71,6 +77,31 @@ void BrowserWindowPropertyManager::UpdateWindowProperties() {
                  profile->GetPath())
            : shell_integration::win::GetAppUserModelIdForBrowser(
                  profile->GetPath());
@@ -257,7 +257,7 @@ index f30fa63a0cfcb15c279f3dee67a2244fed4e2439..9893d5321dbe22c3aad9dc6d8c32d070
    // Apps set their relaunch details based on app's details.
    if (browser->GetType() == BrowserWindowInterface::Type::TYPE_APP ||
        browser->GetType() == BrowserWindowInterface::Type::TYPE_APP_POPUP) {
-@@ -95,7 +126,35 @@ void BrowserWindowPropertyManager::UpdateWindowProperties() {
+@@ -94,7 +125,35 @@ void BrowserWindowPropertyManager::UpdateWindowProperties() {
    base::FilePath icon_path;
    std::wstring command_line_string;
    std::wstring pinned_name;
@@ -293,7 +293,7 @@ index f30fa63a0cfcb15c279f3dee67a2244fed4e2439..9893d5321dbe22c3aad9dc6d8c32d070
 +      (browser->GetType() == BrowserWindowInterface::Type::TYPE_NORMAL ||
         browser->GetType() == BrowserWindowInterface::Type::TYPE_POPUP) &&
        shortcut_manager &&
-       profile->GetPrefs()->HasPrefPath(prefs::kProfileIconVersion) &&
+       profile->GetPrefs()->HasPrefPath(prefs::kProfileIconVersion)) {
 diff --git a/chrome/install_static/chromium_install_modes.h b/chrome/install_static/chromium_install_modes.h
 index a6d969df56d13d94eaa968934f909d6fd23b5f2f..8bffaf736bc08c0fc936f00877768b11f51c7a04 100644
 --- a/chrome/install_static/chromium_install_modes.h
@@ -311,10 +311,10 @@ index a6d969df56d13d94eaa968934f909d6fd23b5f2f..8bffaf736bc08c0fc936f00877768b11
          .browser_prog_id_description =
              L"Chromium HTML Document",  // Browser ProgID description.
 diff --git a/components/embedder_support/user_agent_utils.cc b/components/embedder_support/user_agent_utils.cc
-index afd1e4c4d2a8818be87dabce8b38ac1eac865da5..a62ad3fce38bf74b9467aaf070b50e7c605eb174 100644
+index 833293873f5e82151264c849bae2230c0b94904c..5817567d260fde82bba1fba32f7e9992e72a8a44 100644
 --- a/components/embedder_support/user_agent_utils.cc
 +++ b/components/embedder_support/user_agent_utils.cc
-@@ -164,6 +164,9 @@ const blink::UserAgentBrandList GetUserAgentBrandList(
+@@ -161,6 +161,9 @@ const blink::UserAgentBrandList GetUserAgentBrandList(
    std::optional<std::string> brand;
  #if !BUILDFLAG(CHROMIUM_BRANDING)
    brand = version_info::GetProductName();

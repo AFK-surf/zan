@@ -189,6 +189,7 @@ class TabStripModel {
   auto GetFocusedGroup() const { return focus; }
   bool ContainsIndex(int i) const { return i >= 0 && i < count(); }
   int GetIndexOfTab(tabs::TabHandle h) const { return GetIndexOfWebContents(&h.Get()->wc); }
+  int GetIndexOfTab(tabs::TabInterface* t) const { return t ? GetIndexOfWebContents(&t->wc) : kNoTab; }
   bool ContainsTab(tabs::TabHandle h) const { return ContainsIndex(GetIndexOfTab(h)); }
   auto* GetTabAtIndex(int i) const { return tabs.at(i); }
   auto* GetActiveTab() const { return GetTabAtIndex(active); }
@@ -198,6 +199,7 @@ class TabStripModel {
   }
   auto* delegate() const { return const_cast<BrowserWindowInterface*>(&browser); }
   void CloseTab(tabs::TabHandle h, int flags) { closes.emplace_back(h, flags); }
+  void CloseWebContentsAt(int i, int flags) { closes.emplace_back(tabs.at(i)->GetHandle(), flags); }
   auto& zan_lifecycle() { return lifecycle; }
 };
 namespace memory_saver {

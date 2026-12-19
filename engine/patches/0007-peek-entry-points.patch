@@ -1,8 +1,8 @@
 diff --git a/chrome/browser/renderer_context_menu/render_view_context_menu.cc b/chrome/browser/renderer_context_menu/render_view_context_menu.cc
-index 153960cb89bfbd762c85d466f52f1fe9461bc872..0cfb5b5c0e6012af18d0556cc219a5efef3bcb40 100644
+index 70d13eabe64efbe5bf4d22e54c4f7c2b838feec7..92fcf4d055b404ac45e1b66e676ff81516a33103 100644
 --- a/chrome/browser/renderer_context_menu/render_view_context_menu.cc
 +++ b/chrome/browser/renderer_context_menu/render_view_context_menu.cc
-@@ -431,6 +431,22 @@ using extensions::Extension;
+@@ -424,6 +424,22 @@ using extensions::Extension;
  using extensions::MenuItem;
  using extensions::MenuManager;
  
@@ -25,7 +25,7 @@ index 153960cb89bfbd762c85d466f52f1fe9461bc872..0cfb5b5c0e6012af18d0556cc219a5ef
  namespace {
  
  constexpr int kMaxContentCustomCommands = 1000;
-@@ -1851,6 +1867,10 @@ void RenderViewContextMenu::RecordUsedItem(int id) {
+@@ -1843,6 +1859,10 @@ void RenderViewContextMenu::RecordUsedItem(int id) {
  }
  
  void RenderViewContextMenu::RecordShownItem(int id, bool is_submenu) {
@@ -36,7 +36,7 @@ index 153960cb89bfbd762c85d466f52f1fe9461bc872..0cfb5b5c0e6012af18d0556cc219a5ef
    // The "RenderViewContextMenu.Shown" histogram is not recorded for submenus.
    if (is_submenu) {
      return;
-@@ -2107,6 +2127,17 @@ void RenderViewContextMenu::AppendLinkItems() {
+@@ -2099,6 +2119,17 @@ void RenderViewContextMenu::AppendLinkItems() {
      }
  #endif
  
@@ -54,7 +54,7 @@ index 153960cb89bfbd762c85d466f52f1fe9461bc872..0cfb5b5c0e6012af18d0556cc219a5ef
      if (params_.link_url.is_valid()) {
        AppendProtocolHandlerSubMenu();
      }
-@@ -3659,6 +3690,15 @@ bool RenderViewContextMenu::IsCommandIdEnabled(int id) const {
+@@ -3655,6 +3686,15 @@ bool RenderViewContextMenu::IsCommandIdEnabled(int id) const {
    bool isolated_mode_enabled =
        enterprise_isolated_mode::IsolatedModeReplacesIncognito(GetProfile());
  
@@ -70,7 +70,7 @@ index 153960cb89bfbd762c85d466f52f1fe9461bc872..0cfb5b5c0e6012af18d0556cc219a5ef
    switch (id) {
      case IDC_BACK:
        return embedder_web_contents_->GetController().CanGoBack();
-@@ -4000,6 +4040,22 @@ void RenderViewContextMenu::OpenURLWithExtraHeaders(
+@@ -3995,6 +4035,22 @@ void RenderViewContextMenu::OpenURLWithExtraHeaders(
  }
  
  void RenderViewContextMenu::ExecuteCommand(int id, int event_flags) {

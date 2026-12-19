@@ -31,6 +31,25 @@
   </header>
 
   <main class="cl-list">
+    <article class="cl-entry" id="v0.5.10">
+      <div class="cl-meta">
+        <span class="cl-ver">v0.5.10</span>
+        <time class="cl-date" datetime="2026-12-19">December 19, 2026</time>
+        <span class="cl-chip">Chromium 159 Stable</span>
+      </div>
+      <h2 class="cl-summary">Chromium Stable 159.0.8154.113 hosts, macOS vibrancy &amp; Win11 Acrylic backdrop, drag-to-split &amp; Arc 32pt split header, native macOS/Win menus, Updating Zan window</h2>
+      <ul class="cl-items">
+        <li><strong>Chromium Stable <code>159.0.8154.113</code></strong>: Switches Zan from pre-release Chromium <code>160.0.8195.45</code> to Stable 159. <strong>Upgrade note</strong>: existing <code>0.5.9</code> users upgrading to <code>0.5.10</code> will have Chromium’s <code>Web Data</code> (form autofill, saved cards, custom search engines) reset; bookmarks, history, cookies, saved passwords, localStorage, extensions, and Spaces stay intact.</li>
+        <li><strong>Translucent window backdrop</strong>: Adds native macOS vibrancy and Windows 11 Acrylic translucent window backdrops with automatic fallbacks.</li>
+        <li><strong>macOS UI responsiveness &amp; anti-flash</strong>: Keeps remote overlay GPU bindings and buffer pools warm while hidden, pre-shows frames with a fail-open compositor lock, adds an incremental Omnibox delta channel, routes overlay menu commands directly to the browser, and fixes VSync wake loss during settling.</li>
+        <li><strong>Sidebar drag-to-split &amp; Split View</strong>: Horizontal tab drag follow with live row displacement, zero-reflow Split View preview layers, Arc-style 32pt split header, per-window <code>Cmd+Z</code> / <code>Ctrl+Z</code> split undo stack, and reduced drag main-thread overhead.</li>
+        <li><strong>Menus, Spaces &amp; Library</strong>: Rebuilt 9-menu macOS menu bar and Windows/Linux Zan Menu with More Tools, Zoom, Full Screen, Print, and Exit; clean Space deletion with red confirmation dialog, Space Rename, Library <code>+</code> Space creation, Liquid Glass icon picker and context menus, and quieter inactive Space icons in Light mode.</li>
+        <li><strong>Updater &amp; reliability (#871)</strong>: Native <code>Updating Zan</code> progress window during relaunch, faster delta/SFX apply, and hardened Windows updater retries, failed-offer recovery, and download stability.</li>
+        <li><strong>Import, Omnibox, Downloads &amp; Little Zan</strong>: Import crash and Safari probe fixes, Omnibox TopSites seeding and live fresh-history queries, stable concurrent download row ordering, and Windows Little Zan window controls.</li>
+        <li><strong>Engine</strong>: Rebuilt <code>darwin-arm64</code> (<code>161.0 MiB</code>, <code>0.5.9 → 0.5.10</code> <code>.zdelta</code> <code>145.6 MiB</code>, <code>-9.6%</code>, built at <code>3a9a2240</code>) and <code>win32-x64</code> (<code>211.2 MiB</code>, <code>0.5.9 → 0.5.10</code> <code>.zdelta</code> <code>185.1 MiB</code>, <code>-12.4%</code>, built at <code>cb40f0f4</code>) hosts on Chromium Stable <code>159.0.8154.113</code> (<code>d5259508</code>) hosted on <code>https://engine.zan.bz</code> with Pion <code>b6a0dfb7</code> and Invar <code>930e3ac0</code>. Post-cut engine commits (<code>b4b1fb13</code> split-undo anchor, <code>a1772d1e</code> Little Zan window order, <code>83667009</code> Space delete undo/redo, <code>ef891b67</code> collapse header position, <code>d2c7839d</code> empty-tab scrollbar gap) are not in the <code>0.5.10</code> hosts and will ship in the next host rebuild.</li>
+      </ul>
+    </article>
+
     <article class="cl-entry" id="v0.5.9">
       <div class="cl-meta">
         <span class="cl-ver">v0.5.9</span>

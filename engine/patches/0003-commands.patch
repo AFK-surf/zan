@@ -12,10 +12,10 @@ index 4e41528d09564f6b11c0d691565568c36aa25dc3..0289246a21cddf94046149bc73647470
      // clang-format on
  
 diff --git a/chrome/browser/ui/BUILD.gn b/chrome/browser/ui/BUILD.gn
-index 3dacee3a721f7ea5be4066512a77c91a52cdec2b..30a15eeebbc0565d3e15ac781ef81c2519e42ec4 100644
+index 8efc130eb69255aa36fa0ba4aa317ab60b539d81..974cfad158331ebd10ff6c876529176eafbe48e3 100644
 --- a/chrome/browser/ui/BUILD.gn
 +++ b/chrome/browser/ui/BUILD.gn
-@@ -467,6 +467,7 @@ if (!is_android) {
+@@ -478,6 +478,7 @@ if (!is_android) {
    source_set("browser_tabrestore") {
      public = [ "browser_tabrestore.h" ]
      public_deps = [
@@ -23,7 +23,7 @@ index 3dacee3a721f7ea5be4066512a77c91a52cdec2b..30a15eeebbc0565d3e15ac781ef81c25
        "//base",
        "//components/sessions",
      ]
-@@ -666,6 +667,7 @@ if (!is_android) {
+@@ -676,6 +677,7 @@ if (!is_android) {
      sources = [ "browser_command_controller.cc" ]
      public_deps = [ ":browser_command_controller" ]
      deps = [
@@ -31,7 +31,7 @@ index 3dacee3a721f7ea5be4066512a77c91a52cdec2b..30a15eeebbc0565d3e15ac781ef81c25
        ":accelerator_table",
        ":browser_actions",
        ":browser_commands",
-@@ -772,10 +774,12 @@ if (!is_android) {
+@@ -822,10 +824,12 @@ if (!is_android) {
      ]
    }
  
@@ -43,8 +43,8 @@ index 3dacee3a721f7ea5be4066512a77c91a52cdec2b..30a15eeebbc0565d3e15ac781ef81c25
 +      "//chrome/browser/ui/zan:zan_hooks",
        ":accelerator_utils_headers",
        ":browser_command_controller",
-       ":browser_element_identifiers",
-@@ -1518,6 +1522,7 @@ source_set("ui_features") {
+       ":browser_init_state",
+@@ -1569,6 +1573,7 @@ source_set("ui_features") {
      "//extensions/buildflags",
    ]
    deps = [
@@ -53,7 +53,7 @@ index 3dacee3a721f7ea5be4066512a77c91a52cdec2b..30a15eeebbc0565d3e15ac781ef81c25
      "//components/search",
      "//components/webui/flags",
 diff --git a/chrome/browser/ui/browser_command_controller.cc b/chrome/browser/ui/browser_command_controller.cc
-index d9c2776a57968cffbb0c73a3412f603fe8dab504..9d4681ff28633aeb6cb54f83514662dffc33fe44 100644
+index 9c46985bfe3665eca7790d4a3113e947ddeb2e66..1ecd404e6688a953a01d634031877b9274be71bd 100644
 --- a/chrome/browser/ui/browser_command_controller.cc
 +++ b/chrome/browser/ui/browser_command_controller.cc
 @@ -3,6 +3,7 @@
@@ -62,9 +62,9 @@ index d9c2776a57968cffbb0c73a3412f603fe8dab504..9d4681ff28633aeb6cb54f83514662df
  #include "chrome/browser/ui/browser_command_controller.h"
 +#include "chrome/browser/ui/zan/zan_hooks.h"
  
- #include <algorithm>
- #include <string>
-@@ -548,6 +549,13 @@ bool BrowserCommandController::ExecuteCommandWithDispositionAndContext(
+ #include <stddef.h>
+ 
+@@ -678,6 +679,13 @@ bool BrowserCommandController::ExecuteCommandWithDispositionAndContext(
  
    DCHECK(IsCommandEnabled(id)) << "Invalid/disabled command " << id;
  
@@ -79,7 +79,7 @@ index d9c2776a57968cffbb0c73a3412f603fe8dab504..9d4681ff28633aeb6cb54f83514662df
        id, disposition, std::move(context), time_stamp);
  }
 diff --git a/chrome/browser/ui/cocoa/BUILD.gn b/chrome/browser/ui/cocoa/BUILD.gn
-index a39cadf8cf4f5fe94c7054b4d8185f4381ca69f8..5dca30c769c905a9f91921c69da6eb2d7b521d4e 100644
+index 67df703c0202239ab9e459600f05f60d70de7562..2496160b18cba7358e2ea9b535bdde8d899ea2ae 100644
 --- a/chrome/browser/ui/cocoa/BUILD.gn
 +++ b/chrome/browser/ui/cocoa/BUILD.gn
 @@ -127,7 +127,9 @@ source_set("cocoa") {
@@ -93,7 +93,7 @@ index a39cadf8cf4f5fe94c7054b4d8185f4381ca69f8..5dca30c769c905a9f91921c69da6eb2d
      "//chrome/browser/devtools",
      "//chrome/browser/favicon",
 diff --git a/chrome/browser/ui/cocoa/accelerators_cocoa.mm b/chrome/browser/ui/cocoa/accelerators_cocoa.mm
-index f097095ce62f93b929cfee909d61c99833d0c939..b6a7abae6dedb28920c1235d4067c5df730f47d9 100644
+index 7182077016dc6e932a039a6f0fd75f939dca50a9..557a4a1be5379f72b2a69ce46b5a9a13ce144c2e 100644
 --- a/chrome/browser/ui/cocoa/accelerators_cocoa.mm
 +++ b/chrome/browser/ui/cocoa/accelerators_cocoa.mm
 @@ -15,6 +15,8 @@
@@ -116,7 +116,7 @@ index f097095ce62f93b929cfee909d61c99833d0c939..b6a7abae6dedb28920c1235d4067c5df
 @@ -119,6 +120,22 @@
      {IDC_NEW_SPLIT_TAB, ui::EF_COMMAND_DOWN | ui::EF_ALT_DOWN, ui::VKEY_N},
  };
-
+ 
 +// Both the File/View menu builder and GetDefaultMacAcceleratorForCommandId
 +// read this map. Do not also register these as hidden shortcuts.
 +void UpdateSidebarAccelerators(AcceleratorsCocoa::AcceleratorMap& map) {
@@ -135,25 +135,25 @@ index f097095ce62f93b929cfee909d61c99833d0c939..b6a7abae6dedb28920c1235d4067c5df
 +
  ui::Accelerator AcceleratorForCloseWindow() {
    int modifiers = ui::EF_COMMAND_DOWN | ui::EF_SHIFT_DOWN;
-
-@@ -144,6 +161,7 @@
+ 
+@@ -145,6 +162,7 @@
      CHECK(result.second, base::NotFatalUntil::M162);
    }
-
+ 
 +  UpdateSidebarAccelerators(accelerators_);
    accelerators_[IDC_CLOSE_WINDOW] = AcceleratorForCloseWindow();
-
+ 
    auto result = accelerators_.insert(
-@@ -170,6 +188,7 @@
+@@ -171,6 +189,7 @@
    is_for_pwa = flag;
-
+ 
    if (singleton_exists) {
 +    UpdateSidebarAccelerators(GetInstance()->accelerators_);
      GetInstance()->accelerators_[IDC_CLOSE_WINDOW] =
          AcceleratorForCloseWindow();
    }
 diff --git a/chrome/browser/ui/cocoa/chrome_command_dispatcher_delegate.mm b/chrome/browser/ui/cocoa/chrome_command_dispatcher_delegate.mm
-index 956e1d988bda4c11197f9cd908aeee993d50d9ff..3b01c02f471f6332dc299043fb010ad7329a41ec 100644
+index d60c0876abe85e1b05d350b942cf10560ec68891..1c41828056d82e78ce5d97040eac6ee41351ecb0 100644
 --- a/chrome/browser/ui/cocoa/chrome_command_dispatcher_delegate.mm
 +++ b/chrome/browser/ui/cocoa/chrome_command_dispatcher_delegate.mm
 @@ -99,6 +99,7 @@ - (BOOL)eventHandledByViewsFocusManager:(NSEvent*)event

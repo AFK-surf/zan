@@ -1,19 +1,5 @@
-diff --git a/cc/trees/occlusion_tracker.cc b/cc/trees/occlusion_tracker.cc
-index 24b72fe0d68461593f5cd6e6d4ac95e7b26efc09..843f847c70e197a22a1b00bbc1ad5b89f8f3d678 100644
---- a/cc/trees/occlusion_tracker.cc
-+++ b/cc/trees/occlusion_tracker.cc
-@@ -36,7 +36,8 @@ gfx::Rect ClipRectWithRoundedCornersToEnclosedRect(
-     return rect;
-   }
-   using Corner = gfx::RRectF::Corner;
--  const gfx::RRectF& rrect = mask_filter_info.rounded_corner_bounds();
-+  // Continuous corners reach further along the edges than circular ones.
-+  const gfx::RRectF rrect = mask_filter_info.ConservativeRoundedCornerBounds();
-   const float top = std::max(rrect.GetCornerRadii(Corner::kUpperLeft).y(),
-                              rrect.GetCornerRadii(Corner::kUpperRight).y());
-   const float bottom = std::max(rrect.GetCornerRadii(Corner::kLowerLeft).y(),
 diff --git a/chrome/browser/ui/views/frame/contents_container_view.cc b/chrome/browser/ui/views/frame/contents_container_view.cc
-index f5d16db04285668d58a8bb655553493f6146baee..91fc44a1218a56f90dcbc28841cbd664d6d14be5 100644
+index a4780823228f9b629cb9afa092650a7258550660..d16576eee0427a32e01b0bde834db7050e041aeb 100644
 --- a/chrome/browser/ui/views/frame/contents_container_view.cc
 +++ b/chrome/browser/ui/views/frame/contents_container_view.cc
 @@ -31,6 +31,8 @@
@@ -142,10 +128,10 @@ index 9322a3156bbd6a81e09bb057c1d289162c3b4f84..ba4dc4802a256ae357a65bfa3364a84d
    const gfx::RRectF::Corner corners[] = {
        gfx::RRectF::Corner::kUpperLeft, gfx::RRectF::Corner::kUpperRight,
 diff --git a/components/viz/service/display/ca_layer_overlay.cc b/components/viz/service/display/ca_layer_overlay.cc
-index fc18af0cc47f9ccc144bbdfdfc42e55e1caa8dc1..d8e36d7122674832a6fe448e722428b3dbd3de79 100644
+index 80502b34a13545b661154ecbdb923786e9b49217..c5d1609a53a02d2597189f2c322c30410e72c06f 100644
 --- a/components/viz/service/display/ca_layer_overlay.cc
 +++ b/components/viz/service/display/ca_layer_overlay.cc
-@@ -506,6 +506,8 @@ class CALayerOverlayProcessorInternal {
+@@ -454,6 +454,8 @@ class CALayerOverlayProcessorInternal {
      ca_layer_overlay->clip_rect = quad->shared_quad_state->clip_rect;
      ca_layer_overlay->rounded_corners =
          quad->shared_quad_state->mask_filter_info.rounded_corner_bounds();
@@ -168,7 +154,7 @@ index 408d70746fa287b19fc5e204752641180edfdc13..a64fd71d72e71f6caf93d3a21c5f9219
                  settings_.minumum_quad_size_with_rounded_corners));
            }
 diff --git a/components/viz/service/display/overlay_candidate.h b/components/viz/service/display/overlay_candidate.h
-index dc644344bdae09d1129b7294eb99ddb1082649c7..004f6032d8dc88fe9e1f2288432199d709dd00cb 100644
+index de5126452ec8121f602139397638258c1cddcc23..7d80b707b669a4ad281e3814683adf3e9b3b0bb7 100644
 --- a/components/viz/service/display/overlay_candidate.h
 +++ b/components/viz/service/display/overlay_candidate.h
 @@ -250,6 +250,9 @@ class VIZ_SERVICE_EXPORT OverlayCandidate {
@@ -195,10 +181,10 @@ index d0377af906960137d79660b4941189c3a085fc87..9816dda583b32b415cb886247fc28422
  
    return CandidateStatus::kSuccess;
 diff --git a/components/viz/service/display/skia_renderer.cc b/components/viz/service/display/skia_renderer.cc
-index 1b6cecb269ee48004da75819c01023950540312a..e47ab58c67365de4405ad18d7c644726f6a5c409 100644
+index 3eb7c878a8abd181f5b18b34bc3bf682aac648db..aea6311e9a45ed4ad1dacd49c16e02ad8c98a289 100644
 --- a/components/viz/service/display/skia_renderer.cc
 +++ b/components/viz/service/display/skia_renderer.cc
-@@ -1736,9 +1736,16 @@ void SkiaRenderer::PrepareCanvas(
+@@ -1745,9 +1745,16 @@ void SkiaRenderer::PrepareCanvas(
    }
  
    if (mask_filter_info.has_value()) {
@@ -219,10 +205,10 @@ index 1b6cecb269ee48004da75819c01023950540312a..e47ab58c67365de4405ad18d7c644726
      if (mask_filter_info->HasGradientMask())
        PrepareGradient(mask_filter_info);
 diff --git a/components/viz/service/display/surface_aggregator.cc b/components/viz/service/display/surface_aggregator.cc
-index 88a2fb0914ff2643ebbf5ff912b0a261a2f424b0..8a3735015e3ee51d14039c9bc0f0230cf5974f37 100644
+index b37e9282ec41a9cd3d6f78b3b6d29e08104c5982..a4eb01cc8801a2dee514167a121ff363b2c702ba 100644
 --- a/components/viz/service/display/surface_aggregator.cc
 +++ b/components/viz/service/display/surface_aggregator.cc
-@@ -139,7 +139,7 @@ struct MaskFilterInfoExt {
+@@ -135,7 +135,7 @@ struct MaskFilterInfoExt {
        // filter info that has fast rounded corners set can be merged into the
        // embedding render pass. So, if they don't intersect with the "toplevel"
        // rounded corners, we can merge.
@@ -232,12 +218,12 @@ index 88a2fb0914ff2643ebbf5ff912b0a261a2f424b0..8a3735015e3ee51d14039c9bc0f0230c
          return false;
        }
 diff --git a/components/viz/service/display_embedder/output_presenter_gl.cc b/components/viz/service/display_embedder/output_presenter_gl.cc
-index 44650d96eb2507565ea06cbf8667adf5f3a04227..1933d3f28b1377376c1ac03ebcfd35ca3033b88e 100644
+index dd25b7f5f3ab7b2c7f0cafc12a3f39650a0aa565..a7ca4751c8ca09941173650bb006f34ea4b39fe0 100644
 --- a/components/viz/service/display_embedder/output_presenter_gl.cc
 +++ b/components/viz/service/display_embedder/output_presenter_gl.cc
-@@ -156,25 +156,27 @@ void OutputPresenterGL::ScheduleOverlayPlane(
-     io_surface_color_space = access->representation()->color_space();
-     backpressure_fences = access->GetBackpressureFences();
+@@ -166,23 +166,25 @@ void OutputPresenterGL::ScheduleOverlayPlane(
+     filters.push_back(
+         std::move(*overlay_plane_candidate.backdrop_filter_params));
    }
 -  presenter_->ScheduleCALayer(
 -      ui::CARendererLayerParams(
@@ -253,10 +239,8 @@ index 44650d96eb2507565ea06cbf8667adf5f3a04227..1933d3f28b1377376c1ac03ebcfd35ca
 -          overlay_plane_candidate.nearest_neighbor_filter,
 -          overlay_plane_candidate.hdr_metadata,
 -          overlay_plane_candidate.protected_video_type,
--          overlay_plane_candidate.is_render_pass_draw_quad,
--          overlay_plane_candidate.backdrop_filters,
--          overlay_plane_candidate.backdrop_filter_bounds,
--          overlay_plane_candidate.backdrop_filter_clip),
+-          overlay_plane_candidate.is_render_pass_draw_quad, std::move(filters),
+-          overlay_plane_candidate.backdrop_filter_bounds),
 -      std::move(backpressure_fences));
 +  ui::CARendererLayerParams ca_layer_params(
 +      overlay_plane_candidate.clip_rect.has_value(),
@@ -271,10 +255,8 @@ index 44650d96eb2507565ea06cbf8667adf5f3a04227..1933d3f28b1377376c1ac03ebcfd35ca
 +      overlay_plane_candidate.nearest_neighbor_filter,
 +      overlay_plane_candidate.hdr_metadata,
 +      overlay_plane_candidate.protected_video_type,
-+      overlay_plane_candidate.is_render_pass_draw_quad,
-+      overlay_plane_candidate.backdrop_filters,
-+      overlay_plane_candidate.backdrop_filter_bounds,
-+      overlay_plane_candidate.backdrop_filter_clip);
++      overlay_plane_candidate.is_render_pass_draw_quad, std::move(filters),
++      overlay_plane_candidate.backdrop_filter_bounds);
 +  ca_layer_params.rounded_corners_continuous =
 +      overlay_plane_candidate.rounded_corners_continuous;
 +  presenter_->ScheduleCALayer(std::move(ca_layer_params),
@@ -283,10 +265,10 @@ index 44650d96eb2507565ea06cbf8667adf5f3a04227..1933d3f28b1377376c1ac03ebcfd35ca
  #endif
  }
 diff --git a/ui/accelerated_widget_mac/ca_renderer_layer_tree.h b/ui/accelerated_widget_mac/ca_renderer_layer_tree.h
-index 14099c516d190c0df84a71d9df0ccf8f7377cf14..6a5590a6e86a8f2bff340429f49b924d98f2694e 100644
+index 9934e1485457864529a992d81e8ae83c32c0ca86..e34b547bff6496b91579d352918a6c861bd6ba95 100644
 --- a/ui/accelerated_widget_mac/ca_renderer_layer_tree.h
 +++ b/ui/accelerated_widget_mac/ca_renderer_layer_tree.h
-@@ -155,6 +155,7 @@ class ACCELERATED_WIDGET_MAC_EXPORT CARendererLayerTree {
+@@ -154,6 +154,7 @@ class ACCELERATED_WIDGET_MAC_EXPORT CARendererLayerTree {
                          bool is_clipped,
                          gfx::Rect clip_rect,
                          gfx::RRectF rounded_corner_bounds,
@@ -294,7 +276,7 @@ index 14099c516d190c0df84a71d9df0ccf8f7377cf14..6a5590a6e86a8f2bff340429f49b924d
                          unsigned sorting_context_id,
                          bool is_singleton_sorting_context);
  
-@@ -181,6 +182,7 @@ class ACCELERATED_WIDGET_MAC_EXPORT CARendererLayerTree {
+@@ -180,6 +181,7 @@ class ACCELERATED_WIDGET_MAC_EXPORT CARendererLayerTree {
      bool is_clipped_ = false;
      gfx::Rect clip_rect_;
      gfx::RRectF rounded_corner_bounds_;
@@ -303,7 +285,7 @@ index 14099c516d190c0df84a71d9df0ccf8f7377cf14..6a5590a6e86a8f2bff340429f49b924d
      bool is_singleton_sorting_context_ = false;
      CALayer* __strong clipping_ca_layer_;
 diff --git a/ui/accelerated_widget_mac/ca_renderer_layer_tree.mm b/ui/accelerated_widget_mac/ca_renderer_layer_tree.mm
-index eac01daa85645d58692009a8ed104a10cbf5f0cc..468215352d4e8ac367801f40eb5fcc7246c28797 100644
+index fe1df19546cd9d14095ed9597955a5329822327b..6039b2f6457c271362b4440ed1c1cdeff34231f0 100644
 --- a/ui/accelerated_widget_mac/ca_renderer_layer_tree.mm
 +++ b/ui/accelerated_widget_mac/ca_renderer_layer_tree.mm
 @@ -116,7 +116,8 @@ bool GetCALayerCornerRadius(const gfx::RRectF& rrect,
@@ -342,7 +324,7 @@ index eac01daa85645d58692009a8ed104a10cbf5f0cc..468215352d4e8ac367801f40eb5fcc72
  }
  
  base::apple::ScopedCFTypeRef<CGPathRef> CreatePathForRRect(gfx::RRectF rrect,
-@@ -851,12 +855,14 @@ CARendererLayerTree::ClipAndSortingLayer::ClipAndSortingLayer(
+@@ -851,12 +855,14 @@ CATransform3D ToCATransform3D(const gfx::Transform& t) {
      bool is_clipped,
      gfx::Rect clip_rect,
      gfx::RRectF rounded_corner_bounds_arg,
@@ -357,7 +339,7 @@ index eac01daa85645d58692009a8ed104a10cbf5f0cc..468215352d4e8ac367801f40eb5fcc72
        sorting_context_id_(sorting_context_id),
        is_singleton_sorting_context_(is_singleton_sorting_context) {}
  
-@@ -1034,7 +1040,9 @@ bool CARendererLayerTree::RootLayer::AddContentLayer(
+@@ -1032,7 +1038,9 @@ const auto av_rect(
          (current_layer.is_clipped_ != params.is_clipped ||
           current_layer.clip_rect_ != params.clip_rect ||
           current_layer.rounded_corner_bounds_ !=
@@ -368,7 +350,7 @@ index eac01daa85645d58692009a8ed104a10cbf5f0cc..468215352d4e8ac367801f40eb5fcc72
        DLOG(ERROR) << "CALayer changed clip inside non-zero sorting context.";
        return false;
      }
-@@ -1043,6 +1051,8 @@ bool CARendererLayerTree::RootLayer::AddContentLayer(
+@@ -1041,6 +1049,8 @@ const auto av_rect(
          current_layer.is_clipped_ == params.is_clipped &&
          current_layer.clip_rect_ == params.clip_rect &&
          current_layer.rounded_corner_bounds_ == params.rounded_corner_bounds &&
@@ -377,7 +359,7 @@ index eac01daa85645d58692009a8ed104a10cbf5f0cc..468215352d4e8ac367801f40eb5fcc72
          current_layer.sorting_context_id_ == params.sorting_context_id) {
        needs_new_clip_and_sorting_layer = false;
      }
-@@ -1050,7 +1060,8 @@ bool CARendererLayerTree::RootLayer::AddContentLayer(
+@@ -1048,7 +1058,8 @@ const auto av_rect(
    if (needs_new_clip_and_sorting_layer) {
      clip_and_sorting_layers_.emplace_back(
          this, params.is_clipped, params.clip_rect, params.rounded_corner_bounds,
@@ -387,7 +369,7 @@ index eac01daa85645d58692009a8ed104a10cbf5f0cc..468215352d4e8ac367801f40eb5fcc72
    }
    clip_and_sorting_layers_.back().AddContentLayer(params);
    return true;
-@@ -1168,16 +1179,18 @@ void CARendererLayerTree::ClipAndSortingLayer::CommitToCA(
+@@ -1165,16 +1176,18 @@ const auto av_rect(
    }
  
    if (!old_layer_ ||
@@ -710,10 +692,10 @@ index 6367306d8468a310710fa7ee1d1b05c5eb6d2710..2e6f6a216172d7c320c4147b12a12c06
                     gfx::MaskFilterInfo* out);
  };
 diff --git a/ui/gl/ca_renderer_layer_params.h b/ui/gl/ca_renderer_layer_params.h
-index dce701fa20d7b5c74b2a8b292157ea016f22f7aa..6a33593aa57d11bdcea01f50d128b912850939f7 100644
+index 8d444b46589d55f2a432ca016540c49b95480fc8..9a16c32309e9ff97a6a054166700b100258e93c1 100644
 --- a/ui/gl/ca_renderer_layer_params.h
 +++ b/ui/gl/ca_renderer_layer_params.h
-@@ -89,6 +89,9 @@ struct GL_EXPORT CARendererLayerParams {
+@@ -72,6 +72,9 @@ struct GL_EXPORT CARendererLayerParams {
    bool is_clipped;
    const gfx::Rect clip_rect;
    const gfx::RRectF rounded_corner_bounds;

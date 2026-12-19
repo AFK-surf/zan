@@ -119,7 +119,10 @@ ZanShellView::ZanShellView(
         &ZanShellView::OnWinFlyoutTextureDragRects,
         weak_factory_.GetWeakPtr()));
     invar_texture_view_->SetUnhandledKeyCallback(base::BindRepeating(
-        &ZanShellView::OnWinFlyoutTextureUnhandledKey,
+        [](base::WeakPtr<ZanShellView> self, uint32_t key,
+           uint32_t mods) -> bool {
+          return self ? self->OnWinFlyoutTextureUnhandledKey(key, mods) : false;
+        },
         weak_factory_.GetWeakPtr()));
     invar_texture_view_->SetHaltedCallback(base::BindRepeating(
         &ZanShellView::OnWinFlyoutTextureHalted, weak_factory_.GetWeakPtr()));
