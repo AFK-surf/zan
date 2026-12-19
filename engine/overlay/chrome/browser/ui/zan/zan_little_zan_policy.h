@@ -122,6 +122,24 @@ constexpr LittleZanZoom LittleZanShrinkAt(double p,
           from.opacity * (1 - p)};
 }
 
+// How far the shrink has gone `t_ms` after it began: kLittleZanShrinkEase
+// solved for its y at x = t / kLittleZanShrinkMs.
+constexpr double LittleZanShrinkProgress(double t_ms) {
+  const double x = std::clamp(t_ms / kLittleZanShrinkMs, 0.0, 1.0);
+  const auto bezier = [](double a, double b, double s) {
+    return 3 * (1 - s) * (1 - s) * s * a + 3 * (1 - s) * s * s * b + s * s * s;
+  };
+  double low = 0, high = 1;
+  for (int i = 0; i < 32; ++i) {
+    const double mid = (low + high) / 2;
+    (bezier(kLittleZanShrinkEase[0], kLittleZanShrinkEase[2], mid) < x ? low
+                                                                       : high) =
+        mid;
+  }
+  return bezier(kLittleZanShrinkEase[1], kLittleZanShrinkEase[3],
+                (low + high) / 2);
+}
+
 // A link that starts Zan opens Little Zan first and the browser window after
 // it, which would cover it. While Zan starts, Little Zan takes the front back
 // from a window that took it by itself; a window the person chose keeps it.
