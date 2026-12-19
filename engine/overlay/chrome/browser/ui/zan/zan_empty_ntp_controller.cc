@@ -20,6 +20,7 @@
 #if BUILDFLAG(IS_MAC)
 #include "chrome/browser/ui/zan/zan_remote_gpu_mac.h"
 #include "chrome/browser/ui/zan/zan_window_corner_radius.h"
+#include "ui/compositor/layer.h"
 #endif
 #if BUILDFLAG(IS_WIN)
 #include "base/compiler_specific.h"
@@ -123,6 +124,11 @@ void ZanEmptyNtpController::PushSnapshot(const base::DictValue& base_snapshot) {
     return;
   }
   cached_snapshot_ = base_snapshot.Clone();
+#if BUILDFLAG(IS_WIN)
+  if (!texture_view_) {
+    cached_snapshot_.Set("windowTranslucent", false);
+  }
+#endif
   PushCachedSnapshotLocked(/*force_push=*/false);
 }
 
@@ -353,8 +359,13 @@ void ZanEmptyNtpController::SyncMount() {
       /*on_unhandled_key=*/nullptr,
   };
   constexpr char kKind[] = "ntp";
+#if BUILDFLAG(IS_MAC)
+  constexpr int kNtpClearBg = 1;
+#else
+  constexpr int kNtpClearBg = 0;
+#endif
   const int32_t sid = loader->attach()(
-      kKind, static_cast<uint32_t>(sizeof(kKind) - 1), /*clear_bg=*/0,
+      kKind, static_cast<uint32_t>(sizeof(kKind) - 1), kNtpClearBg,
       &kVtable, this);
   void* nv = sid > 0 ? loader->native_view()(sid) : nullptr;
   if (!nv || !AttachInvarNativeViewPlatform(host_.get(), nv,
@@ -364,6 +375,12 @@ void ZanEmptyNtpController::SyncMount() {
     }
     return;
   }
+#if BUILDFLAG(IS_MAC)
+  if (!host_->layer()) {
+    host_->SetPaintToLayer();
+  }
+  host_->layer()->SetFillsBoundsOpaquely(false);
+#endif
   owner_ = loader;
 #if BUILDFLAG(IS_MAC)
   // Async replies outlive a mount. Both libraries recycle the same ABI ids.

@@ -63,6 +63,7 @@ test "Switch to tab pill visibility and on_field_edit delivery in build_omnibox_
       spaces: fn() { [] },
       active_space_id: fn() { "" },
       favicon_scope: fn() { "" },
+      window_translucent: fn() { false },
       window_inset_override: None,
     }
     let wrap_ref : signals::Ref[Option[view::View]] = ui::ref_new(None)

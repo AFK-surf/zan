@@ -25,6 +25,7 @@
 #include "chrome/browser/ui/zan/zan_switches.h"
 #include "chrome/browser/ui/zan/zan_top_toolbar.h"
 #include "chrome/browser/ui/zan/zan_top_toolbar_host_policy.h"
+#include "chrome/browser/ui/zan/zan_window_backdrop.h"
 #include "ui/base/metadata/metadata_impl_macros.h"
 #include "ui/views/controls/native/native_view_host.h"
 #include "ui/views/widget/widget.h"
@@ -57,7 +58,7 @@ base::DictValue ToolbarSnapshot(const base::DictValue& src) {
   base::DictValue out;
   for (const auto* key :
        {"activeTabId", "canGoBack", "canGoForward", "darkMode", "splitActive",
-        "faviconScope", "isOffTheRecord"}) {
+        "faviconScope", "isOffTheRecord", "windowTranslucent"}) {
     if (auto* value = src.Find(key))
       out.Set(key, value->Clone());
   }
@@ -141,6 +142,8 @@ void ApplyFrameTheme(base::DictValue& snapshot, const FrameThemeSpec& theme) {
   snapshot.Set("darkMode", theme.dark);
   snapshot.Set("isPaper", theme.paper);
   snapshot.Set("paperNoise", theme.paper || theme.HasCustomGrain());
+  snapshot.Set("translucent", theme.IsTranslucent());
+  snapshot.Set("frameAlpha", theme.alpha);
   snapshot.Set("frameBg", theme.HasGradient() ? "" : hex(theme.solid_argb));
   snapshot.Remove("accentHex");
 }
@@ -350,6 +353,8 @@ class ZanInvarTopToolbar final : public views::View {
     snapshot.Set("trailingCaptionInset", insets_.right);
     snapshot.Set("leadingSeamInset",
                  DockedSidebarClaimedGapForBrowser(browser_.get()));
+    snapshot.Set("windowTranslucent",
+                 IsWindowBackdropTranslucent(browser_.get()));
     if (auto theme = GetFrameThemeForBrowser(browser_.get()))
       ApplyFrameTheme(snapshot, *theme);
     auto json = base::WriteJson(snapshot);

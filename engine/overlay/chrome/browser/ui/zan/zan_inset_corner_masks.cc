@@ -270,7 +270,7 @@ class ZanCornerMaskView : public views::View {
 #else
     sk_canvas->clipRRect(card, SkClipOp::kDifference, /*do_anti_alias=*/true);
 #endif
-    if (fills_frame_) {
+    if (fills_frame_ && !(theme_.has_value() && theme_->IsTranslucent())) {
       if (theme_.has_value() && theme_->IsTextured()) {
         gfx::Point origin;
         gfx::Size win_size;

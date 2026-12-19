@@ -149,6 +149,7 @@ void SetFrameThemeForBrowser(const BrowserWindowInterface* browser,
 std::optional<FrameThemeSpec> GetFrameThemeForBrowser(
     const BrowserWindowInterface* browser);
 void NotifyFrameThemeBoundsChanged(const BrowserWindowInterface* browser);
+void NotifyFrameThemeChangedForBrowser(const BrowserWindowInterface* browser);
 uint64_t RegisterFrameColorChangedCallback(const BrowserWindowInterface* browser,
                                            base::RepeatingClosure callback);
 void UnregisterFrameColorChangedCallback(const BrowserWindowInterface* browser,

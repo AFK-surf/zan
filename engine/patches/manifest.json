@@ -96,6 +96,8 @@
     "chrome/browser/ui/cocoa/accelerators_cocoa.mm",
     "chrome/browser/ui/cocoa/chrome_command_dispatcher_delegate.mm",
     "chrome/browser/ui/views/frame/browser_native_widget_mac.mm",
+    "chrome/browser/ui/views/frame/browser_frame_view_mac.mm",
+    "chrome/browser/ui/views/frame/browser_desktop_window_tree_host_win.cc",
     "gpu/ipc/client/gpu_channel_host.cc",
     "gpu/ipc/client/gpu_channel_host.h",
     "gpu/ipc/client/shared_image_interface_proxy.cc",

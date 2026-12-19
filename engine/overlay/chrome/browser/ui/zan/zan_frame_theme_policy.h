@@ -43,7 +43,10 @@ struct FrameThemeSpec {
   bool paper = false;
   bool dark = false;
   double grain = 0.0;
+  bool translucent = false;
+  double alpha = 1.0;
 
+  constexpr bool IsTranslucent() const noexcept { return translucent; }
   constexpr bool IsTextured() const noexcept {
     return paper || stop_count >= 2 || grain > 0.0001;
   }
@@ -53,7 +56,7 @@ struct FrameThemeSpec {
 };
 
 inline constexpr FrameThemeSpec MakeSolidFrameTheme(uint32_t argb) noexcept {
-  return FrameThemeSpec{argb, {argb, 0u, 0u}, 1, false, false, 0.0};
+  return FrameThemeSpec{argb, {argb, 0u, 0u}, 1, false, false, 0.0, false, 1.0};
 }
 
 // The theme a surface reports with `setFrameColor`: its ground color, then up
@@ -64,7 +67,9 @@ inline FrameThemeSpec MakeFrameThemeSpec(int r,
                                          bool paper,
                                          bool dark,
                                          double grain,
-                                         const std::vector<int>& stops) {
+                                         const std::vector<int>& stops,
+                                         bool translucent = false,
+                                         double alpha = 1.0) {
   const auto channel = [](int v) {
     return static_cast<uint32_t>(std::clamp(v, 0, 255));
   };
@@ -73,6 +78,8 @@ inline FrameThemeSpec MakeFrameThemeSpec(int r,
   spec.paper = paper;
   spec.dark = dark;
   spec.grain = std::clamp(grain, 0.0, 1.0);
+  spec.translucent = translucent;
+  spec.alpha = std::clamp(alpha, 0.0, 1.0);
   uint8_t count = 0;
   for (int rgb : stops) {
     if (count >= kMaxFrameThemeStops) {

@@ -2687,6 +2687,10 @@ void WebContents::NotifyRenderViewReady() {{
 }}
 }}  // namespace content
 
+namespace SkColors {{
+inline const SkColor4f kTransparent = SkColor4f::FromColor(0x00000000u);
+}}  // namespace SkColors
+
 struct SolidLayer {{
   SkColor4f color = SkColor4f::FromColor(0xFFFFFFFFu);
   SkColor4f background_color() const {{ return color; }}
@@ -2695,8 +2699,10 @@ struct SolidLayer {{
 
 struct StubLayer {{
   bool textured = false;
+  bool opaque = true;
   SolidLayer solid;
   SolidLayer* AsSolidColor() {{ return textured ? nullptr : &solid; }}
+  void SetFillsBoundsOpaquely(bool v) {{ opaque = v; }}
 }};
 
 namespace base {{

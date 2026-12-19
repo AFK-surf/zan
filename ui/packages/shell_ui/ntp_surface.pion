@@ -59,7 +59,12 @@ pub fn build_ntp_surface(
   .fill()
   .clips(view::Live::Is(true))
   .says(view::Live::Is(Some(view::said(view::Role::Region, label="New Tab"))))
-  let _ = root.ground(view::Live::By(fn() { stops_fn()[0] }))
+  let surface_translucent = fn() -> Bool {
+    (model.window_translucent)()
+  }
+  let _ = root.ground(view::Live::By(fn() {
+    if surface_translucent() { 0x00000000L } else { stops_fn()[0] }
+  }))
   build_space_theme_ground(
     root,
     model,
@@ -72,6 +77,7 @@ pub fn build_ntp_surface(
       let (w, h) = root.laid_size()
       window_frame(w, h)
     }),
+    translucent=surface_translucent,
   )
   built.v = true
 

@@ -412,6 +412,7 @@ bool shell_enabled = true;
 bool IsShellEnabled() { return shell_enabled; }
 bool IsInvarUiEnabled() { return true; }
 bool IsTopToolbarHiddenByDefault() { return true; }
+bool IsWindowBackdropTranslucent(const BrowserWindowInterface*) { return false; }
 
 using ShortcutHandler = base::RepeatingCallback<bool(const std::string& action)>;
 using ToastHandler = base::RepeatingCallback<bool(const std::string& message)>;

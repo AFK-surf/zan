@@ -83,12 +83,26 @@ source_set("zan_hooks") {
     "zan_site_controls_policy.h",
     "zan_space_shortcut_policy.h",
     "zan_space_theme_policy.h",
+    "zan_window_backdrop.h",
+    "zan_window_backdrop_policy.h",
     "zan_win_identity_policy.h",
     "zan_win_layout_policy.h",
   ]
   sources = [
     "zan_hooks.cc",
   ]
+  if (is_mac) {
+    sources += [ "zan_window_backdrop_mac.mm" ]
+    frameworks = [
+      "AppKit.framework",
+      "Cocoa.framework",
+    ]
+  } else if (is_win) {
+    sources += [ "zan_window_backdrop_win.cc" ]
+    libs = [ "dwmapi.lib" ]
+  } else {
+    sources += [ "zan_window_backdrop_stub.cc" ]
+  }
   public_deps = [
     # browser_frame_view_win.cc reaches ZanBarCardCutout through this target.
     ":zan_inset_corners",
@@ -99,11 +113,19 @@ source_set("zan_hooks") {
   deps = [
     "//chrome/app:command_ids",
     "//chrome/browser/headless",
+    "//chrome/browser/profiles:profile",
     "//chrome/browser/ui:unload_controller",
     "//chrome/browser/ui/browser_window",
     "//ui/base",
+    "//ui/color:color_headers",
+    "//ui/compositor",
+    "//ui/gfx",
+    "//ui/views",
     "//url",
   ]
+  if (is_win) {
+    deps += [ "//ui/aura" ]
+  }
 }
 
 source_set("zan_sidebar_resize") {

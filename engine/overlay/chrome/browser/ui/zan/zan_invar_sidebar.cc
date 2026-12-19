@@ -75,7 +75,9 @@
 #if BUILDFLAG(IS_MAC)
 #include "chrome/browser/ui/zan/zan_empty_ntp_controller.h"
 #include "chrome/browser/ui/zan/zan_remote_gpu_mac.h"
+#include "ui/compositor/layer.h"
 #endif
+#include "chrome/browser/ui/zan/zan_window_backdrop.h"
 #include "chrome/browser/ui/zan/zan_omnibox_policy.h"
 #include "chrome/browser/ui/zan/zan_omnibox_session.h"
 #include "chrome/browser/ui/zan/zan_overlay_widget.h"
@@ -750,6 +752,11 @@ ZanInvarSidebar::ZanInvarSidebar(
 ZanInvarSidebar::~ZanInvarSidebar() {
   CancelActiveTabDrag(/*immediate=*/true);
   if (browser_) {
+    if (backdrop_callback_token_ != 0) {
+      UnregisterWindowBackdropChangedCallback(browser_,
+                                              backdrop_callback_token_);
+      backdrop_callback_token_ = 0;
+    }
     LiveSidebarsByHost().erase(browser_);
     NotifyOtherSidebarsWindowListChanged(/*profile=*/nullptr,
                                          /*exclude_self=*/true);
@@ -1735,7 +1742,12 @@ bool ZanInvarSidebar::Init() {
       composited_corners_ = false;
       composed_ = false;
     }
-    return loader->attach()(kKind, sizeof(kKind) - 1, /*clear_bg=*/0,
+#if BUILDFLAG(IS_MAC)
+    constexpr int kSidebarClearBg = 1;
+#else
+    constexpr int kSidebarClearBg = 0;
+#endif
+    return loader->attach()(kKind, sizeof(kKind) - 1, kSidebarClearBg,
                             &GetHostVtable(), this);
   };
   surface_id_ = attach_sidebar();
@@ -1751,6 +1763,10 @@ bool ZanInvarSidebar::Init() {
   }
 
   if (browser_) {
+    backdrop_callback_token_ = RegisterWindowBackdropChangedCallback(
+        browser_,
+        base::BindRepeating(&ZanInvarSidebar::PushSnapshot,
+                            weak_factory_.GetWeakPtr()));
     session_restored_subscription_ = SessionRestore::RegisterOnSessionRestoredCallback(
         base::BindRepeating(&ZanInvarSidebar::OnSessionRestored, weak_factory_.GetWeakPtr()));
     BindTopToolbarPreference(GetActiveBrowser()->GetProfile());
@@ -1923,7 +1939,14 @@ bool ZanInvarSidebar::OnAddedToWidget() {
     return false;
   }
   attached_to_host_view_ = true;
-#if BUILDFLAG(IS_WIN)
+#if BUILDFLAG(IS_MAC)
+  if (host_view_) {
+    if (!host_view_->layer()) {
+      host_view_->SetPaintToLayer();
+    }
+    host_view_->layer()->SetFillsBoundsOpaquely(false);
+  }
+#elif BUILDFLAG(IS_WIN)
   SetInvarChildBlurCallback(
       native_view, base::BindRepeating(&ZanInvarSidebar::DismissTransientPopovers,
                                        weak_factory_.GetWeakPtr()));
@@ -2186,6 +2209,9 @@ void ZanInvarSidebar::OnComposed(bool composed) {
   }
   composed_ = composed;
 #if BUILDFLAG(IS_WIN)
+  base::SingleThreadTaskRunner::GetCurrentDefault()->PostTask(
+      FROM_HERE,
+      base::BindOnce(&ZanInvarSidebar::PushSnapshot, weak_factory_.GetWeakPtr()));
   // During a pre-show flyout `present_now()`, the child HWND is still hidden
   // and `OnHostBoundsChanged()` will immediately apply the updated `composed_`
   // region and reveal the window once `present_now()` returns.
@@ -4138,6 +4164,9 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
       spec.dark = params.FindBool("dark").value_or(false);
       spec.grain =
           std::clamp(params.FindDouble("grain").value_or(0.0), 0.0, 1.0);
+      spec.translucent = params.FindBool("translucent").value_or(false);
+      spec.alpha =
+          std::clamp(params.FindDouble("alpha").value_or(1.0), 0.0, 1.0);
       if (const base::ListValue* stops = params.FindList("stops");
           stops && !stops->empty()) {
         uint8_t count = 0;
@@ -4155,6 +4184,7 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
         }
       }
       SetFrameThemeForBrowser(browser_, spec);
+      SyncWindowBackdropAppearance(browser_, spec.dark);
       Reply(reply_surface_id, req_id, true, base::Value(true));
       return;
     }
@@ -6437,6 +6467,12 @@ base::DictValue ZanInvarSidebar::BuildSnapshot() const {
       browser_->GetProfile()->IsOffTheRecord() ||
       browser_->GetProfile()->IsGuestSession();
   snap.Set("isOffTheRecord", is_off_the_record);
+#if BUILDFLAG(IS_WIN)
+  snap.Set("windowTranslucent",
+           composed_ && IsWindowBackdropTranslucent(browser_));
+#else
+  snap.Set("windowTranslucent", IsWindowBackdropTranslucent(browser_));
+#endif
   snap.Set("faviconScope", GetFaviconScopeKey());
   snap.Set("topInset", top_inset_);
   snap.Set("leadingInset", leading_inset_);

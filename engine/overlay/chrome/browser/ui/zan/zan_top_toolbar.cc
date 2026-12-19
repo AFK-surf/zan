@@ -83,9 +83,13 @@ bool PaintTopToolbarBackground(gfx::Canvas* canvas,
   }
   // Cover the fractional-scale allowance from BrowserViewLayoutImpl. The
   // caller's CustomCorners path still clips the result at the window edge.
-  auto bounds = view->GetLocalBounds();
-  bounds.Outset(1);
-  PaintZanFrameTheme(canvas, *theme, origin, size, bounds);
+  // In translucent mode BrowserView already paints the single tint layer over
+  // the OS backdrop, so avoid painting a second layer here.
+  if (!theme->IsTranslucent()) {
+    auto bounds = view->GetLocalBounds();
+    bounds.Outset(1);
+    PaintZanFrameTheme(canvas, *theme, origin, size, bounds);
+  }
   if (view == toolbar) {
     PaintIconBackings(canvas, toolbar, toolbar->location_bar_view(), *theme,
                       view->GetColorProvider()->GetColor(kColorToolbarButtonIcon),

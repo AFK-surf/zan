@@ -21,11 +21,14 @@ using Value = std::string;
 std::optional<Value> WriteJson(const Value& v) { return v; }
 }
 struct Host {
-  bool visible = true, drawn = true;
+  bool visible = true, drawn = true, has_layer = false, opaque = true;
   bool GetVisible() { return visible; }
   bool IsDrawn() { return drawn; }
   Host* GetWidget() { return this; }
   bool IsActive() { return false; }
+  Host* layer() { return has_layer ? this : nullptr; }
+  void SetPaintToLayer() { has_layer = true; }
+  void SetFillsBoundsOpaquely(bool v) { opaque = v; }
 };
 struct ZanInvarLoader {
   int replies = 0, layers = 0, detaches = 0;

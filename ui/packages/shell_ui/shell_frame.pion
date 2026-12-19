@@ -6038,7 +6038,15 @@ pub fn build_embedded_sidebar(
   let frame_stops = fn() { frame_vis().0 }
   let frame_paper_alpha = fn() { frame_vis().1 }
   let frame_grain = fn() { frame_vis().2 }
-  let _ = root.ground(view::Live::By(fn() { frame_stops()[0] })).fill()
+  // Docked non-private sidebar on a translucent OS window lets BrowserView paint
+  // the single tint layer over the OS backdrop; floating flyout stays opaque so
+  // the page underneath never bleeds through.
+  let surface_translucent = fn() -> Bool {
+    (model.window_translucent)() && (model.dock)().sidebar_open
+  }
+  let _ = root.ground(view::Live::By(fn() {
+    if surface_translucent() { 0x00000000L } else { frame_stops()[0] }
+  })).fill()
   build_space_theme_ground(
     root,
     model,
@@ -6047,6 +6055,7 @@ pub fn build_embedded_sidebar(
     paper_alpha=Some(frame_paper_alpha),
     grain_by=Some(fn() { shell_grain_alpha(frame_grain()) }),
     window_frame=window_frame,
+    translucent=surface_translucent,
   )
   // Publish active Space swipe progress for this browser window so sibling surfaces (blank/NTP canvas)
   // transition their background in lockstep with the sidebar.
@@ -6087,7 +6096,9 @@ pub fn build_embedded_sidebar(
       root.reacts(
         fn() -> String {
           let (stops, pa, gr) = host_vis()
-          shell_frame_theme_payload_blended(stops, pa, (model.dark)(), gr)
+          let tr = (model.window_translucent)()
+          let al = if tr { shell_space_window_alpha(model) } else { 1.0 }
+          shell_frame_theme_payload_blended(stops, pa, (model.dark)(), gr, translucent=tr, alpha=al)
         },
         fn(payload : String) -> Unit {
           if payload == last_frame_theme_json.v { return }

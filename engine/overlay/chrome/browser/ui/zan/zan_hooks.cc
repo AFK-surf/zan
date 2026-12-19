@@ -1,4 +1,5 @@
 #include "chrome/browser/ui/zan/zan_hooks.h"
+#include "chrome/browser/ui/zan/zan_window_backdrop.h"
 
 #include <algorithm>
 #include <map>
@@ -699,7 +700,9 @@ std::optional<FrameThemeSpec> GetFrameThemeForBrowser(
   }
   const auto& themes = FrameThemeMap();
   if (auto it = themes.find(browser); it != themes.end()) {
-    return it->second;
+    FrameThemeSpec spec = it->second;
+    spec.translucent = spec.translucent && IsWindowBackdropTranslucent(browser);
+    return spec;
   }
   const auto& colors = FrameColorMap();
   if (auto it = colors.find(browser); it != colors.end()) {
@@ -715,6 +718,12 @@ void NotifyFrameThemeBoundsChanged(const BrowserWindowInterface* browser) {
   const auto& themes = FrameThemeMap();
   if (auto it = themes.find(browser);
       it != themes.end() && it->second.IsTextured()) {
+    NotifyFrameColorChanged(browser);
+  }
+}
+
+void NotifyFrameThemeChangedForBrowser(const BrowserWindowInterface* browser) {
+  if (browser) {
     NotifyFrameColorChanged(browser);
   }
 }

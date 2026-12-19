@@ -267,6 +267,7 @@ pub struct SidebarSnapshot {
   pub active_profile_id : String
   pub active_space_id : String
   pub is_off_the_record : Bool
+  pub window_translucent : Bool
   pub favicon_scope : String
   pub dark_mode : Bool
   pub has_dark_mode : Bool
@@ -344,6 +345,7 @@ pub fn SidebarSnapshot::empty() -> SidebarSnapshot {
     active_profile_id: "",
     active_space_id: "",
     is_off_the_record: false,
+    window_translucent: false,
     favicon_scope: "",
     dark_mode: false,
     has_dark_mode: false,
@@ -1160,6 +1162,7 @@ pub fn parse_snapshot_packet(raw : String) -> SnapshotPacket {
   let mut active_profile_id = ""
   let mut active_space_id = ""
   let mut is_off_the_record = false
+  let mut window_translucent = false
   let mut favicon_scope = ""
   let mut dark_mode = false
   let mut has_dark_mode = false
@@ -1225,6 +1228,7 @@ pub fn parse_snapshot_packet(raw : String) -> SnapshotPacket {
     else if sj_key_eq(j, "activeProfileId") { active_profile_id = sj_read_str(j, "") }
     else if sj_key_eq(j, "activeSpaceId") { active_space_id = sj_read_str(j, "") }
     else if sj_key_eq(j, "isOffTheRecord") { is_off_the_record = sj_read_bool(j, false) }
+    else if sj_key_eq(j, "windowTranslucent") { window_translucent = sj_read_bool(j, false) }
     else if sj_key_eq(j, "canOpenWindow") { can_open_window = sj_read_bool(j, false) }
     else if sj_key_eq(j, "canOpenIncognito") { can_open_incognito = sj_read_bool(j, false) }
     else if sj_key_eq(j, "faviconScope") { favicon_scope = sj_read_str(j, "") }
@@ -1353,7 +1357,7 @@ pub fn parse_snapshot_packet(raw : String) -> SnapshotPacket {
     reorder_spaces_capable,
     popup_surface, popup_closed,
     can_open_window: private_window_v1 && can_open_window, can_open_incognito: private_window_v1 && can_open_incognito,
-    window_id, active_profile_id, active_space_id, is_off_the_record, favicon_scope,
+    window_id, active_profile_id, active_space_id, is_off_the_record, window_translucent, favicon_scope,
     dark_mode, has_dark_mode, active_tab_id, active_url, active_is_placeholder, ntp_focus_seq, active_security_level,
     active_site_permissions, active_pwa_state, active_pwa_name, can_go_back, can_go_forward,
     site_info: SiteInfo::{
@@ -1772,6 +1776,7 @@ pub struct SidebarStore {
   pub active_profile_id : signals::Signal[String]
   pub active_space_id : signals::Signal[String]
   pub is_off_the_record : signals::Signal[Bool]
+  pub window_translucent : signals::Signal[Bool]
   ///| The snapshot's `can_open_window` / `can_open_incognito`: where New Window and New Private Window are offered.
   pub can_open_window : signals::Signal[Bool]
   pub can_open_incognito : signals::Signal[Bool]
@@ -2158,6 +2163,7 @@ pub fn SidebarStore::new(
     active_profile_id: signals::signal(""),
     active_space_id: signals::signal(""),
     is_off_the_record: signals::signal(false),
+    window_translucent: signals::signal(false),
     can_open_window: signals::signal(false),
     can_open_incognito: signals::signal(false),
     pending_window_command: signals::ref_new(""),
@@ -3631,6 +3637,7 @@ fn SidebarStore::apply_snapshot_inner(self : SidebarStore, snap : SidebarSnapsho
   }
   self.active_space_id.set(snap.active_space_id)
   self.is_off_the_record.set(snap.is_off_the_record)
+  self.window_translucent.set(snap.window_translucent)
   self.arc_card.set(snap.arc_card)
   match snap.arc_progress { Some(p) => arc_import_progress(self, p); None => () }
   self.can_open_window.set(snap.can_open_window)

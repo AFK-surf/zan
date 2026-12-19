@@ -177,6 +177,32 @@ int main() {
     Check(from_sidebar == from_frame, "right-rail grain phase matches frame");
   }
 
+  // 7. Translucent frame theme fields, clamping, and backwards-compatible defaults.
+  {
+    const zan::FrameThemeSpec def = zan::MakeSolidFrameTheme(0xFFECEAE4u);
+    Check(!def.IsTranslucent(), "solid frame theme defaults to opaque");
+    Check(def.alpha == 1.0, "solid frame theme defaults to alpha 1.0");
+
+    const zan::FrameThemeSpec tr = zan::MakeFrameThemeSpec(
+        0x40, 0x80, 0xC0, false, true, 0.25, {0x4080C0}, true, 0.391);
+    Check(tr.IsTranslucent(), "translucent flag preserved");
+    Check(std::abs(tr.alpha - 0.391) < 1e-6, "alpha preserved");
+
+    const zan::FrameThemeSpec clamped_hi = zan::MakeFrameThemeSpec(
+        0x40, 0x80, 0xC0, true, false, 0.0, {}, true, 2.5);
+    Check(clamped_hi.IsTranslucent() && clamped_hi.alpha == 1.0,
+          "alpha > 1.0 clamped to 1.0");
+
+    const zan::FrameThemeSpec clamped_lo = zan::MakeFrameThemeSpec(
+        0x40, 0x80, 0xC0, true, true, 0.0, {}, true, -0.5);
+    Check(clamped_lo.IsTranslucent() && clamped_lo.alpha == 0.0,
+          "alpha < 0.0 clamped to 0.0");
+
+    Check(tr != zan::MakeFrameThemeSpec(0x40, 0x80, 0xC0, false, true, 0.25,
+                                        {0x4080C0}, false, 0.391),
+          "operator== distinguishes translucent");
+  }
+
   std::cout << "FRAME_THEME_POLICY_TEST_PASS checks=" << g_checks << "\n";
   return 0;
 }
