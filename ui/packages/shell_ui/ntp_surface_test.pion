@@ -60,7 +60,7 @@ fn ntp_test_model(
   }
 }
 
-test "ntp surface: an empty window is the canvas alone (Arc): no field, no Command Bar, every point drags the window, contrast 0" {
+test "ntp surface: an empty window is the page card alone (Arc): no field, no Command Bar, every point drags the window, contrast 0" {
   test_state::isolated(fn() {
     let field = ui::Field::new()
     let suggest = signals::signal_by(
@@ -84,6 +84,13 @@ test "ntp surface: an empty window is the canvas alone (Arc): no field, no Comma
       for pt in [(24.0, 24.0), (512.0, 200.0), (512.0, 392.0), (980.0, 720.0)] {
         debug_assert(t.drags_window_at(pt.0, pt.1), "(\{pt.0}, \{pt.1}) drags the window")
       }
+      // The page card (Arc's empty window keeps it): the frame's ground lifted toward white, over the whole canvas.
+      let lift = shell_empty_card_fill(false, dark)
+      let mut card = false
+      for d in t.drawn() {
+        if d.ground == lift && d.w >= 1023.0 && d.h >= 783.0 { card = true }
+      }
+      debug_assert(card, "the empty page card is drawn over the frame's ground (dark=\{dark})")
       debug_assert(t.contrast_faults().length() == 0, "empty canvas contrast (dark=\{dark})")
       t.assert_shadow_clip(sigma=2.5, include_viewport=true)
     }

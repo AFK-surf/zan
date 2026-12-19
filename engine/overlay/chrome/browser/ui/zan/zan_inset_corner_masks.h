@@ -29,8 +29,9 @@ class ZanCornerMaskView;
 // click-through, invisible to accessibility, and repaint only on resize or
 // Space/theme colour change.
 //
-// Observe both views so the pieces and the bar cutout disappear as soon as
-// the empty backdrop appears, even if the layout is unchanged.
+// Observe both views: the pieces and the bar cutout are drawn while the web
+// page or the empty backdrop is visible, and go when both are hidden, even if
+// the layout is unchanged.
 class ZanInsetCornerMasks : public views::ViewObserver {
  public:
   static constexpr size_t kCornerCount = 4;

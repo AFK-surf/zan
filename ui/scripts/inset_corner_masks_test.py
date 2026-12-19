@@ -133,8 +133,8 @@ bool NoPieceOverlaps(const zan::InsetFramePieces& p) {
 int Run() {
   // 1. Policy enablement matrix (single-pane non-fullscreen Aura with solid bg only)
   check(zan::ShouldInsetCornerMasksPaintCard(true, false), "Web page paints its frame");
-  check(!zan::ShouldInsetCornerMasksPaintCard(false, true), "Empty canvas has no frame");
-  check(!zan::ShouldInsetCornerMasksPaintCard(true, true), "Empty wins during a swap");
+  check(zan::ShouldInsetCornerMasksPaintCard(false, true), "Empty page keeps the card's frame");
+  check(zan::ShouldInsetCornerMasksPaintCard(true, true), "The frame holds during a swap");
   check(!zan::ShouldInsetCornerMasksPaintCard(false, false), "Hidden host has no frame");
   check(zan::ShouldUseInsetCornerMask(true, true, false, false, true, true),
         "Aura single-pane normal non-fullscreen with solid frame color enables mask");
@@ -1782,12 +1782,12 @@ void TestBarCardCutout() {
   w.web->SetVisible(false);
   check(!left->GetVisible() && !right->GetVisible() && !strip->GetVisible(),
         "Both web and empty canvas hidden hides the cutout with no layout and no Sync");
-  // Revealing the empty backdrop must not draw a card under the bar.
+  // The empty page is a card too (Arc's empty window): revealing the empty backdrop draws it under the bar.
   auto* empty_canvas = w.mcv->AddChildView(std::make_unique<zan::ZanFrameBackdropView>());
   w.masks.SetEmptyCanvasView(empty_canvas);
   empty_canvas->SetVisible(true);
-  check(!left->GetVisible() && !right->GetVisible() && !strip->GetVisible(),
-        "Empty canvas suppresses both bar corners and its top shadow");
+  check(left->GetVisible() && right->GetVisible() && strip->GetVisible(),
+        "Empty canvas keeps both bar corners and its top shadow");
   // - Route D hides empty canvas too -> cutout hides immediately.
   empty_canvas->SetVisible(false);
   check(!left->GetVisible() && !right->GetVisible() && !strip->GetVisible(),
@@ -1795,16 +1795,18 @@ void TestBarCardCutout() {
   w.web->SetVisible(true);
   check(left->GetVisible() && right->GetVisible() && strip->GetVisible(),
         "A real page brings the cutout back");
-  // The backdrop appears before the web view hides in SyncZanInsetFrameVisuals.
+  // The backdrop appears before the web view hides in SyncZanInsetFrameVisuals: the card never dips out.
   empty_canvas->SetVisible(true);
-  check(!left->GetVisible() && !right->GetVisible() && !strip->GetVisible(),
-        "Showing the backdrop suppresses the cutout before the next layout");
+  check(left->GetVisible() && right->GetVisible() && strip->GetVisible(),
+        "Showing the backdrop keeps the cutout before the next layout");
   w.web->SetVisible(false);
+  check(left->GetVisible() && right->GetVisible() && strip->GetVisible(),
+        "The web view hiding under the backdrop keeps the cutout");
   w.bar->SetVisible(false);
   cutout->Sync(kSpaceBg);
   w.bar->SetVisible(true);
-  check(!left->GetVisible() && !right->GetVisible() && !strip->GetVisible(),
-        "Revealing the bar while empty does not restore the cutout");
+  check(left->GetVisible() && right->GetVisible() && strip->GetVisible(),
+        "Revealing the bar while empty shows the cutout");
   // - Route D hides empty canvas while bar hidden -> revealing bar shows no cutout.
   empty_canvas->SetVisible(false);
   w.bar->SetVisible(false);
@@ -2520,14 +2522,15 @@ int main() {
       };
       check(painted5() == 8, "Real page paints 8 mask pieces");
       canvas_view->SetVisible(true);
-      check(painted5() == 0, "Showing the backdrop immediately clears all eight pieces");
+      check(painted5() == 8, "Showing the backdrop keeps all eight pieces");
       web->SetVisible(false);
+      check(painted5() == 8, "The empty page keeps the card's corners and shadow, with no layout");
       masks5.SyncFromAppliedLayout(l5, &pane, true, 10.0f, kSpaceBg);
-      check(painted5() == 0, "Layout while empty keeps all corners and shadows clear");
+      check(painted5() == 8, "Layout while empty keeps all eight pieces");
       web->SetVisible(true);
-      check(painted5() == 0, "No frame until the backdrop leaves");
+      check(painted5() == 8, "The frame holds while the page comes back under the backdrop");
       canvas_view->SetVisible(false);
-      check(painted5() == 8, "Restoring real web view restores all eight pieces");
+      check(painted5() == 8, "A real web view alone paints all eight pieces");
       web->SetVisible(false);
       check(painted5() == 0, "Route D hiding both views stops all eight pieces");
       web->SetVisible(true);

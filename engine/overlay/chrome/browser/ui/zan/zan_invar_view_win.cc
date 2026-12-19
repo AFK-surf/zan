@@ -1,6 +1,7 @@
 #include "chrome/browser/ui/zan/zan_invar_sidebar.h"
 
 #include "chrome/browser/ui/zan/zan_compact_header_policy.h"
+#include "chrome/browser/ui/zan/zan_inset_corner_policy.h"
 #include "chrome/browser/ui/zan/zan_invar_mount.h"
 #include "chrome/browser/ui/zan/zan_switches.h"
 #include "chrome/browser/ui/zan/zan_win_layout_policy.h"
@@ -604,7 +605,7 @@ void PositionChildHwnd(views::NativeViewHost* host,
     }
     if (px.w > 0 && px.h > 0) {
       desired.placement.visible = true;
-      // The windowed NTP uses the same DPI math as a flyout, but
+      // The windowed NTP uses the same rounded clip and DPI math as a flyout, but
       // belongs to the page. Never include it in sidebar re-raises.
       desired.placement.flyout = flyout_active && !desired.empty_page;
       desired.placement.x = px.x;
@@ -958,7 +959,10 @@ void SyncEmptyNtpBoundsPlatform(views::NativeViewHost* host,
                                 int topbar_bottom_dip) {
   views::Widget* widget = host ? host->GetWidget() : nullptr;
   const bool fullscreen = widget && widget->IsFullscreen();
-  PositionChildHwnd(host, static_cast<HWND>(native_view), 0, 0,
+  // The empty page is a card as a web page is: the same corners, square in
+  // fullscreen. (A windowed child is above the corner tiles, so it is cut.)
+  const int radius = fullscreen ? 0 : static_cast<int>(kZanInsetCornerRadius);
+  PositionChildHwnd(host, static_cast<HWND>(native_view), radius, radius,
                     /*flyout_active=*/!fullscreen, /*force_raise=*/false,
                     /*coverage=*/false, fullscreen ? 0 : topbar_bottom_dip);
 }

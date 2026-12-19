@@ -412,15 +412,18 @@ test "private window look: Arc's Incognito sidebar at 180, 240 and 280pt, always
 fn pw_check_blank_frame(t : ui::Tester) -> Unit {
   guard t.query(view::Role::Region, label="New Tab") is Some(page) else { abort("no blank page") }
   let mut flat = false
+  let mut card = false
   for d in t.drawn() {
-    if d.ground == shell_ui::SHELL_PRIVATE_FRAME && d.w >= page.rect.2 - 1.0 && d.h >= page.rect.3 - 1.0 {
-      flat = true
+    if d.w >= page.rect.2 - 1.0 && d.h >= page.rect.3 - 1.0 {
+      if d.ground == shell_ui::SHELL_PRIVATE_FRAME { flat = true }
+      if d.ground == shell_ui::SHELL_PRIVATE_CANVAS { card = true }
     }
   }
-  debug_assert(flat, "the blank page shares the private window frame color")
+  debug_assert(flat, "the private window frame color runs under the blank page")
+  debug_assert(card, "the blank page card is Arc's Incognito page color")
 }
 
-test "private window look: the address panel stays dark and the blank page matches the frame from first draw" {
+test "private window look: the address panel stays dark and the blank page is the Incognito card from first draw" {
   with_zan_test_globals(fn() {
     for kind in ["overlay", "ntp"] {
       let root_of : signals::Ref[Option[view::View]] = signals::ref_new(None)
