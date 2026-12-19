@@ -66,7 +66,7 @@ test "relaunch_updater writes last-relaunch.json on success and wait_pid timeout
   let _ = proc::child_wait(w, quick)
   proc::child_close(w, quick)
   must_ok(relaunch_updater(w, RelaunchOptions::{
-    user_data, wait_pid: quick_pid, target, running_bundle_dir: "", timeout_ms: 5000,
+    user_data, wait_pid: quick_pid, target, running_bundle_dir: "", timeout_ms: 5000, ui_program: "",
   }))
   let diag_path = path_join(user_data, "updates/last-relaunch.json")
   let ok_fields = must_ok(parse_json_obj(must_ok(read_text(w, diag_path))))
@@ -91,7 +91,7 @@ test "relaunch_updater writes last-relaunch.json on success and wait_pid timeout
   })))
   let hold_pid = proc::child_pid(holder)
   let timed_out = relaunch_updater(w, RelaunchOptions::{
-    user_data, wait_pid: hold_pid, target, running_bundle_dir: "", timeout_ms: 150,
+    user_data, wait_pid: hold_pid, target, running_bundle_dir: "", timeout_ms: 150, ui_program: "",
   })
   proc::child_close_stdin(w, holder)
   let _ = proc::child_wait(w, holder)
@@ -113,4 +113,177 @@ test "win_apply_error reports non-zero machine-apply exit codes and errors" {
   debug_assert(win_apply_error(Ok(1223)) == "machine-apply exit 1223", "UAC cancel exit 1223")
   debug_assert(win_apply_error(Ok(15)) == "machine-apply exit 15", "delta failure exit 15")
   debug_assert(win_apply_error(Err("pending payload mismatch")) == "pending payload mismatch", "Err propagates message")
+}
+
+fn relaunch_ui_pending(w : World, user_data : String, install : String, staged : String, swapped : Bool, method : String) -> Unit {
+  let pending = PendingAppUpdate::{
+    version: "0.5.8", from_version: "0.5.7", delta_from_version: "", engine_version: "", tree_sha256: "",
+    staged_path: staged, install_path: install, running_bundle_path: "", method, installer_sha256: "",
+    envelope_path: "", downloaded_bytes: 0L, full_archive_bytes: 0L, ready_at: "", swapped, resume: false,
+  }
+  must_ok(mac_write_json(mac_pending_path(user_data), marshal_pending_app_update(pending)))
+}
+
+fn relaunch_ui_exited_pid(w : World) -> Int {
+  let argv = if os::is_windows() { ["cmd.exe", "/d", "/c", "exit", "0"] } else { ["/bin/sh", "-c", "exit 0"] }
+  let child = must_ok(io_result(proc::start(w, argv, proc::spawn_options())))
+  let pid = proc::child_pid(child)
+  let _ = proc::child_wait(w, child)
+  proc::child_close(w, child)
+  pid
+}
+
+test "relaunch tells the update window each step and its version, then ends its pipe" (w : World) {
+  if os::is_windows() { return }
+  let tmp = mk_tmp(w, "relaunch-ui")
+  let target = path_join(tmp, "fake-zan.sh")
+  write_fake(w, target, "#!/bin/sh\nexit 0\n")
+  must_ok(fs_result(fs_ops::chmod(target, 493)))
+  // The window: what it is started with, then every line it is told, to its pipe's end.
+  let log = path_join(tmp, "ui.log")
+  let ui = path_join(tmp, "zan-setup-ui")
+  write_fake(w, ui, "#!/bin/sh\nprintf '%s %s\\n' \"$ZAN_UPDATE_UI\" \"$ZAN_UPDATE_VERSION\" > '" + log + "'\ncat >> '" + log + "'\n")
+  must_ok(fs_result(fs_ops::chmod(ui, 493)))
+
+  // 1. An apply that fails: the window is told why, and the Zan that was there reopens.
+  let failing = path_join(tmp, "failing")
+  relaunch_ui_pending(w, failing, target, "", false, "")
+  let started = proc::monotonic_ms(w)
+  must_ok(relaunch_updater(w, RelaunchOptions::{
+    user_data: failing, wait_pid: relaunch_ui_exited_pid(w), target, running_bundle_dir: "", timeout_ms: 5000, ui_program: ui,
+  }))
+  debug_assert(proc::monotonic_ms(w) - started < 5000L, "relaunch never waits long on a window that ends with its pipe")
+  let failed = must_ok(read_text(w, log)).split("\n")
+  let want_failed = ["1 0.5.8", "PROGRESS\t-1\tWaiting for Zan to quit\t", "PROGRESS\t-1\tInstalling update\t",
+    "ERROR\tZan couldn’t replace its files. Zan reopens on the version you had.", ""]
+  debug_assert(failed.length() == want_failed.length(), "failed lines: " + failed.join(" | "))
+  for i in 0..<want_failed.length() { debug_assert(failed[i] == want_failed[i], "failed line " + i.to_string() + ": " + failed[i]) }
+
+  // 2. An apply that succeeds: the new Zan starting, then DONE.
+  let good = path_join(tmp, "good")
+  relaunch_ui_pending(w, good, target, path_join(tmp, "staged/Zan.app"), true, "")
+  must_ok(relaunch_updater(w, RelaunchOptions::{
+    user_data: good, wait_pid: relaunch_ui_exited_pid(w), target, running_bundle_dir: "", timeout_ms: 5000, ui_program: ui,
+  }))
+  let ok_lines = must_ok(read_text(w, log)).split("\n")
+  let want_ok = ["1 0.5.8", "PROGRESS\t-1\tWaiting for Zan to quit\t", "PROGRESS\t-1\tInstalling update\t",
+    "PROGRESS\t100\tStarting Zan\t", "DONE\t" + target, ""]
+  debug_assert(ok_lines.length() == want_ok.length(), "good lines: " + ok_lines.join(" | "))
+  for i in 0..<want_ok.length() { debug_assert(ok_lines[i] == want_ok[i], "good line " + i.to_string() + ": " + ok_lines[i]) }
+  let diag = must_ok(parse_json_obj(must_ok(read_text(w, path_join(good, "updates/last-relaunch.json")))))
+  debug_assert(must_ok(obj_bool(diag, "ok")), "last-relaunch.json still says ok")
+  debug_assert(fs::stat(w, path_join(good, "updates/relaunch-done.json")).is_ok(), "relaunch-done.json still written")
+  let _ = fs::remove_all(w, tmp)
+}
+
+test "relaunch goes on without its window: none there, none starting, or one gone at once" (w : World) {
+  if os::is_windows() { return }
+  let tmp = mk_tmp(w, "relaunch-ui-open")
+  let target = path_join(tmp, "fake-zan.sh")
+  write_fake(w, target, "#!/bin/sh\nexit 0\n")
+  must_ok(fs_result(fs_ops::chmod(target, 493)))
+  let gone = path_join(tmp, "gone-ui")
+  write_fake(w, gone, "#!/bin/sh\nexit 0\n")
+  must_ok(fs_result(fs_ops::chmod(gone, 493)))
+  let not_runnable = path_join(tmp, "not-runnable-ui")
+  write_fake(w, not_runnable, "not a program\n")
+  for program in [path_join(tmp, "missing-ui"), not_runnable, gone] {
+    let user_data = path_join(tmp, "profile-" + path_base(program))
+    relaunch_ui_pending(w, user_data, target, path_join(tmp, "staged/Zan.app"), true, "")
+    must_ok(relaunch_updater(w, RelaunchOptions::{
+      user_data, wait_pid: relaunch_ui_exited_pid(w), target, running_bundle_dir: "", timeout_ms: 5000, ui_program: program,
+    }))
+    let diag = must_ok(parse_json_obj(must_ok(read_text(w, path_join(user_data, "updates/last-relaunch.json")))))
+    debug_assert(must_ok(obj_bool(diag, "ok")), path_base(program) + ": the update went on")
+    debug_assert(fs::stat(w, mac_pending_path(user_data)).is_err(), path_base(program) + ": the pending update was applied")
+  }
+  // No pending update: a plain restart starts no window at all.
+  let log = path_join(tmp, "plain.log")
+  let ui = path_join(tmp, "zan-setup-ui")
+  write_fake(w, ui, "#!/bin/sh\ncat > '" + log + "'\n")
+  must_ok(fs_result(fs_ops::chmod(ui, 493)))
+  must_ok(relaunch_updater(w, RelaunchOptions::{
+    user_data: path_join(tmp, "plain"), wait_pid: relaunch_ui_exited_pid(w), target, running_bundle_dir: "", timeout_ms: 5000, ui_program: ui,
+  }))
+  debug_assert(fs::stat(w, log).is_err(), "no window for a restart without an update")
+  let _ = fs::remove_all(w, tmp)
+}
+
+test "Windows runs a copy of the window outside Application and removes it after" (w : World) {
+  if !os::is_windows() { return }
+  let tmp = mk_tmp(w, "relaunch-ui-win")
+  let user_data = path_join(tmp, "profile")
+  // more.com reads its stdin to the end, as the window does.
+  let ui = path_join(tmp, "zan-setup-ui.exe")
+  must_ok(io_result(fs::copy_file(w, "C:\\Windows\\System32\\more.com", ui)))
+  must_ok(fs_result(fs_ops::mkdir_p(path_join(user_data, "updates/.relaunch-ui-stale"), mode=448)))
+  relaunch_ui_pending(w, user_data, path_join(tmp, "elsewhere"), "", false, "installer")
+  must_ok(relaunch_updater(w, RelaunchOptions::{
+    user_data, wait_pid: relaunch_ui_exited_pid(w), target: "C:\\Windows\\System32\\where.exe", running_bundle_dir: "",
+    timeout_ms: 5000, ui_program: ui,
+  }))
+  let diag = must_ok(parse_json_obj(must_ok(read_text(w, path_join(user_data, "updates/last-relaunch.json")))))
+  debug_assert(must_ok(obj_str(diag, "applyError")) == "pending update targets another installation", "apply error kept")
+  for entry in must_ok(io_result(fs::read_dir(w, path_join(user_data, "updates")))) {
+    debug_assert(!entry.name.starts_with(".relaunch-ui-"), "window copy left behind: " + entry.name)
+  }
+  let _ = fs::remove_all(w, tmp)
+}
+
+test "the update window's failure messages and the machine Setup's stages" {
+  debug_assert(relaunch_ui_failure("machine-apply exit 1223") == "Administrator approval was cancelled. Zan reopens on the version you had.", "UAC")
+  debug_assert(relaunch_ui_failure("machine-apply exit 3") == "Another Zan window is still open. Zan reopens on the version you had.", "running")
+  debug_assert(relaunch_ui_failure("other processes are still running inside target app bundle").starts_with("Another Zan window"), "mac busy")
+  debug_assert(relaunch_ui_failure("machine-apply exit 15") == "Zan couldn’t replace its files. Zan reopens on the version you had.", "other")
+  // Waiting for approval, claimed, writing, moved into place; never back.
+  debug_assert(relaunch_machine_level(0, false, false, false) == 0, "nothing yet")
+  debug_assert(relaunch_machine_level(0, true, false, false) == 1, "claimed")
+  debug_assert(relaunch_machine_level(1, true, true, true) == 2, "writing")
+  debug_assert(relaunch_machine_level(0, false, false, true) == 0, "an old Application.staging is not progress")
+  debug_assert(relaunch_machine_level(2, true, true, false) == 3, "moved into place")
+  debug_assert(relaunch_machine_level(3, true, true, true) == 3, "never back")
+  debug_assert(relaunch_machine_step(0) == "PROGRESS\t-1\tWaiting for administrator approval\t", "approval")
+  debug_assert(relaunch_machine_step(2) == "PROGRESS\t45\tInstalling update\t", "writing")
+}
+
+test "macOS apply does not take the update window running inside the bundle for Zan" (w : World) {
+  if os::os_name() != "macos" { return }
+  // (as ps names it: the canonical path, not /var through its link)
+  let tmp = mac_path(w, mk_tmp(w, "relaunch-ui-busy"))
+  let user_data = path_join(tmp, "profile")
+  let install = path_join(tmp, "Zan.app")
+  let macos = path_join(install, "Contents/MacOS")
+  must_ok(fs_result(fs_ops::mkdir_p(macos, mode=493)))
+  // A program of its own (a copy of a system one is not allowed to run), reading its stdin to the end as the window.
+  let ui = path_join(macos, "zan-setup-ui")
+  let src = path_join(tmp, "ui.c")
+  write_fake(w, src, "#include <unistd.h>\nint main(void) { char b[64]; while (read(0, b, sizeof b) > 0) {} return 0; }\n")
+  if run_updater_tool(w, ["/usr/bin/cc", "-x", "c", src, "-o", ui]).is_err() {
+    let _ = fs::remove_all(w, tmp)
+    return
+  }
+  let staged = path_join(tmp, "staged/Zan.app")
+  must_ok(fs_result(fs_ops::mkdir_p(staged, mode=493)))
+  relaunch_ui_pending(w, user_data, install, staged, false, "")
+  let child = must_ok(io_result(proc::start(w, [ui], proc::SpawnOptions::{
+    ..proc::spawn_options(), stdin: proc::Stdio::Pipe, stdout: proc::Stdio::Null,
+  })))
+  // (seen by ps once it has started)
+  let deadline = proc::monotonic_ms(w) + 3000L
+  while proc::monotonic_ms(w) < deadline &&
+  !must_ok(run_updater_tool(w, ["/bin/ps", "-axo", "pid=,comm="])).stdout.to_string().contains(ui) {
+    sleep_ms(w, 20)
+  }
+  // Running from inside the bundle, it is Zan still running unless it is the caller's own window.
+  let busy = apply_mac_update(w, user_data, install, 0, "")
+  let past = apply_mac_update(w, user_data, install, proc::child_pid(child), "")
+  proc::child_close_stdin(w, child)
+  let _ = proc::child_wait(w, child)
+  proc::child_close(w, child)
+  debug_assert(busy is Err(MacApplyError::Busy), "a stranger inside the bundle keeps it busy")
+  match past {
+    Err(MacApplyError::Busy) => debug_assert(false, "the update window must not keep its own bundle busy")
+    _ => ()
+  }
+  let _ = fs::remove_all(w, tmp)
 }

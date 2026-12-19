@@ -1,0 +1,264 @@
+///| The "Updating Zan" window relaunch shows while it applies an update: the Setup's own program (installer/ui) in its
+///| update mode (ZAN_UPDATE_UI=1), told the Setup's pipe lines on its stdin, gone with that pipe. Fail-open: no such
+///| program, one that cannot start or a broken pipe only leaves the update without a window; nothing waits on the
+///| window but its last RELAUNCH_UI_WAIT_MS, once the new Zan has been started. It runs as this process does, never
+///| elevated, and only reads the PF64 tree the elevated Setup writes.
+import "fs"
+import "fs_ops"
+import "os"
+import "proc"
+
+let RELAUNCH_UI_WAIT_MS : Int = 12000
+
+let RELAUNCH_UI_DIR_PREFIX : String = ".relaunch-ui-"
+
+let RELAUNCH_REOPENS : String = " Zan reopens on the version you had."
+
+let RELAUNCH_UI_NO_QUIT : String = "Zan didn’t quit in time. Quit Zan and open it again to finish updating."
+
+/// zan-setup-ui beside this zan-updater (macOS: Contents/MacOS), or in Application\ beside a PF64 root's; "" if none.
+pub fn relaunch_ui_program(w : World) -> String {
+  let name = if os::is_windows() { "zan-setup-ui.exe" } else { "zan-setup-ui" }
+  let dir = match os::current_exe(w) {
+    Ok(exe) => path_dir(exe)
+    Err(_) => return ""
+  }
+  for candidate in [path_join(dir, name), path_join(path_join(dir, MACHINE_APP_DIR_NAME), name)] {
+    if fs::stat(w, candidate) is Ok(info) && info.kind is fs::FileKind::File { return candidate }
+  }
+  ""
+}
+
+/// What the window says of a failed apply (its title: the update did not finish).
+fn relaunch_ui_failure(apply_error : String) -> String {
+  if apply_error.contains("exit 1223") || apply_error.contains("cancelled") {
+    "Administrator approval was cancelled." + RELAUNCH_REOPENS
+  } else if apply_error.contains("exit 3") || apply_error.contains("still running") {
+    "Another Zan window is still open." + RELAUNCH_REOPENS
+  } else {
+    "Zan couldn’t replace its files." + RELAUNCH_REOPENS
+  }
+}
+
+struct RelaunchUi {
+  mut child : Option[proc::Child]
+  mut dir : String
+  mut last : String
+  // (a window to start later: program, profile, version)
+  mut later : Option[(String, String, String)]
+}
+
+fn RelaunchUi::new() -> RelaunchUi {
+  RelaunchUi::{ child: None, dir: "", last: "", later: None }
+}
+
+/// The window's process id (0 without one): its program lives inside the bundle it updates, so the macOS apply must
+/// not count it as Zan still running.
+fn RelaunchUi::pid(self : RelaunchUi) -> Int {
+  match self.child {
+    Some(child) => proc::child_pid(child)
+    None => 0
+  }
+}
+
+// On Windows the program never runs from Application\ (its image would lock the directory Setup renames): a copy of
+// its own under the profile's updates, removed once it is gone (or by the next relaunch, if it could not be).
+fn relaunch_ui_copy(w : World, user_data : String, program : String) -> Result[(String, String), String] {
+  let updates = path_join(user_data, "updates")
+  fs_result(fs_ops::mkdir_p(updates, mode=448))?
+  if fs::read_dir(w, updates) is Ok(entries) {
+    for entry in entries {
+      if entry.name.starts_with(RELAUNCH_UI_DIR_PREFIX) && entry.kind is fs::FileKind::Dir {
+        let _ = fs::remove_all(w, path_join(updates, entry.name))
+      }
+    }
+  }
+  let dir = io_result(fs::create_temp_dir(w, updates, RELAUNCH_UI_DIR_PREFIX + "*"))?
+  let exe = path_join(dir, path_base(program))
+  if io_result(fs::copy_file(w, program, exe)) is Err(e) {
+    let _ = fs::remove_all(w, dir)
+    return Err(e)
+  }
+  Ok((dir, exe))
+}
+
+// The window's process and its Windows copy's directory, or None.
+fn relaunch_ui_start(w : World, user_data : String, program : String, version : String) -> Option[(proc::Child, String)] {
+  if program == "" { return None }
+  let (dir, exe) = if os::is_windows() {
+    match relaunch_ui_copy(w, user_data, program) {
+      Ok(copy) => copy
+      Err(_) => return None
+    }
+  } else {
+    ("", program)
+  }
+  let options = proc::SpawnOptions::{
+    ..proc::spawn_options(), cwd: dir, stdin: proc::Stdio::Pipe, stdout: proc::Stdio::Null, stderr: proc::Stdio::Null,
+  }
+  options.env_set.set("ZAN_UPDATE_UI", "1")
+  options.env_set.set("ZAN_UPDATE_VERSION", version)
+  match proc::start(w, [exe], options) {
+    Ok(child) => Some((child, dir))
+    Err(_) => {
+      if dir != "" { let _ = fs::remove_all(w, dir) }
+      None
+    }
+  }
+}
+
+/// The window for `version` from `program` ("" none). On Windows it starts only once the elevated Setup is under way
+/// (follow_machine), or to tell a failure: a window of ours taking the foreground before the UAC prompt could leave
+/// that prompt behind it, flashing in the taskbar.
+fn RelaunchUi::open(self : RelaunchUi, w : World, user_data : String, program : String, version : String) -> Unit {
+  if program == "" || self.child is Some(_) { return }
+  if os::is_windows() {
+    self.later = Some((program, user_data, version))
+    return
+  }
+  self.take(relaunch_ui_start(w, user_data, program, version))
+}
+
+fn RelaunchUi::take(self : RelaunchUi, started : Option[(proc::Child, String)]) -> Unit {
+  if started is Some((child, dir)) {
+    self.child = Some(child)
+    self.dir = dir
+  }
+}
+
+fn RelaunchUi::say(self : RelaunchUi, w : World, line : String) -> Unit {
+  if line == self.last { return }
+  self.last = line
+  if self.child is Some(child) {
+    // A window gone takes nothing more; its pipe says so (EPIPE), and the update goes on.
+    let _ = proc::child_write_stdin_str(w, child, line + "\n")
+  }
+}
+
+/// How far (0..100, -1 not known) and what is happening.
+fn RelaunchUi::step(self : RelaunchUi, w : World, part : Int, stage : String) -> Unit {
+  self.say(w, relaunch_ui_progress(part, stage))
+}
+
+fn relaunch_ui_progress(part : Int, stage : String) -> String {
+  "PROGRESS\t" + part.to_string() + "\t" + stage + "\t"
+}
+
+fn RelaunchUi::fail(self : RelaunchUi, w : World, message : String) -> Unit {
+  if self.later is Some((program, user_data, version)) {
+    self.later = None
+    self.take(relaunch_ui_start(w, user_data, program, version))
+  }
+  self.say(w, "ERROR\t" + message)
+}
+
+fn RelaunchUi::done(self : RelaunchUi, w : World, target : String) -> Unit {
+  self.say(w, "DONE\t" + target)
+}
+
+/// Ends the pipe and lets the window go: waits for it (a failure stays a while to be read), ends it past
+/// RELAUNCH_UI_WAIT_MS, removes its Windows copy.
+fn RelaunchUi::close(self : RelaunchUi, w : World) -> Unit {
+  match self.child {
+    Some(child) => {
+      self.child = None
+      proc::child_close_stdin(w, child)
+      match proc::child_wait_timeout(w, child, RELAUNCH_UI_WAIT_MS) {
+        Ok(Some(_)) => ()
+        _ => { let _ = proc::child_terminate(w, child, 500) }
+      }
+      proc::child_close(w, child)
+    }
+    None => ()
+  }
+  // (Windows lets go of an image a moment after its process is gone)
+  let mut tries = 0
+  while self.dir != "" && tries < 20 {
+    if fs::remove_all(w, self.dir).is_ok() { self.dir = "" } else { sleep_ms(w, 50) }
+    tries += 1
+  }
+}
+
+/// How far the elevated machine Setup is, from what it leaves in the PF64 root, never going back: 1 once it has
+/// claimed the install (.zan-staging written), 2 while it writes Application.staging, 3 once that is gone again (moved
+/// into place). `marker_new` / `stage_new`: changed since the wait began; `stage_there`: Application.staging exists.
+fn relaunch_machine_level(level : Int, marker_new : Bool, stage_new : Bool, stage_there : Bool) -> Int {
+  if level == 2 && !stage_there { return 3 }
+  if level < 2 && stage_new && stage_there { return 2 }
+  if level < 1 && marker_new { return 1 }
+  level
+}
+
+fn relaunch_machine_step(level : Int) -> String {
+  match level {
+    1 => relaunch_ui_progress(15, "Installing update")
+    2 => relaunch_ui_progress(45, "Installing update")
+    3 => relaunch_ui_progress(85, "Finishing update")
+    _ => relaunch_ui_progress(-1, "Waiting for administrator approval")
+  }
+}
+
+fn relaunch_stamp(w : World, path : String) -> Int64 {
+  match fs::lstat(w, path) {
+    Ok(info) => info.mtime_ms
+    Err(_) => -1L
+  }
+}
+
+// Off the elevated path: only stats of what the PF64 root already holds, every 150 ms, until `stop`. The window
+// (`later`) starts once the Setup has claimed the install, past the UAC prompt, and is handed back by `started`.
+fn relaunch_poll_machine(
+  w : World, root : String, later : (String, String, String), started : Channel[(proc::Child, String)], stop : AtomicInt,
+) -> Unit {
+  let (program, user_data, version) = later
+  let marker = path_join(root, ".zan-staging")
+  let stage = path_join(root, "Application.staging")
+  let marker_was = relaunch_stamp(w, marker)
+  let stage_was = relaunch_stamp(w, stage)
+  let mut level = 0
+  let mut window : Option[proc::Child] = None
+  while stop.load() == 0 {
+    let marker_now = relaunch_stamp(w, marker)
+    let stage_now = relaunch_stamp(w, stage)
+    let next = relaunch_machine_level(level, marker_now >= 0L && marker_now != marker_was,
+      stage_now >= 0L && stage_now != stage_was, stage_now >= 0L)
+    if next != level {
+      level = next
+      if window is None {
+        match relaunch_ui_start(w, user_data, program, version) {
+          Some((child, dir)) => {
+            window = Some(child)
+            let _ = started.send((child, dir))
+          }
+          None => return
+        }
+      }
+      if window is Some(child) && proc::child_write_stdin_str(w, child, relaunch_machine_step(level) + "\n") is Err(_) { return }
+    }
+    sleep_ms(w, 150)
+  }
+}
+
+/// `apply` (the elevated machine Setup, waiting on UAC first) with the window following it from the PF64 root.
+fn RelaunchUi::follow_machine(
+  self : RelaunchUi, w : World, root : String, apply : () -> Result[Int, String],
+) -> Result[Int, String] {
+  let later = match self.later {
+    Some(later) => later
+    None => return apply()
+  }
+  self.later = None
+  let started : Channel[(proc::Child, String)] = Channel::new(1)
+  let stop = AtomicInt::new(0)
+  let mut result : Result[Int, String] = Err("machine update did not run")
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit { relaunch_poll_machine(w, root, later, started, stop) })
+    result = apply()
+    stop.store(1)
+  })
+  match started.try_recv() {
+    Ok(Some(window)) => self.take(Some(window))
+    _ => self.later = Some(later) // (not started: a failure still shows it)
+  }
+  result
+}

@@ -1,5 +1,5 @@
 // Renders 2x Retina Apple Metal offscreen PNG snapshots of all 4 installer phases
-// (Ready Light/Dark, Installing Light, Done Dark, Error Light) at exact 480x344.
+// (Ready Light/Dark, Installing Light, Done Dark, Error Light) at exact 480x344, and of the update window's phases.
 
 import "film"
 import "host"
@@ -163,7 +163,53 @@ pub fn main(_world : World) -> Int {
   }
 
   worker.close()
-  if ok1 && ok2 && ok3 && ok4 && ok5 && ok_machine {
+
+  // The update window (`zan-updater relaunch`, ZAN_UPDATE_UI=1) in each phase it shows: macOS (platform 0, its own
+  // window buttons in the top row) and Windows (3, the window's close ours).
+  let quiet = ui::Worker::inline(fn(_cmd : zan_installer_ui::UpdateCmd, _emit : (zan_installer_ui::UpdateEv) -> Unit) -> Unit { () })
+  let update_base = zan_installer_ui::UpdateConfig::{ ..zan_installer_ui::UpdateConfig::default(), version: "0.5.8" }
+  let mut ok_update = true
+  for shot in [
+    ("update-waiting-light.png", 0, false, zan_installer_ui::UpdatePhase::Working, -1.0, "Waiting for Zan to quit", ""),
+    ("update-waiting-dark.png", 0, true, zan_installer_ui::UpdatePhase::Working, -1.0, "Waiting for Zan to quit", ""),
+    ("update-installing-light.png", 0, false, zan_installer_ui::UpdatePhase::Working, -1.0, "Installing update", ""),
+    ("update-win-installing-light.png", 3, false, zan_installer_ui::UpdatePhase::Working, 0.45, "Installing update", ""),
+    ("update-win-installing-dark.png", 3, true, zan_installer_ui::UpdatePhase::Working, 0.45, "Installing update", ""),
+    ("update-win-finishing-light.png", 3, false, zan_installer_ui::UpdatePhase::Working, 0.85, "Finishing update", ""),
+    ("update-starting-light.png", 0, false, zan_installer_ui::UpdatePhase::Done, 1.0, "Starting Zan", ""),
+    ("update-starting-dark.png", 0, true, zan_installer_ui::UpdatePhase::Done, 1.0, "Starting Zan", ""),
+    ("update-failed-light.png", 0, false, zan_installer_ui::UpdatePhase::Failed, -1.0, "", "Another Zan window is still open. Zan reopens on the version you had."),
+    ("update-win-failed-dark.png", 3, true, zan_installer_ui::UpdatePhase::Failed, -1.0, "", "Administrator approval was cancelled. Zan reopens on the version you had."),
+  ] {
+    let (name, platform, dark, phase, part, stage, error) = shot
+    let cfg = zan_installer_ui::UpdateConfig::{
+      ..update_base,
+      initial_phase: phase,
+      initial_progress: part,
+      initial_stage: stage,
+      initial_error: error,
+    }
+    let ok = film::picture(
+      fn(root : view::View) -> Unit {
+        lg::set_dark(Some(dark))
+        zan_installer_ui::build_update_view(root, cfg, quiet, on_show=fn() -> Unit { () }, on_close=fn() -> Unit { () })
+      },
+      path="\{out_dir}/\{name}",
+      w=zan_installer_ui::update_window_w,
+      h=zan_installer_ui::update_window_h,
+      scale=2.0,
+      platform=platform,
+      inset=true,
+      dark=dark,
+      at=1200.0,
+      window_corner=16.0,
+      theme=lg::ui_theme,
+    )
+    ok_update = ok_update && ok
+  }
+  quiet.close()
+
+  if ok1 && ok2 && ok3 && ok4 && ok5 && ok_machine && ok_update {
     0
   } else {
     1

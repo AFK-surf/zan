@@ -831,6 +831,21 @@ void zan_window_fit_height(double dip_h) {
   SetWindowPos(w.found, NULL, 0, 0, r.right - r.left, h, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
 }
 
+// zan_stdin_read reads what the update window's stdin pipe holds now (up to cap
+// bytes), waiting for some: > 0 bytes, 0 at its end (or with no stdin at all), -1
+// on an error. GUI-subsystem programs get the pipe as their standard input handle.
+int32_t zan_stdin_read(uint8_t* out_buf, int32_t cap) {
+  if (!out_buf || cap <= 0) return -1;
+  HANDLE h = GetStdHandle(STD_INPUT_HANDLE);
+  if (h == NULL || h == INVALID_HANDLE_VALUE) return 0;
+  DWORD got = 0;
+  if (!ReadFile(h, out_buf, (DWORD)cap, &got, NULL)) {
+    DWORD e = GetLastError();
+    return (e == ERROR_BROKEN_PIPE || e == ERROR_HANDLE_EOF) ? 0 : -1;
+  }
+  return (int32_t)got;
+}
+
 #else
 #include <errno.h>
 #include <signal.h>
@@ -1039,6 +1054,15 @@ int32_t zan_pipe_finish(int64_t handle) {
 void zan_launch_reset_pending(void) {}
 
 void zan_window_fit_height(double dip_h) { (void)dip_h; }
+
+int32_t zan_stdin_read(uint8_t* out_buf, int32_t cap) {
+  if (!out_buf || cap <= 0) return -1;
+  for (;;) {
+    ssize_t n = read(STDIN_FILENO, out_buf, (size_t)cap);
+    if (n >= 0) return (int32_t)n;
+    if (errno != EINTR) return -1;
+  }
+}
 
 void zan_launch_fault_for_test(int fault) { (void)fault; }
 

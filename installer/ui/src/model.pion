@@ -69,8 +69,9 @@ pub fn handle_cmd_test_sim(cmd : InstallerCmd, emit : (InstallerEv) -> Unit) -> 
   }
 }
 
-/// Parses a tab-separated progress line emitted by `zan-setup --install-pipe`:
-///   `PROGRESS\t<0..100>\t<stage>\t<detail>`
+/// Parses a tab-separated progress line emitted by `zan-setup --install-pipe` (and by `zan-updater relaunch` to the
+/// update window):
+///   `PROGRESS\t<0..100 | -1>\t<stage>\t<detail>` (`-1`: how far is not known yet)
 ///   `DONE\t<install_dir>`
 ///   `ERROR\t<message>`
 pub fn parse_pipe_line(line : String) -> Option[InstallerEv] {
@@ -80,6 +81,10 @@ pub fn parse_pipe_line(line : String) -> Option[InstallerEv] {
   }
   let tag = parts[0]
   if tag == "PROGRESS" && parts.length() >= 4 {
+    // `-1` (any negative part): how far is not known yet.
+    if parts[1].starts_with("-") {
+      return Some(InstallerEv::Progress(-1.0, parts[2], parts[3]))
+    }
     let pct_int = parse_nonneg_int(parts[1])
     let clamped = if pct_int > 100 { 100 } else { pct_int }
     Some(InstallerEv::Progress(clamped.to_double() / 100.0, parts[2], parts[3]))

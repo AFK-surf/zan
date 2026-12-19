@@ -48,3 +48,39 @@ pub fn SetupIcon(
     .tint(fn() { ink() }, loc=loc)
   })
 }
+
+///| Zan's app icon (scripts/release/Zan.icon's Cat layer, 144px: 48pt at 3x), drawn on the icon's own fill.
+let zan_logo_png : ImmBytes = include_bytes("zan-logo.png")
+
+let zan_logo_key : String = "zan:setup-logo"
+
+///| `<SetupMark size={44.0} />`: Zan's app icon as the Setup and the update window show it: the Cat on the icon's fill
+///| (Zan.icon's: near-white, black in dark), a squircle-like corner of the icon's 22.5%, and a hairline rim that keeps
+///| it off the window's ground in either appearance.
+pub fn SetupMark(parent : view::View, size~ : Double = 48.0) -> view::View {
+  if ui::image_bytes_for(zan_logo_key).is_none() {
+    ui::add_image(zan_logo_key, zan_logo_png.to_bytes())
+  }
+  let r = size * 0.225
+  parent.box(fn(tile : view::View) -> Unit {
+    tile
+    .width(Some(size))
+    .height(Some(size))
+    .shrink(0.0)
+    .radius(r)
+    .clips(true)
+    .points(false)
+    .ground(fn() { if lg::is_dark_in(tile) { 0x000000FFL } else { 0xFAFAFAFFL } })
+    // (the Cat over the fill, cut to the same corners: a picture takes its ground's)
+    .image(Some((zan_logo_key, "", 0)))
+    tile.box(fn(rim : view::View) -> Unit {
+      rim
+      .over(true)
+      .width(Some(size))
+      .height(Some(size))
+      .radius(r)
+      .points(false)
+      .edge(fn() { (1.0, if lg::is_dark_in(rim) { 0xFFFFFF29L } else { 0x00000017L }) })
+    })
+  })
+}

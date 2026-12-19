@@ -11,6 +11,8 @@ pub struct RelaunchOptions {
   pub target : String
   pub running_bundle_dir : String
   pub timeout_ms : Int
+  /// The update window's program (relaunch_ui_program; "" none).
+  pub ui_program : String
 }
 
 fn mac_relaunch_install(w : World, target : String, pending : PendingAppUpdate) -> Option[String] {
@@ -101,7 +103,18 @@ fn win_apply_error(result : Result[Int, String]) -> String {
   }
 }
 
-fn relaunch_apply(w : World, opts : RelaunchOptions) -> (String, String) {
+// The version an update about to be applied brings ("" none): only then is there an update window.
+fn relaunch_ui_version(w : World, opts : RelaunchOptions) -> String {
+  match mac_read_pending(w, opts.user_data) {
+    Ok(Some(pending)) => {
+      let applies = if os::is_windows() { pending.method == "installer" } else { mac_relaunch_install(w, opts.target, pending) is Some(_) }
+      if applies { pending.version } else { "" }
+    }
+    _ => ""
+  }
+}
+
+fn relaunch_apply(w : World, opts : RelaunchOptions, ui : RelaunchUi) -> (String, String) {
   let deadline = proc::monotonic_ms(w) + 10000L
   while true {
     let pending = match mac_read_pending(w, opts.user_data) {
@@ -109,7 +122,8 @@ fn relaunch_apply(w : World, opts : RelaunchOptions) -> (String, String) {
       _ => return (opts.target, "")
     }
     if os::is_windows() {
-      let err = win_apply_error(win_apply_pending(w, opts.user_data, pending, path_dir(opts.target)))
+      let apply = fn() -> Result[Int, String] { win_apply_pending(w, opts.user_data, pending, path_dir(opts.target)) }
+      let err = win_apply_error(if pending.method == "installer" { ui.follow_machine(w, pending.install_path, apply) } else { apply() })
       if err != "" {
         let _ = os::stderr_write_str(w, "zan-updater relaunch: " + err + "\n")
       }
@@ -119,7 +133,8 @@ fn relaunch_apply(w : World, opts : RelaunchOptions) -> (String, String) {
       Some(install) => install
       None => return (opts.target, "")
     }
-    match apply_mac_update(w, opts.user_data, install, 0, opts.running_bundle_dir) {
+    ui.step(w, -1, "Installing update")
+    match apply_mac_update(w, opts.user_data, install, ui.pid(), opts.running_bundle_dir) {
       Ok(_) => return (install, "")
       Err(e) => {
         if e is MacApplyError::Busy && proc::monotonic_ms(w) < deadline {
@@ -136,12 +151,17 @@ fn relaunch_apply(w : World, opts : RelaunchOptions) -> (String, String) {
   (opts.target, "")
 }
 
-fn relaunch_locked(w : World, opts : RelaunchOptions) -> Result[Unit, String] {
+fn relaunch_locked(w : World, opts : RelaunchOptions, ui : RelaunchUi) -> Result[Unit, String] {
   let done = path_join(opts.user_data, "updates/relaunch-done.json")
   if opts.user_data != "" && completed_relaunch(w, done, opts.wait_pid) { return Ok(()) }
   let started = proc::monotonic_ms(w)
+  if opts.user_data != "" && opts.ui_program != "" {
+    let version = relaunch_ui_version(w, opts)
+    if version != "" { ui.open(w, opts.user_data, opts.ui_program, version) }
+  }
   let mut wait_pid_ms = 0L
   if opts.wait_pid > 0 {
+    ui.step(w, -1, "Waiting for Zan to quit")
     let wait_started = proc::monotonic_ms(w)
     let timeout = if opts.timeout_ms > 0 { opts.timeout_ms } else { 30000 }
     let exited = io_result(proc::pid_wait_exit(w, opts.wait_pid, timeout))
@@ -150,26 +170,31 @@ fn relaunch_locked(w : World, opts : RelaunchOptions) -> Result[Unit, String] {
       Ok(true) => ()
       Ok(false) => {
         let err = "timed out waiting for pid " + opts.wait_pid.to_string() + " to exit"
+        ui.fail(w, RELAUNCH_UI_NO_QUIT)
         write_relaunch_diagnostics(w, opts.user_data, opts, opts.target, wait_pid_ms, 0L, 0L, proc::monotonic_ms(w) - started, false, err, "")
         return Err(err)
       }
       Err(err) => {
+        ui.fail(w, RELAUNCH_UI_NO_QUIT)
         write_relaunch_diagnostics(w, opts.user_data, opts, opts.target, wait_pid_ms, 0L, 0L, proc::monotonic_ms(w) - started, false, err, "")
         return Err(err)
       }
     }
   }
   let apply_started = proc::monotonic_ms(w)
-  let (target, apply_error) = if opts.user_data == "" { (opts.target, "") } else { relaunch_apply(w, opts) }
+  let (target, apply_error) = if opts.user_data == "" { (opts.target, "") } else { relaunch_apply(w, opts, ui) }
   let apply_ms = proc::monotonic_ms(w) - apply_started
+  if apply_error != "" { ui.fail(w, relaunch_ui_failure(apply_error)) } else { ui.step(w, 100, "Starting Zan") }
   let launch_started = proc::monotonic_ms(w)
   let launched = launch_target(w, target, opts.user_data)
   let launch_ms = proc::monotonic_ms(w) - launch_started
   let total_ms = proc::monotonic_ms(w) - started
   if launched is Err(err) {
+    if apply_error == "" { ui.fail(w, "Zan didn’t start after the update. Open Zan again.") }
     write_relaunch_diagnostics(w, opts.user_data, opts, target, wait_pid_ms, apply_ms, launch_ms, total_ms, false, err, apply_error)
     return Err(err)
   }
+  if apply_error == "" { ui.done(w, target) }
   write_relaunch_diagnostics(w, opts.user_data, opts, target, wait_pid_ms, apply_ms, launch_ms, total_ms, true, "", apply_error)
   if opts.user_data != "" && opts.wait_pid > 0 {
     let _ = write_completed_relaunch(w, done, opts.wait_pid)
@@ -183,13 +208,16 @@ pub fn relaunch_updater(w : World, opts : RelaunchOptions) -> Result[Unit, Strin
     return Err("relaunch requires an absolute --target path")
   }
   let _ = io_result(fs::stat(w, opts.target))?
-  if opts.user_data == "" { return relaunch_locked(w, opts) }
+  let ui = RelaunchUi::new()
+  if opts.user_data == "" { return relaunch_locked(w, opts, ui) }
   let lock_path = path_join(opts.user_data, "updates/relaunch.lock")
   match try_updater_lock(w, lock_path, publish_pid=!os::is_windows())? {
     None => Ok(())
     Some(lock) => {
-      let result = relaunch_locked(w, opts)
+      let result = relaunch_locked(w, opts, ui)
       let _ = fs::close(w, lock)
+      // The new Zan is started: the window goes (a failure stays a moment to be read) after the lock is let go.
+      ui.close(w)
       result
     }
   }
