@@ -32,6 +32,7 @@
 #include "ui/views/view.h"
 
 #if BUILDFLAG(IS_MAC)
+#include "chrome/browser/ui/browser_commands.h"
 #include "chrome/browser/ui/tabs/inactive_window_mouse_event_controller.h"
 #include "chrome/browser/ui/tabs/tab_strip_model.h"
 #include "chrome/browser/ui/zan/zan_remote_gpu_mac.h"
@@ -336,6 +337,30 @@ void ZanOverlayWidget::ReplyToOverlay(int address, uint64_t request, bool ok,
   if (address == surface().slot && invar_surface_id_ > 0)
     OverlayLoader()->invoke_reply()(invar_surface_id_, request, ok,
                                     payload.data(), static_cast<uint32_t>(payload.size()));
+}
+
+bool ZanOverlayWidget::CanExecuteBrowserCommand(int command_id) const {
+  if (!browser_ || !IsShowing() || popup_owner_.generation != 0) {
+    return false;
+  }
+  BrowserWindowInterface* target =
+      (invar_sidebar_ && invar_sidebar_->GetActiveBrowser())
+          ? invar_sidebar_->GetActiveBrowser()
+          : browser_.get();
+  return target && chrome::IsCommandEnabled(target, command_id);
+}
+
+void ZanOverlayWidget::ExecuteBrowserCommand(int command_id) {
+  if (!CanExecuteBrowserCommand(command_id)) {
+    return;
+  }
+  BrowserWindowInterface* target =
+      (invar_sidebar_ && invar_sidebar_->GetActiveBrowser())
+          ? invar_sidebar_->GetActiveBrowser()
+          : browser_.get();
+  if (target) {
+    chrome::ExecuteCommand(target, command_id);
+  }
 }
 #endif
 
@@ -1105,9 +1130,22 @@ void ZanOverlayWidget::EnsureWidget() {
   invar_host_ = widget_->SetContentsView(
       std::make_unique<ZanOverlayNativeViewHost>(base::BindRepeating(
           &ZanOverlayWidget::OnInvarHostFocused, weak_factory_.GetWeakPtr())));
-  if (!AttachInvarNativeViewPlatform(invar_host_, native_view,
-                                     /*forward_browser_shortcuts=*/false,
-                                     reinterpret_cast<uint64_t>(this))) {
+#if BUILDFLAG(IS_MAC)
+  const bool mounted = MountOverlayViewPlatform(
+      invar_host_, native_view,
+      base::BindRepeating(
+          [](base::WeakPtr<ZanOverlayWidget> self, int command_id) {
+            return self && self->CanExecuteBrowserCommand(command_id);
+          },
+          weak_factory_.GetWeakPtr()),
+      base::BindRepeating(&ZanOverlayWidget::ExecuteBrowserCommand,
+                          weak_factory_.GetWeakPtr()));
+#else
+  const bool mounted = AttachInvarNativeViewPlatform(
+      invar_host_, native_view, /*forward_browser_shortcuts=*/false,
+      reinterpret_cast<uint64_t>(this));
+#endif
+  if (!mounted) {
     LOG(ERROR) << "[zan-invar] overlay platform attach failed";
     loader->detach()(invar_surface_id_);
     invar_surface_id_ = -1;
@@ -1161,8 +1199,10 @@ void ZanOverlayWidget::DestroyWidget() {
                    : nullptr;
 #if BUILDFLAG(IS_MAC)
     SyncRemoteLayer(OverlayLoader(), invar_surface_id_, nullptr, 0);
-#endif
+    UnmountOverlayViewPlatform(invar_host_, nv);
+#else
     DetachInvarNativeViewPlatform(invar_host_, nv);
+#endif
     invar_attached_ = false;
   }
   if (invar_surface_id_ > 0) {
@@ -1498,8 +1538,10 @@ void ZanOverlayWidget::OnWidgetDestroying(views::Widget* widget) {
                      : nullptr;
 #if BUILDFLAG(IS_MAC)
       SyncRemoteLayer(OverlayLoader(), invar_surface_id_, nullptr, 0);
-#endif
+      UnmountOverlayViewPlatform(invar_host_, nv);
+#else
       DetachInvarNativeViewPlatform(invar_host_, nv);
+#endif
       invar_attached_ = false;
     }
     if (invar_surface_id_ > 0) {

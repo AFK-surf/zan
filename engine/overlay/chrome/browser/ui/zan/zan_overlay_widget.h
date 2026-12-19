@@ -141,6 +141,8 @@ class ZanOverlayWidget : public views::WidgetObserver {
   void SyncBounds();
   void ApplyWindowCorners();
 #if BUILDFLAG(IS_MAC)
+  bool CanExecuteBrowserCommand(int command_id) const;
+  void ExecuteBrowserCommand(int command_id);
   void ApplyMacWindowCorners(views::Widget* browser_widget);
   void OnWidgetShowStateChanged(views::Widget* widget) override;
 #endif
