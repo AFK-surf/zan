@@ -3,7 +3,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 import concurrent.futures
 import os
 import subprocess
@@ -73,11 +73,13 @@ def run_lane_a(
     *,
     cwd: str | None = None,
     python_exe: str = sys.executable,
+    on_pion_done: Callable[[], None] | None = None,
 ) -> tuple[int, str, float]:
     """Serial Pion test/build + trace + Win32 embed smoke lane (single PION_CACHE_DIR writer), ending with one
-    LANE_A_STEPS line that says how long each step it ran took."""
+    LANE_A_STEPS line that says how long each step it ran took. Invokes `on_pion_done` once all Pion steps finish
+    so `prebuild_updater` can overlap with the non-Pion Win32 embed smoke tail."""
     timings: list[str] = []
-    rc, out, secs = _run_lane_a(base_env, timings, cwd=cwd, python_exe=python_exe)
+    rc, out, secs = _run_lane_a(base_env, timings, cwd=cwd, python_exe=python_exe, on_pion_done=on_pion_done)
     if timings:
         out += ("" if not out or out.endswith("\n") else "\n") + "LANE_A_STEPS: " + ", ".join(timings) + "\n"
     return rc, out, secs
@@ -89,6 +91,7 @@ def _run_lane_a(
     *,
     cwd: str | None = None,
     python_exe: str = sys.executable,
+    on_pion_done: Callable[[], None] | None = None,
 ) -> tuple[int, str, float]:
     started = time.monotonic()
     chunks: list[str] = []
@@ -163,6 +166,10 @@ def _run_lane_a(
         chunks.append(out)
         if rc != 0:
             return rc, "".join(chunks), time.monotonic() - started
+
+    # All PION_CACHE_DIR writers in Lane A are now done; release prebuild_updater to overlap with win_embed_smoke.
+    if on_pion_done is not None:
+        on_pion_done()
 
     # 5. Compile win_embed_smoke.exe with exact original flags
     rc, out = _timed_step(
@@ -314,66 +321,80 @@ def run_win_ci(
         if env.get("PIONC"):
             updater_bin = os.path.join(boost_dir, "zan-updater.exe" if os.name == "nt" else "zan-updater")
             updater_ready_file = os.path.join(boost_dir, "updater_ready")
-        prebuild: dict[str, object] = {"rc": 0, "secs": 0.0}
+        prebuild: dict[str, object] = {"rc": 0, "secs": 0.0, "out": "", "started": False}
+        prebuild_fut_box: list[concurrent.futures.Future[None]] = []
 
-        # Lane A's thread builds zan-updater and only then runs Lane A, so one pionc writes PION_CACHE_DIR at a time;
-        # Lane B starts at once, holding back only updater_wire_parity_test.py until updater_ready_file says how the
-        # build went. That file is written whatever happens here, so Lane B never waits forever.
-        def run_prebuild_then_lane_a() -> tuple[int, str, float] | None:
-            try:
+        # Lane A runs its Pion steps (shell_ui, zan_shell, dll, optional build_trace) first, then launches
+        # prebuild_updater in parallel with Lane A's non-Pion Win32 embed smoke tail (~10s). Only one pionc
+        # ever writes PION_CACHE_DIR at a time, while prebuild_updater overlaps with win_embed_smoke instead of
+        # blocking Lane A's start. updater_ready_file is always written so Lane B never waits forever.
+        with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
+            def _run_prebuild_job() -> None:
                 rc_u = 1
                 try:
                     rc_u, out_u, secs_u, _ = prebuild_updater(env, boost_dir, cwd=cwd)
-                    prebuild.update(rc=rc_u, secs=secs_u)
-                    if updater_bin:
-                        _print_block(f"=== Prebuild zan-updater (rc={rc_u}, {secs_u:.1f}s) ===", out_u)
+                    prebuild.update(rc=rc_u, secs=secs_u, out=out_u)
                 finally:
                     if updater_ready_file:
                         try:
                             _write_ready_file(updater_ready_file, rc_u == 0)
                         except OSError as exc:
                             print(f"WARNING: could not write {updater_ready_file}: {exc}", flush=True)
-                if rc_u != 0:
-                    return None
-                return run_lane_a(env, cwd=cwd, python_exe=python_exe)
-            finally:
-                try:
-                    with open(boost_file, "wb"):
-                        pass
-                except OSError:
-                    pass
 
-        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
-            fut_a = pool.submit(run_prebuild_then_lane_a)
+            def _start_prebuild() -> None:
+                if updater_bin and not prebuild["started"]:
+                    prebuild["started"] = True
+                    prebuild_fut_box.append(pool.submit(_run_prebuild_job))
+
+            def run_lane_a_then_prebuild() -> tuple[int, str, float]:
+                try:
+                    lane_a_res = run_lane_a(env, cwd=cwd, python_exe=python_exe, on_pion_done=_start_prebuild)
+                    if prebuild_fut_box:
+                        prebuild_fut_box[0].result()
+                    elif updater_ready_file:
+                        # Lane A failed before Pion steps finished; unblock Lane B's deferred updater parity test.
+                        try:
+                            _write_ready_file(updater_ready_file, False)
+                        except OSError as exc:
+                            print(f"WARNING: could not write {updater_ready_file}: {exc}", flush=True)
+                    return lane_a_res
+                finally:
+                    if updater_ready_file and not os.path.exists(updater_ready_file):
+                        try:
+                            _write_ready_file(updater_ready_file, False)
+                        except OSError:
+                            pass
+                    try:
+                        with open(boost_file, "wb"):
+                            pass
+                    except OSError:
+                        pass
+
+            fut_a = pool.submit(run_lane_a_then_prebuild)
             fut_b = pool.submit(
                 run_lane_b, env, cwd=cwd, python_exe=python_exe, boost_file=boost_file, updater_bin=updater_bin,
                 updater_ready_file=updater_ready_file,
             )
-            lane_a = fut_a.result()
+            rc_a, out_a, secs_a = fut_a.result()
             rc_b, out_b, secs_b = fut_b.result()
     total = time.monotonic() - started
     rc_u = int(prebuild["rc"])
     secs_u = float(prebuild["secs"])
+    out_u = str(prebuild["out"])
 
-    if lane_a is None:
-        _print_block(f"=== Lane B: Offline C++20 & Python tests (rc={rc_b}, {secs_b:.1f}s) ===", out_b)
-        print(
-            f"WIN_CI_LANES: prebuild updater {secs_u:.1f}s (rc={rc_u}); Lane A not started, "
-            f"Lane B {secs_b:.1f}s (rc={rc_b}), total {total:.1f}s",
-            flush=True,
-        )
-        return _normalize_exit_code(rc_u)
-    rc_a, out_a, secs_a = lane_a
-
+    if prebuild["started"]:
+        _print_block(f"=== Prebuild zan-updater (rc={rc_u}, {secs_u:.1f}s) ===", out_u)
     _print_block(f"=== Lane A: Pion tests, zan_invar_shell.dll & Win32 embed smoke (rc={rc_a}, {secs_a:.1f}s) ===", out_a)
     _print_block(f"=== Lane B: Offline C++20 & Python tests (rc={rc_b}, {secs_b:.1f}s) ===", out_b)
     print(
-        f"WIN_CI_LANES: prebuild updater {secs_u:.1f}s, Lane A {secs_a:.1f}s (rc={rc_a}), "
+        f"WIN_CI_LANES: prebuild updater {secs_u:.1f}s (rc={rc_u}), Lane A {secs_a:.1f}s (rc={rc_a}), "
         f"Lane B {secs_b:.1f}s (rc={rc_b}), total {total:.1f}s",
         flush=True,
     )
     if rc_a != 0:
         return _normalize_exit_code(rc_a)
+    if rc_u != 0:
+        return _normalize_exit_code(rc_u)
     if rc_b != 0:
         return _normalize_exit_code(rc_b)
     return 0

@@ -207,9 +207,11 @@ class NativeCI(unittest.TestCase):
         def fake_run(cmd, *, env: dict[str, str], cwd=None):
             cmd_list = list(cmd)
             if cmd_list[:4] == ["mock-pionc", "build", "--locked", "updater/pion/updater"]:
-                # Runs ahead of Lane A on its thread: no other pionc has touched PION_CACHE_DIR yet.
-                self.assertEqual(lane_a_steps, [])
-                prebuild_steps.append((cmd_list, dict(env)))
+                # Runs only after all Lane A Pion steps (shell_ui, zan_shell, dll, build_trace) finished:
+                # strictly one pionc writes PION_CACHE_DIR at a time.
+                with lock:
+                    self.assertGreaterEqual(len(lane_a_steps), 4)
+                    prebuild_steps.append((cmd_list, dict(env)))
                 return 0, "updater built\n"
             if len(cmd_list) >= 2 and cmd_list[1] == "ui/scripts/run_win_tests.py":
                 barrier.wait()
@@ -315,7 +317,7 @@ class NativeCI(unittest.TestCase):
         self.assertNotEqual(rc, 0)
         self.assertIn("already exists", buf.getvalue())
 
-    def test_run_win_ci_updater_prebuild_failure_skips_lane_a_only(self):
+    def test_run_win_ci_updater_prebuild_failure_propagates_and_unblocks_lane_b(self):
         env = self._base_win_ci_env(browser_changed=False)
         seen: list[list[str]] = []
         ready: dict[str, str] = {}
@@ -333,33 +335,46 @@ class NativeCI(unittest.TestCase):
                     threading.Event().wait(0.01)
                 ready["status"] = Path(path).read_text(encoding="utf-8")
                 return 1, "WIN_OFFLINE_TESTS_FAILED: updater_wire_parity_test.py\n"
-            return 0xC0000005, "pionc crashed\n"
+            if cmd_list[:4] == ["mock-pionc", "build", "--locked", "updater/pion/updater"]:
+                return 0xC0000005, "pionc crashed\n"
+            return 0, ""
 
         buf = io.StringIO()
         with mock.patch.object(run_win_ci, "_run_step", side_effect=fake_run), \
                 mock.patch("sys.stdout", buf):
             rc = run_win_ci.run_win_ci(env, cwd=str(self.root), python_exe="mock-py")
         self.assertEqual(rc, 1)
-        # The failed build is published to Lane B (which still runs and is reaped), and Lane A never starts.
+        # The failed build is published to Lane B (which still runs and is reaped) and fails the run.
         self.assertEqual(ready["status"], "fail\n")
-        self.assertEqual(len(seen), 2)
-        self.assertEqual(seen[0][:4], ["mock-pionc", "build", "--locked", "updater/pion/updater"])
+        self.assertIn(["mock-pionc", "build", "--locked", "updater/pion/updater"], [c[:4] for c in seen])
         self.assertIn(["mock-py", "ui/scripts/run_win_tests.py"], seen)
         self.assertIn("pionc crashed", buf.getvalue())
-        self.assertIn("Lane A not started", buf.getvalue())
         self.assertIn("WIN_CI_LANES: prebuild updater", buf.getvalue())
 
-    def test_run_win_ci_lane_b_overlaps_prebuild_and_lane_a_waits_for_it(self):
+    def test_run_win_ci_prebuild_overlaps_win_embed_smoke_after_pion_steps(self):
         env = self._base_win_ci_env(browser_changed=False)
         lane_b_started = threading.Event()
+        pion_steps_done = threading.Event()
+        smoke_started = threading.Event()
+        prebuild_started = threading.Event()
         prebuild_done = threading.Event()
         observed: dict[str, object] = {}
 
         def fake_run(cmd, *, env: dict[str, str], cwd=None):
             cmd_list = list(cmd)
+            if cmd_list[:4] == ["mock-pionc", "build", "--no-main", "--emit-cdylib"]:
+                pion_steps_done.set()
+                return 0, ""
+            if cmd_list[0] == "mock-clang":
+                smoke_started.set()
+                # Win32 embed smoke overlaps concurrently with prebuild_updater.
+                observed["prebuild_during_smoke"] = prebuild_started.wait(timeout=5.0)
+                return 0, ""
             if cmd_list[:4] == ["mock-pionc", "build", "--locked", "updater/pion/updater"]:
-                # Lane B is already running while zan-updater builds.
+                observed["after_lane_a_pion"] = pion_steps_done.is_set()
                 observed["lane_b_during_prebuild"] = lane_b_started.wait(timeout=5.0)
+                prebuild_started.set()
+                observed["smoke_during_prebuild"] = smoke_started.wait(timeout=5.0)
                 prebuild_done.set()
                 return 0, "updater built\n"
             if len(cmd_list) >= 2 and cmd_list[1] == "ui/scripts/run_win_tests.py":
@@ -373,9 +388,6 @@ class NativeCI(unittest.TestCase):
                     threading.Event().wait(0.01)
                 observed["ready"] = Path(path).read_text(encoding="utf-8")
                 return 0, "WIN_OFFLINE_TESTS_OK\n"
-            if cmd_list[0] == "mock-pionc":
-                # Lane A: the single PION_CACHE_DIR writer starts only after the prebuild ended.
-                observed.setdefault("lane_a_after_prebuild", prebuild_done.is_set())
             return 0, ""
 
         buf = io.StringIO()
@@ -383,11 +395,13 @@ class NativeCI(unittest.TestCase):
                 mock.patch("sys.stdout", buf):
             rc = run_win_ci.run_win_ci(env, cwd=str(self.root), python_exe="mock-py")
         self.assertEqual(rc, 0)
+        self.assertTrue(observed["after_lane_a_pion"])
         self.assertTrue(observed["lane_b_during_prebuild"])
+        self.assertTrue(observed["prebuild_during_smoke"])
+        self.assertTrue(observed["smoke_during_prebuild"])
         self.assertFalse(observed["ready_at_lane_b_start"])
-        self.assertTrue(observed["lane_a_after_prebuild"])
         self.assertEqual(observed["ready"], "ok\n")
-        self.assertRegex(buf.getvalue(), r"WIN_CI_LANES: prebuild updater [0-9.]+s, Lane A ")
+        self.assertRegex(buf.getvalue(), r"WIN_CI_LANES: prebuild updater [0-9.]+s \(rc=0\), Lane A ")
 
     def test_run_win_ci_without_pionc_passes_no_updater_ready_file(self):
         env = self._base_win_ci_env(browser_changed=False)

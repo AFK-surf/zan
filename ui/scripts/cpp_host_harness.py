@@ -163,6 +163,7 @@ CAS_SCHEMA = "zan-cpp-cas-1"
 CAS_DIR_ENV = "ZAN_CPP_CAS_DIR"
 CAS_STATS_ENV = "ZAN_CPP_CAS_STATS"
 CAS_PRUNE_ENV = "ZAN_CPP_CAS_PRUNE_UNUSED"
+PCH_DIR_ENV = "ZAN_CPP_PCH_DIR"
 CAS_KINDS = ("hit", "miss", "bypass", "fail")
 # What else decides what the compiler and linker see.
 CAS_ENV_VARS = (
@@ -668,6 +669,242 @@ def _default_run(cmd: list[str]) -> tuple[int, str]:
 _CAS_ERRORS = (OSError, ValueError, KeyError, TypeError, AttributeError, subprocess.SubprocessError)
 _EMPTY_SHA256 = hashlib.sha256(b"").hexdigest()
 
+# Strict-subset precompiled header (PCH) profiles: a TU only uses a profile when EVERY header in the profile
+# appears as an unconditional `#include <...>` in its leading preamble (zero hidden includes, zero semantic change).
+_PCH_PROFILES: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("stubs_std", (
+        "algorithm", "cassert", "cstdint", "cstdio", "cstdlib", "functional", "iostream",
+        "map", "memory", "optional", "set", "string", "utility", "variant", "vector",
+    )),
+    ("io_sv", ("iostream", "string", "vector")),
+    ("alg_str_vec", ("algorithm", "string", "string_view", "vector")),
+    ("sv", ("string", "vector")),
+)
+_PCH_LOCK = threading.Lock()
+_PCH_KEY_LOCKS: dict[str, threading.Lock] = {}
+_PCH_FAILED: set[str] = set()
+_PCH_SKIP_FLAGS = ("-D", "-U", "-include", "-imacros", "-include-pch", "-nostdinc", "-fno-exceptions", "-fno-rtti")
+_PCH_PAIR_FLAGS = ("-o", "-MF", "-MT", "-MQ", "-x", "-I", "-iquote", "-isystem", "-idirafter", "-arch", "-isysroot", "-framework")
+_PCH_KEEP_PAIR_FLAGS = ("-arch", "-isysroot")
+
+
+def _extract_safe_top_includes(src_path: str) -> set[str]:
+    """Unconditional `#include <...>` names in `src_path`'s leading preamble (before any code or non-guard #define)."""
+    try:
+        with open(src_path, encoding="utf-8", errors="replace") as f:
+            lines = f.readlines()
+    except OSError:
+        return set()
+    incs: set[str] = set()
+    in_block_comment = False
+    guard_pending: str | None = None
+    saw_guard = False
+    for raw in lines:
+        s = raw.strip()
+        if in_block_comment:
+            end = s.find("*/")
+            if end == -1:
+                continue
+            s = s[end + 2:].strip()
+            in_block_comment = False
+        while s.startswith("/*"):
+            end = s.find("*/", 2)
+            if end == -1:
+                in_block_comment = True
+                s = ""
+                break
+            s = s[end + 2:].strip()
+        if not s or s.startswith("//") or s.startswith("#pragma"):
+            continue
+        if guard_pending is not None:
+            parts = s.split()
+            if len(parts) >= 2 and parts[0] == "#define" and parts[1] == guard_pending:
+                guard_pending = None
+                saw_guard = True
+                continue
+            break
+        if not saw_guard and not incs and s.startswith("#ifndef "):
+            parts = s.split()
+            if len(parts) == 2:
+                guard_pending = parts[1]
+                continue
+            break
+        if s.startswith("#"):
+            rest = s[1:].lstrip()
+            if rest.startswith("include"):
+                arg = rest[len("include"):].strip()
+                if arg.startswith("<") and ">" in arg:
+                    incs.add(arg[1:arg.index(">")])
+                    continue
+            break
+        break
+    return incs
+
+
+def _pch_flags_and_sources(cmd: Sequence[str], out: str) -> tuple[list[str], list[str]] | None:
+    """Return `(pch_build_flags, cpp_sources)` when `cmd` is eligible for a strict-subset Clang PCH, else None."""
+    if not cmd or not is_clang(cmd[0]):
+        return None
+    flags: list[str] = []
+    sources: list[str] = []
+    explicit_lang: str | None = None
+    i = 1
+    n = len(cmd)
+    while i < n:
+        arg = cmd[i]
+        if any(arg == f or arg.startswith(f) for f in _PCH_SKIP_FLAGS):
+            return None
+        if arg == "-x" and i + 1 < n:
+            explicit_lang = cmd[i + 1]
+            i += 2
+            continue
+        if arg.startswith("-x") and len(arg) > 2:
+            explicit_lang = arg[2:]
+            i += 1
+            continue
+        if arg in _PCH_PAIR_FLAGS and i + 1 < n:
+            if arg in _PCH_KEEP_PAIR_FLAGS:
+                flags.extend([arg, cmd[i + 1]])
+            i += 2
+            continue
+        if (
+            arg.startswith(("-I", "-iquote", "-isystem", "-idirafter", "-fuse-ld=", "-Wl,", "-W", "-L", "-l"))
+            or arg in ("-fsyntax-only", "-c", "-MD", "-MMD")
+        ):
+            i += 1
+            continue
+        if arg.startswith("-"):
+            flags.append(arg)
+            i += 1
+            continue
+        if arg != out:
+            sources.append(arg)
+        i += 1
+    if not sources:
+        return None
+    for src in sources:
+        if explicit_lang is not None:
+            if explicit_lang != "c++":
+                return None
+        elif not src.lower().endswith((".cc", ".cpp", ".cxx")):
+            return None
+        if not os.path.isfile(src):
+            return None
+    return flags, sources
+
+
+def _ensure_pch(cmd: Sequence[str], out: str) -> tuple[str, str] | None:
+    """Return `(pch_path, hdr_path)` for `cmd` when ZAN_CPP_PCH_DIR is set and a strict-subset profile matches."""
+    pch_dir = os.environ.get(PCH_DIR_ENV)
+    if not pch_dir:
+        return None
+    parsed = _pch_flags_and_sources(cmd, out)
+    if parsed is None:
+        return None
+    flags, sources = parsed
+    incs = _extract_safe_top_includes(sources[0])
+    for src in sources[1:]:
+        if not incs:
+            return None
+        incs &= _extract_safe_top_includes(src)
+    if not incs:
+        return None
+    chosen: tuple[str, tuple[str, ...]] | None = None
+    for prof_name, headers in _PCH_PROFILES:
+        if all(h in incs for h in headers):
+            chosen = (prof_name, headers)
+            break
+    if chosen is None:
+        return None
+    prof_name, headers = chosen
+    key_blob = json.dumps({
+        "compiler": _compiler_identity(cmd[0], os.environ.get("PATH", "")),
+        "flags": flags,
+        "profile": prof_name,
+        "headers": headers,
+    }, sort_keys=True)
+    key = hashlib.sha256(key_blob.encode()).hexdigest()[:24]
+    with _PCH_LOCK:
+        if key in _PCH_FAILED:
+            return None
+        key_lock = _PCH_KEY_LOCKS.setdefault(key, threading.Lock())
+    hdr_path = os.path.join(pch_dir, f"{prof_name}_{key}.h")
+    pch_path = os.path.join(pch_dir, f"{prof_name}_{key}.h.pch")
+    if os.path.isfile(pch_path) and os.path.isfile(hdr_path):
+        return pch_path, hdr_path
+    with key_lock:
+        if os.path.isfile(pch_path) and os.path.isfile(hdr_path):
+            return pch_path, hdr_path
+        lock_fh = None
+        try:
+            os.makedirs(pch_dir, exist_ok=True)
+            if os.name != "nt":
+                import fcntl
+                lock_fh = open(os.path.join(pch_dir, f".{prof_name}_{key}.lock"), "wb")
+                fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+                if os.path.isfile(pch_path) and os.path.isfile(hdr_path):
+                    return pch_path, hdr_path
+            if not os.path.isfile(hdr_path):
+                hdr_content = "#pragma once\n" + "".join(f"#include <{h}>\n" for h in headers)
+                try:
+                    fd_h = os.open(hdr_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+                    try:
+                        os.write(fd_h, hdr_content.encode("utf-8"))
+                    finally:
+                        os.close(fd_h)
+                except FileExistsError:
+                    pass
+                except OSError:
+                    if not os.path.isfile(hdr_path):
+                        raise
+            tmp_pch = f"{pch_path}.{os.getpid()}.{threading.get_ident()}.tmp"
+            try:
+                proc = subprocess.run(
+                    [cmd[0], *flags, "-x", "c++-header", hdr_path, "-o", tmp_pch],
+                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                )
+                if proc.returncode != 0:
+                    if os.path.isfile(pch_path) and os.path.isfile(hdr_path):
+                        return pch_path, hdr_path
+                    with _PCH_LOCK:
+                        _PCH_FAILED.add(key)
+                    return None
+                try:
+                    os.replace(tmp_pch, pch_path)
+                except OSError:
+                    if os.path.isfile(pch_path) and os.path.isfile(hdr_path):
+                        return pch_path, hdr_path
+                    raise
+            finally:
+                try:
+                    os.remove(tmp_pch)
+                except OSError:
+                    pass
+            return pch_path, hdr_path
+        except OSError:
+            if os.path.isfile(pch_path) and os.path.isfile(hdr_path):
+                return pch_path, hdr_path
+            with _PCH_LOCK:
+                _PCH_FAILED.add(key)
+            return None
+        finally:
+            if lock_fh is not None:
+                try:
+                    lock_fh.close()
+                except OSError:
+                    pass
+
+
+def _with_pch_cmd(cmd: Sequence[str], pch_path: str) -> list[str]:
+    return [cmd[0], "-include-pch", pch_path, *cmd[1:]]
+
+
+def _filter_pch_dep(deps: list[str] | None, pch: tuple[str, str] | None) -> list[str] | None:
+    if not deps or not pch:
+        return deps
+    drop = {os.path.normcase(os.path.abspath(p)) for p in pch if p}
+    return [d for d in deps if os.path.normcase(os.path.abspath(d)) not in drop]
+
 
 def _lookup_check(cas: str, build: _Build, key: str) -> bool:
     """Return True when a prior zero-output syntax check for `key` still holds; False on any doubt."""
@@ -735,7 +972,8 @@ def cas_syntax_check(
     contract as `cas_build`. Only a clean (rc=0, empty output) check is cached."""
     cas = os.environ.get(CAS_DIR_ENV)
     if not cas:
-        rc, output = run(list(cmd))
+        pch = _ensure_pch(cmd, "")
+        rc, output = run(_with_pch_cmd(cmd, pch[0]) if pch else list(cmd))
         return rc, output, "bypass"
     build = _Build(cmd, "", work)
     if not build.eligible():
@@ -753,14 +991,16 @@ def cas_syntax_check(
     fd, depfile = tempfile.mkstemp(suffix=".d")
     os.close(fd)
     try:
-        rc, output = run([*build.cmd, "-MD", "-MF", depfile])
+        pch = _ensure_pch(build.cmd, "")
+        exec_cmd = _with_pch_cmd(build.cmd, pch[0]) if pch else list(build.cmd)
+        rc, output = run([*exec_cmd, "-MD", "-MF", depfile])
         if rc != 0:
             _cas_record("fail")
             return rc, output, "fail"
         kind = "bypass"
         if not output:
             try:
-                deps = _scan_deps(build, depfile, run) if key else None
+                deps = _filter_pch_dep(_scan_deps(build, depfile, run) if key else None, pch)
                 if deps and _store_check(cas, build, key, deps):
                     kind = "miss"
             except _CAS_ERRORS:
@@ -798,7 +1038,8 @@ def cas_build(
     kind one of CAS_KINDS. Without ZAN_CPP_CAS_DIR it runs `cmd` as it is. Only a build that exited 0 is kept."""
     cas = os.environ.get(CAS_DIR_ENV)
     if not cas:
-        rc, output = run(list(cmd))
+        pch = _ensure_pch(cmd, str(out))
+        rc, output = run(_with_pch_cmd(cmd, pch[0]) if pch else list(cmd))
         return rc, output, "bypass"
     build = _Build(cmd, out, work)
     if not build.eligible():
@@ -816,13 +1057,15 @@ def cas_build(
     fd, depfile = tempfile.mkstemp(suffix=".d")
     os.close(fd)
     try:
-        rc, output = run([*build.cmd, "-MD", "-MF", depfile])
+        pch = _ensure_pch(build.cmd, build.out)
+        exec_cmd = _with_pch_cmd(build.cmd, pch[0]) if pch else list(build.cmd)
+        rc, output = run([*exec_cmd, "-MD", "-MF", depfile])
         if rc != 0:
             _cas_record("fail")
             return rc, output, "fail"
         kind = "bypass"
         try:
-            deps = _scan_deps(build, depfile, run) if key else None
+            deps = _filter_pch_dep(_scan_deps(build, depfile, run) if key else None, pch)
             if deps and _store(cas, build, key, deps):
                 kind = "miss"
         except _CAS_ERRORS:

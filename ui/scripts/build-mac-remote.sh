@@ -25,14 +25,10 @@ flags = ["-Wl,-install_name,@rpath/libzan_remote.dylib", "-Wl,-exported_symbol,_
 TOML
 cp ui/packages/zan_shell/pion.lock "$pkg/pion.lock"
 # RTLD_LOCAL isolates C exports, but Objective-C class names are process-wide.
-cat >"$pkg/remote-cc" <<'CC'
-#!/bin/sh
-exec clang -DMBAhead=ZanRemoteAhead -DMBDrawn=ZanRemoteDrawn "$@"
-CC
-chmod +x "$pkg/remote-cc"
+# Use a fixed-path wrapper script so Pion's C-stub CAS key stays deterministic across runs.
 if [[ ${2:-} == --trace ]]; then
   sed -i '' 's/^cc_flags = \[/cc_flags = ["-DZAN_TEST_ACTION_TRACE", /' "$pkg/pion.toml"
 fi
-CC="$PWD/$pkg/remote-cc" "${PIONC:-pionc}" build --jobs 2 --no-main --emit-cdylib "$out" "$pkg"
+CC="$PWD/ui/scripts/remote-cc" "${PIONC:-pionc}" build --jobs 2 --no-main --emit-cdylib "$out" "$pkg"
 symbols=$(nm -gjU "$out")
 [[ $symbols == _zan_remote_v1 ]] || { echo "unexpected remote exports" >&2; exit 1; }

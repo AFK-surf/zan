@@ -151,7 +151,7 @@ import sys
 
 compiler, jobs, overlay, scripts_dir, *inputs = sys.argv[1:]
 cas_syntax_check = None
-if os.environ.get("ZAN_CPP_CAS_DIR") and os.path.isfile(os.path.join(scripts_dir, "cpp_host_harness.py")):
+if (os.environ.get("ZAN_CPP_CAS_DIR") or os.environ.get("ZAN_CPP_PCH_DIR")) and os.path.isfile(os.path.join(scripts_dir, "cpp_host_harness.py")):
     sys.path.insert(0, scripts_dir)
     from cpp_host_harness import cas_syntax_check
 

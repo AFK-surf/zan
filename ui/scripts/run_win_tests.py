@@ -13,7 +13,7 @@ import sys
 import tempfile
 import time
 
-from cpp_host_harness import CAS_DIR_ENV, CAS_PRUNE_ENV, CAS_STATS_ENV, cas_build, cas_prune_unused, cas_summary, linker_flags
+from cpp_host_harness import CAS_DIR_ENV, CAS_PRUNE_ENV, CAS_STATS_ENV, PCH_DIR_ENV, cas_build, cas_prune_unused, cas_summary, linker_flags
 
 EXTRA_CC_SRCS = {
     "profile_gate_test.cc": ["engine/overlay/chrome/browser/ui/zan/zan_profile_gate.cc"],
@@ -188,6 +188,7 @@ def main() -> int:
     # Every compile below, in this process and in the *_test.py harnesses it starts, counts its CAS outcome here.
     with tempfile.TemporaryDirectory(prefix="zan_cpp_cas_stats_") as stats:
         os.environ[CAS_STATS_ENV] = stats
+        os.environ.setdefault(PCH_DIR_ENV, os.path.join(stats, "pch"))
         return _main(stats)
 
 

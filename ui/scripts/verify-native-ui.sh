@@ -153,11 +153,12 @@ gate_dir = os.environ["GATE_DIR"]
 pr_budget_base = os.environ.get("PR_BUDGET_BASE", "")
 
 sys.path.insert(0, os.path.join(root, "ui", "scripts"))
-from cpp_host_harness import CAS_DIR_ENV, CAS_PRUNE_ENV, CAS_STATS_ENV, cas_build, cas_prune_unused, cas_summary, linker_flags
+from cpp_host_harness import CAS_DIR_ENV, CAS_PRUNE_ENV, CAS_STATS_ENV, PCH_DIR_ENV, cas_build, cas_prune_unused, cas_summary, linker_flags
 
 # Each compile here and in the *_test.py harnesses counts its outcome in ZAN_CPP_CAS_DIR's CAS (when set) here.
 cas_stats_dir = os.path.join(gate_dir, "cas_stats")
 os.environ[CAS_STATS_ENV] = cas_stats_dir
+os.environ.setdefault(PCH_DIR_ENV, os.path.join(gate_dir, "pch"))
 
 class CasBuild(list):
     def __init__(self, cmd, out):
@@ -186,12 +187,17 @@ RUN_FIRST = (
     "check-pr-budget.sh",
     "cpp_host_harness_test.py",
     "native_ci_test.py",
-    "audit-surface-theme.sh",
-    "updater_wire_parity_test.py",
-    "vts_hover_probe_test.py",
-    "multiprofile_ux_test.py",
+    "store_io_test.py",
     "inset_corner_masks_test.py",
     "tab_batch_host_test.py",
+    "multiprofile_ux_test.py",
+    "peek_rail_widget_test.py",
+    "webview_drag_host_test.py",
+    "vts_hover_probe_test.py",
+    "drag_card_widget_test.py",
+    "toast_action_p2_test.py",
+    "audit-surface-theme.sh",
+    "updater_wire_parity_test.py",
 )
 cc_tests = sorted(glob.glob(f"{root}/ui/scripts/*_test.cc"))
 py_tests = sorted(glob.glob(f"{root}/ui/scripts/*_test.py"))
@@ -318,7 +324,8 @@ root = os.environ["ROOT"]
 cxx = os.environ["CXX"]
 self_dir = os.environ["SELF_DIR"]
 sys.path.insert(0, os.path.join(root, "ui", "scripts"))
-from cpp_host_harness import cas_build
+from cpp_host_harness import PCH_DIR_ENV, cas_build
+os.environ.setdefault(PCH_DIR_ENV, os.path.join(self_dir, "pch"))
 
 base = [
     cxx, "-std=c++20", "-Wall", "-Wextra", "-Werror", "-Wunsafe-buffer-usage",
