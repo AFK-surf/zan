@@ -293,6 +293,7 @@ source_set("zan") {
     "zan_updater_bridge.cc",
     "zan_updater_bridge.h",
     "zan_updater_policy.h",
+    "zan_tab_drag_perf_policy.h",
     "zan_webview_drag_policy.h",
     "zan_top_toolbar.cc",
     "zan_top_toolbar_policy.h",

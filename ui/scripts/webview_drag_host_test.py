@@ -72,6 +72,11 @@ def build_host_cpp() -> str:
             "void ZanInvarSidebar::CollectOtherWindowsForDrag(",
             "void ZanInvarSidebar::PostDragCard(",
             "void ZanInvarSidebar::ApplyPostedDragCard(",
+            "int64_t ZanInvarSidebar::GetDragFrameIntervalUs(",
+            "void ZanInvarSidebar::FlushSupersededDragMoveReply(",
+            "void ZanInvarSidebar::OnDragMoveFrameFlush(",
+            "void ZanInvarSidebar::ProcessTabDragMove(",
+            "void ZanInvarSidebar::ExecuteTabDragUpdate(",
         )
     )
     is_host_dark = extract_braced(SIDEBAR_CC, "bool IsHostDark(")
@@ -82,6 +87,7 @@ def build_host_cpp() -> str:
 
 #include "chrome/browser/ui/zan/zan_split_drag_policy.h"
 #include "chrome/browser/ui/zan/zan_tab_tearoff_policy.h"
+#include "chrome/browser/ui/zan/zan_tab_drag_perf_policy.h"
 #include "chrome/browser/ui/zan/zan_webview_drag_policy.h"
 
 #define FROM_HERE 0
@@ -147,6 +153,41 @@ struct SequencedTaskRunner {{
 }};
 using TimeDelta = int;
 inline TimeDelta Milliseconds(int ms) {{ return ms; }}
+inline TimeDelta Microseconds(int64_t us) {{ return static_cast<int>(us); }}
+struct TimeTicks {{
+  struct SinceOrigin {{
+    int64_t us = 0;
+    int64_t InMicroseconds() const {{ return us; }}
+  }};
+  int64_t us_ = 0;
+  SinceOrigin since_origin() const {{ return {{us_}}; }}
+  static inline int64_t fake_now_us = 1000000;
+  static inline int64_t auto_step_us = 20000;
+  static TimeTicks Now() {{
+    fake_now_us += auto_step_us;
+    return {{fake_now_us}};
+  }}
+}};
+struct OneShotTimer {{
+  bool running = false;
+  std::function<void()> cb;
+  bool IsRunning() const {{ return running; }}
+  void Start(int, TimeDelta, std::function<void()> fn) {{
+    running = true;
+    cb = std::move(fn);
+  }}
+  void Stop() {{
+    running = false;
+    cb = nullptr;
+  }}
+  void FireNow() {{
+    if (!running) return;
+    auto fn = std::move(cb);
+    running = false;
+    cb = nullptr;
+    if (fn) fn();
+  }}
+}};
 inline void Base64EncodeAppend(std::span<const uint8_t> bytes, std::string* out) {{
   out->append((bytes.size() + 2) / 3 * 4, 'A');
 }}
@@ -238,9 +279,14 @@ struct Screen {{
 
 namespace ui {{
 enum ColorId {{ kColorDialogBackground }};
+struct Compositor {{
+  double refresh_rate() const {{ return 60.0; }}
+}};
 struct BaseWindow {{
   gfx::Rect bounds{{1400, 50, 800, 600}};
   gfx::Rect GetBounds() const {{ return bounds; }}
+  bool IsVisible() const {{ return true; }}
+  bool IsMinimized() const {{ return false; }}
 }};
 struct ColorProvider {{
   SkColor bg = 0xFF1E1E24u;
@@ -250,12 +296,20 @@ struct ColorProvider {{
 
 namespace views {{
 struct Widget {{
+  using Widgets = std::set<Widget*>;
   gfx::Rect client_bounds{{100, 50, 1200, 800}};
+  gfx::NativeWindow native_window{{}};
+  ui::Compositor compositor;
   Widget* GetTopLevelWidget() {{ return this; }}
   bool IsClosed() const {{ return false; }}
   bool IsVisible() const {{ return true; }}
   bool IsMinimized() const {{ return false; }}
   gfx::Rect GetClientAreaBoundsInScreen() const {{ return client_bounds; }}
+  gfx::Rect GetWindowBoundsInScreen() const {{ return client_bounds; }}
+  ui::Compositor* GetCompositor() {{ return &compositor; }}
+  void* GetNativeView() {{ return this; }}
+  gfx::NativeWindow GetNativeWindow() const {{ return native_window; }}
+  static Widgets GetAllOwnedWidgets(void*) {{ return {{}}; }}
 }};
 struct View {{
   gfx::Rect bounds;
@@ -339,6 +393,9 @@ struct BrowserWindowInterface {{
   ui::BaseWindow* GetWindow() {{ return &window; }}
   TabStripModel* GetTabStripModel() {{ return model; }}
 }};
+struct BrowserCollection {{
+  enum class Order {{ kActivation }};
+}};
 struct GlobalBrowserCollection {{
   BrowserWindowInterface* target = nullptr;
   static GlobalBrowserCollection* GetInstance() {{
@@ -347,6 +404,10 @@ struct GlobalBrowserCollection {{
   }}
   BrowserWindowInterface* FindBrowserWithWindow(gfx::NativeWindow w) {{
     return w == gfx::NativeWindow(target) ? target : nullptr;
+  }}
+  template <typename Fn>
+  void ForEach(Fn&& fn, BrowserCollection::Order) {{
+    if (target) fn(target);
   }}
 }};
 struct BrowserView {{
@@ -450,6 +511,18 @@ class ZanInvarSidebar {{
     base::DictValue card;
     DragThumbnail thumbnail;
     const BrowserWindowInterface* drop_target_browser = nullptr;
+    bool has_posted_drop_side = false;
+    std::optional<zan::SplitDropTargetSide> last_posted_drop_side;
+    bool has_cached_card_meta = false;
+    zan::WebViewDragZone cached_card_zone = zan::WebViewDragZone::kSidebar;
+    std::string cached_card_target_win_id;
+    std::string cached_card_target_win_title;
+    std::string cached_card_title;
+    std::string cached_card_url;
+    bool cached_card_dark = false;
+    zan::DragWindowQueryCacheState window_query_cache;
+    bool cached_occluded_by_other = false;
+    std::optional<zan::WebViewDragOtherWindow> cached_other_window;
   }};
 
   BrowserWindowInterface* browser_ = nullptr;
@@ -459,6 +532,9 @@ class ZanInvarSidebar {{
   uint64_t split_drop_target_post_seq_ = 0;
   std::unique_ptr<ZanDragCardWidget> drag_card_;
   uint64_t drag_card_post_seq_ = 0;
+  zan::TabDragMoveCoalescer drag_move_coalescer_;
+  base::OneShotTimer drag_move_flush_timer_;
+  base::DictValue last_drag_move_reply_;
   static inline ZanInvarSidebar* dest = nullptr;
   std::string window_id() const {{ return "w2"; }}
   static ZanInvarSidebar* FindSidebarForBrowser(BrowserWindowInterface*) {{ return dest; }}
@@ -503,9 +579,20 @@ class ZanInvarSidebar {{
   void HandleInvokeJson(uint64_t, int32_t, const std::string&, const std::string&) {{ invoked_main = true; }}
   void HandleTabDragUpdate(TabStripModel* model, const base::DictValue& params,
                            int32_t reply_surface_id, uint64_t req_id);
+  void ProcessTabDragMove(TabStripModel* model, int tab_id,
+                          int32_t reply_surface_id, uint64_t req_id);
+  void ExecuteTabDragUpdate(TabStripModel* model,
+                            std::string_view phase,
+                            int tab_id,
+                            int32_t reply_surface_id,
+                            uint64_t req_id);
+  void OnDragMoveFrameFlush();
+  void FlushSupersededDragMoveReply(
+      std::optional<zan::PendingDragMoveRequest> req);
+  int64_t GetDragFrameIntervalUs() const;
   std::string GetActiveProfileId() const {{ return "Default"; }}
   std::string GetFaviconScopeKey() const {{ return "Default"; }}
-  void CollectOtherWindowsForDrag(const gfx::Point&, WebViewDragZoneInput&) const;
+  void CollectOtherWindowsForDrag(const gfx::Point&, WebViewDragZoneInput&);
   zan::SplitDragTabState ReadSplitDragTabState(TabStripModel*, const std::string&, int id) const {{
     auto it = mock_split_states.find(id);
     return it == mock_split_states.end() ? zan::SplitDragTabState{{}} : it->second;
@@ -827,12 +914,20 @@ int main() {{
             !zan::g_drop_target_calls.back().side.has_value() &&
             !zan::g_drop_target_calls.back().suppress_animation,
         "posted smooth hide ran on task runner");
-  // Back into the sidebar: the card goes (the sidebar's own copy takes over).
+  // Back into the sidebar: show card over webview first, then return to sidebar.
+  display::Screen::Get()->cursor = {{420, 300}};
+  sb.HandleTabDragUpdate(&model, move_p, 1, 195);
+  runner->RunAll();
   const int ends_before = zan::ZanDragCardWidget::ends;
   display::Screen::Get()->cursor = {{200, 300}};
   sb.HandleTabDragUpdate(&model, move_p, 1, 20);
   runner->RunAll();
   Check(zan::ZanDragCardWidget::ends == ends_before + 1, "card ends over the sidebar");
+  // Redundant sidebar move when card is already hidden does not re-end.
+  sb.HandleTabDragUpdate(&model, move_p, 1, 205);
+  runner->RunAll();
+  Check(zan::ZanDragCardWidget::ends == ends_before + 1,
+        "redundant sidebar move does not re-end hidden card");
 
   // Surface callback and encoding may finish in either drag generation.
   auto start = [&] {{
