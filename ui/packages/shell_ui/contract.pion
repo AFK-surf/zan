@@ -627,5 +627,6 @@ pub struct ShellModel {
   pub spaces : () -> Array[ShellSpaceItem]
   pub active_space_id : () -> String
   pub favicon_scope : () -> String
+  pub window_translucent : () -> Bool
   pub window_inset_override : Option[Double]
 }

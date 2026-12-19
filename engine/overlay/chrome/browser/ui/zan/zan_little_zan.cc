@@ -50,6 +50,7 @@
 #include "chrome/browser/ui/zan/zan_shared_store.h"
 #include "chrome/browser/ui/zan/zan_switches.h"
 #include "chrome/browser/ui/zan/zan_toast_widget.h"
+#include "chrome/browser/ui/zan/zan_window_backdrop.h"
 #include "chrome/browser/ui/zan/zan_window_group.h"
 #include "chrome/common/chrome_switches.h"
 #include "components/content_settings/browser/page_specific_content_settings.h"
@@ -213,6 +214,9 @@ class LittleZan final : public views::WidgetDelegate,
     page_ = nullptr;
     bar_ = nullptr;
     backing_ = nullptr;
+#if BUILDFLAG(IS_MAC)
+    DetachStandaloneWindowBackdrop(widget_.get());
+#endif
     widget_.reset();
   }
 
@@ -260,6 +264,16 @@ class LittleZan final : public views::WidgetDelegate,
     params.desktop_window_tree_host = new LittleZanFrame(widget_.get(), native);
 #endif
     widget_->Init(std::move(params));
+#if BUILDFLAG(IS_MAC)
+    window_translucent_ =
+        SyncStandaloneWindowBackdrop(widget_.get(), frame_.dark);
+    if (bar_) {
+      if (!bar_->layer()) {
+        bar_->SetPaintToLayer();
+      }
+      bar_->layer()->SetFillsBoundsOpaquely(false);
+    }
+#endif
     widget_->CenterWindow(gfx::Size(1080, 760));
     contents_->SetDelegate(this);
     page_->SetWebContents(contents_.get());
@@ -646,7 +660,9 @@ class LittleZan final : public views::WidgetDelegate,
     const auto frame = MakeFrameThemeSpec(
         *r, *g, *b, params.FindBool("paper").value_or(false),
         params.FindBool("dark").value_or(false),
-        params.FindDouble("grain").value_or(0.0), stops);
+        params.FindDouble("grain").value_or(0.0), stops,
+        params.FindBool("translucent").value_or(false),
+        params.FindDouble("alpha").value_or(1.0));
     if (frame != frame_) {
       frame_ = LastFrame() = frame;
       ApplyFrame();
@@ -658,6 +674,12 @@ class LittleZan final : public views::WidgetDelegate,
     auto* root = GetContentsView();
     root->SetBackground(CreateZanFrameThemeBackground(frame_));
     root->SchedulePaint();
+#if BUILDFLAG(IS_MAC)
+    if (widget_) {
+      window_translucent_ =
+          SyncStandaloneWindowBackdrop(widget_.get(), frame_.dark);
+    }
+#endif
     backing_->layer()->AsSolidColor()->SetColor(SkColor4f::FromColor(
         frame_.dark ? SkColorSetRGB(0x1B, 0x1D, 0x1F) : SK_ColorWHITE));
   }
@@ -676,6 +698,7 @@ class LittleZan final : public views::WidgetDelegate,
     snap.Set("dark", colors && color_utils::IsDark(colors->GetColor(
                                    ui::kColorDialogBackground)));
     snap.Set("isMac", !!BUILDFLAG(IS_MAC));
+    snap.Set("windowTranslucent", window_translucent_);
     snap.Set("leadingCaptionInset", insets_.first);
     snap.Set("trailingCaptionInset", insets_.second);
     // (an older bar reads none of these and keeps the insets above)
@@ -1076,6 +1099,7 @@ class LittleZan final : public views::WidgetDelegate,
   raw_ptr<views::NativeViewHost> bar_ = nullptr;
   raw_ptr<views::View> backing_ = nullptr;
   FrameThemeSpec frame_ = LastFrame();
+  bool window_translucent_ = false;
   // Surface IDs are unique only within the loader that attached the bar.
   raw_ptr<ZanInvarLoader> owner_ = nullptr;
   int32_t surface_ = -1;

@@ -1,5 +1,5 @@
 diff --git a/chrome/browser/ui/views/frame/BUILD.gn b/chrome/browser/ui/views/frame/BUILD.gn
-index c5d86ed07676b4a91959662c14c6c4ce0cf7cc82..55919a2ba686fff199a90af6d8c12c26017c7a45 100644
+index c5d86ed07676b4a91959662c14c6c4ce0cf7cc82..4dcedfa116ec9eb52f5ccb20ed9b274251c547b7 100644
 --- a/chrome/browser/ui/views/frame/BUILD.gn
 +++ b/chrome/browser/ui/views/frame/BUILD.gn
 @@ -572,6 +572,7 @@ source_set("vertical_tab_strip_region_view") {
@@ -27,7 +27,15 @@ index c5d86ed07676b4a91959662c14c6c4ce0cf7cc82..55919a2ba686fff199a90af6d8c12c26
      ":top_container_view",
      "//base",
      "//chrome/app/theme:theme_resources",
-@@ -1437,6 +1441,8 @@ source_set("multi_contents_drop_target_view") {
+@@ -1299,6 +1303,7 @@ if (is_win) {
+     sources = [ "browser_desktop_window_tree_host_win.cc" ]
+     public_deps = [ ":browser_desktop_window_tree_host_win" ]
+     deps = [
++      "//chrome/browser/ui/zan:zan_hooks",
+       ":browser_frame_view",
+       ":browser_frame_view_win",
+       ":browser_widget",
+@@ -1437,6 +1442,8 @@ source_set("multi_contents_drop_target_view") {
    deps = [
      "//chrome/app:generated_resources",
      "//chrome/app/vector_icons",
@@ -36,7 +44,7 @@ index c5d86ed07676b4a91959662c14c6c4ce0cf7cc82..55919a2ba686fff199a90af6d8c12c26
      "//ui/base",
      "//ui/base:features",
      "//ui/compositor",
-@@ -1791,6 +1797,10 @@ if (is_win) {
+@@ -1791,6 +1798,10 @@ if (is_win) {
      public_deps = [ ":browser_frame_view_win" ]
  
      deps = [
@@ -47,7 +55,7 @@ index c5d86ed07676b4a91959662c14c6c4ce0cf7cc82..55919a2ba686fff199a90af6d8c12c26
        ":browser_caption_button_container_win",
        ":browser_view_header",
        ":frame",
-@@ -1837,6 +1847,9 @@ if (is_win) {
+@@ -1837,6 +1848,9 @@ if (is_win) {
        "//components/prefs",
      ]
      deps = [
@@ -57,7 +65,15 @@ index c5d86ed07676b4a91959662c14c6c4ce0cf7cc82..55919a2ba686fff199a90af6d8c12c26
        "//chrome/browser:browser_process",
        "//chrome/browser:shell_integration",
        "//chrome/browser/profiles",
-@@ -1994,6 +2007,7 @@ if (is_mac) {
+@@ -1930,6 +1944,7 @@ if (is_mac) {
+     public = [ "browser_frame_view_mac.h" ]
+     sources = [ "browser_frame_view_mac.mm" ]
+     public_deps = [
++      "//chrome/browser/ui/zan:zan_hooks",
+       ":browser_frame_view",
+       "//base",
+       "//chrome/browser/web_applications",
+@@ -1994,6 +2009,7 @@ if (is_mac) {
      sources = [ "browser_native_widget_mac.mm" ]
      public_deps = [ ":browser_native_widget_mac" ]
      deps = [
@@ -65,7 +81,7 @@ index c5d86ed07676b4a91959662c14c6c4ce0cf7cc82..55919a2ba686fff199a90af6d8c12c26
        ":browser_frame_view",
        ":browser_widget",
        ":glass_frame_service",
-@@ -3138,6 +3152,10 @@ source_set("browser_view_tabbed_layout_impl") {
+@@ -3138,6 +3154,10 @@ source_set("browser_view_tabbed_layout_impl") {
    if (is_mac) {
      deps += [ "//chrome/browser/ui:fullscreen_util_mac" ]
    }
@@ -76,7 +92,7 @@ index c5d86ed07676b4a91959662c14c6c4ce0cf7cc82..55919a2ba686fff199a90af6d8c12c26
  }
  
  source_set("browser_frame_view") {
-@@ -3297,6 +3315,9 @@ source_set("multi_contents_view_impl") {
+@@ -3297,6 +3317,9 @@ source_set("multi_contents_view_impl") {
    sources = [ "multi_contents_view.cc" ]
    public_deps = [ ":multi_contents_view" ]
    deps = [
@@ -87,15 +103,16 @@ index c5d86ed07676b4a91959662c14c6c4ce0cf7cc82..55919a2ba686fff199a90af6d8c12c26
      ":contents_container_view",
      ":contents_separator",
 diff --git a/chrome/browser/ui/views/frame/browser_view.cc b/chrome/browser/ui/views/frame/browser_view.cc
-index 27d263869758b35bb1b47480f81f2086bd2975b6..872330391488786633fa49895a696b39e88adc8d 100644
+index 27d263869758b35bb1b47480f81f2086bd2975b6..2deb6d47e26ff5dea88079aaf1ba2df135a45bfd 100644
 --- a/chrome/browser/ui/views/frame/browser_view.cc
 +++ b/chrome/browser/ui/views/frame/browser_view.cc
-@@ -2,8 +2,16 @@
+@@ -2,8 +2,17 @@
  // Use of this source code is governed by a BSD-style license that can be
  // found in the LICENSE file.
  
  #include "chrome/browser/ui/views/frame/browser_view.h"
 +#include "chrome/browser/ui/zan/zan_hooks.h"
++#include "chrome/browser/ui/zan/zan_window_backdrop.h"
 +#include "chrome/browser/ui/zan/zan_fullscreen_sidebar.h"
 +#include "chrome/browser/ui/zan/zan_compact_header_policy.h"
 +#include "chrome/browser/ui/zan/zan_shell_view.h"
@@ -107,7 +124,7 @@ index 27d263869758b35bb1b47480f81f2086bd2975b6..872330391488786633fa49895a696b39
  #include <stdint.h>
  
  #include <algorithm>
-@@ -727,8 +735,9 @@ BrowserView::BrowserView(BrowserWindowInterface* browser)
+@@ -727,8 +736,9 @@ BrowserView::BrowserView(BrowserWindowInterface* browser)
  
    toolbar_ = top_container_->AddChildView(
        std::make_unique<ToolbarView>(browser_.get(), this));
@@ -117,7 +134,7 @@ index 27d263869758b35bb1b47480f81f2086bd2975b6..872330391488786633fa49895a696b39
        ContentsSeparator::CreateContentsSeparator());
    top_container_separator_->SetProperty(views::kElementIdentifierKey,
                                          kContentsSeparatorTopEdgeElementId);
-@@ -834,10 +843,11 @@ BrowserView::BrowserView(BrowserWindowInterface* browser)
+@@ -834,10 +844,11 @@ BrowserView::BrowserView(BrowserWindowInterface* browser)
    registrar_.Init(GetProfile()->GetPrefs());
    registrar_.Add(
        prefs::kFullscreenAllowed,
@@ -131,7 +148,7 @@ index 27d263869758b35bb1b47480f81f2086bd2975b6..872330391488786633fa49895a696b39
    WebUIContentsPreloadManager::GetInstance()->WarmupForBrowser(browser_.get());
  
    browser_->GetFeatures().InitPostBrowserViewConstruction(this);
-@@ -1022,8 +1032,16 @@ gfx::Rect BrowserView::GetFindBarBoundingBox() const {
+@@ -1022,8 +1033,16 @@ gfx::Rect BrowserView::GetFindBarBoundingBox() const {
        return bounding_box;
      }
    }
@@ -148,7 +165,7 @@ index 27d263869758b35bb1b47480f81f2086bd2975b6..872330391488786633fa49895a696b39
    return multi_contents_view_->GetMirroredRect(contents_bounds);
  }
  
-@@ -1040,15 +1058,17 @@ ClientFrameElementInfo BrowserView::GetFrameElementInfo() const {
+@@ -1040,15 +1059,17 @@ ClientFrameElementInfo BrowserView::GetFrameElementInfo() const {
                  ->GetPreferredSize()
                  .height()
            : 0;
@@ -168,7 +185,7 @@ index 27d263869758b35bb1b47480f81f2086bd2975b6..872330391488786633fa49895a696b39
    return info;
  }
  
-@@ -1211,11 +1231,37 @@ bool BrowserView::ShouldDrawTabStrokes() const {
+@@ -1211,11 +1232,37 @@ bool BrowserView::ShouldDrawTabStrokes() const {
    return contrast_ratio < kMinimumActiveTabContrastRatio;
  #endif  // !BUILDFLAG(IS_CHROMEOS)
  }
@@ -206,7 +223,7 @@ index 27d263869758b35bb1b47480f81f2086bd2975b6..872330391488786633fa49895a696b39
            WindowFeatureController::WindowFeature::kFeatureTabStrip)) {
      return false;
    }
-@@ -1400,8 +1446,9 @@ void BrowserView::OnVerticalTabStripModeChanged(
+@@ -1400,8 +1447,9 @@ void BrowserView::OnVerticalTabStripModeChanged(
      horizontal_tab_strip_region_view_->InitializeTabStrip();
    }
  
@@ -216,7 +233,7 @@ index 27d263869758b35bb1b47480f81f2086bd2975b6..872330391488786633fa49895a696b39
    UpdateTabSearchBubbleHost();
    InvalidateLayout();
  }
-@@ -1733,12 +1780,29 @@ void BrowserView::OnBookmarkBarStateChanged(
+@@ -1733,12 +1781,29 @@ void BrowserView::OnBookmarkBarStateChanged(
      InvalidateLayout();
    }
  }
@@ -249,7 +266,17 @@ index 27d263869758b35bb1b47480f81f2086bd2975b6..872330391488786633fa49895a696b39
    if (should_animate == IsLoadingAnimationRunning()) {
      return;
    }
-@@ -2153,8 +2217,14 @@ void BrowserView::FullscreenStateChanged() {
+@@ -2132,6 +2197,9 @@ void BrowserView::FullscreenStateChanged() {
+             GetAsWeakPtr()));
+   }
+ #endif
++#if BUILDFLAG(IS_WIN)
++  zan::SyncWindowBackdropWin(browser_, IsFullscreen());
++#endif
+ 
+ #if BUILDFLAG(IS_MAC)
+   if (AppUsesWindowControlsOverlay()) {
+@@ -2153,8 +2221,14 @@ void BrowserView::FullscreenStateChanged() {
  
    // On Mac, a failed enter never goes through ProcessFullscreen(false), so
    // PrepareFullscreen(false) never ran. We must tear down the host explicitly.
@@ -264,7 +291,7 @@ index 27d263869758b35bb1b47480f81f2086bd2975b6..872330391488786633fa49895a696b39
              FullscreenControlHost::From(browser_.get())) {
        fullscreen_control_host->OnExitFullscreen();
      }
-@@ -2286,8 +2356,11 @@ void BrowserView::ResetToolbarTabState(content::WebContents* contents) {
+@@ -2286,8 +2360,11 @@ void BrowserView::ResetToolbarTabState(content::WebContents* contents) {
    }
  }
  
@@ -276,7 +303,7 @@ index 27d263869758b35bb1b47480f81f2086bd2975b6..872330391488786633fa49895a696b39
    // that the toolbar is visible and is considered focusable. If the
    // toolbar gains focus, ImmersiveModeController will keep the top-of-window
    // views revealed.
-@@ -2726,8 +2799,11 @@ void BrowserView::OnFocusBookmarksToolbar() {
+@@ -2726,8 +2803,11 @@ void BrowserView::OnFocusBookmarksToolbar() {
    }
  }
  
@@ -288,7 +315,7 @@ index 27d263869758b35bb1b47480f81f2086bd2975b6..872330391488786633fa49895a696b39
    // main toolbar that plays the same role.  If the user presses a key that
    // would typically focus the menu bar, tell the toolbar to focus the menu
    // button.  If the user presses the key again, return focus to the previous
-@@ -2946,8 +3022,13 @@ void BrowserView::DisableTabStripEditingForTesting() {
+@@ -2946,8 +3026,13 @@ void BrowserView::DisableTabStripEditingForTesting() {
    tab_strip_view()->DisableTabStripEditingForTesting();  // IN-TEST
  }
  
@@ -302,7 +329,7 @@ index 27d263869758b35bb1b47480f81f2086bd2975b6..872330391488786633fa49895a696b39
    // Immersive full screen makes it possible to display the toolbar when
    // kShowFullscreenToolbar is not set.
    if (!WindowFeatureController::From(browser())
-@@ -3146,8 +3227,78 @@ content::KeyboardEventProcessingResult BrowserView::PreHandleKeyboardEvent(
+@@ -3146,8 +3231,78 @@ content::KeyboardEventProcessingResult BrowserView::PreHandleKeyboardEvent(
                 : content::KeyboardEventProcessingResult::NOT_HANDLED;
    }
  #endif  // BUILDFLAG(IS_CHROMEOS)
@@ -381,7 +408,7 @@ index 27d263869758b35bb1b47480f81f2086bd2975b6..872330391488786633fa49895a696b39
        browser_widget_->PreHandleKeyboardEvent(event);
    if (result != content::KeyboardEventProcessingResult::NOT_HANDLED) {
      return result;
-@@ -3467,8 +3618,11 @@ void BrowserView::OnTabStripModelChanged(
+@@ -3467,8 +3622,11 @@ void BrowserView::OnTabStripModelChanged(
    // When the active tab changes, elements in the omnibox can change, which
    // can change its preferred size. Re-lay-out the toolbar to reflect the
    // possible change.
@@ -393,7 +420,7 @@ index 27d263869758b35bb1b47480f81f2086bd2975b6..872330391488786633fa49895a696b39
  
      // Update the accessible URL when the selected tab changes. This ensures
      // that the accessibility document URL is updated for both keyboard and
-@@ -3546,19 +3700,19 @@ bool BrowserView::GetAcceleratorForCommandId(
+@@ -3546,19 +3704,19 @@ bool BrowserView::GetAcceleratorForCommandId(
  ///////////////////////////////////////////////////////////////////////////////
  // BrowserView, views::WidgetDelegate implementation:
  
@@ -416,7 +443,7 @@ index 27d263869758b35bb1b47480f81f2086bd2975b6..872330391488786633fa49895a696b39
  }
  
  bool BrowserView::CanActivate() const {
-@@ -4401,19 +4555,22 @@ void BrowserView::GetAccessiblePanes(std::vector<views::View*>* panes) {
+@@ -4401,19 +4559,22 @@ void BrowserView::GetAccessiblePanes(std::vector<views::View*>* panes) {
    // skipped.
    // If activity indicators or a permission request chip is visible, it must be
    // in the first position in the pane traversal order to be easily accessible
@@ -442,7 +469,7 @@ index 27d263869758b35bb1b47480f81f2086bd2975b6..872330391488786633fa49895a696b39
      panes->push_back(horizontal_tab_strip_region_view_);
    }
    if (vertical_tab_strip_region_view_) {
-@@ -4471,8 +4628,27 @@ bool BrowserView::ShouldDescendIntoChildForEventHandling(
+@@ -4471,8 +4632,27 @@ bool BrowserView::ShouldDescendIntoChildForEventHandling(
        return false;
      }
    }
@@ -470,7 +497,7 @@ index 27d263869758b35bb1b47480f81f2086bd2975b6..872330391488786633fa49895a696b39
  }
  
  bool BrowserView::RotatePaneFocusFromView(views::View* focused_view,
-@@ -4719,8 +4895,30 @@ int BrowserView::NonClientHitTest(const gfx::Point& point) {
+@@ -4719,8 +4899,30 @@ int BrowserView::NonClientHitTest(const gfx::Point& point) {
                   : HTCAPTION;
      }
    }
@@ -501,7 +528,7 @@ index 27d263869758b35bb1b47480f81f2086bd2975b6..872330391488786633fa49895a696b39
    // otherwise within the bounds of this view, the point is considered to be
    // within the client area.
    gfx::Rect bounds_from_toolbar_top = bounds();
-@@ -4816,11 +5014,56 @@ void BrowserView::Layout(PassKey) {
+@@ -4816,11 +5018,56 @@ void BrowserView::Layout(PassKey) {
      did_first_layout_while_top_controls_are_sliding_ = false;
    }
  
@@ -559,7 +586,7 @@ index 27d263869758b35bb1b47480f81f2086bd2975b6..872330391488786633fa49895a696b39
  
    // Some of the situations when the BrowserView is laid out are:
    // - Enter/exit immersive fullscreen mode.
-@@ -5034,11 +5277,43 @@ void BrowserView::AddedToWidget() {
+@@ -5034,11 +5281,43 @@ void BrowserView::AddedToWidget() {
    layout_views.side_panel = side_panel_;
    layout_views.top_container_separator = top_container_separator_;
    // LINT.ThenChange(//chrome/browser/ui/views/frame/layout/browser_view_layout.h:BrowserViewLayoutViews)
@@ -605,7 +632,7 @@ index 27d263869758b35bb1b47480f81f2086bd2975b6..872330391488786633fa49895a696b39
    EnsureFocusOrder();
  
    // At this point a ToolbarButtonProvider must have been set. It is set only
-@@ -5178,8 +5453,49 @@ bool BrowserView::AcceleratorPressed(const ui::Accelerator& accelerator) {
+@@ -5178,8 +5457,49 @@ bool BrowserView::AcceleratorPressed(const ui::Accelerator& accelerator) {
      return true;
    }
  #endif
@@ -655,7 +682,7 @@ index 27d263869758b35bb1b47480f81f2086bd2975b6..872330391488786633fa49895a696b39
    // Though AcceleratorManager should not send unknown |accelerator| to us, it's
    // still possible the command cannot be executed now.
    if (!FindCommandIdForAccelerator(accelerator, &command_id)) {
-@@ -5232,9 +5548,9 @@ void BrowserView::LoadingAnimationCallback(base::TimeTicks timestamp) {
+@@ -5232,9 +5552,9 @@ void BrowserView::LoadingAnimationCallback(base::TimeTicks timestamp) {
    if (!GetWidget() || GetWidget()->IsClosed()) {
      return;
    }
@@ -666,7 +693,7 @@ index 27d263869758b35bb1b47480f81f2086bd2975b6..872330391488786633fa49895a696b39
      // even if the tabstrip isn't currently visible so they're in the right
      // state when it returns.
      tab_strip_view()->UpdateLoadingAnimations(timestamp -
-@@ -5706,16 +6022,74 @@ void BrowserView::LoadAccelerators() {
+@@ -5706,16 +6026,74 @@ void BrowserView::LoadAccelerators() {
        }
      }
  #endif
@@ -1901,7 +1928,7 @@ index 563a91145c5feafe896c1d25a03bf5238840e3d2..e3162a852c609a80f42fabe4ba55346d
  
  #endif  // CHROME_BROWSER_UI_VIEWS_FRAME_MULTI_CONTENTS_DROP_TARGET_VIEW_H_
 diff --git a/chrome/browser/ui/views/frame/multi_contents_view.cc b/chrome/browser/ui/views/frame/multi_contents_view.cc
-index fce93f3a13464e03f9848107e92dd27ed1609b3d..bf2d2e377d27c04e046ba4e418504ddd3d5e1b3f 100644
+index fce93f3a13464e03f9848107e92dd27ed1609b3d..35197ad6ebd75aa459495483e41405d072b3fd9c 100644
 --- a/chrome/browser/ui/views/frame/multi_contents_view.cc
 +++ b/chrome/browser/ui/views/frame/multi_contents_view.cc
 @@ -19,6 +19,9 @@
@@ -1951,7 +1978,7 @@ index fce93f3a13464e03f9848107e92dd27ed1609b3d..bf2d2e377d27c04e046ba4e418504ddd
  #include "ui/views/layout/flex_layout_types.h"
  #include "ui/views/layout/layout_types.h"
  #include "ui/views/layout/proposed_layout.h"
-@@ -63,6 +92,504 @@ void MultiContentsView::ContentsSeparators::Reset() {
+@@ -63,6 +92,515 @@ void MultiContentsView::ContentsSeparators::Reset() {
    corner_separator = nullptr;
  }
  
@@ -2198,10 +2225,17 @@ index fce93f3a13464e03f9848107e92dd27ed1609b3d..bf2d2e377d27c04e046ba4e418504ddd
 +      !bg_view->layer() || !bg_view->layer()->AsSolidColor()) {
 +    return;
 +  }
++  if (auto theme = zan::GetFrameThemeForBrowser(browser_view->browser());
++      theme.has_value() && theme->IsTranslucent()) {
++    bg_view->layer()->AsSolidColor()->SetColor(SkColors::kTransparent);
++    bg_view->layer()->SetFillsBoundsOpaquely(false);
++    return;
++  }
 +  if (auto argb = zan::GetFrameColorForBrowser(browser_view->browser())) {
 +    const SkColor c = static_cast<SkColor>(*argb);
 +    if (SkColorGetA(c) == SK_AlphaOPAQUE) {
 +      bg_view->layer()->AsSolidColor()->SetColor(SkColor4f::FromColor(c));
++      bg_view->layer()->SetFillsBoundsOpaquely(true);
 +    }
 +  }
 +}
@@ -2273,11 +2307,14 @@ index fce93f3a13464e03f9848107e92dd27ed1609b3d..bf2d2e377d27c04e046ba4e418504ddd
 +          ? zan::GetFrameThemeForBrowser(browser_view->browser())
 +          : std::nullopt;
 +  const bool zan_inset = IsZanInsetActive(browser_view);
++  const bool is_translucent =
++      frame_theme.has_value() && frame_theme->IsTranslucent();
 +  if (state->frame_backdrop) {
 +    if (frame_theme.has_value()) {
 +      state->frame_backdrop->SetTheme(*frame_theme);
 +    }
-+    const bool want_backdrop = zan_inset && frame_color.has_value() &&
++    const bool want_backdrop = !is_translucent && zan_inset &&
++                               frame_color.has_value() &&
 +                               frame_theme.has_value() &&
 +                               frame_theme->IsTextured();
 +    if (state->frame_backdrop->GetVisible() != want_backdrop) {
@@ -2328,7 +2365,8 @@ index fce93f3a13464e03f9848107e92dd27ed1609b3d..bf2d2e377d27c04e046ba4e418504ddd
 +      .host_hidden_by_route_d = host_hidden_by_route_d,
 +      .active_is_placeholder = zan::IsEmptyPlaceholderTab(active_wc),
 +  };
-+  const bool show_empty_canvas = zan::ShouldShowEmptyCanvasCard(empty_input);
++  const bool show_empty_canvas =
++      !is_translucent && zan::ShouldShowEmptyCanvasCard(empty_input);
 +  const bool show_empty_ntp = zan::ShouldShowEmptyNtpSurface(empty_input);
 +  if (allow_invalidate_layout && show_empty_ntp) {
 +    for (const auto& ccv : containers) {
@@ -2456,7 +2494,7 @@ index fce93f3a13464e03f9848107e92dd27ed1609b3d..bf2d2e377d27c04e046ba4e418504ddd
  MultiContentsView::MultiContentsView(
      BrowserView* browser_view,
      std::unique_ptr<MultiContentsViewDelegate> delegate)
-@@ -77,6 +604,201 @@ MultiContentsView::MultiContentsView(
+@@ -77,6 +615,201 @@ MultiContentsView::MultiContentsView(
  
    background_view_ =
        AddChildView(std::make_unique<MultiContentsBackgroundView>(browser_view));
@@ -2658,7 +2696,7 @@ index fce93f3a13464e03f9848107e92dd27ed1609b3d..bf2d2e377d27c04e046ba4e418504ddd
  
    contents_container_views_.push_back(
        AddChildView(std::make_unique<ContentsContainerView>(browser_view_)));
-@@ -133,6 +855,53 @@ MultiContentsView::MultiContentsView(
+@@ -133,6 +866,53 @@ MultiContentsView::MultiContentsView(
                                   kLensOverlayViewElementId);
    lens_overlay_view->SetVisible(false);
    lens_overlay_view->SetLayoutManager(std::make_unique<views::FillLayout>());
@@ -2712,7 +2750,7 @@ index fce93f3a13464e03f9848107e92dd27ed1609b3d..bf2d2e377d27c04e046ba4e418504ddd
    lens_overlay_view_ = AddChildView(std::move(lens_overlay_view));
  
    for (auto& contents_container_view : contents_container_views_) {
-@@ -183,6 +952,7 @@ MultiContentsView::MultiContentsView(
+@@ -183,6 +963,7 @@ MultiContentsView::MultiContentsView(
  }
  
  MultiContentsView::~MultiContentsView() {
@@ -2720,7 +2758,7 @@ index fce93f3a13464e03f9848107e92dd27ed1609b3d..bf2d2e377d27c04e046ba4e418504ddd
    // Clear the map and vectors before `RemoveAllChildViews()` to avoid having
    // dangling pointers.
    container_focusable_map_.clear();
-@@ -217,18 +987,34 @@ ContentsContainerView* MultiContentsView::GetInactiveContentsContainerView()
+@@ -217,18 +998,34 @@ ContentsContainerView* MultiContentsView::GetInactiveContentsContainerView()
  }
  
  const gfx::RoundedCornersF& MultiContentsView::GetBackgroundRadii() const {
@@ -2758,7 +2796,7 @@ index fce93f3a13464e03f9848107e92dd27ed1609b3d..bf2d2e377d27c04e046ba4e418504ddd
      GetInactiveContentsContainerView()->SetRoundedCorners(
          gfx::RoundedCornersF());
    }
-@@ -438,6 +1224,13 @@ double MultiContentsView::CalculateRatioWithSnapPoints(
+@@ -438,6 +1235,13 @@ double MultiContentsView::CalculateRatioWithSnapPoints(
  
  void MultiContentsView::OnThemeChanged() {
    views::View::OnThemeChanged();
@@ -2772,7 +2810,7 @@ index fce93f3a13464e03f9848107e92dd27ed1609b3d..bf2d2e377d27c04e046ba4e418504ddd
    UpdateContentsBorderAndOverlay();
  }
  
-@@ -507,12 +1300,30 @@ views::ProposedLayout MultiContentsView::CalculateProposedLayout(
+@@ -507,12 +1311,30 @@ views::ProposedLayout MultiContentsView::CalculateProposedLayout(
  
    gfx::Rect available_space = gfx::Rect(width, height);
  
@@ -2805,7 +2843,7 @@ index fce93f3a13464e03f9848107e92dd27ed1609b3d..bf2d2e377d27c04e046ba4e418504ddd
      available_space =
          CalculateDropTargetLayout(available_space, layouts.child_layouts);
    }
-@@ -520,8 +1331,23 @@ views::ProposedLayout MultiContentsView::CalculateProposedLayout(
+@@ -520,8 +1342,23 @@ views::ProposedLayout MultiContentsView::CalculateProposedLayout(
    available_space =
        CalculateSeparatorLayouts(available_space, layouts.child_layouts);
  
@@ -2830,7 +2868,7 @@ index fce93f3a13464e03f9848107e92dd27ed1609b3d..bf2d2e377d27c04e046ba4e418504ddd
    }
    ViewSizes sizes = GetViewSizes(available_space);
  
-@@ -550,6 +1376,73 @@ views::ProposedLayout MultiContentsView::CalculateProposedLayout(
+@@ -550,6 +1387,73 @@ views::ProposedLayout MultiContentsView::CalculateProposedLayout(
    layouts.child_layouts.emplace_back(contents_container_views_[1].get(),
                                       contents_container_views_[1]->GetVisible(),
                                       end_rect);
@@ -2904,7 +2942,7 @@ index fce93f3a13464e03f9848107e92dd27ed1609b3d..bf2d2e377d27c04e046ba4e418504ddd
    layouts.child_layouts.emplace_back(lens_overlay_view_.get(),
                                       lens_overlay_view_->GetVisible(),
                                       gfx::Rect(width, height));
-@@ -561,6 +1454,47 @@ views::ProposedLayout MultiContentsView::CalculateProposedLayout(
+@@ -561,6 +1465,47 @@ views::ProposedLayout MultiContentsView::CalculateProposedLayout(
  void MultiContentsView::BeforeApplyLayout(const views::ProposedLayout& layout) {
    UpdateTopSeparatorLayer(layout);
  
@@ -2952,7 +2990,7 @@ index fce93f3a13464e03f9848107e92dd27ed1609b3d..bf2d2e377d27c04e046ba4e418504ddd
    if (!target_content_bounds_) {
      for (auto& contents : contents_container_views_) {
        contents->SetTargetContentBounds(std::nullopt);
-@@ -635,7 +1569,8 @@ void MultiContentsView::UpdateTopSeparatorLayer(
+@@ -635,7 +1580,8 @@ void MultiContentsView::UpdateTopSeparatorLayer(
  gfx::Rect MultiContentsView::CalculateDropTargetLayout(
      const gfx::Rect& available_space,
      views::ProposedLayout::ChildLayoutList& child_layouts) const {
@@ -2962,7 +3000,7 @@ index fce93f3a13464e03f9848107e92dd27ed1609b3d..bf2d2e377d27c04e046ba4e418504ddd
    if (!drop_target_view_->GetVisible()) {
      child_layouts.emplace_back(drop_target_view_.get(), false, gfx::Rect());
      return available_space;
-@@ -664,6 +1599,21 @@ gfx::Rect MultiContentsView::CalculateDropTargetLayout(
+@@ -664,6 +1610,21 @@ gfx::Rect MultiContentsView::CalculateDropTargetLayout(
    }
    drop_target_bounds.Subtract(remaining_space);
  
@@ -2984,7 +3022,7 @@ index fce93f3a13464e03f9848107e92dd27ed1609b3d..bf2d2e377d27c04e046ba4e418504ddd
    child_layouts.emplace_back(drop_target_view_.get(), true, drop_target_bounds);
    return remaining_space;
  }
-@@ -695,7 +1645,9 @@ gfx::Rect MultiContentsView::CalculateSeparatorLayouts(
+@@ -695,7 +1656,9 @@ gfx::Rect MultiContentsView::CalculateSeparatorLayouts(
        contents_separators_.should_show_top,
        gfx::Rect(available_space.origin(), {width, separator_height}));
  
@@ -2994,7 +3032,7 @@ index fce93f3a13464e03f9848107e92dd27ed1609b3d..bf2d2e377d27c04e046ba4e418504ddd
        drop_target_view_->side() == MultiContentsDropTargetView::DropSide::START;
    const int leading_separator_width =
        should_show_leading
-@@ -706,6 +1658,7 @@ gfx::Rect MultiContentsView::CalculateSeparatorLayouts(
+@@ -706,6 +1669,7 @@ gfx::Rect MultiContentsView::CalculateSeparatorLayouts(
        gfx::Rect(available_space.origin(), {leading_separator_width, height}));
  
    const bool should_show_trailing =
@@ -3002,7 +3040,7 @@ index fce93f3a13464e03f9848107e92dd27ed1609b3d..bf2d2e377d27c04e046ba4e418504ddd
        drop_target_view_->side() == MultiContentsDropTargetView::DropSide::END;
  
    const int trailing_separator_width =
-@@ -812,13 +1765,18 @@ void MultiContentsView::UpdateContentsBorderAndOverlay() {
+@@ -812,13 +1776,18 @@ void MultiContentsView::UpdateContentsBorderAndOverlay() {
    for (auto& contents_container_view : contents_container_views_) {
      const bool is_active =
          contents_container_view->contents_view() == GetActiveContentsView();
@@ -3049,7 +3087,7 @@ index 169aee34fb3855b3e85fc99725013a2259290e08..715da9b8a309313e1f62bb55ca725d1b
        PaintThemeCustomImage(canvas, view, browser_view, theme_choice);
    if (!painted) {
 diff --git a/chrome/browser/ui/views/frame/vertical_tab_strip_region_view.cc b/chrome/browser/ui/views/frame/vertical_tab_strip_region_view.cc
-index 26693c7a06986cd45fac06a51a15de1d3d23ee4c..e698a926fc523aa9b2bac0da90dc4b93c8269654 100644
+index 26693c7a06986cd45fac06a51a15de1d3d23ee4c..a412fffcb5158741d802b1035098975aef536cba 100644
 --- a/chrome/browser/ui/views/frame/vertical_tab_strip_region_view.cc
 +++ b/chrome/browser/ui/views/frame/vertical_tab_strip_region_view.cc
 @@ -39,16 +39,27 @@
@@ -3111,7 +3149,7 @@ index 26693c7a06986cd45fac06a51a15de1d3d23ee4c..e698a926fc523aa9b2bac0da90dc4b93
  #include "ui/views/focus/focus_search.h"
  #include "ui/views/interaction/element_tracker_views.h"
  #include "ui/views/layout/delegating_layout_manager.h"
-@@ -86,26 +107,396 @@
+@@ -86,26 +107,400 @@
  #include "ui/views/view.h"
  #include "ui/views/view_class_properties.h"
  #include "ui/views/view_utils.h"
@@ -3275,16 +3313,20 @@ index 26693c7a06986cd45fac06a51a15de1d3d23ee4c..e698a926fc523aa9b2bac0da90dc4b93
 +    const auto theme = zan::GetFrameThemeForBrowser(browser_view_->browser());
 +    if (auto argb = zan::GetFrameColorForBrowser(browser_view_->browser())) {
 +      const SkColor c = static_cast<SkColor>(*argb);
++      const bool is_translucent =
++          theme.has_value() && theme->IsTranslucent();
 +      const auto make_bg = [&]() -> std::unique_ptr<views::Background> {
-+        if (theme.has_value() && theme->IsTextured()) {
++        if (theme.has_value() && (theme->IsTextured() || is_translucent)) {
 +          return zan::CreateZanFrameThemeBackground(*theme);
 +        }
 +        return views::CreateSolidBackground(c);
 +      };
 +      const auto* shell = static_cast<const zan::ZanShellView*>(
 +          vts_->GetViewByID(zan::kZanShellViewId));
-+      resize_area_->SetBackground(shell && shell->flyout_layout_active()
-+                                      ? nullptr : make_bg());
++      resize_area_->SetBackground(
++          is_translucent || (shell && shell->flyout_layout_active())
++              ? nullptr
++              : make_bg());
 +      resize_area_->SchedulePaint();
 +      if (!zan::IsMemberBrowser(browser_view_->browser())) {
 +        browser_view_->SetBackground(make_bg());
@@ -4526,7 +4568,7 @@ index 493e342e714296ed4114e3354242fb4444cd4b99..a642766a3e52dca3b0ade550bb9bed5d
      return;
    }
 diff --git a/chrome/browser/ui/views/frame/browser_native_widget_mac.mm b/chrome/browser/ui/views/frame/browser_native_widget_mac.mm
-index bb9776e4a89112fdfb8047937d6445dedd111bfc..7d71b0f1ffb5bd315073397845e1a9f8bb3a2965 100644
+index bb9776e4a89112fdfb8047937d6445dedd111bfc..c64e980c9faacbb2a7899bd33f6d989f7654a4d7 100644
 --- a/chrome/browser/ui/views/frame/browser_native_widget_mac.mm
 +++ b/chrome/browser/ui/views/frame/browser_native_widget_mac.mm
 @@ -29,6 +29,7 @@
@@ -4537,18 +4579,19 @@ index bb9776e4a89112fdfb8047937d6445dedd111bfc..7d71b0f1ffb5bd315073397845e1a9f8
  #import "chrome/browser/ui/cocoa/browser_window_command_handler.h"
  #import "chrome/browser/ui/cocoa/chrome_command_dispatcher_delegate.h"
  #import "chrome/browser/ui/cocoa/touchbar/browser_window_touch_bar_controller.h"
-@@ -48,6 +49,7 @@
+@@ -48,6 +49,8 @@
  #include "chrome/browser/ui/views/frame/glass_frame_service.h"
  #include "chrome/browser/ui/views/web_apps/frame_toolbar/web_app_frame_toolbar_utils.h"
  #include "chrome/browser/ui/web_applications/app_browser_controller.h"
 +#include "chrome/browser/ui/zan/zan_hooks.h"
++#include "chrome/browser/ui/zan/zan_window_backdrop.h"
  #include "chrome/common/pref_names.h"
  #include "chrome/grit/generated_resources.h"
  #include "components/bookmarks/common/bookmark_pref_names.h"
-@@ -130,6 +132,29 @@ bool ShouldHandleKeyboardEvent(const input::NativeWebKeyboardEvent& event) {
+@@ -130,6 +133,29 @@ bool ShouldHandleKeyboardEvent(const input::NativeWebKeyboardEvent& event) {
    return std::clamp(opacity, 0.0, 1.0);
  }
-
+ 
 +bool UsesZanSidebarShortcut() {
 +  return AcceleratorsCocoa::GetInstance()->GetAcceleratorForCommand(
 +      IDC_TOGGLE_VERTICAL_TABS) != nullptr;
@@ -4575,7 +4618,35 @@ index bb9776e4a89112fdfb8047937d6445dedd111bfc..7d71b0f1ffb5bd315073397845e1a9f8
  bool IsCommandTriggeredFromMacMenu(NSInteger parent_menu_tag, int command_id) {
    NSEvent* current_event = [NSApp currentEvent];
    const bool is_mouse_click =
-@@ -559,6 +584,20 @@ - (NSTouchBar*)makeTouchBar {
+@@ -357,12 +383,17 @@ - (NSTouchBar*)makeTouchBar {
+ 
+ void BrowserNativeWidgetMac::OnWindowFullscreenTransitionStart() {
+   if (browser_view_) {
++    zan::SyncWindowBackdrop(browser_view_->browser(), /*is_fullscreen=*/true);
+     browser_view_->FullscreenStateChanging();
+   }
+ }
+ 
+ void BrowserNativeWidgetMac::OnWindowFullscreenTransitionComplete() {
+   if (browser_view_) {
++    if (GetWidget()) {
++      zan::SyncWindowBackdrop(browser_view_->browser(),
++                              GetWidget()->IsFullscreen());
++    }
+     browser_view_->FullscreenStateChanged();
+   }
+ }
+@@ -380,6 +411,9 @@ - (NSTouchBar*)makeTouchBar {
+ }
+ 
+ void BrowserNativeWidgetMac::OnWidgetDestroyed(views::Widget* widget) {
++  if (browser_view_) {
++    zan::DetachWindowBackdrop(browser_view_->browser());
++  }
+   widget->RemoveObserver(this);
+   CHECK(browser_view_);
+   if (UsesRemoteCocoaApplicationHost(browser_view_->browser())) {
+@@ -559,6 +593,20 @@ - (NSTouchBar*)makeTouchBar {
        break;
      }
      case IDC_TOGGLE_VERTICAL_TABS: {
@@ -4596,10 +4667,10 @@ index bb9776e4a89112fdfb8047937d6445dedd111bfc..7d71b0f1ffb5bd315073397845e1a9f8
        // TODO(crbug.com/475222200): When in immersive, swapping between tab
        // strip types create duplicate tab strips. Until that is resolved,
        // disable the ability to swap between tab strips while in immersive.
-@@ -647,6 +686,12 @@ - (NSTouchBar*)makeTouchBar {
+@@ -647,6 +695,12 @@ - (NSTouchBar*)makeTouchBar {
        return false;
      }
-
+ 
 +    // Use the menu-resolved command (including user remappings) before
 +    // page shortcuts, after keyboard lock and suspended shortcut handling.
 +    if (command == IDC_TOGGLE_VERTICAL_TABS && UsesZanSidebarShortcut()) {
@@ -4609,9 +4680,9 @@ index bb9776e4a89112fdfb8047937d6445dedd111bfc..7d71b0f1ffb5bd315073397845e1a9f8
      // If a command is reserved, then we also have it bypass the main menu.
      // This is based on the rough approximation that reserved commands are
      // also the ones that we want to be quickly repeatable.
-@@ -683,6 +728,11 @@ - (NSTouchBar*)makeTouchBar {
+@@ -683,6 +737,11 @@ - (NSTouchBar*)makeTouchBar {
    BrowserWindowInterface* browser = browser_view_->browser();
-
+ 
    if (command == IDC_TOGGLE_VERTICAL_TABS) {
 +    if (UsesZanSidebarShortcut()) {
 +      // A missing shell handler must never switch the native tab strip mode.
@@ -4621,6 +4692,17 @@ index bb9776e4a89112fdfb8047937d6445dedd111bfc..7d71b0f1ffb5bd315073397845e1a9f8
      if (auto* controller =
              tabs::VerticalTabStripStateController::From(browser)) {
        const bool is_vertical = !controller->ShouldDisplayVerticalTabs();
+@@ -806,6 +865,10 @@ - (NSTouchBar*)makeTouchBar {
+ 
+ void BrowserNativeWidgetMac::OnWidgetInitDone() {
+   NativeWidgetMac::OnWidgetInitDone();
++  if (browser_view_ && GetWidget() && GetNSWindowHost()) {
++    zan::AttachWindowBackdrop(browser_view_->browser(), GetWidget(),
++                              GetNSWindowHost());
++  }
+   if (!GetWidget()->HasObserver(this)) {
+     GetWidget()->AddObserver(this);
+   }
 diff --git a/chrome/browser/ui/views/tabs/common/pinned_tab_container_view_vertical_layout.cc b/chrome/browser/ui/views/tabs/common/pinned_tab_container_view_vertical_layout.cc
 index b026f1a7665e855b8b97137e9c427e435b6a9d14..9f6188f5836d2943c860f8546278f2f69246f674 100644
 --- a/chrome/browser/ui/views/tabs/common/pinned_tab_container_view_vertical_layout.cc
@@ -4751,3 +4833,25 @@ index b026f1a7665e855b8b97137e9c427e435b6a9d14..9f6188f5836d2943c860f8546278f2f6
        gfx::Size(size_bounds.width().value_or(total_width), total_height);
    return layouts;
  }
+diff --git a/chrome/browser/ui/views/frame/browser_frame_view_mac.mm b/chrome/browser/ui/views/frame/browser_frame_view_mac.mm
+index 0a99f10090086de7d7cacc8f1da978311a390532..c29fd905a2bb6fabbdcaf5dd5b56b00f02bc0930 100644
+--- a/chrome/browser/ui/views/frame/browser_frame_view_mac.mm
++++ b/chrome/browser/ui/views/frame/browser_frame_view_mac.mm
+@@ -3,6 +3,7 @@
+ // found in the LICENSE file.
+ 
+ #include "chrome/browser/ui/views/frame/browser_frame_view_mac.h"
++#include "chrome/browser/ui/zan/zan_window_backdrop.h"
+ 
+ #include <algorithm>
+ #include <vector>
+@@ -513,7 +514,8 @@ FullscreenToolbarStyle GetUserPreferredToolbarStyle(bool always_show) {
+     return;
+   }
+ 
+-  if (is_glass_frame_eligible_) {
++  if (is_glass_frame_eligible_ ||
++      zan::IsWindowBackdropTranslucent(GetBrowserView()->browser())) {
+     // In glass mode, painting to frame color happens in the opaque background
+     // view instead.
+     return;

@@ -39,6 +39,7 @@ fn lz_sample_state(dark : Bool, is_mac~ : Bool = true, lead~ : Double = 0.0, tra
     loading: false,
     dark,
     is_mac,
+    window_translucent: false,
     leading_caption_inset: lead,
     trailing_caption_inset: trail,
     profile_name: "Default",
@@ -725,6 +726,14 @@ test "little_zan_bar: the bar lies on the target Space's frame and tells the hos
   debug_assert(frames[1].contains("\"dark\":true") && frames[1].contains("\"grain\":0.3"), "payload carries appearance and grain: \{frames[1]}")
   debug_assert(t.contrast_faults().length() == 0, "themed dark frame contrast: \{t.contrast_faults().join("; ")}")
   lz_assert_zero_hz(t, "themed frame at rest")
+
+  // Translucent window: setFrameColor includes translucent:true + alpha and bar ground turns transparent.
+  st.set(LittleZanState::{ ..st.untracked(), window_translucent: true })
+  t.draw()
+  let f_tr = little_zan_frame(st.untracked())
+  debug_assert(f_tr.translucent, "translucent frame flag set")
+  debug_assert(frames.length() == 3 && frames[2].contains("\"translucent\":true") && frames[2].contains("\"alpha\":"), "emits translucent payload: \{frames[2]}")
+  lz_assert_zero_hz(t, "translucent themed frame at rest")
 }
 
 test "little_zan_bar: a pill breathes under the domain while the page loads, the domain rising for it, and the bar idles at 0 Hz after" {

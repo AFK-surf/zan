@@ -195,6 +195,19 @@ void PaintZanFrameTheme(gfx::Canvas* canvas,
       static_cast<SkScalar>(paint_rect.width()),
       static_cast<SkScalar>(paint_rect.height()));
 
+  // Translucent Paper lets the native OS backdrop (macOS vibrancy / Win11
+  // Acrylic) shine directly through: clear in light mode, 40% black scrim in
+  // dark mode (matching Zen).
+  if (spec.IsTranslucent() && spec.paper) {
+    if (spec.dark) {
+      cc::PaintFlags flags;
+      flags.setStyle(cc::PaintFlags::kFill_Style);
+      flags.setColor(SkColorSetARGB(0x66, 0, 0, 0));
+      sk_canvas->drawRect(dst_rect, flags);
+    }
+    return;
+  }
+
   const float win_w = static_cast<float>(
       std::max(1, window_size.width() > 0 ? window_size.width()
                                           : paint_rect.width()));
@@ -203,29 +216,39 @@ void PaintZanFrameTheme(gfx::Canvas* canvas,
                                            : paint_rect.height()));
 
   FrameThemeImageCache& cache = FrameThemeImageCache::Get();
+  const float base_alpha =
+      spec.IsTranslucent() ? static_cast<float>(Clamp01(spec.alpha)) : 1.0f;
 
   // 1. Base gradient or solid fill in full-window coordinates.
-  if (spec.HasGradient()) {
-    const cc::PaintImage& grad_img =
-        spec.paper ? cache.GetPaperGradient(spec.dark)
-                   : cache.GetCustomGradient(spec);
-    SkMatrix grad_matrix;
-    grad_matrix.setScaleTranslate(
-        win_w / static_cast<float>(kFrameThemeGradientWidth),
-        win_h / static_cast<float>(kFrameThemeGradientHeight),
-        static_cast<float>(-origin_in_window.x()),
-        static_cast<float>(-origin_in_window.y()));
-    cc::PaintFlags flags;
-    flags.setStyle(cc::PaintFlags::kFill_Style);
-    flags.setFilterQuality(cc::PaintFlags::FilterQuality::kLow);
-    flags.setShader(cc::PaintShader::MakeImage(
-        grad_img, SkTileMode::kClamp, SkTileMode::kClamp, &grad_matrix));
-    sk_canvas->drawRect(dst_rect, flags);
-  } else {
-    cc::PaintFlags flags;
-    flags.setStyle(cc::PaintFlags::kFill_Style);
-    flags.setColor(static_cast<SkColor>(spec.solid_argb));
-    sk_canvas->drawRect(dst_rect, flags);
+  if (base_alpha > 0.0f) {
+    if (spec.HasGradient()) {
+      const cc::PaintImage& grad_img =
+          spec.paper ? cache.GetPaperGradient(spec.dark)
+                     : cache.GetCustomGradient(spec);
+      SkMatrix grad_matrix;
+      grad_matrix.setScaleTranslate(
+          win_w / static_cast<float>(kFrameThemeGradientWidth),
+          win_h / static_cast<float>(kFrameThemeGradientHeight),
+          static_cast<float>(-origin_in_window.x()),
+          static_cast<float>(-origin_in_window.y()));
+      cc::PaintFlags flags;
+      flags.setStyle(cc::PaintFlags::kFill_Style);
+      flags.setFilterQuality(cc::PaintFlags::FilterQuality::kLow);
+      if (base_alpha < 1.0f) {
+        flags.setAlphaf(base_alpha);
+      }
+      flags.setShader(cc::PaintShader::MakeImage(
+          grad_img, SkTileMode::kClamp, SkTileMode::kClamp, &grad_matrix));
+      sk_canvas->drawRect(dst_rect, flags);
+    } else {
+      cc::PaintFlags flags;
+      flags.setStyle(cc::PaintFlags::kFill_Style);
+      flags.setColor(static_cast<SkColor>(spec.solid_argb));
+      if (base_alpha < 1.0f) {
+        flags.setAlphaf(base_alpha);
+      }
+      sk_canvas->drawRect(dst_rect, flags);
+    }
   }
 
   // 2. Phase-aligned repeating grain texture in full-window coordinates.
@@ -280,6 +303,9 @@ void ZanFrameBackdropView::SetTheme(const FrameThemeSpec& spec) {
     return;
   }
   theme_ = spec;
+  if (layer()) {
+    layer()->SetFillsBoundsOpaquely(!spec.IsTranslucent());
+  }
   has_painted_ = false;
   if (GetVisible()) {
     SchedulePaint();

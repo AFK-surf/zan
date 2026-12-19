@@ -3346,13 +3346,26 @@ namespace present {
 namespace zan { using namespace ::zan; }
 ''' + WIN_FLYOUT_TYPES + r'''
 namespace base {
+struct Location {};
 struct DictValue {
   DictValue Clone() const { return {}; }
   void Set(const char*, int) {}
 };
 std::optional<std::string> WriteJson(const DictValue&) { return "{}"; }
+template <class F, class T>
+std::function<void()> BindOnce(F, T) { return [] {}; }
+struct SingleThreadTaskRunner {
+  static SingleThreadTaskRunner* GetCurrentDefault() {
+    static SingleThreadTaskRunner runner;
+    return &runner;
+  }
+  void PostTask(Location, std::function<void()>) {}
+};
 ''' + stubs.BASE_WEAK_PTR + r'''
 }  // namespace base
+#ifndef FROM_HERE
+#define FROM_HERE base::Location{}
+#endif
 
 struct MockRgn { bool coverage = false; };
 using HRGN = MockRgn*;

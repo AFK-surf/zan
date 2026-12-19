@@ -452,3 +452,86 @@ test "space swipe: Paper <-> Tinted blends host setFrameColor stops and cleans u
     debug_assert(shell_ui::space_swipe_theme_of("w-swipe-paper") is None, "dispose clears active swipe state")
   })
 }
+
+test "windowTranslucent: docked sidebar/NTP/TopToolbar stay clear, flyout and Private stay opaque, setFrameColor emits alpha" {
+  with_zan_test_globals(fn() {
+    // 1. Alpha curve matches Zen: 0.35 + 0.65 * i^2.
+    debug_assert((shell_ui::shell_theme_window_alpha(0.0) - 0.35).abs() < 0.001, "alpha(0.0) == 0.35")
+    debug_assert((shell_ui::shell_theme_window_alpha(0.25) - 0.390625).abs() < 0.001, "alpha(0.25) ~= 0.391")
+    debug_assert((shell_ui::shell_theme_window_alpha(0.40) - 0.454).abs() < 0.001, "alpha(0.40) ~= 0.454")
+    debug_assert((shell_ui::shell_theme_window_alpha(1.0) - 1.0).abs() < 0.001, "alpha(1.0) == 1.0")
+
+    // 2. Docked sidebar with windowTranslucent=true emits translucent:true + alpha and paints transparent root ground.
+    let blue_theme = "{\"points\":[{\"x\":0.2,\"y\":0.3,\"color\":\"#3B82F6\"}],\"mode\":\"light\",\"grain\":0.0,\"intensity\":0.4}"
+    let mk_snap = fn(translucent : Bool, pres : String, otr : Bool) -> String {
+      let tr_s = if translucent { "true" } else { "false" }
+      let otr_s = if otr { "true" } else { "false" }
+      "{\"windowId\":\"w-tr\",\"darkMode\":false,\"windowTranslucent\":" + tr_s +
+        ",\"isOffTheRecord\":" + otr_s + ",\"sidebarPresentation\":\"" + pres + "\"" +
+        ",\"activeProfileId\":\"Default\",\"activeSpaceId\":\"spBlue\",\"activeTabId\":1" +
+        ",\"activeIsPlaceholder\":false,\"activeUrl\":\"https://example.com\"" +
+        ",\"spaces\":[{\"id\":\"spBlue\",\"name\":\"Blue\",\"profileId\":\"Default\",\"theme\":" + blue_theme + "}]" +
+        ",\"profiles\":[{\"id\":\"Default\",\"name\":\"Personal\",\"active\":true}]" +
+        ",\"tabs\":[{\"id\":1,\"title\":\"Example\",\"url\":\"https://example.com\",\"spaceId\":\"spBlue\"}]}"
+    }
+    let has_opaque_bg = fn(tester : ui::Tester, w : Double, h : Double) -> Bool {
+      for d in tester.drawn() {
+        if d.w == w && d.h == h && (d.ground & 0xFFL) == 0xFFL { return true }
+      }
+      false
+    }
+    lg::set_dark(Some(false))
+    let frames : Array[String] = []
+    let store = SidebarStore::new(7399, fn(m, payload) {
+      if m == "setFrameColor" { frames.push(payload) }
+    }, fn(_, _, _, _) { () })
+    let t = ui::Tester::tree(fn(root) { build_sidebar_view(root, store) }, w=240.0, h=720.0, theme=lg::ui_theme)
+    store.apply_snapshot(parse_snapshot_json(mk_snap(true, "pinned", false)))
+    t.run_for(100.0)
+    let f_tr = frames[frames.length() - 1]
+    debug_assert(f_tr.contains("\"translucent\":true") && f_tr.contains("\"alpha\":0.454"),
+      "docked translucent sidebar emits translucent:true and alpha:0.454: \{f_tr}")
+    debug_assert(!has_opaque_bg(t, 240.0, 720.0), "docked translucent sidebar root ground must be transparent")
+
+    // 3. Floating flyout (sidebar_open=false) keeps opaque card ground so page underneath never bleeds through.
+    store.apply_snapshot(parse_snapshot_json(mk_snap(true, "floating", false)))
+    t.run_for(100.0)
+    debug_assert(has_opaque_bg(t, 240.0, 720.0), "floating flyout sidebar must remain opaque")
+
+    // 4. Private window receives windowTranslucent=false from host single source of truth.
+    store.apply_snapshot(parse_snapshot_json(mk_snap(false, "pinned", true)))
+    t.run_for(100.0)
+    let f_priv = frames[frames.length() - 1]
+    debug_assert(!f_priv.contains("\"translucent\":true"), "private window must not emit translucent:true: \{f_priv}")
+    debug_assert(has_opaque_bg(t, 240.0, 720.0), "private window sidebar must remain opaque")
+
+    // 5. Disabling windowTranslucent falls back cleanly to solid material without translucent field.
+    store.apply_snapshot(parse_snapshot_json(mk_snap(false, "pinned", false)))
+    t.run_for(100.0)
+    let f_op = frames[frames.length() - 1]
+    debug_assert(!f_op.contains("\"translucent\":true"), "opaque fallback must omit translucent:true: \{f_op}")
+    debug_assert(has_opaque_bg(t, 240.0, 720.0), "opaque fallback sidebar must be opaque")
+    t.dispose()
+
+    // 6. TopToolbar decodes windowTranslucent and keeps Private opaque.
+    let tt_tr = parse_top_toolbar_json("{\"url\":\"https://example.com\",\"windowTranslucent\":true,\"isOffTheRecord\":false}").unwrap_or(shell_ui::TopToolbarState::empty())
+    debug_assert(tt_tr.window_translucent, "top toolbar decodes windowTranslucent=true")
+    let tb_sig = signals::signal(tt_tr)
+    let tb_t = ui::Tester::tree(fn(root) { build_top_toolbar_surface(root, tb_sig, fn(_, _) { () }) }, w=960.0, h=40.0, theme=lg::ui_theme)
+    tb_t.draw()
+    debug_assert(!has_opaque_bg(tb_t, 960.0, 40.0), "translucent top toolbar root ground must be transparent")
+    tb_sig.set(shell_ui::TopToolbarState::{ ..tt_tr, is_private: true, window_translucent: false })
+    tb_t.draw()
+    debug_assert(has_opaque_bg(tb_t, 960.0, 40.0), "private top toolbar stays opaque")
+    tb_t.dispose()
+
+    // 7. Dark Paper <-> Tinted Space translucent transition keeps alpha >= 0.40 (no brightness dip at midpoint).
+    let dark_mid = shell_ui::shell_frame_theme_payload_blended(
+      [0x3A58C8FFL], 0.5, true, 0.0, translucent=true, alpha=0.45)
+    debug_assert(dark_mid.contains("\"translucent\":true"), "dark blended payload stays translucent: \{dark_mid}")
+    debug_assert(dark_mid.contains("\"alpha\":0.425"), "dark Paper<->Tinted midpoint alpha interpolates toward 0.40 scrim: \{dark_mid}")
+    let light_mid = shell_ui::shell_frame_theme_payload_blended(
+      [0x3A58C8FFL], 0.5, false, 0.0, translucent=true, alpha=0.45)
+    debug_assert(light_mid.contains("\"alpha\":0.225"), "light Paper<->Tinted midpoint alpha fades toward 0.0: \{light_mid}")
+  })
+}

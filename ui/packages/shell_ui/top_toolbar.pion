@@ -62,6 +62,7 @@ pub struct TopToolbarState {
   pub paper_noise : Bool
   pub is_paper : Bool
   pub is_private : Bool
+  pub window_translucent : Bool
   pub window_w : Double
   pub window_h : Double
   pub origin_x : Double
@@ -79,7 +80,7 @@ pub fn TopToolbarState::empty() -> TopToolbarState {
     sidebar_visible: true, dark: false, is_mac: proto::keys_are_macos(ui::platform()),
     leading_caption_inset: 0.0, trailing_caption_inset: 0.0, leading_seam_inset: 0.0,
     space_theme: proto::space_theme_unset(), frame_resolved: false, frame_bg: 0L,
-    paper_noise: true, is_paper: true, is_private: false,
+    paper_noise: true, is_paper: true, is_private: false, window_translucent: false,
     window_w: 0.0, window_h: 0.0, origin_x: 0.0, origin_y: 0.0,
     favicon_scope: "", extensions: [], split_active: false, split_count: 0,
   }
@@ -404,6 +405,7 @@ fn build_top_toolbar_ground(
   paper_noise_s : signals::Signal[Bool],
   grain_alpha_s : signals::Signal[Double],
   frame_geom_s : signals::Signal[(Double, Double, Double, Double)],
+  translucent~ : () -> Bool = fn() { false },
 ) -> Unit {
   let stops = fn() -> Array[Int64] { stops_s.get() }
   let paper = fn() -> Bool { paper_s.get() }
@@ -416,7 +418,9 @@ fn build_top_toolbar_ground(
   }
   let full_origin = fn() -> (Double, Double) { let (ox, oy, _, _) = full_frame(); (ox, oy) }
   let full_size = fn() -> (Double, Double) { let (_, _, fw, fh) = full_frame(); (fw, fh) }
-  let _ = root.box(fn(layer : view::View) -> Unit {
+  root.show(fn() { !translucent() }, at_once=true, fn(host : view::View) -> Unit {
+    let _ = host.over(true).points(false)
+    let _ = host.box(fn(layer : view::View) -> Unit {
     let _ = layer.over(true).points(false).clips(true)
     let _ = layer.box(fn(canvas : view::View) -> Unit {
       let _ = canvas.over(true).points(false).width(fn() { Some(full_size().0) }).height(fn() { Some(full_size().1) })
@@ -448,6 +452,7 @@ fn build_top_toolbar_ground(
     })
     layer.show(fn() { !paper() && paper_noise_s.get() && grain_alpha_s.get() > 0.0 }, at_once=true, fn(gr : view::View) {
       st_grain_tiles(gr, size, fn() { grain_alpha_s.get() }, origin=full_origin)
+    })
     })
   })
 }
@@ -705,6 +710,7 @@ pub fn build_top_toolbar(
   let stops_s = signals::signal(top_toolbar_frame_stops(s0))
   let paper_s = signals::signal(top_toolbar_uses_paper(s0))
   let paper_noise_s = signals::signal(s0.paper_noise)
+  let translucent_s = signals::signal(s0.window_translucent)
   let grain_alpha_s = signals::signal(shell_grain_alpha(s0.space_theme.grain))
   let frame_geom_s = signals::signal((s0.origin_x, s0.origin_y, s0.window_w, s0.window_h))
   let tab_key_s = signals::signal(top_toolbar_tab_key(s0))
@@ -725,6 +731,8 @@ pub fn build_top_toolbar(
     let st = top_toolbar_frame_stops(s); if stops_s.untracked() != st { stops_s.set(st) }
     let pp = top_toolbar_uses_paper(s); if paper_s.untracked() != pp { paper_s.set(pp) }
     if paper_noise_s.untracked() != s.paper_noise { paper_noise_s.set(s.paper_noise) }
+    let tr = s.window_translucent
+    if translucent_s.untracked() != tr { translucent_s.set(tr) }
     let ga = shell_grain_alpha(s.space_theme.grain); if grain_alpha_s.untracked() != ga { grain_alpha_s.set(ga) }
     let fg = (s.origin_x, s.origin_y, s.window_w, s.window_h); if frame_geom_s.untracked() != fg { frame_geom_s.set(fg) }
     let tk = top_toolbar_tab_key(s); if tab_key_s.untracked() != tk { tab_key_s.set(tk) }
@@ -743,8 +751,8 @@ pub fn build_top_toolbar(
   }, at_start=false)
 
   lg::provide_dark_by(root, fn() { Some(th.dark.get()) })
-  let _ = root.fill().ground(fn() { stops_s.get()[0] }).clips(true)
-  build_top_toolbar_ground(root, stops_s, paper_s, th.dark, paper_noise_s, grain_alpha_s, frame_geom_s)
+  let _ = root.fill().ground(fn() { if translucent_s.get() { 0x00000000L } else { stops_s.get()[0] } }).clips(true)
+  build_top_toolbar_ground(root, stops_s, paper_s, th.dark, paper_noise_s, grain_alpha_s, frame_geom_s, translucent=fn() { translucent_s.get() })
 
   let layout_c = signals::computed(fn(_prev) -> TopToolbarLayout {
     let (sb_vis, lead, trail, seam, ext_len) = layout_inputs_s.get()

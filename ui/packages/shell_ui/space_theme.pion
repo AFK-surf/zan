@@ -355,9 +355,32 @@ pub fn shell_space_frame_stops(model : ShellModel) -> Array[Int64] {
   st_stops_of(shell_space_theme(model), model.dark())
 }
 
+///| Window-level tint opacity for a Space theme's intensity (0..1) over native OS
+///| translucency (macOS vibrancy / Win11 Acrylic), matching Zen's curve:
+///| `0.35 + 0.65 * i^2` (default 0.25 -> ~0.39, preset 0.40 -> ~0.45, 1.0 -> 1.0).
+pub fn shell_theme_window_alpha(intensity : Double) -> Double {
+  let i = if intensity <= 0.0 { 0.0 } else if intensity >= 1.0 { 1.0 } else { intensity }
+  0.35 + 0.65 * i * i
+}
+
+///| Active Space's translucent window tint opacity (1.0 in Private windows).
+pub fn shell_space_window_alpha(model : ShellModel) -> Double {
+  if shell_private_on() { return 1.0 }
+  shell_theme_window_alpha(shell_space_theme(model).intensity)
+}
+
 ///| What a surface tells its host with `setFrameColor` (zan_frame_theme_policy.h `MakeFrameThemeSpec`): the frame's
 ///| ground color, its stops as 0xRRGGBB, whether it is the Paper, its appearance and its grain.
-pub fn shell_frame_theme_payload(stops : Array[Int64], paper : Bool, dark : Bool, grain : Double) -> String {
+///| When `translucent` is true, also reports `"translucent":true,"alpha":<0..1>` so the host paints a single
+///| semi-transparent tint layer over the native OS backdrop.
+pub fn shell_frame_theme_payload(
+  stops : Array[Int64],
+  paper : Bool,
+  dark : Bool,
+  grain : Double,
+  translucent~ : Bool = false,
+  alpha~ : Double = 1.0,
+) -> String {
   let rgba = if stops.length() > 0 { stops[0] } else { 0xEDEDEFFFL }
   let r = ((rgba >> 24) & 0xFFL).to_int()
   let g = ((rgba >> 16) & 0xFFL).to_int()
@@ -370,7 +393,12 @@ pub fn shell_frame_theme_payload(stops : Array[Int64], paper : Bool, dark : Bool
   let stops_json = stop_parts.join(",")
   let paper_s = if paper { "true" } else { "false" }
   let dark_s = if dark { "true" } else { "false" }
-  "{\"r\":\{r},\"g\":\{g},\"b\":\{b},\"paper\":\{paper_s},\"dark\":\{dark_s},\"grain\":\{grain_q},\"stops\":[\{stops_json}]}"
+  if translucent {
+    let alpha_q = (if alpha <= 0.0 { 0.0 } else if alpha >= 1.0 { 1.0 } else { alpha } * 1000.0).round() / 1000.0
+    "{\"r\":\{r},\"g\":\{g},\"b\":\{b},\"paper\":\{paper_s},\"dark\":\{dark_s},\"grain\":\{grain_q},\"stops\":[\{stops_json}],\"translucent\":true,\"alpha\":\{alpha_q}}"
+  } else {
+    "{\"r\":\{r},\"g\":\{g},\"b\":\{b},\"paper\":\{paper_s},\"dark\":\{dark_s},\"grain\":\{grain_q},\"stops\":[\{stops_json}]}"
+  }
 }
 
 ///| The frame's color stops for Space `sid` of `model`'s as kept (no live edit or draft): a Space swept to beside the
@@ -443,12 +471,22 @@ pub fn shell_frame_theme_payload_blended(
   paper_alpha : Double,
   dark : Bool,
   grain : Double,
+  translucent~ : Bool = false,
+  alpha~ : Double = 1.0,
 ) -> String {
   if paper_alpha >= 0.999 {
-    return shell_frame_theme_payload(stops, true, dark, 0.0)
+    return shell_frame_theme_payload(stops, true, dark, 0.0, translucent=translucent, alpha=alpha)
   }
   if paper_alpha <= 0.001 {
-    return shell_frame_theme_payload(stops, false, dark, grain)
+    return shell_frame_theme_payload(stops, false, dark, grain, translucent=translucent, alpha=alpha)
+  }
+  if translucent {
+    if dark {
+      let mixed = st_mix_stops(stops, [0x000000FFL], paper_alpha)
+      let blended_alpha = alpha * (1.0 - paper_alpha) + 0.40 * paper_alpha
+      return shell_frame_theme_payload(mixed, false, dark, grain, translucent=true, alpha=blended_alpha)
+    }
+    return shell_frame_theme_payload(stops, false, dark, grain, translucent=true, alpha=alpha * (1.0 - paper_alpha))
   }
   let (warm, cool) = sidebar_paper_colors(dark)
   let mixed = st_mix_stops(stops, [warm, cool], paper_alpha)
@@ -791,6 +829,7 @@ pub fn build_space_theme_ground(
   paper_alpha~ : Option[() -> Double] = None,
   grain_by~ : Option[() -> Double] = None,
   window_frame~ : Option[() -> (Double, Double, Double, Double)] = None,
+  translucent~ : () -> Bool = fn() { false },
 ) -> Unit {
   let stops = match stops_by {
     Some(f) => f
@@ -817,7 +856,9 @@ pub fn build_space_theme_ground(
     let (_, _, fw, fh) = full_frame()
     (fw, fh)
   }
-  let _ = root.box(fn(layer : view::View) -> Unit {
+  root.show(fn() { !translucent() }, at_once=true, fn(host : view::View) -> Unit {
+    let _ = host.over(view::Live::Is(true)).points(view::Live::Is(false))
+    let _ = host.box(fn(layer : view::View) -> Unit {
     let _ = layer.over(view::Live::Is(true)).points(view::Live::Is(false)).clips(view::Live::Is(true))
     let _ = layer.box(fn(canvas : view::View) -> Unit {
       let _ = canvas
@@ -889,6 +930,7 @@ pub fn build_space_theme_ground(
     }
     layer.show(fn() { paper_a() < 0.999 && grain_a() > 0.001 }, fn(gr : view::View) {
       st_grain_tiles(gr, size, grain_a, origin=full_origin)
+    })
     })
   })
 }

@@ -104,6 +104,7 @@ pub struct LittleZanState {
   pub loading : Bool
   pub dark : Bool
   pub is_mac : Bool
+  pub window_translucent : Bool
   pub leading_caption_inset : Double
   pub trailing_caption_inset : Double
   pub profile_name : String
@@ -171,7 +172,7 @@ let LITTLE_ZAN_ACTIONS_MIN_AVAIL : Double = 48.0
 
 pub fn LittleZanState::empty() -> LittleZanState {
   LittleZanState::{
-    url: "", host: "", title: "", loading: false, dark: false, is_mac: true,
+    url: "", host: "", title: "", loading: false, dark: false, is_mac: true, window_translucent: false,
     leading_caption_inset: 0.0, trailing_caption_inset: 0.0,
     profile_name: "Default", target_space_id: "", menu_close_seq: 0, spaces: [], window_h: 0.0,
     can_edit_url: false, omnibox_seq: 0, omnibox_query: "", omnibox_matches: [],
@@ -187,6 +188,8 @@ pub struct LittleZanFrame {
   pub paper : Bool
   pub dark : Bool
   pub grain : Double
+  pub translucent : Bool
+  pub alpha : Double
 }
 
 pub fn little_zan_frame(s : LittleZanState) -> LittleZanFrame {
@@ -198,7 +201,9 @@ pub fn little_zan_frame(s : LittleZanState) -> LittleZanFrame {
     proto::SpaceThemeMode::Dark => true
     proto::SpaceThemeMode::Auto => s.dark
   }
-  LittleZanFrame::{ stops: st_stops_of(theme, dark), paper: space_item_uses_paper(item), dark, grain: theme.grain }
+  let translucent = s.window_translucent
+  let alpha = if translucent { shell_theme_window_alpha(theme.intensity) } else { 1.0 }
+  LittleZanFrame::{ stops: st_stops_of(theme, dark), paper: space_item_uses_paper(item), dark, grain: theme.grain, translucent, alpha }
 }
 
 pub fn little_zan_pill_bg(dark : Bool) -> Int64 { if dark { 0x2C2E33FFL } else { 0xFFFFFFFFL } }
@@ -616,12 +621,13 @@ pub fn build_little_zan_bar(
   let paper_s = signals::signal(f0.paper)
   let dark_s = signals::signal(f0.dark)
   dark_s.set_broadcast(true)
+  let translucent_s = signals::signal(f0.translucent)
   let grain_alpha_s = signals::signal(shell_grain_alpha(f0.grain))
   let grain_on_s = signals::signal(true)
   let frame_geom_s = signals::signal((0.0, 0.0, 0.0, state.untracked().window_h))
   let frame_told : signals::Ref[String] = ui::ref_new("")
   let tell_frame = fn(f : LittleZanFrame) -> Unit {
-    let payload = shell_frame_theme_payload(f.stops, f.paper, f.dark, f.grain)
+    let payload = shell_frame_theme_payload(f.stops, f.paper, f.dark, f.grain, translucent=f.translucent, alpha=f.alpha)
     if payload != frame_told.v {
       frame_told.v = payload
       (cb.on_frame)(payload)
@@ -633,6 +639,7 @@ pub fn build_little_zan_bar(
     if stops_s.untracked() != f.stops { stops_s.set(f.stops) }
     if paper_s.untracked() != f.paper { paper_s.set(f.paper) }
     if dark_s.untracked() != f.dark { dark_s.set(f.dark) }
+    if translucent_s.untracked() != f.translucent { translucent_s.set(f.translucent) }
     let ga = shell_grain_alpha(f.grain)
     if grain_alpha_s.untracked() != ga { grain_alpha_s.set(ga) }
     let fg = (0.0, 0.0, 0.0, wh)
@@ -895,9 +902,9 @@ pub fn build_little_zan_bar(
   // Top 41pt bar on the Space's frame.
   let _ = root.box(fn(bar : view::View) -> Unit {
     let _ = bar.fills_across(true).height(LITTLE_ZAN_BAR_H).rigid()
-      .ground(view::Live::By(fn() { stops_s.get()[0] }))
+      .ground(view::Live::By(fn() { if translucent_s.get() { 0x00000000L } else { stops_s.get()[0] } }))
       .moves_window(true)
-    build_top_toolbar_ground(bar, stops_s, paper_s, dark_s, grain_on_s, grain_alpha_s, frame_geom_s)
+    build_top_toolbar_ground(bar, stops_s, paper_s, dark_s, grain_on_s, grain_alpha_s, frame_geom_s, translucent=fn() { translucent_s.get() })
 
     let _ = bar.box(fn(strip : view::View) -> Unit {
       let _ = strip.row(true).fills_across(true).height(LITTLE_ZAN_BAR_H - 1.0)

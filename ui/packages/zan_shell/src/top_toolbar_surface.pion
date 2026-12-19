@@ -147,6 +147,7 @@ pub fn parse_top_toolbar_json_preserving(
         dark, is_mac, leading_caption_inset: lead, trailing_caption_inset: trail, leading_seam_inset: lead_seam,
         space_theme, frame_resolved, frame_bg, paper_noise: jv_bool(m, "paperNoise", true), is_paper,
         is_private: jv_bool(m, "isPrivate", jv_bool(m, "isOffTheRecord", false)),
+        window_translucent: jv_bool(m, "windowTranslucent", jv_bool(m, "translucent", false)),
         window_w: tt_jv_nonneg_opt(m, "windowWidth").unwrap_or(0.0),
         window_h: tt_jv_nonneg_opt(m, "windowHeight").unwrap_or(0.0),
         origin_x: tt_jv_double(m, "originX", 0.0), origin_y: tt_jv_double(m, "originY", 0.0),

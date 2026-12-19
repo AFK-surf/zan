@@ -200,6 +200,7 @@ pub fn parse_little_zan_json(raw : String) -> Option[shell_ui::LittleZanState] {
         loading: jv_bool(body, "loading", false),
         dark,
         is_mac,
+        window_translucent: jv_bool(body, "windowTranslucent", false),
         leading_caption_inset: jv_double_or(body, "leadingCaptionInset", 0.0),
         trailing_caption_inset: jv_double_or(body, "trailingCaptionInset", 0.0),
         profile_name: profile_raw,

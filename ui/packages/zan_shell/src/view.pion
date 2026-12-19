@@ -650,6 +650,7 @@ pub fn zan_store_to_shell_model(
     spaces: spaces_fn,
     active_space_id: eff_space_fn,
     favicon_scope: fn() { store.favicon_scope.get() },
+    window_translucent: fn() { store.window_translucent.get() },
     window_inset_override: None,
   }
 }
