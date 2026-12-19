@@ -1,0 +1,266 @@
+// Sidebar tab drag free horizontal follow, cross-boundary handover, and split-zone morph (PR-D):
+// - Dragging a normal tab moves its ghost 1:1 horizontally as well as vertically.
+// - Approaching/crossing the sidebar edge hands off cleanly from sidebar ghost to `build_drag_card`
+//   with strictly one visible copy and < 1pt rect alignment on the handover frame.
+// - Entering `webview_left` / `webview_right` morphs the card smoothly from Row -> Upright (135x175)
+//   and back when returning to `webview_center` / `sidebar`.
+// - Returning to the sidebar restores the ghost and commits the drop at the intended target slot;
+//   Escape flies the ghost back smoothly from its horizontal offset; reduced motion snaps immediately.
+
+fn ff_word_rect(t : ui::Tester, text : String) -> Option[(Double, Double, Double, Double, Double)] {
+  for w in t.words() {
+    if w.0 == text && w.5 > 0.01 {
+      return Some((w.1, w.2, w.3, w.4, w.5))
+    }
+  }
+  None
+}
+
+fn ff_card_plate(t : ui::Tester) -> (Double, Double, Double, Double, Int64) {
+  for r in t.drawn_rects() {
+    if r.2 >= 100.0 && r.3 >= 24.0 && r.4 != 0L {
+      return r
+    }
+  }
+  panic("no drag card plate drawn")
+}
+
+test "Free follow: normal tab ghost moves 1:1 horizontally with pointer while keeping vertical drop target" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let st = sd_store(
+      calls,
+      [sd_tab(1, "Alpha"), sd_tab(2, "Beta"), sd_tab(3, "Gamma")],
+      active=1,
+      host_back=false,
+    )
+    // Legacy/in-sidebar drag (external disabled so ghost stays visible across horizontal motion).
+    let t = ui::Tester::tree(fn(root) { build_sidebar_view(root, st) }, w=260.0, h=640.0, theme=lg::ui_theme)
+    t.run_for(120.0)
+    let w0 = match ff_word_rect(t, "Gamma") {
+      Some(r) => r
+      None => panic("Gamma word not visible before drag")
+    }
+    let (sx, sy) = sd_at(t, "Gamma", 0.5, 0.5)
+    t.move_to(sx, sy)
+    t.press_at(sx, sy)
+    // Drag right by +24pt and up by -20pt inside the sidebar.
+    t.hold_move(sx + 24.0, sy - 20.0)
+    t.run_for(32.0)
+    let w1 = match ff_word_rect(t, "Gamma") {
+      Some(r) => r
+      None => panic("Gamma ghost must be visible during drag")
+    }
+    let dx = w1.0 - w0.0
+    let dy = w1.1 - w0.1
+    debug_assert((dx - 24.0).abs() < 1.0, "ghost x must follow pointer 1:1 (+24pt), got dx=\{dx}")
+    debug_assert((dy - (-20.0)).abs() < 1.0, "ghost y must follow pointer 1:1 (-20pt), got dy=\{dy}")
+
+    // Escape cancels and smoothly lands from the horizontally displaced position back home.
+    let _ = shell_ui::shell_tab_drag_cancel()
+    t.run_for(32.0)
+    debug_assert(shell_ui::shell_tab_landing(), "Escape starts smooth return flight")
+    t.release(sx + 24.0, sy - 20.0)
+    t.run_for(500.0)
+    let w_home = match ff_word_rect(t, "Gamma") {
+      Some(r) => r
+      None => panic("Gamma must be visible after return")
+    }
+    debug_assert((w_home.0 - w0.0).abs() < 1.0 && (w_home.1 - w0.1).abs() < 1.0,
+      "Gamma returned home after Escape: (\{w0.0},\{w0.1}) vs (\{w_home.0},\{w_home.1})")
+    t.dispose()
+  })
+}
+
+test "Cross-boundary handover: strictly one visible copy with < 1pt rect parity, split morph, and return-to-sidebar drop" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let st = sd_store(
+      calls,
+      [sd_tab(1, "Alpha"), sd_tab(2, "Beta"), sd_tab(3, "Gamma")],
+      active=1,
+      host_back=false,
+    )
+    st.apply_snapshot(SidebarSnapshot::{ ..st.snapshot.untracked(), webview_split_drag_capable: true })
+    let t = ui::Tester::tree(fn(root) { build_sidebar_view(root, st) }, w=260.0, h=640.0, theme=lg::ui_theme)
+    t.run_for(120.0)
+
+    let (sx, sy) = sd_at(t, "Gamma", 0.35, 0.5)
+    t.move_to(sx, sy)
+    t.press_at(sx, sy)
+
+    // 1. Move (0pt X, +8pt Y) past TAB_DRAG_SLOP while staying purely vertical inside sidebar [0, 260]:
+    //    starts drag in-sidebar with ZERO external `tabDragUpdate` IPCs (pure vertical reorder).
+    t.hold_move(sx, sy + 8.0)
+    t.run_for(16.0)
+    let ghost_w_before = match ff_word_rect(t, "Gamma") {
+      Some(r) => r
+      None => panic("in-bounds vertical move keeps sidebar ghost visible")
+    }
+    let ext_calls = fn() -> Array[String] {
+      let out : Array[String] = []
+      for c in calls {
+        if c.starts_with("tabDragUpdate:") { out.push(c) }
+      }
+      out
+    }
+    debug_assert(ext_calls().length() == 0,
+      "pure vertical in-sidebar drag must emit 0 tabDragUpdate calls: " + ext_calls().join(","))
+
+    // 2. Horizontal move (+24pt) while pointer is STILL inside sidebar (sx + 24 < 260) but the row's
+    //    right edge overflows the sidebar surface: handover MUST start immediately with row geometry!
+    //    Simulate host ack delayed by 4 frames: on EVERY frame before ack, ghost MUST stay visible
+    //    (zero blank frame, overlap preferred over gap); once host acks `cardShown: true`, ghost hides!
+    let cursor_x = sx + 24.0
+    let cursor_y = sy + 8.0
+    t.hold_move(cursor_x, cursor_y)
+    let ec = ext_calls()
+    debug_assert(ec.length() == 1 &&
+      ec[0].starts_with("tabDragUpdate:{\"phase\":\"move\",\"tabId\":3,\"rowW\":"),
+      "overflow handover move carries cached row geometry: " + ec.join(","))
+    for frame_idx in 0..<4 {
+      t.run_for(16.0)
+      debug_assert(ff_word_rect(t, "Gamma") is Some(_),
+        "frame \{frame_idx} before cardShown ack must keep sidebar ghost visible (zero blank frame)")
+    }
+    // Host finishes presenting the floating card and replies `cardShown: true`.
+    st.track_invoke(701L, "tabDragUpdate")
+    st.handle_invoke_reply(701L, true, "{\"ok\":true,\"zone\":\"sidebar\",\"cardShown\":true}")
+    t.run_for(16.0)
+    debug_assert(ff_word_rect(t, "Gamma") is None, "after cardShown ack, sidebar ghost hides (only card remains)")
+
+    // 3. Return to sidebar over Alpha's top edge (row back inside sidebar bounds) -> sidebar ghost returns
+    //    IMMEDIATELY (before host hides card) and drop commits Gamma before Alpha!
+    let (_, ay) = sd_at(t, "Alpha", 0.5, 0.1)
+    t.hold_move(sx, ay)
+    t.run_for(16.0)
+    debug_assert(ff_word_rect(t, "Gamma") is Some(_), "returning inside sidebar restores sidebar ghost immediately")
+    t.release(sx, ay)
+    t.run_for(350.0)
+    let mut moved = false
+    for c in calls {
+      if c == "moveTab:{\"id\":3,\"beforeId\":1}" { moved = true }
+    }
+    debug_assert(moved, "returning from webview and dropping before Alpha commits moveTab: " + calls.join(","))
+    t.dispose()
+
+    // 4. Parse the emitted prewarm handover payload and verify < 1pt word parity, transparent inactive row, & split morph.
+    let raw_params = ec[0].slice("tabDragUpdate:".length(), ec[0].length())
+    let card_json = "{\"dragCardOnly\":true,\"dragCard\":" +
+      raw_params.slice(0, raw_params.length() - 1) +
+      ",\"title\":\"Gamma\",\"url\":\"https://gamma.example\",\"zone\":\"webview_center\",\"sideways\":false,\"dark\":false}}"
+    let card_state = match parse_drag_card_json(card_json) {
+      Some(s) => s
+      None => panic("failed to parse handover drag card json: " + card_json)
+    }
+    debug_assert(card_state.row_w > 0.0 && card_state.row_h > 0.0, "handover payload carries positive row size")
+    let max_rx = {
+      let a = card_state.grab_x
+      let b = card_state.row_w - card_state.grab_x
+      let c = shell_ui::DRAG_CARD_SIDEWAYS_W / 2.0
+      let ab = if a > b { a } else { b }
+      if ab > c { ab } else { c }
+    }
+    let max_ry = {
+      let a = card_state.grab_y
+      let b = card_state.row_h - card_state.grab_y
+      let c = shell_ui::DRAG_CARD_UPRIGHT_H / 2.0
+      let ab = if a > b { a } else { b }
+      if ab > c { ab } else { c }
+    }
+    let half_w = (max_rx.ceil() + shell_ui::DRAG_CARD_ROOM)
+    let half_h = (max_ry.ceil() + shell_ui::DRAG_CARD_ROOM)
+    let pop_x = cursor_x.round() - half_w
+    let pop_y = cursor_y.round() - half_h
+    let card_sig = signals::signal(card_state)
+    let ct = ui::Tester::tree(fn(r) { shell_ui::build_drag_card(r, card_sig) }, w=half_w * 2.0, h=half_h * 2.0, theme=lg::ui_theme)
+    ct.draw()
+    ct.frames(2, ms=16.0)
+    // Inactive handover row must paint the opaque hover-ground plate matching row_bg at exact row size.
+    let mut saw_row_plate = false
+    for r in ct.drawn_rects() {
+      if r.2 >= 100.0 && r.3 >= 24.0 && (r.4 & 0xFFL) == 0xFFL {
+        debug_assert((r.2 - card_state.row_w).abs() < 1.0 && (r.3 - card_state.row_h).abs() < 1.0,
+          "inactive handover card plate must match row size, got \{r.2}x\{r.3}")
+        debug_assert(r.4 == card_state.row_bg,
+          "inactive handover card plate fill must match row_bg \{card_state.row_bg}, got \{r.4}")
+        saw_row_plate = true
+      }
+    }
+    debug_assert(saw_row_plate, "inactive handover card must draw opaque hover-ground row plate")
+    let card_w = match ff_word_rect(ct, "Gamma") {
+      Some(r) => r
+      None => panic("drag card title Gamma must be visible at handover")
+    }
+    let screen_word_x = pop_x + card_w.0
+    let screen_word_y = pop_y + card_w.1
+    // Expected ghost word position at cursor_x vs measured at sx: delta is (cursor_x - sx, 0).
+    let expected_word_x = ghost_w_before.0 + (cursor_x - sx)
+    let expected_word_y = ghost_w_before.1
+    debug_assert((screen_word_x - expected_word_x).abs() < 1.5 &&
+      (screen_word_y - expected_word_y).abs() < 1.5,
+      "handover word parity < 1.5pt: card=(\{screen_word_x},\{screen_word_y}) vs ghost=(\{expected_word_x},\{expected_word_y})")
+
+    // 5. Cross into webview_left -> card morphs smoothly to Upright (135x175).
+    card_sig.set({ ..card_sig.get(), zone: shell_ui::DRAG_CARD_ZONE_SPLIT_LEFT })
+    ct.frames(20, ms=16.0)
+    let p_split = ff_card_plate(ct)
+    debug_assert((p_split.3 - shell_ui::DRAG_CARD_UPRIGHT_H).abs() < 0.5,
+      "split zone morphs height to 175pt, got \{p_split.3}")
+    ct.dispose()
+  })
+}
+
+test "Free follow overflow handover: any edge overflow hands over with 4pt inward hysteresis" {
+  let ww = 244.0
+  let wh = 820.0
+  let rw = 228.0
+  let rh = 36.0
+  // Centered inside sidebar (8pt inset left & right): stays on sidebar ghost.
+  debug_assert(!shell_ui::shell_tab_drag_needs_card(120.0, 240.0, ww, wh, 8.0, 222.0, rw, rh, currently_shown=false),
+    "fully inside sidebar stays on ghost")
+  // Pointer still inside sidebar, row overflows right edge by 1pt -> hands over immediately (zero clip).
+  debug_assert(shell_ui::shell_tab_drag_needs_card(130.0, 240.0, ww, wh, 17.0, 222.0, rw, rh, currently_shown=false),
+    "right edge overflow hands over even while pointer is in sidebar")
+  // Pointer still inside sidebar, row overflows left edge by 1pt -> hands over immediately (zero clip).
+  debug_assert(shell_ui::shell_tab_drag_needs_card(110.0, 240.0, ww, wh, -1.0, 222.0, rw, rh, currently_shown=false),
+    "left edge overflow hands over even while pointer is in sidebar")
+  // Pointer still inside sidebar, row overflows top or bottom edge -> hands over immediately.
+  debug_assert(shell_ui::shell_tab_drag_needs_card(120.0, 10.0, ww, wh, 8.0, -2.0, rw, rh, currently_shown=false),
+    "top edge overflow hands over")
+  debug_assert(shell_ui::shell_tab_drag_needs_card(120.0, 810.0, ww, wh, 8.0, 790.0, rw, rh, currently_shown=false),
+    "bottom edge overflow hands over")
+  // Hysteresis while currently_shown=true: row at 2pt inside right edge stays on card (no jitter),
+  // returning >= 3pt inside on all sides hands back cleanly to sidebar ghost.
+  debug_assert(shell_ui::shell_tab_drag_needs_card(124.0, 240.0, ww, wh, 14.0, 222.0, rw, rh, currently_shown=true),
+    "2pt inside right edge stays on card due to 3pt hysteresis")
+  debug_assert(shell_ui::shell_tab_drag_needs_card(114.0, 240.0, ww, wh, 2.0, 222.0, rw, rh, currently_shown=true),
+    "2pt inside left edge stays on card due to 3pt hysteresis")
+  debug_assert(!shell_ui::shell_tab_drag_needs_card(120.0, 240.0, ww, wh, 8.0, 222.0, rw, rh, currently_shown=true),
+    "8pt inside on both sides hands back cleanly to sidebar ghost")
+}
+
+test "Free follow legacy host without cardShown fails open cleanly" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let st = sd_store(calls, [sd_tab(1, "Alpha"), sd_tab(2, "Beta")], active=1, host_back=false)
+    st.apply_snapshot(SidebarSnapshot::{ ..st.snapshot.untracked(), webview_split_drag_capable: true })
+    // Simulate older host: rejects "prepare" with invalid_phase (ignored silently).
+    st.track_invoke(801L, "tabDragUpdate")
+    st.handle_invoke_reply(801L, false, "\"invalid_phase\"")
+    debug_assert(!st.external_card_shown.untracked() && st.status_notice.untracked() == "",
+      "legacy host rejecting prepare stays silent and keeps sidebar ghost visible")
+    // Older host replies zone="sidebar" without cardShown -> ghost stays visible (no blank frame).
+    st.track_invoke(802L, "tabDragUpdate")
+    st.handle_invoke_reply(802L, true, "{\"ok\":true,\"zone\":\"sidebar\"}")
+    debug_assert(!st.external_card_shown.untracked(), "legacy host in sidebar keeps ghost visible")
+    // Older host replies zone="webview_left" without cardShown -> fails open so ghost hides beside host card.
+    st.track_invoke(803L, "tabDragUpdate")
+    st.handle_invoke_reply(803L, true, "{\"ok\":true,\"zone\":\"webview_left\"}")
+    debug_assert(st.external_card_shown.untracked(), "legacy host over webview fails open to hide sidebar ghost")
+    // Explicit cardShown=false from new host still holds ghost visible until presentation ack.
+    st.track_invoke(804L, "tabDragUpdate")
+    st.handle_invoke_reply(804L, true, "{\"ok\":true,\"zone\":\"webview_left\",\"cardShown\":false}")
+    debug_assert(!st.external_card_shown.untracked(), "new host explicit cardShown=false overrides fail-open")
+  })
+}

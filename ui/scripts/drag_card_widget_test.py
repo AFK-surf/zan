@@ -12,6 +12,38 @@ from peek_rail_widget_test import MOCKS as RAIL_MOCKS
 from chromium_test_stubs import STD_INCLUDES
 
 MOCKS = dict(RAIL_MOCKS)
+MOCKS["base/functional/bind.h"] = r'''#pragma once
+#include "base/functional/callback.h"
+#include "base/memory/weak_ptr.h"
+namespace base {
+template <typename Fn, typename T>
+RepeatingClosure BindRepeating(Fn fn, WeakPtr<T> self) {
+  return RepeatingClosure([fn, self]() { if (self) (self.get()->*fn)(); });
+}
+}  // namespace base
+'''
+MOCKS["base/memory/weak_ptr.h"] = r'''#pragma once
+namespace base {
+template <typename T>
+class WeakPtr {
+ public:
+  WeakPtr() = default;
+  explicit WeakPtr(T* p) : p_(p) {}
+  explicit operator bool() const { return p_ != nullptr; }
+  T* get() const { return p_; }
+ private:
+  T* p_ = nullptr;
+};
+template <typename T>
+class WeakPtrFactory {
+ public:
+  explicit WeakPtrFactory(T* p) : p_(p) {}
+  WeakPtr<T> GetWeakPtr() { return WeakPtr<T>(p_); }
+ private:
+  T* p_;
+};
+}  // namespace base
+'''
 MOCKS["base/functional/callback_forward.h"] = '#include "base/functional/callback.h"\n'
 MOCKS["ui/gfx/geometry/point.h"] = r'''#pragma once
 namespace gfx {
@@ -25,11 +57,14 @@ struct Point {
 MOCKS["base/values.h"] = RAIL_MOCKS["base/values.h"].replace(
     '  void Set(const std::string& k, int v) { Add(k, std::to_string(v)); }',
     '  void Set(const std::string& k, int v) { Add(k, std::to_string(v)); }\n'
-    '  void Set(const std::string& k, const char* v) { Add(k, "\\"" + std::string(v) + "\\""); }',
+    '  void Set(const std::string& k, double v) { nums[k] = v; Add(k, std::to_string(v)); }\n'
+    '  void Set(const std::string& k, const char* v) { Add(k, "\\"" + std::string(v) + "\\""); }\n'
+    '  std::optional<double> FindDouble(const std::string& k) const { auto it = nums.find(k); return it == nums.end() ? std::nullopt : std::optional<double>(it->second); }',
 )
 MOCKS["ui/gfx/native_ui_types.h"] = "#pragma once\nnamespace gfx { using NativeWindow = void*; }"
-MOCKS["base/values.h"] = MOCKS["base/values.h"].replace(
+MOCKS["base/values.h"] = "#include <map>\n#include <optional>\n" + MOCKS["base/values.h"].replace(
     "  std::string body;", r'''  std::string body;
+  std::map<std::string, double> nums;
   bool operator==(const DictValue&) const = default;
   DictValue Clone() const { return *this; }
   void Set(const std::string& k, const std::string& v) { Add(k, "\"" + v + "\""); }''')
@@ -54,11 +89,15 @@ MOCKS[loader] = MOCKS[loader].replace(
   }
   bool EnsureLoaded()""").replace("bool HasCapability(uint32_t) const { return true; }",
                                "bool HasCapability(uint32_t) const { return this == Get(); }")
-MOCKS[loader] = "#include <string_view>\n" + MOCKS[loader]
+MOCKS[loader] = "#include <string_view>\n" + MOCKS[loader].replace(
+    "zan_invar_cancel_presented_fn cancel_presented() const;",
+    "zan_invar_cancel_presented_fn cancel_presented() const;\n  int32_t (*present_now() const)(int32_t);",
+)
 widget = "ui/views/widget/widget.h"
 MOCKS[widget] = MOCKS[widget].replace("  void Hide()", "  void LayoutRootViewIfNecessary() {}\n  void Hide()")
 
 MAIN = STD_INCLUDES + r'''
+#include "base/functional/callback.h"
 #include "build/build_config.h"
 #include "chrome/browser/ui/zan/zan_drag_card_widget.h"
 #include "chrome/browser/ui/zan/zan_invar_loader.h"
@@ -68,13 +107,23 @@ MAIN = STD_INCLUDES + r'''
 namespace zan {
 
 #if BUILDFLAG(IS_MAC)
-int binds = 0, unbinds = 0;
+int binds = 0, unbinds = 0, watches = 0;
+bool g_remote_presented = false;
+base::RepeatingClosure g_remote_cb;
 void SyncRemoteLayer(ZanInvarLoader* loader, int, views::NativeViewHost* host, int) {
   if (loader != ZanInvarLoader::RemoteIfLoaded()) std::abort();
   if (host) ++binds;
   else ++unbinds;
 }
+void WatchRemotePresentation(ZanInvarLoader* loader, int, base::RepeatingClosure cb) {
+  if (loader != ZanInvarLoader::RemoteIfLoaded()) std::abort();
+  ++watches;
+  g_remote_cb = std::move(cb);
+}
+bool RemoteLayerPresented(ZanInvarLoader*, int) { return g_remote_presented; }
 #endif
+int32_t g_present_now_ret = 1;
+int32_t PresentNow(int32_t) { return g_present_now_ret; }
 struct Slot { uintptr_t view; std::string kind; };
 std::map<int32_t, Slot> g_slots;
 std::map<uintptr_t, bool> g_mounted;
@@ -107,6 +156,7 @@ zan_invar_detach_fn ZanInvarLoader::detach() const { return Detach; }
 zan_invar_set_presented_callback_fn ZanInvarLoader::set_presented_callback() const { return nullptr; }
 zan_invar_request_presented_fn ZanInvarLoader::request_presented() const { return nullptr; }
 zan_invar_cancel_presented_fn ZanInvarLoader::cancel_presented() const { return nullptr; }
+int32_t (*ZanInvarLoader::present_now() const)(int32_t) { return PresentNow; }
 
 bool MountPeekRailViewPlatform(views::NativeViewHost* host, void* view) {
   if (!host) return false;
@@ -189,8 +239,41 @@ int main() {
           "the drag ends: hidden, unmounted, its id given back");
     Check(card.Show({500, 300}, Card(false)) && Count("attach drag_card") == 2,
           "the next drag attaches again");
+    base::DictValue row_card = Card(false);
+    row_card.Set("rowW", 244.0);
+    row_card.Set("rowH", 36.0);
+    row_card.Set("grabX", 40.0);
+    row_card.Set("grabY", 18.0);
+    Check(card.Show({250, 200}, row_card), "row handover card shown");
+    Check((popup->bounds.w % 2) == 0 && (popup->bounds.h % 2) == 0 &&
+              popup->bounds.x + popup->bounds.w / 2 == 250 &&
+              popup->bounds.y + popup->bounds.h / 2 == 200 &&
+              popup->bounds.w == 444 && popup->bounds.h == 212,
+          "row handover popup has even dimensions centred on cursor with 18pt room");
+    card.End();
+    Check(!card.IsPresented(), "End resets IsPresented");
+    // Prewarm attaches surface while keeping popup hidden and !IsPresented.
+    const int attaches_before_prewarm = Count("attach drag_card");
+    Check(card.Prewarm() && Count("attach drag_card") == attaches_before_prewarm + 1 &&
+              !popup->shown && !card.IsPresented(),
+          "Prewarm attaches drag_card surface while keeping popup hidden");
+#if BUILDFLAG(IS_MAC)
+    zan::g_remote_presented = false;
+    Check(card.Show({250, 200}, row_card) && !card.IsPresented(),
+          "macOS remote card is NOT presented before Viz confirmation");
+    zan::g_remote_presented = true;
+    if (zan::g_remote_cb) zan::g_remote_cb.Run();
+    Check(card.IsPresented(), "macOS remote card becomes presented after Viz confirmation");
+#else
+    zan::g_present_now_ret = 0;
+    Check(card.Show({250, 200}, row_card) && !card.IsPresented(),
+          "Windows card is NOT presented if present_now fails");
+    zan::g_present_now_ret = 1;
+    Check(card.Show({252, 200}, row_card) && card.IsPresented(),
+          "Windows card becomes presented once present_now succeeds");
+#endif
   }
-  Check(Count("detach drag_card") == 2, "destroyed mid-drag: detached");
+  Check(Count("detach drag_card") == 3, "destroyed mid-drag: detached");
   {
     // Its own popup's native window goes mid-drag: detached, and the dying widget never hidden.
     views::Widget parent;

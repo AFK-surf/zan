@@ -14,6 +14,7 @@
 ///| 5. Primary `PaneSlot` mounts once (live == 1, mount delta == 0 across all layout/resize/swap); Secondary
 ///|    `PaneSlot` is reused across `Split <-> Peek` and unmounts cleanly on `Single`.
 
+import "color"
 import "dmath"
 import "headless"
 import "hostapi"
@@ -534,13 +535,17 @@ struct TabDrag {
   external_enabled : () -> Bool
   ///| Whether the host's last `tabDragUpdate` reply zone will commit a split/window-move/detach on drop.
   external_commits : () -> Bool
+  ///| Whether the host's drag card has actually presented its first frame (`cardShown: true` handshake ack).
+  external_card_shown : () -> Bool
   ///| True while the current drag has crossed outside the sidebar bounds and notified the host.
   ext_active : signals::Ref[Bool]
   ///| Last `cause_at()` timestamp (ms) at which a throttled external `"move"` was emitted.
   ext_last_ms : signals::Ref[Double]
   ///| Tab id currently reported to the host during external drag (for clean `"cancel"` on teardown/Space switch).
   ext_tab_id : signals::Ref[String]
-  ///| The pointer is out over the page with the host's card following it: the sidebar's own copy hides (one copy).
+  ///| Last row handover geometry sent to the host during this drag (constant per drag, avoids resending on every move).
+  ext_sent_geom : signals::Ref[Option[TabDragExtGeometry]]
+  ///| The pointer is out over the page with the host's card following it: the sidebar's own copy hides once acked.
   ext_out : signals::Signal[Bool]
 }
 
@@ -742,6 +747,7 @@ fn TabDrag::new(
   trailing_seam~ : () -> Double = fn() { SP_0 },
   external_enabled~ : () -> Bool = fn() { false },
   external_commits~ : () -> Bool = fn() { false },
+  external_card_shown~ : () -> Bool = fn() { false },
 ) -> TabDrag {
   TabDrag::{
     id: signals::signal(""),
@@ -798,9 +804,11 @@ fn TabDrag::new(
     folded: view::ref_new(false),
     external_enabled,
     external_commits,
+    external_card_shown,
     ext_active: view::ref_new(false),
     ext_last_ms: view::ref_new(-1000.0),
     ext_tab_id: view::ref_new(""),
+    ext_sent_geom: view::ref_new(None),
     ext_out: signals::signal(false),
   }
 }
@@ -1685,12 +1693,137 @@ fn shell_bring_row_into_sight(row : view::View, sc : view::Scroll, vp : view::Vi
   }
 }
 
+///| Whether the dragged tab needs the host's floating drag card: true whenever any edge of the ghost rect would
+///| overflow the sidebar surface bounds `[0, ww] x [0, wh]` (or the pointer leaves the sidebar), with a 3pt inward
+///| hysteresis margin while already shown so jittering near an edge never oscillates.
+pub fn shell_tab_drag_needs_card(
+  wx : Double,
+  wy : Double,
+  ww : Double,
+  wh : Double,
+  row_x : Double,
+  row_y : Double,
+  row_w : Double,
+  row_h : Double,
+  currently_shown~ : Bool = false,
+  hx_left~ : Double = 3.0,
+  hx_right~ : Double = 3.0,
+) -> Bool {
+  if ww <= 0.0 || wh <= 0.0 {
+    return false
+  }
+  if wx < 0.0 || wx >= ww || wy < 0.0 || wy >= wh {
+    return true
+  }
+  if row_w <= 0.0 || row_h <= 0.0 {
+    return false
+  }
+  let (hxl, hxr) = if currently_shown {
+    let slack = (ww - row_w) / 3.0
+    let cap = if slack <= 0.0 { 0.0 } else if slack < 3.0 { slack } else { 3.0 }
+    let l = if hx_left < 0.0 { 0.0 } else if hx_left < cap { hx_left } else { cap }
+    let r = if hx_right < 0.0 { 0.0 } else if hx_right < cap { hx_right } else { cap }
+    (l, r)
+  } else {
+    (0.0, 0.0)
+  }
+  let hy = if currently_shown {
+    let slack = (wh - row_h) / 3.0
+    if slack <= 0.0 { 0.0 } else if slack < 3.0 { slack } else { 3.0 }
+  } else {
+    0.0
+  }
+  row_x < hxl || row_x + row_w > ww - hxr || row_y < hy || row_y + row_h > wh - hy
+}
+
+fn tab_drag_ext_geometry(dr : TabDrag, model : ShellModel) -> TabDragExtGeometry {
+  let (gx, gy, gw, gh) = dr.ghost_at.v
+  if gw <= 0.0 || gh <= 0.0 {
+    return TabDragExtGeometry::none()
+  }
+  let (sx, sy) = dr.start.v
+  let rx = sx - gx
+  let ry = sy - gy
+  let grab_x = if rx < 0.0 { 0.0 } else if rx > gw { gw } else { rx }
+  let grab_y = if ry < 0.0 { 0.0 } else if ry > gh { gh } else { ry }
+  let half = dr.ghost_free.v
+  let bg = signals::untracked(fn() {
+    let dark = model.dark()
+    let frame_base = if shell_space_uses_sidebar_paper(model) {
+      let (warm, cool) = sidebar_paper_colors(dark)
+      (color::mix_rgba_oklab(cool, 0.27, warm) & 0xFFFFFF00L) | 0xFFL
+    } else {
+      let stops = shell_space_frame_stops(model)
+      if stops.length() > 0 {
+        (stops[0] & 0xFFFFFF00L) | 0xFFL
+      } else if dark {
+        0x1B1B1BFFL
+      } else {
+        0xEBEBEBFFL
+      }
+    }
+    if half {
+      lg::over(frame_base, shell_split_slot_active_wash(dark))
+    } else {
+      let sel = shell_tab_selected(model)
+      if (sel & 0xFFL) == 0xFFL { sel } else { lg::over(frame_base, sel) }
+    }
+  })
+  TabDragExtGeometry::{
+    row_w: gw,
+    row_h: gh,
+    grab_x,
+    grab_y,
+    active: true,
+    half,
+    discarded: dr.ghost_discarded.v,
+    row_bg: bg,
+  }
+}
+
 fn tab_drag_outside_sidebar(dr : TabDrag, wx : Double, wy : Double) -> Bool {
   match dr.sb_box.v {
     Some(sb) => {
       let ww = sb.window_w() - (dr.trailing_seam)()
       let wh = sb.window_h()
       ww > 0.0 && wh > 0.0 && (wx < 0.0 || wx >= ww || wy < 0.0 || wy >= wh)
+    }
+    None => false
+  }
+}
+
+fn tab_drag_needs_external_card(dr : TabDrag, wx : Double, wy : Double) -> Bool {
+  match dr.sb_box.v {
+    Some(sb) => {
+      let surf_w = sb.window_w()
+      let surf_h = sb.window_h()
+      let ptr_w = surf_w - (dr.trailing_seam)()
+      let ptr_out = ptr_w > 0.0 && surf_h > 0.0 && (wx < 0.0 || wx >= ptr_w || wy < 0.0 || wy >= surf_h)
+      if ptr_out {
+        return true
+      }
+      if tab_drop_on_tab(dr.target.untracked()) {
+        return false
+      }
+      let (gx, gy, gw, gh) = dr.ghost_at.v
+      let (sx, sy) = dr.start.v
+      let rest_l = if gx > 0.0 { gx } else { 0.0 }
+      let rest_r = if surf_w - (gx + gw) > 0.0 { surf_w - (gx + gw) } else { 0.0 }
+      let hx_left = if rest_l * 0.5 < 3.0 { rest_l * 0.5 } else { 3.0 }
+      let hx_right = if rest_r * 0.5 < 3.0 { rest_r * 0.5 } else { 3.0 }
+      shell_tab_drag_needs_card(
+        wx,
+        wy,
+        surf_w,
+        surf_h,
+        gx + (wx - sx),
+        gy + (wy - sy),
+        gw,
+        gh,
+        currently_shown=dr.ext_active.v,
+        hx_left~,
+        hx_right~,
+      )
     }
     None => false
   }
@@ -1710,12 +1843,13 @@ pub fn shell_tab_drag_ext_should_send(active : Bool, now_ms : Double, last_ms : 
 
 fn tab_drag_ext_cancel(dr : TabDrag, emit : (ShellIntent) -> Unit) -> Unit {
   dr.ext_out.set(false)
+  dr.ext_sent_geom.v = None
   if dr.ext_active.v {
     let tid = dr.ext_tab_id.v
     dr.ext_active.v = false
     dr.ext_tab_id.v = ""
     dr.ext_last_ms.v = -1000.0
-    emit(ShellIntent::TabDragExternal(tid, "cancel"))
+    emit(ShellIntent::TabDragExternal(tid, "cancel", TabDragExtGeometry::none()))
   }
 }
 
@@ -1730,7 +1864,7 @@ fn tab_drag_move(dr : TabDrag, model : ShellModel, emit : (ShellIntent) -> Unit,
   dr.sync_drop_keyed(model, hid, c, b)
   signals::end_batch_in_turn()
   if (dr.external_enabled)() && hid != "" {
-    if tab_drag_outside_sidebar(dr, wx, wy) {
+    if tab_drag_needs_external_card(dr, wx, wy) {
       dr.ext_out.set(true)
       let now = tab_drag_now_ms(dr)
       if shell_tab_drag_ext_should_send(dr.ext_active.v, now, dr.ext_last_ms.v) {
@@ -1738,10 +1872,28 @@ fn tab_drag_move(dr : TabDrag, model : ShellModel, emit : (ShellIntent) -> Unit,
         dr.ext_active.v = true
         dr.ext_tab_id.v = hid
         dr.ext_last_ms.v = now
-        emit(ShellIntent::TabDragExternal(hid, phase))
+        let cur_geom = tab_drag_ext_geometry(dr, model)
+        let send_geom = if dr.ext_sent_geom.v == Some(cur_geom) {
+          TabDragExtGeometry::none()
+        } else {
+          dr.ext_sent_geom.v = Some(cur_geom)
+          cur_geom
+        }
+        emit(ShellIntent::TabDragExternal(hid, phase, send_geom))
       }
     } else if dr.ext_active.v {
+      // Show sidebar ghost FIRST (`dr.ext_out.set(false)` inside `tab_drag_ext_cancel`) before
+      // telling the host to hide its floating card, so return handover never flashes a blank frame.
       tab_drag_ext_cancel(dr, emit)
+    } else if dr.ext_sent_geom.v is None {
+      // Defer card prewarm until the pointer actually moves horizontally (>= 4pt) toward an edge,
+      // keeping pure vertical in-sidebar reorders free of `tabDragUpdate` IPCs.
+      let (sx, _) = dr.start.v
+      if (wx - sx).abs() >= 4.0 {
+        let geom = tab_drag_ext_geometry(dr, model)
+        dr.ext_sent_geom.v = Some(geom)
+        emit(ShellIntent::TabDragExternal(hid, "prepare", geom))
+      }
     }
   }
 }
@@ -1778,7 +1930,8 @@ fn tab_drag_drop(dr : TabDrag, model : ShellModel, emit : (ShellIntent) -> Unit,
     dr.ext_active.v = false
     dr.ext_tab_id.v = ""
     dr.ext_last_ms.v = -1000.0
-    emit(ShellIntent::TabDragExternal(id, "drop"))
+    dr.ext_sent_geom.v = None
+    emit(ShellIntent::TabDragExternal(id, "drop", TabDragExtGeometry::none()))
     if will_commit {
       // Valid external drop target (outer 25% WebView hotzone, other window, or tear-off):
       // clear immediately with no ghost fly-back animation.
@@ -3998,21 +4151,10 @@ fn build_tab_drag_ghost(sb : view::View, model : ShellModel, dr : TabDrag) -> Un
     let is_half = dr.ghost_free.v
     // (a Split View half's copy keeps the half's insets, a row's the row's)
     let (pad0, gap0) = if is_half { (SP_6, SP_6) } else { (SP_8 + 4.0 / 3.0, SP_10) }
-    // Where it is held: following the pointer down (and across, a half's, as far as the rows' washes reach).
+    // Where it is held: following the pointer 1:1 both horizontally and vertically (Arc parity).
     let held_at = fn() -> (Double, Double) {
       let (dx, dy) = dr.moved()
-      let x0 = gx
-      let x = match dr.list_vp.v {
-        Some(vp) if is_half => {
-          let (lx, _, lw, _) = vp.laid_window_now()
-          let lo = lx + dr.edge
-          let hi = lx + lw - gw
-          let want = x0 + dx
-          if lw <= 0.0 || hi < lo { x0 } else if want < lo { lo } else if want > hi { hi } else { want }
-        }
-        _ => x0
-      }
-      (x, gy + dy)
+      (gx + dx, gy + dy)
     }
     // --- Split-merge / half-swap snap target (PR-B; independent of `held_at`) ---
     let snap_t = motion::NodeWay::new(0.0)
@@ -4238,9 +4380,10 @@ fn build_tab_drag_ghost(sb : view::View, model : ShellModel, dr : TabDrag) -> Un
       (x - sx, y - sy)
     }))
     .cursor(view::Live::Is(Some(view::Cursor::Grabbing)))
-    // (out over the page the host's card is the one copy; during split hover/swap the ghost itself shortens and glides)
+    // (out over the page the host's card is the one copy; wait for host cardShown before hiding ghost;
+    // during split hover/swap the ghost itself shortens and glides)
     .alpha(view::Live::By(fn() {
-      if dr.ext_out.get() {
+      if dr.ext_out.get() && (dr.external_card_shown)() {
         return 0.0
       }
       let lid = dr.landing.get()
@@ -4732,13 +4875,20 @@ fn build_sidebar_contents(
   windows_flyout~ : () -> Bool = fn() { false },
   external_tab_drag~ : () -> Bool = fn() { false },
   external_tab_drag_commits~ : () -> Bool = fn() { false },
+  external_card_shown~ : () -> Bool = fn() { false },
   covered~ : () -> Bool = fn() { false },
   cover_slot~ : Option[(view::View) -> Unit] = None,
   swipe~ : Option[ShellSpaceSwipe] = None,
 ) -> Unit {
   // Tab drag state shared by every row of this sidebar. `edge`: the room between the window edge and the rows
   // that still takes their presses (the docked sidebar's inset; 0 in the drawer).
-  let dr = TabDrag::new(edge, trailing_seam=trailing_seam, external_enabled=external_tab_drag, external_commits=external_tab_drag_commits)
+  let dr = TabDrag::new(
+    edge,
+    trailing_seam=trailing_seam,
+    external_enabled=external_tab_drag,
+    external_commits=external_tab_drag_commits,
+    external_card_shown=external_card_shown,
+  )
   sidebar_rows.provide_is(sb, dr)
   dr.sb_box.v = Some(sb)
   let live : Array[TabDrag] = []
@@ -6494,6 +6644,7 @@ pub fn build_embedded_sidebar(
   top_trailing_reserved~ : Option[() -> Double] = None,
   external_tab_drag~ : () -> Bool = fn() { false },
   external_tab_drag_commits~ : () -> Bool = fn() { false },
+  external_card_shown~ : () -> Bool = fn() { false },
   rail~ : Option[ShellRail] = None,
   window_frame~ : Option[() -> (Double, Double, Double, Double)] = None,
   cover~ : Option[ShellCover] = None,
@@ -6787,6 +6938,7 @@ pub fn build_embedded_sidebar(
           },
           external_tab_drag=external_tab_drag,
           external_tab_drag_commits=external_tab_drag_commits,
+          external_card_shown=external_card_shown,
           swipe=Some(swipe),
           address=Some(fn(p : view::View) -> Unit {
             p.show(addr_visible, at_once=true, fn(row : view::View) -> Unit {

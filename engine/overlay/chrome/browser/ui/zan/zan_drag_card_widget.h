@@ -7,6 +7,7 @@
 #include <string>
 
 #include "base/memory/raw_ptr.h"
+#include "base/memory/weak_ptr.h"
 #include "base/values.h"
 #include "chrome/browser/ui/zan/zan_webview_drag_policy.h"
 #include "ui/gfx/geometry/point.h"
@@ -39,12 +40,20 @@ class ZanDragCardWidget : public views::WidgetObserver {
   ZanDragCardWidget& operator=(const ZanDragCardWidget&) = delete;
   ~ZanDragCardWidget() override;
 
+  // Pre-creates the popup widget and attaches the "drag_card" surface while
+  // keeping the popup hidden so the first handover out of the sidebar has zero
+  // attach latency.
+  bool Prewarm();
+
   // Shows `card` (the `dragCard` object of the surface's wire JSON) centred on
   // `cursor` (screen DIP), attaching the surface first if it has none. False
   // when it cannot (no library, no id left, not mounted): no card is drawn.
   bool Show(const gfx::Point& cursor,
             const base::DictValue& card,
             const DragThumbnail& thumbnail = {});
+  // True only once the popup is visible and the drag_card surface has actually
+  // presented a frame (used by the sidebar ghost handover to avoid blank frames).
+  bool IsPresented() const;
   // Exclude the card itself from native window hit testing.
   gfx::NativeWindow GetNativeWindow() const;
   // The drag is over: the popup hides (unless it is itself going) and the
@@ -58,6 +67,7 @@ class ZanDragCardWidget : public views::WidgetObserver {
   bool Attach();
   void* ViewOfId() const;
   bool Owns() const;
+  void OnRemotePresented();
 
   raw_ptr<views::Widget> parent_;
   std::unique_ptr<views::Widget> widget_;
@@ -65,8 +75,11 @@ class ZanDragCardWidget : public views::WidgetObserver {
   raw_ptr<views::NativeViewHost> host_ = nullptr;
   int32_t surface_id_ = -1;
   uintptr_t view_ = 0;
+  bool watching_ = false;
+  bool presented_ = false;
   std::optional<base::DictValue> last_card_;
   DragThumbnail last_thumbnail_;
+  base::WeakPtrFactory<ZanDragCardWidget> weak_factory_{this};
 };
 
 }  // namespace zan

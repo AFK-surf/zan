@@ -453,3 +453,217 @@ test "Drag card: as it turns no word slides or wraps again, so none stops dead w
     t.dispose()
   })
 }
+
+
+fn try_card_plate(t : ui::Tester) -> Option[(Double, Double, Double, Double, Int64)] {
+  for r in t.drawn_rects() {
+    if r.2 >= 100.0 && r.3 >= 24.0 && (r.4 & 0xFFL) != 0L {
+      return Some(r)
+    }
+  }
+  None
+}
+
+fn any_card_plate(t : ui::Tester) -> (Double, Double, Double, Double, Int64) {
+  match try_card_plate(t) {
+    Some(r) => r
+    None => panic("no drag card plate drawn")
+  }
+}
+
+test "Drag card row handover: starts at exact grab-anchored row rect, morphs smoothly at 120Hz into split card and back" {
+  test_state::isolated(fn() {
+    let row_w = 244.0
+    let row_h = 36.0
+    let grab_x = 40.0
+    let grab_y = 18.0
+    // Popup sized by PlanDragCardPopupBounds: half_w = ceil(max(40, 204, 105)) + 18 = 222 -> 444x212 (even).
+    let pop_w = 444.0
+    let pop_h = 212.0
+    let state = signals::signal({
+      ..DragCardState::empty(),
+      title: "MDN Web Docs",
+      url: "https://developer.mozilla.org/",
+      zone: DRAG_CARD_ZONE_SIDEBAR,
+      row_w,
+      row_h,
+      grab_x,
+      grab_y,
+      row_active: true,
+      row_bg: 0xFFFFFFFFL,
+    })
+    let t = ui::Tester::tree(fn(r : view::View) -> Unit { build_drag_card(r, state) }, w=pop_w, h=pop_h, theme=lg::ui_theme)
+    t.draw()
+    t.frames(2, ms=16.0)
+    // 1. Handover frame in Row shape (active tab): exact size (244x36), grab-anchored, keeps active card fill.
+    let p0 = any_card_plate(t)
+    if (p0.2 - row_w).abs() > 0.5 || (p0.3 - row_h).abs() > 0.5 {
+      panic("handover row expected \{row_w}x\{row_h}, got \{p0.2}x\{p0.3}")
+    }
+    let exp_x = pop_w / 2.0 - grab_x
+    let exp_y = pop_h / 2.0 - grab_y
+    if (p0.0 - exp_x).abs() > 0.5 || (p0.1 - exp_y).abs() > 0.5 {
+      panic("handover row off anchor: expected (\{exp_x}, \{exp_y}), got (\{p0.0}, \{p0.1})")
+    }
+    if p0.4 != 0xFFFFFFFFL {
+      panic("active handover row must keep active card fill, got \{p0.4}")
+    }
+    lg::assert_apple_ui(t, label="drag card handover row light")
+    t.assert_shadow_clip(sigma=2.5, include_viewport=true, label="drag card handover row light")
+    if t.contrast_faults().length() != 0 {
+      panic("handover row light contrast faults: " + t.contrast_faults().join(" | "))
+    }
+
+    // 2. Enter split-triggerable zone (webview_left): height grows continuously at 120Hz to 175pt.
+    state.set({ ..state.get(), zone: DRAG_CARD_ZONE_SPLIT_LEFT })
+    let dt120 = 1000.0 / 120.0
+    let mut prev_h = p0.3
+    let mut prev_x = p0.0
+    let mut grew_steps = 0
+    for _ in 0..<28 {
+      t.frames(1, ms=dt120)
+      let p = any_card_plate(t)
+      if p.3 < prev_h - 0.1 {
+        panic("split morph height regressed: \{prev_h} -> \{p.3}")
+      }
+      if p.3 > prev_h + 0.2 {
+        grew_steps += 1
+      }
+      if (p.3 - prev_h).abs() > 28.0 || (p.0 - prev_x).abs() > 28.0 {
+        panic("120Hz morph jumped: h \{prev_h}->\{p.3}, x \{prev_x}->\{p.0}")
+      }
+      prev_h = p.3
+      prev_x = p.0
+    }
+    if grew_steps < 6 {
+      panic("expected smooth multi-frame height growth, got only \{grew_steps} steps")
+    }
+    let p_up = any_card_plate(t)
+    if (p_up.2 - DRAG_CARD_UPRIGHT_W).abs() > 0.5 || (p_up.3 - DRAG_CARD_UPRIGHT_H).abs() > 0.5 {
+      panic("split upright target expected \{DRAG_CARD_UPRIGHT_W}x\{DRAG_CARD_UPRIGHT_H}, got \{p_up.2}x\{p_up.3}")
+    }
+    if (p_up.0 - (pop_w - DRAG_CARD_UPRIGHT_W) / 2.0).abs() > 0.5 ||
+      (p_up.1 - (pop_h - DRAG_CARD_UPRIGHT_H) / 2.0).abs() > 0.5 {
+      panic("upright split card must settle centred on cursor, got (\{p_up.0}, \{p_up.1})")
+    }
+    if p_up.4 != DRAG_CARD_LIGHT {
+      panic("upright split card fill must be DRAG_CARD_LIGHT")
+    }
+
+    // 3. Leave split zone back to webview_center -> smoothly returns to Row shape.
+    state.set({ ..state.get(), zone: "webview_center" })
+    t.frames(3, ms=16.0)
+    let p_mid = any_card_plate(t)
+    if !(p_mid.3 > row_h + 5.0 && p_mid.3 < DRAG_CARD_UPRIGHT_H - 5.0) {
+      panic("returning from split zone must ease back smoothly, got h=\{p_mid.3}")
+    }
+    t.frames(20, ms=16.0)
+    let p_back = any_card_plate(t)
+    if (p_back.2 - row_w).abs() > 0.5 || (p_back.3 - row_h).abs() > 0.5 {
+      panic("back in webview_center expected Row \{row_w}x\{row_h}, got \{p_back.2}x\{p_back.3}")
+    }
+
+    // 4. Direct Row -> Sideways (tear-off): morphs directly to 210x140 without overshooting height past 140.
+    state.set({ ..state.get(), zone: DRAG_CARD_ZONE_NEW_WINDOW, sideways: true })
+    for _ in 0..<18 {
+      t.frames(1, ms=16.0)
+      let p = any_card_plate(t)
+      if p.3 > DRAG_CARD_SIDEWAYS_H + 1.0 {
+        panic("direct Row -> Sideways must not overshoot sideways height 140: got \{p.3}")
+      }
+    }
+    let p_side = any_card_plate(t)
+    if (p_side.2 - DRAG_CARD_SIDEWAYS_W).abs() > 0.5 || (p_side.3 - DRAG_CARD_SIDEWAYS_H).abs() > 0.5 {
+      panic("sideways target expected \{DRAG_CARD_SIDEWAYS_W}x\{DRAG_CARD_SIDEWAYS_H}, got \{p_side.2}x\{p_side.3}")
+    }
+
+    // 5. Reduced motion: snaps directly between Row and Upright with zero intermediate frames.
+    ui::set_reduced_motion(Some(true))
+    state.set({ ..state.get(), zone: DRAG_CARD_ZONE_SIDEBAR, sideways: false })
+    t.frame()
+    let p_rm_row = any_card_plate(t)
+    if (p_rm_row.2 - row_w).abs() > 0.5 || (p_rm_row.3 - row_h).abs() > 0.5 {
+      panic("reduced motion must snap straight to Row, got \{p_rm_row.2}x\{p_rm_row.3}")
+    }
+    state.set({ ..state.get(), zone: DRAG_CARD_ZONE_SPLIT_RIGHT })
+    t.frame()
+    let p_rm_up = any_card_plate(t)
+    if (p_rm_up.2 - DRAG_CARD_UPRIGHT_W).abs() > 0.5 || (p_rm_up.3 - DRAG_CARD_UPRIGHT_H).abs() > 0.5 {
+      panic("reduced motion must snap straight to Upright, got \{p_rm_up.2}x\{p_rm_up.3}")
+    }
+    ui::set_reduced_motion(None)
+    t.dispose()
+  })
+}
+
+test "Drag card prewarm empty -> first row snapshot lands directly at row height with zero upright flash" {
+  test_state::isolated(fn() {
+    let row_w = 225.0
+    let row_h = 36.0
+    let pop_w = 262.0
+    let pop_h = 212.0
+    let state = signals::signal(DragCardState::empty())
+    let t = ui::Tester::tree(fn(r : view::View) -> Unit { build_drag_card(r, state) }, w=pop_w, h=pop_h, theme=lg::ui_theme)
+    t.draw()
+    t.frames(2, ms=16.0)
+    // Prewarm empty state must draw zero visible plate.
+    if try_card_plate(t) is Some(p) {
+      panic("prewarm empty state must not draw any visible plate, got \{p.2}x\{p.3} fill=\{p.4}")
+    }
+    // Push the first real snapshot in Row shape (inactive, opaque hover ground over sidebar surface):
+    // must land straight at exact row size (225x36) with opaque hover-ground fill and ZERO upright flash.
+    let hover_bg = 0x2E2B2AFFL
+    state.set({
+      ..DragCardState::empty(),
+      title: "Beta Two",
+      url: "https://beta.test/",
+      dark: true,
+      zone: "webview_center",
+      row_w,
+      row_h,
+      grab_x: 112.0,
+      grab_y: 18.0,
+      row_active: false,
+      row_bg: hover_bg,
+    })
+    for step in 0..<15 {
+      t.frames(1, ms=16.0)
+      let p = any_card_plate(t)
+      if (p.2 - row_w).abs() > 0.5 || (p.3 - row_h).abs() > 0.5 {
+        panic("inactive row snapshot must stay at row size \{row_w}x\{row_h} with zero upright flash at step \{step}, got \{p.2}x\{p.3}")
+      }
+      if p.4 != hover_bg {
+        panic("inactive row snapshot must paint opaque hover ground \{hover_bg} at step \{step}, got \{p.4}")
+      }
+      let mut saw_title = false
+      for w in t.words() {
+        if w.0 == "Beta Two" && w.5 > 0.5 {
+          saw_title = true
+          // Row is centred vertically at pop_h/2 = 106; upright title would sit below y=115.
+          if w.2 < 90.0 || w.2 > 114.0 {
+            panic("prewarm -> row title shifted off row center at step \{step}: y=\{w.2}")
+          }
+        }
+      }
+      if !saw_title {
+        panic("row title must be visible on first frame after prewarm at step \{step}")
+      }
+    }
+    // Entering split zone morphs smoothly from the hover-ground row fill to the upright 135x175 card.
+    state.set({ ..state.get(), zone: DRAG_CARD_ZONE_SPLIT_RIGHT })
+    t.frames(5, ms=16.0)
+    let p_mid = any_card_plate(t)
+    if p_mid.3 <= row_h + 10.0 || p_mid.3 >= DRAG_CARD_UPRIGHT_H - 10.0 {
+      panic("mid-morph height must be strictly between row_h and upright_h, got \{p_mid.3}")
+    }
+    if (p_mid.4 & 0xFFL) != 0xFFL {
+      panic("hover-ground -> upright morph must stay opaque with no hard-cut transparency, got fill=\{p_mid.4}")
+    }
+    t.frames(20, ms=16.0)
+    let p_up = any_card_plate(t)
+    if (p_up.2 - DRAG_CARD_UPRIGHT_W).abs() > 0.5 || (p_up.3 - DRAG_CARD_UPRIGHT_H).abs() > 0.5 {
+      panic("split zone after prewarm+row must morph to upright 135x175, got \{p_up.2}x\{p_up.3}")
+    }
+    t.dispose()
+  })
+}

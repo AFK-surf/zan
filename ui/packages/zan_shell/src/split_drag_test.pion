@@ -769,9 +769,10 @@ test "WebView drag_out: throttled move, no fly-back on drop, cancel on Escape/Sp
     t.move_to(sx, sy)
     t.press_at(sx, sy)
     debug_assert(calls.length() == 0, "press must leave the active page in place: " + calls.join(","))
-    // Stay inside sidebar first -> 0 external calls.
-    t.hold_move(sx + 10.0, sy + 10.0)
-    debug_assert(drag_calls().length() == 0, "dragging inside sidebar emits 0 tabDragUpdate")
+    // Stay purely vertical inside sidebar first -> 0 external calls.
+    t.hold_move(sx, sy + 10.0)
+    debug_assert(drag_calls().length() == 0,
+      "pure vertical in-sidebar drag emits 0 tabDragUpdate calls: " + drag_calls().join(","))
     // Throttle predicate checks (<= 8ms throttle window).
     debug_assert(shell_ui::shell_tab_drag_ext_should_send(false, 100.0, 99.0), "first exit always sends")
     debug_assert(!shell_ui::shell_tab_drag_ext_should_send(true, 107.9, 100.0), "delta < 8ms is throttled")
@@ -779,13 +780,16 @@ test "WebView drag_out: throttled move, no fly-back on drop, cancel on Escape/Sp
     debug_assert(shell_ui::shell_tab_drag_ext_should_send(true, 120.0, 100.0), "delta > 8ms sends")
     debug_assert(shell_ui::shell_tab_drag_ext_should_send(true, 5.0, 100.0), "clock reset sends")
 
-    // Cross outside sidebar -> immediate first move.
+    // Cross outside sidebar -> immediate first move carrying row geometry.
     t.hold_move(300.0, sy)
-    debug_assert(drag_calls() == ["tabDragUpdate:{\"phase\":\"move\",\"tabId\":2}"],
-      "first exit emits move immediately: " + drag_calls().join(","))
-    // Subsequent move after >=8ms (Tester::hold_move advances 16ms) -> next move emitted.
+    debug_assert(drag_calls().length() == 1 &&
+      drag_calls()[0].starts_with("tabDragUpdate:{\"phase\":\"move\",\"tabId\":2,\"rowW\":"),
+      "first exit emits move with row geometry immediately: " + drag_calls().join(","))
+    // Subsequent move after >=8ms (Tester::hold_move advances 16ms) -> lightweight move emitted.
     t.hold_move(340.0, sy)
-    debug_assert(drag_calls().length() == 2, "move after >=8ms emits again: " + drag_calls().join(","))
+    debug_assert(drag_calls().length() == 2 &&
+      drag_calls()[1] == "tabDragUpdate:{\"phase\":\"move\",\"tabId\":2}",
+      "subsequent move after >=8ms is lightweight: " + drag_calls().join(","))
     // Re-enter sidebar -> cancel emitted.
     t.hold_move(sx, sy)
     debug_assert(drag_calls().length() == 3 && drag_calls()[2] == "tabDragUpdate:{\"phase\":\"cancel\"}",
@@ -824,7 +828,9 @@ test "WebView drag_out: throttled move, no fly-back on drop, cancel on Escape/Sp
     t.press_at(sx2, sy2)
     t.hold_move(310.0, sy2)
     let _ = shell_ui::shell_tab_drag_cancel()
-    debug_assert(drag_calls() == ["tabDragUpdate:{\"phase\":\"move\",\"tabId\":2}", "tabDragUpdate:{\"phase\":\"cancel\"}"],
+    debug_assert(drag_calls().length() == 2 &&
+      drag_calls()[0].starts_with("tabDragUpdate:{\"phase\":\"move\",\"tabId\":2,\"rowW\":") &&
+      drag_calls()[1] == "tabDragUpdate:{\"phase\":\"cancel\"}",
       "Escape emits cancel: " + drag_calls().join(","))
     t.release(310.0, sy2)
     t.run_for(50.0)
@@ -837,7 +843,9 @@ test "WebView drag_out: throttled move, no fly-back on drop, cancel on Escape/Sp
     t.hold_move(310.0, sy3)
     st.apply_snapshot(SidebarSnapshot::{ ..st.snapshot.untracked(), active_space_id: "sp-other" })
     t.run_for(1000.0 / 60.0)
-    debug_assert(drag_calls() == ["tabDragUpdate:{\"phase\":\"move\",\"tabId\":2}", "tabDragUpdate:{\"phase\":\"cancel\"}"],
+    debug_assert(drag_calls().length() == 2 &&
+      drag_calls()[0].starts_with("tabDragUpdate:{\"phase\":\"move\",\"tabId\":2,\"rowW\":") &&
+      drag_calls()[1] == "tabDragUpdate:{\"phase\":\"cancel\"}",
       "Space switch emits cancel: " + drag_calls().join(","))
     t.release(310.0, sy3)
     t.run_for(50.0)
@@ -851,7 +859,9 @@ test "WebView drag_out: throttled move, no fly-back on drop, cancel on Escape/Sp
     t.press_at(sx4, sy4)
     t.hold_move(310.0, sy4)
     t.dispose()
-    debug_assert(drag_calls() == ["tabDragUpdate:{\"phase\":\"move\",\"tabId\":2}", "tabDragUpdate:{\"phase\":\"cancel\"}"],
+    debug_assert(drag_calls().length() == 2 &&
+      drag_calls()[0].starts_with("tabDragUpdate:{\"phase\":\"move\",\"tabId\":2,\"rowW\":") &&
+      drag_calls()[1] == "tabDragUpdate:{\"phase\":\"cancel\"}",
       "dispose mid-drag emits cancel: " + drag_calls().join(","))
   })
 }
@@ -874,21 +884,25 @@ test "WebView drag_out: out over the page the host's card is the one copy, the s
     let (sx, sy) = sd_at(t, "Beta", 0.5, 0.5)
     t.move_to(sx, sy)
     t.press_at(sx, sy)
-    t.hold_move(sx + 10.0, sy + 30.0)
+    t.hold_move(sx, sy + 30.0)
     t.run_for(200.0)
     debug_assert(beta_seen(), "held inside the sidebar its copy shows")
     t.hold_move(300.0, sy)
+    t.run_for(16.0)
+    debug_assert(beta_seen(), "before host cardShown ack, sidebar ghost stays visible (zero blank frame)")
+    st.track_invoke(904L, "tabDragUpdate")
+    st.handle_invoke_reply(904L, true, "{\"ok\":true,\"zone\":\"webview_left\",\"cardShown\":true}")
     t.run_for(50.0)
-    debug_assert(!beta_seen(), "out over the page the copy hides (the host's card follows)")
-    t.hold_move(sx + 10.0, sy + 30.0)
+    debug_assert(!beta_seen(), "after host cardShown ack, sidebar ghost hides (host card is the one copy)")
+    t.hold_move(sx, sy + 30.0)
     t.run_for(50.0)
     debug_assert(beta_seen(), "back in the sidebar the copy shows again")
     // Out again and let go where nothing happens: the copy shows to fly home.
     t.hold_move(310.0, sy)
-    t.run_for(50.0)
-    debug_assert(!beta_seen(), "out again: hidden again")
     st.track_invoke(903L, "tabDragUpdate")
-    st.handle_invoke_reply(903L, true, "{\"ok\":true,\"zone\":\"cancel\"}")
+    st.handle_invoke_reply(903L, true, "{\"ok\":true,\"zone\":\"cancel\",\"cardShown\":true}")
+    t.run_for(50.0)
+    debug_assert(!beta_seen(), "out again after ack: hidden again")
     t.release(310.0, sy)
     t.run_for(16.0)
     debug_assert(shell_ui::shell_tab_landing() && beta_seen(), "a drop that does nothing flies the copy home, seen")

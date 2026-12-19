@@ -287,6 +287,65 @@ inline bool DragCardIsLandscape(WebViewDragZone zone) {
          zone == WebViewDragZone::kOtherWindow;
 }
 
+// Sidebar row geometry carried over the handover from the sidebar ghost to
+// `ZanDragCardWidget`, so the floating popup opens at the exact same screen
+// rect (0pt jump) and morphs smoothly into upright/landscape card shapes.
+struct DragCardRowGeometry {
+  double row_w = 0.0;
+  double row_h = 0.0;
+  double grab_x = 0.0;
+  double grab_y = 0.0;
+
+  bool IsValid() const {
+    return std::isfinite(row_w) && std::isfinite(row_h) && row_w > 0.0 &&
+           row_h > 0.0 && std::isfinite(grab_x) && std::isfinite(grab_y);
+  }
+};
+
+struct DragCardPopupBounds {
+  int x = 0;
+  int y = 0;
+  int w = 0;
+  int h = 0;
+
+  bool operator==(const DragCardPopupBounds&) const = default;
+};
+
+// Show the floating drag card whenever the pointer leaves the sidebar, OR while
+// still in the sidebar when UI explicitly requests a row-handover card (row
+// geometry is valid and UI emitted start/move because the ghost overflows the
+// sidebar surface bounds).
+inline bool ShouldShowDragCard(WebViewDragZone zone,
+                               const DragCardRowGeometry& row) {
+  return zone != WebViewDragZone::kSidebar || row.IsValid();
+}
+
+// Computes screen bounds for `ZanDragCardWidget`, centred on `cursor` with
+// even dimensions when row geometry is supplied so `popup_w / 2 == popup_w / 2.0`
+// and the grab-anchored row aligns to 0pt with the sidebar ghost at handover.
+inline DragCardPopupBounds PlanDragCardPopupBounds(
+    const WebViewDragPoint& cursor,
+    const DragCardRowGeometry& row,
+    int room_dip) {
+  const int room = std::max(0, room_dip);
+  const int cx = std::isfinite(cursor.x) ? static_cast<int>(std::lround(cursor.x)) : 0;
+  const int cy = std::isfinite(cursor.y) ? static_cast<int>(std::lround(cursor.y)) : 0;
+  if (!row.IsValid()) {
+    const int w = static_cast<int>(kDragCardLandscapeW) + 2 * room;
+    const int h = static_cast<int>(kDragCardPortraitH) + 2 * room;
+    return {cx - w / 2, cy - h / 2, w, h};
+  }
+  const double rw = std::clamp(row.row_w, 1.0, 640.0);
+  const double rh = std::clamp(row.row_h, 1.0, 160.0);
+  const double gx = std::clamp(row.grab_x, 0.0, rw);
+  const double gy = std::clamp(row.grab_y, 0.0, rh);
+  const double max_rx = std::max({gx, rw - gx, kDragCardLandscapeW / 2.0});
+  const double max_ry = std::max({gy, rh - gy, kDragCardPortraitH / 2.0});
+  const int half_w = static_cast<int>(std::ceil(max_rx)) + room;
+  const int half_h = static_cast<int>(std::ceil(max_ry)) + room;
+  return {cx - half_w, cy - half_h, 2 * half_w, 2 * half_h};
+}
+
 // Where a torn-off tab's new window opens: `w`x`h` (shrunk to fit) with its
 // top-left where the landscape card's was (centred on the cursor), kept
 // whole inside the drop display's work area.

@@ -7703,8 +7703,21 @@ void ZanInvarSidebar::PostDragCard(std::optional<gfx::Point> cursor,
 void ZanInvarSidebar::ApplyPostedDragCard(uint64_t post_seq) {
   if (post_seq != drag_card_post_seq_) return;
   auto& drag = active_drag_state_;
-  if (!drag.cursor || !drag.active) {
+  if (!drag.active) {
     if (drag_card_) drag_card_->End();
+    return;
+  }
+  if (!drag.cursor) {
+    if (drag.prewarm_card) {
+      if (!drag_card_) {
+        views::Widget* w = host_view_ ? host_view_->GetWidget() : nullptr;
+        if (!w || !ZanDragCardWidget::IsAvailable()) return;
+        drag_card_ = std::make_unique<ZanDragCardWidget>(w->GetTopLevelWidget());
+      }
+      drag_card_->Prewarm();
+    } else if (drag_card_) {
+      drag_card_->End();
+    }
     return;
   }
   if (!drag_card_) {
@@ -7725,6 +7738,12 @@ void ZanInvarSidebar::CancelActiveTabDrag(bool immediate, bool async_hide) {
   active_drag_state_.source = {};
   active_drag_state_.active = false;
   active_drag_state_.tab_id = -1;
+  active_drag_state_.prewarm_card = false;
+  active_drag_state_.row_geom = {};
+  active_drag_state_.row_active = false;
+  active_drag_state_.row_half = false;
+  active_drag_state_.row_discarded = false;
+  active_drag_state_.row_bg.clear();
   active_drag_state_.last_zone = zan::WebViewDragZone::kSidebar;
   active_drag_state_.target_window_id.clear();
   active_drag_state_.target_window_title.clear();
@@ -7737,6 +7756,7 @@ void ZanInvarSidebar::CancelActiveTabDrag(bool immediate, bool async_hide) {
   drag_move_flush_timer_.Stop();
   FlushSupersededDragMoveReply(
       drag_move_coalescer_.ConsumePendingForImmediatePhase());
+  last_drag_move_reply_ = base::DictValue();
   ++active_drag_state_.seq;
   ++split_drop_target_post_seq_;
   PostDragCard(std::nullopt, base::DictValue());
@@ -7916,7 +7936,8 @@ void ZanInvarSidebar::HandleTabDragUpdate(TabStripModel* model,
                                           int32_t reply_surface_id,
                                           uint64_t req_id) {
   const std::string* phase_ptr = params.FindString("phase");
-  if (!phase_ptr || (*phase_ptr != "move" && *phase_ptr != "drop" && *phase_ptr != "cancel")) {
+  if (!phase_ptr || (*phase_ptr != "prepare" && *phase_ptr != "move" &&
+                     *phase_ptr != "drop" && *phase_ptr != "cancel")) {
     Reply(reply_surface_id, req_id, false, base::Value("invalid_phase"));
     return;
   }
@@ -7936,6 +7957,33 @@ void ZanInvarSidebar::HandleTabDragUpdate(TabStripModel* model,
     return;
   }
   const int tab_id = *tab_id_opt;
+
+  if (!active_drag_state_.active || active_drag_state_.tab_id != tab_id) {
+    active_drag_state_.row_geom = {};
+    active_drag_state_.row_active = false;
+    active_drag_state_.row_half = false;
+    active_drag_state_.row_discarded = false;
+    active_drag_state_.row_bg.clear();
+    active_drag_state_.has_cached_card_meta = false;
+  }
+  const zan::DragCardRowGeometry incoming_geom{
+      params.FindDouble("rowW").value_or(0.0),
+      params.FindDouble("rowH").value_or(0.0),
+      params.FindDouble("grabX").value_or(0.0),
+      params.FindDouble("grabY").value_or(0.0),
+  };
+  if (incoming_geom.IsValid()) {
+    active_drag_state_.row_geom = incoming_geom;
+    active_drag_state_.row_active = params.FindBool("rowActive").value_or(false);
+    active_drag_state_.row_half = params.FindBool("rowHalf").value_or(false);
+    active_drag_state_.row_discarded = params.FindBool("rowDiscarded").value_or(false);
+    if (const std::string* bg = params.FindString("rowBg")) {
+      active_drag_state_.row_bg = *bg;
+    } else {
+      active_drag_state_.row_bg.clear();
+    }
+    active_drag_state_.has_cached_card_meta = false;
+  }
 
   if (phase == "move") {
     const int64_t now_us =
@@ -8113,8 +8161,20 @@ void ZanInvarSidebar::ExecuteTabDragUpdate(TabStripModel* model,
     active_drag_state_.thumbnail = {};
     active_drag_state_.active = true;
     active_drag_state_.tab_id = tab_id;
+    active_drag_state_.prewarm_card = false;
+    active_drag_state_.has_cached_card_meta = false;
     active_drag_state_.source = source->GetWeakPtr();
     CaptureDragThumbnail(source);
+  }
+  if (phase == "prepare") {
+    active_drag_state_.prewarm_card = true;
+    PostDragCard(std::nullopt, base::DictValue());
+    base::DictValue res;
+    res.Set("ok", true);
+    res.Set("zone", "sidebar");
+    res.Set("cardShown", false);
+    Reply(reply_surface_id, req_id, true, base::Value(std::move(res)));
+    return;
   }
   active_drag_state_.last_zone = zone_res.zone;
   active_drag_state_.target_window_id = zone_res.target_window_id;
@@ -8136,11 +8196,16 @@ void ZanInvarSidebar::ExecuteTabDragUpdate(TabStripModel* model,
     active_drag_state_.last_posted_drop_side = desired_side;
     PostSplitDropTargetUpdate(desired_side, /*suppress_animation=*/false);
   }
-  if (zone_res.zone == zan::WebViewDragZone::kSidebar) {
+  const zan::DragCardRowGeometry& row_geom = active_drag_state_.row_geom;
+  const bool should_show = zan::ShouldShowDragCard(zone_res.zone, row_geom);
+  if (!should_show) {
+    active_drag_state_.prewarm_card = false;
+    active_drag_state_.has_cached_card_meta = false;
     if (active_drag_state_.cursor.has_value()) {
       PostDragCard(std::nullopt, base::DictValue());
     }
   } else {
+    active_drag_state_.prewarm_card = false;
     const std::string title = base::UTF16ToUTF8(source->GetTitle());
     const std::string url = source->GetVisibleURL().spec();
     const bool dark = IsHostDark(host_bv);
@@ -8176,6 +8241,18 @@ void ZanInvarSidebar::ExecuteTabDragUpdate(TabStripModel* model,
       card.Set("iconScope", GetFaviconScopeKey());
       card.Set("dark", dark);
       card.Set("sideways", zan::DragCardIsLandscape(zone_res.zone));
+      if (row_geom.IsValid()) {
+        card.Set("rowW", row_geom.row_w);
+        card.Set("rowH", row_geom.row_h);
+        card.Set("grabX", row_geom.grab_x);
+        card.Set("grabY", row_geom.grab_y);
+        card.Set("rowActive", active_drag_state_.row_active);
+        card.Set("rowHalf", active_drag_state_.row_half);
+        card.Set("rowDiscarded", active_drag_state_.row_discarded);
+        if (!active_drag_state_.row_bg.empty()) {
+          card.Set("rowBg", active_drag_state_.row_bg);
+        }
+      }
       PostDragCard(cursor, std::move(card));
     }
   }
@@ -8185,6 +8262,7 @@ void ZanInvarSidebar::ExecuteTabDragUpdate(TabStripModel* model,
   res.Set("targetWindowId", zone_res.target_window_id);
   res.Set("targetWindowTitle", zone_res.target_window_title);
   res.Set("canSplit", can_split); res.Set("canDetach", can_detach);
+  res.Set("cardShown", should_show && drag_card_ && drag_card_->IsPresented());
   last_drag_move_reply_ = res.Clone();
   Reply(reply_surface_id, req_id, true, base::Value(std::move(res)));
 }
@@ -8208,6 +8286,9 @@ void ZanInvarSidebar::FlushSupersededDragMoveReply(
     res.Set("ok", true);
     res.Set("zone", zan::WebViewDragZoneToString(active_drag_state_.last_zone));
   }
+  res.Set("cardShown",
+          active_drag_state_.active && active_drag_state_.cursor.has_value() &&
+              drag_card_ && drag_card_->IsPresented());
   Reply(req->reply_surface_id, req->req_id, true, base::Value(std::move(res)));
 }
 
