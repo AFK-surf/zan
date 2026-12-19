@@ -593,3 +593,94 @@ test "Settings About narrow 320pt/360pt/640pt: update errors wrap before diagnos
     }
   })
 }
+
+test "Settings opened directly at Shortcuts (the app menu's Keyboard Shortcuts) lands on Shortcuts on the first frame, no slide from General (Light+Dark)" {
+  with_zan_test_globals(fn() {
+    let mut id = 18870
+    for dark in [false, true] {
+      let tag = if dark { "dark" } else { "light" }
+      for mounted_open in [false, true] {
+        id += 1
+        let store = SidebarStore::new(id, fn(_, _) { () }, fn(_, _, _, _) { () })
+        let snap = about_snapshot(dark, "up-to-date", ov_scope="shortcuts", seq=1, open=true)
+        if mounted_open { store.apply_snapshot(parse_snapshot_json(snap)) }
+        let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_overlay_view(root, store) }, w=1280.0, h=900.0, theme=lg::ui_theme)
+        if !mounted_open {
+          t.draw()
+          store.apply_snapshot(parse_snapshot_json(snap))
+        }
+        t.frame(ms=16.0)
+        let case = if mounted_open { "initial-mount" } else { "open-from-closed" }
+        let (_, sy, _, _) = t.get(view::Role::Button, label="Shortcuts").rect
+        let face = about_selected_face_y(t, dark)
+        debug_assert(face >= 0.0 && (face - sy).abs() <= 1.0, "\{tag} \{case} first frame: selected capsule y=\{face} must sit on Shortcuts y=\{sy}")
+        debug_assert(t.find("Reopen Closed Tab") is Some(_), "\{tag} \{case} first frame: the Shortcuts page itself is shown")
+        t.run_for(300.0)
+        t.draw()
+        let (_, sy_rest, _, _) = t.get(view::Role::Button, label="Shortcuts").rect
+        let face_rest = about_selected_face_y(t, dark)
+        debug_assert(face_rest >= 0.0 && (face_rest - sy_rest).abs() <= 0.5, "\{tag} \{case} at rest: selected capsule y=\{face_rest} on Shortcuts y=\{sy_rest}")
+        t.dispose()
+      }
+    }
+  })
+}
+
+test "app menu Keyboard Shortcuts reaches Settings › Shortcuts on a host that keeps no `shortcuts` scope (told `all`): first frame, and at once in an open Settings" {
+  with_zan_test_globals(fn() {
+    let mut id = 18890
+    for dark in [false, true] {
+      let tag = if dark { "dark" } else { "light" }
+      id += 2
+      let side_calls : Array[String] = []
+      let sb = SidebarStore::new(id, fn(m, p) { side_calls.push(m + ":" + p) }, fn(_, _, _, _) { () })
+      sb.apply_snapshot(parse_snapshot_json(about_snapshot(dark, "up-to-date", ov_scope="all", seq=1, open=false)))
+      // 1. The sidebar's row (one Tester at a time: the sidebar's first, gone before the overlay's is made).
+      let ts = ui::Tester::tree(fn(root : view::View) -> Unit { build_sidebar_view(root, sb) }, w=240.0, h=720.0, platform=3, keys=3, theme=lg::ui_theme)
+      ts.draw()
+      ts.click(view::Role::Button, label="Zan Menu")
+      ts.run_for(200.0)
+      ts.click(view::Role::MenuItem, label="More Tools")
+      ts.run_for(200.0)
+      side_calls.clear()
+      ts.click(view::Role::MenuItem, label="Keyboard Shortcuts")
+      ts.draw()
+      debug_assert(side_calls.join(",") == "openCommandOverlay:{\"intent\":\"settings\",\"scope\":\"shortcuts\"}", tag + ": the host is told `shortcuts`: " + side_calls.join(","))
+      debug_assert(zan_settings_page_ask.untracked().2 && zan_settings_page_ask.untracked().3 == shell_ui::SETTINGS_TAB_SHORTCUTS, tag + ": the window's Settings asked for Shortcuts")
+      ts.dispose()
+      // 2. The host opens Settings at `all` (ShowFromHost keeps no `shortcuts`): Shortcuts on the first frame.
+      let ov = SidebarStore::new(id + 1, fn(_, _) { () }, fn(_, _, _, _) { () })
+      let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_overlay_view(root, ov) }, w=1280.0, h=900.0, theme=lg::ui_theme)
+      ov.apply_snapshot(parse_snapshot_json(about_snapshot(dark, "up-to-date", ov_scope="all", seq=1, open=false)))
+      t.draw()
+      let on_page = fn(what : String, label : String, tol : Double) {
+        let (_, sy, _, _) = t.get(view::Role::Button, label=label).rect
+        let face = about_selected_face_y(t, dark)
+        debug_assert(face >= 0.0 && (face - sy).abs() <= tol, tag + " " + what + ": selected capsule y=\{face} on " + label + " y=\{sy}")
+      }
+      ov.apply_snapshot(parse_snapshot_json(about_snapshot(dark, "up-to-date", ov_scope="all", seq=1, open=true)))
+      t.frame(ms=16.0)
+      on_page("host told all, first frame", "Shortcuts", 1.0)
+      t.run_for(300.0)
+      on_page("host told all, at rest", "Shortcuts", 0.5)
+      debug_assert(!zan_settings_page_ask.untracked().2, tag + ": the ask is taken once")
+      // 3. Open on General: asked again (as the row asks), it moves at once, before any open from the host; the host's
+      // echo past its burst guard keeps it there.
+      t.click(view::Role::Button, label="General")
+      t.run_for(300.0)
+      settings_page_open(sb, shell_ui::SETTINGS_TAB_SHORTCUTS, ov_scope="shortcuts")
+      t.run_for(300.0)
+      on_page("open Settings, at once", "Shortcuts", 0.5)
+      ov.apply_snapshot(parse_snapshot_json(about_snapshot(dark, "up-to-date", ov_scope="all", seq=2, open=true)))
+      t.run_for(300.0)
+      on_page("the host's echo", "Shortcuts", 0.5)
+      // 4. A plain Settings open afterwards is General again.
+      ov.apply_snapshot(parse_snapshot_json(about_snapshot(dark, "up-to-date", ov_scope="all", seq=3, open=false)))
+      t.run_for(300.0)
+      ov.apply_snapshot(parse_snapshot_json(about_snapshot(dark, "up-to-date", ov_scope="all", seq=4, open=true)))
+      t.run_for(300.0)
+      on_page("a later plain open", "General", 0.5)
+      t.dispose()
+    }
+  })
+}

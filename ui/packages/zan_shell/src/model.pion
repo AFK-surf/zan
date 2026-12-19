@@ -2128,7 +2128,7 @@ pub fn SidebarStore::new(
   has_host_dark_mode.set_broadcast(true)
   zan_theme_override.set_broadcast(true)
   zan_boost_ask.set_broadcast(true)
-  zan_settings_boosts_ask.set_broadcast(true)
+  zan_settings_page_ask.set_broadcast(true)
   zan_open_overlay_windows.set_broadcast(true)
   zan_window_popup_stop.set_broadcast(true)
   // (the theme editor, in the overlay, previews on every window's frame and sidebar as it is dragged)

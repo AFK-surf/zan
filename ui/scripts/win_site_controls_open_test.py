@@ -230,6 +230,7 @@ class WinSiteControlsOpenTests(unittest.TestCase):
             ["New Tab", "Profile smoke"],
         ]
         close_polls = [0]
+        command_bar = {"open": False, "seen": False}
 
         class FakeBrowser:
             proc = None
@@ -237,10 +238,26 @@ class WinSiteControlsOpenTests(unittest.TestCase):
             def __init__(self):
                 self.desktop = self
 
-            def click(self, label):
-                pass
+            def click(self, label, **_):
+                # (the Zan Menu's Command Bar row opens the bar; Escape puts it away)
+                if label == "Command Bar":
+                    command_bar.update(open=True, seen=True)
 
-            def find(self, label):
+            def shortcut(self, combo):
+                if combo == "{ESC}":
+                    # (Escape before the field has the keys reaches the page, not the bar)
+                    if command_bar.get("polls", 0) > 1:
+                        command_bar["open"] = False
+
+            def find(self, label, **_):
+                if label == "Command Bar":
+                    return [SimpleNamespace(element_info=SimpleNamespace(control_type="Group"))] if command_bar["open"] else []
+                if label == "Command Bar Search":
+                    # (the field takes the keys a poll after the bar shows: Escape waits for it)
+                    command_bar["polls"] = command_bar.get("polls", 0) + 1
+                    focused = command_bar["open"] and command_bar["polls"] > 1
+                    return [SimpleNamespace(element_info=SimpleNamespace(
+                        control_type="Edit", element=SimpleNamespace(CurrentHasKeyboardFocus=focused)))] if command_bar["open"] else []
                 return [SimpleNamespace(
                     element_info=SimpleNamespace(control_type="MenuItem"),
                     iface_invoke=SimpleNamespace(Invoke=lambda: pages_state.__setitem__("t2", ("chrome://extensions/", "Extensions"))),
@@ -280,9 +297,10 @@ class WinSiteControlsOpenTests(unittest.TestCase):
                     return val
             raise RuntimeError(f"Timed out waiting for {desc}")
 
-        with mock.patch.object(app_menu, "MENU", (("Extensions", "extensions"),)):
+        with mock.patch.object(app_menu, "MENU", ((("Extensions",), "extensions"),)):
             app_menu.check_pages(FakeBrowser(), until)
         self.assertEqual(close_polls[0], 3)
+        self.assertTrue(command_bar["seen"] and not command_bar["open"])
 
 
 if __name__ == "__main__":

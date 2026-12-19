@@ -829,6 +829,9 @@ def check_profiles(exe, lib):
             if TRACE.enabled:
                 case_rename(browser, created)
                 close_settings(browser, "Settings closed before trace cases")
+                # (the Zan Menu is the sidebar's on Windows alone: macOS keeps its menu bar, runtime_inventory.STATE_PLATFORMS)
+                if sys.platform == "win32":
+                    app_menu.check_command_bar(browser, until)
                 case_drag_before(browser)
                 check_navigation(browser, until, before_input=TRACE.finish)
                 app_menu.check_pages(browser, until, settings=True)

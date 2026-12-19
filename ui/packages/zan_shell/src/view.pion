@@ -1288,6 +1288,15 @@ fn zan_menu_row_ground(hue : Option[Int64], dark : Bool, lit : Double) -> Int64 
   }
 }
 
+/// What marks a ready update in a menu (its row's glyph, the `...` button's dot): the Space's color as its shortcuts
+/// read it, or on Paper (no color of its own) the ink itself.
+fn zan_menu_mark_ink(hue : Option[Int64], dark : Bool) -> Int64 {
+  match hue {
+    Some(_) => zan_menu_key_ink(hue, dark)
+    None => lg::surface_for(dark).ink
+  }
+}
+
 /// A divider's line: the neutral separator of the light or dark surface (8% ink / 10% white), never the Space's color,
 /// as quiet as the system's own menus draw theirs.
 fn zan_menu_divider(dark : Bool) -> Int64 {
@@ -1340,6 +1349,8 @@ fn sidebar_ctx_row_look(
   icon_by : () -> String,
   trailing_by : Option[() -> String],
   keys_by~ : Option[() -> String] = None,
+  icon_ink~ : Option[(view::View) -> Int64] = None,
+  opens~ : Bool = false,
 ) -> Unit {
     let hover_t = shell_ui::shell_fade(b, fn() { lit() })
     let _ = b
@@ -1356,7 +1367,9 @@ fn sidebar_ctx_row_look(
     .ring_inset(true)
     let _ = b.box(fn(ic : view::View) -> Unit {
       let _ = ic.width(view::Live::Is(Some(18.0))).height(view::Live::Is(Some(18.0))).rigid().center().points(view::Live::Is(false))
-      let _ = shell_ui::shell_icon_by(ic, icon_by, size=shell_ui::IC_MD, color_by=fn() { lg::surface_in(ic).ink })
+      let _ = shell_ui::shell_icon_by(ic, icon_by, size=shell_ui::IC_MD, color_by=fn() {
+        match icon_ink { Some(f) => f(ic), None => lg::surface_in(ic).ink }
+      })
     })
     let _ = b.box(fn(lbl : view::View) -> Unit {
       let _ = lbl.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_width(view::Live::Is(Some(0.0))).clips(view::Live::Is(true)).points(view::Live::Is(false))
@@ -1396,6 +1409,14 @@ fn sidebar_ctx_row_look(
         })
       }
       None => ()
+    }
+    // (a row that turns the card to a page of its own: a quiet chevron at its end, as Settings' rows that open one)
+    if opens {
+      let _ = b.box(fn(ch : view::View) -> Unit {
+        let _ = ch.width(view::Live::Is(Some(12.0))).height(view::Live::Is(Some(12.0))).rigid().center().points(view::Live::Is(false))
+          .margin(view::Live::Is((0.0, 0.0, 2.0, 0.0)))
+        let _ = shell_ui::shell_icon(ch, shell_ui::ICON_CHEVRON_RIGHT, size=shell_ui::IC_SM, color_by=fn() { zan_menu_key_ink(zan_menu_hue_ctx.get(ch), lg::is_dark_in(ch)) })
+      })
     }
 }
 
@@ -1472,17 +1493,19 @@ fn sidebar_menu_item(
   trailing_by~ : Option[() -> String] = None,
   keys_by~ : Option[() -> String] = None,
   a11y_by~ : Option[() -> String] = None,
-) -> Unit {
+  icon_ink~ : Option[(view::View) -> Int64] = None,
+  opens~ : Bool = false,
+) -> view::View {
   let a11y_fn = match a11y_by {
     Some(f) => f
     None => label_by
   }
-  let _ = menu.item(
+  menu.item(
     parent,
     a11y_fn,
     fn(_v) -> Unit { on_press() },
     fn(b : view::View, it : headless::MenuItem) -> Unit {
-      sidebar_ctx_row_look(b, fn() { it.hovered() || it.pressed() || it.focus_shown() }, label_by, icon_by, trailing_by, keys_by~)
+      sidebar_ctx_row_look(b, fn() { it.hovered() || it.pressed() || it.focus_shown() }, label_by, icon_by, trailing_by, keys_by~, icon_ink~, opens~)
     },
   )
 }
@@ -1542,55 +1565,142 @@ fn build_sidebar_context_menu(
 
     // 5b. App menu (Zen's `...`): the browser's own commands, each with the shortcut it really has.
     // A keyboard menu: the arrows move along its rows, Escape closes it, and so does the
-    // focus moving on (Tab).
+    // focus moving on (Tab). Its More Tools row turns the same card to a page of its own (no host call: a local
+    // state of the menu, made anew each time it opens), whose top row, ← and Escape turn it back.
     body.show(fn() { kind_by() == "app" }, at_once=true, fn(am : view::View) -> Unit {
       let mac = proto::keys_are_macos(ui::platform())
-      let run = fn(command : String) -> () -> Unit {
+      let call = fn(method : String, params : String) -> () -> Unit {
         fn() {
           store.close_context_menu()
-          (store.invoke)("executeCommand", json_obj_str("command", command))
+          (store.invoke)(method, params)
         }
       }
-      let open_overlay = fn(intent : String) -> () -> Unit {
-        fn() {
-          store.close_context_menu()
-          (store.invoke)("openCommandOverlay", json_obj_overlay(intent, "all"))
-        }
-      }
+      let run = fn(command : String) -> () -> Unit { call("executeCommand", json_obj_str("command", command)) }
+      let open_overlay = fn(intent : String) -> () -> Unit { call("openCommandOverlay", json_obj_overlay(intent, "all")) }
+      let open_settings_at = fn(section : String) -> () -> Unit { call("openCommandOverlay", json_obj_overlay("settings", section)) }
       // (a shortcut beside a row only where the sidebar is wide enough to keep its label whole: a long label, wider)
       let keys_from = fn(k : String, least : Double) -> Option[() -> String] { Some(fn() { if store.sidebar_content_w(am) >= least { k } else { "" } }) }
       let keys = fn(k : String) -> Option[() -> String] { keys_from(k, 220.0) }
-      let _ = headless::menu(
-        am,
-        fn(panel : view::View, menu : headless::Menu) -> Unit {
-          let _ = panel.gap(view::Live::Is(1.0))
-          sidebar_menu_item(menu, panel, fn() { "New Tab" }, fn() { shell_ui::ICON_PLUS }, open_overlay("newTab"), keys_by=keys(proto::shortcut_mod_label(mac, "T")), a11y_by=Some(fn() { "Open a New Tab" }))
-          // (a window and a private one, where the host opens them: an older host shows neither)
-          let open_window = fn(incognito : Bool) -> () -> Unit { fn() { store.close_context_menu(); zan_open_window(store, incognito) } }
-          // (the two window rows show their shortcuts together, where the longer one keeps its label whole)
-          panel.show(fn() { store.can_open_window.get() }, at_once=true, fn(w : view::View) -> Unit {
-            sidebar_menu_item(menu, w, fn() { "New Window" }, fn() { shell_ui::ICON_TAB }, open_window(false), keys_by=keys_from(proto::shortcut_mod_label(mac, "N"), ZAN_WINDOW_KEYS_W))
-          })
-          panel.show(fn() { store.can_open_incognito.get() }, at_once=true, fn(w : view::View) -> Unit {
-            sidebar_menu_item(menu, w, fn() { "New Private Window" }, fn() { shell_ui::ICON_EYE_OFF }, open_window(true), keys_by=keys_from(proto::shortcut_shift_mod_label(mac, "N"), ZAN_WINDOW_KEYS_W))
-          })
-          sidebar_menu_item(menu, panel, fn() { "Reopen Closed Tab" }, fn() { shell_ui::ICON_UNDO }, run("restoreTab"))
-          sidebar_ctx_divider(panel)
-          sidebar_menu_item(menu, panel, fn() { "Find in Page" }, fn() { shell_ui::ICON_SEARCH }, run("find"), keys_by=keys(proto::shortcut_mod_label(mac, "F")))
-          sidebar_menu_item(menu, panel, fn() { "Save Page As…" }, fn() { shell_ui::ICON_ARROW_DOWN }, run("savePage"), keys_by=keys(proto::shortcut_save_page(mac)))
-          sidebar_ctx_divider(panel)
-          sidebar_menu_item(menu, panel, fn() { "History" }, fn() { shell_ui::ICON_CLOCK }, run("openHistory"))
-          sidebar_menu_item(menu, panel, fn() { "Downloads" }, fn() { shell_ui::ICON_DOWNLOAD }, run("openDownloads"))
-          sidebar_menu_item(menu, panel, fn() { "Bookmarks" }, fn() { shell_ui::ICON_BOOKMARK }, run("openBookmarks"))
-          sidebar_menu_item(menu, panel, fn() { "Extensions" }, fn() { shell_ui::ICON_ZAP }, run("openExtensions"))
-          sidebar_ctx_divider(panel)
-          sidebar_menu_item(menu, panel, fn() { "Developer Tools" }, fn() { shell_ui::ICON_TERMINAL }, run("toggleDevTools"))
-          sidebar_menu_item(menu, panel, fn() { "Settings" }, fn() { shell_ui::ICON_SETTINGS }, open_overlay("settings"))
-          sidebar_enter_menu(panel, root, store, menu_opener.v is Some((_, true)), fn() { menu.focus_first() })
-        },
-        label=fn() { "Zan Menu" },
-        roving=true,
-      )
+      let ready = fn() { store.update_status.get().state == "ready" }
+      // (which page the card shows, and how the last turn came: by the keys, the focus lands shown)
+      let more = signals::signal(false)
+      let turned : signals::Ref[Option[Bool]] = signals::ref_new(None)
+      // (rows are told by their node ids, never held: no Ref keeps a View of the tree it lives in)
+      let by_keys_on = fn(v : view::View, id : Option[view::NodeId]) -> Bool {
+        match id { Some(n) => v.tree.focused_now() == (Some(n), true), None => false }
+      }
+      let focus_id = fn(v : view::View, id : Option[view::NodeId], shown : Bool) -> Bool {
+        match id { Some(n) => match v.tree.view_of(n) { Some(r) => r.ask_focus(visible=shown), None => false }, None => false }
+      }
+      let open_window = fn(incognito : Bool) -> () -> Unit { fn() { store.close_context_menu(); zan_open_window(store, incognito) } }
+      am.show(fn() { !more.get() }, at_once=true, fn(page : view::View) -> Unit {
+        let _ = headless::menu(
+          page,
+          fn(panel : view::View, menu : headless::Menu) -> Unit {
+            let _ = panel.gap(view::Live::Is(1.0))
+            // (a staged update first, in the Space's color, only while one is ready: its rule goes with it)
+            panel.show(ready, at_once=true, fn(u : view::View) -> Unit {
+              let _ = u.gap(view::Live::Is(1.0))
+              sidebar_menu_item(menu, u, fn() { "Restart to Update" }, fn() { shell_ui::ICON_RELOAD }, call("restartToUpdate", "{}"),
+                icon_ink=Some(fn(ic) { zan_menu_mark_ink(zan_menu_hue_ctx.get(ic), lg::is_dark_in(ic)) })) |> ignore
+              sidebar_ctx_divider(u)
+            })
+            sidebar_menu_item(menu, panel, fn() { "Command Bar" }, fn() { shell_ui::ICON_COMMAND }, open_overlay("command"), keys_by=keys(proto::shortcut_mod_label(mac, "K"))) |> ignore
+            sidebar_menu_item(menu, panel, fn() { "New Tab" }, fn() { shell_ui::ICON_PLUS }, open_overlay("newTab"), keys_by=keys(proto::shortcut_mod_label(mac, "T")), a11y_by=Some(fn() { "Open a New Tab" })) |> ignore
+            // (a window and a private one, where the host opens them: an older host shows neither)
+            // (the two window rows show their shortcuts together, where the longer one keeps its label whole)
+            panel.show(fn() { store.can_open_window.get() }, at_once=true, fn(w : view::View) -> Unit {
+              sidebar_menu_item(menu, w, fn() { "New Window" }, fn() { shell_ui::ICON_TAB }, open_window(false), keys_by=keys_from(proto::shortcut_mod_label(mac, "N"), ZAN_WINDOW_KEYS_W)) |> ignore
+            })
+            panel.show(fn() { store.can_open_incognito.get() }, at_once=true, fn(w : view::View) -> Unit {
+              sidebar_menu_item(menu, w, fn() { "New Private Window" }, fn() { shell_ui::ICON_EYE_OFF }, open_window(true), keys_by=keys_from(proto::shortcut_shift_mod_label(mac, "N"), ZAN_WINDOW_KEYS_W)) |> ignore
+            })
+            // (as long a label beside three caps: from the same width as the window rows')
+            sidebar_menu_item(menu, panel, fn() { "Reopen Closed Tab" }, fn() { shell_ui::ICON_UNDO }, run("restoreTab"), keys_by=keys_from(proto::shortcut_shift_mod_label(mac, "T"), ZAN_WINDOW_KEYS_W)) |> ignore
+            sidebar_ctx_divider(panel)
+            sidebar_menu_item(menu, panel, fn() { "Find in Page" }, fn() { shell_ui::ICON_SEARCH }, run("find"), keys_by=keys(proto::shortcut_mod_label(mac, "F"))) |> ignore
+            sidebar_ctx_divider(panel)
+            sidebar_menu_item(menu, panel, fn() { "History" }, fn() { shell_ui::ICON_CLOCK }, run("openHistory"), keys_by=keys(proto::shortcut_mod_label(mac, "H"))) |> ignore
+            sidebar_menu_item(menu, panel, fn() { "Downloads" }, fn() { shell_ui::ICON_DOWNLOAD }, run("openDownloads"), keys_by=keys(proto::shortcut_mod_label(mac, "J"))) |> ignore
+            sidebar_menu_item(menu, panel, fn() { "Extensions" }, fn() { shell_ui::ICON_ZAP }, run("openExtensions")) |> ignore
+            sidebar_ctx_divider(panel)
+            let more_id : signals::Ref[Option[view::NodeId]] = signals::ref_new(None)
+            let row = sidebar_menu_item(menu, panel, fn() { "More Tools" }, fn() { shell_ui::ICON_MORE }, fn() {
+              turned.v = Some(by_keys_on(panel, more_id.v))
+              more.set(true)
+            }, opens=true)
+            more_id.v = Some(row.id())
+            // (→ turns to its page as Enter does, the keys on it)
+            row.on_focused_key(fn(k) {
+              if k.mods != 0 || k.code != ui::key_code_right { return false }
+              turned.v = Some(true)
+              more.set(true)
+              true
+            }) |> ignore
+            sidebar_menu_item(menu, panel, fn() { "Settings" }, fn() { shell_ui::ICON_SETTINGS }, open_overlay("settings"), keys_by=keys(proto::shortcut_mod_label(mac, ","))) |> ignore
+            // (back from More Tools: the focus on its row again, shown where the keys turned back; else as it opened)
+            match turned.v {
+              Some(keyed) => sidebar_enter_menu(panel, root, store, true, fn() { focus_id(panel, more_id.v, keyed) })
+              None => sidebar_enter_menu(panel, root, store, menu_opener.v is Some((_, true)), fn() { menu.focus_first() })
+            }
+          },
+          label=fn() { "Zan Menu" },
+          roving=true,
+        )
+      })
+      am.show(fn() { more.get() }, at_once=true, fn(page : view::View) -> Unit {
+        // (by ← or Escape: the keys', the focus shown where it lands; by its row, the keys' only where Enter pressed it
+        // with the focus on it, never a pointer's press while the keys rest on another row)
+        let back_by = fn(keyed : Bool) { turned.v = Some(keyed); more.set(false) }
+        let back_id : signals::Ref[Option[view::NodeId]] = signals::ref_new(None)
+        let first_id : signals::Ref[Option[view::NodeId]] = signals::ref_new(None)
+        let _ = headless::menu(
+          page,
+          fn(panel : view::View, menu : headless::Menu) -> Unit {
+            let _ = panel.gap(view::Live::Is(1.0))
+            let back_row = sidebar_menu_item(menu, panel, fn() { "More Tools" }, fn() { shell_ui::ICON_BACK }, fn() { back_by(by_keys_on(panel, back_id.v)) }, a11y_by=Some(fn() { "Back to Zan Menu" }))
+            back_id.v = Some(back_row.id())
+            sidebar_ctx_divider(panel)
+            let first = sidebar_menu_item(menu, panel,
+              fn() { if store.top_toolbar_preferred_visible.get() { "Hide Top Toolbar" } else { "Show Top Toolbar" } },
+              fn() { shell_ui::ICON_GRID }, fn() {
+                let next = !store.top_toolbar_preferred_visible.get()
+                call("setTopToolbarVisible", json_obj_bool("visible", next))()
+              })
+            first_id.v = Some(first.id())
+            sidebar_menu_item(menu, panel, fn() { "Save Page As…" }, fn() { shell_ui::ICON_ARROW_DOWN }, run("savePage"), keys_by=keys(proto::shortcut_save_page(mac))) |> ignore
+            sidebar_ctx_divider(panel)
+            // (a private window keeps no bookmarks of its own and imports nothing: neither row, nor their rule)
+            panel.show(fn() { !store.is_off_the_record.get() }, at_once=true, fn(g : view::View) -> Unit {
+              let _ = g.gap(view::Live::Is(1.0))
+              sidebar_menu_item(menu, g, fn() { "Bookmarks" }, fn() { shell_ui::ICON_BOOKMARK }, run("openBookmarks"), keys_by=keys_from(proto::shortcut_shift_mod_label(mac, "O"), ZAN_WINDOW_KEYS_W)) |> ignore
+              sidebar_menu_item(menu, g, fn() { "Import Browser Data…" }, fn() { shell_ui::ICON_DOWNLOAD }, open_settings_at("import")) |> ignore
+              sidebar_ctx_divider(g)
+            })
+            sidebar_menu_item(menu, panel, fn() { "Developer Tools" }, fn() { shell_ui::ICON_TERMINAL }, run("toggleDevTools"), keys_by=keys_from(proto::shortcut_shift_mod_label(mac, "I"), ZAN_WINDOW_KEYS_W)) |> ignore
+            // (Shortcuts is a page the host keeps no scope for: asked of this window's Settings itself, `shortcuts` told
+            // the host for one that comes to keep it)
+            sidebar_menu_item(menu, panel, fn() { "Keyboard Shortcuts" }, fn() { shell_ui::ICON_COMMAND }, fn() {
+              store.close_context_menu()
+              settings_page_open(store, shell_ui::SETTINGS_TAB_SHORTCUTS, ov_scope="shortcuts")
+            }) |> ignore
+            panel.show(fn() { !ready() }, at_once=true, fn(c : view::View) -> Unit {
+              sidebar_menu_item(menu, c, fn() { "Check for Updates" }, fn() { shell_ui::ICON_RELOAD }, fn() {
+                store.close_context_menu()
+                (store.invoke)("checkForUpdates", "{}")
+                (store.invoke)("openCommandOverlay", json_obj_overlay("settings", "about"))
+              }) |> ignore
+            })
+            sidebar_menu_item(menu, panel, fn() { "About Zan" }, fn() { shell_ui::ICON_INFO }, open_settings_at("about")) |> ignore
+            // (turned by the keys: on its first tool, past the row back)
+            sidebar_enter_menu(panel, root, store, turned.v == Some(true), fn() { focus_id(panel, first_id.v, true) })
+          },
+          label=fn() { "More Tools" },
+          roving=true,
+          on_close=fn() { back_by(true) },
+          close_key=ui::key_code_left,
+        )
+      })
     })
 
     // 6. All-Spaces Overflow Picker (virtualized via scrolls_reused so 16/32+ Spaces stay bounded < 64 fan-out).
@@ -1788,6 +1898,21 @@ fn build_sidebar_footer(sb : view::View, store : SidebarStore) -> Unit {
 
   // What plays in the background, right above the foot.
   build_media_bar(sb, store)
+}
+
+/// A ready update's quiet mark on the `...` button: a 6pt dot in its top right corner, in the Space's color (the ink
+/// on Paper), over the glyph and taking no press (the button's whole face stays its own).
+fn zan_update_dot(b : view::View, store : SidebarStore, dark_by : () -> Bool) -> Unit {
+  b.show(fn() { store.update_status.get().state == "ready" }, at_once=true, fn(dot : view::View) -> Unit {
+    let _ = dot
+    .over(view::Live::Is(true), edges=(None, Some(3.0), Some(3.0), None))
+    .width(view::Live::Is(Some(6.0)))
+    .height(view::Live::Is(Some(6.0)))
+    .radius(view::Live::Is(3.0))
+    .rigid()
+    .points(view::Live::Is(false))
+    .ground(view::Live::By(fn() { zan_menu_mark_ink(zan_menu_hue(store), dark_by()) }))
+  })
 }
 
 /// The side of the `...` app menu button in the sidebar's top row.
@@ -2196,7 +2321,8 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
         // (not in a sidebar too narrow to hold it beside the toggle, the nav buttons and an extension)
         top.show(fn() { zan_app_menu_fits(store.sidebar_content_w(root), 0.0) }, at_once=true, fn(slot : view::View) -> Unit {
           let _ = slot.rigid()
-          zan_foot_btn(slot, store, "Zan Menu", shell_ui::ICON_MORE, "app", dark_by=model.dark, side=zan_app_menu_btn_side(), radius=6.0, icon_size=shell_ui::IC_MD, below=true, opener=Some(menu_opener))
+          zan_foot_btn(slot, store, "Zan Menu", shell_ui::ICON_MORE, "app", dark_by=spaced.dark, side=zan_app_menu_btn_side(), radius=6.0, icon_size=shell_ui::IC_MD, below=true, opener=Some(menu_opener),
+            adorn=Some(fn(b) { zan_update_dot(b, store, spaced.dark) }))
         })
       })
     },

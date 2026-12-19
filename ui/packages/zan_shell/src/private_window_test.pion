@@ -94,9 +94,9 @@ test "private window entries: the app menu lists both with their shortcuts and e
     let y_reopen = y_of("Reopen Closed Tab")
     debug_assert(y_tab >= 0.0 && y_tab < y_win && y_win < y_pw && y_pw < y_reopen, "rows in order (\{y_tab}, \{y_win}, \{y_pw}, \{y_reopen})")
     debug_assert(y_win - y_tab == y_reopen - y_pw, "rows keep one pitch (\{y_win - y_tab} vs \{y_reopen - y_pw})")
-    // (shortcuts as keycaps, a cap a key; the two window rows show theirs together: below 320pt neither, so New Private
-    // Window keeps its whole label (10pt to spare over the Tester's measure, which runs short of CoreText's); Find and
-    // Save keep theirs from 240pt)
+    // (shortcuts as keycaps, a cap a key; the two window rows and Reopen Closed Tab show theirs together: below 320pt
+    // none, so New Private Window keeps its whole label (10pt to spare over the Tester's measure, which runs short of
+    // CoreText's); the one-key shortcuts keep theirs from 240pt)
     for width in [240.0, 319.0, 320.0, 340.0] {
       if width != 240.0 {
         t.key(ui::key_escape)
@@ -108,18 +108,19 @@ test "private window entries: the app menu lists both with their shortcuts and e
       for w in t.drawn_words_found() {
         let (d, _, _, txt, _) = w
         if txt == "Ctrl" || txt == "Shift" || txt.length() == 1 { caps.push(txt) }
-        if txt == "New Window" || txt == "New Private Window" || txt == "Find in Page" {
+        if txt == "New Window" || txt == "New Private Window" || txt == "Reopen Closed Tab" || txt == "Find in Page" || txt == "Command Bar" {
           let (ink_w, _) = ui::host_words_measure(txt, d.words_look, -1.0, 1.0)
-          let spare = if txt == "New Private Window" { 10.0 } else { 0.0 }
+          let spare = if txt == "New Private Window" || txt == "Reopen Closed Tab" { 10.0 } else { 0.0 }
           debug_assert(d.w >= ink_w + spare, "'" + txt + "' is cut at \{width}pt: allotted=\{d.w} full=\{ink_w}")
         }
       }
       let count = fn(k : String) -> Int { let mut n = 0; for c in caps { if c == k { n += 1 } }; n }
       let wide = width >= 320.0
-      // (T, F and S always; N twice and Shift once with the window rows, from 320pt)
-      debug_assert(count("T") == 1 && count("F") == 1 && count("S") == 1, "New Tab, Find and Save keep their caps at \{width}pt (\{caps.join(" ")})")
-      debug_assert(count("N") == (if wide { 2 } else { 0 }) && count("Shift") == (if wide { 1 } else { 0 }), "the window rows' caps together at \{width}pt (\{caps.join(" ")})")
-      debug_assert(count("Ctrl") == 3 + (if wide { 2 } else { 0 }), "one Ctrl cap a shortcut at \{width}pt (\{caps.join(" ")})")
+      // (K, T, F, H, J and , always; N twice, Reopen Closed Tab's T and Shift on all three with the window rows, from 320pt)
+      debug_assert(count("K") == 1 && count("F") == 1 && count("H") == 1 && count("J") == 1 && count(",") == 1, "Command Bar, Find, History, Downloads and Settings keep their caps at \{width}pt (\{caps.join(" ")})")
+      debug_assert(count("T") == (if wide { 2 } else { 1 }), "New Tab's T always, Reopen Closed Tab's with the window rows at \{width}pt (\{caps.join(" ")})")
+      debug_assert(count("N") == (if wide { 2 } else { 0 }) && count("Shift") == (if wide { 2 } else { 0 }), "the window rows' caps together at \{width}pt (\{caps.join(" ")})")
+      debug_assert(count("Ctrl") == 6 + (if wide { 3 } else { 0 }), "one Ctrl cap a shortcut at \{width}pt (\{caps.join(" ")})")
     }
     debug_assert(t.contrast_faults().length() == 0, "app menu light: " + t.contrast_faults().join("; "))
     t.assert_shadow_clip(sigma=2.5, include_viewport=true, label="app menu with windows light")
@@ -268,9 +269,9 @@ test "private window entries: keys reach both rows of the app menu, and each ans
     let t = pw_sidebar(store)
     store.apply_snapshot(pw_snapshot())
     t.draw()
-    for c in [(1, "newWindow"), (2, "newIncognitoWindow")] {
+    for c in [(2, "newWindow"), (3, "newIncognitoWindow")] {
       let (downs, command) = c
-      // (the menu opened by its keys: Tab to its button, Enter; then Down from New Tab, Enter)
+      // (the menu opened by its keys: Tab to its button, Enter; then Down from Command Bar past New Tab, Enter)
       t.key(ui::key_tab)
       t.key(ui::key_code_enter)
       t.draw()

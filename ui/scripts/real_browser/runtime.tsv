@@ -9,15 +9,13 @@ gap:historical	app-menu	Button/New Tab	0	activate	openCommandOverlay
 gap:historical	app-menu	Button/Reload	0	activate	executeCommand
 gap:historical	app-menu	Button/Space Work	0	activate	showProfileInWindow
 gap:historical	app-menu	Button/Toggle Sidebar	0	activate	toggleSidebar
-gap:historical	app-menu	MenuItem/Bookmarks	0	activate	executeCommand
-gap:historical	app-menu	MenuItem/Developer Tools	0	activate	executeCommand
+case_app_menu_command_bar	app-menu	MenuItem/Command Bar	0	activate	openCommandOverlay
 gap:historical	app-menu	MenuItem/Downloads	0	activate	executeCommand
 gap:historical	app-menu	MenuItem/Extensions	0	activate	executeCommand
 gap:historical	app-menu	MenuItem/Find in Page	0	activate	executeCommand
 gap:historical	app-menu	MenuItem/History	0	activate	executeCommand
 gap:historical	app-menu	MenuItem/Open a New Tab	0	activate	openCommandOverlay
 gap:historical	app-menu	MenuItem/Reopen Closed Tab	0	activate	executeCommand
-gap:historical	app-menu	MenuItem/Save Page As…	0	activate	executeCommand
 gap:historical	app-menu	MenuItem/Settings	0	activate	openCommandOverlay
 gap:historical	page-menu	Button/Back	0	activate	pageMenuActivate
 gap:historical	page-menu	Button/Inspect	0	activate	pageMenuActivate
@@ -129,6 +127,7 @@ local	app-menu	Button/Dismiss Context Menu	0	activate	-
 local	app-menu	Button/Hide Pinned Tabs of Work	0	activate	-
 local	app-menu	Button/Library	0	activate	-
 local	app-menu	Button/Zan Menu	0	activate	-
+local	app-menu	MenuItem/More Tools	0	activate	-
 local	app-menu	Region/Sidebar Context Menu	0	activate	-
 local	settings-create	Button/About	0	activate	-
 local	settings-create	Button/Boosts	0	activate	-

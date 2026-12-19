@@ -4,7 +4,7 @@ from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
 
-from runtime_inventory import ActionTrace, TABLE, check_debt, check_receipts, check_tree, table
+from runtime_inventory import ActionTrace, TABLE, check_debt, check_receipts, check_tree, direct_methods, table
 
 
 class ReceiptsTest(unittest.TestCase):
@@ -24,6 +24,24 @@ class ReceiptsTest(unittest.TestCase):
             check_receipts(reviewed, set())
         with self.assertRaises(ValueError):
             check_tree([], reviewed)
+
+    def test_receipts_by_platform(self):
+        reviewed = table(TABLE.read_text(encoding="utf8").splitlines())
+        everything = {(case, *key, methods) for key, (case, methods) in reviewed.items() if case.startswith("case_")}
+        menu = {r for r in everything if r[1] == "app-menu"}
+        self.assertIn("case_app_menu_command_bar", {r[0] for r in menu})
+        # Windows shows the Zan Menu: its case must be observed there.
+        check_receipts(reviewed, everything, platform="win32")
+        with self.assertRaises(ValueError):
+            check_receipts(reviewed, everything - menu, platform="win32")
+        # macOS has no Zan Menu: its case is neither expected nor accepted there.
+        check_receipts(reviewed, everything - menu, platform="darwin")
+        with self.assertRaises(ValueError):
+            check_receipts(reviewed, everything, platform="darwin")
+        # With no platform every case is expected (as before).
+        check_receipts(reviewed, everything)
+        with self.assertRaises(ValueError):
+            check_receipts(reviewed, everything - menu)
 
     def test_late_direct_write_before_next_input_and_at_shutdown(self):
         for last in (False, True):
@@ -48,6 +66,42 @@ class ReceiptsTest(unittest.TestCase):
                     else:
                         with click():
                             self.fail("Second input ran before checking the previous one")
+
+    def test_transient_plumbing_is_no_action(self):
+        rows = ["sidebar\tdirect\tsetSidebarTransientOpen", "sidebar\tdirect\topenCommandOverlay",
+                "sidebar\tdirect\tsetSidebarTransientOpen"]
+        self.assertEqual(direct_methods(rows, "sidebar"), ["openCommandOverlay"])
+        self.assertEqual(direct_methods(rows + ["sidebar\tdirect\ttoggleSidebar"], "sidebar"),
+                         ["openCommandOverlay", "toggleSidebar"])
+        state, label = "app-menu", "Command Bar"
+        for extra, ok in (("", True), ("toggleSidebar", False)):
+            with self.subTest(extra=extra), TemporaryDirectory() as profile:
+                browser = SimpleNamespace(profile=Path(profile), proc=None)
+                path = browser.profile / "native-actions.tsv"
+                trace = ActionTrace()
+                trace.reviewed = table([f"case_one\t{state}\tMenuItem/{label}\t0\tactivate\topenCommandOverlay"])
+
+                def wait(description, observe, proc):
+                    if not observe():
+                        raise TimeoutError(description)
+
+                def press():
+                    with trace.input(browser, "case_one", state, "MenuItem", label, wait):
+                        with path.open("a", encoding="utf8") as stream:
+                            # (the menu closing as its row is pressed: the host told before and after the action)
+                            stream.write("sidebar\tdirect\tsetSidebarTransientOpen\n")
+                            stream.write("sidebar\tdirect\topenCommandOverlay\n")
+                            stream.write("sidebar\tdirect\tsetSidebarTransientOpen\n")
+                            if extra:
+                                stream.write(f"sidebar\tdirect\t{extra}\n")
+                    trace.finish()
+
+                if ok:
+                    press()
+                    self.assertEqual(len(trace.observed), 1)
+                else:
+                    with self.assertRaisesRegex(AssertionError, extra):
+                        press()
 
     def test_toast_dispatch_changes(self):
         for methods in ("openDownloads", "toastAction,toastAction"):
