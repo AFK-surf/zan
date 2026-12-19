@@ -72,6 +72,7 @@
 #include "chrome/browser/ui/zan/zan_invar_loader.h"
 #include "chrome/browser/ui/zan/zan_invar_top_toolbar.h"
 #include "chrome/browser/ui/zan/zan_top_toolbar_host_policy.h"
+#include "chrome/browser/ui/zan/zan_delete_space_policy.h"
 #include "chrome/browser/ui/zan/zan_little_zan_policy.h"
 #if BUILDFLAG(IS_MAC)
 #include "chrome/browser/ui/zan/zan_empty_ntp_controller.h"
@@ -1820,21 +1821,21 @@ bool ZanInvarSidebar::Init() {
                         data->FindString("deletedSpaceId");
                     const std::string* fb_sid =
                         data->FindString("fallbackSpaceId");
+                    const std::string* owner_pid =
+                        data->FindString("ownerProfileId");
                     if (del_sid && fb_sid && !del_sid->empty()) {
+                      const std::string prev_active_space_id =
+                          self->active_space_id_;
                       if (self->active_space_id_ == *del_sid) {
                         self->active_space_id_ = *fb_sid;
                         if (self->shell_view_) {
                           self->shell_view_->DismissActionToast();
                         }
                       }
-                      for (auto& [pid_key, pmap] :
-                           self->tab_placements_by_profile_) {
-                        for (auto& [tid, pl] : pmap) {
-                          if (pl.space_id == *del_sid) {
-                            pl.space_id = *fb_sid;
-                          }
-                        }
-                      }
+                      self->CloseTabsForDeletedSpace(
+                          *del_sid, *fb_sid,
+                          owner_pid ? *owner_pid : std::string(),
+                          prev_active_space_id);
                     }
                   }
                 }
@@ -6412,6 +6413,163 @@ void ZanInvarSidebar::HandleUnhandledKey(uint32_t /*key_code*/,
                                          uint32_t /*mods*/) {
   // Host-level Cmd+K/T/W/L shortcuts pass through AppKit's performKeyEquivalent
   // in embedded mode; keep hook ready for Stage 2 custom keybindings.
+}
+
+void ZanInvarSidebar::CloseTabsForDeletedSpace(
+    const std::string& deleted_space_id,
+    const std::string& fallback_space_id,
+    const std::string& owner_profile_id,
+    const std::string& prev_active_space_id) {
+  if (deleted_space_id.empty()) {
+    return;
+  }
+
+  BrowserWindowInterface* active_browser = GetActiveBrowser();
+  if (prev_active_space_id == deleted_space_id && active_browser &&
+      !active_browser->IsDeleteScheduled()) {
+    SaveWindowSpace(active_browser, active_space_id_);
+  }
+
+  // Collect all browsers hosted by this sidebar (host + Route D members).
+  std::vector<base::WeakPtr<BrowserWindowInterface>> browsers;
+  auto add_browser = [&](BrowserWindowInterface* b) {
+    if (!b || b->IsDeleteScheduled()) {
+      return;
+    }
+    for (const auto& existing : browsers) {
+      if (existing.get() == b) {
+        return;
+      }
+    }
+    browsers.push_back(b->GetWeakPtr());
+  };
+  add_browser(browser_);
+  if (browser_) {
+    if (auto* mgr = ZanWindowGroupManager::GetInstance()) {
+      if (ZanWindowGroup* group = mgr->GetGroupForHost(browser_)) {
+        for (const auto& [prof, member] : group->GetSurvivingMembers()) {
+          add_browser(member);
+        }
+      }
+    }
+  }
+
+  base::WeakPtr<ZanInvarSidebar> weak_self = weak_factory_.GetWeakPtr();
+  for (const auto& b_weak : browsers) {
+    if (!weak_self || !b_weak) {
+      break;
+    }
+    BrowserWindowInterface* b = b_weak.get();
+    Profile* prof = b->GetProfile();
+    if (!prof || prof->ShutdownStarted() || prof->IsOffTheRecord()) {
+      continue;
+    }
+    const std::string pid = ProfileIdFor(prof);
+    if (!owner_profile_id.empty() && pid != owner_profile_id) {
+      continue;
+    }
+    TabStripModel* model = b->GetTabStripModel();
+    if (!model || model->count() == 0) {
+      continue;
+    }
+    const bool is_active_browser = (b == active_browser);
+    const std::string browser_prev_space =
+        is_active_browser ? prev_active_space_id : WindowSpace(b);
+    const bool switching_to_fallback =
+        (browser_prev_space == deleted_space_id && !fallback_space_id.empty());
+
+    const auto p_it = tab_placements_by_profile_.find(pid);
+    std::vector<DeletedSpaceTabInfo> tab_infos;
+    tab_infos.reserve(static_cast<size_t>(model->count()));
+    for (int i = 0; i < model->count(); ++i) {
+      content::WebContents* wc = model->GetWebContentsAt(i);
+      if (!wc) {
+        continue;
+      }
+      DeletedSpaceTabInfo info;
+      info.index = i;
+      info.is_placeholder = IsEmptyPlaceholderTab(wc);
+      if (!info.is_placeholder) {
+        const int tid = sessions::SessionTabHelper::IdForTab(wc).id();
+        info.is_essential = IsTabBoundToEssential(pid, tid);
+        if (p_it != tab_placements_by_profile_.end()) {
+          if (auto pit = p_it->second.find(tid); pit != p_it->second.end()) {
+            info.space_id = pit->second.space_id;
+          }
+        }
+      }
+      tab_infos.push_back(std::move(info));
+    }
+
+    const DeletedSpaceTabPlan plan = PlanDeletedSpaceTabCleanup(
+        tab_infos, model->active_index(), deleted_space_id, fallback_space_id,
+        browser_prev_space, switching_to_fallback);
+    if (plan.close_indices.empty()) {
+      continue;
+    }
+
+    std::vector<base::WeakPtr<content::WebContents>> to_close;
+    to_close.reserve(plan.close_indices.size());
+    for (int idx : plan.close_indices) {
+      if (idx >= 0 && idx < model->count()) {
+        if (content::WebContents* wc = model->GetWebContentsAt(idx)) {
+          to_close.push_back(wc->GetWeakPtr());
+        }
+      }
+    }
+
+    if (plan.insert_placeholder) {
+      std::unique_ptr<content::WebContents> ph = content::WebContents::Create(
+          content::WebContents::CreateParams(prof));
+      MarkAsEmptyPlaceholderTab(ph.get());
+      model->AppendWebContents(std::move(ph), /*foreground=*/true);
+      if (!weak_self || !b_weak || b_weak->GetTabStripModel() != model) {
+        continue;
+      }
+    } else if (plan.activate_index >= 0 &&
+               plan.activate_index < model->count()) {
+      model->ActivateTabAt(plan.activate_index);
+      if (!weak_self || !b_weak || b_weak->GetTabStripModel() != model) {
+        continue;
+      }
+    }
+
+    for (const auto& wc_weak : to_close) {
+      if (!weak_self || !b_weak || b_weak->GetTabStripModel() != model) {
+        break;
+      }
+      if (!wc_weak) {
+        continue;
+      }
+      const int idx = model->GetIndexOfWebContents(wc_weak.get());
+      if (idx != TabStripModel::kNoTab) {
+        model->CloseWebContentsAt(idx, TabCloseTypes::CLOSE_NONE);
+      }
+    }
+  }
+
+  if (!weak_self) {
+    return;
+  }
+
+  for (auto& [pid_key, pmap] : tab_placements_by_profile_) {
+    if (!owner_profile_id.empty() && pid_key != owner_profile_id) {
+      continue;
+    }
+    for (auto it = pmap.begin(); it != pmap.end();) {
+      if (it->second.space_id == deleted_space_id) {
+        if (!it->second.essential_id.empty()) {
+          it->second.space_id = fallback_space_id;
+          it->second.folder_id.clear();
+          ++it;
+        } else {
+          it = pmap.erase(it);
+        }
+      } else {
+        ++it;
+      }
+    }
+  }
 }
 
 void ZanInvarSidebar::Reply(int32_t target_surface_id,

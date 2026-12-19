@@ -150,7 +150,7 @@ test "Library Spaces columns: … and a secondary press open the Space's menu; i
     t.run_for(300.0)
     t.click(view::Role::Button, label="Delete Space")
     t.run_for(200.0)
-    debug_assert(calls.length() == 0 && t.find("“Home” will be deleted. Its tabs move to another Space.") is Some(_), "asked again, nothing sent: " + calls.join(","))
+    debug_assert(calls.length() == 0 && t.find("“Home” and its tabs and folders will be deleted.") is Some(_), "asked again, nothing sent: " + calls.join(","))
     t.click(view::Role::Button, label="Cancel")
     t.run_for(300.0)
     debug_assert(calls.length() == 0 && t.query(view::Role::Menu, label="Space") is None, "Cancel: closed, nothing sent")

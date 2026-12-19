@@ -1190,8 +1190,10 @@ ZanSharedStore::IoWriteResult ZanSharedStore::DeleteSpaceOnIo(
   }
   const std::string& fallback_space_id = fallback_same_profile;
 
-  // Step 1: Re-home folders and tabMetaByUrl in the Space's ACTUAL owner
-  // Profile on disk (even when triggered from another Profile).
+  // Step 1: Remove folders (including nested subfolders), tabMetaByUrl entries,
+  // and archivedTabs belonging to the deleted Space in its ACTUAL owner Profile
+  // on disk (even when triggered from another Profile). Global Favorites are
+  // profile-scoped and remain untouched.
   std::optional<base::DictValue> prev_profile_backup;
   base::FilePath owner_profile_path;
   if (IsSafeProfileId(target_owner_pid)) {
@@ -1206,37 +1208,81 @@ ZanSharedStore::IoWriteResult ZanSharedStore::DeleteSpaceOnIo(
         st_it->second == FileStatus::kOk) {
       base::DictValue prof_candidate = io_profiles_[target_owner_pid].Clone();
       bool prof_changed = false;
+      std::set<std::string> removed_folder_ids;
       if (base::ListValue* folders = prof_candidate.FindList("folders")) {
-        for (base::Value& fitem : *folders) {
-          if (base::DictValue* fd = fitem.GetIfDict()) {
+        for (const base::Value& fitem : *folders) {
+          if (const base::DictValue* fd = fitem.GetIfDict()) {
             const std::string* fsp = fd->FindString("spaceId");
-            if (fsp && *fsp == space_id) {
-              fd->Set("spaceId", fallback_space_id);
-              prof_changed = true;
+            const std::string* fid = fd->FindString("id");
+            if (fsp && *fsp == space_id && fid && !fid->empty()) {
+              removed_folder_ids.insert(*fid);
             }
           }
+        }
+        bool added_child = true;
+        while (added_child) {
+          added_child = false;
+          for (const base::Value& fitem : *folders) {
+            if (const base::DictValue* fd = fitem.GetIfDict()) {
+              const std::string* fid = fd->FindString("id");
+              const std::string* pid = fd->FindString("parentId");
+              if (fid && !fid->empty() && pid && !pid->empty() &&
+                  removed_folder_ids.contains(*pid) &&
+                  removed_folder_ids.insert(*fid).second) {
+                added_child = true;
+              }
+            }
+          }
+        }
+        base::ListValue keep_folders;
+        for (const base::Value& fitem : *folders) {
+          const base::DictValue* fd = fitem.GetIfDict();
+          const std::string* fsp = fd ? fd->FindString("spaceId") : nullptr;
+          const std::string* fid = fd ? fd->FindString("id") : nullptr;
+          const bool drop =
+              (fsp && *fsp == space_id) ||
+              (fid && !fid->empty() && removed_folder_ids.contains(*fid));
+          if (drop) {
+            prof_changed = true;
+          } else {
+            keep_folders.Append(fitem.Clone());
+          }
+        }
+        if (keep_folders.size() != folders->size()) {
+          prof_candidate.Set("folders", std::move(keep_folders));
         }
       }
       if (base::DictValue* meta = prof_candidate.FindDict("tabMetaByUrl")) {
+        std::vector<std::string> remove_keys;
         for (auto [k, v] : *meta) {
-          if (base::DictValue* md = v.GetIfDict()) {
+          if (const base::DictValue* md = v.GetIfDict()) {
             const std::string* msp = md->FindString("spaceId");
-            if (msp && *msp == space_id) {
-              md->Set("spaceId", fallback_space_id);
-              prof_changed = true;
+            const std::string* mfid = md->FindString("folderId");
+            if ((msp && *msp == space_id) ||
+                (mfid && !mfid->empty() &&
+                 removed_folder_ids.contains(*mfid))) {
+              remove_keys.push_back(k);
             }
           }
         }
+        for (const std::string& k : remove_keys) {
+          meta->Remove(k);
+          prof_changed = true;
+        }
       }
       if (base::ListValue* archived = prof_candidate.FindList("archivedTabs")) {
-        for (base::Value& aitem : *archived) {
-          if (base::DictValue* ad = aitem.GetIfDict()) {
-            const std::string* asp = ad->FindString("spaceId");
-            if (asp && *asp == space_id) {
-              ad->Set("spaceId", fallback_space_id);
-              prof_changed = true;
-            }
+        base::ListValue keep_archived;
+        for (const base::Value& aitem : *archived) {
+          const base::DictValue* ad = aitem.GetIfDict();
+          const std::string* asp = ad ? ad->FindString("spaceId") : nullptr;
+          if (asp && *asp == space_id) {
+            prof_changed = true;
+          } else {
+            keep_archived.Append(aitem.Clone());
           }
+        }
+        if (keep_archived.size() != archived->size()) {
+          prof_candidate.Set("archivedTabs", std::move(keep_archived));
         }
       }
       if (prof_changed) {

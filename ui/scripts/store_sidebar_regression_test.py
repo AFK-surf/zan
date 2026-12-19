@@ -253,13 +253,14 @@ struct ZanInvarSidebar {
 };
 """
     + take(SIDEBAR_SRC, "void ZanInvarSidebar::OnActiveProfileChanged(", "bool ZanInvarSidebar::Init()")
-    + "\nbool RunDeleteSpaceProfileRehome(D& prof_candidate, const string& space_id, const string& fallback_space_id) {\n"
+    + "\nbool RunDeleteSpaceProfileCleanup(D& prof_candidate, const string& space_id) {\n"
     + take(STORE_SRC, "      bool prof_changed = false;", "      if (prof_changed)")
     + "  return prof_changed;\n}\n"
     + r"""
 struct TabPlacement {
-  string space_id;
-  string folder_id;
+  string space_id = {};
+  string folder_id = {};
+  string essential_id = {};
 };
 
 struct DeleteRestoreSidebar {
@@ -269,8 +270,35 @@ struct DeleteRestoreSidebar {
   string active_space_id_ = "lab";
   base::flat_map<string, base::flat_map<int, TabPlacement>>
       tab_placements_by_profile_;
+  string last_closed_space_id_;
+  string last_closed_fallback_id_;
+  string last_closed_owner_pid_;
   void PushSnapshot() {}
   string GetActiveProfileId() { return "Default"; }
+  void CloseTabsForDeletedSpace(const string& deleted_space_id,
+                                const string& fallback_space_id,
+                                const string& owner_profile_id,
+                                const string& /*prev_active_space_id*/) {
+    last_closed_space_id_ = deleted_space_id;
+    last_closed_fallback_id_ = fallback_space_id;
+    last_closed_owner_pid_ = owner_profile_id;
+    for (auto& [pid_key, pmap] : tab_placements_by_profile_) {
+      if (!owner_profile_id.empty() && pid_key != owner_profile_id) continue;
+      for (auto it = pmap.begin(); it != pmap.end();) {
+        if (it->second.space_id == deleted_space_id) {
+          if (!it->second.essential_id.empty()) {
+            it->second.space_id = fallback_space_id;
+            it->second.folder_id.clear();
+            ++it;
+          } else {
+            it = pmap.erase(it);
+          }
+        } else {
+          ++it;
+        }
+      }
+    }
+  }
 
   void ApplyDeleteBroadcast(const D& payload) {
     auto* self = this;
@@ -572,21 +600,35 @@ int main() {
            "favorites remains capped at 12");
   }
 
-  // 6. DeleteSpace re-homes folders, tabMetaByUrl, AND archivedTabs to fallback.
+  // 6. DeleteSpace removes folders (including nested subfolders), tabMetaByUrl
+  //    entries, and archivedTabs belonging to the deleted Space, while keeping
+  //    other Spaces' items and global Favorites untouched.
   {
     D prof{
-        {"folders", L{D{{"id", "f"}, {"spaceId", "lab"}}}},
-        {"tabMetaByUrl", D{{"https://a.test/", D{{"spaceId", "lab"}}}}},
-        {"archivedTabs", L{D{{"id", "a"}, {"spaceId", "lab"}}}},
+        {"folders", L{D{{"id", "f-lab"}, {"spaceId", "lab"}},
+                      D{{"id", "f-lab-child"}, {"parentId", "f-lab"}},
+                      D{{"id", "f-work"}, {"spaceId", "work"}}}},
+        {"tabMetaByUrl", D{{"https://a.test/", D{{"spaceId", "lab"}}},
+                           {"https://child.test/", D{{"folderId", "f-lab-child"}}},
+                           {"https://keep.test/", D{{"spaceId", "work"}}}}},
+        {"archivedTabs", L{D{{"id", "a-lab"}, {"spaceId", "lab"}},
+                           D{{"id", "a-work"}, {"spaceId", "work"}}}},
+        {"favorites", L{D{{"id", "fav-1"}, {"url", "https://fav.test/"}}}},
     };
-    Expect(RunDeleteSpaceProfileRehome(prof, "lab", "work"),
+    Expect(RunDeleteSpaceProfileCleanup(prof, "lab"),
            "DeleteSpace reports profile updated");
-    Expect(*prof.FindList("folders")->at(0).dict->FindString("spaceId") == "work",
-           "DeleteSpace re-homes folder spaceId");
-    Expect(*prof.FindDict("tabMetaByUrl")->FindDict("https://a.test/")->FindString("spaceId") == "work",
-           "DeleteSpace re-homes tabMetaByUrl spaceId");
-    Expect(*prof.FindList("archivedTabs")->at(0).dict->FindString("spaceId") == "work",
-           "DeleteSpace re-homes archivedTabs spaceId");
+    Expect(prof.FindList("folders")->size() == 1 &&
+               *prof.FindList("folders")->at(0).dict->FindString("id") == "f-work",
+           "DeleteSpace removes deleted Space folders and nested subfolders");
+    Expect(prof.FindDict("tabMetaByUrl")->FindDict("https://a.test/") == nullptr &&
+               prof.FindDict("tabMetaByUrl")->FindDict("https://child.test/") == nullptr &&
+               prof.FindDict("tabMetaByUrl")->FindDict("https://keep.test/") != nullptr,
+           "DeleteSpace removes deleted Space tabMetaByUrl and preserves other Spaces");
+    Expect(prof.FindList("archivedTabs")->size() == 1 &&
+               *prof.FindList("archivedTabs")->at(0).dict->FindString("id") == "a-work",
+           "DeleteSpace removes deleted Space archivedTabs and preserves other Spaces");
+    Expect(prof.FindList("favorites")->size() == 1,
+           "DeleteSpace preserves global favorites");
   }
 
   // 7. Concurrent deleteSpace + restoreArchivedTab race: BOTH legal callback
