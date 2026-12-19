@@ -46,9 +46,10 @@ struct BrowserSource {
   // Subdirectory holding Local State and profile dirs on macOS ("" when directly under mac_rel_dir).
   std::string_view mac_user_data_subdir;
   WinBase win_base;
-  // Relative to win_base on Windows (also used under Packages/<prefix>*/LocalCache/Local/ for Store apps).
+  // Relative to win_base on Windows (also used under Packages/<prefix>*/WinStoreCacheDir() for Store apps).
   std::string_view win_rel_dir;
-  // MSIX package family prefix under %LOCALAPPDATA%\Packages\ when win_base is Store-based.
+  // MSIX package family prefix under %LOCALAPPDATA%\Packages\ when win_base is Store-based; with kRoamingAppData,
+  // the Store package is probed in addition to the plain directory and its profiles are listed alongside.
   std::string_view win_store_prefix;
   // Subdirectory holding Local State and profile dirs on Windows ("" when directly under win_rel_dir).
   std::string_view win_user_data_subdir;
@@ -100,6 +101,12 @@ struct BrowserSource {
 //   MOZ_APP_BASENAME=Firefox -> macOS ~/Library/Application Support/Firefox, Windows %APPDATA%\Mozilla\Firefox) and
 //   Chromium M160 chrome/common/importer/firefox_importer_utils_mac.mm:16 & firefox_importer_utils_win.cc:75-80.
 //   Firefox Developer Edition & Nightly share the same data directory and profiles.ini.
+//   Microsoft Store package family `Mozilla.Firefox_n80bbvh6b1yt2` (mozilla-central toolkit/mozapps/defaultagent/
+//   tests/gtest/DefaultAgentTest.cpp:122; identity = vendor `Mozilla` + store identity-name `Firefox` per
+//   taskcluster/kinds/repackage-msix/kind.yml:60-89 & python/mozbuild/mozbuild/repackaging/msix.py:523). Packaged
+//   Firefox still asks for FOLDERID_RoamingAppData (nsXREDirProvider.cpp:1172) and MSIX redirects new files there to
+//   Packages\<family>\LocalCache\Roaming (learn.microsoft.com/windows/msix/desktop/desktop-to-uwp-behind-the-scenes,
+//   "AppData operations"; Bugzilla 1878276 comment 0 shows the same layout for Store Thunderbird).
 // - Zen: zen-browser/desktop surfer.json:4 ("appId": "zen" -> MOZ_APP_PROFILE=zen) + nsXREDirProvider.cpp:1602-1614
 //   (macOS ~/Library/Application Support/zen, Windows %APPDATA%\zen).
 // - LibreWolf: librewolf-community/browser/common source_files/browser/branding/librewolf/configure.sh:10
@@ -136,8 +143,8 @@ inline constexpr std::array<BrowserSource, 15> kBrowserSources = {{
      "User Data", "Chromium Safe Storage", "Chromium", false, false, IndexedDbVersionSource::kLastVersion},
     {"dia", "Dia", BrowserFamily::kChromium, "Dia", "User Data", WinBase::kStoreOnly, "Dia", "TheBrowserCompany.Dia_",
      "User Data", "Dia Safe Storage", "Dia", false, false, IndexedDbVersionSource::kLastVersion},
-    {"firefox", "Firefox", BrowserFamily::kFirefox, "Firefox", "", WinBase::kRoamingAppData, "Mozilla\\Firefox", "", "",
-     "", "", false, false, IndexedDbVersionSource::kNone},
+    {"firefox", "Firefox", BrowserFamily::kFirefox, "Firefox", "", WinBase::kRoamingAppData, "Mozilla\\Firefox",
+     "Mozilla.Firefox_", "", "", "", false, false, IndexedDbVersionSource::kNone},
     {"zen", "Zen", BrowserFamily::kFirefox, "zen", "", WinBase::kRoamingAppData, "zen", "", "", "", "", false, false,
      IndexedDbVersionSource::kNone},
     {"librewolf", "LibreWolf", BrowserFamily::kFirefox, "librewolf", "", WinBase::kRoamingAppData, "librewolf", "", "",
@@ -200,6 +207,41 @@ struct SourceProfile {
   std::string dir;
   std::string name;
 };
+
+// MSIX redirects %LOCALAPPDATA% writes to LocalCache\Local and %APPDATA% writes to LocalCache\Roaming.
+inline std::string_view WinStoreCacheDir(const BrowserSource& source) {
+  return source.win_base == WinBase::kRoamingAppData ? "LocalCache\\Roaming" : "LocalCache\\Local";
+}
+
+// File whose presence makes a Store package folder count as the source's ("" = its User Data folder).
+inline std::string_view WinStoreMarker(const BrowserSource& source) {
+  if (source.has_arc_proprietary) return "StorableSidebar.json";
+  return IsFirefoxFamily(source) ? "profiles.ini" : "";
+}
+
+// Profiles found in a Store package beside the plain directory carry this id prefix (Firefox's own ids are
+// `profiles.ini` section names, which always start with "Profile").
+inline constexpr std::string_view kStoreProfilePrefix = "store-";
+
+inline bool IsStoreProfile(std::string_view id) {
+  return id.starts_with(kStoreProfilePrefix);
+}
+
+inline std::string_view StoreProfileSection(std::string_view id) {
+  return IsStoreProfile(id) ? id.substr(kStoreProfilePrefix.size()) : id;
+}
+
+// Plain-directory profiles first, then the Store package's; names are marked only when both installs have data.
+inline std::vector<SourceProfile> MergeStoreProfiles(std::vector<SourceProfile> plain,
+                                                     std::vector<SourceProfile> store) {
+  const bool mark = !plain.empty();
+  for (SourceProfile& p : store) {
+    std::string id = std::string(kStoreProfilePrefix) + p.dir;
+    if (!IsSafeProfileDir(id)) continue;
+    plain.push_back(SourceProfile{std::move(id), mark ? p.name + " (Store)" : std::move(p.name)});
+  }
+  return plain;
+}
 
 // Profiles listed in Local State's `profile.info_cache`, with display names ("Default" first, then sorted by dir).
 // Falls back to a single "Default" entry when Local State is missing or lists none.
