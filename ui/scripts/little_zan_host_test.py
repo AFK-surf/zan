@@ -10,6 +10,7 @@ retry = extract_slice(host, '    do {\n      surface_ = owner_->attach_ex()', ' 
 reclaim = extract_slice(host, '  bool ReclaimBarSlot()', '  uint64_t SurfaceKey()')
 media = extract_slice(host, "  void RequestMediaAccessPermission(", "  void OnStoreChanged(").replace(" override", "")
 bounds_anchor = extract_slice(host, "  void OnWidgetBoundsChanged(", "  void OnWidgetActivationChanged(").replace(" override", "")
+activation = extract_slice(host, "  void OnWidgetActivationChanged(", "  void OnWidgetDestroying(").replace(" override", "")
 patch = (REPO_ROOT / "engine/patches/0001-startup-and-crash.patch").read_text()
 startup = "\n".join(line[1:] for line in patch.splitlines() if line.startswith("+"))
 route = extract_slice(startup, "  if (!tabs.empty() && !is_incognito_or_guest", "#endif")
@@ -102,6 +103,8 @@ struct Window {
   bool HasPriorityHandler(Event key) { return key.code == 'O' && key.mods == 2; }
   bool ProcessAccelerator(Event) { ++commands; return true; }
   int commands = 0;
+  bool maximized = false;
+  bool IsMaximized() const { return maximized; }
 };
 int slots;
 struct ZanContextMenuWidget {
@@ -134,7 +137,12 @@ struct Host {
   bool OverlayOpen() const { return menu_open_ || url_edit_open_; }
   int menu_close_seq_ = 0, pushes = 0, closes = 0, attempts = 0;
   int surface_ = -1, kHost = 0, succeed_on = 4;
-  void Push() { ++pushes; }
+  bool maximized_ = false, active_ = true;
+  int layouts = 0, omnibox_stops = 0;
+  // (as the host's Push tells the bar the window's state)
+  void Push() { ++pushes; maximized_ = widget_->IsMaximized(); }
+  void Layout() { ++layouts; }
+  void StopOmnibox() { ++omnibox_stops; }
   bool AcceleratorPressed(Event) { ++closes; return true; }
   auto attach_ex() {
     return [this](const char* name, unsigned len, int clear, int flags, int*, Host* owner) {
@@ -150,6 +158,7 @@ struct Host {
 ''' + keyboard + r'''
 ''' + media + r'''
 ''' + bounds_anchor + r'''
+''' + activation + r'''
 };
 namespace chrome::startup { enum class IsProcessStartup { kYes, kNo }; }
 using Startup = chrome::startup::IsProcessStartup;
@@ -274,6 +283,29 @@ int main() {
   permissions::PermissionRequestManager::expected_wc = host.contents_.get();
   host.OnWidgetBoundsChanged(nullptr, gfx::Rect{});
   assert(prm.anchor_updates == 1);
+  // Windows' window buttons: maximized or restored (by the bar's button, Win+Up
+  // or a double click), the bar is told once; a move tells it nothing.
+  int pushes = host.pushes;
+  host.window.maximized = true;
+  host.OnWidgetBoundsChanged(nullptr, gfx::Rect{});
+  assert(host.pushes == pushes + 1 && host.maximized_);
+  host.OnWidgetBoundsChanged(nullptr, gfx::Rect{});
+  assert(host.pushes == pushes + 1);
+  host.window.maximized = false;
+  host.OnWidgetBoundsChanged(nullptr, gfx::Rect{});
+  assert(host.pushes == pushes + 2 && !host.maximized_);
+  // Active or not, the bar is told (its glyphs quieter): with no overlay open
+  // too, and an open overlay is closed as the window loses the keys.
+  pushes = host.pushes;
+  host.OnWidgetActivationChanged(nullptr, false);
+  assert(!host.active_ && host.pushes == pushes + 1 && host.menu_close_seq_ == 2);
+  host.OnWidgetActivationChanged(nullptr, true);
+  assert(host.active_ && host.pushes == pushes + 2 && host.layouts == 1);
+  host.menu_open_ = true;
+  host.OnWidgetActivationChanged(nullptr, false);
+  assert(!host.active_ && host.pushes == pushes + 3 && host.menu_close_seq_ == 3 &&
+         host.omnibox_stops == 1);
+  host.menu_open_ = false;
 }
 ''', "little_zan_host")
-print("LITTLE_ZAN_HOST_PASS keyboard slot-pressure cold/warm startup (Mock host)")
+print("LITTLE_ZAN_HOST_PASS keyboard slot-pressure cold/warm startup window-state (Mock host)")

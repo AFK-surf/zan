@@ -92,6 +92,7 @@
 #include "ui/gfx/color_utils.h"
 #include "ui/gfx/geometry/rect.h"
 #include "ui/gfx/geometry/rounded_corners_f.h"
+#include "ui/gfx/geometry/size.h"
 #include "ui/views/controls/native/native_view_host.h"
 #include "ui/views/controls/webview/webview.h"
 #include "ui/views/focus/focus_manager.h"
@@ -117,7 +118,6 @@ bool DismissLittleZan(views::Widget*, base::RepeatingClosure done);
 #elif BUILDFLAG(IS_WIN)
 #include <windows.h>
 
-#include <dwmapi.h>
 #include "chrome/browser/ui/zan/zan_vsync_pump.h"
 #include "ui/views/widget/desktop_aura/desktop_native_widget_aura.h"
 #include "ui/views/widget/desktop_aura/desktop_window_tree_host_win.h"
@@ -147,7 +147,8 @@ constexpr int kCommand =
     BUILDFLAG(IS_MAC) ? ui::EF_COMMAND_DOWN : ui::EF_CONTROL_DOWN;
 
 #if BUILDFLAG(IS_WIN)
-// Match Chromium's extended client frame, retaining DWM's own caption buttons.
+// Chromium's extended client frame with the whole top row the bar's: the bar
+// draws the window's buttons (winCaptionButtons), DWM only a 1 px top frame.
 class LittleZanFrame final : public views::DesktopWindowTreeHostWin {
  public:
   using DesktopWindowTreeHostWin::DesktopWindowTreeHostWin;
@@ -160,11 +161,12 @@ class LittleZanFrame final : public views::DesktopWindowTreeHostWin {
     return MulDiv(kLittleZanBarHeight, GetDpiForWindow(GetHWND()), 96);
   }
   bool GetDwmFrameInsetsInPixels(gfx::Insets* insets) const override {
-    *insets = gfx::Insets::TLBR(BarPixels(), 0, 0, 0);
+    // (as tall as the bar, DWM would hit-test buttons it no longer draws there)
+    *insets = gfx::Insets::TLBR(kLittleZanDwmTopInset, 0, 0, 0);
     return true;
   }
   int GetNonClientComponent(const gfx::Point& point) const override {
-    // HTCLIENT bypasses DwmDefWindowProc in HWNDMessageHandler.
+    // (the bar covers its row once mounted: until then that row moves the window)
     return point.y() >= 0 && point.y() < BarPixels()
                ? HTCAPTION
                : DesktopWindowTreeHostWin::GetNonClientComponent(point);
@@ -226,6 +228,7 @@ class LittleZan final : public views::WidgetDelegate,
       return false;
     }
     SetTitle(u"Little Zan");
+    // (CanMinimize, CanMaximize and CanResize: the bar's window buttons ask them)
     SetHasWindowSizeControls(true);
     // The Space-colored frame, and on it the page as a rounded card. No
     // shadow: one as wide as the frame would tint it under the page only, and
@@ -238,6 +241,10 @@ class LittleZan final : public views::WidgetDelegate,
     page_->SetPaintToLayer();
     page_->layer()->SetFillsBoundsOpaquely(false);
     ApplyFrame();
+#if BUILDFLAG(IS_WIN)
+    // (the window's least size is its contents': its buttons and the capsule)
+    root->SetPreferredSize(gfx::Size(kLittleZanMinWidth, kLittleZanBarHeight));
+#endif
     bar_ = root->AddChildView(std::make_unique<views::NativeViewHost>());
     SetInitiallyFocusedView(page_);
     widget_ = std::make_unique<views::Widget>();
@@ -368,17 +375,8 @@ class LittleZan final : public views::WidgetDelegate,
     auto previous = insets_;
 #if BUILDFLAG(IS_MAC)
     insets_ = LittleZanCaptionInsets(widget_.get());
-#elif BUILDFLAG(IS_WIN)
-    HWND hwnd = views::HWNDForWidget(widget_.get());
-    RECT buttons{};
-    bool measured =
-        SUCCEEDED(DwmGetWindowAttribute(hwnd, DWMWA_CAPTION_BUTTON_BOUNDS,
-                                        &buttons, sizeof(buttons))) &&
-        buttons.right > buttons.left;
-    insets_.second = measured ? MulDiv(buttons.right - buttons.left, 96,
-                                       GetDpiForWindow(hwnd))
-                              : 138;
 #endif
+    // (Windows: none, {0, 0}; the bar draws the window's buttons in its row)
     auto bounds = GetContentsView()->GetLocalBounds();
     int top = std::min(kLittleZanBarHeight, bounds.height());
     const auto card = LittleZanCardBounds(bounds.width(), bounds.height(),
@@ -461,6 +459,10 @@ class LittleZan final : public views::WidgetDelegate,
   void OnViewThemeChanged(views::View*) override { Push(); }
 
   void OnWidgetBoundsChanged(views::Widget*, const gfx::Rect&) override {
+    // (maximized or restored: the bar's middle window button says which)
+    if (maximized_ != widget_->IsMaximized()) {
+      Push();
+    }
     if (contents_) {
       if (auto* permissions =
               permissions::PermissionRequestManager::FromWebContents(
@@ -471,13 +473,15 @@ class LittleZan final : public views::WidgetDelegate,
   }
 
   void OnWidgetActivationChanged(views::Widget*, bool active) override {
+    active_ = active;
     if (!active && OverlayOpen()) {
       ++menu_close_seq_;
       StopOmnibox();
-      Push();
     } else if (active) {
       Layout();
     }
+    // (the window buttons' glyphs are quieter while the window is not active)
+    Push();
   }
 
   void OnWidgetDestroying(views::Widget* widget) override {
@@ -674,6 +678,11 @@ class LittleZan final : public views::WidgetDelegate,
     snap.Set("isMac", !!BUILDFLAG(IS_MAC));
     snap.Set("leadingCaptionInset", insets_.first);
     snap.Set("trailingCaptionInset", insets_.second);
+    // (an older bar reads none of these and keeps the insets above)
+    snap.Set("winCaptionButtons", !!BUILDFLAG(IS_WIN));
+    maximized_ = widget_->IsMaximized();
+    snap.Set("maximized", maximized_);
+    snap.Set("windowActive", active_);
     snap.Set("windowHeight", GetContentsView()->height());
     auto* manager =
         g_browser_process ? g_browser_process->profile_manager() : nullptr;
@@ -842,13 +851,29 @@ class LittleZan final : public views::WidgetDelegate,
       ok = GoHistory(method == "goBack" ? -1 : 1);
     } else if (method == "close") {
       ok = true;
+    } else if (LittleZanWindowActFor(method, false) !=
+               LittleZanWindowAct::kNone) {
+      // (done once the bar has its reply, below)
+      ok = true;
     }
     if (request && mounted_) {
       owner_->invoke_reply()(surface_, request, ok, ok ? "true" : "false",
                              ok ? 4 : 5);
     }
+    // (maximized or restored, the bar is told by OnWidgetBoundsChanged, as it
+    // is when the window is maximized another way: Win+Up, a double click)
+    const auto act = LittleZanWindowActFor(method, widget_->IsMaximized());
+    if (ok && act == LittleZanWindowAct::kMaximize) {
+      widget_->Maximize();
+    } else if (ok && act == LittleZanWindowAct::kRestore) {
+      widget_->Restore();
+    }
     if (ok && (method == "close" || method == "openInSpace")) {
       widget_->Close();
+    } else if (ok && act == LittleZanWindowAct::kMinimize) {
+      // (no focus asked of a window put away: the page keeps its own for when
+      // it comes back)
+      widget_->Minimize();
     } else if (ok && contents_ && widget_->IsActive() && !OverlayOpen() &&
                !(params && params->FindBool("keepBarFocus").value_or(false))) {
       page_->RequestFocus();
@@ -1062,6 +1087,9 @@ class LittleZan final : public views::WidgetDelegate,
   bool shrunk_ = false;
   std::pair<int, int> insets_;
   int height_ = 0;
+  // What the bar was last told of the window (Push).
+  bool maximized_ = false;
+  bool active_ = true;
   bool menu_open_ = false;
   bool url_edit_open_ = false;
   int menu_close_seq_ = 0;

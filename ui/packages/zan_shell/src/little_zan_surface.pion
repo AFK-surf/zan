@@ -213,6 +213,10 @@ pub fn parse_little_zan_json(raw : String) -> Option[shell_ui::LittleZanState] {
         omnibox_matches,
         can_go_back: jv_bool(body, "canGoBack", false),
         can_go_forward: jv_bool(body, "canGoForward", false),
+        // (an older host says none of these: the system's buttons, a window not maximized, the active one)
+        win_caption_buttons: jv_bool(body, "winCaptionButtons", false),
+        maximized: jv_bool(body, "maximized", false),
+        window_active: jv_bool(body, "windowActive", true),
       })
     }
     _ => None
@@ -250,6 +254,10 @@ pub fn build_host_little_zan_bar(
       },
       on_go_back: fn() { send("goBack", "{}") },
       on_go_forward: fn() { send("goForward", "{}") },
+      on_minimize: fn() { send("minimize", "{}") },
+      on_toggle_maximize: fn(by_keys : Bool) {
+        send("toggleMaximize", if by_keys { "{\"keepBarFocus\":true}" } else { "{}" })
+      },
     },
   )
 }

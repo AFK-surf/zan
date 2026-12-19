@@ -276,3 +276,37 @@ test "little_zan_surface: decodes canGoBack / canGoForward (unset by an older ho
     t.dispose()
   })
 }
+
+test "little_zan_surface: decodes winCaptionButtons / maximized / windowActive (unset by an older host: none, not, active) and emits minimize / toggleMaximize" {
+  with_zan_test_globals(fn() {
+    match parse_little_zan_json(lz_wire_snapshot(false)) {
+      Some(s) => debug_assert(!s.win_caption_buttons && !s.maximized && s.window_active,
+        "an older host (0.5.9 Windows, every Mac) draws no window buttons: unset says none, not maximized, active")
+      None => debug_assert(false, "old snapshot must parse")
+    }
+    let raw = "{\"url\":\"https://www.xiaohongshu.com/explore\",\"host\":\"www.xiaohongshu.com\",\"title\":\"X\",\"loading\":false,\"dark\":false,\"isMac\":false,\"leadingCaptionInset\":0,\"trailingCaptionInset\":0,\"winCaptionButtons\":true,\"maximized\":true,\"windowActive\":false,\"profileName\":\"Work\",\"targetSpaceId\":\"sp-work\",\"menuCloseSeq\":0,\"canEditUrl\":true,\"windowHeight\":760,\"spaces\":[{\"id\":\"sp-work\",\"name\":\"Work\",\"icon\":\"icon:briefcase\",\"accentHex\":\"#2563EB\",\"active\":true}]}"
+    let parsed = parse_little_zan_json(raw)
+    match parsed {
+      Some(s) => debug_assert(s.win_caption_buttons && s.maximized && !s.window_active, "the new host's window fields decoded")
+      None => debug_assert(false, "new snapshot must parse")
+    }
+    let calls : Array[String] = []
+    let sig = signals::signal(parsed.unwrap_or(shell_ui::LittleZanState::empty()))
+    let t = ui::Tester::tree(
+      fn(root : view::View) -> Unit {
+        build_host_little_zan_bar(root, sig, fn(m, p) { calls.push(m + ":" + p) })
+      },
+      w=1080.0,
+      h=560.0,
+      theme=lg::ui_theme,
+    )
+    t.run_for(120.0)
+    t.draw()
+    calls.clear()
+    t.click(view::Role::Button, label="Minimize")
+    t.click(view::Role::Button, label="Restore")
+    t.click(view::Role::Button, label="Close")
+    debug_assert(calls.join(",") == "minimize:{},toggleMaximize:{},close:{}", "window buttons' RPCs: \{calls.join(",")}")
+    t.dispose()
+  })
+}

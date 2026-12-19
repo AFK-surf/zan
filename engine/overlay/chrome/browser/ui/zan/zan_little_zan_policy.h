@@ -13,6 +13,26 @@ inline constexpr char kLittleZanExternalLinks[] =
 inline constexpr int kLittleZanBarHeight = 41;
 inline constexpr int kLittleZanCommandId = 50114;
 
+// Windows: the bar draws the window's own buttons (Minimize, Maximize or
+// Restore, Close; `winCaptionButtons`), so the whole top row is the bar's and
+// none of it DWM's: DWM keeps a 1 px top frame alone (Windows 11's corners,
+// shadow and top edge), never a caption to draw buttons in or hit-test them.
+inline constexpr int kLittleZanDwmTopInset = 1;
+// The narrowest a Windows Little Zan may be: its three 46 DIP window buttons
+// and, beside them, the Open in capsule.
+inline constexpr int kLittleZanMinWidth = 240;
+
+// What the bar's window buttons ask of the window (`minimize`,
+// `toggleMaximize`); kNone for any other method.
+enum class LittleZanWindowAct { kNone, kMinimize, kMaximize, kRestore };
+constexpr LittleZanWindowAct LittleZanWindowActFor(std::string_view method,
+                                                   bool maximized) {
+  return method == "minimize" ? LittleZanWindowAct::kMinimize
+         : method != "toggleMaximize" ? LittleZanWindowAct::kNone
+         : maximized                  ? LittleZanWindowAct::kRestore
+                                      : LittleZanWindowAct::kMaximize;
+}
+
 constexpr std::pair<int, int> LittleZanInsets(int width, bool right) {
   return {right ? 0 : width, right ? width : 0};
 }

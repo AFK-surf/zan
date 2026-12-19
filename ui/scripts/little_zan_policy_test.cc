@@ -159,5 +159,28 @@ int main() {
   static_assert(zan::LittleZanOverlayOpen(false, true));
   static_assert(zan::LittleZanOverlayOpen(true, true));
 
+  // Windows: the bar's window buttons. Minimize puts the window away; the
+  // middle button maximizes, or restores a maximized window; nothing else acts.
+  using zan::LittleZanWindowAct;
+  using zan::LittleZanWindowActFor;
+  for (bool maximized : {false, true}) {
+    assert(LittleZanWindowActFor("minimize", maximized) ==
+           LittleZanWindowAct::kMinimize);
+    for (auto method : {"", "close", "copyUrl", "maximize", "restore",
+                        "togglemaximize", "toggleMaximize "}) {
+      assert(LittleZanWindowActFor(method, maximized) ==
+             LittleZanWindowAct::kNone);
+    }
+  }
+  static_assert(LittleZanWindowActFor("toggleMaximize", false) ==
+                LittleZanWindowAct::kMaximize);
+  static_assert(LittleZanWindowActFor("toggleMaximize", true) ==
+                LittleZanWindowAct::kRestore);
+  // DWM keeps a 1 px top frame and none of the bar's row; the narrowest window
+  // holds the three 46 DIP buttons, their edge pads and the capsule.
+  static_assert(zan::kLittleZanDwmTopInset == 1);
+  static_assert(zan::kLittleZanDwmTopInset < zan::kLittleZanBarHeight);
+  static_assert(zan::kLittleZanMinWidth >= 3 * 46 + 2 * 10 + 48);
+
   std::cout << "Little Zan routing, menu and profile isolation passed\n";
 }
