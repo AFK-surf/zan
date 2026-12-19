@@ -58,7 +58,7 @@ pub fn zan_lib_push_want(store : SidebarStore, root : view::View, sec~ : String 
   let base = store.sidebar_content_w(root)
   if base <= 0.0 { return 0 }
   // (the Spaces: a column each, whole, where the window has room for them)
-  let cols = if sec == "spaces" { zan_lib_cols_w(store.space_ids.get().length()) } else { 0.0 }
+  let cols = if sec == "spaces" { zan_lib_cols_w(store.space_ids.get().length(), add=!store.is_off_the_record.get()) } else { 0.0 }
   let need = (if cols > ZAN_LIB_MIN_W { cols } else { ZAN_LIB_MIN_W }) - base
   let window = store.window_width.get().to_double()
   let room = if window > 0.0 { window - (root.window_w() - store.push_extra(root)) - ZAN_LIB_PAGE_PEEK } else { need }
