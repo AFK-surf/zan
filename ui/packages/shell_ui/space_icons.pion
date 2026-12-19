@@ -9,7 +9,9 @@
 ///| cells have width SPACE_ICON_COMPACT_DOT (4.5pt) and the expanded icon cell has width SPACE_ICON_COMPACT_ICON
 ///| (16pt), pushing adjacent dots smoothly apart. At rest only the active Space is expanded; hovering any slot in the
 ///| strip expands that slot and collapses the active Space via independent 190ms ease-out transitions (width, opacity
-///| crossfade, and 0.7->1 / 1->0.8 icon scale, no blur, no cursor-distance offset). Clicking a Space keeps the new
+///| crossfade, and 0.7->1 / 1->0.8 icon scale, no blur, no cursor-distance offset). The keyboard on a slot does as the
+///| pointer over it: one icon at a time, the row no longer than one icon and the dots make it (two would be 11.5pt
+///| past its end, cut off there). Clicking a Space keeps the new
 ///| icon full and immediately turns the old active Space into a 2x dot that shrinks back to 1x over ~110ms while its
 ///| cell width narrows over 150ms. Only when the minimum edge-to-edge gap (7.5pt) overflows `room` does the strip
 ///| scroll with soft edge fades.
@@ -446,10 +448,14 @@ fn space_icon_theme(model : ShellModel, item : ShellSpaceItem, active : Bool) ->
   if active { shell_space_theme(model) } else { st_theme_of_item(item) }
 }
 
-///| Discrete pointer hover state shared by the strip and its Space slots (O(1) fanout via `Keyed[Int]`).
+///| Discrete pointer hover state shared by the strip and its Space slots (O(1) fanout via `Keyed[Int]`), and whether
+///| the keyboard's focus shows on one of the slots (`keyed`, told by that slot, `keyed_id` its Space; read by the
+///| active Space's slot alone, whose icon gives way to that one's in a row of dots).
 struct SpaceHover {
   active : signals::Signal[Bool]
   key : signals::Keyed[Int]
+  keyed : signals::Signal[Bool]
+  keyed_id : signals::Ref[String]
 }
 
 ///| The Spaces' icons in `parent`: full-icon buttons at `pitch()` when `!compact()`; in `compact()` mode, an elastic
@@ -532,6 +538,22 @@ fn space_icons(
             let w_way = motion::NodeWay::new(if init_act { 1.0 } else { 0.0 })
             let v_way = motion::NodeWay::new(if init_act { 1.0 } else { 0.0 })
             let dot_scale_way = motion::NodeWay::new(1.0)
+            // (the strip told while the keyboard's focus shows on this slot, and as it leaves it or the slot goes)
+            let keyed_off = fn() -> Unit {
+              if hover.keyed_id.v == id {
+                hover.keyed_id.v = ""
+                hover.keyed.set(false)
+              }
+            }
+            b.reacts(fn() -> Bool { btn.focus_shown() }, fn(on : Bool) -> Unit {
+              if on {
+                hover.keyed_id.v = id
+                hover.keyed.set(true)
+              } else {
+                keyed_off()
+              }
+            }, at_start=false)
+            let _ = b.owns(keyed_off)
             b.reacts(
               fn() -> (Bool, Bool, Bool) {
                 let comp = compact()
@@ -539,10 +561,14 @@ fn space_icons(
                 if !comp {
                   return (false, act, act)
                 }
+                // (one icon at a time: the slot under the pointer; else the one the keyboard is on; else the active
+                // Space's)
                 let lit_now = if hover.active.get() {
-                  hover.key.has(slot_sig.get().at) || btn.focus_shown()
+                  hover.key.has(slot_sig.get().at)
+                } else if btn.focus_shown() {
+                  true
                 } else {
-                  act || btn.focus_shown()
+                  act && !hover.keyed.get()
                 }
                 (true, act, lit_now)
               },
@@ -715,7 +741,9 @@ fn space_icons(
                 if compact() { 0L } else { lg::alpha(shell_wash(model.dark()), hover_t()) }
               }))
               shell_press(face, fn() { btn.pressed() })
-              shell_focus_ring(face, fn() { btn.focus_shown() }, SP_6)
+              // (in a row of dots the ring is round the one icon shown: while the pointer picks that icon, the
+              // keyboard's slot is a dot and draws none; hover.active is never set outside a row of dots)
+              shell_focus_ring(face, fn() { btn.focus_shown() && !hover.active.get() }, SP_6)
               let icon_by = fn() { slot_sig.get().item.icon }
               face.pick(fn() { shell_space_icon_own(icon_by()) }, at_once=true, contents=true, fn(mark : view::View, own : Bool) -> Unit {
                 if own {
@@ -894,7 +922,7 @@ fn space_icons_attach_hover(
       key.set(if idx >= 0 { [idx] } else { [] })
     },
   )
-  SpaceHover::{ active, key }
+  SpaceHover::{ active, key, keyed: signals::signal(false), keyed_id: signals::ref_new("") }
 }
 
 ///| The Spaces at the foot in `strip`: full icons when room/n >= 23pt; Arc's elastic-width compact dot-icon bar

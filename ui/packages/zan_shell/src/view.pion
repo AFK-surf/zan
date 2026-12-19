@@ -2651,10 +2651,13 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
         held_icon=Some(shell_ui::ICON_BACK),
         adorn=Some(fn(b) { zan_dl_foot_progress(b, store); dl_peek(b) }))
       // (beside it while the Library is open, as Arc's second foot button: what leads on from the section shown, its
-      // glyph alone)
+      // glyph alone. It comes once the foot's Spaces have gone under the Library, never while they still fade: the
+      // room it takes in the foot is theirs, and they would be seen laid out again by what is left as they go. As
+      // the Library closes it is gone at once, the Spaces back where they stood from their first frame)
+      let spaces_gone = shell_ui::shell_fade(bar, fn() { store.library_open.get() }, duration_ms=shell_ui::SHELL_FOOT_GIVE_UP_MS)
       for sec in ["spaces", "boosts"] {
         if zan_lib_leads_on(sec) is Some(label) {
-          bar.show(fn() { store.library_open.get() && store.library_section.get() == sec && !store.is_off_the_record.get() }, at_once=true, fn(slot : view::View) -> Unit {
+          bar.show(fn() { store.library_open.get() && spaces_gone() >= 1.0 && store.library_section.get() == sec && !store.is_off_the_record.get() }, at_once=true, fn(slot : view::View) -> Unit {
             let _ = slot.rigid()
             zan_foot_btn(slot, store, label, shell_ui::ICON_SETTINGS, "library_" + sec, dark_by=spaced.dark, weight=icons::IconWeight::Medium,
               run=Some(fn(_v, _keys) { zan_lib_lead_on(store, sec) }))
