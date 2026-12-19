@@ -651,7 +651,8 @@ for job, m_job, slot, tc, sep, pionc in (
     save = [s for s in steps if "id: pion-cas-save\n" in s]
     if len(pack) != 1 or len(save) != 1 or not uses[0] < steps.index(pack[0]) < steps.index(save[0]):
         sys.exit(f"ci.yml {job} must pack its Pion CAS after pionc ran and before main saves it")
-    if ("cache pack-ci --cache-dir" not in pack[0] or "--locks updater/pion/pion.toml --used-since" not in pack[0]
+    if ("cache pack-ci --cache-dir" not in pack[0] or "--drop-ssa --drop-testbin" not in pack[0]
+            or "--locks updater/pion/pion.toml --used-since" not in pack[0]
             or "        if: steps.pion-cas.outputs.cache-hit != 'true'\n" not in pack[0]
             or "        continue-on-error: ${{ github.ref == 'refs/heads/main' }}\n" not in pack[0]):
         sys.exit(f"ci.yml {job} must pack to updater/pion's locked revisions and this run's working set, failing pull requests")

@@ -843,8 +843,8 @@ class NativeCI(unittest.TestCase):
                 errors.append(f"{job_name}: pion-cas-pack must invoke {spec['binary']} cache pack-ci")
             if "--drop-ssa" not in run_body:
                 errors.append(f"{job_name}: pion-cas-pack must pass --drop-ssa")
-            if "--drop-testbin" in run_body:
-                errors.append(f"{job_name}: pion-cas-pack must NOT pass --drop-testbin on pion@ccda76fd")
+            if "--drop-testbin" not in run_body:
+                errors.append(f"{job_name}: pion-cas-pack must pass --drop-testbin")
             if "--json" not in run_body:
                 errors.append(f"{job_name}: pion-cas-pack must pass --json")
 
@@ -864,6 +864,10 @@ class NativeCI(unittest.TestCase):
             if not pack_lines:
                 errors.append(f"{job_name}: pion-cas-pack has no cache pack-ci command line")
             for line in pack_lines:
+                if "--drop-ssa" not in line:
+                    errors.append(f"{job_name}: pion-cas-pack must pass --drop-ssa")
+                if "--drop-testbin" not in line:
+                    errors.append(f"{job_name}: pion-cas-pack must pass --drop-testbin")
                 m_locks = re.search(r"--locks\s+([^\s'\"()]+)", line)
                 if not m_locks:
                     errors.append(f"{job_name}: pion-cas-pack must pass --locks")
@@ -891,8 +895,19 @@ class NativeCI(unittest.TestCase):
         self.assertIn('cp ui/packages/zan_shell/pion.lock "$pkg/pion.lock"', remote_script)
 
         # Negative controls: each single regression must be caught.
-        mutated_drop_testbin = ci_yml.replace("--drop-ssa --locks", "--drop-ssa --drop-testbin --locks", 1)
+        mutated_drop_testbin = ci_yml.replace(
+            "--drop-ssa --drop-testbin --locks installer/ui/pion.lock",
+            "--drop-ssa --locks installer/ui/pion.lock",
+            1,
+        )
         self.assertTrue(any("--drop-testbin" in e for e in self._check_pion_cas_pack_guards(mutated_drop_testbin, repo_root)))
+
+        mutated_win_else_drop_testbin = ci_yml.replace(
+            "--drop-ssa --drop-testbin --locks ui/packages/shell_ui/pion.lock,ui/packages/zan_shell/pion.lock,updater/pion/updater/pion.lock --json",
+            "--drop-ssa --locks ui/packages/shell_ui/pion.lock,ui/packages/zan_shell/pion.lock,updater/pion/updater/pion.lock --json",
+            1,
+        )
+        self.assertTrue(any("--drop-testbin" in e for e in self._check_pion_cas_pack_guards(mutated_win_else_drop_testbin, repo_root)))
 
         mutated_pr_pack = ci_yml.replace(
             "      - name: Pack macOS Pion CAS (main only)\n"
