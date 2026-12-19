@@ -320,26 +320,27 @@ void TestBusyKeypressWakeDoesNotFreeze() {
   h.SubmitNext(s);
   assert(s.flow.busy());
 
-  // External keypress arrives while GPU is busy: Wake() sets immediate_wake_ and schedules 0ms.
+  // External keypress arrives while GPU is busy: Wake() sets wake_pending_ + wake_immediate_ and schedules 0ms.
   RemoteHost::Wake(&h);
-  assert(h.immediate_wake_ && h.timer_.IsRunning() && h.delay == 0);
+  assert(h.wake_pending_ && h.wake_immediate_ && h.timer_.IsRunning() && h.delay == 0);
 
   // Tick() runs at 0ms, sees s.flow.busy() -> can_tick == false -> returns WITHOUT
-  // calling api_->tick() and WITHOUT clearing immediate_wake_.
+  // calling api_->tick() and WITHOUT clearing wake_pending_ / wake_immediate_.
   h.timer_.Fire();
-  assert(h.ticks == 1 && h.api.ticked == 0 && h.immediate_wake_ && !h.timer_.IsRunning());
+  assert(h.ticks == 1 && h.api.ticked == 0 && h.wake_pending_ && h.wake_immediate_ &&
+         !h.timer_.IsRunning());
 
   // Frame 1 finishes in Resolve(). Even though api_->retire() does NOT re-call Wake()
-  // (because Invar's scheduled flag is still YES), Resolve() consumes immediate_wake_
+  // (because Invar's scheduled flag is still YES), Resolve() sees wake_pending_ + wake_immediate_
   // and immediately schedules 0ms instead of freezing!
   h.Resolve(h.sent.back(), true, false, {201});
   int resource = 0;
   assert(s.layer.PrepareTransferableResource(resource) && resource == 201);
   assert(h.timer_.IsRunning() && h.delay == 0 && !s.layer.compositor.anim_observer);
 
-  // Next 0ms Tick() now runs api_->tick() and clears immediate_wake_.
+  // Next 0ms Tick() now runs api_->tick() and clears wake_pending_ / wake_immediate_.
   h.timer_.Fire();
-  assert(h.ticks == 2 && h.api.ticked == 1 && !h.immediate_wake_);
+  assert(h.ticks == 2 && h.api.ticked == 1 && !h.wake_pending_ && !h.wake_immediate_);
 }
 
 void TestContinuousPionAnimationVsyncNoFreeze() {
@@ -356,7 +357,7 @@ void TestContinuousPionAnimationVsyncNoFreeze() {
   h.api.on_tick = [&] {
     if (h.api.ticked == 1) {
       RemoteHost::Wake(&h);
-      assert(h.vsync_wake_ && !h.immediate_wake_ && !h.timer_.IsRunning());
+      assert(h.wake_pending_ && !h.wake_immediate_ && !h.timer_.IsRunning());
       const Lease k1{1, 1, 1, 1, 0};
       assert(s.flow.Push(k1, true, 1, 0, 0));
       h.SubmitNext(s);
@@ -370,7 +371,7 @@ void TestContinuousPionAnimationVsyncNoFreeze() {
   RemoteHost::Wake(&h);
   assert(h.timer_.IsRunning() && h.delay == 0);
   h.timer_.Fire();
-  assert(h.api.ticked == 1 && s.flow.busy() && h.vsync_wake_ && !h.immediate_wake_);
+  assert(h.api.ticked == 1 && s.flow.busy() && h.wake_pending_ && !h.wake_immediate_);
   assert(!s.layer.compositor.anim_observer && !h.timer_.IsRunning());
 
   // Frame 1 Resolve(settling=false) must attach CompositorAnimationObserver (VSync-aligned,
@@ -383,7 +384,7 @@ void TestContinuousPionAnimationVsyncNoFreeze() {
 
   // VSync OnAnimationStep fires -> drives Tick 2, submits frame 2, animation stops.
   s.layer.compositor.Step();
-  assert(h.api.ticked == 2 && s.flow.busy() && !h.vsync_wake_ && !h.immediate_wake_);
+  assert(h.api.ticked == 2 && s.flow.busy() && !h.wake_pending_ && !h.wake_immediate_);
   assert(!s.layer.compositor.anim_observer && !h.timer_.IsRunning());
 
   // Frame 2 Resolve(settling=false) leaves observer detached and timer stopped (0% idle CPU).
@@ -396,7 +397,7 @@ void TestContinuousPionAnimationVsyncNoFreeze() {
   h.api.on_tick = [&] { RemoteHost::Wake(&h); };
   RemoteHost::Wake(&h);
   h.timer_.Fire();
-  assert(h.api.ticked == 3 && !s.flow.busy() && h.vsync_wake_);
+  assert(h.api.ticked == 3 && !s.flow.busy() && h.wake_pending_ && !h.wake_immediate_);
   assert(s.layer.compositor.anim_observer == &h);
   assert(h.timer_.IsRunning() && h.delay == RemoteHost::kVsyncFallbackMs);
 }
@@ -829,7 +830,7 @@ void TestSettleWakeDoesNotStallAllSurfaces() {
   iv.Schedule(1);
   h.timer_.Fire();
   assert(A.flow.busy() && A.flow.has_pending() && B.flow.busy());
-  assert(!h.immediate_wake_ && !h.vsync_wake_ && !iv.scheduled_external);
+  assert(!h.wake_pending_ && !h.wake_immediate_ && !iv.scheduled_external);
   const Reply b1 = last_draw(h, 1);
 
   // 3. A1 finishes with settling=true -> HandleDone sets pacing_settling_ and
@@ -860,4 +861,98 @@ void TestSettleWakeDoesNotStallAllSurfaces() {
   assert(h.api.ticked > api_ticks);
   assert(!iv.scheduled_external);
   assert(!iv.pending[2]);
+}
+
+void TestStalePreHideFrameDiscardedAfterQuickReopen() {
+  // Regression test for P2-1 + P2-6:
+  // When an overlay is parked while a pre-hide draw is still in flight and
+  // quickly reopened in production Show() order (SyncBounds -> Sync, then
+  // Prepare, then ShowInactive -> Sync), the pre-hide frame must NEVER be
+  // installed into the layer or release the show lock; its buffer/slot must be
+  // released cleanly and the post-reopen frame installed instead.
+  RemoteHost h;
+  views::NativeViewHost host;
+  host.size_ = {900, 600};
+  h.Sync(2, &host, 0);
+  auto& s = h.surfaces_[2];
+  h.timer_.Fire();
+  assert(!s.NeedsBind() && h.api.resized == 1);
+
+  NSData payload{64};
+  assert(RemoteHost::Packet(&h, {1, 1, 1, 2, 0}, &payload, 3) == 1);
+  h.Resolve(h.sent.back(), true, false, {1});
+  int res = 0;
+  assert(s.layer.PrepareTransferableResource(res) && res == 1);
+  assert(h.api.retired == 1);
+
+  // Frame 2 (pre-hide content) is in flight when the overlay is parked/hidden.
+  assert(RemoteHost::Packet(&h, {1, 1, 2, 2, 1}, &payload, 1) == 1);
+  const Reply stale = h.sent.back();
+  assert(stale.action == Action::kDraw && stale.key.serial == 2 && s.flow.busy());
+  h.Park(2);
+  host.layer_.SetVisible(false);
+  s.layer.compositor.visible = false;
+  assert(s.parked && s.parked_serial == 2 && s.layer.pending == 0);
+
+  // Quick reopen before frame 2 resolves, following production Show() order:
+  // SyncBounds() -> Sync(), then Prepare(), then ShowInactive() -> Sync().
+  h.Sync(2, &host, 0);
+  assert(!s.parked && !s.NeedsBind());
+  h.Prepare(2, &host, 0);
+  assert(!s.parked && s.preparing && s.show_lock &&
+         s.layer.compositor.active_locks == 1 && s.flow.busy());
+  host.layer_.SetVisible(true);
+  s.layer.compositor.Show(true);
+  h.Sync(2, &host, 0);
+  assert(!s.dirty && !s.NeedsBind());
+
+  // Pre-hide frame 2 resolves: must NOT be installed, must NOT release show_lock,
+  // must release buffer with retire_on_release=true, keep !dirty, and schedule 0ms.
+  const int retired_before_stale = h.api.retired;
+  h.Resolve(stale, true, false, {2});
+  assert(!s.layer.PrepareTransferableResource(res));
+  assert(s.layer.pending == 0);
+  assert(s.preparing && s.show_lock && s.layer.compositor.active_locks == 1);
+  assert(!s.dirty && !s.NeedsBind() && !s.flow.busy());
+  const Reply release_stale = h.sent.back();
+  assert(release_stale.action == Action::kRelease &&
+         release_stale.retire_on_release && release_stale.key.serial == 2);
+  assert(h.timer_.IsRunning() && h.delay == 0);
+
+  // Complete kRelease for stale frame 2: slot/lease is retired with zero leak.
+  h.Resolve(release_stale, true, false, {20});
+  assert(h.api.retired == retired_before_stale + 1);
+
+  // Next 0ms Tick produces the fresh post-reopen frame (serial=3 > parked_serial=2).
+  h.api.on_tick = [&] {
+    assert(RemoteHost::Packet(&h, {1, 1, 3, 2, 2}, &payload, 1) == 1);
+  };
+  h.timer_.Fire();
+  assert(h.api.resized == 1 && !s.dirty && !s.NeedsBind());
+  const Reply fresh = h.sent.back();
+  assert(fresh.action == Action::kDraw && fresh.key.serial == 3);
+
+  // Fresh post-reopen frame resolves: installed into layer and releases show_lock.
+  h.Resolve(fresh, true, false, {3});
+  assert(s.layer.PrepareTransferableResource(res) && res == 3);
+  assert(!s.preparing && !s.show_lock && s.layer.compositor.active_locks == 0);
+  assert(h.api.retired == retired_before_stale + 2);
+
+  // Fail-open check: if a stale pre-hide frame is discarded while preparing and
+  // the subsequent Tick produces no new frame, show_lock is released immediately.
+  assert(RemoteHost::Packet(&h, {1, 1, 4, 2, 0}, &payload, 1) == 1);
+  const Reply stale2 = h.sent.back();
+  h.Park(2);
+  host.layer_.SetVisible(false);
+  s.layer.compositor.visible = false;
+  h.Sync(2, &host, 0);
+  h.Prepare(2, &host, 0);
+  assert(s.preparing && s.show_lock && s.flow.busy());
+  h.Resolve(stale2, true, false, {4});
+  assert(!s.layer.PrepareTransferableResource(res));
+  assert(s.preparing && s.show_lock && h.timer_.IsRunning() && h.delay == 0);
+  h.Resolve(h.sent.back(), true, false, {40});
+  h.api.on_tick = {};
+  h.timer_.Fire();
+  assert(!s.preparing && !s.show_lock && s.layer.compositor.active_locks == 0);
 }

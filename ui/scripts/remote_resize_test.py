@@ -319,8 +319,8 @@ struct RemoteHost : public ui::CompositorAnimationObserver {
   bool receipts_ = true;
   bool pacing_settling_ = false;
   bool in_tick_ = false;
-  bool immediate_wake_ = false;
-  bool vsync_wake_ = false;
+  bool wake_pending_ = false;
+  bool wake_immediate_ = false;
   raw_ptr<ui::Compositor> vsync_compositor_ = nullptr;
   base::OneShotTimer timer_;
   int& delay = timer_.last_delay;
@@ -367,6 +367,7 @@ int main() {
   TestParkTargetChangedOnReopenRebindsCleanly();
   TestParkMultiSurfaceSidebarTickNoDesync();
   TestSettleWakeDoesNotStallAllSurfaces();
+  TestStalePreHideFrameDiscardedAfterQuickReopen();
   // Pre-show Prepare(): acquires 16ms CompositorLock, synchronously ticks &
   // dispatches GPU draw while compositor is still invisible, suppresses
   // spurious visibility dirtying on ShowInactive, avoids redundant Sync(),
@@ -394,13 +395,16 @@ int main() {
     assert(ps.parked && !ps.layer.IsVisible() && !ps.Showing() &&
            ps.layer.compositor.active_locks == 0);
 
-    // Warm Prepare() with GPU packet produced during synchronous Tick() even
-    // while ancestor root_layer is still hidden (layer.IsVisible() == false).
+    // Production Show() order: SyncBounds() calls Sync() before Prepare(),
+    // which acquires the 16ms CompositorLock and synchronously ticks while
+    // ancestor root_layer is still hidden (layer.IsVisible() == false).
     ph.api.on_tick = [&] {
       NSData data{16};
       assert(RemoteHost::Packet(&ph, {1, 1, 2, 7, 1}, &data, 3) == 1);
     };
     const size_t sent_before = ph.sent.size();
+    ph.Sync(7, &host, 0);
+    assert(!ps.parked && !ps.NeedsBind());
     ph.Prepare(7, &host, 0);
     assert(ps.preparing && ps.show_lock && ps.layer.compositor.active_locks == 1);
     assert(ps.layer.compositor.last_lock_timeout_ms == 16);
@@ -417,11 +421,12 @@ int main() {
     ph.Resolve(ph.sent.back(), true, false, {2});
     assert(!ps.preparing && !ps.show_lock && ps.layer.compositor.active_locks == 0);
 
-    // Fail-open guard: Prepare() when Tick() produces no draw releases lock immediately.
+    // Fail-open guard: Sync() -> Prepare() when Tick() produces no draw releases lock immediately.
     ph.Park(7);
     host.layer_.SetVisible(false);
     ps.layer.compositor.visible = false;
     ph.api.on_tick = {};
+    ph.Sync(7, &host, 0);
     ph.Prepare(7, &host, 0);
     assert(!ps.preparing && !ps.show_lock && ps.layer.compositor.active_locks == 0);
 
@@ -429,6 +434,7 @@ int main() {
     ph.Park(7);
     host.layer_.SetVisible(false);
     ps.layer.compositor.visible = false;
+    ph.Sync(7, &host, 0);
     ph.in_tick_ = true;
     ph.Prepare(7, &host, 0);
     ph.in_tick_ = false;
@@ -520,6 +526,7 @@ if __name__ == "__main__":
     structs = structs.replace(extract_braced(src, "void Shade("), "void Shade(uint8_t) {}")
     methods = "\n".join(extract_braced(src, sig) for sig in (
         "static void Wake(",
+        "void SchedulePendingWake(",
         "void Schedule(",
         "ui::Compositor* FindVisibleCompositor(",
         "void DetachVsync(",
