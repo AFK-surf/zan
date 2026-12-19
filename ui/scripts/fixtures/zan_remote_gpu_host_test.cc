@@ -167,6 +167,7 @@ void TestParallelVerifyBeforeDone() {
 void TestDoneBeforeParallelVerifyAndStaleDiscard() {
   RemoteHost h;
   auto& s = h.surfaces_[1];
+  s.ObserveVisibility();
   s.visible = true;
   s.Resize({240, 840});
   h.Rebind(s, 1, true);
@@ -251,6 +252,7 @@ void TestDoneBeforeParallelVerifyAndStaleDiscard() {
 void TestVsyncPacingIdleDetachAndFailOpen() {
   RemoteHost h;
   auto& s = h.surfaces_[1];
+  s.ObserveVisibility();
   s.visible = true;
   s.Resize({240, 840});
   h.Rebind(s, 1, true);
@@ -307,6 +309,7 @@ void TestBusyKeypressWakeDoesNotFreeze() {
   RemoteHost h;
   assert(!h.check_active_duration);
   auto& s = h.surfaces_[1];
+  s.ObserveVisibility();
   s.visible = true;
   s.Resize({240, 840});
   h.Rebind(s, 1, true);
@@ -342,6 +345,7 @@ void TestBusyKeypressWakeDoesNotFreeze() {
 void TestContinuousPionAnimationVsyncNoFreeze() {
   RemoteHost h;
   auto& s = h.surfaces_[1];
+  s.ObserveVisibility();
   s.visible = true;
   s.Resize({240, 840});
   h.Rebind(s, 1, true);
@@ -395,4 +399,339 @@ void TestContinuousPionAnimationVsyncNoFreeze() {
   assert(h.api.ticked == 3 && !s.flow.busy() && h.vsync_wake_);
   assert(s.layer.compositor.anim_observer == &h);
   assert(h.timer_.IsRunning() && h.delay == RemoteHost::kVsyncFallbackMs);
+}
+
+void TestParkPreservesBindingAndPoolOnReopen() {
+  RemoteHost h;
+  views::NativeViewHost host;
+  host.size_ = {900, 600};
+
+  // Initial mount and first frame.
+  h.Sync(1, &host, 0);
+  auto& s = h.surfaces_[1];
+  assert(s.layer.parent() == host.layer() && !s.parked);
+  h.timer_.Fire();
+  assert(!s.NeedsBind() && h.api.resized == 1 && h.api.ticked == 1);
+
+  const Lease k1{1, 1, 1, 1, 0};
+  assert(s.flow.Push(k1, true, 1, 0, 0));
+  h.SubmitNext(s);
+  assert(h.sent.back().action == Action::kDraw);
+  h.Resolve(h.sent.back(), true, false, {401});
+  assert(s.layer.pending == 401 && h.created_buffers == 1);
+
+  // Park(1) while idle (no pending packets): clears texture, preserves binding/pool/target.
+  const int clears_before_park = s.layer.clears;
+  const size_t sent_before_park = h.sent.size();
+  h.Park(1);
+  assert(s.parked && !s.visible && !s.Showing() && !s.NeedsBind());
+  assert(s.layer.parent() == host.layer() && s.layer.pending == 0 &&
+         s.layer.clears == clears_before_park + 1);
+  assert(s.target == gfx::Rect({900, 600}) && s.binding.generation == 1 && s.binding.serial == 1);
+  // Clearing the pending texture returned the buffer via kRelease (zero kUnbind).
+  assert(h.sent.size() == sent_before_park + 1 && h.sent.back().action == Action::kRelease);
+  h.Resolve(h.sent.back(), true, false, {402});
+  assert(!s.dirty && !s.unbinding);
+
+  // Compositor hides while parked: must NOT mark dirty or trigger kUnbind.
+  s.layer.compositor.Show(false);
+  assert(!s.dirty && !s.Showing());
+  const int ticked_while_hidden = h.api.ticked;
+  h.Tick();
+  assert(h.api.ticked == ticked_while_hidden && !s.dirty && !s.unbinding);
+  assert(h.sent.back().action == Action::kRelease);
+
+  // Reopen (Show): SyncBounds calls Sync before widget_->ShowInactive() makes compositor visible.
+  const int invalidates_before = h.api.invalidated;
+  h.Sync(1, &host, 0);
+  assert(!s.parked && !s.dirty && !s.NeedsBind());
+  assert(h.api.invalidated == invalidates_before + 1);
+  assert(h.timer_.IsRunning() && h.delay == 0);
+  s.layer.compositor.Show(true);
+  assert(!s.dirty && s.Showing());
+
+  // Single Tick() reuses the existing generation and buffer pool with zero kUnbind / resize.
+  h.api.on_tick = [&] {
+    const Lease k2{1, 1, 2, 1, 1};
+    assert(s.flow.Push(k2, false, 1, 0, 0));
+    h.SubmitNext(s);
+  };
+  h.timer_.Fire();
+  assert(h.api.ticked == ticked_while_hidden + 1);
+  assert(h.api.resized == 1 && h.api.resized_regions == 0);
+  assert(!s.dirty && !s.unbinding && s.binding.generation == 1 && s.binding.serial == 2);
+  assert(h.sent.back().action == Action::kDraw);
+  assert(h.created_buffers == 1);
+  h.Resolve(h.sent.back(), true, false, {403});
+  int resource = 0;
+  assert(s.layer.PrepareTransferableResource(resource) && resource == 403);
+
+  // If a pending packet is queued when Park() runs, it is retired and marks dirty so
+  // no serial gap can reach the GPU decoder on reopen.
+  const Lease k3{1, 1, 3, 1, 2};
+  assert(s.flow.Push(k3, false, 1, 0, 0));
+  const int retired_before = h.api.retired;
+  h.Park(1);
+  assert(s.parked && !s.flow.has_pending() && h.api.retired == retired_before + 1 && s.dirty);
+}
+
+void TestParkInFlightDrawReleasesWithoutDirty() {
+  RemoteHost h;
+  views::NativeViewHost host;
+  host.size_ = {900, 600};
+  h.Sync(1, &host, 0);
+  auto& s = h.surfaces_[1];
+  h.timer_.Fire();
+
+  // Start an in-flight kDraw, then Park(1) before GPU Done arrives.
+  const Lease k1{1, 1, 1, 1, 0};
+  assert(s.flow.Push(k1, true, 1, 0, 0));
+  h.SubmitNext(s);
+  const auto draw = h.sent.back();
+  assert(draw.action == Action::kDraw && s.flow.busy());
+
+  h.Park(1);
+  assert(s.parked && !s.dirty && !s.Showing());
+
+  // In-flight kDraw completes while parked: must kRelease (retire_on_release=true),
+  // never install the texture, and keep !s.dirty.
+  const size_t returns_before = s.layer.returns.size();
+  h.Resolve(draw, true, false, {501});
+  assert(s.layer.returns.size() == returns_before && s.layer.pending == 0);
+  assert(!s.dirty && !s.NeedsBind());
+  assert(h.sent.back().action == Action::kRelease && h.sent.back().retire_on_release);
+
+  // Release completes: buffer is returned to pool, lease retired, still !s.dirty.
+  h.Resolve(h.sent.back(), true, false, {502});
+  assert(!s.dirty && h.api.retired == 1);
+
+  // Reopen reuses the exact same generation and buffer with zero rebind.
+  h.Sync(1, &host, 0);
+  assert(!s.parked && !s.NeedsBind() && h.api.resized == 1);
+  h.api.on_tick = [&] {
+    const Lease k2{1, 1, 2, 1, 1};
+    assert(s.flow.Push(k2, true, 1, 0, 0));
+    h.SubmitNext(s);
+  };
+  h.timer_.Fire();
+  assert(h.sent.back().action == Action::kDraw && h.created_buffers == 1);
+  assert(h.api.resized == 1 && h.api.resized_regions == 0);
+}
+
+void TestParkThenDestroyUnbindsAndErases() {
+  RemoteHost h;
+  views::NativeViewHost host;
+  host.size_ = {900, 600};
+  h.Sync(1, &host, 0);
+  auto& s = h.surfaces_[1];
+  h.timer_.Fire();
+
+  const Lease k1{1, 1, 1, 1, 0};
+  assert(s.flow.Push(k1, true, 1, 0, 0));
+  h.SubmitNext(s);
+  h.Resolve(h.sent.back(), true, false, {601});
+  assert(s.binding.serial == 1);
+
+  // Park(1) keeps binding warm.
+  h.Park(1);
+  assert(s.parked && !s.dirty && h.surfaces_.count(1) == 1);
+  // Complete kRelease triggered by ClearTexture().
+  assert(h.sent.back().action == Action::kRelease);
+  h.Resolve(h.sent.back(), true, false, {602});
+
+  // DestroyWidget / ReleaseHiddenInvarOverlay calls Sync(1, nullptr, 0).
+  h.Sync(1, nullptr, 0);
+  assert(!s.parked && s.dirty && !s.layer.parent() && h.timer_.IsRunning());
+  h.timer_.Fire();
+  assert(h.sent.back().action == Action::kUnbind && s.unbinding);
+  assert(h.surfaces_.count(1) == 1);
+
+  // Resolve kUnbind clears pool & binding, next Tick erases surface entry.
+  h.Resolve(h.sent.back(), true, false, {});
+  assert(!s.unbinding && s.binding.serial == 0 && h.timer_.IsRunning());
+  h.timer_.Fire();
+  assert(h.surfaces_.count(1) == 0);
+}
+
+void TestParkTargetChangedOnReopenRebindsCleanly() {
+  RemoteHost h;
+  views::NativeViewHost host;
+  host.size_ = {1200, 800};
+  h.Sync(1, &host, 0);
+  auto& s = h.surfaces_[1];
+  h.timer_.Fire();
+
+  // First open: Cmd+T card at initial region.
+  const gfx::Rect cmd_t_rect(300, 120, 600, 360);
+  s.target = cmd_t_rect;
+  s.dirty = true;
+  h.Tick();
+  assert(h.api.resized_regions == 1 && !s.NeedsBind());
+  const Lease k1{1, 1, 1, 1, 0};
+  assert(s.flow.Push(k1, true, 1, 0, 0));
+  h.SubmitNext(s);
+  h.Resolve(h.sent.back(), true, false, {701});
+  assert(s.layer.bounds == cmd_t_rect);
+
+  // Park(1) preserves target rect and binding.
+  h.Park(1);
+  assert(s.parked && s.target == cmd_t_rect && !s.dirty);
+  assert(h.sent.back().action == Action::kRelease);
+  h.Resolve(h.sent.back(), true, false, {702});
+
+  // Reopen with a different overlay (e.g. Cmd+, Settings) whose first packet reports a new target.
+  h.Sync(1, &host, 0);
+  assert(!s.parked && !s.NeedsBind());
+  const gfx::Rect settings_rect(180, 60, 840, 640);
+  h.api.on_tick = [&] {
+    // Mirror Packet() detecting target != s.target on the first frame after reopen.
+    if (s.target != settings_rect) {
+      s.target = settings_rect;
+      s.dirty = true;
+      h.Schedule(0);
+      return;
+    }
+    const Lease k2{1, 2, 1, 1, 0};
+    assert(s.flow.Push(k2, true, 1, 0, 0));
+    h.SubmitNext(s);
+  };
+  h.timer_.Fire();
+  assert(s.dirty && s.target == settings_rect && h.timer_.IsRunning());
+
+  // Next Tick unbinds old generation, then rebinds with resize_region for the new target.
+  h.timer_.Fire();
+  assert(h.sent.back().action == Action::kUnbind && s.unbinding);
+  h.Resolve(h.sent.back(), true, false, {});
+  h.timer_.Fire();
+  assert(h.api.resized_regions == 2 && !s.NeedsBind());
+  assert(h.api.last_region.x == 180 && h.api.last_region.y == 60 &&
+         h.api.last_region.width == 840 && h.api.last_region.height == 640);
+  assert(h.sent.back().action == Action::kDraw);
+  h.Resolve(h.sent.back(), true, false, {703});
+  assert(s.layer.bounds == settings_rect);
+  int resource = 0;
+  assert(s.layer.PrepareTransferableResource(resource) && resource == 703);
+}
+
+void TestParkMultiSurfaceSidebarTickNoDesync() {
+  // 1. Verify RemoteFlow::Push allows full=true with serial > last_.serial on the same
+  // generation, while rejecting non-contiguous delta (full=false) frames.
+  {
+    RemoteFlow<base::ReadOnlySharedMemoryRegion> flow;
+    assert(flow.Push({1, 1, 1, 2, 0}, true, 1, 0, 0));
+    auto& f1 = flow.Start();
+    assert(flow.Finish(f1.key));
+    assert(!flow.Push({1, 1, 4, 2, 1}, false, 1, 0, 0));
+    assert(!flow.Push({1, 1, 1, 2, 1}, true, 1, 0, 0));
+    assert(flow.Push({1, 1, 4, 2, 1}, true, 1, 0, 0));
+    auto& f4 = flow.Start();
+    assert(f4.key.serial == 4 && flow.Finish(f4.key));
+  }
+
+  // 2. Multi-surface scenario: surface 1 (sidebar) stays visible while surface 2 (overlay)
+  // is parked. Sidebar Tick() causes Invar to emit skipped packets for parked surface 2.
+  RemoteHost h;
+  views::NativeViewHost sidebar_host;
+  sidebar_host.size_ = {240, 800};
+  views::NativeViewHost overlay_host;
+  overlay_host.size_ = {900, 600};
+
+  h.Sync(1, &sidebar_host, 0);
+  h.Sync(2, &overlay_host, 0);
+  auto& s1 = h.surfaces_[1];
+  auto& s2 = h.surfaces_[2];
+  h.timer_.Fire();
+  assert(!s1.NeedsBind() && !s2.NeedsBind());
+
+  // Render first frame on overlay (surface 2) so binding & pool are warm.
+  NSData payload{64};
+  assert(RemoteHost::Packet(&h, {1, 1, 1, 2, 0}, &payload, 3) == 1);
+  assert(h.sent.back().action == Action::kDraw && h.sent.back().key.surface == 2);
+  h.Resolve(h.sent.back(), true, false, {801});
+  const int buffers_after_first_draw = h.created_buffers;
+  assert(buffers_after_first_draw == 1 && s2.binding.serial == 1);
+
+  // Park overlay (surface 2); complete kRelease from ClearTexture().
+  h.Park(2);
+  assert(s2.parked && !s2.dirty && !s2.Showing() && s1.Showing());
+  assert(h.sent.back().action == Action::kRelease && h.sent.back().key.surface == 2);
+  h.Resolve(h.sent.back(), true, false, {802});
+  s2.layer.compositor.Show(false);
+  assert(!s2.dirty);
+
+  // Sidebar Tick() runs api_->tick(), during which Invar emits 2 packets (serial=2, serial=3)
+  // for parked surface 2.
+  h.api.retire_log.clear();
+  const size_t sent_before_sidebar_tick = h.sent.size();
+  h.api.on_tick = [&] {
+    assert(RemoteHost::Packet(&h, {1, 1, 2, 2, 1}, &payload, 1) == 1);
+    assert(RemoteHost::Packet(&h, {1, 1, 3, 2, 2}, &payload, 1) == 1);
+  };
+  h.Tick();
+
+  // serial=2 must be retired with canceled=0 (IV_RELEASED, no wakeup);
+  // serial=3 stays stashed in parked_cancel; zero IV_CANCELED, zero dirty, zero kUnbind.
+  assert(h.api.retire_log.size() == 1);
+  assert(h.api.retire_log[0].first.surface == 2 &&
+         h.api.retire_log[0].first.serial == 2 &&
+         h.api.retire_log[0].second == 0);
+  assert(s2.parked_cancel.has_value() && s2.parked_cancel->serial == 3);
+  assert(!s2.dirty && !s2.unbinding && h.sent.size() == sent_before_sidebar_tick);
+
+  // Unpark overlay (surface 2): Sync() must retire serial=3 with canceled=1 (IV_CANCELED)
+  // instead of invalidate(), triggering Invar's same-generation full-frame replay.
+  const int invalidates_before = h.api.invalidated;
+  h.api.retire_log.clear();
+  h.Sync(2, &overlay_host, 0);
+  assert(!s2.parked && !s2.dirty && !s2.parked_cancel.has_value());
+  assert(h.api.invalidated == invalidates_before);
+  assert(h.api.retire_log.size() == 1);
+  assert(h.api.retire_log[0].first.surface == 2 &&
+         h.api.retire_log[0].first.serial == 3 &&
+         h.api.retire_log[0].second == 1);
+  s2.layer.compositor.Show(true);
+  assert(!s2.dirty && s2.Showing());
+
+  // Next Tick() receives Invar's full frame (flags=3, serial=4) on the same generation:
+  // RemoteFlow::Push and SubmitNext accept it directly with zero rebind and zero new buffers.
+  const int resizes_before = h.api.resized;
+  const int region_resizes_before = h.api.resized_regions;
+  h.api.on_tick = [&] {
+    assert(RemoteHost::Packet(&h, {1, 1, 4, 2, 0}, &payload, 3) == 1);
+  };
+  h.timer_.Fire();
+  assert(!s2.dirty && !s2.unbinding);
+  assert(h.api.resized == resizes_before && h.api.resized_regions == region_resizes_before);
+  assert(h.sent.back().action == Action::kDraw && h.sent.back().key.surface == 2 &&
+         h.sent.back().key.generation == 1 && h.sent.back().key.serial == 4);
+  assert(h.created_buffers == buffers_after_first_draw);
+  h.Resolve(h.sent.back(), true, false, {803});
+  int resource = 0;
+  assert(s2.layer.PrepareTransferableResource(resource) && resource == 803);
+
+  // 3. Park(2) with a stashed parked_cancel followed by Sync(2, nullptr, 0) destroy:
+  // must retire the stashed lease with canceled=0 (no wakeup) and cleanly unbind/erase.
+  h.Park(2);
+  s2.layer.returns.back()({804}, false);
+  assert(h.sent.back().action == Action::kRelease);
+  h.Resolve(h.sent.back(), true, false, {805});
+  h.api.on_tick = [&] {
+    assert(RemoteHost::Packet(&h, {1, 1, 5, 2, 1}, &payload, 1) == 1);
+  };
+  h.Tick();
+  assert(s2.parked_cancel.has_value() && s2.parked_cancel->serial == 5);
+
+  h.api.retire_log.clear();
+  h.api.on_tick = {};
+  h.Sync(2, nullptr, 0);
+  assert(!s2.parked && !s2.parked_cancel.has_value() && s2.dirty);
+  assert(h.api.retire_log.size() == 1);
+  assert(h.api.retire_log[0].first.surface == 2 &&
+         h.api.retire_log[0].first.serial == 5 &&
+         h.api.retire_log[0].second == 0);
+  h.timer_.Fire();
+  assert(h.sent.back().action == Action::kUnbind && h.sent.back().key.surface == 2);
+  h.Resolve(h.sent.back(), true, false, {});
+  h.timer_.Fire();
+  assert(h.surfaces_.count(2) == 0 && h.surfaces_.count(1) == 1);
 }

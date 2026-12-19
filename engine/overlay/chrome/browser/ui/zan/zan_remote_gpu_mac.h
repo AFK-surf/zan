@@ -14,6 +14,11 @@ void SyncRemoteLayer(ZanInvarLoader* owner,
                      views::NativeViewHost* host,
                      int radius);
 
+// Clears the displayed texture and stops rendering while hidden, keeping the
+// RemoteHost binding, target rect, and buffer pool warm until
+// SyncRemoteLayer(..., nullptr, 0) unbinds and releases them.
+void ParkRemoteLayer(ZanInvarLoader* owner, int id);
+
 // Re-read RemoteLayerPresented on notification. Resizing and GPU loss
 // withdraw a previous success and arm a new ticket for the replay.
 void WatchRemotePresentation(ZanInvarLoader* owner,

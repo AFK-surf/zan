@@ -285,14 +285,14 @@ struct ZanOverlayWidget {
     return true;
   }
   int hidden_cleanups=0;
-  int releases=0;
-  void SyncRemoteLayer(ZanInvarLoader* loader, int id, void* parent, int radius) {
-    assert(loader == OverlayLoader() && id == invar_surface_id_ && !parent && !radius);
-    ++releases;
+  int parks=0;
+  void ParkRemoteLayer(ZanInvarLoader* loader, int id) {
+    assert(loader == OverlayLoader() && id == invar_surface_id_);
+    ++parks;
   }
   bool HideInternal(bool, bool externally_hidden) {
 #include "native_hide.inc"
-    assert(releases == hidden_cleanups + 1);
+    assert(parks == hidden_cleanups + 1);
     ++hidden_cleanups;
     draft.clear();
     composing=false;

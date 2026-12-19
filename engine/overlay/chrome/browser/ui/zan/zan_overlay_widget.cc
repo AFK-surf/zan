@@ -846,7 +846,7 @@ bool ZanOverlayWidget::HideInternal(bool restore_member_focus,
   }
   // Cocoa preserves the requested child visibility when its parent orders out.
 #if BUILDFLAG(IS_MAC)
-  SyncRemoteLayer(OverlayLoader(), invar_surface_id_, nullptr, 0);
+  ParkRemoteLayer(OverlayLoader(), invar_surface_id_);
 #endif
   widget_->Hide();
   if (!weak_self || revision != root_revision_) {
@@ -948,7 +948,7 @@ bool ZanOverlayWidget::HideInternal(bool restore_member_focus,
                           : false;
     if (!weak_self || revision != root_revision_ || IsShowing())
       return true;
-    // Remote overlays park the input view but release their GPU binding.
+    // Remote overlays park the input view and keep their GPU binding warm until reclaimed.
     RegisterHiddenWarm();
     release_hidden_timer_.Start(
         FROM_HERE, kHiddenOverlayReclaimDelay,
