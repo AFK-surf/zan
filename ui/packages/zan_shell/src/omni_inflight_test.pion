@@ -1,0 +1,91 @@
+// Typing in the omnibox keeps the previous dropdown rows on screen while a new
+// `omniboxQuery` is in flight (`0 < res_seq < req_seq`), preventing per-key
+// height collapse, while inline autocomplete and Enter submission stay strictly
+// bound to the latest `req_seq` / typed text.
+
+import "lg"
+import "ui"
+import "view"
+
+test "omnibox in-flight query preserves display rows without collapsing, keeps submit/autocomplete strict, and clears on empty/stop/reopen/profile-switch" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let store = SidebarStore::new(17051, fn(m : String, p : String) { calls.push(m + ":" + p) }, fn(_, _, _, _) { () })
+    let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_overlay_view(root, store) }, w=1100.0, h=640.0, theme=lg::ui_theme)
+    t.draw()
+
+    let base_snap = "{\"windowId\":\"w-if\",\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-1\",\"activeTabId\":1,\"spaces\":[{\"id\":\"sp-1\",\"name\":\"Work\",\"profileId\":\"Default\"}],\"tabs\":[{\"id\":1,\"title\":\"New Tab\",\"url\":\"chrome://newtab/\",\"active\":true,\"spaceId\":\"sp-1\"}],\"overlay\":{\"open\":true,\"seq\":1,\"intent\":\"newTab\",\"scope\":\"all\",\"initialQuery\":\"\"}}"
+    store.apply_snapshot(parse_snapshot_json(base_snap))
+    t.run_for(250.0)
+
+    // 1. Fresh session with `res_seq == 0` and an active in-flight request returns empty display matches.
+    t.type_text("git")
+    t.draw()
+    debug_assert(store.omnibox_active.v && store.omnibox_req_seq.v > 0, "typing must dispatch omniboxQuery")
+    debug_assert(store.omnibox_result_seq.untracked() == 0, "no host answer yet")
+    debug_assert(ov_omni_display_matches(store, "git").length() == 0, "res_seq == 0 must not fabricate display matches")
+
+    // 2. Host answers for "git" with two matches; both active and display matches populate, and inline AC proposes github.com.
+    let seq1 = store.omnibox_req_seq.v
+    let m_gh = OmniMatchItem::{ category: "history", title: "GitHub", url: "https://github.com/", subtitle: "https://github.com/", fill_into_edit: "github.com", relevance: 1400 }
+    let m_gl = OmniMatchItem::{ category: "history", title: "GitLab", url: "https://gitlab.com/", subtitle: "https://gitlab.com/", fill_into_edit: "gitlab.com", relevance: 1300 }
+    store.omnibox_result_seq.set(seq1)
+    store.omnibox_result_query.set("git")
+    store.omnibox_matches.set([m_gh, m_gl])
+    t.draw()
+    debug_assert(ov_omni_active_matches(store, "git").length() == 2, "active matches populated for seq1")
+    debug_assert(ov_omni_display_matches(store, "git").length() == 2, "display matches populated for seq1")
+    debug_assert(store.overlay_query_field.text() == "github.com/", "inline autocomplete proposed github.com/, got: " + store.overlay_query_field.text())
+
+    // 3. User types 'x' (replacing inline suffix -> "gitx"): req_seq advances to seq1 + 1, host reply not back yet.
+    t.type_text("x")
+    t.draw()
+    let seq2 = store.omnibox_req_seq.v
+    debug_assert(seq2 > seq1 && store.omnibox_active.v, "typing 'x' advances omnibox_req_seq")
+    debug_assert(store.omnibox_result_seq.untracked() == seq1, "result_seq is still seq1 while seq2 is in flight")
+    debug_assert(store.overlay_query_field.text() == "gitx", "stale inline autocomplete must not apply to 'gitx', got: " + store.overlay_query_field.text())
+    debug_assert(ov_omni_active_matches(store, "gitx").length() == 0, "ov_omni_active_matches stays strictly empty while seq2 is in flight")
+    debug_assert(ov_omni_display_matches(store, "gitx").length() == 2, "ov_omni_display_matches keeps previous rows while seq2 is in flight")
+    let inflight_items = tst_omni_items(store)
+    debug_assert(inflight_items.length() == 2 && inflight_items[0].title == "GitHub" && inflight_items[1].title == "GitLab", "dropdown rows must not collapse during in-flight query")
+
+    // 4. Clearing input (`trimmed == ""`) clears display matches immediately even while req_seq > res_seq.
+    debug_assert(ov_omni_display_matches(store, "").length() == 0, "empty trimmed query must immediately clear display matches")
+
+    // 5. Pressing Enter during the in-flight window submits the current typed text ("gitx"), NEVER the stale displayed URL.
+    calls.clear()
+    t.key(ui::key_code_enter)
+    t.draw()
+    debug_assert(calls.contains("createTab:{\"url\":\"gitx\"}"), "Enter while seq2 is in flight must submit current typed text 'gitx', got: " + calls.join(","))
+    debug_assert(!calls.contains("createTab:{\"url\":\"https://github.com/\"}"), "Enter must never submit stale displayed GitHub URL")
+    debug_assert(ov_omni_display_matches(store, "gitx").length() == 0, "closing omnibox via Enter clears display matches")
+
+    // 6. Reopen, populate, start an in-flight query, then verify ov_stop_omnibox and profile switch both clear immediately.
+    store.apply_snapshot(parse_snapshot_json(
+      "{\"windowId\":\"w-if\",\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-1\",\"activeTabId\":1,\"spaces\":[{\"id\":\"sp-1\",\"name\":\"Work\",\"profileId\":\"Default\"}],\"tabs\":[{\"id\":1,\"title\":\"New Tab\",\"url\":\"chrome://newtab/\",\"active\":true,\"spaceId\":\"sp-1\"}],\"overlay\":{\"open\":true,\"seq\":2,\"intent\":\"newTab\",\"scope\":\"all\",\"initialQuery\":\"git\"}}",
+    ))
+    t.draw()
+    let seq3 = store.omnibox_req_seq.v
+    store.omnibox_result_seq.set(seq3)
+    store.omnibox_result_query.set("git")
+    store.omnibox_matches.set([m_gh])
+    ov_request_omnibox(store, "gith")
+    debug_assert(ov_omni_display_matches(store, "gith").length() == 1, "in-flight display matches active before stop")
+    ov_stop_omnibox(store)
+    debug_assert(ov_omni_display_matches(store, "gith").length() == 0, "ov_stop_omnibox must immediately clear display matches")
+
+    ov_request_omnibox(store, "git")
+    let seq4 = store.omnibox_req_seq.v
+    store.omnibox_result_seq.set(seq4)
+    store.omnibox_result_query.set("git")
+    store.omnibox_matches.set([m_gh])
+    ov_request_omnibox(store, "gith")
+    debug_assert(ov_omni_display_matches(store, "gith").length() == 1, "in-flight display matches active before profile switch")
+    store.apply_snapshot(parse_snapshot_json(
+      "{\"windowId\":\"w-if\",\"activeProfileId\":\"Profile 2\",\"activeSpaceId\":\"sp-2\",\"activeTabId\":2,\"spaces\":[{\"id\":\"sp-2\",\"name\":\"Personal\",\"profileId\":\"Profile 2\"}],\"tabs\":[{\"id\":2,\"title\":\"New Tab\",\"url\":\"chrome://newtab/\",\"active\":true,\"spaceId\":\"sp-2\"}],\"overlay\":{\"open\":true,\"seq\":3,\"intent\":\"newTab\",\"scope\":\"all\",\"initialQuery\":\"gith\"}}",
+    ))
+    debug_assert(ov_omni_display_matches(store, "gith").length() == 0, "profile switch / overlay reopen must immediately clear display matches")
+
+    t.dispose()
+  })
+}
