@@ -14,7 +14,12 @@ import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { fileURLToPath } from "node:url";
 import { GN_PROFILES, SHA256_RE, computeEngineKey } from "./engine-build-id.mjs";
-import { hashFile } from "./upload-engine-r2.mjs";
+import {
+  DEFAULT_CACHE_CONTROL,
+  NO_CACHE_CONTROL,
+  contentTypeFor,
+  hashFile,
+} from "./upload-engine-r2.mjs";
 
 const PLATFORM = "darwin-arm64";
 const DEFAULT_R2_BASE_URL = "https://engine.zan.bz";
@@ -122,9 +127,12 @@ export function parseEnsureArgs(
   const hostsDir = path.resolve(
     expandHome(flags.hostsDir || env.ZAN_LOCAL_HOSTS_DIR || path.join(homeDir, "zan-hosts"), homeDir),
   );
+  const fallbackLock = path.join(homeDir, ".local", "bin", "zan-chromium-lock");
   const detectedLock = flags.noLock
     ? ""
-    : flags.lockCmd || findInPath("zan-chromium-lock", { env, existsSync });
+    : flags.lockCmd
+      ? expandHome(flags.lockCmd, homeDir)
+      : findInPath("zan-chromium-lock", { env, existsSync }) || (existsSync(fallbackLock) ? fallbackLock : "");
 
   return {
     ref: flags.ref,
@@ -136,7 +144,7 @@ export function parseEnsureArgs(
     maxLocalHosts,
     lockCmd: detectedLock,
     nonblock: flags.nonblock,
-    uploadR2: flags.uploadR2,
+    uploadR2: flags.uploadR2 || flags.updateMainPointer,
     updateMainPointer: flags.updateMainPointer,
     gnProfile: flags.gnProfile,
     jobs: flags.jobs ? Number(flags.jobs) : null,
@@ -153,15 +161,33 @@ export function isHostReady(hostDir, existsSync = fs.existsSync) {
   );
 }
 
-export function pruneLocalHosts(hostsDir, maxLocalHosts, keepKey = "") {
-  if (!fs.existsSync(hostsDir)) return [];
+export function pruneLocalHosts(hostsDir, maxLocalHosts, keepKey = "", { fsImpl = fs } = {}) {
+  if (!fsImpl.existsSync(hostsDir)) return [];
+  let dirents;
+  try {
+    dirents = fsImpl.readdirSync(hostsDir, { withFileTypes: true });
+  } catch (err) {
+    if (err?.code === "ENOENT") return [];
+    throw err;
+  }
   const entries = [];
-  for (const ent of fs.readdirSync(hostsDir, { withFileTypes: true })) {
+  for (const ent of dirents) {
     if (!ent.isDirectory() || ent.name.startsWith(".")) continue;
     const full = path.join(hostsDir, ent.name);
     const readyPath = path.join(full, ".ready");
-    const statTarget = fs.existsSync(readyPath) ? readyPath : full;
-    entries.push({ name: ent.name, full, mtimeMs: fs.statSync(statTarget).mtimeMs });
+    let mtimeMs;
+    try {
+      mtimeMs = fsImpl.statSync(readyPath).mtimeMs;
+    } catch (err) {
+      if (err?.code !== "ENOENT") throw err;
+      try {
+        mtimeMs = fsImpl.statSync(full).mtimeMs;
+      } catch (dirErr) {
+        if (dirErr?.code === "ENOENT") continue;
+        throw dirErr;
+      }
+    }
+    entries.push({ name: ent.name, full, mtimeMs });
   }
   entries.sort((a, b) => b.mtimeMs - a.mtimeMs);
   const kept = new Set();
@@ -173,23 +199,42 @@ export function pruneLocalHosts(hostsDir, maxLocalHosts, keepKey = "") {
   const removed = [];
   for (const e of entries) {
     if (kept.has(e.name)) continue;
-    fs.rmSync(e.full, { recursive: true, force: true });
-    removed.push(e.name);
+    try {
+      fsImpl.rmSync(e.full, { recursive: true, force: true });
+      removed.push(e.name);
+    } catch (err) {
+      if (err?.code === "ENOENT") continue;
+      throw err;
+    }
   }
   return removed;
 }
 
-async function probeRemoteBuildJson(url, fetchImpl) {
+export function withCacheBust(url) {
+  const sep = url.includes("?") ? "&" : "?";
+  return `${url}${sep}cb=${Date.now()}-${crypto.randomBytes(6).toString("hex")}`;
+}
+
+export async function probeRemoteBuildJson(url, fetchImpl) {
   try {
-    const res = await fetchImpl(url);
-    if (!res.ok) return null;
-    const parsed = await res.json();
-    if (parsed && typeof parsed === "object" && SHA256_RE.test(parsed.sha256 || "") && typeof parsed.url === "string" && parsed.url) {
-      return parsed;
+    const res = await fetchImpl(withCacheBust(url));
+    if (res.status === 404) return { state: "missing" };
+    if (!res.ok) {
+      return { state: "error", detail: `HTTP ${res.status} ${res.statusText || ""}`.trim() };
     }
-    return null;
-  } catch {
-    return null;
+    const parsed = await res.json();
+    if (
+      parsed &&
+      typeof parsed === "object" &&
+      SHA256_RE.test(parsed.sha256 || "") &&
+      typeof parsed.url === "string" &&
+      parsed.url
+    ) {
+      return { state: "found", build: parsed };
+    }
+    return { state: "error", detail: "invalid build.json payload (missing valid sha256 or url)" };
+  } catch (err) {
+    return { state: "error", detail: err instanceof Error ? err.message : String(err) };
   }
 }
 
@@ -209,25 +254,58 @@ async function downloadAndVerify(url, dstPath, expectedSha, fetchImpl) {
   }
 }
 
-function materializeHostFromTarball(tarballPath, hostsDir, engineKey, buildJson, run) {
-  fs.mkdirSync(hostsDir, { recursive: true });
+const RENAME_CONFLICT_CODES = new Set(["EEXIST", "ENOTEMPTY", "EACCES", "EPERM"]);
+
+export function materializeHostFromTarball(tarballPath, hostsDir, engineKey, buildJson, run, { fsImpl = fs } = {}) {
+  fsImpl.mkdirSync(hostsDir, { recursive: true });
   const hostDir = path.join(hostsDir, engineKey);
-  const stageDir = fs.mkdtempSync(path.join(hostsDir, `.stage-${engineKey}-`));
+  const stageDir = fsImpl.mkdtempSync(path.join(hostsDir, `.stage-${engineKey}-`));
   try {
     run("tar", ["-xzf", tarballPath, "-C", stageDir], { stdio: "inherit" });
-    fs.writeFileSync(path.join(stageDir, "build.json"), `${JSON.stringify(buildJson, null, 2)}\n`);
-    fs.writeFileSync(path.join(stageDir, ".ready"), `${engineKey}\n`);
-    if (isHostReady(hostDir)) {
+    if (!fsImpl.existsSync(path.join(stageDir, "Chromium.app"))) {
+      throw new Error(`Tarball ${tarballPath} did not extract Chromium.app`);
+    }
+    fsImpl.writeFileSync(path.join(stageDir, "build.json"), `${JSON.stringify(buildJson, null, 2)}\n`);
+    fsImpl.writeFileSync(path.join(stageDir, ".ready"), `${engineKey}\n`);
+    if (isHostReady(hostDir, fsImpl.existsSync)) {
       return hostDir;
     }
-    if (fs.existsSync(hostDir)) {
-      fs.rmSync(hostDir, { recursive: true, force: true });
+    try {
+      fsImpl.renameSync(stageDir, hostDir);
+      return hostDir;
+    } catch (err) {
+      if (!RENAME_CONFLICT_CODES.has(err?.code)) {
+        throw err;
+      }
+      if (isHostReady(hostDir, fsImpl.existsSync)) {
+        return hostDir;
+      }
+      const staleDir = path.join(hostsDir, `.stale-${engineKey}-${process.pid}-${Date.now()}`);
+      try {
+        fsImpl.renameSync(hostDir, staleDir);
+      } catch (moveErr) {
+        if (isHostReady(hostDir, fsImpl.existsSync)) return hostDir;
+        if (moveErr?.code !== "ENOENT") throw moveErr;
+      }
+      try {
+        try {
+          fsImpl.renameSync(stageDir, hostDir);
+          return hostDir;
+        } catch (retryErr) {
+          if (RENAME_CONFLICT_CODES.has(retryErr?.code) && isHostReady(hostDir, fsImpl.existsSync)) {
+            return hostDir;
+          }
+          throw retryErr;
+        }
+      } finally {
+        if (fsImpl.existsSync(staleDir)) {
+          fsImpl.rmSync(staleDir, { recursive: true, force: true });
+        }
+      }
     }
-    fs.renameSync(stageDir, hostDir);
-    return hostDir;
   } finally {
-    if (fs.existsSync(stageDir)) {
-      fs.rmSync(stageDir, { recursive: true, force: true });
+    if (fsImpl.existsSync(stageDir)) {
+      fsImpl.rmSync(stageDir, { recursive: true, force: true });
     }
   }
 }
@@ -266,7 +344,7 @@ function prepareBuilderRepo(opts, zanCommit, run) {
 }
 
 function buildMainPointer(engineKey, buildJson, keyInfo) {
-  const r2TarballKey = `dev/${engineKey}/zan-engine-${PLATFORM}.tar.gz`;
+  const r2TarballKey = buildJson?.url || `dev/${engineKey}/zan-engine-${PLATFORM}.tar.gz`;
   return {
     engineKey,
     buildJsonUrl: `dev/${engineKey}/build.json`,
@@ -279,26 +357,58 @@ function buildMainPointer(engineKey, buildJson, keyInfo) {
   };
 }
 
-function uploadDevArtifacts(opts, effectiveRepo, fileSpecs, { env = process.env, run, existsSync = fs.existsSync }) {
+function uploadDevArtifacts(opts, fileSpecs, { env = process.env, run, existsSync = fs.existsSync }) {
   const accountId = (env.CLOUDFLARE_ACCOUNT_ID || "").trim();
   const apiToken = (env.ZAN_ENGINE_CF_API_TOKEN || env.CLOUDFLARE_API_TOKEN || "").trim();
   if (accountId && apiToken) {
-    const uploadScript = path.join(effectiveRepo, "engine", "scripts", "upload-engine-r2.mjs");
-    const args = [uploadScript, "--allow-overwrite", "--r2-base-url", opts.r2BaseUrl];
-    for (const { localPath, r2Key } of fileSpecs) {
-      args.push("--file", `${localPath}:${r2Key}`);
+    const uploadScript = path.join(path.dirname(fileURLToPath(import.meta.url)), "upload-engine-r2.mjs");
+    const batches = [];
+    for (const spec of fileSpecs) {
+      const mutable = Boolean(spec.mutable);
+      const allowOverwrite = Boolean(spec.allowOverwrite);
+      const prev = batches[batches.length - 1];
+      if (prev && prev.mutable === mutable && prev.allowOverwrite === allowOverwrite) {
+        prev.specs.push(spec);
+      } else {
+        batches.push({ mutable, allowOverwrite, specs: [spec] });
+      }
     }
-    run(process.execPath, args, { stdio: "inherit", env });
+    for (const batch of batches) {
+      const args = [uploadScript];
+      if (batch.allowOverwrite) args.push("--allow-overwrite");
+      if (batch.mutable) args.push("--cache-control", NO_CACHE_CONTROL);
+      args.push("--r2-base-url", opts.r2BaseUrl);
+      for (const { localPath, r2Key } of batch.specs) {
+        args.push("--file", `${localPath}:${r2Key}`);
+      }
+      run(process.execPath, args, { stdio: "inherit", env });
+    }
     return "api";
   }
   const wranglerBin = findInPath("wrangler", { env, existsSync });
   if (wranglerBin) {
     const bucket = (env.ZAN_ENGINE_R2_BUCKET || DEFAULT_R2_BUCKET).trim();
-    for (const { localPath, r2Key } of fileSpecs) {
-      run(wranglerBin, ["r2", "object", "put", `${bucket}/${r2Key}`, "--file", localPath, "--remote"], {
-        stdio: "inherit",
-        env,
-      });
+    for (const { localPath, r2Key, mutable } of fileSpecs) {
+      run(
+        wranglerBin,
+        [
+          "r2",
+          "object",
+          "put",
+          `${bucket}/${r2Key}`,
+          "--file",
+          localPath,
+          "--remote",
+          "--content-type",
+          contentTypeFor(r2Key),
+          "--cache-control",
+          mutable ? NO_CACHE_CONTROL : DEFAULT_CACHE_CONTROL,
+        ],
+        {
+          stdio: "inherit",
+          env,
+        },
+      );
     }
     return "wrangler";
   }
@@ -313,41 +423,68 @@ async function syncHitToR2({ cacheHit, opts, engineKey, hostDir, buildJson, keyI
   try {
     const files = [];
     let effectiveBuild = buildJson;
+    let updatedLocalBuildText = null;
     if (cacheHit === "local") {
-      const existingRemote = await probeRemoteBuildJson(remoteBuildJsonUrl, fetchImpl);
-      if (existingRemote) {
-        effectiveBuild = existingRemote;
+      const probe = await probeRemoteBuildJson(remoteBuildJsonUrl, fetchImpl);
+      if (probe.state === "found") {
+        effectiveBuild = probe.build;
+      } else if (probe.state === "error") {
+        throw new Error(
+          `Failed to probe R2 ${remoteBuildJsonUrl} (${probe.detail}); refusing to re-upload immutable dev/${engineKey}/*`,
+        );
       } else {
         const tarPath = path.join(stage, `zan-engine-${PLATFORM}.tar.gz`);
-        run("tar", ["-C", hostDir, "-czf", tarPath, "Chromium.app"], { stdio: "inherit" });
+        run("tar", ["-C", hostDir, "-czf", tarPath, "Chromium.app"], {
+          stdio: "inherit",
+          env: { ...env, COPYFILE_DISABLE: "1" },
+        });
         const { sha256, size } = hashFile(tarPath);
-        const r2TarballKey = `dev/${engineKey}/zan-engine-${PLATFORM}.tar.gz`;
-        effectiveBuild = { ...buildJson, engineKey, url: r2TarballKey, sha256, size };
+        const r2TarballKey = `dev/${engineKey}/zan-engine-${PLATFORM}-${sha256.slice(0, 16)}.tar.gz`;
+        effectiveBuild = {
+          ...buildJson,
+          engineKey,
+          url: r2TarballKey,
+          sha256,
+          size,
+          ...(buildJson?.build && typeof buildJson.build === "object"
+            ? { build: { ...buildJson.build, artifactSha256: sha256 } }
+            : {}),
+        };
+        updatedLocalBuildText = `${JSON.stringify(effectiveBuild, null, 2)}\n`;
         const buildJsonPath = path.join(stage, "build.json");
-        fs.writeFileSync(buildJsonPath, `${JSON.stringify(effectiveBuild, null, 2)}\n`);
-        files.push({ localPath: tarPath, r2Key: r2TarballKey });
-        files.push({ localPath: buildJsonPath, r2Key: `dev/${engineKey}/build.json` });
+        fs.writeFileSync(buildJsonPath, updatedLocalBuildText);
+        files.push({ localPath: tarPath, r2Key: r2TarballKey, mutable: false, allowOverwrite: true });
+        files.push({ localPath: buildJsonPath, r2Key: `dev/${engineKey}/build.json`, mutable: false, allowOverwrite: false });
       }
     }
     if (opts.updateMainPointer) {
       const mainPtrPath = path.join(stage, "main.json");
       fs.writeFileSync(mainPtrPath, `${JSON.stringify(buildMainPointer(engineKey, effectiveBuild, keyInfo), null, 2)}\n`);
-      files.push({ localPath: mainPtrPath, r2Key: "dev/main.json" });
+      files.push({ localPath: mainPtrPath, r2Key: "dev/main.json", mutable: true, allowOverwrite: true });
     }
     if (files.length === 0) return { uploadMethod: null, buildJson: effectiveBuild };
-    const uploadMethod = uploadDevArtifacts(opts, opts.repoDir, files, { env, run, existsSync });
+    const uploadMethod = uploadDevArtifacts(opts, files, { env, run, existsSync });
+    if (updatedLocalBuildText !== null) {
+      const localTmpBuildJson = path.join(hostDir, `.build.json.tmp-${process.pid}-${Date.now()}`);
+      try {
+        fs.writeFileSync(localTmpBuildJson, updatedLocalBuildText);
+        fs.renameSync(localTmpBuildJson, path.join(hostDir, "build.json"));
+      } finally {
+        if (fs.existsSync(localTmpBuildJson)) fs.rmSync(localTmpBuildJson, { force: true });
+      }
+    }
     return { uploadMethod, buildJson: effectiveBuild };
   } finally {
     fs.rmSync(stage, { recursive: true, force: true });
   }
 }
 
-export function buildLockedReenterArgs(opts, engineKey, resultOutPath) {
+export function buildLockedReenterArgs(opts, engineKey, resultOutPath, zanCommit = opts.ref) {
   const innerArgs = [
     fileURLToPath(import.meta.url),
     "--no-lock",
     "--ref",
-    opts.ref,
+    zanCommit,
     "--repo",
     opts.repoDir,
     ...(opts.builderRepo ? ["--builder-repo", opts.builderRepo] : []),
@@ -440,8 +577,9 @@ export async function ensureMacHost(
   }
 
   // Fast path 2: R2 dev/<key>/build.json (0 lock, 0 compile; fail-open on probe failure).
-  const remoteBuild = await probeRemoteBuildJson(remoteBuildJsonUrl, fetchImpl);
-  if (remoteBuild) {
+  const remoteProbe = await probeRemoteBuildJson(remoteBuildJsonUrl, fetchImpl);
+  if (remoteProbe.state === "found") {
+    const remoteBuild = remoteProbe.build;
     const tarUrl = remoteBuild.url.startsWith("http")
       ? remoteBuild.url
       : `${r2Base}/${remoteBuild.url.replace(/^\/+/, "")}`;
@@ -476,16 +614,18 @@ export async function ensureMacHost(
     const lockStage = fs.mkdtempSync(path.join(os.tmpdir(), `zan-ensure-lock-${engineKey}-`));
     const resultOutPath = path.join(lockStage, "result.json");
     try {
-      run(opts.lockCmd, buildLockedReenterArgs(opts, engineKey, resultOutPath), { stdio: "inherit", env });
-      if (fs.existsSync(resultOutPath)) {
-        return finalizeResult(opts, JSON.parse(fs.readFileSync(resultOutPath, "utf8")));
+      run(opts.lockCmd, buildLockedReenterArgs(opts, engineKey, resultOutPath, keyInfo.zanCommit), {
+        stdio: "inherit",
+        env,
+      });
+      if (!fs.existsSync(resultOutPath)) {
+        throw new Error(
+          `Locked ensure-mac-host invocation exited without writing result file (${resultOutPath}) for engineKey ${engineKey}`,
+        );
       }
-      const buildJson = isHostReady(hostDir, existsSync)
-        ? JSON.parse(fs.readFileSync(path.join(hostDir, "build.json"), "utf8"))
-        : null;
-      return finalizeResult(opts, { status: "ready", cacheHit: "miss", engineKey, hostDir, buildJson, uploadMethod: null });
+      return finalizeResult(opts, JSON.parse(fs.readFileSync(resultOutPath, "utf8")));
     } catch (err) {
-      if (err?.status === LOCK_BUSY_EXIT_CODE) {
+      if (opts.nonblock && err?.status === LOCK_BUSY_EXIT_CODE) {
         return finalizeResult(opts, { status: "busy", cacheHit: null, engineKey, hostDir });
       }
       throw err;
@@ -501,6 +641,16 @@ export async function ensureMacHost(
   try {
     if (opts.builderRepo) {
       prepareBuilderRepo(opts, keyInfo.zanCommit, run);
+    } else {
+      const headCommit = String(
+        run("git", ["-C", opts.repoDir, "rev-parse", "HEAD"], { encoding: "utf8" }),
+      ).trim();
+      if (headCommit !== keyInfo.zanCommit) {
+        throw new Error(
+          `Refusing to build engineKey ${engineKey} for ${keyInfo.zanCommit} from ${opts.repoDir} at HEAD ${headCommit}: ` +
+            `git checkout ${keyInfo.zanCommit} first or pass --builder-repo`,
+        );
+      }
     }
 
     const buildOutDir = path.join(buildStage, "out");
@@ -522,8 +672,16 @@ export async function ensureMacHost(
     run(process.execPath, buildArgs, { stdio: "inherit", env });
 
     const snippet = JSON.parse(fs.readFileSync(manifestOutPath, "utf8"));
+    if (snippet?.build?.zanCommit !== keyInfo.zanCommit) {
+      throw new Error(
+        `Built host receipt zanCommit (${snippet?.build?.zanCommit || "missing"}) does not match expected ${keyInfo.zanCommit} for engineKey ${engineKey}; refusing to materialize or upload`,
+      );
+    }
+    if (!SHA256_RE.test(snippet?.sha256 || "")) {
+      throw new Error(`Built host receipt missing valid sha256 for engineKey ${engineKey}`);
+    }
     const tarballPath = path.join(buildOutDir, `zan-engine-${engineVersion}-${PLATFORM}.tar.gz`);
-    const r2TarballKey = `dev/${engineKey}/zan-engine-${PLATFORM}.tar.gz`;
+    const r2TarballKey = `dev/${engineKey}/zan-engine-${PLATFORM}-${snippet.sha256.slice(0, 16)}.tar.gz`;
     const buildJson = {
       ...snippet,
       engineKey,
@@ -539,17 +697,18 @@ export async function ensureMacHost(
 
     let uploadMethod = null;
     if (opts.uploadR2) {
-      const buildJsonPath = path.join(hostDir, "build.json");
+      const buildJsonPath = path.join(buildStage, "build.json");
+      fs.writeFileSync(buildJsonPath, `${JSON.stringify(buildJson, null, 2)}\n`);
       const files = [
-        { localPath: tarballPath, r2Key: r2TarballKey },
-        { localPath: buildJsonPath, r2Key: `dev/${engineKey}/build.json` },
+        { localPath: tarballPath, r2Key: r2TarballKey, mutable: false, allowOverwrite: true },
+        { localPath: buildJsonPath, r2Key: `dev/${engineKey}/build.json`, mutable: false, allowOverwrite: false },
       ];
       if (opts.updateMainPointer) {
         const mainPtrPath = path.join(buildStage, "main.json");
         fs.writeFileSync(mainPtrPath, `${JSON.stringify(buildMainPointer(engineKey, buildJson, keyInfo), null, 2)}\n`);
-        files.push({ localPath: mainPtrPath, r2Key: "dev/main.json" });
+        files.push({ localPath: mainPtrPath, r2Key: "dev/main.json", mutable: true, allowOverwrite: true });
       }
-      uploadMethod = uploadDevArtifacts(opts, effectiveRepo, files, { env, run, existsSync });
+      uploadMethod = uploadDevArtifacts(opts, files, { env, run, existsSync });
     }
 
     return finalizeResult(opts, { status: "ready", cacheHit: "miss", engineKey, hostDir, buildJson, uploadMethod });
@@ -563,9 +722,9 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
     const opts = parseEnsureArgs(process.argv.slice(2));
     const res = await ensureMacHost(opts);
     if (res.status === "busy") {
-      console.log(JSON.stringify({ status: "busy", engineKey: res.engineKey }));
+      if (!opts.resultOut) console.log(JSON.stringify({ status: "busy", engineKey: res.engineKey }));
       process.exitCode = LOCK_BUSY_EXIT_CODE;
-    } else if (!opts.dryRun) {
+    } else if (!opts.dryRun && !opts.resultOut) {
       console.log(JSON.stringify(res, null, 2));
     }
   } catch (err) {

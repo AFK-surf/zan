@@ -184,6 +184,12 @@ test("sync-engine.mjs --dev supports local hosts fast path, R2 download + SHA-25
   const engineKey = keyInfo.key;
   const serverHits = [];
   let server;
+  const assertNoStageDirs = (devRoot, label) => {
+    const leftovers = fs.existsSync(devRoot)
+      ? fs.readdirSync(devRoot).filter((n) => n.startsWith(".stage-"))
+      : [];
+    assert.deepEqual(leftovers, [], `expected zero .stage-* leftovers after ${label}`);
+  };
   try {
     // 1. Local hosts fast path (0 network calls)
     const hostsDir = path.join(tmp, "hosts");
@@ -221,6 +227,7 @@ test("sync-engine.mjs --dev supports local hosts fast path, R2 download + SHA-25
       fs.readFileSync(path.join(engineDirLocal, `dev-${engineKey}`, platform, ".sha256"), "utf8").trim(),
       localSha,
     );
+    assertNoStageDirs(path.join(engineDirLocal, `dev-${engineKey}`), "local hit");
 
     // 2. R2 fetch + SHA-256 verification
     const r2Src = path.join(tmp, "r2-src");
@@ -232,13 +239,14 @@ test("sync-engine.mjs --dev supports local hosts fast path, R2 download + SHA-25
 
     let mode = "ok";
     server = http.createServer((req, res) => {
-      serverHits.push(req.url);
+      const parsed = new URL(req.url, "http://127.0.0.1");
+      serverHits.push({ pathname: parsed.pathname, cb: parsed.searchParams.get("cb") });
       if (mode === "404") {
         res.statusCode = 404;
         res.end("not found");
         return;
       }
-      if (req.url === `/dev/${engineKey}/build.json`) {
+      if (parsed.pathname === `/dev/${engineKey}/build.json`) {
         res.setHeader("Content-Type", "application/json");
         res.end(
           JSON.stringify({
@@ -249,7 +257,7 @@ test("sync-engine.mjs --dev supports local hosts fast path, R2 download + SHA-25
         );
         return;
       }
-      if (req.url === `/dev/${engineKey}/zan-engine-${platform}.tar.gz`) {
+      if (parsed.pathname === `/dev/${engineKey}/zan-engine-${platform}.tar.gz`) {
         fs.createReadStream(r2Tar).pipe(res);
         return;
       }
@@ -273,10 +281,11 @@ test("sync-engine.mjs --dev supports local hosts fast path, R2 download + SHA-25
       "--r2-base-url",
       baseUrl,
     ]);
-    assert.deepEqual(serverHits, [
-      `/dev/${engineKey}/build.json`,
-      `/dev/${engineKey}/zan-engine-${platform}.tar.gz`,
-    ]);
+    assert.equal(serverHits.length, 2);
+    assert.equal(serverHits[0].pathname, `/dev/${engineKey}/build.json`);
+    assert.ok(serverHits[0].cb && serverHits[0].cb.length > 0, "build.json fetch must carry non-empty cb cache-buster");
+    assert.equal(serverHits[1].pathname, `/dev/${engineKey}/zan-engine-${platform}.tar.gz`);
+    assert.equal(serverHits[1].cb, null, "immutable tarball fetch must not carry cb cache-buster");
     assert.equal(
       fs.readFileSync(
         path.join(engineDirR2, `dev-${engineKey}`, platform, "Chromium.app", "Contents", "MacOS", "Chromium"),
@@ -284,6 +293,7 @@ test("sync-engine.mjs --dev supports local hosts fast path, R2 download + SHA-25
       ),
       "r2-dev-host",
     );
+    assertNoStageDirs(path.join(engineDirR2, `dev-${engineKey}`), "R2 download");
 
     // 3. SHA mismatch fails loudly
     mode = "bad-sha";
@@ -304,6 +314,7 @@ test("sync-engine.mjs --dev supports local hosts fast path, R2 download + SHA-25
         ]),
       (err) => /SHA-256 mismatch/.test(err.stderr || err.message),
     );
+    assertNoStageDirs(path.join(engineDirBad, `dev-${engineKey}`), "SHA mismatch");
 
     // 4. 404 gives actionable error with engineKey and ensure-mac-host command
     mode = "404";
@@ -328,6 +339,7 @@ test("sync-engine.mjs --dev supports local hosts fast path, R2 download + SHA-25
         (err.stderr || "").includes(engineKey) &&
         (err.stderr || "").includes("node engine/scripts/ensure-mac-host.mjs --ref HEAD --upload-r2"),
     );
+    assertNoStageDirs(path.join(engineDir404, `dev-${engineKey}`), "404 miss");
   } finally {
     if (server) {
       server.closeAllConnections?.();
