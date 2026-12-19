@@ -210,7 +210,8 @@ jobs:
         shell: bash
         run: |
           echo "JOB_START_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
-          sudo mdutil -a -i off >/dev/null 2>&1 || true
+          # mdutil can block for tens of seconds. Let it finish during checkout.
+          (sudo mdutil -a -i off >/dev/null 2>&1 || true) </dev/null >/dev/null 2>&1 &
           touch "$RUNNER_TEMP/.metadata_never_index" 2>/dev/null || true
 
       - uses: actions/checkout@v4

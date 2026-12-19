@@ -49,7 +49,8 @@ jobs:
         if: runner.os == 'macOS'
         shell: bash
         run: |
-          sudo mdutil -a -i off >/dev/null 2>&1 || true
+          # mdutil can block for tens of seconds. Let it finish during checkout.
+          (sudo mdutil -a -i off >/dev/null 2>&1 || true) </dev/null >/dev/null 2>&1 &
           touch "$RUNNER_TEMP/.metadata_never_index" 2>/dev/null || true
 
       - name: Turn off Defender real-time scan
