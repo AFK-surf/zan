@@ -4,7 +4,13 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { parseUploadArgs, uploadEngineFiles } from "./upload-engine-r2.mjs";
+import {
+  DEFAULT_CACHE_CONTROL,
+  NO_CACHE_CONTROL,
+  contentTypeFor,
+  parseUploadArgs,
+  uploadEngineFiles,
+} from "./upload-engine-r2.mjs";
 
 function fakeResponse(status, headers = {}, text = "") {
   const map = new Map(Object.entries(headers).map(([k, v]) => [k.toLowerCase(), String(v)]));
@@ -175,4 +181,49 @@ test("fails loudly when PUT returns error or public verification returns wrong l
     }),
     /size mismatch/,
   );
+});
+
+test("sets application/json Content-Type for .json and supports --no-cache / --cache-control", async (t) => {
+  assert.equal(contentTypeFor("dev/main.json"), "application/json");
+  assert.equal(contentTypeFor("dev/abc/host.tar.gz"), "application/gzip");
+  assert.equal(contentTypeFor("dev/abc/host.zip"), "application/zip");
+  assert.equal(contentTypeFor("dev/abc/delta.zdelta"), "application/octet-stream");
+
+  const defaultOpts = parseUploadArgs(["--file", "/tmp/a.json:dev/a/build.json"], {});
+  assert.equal(defaultOpts.cacheControl, DEFAULT_CACHE_CONTROL);
+
+  const noCacheOpts = parseUploadArgs(["--no-cache", "--file", "/tmp/main.json:dev/main.json"], {});
+  assert.equal(noCacheOpts.cacheControl, NO_CACHE_CONTROL);
+
+  const customOpts = parseUploadArgs(["--cache-control", "public, max-age=60", "--file", "/tmp/a.json:dev/main.json"], {});
+  assert.equal(customOpts.cacheControl, "public, max-age=60");
+  assert.equal(
+    parseUploadArgs(["--cache-control=private, no-store", "--file", "/tmp/a.json:dev/main.json"], {}).cacheControl,
+    "private, no-store",
+  );
+  assert.throws(() => parseUploadArgs(["--cache-control", "   ", "--file", "/tmp/a.json:dev/main.json"], {}), /must not be empty/);
+
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "zan-upload-json-"));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const ptr = path.join(tmp, "main.json");
+  const body = JSON.stringify({ engineKey: "0123456789abcdef" });
+  fs.writeFileSync(ptr, body);
+
+  let putHeaders = null;
+  const opts = parseUploadArgs(["--allow-overwrite", "--no-cache", "--file", `${ptr}:dev/main.json`], {
+    CLOUDFLARE_ACCOUNT_ID: "acct",
+    ZAN_ENGINE_CF_API_TOKEN: "tok",
+  });
+  await uploadEngineFiles(opts, {
+    fetchImpl: async (_u, init) => {
+      if (init.method === "PUT") {
+        putHeaders = init.headers;
+        return fakeResponse(200);
+      }
+      return fakeResponse(200, { "content-length": Buffer.byteLength(body) });
+    },
+    log: () => {},
+  });
+  assert.equal(putHeaders["Content-Type"], "application/json");
+  assert.equal(putHeaders["Cache-Control"], NO_CACHE_CONTROL);
 });

@@ -19,6 +19,8 @@ import { probePinUrl } from "./verify-host-pins.mjs";
 const DEFAULT_BUCKET = "zan-engine";
 const DEFAULT_R2_BASE_URL = "https://engine.zan.bz";
 const DEFAULT_API_BASE_URL = "https://api.cloudflare.com/client/v4";
+export const DEFAULT_CACHE_CONTROL = "public, max-age=31536000, immutable";
+export const NO_CACHE_CONTROL = "no-cache, max-age=0";
 
 export function parseFileSpec(spec) {
   if (typeof spec !== "string" || !spec) {
@@ -41,6 +43,7 @@ export function parseUploadArgs(argv, env = process.env) {
   const files = [];
   let dryRun = false;
   let allowOverwrite = false;
+  let cacheControl = DEFAULT_CACHE_CONTROL;
   let accountId = env.CLOUDFLARE_ACCOUNT_ID || "";
   let apiToken = env.ZAN_ENGINE_CF_API_TOKEN || env.CLOUDFLARE_API_TOKEN || "";
   let bucket = env.ZAN_ENGINE_R2_BUCKET || DEFAULT_BUCKET;
@@ -52,6 +55,13 @@ export function parseUploadArgs(argv, env = process.env) {
       dryRun = true;
     } else if (a === "--allow-overwrite") {
       allowOverwrite = true;
+    } else if (a === "--no-cache") {
+      cacheControl = NO_CACHE_CONTROL;
+    } else if (a === "--cache-control") {
+      if (i + 1 >= argv.length) throw new Error("--cache-control requires a value");
+      cacheControl = argv[++i];
+    } else if (a.startsWith("--cache-control=")) {
+      cacheControl = a.slice("--cache-control=".length);
     } else if (a === "--file") {
       if (i + 1 >= argv.length) throw new Error("--file requires <localPath>:<r2Key>");
       files.push(parseFileSpec(argv[++i]));
@@ -74,10 +84,16 @@ export function parseUploadArgs(argv, env = process.env) {
     }
   }
 
+  const trimmedCacheControl = cacheControl.trim();
+  if (!trimmedCacheControl) {
+    throw new Error("--cache-control must not be empty");
+  }
+
   return {
     files,
     dryRun,
     allowOverwrite,
+    cacheControl: trimmedCacheControl,
     accountId: accountId.trim(),
     apiToken: apiToken.trim(),
     bucket: bucket.trim(),
@@ -109,7 +125,8 @@ export function buildPutUrl({ accountId, bucket, r2Key, apiBaseUrl = DEFAULT_API
   return `${apiBaseUrl.replace(/\/+$/, "")}/accounts/${encodeURIComponent(accountId)}/r2/buckets/${encodeURIComponent(bucket)}/objects/${encodedKey}`;
 }
 
-function contentTypeFor(r2Key) {
+export function contentTypeFor(r2Key) {
+  if (r2Key.endsWith(".json")) return "application/json";
   if (r2Key.endsWith(".tar.gz") || r2Key.endsWith(".tgz")) return "application/gzip";
   if (r2Key.endsWith(".zip")) return "application/zip";
   return "application/octet-stream";
@@ -136,7 +153,16 @@ async function assertObjectAbsent(publicUrl, r2Key, fetchImpl) {
 }
 
 export async function uploadEngineFiles(opts, { fetchImpl = fetch, log = console.log } = {}) {
-  const { files, dryRun, allowOverwrite = false, accountId, apiToken, bucket, r2BaseUrl } = opts;
+  const {
+    files,
+    dryRun,
+    allowOverwrite = false,
+    cacheControl = DEFAULT_CACHE_CONTROL,
+    accountId,
+    apiToken,
+    bucket,
+    r2BaseUrl,
+  } = opts;
   if (!Array.isArray(files) || files.length === 0) {
     throw new Error("At least one --file <localPath>:<r2Key> is required");
   }
@@ -176,7 +202,7 @@ export async function uploadEngineFiles(opts, { fetchImpl = fetch, log = console
         Authorization: `Bearer ${apiToken}`,
         "Content-Type": contentTypeFor(r2Key),
         "Content-Length": String(size),
-        "Cache-Control": "public, max-age=31536000, immutable",
+        "Cache-Control": cacheControl,
       },
       body,
     });

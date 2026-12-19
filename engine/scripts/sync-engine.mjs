@@ -113,7 +113,12 @@ function swapIntoCache(extractDir, cacheDir) {
   }
 }
 
-if (devMode) {
+function withCacheBust(url) {
+  const sep = url.includes("?") ? "&" : "?";
+  return `${url}${sep}cb=${Date.now()}-${crypto.randomBytes(6).toString("hex")}`;
+}
+
+async function runDevSync() {
   const { SHA256_RE, computeEngineKey } = await import("./engine-build-id.mjs");
   const manifest = fs.existsSync(manifestPath) ? JSON.parse(fs.readFileSync(manifestPath, "utf8")) : {};
   const r2BaseUrl = (readFlag("--r2-base-url", "") || manifest.r2BaseUrl || "https://engine.zan.bz").replace(/\/+$/, "");
@@ -126,7 +131,7 @@ if (devMode) {
 
   if (fs.existsSync(markerPath) && SHA256_RE.test(fs.readFileSync(markerPath, "utf8").trim())) {
     console.log(`Zan dev host ${devVersion} (${platformKey}) is up to date.`);
-    process.exit(0);
+    return 0;
   }
 
   fs.mkdirSync(engineRoot, { recursive: true });
@@ -156,18 +161,18 @@ if (devMode) {
       fs.writeFileSync(path.join(extractDir, ".sha256"), `${localBuild.sha256}\n`);
       swapIntoCache(extractDir, cacheDir);
       console.log(`Synced Zan dev host ${devVersion} (${platformKey}) from local hosts ${localHostDir} to ${cacheDir}`);
-      process.exit(0);
+      return 0;
     }
 
     const buildJsonUrl = `${r2BaseUrl}/dev/${engineKey}/build.json`;
-    const metaRes = await fetch(buildJsonUrl, { headers });
+    const metaRes = await fetch(withCacheBust(buildJsonUrl), { headers });
     if (!metaRes.ok) {
       console.error(
         `Dev host for engineKey ${engineKey} (${platformKey}, ref=${devRef}) not found at ${buildJsonUrl} (HTTP ${metaRes.status}).\n` +
           `Build and upload it first:\n` +
           `  node engine/scripts/ensure-mac-host.mjs --ref ${devRef} --upload-r2`,
       );
-      process.exit(1);
+      return 1;
     }
     const buildJson = await metaRes.json();
     if (!buildJson?.url || !SHA256_RE.test(buildJson?.sha256 || "")) {
@@ -184,10 +189,14 @@ if (devMode) {
     fs.writeFileSync(path.join(extractDir, ".sha256"), `${buildJson.sha256}\n`);
     swapIntoCache(extractDir, cacheDir);
     console.log(`Synced Zan dev host ${devVersion} (${platformKey}) from R2 to ${cacheDir}`);
-    process.exit(0);
+    return 0;
   } finally {
     fs.rmSync(stageDir, { recursive: true, force: true });
   }
+}
+
+if (devMode) {
+  process.exit(await runDevSync());
 }
 
 const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));

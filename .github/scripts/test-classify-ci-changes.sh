@@ -841,8 +841,88 @@ updater_win_roots.add("scripts/release/test-win-machine-installer.ps1")
 # of theirs it is (the action, a script the action runs), and every such line says --no-delta.
 SYNC = "engine/scripts/sync-engine.mjs"
 
-def sync_line(line):
+_SYNC_BOOL_FLAGS = frozenset(("--no-delta",))
+_SYNC_VALUE_FLAGS = frozenset(("--manifest", "--engine-dir", "--platform"))
+_BAD_SHELL_CHARS = set("`,[]()")
+
+def _is_safe_sync_value(val, raw_val):
+    if not val or not raw_val:
+        return False
+    if val.startswith("-") or raw_val.lstrip("\"'").startswith("-"):
+        return False
+    if "$(" in raw_val or "${" in raw_val or "`" in raw_val or any(ch in raw_val for ch in ",[]()\\"):
+        return False
+    if "$" in raw_val:
+        if not ((raw_val.startswith('"') and raw_val.endswith('"')) or (raw_val.startswith("'") and raw_val.endswith("'"))):
+            return False
+    return True
+
+def _is_clean_non_dev_sync(line, runs, words, arguments):
+    if len(runs) != 1 or line.rstrip().endswith("\\"):
+        return False
+    script_word = words[runs[0]]
+    if not script_word.endswith("sync-engine.mjs") or any(ch in script_word for ch in ",[]()=$"):
+        return False
+    try:
+        raw_lex = shlex.shlex(line, posix=False, punctuation_chars=True)
+        raw_lex.whitespace_split = True
+        raw_words = list(raw_lex)
+    except ValueError:
+        return False
+    if len(raw_words) != len(words):
+        return False
+    if runs[0] == 0 or raw_words[runs[0] - 1] != "node":
+        return False
+    if any(ch in raw_words[runs[0]] for ch in "$="):
+        return False
+    if any("<" in w or ">" in w for w in raw_words[runs[0]:]):
+        return False
+    raw_arguments = raw_words[runs[0] + 1 : runs[0] + 1 + len(arguments)]
+    i = 0
+    while i < len(arguments):
+        tok, raw_tok = arguments[i], raw_arguments[i]
+        if "$(" in raw_tok or any(ch in raw_tok for ch in _BAD_SHELL_CHARS) or raw_tok == "\\":
+            return False
+        if tok in _SYNC_BOOL_FLAGS:
+            if "$" in raw_tok:
+                return False
+            i += 1
+        elif tok in _SYNC_VALUE_FLAGS:
+            if "$" in raw_tok or i + 1 >= len(arguments):
+                return False
+            if not _is_safe_sync_value(arguments[i + 1], raw_arguments[i + 1]):
+                return False
+            i += 2
+        elif "=" in tok and "=" in raw_tok:
+            flag, val = tok.split("=", 1)
+            raw_flag, raw_val = raw_tok.split("=", 1)
+            if flag not in _SYNC_VALUE_FLAGS or "$" in raw_flag:
+                return False
+            if raw_tok.startswith('"') and raw_tok.endswith('"') and not raw_val.startswith('"'):
+                raw_val = '"' + raw_val
+            elif raw_tok.startswith("'") and raw_tok.endswith("'") and not raw_val.startswith("'"):
+                raw_val = "'" + raw_val
+            if not _is_safe_sync_value(val, raw_val):
+                return False
+            i += 1
+        else:
+            return False
+    return True
+
+def sync_line(lines, line_idx, rel_path):
     """None for a line that runs no sync (a comment may name it), else (no_delta, no_dev) for one sync call."""
+    line = lines[line_idx]
+    if rel_path.endswith((".yml", ".yaml")):
+        cur_indent = len(line) - len(line.lstrip(" "))
+        for j in range(line_idx - 1, -1, -1):
+            prev = lines[j]
+            if not prev.strip():
+                continue
+            prev_indent = len(prev) - len(prev.lstrip(" "))
+            if prev_indent < cur_indent:
+                if prev.rstrip().endswith((">", ">-", ">+")):
+                    return (False, False)
+                break
     try:
         words = shlex.shlex(line, posix=True, punctuation_chars=True)  # a shell's words: comments off, operators apart
         words.whitespace_split = True
@@ -857,13 +937,17 @@ def sync_line(line):
         if word and not word.strip(";&|()<>"):
             arguments = arguments[:i]
             break
-    return (len(runs) == 1 and "--no-delta" in arguments, len(runs) == 1 and "--dev" not in arguments)
+    return (len(runs) == 1 and "--no-delta" in arguments, _is_clean_non_dev_sync(line, runs, words, arguments))
 
-syncs = [
-    sync_line(line) for p in reach(browser_roots, [(SYNC, "")]) if p in tracked and p != SYNC and not p.endswith(".md")
-    for line in text(p).splitlines() if "sync-engine.mjs" in line
-]
-syncs = [said for said in syncs if said is not None]
+syncs = []
+for p in reach(browser_roots, [(SYNC, "")]):
+    if p in tracked and p != SYNC and not p.endswith(".md"):
+        file_lines = text(p).splitlines()
+        for idx, line in enumerate(file_lines):
+            if "sync-engine.mjs" in line:
+                said = sync_line(file_lines, idx, p)
+                if said is not None:
+                    syncs.append(said)
 unread_sync = []
 if syncs and all(nd for nd, _ in syncs):
     unread_sync.append((SYNC, "updater/"))
@@ -917,6 +1001,7 @@ scan_file() { # <path> <line>...
 ZAN_DIR=engine/overlay/chrome/browser/ui/zan
 for REL in engine/VERSION engine-manifest.json "${ZAN_DIR}/zan_invar_abi.h" "${ZAN_DIR}/zan_angle.h" "${ZAN_DIR}/zan_inner.h" \
   "${ZAN_DIR}/zan_unused.h" "${ZAN_DIR}/zan_pieces.cc" "${ZAN_DIR}/zan_slash.cc" engine/scripts/apply-patches.mjs \
+  engine/scripts/engine-build-id.mjs engine/scripts/ensure-mac-host.mjs \
   engine/scripts/tool.mjs engine/gn/win.gn ui/deps.env ui/scripts/by_name_test.py ui/scripts/by_from_test.py \
   ui/scripts/pkg/__init__.py ui/scripts/unread_test.py scripts/release/package-win-sfx.mjs updater/pion/pion.toml; do
   scan_file "${REL}" "fixture"
@@ -933,7 +1018,10 @@ scan_file ui/scripts/real_browser/userdata.py 'import os' 'import by_name_test a
   'NOTE = "nor does a string that says importlib.import_module(unread_test) or eval(x)"'
 scan_file engine/scripts/e2e-real-engine.mjs 'import "./apply-patches.mjs";' \
   'const version = path.resolve(SCRIPT_DIR, "..", "VERSION");'
-scan_file engine/scripts/sync-engine.mjs 'const pionDir = path.join(rootDir, "updater", "pion");'
+scan_file engine/scripts/sync-engine.mjs \
+  'const pionDir = path.join(rootDir, "updater", "pion");' \
+  'await import("./engine-build-id.mjs");' \
+  'const hint = "node engine/scripts/ensure-mac-host.mjs --upload-r2";'
 scan_file .github/actions/real-browser/action.yml 'run: node engine/scripts/e2e-real-engine.mjs && node engine/scripts/tool.mjs' \
   'run: node engine/scripts/sync-engine.mjs --platform "$platform" --no-delta'
 scan_file updater/pion/src/paths_test.pion '///| reads beside the package' \
@@ -1038,7 +1126,56 @@ scan_file ui/scripts/sync-browser-engine.sh '# sync-engine.mjs takes --platform'
 scan_reads_updater no "a comment naming the sync beside one sync with --no-delta"
 scan_file ui/scripts/sync-browser-engine.sh '# node engine/scripts/sync-engine.mjs --no-delta is run by something else'
 scan_reads_updater yes "the sync named in a comment and no line found that runs it"
+#     The --dev exclusion (engine-build-id.mjs / ensure-mac-host.mjs) is strictly fail-closed: only a clean
+#     single-line shell call whose arguments are all whitelisted non---dev flags leaves them unread.
+scan_reads_dev_tools() { # <yes|no> <what the fixture is>
+  local out found_id=no found_host=no
+  out="$(python3 "${WORK}/held_scan.py" "${SCAN}")"
+  if grep -qx $'browser\tengine/scripts/engine-build-id.mjs' <<< "${out}"; then found_id=yes; fi
+  if grep -qx $'browser\tengine/scripts/ensure-mac-host.mjs' <<< "${out}"; then found_host=yes; fi
+  if [[ "${found_id}" != "$1" || "${found_host}" != "$1" ]]; then
+    fail "with $2, that the real browser cases read engine-build-id.mjs / ensure-mac-host.mjs must be $1: got (${found_id}, ${found_host})"
+  fi
+  PASS_COUNT=$((PASS_COUNT + 1))
+}
+scan_file ui/scripts/sync-browser-engine.sh 'node engine/scripts/sync-engine.mjs --platform "$1" --no-delta'
+scan_reads_dev_tools no "a clean shell sync with --platform and --no-delta"
+scan_file ui/scripts/sync-browser-engine.sh 'node engine/scripts/sync-engine.mjs --manifest=engine-manifest.json --engine-dir=.engine --platform="$1" --no-delta # --dev'
+scan_reads_dev_tools no "whitelisted = flags with --dev only in trailing comment"
+scan_file ui/scripts/sync-browser-engine.sh 'node engine/scripts/sync-engine.mjs --platform "$1" --no-delta --dev'
+scan_reads_dev_tools yes "explicit --dev flag"
+scan_file ui/scripts/sync-browser-engine.sh 'node engine/scripts/sync-engine.mjs --platform "$1" --no-delta $SYNC_ARGS'
+scan_reads_dev_tools yes "unquoted variable expansion \$SYNC_ARGS"
+scan_file ui/scripts/sync-browser-engine.sh 'node engine/scripts/sync-engine.mjs --platform "$1" --no-delta "$SYNC_ARGS"'
+scan_reads_dev_tools yes "quoted variable in flag position \"\$SYNC_ARGS\""
+scan_file ui/scripts/sync-browser-engine.sh 'node engine/scripts/sync-engine.mjs --platform $PLATFORM --no-delta'
+scan_reads_dev_tools yes "unquoted variable as flag value \$PLATFORM"
+scan_file ui/scripts/sync-browser-engine.sh 'node engine/scripts/sync-engine.mjs --platform "$1" --no-delta \' '  --dev'
+scan_reads_dev_tools yes "multiline backslash continuation hiding --dev"
+scan_file ui/scripts/sync-browser-engine.sh '# node engine/scripts/sync-engine.mjs --platform "$1" --no-delta'
+scan_reads_dev_tools yes "comment-only line with no real sync call"
+scan_file ui/scripts/sync-browser-engine.sh 'node engine/scripts/sync-engine.mjs --platform "$1" --no-delta'
+scan_file ui/scripts/real_browser/resync_dev.py 'import subprocess' 'subprocess.run(["node", "engine/scripts/sync-engine.mjs", "--dev"])'
+scan_reads_dev_tools yes "Python subprocess.run array call with --dev"
+scan_file ui/scripts/real_browser/resync_dev.py 'import subprocess' 'subprocess.run(["node", "engine/scripts/sync-engine.mjs", "--no-delta"])'
+scan_reads_dev_tools yes "Python subprocess.run array call even without --dev (fail-closed)"
+scan_file ui/scripts/real_browser/resync_dev.py 'import subprocess' 'SYNC = "engine/scripts/sync-engine.mjs"' 'subprocess.run(["node", SYNC, "--dev"])'
+scan_reads_dev_tools yes "Python variable holding sync-engine.mjs path"
+git -C "${SCAN}" rm -q -f -- ui/scripts/real_browser/resync_dev.py
+scan_file ui/scripts/sync-browser-engine.sh 'node engine/scripts/sync-engine.mjs --platform --dev --no-delta'
+scan_reads_dev_tools yes "flag-like value --dev passed to --platform"
+scan_file ui/scripts/sync-browser-engine.sh 'node engine/scripts/sync-engine.mjs --platform "$1" --no-delta > sync.log --dev'
+scan_reads_dev_tools yes "redirection hiding trailing --dev"
+scan_file ui/scripts/sync-browser-engine.sh 'node engine/scripts/sync-engine.mjs --platform "${EXTRA:---dev}" --no-delta'
+scan_reads_dev_tools yes "brace parameter expansion \${EXTRA:---dev}"
+scan_file ui/scripts/sync-browser-engine.sh 'SYNC=engine/scripts/sync-engine.mjs' 'node "$SYNC" --dev'
+scan_reads_dev_tools yes "shell variable assignment SYNC=engine/scripts/sync-engine.mjs"
 git -C "${SCAN}" rm -q -f -- ui/scripts/sync-browser-engine.sh
+scan_file .github/actions/real-browser/action.yml "${ACTION_LINE}" \
+  'run: >' \
+  '  node engine/scripts/sync-engine.mjs --platform "$1" --no-delta' \
+  '  --dev'
+scan_reads_dev_tools yes "YAML folded block scalar run: > hiding --dev on next line"
 scan_file .github/actions/real-browser/action.yml "${ACTION_LINE}" \
   'run: node engine/scripts/sync-engine.mjs --platform "$platform" --no-delta'
 python3 "${WORK}/held_scan.py" "${SCAN}" > "${WORK}/rescanned.txt"
