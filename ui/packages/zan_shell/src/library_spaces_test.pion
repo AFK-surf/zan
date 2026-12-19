@@ -3,6 +3,7 @@
 // goes to it; its pen, its icon, its … and a secondary press edit it where it is (name, icon, theme, Delete Space asked
 // again). A sidebar the host cannot move the page for keeps the list.
 
+import "lg"
 import "shell_ui"
 import "ui"
 import "view"
@@ -27,15 +28,16 @@ fn lib_cols_open(t : ui::Tester) -> Unit {
 
 test "Library Spaces columns: a 240pt sidebar asks for three columns' width; each Space a 240pt column in order, 24pt apart, on its own ground, listing its tabs" {
   with_zan_test_globals(fn() {
-    debug_assert(zan_lib_cols_w(1) == 372.0 && zan_lib_cols_w(3) == 900.0 && zan_lib_cols_w(7) == 1956.0, "the widths of 1, 3 and 7 columns")
+    debug_assert(zan_lib_cols_w(1, add=false) == 372.0 && zan_lib_cols_w(3, add=false) == 900.0 && zan_lib_cols_w(7, add=false) == 1956.0, "the widths of 1, 3 and 7 columns without +")
+    debug_assert(zan_lib_cols_w(1) == 432.0 && zan_lib_cols_w(3) == 960.0 && zan_lib_cols_w(7) == 2016.0, "the widths of 1, 3 and 7 columns with +")
     debug_assert(!zan_lib_cols_on(320.0) && zan_lib_cols_on(372.0) && zan_lib_cols_on(ZAN_LIB_MIN_W), "columns from where one fits")
-    // (asked for as the section is shown: 900 - 240)
+    // (asked for as the section is shown: 960 - 240)
     let asks : Array[String] = []
     let narrow = lib_cols_store(5801, asks, docked=0)
     let tn = lib_tester(narrow, 240.0)
     tn.draw()
     lib_cols_open(tn)
-    debug_assert(lib_push_calls(asks) == ["setSidebarPush:{\"extra\":176}", "setSidebarPush:{\"extra\":660}"], "the Library's width, then the columns': " + asks.join(" "))
+    debug_assert(lib_push_calls(asks) == ["setSidebarPush:{\"extra\":176}", "setSidebarPush:{\"extra\":720}"], "the Library's width, then the columns': " + asks.join(" "))
     tn.dispose()
     // (a window with room for less: all it can give, the columns scrolled across)
     let small : Array[String] = []
@@ -48,7 +50,7 @@ test "Library Spaces columns: a 240pt sidebar asks for three columns' width; eac
 
     let calls : Array[String] = []
     let store = lib_cols_store(5803, calls)
-    let t = lib_tester(store, 900.0)
+    let t = lib_tester(store, 960.0)
     t.draw()
     lib_cols_open(t)
     let mut last = 88.0
@@ -60,7 +62,13 @@ test "Library Spaces columns: a 240pt sidebar asks for three columns' width; eac
       last = cx + cw
       debug_assert(t.query(view::Role::Button, label="Space " + name, within=col) is Some(_) && t.query(view::Role::Button, label="Open Space " + name, within=col) is Some(_), "'\{name}': its name and what it holds, each a press to it")
     }
-    debug_assert(last <= 900.0, "all three inside the Library (\{last})")
+    debug_assert(last <= 960.0, "all three inside the Library (\{last})")
+    let add_btn = t.get(view::Role::Button, label="New Space")
+    let (ax, ay, aw, ah) = add_btn.rect
+    let (_, ry, _, rh) = t.get(view::Role::Group, label="Space Reading Column").rect
+    debug_assert(aw == ZAN_LIB_ADD_W && ah == ZAN_LIB_ADD_W && ax == last + ZAN_LIB_COL_GAP && ax + aw <= 960.0, "+ button 36x36, 24pt after last column (\{ax}, \{aw} after \{last})")
+    let mid_diff = (ay + ah / 2.0) - (ry + rh / 2.0)
+    debug_assert(mid_diff >= -1.0 && mid_diff <= 1.0, "+ button vertically centred beside columns (diff=\{mid_diff})")
     let ground = fn(sid : String) { shell_ui::shell_space_stops_of(zan_space_theme_of(store, sid), false)[0] }
     debug_assert(ground("sp-a") != ground("sp-b") && ground("sp-b") != ground("sp-c"), "each on its own Space's ground")
     // (the Space shown lists its two tabs; one of another Profile says where its tabs are)
@@ -220,5 +228,36 @@ test "Library Spaces columns: a Space is put in a new place among the Profile in
     t2.run_for(300.0)
     debug_assert(t2.query(view::Role::Button, label="Move Right") is None, "no Move rows either")
     t2.dispose()
+  })
+}
+
+test "Library Spaces columns: trailing + button opens Create a Space, closes Library, and is hidden in private windows" {
+  with_zan_test_globals(fn() {
+    for dark in [false, true] {
+      let calls : Array[String] = []
+      let store = lib_cols_store(if dark { 5809 } else { 5808 }, calls)
+      let t = ui::Tester::tree(fn(root : view::View) -> Unit {
+        lg::provide_dark(root, Some(dark))
+        build_sidebar_view(root, store)
+      }, w=960.0, h=720.0, theme=lg::ui_theme, fanout_limit=64)
+      t.draw()
+      lib_cols_open(t)
+      fd_audit(t, if dark { "library spaces add dark" } else { "library spaces add light" })
+      calls.clear()
+      t.click(view::Role::Button, label="New Space")
+      t.run_for(300.0)
+      debug_assert(!store.library_open.get() && zan_create_space_on(store), "clicking + closes Library and opens Create a Space")
+      debug_assert(lib_push_calls(calls) == ["setSidebarPush:{\"extra\":0}"], "push released when Create a Space opens: " + calls.join(","))
+      t.dispose()
+    }
+    // Private window: no + button, and width push excludes it.
+    let otr_calls : Array[String] = []
+    let otr = SidebarStore::new(5810, fn(m : String, p : String) { if m != "setFrameColor" { otr_calls.push(m + ":" + p) } }, fn(_, _, _, _) { () })
+    otr.apply_snapshot(lib_snapshot(extra=",\"isOffTheRecord\":true,\"hostCaps\":{\"sidebarPushV1\":true,\"updateSpaceV1\":true},\"sidebarWidth\":240,\"sidebarPresentation\":\"pinned\",\"windowWidth\":1280,\"windowHeight\":720"))
+    let to = lib_tester(otr, 900.0)
+    to.draw()
+    lib_cols_open(to)
+    debug_assert(to.query(view::Role::Button, label="New Space") is None, "no + button in a private window")
+    to.dispose()
   })
 }

@@ -19,19 +19,22 @@ import "view"
 pub let ZAN_LIB_COL_W : Double = 240.0
 pub let ZAN_LIB_COL_GAP : Double = 24.0
 let ZAN_LIB_COL_LEAD : Double = 20.0
+/// The trailing `+` button after the last column: a 36pt circle to open Create a Space.
+pub let ZAN_LIB_ADD_W : Double = 36.0
 let ZAN_LIB_COL_ROW_H : Double = 32.0
 /// The rows a column draws at most (the rest are in the Space itself).
 let ZAN_LIB_COL_ROWS : Int = 40
 
-/// How wide the Library is with `n` Spaces' columns whole beside its named rail.
-pub fn zan_lib_cols_w(n : Int) -> Double {
+/// How wide the Library is with `n` Spaces' columns whole beside its named rail (plus the trailing `+` when `add`).
+pub fn zan_lib_cols_w(n : Int, add~ : Bool = true) -> Double {
   let k = if n > 1 { n } else { 1 }
-  88.0 + ZAN_LIB_COL_LEAD + k.to_double() * ZAN_LIB_COL_W + (k - 1).to_double() * ZAN_LIB_COL_GAP + ZAN_LIB_COL_GAP
+  let tail = if add { ZAN_LIB_ADD_W + ZAN_LIB_COL_GAP } else { 0.0 }
+  88.0 + ZAN_LIB_COL_LEAD + k.to_double() * ZAN_LIB_COL_W + (k - 1).to_double() * ZAN_LIB_COL_GAP + ZAN_LIB_COL_GAP + tail
 }
 
 /// Whether the Library `w` wide lays its Spaces out as columns: where one fits whole beside the rail (else the list).
 pub fn zan_lib_cols_on(w : Double) -> Bool {
-  w >= zan_lib_cols_w(1)
+  w >= zan_lib_cols_w(1, add=false)
 }
 
 /// `ids` with Space `sid` moved `by` places among the Spaces that can be moved (`movable`), as the host does it: those
@@ -395,6 +398,33 @@ fn zan_lib_space_col(strip : view::View, layer : view::View, store : SidebarStor
   })
 }
 
+/// The `+` button after the last Space column: vertically centred, opens Create a Space (closing the Library).
+fn zan_lib_space_add_btn(parent : view::View, store : SidebarStore, model : shell_ui::ShellModel, menu : LibSpaceMenu) -> Unit {
+  let _ = parent.rigid().center()
+  let _ = headless::button(parent, fn() { "New Space" }, fn(_v) {
+    menu.close()
+    zan_open_create_space(store)
+  }, fn(b : view::View, btn : headless::Button) -> Unit {
+    let hover_t = shell_ui::shell_fade(b, fn() { btn.hovered() || btn.pressed() })
+    let _ = b
+    .width(view::Live::Is(Some(ZAN_LIB_ADD_W)))
+    .height(view::Live::Is(Some(ZAN_LIB_ADD_W)))
+    .radius(view::Live::Is(ZAN_LIB_ADD_W / 2.0))
+    .rigid()
+    .center()
+    .ground(view::Live::By(fn() {
+      let d = lg::is_dark_in(b)
+      lg::over(shell_ui::shell_tab_selected(model), lg::alpha(shell_ui::shell_wash_hover(d), hover_t()))
+    }))
+    .edge(view::Live::By(fn() { shell_ui::shell_tab_selected_edge(lg::is_dark_in(b)) }))
+    .shadow(view::Live::By(fn() { shell_ui::sk_raised_shadow(lg::is_dark_in(b)) }))
+    .shadow_outside(true)
+    .focus_ring(view::Live::By(fn() { Some((2.0, 0.0, lg::surface_in(b).accent)) }))
+    shell_ui::shell_press(b, fn() { btn.pressed() })
+    let _ = shell_ui::shell_icon(b, shell_ui::ICON_PLUS, size=shell_ui::IC_MD, color_by=fn() { shell_ui::shell_frame_ink(lg::is_dark_in(b)) })
+  })
+}
+
 /// The Spaces `keys` names as columns in `host`, side by side from the rail, scrolled across where they do not all fit.
 pub fn build_zan_lib_space_cols(host : view::View, layer : view::View, store : SidebarStore, model : shell_ui::ShellModel, keys : () -> Array[String], menu : LibSpaceMenu, drag : LibSpaceDrag) -> Unit {
   // (the host's own order, once it says it, is the one shown)
@@ -408,6 +438,9 @@ pub fn build_zan_lib_space_cols(host : view::View, layer : view::View, store : S
       strip.pick(fn() { drag.order(keys()) }, at_once=true, fn(row : view::View, ids : Array[String]) -> Unit {
         let _ = row.row(view::Live::Is(true)).gap(view::Live::Is(ZAN_LIB_COL_GAP)).rigid()
         for sid in ids { zan_lib_space_col(row, layer, store, model, sid, menu, drag, ids) }
+      })
+      strip.show(fn() { !store.is_off_the_record.get() }, at_once=true, fn(add : view::View) -> Unit {
+        zan_lib_space_add_btn(add, store, model, menu)
       })
     }, slop=ui::touch_slop(), fill=true)
   })
