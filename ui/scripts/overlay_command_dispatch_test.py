@@ -13,6 +13,7 @@ sidebar_h = (zan / "zan_invar_sidebar.h").read_text(encoding="utf-8")
 mac_mm = (zan / "zan_invar_view_mac.mm").read_text(encoding="utf-8")
 overlay_h = (zan / "zan_overlay_widget.h").read_text(encoding="utf-8")
 overlay_cc = (zan / "zan_overlay_widget.cc").read_text(encoding="utf-8")
+build_gn = (zan / "BUILD.gn").read_text(encoding="utf-8")
 
 
 def block(text, start, end):
@@ -39,7 +40,11 @@ assert "UnmountOverlayViewPlatform(invar_host_, nv);" in destroying_body
 
 exec_body = block(overlay_cc, "void ZanOverlayWidget::ExecuteBrowserCommand(", "#endif")
 assert "ScopedBypassShortcutIntercept" not in exec_body
+assert "ShouldDismissOverlayBeforeBrowserCommand(command_id)" in exec_body
+assert "target->GetWeakPtr()" in exec_body
+assert "Hide();" in exec_body
 assert "chrome::ExecuteCommand(target, command_id);" in exec_body
+assert '"zan_overlay_command_policy.h"' in build_gn
 
 # 2. Pure C++20 test of production CanExecuteBrowserCommand / ExecuteBrowserCommand (all platforms).
 cxx = os.environ.get("CXX", "clang++")
@@ -52,14 +57,41 @@ with tempfile.TemporaryDirectory() as tmp:
     cpp_test = work / "overlay_cmd_cpp_test.cc"
     cpp_test.write_text(
         r'''#include <cassert>
+#include <functional>
+#include <memory>
 #include <set>
+#include <string>
 #include <vector>
 
-class BrowserWindowInterface {};
+#include "chrome/browser/ui/zan/zan_overlay_command_policy.h"
+
+class BrowserWindowInterface {
+ public:
+  class WeakPtr {
+   public:
+    explicit WeakPtr(std::shared_ptr<bool> alive, BrowserWindowInterface* ptr)
+        : alive_(std::move(alive)), ptr_(ptr) {}
+    BrowserWindowInterface* get() const {
+      return (alive_ && *alive_) ? ptr_ : nullptr;
+    }
+
+   private:
+    std::shared_ptr<bool> alive_;
+    BrowserWindowInterface* ptr_;
+  };
+
+  WeakPtr GetWeakPtr() { return WeakPtr(alive_, this); }
+  void InvalidateWeakPtrs() { *alive_ = false; }
+
+ private:
+  std::shared_ptr<bool> alive_ = std::make_shared<bool>(true);
+};
 
 namespace chrome {
 std::set<std::pair<const BrowserWindowInterface*, int>> g_enabled;
 std::vector<std::pair<const BrowserWindowInterface*, int>> g_executed;
+std::vector<std::string> g_events;
+std::function<void(BrowserWindowInterface*, int)> g_on_execute;
 
 bool IsCommandEnabled(const BrowserWindowInterface* browser, int command_id) {
   return g_enabled.count({browser, command_id}) > 0;
@@ -67,6 +99,10 @@ bool IsCommandEnabled(const BrowserWindowInterface* browser, int command_id) {
 
 void ExecuteCommand(BrowserWindowInterface* browser, int command_id) {
   g_executed.push_back({browser, command_id});
+  g_events.push_back("exec:" + std::to_string(command_id));
+  if (g_on_execute) {
+    g_on_execute(browser, command_id);
+  }
 }
 }  // namespace chrome
 
@@ -99,11 +135,22 @@ struct PopupOwner {
 class ZanOverlayWidget {
  public:
   bool showing = false;
+  int hide_count = 0;
+  std::function<void()> on_hide;
   PopupOwner popup_owner_;
   FakeRawPtr<BrowserWindowInterface> browser_;
   FakeRawPtr<ZanInvarSidebar> invar_sidebar_;
 
   bool IsShowing() const { return showing; }
+  bool Hide() {
+    ++hide_count;
+    showing = false;
+    chrome::g_events.push_back("hide");
+    if (on_hide) {
+      on_hide();
+    }
+    return true;
+  }
   bool CanExecuteBrowserCommand(int command_id) const;
   void ExecuteBrowserCommand(int command_id);
 };
@@ -113,20 +160,39 @@ class ZanOverlayWidget {
 
 int main() {
   constexpr int kIdcFind = 37000;
+  constexpr int kIdcFindNext = 37001;
+  constexpr int kIdcFindPrevious = 37002;
+  constexpr int kIdcNewTab = 34014;
   constexpr int kIdcFocusLocation = 39000;
+  constexpr int kIdcFocusSearch = 39001;
+
+  // Policy unit checks.
+  static_assert(zan::ShouldDismissOverlayBeforeBrowserCommand(kIdcFind));
+  static_assert(zan::ShouldDismissOverlayBeforeBrowserCommand(kIdcFindNext));
+  static_assert(zan::ShouldDismissOverlayBeforeBrowserCommand(kIdcFindPrevious));
+  static_assert(!zan::ShouldDismissOverlayBeforeBrowserCommand(kIdcFocusLocation));
+  static_assert(!zan::ShouldDismissOverlayBeforeBrowserCommand(kIdcFocusSearch));
+  static_assert(!zan::ShouldDismissOverlayBeforeBrowserCommand(kIdcNewTab));
+  static_assert(!zan::ShouldDismissOverlayBeforeBrowserCommand(0));
+
   BrowserWindowInterface host_browser;
   BrowserWindowInterface member_browser;
   zan::ZanInvarSidebar sidebar;
   zan::ZanOverlayWidget overlay;
 
   chrome::g_enabled.insert({&host_browser, kIdcFind});
+  chrome::g_enabled.insert({&host_browser, kIdcFindNext});
+  chrome::g_enabled.insert({&host_browser, kIdcFindPrevious});
+  chrome::g_enabled.insert({&host_browser, kIdcNewTab});
   chrome::g_enabled.insert({&member_browser, kIdcFocusLocation});
+  chrome::g_enabled.insert({&member_browser, kIdcFind});
 
   // Guard: null browser.
   overlay.showing = true;
   assert(!overlay.CanExecuteBrowserCommand(kIdcFind));
   overlay.ExecuteBrowserCommand(kIdcFind);
   assert(chrome::g_executed.empty());
+  assert(overlay.hide_count == 0);
 
   // Guard: not showing.
   overlay.browser_ = &host_browser;
@@ -134,6 +200,7 @@ int main() {
   assert(!overlay.CanExecuteBrowserCommand(kIdcFind));
   overlay.ExecuteBrowserCommand(kIdcFind);
   assert(chrome::g_executed.empty());
+  assert(overlay.hide_count == 0);
 
   // Guard: popup active.
   overlay.showing = true;
@@ -141,30 +208,98 @@ int main() {
   assert(!overlay.CanExecuteBrowserCommand(kIdcFind));
   overlay.ExecuteBrowserCommand(kIdcFind);
   assert(chrome::g_executed.empty());
+  assert(overlay.hide_count == 0);
 
-  // Normal overlay without active member browser -> falls back to browser_.
+  // IDC_FIND must dismiss overlay BEFORE executing browser command.
   overlay.popup_owner_.generation = 0;
   assert(overlay.CanExecuteBrowserCommand(kIdcFind));
   assert(!overlay.CanExecuteBrowserCommand(kIdcFocusLocation));
   overlay.ExecuteBrowserCommand(kIdcFocusLocation);
   assert(chrome::g_executed.empty());
+  assert(overlay.hide_count == 0);
+
+  bool showing_at_exec = true;
+  chrome::g_on_execute = [&](BrowserWindowInterface*, int) {
+    showing_at_exec = overlay.showing;
+  };
+  chrome::g_events.clear();
   overlay.ExecuteBrowserCommand(kIdcFind);
+  assert(!overlay.showing);
+  assert(!showing_at_exec);
+  assert(overlay.hide_count == 1);
   assert(chrome::g_executed.size() == 1);
   assert(chrome::g_executed[0].first == &host_browser);
   assert(chrome::g_executed[0].second == kIdcFind);
+  assert((chrome::g_events == std::vector<std::string>{"hide", "exec:37000"}));
 
-  // Active member browser via invar_sidebar_->GetActiveBrowser() takes precedence.
+  // IDC_FIND_NEXT / IDC_FIND_PREVIOUS also dismiss before execute.
+  for (int cmd : {kIdcFindNext, kIdcFindPrevious}) {
+    overlay.showing = true;
+    chrome::g_events.clear();
+    showing_at_exec = true;
+    overlay.ExecuteBrowserCommand(cmd);
+    assert(!overlay.showing);
+    assert(!showing_at_exec);
+    assert((chrome::g_events ==
+            std::vector<std::string>{"hide", "exec:" + std::to_string(cmd)}));
+  }
+
+  // IDC_NEW_TAB must NOT dismiss overlay before executing.
+  overlay.showing = true;
+  const int hides_before_new_tab = overlay.hide_count;
+  chrome::g_events.clear();
+  showing_at_exec = false;
+  overlay.ExecuteBrowserCommand(kIdcNewTab);
+  assert(overlay.showing);
+  assert(showing_at_exec);
+  assert(overlay.hide_count == hides_before_new_tab);
+  assert((chrome::g_events == std::vector<std::string>{"exec:34014"}));
+
+  // Active member browser via invar_sidebar_->GetActiveBrowser() takes precedence,
+  // and IDC_FOCUS_LOCATION must NOT dismiss overlay before executing.
   sidebar.active_browser = &member_browser;
   overlay.invar_sidebar_ = &sidebar;
-  assert(!overlay.CanExecuteBrowserCommand(kIdcFind));
+  overlay.showing = true;
+  const int hides_before_focus = overlay.hide_count;
+  chrome::g_events.clear();
+  showing_at_exec = false;
   assert(overlay.CanExecuteBrowserCommand(kIdcFocusLocation));
   overlay.ExecuteBrowserCommand(kIdcFocusLocation);
-  assert(chrome::g_executed.size() == 2);
-  assert(chrome::g_executed[1].first == &member_browser);
-  assert(chrome::g_executed[1].second == kIdcFocusLocation);
+  assert(overlay.showing);
+  assert(showing_at_exec);
+  assert(overlay.hide_count == hides_before_focus);
+  assert(chrome::g_executed.back().first == &member_browser);
+  assert(chrome::g_executed.back().second == kIdcFocusLocation);
+  assert((chrome::g_events == std::vector<std::string>{"exec:39000"}));
+
+  // Target is resolved BEFORE Hide() so state changes inside Hide() do not
+  // reroute execution away from the pre-resolved live member browser.
+  overlay.showing = true;
+  chrome::g_events.clear();
+  overlay.on_hide = [&]() { sidebar.active_browser = nullptr; };
+  overlay.ExecuteBrowserCommand(kIdcFind);
+  overlay.on_hide = nullptr;
+  assert(chrome::g_executed.back().first == &member_browser);
+  assert(chrome::g_executed.back().second == kIdcFind);
+  assert((chrome::g_events == std::vector<std::string>{"hide", "exec:37000"}));
+
+  // If Hide() destroys/invalidates target, ExecuteCommand must be skipped safely.
+  BrowserWindowInterface dying_browser;
+  chrome::g_enabled.insert({&dying_browser, kIdcFind});
+  sidebar.active_browser = &dying_browser;
+  overlay.showing = true;
+  const size_t executed_before_dying = chrome::g_executed.size();
+  chrome::g_events.clear();
+  overlay.on_hide = [&]() { dying_browser.InvalidateWeakPtrs(); };
+  overlay.ExecuteBrowserCommand(kIdcFind);
+  overlay.on_hide = nullptr;
+  assert(!overlay.showing);
+  assert(chrome::g_executed.size() == executed_before_dying);
+  assert((chrome::g_events == std::vector<std::string>{"hide"}));
 
   // Sidebar present with null active browser -> falls back to browser_.
   sidebar.active_browser = nullptr;
+  overlay.showing = true;
   assert(overlay.CanExecuteBrowserCommand(kIdcFind));
   return 0;
 }
@@ -174,7 +309,8 @@ int main() {
     exe = work / exe_name("overlay_cmd_cpp_test")
     cas_check_call(
         [*cxx_command(cxx), "-std=c++20", "-Wall", "-Wextra", "-Werror",
-         "-I" + str(work), str(cpp_test), "-o", str(exe)],
+         "-I" + str(work), "-I" + str(root / "engine/overlay"),
+         str(cpp_test), "-o", str(exe)],
         exe,
         work=work,
     )
@@ -191,7 +327,8 @@ int main() {
             [*cxx_command(cxx), "-std=c++20", "-fobjc-arc",
              "-Wall", "-Wextra", "-Werror",
              "-fsanitize=address,undefined", "-fno-omit-frame-pointer",
-             "-I" + str(work), "-x", "objective-c++",
+             "-I" + str(work), "-I" + str(root / "engine/overlay"),
+             "-x", "objective-c++",
              str(pathlib.Path(__file__).with_suffix(".inc")),
              "-framework", "Cocoa", "-o", str(mac_exe)],
             check=True,

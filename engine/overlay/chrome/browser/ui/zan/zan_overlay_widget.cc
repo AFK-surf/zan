@@ -32,9 +32,11 @@
 #include "ui/views/view.h"
 
 #if BUILDFLAG(IS_MAC)
+#include "chrome/app/chrome_command_ids.h"
 #include "chrome/browser/ui/browser_commands.h"
 #include "chrome/browser/ui/tabs/inactive_window_mouse_event_controller.h"
 #include "chrome/browser/ui/tabs/tab_strip_model.h"
+#include "chrome/browser/ui/zan/zan_overlay_command_policy.h"
 #include "chrome/browser/ui/zan/zan_remote_gpu_mac.h"
 #endif
 
@@ -332,6 +334,16 @@ void ZanOverlayWidget::PushInvarOverlayState(
 }
 
 #if BUILDFLAG(IS_MAC)
+static_assert(kZanIdcFind == IDC_FIND);
+static_assert(kZanIdcFindNext == IDC_FIND_NEXT);
+static_assert(kZanIdcFindPrevious == IDC_FIND_PREVIOUS);
+static_assert(ShouldDismissOverlayBeforeBrowserCommand(IDC_FIND));
+static_assert(ShouldDismissOverlayBeforeBrowserCommand(IDC_FIND_NEXT));
+static_assert(ShouldDismissOverlayBeforeBrowserCommand(IDC_FIND_PREVIOUS));
+static_assert(!ShouldDismissOverlayBeforeBrowserCommand(IDC_FOCUS_LOCATION));
+static_assert(!ShouldDismissOverlayBeforeBrowserCommand(IDC_FOCUS_SEARCH));
+static_assert(!ShouldDismissOverlayBeforeBrowserCommand(IDC_NEW_TAB));
+
 void ZanOverlayWidget::ReplyToOverlay(int address, uint64_t request, bool ok,
                                       const std::string& payload) {
   if (address == surface().slot && invar_surface_id_ > 0)
@@ -358,9 +370,18 @@ void ZanOverlayWidget::ExecuteBrowserCommand(int command_id) {
       (invar_sidebar_ && invar_sidebar_->GetActiveBrowser())
           ? invar_sidebar_->GetActiveBrowser()
           : browser_.get();
-  if (target) {
-    chrome::ExecuteCommand(target, command_id);
+  if (!target) {
+    return;
   }
+  if (ShouldDismissOverlayBeforeBrowserCommand(command_id)) {
+    auto weak_target = target->GetWeakPtr();
+    Hide();
+    target = weak_target.get();
+    if (!target) {
+      return;
+    }
+  }
+  chrome::ExecuteCommand(target, command_id);
 }
 #endif
 

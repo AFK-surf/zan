@@ -5,9 +5,13 @@
 #include <cassert>
 #include <functional>
 #include <memory>
+#include <set>
+#include <string>
 #include <type_traits>
 #include <utility>
 #include <vector>
+
+#include "chrome/browser/ui/zan/zan_overlay_command_policy.h"
 
 namespace base {
 template <typename Signature>
@@ -99,6 +103,97 @@ class NativeViewHost {
 @end
 
 #include "overlay_command_host.inc"
+
+class BrowserWindowInterface {
+ public:
+  class WeakPtr {
+   public:
+    explicit WeakPtr(std::shared_ptr<bool> alive, BrowserWindowInterface* ptr)
+        : alive_(std::move(alive)), ptr_(ptr) {}
+    BrowserWindowInterface* get() const {
+      return (alive_ && *alive_) ? ptr_ : nullptr;
+    }
+
+   private:
+    std::shared_ptr<bool> alive_;
+    BrowserWindowInterface* ptr_;
+  };
+
+  WeakPtr GetWeakPtr() { return WeakPtr(alive_, this); }
+  void InvalidateWeakPtrs() { *alive_ = false; }
+
+ private:
+  std::shared_ptr<bool> alive_ = std::make_shared<bool>(true);
+};
+
+namespace chrome {
+std::set<std::pair<const BrowserWindowInterface*, int>> g_enabled;
+std::vector<std::string> g_events;
+std::function<void(BrowserWindowInterface*, int)> g_on_execute;
+
+bool IsCommandEnabled(const BrowserWindowInterface* browser, int command_id) {
+  return g_enabled.count({browser, command_id}) > 0;
+}
+
+void ExecuteCommand(BrowserWindowInterface* browser, int command_id) {
+  g_events.push_back("exec:" + std::to_string(command_id));
+  if (g_on_execute) {
+    g_on_execute(browser, command_id);
+  }
+}
+}  // namespace chrome
+
+template <typename T>
+class FakeRawPtr {
+ public:
+  FakeRawPtr(T* ptr = nullptr) : ptr_(ptr) {}
+  explicit operator bool() const { return ptr_ != nullptr; }
+  T* get() const { return ptr_; }
+  T* operator->() const { return ptr_; }
+  FakeRawPtr& operator=(T* ptr) {
+    ptr_ = ptr;
+    return *this;
+  }
+
+ private:
+  T* ptr_;
+};
+
+namespace zan {
+struct ZanInvarSidebar {
+  BrowserWindowInterface* active_browser = nullptr;
+  BrowserWindowInterface* GetActiveBrowser() const { return active_browser; }
+};
+
+struct PopupOwner {
+  int generation = 0;
+};
+
+class ZanOverlayWidget {
+ public:
+  bool showing = false;
+  int hide_count = 0;
+  std::function<void()> on_hide;
+  PopupOwner popup_owner_;
+  FakeRawPtr<BrowserWindowInterface> browser_;
+  FakeRawPtr<ZanInvarSidebar> invar_sidebar_;
+
+  bool IsShowing() const { return showing; }
+  bool Hide() {
+    ++hide_count;
+    showing = false;
+    chrome::g_events.push_back("hide");
+    if (on_hide) {
+      on_hide();
+    }
+    return true;
+  }
+  bool CanExecuteBrowserCommand(int command_id) const;
+  void ExecuteBrowserCommand(int command_id);
+};
+
+#include "overlay_cmd_methods.inc"
+}  // namespace zan
 
 int main() {
   @autoreleasepool {
@@ -263,6 +358,114 @@ int main() {
       item.itemAction = @selector(commandDispatch:);
       item.itemTag = 37000;
       assert(![container validateUserInterfaceItem:item]);
+      [container removeFromSuperview];
+    }
+
+    // 5. End-to-end AppKit commandDispatch -> ZanOverlayWidget::ExecuteBrowserCommand:
+    //    IDC_FIND / IDC_FIND_NEXT / IDC_FIND_PREVIOUS must Hide() before ExecuteCommand,
+    //    while IDC_FOCUS_LOCATION / IDC_NEW_TAB must NEVER Hide() beforehand.
+    {
+      views::NativeViewHost host;
+      host.widget = &fake_widget;
+      NSView* box = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 10, 10)];
+
+      BrowserWindowInterface host_browser;
+      zan::ZanOverlayWidget overlay;
+      overlay.browser_ = &host_browser;
+      overlay.showing = true;
+
+      constexpr int kIdcFind = 37000;
+      constexpr int kIdcFindNext = 37001;
+      constexpr int kIdcFindPrevious = 37002;
+      constexpr int kIdcFocusLocation = 39000;
+      constexpr int kIdcNewTab = 34014;
+      chrome::g_enabled.clear();
+      chrome::g_enabled.insert({&host_browser, kIdcFind});
+      chrome::g_enabled.insert({&host_browser, kIdcFindNext});
+      chrome::g_enabled.insert({&host_browser, kIdcFindPrevious});
+      chrome::g_enabled.insert({&host_browser, kIdcFocusLocation});
+      chrome::g_enabled.insert({&host_browser, kIdcNewTab});
+
+      const bool ok = zan::MountOverlayViewPlatform(
+          &host, (__bridge void*)box,
+          base::RepeatingCallback<bool(int)>([&](int cmd) {
+            return overlay.CanExecuteBrowserCommand(cmd);
+          }),
+          base::RepeatingCallback<void(int)>([&](int cmd) {
+            overlay.ExecuteBrowserCommand(cmd);
+          }));
+      assert(ok);
+      ZanOverlayCommandHostView* container =
+          (ZanOverlayCommandHostView*)host.attached;
+      [window.contentView addSubview:container];
+      window.fakeVisible = YES;
+      window.fakeKeyWindow = YES;
+
+      bool showing_at_exec = true;
+      chrome::g_on_execute = [&](BrowserWindowInterface*, int) {
+        showing_at_exec = overlay.showing;
+      };
+
+      // IDC_FIND / IDC_FIND_NEXT / IDC_FIND_PREVIOUS -> Hide() then ExecuteCommand.
+      for (int cmd : {kIdcFind, kIdcFindNext, kIdcFindPrevious}) {
+        overlay.showing = true;
+        window.fakeVisible = YES;
+        chrome::g_events.clear();
+        showing_at_exec = true;
+        FakeMenuItem* item = [[FakeMenuItem alloc] init];
+        item.itemAction = @selector(commandDispatch:);
+        item.itemTag = cmd;
+        assert([container validateUserInterfaceItem:item]);
+        [container commandDispatch:item];
+        assert(!overlay.showing);
+        assert(!showing_at_exec);
+        assert((chrome::g_events ==
+                std::vector<std::string>{"hide", "exec:" + std::to_string(cmd)}));
+      }
+
+      // IDC_FOCUS_LOCATION / IDC_NEW_TAB -> ExecuteCommand without prior Hide().
+      for (int cmd : {kIdcFocusLocation, kIdcNewTab}) {
+        overlay.showing = true;
+        window.fakeVisible = YES;
+        const int hides_before = overlay.hide_count;
+        chrome::g_events.clear();
+        showing_at_exec = false;
+        FakeMenuItem* item = [[FakeMenuItem alloc] init];
+        item.itemAction = cmd == kIdcNewTab
+                              ? @selector(commandDispatchUsingKeyModifiers:)
+                              : @selector(commandDispatch:);
+        item.itemTag = cmd;
+        assert([container validateUserInterfaceItem:item]);
+        if (cmd == kIdcNewTab) {
+          [container commandDispatchUsingKeyModifiers:item];
+        } else {
+          [container commandDispatch:item];
+        }
+        assert(overlay.showing);
+        assert(showing_at_exec);
+        assert(overlay.hide_count == hides_before);
+        assert((chrome::g_events ==
+                std::vector<std::string>{"exec:" + std::to_string(cmd)}));
+      }
+
+      // Target destroyed inside Hide() during IDC_FIND must skip ExecuteCommand safely.
+      BrowserWindowInterface dying_browser;
+      chrome::g_enabled.insert({&dying_browser, kIdcFind});
+      overlay.browser_ = &dying_browser;
+      overlay.showing = true;
+      chrome::g_events.clear();
+      overlay.on_hide = [&]() { dying_browser.InvalidateWeakPtrs(); };
+      FakeMenuItem* find_item = [[FakeMenuItem alloc] init];
+      find_item.itemAction = @selector(commandDispatch:);
+      find_item.itemTag = kIdcFind;
+      assert([container validateUserInterfaceItem:find_item]);
+      [container commandDispatch:find_item];
+      overlay.on_hide = nullptr;
+      assert(!overlay.showing);
+      assert((chrome::g_events == std::vector<std::string>{"hide"}));
+
+      chrome::g_on_execute = nullptr;
+      zan::UnmountOverlayViewPlatform(&host, (__bridge void*)box);
       [container removeFromSuperview];
     }
   }
