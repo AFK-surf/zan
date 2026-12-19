@@ -65,6 +65,9 @@ pub struct ShellHostHooks {
   ///| opens the host's Space menu from the button given it (`true` when the keys asked).
   pub on_space_menu : Option[(view::View, Bool) -> Unit]
   pub space_menu_open : Option[() -> Bool]
+  ///| While `on` holds, the Space header's name and trailing `...` give way to `body` (inline rename: the Space's
+  ///| icon stays on the left, `body` takes the rest of the row with the field and Done).
+  pub space_header_rename : Option[ShellSpaceHeaderRename]
   ///| A secondary press on the tab list's empty end, under its last row (never on a row or a button: each row's menu
   ///| is its own, or none): the host's menu for the Space there, from the list and where it was pressed.
   pub on_list_blank_menu : Option[(view::View, view::Menu) -> Unit]
@@ -104,6 +107,12 @@ pub struct ShellSidebarTakeover {
   pub body : (view::View) -> Unit
 }
 
+pub struct ShellSpaceHeaderRename {
+  pub on : () -> Bool
+  pub body : (view::View) -> Unit
+  pub below : Option[(view::View) -> Unit]
+}
+
 ///| What the sidebar's download row shows.
 pub struct ShellDownloadActivity {
   pub visible : Bool
@@ -137,6 +146,7 @@ pub fn ShellHostHooks::empty() -> ShellHostHooks {
     on_space_header_click: None,
     on_space_menu: None,
     space_menu_open: None,
+    space_header_rename: None,
     on_list_blank_menu: None,
     on_tab_count_click: None,
     hide_demo_export_pdf: false,
@@ -5199,7 +5209,45 @@ fn build_sidebar_contents(
   }
   // (a private window has no Space: no name over its tabs, its Private mark in the divider below: Arc's Incognito)
   page.show(fn() { !shell_private_on() }, at_once=true, fn(hs : view::View) -> Unit {
-    let _ = hs.box(fn(row : view::View) -> Unit {
+    let rename_on = fn() -> Bool {
+      hooks is Some(h) && h.space_header_rename is Some(rn) && (rn.on)()
+    }
+    hs.pick(rename_on, at_once=true, fn(slot : view::View, renaming : Bool) -> Unit {
+      if renaming {
+        let dimmed = fn() { sidebar_dimmed_ink(model.dark(), sidebar_paper()) }
+        let _ = slot.box(fn(edit_row : view::View) -> Unit {
+          let _ = edit_row
+          .row(view::Live::Is(true))
+          .lines_up(view::Live::Is(Some(view::Along::Middle)))
+          .height(view::Live::Is(Some(44.0)))
+          .rigid()
+          .gap(view::Live::Is(SPACE_HEAD_GAP))
+          .padding(view::Live::By(fn() { (if windows_flyout() { SP_12 } else { 9.0 }, SP_0, SP_4, SP_0) }))
+          let _ = edit_row.box(fn(sq : view::View) -> Unit {
+            let _ = sq.width(view::Live::Is(Some(IC_MD))).height(view::Live::Is(Some(IC_MD))).rigid().center().points(view::Live::Is(false))
+            shell_space_head_mark(sq, fn() { shell_space_icon(model) }, color_by=dimmed)
+          })
+          match hooks {
+            Some(hk) => match hk.space_header_rename {
+              Some(rn) => (rn.body)(edit_row)
+              None => ()
+            }
+            None => ()
+          }
+        })
+        match hooks {
+          Some(hk) => match hk.space_header_rename {
+            Some(rn) => match rn.below {
+              Some(below) => below(slot)
+              None => ()
+            }
+            None => ()
+          }
+          None => ()
+        }
+        return
+      }
+      let _ = slot.box(fn(row : view::View) -> Unit {
       let space_menu_open = fn() -> Bool {
         hooks is Some(h) && h.space_menu_open is Some(open) && open()
       }
@@ -5382,6 +5430,7 @@ fn build_sidebar_contents(
           }
         })
       }
+      })
     })
   })
 

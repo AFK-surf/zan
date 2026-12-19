@@ -277,3 +277,143 @@ test "space menu: a switch to another Space closes it" {
     t.dispose()
   })
 }
+
+fn smx_editable_snapshot(spaces~ : Int = 2, active~ : String = "s0", name~ : String = "Work", icon~ : String = "🪐", dark~ : Bool = false) -> SidebarSnapshot {
+  let sp : Array[String] = []
+  let ic = if icon == "" { "" } else { ",\"icon\":\"" + icon + "\"" }
+  for i in 0..<spaces {
+    if i == 0 {
+      sp.push("{\"id\":\"s0\",\"name\":\"" + name + "\",\"profileId\":\"Default\"" + ic + "}")
+    } else {
+      sp.push("{\"id\":\"s\{i}\",\"name\":\"Home \{i}\",\"profileId\":\"Default\"}")
+    }
+  }
+  parse_snapshot_json(
+    "{\"darkMode\":\{dark},\"activeProfileId\":\"Default\",\"activeSpaceId\":\"" + active + "\",\"activeTabId\":1,\"hostCaps\":{\"updateSpaceV1\":true},\"spaces\":[" + sp.join(",") + "]," +
+    "\"profiles\":[{\"id\":\"Default\",\"name\":\"Personal\",\"active\":true}]," +
+    "\"folders\":[{\"id\":\"f\",\"name\":\"Reading\",\"spaceId\":\"s0\",\"items\":[]}]," +
+    "\"tabs\":[{\"id\":1,\"title\":\"Alpha\",\"url\":\"https://alpha.test/\",\"spaceId\":\"s0\"},{\"id\":2,\"title\":\"Beta\",\"url\":\"https://beta.test/\",\"spaceId\":\"s0\"}]}",
+  )
+}
+
+fn smx_editable_store(calls : Array[String], rid : signals::Ref[Int64], name~ : String = "Work", icon~ : String = "🪐", dark~ : Bool = false) -> SidebarStore {
+  let next : signals::Ref[Int64] = signals::ref_new(900L)
+  let me : signals::Ref[Option[SidebarStore]] = signals::ref_new(None)
+  let store = SidebarStore::new(5610, fn(m : String, p : String) {
+    if m == "setFrameColor" || m == "setAddressAnchor" { return }
+    calls.push(m + ":" + p)
+    if me.v is Some(st) { st.track_invoke(next.v, m) }
+    if m == "updateSpace" { rid.v = next.v }
+    next.v = next.v + 1L
+  }, fn(_, _, _, _) { () })
+  me.v = Some(store)
+  store.apply_snapshot(smx_editable_snapshot(name~, icon~, dark~))
+  store
+}
+
+test "space menu: Rename… opens inline Space header editor with selected text and Done, saves via updateSpace, handles Enter/Escape/errors/switch" {
+  with_zan_test_globals(fn() {
+    for w in [240.0, 200.0] {
+      let calls : Array[String] = []
+      let rid : signals::Ref[Int64] = signals::ref_new(0L)
+      let store = smx_editable_store(calls, rid)
+      let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_sidebar_view(root, store) }, w=w, h=720.0, theme=lg::ui_theme, fanout_limit=64)
+      t.run_for(300.0)
+
+      // Open Space menu from the Space header's trailing ... button.
+      let (hx, hy, _, hh) = t.get(view::Role::Button, label="Hide Pinned Tabs of Work").rect
+      t.move_to(hx + 60.0, hy + hh / 2.0)
+      t.run_for(300.0)
+      t.click(view::Role::Button, label="Space Options for Work")
+      t.run_for(300.0)
+      debug_assert(t.query(view::Role::Button, label="Rename…") is Some(_), "Rename… shown when updateSpaceV1 is set")
+
+      // Click Rename…: menu closes, Space header switches to inline field (focused + all selected) + Done.
+      t.click(view::Role::Button, label="Rename…")
+      t.run_for(250.0)
+      debug_assert(store.context_menu_kind.get() == "", "menu closes on Rename…")
+      debug_assert(store.space_edit.place.get() == "sidebar" && store.space_edit.mode.get() == SPACE_EDIT_ROW, "sidebar rename active")
+      debug_assert(t.query(view::Role::Button, label="Hide Pinned Tabs of Work") is None, "fold button hidden while renaming")
+      debug_assert(t.query(view::Role::Button, label="Space Options for Work") is None, "... button hidden while renaming")
+      let tf = t.get(view::Role::TextField, label="Rename Space")
+      let done = t.get(view::Role::Button, label="Done")
+      debug_assert(store.space_edit.name.focused(), "Rename Space field is focused")
+      debug_assert(store.space_edit.name.text() == "Work" && store.space_edit.name.selection() == (0, 4), "current Space name is fully selected")
+      debug_assert(done.rect.0 >= tf.rect.0 + tf.rect.2 - 1.0 && done.rect.0 + done.rect.2 <= w, "Done sits to the right of the field within \{w}")
+      debug_assert(tf.rect.1 >= hy && tf.rect.1 + tf.rect.3 <= hy + hh, "field stays inside the 44pt Space header")
+
+      // Contrast & fanout in both light and dark modes.
+      for dark in [false, true] {
+        lg::set_dark(Some(dark))
+        t.draw()
+        debug_assert(t.contrast_faults().length() == 0, "inline rename contrast (w=\{w}, dark=\{dark}): " + t.contrast_faults().join("; "))
+        debug_assert(t.fanout_faults().length() == 0, "inline rename fanout (w=\{w}, dark=\{dark}): " + t.fanout_faults().join("; "))
+      }
+      lg::set_dark(Some(false))
+
+      // Edit text and click Done -> dispatches updateSpace once; host ok closes inline rename.
+      t.act(view::Role::TextField, view::Action::SetText("TV"), label="Rename Space")
+      t.click(view::Role::Button, label="Done")
+      t.run_for(100.0)
+      debug_assert(calls == ["updateSpace:" + json_obj_update_space("s0", Some("TV"), None)], "Done sends updateSpace: " + calls.join(","))
+      store.handle_invoke_reply(rid.v, true, "{}")
+      store.apply_snapshot(smx_editable_snapshot(name="TV"))
+      t.run_for(250.0)
+      debug_assert(store.space_edit.id.v == "" && t.query(view::Role::Button, label="Done") is None, "ok reply closes inline rename")
+      debug_assert(t.query(view::Role::Button, label="Hide Pinned Tabs of TV") is Some(_), "Space header shows renamed Space")
+      t.dispose()
+    }
+
+    // Empty validation, host refusal, Enter commit, unchanged close, Escape cancel, and Space switch dismissal.
+    let calls : Array[String] = []
+    let rid : signals::Ref[Int64] = signals::ref_new(0L)
+    let store = smx_editable_store(calls, rid)
+    let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_sidebar_view(root, store) }, w=240.0, h=720.0, theme=lg::ui_theme)
+    t.run_for(250.0)
+    zan_space_edit_open(store, "sidebar", "s0", SPACE_EDIT_ROW)
+    t.run_for(100.0)
+
+    // Empty name: refused locally with status line, nothing sent, contrast passes in light & dark.
+    t.act(view::Role::TextField, view::Action::SetText("   "), label="Rename Space")
+    t.key(ui::key_enter)
+    t.run_for(100.0)
+    debug_assert(calls.length() == 0 && store.space_edit.error.get() == "Enter a space name", "empty name rejected locally")
+    debug_assert(t.query(view::Role::Status, label="Edit Space") is Some(_), "error status shown under Space header")
+    for dark in [false, true] {
+      lg::set_dark(Some(dark))
+      t.draw()
+      debug_assert(t.contrast_faults().length() == 0, "error contrast (dark=\{dark}): " + t.contrast_faults().join("; "))
+    }
+    lg::set_dark(Some(false))
+
+    // Host error reply keeps editor open with error message.
+    t.act(view::Role::TextField, view::Action::SetText("Too Long"), label="Rename Space")
+    t.key(ui::key_enter)
+    t.run_for(100.0)
+    debug_assert(calls == ["updateSpace:" + json_obj_update_space("s0", Some("Too Long"), None)], "Enter sends updateSpace")
+    store.handle_invoke_reply(rid.v, false, "\"name_too_long\"")
+    t.run_for(100.0)
+    debug_assert(store.space_edit.id.v == "s0" && store.space_edit.error.get() == "Space names can be up to 128 characters", "host refusal kept open")
+
+    // Escape closes inline rename without sending anything further.
+    calls.clear()
+    t.key(ui::key_escape)
+    t.run_for(100.0)
+    debug_assert(store.space_edit.id.v == "" && calls.length() == 0, "Escape closes inline rename")
+
+    // Unchanged name + Done closes without sending updateSpace.
+    zan_space_edit_open(store, "sidebar", "s0", SPACE_EDIT_ROW)
+    t.run_for(100.0)
+    t.click(view::Role::Button, label="Done")
+    t.run_for(100.0)
+    debug_assert(store.space_edit.id.v == "" && calls.length() == 0, "unchanged name closes without RPC")
+
+    // Switching Space dismisses sidebar inline rename.
+    zan_space_edit_open(store, "sidebar", "s0", SPACE_EDIT_ROW)
+    t.run_for(100.0)
+    store.apply_snapshot(smx_editable_snapshot(active="s1"))
+    t.run_for(100.0)
+    debug_assert(store.space_edit.id.v == "", "switching Space closes sidebar inline rename")
+    t.dispose()
+  })
+}

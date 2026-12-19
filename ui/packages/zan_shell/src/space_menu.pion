@@ -34,6 +34,13 @@ fn build_space_menu_rows(
     let arrows = sidebar_button_menu(sm)
     let close = fn() { store.close_context_menu() }
     let _ = sm.gap(1.0)
+    sm.show(fn() { zan_space_can_edit(store, target_by()) }, at_once=true, fn(rw : view::View) -> Unit {
+      sidebar_ctx_row(rw, fn() { "Rename…" }, fn() { "pen" }, fn() {
+        let sid = target_by()
+        close()
+        zan_space_edit_open(store, "sidebar", sid, SPACE_EDIT_ROW)
+      })
+    })
     sidebar_ctx_row(sm, fn() { "Edit Theme Color…" }, fn() { "palette" }, fn() {
       close()
       zan_open_space_theme(store)
