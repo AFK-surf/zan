@@ -935,8 +935,8 @@ index 8bcc77c6b9a6e0926fa220831cd32773f010d0ae..59c36ebb910ce3a252d6e3ef4d8b47b1
  
  void BrowserFrameViewWin::PaintTitlebar(gfx::Canvas* canvas) const {
    TRACE_EVENT0("views.frame", "BrowserFrameViewWin::PaintTitlebar");
-+  if (browser_view() &&
-+      zan::IsWindowBackdropTranslucent(browser_view()->browser())) {
++  if (GetBrowserView() &&
++      zan::IsWindowBackdropTranslucent(GetBrowserView()->browser())) {
 +    return;
 +  }
  
