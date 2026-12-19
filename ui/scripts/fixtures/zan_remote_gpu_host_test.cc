@@ -956,3 +956,327 @@ void TestStalePreHideFrameDiscardedAfterQuickReopen() {
   h.timer_.Fire();
   assert(!s.preparing && !s.show_lock && s.layer.compositor.active_locks == 0);
 }
+
+namespace {
+struct EdgeProbeInvar {
+  RemoteHost& h;
+  bool ticking = false;
+  bool scheduled_external = false;
+  bool scheduled_in_tick = false;
+  std::map<int, bool> pending;
+  std::map<int, uint64_t> serial;
+  int wakes_sent = 0;
+  int frames = 0;
+  NSData payload{64};
+
+  explicit EdgeProbeInvar(RemoteHost& host) : h(host) {
+    h.api.on_invalidate = [this](int id) { Schedule(id); };
+    h.api.on_tick = [this] { Tick(); };
+  }
+
+  void Schedule(int id) {
+    pending[id] = true;
+    bool& flag = ticking ? scheduled_in_tick : scheduled_external;
+    if (!flag) {
+      flag = true;
+      ++wakes_sent;
+      RemoteHost::Wake(&h);
+    }
+  }
+
+  void Tick() {
+    ticking = true;
+    scheduled_in_tick = scheduled_external = false;
+    for (auto& [id, want] : pending) {
+      if (!want)
+        continue;
+      want = false;
+      const uint64_t n = ++serial[id];
+      const Lease key{1, 1, n, unsigned(id), unsigned((n - 1) % 3)};
+      assert(RemoteHost::Packet(&h, key, &payload, n == 1 ? 3 : 1) == 1);
+      ++frames;
+    }
+    ticking = false;
+  }
+};
+
+Reply LastSent(RemoteHost& h, unsigned surface, Action action) {
+  for (auto it = h.sent.rbegin(); it != h.sent.rend(); ++it) {
+    if (it->action == action && it->key.surface == surface)
+      return *it;
+  }
+  assert(false);
+  return {};
+}
+}  // namespace
+
+void TestGpuChannelLossResetsParkedSerialAndAcceptsNewEpochFrames() {
+  // Regression test for GPU channel loss (Lost()):
+  // Lost() must clear parked_serial, binding, parked_cancel, wake/pacing flags,
+  // and restart the remote API with the incremented epoch. If parked_serial
+  // were left at 5 across channel loss, new-epoch frames serial 1..5 would be
+  // misclassified as stale pre-hide frames and silently dropped.
+  RemoteHost h;
+  views::NativeViewHost host;
+  host.size_ = {900, 600};
+  h.Sync(2, &host, 0);
+  auto& s = h.surfaces_[2];
+  h.timer_.Fire();
+  assert(!s.NeedsBind() && h.api.resized == 1);
+
+  NSData payload{64};
+  int res = 0;
+  for (uint64_t serial = 1; serial <= 5; ++serial) {
+    const Lease k{1, 1, serial, 2, unsigned((serial - 1) % 3)};
+    assert(RemoteHost::Packet(&h, k, &payload, serial == 1 ? 3 : 1) == 1);
+    h.Resolve(LastSent(h, 2, Action::kDraw), true, false, {int(serial)});
+    assert(s.layer.PrepareTransferableResource(res) && res == int(serial));
+  }
+  assert(s.binding.serial == 5);
+
+  // Park surface at serial 5; also leave wake/pacing flags set before loss.
+  h.Park(2);
+  assert(s.parked && s.parked_serial == 5);
+  h.wake_pending_ = true;
+  h.wake_immediate_ = true;
+  h.pacing_settling_ = true;
+
+  // Trigger production Lost() via Tick() observing channel_->IsLost().
+  auto lost_channel = h.channel_;
+  lost_channel->lost = true;
+  h.Tick();
+
+  assert(h.epoch_ == 2);
+  assert(h.api.restarted == 1 && h.api.last_restart_epoch == 2);
+  assert(lost_channel->removed == 1 && !h.channel_ && !h.provider_);
+  assert(h.replies_.clears == 1 && h.images_.resets == 1);
+  assert(!h.wake_pending_ && !h.wake_immediate_ && !h.pacing_settling_ && !h.in_tick_);
+  assert(s.parked_serial == 0);
+  assert(s.binding.epoch == 0 && s.binding.generation == 0 && s.binding.serial == 0);
+  assert(!s.parked_cancel.has_value() && !s.unbinding && !s.resizing && s.dirty);
+  assert(h.timer_.IsRunning() && h.delay == 100);
+
+  // Reconnect GPU channel and reopen overlay; new-epoch serial=1 must install.
+  h.channel_ = std::make_shared<RemoteHost::Channel>();
+  h.Sync(2, &host, 0);
+  assert(!s.parked && s.NeedsBind());
+  h.timer_.Fire();
+  assert(!s.NeedsBind() && h.api.resized == 2);
+
+  const Lease new_epoch_frame{2, 1, 1, 2, 0};
+  assert(RemoteHost::Packet(&h, new_epoch_frame, &payload, 3) == 1);
+  const Reply draw = LastSent(h, 2, Action::kDraw);
+  assert(draw.key.epoch == 2 && draw.key.generation == 1 && draw.key.serial == 1);
+  h.Resolve(draw, true, false, {201});
+  assert(s.layer.PrepareTransferableResource(res) && res == 201);
+  assert(s.binding.epoch == 2 && s.binding.serial == 1);
+}
+
+void TestPrepareShowLockSurvivesResizeUnbindAndTargetChange() {
+  // Regression test for N1:
+  // Reopening after a host resize while hidden triggers kUnbind -> rebind.
+  // If the first packet after kUnbind only updates s.target (leaving NeedsBind()
+  // true and flow idle), Tick() must keep show_lock held for the rebind tick
+  // instead of releasing it 1 tick early, and still fail-open if no frame draws
+  // once !NeedsBind().
+  RemoteHost h;
+  views::NativeViewHost over;
+  over.size_ = {900, 600};
+  NSData payload{64};
+  h.Sync(2, &over, 0);
+  auto& s = h.surfaces_[2];
+  h.timer_.Fire();
+  assert(RemoteHost::Packet(&h, {1, 1, 1, 2, 0}, &payload, 3) == 1);
+  h.Resolve(h.sent.back(), true, false, {1});
+
+  h.Park(2);
+  if (h.sent.back().action == Action::kRelease)
+    h.Resolve(h.sent.back(), true, false, {10});
+  over.layer_.SetVisible(false);
+  s.layer.compositor.visible = false;
+
+  // Browser resized while overlay was hidden.
+  over.size_ = {1000, 700};
+  h.Sync(2, &over, 0);
+  h.Prepare(2, &over, 0);
+  assert(s.unbinding && s.preparing && s.show_lock &&
+         s.layer.compositor.active_locks == 1);
+
+  // kUnbind completes; show_lock remains held for the rebind tick.
+  h.Resolve(h.sent.back(), true, false, {});
+  assert(!s.unbinding && s.preparing && s.show_lock &&
+         s.layer.compositor.active_locks == 1 && h.timer_.IsRunning());
+
+  // First tick after kUnbind receives a packet with a new target region:
+  // Packet() sets dirty=true and schedules 0ms without starting a draw.
+  // Because NeedsBind() is true, show_lock must remain held.
+  h.api.regions[2] = {100, 100, 400, 300, 0};
+  h.api.on_tick = [&] {
+    assert(RemoteHost::Packet(&h, {1, 2, 1, 2, 0}, &payload, 3) == 1);
+  };
+  h.timer_.Fire();
+  assert(s.NeedsBind() && s.dirty && !s.flow.busy());
+  assert(s.preparing && s.show_lock && s.layer.compositor.active_locks == 1);
+  assert(h.timer_.IsRunning() && h.delay == 0);
+
+  // Next tick rebinds to the new target region and submits the first frame.
+  h.api.on_tick = [&] {
+    assert(RemoteHost::Packet(&h, {1, 3, 1, 2, 0}, &payload, 3) == 1);
+  };
+  h.timer_.Fire();
+  assert(!s.NeedsBind() && s.flow.busy());
+  assert(s.preparing && s.show_lock && s.layer.compositor.active_locks == 1);
+  h.Resolve(LastSent(h, 2, Action::kDraw), true, false, {301});
+  int res = 0;
+  assert(s.layer.PrepareTransferableResource(res) && res == 301);
+  assert(!s.preparing && !s.show_lock && s.layer.compositor.active_locks == 0);
+
+  // Fail-open: once !NeedsBind() after rebind, if Tick() produces no draw,
+  // show_lock must still be released immediately.
+  h.Park(2);
+  over.layer_.SetVisible(false);
+  s.layer.compositor.visible = false;
+  over.size_ = {1100, 760};
+  h.api.regions.erase(2);
+  h.api.on_tick = {};
+  h.Sync(2, &over, 0);
+  h.Prepare(2, &over, 0);
+  assert(s.unbinding && s.preparing && s.show_lock);
+  h.Resolve(h.sent.back(), true, false, {});
+  assert(!s.unbinding && s.preparing && s.show_lock);
+  h.timer_.Fire();
+  assert(!s.NeedsBind() && !s.flow.busy());
+  assert(!s.preparing && !s.show_lock && s.layer.compositor.active_locks == 0);
+}
+
+void TestStalePreHideWithSidebarQueuedFreshFrame() {
+  // When sidebar keeps can_tick true during overlay Prepare(), the reopened
+  // frame is queued behind an in-flight pre-hide draw. Discarding the stale
+  // draw must immediately dispatch the queued fresh frame via SubmitNext().
+  RemoteHost h;
+  EdgeProbeInvar iv(h);
+  views::NativeViewHost side;
+  views::NativeViewHost over;
+  side.size_ = {240, 800};
+  over.size_ = {900, 600};
+  h.Sync(1, &side, 0);
+  h.Sync(2, &over, 0);
+  auto& A = h.surfaces_[1];
+  auto& B = h.surfaces_[2];
+  h.timer_.Fire();
+  iv.Schedule(1);
+  iv.Schedule(2);
+  h.timer_.Fire();
+  assert(A.flow.busy() && B.flow.busy());
+  h.Resolve(LastSent(h, 1, Action::kDraw), true, false, {11});
+  h.Resolve(LastSent(h, 2, Action::kDraw), true, false, {21});
+  int res = 0;
+  assert(B.layer.PrepareTransferableResource(res) && res == 21);
+
+  // Overlay frame 2 is in flight when hidden/parked.
+  iv.Schedule(2);
+  h.timer_.Fire();
+  const Reply stale = LastSent(h, 2, Action::kDraw);
+  assert(stale.key.serial == 2 && B.flow.busy());
+  h.Park(2);
+  over.layer_.SetVisible(false);
+  B.layer.compositor.visible = false;
+  assert(B.parked_serial == 2);
+
+  // Quick reopen: sidebar idle -> api tick runs -> overlay serial 3 queued.
+  h.Sync(2, &over, 0);
+  h.Prepare(2, &over, 0);
+  assert(B.flow.busy() && B.flow.has_pending() && B.preparing && B.show_lock);
+  over.layer_.SetVisible(true);
+  B.layer.compositor.Show(true);
+  h.Sync(2, &over, 0);
+
+  // Stale serial 2 resolves -> discarded, SubmitNext() immediately sends serial 3.
+  h.Resolve(stale, true, false, {22});
+  assert(!B.layer.PrepareTransferableResource(res));
+  assert(B.preparing && B.show_lock && B.flow.busy() && !B.flow.has_pending());
+  const Reply fresh = LastSent(h, 2, Action::kDraw);
+  assert(fresh.key.serial == 3);
+
+  // 0ms tick fires while fresh frame is in flight; show_lock must survive.
+  assert(h.timer_.IsRunning() && h.delay == 0);
+  h.timer_.Fire();
+  assert(B.preparing && B.show_lock);
+  h.Resolve(LastSent(h, 2, Action::kRelease), true, false, {220});
+  h.Resolve(fresh, true, false, {23});
+  assert(B.layer.PrepareTransferableResource(res) && res == 23);
+  assert(!B.preparing && !B.show_lock && B.layer.compositor.active_locks == 0);
+}
+
+void TestStalePreHideResolvesWhileParkedThenReopen() {
+  // Stale in-flight draw resolves while still parked; subsequent reopen must
+  // accept the new frame cleanly without dirtying or discarding it.
+  RemoteHost h;
+  EdgeProbeInvar iv(h);
+  views::NativeViewHost over;
+  over.size_ = {900, 600};
+  h.Sync(2, &over, 0);
+  auto& B = h.surfaces_[2];
+  h.timer_.Fire();
+  iv.Schedule(2);
+  h.timer_.Fire();
+  h.Resolve(LastSent(h, 2, Action::kDraw), true, false, {1});
+
+  iv.Schedule(2);
+  h.timer_.Fire();
+  const Reply inflight = LastSent(h, 2, Action::kDraw);
+  h.Park(2);
+  over.layer_.SetVisible(false);
+  B.layer.compositor.visible = false;
+  h.Resolve(inflight, true, false, {2});
+  assert(!B.dirty && h.sent.back().action == Action::kRelease);
+  h.Resolve(h.sent.back(), true, false, {20});
+  assert(B.parked_serial == 2 && B.binding.serial == 2);
+
+  h.Sync(2, &over, 0);
+  h.Prepare(2, &over, 0);
+  assert(B.flow.busy() && B.preparing);
+  const Reply fresh = LastSent(h, 2, Action::kDraw);
+  assert(fresh.key.serial == 3);
+  over.layer_.SetVisible(true);
+  B.layer.compositor.Show(true);
+  h.Resolve(fresh, true, false, {3});
+  int res = 0;
+  assert(B.layer.PrepareTransferableResource(res) && res == 3 && !B.preparing);
+}
+
+void TestStalePreHideSyncOnlyReopen() {
+  // Sync-only reopen (without Prepare) while a pre-hide draw is still in flight:
+  // stale draw is discarded cleanly without dirtying, and schedules 0ms tick
+  // for the fresh post-reopen frame.
+  RemoteHost h;
+  EdgeProbeInvar iv(h);
+  views::NativeViewHost over;
+  over.size_ = {900, 600};
+  h.Sync(2, &over, 0);
+  auto& B = h.surfaces_[2];
+  h.timer_.Fire();
+  iv.Schedule(2);
+  h.timer_.Fire();
+  h.Resolve(LastSent(h, 2, Action::kDraw), true, false, {1});
+
+  iv.Schedule(2);
+  h.timer_.Fire();
+  const Reply stale = LastSent(h, 2, Action::kDraw);
+  h.Park(2);
+  h.Sync(2, &over, 0);  // Compositor stays visible; no Prepare().
+  h.timer_.Fire();      // Tick: visible=true, busy -> no api tick.
+  assert(B.visible && B.flow.busy());
+  const int ticked = h.api.ticked;
+
+  h.Resolve(stale, true, false, {2});
+  int res = 0;
+  assert(!B.layer.PrepareTransferableResource(res) && !B.dirty);
+  assert(h.timer_.IsRunning() && h.delay == 0);
+  h.timer_.Fire();
+  assert(h.api.ticked == ticked + 1 && B.flow.busy());
+  const Reply fresh = LastSent(h, 2, Action::kDraw);
+  assert(fresh.key.serial == 3);
+  h.Resolve(fresh, true, false, {3});
+  assert(B.layer.PrepareTransferableResource(res) && res == 3);
+}

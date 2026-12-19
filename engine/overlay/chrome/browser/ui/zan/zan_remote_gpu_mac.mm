@@ -709,12 +709,12 @@ class RemoteHost final : public gpu::mojom::ZanFrameClient,
       api_->retire(key, 0);
     bool any_busy = false;
     for (auto& [id, s] : surfaces_) {
-      if (ShouldReleaseShowLockAfterPrepareTick(s.preparing, s.flow.busy(),
-                                                s.unbinding))
+      if (!s.NeedsBind() && ShouldReleaseShowLockAfterPrepareTick(
+                                s.preparing, s.flow.busy(), s.unbinding))
         s.ReleaseShowLock();
       any_busy |= s.flow.busy();
     }
-    if (wake_pending_ && !any_busy)
+    if (!any_busy)
       SchedulePendingWake();
   }
 
