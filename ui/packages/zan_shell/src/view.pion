@@ -1166,6 +1166,7 @@ fn zan_open_new_subfolder(store : SidebarStore, parent_fid : String) -> Unit {
 }
 
 fn zan_close_inline_creators(store : SidebarStore) -> Unit {
+  zan_space_edit_drop(store, "sidebar")
   if store.new_folder_open.untracked() {
     store.new_folder_open.set(false)
     store.new_folder_parent_id.set("")
@@ -2372,7 +2373,8 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
     space_page: Some(fn(sid) { zan_space_page(store, sid) }),
     // (what the host lays over the sidebar or opens from it holds it still: two fingers sweep no Space under it)
     space_swipe_held: Some(fn() {
-      store.library_open.get() || store.context_menu_kind.get() != "" || store.boost_open.get() || store.extensions_menu_open.get()
+      store.library_open.get() || store.context_menu_kind.get() != "" || store.boost_open.get() || store.extensions_menu_open.get() ||
+      store.space_edit.place.get() == "sidebar"
     }),
     tab_selection: Some(store.tab_selection),
     active_tab_snap_id: Some(fn() {
@@ -2494,6 +2496,80 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
       }
     }),
     space_menu_open: Some(fn() { store.context_menu_kind.get() == "space" }),
+    space_header_rename: Some(shell_ui::ShellSpaceHeaderRename::{
+      on: fn() { store.space_edit.place.get() == "sidebar" && store.space_edit.mode.get() == SPACE_EDIT_ROW },
+      body: fn(edit_row : view::View) -> Unit {
+        let se = store.space_edit
+        let _ = edit_row.box(fn(fw : view::View) -> Unit {
+          let _ = fw
+          .grow(view::Live::Is(1.0))
+          .basis(view::Live::Is(Some(0.0)))
+          .min_width(view::Live::Is(Some(0.0)))
+          .height(view::Live::Is(Some(28.0)))
+          .lies_along(view::Live::Is(view::Lies::Middle))
+          .clips(view::Live::Is(true))
+          let f = ui::field(
+            fw,
+            se.name,
+            placeholder="Space name…",
+            font_size=shell_ui::TX_BODY,
+            max_lines=1,
+            enter_sends=true,
+            label="Rename Space",
+            colors_by=fn() {
+              let d = lg::is_dark_in(fw)
+              (shell_ui::shell_frame_ink(d), shell_ui::shell_frame_ink_secondary(d), lg::surface_in(fw).accent)
+            },
+            submitted=fn(_v : String) -> Unit { zan_space_edit_submit(store) },
+          )
+          f.on_focused_key_first(fn(k : view::Key) -> Bool {
+            k.mods == 0 && k.code == ui::key_escape && zan_space_edit_escape(store, "sidebar")
+          }) |> ignore
+        })
+        let _ = headless::button(
+          edit_row,
+          fn() { "Done" },
+          fn(_v) { zan_space_edit_submit(store) },
+          disabled=fn() { se.busy.get() },
+          fn(b : view::View, btn : headless::Button) -> Unit {
+            let hover_t = shell_ui::shell_fade(b, fn() { btn.hovered() || btn.pressed() })
+            let _ = b
+            .height(view::Live::Is(Some(26.0)))
+            .padding(view::Live::Is((8.0, 0.0, 8.0, 0.0)))
+            .radius(view::Live::Is(6.0))
+            .rigid()
+            .center()
+            .ground(view::Live::By(fn() { lg::alpha(shell_ui::shell_wash_hover(lg::is_dark_in(b)), hover_t()) }))
+            shell_ui::shell_press(b, fn() { btn.pressed() })
+            shell_ui::shell_focus_ring(b, fn() { btn.focus_shown() }, 6.0)
+            let _ = <ui::Text
+              in={b}
+              size={12.0}
+              weight={600}
+              lines={1}
+              color_by=>{shell_ui::shell_frame_ink(lg::is_dark_in(b))}
+              text={"Done"}
+            />
+          },
+        )
+      },
+      below: Some(fn(slot : view::View) -> Unit {
+        let se = store.space_edit
+        slot.show(fn() { se.place.get() == "sidebar" && se.error.get() != "" }, at_once=true, fn(ew : view::View) -> Unit {
+          let _ = ew
+          .padding(view::Live::Is((34.0, 0.0, 8.0, 4.0)))
+          .says(view::Live::Is(Some(view::said(view::Role::Status, label="Edit Space"))))
+          let _ = <ui::Text
+            in={ew}
+            size={11.0}
+            lines={2}
+            wrap
+            color_by=>{zan_menu_danger_ink(lg::is_dark_in(ew))}
+            text_by=>{se.error.get()}
+          />
+        })
+      }),
+    }),
   }
   // (the recent downloads lifted over the sidebar while the pointer rests on the foot's Library: downloads_view.pion; in
   // the Space's own appearance, as the foot it lies over)
@@ -2705,6 +2781,9 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
         return true
       }
       if zan_create_space_escape(store) {
+        return true
+      }
+      if zan_space_edit_escape(store, "sidebar") {
         return true
       }
       if store.new_folder_open.untracked() {

@@ -3644,6 +3644,9 @@ fn SidebarStore::apply_snapshot_inner(self : SidebarStore, snap : SidebarSnapsho
              prev_profile != snap.active_profile_id ||
              (prev.active_tab_id > 0 && prev.active_tab_id != snap.active_tab_id)) {
     self.close_context_menu(at_once=true)
+    if prev_space != snap.active_space_id || prev_eff_space != eff_space_id || prev_profile != snap.active_profile_id {
+      zan_space_edit_drop(self, "sidebar")
+    }
   }
   self.has_applied_snapshot.v = true
   self.last_effective_space_id.v = eff_space_id
