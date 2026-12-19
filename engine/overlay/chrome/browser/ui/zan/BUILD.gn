@@ -140,11 +140,14 @@ source_set("zan_inset_corners") {
     "zan_frame_theme_view.h",
     "zan_inset_corner_masks.h",
     "zan_inset_corner_policy.h",
+    "zan_split_drop_preview.h",
+    "zan_split_drop_preview_policy.h",
     "zan_window_corner_radius.h",
   ]
   sources = [
     "zan_frame_theme_view.cc",
     "zan_inset_corner_masks.cc",
+    "zan_split_drop_preview.cc",
   ]
   if (is_mac) {
     sources += [ "zan_window_corner_radius_mac.mm" ]
@@ -156,6 +159,7 @@ source_set("zan_inset_corners") {
     ":zan_sidebar_resize",
     "//base",
     "//skia",
+    "//ui/compositor",
     "//ui/gfx/geometry",
     "//ui/views",
   ]
@@ -163,8 +167,8 @@ source_set("zan_inset_corners") {
     "//base:i18n",
     "//cc/paint",
     "//ui/base/metadata",
-    "//ui/compositor",
     "//ui/gfx",
+    "//ui/gfx/animation",
   ]
 }
 
