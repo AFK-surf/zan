@@ -25,10 +25,14 @@ def cxx_compiler(default: str = "clang++") -> str:
     return os.environ.get("CXX") or default
 
 
-@lru_cache(maxsize=4)
+@lru_cache(maxsize=8)
+def _compiler_version(compiler: str, path_env: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run([compiler, "--version"], capture_output=True, text=True, errors="replace")
+
+
 def is_clang(compiler: str) -> bool:
     try:
-        proc = subprocess.run([compiler, "--version"], capture_output=True, text=True)
+        proc = _compiler_version(compiler, os.environ.get("PATH", ""))
     except OSError:
         return False
     return "clang" in proc.stdout.lower()
@@ -194,7 +198,7 @@ def _file_identity(path: str | None) -> dict[str, object] | None:
 @lru_cache(maxsize=8)
 def _compiler_identity(compiler: str, path_env: str) -> dict[str, object]:
     ident = _file_identity(shutil.which(compiler) or compiler) or {}
-    proc = subprocess.run([compiler, "--version"], capture_output=True, text=True, errors="replace")
+    proc = _compiler_version(compiler, path_env)
     return {**ident, "version": proc.stdout + proc.stderr, "rc": proc.returncode}
 
 
@@ -304,7 +308,7 @@ class _Build:
             value = value.replace(self.work, WORK_TOKEN)
         return value
 
-    def norm_path(self, path: str) -> str:
+    def norm_path(self, path: str, *, real_work: str | None = None) -> str:
         """A file's name with a scratch-directory prefix (however the compiler spells it) as <WORK>/..."""
         if self.work:
             a = os.path.normcase(os.path.abspath(path))
@@ -312,7 +316,7 @@ class _Build:
             if a == w or a.startswith(w + os.sep):
                 return WORK_TOKEN + a[len(w):].replace(os.sep, "/")
             ra = os.path.normcase(os.path.realpath(path))
-            rw = os.path.normcase(os.path.realpath(self.work))
+            rw = real_work or os.path.normcase(os.path.realpath(self.work))
             if ra == rw or ra.startswith(rw + os.sep):
                 return WORK_TOKEN + ra[len(rw):].replace(os.sep, "/")
         return path
@@ -452,7 +456,9 @@ class _Build:
                 continue
             for name in names:
                 by_top.setdefault(os.path.normcase(name), []).append(d)
-        found: set[str] = set()
+        # Several dependency suffixes can produce the same candidate. Deduplicate
+        # exact spellings only: collapsing ".." before exists() can cross symlinks.
+        candidates: set[str] = set()
         for dep in deps:
             parts = _split_parts(dep)
             # A relative name can be found whole; an absolute one from below its root or drive.
@@ -460,11 +466,10 @@ class _Build:
             for k in range(1, longest + 1):
                 tail = parts[-k:]
                 for d in by_top.get(os.path.normcase(tail[0]), ()):
-                    cand = os.path.join(d, *tail)
-                    if os.path.exists(cand):
-                        # One spelling per file, whichever directory name (`a/../b`) found it.
-                        found.add(os.path.normcase(self.norm_path(os.path.abspath(cand))))
-        return sorted(found)
+                    candidates.add(os.path.join(d, *tail))
+        existing = {os.path.abspath(p) for p in candidates if os.path.exists(p)}
+        real_work = os.path.normcase(os.path.realpath(self.work)) if self.work else None
+        return sorted({os.path.normcase(self.norm_path(p, real_work=real_work)) for p in existing})
 
 
 def _stats_dir() -> str | None:

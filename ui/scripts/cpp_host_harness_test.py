@@ -87,11 +87,23 @@ def test_platform_helpers() -> None:
             os.symlink(real_work, link_work)
             b = harness._Build(["clang++", str(target)], str(link_work / "out"), link_work)
             assert b.norm_path(str(target)) == f"{harness.WORK_TOKEN}/mocks/a.h"
+            assert b.shadow_probes([str(target)] * 2) == [f"{harness.WORK_TOKEN}/mocks/a.h"]
 
 
 def test_linker_flags() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         compiler = str(Path(tmp) / "clang++")
+        version = subprocess.CompletedProcess([], 0, "clang version 19", " (test)")
+        with mock.patch.object(harness.subprocess, "run", return_value=version) as run:
+            assert harness.is_clang(compiler)
+            # Use a mock identity because the compiler itself is synthetic.
+            with mock.patch.object(harness, "_file_identity", return_value={}):
+                ident = harness._compiler_identity(compiler, os.environ.get("PATH", ""))
+                assert ident == {"version": "clang version 19 (test)", "rc": 0}
+            run.assert_called_once()
+            with mock.patch.dict(os.environ, {"PATH": tmp}):
+                assert harness.is_clang(compiler)
+                assert run.call_count == 2
         linker = Path(tmp) / "ld.lld"
         with mock.patch.object(sys, "platform", "linux"), mock.patch.object(
             harness, "is_clang", return_value=True
