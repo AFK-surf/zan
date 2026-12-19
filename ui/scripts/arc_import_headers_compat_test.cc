@@ -104,6 +104,11 @@ void TestSafariBookmarksEntry() {
   assert(out[0].path == std::vector<std::string>({"Bookmarks Bar"}));
   assert(out[0].title == "Example");
   assert(out[0].url == "https://example.com/");
+
+  assert(!ParseSafariBinaryCookies("bad").ok);
+  assert(ParseSafariOriginFile("bad").kind == SafariOriginKind::kInvalid);
+  LocalStorageEntry ls_entry;
+  assert(DecodeSafariLsEntry("k", std::string("a\x00", 2), ls_entry));
 }
 
 }  // namespace

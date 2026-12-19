@@ -298,8 +298,6 @@ inline Selection FilterSelectionForSource(const BrowserSource& source, Selection
     sel.addresses = false;
     sel.open_tabs = false;
     sel.passwords = false;
-    sel.cookies = false;
-    sel.local_storage = false;
     sel.indexed_db = false;
     sel.site_permissions = false;
   }

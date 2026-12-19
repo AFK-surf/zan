@@ -59,11 +59,14 @@ base::FilePath SourceProfilePath(const base::FilePath& user_data, const std::str
 std::vector<std::string> ArcProfiles(const base::FilePath& user_data);
 
 // Blocking scan of history, saved-login count and extension metadata for `source` (`profile_dir` empty: all profiles).
+// `safari_bookmarks_denied`: true when `~/Library/Safari/Bookmarks.plist` returned EPERM/EACCES, preventing
+// Safari scans from touching `~/Library/Containers/com.apple.Safari/...` before Full Disk Access is confirmed.
 base::DictValue ReadArcExtras(const arc::BrowserSource& source,
                               const base::FilePath& root,
                               const std::string& profile_dir,
                               bool quiet = false,
-                              std::map<std::string, base::FilePath>* ext_profiles_out = nullptr);
+                              std::map<std::string, base::FilePath>* ext_profiles_out = nullptr,
+                              bool safari_bookmarks_denied = false);
 
 }  // namespace zan
 

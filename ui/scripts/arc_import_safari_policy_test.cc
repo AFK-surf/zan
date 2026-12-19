@@ -1,25 +1,32 @@
 // Offline tests of Safari import policy: `Bookmarks.plist` neutral tree parsing (BookmarksBar,
 // BookmarksMenu, com.apple.ReadingList, nested folder hierarchy & order, Proxy & ShouldOmitFromUI
 // filtering, http(s)-only URL filtering, deduplication), `History.db` Core Data (2001-01-01) timestamp
-// conversion & 90-day window bounds, honest reason codes, Full Disk Access gating, and synthetic
-// binary `Bookmarks.plist` + `History.db` fixtures under `ui/scripts/fixtures/safari_test/`.
+// conversion & 90-day window bounds, `Cookies.binarycookies` parsing & neutral CookieRow conversion,
+// WebKit `WebsiteData/Default` `origin` file decoding & `ItemTable` UTF-16LE decoding, honest reason
+// codes, Full Disk Access gating, and synthetic fixtures under `ui/scripts/fixtures/safari_test/`.
 //
-// NOTE: The fixtures under `fixtures/safari_test/` are SYNTHETIC (generated via Python `plistlib`
-// FMT_BINARY verified with `plutil -lint`, and `sqlite3`), NOT captured from real Safari user data.
+// NOTE: ALL fixtures under `fixtures/safari_test/` (`Bookmarks.plist`, `History.db`,
+// `Cookies.binarycookies`, `WebsiteData/Default/*/origin`, `LocalStorage/localstorage.sqlite3`) are
+// SYNTHETIC (generated via Python `plistlib`/`struct`/`sqlite3`), NOT captured from real Safari user data.
 // Formats follow:
 // - Chromium M160 `chrome/utility/importer/safari_importer.mm:33-130`
 // - Mozilla `browser/components/migration/SafariProfileMigrator.sys.mjs:18-19, 140-185, 281-310, 433-450`
+// - `libyal/dtformats/documentation/Safari Cookies.asciidoc`
+// - WebKit `Source/WebCore/storage/StorageUtilities.cpp`, `WebCorePersistentCoders.cpp:625-670`,
+//   `Source/WebKit/NetworkProcess/storage/{NetworkStorageManager,OriginStorageManager,SQLiteStorageArea}.cpp`
 #include <cassert>
 #include <cmath>
 #include <cstdint>
 #include <iostream>
 #include <limits>
+#include <map>
 #include <set>
 #include <string>
 #include <string_view>
 #include <vector>
 
 #include "chrome/browser/ui/zan/zan_arc_import_safari_policy.h"
+#include "chrome/browser/ui/zan/zan_import_sources_policy.h"
 
 #if defined(__APPLE__)
 #include <CoreFoundation/CoreFoundation.h>
@@ -184,8 +191,224 @@ void TestHistoryTimeAndStatusPolicy() {
   assert(!SafariNeedsFullDiskAccess(false, true, 3, 0));
   assert(!SafariNeedsFullDiskAccess(false, false, 0, 0));
 
+  // Container access guard (macOS 14+ App Data prompt prevention): only true when non-quiet and neither
+  // Bookmarks nor History returned EPERM/EACCES.
+  assert(SafariMayReadContainer(/*quiet=*/false, /*bm_denied=*/false, /*hist_denied=*/false));
+  assert(!SafariMayReadContainer(/*quiet=*/true, /*bm_denied=*/false, /*hist_denied=*/false));
+  assert(!SafariMayReadContainer(/*quiet=*/false, /*bm_denied=*/true, /*hist_denied=*/false));
+  assert(!SafariMayReadContainer(/*quiet=*/false, /*bm_denied=*/false, /*hist_denied=*/true));
+  assert(!SafariMayReadContainer(/*quiet=*/false, /*bm_denied=*/true, /*hist_denied=*/true));
+  assert(!SafariMayReadContainer(/*quiet=*/true, /*bm_denied=*/true, /*hist_denied=*/false));
+  assert(!SafariMayReadContainer(/*quiet=*/true, /*bm_denied=*/false, /*hist_denied=*/true));
+  assert(!SafariMayReadContainer(/*quiet=*/true, /*bm_denied=*/true, /*hist_denied=*/true));
+
   assert(std::string_view(kMacFullDiskAccessUrlPrimary).find("Privacy_AllFiles") != std::string_view::npos);
   assert(std::string_view(kMacFullDiskAccessUrlFallback).find("Privacy_AllFiles") != std::string_view::npos);
+}
+
+void AppendU32Be(std::string& s, uint32_t v) {
+  s.push_back(static_cast<char>((v >> 24) & 0xffu));
+  s.push_back(static_cast<char>((v >> 16) & 0xffu));
+  s.push_back(static_cast<char>((v >> 8) & 0xffu));
+  s.push_back(static_cast<char>(v & 0xffu));
+}
+
+void AppendU32Le(std::string& s, uint32_t v) {
+  s.push_back(static_cast<char>(v & 0xffu));
+  s.push_back(static_cast<char>((v >> 8) & 0xffu));
+  s.push_back(static_cast<char>((v >> 16) & 0xffu));
+  s.push_back(static_cast<char>((v >> 24) & 0xffu));
+}
+
+void AppendU16Le(std::string& s, uint16_t v) {
+  s.push_back(static_cast<char>(v & 0xffu));
+  s.push_back(static_cast<char>((v >> 8) & 0xffu));
+}
+
+void AppendF64Le(std::string& s, double v) {
+  const uint64_t bits = std::bit_cast<uint64_t>(v);
+  for (size_t i = 0; i < 8u; ++i) s.push_back(static_cast<char>((bits >> (8u * i)) & 0xffu));
+}
+
+std::string MakeCookieRecord(std::string_view domain,
+                             std::string_view name,
+                             std::string_view path,
+                             std::string_view value,
+                             uint32_t flags,
+                             double exp_cocoa,
+                             double cre_cocoa) {
+  const uint32_t url_off = 56u;
+  const uint32_t name_off = url_off + static_cast<uint32_t>(domain.size() + 1u);
+  const uint32_t path_off = name_off + static_cast<uint32_t>(name.size() + 1u);
+  const uint32_t val_off = path_off + static_cast<uint32_t>(path.size() + 1u);
+  const uint32_t total = val_off + static_cast<uint32_t>(value.size() + 1u);
+  std::string rec;
+  AppendU32Le(rec, total);
+  AppendU32Le(rec, 0u);
+  AppendU32Le(rec, flags);
+  AppendU32Le(rec, 0u);
+  AppendU32Le(rec, url_off);
+  AppendU32Le(rec, name_off);
+  AppendU32Le(rec, path_off);
+  AppendU32Le(rec, val_off);
+  AppendU32Le(rec, 0u);
+  AppendU32Le(rec, 0u);
+  AppendF64Le(rec, exp_cocoa);
+  AppendF64Le(rec, cre_cocoa);
+  rec.append(domain);
+  rec.push_back('\0');
+  rec.append(name);
+  rec.push_back('\0');
+  rec.append(path);
+  rec.push_back('\0');
+  rec.append(value);
+  rec.push_back('\0');
+  return rec;
+}
+
+std::string MakeBinaryCookies(const std::vector<std::vector<std::string>>& pages_recs) {
+  std::vector<std::string> pages;
+  for (const auto& recs : pages_recs) {
+    std::string pg(kSafariCookiePageMagic);
+    AppendU32Le(pg, static_cast<uint32_t>(recs.size()));
+    uint32_t cur = 8u + static_cast<uint32_t>(recs.size()) * 4u + 4u;
+    for (const std::string& r : recs) {
+      AppendU32Le(pg, cur);
+      cur += static_cast<uint32_t>(r.size());
+    }
+    AppendU32Le(pg, 0u);
+    for (const std::string& r : recs) pg.append(r);
+    pages.push_back(std::move(pg));
+  }
+  std::string out(kSafariBinaryCookiesMagic);
+  AppendU32Be(out, static_cast<uint32_t>(pages.size()));
+  for (const std::string& pg : pages) AppendU32Be(out, static_cast<uint32_t>(pg.size()));
+  for (const std::string& pg : pages) out.append(pg);
+  AppendU32Be(out, 0u);
+  AppendU32Be(out, 0x07172005u);
+  return out;
+}
+
+std::string EncodeWtfStr(std::string_view s, bool is8bit) {
+  std::string out;
+  AppendU32Le(out, static_cast<uint32_t>(s.size()));
+  out.push_back(is8bit ? '\x01' : '\x00');
+  if (is8bit) {
+    out.append(s);
+  } else {
+    for (char c : s) AppendU16Le(out, static_cast<uint16_t>(static_cast<uint8_t>(c)));
+  }
+  return out;
+}
+
+std::string EncodeOriginData(std::string_view proto,
+                             std::string_view host,
+                             std::optional<uint16_t> port,
+                             bool is8bit = true) {
+  std::string out = EncodeWtfStr(proto, is8bit) + EncodeWtfStr(host, is8bit);
+  if (port.has_value()) {
+    out.push_back('\x01');
+    AppendU16Le(out, *port);
+  } else {
+    out.push_back('\x00');
+  }
+  return out;
+}
+
+void TestBinaryCookiesPolicy() {
+  // Invalid / truncated inputs rejected cleanly.
+  assert(!ParseSafariBinaryCookies("").ok);
+  assert(!ParseSafariBinaryCookies("nope").ok);
+  assert(!ParseSafariBinaryCookies("cook\x00\x00\x00\x01").ok);
+
+  const double now_cocoa = 819244800.0;  // 2026-12-18T00:00:00Z
+  const int64_t now_us = SafariTimeToChromiumUs(now_cocoa);
+  const std::string blob = MakeBinaryCookies({
+      {
+          MakeCookieRecord(".example.com", "sid", "/", "old_val", kSafariCookieFlagSecure, now_cocoa + 3600.0,
+                           now_cocoa - 100.0),
+          MakeCookieRecord(".example.com", "sid", "/", "new_val", kSafariCookieFlagSecure | kSafariCookieFlagHttpOnly,
+                           now_cocoa + 7200.0, now_cocoa - 10.0),
+          MakeCookieRecord("expired.example", "e", "/", "x", 0u, now_cocoa - 10.0, now_cocoa - 100.0),
+      },
+      {
+          MakeCookieRecord("sess.example", "s", "", "v", 0u, 0.0, now_cocoa - 5.0),
+      },
+  });
+
+  const SafariBinaryCookiesParseResult parsed = ParseSafariBinaryCookies(blob);
+  assert(parsed.ok && parsed.records.size() == 4 && parsed.bad_records == 0);
+  assert(CountSafariNonExpiredCookies(parsed.records, now_us) == 2);
+
+  CookieTally tally;
+  const std::vector<CookieRow> rows = ConvertSafariCookies(parsed.records, now_us, tally);
+  assert(rows.size() == 2);
+  assert(tally.expired == 1 && tally.bad_rows == 0);
+  // Deduplicated keeping newer creation timestamp, Chromium defaults for SameSite & partition.
+  assert(rows[0].host_key == ".example.com" && rows[0].name == "sid" && rows[0].value == "new_val");
+  assert(rows[0].is_secure && rows[0].is_httponly && rows[0].has_expires && rows[0].is_persistent);
+  assert(rows[0].samesite == -1 && rows[0].priority == 1 && rows[0].top_frame_site_key.empty() &&
+         !rows[0].has_cross_site_ancestor && rows[0].source_scheme == 2);
+  // Session cookie (expiration_cocoa == 0.0), empty path normalized to "/".
+  assert(rows[1].host_key == "sess.example" && rows[1].path == "/" && !rows[1].has_expires && !rows[1].is_persistent &&
+         rows[1].source_scheme == 1);
+}
+
+void TestLocalStorageOriginAndEntryPolicy() {
+  // First-party https (8-bit) with explicit default port 443 normalized away.
+  const std::string fp_https =
+      EncodeOriginData("https", "example.com", 443) + EncodeOriginData("https", "example.com", std::nullopt);
+  const SafariOriginParseResult r1 = ParseSafariOriginFile(fp_https);
+  assert(r1.kind == SafariOriginKind::kOk && r1.origin == "https://example.com");
+
+  // First-party http with non-default port (16-bit UTF-16LE).
+  const std::string fp_port =
+      EncodeOriginData("http", "local.example", 8080, false) + EncodeOriginData("http", "local.example", 8080, false);
+  const SafariOriginParseResult r2 = ParseSafariOriginFile(fp_port);
+  assert(r2.kind == SafariOriginKind::kOk && r2.origin == "http://local.example:8080");
+
+  // Third-party partitioned origin (top != client) skipped cleanly.
+  const std::string tp =
+      EncodeOriginData("https", "top.example", std::nullopt) + EncodeOriginData("https", "frame.example", std::nullopt);
+  assert(ParseSafariOriginFile(tp).kind == SafariOriginKind::kThirdPartyPartition);
+
+  // Non-http(s) scheme skipped cleanly.
+  const std::string file_orig =
+      EncodeOriginData("file", "", std::nullopt) + EncodeOriginData("file", "", std::nullopt);
+  assert(ParseSafariOriginFile(file_orig).kind == SafariOriginKind::kNonHttpScheme);
+
+  // Truncated / empty / invalid bytes rejected.
+  assert(ParseSafariOriginFile("").kind == SafariOriginKind::kInvalid);
+  assert(ParseSafariOriginFile("short").kind == SafariOriginKind::kInvalid);
+
+  // ItemTable decoding: ASCII key + UTF-16LE value; odd-length blob rejected; invalid UTF-8 key rejected.
+  LocalStorageEntry e;
+  const std::string utf16_hi("h\x00i\x00", 4);
+  assert(DecodeSafariLsEntry("k1", utf16_hi, e));
+  assert(e.key == std::string("\x01k1", 3) && e.value == std::string("\x00h\x00i\x00", 5));
+  assert(IsValidDomStorageBytes(e.key) && IsValidDomStorageBytes(e.value));
+  assert(!DecodeSafariLsEntry("k1", std::string("odd", 3), e));
+  assert(!DecodeSafariLsEntry("\xff\xfe", utf16_hi, e));
+}
+
+void TestSafariSelectionFilter() {
+  const BrowserSource* safari = FindSource("safari");
+  assert(safari != nullptr);
+  Selection all;
+  all.core = Kinds{true, true, true, true, true, true, true, true};
+  all.history = true;
+  all.passwords = true;
+  all.cookies = true;
+  all.local_storage = true;
+  all.indexed_db = true;
+  all.site_permissions = true;
+  all.addresses = true;
+  all.open_tabs = true;
+  const Selection filtered = FilterSelectionForSource(*safari, all);
+  assert(filtered.core.bookmarks && filtered.history && filtered.cookies && filtered.local_storage);
+  assert(!filtered.core.spaces && !filtered.core.favorites && !filtered.core.archive && !filtered.core.settings &&
+         !filtered.core.boosts && !filtered.core.atc_rules && !filtered.core.search_engines && !filtered.passwords &&
+         !filtered.indexed_db && !filtered.site_permissions && !filtered.addresses && !filtered.open_tabs);
 }
 
 #if defined(__APPLE__)
@@ -333,6 +556,77 @@ void TestSyntheticFixturesOnMac() {
   assert(visits[0].url == "https://gamma.example/page" && visits[0].title == "Gamma Page" && visits[0].visits == 3);
   assert(visits[1].url == "https://beta.example/page" && visits[1].title == "Beta Page" && visits[1].visits == 2);
   assert(visits[2].url == "https://alpha.example/page" && visits[2].title == "Alpha Page" && visits[2].visits == 1);
+
+  // 3. Synthetic `Cookies.binarycookies` fixture (2 pages, trailing checksum + 0x07172005 + bplist00).
+  {
+    std::ifstream cin(FixturePath("safari_test/Cookies.binarycookies"), std::ios::binary);
+    assert(cin.is_open());
+    const std::string cbytes((std::istreambuf_iterator<char>(cin)), std::istreambuf_iterator<char>());
+    const SafariBinaryCookiesParseResult parsed = ParseSafariBinaryCookies(cbytes);
+    assert(parsed.ok && parsed.records.size() == 4 && parsed.bad_records == 0);
+    assert(CountSafariNonExpiredCookies(parsed.records, fixture_now_chromium_us) == 3);
+    CookieTally ct;
+    const std::vector<CookieRow> rows = ConvertSafariCookies(parsed.records, fixture_now_chromium_us, ct);
+    assert(rows.size() == 3 && ct.expired == 1 && ct.bad_rows == 0);
+    assert(rows[0].host_key == ".example.com" && rows[0].name == "sid" && rows[0].value == "abc123" &&
+           rows[0].is_secure && rows[0].is_httponly && rows[0].samesite == -1);
+    assert(rows[1].host_key == "app.example.org" && rows[1].name == "theme" && rows[1].path == "/app" &&
+           !rows[1].has_expires);
+    assert(rows[2].host_key == "sub.example.net" && rows[2].name == "pref" && rows[2].is_secure && !rows[2].is_httponly);
+  }
+
+  // 4. Synthetic `WebsiteData/Default/<top>/<opening>/{origin,LocalStorage/localstorage.sqlite3}` fixtures.
+  {
+    const std::vector<std::string> dirs = {
+        "hash_https_example/hash_https_example",
+        "hash_http_port/hash_http_port",
+        "hash_https_example/hash_third_party",
+        "hash_file/hash_file",
+    };
+    std::map<std::string, std::vector<LocalStorageEntry>> raw_ls;
+    LocalStorageTally ls_tally;
+    for (const std::string& rel : dirs) {
+      const std::string dir = FixturePath("safari_test/WebsiteData/Default/" + rel);
+      std::ifstream oin(dir + "/origin", std::ios::binary);
+      assert(oin.is_open());
+      const std::string obytes((std::istreambuf_iterator<char>(oin)), std::istreambuf_iterator<char>());
+      const SafariOriginParseResult orig = ParseSafariOriginFile(obytes);
+      if (orig.kind == SafariOriginKind::kThirdPartyPartition) {
+        ++ls_tally.sites_third_party_skipped;
+        continue;
+      }
+      if (orig.kind == SafariOriginKind::kNonHttpScheme) {
+        ++ls_tally.sites_skipped_scheme;
+        continue;
+      }
+      assert(orig.kind == SafariOriginKind::kOk);
+
+      sqlite3* ldb = nullptr;
+      assert(sqlite3_open_v2((dir + "/LocalStorage/localstorage.sqlite3").c_str(), &ldb, SQLITE_OPEN_READONLY,
+                             nullptr) == SQLITE_OK);
+      sqlite3_stmt* lst = nullptr;
+      assert(sqlite3_prepare_v2(ldb, kSafariLocalStorageSql, -1, &lst, nullptr) == SQLITE_OK);
+      while (sqlite3_step(lst) == SQLITE_ROW) {
+        const unsigned char* ktxt = sqlite3_column_text(lst, 0);
+        const void* vblob = sqlite3_column_blob(lst, 1);
+        const int vlen = sqlite3_column_bytes(lst, 1);
+        assert(ktxt != nullptr && vlen >= 0);
+        const std::string_view key_sv(reinterpret_cast<const char*>(ktxt));
+        const std::string_view val_sv(vblob ? static_cast<const char*>(vblob) : "", static_cast<size_t>(vlen));
+        LocalStorageEntry entry;
+        assert(DecodeSafariLsEntry(key_sv, val_sv, entry));
+        raw_ls[orig.origin].push_back(std::move(entry));
+      }
+      sqlite3_finalize(lst);
+      sqlite3_close(ldb);
+    }
+    assert(ls_tally.sites_third_party_skipped == 1);
+    assert(ls_tally.sites_skipped_scheme == 1);
+    const std::vector<LocalStorageSite> sites = FilterLocalStorageSites(std::move(raw_ls), {}, ls_tally);
+    assert(sites.size() == 2);
+    assert(sites[0].serialized_key == "http://local.example:8080" && sites[0].entries.size() == 1);
+    assert(sites[1].serialized_key == "https://example.com" && sites[1].entries.size() == 2);
+  }
 }
 #endif
 
@@ -341,6 +635,9 @@ void TestSyntheticFixturesOnMac() {
 int main() {
   TestBookmarkTreeParsing();
   TestHistoryTimeAndStatusPolicy();
+  TestBinaryCookiesPolicy();
+  TestLocalStorageOriginAndEntryPolicy();
+  TestSafariSelectionFilter();
 #if defined(__APPLE__)
   TestSyntheticFixturesOnMac();
 #endif

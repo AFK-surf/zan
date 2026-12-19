@@ -208,10 +208,14 @@ fn arc_say(store : SidebarStore, key : String, word : String) -> Unit {
 ///| present), with Zen adding Spaces & Tabs and Favorites when present; non-Arc Chromium shows Chromium-common kinds.
 fn arc_kinds_for_source(a : ArcImport) -> Array[(String, String, String)] {
   if a.source_family == "safari" {
-    return [
+    let out : Array[(String, String, String)] = [
       ("bookmarks", "Bookmarks", shell_ui::ICON_BOOKMARK),
       ("history", "History", shell_ui::ICON_CLOCK),
     ]
+    if a.held.cookies > 0 || a.local_storage_available || a.cookies_error != "" || a.local_storage_error != "" {
+      out.push(("cookies", "Site Data", shell_ui::ICON_GLOBE))
+    }
+    return out
   }
   if a.source_family == "firefox" {
     let out : Array[(String, String, String)] = []
@@ -265,7 +269,7 @@ fn arc_kinds_for_source(a : ArcImport) -> Array[(String, String, String)] {
 
 fn arc_kind_allowed(has_arc_data : Bool, family : String, source_id : String, key : String) -> Bool {
   if has_arc_data { return key != "openTabs" }
-  if family == "safari" { return key == "bookmarks" || key == "history" }
+  if family == "safari" { return key == "bookmarks" || key == "history" || key == "cookies" }
   if family == "firefox" {
     if source_id == "zen" && (key == "spaces" || key == "favorites") { return true }
     return key == "bookmarks" || key == "history" || key == "openTabs" || key == "passwords" || key == "cookies"

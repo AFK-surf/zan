@@ -28,6 +28,7 @@
 #include "chrome/browser/ui/zan/zan_arc_import_cookies.h"
 #include "chrome/browser/ui/zan/zan_arc_import_extra.h"
 #include "chrome/browser/ui/zan/zan_arc_import_firefox.h"
+#include "chrome/browser/ui/zan/zan_arc_import_safari.h"
 #include "chrome/browser/ui/zan/zan_arc_import_localstorage.h"
 #include "chrome/browser/ui/zan/zan_arc_import_passwords_policy.h"
 #include "components/keyed_service/core/service_access_type.h"
@@ -228,6 +229,10 @@ std::unique_ptr<ZanArcImport::SecretsBundle> ReadSecrets(const arc::BrowserSourc
   if (arc::IsFirefoxFamily(*source)) {
     if (want_passwords) bundle->logins = ReadFirefoxLogins(root, profile_dir);
     if (want_cookies) bundle->cookies = ReadFirefoxCookies(root, profile_dir);
+    return bundle;
+  }
+  if (arc::IsSafariFamily(*source)) {
+    if (want_cookies) bundle->cookies = ReadSafariCookies(root);
     return bundle;
   }
   const base::FilePath user_data = SourceUserDataDir(*source, root);

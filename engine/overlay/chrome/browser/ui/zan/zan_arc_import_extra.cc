@@ -39,6 +39,7 @@
 #include "chrome/browser/ui/zan/zan_arc_import_open_tabs.h"
 #include "chrome/browser/ui/zan/zan_arc_import_passwords.h"
 #include "chrome/browser/ui/zan/zan_arc_import_safari.h"
+#include "chrome/browser/ui/zan/zan_arc_import_safari_policy.h"
 #include "chrome/browser/ui/zan/zan_arc_import_site_permissions.h"
 #include "chrome/browser/ui/zan/zan_shared_store.h"
 #include "components/history/core/browser/history_backend.h"
@@ -363,7 +364,8 @@ base::DictValue ReadArcExtras(const arc::BrowserSource& source,
                               const base::FilePath& root,
                               const std::string& profile_dir,
                               bool quiet,
-                              std::map<std::string, base::FilePath>* ext_profiles_out) {
+                              std::map<std::string, base::FilePath>* ext_profiles_out,
+                              bool safari_bookmarks_denied) {
   if (arc::IsFirefoxFamily(source)) {
     const FirefoxHistoryScan hist = CountFirefoxHistory(root, profile_dir, NowUs());
     const FirefoxPasswordsScan pw = CountFirefoxPasswords(root, profile_dir);
@@ -394,15 +396,25 @@ base::DictValue ReadArcExtras(const arc::BrowserSource& source,
   }
   if (arc::IsSafariFamily(source)) {
     const SafariHistoryScan hist = CountSafariHistory(root, NowUs());
+    // Conservative macOS 14+ App Data protection guard (not verified on a real macOS host without FDA):
+    // touching `~/Library/Containers/com.apple.Safari/...` without Full Disk Access can trigger a system
+    // App Data prompt on every quiet NTP probe or ungranted scan. Only read the container once
+    // `~/Library/Safari` Bookmarks and History are confirmed readable in a non-quiet scan.
+    const bool read_container =
+        arc::SafariMayReadContainer(quiet, safari_bookmarks_denied, hist.permission_denied);
+    const CookieScanSummary cookies = read_container ? CountSafariCookies(root, NowUs()) : CookieScanSummary{};
+    const LocalStorageScanSummary ls = read_container ? ProbeSafariLocalStorage(root) : LocalStorageScanSummary{};
     base::DictValue result;
     if (!hist.error.empty()) result.Set("historyError", hist.error);
     result.Set("historyEstimated", true);
     result.Set("history", hist.count);
     result.Set("passwords", 0);
     result.Set("passwordsAvailable", false);
-    result.Set("cookies", 0);
-    result.Set("cookiesAvailable", false);
-    result.Set("localStorageAvailable", false);
+    result.Set("cookies", cookies.count);
+    result.Set("cookiesAvailable", cookies.count > 0);
+    if (!cookies.error.empty()) result.Set("cookiesError", cookies.error);
+    result.Set("localStorageAvailable", ls.available);
+    if (!ls.error.empty()) result.Set("localStorageError", ls.error);
     result.Set("indexedDbAvailable", false);
     result.Set("sitePermissions", 0);
     result.Set("extensions", base::ListValue());
