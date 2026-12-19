@@ -1035,6 +1035,64 @@ class NativeCI(unittest.TestCase):
         # The real repo must currently have 0 unregistered contrast_faults() filters.
         self.assertEqual(check_contrast_workarounds.find_violations(SCRIPTS.parents[1]), [])
 
+    @staticmethod
+    def _extract_job_block(workflow_text: str, job_id: str) -> str:
+        marker = f"\n  {job_id}:\n"
+        idx = workflow_text.find(marker)
+        if idx < 0:
+            return ""
+        rest = workflow_text[idx + 1:]
+        lines = rest.splitlines(keepends=True)
+        out = [lines[0]]
+        for line in lines[1:]:
+            if line.startswith("  ") and not line.startswith("    ") and not line.lstrip().startswith("#") and ":" in line:
+                break
+            out.append(line)
+        return "".join(out)
+
+    def test_macos_spotlight_and_windows_defender_guards(self):
+        repo_root = SCRIPTS.parents[1]
+        workflows = repo_root / ".github" / "workflows"
+
+        # Every macOS job across ci.yml, browser-desktops.yml, and release.yml must disable Spotlight.
+        macos_jobs = (
+            ("ci.yml", "native-ui"),
+            ("browser-desktops.yml", "desktop"),
+            ("release.yml", "macos-arm64"),
+        )
+        for wf_name, job_id in macos_jobs:
+            block = self._extract_job_block((workflows / wf_name).read_text(encoding="utf-8"), job_id)
+            self.assertTrue(block, f"missing job {job_id} in {wf_name}")
+            self.assertIn("sudo mdutil -a -i off >/dev/null 2>&1 || true", block, f"{wf_name}:{job_id}")
+            self.assertIn('touch "$RUNNER_TEMP/.metadata_never_index" 2>/dev/null || true', block, f"{wf_name}:{job_id}")
+            self.assertLess(block.index("mdutil -a -i off"), block.index("actions/checkout@v4"), f"{wf_name}:{job_id}")
+
+        # Build/unit-test Windows CI jobs disable Defender RTP with a bounded wait; real installer jobs keep runner default.
+        win_jobs = (
+            ("ci.yml", "updater-win"),
+            ("ci.yml", "native-ui-win"),
+            ("browser-desktops.yml", "desktop"),
+        )
+        for wf_name, job_id in win_jobs:
+            block = self._extract_job_block((workflows / wf_name).read_text(encoding="utf-8"), job_id)
+            self.assertTrue(block, f"missing job {job_id} in {wf_name}")
+            self.assertIn("Set-MpPreference -DisableRealtimeMonitoring $true", block, f"{wf_name}:{job_id}")
+            self.assertIn("Add-MpPreference -ExclusionPath $paths", block, f"{wf_name}:{job_id}")
+            self.assertIn("WaitOne(12000)", block, f"{wf_name}:{job_id}")
+            self.assertLess(block.index("DisableRealtimeMonitoring"), block.index("actions/checkout@v4"), f"{wf_name}:{job_id}")
+
+        desktop_block = self._extract_job_block((workflows / "browser-desktops.yml").read_text(encoding="utf-8"), "desktop")
+        self.assertIn("if: runner.os == 'Windows' && inputs.version == ''", desktop_block)
+        first_step = desktop_block.split("steps:\n", 1)[1].split("\n      - ", 1)[0]
+        self.assertIn("JOB_START_EPOCH=", first_step)
+        self.assertNotIn("if:", first_step)
+
+        ci_text = (workflows / "ci.yml").read_text(encoding="utf-8")
+        for installer_job in ("updater-win-sfx", "win-installer-smoke"):
+            block = self._extract_job_block(ci_text, installer_job)
+            self.assertTrue(block, f"missing job {installer_job} in ci.yml")
+            self.assertNotIn("DisableRealtimeMonitoring", block, f"ci.yml:{installer_job} must keep runner default Defender")
+
 
 if __name__ == "__main__":
     unittest.main()

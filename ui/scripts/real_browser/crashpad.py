@@ -39,7 +39,8 @@ def verify_handler(pid, profile):
     root = psutil.Process(pid)
     expected = (profile / "Crashpad").resolve()
     deadline = time.monotonic() + 12
-    while root.is_running() and time.monotonic() < deadline:
+    step = 0.025
+    while root.is_running() and (now := time.monotonic()) < deadline:
         owned = {p.pid for p in root.children(recursive=True)}
         for proc in psutil.process_iter(["name"]):
             # macOS lets the crash handler detach. Its unique database path and
@@ -61,7 +62,8 @@ def verify_handler(pid, profile):
                 return proc
             if descendant:
                 raise RuntimeError(f"Crashpad database outside fixture: {database}")
-        time.sleep(.1)
+        time.sleep(min(step, deadline - now))
+        step = min(step * 1.5, 0.1)
     raise RuntimeError(f"No live Crashpad handler with --database={expected}")
 
 

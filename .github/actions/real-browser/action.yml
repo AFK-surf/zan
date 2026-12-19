@@ -17,7 +17,7 @@ runs:
       run: |
         set -euo pipefail
         install_requirements() {
-          python -m pip install --disable-pip-version-check -r ui/scripts/real_browser/requirements.txt
+          python -m pip install --disable-pip-version-check --no-compile --no-warn-script-location -r ui/scripts/real_browser/requirements.txt
         }
         if [[ -n "$VERSION" ]]; then
           install_requirements

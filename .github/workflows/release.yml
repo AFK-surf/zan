@@ -205,10 +205,13 @@ jobs:
       ZAN_VERSION: ${{ needs.resolve-version.outputs.version }}
       ZAN_R2_TOKEN: ${{ secrets.ZAN_R2_TOKEN }}
     steps:
-      - name: Record job start
+      - name: Record job start & disable Spotlight
         timeout-minutes: 1
         shell: bash
-        run: echo "JOB_START_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
+        run: |
+          echo "JOB_START_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
+          sudo mdutil -a -i off >/dev/null 2>&1 || true
+          touch "$RUNNER_TEMP/.metadata_never_index" 2>/dev/null || true
 
       - uses: actions/checkout@v4
         timeout-minutes: 3

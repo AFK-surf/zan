@@ -10,6 +10,7 @@ REAL_BROWSER_DIR = Path(__file__).resolve().parent / "real_browser"
 sys.path.insert(0, str(REAL_BROWSER_DIR))
 
 with mock.patch.dict(sys.modules, {"websocket": mock.MagicMock(), "psutil": mock.MagicMock()}):
+    import crashpad
     import profiles
 
 
@@ -200,6 +201,70 @@ class LocalStateOverlapOrderTest(unittest.TestCase):
         self.assertLess(events.index("check_tabs"), events.index(f"profile_id:{profiles.NAME}"))
         self.assertIn("rename:Profile 1", events)
         self.assertIn("delete:Profile 1", events)
+
+
+class BoundedPollBackoffTest(unittest.TestCase):
+    """Positive condition polls use 25ms->100ms bounded backoff without shortening timeouts."""
+
+    def test_until_backs_off_from_25ms_to_100ms_and_never_overshoots_deadline(self):
+        sleeps = []
+        now = [0.0]
+
+        def fake_monotonic():
+            return now[0]
+
+        def fake_sleep(dt):
+            sleeps.append(round(dt, 6))
+            now[0] += dt
+
+        attempts = [0]
+
+        def ready_on_seventh():
+            attempts[0] += 1
+            return "ok" if attempts[0] == 7 else None
+
+        with mock.patch.object(profiles.time, "monotonic", fake_monotonic), \
+                mock.patch.object(profiles.time, "sleep", fake_sleep):
+            self.assertEqual(profiles.until("demo", ready_on_seventh, seconds=15), "ok")
+
+        self.assertEqual(sleeps, [0.025, 0.0375, 0.05625, 0.084375, 0.1, 0.1])
+
+        # Clamps final sleep to remaining deadline instead of overshooting.
+        sleeps.clear()
+        now[0] = 0.0
+        with mock.patch.object(profiles.time, "monotonic", fake_monotonic), \
+                mock.patch.object(profiles.time, "sleep", fake_sleep):
+            with self.assertRaisesRegex(RuntimeError, "short"):
+                profiles.until("short", lambda: None, seconds=0.05)
+        self.assertEqual(sleeps, [0.025, 0.025])
+        self.assertAlmostEqual(now[0], 0.05, places=6)
+
+    def test_verify_handler_backs_off_and_preserves_12s_deadline(self):
+        sleeps = []
+        now = [0.0]
+
+        def fake_monotonic():
+            return now[0]
+
+        def fake_sleep(dt):
+            sleeps.append(round(dt, 6))
+            now[0] += dt
+
+        root = mock.MagicMock()
+        root.is_running.return_value = True
+        root.children.return_value = []
+        root.create_time.return_value = 1.0
+
+        with tempfile.TemporaryDirectory() as raw, \
+                mock.patch.object(crashpad.psutil, "Process", return_value=root), \
+                mock.patch.object(crashpad.psutil, "process_iter", return_value=[]), \
+                mock.patch.object(crashpad.time, "monotonic", fake_monotonic), \
+                mock.patch.object(crashpad.time, "sleep", fake_sleep):
+            with self.assertRaisesRegex(RuntimeError, "No live Crashpad handler"):
+                crashpad.verify_handler(1234, Path(raw))
+
+        self.assertEqual(sleeps[:6], [0.025, 0.0375, 0.05625, 0.084375, 0.1, 0.1])
+        self.assertAlmostEqual(now[0], 12.0, places=6)
 
 
 if __name__ == "__main__":
