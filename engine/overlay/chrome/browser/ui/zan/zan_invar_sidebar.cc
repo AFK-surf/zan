@@ -1,4 +1,5 @@
 #include "chrome/browser/ui/zan/zan_invar_sidebar.h"
+#include "ui/compositor/compositor.h"
 
 #include <algorithm>
 #include <array>
@@ -7727,6 +7728,15 @@ void ZanInvarSidebar::CancelActiveTabDrag(bool immediate, bool async_hide) {
   active_drag_state_.last_zone = zan::WebViewDragZone::kSidebar;
   active_drag_state_.target_window_id.clear();
   active_drag_state_.target_window_title.clear();
+  active_drag_state_.has_posted_drop_side = false;
+  active_drag_state_.last_posted_drop_side.reset();
+  active_drag_state_.has_cached_card_meta = false;
+  active_drag_state_.window_query_cache = {};
+  active_drag_state_.cached_occluded_by_other = false;
+  active_drag_state_.cached_other_window.reset();
+  drag_move_flush_timer_.Stop();
+  FlushSupersededDragMoveReply(
+      drag_move_coalescer_.ConsumePendingForImmediatePhase());
   ++active_drag_state_.seq;
   ++split_drop_target_post_seq_;
   PostDragCard(std::nullopt, base::DictValue());
@@ -7743,16 +7753,89 @@ void ZanInvarSidebar::CancelActiveTabDrag(bool immediate, bool async_hide) {
 
 void ZanInvarSidebar::CollectOtherWindowsForDrag(
     const gfx::Point& cursor,
-    WebViewDragZoneInput& input) const {
+    WebViewDragZoneInput& input) {
   auto* screen = display::Screen::Get();
   if (!screen) return;
+
+  // Cheap in-process pre-filter (zero WindowServer IPC): list all visible
+  // non-minimized in-process top-level browser windows and owned popups,
+  // excluding self and our follow drag card.
+  const gfx::NativeWindow card_win =
+      drag_card_ ? drag_card_->GetNativeWindow() : gfx::NativeWindow();
+  BrowserWindowInterface* source_browser = GetActiveBrowser();
+  std::vector<zan::DragWindowCandidate> candidates;
+  if (auto* collection = GlobalBrowserCollection::GetInstance()) {
+    collection->ForEach(
+        [&](BrowserWindowInterface* b) {
+          if (!b || !b->GetWindow()) return true;
+          const bool is_self = (b == browser_ || b == source_browser ||
+                                FindSidebarForBrowser(b) == this);
+          BrowserView* bv = BrowserView::GetBrowserViewForBrowser(b);
+          views::Widget* w = bv ? bv->GetWidget() : nullptr;
+          const bool visible =
+              w ? (!w->IsClosed() && w->IsVisible()) : b->GetWindow()->IsVisible();
+          const bool minimized =
+              w ? w->IsMinimized() : b->GetWindow()->IsMinimized();
+          const gfx::Rect bounds =
+              w ? w->GetWindowBoundsInScreen() : b->GetWindow()->GetBounds();
+          candidates.push_back({
+              .id = reinterpret_cast<uint64_t>(b),
+              .bounds = ToWebViewDragRect(bounds),
+              .is_self = is_self,
+              .is_drag_card = false,
+              .visible = visible,
+              .minimized = minimized,
+          });
+          return true;
+        },
+        BrowserCollection::Order::kActivation);
+  }
+  if (views::Widget* self_w =
+          host_view_ && host_view_->GetWidget()
+              ? host_view_->GetWidget()->GetTopLevelWidget()
+              : nullptr) {
+    const views::Widget::Widgets owned =
+        views::Widget::GetAllOwnedWidgets(self_w->GetNativeView());
+    for (views::Widget* ow : owned) {
+      if (!ow || ow == self_w || ow->IsClosed()) continue;
+      const bool is_card = card_win && ow->GetNativeWindow() == card_win;
+      candidates.push_back({
+          .id = reinterpret_cast<uint64_t>(ow) | 1ull,
+          .bounds = ToWebViewDragRect(ow->GetWindowBoundsInScreen()),
+          .is_self = false,
+          .is_drag_card = is_card,
+          .visible = ow->IsVisible(),
+          .minimized = ow->IsMinimized(),
+      });
+    }
+  }
+
+  const zan::DragWindowQueryDecision decision =
+      zan::EvaluateNativeWindowQueryNeed(
+          input.cursor_screen, input.browser_client_screen,
+          input.sidebar_screen, candidates,
+          active_drag_state_.window_query_cache);
+  if (!decision.need_native_query) {
+    if (decision.use_cached_result) {
+      input.occluded_by_other_local_window =
+          active_drag_state_.cached_occluded_by_other;
+      if (active_drag_state_.cached_other_window.has_value()) {
+        input.other_windows.push_back(*active_drag_state_.cached_other_window);
+      }
+    }
+    return;
+  }
+
+  // Save cache key; populate cached result before returning.
+  active_drag_state_.window_query_cache.valid = true;
+  active_drag_state_.window_query_cache.key = decision.key;
+  active_drag_state_.cached_occluded_by_other = false;
+  active_drag_state_.cached_other_window.reset();
 
   // Activation order is not stacking order. Ask the same native window
   // finder used by Chromium tab dragging, excluding only our follow card.
   std::set<gfx::NativeWindow> ignore;
-  if (drag_card_) {
-    if (auto popup = drag_card_->GetNativeWindow()) ignore.insert(popup);
-  }
+  if (card_win) ignore.insert(card_win);
   const auto top = screen->GetLocalProcessWindowAtPoint(cursor, ignore);
   if (!top) return;
   BrowserWindowInterface* hit =
@@ -7763,11 +7846,13 @@ void ZanInvarSidebar::CollectOtherWindowsForDrag(
   // An unknown local popup, DevTools, or an ineligible destination blocks
   // both a drop through to our page and a tear-off onto the desktop.
   input.occluded_by_other_local_window = true;
+  active_drag_state_.cached_occluded_by_other = true;
   if (!hit) return;
   ZanInvarSidebar* dest = FindSidebarForBrowser(hit);
   if (!dest) return;
   if (dest == this) {
     input.occluded_by_other_local_window = false;
+    active_drag_state_.cached_occluded_by_other = false;
     return;
   }
 
@@ -7818,8 +7903,11 @@ void ZanInvarSidebar::CollectOtherWindowsForDrag(
        !sidebar_bounds.Contains(input.cursor_screen))) {
     return;
   }
-  input.other_windows.push_back(
-      {dest->window_id(), NormalizeOtherWindowTitle(title), bounds, sidebar_bounds});
+  zan::WebViewDragOtherWindow other{
+      dest->window_id(), NormalizeOtherWindowTitle(title), bounds, sidebar_bounds};
+  active_drag_state_.cached_other_window = other;
+  active_drag_state_.cached_occluded_by_other = false;
+  input.other_windows.push_back(std::move(other));
   input.occluded_by_other_local_window = false;
 }
 
@@ -7849,6 +7937,48 @@ void ZanInvarSidebar::HandleTabDragUpdate(TabStripModel* model,
   }
   const int tab_id = *tab_id_opt;
 
+  if (phase == "move") {
+    const int64_t now_us =
+        base::TimeTicks::Now().since_origin().InMicroseconds();
+    const zan::DragMoveCoalesceResult cr =
+        drag_move_coalescer_.OnMoveArrived(
+            now_us, GetDragFrameIntervalUs(),
+            {.tab_id = tab_id,
+             .reply_surface_id = reply_surface_id,
+             .req_id = req_id});
+    FlushSupersededDragMoveReply(cr.superseded_pending);
+    if (cr.action == zan::DragMoveCoalesceAction::kDeferToFrameBoundary) {
+      drag_move_flush_timer_.Start(
+          FROM_HERE, base::Microseconds(cr.flush_delay_us),
+          base::BindOnce(&ZanInvarSidebar::OnDragMoveFrameFlush,
+                         weak_factory_.GetWeakPtr()));
+      return;
+    }
+    if (cr.action == zan::DragMoveCoalesceAction::kReplacePending) {
+      return;
+    }
+    drag_move_flush_timer_.Stop();
+    ProcessTabDragMove(model, tab_id, reply_surface_id, req_id);
+    return;
+  }
+  drag_move_flush_timer_.Stop();
+  FlushSupersededDragMoveReply(
+      drag_move_coalescer_.ConsumePendingForImmediatePhase());
+  ExecuteTabDragUpdate(model, phase, tab_id, reply_surface_id, req_id);
+}
+
+void ZanInvarSidebar::ProcessTabDragMove(TabStripModel* model,
+                                         int tab_id,
+                                         int32_t reply_surface_id,
+                                         uint64_t req_id) {
+  ExecuteTabDragUpdate(model, "move", tab_id, reply_surface_id, req_id);
+}
+
+void ZanInvarSidebar::ExecuteTabDragUpdate(TabStripModel* model,
+                                           std::string_view phase,
+                                           int tab_id,
+                                           int32_t reply_surface_id,
+                                           uint64_t req_id) {
   auto* screen = display::Screen::Get();
   if (!screen) {
     CancelActiveTabDrag(/*immediate=*/true, /*async_hide=*/true);
@@ -7914,6 +8044,10 @@ void ZanInvarSidebar::HandleTabDragUpdate(TabStripModel* model,
   zone_in.can_split_with_active = can_split;
   zone_in.source_is_active = tab_id == active_tab_id;
   zone_in.can_detach_to_new_window = can_detach;
+  if (phase == "drop") {
+    // Always query live window stacking order at release time.
+    active_drag_state_.window_query_cache.valid = false;
+  }
   CollectOtherWindowsForDrag(cursor, zone_in);
   const zan::WebViewDragZoneResult zone_res = zan::PlanWebViewDragZone(zone_in);
   const std::string zone_str(zan::WebViewDragZoneToString(zone_res.zone));
@@ -7987,30 +8121,63 @@ void ZanInvarSidebar::HandleTabDragUpdate(TabStripModel* model,
   active_drag_state_.target_window_title = zone_res.target_window_title;
   ++active_drag_state_.seq;
 
+  std::optional<zan::SplitDropTargetSide> desired_side;
   if (zan::ShouldShowNativeDropTarget(zone_res.zone, /*active=*/true)) {
-    const auto side =
+    desired_side =
         zone_res.zone == zan::WebViewDragZone::kWebViewLeft
             ? zan::SplitDropTargetSide::kLeft
             : (zone_res.zone == zan::WebViewDragZone::kWebViewRight
                    ? zan::SplitDropTargetSide::kRight
                    : zan::SplitDropTargetSide::kCenter);
-    PostSplitDropTargetUpdate(side, /*suppress_animation=*/false);
-  } else {
-    PostSplitDropTargetUpdate(std::nullopt, /*suppress_animation=*/false);
+  }
+  if (!active_drag_state_.has_posted_drop_side ||
+      active_drag_state_.last_posted_drop_side != desired_side) {
+    active_drag_state_.has_posted_drop_side = true;
+    active_drag_state_.last_posted_drop_side = desired_side;
+    PostSplitDropTargetUpdate(desired_side, /*suppress_animation=*/false);
   }
   if (zone_res.zone == zan::WebViewDragZone::kSidebar) {
-    PostDragCard(std::nullopt, base::DictValue());
+    if (active_drag_state_.cursor.has_value()) {
+      PostDragCard(std::nullopt, base::DictValue());
+    }
   } else {
-    base::DictValue card;
-    card.Set("title", base::UTF16ToUTF8(source->GetTitle()));
-    card.Set("url", source->GetVisibleURL().spec());
-    card.Set("zone", zone_str);
-    card.Set("targetWindowId", zone_res.target_window_id);
-    card.Set("targetWindowTitle", zone_res.target_window_title);
-    card.Set("iconScope", GetFaviconScopeKey());
-    card.Set("dark", IsHostDark(host_bv));
-    card.Set("sideways", zan::DragCardIsLandscape(zone_res.zone));
-    PostDragCard(cursor, std::move(card));
+    const std::string title = base::UTF16ToUTF8(source->GetTitle());
+    const std::string url = source->GetVisibleURL().spec();
+    const bool dark = IsHostDark(host_bv);
+    const bool meta_same =
+        active_drag_state_.has_cached_card_meta &&
+        !active_drag_state_.card.empty() &&
+        active_drag_state_.cached_card_zone == zone_res.zone &&
+        active_drag_state_.cached_card_target_win_id == zone_res.target_window_id &&
+        active_drag_state_.cached_card_target_win_title == zone_res.target_window_title &&
+        active_drag_state_.cached_card_title == title &&
+        active_drag_state_.cached_card_url == url &&
+        active_drag_state_.cached_card_dark == dark;
+    if (meta_same) {
+      active_drag_state_.cursor = cursor;
+      base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
+          FROM_HERE,
+          base::BindOnce(&ZanInvarSidebar::ApplyPostedDragCard,
+                         weak_factory_.GetWeakPtr(), ++drag_card_post_seq_));
+    } else {
+      active_drag_state_.has_cached_card_meta = true;
+      active_drag_state_.cached_card_zone = zone_res.zone;
+      active_drag_state_.cached_card_target_win_id = zone_res.target_window_id;
+      active_drag_state_.cached_card_target_win_title = zone_res.target_window_title;
+      active_drag_state_.cached_card_title = title;
+      active_drag_state_.cached_card_url = url;
+      active_drag_state_.cached_card_dark = dark;
+      base::DictValue card;
+      card.Set("title", title);
+      card.Set("url", url);
+      card.Set("zone", zone_str);
+      card.Set("targetWindowId", zone_res.target_window_id);
+      card.Set("targetWindowTitle", zone_res.target_window_title);
+      card.Set("iconScope", GetFaviconScopeKey());
+      card.Set("dark", dark);
+      card.Set("sideways", zan::DragCardIsLandscape(zone_res.zone));
+      PostDragCard(cursor, std::move(card));
+    }
   }
 
   base::DictValue res;
@@ -8018,8 +8185,46 @@ void ZanInvarSidebar::HandleTabDragUpdate(TabStripModel* model,
   res.Set("targetWindowId", zone_res.target_window_id);
   res.Set("targetWindowTitle", zone_res.target_window_title);
   res.Set("canSplit", can_split); res.Set("canDetach", can_detach);
+  last_drag_move_reply_ = res.Clone();
   Reply(reply_surface_id, req_id, true, base::Value(std::move(res)));
 }
+
+int64_t ZanInvarSidebar::GetDragFrameIntervalUs() const {
+  if (host_view_ && host_view_->GetWidget() &&
+      host_view_->GetWidget()->GetCompositor()) {
+    return zan::ClampDragFrameIntervalUs(
+        host_view_->GetWidget()->GetCompositor()->refresh_rate());
+  }
+  return 16667;
+}
+
+void ZanInvarSidebar::FlushSupersededDragMoveReply(
+    std::optional<zan::PendingDragMoveRequest> req) {
+  if (!req.has_value()) return;
+  base::DictValue res = last_drag_move_reply_.empty()
+                            ? base::DictValue()
+                            : last_drag_move_reply_.Clone();
+  if (res.empty()) {
+    res.Set("ok", true);
+    res.Set("zone", zan::WebViewDragZoneToString(active_drag_state_.last_zone));
+  }
+  Reply(req->reply_surface_id, req->req_id, true, base::Value(std::move(res)));
+}
+
+void ZanInvarSidebar::OnDragMoveFrameFlush() {
+  const int64_t now_us =
+      base::TimeTicks::Now().since_origin().InMicroseconds();
+  auto req = drag_move_coalescer_.OnFrameBoundaryFlush(now_us);
+  if (!req.has_value()) return;
+  BrowserWindowInterface* b = GetActiveBrowser();
+  TabStripModel* model = b ? b->GetTabStripModel() : nullptr;
+  if (!model) {
+    FlushSupersededDragMoveReply(req);
+    return;
+  }
+  ProcessTabDragMove(model, req->tab_id, req->reply_surface_id, req->req_id);
+}
+
 
 void ZanInvarSidebar::PlaceTornOffWindow(
     const base::DictValue& params,

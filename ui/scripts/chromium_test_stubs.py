@@ -164,6 +164,8 @@ struct DictValue {
   std::optional<bool> FindBool(const std::string& k) const;
   std::optional<int> FindInt(const std::string& k) const;
   std::optional<double> FindDouble(const std::string& k) const;
+  bool empty() const { return m.empty(); }
+  DictValue Clone() const { return *this; }
   void Set(const std::string& k, Value v);
 };
 
@@ -175,6 +177,7 @@ struct Value {
   Value(bool b) : v(b) {}
   Value(std::string s) : v(std::move(s)) {}
   Value(const char* s) : v(std::string(s)) {}
+  Value(std::string_view s) : v(std::string(s)) {}
   Value(DictValue d) : v(std::move(d)) {}
   Value(ListValue l) : v(std::move(l)) {}
   bool is_none() const { return std::holds_alternative<std::monostate>(v); }

@@ -38,6 +38,7 @@
 #include "chrome/browser/ui/zan/zan_tab_tearoff_policy.h"
 #include "chrome/browser/ui/zan/zan_toast_policy.h"
 #include "chrome/browser/ui/zan/zan_updater_policy.h"
+#include "chrome/browser/ui/zan/zan_tab_drag_perf_policy.h"
 #include "chrome/browser/ui/zan/zan_webview_drag_policy.h"
 #include "chrome/browser/ui/zan/zan_win_layout_policy.h"
 #include "chrome/common/chrome_version.h"
@@ -431,6 +432,19 @@ class ZanInvarSidebar : public TabStripModelObserver,
                            const base::DictValue& params,
                            int32_t reply_surface_id,
                            uint64_t req_id);
+  void ExecuteTabDragUpdate(TabStripModel* model,
+                            std::string_view phase,
+                            int tab_id,
+                            int32_t reply_surface_id,
+                            uint64_t req_id);
+  void ProcessTabDragMove(TabStripModel* model,
+                          int tab_id,
+                          int32_t reply_surface_id,
+                          uint64_t req_id);
+  void OnDragMoveFrameFlush();
+  void FlushSupersededDragMoveReply(
+      std::optional<zan::PendingDragMoveRequest> req);
+  int64_t GetDragFrameIntervalUs() const;
   void PostSplitDropTargetUpdate(std::optional<zan::SplitDropTargetSide> side,
                                  bool suppress_animation);
   // A tab let go outside the window (`dropX`/`dropY`): its new window there.
@@ -449,7 +463,7 @@ class ZanInvarSidebar : public TabStripModelObserver,
       std::optional<zan::SplitDropTargetSide> side,
       bool suppress_animation);
   void CollectOtherWindowsForDrag(const gfx::Point& cursor,
-                                  WebViewDragZoneInput& input) const;
+                                  WebViewDragZoneInput& input);
   void NotifyOtherSidebarsWindowListChanged(Profile* profile,
                                             bool exclude_self = true);
   zan::TabBatchView BuildTabBatchView(TabStripModel* model) const;
@@ -588,12 +602,29 @@ class ZanInvarSidebar : public TabStripModelObserver,
     // shows drop_target_view_ (never dereferenced; safe across Profile switch).
     RAW_PTR_EXCLUSION const BrowserWindowInterface* drop_target_browser =
         nullptr;
+    // Redundancy suppression state (reset on CancelActiveTabDrag).
+    bool has_posted_drop_side = false;
+    std::optional<zan::SplitDropTargetSide> last_posted_drop_side;
+    bool has_cached_card_meta = false;
+    zan::WebViewDragZone cached_card_zone = zan::WebViewDragZone::kSidebar;
+    std::string cached_card_target_win_id;
+    std::string cached_card_target_win_title;
+    std::string cached_card_title;
+    std::string cached_card_url;
+    bool cached_card_dark = false;
+    // Native window query candidate-set cache (reset on CancelActiveTabDrag).
+    zan::DragWindowQueryCacheState window_query_cache;
+    bool cached_occluded_by_other = false;
+    std::optional<zan::WebViewDragOtherWindow> cached_other_window;
   };
 
   ActiveWebViewDragState active_drag_state_;
   uint64_t split_drop_target_post_seq_ = 0;
   std::unique_ptr<ZanDragCardWidget> drag_card_;
   uint64_t drag_card_post_seq_ = 0;
+  zan::TabDragMoveCoalescer drag_move_coalescer_;
+  base::OneShotTimer drag_move_flush_timer_;
+  base::DictValue last_drag_move_reply_;
 
   base::CallbackListSubscription session_restored_subscription_;
   std::string active_space_id_;
