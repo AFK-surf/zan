@@ -11,6 +11,8 @@ import sys
 import tempfile
 import time
 
+from cpp_host_harness import CAS_DIR_ENV, cas_build
+
 DEFAULT_CDB_PATH = r"C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\cdb.exe"
 DUMPBIN_TOKENS = ("entry point", "subsystem", "characteristics")
 
@@ -171,26 +173,32 @@ def _run_lane_a(
     if on_pion_done is not None:
         on_pion_done()
 
-    # 5. Compile win_embed_smoke.exe with exact original flags
-    rc, out = _timed_step(
-        timings, "win_embed_smoke.c",
-        [
-            cc,
-            "-O2",
-            "-Iengine/overlay/chrome/browser/ui/zan",
-            "ui/scripts/win_embed_smoke.c",
-            "-lgdi32",
-            "-luser32",
-            "-lole32",
-            "-loleaut32",
-            "-luuid",
-            "-Wl,/STACK:16777216",
-            "-o",
-            smoke_rel,
-        ],
-        env=clean_env,
-        cwd=cwd,
-    )
+    # 5. Compile win_embed_smoke.exe with exact original flags (reuse ZAN_CPP_CAS_DIR when configured)
+    smoke_cmd = [
+        cc,
+        "-O2",
+        "-Iengine/overlay/chrome/browser/ui/zan",
+        "ui/scripts/win_embed_smoke.c",
+        "-lgdi32",
+        "-luser32",
+        "-lole32",
+        "-loleaut32",
+        "-luuid",
+        "-Wl,/STACK:16777216",
+        "-o",
+        smoke_rel,
+    ]
+    if base_env.get(CAS_DIR_ENV) and os.environ.get(CAS_DIR_ENV) == base_env.get(CAS_DIR_ENV):
+        smoke_started = time.monotonic()
+        rc, out, _ = cas_build(
+            smoke_cmd,
+            os.path.join(work_root, smoke_rel),
+            work=cwd,
+            run=lambda cmd: _run_step(cmd, env=clean_env, cwd=cwd),
+        )
+        timings.append(f"win_embed_smoke.c {time.monotonic() - smoke_started:.1f}s")
+    else:
+        rc, out = _timed_step(timings, "win_embed_smoke.c", smoke_cmd, env=clean_env, cwd=cwd)
     chunks.append(out)
     if rc != 0:
         return rc, "".join(chunks), time.monotonic() - started
@@ -250,7 +258,7 @@ def run_lane_b(
     """Offline Windows C++20 and Python test harness lane."""
     started = time.monotonic()
     set_vars = {
-        "ZAN_WIN_TEST_WORKERS": base_env.get("ZAN_WIN_TEST_WORKERS") or "3",
+        "ZAN_WIN_TEST_WORKERS": base_env.get("ZAN_WIN_TEST_WORKERS") or "2",
         "PYTHONUTF8": "1",
     }
     if updater_bin:
@@ -341,7 +349,17 @@ def run_win_ci(
                         except OSError as exc:
                             print(f"WARNING: could not write {updater_ready_file}: {exc}", flush=True)
 
+            def _signal_boost() -> None:
+                if not os.path.exists(boost_file):
+                    try:
+                        with open(boost_file, "wb"):
+                            pass
+                    except OSError:
+                        pass
+
             def _start_prebuild() -> None:
+                # Pion steps are done; boost Lane B (2->4) while win_embed_smoke runs its DWM/WARP tail.
+                _signal_boost()
                 if updater_bin and not prebuild["started"]:
                     prebuild["started"] = True
                     prebuild_fut_box.append(pool.submit(_run_prebuild_job))
@@ -364,11 +382,7 @@ def run_win_ci(
                             _write_ready_file(updater_ready_file, False)
                         except OSError:
                             pass
-                    try:
-                        with open(boost_file, "wb"):
-                            pass
-                    except OSError:
-                        pass
+                    _signal_boost()
 
             fut_a = pool.submit(run_lane_a_then_prebuild)
             fut_b = pool.submit(

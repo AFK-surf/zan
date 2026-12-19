@@ -55,9 +55,7 @@ case "$MODE" in
     # the next checkout may select different modules from the same two archives.
     if [ ! -f "$CACHE/outlined/package/package.json" ] || [ ! -f "$CACHE/filled/package/package.json" ]; then
       ARCHIVES="$CACHE-tgz"
-      CACHE="$STAGE/src"
-      mkdir -p "$CACHE/outlined" "$CACHE/filled" "$ARCHIVES"
-      "$PY" -I "$ROOT/ui/scripts/gen_icon_pack.py" --module-lists "$STAGE"
+      mkdir -p "$ARCHIVES"
       packages=()
       for style in outlined filled; do
         if [ ! -f "$ARCHIVES/$style.tgz" ]; then
@@ -66,25 +64,27 @@ case "$MODE" in
       done
       if [ "${#packages[@]}" -gt 0 ]; then
         (cd "$STAGE" && npm pack --silent --prefer-offline "${packages[@]}" >/dev/null)
+        for style in outlined filled; do
+          tgz="$STAGE/central-icons-react-round-$style-radius-2-stroke-2-$VER.tgz"
+          if [ -f "$tgz" ]; then
+            want="$OUTLINED_SHA256"
+            [ "$style" = filled ] && want="$FILLED_SHA256"
+            got="$(sha256_of "$tgz")"
+            if [ "$got" != "$want" ]; then
+              echo "deps-icons: $tgz has SHA-256 $got, expected $want" >&2
+              exit 1
+            fi
+            # Only publish a verified, complete archive. Concurrent writers have identical bytes.
+            mv -f "$tgz" "$ARCHIVES/$style.tgz"
+          fi
+        done
       fi
-      for style in outlined filled; do
-        tgz="$STAGE/central-icons-react-round-$style-radius-2-stroke-2-$VER.tgz"
-        if [ ! -f "$tgz" ]; then tgz="$ARCHIVES/$style.tgz"; fi
-        want="$OUTLINED_SHA256"
-        [ "$style" = filled ] && want="$FILLED_SHA256"
-        got="$(sha256_of "$tgz")"
-        if [ "$got" != "$want" ]; then
-          echo "deps-icons: $tgz has SHA-256 $got, expected $want" >&2
-          exit 1
-        fi
-        if [ -s "$STAGE/$style.list" ]; then
-          tar xzf "$tgz" -C "$CACHE/$style" -T "$STAGE/$style.list"
-        fi
-        # Only publish a verified, complete archive. Concurrent writers have identical bytes.
-        if [ "$tgz" != "$ARCHIVES/$style.tgz" ]; then
-          mv -f "$tgz" "$ARCHIVES/$style.tgz"
-        fi
-      done
+      "$PY" -I "$ROOT/ui/scripts/gen_icon_pack.py" --from-tgz \
+        "$ARCHIVES/outlined.tgz" "$OUTLINED_SHA256" \
+        "$ARCHIVES/filled.tgz" "$FILLED_SHA256" \
+        "$ROOT/ui/deps/icon_pack" "$ROOT/installer/deps/icon_pack"
+      echo "deps-icons: ui/deps/icon_pack, installer/deps/icon_pack ($MODE)"
+      exit 0
     fi
     "$PY" -I "$ROOT/ui/scripts/gen_icon_pack.py" "$STAGE/pack" "$CACHE/outlined/package" "$CACHE/filled/package"
     ;;

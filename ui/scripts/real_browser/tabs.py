@@ -108,7 +108,7 @@ def wait_for_unmute(desktop, subject, deadline):
                 return state if time.monotonic() <= deadline else "late " + state
             previous = point
             state = "moving " + state
-        time.sleep(max(0, min(.1, deadline - time.monotonic())))
+        time.sleep(max(0, min(.025, deadline - time.monotonic())))
     return state
 
 
@@ -127,8 +127,8 @@ def check_audible(browser, until):
                          })()""")
     if result["result"].get("value") != "running":
         raise AssertionError(f"Fixture audio could not start: {result}")
-    # Publish the final title after playback starts. Require the live speaker below.
-    time.sleep(1)
+    # Publish the final title once AudioContext is running; browser.control("Mute " + title)
+    # below still waits for Chromium's live speaker indicator to appear.
     browser.cdp("Runtime.evaluate", session=session, expression="document.title = 'Audible mute fixture'")
     browser.cdp("Target.detachFromTarget", sessionId=session)
     browser.control("Mute " + title)
