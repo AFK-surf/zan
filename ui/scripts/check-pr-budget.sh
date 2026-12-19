@@ -10,6 +10,8 @@
 #   4. Enforces the AGENTS.md §4 1,200-line non-test cap (patch-manifest.mjs budget, run from the base ref's copy).
 #      Lines of declared `.patch` files count as the diff they render on pinned Chromium; a change of carrier
 #      (apply.kind) must render byte-identical on the same pin and target set, whatever its size.
+#   5. When ZAN_ENGINE_FREEZE is non-empty (on non-push events with a base ref), blocks any change to
+#      ENGINE_INPUTS (SSOT from engine/scripts/engine-build-id.mjs).
 #
 # Usage:
 #   bash ui/scripts/check-pr-budget.sh [--require-base] [--merge-group] [base-ref]
@@ -69,6 +71,39 @@ if [ "$BASE_OK" -eq 1 ]; then
     DS_ADDED="$(git -C "$ROOT" diff --numstat "$BASE_REF" -- engine/overlay/chrome/browser/ui/zan/zan_shell_data_source.cc | awk '$1 ~ /^[0-9]+$/ && $1 > 0 { print $1 }')"
     if [ -n "$DS_ADDED" ]; then
       echo "ERROR: zero-WebUI red line violated — added +${DS_ADDED} lines to zan_shell_data_source.cc" >&2
+      exit 1
+    fi
+  fi
+
+  # 2c. Engine freeze gate during release cut windows: when ZAN_ENGINE_FREEZE is non-empty (repo var),
+  #     block any PR or merge-group batch touching ENGINE_INPUTS (from engine/scripts/engine-build-id.mjs)
+  #     on non-push events. The release manager clears ZAN_ENGINE_FREEZE before merging the release PR.
+  FREEZE_REASON="$(printf '%s' "${ZAN_ENGINE_FREEZE:-}" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+  if [ -n "$FREEZE_REASON" ] && [ "${EVENT_NAME:-}" != "push" ]; then
+    FREEZE_PATHS_FILE="$STAGE_DIR/freeze-paths.z"
+    ENGINE_BUILD_ID_PATH="$ROOT/engine/scripts/engine-build-id.mjs" node --input-type=module -e '
+      import { pathToFileURL } from "node:url";
+      const { ENGINE_INPUTS } = await import(pathToFileURL(process.env.ENGINE_BUILD_ID_PATH).href);
+      for (const p of ENGINE_INPUTS) process.stdout.write(p + "\0");
+    ' > "$FREEZE_PATHS_FILE"
+    FREEZE_PATHS=()
+    while IFS= read -r -d '' p; do
+      FREEZE_PATHS+=("$p")
+    done < "$FREEZE_PATHS_FILE"
+    if [ "${#FREEZE_PATHS[@]}" -eq 0 ]; then
+      echo "ERROR: failed to load ENGINE_INPUTS from engine/scripts/engine-build-id.mjs" >&2
+      exit 1
+    fi
+    FREEZE_HITS_FILE="$STAGE_DIR/freeze-hits.z"
+    git -C "$ROOT" diff -z --no-renames --name-only "${BASE_REF}" HEAD -- "${FREEZE_PATHS[@]}" > "$FREEZE_HITS_FILE"
+    FREEZE_HITS=()
+    while IFS= read -r -d '' changed_path; do
+      FREEZE_HITS+=("$changed_path")
+    done < "$FREEZE_HITS_FILE"
+    if [ "${#FREEZE_HITS[@]}" -gt 0 ]; then
+      echo "ERROR: ZAN_ENGINE_FREEZE is active (${FREEZE_REASON}) — refusing ENGINE_INPUTS changes:" >&2
+      printf '  %s\n' "${FREEZE_HITS[@]}" >&2
+      echo "Hint: Wait until the release freeze is lifted (clear repo variable ZAN_ENGINE_FREEZE before merging the release PR)." >&2
       exit 1
     fi
   fi

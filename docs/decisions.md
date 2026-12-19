@@ -84,6 +84,13 @@ Rules:
 - **Why**: One UI program and protocol for install and update; no window for a quick restart, none taking the foreground from UAC.
 - **Consequences**: Fail-open: a missing or failing window never holds the update up; relaunch waits at most 12 s for it after the new Zan starts. The window runs unelevated and only reads the PF64 tree.
 
+## ADR-009 — Release safety gates: Chromium Stable promotion check & `ZAN_ENGINE_FREEZE`
+
+- **Status**: Accepted · **Date**: 2026-12-20 · **Ref**: `scripts/release/check-chromium-channel.mjs`, `ui/scripts/check-pr-budget.sh`, `.github/workflows/release.yml`, `.github/workflows/pr-redlines.yml`
+- **Decision**: (1) Every release build and reused-run publish checks `engine/VERSION` and `engine-manifest.json` against Chromium Dash's authoritative `stable_date` (`fetch_milestone_schedule?mstone=<M>`); milestones before `stable_date` (including early-stable) fail closed unless overridden with a non-empty single-line `allow_channel_mismatch` reason (which also serves as the emergency escape hatch if Chromium Dash is unreachable under `--strict-network`). (2) During host-cut release windows, setting repo variable `ZAN_ENGINE_FREEZE` blocks all non-`push` PRs and merge-group batches touching `ENGINE_INPUTS` (SSOT in `engine/scripts/engine-build-id.mjs`) with no manifest piggyback exemption; the release manager clears `ZAN_ENGINE_FREEZE` immediately before merging the release PR.
+- **Why**: `fetch_releases?channel=Stable&num=1` surfaces early-stable milestones days before official Stable promotion, and unguarded engine PRs landing during a host cut cause silent host drift or merge-queue piggybacking.
+- **Consequences**: Normal PRs remain unaffected when `ZAN_ENGINE_FREEZE` is unset; releasing an unpromoted milestone or bypassing a Dash outage leaves an explicit audit reason in workflow inputs.
+
 ## PDR-001 — Headerless Arc-style Peek card + floating right 3-disc rail
 
 - **Status**: Accepted · **Date**: 2026-12-16 · **Ref**: `c4454a2a` (#620)
