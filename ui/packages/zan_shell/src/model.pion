@@ -4070,13 +4070,18 @@ pub fn SidebarStore::apply_insets(self : SidebarStore, top : Int, leading : Int)
   self.leading_inset.set(leading)
 }
 
-/// Active trailing seam width (DIP) extending the docked sidebar surface past
-/// the row area into the card gap; 0 when floating or on hosts that do not claim
-/// the gap. Everything except the scrollbar treats sidebar width as
-/// `window_w() - effective_trailing_seam()`.
+/// How far the sidebar's content reaches into the seam the docked host claims. The host puts the page card 13pt past
+/// the row area (its 5pt resize strip and the card's 8pt gap) and extends the surface over the seam; the rows keep
+/// `SHELL_DOCKED_TRAILING_INSET` (2pt) of their own. Reaching 7pt in leaves 15 - 7 = 8pt between the content and
+/// the card: the same 8pt the content keeps from the window's leading edge, so it sits centered in the sidebar.
+pub let SIDEBAR_SEAM_REACH : Int = 7
+
+/// The part (DIP) of the claimed trailing seam the docked sidebar's content keeps clear, measured from the surface's
+/// trailing edge; 0 when floating or on hosts that do not claim the gap. Everything except the scrollbar treats
+/// sidebar width as `window_w() - effective_trailing_seam()`.
 pub fn SidebarStore::effective_trailing_seam(self : SidebarStore) -> Double {
   if self.sidebar_pinned.get() {
-    let v = self.trailing_seam_inset.get()
+    let v = self.trailing_seam_inset.get() - SIDEBAR_SEAM_REACH
     if v > 0 { v.to_double() } else { 0.0 }
   } else {
     0.0

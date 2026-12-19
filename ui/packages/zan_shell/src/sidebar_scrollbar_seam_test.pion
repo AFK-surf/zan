@@ -30,7 +30,7 @@ fn find_vertical_scrollbar_thumb(t : ui::Tester) -> Option[(Double, Double, Doub
   None
 }
 
-test "Sidebar scrollbar seam: claimed 9pt seam places thumb at [card-7, card-4] without moving rows or clipping shadow; seamless matches main (Light+Dark)" {
+test "Sidebar scrollbar seam: claimed 9pt seam places thumb at [card-7, card-4], rows end 8pt from the card as they start 8pt from the window, no clipped shadow; seamless matches main (Light+Dark)" {
   with_zan_test_globals(fn() {
     for dark in [false, true] {
       let tone = if dark { "dark" } else { "light" }
@@ -61,8 +61,9 @@ test "Sidebar scrollbar seam: claimed 9pt seam places thumb at [card-7, card-4] 
 
       // 2. New engine with claimed 9pt seam (region=248, 4pt resize strip [244,248), surface w=244):
       //    scroll_host extends 4pt past surface right (248) with fixed inset=4, near=14 ->
-      //    wake boundary x = 248 - 14 = 234: x=232 (inside row) must NOT wake;
-      //    x=238 (inside the 9pt seam) MUST wake at [241, 244] == [card_left-7, card_left-4], row right == 233.
+      //    wake boundary x = 248 - 14 = 234: x=232 must NOT wake;
+      //    x=238 MUST wake at [241, 244] == [card_left-7, card_left-4]. The rows reach SIDEBAR_SEAM_REACH (7pt)
+      //    into the seam: row right == 240 == card_left - 8, the 8pt the row keeps from the window's edge.
       let seam_store = SidebarStore::new(102, fn(_, _) { () }, fn(_, _, _, _) { () })
       seam_store.apply_snapshot(parse_snapshot_json(build_30_tab_sidebar_json(dark, Some(9))))
       let t_seam = ui::Tester::tree(fn(root) { build_sidebar_view(root, seam_store) }, w=244.0, h=760.0, theme=lg::ui_theme)
@@ -74,7 +75,7 @@ test "Sidebar scrollbar seam: claimed 9pt seam places thumb at [card-7, card-4] 
       t_seam.run_for(250.0)
       let (srx, _, srw, _) = t_seam.get(view::Role::Button, label="Reference Notes 5").rect
       let seam_row_right = srx + srw
-      debug_assert((seam_row_right - legacy_row_right).abs() < 0.1, "\{tone} seam row right must match legacy (\{legacy_row_right}), got \{seam_row_right}")
+      debug_assert((seam_row_right - 240.0).abs() < 0.1 && (seam_row_right - legacy_row_right - SIDEBAR_SEAM_REACH.to_double()).abs() < 0.1, "\{tone} seam row must end 8pt from the card at 248 (240, legacy \{legacy_row_right} + 7), got \{seam_row_right}")
       let (st_x, _, st_w, _) = match find_vertical_scrollbar_thumb(t_seam) {
         Some(r) => r
         None => { debug_assert(false, "\{tone} seam scrollbar thumb not woken at x=238"); (0.0, 0.0, 0.0, 0.0) }
@@ -209,9 +210,10 @@ fn collect_foreground_boxes(t : ui::Tester, surface_w : Double) -> Array[(Double
     let painted = card.ground != 0L || card.words != "" || card.runs.length() > 0 || card.shadow.2 != 0L || card.halo.1 != 0L
     if !painted { continue }
     // Skip full-surface frame background layers (covering entire surface_w x 760), and the full-height ground of what
-    // takes the whole sidebar's place inside the seam (the Library's: 235pt wide beside a 9pt seam, as with none).
+    // takes the whole sidebar's place inside the seam (the Library's: 242pt wide beside a 9pt seam, as on a
+    // seamless surface that wide).
     if card.x <= 0.5 && card.w >= surface_w - 0.5 && card.h >= 759.0 { continue }
-    if card.x <= 0.5 && (card.w - 235.0).abs() <= 0.5 && card.h >= 759.0 { continue }
+    if card.x <= 0.5 && (card.w - 242.0).abs() <= 0.5 && card.h >= 759.0 { continue }
     // Skip scrollbar thumb.
     if (card.w - 3.0).abs() < 0.1 && (card.radius - 1.5).abs() < 0.1 && card.h >= 28.0 { continue }
     out.push((card.x, card.w, card.y, card.h))
@@ -219,14 +221,16 @@ fn collect_foreground_boxes(t : ui::Tester, surface_w : Double) -> Array[(Double
   out
 }
 
+/// A 244pt surface with a claimed 9pt seam lays out as a seamless one 242pt wide (the 235pt row area and the 7pt the
+/// content reaches into the seam), and paints nothing in the 4pt beside the card but the scrollbar.
 fn assert_overlay_matches_seamless(label : String, setup : (SidebarStore, ui::Tester) -> Unit) -> Unit {
   let s0 = SidebarStore::new(104, fn(_, _) { () }, fn(_, _, _, _) { () })
   s0.apply_snapshot(parse_snapshot_json(build_30_tab_overlay_json(0)))
-  let t0 = ui::Tester::tree(fn(root) { build_sidebar_view(root, s0) }, w=235.0, h=760.0, theme=lg::ui_theme)
+  let t0 = ui::Tester::tree(fn(root) { build_sidebar_view(root, s0) }, w=242.0, h=760.0, theme=lg::ui_theme)
   t0.run_for(250.0)
   setup(s0, t0)
   t0.run_for(350.0)
-  let boxes0 = collect_foreground_boxes(t0, 235.0)
+  let boxes0 = collect_foreground_boxes(t0, 242.0)
   t0.dispose()
 
   let s9 = SidebarStore::new(105, fn(_, _) { () }, fn(_, _, _, _) { () })
@@ -241,7 +245,7 @@ fn assert_overlay_matches_seamless(label : String, setup : (SidebarStore, ui::Te
   debug_assert(boxes9.length() > 0, "\{label}: expected foreground boxes")
   for b in boxes9 {
     let right = b.0 + b.1
-    debug_assert(right <= 235.5, "\{label}: overlay box painted into 9pt seam: x=\{b.0} w=\{b.1} right=\{right} y=\{b.2} h=\{b.3}")
+    debug_assert(right <= 242.5, "\{label}: overlay box painted into the seam's last 2pt: x=\{b.0} w=\{b.1} right=\{right} y=\{b.2} h=\{b.3}")
   }
   debug_assert(boxes9.length() == boxes0.length(), "\{label}: box count mismatch seamless=\{boxes0.length()} seam9=\{boxes9.length()}")
   let mut i = 0
@@ -254,7 +258,7 @@ fn assert_overlay_matches_seamless(label : String, setup : (SidebarStore, ui::Te
   }
 }
 
-test "Sidebar scrollbar seam: Library, Downloads peek, and Space editor never paint into the 9pt seam and match seamless x/w" {
+test "Sidebar scrollbar seam: Library, Downloads peek, and Space editor beside a 9pt seam match a seamless 242pt surface" {
   with_zan_test_globals(fn() {
     // 1. Library overlay
     assert_overlay_matches_seamless("Library", fn(store, _t) {
@@ -288,7 +292,7 @@ fn build_nested_folders_sidebar_json(trailing_seam : Int) -> String {
   "{\"windowId\":\"seam-folders\",\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-0\",\"activeTabId\":1,\"activeUrl\":\"https://example.com/1\",\"canGoBack\":true,\"canGoForward\":false,\"topToolbarVisible\":false,\"sidebarWidth\":240,\"sidebarPresentation\":\"pinned\",\"topInset\":0,\"leadingInset\":72,\"darkMode\":false,\"\{proto::SNAP_KEY_TRAILING_SEAM_INSET}\":\{trailing_seam},\"spaces\":[{\"id\":\"sp-0\",\"name\":\"Default\",\"profileId\":\"Default\"}],\"folders\":[{\"id\":\"f-root\",\"name\":\"Work\",\"spaceId\":\"sp-0\",\"collapsed\":false},{\"id\":\"f-sub\",\"name\":\"Subproject\",\"spaceId\":\"sp-0\",\"parentId\":\"f-root\",\"collapsed\":false}],\"tabs\":[{\"id\":1,\"title\":\"Pinned Top\",\"url\":\"https://example.com/1\",\"spaceId\":\"sp-0\",\"pinned\":true},{\"id\":2,\"title\":\"Root Folder Tab\",\"url\":\"https://example.com/2\",\"spaceId\":\"sp-0\",\"pinned\":true,\"folderId\":\"f-root\"},{\"id\":3,\"title\":\"Nested Folder Tab\",\"url\":\"https://example.com/3\",\"spaceId\":\"sp-0\",\"pinned\":true,\"folderId\":\"f-sub\"},{\"id\":4,\"title\":\"Split Left\",\"url\":\"https://example.com/4\",\"spaceId\":\"sp-0\",\"pinned\":false,\"splitId\":\"sp-pair\"},{\"id\":5,\"title\":\"Split Right\",\"url\":\"https://example.com/5\",\"spaceId\":\"sp-0\",\"pinned\":false,\"splitId\":\"sp-pair\"},{\"id\":6,\"title\":\"Today Tab\",\"url\":\"https://example.com/6\",\"spaceId\":\"sp-0\",\"pinned\":false}]}"
 }
 
-test "Sidebar scrollbar seam: nested folders, folder child rows, split rows, New Tab, and Today rows keep identical right edge under seam=9" {
+test "Sidebar scrollbar seam: nested folders, folder child rows, split rows, New Tab, and Today rows all end 8pt from the card under seam=9" {
   with_zan_test_globals(fn() {
     let labels = ["Work", "Subproject", "Pinned Top", "Root Folder Tab", "Nested Folder Tab", "Split Right", "New Tab", "Today Tab"]
     let rights0 : Array[Double] = []
@@ -312,8 +316,8 @@ test "Sidebar scrollbar seam: nested folders, folder child rows, split rows, New
       let r9 = t9.get(view::Role::Button, label=label).rect
       let right0 = rights0[i]
       let right9 = r9.0 + r9.2
-      debug_assert((right9 - right0).abs() < 0.2, "row '\{label}' right edge drifted under seam=9: seamless=\{right0} seam9=\{right9}")
-      debug_assert(right9 <= 233.5, "row '\{label}' right edge intruded past 233: \{right9}")
+      debug_assert((right9 - right0 - SIDEBAR_SEAM_REACH.to_double()).abs() < 0.2, "row '\{label}' must reach 7pt into the seam: seamless=\{right0} seam9=\{right9}")
+      debug_assert(right9 <= 240.5, "row '\{label}' right edge intruded past 240 (card_left - 8): \{right9}")
       i = i + 1
     }
     t9.dispose()
