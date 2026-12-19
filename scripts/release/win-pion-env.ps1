@@ -15,11 +15,14 @@ function Use-PionToolchain([string]$repoRoot) {
   $env:PION_WIN_ABI = "msvc"
   $env:PIONC = Join-Path $repoRoot ".pion\out\pionc_win_s3.exe"
   $env:PION_QBE = Join-Path $repoRoot ".pion\out\qbe.exe"
-  # A cached toolchain is the two executables; setup-win-pion then checks out std and runtime in .pion-rt.
-  $src = @(".pion", ".pion-rt") | ForEach-Object { Join-Path $repoRoot $_ } | Where-Object { Test-Path (Join-Path $_ "std") } | Select-Object -First 1
-  if (-not $src) { throw "No Pion std in .pion or .pion-rt" }
+  # Cached toolchains restore .pion/std and .pion/runtime (legacy caches used .pion-rt);
+  # release/UI jobs that fetch pinned deps also sparse-checkout Pion std (without runtime) in ui\deps\pion.
+  $src = @(".pion", ".pion-rt", "ui\deps\pion") | ForEach-Object { Join-Path $repoRoot $_ } | Where-Object { Test-Path (Join-Path $_ "std") } | Select-Object -First 1
+  if (-not $src) { throw "No Pion std in .pion, .pion-rt, or ui\deps\pion" }
   $env:PION_SRC = $src
-  $env:CPATH = @(".pion", ".pion-rt") | ForEach-Object { Join-Path $repoRoot "$_\runtime" } | Where-Object { Test-Path (Join-Path $_ "pion_rt.c") } | Select-Object -First 1
+  $cpath = @(".pion", ".pion-rt") | ForEach-Object { Join-Path $repoRoot "$_\runtime" } | Where-Object { Test-Path (Join-Path $_ "pion_rt.c") } | Select-Object -First 1
+  if (-not $cpath) { throw "No Pion runtime in .pion or .pion-rt" }
+  $env:CPATH = $cpath
   if (-not $env:PION_CACHE_DIR) { $env:PION_CACHE_DIR = Join-Path $env:RUNNER_TEMP "pion-cas" }
   foreach ($tool in @($env:PIONC, $env:PION_QBE, $env:CC)) {
     if (-not (Test-Path -LiteralPath $tool)) { throw "Missing $tool" }

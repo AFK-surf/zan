@@ -1067,6 +1067,14 @@ class NativeCI(unittest.TestCase):
         key: zan-pion-windows-x64-v3-${{ inputs.pion_rev }}
 """, matches[0])
 
+    def test_win_pion_env_falls_back_to_ui_deps_pion(self):
+        script = (SCRIPTS.parents[1] / "scripts/release/win-pion-env.ps1").read_text(encoding="utf-8")
+        self.assertIn('$src = @(".pion", ".pion-rt", "ui\\deps\\pion")', script)
+        self.assertIn('if (-not $src) { throw "No Pion std in .pion, .pion-rt, or ui\\deps\\pion" }', script)
+        self.assertIn('$cpath = @(".pion", ".pion-rt")', script)
+        self.assertIn('if (-not $cpath) { throw "No Pion runtime in .pion or .pion-rt" }', script)
+        self.assertIn('$env:CPATH = $cpath', script)
+
     def test_macos_spotlight_and_windows_defender_guards(self):
         repo_root = SCRIPTS.parents[1]
         workflows = repo_root / ".github" / "workflows"
