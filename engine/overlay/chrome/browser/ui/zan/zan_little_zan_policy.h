@@ -42,6 +42,19 @@ constexpr bool AllowLittleZanNavigation(std::string_view scheme) {
   return AllowLittleZan(scheme, LittleZanSource::kMenu, false);
 }
 
+// Little Zan has one page and no tab strip: a link that asks for a new tab or
+// window (target=_blank, Cmd/Ctrl+click, middle click, window.open) opens in
+// the window itself. There is no popup blocker here, so only when a person
+// clicked. Every other disposition (save to disk, off the record) is refused.
+enum class LittleZanTarget { kCurrent, kNewTabOrWindow, kOther };
+constexpr bool AllowLittleZanOpen(std::string_view scheme,
+                                  LittleZanTarget target,
+                                  bool user_gesture) {
+  return AllowLittleZanNavigation(scheme) &&
+         (target == LittleZanTarget::kCurrent ||
+          (target == LittleZanTarget::kNewTabOrWindow && user_gesture));
+}
+
 // Older Space records without an owner belong to the Default profile.
 // A live WebContents cannot cross BrowserContexts.
 constexpr bool LittleZanSpaceMatches(std::string_view profile,
