@@ -1,63 +1,73 @@
 {
-  "appVersion": "0.5.8",
-  "engineVersion": "0.5.8-m160.0.8195.45",
+  "appVersion": "0.5.9",
+  "engineVersion": "0.5.9-m160.0.8195.45",
   "chromiumVersion": "160.0.8195.45",
   "chromiumCommit": "c939902b6dafdbe4085a31c5703569f2efd56588",
   "r2BaseUrl": "https://engine.zan.bz",
   "artifacts": {
     "darwin-arm64": {
       "platform": "darwin-arm64",
-      "url": "0.5.8-m160.0.8195.45/zan-engine-0.5.8-m160.0.8195.45-darwin-arm64.tar.gz",
-      "sha256": "158cc8e588288195dd569cfb8e3f64f9bf6ac053c188bc23f3a3ff507bdfe6e5",
-      "size": 171764503,
-      "treeSha256": "2275dc40680ca6a1381048a2b0a7645ad056e3c3d55636bc5060bbcf6366115f",
+      "url": "0.5.9-m160.0.8195.45/zan-engine-0.5.9-m160.0.8195.45-darwin-arm64.tar.gz",
+      "sha256": "e1817d49002ee1081affb3194601681008ddb05e92db0ade7cfd7a3f2a7d818e",
+      "size": 171838473,
+      "treeSha256": "a5deb6bb61e214533eb15cea75649e173c0b125de22a6f830ab552daf4019b85",
       "symbolsUrl": "",
       "build": {
         "schemaVersion": 2,
         "source": "receipt",
-        "artifactSha256": "158cc8e588288195dd569cfb8e3f64f9bf6ac053c188bc23f3a3ff507bdfe6e5",
-        "zanCommit": "113c1465e6aa3026e90598dc7dee930e23ed8277",
-        "zanTree": "f2006748b2ac59ae69036d34e6e48a70d9fd3d10",
+        "artifactSha256": "e1817d49002ee1081affb3194601681008ddb05e92db0ade7cfd7a3f2a7d818e",
+        "zanCommit": "e5ede25feb917345b0c3d5efdddb88de20b2b07f",
+        "zanTree": "74016b8132a1d42da82661c87f052046df65c391",
         "chromiumCommit": "c939902b6dafdbe4085a31c5703569f2efd56588",
-        "overlayDigest": "git-tree:42e336c3705fb75800d996204c4b5355b508722c",
-        "patchDigest": "sha256:69edac6300827d49e5b08528c4bc998996f0fee1aa28684841be220ffbd1dcf5",
+        "overlayDigest": "git-tree:8bc1ca78f2ca65ba572d6cf84d4306aaf815205b",
+        "patchDigest": "sha256:09bdbdd0ebc7186eb6eedbf914a57e543718828edd0815061d2da511a615121d",
         "gnProfile": "default",
         "gnArgsSha256": "4c75052fb20f2cceedee84458ff66c044bf79a1ff19805b5d5c5ab04b857db4a",
         "platform": "darwin-arm64"
       },
       "deltas": [
         {
-          "fromEngineVersion": "0.5.6-m160.0.8195.19",
-          "fromTreeSha256": "8123407b382de341eb63326fa6e7690df7ded6b6fe6a83a66a89e8dc3f246827",
-          "toTreeSha256": "2275dc40680ca6a1381048a2b0a7645ad056e3c3d55636bc5060bbcf6366115f",
-          "url": "0.5.8-m160.0.8195.45/deltas/darwin-arm64-from-0.5.6-m160.0.8195.19.zdelta",
-          "sha256": "78fd493950cf5f5bd48c4cf640d9db0adac8f8f52f8dfa3046e10a440fbf15ae",
-          "size": 149237892,
+          "fromEngineVersion": "0.5.8-m160.0.8195.45",
+          "fromTreeSha256": "2275dc40680ca6a1381048a2b0a7645ad056e3c3d55636bc5060bbcf6366115f",
+          "toTreeSha256": "a5deb6bb61e214533eb15cea75649e173c0b125de22a6f830ab552daf4019b85",
+          "url": "0.5.9-m160.0.8195.45/deltas/darwin-arm64-from-0.5.8-m160.0.8195.45.zdelta",
+          "sha256": "4da2f049f28d91f9a85f44353301938368ebe522cab13fc446c2307fed985f65",
+          "size": 113385180,
           "format": "zdelta-v1"
         }
       ]
     },
     "win32-x64": {
       "platform": "win32-x64",
-      "url": "0.5.8-m160.0.8195.45/zan-engine-0.5.8-m160.0.8195.45-win32-x64.zip",
-      "sha256": "7afc3f4369aed788b54955eaab0a409ee900489348ebd26ad49b5f0a24e1c762",
-      "size": 222338916,
-      "treeSha256": "eae196bf6bacbe329e4d32ef45fccfbf3188a60373ef3e825b9623e66492c1fc",
+      "url": "0.5.9-m160.0.8195.45/zan-engine-0.5.9-m160.0.8195.45-win32-x64.zip",
+      "sha256": "7310c37bb9d693154b26eb122e462affff75a8c94be737f300c0bb6b2f5938c6",
+      "size": 222450679,
+      "treeSha256": "bae2dcafd4fa4a8546a5c4dbb7b600e5895c16135c0935d20d1cff9c657ae5f1",
       "symbolsUrl": "",
       "build": {
         "schemaVersion": 2,
         "source": "receipt",
-        "artifactSha256": "7afc3f4369aed788b54955eaab0a409ee900489348ebd26ad49b5f0a24e1c762",
-        "zanCommit": "113c1465e6aa3026e90598dc7dee930e23ed8277",
-        "zanTree": "f2006748b2ac59ae69036d34e6e48a70d9fd3d10",
+        "artifactSha256": "7310c37bb9d693154b26eb122e462affff75a8c94be737f300c0bb6b2f5938c6",
+        "zanCommit": "2d0360af69282f1ba08c2fed61bcde842378ddea",
+        "zanTree": "1ee9b10f63fe1fd38fe1587e8b0edbd7e77ea801",
         "chromiumCommit": "c939902b6dafdbe4085a31c5703569f2efd56588",
-        "overlayDigest": "git-tree:42e336c3705fb75800d996204c4b5355b508722c",
-        "patchDigest": "sha256:69edac6300827d49e5b08528c4bc998996f0fee1aa28684841be220ffbd1dcf5",
+        "overlayDigest": "git-tree:8bc1ca78f2ca65ba572d6cf84d4306aaf815205b",
+        "patchDigest": "sha256:09bdbdd0ebc7186eb6eedbf914a57e543718828edd0815061d2da511a615121d",
         "gnProfile": "default",
         "gnArgsSha256": "54bf85031277b247db6ffe39b30ebf78c7f61778471244f47fa9ed254191c8c1",
         "platform": "win32-x64"
       },
-      "deltas": []
+      "deltas": [
+        {
+          "fromEngineVersion": "0.5.8-m160.0.8195.45",
+          "fromTreeSha256": "eae196bf6bacbe329e4d32ef45fccfbf3188a60373ef3e825b9623e66492c1fc",
+          "toTreeSha256": "bae2dcafd4fa4a8546a5c4dbb7b600e5895c16135c0935d20d1cff9c657ae5f1",
+          "url": "0.5.9-m160.0.8195.45/deltas/win32-x64-from-0.5.8-m160.0.8195.45.zdelta",
+          "sha256": "d51f80e7c60a2954f6a1f5cfe264c6f121f6fe1bf15b99e23455b6b454649e65",
+          "size": 121479308,
+          "format": "zdelta-v1"
+        }
+      ]
     }
   }
 }
