@@ -545,6 +545,8 @@ struct TabDrag {
   ext_tab_id : signals::Ref[String]
   ///| Last row handover geometry sent to the host during this drag (constant per drag, avoids resending on every move).
   ext_sent_geom : signals::Ref[Option[TabDragExtGeometry]]
+  ///| Cancels any pending stationary `cardShown` handshake probe timer.
+  ext_ack_stop : signals::Ref[() -> Unit]
   ///| The pointer is out over the page with the host's card following it: the sidebar's own copy hides once acked.
   ext_out : signals::Signal[Bool]
 }
@@ -809,6 +811,7 @@ fn TabDrag::new(
     ext_last_ms: view::ref_new(-1000.0),
     ext_tab_id: view::ref_new(""),
     ext_sent_geom: view::ref_new(None),
+    ext_ack_stop: view::ref_new(fn() {}),
     ext_out: signals::signal(false),
   }
 }
@@ -1841,10 +1844,37 @@ pub fn shell_tab_drag_ext_should_send(active : Bool, now_ms : Double, last_ms : 
   !active || now_ms - last_ms >= TAB_DRAG_EXT_THROTTLE_MS || now_ms < last_ms
 }
 
+fn tab_drag_ext_stop_probe(dr : TabDrag) -> Unit {
+  (dr.ext_ack_stop.v)()
+  dr.ext_ack_stop.v = fn() {}
+}
+
+///| When the pointer crosses an edge and immediately stops moving, the host's floating card presents asynchronously
+///| after the first `move` reply (`cardShown: false`). Schedule a bounded 24ms lightweight `move` re-probe until
+///| `cardShown` flips true (or drag ends / returns), so the sidebar ghost never lingers beside the card.
+fn tab_drag_ext_schedule_ack_probe(dr : TabDrag, emit : (ShellIntent) -> Unit, tid : String, remaining : Int) -> Unit {
+  tab_drag_ext_stop_probe(dr)
+  if remaining <= 0 || !dr.ext_active.v || dr.ext_tab_id.v != tid || (dr.external_card_shown)() {
+    return
+  }
+  guard dr.sb_box.v is Some(sb) && sb.alive() else { return }
+  dr.ext_ack_stop.v = ui::after(sb, 24.0, later=true, fn() {
+    dr.ext_ack_stop.v = fn() {}
+    if !dr.ext_active.v || dr.ext_tab_id.v != tid || !dr.ext_out.untracked() || (dr.external_card_shown)() {
+      return
+    }
+    dr.ext_last_ms.v = tab_drag_now_ms(dr)
+    emit(ShellIntent::TabDragExternal(tid, "move", TabDragExtGeometry::none()))
+    tab_drag_ext_schedule_ack_probe(dr, emit, tid, remaining - 1)
+  })
+}
+
 fn tab_drag_ext_cancel(dr : TabDrag, emit : (ShellIntent) -> Unit) -> Unit {
+  tab_drag_ext_stop_probe(dr)
+  let was_sent = dr.ext_active.v || dr.ext_sent_geom.v is Some(_)
   dr.ext_out.set(false)
   dr.ext_sent_geom.v = None
-  if dr.ext_active.v {
+  if was_sent {
     let tid = dr.ext_tab_id.v
     dr.ext_active.v = false
     dr.ext_tab_id.v = ""
@@ -1880,6 +1910,11 @@ fn tab_drag_move(dr : TabDrag, model : ShellModel, emit : (ShellIntent) -> Unit,
           cur_geom
         }
         emit(ShellIntent::TabDragExternal(hid, phase, send_geom))
+        if !(dr.external_card_shown)() {
+          tab_drag_ext_schedule_ack_probe(dr, emit, hid, 6)
+        } else {
+          tab_drag_ext_stop_probe(dr)
+        }
       }
     } else if dr.ext_active.v {
       // Show sidebar ghost FIRST (`dr.ext_out.set(false)` inside `tab_drag_ext_cancel`) before
@@ -1891,6 +1926,7 @@ fn tab_drag_move(dr : TabDrag, model : ShellModel, emit : (ShellIntent) -> Unit,
       let (sx, _) = dr.start.v
       if (wx - sx).abs() >= 4.0 {
         let geom = tab_drag_ext_geometry(dr, model)
+        dr.ext_tab_id.v = hid
         dr.ext_sent_geom.v = Some(geom)
         emit(ShellIntent::TabDragExternal(hid, "prepare", geom))
       }
@@ -1924,6 +1960,7 @@ fn tab_drag_same_place(model : ShellModel, id : String, c : String, b : String) 
 fn tab_drag_drop(dr : TabDrag, model : ShellModel, emit : (ShellIntent) -> Unit, wx : Double, wy : Double) -> Unit {
   let id = dr.id.untracked()
   if (dr.external_enabled)() && id != "" && tab_drag_outside_sidebar(dr, wx, wy) {
+    tab_drag_ext_stop_probe(dr)
     let will_commit = (dr.external_commits)()
     // (the sidebar's copy shows again: it flies home, or goes with the drag)
     dr.ext_out.set(false)

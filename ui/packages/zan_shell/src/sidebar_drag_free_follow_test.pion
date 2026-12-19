@@ -264,3 +264,89 @@ test "Free follow legacy host without cardShown fails open cleanly" {
     debug_assert(!st.external_card_shown.untracked(), "new host explicit cardShown=false overrides fail-open")
   })
 }
+
+test "Prewarm cancel: horizontal >= 4pt without overflow sends cancel on in-sidebar drop and Escape" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let st = sd_store(calls, [sd_tab(1, "Alpha"), sd_tab(2, "Beta"), sd_tab(3, "Gamma")], active=1, host_back=false)
+    st.apply_snapshot(SidebarSnapshot::{ ..st.snapshot.untracked(), webview_split_drag_capable: true })
+    let t = ui::Tester::tree(fn(root) { build_sidebar_view(root, st) }, w=260.0, h=640.0, theme=lg::ui_theme)
+    t.run_for(120.0)
+    let drag_calls = fn() -> Array[String] {
+      let out : Array[String] = []
+      for c in calls {
+        if c.starts_with("tabDragUpdate:") { out.push(c) }
+      }
+      out
+    }
+    // 1. Move left by -5pt (within 8pt left inset so no overflow) -> emits "prepare", then release in sidebar -> MUST emit "cancel".
+    let (sx, sy) = sd_at(t, "Gamma", 0.5, 0.5)
+    t.move_to(sx, sy)
+    t.press_at(sx, sy)
+    t.hold_move(sx - 5.0, sy + 6.0)
+    t.run_for(16.0)
+    debug_assert(drag_calls().length() == 1 &&
+      drag_calls()[0].starts_with("tabDragUpdate:{\"phase\":\"prepare\",\"tabId\":3,\"rowW\":"),
+      "horizontal -5pt inside sidebar emits prepare: " + drag_calls().join(","))
+    t.release(sx - 5.0, sy + 6.0)
+    t.run_for(100.0)
+    debug_assert(drag_calls().length() == 2 && drag_calls()[1] == "tabDragUpdate:{\"phase\":\"cancel\"}",
+      "dropping in sidebar after prepare must emit cancel to release host prewarm state: " + drag_calls().join(","))
+    // 2. Repeat with Escape cancel -> also emits "cancel".
+    calls.clear()
+    let (sx2, sy2) = sd_at(t, "Gamma", 0.5, 0.5)
+    t.move_to(sx2, sy2)
+    t.press_at(sx2, sy2)
+    t.hold_move(sx2 - 5.0, sy2 + 6.0)
+    t.run_for(16.0)
+    let _ = shell_ui::shell_tab_drag_cancel()
+    debug_assert(drag_calls().length() == 2 &&
+      drag_calls()[0].starts_with("tabDragUpdate:{\"phase\":\"prepare\",\"tabId\":3,\"rowW\":") &&
+      drag_calls()[1] == "tabDragUpdate:{\"phase\":\"cancel\"}",
+      "Escape after prepare must emit cancel: " + drag_calls().join(","))
+    t.release(sx2 - 5.0, sy2 + 6.0)
+    t.dispose()
+  })
+}
+
+test "Stationary handover ack: crossing edge and stopping still hides sidebar ghost once card presents" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let st = sd_store(calls, [sd_tab(1, "Alpha"), sd_tab(2, "Beta"), sd_tab(3, "Gamma")], active=1, host_back=false)
+    st.apply_snapshot(SidebarSnapshot::{ ..st.snapshot.untracked(), webview_split_drag_capable: true })
+    let t = ui::Tester::tree(fn(root) { build_sidebar_view(root, st) }, w=260.0, h=640.0, theme=lg::ui_theme)
+    t.run_for(120.0)
+    let drag_calls = fn() -> Array[String] {
+      let out : Array[String] = []
+      for c in calls {
+        if c.starts_with("tabDragUpdate:") { out.push(c) }
+      }
+      out
+    }
+    let (sx, sy) = sd_at(t, "Gamma", 0.35, 0.5)
+    t.move_to(sx, sy)
+    t.press_at(sx, sy)
+    // Cross right edge in one move and STOP moving pointer completely.
+    t.hold_move(sx + 24.0, sy + 8.0)
+    debug_assert(drag_calls().length() == 1, "initial overflow emits 1 move: " + drag_calls().join(","))
+    // Host replies cardShown=false on initial move (async presentation pending).
+    st.track_invoke(910L, "tabDragUpdate")
+    st.handle_invoke_reply(910L, true, "{\"ok\":true,\"zone\":\"sidebar\",\"cardShown\":false}")
+    t.run_for(16.0)
+    debug_assert(ff_word_rect(t, "Gamma") is Some(_), "ghost stays visible while cardShown=false")
+    // Advance 24ms with ZERO pointer movement -> stationary ack probe MUST fire a lightweight move!
+    t.run_for(30.0)
+    debug_assert(drag_calls().length() == 2 && drag_calls()[1] == "tabDragUpdate:{\"phase\":\"move\",\"tabId\":3}",
+      "stationary handover schedules lightweight ack probe after 24ms: " + drag_calls().join(","))
+    // Host now replies cardShown=true -> ghost hides immediately and probe stops (no further moves).
+    st.track_invoke(911L, "tabDragUpdate")
+    st.handle_invoke_reply(911L, true, "{\"ok\":true,\"zone\":\"sidebar\",\"cardShown\":true}")
+    t.run_for(16.0)
+    debug_assert(ff_word_rect(t, "Gamma") is None, "sidebar ghost hides once stationary probe gets cardShown=true")
+    let count_after_ack = drag_calls().length()
+    t.run_for(120.0)
+    debug_assert(drag_calls().length() == count_after_ack, "no further probes after cardShown=true")
+    t.release(sx + 24.0, sy + 8.0)
+    t.dispose()
+  })
+}
