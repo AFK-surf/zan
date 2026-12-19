@@ -401,6 +401,14 @@ inline std::vector<ZanTopSiteRow> FilterAndFormatTopSites(
   return out;
 }
 
+// Shortcuts that open a native browser bar (such as Cmd/Ctrl+F FindBar) must
+// synchronously dismiss any visible Command/Omnibox overlay before falling
+// through to Chromium so the overlay never lingers over the FindBar.
+inline bool ShouldHideOverlayBeforeShortcut(std::string_view action,
+                                            bool overlay_showing) {
+  return action == "find" && overlay_showing;
+}
+
 }  // namespace zan
 
 #endif  // CHROME_BROWSER_UI_ZAN_ZAN_OMNIBOX_POLICY_H_

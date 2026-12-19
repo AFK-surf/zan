@@ -727,6 +727,14 @@ bool ZanOverlayWidget::Show(base::DictValue request) {
         }
       }
     }
+#if BUILDFLAG(IS_MAC)
+    ApplyWindowCorners();
+    if (!can_continue())
+      return false;
+    PrepareRemoteLayer(loader, invar_surface_id_, invar_host_, 0);
+    if (!can_continue())
+      return false;
+#endif
     widget_->ShowInactive();
     if (!can_continue()) {
       return false;

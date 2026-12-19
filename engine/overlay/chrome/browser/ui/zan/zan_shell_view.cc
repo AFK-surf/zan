@@ -36,6 +36,7 @@
 #include "chrome/browser/ui/zan/zan_hooks.h"
 #include "chrome/browser/ui/zan/zan_invar_loader.h"
 #include "chrome/browser/ui/zan/zan_invar_sidebar.h"
+#include "chrome/browser/ui/zan/zan_omnibox_policy.h"
 #include "chrome/browser/ui/zan/zan_overlay_widget.h"
 #include "chrome/browser/ui/zan/zan_popup.h"
 #include "chrome/browser/ui/zan/zan_peek_widget.h"
@@ -1021,6 +1022,12 @@ bool ZanShellView::HandleBrowserShortcut(const std::string& action) {
     return true;
   }
   if (!overlay_) {
+    return false;
+  }
+  if (action == "find") {
+    if (ShouldHideOverlayBeforeShortcut(action, overlay_->IsShowing())) {
+      overlay_->Hide();
+    }
     return false;
   }
   if (action == "focus_location") {
