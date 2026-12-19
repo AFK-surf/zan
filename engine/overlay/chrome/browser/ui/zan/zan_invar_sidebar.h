@@ -11,6 +11,7 @@
 #include "base/callback_list.h"
 #include "base/containers/flat_map.h"
 #include "base/files/file_path.h"
+#include "base/functional/callback.h"
 #include "base/functional/callback_helpers.h"
 #include "base/memory/raw_ptr.h"
 #include "base/memory/raw_ptr_exclusion.h"
@@ -143,6 +144,14 @@ bool PrepareHiddenFlyoutChildHwndPlatform(
     void* native_view,
     int32_t surface_id,
     zan_invar_set_bounds_fn set_bounds_fn);
+#endif
+#if BUILDFLAG(IS_MAC)
+bool MountOverlayViewPlatform(views::NativeViewHost* host,
+                              void* native_view,
+                              base::RepeatingCallback<bool(int)> can_execute,
+                              base::RepeatingCallback<void(int)> execute);
+void UnmountOverlayViewPlatform(views::NativeViewHost* host,
+                                void* native_view);
 #endif
 
 // WebUI-free Chromium host controller for a single window's native GPU Pion +

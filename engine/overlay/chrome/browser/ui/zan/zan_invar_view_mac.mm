@@ -7,6 +7,7 @@
 #include <optional>
 #include <utility>
 
+#include "base/functional/callback.h"
 #include "content/public/browser/native_event_processor_mac.h"
 #include "content/public/browser/native_event_processor_observer_mac.h"
 
@@ -298,6 +299,105 @@ void FocusInvarNativeViewPlatform(views::NativeViewHost* /*host*/,
   NSView* target = box.subviews.lastObject ?: box;
   if (target.window && target.window.firstResponder != target) {
     [target.window makeFirstResponder:target];
+  }
+}
+
+}  // namespace zan
+
+@interface ZanOverlayCommandHostView : NSView <NSUserInterfaceValidations> {
+ @private
+  base::RepeatingCallback<bool(int)> _canExecute;
+  base::RepeatingCallback<void(int)> _execute;
+}
+- (instancetype)initWithFrame:(NSRect)frame
+                   canExecute:(base::RepeatingCallback<bool(int)>)canExecute
+                      execute:(base::RepeatingCallback<void(int)>)execute;
+- (void)clearCallbacks;
+- (void)commandDispatch:(id)sender;
+- (void)commandDispatchUsingKeyModifiers:(id)sender;
+@end
+
+@implementation ZanOverlayCommandHostView
+
+- (instancetype)initWithFrame:(NSRect)frame
+                   canExecute:(base::RepeatingCallback<bool(int)>)canExecute
+                      execute:(base::RepeatingCallback<void(int)>)execute {
+  if ((self = [super initWithFrame:frame])) {
+    self.autoresizesSubviews = YES;
+    self.wantsLayer = YES;
+    _canExecute = std::move(canExecute);
+    _execute = std::move(execute);
+  }
+  return self;
+}
+
+- (void)clearCallbacks {
+  _canExecute.Reset();
+  _execute.Reset();
+}
+
+- (BOOL)validateUserInterfaceItem:(id<NSValidatedUserInterfaceItem>)item {
+  if (!self.window.isVisible || !self.window.isKeyWindow || !_canExecute) {
+    return NO;
+  }
+  const SEL action = [item action];
+  if (action != @selector(commandDispatch:) &&
+      action != @selector(commandDispatchUsingKeyModifiers:)) {
+    return NO;
+  }
+  auto canExecute = _canExecute;
+  return canExecute.Run(static_cast<int>([item tag])) ? YES : NO;
+}
+
+- (void)commandDispatch:(id)sender {
+  if (!self.window.isVisible || !self.window.isKeyWindow || !_execute ||
+      ![sender respondsToSelector:@selector(tag)]) {
+    return;
+  }
+  const int command_id = static_cast<int>([sender tag]);
+  auto execute = _execute;
+  execute.Run(command_id);
+}
+
+- (void)commandDispatchUsingKeyModifiers:(id)sender {
+  [self commandDispatch:sender];
+}
+
+@end
+
+namespace zan {
+
+bool MountOverlayViewPlatform(views::NativeViewHost* host,
+                              void* native_view,
+                              base::RepeatingCallback<bool(int)> can_execute,
+                              base::RepeatingCallback<void(int)> execute) {
+  if (!host || !native_view || !host->GetWidget()) {
+    return false;
+  }
+  ZanOverlayCommandHostView* container =
+      [[ZanOverlayCommandHostView alloc] initWithFrame:NSZeroRect
+                                            canExecute:std::move(can_execute)
+                                               execute:std::move(execute)];
+  NSView* box = (__bridge NSView*)native_view;
+  box.frame = container.bounds;
+  box.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+  [container addSubview:box];
+  host->Attach(gfx::NativeView(container));
+  return true;
+}
+
+void UnmountOverlayViewPlatform(views::NativeViewHost* host,
+                                void* native_view) {
+  NSView* container = host ? host->native_view().GetNativeNSView() : nil;
+  if ([container isKindOfClass:[ZanOverlayCommandHostView class]]) {
+    [(ZanOverlayCommandHostView*)container clearCallbacks];
+  }
+  if (native_view && container &&
+      ((__bridge NSView*)native_view).superview == container) {
+    [(__bridge NSView*)native_view removeFromSuperview];
+  }
+  if (container) {
+    host->Detach();
   }
 }
 
