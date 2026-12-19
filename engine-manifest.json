@@ -7,19 +7,19 @@
   "artifacts": {
     "darwin-arm64": {
       "platform": "darwin-arm64",
-      "url": "0.5.9-m160.0.8195.45/zan-engine-0.5.9-m160.0.8195.45-darwin-arm64.tar.gz",
-      "sha256": "e1817d49002ee1081affb3194601681008ddb05e92db0ade7cfd7a3f2a7d818e",
-      "size": 171838473,
-      "treeSha256": "a5deb6bb61e214533eb15cea75649e173c0b125de22a6f830ab552daf4019b85",
+      "url": "0.5.9-m160.0.8195.45-r2/zan-engine-0.5.9-m160.0.8195.45-darwin-arm64.tar.gz",
+      "sha256": "7c137bb2b5a712f052aa36458841814956c1159ffd357fb3be3636e85a59949f",
+      "size": 171862645,
+      "treeSha256": "3d7bd674a4acce8e04fe86f752479093ba8f325aa55d68f8eef9ae15eda193da",
       "symbolsUrl": "",
       "build": {
         "schemaVersion": 2,
         "source": "receipt",
-        "artifactSha256": "e1817d49002ee1081affb3194601681008ddb05e92db0ade7cfd7a3f2a7d818e",
-        "zanCommit": "e5ede25feb917345b0c3d5efdddb88de20b2b07f",
-        "zanTree": "74016b8132a1d42da82661c87f052046df65c391",
+        "artifactSha256": "7c137bb2b5a712f052aa36458841814956c1159ffd357fb3be3636e85a59949f",
+        "zanCommit": "a463a02a32ec19fabb8962e8ccf17d8dc2bfb6f6",
+        "zanTree": "c4c5361f7e9182c113ec99ac89e3278b71e077e0",
         "chromiumCommit": "c939902b6dafdbe4085a31c5703569f2efd56588",
-        "overlayDigest": "git-tree:8bc1ca78f2ca65ba572d6cf84d4306aaf815205b",
+        "overlayDigest": "git-tree:2ed95a99a752637a1a7f29f9c6cbbfdc53b4ea46",
         "patchDigest": "sha256:09bdbdd0ebc7186eb6eedbf914a57e543718828edd0815061d2da511a615121d",
         "gnProfile": "default",
         "gnArgsSha256": "4c75052fb20f2cceedee84458ff66c044bf79a1ff19805b5d5c5ab04b857db4a",
@@ -29,10 +29,10 @@
         {
           "fromEngineVersion": "0.5.8-m160.0.8195.45",
           "fromTreeSha256": "2275dc40680ca6a1381048a2b0a7645ad056e3c3d55636bc5060bbcf6366115f",
-          "toTreeSha256": "a5deb6bb61e214533eb15cea75649e173c0b125de22a6f830ab552daf4019b85",
-          "url": "0.5.9-m160.0.8195.45/deltas/darwin-arm64-from-0.5.8-m160.0.8195.45.zdelta",
-          "sha256": "4da2f049f28d91f9a85f44353301938368ebe522cab13fc446c2307fed985f65",
-          "size": 113385180,
+          "toTreeSha256": "3d7bd674a4acce8e04fe86f752479093ba8f325aa55d68f8eef9ae15eda193da",
+          "url": "0.5.9-m160.0.8195.45-r2/deltas/darwin-arm64-from-0.5.8-m160.0.8195.45.zdelta",
+          "sha256": "cd6bb4f824e1cd780a616d46ec0f33d9d48ee277b96b262ea0ce074167828923",
+          "size": 114395955,
           "format": "zdelta-v1"
         }
       ]

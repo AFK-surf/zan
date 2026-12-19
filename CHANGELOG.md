@@ -9,13 +9,15 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ## [0.5.9] - 2026-12-19
 
 ### Added & Improved
-- **Browser import (#781, #788, #790, #793, #794, #796, #797, #798, #800, #802, #814)**: Adds Firefox-family cookies, localStorage, and saved passwords; Safari bookmarks, history, and Full Disk Access guidance; Zen Browser workspaces, essentials, and pinned tabs; open and pinned tabs from Chromium and Firefox sessions; Chromium site permissions, custom search engines, autofill addresses, and pre-install extension storage copy; checks Chromium IndexedDB version for Arc, Dia, Vivaldi, and Opera; fixes Arc `%s` keyword searches hijacking their keyword.
+- **Browser import (#781, #788, #790, #793, #794, #796, #797, #798, #800, #802, #814, #825, #826)**: Adds Firefox-family cookies, localStorage, and saved passwords; Safari bookmarks, history, cookies, localStorage, and Full Disk Access guidance; Chromium and Firefox form input history; Zen Browser workspaces, essentials, and pinned tabs; open and pinned tabs from Chromium and Firefox sessions; Chromium site permissions, custom search engines, autofill addresses, and pre-install extension storage copy; checks Chromium IndexedDB version for Arc, Dia, Vivaldi, and Opera; fixes Arc `%s` keyword searches hijacking their keyword.
+- **macOS UI & performance (#823, #827)**: Eliminates the macOS remote UI 8ms wake delay, aligns continuous settling to compositor VSync, and overlaps SyncToken verification for crisp key and overlay response; fixes macOS remote overlay shadow clipping using each card’s explicit shadow outset.
+- **Little Zan (#829)**: Opens new-tab and new-window links inside the Little Zan window itself.
 - **Automatic Picture-in-Picture (#803)**: Enables Automatic Picture-in-Picture by default, with a Settings switch and a per-site permission row in Site Controls.
 - **Window frame, tabs & sidebar (#786, #789, #804)**: Cuts the macOS web card with the window’s continuous corner curve, keeps the closing last tab active until it leaves the strip to avoid white flashes, and stops the sidebar resize bar where the web card’s corners begin.
 - **Settings (#801, #811)**: Records keyboard shortcuts on raised keycaps and aligns Settings row buttons and single-line input fields.
 
 ### Engine
-- Rebuilt `darwin-arm64` (`163.9 MiB`, `0.5.8 → 0.5.9` `.zdelta` `108.1 MiB`, `-34.0%`) and `win32-x64` (`212.1 MiB`, `0.5.8 → 0.5.9` `.zdelta` `115.9 MiB`, `-45.4%`) hosts on Chromium `160.0.8195.45` (`e5ede25f` / `2d0360af`) hosted on `https://engine.zan.bz`, compiling all 15 post-`0.5.8` engine commits with Pion `b6a0dfb7` and Invar `04af5791` (#807, #810, #813, #819).
+- Rebuilt `darwin-arm64` (`163.9 MiB`, `0.5.8 → 0.5.9` `.zdelta` `109.1 MiB`, `-33.4%`, built at `a463a02a`) and `win32-x64` (`212.1 MiB`, `0.5.8 → 0.5.9` `.zdelta` `115.9 MiB`, `-45.4%`, built at `2d0360af`) hosts on Chromium `160.0.8195.45` hosted on `https://engine.zan.bz` with Pion `b6a0dfb7` and Invar `04af5791` (#807, #810, #813, #819). Post-cut engine commits (Windows Microsoft Store Firefox import #824 and Little Zan window zoom/history #828, #831) will ship in the next host rebuild.
 
 ## [0.5.8] - 2026-12-18
 
