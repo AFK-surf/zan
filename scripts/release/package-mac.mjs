@@ -77,6 +77,29 @@ function run(cmd, cmdArgs, opts = {}) {
   execFileSync(cmd, cmdArgs, { stdio: "inherit", ...opts });
 }
 
+// installer/ui on the shell's pinned Invar (installer/deps.env and ui/deps.env name one revision), as release.yml's
+// Windows job links it, with the icon pack fetch-deps.sh writes to installer/deps/icon_pack.
+function buildSetupUi(out) {
+  const invar = path.join(rootDir, "installer", "deps", "invar");
+  if (!fs.existsSync(path.join(rootDir, "ui", "deps", "invar", "packages"))) {
+    throw new Error("zan-setup-ui needs the pinned Invar in ui/deps/invar (bash ui/scripts/fetch-deps.sh)");
+  }
+  // (a link left dangling by an earlier checkout is replaced, never kept: existsSync follows links)
+  const linked = (() => { try { return fs.lstatSync(invar).isSymbolicLink(); } catch { return false; } })();
+  if (linked && !fs.existsSync(invar)) fs.rmSync(invar, { force: true });
+  if (!fs.existsSync(invar)) {
+    fs.mkdirSync(path.dirname(invar), { recursive: true });
+    fs.symlinkSync(path.join("..", "..", "ui", "deps", "invar"), invar, "dir");
+  }
+  const env = { ...process.env };
+  if (!env.PION_SRC && fs.existsSync(path.join(rootDir, "ui/deps/pion/std/os/pion.toml"))) {
+    env.PION_SRC = path.join(rootDir, "ui/deps/pion");
+  }
+  fs.rmSync(out, { force: true });
+  run(process.env.PIONC || "pionc", ["build", "-o", out, "installer/ui"], { cwd: rootDir, env });
+  fs.chmodSync(out, 0o755);
+}
+
 function readHeaderAscii(filePath, len) {
   const buf = Buffer.alloc(len);
   const fd = fs.openSync(filePath, "r");
@@ -460,11 +483,15 @@ const resolvedEngineVersion = resolveHostEngineVersion(hostAppSrc, "darwin", {
   fs.chmodSync(launcherOut, 0o755);
 
   const updaterOut = path.join(appPath, "Contents", "MacOS", "zan-updater");
+  const setupUiOut = path.join(appPath, "Contents", "MacOS", "zan-setup-ui");
   console.log("Compiling arm64 zan-updater ...");
   buildPionTool({ pkg: "updater", out: updaterOut });
   fs.chmodSync(updaterOut, 0o755);
   // The release tool hashes the stapled bundle below.
   buildPionTool({ out: releaseToolPath });
+  // The "Updating Zan" window zan-updater relaunch shows while it applies an update: the Setup's own interface.
+  console.log("Compiling arm64 zan-setup-ui ...");
+  buildSetupUi(setupUiOut);
 
   // 5. Patch Info.plist for Zan branding, executable selection, and dedicated CrProductDirName.
   // When the pinned Chromium binary contains ZAN_LAUNCHER_TRAMPOLINE_V1, Chromium itself is
@@ -619,6 +646,10 @@ const resolvedEngineVersion = resolveHostEngineVersion(hostAppSrc, "darwin", {
   // so macOS App Management permits atomic swap of /Applications/Zan.app.
   if (fs.existsSync(updaterOut)) {
     codesignTarget(updaterOut, { withJitEntitlements: false, hardenedRuntime: true });
+  }
+  // The update window it starts, signed the same way (the apply counts it as its own, never as Zan running).
+  if (fs.existsSync(setupUiOut)) {
+    codesignTarget(setupUiOut, { withJitEntitlements: false, hardenedRuntime: true });
   }
   // ZanLauncher only resolves paths and execv's Chromium — hardware TCC entitlements only, no JIT/unsigned-memory.
   codesignTarget(launcherOut, { entitlements: launcherEntitlementsPath });

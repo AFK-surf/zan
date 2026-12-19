@@ -1,0 +1,272 @@
+// "Updating Zan": the small window `zan-updater relaunch` shows while it applies an update, the Setup's own program
+// started with ZAN_UPDATE_UI=1. The updater writes it the Setup's pipe lines (model.pion's parse_pipe_line) on its
+// stdin and closes that pipe once the new Zan has started; the window goes with the pipe. It only tells: it never
+// holds the update up, and the update never waits on it.
+//
+// As Firefox's (and so Zen's) updater does, it shows only once an update takes a while (update_show_after_ms), so a
+// quick restart shows nothing at all; a failure shows at once.
+
+import "hostapi"
+import "lg"
+import "signals"
+import "ui"
+import "view"
+
+#derive(Eq)
+pub enum UpdatePhase {
+  Working
+  Done
+  Failed
+}
+
+pub enum UpdateCmd {
+  Listen
+}
+
+pub enum UpdateEv {
+  /// How far (0..1; below 0 not known yet) and what is happening now.
+  Step(Double, String)
+  /// The update is in place and the new Zan is starting.
+  Finished
+  /// It did not finish: why, and what happens now.
+  Failed(String)
+  /// The updater closed the pipe (or is gone).
+  Ended
+}
+
+pub struct UpdateConfig {
+  pub version : String
+  pub initial_phase : UpdatePhase
+  pub initial_progress : Double
+  pub initial_stage : String
+  pub initial_error : String
+}
+
+pub fn UpdateConfig::default() -> UpdateConfig {
+  UpdateConfig::{
+    version: "",
+    initial_phase: UpdatePhase::Working,
+    initial_progress: -1.0,
+    initial_stage: "Waiting for Zan to quit",
+    initial_error: "",
+  }
+}
+
+/// How long an update runs before the window shows: a restart done by then never shows one.
+pub let update_show_after_ms : Double = 400.0
+
+/// How long a failure stays once the updater is done (the Zan that was there reopening meanwhile): the updater
+/// waits longer than this for the window to go.
+pub let update_failed_linger_ms : Double = 8000.0
+
+pub let update_window_w : Double = 380.0
+
+/// The window's one height: every phase lays out to it (update_test.pion), so nothing moves as it changes.
+pub let update_window_h : Double = 168.0
+
+let update_body_h : Double = 40.0
+
+/// The window's event for one pipe line, if it is one.
+pub fn update_event_of_line(line : String) -> Option[UpdateEv] {
+  match parse_pipe_line(line) {
+    Some(InstallerEv::Progress(part, stage, _)) => Some(UpdateEv::Step(part, stage))
+    Some(InstallerEv::Completed(_)) => Some(UpdateEv::Finished)
+    Some(InstallerEv::Failed(message)) => Some(UpdateEv::Failed(message))
+    _ => None
+  }
+}
+
+/// Splits what `read` gives (None at its end) into lines, emitting each one's event, then Ended: after `linger` when
+/// the update failed, for the failure to be read (here, on the reader's thread: a window out of sight draws no frames,
+/// so no timer of the tree's could be relied on to close it). A line longer than 64 KiB keeps only its start.
+pub fn listen_update_pipe(read : () -> Option[Bytes], emit : (UpdateEv) -> Unit, linger? : () -> Unit) -> Unit {
+  let mut failed = false
+  let mut line = StringBuilder::new()
+  let mut len = 0
+  while true {
+    match read() {
+      Some(chunk) => {
+        let n = chunk.length()
+        let mut i = 0
+        while i < n {
+          let b = chunk[i]
+          let c = b.to_int()
+          if c == 10 {
+            match update_event_of_line(line.to_string()) {
+              Some(ev) => {
+                if ev is UpdateEv::Failed(_) { failed = true }
+                emit(ev)
+              }
+              None => ()
+            }
+            line = StringBuilder::new()
+            len = 0
+          } else if c != 13 && len < 65536 {
+            line.write_byte(b)
+            len += 1
+          }
+          i += 1
+        }
+      }
+      None => break
+    }
+  }
+  if failed {
+    match linger {
+      Some(wait) => wait()
+      None => ()
+    }
+  }
+  emit(UpdateEv::Ended)
+}
+
+extern "C" fn c_zan_stdin_read(out_buf : Ptr, cap : Int) -> Int = "zan_stdin_read"
+
+/// The window's worker (a thread of its own): stdin read to its end (pipe_bridge.c: the standard input handle a
+/// GUI-subsystem Windows program is given, read(0) elsewhere).
+pub fn handle_update_cmd_native(world : World, cmd : UpdateCmd, emit : (UpdateEv) -> Unit) -> Unit {
+  match cmd {
+    UpdateCmd::Listen => {
+      let cap = 4096
+      let buf = ptr_alloc(cap.to_int64())
+      listen_update_pipe(fn() -> Option[Bytes] {
+        let n = c_zan_stdin_read(buf, cap)
+        if n > 0 { Some(bytes_from_ptr(buf, n)) } else { None }
+      }, emit, linger=fn() -> Unit { sleep_ms(world, update_failed_linger_ms.to_int()) })
+      ptr_free(buf)
+    }
+  }
+}
+
+/// The update window's tree. `on_show` / `on_close` show the window and end the program (the host's, but for tests).
+pub fn build_update_view(
+  root : view::View,
+  cfg : UpdateConfig,
+  worker : ui::Worker[UpdateCmd, UpdateEv],
+  on_show? : () -> Unit,
+  on_close? : () -> Unit,
+) -> Unit {
+  let show_window = match on_show {
+    Some(f) => f
+    None => fn() -> Unit { hostapi::window_show() }
+  }
+  // (the process ends, not just its window: inside Zan.app, as it ships on macOS, a closed window is only put away)
+  let close_window = match on_close {
+    Some(f) => f
+    None => fn() -> Unit { hostapi::exit(0) }
+  }
+  let phase = signals::signal(cfg.initial_phase)
+  let progress = signals::signal(cfg.initial_progress)
+  let stage = signals::signal(cfg.initial_stage)
+  let error_msg = signals::signal(cfg.initial_error)
+  let mut shown = false
+  let mut ended = false
+  let mut closed = false
+  let show = fn() -> Unit {
+    if !shown && !closed {
+      shown = true
+      show_window()
+    }
+  }
+  let close = fn() -> Unit {
+    if !closed {
+      closed = true
+      close_window()
+    }
+  }
+  let started = root.cause_at()
+
+  worker.bind(fn(ev : UpdateEv) -> Unit {
+    match ev {
+      UpdateEv::Step(part, st) => {
+        if phase.get() == UpdatePhase::Working {
+          progress.set(if part > 1.0 { 1.0 } else { part })
+          if st != "" { stage.set(st) }
+          // (the delay's own timer is the tree's: a step said after it shows the window all the same)
+          if root.cause_at() - started >= update_show_after_ms && part < 1.0 { show() }
+        }
+      }
+      UpdateEv::Finished => {
+        if phase.get() == UpdatePhase::Working {
+          progress.set(1.0)
+          phase.set(UpdatePhase::Done)
+        }
+      }
+      UpdateEv::Failed(message) => {
+        error_msg.set(message)
+        phase.set(UpdatePhase::Failed)
+        show()
+      }
+      UpdateEv::Ended => {
+        ended = true
+        close()
+      }
+    }
+  })
+  root.at_moment(started + update_show_after_ms, fn() -> Unit {
+    if !ended && phase.get() == UpdatePhase::Working && progress.get() < 1.0 { show() }
+  })
+  worker.send(UpdateCmd::Listen)
+
+  root.ground(fn() { lg::surface_in(root).canvas })
+
+  <ui::Col in={root} rigid pad_x={24.0} children={fn(shell : view::View) -> Unit {
+    // 1. The window's top row: it drags the window. macOS puts its window buttons here; Windows draws none, so the
+    // window's own close is ours (closing it never stops the update).
+    <ui::Row in={shell} align={.Middle} height={36.0} rigid children={fn(top : view::View) -> Unit {
+      <ui::Row in={top} height={36.0} fill moves_window />
+      if ui::platform() != 0 {
+        <lg::Button in={top} flat ghost height={28.0} pad_x={7.0} label="Close" on_press=>{close()}>
+          <SetupIcon name="close" size={13.0} />
+        </lg::Button>
+      }
+    }} />
+
+    // 2. What this is: Zan's mark, a fixed title, the version.
+    <ui::Row in={shell} align={.Middle} gap={14.0} padding={(0.0, 4.0, 0.0, 0.0)} rigid moves_window>
+      <SetupMark size={44.0} />
+      <ui::Col gap={2.0} fill>
+        <ui::Text
+          text_by=>{if phase.get() == UpdatePhase::Failed { "Update didn’t finish" } else { "Updating Zan" }}
+          size={15.0}
+          weight={600}
+          color_by=>{lg::surface_in(root).ink}
+        />
+        <ui::Text
+          text={if cfg.version != "" { "Version \{cfg.version}" } else { "Zan restarts when it’s done" }}
+          size={12.0}
+          weight={400}
+          color_by=>{lg::surface_in(root).ink_secondary}
+        />
+      </ui::Col>
+    </ui::Row>
+
+    // 3. What is happening now, in one fixed height whatever the phase.
+    <ui::Col in={shell} rigid padding={(0.0, 20.0, 0.0, 24.0)} children={fn(body : view::View) -> Unit {
+      body.pick(
+        fn() -> Bool { phase.get() == UpdatePhase::Failed },
+        fn(slot : view::View, failed : Bool) -> Unit {
+          if failed {
+            <ui::Col in={slot} height={update_body_h} rigid>
+              <ui::Text
+                text_by=>{error_msg.get()}
+                size={13.0}
+                weight={400}
+                color_by=>{lg::surface_in(root).ink}
+                wrap
+              />
+            </ui::Col>
+          } else {
+            <ui::Col in={slot} height={update_body_h} rigid>
+              <lg::ProgressBar
+                label_by=>{stage.get()}
+                value_by=>{if progress.get() < 0.0 { None } else { Some(progress.get()) }}
+              />
+            </ui::Col>
+          }
+        },
+        at_once=true,
+      )
+    }} />
+  }} />
+}

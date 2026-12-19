@@ -11,6 +11,7 @@ Accepted architecture (ADR) and product (PDR) decisions. Read this before changi
 | ADR-005 | Arch | Two-step macOS notarization + R2 release distribution | Accepted | 2026-12-18 | #716 |
 | ADR-006 | Arch | Layer ownership gate: zero silent Invar/Pion workarounds | Accepted | 2026-12-18 | `AGENTS.md` |
 | ADR-007 | Arch | Keep `zan_invar_view_win.cc` fallback until shared texture supports WARP | Accepted | 2026-12-18 | `zan_invar_texture_view_win.cc` |
+| ADR-008 | Arch | The Setup's UI is also the "Updating Zan" window, shipped in both bundles | Accepted | 2026-12-19 | `installer/ui/src/update.pion`, `updater/pion/src/relaunch_ui.pion` |
 | PDR-001 | Product | Headerless Arc-style Peek card + floating right 3-disc rail | Accepted | 2026-12-16 | #620 |
 | PDR-002 | Product | Sidebar: Expanded/Hidden only; no icon rail, no right Web App sidebar | Accepted | 2026-12-16 | #580, #576 |
 | PDR-003 | Product | Native Arc-style top address toolbar + Little Zan link window | Accepted | 2026-12-17 | #601, #645 |
@@ -75,6 +76,13 @@ Rules:
 - **Decision**: The legacy Windows view path stays. `zan_invar_texture_view_win.cc` rejects attach when the context, adapter LUID or WARP software renderer check fails and falls back to it. Windows real-browser CI runs Chromium on WARP (`--use-angle=d3d11-warp`, `ui/scripts/real_browser/profiles.py`) and depends on that path.
 - **Why**: Removing the fallback would break Windows CI and software-rendered machines.
 - **Consequences**: Retire the fallback only after the shared-texture path is verified on hardware, WARP and LUID-mismatch configurations; record that as a superseding entry.
+
+## ADR-008 — The Setup's UI is also the "Updating Zan" window, shipped in both bundles
+
+- **Status**: Accepted · **Date**: 2026-12-19 · **Ref**: `installer/ui/src/update.pion`, `updater/pion/src/relaunch_ui.pion`
+- **Decision**: `zan-updater relaunch` shows update progress through the Setup's own program (`installer/ui`, `ZAN_UPDATE_UI=1`), fed `PROGRESS`/`DONE`/`ERROR` lines on its stdin and gone with that pipe. It ships as `Application\zan-setup-ui.exe` (run from a copy under the profile's `updates\`, never in place) and `Zan.app/Contents/MacOS/zan-setup-ui` (signed like `zan-updater`; the macOS apply excludes its pid). It shows only after 400 ms, or at once for a failure; on Windows it starts only once the elevated Setup is under way (or to tell a failure), never before the UAC prompt.
+- **Why**: One UI program and protocol for install and update; no window for a quick restart, none taking the foreground from UAC.
+- **Consequences**: Fail-open: a missing or failing window never holds the update up; relaunch waits at most 12 s for it after the new Zan starts. The window runs unelevated and only reads the PF64 tree.
 
 ## PDR-001 — Headerless Arc-style Peek card + floating right 3-disc rail
 

@@ -226,6 +226,11 @@ try {
   buildWinPionExe({ pkg: "launcher", out: path.join(payloadDir, "ZanLauncher.exe"), version });
   buildWinPionExe({ pkg: "updater", out: path.join(payloadDir, "zan-updater.exe"), version });
   const releaseTool = buildPionTool({ out: path.join(stageRoot, process.platform === "win32" ? "zan-release-tool.exe" : "zan-release-tool") });
+  // The Setup's own interface is also the "Updating Zan" window zan-updater relaunch shows (from a copy of its own:
+  // run in place it would lock Application\). Signed with the tree; without one, updates go on windowless.
+  if (fs.existsSync(sfxUiPath)) {
+    fs.copyFileSync(sfxUiPath, path.join(payloadDir, "zan-setup-ui.exe"));
+  }
 
   // Windowless launcher for portable zip users (delegates to ZanLauncher.exe when present)
   fs.writeFileSync(

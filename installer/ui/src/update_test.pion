@@ -1,0 +1,315 @@
+// The update window: its pipe protocol, when it shows and closes, and every phase laid out at its one size.
+
+import "lg"
+import "ui"
+import "view"
+
+let longest_failure : String = "Administrator approval was cancelled. Zan reopens on the version you had."
+
+fn quiet_update_worker() -> ui::Worker[UpdateCmd, UpdateEv] {
+  ui::Worker::inline(fn(_cmd : UpdateCmd, _emit : (UpdateEv) -> Unit) -> Unit { () })
+}
+
+test "an unknown part (-1) parses as not known yet, and the Setup's parts are unchanged" {
+  match parse_pipe_line("PROGRESS\t-1\tInstalling update\t") {
+    Some(InstallerEv::Progress(part, stage, _)) => {
+      debug_assert(part < 0.0, "-1 is not known yet")
+      debug_assert(stage == "Installing update", "stage kept")
+    }
+    _ => debug_assert(false, "expected Progress")
+  }
+  match parse_pipe_line("PROGRESS\t45\tInstalling update\t") {
+    Some(InstallerEv::Progress(part, _, _)) => debug_assert(part > 0.44 && part < 0.46, "45%")
+    _ => debug_assert(false, "expected Progress")
+  }
+  match update_event_of_line("PROGRESS\t-1\tInstalling update\t") {
+    Some(UpdateEv::Step(part, stage)) => debug_assert(part < 0.0 && stage == "Installing update", "step")
+    _ => debug_assert(false, "expected Step")
+  }
+  debug_assert(update_event_of_line("DONE\t/Applications/Zan.app") is Some(UpdateEv::Finished), "DONE finishes")
+  match update_event_of_line("ERROR\tZan took too long to quit.") {
+    Some(UpdateEv::Failed(message)) => debug_assert(message == "Zan took too long to quit.", "failure message")
+    _ => debug_assert(false, "expected Failed")
+  }
+  debug_assert(update_event_of_line("HELLO\tthere").is_none(), "unknown line ignored")
+}
+
+test "the pipe reader splits lines across reads, drops CR, skips junk and ends with Ended" {
+  let chunks = [
+    "PROGRESS\t-1\tWaiting for Zan\t\r\nPROG",
+    "RESS\t100\tStarting Zan\t\nnoise\n\nERR",
+    "OR\tZan couldn’t be started.\nDONE\tC:\\Program Files\\Zan\\ZanLauncher.exe",
+  ]
+  let mut next = 0
+  let mut lingered = 0
+  let got : Array[String] = []
+  listen_update_pipe(
+    fn() -> Option[Bytes] {
+      if next < chunks.length() {
+        next += 1
+        Some(chunks[next - 1].to_bytes())
+      } else {
+        None
+      }
+    },
+    fn(ev : UpdateEv) -> Unit {
+      match ev {
+        UpdateEv::Step(part, stage) => got.push("step \{(part * 100.0).round().to_int()} \{stage}")
+        UpdateEv::Finished => got.push("finished")
+        UpdateEv::Failed(message) => got.push("failed \{message}")
+        UpdateEv::Ended => got.push("ended (lingered \{lingered})")
+      }
+    },
+    linger=fn() -> Unit { lingered += 1 },
+  )
+  // The last line has no newline: a pipe that ends mid-line drops it (the updater ends every line).
+  let want = ["step -100 Waiting for Zan", "step 100 Starting Zan", "failed Zan couldn’t be started.", "ended (lingered 1)"]
+  let seen = got.join(" | ")
+  debug_assert(got.length() == want.length(), "events: \{seen}")
+  for i in 0..<want.length() {
+    debug_assert(got[i] == want[i], "event \{i}: \{got[i]}")
+  }
+
+  // A pipe that never failed ends at once.
+  let mut read_once = false
+  let mut lingered_ok = 0
+  let mut ended_ok = false
+  listen_update_pipe(
+    fn() -> Option[Bytes] {
+      if read_once { None } else {
+        read_once = true
+        Some("PROGRESS\t100\tStarting Zan\t\nDONE\t/Applications/Zan.app\n".to_bytes())
+      }
+    },
+    fn(ev : UpdateEv) -> Unit { if ev is UpdateEv::Ended { ended_ok = true } },
+    linger=fn() -> Unit { lingered_ok += 1 },
+  )
+  debug_assert(ended_ok && lingered_ok == 0, "a good update's window goes with the pipe")
+}
+
+test "a quick update never shows the window and closes it once" {
+  let mut emit : Option[(UpdateEv) -> Unit] = None
+  let worker = ui::Worker::inline(fn(_cmd : UpdateCmd, e : (UpdateEv) -> Unit) -> Unit { emit = Some(e) })
+  let mut shows = 0
+  let mut closes = 0
+  let t = ui::Tester::tree(
+    fn(root : view::View) -> Unit {
+      build_update_view(root, UpdateConfig::default(), worker, on_show=fn() -> Unit { shows += 1 }, on_close=fn() -> Unit { closes += 1 })
+    },
+    w=update_window_w,
+    h=update_window_h,
+    theme=lg::ui_theme,
+  )
+  let say = fn(ev : UpdateEv) -> Unit {
+    match emit {
+      Some(e) => e(ev)
+      None => debug_assert(false, "the window asked for the pipe")
+    }
+  }
+  t.frame(ms=100.0)
+  say(UpdateEv::Step(1.0, "Starting Zan"))
+  say(UpdateEv::Finished)
+  say(UpdateEv::Ended)
+  t.frame(ms=16.0)
+  t.frame(ms=1000.0)
+  debug_assert(shows == 0, "a restart done in 100 ms shows nothing (\{shows})")
+  debug_assert(closes == 1, "closed once (\{closes})")
+  t.dispose()
+  worker.close()
+}
+
+test "a slow update shows after update_show_after_ms and closes with the pipe" {
+  let mut emit : Option[(UpdateEv) -> Unit] = None
+  let worker = ui::Worker::inline(fn(_cmd : UpdateCmd, e : (UpdateEv) -> Unit) -> Unit { emit = Some(e) })
+  let mut shows = 0
+  let mut closes = 0
+  let t = ui::Tester::tree(
+    fn(root : view::View) -> Unit {
+      build_update_view(root, UpdateConfig::default(), worker, on_show=fn() -> Unit { shows += 1 }, on_close=fn() -> Unit { closes += 1 })
+    },
+    w=update_window_w,
+    h=update_window_h,
+    theme=lg::ui_theme,
+  )
+  let say = fn(ev : UpdateEv) -> Unit {
+    match emit {
+      Some(e) => e(ev)
+      None => ()
+    }
+  }
+  t.frame(ms=update_show_after_ms - 50.0)
+  debug_assert(shows == 0, "not shown before the delay")
+  say(UpdateEv::Step(-1.0, "Installing update"))
+  t.frame(ms=100.0)
+  debug_assert(shows == 1, "shown once the delay is over (\{shows})")
+  debug_assert(t.find("Installing update").is_some(), "stage shown")
+  say(UpdateEv::Step(0.45, "Installing update"))
+  t.frame(ms=16.0)
+  debug_assert(t.find("Installing update").is_some(), "next stage shown")
+  say(UpdateEv::Step(1.0, "Starting Zan"))
+  say(UpdateEv::Finished)
+  t.frame(ms=16.0)
+  debug_assert(closes == 0, "stays until the pipe ends")
+  say(UpdateEv::Ended)
+  t.frame(ms=16.0)
+  debug_assert(closes == 1 && shows == 1, "closed with the pipe (\{closes}, \{shows})")
+  t.dispose()
+  worker.close()
+
+  // Finished but the pipe still open at the delay (the new Zan starting): nothing is shown for it.
+  let mut emit2 : Option[(UpdateEv) -> Unit] = None
+  let worker2 = ui::Worker::inline(fn(_cmd : UpdateCmd, e : (UpdateEv) -> Unit) -> Unit { emit2 = Some(e) })
+  let mut shows2 = 0
+  let t2 = ui::Tester::tree(
+    fn(root : view::View) -> Unit {
+      build_update_view(root, UpdateConfig::default(), worker2, on_show=fn() -> Unit { shows2 += 1 }, on_close=fn() -> Unit { () })
+    },
+    w=update_window_w,
+    h=update_window_h,
+    theme=lg::ui_theme,
+  )
+  t2.frame(ms=50.0)
+  match emit2 {
+    Some(e) => e(UpdateEv::Finished)
+    None => ()
+  }
+  t2.frame(ms=1000.0)
+  debug_assert(shows2 == 0, "a finished update shows nothing (\{shows2})")
+  t2.dispose()
+  worker2.close()
+}
+
+test "a failure shows at once and stays till the pipe ends, and its close is the window's" {
+  let mut emit : Option[(UpdateEv) -> Unit] = None
+  let worker = ui::Worker::inline(fn(_cmd : UpdateCmd, e : (UpdateEv) -> Unit) -> Unit { emit = Some(e) })
+  let mut shows = 0
+  let mut closes = 0
+  let t = ui::Tester::tree(
+    fn(root : view::View) -> Unit {
+      build_update_view(root, UpdateConfig::default(), worker, on_show=fn() -> Unit { shows += 1 }, on_close=fn() -> Unit { closes += 1 })
+    },
+    w=update_window_w,
+    h=update_window_h,
+    platform=3,
+    theme=lg::ui_theme,
+  )
+  let say = fn(ev : UpdateEv) -> Unit {
+    match emit {
+      Some(e) => e(ev)
+      None => ()
+    }
+  }
+  t.frame(ms=50.0)
+  say(UpdateEv::Failed(longest_failure))
+  t.frame(ms=16.0)
+  debug_assert(shows == 1, "a failure shows at once (\{shows})")
+  debug_assert(t.find("Update didn’t finish").is_some(), "failure title")
+  debug_assert(t.find(longest_failure).is_some(), "failure message")
+  t.frame(ms=update_failed_linger_ms)
+  debug_assert(closes == 0, "still there to be read")
+  say(UpdateEv::Ended)
+  t.frame(ms=16.0)
+  debug_assert(closes == 1, "closes as the pipe ends (\{closes})")
+  t.dispose()
+
+  // Closed by hand: once, and never shown again.
+  let mut closes2 = 0
+  let mut shows2 = 0
+  let t2 = ui::Tester::tree(
+    fn(root : view::View) -> Unit {
+      build_update_view(root, UpdateConfig::{ ..UpdateConfig::default(), initial_phase: UpdatePhase::Failed, initial_error: longest_failure },
+        quiet_update_worker(), on_show=fn() -> Unit { shows2 += 1 }, on_close=fn() -> Unit { closes2 += 1 })
+    },
+    w=update_window_w,
+    h=update_window_h,
+    platform=3,
+    theme=lg::ui_theme,
+  )
+  t2.click(view::Role::Button, label="Close")
+  t2.frame(ms=update_failed_linger_ms + 1000.0)
+  debug_assert(closes2 == 1, "closed once by hand (\{closes2})")
+  debug_assert(shows2 == 0, "a closed window never shows (\{shows2})")
+  t2.dispose()
+  worker.close()
+}
+
+test "macOS draws no close of its own: the system's window buttons are in the top row" {
+  let t = ui::Tester::tree(
+    fn(root : view::View) -> Unit {
+      build_update_view(root, UpdateConfig::default(), quiet_update_worker(), on_show=fn() -> Unit { () }, on_close=fn() -> Unit { () })
+    },
+    w=update_window_w,
+    h=update_window_h,
+    platform=0,
+    theme=lg::ui_theme,
+  )
+  debug_assert(t.find("Close").is_none(), "no close button on macOS")
+  t.dispose()
+}
+
+test "every update phase fits the one window size, the same rows in the same places, light and dark, macOS and Windows" {
+  let base = UpdateConfig::{ ..UpdateConfig::default(), version: "0.5.8" }
+  let phases = [
+    ("waiting", base),
+    ("finishing", UpdateConfig::{ ..base, initial_progress: 0.85, initial_stage: "Finishing update" }),
+    ("installing", UpdateConfig::{ ..base, initial_progress: 0.45, initial_stage: "Installing update" }),
+    ("starting", UpdateConfig::{ ..base, initial_phase: UpdatePhase::Done, initial_progress: 1.0, initial_stage: "Starting Zan" }),
+    ("failed", UpdateConfig::{ ..base, initial_phase: UpdatePhase::Failed, initial_error: longest_failure }),
+    ("no-version", UpdateConfig::{ ..UpdateConfig::default(), initial_phase: UpdatePhase::Failed, initial_error: longest_failure }),
+  ]
+  for platform in [0, 3] {
+    for dark in [false, true] {
+      lg::set_dark(Some(dark))
+      let mut title_y = -1.0
+      for page in phases {
+        let (name, cfg) = page
+        let mode = if dark { "dark" } else { "light" }
+        let label = "update_\{name}_\{platform}_\{mode}"
+        let t = ui::Tester::tree(
+          fn(root : view::View) -> Unit {
+            build_update_view(root, cfg, quiet_update_worker(), on_show=fn() -> Unit { () }, on_close=fn() -> Unit { () })
+          },
+          w=update_window_w,
+          h=update_window_h,
+          platform=platform,
+          dark=dark,
+          theme=lg::ui_theme,
+        )
+        t.frame(ms=16.0)
+        let title = if cfg.initial_phase == UpdatePhase::Failed { "Update didn’t finish" } else { "Updating Zan" }
+        match t.rect_of(title) {
+          Some((_, y, _, _)) => {
+            if title_y < 0.0 { title_y = y }
+            debug_assert(y == title_y, "\{label}: the title stays where it was (\{y} vs \{title_y})")
+          }
+          None => debug_assert(false, "\{label}: title shown")
+        }
+        let last = if cfg.initial_phase == UpdatePhase::Failed { longest_failure } else { cfg.initial_stage }
+        match t.rect_of(last) {
+          Some((_, y, _, h)) => debug_assert(y + h <= update_window_h - 24.0, "\{label}: \{last} ends at \{y + h}, inside the margin")
+          None => debug_assert(false, "\{label}: \{last} shown")
+        }
+        lg::assert_apple_ui(t, label=label)
+        t.assert_contrast(label=label)
+        t.dispose()
+      }
+    }
+  }
+  lg::set_dark(None)
+}
+
+test "both windows show Zan's app icon, its PNG handed over whole" {
+  let t = ui::Tester::tree(
+    fn(root : view::View) -> Unit {
+      build_update_view(root, UpdateConfig::default(), quiet_update_worker(), on_show=fn() -> Unit { () }, on_close=fn() -> Unit { () })
+    },
+    w=update_window_w,
+    h=update_window_h,
+    theme=lg::ui_theme,
+  )
+  match ui::image_bytes_for(zan_logo_key) {
+    Some(png) => debug_assert(png.length() == zan_logo_png.length() && png.length() > 1000, "the icon's PNG is handed over whole")
+    None => debug_assert(false, "the icon is handed over")
+  }
+  t.dispose()
+}

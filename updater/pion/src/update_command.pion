@@ -250,7 +250,7 @@ fn updater_relaunch_command(w : World, args : argp::Matches, user_data : String)
     user_data, wait_pid: args.int("wait-pid").unwrap_or(0),
     target: args.str("target").unwrap_or(""),
     running_bundle_dir: args.str("running-bundle-dir").unwrap_or(""),
-    timeout_ms: timeout,
+    timeout_ms: timeout, ui_program: relaunch_ui_program(w),
   })?
   Ok(0)
 }

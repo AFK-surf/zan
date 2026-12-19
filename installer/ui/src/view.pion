@@ -35,7 +35,8 @@ pub fn build_installer_view(
     match ev {
       InstallerEv::Progress(pct, st, det) => {
         if phase.get() == InstallPhase::Installing {
-          progress.set(pct)
+          // (a part not known yet, below 0, keeps the last one: the Setup engine always says one)
+          if pct >= 0.0 { progress.set(pct) }
           stage.set(st)
           detail.set(det)
         }
@@ -173,15 +174,7 @@ pub fn build_installer_view(
 
     // 2. Compact Arc-style Hero identity header
     <ui::Row in={shell} align={.Middle} gap={14.0} rigid>
-      <ui::Row
-        width={48.0}
-        height={48.0}
-        radius={14.0}
-        center
-        bg_by=>{lg::prominent_accent_fill(lg::surface_in(root).accent, high_contrast=true, dark=lg::is_dark_in(root))}
-      >
-        <ui::Text text="Z" size={22.0} weight={700} color={0xFFFFFFFFL} />
-      </ui::Row>
+      <SetupMark />
 
       <ui::Col gap={3.0} fill>
         <ui::Text

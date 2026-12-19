@@ -3,3 +3,5 @@ deps/
 out/
 *.png
 *.exe
+# (the Setup's own icon, embedded by include_bytes: installer/ui/src/icons.pion)
+!ui/src/zan-logo.png

@@ -696,6 +696,31 @@ jobs:
           "C:\Program Files\LLVM\bin\clang.exe" -std=c11 -O2 -Wall -Wextra -Werror installer/ui/src/pipe_bridge.c installer/ui/tests/pipe_bridge_win_test.c -o out\pipe_bridge_win_test.exe
           if errorlevel 1 exit /b 1
 
+      # The update window (ZAN_UPDATE_UI=1, as zan-updater relaunch starts it): a GUI-subsystem program reading its
+      # stdin pipe, gone soon after that pipe ends (at once after DONE, 8 s after ERROR).
+      - name: Update window reads its stdin pipe and exits with it (D3D11)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $uiExe = (Resolve-Path "out\zan-setup-ui.exe").Path
+          foreach ($case in @(@{ Last = "DONE`tC:\Program Files\Zan\ZanLauncher.exe"; Within = 5000 }, @{ Last = "ERROR`tAdministrator approval was cancelled."; Within = 15000 })) {
+            $psi = [System.Diagnostics.ProcessStartInfo]::new($uiExe)
+            $psi.UseShellExecute = $false
+            $psi.RedirectStandardInput = $true
+            $psi.Environment["ZAN_UPDATE_UI"] = "1"
+            $psi.Environment["ZAN_UPDATE_VERSION"] = "0.5.8"
+            $p = [System.Diagnostics.Process]::Start($psi)
+            $p.StandardInput.WriteLine("PROGRESS`t-1`tInstalling update`t")
+            Start-Sleep -Milliseconds 800
+            $p.StandardInput.WriteLine("PROGRESS`t100`tStarting Zan`t")
+            $p.StandardInput.WriteLine($case.Last)
+            $sw = [System.Diagnostics.Stopwatch]::StartNew()
+            $p.StandardInput.Close()
+            if (-not $p.WaitForExit($case.Within)) { $p.Kill(); throw "update window still running $($case.Within) ms after its pipe ended ($($case.Last))" }
+            if ($p.ExitCode -ne 0) { throw "update window exited $($p.ExitCode)" }
+            Write-Host "update window gone $($sw.ElapsedMilliseconds) ms after its pipe ended ($($case.Last.Split("`t")[0]))"
+          }
+
       - name: Run Real Single-File SFX (Embedded D3D11 UI + Real ZanLauncher) E2E
         shell: pwsh
         run: |
@@ -1350,6 +1375,21 @@ jobs:
         run: |
           chmod +x "$PIONC" "$PION_QBE"
           "$PIONC" test --locked --json updater/pion
+
+      # The update window zan-updater relaunch starts, run from inside a Zan.app as it ships (where a closed window is
+      # only put away): it must still end with its stdin pipe.
+      - name: Update window ends with its pipe inside Zan.app (macOS)
+        env:
+          PIONC: ${{ github.workspace }}/.pion/out/pionc2
+          PION_QBE: ${{ github.workspace }}/.pion/out/qbe
+          PION_RT_LIB: ${{ github.workspace }}/.pion/out/libpionrt.a
+          PION_CACHE_DIR: ${{ runner.temp }}/pion-cas
+        run: |
+          set -euo pipefail
+          mkdir -p installer/deps
+          [ -e installer/deps/invar ] || ln -s ../../ui/deps/invar installer/deps/invar
+          "$PIONC" build -o "$RUNNER_TEMP/zan-setup-ui" installer/ui
+          bash installer/ui/tests/update_window_bundle_smoke.sh "$RUNNER_TEMP/zan-setup-ui"
 
       - name: Run Pion+Invar tests, build cdylib, and run AppKit smoke
         env:
