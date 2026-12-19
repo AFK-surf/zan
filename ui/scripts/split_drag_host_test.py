@@ -662,6 +662,40 @@ int main() {
           "Cmd/Ctrl+Z via HandleUnhandledKey consumes event (returns true) and undoes split");
     Check(!sb.HandleUnhandledKey(undo_key, undo_mods),
           "Cmd/Ctrl+Z via HandleUnhandledKey returns false when undo stack is empty");
+
+    // Closing a tab before the split must not shift the undone tab to the wrong
+    // index: [1(p), 10, 11, 12, 13, 14] -> pair 13 right of 14 -> close 10 ->
+    // undo must restore 13 between 12 and 14 (not after 14).
+    {
+      World w2;
+      w2.AddTab(1, "https://p.test", true, "s1", "");
+      w2.AddTab(10, "https://t0.test", false, "s1", "");
+      w2.AddTab(11, "https://t1.test", false, "s1", "");
+      w2.AddTab(12, "https://t2.test", false, "s1", "");
+      w2.AddTab(13, "https://t3.test", false, "s1", "");
+      w2.AddTab(14, "https://t4.test", false, "s1", "");
+      w2.model->active = 5;
+      auto& sb2 = *w2.sidebar;
+      auto at2 = [&](int id) { return *sb2.FindTabIndexById(w2.model.get(), id); };
+      base::DictValue p;
+      p.Set("sourceId", 13);
+      p.Set("targetId", 14);
+      p.Set("side", "right");
+      sb2.Dispatch(w2.model.get(), "pairSplitTabs", p);
+      Check(sb2.last_ok &&
+                w2.model->tabs[static_cast<size_t>(at2(13))].split ==
+                    w2.model->tabs[static_cast<size_t>(at2(14))].split &&
+                !w2.model->tabs[static_cast<size_t>(at2(13))].split.empty(),
+            "anchor test: paired 13 right of 14");
+      // Close tab 10 (index 1) before undoing.
+      w2.model->tabs.erase(w2.model->tabs.begin() + at2(10));
+      Check(sb2.HandleUndoTabOperationShortcut(),
+            "anchor test: undo succeeds after earlier tab closed");
+      Check(w2.model->tabs[static_cast<size_t>(at2(13))].split.empty() &&
+                w2.model->tabs[static_cast<size_t>(at2(14))].split.empty() &&
+                at2(12) + 1 == at2(13) && at2(13) + 1 == at2(14),
+            "anchor test: 13 restored between 12 and 14 instead of shifting past 14");
+    }
   }
 
   std::cout << "SPLIT_DRAG_HOST_TEST_OK: " << g_checks << " checks passed\n";

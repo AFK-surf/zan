@@ -31,6 +31,8 @@ struct PairSplitUndoRecord {
 
   // Source tab's exact state before pairing.
   int source_prev_index = -1;
+  int source_prev_left_tab_id = -1;
+  int source_prev_right_tab_id = -1;
   bool source_prev_pinned = false;
   std::string source_prev_folder_id;
   std::string source_prev_space_id;
@@ -217,6 +219,46 @@ inline std::optional<int> ComputeClampedUndoMoveIndex(int current_index,
   const int max_idx = is_pinned ? (first_non_pinned - 1) : (tab_count - 1);
   if (max_idx < min_idx) {
     return std::nullopt;
+  }
+  return std::clamp(desired_index, min_idx, max_idx);
+}
+
+// Computes the post-unsplit move target for `source` using live neighbor
+// anchors in the same pinned/unpinned partition first (so closing or inserting
+// tabs before the split does not shift `source` to the wrong slot), falling
+// back to the clamped pre-split index when neither neighbor survives in the
+// partition.
+inline std::optional<int> ComputeAnchoredUndoMoveIndex(
+    int current_index,
+    int desired_index,
+    std::optional<int> left_anchor_index,
+    std::optional<int> right_anchor_index,
+    bool is_pinned,
+    int first_non_pinned,
+    int tab_count) {
+  if (current_index < 0 || current_index >= tab_count || tab_count <= 0 ||
+      desired_index < 0) {
+    return std::nullopt;
+  }
+  const int min_idx = is_pinned ? 0 : first_non_pinned;
+  const int max_idx = is_pinned ? (first_non_pinned - 1) : (tab_count - 1);
+  if (max_idx < min_idx) {
+    return std::nullopt;
+  }
+  auto in_partition = [min_idx, max_idx, current_index](int idx) {
+    return idx >= min_idx && idx <= max_idx && idx != current_index;
+  };
+  if (left_anchor_index && in_partition(*left_anchor_index)) {
+    const int target = (*left_anchor_index < current_index)
+                           ? (*left_anchor_index + 1)
+                           : *left_anchor_index;
+    return std::clamp(target, min_idx, max_idx);
+  }
+  if (right_anchor_index && in_partition(*right_anchor_index)) {
+    const int target = (*right_anchor_index > current_index)
+                           ? (*right_anchor_index - 1)
+                           : *right_anchor_index;
+    return std::clamp(target, min_idx, max_idx);
   }
   return std::clamp(desired_index, min_idx, max_idx);
 }

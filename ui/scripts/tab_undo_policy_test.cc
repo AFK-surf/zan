@@ -25,6 +25,7 @@ void Check(bool ok, const char* what) {
   }
 }
 
+using zan::ComputeAnchoredUndoMoveIndex;
 using zan::ComputeClampedUndoMoveIndex;
 using zan::IsInvarUnhandledTabUndoKey;
 using zan::PairSplitUndoRecord;
@@ -392,6 +393,31 @@ void TestDeletedFolderFallbackAndClamping() {
       /*current_index=*/1, /*desired_index=*/9, /*is_pinned=*/false,
       /*first_non_pinned=*/1, /*tab_count=*/3);
   Check(clamped.has_value() && *clamped == 2, "desired index clamps to count-1");
+
+  // Neighbor-anchored undo index: closing a tab before the split must not shift
+  // the restored tab past its former right neighbor.
+  // Before split: [T0, T1, T2, T3, T4] -> pair T3 right of T4 -> close T0 ->
+  // unsplit gives [T1, T2, T4, T3] (T2 at 1, T3 at 3); left anchor T2 keeps T3 at 2.
+  const auto anchored_left = ComputeAnchoredUndoMoveIndex(
+      /*current_index=*/3, /*desired_index=*/3, /*left_anchor_index=*/1,
+      /*right_anchor_index=*/2, /*is_pinned=*/false, /*first_non_pinned=*/0,
+      /*tab_count=*/4);
+  Check(anchored_left.has_value() && *anchored_left == 2,
+        "left anchor restores T3 immediately after T2 despite earlier tab close");
+  // When left neighbor was closed, right anchor restores immediately before it.
+  const auto anchored_right = ComputeAnchoredUndoMoveIndex(
+      /*current_index=*/1, /*desired_index=*/1,
+      /*left_anchor_index=*/std::nullopt, /*right_anchor_index=*/0,
+      /*is_pinned=*/false, /*first_non_pinned=*/0, /*tab_count=*/3);
+  Check(anchored_right.has_value() && *anchored_right == 0,
+        "right anchor restores tab before surviving right neighbor");
+  // Anchor in a different pinned partition is ignored; falls back to clamped index.
+  const auto cross_partition = ComputeAnchoredUndoMoveIndex(
+      /*current_index=*/2, /*desired_index=*/3, /*left_anchor_index=*/0,
+      /*right_anchor_index=*/std::nullopt, /*is_pinned=*/false,
+      /*first_non_pinned=*/1, /*tab_count=*/4);
+  Check(cross_partition.has_value() && *cross_partition == 3,
+        "anchor outside current pinned partition falls back to clamped index");
 }
 
 void TestShortcutGuards() {
