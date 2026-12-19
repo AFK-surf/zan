@@ -654,6 +654,100 @@ static void test_diagnostics(NSString *arg) {
   puts("REMOTE_DIAGNOSTICS_OK action, UI heartbeat, GPU and renderer events");
 }
 
+static int unhandled_consume;
+static unsigned unhandled_calls;
+static uint32_t unhandled_key, unhandled_mods;
+
+static int32_t on_unhandled_key_test(void *ctx, uint32_t key, uint32_t mods) {
+  (void)ctx;
+  ++unhandled_calls;
+  unhandled_key = key;
+  unhandled_mods = mods;
+  return unhandled_consume && key == 6u && mods == 8u ? 1 : 0;
+}
+
+static void test_unhandled_key_consumption(void) {
+  [NSApplication sharedApplication];
+  NSWindow *window = [[NSWindow alloc]
+      initWithContentRect:NSMakeRect(0, 0, 240, 640)
+                styleMask:NSWindowStyleMaskBorderless
+                  backing:NSBackingStoreBuffered
+                    defer:YES];
+  ZanInvarHostVtable host = {
+      .struct_size = sizeof(host),
+      .host_flags = ZAN_INVAR_HOST_FLAG_UNHANDLED_KEY_CONSUMES,
+      .on_unhandled_key = on_unhandled_key_test};
+  int sid = api->attach("sidebar", 7, 0, &host, NULL);
+  assert(sid > 0);
+  NSView *box = (__bridge NSView *)api->view(sid);
+  box.frame = NSMakeRect(0, 0, 240, 640);
+  window.contentView = box;
+  NSView *v = box.subviews.lastObject;
+  assert(v && [window makeFirstResponder:v]);
+  NSEvent *cmdZ = [NSEvent keyEventWithType:NSEventTypeKeyDown
+                                   location:NSZeroPoint
+                              modifierFlags:NSEventModifierFlagCommand
+                                  timestamp:0
+                               windowNumber:window.windowNumber
+                                    context:nil
+                                 characters:@"z"
+                charactersIgnoringModifiers:@"z"
+                                  isARepeat:NO
+                                    keyCode:6];
+  NSEvent *cmdW = [NSEvent keyEventWithType:NSEventTypeKeyDown
+                                   location:NSZeroPoint
+                              modifierFlags:NSEventModifierFlagCommand
+                                  timestamp:0
+                               windowNumber:window.windowNumber
+                                    context:nil
+                                 characters:@"w"
+                charactersIgnoringModifiers:@"w"
+                                  isARepeat:NO
+                                    keyCode:13];
+  NSEvent *cmdComma = [NSEvent keyEventWithType:NSEventTypeKeyDown
+                                       location:NSZeroPoint
+                                  modifierFlags:NSEventModifierFlagCommand
+                                      timestamp:0
+                                   windowNumber:window.windowNumber
+                                        context:nil
+                                     characters:@","
+                    charactersIgnoringModifiers:@","
+                                      isARepeat:NO
+                                        keyCode:43];
+  unhandled_calls = 0;
+  unhandled_consume = 1;
+  assert([v performKeyEquivalent:cmdZ] == YES);
+  assert(unhandled_calls == 1 && unhandled_key == 6u && unhandled_mods == 8u);
+  assert([v performKeyEquivalent:cmdW] == NO);
+  assert(unhandled_calls == 2 && unhandled_key == 13u && unhandled_mods == 8u);
+  unhandled_consume = 0;
+  assert([v performKeyEquivalent:cmdZ] == NO);
+  assert(unhandled_calls == 3 && unhandled_key == 6u && unhandled_mods == 8u);
+  api->detach(sid);
+
+  // Legacy host (host_flags == 0): simulates prebuilt older Chromium whose
+  // `on_unhandled_key` has a `void` signature leaving non-zero garbage in w0.
+  // The UI must use the legacy void path and NEVER swallow Cmd+, or Cmd+Z.
+  ZanInvarHostVtable legacy_host = {.struct_size = sizeof(legacy_host),
+                                    .host_flags = 0u,
+                                    .on_unhandled_key = on_unhandled_key_test};
+  int legacy_sid = api->attach("sidebar", 7, 0, &legacy_host, NULL);
+  assert(legacy_sid > 0);
+  NSView *legacy_box = (__bridge NSView *)api->view(legacy_sid);
+  legacy_box.frame = NSMakeRect(0, 0, 240, 640);
+  window.contentView = legacy_box;
+  NSView *lv = legacy_box.subviews.lastObject;
+  assert(lv && [window makeFirstResponder:lv]);
+  unhandled_calls = 0;
+  unhandled_consume = 1;
+  assert([lv performKeyEquivalent:cmdZ] == NO);
+  assert(unhandled_calls == 1 && unhandled_key == 6u && unhandled_mods == 8u);
+  assert([lv performKeyEquivalent:cmdComma] == NO);
+  assert(unhandled_calls == 2 && unhandled_key == 43u && unhandled_mods == 8u);
+  api->detach(legacy_sid);
+  puts("REMOTE_UNHANDLED_KEY_OK consumed->YES, pass-through->NO, legacy->NO");
+}
+
 int main(int argc, char **argv) {
   @autoreleasepool {
     setbuf(stdout, NULL);
@@ -674,6 +768,7 @@ int main(int argc, char **argv) {
       assert(!box.wantsLayer && !box.layer);
       api->detach(1);
       test_scales();
+      test_unhandled_key_consumption();
       test_diagnostics(@(argv[2]));
       NSView *local = [NSView new];
       ZanApplyNativeClip(local, 12);

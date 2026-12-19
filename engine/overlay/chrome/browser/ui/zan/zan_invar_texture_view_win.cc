@@ -123,8 +123,10 @@ bool ZanInvarTextureViewWin::AttachInvarSurfaceWithLuid(uint32_t low,
   ZanInvarTextureVtable vt = {};
   vt.struct_size = sizeof(vt);
   vt.base.struct_size = sizeof(vt.base);
+  vt.base.host_flags = ZAN_INVAR_HOST_FLAG_UNHANDLED_KEY_CONSUMES;
   vt.base.invoke_json = &ZanInvarTextureViewWin::OnInvokeJsonThunk;
   vt.base.set_drag_rects = &ZanInvarTextureViewWin::OnSetDragRectsThunk;
+  vt.base.on_unhandled_key = &ZanInvarTextureViewWin::OnUnhandledKeyThunk;
   vt.on_texture_ready = &ZanInvarTextureViewWin::OnInvarTextureReadyThunk;
   surface_id_ = loader->attach_texture()(
       surface_kind_.data(), static_cast<uint32_t>(surface_kind_.size()), px.w,
@@ -232,6 +234,11 @@ void ZanInvarTextureViewWin::SetInvokeJsonCallback(InvokeJsonCallback callback) 
 
 void ZanInvarTextureViewWin::SetDragRectsCallback(DragRectsCallback callback) {
   on_drag_rects_ = std::move(callback);
+}
+
+void ZanInvarTextureViewWin::SetUnhandledKeyCallback(
+    UnhandledKeyCallback callback) {
+  on_unhandled_key_ = std::move(callback);
 }
 
 void ZanInvarTextureViewWin::SetHaltedCallback(base::RepeatingClosure callback) {
@@ -861,6 +868,14 @@ void ZanInvarTextureViewWin::OnSetDragRectsThunk(void* host_ctx,
   auto* self = static_cast<ZanInvarTextureViewWin*>(host_ctx);
   if (!self || !self->on_drag_rects_) return;
   self->on_drag_rects_.Run(rects, count);
+}
+// static
+int32_t ZanInvarTextureViewWin::OnUnhandledKeyThunk(void* host_ctx,
+                                                    uint32_t key_code,
+                                                    uint32_t mods) {
+  auto* self = static_cast<ZanInvarTextureViewWin*>(host_ctx);
+  if (!self || !self->on_unhandled_key_) return 0;
+  return self->on_unhandled_key_.Run(key_code, mods) ? 1 : 0;
 }
 bool ZanInvarTextureViewWin::IsContextReady() const {
   return context_provider_ && !context_provider_->IsLost() &&

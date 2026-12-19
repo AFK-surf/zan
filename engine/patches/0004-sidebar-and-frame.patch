@@ -103,7 +103,7 @@ index c5d86ed07676b4a91959662c14c6c4ce0cf7cc82..4dcedfa116ec9eb52f5ccb20ed9b2742
      ":contents_container_view",
      ":contents_separator",
 diff --git a/chrome/browser/ui/views/frame/browser_view.cc b/chrome/browser/ui/views/frame/browser_view.cc
-index 27d263869758b35bb1b47480f81f2086bd2975b6..2deb6d47e26ff5dea88079aaf1ba2df135a45bfd 100644
+index 27d263869758b35bb1b47480f81f2086bd2975b6..3389dfa1eec900cf23003ae8226b3633b1c8710d 100644
 --- a/chrome/browser/ui/views/frame/browser_view.cc
 +++ b/chrome/browser/ui/views/frame/browser_view.cc
 @@ -2,8 +2,17 @@
@@ -632,7 +632,7 @@ index 27d263869758b35bb1b47480f81f2086bd2975b6..2deb6d47e26ff5dea88079aaf1ba2df1
    EnsureFocusOrder();
  
    // At this point a ToolbarButtonProvider must have been set. It is set only
-@@ -5178,8 +5457,49 @@ bool BrowserView::AcceleratorPressed(const ui::Accelerator& accelerator) {
+@@ -5178,8 +5457,69 @@ bool BrowserView::AcceleratorPressed(const ui::Accelerator& accelerator) {
      return true;
    }
  #endif
@@ -643,6 +643,26 @@ index 27d263869758b35bb1b47480f81f2086bd2975b6..2deb6d47e26ff5dea88079aaf1ba2df1
 +  // Host's command_updater instead of the active Route D Member's profile).
 +  if (zan::IsShellEnabled() && !IsRunningInForcedAppMode() &&
 +      browser()->GetType() == BrowserWindowInterface::Type::TYPE_NORMAL) {
++    // ZAN_TAB_UNDO_SHORTCUT: Cmd+Z (macOS) / Ctrl+Z (Win/Linux) undoes the top
++    // tab operation (e.g. drag-to-split) only when focus is not in an editable
++    // field (WebContents editable element or Views Textfield).
++    if (accelerator ==
++        ui::Accelerator(ui::VKEY_Z,
++                        BUILDFLAG(IS_MAC) ? ui::EF_COMMAND_DOWN
++                                          : ui::EF_CONTROL_DOWN)) {
++      views::View* focused =
++          GetFocusManager() ? GetFocusManager()->GetFocusedView() : nullptr;
++      const bool focused_textfield =
++          focused && views::IsViewClass<views::Textfield>(focused);
++      content::WebContents* active_wc = GetActiveWebContents();
++      const bool web_editable =
++          active_wc && active_wc->IsFocusedElementEditable();
++      if (!zan::ShouldHandleTabUndoAccelerator(
++              accelerator.IsRepeat(), focused_textfield, web_editable)) {
++        return false;
++      }
++      return zan::TryHandleTabUndoShortcut(browser_);
++    }
 +    // ZAN_SPACE_SHORTCUTS: the keys of the window's Nth Space have no command
 +    // id of Chromium's; all nine are Zan's, whether or not a Space answers.
 +    if (const int space =
@@ -682,7 +702,7 @@ index 27d263869758b35bb1b47480f81f2086bd2975b6..2deb6d47e26ff5dea88079aaf1ba2df1
    // Though AcceleratorManager should not send unknown |accelerator| to us, it's
    // still possible the command cannot be executed now.
    if (!FindCommandIdForAccelerator(accelerator, &command_id)) {
-@@ -5232,9 +5552,9 @@ void BrowserView::LoadingAnimationCallback(base::TimeTicks timestamp) {
+@@ -5232,9 +5572,9 @@ void BrowserView::LoadingAnimationCallback(base::TimeTicks timestamp) {
    if (!GetWidget() || GetWidget()->IsClosed()) {
      return;
    }
@@ -693,7 +713,7 @@ index 27d263869758b35bb1b47480f81f2086bd2975b6..2deb6d47e26ff5dea88079aaf1ba2df1
      // even if the tabstrip isn't currently visible so they're in the right
      // state when it returns.
      tab_strip_view()->UpdateLoadingAnimations(timestamp -
-@@ -5706,16 +6026,74 @@ void BrowserView::LoadAccelerators() {
+@@ -5706,16 +6046,86 @@ void BrowserView::LoadAccelerators() {
        }
      }
  #endif
@@ -760,6 +780,18 @@ index 27d263869758b35bb1b47480f81f2086bd2975b6..2deb6d47e26ff5dea88079aaf1ba2df1
 +      if (!accelerator_table_.contains(accel)) {
 +        focus_manager->RegisterAccelerator(
 +            accel, ui::AcceleratorManager::kNormalPriority, this);
++      }
++    }
++    // ZAN_TAB_UNDO_SHORTCUT: Cmd+Z (macOS) / Ctrl+Z (Win/Linux) registered at
++    // kNormalPriority so WebContents / Blink and Views Textfields always get
++    // first crack at text undo; AcceleratorPressed handles non-editable focus.
++    {
++      const ui::Accelerator undo_accel(
++          ui::VKEY_Z,
++          BUILDFLAG(IS_MAC) ? ui::EF_COMMAND_DOWN : ui::EF_CONTROL_DOWN);
++      if (!accelerator_table_.contains(undo_accel)) {
++        focus_manager->RegisterAccelerator(
++            undo_accel, ui::AcceleratorManager::kNormalPriority, this);
 +      }
 +    }
 +  }

@@ -34,6 +34,7 @@
 #include "chrome/browser/ui/zan/zan_sidebar_dismiss_policy.h"
 #include "chrome/browser/ui/zan/zan_sidebar_mode_policy.h"
 #include "chrome/browser/ui/zan/zan_split_drag_policy.h"
+#include "chrome/browser/ui/zan/zan_tab_undo_policy.h"
 #include "chrome/browser/ui/zan/zan_tab_batch_policy.h"
 #include "chrome/browser/ui/zan/zan_tab_tearoff_policy.h"
 #include "chrome/browser/ui/zan/zan_toast_policy.h"
@@ -182,6 +183,13 @@ class ZanInvarSidebar : public TabStripModelObserver,
   // Handles Ctrl/Cmd+W on an active pinned tab (Zen unload-switch policy).
   // Returns true if the active tab was pinned and handled (consumed).
   bool HandleClosePinnedTabShortcut();
+  // Undoes the latest recorded tab operation for the active profile in this
+  // window (currently drag-to-split pairing). Returns true if an entry was
+  // applied, false if the stack had no valid entry.
+  bool HandleUndoTabOperationShortcut();
+  // Handles unhandled Cmd/Ctrl shortcuts forwarded from non-text sidebar focus.
+  // Returns true when consumed (stopping AppKit menu / Win32 fallback).
+  bool HandleUnhandledKey(uint32_t key_code, uint32_t mods);
   // Shows the window's Nth Space (0-based, in the order the snapshot lists
   // them) as picking it in the sidebar does. False where there is none.
   bool HandleSelectSpaceShortcut(int index);
@@ -302,9 +310,9 @@ class ZanInvarSidebar : public TabStripModelObserver,
   static void OnSetDragRectsThunk(void* host_ctx,
                                   const ZanInvarRect* rects,
                                   uint32_t count);
-  static void OnUnhandledKeyThunk(void* host_ctx,
-                                  uint32_t key_code,
-                                  uint32_t mods);
+  static int32_t OnUnhandledKeyThunk(void* host_ctx,
+                                     uint32_t key_code,
+                                     uint32_t mods);
   static void OnComposedThunk(void* host_ctx,
                               int32_t surface_id,
                               int32_t composed);
@@ -400,7 +408,6 @@ class ZanInvarSidebar : public TabStripModelObserver,
                         const std::string& method,
                         const std::string& params_json);
   void HandleSetDragRects(const ZanInvarRect* rects, uint32_t count);
-  void HandleUnhandledKey(uint32_t key_code, uint32_t mods);
   void Reply(int32_t target_surface_id,
              uint64_t req_id,
              bool ok,
@@ -655,6 +662,7 @@ class ZanInvarSidebar : public TabStripModelObserver,
   // for still-open tabs in another Profile's member Browser.
   base::flat_map<std::string, base::flat_map<int, TabPlacement>>
       tab_placements_by_profile_;
+  zan::TabUndoStack tab_undo_stack_;
   std::unique_ptr<ActiveSecurityObserver> active_security_observer_;
   std::unique_ptr<ActiveContentSettingsObserver>
       active_content_settings_observer_;

@@ -84,10 +84,12 @@ source_set("zan_hooks") {
     "zan_site_controls_policy.h",
     "zan_space_shortcut_policy.h",
     "zan_space_theme_policy.h",
-    "zan_window_backdrop.h",
-    "zan_window_backdrop_policy.h",
+    "zan_split_drag_policy.h",
+    "zan_tab_undo_policy.h",
     "zan_win_identity_policy.h",
     "zan_win_layout_policy.h",
+    "zan_window_backdrop.h",
+    "zan_window_backdrop_policy.h",
   ]
   sources = [
     "zan_hooks.cc",
@@ -306,7 +308,6 @@ source_set("zan") {
     "zan_shared_store.h",
     "zan_shell_view.cc",
     "zan_site_data.cc",
-    "zan_split_drag_policy.h",
     "zan_tab_meta.cc",
     "zan_tab_meta.h",
     "zan_tab_batch_policy.h",

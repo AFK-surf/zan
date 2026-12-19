@@ -27,9 +27,10 @@ static int enqueue(void *ctx, ZanRemoteLease key, void *data, uint32_t flags) {
   return 1;
 }
 
-static void key(void *ctx, uint32_t code, uint32_t mods) {
+static int32_t key(void *ctx, uint32_t code, uint32_t mods) {
   assert((ctx == &keys || ctx == &localKeys) && code == 31 && mods == 8);
   ++*(int *)ctx;
+  return 0;
 }
 
 static void invoke(void *ctx, uint64_t req, const char *method, uint32_t n,

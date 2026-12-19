@@ -155,8 +155,14 @@ static int attach_ex(const char *kind, uint32_t len, int clear, int flags,
   parent = [[ZanRemoteBox alloc] initWithFrame:NSMakeRect(0, 0, 1, 1)];
   int sid = zan_invar_attach_ex(kind, len, clear, flags, table, ctx);
   if (sid > 0) {
-    if (table && table->on_unhandled_key)
-      iv_remote_set_unhandled_key(sid, zan_bridge_on_invar_unhandled_key);
+    if (table && table->on_unhandled_key) {
+      if (table->host_flags & ZAN_INVAR_HOST_FLAG_UNHANDLED_KEY_CONSUMES) {
+        iv_remote_set_unhandled_key_handler(
+            sid, zan_bridge_on_invar_unhandled_key, NULL);
+      } else {
+        iv_remote_set_unhandled_key(sid, zan_bridge_on_invar_unhandled_key_void);
+      }
+    }
     boxes[sid] = parent;
     parent.surface = sid;
     parent.overlay = len == 7 && !memcmp(kind, "overlay", 7);

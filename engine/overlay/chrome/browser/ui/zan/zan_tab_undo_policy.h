@@ -1,0 +1,247 @@
+#ifndef CHROME_BROWSER_UI_ZAN_ZAN_TAB_UNDO_POLICY_H_
+#define CHROME_BROWSER_UI_ZAN_ZAN_TAB_UNDO_POLICY_H_
+
+#include <algorithm>
+#include <cstddef>
+#include <cstdint>
+#include <deque>
+#include <map>
+#include <optional>
+#include <string>
+#include <utility>
+
+#include "chrome/browser/ui/zan/zan_split_drag_policy.h"
+
+namespace zan {
+
+// Pure, Chromium-free per-window (profile-isolated) tab operation undo stack
+// and planning policy. Extensible via TabUndoOpKind; currently records
+// drag-to-split pairing operations.
+
+inline constexpr size_t kDefaultMaxTabUndoEntriesPerProfile = 32;
+
+enum class TabUndoOpKind {
+  kPairSplit,
+};
+
+struct PairSplitUndoRecord {
+  int source_tab_id = -1;
+  int target_tab_id = -1;
+  std::string split_id;
+
+  // Source tab's exact state before pairing.
+  int source_prev_index = -1;
+  bool source_prev_pinned = false;
+  std::string source_prev_folder_id;
+  std::string source_prev_space_id;
+
+  // Window state before pairing.
+  int prev_active_tab_id = -1;
+  std::string prev_active_space_id;
+};
+
+struct TabUndoEntry {
+  TabUndoOpKind kind = TabUndoOpKind::kPairSplit;
+  PairSplitUndoRecord pair_split;
+};
+
+inline bool IsValidTabUndoEntry(const TabUndoEntry& entry) {
+  switch (entry.kind) {
+    case TabUndoOpKind::kPairSplit: {
+      const auto& r = entry.pair_split;
+      return r.source_tab_id > 0 && r.target_tab_id > 0 &&
+             r.source_tab_id != r.target_tab_id && r.source_prev_index >= 0;
+    }
+  }
+  return false;
+}
+
+class TabUndoStack {
+ public:
+  explicit TabUndoStack(
+      size_t max_entries_per_profile = kDefaultMaxTabUndoEntriesPerProfile)
+      : max_entries_per_profile_(max_entries_per_profile) {}
+
+  void Push(const std::string& profile_id, TabUndoEntry entry) {
+    if (profile_id.empty() || max_entries_per_profile_ == 0 ||
+        !IsValidTabUndoEntry(entry)) {
+      return;
+    }
+    auto& stack = stacks_by_profile_[profile_id];
+    stack.push_back(std::move(entry));
+    while (stack.size() > max_entries_per_profile_) {
+      stack.pop_front();
+    }
+  }
+
+  std::optional<TabUndoEntry> Pop(const std::string& profile_id) {
+    auto it = stacks_by_profile_.find(profile_id);
+    if (it == stacks_by_profile_.end() || it->second.empty()) {
+      return std::nullopt;
+    }
+    TabUndoEntry top = std::move(it->second.back());
+    it->second.pop_back();
+    if (it->second.empty()) {
+      stacks_by_profile_.erase(it);
+    }
+    return top;
+  }
+
+  bool Empty(const std::string& profile_id) const {
+    auto it = stacks_by_profile_.find(profile_id);
+    return it == stacks_by_profile_.end() || it->second.empty();
+  }
+
+  size_t Size(const std::string& profile_id) const {
+    auto it = stacks_by_profile_.find(profile_id);
+    return it == stacks_by_profile_.end() ? 0 : it->second.size();
+  }
+
+  void ClearProfile(const std::string& profile_id) {
+    stacks_by_profile_.erase(profile_id);
+  }
+
+  void ClearAll() { stacks_by_profile_.clear(); }
+
+ private:
+  size_t max_entries_per_profile_ = kDefaultMaxTabUndoEntriesPerProfile;
+  std::map<std::string, std::deque<TabUndoEntry>> stacks_by_profile_;
+};
+
+struct UndoPairSplitLiveState {
+  SplitDragTabState source;
+  SplitDragTabState target;
+  bool prev_active_exists = false;
+  bool prev_source_folder_exists = true;
+  bool prev_source_space_exists = true;
+  bool prev_active_space_exists = true;
+  std::string current_active_space_id;
+};
+
+enum class UndoPairSplitDecision {
+  kDiscard,
+  kApply,
+};
+
+struct UndoPairSplitPlan {
+  UndoPairSplitDecision decision = UndoPairSplitDecision::kDiscard;
+  bool remove_split = false;
+  bool restore_pinned = false;
+  bool target_pinned = false;
+  bool restore_placement = false;
+  std::string target_folder_id;
+  std::string target_space_id;
+  bool move_source = false;
+  int target_index = -1;
+  bool restore_active_tab = false;
+  int target_active_tab_id = -1;
+  bool restore_active_space = false;
+  std::string target_active_space_id;
+};
+
+inline UndoPairSplitPlan PlanUndoPairSplit(const PairSplitUndoRecord& rec,
+                                           const UndoPairSplitLiveState& live) {
+  UndoPairSplitPlan plan;
+  if (rec.source_tab_id <= 0 || rec.target_tab_id <= 0 ||
+      rec.source_tab_id == rec.target_tab_id || rec.source_prev_index < 0) {
+    return plan;
+  }
+  if (!live.source.exists || !live.target.exists) {
+    return plan;
+  }
+  if (live.source.id != rec.source_tab_id ||
+      live.target.id != rec.target_tab_id) {
+    return plan;
+  }
+  if (live.source.is_placeholder || live.target.is_placeholder) {
+    return plan;
+  }
+  if (live.source.split_id.empty() || live.target.split_id.empty() ||
+      live.source.split_id != live.target.split_id) {
+    return plan;
+  }
+  if (!rec.split_id.empty() && live.source.split_id != rec.split_id) {
+    return plan;
+  }
+  if (live.source.is_essential &&
+      (!rec.source_prev_pinned || !rec.source_prev_folder_id.empty())) {
+    return plan;
+  }
+
+  plan.decision = UndoPairSplitDecision::kApply;
+  plan.remove_split = true;
+
+  plan.target_pinned = rec.source_prev_pinned;
+  plan.restore_pinned = (live.source.pinned != rec.source_prev_pinned);
+
+  plan.target_space_id =
+      (!rec.source_prev_space_id.empty() && live.prev_source_space_exists)
+          ? rec.source_prev_space_id
+          : live.source.space_id;
+  plan.target_folder_id =
+      (!rec.source_prev_folder_id.empty() && live.prev_source_folder_exists)
+          ? rec.source_prev_folder_id
+          : std::string();
+  plan.restore_placement = (plan.target_folder_id != live.source.folder_id) ||
+                           (plan.target_space_id != live.source.space_id);
+
+  plan.move_source = true;
+  plan.target_index = rec.source_prev_index;
+
+  if (live.prev_active_exists && rec.prev_active_tab_id > 0) {
+    plan.restore_active_tab = true;
+    plan.target_active_tab_id = rec.prev_active_tab_id;
+  }
+
+  if (!rec.prev_active_space_id.empty() && live.prev_active_space_exists &&
+      live.current_active_space_id != rec.prev_active_space_id) {
+    plan.restore_active_space = true;
+    plan.target_active_space_id = rec.prev_active_space_id;
+  }
+
+  return plan;
+}
+
+// Clamps a recorded pre-split index into the valid pinned/unpinned partition
+// after the split has been removed and pinned state restored.
+inline std::optional<int> ComputeClampedUndoMoveIndex(int current_index,
+                                                      int desired_index,
+                                                      bool is_pinned,
+                                                      int first_non_pinned,
+                                                      int tab_count) {
+  if (current_index < 0 || current_index >= tab_count || tab_count <= 0 ||
+      desired_index < 0) {
+    return std::nullopt;
+  }
+  const int min_idx = is_pinned ? 0 : first_non_pinned;
+  const int max_idx = is_pinned ? (first_non_pinned - 1) : (tab_count - 1);
+  if (max_idx < min_idx) {
+    return std::nullopt;
+  }
+  return std::clamp(desired_index, min_idx, max_idx);
+}
+
+// Guard for Chromium BrowserView::AcceleratorPressed(Cmd+Z / Ctrl+Z): never
+// steal undo from an editable webpage element, a Views Textfield, or repeat.
+inline bool ShouldHandleTabUndoAccelerator(bool is_repeat,
+                                           bool focused_view_is_textfield,
+                                           bool web_contents_focused_editable) {
+  return !is_repeat && !focused_view_is_textfield &&
+         !web_contents_focused_editable;
+}
+
+// Matches Invar's unhandled-key handler for Cmd+Z (macOS: kVK_ANSI_Z=6,
+// mods=8) and Ctrl+Z (Windows: Win32 VK 'Z'=0x5A, mods=2). Invar only invokes
+// the handler when no Invar text input owns the shortcut.
+inline bool IsInvarUnhandledTabUndoKey(bool is_mac,
+                                       uint32_t key_code,
+                                       uint32_t mods) {
+  if (is_mac) {
+    return mods == 8u && key_code == 6u;
+  }
+  return mods == 2u && key_code == 0x5Au;
+}
+
+}  // namespace zan
+
+#endif  // CHROME_BROWSER_UI_ZAN_ZAN_TAB_UNDO_POLICY_H_

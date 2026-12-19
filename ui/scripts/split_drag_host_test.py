@@ -27,11 +27,24 @@ SPLIT_DRAG_IMPL = take(
     "// Whether the strip a batch runs on still stands",
     "void ZanInvarSidebar::CloseTabForUser",
 )
+UNHANDLED_KEY_IMPL = take(
+    SIDEBAR_CC,
+    "bool ZanInvarSidebar::HandleUnhandledKey(",
+    "void ZanInvarSidebar::CloseTabsForDeletedSpace(",
+)
 
 HARNESS = stubs.STD_INCLUDES + r"""
 #include "chrome/browser/ui/zan/zan_split_drag_policy.h"
 #include "chrome/browser/ui/zan/zan_tab_batch_policy.h"
+#include "chrome/browser/ui/zan/zan_tab_undo_policy.h"
 #include "chrome/browser/ui/zan/zan_toast_policy.h"
+
+#ifndef BUILDFLAG
+#define BUILDFLAG(x) x
+#endif
+#ifndef IS_MAC
+#define IS_MAC __TEST_IS_MAC__
+#endif
 
 namespace {
 """ + stubs.checker("SPLIT_DRAG_HOST_FAIL") + r"""}  // namespace
@@ -192,6 +205,7 @@ class ZanInvarSidebar {
   std::string cached_favorites_profile_id_ = "Default";
   base::ListValue cached_folders_;
   std::map<std::string, std::map<int, TabPlacement>> tab_placements_by_profile_;
+  zan::TabUndoStack tab_undo_stack_;
   zan::SnapshotBatch snapshot_batch_;
   base::OneShotTimer snapshot_coalesce_timer_;
   int pushes = 0;
@@ -257,6 +271,8 @@ class ZanInvarSidebar {
                            const base::DictValue& params,
                            int32_t reply_surface_id,
                            uint64_t req_id);
+  bool HandleUndoTabOperationShortcut();
+  bool HandleUnhandledKey(uint32_t key_code, uint32_t mods);
   void HandleUnsplitTab(TabStripModel* model,
                         const base::DictValue& params,
                         int32_t reply_surface_id,
@@ -276,7 +292,7 @@ class ZanInvarSidebar {
   }
 };
 
-""" + SPLIT_DRAG_IMPL + r"""
+""" + SPLIT_DRAG_IMPL + "\n" + UNHANDLED_KEY_IMPL + r"""
 
 }  // namespace zan
 
@@ -611,6 +627,41 @@ int main() {
     Check(!tab(3).pinned && tab(3).split.empty() && tab(1).split.empty() && folder(3) == "f1" &&
               at(3) + 1 == at(2),
           "3 unpinned, unsplit, in f1, right before 2");
+
+    // Production HandlePairSplitTabs -> HandleUndoTabOperationShortcut round-trip:
+    // pair unpinned tab 3 (in f1, s1) onto pinned tab 1 (s1), then undo restores
+    // split removal, unpinned state, folder f1, original index, and active tab.
+    const int pre_idx_3 = at(3);
+    w.model->ActivateTabAt(at(2));
+    Check(pair(3, 1, "left") && tab(3).pinned && !tab(3).split.empty() &&
+              tab(3).split == tab(1).split && folder(3).empty(),
+          "pair 3 onto 1 before undo");
+    sb.pushes = 0;
+    Check(sb.HandleUndoTabOperationShortcut() && sb.pushes == 1,
+          "undo pair split succeeds in one snapshot push");
+    Check(tab(3).split.empty() && tab(1).split.empty() && !tab(3).pinned &&
+              folder(3) == "f1" && at(3) == pre_idx_3 &&
+              w.model->GetActiveWebContents()->id == 2,
+          "undo restored split, pinned, folder, index, and active tab");
+    Check(!sb.HandleUndoTabOperationShortcut(),
+          "stale/empty undo stack returns false");
+
+    // Production HandleUnhandledKey returns true only when an undoable entry
+    // was actually consumed (macOS Cmd+Z = keycode 6, mods 8; Windows Ctrl+Z =
+    // VK 'Z' 0x5A, mods 2), and false on empty stack or non-undo shortcuts.
+    const uint32_t undo_key = BUILDFLAG(IS_MAC) ? 6u : 0x5Au;
+    const uint32_t undo_mods = BUILDFLAG(IS_MAC) ? 8u : 2u;
+    const uint32_t other_key = BUILDFLAG(IS_MAC) ? 13u : 0x57u;
+    Check(pair(3, 1, "left") && !tab(3).split.empty(),
+          "pair 3 onto 1 before HandleUnhandledKey test");
+    Check(!sb.HandleUnhandledKey(other_key, undo_mods) && !tab(3).split.empty(),
+          "non-undo shortcut returns false and leaves split intact");
+    Check(sb.HandleUnhandledKey(undo_key, undo_mods) && tab(3).split.empty() &&
+              tab(1).split.empty() && !tab(3).pinned && folder(3) == "f1" &&
+              at(3) == pre_idx_3,
+          "Cmd/Ctrl+Z via HandleUnhandledKey consumes event (returns true) and undoes split");
+    Check(!sb.HandleUnhandledKey(undo_key, undo_mods),
+          "Cmd/Ctrl+Z via HandleUnhandledKey returns false when undo stack is empty");
   }
 
   std::cout << "SPLIT_DRAG_HOST_TEST_OK: " << g_checks << " checks passed\n";
@@ -620,7 +671,8 @@ int main() {
 
 
 def main() -> int:
-    compile_and_run(HARNESS, "split_drag_host_test", prefix="zan_split_drag_host_")
+    compile_and_run(HARNESS.replace("__TEST_IS_MAC__", "1"), "split_drag_host_test_mac", prefix="zan_split_drag_host_")
+    compile_and_run(HARNESS.replace("__TEST_IS_MAC__", "0"), "split_drag_host_test_win", prefix="zan_split_drag_host_")
     return 0
 
 

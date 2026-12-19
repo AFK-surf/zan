@@ -1,0 +1,432 @@
+// Offline C++20 unit test for per-window (profile-isolated) tab operation undo
+// stack and split-pair undo policy (`zan_tab_undo_policy.h`).
+// Evidence tier: Mock host (pure policy; no Chromium).
+
+#include <algorithm>
+#include <cstdlib>
+#include <iostream>
+#include <optional>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include "chrome/browser/ui/zan/zan_split_drag_policy.h"
+#include "chrome/browser/ui/zan/zan_tab_undo_policy.h"
+
+namespace {
+
+int g_checks = 0;
+
+void Check(bool ok, const char* what) {
+  ++g_checks;
+  if (!ok) {
+    std::cerr << "TAB_UNDO_POLICY_FAIL: " << what << "\n";
+    std::exit(1);
+  }
+}
+
+using zan::ComputeClampedUndoMoveIndex;
+using zan::IsInvarUnhandledTabUndoKey;
+using zan::PairSplitUndoRecord;
+using zan::PlanSplitDragPair;
+using zan::PlanUndoPairSplit;
+using zan::ShouldHandleTabUndoAccelerator;
+using zan::SplitDragPairAction;
+using zan::SplitDragSide;
+using zan::SplitDragTabState;
+using zan::TabUndoEntry;
+using zan::TabUndoOpKind;
+using zan::TabUndoStack;
+using zan::UndoPairSplitDecision;
+using zan::UndoPairSplitLiveState;
+
+// Minimal simulated tab strip to verify pair -> undo round-trip invariants.
+struct SimTab {
+  int id = 0;
+  bool pinned = false;
+  std::string split_id;
+  std::string folder_id;
+  std::string space_id = "s1";
+};
+
+struct SimStrip {
+  std::vector<SimTab> tabs;
+  int active_tab_id = -1;
+  std::string active_space_id = "s1";
+  int next_split_seq = 1;
+
+  int FirstNonPinned() const {
+    int n = 0;
+    for (const auto& t : tabs) {
+      if (t.pinned) {
+        ++n;
+      } else {
+        break;
+      }
+    }
+    return n;
+  }
+
+  std::optional<int> FindIndex(int id) const {
+    for (size_t i = 0; i < tabs.size(); ++i) {
+      if (tabs[i].id == id) {
+        return static_cast<int>(i);
+      }
+    }
+    return std::nullopt;
+  }
+
+  SplitDragTabState ReadState(int id) const {
+    SplitDragTabState st;
+    st.id = id;
+    auto idx = FindIndex(id);
+    if (!idx) {
+      return st;
+    }
+    const SimTab& t = tabs[static_cast<size_t>(*idx)];
+    st.exists = true;
+    st.index = *idx;
+    st.pinned = t.pinned;
+    st.split_id = t.split_id;
+    st.folder_id = t.folder_id;
+    st.space_id = t.space_id;
+    return st;
+  }
+
+  void MoveTab(int from, int to) {
+    if (from == to) {
+      return;
+    }
+    SimTab moved = std::move(tabs[static_cast<size_t>(from)]);
+    tabs.erase(tabs.begin() + from);
+    tabs.insert(tabs.begin() + to, std::move(moved));
+  }
+
+  void SetPinned(int idx, bool pinned) {
+    if (tabs[static_cast<size_t>(idx)].pinned == pinned) {
+      return;
+    }
+    const int first_non = FirstNonPinned();
+    tabs[static_cast<size_t>(idx)].pinned = pinned;
+    if (pinned) {
+      MoveTab(idx, first_non);
+    } else {
+      MoveTab(idx, first_non - 1);
+    }
+  }
+
+  bool PairAndRecord(TabUndoStack& stack,
+                     const std::string& pid,
+                     int source_id,
+                     int target_id,
+                     SplitDragSide side) {
+    const auto src_before = ReadState(source_id);
+    const auto tgt_before = ReadState(target_id);
+    const auto plan = PlanSplitDragPair(src_before, tgt_before, side);
+    if (plan.action != SplitDragPairAction::kPair) {
+      return false;
+    }
+    const int pre_active = active_tab_id;
+    const std::string pre_space = active_space_id;
+
+    if (plan.align_pinned) {
+      SetPinned(*FindIndex(source_id), plan.target_pinned);
+    }
+    if (plan.align_placement) {
+      auto& src = tabs[static_cast<size_t>(*FindIndex(source_id))];
+      src.folder_id = plan.target_folder_id;
+      src.space_id = plan.target_space_id;
+    }
+
+    // Move source adjacent to target and assign split id.
+    const int src_i = *FindIndex(source_id);
+    const int tgt_i = *FindIndex(target_id);
+    int dest = (side == SplitDragSide::kLeft)
+                   ? (src_i < tgt_i ? tgt_i - 1 : tgt_i)
+                   : (src_i < tgt_i ? tgt_i : tgt_i + 1);
+    MoveTab(src_i, dest);
+    const std::string split_id = "sp-" + std::to_string(next_split_seq++);
+    tabs[static_cast<size_t>(*FindIndex(source_id))].split_id = split_id;
+    tabs[static_cast<size_t>(*FindIndex(target_id))].split_id = split_id;
+    active_tab_id = source_id;
+    if (!plan.target_space_id.empty()) {
+      active_space_id = plan.target_space_id;
+    }
+
+    TabUndoEntry entry;
+    entry.kind = TabUndoOpKind::kPairSplit;
+    entry.pair_split.source_tab_id = source_id;
+    entry.pair_split.target_tab_id = target_id;
+    entry.pair_split.split_id = split_id;
+    entry.pair_split.source_prev_index = src_before.index;
+    entry.pair_split.source_prev_pinned = src_before.pinned;
+    entry.pair_split.source_prev_folder_id = src_before.folder_id;
+    entry.pair_split.source_prev_space_id = src_before.space_id;
+    entry.pair_split.prev_active_tab_id = pre_active;
+    entry.pair_split.prev_active_space_id = pre_space;
+    stack.Push(pid, std::move(entry));
+    return true;
+  }
+
+  bool Undo(TabUndoStack& stack,
+            const std::string& pid,
+            bool folder_exists = true,
+            bool space_exists = true) {
+    while (auto entry = stack.Pop(pid)) {
+      if (entry->kind != TabUndoOpKind::kPairSplit) {
+        continue;
+      }
+      const auto& rec = entry->pair_split;
+      UndoPairSplitLiveState live;
+      live.source = ReadState(rec.source_tab_id);
+      live.target = ReadState(rec.target_tab_id);
+      live.prev_active_exists = FindIndex(rec.prev_active_tab_id).has_value();
+      live.prev_source_folder_exists = folder_exists;
+      live.prev_source_space_exists = space_exists;
+      live.prev_active_space_exists = space_exists;
+      live.current_active_space_id = active_space_id;
+
+      const auto plan = PlanUndoPairSplit(rec, live);
+      if (plan.decision == UndoPairSplitDecision::kDiscard) {
+        continue;
+      }
+      if (plan.remove_split) {
+        tabs[static_cast<size_t>(*FindIndex(rec.source_tab_id))].split_id.clear();
+        tabs[static_cast<size_t>(*FindIndex(rec.target_tab_id))].split_id.clear();
+      }
+      if (plan.restore_pinned) {
+        SetPinned(*FindIndex(rec.source_tab_id), plan.target_pinned);
+      }
+      if (plan.restore_placement) {
+        auto& src = tabs[static_cast<size_t>(*FindIndex(rec.source_tab_id))];
+        src.folder_id = plan.target_folder_id;
+        src.space_id = plan.target_space_id;
+      }
+      if (plan.move_source) {
+        const int cur = *FindIndex(rec.source_tab_id);
+        const auto clamped = ComputeClampedUndoMoveIndex(
+            cur, plan.target_index, tabs[static_cast<size_t>(cur)].pinned,
+            FirstNonPinned(), static_cast<int>(tabs.size()));
+        if (clamped) {
+          MoveTab(cur, *clamped);
+        }
+      }
+      if (plan.restore_active_tab) {
+        active_tab_id = plan.target_active_tab_id;
+      }
+      if (plan.restore_active_space) {
+        active_space_id = plan.target_active_space_id;
+      }
+      return true;
+    }
+    return false;
+  }
+};
+
+void TestRoundTripSamePartition() {
+  SimStrip strip;
+  strip.tabs = {
+      {10, false, "", "", "s1"},
+      {20, false, "", "", "s1"},
+      {30, false, "", "", "s1"},
+      {40, false, "", "", "s1"},
+  };
+  strip.active_tab_id = 20;
+  TabUndoStack stack;
+
+  // Pair tab 10 (index 0) onto tab 40 (index 3) on right.
+  Check(strip.PairAndRecord(stack, "p1", 10, 40, SplitDragSide::kRight),
+        "pair 10 onto 40");
+  Check(strip.ReadState(10).split_id == strip.ReadState(40).split_id &&
+            !strip.ReadState(10).split_id.empty(),
+        "10 and 40 are paired");
+  Check(strip.active_tab_id == 10, "active tab changed to source");
+
+  Check(strip.Undo(stack, "p1"), "undo pair succeeded");
+  const auto s10 = strip.ReadState(10);
+  const auto s40 = strip.ReadState(40);
+  Check(s10.split_id.empty() && s40.split_id.empty(), "split removed");
+  Check(s10.index == 0, "source index restored to 0");
+  Check(!s10.pinned, "source pinned restored to false");
+  Check(s10.folder_id.empty(), "source folder restored to empty");
+  Check(s10.space_id == "s1", "source space restored to s1");
+  Check(strip.active_tab_id == 20, "active tab restored to 20");
+  Check(stack.Empty("p1"), "stack empty after undo");
+}
+
+void TestRoundTripCrossPinFolderSpace() {
+  SimStrip strip;
+  strip.tabs = {
+      {1, true, "", "folder-p", "s-work"},
+      {2, true, "", "", "s-work"},
+      {10, false, "", "folder-u", "s-home"},
+      {20, false, "", "", "s-home"},
+      {30, false, "", "", "s-home"},
+  };
+  strip.active_tab_id = 30;
+  strip.active_space_id = "s-home";
+  TabUndoStack stack;
+
+  // Drag unpinned tab 10 (idx=2, folder-u, s-home) onto pinned tab 1 (idx=0, folder-p, s-work).
+  Check(strip.PairAndRecord(stack, "p1", 10, 1, SplitDragSide::kLeft),
+        "pair unpinned onto pinned across folder & space");
+  const auto mid = strip.ReadState(10);
+  Check(mid.pinned && mid.folder_id == "folder-p" && mid.space_id == "s-work",
+        "source aligned to target pin/folder/space");
+  Check(strip.active_space_id == "s-work", "active space switched to s-work");
+
+  Check(strip.Undo(stack, "p1"), "undo cross-partition pair");
+  const auto after = strip.ReadState(10);
+  Check(after.split_id.empty(), "split cleared");
+  Check(after.index == 2, "source index restored to 2");
+  Check(!after.pinned, "source pinned restored to false");
+  Check(after.folder_id == "folder-u", "source folder restored to folder-u");
+  Check(after.space_id == "s-home", "source space restored to s-home");
+  Check(strip.active_tab_id == 30, "active tab restored to 30");
+  Check(strip.active_space_id == "s-home", "active space restored to s-home");
+}
+
+void TestStaleEntriesDiscardedSafely() {
+  SimStrip strip;
+  strip.tabs = {
+      {10, false, "", "", "s1"},
+      {20, false, "", "", "s1"},
+      {30, false, "", "", "s1"},
+      {40, false, "", "", "s1"},
+  };
+  strip.active_tab_id = 10;
+  TabUndoStack stack;
+
+  // Pair 10+20, then pair 30+40.
+  Check(strip.PairAndRecord(stack, "p1", 10, 20, SplitDragSide::kRight),
+        "pair 10+20");
+  Check(strip.PairAndRecord(stack, "p1", 30, 40, SplitDragSide::kRight),
+        "pair 30+40");
+  Check(stack.Size("p1") == 2, "2 entries on stack");
+
+  // Close tab 30 so top entry (30+40) is stale.
+  strip.tabs.erase(strip.tabs.begin() + *strip.FindIndex(30));
+  strip.tabs[static_cast<size_t>(*strip.FindIndex(40))].split_id.clear();
+
+  // Undo should safely discard stale 30+40 and undo 10+20.
+  Check(strip.Undo(stack, "p1"), "undo skips stale top and undoes 10+20");
+  Check(strip.ReadState(10).split_id.empty() &&
+            strip.ReadState(20).split_id.empty(),
+        "10+20 unsplit");
+  Check(stack.Empty("p1"), "stack drained");
+
+  // Manually unsplit before undo -> entry discarded, returns false.
+  Check(strip.PairAndRecord(stack, "p1", 10, 20, SplitDragSide::kLeft),
+        "re-pair 10+20");
+  strip.tabs[static_cast<size_t>(*strip.FindIndex(10))].split_id.clear();
+  strip.tabs[static_cast<size_t>(*strip.FindIndex(20))].split_id.clear();
+  Check(!strip.Undo(stack, "p1"), "already-unsplit entry discarded");
+  Check(stack.Empty("p1"), "stack empty after discard");
+
+  // Re-paired into a different split_id -> stale entry discarded.
+  Check(strip.PairAndRecord(stack, "p1", 10, 20, SplitDragSide::kLeft),
+        "pair 10+20 again");
+  strip.tabs[static_cast<size_t>(*strip.FindIndex(10))].split_id = "sp-other";
+  strip.tabs[static_cast<size_t>(*strip.FindIndex(20))].split_id = "sp-other";
+  Check(!strip.Undo(stack, "p1"), "mismatched split_id discarded");
+}
+
+void TestStackCapAndProfileIsolation() {
+  TabUndoStack stack(/*max_entries_per_profile=*/3);
+
+  auto make_entry = [](int src, int tgt, int prev_idx) {
+    TabUndoEntry e;
+    e.kind = TabUndoOpKind::kPairSplit;
+    e.pair_split.source_tab_id = src;
+    e.pair_split.target_tab_id = tgt;
+    e.pair_split.source_prev_index = prev_idx;
+    return e;
+  };
+
+  stack.Push("prof-a", make_entry(1, 2, 0));
+  stack.Push("prof-a", make_entry(3, 4, 1));
+  stack.Push("prof-a", make_entry(5, 6, 2));
+  stack.Push("prof-a", make_entry(7, 8, 3));  // evicts (1, 2)
+  stack.Push("prof-b", make_entry(100, 200, 0));
+
+  Check(stack.Size("prof-a") == 3, "prof-a capped at 3");
+  Check(stack.Size("prof-b") == 1, "prof-b isolated with 1");
+
+  auto top_a = stack.Pop("prof-a");
+  Check(top_a && top_a->pair_split.source_tab_id == 7, "LIFO top is 7");
+  auto mid_a = stack.Pop("prof-a");
+  Check(mid_a && mid_a->pair_split.source_tab_id == 5, "LIFO mid is 5");
+  auto bot_a = stack.Pop("prof-a");
+  Check(bot_a && bot_a->pair_split.source_tab_id == 3, "oldest retained is 3");
+  Check(stack.Empty("prof-a"), "prof-a now empty (entry 1 was evicted)");
+  Check(stack.Size("prof-b") == 1, "prof-b untouched by prof-a pops");
+
+  stack.ClearProfile("prof-b");
+  Check(stack.Empty("prof-b"), "ClearProfile clears only target profile");
+
+  stack.Push("prof-a", make_entry(1, 2, 0));
+  stack.Push("prof-b", make_entry(3, 4, 0));
+  stack.ClearAll();
+  Check(stack.Empty("prof-a") && stack.Empty("prof-b"),
+        "ClearAll clears every profile");
+}
+
+void TestDeletedFolderFallbackAndClamping() {
+  SimStrip strip;
+  strip.tabs = {
+      {10, false, "", "old-folder", "s1"},
+      {20, false, "", "", "s1"},
+      {30, false, "", "", "s1"},
+  };
+  TabUndoStack stack;
+  Check(strip.PairAndRecord(stack, "p1", 10, 20, SplitDragSide::kRight),
+        "pair 10+20");
+  // Simulate old-folder deleted before undo.
+  Check(strip.Undo(stack, "p1", /*folder_exists=*/false, /*space_exists=*/true),
+        "undo with deleted folder succeeds");
+  Check(strip.ReadState(10).folder_id.empty(),
+        "deleted folder falls back to root");
+
+  // Clamping when tabs shrank after pairing.
+  const auto clamped = ComputeClampedUndoMoveIndex(
+      /*current_index=*/1, /*desired_index=*/9, /*is_pinned=*/false,
+      /*first_non_pinned=*/1, /*tab_count=*/3);
+  Check(clamped.has_value() && *clamped == 2, "desired index clamps to count-1");
+}
+
+void TestShortcutGuards() {
+  Check(ShouldHandleTabUndoAccelerator(false, false, false),
+        "allow when non-editable non-repeat");
+  Check(!ShouldHandleTabUndoAccelerator(true, false, false),
+        "reject auto-repeat");
+  Check(!ShouldHandleTabUndoAccelerator(false, true, false),
+        "reject when Views Textfield focused");
+  Check(!ShouldHandleTabUndoAccelerator(false, false, true),
+        "reject when WebContents editable element focused");
+
+  Check(IsInvarUnhandledTabUndoKey(true, 6u, 8u), "macOS Cmd+Z matches");
+  Check(!IsInvarUnhandledTabUndoKey(true, 6u, 9u),
+        "macOS Cmd+Shift+Z does not match");
+  Check(!IsInvarUnhandledTabUndoKey(true, 6u, 2u), "macOS Ctrl+Z does not match");
+  Check(!IsInvarUnhandledTabUndoKey(true, 13u, 8u), "macOS Cmd+W does not match");
+  Check(IsInvarUnhandledTabUndoKey(false, 0x5Au, 2u), "Win Ctrl+Z (VK 'Z') matches");
+  Check(!IsInvarUnhandledTabUndoKey(false, 0x5Au, 3u),
+        "Win Ctrl+Shift+Z does not match");
+  Check(!IsInvarUnhandledTabUndoKey(false, 0x5Au, 6u),
+        "Win AltGr+Z (Ctrl+Alt+Z) does not match");
+  Check(!IsInvarUnhandledTabUndoKey(false, 0x57u, 2u),
+        "Win Ctrl+W does not match");
+}
+
+}  // namespace
+
+int main() {
+  TestRoundTripSamePartition();
+  TestRoundTripCrossPinFolderSpace();
+  TestStaleEntriesDiscardedSafely();
+  TestStackCapAndProfileIsolation();
+  TestDeletedFolderFallbackAndClamping();
+  TestShortcutGuards();
+  std::cout << "TAB_UNDO_POLICY_OK: " << g_checks << " checks passed\n";
+  return 0;
+}

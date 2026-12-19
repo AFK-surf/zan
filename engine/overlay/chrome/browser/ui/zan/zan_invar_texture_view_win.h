@@ -41,6 +41,8 @@ class ZanInvarTextureViewWin : public views::View,
                                    const std::string& params_json)>;
   using DragRectsCallback =
       base::RepeatingCallback<void(const ZanInvarRect* rects, uint32_t count)>;
+  using UnhandledKeyCallback =
+      base::RepeatingCallback<bool(uint32_t key_code, uint32_t mods)>;
 
   bool AttachIfSupported();
   void PushSnapshot(const std::string& payload);
@@ -49,6 +51,7 @@ class ZanInvarTextureViewWin : public views::View,
   void SetInteractive(bool interactive);
   void SetInvokeJsonCallback(InvokeJsonCallback callback);
   void SetDragRectsCallback(DragRectsCallback callback);
+  void SetUnhandledKeyCallback(UnhandledKeyCallback callback);
   void SetHaltedCallback(base::RepeatingClosure callback);
   void SetFrameStateCallback(base::RepeatingClosure callback);
   void Detach();
@@ -163,6 +166,9 @@ class ZanInvarTextureViewWin : public views::View,
   static void OnSetDragRectsThunk(void* host_ctx,
                                   const ZanInvarRect* rects,
                                   uint32_t count);
+  static int32_t OnUnhandledKeyThunk(void* host_ctx,
+                                     uint32_t key_code,
+                                     uint32_t mods);
   bool IsAcceptingKeyboardInput() const;
   void BeginInput();
   void EndInput();
@@ -219,6 +225,7 @@ class ZanInvarTextureViewWin : public views::View,
   TexturePointerState pointer_state_;
   InvokeJsonCallback on_invoke_json_;
   DragRectsCallback on_drag_rects_;
+  UnhandledKeyCallback on_unhandled_key_;
   base::RepeatingClosure on_halted_;
   base::RepeatingClosure on_frame_state_changed_;
   scoped_refptr<viz::RasterContextProvider> context_provider_;

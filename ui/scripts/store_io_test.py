@@ -904,6 +904,9 @@ struct DualHostStandIn {
   base::DictValue cached_tab_meta_by_url_;
   std::string cached_favorites_profile_id_;
   std::map<std::string, std::map<int, Placement>> tab_placements_by_profile_;
+  struct {
+    void ClearProfile(const std::string&) {}
+  } tab_undo_stack_;
 
   std::string GetActiveProfileId() const { return active_profile_id_; }
   void CloseTabsForDeletedSpace(const std::string& deleted_space_id,

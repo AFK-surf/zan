@@ -55,7 +55,7 @@ DISMISS_BLOCK = take(
 ACTIVATE_FN = take(
     SIDEBAR_CC,
     "void ZanInvarSidebar::ActivateTabById(",
-    "void ZanInvarSidebar::HandleUnhandledKey(",
+    "bool ZanInvarSidebar::HandleUnhandledKey(",
 )
 FIND_TAB_FN = take(
     SIDEBAR_CC,

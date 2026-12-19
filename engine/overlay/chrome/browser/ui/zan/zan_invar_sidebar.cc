@@ -733,7 +733,7 @@ ZanInvarSidebar::PendingArchive::~PendingArchive() = default;
 const ZanInvarHostVtable& ZanInvarSidebar::GetHostVtable() {
   static constexpr ZanInvarHostVtable kVtable = {
       sizeof(ZanInvarHostVtable),
-      0u,
+      ZAN_INVAR_HOST_FLAG_UNHANDLED_KEY_CONSUMES,
       &ZanInvarSidebar::OnInvokeJsonThunk,
       &ZanInvarSidebar::OnSetDragRectsThunk,
       &ZanInvarSidebar::OnUnhandledKeyThunk,
@@ -779,6 +779,7 @@ ZanInvarSidebar::~ZanInvarSidebar() {
   pending_model_observers_.clear();
   pending_archives_.clear();
   clear_today_batches_.clear();
+  tab_undo_stack_.ClearAll();
   if (observed_model_) {
     observed_model_->RemoveObserver(this);
     observed_model_ = nullptr;
@@ -1846,6 +1847,7 @@ bool ZanInvarSidebar::Init() {
                 if (scope && *scope == "deleteProfile") {
                   if (changed_pid && !changed_pid->empty()) {
                     self->tab_placements_by_profile_.erase(*changed_pid);
+                    self->tab_undo_stack_.ClearProfile(*changed_pid);
                     const bool permanent =
                         payload.FindBool("permanent").value_or(false);
                     if (permanent) {
@@ -3330,8 +3332,12 @@ void ZanInvarSidebar::OnProfileAdded(const base::FilePath& /*profile_path*/) {
 }
 
 void ZanInvarSidebar::OnProfileWasRemoved(
-    const base::FilePath& /*profile_path*/,
+    const base::FilePath& profile_path,
     const std::u16string& /*profile_name*/) {
+  const std::string pid = profile_path.BaseName().AsUTF8Unsafe();
+  if (!pid.empty()) {
+    tab_undo_stack_.ClearProfile(pid);
+  }
   PushSnapshot();
 }
 
@@ -3375,13 +3381,16 @@ void ZanInvarSidebar::OnSetDragRectsThunk(void* host_ctx,
 }
 
 // static
-void ZanInvarSidebar::OnUnhandledKeyThunk(void* host_ctx,
-                                          uint32_t key_code,
-                                          uint32_t mods) {
+int32_t ZanInvarSidebar::OnUnhandledKeyThunk(void* host_ctx,
+                                             uint32_t key_code,
+                                             uint32_t mods) {
   if (!host_ctx) {
-    return;
+    return 0;
   }
-  static_cast<ZanInvarSidebar*>(host_ctx)->HandleUnhandledKey(key_code, mods);
+  return static_cast<ZanInvarSidebar*>(host_ctx)->HandleUnhandledKey(key_code,
+                                                                     mods)
+             ? 1
+             : 0;
 }
 
 // static
@@ -6409,10 +6418,14 @@ void ZanInvarSidebar::ActivateTabById(int tab_id) {
   }
 }
 
-void ZanInvarSidebar::HandleUnhandledKey(uint32_t /*key_code*/,
-                                         uint32_t /*mods*/) {
+bool ZanInvarSidebar::HandleUnhandledKey(uint32_t key_code, uint32_t mods) {
   // Host-level Cmd+K/T/W/L shortcuts pass through AppKit's performKeyEquivalent
-  // in embedded mode; keep hook ready for Stage 2 custom keybindings.
+  // in embedded mode; unhandled Cmd+Z / Ctrl+Z from non-text sidebar focus
+  // routes to the per-window tab undo stack.
+  if (zan::IsInvarUnhandledTabUndoKey(BUILDFLAG(IS_MAC), key_code, mods)) {
+    return HandleUndoTabOperationShortcut();
+  }
+  return false;
 }
 
 void ZanInvarSidebar::CloseTabsForDeletedSpace(
@@ -8726,6 +8739,12 @@ void ZanInvarSidebar::HandlePairSplitTabs(TabStripModel* model,
     return;
   }
 
+  content::WebContents* pre_active_wc = model->GetActiveWebContents();
+  const int pre_active_tab_id =
+      pre_active_wc ? sessions::SessionTabHelper::IdForTab(pre_active_wc).id()
+                    : -1;
+  const std::string pre_active_space_id = active_space_id_;
+
   if (plan.align_pinned) {
     if (const auto src_idx = FindTabIndexById(model, *source_id)) {
       model->SetTabPinned(*src_idx, plan.target_pinned);
@@ -8797,24 +8816,42 @@ void ZanInvarSidebar::HandlePairSplitTabs(TabStripModel* model,
 
   const auto src_after = FindTabIndexById(model, *source_id);
   const auto tgt_after = FindTabIndexById(model, *target_id);
+  std::string created_split_id;
   if (src_after && tgt_after) {
     const auto split = model->GetSplitForTab(*src_after);
-    if (split.has_value() && model->GetSplitForTab(*tgt_after) == split &&
-        zan::NeedsReverseSplitOrder(*src_after, *tgt_after, side)) {
-      model->ReverseTabsInSplit(*split);
-      if (!weak) {
-        return;
-      }
-      if (!alive()) {
-        guard.RequestForcePush();
-        guard.Finish();
+    if (split.has_value() && model->GetSplitForTab(*tgt_after) == split) {
+      created_split_id = split->ToString();
+      if (zan::NeedsReverseSplitOrder(*src_after, *tgt_after, side)) {
+        model->ReverseTabsInSplit(*split);
         if (!weak) {
           return;
         }
-        Reply(reply_surface_id, req_id, true, base::Value(true));
-        return;
+        if (!alive()) {
+          guard.RequestForcePush();
+          guard.Finish();
+          if (!weak) {
+            return;
+          }
+          Reply(reply_surface_id, req_id, true, base::Value(true));
+          return;
+        }
       }
     }
+  }
+
+  if (!created_split_id.empty()) {
+    zan::TabUndoEntry undo_entry;
+    undo_entry.kind = zan::TabUndoOpKind::kPairSplit;
+    undo_entry.pair_split.source_tab_id = *source_id;
+    undo_entry.pair_split.target_tab_id = *target_id;
+    undo_entry.pair_split.split_id = std::move(created_split_id);
+    undo_entry.pair_split.source_prev_index = source_state.index;
+    undo_entry.pair_split.source_prev_pinned = source_state.pinned;
+    undo_entry.pair_split.source_prev_folder_id = source_state.folder_id;
+    undo_entry.pair_split.source_prev_space_id = source_state.space_id;
+    undo_entry.pair_split.prev_active_tab_id = pre_active_tab_id;
+    undo_entry.pair_split.prev_active_space_id = pre_active_space_id;
+    tab_undo_stack_.Push(pid, std::move(undo_entry));
   }
 
   content::WebContents* shown = model->GetActiveWebContents();
@@ -8849,6 +8886,167 @@ void ZanInvarSidebar::HandlePairSplitTabs(TabStripModel* model,
     return;
   }
   Reply(reply_surface_id, req_id, true, base::Value(true));
+}
+
+bool ZanInvarSidebar::HandleUndoTabOperationShortcut() {
+  BrowserWindowInterface* active_browser = GetActiveBrowser();
+  TabStripModel* model =
+      active_browser ? active_browser->GetTabStripModel() : nullptr;
+  if (!model) {
+    return false;
+  }
+  const std::string pid = GetActiveProfileId();
+  if (pid.empty()) {
+    return false;
+  }
+
+  std::set<std::string> profile_spaces;
+  (void)EffectiveSpaceId(&profile_spaces);
+
+  auto folder_exists = [&](const std::string& folder_id) -> bool {
+    if (folder_id.empty()) {
+      return true;
+    }
+    if (cached_favorites_profile_id_ != pid) {
+      return false;
+    }
+    for (const base::Value& fitem : cached_folders_) {
+      if (const base::DictValue* fd = fitem.GetIfDict()) {
+        const std::string* fid = fd->FindString("id");
+        if (fid && *fid == folder_id) {
+          return true;
+        }
+      }
+    }
+    return false;
+  };
+
+  while (auto entry = tab_undo_stack_.Pop(pid)) {
+    if (entry->kind != zan::TabUndoOpKind::kPairSplit) {
+      continue;
+    }
+    const zan::PairSplitUndoRecord& rec = entry->pair_split;
+    zan::UndoPairSplitLiveState live;
+    live.source = ReadSplitDragTabState(model, pid, rec.source_tab_id);
+    live.target = ReadSplitDragTabState(model, pid, rec.target_tab_id);
+    live.prev_active_exists =
+        rec.prev_active_tab_id > 0 &&
+        FindTabIndexById(model, rec.prev_active_tab_id).has_value();
+    live.prev_source_folder_exists = folder_exists(rec.source_prev_folder_id);
+    live.prev_source_space_exists =
+        rec.source_prev_space_id.empty() ||
+        profile_spaces.contains(rec.source_prev_space_id);
+    live.prev_active_space_exists =
+        rec.prev_active_space_id.empty() ||
+        profile_spaces.contains(rec.prev_active_space_id);
+    live.current_active_space_id = active_space_id_;
+
+    const zan::UndoPairSplitPlan plan = zan::PlanUndoPairSplit(rec, live);
+    if (plan.decision == zan::UndoPairSplitDecision::kDiscard) {
+      continue;
+    }
+
+    auto weak = weak_factory_.GetWeakPtr();
+    ZanTabBatchStripWatch strip(model);
+    auto alive = [&]() -> bool {
+      if (!weak || strip.gone) {
+        return false;
+      }
+      BrowserWindowInterface* now = GetActiveBrowser();
+      return now && now->GetTabStripModel() == model;
+    };
+
+    ZanSnapshotBatchGuard guard(weak);
+    if (plan.remove_split) {
+      if (const auto idx = FindTabIndexById(model, rec.source_tab_id)) {
+        if (const auto split = model->GetSplitForTab(*idx); split.has_value()) {
+          model->RemoveSplit(*split);
+          if (!weak) {
+            return true;
+          }
+          if (!alive()) {
+            guard.RequestForcePush();
+            guard.Finish();
+            return true;
+          }
+        }
+      }
+    }
+
+    if (plan.restore_pinned) {
+      if (const auto idx = FindTabIndexById(model, rec.source_tab_id)) {
+        if (model->IsTabPinned(*idx) != plan.target_pinned) {
+          model->SetTabPinned(*idx, plan.target_pinned);
+          if (!weak) {
+            return true;
+          }
+          if (!alive()) {
+            guard.RequestForcePush();
+            guard.Finish();
+            return true;
+          }
+        }
+      }
+    }
+
+    if (plan.restore_placement) {
+      if (const auto idx = FindTabIndexById(model, rec.source_tab_id)) {
+        if (content::WebContents* wc = model->GetWebContentsAt(*idx)) {
+          PlaceTabInFolder(pid, rec.source_tab_id, wc, plan.target_space_id,
+                           plan.target_folder_id);
+          if (!weak) {
+            return true;
+          }
+          if (!alive()) {
+            guard.RequestForcePush();
+            guard.Finish();
+            return true;
+          }
+        }
+      }
+    }
+
+    if (plan.move_source) {
+      if (const auto idx = FindTabIndexById(model, rec.source_tab_id)) {
+        const auto target_idx = zan::ComputeClampedUndoMoveIndex(
+            *idx, plan.target_index, model->IsTabPinned(*idx),
+            model->IndexOfFirstNonPinnedTab(), model->count());
+        if (target_idx && *target_idx != *idx) {
+          model->MoveWebContentsAt(*idx, *target_idx, false);
+          if (!weak) {
+            return true;
+          }
+          if (!alive()) {
+            guard.RequestForcePush();
+            guard.Finish();
+            return true;
+          }
+        }
+      }
+    }
+
+    if (plan.restore_active_tab) {
+      if (const auto act_idx =
+              FindTabIndexById(model, plan.target_active_tab_id)) {
+        model->ActivateTabAt(*act_idx);
+        if (!weak) {
+          return true;
+        }
+      }
+    }
+
+    if (alive() && plan.restore_active_space &&
+        !plan.target_active_space_id.empty()) {
+      active_space_id_ = plan.target_active_space_id;
+      SaveWindowSpace(GetActiveBrowser(), active_space_id_);
+    }
+
+    guard.RequestForcePush();
+    guard.Finish();
+    return true;
+  }
+
+  return false;
 }
 
 void ZanInvarSidebar::HandleUnsplitTab(TabStripModel* model,

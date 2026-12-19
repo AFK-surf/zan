@@ -13,6 +13,7 @@
 #include "chrome/browser/ui/zan/zan_frame_theme_policy.h"
 #include "chrome/browser/ui/zan/zan_sidebar_mode_policy.h"
 #include "chrome/browser/ui/zan/zan_space_shortcut_policy.h"
+#include "chrome/browser/ui/zan/zan_tab_undo_policy.h"
 
 class BrowserWindowInterface;
 class Profile;
@@ -80,6 +81,9 @@ bool TryHandleBrowserShortcut(const BrowserWindowInterface* browser,
 // The keys of the Nth Space (0-based) pressed in `browser`: its shell (its
 // host's, for a member) shows that Space. False where no Space answered.
 bool TryHandleSpaceShortcut(const BrowserWindowInterface* browser, int index);
+// Undoes the latest recorded tab operation (e.g. drag-to-split) for `browser`'s
+// active profile in its owning window. False when nothing valid is on the stack.
+bool TryHandleTabUndoShortcut(const BrowserWindowInterface* browser);
 
 uint64_t RegisterToastHandler(const BrowserWindowInterface* browser,
                               ToastHandler handler);
