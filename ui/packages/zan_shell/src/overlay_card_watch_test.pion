@@ -1,0 +1,112 @@
+import "lg"
+import "signals"
+import "ui"
+import "view"
+
+struct ReportedCard {
+  x : Double
+  y : Double
+  w : Double
+  h : Double
+  alpha : Int
+  left : Double
+  top : Double
+  right : Double
+  bottom : Double
+}
+
+test "overlay card observer preserves pick_kept panel slots across CommandBar/Omnibox/TabSearch/Settings switches" {
+  with_zan_test_globals(fn() {
+    let store = SidebarStore::new(901, fn(_m : String, _p : String) -> Unit { () }, fn(_, _, _, _) { () })
+    let snap = "{\"windowId\":\"win-card-slots\",\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-1\",\"faviconScope\":\"p:Default\",\"darkMode\":false,\"activeTabId\":101,\"sidebarWidth\":240,\"spaces\":[{\"id\":\"sp-1\",\"name\":\"Work\",\"profileId\":\"Default\"}],\"tabs\":[{\"id\":101,\"title\":\"Spec\",\"url\":\"https://docs.example.com/spec\",\"spaceId\":\"sp-1\"},{\"id\":102,\"title\":\"Issues\",\"url\":\"https://github.com/org/repo/issues\",\"spaceId\":\"sp-1\"}]}"
+    store.apply_snapshot(parse_snapshot_json(snap))
+
+    let last : signals::Ref[ReportedCard] = signals::ref_new(ReportedCard::{
+      x: 0.0, y: 0.0, w: 0.0, h: 0.0, alpha: 0, left: 0.0, top: 0.0, right: 0.0, bottom: 0.0,
+    })
+    let report_fn : signals::Ref[() -> Unit] = signals::ref_new(fn() { () })
+
+    let t = ui::Tester::tree(
+      fn(root : view::View) -> Unit {
+        report_fn.v = bind_overlay_card_observer(root, store, fn(x, y, w, h, alpha, left, top, right, bottom) {
+          last.v = ReportedCard::{ x, y, w, h, alpha, left, top, right, bottom }
+        })
+        build_overlay_view(root, store)
+      },
+      w=1200.0,
+      h=840.0,
+      theme=lg::ui_theme,
+      corners_held=false,
+    )
+    t.draw()
+
+    // 0. Closed initially -> reports (0, 0, 0, 0).
+    (report_fn.v)()
+    debug_assert(last.v.w == 0.0 && last.v.h == 0.0 && last.v.alpha == 0, "closed overlay must report empty card")
+
+    // 1. Open Command Bar (Cmd+K) -> non-zero unshaded card.
+    store.apply_overlay_only(OverlayState::{ open: true, seq: 1, intent: "command", ov_scope: "all", initial_query: "", anchor: PopupRect::empty() })
+    t.draw()
+    t.frame(ms=110.0)
+    (report_fn.v)()
+    let cb1 = last.v
+    debug_assert(cb1.w > 0.0 && cb1.h > 0.0 && cb1.alpha == 0, "CommandBar 1st open must report non-zero unshaded card")
+
+    // 2. Switch to Omnibox (Cmd+T) -> non-zero unshaded card (registers second settings=false panel).
+    store.apply_overlay_only(OverlayState::{ open: true, seq: 2, intent: "newTab", ov_scope: "all", initial_query: "", anchor: PopupRect::empty() })
+    t.draw()
+    t.frame(ms=110.0)
+    (report_fn.v)()
+    let omni1 = last.v
+    debug_assert(omni1.w > 0.0 && omni1.h > 0.0 && omni1.alpha == 0, "Omnibox open must report non-zero unshaded card")
+
+    // 3. Switch back to Command Bar (warm pick_kept reuse, no remount) -> must NOT collapse to (0,0,0,0)!
+    store.apply_overlay_only(OverlayState::{ open: true, seq: 3, intent: "command", ov_scope: "all", initial_query: "", anchor: PopupRect::empty() })
+    t.draw()
+    t.frame(ms=110.0)
+    (report_fn.v)()
+    let cb2 = last.v
+    debug_assert(cb2.w > 0.0 && cb2.h > 0.0 && cb2.alpha == 0, "CommandBar warm switch-back after Omnibox must report non-zero card")
+    debug_assert(cb2.x == cb1.x && cb2.y == cb1.y && cb2.w == cb1.w, "CommandBar warm switch-back must report CommandBar geometry")
+
+    // 4. Switch to Tab Search (Cmd+Shift+A) -> third settings=false panel.
+    store.apply_overlay_only(OverlayState::{ open: true, seq: 4, intent: "navigate", ov_scope: "tabs", initial_query: "", anchor: PopupRect::empty() })
+    t.draw()
+    t.frame(ms=110.0)
+    (report_fn.v)()
+    let ts1 = last.v
+    debug_assert(ts1.w > 0.0 && ts1.h > 0.0 && ts1.alpha == 0, "TabSearch open must report non-zero unshaded card")
+
+    // 5. Switch to Settings (settings=true) -> non-zero shaded card.
+    store.apply_overlay_only(OverlayState::{ open: true, seq: 5, intent: "settings", ov_scope: "all", initial_query: "", anchor: PopupRect::empty() })
+    t.draw()
+    t.frame(ms=220.0)
+    (report_fn.v)()
+    let set1 = last.v
+    debug_assert(set1.w > 0.0 && set1.h > 0.0 && set1.alpha > 0, "Settings open must report non-zero shaded card")
+
+    // 6. Switch back to Command Bar after Settings -> non-zero unshaded card.
+    store.apply_overlay_only(OverlayState::{ open: true, seq: 6, intent: "command", ov_scope: "all", initial_query: "", anchor: PopupRect::empty() })
+    t.draw()
+    t.frame(ms=110.0)
+    (report_fn.v)()
+    let cb3 = last.v
+    debug_assert(cb3.w > 0.0 && cb3.h > 0.0 && cb3.alpha == 0, "CommandBar switch-back after Settings must report non-zero unshaded card")
+    debug_assert(cb3.x == cb1.x && cb3.y == cb1.y && cb3.w == cb1.w, "CommandBar switch-back after Settings must preserve CommandBar geometry")
+
+    // 7. Switch back to Omnibox (warm reuse in reverse direction) -> non-zero unshaded card.
+    store.apply_overlay_only(OverlayState::{ open: true, seq: 7, intent: "newTab", ov_scope: "all", initial_query: "", anchor: PopupRect::empty() })
+    t.draw()
+    t.frame(ms=110.0)
+    (report_fn.v)()
+    let omni2 = last.v
+    debug_assert(omni2.w > 0.0 && omni2.h > 0.0 && omni2.alpha == 0, "Omnibox warm switch-back after CommandBar must report non-zero unshaded card")
+    debug_assert(omni2.x == omni1.x && omni2.y == omni1.y && omni2.w == omni1.w, "Omnibox warm switch-back must preserve Omnibox geometry")
+
+    // 8. Close overlay -> reports (0, 0, 0, 0).
+    store.apply_overlay_only(OverlayState::{ open: false, seq: 8, intent: "newTab", ov_scope: "all", initial_query: "", anchor: PopupRect::empty() })
+    t.draw()
+    (report_fn.v)()
+    debug_assert(last.v.w == 0.0 && last.v.h == 0.0 && last.v.alpha == 0, "closing overlay must clear card to (0,0,0,0)")
+  })
+}

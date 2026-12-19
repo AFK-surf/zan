@@ -1,0 +1,87 @@
+import "shell_ui"
+import "signals"
+import "view"
+
+struct OverlayCardEntry {
+  card : view::View
+  settings : Bool
+  report : () -> Bool
+}
+
+fn bind_overlay_card_observer(
+  root : view::View,
+  store : SidebarStore,
+  report_card : (Double, Double, Double, Double, Int, Double, Double, Double, Double) -> Unit,
+) -> () -> Unit {
+  let shade = signals::ref_new(0)
+  let panels : Array[OverlayCardEntry] = []
+  shell_ui::card_observer.provide_is(root, Some(shell_ui::CardObserver::{
+    shade: fn(alpha) { shade.v = alpha },
+    card: fn(card, rests, settings, outset) {
+      let (left, top, right, bottom) = outset
+      let entry = OverlayCardEntry::{
+        card,
+        settings,
+        report: fn() -> Bool {
+          if !card.alive() || card.shown_nowhere() { return false }
+          let (_, _, w, h) = card.placed_now()
+          if w <= 0.0 || h <= 0.0 { return false }
+          let (x, y) = rests()
+          report_card(x, y, w, h, if settings { shade.v } else { 0 }, left, top, right, bottom)
+          true
+        },
+      }
+      let cid = card.id()
+      let mut replaced = false
+      let mut i = 0
+      while i < panels.length() {
+        let eid = panels[i].card.id()
+        if eid.at == cid.at && eid.gen == cid.gen {
+          panels[i] = entry
+          replaced = true
+          break
+        }
+        i += 1
+      }
+      if !replaced {
+        panels.push(entry)
+      }
+    },
+  }))
+  root.owns(fn() { panels.clear() })
+  fn() -> Unit {
+    let mut write = 0
+    let mut read = 0
+    while read < panels.length() {
+      let item = panels[read]
+      if item.card.alive() {
+        if write != read {
+          panels[write] = item
+        }
+        write += 1
+      }
+      read += 1
+    }
+    while panels.length() > write {
+      let _ = panels.pop()
+    }
+    let settings = ov_is_settings(store)
+    let mut reported = false
+    if settings || ov_is_omnibox(store) || ov_is_command_bar(store) || ov_is_tab_search(store) {
+      let mut idx = panels.length() - 1
+      while idx >= 0 {
+        let item = panels[idx]
+        if item.settings == settings && !item.card.shown_nowhere() {
+          if (item.report)() {
+            reported = true
+            break
+          }
+        }
+        idx -= 1
+      }
+    }
+    if !reported {
+      report_card(0.0, 0.0, 0.0, 0.0, 0, 0.0, 0.0, 0.0, 0.0)
+    }
+  }
+}
