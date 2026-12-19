@@ -8744,6 +8744,26 @@ void ZanInvarSidebar::HandlePairSplitTabs(TabStripModel* model,
       pre_active_wc ? sessions::SessionTabHelper::IdForTab(pre_active_wc).id()
                     : -1;
   const std::string pre_active_space_id = active_space_id_;
+  int pre_left_tab_id = -1;
+  int pre_right_tab_id = -1;
+  if (source_state.index >= 0 && source_state.index < model->count()) {
+    if (source_state.index > 0 &&
+        model->IsTabPinned(source_state.index - 1) == source_state.pinned) {
+      if (content::WebContents* lwc =
+              model->GetWebContentsAt(source_state.index - 1);
+          lwc && !IsEmptyPlaceholderTab(lwc)) {
+        pre_left_tab_id = sessions::SessionTabHelper::IdForTab(lwc).id();
+      }
+    }
+    if (source_state.index + 1 < model->count() &&
+        model->IsTabPinned(source_state.index + 1) == source_state.pinned) {
+      if (content::WebContents* rwc =
+              model->GetWebContentsAt(source_state.index + 1);
+          rwc && !IsEmptyPlaceholderTab(rwc)) {
+        pre_right_tab_id = sessions::SessionTabHelper::IdForTab(rwc).id();
+      }
+    }
+  }
 
   if (plan.align_pinned) {
     if (const auto src_idx = FindTabIndexById(model, *source_id)) {
@@ -8846,6 +8866,8 @@ void ZanInvarSidebar::HandlePairSplitTabs(TabStripModel* model,
     undo_entry.pair_split.target_tab_id = *target_id;
     undo_entry.pair_split.split_id = std::move(created_split_id);
     undo_entry.pair_split.source_prev_index = source_state.index;
+    undo_entry.pair_split.source_prev_left_tab_id = pre_left_tab_id;
+    undo_entry.pair_split.source_prev_right_tab_id = pre_right_tab_id;
     undo_entry.pair_split.source_prev_pinned = source_state.pinned;
     undo_entry.pair_split.source_prev_folder_id = source_state.folder_id;
     undo_entry.pair_split.source_prev_space_id = source_state.space_id;
@@ -9008,9 +9030,18 @@ bool ZanInvarSidebar::HandleUndoTabOperationShortcut() {
 
     if (plan.move_source) {
       if (const auto idx = FindTabIndexById(model, rec.source_tab_id)) {
-        const auto target_idx = zan::ComputeClampedUndoMoveIndex(
-            *idx, plan.target_index, model->IsTabPinned(*idx),
-            model->IndexOfFirstNonPinnedTab(), model->count());
+        const std::optional<int> left_idx =
+            rec.source_prev_left_tab_id > 0
+                ? FindTabIndexById(model, rec.source_prev_left_tab_id)
+                : std::nullopt;
+        const std::optional<int> right_idx =
+            rec.source_prev_right_tab_id > 0
+                ? FindTabIndexById(model, rec.source_prev_right_tab_id)
+                : std::nullopt;
+        const auto target_idx = zan::ComputeAnchoredUndoMoveIndex(
+            *idx, plan.target_index, left_idx, right_idx,
+            model->IsTabPinned(*idx), model->IndexOfFirstNonPinnedTab(),
+            model->count());
         if (target_idx && *target_idx != *idx) {
           model->MoveWebContentsAt(*idx, *target_idx, false);
           if (!weak) {
