@@ -1278,6 +1278,50 @@ void TestLastTabCloseNeverFlashesPlaceholder() {
 
 }  // namespace
 
+// 10. The Zan Menu's Layer 2 commands (`executeCommand`) and Alt+F / F10
+//     (`show_app_menu`) on the empty placeholder: zoom and print have no page
+//     and are suppressed; full screen, clearing browsing data, the task
+//     manager, exit and the menu pass through. A real page runs all of them.
+//     Full screen alone runs on the Route D Host's own top-level window.
+void TestAppMenuV2CommandsOnPlaceholder() {
+  for (const char* command : {"zoomIn", "zoomOut", "zoomReset", "print"}) {
+    for (bool has_other_real_tabs : {false, true}) {
+      assert(zan::DecideCommandOnEmptyPlaceholder(
+                 command, true, /*close_window_with_empty=*/true,
+                 has_other_real_tabs) == zan::EmptyTabCommandAction::kSuppress);
+    }
+    assert(zan::DecideCommandOnEmptyPlaceholder(command, false) ==
+           zan::EmptyTabCommandAction::kPassThrough);
+  }
+  for (const char* command : {"fullscreen", "clearBrowsingData", "taskManager",
+                              "exit", "show_app_menu"}) {
+    for (bool has_other_real_tabs : {false, true}) {
+      assert(zan::DecideCommandOnEmptyPlaceholder(
+                 command, true, /*close_window_with_empty=*/true,
+                 has_other_real_tabs) ==
+             zan::EmptyTabCommandAction::kPassThrough);
+    }
+    assert(zan::DecideCommandOnEmptyPlaceholder(command, false) ==
+           zan::EmptyTabCommandAction::kPassThrough);
+  }
+  // (no near-miss spelling slips through the suppress list)
+  assert(zan::DecideCommandOnEmptyPlaceholder("zoom", true) ==
+         zan::EmptyTabCommandAction::kPassThrough);
+  assert(zan::DecideCommandOnEmptyPlaceholder("printPreview", true) ==
+         zan::EmptyTabCommandAction::kPassThrough);
+
+  assert(zan::ExecutesOnHostWindow("fullscreen"));
+  for (const char* command :
+       {"zoomIn", "zoomOut", "zoomReset", "print", "clearBrowsingData",
+        "taskManager", "exit", "find", "savePage", "toggleDevTools",
+        "newWindow", "Fullscreen", ""}) {
+    assert(!zan::ExecutesOnHostWindow(command));
+  }
+  static_assert(zan::ExecutesOnHostWindow("fullscreen"));
+  static_assert(zan::DecideCommandOnEmptyPlaceholder("print", true) ==
+                zan::EmptyTabCommandAction::kSuppress);
+}
+
 int main() {
   TestNonEmptyWindowCloseAndWeakPtrCleanup();
   TestExplicitWindowCloseAndForeignHandleRejection();
@@ -1288,11 +1332,12 @@ int main() {
   TestStartupAndNewWindowEmptyPlaceholderPolicy();
   TestEmptyCanvasPolicy();
   TestLastTabCloseNeverFlashesPlaceholder();
+  TestAppMenuV2CommandsOnPlaceholder();
   std::puts(
-      "empty_tab_policy_test: PASS (9 contract suites, CloseTabs + "
+      "empty_tab_policy_test: PASS (10 contract suites, CloseTabs + "
       "OnWindowClosing + async beforeunload + M160 guard/promotion + foreign "
       "handle + WeakPtr<Browser> cleanup + Route D visibility ownership + "
       "startup/new-window placeholder + empty-state inset canvas card + "
-      "background last-tab placeholder)");
+      "background last-tab placeholder + Zan Menu Layer 2 commands)");
   return 0;
 }

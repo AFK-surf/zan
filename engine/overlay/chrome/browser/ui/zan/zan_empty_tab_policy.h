@@ -84,7 +84,24 @@ constexpr EmptyTabCommandAction DecideCommandOnEmptyPlaceholder(
       action == "split_tab") {
     return EmptyTabCommandAction::kSuppress;
   }
+  // The Zan Menu's page commands (`executeCommand`): zoom and print act on a
+  // page the placeholder does not have. Full screen, clearing browsing data,
+  // the task manager, exit and the menu itself (`show_app_menu`) pass through.
+  if (action == "zoomIn" || action == "zoomOut" || action == "zoomReset" ||
+      action == "print") {
+    return EmptyTabCommandAction::kSuppress;
+  }
   return EmptyTabCommandAction::kPassThrough;
+}
+
+// Which browser window a Zan Menu command (`executeCommand`) runs in while a
+// Route D member Profile is shown over its Host. Full screen is a state of the
+// Host's own top-level window (the member is a borderless child laid over its
+// content, so fullscreening it would size the wrong window): it runs on the
+// Host. Every other command runs on the active member (page, profile and
+// window-scoped commands alike), falling back to the Host without one.
+constexpr bool ExecutesOnHostWindow(std::string_view command) noexcept {
+  return command == "fullscreen";
 }
 
 // Returns true when inserting a real (non-placeholder) tab into a tab strip

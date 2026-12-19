@@ -13,6 +13,7 @@
 #   - a Space's icon (Create a Space's Icon page: shell_ui::SHELL_SPACE_ICONS).
 
 # Outlined
+activity            IconHeartBeat                 outlined
 alert-circle        IconExclamationCircle         outlined
 archive             IconArchive1                  outlined
 arrow-down          IconArrowDown                 outlined
@@ -34,6 +35,7 @@ close               IconCrossLarge                outlined
 code                IconCode                      outlined
 command             IconCmd                       outlined
 copy                IconSquareBehindSquare1       outlined
+door                IconDoor                      outlined
 download            IconShareArrowDown            outlined
 external-link       IconSquareArrowTopRight       outlined
 eye                 IconEyeOpen                   outlined
@@ -43,6 +45,8 @@ file-code           IconCodeBrackets              outlined
 file-text           IconPageText                  outlined
 folder              IconFolder1                   outlined
 folder-plus         IconFolderAddRight            outlined
+fullscreen          IconFullScreen                outlined
+fullscreen-exit     IconMinimize315               outlined
 globe               IconGlobe                     outlined
 image               IconImages1                   outlined
 info                IconCircleInfo                outlined
@@ -53,6 +57,7 @@ list                IconListBullets               outlined
 lock                IconLock                      outlined
 menu                IconBarsThree                 outlined
 mic                 IconMicrophone                outlined
+minus               IconMinusLarge                outlined
 moon                IconMoon                      outlined
 more-horizontal     IconDotGrid1x3HorizontalTight outlined
 palette             IconColorPalette              outlined
@@ -62,6 +67,7 @@ pen                 IconPencilLine                outlined
 picture-in-picture  IconPictureInPicture          outlined
 pin                 IconPin                       outlined
 plus                IconPlusLarge                 outlined
+printer             IconPrinter                   outlined
 refresh             IconArrowRotateClockwise      outlined
 search              IconMagnifyingGlass           outlined
 settings            IconSettingsGear1             outlined
@@ -80,6 +86,7 @@ video               IconVideo                     outlined
 volume              IconVolumeFull                outlined
 volume-mute         IconVolumeOff                 outlined
 zap                 IconZap                       outlined
+zoom-in             IconZoomIn                    outlined
 
 # Filled: media transport, always solid
 pause               IconPause                     filled

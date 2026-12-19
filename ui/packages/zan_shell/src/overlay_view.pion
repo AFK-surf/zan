@@ -3216,12 +3216,11 @@ pub fn build_overlay_view(root : view::View, store : SidebarStore) -> Unit {
 
   // 4. Zan Tahoe Settings panel (`intent == "settings"`).
   let settings_tab = signals::signal(
-    if store.overlay_intent.untracked() == "settings" &&
-    store.overlay_scope.untracked() == "about" {
-      shell_ui::SETTINGS_TAB_ABOUT
-    } else if store.overlay_intent.untracked() == "settings" &&
-    store.overlay_scope.untracked() == "shortcuts" {
-      shell_ui::SETTINGS_TAB_SHORTCUTS
+    if store.overlay_intent.untracked() == "settings" {
+      match ov_settings_scope_tab(store.overlay_scope.untracked(), store.is_off_the_record.untracked()) {
+        Some(t) => t
+        None => shell_ui::SETTINGS_TAB_GENERAL
+      }
     } else {
       shell_ui::SETTINGS_TAB_GENERAL
     },
@@ -3259,10 +3258,9 @@ pub fn build_overlay_view(root : view::View, store : SidebarStore) -> Unit {
           else if store.arc_import.untracked().step != 0 { store.arc_import.set(ArcImport::{ ..store.arc_import.untracked(), step: 0 }) }
           let asked = settings_page_ask_take(store)
           let (echo_pid, echo_page) = page_ask_echo.v
-          let want_tab = if store.overlay_scope.untracked() == "about" {
-            shell_ui::SETTINGS_TAB_ABOUT
-          } else if store.overlay_scope.untracked() == "shortcuts" {
-            shell_ui::SETTINGS_TAB_SHORTCUTS
+          let scoped = ov_settings_scope_tab(store.overlay_scope.untracked(), store.is_off_the_record.untracked())
+          let want_tab = if scoped is Some(t) {
+            t
           } else if asked >= 0 {
             asked
           } else if echo_pid != "" && echo_pid == pid {
@@ -3511,4 +3509,17 @@ pub fn build_overlay_view(root : view::View, store : SidebarStore) -> Unit {
     else { store.arc_import.set(if a.phase == ARC_IMPORTING { ArcImport::{ ..a, step: 0 } } else { arc_import_idle() }) }
   })
   build_popup_menu(root, store)
+}
+
+/// The Settings page a host's `scope` opens on its first frame (the Zan Menu's and the macOS menu bar's direct rows):
+/// None for `all` and any other, which open where a page ask or General says. A private window keeps no Profiles
+/// page of its own: General instead.
+fn ov_settings_scope_tab(asked : String, off_the_record : Bool) -> Option[Int] {
+  if asked == "about" { Some(shell_ui::SETTINGS_TAB_ABOUT) }
+  else if asked == "shortcuts" { Some(shell_ui::SETTINGS_TAB_SHORTCUTS) }
+  else if asked == "spaces" { Some(shell_ui::SETTINGS_TAB_SPACES) }
+  else if asked == "boosts" { Some(shell_ui::SETTINGS_TAB_BOOSTS) }
+  else if asked == "profiles" { Some(if off_the_record { shell_ui::SETTINGS_TAB_GENERAL } else { shell_ui::SETTINGS_TAB_PROFILES }) }
+  else if asked == "general" { Some(shell_ui::SETTINGS_TAB_GENERAL) }
+  else { None }
 }

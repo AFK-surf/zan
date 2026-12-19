@@ -622,6 +622,21 @@ void TestChildHwndShortcutForwardingPolicy() {
   assert(!ShouldForwardChildHwndKeyToParent(0x08, false, false, false, false));// Backspace
   assert(!ShouldForwardChildHwndKeyToParent('K', false, false, false, false)); // Plain 'k'
   assert(!ShouldForwardChildHwndKeyToParent(0x79, false, false, true, false)); // Shift+F10
+  // The Zan Menu: Alt+F / Alt+E (SYSKEYDOWN and KEYDOWN, and the WM_SYSCHAR
+  // check that keeps them from the default beep) and F10 alone, whether it
+  // comes as WM_SYSKEYDOWN or WM_KEYDOWN (the texture host's route).
+  for (uint32_t vk : {'F', 'E'}) {
+    assert(ShouldForwardChildHwndKeyToParent(vk, false, true, false, true));
+    assert(ShouldForwardChildHwndKeyToParent(vk, false, true, false, false));
+    assert(!ShouldForwardChildHwndKeyToParent(vk, false, true, true, true));  // Alt+Shift+F/E
+    assert(!ShouldForwardChildHwndKeyToParent(vk, true, true, false, true));  // AltGr
+    assert(!ShouldForwardChildHwndKeyToParent(vk, false, false, false, false)); // plain f/e
+  }
+  assert(ShouldForwardChildHwndKeyToParent(0x79, false, false, false, true));   // F10 (SYSKEYDOWN)
+  assert(ShouldForwardChildHwndKeyToParent(0x79, false, false, false, false));  // F10 (KEYDOWN)
+  assert(!ShouldForwardChildHwndKeyToParent(0x79, false, false, true, true));   // Shift+F10 (SYSKEYDOWN)
+  assert(!ShouldForwardChildHwndKeyToParent(0x79, false, true, false, true));   // Alt+F10
+  assert(!ShouldForwardChildHwndKeyToParent(0x79, true, false, false, false));  // Ctrl+F10
   // European AltGr (Ctrl+Alt) printable combinations must NEVER be stolen!
   for (uint32_t vk : {'K', 'L', 'T', 'W', 'S', 'C', '2', '7', '8', '9', '0'}) {
     assert(!ShouldForwardChildHwndKeyToParent(vk, true, true, false, false));

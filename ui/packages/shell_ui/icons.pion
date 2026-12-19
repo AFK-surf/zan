@@ -65,6 +65,15 @@ pub let ICON_VIDEO : String = "video"
 ///| Automatic Picture-in-Picture (Settings and Site Controls).
 pub let ICON_PIP : String = "picture-in-picture"
 pub let ICON_GRID : String = "layout-grid"
+///| The Zan Menu's page and window rows: Zoom's minus, Print, Full Screen (in and out), Task Manager, Exit.
+pub let ICON_ZOOM : String = "zoom-in"
+pub let ICON_TRASH : String = "trash"
+pub let ICON_MINUS : String = "minus"
+pub let ICON_PRINTER : String = "printer"
+pub let ICON_FULLSCREEN : String = "fullscreen"
+pub let ICON_FULLSCREEN_EXIT : String = "fullscreen-exit"
+pub let ICON_ACTIVITY : String = "activity"
+pub let ICON_DOOR : String = "door"
 
 ///| States and selections, drawn filled (beside each one's outlined action glyph above).
 pub let ICON_LOCK_FILLED : String = "lock-filled"
@@ -96,6 +105,7 @@ pub fn shell_icon_names() -> Array[String] {
     "zap-filled", "heart-filled", "bell-filled", "home-filled", "sun-filled", "mail-filled", "chat-filled",
     "calendar-filled", "server-filled", "key-filled", "tag-filled", "users-filled", "video-filled", "image-filled",
     "mic-filled", "terminal-filled", "send-filled",
+    "zoom-in", "minus", "printer", "fullscreen", "fullscreen-exit", "activity", "door",
   ]
   // (and every Space's glyph)
   for g in SHELL_SPACE_ICONS {
@@ -145,12 +155,24 @@ pub fn shell_icon_shapes(
   } else if name == ICON_PIP {
     // (invar has no Picture-in-Picture glyph: its video camera stands in for it)
     icons::icon_shapes(ICON_VIDEO, size, ink, weight=weight)
+  } else if shell_icon_stand_in(name) is Some(open) {
+    icons::icon_shapes(open, size, ink, weight=weight)
   } else {
     for g in SHELL_SPACE_ICONS {
       if g.0 == name && g.2 != "" { return shell_icon_shapes(g.2, size, ink, weight=weight) }
     }
     shapes
   }
+}
+
+///| The open invar glyph a build without Central Icons draws for one of the Zan Menu's that invar has not.
+fn shell_icon_stand_in(name : String) -> Option[String] {
+  if name == ICON_ZOOM { Some("search") }
+  else if name == ICON_PRINTER { Some("file") }
+  else if name == ICON_FULLSCREEN || name == ICON_FULLSCREEN_EXIT { Some("square") }
+  else if name == ICON_ACTIVITY { Some("zap") }
+  else if name == ICON_DOOR { Some("arrow-right") }
+  else { None }
 }
 
 ///| Renders a crisp vector icon with reactive color.

@@ -2149,6 +2149,14 @@ void TestTextureInput() {
   assert(!ShouldInsertTextureChar(false, false, true, false));
   assert(!ShouldInsertTextureChar(true, true, false, false));
   assert(route('D', 4).route == R::kBrowser);
+  // The Zan Menu: Alt+F / Alt+E and F10 alone reach the browser (its
+  // show_app_menu); Alt+Shift+F, Shift+F10 and Ctrl+Alt+F (AltGr) stay local.
+  assert(route('F', 4).route == R::kBrowser && route('E', 4).route == R::kBrowser);
+  assert(route(0x79).route == R::kBrowser);
+  assert(route('F', 5).route == R::kIgnore && route('E', 5).route == R::kIgnore);
+  assert(route(0x79, 1).route != R::kBrowser);
+  assert(route('F', 6).route != R::kBrowser);
+  assert(route(0x73, 4).route == R::kBrowser);  // Alt+F4 unchanged
   assert(route('T', 6).code == 1000 + 't');
   assert(RouteTextureKey('T', 6, true, false, true, 'T').route ==
          R::kCharacter);
@@ -2163,7 +2171,8 @@ void TestTextureInput() {
     auto skip = [&](int vk, int mods) {
       return route(vk, mods, editable).SkipDefault(editable, false, false);
     };
-    for (char vk : std::string("FEY0123456789 ")) {
+    // (Alt+F / Alt+E open the Zan Menu: routed to the browser, below)
+    for (char vk : std::string("Y0123456789 ")) {
       const int mods = vk == 'Y' ? 5 : 4;
       assert(RouteTextureKey(vk, mods, editable, false, false, vk).route ==
              R::kIgnore);

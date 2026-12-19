@@ -49,6 +49,7 @@
 #include "chrome/browser/ui/zan/zan_window_group.h"
 #if BUILDFLAG(IS_WIN)
 #include "chrome/browser/ui/zan/zan_invar_texture_view_win.h"
+#include "ui/views/win/hwnd_util.h"
 #endif
 #include "components/sessions/core/session_id.h"
 #include "content/public/browser/web_contents.h"
@@ -717,6 +718,7 @@ void ZanShellView::ScheduleThemeBoundsNotification() {
 }
 
 void ZanShellView::OnBoundsChanged(const gfx::Rect& /*previous_bounds*/) {
+  NoteFullscreenChange();
   if (invar_sidebar_) {
     invar_sidebar_->OnHostBoundsChanged();
     gfx::Point origin;
@@ -785,6 +787,21 @@ void ZanShellView::ResetSidebarObservation() {
   if (invar_texture_view_)
     invar_texture_view_->SetBlurCallback({});
 #endif
+}
+
+void ZanShellView::OnWidgetShowStateChanged(views::Widget*) {
+  NoteFullscreenChange();
+}
+
+void ZanShellView::NoteFullscreenChange() {
+  const bool fullscreen = GetWidget() && GetWidget()->IsFullscreen();
+  if (fullscreen == last_fullscreen_) {
+    return;
+  }
+  last_fullscreen_ = fullscreen;
+  if (invar_sidebar_) {
+    invar_sidebar_->ScheduleCoalescedSnapshot();
+  }
 }
 
 void ZanShellView::OnWidgetDestroying(views::Widget*) {
@@ -1011,6 +1028,41 @@ bool ZanShellView::HandleBrowserShortcut(const std::string& action) {
     }
     return false;
   }
+#if !BUILDFLAG(IS_MAC)
+  // Alt+F / F10: the sidebar's Zan Menu in place of Chromium's own (which
+  // lists Chromium Settings), opened from the keys. A sidebar off screen
+  // (collapsed with no flyout out, hidden in full screen) has no menu to show:
+  // the keys are still taken, so Chromium's never shows either.
+  if (action == "show_app_menu") {
+    const bool collapsed = state_controller_ && state_controller_->IsCollapsed();
+    if (invar_sidebar_ && IsDrawn() && width() > 0 &&
+        (!collapsed || flyout_layout_active_)) {
+      // (a Command Bar or Settings over the window would hide the menu
+      // behind it: put away first, as Find in Page does)
+      if (overlay_ && overlay_->IsShowing()) {
+        overlay_->Hide();
+      }
+      invar_sidebar_->ToggleAppMenuFromShortcut();
+#if BUILDFLAG(IS_WIN)
+      // (a sidebar drawn through the texture host takes the keys there)
+      if (IsUsingTextureHost() && invar_texture_view_) {
+        // A Route D member is a WS_CHILD of this window that may hold the
+        // Win32 keyboard focus: hand it back to this window's HWND first,
+        // with the same native focus helper the legacy sidebar child uses,
+        // so the texture view's Views focus has the keys behind it.
+        auto* mgr = ZanWindowGroupManager::GetInstance();
+        ZanWindowGroup* group = mgr ? mgr->GetGroupForHost(browser_) : nullptr;
+        if (group && group->GetActiveMemberWidget() && GetWidget()) {
+          FocusInvarNativeViewPlatform(
+              nullptr, views::HWNDForWidget(GetWidget()->GetTopLevelWidget()));
+        }
+        invar_texture_view_->RequestFocus();
+      }
+#endif
+    }
+    return true;
+  }
+#endif
   if (action == "copy_url") {
     // Delegate to the single CopyCurrentUrl() implementation (live per-Profile
     // kDesktopSharingHubEnabled policy, blank/NTP guard, and clipboard sequence

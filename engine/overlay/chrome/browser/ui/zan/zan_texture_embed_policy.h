@@ -74,7 +74,8 @@ inline TextureKey RouteTextureKey(int vk,
   if (composing)
     return {R::kCharacter};
   if (alt && !ctrl) {
-    if (vk == 0x73 || vk == 0x25 || (!shift && vk == 'D'))
+    if (vk == 0x73 || vk == 0x25 ||
+        (!shift && (vk == 'D' || vk == 'F' || vk == 'E')))
       return {R::kBrowser};
     if (vk == 0x27)
       return {R::kKey, 40};

@@ -95,6 +95,16 @@ constexpr int IDC_SHOW_DOWNLOADS = 40012;
 constexpr int IDC_SHOW_BOOKMARK_MANAGER = 40011;
 constexpr int IDC_SHOW_HISTORY = 40010;
 constexpr int IDC_FIND = 37000;
+constexpr int IDC_FULLSCREEN = 34030;
+constexpr int IDC_EXIT = 34031;
+constexpr int IDC_PRINT = 35003;
+constexpr int IDC_ZOOM_PLUS = 38001;
+constexpr int IDC_ZOOM_NORMAL = 38002;
+constexpr int IDC_ZOOM_MINUS = 38003;
+constexpr int IDC_FOCUS_MENU_BAR = 39003;
+constexpr int IDC_TASK_MANAGER = 40006;
+constexpr int IDC_CLEAR_BROWSING_DATA = 40013;
+constexpr int IDC_SHOW_APP_MENU = 40021;
 
 namespace base {
 struct SupportsUserData {
@@ -859,6 +869,35 @@ int main() {
   Expect(TryHandleBrowserShortcut(&member, IDC_FOCUS_TOOLBAR) &&
              handled.back() == "focus_location",
          "Hidden toolbar focus uses the host Command Bar");
+  // (Windows / Linux: BUILDFLAG(IS_MAC) is 0 here) Alt+F / Alt+E and F10 reach
+  // the host's Zan Menu, from the member window too, never Chromium's menu.
+  for (int id : {IDC_SHOW_APP_MENU, IDC_FOCUS_MENU_BAR}) {
+    Expect(TryHandleBrowserShortcut(&host, id) &&
+               handled.back() == "show_app_menu",
+           "1j: Alt+F / F10 open the Zan Menu");
+    Expect(TryHandleBrowserShortcut(&member, id) &&
+               handled.back() == "show_app_menu",
+           "1j2: Alt+F / F10 on a focused member route to its host's Zan Menu");
+  }
+  Expect(ResolveCommandId("zoomIn") == IDC_ZOOM_PLUS &&
+             ResolveCommandId("zoomOut") == IDC_ZOOM_MINUS &&
+             ResolveCommandId("zoomReset") == IDC_ZOOM_NORMAL &&
+             ResolveCommandId("fullscreen") == IDC_FULLSCREEN &&
+             ResolveCommandId("print") == IDC_PRINT &&
+             ResolveCommandId("clearBrowsingData") == IDC_CLEAR_BROWSING_DATA &&
+             ResolveCommandId("taskManager") == IDC_TASK_MANAGER &&
+             ResolveCommandId("exit") == IDC_EXIT,
+         "1j3: the Zan Menu's Layer 2 commands resolve to M160 command IDs");
+  Expect(ResolveCommandId("chromiumSettings") == 0 &&
+             ResolveCommandId("showAppMenu") == 0,
+         "1j4: no command reaches Chromium's own settings or app menu");
+  for (int id : {IDC_ZOOM_PLUS, IDC_ZOOM_MINUS, IDC_ZOOM_NORMAL, IDC_FULLSCREEN,
+                 IDC_PRINT, IDC_CLEAR_BROWSING_DATA, IDC_TASK_MANAGER,
+                 IDC_EXIT}) {
+    Expect(!TryHandleBrowserShortcut(&host, id) &&
+               !TryHandleBrowserShortcut(&member, id),
+           "1j5: the menu's commands' own shortcuts still reach Chromium");
+  }
   UnregisterMemberBrowser(&member);
   SetTopToolbarHiddenForBrowser(&member, false);
   Expect(GetHostForMemberBrowser(&member) == nullptr &&
