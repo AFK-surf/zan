@@ -286,3 +286,36 @@ test "machine shortcuts trust the shell folders' ACLs but refuse a missing folde
   debug_assert(setup_shortcut_guard(w, engine, menu, linked).is_err() && engine.code == 12, "reparse point")
   let _ = fs::remove_all(w, tmp)
 }
+
+test "Setup extract normalizes cancellation raised inside tar copy_data callback" (w : World) {
+  let tmp = mk_tmp(w, "cancel-copy-data")
+  let body = "cancel-during-copy-data".to_bytes()
+  let entry = tar::Entry::new(tar::Header::new("chrome.exe", body.length().to_int64()), body)
+  let raw = must_ok(archive_result(tar::write_all([entry]), tar::error_message))
+  let out = must_ok(io_result(fs::create_temp(w, tmp, "payload-*")))
+  let compressed = sfx_compressed_section(fn(write) { write(raw) }, fn(b : Bytes) -> Result[Unit, String] {
+    io_result(fs::write_all(w, out, b))
+  })
+  let _ = fs::close(w, out)
+  let (size, hash) = must_ok(compressed)
+  let file = must_ok(fs_result(fs_ops::open_ro(out.path)))
+  let t = SfxTrailer::{
+    version: "1", ui_offset: 0L, ui_size: 0L, ui_sha256: Bytes::new(32),
+    payload_offset: 0L, payload_size: size, payload_sha256: hash, uncompressed: body.length().to_int64(),
+  }
+  let mut checks = 0
+  let pipe = SetupPipe::{
+    emit: fn(_line : String) -> Result[Unit, String] { Ok(()) },
+    cancelled: fn() -> Bool {
+      checks += 1
+      checks >= 3
+    },
+  }
+  let stage = path_join(tmp, "stage")
+  let result = setup_extract_payload(w, file, t, stage, pipe, false)
+  let _ = file.close()
+  debug_assert(checks >= 3, "cancel triggered inside tar copy_data callback")
+  debug_assert(result is Err("installation cancelled"), "exact canonical cancellation error")
+  debug_assert(fs::lstat(w, stage).is_err(), "staging directory cleaned up on cancel")
+  let _ = fs::remove_all(w, tmp)
+}
