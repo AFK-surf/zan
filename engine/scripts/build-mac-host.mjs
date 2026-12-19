@@ -40,6 +40,51 @@ export function inferPrevEngineVersion(prevTarball) {
   return m ? m[1] : "";
 }
 
+export function isLoopbackAddress(address) {
+  const lower = (address || "").trim().toLowerCase();
+  return lower.startsWith("127.0.0.1:") || lower.startsWith("localhost:") || lower.startsWith("[::1]:");
+}
+
+export function resolveGitCachePath({ env = process.env, homeDir = os.homedir(), existsSync = fs.existsSync } = {}) {
+  const explicit = (env.GIT_CACHE_PATH || "").trim();
+  if (explicit) return explicit;
+  const candidate = path.join(homeDir, "zan-git-cache");
+  return existsSync(candidate) ? candidate : "";
+}
+
+export function buildCompileCommand(opts, { existsSync = fs.existsSync } = {}) {
+  const reapiAddress = (opts.reapiAddress || "").trim();
+  if (!reapiAddress) {
+    return {
+      bin: "nice",
+      args: ["-n", "10", "autoninja", "-j", String(opts.jobs), "-C", "out/Release", "chrome"],
+    };
+  }
+  const localSiso = opts.chromiumSrc ? path.join(opts.chromiumSrc, "third_party", "siso", "cipd", "siso") : "";
+  const sisoBin = localSiso && existsSync(localSiso) ? localSiso : "siso";
+  const reapiInstance = (opts.reapiInstance || "default_instance").trim() || "default_instance";
+  return {
+    bin: "nice",
+    args: [
+      "-n",
+      "10",
+      sisoBin,
+      "ninja",
+      "-C",
+      "out/Release",
+      "-local_jobs",
+      String(opts.jobs),
+      `-reapi_address=${reapiAddress}`,
+      ...(opts.reapiInsecure ? ["-reapi_insecure"] : []),
+      `-reapi_instance=${reapiInstance}`,
+      "-re_exec_enable=false",
+      "-re_cache_enable_read=true",
+      `-re_cache_enable_write=${opts.reapiReadOnly ? "false" : "true"}`,
+      "chrome",
+    ],
+  };
+}
+
 export function parseBuildArgs(
   argv,
   {
@@ -65,6 +110,11 @@ export function parseBuildArgs(
     prevEngineVersion: "",
     allowChromiumCommit: "",
     gnProfile: "default",
+    reapiAddress: "",
+    reapiInstance: "",
+    reapiInsecure: false,
+    reapiReadOnly: false,
+    manifestOut: "",
     skipCompile: false,
     dryRun: false,
   };
@@ -80,6 +130,9 @@ export function parseBuildArgs(
     ["--prev-engine-version", "prevEngineVersion"],
     ["--allow-chromium-commit", "allowChromiumCommit"],
     ["--gn-profile", "gnProfile"],
+    ["--reapi-address", "reapiAddress"],
+    ["--reapi-instance", "reapiInstance"],
+    ["--manifest-out", "manifestOut"],
   ]);
 
   for (let i = 0; i < argv.length; i++) {
@@ -88,6 +141,10 @@ export function parseBuildArgs(
       flags.skipCompile = true;
     } else if (a === "--dry-run") {
       flags.dryRun = true;
+    } else if (a === "--reapi-insecure") {
+      flags.reapiInsecure = true;
+    } else if (a === "--reapi-read-only") {
+      flags.reapiReadOnly = true;
     } else if (valueFlags.has(a)) {
       if (i + 1 >= argv.length) throw new Error(`${a} requires a value`);
       flags[valueFlags.get(a)] = argv[++i];
@@ -123,6 +180,11 @@ export function parseBuildArgs(
   const outDir = path.resolve(expandHome(flags.outDir || path.join(repoDir, "dist", "engine-host"), homeDir));
   const prevTarball = flags.prevTarball ? path.resolve(expandHome(flags.prevTarball, homeDir)) : "";
   const prevEngineVersion = flags.prevEngineVersion || inferPrevEngineVersion(prevTarball);
+  const reapiAddress = (flags.reapiAddress || env.ZAN_REAPI_ADDRESS || "").trim();
+  const reapiInstance = (flags.reapiInstance || env.ZAN_REAPI_INSTANCE || "default_instance").trim() || "default_instance";
+  const reapiInsecure = flags.reapiInsecure || env.ZAN_REAPI_INSECURE === "1" || isLoopbackAddress(reapiAddress);
+  const manifestOut = flags.manifestOut ? path.resolve(expandHome(flags.manifestOut, homeDir)) : "";
+  const gitCachePath = resolveGitCachePath({ env, homeDir, existsSync });
 
   return {
     repoDir,
@@ -137,6 +199,12 @@ export function parseBuildArgs(
     prevTarball,
     prevEngineVersion,
     gnProfile: flags.gnProfile,
+    reapiAddress,
+    reapiInstance,
+    reapiInsecure,
+    reapiReadOnly: flags.reapiReadOnly,
+    manifestOut,
+    gitCachePath,
     skipCompile: flags.skipCompile,
     dryRun: flags.dryRun,
   };
@@ -266,6 +334,7 @@ export function runMacHostBuild(
   {
     run = execFileSync,
     log = console.log,
+    existsSync = fs.existsSync,
     computeTreeSha256 = (dir) => defaultComputeTreeSha256(dir, run),
     buildDelta = null,
     buildRecordFn = (sha256) => recordFor(opts.repoDir, "HEAD", PLATFORM, sha256, "receipt", opts.gnProfile),
@@ -273,6 +342,9 @@ export function runMacHostBuild(
 ) {
   const tarballName = `zan-engine-${opts.engineVersion}-${PLATFORM}.tar.gz`;
   const tarballPath = path.join(opts.outDir, tarballName);
+  const compileCmd = buildCompileCommand(opts, { existsSync });
+  const gitCachePath =
+    opts.gitCachePath !== undefined ? opts.gitCachePath : resolveGitCachePath({ env: process.env, existsSync });
   const plan = {
     platform: PLATFORM,
     repoDir: opts.repoDir,
@@ -284,6 +356,12 @@ export function runMacHostBuild(
     expectedChromiumCommit: opts.expectedChromiumCommit,
     gnProfile: opts.gnProfile,
     jobs: opts.jobs,
+    reapiAddress: opts.reapiAddress || null,
+    reapiInstance: opts.reapiAddress ? opts.reapiInstance : null,
+    reapiInsecure: opts.reapiAddress ? Boolean(opts.reapiInsecure) : false,
+    reapiReadOnly: opts.reapiAddress ? Boolean(opts.reapiReadOnly) : false,
+    manifestOut: opts.manifestOut || null,
+    gitCachePath: gitCachePath || null,
     skipCompile: opts.skipCompile,
     prevTarball: opts.prevTarball || null,
     prevEngineVersion: opts.prevEngineVersion || null,
@@ -298,7 +376,7 @@ export function runMacHostBuild(
             `gen-args.mjs mac --profile ${opts.gnProfile}`,
             "gn gen out/Release",
             "gn check out/Release //chrome/browser/ui/zan:*",
-            `nice -n 10 autoninja -j ${opts.jobs} -C out/Release chrome`,
+            `${compileCmd.bin} ${compileCmd.args.join(" ")}`,
           ]),
       `package-mac.sh -> ${tarballName}`,
       "compute sha256, size, treeSha256 & verify-host-artifacts",
@@ -319,6 +397,7 @@ export function runMacHostBuild(
     PATH: `${opts.depotTools}:${process.env.PATH || ""}`,
     DEPOT_TOOLS_UPDATE: "0",
     ...(opts.developerDir ? { DEVELOPER_DIR: opts.developerDir } : {}),
+    ...(gitCachePath ? { GIT_CACHE_PATH: gitCachePath } : {}),
   };
 
   assertCleanZanEngineTree(opts.repoDir, run);
@@ -362,7 +441,7 @@ export function runMacHostBuild(
       stdio: "inherit",
       env: buildEnv,
     });
-    run("nice", ["-n", "10", "autoninja", "-j", String(opts.jobs), "-C", "out/Release", "chrome"], {
+    run(compileCmd.bin, compileCmd.args, {
       cwd: opts.chromiumSrc,
       stdio: "inherit",
       env: buildEnv,
@@ -472,9 +551,14 @@ export function runMacHostBuild(
     deltas,
   });
   const snippetPath = path.join(opts.outDir, `${PLATFORM}.manifest.json`);
-  fs.writeFileSync(snippetPath, `${JSON.stringify(snippet, null, 2)}\n`);
+  const snippetJson = `${JSON.stringify(snippet, null, 2)}\n`;
+  fs.writeFileSync(snippetPath, snippetJson);
+  if (opts.manifestOut) {
+    fs.mkdirSync(path.dirname(opts.manifestOut), { recursive: true });
+    fs.writeFileSync(opts.manifestOut, snippetJson);
+  }
   log(JSON.stringify(snippet, null, 2));
-  return { dryRun: false, tarballPath, snippetPath, snippet };
+  return { dryRun: false, tarballPath, snippetPath, manifestOut: opts.manifestOut || null, snippet };
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
