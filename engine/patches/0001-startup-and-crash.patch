@@ -693,3 +693,95 @@ index dcbbe4030f689baccb590374ddf4d37b0e736a95..660df0075a0fb7da5e222bd8f9745933
  }
  
  base::FilePath DowngradeManagerDelegateImpl::GetDiskCacheDir() const {
+diff --git a/content/browser/compositor/viz_process_transport_factory.cc b/content/browser/compositor/viz_process_transport_factory.cc
+index 60ccb970ae6b47cb6d0888a9c31000ce7710887d..83fde8622ab0a17c9479e9951c862f9e5c89f2d2 100644
+--- a/content/browser/compositor/viz_process_transport_factory.cc
++++ b/content/browser/compositor/viz_process_transport_factory.cc
+@@ -237,11 +237,21 @@ VizProcessTransportFactory::SharedMainThreadRasterContextProvider() {
+   if (!main_context_provider_) {
+     auto context_result = gpu::ContextResult::kTransientFailure;
+     while (context_result == gpu::ContextResult::kTransientFailure) {
+-      context_result = TryCreateContextsForGpuCompositing(
+-          gpu_channel_establish_factory_->EstablishGpuChannelSync());
+-
+-      if (gpu::IsFatalOrSurfaceFailure(context_result))
++      scoped_refptr<gpu::GpuChannelHost> gpu_channel_host =
++          gpu_channel_establish_factory_->EstablishGpuChannelSync();
++      // EstablishGpuChannelSync() can synchronously run a pending
++      // OnEstablishedGpuChannel() callback and fall back to software
++      // compositing, setting |is_gpu_compositing_disabled_|.
++      if (is_gpu_compositing_disabled_) {
++        return nullptr;
++      }
++
++      context_result = TryCreateContextsForGpuCompositing(gpu_channel_host);
++
++      if (gpu::IsFatalOrSurfaceFailure(context_result) &&
++          !is_gpu_compositing_disabled_) {
+         DisableGpuCompositing(nullptr);
++      }
+     }
+     // On kFatalFailure or kSurfaceFailure, |main_context_provider_| will be
+     // null.
+@@ -383,6 +393,9 @@ void VizProcessTransportFactory::OnEstablishedGpuChannel(
+
+   if (gpu_compositing) {
+     auto context_result = TryCreateContextsForGpuCompositing(gpu_channel_host);
++    if (!compositor_weak_ptr) {
++      return;
++    }
+     if (context_result == gpu::ContextResult::kTransientFailure) {
+       // Get a new GpuChannelHost and retry context creation.
+       gpu_channel_establish_factory_->EstablishGpuChannel(
+@@ -390,7 +403,9 @@ void VizProcessTransportFactory::OnEstablishedGpuChannel(
+                          weak_ptr_factory_.GetWeakPtr(), compositor_weak_ptr));
+       return;
+     } else if (gpu::IsFatalOrSurfaceFailure(context_result)) {
+-      DisableGpuCompositing(compositor);
++      if (!is_gpu_compositing_disabled_) {
++        DisableGpuCompositing(compositor);
++      }
+       gpu_compositing = false;
+     }
+   }
+@@ -529,7 +544,7 @@ void VizProcessTransportFactory::OnEstablishedGpuChannel(
+
+ gpu::ContextResult
+ VizProcessTransportFactory::TryCreateContextsForGpuCompositing(
+-    scoped_refptr<gpu::GpuChannelHost> gpu_channel_host) {
++    scoped_refptr<gpu::GpuChannelHost>& gpu_channel_host) {
+   CHECK(!is_gpu_compositing_disabled_, base::NotFatalUntil::M159);
+
+   if (!gpu_channel_host && base::FeatureList::IsEnabled(
+@@ -547,6 +562,9 @@ VizProcessTransportFactory::TryCreateContextsForGpuCompositing(
+         gpu_channel_establish_factory_->EstablishGpuChannelSync();
+     UMA_HISTOGRAM_BOOLEAN("GPU.EstablishGpuChannelSyncRetry",
+                           !!gpu_channel_host);
++    if (is_gpu_compositing_disabled_) {
++      return gpu::ContextResult::kFatalFailure;
++    }
+   }
+
+   if (!gpu_channel_host) {
+@@ -594,7 +612,7 @@ VizProcessTransportFactory::TryCreateContextsForGpuCompositing(
+     // code can use the main thread context for GPU rasterization if it's
+     // enabled for tiles.
+     main_context_provider_ = CreateContextProvider(
+-        std::move(gpu_channel_host), /*supports_locking=*/false,
++        gpu_channel_host, /*supports_locking=*/false,
+         viz::command_buffer_metrics::ContextType::BROWSER_MAIN_THREAD);
+     main_context_provider_->SetDefaultTaskRunner(resize_task_runner_);
+
+diff --git a/content/browser/compositor/viz_process_transport_factory.h b/content/browser/compositor/viz_process_transport_factory.h
+index 650482c22853e944da5ddafc484f10e4ff8516df..c53b853b6f7c0d2dade0a418d45e5b8df3df5b3d 100644
+--- a/content/browser/compositor/viz_process_transport_factory.h
++++ b/content/browser/compositor/viz_process_transport_factory.h
+@@ -119,7 +119,7 @@ class VizProcessTransportFactory : public ui::ContextFactory,
+   // caller should try again or kFatalFailure/kSurfaceFailure if caller should
+   // fallback to software compositing.
+   gpu::ContextResult TryCreateContextsForGpuCompositing(
+-      scoped_refptr<gpu::GpuChannelHost> gpu_channel_host);
++      scoped_refptr<gpu::GpuChannelHost>& gpu_channel_host);
+
+ #if BUILDFLAG(IS_MAC)
+   void CreateDisplayLinkMacMojoIfNeeded(
