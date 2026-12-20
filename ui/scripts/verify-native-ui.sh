@@ -419,7 +419,7 @@ PY
     bash "$ROOT/ui/scripts/build-mac-gpu.sh"
     exports="$(nm -gjU "$GPU")"
     [[ "$exports" == _zan_gpu_v1 ]] || { echo "Unexpected GPU exports: $exports" >&2; exit 1; }
-    bash "$ROOT/ui/scripts/mac_gpu_test.sh" "$GPU"
+    ZAN_MAC_GPU_DEFER_PROBE="$SELF_DIR/mac_gpu_probe" bash "$ROOT/ui/scripts/mac_gpu_test.sh" "$GPU"
   ) >"$SELF_DIR/mac-gpu.out" 2>&1 &
   GPU_PID=$!
 
@@ -584,6 +584,18 @@ PY
   # little_zan_present_test asserts global WindowServer key-window focus and cross-process Z-order
   # (CGWindowListCopyWindowInfo / PutOthersBack), so run it solo once every concurrent AppKit test has drained.
   "$SELF_DIR/little_zan_present_test"
+  # mac_gpu_test.mm commits an MTLSharedEvent-gated command buffer that can trip Apple Paravirtual's
+  # GPU watchdog (kIOGPUCommandBufferCallbackErrorHang, exit 134) if run concurrently with AppKit/Metal
+  # smoke and leak-gate processes on a 3-core runner. Run the precompiled probe solo once they drain.
+  MAC_GPU_PROBE_RC=0
+  "$SELF_DIR/mac_gpu_probe" "$GPU" || MAC_GPU_PROBE_RC=$?
+  if [[ "$MAC_GPU_PROBE_RC" == 77 && "${GITHUB_ACTIONS:-}" == true ]]; then
+    MAC_GPU_PROBE_RC=0
+  fi
+  if [ "$MAC_GPU_PROBE_RC" != 0 ]; then
+    echo "ERROR: mac GPU probe failed (exit $MAC_GPU_PROBE_RC)" >&2
+    exit "$MAC_GPU_PROBE_RC"
+  fi
   #    Then the real measurement, each surface in a process of its own, side by side: phys_footprint is the process's
   #    own, so one surface's rounds are not in another's readings. Once all three have ended, each one's JSON line
   #    (and any FAIL line) is printed in turn, and any one that did not exit 0 fails this script with its exit code.
