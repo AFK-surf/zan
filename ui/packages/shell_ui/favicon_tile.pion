@@ -4,12 +4,13 @@
 ///|
 ///| The host sends a site's icon once (`wire::Message::SiteIcon`, see `proto/favicon.pion`); the app hands it to
 ///| `shell_site_icon_put`, which keeps it by `proto::favicon_host_key` of the site. `shell_favicon_tile` draws the
-///| icon on a neutral plate when the site has one and the letter tile otherwise, in the same box: the first paint
+///| icon as the site made it when the site has one and the letter tile otherwise, in the same box: the first paint
 ///| without an icon is the letter tile, and the icon takes its place when it comes, at once (it is news, not a
 ///| motion) and without moving anything.
 ///|
 ///| Icons are monochrome by default in the shell; a site's own icon is the exception (it is the site's identity),
-///| and the plate under it keeps it calm next to the shell's glyphs.
+///| so it is drawn bare over the row, with no plate of the shell's under it and only the tile's corners rounding
+///| it (as Arc draws it): an icon that brings its own tile (X's black square) must not sit inside a second one.
 
 import "lg"
 import "proto"
@@ -17,8 +18,8 @@ import "signals"
 import "ui"
 import "view"
 
-///| The plate a site's icon sits on: white on light; on dark a dimmed gray (#C7C7CC, the darkest a black logo still
-///| reads on), so the plates are not the brightest marks in a dark sidebar.
+///| The quiet plate a tile shows while its site's icon is still on its way (at half strength, under a tertiary
+///| letter): white on light, a dimmed gray (#C7C7CC) on dark. An icon that has come is drawn with no plate.
 pub fn shell_favicon_plate(dark : Bool) -> Int64 {
   if dark { 0xC7C7CCFFL } else { 0xFFFFFFFFL }
 }
@@ -427,10 +428,10 @@ fn fav_register() -> Unit {
   })
 }
 
-///| The icon's edge inside a tile of edge `size`: the tile's glyph size (12 in 16-20pt tiles, 16 up to 32, 20
-///| beyond), so an icon sits where a glyph would.
+///| The icon's edge inside a tile of edge `size`: the whole tile (the icon is the tile, nothing is drawn around
+///| it), up to 32pt, the largest a site's icon stays sharp at (the host sends at most 64px).
 pub fn shell_favicon_edge(size : Double) -> Double {
-  if size >= SP_48 { SP_32 } else { shell_tile_glyph(size) }
+  if size >= SP_32 { SP_32 } else { size }
 }
 
 let fav_letter_grounds : Array[Int64] = []
@@ -578,7 +579,7 @@ pub fn shell_favicon_tile(
     .radius(view::Live::Is(shell_tile_radius(size)))
     .ground(view::Live::By(fn() {
       if has_icon() {
-        shell_favicon_plate(eff_dark())
+        0x00000000L
       } else if pending() {
         lg::alpha(shell_favicon_plate(eff_dark()), 0.5)
       } else {
@@ -587,6 +588,8 @@ pub fn shell_favicon_tile(
     }))
     .points(view::Live::Is(false))
     .center()
+    // The tile's corners round the icon itself (an opaque square one, as X's, gets Arc's soft corners).
+    .clips(view::Live::Is(true))
     tile.show(has_icon, at_once=true, fn(img : view::View) -> Unit {
       let _ = img
       .width(view::Live::Is(Some(edge)))
