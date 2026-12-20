@@ -7191,6 +7191,9 @@ base::DictValue ZanInvarSidebar::BuildSnapshot() const {
   if (shell_view_) {
     snap.Set("sidebarPresentation",
              shell_view_->flyout_layout_active() ? "floating" : "pinned");
+    if (shell_view_->docking_flyout_active()) {
+      snap.Set("sidebarDocking", true);
+    }
     gfx::Point sidebar_origin;
     gfx::Size window_size;
     GetViewWindowCoordinates(shell_view_, &sidebar_origin, &window_size);

@@ -2,6 +2,7 @@
 #include "chrome/browser/ui/zan/zan_win_layout_policy.h"
 #include <cassert>
 #include <cstdio>
+#include <functional>
 #include <optional>
 
 struct BrowserWindowInterface {
@@ -116,14 +117,44 @@ enum class TabStripAnimations { kVerticalTabStrip, kTabStripWidth, kExpand, kCol
                                kExpandOnHover, kCollapseOnHover, kIdle };
 struct BrowserAnimationController {
   TabStripAnimations motion = TabStripAnimations::kIdle;
+  bool animator_running = false;
   double dock_fraction = 1;
+  std::function<void(const BrowserAnimationController*)> on_cancel;
   static BrowserAnimationController* From(BrowserWindowInterface*) {
     static BrowserAnimationController instance;
     return &instance;
   }
   auto GetCurrentMotion(TabStripAnimations) const { return motion; }
   double GetCurrentValue(TabStripAnimations, TabStripAnimations) const { return dock_fraction; }
+  void Start(TabStripAnimations m) {
+    if (motion != TabStripAnimations::kIdle) {
+      animator_running = false;
+      if (on_cancel) on_cancel(this);
+      motion = TabStripAnimations::kIdle;
+    }
+    motion = m;
+    animator_running = true;
+  }
+  // Matches Chromium M159 GroupData::OnClear(): stops animator_, notifies
+  // kCanceled while current_motion_ still holds the canceled motion, then clears.
+  bool Clear(TabStripAnimations) {
+    dock_fraction = 0;
+    if (motion == TabStripAnimations::kIdle) return false;
+    animator_running = false;
+    if (on_cancel) on_cancel(this);
+    motion = TabStripAnimations::kIdle;
+    return true;
+  }
+  // Matches Chromium M159 GroupData::Reset(): only stops/notifies kCanceled
+  // when current_motion_ != end; same-motion Reset leaves animator_ running.
   void Reset(TabStripAnimations, TabStripAnimations end) {
+    if (motion != end) {
+      if (motion != TabStripAnimations::kIdle) {
+        animator_running = false;
+        if (on_cancel) on_cancel(this);
+      }
+      motion = end;
+    }
     dock_fraction = end == TabStripAnimations::kExpand ? 1 : 0;
     motion = TabStripAnimations::kIdle;
   }
@@ -139,6 +170,12 @@ struct Transition {
   std::optional<int> expand_on_hover_start_time_;
   void ResetHoverTimers() { timer = false; }
   void ResetExpandOnHoverTimers() {}
+  struct CollapsedCallback {
+    void Run(bool collapsed) const { window.collapsed = collapsed; }
+  } update_state_controller_collapsed_callback_;
+  void OnAnimationCanceled(const BrowserAnimationController* controller) {
+    /* CANCEL_GUARD */
+  }
   struct Callback {
     Transition* self;
     void Run(bool windowed) {
@@ -158,6 +195,11 @@ int main() {
     Layout layout{&view.region, {false}};
     Transition state;
     auto* anim = BrowserAnimationController::From(&window);
+    anim->motion = TabStripAnimations::kIdle;
+    anim->animator_running = false;
+    anim->on_cancel = [&](const BrowserAnimationController* c) {
+      state.OnAnimationCanceled(c);
+    };
     anim->dock_fraction = collapsed ? 0 : 1;
     const int original = layout.Rail();
     assert(original == (collapsed ? 0 : 300));
@@ -184,7 +226,14 @@ int main() {
     assert(!view.Draw() && !input.Admit());
     window.pending = false;
     window.content_full = true;
+    // Interrupting an in-flight hover collapse when entering DOM fullscreen
+    // calls Clear() -> kCanceled before Reset(kCollapseOnHover). A pinned
+    // window must keep collapsed==false and stop animator_, so exiting
+    // fullscreen still restores the docked sidebar (collapsed=0, width=1).
+    anim->Start(TabStripAnimations::kCollapseOnHover);
     state.SyncFullscreenMode(Mode::kHiddenFullscreen);
+    assert(!anim->animator_running && anim->motion == TabStripAnimations::kIdle);
+    assert(window.collapsed == collapsed);
     assert(!view.Draw() && !ZanSidebarCanFloat(&view, &window) && !state.is_expanded_on_hover_ && !state.timer);
     window.content_full = false;
     state.SyncFullscreenMode(Mode::kBrowserFullscreen);
@@ -194,6 +243,27 @@ int main() {
     state.SyncFullscreenMode(Mode::kWindowed);
     assert(!state.is_expanded_on_hover_ && !state.timer && window.collapsed == collapsed);
     assert(anim->dock_fraction == (collapsed ? 0 : 1) && layout.Rail() == original);
+    anim->on_cancel = nullptr;
+  }
+  // Canceling a real kCollapse while target_collapse_state_.collapsed == false
+  // still updates collapsed=true (upstream invariant preserved).
+  {
+    window = {};
+    window.collapsed = false;
+    Transition state;
+    state.target_collapse_state_.collapsed = false;
+    auto* anim = BrowserAnimationController::From(&window);
+    anim->motion = TabStripAnimations::kIdle;
+    anim->animator_running = false;
+    anim->on_cancel = [&](const BrowserAnimationController* c) {
+      state.OnAnimationCanceled(c);
+    };
+    anim->Start(TabStripAnimations::kCollapse);
+    anim->Start(TabStripAnimations::kExpand);
+    assert(window.collapsed);
+    anim->on_cancel = nullptr;
+    anim->motion = TabStripAnimations::kIdle;
+    anim->animator_running = false;
   }
   BrowserView view;
   window = {};

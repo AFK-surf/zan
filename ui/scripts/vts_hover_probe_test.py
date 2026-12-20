@@ -2471,10 +2471,13 @@ def run_toggle_sidebar_probe(td: pathlib.Path, hover: str) -> None:
 
     # the sidebar patch carries RequestCollapse from its signature (8 lines of context for this file)
     request_collapse_head = upto(apply_src, "void VerticalTabStripRegionView::RequestCollapse(bool collapse) {",
-                                 "  // Do not trigger the animation before tab_strip_view()").rstrip("\n")
+                                 "  const auto motion =").rstrip("\n")
     reveal_tail = "self->AnimateExpandOnHover(/*expand=*/true);\n            }"
     reveal_end = apply_src.index(reveal_tail) + len(reveal_tail)
     edge_reveal = apply_src[apply_src.rindex("[](VerticalTabStripRegionView* self) {", 0, reveal_end):reveal_end]
+    dismiss_start = apply_src.index("[](VerticalTabStripRegionView* self, bool windowed) {", reveal_end)
+    dismiss_end = apply_src.index("        }, base::Unretained(this)));", dismiss_start) + len("        }")
+    dismiss_hover = apply_src[dismiss_start:dismiss_end]
 
     layout_block = upto(apply_src, "void VerticalTabStripRegionView::LayoutZanSidebar(int allocated_width) {\n",
                         "\n}\n\ngfx::Size VerticalTabStripRegionView::GetMinimumSize() const {", False)
@@ -2582,12 +2585,13 @@ struct TabStripAnimations {
 struct BrowserAnimationController {
   PlatformMotion platform = kFlyover;
   int motion = 0;
+  bool animator_running = false;
   double width = 0.0;        // kTabStripWidth
   double hover_width = 0.0;  // kTabStripHoverWidth
   double width0 = 0.0;
   double hover0 = 0.0;
 
-  static const BrowserAnimationController* From(int) { return &Get(); }
+  static BrowserAnimationController* From(int) { return &Get(); }
   static BrowserAnimationController& Get() {
     static BrowserAnimationController c;
     return c;
@@ -2607,8 +2611,40 @@ struct BrowserAnimationController {
   }
   void Start(int new_motion) {
     motion = new_motion;
+    animator_running = true;
     width0 = width;
     hover0 = hover_width;
+  }
+  // Exact Chromium M159 GroupData::OnClear() + GroupData::Reset() semantics:
+  // Clear() stops animator_ and clears motion + values; Reset() only calls
+  // OnCancel() (stopping animator_) when current_motion_ != target_motion,
+  // then OnAnimationEnded() clears motion without stopping animator_.
+  bool Clear(int) {
+    const bool had = motion != 0;
+    animator_running = false;
+    motion = 0;
+    width = 0.0;
+    hover_width = 0.0;
+    width0 = 0.0;
+    hover0 = 0.0;
+    return had;
+  }
+  void Reset(int, int target_motion) {
+    if (motion != target_motion) {
+      animator_running = false;
+      motion = target_motion;
+      width0 = width;
+      hover0 = hover_width;
+    }
+    Advance(duration_ms());
+    motion = 0;
+  }
+  // Exact Chromium M159 AnimationProgressed() -> UpdateCurrentValues():
+  // CHECK(current_motion_) crashes if animator_ is still ticking with motion == 0.
+  void Tick(double elapsed_ms) {
+    if (!animator_running) return;
+    assert(motion != 0 && "CHECK(current_motion_): animator still ticking after same-motion Reset");
+    Advance(elapsed_ms);
   }
   // Returns the motion's scaled progress.
   double Advance(double elapsed_ms) {
@@ -2627,6 +2663,7 @@ struct BrowserAnimationController {
   void End() {
     Advance(duration_ms());
     motion = 0;
+    animator_running = false;
   }
 };
 
@@ -2634,13 +2671,38 @@ namespace zan {
 struct ZanShellView {
   bool visible = false;
   bool flyout_active = false;
+  bool docking_flyout = false;
+  bool saw_translucent_while_docking = false;
   gfx::Rect rect{0, 0, 0, 0};
   bool dom_fullscreen = false;
   int GetFlyoutWindowInset() const { return dom_fullscreen ? 0 : 4; }
   int reserved_top_caption_height() const { return 0; }
   bool flyout_layout_active() const { return flyout_active; }
+  bool docking_flyout_active() const { return docking_flyout; }
   bool GetVisible() const { return visible; }
-  void SetFlyoutLayoutActive(bool a, void*) { flyout_active = a; }
+  void RecordSnapshotCheck() {
+    // Mirrors shell_frame.pion: surface_translucent = window_translucent && !flyout_active && !docking_flyout.
+    // Must never observe translucent (!flyout_active && !docking_flyout) while an animation is still docking.
+    const auto& ctrl = BrowserAnimationController::Get();
+    if (ctrl.motion != 0 && ctrl.hover_width > 0.0 && !flyout_active && !docking_flyout) {
+      saw_translucent_while_docking = true;
+    }
+  }
+  void SetFlyoutLayoutActive(bool a, void*) {
+    if (flyout_active != a) {
+      flyout_active = a;
+      RecordSnapshotCheck();
+    }
+  }
+  void SetDockingFlyoutActive(bool a) {
+    if (docking_flyout != a) {
+      docking_flyout = a;
+      RecordSnapshotCheck();
+    }
+  }
+  bool SurfaceTranslucent(bool window_translucent) const {
+    return window_translucent && !flyout_active && !docking_flyout;
+  }
   int trailing_seam_inset = 0;
   void SetTrailingSeamInsetDip(int v) { trailing_seam_inset = v; }
   // (no panel pushes the page in these probes: sidebar_push_test replays that)
@@ -2780,6 +2842,22 @@ class VerticalTabStripRegionView {
   }
 
   void* shadow_frame() { return nullptr; }
+  bool tab_strip_view() const { return true; }
+  bool empty_tab = false;
+  bool ShouldHoldZanEmptyTabLock(bool collapsed) const {
+    return collapsed && empty_tab;
+  }
+  void SyncZanEmptyTabLock() {
+    if (ShouldHoldZanEmptyTabLock(state_controller_->IsCollapsed()) &&
+        !is_expanded_on_hover_) {
+      AnimateExpandOnHover(/*expand=*/true);
+    }
+  }
+  struct CollapsedCallback {
+    StateController* state = nullptr;
+    void Run(bool collapsed) const { state->collapsed = collapsed; }
+  } update_state_controller_collapsed_callback_{&state};
+  std::optional<int> expand_on_hover_start_time_;
   // --- Model plumbing ------------------------------------------------------
   bool IsCollapseButtonHovered() const { return pointer_on_hidden_collapse_button; }
   bool IsMouseHovered() const { return pointer_in_region; }
@@ -2901,6 +2979,7 @@ struct ParentLayout {
 namespace {
 
 const auto kLeadingEdgeReveal = """ + edge_reveal + r""";
+const auto kDismissHover = """ + dismiss_hover + r""";
 
 struct Scene {
   explicit Scene(int docked_w, PlatformMotion platform = kFlyover) {
@@ -3076,17 +3155,40 @@ int main() {
         assert(handle.y() == r.shell.rect.y() && handle.height() == r.shell.rect.height());
 
         // Pin (recording 00:29.99, docked width 400 DIP).
+        // Row width uses actual flyout_layout_active (8 DIP right pad when floating,
+        // 2 DIP when pinned) so a premature/delayed flyout_active flip is caught as
+        // a 385 -> 379 -> 385 DIP row jump.
+        const auto actual_row_w = [&] {
+          return r.shell.rect.width() - 8 - (r.shell.flyout_active ? 8 : 2);
+        };
+        const int row_before_pin = actual_row_w();
+        assert(row_before_pin == docked_w - 5 - 8 - 2);
         scene.ToggleSidebar(/*collapse=*/false);
         const int outer = r.region_w;
         int prev_w = outer;
         int largest_step = 0;
+        bool saw_docking_flyout = false;
         const auto frames = scene.Play(hz, -1.0, [&] {
-          assert(r.shell.rect.width() - 8 - 2 == docked_w - 5 - 8 - 2);
+          const auto& ctrl = BrowserAnimationController::Get();
+          if (ctrl.motion != 0 && ctrl.hover_width > 0.0) {
+            saw_docking_flyout = true;
+            // Layout stays pinned (flyout_active=false -> constant 385 DIP row
+            // width), while orthogonal docking_flyout keeps backdrop opaque.
+            assert(!r.shell.flyout_active);
+            assert(r.shell.docking_flyout);
+            assert(!r.shell.SurfaceTranslucent(/*window_translucent=*/true));
+          }
+          assert(actual_row_w() == row_before_pin);
           assert(r.region_w >= r.DockedWidth());  // never uncovers the page edge
           assert(r.region_w <= prev_w);
           largest_step = std::max(largest_step, prev_w - r.region_w);
           prev_w = r.region_w;
         });
+        assert(saw_docking_flyout);
+        assert(!r.shell.saw_translucent_while_docking);
+        assert(!r.shell.flyout_active && !r.shell.docking_flyout);
+        assert(r.shell.SurfaceTranslucent(/*window_translucent=*/true));
+        assert(actual_row_w() == row_before_pin);
         assert(frames.size() >= 3 && frames.front().second == outer &&
                frames.back().second == docked_w);
         if (docked_w == 400) std::printf("pin width 400 hz %.0f platform %d: %d -> %d, max step %d DIP\n", hz, platform.long_show_ms, outer, docked_w, largest_step);
@@ -3277,6 +3379,67 @@ int main() {
         }
       }
     }
+  }
+
+  // 3) P0 regression: empty-tab RequestCollapse(true) and dismiss_hover_cb
+  //    must clear a running same-motion animation before Reset() so Chromium
+  //    M159's animator_ is stopped and the next vsync never hits CHECK(current_motion_).
+  {
+    Scene scene(240);
+    auto& r = scene.r;
+    auto& ctrl = BrowserAnimationController::Get();
+    r.empty_tab = true;
+    ctrl.Reset(TabStripAnimations::kVerticalTabStrip, TabStripAnimations::kExpand);
+    assert(!ctrl.animator_running && ctrl.width == 1.0 && ctrl.hover_width == 0.0);
+
+    r.RequestCollapse(/*collapse=*/true);
+    assert(r.state.collapsed && r.is_expanded_on_hover_);
+    assert(!ctrl.animator_running && ctrl.motion == 0);
+    assert(ctrl.hover_width == 1.0 && ctrl.width == 0.0);
+    // Simulate next vsync 16 ms later: must not hit CHECK(current_motion_).
+    ctrl.Tick(16.0);
+  }
+  {
+    Scene scene(240);
+    auto& r = scene.r;
+    auto& ctrl = BrowserAnimationController::Get();
+    scene.OpenFlyout();
+    r.AnimateExpandOnHover(/*expand=*/false);
+    assert(ctrl.motion == TabStripAnimations::kCollapseOnHover && ctrl.animator_running);
+
+    kDismissHover(&r, /*windowed=*/true);
+    assert(!ctrl.animator_running && ctrl.motion == 0);
+    ctrl.Tick(16.0);
+  }
+  // 4) P1 edge case: re-collapse mid-dock keeps row width constant (400->385 DIP)
+  //    and backdrop opaque while hover width > 0, then clears cleanly once collapsed.
+  {
+    Scene scene(400);
+    auto& r = scene.r;
+    scene.OpenFlyout();
+    assert(r.shell.flyout_active && !r.shell.docking_flyout);
+    const int expected_row = r.shell.rect.width() - 8 - 8;
+    assert(expected_row == 385);
+    scene.ToggleSidebar(/*collapse=*/false);
+    scene.Play(60.0, 60.0, [&] {
+      const auto& ctrl = BrowserAnimationController::Get();
+      if (ctrl.motion != 0 && ctrl.hover_width > 0.0) {
+        assert(!r.shell.flyout_active && r.shell.docking_flyout);
+        assert(!r.shell.SurfaceTranslucent(true));
+        assert(r.shell.rect.width() - 8 - 2 == expected_row);
+      }
+    });
+    scene.ToggleSidebar(/*collapse=*/true);
+    scene.Play(60.0, -1.0, [&] {
+      const auto& ctrl = BrowserAnimationController::Get();
+      if (r.shell.visible && ctrl.motion != 0 && ctrl.hover_width > 0.0) {
+        assert(!r.shell.flyout_active && r.shell.docking_flyout);
+        assert(!r.shell.SurfaceTranslucent(true));
+        assert(r.shell.rect.width() - 8 - 2 == expected_row);
+      }
+    });
+    assert(!r.shell.saw_translucent_while_docking);
+    assert(r.state.collapsed && !r.shell.visible && !r.shell.flyout_active && !r.shell.docking_flyout);
   }
   return 0;
 }

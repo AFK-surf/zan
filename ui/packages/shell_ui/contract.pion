@@ -72,6 +72,7 @@ pub fn PageLayoutState::default() -> PageLayoutState {
 ///| Layer 1: Docked chrome panels (persistent layout regions; Find Bar may hold focus).
 pub struct DockState {
   pub sidebar_open : Bool
+  pub sidebar_docking : Bool
   pub sidebar_width : Double
   pub narrow_sidebar_open : Bool
   pub bookmarks_open : Bool
@@ -83,6 +84,7 @@ pub struct DockState {
 pub fn DockState::default() -> DockState {
   DockState::{
     sidebar_open: true,
+    sidebar_docking: false,
     sidebar_width: 0.0,
     narrow_sidebar_open: false,
     bookmarks_open: false,

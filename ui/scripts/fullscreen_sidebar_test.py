@@ -39,6 +39,8 @@ def generate(chromium):
         "MODE": between(vts, "  void SyncFullscreenMode(", "\n  }"),
         "DISMISS": between(vts, "          self->ResetExpandOnHoverTimers();",
                            "animations->Reset(group, TabStripAnimations::kCollapseOnHover);\n          }"),
+        "CANCEL_GUARD": between(vts, "      if (!target_collapse_state_.collapsed &&",
+                                "        update_state_controller_collapsed_callback_.Run(true);\n      }"),
         "PREFERRED": between(layout, "    const bool fullscreen_flyout =",
                              "fullscreen_flyout ? 0 : vertical_tab_strip->GetPreferredSize().width();"),
         "COLLAPSED": between(layout, "    layout.vertical_tab_strip_collapsed_state =\n        fully_expanded",

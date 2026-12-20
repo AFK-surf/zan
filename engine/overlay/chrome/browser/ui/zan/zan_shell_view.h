@@ -114,6 +114,8 @@ class ZanShellView : public views::View,
   int trailing_seam_inset_dip() const { return trailing_seam_inset_dip_; }
   void SetFlyoutLayoutActive(bool active, ShadowFrameView* shadow);
   bool flyout_layout_active() const { return flyout_layout_active_; }
+  void SetDockingFlyoutActive(bool active);
+  bool docking_flyout_active() const { return docking_flyout_active_; }
   int GetFlyoutWindowInset() const;
   void UpdateFlyoutShadowClip(ShadowFrameView* shadow) const;
   void SetFlyoutCornerRadii(int top_radius_dip,
@@ -213,6 +215,7 @@ class ZanShellView : public views::View,
   // The shell's width without the push while one shows, 0 otherwise.
   int sidebar_push_docked_width_dip_ = 0;
   bool flyout_layout_active_ = false;
+  bool docking_flyout_active_ = false;
   int flyout_top_corner_radius_dip_ = 0;
   int flyout_bottom_corner_radius_dip_ = 0;
   const std::string window_id_;
