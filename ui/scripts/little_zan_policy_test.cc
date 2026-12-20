@@ -158,6 +158,30 @@ int main() {
   for (int key : {0, 0x4F, 0x57, 0x1B, 0x25, 0x27, 0xDC}) {
     assert(zan::LittleZanHistoryStep(key) == 0);
   }
+  // Cmd/Ctrl+R (and F5 on Windows) reloads; Shift or Ctrl+F5 bypasses cache.
+  using zan::LittleZanReload;
+  using zan::LittleZanReloadFor;
+  for (bool mac : {true, false}) {
+    assert(LittleZanReloadFor(zan::kLittleZanReloadKey, true, false, mac) ==
+           LittleZanReload::kNormal);
+    assert(LittleZanReloadFor(zan::kLittleZanReloadKey, true, true, mac) ==
+           LittleZanReload::kBypassCache);
+    assert(LittleZanReloadFor(zan::kLittleZanReloadKey, false, false, mac) ==
+           LittleZanReload::kNone);
+    assert(LittleZanReloadFor(zan::kLittleZanReloadKey, false, true, mac) ==
+           LittleZanReload::kNone);
+    assert(LittleZanReloadFor('A', true, false, mac) == LittleZanReload::kNone);
+  }
+  static_assert(LittleZanReloadFor(zan::kLittleZanF5Key, false, false, false) ==
+                LittleZanReload::kNormal);
+  static_assert(LittleZanReloadFor(zan::kLittleZanF5Key, true, false, false) ==
+                LittleZanReload::kBypassCache);
+  static_assert(LittleZanReloadFor(zan::kLittleZanF5Key, false, true, false) ==
+                LittleZanReload::kNone);
+  static_assert(LittleZanReloadFor(zan::kLittleZanF5Key, false, false, true) ==
+                LittleZanReload::kNone);
+  static_assert(LittleZanReloadFor(zan::kLittleZanF5Key, true, false, true) ==
+                LittleZanReload::kNone);
   static_assert(zan::AllowLittleZanNavigation("http"));
   static_assert(zan::AllowLittleZanNavigation("https"));
   for (auto scheme : {"", "file", "chrome", "data", "javascript", "mailto",
