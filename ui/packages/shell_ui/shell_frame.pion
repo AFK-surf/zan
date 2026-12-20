@@ -347,16 +347,19 @@ let folder_icon_ease : (Double) -> Double = motion::cubic_bezier(0.42, 0.0, 0.0,
 ///| One frame: what waits for a frame to be drawn first waits this long: ms.
 let LIST_FADE_FRAME_MS : Double = 16.0
 
-///| A tab opening in the sidebar: its room opens, the row drawn whole over it fading in (Invar's list row on its way,
-///| `uncut`), as the rows under it move down, all as one, over this long (Zen's tab open, its 60 fps recording on
-///| Windows, 2026-12-11): ms.
-let TAB_OPEN_MS : Double = 120.0
+///| A tab opening in the sidebar (Cmd+T, a link, the host): its room opens, the row drawn whole over it fading in from
+///| half open (Invar's list row on its way, `uncut`), as the rows under it move down, all as one, over this long: ms.
+let TAB_OPEN_MS : Double = 240.0
 
 ///| A tab closing (by its X, Cmd+W, the host): its row fades out as its room closes and the rows under it move up, all
-///| as one, over this long (Zen's tab close, measured as TAB_OPEN_MS): ms.
-let TAB_CLOSE_MS : Double = 100.0
+///| as one, over this long: ms. Invar fades a row drawn whole by 2 x its room shown - 1, gone at half its room: on
+///| `tab_way_ease` over 280 ms that is ~95 ms, the row seen fading for 5 frames at 60 Hz. The way's clock runs from the
+///| snapshot, not the next frame, and the host tears the tab down and shows the next one in between: a first frame
+///| drawn 66 ms on still shows the row at 0.28. (Over 100 ms it was gone in 2 frames, and not seen at all so late.)
+let TAB_CLOSE_MS : Double = 280.0
 
-///| The curve both take (CSS `ease-out`).
+///| The curve both take (CSS `ease-out`): moving from the first frame, so a tab closed while the rows of the last one
+///| are on their way carries them on rather than stopping them dead, and landing softly.
 let tab_way_ease : (Double) -> Double = motion::cubic_bezier(0.0, 0.0, 0.58, 1.0)
 
 ///| A folder's chevron turned open: a quarter turn (radians), right to down.
