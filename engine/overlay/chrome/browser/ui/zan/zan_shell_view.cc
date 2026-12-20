@@ -63,6 +63,7 @@
 #include "ui/gfx/geometry/rounded_corners_f.h"
 #include "ui/views/controls/native/native_view_host.h"
 #include "ui/views/event_monitor.h"
+#include "ui/views/focus/focus_manager.h"
 #include "ui/views/widget/widget.h"
 #include "url/gurl.h"
 
@@ -804,6 +805,9 @@ void ZanShellView::OnBoundsChanged(const gfx::Rect& /*previous_bounds*/) {
 }
 
 void ZanShellView::SetSidebarTransientOpen(bool open) {
+#if BUILDFLAG(IS_WIN)
+  sidebar_transient_open_ = open;
+#endif
   if (!open) {
     sidebar_press_monitor_.reset();
     return;
@@ -850,6 +854,9 @@ void ZanShellView::OnWidgetActivationChanged(views::Widget*, bool active) {
 }
 
 void ZanShellView::ResetSidebarObservation() {
+#if BUILDFLAG(IS_WIN)
+  sidebar_transient_open_ = false;
+#endif
   sidebar_press_monitor_.reset();
   widget_observation_.Reset();
 #if BUILDFLAG(IS_WIN)
@@ -1197,6 +1204,95 @@ bool ZanShellView::HandleBrowserShortcut(const std::string& action) {
     return overlay_->ShowFromHost("settings", "all");
   }
   return false;
+}
+
+bool ZanShellView::ShouldKeepFlyoutOpenForFocus(
+    const views::View* focused_view) const {
+#if BUILDFLAG(IS_WIN)
+  const bool is_win_invar =
+      invar_texture_view_ && focused_view == invar_texture_view_;
+  const bool has_active_text =
+      is_win_invar &&
+      (invar_texture_view_->GetTextInputType() != ui::TEXT_INPUT_TYPE_NONE ||
+       invar_texture_view_->HasCompositionText());
+  const bool transient_open = sidebar_transient_open_ ||
+                              sidebar_press_monitor_ != nullptr ||
+                              (overlay_ && overlay_->IsShowing());
+  return ShouldKeepFlyoutOpenForFocusedView(/*region_contains_focus=*/true,
+                                            is_win_invar, has_active_text,
+                                            transient_open);
+#else
+  (void)focused_view;
+  return true;
+#endif
+}
+
+void ZanShellView::CancelFlyoutPassiveFocusRelease() {
+#if BUILDFLAG(IS_WIN)
+  ++flyout_focus_release_gen_;
+#endif
+}
+
+void ZanShellView::ReleaseFlyoutPassiveFocus() {
+#if BUILDFLAG(IS_WIN)
+  if (!invar_texture_view_ || !invar_texture_view_->HasFocus() ||
+      ShouldKeepFlyoutOpenForFocus(invar_texture_view_)) {
+    return;
+  }
+  const uint64_t generation = ++flyout_focus_release_gen_;
+  base::SingleThreadTaskRunner::GetCurrentDefault()->PostTask(
+      FROM_HERE,
+      base::BindOnce(&ZanShellView::CompleteReleaseFlyoutPassiveFocus,
+                     weak_factory_.GetWeakPtr(), generation));
+#endif
+}
+
+void ZanShellView::CompleteReleaseFlyoutPassiveFocus(uint64_t generation) {
+#if BUILDFLAG(IS_WIN)
+  if (generation != flyout_focus_release_gen_) {
+    return;
+  }
+  const bool pinned_windowed =
+      state_controller_ && !state_controller_->IsCollapsed() &&
+      !(GetWidget() && GetWidget()->IsFullscreen());
+  if (pinned_windowed || !GetWidget() || GetWidget()->IsClosed() ||
+      !invar_texture_view_ || !invar_texture_view_->HasFocus() ||
+      ShouldKeepFlyoutOpenForFocus(invar_texture_view_)) {
+    return;
+  }
+  views::FocusManager* focus = GetFocusManager();
+  if (!focus) {
+    return;
+  }
+  auto weak = weak_factory_.GetWeakPtr();
+  focus->ClearFocus();
+  // ClearFocus() synchronously triggers OnBlur -> DismissTransientPopovers ->
+  // PushSnapshot, which may close the window or move focus to another control.
+  if (!weak || !GetWidget() || GetWidget()->IsClosed() ||
+      !GetWidget()->IsActive()) {
+    return;
+  }
+  focus = GetFocusManager();
+  if (!focus || focus->GetFocusedView() != nullptr || !browser_) {
+    return;
+  }
+  BrowserWindowInterface* active_browser = browser_;
+  if (auto* mgr = ZanWindowGroupManager::GetInstance()) {
+    if (ZanWindowGroup* group = mgr->GetGroupForHost(browser_)) {
+      if (BrowserWindowInterface* member = group->active_member()) {
+        active_browser = member;
+      }
+    }
+  }
+  if (TabStripModel* model =
+          active_browser ? active_browser->GetTabStripModel() : nullptr) {
+    if (content::WebContents* active_wc = model->GetActiveWebContents()) {
+      active_wc->Focus();
+    }
+  }
+#else
+  (void)generation;
+#endif
 }
 
 BEGIN_METADATA(ZanShellView)

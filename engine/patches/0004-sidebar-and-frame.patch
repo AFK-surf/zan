@@ -3178,7 +3178,7 @@ index 169aee34fb3855b3e85fc99725013a2259290e08..715da9b8a309313e1f62bb55ca725d1b
        PaintThemeCustomImage(canvas, view, browser_view, theme_choice);
    if (!painted) {
 diff --git a/chrome/browser/ui/views/frame/vertical_tab_strip_region_view.cc b/chrome/browser/ui/views/frame/vertical_tab_strip_region_view.cc
-index 6aab2644ff83c3301010734cc6d2797d8fbf671b..b2ffc5ae23089e81338e242865379bdc1ec12fb8 100644
+index 6aab2644ff83c3301010734cc6d2797d8fbf671b..60e077beefa81247113f5d410e4fa4b363151c38 100644
 --- a/chrome/browser/ui/views/frame/vertical_tab_strip_region_view.cc
 +++ b/chrome/browser/ui/views/frame/vertical_tab_strip_region_view.cc
 @@ -37,16 +37,27 @@
@@ -4527,7 +4527,7 @@ index 6aab2644ff83c3301010734cc6d2797d8fbf671b..b2ffc5ae23089e81338e242865379bdc
    if (keep_expanded_lock_count_ > 0) {
      if (!is_expanded_on_hover_) {
        AnimateExpandOnHover(/*expand=*/true);
-@@ -1046,16 +1955,24 @@ void VerticalTabStripRegionView::UpdateExpandOnHoverState(
+@@ -1046,21 +1955,37 @@ void VerticalTabStripRegionView::UpdateExpandOnHoverState(
      if (is_expanded_on_hover_ && !paint_as_active_timer_.IsRunning()) {
        AnimateExpandOnHover(/*expand=*/false);
      } else {
@@ -4544,15 +4544,30 @@ index 6aab2644ff83c3301010734cc6d2797d8fbf671b..b2ffc5ae23089e81338e242865379bdc
 +      hovered = true;
 +    }
 +  }
++  const views::View* focused_view =
++      GetFocusManager() ? GetFocusManager()->GetFocusedView() : nullptr;
++  bool focus_keeps_expanded = focused_view && Contains(focused_view);
++  if (focus_keeps_expanded && zan::IsShellEnabled()) {
++    if (const auto* shell = static_cast<const zan::ZanShellView*>(
++            GetViewByID(zan::kZanShellViewId))) {
++      focus_keeps_expanded = shell->ShouldKeepFlyoutOpenForFocus(focused_view);
++    }
++  }
    const bool should_expand =
        !suppress_expand_on_hover_ &&
        state_controller_->IsExpandOnHoverEnabled() &&
-       (hovered.value_or(IsMouseHovered()) ||
-        (GetFocusManager() && Contains(GetFocusManager()->GetFocusedView())));
+-      (hovered.value_or(IsMouseHovered()) ||
+-       (GetFocusManager() && Contains(GetFocusManager()->GetFocusedView())));
++      (hovered.value_or(IsMouseHovered()) || focus_keeps_expanded);
  
    if (!should_expand) {
      if (is_expanded_on_hover_ && keep_current_state_lock_count_ == 0) {
-@@ -1154,16 +2071,23 @@ void VerticalTabStripRegionView::ResetExpandOnHoverTimers() {
+       AnimateExpandOnHover(/*expand=*/false);
+     } else {
+       ResetExpandOnHoverTimers();
+     }
+     return;
+@@ -1154,16 +2079,33 @@ void VerticalTabStripRegionView::ResetExpandOnHoverTimers() {
    time_at_expand_on_hover_timer_start_ = std::nullopt;
    point_at_expand_on_hover_timer_start_ = std::nullopt;
    expand_on_hover_heuristic_samples_ = 0;
@@ -4561,6 +4576,16 @@ index 6aab2644ff83c3301010734cc6d2797d8fbf671b..b2ffc5ae23089e81338e242865379bdc
  void VerticalTabStripRegionView::AnimateExpandOnHover(bool expand) {
    is_expanded_on_hover_ = expand;
    ResetExpandOnHoverTimers();
++  if (zan::IsShellEnabled()) {
++    if (auto* shell = static_cast<zan::ZanShellView*>(
++            GetViewByID(zan::kZanShellViewId))) {
++      if (expand) {
++        shell->CancelFlyoutPassiveFocusRelease();
++      } else {
++        shell->ReleaseFlyoutPassiveFocus();
++      }
++    }
++  }
 +  if (auto it = ZanVtsHelpers().find(this); it != ZanVtsHelpers().end()) {
 +    if (expand && !empty_tab_expand_lock_) {
 +      it->second->StartFlyoutExitPoll();
@@ -4576,7 +4601,7 @@ index 6aab2644ff83c3301010734cc6d2797d8fbf671b..b2ffc5ae23089e81338e242865379bdc
    } else {
      if (expand_on_hover_start_time_.has_value()) {
        base::UmaHistogramLongTimes(
-@@ -1246,16 +2170,17 @@ void VerticalTabStripRegionView::OnOmniboxPopupVisibilityChanged(bool is_open) {
+@@ -1246,16 +2188,17 @@ void VerticalTabStripRegionView::OnOmniboxPopupVisibilityChanged(bool is_open) {
    }
  }
  
