@@ -6,6 +6,21 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.5.12] - 2026-12-20
+
+### Performance
+- **Windows cold-start D3D11 prewarm (#931 / `invar#2161`)**: Starts a joinable background thread after `AcquireProcessSingleton` to preload `zan_invar_shell.dll` and warm up the D3D11 device/pipeline off the browser UI thread, gracefully joins on `ProcessExiting`, and ensures deferred first-window attach registers UI heartbeat monitoring.
+
+### Added & Improved
+- **Windows pop-up menus with system Acrylic (#925, #922 / `invar#2152`)**: Switches Windows independent page and sidebar/host pop-up context menus from Liquid Glass to native DWM Acrylic with flash-free solid fallback when unsupported; macOS unchanged.
+- **Win11 compact top bar, light Paper Acrylic & frame backdrop parity (#920, #927, #929)**: Scopes Windows compact top bar hover reveal/keep-open to the caption corner, enforces opaque compact header fill and caption-button layer alignment, blends Win11 light Paper Acrylic smoothly across Space swipes (including corner cutouts), and unifies `MultiContentsView` empty-tab and fullscreen split backdrop visibility between layout and sync.
+- **Sidebar stability & Windows flyout docking (#921)**: Fixes a crash (`CHECK(current_motion_)`) when collapsing the sidebar on an empty tab and removes the 250ms translucent dock flash when pinning the Windows flyout sidebar.
+- **Peek & `Cmd+T` palette (#919, #923, #930)**: Auto-opens cross-site links from Pinned/Favorite tabs in Peek, hardens `Shift+Click` and `Esc` handling, adds `Cmd/Ctrl+O` to promote Peek to a full tab, and aligns `Cmd+T` keyword matching, ranking, and Row 0 selection with Zen.
+- **Windows machine-wide updater (#926, #928)**: Activates versioned Windows machine installs side by side and supports signed on-demand machine updates without UAC prompts.
+
+### Engine
+- Rebuilt both `darwin-arm64` (`161.06 MiB`, `0.5.11 → 0.5.12` `.zdelta` `79.17 MiB`, `-50.8%`, built at `dc86b727`) and `win32-x64` (`211.26 MiB`, `0.5.11 → 0.5.12` `.zdelta` `64.91 MiB`, `-69.3%`, built at `dc86b727`) hosts on Chromium Stable `159.0.8154.113` (`d5259508`) hosted on `https://engine.zan.bz`, paired with Pion `edc8d48b` and Invar `99188b55` (0 post-cut engine commits).
+
 ## [0.5.11] - 2026-12-20
 
 ### Added & Improved
