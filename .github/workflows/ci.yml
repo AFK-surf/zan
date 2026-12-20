@@ -6,6 +6,29 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      browser_repeats:
+        description: 'Repeat count per browser suite (1-8; soak gate uses 8)'
+        required: false
+        type: choice
+        default: '1'
+        options:
+          - '1'
+          - '2'
+          - '3'
+          - '4'
+          - '5'
+          - '6'
+          - '7'
+          - '8'
+      browser_suites:
+        description: 'Browser suites to run (all or profiles only for soak)'
+        required: false
+        type: choice
+        default: 'all'
+        options:
+          - 'all'
+          - 'profiles'
   schedule:
     - cron: '17 */4 * * *'
   # The merge queue builds each queued group on the main it would land on; Integration Required judges that result.
@@ -35,6 +58,8 @@ jobs:
       browser: ${{ steps.filter.outputs.browser }}
       leak_long: ${{ steps.filter.outputs.leak_long }}
       patch_cold: ${{ steps.filter.outputs.patch_cold }}
+      browser_repeats: ${{ steps.soak.outputs.repeats }}
+      browser_suites: ${{ steps.soak.outputs.suites }}
     steps:
       - name: Record job start
         shell: bash
@@ -64,6 +89,29 @@ jobs:
           MERGE_GROUP_BASE_SHA: ${{ github.event.merge_group.base_sha }}
           HEAD_SHA: ${{ github.event.merge_group.head_sha || github.sha }}
         run: bash .github/scripts/classify-ci-changes.sh
+      - name: Resolve browser soak inputs
+        id: soak
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_REPEATS: ${{ inputs.browser_repeats }}
+          INPUT_SUITES: ${{ inputs.browser_suites }}
+        run: |
+          set -euo pipefail
+          if [[ "${EVENT_NAME}" != "workflow_dispatch" ]]; then
+            printf 'repeats=1\nsuites=all\n' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          repeats="${INPUT_REPEATS:-1}"
+          suites="${INPUT_SUITES:-all}"
+          if [[ ! "${repeats}" =~ ^[1-8]$ ]]; then
+            echo "::error::Invalid browser_repeats='${repeats}' (expected integer 1..8)" >&2
+            exit 1
+          fi
+          if [[ "${suites}" != "all" && "${suites}" != "profiles" ]]; then
+            echo "::error::Invalid browser_suites='${suites}' (expected 'all' or 'profiles')" >&2
+            exit 1
+          fi
+          printf 'repeats=%s\nsuites=%s\n' "${repeats}" "${suites}" >> "$GITHUB_OUTPUT"
       # On every run, whatever changed: which engine sources the published hosts in engine-manifest.json were not
       # built from (the real browser cases run those hosts, so a change listed here is C++ no case has compiled), and
       # that no published artifact's build record was changed, dropped or rebound since the base. Fails only on an
@@ -1887,6 +1935,8 @@ jobs:
       digest: ${{ needs.native-ui.outputs.digest }}
       trace_id: ${{ needs.native-ui.outputs.trace_id }}
       trace_digest: ${{ needs.native-ui.outputs.trace_digest }}
+      repeats: ${{ needs.changes.outputs.browser_repeats }}
+      suites: ${{ needs.changes.outputs.browser_suites }}
 
   browser-win:
     name: Browser win32-x64
@@ -1902,6 +1952,8 @@ jobs:
       digest: ${{ needs.native-ui-win.outputs.digest }}
       trace_id: ${{ needs.native-ui-win.outputs.trace_id }}
       trace_digest: ${{ needs.native-ui-win.outputs.trace_digest }}
+      repeats: ${{ needs.changes.outputs.browser_repeats }}
+      suites: ${{ needs.changes.outputs.browser_suites }}
 
   patch-cold-check:
     # Cold-apply the patches to the pinned Chromium commit and hold the full write set and overlay claims to

@@ -109,7 +109,11 @@ def seconds(row, field):
     return datetime.fromisoformat(row[field].replace("Z", "+00:00")).timestamp()
 
 
-def check(jobs, run, attempt, platform, row, release, publish=False, trace=None):
+def check(jobs, run, attempt, platform, row, release, publish=False, trace=None, *, repeats=1, suites="all"):
+    require(isinstance(repeats, int) and not isinstance(repeats, bool) and 1 <= repeats <= 8,
+            f"Invalid repeats {repeats!r}")
+    require(suites in ("all", "profiles"), f"Invalid suites {suites!r}")
+
     def job(label):
         item = unique(jobs, f"Browser {platform} / {label}")
         require((item["run_id"], item["run_attempt"]) == (run, attempt)
@@ -121,6 +125,68 @@ def check(jobs, run, attempt, platform, row, release, publish=False, trace=None)
         s = unique(item["steps"], name)
         require(s["conclusion"] == "success", f"{item['name']} {name} was {s['conclusion']}")
         return s
+
+    if repeats > 1 or suites != "all":
+        require(not release, "Release checks require repeats=1 and suites=all")
+        for skipped_label in ("profiles", "layout"):
+            for item in [r for r in jobs if r["name"] == f"Browser {platform} / {skipped_label}"]:
+                require((item["run_id"], item["run_attempt"]) == (run, attempt)
+                        and item.get("conclusion") == "skipped",
+                        f"Expected {skipped_label} desktop job to be skipped in soak mode, got {item.get('conclusion')!r}")
+        item = job("soak")
+        start, end = seconds(item, "started_at"), seconds(item, "completed_at")
+        verify = step(item, f"Verify artifact {row['id']} {row['digest']}")
+        prep = step(item, "Prepare browser")
+        profiles_step = step(item, "Run profiles")
+        ready, finish = seconds(profiles_step, "started_at"), seconds(profiles_step, "completed_at")
+        require(start <= seconds(verify, "started_at") <= seconds(verify, "completed_at")
+                <= seconds(prep, "started_at") <= seconds(prep, "completed_at")
+                <= ready <= finish <= end, "Invalid soak profiles timings")
+        profiles_limit = min(1200, 180 * repeats)
+        profiles_total = min(1380, 180 + profiles_limit)
+        require(ready - start <= 180, "profiles preparation exceeded 180s")
+        require(finish - ready <= profiles_limit, f"profiles exceeded {profiles_limit}s")
+        require(finish - start <= profiles_total,
+                f"Profiles including preparation exceeded {profiles_total}s")
+        probe = step(item, "Run multiselect")
+        m_begin, m_done = seconds(probe, "started_at"), seconds(probe, "completed_at")
+        require(finish <= m_begin <= m_done <= end, "Invalid multiselect timings")
+        sidebar = step(item, "Run sidebar")
+        s_begin, s_done = seconds(sidebar, "started_at"), seconds(sidebar, "completed_at")
+        require(m_done <= s_begin <= s_done <= end, "Invalid sidebar timings")
+        require(s_done - s_begin <= 120, "Sidebar exceeded 120s")
+        if suites == "all":
+            layout_step = step(item, "Run layout")
+            l_begin, l_done = seconds(layout_step, "started_at"), seconds(layout_step, "completed_at")
+            layout_limit = min(1200, 120 * repeats)
+            require(s_done <= l_begin <= l_done <= end, "Invalid soak layout timings")
+            require(l_done - l_begin <= layout_limit, f"layout exceeded {layout_limit}s")
+            require(trace and trace["id"] != row["id"], "Missing independent trace artifact")
+            require(sum(s["name"].startswith("Verify trace ") for s in item["steps"]) == 1,
+                    "Expected one trace download")
+            fetch = step(item, f"Verify trace {trace['id']} {trace['digest']}")
+            receipt = step(item, "Run trace")
+            t_begin, t_done = seconds(receipt, "started_at"), seconds(receipt, "completed_at")
+            require(item["steps"].index(layout_step) < item["steps"].index(fetch) < item["steps"].index(receipt)
+                    and l_done <= seconds(fetch, "started_at") <= seconds(fetch, "completed_at")
+                    <= t_begin <= t_done <= end, "Invalid trace order")
+            require(t_done - t_begin <= 120, "Trace exceeded 120s")
+        else:
+            require(all(s["conclusion"] == "skipped" for s in item["steps"]
+                        if s["name"] in ("Run layout", "Run trace") or s["name"].startswith("Verify trace ")),
+                    "Unexpected layout or trace step on suites=profiles soak")
+        wall = end - start
+        max_wall = min(1500, 300 + (repeats - 1) * 180)
+        print(f"{platform} soak ({suites} x{repeats}): prepare {ready-start:g}s, "
+              f"profiles {finish-ready:g}s, wall {wall:g}s")
+        require(wall <= max_wall,
+                f"{platform} soak job took {wall:g}s including setup and cleanup (limit {max_wall}s)")
+        return
+
+    for item in [r for r in jobs if r["name"] == f"Browser {platform} / soak"]:
+        require((item["run_id"], item["run_attempt"]) == (run, attempt)
+                and item.get("conclusion") == "skipped",
+                f"Unexpected soak job run in default mode: {item.get('conclusion')!r}")
 
     starts, ends = [], []
     for suite, limit in (("profiles", 180), ("layout", 120)):
@@ -226,11 +292,16 @@ def main(mode, *args):
     if mode == "download":
         download(row, f"dist/{platform}" if release else "ui/out", None if release else platform)
     elif mode == "check":
+        raw_repeats = os.environ.get("SOAK_REPEATS", "1") or "1"
+        require(re.fullmatch(r"[1-8]", raw_repeats), f"Invalid SOAK_REPEATS {raw_repeats!r}")
+        repeats = int(raw_repeats)
+        suites = os.environ.get("SOAK_SUITES", "all") or "all"
+        require(suites in ("all", "profiles"), f"Invalid SOAK_SUITES {suites!r}")
         trace = None
-        if not release:
+        if not release and suites == "all":
             expected = os.environ["TRACE_ID"], "sha256:" + os.environ["TRACE_DIGEST"]
             trace = artifact(artifacts, run, attempt, platform, False, expected, trace=True)
-        check(jobs, run, attempt, platform, row, release, trace=trace)
+        check(jobs, run, attempt, platform, row, release, trace=trace, repeats=repeats, suites=suites)
     else:
         raise ValueError(mode)
 
