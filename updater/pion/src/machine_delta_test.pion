@@ -171,11 +171,17 @@ test "Windows signed machine delta checks the private patch and publisher, rotat
     let log = must_ok(read_text(w, path_join(ctx.user_data, "updates/last-delta-fallback.log")))
     debug_assert(log.contains(if mismatch { "base hash mismatch" } else { "failed activation" }), "fallback reason")
   }
-  let source = path_join(dir, "running.go")
-  write_fake(w, source, "package main\nimport (\"os\"; \"io\")\nfunc main(){ io.Copy(io.Discard, os.Stdin) }\n")
+  let source = path_join(dir, "running.c")
+  // In binary mode even a Ctrl-Z byte must keep the helper alive until the pipe closes.
+  write_fake(w, source, "#include <fcntl.h>\n#include <io.h>\n" +
+    "int main(void) {\n" +
+    "  char buf[4096];\n" +
+    "  if (_setmode(0, _O_BINARY) == -1) return 1;\n" +
+    "  while (_read(0, buf, sizeof buf) > 0) {}\n" +
+    "  return 0;\n}\n")
   let exe = path_join(root, "zan-updater.exe")
   let helper = path_join(dir, "running.exe")
-  let _ = must_ok(run_updater_tool(w, ["go", "build", "-o", helper, source]))
+  let _ = must_ok(run_updater_tool(w, [env_get(w, "CC").unwrap_or("clang"), source, "-o", helper]))
   must_ok(io_result(fs::remove_file(w, exe)))
   must_ok(machine_install_root_file(w, helper, exe))
   let child = must_ok(io_result(proc::start(w, [exe], proc::SpawnOptions::{ ..proc::spawn_options(), stdin: proc::Stdio::Pipe })))
