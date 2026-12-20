@@ -234,8 +234,8 @@ fn SidebarStore::restore_popup_focus(self : SidebarStore, req : PopupAttempt, sn
       alive = true
     } else if req.kind == "folder" {
       for folder in snap.folders { if folder.id == req.target { alive = true; break } }
-    } else if req.kind == "favorite" || req.kind == "fitem" {
-      // (the Icon Rail's tile it was opened from: `refocus` finds it, or the sidebar itself takes the focus)
+    } else if req.kind == "favorite" || req.kind == "fitem" || req.kind == "space" {
+      // (the Icon Rail's tile or Space trigger it was opened from: `refocus` finds it, or the sidebar itself takes the focus)
       alive = true
     }
     self.popup.focused.v = match req.refocus(alive) {
@@ -265,6 +265,13 @@ fn build_popup_menu(root : view::View, store : SidebarStore) -> Unit {
   let close = fn(reason : String) {
     if store.popup.surface.untracked() is Some(menu) { (store.invoke)("popupClose", menu.message(reason, None)) }
   }
+  let origin_id = fn() -> Int {
+    match store.popup.surface.untracked() {
+      Some(m) => m.origin_surface
+      None => 0
+    }
+  }
+  let action_store = fn() -> SidebarStore { zan_popup_origin_store(store, origin_id()) }
   build_context_menu_surface(root, store,
     fn() { match current() { Some(m) => m.kind; None => "" } },
     fn() { match current() { Some(m) => m.target; None => "" } },
@@ -274,9 +281,31 @@ fn build_popup_menu(root : view::View, store : SidebarStore) -> Unit {
     keys_by=fn() { match current() { Some(m) => m.keyboard; None => false } },
     extra_rows=Some(fn(body : view::View, _max_h : () -> Double, kind_by : () -> String, target_by : () -> String) {
       build_essential_menu_rows(body, store, kind_by, target_by, fn() { close("action") })
+      build_space_menu_rows(body, root, store, kind_by, target_by,
+        fn() { match current() { Some(m) => m.keyboard; None => false } },
+        fn() {
+          match sidebar_space_actions_by_wid.get(origin_id()) {
+            Some(act) => (act.manage_spaces)()
+            None => {
+              let sb = action_store()
+              sb.library_section.set("spaces")
+              zan_library_open(sb)
+            }
+          }
+        },
+        fn(sid : String) {
+          match sidebar_space_actions_by_wid.get(origin_id()) {
+            Some(act) => (act.change_icon)(sid)
+            None => zan_space_edit_open(action_store(), "sidebar", sid, SPACE_EDIT_ICON)
+          }
+        },
+        close_menu=Some(fn() { close("action") }),
+        action_store~,
+      )
     }),
     anchors_all=true,
     own_window=true,
+    action_store~,
     // (the window hangs its card 8pt in from its edges at the point the host placed it beside the anchor: the card
     // unfolds from that anchor's point of it, below the pointer or flipped above it alike)
     pivot_by=Some(fn() {

@@ -187,3 +187,131 @@ test "Popup windows with the same generation keep independent owners, fallback a
   debug_assert(t3.get(view::Role::Region,label="Living sidebar").focused, "removed opener restores the live sidebar")
   t3.dispose()
 }
+
+test "Context menus (sidebar popup and web page) paint an opaque ground with no glass so transparent windows never turn #DADADA" {
+  with_zan_test_globals(fn() {
+    let anchor = PopupRect::{ x: 218, y: 130, w: 0, h: 0 }
+    let bounds = PopupRect::{ x: 210, y: 122, w: 212, h: 320 }
+    for dark in [false, true] {
+      let want = sidebar_menu_ground_for(dark)
+      // 1. Sidebar popup context menus (tab & space)
+      for kind in ["tab", "space"] {
+        let target = if kind == "tab" { "1" } else { "w" }
+        let store = SidebarStore::new(611, fn(_, _) { () }, fn(_, _, _, _) { () })
+        let raw = popup_open_json("item", "opener", kind, target, false, anchor, bounds)
+        let packet = raw.slice(0, raw.length() - 1) + ",\"windowId\":\"A\",\"generation\":9,\"workAreaLocalDip\":{\"x\":0,\"y\":0,\"w\":920,\"h\":720}}"
+        let overlay = "\"overlay\":{\"intent\":\"popup\",\"open\":true,\"seq\":9,\"popup\":" + packet + "}"
+        store.apply_snapshot(parse_snapshot_json(popup_fixture("A", dark, "," + overlay)))
+        let t = ui::Tester::tree(fn(root) { build_overlay_view(root, store) }, w=212.0, h=320.0, theme=lg::ui_theme)
+        t.run_for(200.0)
+        t.draw()
+        let (cx, cy, cw, ch) = t.get(view::Role::Region, label="Sidebar Context Menu").rect
+        let mut cards = 0
+        for d in t.drawn() {
+          if d.radius == CTX_CARD_R && (d.x - cx).abs() < 0.5 && (d.y - cy).abs() < 0.5 && (d.w - cw).abs() < 0.5 && (d.h - ch).abs() < 0.5 {
+            cards += 1
+            debug_assert(
+              d.glass is None && d.ground == want && d.alpha == 1.0,
+              "\{kind} dark=\{dark}: context menu card must be opaque with no glass (ground=\{d.ground} alpha=\{d.alpha})",
+            )
+          }
+          debug_assert(!(d.glass is Some(_) && d.w > 100.0), "\{kind} dark=\{dark}: no glass surface in transparent popup")
+        }
+        debug_assert(cards == 1, "\{kind} dark=\{dark}: expected 1 opaque menu card, got \{cards}")
+        t.dispose()
+      }
+      // 2. Web page context menu
+      let state = signals::signal(PageMenuState::{ epoch: 1, level: 0, items: pm_test_items(), path: [], sub_rect: (0.0, 0.0, 0.0, 0.0), icon_scope: "", dark_mode: Some(dark), pivot_x: 0.0, pivot_y: 0.0 })
+      let tp = ui::Tester::tree(fn(root) { build_page_menu_level(root, state, fn(_, _) { () }) }, w=240.0, h=200.0, theme=lg::ui_theme)
+      tp.run_for(200.0)
+      tp.draw()
+      let (px, py, pw, ph) = tp.get(view::Role::Menu, label="Page Context Menu").rect
+      let mut pcards = 0
+      for d in tp.drawn() {
+        if d.radius == 12.0 && (d.x - px).abs() < 0.5 && (d.y - py).abs() < 0.5 && (d.w - pw).abs() < 0.5 && (d.h - ph).abs() < 0.5 {
+          pcards += 1
+          debug_assert(
+            d.glass is None && d.ground == want && d.alpha == 1.0,
+            "page_menu dark=\{dark}: card must be opaque with no glass (ground=\{d.ground} alpha=\{d.alpha})",
+          )
+        }
+        debug_assert(!(d.glass is Some(_) && d.w > 100.0), "page_menu dark=\{dark}: no glass surface in transparent context menu")
+      }
+      debug_assert(pcards == 1, "page_menu dark=\{dark}: expected 1 opaque menu card, got \{pcards}")
+      tp.dispose()
+    }
+  })
+}
+
+test "Space context menu negotiates popupOpen across the sidebar edge and routes actions to its originating sidebar" {
+  with_zan_test_globals(fn() {
+    let area = "{\"x\":0,\"y\":0,\"w\":920,\"h\":720}"
+    let caps = ",\"hostCaps\":{\"popupV1\":true}"
+    let spaces = "\"spaces\":[{\"id\":\"w\",\"name\":\"Work\",\"profileId\":\"Default\"},{\"id\":\"p\",\"name\":\"Personal\",\"profileId\":\"Default\"}]"
+    let snap = fn(extra : String) {
+      "{\"windowId\":\"A\",\"activeProfileId\":\"Default\",\"activeSpaceId\":\"w\",\"activeTabId\":1,\"darkMode\":false," +
+      spaces + ",\"folders\":[],\"tabs\":[{\"id\":1,\"title\":\"Notes\",\"url\":\"https://example.org\",\"spaceId\":\"w\"}]" + extra + "}"
+    }
+    let sb_calls : Array[(String, String)] = []
+    let sb_store = SidebarStore::new(621, fn(m, p) { sb_calls.push((m, p)) }, fn(_, _, _, _) { () })
+    sb_store.apply_snapshot(parse_snapshot_json(snap(caps)))
+    let t_sb = ui::Tester::tree(fn(root) { build_sidebar_view(root, sb_store) }, w=240.0, h=720.0, theme=lg::ui_theme)
+    t_sb.run_for(120.0)
+    // Right-click near the right edge of the sidebar's empty tab list.
+    let (lx, ly, lw, lh) = t_sb.get(view::Role::Group, label="Tabs").rect
+    t_sb.right_click(lx + lw - 12.0, ly + lh - 40.0)
+    t_sb.run_for(100.0)
+    debug_assert(sb_calls.length() > 0 && sb_calls[sb_calls.length() - 1].0 == "popupGeometry", "space menu requests popupGeometry")
+    sb_store.track_invoke(1L, "popupGeometry")
+    sb_store.handle_invoke_reply(1L, true, area)
+    t_sb.run_for(100.0)
+    let (method, raw) = sb_calls[sb_calls.length() - 1]
+    debug_assert(method == "popupOpen", "space menu opens native popup: " + method)
+    let packet = raw.slice(0, raw.length() - 1) + ",\"windowId\":\"A\",\"originSurface\":621,\"generation\":14,\"workAreaLocalDip\":" + area + "}"
+    guard sj_popup_menu(SnapJson::new(packet)) is Some(menu) else { panic("invalid space popup packet") }
+    debug_assert(menu.kind == "space" && menu.target == "w" && menu.origin_surface == 621, "space popup carries kind, target, and originSurface")
+    debug_assert(menu.bounds.x + menu.bounds.w > 240, "space popup crosses past the 240pt sidebar edge")
+
+    // Verify sidebar registration is live while t_sb is mounted, then dispose t_sb before creating t_ov
+    // (Tester::tree owns a single active tree at a time; in real Chromium both surfaces live concurrently).
+    debug_assert(sidebar_space_actions_by_wid.contains(621), "sidebar registers space popup actions")
+    t_sb.dispose()
+    debug_assert(!sidebar_space_actions_by_wid.contains(621), "sidebar detaching clears space popup actions")
+
+    // Mount the floating popup overlay with the originating sidebar registered and verify cross-surface routing.
+    let ov_calls : Array[(String, String)] = []
+    let ov_store = SidebarStore::new(622, fn(m, p) { ov_calls.push((m, p)) }, fn(_, _, _, _) { () })
+    let overlay = "\"overlay\":{\"intent\":\"popup\",\"open\":true,\"seq\":14,\"popup\":" + packet + "}"
+    ov_store.apply_snapshot(parse_snapshot_json(snap("," + overlay)))
+    let t_ov = ui::Tester::tree(fn(root) {
+      sidebar_space_actions_by_wid[621] = SidebarSpaceActions::{
+        store: sb_store,
+        manage_spaces: fn() { sb_store.library_section.set("spaces"); zan_library_open(sb_store) },
+        change_icon: fn(sid : String) { zan_space_edit_open(sb_store, "sidebar", sid, SPACE_EDIT_ICON) },
+      }
+      root.owns(fn() { sidebar_space_actions_by_wid.remove(621) }) |> ignore
+      build_overlay_view(root, ov_store)
+    }, w=menu.bounds.w.to_double(), h=menu.bounds.h.to_double(), theme=lg::ui_theme)
+    t_ov.run_for(200.0)
+    t_ov.draw()
+    debug_assert(t_ov.contrast_faults().length() == 0, "space popup contrast faults == 0")
+
+    // New Folder in popup opens inline creator on the originating sidebar store, not the overlay store.
+    t_ov.click(view::Role::Button, label="New Folder")
+    debug_assert(sb_store.new_folder_open.untracked() && !ov_store.new_folder_open.untracked(), "New Folder routes to originating sidebar")
+    debug_assert(ov_calls.length() == 1 && ov_calls[0].0 == "popupClose", "New Folder closes popup")
+
+    // Manage Spaces… in popup opens Library on Spaces on the originating sidebar store.
+    ov_calls.clear()
+    t_ov.click(view::Role::Button, label="Manage Spaces…")
+    debug_assert(sb_store.library_open.untracked() && sb_store.library_section.untracked() == "spaces", "Manage Spaces routes to originating sidebar")
+    debug_assert(ov_calls.length() == 1 && ov_calls[0].0 == "popupClose", "Manage Spaces closes popup")
+
+    // Delete Space in popup closes popup and asks host for the delete dialog.
+    ov_calls.clear()
+    t_ov.click(view::Role::Button, label="Delete Space")
+    debug_assert(ov_calls.length() == 2 && ov_calls[0].0 == "popupClose" && ov_calls[1].0 == "openCommandOverlay", "Delete Space closes popup and opens dialog")
+
+    t_ov.dispose()
+  })
+}

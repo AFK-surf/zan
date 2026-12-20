@@ -1,14 +1,13 @@
-// What a menu card is made of. In a surface over the sidebar, and on macOS everywhere, it is Liquid Glass (a veil over
-// `lg`'s panel glass). On Windows a card alone in a transparent window of its own (the page's context menu, each of its
-// submenus, and the host's popup that holds the sidebar's row menus) has nothing under it for Liquid Glass to take: no
-// page in its window, and the system blurs nothing under a transparent window by itself, so the glass reads as a grey
-// smear. There the card is the system's acrylic instead: the host lays it under the card's own rounded rect only
-// (hostapi::set_window_backdrop_rect, so the shadow round the card stays the card's own, crisp) and the card tints it;
-// where the host gives none (software rendering, transparency effects off, battery saver, a remote session) the card
-// is solid, its words as they read on the menus' solid ground.
+// What a menu card is made of. On Windows a card alone in a transparent window of its own (the page's context menu,
+// each of its submenus, and the host's popup that holds the sidebar's row menus) uses the system's acrylic: the host
+// lays it under the card's own rounded rect only (hostapi::set_window_backdrop_rect, so the shadow round the card stays
+// the card's own, crisp) and the card tints it; where the host gives none (software rendering, transparency effects
+// off, battery saver, a remote session) the card is solid, its words as they read on the menus' solid ground.
+// Elsewhere (macOS everywhere, where both sidebar and floating popup surfaces clear to transparent (0,0,0,0) so Invar
+// Liquid Glass blurs nothing and turns flat #DADADA gray (#783), and non-own-window sidebar menus) the card paints the
+// opaque menu ground directly.
 
 import "hostapi"
-import "lg"
 import "shell_ui"
 import "signals"
 import "ui"
@@ -35,20 +34,13 @@ fn zan_menu_card_surface(
   reopen_key~ : () -> String = fn() { "" },
 ) -> Unit {
   if !own_window || ui::platform() != 3 {
-    lg::liquid_panel_surface_decorate(
-      card,
-      radius=CTX_CARD_R,
-      solid=fn() { sidebar_menu_ground_for(dark()) },
-      shadow=fn() { shell_ui::shell_popover_shadow(dark(), room=8.0) },
-      solid_edge=fn() { (0.5, shell_ui::shell_popover_edge_color(dark())) },
-    ) |> ignore
-    card.box(fn(veil : view::View) -> Unit {
-      veil
-      .over(view::Live::Is(true))
-      .radius(view::Live::Is(CTX_CARD_R))
-      .points(view::Live::Is(false))
-      .ground(view::Live::By(fn() { zan_menu_glass_veil(dark()) })) |> ignore
-    })
+    card
+    .radius(view::Live::Is(CTX_CARD_R))
+    .clips(view::Live::Is(true))
+    .ground(view::Live::By(fn() { sidebar_menu_ground_for(dark()) }))
+    .edge(view::Live::By(fn() { (0.5, shell_ui::shell_popover_edge_color(dark())) }))
+    .shadow(view::Live::By(fn() { shell_ui::shell_popover_shadow(dark(), room=8.0) }))
+    .shadow_outside(view::Live::Is(true)) |> ignore
     return
   }
   // (solid until the host has said yes to this card: never a translucent card over nothing)

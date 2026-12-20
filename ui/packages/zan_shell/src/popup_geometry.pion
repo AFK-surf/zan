@@ -69,6 +69,7 @@ fn popup_open_json(id : String, token : String, kind : String, target : String,
 #derive(Eq)
 pub struct PopupMenuState {
   window_id : String
+  origin_surface : Int
   id : String
   generation : Int
   keyboard : Bool
@@ -99,6 +100,7 @@ fn sj_popup_rect(j : SnapJson) -> PopupRect {
 fn sj_popup_menu(j : SnapJson) -> Option[PopupMenuState] {
   if !sj_begin_object(j) { return None }
   let mut window_id = ""
+  let mut origin_surface = 0
   let mut id = ""
   let mut generation = 0
   let mut input_source = ""
@@ -108,6 +110,7 @@ fn sj_popup_menu(j : SnapJson) -> Option[PopupMenuState] {
   let mut bounds = anchor
   while sj_next_key(j) {
     if sj_key_eq(j, "windowId") { window_id = sj_read_str(j, "") }
+    else if sj_key_eq(j, "originSurface") { origin_surface = sj_read_int(j, 0) }
     else if sj_key_eq(j, "popupId") { id = sj_read_str(j, "") }
     else if sj_key_eq(j, "generation") { generation = sj_read_int(j, 0) }
     else if sj_key_eq(j, "inputSource") { input_source = sj_read_str(j, "") }
@@ -124,10 +127,10 @@ fn sj_popup_menu(j : SnapJson) -> Option[PopupMenuState] {
     Ok(obj) if obj is json::JsonValue::JObj(_) => {
       let kind = jv_str(obj, "kind", "")
       let target = jv_str(obj, "target", "")
-      // (an Essential's and a saved link's menus come from the Icon Rail, too narrow to hold them)
-      if (kind != "folder" && kind != "tab" && kind != "tabs" && kind != "favorite" && kind != "fitem") || target == "" { return None }
+      // (an Essential's, saved link's, and Space's menus all present in the host's popup so they clear the sidebar)
+      if (kind != "folder" && kind != "tab" && kind != "tabs" && kind != "favorite" && kind != "fitem" && kind != "space") || target == "" { return None }
       if kind == "tabs" && parse_batch_target(target) is None { return None }
-      Some(PopupMenuState::{ window_id, id, generation, keyboard:input_source == "keyboard", kind, target, anchor, area, bounds })
+      Some(PopupMenuState::{ window_id, origin_surface, id, generation, keyboard:input_source == "keyboard", kind, target, anchor, area, bounds })
     }
     _ => None
   }

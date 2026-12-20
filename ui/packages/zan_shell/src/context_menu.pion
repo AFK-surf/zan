@@ -27,6 +27,7 @@ pub fn build_context_menu_surface(
   anchors_all~ : Bool = false,
   pivot_by~ : Option[() -> (Double, Double)] = None,
   own_window~ : Bool = false,
+  action_store~ : () -> SidebarStore = fn() { store },
 ) -> Unit {
   let is_open = fn() -> Bool { kind_by() != "" }
   // (what the card shows and where it hangs are the menu's last one's while it leaves: it folds away whole, in place)
@@ -59,7 +60,7 @@ pub fn build_context_menu_surface(
         Some(area_by().1)
       }))
       .on_key(fn(k) {
-        if k.mods != 0 || k.code != ui::key_escape || (kind_by() != "folder" && kind_by() != "tab" && kind_by() != "tabs") { return false }
+        if k.mods != 0 || k.code != ui::key_escape || (kind_by() != "folder" && kind_by() != "tab" && kind_by() != "tabs" && kind_by() != "space") { return false }
         context_menu_escape(store, kind_by(), target_id_by(), dismiss)
         true
       })
@@ -143,7 +144,7 @@ pub fn build_context_menu_surface(
           .cursor(view::Live::Is(Some(view::Cursor::Arrow)))
           .on_press(fn() -> Unit { () })
           .says(view::Live::Is(Some(view::said(view::Role::Region, label="Sidebar Context Menu"))))
-          // (in the host's popup, a window of its own: on Windows the system's acrylic, menu_card_surface.pion)
+          // (in the host's popup, a window of its own: on Windows the system's acrylic, elsewhere opaque; menu_card_surface.pion)
           zan_menu_card_surface(card, fn() { lg::is_dark_in(card) }, own_window~)
           // (one reader of the Space for every row: their washes, dividers and shortcuts take its color)
           zan_menu_hue_ctx.provide_by(card, fn() { zan_menu_hue(store) })
@@ -169,7 +170,7 @@ pub fn build_context_menu_surface(
           if measured is Some(report) {
             card.reacts(fn() { (kind_by(), target_id_by(), card.laid_size_told()) }, fn(state) {
               let (kind, _, size) = state
-              if (kind == "folder" || kind == "tab" || kind == "tabs" || kind == "favorite" || kind == "fitem") && size is Some((_, h)) && h > 0.0 {
+              if (kind == "folder" || kind == "tab" || kind == "tabs" || kind == "favorite" || kind == "fitem" || kind == "space") && size is Some((_, h)) && h > 0.0 {
                 report(h.ceil().to_int())
               }
             }, at_start=true)
@@ -183,7 +184,7 @@ pub fn build_context_menu_surface(
             let _ = shell_ui::shell_scroll_box(sc_wrap, dark_by=fn() { lg::is_dark_in(card) }, fn(body : view::View) -> Unit {
               let _ = body.gap(view::Live::Is(1.0))
 
-              build_tab_folder_menu_body(body, root, store, kind_by, target_id_by, fn() { dismiss(false) }, keys_by)
+              build_tab_folder_menu_body(body, root, store, kind_by, target_id_by, fn() { dismiss(false) }, keys_by, action_store~)
               match extra_rows { Some(add_rows) => add_rows(body, list_max_h, kind_by, target_id_by), None => () }
             })
           })
@@ -224,6 +225,7 @@ fn context_menu_escape(store : SidebarStore, kind : String, target_id : String, 
 fn build_tab_folder_menu_body(
   body : view::View, root : view::View, store : SidebarStore,
   kind_by : () -> String, target_id_by : () -> String, close : () -> Unit, keys_by : () -> Bool,
+  action_store~ : () -> SidebarStore = fn() { store },
 ) -> Unit {
   // 1. Live Tab Context Menu (Zen-style 4 semantic groups)
   body.show(fn() { kind_by() == "tab" }, at_once=true, fn(tm : view::View) -> Unit {
@@ -675,7 +677,7 @@ fn build_tab_folder_menu_body(
         let fid = signals::untracked(target_id_by)
         close()
         if fid != "" {
-          zan_open_new_subfolder(store, fid)
+          zan_open_new_subfolder(action_store(), fid)
         }
       }, a11y_by=Some(fn() { "New Subfolder in " + name() }))
     })

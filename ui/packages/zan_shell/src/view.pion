@@ -1385,7 +1385,7 @@ fn sidebar_ctx_divider(parent : view::View) -> Unit {
   })
 }
 
-/// Zen's panel ground (`--arrowpanel-background`): #F4F4F4 / #1F1F1F (solid-glass fallback).
+/// Zen's opaque panel ground (`--arrowpanel-background`): #F4F4F4 / #1F1F1F.
 fn sidebar_menu_ground_for(dark : Bool) -> Int64 {
   if dark { 0x1F1F1FFFL } else { 0xF4F4F4FFL }
 }
@@ -2481,7 +2481,10 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
       (store.invoke)("openCommandOverlay", json_obj_overlay("command", "tabs"))
     }),
     on_list_blank_menu: Some(fn(list : view::View, m : view::Menu) -> Unit {
-      if zan_open_space_menu(store, m.wx, m.wy) { menu_opener.v = Some((list.id(), false)) }
+      if zan_open_space_menu(store, m.wx, m.wy) {
+        menu_opener.v = Some((list.id(), false))
+        store.begin_popup("space", store.context_menu_target_id.untracked(), list, root, m.wx, m.wy, false)
+      }
     }),
     on_space_header_click: Some(fn() {
       (store.invoke)("openCommandOverlay", json_obj_overlay("settings", "all"))
@@ -2494,6 +2497,7 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
       let (x, y, w, h) = button.placed_window_now()
       if zan_open_space_menu(store, x + w / 2.0, y + h + 4.0) {
         menu_opener.v = Some((button.id(), by_keys))
+        store.begin_popup("space", store.context_menu_target_id.untracked(), button, root, x + w / 2.0, y + h + 4.0, by_keys)
       }
     }),
     space_menu_open: Some(fn() { store.context_menu_kind.get() == "space" }),
@@ -2787,6 +2791,17 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
       None => { se.menu_at.set((16.0, 120.0, false, 24.0)); zan_space_edit_open(store, "sidebar", sid, SPACE_EDIT_ICON) }
     }
   }
+  let open_manage_spaces = fn() -> Unit {
+    library_opener.v = None
+    store.library_section.set("spaces")
+    zan_library_open(store)
+  }
+  sidebar_space_actions_by_wid[store.surface_id] = SidebarSpaceActions::{
+    store,
+    manage_spaces: open_manage_spaces,
+    change_icon: open_space_icon_picker,
+  }
+  root.owns(fn() { sidebar_space_actions_by_wid.remove(store.surface_id) }) |> ignore
   build_sidebar_context_menu(root, store, menu_opener, dismiss_context_menu, library_opener, open_space_icon_picker)
   // Draw above the rows without changing their clipping or hit targets. On
   // macOS the host rounds its own layer and sends no radii to the sidebar.
