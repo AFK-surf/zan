@@ -2679,10 +2679,10 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
         if store.sidebar_pinned.get() { (0.0, 0.0, 0.0, 0.0) } else { (2.0, 0.0, -2.0, 0.0) }
       })
       right.show(fn() { !store.is_off_the_record.get() }, at_once=true, fn(slot : view::View) -> Unit {
-        zan_foot_btn(slot, store, "Create New", shell_ui::ICON_PLUS, "create", dark_by=spaced.dark, weight=icons::IconWeight::Medium, opener=Some(menu_opener), turns=true)
+        zan_foot_btn(slot, store, "Create New", shell_ui::ICON_PLUS, "create", dark_by=spaced.dark, weight=icons::IconWeight::Semibold, opener=Some(menu_opener), turns=true)
       })
       right.show(fn() { store.is_off_the_record.get() }, at_once=true, fn(slot : view::View) -> Unit {
-        zan_foot_btn(slot, store, "New Tab", shell_ui::ICON_PLUS, "new_tab", dark_by=spaced.dark, weight=icons::IconWeight::Medium,
+        zan_foot_btn(slot, store, "New Tab", shell_ui::ICON_PLUS, "new_tab", dark_by=spaced.dark, weight=icons::IconWeight::Semibold,
           run=Some(fn(_v, _keys) { handle_sidebar_intent(store, shell_ui::ShellIntent::NewTab) }))
       })
     }),
