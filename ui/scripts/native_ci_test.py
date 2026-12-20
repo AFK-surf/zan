@@ -1251,6 +1251,38 @@ class NativeCI(unittest.TestCase):
         self.assertLess(run_pos, leak_pos)
         self.assertNotIn("wait ", verify_text[run_pos:leak_pos], f"no background wait may remain after {deferred_bin}")
 
+    def test_macos_deferred_gpu_probe_runs_after_background_waits_and_before_leak_gate(self):
+        verify_text = (SCRIPTS / "verify-native-ui.sh").read_text(encoding="utf-8")
+        defer_match = re.search(
+            r'ZAN_MAC_GPU_DEFER_PROBE="([^"]+)"\s+bash\s+"\$ROOT/ui/scripts/mac_gpu_test\.sh"',
+            verify_text,
+        )
+        self.assertIsNotNone(defer_match, "verify-native-ui.sh must defer mac_gpu_probe via ZAN_MAC_GPU_DEFER_PROBE")
+        deferred_bin = defer_match.group(1)
+        run_match = re.search(rf'(?m)^\s*"{re.escape(deferred_bin)}"\s+"\$GPU"', verify_text)
+        self.assertIsNotNone(run_match, f"verify-native-ui.sh must invoke deferred binary {deferred_bin}")
+        defer_pos = defer_match.start()
+        run_pos = run_match.start()
+        self.assertLess(defer_pos, run_pos)
+        for wait_marker in (
+            'wait "${SELF_CHECKS[$n]}"',
+            'wait "$SMOKE_PID"',
+            'wait "$PION_TEST_PID"',
+            'wait "$ARC_IMPORT_PID"',
+            'wait "$UPDATE_WINDOW_PID"',
+        ):
+            self.assertLess(verify_text.index(wait_marker), run_pos, f"{wait_marker} must drain before {deferred_bin}")
+        leak_pos = verify_text.index("run_leak_gate_parallel")
+        self.assertLess(run_pos, leak_pos)
+        self.assertNotIn("wait ", verify_text[run_pos:leak_pos], f"no background wait may remain after {deferred_bin}")
+
+        probe_block = verify_text[run_pos:leak_pos]
+        self.assertIn("77", probe_block)
+        self.assertIn("GITHUB_ACTIONS", probe_block)
+
+        gpu_test_text = (SCRIPTS / "mac_gpu_test.sh").read_text(encoding="utf-8")
+        self.assertIn("ZAN_MAC_GPU_DEFER_PROBE", gpu_test_text)
+
 
 if __name__ == "__main__":
     unittest.main()
