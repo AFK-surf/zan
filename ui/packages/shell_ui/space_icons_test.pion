@@ -73,26 +73,59 @@ test "space icons: the active Space's ink is its color reading at 3:1 on the fra
       let pt = proto::SpaceThemePoint::{ ..paper, rgba: c }
       let ink = space_icon_active_ink(proto::SpaceTheme::{ ..proto::space_theme_unset(), points: [pt] }, dark)
       debug_assert((ink & 0xFFL) == 0xFFL && ui::contrast_ratio(ink, ground) >= 3.0, "\{c} (dark \{dark}): 3:1 at least (\{ui::contrast_ratio(ink, ground)})")
-      debug_assert(ink != space_icon_rest_ink(dark, 0.0), "\{c} (dark \{dark}): never the gray of the others")
     }
-    // (a deep color keeps its hue: a red still red)
+    // (a deep color keeps its hue: a red still red, lifted toward white in dark as far as it must stand off the others)
     let red = space_icon_active_ink(proto::SpaceTheme::{ ..proto::space_theme_unset(), points: [proto::SpaceThemePoint::{ ..paper, rgba: 0xD11149FFL }] }, dark)
     let (r, g, b) = ((red >> 24) & 0xFFL, (red >> 16) & 0xFFL, (red >> 8) & 0xFFL)
-    debug_assert(r > 2L * g && r > b && r >= 0x90L, "a deep red still red (\{red}, dark \{dark})")
+    debug_assert(r >= g + 0x30L && r >= b + 0x30L && r >= 0x90L, "a deep red still red (\{red}, dark \{dark})")
   }
 }
 
-test "space icons: an icon not active weighs what a faded emoji does: a fifth of the frame's ink in light, the tertiary gray in dark, the secondary under the pointer" {
-  // (light: a share of the frame's own ink, so it takes the frame's tint; a quiet gray on it, still seen)
-  let light = space_icon_rest_ink(false, 0.0)
-  debug_assert((light & 0xFFFFFF00L) == (shell_frame_ink(false) & 0xFFFFFF00L), "light: the frame's ink (\{light})")
-  debug_assert(((light & 0xFFL).to_double() / 255.0 - SPACE_ICON_REST_INK).abs() < 0.005, "light: SPACE_ICON_REST_INK of it (\{light & 0xFFL})")
-  for ground in [0xF4F4F4FFL, 0xE1E3E5FFL, 0xDBE5ECFFL] {
-    let seen = ui::contrast_ratio(lg::over(ground, light), ground)
-    debug_assert(seen >= 1.4 && seen < 2.0, "light on \{ground}: quiet, and seen (\{seen})")
+test "space icons: the active Space's icon stands off one not active on the frame, its own tint of it included, by its lightness and never its hue alone" {
+  let paper = proto::space_theme_point_at(proto::paper_theme_spot.0, proto::paper_theme_spot.1)
+  // (Paper, the colors round the hue circle, a deep one, white and black, and grays from deep to pale)
+  let colors = [0xD11149FFL, 0xFFE066FFL, 0x6CC4FFFFL, 0x1A1A6EFFL, 0x7BD389FFL, 0x2E9E5BFFL, 0x8E44ADFFL, 0x1A8FE3FFL, 0xFFFFFFFFL,
+    0x000000FFL, 0x3A3A3CFFL, 0x5A5A5EFFL, 0x808080FFL, 0x8A8A8EFFL, 0xB0B0B4FFL, paper.rgba]
+  for dark in [false, true] {
+    let gray = if dark { 0x2C2C2EFFL } else { 0xF4F4F4FFL }
+    let rest = space_icon_rest_ink(dark, 0.0)
+    // (in dark Arc's 3:1; in light as drawn since #864, a fifth of the frame's ink beside the 3.3:1 color, which is less: 2.2:1 for a white theme)
+    let least = if dark { SPACE_ICON_ACTIVE_APART } else { 2.15 }
+    debug_assert(SPACE_ICON_ACTIVE_APART >= 3.0, "Arc's 3:1 at least")
+    for c in colors {
+      let theme = proto::SpaceTheme::{ ..proto::space_theme_unset(), points: [proto::SpaceThemePoint::{ ..paper, rgba: c }] }
+      let ink = space_icon_active_ink(theme, dark)
+      for ground in [gray, shell_mix(gray, c, if dark { 0.30 } else { 0.25 })] {
+        let apart = ui::contrast_ratio(ink, lg::over(ground, rest))
+        debug_assert(apart >= least, "\{c} on \{ground} (dark \{dark}): the active icon stands \{least}:1 off the others (\{apart})")
+      }
+    }
   }
-  // (dark: as it was, the tertiary gray, which a faded emoji weighs with there)
-  debug_assert(space_icon_rest_ink(true, 0.0) == shell_frame_ink_tertiary(true), "dark: the frame's tertiary gray")
+  // (compact mode's revealed icon is no rest ink's neighbour: its ink is the theme's at 3:1 alone, as it was)
+  for c in [0xD11149FFL, 0x8A8A8EFFL, 0x1A8FE3FFL] {
+    let theme = proto::SpaceTheme::{ ..proto::space_theme_unset(), points: [proto::SpaceThemePoint::{ ..paper, rgba: c }] }
+    let compact = space_icon_active_ink(theme, true, beside_rest=false)
+    let full = space_icon_active_ink(theme, true)
+    debug_assert(ui::contrast_ratio(compact, 0x2C2C2EFFL) >= 3.0 && ui::contrast_ratio(compact, 0x2C2C2EFFL) < ui::contrast_ratio(full, 0x2C2C2EFFL), "\{c}: compact keeps the 3:1 ink (\{compact} vs \{full})")
+  }
+}
+
+test "space icons: an icon not active weighs what a faded emoji does: a share of the frame's ink, a fifth in light, a quarter in dark, the secondary under the pointer" {
+  // (a share of the frame's own ink, so it takes the frame's tint; a quiet gray on it, still seen)
+  for dark in [false, true] {
+    let rest = space_icon_rest_ink(dark, 0.0)
+    let share = if dark { SPACE_ICON_REST_INK_DARK } else { SPACE_ICON_REST_INK }
+    debug_assert((rest & 0xFFFFFF00L) == (shell_frame_ink(dark) & 0xFFFFFF00L), "the frame's ink (dark \{dark}: \{rest})")
+    debug_assert(((rest & 0xFFL).to_double() / 255.0 - share).abs() < 0.005, "its share of it (dark \{dark}: \{rest & 0xFFL})")
+    let grounds = if dark { [0x2C2C2EFFL, 0x1E1E20FFL, 0x3A3A3CFFL] } else { [0xF4F4F4FFL, 0xE1E3E5FFL, 0xDBE5ECFFL] }
+    for ground in grounds {
+      let seen = ui::contrast_ratio(lg::over(ground, rest), ground)
+      debug_assert(seen >= 1.4 && seen < 2.1, "on \{ground} (dark \{dark}): quiet, and seen (\{seen})")
+    }
+  }
+  // (a faded emoji fainter in dark, where in grays it is bright: as heavy as the glyphs beside it, Mock host measured)
+  debug_assert(space_icon_emoji_rest(false) == SPACE_ICON_EMOJI_REST && space_icon_emoji_rest(true) == SPACE_ICON_EMOJI_REST_DARK, "the emoji's share")
+  debug_assert(SPACE_ICON_EMOJI_REST_DARK < SPACE_ICON_EMOJI_REST, "an emoji in grays fainter in dark")
   for dark in [false, true] {
     let ground = if dark { 0x2C2C2EFFL } else { 0xF4F4F4FFL }
     let rest = space_icon_rest_ink(dark, 0.0)

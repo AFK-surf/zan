@@ -4,6 +4,7 @@
 // edge fades, always keeping the active Space's icon in view.
 
 import "lg"
+import "proto"
 import "shell_ui"
 import "ui"
 import "view"
@@ -204,18 +205,6 @@ fn spi_ints(xs : Array[Int]) -> String {
   out.join(", ")
 }
 
-/// What the screen draws too faint to be seen, a faded emoji left out.
-fn spi_contrast_faults(t : ui::Tester) -> Array[String] {
-  // INFRA-WORKAROUND(invar): Tester 把彩色 emoji 按墨色文字算对比度；退出条件：Tester 区分彩色字形
-  // (a faded emoji left out: the Tester draws an emoji as words in its ink, where the hosts draw its own colours as a
-  // colour glyph in a neutral ink, which the contrast rule asks nothing of; every other fault counts)
-  let faults : Array[String] = []
-  for f in t.contrast_faults() {
-    if !f.starts_with("words \"\{spi_icon(1)}\"") { faults.push(f) }
-  }
-  faults
-}
-
 fn spi_fmt(ms : Array[(Int, String, Int64, Double, Double, Double, Double, Bool)]) -> String {
   let out : Array[String] = []
   for m in ms { out.push("\{m.0}:\{m.1} \{m.2} a\{m.3} s\{m.6} m\{m.7}") }
@@ -266,18 +255,37 @@ fn spi_assert_rest(t : ui::Tester, n : Int, active : Int, dark : Bool, w : Doubl
         debug_assert(m.3 >= 0.99, "\{tag}: the active Space's emoji whole (\{m.3})")
       }
     } else if m.1 == "emoji" {
-      debug_assert((m.3 - shell_ui::SPACE_ICON_EMOJI_REST).abs() <= 0.01, "\{tag}: Space \{m.0}'s emoji faded to SPACE_ICON_EMOJI_REST (\{m.3})")
+      let faded = shell_ui::space_icon_emoji_rest(dark)
+      debug_assert((m.3 - faded).abs() <= 0.01, "\{tag}: Space \{m.0}'s emoji faded to \{faded} (\{m.3})")
     } else {
       debug_assert(m.2 == rest, "\{tag}: Space \{m.0}'s \{m.1} gray (\{m.2} vs \{rest})")
     }
   }
-  // (in light a glyph not active is drawn fainter than an icon is asked to be, and says so (View::muted_icon); the
-  // active one, an emoji, a dot and every mark in dark say nothing, and are held as ever)
+  // (in dark, on a Space's own color, the active glyph as drawn stands Arc's 3:1 off a glyph not active as drawn, laid
+  // on the frame's gray and on the Space's tint of it: told apart by its lightness, never its hue alone)
+  if dark && active != 0 && spi_icon(active).starts_with("icon:") {
+    let colors = ["#D11149", "#1A8FE3", "#2E9E5B", "#8E44AD", "#E67E22", "#16A085", "#C0392B", "#2C3E50"]
+    let clean = proto::space_theme_parse_hex(colors[active % colors.length()]).unwrap_or(0L)
+    let mut lit = 0L
+    let resting : Array[Int64] = []
+    for m in ms {
+      if m.1 == "glyph" { if m.0 == active { lit = m.2 } else { resting.push(m.2) } }
+    }
+    debug_assert(resting.length() > 0, "\{tag}: a glyph not active beside the active one")
+    for r in resting {
+      for ground in [0x2C2C2EFFL, shell_ui::shell_mix(0x2C2C2EFFL, (clean & 0xFFFFFF00L) | 0xFFL, 0.30)] {
+        let apart = ui::contrast_ratio(lit, lg::over(ground, r))
+        debug_assert(apart >= shell_ui::SPACE_ICON_ACTIVE_APART, "\{tag}: the active glyph \{lit} stands \{shell_ui::SPACE_ICON_ACTIVE_APART}:1 off a resting one \{r} on \{ground} (\{apart})")
+      }
+    }
+  }
+  // (a glyph not active is drawn fainter than an icon is asked to be, light and dark, and says so (View::muted_icon);
+  // the active one, an emoji and a dot say nothing, and are held as ever)
   for m in ms {
-    let want = !dark && m.1 == "glyph" && m.0 != active
+    let want = m.1 == "glyph" && m.0 != active
     debug_assert(m.7 == want, "\{tag}: Space \{m.0}'s \{m.1} says it is muted: \{want} (\{m.7})")
   }
-  let faults = spi_contrast_faults(t)
+  let faults = t.contrast_faults()
   debug_assert(faults.length() == 0, "\{tag} contrast faults: \{faults.join(" | ")}")
   debug_assert(t.fanout_faults().length() == 0, "\{tag} fan-out <= 64: \{t.fanout_faults().join(" | ")}")
   match t.idle_said() {
@@ -346,7 +354,7 @@ test "Space icons: 8 Spaces at 240pt use Arc compact dot-icon bar (no scroll, ho
       let g8 = shell_ui::space_icons_compact_gap(8, room)
       let want_dot_w = shell_ui::SPACE_ICON_COMPACT_DOT + g8
       let want_icon_w = shell_ui::SPACE_ICON_COMPACT_ICON + g8
-      for active in [0, 4, 7] {
+      for active in [0, 3, 4, 7] {
         store.apply_snapshot(parse_snapshot_json(spi_snapshot(8, active, dark=dark, width=240)))
         t.run_for(400.0)
         let bs = spi_buttons(t)
@@ -393,6 +401,13 @@ test "Space icons: 8 Spaces at 240pt use Arc compact dot-icon bar (no scroll, ho
           }
           if m.0 != active && m.1 == "dot" {
             debug_assert(m.2 == rest_ink, "8 Spaces: inactive dot \{m.0} uses uniform rest gray (\{m.2} vs \{rest_ink})")
+          }
+          // (a glyph shown in its Space's color at 3:1 on the frame, no further: its neighbours are dots, not rest ink)
+          if m.0 == active && m.1 == "glyph" && m.0 == 3 {
+            let paper = proto::space_theme_point_at(proto::paper_theme_spot.0, proto::paper_theme_spot.1)
+            let theme = proto::SpaceTheme::{ ..proto::space_theme_unset(), points: [proto::SpaceThemePoint::{ ..paper, rgba: 0x8E44ADFFL }] }
+            let want = shell_ui::space_icon_active_ink(theme, dark, beside_rest=false)
+            debug_assert(m.2 == want, "8 Spaces active 3 (dark=\{dark}): the glyph in its Space's 3:1 color (\{m.2} vs \{want})")
           }
         }
         // (the compact strip mutes nothing: the glyph it shows is in its Space's color, the others are hidden under dots)
@@ -879,6 +894,40 @@ test "Space icons: switching among five, the icons stay put, the new active one 
   })
 }
 
+test "Space icons: in dark a glyph not active is muted at rest, and neither under the pointer nor with the keyboard on it" {
+  with_zan_test_globals(fn() {
+    let store = SidebarStore::new(7816, fn(_, _) { () }, fn(_, _, _, _) { () })
+    store.apply_snapshot(parse_snapshot_json(spi_snapshot(5, 0, dark=true)))
+    let t = spi_tester(store, 240.0)
+    t.run_for(400.0)
+    // (Space 3's glyph at rest, not active: the one muted icon; the emoji of Spaces 1 and 4, Space 2's dot and the
+    // active Space 0's glyph are none)
+    debug_assert(spi_muted_marks(t) == [3], "dark at rest Space 3's glyph alone says it is muted (\{spi_ints(spi_muted_marks(t))})")
+    debug_assert(t.contrast_faults().length() == 0, "dark at rest nothing too faint: \{t.contrast_faults().join(" | ")}")
+    let (x, y, w, h) = t.get(view::Role::Button, label="Space Space 3").rect
+    t.move_to(x + w / 2.0, y + h / 2.0)
+    t.run_for(700.0)
+    // (under the pointer the frame's secondary ink: no longer muted, and it reads as any icon is asked to)
+    debug_assert(spi_muted_marks(t).length() == 0, "dark under the pointer Space 3's glyph is not muted (\{spi_ints(spi_muted_marks(t))})")
+    debug_assert(t.contrast_faults().length() == 0, "dark under the pointer nothing too faint: \{t.contrast_faults().join(" | ")}")
+    let mut lit = 0L
+    for m in spi_marks(t) { if m.0 == 3 { lit = m.2 } }
+    debug_assert(lit == shell_ui::shell_frame_ink_secondary(true), "dark under the pointer Space 3's glyph in the frame's secondary (\{lit})")
+    t.move_to(4.0, 4.0)
+    t.run_for(400.0)
+    debug_assert(spi_muted_marks(t) == [3], "dark, the pointer gone, Space 3's glyph is muted again (\{spi_ints(spi_muted_marks(t))})")
+    for _ in 0..<80 {
+      if t.get(view::Role::Button, label="Space Space 3").focused { break }
+      t.tab()
+    }
+    t.run_for(700.0)
+    debug_assert(t.get(view::Role::Button, label="Space Space 3").focused, "dark: the keyboard reaches Space 3")
+    debug_assert(spi_muted_marks(t).length() == 0, "dark with the keyboard on it Space 3's glyph is not muted (\{spi_ints(spi_muted_marks(t))})")
+    debug_assert(t.contrast_faults().length() == 0, "dark with the keyboard on it nothing too faint: \{t.contrast_faults().join(" | ")}")
+    t.dispose()
+  })
+}
+
 test "Space icons: the keyboard reaches every icon, Enter switches, a resting pointer or the focus shows the name and Escape closes it" {
   with_zan_test_globals(fn() {
     let calls : Array[String] = []
@@ -894,7 +943,7 @@ test "Space icons: the keyboard reaches every icon, Enter switches, a resting po
     debug_assert(t.query(view::Role::Tooltip, label="Space 3") is Some(_), "a resting pointer shows the Space's name")
     // (under the pointer it is the frame's secondary ink: no longer muted, and it reads as any icon is asked to)
     debug_assert(spi_muted_marks(t).length() == 0, "under the pointer Space 3's glyph is not muted (\{spi_ints(spi_muted_marks(t))})")
-    debug_assert(spi_contrast_faults(t).length() == 0, "under the pointer nothing too faint: \{spi_contrast_faults(t).join(" | ")}")
+    debug_assert(t.contrast_faults().length() == 0, "under the pointer nothing too faint: \{t.contrast_faults().join(" | ")}")
     // (the hovered Space's wash: a 28pt-or-narrower rounded face in its button)
     let mut washed = false
     for d in t.drawn() {
@@ -929,7 +978,7 @@ test "Space icons: the keyboard reaches every icon, Enter switches, a resting po
     t.run_for(700.0)
     debug_assert(t.get(view::Role::Button, label="Space Space 3").focused, "the keyboard reaches Space 3")
     debug_assert(spi_muted_marks(t).length() == 0, "with the keyboard on it Space 3's glyph is not muted (\{spi_ints(spi_muted_marks(t))})")
-    debug_assert(spi_contrast_faults(t).length() == 0, "with the keyboard on it nothing too faint: \{spi_contrast_faults(t).join(" | ")}")
+    debug_assert(t.contrast_faults().length() == 0, "with the keyboard on it nothing too faint: \{t.contrast_faults().join(" | ")}")
     for _ in 0..<80 {
       if t.get(view::Role::Button, label="Space Space 4").focused { break }
       t.tab()
