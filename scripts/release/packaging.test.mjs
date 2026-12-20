@@ -1910,7 +1910,7 @@ test("pr-redlines.yml wires ZAN_ENGINE_FREEZE and check-pr-budget.sh enforces EN
     // Touching engine-manifest.json does NOT bypass ZAN_ENGINE_FREEZE (no merge-queue piggyback loophole).
     const manifestPath = path.join(tmpRepo, "engine-manifest.json");
     const manifestObj = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
-    manifestObj.appVersion = "0.5.11";
+    manifestObj.appVersion = `${manifestObj.appVersion}-freeze-test`;
     fs.writeFileSync(manifestPath, `${JSON.stringify(manifestObj, null, 2)}\n`, "utf8");
     execFileSync("git", ["add", "engine-manifest.json"], { cwd: tmpRepo });
     execFileSync("git", ["commit", "-q", "-m", "piggyback engine-manifest.json"], { cwd: tmpRepo });
