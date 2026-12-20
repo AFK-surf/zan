@@ -31,7 +31,7 @@ on:
         type: string
         default: ""
       allow_channel_mismatch:
-        description: "Allow releasing a Chromium milestone ahead of Chromium Dash Stable (provide a non-empty reason)"
+        description: "Allow releasing a Chromium milestone ahead of Chromium Dash Stable or as a Dash outage emergency override under --strict-network (single-line reason; must be re-supplied when publishing with reuse_run_id)"
         type: string
         default: ""
 
@@ -52,6 +52,7 @@ jobs:
     permissions:
       contents: read
       actions: read
+      pull-requests: read
     outputs:
       version: ${{ steps.ver.outputs.version }}
       tag: ${{ steps.ver.outputs.tag }}
@@ -63,6 +64,8 @@ jobs:
         run: echo "JOB_START_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
 
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - uses: actions/setup-node@v4
         with:
@@ -124,7 +127,7 @@ jobs:
 
       - name: Run release script & patch unit tests
         run: |
-          node --test engine/scripts/patch-manifest.test.mjs engine/scripts/verify-host-artifacts.test.mjs engine/scripts/patch-contracts.test.mjs engine/scripts/engine-gn.test.mjs engine/scripts/engine-build-id.test.mjs scripts/release/provision-profile-mac.test.mjs scripts/release/notary-mac.test.mjs scripts/release/packaging.test.mjs scripts/release/sign-win.test.mjs scripts/release/r2-state.test.mjs scripts/release/r2-s3.test.mjs scripts/release/publish-r2-release.test.mjs scripts/release/size-gate.test.mjs scripts/release/check-chromium-channel.test.mjs
+          node --test engine/scripts/patch-manifest.test.mjs engine/scripts/verify-host-artifacts.test.mjs engine/scripts/patch-contracts.test.mjs engine/scripts/engine-gn.test.mjs engine/scripts/engine-build-id.test.mjs scripts/release/provision-profile-mac.test.mjs scripts/release/notary-mac.test.mjs scripts/release/packaging.test.mjs scripts/release/sign-win.test.mjs scripts/release/r2-state.test.mjs scripts/release/r2-s3.test.mjs scripts/release/publish-r2-release.test.mjs scripts/release/size-gate.test.mjs scripts/release/check-chromium-channel.test.mjs scripts/release/check-changelog-drift.test.mjs
           bash .github/scripts/test-verify-reuse-run-sha.sh
 
       - name: Verify Chromium Stable channel
@@ -146,6 +149,12 @@ jobs:
       - name: Engine host provenance and drift
         if: ${{ steps.ver.outputs.reuse_run_id == '' }}
         run: node engine/scripts/engine-drift.mjs --fetch
+
+      - name: Verify changelog matches built hosts
+        if: ${{ steps.ver.outputs.reuse_run_id == '' }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: node scripts/release/check-changelog-drift.mjs --fetch --strict-github --version "${{ steps.ver.outputs.version }}"
 
       - name: Check 60s duration target
         if: always()
@@ -694,6 +703,7 @@ jobs:
     permissions:
       contents: write
       actions: read
+      pull-requests: read
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
@@ -734,6 +744,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REUSE_RUN_ID: ${{ needs.resolve-version.outputs.reuse_run_id }}
+          VERSION: ${{ needs.resolve-version.outputs.version }}
           TAG: ${{ needs.resolve-version.outputs.tag }}
           TARGET_SHA: ${{ github.sha }}
           INPUT_PUBLISH_RELEASE: ${{ inputs.publish_release }}
@@ -804,6 +815,12 @@ jobs:
 
           # The reused artifacts carry the hosts RUN_SHA's manifest names: report their provenance against that commit.
           node engine/scripts/engine-drift.mjs --fetch --manifest "${RUNNER_TEMP}/reused-engine-manifest.json" --head "${RUN_SHA}"
+          git show "${RUN_SHA}:CHANGELOG.md" > "${RUNNER_TEMP}/reused-CHANGELOG.md"
+          node scripts/release/check-changelog-drift.mjs --fetch --strict-github \
+            --manifest "${RUNNER_TEMP}/reused-engine-manifest.json" \
+            --head "${RUN_SHA}" \
+            --version "${VERSION}" \
+            --changelog "${RUNNER_TEMP}/reused-CHANGELOG.md"
           git show "${RUN_SHA}:engine/VERSION" > "${RUNNER_TEMP}/reused-engine-VERSION"
           node scripts/release/check-chromium-channel.mjs --strict-network \
             --version-file "${RUNNER_TEMP}/reused-engine-VERSION" \

@@ -295,7 +295,40 @@ test("runCheck end-to-end: promoted match, early-stable replay, strict-network f
           err: (m) => errs.push(m),
         });
         assert.equal(rc, 1);
-        assert.match(errs.join("\n"), /early-stable/);
+        assert.equal(errs.length, 1);
+        assert.ok(!errs[0].includes("\n"), "verdict error output must be single-line escaped");
+        assert.match(errs[0], /early-stable/);
+      } finally {
+        fs.rmSync(fxM160.dir, { recursive: true, force: true });
+      }
+    }
+
+    // 2b. verdict.error with injected newline in schedule date is escaped via escapeActionsCommand
+    {
+      const fxM160 = makeFixture({
+        version: "160.0.8195.45",
+        manifest: { appVersion: "0.5.9", engineVersion: "0.5.9-m160.0.8195.45", chromiumVersion: "160.0.8195.45" },
+      });
+      try {
+        const errs = [];
+        const rc = await runCheck({
+          versionFile: fxM160.versionFile,
+          manifestFile: fxM160.manifestFile,
+          nowMs: Date.parse("2026-12-10T00:00:00Z"),
+          fetchImpl: mockDashFetch({
+            mac: "160.0.8195.45",
+            win: "160.0.8195.45",
+            schedules: { 160: "2027-01-05T00:00:00Z" },
+          }),
+          allowChannelMismatch: "line1\n::error::pwned",
+          ...fastNet,
+          log: () => {},
+          err: (m) => errs.push(m),
+        });
+        assert.equal(rc, 1);
+        assert.equal(errs.length, 1);
+        assert.ok(!errs[0].includes("\n"), "verdict.error must remain single-line");
+        assert.match(errs[0], /must be a single non-empty line/);
       } finally {
         fs.rmSync(fxM160.dir, { recursive: true, force: true });
       }
@@ -337,7 +370,10 @@ test("runCheck end-to-end: promoted match, early-stable replay, strict-network f
         }),
         1,
       );
-      assert.match(strictErrs.join("\n"), /--strict-network enabled/);
+      assert.equal(strictErrs.length, 1);
+      assert.ok(!strictErrs[0].includes("\n"), "strict error output must be single-line");
+      assert.match(strictErrs[0], /boom%0A::error::pwned/);
+      assert.match(strictErrs[0], /--strict-network enabled/);
 
       const overrideLogs = [];
       assert.equal(

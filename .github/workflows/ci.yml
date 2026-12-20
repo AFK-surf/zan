@@ -221,6 +221,7 @@ jobs:
               scripts/release/win-signing-gate.mjs \
               scripts/release/win-pion-build.mjs \
               scripts/release/check-chromium-channel.mjs \
+              scripts/release/check-changelog-drift.mjs \
               scripts/release/publish-r2-release.mjs | xargs -P 4 -n 1 nice -n 5 node --check
             wait "$p_sign_check"
             nice -n 5 node --test \
@@ -246,7 +247,8 @@ jobs:
               scripts/release/r2-s3.test.mjs \
               scripts/release/publish-r2-release.test.mjs \
               scripts/release/size-gate.test.mjs \
-              scripts/release/check-chromium-channel.test.mjs
+              scripts/release/check-chromium-channel.test.mjs \
+              scripts/release/check-changelog-drift.test.mjs
             echo "[timing] node-track: $((SECONDS - t0))s"
           ) > "$log_dir/node-scripts.log" 2>&1 &
           p_node=$!
