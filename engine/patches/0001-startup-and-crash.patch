@@ -785,3 +785,401 @@ index 650482c22853e944da5ddafc484f10e4ff8516df..c53b853b6f7c0d2dade0a418d45e5b8d
 
  #if BUILDFLAG(IS_MAC)
    void CreateDisplayLinkMacMojoIfNeeded(
+diff --git a/chrome/app/chrome_crash_reporter_client.cc b/chrome/app/chrome_crash_reporter_client.cc
+index a009f9777f6b9a0d3e57f3c71821147263a503b4..1c2c02376aafb95c9ad0d617f29a8c3500aadfae 100644
+--- a/chrome/app/chrome_crash_reporter_client.cc
++++ b/chrome/app/chrome_crash_reporter_client.cc
+@@ -5,9 +5,11 @@
+ #include "chrome/app/chrome_crash_reporter_client.h"
+
+ #include <stdint.h>
+
++#include <map>
+ #include <optional>
++#include <string>
+ #include <utility>
+ #include <vector>
+
+ #include "base/command_line.h"
+@@ -21,8 +23,9 @@
+ #include "base/strings/string_split.h"
+ #include "base/strings/utf_string_conversions.h"
+ #include "build/branding_buildflags.h"
+ #include "build/build_config.h"
++#include "chrome/browser/ui/zan/zan_crash_config.h"  // nogncheck
+ #include "chrome/common/channel_info.h"
+ #include "chrome/common/chrome_paths.h"
+ #include "chrome/common/chrome_paths_internal.h"
+ #include "chrome/common/chrome_result_codes.h"
+@@ -186,49 +189,40 @@ bool ChromeCrashReporterClient::GetCrashMetricsLocation(
+ }
+ #endif  // BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS)
+
+ bool ChromeCrashReporterClient::IsRunningUnattended() {
+-  std::unique_ptr<base::Environment> env(base::Environment::Create());
+-  return env->HasVar(env_vars::kHeadless);
++  // ZAN_CRASH_UNATTENDED_GUARD
++  const auto* cmd = base::CommandLine::ForCurrentProcess();
++  const bool has_disable_switch =
++      cmd &&
++      ((cmd->HasSwitch("disable-crash-reporter") &&
++        zan::IsDisableCrashReporterSwitchValue(
++            cmd->GetSwitchValueASCII("disable-crash-reporter"))) ||
++       cmd->HasSwitch("headless"));
++  return zan::IsCrashUploadDisabledForCurrentProcess(has_disable_switch);
+ }
+
+ bool ChromeCrashReporterClient::GetCollectStatsConsent() {
+-#if BUILDFLAG(GOOGLE_CHROME_BRANDING)
+-  bool is_official_chrome_build = true;
+-#else
+-  bool is_official_chrome_build = false;
+-#endif
+-
+-#if BUILDFLAG(IS_CHROMEOS)
+-  bool is_guest_session = base::CommandLine::ForCurrentProcess()->HasSwitch(
+-      ash::switches::kGuestSession);
+-  bool is_stable_channel =
+-      chrome::GetChannel() == version_info::Channel::STABLE;
+-
+-  if (is_guest_session && is_stable_channel) {
+-    VLOG(1) << "GetCollectStatsConsent(): is_guest_session " << is_guest_session
+-            << " && is_stable_channel " << is_stable_channel
+-            << " so returning false";
++  // ZAN_CRASH_UPLOAD_CONSENT
++  if (GetUploadUrl().empty() || IsRunningUnattended()) {
+     return false;
+   }
+-#endif  // BUILDFLAG(IS_CHROMEOS)
+-
+-#if BUILDFLAG(IS_ANDROID)
+-  // TODO(jcivelli): we should not initialize the crash-reporter when it was not
+-  // enabled. Right now if it is disabled we still generate the minidumps but we
+-  // do not upload them.
+-  return is_official_chrome_build;
+-#else   // !BUILDFLAG(IS_ANDROID)
+-  if (!is_official_chrome_build) {
+-    VLOG(1) << "GetCollectStatsConsent(): is_official_chrome_build is false "
+-            << "so returning false";
++  base::FilePath crash_dir;
++  if (GetCrashDumpLocation(&crash_dir) &&
++      zan::HasCrashOptOutSentinel(crash_dir.value())) {
+     return false;
+   }
+-  bool settings_consent = GoogleUpdateSettings::GetCollectStatsConsent();
+-  VLOG(1) << "GetCollectStatsConsent(): settings_consent: " << settings_consent
+-          << " so returning that";
+-  return settings_consent;
+-#endif  // BUILDFLAG(IS_ANDROID)
++  return true;
++}
++
++std::string ChromeCrashReporterClient::GetUploadUrl() {
++  return zan::ResolveCrashUploadUrl();
++}
++
++std::map<std::string, std::string>
++ChromeCrashReporterClient::GetExtraProcessAnnotations() {
++  return zan::BuildExtraCrashAnnotations(zan::ReadZanVersionMeta(),
++                                         PRODUCT_VERSION);
+ }
+
+ #if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS)
+ bool ChromeCrashReporterClient::ShouldMonitorCrashHandlerExpensively() {
+diff --git a/chrome/app/chrome_crash_reporter_client_mac.mm b/chrome/app/chrome_crash_reporter_client_mac.mm
+index fd615c86084730bee69c4db74e4ea52c02397e72..5607410dc72c734710ed0d15f294b74e94de1ff1 100644
+--- a/chrome/app/chrome_crash_reporter_client_mac.mm
++++ b/chrome/app/chrome_crash_reporter_client_mac.mm
+@@ -21,11 +21,14 @@
+       base::SysUTF8ToCFStringRef(policy::key::kMetricsReportingEnabled);
+   Boolean key_valid;
+   Boolean metrics_reporting_enabled = CFPreferencesGetAppBooleanValue(
+       key.get(), kCFPreferencesCurrentApplication, &key_valid);
++  // ZAN_CRASH_POLICY_ONLY_FORCE_DISABLE: honor policy force-off, but never
++  // let policy force-on bypass Zan's user opt-out or CI/headless guards.
+   if (key_valid && CFPreferencesAppValueIsForced(
+-                       key.get(), kCFPreferencesCurrentApplication)) {
+-    *breakpad_enabled = metrics_reporting_enabled;
++                       key.get(), kCFPreferencesCurrentApplication) &&
++      !metrics_reporting_enabled) {
++    *breakpad_enabled = false;
+     return true;
+   }
+   return false;
+ }
+diff --git a/chrome/app/chrome_crash_reporter_client.h b/chrome/app/chrome_crash_reporter_client.h
+index 1e6131b7b591677ad9820e22d4eab54d4866dc83..0b77203f1ff7918367417178c938e0305598d1a9 100644
+--- a/chrome/app/chrome_crash_reporter_client.h
++++ b/chrome/app/chrome_crash_reporter_client.h
+@@ -10,10 +10,12 @@
+ #if !BUILDFLAG(IS_WIN)
+
+ #include <stdint.h>
+
++#include <map>
+ #include <memory>
+ #include <optional>
++#include <string>
+ #include <vector>
+
+ #include "base/containers/span.h"
+ #include "base/memory/read_only_shared_memory_region.h"
+@@ -58,8 +60,12 @@ class ChromeCrashReporterClient : public crash_reporter::CrashReporterClient {
+   bool IsRunningUnattended() override;
+
+   bool GetCollectStatsConsent() override;
+
++  std::string GetUploadUrl() override;
++
++  std::map<std::string, std::string> GetExtraProcessAnnotations() override;
++
+ #if BUILDFLAG(IS_MAC)
+   bool ReportingIsEnforcedByPolicy(bool* breakpad_enabled) override;
+ #endif
+
+diff --git a/chrome/app/chrome_crash_reporter_client_win.cc b/chrome/app/chrome_crash_reporter_client_win.cc
+index 623a6c0ca8e4da89413ebcf486b50ce0dbff9632..0613c8d268ebbbb67d17ae4fc86667a775949e3d 100644
+--- a/chrome/app/chrome_crash_reporter_client_win.cc
++++ b/chrome/app/chrome_crash_reporter_client_win.cc
+@@ -11,8 +11,9 @@
+ #include <assert.h>
+ #include <stdint.h>
+
+ #include <iterator>
++#include <map>
+ #include <memory>
+ #include <optional>
+ #include <string>
+ #include <utility>
+@@ -25,8 +26,9 @@
+ #include "base/notreached.h"
+ #include "base/rand_util.h"
+ #include "base/strings/utf_string_conversions.h"
+ #include "base/win/current_module.h"
++#include "chrome/browser/ui/zan/zan_crash_config.h"  // nogncheck
+ #include "chrome/chrome_elf/chrome_elf_constants.h"
+ #include "chrome/install_static/install_util.h"
+ #include "chrome/install_static/user_data_dir.h"
+ #include "components/crash/core/app/crashpad.h"
+@@ -118,9 +120,17 @@ bool ChromeCrashReporterClient::ReportingIsEnforcedByPolicy(
+   // Since the configuration management infrastructure is not initialized at
+   // this point, we read the corresponding registry key directly. The return
+   // status indicates whether policy data was successfully read. If it is true,
+   // |breakpad_enabled| contains the value set by policy.
+-  return install_static::ReportingIsEnforcedByPolicy(crashpad_enabled);
++  // ZAN_CRASH_POLICY_ONLY_FORCE_DISABLE: honor policy force-off, but never
++  // let policy force-on bypass Zan's user opt-out or CI/headless guards.
++  bool enforced_enabled = false;
++  if (install_static::ReportingIsEnforcedByPolicy(&enforced_enabled) &&
++      !enforced_enabled) {
++    *crashpad_enabled = false;
++    return true;
++  }
++  return false;
+ }
+
+ bool ChromeCrashReporterClient::GetCrashDumpLocation(std::wstring* crash_dir) {
+   // By setting the BREAKPAD_DUMP_LOCATION environment variable, an alternate
+@@ -148,13 +158,35 @@ bool ChromeCrashReporterClient::GetCrashMetricsLocation(
+   return !metrics_dir->empty();
+ }
+
+ bool ChromeCrashReporterClient::IsRunningUnattended() {
+-  return install_static::HasEnvironmentVariable(install_static::kHeadless);
++  // ZAN_CRASH_UNATTENDED_GUARD
++  return zan::IsCrashUploadDisabledForCurrentProcess();
+ }
+
+ bool ChromeCrashReporterClient::GetCollectStatsConsent() {
+-  return install_static::GetCollectStatsConsent();
++  // ZAN_CRASH_UPLOAD_CONSENT
++  if (GetUploadUrl().empty() || IsRunningUnattended()) {
++    return false;
++  }
++  std::wstring crash_dir;
++  if (GetCrashDumpLocation(&crash_dir) &&
++      zan::HasCrashOptOutSentinelW(crash_dir)) {
++    return false;
++  }
++  return true;
++}
++
++std::string ChromeCrashReporterClient::GetUploadUrl() {
++  return zan::ResolveCrashUploadUrl();
++}
++
++std::map<std::string, std::string>
++ChromeCrashReporterClient::GetExtraProcessAnnotations() {
++  ProductInfo info;
++  GetProductInfo(&info);
++  return zan::BuildExtraCrashAnnotations(zan::ReadZanVersionMeta(),
++                                         info.version());
+ }
+
+ bool ChromeCrashReporterClient::GetCollectStatsInSample() {
+   return install_static::GetCollectStatsInSample();
+diff --git a/chrome/app/chrome_crash_reporter_client_win.h b/chrome/app/chrome_crash_reporter_client_win.h
+index c44b3043039422be5b9138174bc2b858df7f2015..3ec9e0d715063f1d24f4dbedbfbc0ba50b946531 100644
+--- a/chrome/app/chrome_crash_reporter_client_win.h
++++ b/chrome/app/chrome_crash_reporter_client_win.h
+@@ -6,9 +6,11 @@
+ #define CHROME_APP_CHROME_CRASH_REPORTER_CLIENT_WIN_H_
+
+ #include <stdint.h>
+
++#include <map>
+ #include <optional>
++#include <string>
+ #include <vector>
+
+ #include "base/containers/span.h"
+ #include "base/memory/read_only_shared_memory_region.h"
+@@ -46,8 +48,12 @@ class ChromeCrashReporterClient : public crash_reporter::CrashReporterClient {
+   bool IsRunningUnattended() override;
+
+   bool GetCollectStatsConsent() override;
+
++  std::string GetUploadUrl() override;
++
++  std::map<std::string, std::string> GetExtraProcessAnnotations() override;
++
+   bool GetCollectStatsInSample() override;
+
+   bool ReportingIsEnforcedByPolicy(bool* breakpad_enabled) override;
+
+diff --git a/chrome/browser/prefs/browser_prefs.cc b/chrome/browser/prefs/browser_prefs.cc
+index 4d70dcc51931db85172aa7c2d0f196eec5c1cec1..96aceb68bab50bf1c9b2e62d371969c0b18c6296 100644
+--- a/chrome/browser/prefs/browser_prefs.cc
++++ b/chrome/browser/prefs/browser_prefs.cc
+@@ -2102,8 +2102,11 @@ void RegisterLocalState(PrefRegistrySimple* registry) {
+   registry->RegisterBooleanPref(
+       policy::policy_prefs::kLocalNetworkAccessPermissionsPolicyDefaultEnabled,
+       false);
+
++  // ZAN_CRASH_REPORTING_PREF: opt-out crash reporting toggle (default enabled).
++  registry->RegisterBooleanPref("zan.crash_reporting_enabled", true);
++
+   // This is intentionally last.
+   RegisterLocalStatePrefsForMigration(registry);
+ }
+
+diff --git a/chrome/common/chrome_content_client.cc b/chrome/common/chrome_content_client.cc
+index c845ef3303c75805ba067d3d63a770ae81e47ab4..a8f54085b20f54158e3a70cad724094770b0bba9 100644
+--- a/chrome/common/chrome_content_client.cc
++++ b/chrome/common/chrome_content_client.cc
+@@ -106,14 +106,11 @@ ChromeContentClient::ChromeContentClient() = default;
+ ChromeContentClient::~ChromeContentClient() = default;
+
+ void ChromeContentClient::SetActiveURL(const GURL& url,
+                                        std::string top_origin) {
+-  static crash_reporter::CrashKeyString<1024> active_url("url-chunk");
+-  active_url.Set(url.possibly_invalid_spec());
+-
+-  // Use a large enough size for Origin::GetDebugString.
+-  static crash_reporter::CrashKeyString<128> top_origin_key("top-origin");
+-  top_origin_key.Set(top_origin);
++  // ZAN_CRASH_PII_NO_ACTIVE_URL: never attach active URL or origin to crash
++  // reports.
++  return;
+ }
+
+ void ChromeContentClient::SetGpuInfo(const gpu::GPUInfo& gpu_info) {
+   gpu::SetKeysForCrashLogging(gpu_info);
+diff --git a/chrome/common/crash_keys.cc b/chrome/common/crash_keys.cc
+index 523879a76b60930953de2c1594af84e3ebda5b65..721298a0ab06c989e9b98e2038a31e1614126db8 100644
+--- a/chrome/common/crash_keys.cc
++++ b/chrome/common/crash_keys.cc
+@@ -14,8 +14,9 @@
+ #include "base/strings/strcat.h"
+ #include "base/strings/string_split.h"
+ #include "base/strings/string_util.h"
+ #include "build/build_config.h"
++#include "chrome/browser/ui/zan/zan_crash_config.h"  // nogncheck
+ #include "chrome/common/chrome_switches.h"
+ #include "components/crash/core/common/crash_key.h"
+ #include "components/crash/core/common/crash_keys.h"
+ #include "content/public/common/content_switches.h"
+@@ -37,8 +38,12 @@ namespace {
+ constexpr std::string_view kStringAnnotationsSwitch = "string-annotations";
+
+ // Return true if we DON'T want to upload this flag to the crash server.
+ bool IsBoringSwitch(const std::string& flag) {
++  // ZAN_CRASH_PII_FILTER
++  if (zan::IsSensitiveCrashFlag(flag)) {
++    return true;
++  }
+   if (crash_keys::IsDefaultBoringSwitch(flag)) {
+     return true;
+   }
+
+@@ -142,9 +147,23 @@ void AppendStringAnnotationsCommandLineSwitch(base::CommandLine* command_line) {
+ }
+
+ void SetCrashKeysFromCommandLine(const base::CommandLine& command_line) {
+   SetStringAnnotations(command_line);
+-  SetFeaturesFromCommandLine(command_line);
++  // ZAN_CRASH_PII_STRIP_FEATURE_PARAMS: keep feature names only, never raw params.
++  base::CommandLine sanitized_features(base::CommandLine::NO_PROGRAM);
++  if (command_line.HasSwitch(switches::kEnableFeatures)) {
++    sanitized_features.AppendSwitchASCII(
++        switches::kEnableFeatures,
++        zan::StripFeatureParams(
++            command_line.GetSwitchValueASCII(switches::kEnableFeatures)));
++  }
++  if (command_line.HasSwitch(switches::kDisableFeatures)) {
++    sanitized_features.AppendSwitchASCII(
++        switches::kDisableFeatures,
++        zan::StripFeatureParams(
++            command_line.GetSwitchValueASCII(switches::kDisableFeatures)));
++  }
++  SetFeaturesFromCommandLine(sanitized_features);
+   SetSwitchesFromCommandLine(command_line, &IsBoringSwitch);
+
+ #if BUILDFLAG(IS_WIN)
+   auto process_token = base::win::AccessToken::FromCurrentProcess();
+diff --git a/chrome/browser/metrics/chrome_metrics_services_manager_client.cc b/chrome/browser/metrics/chrome_metrics_services_manager_client.cc
+index 306a3243369702d70a31926d90377eb2d328eff4..73cb595461a4b7acdb20ac51782662b58620fd49 100644
+--- a/chrome/browser/metrics/chrome_metrics_services_manager_client.cc
++++ b/chrome/browser/metrics/chrome_metrics_services_manager_client.cc
+@@ -386,20 +386,9 @@ void ChromeMetricsServicesManagerClient::OnFieldTrialsInitialized() {
+ #if BUILDFLAG(IS_WIN)
+ void ChromeMetricsServicesManagerClient::UpdateRunningServices(
+     bool may_record_and_upload) {
+   DCHECK_CALLED_ON_VALID_THREAD(thread_checker_);
+-  // Crashpad only tracks consent-to-upload, so tell it this if metrics services
+-  // are both recording and uploading. The "MetricsReportingEnabled" enterprise
+-  // policy takes precedence over any value provided here. Furthermore, the
+-  // "disable_crashes" param of the "MetricsReporting" feature will suppress
+-  // crash reporting for this client when set; see IsClientInSampleForCrashes.
+-  if (base::FeatureList::IsEnabled(
+-          metrics_services_manager::kOffloadUpdateRunningServicesWin)) {
+-    GoogleUpdateSettings::CollectStatsConsentTaskRunner()->PostTask(
+-        FROM_HERE,
+-        base::BindOnce(&SetUploadConsent_ExportThunk, may_record_and_upload));
+-    return;
+-  }
+-
+-  SetUploadConsent_ExportThunk(may_record_and_upload);
++  // ZAN_CRASH_NO_UMA_CLOBBER: Zan manages Crashpad upload consent via
++  // zan.crash_reporting_enabled; do not let Chromium UMA metrics overwrite it.
++  (void)may_record_and_upload;
+ }
+ #endif  // BUILDFLAG(IS_WIN)
+diff --git a/chrome/installer/util/google_update_settings_posix.cc b/chrome/installer/util/google_update_settings_posix.cc
+index 5d4a9de300a8a5d4371818be8e152c1c2a928474..9d094dd27e10792e561dcf687047e94d1812992f 100644
+--- a/chrome/installer/util/google_update_settings_posix.cc
++++ b/chrome/installer/util/google_update_settings_posix.cc
+@@ -35,11 +35,10 @@ bool GoogleUpdateSettings::GetCollectStatsConsent() {
+ }
+
+ // static
+ bool GoogleUpdateSettings::SetCollectStatsConsent(bool consented) {
+-#if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX)
+-  crash_reporter::SetUploadConsent(consented);
+-#endif
++  // ZAN_CRASH_NO_UMA_CLOBBER: Zan manages Crashpad upload consent via
++  // zan.crash_reporting_enabled; do not let Chromium UMA metrics overwrite it.
+
+   auto& backup_client_id_file_manager =
+       ClientIdBackupFileManager::GetInstance();
+   bool has_client_id_in_backup =

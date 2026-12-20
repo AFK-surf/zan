@@ -17,6 +17,7 @@
 
 #include "base/auto_reset.h"
 #include "base/base64.h"
+#include "base/command_line.h"
 #include "base/compiler_specific.h"
 #include "base/containers/span.h"
 #include "base/functional/bind.h"
@@ -24,6 +25,7 @@
 #include "base/json/json_writer.h"
 #include "base/logging.h"
 #include "base/no_destructor.h"
+#include "base/path_service.h"
 #include "base/strings/string_number_conversions.h"
 #include "base/strings/string_util.h"
 #include "base/strings/utf_string_conversions.h"
@@ -61,6 +63,7 @@
 #include "chrome/browser/ui/views/frame/browser_view.h"
 #include "chrome/browser/ui/zan/zan_arc_import.h"
 #include "chrome/browser/ui/zan/zan_boost_manager.h"
+#include "chrome/browser/ui/zan/zan_crash_config.h"
 #include "chrome/browser/ui/zan/zan_download_observer.h"
 #include "chrome/browser/ui/zan/zan_drag_card_widget.h"
 #include "chrome/browser/ui/zan/zan_frame_theme_policy.h"
@@ -97,8 +100,13 @@
 #include "chrome/browser/ui/zan/zan_updater_bridge.h"
 #include "chrome/browser/ui/zan/zan_window_bridge.h"
 #include "chrome/browser/ui/zan/zan_window_group.h"
+#include "chrome/common/chrome_paths.h"
+#if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)
+#include "components/crash/core/app/crashpad.h"
+#endif
 #if BUILDFLAG(IS_WIN)
 #include "chrome/browser/ui/zan/zan_vsync_pump.h"
+#include "components/crash/core/app/crash_export_thunks.h"
 #endif
 #include "components/content_settings/core/browser/content_settings_observer.h"
 #include "components/content_settings/core/browser/host_content_settings_map.h"
@@ -1605,6 +1613,78 @@ void ZanInvarSidebar::OnTopToolbarPreferenceChanged() {
   PushSnapshot();
 }
 
+namespace {
+
+bool IsCrashUploadDisabledInBrowserProcess() {
+#if BUILDFLAG(IS_WIN)
+  return zan::IsCrashUploadDisabledForCurrentProcess();
+#else
+  const auto* cmd = base::CommandLine::ForCurrentProcess();
+  const bool has_disable_switch =
+      cmd &&
+      ((cmd->HasSwitch("disable-crash-reporter") &&
+        zan::IsDisableCrashReporterSwitchValue(
+            cmd->GetSwitchValueASCII("disable-crash-reporter"))) ||
+       cmd->HasSwitch("headless"));
+  return zan::IsCrashUploadDisabledForCurrentProcess(has_disable_switch);
+#endif
+}
+
+bool ApplyCrashReportingPreference(bool enabled, bool force_sync = false) {
+  static std::optional<bool> last_synced;
+  const bool need_disk_sync =
+      force_sync || !last_synced.has_value() || *last_synced != enabled;
+  bool sentinel_ok = true;
+  if (need_disk_sync) {
+    base::FilePath crash_dir;
+    if (auto db_path = crash_reporter::GetCrashpadDatabasePath();
+        db_path && !db_path->empty()) {
+      crash_dir = std::move(*db_path);
+    } else {
+      base::PathService::Get(chrome::DIR_CRASH_DUMPS, &crash_dir);
+    }
+    if (!crash_dir.empty()) {
+#if BUILDFLAG(IS_WIN)
+      sentinel_ok = zan::SyncCrashOptOutSentinelW(crash_dir.value(), enabled);
+#else
+      sentinel_ok = zan::SyncCrashOptOutSentinel(crash_dir.value(), enabled);
+#endif
+    } else {
+      sentinel_ok = false;
+    }
+    if (sentinel_ok) {
+      last_synced = enabled;
+    } else {
+      LOG(WARNING) << "Failed to sync Zan crash opt-out sentinel (enabled="
+                   << enabled << ")";
+    }
+  }
+  const bool effective_upload =
+      enabled && !IsCrashUploadDisabledInBrowserProcess() &&
+      !zan::ResolveCrashUploadUrl().empty();
+#if BUILDFLAG(IS_MAC)
+  crash_reporter::SetUploadConsent(effective_upload);
+#elif BUILDFLAG(IS_WIN)
+  SetUploadConsent_ExportThunk(effective_upload);
+#endif
+  return sentinel_ok;
+}
+
+}  // namespace
+
+void ZanInvarSidebar::SyncCrashReportingFromLocalState() {
+  PrefService* local_state =
+      g_browser_process ? g_browser_process->local_state() : nullptr;
+  const bool enabled =
+      local_state ? local_state->GetBoolean(kCrashReportingEnabledPref) : true;
+  ApplyCrashReportingPreference(enabled);
+}
+
+void ZanInvarSidebar::OnCrashReportingPrefChanged() {
+  SyncCrashReportingFromLocalState();
+  PushSnapshot();
+}
+
 // The host window's sidebar style follows its own Profile's choice (a private
 // window keeps what `setSidebarMode` set for its lifetime).
 void ZanInvarSidebar::ApplySidebarModePreference() {
@@ -1682,6 +1762,16 @@ void ZanInvarSidebar::BindTopToolbarPreference(Profile* profile) {
         base::BindRepeating(&ZanInvarSidebar::OnTopToolbarPreferenceChanged,
                             weak_factory_.GetWeakPtr()));
     ApplyTopToolbarPreference();
+  }
+  if (PrefService* local_state =
+          g_browser_process ? g_browser_process->local_state() : nullptr;
+      local_state && !local_state_pref_.prefs()) {
+    local_state_pref_.Init(local_state);
+    local_state_pref_.Add(
+        kCrashReportingEnabledPref,
+        base::BindRepeating(&ZanInvarSidebar::OnCrashReportingPrefChanged,
+                            weak_factory_.GetWeakPtr()));
+    SyncCrashReportingFromLocalState();
   }
   member_toolbar_pref_.Reset();
   PrefService* member_prefs = TopToolbarPrefsFor(profile);
@@ -3618,6 +3708,24 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
   if (method == "setPref") {
     const auto* key = params.FindString("key");
     const auto value = params.FindBool("value");
+    if (key && *key == kCrashReportingEnabledPref && value) {
+      PrefService* local_state =
+          g_browser_process ? g_browser_process->local_state() : nullptr;
+      if (!local_state) {
+        Reply(reply_surface_id, req_id, false, base::Value("invalid_pref"));
+        return;
+      }
+      const bool sentinel_ok =
+          ApplyCrashReportingPreference(*value, /*force_sync=*/true);
+      if (!*value && !sentinel_ok) {
+        Reply(reply_surface_id, req_id, false,
+              base::Value("sentinel_sync_failed"));
+        return;
+      }
+      local_state->SetBoolean(kCrashReportingEnabledPref, *value);
+      Reply(reply_surface_id, req_id, true, base::Value(true));
+      return;
+    }
     auto* prefs = TopToolbarPrefsFor(active_browser->GetProfile());
     if (!prefs || !key || *key != kLittleZanExternalLinks || !value) {
       Reply(reply_surface_id, req_id, false, base::Value("invalid_pref"));
@@ -7234,6 +7342,11 @@ base::DictValue ZanInvarSidebar::BuildSnapshot() const {
   const auto* prefs = TopToolbarPrefsFor(active ? active->GetProfile() : nullptr);
   snap.Set("littleZanExternalLinks",
            prefs && prefs->GetBoolean(kLittleZanExternalLinks));
+  const PrefService* local_state =
+      g_browser_process ? g_browser_process->local_state() : nullptr;
+  snap.Set("crashReportingEnabled",
+           local_state ? local_state->GetBoolean(kCrashReportingEnabledPref)
+                       : true);
   snap.Set("autoPipEnabled",
            GetAutoPipDefaultEnabled(active ? active->GetProfile() : nullptr));
   snap.Set("topToolbarRequiresOwnWindow", GetActiveBrowser() != browser_);
