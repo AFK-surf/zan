@@ -626,3 +626,117 @@ test("removing VizProcessTransportFactory re-entrancy or BindContextProvider har
     assert.throws(() => assertVizReentrancyContract(viz, vizHeader, mutatedTexView), assert.AssertionError);
   }
 });
+
+const assertSentryCrashpadContract = (macClient, macPolicyClient, winClient, contentClient, crashKeys, browserPrefs, posixMetrics, winMetrics, sidebar) => {
+  // Both macOS and Windows crash clients resolve upload URL, annotations, unattended guard, and opt-out sentinel.
+  for (const client of [macClient, winClient]) {
+    assert.ok(client.includes("zan::IsCrashUploadDisabledForCurrentProcess("));
+    assert.ok(client.includes("if (GetUploadUrl().empty() || IsRunningUnattended()) {\n    return false;\n  }"));
+    assert.ok(client.includes("return zan::ResolveCrashUploadUrl();"));
+    assert.ok(client.includes("return zan::BuildExtraCrashAnnotations("));
+  }
+  assert.ok(macClient.includes("zan::HasCrashOptOutSentinel(crash_dir.value())"));
+  assert.ok(winClient.includes("zan::HasCrashOptOutSentinelW(crash_dir)"));
+  // Policy may only force-disable crash reporting; force-enable must fall through to Zan's guards.
+  assert.ok(macPolicyClient.includes("ZAN_CRASH_POLICY_ONLY_FORCE_DISABLE"));
+  assert.ok(macPolicyClient.includes("!metrics_reporting_enabled"));
+  assert.ok(winClient.includes("ZAN_CRASH_POLICY_ONLY_FORCE_DISABLE"));
+  assert.ok(winClient.includes("!enforced_enabled"));
+
+  // Chromium UMA metrics must not clobber Zan's Crashpad upload consent on startup.
+  assert.ok(posixMetrics.includes("ZAN_CRASH_NO_UMA_CLOBBER"));
+  assert.ok(!posixMetrics.includes("crash_reporter::SetUploadConsent(consented);"));
+  assert.ok(winMetrics.includes("ZAN_CRASH_NO_UMA_CLOBBER"));
+  assert.ok(!winMetrics.includes("SetUploadConsent_ExportThunk(may_record_and_upload)"));
+
+  // PII scrubbing: SetActiveURL is a no-op, IsBoringSwitch filters sensitive flags first, and feature params are stripped.
+  const activeUrl = after(contentClient, "void ChromeContentClient::SetActiveURL(");
+  assert.doesNotMatch(activeUrl.split("\n}\n")[0], /url-chunk|top-origin/);
+  assert.match(activeUrl.split("\n}\n")[0], /\breturn;/);
+  const boring = after(crashKeys, "bool IsBoringSwitch(const std::string& flag) {");
+  inOrder(boring, "if (zan::IsSensitiveCrashFlag(flag)) {\n    return true;\n  }", "if (crash_keys::IsDefaultBoringSwitch(flag))");
+  assert.ok(crashKeys.includes("ZAN_CRASH_PII_STRIP_FEATURE_PARAMS"));
+  assert.ok(crashKeys.includes("zan::StripFeatureParams("));
+  assert.ok(!crashKeys.includes("SetFeaturesFromCommandLine(command_line);"));
+
+  // Local State pref defaults to true (opt-out) and sidebar syncs sentinel via GetCrashpadDatabasePath() + effective_upload consent.
+  assert.ok(browserPrefs.includes('registry->RegisterBooleanPref("zan.crash_reporting_enabled", true);'));
+  assert.ok(sidebar.includes('snap.Set("crashReportingEnabled",'));
+  assert.ok(sidebar.includes("kCrashReportingEnabledPref"));
+  assert.ok(sidebar.includes("crash_reporter::GetCrashpadDatabasePath()"));
+  assert.ok(sidebar.includes('"sentinel_sync_failed"'));
+  assert.ok(sidebar.includes("const bool effective_upload =\n      enabled && !IsCrashUploadDisabledInBrowserProcess() &&\n      !zan::ResolveCrashUploadUrl().empty();"));
+  assert.ok(sidebar.includes("crash_reporter::SetUploadConsent(effective_upload);"));
+  assert.ok(sidebar.includes("SetUploadConsent_ExportThunk(effective_upload);"));
+};
+
+test("Sentry Crashpad patches enforce URL resolution, opt-out consent, PII scrubbing, and Local State sync", () => {
+  assertSentryCrashpadContract(
+    postImage("chrome/app/chrome_crash_reporter_client.cc"),
+    postImage("chrome/app/chrome_crash_reporter_client_mac.mm"),
+    postImage("chrome/app/chrome_crash_reporter_client_win.cc"),
+    postImage("chrome/common/chrome_content_client.cc"),
+    postImage("chrome/common/crash_keys.cc"),
+    postImage("chrome/browser/prefs/browser_prefs.cc"),
+    postImage("chrome/installer/util/google_update_settings_posix.cc"),
+    postImage("chrome/browser/metrics/chrome_metrics_services_manager_client.cc"),
+    overlay("zan_invar_sidebar.cc"),
+  );
+});
+
+test("removing Crashpad PII scrubbing, unattended guard, or opt-out sentinel fails the contract", () => {
+  const macClient = postImage("chrome/app/chrome_crash_reporter_client.cc");
+  const macPolicyClient = postImage("chrome/app/chrome_crash_reporter_client_mac.mm");
+  const winClient = postImage("chrome/app/chrome_crash_reporter_client_win.cc");
+  const contentClient = postImage("chrome/common/chrome_content_client.cc");
+  const crashKeys = postImage("chrome/common/crash_keys.cc");
+  const browserPrefs = postImage("chrome/browser/prefs/browser_prefs.cc");
+  const posixMetrics = postImage("chrome/installer/util/google_update_settings_posix.cc");
+  const winMetrics = postImage("chrome/browser/metrics/chrome_metrics_services_manager_client.cc");
+  const sidebar = overlay("zan_invar_sidebar.cc");
+
+  assert.throws(
+    () => assertSentryCrashpadContract(macClient.replace("zan::HasCrashOptOutSentinel(crash_dir.value())", "false"), macPolicyClient, winClient, contentClient, crashKeys, browserPrefs, posixMetrics, winMetrics, sidebar),
+    assert.AssertionError,
+  );
+  assert.throws(
+    () => assertSentryCrashpadContract(macClient, macPolicyClient.replace("!metrics_reporting_enabled", "true"), winClient, contentClient, crashKeys, browserPrefs, posixMetrics, winMetrics, sidebar),
+    assert.AssertionError,
+  );
+  assert.throws(
+    () => assertSentryCrashpadContract(macClient, macPolicyClient, winClient.replace("!enforced_enabled", "true"), contentClient, crashKeys, browserPrefs, posixMetrics, winMetrics, sidebar),
+    assert.AssertionError,
+  );
+  assert.throws(
+    () => assertSentryCrashpadContract(macClient, macPolicyClient, winClient.replace("if (GetUploadUrl().empty() || IsRunningUnattended()) {\n    return false;\n  }", ""), contentClient, crashKeys, browserPrefs, posixMetrics, winMetrics, sidebar),
+    assert.AssertionError,
+  );
+  assert.throws(
+    () => assertSentryCrashpadContract(macClient, macPolicyClient, winClient, contentClient.replace("return;", 'active_url.Set("url-chunk");'), crashKeys, browserPrefs, posixMetrics, winMetrics, sidebar),
+    assert.AssertionError,
+  );
+  assert.throws(
+    () => assertSentryCrashpadContract(macClient, macPolicyClient, winClient, contentClient, crashKeys.replace("if (zan::IsSensitiveCrashFlag(flag)) {\n    return true;\n  }", ""), browserPrefs, posixMetrics, winMetrics, sidebar),
+    assert.AssertionError,
+  );
+  assert.throws(
+    () => assertSentryCrashpadContract(macClient, macPolicyClient, winClient, contentClient, crashKeys.replace("SetFeaturesFromCommandLine(sanitized_features);", "SetFeaturesFromCommandLine(command_line);"), browserPrefs, posixMetrics, winMetrics, sidebar),
+    assert.AssertionError,
+  );
+  assert.throws(
+    () => assertSentryCrashpadContract(macClient, macPolicyClient, winClient, contentClient, crashKeys, browserPrefs.replace("true);", "false);"), posixMetrics, winMetrics, sidebar),
+    assert.AssertionError,
+  );
+  assert.throws(
+    () => assertSentryCrashpadContract(macClient, macPolicyClient, winClient, contentClient, crashKeys, browserPrefs, posixMetrics + "\ncrash_reporter::SetUploadConsent(consented);", winMetrics, sidebar),
+    assert.AssertionError,
+  );
+  assert.throws(
+    () => assertSentryCrashpadContract(macClient, macPolicyClient, winClient, contentClient, crashKeys, browserPrefs, posixMetrics, winMetrics + "\nSetUploadConsent_ExportThunk(may_record_and_upload);", sidebar),
+    assert.AssertionError,
+  );
+  assert.throws(
+    () => assertSentryCrashpadContract(macClient, macPolicyClient, winClient, contentClient, crashKeys, browserPrefs, posixMetrics, winMetrics, sidebar.replace("effective_upload", "enabled")),
+    assert.AssertionError,
+  );
+});

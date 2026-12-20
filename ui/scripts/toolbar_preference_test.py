@@ -13,9 +13,11 @@ rpc = extract_slice(SRC, '  if (method == "setPref")', '  if (method == "setSide
 key = re.search(r'constexpr char kTopToolbarVisiblePref\[\] = "[^"]+";', SRC)
 
 HARNESS = r"""
+#include "zan_crash_config.h"
 #include "zan_little_zan_policy.h"
 """ + STD_INCLUDES + r"""#include <fstream>
 using std::string;
+using zan::kCrashReportingEnabledPref;
 using zan::kLittleZanExternalLinks;
 namespace base { struct Value { template<class T> explicit Value(T) {} }; }
 bool launch_hidden = true;
@@ -25,6 +27,7 @@ struct PrefService {
   string path;
   std::optional<bool> value;
   bool little_zan = false;
+  bool crash_reporting = true;
   std::map<void*, std::map<string, std::function<void()>>> observers;
   explicit PrefService(string path) : path(path) {
     bool saved;
@@ -32,19 +35,40 @@ struct PrefService {
   }
   const bool* GetUserPrefValue(const char* key) const { assert(string(key) == "zan.top_toolbar_visible"); return value ? &*value : nullptr; }
   bool GetBoolean(const char* key) const {
-    return string(key) == kLittleZanExternalLinks ? little_zan : value.value_or(false);
+    if (string(key) == kLittleZanExternalLinks) return little_zan;
+    if (string(key) == "zan.crash_reporting_enabled") return crash_reporting;
+    return value.value_or(false);
   }
   void SetBoolean(const char* key, bool visible) {
     if (string(key) == kLittleZanExternalLinks) {
       little_zan = visible;
+    } else if (string(key) == "zan.crash_reporting_enabled") {
+      crash_reporting = visible;
     } else {
       assert(string(key) == "zan.top_toolbar_visible");
       value = visible;
       std::ofstream(path) << visible;
     }
-    for (auto& [id, callbacks] : observers) callbacks.at(key)();
+    for (auto& [id, callbacks] : observers) {
+      auto it = callbacks.find(key);
+      if (it != callbacks.end()) it->second();
+    }
   }
 };
+struct BrowserProcessStub {
+  PrefService local_state_pref{""};
+  PrefService* local_state() { return &local_state_pref; }
+};
+BrowserProcessStub g_browser_process_instance;
+BrowserProcessStub* g_browser_process = &g_browser_process_instance;
+std::vector<bool> crash_reporting_applied;
+bool next_crash_sentinel_ok = true;
+bool ApplyCrashReportingPreference(bool enabled, bool /*force_sync*/ = false) {
+  crash_reporting_applied.push_back(enabled);
+  return next_crash_sentinel_ok;
+}
+int crash_reporting_synced = 0;
+void SyncCrashReportingFromLocalState() { ++crash_reporting_synced; }
 struct Profile {
   PrefService pref;
   bool regular = true;
@@ -78,11 +102,9 @@ struct Snapshot : std::map<string, bool> {
 };
 struct Params {
   bool value;
-  const string* FindString(const char*) {
-    static const string key = kLittleZanExternalLinks;
-    return &key;
-  }
-  std::optional<bool> FindBool(const char*) { return value; }
+  string pref_key = kLittleZanExternalLinks;
+  const string* FindString(const char*) const { return &pref_key; }
+  std::optional<bool> FindBool(const char*) const { return value; }
 };
 template<class T> struct WeakFactory { T* self; T* GetWeakPtr() { return self; } };
 namespace base {
@@ -103,6 +125,7 @@ class ZanInvarSidebar {
   Browser *browser_, *active_browser;
   PrefChangeRegistrar toolbar_pref_;
   PrefChangeRegistrar member_toolbar_pref_;
+  PrefChangeRegistrar local_state_pref_;
   WeakFactory<ZanInvarSidebar> weak_factory_{this};
   bool attached_to_host_view_ = false;
   Snapshot delivered;
@@ -111,21 +134,25 @@ class ZanInvarSidebar {
     Snapshot snap;
     Browser* host_bv = browser_;
     auto* prefs = TopToolbarPrefsFor(GetActiveBrowser()->GetProfile());
+    auto* local_state = g_browser_process ? g_browser_process->local_state() : nullptr;
     TOOLBAR_FIELDS
     return snap;
   }
   void PushSnapshot() { ++pushes; delivered = BuildSnapshot(); }
   void ScheduleCoalescedSnapshot() { PushSnapshot(); }
-  void Reply(int, int, bool ok, base::Value) { assert(ok); }
+  bool last_reply_ok = true;
+  bool expect_reply_ok = true;
+  void Reply(int, int, bool ok, base::Value) { last_reply_ok = ok; assert(ok == expect_reply_ok); }
   Browser* GetActiveBrowser() const { return active_browser; }
   void Start() { START_BINDING }
   void Switch(Profile* active_profile) { SWITCH_BINDING }
   void BindTopToolbarPreference(Profile*);
   void OnTopToolbarPreferenceChanged();
+  void OnCrashReportingPrefChanged() { ScheduleCoalescedSnapshot(); }
   bool TopToolbarPreferredVisible(BrowserWindowInterface*) const;
   void ApplyTopToolbarPreference();
-  void Set(bool visible, string method = "setTopToolbarVisible") {
-    Params params{visible};
+  void Set(bool visible, string method = "setTopToolbarVisible", string pref_key = kLittleZanExternalLinks) {
+    Params params{visible, std::move(pref_key)};
     int reply_surface_id = 0, req_id = 1;
     RPC
   }
@@ -246,6 +273,23 @@ int main(int argc, char** argv) {
     private_sidebar.Start();
     private_sidebar.Set(false);
     assert(!private_window.visible && !private_profile.pref.value.has_value());
+    // Crash reporting is a Local State pref and must work from Incognito/Guest windows too.
+    private_sidebar.Set(false, "setPref", kCrashReportingEnabledPref);
+    assert(!g_browser_process->local_state()->GetBoolean(kCrashReportingEnabledPref));
+    assert(!crash_reporting_applied.empty() && !crash_reporting_applied.back());
+    assert(!first.delivered.at("crashReportingEnabled"));
+    private_sidebar.Set(true, "setPref", kCrashReportingEnabledPref);
+    assert(g_browser_process->local_state()->GetBoolean(kCrashReportingEnabledPref));
+    assert(crash_reporting_applied.back());
+    assert(first.delivered.at("crashReportingEnabled"));
+    // If opt-out sentinel persistence fails while disabling, setPref must NOT silently reply ok=true.
+    next_crash_sentinel_ok = false;
+    private_sidebar.expect_reply_ok = false;
+    private_sidebar.Set(false, "setPref", kCrashReportingEnabledPref);
+    assert(!private_sidebar.last_reply_ok);
+    assert(g_browser_process->local_state()->GetBoolean(kCrashReportingEnabledPref));
+    next_crash_sentinel_ok = true;
+    private_sidebar.expect_reply_ok = true;
     // Shell failure uses only the existing per-window fallback.
     SetTopToolbarVisible(&other, true);
     assert(!b.pref.GetBoolean("zan.top_toolbar_visible"));
@@ -269,7 +313,7 @@ start = bind_call("bool ZanInvarSidebar::Init()", "bool ZanInvarSidebar::OnAdded
 # not deliver the new profile's fields to an already-open Settings panel.
 switch_method = method("OnActiveProfileChanged")
 switch = switch_method[switch_method.index("  BindTopToolbarPreference("):switch_method.rindex("}")]
-toolbar_fields = ("littleZanExternalLinks", "topToolbarVisible", "topToolbarPreferredVisible", "topToolbarRequiresOwnWindow")
+toolbar_fields = ("littleZanExternalLinks", "crashReportingEnabled", "topToolbarVisible", "topToolbarPreferredVisible", "topToolbarRequiresOwnWindow")
 fields = "\n".join(
     re.search(rf'^  snap\.Set\("{field}",[^;]+;', SRC, re.M).group()
     for field in toolbar_fields

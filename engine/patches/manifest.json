@@ -31,6 +31,16 @@
     "chrome/browser/downgrade/downgrade_manager_delegate_impl.cc",
     "content/browser/compositor/viz_process_transport_factory.cc",
     "content/browser/compositor/viz_process_transport_factory.h",
+    "chrome/app/chrome_crash_reporter_client.cc",
+    "chrome/app/chrome_crash_reporter_client.h",
+    "chrome/app/chrome_crash_reporter_client_mac.mm",
+    "chrome/app/chrome_crash_reporter_client_win.cc",
+    "chrome/app/chrome_crash_reporter_client_win.h",
+    "chrome/browser/metrics/chrome_metrics_services_manager_client.cc",
+    "chrome/browser/prefs/browser_prefs.cc",
+    "chrome/common/chrome_content_client.cc",
+    "chrome/common/crash_keys.cc",
+    "chrome/installer/util/google_update_settings_posix.cc",
     "chrome/browser/ui/startup/startup_browser_creator_impl.cc",
     "chrome/browser/ui/views/frame/BUILD.gn",
     "chrome/browser/ui/views/frame/browser_view.cc",
@@ -279,6 +289,37 @@
       ],
       "negativeTestIds": [
         "engine/scripts/patch-contracts.test.mjs#removing VizProcessTransportFactory re-entrancy or BindContextProvider hardware-accel guards fails the contract"
+      ]
+    },
+    {
+      "id": "sentry-crashpad-upload",
+      "sideEffect": "Route Crashpad uploads to zan-version.json or CHROME_CRASHPAD_SERVER_URL with Sentry annotations, opt-out sentinel/pref sync, CI immunity, and PII/URL scrubbing.",
+      "guardSymbol": "ResolveCrashUploadUrl",
+      "writes": {
+        "engine/patches/0001-startup-and-crash.patch": [
+          "chrome/app/chrome_crash_reporter_client.cc",
+          "chrome/app/chrome_crash_reporter_client.h",
+          "chrome/app/chrome_crash_reporter_client_mac.mm",
+          "chrome/app/chrome_crash_reporter_client_win.cc",
+          "chrome/app/chrome_crash_reporter_client_win.h",
+          "chrome/browser/metrics/chrome_metrics_services_manager_client.cc",
+          "chrome/browser/prefs/browser_prefs.cc",
+          "chrome/common/chrome_content_client.cc",
+          "chrome/common/crash_keys.cc",
+          "chrome/installer/util/google_update_settings_posix.cc"
+        ],
+        "engine/overlay": [
+          "chrome/browser/ui/zan/zan_crash_config.h",
+          "chrome/browser/ui/zan/zan_invar_sidebar.cc",
+          "chrome/browser/ui/zan/zan_invar_sidebar.h"
+        ]
+      },
+      "positiveTestIds": [
+        "engine/scripts/patch-contracts.test.mjs#Sentry Crashpad patches enforce URL resolution, opt-out consent, PII scrubbing, and Local State sync",
+        "ui/scripts/zan_crash_config_test.cc"
+      ],
+      "negativeTestIds": [
+        "engine/scripts/patch-contracts.test.mjs#removing Crashpad PII scrubbing, unattended guard, or opt-out sentinel fails the contract"
       ]
     }
   ]

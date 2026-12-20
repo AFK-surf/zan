@@ -261,6 +261,7 @@ source_set("zan") {
     "zan_context_menu_policy.h",
     "zan_context_menu_widget.cc",
     "zan_context_menu_widget.h",
+    "zan_crash_config.h",
     "zan_diag_abi.h",
     "zan_download_observer.cc",
     "zan_download_observer.h",
