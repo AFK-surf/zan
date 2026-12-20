@@ -267,17 +267,27 @@ int wmain(int argc, wchar_t **argv) {
   # tool as buildPionTool does (in place: it links no resources), which every package-win-sfx.mjs below packs with.
   $pionBuild = Join-Path $repoRoot "scripts\release\win-pion-build.mjs"
   $releaseTool = Join-Path $toolsBinDir "zan-release-tool.exe"
-  Wait-Builds @(
-    Start-Build "pion zan-release-tool" "node" @($pionBuild, "--tool", ".", $releaseTool) $repoRoot
-    Start-Build "chrome probe" $env:CC @("-O1", "-D_CRT_SECURE_NO_WARNINGS", "-D_WINSOCK_DEPRECATED_NO_WARNINGS", $probeSrc, "-o", $chromeBin, "-lshell32", "-ladvapi32") $work
-    Start-Build "pion launcher" "node" @($pionBuild, "launcher", "0.4.6", $launcherBin) $repoRoot
-    Start-Build "pion updater" "node" @($pionBuild, "updater", "0.4.6", $updaterBin) $repoRoot
-  )
+  # Refill the probe and launcher slots with the two machine stubs. Both
+  # sets of packages use the same setup/machine binary for a given version.
+  function Get-MachineStub([string]$ver) {
+    Join-Path $work "zan-setup-machine-$ver.exe"
+  }
+  function Start-MachineStub([string]$ver) {
+    Start-Build "pion setup/machine $ver" "node" @($pionBuild, "setup/machine", $ver, (Get-MachineStub $ver)) $repoRoot
+  }
+  $toolBuild = Start-Build "pion zan-release-tool" "node" @($pionBuild, "--tool", ".", $releaseTool) $repoRoot
+  $probeBuild = Start-Build "chrome probe" $env:CC @("-O1", "-D_CRT_SECURE_NO_WARNINGS", "-D_WINSOCK_DEPRECATED_NO_WARNINGS", $probeSrc, "-o", $chromeBin, "-lshell32", "-ladvapi32") $work
+  $launcherBuild = Start-Build "pion launcher" "node" @($pionBuild, "launcher", "0.4.6", $launcherBin) $repoRoot
+  $updaterBuild = Start-Build "pion updater" "node" @($pionBuild, "updater", "0.4.6", $updaterBin) $repoRoot
+  Wait-Builds @($probeBuild)
+  $stub46 = Start-MachineStub "0.4.6"
+  Wait-Builds @($launcherBuild)
+  $stub47 = Start-MachineStub "0.4.7"
+  Wait-Builds @($toolBuild, $updaterBuild, $stub46, $stub47)
   foreach ($bin in @($launcherBin, $updaterBin, $chromeBin, $releaseTool)) {
     Assert-True (Test-Path -LiteralPath $bin) "build: missing $bin"
   }
   $e2eVersions = @("0.4.6", "0.4.7", "0.4.8")
-  $machineStub = Join-Path $work "zan-setup-machine.exe"
 
   function New-Stage([string]$ver, [string]$lBin = "", [string]$uBin = "", [string]$suffix = "") {
     if (-not $lBin) { $lBin = $launcherBin }
@@ -302,7 +312,7 @@ int wmain(int argc, wchar_t **argv) {
   function Start-Setup([string]$ver, [string]$lBin = "", [string]$uBin = "", [string]$suffix = "") {
     $stage = New-Stage $ver $lBin $uBin $suffix
     $outExe = Get-SetupOut $ver $suffix
-    $b = Start-Build "package-win-sfx.mjs --scope machine $ver$suffix" "node" @((Join-Path $repoRoot "scripts\release\package-win-sfx.mjs"), "--src", $stage, "--version", $ver, "--out", $outExe, "--scope", "machine", "--packer", $releaseTool, "--skip-signing") $repoRoot
+    $b = Start-Build "package-win-sfx.mjs --scope machine $ver$suffix" "node" @((Join-Path $repoRoot "scripts\release\package-win-sfx.mjs"), "--src", $stage, "--version", $ver, "--out", $outExe, "--scope", "machine", "--packer", $releaseTool, "--stub", (Get-MachineStub $ver), "--skip-signing") $repoRoot
     $b.Out = $outExe
     return $b
   }
@@ -318,6 +328,8 @@ int wmain(int argc, wchar_t **argv) {
   # zan-updater first (its packages compile once), the other e2e binaries at most three at a time,
   # then the three bundles. It is this script's own build functions in a child pwsh, so the stage
   # directories (T17 reads stage-0.4.7-e2e and stage-0.4.8-e2e) and installer names are the same.
+  # Only the updater differs in the test-key build.
+  Copy-Item $launcherBin (Join-Path $work "ZanLauncher-e2e-0.4.6.exe")
   $e2ePipelineScript = Join-Path $work "e2e-pipeline.ps1"
   $e2ePipelineBody = @'
 . (Join-Path $repoRoot "scripts\release\win-pion-env.ps1")
@@ -336,8 +348,8 @@ try {
   $versions = @("0.4.6", "0.4.7", "0.4.8")
   Wait-Builds @(Start-E2eUpdater "0.4.6")
   Write-Step "zan-updater e2e 0.4.6"
-  Wait-Builds @($versions | ForEach-Object { Start-E2eLauncher $_ })
-  Write-Step "ZanLauncher e2e 0.4.6 0.4.7 0.4.8"
+  Wait-Builds @((Start-E2eLauncher "0.4.7"), (Start-E2eLauncher "0.4.8"), (Start-MachineStub "0.4.8"))
+  Write-Step "ZanLauncher e2e 0.4.7 0.4.8 and machine stub 0.4.8"
   Wait-Builds @((Start-E2eUpdater "0.4.7"), (Start-E2eUpdater "0.4.8"))
   Write-Step "zan-updater e2e 0.4.7 0.4.8"
   Wait-Builds @($versions | ForEach-Object { Start-Setup $_ (Join-Path $work "ZanLauncher-e2e-$_.exe") (Join-Path $work "zan-updater-e2e-$_.exe") "-e2e" })
@@ -357,7 +369,7 @@ try {
     'param([string]$work, [string]$repoRoot, [string]$chromeBin, [string]$releaseTool)'
     '$ErrorActionPreference = "Stop"'
     '$buildProcs = @()'
-    @("Start-Build", "Wait-Builds", "New-Stage", "Get-SetupOut", "Start-Setup") | ForEach-Object {
+    @("Start-Build", "Wait-Builds", "Get-MachineStub", "Start-MachineStub", "New-Stage", "Get-SetupOut", "Start-Setup") | ForEach-Object {
       (Get-Command $_ -CommandType Function).ScriptBlock.Ast.Extent.Text
     }
     $e2ePipelineBody
@@ -739,9 +751,6 @@ if (-not (Test-Path `$probePath)) { throw "Standard-user chrome-probe.json not w
     $e2eSetups[$v] = Get-SetupOut $v "-e2e"
     Assert-True (Test-Path -LiteralPath $e2eSetups[$v]) "e2e pipeline: missing $($e2eSetups[$v])"
   }
-  # T14's machine-scope stub builds behind T12 and T13.
-  $bMachineStub = Start-Build "T14: pion setup/machine" "node" @($pionBuild, "setup/machine", "0.4.8", $machineStub) $repoRoot
-
   $rc = Invoke-Setup $e2eSetups["0.4.6"] "/S"
   Assert-Eq $rc 0 "T12: install 0.4.6 e2e bundle"
   $rootUpdater = Join-Path $installDir "zan-updater.exe"
@@ -1261,7 +1270,8 @@ if ($LASTEXITCODE -ne 5) { throw 'delete was not denied' }
 
   # T14: Authenticode-signed SFX (self-signed certificate, signtool): the installer reads its payload back
   # behind the certificate table and installs the separately signed Uninstall.exe it carries.
-  Wait-Builds @($bMachineStub)
+  # As before, both signed fixtures use the 0.4.8 stub. Sign only copies.
+  $machineStub = Get-MachineStub "0.4.8"
   $signCert = New-SelfSignedCertificate -Type CodeSigningCert -Subject "CN=Zan CI Test Signing" -CertStoreLocation Cert:\CurrentUser\My -NotAfter (Get-Date).AddDays(1)
   $signtool = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\signtool.exe" | Sort-Object FullName | Select-Object -Last 1
   Assert-True ($null -ne $signtool) "T14: signtool.exe not found"
