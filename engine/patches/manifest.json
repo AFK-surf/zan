@@ -28,6 +28,7 @@
     "chrome/browser/app_controller_mac.mm",
     "ui/shell_dialogs/base_shell_dialog_win.cc",
     "ui/shell_dialogs/select_file_dialog_win.cc",
+    "chrome/browser/downgrade/downgrade_manager_delegate_impl.cc",
     "chrome/browser/ui/startup/startup_browser_creator_impl.cc",
     "chrome/browser/ui/views/frame/BUILD.gn",
     "chrome/browser/ui/views/frame/browser_view.cc",
