@@ -13,10 +13,15 @@ import psutil
 WIND_DOWN = 2
 
 
-def environment(profile):
+def environment(profile, *, disable_crash_upload=True):
     database = profile.resolve() / "Crashpad"
     database.mkdir(exist_ok=True)
-    return {**os.environ, "BREAKPAD_DUMP_LOCATION": str(database)}
+    env = {**os.environ, "BREAKPAD_DUMP_LOCATION": str(database)}
+    if disable_crash_upload:
+        env["ZAN_DISABLE_CRASH_UPLOAD"] = "1"
+    else:
+        env.pop("ZAN_DISABLE_CRASH_UPLOAD", None)
+    return env
 
 
 def no_dumps(profile):

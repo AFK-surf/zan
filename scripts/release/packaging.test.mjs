@@ -22,11 +22,16 @@ import {
   MAC_APP_ICON_NAME,
   MAC_APP_ICON_PATH,
   PACKAGE_STAGES,
+  compileMacLauncher,
   installMacAppIcon,
   parseStageArgs,
 } from "./package-mac.mjs";
 import { CdpClient } from "../../engine/scripts/e2e-cdp-client.mjs";
 import { ensureMacAxHelper, selectSingleNativeWindow } from "../../engine/scripts/e2e-ax-helper.mjs";
+import {
+  buildZanVersionMetadata,
+  validateCrashUploadUrl,
+} from "./version-metadata.mjs";
 import {
   assertDistinctShots,
   assertExactNewTabTimeline,
@@ -35,6 +40,7 @@ import {
   assertValidBrowserVersion,
   assertValidProcessTreeMetrics,
   assertZeroZanUiSwitches,
+  buildChromiumSpawnEnv,
   buildLaunchArgs,
   captureWinProcessSnapshot,
   collectProcessTree,
@@ -1944,4 +1950,201 @@ test("gcp-win-release.mjs runs chrome/browser/ui/zan:zan preflight with -k 0 bef
   assert.ok(preflightIdx >= 0, `gcp-win-release.mjs must run "${preflightCmd}"`);
   assert.ok(fullIdx >= 0, `gcp-win-release.mjs must run "${fullCmd.trim()}"`);
   assert.ok(preflightIdx < fullIdx, "chrome/browser/ui/zan:zan preflight must run before full chrome compile");
+});
+
+test("version-metadata.mjs writes optional crashUploadUrl/crashEnvironment only when configured and validates URL strictly", () => {
+  // Dry-run / local build: empty crashUploadUrl omits both fields completely.
+  const dryMeta = buildZanVersionMetadata({
+    version: "0.5.12",
+    engineVersion: "0.5.12-m159.0.8154.113",
+    hostSource: "manifest",
+    platform: "darwin-arm64",
+    engineBuild: null,
+    crashUploadUrl: "",
+    crashEnvironment: "release",
+  });
+  assert.equal("crashUploadUrl" in dryMeta, false);
+  assert.equal("crashEnvironment" in dryMeta, false);
+
+  // Live release with valid HTTPS Sentry minidump URL writes both fields and defaults environment to "release".
+  const sentryUrl = "https://o12345.ingest.us.sentry.io/api/67890/minidump/?sentry_key=abc123";
+  const relMeta = buildZanVersionMetadata({
+    version: "0.5.12",
+    engineVersion: "0.5.12-m159.0.8154.113",
+    hostSource: "manifest",
+    platform: "win32-x64",
+    engineBuild: null,
+    crashUploadUrl: sentryUrl,
+  });
+  assert.equal(relMeta.crashUploadUrl, sentryUrl);
+  assert.equal(relMeta.crashEnvironment, "release");
+
+  // Local loopback test endpoints and trailing-slash-free /minidump are permitted and canonicalized.
+  assert.equal(
+    validateCrashUploadUrl("http://127.0.0.1:8123/api/1/minidump/"),
+    "http://127.0.0.1:8123/api/1/minidump/",
+  );
+  assert.equal(
+    validateCrashUploadUrl("http://localhost:9000/minidump?sentry_key=test"),
+    "http://localhost:9000/minidump?sentry_key=test",
+  );
+
+  // Invalid URLs (non-HTTPS remote, userinfo, fragment, trailing segment after /minidump/, missing /minidump/, malformed) are rejected.
+  assert.throws(() => validateCrashUploadUrl("http://sentry.example.com/api/1/minidump/"), /Invalid --crash-upload-url protocol/);
+  assert.throws(() => validateCrashUploadUrl("https://user:pass@sentry.example.com/api/1/minidump/"), /must not contain userinfo/);
+  assert.throws(() => validateCrashUploadUrl("https://sentry.example.com/api/1/minidump/#frag"), /must not contain a fragment/);
+  assert.throws(() => validateCrashUploadUrl("https://sentry.example.com/api/1/minidump/#"), /must not contain a fragment/);
+  assert.throws(() => validateCrashUploadUrl("https://sentry.example.com/api/1/minidump/other"), /must end with \/minidump\/ or \/minidump/);
+  assert.throws(() => validateCrashUploadUrl("https://sentry.example.com/api/1/store/"), /must end with \/minidump\/ or \/minidump/);
+  assert.throws(() => validateCrashUploadUrl("not a url"), /must be a valid URL/);
+
+  // package-win.mjs rejects invalid --crash-upload-url immediately before building/syncing.
+  const badWin = spawnSync(
+    process.execPath,
+    [path.join(scriptDir, "package-win.mjs"), "--crash-upload-url", "http://evil.example/api/1/minidump/", "--skip-build"],
+    { encoding: "utf8" },
+  );
+  assert.notEqual(badWin.status, 0);
+  assert.match(`${badWin.stdout}\n${badWin.stderr}`, /Invalid --crash-upload-url/);
+
+  if (process.platform === "darwin") {
+    const badMac = spawnSync(
+      process.execPath,
+      [path.join(scriptDir, "package-mac.mjs"), "--crash-upload-url", "https://sentry.example.com/api/1/envelope/", "--skip-build"],
+      { encoding: "utf8" },
+    );
+    assert.notEqual(badMac.status, 0);
+    assert.match(`${badMac.stdout}\n${badMac.stderr}`, /Invalid --crash-upload-url/);
+  }
+});
+
+test("release.yml wires Sentry crash config via env (reuse_run_id & tag safe), stages symbol artifacts, uploads only in publish-release, and disables crash upload in smoke/browser tests", () => {
+  const yml = fs.readFileSync(path.join(rootDir, ".github/workflows/release.yml"), "utf8");
+  const browserDesktopsYml = fs.readFileSync(path.join(rootDir, ".github/workflows/browser-desktops.yml"), "utf8");
+  const macJob = yml.slice(yml.indexOf("\n  macos-arm64:\n"), yml.indexOf("\n  windows-x64:\n"));
+  const winJob = yml.slice(yml.indexOf("\n  windows-x64:\n"), yml.indexOf("\n  browser-mac:\n"));
+  const pubJob = yml.slice(yml.indexOf("\n  publish-release:\n"));
+
+  const candidateGate = "inputs.publish_release == true || inputs.require_win_signing == true || startsWith(github.ref, 'refs/tags/')";
+
+  // Pass ZAN_SENTRY_MINIDUMP_URL via env (never CLI argv) and gate on signed release candidates / live releases / tags.
+  assert.equal(/^\s+ZAN_SENTRY_MINIDUMP_URL:/m.test(yml), false, "use ZAN_SENTRY_MINIDUMP_URL_SECRET so un-gated runs cannot inherit it");
+  assert.equal(yml.includes("--crash-upload-url"), false, "release.yml must pass ZAN_SENTRY_MINIDUMP_URL via env, not CLI argv");
+  const gatedSecretLine = `ZAN_SENTRY_MINIDUMP_URL_SECRET: \${{ (${candidateGate}) && secrets.ZAN_SENTRY_MINIDUMP_URL || '' }}`;
+  assert.ok(macJob.includes(gatedSecretLine), "macos-arm64 must gate ZAN_SENTRY_MINIDUMP_URL_SECRET on candidateGate");
+  assert.ok(macJob.includes("unset ZAN_SENTRY_MINIDUMP_URL ZAN_CRASH_ENVIRONMENT"));
+  assert.ok(macJob.includes('export ZAN_SENTRY_MINIDUMP_URL="${ZAN_SENTRY_MINIDUMP_URL_SECRET}"'));
+  assert.ok(macJob.includes("name: zan-debug-symbols-darwin-arm64-a${{ github.run_attempt }}"));
+  assert.equal(macJob.includes("sentry-cli"), false, "macos-arm64 must not upload symbols to Sentry directly");
+
+  assert.ok(winJob.includes(gatedSecretLine), "windows-x64 must gate ZAN_SENTRY_MINIDUMP_URL_SECRET on candidateGate");
+  assert.ok(winJob.includes("Remove-Item Env:ZAN_SENTRY_MINIDUMP_URL"));
+  assert.ok(winJob.includes('$env:ZAN_SENTRY_MINIDUMP_URL = $env:ZAN_SENTRY_MINIDUMP_URL_SECRET'));
+  assert.ok(winJob.includes("name: zan-debug-symbols-win32-x64-a${{ github.run_attempt }}"));
+  assert.equal(winJob.includes("sentry-cli"), false, "windows-x64 must not upload symbols to Sentry directly");
+
+  // Single unified Sentry symbol upload in publish-release, supporting both current run and reuse_run_id + attempt-pinned artifacts + pinned @sentry/cli.
+  const start = pubJob.indexOf("      - name: Upload debug symbols to Sentry\n");
+  assert.ok(start >= 0, "publish-release missing unified Upload debug symbols to Sentry step");
+  const next = pubJob.indexOf("\n      - ", start + 1);
+  const pubSymStep = pubJob.slice(start, next < 0 ? undefined : next);
+  assert.ok(pubSymStep.includes("inputs.publish_release == true || startsWith(github.ref, 'refs/tags/')"));
+  assert.ok(pubSymStep.includes("continue-on-error: true"));
+  assert.match(pubSymStep, /timeout-minutes: [1-9]\d*\n/);
+  assert.ok(pubSymStep.includes("SOURCE_RUN: ${{ needs.resolve-version.outputs.reuse_run_id || github.run_id }}"));
+  assert.ok(pubSymStep.includes("SOURCE_ATTEMPT: ${{ steps.reuse.outputs.attempt || github.run_attempt }}"));
+  assert.ok(pubSymStep.includes('ART="zan-debug-symbols-${PLAT}-a${SOURCE_ATTEMPT}"'));
+  assert.ok(pubSymStep.includes("gh api --paginate"));
+  assert.ok(pubSymStep.includes("::warning::failed to download symbol artifact"));
+  assert.ok(pubSymStep.includes('SENTRY_CLI_VERSION="4.9.0"') && pubSymStep.includes('"@sentry/cli@${SENTRY_CLI_VERSION}"'), "must pin exact @sentry/cli version");
+  assert.ok(pubSymStep.includes('"${SENTRY_CLI_BIN}" releases new "zan@${VER}"'));
+
+  // Smoke & real browser tests disable crash uploads via ZAN_DISABLE_CRASH_UPLOAD=1 (zero Chromium visual side effects).
+  assert.ok(winJob.includes('ZAN_DISABLE_CRASH_UPLOAD: "1"'));
+  assert.ok(browserDesktopsYml.includes('ZAN_DISABLE_CRASH_UPLOAD: "1"'));
+
+  // macOS GPU/remote build scripts emit -gline-tables-only, write dSYM only when ZAN_DSYM_OUT_DIR is set, and strip debug info.
+  for (const rel of ["ui/scripts/build-mac-gpu.sh", "ui/scripts/build-mac-remote.sh"]) {
+    const script = fs.readFileSync(path.join(rootDir, rel), "utf8");
+    assert.ok(script.includes("-gline-tables-only"), `${rel} must pass -gline-tables-only`);
+    assert.ok(script.includes("ZAN_DSYM_OUT_DIR") && script.includes("dsymutil"), `${rel} must conditionally run dsymutil`);
+    assert.ok(script.includes('strip -S "$out"'), `${rel} must strip debug info from runtime dylib`);
+  }
+});
+
+test("macOS two-step compile produces matching-UUID non-empty DWARF line-table dSYMs with zero stray .dSYM next to binaries", () => {
+  if (process.platform !== "darwin") return;
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "zan-dsym-verify-"));
+  try {
+    const parseUuid = (targetPath) => {
+      const out = execFileSync("dwarfdump", ["--uuid", targetPath], { encoding: "utf8" });
+      const m = out.match(/UUID:\s+([0-9A-F-]+)\s+\(arm64\)/i);
+      assert.ok(m, `Expected arm64 UUID from dwarfdump for ${targetPath}, got:\n${out}`);
+      return m[1].toUpperCase();
+    };
+
+    // 1. ZanLauncher via compileMacLauncher
+    const launcherDir = path.join(tmp, "launcher-bin");
+    const launcherDsymDir = path.join(tmp, "launcher-dsyms");
+    fs.mkdirSync(launcherDir, { recursive: true });
+    const launcherOut = path.join(launcherDir, "ZanLauncher");
+    compileMacLauncher({
+      launcherSrc: path.join(scriptDir, "zan-launcher-mac.c"),
+      launcherOut,
+      dsymDir: launcherDsymDir,
+    });
+    assert.deepEqual(fs.readdirSync(launcherDir), ["ZanLauncher"], "must not leave stray .dSYM next to ZanLauncher");
+    const launcherDsym = path.join(launcherDsymDir, "ZanLauncher.dSYM");
+    assert.equal(fs.existsSync(launcherDsym), true);
+    assert.equal(parseUuid(launcherOut), parseUuid(launcherDsym), "ZanLauncher UUID must match ZanLauncher.dSYM");
+    const launcherLines = execFileSync("dwarfdump", ["--debug-line", launcherDsym], {
+      encoding: "utf8",
+      maxBuffer: 16 * 1024 * 1024,
+    });
+    assert.ok(launcherLines.includes("zan-launcher-mac.c"), "ZanLauncher.dSYM must contain non-empty DWARF line table for zan-launcher-mac.c");
+
+    // 2. libzan_invar_gpu.dylib via ui/scripts/build-mac-gpu.sh (when invar host headers are checked out)
+    if (fs.existsSync(path.join(rootDir, "ui/deps/invar/packages/host/remote/iv_metal.m"))) {
+      const gpuDir = path.join(tmp, "gpu-bin");
+      const gpuDsymDir = path.join(tmp, "gpu-dsyms");
+      const gpuOut = path.join(gpuDir, "libzan_invar_gpu.dylib");
+      execFileSync("bash", [path.join(rootDir, "ui/scripts/build-mac-gpu.sh"), gpuOut], {
+        cwd: rootDir,
+        env: { ...process.env, ZAN_DSYM_OUT_DIR: gpuDsymDir },
+        stdio: "pipe",
+      });
+      assert.deepEqual(fs.readdirSync(gpuDir), ["libzan_invar_gpu.dylib"], "must not leave stray .dSYM next to libzan_invar_gpu.dylib");
+      const gpuDsym = path.join(gpuDsymDir, "libzan_invar_gpu.dylib.dSYM");
+      assert.equal(fs.existsSync(gpuDsym), true);
+      assert.equal(parseUuid(gpuOut), parseUuid(gpuDsym), "libzan_invar_gpu.dylib UUID must match its .dSYM");
+      const gpuLines = execFileSync("dwarfdump", ["--debug-line", gpuDsym], {
+        encoding: "utf8",
+        maxBuffer: 16 * 1024 * 1024,
+      });
+      assert.ok(gpuLines.includes("zan_gpu.c"), "libzan_invar_gpu.dylib.dSYM must contain line table for zan_gpu.c");
+      assert.ok(gpuLines.includes("iv_metal.m"), "libzan_invar_gpu.dylib.dSYM must contain line table for iv_metal.m");
+    }
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("e2e-real-engine.mjs buildChromiumSpawnEnv enforces ZAN_DISABLE_CRASH_UPLOAD=1 without touching CHROME_HEADLESS and allows explicit override", () => {
+  const defEnv = buildChromiumSpawnEnv("run-1", "/tmp/zan-prof", { baseEnv: { PATH: "/usr/bin" } });
+  assert.equal(defEnv.ZAN_DISABLE_CRASH_UPLOAD, "1");
+  assert.equal("CHROME_HEADLESS" in defEnv, false, "must not inject CHROME_HEADLESS");
+  assert.equal(defEnv.BREAKPAD_DUMP_LOCATION, path.join("/tmp/zan-prof", "Crashpad"));
+  assert.equal(defEnv.ZAN_E2E_RUN_ID, "run-1");
+
+  const unsetEnv = buildChromiumSpawnEnv("run-2", "/tmp/zan-prof", {
+    baseEnv: { ZAN_DISABLE_CRASH_UPLOAD: "1" },
+    disableCrashUpload: false,
+  });
+  assert.equal("ZAN_DISABLE_CRASH_UPLOAD" in unsetEnv, false);
+
+  const nullEnv = buildChromiumSpawnEnv("run-3", "/tmp/zan-prof", {
+    baseEnv: { ZAN_DISABLE_CRASH_UPLOAD: "1" },
+    disableCrashUpload: null,
+  });
+  assert.equal("ZAN_DISABLE_CRASH_UPLOAD" in nullEnv, false);
 });

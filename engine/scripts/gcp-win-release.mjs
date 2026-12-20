@@ -14,7 +14,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { buildPionTool } from "../../scripts/release/win-pion-build.mjs";
 import { assertCleanZanEngineTree, readPatchSurface, shouldKeepDelta } from "./build-mac-host.mjs";
-import { recordFor } from "./engine-build-id.mjs";
+import { GN_PROFILES, recordFor } from "./engine-build-id.mjs";
 import { hashFile, uploadEngineFiles } from "./upload-engine-r2.mjs";
 import { compare, inventory, markdown } from "./verify-host-artifacts.mjs";
 
@@ -80,8 +80,14 @@ export function formatReuseDiskCommand(opts, diskName) {
   if (opts.deadlineMinutes && opts.deadlineMinutes !== defaultDeadline) {
     parts.push("--deadline-minutes", String(opts.deadlineMinutes));
   }
+  if (opts.gnProfile && opts.gnProfile !== "default") {
+    parts.push("--gn-profile", opts.gnProfile);
+  }
   if (opts.uploadR2) {
     parts.push("--upload-r2");
+  }
+  if (opts.uploadSymbols) {
+    parts.push("--upload-symbols");
   }
   if (opts.keepDiskOnFailure) {
     parts.push("--keep-disk-on-failure");
@@ -123,8 +129,10 @@ export function parseReleaseArgs(
     outDir: "",
     prevZip: "",
     prevEngineVersion: "",
+    gnProfile: "default",
     deadlineMinutes: null,
     uploadR2: false,
+    uploadSymbols: false,
     dryRun: false,
     cleanup: false,
     keepDiskOnFailure: false,
@@ -138,6 +146,7 @@ export function parseReleaseArgs(
     ["--out-dir", "outDir"],
     ["--prev-zip", "prevZip"],
     ["--prev-engine-version", "prevEngineVersion"],
+    ["--gn-profile", "gnProfile"],
     ["--deadline-minutes", "deadlineMinutes"],
     ["--reuse-disk", "reuseDisk"],
   ]);
@@ -145,6 +154,7 @@ export function parseReleaseArgs(
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === "--upload-r2") flags.uploadR2 = true;
+    else if (a === "--upload-symbols") flags.uploadSymbols = true;
     else if (a === "--dry-run") flags.dryRun = true;
     else if (a === "--cleanup") flags.cleanup = true;
     else if (a === "--keep-disk-on-failure") flags.keepDiskOnFailure = true;
@@ -178,6 +188,10 @@ export function parseReleaseArgs(
     reuseDisk = flags.reuseDisk;
   }
 
+  if (!GN_PROFILES.includes(flags.gnProfile)) {
+    throw new Error(`Unsupported --gn-profile "${flags.gnProfile}" (expected ${GN_PROFILES.join(" or ")})`);
+  }
+
   const rawDeadline = flags.deadlineMinutes !== null ? String(flags.deadlineMinutes) : String(config.maxRunMinutes || 40);
   if (!/^[1-9]\d*$/.test(rawDeadline)) {
     throw new Error(`Invalid --deadline-minutes: ${rawDeadline} (must be a positive integer)`);
@@ -206,8 +220,10 @@ export function parseReleaseArgs(
     outDir,
     prevZip,
     prevEngineVersion,
+    gnProfile: flags.gnProfile,
     deadlineMinutes,
     uploadR2: flags.uploadR2,
+    uploadSymbols: flags.uploadSymbols,
     dryRun: flags.dryRun,
     cleanup: flags.cleanup,
     keepDiskOnFailure: flags.keepDiskOnFailure,
@@ -222,8 +238,36 @@ export function renderVmStartupScript({
   expectedChromiumCommit,
   zanOwnedDirs,
   upstreamDirAdditions,
+  gnProfile = "default",
+  uploadSymbols = false,
 }) {
   const surfaceJson = JSON.stringify({ zanOwnedDirs, upstreamDirAdditions });
+  const packageSymbolsBlock = uploadSymbols
+    ? `
+phase "package_host_symbols"
+(
+  set +e
+  PDB_FILES=()
+  for pdb in chrome.dll.pdb chrome.exe.pdb chrome_elf.dll.pdb; do
+    if [ -f "$OUT/$pdb" ]; then
+      PDB_FILES+=("$pdb")
+    fi
+  done
+  if [ "\${#PDB_FILES[@]}" -eq 0 ]; then
+    echo "WARNING: no Windows PDB files found in $OUT (expected --gn-profile release); skipping symbol archive"
+  else
+    if tar -C "$OUT" -czf /tmp/host-symbols.tar.gz "\${PDB_FILES[@]}"; then
+      echo "Packaged \${#PDB_FILES[@]} Windows PDB symbol file(s) into /tmp/host-symbols.tar.gz ($(stat -c %s /tmp/host-symbols.tar.gz) bytes)"
+      if ! gcs_put /tmp/host-symbols.tar.gz "\${GCS_PREFIX}/\${RUN_ID}/host-symbols.tar.gz" "application/gzip"; then
+        echo "WARNING: failed to upload host-symbols.tar.gz to GCS (non-fatal; host.zip already uploaded)"
+      fi
+    else
+      echo "WARNING: failed to archive Windows PDB files (non-fatal; host.zip already uploaded)"
+    fi
+  fi
+) || echo "WARNING: optional package_host_symbols failed (non-fatal; host.zip already uploaded)"
+`
+    : "";
   return `#!/usr/bin/env bash
 set -euo pipefail
 
@@ -428,7 +472,7 @@ print(f"Incremental mtime preservation: preserved={preserved} changed={changed}"
 PY
 
 NODE_BIN="/b/c/src/third_party/node/linux/node-linux-x64/bin/node"
-"$NODE_BIN" /b/zan/engine/scripts/gen-args.mjs win /tmp/zan-args.gn --force
+"$NODE_BIN" /b/zan/engine/scripts/gen-args.mjs win /tmp/zan-args.gn --profile ${JSON.stringify(gnProfile)} --force
 NEW_ARGS_SHA=$(sha256sum /tmp/zan-args.gn | awk '{print $1}')
 OLD_ARGS_SHA=""
 if [ -f /b/c/src/out/Release/args.gn ]; then
@@ -507,8 +551,8 @@ HOST_SHA=$(sha256sum /tmp/host.zip | awk '{print $1}')
 HOST_BYTES=$(stat -c %s /tmp/host.zip)
 echo "HOST_ZIP_SHA256=$HOST_SHA HOST_BYTES=$HOST_BYTES"
 gcs_put /tmp/host.zip "\${GCS_PREFIX}/\${RUN_ID}/host.zip" "application/zip"
-
 OK="true"
+${packageSymbolsBlock}
 phase "complete"
 `;
 }
@@ -541,11 +585,18 @@ function sleepMs(ms) {
   Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 }
 
-function retryGcloud(args, { run = execFileSync, attempts = 6, delayMs = 4000, sleep = sleepMs, allowNotFound = false } = {}) {
+function stripSentryToken(env = process.env) {
+  const clean = { ...env };
+  delete clean.SENTRY_AUTH_TOKEN;
+  return clean;
+}
+
+function retryGcloud(args, { run = execFileSync, attempts = 6, delayMs = 4000, sleep = sleepMs, allowNotFound = false, env = process.env } = {}) {
+  const cleanEnv = stripSentryToken(env);
   let lastErr;
   for (let i = 1; i <= attempts; i++) {
     try {
-      return run("gcloud", args, { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+      return run("gcloud", args, { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], env: cleanEnv });
     } catch (err) {
       const msg = `${err.stdout || ""}\n${err.stderr || ""}\n${err.message || ""}`;
       if (allowNotFound && /was not found|NOT_FOUND|matched no objects/i.test(msg)) return "";
@@ -556,12 +607,12 @@ function retryGcloud(args, { run = execFileSync, attempts = 6, delayMs = 4000, s
   throw lastErr;
 }
 
-export function cleanupGcpResources(opts, { run = execFileSync, log = console.log, sleep = sleepMs, keepDisk = false } = {}) {
+export function cleanupGcpResources(opts, { run = execFileSync, log = console.log, sleep = sleepMs, keepDisk = false, env = process.env } = {}) {
   const { config, runId, outDir } = opts;
   const names = resourceNames(config, runId);
   const diskName = opts.reuseDisk || names.bootDisk;
   const preserveDisk = Boolean(keepDisk && !opts.cleanup);
-  const delOpts = { run, attempts: 6, delayMs: 4000, sleep, allowNotFound: true };
+  const delOpts = { run, attempts: 6, delayMs: 4000, sleep, allowNotFound: true, env: stripSentryToken(env) };
 
   const routerMark = path.join(outDir, `.created-router-${names.safeId}`);
   const natMark = path.join(outDir, `.created-nat-${names.safeId}`);
@@ -647,7 +698,7 @@ export async function finalizeWinHostArtifacts(
     fetchImpl = fetch,
     computeTreeSha256 = (dir) => defaultComputeWinTreeSha256(dir, run),
     buildDelta = null,
-    buildRecordFn = (sha256) => recordFor(opts.repoDir, resolvedSha, PLATFORM, sha256, "receipt"),
+    buildRecordFn = (sha256) => recordFor(opts.repoDir, resolvedSha, PLATFORM, sha256, "receipt", opts.gnProfile || "default"),
     uploadFn = uploadEngineFiles,
     env = process.env,
   } = {},
@@ -668,7 +719,7 @@ export async function finalizeWinHostArtifacts(
       prevZipPath = dest;
     }
 
-    const id = { platform: PLATFORM, role: "host", profile: "default" };
+    const id = { platform: PLATFORM, role: "host", profile: opts.gnProfile || "default" };
     const candInv = inventory(zipPath, id);
     const baseInv = prevZipPath ? inventory(prevZipPath, id) : candInv;
     const report = compare(candInv, baseInv);
@@ -770,8 +821,9 @@ export async function runWinRelease(
   { run = execFileSync, log = console.log, sleep = sleepMs, fetchImpl = fetch, env = process.env } = {},
 ) {
   const startMs = Date.now();
+  const cleanEnv = stripSentryToken(env);
   if (opts.cleanup) {
-    const res = cleanupGcpResources(opts, { run, log, sleep });
+    const res = cleanupGcpResources(opts, { run, log, sleep, env: cleanEnv });
     if (res.errors.length > 0) throw new Error(`GCP cleanup failed: ${res.errors.join("; ")}`);
     return res;
   }
@@ -786,6 +838,9 @@ export async function runWinRelease(
   const surface = readPatchSurface(opts.repoDir);
   const names = resourceNames(opts.config, opts.runId);
   const diskName = opts.reuseDisk || names.bootDisk;
+  const sentryOrg = (env.SENTRY_ORG || "").trim();
+  const sentryProject = (env.SENTRY_PROJECT || "").trim();
+  const sentryAuthToken = (env.SENTRY_AUTH_TOKEN || "").trim();
   const startupScript = renderVmStartupScript({
     gcsBucket: opts.config.gcsBucket,
     gcsPrefix: opts.config.gcsPrefix,
@@ -793,6 +848,8 @@ export async function runWinRelease(
     expectedChromiumCommit: opts.expectedChromiumCommit,
     zanOwnedDirs: surface.zanOwnedDirs,
     upstreamDirAdditions: surface.upstreamDirAdditions,
+    gnProfile: opts.gnProfile,
+    uploadSymbols: opts.uploadSymbols,
   });
   validateBashSyntax(startupScript, run);
 
@@ -807,6 +864,7 @@ export async function runWinRelease(
     engineVersion: opts.engineVersion,
     chromiumVersion: opts.chromiumVersion,
     expectedChromiumCommit: opts.expectedChromiumCommit,
+    gnProfile: opts.gnProfile,
     resolvedSha,
     runId: names.safeId,
     vm: names.vm,
@@ -820,6 +878,7 @@ export async function runWinRelease(
     prevEngineVersion: opts.prevEngineVersion || null,
     deadlineMinutes: opts.deadlineMinutes,
     uploadR2: opts.uploadR2,
+    uploadSymbols: opts.uploadSymbols,
     zanOwnedDirs: surface.zanOwnedDirs,
     upstreamDirAdditions: surface.upstreamDirAdditions,
     startupScriptSyntaxOk: true,
@@ -837,6 +896,18 @@ export async function runWinRelease(
       throw new Error("--upload-r2 requires CLOUDFLARE_ACCOUNT_ID and ZAN_ENGINE_CF_API_TOKEN (or CLOUDFLARE_API_TOKEN)");
     }
   }
+  if (opts.uploadSymbols) {
+    const missing = [
+      ["SENTRY_AUTH_TOKEN", sentryAuthToken],
+      ["SENTRY_ORG", sentryOrg],
+      ["SENTRY_PROJECT", sentryProject],
+    ]
+      .filter(([, v]) => !v)
+      .map(([k]) => k);
+    if (missing.length > 0) {
+      throw new Error(`--upload-symbols requires ${missing.join(", ")} in the environment`);
+    }
+  }
 
   fs.mkdirSync(opts.outDir, { recursive: true });
   const stage = fs.mkdtempSync(path.join(os.tmpdir(), "zan-gcp-win-release-"));
@@ -848,27 +919,27 @@ export async function runWinRelease(
   let primaryErr = null;
   let diskReadyOnGcp = Boolean(opts.reuseDisk);
   try {
-    run("git", ["-C", opts.repoDir, "archive", "--format=tar.gz", "-o", tarPath, resolvedSha, "--", "engine", "engine-manifest.json"]);
+    run("git", ["-C", opts.repoDir, "archive", "--format=tar.gz", "-o", tarPath, resolvedSha, "--", "engine", "engine-manifest.json"], { env: cleanEnv });
     const { sha256: zanTarSha, size: zanTarSize } = hashFile(tarPath);
     log(`Archive ${resolvedSha.slice(0, 12)} (${zanTarSize} bytes, sha256=${zanTarSha})`);
-    retryGcloud(["storage", "cp", tarPath, `${names.gcsUri}/zan.tar.gz`], { run, sleep });
+    retryGcloud(["storage", "cp", tarPath, `${names.gcsUri}/zan.tar.gz`], { run, sleep, env: cleanEnv });
 
     // Ensure temporary Cloud Router + NAT on the build VPC; mark only resources created by this run.
     try {
-      run("gcloud", ["compute", "routers", "describe", config.router, `--region=${config.region}`, `--project=${config.project}`], { stdio: "ignore" });
+      run("gcloud", ["compute", "routers", "describe", config.router, `--region=${config.region}`, `--project=${config.project}`], { stdio: "ignore", env: cleanEnv });
     } catch {
       retryGcloud(
         ["compute", "routers", "create", config.router, `--network=${config.vpc}`, `--region=${config.region}`, `--project=${config.project}`, "--quiet"],
-        { run, sleep },
+        { run, sleep, env: cleanEnv },
       );
       fs.writeFileSync(path.join(opts.outDir, `.created-router-${names.safeId}`), "", "utf8");
     }
     try {
-      run("gcloud", ["compute", "routers", "nats", "describe", config.nat, `--router=${config.router}`, `--region=${config.region}`, `--project=${config.project}`], { stdio: "ignore" });
+      run("gcloud", ["compute", "routers", "nats", "describe", config.nat, `--router=${config.router}`, `--region=${config.region}`, `--project=${config.project}`], { stdio: "ignore", env: cleanEnv });
     } catch {
       retryGcloud(
         ["compute", "routers", "nats", "create", config.nat, `--router=${config.router}`, `--region=${config.region}`, "--auto-allocate-nat-external-ips", "--nat-all-subnet-ip-ranges", `--project=${config.project}`, "--quiet"],
-        { run, sleep },
+        { run, sleep, env: cleanEnv },
       );
       fs.writeFileSync(path.join(opts.outDir, `.created-nat-${names.safeId}`), "", "utf8");
     }
@@ -879,7 +950,7 @@ export async function runWinRelease(
     } else {
       retryGcloud(
         ["compute", "disks", "create", diskName, `--project=${config.project}`, `--zone=${config.zone}`, `--source-snapshot=projects/${config.project}/global/snapshots/${config.snapshot}`, `--type=${config.diskType}`, `--size=${config.diskSizeGb}GB`, "--labels=zan-ci=true,zan-purpose=win-host-release", "--quiet"],
-        { run, sleep },
+        { run, sleep, env: cleanEnv },
       );
       diskReadyOnGcp = true;
     }
@@ -887,7 +958,7 @@ export async function runWinRelease(
       const st = run(
         "gcloud",
         ["compute", "disks", "describe", diskName, `--zone=${config.zone}`, `--project=${config.project}`, "--format=value(status)"],
-        { encoding: "utf8" },
+        { encoding: "utf8", env: cleanEnv },
       ).trim();
       if (st === "READY") break;
       if (i === 119) throw new Error(`Disk ${diskName} did not reach READY (status=${st})`);
@@ -921,7 +992,7 @@ export async function runWinRelease(
               "--labels=zan-ci=true,zan-purpose=win-host-release",
               "--quiet",
             ],
-            { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] },
+            { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], env: cleanEnv },
           );
           log(`VM created: ${names.vm} (${mtype}, SPOT)`);
           created = true;
@@ -948,17 +1019,17 @@ export async function runWinRelease(
     while (Date.now() < deadlineMs) {
       sleep(20000);
       try {
-        run("gcloud", ["storage", "ls", `${names.gcsUri}/RESULT.json`], { stdio: "ignore" });
-        retryGcloud(["storage", "cp", `${names.gcsUri}/RESULT.json`, resultLocal], { run, sleep });
+        run("gcloud", ["storage", "ls", `${names.gcsUri}/RESULT.json`], { stdio: "ignore", env: cleanEnv });
+        retryGcloud(["storage", "cp", `${names.gcsUri}/RESULT.json`, resultLocal], { run, sleep, env: cleanEnv });
         try {
-          retryGcloud(["storage", "cp", `${names.gcsUri}/build.log`, logLocal], { run, sleep, attempts: 3 });
+          retryGcloud(["storage", "cp", `${names.gcsUri}/build.log`, logLocal], { run, sleep, attempts: 3, env: cleanEnv });
         } catch {}
         result = JSON.parse(fs.readFileSync(resultLocal, "utf8"));
         break;
       } catch {}
 
       try {
-        const st = run("gcloud", ["storage", "cat", `${names.gcsUri}/status.json`], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
+        const st = run("gcloud", ["storage", "cat", `${names.gcsUri}/status.json`], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], env: cleanEnv }).trim();
         if (st && st !== lastStatus) {
           log(`STATUS: ${st}`);
           lastStatus = st;
@@ -970,7 +1041,7 @@ export async function runWinRelease(
         vmState = run(
           "gcloud",
           ["compute", "instances", "describe", names.vm, `--zone=${config.zone}`, `--project=${config.project}`, "--format=value(status)"],
-          { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] },
+          { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], env: cleanEnv },
         ).trim();
       } catch (err) {
         const msg = `${err.stdout || ""}\n${err.stderr || ""}\n${err.message || ""}`;
@@ -979,10 +1050,10 @@ export async function runWinRelease(
       if (vmState === "TERMINATED" || vmState === "STOPPED" || vmState === "DELETED") {
         sleep(15000);
         try {
-          retryGcloud(["storage", "cp", `${names.gcsUri}/build.log`, logLocal], { run, sleep, attempts: 2 });
+          retryGcloud(["storage", "cp", `${names.gcsUri}/build.log`, logLocal], { run, sleep, attempts: 2, env: cleanEnv });
         } catch {}
         try {
-          retryGcloud(["storage", "cp", `${names.gcsUri}/RESULT.json`, resultLocal], { run, sleep, attempts: 2 });
+          retryGcloud(["storage", "cp", `${names.gcsUri}/RESULT.json`, resultLocal], { run, sleep, attempts: 2, env: cleanEnv });
           result = JSON.parse(fs.readFileSync(resultLocal, "utf8"));
         } catch {}
         if (!result && vmState === "DELETED") {
@@ -996,20 +1067,71 @@ export async function runWinRelease(
       throw new Error(`GCP Windows host build failed: ${JSON.stringify(result)}`);
     }
 
-    retryGcloud(["storage", "cp", `${names.gcsUri}/host.zip`, zipFinal], { run, sleep });
+    retryGcloud(["storage", "cp", `${names.gcsUri}/host.zip`, zipFinal], { run, sleep, env: cleanEnv });
     const { sha256, size } = hashFile(zipFinal);
     if (sha256 !== result.hostSha256 || size !== result.hostBytes) {
       throw new Error(`Downloaded host.zip mismatch: got sha=${sha256} bytes=${size}, expected sha=${result.hostSha256} bytes=${result.hostBytes}`);
     }
 
-    return await finalizeWinHostArtifacts(opts, { zipPath: zipFinal, resolvedSha, run, log, fetchImpl, env });
+    let symbolsUploaded = false;
+    if (opts.uploadSymbols) {
+      const redact = (text) => (sentryAuthToken ? String(text || "").split(sentryAuthToken).join("***") : String(text || ""));
+      const symbolsStage = fs.mkdtempSync(path.join(os.tmpdir(), "zan-win-symbols-"));
+      try {
+        fs.chmodSync(symbolsStage, 0o700);
+        const symTar = path.join(symbolsStage, "host-symbols.tar.gz");
+        let hasSymbolsArchive = false;
+        try {
+          run("gcloud", ["storage", "ls", `${names.gcsUri}/host-symbols.tar.gz`], { stdio: "ignore", env: cleanEnv });
+          hasSymbolsArchive = true;
+        } catch {}
+        if (!hasSymbolsArchive) {
+          log("WARNING: no host-symbols.tar.gz produced on VM (expected --gn-profile release); skipping local Sentry symbol upload");
+        } else {
+          retryGcloud(["storage", "cp", `${names.gcsUri}/host-symbols.tar.gz`, symTar], { run, sleep, env: cleanEnv });
+          const extractDir = path.join(symbolsStage, "pdb");
+          fs.mkdirSync(extractDir, { recursive: true, mode: 0o700 });
+          run("tar", ["-xzf", symTar, "-C", extractDir], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], env: cleanEnv });
+          const pdbs = fs
+            .readdirSync(extractDir)
+            .filter((n) => n.endsWith(".pdb"))
+            .sort()
+            .map((n) => path.join(extractDir, n));
+          if (pdbs.length === 0) {
+            log("WARNING: host-symbols.tar.gz contained no .pdb files; skipping local Sentry symbol upload");
+          } else {
+            log(`Uploading ${pdbs.length} Windows PDB symbol file(s) locally to Sentry (${sentryOrg}/${sentryProject})...`);
+            const out = run("sentry-cli", ["debug-files", "upload", ...pdbs], {
+              encoding: "utf8",
+              stdio: ["ignore", "pipe", "pipe"],
+              env: {
+                ...cleanEnv,
+                SENTRY_AUTH_TOKEN: sentryAuthToken,
+                SENTRY_ORG: sentryOrg,
+                SENTRY_PROJECT: sentryProject,
+              },
+            });
+            if (out && String(out).trim()) log(redact(String(out).trim()));
+            symbolsUploaded = true;
+          }
+        }
+      } catch (err) {
+        const detail = `${err?.message || err}\n${err?.stdout || ""}\n${err?.stderr || ""}`.trim();
+        log(`WARNING: optional Windows symbol upload failed (non-fatal; host zip still published): ${redact(detail)}`);
+      } finally {
+        fs.rmSync(symbolsStage, { recursive: true, force: true });
+      }
+    }
+
+    const finalized = await finalizeWinHostArtifacts(opts, { zipPath: zipFinal, resolvedSha, run, log, fetchImpl, env: cleanEnv });
+    return { ...finalized, symbolsUploaded };
   } catch (err) {
     primaryErr = err;
     throw err;
   } finally {
     fs.rmSync(stage, { recursive: true, force: true });
     const keepDisk = Boolean(primaryErr && diskReadyOnGcp && (opts.keepDiskOnFailure || opts.reuseDisk));
-    const cleanupRes = cleanupGcpResources(opts, { run, log, sleep, keepDisk });
+    const cleanupRes = cleanupGcpResources(opts, { run, log, sleep, keepDisk, env: cleanEnv });
     if (cleanupRes.errors.length > 0) {
       const msg = `GCP cleanup failed: ${cleanupRes.errors.join("; ")}`;
       if (primaryErr) log(`ERROR: ${msg}`);

@@ -20,6 +20,7 @@ import {
   runMacHostBuild,
   shouldKeepDelta,
   snapshotTreeFiles,
+  validateSentrySymbolEnv,
 } from "./build-mac-host.mjs";
 
 const repoDir = path.resolve(path.dirname(new URL(import.meta.url).pathname), "..", "..");
@@ -625,4 +626,132 @@ test("runMacHostBuild wraps non-dry-run builds with zan-chromium-lock unless alr
     "",
     "non-executable zan-chromium-lock must be ignored",
   );
+});
+
+test("build-mac-host --upload-symbols parses, forwards through lock re-entry, validates env, and uploads out/Release/*.dSYM without leaking tokens", (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "zan-mac-symbols-test-"));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+
+  const defaultOpts = parseBuildArgs([], { repoDir, env: {}, homeDir: tmp, cpuCount: 4, existsSync: () => false });
+  assert.equal(defaultOpts.uploadSymbols, false);
+
+  const symOpts = parseBuildArgs(["--gn-profile", "release", "--upload-symbols", "--dry-run"], {
+    repoDir,
+    env: {},
+    homeDir: tmp,
+    cpuCount: 4,
+    existsSync: () => false,
+  });
+  assert.equal(symOpts.gnProfile, "release");
+  assert.equal(symOpts.uploadSymbols, true);
+  assert.ok(buildLockedReenterArgs(symOpts).includes("--upload-symbols"));
+
+  const dryRes = runMacHostBuild(symOpts, { run: () => { throw new Error("dry-run must not run"); }, log: () => {}, env: {} });
+  assert.equal(dryRes.dryRun, true);
+  assert.equal(dryRes.plan.uploadSymbols, true);
+  assert.ok(dryRes.plan.steps.some((s) => s.includes("sentry-cli debug-files upload out/Release/*.dSYM")));
+
+  assert.throws(
+    () => validateSentrySymbolEnv({ SENTRY_ORG: "afk", SENTRY_PROJECT: "zan" }),
+    /--upload-symbols requires SENTRY_AUTH_TOKEN/,
+  );
+  assert.throws(
+    () => validateSentrySymbolEnv({ SENTRY_AUTH_TOKEN: "tok" }),
+    /--upload-symbols requires SENTRY_ORG, SENTRY_PROJECT/,
+  );
+
+  // Non-dry-run missing Sentry env fails fast before invoking git/build.
+  const failOpts = parseBuildArgs(["--upload-symbols", "--skip-compile"], {
+    repoDir,
+    env: {},
+    homeDir: tmp,
+    cpuCount: 4,
+    existsSync: () => false,
+  });
+  assert.throws(
+    () => runMacHostBuild(failOpts, { run: () => { throw new Error("must fail before running commands"); }, log: () => {}, env: {} }),
+    /--upload-symbols requires SENTRY_AUTH_TOKEN, SENTRY_ORG, SENTRY_PROJECT/,
+  );
+
+  // Full skip-compile flow with fake out/Release/*.dSYM invokes sentry-cli and redacts token on failure.
+  const ver = fs.readFileSync(path.join(repoDir, "engine", "VERSION"), "utf8").trim();
+  const chromiumSrc = path.join(tmp, "chromium", "src");
+  const releaseDir = path.join(chromiumSrc, "out", "Release");
+  const appDir = path.join(releaseDir, "Chromium.app");
+  const fwDir = path.join(appDir, "Contents", "Frameworks", "Chromium Framework.framework", "Versions", ver);
+  fs.mkdirSync(path.join(appDir, "Contents", "MacOS"), { recursive: true });
+  fs.mkdirSync(fwDir, { recursive: true });
+  const writeExec = (p) => {
+    fs.mkdirSync(path.dirname(p), { recursive: true });
+    fs.writeFileSync(p, "bin");
+    fs.chmodSync(p, 0o755);
+  };
+  writeExec(path.join(appDir, "Contents", "MacOS", "Chromium"));
+  writeExec(path.join(fwDir, "Chromium Framework"));
+  for (const h of ["Chromium Helper", "Chromium Helper (GPU)", "Chromium Helper (Renderer)", "Chromium Helper (Alerts)"]) {
+    writeExec(path.join(fwDir, "Helpers", `${h}.app`, "Contents", "MacOS", h));
+  }
+  fs.writeFileSync(path.join(releaseDir, "args.gn"), "enable_stripping = true\n");
+  const dsymBundle = path.join(releaseDir, "Chromium Framework.dSYM");
+  fs.mkdirSync(dsymBundle, { recursive: true });
+
+  const outDir = path.join(tmp, "out");
+  const runOpts = parseBuildArgs(
+    ["--chromium-src", chromiumSrc, "--out-dir", outDir, "--engine-version", "0.5.9-m160.0.8195.45", "--skip-compile", "--upload-symbols"],
+    { repoDir, env: {}, homeDir: tmp, cpuCount: 4, existsSync: () => false },
+  );
+  const secretTok = "sntrys_fake_secret_token_12345";
+  const sentryCalls = [];
+  let sawTokenInPackageEnv = false;
+  const resOk = runMacHostBuild(runOpts, {
+    run: (cmd, args, rOpts) => {
+      if (cmd === "git" && args.includes("--porcelain")) return "";
+      if (cmd === "git" && args.includes("rev-parse")) return `${runOpts.expectedChromiumCommit}\n`;
+      if (cmd === "bash" && args[0].endsWith("package-mac.sh")) {
+        if (rOpts?.env?.SENTRY_AUTH_TOKEN) sawTokenInPackageEnv = true;
+        const rawTar = path.join(args[2], `zan-host-${args[3]}-darwin-arm64.tar.gz`);
+        execFileSync("tar", ["-C", path.dirname(args[1]), "-czf", rawTar, path.basename(args[1])]);
+        return "";
+      }
+      if (cmd === "sentry-cli") {
+        sentryCalls.push({ args, env: rOpts?.env, stdio: rOpts?.stdio });
+        return `uploaded ok (${secretTok})\n`;
+      }
+      return execFileSync(cmd, args, rOpts);
+    },
+    log: () => {},
+    env: { SENTRY_AUTH_TOKEN: secretTok, SENTRY_ORG: "afk-surf", SENTRY_PROJECT: "zan" },
+    computeTreeSha256: () => "c".repeat(64),
+  });
+  assert.equal(sawTokenInPackageEnv, false, "buildEnv must not expose SENTRY_AUTH_TOKEN to non-sentry-cli steps");
+  assert.equal(resOk.symbolsUploaded, true);
+  assert.equal(sentryCalls.length, 1);
+  assert.deepEqual(sentryCalls[0].args, ["debug-files", "upload", dsymBundle]);
+  assert.deepEqual(sentryCalls[0].stdio, ["ignore", "pipe", "pipe"], "sentry-cli must capture output for token redaction instead of stdio: inherit");
+  assert.equal(sentryCalls[0].env.SENTRY_ORG, "afk-surf");
+  assert.equal(sentryCalls[0].env.SENTRY_PROJECT, "zan");
+
+  // Failure path must be non-fatal and redact SENTRY_AUTH_TOKEN.
+  const failLogs = [];
+  const resFail = runMacHostBuild(runOpts, {
+    run: (cmd, args, rOpts) => {
+      if (cmd === "git" && args.includes("--porcelain")) return "";
+      if (cmd === "git" && args.includes("rev-parse")) return `${runOpts.expectedChromiumCommit}\n`;
+      if (cmd === "bash" && args[0].endsWith("package-mac.sh")) {
+        const rawTar = path.join(args[2], `zan-host-${args[3]}-darwin-arm64.tar.gz`);
+        execFileSync("tar", ["-C", path.dirname(args[1]), "-czf", rawTar, path.basename(args[1])]);
+        return "";
+      }
+      if (cmd === "sentry-cli") {
+        throw new Error(`network error with token ${secretTok}`);
+      }
+      return execFileSync(cmd, args, rOpts);
+    },
+    log: (m) => failLogs.push(m),
+    env: { SENTRY_AUTH_TOKEN: secretTok, SENTRY_ORG: "afk-surf", SENTRY_PROJECT: "zan" },
+    computeTreeSha256: () => "c".repeat(64),
+  });
+  assert.equal(resFail.symbolsUploaded, false);
+  assert.ok(failLogs.some((l) => l.includes("WARNING: sentry-cli debug-files upload failed") && l.includes("***")));
+  assert.equal(failLogs.some((l) => l.includes(secretTok)), false, "token must never appear in logs");
 });

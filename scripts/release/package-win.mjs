@@ -28,6 +28,7 @@ import { assertNativeGpuHost, assertNativeInvarLib, resolveHostEngineVersion } f
 import { packWinSfx } from "./package-win-sfx.mjs";
 import { createWinSigner, CREDENTIAL_ENV_KEYS, withoutPsModulePath } from "./sign-win.mjs";
 import { buildPionTool, buildWinPionExe } from "./win-pion-build.mjs";
+import { buildZanVersionMetadata, validateCrashUploadUrl } from "./version-metadata.mjs";
 
 const SEMVER_RE = /^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$/;
 const scriptDir = path.dirname(fileURLToPath(import.meta.url));
@@ -61,6 +62,14 @@ const sfxUiPath = sfxUiArg
   : path.join(rootDir, "installer", "ui", "out", "zan-setup-ui.exe");
 const skipBuild = args.includes("--skip-build");
 const skipInstaller = args.includes("--skip-installer");
+let crashUploadUrl = "";
+try {
+  crashUploadUrl = validateCrashUploadUrl(readFlag("--crash-upload-url", process.env.ZAN_SENTRY_MINIDUMP_URL || ""));
+} catch (err) {
+  console.error(`ERROR: ${err.message}`);
+  process.exit(1);
+}
+const crashEnvironment = readFlag("--crash-environment", process.env.ZAN_CRASH_ENVIRONMENT || "");
 
 let signer;
 try {
@@ -211,9 +220,18 @@ try {
   copyTree(chromeRoot, payloadDir);
   fs.rmSync(path.join(payloadDir, "zan-shell"), { recursive: true, force: true });
   fs.copyFileSync(invarLibPath, path.join(payloadDir, "zan_invar_shell.dll"));
+  const versionMeta = buildZanVersionMetadata({
+    version,
+    engineVersion: resolvedEngineVersion,
+    hostSource: chromiumDirArg ? "override" : "manifest",
+    platform: "win32-x64",
+    engineBuild: chromiumDirArg ? null : (manifest.artifacts?.["win32-x64"]?.build ?? null),
+    crashUploadUrl,
+    crashEnvironment,
+  });
   fs.writeFileSync(
     path.join(payloadDir, "zan-version.json"),
-    `${JSON.stringify({ version, engineVersion: resolvedEngineVersion, hostSource: chromiumDirArg ? "override" : "manifest", platform: "win32-x64", engineBuild: chromiumDirArg ? null : (manifest.artifacts?.["win32-x64"]?.build ?? null) }, null, 2)}\n`,
+    `${JSON.stringify(versionMeta, null, 2)}\n`,
   );
   // P1-6: Embed stable zan.ico so Windows shortcuts & ProgID icons survive app-* version rotation.
   const zanIcoSrc = path.join(scriptDir, "zan.ico");

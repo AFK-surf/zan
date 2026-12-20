@@ -890,7 +890,18 @@ export function buildLaunchArgs(profileDir, cdpPort, url, { invarLib = "", platf
   return launchArgs;
 }
 
-function spawnChromium(chromiumBin, launchArgs, runId, profileDir) {
+export function buildChromiumSpawnEnv(runId, profileDir, { baseEnv = process.env, disableCrashUpload = "1" } = {}) {
+  const database = path.join(profileDir, "Crashpad");
+  const env = { ...baseEnv, ZAN_E2E_RUN_ID: runId, BREAKPAD_DUMP_LOCATION: database };
+  if (disableCrashUpload === null || disableCrashUpload === undefined || disableCrashUpload === false) {
+    delete env.ZAN_DISABLE_CRASH_UPLOAD;
+  } else {
+    env.ZAN_DISABLE_CRASH_UPLOAD = String(disableCrashUpload === true ? "1" : disableCrashUpload);
+  }
+  return env;
+}
+
+function spawnChromium(chromiumBin, launchArgs, runId, profileDir, { disableCrashUpload = "1" } = {}) {
   const database = path.join(profileDir, "Crashpad");
   fs.mkdirSync(database, { recursive: true });
   assertZeroZanUiSwitches(launchArgs);
@@ -898,7 +909,7 @@ function spawnChromium(chromiumBin, launchArgs, runId, profileDir) {
   const child = spawn(chromiumBin, launchArgs, {
     stdio: ["ignore", "pipe", "pipe"],
     detached,
-    env: { ...process.env, ZAN_E2E_RUN_ID: runId, BREAKPAD_DUMP_LOCATION: database },
+    env: buildChromiumSpawnEnv(runId, profileDir, { disableCrashUpload }),
   });
   let stderrTail = "";
   child.stderr.on("data", (d) => {

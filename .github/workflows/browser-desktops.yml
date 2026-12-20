@@ -40,6 +40,7 @@ jobs:
     env:
       ZAN_VERSION: ${{ inputs.version }}
       ZAN_CAPTURE_CRASHPAD: ${{ inputs.platform == 'win32-x64' }}
+      ZAN_DISABLE_CRASH_UPLOAD: "1"
     steps:
       - name: Record job start
         shell: bash

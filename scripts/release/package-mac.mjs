@@ -40,6 +40,7 @@ import {
 import { assertNativeGpuHost, assertNativeInvarLib, resolveHostEngineVersion } from "./native-host-check.mjs";
 import { notarizer, notaryBudgetSec, staple } from "./notary-mac.mjs";
 import { buildPionTool } from "./win-pion-build.mjs";
+import { buildZanVersionMetadata, validateCrashUploadUrl } from "./version-metadata.mjs";
 
 const SEMVER_RE = /^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$/;
 const scriptDir = path.dirname(fileURLToPath(import.meta.url));
@@ -75,6 +76,26 @@ export function parseStageArgs(args) {
 
 function run(cmd, cmdArgs, opts = {}) {
   execFileSync(cmd, cmdArgs, { stdio: "inherit", ...opts });
+}
+
+// Compile ZanLauncher in two steps (compile .o in a temp dir, then link) so Apple Clang never
+// emits a stray ZanLauncher.dSYM next to the binary inside Zan.app/Contents/MacOS/ and keeps
+// the .o alive long enough for dsymutil to extract real DWARF line tables before strip -S.
+export function compileMacLauncher({ launcherSrc, launcherOut, dsymDir = "", runFn = run } = {}) {
+  const objDir = fs.mkdtempSync(path.join(os.tmpdir(), "zan-launcher-obj-"));
+  try {
+    const objOut = path.join(objDir, "zan-launcher-mac.o");
+    runFn("clang", ["-c", "-O2", "-gline-tables-only", "-Wall", "-Wextra", "-arch", "arm64", launcherSrc, "-o", objOut]);
+    runFn("clang", ["-arch", "arm64", objOut, "-o", launcherOut]);
+    if (dsymDir) {
+      fs.mkdirSync(dsymDir, { recursive: true });
+      runFn("dsymutil", [launcherOut, "-o", path.join(dsymDir, "ZanLauncher.dSYM")]);
+    }
+    runFn("strip", ["-S", launcherOut]);
+    fs.chmodSync(launcherOut, 0o755);
+  } finally {
+    fs.rmSync(objDir, { recursive: true, force: true });
+  }
 }
 
 // installer/ui on the shell's pinned Invar (installer/deps.env and ui/deps.env name one revision), as release.yml's
@@ -225,6 +246,16 @@ const requireNotarization = args.includes("--require-notarization") || process.e
 const requireTouchId = args.includes("--require-touchid") || process.env.ZAN_REQUIRE_TOUCHID === "1";
 const provisionProfileArg = readFlag("--provision-profile", process.env.ZAN_MACOS_PROVISION_PROFILE || "");
 const provisionProfilePath = provisionProfileArg ? path.resolve(provisionProfileArg) : "";
+const dsymDirArg = readFlag("--dsym-dir", process.env.ZAN_DSYM_OUT_DIR || "");
+const dsymDir = dsymDirArg ? path.resolve(rootDir, dsymDirArg) : "";
+let crashUploadUrl = "";
+try {
+  crashUploadUrl = validateCrashUploadUrl(readFlag("--crash-upload-url", process.env.ZAN_SENTRY_MINIDUMP_URL || ""));
+} catch (err) {
+  console.error(`ERROR: ${err.message}`);
+  process.exit(1);
+}
+const crashEnvironment = readFlag("--crash-environment", process.env.ZAN_CRASH_ENVIRONMENT || "");
 const expectedBundleId = EXPECTED_MACOS_BUNDLE_ID;
 
 const signIdentity = process.env.ZAN_MACOS_SIGN_IDENTITY || "-";
@@ -406,8 +437,9 @@ if (!skipBuild) {
   if (legacyPin) {
     run(pionc, ["build", "--no-main", "--emit-cdylib", legacyPath, "ui/packages/zan_shell"], { cwd: rootDir, env });
   } else {
-    run("bash", ["ui/scripts/build-mac-gpu.sh", gpuLibPath], { cwd: rootDir });
-    run("bash", ["ui/scripts/build-mac-remote.sh", remoteLibPath], { cwd: rootDir, env: { ...env, PIONC: pionc } });
+    const dsymEnv = dsymDir ? { ...env, ZAN_DSYM_OUT_DIR: dsymDir } : env;
+    run("bash", ["ui/scripts/build-mac-gpu.sh", gpuLibPath], { cwd: rootDir, env: dsymEnv });
+    run("bash", ["ui/scripts/build-mac-remote.sh", remoteLibPath], { cwd: rootDir, env: { ...dsymEnv, PIONC: pionc } });
   }
 }
 if (legacyPin) {
@@ -470,17 +502,25 @@ const resolvedEngineVersion = resolveHostEngineVersion(hostAppSrc, "darwin", {
   if (!legacyPin && fs.readdirSync(appPath, { recursive: true }).some(file => path.basename(file) === legacyName)) {
     throw new Error("Unexpected local Metal library in remote macOS bundle");
   }
+  const versionMeta = buildZanVersionMetadata({
+    version,
+    engineVersion: resolvedEngineVersion,
+    hostSource: chromiumAppArg ? "override" : "manifest",
+    platform: "darwin-arm64",
+    engineBuild: chromiumAppArg ? null : (manifest.artifacts?.["darwin-arm64"]?.build ?? null),
+    crashUploadUrl,
+    crashEnvironment,
+  });
   fs.writeFileSync(
     path.join(appPath, "Contents", "Resources", "zan-version.json"),
-    `${JSON.stringify({ version, engineVersion: resolvedEngineVersion, hostSource: chromiumAppArg ? "override" : "manifest", platform: "darwin-arm64", engineBuild: chromiumAppArg ? null : (manifest.artifacts?.["darwin-arm64"]?.build ?? null) }, null, 2)}\n`,
+    `${JSON.stringify(versionMeta, null, 2)}\n`,
   );
 
   // 4. Compile native arm64 Mach-O ZanLauncher and the Pion zan-updater
   const launcherSrc = path.join(scriptDir, "zan-launcher-mac.c");
   const launcherOut = path.join(appPath, "Contents", "MacOS", "ZanLauncher");
   console.log("Compiling native arm64 ZanLauncher ...");
-  run("clang", ["-O2", "-Wall", "-Wextra", "-arch", "arm64", launcherSrc, "-o", launcherOut]);
-  fs.chmodSync(launcherOut, 0o755);
+  compileMacLauncher({ launcherSrc, launcherOut, dsymDir });
 
   const updaterOut = path.join(appPath, "Contents", "MacOS", "zan-updater");
   const setupUiOut = path.join(appPath, "Contents", "MacOS", "zan-setup-ui");
