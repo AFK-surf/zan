@@ -30,6 +30,25 @@ namespace zan {
 
 namespace {
 
+bool IsModifierKeyCode(int key_code) {
+  switch (key_code) {
+    case ui::VKEY_SHIFT:
+    case ui::VKEY_LSHIFT:
+    case ui::VKEY_RSHIFT:
+    case ui::VKEY_CONTROL:
+    case ui::VKEY_LCONTROL:
+    case ui::VKEY_RCONTROL:
+    case ui::VKEY_MENU:
+    case ui::VKEY_LMENU:
+    case ui::VKEY_RMENU:
+    case ui::VKEY_LWIN:
+    case ui::VKEY_RWIN:
+      return true;
+    default:
+      return false;
+  }
+}
+
 PeekInputEvent ToPeekInputEvent(const blink::WebInputEvent& event) {
   PeekInputEvent out;
   const int modifiers = event.GetModifiers();
@@ -64,6 +83,7 @@ PeekInputEvent ToPeekInputEvent(const blink::WebInputEvent& event) {
     const auto& key = static_cast<const blink::WebKeyboardEvent&>(event);
     out.kind = PeekInputKind::kRawKeyDown;
     out.is_return_key = key.windows_key_code == ui::VKEY_RETURN;
+    out.is_modifier_key = IsModifierKeyCode(key.windows_key_code);
   }
   return out;
 }
@@ -121,7 +141,8 @@ class PeekLinkArm : public content::WebContentsObserver,
   // the Peek root subtracts its content-area origin at the start of motion.
   void DidGetUserInteraction(const blink::WebInputEvent& event) override {
     const auto input = ToPeekInputEvent(event);
-    if (input.kind == PeekInputKind::kOther) {
+    if (input.kind == PeekInputKind::kOther ||
+        (input.kind == PeekInputKind::kRawKeyDown && input.is_modifier_key)) {
       return;
     }
     tracker_.OnInput(ToUs(base::TimeTicks::Now()), input);
@@ -176,7 +197,8 @@ bool OpenLinkInPeek(content::WebContents* source,
           source ? source->GetRenderWidgetHostView() : nullptr) {
     anchor = view->GetViewBounds().origin() + anchor_in_source.OffsetFromOrigin();
   }
-  return peek->Open(url, referrer, initiator_origin, anchor);
+  return peek->Open(url, referrer, initiator_origin, anchor,
+                    /*reassert_focus=*/true);
 }
 
 bool MaybeOpenShiftLinkInPeek(const NavigateParams& params) {

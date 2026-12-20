@@ -36,10 +36,12 @@ struct PeekInputEvent {
   bool ctrl = false;
   bool alt = false;
   bool meta = false;
+  bool is_modifier_key = false;
 };
 
 constexpr bool IsPeekArmingInput(const PeekInputEvent& event) noexcept {
-  if (!event.shift || event.alt || event.ctrl || event.meta) {
+  if (!event.shift || event.alt || event.ctrl || event.meta ||
+      event.is_modifier_key) {
     return false;
   }
   return (event.kind == PeekInputKind::kMouseDown &&
@@ -63,9 +65,11 @@ struct PeekNavigation {
 class PeekIntentTracker {
  public:
   void OnInput(int64_t time_us, const PeekInputEvent& event) {
-    if (event.kind != PeekInputKind::kOther) {
-      armed_at_ = IsPeekArmingInput(event) ? time_us : 0;
+    if (event.kind == PeekInputKind::kOther ||
+        (event.kind == PeekInputKind::kRawKeyDown && event.is_modifier_key)) {
+      return;
     }
+    armed_at_ = IsPeekArmingInput(event) ? time_us : 0;
   }
   void Invalidate() { armed_at_ = 0; }
 

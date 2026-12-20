@@ -13,7 +13,9 @@
 #include "base/scoped_multi_source_observation.h"
 #include "base/timer/timer.h"
 #include "base/values.h"
+#include "content/public/browser/keyboard_event_processing_result.h"
 #include "content/public/browser/web_contents_delegate.h"
+#include "ui/base/accelerators/accelerator.h"
 #include "ui/gfx/geometry/point.h"
 #include "ui/gfx/geometry/rect.h"
 #include "ui/views/controls/webview/unhandled_keyboard_event_handler.h"
@@ -65,7 +67,8 @@ class ZanPeekTabArming;
 //
 // Owned by the sidebar `ZanShellView` of the same browser window.
 class ZanPeekWidget : public content::WebContentsDelegate,
-                      public views::WidgetObserver {
+                      public views::WidgetObserver,
+                      public ui::AcceleratorTarget {
  public:
   enum class PromoteResult {
     kOk,
@@ -96,7 +99,8 @@ class ZanPeekWidget : public content::WebContentsDelegate,
   bool Open(const GURL& url,
             const content::Referrer& referrer,
             const std::optional<url::Origin>& initiator_origin,
-            std::optional<gfx::Point> anchor_in_screen = std::nullopt);
+            std::optional<gfx::Point> anchor_in_screen = std::nullopt,
+            bool reassert_focus = false);
 
   // Dismisses Peek and discards its page. Returns whether it was open. Safe to
   // call from any callback (widget, button, WebContentsDelegate): the widget
@@ -150,6 +154,9 @@ class ZanPeekWidget : public content::WebContentsDelegate,
   void CloseContents(content::WebContents* source) override;
   content::JavaScriptDialogManager* GetJavaScriptDialogManager(
       content::WebContents* source) override;
+  content::KeyboardEventProcessingResult PreHandleKeyboardEvent(
+      content::WebContents* source,
+      const input::NativeWebKeyboardEvent& event) override;
   bool HandleKeyboardEvent(content::WebContents* source,
                            const input::NativeWebKeyboardEvent& event) override;
   void RunFileChooser(content::RenderFrameHost* render_frame_host,
@@ -173,6 +180,10 @@ class ZanPeekWidget : public content::WebContentsDelegate,
   void OnWidgetActivationChanged(views::Widget* widget, bool active) override;
   void OnWidgetDestroying(views::Widget* widget) override;
 
+  // ui::AcceleratorTarget:
+  bool CanHandleAccelerators() const override;
+  bool AcceleratorPressed(const ui::Accelerator& accelerator) override;
+
  private:
   views::Widget* GetBrowserWidget() const;
   // The active tab's page, or both pages of its split.
@@ -180,14 +191,20 @@ class ZanPeekWidget : public content::WebContentsDelegate,
   gfx::Rect GetContentAreaInScreen() const;
   bool EnsureWidget();
   void SyncBounds();
-  void ShowAndFocus();
+  void ShowAndFocus(bool focus_contents = true);
+  void RegisterAcceleratorsOn(views::Widget* target,
+                              bool include_window_commands);
+  void UnregisterAcceleratorsFrom(views::Widget* target);
+  void ReassertFocusIfBrowserTookIt(uint64_t generation);
   struct Opening;
   struct Closing;
   class Afterglow;
   void EndMotionsBeforeOpen(bool shown);
   // An Open succeeded (`was_shown`: the Peek shown already, taken to another
   // page): a new open generation, shown and focused, opening if it is new.
-  void DidOpen(bool was_shown, std::optional<gfx::Point> anchor_in_screen);
+  void DidOpen(bool was_shown,
+               std::optional<gfx::Point> anchor_in_screen,
+               bool reassert_focus = false);
   // A Peek shown anew opens: the page takes no input till it lands (when its
   // card reaches its place, or by a deadline of its own). Starts immediately
   // (0 ms wait) with a uniform scale from `anchor_in_screen`.
@@ -230,7 +247,7 @@ class ZanPeekWidget : public content::WebContentsDelegate,
   // Cancels the Peek page's dialogs with reset_state=true while this is still
   // its delegate. Re-entrancy safe.
   void CancelPageDialogs();
-  void CloseIfFocusMovedToBrowser();
+  void CloseIfFocusMovedToBrowser(uint64_t generation);
   // Esc: closes Peek immediately.
   void OnEscape();
   // Another document in the page's main frame: cancels in-flight button gestures.
