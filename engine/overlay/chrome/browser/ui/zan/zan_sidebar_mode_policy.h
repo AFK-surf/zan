@@ -103,6 +103,22 @@ constexpr std::string_view SidebarSideName(SidebarSide side) {
   return side == SidebarSide::kRight ? kSidebarSideRight : kSidebarSideLeft;
 }
 
+// The Library section last shown (Downloads, Spaces, Boosts, Archived Tabs),
+// kept per Profile in `zan.library_section` so the Library opens on it again
+// in a new window and after a restart; any value it does not know reads as
+// Downloads.
+inline constexpr char kLibrarySectionPref[] = "zan.library_section";
+inline constexpr std::string_view kLibrarySectionDownloads = "downloads";
+
+constexpr bool IsLibrarySectionName(std::string_view name) {
+  return name == kLibrarySectionDownloads || name == "spaces" ||
+         name == "boosts" || name == "archive";
+}
+
+constexpr std::string_view LibrarySectionOrDefault(std::string_view name) {
+  return IsLibrarySectionName(name) ? name : kLibrarySectionDownloads;
+}
+
 // The edge the sidebar is laid out on: the chosen one for the rail; the Arc
 // sidebar always on the left (the choice is kept, so switching back to the
 // rail puts it where it was).

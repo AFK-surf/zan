@@ -288,7 +288,7 @@ fn build_popup_menu(root : view::View, store : SidebarStore) -> Unit {
             Some(act) => (act.manage_spaces)()
             None => {
               let sb = action_store()
-              sb.library_section.set("spaces")
+              zan_library_show(sb, "spaces")
               zan_library_open(sb)
             }
           }

@@ -319,6 +319,9 @@ pub struct SidebarSnapshot {
   ///| The side chosen for the Icon Rail (`zan.sidebar_side`): `"left"` (and what an older host that says nothing
   ///| means) or `"right"`; kept while the Arc sidebar shows, which is always on the left.
   pub sidebar_side : String
+  ///| The Library section last shown in this Profile (`zan.library_section`): `"downloads"`, `"spaces"`, `"boosts"`
+  ///| or `"archive"`; `""` from a private window or an older host that says nothing (the section shown stays).
+  pub library_section : String
   pub window_width : Int
   pub window_height : Int
   pub sidebar_origin_x : Int
@@ -393,6 +396,7 @@ pub fn SidebarSnapshot::empty() -> SidebarSnapshot {
     sidebar_docking: false,
     sidebar_mode: SIDEBAR_MODE_ARC,
     sidebar_side: SIDEBAR_SIDE_LEFT,
+    library_section: "",
     window_width: 0,
     window_height: 0,
     sidebar_origin_x: 0,
@@ -1226,6 +1230,7 @@ pub fn parse_snapshot_packet(raw : String) -> SnapshotPacket {
   let mut sidebar_width = 240
   let mut sidebar_mode = SIDEBAR_MODE_ARC
   let mut sidebar_side = SIDEBAR_SIDE_LEFT
+  let mut library_section = ""
   let mut window_width = 0
   let mut window_height = 0
   let mut sidebar_origin_x = 0
@@ -1304,6 +1309,7 @@ pub fn parse_snapshot_packet(raw : String) -> SnapshotPacket {
     else if sj_key_eq(j, "sidebarWidth") { sidebar_width = sj_read_int(j, 240) }
     else if sj_key_eq(j, "sidebarMode") { sidebar_mode = sidebar_mode_of(sj_read_str(j, "")) }
     else if sj_key_eq(j, "sidebarSide") { sidebar_side = sidebar_side_of(sj_read_str(j, "")) }
+    else if sj_key_eq(j, "librarySection") { library_section = library_section_of(sj_read_str(j, "")) }
     else if sj_key_eq(j, "windowWidth") { window_width = sj_read_int(j, 0) }
     else if sj_key_eq(j, "windowHeight") { window_height = sj_read_int(j, 0) }
     else if sj_key_eq(j, "sidebarOriginX") { sidebar_origin_x = sj_read_int(j, 0) }
@@ -1409,7 +1415,7 @@ pub fn parse_snapshot_packet(raw : String) -> SnapshotPacket {
     },
     boosts, boosts_known, boost_zap_active,
     active_boost_host: match active_boost_host { Some(h) => h; None => boost_host_of_url(active_url) },
-    top_toolbar_visible, sidebar_expand_on_hover, little_zan_external_links, crash_reporting_enabled, auto_pip_enabled, split_active, sidebar_width, sidebar_presentation, sidebar_docking, sidebar_mode, sidebar_side,
+    top_toolbar_visible, sidebar_expand_on_hover, little_zan_external_links, crash_reporting_enabled, auto_pip_enabled, split_active, sidebar_width, sidebar_presentation, sidebar_docking, sidebar_mode, sidebar_side, library_section,
     window_width, window_height, sidebar_origin_x, sidebar_origin_y,
     top_toolbar_preferred_visible: top_toolbar_preferred_visible.unwrap_or(top_toolbar_visible), top_toolbar_requires_own_window,
     top_inset, leading_inset, trailing_seam_inset, overlay, omnibox_seq, omnibox_query, omnibox_matches,
@@ -2072,6 +2078,11 @@ pub let SIDEBAR_SIDE_RIGHT : String = "right"
 ///| A `sidebarSide` as the host lays it out: anything but right is the left default.
 pub fn sidebar_side_of(name : String) -> String {
   if name == SIDEBAR_SIDE_RIGHT { SIDEBAR_SIDE_RIGHT } else { SIDEBAR_SIDE_LEFT }
+}
+
+///| A snapshot's `librarySection` as a section the Library shows (`IsLibrarySectionName`), `""` for any other.
+pub fn library_section_of(name : String) -> String {
+  if name == "downloads" || name == "spaces" || name == "boosts" || name == "archive" { name } else { "" }
 }
 
 ///| Whether the sidebar is on the window's right now: only the Icon Rail moves there (`EffectiveSidebarSide`).
@@ -3857,6 +3868,10 @@ fn SidebarStore::apply_snapshot_inner(self : SidebarStore, snap : SidebarSnapsho
   let effective_sidebar_mode = sidebar_mode_of(snap.sidebar_mode)
   self.sidebar_mode.set(effective_sidebar_mode)
   self.sidebar_side.set(snap.sidebar_side)
+  // (the section the Profile last showed, taken while the Library is shut: the one it shows is never changed under it)
+  if snap.library_section != "" && !self.library_open.untracked() && self.library_section.untracked() != snap.library_section {
+    self.library_section.set(snap.library_section)
+  }
   if snap.window_width > 0 && snap.window_height > 0 {
     self.window_width.set(snap.window_width)
     self.window_height.set(snap.window_height)

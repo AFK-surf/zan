@@ -3821,6 +3821,22 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
     return;
   }
 
+  if (method == "setLibrarySection") {
+    const std::string* name = params.FindString("section");
+    if (!name || !IsLibrarySectionName(*name)) {
+      Reply(reply_surface_id, req_id, false, base::Value("invalid_section"));
+      return;
+    }
+    // (a private window keeps the section it shows only while it lives)
+    PrefService* prefs = TopToolbarPrefsFor(browser_->GetProfile());
+    if (prefs) {
+      prefs->SetString(kLibrarySectionPref, *name);
+    }
+    const bool kept = prefs != nullptr;
+    Reply(reply_surface_id, req_id, kept, base::Value(kept));
+    return;
+  }
+
   if (method == "showProfileInWindow") {
     Profile* host_profile = browser_->GetProfile();
     if (!host_profile || host_profile->IsOffTheRecord() ||
@@ -7372,6 +7388,13 @@ base::DictValue ZanInvarSidebar::BuildSnapshot() const {
   // sidebar is on the right only when the rail is.
   snap.Set("sidebarSide",
            std::string(SidebarSideName(ChosenSidebarSideForBrowser(browser_))));
+  // The Library section last shown in this Profile (`zan.library_section`).
+  if (const PrefService* library_prefs =
+          TopToolbarPrefsFor(browser_->GetProfile())) {
+    snap.Set("librarySection",
+             std::string(LibrarySectionOrDefault(
+                 library_prefs->GetString(kLibrarySectionPref))));
+  }
   // The rail is as wide as it is laid out once it is (macOS widens it to the
   // window controls it holds); its own width before that.
   int sidebar_layout_width =

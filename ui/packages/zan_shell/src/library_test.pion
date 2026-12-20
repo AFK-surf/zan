@@ -138,7 +138,8 @@ test "Library: in the whole sidebar's place (its top row and its foot's other bu
       fd_audit(t, "library archive \{w}")
       let sent : Array[String] = []
       for c in calls { if !c.starts_with("setAddressAnchor") { sent.push(c) } }
-      debug_assert(sent.length() == 0, "\{w}: looking sends nothing: " + sent.join(","))
+      // (looking does nothing but keep the section last shown in the Profile)
+      debug_assert(sent == ["setLibrarySection:" + json_obj_str("section", "spaces"), "setLibrarySection:" + json_obj_str("section", "boosts"), "setLibrarySection:" + json_obj_str("section", "archive")], "\{w}: looking sends only the section shown: " + sent.join(","))
       t.dispose()
     }
   })
@@ -562,5 +563,58 @@ test "Library: in a short window (320x300, 240x250) the sections start under the
       debug_assert(!store.library_open.get(), "\{w}x\{h}: the button closes it")
       t.dispose()
     }
+  })
+}
+
+test "Library: the section last shown is kept in the Profile and the Library opens on it again (a new window, a restart); a private window or an older host keeps it while the sidebar lives" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let store = lib_store(5608, calls)
+    debug_assert(store.library_section.get() == "downloads", "an older host that says nothing: Downloads, as before")
+    let t = lib_tester(store, 280.0)
+    t.draw()
+    lib_open(t)
+    calls.clear()
+    t.click(view::Role::Button, label="Archived Tabs")
+    t.run_for(300.0)
+    debug_assert(calls == ["setLibrarySection:" + json_obj_str("section", "archive")], "a pick on the rail is kept: " + calls.join(","))
+    calls.clear()
+    t.click(view::Role::Button, label="Archived Tabs")
+    t.run_for(300.0)
+    debug_assert(calls.length() == 0, "the one shown picked again sends nothing: " + calls.join(","))
+    // (a snapshot while it is open never changes the section under it)
+    store.apply_snapshot(lib_snapshot(extra=",\"librarySection\":\"boosts\""))
+    t.draw()
+    debug_assert(store.library_section.get() == "archive" && t.get(view::Role::Button, label="Archived Tabs").value == "Selected", "open: the section shown stays")
+    t.click(view::Role::Button, label="Library")
+    t.run_for(400.0)
+    t.dispose()
+
+    // A new window (or Zan started again): the Library opens on the section the Profile kept.
+    let calls2 : Array[String] = []
+    let store2 = SidebarStore::new(5609, fn(m : String, p : String) { if m != "setFrameColor" { calls2.push(m + ":" + p) } }, fn(_, _, _, _) { () })
+    store2.apply_snapshot(lib_snapshot(extra=",\"librarySection\":\"archive\""))
+    let t2 = lib_tester(store2, 280.0)
+    t2.draw()
+    lib_open(t2)
+    debug_assert(t2.get(view::Role::Button, label="Archived Tabs").value == "Selected" && lib_rows(t2, "Restore ").length() == 5, "opens on Archived Tabs")
+    let sent : Array[String] = []
+    for c in calls2 { if c.starts_with("setLibrarySection") { sent.push(c) } }
+    debug_assert(sent.length() == 0, "taking it from the host sends it nowhere: " + sent.join(","))
+    t2.click(view::Role::Button, label="Library")
+    t2.run_for(400.0)
+    // (an unknown name from the host leaves it be)
+    store2.apply_snapshot(lib_snapshot(extra=",\"librarySection\":\"bogus\""))
+    debug_assert(store2.library_section.get() == "archive", "an unknown section is ignored")
+    t2.dispose()
+
+    // A private window: shown while it lives, never told to the host.
+    let calls3 : Array[String] = []
+    let store3 = lib_store(5610, calls3)
+    store3.is_off_the_record.set(true)
+    zan_library_show(store3, "boosts")
+    let sent3 : Array[String] = []
+    for c in calls3 { if c.starts_with("setLibrarySection") { sent3.push(c) } }
+    debug_assert(store3.library_section.get() == "boosts" && sent3.length() == 0, "private: kept only in the window: " + calls3.join(","))
   })
 }
