@@ -30,19 +30,30 @@
                 NSEventModifierFlagControl | NSEventModifierFlagShift);
   NSString* key = event.charactersIgnoringModifiers.lowercaseString;
   // (Cmd+[ and Cmd+]: this window's history, not the Back and Forward of the
-  // History menu, which act on a browser window)
-  ui::KeyboardCode code = [key isEqual:@"w"]   ? ui::VKEY_W
-                          : [key isEqual:@"o"] ? ui::VKEY_O
-                          : [key isEqual:@"["] ? ui::VKEY_OEM_4
-                          : [key isEqual:@"]"] ? ui::VKEY_OEM_6
-                                               : ui::VKEY_UNKNOWN;
-  if (flags == NSEventModifierFlagCommand && code != ui::VKEY_UNKNOWN) {
+  // History menu, which act on a browser window; Cmd+R / Cmd+Shift+R: reload
+  // this window, not the View menu's browser window)
+  ui::KeyboardCode code = ui::VKEY_UNKNOWN;
+  int mods = ui::EF_NONE;
+  if (flags == NSEventModifierFlagCommand) {
+    code = [key isEqual:@"w"]   ? ui::VKEY_W
+           : [key isEqual:@"o"] ? ui::VKEY_O
+           : [key isEqual:@"["] ? ui::VKEY_OEM_4
+           : [key isEqual:@"]"] ? ui::VKEY_OEM_6
+           : [key isEqual:@"r"] ? ui::VKEY_R
+                                : ui::VKEY_UNKNOWN;
+    mods = ui::EF_COMMAND_DOWN;
+  } else if (flags == (NSEventModifierFlagCommand | NSEventModifierFlagShift) &&
+             [key isEqual:@"r"]) {
+    code = ui::VKEY_R;
+    mods = ui::EF_COMMAND_DOWN | ui::EF_SHIFT_DOWN;
+  }
+  if (code != ui::VKEY_UNKNOWN) {
     auto* widget =
         views::Widget::GetWidgetForNativeWindow(gfx::NativeWindow(window));
     if (widget && widget->GetFocusManager() &&
         (event.isARepeat ||
          widget->GetFocusManager()->ProcessAccelerator(
-             ui::Accelerator(code, ui::EF_COMMAND_DOWN)))) {
+             ui::Accelerator(code, mods)))) {
       return ui::PerformKeyEquivalentResult::kHandled;
     }
   }

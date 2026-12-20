@@ -352,10 +352,16 @@ test("Little Zan shares its 41 DIP bar with the native macOS window controls", (
   assert.match(mac, /windowTitlebarLayoutDirection[\s\S]*LittleZanInsets\([\s\S]*right\);/);
   assert.match(mac, /prePerformKeyEquivalent[\s\S]*ProcessAccelerator[\s\S]*kHandled/);
   // Cmd+[ / Cmd+] move through this window's own history (never the History menu's browser window).
-  for (const fragment of ['isEqual:@"["] ? ui::VKEY_OEM_4', 'isEqual:@"]"] ? ui::VKEY_OEM_6']) {
+  // Cmd+R / Cmd+Shift+R reload this window (never the View menu's browser window).
+  for (const fragment of ['isEqual:@"["] ? ui::VKEY_OEM_4', 'isEqual:@"]"] ? ui::VKEY_OEM_6',
+       'isEqual:@"r"] ? ui::VKEY_R', 'NSEventModifierFlagCommand | NSEventModifierFlagShift']) {
     assert.ok(mac.includes(fragment), fragment);
   }
   for (const fragment of ["ui::Accelerator(ui::VKEY_OEM_4, kCommand)", "ui::Accelerator(ui::VKEY_OEM_6, kCommand)",
+       "ui::Accelerator(ui::VKEY_R, kCommand)", "ui::Accelerator(ui::VKEY_R, kCommand | ui::EF_SHIFT_DOWN)",
+       "views::UnhandledKeyboardEventHandler unhandled_keyboard_event_handler_;",
+       "unhandled_keyboard_event_handler_.HandleKeyboardEvent(",
+       "LittleZanReloadFor(", "ReloadPage(",
        'snap.Set("canGoBack", contents_->GetController().CanGoBack())',
        'snap.Set("canGoForward", contents_->GetController().CanGoForward())',
        'ok = GoHistory(method == "goBack" ? -1 : 1)', "LittleZanHistoryStep(key.key_code())"]) {
@@ -425,7 +431,7 @@ test("Little Zan handles bar focus and reuses hidden Route D members", () => {
   assert.ok(host.includes('params->FindInt("height")'));
   assert.match(host, /open && widget_->IsActive\(\)\) \{ FocusInvarNativeViewPlatform/);
   assert.match(host, /widget_->IsActive\(\) && !OverlayOpen\(\) && .*?keepBarFocus.*?page_->RequestFocus/);
-  assert.equal(host.match(/\+\+menu_close_seq_/g).length, 4);
+  assert.equal(host.match(/\+\+menu_close_seq_/g).length, 5);
   const sidebar = after(overlay("zan_invar_sidebar.cc"), "BrowserWindowInterface* LittleZanHost(");
   inOrder(sidebar, "GetSurvivingMembers()", "CreateBrowserWindow(");
   inOrder(sidebar, "group->ShowProfile(profile, GURL())", "SaveWindowSpace(active, space_id)");

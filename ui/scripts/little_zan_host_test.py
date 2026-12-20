@@ -100,11 +100,27 @@ Event GetAcceleratorFromNativeWebKeyboardEvent(Event event) { return event; }
 }
 struct Window {
   Window* GetFocusManager() { return this; }
-  bool HasPriorityHandler(Event key) { return key.code == 'O' && key.mods == 2; }
+  bool HasPriorityHandler(Event key) {
+    return (key.code == 'O' && key.mods == 2) ||
+           (key.code == 'R' && (key.mods == 2 || key.mods == 3));
+  }
   bool ProcessAccelerator(Event) { ++commands; return true; }
   int commands = 0;
   bool maximized = false;
   bool IsMaximized() const { return maximized; }
+};
+struct StubUnhandledKeyboardEventHandler {
+  int calls = 0;
+  int last_code = 0;
+  int last_mods = 0;
+  Window* last_focus = nullptr;
+  bool HandleKeyboardEvent(const Event& event, Window* focus) {
+    ++calls;
+    last_code = event.code;
+    last_mods = event.mods;
+    last_focus = focus;
+    return event.type == Type::kRawKeyDown && event.code == 'A' && event.mods == 2;
+  }
 };
 int slots;
 struct ZanContextMenuWidget {
@@ -130,6 +146,7 @@ struct Host {
 ''' + reclaim + r'''
   Window window;
   Window* widget_ = &window;
+  StubUnhandledKeyboardEventHandler unhandled_keyboard_event_handler_;
   std::unique_ptr<content::WebContents> contents_ = std::make_unique<content::WebContents>();
   bool before_unload_ = false;
   bool menu_open_ = false;
@@ -216,24 +233,43 @@ int main() {
   Event f1{0x70, 0};
   assert(host.PreHandleKeyboardEvent(nullptr, f1) == K::NOT_HANDLED);
   assert(!host.HandleKeyboardEvent(nullptr, f1));
+  assert(host.unhandled_keyboard_event_handler_.calls == 1 &&
+         host.unhandled_keyboard_event_handler_.last_code == 0x70 &&
+         host.unhandled_keyboard_event_handler_.last_focus == &host.window);
+  // Unhandled edit shortcuts (e.g. Cmd+A in a web input) must reach
+  // UnhandledKeyboardEventHandler so macOS redispatches them to NSApp.mainMenu.
+  Event cmd_a{'A', 2};
+  assert(host.PreHandleKeyboardEvent(nullptr, cmd_a) == K::NOT_HANDLED);
+  assert(host.HandleKeyboardEvent(nullptr, cmd_a));
+  assert(host.unhandled_keyboard_event_handler_.calls == 2 &&
+         host.unhandled_keyboard_event_handler_.last_code == 'A' &&
+         host.unhandled_keyboard_event_handler_.last_mods == 2 &&
+         host.closes == 0);
   Event escape{27, 0};
   assert(host.PreHandleKeyboardEvent(nullptr, escape) == K::NOT_HANDLED);
   assert(host.closes == 0);
   assert(host.HandleKeyboardEvent(nullptr, escape) && host.closes == 1);
+  assert(host.unhandled_keyboard_event_handler_.calls == 2);
   assert(!host.HandleKeyboardEvent(nullptr, Event{27, 0, Type::kKeyUp}));
+  assert(host.unhandled_keyboard_event_handler_.calls == 3);
   host.menu_open_ = true;
   assert(host.PreHandleKeyboardEvent(nullptr, escape) == K::HANDLED);
   assert(host.menu_close_seq_ == 1 && host.pushes == 1 && host.closes == 1);
   assert(!host.HandleKeyboardEvent(nullptr, escape));
+  assert(host.closes == 1);
   host.menu_open_ = false;
   host.url_edit_open_ = true;
   assert(host.PreHandleKeyboardEvent(nullptr, escape) == K::HANDLED);
   assert(host.menu_close_seq_ == 2 && host.pushes == 2 && host.closes == 1);
   assert(!host.HandleKeyboardEvent(nullptr, escape));
+  assert(host.closes == 1);
   host.url_edit_open_ = false;
   assert(host.PreHandleKeyboardEvent(nullptr, Event{27, 1}) == K::NOT_HANDLED);
   assert(host.PreHandleKeyboardEvent(nullptr, Event{'O', 2}) == K::HANDLED);
   assert(host.window.commands == 1);
+  assert(host.PreHandleKeyboardEvent(nullptr, Event{'R', 2}) == K::HANDLED);
+  assert(host.PreHandleKeyboardEvent(nullptr, Event{'R', 3}) == K::HANDLED);
+  assert(host.window.commands == 3);
   Provider prefs{{8, 9}};
   Launch(Select({1}, Startup::kYes, Provider{}));
   assert(!opens_browser);

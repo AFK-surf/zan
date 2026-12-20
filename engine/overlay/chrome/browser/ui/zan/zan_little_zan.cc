@@ -68,6 +68,7 @@
 #include "content/public/browser/media_stream_request.h"
 #include "content/public/browser/navigation_controller.h"
 #include "content/public/browser/navigation_handle.h"
+#include "content/public/browser/reload_type.h"
 #include "content/public/browser/render_frame_host.h"
 #include "content/public/browser/site_instance.h"
 #include "content/public/browser/web_contents.h"
@@ -95,6 +96,7 @@
 #include "ui/gfx/geometry/rounded_corners_f.h"
 #include "ui/gfx/geometry/size.h"
 #include "ui/views/controls/native/native_view_host.h"
+#include "ui/views/controls/webview/unhandled_keyboard_event_handler.h"
 #include "ui/views/controls/webview/webview.h"
 #include "ui/views/focus/focus_manager.h"
 #include "ui/views/view.h"
@@ -306,14 +308,25 @@ class LittleZan final : public views::WidgetDelegate,
     widget_->AddObserver(this);
     auto* focus = widget_->GetFocusManager();
     static_assert(ui::VKEY_OEM_4 == kLittleZanBackKey &&
-                  ui::VKEY_OEM_6 == kLittleZanForwardKey);
+                  ui::VKEY_OEM_6 == kLittleZanForwardKey &&
+                  ui::VKEY_R == kLittleZanReloadKey &&
+                  ui::VKEY_F5 == kLittleZanF5Key);
     for (auto key : {ui::Accelerator(ui::VKEY_W, kCommand),
                      ui::Accelerator(ui::VKEY_O, kCommand),
                      ui::Accelerator(ui::VKEY_OEM_4, kCommand),
-                     ui::Accelerator(ui::VKEY_OEM_6, kCommand)}) {
+                     ui::Accelerator(ui::VKEY_OEM_6, kCommand),
+                     ui::Accelerator(ui::VKEY_R, kCommand),
+                     ui::Accelerator(ui::VKEY_R, kCommand | ui::EF_SHIFT_DOWN)}) {
       focus->RegisterAccelerator(key, ui::AcceleratorManager::kHighPriority,
                                  this);
     }
+#if !BUILDFLAG(IS_MAC)
+    for (auto key : {ui::Accelerator(ui::VKEY_F5, ui::EF_NONE),
+                     ui::Accelerator(ui::VKEY_F5, kCommand)}) {
+      focus->RegisterAccelerator(key, ui::AcceleratorManager::kHighPriority,
+                                 this);
+    }
+#endif
     closing_ = chrome::AddClosingAllBrowsersCallback(
         base::BindRepeating(&LittleZan::OnClosingAll, weak_.GetWeakPtr()));
     return true;
@@ -977,12 +990,39 @@ class LittleZan final : public views::WidgetDelegate,
     return true;
   }
 
+  bool ReloadPage(bool bypass_cache) {
+    if (!contents_ || widget_->IsClosed() || before_unload_) {
+      return false;
+    }
+    if (OverlayOpen()) {
+      menu_open_ = url_edit_open_ = false;
+      ++menu_close_seq_;
+      StopOmnibox();
+      Layout();
+    }
+    contents_->GetController().Reload(
+        bypass_cache ? content::ReloadType::BYPASSING_CACHE
+                     : content::ReloadType::NORMAL,
+        /*check_for_repost=*/true);
+    Push();
+    return true;
+  }
+
   bool CanHandleAccelerators() const override { return contents_ != nullptr; }
 
   bool AcceleratorPressed(const ui::Accelerator& key) override {
     if (int step = LittleZanHistoryStep(key.key_code())) {
       if (!key.IsRepeat()) {
         GoHistory(step);
+      }
+      return true;
+    }
+    if (auto reload = LittleZanReloadFor(
+            key.key_code(), (key.modifiers() & kCommand) != 0,
+            key.IsShiftDown(), BUILDFLAG(IS_MAC));
+        reload != LittleZanReload::kNone) {
+      if (!key.IsRepeat()) {
+        ReloadPage(reload == LittleZanReload::kBypassCache);
       }
       return true;
     }
@@ -1019,13 +1059,19 @@ class LittleZan final : public views::WidgetDelegate,
   bool HandleKeyboardEvent(
       content::WebContents*,
       const input::NativeWebKeyboardEvent& event) override {
-    if (event.GetType() != blink::WebInputEvent::Type::kRawKeyDown ||
-        OverlayOpen()) {
+    if (!widget_) {
       return false;
     }
-    auto key = ui::GetAcceleratorFromNativeWebKeyboardEvent(event);
-    return key.key_code() == ui::VKEY_ESCAPE &&
-           key.modifiers() == ui::EF_NONE && AcceleratorPressed(key);
+    if (!OverlayOpen() &&
+        event.GetType() == blink::WebInputEvent::Type::kRawKeyDown) {
+      auto key = ui::GetAcceleratorFromNativeWebKeyboardEvent(event);
+      if (key.key_code() == ui::VKEY_ESCAPE &&
+          key.modifiers() == ui::EF_NONE && AcceleratorPressed(key)) {
+        return true;
+      }
+    }
+    return unhandled_keyboard_event_handler_.HandleKeyboardEvent(
+        event, widget_->GetFocusManager());
   }
 
   content::WebContents* OpenURLFromTab(
@@ -1127,6 +1173,7 @@ class LittleZan final : public views::WidgetDelegate,
   base::ListValue spaces_;
   base::CallbackListSubscription changes_;
   base::CallbackListSubscription closing_;
+  views::UnhandledKeyboardEventHandler unhandled_keyboard_event_handler_;
   base::WeakPtrFactory<LittleZan> weak_{this};
 };
 

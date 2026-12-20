@@ -68,6 +68,24 @@ constexpr int LittleZanHistoryStep(int key_code) {
                                             : 0;
 }
 
+// Reload keys: Cmd/Ctrl+R (and F5 on Windows) reloads the page; with Shift
+// (or Ctrl+F5 on Windows) it bypasses the cache.
+inline constexpr int kLittleZanReloadKey = 0x52;
+inline constexpr int kLittleZanF5Key = 0x74;
+enum class LittleZanReload { kNone, kNormal, kBypassCache };
+constexpr LittleZanReload LittleZanReloadFor(int key_code,
+                                             bool command,
+                                             bool shift,
+                                             bool mac) {
+  if (key_code == kLittleZanReloadKey && command) {
+    return shift ? LittleZanReload::kBypassCache : LittleZanReload::kNormal;
+  }
+  if (!mac && key_code == kLittleZanF5Key && !shift) {
+    return command ? LittleZanReload::kBypassCache : LittleZanReload::kNormal;
+  }
+  return LittleZanReload::kNone;
+}
+
 // In-window URL editing uses the same http/https gate as opening Little Zan.
 constexpr bool AllowLittleZanNavigation(std::string_view scheme) {
   return AllowLittleZan(scheme, LittleZanSource::kMenu, false);
