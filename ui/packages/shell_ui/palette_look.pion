@@ -71,6 +71,12 @@ pub fn shell_palette_fill_for(accent : Int64, dark~ : Bool) -> Int64 {
 ///| `compact`: the address popover's row (ADDRESS_POPOVER_FIELD_H, its words a size down), laid over the sidebar's
 ///| capsule, its icon on the popover's own rail (ADDRESS_POPOVER_RAIL), its info button Arc's 24pt circle (as round as
 ///| the popover's 12pt corner, which it stands in).
+///| Input text weight for the palette field row: Semibold (600) in the floating New Tab / Command Bar
+///| to match Arc's 17pt command bar; Regular (400) in the compact sidebar address popover.
+pub fn shell_palette_field_weight(compact : Bool) -> Int {
+  if compact { 400 } else { 600 }
+}
+
 pub fn shell_palette_field_row(
   parent : view::View,
   field : ui::Field,
@@ -160,6 +166,7 @@ pub fn shell_palette_field_row(
         field,
         placeholder=placeholder,
         font_size=if compact { TX_CALLOUT } else { TX_HEADLINE },
+        weight=shell_palette_field_weight(compact),
         max_lines=1,
         enter_sends=true,
         label=label,
