@@ -365,6 +365,10 @@ let tab_way_ease : (Double) -> Double = motion::cubic_bezier(0.0, 0.0, 0.58, 1.0
 ///| A folder's chevron turned open: a quarter turn (radians), right to down.
 let FOLDER_CHEVRON_TURN : Double = 1.5707963267948966
 
+fn same_tree_view(a : view::View, b : view::View) -> Bool {
+  physical_equal(a.tree, b.tree) && a.id() == b.id()
+}
+
 ///| Tab rows built now, by tab id, each with its close (its X's: the host asked to close it; the row goes as the
 ///| host's answer takes the tab away, SidebarStore::apply_snapshot telling that as a transition).
 let tab_close_rows : signals::Ref[Array[(() -> String, view::View, () -> Unit)]] = signals::ref_new([])
@@ -396,15 +400,24 @@ pub fn shell_tab_list_transition(f : () -> Unit) -> Unit {
 
 ///| Closes tab `id` as the person's act by its X (the row closes its way as the host's answer comes).
 pub fn shell_close_tab_by_pointer(id : String) -> Unit {
-  let mut close : Option[() -> Unit] = None
+  let mut pointed_close : Option[() -> Unit] = None
+  let mut fallback_close : Option[() -> Unit] = None
   for r in tab_close_rows.v {
     if r.1.alive() && (r.0)() == id {
-      close = Some(r.2)
+      if signals::untracked(fn() { r.1.pointed() || r.1.pointed_in() }) {
+        pointed_close = Some(r.2)
+      } else {
+        fallback_close = Some(r.2)
+      }
     }
   }
-  match close {
+  match pointed_close {
     Some(f) => f()
-    None => ()
+    None =>
+      match fallback_close {
+        Some(f) => f()
+        None => ()
+      }
   }
 }
 
@@ -3033,7 +3046,7 @@ fn build_tab_row_by(
       }
       let keep : Array[(() -> String, view::View, () -> Unit)] = []
       for r in tab_close_rows.v {
-        if r.1.alive() && r.1.id() != slot.id() {
+        if r.1.alive() && !same_tree_view(r.1, slot) {
           keep.push(r)
         }
       }
@@ -3456,7 +3469,7 @@ fn build_tab_row_by(
             shell_row_pressed(model, emit, hooks, dr, item_untracked().id, (close_mods.v)())
             return
           }
-          shell_close_tab_by_pointer(item_untracked().id)
+          close()
         },
         fn(cb : view::View, btn : headless::Button) -> Unit {
           close_id.v = Some(cb.id())
@@ -3988,7 +4001,7 @@ fn build_split_tab_half(
       }
       let keep : Array[(() -> String, view::View, () -> Unit)] = []
       for r in tab_close_rows.v {
-        if r.1.alive() && r.1.id() != half.id() {
+        if r.1.alive() && !same_tree_view(r.1, half) {
           keep.push(r)
         }
       }
@@ -4159,7 +4172,7 @@ fn build_split_tab_half(
             shell_row_pressed(model, emit, hooks, dr, item_untracked().id, (close_mods.v)())
             return
           }
-          shell_close_tab_by_pointer(item_untracked().id)
+          close_half()
         },
         fn(cb : view::View, btn : headless::Button) -> Unit {
           close_id.v = Some(cb.id())
@@ -5918,7 +5931,7 @@ fn build_sidebar_contents(
     let _ = scroll_host.owns(fn() {
       let keep : Array[view::View] = []
       for v in tab_list_views.v {
-        if v.alive() && v.id() != scroll_host.id() {
+        if v.alive() && !same_tree_view(v, scroll_host) {
           keep.push(v)
         }
       }

@@ -1,0 +1,109 @@
+// Regression tests for cross-tree tab close routing and detach cleanup.
+
+fn multi_surface_tabs_snapshot() -> SidebarSnapshot {
+  parse_snapshot_json(
+    "{\"windowId\":\"w-multi-close\",\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-1\",\"faviconScope\":\"p:MultiClose\",\"darkMode\":false,\"activeTabId\":1,\"splitActive\":true,\"sidebarWidth\":240,\"profiles\":[{\"id\":\"Default\",\"name\":\"Work\",\"active\":true}],\"spaces\":[{\"id\":\"sp-1\",\"name\":\"Work\",\"profileId\":\"Default\"}],\"favorites\":[],\"folders\":[],\"tabs\":[" +
+    "{\"id\":1,\"title\":\"Alpha Active\",\"url\":\"https://alpha.example\",\"spaceId\":\"sp-1\",\"active\":true}," +
+    "{\"id\":2,\"title\":\"Beta Row\",\"url\":\"https://beta.example\",\"spaceId\":\"sp-1\",\"active\":false}," +
+    "{\"id\":101,\"title\":\"Split Left\",\"url\":\"https://left.example\",\"spaceId\":\"sp-1\",\"inSplit\":true,\"splitId\":\"sp-pair\"}," +
+    "{\"id\":102,\"title\":\"Split Right\",\"url\":\"https://right.example\",\"spaceId\":\"sp-1\",\"inSplit\":true,\"splitId\":\"sp-pair\"}" +
+    "]}",
+  )
+}
+
+test "Multi-surface sidebar: X click routes to own surface and survives second surface detach with colliding NodeIds" {
+  with_zan_test_globals(fn() {
+    let calls1 : Array[String] = []
+    let calls2 : Array[String] = []
+    let store1 = SidebarStore::new(501, fn(m, p) { calls1.push(m + ":" + p) }, fn(_, _, _, _) { () })
+    let store2 = SidebarStore::new(502, fn(m, p) { calls2.push(m + ":" + p) }, fn(_, _, _, _) { () })
+    let snap = multi_surface_tabs_snapshot()
+    store1.apply_snapshot(snap)
+    store2.apply_snapshot(snap)
+
+    let t = ui::Tester::tree(
+      fn(root : view::View) -> Unit { build_sidebar_view(root, store1) },
+      w=240.0,
+      h=720.0,
+      platform=3,
+      keys=3,
+      theme=lg::ui_theme,
+      windows_beside=true,
+    )
+    ui::set_window_tree(fn(_id : Int, _what : String) {
+      fn(root : view::View) -> Unit { build_sidebar_view(root, store2) }
+    })
+    t.run_for(200.0)
+
+    let wid2 = ui::window_open_here("sidebar")
+    debug_assert(wid2 > 0, "second sidebar window must open")
+    t.set_window_beside_size(wid2, 240.0, 720.0)
+    t.run_for(200.0)
+
+    let beta = t.get(view::Role::Button, label="Beta Row").rect
+    let bx = beta.0 + beta.2 - 14.0
+    let by = beta.1 + beta.3 * 0.5
+    let split_l = t.get(view::Role::Button, label="Split Left").rect
+    let slx = split_l.0 + split_l.2 - 10.0
+    let sly = split_l.1 + split_l.3 * 0.5
+
+    // 1) Both surfaces alive with identical tab IDs: clicking X on surface 1 must invoke on store1, never store2.
+    calls1.clear()
+    calls2.clear()
+    t.move_to(bx, by)
+    t.frame(ms=16.0)
+    t.tap_once(bx, by)
+    t.run_for(120.0)
+    debug_assert(calls1.contains("closeTab:{\"id\":2}"), "live dual-surface: X click on Beta Row must close on store1, got s1=" + calls1.join(",") + " s2=" + calls2.join(","))
+    debug_assert(!calls2.contains("closeTab:{\"id\":2}"), "live dual-surface: X click on surface 1 must NOT route to store2, got s2=" + calls2.join(","))
+
+    calls1.clear()
+    calls2.clear()
+    t.move_to(slx, sly)
+    t.frame(ms=16.0)
+    t.tap_once(slx, sly)
+    t.run_for(120.0)
+    debug_assert(calls1.contains("closeTab:{\"id\":101}"), "live dual-surface: X click on Split Left must close on store1, got s1=" + calls1.join(",") + " s2=" + calls2.join(","))
+    debug_assert(!calls2.contains("closeTab:{\"id\":101}"), "live dual-surface: X click on Split Left must NOT route to store2, got s2=" + calls2.join(","))
+
+    // 2) Detaching surface 2 (whose rows share identical NodeIds in its own Tree) must NOT evict surface 1's rows.
+    zan_pion_detach(wid2)
+    t.run_for(120.0)
+
+    calls1.clear()
+    calls2.clear()
+    t.move_to(10.0, 10.0)
+    t.frame(ms=16.0)
+    t.move_to(bx, by)
+    t.frame(ms=16.0)
+    t.tap_once(bx, by)
+    t.run_for(120.0)
+    debug_assert(calls1.contains("closeTab:{\"id\":2}"), "after surface 2 detach: X click on Beta Row must still close on store1, got " + calls1.join(","))
+
+    calls1.clear()
+    t.move_to(slx, sly)
+    t.frame(ms=16.0)
+    t.tap_once(slx, sly)
+    t.run_for(120.0)
+    debug_assert(calls1.contains("closeTab:{\"id\":101}"), "after surface 2 detach: X click on Split Left must still close on store1, got " + calls1.join(","))
+
+    // 3) Global middle-press and shell_close_tab_by_pointer must also survive surface 2 detach.
+    calls1.clear()
+    t.move_to(bx, by)
+    t.frame(ms=16.0)
+    debug_assert(shell_ui::shell_middle_press(), "after surface 2 detach: middle-press on Beta Row must still match")
+    debug_assert(calls1.contains("closeTab:{\"id\":2}"), "after surface 2 detach: middle-press on Beta Row must invoke closeTab, got " + calls1.join(","))
+
+    calls1.clear()
+    t.move_to(slx, sly)
+    t.frame(ms=16.0)
+    debug_assert(shell_ui::shell_middle_press(), "after surface 2 detach: middle-press on Split Left must still match")
+    debug_assert(calls1.contains("closeTab:{\"id\":101}"), "after surface 2 detach: middle-press on Split Left must invoke closeTab, got " + calls1.join(","))
+
+    calls1.clear()
+    shell_ui::shell_close_tab_by_pointer("2")
+    debug_assert(calls1.contains("closeTab:{\"id\":2}"), "after surface 2 detach: shell_close_tab_by_pointer(2) must still invoke on store1, got " + calls1.join(","))
+
+    t.dispose()
+  })
+}
