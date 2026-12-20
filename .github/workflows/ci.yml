@@ -726,31 +726,6 @@ jobs:
           "C:\Program Files\LLVM\bin\clang.exe" -std=c11 -O2 -Wall -Wextra -Werror installer/ui/src/pipe_bridge.c installer/ui/tests/pipe_bridge_win_test.c -o out\pipe_bridge_win_test.exe
           if errorlevel 1 exit /b 1
 
-      # The update window (ZAN_UPDATE_UI=1, as zan-updater relaunch starts it): a GUI-subsystem program reading its
-      # stdin pipe, gone soon after that pipe ends (at once after DONE, 8 s after ERROR).
-      - name: Update window reads its stdin pipe and exits with it (D3D11)
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $uiExe = (Resolve-Path "out\zan-setup-ui.exe").Path
-          foreach ($case in @(@{ Last = "DONE`tC:\Program Files\Zan\ZanLauncher.exe"; Within = 5000 }, @{ Last = "ERROR`tAdministrator approval was cancelled."; Within = 15000 })) {
-            $psi = [System.Diagnostics.ProcessStartInfo]::new($uiExe)
-            $psi.UseShellExecute = $false
-            $psi.RedirectStandardInput = $true
-            $psi.Environment["ZAN_UPDATE_UI"] = "1"
-            $psi.Environment["ZAN_UPDATE_VERSION"] = "0.5.8"
-            $p = [System.Diagnostics.Process]::Start($psi)
-            $p.StandardInput.WriteLine("PROGRESS`t-1`tInstalling update`t")
-            Start-Sleep -Milliseconds 800
-            $p.StandardInput.WriteLine("PROGRESS`t100`tStarting Zan`t")
-            $p.StandardInput.WriteLine($case.Last)
-            $sw = [System.Diagnostics.Stopwatch]::StartNew()
-            $p.StandardInput.Close()
-            if (-not $p.WaitForExit($case.Within)) { $p.Kill(); throw "update window still running $($case.Within) ms after its pipe ended ($($case.Last))" }
-            if ($p.ExitCode -ne 0) { throw "update window exited $($p.ExitCode)" }
-            Write-Host "update window gone $($sw.ElapsedMilliseconds) ms after its pipe ended ($($case.Last.Split("`t")[0]))"
-          }
-
       - name: Run Real Single-File SFX (Embedded D3D11 UI + Real ZanLauncher) E2E
         shell: pwsh
         run: |
@@ -956,7 +931,10 @@ jobs:
           $stub34 = Join-Path $work "zan-setup-0.3.4.exe"
           $stub35 = Join-Path $work "zan-setup-0.3.5.exe"
           $buildClock = [Diagnostics.Stopwatch]::StartNew()
+          # Run the D3D11 pipe test in the same four slots as the builds. Drain it and
+          # propagate failures before packing or launching any installer UI.
           Invoke-ParallelSteps (@(
+            @{ Name = "update-window"; Exe = (Get-Process -Id $PID).Path; Args = @("-NoProfile", "-File", "scripts/release/test-win-update-window.ps1"); Cwd = $repoDir; PrintOutput = $true },
             @{ Name = "pion-launcher"; Exe = "node"; Args = @("scripts/release/win-pion-build.mjs", "launcher", "0.3.4", $realLauncher); Cwd = $repoDir; PrintOutput = $false },
             @{ Name = "pion-release-tool"; Exe = "node"; Args = @("scripts/release/win-pion-build.mjs", "--tool", ".", $releaseTool); Cwd = $repoDir; PrintOutput = $false },
             @{ Name = "pion-setup-034"; Exe = "node"; Args = @("scripts/release/win-pion-build.mjs", "setup", "0.3.4", $stub34); Cwd = $repoDir; PrintOutput = $false },

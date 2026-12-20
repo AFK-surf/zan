@@ -1118,6 +1118,38 @@ class NativeCI(unittest.TestCase):
             self.assertTrue(block, f"missing job {installer_job} in ci.yml")
             self.assertNotIn("DisableRealtimeMonitoring", block, f"ci.yml:{installer_job} must keep runner default Defender")
 
+    def test_machine_installer_reuses_versioned_binaries(self):
+        script = (SCRIPTS.parents[1] / "scripts/release/test-win-machine-installer.ps1").read_text(encoding="utf-8")
+        self.assertIn('Join-Path $work "zan-setup-machine-$ver.exe"', script)
+        self.assertIn('"setup/machine", $ver, (Get-MachineStub $ver)', script)
+        self.assertIn('"--stub", (Get-MachineStub $ver)', script)
+        self.assertEqual(re.findall(r'Start-MachineStub "([^"]+)"', script), ["0.4.6", "0.4.7", "0.4.8"])
+        self.assertLess(script.index('Wait-Builds @($toolBuild, $updaterBuild, $stub46, $stub47)'),
+                        script.index('$b46 = Start-Setup'))
+        child_functions = next(line for line in script.splitlines() if '@("Start-Build", "Wait-Builds"' in line)
+        for helper in ("Get-MachineStub", "Start-MachineStub"):
+            self.assertIn(f'"{helper}"', child_functions)
+        self.assertIn('Copy-Item $launcherBin (Join-Path $work "ZanLauncher-e2e-0.4.6.exe")', script)
+        self.assertEqual(re.findall(r'Start-E2eLauncher "([^"]+)"', script), ["0.4.7", "0.4.8"])
+        self.assertLess(script.index('Wait-Builds @($e2ePipeline)'), script.index('$machineStub = Get-MachineStub "0.4.8"'))
+
+    def test_windows_update_window_joins_builds_before_packing(self):
+        root = SCRIPTS.parents[1]
+        job = self._extract_job_block((root / ".github/workflows/ci.yml").read_text(encoding="utf-8"),
+                                      "win-installer-smoke")
+        builds = job.split("Invoke-ParallelSteps (@(", 1)[1].split(") + $pbBuildTasks) 4", 1)[0]
+        self.assertIn('"pion-release-tool"', builds)
+        self.assertIn('"-File", "scripts/release/test-win-update-window.ps1"', builds)
+        self.assertNotIn('"pack-sfx-034"', builds)
+        self.assertIn('if ($rc -ne 0) { $failed +=', job)
+        self.assertIn('if ($failed.Count -gt 0) { throw', job)
+        pipe = (root / "scripts/release/test-win-update-window.ps1").read_text(encoding="utf-8")
+        for outcome, deadline in (("DONE", 5000), ("ERROR", 15000)):
+            self.assertRegex(pipe, rf'Last = "{outcome}`t[^"]+"; Within = {deadline} }}')
+        self.assertIn('$p.StandardInput.Close()', pipe)
+        self.assertIn('if (-not $p.WaitForExit($case.Within)) { $p.Kill(); throw', pipe)
+        self.assertIn('if ($p.ExitCode -ne 0) { throw', pipe)
+
     def test_macos_update_window_smoke_overlaps_and_drains_before_leak_gate(self):
         repo_root = SCRIPTS.parents[1]
         ci_text = (repo_root / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
