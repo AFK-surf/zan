@@ -135,8 +135,27 @@ ZanShellView::ZanShellView(
   anchor->SetCanProcessEventsWithinSubtree(false);
   anchor->SetBounds(0, 0, 28, 28);
   extension_popup_anchor_ = AddChildView(std::move(anchor));
+#if BUILDFLAG(IS_WIN)
+  if (ZanInvarLoader::ForSidebar()->ShouldDeferStartupInit()) {
+    deferred_invar_init_pending_ = true;
+    ZanInvarSidebar::ApplyInitialWindowPreferences(browser_);
+    ZanInvarLoader::ForSidebar()->WaitForPrewarmThenRun(
+        base::BindOnce(&ZanShellView::CompleteDeferredInvarInit,
+                       weak_factory_.GetWeakPtr()));
+  } else {
+    InitInvarSidebar();
+  }
+#else
+  InitInvarSidebar();
+#endif
+}
+
+void ZanShellView::InitInvarSidebar() {
+  if (invar_sidebar_) {
+    return;
+  }
   invar_sidebar_ = std::make_unique<ZanInvarSidebar>(
-      this, browser, state_controller, invar_host_, window_id_);
+      this, browser_, state_controller_, invar_host_, window_id_);
   if (!invar_sidebar_->Init()) {
     invar_sidebar_.reset();
     // Release shortcut interception so Cmd+L / Cmd+T fall through to
@@ -153,7 +172,8 @@ ZanShellView::ZanShellView(
     // AddedToWidget() in case BrowserView has not registered its toolbar hook.
     needs_fallback_toolbar_ = true;
     SetTopToolbarVisible(browser_, true);
-  } else {
+    return;
+  }
   if (overlay_) {
     overlay_->SetInvarSidebar(invar_sidebar_.get());
   }
@@ -181,8 +201,32 @@ ZanShellView::ZanShellView(
             }
           },
           weak_factory_.GetWeakPtr()));
+  if (multi_contents_view_ && empty_ntp_) {
+    empty_ntp_->BindMultiContentsView(multi_contents_view_);
   }
 }
+
+#if BUILDFLAG(IS_WIN)
+void ZanShellView::CompleteDeferredInvarInit() {
+  if (!deferred_invar_init_pending_) {
+    return;
+  }
+  deferred_invar_init_pending_ = false;
+  InitInvarSidebar();
+  if (GetWidget()) {
+    AttachSidebarToWidget();
+    if (invar_sidebar_) {
+      invar_sidebar_->SetFlyoutCornerRadii(flyout_top_corner_radius_dip_,
+                                           flyout_bottom_corner_radius_dip_);
+      SyncInsets();
+      invar_sidebar_->OnHostBoundsChanged();
+      ScheduleThemeBoundsNotification();
+    }
+    SyncWinFlyoutTextureHost();
+    RefreshTopToolbar(browser_);
+  }
+}
+#endif
 
 ZanShellView::~ZanShellView() {
   content_window_drag_.reset();
@@ -351,6 +395,11 @@ void ZanShellView::OnCopyCurrentUrlVerified(std::u16string expected,
 bool ZanShellView::ShowCommandOverlay(const std::string& intent,
                                       const std::string& scope,
                                       const std::string& initial_query) {
+#if BUILDFLAG(IS_WIN)
+  if (deferred_invar_init_pending_) {
+    CompleteDeferredInvarInit();
+  }
+#endif
   if (intent == "settings" || intent == "command")
     ZanInvarLoader::Get()->MarkAction(intent == "settings" ? 6 : 7);
   return overlay_ && overlay_->ShowFromHost(intent, scope, initial_query);
@@ -858,7 +907,6 @@ void ZanShellView::AddedToWidget() {
         weak_factory_.GetWeakPtr()));
   }
 #endif
-  heartbeat_ = HeartbeatWindow::Observe(GetWidget());
   content_window_drag_ = CreateContentWindowDragController(
       this, browser_, GetWidget(), multi_contents_view_);
   root_view_observation_.Reset();
@@ -866,6 +914,19 @@ void ZanShellView::AddedToWidget() {
   if (views::Widget* widget = GetWidget(); widget && widget->GetRootView()) {
     root_view_observation_.Observe(widget->GetRootView());
     last_root_view_size_ = widget->GetRootView()->size();
+  }
+  AttachSidebarToWidget();
+#if BUILDFLAG(IS_WIN)
+  SyncWinFlyoutTextureHost();
+  if (!win_texture_probe_ && IsWinTextureProbeEnabled() && GetWidget()) {
+    win_texture_probe_ = std::make_unique<ZanWinTextureProbeHost>(GetWidget());
+  }
+#endif
+}
+
+void ZanShellView::AttachSidebarToWidget() {
+  if (!heartbeat_ && GetWidget()) {
+    heartbeat_ = HeartbeatWindow::Observe(GetWidget());
   }
   if (invar_sidebar_) {
     if (!invar_sidebar_->OnAddedToWidget()) {
@@ -887,12 +948,6 @@ void ZanShellView::AddedToWidget() {
   if (needs_fallback_toolbar_) {
     SetTopToolbarVisible(browser_, true);
   }
-#if BUILDFLAG(IS_WIN)
-  SyncWinFlyoutTextureHost();
-  if (!win_texture_probe_ && IsWinTextureProbeEnabled() && GetWidget()) {
-    win_texture_probe_ = std::make_unique<ZanWinTextureProbeHost>(GetWidget());
-  }
-#endif
 }
 
 void ZanShellView::RemovedFromWidget() {
@@ -984,6 +1039,11 @@ bool ZanShellView::HandleBrowserShortcut(const std::string& action) {
   if (!browser_) {
     return false;
   }
+#if BUILDFLAG(IS_WIN)
+  if (deferred_invar_init_pending_) {
+    CompleteDeferredInvarInit();
+  }
+#endif
   if (const int space = SpaceIndexFromShortcutAction(action); space >= 0) {
     return invar_sidebar_ && invar_sidebar_->HandleSelectSpaceShortcut(space);
   }

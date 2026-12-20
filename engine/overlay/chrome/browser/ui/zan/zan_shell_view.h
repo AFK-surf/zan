@@ -163,6 +163,11 @@ class ZanShellView : public views::View,
 
  private:
   void DismissSidebarTransientPopovers();
+  void InitInvarSidebar();
+  void AttachSidebarToWidget();
+#if BUILDFLAG(IS_WIN)
+  void CompleteDeferredInvarInit();
+#endif
   void ResetSidebarObservation();
   void OnEvent(const ui::Event& event) override;
   void OnWidgetActivationChanged(views::Widget* widget, bool active) override;
@@ -235,6 +240,7 @@ class ZanShellView : public views::View,
   raw_ptr<ZanInvarTextureViewWin> invar_texture_view_ = nullptr;
   bool win_flyout_texture_fallback_ = false;
   bool win_flyout_texture_active_ = false;
+  bool deferred_invar_init_pending_ = false;
 #endif
   raw_ptr<views::View> extension_popup_anchor_ = nullptr;
   bool last_fullscreen_ = false;

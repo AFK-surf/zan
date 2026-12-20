@@ -1558,6 +1558,25 @@ void ZanInvarSidebar::ReconcileActiveSpaceId() {
   }
 }
 
+void ZanInvarSidebar::ApplyInitialWindowPreferences(
+    BrowserWindowInterface* browser) {
+  if (!browser) {
+    return;
+  }
+  const PrefService* prefs = TopToolbarPrefsFor(browser->GetProfile());
+  if (!prefs) {
+    return;
+  }
+  const bool toolbar_visible = prefs->GetUserPrefValue(kTopToolbarVisiblePref)
+                                   ? prefs->GetBoolean(kTopToolbarVisiblePref)
+                                   : !IsTopToolbarHiddenByDefault();
+  SetTopToolbarHiddenForBrowser(browser, !toolbar_visible);
+  SetSidebarModeForBrowser(browser,
+                           ParseSidebarMode(prefs->GetString(kSidebarModePref)));
+  SetSidebarSideForBrowser(browser,
+                           ParseSidebarSide(prefs->GetString(kSidebarSidePref)));
+}
+
 bool ZanInvarSidebar::TopToolbarPreferredVisible(
     BrowserWindowInterface* browser) const {
   const PrefService* prefs =

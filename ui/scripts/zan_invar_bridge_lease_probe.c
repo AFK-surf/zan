@@ -231,6 +231,10 @@ int32_t mb_embed_get_cursor(int32_t wid) { (void)wid; return 0; }
 void mb_render_set_preferred_adapter_luid(uint32_t low_part, int32_t high_part) {
   (void)low_part; (void)high_part;
 }
+int mb_render_warm_embed_sync(void) { return 1; }
+int mb_render_warm_embed_status(void) { return 0; }
+int mb_render_warm_embed_wait(void) { return 1; }
+void mb_render_warm_embed_discard(void) {}
 #endif
 
 #include "../packages/zan_shell/src/zan_invar_bridge.c"

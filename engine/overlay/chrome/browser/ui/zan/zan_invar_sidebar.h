@@ -175,6 +175,7 @@ class ZanInvarSidebar : public TabStripModelObserver,
   ~ZanInvarSidebar() override;
 
   bool Init();
+  static void ApplyInitialWindowPreferences(BrowserWindowInterface* browser);
   bool OnAddedToWidget();
   void OnRemovedFromWidget();
   void DismissTransientPopovers();
