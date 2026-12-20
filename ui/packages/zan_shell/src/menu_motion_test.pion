@@ -17,9 +17,9 @@ fn mm_card(t : ui::Tester) -> Option[(Double, Double, Double, Double)] {
 
 /// The card as drawn (it leaves the semantics tree as it starts leaving: what is drawn is what a person sees go).
 fn mm_drawn(t : ui::Tester, dark : Bool) -> Option[(Double, Double, Double, Double)] {
-  let veil = zan_menu_glass_veil(dark)
+  let ground = sidebar_menu_ground_for(dark)
   for d in t.drawn() {
-    if d.radius == CTX_CARD_R && d.ground == veil { return Some((d.x, d.y, d.w, d.h)) }
+    if d.radius == CTX_CARD_R && d.ground == ground { return Some((d.x, d.y, d.w, d.h)) }
   }
   None
 }

@@ -1,7 +1,7 @@
 // Windows menus in a window of their own (the page's context menu, the host's popup of the sidebar's row menus) are the
 // system's acrylic, not Liquid Glass (menu_card_surface.pion): the host is asked for it under the card's own rounded
 // rect only, as the card is drawn (its unfolding too), told nothing once it is hidden; a host that refuses it gets a
-// solid card. The sidebar's own menus, and every menu on macOS, stay Liquid Glass and never ask. Mock host, ui::Tester.
+// solid card. The sidebar's own menus, and every menu on macOS, paint opaque and never ask. Mock host, ui::Tester.
 
 import "hostapi"
 import "lg"
@@ -229,7 +229,7 @@ test "Windows host popup: the sidebar's row menu is acrylic in its own window an
   })
 }
 
-test "menus that stay Liquid Glass never ask for acrylic: the sidebar's own on Windows, the page menu on macOS" {
+test "menus that paint opaque never ask for acrylic: the sidebar's own on Windows, the page menu on macOS" {
   with_zan_test_globals(fn() {
     // The sidebar's own menu (Create New), drawn over the sidebar in its surface.
     let store = SidebarStore::new(7603, fn(_, _) { () }, fn(_, _, _, _) { () })
@@ -241,10 +241,10 @@ test "menus that stay Liquid Glass never ask for acrylic: the sidebar's own on W
     t.click(view::Role::Button, label="Create New")
     t.run_for(300.0)
     debug_assert(t.query(view::Role::Region, label="Sidebar Context Menu") is Some(_), "Create New opens in the sidebar")
-    debug_assert(asked.length() == 0 && ma_has_veil(t, false), "the sidebar's own menu: glass, \{asked.length()} asks")
+    debug_assert(asked.length() == 0 && !ma_has_veil(t, false) && ma_card_ground(t) == sidebar_menu_ground_for(false), "the sidebar's own menu: opaque, \{asked.length()} asks")
     t.dispose()
 
-    // The page menu on macOS: its glass as it was, nothing asked.
+    // The page menu on macOS: opaque solid ground, nothing asked.
     let state = signals::signal(PageMenuState::empty())
     let m = ui::Tester::tree(fn(r : view::View) -> Unit {
       build_page_menu_level(r, state, fn(_, _) { () })
@@ -254,7 +254,7 @@ test "menus that stay Liquid Glass never ask for acrylic: the sidebar's own on W
     for dark in [false, true] {
       state.set(ma_page_state(dark, epoch=if dark { 2 } else { 1 }))
       m.run_for(300.0)
-      debug_assert(mac_asked.length() == 0 && ma_has_veil(m, dark), "macOS dark=\{dark}: glass, \{mac_asked.length()} asks")
+      debug_assert(mac_asked.length() == 0 && !ma_has_veil(m, dark) && ma_card_ground(m) == sidebar_menu_ground_for(dark), "macOS dark=\{dark}: opaque, \{mac_asked.length()} asks")
     }
     m.dispose()
   })
