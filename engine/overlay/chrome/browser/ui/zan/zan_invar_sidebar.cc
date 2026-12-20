@@ -2341,6 +2341,30 @@ gfx::Rect ZanInvarSidebar::PopupWorkArea() const {
   return rect;
 }
 
+gfx::Rect ZanInvarSidebar::PopupScreenWorkArea() const {
+  if (!host_view_ || !host_view_->GetWidget() || !host_view_->IsDrawn())
+    return {};
+  auto* browser = host_view_->GetWidget()->GetTopLevelWidget();
+  if (!browser)
+    return {};
+  gfx::Rect rect;
+  if (auto* screen = display::Screen::Get()) {
+    rect = screen->GetDisplayNearestWindow(browser->GetNativeWindow())
+               .work_area();
+  }
+  if (rect.IsEmpty())
+    rect = browser->GetClientAreaBoundsInScreen();
+  auto origin = host_view_->GetBoundsInScreen().origin();
+  rect.Offset(-origin.x(), -origin.y());
+  return rect;
+}
+
+gfx::Point ZanInvarSidebar::SidebarOriginInScreen() const {
+  if (!host_view_ || !host_view_->GetWidget() || !host_view_->IsDrawn())
+    return {};
+  return host_view_->GetBoundsInScreen().origin();
+}
+
 std::optional<AddressAnchorRect> ZanInvarSidebar::AddressAnchorInOverlay()
     const {
   const gfx::Rect work = PopupWorkArea();
@@ -3520,7 +3544,8 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
               if (revision == w->root_revision() &&
                   origin == self->CurrentPopupOrigin())
                 result = w->HandlePopup(method, params, caller.surface, origin,
-                                        self->PopupWorkArea());
+                                        self->PopupScreenWorkArea(),
+                                        self->SidebarOriginInScreen());
               if (caller_is_live()) {
                 if (origin != self->CurrentPopupOrigin())
                   result = base::Value();

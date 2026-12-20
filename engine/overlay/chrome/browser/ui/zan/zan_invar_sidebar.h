@@ -261,6 +261,8 @@ class ZanInvarSidebar : public TabStripModelObserver,
   const std::string& window_id() const { return window_id_; }
   bool IsAttached() const { return attached_to_host_view_ && surface_id_ > 0; }
   gfx::Rect PopupWorkArea() const;
+  gfx::Rect PopupScreenWorkArea() const;
+  gfx::Point SidebarOriginInScreen() const;
   base::DictValue AttachOverlayToSnapshot(
       base::DictValue base_snapshot,
       const base::DictValue& overlay_request,
