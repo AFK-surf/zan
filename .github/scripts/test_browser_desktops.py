@@ -451,6 +451,16 @@ class DesktopTest(unittest.TestCase):
                     ["bash", "-ec", mock + script + "\nprintenv ZAN_GIT_BASH", "test", path + suffix], text=True)
                 self.assertEqual(result.strip(), "C:" + path + ".exe")
 
+    def test_windows_crashpad_capture_covers_ci_and_release_runs(self):
+        desktop = (Path(__file__).resolve().parents[1] / "workflows/browser-desktops.yml").read_text()
+        self.assertIn("ZAN_CAPTURE_CRASHPAD: ${{ inputs.platform == 'win32-x64' }}\n", desktop)
+        for name in ("Summarize Windows browser crashes", "Upload Windows browser crashes"):
+            with self.subTest(step=name):
+                step = desktop.split(f"- name: {name}\n", 1)[1].split("\n", 1)[0]
+                self.assertEqual(step.strip(), "if: failure() && runner.os == 'Windows'")
+        defender = desktop.split("- name: Turn off Defender real-time scan\n", 1)[1].split("\n", 1)[0]
+        self.assertEqual(defender.strip(), "if: runner.os == 'Windows' && inputs.version == ''")
+
     def test_browser_preparation_waits_for_both_ci_tasks(self):
         action = Path(__file__).resolve().parents[1] / "actions/real-browser/action.yml"
         script = action.read_text().split("run: |\n", 1)[1]

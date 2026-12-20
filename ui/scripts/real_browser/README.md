@@ -134,5 +134,6 @@ including the recovery and Node navigation checks.
 Windows CI keeps only the failed fixture's Crashpad dumps and JSON summaries in
 `browser-crashes-win32-x64-<suite>-<attempt>` for three days. The summary includes
 exception code and thread when the minidump contains an exception stream.
-Artifacts are public. Use only synthetic profiles and fixtures. No collection
-runs for installed release candidates or successful checks.
+Release dry runs collect the same way for installed candidates. Artifacts are
+public. Use only synthetic profiles and fixtures. No collection runs for
+successful checks.
