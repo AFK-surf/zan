@@ -4250,6 +4250,11 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
       spec.translucent = params.FindBool("translucent").value_or(false);
       spec.alpha =
           std::clamp(params.FindDouble("alpha").value_or(1.0), 0.0, 1.0);
+      spec.paper_alpha =
+          (spec.translucent && !spec.paper && !spec.dark)
+              ? std::clamp(params.FindDouble("paperAlpha").value_or(0.0), 0.0,
+                           1.0)
+              : 0.0;
       if (const base::ListValue* stops = params.FindList("stops");
           stops && !stops->empty()) {
         uint8_t count = 0;

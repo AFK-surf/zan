@@ -1458,6 +1458,516 @@ int main() {
     print("COMPACT_CAPTION_CONTRAST_PASS")
 
 
+def run_compact_topbar_opaque_and_acrylic_probe(compiler: str, tmp_path: pathlib.Path) -> None:
+    """Extracts the real ZanCompactTopbarView::UpdateAppearance/OnPaint and
+    PaintZanFrameTheme to prove:
+    1. ZanCompactTopbarView forces translucent=false before card_cutout_.Sync
+       and keeps SetFillsBoundsOpaquely strictly consistent with OnPaint (never
+       paints 0 pixels while claiming opaque).
+    2. SetZanCompactTopbarRevealed aligns caption_button_container_ bounds and
+       snap_start with zan_compact_topbar_.
+    3. PaintZanFrameTheme paints a translucent Paper gradient on Windows light
+       Paper Acrylic while keeping macOS light Paper vibrancy clear (0 draws).
+    """
+    frame_cc = patch_source(FRAME_WIN_CC)
+    topbar_cls = cpp_method(frame_cc, "class BrowserFrameViewWin::ZanCompactTopbarView")
+    update_fn = cpp_method(topbar_cls, "void UpdateAppearance(")
+    paint_fn = cpp_method(topbar_cls, "void OnPaint(")
+    reveal_fn = cpp_method(frame_cc, "void BrowserFrameViewWin::SetZanCompactTopbarRevealed(")
+
+    assert "caption_button_container_->SetBounds(" in reveal_fn, (
+        "SetZanCompactTopbarRevealed must align caption_button_container_ bounds "
+        "with bar_bounds before animating"
+    )
+    assert "bar_bounds.y()" in reveal_fn and "bar_bounds.height()" in reveal_fn, (
+        "SetZanCompactTopbarRevealed must use bar_bounds.y()/height() for caption buttons"
+    )
+    assert "!caption_was_visible" in reveal_fn, (
+        "SetZanCompactTopbarRevealed must snap caption_button_container_ start "
+        "transform when it was hidden or newly layered"
+    )
+
+    topbar_probe = r"""
+#include <cassert>
+#include <cstdint>
+#include <optional>
+#include <utility>
+#include "zan_frame_theme_policy.h"
+
+using SkColor = uint32_t;
+constexpr uint8_t SK_AlphaOPAQUE = 0xFFu;
+constexpr SkColor SK_ColorTRANSPARENT = 0x00000000u;
+inline uint8_t SkColorGetA(SkColor c) { return static_cast<uint8_t>((c >> 24) & 0xFFu); }
+
+namespace gfx {
+struct Point { int x = 0, y = 0; };
+struct Size { int w = 0, h = 0; };
+struct Rect { int x = 0, y = 0, w = 800, h = 32; };
+struct Canvas {
+  int fill_rect_calls = 0;
+  SkColor last_fill = 0;
+  void FillRect(const Rect&, SkColor c) { ++fill_rect_calls; last_fill = c; }
+};
+}  // namespace gfx
+
+namespace ui {
+struct Layer {
+  bool fills_opaque = false;
+  void SetFillsBoundsOpaquely(bool v) { fills_opaque = v; }
+};
+}  // namespace ui
+
+namespace zan {
+struct PaintedCall {
+  bool called = false;
+  FrameThemeSpec spec{};
+};
+static PaintedCall g_last_paint;
+
+struct ZanBarCardCutout {
+  int sync_calls = 0;
+  SkColor last_bg = 0;
+  std::optional<FrameThemeSpec> last_theme;
+  void Sync(SkColor bg, std::optional<FrameThemeSpec> theme) {
+    ++sync_calls;
+    last_bg = bg;
+    last_theme = std::move(theme);
+  }
+};
+
+void GetViewWindowCoordinates(const void*, gfx::Point* o, gfx::Size* s) {
+  *o = {240, 0};
+  *s = {1280, 800};
+}
+
+void PaintZanFrameTheme(gfx::Canvas*, const FrameThemeSpec& spec,
+                        const gfx::Point&, const gfx::Size&, const gfx::Rect&) {
+  g_last_paint = {true, spec};
+}
+}  // namespace zan
+
+struct BaseView {
+  virtual ~BaseView() = default;
+  virtual void OnPaint(gfx::Canvas*) {}
+};
+
+struct ZanCompactTopbarViewHarness : BaseView {
+  ui::Layer layer_;
+  int schedule_paint_calls = 0;
+  SkColor bg_color_ = SK_ColorTRANSPARENT;
+  std::optional<zan::FrameThemeSpec> theme_;
+  zan::ZanBarCardCutout card_cutout_;
+
+  ui::Layer* layer() { return &layer_; }
+  gfx::Rect GetLocalBounds() const { return {0, 0, 800, 32}; }
+  void SchedulePaint() { ++schedule_paint_calls; }
+
+""" + update_fn + "\n" + paint_fn + r"""
+};
+
+int main() {
+  ZanCompactTopbarViewHarness bar;
+  gfx::Canvas canvas;
+
+  // 1. Light Paper + Win11 Acrylic (translucent=true): must force opaque for
+  //    both bar and card_cutout_, claim opaque, and paint non-translucent.
+  zan::FrameThemeSpec light_paper = zan::MakeFrameThemeSpec(
+      0xEC, 0xEA, 0xE4, /*paper=*/true, /*dark=*/false, 0.0, {},
+      /*translucent=*/true, /*alpha=*/0.39);
+  bar.UpdateAppearance(0xFFECEAE4u, light_paper);
+  assert(bar.card_cutout_.sync_calls == 1);
+  assert(bar.card_cutout_.last_theme.has_value());
+  assert(!bar.card_cutout_.last_theme->IsTranslucent());
+  assert(bar.layer_.fills_opaque);
+  zan::g_last_paint = {};
+  bar.OnPaint(&canvas);
+  assert(zan::g_last_paint.called);
+  assert(!zan::g_last_paint.spec.IsTranslucent());
+  assert(zan::g_last_paint.spec.paper && !zan::g_last_paint.spec.dark);
+
+  // 2. Dark Paper + Win11 Acrylic (translucent=true): also forced opaque.
+  zan::FrameThemeSpec dark_paper = zan::MakeFrameThemeSpec(
+      0x19, 0x19, 0x19, /*paper=*/true, /*dark=*/true, 0.0, {},
+      /*translucent=*/true, /*alpha=*/0.39);
+  bar.UpdateAppearance(0xFF191919u, dark_paper);
+  assert(!bar.card_cutout_.last_theme->IsTranslucent());
+  assert(bar.layer_.fills_opaque);
+  zan::g_last_paint = {};
+  bar.OnPaint(&canvas);
+  assert(zan::g_last_paint.called && !zan::g_last_paint.spec.IsTranslucent());
+  assert(zan::g_last_paint.spec.paper && zan::g_last_paint.spec.dark);
+
+  // 3. No theme + translucent fallback color: must NOT claim opaque.
+  bar.UpdateAppearance(0x80ECEAE4u, std::nullopt);
+  assert(!bar.layer_.fills_opaque);
+  bar.OnPaint(&canvas);
+  assert(canvas.fill_rect_calls == 1 && canvas.last_fill == 0x80ECEAE4u);
+
+  // 4. No theme + opaque fallback color: claims opaque and fills rect.
+  bar.UpdateAppearance(0xFFECEAE4u, std::nullopt);
+  assert(bar.layer_.fills_opaque);
+  bar.OnPaint(&canvas);
+  assert(canvas.fill_rect_calls == 2 && canvas.last_fill == 0xFFECEAE4u);
+  return 0;
+}
+"""
+    _compile_and_run(topbar_probe, "compact_topbar_opaque", tmp_dir=tmp_path,
+                     include_dirs=[ZAN_DIR], cxx=compiler)
+
+    # Also verify real PaintZanFrameTheme under both Windows (IS_WIN=1) and
+    # macOS (IS_WIN=0) for light/dark translucent Paper.
+    paint_frame_fn = cpp_method(
+        (ZAN_DIR / "zan_frame_theme_view.cc").read_text(encoding="utf-8"),
+        "void PaintZanFrameTheme(",
+    )
+    for is_win in (0, 1):
+        acrylic_probe = f"#define ZAN_TEST_IS_WIN {is_win}\n" + r"""
+#include <algorithm>
+#include <cassert>
+#include <cmath>
+#include <cstdint>
+#include "zan_frame_theme_policy.h"
+
+#define BUILDFLAG(flag) (ZAN_TEST_##flag)
+using SkColor = uint32_t;
+using SkScalar = float;
+struct SkRect {
+  float x, y, w, h;
+  static SkRect MakeXYWH(float x, float y, float w, float h) { return {x, y, w, h}; }
+};
+struct SkMatrix {
+  void setScaleTranslate(float, float, float, float) {}
+};
+enum class SkTileMode { kClamp, kRepeat };
+
+namespace cc {
+struct PaintImage { int tag = 0; };
+struct PaintShader {
+  int tag = 0;
+  static PaintShader MakeImage(const PaintImage& img, SkTileMode, SkTileMode, const SkMatrix*) {
+    return {img.tag};
+  }
+};
+struct PaintFlags {
+  enum Style { kFill_Style };
+  enum class FilterQuality { kLow };
+  SkColor color = 0;
+  float alpha = 1.0f;
+  PaintShader shader{};
+  void setStyle(Style) {}
+  void setColor(SkColor c) { color = c; }
+  void setFilterQuality(FilterQuality) {}
+  void setAlphaf(float a) { alpha = a; }
+  void setShader(PaintShader s) { shader = s; }
+};
+struct PaintCanvas {
+  int draw_count = 0;
+  PaintFlags last_flags{};
+  PaintFlags draws[8]{};
+  void drawRect(const SkRect&, const PaintFlags& f) {
+    if (draw_count < 8) draws[draw_count] = f;
+    ++draw_count;
+    last_flags = f;
+  }
+};
+}  // namespace cc
+
+namespace gfx {
+struct Point { int x_ = 0, y_ = 0; int x() const { return x_; } int y() const { return y_; } };
+struct Size { int w_ = 1280, h_ = 800; int width() const { return w_; } int height() const { return h_; } };
+struct Rect {
+  int x_ = 0, y_ = 0, w_ = 1280, h_ = 8;
+  bool IsEmpty() const { return w_ <= 0 || h_ <= 0; }
+  int x() const { return x_; }
+  int y() const { return y_; }
+  int width() const { return w_; }
+  int height() const { return h_; }
+};
+struct Canvas {
+  cc::PaintCanvas sk;
+  cc::PaintCanvas* sk_canvas() { return &sk; }
+};
+}  // namespace gfx
+
+namespace zan {
+struct FrameThemeImageCache {
+  cc::PaintImage paper_light{101};
+  cc::PaintImage paper_dark{102};
+  cc::PaintImage custom{103};
+  cc::PaintImage paper_grain{201};
+  cc::PaintImage custom_grain{202};
+  static FrameThemeImageCache& Get() { static FrameThemeImageCache c; return c; }
+  const cc::PaintImage& GetPaperGradient(bool dark) { return dark ? paper_dark : paper_light; }
+  const cc::PaintImage& GetCustomGradient(const FrameThemeSpec&) { return custom; }
+  const cc::PaintImage& GetPaperGrain() { return paper_grain; }
+  const cc::PaintImage& GetCustomGrain() { return custom_grain; }
+};
+
+""" + paint_frame_fn + r"""
+}  // namespace zan
+
+int main() {
+  using namespace zan;
+  const gfx::Point origin{0, 0};
+  const gfx::Size win{1280, 800};
+  const gfx::Rect top_gap{0, 0, 1280, 8};
+
+  // Light Paper translucent:
+  FrameThemeSpec light_paper = MakeFrameThemeSpec(0xEC, 0xEA, 0xE4, true, false, 0.0, {}, true, 0.39);
+  gfx::Canvas c_light;
+  PaintZanFrameTheme(&c_light, light_paper, origin, win, top_gap);
+#if ZAN_TEST_IS_WIN
+  assert(c_light.sk.draw_count == 1);
+  assert(c_light.sk.last_flags.shader.tag == 101);
+  assert(std::fabs(c_light.sk.last_flags.alpha - static_cast<float>(kWinLightPaperTranslucentAlpha)) < 1e-5f);
+#else
+  assert(c_light.sk.draw_count == 0);
+#endif
+
+  // Dark Paper translucent: 40% black scrim on both platforms.
+  FrameThemeSpec dark_paper = MakeFrameThemeSpec(0x19, 0x19, 0x19, true, true, 0.0, {}, true, 0.39);
+  gfx::Canvas c_dark;
+  PaintZanFrameTheme(&c_dark, dark_paper, origin, win, top_gap);
+  assert(c_dark.sk.draw_count == 1);
+  assert(c_dark.sk.last_flags.color == kDarkPaperTranslucentScrimArgb);
+  assert(c_dark.sk.last_flags.shader.tag == 0);
+
+  // Opaque light Paper (used by ZanCompactTopbarView): gradient + paper grain.
+  FrameThemeSpec opaque_light = light_paper;
+  opaque_light.translucent = false;
+  gfx::Canvas c_opaque;
+  PaintZanFrameTheme(&c_opaque, opaque_light, origin, win, top_gap);
+  assert(c_opaque.sk.draw_count == 2);
+
+  // Bidirectional cross-threshold swipe between tinted Space and light Paper:
+  // paper_alpha = 0.001 (tinted endpoint), 0.002, 0.5, 0.998, 0.999 (Paper endpoint).
+  auto run_swipe_sample = [&](double pa) -> float {
+    const bool is_paper = pa >= 0.999;
+    const double eff_pa = (pa <= 0.001 || pa >= 0.999) ? 0.0 : pa;
+    const double eff_alpha = is_paper ? 0.45 : (pa <= 0.001 ? 0.45 : 0.45 * (1.0 - pa));
+    FrameThemeSpec s = MakeFrameThemeSpec(
+        0x3A, 0x58, 0xC8, is_paper, false, 0.0, {0x3A58C8}, true, eff_alpha, eff_pa);
+    gfx::Canvas c;
+    PaintZanFrameTheme(&c, s, origin, win, top_gap);
+    if (c.sk.draw_count > 0 && c.sk.last_flags.shader.tag == 101) {
+      return c.sk.last_flags.alpha;
+    }
+    return 0.0f;
+  };
+  const float a_001 = run_swipe_sample(0.001);
+  const float a_002 = run_swipe_sample(0.002);
+  const float a_500 = run_swipe_sample(0.500);
+  const float a_998 = run_swipe_sample(0.998);
+  const float a_999 = run_swipe_sample(0.999);
+#if ZAN_TEST_IS_WIN
+  assert(a_001 == 0.0f);
+  assert(std::fabs(a_002 - static_cast<float>(kWinLightPaperTranslucentAlpha * 0.002)) < 1e-5f);
+  assert(std::fabs(a_500 - static_cast<float>(kWinLightPaperTranslucentAlpha * 0.500)) < 1e-5f);
+  assert(std::fabs(a_998 - static_cast<float>(kWinLightPaperTranslucentAlpha * 0.998)) < 1e-5f);
+  assert(std::fabs(a_999 - static_cast<float>(kWinLightPaperTranslucentAlpha)) < 1e-5f);
+  // No alpha jump across either threshold (<= 0.001 step).
+  assert(std::fabs(a_002 - a_001) < 0.001f);
+  assert(std::fabs(a_999 - a_998) < 0.001f);
+#else
+  assert(a_001 == 0.0f && a_002 == 0.0f && a_500 == 0.0f && a_998 == 0.0f && a_999 == 0.0f);
+#endif
+  return 0;
+}
+"""
+        _compile_and_run(acrylic_probe, f"paint_frame_theme_win_{is_win}",
+                         tmp_dir=tmp_path, include_dirs=[ZAN_DIR], cxx=compiler)
+
+    # End-to-end probe: real ZanCompactTopbarView::UpdateAppearance + OnPaint
+    # calling real PaintZanFrameTheme across a light translucent Space<->Paper
+    # swipe (0.001 / 0.002 / 0.5 / 0.998 / 0.999).
+    e2e_probe = r"""
+#define ZAN_TEST_IS_WIN 1
+#include <algorithm>
+#include <cassert>
+#include <cmath>
+#include <cstdint>
+#include <optional>
+#include <utility>
+#include "zan_frame_theme_policy.h"
+
+#define BUILDFLAG(flag) (ZAN_TEST_##flag)
+using SkColor = uint32_t;
+using SkScalar = float;
+constexpr uint8_t SK_AlphaOPAQUE = 0xFFu;
+constexpr SkColor SK_ColorTRANSPARENT = 0x00000000u;
+inline uint8_t SkColorGetA(SkColor c) { return static_cast<uint8_t>((c >> 24) & 0xFFu); }
+struct SkRect {
+  float x, y, w, h;
+  static SkRect MakeXYWH(float x, float y, float w, float h) { return {x, y, w, h}; }
+};
+struct SkMatrix {
+  void setScaleTranslate(float, float, float, float) {}
+};
+enum class SkTileMode { kClamp, kRepeat };
+
+namespace cc {
+struct PaintImage { int tag = 0; };
+struct PaintShader {
+  int tag = 0;
+  static PaintShader MakeImage(const PaintImage& img, SkTileMode, SkTileMode, const SkMatrix*) {
+    return {img.tag};
+  }
+};
+struct PaintFlags {
+  enum Style { kFill_Style };
+  enum class FilterQuality { kLow };
+  SkColor color = 0;
+  float alpha = 1.0f;
+  PaintShader shader{};
+  void setStyle(Style) {}
+  void setColor(SkColor c) { color = c; }
+  void setFilterQuality(FilterQuality) {}
+  void setAlphaf(float a) { alpha = a; }
+  void setShader(PaintShader s) { shader = s; }
+};
+struct PaintCanvas {
+  int draw_count = 0;
+  PaintFlags draws[8]{};
+  void drawRect(const SkRect&, const PaintFlags& f) {
+    if (draw_count < 8) draws[draw_count] = f;
+    ++draw_count;
+  }
+};
+}  // namespace cc
+
+namespace gfx {
+struct Point { int x_ = 0, y_ = 0; int x() const { return x_; } int y() const { return y_; } };
+struct Size { int w_ = 1280, h_ = 800; int width() const { return w_; } int height() const { return h_; } };
+struct Rect {
+  int x_ = 0, y_ = 0, w_ = 800, h_ = 32;
+  bool IsEmpty() const { return w_ <= 0 || h_ <= 0; }
+  int x() const { return x_; }
+  int y() const { return y_; }
+  int width() const { return w_; }
+  int height() const { return h_; }
+};
+struct Canvas {
+  cc::PaintCanvas sk;
+  cc::PaintCanvas* sk_canvas() { return &sk; }
+  void FillRect(const Rect&, SkColor) {}
+};
+}  // namespace gfx
+
+namespace ui {
+struct Layer {
+  bool fills_opaque = false;
+  void SetFillsBoundsOpaquely(bool v) { fills_opaque = v; }
+};
+}  // namespace ui
+
+namespace zan {
+struct FrameThemeImageCache {
+  cc::PaintImage paper_light{101};
+  cc::PaintImage paper_dark{102};
+  cc::PaintImage custom{103};
+  cc::PaintImage paper_grain{201};
+  cc::PaintImage custom_grain{202};
+  static FrameThemeImageCache& Get() { static FrameThemeImageCache c; return c; }
+  const cc::PaintImage& GetPaperGradient(bool dark) { return dark ? paper_dark : paper_light; }
+  const cc::PaintImage& GetCustomGradient(const FrameThemeSpec&) { return custom; }
+  const cc::PaintImage& GetPaperGrain() { return paper_grain; }
+  const cc::PaintImage& GetCustomGrain() { return custom_grain; }
+};
+
+struct ZanBarCardCutout {
+  std::optional<FrameThemeSpec> last_theme;
+  void Sync(SkColor, std::optional<FrameThemeSpec> theme) { last_theme = std::move(theme); }
+};
+
+void GetViewWindowCoordinates(const void*, gfx::Point* o, gfx::Size* s) {
+  *o = {240, 0};
+  *s = {1280, 800};
+}
+
+""" + paint_frame_fn + r"""
+}  // namespace zan
+
+struct BaseView {
+  virtual ~BaseView() = default;
+  virtual void OnPaint(gfx::Canvas*) {}
+};
+
+struct CompactTopbarE2E : BaseView {
+  ui::Layer layer_;
+  SkColor bg_color_ = SK_ColorTRANSPARENT;
+  std::optional<zan::FrameThemeSpec> theme_;
+  zan::ZanBarCardCutout card_cutout_;
+  ui::Layer* layer() { return &layer_; }
+  gfx::Rect GetLocalBounds() const { return {0, 0, 800, 32}; }
+  void SchedulePaint() {}
+""" + update_fn + "\n" + paint_fn + r"""
+};
+
+int main() {
+  struct Sample {
+    float base_alpha = 0.0f;
+    float paper_grad_alpha = 0.0f;
+    float paper_grain_alpha = 0.0f;
+  };
+  auto run_step = [&](double pa) -> Sample {
+    const bool is_paper = pa >= 0.999;
+    const double eff_pa = (pa <= 0.001 || pa >= 0.999) ? 0.0 : pa;
+    const double eff_alpha = is_paper ? 0.45 : (pa <= 0.001 ? 0.45 : 0.45 * (1.0 - pa));
+    zan::FrameThemeSpec incoming = zan::MakeFrameThemeSpec(
+        0xEB, 0xEB, 0xEB, is_paper, false, 0.0, {0xEBEBEB}, true, eff_alpha, eff_pa);
+
+    CompactTopbarE2E bar;
+    bar.UpdateAppearance(0xFFEBEBEBu, incoming);
+    assert(bar.layer_.fills_opaque);
+    assert(bar.card_cutout_.last_theme.has_value());
+    assert(!bar.card_cutout_.last_theme->IsTranslucent());
+    assert(std::fabs(bar.card_cutout_.last_theme->paper_alpha - eff_pa) < 1e-6);
+
+    gfx::Canvas c;
+    bar.OnPaint(&c);
+    assert(c.sk.draw_count >= 1);
+    Sample out{};
+    out.base_alpha = c.sk.draws[0].alpha;
+    for (int i = 0; i < c.sk.draw_count; ++i) {
+      if (c.sk.draws[i].shader.tag == 101) out.paper_grad_alpha = c.sk.draws[i].alpha;
+      if (c.sk.draws[i].shader.tag == 201) out.paper_grain_alpha = c.sk.draws[i].alpha;
+    }
+    return out;
+  };
+
+  const Sample s001 = run_step(0.001);
+  const Sample s002 = run_step(0.002);
+  const Sample s500 = run_step(0.500);
+  const Sample s998 = run_step(0.998);
+  const Sample s999 = run_step(0.999);
+
+  // Every step starts with a 100%-opaque base draw (final pixel alpha == 1.0).
+  assert(s001.base_alpha == 1.0f && s002.base_alpha == 1.0f &&
+         s500.base_alpha == 1.0f && s998.base_alpha == 1.0f &&
+         s999.base_alpha == 1.0f);
+
+  // Paper gradient + grain overlay alphas match pa continuously across both thresholds.
+  assert(s001.paper_grad_alpha == 0.0f && s001.paper_grain_alpha == 0.0f);
+  assert(std::fabs(s002.paper_grad_alpha - 0.002f) < 1e-5f &&
+         std::fabs(s002.paper_grain_alpha - 0.002f) < 1e-5f);
+  assert(std::fabs(s500.paper_grad_alpha - 0.500f) < 1e-5f &&
+         std::fabs(s500.paper_grain_alpha - 0.500f) < 1e-5f);
+  assert(std::fabs(s998.paper_grad_alpha - 0.998f) < 1e-5f &&
+         std::fabs(s998.paper_grain_alpha - 0.998f) < 1e-5f);
+  assert(s999.paper_grad_alpha == 1.0f && s999.paper_grain_alpha == 1.0f);
+
+  assert(std::fabs(s002.paper_grad_alpha - s001.paper_grad_alpha) <= 0.002f);
+  assert(std::fabs(s002.paper_grain_alpha - s001.paper_grain_alpha) <= 0.002f);
+  assert(std::fabs(s999.paper_grad_alpha - s998.paper_grad_alpha) <= 0.002f);
+  assert(std::fabs(s999.paper_grain_alpha - s998.paper_grain_alpha) <= 0.002f);
+  return 0;
+}
+"""
+    _compile_and_run(e2e_probe, "compact_topbar_opaque_swipe_e2e",
+                     tmp_dir=tmp_path, include_dirs=[ZAN_DIR], cxx=compiler)
+    print("COMPACT_TOPBAR_OPAQUE_AND_ACRYLIC_PASS")
+
+
 def main() -> None:
     compiler = cxx_compiler()
     with tempfile.TemporaryDirectory(prefix="zan_compact_hdr_") as td:
@@ -1466,6 +1976,7 @@ def main() -> None:
         run_extracted_descent_and_snap_probes(compiler, td_path)
         run_caption_fill_probe(compiler, td_path)
         run_caption_contrast_probe(compiler, td_path)
+        run_compact_topbar_opaque_and_acrylic_probe(compiler, td_path)
     print("COMPACT_HEADER_POLICY_TEST_PASS")
 
 

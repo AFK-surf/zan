@@ -203,6 +203,91 @@ int main() {
           "operator== distinguishes translucent");
   }
 
+  // 8. Platform-specific translucent Paper overlay policy.
+  {
+    Check(zan::ResolveTranslucentPaperPaintMode(/*dark=*/false, /*is_windows=*/false) ==
+              zan::TranslucentPaperPaintMode::kClear,
+          "macOS light translucent Paper stays clear for native vibrancy");
+    Check(zan::ResolveTranslucentPaperPaintMode(/*dark=*/false, /*is_windows=*/true) ==
+              zan::TranslucentPaperPaintMode::kPaperGradient,
+          "Windows light translucent Paper paints subtle Paper gradient tint");
+    Check(zan::ResolveTranslucentPaperPaintMode(/*dark=*/true, /*is_windows=*/false) ==
+              zan::TranslucentPaperPaintMode::kDarkScrim,
+          "macOS dark translucent Paper keeps 40% black scrim");
+    Check(zan::ResolveTranslucentPaperPaintMode(/*dark=*/true, /*is_windows=*/true) ==
+              zan::TranslucentPaperPaintMode::kDarkScrim,
+          "Windows dark translucent Paper keeps 40% black scrim");
+    Check(zan::kWinLightPaperTranslucentAlpha > 0.0 &&
+              zan::kWinLightPaperTranslucentAlpha < 1.0,
+          "Windows light translucent Paper alpha stays strictly translucent");
+    Check(zan::kDarkPaperTranslucentScrimArgb == 0x66000000u,
+          "Dark translucent Paper scrim remains 40% black");
+
+    // paper_alpha equality & ResolveTranslucentPaperOverlayAlpha across all 4 quadrants.
+    const zan::FrameThemeSpec a0 = zan::MakeFrameThemeSpec(
+        0x3A, 0x58, 0xC8, false, false, 0.0, {0x3A58C8}, true, 0.225, 0.500);
+    const zan::FrameThemeSpec a1 = zan::MakeFrameThemeSpec(
+        0x3A, 0x58, 0xC8, false, false, 0.0, {0x3A58C8}, true, 0.225, 0.501);
+    const zan::FrameThemeSpec a0_dup = zan::MakeFrameThemeSpec(
+        0x3A, 0x58, 0xC8, false, false, 0.0, {0x3A58C8}, true, 0.225, 0.50001);
+    Check(a0 != a1, "operator== distinguishes paper_alpha steps >= 1e-4");
+    Check(a0 == a0_dup, "operator== tolerates paper_alpha noise < 1e-4");
+
+    Check(std::abs(zan::ResolveTranslucentPaperOverlayAlpha(a0, true) -
+                   0.5 * zan::kWinLightPaperTranslucentAlpha) < 1e-6,
+          "Windows light translucent swipe overlays 0.35 * paper_alpha");
+    Check(zan::ResolveTranslucentPaperOverlayAlpha(a0, false) == 0.0,
+          "macOS light translucent swipe never overlays Paper gradient");
+
+    const zan::FrameThemeSpec pure_paper = zan::MakeFrameThemeSpec(
+        0xEC, 0xEA, 0xE4, true, false, 0.0, {}, true, 0.39, 0.0);
+    Check(std::abs(zan::ResolveTranslucentPaperOverlayAlpha(pure_paper, true) -
+                   zan::kWinLightPaperTranslucentAlpha) < 1e-6,
+          "Windows pure light translucent Paper overlays 0.35");
+    Check(zan::ResolveTranslucentPaperOverlayAlpha(pure_paper, false) == 0.0,
+          "macOS pure light translucent Paper overlays 0.0");
+
+    const zan::FrameThemeSpec dark_swipe = zan::MakeFrameThemeSpec(
+        0x3A, 0x58, 0xC8, false, true, 0.0, {0x3A58C8}, true, 0.425, 0.5);
+    Check(dark_swipe.paper_alpha == 0.0 &&
+              zan::ResolveTranslucentPaperOverlayAlpha(dark_swipe, true) == 0.0 &&
+              zan::ResolveTranslucentPaperOverlayAlpha(dark_swipe, false) == 0.0,
+          "Dark translucent swipe zeroes paper_alpha and overlay");
+
+    const zan::FrameThemeSpec opaque_swipe = zan::MakeFrameThemeSpec(
+        0x3A, 0x58, 0xC8, false, false, 0.0, {0x3A58C8}, false, 1.0, 0.5);
+    Check(opaque_swipe.paper_alpha == 0.0 &&
+              zan::ResolveTranslucentPaperOverlayAlpha(opaque_swipe, true) == 0.0 &&
+              zan::ResolveOpaquePaperOverlayAlpha(opaque_swipe) == 0.0,
+          "Pure opaque theme zeroes paper_alpha and both overlays");
+
+    // Forced-opaque surface (e.g. ZanCompactTopbarView) retains paper_alpha from
+    // the translucent swipe payload when setting translucent = false.
+    zan::FrameThemeSpec forced_opaque = a0;
+    forced_opaque.translucent = false;
+    Check(forced_opaque.HasPaperOverlay() && forced_opaque.IsTextured() &&
+              !forced_opaque.HasGradient(),
+          "1-stop solid light theme with paper_alpha > 0.0001 is textured without gradient");
+    zan::FrameThemeSpec solid_no_overlay = forced_opaque;
+    solid_no_overlay.paper_alpha = 0.0;
+    Check(!solid_no_overlay.HasPaperOverlay() && !solid_no_overlay.IsTextured() &&
+              !solid_no_overlay.HasGradient(),
+          "1-stop solid light theme with paper_alpha == 0 is not textured");
+    Check(std::abs(zan::ResolveOpaquePaperOverlayAlpha(forced_opaque) - 0.5) < 1e-6,
+          "Forced-opaque light swipe overlays Paper at paper_alpha");
+    Check(zan::ResolveOpaquePaperOverlayAlpha(a0) == 0.0,
+          "Translucent swipe returns 0 for opaque overlay");
+    zan::FrameThemeSpec forced_opaque_paper = pure_paper;
+    forced_opaque_paper.translucent = false;
+    forced_opaque_paper.paper_alpha = 0.5;
+    Check(zan::ResolveOpaquePaperOverlayAlpha(forced_opaque_paper) == 0.0,
+          "Pure paper theme returns 0 for opaque overlay (already paints Paper)");
+    zan::FrameThemeSpec forced_opaque_dark = forced_opaque;
+    forced_opaque_dark.dark = true;
+    Check(zan::ResolveOpaquePaperOverlayAlpha(forced_opaque_dark) == 0.0,
+          "Dark theme returns 0 for opaque overlay");
+  }
+
   std::cout << "FRAME_THEME_POLICY_TEST_PASS checks=" << g_checks << "\n";
   return 0;
 }

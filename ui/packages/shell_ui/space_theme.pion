@@ -380,6 +380,7 @@ pub fn shell_frame_theme_payload(
   grain : Double,
   translucent~ : Bool = false,
   alpha~ : Double = 1.0,
+  paper_alpha~ : Double = 0.0,
 ) -> String {
   let rgba = if stops.length() > 0 { stops[0] } else { 0xEDEDEFFFL }
   let r = ((rgba >> 24) & 0xFFL).to_int()
@@ -395,6 +396,12 @@ pub fn shell_frame_theme_payload(
   let dark_s = if dark { "true" } else { "false" }
   if translucent {
     let alpha_q = (if alpha <= 0.0 { 0.0 } else if alpha >= 1.0 { 1.0 } else { alpha } * 1000.0).round() / 1000.0
+    if !paper && !dark && paper_alpha > 0.0 {
+      let paper_alpha_q = (if paper_alpha <= 0.0 { 0.0 } else if paper_alpha >= 1.0 { 1.0 } else { paper_alpha } * 1000.0).round() / 1000.0
+      if paper_alpha_q > 0.0 {
+        return "{\"r\":\{r},\"g\":\{g},\"b\":\{b},\"paper\":\{paper_s},\"dark\":\{dark_s},\"grain\":\{grain_q},\"stops\":[\{stops_json}],\"translucent\":true,\"alpha\":\{alpha_q},\"paperAlpha\":\{paper_alpha_q}}"
+      }
+    }
     "{\"r\":\{r},\"g\":\{g},\"b\":\{b},\"paper\":\{paper_s},\"dark\":\{dark_s},\"grain\":\{grain_q},\"stops\":[\{stops_json}],\"translucent\":true,\"alpha\":\{alpha_q}}"
   } else {
     "{\"r\":\{r},\"g\":\{g},\"b\":\{b},\"paper\":\{paper_s},\"dark\":\{dark_s},\"grain\":\{grain_q},\"stops\":[\{stops_json}]}"
@@ -486,7 +493,15 @@ pub fn shell_frame_theme_payload_blended(
       let blended_alpha = alpha * (1.0 - paper_alpha) + 0.40 * paper_alpha
       return shell_frame_theme_payload(mixed, false, dark, grain, translucent=true, alpha=blended_alpha)
     }
-    return shell_frame_theme_payload(stops, false, dark, grain, translucent=true, alpha=alpha * (1.0 - paper_alpha))
+    return shell_frame_theme_payload(
+      stops,
+      false,
+      dark,
+      grain,
+      translucent=true,
+      alpha=alpha * (1.0 - paper_alpha),
+      paper_alpha=paper_alpha,
+    )
   }
   let (warm, cool) = sidebar_paper_colors(dark)
   let mixed = st_mix_stops(stops, [warm, cool], paper_alpha)
