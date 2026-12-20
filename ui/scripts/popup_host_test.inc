@@ -235,7 +235,7 @@ struct ZanOverlayWidget {
   void HideIfFocusMovedToBrowser(uint64_t) {}
   void FocusInvarSurface(bool) {}
   void KickVsyncPump() {}
-  base::Value HandlePopup(const std::string&, const base::DictValue&, PopupSurface, const PopupOrigin&, const gfx::Rect&);
+  base::Value HandlePopup(const std::string&, const base::DictValue&, PopupSurface, const PopupOrigin&, const gfx::Rect&, const gfx::Point&);
   bool ClosePopup(const std::string&);
   void DismissPopup();
   uint64_t surface_instance_ = 1;
@@ -320,13 +320,14 @@ void Run() {
     ZanOverlayWidget w, other;
     other.window_id_=other.sidebar.origin.window="two";
     gfx::Rect area{-10,-20,1200,800};
+    gfx::Point sidebar_origin{110,220};
     base::DictValue p;
     p.Set("popupId", "first"); p.Set("openerToken", "row42");
     p.Set("inputSource", source); p.Set("payload", kind);
     p.Set("anchorLocalDip", RectDict({225,110,0,0}));
     p.Set("boundsLocalDip", RectDict({225,110,212,124}));
     auto invoke=[&](auto& window, std::string method, int caller) {
-      return window.HandlePopup(method,p,{caller,1},window.sidebar.origin,area);
+      return window.HandlePopup(method,p,{caller,1},window.sidebar.origin,area,sidebar_origin);
     };
     assert(invoke(w,"popupGeometry",1).dict->FindInt("x")==-10);
     assert(!invoke(w,"popupOpen",2).value);
@@ -560,6 +561,36 @@ void Run() {
     assert(!old_call.IsLive(other.sidebar.origin.surface,other.surface()));
     p.Set("windowId","two"); p.Set("generation",1);
     assert(!invoke(other,"popupUpdate",1).value);
+  }
+  // Display work area larger than the browser client area: a popup placed past
+  // the browser window's right/bottom edges stays unclipped until the display
+  // edge and lands at exact screen coordinates via sidebar_origin_in_screen.
+  {
+    ZanOverlayWidget w;
+    w.browser.client = gfx::Rect{100, 200, 320, 400};
+    gfx::Point sidebar_origin{110, 220};
+    // Display work area (0, 25, 1728, 1092) in sidebar-local DIP:
+    gfx::Rect display_area{-110, -195, 1728, 1092};
+    base::DictValue p;
+    p.Set("popupId", "outside-window");
+    p.Set("openerToken", "space-row");
+    p.Set("inputSource", "pointer");
+    p.Set("payload", "space");
+    p.Set("anchorLocalDip", RectDict({225, 360, 0, 0}));
+    // Extends past both browser right (310 local) and browser bottom (380 local),
+    // but fits inside display work area (right 1618, bottom 897).
+    p.Set("boundsLocalDip", RectDict({225, 360, 220, 240}));
+    int gen = w.HandlePopup("popupOpen", p, {1, 1}, w.sidebar.origin,
+                            display_area, sidebar_origin).value;
+    assert(gen > 0 && w.visible);
+    assert(w.actual_bounds == gfx::Rect(335, 580, 220, 240));
+    // Past the display bottom (897 local -> 1117 screen): host clips to display edge.
+    p.Set("windowId", w.window_id_);
+    p.Set("generation", gen);
+    p.Set("boundsLocalDip", RectDict({225, 800, 220, 200}));
+    assert(w.HandlePopup("popupUpdate", p, {2, 1}, w.sidebar.origin,
+                         display_area, sidebar_origin).value == gen);
+    assert(w.actual_bounds == gfx::Rect(335, 1020, 220, 97));
   }
 }
 }

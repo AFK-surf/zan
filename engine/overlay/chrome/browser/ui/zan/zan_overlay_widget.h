@@ -76,7 +76,8 @@ class ZanOverlayWidget : public views::WidgetObserver {
                           const base::DictValue& params,
                           PopupSurface caller,
                           const PopupOrigin& origin,
-                          const gfx::Rect& work_area);
+                          const gfx::Rect& work_area,
+                          const gfx::Point& sidebar_origin_in_screen);
   void DismissPopup();
 
   bool IsShowing() const;

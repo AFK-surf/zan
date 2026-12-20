@@ -424,11 +424,13 @@ void ZanOverlayWidget::HandleInvarInvoke(uint64_t req_id,
   }
 }
 
-base::Value ZanOverlayWidget::HandlePopup(const std::string& method,
-                                          const base::DictValue& params,
-                                          PopupSurface caller,
-                                          const PopupOrigin& origin,
-                                          const gfx::Rect& work_area) {
+base::Value ZanOverlayWidget::HandlePopup(
+    const std::string& method,
+    const base::DictValue& params,
+    PopupSurface caller,
+    const PopupOrigin& origin,
+    const gfx::Rect& work_area,
+    const gfx::Point& sidebar_origin_in_screen) {
   auto* browser = GetBrowserWidget();
   if (!browser || origin.surface.slot <= 0 || window_id_ != origin.window)
     return {};
@@ -466,7 +468,7 @@ base::Value ZanOverlayWidget::HandlePopup(const std::string& method,
   if (!placement)
     return {};
   // Only the UI chooses where to flip or inset. The host intersects its
-  // proposed rectangle (including painted shadow) with the native client.
+  // proposed rectangle (including painted shadow) with the display work area.
   placement->Intersect(work_area);
   if (placement->IsEmpty()) {
     if (!opening)
@@ -480,8 +482,7 @@ base::Value ZanOverlayWidget::HandlePopup(const std::string& method,
   if (!anchor_local)
     return {};
   gfx::Rect screen = *placement;
-  auto client = browser->GetClientAreaBoundsInScreen().origin();
-  screen.Offset(client.x() - work_area.x(), client.y() - work_area.y());
+  screen.Offset(sidebar_origin_in_screen.x(), sidebar_origin_in_screen.y());
   base::DictValue popup;
   if (opening) {
     const auto* source = params.FindString("inputSource");
