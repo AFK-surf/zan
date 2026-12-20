@@ -1,4 +1,5 @@
 """Offline checks for native CI, with synthetic modules and no downloaded icons."""
+import ast
 import io
 import hashlib
 import os
@@ -1074,6 +1075,57 @@ class NativeCI(unittest.TestCase):
         self.assertIn('$cpath = @(".pion", ".pion-rt")', script)
         self.assertIn('if (-not $cpath) { throw "No Pion runtime in .pion or .pion-rt" }', script)
         self.assertIn('$env:CPATH = $cpath', script)
+
+    def test_windows_updater_direct_toolchain_and_fallback(self):
+        root = SCRIPTS.parents[1]
+        script = (root / "scripts/release/win-pion-env.ps1").read_text(encoding="utf-8")
+        for tool in ("cl.exe", "link.exe", "lib.exe", "rc.exe", "signtool.exe"):
+            self.assertLess(script.index(tool), script.index('$env:VSCMD_VER = "direct-$msvcVer"'))
+        self.assertIn('Sort-Object { [version]$_.Name } -Descending', script)
+        self.assertIn('if (-not $Direct -or -not (Use-DirectMsvc $vs))', script)
+        self.assertIn(r'cmd.exe /c "`"$vs\VC\Auxiliary\Build\vcvars64.bat', script)
+        ci = (root / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+        updater = self._extract_job_block(ci, "updater-win")
+        self.assertIn('Use-PionToolchain (Resolve-Path ".").Path -Direct', updater)
+        parity_step = '& python -X utf8 .github/scripts/test-updater-win.py --run-parity'
+        cleanup = 'Remove-Item Env:PSModulePath -ErrorAction SilentlyContinue'
+        self.assertLess(updater.index('check --locked --json updater/pion'), updater.index(cleanup))
+        self.assertLess(updater.index(cleanup), updater.index(parity_step))
+
+        parity = (root / "updater/pion/parity_test.py").read_text(encoding="utf-8")
+        self.assertIn('if k.upper() != "PSMODULEPATH"', parity)
+        calls = [node for node in ast.walk(ast.parse(parity))
+                 if isinstance(node, ast.Call) and node.args and isinstance(node.args[0], ast.List)
+                 and node.args[0].elts and isinstance(node.args[0].elts[0], ast.Constant)
+                 and node.args[0].elts[0].value == "powershell"]
+        self.assertGreaterEqual(len(calls), 4)
+        for call in calls:
+            with self.subTest(line=call.lineno):
+                kwargs = {kw.arg: ast.unparse(kw.value) for kw in call.keywords}
+                self.assertEqual(kwargs.get("env"), "win_powershell_env()")
+        sfx = self._extract_job_block(ci, "updater-win-sfx")
+        self.assertIn("test-win-machine-installer.ps1", sfx)
+        self.assertNotIn("actions/setup-node", sfx)
+        self.assertNotIn("MpPreference", sfx)
+
+    def test_machine_installer_reuses_standard_user_in_t18(self):
+        script = (SCRIPTS.parents[1] / "scripts/release/test-win-machine-installer.ps1").read_text(encoding="utf-8")
+        self.assertIn('Use-PionToolchain $repoRoot -Direct', script)
+        t18 = script.split("  # T18.", 1)[1].split('Write-Host "PASS T18', 1)[0]
+        self.assertEqual(t18.count('$worker = [Diagnostics.Process]::Start('), 1)
+        self.assertIn('$start.Password = $cred.Password', t18)
+        self.assertIn('$start.LoadUserProfile = $true', t18)
+        self.assertEqual(t18.count('Assert-StandardIdentity\n'), 2)
+        self.assertIn('ZAN_STD_DONE:${token}:$code', t18)
+        self.assertIn('if ($Matches[1] -ne \'0\') { throw', t18)
+        self.assertIn('Remove-Item -LiteralPath $stdScript', t18)
+        self.assertLess(t18.index('$buildProcs += $worker'), t18.index('foreach ($mode'))
+        cleanup = t18.split('Remove-IfExists $progDataZan')[-1]
+        self.assertIn('} finally {', cleanup)
+        self.assertIn('$worker.StandardInput.WriteLine("EXIT")', cleanup)
+        self.assertIn('$worker.Kill($true)', cleanup)
+        self.assertIn('Remove-Item -LiteralPath $workerFile', cleanup)
+        self.assertLess(script.rindex('foreach ($bp in $buildProcs)'), script.index('Remove-StdUser $stdUser'))
 
     def test_macos_spotlight_and_windows_defender_guards(self):
         repo_root = SCRIPTS.parents[1]
