@@ -14,6 +14,9 @@
 ///| On Windows (`win_caption_buttons`, said by the host) the bar draws the window's own Minimize / Maximize or Restore
 ///| / Close at its trailing end (`lz_caption_keys`), Zen's on Windows, asking the host to act; an older host or a Mac
 ///| says nothing of them and keeps its caption insets.
+///| On Windows the bar is the Mac's mirrored about its window controls (`little_zan_actions_lead`): with the window's
+///| buttons at its trailing end, Copy URL and the split capsule lead, Back before them and the Space menu hanging from
+///| the capsule's leading edge, and the Profile tag trails beside the buttons, so neither end of the bar carries both.
 
 import "dmath"
 import "headless"
@@ -72,6 +75,11 @@ pub let LITTLE_ZAN_CLOSE_PRESS : Int64 = 0xEE4F5CFFL
 pub fn little_zan_trailing_inset(s : LittleZanState) -> Double {
   if s.win_caption_buttons { 3.0 * LITTLE_ZAN_CAPTION_W } else { ui::dmax(0.0, s.trailing_caption_inset) }
 }
+
+///| Whether the bar's actions (the split capsule and Copy URL) lead: on Windows, whose window buttons hold the bar's
+///| trailing end, they stand at its leading end, across from them, as a Mac's stand at the trailing end across from its
+///| lights; the Profile tag goes beside the window's controls either way.
+pub fn little_zan_actions_lead(s : LittleZanState) -> Bool { !s.is_mac }
 
 fn lz_back_pull(s : LittleZanState) -> Double {
   if s.leading_caption_inset > 0.0 { LITTLE_ZAN_BACK_PULL } else { 0.0 }
@@ -287,39 +295,58 @@ fn little_zan_menu_card_bounds(win_w : Double, trail_inset : Double) -> (Double,
   (right_pad, min_w, max_w)
 }
 
+///| The Space menu card where it hangs from the split capsule's leading edge at `cap_x` (the actions leading): its
+///| leading padding, least and most width, kept whole inside the window as the trailing-anchored card is.
+fn little_zan_menu_card_bounds_lead(win_w : Double, cap_x : Double) -> (Double, Double, Double) {
+  let raw_lead = ui::dmax(LITTLE_ZAN_MENU_SHADOW_PAD, cap_x)
+  if win_w <= 64.0 {
+    return (raw_lead, LITTLE_ZAN_MENU_MIN_W, LITTLE_ZAN_MENU_MAX_W)
+  }
+  let left_pad = ui::dmin(raw_lead, ui::dmax(LITTLE_ZAN_MENU_SHADOW_PAD, win_w - 136.0))
+  let avail = win_w - left_pad - LITTLE_ZAN_MENU_SHADOW_PAD - 4.0
+  let max_w = ui::dmin(LITTLE_ZAN_MENU_MAX_W, ui::dmax(120.0, avail))
+  let min_w = ui::dmin(LITTLE_ZAN_MENU_MIN_W, max_w)
+  (left_pad, min_w, max_w)
+}
+
 fn little_zan_bar_layout(bar_w : Double, s : LittleZanState) -> LittleZanBarLayout {
   let has_profile = s.profile_name.trim() != ""
   let eff_w = if bar_w > 1.0 { bar_w } else { 900.0 }
   let lead_pad = ui::dmax(0.0, s.leading_caption_inset) + LITTLE_ZAN_EDGE_PAD
   let trail_pad = little_zan_trailing_inset(s) + LITTLE_ZAN_EDGE_PAD
   let avail = ui::dmax(0.0, eff_w - lead_pad - trail_pad)
+  // (where the actions lead, Back, there once the page has history and the bar the domain, comes in on their side and
+  // is counted in the domain's tiers: a bar without room for Back, the actions and the domain's least width leaves out
+  // the domain, and with it Back; a Mac's tiers are as they were)
+  let back_room = if little_zan_actions_lead(s) && s.can_go_back { LITTLE_ZAN_CTRL_H + SP_8 } else { 0.0 }
+  let room = avail - back_room
   let kbd_w = if s.is_mac { 38.0 } else { 54.0 }
-  if avail >= 440.0 {
+  if room >= 440.0 {
     return LittleZanBarLayout::{
       show_profile: has_profile, profile_max_w: 140.0, show_domain: true,
-      show_prefix: true, show_kbd: true, space_max_w: 128.0, tight_chrome: false, avail_w: avail, show_copy: true, show_actions: true,
+      show_prefix: true, show_kbd: true, space_max_w: 128.0, tight_chrome: false, avail_w: room, show_copy: true, show_actions: true,
     }
   }
-  if avail >= 360.0 {
-    let sp_w = ui::dmax(56.0, ui::dmin(104.0, avail - 260.0 - kbd_w))
+  if room >= 360.0 {
+    let sp_w = ui::dmax(56.0, ui::dmin(104.0, room - 260.0 - kbd_w))
     return LittleZanBarLayout::{
       show_profile: has_profile, profile_max_w: 100.0, show_domain: true,
-      show_prefix: true, show_kbd: true, space_max_w: sp_w, tight_chrome: false, avail_w: avail, show_copy: true, show_actions: true,
+      show_prefix: true, show_kbd: true, space_max_w: sp_w, tight_chrome: false, avail_w: room, show_copy: true, show_actions: true,
     }
   }
-  if avail >= 340.0 {
-    let sp_w = ui::dmax(52.0, ui::dmin(80.0, avail - 266.0))
-    let prof_w = ui::dmax(68.0, ui::dmin(92.0, avail - 256.0))
+  if room >= 340.0 {
+    let sp_w = ui::dmax(52.0, ui::dmin(80.0, room - 266.0))
+    let prof_w = ui::dmax(68.0, ui::dmin(92.0, room - 256.0))
     return LittleZanBarLayout::{
       show_profile: has_profile, profile_max_w: prof_w, show_domain: true,
-      show_prefix: true, show_kbd: false, space_max_w: sp_w, tight_chrome: false, avail_w: avail, show_copy: true, show_actions: true,
+      show_prefix: true, show_kbd: false, space_max_w: sp_w, tight_chrome: false, avail_w: room, show_copy: true, show_actions: true,
     }
   }
-  if avail >= 210.0 {
-    let sp_w = ui::dmax(48.0, ui::dmin(82.0, avail - 210.0))
+  if room >= 210.0 {
+    let sp_w = ui::dmax(48.0, ui::dmin(82.0, room - 210.0))
     return LittleZanBarLayout::{
       show_profile: false, profile_max_w: 0.0, show_domain: true,
-      show_prefix: true, show_kbd: false, space_max_w: sp_w, tight_chrome: false, avail_w: avail, show_copy: true, show_actions: true,
+      show_prefix: true, show_kbd: false, space_max_w: sp_w, tight_chrome: false, avail_w: room, show_copy: true, show_actions: true,
     }
   }
   let show_prefix = avail >= 140.0
@@ -704,6 +731,9 @@ pub fn build_little_zan_bar(
   let left_w = signals::signal(0.0)
   let back_w = signals::signal(0.0)
   let win_size = signals::signal((0.0, 0.0))
+  // (where the split capsule starts, in the window: the Space menu hangs from it where the actions lead)
+  let cap_x = signals::signal(0.0)
+  let acts_lead_c = signals::computed(fn(_prev : Option[Bool]) -> Bool { little_zan_actions_lead(state.get()) })
 
   let layout_c = signals::computed(fn(_prev : Option[LittleZanBarLayout]) -> LittleZanBarLayout {
     little_zan_bar_layout(win_size.get().0, state.get())
@@ -899,6 +929,164 @@ pub fn build_little_zan_bar(
     if (cur.0 - w).abs() > 0.5 || (cur.1 - h).abs() > 0.5 { win_size.set((w, h)) }
   })
 
+  // The Profile tag, a quiet one beside the window's own controls: after macOS's lights at the leading end, before
+  // Windows' buttons at the trailing end. Left out of narrow bars.
+  let profile_tag = fn(slot : view::View) -> Unit {
+    let _ = slot.row(true).rigid().lines_up(view::Along::Middle).points(false)
+      .owns(fn() { if left_w.untracked() != 0.0 { left_w.set(0.0) } })
+    let _ = slot.on_layout(fn(_x, _y, w, _h) { if (left_w.untracked() - w).abs() > 0.5 { left_w.set(w) } })
+    let _ = slot.box(fn(pill : view::View) -> Unit {
+      let _ = pill.row(true).lines_up(view::Along::Middle).height(LITTLE_ZAN_PROFILE_H)
+        .max_width(view::Live::By(fn() { Some(layout_c.get().profile_max_w) }))
+        .padding((SP_8, 0.0, SP_10, 0.0)).gap(5.0).radius(LITTLE_ZAN_PROFILE_H / 2.0)
+        .clips(true).rigid().points(false)
+        // (a quiet tag, not a control: half the frame's wash, and its name in the weight and ink of its glyph)
+        .ground(view::Live::By(fn() { lg::alpha(shell_wash(dark()), 0.5) }))
+      let _ = shell_icon(pill, ICON_USER, size=IC_SM, color_by=fn() { shell_frame_ink_secondary(dark()) })
+      let _ = pill.box(fn(tw : view::View) -> Unit {
+        let _ = tw.shrink(1.0).min_width(0.0).clips(true).points(false)
+        let _ = <ui::Text in={tw} size={TX_FOOTNOTE} weight={400} lines={1}
+          color_by=>{shell_frame_ink_secondary(dark())}
+          text_by=>{state.get().profile_name.trim()} />.allow_ellipsis(true)
+      })
+    })
+  }
+  // The actions, across the bar from the window's controls (`little_zan_actions_lead`): the split
+  // `[ Open in <Space> ⌘O | ∨ ]` capsule outermost, Copy URL on its inner side.
+  let actions = fn(right : view::View, lead : Bool) -> Unit {
+    let _ = right.row(true).shrink(1.0).min_width(0.0)
+      .owns(fn() { if right_w.untracked() != 0.0 { right_w.set(0.0) } })
+      .max_width(view::Live::By(fn() { Some(layout_c.get().avail_w) }))
+      .lines_up(view::Along::Middle)
+      .gap(view::Live::By(fn() { if layout_c.get().tight_chrome { 4.0 } else { SP_8 } }))
+      .moves_window(false)
+      .on_layout(fn(_x, _y, w, _h) { if (right_w.untracked() - w).abs() > 0.5 { right_w.set(w) } })
+
+    let copy_button = fn(copy_slot : view::View) -> Unit {
+      let _ = copy_slot.rigid().points(false)
+      let _ = headless::button(
+        copy_slot,
+        fn() { if copied.get() { "Copied URL" } else { "Copy URL" } },
+        fn(_v : view::View) -> Unit {
+          (cb.on_copy_url)()
+          copied.set(true)
+          (cancel_copy_timer.v)()
+          cancel_copy_timer.v = ui::after(root, LITTLE_ZAN_COPY_FEEDBACK_MS, fn() {
+            cancel_copy_timer.v = fn() { () }
+            copied.set(false)
+          })
+        },
+        fn(b : view::View, btn : headless::Button) -> Unit {
+          let hover_t = sk_face(b, fn() { btn.hovered() }, fn() { btn.pressed() })
+          let _ = b.width(LITTLE_ZAN_CTRL_H).height(LITTLE_ZAN_CTRL_H).radius(LITTLE_ZAN_CTRL_R).rigid().center()
+            .focus_ring(view::Live::By(lz_focus_ring(dark)))
+            .ground(view::Live::By(fn() {
+              let d = dark()
+              let t = if btn.pressed() { if d { 0xFFFFFF22L } else { 0x00000018L } } else if d { 0xFFFFFF14L } else { 0x0000000EL }
+              lg::alpha(t, hover_t())
+            }))
+          let _ = shell_icon_by(b, fn() { if copied.get() { ICON_CHECK } else { ICON_LINK } }, size=IC_COMPACT, color_by=fn() {
+            let d = dark()
+            if copied.get() { if d { 0x4ADE80FFL } else { 0x15803DFFL } } else if d { 0xC4C7CEFFL } else { 0x4A4D55FFL }
+          })
+        },
+      )
+    }
+    if !lead { right.show(fn() { layout_c.get().show_copy }, at_once=true, copy_button) }
+
+    let _ = right.box(fn(pill : view::View) -> Unit {
+      let _ = pill.on_layout(fn(x, _y, _w, _h) { if (cap_x.untracked() - x).abs() > 0.5 { cap_x.set(x) } })
+      let _ = pill.row(true).lines_up(view::Along::Middle).height(LITTLE_ZAN_CTRL_H).radius(LITTLE_ZAN_CTRL_R)
+        .shrink(1.0).min_width(0.0).clips(true)
+        .ground(view::Live::By(fn() { little_zan_pill_bg(dark()) }))
+        .edge(view::Live::By(fn() { (0.5, if dark() { 0xFFFFFF24L } else { 0x00000022L }) }))
+        .shadow(view::Live::By(fn() { if dark() { (0.0, 0.0, 0L) } else { (0.75, 0.5, 0x00000014L) } }))
+        .shadow_outside(true)
+
+      // Main left half: Open in <Space> ⌘O / Ctrl+O.
+      let _ = headless::button(
+        pill,
+        fn() { "Open in " + little_zan_target_space(state.get()).name },
+        fn(_v : view::View) -> Unit {
+          close_menu_immediate(false)
+          (cb.on_open_in_space)(little_zan_target_space(state.untracked()).id)
+        },
+        fn(b : view::View, btn : headless::Button) -> Unit {
+          let hover_t = shell_fade(b, fn() { btn.hovered() || btn.pressed() })
+          let _ = b.row(true).lines_up(view::Along::Middle).height(LITTLE_ZAN_CTRL_H)
+            .padding(view::Live::By(fn() {
+              if layout_c.get().tight_chrome { (SP_6, 0.0, SP_6, 0.0) } else { (SP_10, 0.0, SP_8, 0.0) }
+            }))
+            .gap(SP_6).shrink(1.0).min_width(0.0).clips(true)
+            .focus_ring(view::Live::By(lz_focus_ring(dark)))
+            .ground(view::Live::By(fn() {
+              lg::alpha(little_zan_pill_wash(dark(), btn.pressed()), hover_t())
+            }))
+          let _ = b.box(fn(lbl : view::View) -> Unit {
+            let _ = lbl.row(true).lines_up(view::Along::Middle).shrink(1.0).min_width(0.0).clips(true).points(false)
+            lbl.show(fn() { layout_c.get().show_prefix }, at_once=true, fn(pf : view::View) -> Unit {
+              let _ = pf.rigid().points(false)
+              let _ = <ui::Text in={pf} size={TX_FOOTNOTE} weight={500} lines={1}
+                color_by=>{if dark() { 0xC2C6CEFFL } else { 0x4B4E56FFL }} text="Open in " />
+            })
+            let _ = lbl.box(fn(sp_w : view::View) -> Unit {
+              let _ = sp_w.max_width(view::Live::By(fn() { Some(layout_c.get().space_max_w) }))
+                .shrink(1.0).min_width(0.0).clips(true).points(false)
+              let _ = <ui::Text in={sp_w} size={TX_FOOTNOTE} weight={600} lines={1}
+                color_by=>{ little_zan_space_ink(little_zan_target_space(state.get()).accent_rgba, dark()) }
+                text_by=>{little_zan_target_space(state.get()).name} />.allow_ellipsis(true)
+            })
+          })
+          b.show(fn() { layout_c.get().show_kbd }, at_once=true, fn(kbd_slot : view::View) -> Unit {
+            let _ = kbd_slot.height(18.0).padding((5.0, 0.0, 5.0, 0.0)).radius(4.0).rigid().center().points(false)
+              .ground(view::Live::By(fn() { if dark() { 0xFFFFFF14L } else { 0x0000000BL } }))
+            let _ = <ui::Text in={kbd_slot} size={TX_CAPTION} weight={500} lines={1}
+              color_by=>{if dark() { 0xD4D7DEFFL } else { 0x555860FFL }}
+              text_by=>{little_zan_shortcut_label(state.get())} />
+          })
+        },
+      )
+
+      let _ = pill.box(fn(div : view::View) -> Unit {
+        let _ = div.width(1.0).height(LITTLE_ZAN_CTRL_H).rigid().points(false)
+          .ground(view::Live::By(fn() { if dark() { 0xFFFFFF1CL } else { 0x00000018L } }))
+      })
+
+      // Right chevron half: toggles Space selector dropdown (click, Enter/Space, or ArrowDown/ArrowUp).
+      let chev = headless::button(
+        pill,
+        fn() { "Choose Space" },
+        fn(v : view::View) -> Unit {
+          if menu_open.untracked() { close_menu_animated(v.focus_shown()) } else { open_menu(v.focus_shown()) }
+        },
+        disabled=fn() { spaces_c.get().length() == 0 },
+        fn(b : view::View, btn : headless::Button) -> Unit {
+          let hover_t = shell_fade(b, fn() { (btn.hovered() || btn.pressed() || menu_open.get()) && !btn.disabled() })
+          let _ = b.width(24.0).height(LITTLE_ZAN_CTRL_H).rigid().center()
+            .focus_ring(view::Live::By(lz_focus_ring(dark)))
+            .ground(view::Live::By(fn() {
+              lg::alpha(little_zan_pill_wash(dark(), btn.pressed() || menu_open.get()), hover_t())
+            }))
+            .on_focused_key(fn(k : view::Key) -> Bool {
+              if k.mods == 0 && (k.code == ui::key_code_down || k.code == ui::key_code_up) {
+                if !menu_open.untracked() && state.untracked().spaces.length() > 0 {
+                  open_menu(true)
+                  return true
+                }
+              }
+              false
+            })
+          let _ = shell_icon(b, ICON_CHEVRON_DOWN, size=IC_SM, color_by=fn() {
+            let d = dark()
+            if btn.disabled() { if d { 0x8E8E9388L } else { 0x6E6E7388L } } else if d { 0xC8CBD2FFL } else { 0x4B4E56FFL }
+          })
+        },
+      )
+      chevron_ref.v = Some(chev)
+    })
+    if lead { right.show(fn() { layout_c.get().show_copy }, at_once=true, copy_button) }
+  }
+
   // Top 41pt bar on the Space's frame.
   let _ = root.box(fn(bar : view::View) -> Unit {
     let _ = bar.fills_across(true).height(LITTLE_ZAN_BAR_H).rigid()
@@ -914,7 +1102,9 @@ pub fn build_little_zan_bar(
            little_zan_trailing_inset(s) + LITTLE_ZAN_EDGE_PAD, 0.0)
         }))
         .lines_up(view::Along::Middle)
-        .lies_along(view::Live::By(fn() { if layout_c.get().show_domain { view::Lies::Start } else { view::Lies::End } }))
+        .lies_along(view::Live::By(fn() {
+          if layout_c.get().show_domain || acts_lead_c.get() { view::Lies::Start } else { view::Lies::End }
+        }))
         .gap(SP_8).moves_window(true)
 
       // Back, left of the Profile capsule: a ghost button (no face at rest) that makes its way in along the bar
@@ -945,40 +1135,28 @@ pub fn build_little_zan_bar(
         )
       }, along_row=true)
 
-      // Left cluster: lightweight Profile capsule (`Default`, etc.). Hidden cleanly on narrow bars.
-      strip.show(fn() { layout_c.get().show_profile }, at_once=true, fn(slot : view::View) -> Unit {
-        let _ = slot.row(true).rigid().lines_up(view::Along::Middle).points(false)
-          .owns(fn() { if left_w.untracked() != 0.0 { left_w.set(0.0) } })
-        let _ = slot.on_layout(fn(_x, _y, w, _h) { if (left_w.untracked() - w).abs() > 0.5 { left_w.set(w) } })
-        let _ = slot.box(fn(pill : view::View) -> Unit {
-          let _ = pill.row(true).lines_up(view::Along::Middle).height(LITTLE_ZAN_PROFILE_H)
-            .max_width(view::Live::By(fn() { Some(layout_c.get().profile_max_w) }))
-            .padding((SP_8, 0.0, SP_10, 0.0)).gap(5.0).radius(LITTLE_ZAN_PROFILE_H / 2.0)
-            .clips(true).rigid().points(false)
-            // (a quiet tag, not a control: half the frame's wash, and its name in the weight and ink of its glyph)
-            .ground(view::Live::By(fn() { lg::alpha(shell_wash(dark()), 0.5) }))
-          let _ = shell_icon(pill, ICON_USER, size=IC_SM, color_by=fn() { shell_frame_ink_secondary(dark()) })
-          let _ = pill.box(fn(tw : view::View) -> Unit {
-            let _ = tw.shrink(1.0).min_width(0.0).clips(true).points(false)
-            let _ = <ui::Text in={tw} size={TX_FOOTNOTE} weight={400} lines={1}
-              color_by=>{shell_frame_ink_secondary(dark())}
-              text_by=>{state.get().profile_name.trim()} />.allow_ellipsis(true)
-          })
-        })
-      })
+      // On Windows the actions lead, across from the window's buttons; on a Mac the Profile tag, beside its lights.
+      strip.show(fn() { layout_c.get().show_actions && acts_lead_c.get() }, at_once=true, fn(right : view::View) -> Unit { actions(right, true) })
+      strip.show(fn() { layout_c.get().show_profile && !acts_lead_c.get() }, at_once=true, profile_tag)
 
       // Center domain slot: optically centered on wide bars, shrinking smoothly on narrow widths.
       strip.show(fn() { layout_c.get().show_domain }, at_once=true, fn(center_wrap : view::View) -> Unit {
-        let _ = center_wrap.row(true).grow(1.0).shrink(1.0).basis(0.0).min_width(0.0)
+        // (where the actions lead, never narrower than the domain's least width: the actions before it give way instead,
+        // so the Address Bar's face, mounted after them and so pressed first, never lies over Copy URL or the capsule)
+        let _ = center_wrap.row(true).grow(1.0).shrink(1.0).basis(0.0)
+          .min_width(view::Live::By(fn() { Some(if acts_lead_c.get() { LITTLE_ZAN_LOAD_W } else { 0.0 }) }))
           .lines_up(view::Along::Middle).lies_along(view::Lies::Middle).clips(true).points(false)
           .padding(view::Live::By(fn() {
             let s = state.get()
             let bw = win_size.get().0
             let lay = layout_c.get()
             // (Back's room as far as it has made its way, its share of the strip's gap with it)
-            let lw = ui::dmax(0.0, s.leading_caption_inset) + LITTLE_ZAN_EDGE_PAD + (if lay.show_profile { left_w.get() + SP_8 } else { 0.0 })
+            let prof = if lay.show_profile { left_w.get() + SP_8 } else { 0.0 }
+            let acts = right_w.get() + SP_8
+            let lead = acts_lead_c.get()
+            let lw = ui::dmax(0.0, s.leading_caption_inset) + LITTLE_ZAN_EDGE_PAD + (if lead { acts } else { prof })
               + back_w.get() * (1.0 + SP_8 / LITTLE_ZAN_CTRL_H) - lz_back_pull(s) * back_pull_t()
-            let rw = little_zan_trailing_inset(s) + LITTLE_ZAN_EDGE_PAD + right_w.get() + SP_8
+            let rw = little_zan_trailing_inset(s) + LITTLE_ZAN_EDGE_PAD + (if lead { prof } else { acts })
             let slack = bw - lw - rw - ui::measure_text_width(little_zan_display_host(s), TX_BODY, weight=500) - SP_12
             if slack <= 0.0 || bw <= 0.0 {
               (0.0, 0.0, 0.0, 0.0)
@@ -1019,137 +1197,9 @@ pub fn build_little_zan_bar(
         })
       })
 
-      // Right action cluster: Copy URL icon button + split `[ Open in <Space> ⌘O | ∨ ]` capsule.
-      strip.show(fn() { layout_c.get().show_actions }, at_once=true, fn(right : view::View) -> Unit {
-        let _ = right.row(true).shrink(1.0).min_width(0.0)
-          .owns(fn() { if right_w.untracked() != 0.0 { right_w.set(0.0) } })
-          .max_width(view::Live::By(fn() { Some(layout_c.get().avail_w) }))
-          .lines_up(view::Along::Middle)
-          .gap(view::Live::By(fn() { if layout_c.get().tight_chrome { 4.0 } else { SP_8 } }))
-          .moves_window(false)
-          .on_layout(fn(_x, _y, w, _h) { if (right_w.untracked() - w).abs() > 0.5 { right_w.set(w) } })
-
-        right.show(fn() { layout_c.get().show_copy }, at_once=true, fn(copy_slot : view::View) -> Unit {
-          let _ = copy_slot.rigid().points(false)
-          let _ = headless::button(
-            copy_slot,
-            fn() { if copied.get() { "Copied URL" } else { "Copy URL" } },
-            fn(_v : view::View) -> Unit {
-              (cb.on_copy_url)()
-              copied.set(true)
-              (cancel_copy_timer.v)()
-              cancel_copy_timer.v = ui::after(root, LITTLE_ZAN_COPY_FEEDBACK_MS, fn() {
-                cancel_copy_timer.v = fn() { () }
-                copied.set(false)
-              })
-            },
-            fn(b : view::View, btn : headless::Button) -> Unit {
-              let hover_t = sk_face(b, fn() { btn.hovered() }, fn() { btn.pressed() })
-              let _ = b.width(LITTLE_ZAN_CTRL_H).height(LITTLE_ZAN_CTRL_H).radius(LITTLE_ZAN_CTRL_R).rigid().center()
-                .focus_ring(view::Live::By(lz_focus_ring(dark)))
-                .ground(view::Live::By(fn() {
-                  let d = dark()
-                  let t = if btn.pressed() { if d { 0xFFFFFF22L } else { 0x00000018L } } else if d { 0xFFFFFF14L } else { 0x0000000EL }
-                  lg::alpha(t, hover_t())
-                }))
-              let _ = shell_icon_by(b, fn() { if copied.get() { ICON_CHECK } else { ICON_LINK } }, size=IC_COMPACT, color_by=fn() {
-                let d = dark()
-                if copied.get() { if d { 0x4ADE80FFL } else { 0x15803DFFL } } else if d { 0xC4C7CEFFL } else { 0x4A4D55FFL }
-              })
-            },
-          )
-        })
-
-        let _ = right.box(fn(pill : view::View) -> Unit {
-          let _ = pill.row(true).lines_up(view::Along::Middle).height(LITTLE_ZAN_CTRL_H).radius(LITTLE_ZAN_CTRL_R)
-            .shrink(1.0).min_width(0.0).clips(true)
-            .ground(view::Live::By(fn() { little_zan_pill_bg(dark()) }))
-            .edge(view::Live::By(fn() { (0.5, if dark() { 0xFFFFFF24L } else { 0x00000022L }) }))
-            .shadow(view::Live::By(fn() { if dark() { (0.0, 0.0, 0L) } else { (0.75, 0.5, 0x00000014L) } }))
-            .shadow_outside(true)
-
-          // Main left half: Open in <Space> ⌘O / Ctrl+O.
-          let _ = headless::button(
-            pill,
-            fn() { "Open in " + little_zan_target_space(state.get()).name },
-            fn(_v : view::View) -> Unit {
-              close_menu_immediate(false)
-              (cb.on_open_in_space)(little_zan_target_space(state.untracked()).id)
-            },
-            fn(b : view::View, btn : headless::Button) -> Unit {
-              let hover_t = shell_fade(b, fn() { btn.hovered() || btn.pressed() })
-              let _ = b.row(true).lines_up(view::Along::Middle).height(LITTLE_ZAN_CTRL_H)
-                .padding(view::Live::By(fn() {
-                  if layout_c.get().tight_chrome { (SP_6, 0.0, SP_6, 0.0) } else { (SP_10, 0.0, SP_8, 0.0) }
-                }))
-                .gap(SP_6).shrink(1.0).min_width(0.0).clips(true)
-                .focus_ring(view::Live::By(lz_focus_ring(dark)))
-                .ground(view::Live::By(fn() {
-                  lg::alpha(little_zan_pill_wash(dark(), btn.pressed()), hover_t())
-                }))
-              let _ = b.box(fn(lbl : view::View) -> Unit {
-                let _ = lbl.row(true).lines_up(view::Along::Middle).shrink(1.0).min_width(0.0).clips(true).points(false)
-                lbl.show(fn() { layout_c.get().show_prefix }, at_once=true, fn(pf : view::View) -> Unit {
-                  let _ = pf.rigid().points(false)
-                  let _ = <ui::Text in={pf} size={TX_FOOTNOTE} weight={500} lines={1}
-                    color_by=>{if dark() { 0xC2C6CEFFL } else { 0x4B4E56FFL }} text="Open in " />
-                })
-                let _ = lbl.box(fn(sp_w : view::View) -> Unit {
-                  let _ = sp_w.max_width(view::Live::By(fn() { Some(layout_c.get().space_max_w) }))
-                    .shrink(1.0).min_width(0.0).clips(true).points(false)
-                  let _ = <ui::Text in={sp_w} size={TX_FOOTNOTE} weight={600} lines={1}
-                    color_by=>{ little_zan_space_ink(little_zan_target_space(state.get()).accent_rgba, dark()) }
-                    text_by=>{little_zan_target_space(state.get()).name} />.allow_ellipsis(true)
-                })
-              })
-              b.show(fn() { layout_c.get().show_kbd }, at_once=true, fn(kbd_slot : view::View) -> Unit {
-                let _ = kbd_slot.height(18.0).padding((5.0, 0.0, 5.0, 0.0)).radius(4.0).rigid().center().points(false)
-                  .ground(view::Live::By(fn() { if dark() { 0xFFFFFF14L } else { 0x0000000BL } }))
-                let _ = <ui::Text in={kbd_slot} size={TX_CAPTION} weight={500} lines={1}
-                  color_by=>{if dark() { 0xD4D7DEFFL } else { 0x555860FFL }}
-                  text_by=>{little_zan_shortcut_label(state.get())} />
-              })
-            },
-          )
-
-          let _ = pill.box(fn(div : view::View) -> Unit {
-            let _ = div.width(1.0).height(LITTLE_ZAN_CTRL_H).rigid().points(false)
-              .ground(view::Live::By(fn() { if dark() { 0xFFFFFF1CL } else { 0x00000018L } }))
-          })
-
-          // Right chevron half: toggles Space selector dropdown (click, Enter/Space, or ArrowDown/ArrowUp).
-          let chev = headless::button(
-            pill,
-            fn() { "Choose Space" },
-            fn(v : view::View) -> Unit {
-              if menu_open.untracked() { close_menu_animated(v.focus_shown()) } else { open_menu(v.focus_shown()) }
-            },
-            disabled=fn() { spaces_c.get().length() == 0 },
-            fn(b : view::View, btn : headless::Button) -> Unit {
-              let hover_t = shell_fade(b, fn() { (btn.hovered() || btn.pressed() || menu_open.get()) && !btn.disabled() })
-              let _ = b.width(24.0).height(LITTLE_ZAN_CTRL_H).rigid().center()
-                .focus_ring(view::Live::By(lz_focus_ring(dark)))
-                .ground(view::Live::By(fn() {
-                  lg::alpha(little_zan_pill_wash(dark(), btn.pressed() || menu_open.get()), hover_t())
-                }))
-                .on_focused_key(fn(k : view::Key) -> Bool {
-                  if k.mods == 0 && (k.code == ui::key_code_down || k.code == ui::key_code_up) {
-                    if !menu_open.untracked() && state.untracked().spaces.length() > 0 {
-                      open_menu(true)
-                      return true
-                    }
-                  }
-                  false
-                })
-              let _ = shell_icon(b, ICON_CHEVRON_DOWN, size=IC_SM, color_by=fn() {
-                let d = dark()
-                if btn.disabled() { if d { 0x8E8E9388L } else { 0x6E6E7388L } } else if d { 0xC8CBD2FFL } else { 0x4B4E56FFL }
-              })
-            },
-          )
-          chevron_ref.v = Some(chev)
-        })
-      })
+      // On a Mac the actions trail, across from its lights; on Windows the Profile tag, beside the window's buttons.
+      strip.show(fn() { layout_c.get().show_actions && !acts_lead_c.get() }, at_once=true, fn(right : view::View) -> Unit { actions(right, false) })
+      strip.show(fn() { layout_c.get().show_profile && acts_lead_c.get() }, at_once=true, profile_tag)
     })
 
     lz_caption_keys(bar, state, cb, dark)
@@ -1184,11 +1234,25 @@ pub fn build_little_zan_bar(
           .on_menu(fn(m : view::Menu) -> Unit { close_menu_animated(false); scrim.menu_behind(m) })
       })
 
+      // (where the actions lead the card hangs from the capsule's leading edge, else from its trailing edge)
+      let lead = little_zan_actions_lead(state.untracked())
+      let bounds = fn() -> (Double, Double, Double) {
+        if lead {
+          little_zan_menu_card_bounds_lead(win_size.get().0, cap_x.get())
+        } else {
+          little_zan_menu_card_bounds(win_size.get().0, little_zan_trailing_inset(state.get()))
+        }
+      }
       let _ = layer.box(fn(pos : view::View) -> Unit {
-        let _ = pos.over(true, edges=(None, Some(LITTLE_ZAN_BAR_H + LITTLE_ZAN_MENU_GAP), Some(0.0), None))
+        let top = Some(LITTLE_ZAN_BAR_H + LITTLE_ZAN_MENU_GAP)
+        let _ = pos.over(true, edges=if lead { (Some(0.0), top, None, None) } else { (None, top, Some(0.0), None) })
           .padding(view::Live::By(fn() {
-            let (right_pad, _, _) = little_zan_menu_card_bounds(win_size.get().0, little_zan_trailing_inset(state.get()))
-            (LITTLE_ZAN_MENU_SHADOW_PAD, 0.0, right_pad, LITTLE_ZAN_MENU_SHADOW_PAD)
+            let (pad, _, _) = bounds()
+            if lead {
+              (pad, 0.0, LITTLE_ZAN_MENU_SHADOW_PAD, LITTLE_ZAN_MENU_SHADOW_PAD)
+            } else {
+              (LITTLE_ZAN_MENU_SHADOW_PAD, 0.0, pad, LITTLE_ZAN_MENU_SHADOW_PAD)
+            }
           })).points(false)
 
         let _ = pos.box(fn(card : view::View) -> Unit {
@@ -1264,11 +1328,11 @@ pub fn build_little_zan_bar(
           let _ = card.padding((LITTLE_ZAN_MENU_PAD, LITTLE_ZAN_MENU_PAD, LITTLE_ZAN_MENU_PAD, LITTLE_ZAN_MENU_PAD))
             .radius(SP_20).clips(true).rigid().moves_window(false)
             .min_width(view::Live::By(fn() {
-              let (_, min_w, _) = little_zan_menu_card_bounds(win_size.get().0, little_zan_trailing_inset(state.get()))
+              let (_, min_w, _) = bounds()
               Some(min_w)
             }))
             .max_width(view::Live::By(fn() {
-              let (_, _, max_w) = little_zan_menu_card_bounds(win_size.get().0, little_zan_trailing_inset(state.get()))
+              let (_, _, max_w) = bounds()
               Some(max_w)
             }))
             .cursor(view::Cursor::Arrow).on_press(fn() -> Unit { focused_sid.v = "" })
