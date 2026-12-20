@@ -374,11 +374,18 @@ def service(release: Release) -> None:
     files = {"/releases/0.4.7/deltas/win32-x64-from-0.4.6.zdelta": delta,
              "/releases/0.4.8/Zan-Setup-0.4.8-win32-x64.exe": setup}
     requests = []
+    offline = "/offline/latest.json"
 
     class Feed(BaseHTTPRequestHandler):
         def do_GET(self):
             path = self.path.split("?", 1)[0]
             requests.append(path)
+            if path == offline:
+                # Fail the service transport before any HTTP response. Connecting to
+                # a closed port instead adds Windows TCP retries to every attempt.
+                self.log_message("dropping service GET %s", path)
+                self.close_connection = True
+                return
             if path not in files:
                 self.send_error(404)
                 return
@@ -398,6 +405,7 @@ def service(release: Release) -> None:
         try:
             print(json.dumps(dict(url=url, key=release.public)), flush=True)
             retry = None
+            feed = url
             for command in sys.stdin:
                 step = command.strip()
                 if step == "quit":
@@ -408,7 +416,7 @@ def service(release: Release) -> None:
                         env48, retry = release.delta(active_app(), stage48, "0.4.7", "0.4.8", fallback=setup)
                         files["/releases/0.4.8/deltas/win32-x64-from-0.4.7.zdelta"] = retry
                     files["/latest.json"] = env48 if step in ("full", "proxy-retry") else env47
-                    feed = "http://127.0.0.1:1/" if step.startswith("proxy") else url
+                    feed = url + "offline/" if step.startswith("proxy") else url
                     config.write_text(json.dumps(dict(feedUrl=feed, allowHttp=True, testKeyB64=release.public,
                                                       cooldownSecs=0)), encoding="utf-8")
                     requests.clear()
@@ -422,6 +430,8 @@ def service(release: Release) -> None:
                         fail(f"unexpected public status {status}")
                     if "/latest.json" not in requests or not any(path.startswith("/releases/") for path in requests):
                         fail(f"missing HTTP transfers {requests}")
+                    if feed != url and requests[:3] != [offline] * 3:
+                        fail(f"expected three failed service attempts before proxy delivery: {requests}")
                     if retry:
                         state = json.loads((UPDATER_DATA / "service-state.json").read_bytes())
                         if state.get("failedDeltaSha") != sha256(retry) or not any(p.endswith(".zdelta") for p in requests):
