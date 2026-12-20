@@ -1137,7 +1137,7 @@ pub fn zan_run_host_ui_action(store : SidebarStore, action : String) -> Unit {
   // (the rest belong to a window with Spaces: never a private one)
   if store.is_off_the_record.untracked() { return }
   if action == "library:spaces" || action == "library:archive" || action == "library:boosts" {
-    store.library_section.set(if action == "library:archive" { "archive" } else if action == "library:boosts" { "boosts" } else { "spaces" })
+    zan_library_show(store, if action == "library:archive" { "archive" } else if action == "library:boosts" { "boosts" } else { "spaces" })
     zan_library_open(store)
   } else if action == "newSpace" {
     zan_open_create_space(store)
@@ -1747,7 +1747,7 @@ fn build_sidebar_context_menu(
     build_space_menu_rows(body, root, store, kind_by, target_by, fn() { menu_opener.v is Some((_, true)) }, fn() {
       // (opened by the pointer: the Library takes the keys itself, its search no ring, Escape gives them back to no button)
       library_opener.v = None
-      store.library_section.set("spaces")
+      zan_library_show(store, "spaces")
       zan_library_open(store)
     }, open_space_icon_picker)
 
@@ -2793,7 +2793,7 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
   }
   let open_manage_spaces = fn() -> Unit {
     library_opener.v = None
-    store.library_section.set("spaces")
+    zan_library_show(store, "spaces")
     zan_library_open(store)
   }
   sidebar_space_actions_by_wid[store.surface_id] = SidebarSpaceActions::{

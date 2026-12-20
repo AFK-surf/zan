@@ -153,6 +153,17 @@ pub fn zan_library_toggle(store : SidebarStore, opener : signals::Ref[Option[(vi
   zan_library_open(store)
 }
 
+/// Shows Library section `sec` (`downloads`, `spaces`, `boosts`, `archive`) and keeps it in the Profile
+/// (`zan.library_section`), so the Library opens on it again in a new window and after a restart; a private window
+/// keeps it only while it lives. An older host that does not know `setLibrarySection` refuses it and nothing else.
+pub fn zan_library_show(store : SidebarStore, sec : String) -> Unit {
+  if store.library_section.untracked() == sec { return }
+  store.library_section.set(sec)
+  if !store.is_off_the_record.untracked() {
+    (store.invoke)("setLibrarySection", json_obj_str("section", sec))
+  }
+}
+
 /// Opens the Library over the sidebar on the section it shows (`library_section`); nothing else stays open under it.
 pub fn zan_library_open(store : SidebarStore) -> Unit {
   store.close_context_menu()
@@ -521,7 +532,7 @@ pub fn build_zan_library(
   window_frame : () -> (Double, Double, Double, Double),
   opener : signals::Ref[Option[(view::NodeId, Bool)]],
 ) -> Unit {
-  // (kept while the sidebar lives: the section last shown; each opening and each section starts its search empty)
+  // (the section last shown, kept in the Profile (`zan_library_show`); each opening and each section starts its search empty)
   let shown = store.library_section
   let ff = ui::Field::new()
   let open = fn() { store.library_open.get() }
@@ -666,7 +677,7 @@ pub fn build_zan_library(
     let pick = fn(id : String) {
       if shown.get() != id {
         ff.set("")
-        shown.set(id)
+        zan_library_show(store, id)
       }
     }
 

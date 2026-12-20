@@ -317,6 +317,15 @@ test("Little Zan routes only external launches, before opening or restoring tabs
   assert.match(sidebar, /snap.Set\("littleZanExternalLinks",/);
 });
 
+test("the Library section last shown is a Profile pref the sidebar keeps and sends back", () => {
+  assert.ok(postImage("chrome/browser/ui/tabs/tab_strip_prefs.cc").includes(
+      'RegisterStringPref("zan.library_section", "downloads")'));
+  assert.match(overlay("zan_sidebar_mode_policy.h"), /kLibrarySectionPref\[\] = "zan.library_section"/);
+  const sidebar = overlay("zan_invar_sidebar.cc");
+  assert.match(sidebar, /method == "setLibrarySection"[\s\S]*?!IsLibrarySectionName\(\*name\)[\s\S]*?SetString\(kLibrarySectionPref, \*name\)/);
+  assert.match(sidebar, /snap.Set\("librarySection",[\s\S]*?LibrarySectionOrDefault\(/);
+});
+
 test("Little Zan uses the page menu and transfers the original page into its Space", () => {
   const menu = postImage("chrome/browser/renderer_context_menu/render_view_context_menu.cc");
   const id = /kLittleZanCommandId = (\d+);/;

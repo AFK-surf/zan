@@ -67,6 +67,19 @@ int main() {
   static_assert(SidebarSideName(SidebarSide::kLeft) == "left");
   static_assert(SidebarSideName(SidebarSide::kRight) == "right");
 
+  // Library section: the four the Library shows; anything else reads as
+  // Downloads.
+  static_assert(IsLibrarySectionName("downloads"));
+  static_assert(IsLibrarySectionName("spaces"));
+  static_assert(IsLibrarySectionName("boosts"));
+  static_assert(IsLibrarySectionName("archive"));
+  static_assert(!IsLibrarySectionName(""));
+  static_assert(!IsLibrarySectionName("Archive"));
+  static_assert(!IsLibrarySectionName("archived"));
+  static_assert(LibrarySectionOrDefault("archive") == "archive");
+  static_assert(LibrarySectionOrDefault("") == "downloads");
+  static_assert(LibrarySectionOrDefault("history") == "downloads");
+
   // Only the rail moves; the Arc sidebar is always on the left, and the
   // choice comes back with the rail.
   static_assert(EffectiveSidebarSide(SidebarMode::kIconRail,
