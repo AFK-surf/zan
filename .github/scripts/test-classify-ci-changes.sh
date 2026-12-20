@@ -1294,6 +1294,17 @@ for wf in ("ci.yml", "pr-redlines.yml", "ci-policy.yml"):
         sys.exit(f"{wf} must keep pull_request and push to main")
 
 text = read(".github/workflows/ci.yml")
+redlines = read(".github/workflows/pr-redlines.yml")
+saves = [step for step in redlines.split("\n      - ") if "actions/cache/save@" in step]
+if (len(saves) != 1 or "actions/cache@" in redlines or "actions: write" in redlines
+        or "        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.syntax.outputs.cache-hit != 'true'\n" not in saves[0]
+        or "key: ${{ steps.syntax.outputs.cache-primary-key }}" not in saves[0]):
+    sys.exit("only a main push may save the red-line syntax cache")
+slot = 'zan-pr-redlines-v1-${RUNNER_ARCH}-${CLANG_ID}-'
+if (slot.replace('CLANG_ID', 'clang_id') not in redlines
+        or not any(' 2 ' in line and f'"{slot}"' in line for line in text.splitlines() if 'ci-prune-caches.sh' in line)):
+    sys.exit("Linux cache pruning must retain two red-line snapshots per toolchain")
+
 jobs = {}
 for m in re.finditer(r"(?m)^  ([a-zA-Z0-9_-]+):\n(?P<body>(?:(?:    .*|)\n)+?)(?=^  [a-zA-Z0-9_-]+:|\Z)", text.split("\njobs:\n", 1)[1]):
     jobs[m.group(1)] = m.group("body")

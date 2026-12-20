@@ -1630,13 +1630,13 @@ jobs:
           key: ${{ steps.cpp-cas.outputs.cache-primary-key }}
 
       # main keeps the newest 2 snapshots of each; it runs only after main saved a fresh one.
-      - name: Prune superseded Linux native-deps and C++ test caches (main keeps 2)
+      - name: Prune superseded Linux native-deps, C++ test and red-line caches (main keeps 2)
         if: steps.native-deps-save.outcome == 'success' || steps.cpp-cas-save.outcome == 'success'
         continue-on-error: true
         timeout-minutes: 1
         env:
           GH_TOKEN: ${{ github.token }}
-        run: sh .github/scripts/ci-prune-caches.sh "$(( $(date +%s) + 50 ))" 2 "zan-native-deps-v1-${RUNNER_OS}-${RUNNER_ARCH}-" "zan-linux-cpp-cas-v1-${RUNNER_ARCH}-${CLANG_ID}-"
+        run: sh .github/scripts/ci-prune-caches.sh "$(( $(date +%s) + 50 ))" 2 "zan-native-deps-v1-${RUNNER_OS}-${RUNNER_ARCH}-" "zan-linux-cpp-cas-v1-${RUNNER_ARCH}-${CLANG_ID}-" "zan-pr-redlines-v1-${RUNNER_ARCH}-${CLANG_ID}-"
 
       - name: Check 60s duration target
         if: always()
