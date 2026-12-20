@@ -25,7 +25,7 @@ pub struct OmniDraft {
 
 pub struct OmniSmItem {
   pub key : String
-  pub kind : String // "visit" | "switch_tab" | "switch_space" | "navigate" | "command" | "calc"
+  pub kind : String // "visit" | "default" | "switch_tab" | "switch_space" | "navigate" | "command" | "calc"
   pub preview_text : String
   pub target : String
   pub is_switch_tab : Bool
@@ -35,7 +35,9 @@ pub enum OmniAcPhase {
   /// User is at their draft (`Bool` = suppress_inline).
   Idle(Bool)
   /// Inline autocomplete suffix is actively proposed and selected in the field.
-  InlineProposed(InlineAcResult)
+  /// `Bool` = `true` when explicitly locked by user stepping back to Row 0 Visit
+  /// (so late higher-ranked matches cannot silently swap the site).
+  InlineProposed(InlineAcResult, Bool)
   /// User stepped onto a dropdown row (`selected_key`, optional synthetic Visit row 0).
   Stepping(String, Option[InlineAcResult])
 }
@@ -144,7 +146,7 @@ pub fn omni_sm_visible_items(
   base_items : Array[OmniSmItem],
 ) -> Array[OmniSmItem] {
   let row0 : Option[InlineAcResult] = match state.phase {
-    OmniAcPhase::InlineProposed(ac) => Some(ac)
+    OmniAcPhase::InlineProposed(ac, _) => Some(ac)
     OmniAcPhase::Stepping(_, r0) => r0
     OmniAcPhase::Idle(_) => None
   }
@@ -166,12 +168,15 @@ pub fn omni_sm_visible_items(
     Some(ac) => {
       let out : Array[OmniSmItem] = [omni_sm_visit_item(ac)]
       for it in base_items {
+        if out.length() >= 8 {
+          break
+        }
         if !omni_sm_switch_tab_live(it, state.live_tabs) {
           continue
         }
-        // Deduplicate non-switch navigation rows whose canonical URL equals
-        // the synthetic Row 0 Visit target, while preserving live Switch-to-tab rows.
-        if !it.is_switch_tab && it.kind == "navigate" && it.target == ac.nav_url {
+        // Deduplicate synthetic default rows and non-switch navigation rows whose canonical URL
+        // equals the synthetic Row 0 Visit target, while preserving live Switch-to-tab rows.
+        if it.kind == "default" || (!it.is_switch_tab && it.kind == "navigate" && it.target == ac.nav_url) {
           continue
         }
         out.push(it)
@@ -181,14 +186,18 @@ pub fn omni_sm_visible_items(
   }
 }
 
-/// Pure projection of the currently highlighted dropdown index (`-1` when at draft).
+/// Pure projection of the currently highlighted dropdown index (`0` whenever
+/// visible items exist in `Idle`/`InlineProposed`, or `-1` when empty / evicted).
 pub fn omni_sm_selected_index(
   state : OmniAcState,
   base_items : Array[OmniSmItem],
 ) -> Int {
   match state.phase {
-    OmniAcPhase::Idle(_) => -1
-    OmniAcPhase::InlineProposed(_) => 0
+    OmniAcPhase::Idle(_) => {
+      let items = omni_sm_visible_items(state, base_items)
+      if items.length() > 0 { 0 } else { -1 }
+    }
+    OmniAcPhase::InlineProposed(_, _) => 0
     OmniAcPhase::Stepping(sel_key, _) => {
       let items = omni_sm_visible_items(state, base_items)
       let mut i = 0
@@ -204,10 +213,15 @@ pub fn omni_sm_selected_index(
 }
 
 /// Pure projection of whether the "Switch to tab" pill is active in the field row.
+/// Only active while stepping onto a Switch-to-tab row with a non-empty query (when
+/// the field actually previews the tab URL).
 pub fn omni_sm_switch_pill(
   state : OmniAcState,
   base_items : Array[OmniSmItem],
 ) -> Bool {
+  if !(state.phase is OmniAcPhase::Stepping(_, _)) || strs::trim_space(state.draft.text) == "" {
+    return false
+  }
   let idx = omni_sm_selected_index(state, base_items)
   if idx < 0 {
     return false
@@ -289,7 +303,7 @@ pub fn omni_sm_on_field_edit(
   let end_u16 = utf16_code_unit_len(new_text)
   let at_end = sel_a == sel_b && sel_a == end_u16
   match state.phase {
-    OmniAcPhase::InlineProposed(ac) => {
+    OmniAcPhase::InlineProposed(ac, _) => {
       // Selection-only collapse/move inside an inline proposal:
       if !text_changed && new_text == ac.display {
         let lo = if sel_a <= sel_b { sel_a } else { sel_b }
@@ -445,7 +459,7 @@ pub fn omni_sm_propose_inline(
         Some(ac) => {
           let next_state = OmniAcState::{
             draft: state.draft,
-            phase: OmniAcPhase::InlineProposed(ac),
+            phase: OmniAcPhase::InlineProposed(ac, false),
             caret_at_end: true,
             draft_sel: state.draft_sel,
             active_sel: Some((ac.prefix_u16, ac.full_u16)),
@@ -460,7 +474,7 @@ pub fn omni_sm_propose_inline(
         }
       }
     }
-    OmniAcPhase::InlineProposed(cur_ac) => {
+    OmniAcPhase::InlineProposed(cur_ac, locked) => {
       match fresh_ac {
         None => {
           // Transient upstream withdrawal (not a user delete): restore plain draft
@@ -496,7 +510,7 @@ pub fn omni_sm_propose_inline(
             }
             let next_state = OmniAcState::{
               draft: state.draft,
-              phase: OmniAcPhase::InlineProposed(ac),
+              phase: OmniAcPhase::InlineProposed(ac, locked),
               caret_at_end: true,
               draft_sel: state.draft_sel,
               active_sel: Some((ra, rb)),
@@ -516,10 +530,12 @@ pub fn omni_sm_propose_inline(
   }
 }
 
-/// Steps keyboard selection (`delta = +1` for ArrowDown, `-1` for ArrowUp).
-/// Wrapping past the end or before index 0 returns cleanly to `Idle(true)` and
-/// restores `state.draft` (preserving BOTH `text` and `accepted_url`) while
-/// immediately dropping any synthetic Row 0 Visit.
+/// Steps keyboard selection (`delta = +1` for ArrowDown, `-1` for ArrowUp) across `0 .. n-1`.
+/// - Empty draft: cycles across `0 .. n-1` in `Stepping(picked.key, None)` with `set_field: None`
+///   so the empty field is never overwritten with a candidate URL.
+/// - Non-empty draft: returning to index `0` (ArrowUp from Row 1 or ArrowDown wrapping from `n - 1`)
+///   returns cleanly to `Idle(true)` restoring `state.draft` & `state.draft_sel` and dropping any
+///   synthetic Row 0 Visit; ArrowUp from Row 0 wraps to `n - 1`.
 pub fn omni_sm_step_arrow(
   state : OmniAcState,
   delta : Int,
@@ -530,25 +546,57 @@ pub fn omni_sm_step_arrow(
   }
   let items = omni_sm_visible_items(state, base_items)
   let n = items.length()
-  if n == 0 {
-    return omni_sm_no_effect(state)
-  }
-  // A first row that only searches for the draft as typed (Chromium's default
-  // what-you-typed match) is the draft itself, as Chromium's selected default row is:
-  // ArrowDown goes past it to the next row and ArrowUp onto it is back at the draft.
-  let lo = if items[0].kind == "navigate" && !items[0].is_switch_tab && items[0].preview_text == state.draft.text.trim() { 1 } else { 0 }
-  if n <= lo {
+  if n <= 1 {
     return omni_sm_no_effect(state)
   }
   let cur_idx = omni_sm_selected_index(state, base_items)
   let next_idx = if cur_idx < 0 {
-    if delta > 0 { lo } else { n - 1 }
+    if delta > 0 { 0 } else { n - 1 }
   } else {
     let raw = cur_idx + delta
-    if raw < lo || raw >= n { -1 } else { raw }
+    if raw >= n { 0 } else if raw < 0 { n - 1 } else { raw }
   }
-  if next_idx < 0 {
-    // Wrap back to draft: preserve `state.draft` and `state.draft_sel` intact, drop synthetic row0_visit!
+  let empty_draft = strs::trim_space(state.draft.text) == ""
+  if empty_draft {
+    let picked = items[next_idx]
+    let next_state = OmniAcState::{
+      draft: state.draft,
+      phase: OmniAcPhase::Stepping(picked.key, None),
+      caret_at_end: true,
+      draft_sel: state.draft_sel,
+      active_sel: None,
+      pending_field_restore: false,
+      live_tabs: state.live_tabs,
+    }
+    return OmniSmStepResult::{
+      state: next_state,
+      set_field: None,
+      query_host: None,
+    }
+  }
+  if next_idx == 0 {
+    // WYSIWYG: if Row 0 is still the locked inline Visit, stepping back to Row 0 restores InlineProposed(ac).
+    match state.phase {
+      OmniAcPhase::Stepping(_, Some(ac)) =>
+        if items[0].kind == "visit" {
+          let next_state = OmniAcState::{
+            draft: state.draft,
+            phase: OmniAcPhase::InlineProposed(ac, true),
+            caret_at_end: true,
+            draft_sel: state.draft_sel,
+            active_sel: Some((ac.prefix_u16, ac.full_u16)),
+            pending_field_restore: false,
+            live_tabs: state.live_tabs,
+          }
+          return OmniSmStepResult::{
+            state: next_state,
+            set_field: Some((ac.display, ac.prefix_u16, ac.full_u16)),
+            query_host: None,
+          }
+        }
+      _ => ()
+    }
+    // Return to Row 0 / draft: preserve `state.draft` and `state.draft_sel` intact!
     let end_u16 = utf16_code_unit_len(state.draft.text)
     let (da, db) = state.draft_sel
     let next_state = OmniAcState::{
@@ -567,7 +615,7 @@ pub fn omni_sm_step_arrow(
     }
   }
   let row0 : Option[InlineAcResult] = match state.phase {
-    OmniAcPhase::InlineProposed(ac) => Some(ac)
+    OmniAcPhase::InlineProposed(ac, _) => Some(ac)
     OmniAcPhase::Stepping(_, r0) => r0
     OmniAcPhase::Idle(_) => None
   }
@@ -632,6 +680,7 @@ pub fn omni_sm_reconcile(
     pending_field_restore: state.pending_field_restore,
     live_tabs,
   }
+  let explicit_space = base_items.length() > 0 && base_items[0].kind == "switch_space"
   match synced_state.phase {
     OmniAcPhase::Idle(suppressed) => {
       if composing {
@@ -641,15 +690,56 @@ pub fn omni_sm_reconcile(
         return omni_sm_propose_inline(synced_state, None, false)
       }
       // Fast O(1) short-circuit: skip scanning `tabs`/`matches` when inline completion is ineligible.
-      if suppressed || !synced_state.caret_at_end || synced_state.draft.accepted_url is Some(_) {
+      if suppressed || !synced_state.caret_at_end || synced_state.draft.accepted_url is Some(_) || explicit_space {
         return omni_sm_no_effect(synced_state)
       }
       let fresh_ac = inline_ac_match(synced_state.draft.text, tabs, matches)
       omni_sm_propose_inline(synced_state, fresh_ac, false)
     }
-    OmniAcPhase::InlineProposed(_) => {
+    OmniAcPhase::InlineProposed(cur_ac, locked) => {
       if composing {
         return omni_sm_no_effect(synced_state)
+      }
+      if explicit_space {
+        return omni_sm_propose_inline(synced_state, None, false)
+      }
+      if locked {
+        if inline_ac_supports_nav_url(synced_state.draft.text, cur_ac.nav_url, tabs, matches) {
+          if synced_state.pending_field_restore {
+            let (ra, rb) = synced_state.active_sel.unwrap_or((cur_ac.prefix_u16, cur_ac.full_u16))
+            let next_state = OmniAcState::{
+              draft: synced_state.draft,
+              phase: OmniAcPhase::InlineProposed(cur_ac, true),
+              caret_at_end: true,
+              draft_sel: synced_state.draft_sel,
+              active_sel: Some((ra, rb)),
+              pending_field_restore: false,
+              live_tabs,
+            }
+            return OmniSmStepResult::{
+              state: next_state,
+              set_field: Some((cur_ac.display, ra, rb)),
+              query_host: None,
+            }
+          }
+          return omni_sm_no_effect(synced_state)
+        }
+        let end_u16 = utf16_code_unit_len(synced_state.draft.text)
+        let (da, db) = synced_state.draft_sel
+        let next_state = OmniAcState::{
+          draft: synced_state.draft,
+          phase: OmniAcPhase::Idle(true),
+          caret_at_end: da == db && da == end_u16,
+          draft_sel: (da, db),
+          active_sel: None,
+          pending_field_restore: false,
+          live_tabs,
+        }
+        return OmniSmStepResult::{
+          state: next_state,
+          set_field: Some((synced_state.draft.text, da, db)),
+          query_host: None,
+        }
       }
       let fresh_ac = inline_ac_match(synced_state.draft.text, tabs, matches)
       omni_sm_propose_inline(synced_state, fresh_ac, false)
@@ -658,7 +748,7 @@ pub fn omni_sm_reconcile(
       let live_row0 : Option[InlineAcResult] = match row0 {
         None => None
         Some(old_ac) =>
-          if inline_ac_supports_nav_url(synced_state.draft.text, old_ac.nav_url, tabs, matches) {
+          if !explicit_space && inline_ac_supports_nav_url(synced_state.draft.text, old_ac.nav_url, tabs, matches) {
             Some(old_ac)
           } else {
             None
@@ -678,6 +768,23 @@ pub fn omni_sm_reconcile(
         let vis = omni_sm_visible_items(candidate_state, base_items)
         let picked = vis[sel_idx]
         if !composing && synced_state.pending_field_restore {
+          if strs::trim_space(synced_state.draft.text) == "" {
+            let (da, db) = synced_state.draft_sel
+            let cleared_state = OmniAcState::{
+              draft: candidate_state.draft,
+              phase: candidate_state.phase,
+              caret_at_end: candidate_state.caret_at_end,
+              draft_sel: candidate_state.draft_sel,
+              active_sel: None,
+              pending_field_restore: false,
+              live_tabs: candidate_state.live_tabs,
+            }
+            return OmniSmStepResult::{
+              state: cleared_state,
+              set_field: Some((synced_state.draft.text, da, db)),
+              query_host: None,
+            }
+          }
           let end_u16 = utf16_code_unit_len(picked.preview_text)
           let (ra, rb) = match synced_state.active_sel {
             Some((a, b)) => {
@@ -697,6 +804,7 @@ pub fn omni_sm_reconcile(
       }
       // Highlighted row disappeared (tab closed, navigated to another URL, or renamed out of results):
       // restore `state.draft` and `state.draft_sel` intact (including `accepted_url`!), never wiping it!
+      let empty_draft = strs::trim_space(synced_state.draft.text) == ""
       let end_u16 = utf16_code_unit_len(synced_state.draft.text)
       let (da, db) = synced_state.draft_sel
       let next_state = OmniAcState::{
@@ -705,10 +813,10 @@ pub fn omni_sm_reconcile(
         caret_at_end: da == db && da == end_u16,
         draft_sel: (da, db),
         active_sel: None,
-        pending_field_restore: composing,
+        pending_field_restore: if empty_draft { false } else { composing },
         live_tabs,
       }
-      let set_field = if composing {
+      let set_field = if composing || empty_draft {
         None
       } else {
         Some((synced_state.draft.text, da, db))
@@ -722,34 +830,56 @@ pub fn omni_sm_reconcile(
   }
 }
 
+fn omni_sm_item_submit(it : OmniSmItem, fallback_text : String) -> OmniSmSubmit {
+  if it.is_switch_tab {
+    OmniSmSubmit::SubmitSwitchTab(it.target)
+  } else if it.kind == "command" {
+    OmniSmSubmit::SubmitCommand(it.target)
+  } else if it.kind == "switch_space" {
+    OmniSmSubmit::SubmitSwitchSpace(it.target)
+  } else if it.kind == "calc" {
+    OmniSmSubmit::SubmitCopy(it.target)
+  } else if it.kind == "default" || it.target == "" {
+    OmniSmSubmit::SubmitText(fallback_text)
+  } else {
+    OmniSmSubmit::SubmitItemUrl(it.target)
+  }
+}
+
 /// Resolves the exact submission payload when the user presses Enter.
 pub fn omni_sm_submit(
   state : OmniAcState,
   base_items : Array[OmniSmItem],
 ) -> OmniSmSubmit {
   match state.phase {
-    OmniAcPhase::InlineProposed(ac) => OmniSmSubmit::SubmitItemUrl(ac.nav_url)
-    OmniAcPhase::Idle(_) =>
+    OmniAcPhase::InlineProposed(ac, _) => OmniSmSubmit::SubmitItemUrl(ac.nav_url)
+    OmniAcPhase::Idle(_) => {
+      if strs::trim_space(state.draft.text) == "" {
+        let items = omni_sm_visible_items(state, base_items)
+        if items.length() > 0 {
+          return omni_sm_item_submit(items[0], "")
+        }
+        return OmniSmSubmit::SubmitText("")
+      }
       match state.draft.accepted_url {
         Some(u) => OmniSmSubmit::SubmitItemUrl(u)
-        None => OmniSmSubmit::SubmitText(state.draft.text)
+        None => {
+          let items = omni_sm_visible_items(state, base_items)
+          if items.length() > 0 {
+            let it = items[0]
+            if it.kind == "switch_space" || it.kind == "command" || it.is_switch_tab || it.kind == "calc" {
+              return omni_sm_item_submit(it, state.draft.text)
+            }
+          }
+          OmniSmSubmit::SubmitText(state.draft.text)
+        }
       }
+    }
     OmniAcPhase::Stepping(_, _) => {
       let idx = omni_sm_selected_index(state, base_items)
       let items = omni_sm_visible_items(state, base_items)
       if idx >= 0 && idx < items.length() {
-        let it = items[idx]
-        if it.is_switch_tab {
-          OmniSmSubmit::SubmitSwitchTab(it.target)
-        } else if it.kind == "command" {
-          OmniSmSubmit::SubmitCommand(it.target)
-        } else if it.kind == "switch_space" {
-          OmniSmSubmit::SubmitSwitchSpace(it.target)
-        } else if it.kind == "calc" {
-          OmniSmSubmit::SubmitCopy(it.target)
-        } else {
-          OmniSmSubmit::SubmitItemUrl(it.target)
-        }
+        omni_sm_item_submit(items[idx], state.draft.text)
       } else {
         match state.draft.accepted_url {
           Some(u) => OmniSmSubmit::SubmitItemUrl(u)
@@ -758,4 +888,30 @@ pub fn omni_sm_submit(
       }
     }
   }
+}
+
+/// Resolves the exact submission payload when the user clicks dropdown row `idx`,
+/// unified with `omni_sm_submit` so Row 0 click and Enter always produce identical targets.
+pub fn omni_sm_submit_index(
+  state : OmniAcState,
+  base_items : Array[OmniSmItem],
+  idx : Int,
+) -> OmniSmSubmit {
+  let items = omni_sm_visible_items(state, base_items)
+  if idx < 0 || idx >= items.length() {
+    return omni_sm_submit(state, base_items)
+  }
+  // Clicking the currently highlighted row MUST always match Enter identically
+  // (including when an explicitly stepped `navigate` row is asynchronously promoted to Row 0).
+  if idx == omni_sm_selected_index(state, base_items) {
+    return omni_sm_submit(state, base_items)
+  }
+  let it = items[idx]
+  if idx == 0 && it.kind == "default" && strs::trim_space(state.draft.text) != "" {
+    match state.draft.accepted_url {
+      Some(u) => return OmniSmSubmit::SubmitItemUrl(u)
+      None => ()
+    }
+  }
+  omni_sm_item_submit(it, state.draft.text)
 }

@@ -1,0 +1,546 @@
+// High-coverage unit tests for Zen-aligned Cmd+T keyword matching, candidate ranking,
+// Row 0 default selection, keyboard stepping (Arrows / Ctrl+N / Ctrl+P / Tab / Shift+Tab),
+// and Light/Dark visual craft gates.
+
+import "lg"
+import "proto"
+import "ui"
+import "view"
+
+test "omni_match: pure URL prefix strip, multi-word AND tab scoring, and Zen fuzzy scoring" {
+  // 1. URL prefix stripping eliminates http/https/www false positives.
+  debug_assert(omni_strip_url_prefix("https://www.github.com/AFK-surf/zan") == "github.com/AFK-surf/zan", "strip https+www")
+  debug_assert(omni_strip_url_prefix("http://example.com/path") == "example.com/path", "strip http")
+  debug_assert(omni_strip_url_prefix("chrome://settings/") == "chrome://settings/", "keep non-http scheme")
+
+  // 2. Typing http / https / www must NEVER match normal web tabs (title/host have no h/t/w).
+  for bad in ["h", "ht", "http", "https", "www"] {
+    let toks = omni_split_tokens(bad)
+    debug_assert(omni_score_open_tab("Linear Issues", "https://www.linear.app/afk/issues", toks, true) == 0, "must not match '\{bad}'")
+  }
+  // Explicit www.<host> or https://<host> still matches the host.
+  debug_assert(omni_score_open_tab("Widget", "http://www.widget.example/deep", omni_split_tokens("www.widget.example/"), true) > 0, "explicit www.host matches")
+  debug_assert(omni_score_open_tab("GitHub - AFK-surf/zan", "https://github.com/AFK-surf/zan", omni_split_tokens("https://github.com/AFK-surf"), true) > 0, "explicit https://host matches")
+
+  // 3. Multi-word AND semantics (order-independent, including fullwidth space) + quality ranking.
+  let sc_fwd = omni_score_open_tab("GitHub - AFK-surf/zan", "https://github.com/AFK-surf/zan", omni_split_tokens("github zan"), true)
+  let sc_rev = omni_score_open_tab("GitHub - AFK-surf/zan", "https://github.com/AFK-surf/zan", omni_split_tokens("zan github"), true)
+  let sc_fw = omni_score_open_tab("GitHub - AFK-surf/zan", "https://github.com/AFK-surf/zan", omni_split_tokens("github\u{3000}zan"), true)
+  let sc_miss = omni_score_open_tab("GitHub - AFK-surf/zan", "https://github.com/AFK-surf/zan", omni_split_tokens("github gitlab"), true)
+  debug_assert(sc_fwd > 0 && sc_rev > 0 && sc_fw > 0 && sc_miss == 0, "multi-word AND order-independent + fullwidth space")
+  let sc_exact = omni_score_open_tab("Zan", "https://zan.bz/", omni_split_tokens("zan"), true)
+  let sc_weak = omni_score_open_tab("Long Unrelated Document Mentioning zan Somewhere", "https://notes.example/archive/2026/misc", omni_split_tokens("zan"), true)
+  debug_assert(sc_exact > sc_weak, "exact title outranks weak substring match")
+
+  // 4. Zen VS Code-style fuzzy score exact parity (ZenUBActionsProvider.sys.mjs:170-202).
+  debug_assert(omni_fuzzy_score("Settings", "Settings") == 1000000, "exact match")
+  debug_assert(omni_fuzzy_score("Settings", "set") == 100003, "prefix match exact score 100003")
+  debug_assert(omni_fuzzy_score("Settings", "seg") == 101, "Settings/seg exact score 101 (> 92)")
+  debug_assert(omni_fuzzy_score("Reopen Closed Tab", "close tab") == 439, "Reopen Closed Tab/close tab exact score 439")
+  debug_assert(omni_fuzzy_score("Toggle Split View", "tsv") == 84, "Toggle Split View/tsv exact score 84 (<= 92)")
+  debug_assert(omni_fuzzy_score("Reopen Closed Tab", "reopen tab") > OMNI_FUZZY_MIN_SCORE, "reopen tab matches Reopen Closed Tab (> 92)")
+  debug_assert(omni_fuzzy_score("Toggle Split View", "toggle view") > OMNI_FUZZY_MIN_SCORE, "toggle view matches Toggle Split View (> 92)")
+  debug_assert(omni_fuzzy_score("Archive Current Tab", "cl") == 0, "cl does not match Archive Current Tab")
+  debug_assert(omni_fuzzy_score("Import from Another Browser…", "ar") <= OMNI_FUZZY_MIN_SCORE, "ar below threshold")
+}
+
+test "Cmd+T Zen parity: empty Row 0 highlight, Enter opens Row 0, Arrow/Ctrl+N/P/Tab cycle without writing field, eviction fallback" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let store = SidebarStore::new(19101, fn(m : String, p : String) { calls.push(m + ":" + p) }, fn(_, _, _, _) { () })
+    let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_overlay_view(root, store) }, w=1000.0, h=640.0, theme=lg::ui_theme)
+    t.draw()
+
+    let snap = "{\"windowId\":\"w-zen-e\",\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-1\",\"activeTabId\":1,\"activeUrl\":\"https://active.example/\",\"spaces\":[{\"id\":\"sp-1\",\"name\":\"Work\",\"profileId\":\"Default\"}],\"tabs\":[{\"id\":1,\"title\":\"Active Page\",\"url\":\"https://active.example/\",\"active\":true,\"spaceId\":\"sp-1\"},{\"id\":2,\"title\":\"Other Tab\",\"url\":\"https://other.example/\",\"spaceId\":\"sp-1\"}],\"overlay\":{\"open\":true,\"seq\":1,\"intent\":\"newTab\",\"scope\":\"all\",\"initialQuery\":\"\"}}"
+    store.apply_snapshot(parse_snapshot_json(snap))
+    t.run_for(250.0)
+
+    // Populate Top Sites so they outrank open tabs on empty query.
+    let req_seq = store.omnibox_req_seq.v
+    store.omnibox_result_seq.set(req_seq)
+    store.omnibox_result_query.set("")
+    store.omnibox_matches.set([
+      OmniMatchItem::{ category: "history", title: "Top Site A", url: "https://top-a.example/", subtitle: "https://top-a.example/", fill_into_edit: "https://top-a.example/", relevance: 1200 },
+      OmniMatchItem::{ category: "bookmark", title: "Top Site B", url: "https://top-b.example/", subtitle: "https://top-b.example/", fill_into_edit: "https://top-b.example/", relevance: 1100 },
+    ])
+    t.draw()
+
+    let items = tst_omni_items(store)
+    debug_assert(items.length() == 3 && items[0].title == "Top Site A" && items[1].title == "Top Site B" && items[2].title == "Other Tab", "Top Sites first, then non-active open tab")
+    debug_assert(store.overlay_selected_index.get() == 0, "empty Cmd+T highlights Row 0 by default")
+    debug_assert(store.overlay_query_field.text() == "", "empty Cmd+T keeps input field blank")
+
+    // Cycle with ArrowDown, Ctrl+N, Tab, REAL Shift+Tab, Ctrl+P, ArrowUp — field MUST stay focused & blank!
+    t.key(ui::key_code_down)
+    t.draw()
+    debug_assert(store.overlay_selected_index.get() == 1 && store.overlay_query_field.text() == "", "ArrowDown -> 1, field blank")
+    t.key(ui::key_of_char('n'), mods=ui::mod_ctrl)
+    t.draw()
+    debug_assert(store.overlay_selected_index.get() == 2 && store.overlay_query_field.text() == "", "Ctrl+N -> 2, field blank")
+    t.key(ui::key_tab)
+    t.draw()
+    debug_assert(store.overlay_selected_index.get() == 0 && store.overlay_query_field.text() == "" && store.overlay_query_field.focused(), "Tab wraps 2 -> 0, field focused & blank")
+    t.key(ui::key_tab, mods=ui::mod_shift_key)
+    t.draw()
+    debug_assert(store.overlay_selected_index.get() == 2 && store.overlay_query_field.text() == "" && store.overlay_query_field.focused(), "REAL Shift+Tab wraps 0 -> 2, field stays focused & blank")
+    // IME composing guard: Shift+Tab during active composition must NOT step selection!
+    t.compose("ni")
+    t.draw()
+    t.key(ui::key_tab, mods=ui::mod_shift_key)
+    t.draw()
+    debug_assert(store.overlay_selected_index.get() == 2, "Shift+Tab during IME composing does not step selection")
+    ui::view_text(2, "")
+    t.draw()
+    t.key(ui::key_of_char('p'), mods=ui::mod_ctrl)
+    t.draw()
+    debug_assert(store.overlay_selected_index.get() == 1 && store.overlay_query_field.text() == "", "Ctrl+P -> 1, field blank")
+    t.key(ui::key_tab, mods=ui::mod_shift_key)
+    t.draw()
+    debug_assert(store.overlay_selected_index.get() == 0 && store.overlay_query_field.text() == "" && store.overlay_query_field.focused(), "Shift+Tab -> 0, field focused & blank")
+
+    // Background eviction of stepped row (Row 2 open tab closed) falls back to Idle Row 0 with blank field!
+    t.key(ui::key_code_up)
+    t.draw()
+    debug_assert(store.overlay_selected_index.get() == 2, "stepped onto Row 2 open tab")
+    store.apply_snapshot(parse_snapshot_json(
+      "{\"windowId\":\"w-zen-e\",\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-1\",\"activeTabId\":1,\"activeUrl\":\"https://active.example/\",\"spaces\":[{\"id\":\"sp-1\",\"name\":\"Work\",\"profileId\":\"Default\"}],\"tabs\":[{\"id\":1,\"title\":\"Active Page\",\"url\":\"https://active.example/\",\"active\":true,\"spaceId\":\"sp-1\"}],\"omnibox\":{\"seq\":\{req_seq},\"query\":\"\",\"matches\":[{\"category\":\"history\",\"title\":\"Top Site A\",\"url\":\"https://top-a.example/\",\"subtitle\":\"https://top-a.example/\",\"fillIntoEdit\":\"https://top-a.example/\",\"relevance\":1200},{\"category\":\"bookmark\",\"title\":\"Top Site B\",\"url\":\"https://top-b.example/\",\"subtitle\":\"https://top-b.example/\",\"fillIntoEdit\":\"https://top-b.example/\",\"relevance\":1100}]},\"overlay\":{\"open\":true,\"seq\":1,\"intent\":\"newTab\",\"scope\":\"all\",\"initialQuery\":\"\"}}",
+    ))
+    t.draw()
+    debug_assert(store.overlay_selected_index.get() == 0 && store.overlay_query_field.text() == "", "eviction on empty query falls back to Row 0 with blank field")
+
+    // Enter on empty Cmd+T directly opens highlighted Row 0 ("Top Site A")!
+    calls.clear()
+    t.key(ui::key_code_enter)
+    t.draw()
+    debug_assert(calls.contains("createTab:{\"url\":\"https://top-a.example/\"}"), "empty Enter opens Row 0 Top Site A: " + calls.join(","))
+
+    // Light & Dark contrast == 0 and unclipped shadow.
+    for dark in [false, true] {
+      lg::set_dark(Some(dark))
+      t.draw()
+      debug_assert(t.contrast_faults().length() == 0, "empty Cmd+T dark=\{dark} contrast: " + t.contrast_faults().join("; "))
+      t.assert_shadow_clip(sigma=2.5, include_viewport=true, label="zen-cmdt-empty")
+    }
+    t.dispose()
+  })
+}
+
+test "Cmd+T Zen parity: non-empty Row 0 search, 2-char/action_id guard, full-scan tab ranking, wrap cycle, and Light/Dark craft" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let store = SidebarStore::new(19102, fn(m : String, p : String) { calls.push(m + ":" + p) }, fn(_, _, _, _) { () })
+    let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_overlay_view(root, store) }, w=1000.0, h=640.0, theme=lg::ui_theme)
+    t.draw()
+
+    // 5 tabs: active tab 1, 3 early weak matches for "zan", and a 5th exact/strong match "GitHub - AFK-surf/zan"!
+    let snap = "{\"windowId\":\"w-zen-q\",\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-1\",\"activeTabId\":1,\"activeUrl\":\"https://zan.active/\",\"spaces\":[{\"id\":\"sp-1\",\"name\":\"Work\",\"profileId\":\"Default\"},{\"id\":\"sp-2\",\"name\":\"Personal\",\"profileId\":\"Default\"}],\"tabs\":[{\"id\":1,\"title\":\"Zan Active\",\"url\":\"https://zan.active/\",\"active\":true,\"spaceId\":\"sp-1\"},{\"id\":2,\"title\":\"Random Notes 1 about zanzibar\",\"url\":\"https://notes.example/1\",\"spaceId\":\"sp-2\"},{\"id\":3,\"title\":\"Random Notes 2 about zanzibar\",\"url\":\"https://notes.example/2\",\"spaceId\":\"sp-2\"},{\"id\":4,\"title\":\"Random Notes 3 about zanzibar\",\"url\":\"https://notes.example/3\",\"spaceId\":\"sp-2\"},{\"id\":5,\"title\":\"GitHub - AFK-surf/zan\",\"url\":\"https://github.com/AFK-surf/zan\",\"spaceId\":\"sp-1\"}],\"overlay\":{\"open\":true,\"seq\":1,\"intent\":\"newTab\",\"scope\":\"all\",\"initialQuery\":\"\"}}"
+    store.apply_snapshot(parse_snapshot_json(snap))
+    t.run_for(250.0)
+
+    // 1. 2-char queries must NEVER surface commands, and internal action_ids never leak.
+    for short_q in ["cl", "ar", "re", "sp", "today_clear", "import_arc"] {
+      let (its, sms) = ov_build_omnibox_base_for_query(store, short_q)
+      debug_assert(its.length() >= 1 && sms[0].kind == "default", "Row 0 default for '\{short_q}'")
+      for si in sms {
+        debug_assert(si.kind != "command", "'\{short_q}' must not surface command \{si.target}")
+      }
+    }
+
+    // 2. "http" and "www" must NEVER match any open tab.
+    for proto_q in ["http", "https", "www"] {
+      let (_, sms) = ov_build_omnibox_base_for_query(store, proto_q)
+      for si in sms {
+        debug_assert(!si.is_switch_tab, "'\{proto_q}' must not match open tabs")
+      }
+    }
+
+    // 3. Multi-word query "zan github" finds tab 5 (not crowded out by tabs 2-4) and excludes active tab 1!
+    let (gz_items, _) = ov_build_omnibox_base_for_query(store, "zan github")
+    debug_assert(gz_items.length() >= 2 && gz_items[0].title == "zan github" && gz_items[1].title == "GitHub - AFK-surf/zan", "multi-word 'zan github' ranks GitHub - AFK-surf/zan right after Row 0")
+    // Single-word "zan": tab 5 outranks early weak tabs 2-4 even though tab 5 is last in snap.tabs!
+    let (z_items, _) = ov_build_omnibox_base_for_query(store, "zan")
+    debug_assert(z_items.length() >= 2 && z_items[1].title == "GitHub - AFK-surf/zan", "full-scan scoring puts strong match tab 5 ahead of early weak matches")
+    for it in z_items {
+      debug_assert(it.title != "Zan Active", "active tab must be excluded")
+    }
+
+    // 4. Typing "settings": Row 0 is default search (highlighted), Row 1 is Settings command, Row 2 is Chromium Settings.
+    //    ArrowDown -> Row 1, ArrowUp -> Row 0 restoring "settings", ArrowUp -> wraps to last row, Enter at Row 0 submits search!
+    t.type_text("settings")
+    t.draw()
+    let set_items = tst_omni_items(store)
+    debug_assert(set_items.length() >= 3 && set_items[0].title == "settings" && set_items[1].title == "Settings", "settings has default Row 0 + Settings command at Row 1")
+    debug_assert(store.overlay_selected_index.get() == 0, "non-empty highlights Row 0 synchronously")
+    t.key(ui::key_code_down)
+    t.draw()
+    debug_assert(store.overlay_selected_index.get() == 1 && store.overlay_query_field.text() == "Settings", "ArrowDown -> Row 1 previews command title")
+    t.key(ui::key_code_up)
+    t.draw()
+    debug_assert(store.overlay_selected_index.get() == 0 && store.overlay_query_field.text() == "settings", "ArrowUp -> Row 0 restores draft 'settings'")
+    t.key(ui::key_tab, mods=ui::mod_shift_key)
+    t.draw()
+    debug_assert(store.overlay_selected_index.get() == set_items.length() - 1 && store.overlay_query_field.focused(), "non-empty Shift+Tab from Row 0 wraps to last row keeping focus")
+    t.key(ui::key_tab)
+    t.draw()
+    debug_assert(store.overlay_selected_index.get() == 0 && store.overlay_query_field.text() == "settings" && store.overlay_query_field.focused(), "non-empty Tab from last row wraps back to Row 0 restoring draft")
+
+    // Light & Dark contrast == 0 and shadow clip before submitting.
+    for dark in [false, true] {
+      lg::set_dark(Some(dark))
+      t.draw()
+      debug_assert(t.contrast_faults().length() == 0, "settings Cmd+T dark=\{dark} contrast: " + t.contrast_faults().join("; "))
+      t.assert_shadow_clip(sigma=2.5, include_viewport=true, label="zen-cmdt-settings")
+    }
+
+    calls.clear()
+    t.key(ui::key_code_enter)
+    t.draw()
+    debug_assert(calls.contains("createTab:{\"url\":\"settings\"}"), "Enter on Row 0 submits default search 'settings': " + calls.join(","))
+
+    t.dispose()
+  })
+}
+
+test "omni_match: OTR space query, unmatched switch space, synthetic DirectUrl subtitle, and clicking Row 0 default preserves accepted_url" {
+  with_zan_test_globals(fn() {
+    // 1. P1-2a: OTR (private window) typing "space" -> Row 0 MUST be default search "space", NOT stolen by an open tab containing "space"!
+    let otr_calls : Array[String] = []
+    let otr_store = SidebarStore::new(77903, fn(m, p) { otr_calls.push(m + ":" + p) }, fn(_, _, _, _) { () })
+    let t_otr = ui::Tester::tree(fn(root : view::View) -> Unit { build_overlay_view(root, otr_store) }, w=1100.0, h=640.0, theme=lg::ui_theme)
+    t_otr.draw()
+    otr_store.apply_snapshot(parse_snapshot_json(
+      "{\"windowId\":\"w-otr-sp\",\"isOffTheRecord\":true,\"activeProfileId\":\"P\",\"activeSpaceId\":\"sp1\",\"activeTabId\":1,\"activeUrl\":\"https://home.example/\",\"spaces\":[{\"id\":\"sp1\",\"name\":\"Private\",\"profileId\":\"P\"},{\"id\":\"sp2\",\"name\":\"Work\",\"profileId\":\"P\"}],\"tabs\":[{\"id\":1,\"title\":\"Home\",\"url\":\"https://home.example/\",\"spaceId\":\"sp1\"},{\"id\":2,\"title\":\"Space Launch News\",\"url\":\"https://news.example/space-launch\",\"spaceId\":\"sp1\"}],\"overlay\":{\"open\":true,\"seq\":1,\"intent\":\"newTab\",\"scope\":\"all\",\"initialQuery\":\"\"}}",
+    ))
+    t_otr.run_for(250.0)
+    t_otr.type_text("space")
+    t_otr.draw()
+    let otr_items = tst_omni_items(otr_store)
+    debug_assert(otr_items.length() >= 2 && otr_items[0].category == proto::OmniSuggestCategory::Search && otr_items[0].title == "space", "OTR 'space' keeps default Search at Row 0 (got \{otr_items[0].title})")
+    otr_calls.clear()
+    t_otr.key(ui::key_code_enter)
+    t_otr.draw()
+    debug_assert(otr_calls.contains("createTab:{\"url\":\"space\"}"), "OTR 'space' Enter submits search, never switches tab: " + otr_calls.join(","))
+    t_otr.dispose()
+
+    // 2. P1-2b & P2-1 & P2-2: Normal window unmatched "switch space nonexistent", DirectUrl empty subtitle, and Row 0 default click preserving http:// accepted_url.
+    let calls : Array[String] = []
+    let store = SidebarStore::new(77904, fn(m, p) { calls.push(m + ":" + p) }, fn(_, _, _, _) { () })
+    let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_overlay_view(root, store) }, w=1100.0, h=640.0, theme=lg::ui_theme)
+    t.draw()
+    store.apply_snapshot(parse_snapshot_json(
+      "{\"windowId\":\"w-sp-fb\",\"activeProfileId\":\"A\",\"activeSpaceId\":\"sp1\",\"activeTabId\":1,\"activeUrl\":\"https://home.example/\",\"spaces\":[{\"id\":\"sp1\",\"name\":\"Personal\",\"profileId\":\"A\"},{\"id\":\"sp2\",\"name\":\"Work\",\"profileId\":\"A\"}],\"tabs\":[{\"id\":1,\"title\":\"Home\",\"url\":\"https://home.example/\",\"spaceId\":\"sp1\"},{\"id\":2,\"title\":\"Switch Space Nonexistent Guide\",\"url\":\"https://docs.example/switch-space-nonexistent\",\"spaceId\":\"sp1\"},{\"id\":3,\"title\":\"Widget\",\"url\":\"http://widget.example/app\",\"spaceId\":\"sp1\"}],\"overlay\":{\"open\":true,\"seq\":1,\"intent\":\"newTab\",\"scope\":\"all\",\"initialQuery\":\"\"}}",
+    ))
+    t.run_for(250.0)
+    let (unm_items, _) = ov_build_omnibox_base_for_query(store, "switch space nonexistent")
+    debug_assert(unm_items.length() >= 2 && unm_items[0].category == proto::OmniSuggestCategory::Search && unm_items[0].title == "switch space nonexistent", "unmatched 'switch space nonexistent' falls back to default Search Row 0")
+
+    // P2-1: Synthetic default DirectUrl row has empty subtitle (no redundant "example.org — Visit").
+    let (url_items, _) = ov_build_omnibox_base_for_query(store, "example.org")
+    debug_assert(url_items.length() >= 1 && url_items[0].category == proto::OmniSuggestCategory::DirectUrl && url_items[0].subtitle == "", "synthetic DirectUrl row subtitle must be empty")
+
+    // P2-2: Accept inline http://widget.example/ via Right-Arrow, then test BOTH:
+    //   (a) no Chromium reply -> Row 0 url, mouse click, and Enter all target http://widget.example/
+    //   (b) same-seq Chromium category="url" reply with https://widget.example/ -> Row 0 url, click, and Enter STILL target http://widget.example/!
+    //   (c) Undo/Redo preserves accepted_url across Row 0 display/click/Enter!
+    t.type_text("wid")
+    t.draw()
+    debug_assert(store.overlay_query_field.text() == "widget.example/", "inline autocomplete proposes widget.example/")
+    t.key(ui::key_code_right)
+    t.draw()
+    let click_row0 = fn() -> Bool {
+      let rows = t.all(view::Role::Button)
+      for r in rows {
+        if r.label.contains("widget.example/") {
+          t.tap(r.rect.0 + 10.0, r.rect.1 + 10.0)
+          return true
+        }
+      }
+      false
+    }
+    let (items_no_reply, _) = ov_build_omnibox_base_for_query(store, "widget.example/", accepted_url=Some("http://widget.example/"))
+    debug_assert(items_no_reply.length() >= 1 && items_no_reply[0].url == "http://widget.example/", "Row 0 display url preserves http:// without Chromium reply")
+    calls.clear()
+    debug_assert(click_row0(), "found Row 0 widget.example/ button to click (no reply)")
+    t.draw()
+    debug_assert(calls.contains("createTab:{\"url\":\"http://widget.example/\"}"), "clicking Row 0 default preserves accepted_url http:// (no reply): " + calls.join(","))
+
+    // Reopen and inject same-seq Chromium category="url" reply with https://widget.example/!
+    store.apply_overlay_only(OverlayState::{ open: true, seq: 2, intent: "newTab", ov_scope: "all", initial_query: "", anchor: PopupRect::empty() })
+    t.draw()
+    t.type_text("wid")
+    t.draw()
+    t.key(ui::key_code_right)
+    t.draw()
+    store.omnibox_result_seq.set(store.omnibox_req_seq.v)
+    store.omnibox_result_query.set("widget.example/")
+    store.omnibox_matches.set([
+      OmniMatchItem::{ category: "url", title: "widget.example/", url: "https://widget.example/", subtitle: "https://widget.example/", fill_into_edit: "https://widget.example/", relevance: 1500 },
+    ])
+    t.draw()
+    let (items_https_reply, _) = ov_build_omnibox_base_for_query(store, "widget.example/", accepted_url=Some("http://widget.example/"))
+    debug_assert(items_https_reply.length() >= 1 && items_https_reply[0].url == "http://widget.example/", "P1-2: Row 0 display url stays http:// even when Chromium returns https://")
+    calls.clear()
+    t.key(ui::key_code_enter)
+    t.draw()
+    debug_assert(calls.contains("createTab:{\"url\":\"http://widget.example/\"}"), "P1-2: Enter on Row 0 stays http:// despite https:// Chromium reply: " + calls.join(","))
+    // Reopen, inject same-seq HTTPS reply, and MOUSE CLICK Row 0 -> STILL submits http://widget.example/!
+    store.apply_overlay_only(OverlayState::{ open: true, seq: 20, intent: "newTab", ov_scope: "all", initial_query: "", anchor: PopupRect::empty() })
+    t.draw()
+    t.type_text("wid")
+    t.draw()
+    t.key(ui::key_code_right)
+    t.draw()
+    store.omnibox_result_seq.set(store.omnibox_req_seq.v)
+    store.omnibox_result_query.set("widget.example/")
+    store.omnibox_matches.set([
+      OmniMatchItem::{ category: "url", title: "widget.example/", url: "https://widget.example/", subtitle: "https://widget.example/", fill_into_edit: "https://widget.example/", relevance: 1500 },
+    ])
+    t.draw()
+    calls.clear()
+    debug_assert(click_row0(), "found Row 0 widget.example/ button with HTTPS reply")
+    t.draw()
+    debug_assert(calls.contains("createTab:{\"url\":\"http://widget.example/\"}"), "P1-2: clicking Row 0 stays http:// despite https:// Chromium reply: " + calls.join(","))
+    // Reopen, accept, Undo -> Redo back to accepted_url -> BOTH click & Enter submit http://widget.example/!
+    store.apply_overlay_only(OverlayState::{ open: true, seq: 21, intent: "newTab", ov_scope: "all", initial_query: "", anchor: PopupRect::empty() })
+    t.draw()
+    t.type_text("wid")
+    t.draw()
+    t.key(ui::key_code_right)
+    t.draw()
+    t.key(ui::key_of_char('z'), mods=ui::mod_cmd)
+    t.draw()
+    t.key(ui::key_of_char('z'), mods=ui::mod_cmd | ui::mod_shift_key)
+    t.draw()
+    calls.clear()
+    debug_assert(click_row0(), "found Row 0 widget.example/ button after Undo+Redo")
+    t.draw()
+    debug_assert(calls.contains("createTab:{\"url\":\"http://widget.example/\"}"), "P1-2: Undo+Redo + click Row 0 stays http://widget.example/: " + calls.join(","))
+    store.apply_overlay_only(OverlayState::{ open: true, seq: 22, intent: "newTab", ov_scope: "all", initial_query: "", anchor: PopupRect::empty() })
+    t.draw()
+    t.type_text("wid")
+    t.draw()
+    t.key(ui::key_code_right)
+    t.draw()
+    t.key(ui::key_of_char('z'), mods=ui::mod_cmd)
+    t.draw()
+    t.key(ui::key_of_char('z'), mods=ui::mod_cmd | ui::mod_shift_key)
+    t.draw()
+    calls.clear()
+    t.key(ui::key_code_enter)
+    t.draw()
+    debug_assert(calls.contains("createTab:{\"url\":\"http://widget.example/\"}"), "P1-2: Undo+Redo + Enter on Row 0 stays http://widget.example/: " + calls.join(","))
+
+    // P1-4: Explicit Space query suppresses inline domain autocomplete (typing "spac" -> "space" with https://spacex.com/ open tab)!
+    store.apply_snapshot(parse_snapshot_json(
+      "{\"windowId\":\"w-sp-fb\",\"activeProfileId\":\"A\",\"activeSpaceId\":\"sp1\",\"activeTabId\":1,\"activeUrl\":\"https://home.example/\",\"spaces\":[{\"id\":\"sp1\",\"name\":\"Personal\",\"profileId\":\"A\"},{\"id\":\"sp2\",\"name\":\"Work\",\"profileId\":\"A\"}],\"tabs\":[{\"id\":1,\"title\":\"Home\",\"url\":\"https://home.example/\",\"spaceId\":\"sp1\"},{\"id\":2,\"title\":\"SpaceX\",\"url\":\"https://spacex.com/\",\"spaceId\":\"sp1\"},{\"id\":3,\"title\":\"\",\"url\":\"https://www.linear.app/\",\"spaceId\":\"sp1\"},{\"id\":4,\"title\":\"Shared Doc\",\"url\":\"https://shared.example/doc\",\"spaceId\":\"sp2\"}],\"overlay\":{\"open\":true,\"seq\":3,\"intent\":\"newTab\",\"scope\":\"all\",\"initialQuery\":\"\"}}",
+    ))
+    t.run_for(250.0)
+    t.type_text("spac")
+    t.draw()
+    debug_assert(store.overlay_query_field.text() == "spacex.com/", "precondition: 'spac' autocompletes spacex.com/")
+    t.type_text("e")
+    t.draw()
+    let sp_items = tst_omni_items(store)
+    debug_assert(store.overlay_query_field.text() == "space", "P1-4: typing 'space' drops spacex.com/ inline Visit")
+    debug_assert(sp_items.length() >= 1 && sp_items[0].category == proto::OmniSuggestCategory::Action && sp_items[0].url.starts_with("space:"), "P1-4: Row 0 is Space item, not spacex.com/ Visit")
+    calls.clear()
+    t.key(ui::key_code_enter)
+    t.draw()
+    debug_assert(calls.contains("showProfileInWindow:{\"id\":\"A\",\"spaceId\":\"sp1\"}") || calls.contains("showProfileInWindow:{\"id\":\"A\",\"spaceId\":\"sp2\"}"), "P1-4: Enter on 'space' switches Space: " + calls.join(","))
+
+    // P2-1: Fullwidth-only whitespace "\u{3000}" is treated as empty query, and leading/trailing "\u{3000}" matches active reply & trims on Enter!
+    let (fw_empty, _) = ov_build_omnibox_base_for_query(store, "\u{3000}")
+    debug_assert(fw_empty.length() >= 1 && fw_empty[0].category == proto::OmniSuggestCategory::SwitchTab, "P2-1: pure fullwidth space treated as empty query")
+    store.apply_overlay_only(OverlayState::{ open: true, seq: 31, intent: "newTab", ov_scope: "all", initial_query: "", anchor: PopupRect::empty() })
+    t.draw()
+    t.type_text("\u{3000}github\u{3000}")
+    t.draw()
+    store.omnibox_result_seq.set(store.omnibox_req_seq.v)
+    store.omnibox_result_query.set("\u{3000}github\u{3000}")
+    store.omnibox_matches.set([
+      OmniMatchItem::{ category: "search", title: "github", url: "https://www.google.com/search?q=github", subtitle: "Google Search", fill_into_edit: "github", relevance: 1300 },
+    ])
+    t.draw()
+    let fw_active = ov_omni_active_matches(store, "github")
+    debug_assert(fw_active.length() == 1, "P2-1: ov_omni_active_matches trims fullwidth spaces on res_query")
+    calls.clear()
+    t.key(ui::key_code_enter)
+    t.draw()
+    debug_assert(calls.contains("createTab:{\"url\":\"github\"}"), "P2-1: Enter trims fullwidth spaces on SubmitText: " + calls.join(","))
+
+    // P2-2: Untitled tab (title == "") https://www.linear.app/ MUST NOT match "http" or "www"!
+    for bad in ["http", "www"] {
+      let (_, bad_sms) = ov_build_omnibox_base_for_query(store, bad)
+      for si in bad_sms {
+        debug_assert(!si.is_switch_tab, "P2-2: untitled tab must not match '\{bad}'")
+      }
+    }
+
+    // P2-5: Non-empty query typing full URL of cross-space open tab WITH same-seq Chromium category="url" reply (populating seen_nav_urls)
+    //       keeps BOTH DirectUrl Row 0 AND cross-space Switch-to-Tab Row 1, and clicking Row 1 activates tab 4!
+    store.apply_overlay_only(OverlayState::{ open: true, seq: 32, intent: "newTab", ov_scope: "all", initial_query: "", anchor: PopupRect::empty() })
+    t.draw()
+    t.type_text("https://shared.example/doc")
+    t.draw()
+    store.omnibox_result_seq.set(store.omnibox_req_seq.v)
+    store.omnibox_result_query.set("https://shared.example/doc")
+    store.omnibox_matches.set([
+      OmniMatchItem::{ category: "url", title: "https://shared.example/doc", url: "https://shared.example/doc", subtitle: "https://shared.example/doc", fill_into_edit: "https://shared.example/doc", relevance: 1500 },
+    ])
+    t.draw()
+    let (cross_items, cross_sms) = ov_build_omnibox_base_for_query(store, "https://shared.example/doc")
+    debug_assert(cross_items.length() >= 2 && cross_items[0].category == proto::OmniSuggestCategory::DirectUrl && cross_sms[1].is_switch_tab && cross_sms[1].target == "4", "P2-5: full URL with Chromium category=url reply keeps both DirectUrl Row 0 and cross-space Switch-to-Tab Row 1")
+    calls.clear()
+    t.key(ui::key_code_down)
+    t.draw()
+    t.key(ui::key_code_enter)
+    t.draw()
+    debug_assert(calls.contains("activateTab:{\"id\":4}"), "P2-5: selecting Row 1 Switch-to-Tab activates cross-space tab 4: " + calls.join(","))
+
+    t.dispose()
+  })
+}
+
+test "omni_match: R2 P1 - stepped navigate promoted to Row 0 (click == Enter) & NAVSUGGEST never hijacks non-URL Row 0" {
+  with_zan_test_globals(fn() {
+    // Scenario A: Async stepped `navigate` row promoted from Row 1 -> Row 0; click Row 0 and Enter MUST match identically.
+    let run_promoted_case = fn(use_click : Bool) -> Array[String] {
+      let calls : Array[String] = []
+      let store = SidebarStore::new(if use_click { 77911 } else { 77912 }, fn(m, p) { calls.push(m + ":" + p) }, fn(_, _, _, _) { () })
+      let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_overlay_view(root, store) }, w=1100.0, h=640.0, theme=lg::ui_theme)
+      t.draw()
+      store.apply_snapshot(parse_snapshot_json(
+        "{\"windowId\":\"w-r2-a\",\"activeProfileId\":\"A\",\"activeSpaceId\":\"sp1\",\"activeTabId\":1,\"activeUrl\":\"https://home.example/\",\"spaces\":[{\"id\":\"sp1\",\"name\":\"Personal\",\"profileId\":\"A\"}],\"tabs\":[{\"id\":1,\"title\":\"Home\",\"url\":\"https://home.example/\",\"spaceId\":\"sp1\"}],\"overlay\":{\"open\":true,\"seq\":1,\"intent\":\"newTab\",\"scope\":\"all\",\"initialQuery\":\"\"}}",
+      ))
+      t.run_for(250.0)
+      t.type_text("github.co")
+      t.draw()
+      store.omnibox_result_seq.set(store.omnibox_req_seq.v)
+      store.omnibox_result_query.set("github.co")
+      store.omnibox_matches.set([
+        OmniMatchItem::{ category: "url", title: "GitHub", url: "https://github.com/", subtitle: "https://github.com/", fill_into_edit: "https://github.com/", relevance: 1400 },
+      ])
+      t.draw()
+      // Type "m" -> draft is "github.com" (in-flight: Row 0 is synthetic default "github.com", Row 1 is stale navigate https://github.com/).
+      t.type_text("m")
+      t.draw()
+      t.key(ui::key_code_down)
+      t.draw()
+      debug_assert(store.overlay_selected_index.get() == 1 && store.overlay_query_field.text() == "https://github.com/", "stepped onto Row 1 navigate during in-flight (idx=\{store.overlay_selected_index.get()}, text=\{store.overlay_query_field.text()})")
+      // Current-seq reply arrives promoting https://github.com/ to Row 0!
+      store.omnibox_result_query.set("github.com")
+      store.omnibox_matches.set([
+        OmniMatchItem::{ category: "url", title: "GitHub", url: "https://github.com/", subtitle: "https://github.com/", fill_into_edit: "https://github.com/", relevance: 1500 },
+      ])
+      store.omnibox_result_seq.set(store.omnibox_req_seq.v)
+      t.draw()
+      debug_assert(store.overlay_selected_index.get() == 0 && store.overlay_query_field.text() == "https://github.com/", "promoted navigate stays highlighted at Row 0 with identical preview (idx=\{store.overlay_selected_index.get()}, text=\{store.overlay_query_field.text()})")
+      calls.clear()
+      if use_click {
+        let mut clicked = false
+        for r in t.all(view::Role::Button) {
+          if r.label.contains("GitHub") {
+            t.tap(r.rect.0 + 10.0, r.rect.1 + 10.0)
+            clicked = true
+            break
+          }
+        }
+        debug_assert(clicked, "found promoted Row 0 GitHub button")
+      } else {
+        t.key(ui::key_code_enter)
+      }
+      t.draw()
+      t.dispose()
+      calls
+    }
+    let calls_enter = run_promoted_case(false)
+    let calls_click = run_promoted_case(true)
+    debug_assert(calls_enter.contains("createTab:{\"url\":\"https://github.com/\"}"), "Scenario A Enter opens https://github.com/: " + calls_enter.join(","))
+    debug_assert(calls_click.contains("createTab:{\"url\":\"https://github.com/\"}"), "Scenario A Click opens https://github.com/: " + calls_click.join(","))
+
+    // Scenario B: Non-URL keyword "git" + same-seq NAVSUGGEST (category="url", https://github.com/) MUST NOT hijack Row 0
+    //             via base list OR inline autocomplete; genuine history still inline-completes normally!
+    let url_github = OmniMatchItem::{ category: "url", title: "GitHub", url: "https://github.com/", subtitle: "https://github.com/", fill_into_edit: "https://github.com/", relevance: 1500 }
+    let hist_github = OmniMatchItem::{ category: "history", title: "GitHub", url: "https://github.com/", subtitle: "https://github.com/", fill_into_edit: "https://github.com/", relevance: 1500 }
+    debug_assert(inline_ac_match("git", [], [url_github]) is None, "R3 P1: non-URL 'git' does not inline-autocomplete category=url NAVSUGGEST")
+    debug_assert(!inline_ac_supports_nav_url("git", "https://github.com/", [], [url_github]), "R3 P1: inline_ac_supports_nav_url rejects non-URL category=url NAVSUGGEST")
+    debug_assert(inline_ac_match("git", [], [hist_github]) is Some(_), "R3 P1: genuine history still inline-completes 'git'")
+
+    let run_navsuggest_case = fn(action : Int) -> Array[String] {
+      // action: 0 = Enter on Row 0, 1 = Click Row 0, 2 = ArrowDown to Row 1 GitHub + Enter
+      let calls : Array[String] = []
+      let store = SidebarStore::new(77913 + action, fn(m, p) { calls.push(m + ":" + p) }, fn(_, _, _, _) { () })
+      let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_overlay_view(root, store) }, w=1100.0, h=640.0, theme=lg::ui_theme)
+      t.draw()
+      store.apply_snapshot(parse_snapshot_json(
+        "{\"windowId\":\"w-r2-b\",\"activeProfileId\":\"A\",\"activeSpaceId\":\"sp1\",\"activeTabId\":1,\"activeUrl\":\"https://home.example/\",\"spaces\":[{\"id\":\"sp1\",\"name\":\"Personal\",\"profileId\":\"A\"}],\"tabs\":[{\"id\":1,\"title\":\"Home\",\"url\":\"https://home.example/\",\"spaceId\":\"sp1\"}],\"overlay\":{\"open\":true,\"seq\":1,\"intent\":\"newTab\",\"scope\":\"all\",\"initialQuery\":\"\"}}",
+      ))
+      t.run_for(250.0)
+      t.type_text("git")
+      t.draw()
+      store.omnibox_result_query.set("git")
+      store.omnibox_matches.set([url_github])
+      store.omnibox_result_seq.set(store.omnibox_req_seq.v)
+      t.draw()
+      // NO Backspace workaround: field MUST stay "git", Row 0 MUST be Search "git" (selected == 0), GitHub at Row 1!
+      debug_assert(store.overlay_query_field.text() == "git", "Scenario B: field stays 'git' without inline NAVSUGGEST (got \{store.overlay_query_field.text()})")
+      debug_assert(store.overlay_selected_index.get() == 0, "Scenario B: Row 0 is highlighted")
+      let (its, _) = ov_build_omnibox_base_for_query(store, "git")
+      debug_assert(its.length() >= 2 && its[0].category == proto::OmniSuggestCategory::Search && its[0].title == "git", "Scenario B: Row 0 stays default Search 'git'")
+      debug_assert(its[1].url == "https://github.com/", "Scenario B: NAVSUGGEST https://github.com/ stays at Row 1")
+      let btns = t.all(view::Role::Button)
+      let mut row0_btn : Option[ui::SemNode] = None
+      let mut saw_github_after = false
+      for r in btns {
+        if row0_btn is None && r.label.contains("git") && !r.label.contains("GitHub") {
+          row0_btn = Some(r)
+        } else if row0_btn is Some(_) && r.label.contains("GitHub") {
+          saw_github_after = true
+        }
+      }
+      debug_assert(row0_btn is Some(_) && saw_github_after, "Scenario B: visible UI shows Search 'git' at Row 0 with GitHub below")
+      calls.clear()
+      if action == 1 {
+        match row0_btn {
+          Some(r) => t.tap(r.rect.0 + 10.0, r.rect.1 + 10.0)
+          None => ()
+        }
+      } else if action == 2 {
+        t.key(ui::key_code_down)
+        t.draw()
+        t.key(ui::key_code_enter)
+      } else {
+        t.key(ui::key_code_enter)
+      }
+      t.draw()
+      t.dispose()
+      calls
+    }
+    let nav_enter = run_navsuggest_case(0)
+    let nav_click = run_navsuggest_case(1)
+    let nav_down_enter = run_navsuggest_case(2)
+    debug_assert(nav_enter.contains("createTab:{\"url\":\"git\"}"), "Scenario B Enter submits 'git': " + nav_enter.join(","))
+    debug_assert(nav_click.contains("createTab:{\"url\":\"git\"}"), "Scenario B Click submits 'git': " + nav_click.join(","))
+    debug_assert(nav_down_enter.contains("createTab:{\"url\":\"https://github.com/\"}"), "Scenario B ArrowDown+Enter opens https://github.com/: " + nav_down_enter.join(","))
+
+    // Gate 10d VoiceOver AX parity: Search row uses "Search <title>" label so it never collides with Command "<title>".
+    let ax_calls : Array[String] = []
+    let ax_store = SidebarStore::new(77920, fn(m, p) { ax_calls.push(m + ":" + p) }, fn(_, _, _, _) { () })
+    let t_ax = ui::Tester::tree(fn(root : view::View) -> Unit { build_overlay_view(root, ax_store) }, w=1100.0, h=640.0, theme=lg::ui_theme)
+    t_ax.draw()
+    ax_store.apply_snapshot(parse_snapshot_json(
+      "{\"windowId\":\"A\",\"activeProfileId\":\"Default\",\"activeTabId\":11,\"topToolbarVisible\":false,\"sidebarWidth\":240,\"overlay\":{\"open\":true,\"seq\":9,\"intent\":\"command\",\"scope\":\"all\",\"initialQuery\":\"Reload\"},\"tabs\":[{\"id\":11,\"title\":\"WindowAlphaTab\",\"url\":\"https://alpha.test\"}]}",
+    ))
+    t_ax.run_for(250.0)
+    let _ = t_ax.get(view::Role::Button, label="Search Reload")
+    let _ = t_ax.get(view::Role::Button, label="Reload")
+    ax_calls.clear()
+    t_ax.act(view::Role::Button, view::Action::Activate, label="Reload")
+    t_ax.draw()
+    debug_assert(ax_calls.contains("executeCommand:{\"command\":\"reload\"}"), "Gate 10d AXPress on Reload fires executeCommand(reload): " + ax_calls.join(","))
+    for c in ax_calls {
+      debug_assert(!c.starts_with("navigate:"), "Gate 10d AXPress on Reload must not navigate: " + ax_calls.join(","))
+    }
+    t_ax.dispose()
+  })
+}

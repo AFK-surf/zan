@@ -54,12 +54,12 @@ test "address panel, nothing typed: visited sites without past searches, no Swit
     let rows1 = oe_rows(store)
     debug_assert(rows1.contains("extensions") && rows1.contains("2 + 2"), "calc + search keeps the search (got \{rows1.join(" | ")})")
 
-    // Sites given too: the sites, and none of the searches, whatever order the engine gave them in.
+    // Sites given too: Top Sites first (Zen UrlbarProviderTopSites), then other open tabs, and none of the searches.
     let bare = OmniMatchItem::{ category: "bookmark", title: "Bare", url: "https://bare.example/", subtitle: "", fill_into_edit: "", relevance: 700 }
     oe_answer(store, "", [oe_search("extensions"), oe_site("Home / X", "https://x.com/home"), oe_search("pinshot"), oe_site("bilibili", "https://www.bilibili.com/"), bare])
     t.draw()
     let rows2 = oe_rows(store)
-    debug_assert(rows2 == ["tab:Newtab Archive", "tab:Beta", "Home / X", "bilibili", "Bare"], "sites only (got \{rows2.join(" | ")})")
+    debug_assert(rows2 == ["Home / X", "bilibili", "Bare", "tab:Newtab Archive", "tab:Beta"], "sites first then open tabs (got \{rows2.join(" | ")})")
     // Each site row reads `Title — site/path` (no scheme, no `www.`, no lone `/`).
     let mut saw_x = false
     let mut saw_bili = false
@@ -88,11 +88,13 @@ test "address panel, nothing typed: visited sites without past searches, no Swit
       if r.starts_with("tab:") { tabs3.push(r) }
     }
     debug_assert(tabs3 == ["tab:Newtab Archive"], "typed 'new': only the real tab to switch to (got \{tabs3.join(" | ")})")
+    // Active tab ("Alpha") is excluded from Switch to Tab even on non-empty queries (Zen parity);
+    // Row 0 is the synchronous default search row for "alpha".
     store.overlay_query_field.set("")
     t.type_text("alpha")
     t.draw()
     let rows4 = oe_rows(store)
-    debug_assert(rows4.length() > 0 && rows4[0] == "tab:Alpha", "typed 'alpha' finds the shown tab (got \{rows4.join(" | ")})")
+    debug_assert(rows4.length() > 0 && rows4[0] == "alpha" && !rows4.contains("tab:Alpha"), "typed 'alpha' keeps default row 0 and excludes active tab (got \{rows4.join(" | ")})")
     t.dispose()
   })
   debug_assert(lg::dark_override() == appearance, "the test must preserve the caller's appearance override")

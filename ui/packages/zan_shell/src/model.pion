@@ -2884,12 +2884,8 @@ pub fn SidebarStore::active_overlay_field(self : SidebarStore) -> ui::Field {
   }
 }
 
-pub fn default_overlay_selected_index(intent : String, ov_scope : String) -> Int {
-  if ov_scope != "tabs" && (intent == "navigate" || intent == "newTab" || intent == "command") {
-    -1
-  } else {
-    0
-  }
+pub fn default_overlay_selected_index(_intent : String, _ov_scope : String) -> Int {
+  0
 }
 
 fn int_array_eq(a : Array[Int], b : Array[Int]) -> Bool {
