@@ -470,7 +470,9 @@ test "little_zan_bar: narrow 420pt & 320pt with long fields and bidirectional in
   t320.draw()
   t320.assert_shadow_clip()
   let menu_rect = lz_node_rect(t320, view::Role::Menu, "Open in Space")
-  debug_assert(menu_rect.0 >= 4.0 && menu_rect.0 + menu_rect.2 <= 320.0 - 138.0, "320pt menu card stays inside viewport: x=\{menu_rect.0} w=\{menu_rect.2}")
+  // (the actions lead on Windows: the card hangs from the capsule's leading edge, whole inside the window)
+  debug_assert((menu_rect.0 - m320.0).abs() <= 1.0 && menu_rect.0 + menu_rect.2 <= 320.0 - 4.0,
+    "320pt menu card hangs from the capsule and stays inside viewport: x=\{menu_rect.0} w=\{menu_rect.2} capsule x=\{m320.0}")
   // Bidirectional insets (lead=74 + trail=138 on 320pt): still keeps all 3 controls inside [84, 172].
   st320.set(LittleZanState::{ ..st320.untracked(), menu_close_seq: 1, leading_caption_inset: 74.0, trailing_caption_inset: 138.0 })
   t320.run_for(1500.0)
@@ -1118,9 +1120,12 @@ test "little_zan_bar: an older host or a Mac (no winCaptionButtons) keeps its in
     for key in ["Minimize", "Maximize", "Restore", "Close"] {
       debug_assert(t.query(view::Role::Button, label=key) is None, "trail \{trail}: no \{key} button without winCaptionButtons")
     }
-    // (the chevron's end: where the strip's trailing padding, the host's inset and the edge pad, leaves it)
-    let chev = lz_node_rect(t, view::Role::Button, "Choose Space")
-    debug_assert((lz_rect_right(chev) - (1080.0 - trail - LITTLE_ZAN_EDGE_PAD)).abs() <= 1.0, "trail \{trail}: capsule ends at the inset: \{lz_rect_right(chev)}")
+    // (Windows: the capsule leads, an edge pad in; the Profile tag trails, short of the host's inset and the edge pad)
+    let main = lz_node_rect(t, view::Role::Button, "Open in Personal")
+    debug_assert((main.0 - LITTLE_ZAN_EDGE_PAD).abs() <= 1.0, "trail \{trail}: capsule starts an edge pad in: \{main.0}")
+    let (px, _, pw, _) = t.rect_of("Default").unwrap_or((0.0, 0.0, 0.0, 0.0))
+    debug_assert(pw > 0.0 && px > 540.0 && px + pw <= 1080.0 - trail - LITTLE_ZAN_EDGE_PAD,
+      "trail \{trail}: the Profile tag trails, clear of the inset: [\{px}, \{px + pw}]")
     debug_assert(little_zan_trailing_inset(lz_sample_state(false, trail=trail)) == trail, "the host's inset as said")
     t.dispose()
   }
@@ -1133,9 +1138,16 @@ test "little_zan_bar: Windows window buttons sit flush top-right, act through th
   t.draw()
   lz_assert_caption_clear(t, 1080.0, "wide")
   debug_assert(little_zan_trailing_inset(st.untracked()) == 138.0, "the bar keeps the three buttons' room")
-  // The capsule ends an edge pad short of Minimize.
+  // The actions lead, across from the buttons: the capsule an edge pad in from the window's left, Copy URL after it;
+  // the Profile tag trails, an edge pad short of Minimize (its name inside the tag's own padding).
+  let main = lz_node_rect(t, view::Role::Button, "Open in Personal")
   let chev = lz_node_rect(t, view::Role::Button, "Choose Space")
-  debug_assert((lz_rect_right(chev) - (1080.0 - 138.0 - LITTLE_ZAN_EDGE_PAD)).abs() <= 1.0, "capsule ends 10pt before Minimize: \{lz_rect_right(chev)}")
+  let copy = lz_node_rect(t, view::Role::Button, "Copy URL")
+  debug_assert((main.0 - LITTLE_ZAN_EDGE_PAD).abs() <= 1.0, "capsule starts 10pt in from the left: \{main.0}")
+  debug_assert(copy.0 >= lz_rect_right(chev) && copy.0 < 540.0, "Copy URL follows the capsule: \{copy.0} after \{lz_rect_right(chev)}")
+  let (px, _, pw, _) = t.rect_of("Work").unwrap_or((0.0, 0.0, 0.0, 0.0))
+  debug_assert(pw > 0.0 && px > 540.0 && (px + pw + SP_10 - (1080.0 - 138.0 - LITTLE_ZAN_EDGE_PAD)).abs() <= 1.0,
+    "the Profile tag ends 10pt before Minimize: [\{px}, \{px + pw}]")
   // The domain is centered on the window, the buttons counted in the right side.
   let (dx, _, dw, _) = t.rect_of("www.xiaohongshu.com").unwrap_or((0.0, 0.0, 0.0, 0.0))
   debug_assert((dx + dw / 2.0 - 540.0).abs() <= 16.0, "domain optically centered near 540: \{dx + dw / 2.0}")
@@ -1255,10 +1267,11 @@ test "little_zan_bar: window buttons stay whole and clear of Copy and Open in at
   }
 }
 
-test "little_zan_bar: with window buttons the Space menu still hangs under the split capsule's right edge" {
-  for w in [1080.0, 360.0] {
+test "little_zan_bar: with window buttons the Space menu hangs from the leading split capsule's leading edge" {
+  for case in [(1080.0, false), (1080.0, true), (360.0, false)] {
+    let (w, back) = case
     let calls : Array[String] = []
-    let (t, _st, menu_open) = lz_mount(lz_win_state(false), w=w, h=360.0, calls=calls)
+    let (t, _st, menu_open) = lz_mount(LittleZanState::{ ..lz_win_state(false), can_go_back: back }, w=w, h=360.0, calls=calls)
     t.run_for(200.0)
     t.click(view::Role::Button, label="Choose Space")
     t.run_for(260.0)
@@ -1269,12 +1282,84 @@ test "little_zan_bar: with window buttons the Space menu still hangs under the s
       Some(n) => n.rect
       None => (0.0, 0.0, 0.0, 0.0)
     }
-    debug_assert((lz_rect_right(card) - lz_rect_right(chev)).abs() <= 1.0,
-      "w=\{w}: menu's right edge \{lz_rect_right(card)} under the capsule's \{lz_rect_right(chev)}, not the window buttons")
-    debug_assert(lz_rect_right(card) <= w - 138.0, "w=\{w}: menu never under the window buttons")
+    let main = lz_node_rect(t, view::Role::Button, "Open in Personal")
+    // (Back, where there is history, leads the bar and pushes the capsule in; the card follows it)
+    if back {
+      let b = lz_node_rect(t, view::Role::Button, "Back")
+      debug_assert(b.0 < main.0 && lz_rect_right(b) <= main.0, "w=\{w}: Back leads the capsule: \{b.0} before \{main.0}")
+    }
+    debug_assert((card.0 - main.0).abs() <= 1.0 && lz_rect_right(card) >= lz_rect_right(chev) - 1.0,
+      "w=\{w}: menu [\{card.0}, \{lz_rect_right(card)}] hangs from the capsule [\{main.0}, \{lz_rect_right(chev)}]")
+    debug_assert(lz_rect_right(card) <= w - 4.0, "w=\{w}: menu whole inside the window")
     let cf = t.contrast_faults()
     debug_assert(cf.length() == 0, "w=\{w} open menu contrast: \{cf.join("; ")}")
     t.assert_shadow_clip()
     t.dispose()
   }
+}
+
+test "little_zan_bar: with Back and an editable address the domain keeps its own room, never over Copy URL; a press on Copy copies" {
+  for case in [(368.0, false, false), (640.0, true, false), (420.0, false, false), (1080.0, true, false), (368.0, false, true), (640.0, true, true)] {
+    let (w, long, mac) = case
+    for loading in [false, true] {
+      let s0 = lz_win_state(false)
+      let s1 = if long {
+        LittleZanState::{ ..s0, profile_name: "Enterprise Workspace Profile", host: "very-long-enterprise-subdomain.documentation.example.org",
+          spaces: lz_with_target(s0.spaces, fn(sp) { LittleZanSpace::{ ..sp, name: "Extraordinarily Long Space Name" } }) }
+      } else { s0 }
+      let s2 = LittleZanState::{ ..s1, can_go_back: true, can_edit_url: true, loading }
+      let s = if mac { LittleZanState::{ ..s2, is_mac: true, win_caption_buttons: false, leading_caption_inset: 78.0 } } else { s2 }
+      let calls : Array[String] = []
+      let (t, _st, _mo) = lz_mount(s, w=w, h=360.0, calls=calls)
+      t.run_for(400.0)
+      t.draw()
+      let tag = "w=\{w} long=\{long} mac=\{mac} loading=\{loading}"
+      match (t.query(view::Role::Button, label="Copy URL"), t.query(view::Role::Button, label="Address Bar")) {
+        // (a Mac's actions trail, mounted after the domain: pressed first, whatever lies under them)
+        (Some(c), Some(a)) => if !mac {
+          debug_assert(lz_rect_right(c.rect) <= a.rect.0 + 0.5 || lz_rect_right(a.rect) <= c.rect.0 + 0.5,
+            "\{tag}: Copy URL [\{c.rect.0}, \{lz_rect_right(c.rect)}) and Address Bar [\{a.rect.0}, \{lz_rect_right(a.rect)}) overlap")
+          debug_assert(a.rect.2 >= LITTLE_ZAN_LOAD_W - 0.5, "\{tag}: Address Bar keeps its least width: \{a.rect.2}")
+        }
+        _ => ()
+      }
+      match t.query(view::Role::Button, label="Copy URL") {
+        Some(c) => {
+          calls.clear()
+          t.tap(c.rect.0 + 20.0, c.rect.1 + c.rect.3 / 2.0)
+          t.run_for(60.0)
+          debug_assert(calls.contains("copyUrl") && !calls.contains("urlEdit:open"), "\{tag}: a press on Copy's right half copies: \{calls.join(", ")}")
+        }
+        None => ()
+      }
+      t.dispose()
+    }
+  }
+}
+
+test "little_zan_bar: on a Mac, Back coming in at 332pt keeps the domain's Address Bar and Back both, each pressing its own" {
+  let calls : Array[String] = []
+  let s0 = LittleZanState::{ ..lz_sample_state(false, is_mac=true, lead=80.0), can_edit_url: true }
+  let (t, st, _mo) = lz_mount(s0, w=332.0, h=360.0, calls=calls)
+  t.run_for(200.0)
+  st.set(LittleZanState::{ ..st.untracked(), can_go_back: true })
+  t.run_for(400.0)
+  t.draw()
+  let back = match t.query(view::Role::Button, label="Back") {
+    Some(n) => n.rect
+    None => { debug_assert(false, "332pt Mac: Back is there once there is history"); (0.0, 0.0, 0.0, 0.0) }
+  }
+  let addr = match t.query(view::Role::Button, label="Address Bar") {
+    Some(n) => n.rect
+    None => { debug_assert(false, "332pt Mac: the Address Bar stays with Back"); (0.0, 0.0, 0.0, 0.0) }
+  }
+  calls.clear()
+  t.tap(back.0 + back.2 / 2.0, back.1 + back.3 / 2.0)
+  t.run_for(60.0)
+  debug_assert(calls.contains("goBack"), "332pt Mac: a press on Back goes back: \{calls.join(", ")}")
+  calls.clear()
+  t.tap(addr.0 + addr.2 / 2.0, addr.1 + addr.3 / 2.0)
+  t.run_for(60.0)
+  debug_assert(calls.contains("urlEdit:open"), "332pt Mac: a press on the domain edits the address: \{calls.join(", ")}")
+  t.dispose()
 }
