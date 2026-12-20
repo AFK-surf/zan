@@ -20,6 +20,8 @@ function publish(t, scenario) {
   fs.writeFileSync(journal, "");
   const assets = path.join(tmp, "assets");
   const args = ["--experimental-test-module-mocks", "--import", preload, entry, "--version", version, "--assets-dir", assets];
+  if (scenario === "dry") args.push("--dry-run");
+  if (scenario === "overwrite") args.push("--allow-overwrite-dev");
   if (scenario.startsWith("renew")) args.push("--renew-latest-only");
   const result = spawnSync(process.execPath, args, {
     env: {
@@ -142,4 +144,67 @@ test("manifest renewal waits for its latest PUT", (t) => {
   assert.equal(failure.status, 1, failure.stderr);
   assert.match(failure.stderr, /fixture: renewal PUT denied/);
   assert.equal(failure.events.at(-1), "wrangler latest.json");
+});
+
+test("a failed immutable PUT never advances latest", (t) => {
+  const result = publish(t, "upload-failure");
+  failedBeforeLatest(result, /fixture: immutable PUT denied/);
+  assert.ok(result.events.some((event) => event.endsWith(".tar.gz") && event.startsWith("wrangler ")));
+});
+
+for (const scenario of ["conflict", "manifest-conflict", "changed"]) {
+  test(`${scenario} refuses publication before any immutable PUT`, (t) => {
+    const result = publish(t, scenario);
+    failedBeforeLatest(result, /Refusing to overwrite existing immutable R2/);
+    assert.deepEqual(result.events.filter((event) => /^(s3|wrangler) /.test(event)), []);
+  });
+}
+
+test("reuse verified manifest bytes and skip identical assets", (t) => {
+  const result = publish(t, "identical");
+  publishedLatestLast(result);
+  assert.ok(!result.events.some((event) => /^wrangler .*([.]dmg|manifest[.]json)$/.test(event)));
+  assert.equal(JSON.parse(fs.readFileSync(path.join(result.tmp, "latest.json"))).publishedAt, "previous");
+});
+
+test("out-of-order workers preserve manifest bytes and resolve Wrangler once", (t) => {
+  const reference = publish(t, "mixed-bases");
+  const result = publish(t, "reordered");
+  publishedLatestLast(reference);
+  publishedLatestLast(result);
+  assertPublishedDeltas(result, ["0.3.8", "0.3.7"]);
+  const completed = result.events.filter((event) => event.startsWith("delta "));
+  assert.equal(completed[0], "delta win32-x64 0.3.8");
+  assert.ok(completed.indexOf("delta darwin-arm64 0.3.7") < completed.indexOf("delta darwin-arm64 0.3.8"));
+  assert.ok(result.events.includes("active deltas 2"));
+  assert.ok(!result.events.includes("active deltas 3"));
+  if (process.platform !== "win32") {
+    assert.equal(result.events.filter((event) => event === "resolve wrangler").length, 1);
+  }
+  for (const name of ["unsigned.json", "manifest.json", "latest.json"]) {
+    assert.deepEqual(fs.readFileSync(path.join(result.tmp, name)), fs.readFileSync(path.join(reference.tmp, name)));
+  }
+});
+
+test("probes and uploads have separate concurrency limits", (t) => {
+  const result = publish(t, "limits");
+  assert.match(result.stdout, /  extracted  \n/);
+  assert.doesNotMatch(result.stdout, /"DeltaSHA256"|^tree$/m);
+  publishedLatestLast(result);
+  const peak = (kind) => Math.max(...result.events.filter((event) => event.startsWith(`active ${kind} `))
+    .map((event) => Number(event.split(" ").at(-1))));
+  assert.equal(peak("probes"), 4);
+  if (process.platform !== "win32") assert.equal(peak("uploads"), 3);
+  assert.ok(result.events.findLastIndex((event) => event.startsWith("get ")) <
+    result.events.findIndex((event) => event.startsWith("wrangler ")));
+});
+
+test("dry runs avoid writes and development overwrite bypasses immutable probes", (t) => {
+  const dry = publish(t, "dry");
+  assert.equal(dry.status, 0, dry.stderr);
+  assert.match(dry.stdout, /\[dry-run\] R2 PUT .*\/latest.json/);
+  assert.ok(!dry.events.some((event) => /^(s3|wrangler|resolve) /.test(event)));
+  const overwrite = publish(t, "overwrite");
+  publishedLatestLast(overwrite);
+  assert.ok(!overwrite.events.some((event) => event.startsWith(`get releases/${version}/`)));
 });

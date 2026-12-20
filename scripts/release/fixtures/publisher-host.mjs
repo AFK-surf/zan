@@ -65,18 +65,37 @@ const platform = {
 };
 globalThis.fetch = async (url, init) => {
   assert.equal(init.method, "GET");
-  const key = new URL(url).pathname.split("/objects/")[1];
+  const pathname = new URL(url).pathname;
+  const key = SCENARIO === "dry" ? pathname.slice("/r/".length) : pathname.split("/objects/")[1];
   assert.ok(key);
   record(`get ${key}`);
   const base = key === "latest.json" ? "0.3.8" : /^releases\/(0\.3\.[678])\/manifest\.json$/.exec(key)?.[1];
   if (base) {
-    const engineVersion = SCENARIO === "mixed-bases" && base === "0.3.7"
+    const engineVersion = ["mixed-bases", "reordered"].includes(SCENARIO) && base === "0.3.7"
       ? JSON.parse(fs.readFileSync(new URL("../../../engine-manifest.json", import.meta.url))).engineVersion
       : "old";
     return Response.json({ version: base, engineVersion, platforms: { "darwin-arm64": platform, "win32-x64": platform } });
   }
+  if (SCENARIO === "limits") {
+    record(`active probes ${++probes}`);
+    await new Promise((resolve) => setImmediate(resolve));
+    probes--;
+  }
   if (SCENARIO === "exhaust-probe" && key === `releases/${version}/Zan-${version}-darwin-arm64.dmg`) {
     throw new Error("fixture: immutable probe connection reset");
+  }
+  if (SCENARIO === "conflict" && key.endsWith("/SHA256SUMS.txt")) return new Response("different");
+  if (SCENARIO === "manifest-conflict" && key.endsWith("/manifest.json")) return Response.json({ version });
+  if (SCENARIO === "identical") {
+    if (key.endsWith("/manifest.json")) return new Response(JSON.stringify({ ...unsigned, publishedAt: "previous" }));
+    if (key.endsWith(".dmg")) return new Response("fixture");
+  }
+  if (SCENARIO === "changed" && key.endsWith(".dmg")) {
+    const file = path.join(assets, path.basename(key));
+    const { atime, mtime } = fs.statSync(file);
+    fs.writeFileSync(file, "changed");
+    fs.utimesSync(file, atime, mtime);
+    return new Response("fixture");
   }
   if (!published.has(key)) return Response.json({ success: false, errors: [{ code: 10007 }] }, { status: 404 });
   if (key.endsWith("/" + zip)) {
@@ -86,6 +105,8 @@ globalThis.fetch = async (url, init) => {
   return new Response(Readable.toWeb(fs.createReadStream(published.get(key), { highWaterMark: 1024 * 1024 })));
 };
 
+let unsigned;
+const wrangler = path.join(TMPDIR, "wrangler");
 cp.execFileSync = (cmd, args, options) => {
   const arg = (flag) => args[args.indexOf(flag) + 1];
   if (cmd === "pionc" && args[0] === "build") return "";
@@ -101,7 +122,12 @@ cp.execFileSync = (cmd, args, options) => {
     published.set(key, args[2]);
     return "";
   }
-  if (cmd === "npx") {
+  if (cmd === "npx" && args.includes("command -v wrangler")) {
+    assert.deepEqual(args, ["--yes", "--package=wrangler@4", "-c", "command -v wrangler"]);
+    record("resolve wrangler");
+    return wrangler;
+  }
+  if (cmd === "npx" || cmd === wrangler) {
     if (args.includes("info")) return "";
     assert.ok(args.includes("put"));
     const [bucket, ...parts] = arg("put").split("/");
@@ -109,6 +135,7 @@ cp.execFileSync = (cmd, args, options) => {
     assert.ok(args.includes("--remote") && !args.includes("--local"), "expected a remote Wrangler PUT");
     const key = parts.join("/");
     record(`wrangler ${key}`);
+    if (SCENARIO === "upload-failure" && key.endsWith(".tar.gz")) throw new Error("fixture: immutable PUT denied");
     if (exceedsWranglerLimit(fs.statSync(arg("--file")).size)) throw new Error("fixture: Wrangler upload exceeds 300 MiB");
     if (SCENARIO === "renew-failure") throw new Error("fixture: renewal PUT denied");
     if (key === "latest.json" || key === `releases/${version}/manifest.json`) {
@@ -120,10 +147,13 @@ cp.execFileSync = (cmd, args, options) => {
   }
   assert.match(path.basename(cmd), /^zan-release-tool(?:\.exe)?$/);
   switch (args[0]) {
-    case "extract-archive": return "";
+    case "extract-archive": return "  extracted  \n";
     case "tree-hash": return "tree";
     case "verify-envelope": return fs.readFileSync(arg("--in"), "utf8");
-    case "build-manifest": return fs.copyFileSync(arg("--in"), arg("--out"));
+    case "build-manifest":
+      unsigned = JSON.parse(fs.readFileSync(arg("--in"), "utf8"));
+      fs.copyFileSync(arg("--in"), path.join(TMPDIR, "unsigned.json"));
+      return fs.copyFileSync(arg("--in"), arg("--out"));
     case "delta": {
       record(`delta ${arg("--platform")} ${arg("--from-version")}`);
       fs.writeFileSync(arg("--out"), "x");
@@ -133,5 +163,41 @@ cp.execFileSync = (cmd, args, options) => {
     }
     default: throw new Error(`unexpected release tool operation: ${args[0]}`);
   }
+};
+// Hold the newest Mac delta until both Windows and an older Mac delta have finished.
+let releaseFirst;
+let active = 0;
+let probes = 0;
+let uploads = 0;
+cp.execFile = (cmd, args, options, done) => {
+  assert.equal(options.maxBuffer, 16 * 1024 * 1024);
+  assert.notEqual(cmd, "npx", "never install Wrangler concurrently");
+  const delta = args[0] === "delta";
+  const upload = cmd === wrangler;
+  if (upload) record(`active uploads ${++uploads}`);
+  const finish = () => {
+    if (upload) uploads--;
+    if (delta) active--;
+    try {
+      done(null, cp.execFileSync(cmd, args, options) || "", "");
+    } catch (error) {
+      done(error);
+    }
+  };
+  if (delta) {
+    record(`active deltas ${++active}`);
+    if (SCENARIO === "reordered" && args.includes("darwin-arm64")) {
+      if (args.includes("0.3.8")) {
+        releaseFirst = finish;
+        return;
+      }
+      setImmediate(() => {
+        finish();
+        releaseFirst();
+      });
+      return;
+    }
+  }
+  setImmediate(finish);
 };
 syncBuiltinESMExports();
