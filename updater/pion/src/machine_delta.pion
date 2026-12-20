@@ -2,6 +2,7 @@
 ///| rollback retains the marker and every remaining backup for Setup repair.
 import "fs"
 import "fs_ops"
+import "rand"
 import "ioerr"
 import "win_ops"
 
@@ -57,6 +58,7 @@ fn machine_swap_files(
   prepared : String = "",
   undo_file : Option[(String, String) -> Result[Unit, String]] = None,
 ) -> Result[Unit, (Bool, String)] {
+  let mut restored = true
   let moves : Array[(String, String)] = []
   let advance = fn(src : String, dst : String) -> Result[Unit, String] {
     rename_file(src, dst)?
@@ -68,15 +70,24 @@ fn machine_swap_files(
       let path = path_join(root, name)
       match fs::lstat(w, path) {
         Ok(_) => {
-          let backup = if prepared == "" { machine_backup_slot(w, path)? } else { path_join(prepared, "previous/" + name) }
+          let backup = if prepared == "" && machine_version_dir(name) {
+            path_join(root, ".trash-" + name + "-" + io_result(rand::random_hex(w, 12))?)
+          } else if prepared == "" { machine_backup_slot(w, path)? } else { path_join(prepared, "previous/" + name) }
           advance(path, backup)?
         }
         Err(e) => if !ioerr::is_not_found(e) { return Err(e.message) }
       }
-      let source = if prepared == "" {
+      let source = if prepared == "" && machine_version_dir(name) { machine_stage_path(root, name) } else if prepared == "" {
         path + (if name == MACHINE_APP_DIR_NAME { ".staging" } else { ".new" })
       } else { path_join(prepared, name) }
       advance(source, path)?
+    }
+    if prepared == "" && !names.is_empty() && machine_version_dir(names[0]) {
+      if machine_publish(w, root, names[0], commit) is Err((ok, reason)) {
+        restored = ok
+        return Err(reason)
+      }
+      return Ok(())
     }
     commit()
   }
@@ -96,7 +107,7 @@ fn machine_swap_files(
     if !errors.is_empty() {
       return Err((false, "rollback failed: " + errors.join(", ") + " after " + reason + ". Run Zan Setup to repair."))
     }
-    return Err((true, reason))
+    return Err((restored, reason))
   }
   Ok(())
 }
@@ -130,7 +141,12 @@ fn machine_delta_guard(w : World, root : String) -> Result[Int, String] {
   for name in machine_delta_names() {
     paths.push((path_join(root, name + (if name == MACHINE_APP_DIR_NAME { ".staging" } else { ".new" })), name == MACHINE_APP_DIR_NAME))
   }
-  for file in ["zan.ico", "Application/ZanLauncher.exe", "Application/zan-updater.exe",
+  machine_inspect_apps(w, root, fn(path : String, dir : Bool) -> Result[Unit, String] {
+    paths.push((path, dir))
+    Ok(())
+  })?
+  for file in ["current.json", "current.json.tmp", ".zan-installed.tmp", ".zan-staging.tmp",
+    "Application/zan-setup-ui.exe", "zan.ico", "Application/ZanLauncher.exe", "Application/zan-updater.exe",
     "Application/chrome.dll", "Application/zan_invar_shell.dll"] {
     paths.push((path_join(root, file), false))
   }
@@ -147,6 +163,9 @@ fn machine_delta_guard(w : World, root : String) -> Result[Int, String] {
 }
 
 fn machine_discard_prepared(w : World, root : String) -> Result[Unit, String] {
+  for entry in io_result(fs::read_dir(w, root))? {
+    if win_staging_name(entry.name) { setup_remove(w, path_join(root, entry.name), dir=true)? }
+  }
   for name in machine_delta_names() {
     let dst = path_join(root, name)
     let removed = if name == MACHINE_APP_DIR_NAME { fs::remove_all(w, dst + ".staging") } else { fs::remove_file(w, dst + ".new") }
@@ -182,29 +201,28 @@ fn machine_prepare_delta(
 ) -> Result[(Array[String], Int64), String] {
   let root = cfg.root
   machine_discard_prepared(w, root)?
-  let stage = path_join(root, "Application.staging")
+  let app = "app-" + version
+  let stage = machine_stage_path(root, app)
   let reconstructed = apply_release_delta_tree(
-    w, path_join(root, MACHINE_APP_DIR_NAME), file, stage, tree,
+    w, path_join(root, machine_state(w, root).app_dir), file, stage, tree,
     machine_base=delta.from_tree_sha256, pre_scanned_base=Some(base),
   )?
   if !win_regular(w, path_join(stage, "chrome.exe")) ||
   !machine_same(read_bundle_version(w, path_join(stage, "zan-version.json"))?.version, version) {
     return Err("invalid reconstructed Application")
   }
-  let names = [MACHINE_APP_DIR_NAME]
+  let names = [app]
   for name in ["ZanLauncher.exe", "zan-updater.exe", "zan.ico"] {
     let src = path_join(stage, name)
-    if name == "zan.ico" && !win_regular(w, src) { continue }
+    if name == "zan.ico" && (!win_regular(w, src) || machine_same_icon(w, root, src)) { continue }
     if !win_regular(w, src) { return Err("missing " + name) }
     let dst = path_join(root, name + ".new")
     machine_install_root_file(w, src, dst)?
     if name != "zan.ico" { machine_trusts(cfg.publisher, dst)? }
     names.push(name)
   }
-  let marker = "zan=" + version + "\r\n" + MACHINE_LAYOUT_MARKER_LINE + "\r\n"
-  fs_result(fs_ops::write_file_atomic(path_join(root, ".zan-installed.new"), marker.to_bytes(), mode=420))?
-  names.push(".zan-installed")
   machine_grant_sandbox(w, stage)?
+  win_result(win_ops::verify_path_security(stage, true, win_ops::AdminAclPolicy::NonAdminReadExec))?
   let mut total = 0L
   for entry in reconstructed.entries { total = total + entry.size }
   Ok((names, total / 1024L))
@@ -215,11 +233,11 @@ fn machine_activate_delta(
   d : DeltaArtifact, artifact : PlatformArtifact, version : String,
 ) -> Result[Int, String] {
   let root = cfg.root
-  let app = path_join(root, MACHINE_APP_DIR_NAME)
-  let guard_code = machine_delta_guard(w, root)?
-  if guard_code != 0 { return Ok(guard_code) }
-  if !win_wait_app_idle(w, app, timeout_ms=15000) { return machine_exit(w, 3, "Zan is running") }
-  let base = match machine_delta_base(w, app, d) {
+  let target = "app-" + version
+  let repair = machine_target_allowed(w, root, target)?
+  let app = path_join(root, target)
+  if repair && !win_wait_app_idle(w, app, timeout_ms=15000) { return machine_exit(w, 3, "Zan is running") }
+  let base = match machine_delta_base(w, path_join(root, machine_state(w, root).app_dir), d) {
     Ok(tree) => tree
     Err(error) => return machine_exit(w, 15, error)
   }
@@ -227,7 +245,7 @@ fn machine_activate_delta(
   // may be overwritten. Setup can resume even if this process is interrupted.
   let marker = path_join(root, ".zan-staging")
   let sha = if validate_sha256(artifact.installer.sha256).is_ok() { artifact.installer.sha256 } else { d.sha256 }
-  let body = "zan=" + version + "\r\n" + MACHINE_LAYOUT_MARKER_LINE + "\r\nsha256=" + sha + "\r\n"
+  let body = machine_layout_text(version, target) + "sha256=" + sha + "\r\n"
   if fs_result(fs_ops::write_file_atomic(marker, body.to_bytes(), mode=420)) is Err(error) {
     return machine_exit(w, 16, error)
   }
@@ -240,7 +258,7 @@ fn machine_activate_delta(
     Err(error) => return abandon(15, error)
     Ok(prepared) => prepared
   }
-  if !win_wait_app_idle(w, app, timeout_ms=5000) { return abandon(3, "Zan is running") }
+  if repair && !win_wait_app_idle(w, app, timeout_ms=5000) { return abandon(3, "Zan is running") }
   let commit = fn() -> Result[Unit, String] { machine_register_update(reg, version, kb) }
   let mut swap_busy = false
   let rename_file = fn(src : String, dst : String) -> Result[Unit, String] {
@@ -267,13 +285,7 @@ fn machine_activate_delta(
     Ok(_) => ()
   }
   if fs::remove_file(w, marker) is Err(e) { return machine_exit(w, 16, e.message) }
-  // A running root updater may keep its backup mapped until the next update.
-  if machine_delta_backups(w, root) is Ok(backups) {
-    for item in backups {
-      let (path, dir) = item
-      if dir { let _ = fs::remove_all(w, path) } else { let _ = fs::remove_file(w, path) }
-    }
-  }
+  machine_cleanup_after_commit(w, root)
   Ok(0)
 }
 
@@ -290,6 +302,8 @@ fn machine_private_delta(
   // The private copy did not hold the installer mutex. Reclassify before
   // mutating anything and keep it through the final receipt.
   let result = machine_with_mutex_wait(w, cfg.mutex, 5000, fn() -> Result[Int, String] {
+    let code = machine_delta_guard(w, cfg.root)?
+    if code != 0 { return Ok(code) }
     let state = machine_protected_state(w, cfg.root)?
     let version = next.high_water_version
     match machine_plan(state, version, artifact.installer.sha256, high) {

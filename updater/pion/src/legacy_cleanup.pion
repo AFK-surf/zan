@@ -83,7 +83,7 @@ fn machine_marker_file(w : World, path : String) -> Bool {
   match read_text(w, path) {
     Ok(raw) => {
       for line in strip_utf8_bom(raw).split("\n") {
-        if trim_go_space(line) == MACHINE_LAYOUT_MARKER_LINE { return true }
+        if is_machine_layout_line(trim_go_space(line)) { return true }
       }
       false
     }

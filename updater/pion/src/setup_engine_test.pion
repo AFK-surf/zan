@@ -23,7 +23,7 @@ fn setup_fixture(w : World, root : String, machine : Bool, fault : String, log :
     notify: fn() -> Unit { log.push("notify") },
   }
   SetupEngine::{
-    root, machine, silent: false, desktop: true, pipe, code: if machine { 15 } else { 1 },
+    root, machine, legacy_v1_compat: false, silent: false, desktop: true, pipe, code: if machine { 15 } else { 1 },
     retire: fn() -> Result[Unit, String] { Ok(()) },
     open_shell: fn(_engine : SetupEngine) -> Result[SetupShell, String] { Ok(SetupShell::{
       registry,
@@ -60,7 +60,7 @@ test "Setup engine rolls back failed installs and keeps the marker through unins
   for machine in [true, false] {
     let tmp = mk_tmp(w, "engine")
     let root = path_join(tmp, "Zan")
-    let app = path_join(root, if machine { "Application" } else { "app-1.0.0" })
+    let app = path_join(root, "app-1.0.0")
     let marker = path_join(root, ".zan-installed")
     let src = path_join(tmp, "payload")
     let stub = path_join(tmp, "stub")

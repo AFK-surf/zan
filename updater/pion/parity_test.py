@@ -1006,6 +1006,18 @@ fn fixture_cli(w : World, args : Array[String]) -> Result[Unit, String] {
     return Ok(())
   }
   let engine = setup_fixture(w, path_join(args[3], "Zan"), args[4] == "machine", args[5], [])
+  // The recorded Go fixture predates v2. Exercise its original layout explicitly.
+  if engine.machine && args[5] != "uninstall" {
+    // The Windows transaction only retires backups in a protected machine tree.
+    if os::is_windows() {
+      win_result(win_ops::ensure_admin_only_dir(engine.root))?
+    } else {
+      let _ = io_result(fs::create_dir_all(w, engine.root))?
+    }
+    let _ = setup_machine_owned(w, engine.root)?
+    engine.legacy_v1_compat = true
+    return setup_install(w, engine, args[2], None)
+  }
   setup_fixture_run(w, engine, args[2], args[5] == "uninstall")
 }
 """, encoding="utf-8")
@@ -3062,6 +3074,19 @@ def main() -> None:
         assert_parity(go_bin, pion_bin, "resolve:machine_root", ["resolve-app", str(m1), "0"], expect_ok=True)
         assert_parity(go_bin, pion_bin, "resolve:machine_sub", ["resolve-app", str(m1 / "Application"), "0"], expect_ok=True)
         checks += 2
+
+        v2 = tmp / "machine-v2"
+        write_file(v2 / ".zan-installed", "zan=1.0.0\nlayout=machine-versioned-v2\napp=app-1.0.0\nowned=app-1.0.0\n")
+        for ver in ("1.0.0", "2.0.0", "9.9.9"):
+            write_file(v2 / f"app-{ver}/chrome.exe", "engine")
+            write_file(v2 / f"app-{ver}/zan-version.json", json.dumps({"version": ver}))
+        write_file(v2 / "current.json", '{"version":"2.0.0","appDir":"app-2.0.0"}')
+        for directory in (v2, v2 / "app-1.0.0"):
+            assert go_output(pion_bin, ["resolve-app", directory, "1"]).strip().endswith(b"|app-2.0.0|1")
+        write_file(v2 / "current.json", '{"version":"1.0.0","appDir":"app-9.9.9"}')
+        assert run_bin(pion_bin, ["resolve-app", str(v2), "1"])[0] != 0
+        assert go_output(pion_bin, ["resolve-app", v2, "0"]).strip().endswith(b"|app-1.0.0|1")
+        checks += 4
 
         m2 = tmp / "m2"
         write_file(m2 / "Application/chrome.exe", "engine")

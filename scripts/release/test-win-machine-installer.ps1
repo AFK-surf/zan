@@ -413,11 +413,11 @@ try {
   # T5: Clean PF64 install (0.4.6)
   $rc = Invoke-Setup $setup46 "/S"
   Assert-Eq $rc 0 "T5: clean install 0.4.6"
-  foreach ($rel in @("Application\chrome.exe", "Application\zan-version.json", "Application\zan-updater.exe", "ZanLauncher.exe", "zan-updater.exe", "zan.ico", ".zan-installed", "Uninstall.exe")) {
+  foreach ($rel in @("app-0.4.6\chrome.exe", "app-0.4.6\zan-version.json", "app-0.4.6\zan-updater.exe", "ZanLauncher.exe", "zan-updater.exe", "zan.ico", ".zan-installed", "Uninstall.exe")) {
     Assert-True (Test-Path (Join-Path $installDir $rel)) "T5: missing $rel"
   }
-  Assert-True (-not (Test-Path (Join-Path $installDir "current.json"))) "T5: current.json must not exist"
-  Assert-True (@(Get-ChildItem -Path $installDir -Filter "app-*" -ErrorAction SilentlyContinue).Count -eq 0) "T5: app-* must not exist"
+  Assert-Eq ((Get-Content (Join-Path $installDir "current.json") -Raw | ConvertFrom-Json).appDir) "app-0.4.6" "T5: active pointer"
+  Assert-True (@(Get-ChildItem -Path $installDir -Filter "app-*" -ErrorAction SilentlyContinue).Count -eq 1) "T5: one version"
 
   # Verify 64-bit HKLM registry keys and zero HKCU keys
   $uninstKey = "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\Zan"
@@ -472,9 +472,9 @@ try {
 `$log = @()
 foreach (`$op in @(
   @{ Name='write-root'; Action={ [IO.File]::WriteAllText((Join-Path `$inst 'unauth.tmp'), 'x') } },
-  @{ Name='write-app'; Action={ [IO.File]::WriteAllText((Join-Path `$inst 'Application\unauth.tmp'), 'x') } },
-  @{ Name='rename-chrome'; Action={ Rename-Item (Join-Path `$inst 'Application\chrome.exe') 'chrome.hijack.exe' } },
-  @{ Name='delete-ver'; Action={ Remove-Item (Join-Path `$inst 'Application\zan-version.json') -Force } }
+  @{ Name='write-app'; Action={ [IO.File]::WriteAllText((Join-Path `$inst 'app-0.4.6\unauth.tmp'), 'x') } },
+  @{ Name='rename-chrome'; Action={ Rename-Item (Join-Path `$inst 'app-0.4.6\chrome.exe') 'chrome.hijack.exe' } },
+  @{ Name='delete-ver'; Action={ Remove-Item (Join-Path `$inst 'app-0.4.6\zan-version.json') -Force } }
 )) {
   `$denied = `$false
   try { & `$op.Action } catch { `$denied = `$true }
@@ -506,85 +506,91 @@ if (-not (Test-Path `$probePath)) { throw "Standard-user chrome-probe.json not w
   }
   $stdProfileDir = "C:\Users\$stdUser\AppData\Local\Zan\User Data"
   $probeJson = Get-Content (Join-Path $stdProfileDir "chrome-probe.json") -Raw | ConvertFrom-Json
-  Assert-Eq $probeJson.exe (Join-Path $installDir "Application\chrome.exe") "T6: launched chrome.exe path"
+  Assert-Eq $probeJson.exe (Join-Path $installDir "app-0.4.6\chrome.exe") "T6: launched chrome.exe path"
   Assert-Eq $probeJson.user $stdUser "T6: launched as standard user"
   Assert-Eq $probeJson.ud $stdProfileDir "T6: standard user profile dir"
   Assert-True (Test-Path (Join-Path $stdProfileDir "profile-sentinel.json")) "T6: profile sentinel created"
   Remove-Item $stdScript, $stdResultFile -Force -ErrorAction SilentlyContinue
   Write-Host "PASS T6: standard-user write/rename/delete denied & launch uses standard user Profile"
 
-  # T7: Running-browser upgrade rejection (old version preserved)
-  $heldProc = Start-Process -FilePath (Join-Path $installDir "Application\chrome.exe") -ArgumentList "--hold-lock" -PassThru -NoNewWindow
+  # T7: Installing another version leaves the running browser usable.
+  $oldChrome = Join-Path $installDir "app-0.4.6\chrome.exe"
+  $heldProc = Start-Process -FilePath $oldChrome -ArgumentList "--hold-lock" -PassThru -NoNewWindow
   Start-Sleep -Milliseconds 400
-  $rc = Invoke-Setup $setup47 "/S"
-  Assert-Eq $rc 3 "T7: upgrade while running must fail with exit code 3"
-  $verNow = (Get-Content (Join-Path $installDir "Application\zan-version.json") -Raw | ConvertFrom-Json).version
-  Assert-Eq $verNow "0.4.6" "T7: version must remain 0.4.6"
-  Assert-True (-not (Test-Path (Join-Path $installDir "Application.staging"))) "T7: no leftover staging"
-  Assert-True (-not (Test-Path (Join-Path $installDir "Application.old"))) "T7: no leftover old"
+  Assert-Eq (Invoke-Setup $setup46 "/S") 3 "T7: busy same-version repair"
+  Assert-Eq (Invoke-Setup $setup47 "/S") 0 "T7: live upgrade"
+  $pointer = Get-Content (Join-Path $installDir "current.json") -Raw | ConvertFrom-Json
+  Assert-Eq $pointer.appDir "app-0.4.7" "T7: pointer flipped"
+  Assert-Eq $pointer.version "0.4.7" "T7: new version"
+  Assert-True (-not $heldProc.HasExited -and (Test-Path $oldChrome)) "T7: old browser survived"
+  $busy = Start-Process -FilePath (Join-Path $installDir "Uninstall.exe") -ArgumentList "/S" -Wait -PassThru -NoNewWindow
+  Assert-Eq $busy.ExitCode 3 "T7: old browser blocks uninstall"
+  Assert-True ((Test-Path $oldChrome) -and (Test-Path (Join-Path $installDir "app-0.4.7\chrome.exe"))) "T7: both trees intact"
   Stop-Process -Id $heldProc.Id -Force
   $heldProc.WaitForExit(5000) | Out-Null
   $heldProc = $null
-  Write-Host "PASS T7: running-browser upgrade rejected and 0.4.6 preserved"
+  Write-Host "PASS T7: live upgrade succeeded and 0.4.6 preserved"
 
-  # T8: Clean upgrade 0.4.6 -> 0.4.7
+  # T8: Idle GC on repair
   $rc = Invoke-Setup $setup47 "/S"
-  Assert-Eq $rc 0 "T8: clean upgrade 0.4.6 -> 0.4.7"
-  $verNow = (Get-Content (Join-Path $installDir "Application\zan-version.json") -Raw | ConvertFrom-Json).version
+  Assert-Eq $rc 0 "T8: repair"
+  Assert-True (-not (Test-Path $oldChrome)) "T8: idle browser collected"
+  Assert-True ((Get-Content (Join-Path $installDir ".zan-installed")) -contains "owned=app-0.4.7") "T8: active ownership"
+  $verNow = (Get-Content (Join-Path $installDir "app-0.4.7\zan-version.json") -Raw | ConvertFrom-Json).version
   Assert-Eq $verNow "0.4.7" "T8: upgraded version"
   Assert-Eq (Get-ItemPropertyValue $uninstKey "DisplayVersion") "0.4.7" "T8: HKLM DisplayVersion updated"
-  Assert-True (-not (Test-Path (Join-Path $installDir "Application.old"))) "T8: Application.old cleaned"
-  Assert-True (-not (Test-Path (Join-Path $installDir "Application.staging"))) "T8: Application.staging cleaned"
+  Assert-True (-not (Test-Path (Join-Path $installDir ".trash-app-0.4.7-backup"))) "T8: .trash-app-0.4.7-backup cleaned"
+  Assert-True (-not (Test-Path (Join-Path $installDir ".staging-app-0.4.7"))) "T8: .staging-app-0.4.7 cleaned"
   Write-Host "PASS T8: clean upgrade 0.4.6 -> 0.4.7 succeeded"
 
   # T9: Crash-point recovery (all 3 swap breakpoints)
-  # BP1: Interrupted during staging (Application intact + partial Application.staging)
-  New-Item -ItemType Directory -Force -Path (Join-Path $installDir "Application.staging") | Out-Null
-  Set-Content -Path (Join-Path $installDir "Application.staging\partial.tmp") -Value "partial" -Encoding UTF8
+  # BP1: Interrupted during staging (app-0.4.7 intact + partial .staging-app-0.4.7)
+  New-Item -ItemType Directory -Force -Path (Join-Path $installDir ".staging-app-0.4.7") | Out-Null
+  Set-Content -Path (Join-Path $installDir ".staging-app-0.4.7\partial.tmp") -Value "partial" -Encoding UTF8
   $rc = Invoke-Setup $setup47 "/S"
   Assert-Eq $rc 0 "T9-BP1: recovery from partial staging"
-  Assert-True (-not (Test-Path (Join-Path $installDir "Application.staging"))) "T9-BP1: staging cleaned"
-  Assert-Eq ((Get-Content (Join-Path $installDir "Application\zan-version.json") -Raw | ConvertFrom-Json).version) "0.4.7" "T9-BP1: version 0.4.7"
+  Assert-True (-not (Test-Path (Join-Path $installDir ".staging-app-0.4.7"))) "T9-BP1: staging cleaned"
+  Assert-Eq ((Get-Content (Join-Path $installDir "app-0.4.7\zan-version.json") -Raw | ConvertFrom-Json).version) "0.4.7" "T9-BP1: version 0.4.7"
 
-  # BP2: Interrupted between rename 1 (Application -> Application.old) and rename 2 (Application missing!)
-  Rename-Item (Join-Path $installDir "Application") "Application.old"
-  New-Item -ItemType Directory -Force -Path (Join-Path $installDir "Application.staging") | Out-Null
-  Set-Content -Path (Join-Path $installDir "Application.staging\partial.tmp") -Value "partial" -Encoding UTF8
-  # Both root launcher AND launcher inside Application.old must refuse to launch
+  # BP2: Interrupted between rename 1 (app-0.4.7 -> .trash-app-0.4.7-backup) and rename 2 (app-0.4.7 missing!)
+  Rename-Item (Join-Path $installDir "app-0.4.7") ".trash-app-0.4.7-backup"
+  New-Item -ItemType Directory -Force -Path (Join-Path $installDir ".staging-app-0.4.7") | Out-Null
+  Set-Content -Path (Join-Path $installDir ".staging-app-0.4.7\partial.tmp") -Value "partial" -Encoding UTF8
+  # Both root launcher AND launcher inside .trash-app-0.4.7-backup must refuse to launch
   $lpBroken = Start-Process -FilePath (Join-Path $installDir "ZanLauncher.exe") -Wait -PassThru -NoNewWindow
-  Assert-True ($lpBroken.ExitCode -ne 0) "T9-BP2: root ZanLauncher must refuse to launch Application.old/staging (got $($lpBroken.ExitCode))"
-  $lpOld = Start-Process -FilePath (Join-Path $installDir "Application.old\ZanLauncher.exe") -Wait -PassThru -NoNewWindow
-  Assert-True ($lpOld.ExitCode -ne 0) "T9-BP2: Application.old\ZanLauncher must refuse portable fallback (got $($lpOld.ExitCode))"
+  Assert-True ($lpBroken.ExitCode -ne 0) "T9-BP2: root ZanLauncher must refuse to launch .trash-app-0.4.7-backup/staging (got $($lpBroken.ExitCode))"
+  $lpOld = Start-Process -FilePath (Join-Path $installDir ".trash-app-0.4.7-backup\ZanLauncher.exe") -Wait -PassThru -NoNewWindow
+  Assert-True ($lpOld.ExitCode -ne 0) "T9-BP2: .trash-app-0.4.7-backup\ZanLauncher must refuse portable fallback (got $($lpOld.ExitCode))"
 
-  # BP2-LOCKED: Recovery failure (unremovable partial Application dir) must exit rc=15,
-  # preserve Application.old intact, and NEVER promote unverified Application.old into Application
-  New-Item -ItemType Directory -Force -Path (Join-Path $installDir "Application") | Out-Null
-  $lockStream = [IO.File]::Open((Join-Path $installDir "Application\locked.tmp"), [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
+  # BP2-LOCKED: Recovery failure (unremovable partial app-0.4.7 dir) must exit rc=15,
+  # preserve .trash-app-0.4.7-backup intact, and NEVER promote unverified .trash-app-0.4.7-backup into app-0.4.7
+  New-Item -ItemType Directory -Force -Path (Join-Path $installDir ".staging-app-0.4.7") | Out-Null
+  $lockStream = [IO.File]::Open((Join-Path $installDir ".staging-app-0.4.7\locked.tmp"), [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
   try {
     $rc = Invoke-Setup $setup47 "/S"
     Assert-Eq $rc 15 "T9-BP2-LOCKED: failed recovery must exit rc=15"
-    Assert-True (Test-Path (Join-Path $installDir "Application.old\chrome.exe")) "T9-BP2-LOCKED: Application.old\chrome.exe must be preserved"
-    Assert-True (Test-Path (Join-Path $installDir "Application.old\zan-version.json")) "T9-BP2-LOCKED: Application.old\zan-version.json must be preserved"
-    Assert-True (-not (Test-Path (Join-Path $installDir "Application\chrome.exe"))) "T9-BP2-LOCKED: unverified Application.old must not be promoted into Application"
+    Assert-True (Test-Path (Join-Path $installDir ".trash-app-0.4.7-backup\chrome.exe")) "T9-BP2-LOCKED: .trash-app-0.4.7-backup\chrome.exe must be preserved"
+    Assert-True (Test-Path (Join-Path $installDir ".trash-app-0.4.7-backup\zan-version.json")) "T9-BP2-LOCKED: .trash-app-0.4.7-backup\zan-version.json must be preserved"
+    Assert-True (-not (Test-Path (Join-Path $installDir "app-0.4.7\chrome.exe"))) "T9-BP2-LOCKED: unverified .trash-app-0.4.7-backup must not be promoted into app-0.4.7"
     $lpStillRefused = Start-Process -FilePath (Join-Path $installDir "ZanLauncher.exe") -Wait -PassThru -NoNewWindow
     Assert-True ($lpStillRefused.ExitCode -ne 0) "T9-BP2-LOCKED: launcher must refuse to start unverified old payload"
   } finally {
     $lockStream.Dispose()
   }
-  Remove-Item -LiteralPath (Join-Path $installDir "Application") -Recurse -Force
+  Remove-Item -LiteralPath (Join-Path $installDir ".staging-app-0.4.7") -Recurse -Force
 
   # Now retry Setup after lock released -> converges cleanly
   $rc = Invoke-Setup $setup47 "/S"
-  Assert-Eq $rc 0 "T9-BP2: recovery when Application missing and Application.old exists"
-  Assert-True (Test-Path (Join-Path $installDir "Application\chrome.exe")) "T9-BP2: Application restored/committed"
-  Assert-True (-not (Test-Path (Join-Path $installDir "Application.old"))) "T9-BP2: Application.old cleaned"
-  Assert-True (-not (Test-Path (Join-Path $installDir "Application.staging"))) "T9-BP2: Application.staging cleaned"
+  Assert-Eq $rc 0 "T9-BP2: recovery when app-0.4.7 missing and .trash-app-0.4.7-backup exists"
+  Assert-True (Test-Path (Join-Path $installDir "app-0.4.7\chrome.exe")) "T9-BP2: app-0.4.7 restored/committed"
+  Assert-True (-not (Test-Path (Join-Path $installDir ".trash-app-0.4.7-backup"))) "T9-BP2: .trash-app-0.4.7-backup cleaned"
+  Assert-True (-not (Test-Path (Join-Path $installDir ".staging-app-0.4.7"))) "T9-BP2: .staging-app-0.4.7 cleaned"
 
-  # BP3: Interrupted after rename 2 before removing Application.old
-  Copy-Item -Recurse (Join-Path $installDir "Application") (Join-Path $installDir "Application.old")
+  # BP3: Interrupted after rename 2 before removing .trash-app-0.4.7-backup
+  Copy-Item -Recurse (Join-Path $installDir "app-0.4.7") (Join-Path $installDir ".trash-app-0.4.7-backup")
   $rc = Invoke-Setup $setup47 "/S"
-  Assert-Eq $rc 0 "T9-BP3: recovery with leftover Application.old"
-  Assert-True (-not (Test-Path (Join-Path $installDir "Application.old"))) "T9-BP3: Application.old cleaned"
+  Assert-Eq $rc 0 "T9-BP3: recovery with leftover .trash-app-0.4.7-backup"
+  Assert-True (-not (Test-Path (Join-Path $installDir ".trash-app-0.4.7-backup"))) "T9-BP3: .trash-app-0.4.7-backup cleaned"
   Write-Host "PASS T9: all upgrade crash-point recovery states & locked-old preservation verified"
 
   # T10a: Uninstall & Setup reject safe dirs when an existing file has an independent writable ACL,
@@ -603,20 +609,20 @@ if (-not (Test-Path `$probePath)) { throw "Standard-user chrome-probe.json not w
   & "$env:SystemRoot\System32\icacls.exe" $launcherFile /remove:g "*S-1-5-32-545" /Q | Out-Null
   Assert-Eq $LASTEXITCODE 0 "icacls restore ZanLauncher.exe ACL"
 
-  & "$env:SystemRoot\System32\icacls.exe" (Join-Path $installDir "Application") /grant "*S-1-5-32-545:(OI)(CI)M" /Q | Out-Null
+  & "$env:SystemRoot\System32\icacls.exe" (Join-Path $installDir "app-0.4.7") /grant "*S-1-5-32-545:(OI)(CI)M" /Q | Out-Null
   Assert-Eq $LASTEXITCODE 0 "icacls grant Users M before uninstall negative test"
   $upBad = Start-Process -FilePath $uninstExe -ArgumentList "/S _?=$installDir" -Wait -PassThru -NoNewWindow
   Assert-Eq $upBad.ExitCode 13 "T10a: uninstall with unsafe child ACL must fail with rc=13"
   Assert-True (Test-Path $uninstKey) "T10a: HKLM Uninstall key must remain after refused uninstall"
   Assert-True (Test-Path $smLnk) "T10a: Start Menu shortcut must remain after refused uninstall"
-  Assert-True (Test-Path (Join-Path $installDir "Application\chrome.exe")) "T10a: Application tree must remain after refused uninstall"
-  & "$env:SystemRoot\System32\icacls.exe" (Join-Path $installDir "Application") /remove:g "*S-1-5-32-545" /Q | Out-Null
-  Assert-Eq $LASTEXITCODE 0 "icacls restore Application ACL"
+  Assert-True (Test-Path (Join-Path $installDir "app-0.4.7\chrome.exe")) "T10a: app-0.4.7 tree must remain after refused uninstall"
+  & "$env:SystemRoot\System32\icacls.exe" (Join-Path $installDir "app-0.4.7") /remove:g "*S-1-5-32-545" /Q | Out-Null
+  Assert-Eq $LASTEXITCODE 0 "icacls restore app-0.4.7 ACL"
   Write-Host "PASS T10a: setup & uninstall rejected unsafe file/child ACLs before mutating registry/shortcuts/files"
 
-  # T10b-LOCKED: Uninstall with a locked resource file inside Application must fail rc=15,
+  # T10b-LOCKED: Uninstall with a locked resource file inside app-0.4.7 must fail rc=15,
   # keeping HKLM Uninstall entry, shortcuts, marker, Uninstall.exe, and Profile intact for retry
-  $lockedRes = Join-Path $installDir "Application\resource.pak"
+  $lockedRes = Join-Path $installDir "app-0.4.7\resource.pak"
   $resLock = [IO.File]::Open($lockedRes, [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
   try {
     $upLocked = Start-Process -FilePath $uninstExe -ArgumentList "/S _?=$installDir" -Wait -PassThru -NoNewWindow
@@ -675,7 +681,7 @@ if (-not (Test-Path `$probePath)) { throw "Standard-user chrome-probe.json not w
   # T11b: Only 0-byte .zan-staging.tmp (interrupted before MoveFileExW) recovers cleanly
   $rc = Invoke-Setup $setup47 "/S"
   Assert-Eq $rc 0 "T11b: recovery from 0-byte .zan-staging.tmp interruption"
-  Assert-True (Test-Path (Join-Path $installDir "Application\chrome.exe")) "T11b: Application installed"
+  Assert-True (Test-Path (Join-Path $installDir "app-0.4.7\chrome.exe")) "T11b: Application installed"
   Assert-True (-not (Test-Path (Join-Path $installDir ".zan-staging.tmp"))) "T11b: .zan-staging.tmp cleaned"
   Start-Process -FilePath (Join-Path $installDir "Uninstall.exe") -ArgumentList "/S" -NoNewWindow | Out-Null
   $deadline = (Get-Date).AddSeconds(30)
@@ -688,7 +694,7 @@ if (-not (Test-Path `$probePath)) { throw "Standard-user chrome-probe.json not w
   Set-Content -Path (Join-Path $installDir "Application.staging\partial.tmp") -Value "partial" -Encoding UTF8
   $rc = Invoke-Setup $setup47 "/S"
   Assert-Eq $rc 0 "T11c: recovery from interrupted first install (staging-only)"
-  Assert-True (Test-Path (Join-Path $installDir "Application\chrome.exe")) "T11c: Application installed"
+  Assert-True (Test-Path (Join-Path $installDir "app-0.4.7\chrome.exe")) "T11c: Application installed"
   Assert-True (-not (Test-Path (Join-Path $installDir "Application.staging"))) "T11c: Application.staging cleaned"
   Assert-True (-not (Test-Path (Join-Path $installDir ".zan-staging"))) "T11c: .zan-staging cleaned"
   # Final cleanup uninstall
@@ -1000,9 +1006,30 @@ Set-Content -Path '$t13Out' -Value 'PASS_T13_ALL' -Encoding UTF8
   $sUn = $wsh.CreateShortcut($smUninstLnk); $sUn.TargetPath = (Join-Path $installDir "Uninstall.exe"); $sUn.Save()
   $sDk = $wsh.CreateShortcut($deskLnk); $sDk.TargetPath = (Join-Path $installDir "ZanLauncher.exe"); $sDk.Save()
 
-  Assert-Eq (Invoke-Setup $setup47 "/S") 0 "T15a: SFX 0.4.7 over synthetic legacy NSIS 0.4.6"
-  Assert-Eq ((Get-Content (Join-Path $installDir "Application\zan-version.json") -Raw | ConvertFrom-Json).version) "0.4.7" "T15a: version"
-  Assert-Eq ([IO.File]::ReadAllText((Join-Path $installDir ".zan-installed"))) "zan=0.4.7`r`nlayout=machine-application-v1`r`n" "T15a: marker"
+  # Reproduce the exact /S launch and receipt contract of the 0.5.11 updater.
+  $compatStage = Join-Path $progDataZan ("Updater\stage-" + [guid]::NewGuid().ToString("N"))
+  New-Item -ItemType Directory -Force -Path $compatStage | Out-Null
+  $compatExe = Join-Path $compatStage "Zan-Setup.exe"
+  Copy-Item $setup47 $compatExe
+  try {
+    Assert-Eq (Invoke-Setup $compatExe "/S") 0 "T15a: legacy handoff"
+    Assert-Eq ([IO.File]::ReadAllText((Join-Path $installDir ".zan-installed"))) "zan=0.4.7`r`nlayout=machine-application-v1`r`n" "T15a: legacy receipt"
+    Assert-Eq ((Get-Content (Join-Path $installDir "Application\zan-version.json") -Raw | ConvertFrom-Json).version) "0.4.7" "T15a: v1 tree"
+    Assert-True (-not (Test-Path (Join-Path $installDir "current.json"))) "T15a: no premature v2 pointer"
+    $heldProc = Start-Process -FilePath (Join-Path $installDir "Application\chrome.exe") -ArgumentList "--hold-lock" -PassThru -NoNewWindow
+    Start-Sleep -Milliseconds 400
+    Assert-Eq (Invoke-Setup $compatExe "/S --layout-v2") 0 "T15a: live migration"
+    Assert-True (-not $heldProc.HasExited -and (Test-Path (Join-Path $installDir "Application\chrome.exe"))) "T15a: v1 still running"
+    Assert-True ((Get-Content (Join-Path $installDir ".zan-installed")) -contains "owned=Application,app-0.4.7") "T15a: retain both versions"
+    Stop-Process -Id $heldProc.Id -Force
+    $heldProc.WaitForExit(5000) | Out-Null
+    $heldProc = $null
+  } finally {
+    Remove-IfExists $compatStage
+  }
+  Assert-Eq (Invoke-Setup $setup47 "/S") 0 "T15a: idle repair"
+  Assert-True (-not (Test-Path (Join-Path $installDir "Application"))) "T15a: legacy GC"
+  Assert-Eq ((Get-Content (Join-Path $installDir "current.json") -Raw | ConvertFrom-Json).appDir) "app-0.4.7" "T15a: pointer"
   Assert-Eq (Get-ItemPropertyValue $uninstKey "DisplayVersion") "0.4.7" "T15a: HKLM DisplayVersion"
   Assert-Eq (Get-ItemPropertyValue $uninstKey "UninstallString") $quotedUninst "T15a: HKLM UninstallString"
   Assert-Eq (Get-ItemPropertyValue $uninstKey "QuietUninstallString") "$quotedUninst /S" "T15a: HKLM QuietUninstallString"
@@ -1085,9 +1112,9 @@ Set-Content -Path '$t13Out' -Value 'PASS_T13_ALL' -Encoding UTF8
   foreach ($step in @(@{ Exe = $signed47; Ver = "0.4.7" }, @{ Exe = $signed48; Ver = "0.4.8" })) {
     Assert-Eq (Get-AuthenticodeSignature $step.Exe).SignerCertificate.Thumbprint $signCert.Thumbprint "T14: $($step.Ver) installer signer"
     Assert-Eq (Invoke-Setup $step.Exe "/S") 0 "T14: signed $($step.Ver) install"
-    Assert-Eq ((Get-Content (Join-Path $installDir "Application\zan-version.json") -Raw | ConvertFrom-Json).version) $step.Ver "T14: version $($step.Ver)"
+    Assert-Eq ((Get-Content (Join-Path $installDir "app-$($step.Ver)\zan-version.json") -Raw | ConvertFrom-Json).version) $step.Ver "T14: version $($step.Ver)"
     Assert-Eq (Get-AuthenticodeSignature (Join-Path $installDir "Uninstall.exe")).SignerCertificate.Thumbprint $signCert.Thumbprint "T14: installed Uninstall.exe signer ($($step.Ver))"
-    Assert-True (-not (Test-Path (Join-Path $installDir "Application\Uninstall.exe"))) "T14: Uninstall.exe must not stay in Application ($($step.Ver))"
+    Assert-True (-not (Test-Path (Join-Path $installDir "app-$($step.Ver)\Uninstall.exe"))) "T14: Uninstall.exe must not stay in Application ($($step.Ver))"
   }
   Uninstall-AndWait "T14"
   Write-Host "PASS T14: self-signed (signtool) SFX install 0.4.7 -> upgrade 0.4.8 -> signed Uninstall.exe removal"

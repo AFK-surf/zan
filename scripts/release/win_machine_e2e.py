@@ -28,12 +28,11 @@ from contextlib import contextmanager
 from ctypes import wintypes
 from pathlib import Path
 
-LAYOUT_LINE = "layout=machine-application-v1"
+LAYOUT_LINE = "layout=machine-versioned-v2"
 STAGING_MARKER = ".zan-staging"
-APP_DIR = "Application"
 CONFLICT_EXIT = 17
 UNINSTALL_KEY = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\Zan"
-PROGRAMS = (os.path.join(APP_DIR, "chrome.exe"), "ZanLauncher.exe", "zan-updater.exe", "Uninstall.exe")
+PROGRAMS = ("current.json", "ZanLauncher.exe", "zan-updater.exe", "Uninstall.exe")
 
 
 def fail(message: str) -> None:
@@ -60,7 +59,7 @@ def sha256(path: Path) -> str:
 
 
 def marker(version: str) -> str:
-    return f"zan={version}\r\n{LAYOUT_LINE}\r\n"
+    return f"zan={version}\r\n{LAYOUT_LINE}\r\napp=app-{version}\r\nowned=app-{version}\r\n"
 
 
 def marker_fields(path: Path) -> tuple[dict[str, str], bool]:
@@ -83,21 +82,33 @@ def same_version(a: str, b: str) -> bool:
     return a.strip().removeprefix("v") == b.strip().removeprefix("v")
 
 
+def active_app() -> Path:
+    pointer = json.loads((ROOT / "current.json").read_bytes())
+    version = pointer["version"]
+    if pointer["appDir"] != f"app-{version}" or not pointer.get("updatedAt"):
+        fail(f"invalid current pointer: {pointer}")
+    return ROOT / pointer["appDir"]
+
+
 def complete(version: str) -> bool:
     """Go's ReadMachineInstallState(root).Complete(version): committed, in place, every program there, nothing pending."""
     committed, ok = marker_fields(ROOT / ".zan-installed")
     staging = (ROOT / STAGING_MARKER).exists() or os.path.lexists(ROOT / STAGING_MARKER)
     try:
-        tree = json.loads((ROOT / APP_DIR / "zan-version.json").read_bytes().removeprefix(b"\xef\xbb\xbf"))["version"]
+        tree = json.loads((active_app() / "zan-version.json").read_bytes().removeprefix(b"\xef\xbb\xbf"))["version"]
     except (OSError, ValueError, KeyError):
         tree = ""
+    if active_app().name != f"app-{version}" or committed.get("app") != active_app().name:
+        return False
+    if active_app().name not in committed.get("owned", "").split(",") or not (active_app() / "chrome.exe").is_file():
+        return False
     intact = all((ROOT / rel).is_file() and not (ROOT / rel).is_symlink() for rel in PROGRAMS)
     return ok and same_version(committed.get("zan", ""), version) and same_version(tree, version) and not staging and intact
 
 
 def tree_version() -> str:
     try:
-        return json.loads((ROOT / APP_DIR / "zan-version.json").read_bytes().removeprefix(b"\xef\xbb\xbf"))["version"]
+        return json.loads((active_app() / "zan-version.json").read_bytes().removeprefix(b"\xef\xbb\xbf"))["version"]
     except (OSError, ValueError, KeyError):
         return ""
 
@@ -216,7 +227,7 @@ def self_replace(release: Release) -> None:
     updater46, launcher46 = sha256(UPDATER), sha256(LAUNCHER)
     # 1: the running 0.4.6 updater replaces itself, started inside Application\, with ZanLauncher.exe open.
     with held(LAUNCHER):
-        code = release.apply(ROOT / APP_DIR, env47, installer=setup47)
+        code = release.apply(active_app(), env47, installer=setup47)
     if code != 0:
         fail(f"root zan-updater.exe 0.4.6 -> 0.4.7 exited {code}")
     if tree_version() != "0.4.7":
@@ -278,7 +289,7 @@ def apply_rows(release: Release) -> None:
     # receipt: 0.4.8 finished but was never recorded; no Setup runs (the sentinel survives).
     write(".zan-installed", marker("0.4.8"))
     (ROOT / STAGING_MARKER).unlink()
-    sentinel = ROOT / APP_DIR / "receipt-sentinel"
+    sentinel = active_app() / "receipt-sentinel"
     sentinel.write_bytes(b"x")
     if (code := release.apply(ROOT, env48, installer=setup48)) != 0:
         fail(f"receipt: machine-apply exited {code}")
@@ -292,11 +303,13 @@ def apply_rows(release: Release) -> None:
 
 def delta(release: Release) -> None:
     stage47, stage48 = need("ZAN_WIN_E2E_DELTA_STAGE47", "ZAN_WIN_E2E_DELTA_STAGE48")
-    app, uninstaller = ROOT / APP_DIR, ROOT / "Uninstall.exe"
+    app, uninstaller = active_app(), ROOT / "Uninstall.exe"
     updater46, launcher46, uninstaller46 = sha256(UPDATER), sha256(LAUNCHER), sha256(uninstaller)
     env47, delta47 = release.delta(app, stage47, "0.4.6", "0.4.7")
-    with held(LAUNCHER):
+    with held(LAUNCHER), held(app / "chrome.exe"):
         code = release.apply(app, env47, delta=delta47)
+        if not (app / "chrome.exe").exists():
+            fail("delta collected a busy base")
     if code != 0:
         fail(f"delta machine-apply 0.4.6 -> 0.4.7 exited {code}")
     if not complete("0.4.7"):
@@ -313,11 +326,13 @@ def delta(release: Release) -> None:
         fail(f"watermark after the 0.4.7 delta: {watermark()!r}")
     if release.apply(ROOT, env47, delta=delta47) == 0:
         fail("a replay of the 0.4.7 delta succeeded")
-    env48, delta48 = release.delta(app, stage48, "0.4.7", "0.4.8")
+    env48, delta48 = release.delta(active_app(), stage48, "0.4.7", "0.4.8")
     with held(LAUNCHER):
         code = release.apply(ROOT, env48, delta=delta48)
     if code != 0:
         fail(f"delta machine-apply 0.4.7 -> 0.4.8 exited {code}")
+    if app.exists():
+        fail("idle delta base was not collected")
     if not complete("0.4.8"):
         fail("after the 0.4.8 delta: 0.4.8 is not completely installed")
     if sha256(UPDATER) == updater47 or sha256(LAUNCHER) == launcher47:

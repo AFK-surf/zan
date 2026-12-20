@@ -12,6 +12,7 @@ import "win_ops"
 struct SetupEngine {
   root : String
   machine : Bool
+  mut legacy_v1_compat : Bool
   silent : Bool
   desktop : Bool
   pipe : SetupPipe
@@ -41,11 +42,15 @@ fn setup_atomic(path : String, text : String) -> Result[Unit, String] {
 }
 
 fn setup_machine_files() -> Array[String] {
-  ["ZanLauncher.exe", "zan-updater.exe", "zan.ico", SFX_UNINSTALLER, ".zan-installed"]
+  ["ZanLauncher.exe", "zan-updater.exe", "zan.ico", SFX_UNINSTALLER, "current.json", ".zan-installed"]
 }
 
 fn setup_clean_machine_stage(w : World, root : String) -> Result[Unit, String] {
-  setup_remove(w, path_join(root, "Application.staging"), dir=true)?
+  for entry in io_result(fs::read_dir(w, root))? {
+    if entry.name == "Application.staging" || win_staging_name(entry.name) {
+      setup_remove(w, path_join(root, entry.name), dir=true)?
+    }
+  }
   for name in setup_machine_files() { setup_remove(w, path_join(root, name + ".new"))? }
   Ok(())
 }
@@ -59,8 +64,12 @@ fn setup_candidate(state : MachineState, version : String, sha : String, silent 
   !machine_same(state.staged, version) || state.sha == "" || eq_ignore_ascii_case(state.sha, sha)
 }
 
-fn setup_idle(w : World, engine : SetupEngine) -> Result[Unit, String] {
-  if engine.machine && !win_wait_app_idle(w, path_join(engine.root, MACHINE_APP_DIR_NAME),
+fn setup_app(engine : SetupEngine, version : String) -> String {
+  if engine.machine && engine.legacy_v1_compat { MACHINE_APP_DIR_NAME } else { "app-" + version }
+}
+
+fn setup_idle(w : World, engine : SetupEngine, app : String) -> Result[Unit, String] {
+  if engine.machine && setup_root_exists(w, path_join(engine.root, app))? && !win_wait_app_idle(w, path_join(engine.root, app),
     timeout_ms=15000, cancelled=engine.pipe.cancelled) {
     if engine.pipe.cancelled() { return setup_fail(engine, 1, "cancelled") }
     return setup_fail(engine, 3, "Zan is running")
@@ -73,8 +82,8 @@ fn setup_prepare(
   previous : Option[SetupOwnership],
 ) -> Result[Array[String], String] {
   let machine = engine.machine
-  let app = if machine { MACHINE_APP_DIR_NAME } else { "app-" + t.version }
-  let stage = if machine { path_join(engine.root, "Application.staging") } else { path_join(prepared, app) }
+  let app = setup_app(engine, t.version)
+  let stage = if machine { machine_stage_path(engine.root, app) } else { path_join(prepared, app) }
   let suffix = if machine { ".new" } else { "" }
   if machine {
     setup_clean_machine_stage(w, engine.root)?
@@ -95,6 +104,7 @@ fn setup_prepare(
     let src = path_join(stage, name)
     if name == "zan.ico" && fs::lstat(w, src) is Err(e) && ioerr::is_not_found(e) { continue }
     if !win_regular(w, src) { return Err("missing payload " + name) }
+    if machine && name == "zan.ico" && machine_same_icon(w, engine.root, src) { continue }
     machine_install_root_file(w, src, path_join(prepared, name + suffix))?
     names.push(name)
     files.push(name)
@@ -105,7 +115,7 @@ fn setup_prepare(
   engine.grant(stage)?
   setup_check_cancel(engine.pipe)?
   if machine {
-    setup_atomic(path_join(prepared, ".zan-installed.new"), "zan=" + t.version + "\r\n" + MACHINE_LAYOUT_MARKER_LINE + "\r\n")?
+    if engine.legacy_v1_compat { setup_atomic(path_join(prepared, ".zan-installed.new"), "zan=" + t.version + "\r\n" + MACHINE_LAYOUT_MARKER_LINE + "\r\n")? }
   } else {
     let owned = [app]
     let staging : Array[String] = []
@@ -122,7 +132,7 @@ fn setup_prepare(
     mac_write_json(path_join(prepared, "current.json"), json::stringify(json::JsonValue::JObj(fields)))?
     names.push("current.json")
   }
-  names.push(".zan-installed")
+  if !machine || engine.legacy_v1_compat { names.push(".zan-installed") }
   for name in names {
     if name == app { continue }
     let path = path_join(engine.root, name)
@@ -132,7 +142,7 @@ fn setup_prepare(
     }
   }
   setup_emit(engine.pipe, SetupEvent::Progress(86, "Activating Zan " + t.version, "Preparing launcher and uninstaller"))?
-  setup_idle(w, engine)?
+  setup_idle(w, engine, app)?
   setup_check_cancel(engine.pipe)?
   Ok(names)
 }
@@ -149,14 +159,16 @@ fn setup_install_open(
   let shell = engine.open_shell(engine)?
   let marker = path_join(root, ".zan-staging")
   let mut saved : Option[String] = None
+  let app = setup_app(engine, t.version)
   let prepared = if engine.machine {
     let sha = base64::hex_encode(sfx_section_sha256(file, 0L, file.size_at_open())?)
     if !setup_candidate(machine_state(w, root), t.version, sha, engine.silent) {
       return setup_fail(engine, 17, "conflicting machine installation")
     }
-    setup_idle(w, engine)?
+    if !engine.legacy_v1_compat { let _ = machine_target_allowed(w, root, app)? }
+    setup_idle(w, engine, app)?
     saved = setup_marker(w, root, ".zan-staging")?
-    let text = "zan=" + t.version + "\r\n" + MACHINE_LAYOUT_MARKER_LINE + "\r\nsha256=" + sha + "\r\n"
+    let text = machine_layout_text(t.version, app) + "sha256=" + sha + "\r\n"
     if setup_atomic(marker, text) is Err(e) { return setup_fail(engine, 16, e) }
     root
   } else { io_result(fs::create_temp_dir(w, root, ".zan-staging-*"))? }
@@ -207,20 +219,15 @@ fn setup_install_open(
   }
   if result is Err((restored, reason)) {
     if restored && engine.machine && !engine.pipe.cancelled() &&
-    (swap_busy || win_app_busy(w, path_join(root, MACHINE_APP_DIR_NAME))) { engine.code = 3 }
+    (swap_busy || win_app_busy(w, path_join(root, app))) { engine.code = 3 }
     // A failed undo needs its original backups and staging marker for repair.
     if restored && abandon() is Err(e) { return Err(reason + ", cleanup failed: " + e) }
     return Err(reason)
   }
   if engine.machine {
-    if machine_delta_backups(w, root, setup=true) is Ok(backups) {
-      for item in backups {
-        let (path, dir) = item
-        let _ = setup_remove(w, path, dir=dir)
-      }
-    }
     if setup_remove(w, marker) is Err(e) { return setup_fail(engine, 16, e) }
     let _ = setup_remove(w, marker + ".tmp")
+    machine_cleanup_after_commit(w, root)
   } else {
     let _ = setup_remove(w, prepared, dir=true)
     if win_regular(w, path_join(root, "chrome.exe")) {
@@ -245,18 +252,25 @@ fn setup_install(
 fn setup_uninstall_machine(w : World, engine : SetupEngine) -> Result[Unit, String] {
   let root = engine.root
   if !(setup_marker(w, root, ".zan-installed")? is Some(text) &&
-    text.replace("\r\n", "\n").split("\n").contains(MACHINE_LAYOUT_MARKER_LINE)) {
+    machine_marker(text).layout != "") {
     return setup_fail(engine, 14, "missing machine installation marker")
   }
-  setup_idle(w, engine)?
+  let owned = machine_owned_dirs(w, root)?
+  let staged = machine_marker(setup_marker(w, root, ".zan-staging")?.unwrap_or("")).app
+  if staged != "" && !owned.contains(staged) { owned.push(staged) }
+  for name in owned { setup_idle(w, engine, name)? }
   let shell = engine.open_shell(engine)?
   let markers : Array[String] = []
   for item in machine_delta_backups(w, root, setup=true)? {
     let (path, dir) = item
     if path_base(path).starts_with(".zan-installed.old") { markers.push(path) } else { setup_remove(w, path, dir=dir)? }
   }
-  setup_remove(w, path_join(root, MACHINE_APP_DIR_NAME), dir=true)?
-  setup_remove(w, path_join(root, "Application.staging"), dir=true)?
+  for name in owned { setup_remove(w, path_join(root, name), dir=true)? }
+  for entry in io_result(fs::read_dir(w, root))? {
+    if machine_temp_dir(entry.name) { setup_remove(w, path_join(root, entry.name), dir=true)? }
+  }
+  setup_remove(w, path_join(root, "current.json"))?
+  setup_remove(w, path_join(root, "current.json.new"))?
   for name in ["ZanLauncher.exe", "zan-updater.exe", "zan.ico"] {
     setup_remove(w, path_join(root, name))?
     setup_remove(w, path_join(root, name + ".new"))?

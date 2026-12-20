@@ -155,6 +155,16 @@ fn machine_match(anchor : MachineSigner, candidate : MachineSigner) -> Result[Un
 fn machine_updater(w : World, root : String, trust : UpdaterTrust) -> Result[(String, MachineTrustAnchor), String] {
   let exe = path_join(root, "zan-updater.exe")
   if !eq_ignore_ascii_case(io_result(os::current_exe(w))?, exe) { return Err("machine updates require the PF64 root updater") }
+  machine_updater_for_client(w, root, trust)
+}
+
+fn machine_updater_for_client(w : World, root : String, trust : UpdaterTrust) -> Result[(String, MachineTrustAnchor), String] {
+  let exe = path_join(root, "zan-updater.exe")
+  let caller = io_result(os::current_exe(w))?
+  if !eq_ignore_ascii_case(caller, exe) && !(machine_version_dir(path_base(path_dir(caller))) &&
+    eq_ignore_ascii_case(path_dir(path_dir(caller)), root) && eq_ignore_ascii_case(path_base(caller), "zan-updater.exe")) {
+    return Err("invalid machine updater location")
+  }
   machine_parents(path_dir(root))?
   let policy = win_ops::AdminAclPolicy::NonAdminReadExec
   win_result(win_ops::verify_dir_security(root, policy))?
@@ -269,7 +279,14 @@ fn machine_private_copy(w : World, src : fs::File, exe : String, payload : FileA
 fn machine_protected_state(w : World, root : String) -> Result[MachineState, String] {
   let policy = win_ops::AdminAclPolicy::NonAdminReadExec
   win_result(win_ops::verify_dir_security(root, policy))?
-  for rel in ["Application", ".zan-installed", ".zan-staging", "Application/zan-version.json",
+  machine_inspect_apps(w, root, fn(path : String, dir : Bool) -> Result[Unit, String] {
+    match win_ops::verify_path_security(path, dir, policy) {
+      Err(win_ops::WinOpsError::NotFound(_)) => Ok(())
+      Err(e) => Err(e.message())
+      Ok(_) => Ok(())
+    }
+  })?
+  for rel in ["Application", "current.json", "zan.ico", ".zan-installed", ".zan-staging", "Application/zan-version.json",
     "Application/chrome.exe", "ZanLauncher.exe", "zan-updater.exe", "Uninstall.exe"] {
     let path = path_join(root, rel)
     match win_ops::verify_path_security(path, rel == "Application", policy) {

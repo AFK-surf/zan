@@ -4,6 +4,9 @@ import "json"
 import "strs"
 
 struct MachineState {
+  layout : String
+  app_dir : String
+  owned : Array[String]
   committed : String
   tree : String
   staging : Bool
@@ -21,32 +24,64 @@ enum MachinePlan {
   Resume
 }
 
-fn machine_marker(raw : String) -> (String, String) {
-  let mut layout = false
+struct MachineMarker {
+  layout : String
+  version : String
+  sha : String
+  app : String
+  owned : Array[String]
+}
+
+fn machine_marker(raw : String) -> MachineMarker {
+  let mut layout = ""
   let mut version = ""
   let mut sha = ""
+  let mut app = ""
+  let owned : Array[String] = []
   for line in strip_utf8_bom(raw).split("\n") {
     let field = trim_go_space(line)
-    if field == MACHINE_LAYOUT_MARKER_LINE { layout = true }
+    if is_machine_layout_line(field) { layout = field }
     if field.starts_with("zan=") { version = field.slice(4, field.length()) }
     if field.starts_with("sha256=") { sha = strs::to_lower(field.slice(7, field.length())) }
+    if field.starts_with("app=") { app = field.slice(4, field.length()) }
+    if field.starts_with("owned=") {
+      for name in field.slice(6, field.length()).split(",") {
+        if (name == MACHINE_APP_DIR_NAME || machine_version_dir(name)) && !owned.contains(name) { owned.push(name) }
+      }
+    }
   }
-  if layout { (version, sha) } else { ("", "") }
+  if layout == "" { return MachineMarker::{ layout, version: "", sha: "", app: "", owned: [] } }
+  if layout == MACHINE_LAYOUT_MARKER_LINE { return MachineMarker::{ layout, version, sha, app: MACHINE_APP_DIR_NAME, owned: [MACHINE_APP_DIR_NAME] } }
+  if !machine_version_dir(app) || app != "app-" + version { app = "" }
+  if app != "" && !owned.contains(app) { owned.push(app) }
+  MachineMarker::{ layout, version, sha, app, owned }
+}
+
+fn machine_read_marker(w : World, root : String, name : String) -> MachineMarker {
+  let path = path_join(root, name)
+  machine_marker(if win_regular(w, path) { read_text(w, path).unwrap_or("") } else { "" })
 }
 
 fn machine_state(w : World, root : String) -> MachineState {
-  let (committed, _) = machine_marker(read_text(w, path_join(root, ".zan-installed")).unwrap_or(""))
-  let marker = path_join(root, ".zan-staging")
-  let (staged, sha) = machine_marker(read_text(w, marker).unwrap_or(""))
-  let tree = match read_bundle_version(w, path_join(root, "Application/zan-version.json")) {
-    Ok(bundle) => bundle.version
-    Err(_) => ""
-  }
-  let mut intact = true
-  for name in ["Application/chrome.exe", "ZanLauncher.exe", "zan-updater.exe", "Uninstall.exe"] {
+  let installed = machine_read_marker(w, root, ".zan-installed")
+  let pending = machine_read_marker(w, root, ".zan-staging")
+  let staging = fs::lstat(w, path_join(root, ".zan-staging")).is_ok()
+  let v2 = installed.layout == MACHINE_LAYOUT_V2_MARKER_LINE || pending.layout == MACHINE_LAYOUT_V2_MARKER_LINE
+  let pointer = if v2 { machine_pointer(w, root) } else { "" }
+  let app_dir = if pointer != "" { pointer } else if installed.app != "" &&
+  setup_root_exists(w, path_join(root, installed.app)) is Ok(true) { installed.app } else { MACHINE_APP_DIR_NAME }
+  let dir = path_join(root, app_dir)
+  let file = path_join(dir, "zan-version.json")
+  let tree = if setup_root_exists(w, dir) is Ok(true) && win_regular(w, file) && read_bundle_version(w, file) is Ok(bundle) {
+    bundle.version
+  } else { "" }
+  let mut intact = !v2 || (pointer == app_dir && pointer == "app-" + tree &&
+    (staging || installed.app == pointer))
+  for name in [app_dir + "/chrome.exe", "ZanLauncher.exe", "zan-updater.exe", "Uninstall.exe"] {
     if !win_regular(w, path_join(root, name)) { intact = false }
   }
-  MachineState::{ committed, tree, staging: fs::lstat(w, marker).is_ok(), staged, sha, intact }
+  MachineState::{ layout: if v2 { MACHINE_LAYOUT_V2_MARKER_LINE } else { installed.layout }, app_dir, owned: installed.owned, committed: installed.version,
+    tree, staging, staged: pending.version, sha: pending.sha, intact }
 }
 
 fn machine_same(a : String, b : String) -> Bool {

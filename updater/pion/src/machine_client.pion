@@ -168,7 +168,7 @@ fn machine_stage_update(
     if machine_delta_failed(w, ctx.user_data, d.sha256) {
       return Err("machine delta failed activation")
     }
-    let _ = machine_delta_base(w, path_join(ctx.install, MACHINE_APP_DIR_NAME), d)?
+    let _ = machine_delta_base(w, path_join(ctx.install, state.app_dir), d)?
     machine_stage_payload(w, ctx, envelope, release, artifact, effective, false, Some(d))
   }
   match attempt() {
@@ -271,7 +271,7 @@ fn machine_handoff(w : World, data : String, pending : PendingAppUpdate) -> Resu
   let delta = pending.delta_from_version != ""
   let root = machine_root()?
   if !eq_ignore_ascii_case(pending.install_path, root) { return Err("machine update targets another installation") }
-  let (updater, publisher) = machine_updater(w, root, release_trust())?
+  let (updater, publisher) = machine_updater_for_client(w, root, release_trust())?
   let (exe, env) = machine_paths(data, pending.version, from=pending.delta_from_version)?
   if !eq_ignore_ascii_case(pending.staged_path, exe) || !eq_ignore_ascii_case(pending.envelope_path, env) {
     return Err("pending machine files outside staging")
