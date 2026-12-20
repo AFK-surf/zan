@@ -165,6 +165,33 @@ class CrashArtifactsTest(unittest.TestCase):
             self.assertIn("ptype=browser", printed)
             self.assertIn("DumpWithoutCrashing-line=77", printed)
 
+    def test_log_fatal_check_message_is_kept_and_printed_as_one_line(self):
+        check = "viz_process_transport_factory.cc:533: Check failed: context_provider. "
+        stack = "\n#0 0x7ff6a1b2c3d4 (zan.dll+0x1c3d4)\n#1 0x7ff6a1b2c5e6 (zan.dll+0x1c5e6)"
+        raw = _build_synthetic_minidump(
+            module_objects=[
+                ("Logging-FATAL_MILESTONE", 1, "159"),
+                ("LOG_FATAL", 1, check + stack),
+                ("LOG_FATAL_EXTRA", 1, "should-not-appear"),
+            ],
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            fixture = Path(tmp) / "zan-gpu-test"
+            reports_dir = fixture / "Crashpad" / "reports"
+            reports_dir.mkdir(parents=True)
+            (reports_dir / "abc.dmp").write_bytes(raw)
+            out = Path(tmp) / "out"
+            stdout = io.StringIO()
+            with redirect_stdout(stdout):
+                crash_artifacts.collect(fixture, out)
+            ann = json.loads((out / fixture.name / "summary.json").read_text(encoding="utf8"))["reports"][0]["annotations"]
+        self.assertEqual(ann["LOG_FATAL"], (check + stack).strip())
+        self.assertEqual(ann["Logging-FATAL_MILESTONE"], "159")
+        self.assertNotIn("LOG_FATAL_EXTRA", ann)
+        line = next(l for l in stdout.getvalue().splitlines() if "abc.dmp" in l)
+        self.assertIn("LOG_FATAL=" + check.strip(), line)
+        self.assertNotIn("#0", stdout.getvalue())
+
     def test_open_settings_scopes_windows_menu_item_and_invokes(self):
         profiles = _load_profiles()
         browser = object.__new__(profiles.Browser)

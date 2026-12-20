@@ -22,6 +22,7 @@ ANNOTATION_KEYS = (
     "DumpWithoutCrashing-line",
     "Logging-DUMP_WILL_BE_CHECK_MESSAGE",
     "Logging-FATAL_MILESTONE",
+    "LOG_FATAL",  # M159 CHECK(): "file.cc:line: Check failed: ..." then the stack.
     "crash_reason",
     "assertion",
 )
@@ -141,7 +142,8 @@ def collect(directory, output):
     print(f"{directory.name}: kept {len(reports)} Crashpad dumps, {len(errors)} errors", flush=True)
     for report in reports:
         ann = report.get("annotations") or {}
-        detail = " ".join(f"{k}={ann[k]}" for k in ANNOTATION_KEYS if k in ann)
+        # summary.json keeps whole values; the log line shows each value's first line.
+        detail = " ".join(f"{k}={ann[k].partition(chr(10))[0].strip()}" for k in ANNOTATION_KEYS if k in ann)
         print(f"  {report['dump']}: exception={report.get('exception', '?')} thread={report.get('thread', '?')}"
               + (f" {detail}" if detail else ""), flush=True)
 
