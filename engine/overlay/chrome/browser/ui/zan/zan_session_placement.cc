@@ -104,6 +104,11 @@ bool IsTabInWindowSpace(content::WebContents* tab, const std::string& space) {
          state->placement.space_id == space;
 }
 
+bool IsTabEssential(content::WebContents* tab) {
+  auto* state = tab ? UserData<TabState>(tab, false) : nullptr;
+  return state && !state->placement.essential_id.empty();
+}
+
 std::string WindowSpace(BrowserWindowInterface* browser) {
   auto* state = ForWindow(browser, false);
   return state ? state->space : std::string();

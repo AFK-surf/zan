@@ -66,7 +66,9 @@
     "chrome/browser/prefs/BUILD.gn",
     "chrome/browser/ui/startup/startup_browser_creator.cc",
     "chrome/browser/sessions/session_service.cc",
+    "chrome/browser/chrome_content_browser_client_navigation_throttles.cc",
     "chrome/browser/renderer_context_menu/render_view_context_menu.cc",
+    "content/browser/web_contents/web_contents_impl.cc",
     "content/browser/renderer_host/legacy_render_widget_host_win.cc",
     "chrome/browser/ui/views/renderer_context_menu/render_view_context_menu_views.cc",
     "chrome/browser/ui/cocoa/renderer_context_menu/render_view_context_menu_mac_cocoa.mm",
@@ -161,7 +163,8 @@
     "upstreamDirAdditions": [
       "cc/trees/zan_frame_observer.h",
       "chrome/browser/ui/tabs/zan_tab_lifecycle.cc",
-      "chrome/browser/ui/tabs/zan_tab_lifecycle.h"
+      "chrome/browser/ui/tabs/zan_tab_lifecycle.h",
+      "content/public/browser/zan_created_window_info.h"
     ]
   },
   "retiredZanOverlayFiles": [

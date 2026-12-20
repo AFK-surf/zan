@@ -380,7 +380,7 @@ index f2a9542aea8d31977a7918886c41d5d9a49617af..5c7c5423cca142f5960b81c11ada7809
    contextual_tasks::ContextualTasksTabRestoreData::RestoreFromExtraData(
        web_contents.get(), extra_data);
 diff --git a/chrome/browser/ui/navigator/browser_navigator.cc b/chrome/browser/ui/navigator/browser_navigator.cc
-index 3dd21b8a25d8f5153d21d6cfe3bfbb9968b258f5..4d663533c9fdac71383a3a9e250eba07821d204d 100644
+index 3dd21b8a25d8f5153d21d6cfe3bfbb9968b258f5..46e5133af2d68ca4c30dddae0f98d14c0d14777e 100644
 --- a/chrome/browser/ui/navigator/browser_navigator.cc
 +++ b/chrome/browser/ui/navigator/browser_navigator.cc
 @@ -111,6 +111,10 @@
@@ -388,20 +388,22 @@ index 3dd21b8a25d8f5153d21d6cfe3bfbb9968b258f5..4d663533c9fdac71383a3a9e250eba07
  #endif
  
 +namespace zan {
-+bool MaybeOpenShiftLinkInPeek(const NavigateParams& params);
++bool MaybeOpenLinkInPeek(const NavigateParams& params);
 +}  // namespace zan
 +
  using content::GlobalRequestID;
  using content::NavigationController;
  using content::WebContents;
-@@ -810,10 +814,18 @@ base::WeakPtr<content::NavigationHandle> NavigateImpl(
+@@ -810,10 +814,20 @@ base::WeakPtr<content::NavigationHandle> NavigateImpl(
      }
    }
  
 +  // Check the actual source before falling back to the selected tab or
 +  // creating a window. Script-created contents follow the insertion path.
-+  if (params->disposition == ui::mojom::WindowOpenDisposition::kNewWindow &&
-+      zan::MaybeOpenShiftLinkInPeek(*params)) {
++  if ((params->disposition == ui::mojom::WindowOpenDisposition::kNewWindow ||
++       params->disposition ==
++           ui::mojom::WindowOpenDisposition::kNewForegroundTab) &&
++      zan::MaybeOpenLinkInPeek(*params)) {
 +    return nullptr;
 +  }
 +
@@ -413,7 +415,7 @@ index 3dd21b8a25d8f5153d21d6cfe3bfbb9968b258f5..4d663533c9fdac71383a3a9e250eba07
    if (!params->source_contents && params->browser) {
      params->source_contents =
          params->browser->GetTabStripModel()->GetActiveWebContents();
-@@ -1141,6 +1153,28 @@ base::WeakPtr<content::NavigationHandle> NavigateImpl(
+@@ -1141,6 +1155,28 @@ base::WeakPtr<content::NavigationHandle> NavigateImpl(
            group = params->browser->GetTabStripModel()->GetFocusedGroup();
          }
        }

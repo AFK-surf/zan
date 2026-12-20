@@ -10,6 +10,7 @@ struct NavigateParams;
 class TabStripModel;
 
 namespace content {
+class NavigationThrottleRegistry;
 struct Referrer;
 class WebContents;
 }  // namespace content
@@ -26,8 +27,8 @@ namespace zan {
 
 // Entry points that open a link in the window's `ZanPeekWidget`.
 //
-// The upstream callers (render_view_context_menu.cc and
-// browser_navigator.cc) declare
+// The upstream callers (render_view_context_menu.cc, browser_navigator.cc, and
+// chrome_content_browser_client_navigation_throttles.cc) declare
 // these functions themselves instead of including this header, so their
 // upstream BUILD.gn targets stay untouched. Keep both declarations in sync.
 
@@ -46,8 +47,14 @@ bool OpenLinkInPeek(content::WebContents* source,
                     const std::optional<url::Origin>& initiator_origin,
                     const gfx::Point& anchor_in_source);
 
-// Called by NavigateImpl before choosing a window. True consumes the link.
-bool MaybeOpenShiftLinkInPeek(const NavigateParams& params);
+// Called by NavigateImpl before choosing a window (Shift+Click kNewWindow and
+// Pinned/Favorite cross-site kNewForegroundTab). True consumes the link.
+bool MaybeOpenLinkInPeek(const NavigateParams& params);
+
+// Registers the primary main-frame NavigationThrottle that routes plain
+// cross-site link clicks from active Pinned/Favorite tabs into Peek.
+void MaybeAddPinnedAutoPeekNavigationThrottle(
+    content::NavigationThrottleRegistry& registry);
 
 void AttachPeekLinkArming(content::WebContents* contents);
 void InvalidatePeekLinkArming(content::WebContents* contents);
