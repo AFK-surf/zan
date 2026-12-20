@@ -1,0 +1,125 @@
+name: Windows ADR-010 Real Upgrade Drill
+
+on:
+  workflow_dispatch:
+    inputs:
+      legacy_version:
+        description: Legacy v1 release version (Application\ layout)
+        type: string
+        default: '0.5.11'
+      base_version:
+        description: Base v2 release version (app-<ver>\ layout + ZanUpdateService)
+        type: string
+        default: '0.5.12'
+      target_version:
+        description: Target v2 release version served by live feed
+        type: string
+        default: '0.5.13'
+      feed_base_url:
+        description: Official signed release feed base URL
+        type: string
+        default: 'https://zan.bz/r'
+      allow_full_fallback:
+        description: Allow full installer fallback in Path 2 instead of requiring delta
+        type: boolean
+        default: false
+
+concurrency:
+  group: win-adr010-upgrade-drill-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  drill:
+    name: ADR-010 real-package upgrade drill (Windows)
+    runs-on: windows-2022
+    timeout-minutes: 25
+    env:
+      ZAN_DISABLE_CRASH_UPLOAD: "1"
+    steps:
+      - name: Record job start
+        shell: bash
+        run: echo "JOB_START_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
+
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Initialize placeholder failure report
+        shell: pwsh
+        run: |
+          '{"schemaVersion":1,"stage":"init","overallPassed":false,"pathsPassed":"0/3","persistenceVerified":"0/3","error":"drill did not complete (failed during unit tests or setup)"}' | Set-Content -LiteralPath adr010-real-upgrade-report.json -Encoding utf8
+
+      - name: Run unit tests for ADR-010 drill
+        shell: bash
+        run: python -m unittest -v scripts/release/test_adr010_real_upgrade_drill.py
+
+      - name: Run ADR-010 real-package upgrade drill
+        shell: pwsh
+        env:
+          LEGACY_VERSION: ${{ inputs.legacy_version }}
+          BASE_VERSION: ${{ inputs.base_version }}
+          TARGET_VERSION: ${{ inputs.target_version }}
+          FEED_BASE_URL: ${{ inputs.feed_base_url }}
+          ALLOW_FULL_FALLBACK: ${{ inputs.allow_full_fallback }}
+        run: |
+          $extra = @()
+          if ($env:ALLOW_FULL_FALLBACK -eq 'true') { $extra += '--allow-full-fallback' }
+          $marker = Join-Path $env:RUNNER_TEMP "zan-adr010-owned.marker"
+          python -X utf8 scripts/release/adr010_real_upgrade_drill.py `
+            --legacy-version "$env:LEGACY_VERSION" `
+            --base-version "$env:BASE_VERSION" `
+            --target-version "$env:TARGET_VERSION" `
+            --feed-base-url "$env:FEED_BASE_URL" `
+            --ownership-marker "$marker" `
+            --report-out adr010-real-upgrade-report.json `
+            @extra
+
+      - name: Upload ADR-010 drill report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: adr010-real-upgrade-report-${{ github.run_id }}-${{ github.run_attempt }}
+          path: adr010-real-upgrade-report.json
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Clean up and verify uninstall
+        if: always()
+        shell: pwsh
+        run: |
+          $marker = Join-Path $env:RUNNER_TEMP "zan-adr010-owned.marker"
+          if (-not (Test-Path -LiteralPath $marker)) {
+            Write-Host "No ownership marker present; skipping uninstall cleanup."
+            exit 0
+          }
+          $dir = Join-Path $env:ProgramFiles "Zan"
+          $uninst = Join-Path $dir "Uninstall.exe"
+          if (Test-Path -LiteralPath $uninst) {
+            $p = Start-Process -FilePath $uninst -ArgumentList "/S" -Wait -PassThru -NoNewWindow
+            if ($p.ExitCode -ne 0) { throw "Uninstall.exe /S failed with rc=$($p.ExitCode)" }
+            $dl = (Get-Date).AddSeconds(30)
+            while ((Test-Path -LiteralPath $dir) -and (Get-Date) -lt $dl) { Start-Sleep -Milliseconds 250 }
+          }
+          if (Test-Path -LiteralPath $dir) { throw "Residual $dir remained after uninstall" }
+          if ($null -ne (Get-Service -Name ZanUpdateService -ErrorAction SilentlyContinue)) { throw "ZanUpdateService still registered after uninstall" }
+          if ($null -ne (Get-ScheduledTask -TaskName ZanUpdateTaskMachine -ErrorAction SilentlyContinue)) { throw "ZanUpdateTaskMachine still registered after uninstall" }
+          Remove-Item -LiteralPath $marker -Force -ErrorAction SilentlyContinue
+
+      - name: Check 60s duration target
+        if: always()
+        shell: bash
+        run: |
+          if [[ "${JOB_START_EPOCH:-}" =~ ^[0-9]+$ ]]; then
+            ELAPSED=$(( $(date +%s) - JOB_START_EPOCH ))
+            echo "drill took ${ELAPSED}s"
+            if [ "$ELAPSED" -gt 60 ]; then
+              echo "::warning title=CI duration > 60s::drill took ${ELAPSED}s (target <= 60s)"
+            fi
+          fi
