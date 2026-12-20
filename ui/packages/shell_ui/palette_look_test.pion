@@ -149,3 +149,32 @@ test "Switch to tab pill visibility and on_field_edit delivery in build_omnibox_
     dt.dispose()
   })
 }
+
+test "shell_palette_field_weight: floating New Tab uses Semibold (600), compact address popover stays Regular (400)" {
+  debug_assert(shell_palette_field_weight(false) == 600, "floating New Tab / Command Bar input uses 600 Semibold")
+  debug_assert(shell_palette_field_weight(true) == 400, "compact address popover input stays 400 Regular")
+  let df = ui::Field::new(text="google.com/")
+  let dt = ui::Tester::tree(
+    fn(root : view::View) -> Unit {
+      shell_palette_field_row(
+        root,
+        df,
+        PALETTE_PLACEHOLDER,
+        "Address Bar",
+        fn() { false },
+        fn() { () },
+      )
+    },
+    w=640.0,
+    h=120.0,
+    theme=lg::ui_theme,
+  )
+  lg::set_dark(Some(false))
+  dt.draw()
+  debug_assert(dt.contrast_faults().length() == 0, "Light 600 field contrast_faults == 0: " + dt.contrast_faults().join(" | "))
+  lg::set_dark(Some(true))
+  dt.draw()
+  debug_assert(dt.contrast_faults().length() == 0, "Dark 600 field contrast_faults == 0: " + dt.contrast_faults().join(" | "))
+  lg::set_dark(Some(false))
+  dt.dispose()
+}
