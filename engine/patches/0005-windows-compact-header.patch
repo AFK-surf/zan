@@ -137,7 +137,7 @@ index bda5b2b0ab02d4d4b254bf3ed64e1ccbfbf51b83..c2eb348738b7eaadf2b9970b81683140
    const raw_ptr<WindowsCaptionButton> minimize_button_;
    const raw_ptr<WindowsCaptionButton> maximize_button_;
 diff --git a/chrome/browser/ui/views/frame/browser_frame_view_win.cc b/chrome/browser/ui/views/frame/browser_frame_view_win.cc
-index 8bcc77c6b9a6e0926fa220831cd32773f010d0ae..c393ad1f2c7efec367f873e824d1a6050260d674 100644
+index 8bcc77c6b9a6e0926fa220831cd32773f010d0ae..3296768c54a6879b43a82a9d51528645bc08dcb9 100644
 --- a/chrome/browser/ui/views/frame/browser_frame_view_win.cc
 +++ b/chrome/browser/ui/views/frame/browser_frame_view_win.cc
 @@ -23,7 +23,36 @@
@@ -177,7 +177,7 @@ index 8bcc77c6b9a6e0926fa220831cd32773f010d0ae..c393ad1f2c7efec367f873e824d1a605
  #include "chrome/browser/ui/views/frame/minimize_button_metrics_win.h"
  #include "chrome/browser/ui/views/frame/safe_invoke/safe_invoke.h"
  #include "chrome/browser/ui/views/frame/tab_strip_region_view.h"
-@@ -76,9 +105,393 @@ constexpr int kMinimumTitleLeftBorderMargin = 11;
+@@ -76,9 +105,402 @@ constexpr int kMinimumTitleLeftBorderMargin = 11;
  constexpr int kMaximizedLeftMargin = 2;
  
  constexpr int kIconTitleSpacing = 5;
@@ -431,6 +431,9 @@ index 8bcc77c6b9a6e0926fa220831cd32773f010d0ae..c393ad1f2c7efec367f873e824d1a605
 +
 +    if (event.type() == ui::EventType::kMouseEntered ||
 +        event.type() == ui::EventType::kMouseMoved) {
++      const zan::CompactHeaderRect hover_rect =
++          zan::ComputeCompactHeaderHoverRect(ToCompactRect(bar_visual),
++                                             GetCaptionButtonsVisualRect());
 +      if (!frame_view_->zan_compact_revealed_) {
 +        auto* widget = frame_view_->GetWidget();
 +        const bool btn_down =
@@ -439,15 +442,15 @@ index 8bcc77c6b9a6e0926fa220831cd32773f010d0ae..c393ad1f2c7efec367f873e824d1a605
 +                              ui::EF_MIDDLE_MOUSE_BUTTON)) != 0 ||
 +            (widget && widget->IsMouseButtonDown());
 +        if (zan::ShouldRevealCompactHeaderOnMouseHover(
-+                pt.x(), pt.y(), frame_view_->WindowTopY(),
-+                ToCompactRect(bar_visual), btn_down)) {
++                pt.x(), pt.y(), frame_view_->WindowTopY(), hover_rect,
++                btn_down)) {
 +          hide_timer_.Stop();
 +          reveal_source_ = zan::CompactRevealSource::kHover;
 +          frame_view_->SetZanCompactTopbarRevealed(true);
 +        }
 +      } else if (zan::ShouldRunCompactHoverExitWatchdog(reveal_source_)) {
 +        UpdateMaxButtonHoverState(pt);
-+        if (bar_visual.Contains(pt)) {
++        if (hover_rect.Contains(pt.x(), pt.y())) {
 +          hide_timer_.Stop();
 +        } else {
 +          // Start at the visual edge. The live check at expiry still gives
@@ -461,6 +464,14 @@ index 8bcc77c6b9a6e0926fa220831cd32773f010d0ae..c393ad1f2c7efec367f873e824d1a605
 + private:
 +  int MouseRevealEdge() const {
 +    return zan::ComputeCompactMouseRevealEdgeY(frame_view_->WindowTopY());
++  }
++
++  zan::CompactHeaderRect GetCaptionButtonsVisualRect() const {
++    if (!frame_view_->caption_button_container_) {
++      return zan::CompactHeaderRect{};
++    }
++    return ToCompactRect(frame_view_->GetMirroredRect(
++        frame_view_->caption_button_container_->bounds()));
 +  }
 +
 +  void UpdateMaxButtonHoverState(const gfx::Point& pt_in_frame) {
@@ -492,9 +503,12 @@ index 8bcc77c6b9a6e0926fa220831cd32773f010d0ae..c393ad1f2c7efec367f873e824d1a605
 +    views::View::ConvertPointFromScreen(frame_view_, &cursor);
 +    const gfx::Rect bar_visual =
 +        frame_view_->GetMirroredRect(frame_view_->GetZanCompactTopbarBounds());
++    const zan::CompactHeaderRect cap_rect = GetCaptionButtonsVisualRect();
++    const zan::CompactHeaderRect hover_rect =
++        zan::ComputeCompactHeaderHoverRect(ToCompactRect(bar_visual), cap_rect);
 +
-+    if (cursor.y() >= MouseRevealEdge() && cursor.y() < bar_visual.y() &&
-+        cursor.x() >= bar_visual.x() && cursor.x() < bar_visual.right()) {
++    if (cursor.y() >= MouseRevealEdge() && cursor.y() < hover_rect.y &&
++        cursor.x() >= hover_rect.x && cursor.x() < hover_rect.right()) {
 +      return true;
 +    }
 +
@@ -510,17 +524,12 @@ index 8bcc77c6b9a6e0926fa220831cd32773f010d0ae..c393ad1f2c7efec367f873e824d1a605
 +          (over_root != nullptr && over_root != self_hwnd);
 +    }
 +
-+    zan::CompactHeaderRect cap_rect;
-+    if (frame_view_->caption_button_container_) {
-+      cap_rect = ToCompactRect(frame_view_->GetMirroredRect(
-+          frame_view_->caption_button_container_->bounds()));
-+    }
 +    const bool in_snap_zone = zan::IsInWin11SnapLayoutsZone(
 +        last_hovered_max_button_, cursor_on_external_window, cap_rect,
 +        bar_visual.bottom(), cursor.x(), cursor.y(), base::i18n::IsRTL());
 +    return zan::ShouldKeepCompactHeaderOpen(
-+        {cursor.x(), cursor.y(), frame_view_->WindowTopY(),
-+         ToCompactRect(bar_visual), kZanCompactHideHysteresis, in_snap_zone});
++        {cursor.x(), cursor.y(), frame_view_->WindowTopY(), hover_rect,
++         kZanCompactHideHysteresis, in_snap_zone});
 +  }
 +
 +  void ArmHideTimer() {
@@ -571,7 +580,7 @@ index 8bcc77c6b9a6e0926fa220831cd32773f010d0ae..c393ad1f2c7efec367f873e824d1a605
  
  
  ///////////////////////////////////////////////////////////////////////////////
-@@ -124,11 +537,19 @@ BrowserFrameViewWin::BrowserFrameViewWin(BrowserWidget* widget,
+@@ -124,11 +546,19 @@ BrowserFrameViewWin::BrowserFrameViewWin(BrowserWidget* widget,
      AddChildViewRaw(window_title_.get());
    }
  
@@ -592,7 +601,7 @@ index 8bcc77c6b9a6e0926fa220831cd32773f010d0ae..c393ad1f2c7efec367f873e824d1a605
  
  ///////////////////////////////////////////////////////////////////////////////
  // BrowserFrameViewWin, BrowserFrameView implementation:
-@@ -244,6 +665,13 @@ void BrowserFrameViewWin::PaintAsActiveChanged() {
+@@ -244,6 +674,13 @@ void BrowserFrameViewWin::PaintAsActiveChanged() {
    // painted to a layer and is not repainted by
    // BrowserFrameView::PaintAsActiveChanged. Schedule a re-paint here
    // to update the caption button colors.
@@ -606,7 +615,7 @@ index 8bcc77c6b9a6e0926fa220831cd32773f010d0ae..c393ad1f2c7efec367f873e824d1a605
    if (caption_button_container_->layer()) {
      caption_button_container_->SchedulePaint();
    }
-@@ -277,11 +705,51 @@ gfx::Rect BrowserFrameViewWin::GetWindowBoundsForClientBounds(
+@@ -277,11 +714,51 @@ gfx::Rect BrowserFrameViewWin::GetWindowBoundsForClientBounds(
  }
  
  int BrowserFrameViewWin::NonClientHitTest(const gfx::Point& point) {
@@ -658,7 +667,7 @@ index 8bcc77c6b9a6e0926fa220831cd32773f010d0ae..c393ad1f2c7efec367f873e824d1a605
    // If the point isn't within our bounds, then it's in the native portion of
    // the frame so again Windows can figure it out.
    if (!bounds().Contains(point)) {
-@@ -333,20 +801,24 @@ int BrowserFrameViewWin::NonClientHitTest(const gfx::Point& point) {
+@@ -333,20 +810,24 @@ int BrowserFrameViewWin::NonClientHitTest(const gfx::Point& point) {
      // that the hit target should be top resize since the tabstrip region paints
      // to the top of the frame. If the frame registered a hit for the Top
      // resize, override the client frame target.
@@ -691,7 +700,7 @@ index 8bcc77c6b9a6e0926fa220831cd32773f010d0ae..c393ad1f2c7efec367f873e824d1a605
      }
    }
  
-@@ -405,6 +877,9 @@ void BrowserFrameViewWin::UpdateWindowTitle() {
+@@ -405,6 +886,9 @@ void BrowserFrameViewWin::UpdateWindowTitle() {
    if (window_title_ && window_title_->GetVisible()) {
      window_title_->SchedulePaint();
    }
@@ -701,7 +710,7 @@ index 8bcc77c6b9a6e0926fa220831cd32773f010d0ae..c393ad1f2c7efec367f873e824d1a605
  }
  
  void BrowserFrameViewWin::ResetWindowControls() {
-@@ -414,6 +889,9 @@ void BrowserFrameViewWin::ResetWindowControls() {
+@@ -414,6 +898,9 @@ void BrowserFrameViewWin::ResetWindowControls() {
  
  void BrowserFrameViewWin::OnThemeChanged() {
    BrowserFrameView::OnThemeChanged();
@@ -711,7 +720,7 @@ index 8bcc77c6b9a6e0926fa220831cd32773f010d0ae..c393ad1f2c7efec367f873e824d1a605
  }
  
  gfx::RoundedCornersF BrowserFrameViewWin::GetWindowRoundedCorners() const {
-@@ -462,6 +940,200 @@ bool BrowserFrameViewWin::IsMaximized() const {
+@@ -462,6 +949,200 @@ bool BrowserFrameViewWin::IsMaximized() const {
  ///////////////////////////////////////////////////////////////////////////////
  // BrowserFrameViewWin, views::View overrides:
  
@@ -912,7 +921,7 @@ index 8bcc77c6b9a6e0926fa220831cd32773f010d0ae..c393ad1f2c7efec367f873e824d1a605
  void BrowserFrameViewWin::OnPaint(gfx::Canvas* canvas) {
    TRACE_EVENT0("views.frame", "BrowserFrameViewWin::OnPaint");
    PaintTitlebar(canvas);
-@@ -606,12 +1278,29 @@ bool BrowserFrameViewWin::ShouldShowWindowTitle(TitlebarType type) const {
+@@ -606,12 +1287,29 @@ bool BrowserFrameViewWin::ShouldShowWindowTitle(TitlebarType type) const {
    return GetBrowserView()->ShouldShowWindowTitle();
  }
  
@@ -942,7 +951,7 @@ index 8bcc77c6b9a6e0926fa220831cd32773f010d0ae..c393ad1f2c7efec367f873e824d1a605
  
    // This is the pixel-accurate version of WindowTopY(). Scaling the DIP values
    // here compounds precision error, which exposes unpainted client area. When
-@@ -727,13 +1416,66 @@ void BrowserFrameViewWin::LayoutTitleBar() {
+@@ -727,13 +1425,66 @@ void BrowserFrameViewWin::LayoutTitleBar() {
  void BrowserFrameViewWin::LayoutCaptionButtons() {
    TRACE_EVENT0("views.frame", "BrowserFrameViewWin::LayoutCaptionButtons");
  
@@ -1012,7 +1021,7 @@ index 8bcc77c6b9a6e0926fa220831cd32773f010d0ae..c393ad1f2c7efec367f873e824d1a605
    const int height =
        !GetBrowserView()->GetWebAppFrameToolbarPreferredSize().IsEmpty()
            ? (TitlebarHeight(false) - WindowTopY())
-@@ -746,6 +1488,9 @@ void BrowserFrameViewWin::LayoutCaptionButtons() {
+@@ -746,6 +1497,9 @@ void BrowserFrameViewWin::LayoutCaptionButtons() {
  
  void BrowserFrameViewWin::LayoutClientView() {
    client_view_bounds_ = GetLocalBounds();
