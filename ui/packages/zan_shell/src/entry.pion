@@ -104,6 +104,7 @@ fn forget_surface(wid : Int) -> Unit {
   top_toolbars_by_wid.remove(wid)
   split_headers_by_wid.remove(wid)
   rail_leases_by_wid.remove(wid)
+  forget_menu_backdrop(wid)
 }
 
 ///| Invar closed window `wid` (its native view gone, or the app's own close): its routes forgotten first, then a rail's

@@ -9,7 +9,8 @@ let CTX_FOOT_GAP : Double = 6.0
 
 /// Mount the menu in the caller's surface. The anchor is in DIP relative to
 /// the available area's origin. An empty kind hides the surface. Only Escape
-/// requests focus restoration; the caller owns the originating node or surface.
+/// requests focus restoration; the caller owns the originating node or surface. `own_window`: the surface is the
+/// menu's own transparent window (the host's popup), nothing of the sidebar under the card.
 pub fn build_context_menu_surface(
   root : view::View,
   store : SidebarStore,
@@ -25,6 +26,7 @@ pub fn build_context_menu_surface(
   extra_rows~ : Option[(view::View, () -> Double, () -> String, () -> String) -> Unit] = None,
   anchors_all~ : Bool = false,
   pivot_by~ : Option[() -> (Double, Double)] = None,
+  own_window~ : Bool = false,
 ) -> Unit {
   let is_open = fn() -> Bool { kind_by() != "" }
   // (what the card shows and where it hangs are the menu's last one's while it leaves: it folds away whole, in place)
@@ -133,7 +135,7 @@ pub fn build_context_menu_surface(
         .height(view::Live::By(fn() { if hung(kind_by()) { Some((hung_bottom() - 8.0).max(0.0)) } else { None } }))
         .lies_along(view::Live::By(fn() { if hung(kind_by()) { view::Lies::End } else { view::Lies::Start } }))
 
-        // Compact system-style Liquid Glass menu card: 4pt padding around 8pt-radius rows inside a 12pt glass card (12 - 4 = 8 concentric).
+        // Compact system-style menu card: 4pt padding around 8pt-radius rows inside a 12pt card (12 - 4 = 8 concentric).
         let _ = pos.box(fn(card : view::View) -> Unit {
           let _ = card
           .padding(view::Live::Is((CTX_CARD_PAD, CTX_CARD_PAD, CTX_CARD_PAD, CTX_CARD_PAD)))
@@ -141,20 +143,8 @@ pub fn build_context_menu_surface(
           .cursor(view::Live::Is(Some(view::Cursor::Arrow)))
           .on_press(fn() -> Unit { () })
           .says(view::Live::Is(Some(view::said(view::Role::Region, label="Sidebar Context Menu"))))
-          let _ = lg::liquid_panel_surface_decorate(
-            card,
-            radius=CTX_CARD_R,
-            solid=fn() { sidebar_menu_ground_for(lg::is_dark_in(card)) },
-            shadow=fn() { shell_ui::shell_popover_shadow(lg::is_dark_in(card), room=8.0) },
-            solid_edge=fn() { (0.5, shell_ui::shell_popover_edge_color(lg::is_dark_in(card))) },
-          )
-          let _ = card.box(fn(veil : view::View) -> Unit {
-            let _ = veil
-            .over(view::Live::Is(true))
-            .radius(view::Live::Is(CTX_CARD_R))
-            .points(view::Live::Is(false))
-            .ground(view::Live::By(fn() { zan_menu_glass_veil(lg::is_dark_in(veil)) }))
-          })
+          // (in the host's popup, a window of its own: on Windows the system's acrylic, menu_card_surface.pion)
+          zan_menu_card_surface(card, fn() { lg::is_dark_in(card) }, own_window~)
           // (one reader of the Space for every row: their washes, dividers and shortcuts take its color)
           zan_menu_hue_ctx.provide_by(card, fn() { zan_menu_hue(store) })
           // It unfolds from what opened it: a foot button (the card's foot), the app menu's button (its top), the
