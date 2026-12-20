@@ -559,7 +559,8 @@ int main(int argc, const char **argv) {
       return 24;
     }
 
-    // Gate 10f: Cmd+L & Cmd+T Arrow-Down to second matching tab (id=42) + Return -> activateTab(42), 0 navigate/createTab!
+    // Gate 10f & 10g (Zen parity): Row 0 is the default-highlighted Search row and activeTabId=11 is excluded,
+    // so 1x ArrowDown selects Row 1 matching tab (id=42), and Return triggers activateTab(42) with 0 navigate/createTab!
     NSEvent *ovDown = [NSEvent keyEventWithType:NSEventTypeKeyDown
                                        location:NSZeroPoint
                                   modifierFlags:NSEventModifierFlagNumericPad | NSEventModifierFlagFunction
@@ -581,8 +582,6 @@ int main(int argc, const char **argv) {
     pump_until(^BOOL { return [[(id)vOv valueForKey:@"mirror"] isEqualToString:@"Docs"]; }, 5.0);
     [vOv keyDown:ovDown];
     pump(0.05);
-    [vOv keyDown:ovDown];
-    pump(0.05);
     int navBeforeLArrow = g_nav_count;
     g_activate_tab_id = -1;
     [vOv keyDown:ovRet];
@@ -602,8 +601,6 @@ int main(int argc, const char **argv) {
     pump_until(^BOOL { return [[(id)vOv valueForKey:@"mirror"] length] == 0; }, 5.0);
     [vOv insertText:@"Docs" replacementRange:NSMakeRange(NSNotFound, 0)];
     pump_until(^BOOL { return [[(id)vOv valueForKey:@"mirror"] isEqualToString:@"Docs"]; }, 5.0);
-    [vOv keyDown:ovDown];
-    pump(0.05);
     [vOv keyDown:ovDown];
     pump(0.05);
     int ctBeforeTArrow = g_create_tab_count;

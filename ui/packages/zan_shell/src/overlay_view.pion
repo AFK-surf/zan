@@ -474,6 +474,8 @@ fn ov_sm_item_to_submit(it : OmniSmItem) -> OmniSmSubmit {
     OmniSmSubmit::SubmitSwitchSpace(it.target)
   } else if it.kind == "calc" {
     OmniSmSubmit::SubmitCopy(it.target)
+  } else if it.kind == "default" || it.target == "" {
+    OmniSmSubmit::SubmitText(it.preview_text)
   } else {
     OmniSmSubmit::SubmitItemUrl(it.target)
   }
@@ -488,7 +490,7 @@ fn ov_omni_active_matches(store : SidebarStore, trimmed : String) -> Array[OmniM
   } else {
     store.omnibox_active.v && res_seq == store.omnibox_req_seq.v
   }
-  if res_seq > 0 && req_ok && res_query.trim() == trimmed {
+  if res_seq > 0 && req_ok && strs::trim_space(res_query) == trimmed {
     matches
   } else {
     []
@@ -555,12 +557,15 @@ fn zan_other_space_name(snap : SidebarSnapshot, active_space_id : String, tab_sp
 fn ov_build_omnibox_base_for_query(
   store : SidebarStore,
   q : String,
+  accepted_url~ : Option[String] = None,
 ) -> (Array[proto::OmniSuggestItem], Array[OmniSmItem]) {
   if !ov_is_omnibox(store) {
     return ([], [])
   }
-  let trimmed = q.trim()
+  let trimmed = strs::trim_space(q)
   let ql = ov_ascii_lower(trimmed)
+  let char_len = strs::scalar_count(trimmed)
+  let looks_url = ov_looks_like_url(trimmed)
   let snap = store.snapshot.get()
   let active_sp = store.active_space_id.get()
   let eff_space = if active_sp != "" {
@@ -572,185 +577,27 @@ fn ov_build_omnibox_base_for_query(
   }
   let items : Array[proto::OmniSuggestItem] = []
   let sm_items : Array[OmniSmItem] = []
-  let seen_urls : Map[String, Bool] = Map::new()
-  let is_space_switch_query = ql.length() >= 2 &&
-    !ov_looks_like_url(trimmed) &&
-    (ql == "space" || ql == "spaces" || ql == "switch space" || ql == "switch spaces" || ql.starts_with("switch space "))
-  let space_suffix = if ql.starts_with("switch space ") {
-    ql.slice(13, ql.length()).trim()
-  } else {
-    ""
-  }
-  let push_matching_spaces = fn() -> Unit {
-    if store.is_off_the_record.get() || ql.length() < 2 || ov_looks_like_url(trimmed) {
-      return
-    }
-    let sp_cap = if is_space_switch_query { 4 } else { 2 }
-    let total_cap = if is_space_switch_query { 8 } else { 5 }
-    let mut sp_added = 0
-    for sp in snap.spaces {
-      if sp_added >= sp_cap || items.length() >= total_cap {
-        break
-      }
-      if !is_space_switch_query && sp.id == eff_space {
-        continue
-      }
-      let matched = if is_space_switch_query {
-        space_suffix == "" || ov_word_prefix_ci(sp.name, space_suffix)
-      } else {
-        ov_word_prefix_ci(sp.name, ql)
-      }
-      if matched {
-        let prof_label = if sp.profile_id != "" { sp.profile_id } else { "Default" }
-        let is_cur = sp.id == eff_space
-        items.push(proto::OmniSuggestItem::{
-          category: proto::OmniSuggestCategory::Action,
-          title: sp.name,
-          url: "space:" + sp.id,
-          subtitle: (if is_cur { "Current Space · " } else { "Switch Space · " }) + prof_label,
-          badge_label: if is_cur { "Active" } else { "Switch Space" },
-          section_title: "Spaces",
-          tab_id: "",
-          visits: 0,
-          score: 90.0,
-        })
-        sm_items.push(OmniSmItem::{
-          key: "space:" + sp.id,
-          kind: "switch_space",
-          preview_text: sp.name,
-          target: sp.id,
-          is_switch_tab: false,
-        })
-        sp_added = sp_added + 1
-      }
-    }
-  }
-  if is_space_switch_query {
-    push_matching_spaces()
-  }
-  let max_tabs = if ql == "" { 4 } else { 3 }
-  let mut count = 0
-  for t in snap.tabs {
-    if count >= max_tabs {
-      break
-    }
-    // (never a blank or New Tab page, nor, with nothing typed, the tab already shown: nothing to switch to)
-    if ntp_is_blank_url(t.url) || (ql == "" && t.id == snap.active_tab_id) {
-      continue
-    }
-    let title = tab_display_title(t)
-    if ql == "" || ov_contains_ci(title, ql) || ov_contains_ci(t.url, ql) {
-      let tid_s = t.id.to_string()
-      let other_space = zan_other_space_name(snap, eff_space, t.space_id)
-      items.push(proto::OmniSuggestItem::{
-        category: proto::OmniSuggestCategory::SwitchTab,
-        title,
-        url: t.url,
-        subtitle: t.url,
-        badge_label: if other_space != "" { other_space } else { "Switch to Tab" },
-        section_title: "Open Tabs",
-        tab_id: tid_s,
-        visits: 1,
-        score: 100.0,
-      })
-      sm_items.push(OmniSmItem::{
-        key: "tab:" + tid_s + ":" + t.url,
-        kind: "switch_tab",
-        preview_text: t.url,
-        target: tid_s,
-        is_switch_tab: true,
-      })
-      if t.url != "" {
-        seen_urls[t.url] = true
-      }
-      count = count + 1
-    }
-  }
-  // Surface matching high-frequency built-in browser commands in Ctrl+T / Ctrl+L
-  // (Arc-style: typing "settings", "extensions", "sidebar", "split", "update" finds
-  // built-in actions directly without requiring Ctrl+K). Require >= 2 chars and
-  // non-URL text so 1-letter history/URL navigation is never crowded out.
-  if ql.length() >= 2 && !ov_looks_like_url(trimmed) {
-    let actions = ov_builtin_actions(store)
-    let matched_actions : Array[(String, String, String, Bool)] = []
-    for act in actions {
-      let (aid, title, sc) = act
-      let tl = ov_ascii_lower(title)
-      if tl == ql || aid == ql {
-        matched_actions.push((aid, title, sc, true))
-      } else if ov_word_prefix_ci(title, ql) || ov_word_prefix_ci(aid, ql) {
-        matched_actions.push((aid, title, sc, false))
-      }
-    }
-    let mut act_added = 0
-    for pass in 0..<2 {
-      let want_exact = pass == 0
-      for ma in matched_actions {
-        let (aid, title, sc, is_exact) = ma
-        if is_exact != want_exact || act_added >= 2 || items.length() >= 8 {
-          continue
-        }
-        let act_url = "action:" + aid
-        items.push(proto::OmniSuggestItem::{
-          category: proto::OmniSuggestCategory::Action,
-          title,
-          url: act_url,
-          subtitle: sc,
-          badge_label: "Command",
-          section_title: "Commands",
-          tab_id: "",
-          visits: 0,
-          score: if is_exact { 95.0 } else { 85.0 },
-        })
-        sm_items.push(OmniSmItem::{
-          key: "cmd:" + act_url,
-          kind: "command",
-          preview_text: title,
-          target: aid,
-          is_switch_tab: false,
-        })
-        act_added = act_added + 1
-      }
-    }
-    if !is_space_switch_query {
-      push_matching_spaces()
-    }
-  }
-  // Append real Chromium AutocompleteController suggestions strictly for the
-  // active request sequence AND matching query without duplicating open tabs,
-  // the person's own sites before the engine's suggestions (ov_omni_own_first),
-  // and a search that differs from one already shown only in case (`tripo` /
-  // `Tripo`) once.
-  // With nothing typed, the sites the person visits (Zen's empty panel) and none of their past searches when
-  // the engine gives any (a calculator answer is not a site); an engine that gives no site still shows its searches.
-  let matches = ov_omni_own_first(ov_omni_display_matches(store, trimmed))
-  let mut sites_only = false
-  for m in matches {
-    let c = ov_omni_category_from_wire(m.category)
-    let site = c == proto::OmniSuggestCategory::History || c == proto::OmniSuggestCategory::Bookmark || c == proto::OmniSuggestCategory::DirectUrl
-    sites_only = sites_only || (ql == "" && site)
-  }
+  let seen_nav_urls : Map[String, Bool] = Map::new()
+  let seen_tab_urls : Map[String, Bool] = Map::new()
+  let seen_tab_ids : Map[Int, Bool] = Map::new()
   let seen_queries : Map[String, Bool] = Map::new()
-  for m in matches {
-    if items.length() >= 8 {
-      break
-    }
-    if m.url == "" || seen_urls.contains(m.url) {
-      continue
+
+  let push_chromium_match = fn(m : OmniMatchItem) -> Bool {
+    if items.length() >= 8 || m.url == "" || seen_nav_urls.contains(m.url) || seen_tab_urls.contains(m.url) {
+      return false
     }
     let cat = ov_omni_category_from_wire(m.category)
-    if sites_only && ov_omni_is_search(cat) {
-      continue
-    }
-    if cat == proto::OmniSuggestCategory::Search || cat == proto::OmniSuggestCategory::SearchSuggest {
-      let words = if m.fill_into_edit.trim() != "" { m.fill_into_edit } else { m.title }
-      let qk = ov_fold_case(words.trim())
+    if ov_omni_is_search(cat) {
+      let words = if strs::trim_space(m.fill_into_edit) != "" { m.fill_into_edit } else { m.title }
+      let qk = ov_fold_case(strs::trim_space(words))
       if qk != "" && seen_queries.contains(qk) {
-        continue
+        return false
       }
-      seen_queries[qk] = true
+      if qk != "" {
+        seen_queries[qk] = true
+      }
     }
-    seen_urls[m.url] = true
+    seen_nav_urls[m.url] = true
     let title = if m.title != "" { m.title } else { m.url }
     items.push(proto::OmniSuggestItem::{
       category: cat,
@@ -773,7 +620,7 @@ fn ov_build_omnibox_base_for_query(
         is_switch_tab: false,
       })
     } else {
-      let preview_text = if (cat == proto::OmniSuggestCategory::Search || cat == proto::OmniSuggestCategory::SearchSuggest) && m.fill_into_edit.trim() != "" {
+      let preview_text = if ov_omni_is_search(cat) && m.fill_into_edit.trim() != "" {
         m.fill_into_edit.trim()
       } else {
         m.url
@@ -786,6 +633,367 @@ fn ov_build_omnibox_base_for_query(
         is_switch_tab: false,
       })
     }
+    true
+  }
+
+  let push_open_tab = fn(t : TabItem, dedup_nav_url : Bool) -> Bool {
+    if items.length() >= 8 || seen_tab_ids.contains(t.id) || (t.url != "" && seen_tab_urls.contains(t.url)) {
+      return false
+    }
+    if dedup_nav_url && t.url != "" && seen_nav_urls.contains(t.url) {
+      return false
+    }
+    let title = tab_display_title(t)
+    let tid_s = t.id.to_string()
+    let other_space = zan_other_space_name(snap, eff_space, t.space_id)
+    items.push(proto::OmniSuggestItem::{
+      category: proto::OmniSuggestCategory::SwitchTab,
+      title,
+      url: t.url,
+      subtitle: t.url,
+      badge_label: if other_space != "" { other_space } else { "Switch to Tab" },
+      section_title: "Open Tabs",
+      tab_id: tid_s,
+      visits: 1,
+      score: 100.0,
+    })
+    sm_items.push(OmniSmItem::{
+      key: "tab:" + tid_s + ":" + t.url,
+      kind: "switch_tab",
+      preview_text: t.url,
+      target: tid_s,
+      is_switch_tab: true,
+    })
+    seen_tab_ids[t.id] = true
+    if t.url != "" {
+      seen_tab_urls[t.url] = true
+    }
+    true
+  }
+
+  // 1. Empty query (Zen UrlbarProviderTopSites): Top Sites first; open tabs fill remaining slots
+  //    (excluding blank/NTP and the currently active tab). If sites exist, suppress past searches.
+  if ql == "" {
+    let matches = ov_omni_own_first(ov_omni_display_matches(store, trimmed))
+    let mut sites_only = false
+    for m in matches {
+      let c = ov_omni_category_from_wire(m.category)
+      let site = c == proto::OmniSuggestCategory::History || c == proto::OmniSuggestCategory::Bookmark || c == proto::OmniSuggestCategory::DirectUrl
+      if site {
+        sites_only = true
+        let _ = push_chromium_match(m)
+      }
+    }
+    let mut tab_added = 0
+    for t in snap.tabs {
+      if tab_added >= 4 || items.length() >= 8 {
+        break
+      }
+      if ntp_is_blank_url(t.url) || t.id == snap.active_tab_id {
+        continue
+      }
+      if push_open_tab(t, true) {
+        tab_added = tab_added + 1
+      }
+    }
+    if !sites_only {
+      for m in matches {
+        if items.length() >= 8 {
+          break
+        }
+        let _ = push_chromium_match(m)
+      }
+    }
+    return (items, sm_items)
+  }
+
+  let is_space_switch_query = !looks_url &&
+    (ql == "space" || ql == "spaces" || ql == "switch space" || ql == "switch spaces" || ql.starts_with("switch space "))
+  let space_suffix = if ql.starts_with("switch space ") {
+    trimmed.slice(13, trimmed.length()).trim()
+  } else {
+    ""
+  }
+  let otr = store.is_off_the_record.get()
+
+  let push_matching_spaces = fn(explicit : Bool, local_budget : Int) -> Int {
+    if otr || looks_url || (!explicit && char_len < 3) {
+      return 0
+    }
+    let sp_cap = if explicit { 4 } else { 2 }
+    let scored : Array[(Int, SpaceItem)] = []
+    for sp in snap.spaces {
+      if !explicit && sp.id == eff_space {
+        continue
+      }
+      let sc = if explicit {
+        if space_suffix == "" {
+          100
+        } else {
+          omni_fuzzy_score(sp.name, space_suffix)
+        }
+      } else {
+        omni_fuzzy_score(sp.name, trimmed)
+      }
+      let min_sc = if explicit { OMNI_FUZZY_PREFIXED_MIN_SCORE } else { OMNI_FUZZY_MIN_SCORE }
+      if sc > min_sc {
+        scored.push((sc, sp))
+      }
+    }
+    // Stable insertion sort descending by fuzzy score.
+    let mut i = 1
+    while i < scored.length() {
+      let cur = scored[i]
+      let mut j = i - 1
+      while j >= 0 && scored[j].0 < cur.0 {
+        scored[j + 1] = scored[j]
+        j = j - 1
+      }
+      scored[j + 1] = cur
+      i = i + 1
+    }
+    let mut added = 0
+    for entry in scored {
+      if added >= sp_cap || added >= local_budget || items.length() >= 8 {
+        break
+      }
+      let sp = entry.1
+      let prof_label = if sp.profile_id != "" { sp.profile_id } else { "Default" }
+      let is_cur = sp.id == eff_space
+      items.push(proto::OmniSuggestItem::{
+        category: proto::OmniSuggestCategory::Action,
+        title: sp.name,
+        url: "space:" + sp.id,
+        subtitle: (if is_cur { "Current Space · " } else { "Switch Space · " }) + prof_label,
+        badge_label: if is_cur { "Active" } else { "Switch Space" },
+        section_title: "Spaces",
+        tab_id: "",
+        visits: 0,
+        score: entry.0.to_double(),
+      })
+      sm_items.push(OmniSmItem::{
+        key: "space:" + sp.id,
+        kind: "switch_space",
+        preview_text: sp.name,
+        target: sp.id,
+        is_switch_tab: false,
+      })
+      added = added + 1
+    }
+    added
+  }
+
+  let push_matching_tabs = fn(tab_query : String, local_budget : Int) -> Int {
+    let tokens = omni_split_tokens(tab_query)
+    if tokens.length() == 0 {
+      return 0
+    }
+    let scored : Array[(Int, TabItem)] = []
+    for t in snap.tabs {
+      if ntp_is_blank_url(t.url) || t.id == snap.active_tab_id {
+        continue
+      }
+      let raw_title_t = strs::trim_space(t.title)
+      let match_title = if raw_title_t == "" || raw_title_t == t.url { "" } else { t.title }
+      let sc = omni_score_open_tab(match_title, t.url, tokens, t.space_id == eff_space)
+      if sc > 0 {
+        scored.push((sc, t))
+      }
+    }
+    let mut i = 1
+    while i < scored.length() {
+      let cur = scored[i]
+      let mut j = i - 1
+      while j >= 0 && scored[j].0 < cur.0 {
+        scored[j + 1] = scored[j]
+        j = j - 1
+      }
+      scored[j + 1] = cur
+      i = i + 1
+    }
+    let mut added = 0
+    for entry in scored {
+      if added >= 3 || added >= local_budget || items.length() >= 8 {
+        break
+      }
+      if push_open_tab(entry.1, false) {
+        added = added + 1
+      }
+    }
+    added
+  }
+
+  let push_matching_commands = fn(local_budget : Int) -> Int {
+    if char_len < 3 || looks_url {
+      return 0
+    }
+    let actions = ov_builtin_actions(store)
+    let scored : Array[(Int, String, String, String)] = []
+    for act in actions {
+      let (aid, title, sc_label) = act
+      // Match strictly against visible title (never internal action_id).
+      let score = omni_fuzzy_score(title, trimmed)
+      if score > OMNI_FUZZY_MIN_SCORE {
+        scored.push((score, aid, title, sc_label))
+      }
+    }
+    let mut i = 1
+    while i < scored.length() {
+      let cur = scored[i]
+      let mut j = i - 1
+      while j >= 0 && scored[j].0 < cur.0 {
+        scored[j + 1] = scored[j]
+        j = j - 1
+      }
+      scored[j + 1] = cur
+      i = i + 1
+    }
+    let mut added = 0
+    for entry in scored {
+      if added >= 2 || added >= local_budget || items.length() >= 8 {
+        break
+      }
+      let (score, aid, title, sc_label) = entry
+      let act_url = "action:" + aid
+      items.push(proto::OmniSuggestItem::{
+        category: proto::OmniSuggestCategory::Action,
+        title,
+        url: act_url,
+        subtitle: sc_label,
+        badge_label: "Command",
+        section_title: "Commands",
+        tab_id: "",
+        visits: 0,
+        score: score.to_double(),
+      })
+      sm_items.push(OmniSmItem::{
+        key: "cmd:" + act_url,
+        kind: "command",
+        preview_text: title,
+        target: aid,
+        is_switch_tab: false,
+      })
+      added = added + 1
+    }
+    added
+  }
+
+  // 2. Explicit Space query: matching Spaces lead at Row 0 so Enter switches Space directly.
+  //    When OTR or no Space matches, fall through to normal query so Row 0 stays the default Search row.
+  if is_space_switch_query && push_matching_spaces(true, 4) > 0 {
+    let _ = push_matching_tabs(if space_suffix != "" { space_suffix } else { trimmed }, 3)
+    let _ = push_matching_commands(2)
+    let matches = ov_omni_own_first(ov_omni_display_matches(store, trimmed))
+    for m in matches {
+      if items.length() >= 8 {
+        break
+      }
+      let _ = push_chromium_match(m)
+    }
+    return (items, sm_items)
+  }
+
+  // 3. Normal non-empty query (Zen UrlbarMuxerStandard):
+  //    Row 0 is ALWAYS the default action for the latest `trimmed` draft:
+  //    - If the user accepted an inline URL (`accepted_url`), Row 0 displays and targets that exact URL;
+  //    - Else if Chromium returned a current-seq default Search/DirectUrl match, use it;
+  //    - Else synthesize a synchronous fallback default row so in-flight stale rows never steal Row 0.
+  let mut pushed_default = false
+  match accepted_url {
+    Some(u) => {
+      items.push(proto::OmniSuggestItem::{
+        category: proto::OmniSuggestCategory::DirectUrl,
+        title: trimmed,
+        url: u,
+        subtitle: "",
+        badge_label: "Visit",
+        section_title: "Top Hit",
+        tab_id: "",
+        visits: 0,
+        score: 1000.0,
+      })
+      sm_items.push(OmniSmItem::{
+        key: "default:" + trimmed,
+        kind: "default",
+        preview_text: trimmed,
+        target: "",
+        is_switch_tab: false,
+      })
+      seen_nav_urls[u] = true
+      pushed_default = true
+    }
+    None => ()
+  }
+  if !pushed_default {
+    let active_matches = ov_omni_active_matches(store, trimmed)
+    if active_matches.length() > 0 {
+      let m0 = active_matches[0]
+      let cat0 = ov_omni_category_from_wire(m0.category)
+      let m0_words = if m0.fill_into_edit != "" { m0.fill_into_edit } else { m0.title }
+      let m0_matches_draft = (cat0 == proto::OmniSuggestCategory::Search && ov_fold_case(strs::trim_space(m0_words)) == ov_fold_case(trimmed)) ||
+        (cat0 == proto::OmniSuggestCategory::DirectUrl && looks_url)
+      if m0.url != "" && m0_matches_draft {
+        pushed_default = push_chromium_match(m0)
+      }
+    }
+  }
+  if !pushed_default {
+    if looks_url {
+      items.push(proto::OmniSuggestItem::{
+        category: proto::OmniSuggestCategory::DirectUrl,
+        title: trimmed,
+        url: trimmed,
+        subtitle: "",
+        badge_label: "Visit",
+        section_title: "Top Hit",
+        tab_id: "",
+        visits: 0,
+        score: 1000.0,
+      })
+    } else {
+      items.push(proto::OmniSuggestItem::{
+        category: proto::OmniSuggestCategory::Search,
+        title: trimmed,
+        url: "",
+        subtitle: "",
+        badge_label: proto::omni_suggest_category_badge(proto::OmniSuggestCategory::Search),
+        section_title: proto::omni_suggest_category_section(proto::OmniSuggestCategory::Search),
+        tab_id: "",
+        visits: 0,
+        score: 1000.0,
+      })
+      let qk = ov_fold_case(trimmed)
+      if qk != "" {
+        seen_queries[qk] = true
+      }
+    }
+    sm_items.push(OmniSmItem::{
+      key: "default:" + trimmed,
+      kind: "default",
+      preview_text: trimmed,
+      target: "",
+      is_switch_tab: false,
+    })
+  }
+
+  // Local candidates after Row 0 (non-explicit local rows capped at <= 5: up to 3 tabs + 2 commands/spaces):
+  //   1) Open Tabs (max 3) -> 2) Built-in Commands (max 2) -> 3) Spaces (max 2)
+  let mut local_rem = 5
+  local_rem = local_rem - push_matching_tabs(trimmed, local_rem)
+  if local_rem > 0 {
+    local_rem = local_rem - push_matching_commands(local_rem)
+  }
+  if local_rem > 0 {
+    let _ = push_matching_spaces(false, local_rem)
+  }
+
+  // Remaining Chromium results (own sites/calc before search suggestions, deduped).
+  let matches = ov_omni_own_first(ov_omni_display_matches(store, trimmed))
+  for m in matches {
+    if items.length() >= 8 {
+      break
+    }
+    let _ = push_chromium_match(m)
   }
   (items, sm_items)
 }
@@ -841,8 +1049,11 @@ fn ov_omni_expected_field_text(
 ) -> String {
   match sm.phase {
     OmniAcPhase::Idle(_) => sm.draft.text
-    OmniAcPhase::InlineProposed(ac) => ac.display
+    OmniAcPhase::InlineProposed(ac, _) => ac.display
     OmniAcPhase::Stepping(_, _) => {
+      if strs::trim_space(sm.draft.text) == "" {
+        return sm.draft.text
+      }
       let idx = omni_sm_selected_index(sm, base_sm)
       let vis = omni_sm_visible_items(sm, base_sm)
       if idx >= 0 && idx < vis.length() {
@@ -895,10 +1106,10 @@ fn ov_dispatch_omni_submit(
       }
     }
     OmniSmSubmit::SubmitText(raw_q) => {
-      let trimmed = raw_q.trim()
+      let trimmed = strs::trim_space(raw_q)
       let intent = store.overlay_intent.untracked()
       if intent == "newTab" {
-        if strs::trim_space(trimmed) == "" {
+        if trimmed == "" {
           return
         }
         (store.invoke)("createTab", json_obj_str("url", trimmed))
@@ -2562,12 +2773,16 @@ pub fn build_overlay_view(root : view::View, store : SidebarStore) -> Unit {
 
   let reconcile_omni_now = fn(rebuild_base : Bool) -> Unit {
     if rebuild_base {
-      let (bp, bs) = ov_build_omnibox_base_for_query(store, omni_sm_ref.v.draft.text)
+      let (bp, bs) = ov_build_omnibox_base_for_query(
+        store,
+        omni_sm_ref.v.draft.text,
+        accepted_url=omni_sm_ref.v.draft.accepted_url,
+      )
       omni_base_proto_ref.v = bp
       omni_base_sm_ref.v = bs
     }
     let snap = store.snapshot.untracked()
-    let active_matches = ov_omni_active_matches(store, omni_sm_ref.v.draft.text.trim())
+    let active_matches = ov_omni_active_matches(store, strs::trim_space(omni_sm_ref.v.draft.text))
     let comp = store.overlay_query_field.composing()
     if !comp {
       omni_commit_from_comp.v = false
@@ -2815,7 +3030,7 @@ pub fn build_overlay_view(root : view::View, store : SidebarStore) -> Unit {
           reconcile_omni_now(true)
           let vis_sm = omni_sm_visible_items(omni_sm_ref.v, omni_base_sm_ref.v)
           if idx >= 0 && idx < vis_sm.length() {
-            ov_dispatch_omni_submit(store, ov_sm_item_to_submit(vis_sm[idx]))
+            ov_dispatch_omni_submit(store, omni_sm_submit_index(omni_sm_ref.v, omni_base_sm_ref.v, idx))
           }
         }
         shell_ui::ShellIntent::OmniboxHoverIndex(_idx) => ()
@@ -2879,7 +3094,7 @@ pub fn build_overlay_view(root : view::View, store : SidebarStore) -> Unit {
       omni_cut_pending.v = false
       let prev_draft = omni_sm_ref.v.draft
       let (prev_da, prev_db) = omni_sm_ref.v.draft_sel
-      let was_inline_accept = !text_changed && (omni_sm_ref.v.phase is OmniAcPhase::InlineProposed(_))
+      let was_inline_accept = !text_changed && (omni_sm_ref.v.phase is OmniAcPhase::InlineProposed(_, _))
       let was_stepping = omni_sm_ref.v.phase is OmniAcPhase::Stepping(_, _)
       omni_last_field_text_ref.v = e.now
       let r = omni_sm_on_field_edit(

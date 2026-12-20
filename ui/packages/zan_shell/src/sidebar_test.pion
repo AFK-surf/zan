@@ -287,23 +287,24 @@ test "native GPU overlay Command Palette & Settings pass Apple UI Light/Dark, ta
     store.apply_snapshot(parse_snapshot_json("{\"windowId\":\"win-1\",\"activeProfileId\":\"Default\",\"activeTabId\":101,\"activeUrl\":\"https://old.example/path\",\"topToolbarVisible\":false,\"sidebarWidth\":240,\"overlay\":{\"open\":true,\"seq\":31,\"intent\":\"navigate\",\"scope\":\"all\",\"initialQuery\":\"\"},\"tabs\":\{tabs_json}}"))
     store.overlay_query_field.set("example")
     t.draw()
-    t.key(ui::key_code_down)
+    // Row 0 is default search "example" (highlighted); active tab 101 is excluded so Row 1 is tab 102.
     t.key(ui::key_code_down)
     t.key(ui::key_enter)
     debug_assert(calls.contains("activateTab:{\"id\":102}"), "Cmd+L Arrow Down + Enter activates highlighted tab 102")
     debug_assert(!calls.contains("navigate:{\"url\":\"example\"}"), "Cmd+L Arrow-selected Enter must not navigate")
 
-    // 4. Cmd+T (`intent=newTab`): empty Enter keeps the panel open; Arrow Down + Enter activates highlighted tab!
+    // 4. Cmd+T (`intent=newTab`): empty Enter with no visible rows keeps the panel open;
+    // when rows exist, Row 0 is highlighted and Enter activates Row 0 (Zen parity).
     calls.clear()
-    store.apply_snapshot(parse_snapshot_json("{\"windowId\":\"win-1\",\"activeProfileId\":\"Default\",\"activeTabId\":101,\"activeUrl\":\"https://old.example/path\",\"topToolbarVisible\":false,\"sidebarWidth\":240,\"overlay\":{\"open\":true,\"seq\":4,\"intent\":\"newTab\",\"scope\":\"all\",\"initialQuery\":\"\"},\"tabs\":\{tabs_json}}"))
+    store.apply_snapshot(parse_snapshot_json("{\"windowId\":\"win-1\",\"activeProfileId\":\"Default\",\"activeTabId\":101,\"activeUrl\":\"https://old.example/path\",\"topToolbarVisible\":false,\"sidebarWidth\":240,\"overlay\":{\"open\":true,\"seq\":4,\"intent\":\"newTab\",\"scope\":\"all\",\"initialQuery\":\"\"},\"tabs\":[{\"id\":101,\"title\":\"Old\",\"url\":\"https://old.example/path\",\"active\":true}]}"))
     t.draw()
-    // Ideographic space, NBSP and a mixture containing an em space.
+    // Ideographic space, NBSP and a mixture containing an em space with no candidates.
     for input in ["", "   ", "\u{3000}", "\u{a0}", " \u{2003}\u{a0}\u{3000}"] {
       store.overlay_query_field.set(input)
       t.draw()
       calls.clear()
       t.key(ui::key_enter)
-      debug_assert(calls.length() == 0, "blank Enter leaves suggestions open: " + calls.join(","))
+      debug_assert(calls.length() == 0, "blank Enter with no candidates leaves panel open: " + calls.join(","))
       debug_assert(store.overlay_query_field.focused(), "blank Enter retains address focus")
     }
     store.overlay_query_field.set("https://reading.example/")
@@ -322,7 +323,6 @@ test "native GPU overlay Command Palette & Settings pass Apple UI Light/Dark, ta
     store.apply_snapshot(parse_snapshot_json("{\"windowId\":\"win-1\",\"activeProfileId\":\"Default\",\"activeTabId\":101,\"activeUrl\":\"https://old.example/path\",\"topToolbarVisible\":false,\"sidebarWidth\":240,\"overlay\":{\"open\":true,\"seq\":41,\"intent\":\"newTab\",\"scope\":\"all\",\"initialQuery\":\"\"},\"tabs\":\{tabs_json}}"))
     store.overlay_query_field.set("example")
     t.draw()
-    t.key(ui::key_code_down)
     t.key(ui::key_code_down)
     t.key(ui::key_enter)
     debug_assert(calls.contains("activateTab:{\"id\":102}"), "Cmd+T Arrow Down + Enter activates highlighted tab 102")
@@ -1079,7 +1079,7 @@ test "PR #63 R2 gates: live search re-filtering, Folder/Favorite CRUD, StopLoadi
     debug_assert(t.find("Tab 5") is Some(_), "Omnibox live-filters to Tab 5 on keystroke")
     debug_assert(t.find("Tab 1") is None, "Omnibox evicts stale Tab 1 row on keystroke")
     calls.clear()
-    t.tap_text("Tab 5")
+    t.tap_text("Switch to Tab")
     debug_assert(calls.contains("activateTab:{\"id\":5}"), "Omnibox clicking filtered Tab 5 activates tab 5")
 
     // 1b. Legacy host intent="command" routes into unified Cmd+T palette (mixed-version compatibility):
@@ -1092,7 +1092,7 @@ test "PR #63 R2 gates: live search re-filtering, Folder/Favorite CRUD, StopLoadi
     debug_assert(t.find("Tab 5") is Some(_), "Unified palette live-filters to Tab 5 on keystroke")
     debug_assert(t.find("Tab 1") is None, "Unified palette evicts stale Tab 1 row on keystroke")
     calls.clear()
-    t.tap_text("Tab 5")
+    t.tap_text("Switch to Tab")
     debug_assert(calls.contains("activateTab:{\"id\":5}"), "Unified palette clicking filtered Tab 5 activates tab 5")
 
     // 1c. Unified palette: Reopen Closed Tab executes restoreTab + overlayClose!
@@ -1679,17 +1679,19 @@ test "unified palette: Chromium Settings opens chrome://settings and never outra
       "{\"activeProfileId\":\"Default\",\"overlay\":{\"open\":true,\"seq\":1,\"intent\":\"newTab\",\"scope\":\"all\",\"initialQuery\":\"Chromium\"}}",
     ))
     let (items, sm_items) = ov_build_omnibox_base_for_query(store, "Chromium")
-    let first_id = if sm_items.length() > 0 { sm_items[0].target } else { "<empty>" }
-    debug_assert(first_id == "open_chromium_settings", "query 'Chromium' must put open_chromium_settings first, got \{first_id}")
-    debug_assert(items[0].title == "Chromium Settings", "the action reads Chromium Settings")
+    // Row 0 is the synchronous default search row; Row 1 is the top-ranked command (`open_chromium_settings`).
+    debug_assert(sm_items.length() >= 2 && sm_items[0].kind == "default", "Row 0 is default search for 'Chromium'")
+    let first_cmd = sm_items[1].target
+    debug_assert(first_cmd == "open_chromium_settings", "query 'Chromium' must rank open_chromium_settings as first command, got \{first_cmd}")
+    debug_assert(items[1].title == "Chromium Settings", "the action reads Chromium Settings")
     let (_exact, exact_sm) = ov_build_omnibox_base_for_query(store, "Settings")
-    debug_assert(exact_sm.length() > 0 && exact_sm[0].target == "open_settings", "query 'Settings' still puts Zan Settings first")
+    debug_assert(exact_sm.length() >= 2 && exact_sm[0].kind == "default" && exact_sm[1].target == "open_settings", "query 'Settings' puts default search at Row 0 and Zan Settings as first command")
     let mut found = false
     for si in exact_sm {
       if si.kind == "command" && si.target == "open_chromium_settings" { found = true }
     }
     debug_assert(found, "query 'Settings' also lists Chromium Settings")
-    ov_dispatch_omni_submit(store, ov_sm_item_to_submit(sm_items[0]))
+    ov_dispatch_omni_submit(store, ov_sm_item_to_submit(sm_items[1]))
     debug_assert(calls.contains("executeCommand:{\"command\":\"openSettings\"}"), "Chromium Settings invokes openSettings: " + calls.join(","))
     debug_assert(calls.contains("overlayClose:{}"), "Chromium Settings closes the overlay: " + calls.join(","))
     debug_assert(!calls.contains("openCommandOverlay:{\"intent\":\"settings\",\"scope\":\"all\"}"), "Chromium Settings must not open Zan Settings")
@@ -2214,12 +2216,12 @@ test "PR #85 R1 Astra probes: canceled down + AX close, 250ms hold, cross-profil
     tpl.draw()
     let (_pl_proto, pl_sm) = ov_build_omnibox_base_for_query(pl_store, "Spaces")
     pl_calls.clear()
-    tpl.key(ui::key_code_down)
+    // Explicit "Spaces" query highlights Row 0 ("Work") by default so Enter switches Space directly!
     tpl.key(ui::key_enter)
     debug_assert(
       pl_sm.length() >= 2 && pl_sm[0].kind == "switch_space" &&
       pl_calls.contains("showProfileInWindow:{\"id\":\"Other\",\"spaceId\":\"work\"}"),
-      "plural Spaces query must list Spaces and Down+Enter must dispatch showProfileInWindow, got " + pl_calls.join(","),
+      "plural Spaces query must list Spaces at Row 0 and Enter must dispatch showProfileInWindow, got " + pl_calls.join(","),
     )
     tpl.dispose()
   })
@@ -2666,10 +2668,10 @@ test "Omnibox overlay mock-host contract: live suggestions, dedup with open tabs
     ))
     t.draw()
     let st = tst_omni_items(store)
-    // Duplicate URL of open tab is deduped, the shown New Tab page is no row, and with sites given nothing typed
-    // shows no past searches -> 1 SwitchTab + 1 Bookmark = 2 items!
-    debug_assert(st.length() == 2, "Expected 2 merged omnibox items (1 tab + 1 bookmark), got " + st.length().to_string())
-    debug_assert(st[0].category is proto::OmniSuggestCategory::SwitchTab && st[0].title == "Open GitHub", "Row 0 is Open Tab")
+    // Empty query puts Top Sites (History/Bookmark) first and deduplicates open tab sharing URL;
+    // past searches are suppressed when sites exist -> 1 History + 1 Bookmark = 2 items!
+    debug_assert(st.length() == 2, "Expected 2 merged omnibox items (1 history + 1 bookmark), got " + st.length().to_string())
+    debug_assert(st[0].category is proto::OmniSuggestCategory::History && st[0].title == "Duplicate Open Tab", "Row 0 is Top Site History")
     debug_assert(st[1].category is proto::OmniSuggestCategory::Bookmark && st[1].title == "Pion Docs", "Row 1 is Bookmark from AutocompleteController")
 
     // Selecting Bookmark row under Ctrl+T (newTab) opens in a NEW TAB (`createTab`), NOT overwriting current tab, and sends omniboxStop:
@@ -2721,7 +2723,7 @@ test "Omnibox overlay mock-host contract: live suggestions, dedup with open tabs
     ))
     nav_t.draw()
     let calc_st = tst_omni_items(nav_store)
-    debug_assert(calc_st[0].title == "1 + 1 = 2", "Calculator row displays full expression title")
+    debug_assert(calc_st.length() >= 2 && calc_st[1].title == "1 + 1 = 2", "Calculator row displays full expression title")
     nav_t.click(view::Role::Button, label="1 + 1 = 2")
     debug_assert(nav_calls.contains("copyText:{\"text\":\"2\"}"), "Selecting M159 Calculator row must copy fillIntoEdit evaluated result '2': " + nav_calls.join(","))
     debug_assert(!nav_calls.contains("copyText:{\"text\":\"1 + 1 = 2\"}"), "Calculator row must NOT copy the full expression")
@@ -2878,8 +2880,8 @@ fn run_extensions_toolbar_fixture() -> Unit {
       "{\"activeProfileId\":\"Default\",\"overlay\":{\"open\":true,\"seq\":1,\"intent\":\"newTab\",\"scope\":\"all\",\"initialQuery\":\"Extensions\"}}",
     ))
     let (_cb_proto, cb_sm) = ov_build_omnibox_base_for_query(ov_store, "Extensions")
-    debug_assert(cb_sm.length() > 0 && cb_sm[0].target == "open_extensions", "Unified Palette query 'Extensions' must surface open_extensions first")
-    ov_dispatch_omni_submit(ov_store, ov_sm_item_to_submit(cb_sm[0]))
+    debug_assert(cb_sm.length() >= 2 && cb_sm[0].kind == "default" && cb_sm[1].target == "open_extensions", "Unified Palette query 'Extensions' must keep default search at Row 0 and open_extensions at Row 1")
+    ov_dispatch_omni_submit(ov_store, ov_sm_item_to_submit(cb_sm[1]))
     debug_assert(ov_calls.contains("executeCommand:{\"command\":\"openExtensions\"}"), "Executing Extensions command must invoke openExtensions")
 
     t.dispose()
@@ -3008,10 +3010,11 @@ test "Omnibox selected contrast (T0/T100 Light+Dark), Ctrl+T built-in commands, 
     t.run_for(200.0)
     t.draw()
 
-    // Built-in Settings command appears in Ctrl+T omnibox for query "settings":
+    // Built-in Settings command appears right below Row 0 default search in Ctrl+T omnibox for query "settings":
     let st = tst_omni_items(store)
-    debug_assert(st.length() >= 3, "Expected Settings action + search suggestions, got " + st.length().to_string())
-    debug_assert(st[0].category is proto::OmniSuggestCategory::Action && st[0].title == "Settings", "Exact built-in command Settings must rank first in Ctrl+T omnibox")
+    debug_assert(st.length() >= 3, "Expected default search + Settings action + search suggestions, got " + st.length().to_string())
+    debug_assert(st[0].category is proto::OmniSuggestCategory::Search && st[0].title == "settings", "Row 0 is default search for 'settings'")
+    debug_assert(st[1].category is proto::OmniSuggestCategory::Action && st[1].title == "Settings", "Exact built-in command Settings ranks right after Row 0 default search")
 
     // Selecting row 2 ("settings google") in Light mode MUST have 0 contrast faults on Frame 0 AND T100:
     store.overlay_selected_index.set(2)
@@ -3168,10 +3171,10 @@ test "Omnibox selected contrast (T0/T100 Light+Dark), Ctrl+T built-in commands, 
       }
       -1.0
     }
-    // Keyboard Down from initial -1 through all 8 rows (under default fanout gate!) scrolls Web 4 (idx=7)
-    // into [0, 200pt], then Keyboard Up back to row 0 scrolls Test Tab 0 back into [0, 200pt]:
+    // Keyboard Down from initial 0 through 7 steps (under default fanout gate!) scrolls Web 4 (idx=7)
+    // into [0, 200pt], then Keyboard Up 7 times back to row 0 scrolls Test Tab 0 back into [0, 200pt]:
     let mut steps = 0
-    while steps < 8 {
+    while steps < 7 {
       t2.key(ui::key_code_down)
       t2.draw()
       steps = steps + 1
@@ -3188,8 +3191,8 @@ test "Omnibox selected contrast (T0/T100 Light+Dark), Ctrl+T built-in commands, 
     }
     t2.run_for(100.0)
     t2.draw()
-    let y_tab0_key = find_word_y2("Test Tab 0")
-    debug_assert(y_tab0_key > 80.0 && y_tab0_key < 140.0, "ArrowUp must scroll Test Tab 0 back into 200pt viewport, got y=" + y_tab0_key.to_string())
+    let y_row0_key = find_word_y2("te")
+    debug_assert(y_row0_key > 80.0 && y_row0_key < 140.0, "ArrowUp must scroll Row 0 ('te') back into 200pt viewport, got y=" + y_row0_key.to_string())
     let y_web4_before = find_word_y2("Web 4")
     t2.wheel(500.0, 120.0, 320.0)
     t2.draw()
@@ -4885,7 +4888,8 @@ test "Cycle 7: zero-show address security/star chrome, Computed tab-row projecti
 
     cb_store.overlay_query_field.set("Pull Request")
     tcb.draw()
-    debug_assert(tcb.find("Pull Request Alpha") is Some(_) && tcb.find("Pull Request Beta") is Some(_), "Unified palette flips slots to SwitchTab site tiles")
+    // Pull Request Alpha is the active tab (2001) so only non-active Pull Request Beta appears as SwitchTab.
+    debug_assert(tcb.find("Pull Request Alpha") is None && tcb.find("Pull Request Beta") is Some(_), "Unified palette flips slots to non-active SwitchTab site tile")
 
     cb_store.overlay_query_field.set("")
     tcb.draw()
@@ -4897,7 +4901,7 @@ test "Cycle 7: zero-show address security/star chrome, Computed tab-row projecti
     cb_store.overlay_query_field.set("Pull Request Beta")
     tcb.draw()
     cb_calls.clear()
-    tcb.act(view::Role::Button, view::Action::Activate, label="Pull Request Beta")
+    tcb.tap_text("Switch to Tab")
     tcb.draw()
     debug_assert(cb_calls.contains("activateTab:{\"id\":2002}"), "Unified palette activates fresh tab 2002 after warm reopen")
 
@@ -5919,7 +5923,7 @@ test "Zen CMD+T foundation: whole-window centering, decoupled hover, same-len ma
 
     // 7. R1 P2: Empty Cmd+T -> ArrowDown selects Row 0 -> overlayOnly reopen with new seq & identical empty query MUST clear cached visual highlight!
     store.apply_snapshot(parse_snapshot_json(
-      "{\"windowId\":\"w-150\",\"activeProfileId\":\"A\",\"activeSpaceId\":\"spA\",\"activeTabId\":1,\"activeUrl\":\"https://pokeasel.com/\",\"sidebarWidth\":230,\"spaces\":[{\"id\":\"spA\",\"name\":\"Space A\",\"profileId\":\"A\"}],\"tabs\":[{\"id\":1,\"title\":\"Pokeasel\",\"url\":\"https://pokeasel.com/\",\"spaceId\":\"spA\"},{\"id\":2,\"title\":\"GitHub\",\"url\":\"https://github.com/\",\"spaceId\":\"spA\"}],\"overlay\":{\"open\":true,\"seq\":6,\"intent\":\"newTab\",\"scope\":\"all\",\"initialQuery\":\"\"}}",
+      "{\"windowId\":\"w-150\",\"activeProfileId\":\"A\",\"activeSpaceId\":\"spA\",\"activeTabId\":1,\"activeUrl\":\"https://pokeasel.com/\",\"sidebarWidth\":230,\"spaces\":[{\"id\":\"spA\",\"name\":\"Space A\",\"profileId\":\"A\"}],\"tabs\":[{\"id\":1,\"title\":\"Pokeasel\",\"url\":\"https://pokeasel.com/\",\"spaceId\":\"spA\"},{\"id\":2,\"title\":\"GitHub\",\"url\":\"https://github.com/\",\"spaceId\":\"spA\"},{\"id\":3,\"title\":\"Linear\",\"url\":\"https://linear.app/\",\"spaceId\":\"spA\"}],\"overlay\":{\"open\":true,\"seq\":6,\"intent\":\"newTab\",\"scope\":\"all\",\"initialQuery\":\"\"}}",
     ))
     t.draw()
     let row0_fill = fn() -> Int64 {
@@ -5933,21 +5937,25 @@ test "Zen CMD+T foundation: whole-window centering, decoupled hover, same-len ma
       }
       found
     }
-    let bg_neutral = row0_fill()
+    // Zen parity: empty Cmd+T highlights Row 0 by default; ArrowDown moves off Row 0 (clearing Row 0 fill);
+    // overlayOnly reopen with new seq resets selection cleanly back to Row 0, and Enter activates Row 0!
+    let bg_row0_initial = row0_fill()
+    debug_assert(store.overlay_selected_index.get() == 0, "precondition: empty Cmd+T highlights Row 0 by default")
+    debug_assert(bg_row0_initial != 0L, "empty Cmd+T paints Row 0 highlight fill by default")
     t.key(ui::key_code_down)
     t.draw()
-    let bg_selected = row0_fill()
-    debug_assert(store.overlay_selected_index.get() == 0, "precondition: empty Cmd+T ArrowDown selects Row 0")
-    debug_assert(bg_selected != 0L && bg_selected != bg_neutral, "ArrowDown must paint Row 0 highlight fill (neutral=\{bg_neutral}, selected=\{bg_selected})")
+    let bg_row0_after_down = row0_fill()
+    debug_assert(store.overlay_selected_index.get() == 1, "ArrowDown from Row 0 moves to Row 1")
+    debug_assert(bg_row0_after_down != bg_row0_initial, "ArrowDown clears Row 0 highlight fill")
     store.apply_overlay_only(OverlayState::{ open: true, seq: 7, intent: "newTab", ov_scope: "all", initial_query: "", anchor: PopupRect::empty() })
     t.draw()
     let bg_reopened = row0_fill()
-    debug_assert(store.overlay_selected_index.get() == -1, "overlayOnly reopen with identical empty query & new seq MUST clear model selection")
-    debug_assert(bg_reopened == bg_neutral, "overlayOnly reopen with identical empty query & new seq MUST clear painted Row 0 highlight (expected \{bg_neutral}, got \{bg_reopened})")
+    debug_assert(store.overlay_selected_index.get() == 0, "overlayOnly reopen with identical empty query & new seq MUST reset selection to Row 0")
+    debug_assert(bg_reopened == bg_row0_initial, "overlayOnly reopen restores Row 0 highlight (expected \{bg_row0_initial}, got \{bg_reopened})")
     calls.clear()
     t.key(ui::key_code_enter)
     t.draw()
-    debug_assert(calls.length() == 0, "empty Enter after reopen keeps the panel and original tab: " + calls.join(","))
+    debug_assert(calls.contains("activateTab:{\"id\":2}"), "empty Enter on highlighted Row 0 activates tab 2: " + calls.join(","))
 
     // 8. R1 P1: Settings open with unchanged overlay.seq, Profile A -> B MUST clear settings_filter draft & Undo history (while same-Profile typing keeps working).
     store.apply_snapshot(parse_snapshot_json(
@@ -7391,7 +7399,16 @@ test "Address panel: the inline-autocomplete Visit row previews a long URL from 
     t.draw()
     t.key(ui::key_code_up)
     t.draw()
-    debug_assert(store.overlay_query_field.text() == long && store.overlay_query_field.selection() == (0, 0), "ArrowDown then ArrowUp back to the Visit row puts the caret at the URL's start (got \{store.overlay_query_field.selection().0},\{store.overlay_query_field.selection().1})")
+    // WYSIWYG: ArrowDown then ArrowUp back to Row 0 keeps the visible inline Visit proposal intact.
+    debug_assert(store.overlay_query_field.text() == long && store.overlay_query_field.selection() == (utf16_code_unit_len(typed), utf16_code_unit_len(long)), "ArrowDown then ArrowUp back to Row 0 preserves InlineProposed (got \{store.overlay_query_field.text()} sel=\{store.overlay_query_field.selection().0},\{store.overlay_query_field.selection().1})")
+    // Backspace deletes the selected inline suffix -> Idle(true) with default draft Row 0.
+    t.key(ui::key_code_backspace)
+    t.draw()
+    debug_assert(store.overlay_query_field.text() == typed && store.overlay_query_field.selection() == (utf16_code_unit_len(typed), utf16_code_unit_len(typed)), "Backspace from InlineProposed restores typed draft (got \{store.overlay_query_field.text()} sel=\{store.overlay_query_field.selection().0},\{store.overlay_query_field.selection().1})")
+    // Stepping down onto the long history URL row previews it from its start (caret at 0,0).
+    t.key(ui::key_code_down)
+    t.draw()
+    debug_assert(store.overlay_query_field.text() == long && store.overlay_query_field.selection() == (0, 0), "ArrowDown onto long history URL puts caret at start (got \{store.overlay_query_field.selection().0},\{store.overlay_query_field.selection().1})")
     let (fx, _fy, fw, _fh) = t.get(view::Role::TextField, label="Address Bar").rect
     let mut start_x = -1.0e9
     for r in t.text_runs() {
@@ -7439,12 +7456,12 @@ test "Address panel: the inline-autocomplete Visit row previews a long URL from 
     ])
     debug_assert(tr == ["k|https://www.google.com/search?q=k", "KİR|https://www.google.com/search?q=K%C4%B0R", "kır|https://www.google.com/search?q=k%C4%B1r"], "KİR and kır both stay with their own URLs (got \{tr.join(" ; ")})")
 
-    // `ß` folds to `ss`, so `Straße` and `STRASSE` are one search.
+    // `ß` folds to `ss`, so `Straße` and `STRASSE` are one search (after Row 0 default 'str').
     let de = tst_omni_fold_titles(16104, "str", [
       OmniMatchItem::{ category: "suggest", title: "Straße", url: "https://www.google.com/search?q=Stra%C3%9Fe", subtitle: "", fill_into_edit: "Straße", relevance: 1252 },
       OmniMatchItem::{ category: "suggest", title: "STRASSE", url: "https://www.google.com/search?q=STRASSE", subtitle: "", fill_into_edit: "STRASSE", relevance: 1251 },
     ])
-    debug_assert(de == ["Straße|https://www.google.com/search?q=Stra%C3%9Fe"], "Straße / STRASSE show once (got \{de.join(" ; ")})")
+    debug_assert(de == ["str|", "Straße|https://www.google.com/search?q=Stra%C3%9Fe"], "Straße / STRASSE show once (got \{de.join(" ; ")})")
   })
 }
 
@@ -8012,11 +8029,11 @@ test "Cmd+T Space rows: no substring pollution on ch/sp/wi/it/pa/ac/or/er, expli
     let sw_work = count_spaces("switch space work")
     debug_assert(sw_work.length() == 3 && sw_work[0].url == "space:sp-work", "switch space work filters to Work Spaces")
 
-    // 5. Non-explicit word-prefix "work": matches inactive Spaces, capped at <= 2 and total local rows <= 5.
+    // 5. Non-explicit word-prefix "work": matches inactive Spaces, capped at <= 2 and non-explicit local rows <= 5 (+ Row 0 default = <= 6).
     let (work_all, _) = ov_build_omnibox_base_for_query(store, "work")
     let work_spaces = count_spaces("work")
     debug_assert(work_spaces.length() >= 1 && work_spaces.length() <= 2, "non-explicit 'work' caps Space rows <= 2 (got \{work_spaces.length()})")
-    debug_assert(work_all.length() <= 5, "non-explicit local rows capped <= 5 to reserve Chromium slots (got \{work_all.length()})")
+    debug_assert(work_all.length() <= 6, "Row 0 default + non-explicit local rows capped <= 6 to reserve Chromium slots (got \{work_all.length()})")
 
     // 6. Executing a matched Space row via Cmd+T invokes showProfileInWindow.
     let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_overlay_view(root, store) }, w=960.0, h=640.0, theme=lg::ui_theme)

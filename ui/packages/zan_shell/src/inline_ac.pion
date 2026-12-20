@@ -476,6 +476,30 @@ fn ac_try_candidate(
 }
 
 /// Computes the best WYSIWYG inline URL prefix completion for raw untrimmed `raw_typed`.
+fn ac_match_eligible(raw_typed : String, m : OmniMatchItem) -> Bool {
+  if m.category != "url" && m.category != "history" && m.category != "bookmark" {
+    return false
+  }
+  if m.category == "url" {
+    // Non-URL keyword input (e.g. "git"): Chromium classifies remote NAVSUGGEST rows
+    // as `category == "url"` (`zan_omnibox_policy.h`). Never let a non-URL keyword
+    // auto-promote a remote NAVSUGGEST into Row 0 inline Visit; genuine history,
+    // bookmarks, and open tabs still inline-complete normally.
+    if !ov_looks_like_url(strs::trim_space(raw_typed)) {
+      return false
+    }
+    // Skip synthetic Chromium URL-what-you-typed echoes (`category == "url"` whose fill literally
+    // equals bare host input `raw_typed`, e.g. `http://wiki/` for `"wiki"` or `http://docs.ex/` for `"docs.ex"`)
+    // so real open tabs/history/bookmarks win, while preserving genuine bookmarks/history/open tabs.
+    if ac_ascii_eq_ci(strs::trim_space(m.fill_into_edit), raw_typed) &&
+       ac_authority_end(raw_typed, 0) < 0 &&
+       ac_index_of_byte(raw_typed, 58, 0) < 0 {
+      return false
+    }
+  }
+  true
+}
+
 pub fn inline_ac_match(
   raw_typed : String,
   tabs : Array[TabItem],
@@ -488,16 +512,7 @@ pub fn inline_ac_match(
   // Strictly whitelist URL-bearing wire categories so camelCase searchSuggest/siteSearch/calc/action
   // never hijack URL inline completion.
   for m in matches {
-    if m.category != "url" && m.category != "history" && m.category != "bookmark" {
-      continue
-    }
-    // Skip synthetic Chromium URL-what-you-typed echoes (`category == "url"` whose fill literally
-    // equals bare host input `raw_typed`, e.g. `http://wiki/` for `"wiki"` or `http://docs.ex/` for `"docs.ex"`)
-    // so real open tabs/history/bookmarks win, while preserving genuine bookmarks/history/open tabs.
-    if m.category == "url" &&
-       ac_ascii_eq_ci(m.fill_into_edit.trim(), raw_typed) &&
-       ac_authority_end(raw_typed, 0) < 0 &&
-       ac_index_of_byte(raw_typed, 58, 0) < 0 {
+    if !ac_match_eligible(raw_typed, m) {
       continue
     }
     match ac_try_candidate(raw_typed, m.url, m.fill_into_edit) {
@@ -531,13 +546,7 @@ pub fn inline_ac_supports_nav_url(
     return false
   }
   for m in matches {
-    if m.category != "url" && m.category != "history" && m.category != "bookmark" {
-      continue
-    }
-    if m.category == "url" &&
-       ac_ascii_eq_ci(m.fill_into_edit.trim(), raw_typed) &&
-       ac_authority_end(raw_typed, 0) < 0 &&
-       ac_index_of_byte(raw_typed, 58, 0) < 0 {
+    if !ac_match_eligible(raw_typed, m) {
       continue
     }
     match ac_try_candidate(raw_typed, m.url, m.fill_into_edit) {

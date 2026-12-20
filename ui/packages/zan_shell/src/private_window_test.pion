@@ -184,7 +184,7 @@ test "private window entries: the foot's Create New opens a private window besid
   })
 }
 
-test "private window entries: the address panel finds both by private, incognito and window, runs them and closes" {
+test "private window entries: the address panel finds both by private and window (never internal action_id), runs them and closes" {
   with_zan_test_globals(fn() {
     let calls : Array[String] = []
     let store = SidebarStore::new(9109, fn(m, p) { calls.push(m + ":" + p) }, fn(_, _, _, _) { () })
@@ -200,7 +200,7 @@ test "private window entries: the address panel finds both by private, incognito
     let pk = proto::shortcut_shift_mod_label(mac, "N")
     let wk = proto::shortcut_mod_label(mac, "N")
     debug_assert(pw_omni_titles(store, "private") == ["New Private Window|" + pk], "private: \{pw_omni_titles(store, "private").join(" ; ")}")
-    debug_assert(pw_omni_titles(store, "incognito") == ["New Private Window|" + pk], "incognito: \{pw_omni_titles(store, "incognito").join(" ; ")}")
+    debug_assert(pw_omni_titles(store, "incognito").length() == 0, "internal action_id 'incognito' must not leak into command matching: \{pw_omni_titles(store, "incognito").join(" ; ")}")
     let win = pw_omni_titles(store, "window")
     debug_assert(win.contains("New Window|" + wk) && win.contains("New Private Window|" + pk), "window: \{win.join(" ; ")}")
     // Typed and chosen as the person does (Enter alone opens what was typed): Down to the command, Enter runs it and

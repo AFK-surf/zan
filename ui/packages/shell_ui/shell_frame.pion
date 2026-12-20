@@ -6994,6 +6994,18 @@ pub fn build_omnibox_palette(
             },
             fn(panel : view::View) -> Unit {
               let _ = panel
+              .keymap(view::Live::Is(view::Keymap::new([
+                view::Binding::{
+                  keys: [view::Stroke::{ code: ui::key_tab, mods: 0 }],
+                  action: "zan.omnibox.next",
+                  when: view::KeyWhen::In("OmniboxField"),
+                },
+                view::Binding::{
+                  keys: [view::Stroke::{ code: ui::key_tab, mods: ui::mod_shift_key }],
+                  action: "zan.omnibox.prev",
+                  when: view::KeyWhen::In("OmniboxField"),
+                },
+              ])))
               .on_key(fn(k : view::Key) -> Bool {
                 // Respect active IME composition: pass Arrow/Enter/Escape through to IME!
                 if model.omnibox_field.composing() {
@@ -7002,17 +7014,6 @@ pub fn build_omnibox_palette(
                 if k.code == ui::key_escape && k.mods == 0 && signals::untracked(model.omnibox_editing) {
                   emit(ShellIntent::OmniboxEscape)
                   focus_active_pane()
-                  return true
-                }
-                if !model.omnibox_field.focused() {
-                  return false
-                }
-                if k.code == proto::KEY_DOWN && k.mods == 0 && model.omnibox_suggest().open {
-                  emit(ShellIntent::OmniboxMoveSelection(1))
-                  return true
-                }
-                if k.code == proto::KEY_UP && k.mods == 0 && model.omnibox_suggest().open {
-                  emit(ShellIntent::OmniboxMoveSelection(-1))
                   return true
                 }
                 false
@@ -7025,7 +7026,46 @@ pub fn build_omnibox_palette(
               let _ = panel.box(fn(card : view::View) -> Unit {
                 let _ = card.gap(view::Live::Is(SP_0)).clips(view::Live::Is(true))
                 let _ = card.box(fn(edit_host : view::View) -> Unit {
-                  let _ = edit_host.rigid()
+                  let can_step = fn() -> Bool {
+                    !model.omnibox_field.composing() && model.omnibox_field.focused() && model.omnibox_suggest().open
+                  }
+                  let _ = edit_host
+                  .rigid()
+                  .key_context("OmniboxField")
+                  .on_action(
+                    "zan.omnibox.next",
+                    fn(_at : view::ActionAt) -> Bool {
+                      emit(ShellIntent::OmniboxMoveSelection(1))
+                      true
+                    },
+                    can=can_step,
+                  )
+                  .on_action(
+                    "zan.omnibox.prev",
+                    fn(_at : view::ActionAt) -> Bool {
+                      emit(ShellIntent::OmniboxMoveSelection(-1))
+                      true
+                    },
+                    can=can_step,
+                  )
+                  .on_key_first(fn(k : view::Key) -> Bool {
+                    if !can_step() {
+                      return false
+                    }
+                    let move_down = (k.code == proto::KEY_DOWN && k.mods == 0) ||
+                      (k.code == ui::key_of_char('n') && k.mods == ui::mod_ctrl)
+                    if move_down {
+                      emit(ShellIntent::OmniboxMoveSelection(1))
+                      return true
+                    }
+                    let move_up = (k.code == proto::KEY_UP && k.mods == 0) ||
+                      (k.code == ui::key_of_char('p') && k.mods == ui::mod_ctrl)
+                    if move_up {
+                      emit(ShellIntent::OmniboxMoveSelection(-1))
+                      return true
+                    }
+                    false
+                  })
                   shell_palette_field_row(
                     edit_host,
                     model.omnibox_field,
@@ -7081,7 +7121,7 @@ pub fn build_omnibox_palette(
                   )
                   let _ = shell_scroll_box(rows_wrap, scroll=list_scroll, dark_by=model.dark, fn(rows : view::View) -> Unit {
                     let g = ADDRESS_POPOVER_GUTTER
-                    let _ = rows.gap(view::Live::Is(SP_4)).padding(if anchored { (g, g, g, g) } else { (SP_16, SP_0, SP_16, SP_16) })
+                    let _ = rows.gap(view::Live::Is(SP_4)).padding(if anchored { (g, g, g, SP_12) } else { (SP_16, SP_0, SP_16, SP_16) })
                     rows.each(
                       fn() -> Array[ShellOmniboxRow] { palette_rows(model.omnibox_suggest().items) },
                       fn(r : ShellOmniboxRow) -> String { r.key },
@@ -7100,7 +7140,15 @@ pub fn build_omnibox_palette(
                         slot,
                         model,
                         PaletteRowSpec::{
-                          label: fn() { row_sig.get().title },
+                          label: fn() {
+                            let r = row_sig.get()
+                            match r.kind {
+                              proto::OmniSuggestCategory::Search
+                              | proto::OmniSuggestCategory::SiteSearch
+                              | proto::OmniSuggestCategory::SearchSuggest => "Search " + r.title
+                              _ => r.title
+                            }
+                          },
                           title: fn() { row_sig.get().title },
                           // (Zen's `Title — x.com/home`: the site and its path, no scheme or `www.`)
                           detail: fn() {

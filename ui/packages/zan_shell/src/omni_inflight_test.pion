@@ -47,7 +47,7 @@ test "omnibox in-flight query preserves display rows without collapsing, keeps s
     debug_assert(ov_omni_active_matches(store, "gitx").length() == 0, "ov_omni_active_matches stays strictly empty while seq2 is in flight")
     debug_assert(ov_omni_display_matches(store, "gitx").length() == 2, "ov_omni_display_matches keeps previous rows while seq2 is in flight")
     let inflight_items = tst_omni_items(store)
-    debug_assert(inflight_items.length() == 2 && inflight_items[0].title == "GitHub" && inflight_items[1].title == "GitLab", "dropdown rows must not collapse during in-flight query")
+    debug_assert(inflight_items.length() == 3 && inflight_items[0].title == "gitx" && inflight_items[1].title == "GitHub" && inflight_items[2].title == "GitLab", "Row 0 stays bound to latest draft while previous rows stay below without collapsing")
 
     // 4. Clearing input (`trimmed == ""`) clears display matches immediately even while req_seq > res_seq.
     debug_assert(ov_omni_display_matches(store, "").length() == 0, "empty trimmed query must immediately clear display matches")
