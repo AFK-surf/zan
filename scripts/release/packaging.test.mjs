@@ -1834,11 +1834,23 @@ test("pr-redlines.yml wires ZAN_ENGINE_FREEZE and check-pr-budget.sh enforces EN
     execFileSync("git", ["commit", "-q", "-m", "base"], { cwd: tmpRepo });
     const baseSha = execFileSync("git", ["rev-parse", "HEAD"], { cwd: tmpRepo, encoding: "utf8" }).trim();
 
-    const runBudget = (extraEnv = {}, extraArgs = []) =>
-      spawnSync("bash", [path.join(tmpRepo, "ui/scripts/check-pr-budget.sh"), "--require-base", ...extraArgs, baseSha], {
+    const runBudget = (extraEnv = {}, extraArgs = []) => {
+      const res = spawnSync("bash", [path.join(tmpRepo, "ui/scripts/check-pr-budget.sh"), "--require-base", ...extraArgs, baseSha], {
         encoding: "utf8",
+        timeout: 60_000,
         env: { ...process.env, CXX: stubCxx, ZAN_ENGINE_FREEZE: "", EVENT_NAME: "pull_request", ...extraEnv },
       });
+      const diag = `stdout:\n${res.stdout}\nstderr:\n${res.stderr}`;
+      assert.notEqual(
+        res.error?.code,
+        "ETIMEDOUT",
+        `check-pr-budget.sh timed out after 60000ms\n${diag}`,
+      );
+      assert.equal(res.error, undefined, `check-pr-budget.sh failed to spawn: ${res.error?.message}\n${diag}`);
+      assert.equal(res.signal, null, `check-pr-budget.sh terminated by signal ${res.signal}\n${diag}`);
+      assert.notEqual(res.status, null, `check-pr-budget.sh exited with null status\n${diag}`);
+      return res;
+    };
 
     const resetBase = () => execFileSync("git", ["reset", "--hard", "-q", baseSha], { cwd: tmpRepo });
 
@@ -1903,7 +1915,12 @@ test("pr-redlines.yml wires ZAN_ENGINE_FREEZE and check-pr-budget.sh enforces EN
     execFileSync("git", ["add", "engine-manifest.json"], { cwd: tmpRepo });
     execFileSync("git", ["commit", "-q", "-m", "piggyback engine-manifest.json"], { cwd: tmpRepo });
     const piggybackBlocked = runBudget({ ZAN_ENGINE_FREEZE: "0.5.11 release cut in progress", EVENT_NAME: "pull_request" });
-    assert.notEqual(piggybackBlocked.status, 0, "engine-manifest.json must not exempt ENGINE_INPUTS changes");
+    assert.equal(piggybackBlocked.status, 1, "engine-manifest.json must not exempt ENGINE_INPUTS changes");
+    assert.match(`${piggybackBlocked.stdout}\n${piggybackBlocked.stderr}`, /ZAN_ENGINE_FREEZE is active/);
+    assert.ok(
+      `${piggybackBlocked.stdout}\n${piggybackBlocked.stderr}`.includes("engine/overlay/chrome/browser/ui/zan/zan_switches.cc"),
+      "piggyback output must name engine/overlay/chrome/browser/ui/zan/zan_switches.cc",
+    );
 
     // (4) Pure ui/ change is allowed even while ZAN_ENGINE_FREEZE is active.
     resetBase();
@@ -1915,4 +1932,16 @@ test("pr-redlines.yml wires ZAN_ENGINE_FREEZE and check-pr-budget.sh enforces EN
   } finally {
     fs.rmSync(tmpRepo, { recursive: true, force: true });
   }
+});
+
+test("gcp-win-release.mjs runs chrome/browser/ui/zan:zan preflight with -k 0 before full chrome compile under pipefail", () => {
+  const src = fs.readFileSync(path.join(rootDir, "engine/scripts/gcp-win-release.mjs"), "utf8");
+  assert.match(src, /set -euo pipefail/, "gcp-win-release.mjs startup script must preserve pipefail");
+  const preflightCmd = "autoninja -C out/Release -k 0 chrome/browser/ui/zan:zan";
+  const fullCmd = "autoninja -C out/Release -k 0 chrome ";
+  const preflightIdx = src.indexOf(preflightCmd);
+  const fullIdx = src.indexOf(fullCmd);
+  assert.ok(preflightIdx >= 0, `gcp-win-release.mjs must run "${preflightCmd}"`);
+  assert.ok(fullIdx >= 0, `gcp-win-release.mjs must run "${fullCmd.trim()}"`);
+  assert.ok(preflightIdx < fullIdx, "chrome/browser/ui/zan:zan preflight must run before full chrome compile");
 });

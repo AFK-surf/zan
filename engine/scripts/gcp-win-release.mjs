@@ -409,6 +409,7 @@ gn check out/Release //chrome/browser/ui/zan:* > /tmp/gn_check.log 2>&1 || {
 }
 
 T0=$(date +%s)
+NINJA_STATUS="[%f/%t %es] " autoninja -C out/Release -k 0 chrome/browser/ui/zan:zan 2>&1 | tee /tmp/ninja_win_zan_preflight.log
 NINJA_STATUS="[%f/%t %es] " autoninja -C out/Release -k 0 chrome 2>&1 | tee /tmp/ninja_win_release.log
 T1=$(date +%s)
 COMPILE_SECS=$((T1 - T0))
