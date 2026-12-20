@@ -2636,6 +2636,24 @@ def run_mcv_v4_helper_probe(compiler: str, tmp_path: pathlib.Path):
         layout_start,
     )
     layout_backdrop_cpp = js[layout_start:layout_end]
+    empty_input_start = js.index(
+        "const bool host_hidden_by_route_d =",
+        js.index("const content::WebContents* active_wc ="),
+    )
+    empty_input_end = js.index(
+        "if (zan_state->empty_canvas) {",
+        empty_input_start,
+    )
+    layout_empty_input_cpp = js[empty_input_start:empty_input_end]
+    empty_start = js.index(
+        "const std::optional<zan::FrameThemeSpec> frame_theme =",
+        empty_input_end,
+    )
+    empty_end = js.index(
+        "layouts.child_layouts.emplace_back(\n          zan_state->empty_canvas.get()",
+        empty_start,
+    )
+    layout_empty_canvas_cpp = js[empty_start:empty_end]
 
     probe_src = f"""
 #define USE_AURA 1
@@ -2857,8 +2875,11 @@ struct ContentsContainerView {{
   ContentsWebView cw;
   gfx::RoundedCornersF last_corners;
   gfx::Rect bounds_{{8, 8, 1000, 800}};
+  bool visible_ = true;
   ContentsWebView* contents_view() {{ return &cw; }}
   const gfx::Rect& bounds() const {{ return bounds_; }}
+  bool GetVisible() const {{ return visible_; }}
+  void SetVisible(bool v) {{ visible_ = v; }}
   void SetRoundedCorners(const gfx::RoundedCornersF& r) {{ last_corners = r; }}
 }};
 
@@ -3182,12 +3203,24 @@ int main() {{
   //      (show_backdrop) MUST agree on frame_backdrop visibility across
   //      translucent light Space<->Paper swipes and opaque themes.
   {{
-    auto eval_proposed_backdrop = [&]() -> bool {{
+    auto eval_proposed_backdrop = [&](bool is_in_split = false,
+                                      bool drop_target_visible = false) -> bool {{
       auto* browser_view_ = &bv;
       auto* background_view_ = &bg;
-      const bool show_background = IsZanInsetActive(&bv);
+      const bool zan_inset = IsZanInsetActive(browser_view_);
+      const bool show_background =
+          drop_target_visible || is_in_split || zan_inset;
+      (void)show_background;
 {layout_backdrop_cpp}
       return show_backdrop;
+    }};
+    auto eval_proposed_empty_canvas = [&](bool is_in_split,
+                                          bool active_visible) -> bool {{
+      auto* browser_view_ = &bv;
+      const content::WebContents* active_wc = c0.contents_view()->web_contents();
+{layout_empty_input_cpp}
+{layout_empty_canvas_cpp}
+      return show_empty_canvas;
     }};
     // Translucent single-stop light Space <-> Paper bidirectional swipe:
     // BrowserView owns the translucent backdrop, so MultiContentsView's
@@ -3220,6 +3253,65 @@ int main() {{
     sync_now(false, false);
     check(!eval_proposed_backdrop() && !frame_backdrop_storage.GetVisible(),
           "Opaque untextured solid theme keeps frame_backdrop hidden in both layout and sync");
+
+    // 11c. Full 16-state SSOT matrix:
+    //      {{fullscreen: 0/1}} x {{split: 0/1}} x {{drop_target: 0/1}} x {{translucent: 0/1}}
+    //      (empty placeholder active + Paper theme + solid layer + active container visible).
+    //      Both frame_backdrop and empty_canvas MUST match 100% between
+    //      SyncZanInsetFrameVisuals and CalculateProposedLayout.
+    bg.layer()->textured = false;
+    c0.SetVisible(true);
+    zan::g_empty_placeholder_wc = &wc;
+    zan::g_host_hidden_by_route_d = false;
+    const zan::FrameThemeSpec translucent_paper = zan::MakeFrameThemeSpec(
+        236, 234, 228, true, false, 0.0, {{0xECEAE4}}, true, 0.45, 0.0);
+    int matrix_cases = 0;
+    for (bool fullscreen : {{false, true}}) {{
+      for (bool split : {{false, true}}) {{
+        for (bool drop_target : {{false, true}}) {{
+          for (bool translucent : {{false, true}}) {{
+            ++matrix_cases;
+            bv.widget_storage.fullscreen = fullscreen;
+            zan::g_space_theme = translucent ? translucent_paper : paper_theme;
+            sync_now(split, false);
+            const bool sync_backdrop = frame_backdrop_storage.GetVisible();
+            const bool layout_backdrop =
+                eval_proposed_backdrop(split, drop_target);
+            const bool sync_empty = empty_canvas_storage.GetVisible();
+            const bool layout_empty =
+                eval_proposed_empty_canvas(split, c0.GetVisible());
+            check(sync_backdrop == layout_backdrop,
+                  "16-state matrix: frame_backdrop visibility matches between sync and layout");
+            check(sync_empty == layout_empty,
+                  "16-state matrix: empty_canvas visibility matches between sync and layout");
+            if (translucent) {{
+              check(!sync_backdrop && !layout_backdrop &&
+                        !sync_empty && !layout_empty,
+                    "16-state matrix: translucent mode hides both frame_backdrop and empty_canvas");
+            }}
+            if (fullscreen) {{
+              check(!sync_backdrop && !layout_backdrop,
+                    "16-state matrix: fullscreen hides frame_backdrop even in split or drop_target");
+            }}
+            if (!fullscreen && !split && !translucent) {{
+              check(sync_backdrop && layout_backdrop &&
+                        sync_empty && layout_empty,
+                    "16-state matrix: non-fullscreen non-split opaque Paper shows both frame_backdrop and empty_canvas");
+            }}
+          }}
+        }}
+      }}
+    }}
+    check(matrix_cases == 16, "Full 16-state visibility matrix executed");
+    // Hidden active container also keeps empty_canvas hidden in both sync and layout.
+    bv.widget_storage.fullscreen = false;
+    zan::g_space_theme = paper_theme;
+    c0.SetVisible(false);
+    sync_now(false, false);
+    check(!empty_canvas_storage.GetVisible() &&
+              !eval_proposed_empty_canvas(false, c0.GetVisible()),
+          "Hidden active container keeps empty_canvas hidden in both sync and layout");
+    c0.SetVisible(true);
   }}
 
   zan::g_space_theme = std::nullopt;
