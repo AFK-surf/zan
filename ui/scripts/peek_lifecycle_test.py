@@ -144,16 +144,23 @@ enum KeyboardCode { VKEY_UNKNOWN = 0, VKEY_ESCAPE = 27, VKEY_O = 79, VKEY_W = 87
 constexpr int EF_NONE = 0;
 constexpr int EF_SHIFT_DOWN = 1 << 0;
 constexpr int EF_PLATFORM_ACCELERATOR = 1 << 1;
+constexpr int EF_IS_REPEAT = 1 << 2;
 struct Accelerator {
   KeyboardCode code = VKEY_UNKNOWN;
   int mods = EF_NONE;
-  bool repeat = false;
   Accelerator() = default;
-  Accelerator(KeyboardCode c, int m, bool r = false) : code(c), mods(m), repeat(r) {}
+  Accelerator(KeyboardCode c, int m, bool r = false)
+      : code(c), mods(m | (r ? EF_IS_REPEAT : 0)) {}
+  static int MaskOutKeyEventFlags(int flags) {
+    return flags & (EF_SHIFT_DOWN | EF_PLATFORM_ACCELERATOR);
+  }
   KeyboardCode key_code() const { return code; }
   int modifiers() const { return mods; }
-  bool IsRepeat() const { return repeat; }
-  bool operator==(const Accelerator& o) const { return code == o.code && mods == o.mods; }
+  bool IsRepeat() const { return (mods & EF_IS_REPEAT) != 0; }
+  bool operator==(const Accelerator& o) const {
+    return code == o.code &&
+           MaskOutKeyEventFlags(mods) == MaskOutKeyEventFlags(o.mods);
+  }
 };
 struct AcceleratorTarget {
   virtual ~AcceleratorTarget() = default;
@@ -166,7 +173,7 @@ struct AcceleratorManager {
 }  // namespace ui
 namespace blink {
 struct WebInputEvent {
-  enum class Type { kRawKeyDown, kKeyUp };
+  enum class Type { kRawKeyDown, kKeyDown, kKeyUp };
 };
 }  // namespace blink
 namespace input {
@@ -982,6 +989,30 @@ int main() {
               ui::Accelerator(ui::VKEY_ESCAPE, ui::EF_NONE)) &&
           !p.IsOpen(),
           "Esc on parent browser widget closes open Peek");
+
+    p.browser_widget_ = &browser;
+    page = Open(p, root, "KeyDownEsc", /*moves=*/false);
+    input::NativeWebKeyboardEvent repeat_raw_esc{
+        blink::WebInputEvent::Type::kRawKeyDown,
+        ui::Accelerator(ui::VKEY_ESCAPE, ui::EF_NONE, /*repeat=*/true)};
+    Check(p.PreHandleKeyboardEvent(page, repeat_raw_esc) ==
+              content::KeyboardEventProcessingResult::HANDLED &&
+          p.IsOpen(),
+          "auto-repeat kRawKeyDown Esc (with EF_IS_REPEAT in modifiers) is swallowed without closing");
+    input::NativeWebKeyboardEvent repeat_esc{
+        blink::WebInputEvent::Type::kKeyDown,
+        ui::Accelerator(ui::VKEY_ESCAPE, ui::EF_NONE, /*repeat=*/true)};
+    Check(p.PreHandleKeyboardEvent(page, repeat_esc) ==
+              content::KeyboardEventProcessingResult::HANDLED &&
+          p.IsOpen(),
+          "auto-repeat kKeyDown Esc is swallowed without closing");
+    input::NativeWebKeyboardEvent keydown_esc{
+        blink::WebInputEvent::Type::kKeyDown,
+        ui::Accelerator(ui::VKEY_ESCAPE, ui::EF_NONE)};
+    Check(p.PreHandleKeyboardEvent(page, keydown_esc) ==
+              content::KeyboardEventProcessingResult::HANDLED &&
+          !p.IsOpen(),
+          "PreHandleKeyboardEvent intercepts kKeyDown Esc and closes Peek");
   }
   std::printf("peek_lifecycle_test (life): PASS\n");
   return 0;

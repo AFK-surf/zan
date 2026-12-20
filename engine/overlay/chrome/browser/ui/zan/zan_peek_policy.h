@@ -70,6 +70,10 @@ struct PeekNavigation {
   bool inserting_contents;
   bool post;
   bool service_worker;
+  bool opener_suppressed = false;
+  bool form_submission = false;
+  bool has_popup_features = false;
+  bool from_primary_main_frame = true;
 };
 
 enum class PinnedAutoPeekDisposition {
@@ -119,7 +123,11 @@ class PeekIntentTracker {
 
   bool Claim(const PeekNavigation& nav, int64_t now_us, bool active) {
     if (!nav.new_window || !nav.renderer_link || nav.context_menu ||
-        nav.inserting_contents || nav.service_worker) {
+        nav.form_submission || nav.has_popup_features || nav.service_worker) {
+      return false;
+    }
+    if (nav.inserting_contents &&
+        (!nav.opener_suppressed || !nav.from_primary_main_frame)) {
       return false;
     }
     const int64_t press = armed_at_;

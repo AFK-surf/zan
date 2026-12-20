@@ -143,6 +143,30 @@ void TestIntent() {
     PeekNavigation form_post{"https", true, true, true, false, false, true, false};
     Check(!tracker.Claim(form_post, 101, true),
           "POST link navigation is rejected");
+
+    // 5) Opener-suppressed CreateNewWindow insertion (SPA window.open(..., "_blank",
+    //    "noopener") or target="_blank" routed via AddNewContents) with Shift+Click:
+    //    accepted into Peek when !form_submission && !has_popup_features.
+    tracker.OnInput(100, event);
+    PeekNavigation blank_noopener{"https", true, true, true, false, true, false, false,
+                                  /*opener_suppressed=*/true,
+                                  /*form_submission=*/false,
+                                  /*has_popup_features=*/false};
+    Check(tracker.Claim(blank_noopener, 101, true),
+          "Shift+Click opener-suppressed CreateNewWindow insertion enters Peek");
+
+    // Opener-bearing, form-submission, popup-featured, or subframe insertions
+    // stay rejected without stealing the pending Shift+Click arm.
+    for (auto bad : {
+             PeekNavigation{"https", true, true, true, false, true, false, false, false, false, false, true},
+             PeekNavigation{"https", true, true, true, false, true, false, false, true, true, false, true},
+             PeekNavigation{"https", true, true, true, false, true, false, false, true, false, true, true},
+             PeekNavigation{"https", true, true, true, false, true, false, false, true, false, false, false},
+         }) {
+      tracker.OnInput(100, event);
+      Check(!tracker.Claim(bad, 101, true) && tracker.Claim(kLink, 102, true),
+            "opener-bearing/form/popup/subframe insertion rejected without stealing arm");
+    }
   }
 }
 
