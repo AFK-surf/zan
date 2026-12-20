@@ -6224,7 +6224,8 @@ test "PR #155 - per-surface dark_by isolates dark overlay card from light sideba
     debug_assert(lg::is_dark(), "clicking Theme: System when host omitted darkMode must preserve global lg::is_dark()==true")
     t_sys.dispose()
 
-    // R3 P3: Dark Tab Search 24x24 site icon plate stays dark (0xC7C7CCFF) when global lg::is_dark() flips false.
+    // A site's icon is drawn bare (as Arc draws it): no 24x24 plate under the Tab Search row's icon, dark or white,
+    // whichever way the global lg::is_dark() flips.
     shell_ui::shell_site_icon_put_scoped("p:plate", "plate.test", "h-plate-155", "png1".to_bytes())
     let ts_store = SidebarStore::new(107, fn(_, _) { () }, fn(_, _, _, _) { () })
     ts_store.apply_snapshot(parse_snapshot_json(
@@ -6244,7 +6245,7 @@ test "PR #155 - per-surface dark_by isolates dark overlay card from light sideba
         if col == 0xFFFFFFFFL { ts_white_plate += 1 }
       }
     }
-    debug_assert(ts_dark_plate >= 1 && ts_white_plate == 0, "dark Tab Search 24x24 favicon plate must stay dark 0xC7C7CCFF (dark=\{ts_dark_plate}, white=\{ts_white_plate})")
+    debug_assert(ts_dark_plate == 0 && ts_white_plate == 0, "a site's icon draws no plate under it (dark=\{ts_dark_plate}, white=\{ts_white_plate})")
     t_ts.dispose()
 
     // R4 P2: Omitted darkMode on a light window -> clicking Theme: Dark then Theme: System MUST release the manual override and restore light!
