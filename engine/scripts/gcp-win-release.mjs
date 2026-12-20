@@ -50,6 +50,46 @@ export function inferPrevWinEngineVersion(prevZip) {
   return m ? m[1] : "";
 }
 
+export function formatReuseDiskCommand(opts, diskName) {
+  const quote = (value) => {
+    const str = String(value);
+    if (/^[A-Za-z0-9_./:=+-]+$/.test(str)) return str;
+    return `'${str.replace(/'/g, "'\\''")}'`;
+  };
+  const parts = ["node", "engine/scripts/gcp-win-release.mjs"];
+  if (opts.configPath) {
+    parts.push("--config", opts.configPath);
+  }
+  if (opts.engineVersion) {
+    parts.push("--engine-version", opts.engineVersion);
+  }
+  if (opts.ref && opts.ref !== "HEAD") {
+    parts.push("--ref", opts.ref);
+  }
+  const defaultOutDir = opts.repoDir ? path.resolve(opts.repoDir, "dist", "engine-host") : "";
+  if (opts.outDir && (!defaultOutDir || path.resolve(opts.outDir) !== defaultOutDir)) {
+    parts.push("--out-dir", opts.outDir);
+  }
+  if (opts.prevZip) {
+    parts.push("--prev-zip", opts.prevZip);
+  }
+  if (opts.prevEngineVersion) {
+    parts.push("--prev-engine-version", opts.prevEngineVersion);
+  }
+  const defaultDeadline = opts.config?.maxRunMinutes || 40;
+  if (opts.deadlineMinutes && opts.deadlineMinutes !== defaultDeadline) {
+    parts.push("--deadline-minutes", String(opts.deadlineMinutes));
+  }
+  if (opts.uploadR2) {
+    parts.push("--upload-r2");
+  }
+  if (opts.keepDiskOnFailure) {
+    parts.push("--keep-disk-on-failure");
+  }
+  parts.push("--reuse-disk", diskName);
+  return parts.map(quote).join(" ");
+}
+
 export function loadReleaseConfig(repoDir, configPath = "") {
   const p = configPath ? path.resolve(configPath) : path.join(repoDir, "engine", "gcp", "win-release.json");
   const cfg = JSON.parse(fs.readFileSync(p, "utf8"));
@@ -155,6 +195,7 @@ export function parseReleaseArgs(
 
   return {
     repoDir,
+    configPath: flags.config ? path.resolve(flags.config) : "",
     config,
     r2BaseUrl,
     engineVersion,
@@ -566,7 +607,7 @@ export function cleanupGcpResources(opts, { run = execFileSync, log = console.lo
     }
   }
   if (preserveDisk) {
-    const reuseCmd = `node engine/scripts/gcp-win-release.mjs --reuse-disk ${diskName}`;
+    const reuseCmd = formatReuseDiskCommand(opts, diskName);
     const cleanupCmd = opts.reuseDisk
       ? `node engine/scripts/gcp-win-release.mjs --cleanup --run-id ${names.safeId} --reuse-disk ${diskName}`
       : `node engine/scripts/gcp-win-release.mjs --cleanup --run-id ${names.safeId}`;

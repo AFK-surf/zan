@@ -8,6 +8,7 @@ import { readPatchSurface } from "./build-mac-host.mjs";
 import {
   cleanupGcpResources,
   finalizeWinHostArtifacts,
+  formatReuseDiskCommand,
   inferPrevWinEngineVersion,
   loadReleaseConfig,
   parseReleaseArgs,
@@ -780,4 +781,68 @@ test("--reuse-disk without --keep-disk-on-failure preserves disk on describe/sto
     false,
     "pre-disk failure must not report [KEPT DISK] in gcp-audit.txt",
   );
+});
+
+test("formatReuseDiskCommand preserves all non-default invocation options and cleanupGcpResources logs it", (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "zan-gcp-reuse-cmd-test-"));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+
+  const customOut = path.join(tmp, "out dir");
+  const customConfig = path.join(repoDir, "engine", "gcp", "win-release.json");
+  const fullOpts = parseReleaseArgs(
+    [
+      "--config",
+      customConfig,
+      "--engine-version",
+      "0.5.11-m159.0.8154.113",
+      "--ref",
+      "0123456789abcdef0123456789abcdef01234567",
+      "--run-id",
+      "orig-run-1",
+      "--out-dir",
+      customOut,
+      "--prev-zip",
+      "https://engine.zan.bz/0.5.10-m159.0.8154.113/zan-engine-0.5.10-m159.0.8154.113-win32-x64.zip",
+      "--prev-engine-version",
+      "0.5.10-m159.0.8154.113",
+      "--deadline-minutes",
+      "17",
+      "--upload-r2",
+      "--keep-disk-on-failure",
+    ],
+    { repoDir },
+  );
+
+  const cmd = formatReuseDiskCommand(fullOpts, "zan-win-orig-run-1-boot");
+  assert.ok(cmd.startsWith("node engine/scripts/gcp-win-release.mjs "));
+  assert.ok(cmd.includes(`--config ${customConfig}`));
+  assert.ok(cmd.includes("--engine-version 0.5.11-m159.0.8154.113"));
+  assert.ok(cmd.includes("--ref 0123456789abcdef0123456789abcdef01234567"));
+  assert.ok(cmd.includes(`--out-dir '${customOut}'`), "paths with spaces must be shell-quoted");
+  assert.ok(
+    cmd.includes("--prev-zip https://engine.zan.bz/0.5.10-m159.0.8154.113/zan-engine-0.5.10-m159.0.8154.113-win32-x64.zip"),
+  );
+  assert.ok(cmd.includes("--prev-engine-version 0.5.10-m159.0.8154.113"));
+  assert.ok(cmd.includes("--deadline-minutes 17"));
+  assert.ok(cmd.includes("--upload-r2"));
+  assert.ok(cmd.includes("--keep-disk-on-failure"));
+  assert.ok(cmd.includes("--reuse-disk zan-win-orig-run-1-boot"));
+  assert.equal(cmd.includes("--run-id"), false, "reuse command must not pin the failed run-id");
+
+  // Default options omit default-valued flags while still preserving --engine-version and --reuse-disk.
+  const defaultOpts = parseReleaseArgs([], { repoDir, nowSec: () => 1700000000 });
+  const defaultCmd = formatReuseDiskCommand(defaultOpts, "zan-win-rel-1700000000-boot");
+  assert.equal(
+    defaultCmd,
+    `node engine/scripts/gcp-win-release.mjs --engine-version ${defaultOpts.engineVersion} --reuse-disk zan-win-rel-1700000000-boot`,
+  );
+
+  // cleanupGcpResources with keepDisk=true writes the full reuse command into gcp-audit.txt.
+  const res = cleanupGcpResources(fullOpts, {
+    run: () => "",
+    log: () => {},
+    sleep: () => {},
+    keepDisk: true,
+  });
+  assert.ok(res.auditText.includes(`reuse: ${cmd}`), `expected gcp-audit.txt to contain full reuse command:\n${res.auditText}`);
 });

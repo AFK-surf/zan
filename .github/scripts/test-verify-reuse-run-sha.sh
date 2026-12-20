@@ -193,6 +193,8 @@ required_snippets = [
     'git show "${ARTIFACT_SHA}:engine-manifest.json"',
     '--engine-manifest "${MANIFEST_PATH}"',
     'ARTIFACT_SHA: ${{ steps.reuse.outputs.artifact_sha || github.sha }}',
+    '      publish_release:\n        description: "Publish release artifacts to R2 & create/verify Git tag v<version>"\n        type: boolean\n        default: false\n',
+    'dispatch from --ref main',
 ]
 for snippet in required_snippets:
     if snippet not in text:
