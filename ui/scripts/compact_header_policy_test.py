@@ -214,82 +214,35 @@ int main() {
   check(ComputeCompactSlideOffsetY(false, 38) == -38.0f, "Hidden slide offset is -height");
   check(ComputeCompactSlideOffsetY(false, 0) == 0.0f, "Zero height slide offset is 0");
 
-  // 8. Corner-scoped hover reveal & keep-open rect (LTR/RTL, collapsed & right sidebar)
+  // 8. Full-bar top-edge exit reveal (fast upward flicks past the 8 DIP bezel)
   const CompactHeaderRect full_bar{0, 1, 1280, 32};
-  const CompactHeaderRect ltr_cap{1142, 1, 138, 32};
-  const CompactHeaderRect rtl_cap{0, 1, 138, 32};
-  const CompactHeaderRect ltr_hover =
-      ComputeCompactHeaderHoverRect(full_bar, ltr_cap);
-  check(ltr_hover.x == 1142 - kZanCompactCaptionHoverPaddingDip &&
-            ltr_hover.right() == 1280 && ltr_hover.y == 1 && ltr_hover.height == 32,
-        "LTR collapsed sidebar narrows hover rect to top-right caption corner + padding");
-  check(!ShouldRevealCompactHeaderOnMouseHover(4, 1, 1, ltr_hover, false),
-        "LTR top-left sidebar reveal corner must not reveal compact header");
-  check(!ShouldRevealCompactHeaderOnMouseHover(600, 1, 1, ltr_hover, false),
-        "LTR top-center webpage navbar must not reveal compact header");
-  check(!ShouldRevealCompactHeaderOnMouseHover(ltr_hover.x - 1, 1, 1, ltr_hover, false),
-        "1 DIP left of LTR caption corner padding must not reveal compact header");
-  check(ShouldRevealCompactHeaderOnMouseHover(ltr_hover.x, 1, 1, ltr_hover, false) &&
-            ShouldRevealCompactHeaderOnMouseHover(1210, 0, 1, ltr_hover, false) &&
-            ShouldRevealCompactHeaderOnMouseHover(1279, 7, 1, ltr_hover, false),
-        "LTR caption corner + padding reveals across restored top bezel");
-  check(!ShouldKeepCompactHeaderOpen({4, 16, 1, ltr_hover, 8, false}) &&
-            !ShouldKeepCompactHeaderOpen({600, 16, 1, ltr_hover, 8, false}) &&
-            !ShouldKeepCompactHeaderOpen({ltr_hover.x - 1, 16, 1, ltr_hover, 8, false}),
-        "LTR moving left out of caption corner must not keep compact header open");
-  check(ShouldKeepCompactHeaderOpen({ltr_hover.x, 16, 1, ltr_hover, 8, false}) &&
-            ShouldKeepCompactHeaderOpen({1210, 41, 1, ltr_hover, 8, false}),
-        "LTR cursor inside caption corner + hysteresis keeps compact header open");
-  check(ShouldKeepCompactHeaderOpen({1100, 120, 1, ltr_hover, 8, true}),
-        "LTR Win11 Snap Layouts keep-open still works with narrowed hover rect");
-
-  // RTL collapsed sidebar: caption buttons at top-left [0, 138) -> hover [0, 138 + pad)
-  const CompactHeaderRect rtl_hover =
-      ComputeCompactHeaderHoverRect(full_bar, rtl_cap);
-  check(rtl_hover.x == 0 &&
-            rtl_hover.right() == 138 + kZanCompactCaptionHoverPaddingDip &&
-            rtl_hover.y == 1 && rtl_hover.height == 32,
-        "RTL collapsed sidebar narrows hover rect to top-left caption corner + padding");
-  check(!ShouldRevealCompactHeaderOnMouseHover(1275, 1, 1, rtl_hover, false) &&
-            !ShouldRevealCompactHeaderOnMouseHover(600, 1, 1, rtl_hover, false) &&
-            !ShouldRevealCompactHeaderOnMouseHover(rtl_hover.right(), 1, 1, rtl_hover, false),
-        "RTL top-right and top-center must not reveal compact header");
-  check(ShouldRevealCompactHeaderOnMouseHover(0, 1, 1, rtl_hover, false) &&
-            ShouldRevealCompactHeaderOnMouseHover(rtl_hover.right() - 1, 1, 1, rtl_hover, false),
-        "RTL top-left caption corner + padding reveals compact header");
-  check(!ShouldKeepCompactHeaderOpen({600, 16, 1, rtl_hover, 8, false}) &&
-            ShouldKeepCompactHeaderOpen({180, 120, 1, rtl_hover, 8, true}),
-        "RTL outside corner closes while Snap Layouts stays open");
-
-  // Right sidebar (LTR & RTL): bar spans full width, hover still narrows to caption corner.
-  const CompactHeaderRect ltr_right_hover = ComputeCompactHeaderHoverRect(
-      MirrorCompactHeaderRect(ltr_right, 1280, false), ltr_cap);
-  check(ltr_right_hover.x == ltr_hover.x && ltr_right_hover.right() == 1280,
-        "Right sidebar LTR narrows hover rect to top-right caption corner");
-  const CompactHeaderRect rtl_right_hover = ComputeCompactHeaderHoverRect(
-      MirrorCompactHeaderRect(rtl_right, 1280, true), rtl_cap);
-  check(rtl_right_hover.x == 0 && rtl_right_hover.right() == rtl_hover.right(),
-        "Right sidebar RTL narrows hover rect to top-left caption corner");
-
-  // Narrow window clamps hover rect to bar_rect so it never crosses into a docked sidebar.
-  const CompactHeaderRect narrow_bar{240, 1, 100, 32};
-  const CompactHeaderRect narrow_cap{202, 1, 138, 32};
-  const CompactHeaderRect narrow_hover =
-      ComputeCompactHeaderHoverRect(narrow_bar, narrow_cap);
-  check(narrow_hover.x == 240 && narrow_hover.right() == 340,
-        "Narrow window clamps caption hover rect to bar_rect");
-
-  // Full-bar mode and empty-caption fallback keep bar_rect unchanged.
-  const CompactHeaderRect full_mode_hover =
-      ComputeCompactHeaderHoverRect(bar, cap_btns, /*use_full_bar=*/true);
-  check(full_mode_hover.x == bar.x && full_mode_hover.width == bar.width,
-        "Full-bar mode preserves full bar_rect");
-  const CompactHeaderRect empty_cap_hover =
-      ComputeCompactHeaderHoverRect(bar, CompactHeaderRect{});
-  check(empty_cap_hover.x == bar.x && empty_cap_hover.width == bar.width,
-        "Empty caption rect falls back to bar_rect");
-  check(ComputeCompactHeaderHoverRect(CompactHeaderRect{}, ltr_cap).IsEmpty(),
-        "Empty bar_rect stays empty");
+  for (int top : {0, 1, 8}) {
+    const int edge = top == 8 ? 8 : 0;
+    const CompactHeaderRect b{240, top, 1040, 32};
+    check(ShouldRevealCompactHeaderOnMouseExit(600, edge, top, b, false, true),
+          "Top-center exit at bezel edge reveals full bar");
+    check(ShouldRevealCompactHeaderOnMouseExit(600, edge - kZanCompactTopExitOuterSlopDip, top, b, false, true),
+          "Fast upward exit within 2 DIP top outer slop reveals full bar");
+    check(ShouldRevealCompactHeaderOnMouseExit(600, edge + kPageFrameInsetDip - 1, top, b, false, true),
+          "Exit inside 8 DIP bezel reveals full bar");
+    check(!ShouldRevealCompactHeaderOnMouseExit(600, edge - kZanCompactTopExitOuterSlopDip - 1, top, b, false, true),
+          "Cursor beyond 2 DIP outer slop (e.g. moved up to desktop/other app) does not reveal");
+    check(!ShouldRevealCompactHeaderOnMouseExit(600, edge + kPageFrameInsetDip, top, b, false, true),
+          "Exit below bezel does not reveal");
+    check(!ShouldRevealCompactHeaderOnMouseExit(239, edge, top, b, false, true) &&
+              !ShouldRevealCompactHeaderOnMouseExit(1280, edge, top, b, false, true),
+          "Exit outside bar horizontal span does not reveal");
+    check(!ShouldRevealCompactHeaderOnMouseExit(600, edge, top, b, true, true),
+          "Dragging exit never reveals");
+    check(!ShouldRevealCompactHeaderOnMouseExit(600, edge, top, b, false, false),
+          "Inactive window exit never reveals");
+  }
+  check(ShouldRevealCompactHeaderOnMouseHover(4, 1, 1, full_bar, false) &&
+            ShouldRevealCompactHeaderOnMouseHover(600, 1, 1, full_bar, false) &&
+            ShouldRevealCompactHeaderOnMouseHover(1210, 1, 1, full_bar, false),
+        "Collapsed sidebar full-bar hover reveals across top-left, top-center, and top-right");
+  check(!ShouldRevealCompactHeaderOnMouseExit(600, 0, 1, CompactHeaderRect{}, false, true),
+        "Empty bar_rect never reveals on exit");
 
   std::printf("COMPACT_HEADER_POLICY_PASS checks=%d\n", g_checks);
   return 0;
@@ -365,8 +318,17 @@ struct POINT {{ int x = 0; int y = 0; }};
 static POINT g_win32_cursor{{0, 0}};
 static HWND g_win32_over_hwnd = nullptr;
 static HWND g_win32_self_hwnd = reinterpret_cast<HWND>(0x1000);
+static bool g_win32_use_client_coords = false;
+static POINT g_win32_client_origin_px{{0, 0}};
+static float g_win32_hwnd_scale = 1.0f;
 
 static bool GetCursorPos(POINT* p) {{ *p = g_win32_cursor; return true; }}
+static bool ScreenToClient(HWND h, POINT* p) {{
+  if (!g_win32_use_client_coords || h != g_win32_self_hwnd) return false;
+  p->x -= g_win32_client_origin_px.x;
+  p->y -= g_win32_client_origin_px.y;
+  return true;
+}}
 static HWND WindowFromPoint(POINT) {{ return g_win32_over_hwnd; }}
 static HWND g_ntp_child = reinterpret_cast<HWND>(0x2000);
 static HWND GetAncestor(HWND h, int flag) {{
@@ -527,13 +489,26 @@ struct Screen {{
   static Screen* Get() {{ static Screen s; return &s; }}
   gfx::Point GetCursorScreenPoint() const {{ return cursor; }}
 }};
+namespace win {{
+struct ScreenWin {{
+  gfx::Point ClientToDIPPoint(HWND, const gfx::Point& client_px) const {{
+    return gfx::Point(
+        static_cast<int>(std::floor(client_px.x() / g_win32_hwnd_scale)),
+        static_cast<int>(std::floor(client_px.y() / g_win32_hwnd_scale)));
+  }}
+}};
+static ScreenWin* GetScreenWin() {{ static ScreenWin sw; return &sw; }}
+}}  // namespace win
 }}  // namespace display
 
 namespace views {{
 struct View;
 struct Widget {{
   bool button_down = false;
+  bool active = true;
   bool IsMouseButtonDown() const {{ return button_down; }}
+  bool IsActive() const {{ return active; }}
+  bool ShouldPaintAsActive() const {{ return active; }}
   View* root_view = nullptr;
   View* GetRootView() const {{ return root_view; }}
 }};
@@ -587,6 +562,7 @@ struct View : EventGate {{
     return nullptr;
   }}
   static void ConvertPointFromScreen(const void*, gfx::Point*) {{}}
+  static void ConvertPointFromWidget(const void*, gfx::Point*) {{}}
   static void ConvertPointToTarget(const void*, const CaptionButtons* dst, gfx::Point* p) {{
     *p = gfx::Point(p->x() - dst->b.x(), p->y() - dst->b.y());
   }}
@@ -978,76 +954,103 @@ int main() {{
         const int first = top == 8 ? 8 : 0;
         const int last = top == 8 ? 15 : 7;
         frame.cap_btns_storage.b = {{1142, top, 138, 32}};
-        // LTR: sidebar collapsed -> bar spans [0, 1280), hover narrows to [1126, 1280).
-        base::i18n::g_is_rtl = false;
-        for (int left : {{0, 240}}) {{
-          frame.bar_bounds = {{left, top, 1280 - left, 32}};
-          const int hot_left = 1142 - zan::kZanCompactCaptionHoverPaddingDip;
+        for (bool rtl : {{false, true}}) {{
+          base::i18n::g_is_rtl = rtl;
+          frame.bar_bounds = {{240, top, 1040, 32}};
+          const int left = rtl ? 0 : 240;
           for (int y = first - 1; y <= last + 1; ++y) {{
-            check(reveal(1210, y) == (first <= y && y <= last),
-                  "Enter and move over LTR caption corner cover the bezel");
-            check(!reveal(4, y), "LTR top-left corner never reveals compact header");
-            check(!reveal(600, y), "LTR top-center navbar never reveals compact header");
+            check(reveal(600, y) == (first <= y && y <= last),
+                  "Enter and move over top-center cover the full-bar bezel");
+            check(reveal(rtl ? 50 : 1210, y) == (first <= y && y <= last),
+                  "Enter and move over caption corner cover the bezel");
           }}
-          check(!reveal(hot_left - 1, last) && reveal(hot_left, last) &&
-                    reveal(1279, last) && !reveal(1280, last),
-                "LTR reveal respects narrowed caption-corner visual edges");
+          check(!reveal(left - 1, last) && reveal(left, last) &&
+                    reveal(left + 1039, last) && !reveal(left + 1040, last),
+                "Reveal respects both full-bar visual edges");
           for (int flag : {{ui::EF_LEFT_MOUSE_BUTTON, ui::EF_RIGHT_MOUSE_BUTTON,
                            ui::EF_MIDDLE_MOUSE_BUTTON}}) {{
-            check(!reveal(1210, first, flag), "Event button suppresses reveal");
+            check(!reveal(600, first, flag), "Event button suppresses reveal");
           }}
-          check(!reveal(1210, last, 0, true), "Widget button suppresses reveal");
+          check(!reveal(600, last, 0, true), "Widget button suppresses reveal");
         }}
-        // RTL: caption buttons mirror visually to [0, 138) -> hover narrows to [0, 154).
-        base::i18n::g_is_rtl = true;
-        frame.bar_bounds = {{0, top, 1280, 32}};
-        const int rtl_hot_right = 138 + zan::kZanCompactCaptionHoverPaddingDip;
-        for (int y = first - 1; y <= last + 1; ++y) {{
-          check(reveal(50, y) == (first <= y && y <= last),
-                "Enter and move over RTL top-left caption corner cover the bezel");
-          check(!reveal(1275, y), "RTL top-right corner never reveals compact header");
-          check(!reveal(600, y), "RTL top-center navbar never reveals compact header");
-        }}
-        check(!reveal(-1, last) && reveal(0, last) &&
-                  reveal(rtl_hot_right - 1, last) && !reveal(rtl_hot_right, last),
-              "RTL reveal respects narrowed caption-corner visual edges");
         base::i18n::g_is_rtl = false;
       }}
-      // Moving left out of LTR caption corner while revealed arms hide timer and hides.
-      frame.bar_bounds = {{0, 1, 1280, 32}};
+      // Moving across full bar while revealed keeps header open; leaving horizontally hides.
+      frame.bar_bounds = {{240, 1, 1040, 32}};
       frame.cap_btns_storage.b = {{1142, 1, 138, 32}};
       frame.zan_compact_revealed_ = false;
+      frame.widget_storage.button_down = false;
       frame.hide_calls = 0;
-      mon.OnEvent(ui::LocatedEvent(type, {{1210, 2}}));
-      check(frame.zan_compact_revealed_, "Corner hover reveals compact header");
-      mon.OnEvent(ui::LocatedEvent(ui::EventType::kMouseMoved, {{1130, 16}}));
-      check(!mon.hide_timer_.IsRunning(), "Staying in padded corner keeps header open");
-      mon.OnEvent(ui::LocatedEvent(ui::EventType::kMouseMoved, {{600, 16}}));
-      check(mon.hide_timer_.IsRunning(), "Moving left to webpage navbar arms hide timer");
-      display::Screen::Get()->cursor = {{600, 16}};
+      mon.OnEvent(ui::LocatedEvent(type, {{600, 2}}));
+      check(frame.zan_compact_revealed_, "Top-center hover reveals compact header");
+      mon.OnEvent(ui::LocatedEvent(ui::EventType::kMouseMoved, {{260, 16}}));
+      check(!mon.hide_timer_.IsRunning(), "Staying anywhere in full bar keeps header open");
+      mon.OnEvent(ui::LocatedEvent(ui::EventType::kMouseMoved, {{200, 16}}));
+      check(mon.hide_timer_.IsRunning(), "Moving left into sidebar arms hide timer");
+      display::Screen::Get()->cursor = {{200, 16}};
       mon.hide_timer_.Fire();
       check(!frame.zan_compact_revealed_ && frame.hide_calls == 1,
-            "Header hides after leaving caption corner horizontally");
-      // Top-left 1 DIP resize edge (y=0) must not keep header open either.
+            "Header hides after leaving full bar into sidebar");
+      // Fast upward flick producing kMouseExited directly at top edge reveals header.
       frame.zan_compact_revealed_ = false;
-      mon.OnEvent(ui::LocatedEvent(type, {{1210, 2}}));
-      check(frame.zan_compact_revealed_, "Corner hover re-reveals compact header");
-      display::Screen::Get()->cursor = {{4, 0}};
-      check(!mon.EvaluateLiveCursorShouldKeepOpen(),
-            "Top-left exposed resize edge does not keep compact header open");
-      // RTL horizontal exit to the right hides the header.
-      base::i18n::g_is_rtl = true;
+      frame.widget_storage.active = true;
+      frame.widget_storage.button_down = false;
+      display::Screen::Get()->cursor = {{600, -1}};
+      mon.OnEvent(ui::LocatedEvent(ui::EventType::kMouseExited, {{600, -1}}));
+      check(frame.zan_compact_revealed_,
+            "Fast upward exit at top resize edge reveals compact header");
+      // Moving far above window (y=-30) on kMouseExited does NOT falsely reveal.
+      frame.zan_compact_revealed_ = false;
+      display::Screen::Get()->cursor = {{600, -30}};
+      mon.OnEvent(ui::LocatedEvent(ui::EventType::kMouseExited, {{600, -30}}));
+      check(!frame.zan_compact_revealed_,
+            "Exit far above window does not reveal compact header");
+      // Inactive window must NOT reveal on kMouseEntered, kMouseMoved, or kMouseExited.
+      frame.zan_compact_revealed_ = false;
+      frame.widget_storage.active = false;
+      display::Screen::Get()->cursor = {{600, 0}};
+      mon.OnEvent(ui::LocatedEvent(type, {{600, 2}}));
+      check(!frame.zan_compact_revealed_,
+            "Inactive window does not reveal on hover enter/move");
+      mon.OnEvent(ui::LocatedEvent(ui::EventType::kMouseExited, {{600, 0}}));
+      check(!frame.zan_compact_revealed_,
+            "Inactive window does not reveal on top-edge exit");
+      frame.widget_storage.active = true;
+
+      // Mixed-DPI multi-monitor regression (left 100%, right 200% top-aligned):
+      // restored window at (1000, 200)px, width 1300px, scale 1.0. Moving cursor
+      // sideways outside the right edge to (2302, 410)px yields a bogus right-
+      // monitor screen DIP of (1111, 5) that would falsely hit the full-width bar.
+      // GetLiveCursorInFrame converts via ScreenToClient + ClientToDIPPoint(hwnd)
+      // to (1302, 210) DIP -> neither reveals on exit nor locks open in poll.
+      frame.bar_bounds = {{0, 1, 1300, 32}};
       frame.zan_compact_revealed_ = false;
       frame.hide_calls = 0;
-      mon.OnEvent(ui::LocatedEvent(type, {{50, 2}}));
-      check(frame.zan_compact_revealed_, "RTL top-left corner hover reveals compact header");
-      mon.OnEvent(ui::LocatedEvent(ui::EventType::kMouseMoved, {{600, 16}}));
-      check(mon.hide_timer_.IsRunning(), "RTL moving right out of corner arms hide timer");
-      display::Screen::Get()->cursor = {{600, 16}};
+      g_win32_use_client_coords = true;
+      g_win32_client_origin_px = {{1000, 200}};
+      g_win32_hwnd_scale = 1.0f;
+      g_win32_cursor = {{2302, 410}};
+      g_win32_over_hwnd = reinterpret_cast<HWND>(0x9999);
+      display::Screen::Get()->cursor = {{1111, 5}};  // poisoned cross-DPI screen DIP
+      mon.OnEvent(ui::LocatedEvent(ui::EventType::kMouseExited, {{1111, 5}}));
+      check(!frame.zan_compact_revealed_,
+            "Mixed-DPI sideways exit onto 200% monitor does not falsely reveal header");
+      // Even if header was already revealed, CheckCompactExit must retract instead of locking.
+      frame.zan_compact_revealed_ = true;
+      mon.reveal_source_ = zan::CompactRevealSource::kHover;
+      mon.CheckCompactExit();
+      check(mon.hide_timer_.IsRunning(),
+            "Mixed-DPI sideways exit arms hide timer");
       mon.hide_timer_.Fire();
       check(!frame.zan_compact_revealed_ && frame.hide_calls == 1,
-            "RTL header hides after leaving caption corner horizontally");
-      base::i18n::g_is_rtl = false;
+            "Mixed-DPI sideways exit hides revealed header (never locks open)");
+      // True top-edge exit above the same window at (1600, 199)px -> (600, -1) DIP DOES reveal.
+      g_win32_cursor = {{1600, 199}};
+      frame.zan_compact_revealed_ = false;
+      mon.OnEvent(ui::LocatedEvent(ui::EventType::kMouseExited, {{600, -1}}));
+      check(frame.zan_compact_revealed_,
+            "Mixed-DPI true top-edge exit over window still reveals header");
+      g_win32_use_client_coords = false;
     }}
   }}
 
@@ -1132,12 +1135,8 @@ int main() {{
       frame.zan_compact_revealed_ = false;
       mon.OnEvent(ui::LocatedEvent(ui::EventType::kMouseMoved, {600, y}));
       display::Screen::Get()->cursor = {600, y};
-      check(!frame.zan_compact_revealed_ && !mon.EvaluateLiveCursorShouldKeepOpen(),
-            "Top-center bezel outside caption corner neither reveals nor keeps open");
-      mon.OnEvent(ui::LocatedEvent(ui::EventType::kMouseMoved, {1210, y}));
-      display::Screen::Get()->cursor = {1210, y};
       check(frame.zan_compact_revealed_ && mon.EvaluateLiveCursorShouldKeepOpen(),
-            "Return to the exposed top edge in caption corner reveals and keeps the bar");
+            "Return to the exposed top edge anywhere on bar reveals and keeps the bar");
     }
     frame.hide_calls = 0;
     g_win32_over_hwnd = reinterpret_cast<HWND>(0x9999);

@@ -45,40 +45,13 @@ struct CompactHeaderRect {
   }
 };
 
-// Horizontal aim padding (DIP) around `caption_button_container_` for the
-// corner-scoped Windows Compact Header hover reveal & keep-open hotzone.
-inline constexpr int kZanCompactCaptionHoverPaddingDip = 16;
-
-// Computes the visual horizontal hover reveal & keep-open rect for Windows
-// Compact Header. When `use_full_bar` is false (caption-buttons-only compact
-// mode) and `caption_rect` is non-empty, narrows the horizontal span to the
-// caption buttons corner plus `kZanCompactCaptionHoverPaddingDip`, clamped to
-// `bar_rect` (keeping `bar_rect`'s vertical span). Works identically in LTR
-// (top-right corner) and RTL (top-left corner) when passed visual rects.
-inline constexpr CompactHeaderRect ComputeCompactHeaderHoverRect(
-    const CompactHeaderRect& bar_rect,
-    const CompactHeaderRect& caption_rect,
-    bool use_full_bar = false) {
-  if (bar_rect.IsEmpty() || use_full_bar || caption_rect.IsEmpty()) {
-    return bar_rect;
-  }
-  const int padded_left = caption_rect.x - kZanCompactCaptionHoverPaddingDip;
-  const int padded_right =
-      caption_rect.right() + kZanCompactCaptionHoverPaddingDip;
-  const int left = padded_left > bar_rect.x ? padded_left : bar_rect.x;
-  const int right =
-      padded_right < bar_rect.right() ? padded_right : bar_rect.right();
-  if (right <= left) {
-    return CompactHeaderRect{};
-  }
-  return CompactHeaderRect{left, bar_rect.y, right - left, bar_rect.height};
-}
-
 // Include the restored frame's 1 DIP top resize edge. For all other
 // frames, start at WindowTopY().
 inline constexpr int ComputeCompactMouseRevealEdgeY(int window_top_y) {
   return window_top_y == 1 ? 0 : window_top_y;
 }
+
+inline constexpr int kZanCompactTopExitOuterSlopDip = 2;
 
 inline constexpr bool ShouldRevealCompactHeaderOnMouseHover(
     int cursor_x,
@@ -92,6 +65,25 @@ inline constexpr bool ShouldRevealCompactHeaderOnMouseHover(
   const int edge = ComputeCompactMouseRevealEdgeY(window_top_y);
   return cursor_x >= bar_rect.x && cursor_x < bar_rect.right() &&
          cursor_y >= edge && cursor_y < edge + kPageFrameInsetDip;
+}
+
+// Fast upward mouse flicks to the screen top or restored top resize border can
+// skip the 8 DIP bezel and deliver kMouseExited directly; reveal when the live
+// cursor rests on the top edge of an active window (without button drag).
+inline constexpr bool ShouldRevealCompactHeaderOnMouseExit(
+    int cursor_x,
+    int cursor_y,
+    int window_top_y,
+    const CompactHeaderRect& bar_rect,
+    bool has_mouse_button_down,
+    bool window_active) {
+  if (!window_active || has_mouse_button_down || bar_rect.IsEmpty()) {
+    return false;
+  }
+  const int edge = ComputeCompactMouseRevealEdgeY(window_top_y);
+  return cursor_x >= bar_rect.x && cursor_x < bar_rect.right() &&
+         cursor_y >= edge - kZanCompactTopExitOuterSlopDip &&
+         cursor_y < edge + kPageFrameInsetDip;
 }
 
 struct CompactHeaderExitInput {
