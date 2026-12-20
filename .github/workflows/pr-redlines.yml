@@ -38,8 +38,26 @@ jobs:
         with:
           node-version: 24
 
+      # Keep syntax manifests separate from the native test binaries. Each input still
+      # goes through cas_syntax_check, which validates its command, headers and search paths.
+      - name: Identify the syntax cache slot
+        run: |
+          clang_id="$(clang++ --version | head -n 1 | tr -cs 'A-Za-z0-9._-' '-' | sed 's/-$//')"
+          echo "SYNTAX_PREFIX=zan-pr-redlines-v1-${RUNNER_ARCH}-${clang_id}-" >> "$GITHUB_ENV"
+
+      # Only readers fall back to older snapshots. A new main snapshot starts empty
+      # so it cannot accumulate obsolete translation units.
+      - name: Restore unsafe-buffer syntax checks
+        id: syntax
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/zan-redline-syntax
+          key: ${{ env.SYNTAX_PREFIX }}${{ hashFiles('engine/overlay/**', 'ui/scripts/check-pr-budget.sh', 'ui/scripts/cpp_host_harness.py') }}
+          restore-keys: ${{ github.event_name != 'push' && env.SYNTAX_PREFIX || '' }}
+
       - name: Enforce zero-React/WebUI red lines & patch manifest
         env:
+          ZAN_CPP_CAS_DIR: ${{ runner.temp }}/zan-redline-syntax
           EVENT_NAME: ${{ github.event_name }}
           PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
           PUSH_BEFORE_SHA: ${{ github.event.before }}
@@ -96,6 +114,13 @@ jobs:
           if [ "$BUDGET_RC" -ne 0 ] || [ "$PION_TEST_RC" -ne 0 ]; then
             exit 1
           fi
+
+      - name: Save unsafe-buffer syntax checks on main
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.syntax.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/zan-redline-syntax
+          key: ${{ steps.syntax.outputs.cache-primary-key }}
 
       - name: Check 60s duration target
         if: always()
