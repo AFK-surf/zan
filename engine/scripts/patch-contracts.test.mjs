@@ -62,14 +62,15 @@ const inOrder = (source, first, then) => {
 
 test("inOrder fails when either text is missing or out of order", () => {
   inOrder("a b", "a", "b");
-  for (const [first, then] of [["zan::MaybeOpenShiftLinkInPeek(*params)", "b"], ["a", "missing"], ["b", "a"]]) {
+  for (const [first, then] of [["zan::MaybeOpenLinkInPeek(*params)", "b"], ["a", "missing"], ["b", "a"]]) {
     assert.throws(() => inOrder("a b", first, then), assert.AssertionError);
   }
 });
 
-test("Peek entry points: link context menu item and synchronous Shift navigation", () => {
+test("Peek entry points: link context menu item, NavigateImpl, and Pinned auto-Peek throttle", () => {
   const menu = postImage("chrome/browser/renderer_context_menu/render_view_context_menu.cc");
   const navigator = postImage("chrome/browser/ui/navigator/browser_navigator.cc");
+  const throttles = postImage("chrome/browser/chrome_content_browser_client_navigation_throttles.cc");
   // the command id literal is the one the overlay policy owns; the declarations match the overlay and sit before the
   // anonymous namespace
   assert.equal(menu.match(/kZanOpenLinkInPeekCommandId = (\d+);/)[1], overlay("zan_peek_policy.h").match(/kZanOpenLinkInPeekCommandId = (\d+);/)[1]);
@@ -79,7 +80,9 @@ test("Peek entry points: link context menu item and synchronous Shift navigation
     "bool ShouldOfferPeekForLink(content::WebContents* source, const GURL& link_url);",
     "bool OpenLinkInPeek(content::WebContents* source, const GURL& url, const content::Referrer& referrer, const std::optional<url::Origin>& initiator_origin, const gfx::Point& anchor_in_source);",
   ]], [navigator, [
-    "bool MaybeOpenShiftLinkInPeek(const NavigateParams& params);",
+    "bool MaybeOpenLinkInPeek(const NavigateParams& params);",
+  ]], [throttles, [
+    "void MaybeAddPinnedAutoPeekNavigationThrottle( content::NavigationThrottleRegistry& registry);",
   ]]]) {
     for (const decl of decls) {
       assert.ok(squash(source).includes(decl), decl);
@@ -97,16 +100,25 @@ test("Peek entry points: link context menu item and synchronous Shift navigation
   assert.match(exec, /CreateReferrer\(params_\.link_url, params_\),\n\s+params_\.frame_origin, gfx::Point\(params_\.x, params_\.y\)\);/);
   const shown = after(menu, "void RenderViewContextMenu::RecordShownItem(int id, bool is_submenu) {");
   inOrder(shown, "kZanOpenLinkInPeekCommandId", "if (is_submenu)");
-  inOrder(navigator, "zan::MaybeOpenShiftLinkInPeek(*params)", "if (!params->source_contents && params->browser)");
-  assert.match(navigator, /kNewWindow &&\s+zan::MaybeOpenShiftLinkInPeek\(\*params\)\) \{\s+return nullptr;/);
+  inOrder(navigator, "zan::MaybeOpenLinkInPeek(*params)", "if (!params->source_contents && params->browser)");
+  assert.match(navigator, /kNewWindow \|\|\s+params->disposition ==\s+ui::mojom::WindowOpenDisposition::kNewForegroundTab\) &&\s+zan::MaybeOpenLinkInPeek\(\*params\)\) \{\s+return nullptr;/);
+  assert.match(throttles, /#if !BUILDFLAG\(IS_ANDROID\)[\s\S]*DevToolsNavigationThrottle::MaybeCreateAndAdd\(registry\);\s+zan::MaybeAddPinnedAutoPeekNavigationThrottle\(registry\);\s+#endif/);
+  const wci = postImage("content/browser/web_contents/web_contents_impl.cc");
+  assert.ok(wci.includes('#include "content/public/browser/zan_created_window_info.h"'));
+  inOrder(wci, "zan::SetCreatedWindowInfo(", "delegate_->AddNewContents(");
+  inOrder(wci, "delegate_->AddNewContents(", "RemoveUserData(zan::CreatedWindowInfo::kUserDataKey)");
   const impl = overlay("zan_peek_entry_points.cc");
   inOrder(impl, "arm->Claim(nav,", "peek->Open(params.url,");
+  inOrder(impl, "arm->ClaimPinnedAutoPeek(nav,", "peek->Open(params.url,");
+  assert.ok(impl.includes("handle->WasInitiatedByLinkClick()"));
+  assert.ok(impl.includes("handle->GetInitiatorFrameToken()"));
+  assert.doesNotMatch(impl, /WillRedirectRequest\s*\(/);
   assert.doesNotMatch(impl, /PostTask|DownloadUrlParameters/);
 });
 
 test("Peek leaves native downloads and renderer IPC unchanged", () => {
   const patch = fs.readFileSync(path.join(root, "engine/patches/0007-peek-entry-points.patch"), "utf8");
-  assert.equal(patch.match(/^diff --git /gm).length, 1);
+  assert.equal(patch.match(/^diff --git /gm).length, 3);
   for (const target of [
     "chrome/browser/download/chrome_download_manager_delegate.cc",
     "components/download/public/common/download_url_parameters.h",

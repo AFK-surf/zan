@@ -1,5 +1,6 @@
 #include "chrome/browser/ui/zan/zan_peek_entry_points.h"
 
+#include <memory>
 #include <optional>
 
 #include "base/time/time.h"
@@ -8,13 +9,21 @@
 #include "chrome/browser/ui/tabs/tab_strip_model.h"
 #include "chrome/browser/ui/zan/zan_peek_policy.h"
 #include "chrome/browser/ui/zan/zan_peek_widget.h"
+#include "chrome/browser/ui/zan/zan_session_placement.h"
 #include "chrome/browser/ui/zan/zan_switches.h"
 #include "components/tabs/public/tab_interface.h"
+#include "content/public/browser/navigation_handle.h"
+#include "content/public/browser/navigation_throttle.h"
+#include "content/public/browser/navigation_throttle_registry.h"
+#include "content/public/browser/render_frame_host.h"
+#include "content/public/browser/render_process_host.h"
 #include "content/public/browser/render_widget_host_view.h"
 #include "content/public/browser/web_contents.h"
 #include "content/public/browser/web_contents_observer.h"
 #include "content/public/browser/web_contents_user_data.h"
+#include "content/public/browser/zan_created_window_info.h"
 #include "content/public/common/referrer.h"
+#include "net/base/registry_controlled_domains/registry_controlled_domain.h"
 #include "third_party/blink/public/common/input/web_input_event.h"
 #include "third_party/blink/public/common/input/web_keyboard_event.h"
 #include "third_party/blink/public/common/input/web_mouse_event.h"
@@ -117,6 +126,62 @@ bool IsSourceActive(content::WebContents* source, ZanPeekWidget* peek) {
   return tab && tab->IsActivated();
 }
 
+// Whether `source` is a Pinned or Favorite (Essential) tab in the browser
+// window that owns `peek`. Never true for Peek's own page or for windows
+// without a Peek (e.g. Route D member browsers).
+bool IsPinnedOrFavoriteTab(content::WebContents* source, ZanPeekWidget* peek) {
+  if (!source || !peek || ZanPeekWidget::FromContents(source) != nullptr) {
+    return false;
+  }
+  tabs::TabInterface* tab = tabs::TabInterface::MaybeGetFromContents(source);
+  BrowserWindowInterface* browser =
+      tab ? tab->GetBrowserWindowInterface() : nullptr;
+  if (!browser || ZanPeekWidget::FromBrowser(browser) != peek) {
+    return false;
+  }
+  TabStripModel* model = browser->GetTabStripModel();
+  if (!model) {
+    return false;
+  }
+  const int index = model->GetIndexOfWebContents(source);
+  return index != TabStripModel::kNoTab &&
+         (model->IsTabPinned(index) || IsTabEssential(source));
+}
+
+bool IsCrossSiteHttpUrl(const GURL& source_url, const GURL& target_url) {
+  if (!IsPeekEligibleScheme(source_url.scheme()) ||
+      !IsPeekEligibleScheme(target_url.scheme()) ||
+      !source_url.has_host() || !target_url.has_host()) {
+    return false;
+  }
+  return !net::registry_controlled_domains::SameDomainOrHost(
+      source_url, target_url,
+      net::registry_controlled_domains::INCLUDE_PRIVATE_REGISTRIES);
+}
+
+bool IsDirectLinkTransition(ui::PageTransition transition) {
+  return ui::PageTransitionCoreTypeIs(transition, ui::PAGE_TRANSITION_LINK) &&
+         (transition & (ui::PAGE_TRANSITION_FORWARD_BACK |
+                        ui::PAGE_TRANSITION_FROM_ADDRESS_BAR |
+                        ui::PAGE_TRANSITION_HOME_PAGE |
+                        ui::PAGE_TRANSITION_FROM_API)) == 0;
+}
+
+bool IsInitiatedByPrimaryMainFrame(content::NavigationHandle* handle,
+                                   content::WebContents* source) {
+  if (!handle || !source) {
+    return false;
+  }
+  content::RenderFrameHost* main_frame = source->GetPrimaryMainFrame();
+  if (!main_frame || !main_frame->GetProcess()) {
+    return false;
+  }
+  const std::optional<blink::LocalFrameToken>& token =
+      handle->GetInitiatorFrameToken();
+  return token.has_value() && *token == main_frame->GetFrameToken() &&
+         handle->GetInitiatorProcessId() == main_frame->GetProcess()->GetID();
+}
+
 int64_t ToUs(base::TimeTicks time) {
   return (time - base::TimeTicks()).InMicroseconds();
 }
@@ -130,6 +195,11 @@ class PeekLinkArm : public content::WebContentsObserver,
 
   bool Claim(const PeekNavigation& nav, bool active) {
     return tracker_.Claim(nav, ToUs(base::TimeTicks::Now()), active);
+  }
+
+  bool ClaimPinnedAutoPeek(const PinnedAutoPeekNavigation& nav, bool active) {
+    return tracker_.ClaimPinnedAutoPeek(nav, ToUs(base::TimeTicks::Now()),
+                                        active);
   }
 
   void Invalidate() {
@@ -147,7 +217,8 @@ class PeekLinkArm : public content::WebContentsObserver,
     }
     tracker_.OnInput(ToUs(base::TimeTicks::Now()), input);
     arm_point_.reset();
-    if (input.kind == PeekInputKind::kMouseDown && IsPeekArmingInput(input)) {
+    if (input.kind == PeekInputKind::kMouseDown &&
+        (IsPeekArmingInput(input) || IsPlainLinkClickInput(input))) {
       arm_point_ = gfx::ToRoundedPoint(
           static_cast<const blink::WebMouseEvent&>(event).PositionInScreen());
     }
@@ -171,6 +242,74 @@ class PeekLinkArm : public content::WebContentsObserver,
 };
 
 WEB_CONTENTS_USER_DATA_KEY_IMPL(PeekLinkArm);
+
+// Routes plain cross-site link clicks (kCurrentTab) inside an active
+// Pinned/Favorite tab into Peek. Only intercepts `WillStartRequest` (never
+// `WillRedirectRequest`, so server-side redirects and OAuth SSO flows are
+// untouched).
+class PinnedAutoPeekNavigationThrottle : public content::NavigationThrottle {
+ public:
+  explicit PinnedAutoPeekNavigationThrottle(
+      content::NavigationThrottleRegistry& registry)
+      : content::NavigationThrottle(registry) {}
+  PinnedAutoPeekNavigationThrottle(const PinnedAutoPeekNavigationThrottle&) =
+      delete;
+  PinnedAutoPeekNavigationThrottle& operator=(
+      const PinnedAutoPeekNavigationThrottle&) = delete;
+  ~PinnedAutoPeekNavigationThrottle() override = default;
+
+  ThrottleCheckResult WillStartRequest() override {
+    content::NavigationHandle* handle = navigation_handle();
+    if (!IsShellEnabled() || !handle || !handle->IsInPrimaryMainFrame()) {
+      return PROCEED;
+    }
+    content::WebContents* source = handle->GetWebContents();
+    PeekLinkArm* arm = source ? PeekLinkArm::FromWebContents(source) : nullptr;
+    ZanPeekWidget* peek = PeekForSource(source);
+    if (!arm || !peek) {
+      return PROCEED;
+    }
+    const GURL source_url = source->GetLastCommittedURL();
+    const GURL target_url = handle->GetURL();
+    const ui::PageTransition transition = handle->GetPageTransition();
+    const PinnedAutoPeekNavigation nav{
+        .source_scheme = source_url.scheme(),
+        .target_scheme = target_url.scheme(),
+        .disposition = PinnedAutoPeekDisposition::kCurrentTab,
+        .source_is_pinned_tab = IsPinnedOrFavoriteTab(source, peek),
+        .source_is_peek_contents = ZanPeekWidget::FromContents(source) != nullptr,
+        .cross_site = IsCrossSiteHttpUrl(source_url, target_url),
+        .user_gesture = handle->HasUserGesture(),
+        .renderer_link =
+            handle->IsRendererInitiated() && IsDirectLinkTransition(transition),
+        .initiated_by_link_click = handle->WasInitiatedByLinkClick(),
+        .from_primary_main_frame = IsInitiatedByPrimaryMainFrame(handle, source),
+        .redirect = ui::PageTransitionIsRedirect(transition),
+        .context_menu = false,
+        .inserting_contents = false,
+        .opener_suppressed = true,
+        .form_submission = handle->IsFormSubmission(),
+        .has_popup_features = false,
+        .post = handle->IsPost(),
+        .service_worker = false,
+        .same_document = handle->IsSameDocument(),
+    };
+    const std::optional<gfx::Point> arm_point = arm->arm_point();
+    if (!arm->ClaimPinnedAutoPeek(nav, IsSourceActive(source, peek))) {
+      return PROCEED;
+    }
+    const content::Referrer referrer(handle->GetReferrer());
+    const std::optional<url::Origin> initiator_origin =
+        handle->GetInitiatorOrigin();
+    return peek->Open(target_url, referrer, initiator_origin, arm_point)
+               ? CANCEL_AND_IGNORE
+               : PROCEED;
+  }
+
+  const char* GetNameForLogging() override {
+    return "ZanPinnedAutoPeekNavigationThrottle";
+  }
+};
 
 }  // namespace
 
@@ -201,7 +340,7 @@ bool OpenLinkInPeek(content::WebContents* source,
                     /*reassert_focus=*/true);
 }
 
-bool MaybeOpenShiftLinkInPeek(const NavigateParams& params) {
+bool MaybeOpenLinkInPeek(const NavigateParams& params) {
   content::WebContents* source = params.source_contents;
   if (!source || !IsShellEnabled()) {
     return false;
@@ -210,24 +349,105 @@ bool MaybeOpenShiftLinkInPeek(const NavigateParams& params) {
   if (!arm) {
     return false;
   }
-  const PeekNavigation nav{
-      .scheme = params.url.scheme(),
-      .new_window = params.disposition ==
-                    ui::mojom::WindowOpenDisposition::kNewWindow,
-      .user_gesture = params.user_gesture && params.original_user_gesture,
-      .renderer_link = params.is_renderer_initiated &&
-                       ui::PageTransitionCoreTypeIs(params.transition,
-                                                    ui::PAGE_TRANSITION_LINK),
-      .context_menu = params.started_from_context_menu,
-      .inserting_contents = params.contents_to_insert || params.opener ||
-                            params.opened_by_another_window,
-      .post = params.post_data != nullptr,
-      .service_worker = params.is_service_worker_open_window,
-  };
   ZanPeekWidget* peek = PeekForSource(source);
-  return arm->Claim(nav, IsSourceActive(source, peek)) &&
-         peek->Open(params.url, params.referrer, params.initiator_origin,
-                    arm->arm_point());
+  const std::optional<gfx::Point> arm_point = arm->arm_point();
+  if (params.disposition == ui::mojom::WindowOpenDisposition::kNewWindow) {
+    const PeekNavigation nav{
+        .scheme = params.url.scheme(),
+        .new_window = true,
+        .user_gesture = params.user_gesture && params.original_user_gesture,
+        .renderer_link = params.is_renderer_initiated &&
+                         ui::PageTransitionCoreTypeIs(params.transition,
+                                                      ui::PAGE_TRANSITION_LINK),
+        .context_menu = params.started_from_context_menu,
+        .inserting_contents = params.contents_to_insert || params.opener ||
+                              params.opened_by_another_window,
+        .post = params.post_data != nullptr,
+        .service_worker = params.is_service_worker_open_window,
+    };
+    return arm->Claim(nav, IsSourceActive(source, peek)) &&
+           peek->Open(params.url, params.referrer, params.initiator_origin,
+                      arm_point);
+  }
+  if (params.disposition ==
+      ui::mojom::WindowOpenDisposition::kNewForegroundTab) {
+    const bool inserting_contents = params.contents_to_insert != nullptr;
+    const CreatedWindowInfo* created_info =
+        inserting_contents
+            ? GetCreatedWindowInfo(params.contents_to_insert.get())
+            : nullptr;
+    const GURL source_url = source->GetLastCommittedURL();
+    const bool has_opener =
+        params.opener != nullptr || params.opened_by_another_window;
+    const bool opener_suppressed =
+        inserting_contents
+            ? (created_info && created_info->opener_suppressed && !has_opener)
+            : !has_opener;
+    const bool from_primary_main_frame =
+        inserting_contents
+            ? (created_info && created_info->from_primary_main_frame)
+            : true;
+    const bool form_submission =
+        inserting_contents && created_info && created_info->is_form_submission;
+    const bool has_popup_features =
+        inserting_contents && created_info && created_info->has_popup_features;
+    const bool post =
+        params.post_data != nullptr ||
+        (inserting_contents && created_info && created_info->has_post_data);
+    const bool renderer_link =
+        (inserting_contents ? (created_info != nullptr)
+                            : params.is_renderer_initiated) &&
+        IsDirectLinkTransition(params.transition);
+    const PinnedAutoPeekNavigation nav{
+        .source_scheme = source_url.scheme(),
+        .target_scheme = params.url.scheme(),
+        .disposition = PinnedAutoPeekDisposition::kNewForegroundTab,
+        .source_is_pinned_tab = IsPinnedOrFavoriteTab(source, peek),
+        .source_is_peek_contents =
+            ZanPeekWidget::FromContents(source) != nullptr,
+        .cross_site = IsCrossSiteHttpUrl(source_url, params.url),
+        .user_gesture = params.user_gesture && params.original_user_gesture,
+        .renderer_link = renderer_link,
+        .initiated_by_link_click = false,
+        .from_primary_main_frame = from_primary_main_frame,
+        .redirect = ui::PageTransitionIsRedirect(params.transition),
+        .context_menu = params.started_from_context_menu,
+        .inserting_contents = inserting_contents,
+        .opener_suppressed = opener_suppressed,
+        .form_submission = form_submission,
+        .has_popup_features = has_popup_features,
+        .post = post,
+        .service_worker = params.is_service_worker_open_window,
+        .same_document = false,
+    };
+    const content::Referrer referrer =
+        (inserting_contents && created_info) ? created_info->referrer
+                                             : params.referrer;
+    const std::optional<url::Origin> initiator_origin =
+        (inserting_contents && created_info) ? created_info->initiator_origin
+                                             : params.initiator_origin;
+    return arm->ClaimPinnedAutoPeek(nav, IsSourceActive(source, peek)) &&
+           peek->Open(params.url, referrer, initiator_origin, arm_point);
+  }
+  return false;
+}
+
+void MaybeAddPinnedAutoPeekNavigationThrottle(
+    content::NavigationThrottleRegistry& registry) {
+  if (!IsShellEnabled()) {
+    return;
+  }
+  content::NavigationHandle& handle = registry.GetNavigationHandle();
+  if (!handle.IsInPrimaryMainFrame()) {
+    return;
+  }
+  content::WebContents* source = handle.GetWebContents();
+  ZanPeekWidget* peek = PeekForSource(source);
+  if (!IsPinnedOrFavoriteTab(source, peek)) {
+    return;
+  }
+  registry.AddThrottle(
+      std::make_unique<PinnedAutoPeekNavigationThrottle>(registry));
 }
 
 void AttachPeekLinkArming(content::WebContents* contents) {

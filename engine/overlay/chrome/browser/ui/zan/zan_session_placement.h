@@ -27,6 +27,7 @@ struct SessionPlacement {
 std::string SerializedTabPlacement(content::WebContents* tab);
 std::string SerializedWindowSpace(BrowserWindowInterface* browser);
 bool IsTabInWindowSpace(content::WebContents* tab, const std::string& space);
+bool IsTabEssential(content::WebContents* tab);
 std::string WindowSpace(BrowserWindowInterface* browser);
 void RestoreTabPlacement(content::WebContents* tab,
                          const std::map<std::string, std::string>& extra);

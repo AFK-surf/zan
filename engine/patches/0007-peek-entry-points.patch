@@ -1,3 +1,30 @@
+diff --git a/chrome/browser/chrome_content_browser_client_navigation_throttles.cc b/chrome/browser/chrome_content_browser_client_navigation_throttles.cc
+index ff67d9b69d9027e5723cc6fc86dd67bbf27fd581..2084297624cd7abcb93bd0d702df4aafddec4353 100644
+--- a/chrome/browser/chrome_content_browser_client_navigation_throttles.cc
++++ b/chrome/browser/chrome_content_browser_client_navigation_throttles.cc
+@@ -194,6 +194,14 @@
+ #include "chrome/browser/ui/search/new_tab_page_navigation_throttle.h"
+ #endif
+ 
++#if !BUILDFLAG(IS_ANDROID)
++// ZAN_PINNED_AUTO_PEEK_V1: defined in chrome/browser/ui/zan/zan_peek_entry_points.cc.
++namespace zan {
++void MaybeAddPinnedAutoPeekNavigationThrottle(
++    content::NavigationThrottleRegistry& registry);
++}  // namespace zan
++#endif  // !BUILDFLAG(IS_ANDROID)
++
+ namespace {
+ 
+ // Wrapper for SSLErrorHandler::HandleSSLError() that supplies //chrome-level
+@@ -630,6 +638,7 @@ void CreateAndAddChromeThrottlesForNavigation(
+   BackgroundContentsNavigationThrottle::MaybeCreateAndAdd(registry);
+   web_app::IsolatedWebAppThrottle::MaybeCreateAndAdd(registry);
+   DevToolsNavigationThrottle::MaybeCreateAndAdd(registry);
++  zan::MaybeAddPinnedAutoPeekNavigationThrottle(registry);
+ #endif  // !BUILDFLAG(IS_ANDROID)
+ 
+   actor::ActorNavigationThrottle::MaybeCreateAndAdd(registry);
 diff --git a/chrome/browser/renderer_context_menu/render_view_context_menu.cc b/chrome/browser/renderer_context_menu/render_view_context_menu.cc
 index 70d13eabe64efbe5bf4d22e54c4f7c2b838feec7..92fcf4d055b404ac45e1b66e676ff81516a33103 100644
 --- a/chrome/browser/renderer_context_menu/render_view_context_menu.cc
@@ -93,3 +120,43 @@ index 70d13eabe64efbe5bf4d22e54c4f7c2b838feec7..92fcf4d055b404ac45e1b66e676ff815
    RenderViewContextMenuBase::ExecuteCommand(id, event_flags);
    if (command_executed_) {
      return;
+diff --git a/content/browser/web_contents/web_contents_impl.cc b/content/browser/web_contents/web_contents_impl.cc
+index cc09f29d95d07215189fcd7f3cc9d7d4ca41f5ff..ee6c1e16b6769fb3fa5ae45a8e9688a5f8ba986d 100644
+--- a/content/browser/web_contents/web_contents_impl.cc
++++ b/content/browser/web_contents/web_contents_impl.cc
+@@ -3,6 +3,7 @@
+ // found in the LICENSE file.
+ 
+ #include "content/browser/web_contents/web_contents_impl.h"
++#include "content/public/browser/zan_created_window_info.h"
+ 
+ #include <stddef.h>
+ 
+@@ -6023,9 +6024,27 @@ FrameTree* WebContentsImpl::CreateNewWindow(
+       new_contents_impl->weak_factory_.GetWeakPtr();
+   WebContentsImpl* contents_to_load = new_contents_impl;
+   if (delegate_) {
++    if (!is_guest && !params.pip_options) {
++      zan::CreatedWindowInfo info;
++      info.opener_suppressed = params.opener_suppressed;
++      info.is_form_submission = params.is_form_submission;
++      info.has_post_data = params.form_submission_post_data != nullptr;
++      info.has_popup_features =
++          params.features &&
++          (params.features->is_popup || params.features->has_x ||
++           params.features->has_y || params.features->has_width ||
++           params.features->has_height || params.features->is_split);
++      info.from_primary_main_frame = opener == GetPrimaryMainFrame();
++      info.referrer = params.referrer.To<Referrer>();
++      info.initiator_origin = opener->GetLastCommittedOrigin();
++      zan::SetCreatedWindowInfo(new_contents_impl, std::move(info));
++    }
+     WebContents* web_contents_navigated = delegate_->AddNewContents(
+         this, std::move(new_contents), params.target_url, params.disposition,
+         *params.features, has_user_gesture, &was_blocked);
++    if (weak_new_contents) {
++      weak_new_contents->RemoveUserData(zan::CreatedWindowInfo::kUserDataKey);
++    }
+ 
+     if (!weak_this || !weak_opener) {
+       // `this` may be deleted after AddNewContents() due to a nested message
