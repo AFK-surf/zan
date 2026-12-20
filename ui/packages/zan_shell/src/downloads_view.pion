@@ -324,12 +324,15 @@ fn zan_sidebar_ground(parent : view::View, root : view::View, model : shell_ui::
   })
 }
 
-/// The downloads' hover preview of the Library button, mounted over `root` (the sidebar's surface): what it gives back is hung on
-/// the button (its `adorn`), the trigger. The preview opens 150ms after the pointer comes onto the button and closes
-/// 240ms after it has left both the button and the rows (`headless::HoverCard`), never while a menu is open or with
-/// nothing downloaded. Its rows end just above the button, on a wash of the sidebar's own ground (`window_frame`: the
-/// sidebar's place in the window, as its ground is drawn).
-pub fn zan_dl_peek(root : view::View, store : SidebarStore, model : shell_ui::ShellModel, window_frame : () -> (Double, Double, Double, Double)) -> (view::View) -> Unit {
+/// The downloads' hover preview of the Library button, mounted over `root` (the sidebar's surface): the first of what
+/// it gives back is hung on the button (its `adorn`), the trigger. The preview opens 150ms after the pointer comes onto
+/// the button and closes 240ms after it has left both the button and the rows (`headless::HoverCard`), never while a
+/// menu is open or with nothing downloaded. Its rows end just above the button, on the sidebar's own ground: nothing is
+/// drawn under them, the sidebar gives way instead (the second of what it gives back, `build_embedded_sidebar`'s
+/// `body_veil`: how far up from the window's foot the sidebar is gone, and the ramp it fades out over above that), so
+/// the rows lie on the ground as it is there, the host's tint over the system's backdrop in a translucent window too.
+pub fn zan_dl_peek(root : view::View, store : SidebarStore) -> ((view::View) -> Unit, () -> (Double, Double)) {
+  let veil : signals::Signal[(Double, Double)] = signals::signal((0.0, 0.0))
   let open = signals::signal(false)
   // (the button's top up from the window's foot, as it opened: the rows end above it, whatever the window's height)
   let foot = signals::signal(48.0)
@@ -370,8 +373,8 @@ pub fn zan_dl_peek(root : view::View, store : SidebarStore, model : shell_ui::Sh
   }
   let _ = root.box(fn(layer : view::View) -> Unit {
     let _ = layer.over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), Some(0.0), Some(0.0))).points(view::Live::Is(false))
-    // (in: the wash over 160ms, the rows rising on it; out: the rows fade over 90ms, then the wash over 120ms. No words
-    // ever lie over the sidebar's through a wash that is not whole)
+    // (in: the sidebar gives way over 100ms, the rows rising where it was; out: the rows fade over 90ms, then the
+    // sidebar comes back over 120ms. No words ever lie over the sidebar's own)
     layer.show(fn() { open.get() }, leave=210.0, fn(lv : view::View) -> Unit {
       let wash_a = motion::NodeWay::new(0.0)
       let rows_a = motion::NodeWay::new(1.0)
@@ -390,16 +393,13 @@ pub fn zan_dl_peek(root : view::View, store : SidebarStore, model : shell_ui::Sh
       .margin(view::Live::By(fn() { (0.0, 0.0, 0.0, foot.get()) }))
       .height(view::Live::By(fn() { Some(card_h() + ramp()) }))
       .points(view::Live::Is(false))
-      // The wash: the sidebar's own ground (the Space's colors, its paper and grain), whole behind the rows, fading out
-      // over the ramp above them, and reaching flush to the foot bar so no tab peeks out beneath it.
-      let _ = lv.box(fn(wash : view::View) -> Unit {
-        let _ = wash
-        .over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), Some(0.0), Some(0.0)))
-        .points(view::Live::Is(false))
-        .alpha(view::Live::By(fn() { wash_a.shown(lv) }))
-        .fades(view::Live::By(fn() { (0.0, ramp() + 8.0, 0.0, 0.0) }))
-        zan_sidebar_ground(wash, root, model, window_frame, fn() { root.window_h() - foot.get() - (card_h() + ramp()) })
+      // The sidebar gives way under the rows as the wash's way goes: gone up to the rows' top, fading out over the
+      // ramp above them (never a ground of the preview's own, which no translucent window's backdrop would match).
+      lv.reacts(fn() { (wash_a.shown(lv), foot.get(), card_h(), ramp()) }, fn(s : (Double, Double, Double, Double)) -> Unit {
+        let (a, ft, ch, rp) = s
+        veil.set(if a <= 0.0 { (0.0, 0.0) } else { (ft + ch * a, (rp + 8.0) * a) })
       })
+      lv.owns(fn() { veil.set((0.0, 0.0)) }) |> ignore
       let _ = hc.card(lv, fn() { "Recent Downloads" }, fn(card : view::View) -> Unit {
         let _ = card
         .over(view::Live::Is(true), edges=(Some(0.0), None, Some(0.0), Some(0.0)))
@@ -407,6 +407,9 @@ pub fn zan_dl_peek(root : view::View, store : SidebarStore, model : shell_ui::Sh
         .padding(view::Live::Is((8.0, ZAN_DLP_PAD_TOP, 8.0, ZAN_DLP_PAD_BOT)))
         .gap(view::Live::Is(ZAN_DLP_GAP))
         .cursor(view::Live::Is(Some(view::Cursor::Arrow)))
+        // (what the sidebar gave way for under it is cut from sight only: a press beside the rows is the card's, never
+        // a tab's that is not seen there)
+        .on_press(fn() -> Unit { () })
         card.each(shown, fn(it) { it.id }, fn(row_host, item) {
           zan_dlp_row(row_host, store, item, fn() {
             let id = item.get().id
@@ -419,7 +422,7 @@ pub fn zan_dl_peek(root : view::View, store : SidebarStore, model : shell_ui::Sh
       })
     })
   })
-  fn(b : view::View) -> Unit {
+  (fn(b : view::View) -> Unit {
     // (`quiet`: a menu opened from the button, closed with the pointer or the focus back on it (a second press, Escape),
     // does not give way to the preview at once; the pointer coming onto the button again, or the focus leaving it,
     // does. Read as the preview would open, so the order the pointer's and the menu's changes are told in is no matter)
@@ -436,5 +439,5 @@ pub fn zan_dl_peek(root : view::View, store : SidebarStore, model : shell_ui::Sh
       store.downloads.get().items.length() == 0 || store.context_menu_kind.get() != "" || store.library_open.get() ||
       store.extensions_menu_open.get() || store.boost_open.get()
     })
-  }
+  }, fn() { veil.get() })
 }

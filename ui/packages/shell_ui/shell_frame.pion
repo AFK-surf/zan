@@ -5360,6 +5360,7 @@ fn build_sidebar_contents(
   covered~ : () -> Bool = fn() { false },
   cover_slot~ : Option[(view::View) -> Unit] = None,
   swipe~ : Option[ShellSpaceSwipe] = None,
+  body_veil~ : Option[() -> (Double, Double)] = None,
 ) -> Unit {
   // Tab drag state shared by every row of this sidebar. `edge`: the room between the window edge and the rows
   // that still takes their presses (the docked sidebar's inset; 0 in the drawer).
@@ -5391,6 +5392,7 @@ fn build_sidebar_contents(
     }
     tab_drags.v = keep
   })
+  let veiled = fn() -> Bool { match body_veil { Some(veil) => veil().0 > SP_0, None => false } }
   // (all of it above the foot's bar, given up while something the host lays over it covers it (the Library): no
   // press, no keyboard focus, nothing read out, none of it lit by the pointer under the cover)
   let outer = sb
@@ -5399,6 +5401,25 @@ fn build_sidebar_contents(
     .presses(view::Live::By(fn() { !covered() }))
     .in_use(view::Live::By(fn() { !covered() }))
     .hides(view::Live::By(covered))
+    // (what the host lifts over its foot, the recent downloads: all of it under them gone, cut that far up from the
+    // window's foot, and faded out towards the cut over the ramp above it. Nothing is drawn over it for that: what is
+    // left there is the sidebar's own ground, whoever draws it, the host's tint over the system's backdrop too)
+    match body_veil {
+      Some(veil) => {
+        let cut = fn() -> Double {
+          let (up, _) = veil()
+          if up <= SP_0 { return SP_0 }
+          let (_, y, _, h) = body.placed_window_now()
+          let own = body.window_h() - (y + h)
+          if up > own { up - own } else { SP_0 }
+        }
+        let _ = body
+        .clips(view::Live::By(fn() { let (up, ramp) = veil(); up > SP_0 || ramp > SP_0 }), down=true)
+        .clips_past(view::Live::By(fn() { SP_0 - cut() }))
+        .fades(view::Live::By(fn() { (SP_0, SP_0, SP_0, veil().1) }))
+      }
+      None => ()
+    }
   })
   // (everything from here to the foot goes into what a takeover holds, when the host has one)
   let sb = sidebar_takeover_host(sb, hooks)
@@ -6582,8 +6603,8 @@ fn build_sidebar_contents(
       .fill()
     })
     // (the way back to its foot, over its foot's middle, while the list runs on under it: never over a tab in hand or
-    // still landing)
-    build_sidebar_to_foot(scroll_host, model, list_scroll, list_place, fn() { dr.id.get() == "" && dr.landing.get() == "" }, trailing_pad=scroll_extra)
+    // still landing, nor where the sidebar has given way under what the host lifts over its foot: `body_veil`)
+    build_sidebar_to_foot(scroll_host, model, list_scroll, list_place, fn() { dr.id.get() == "" && dr.landing.get() == "" && !veiled() }, trailing_pad=scroll_extra)
     // (what comes after this is made by a change, not with the list)
     list_built.v = true
   })
@@ -7248,6 +7269,7 @@ pub fn build_embedded_sidebar(
   window_frame~ : Option[() -> (Double, Double, Double, Double)] = None,
   cover~ : Option[ShellCover] = None,
   on_frame_theme~ : Option[(String) -> Unit] = None,
+  body_veil~ : Option[() -> (Double, Double)] = None,
 ) -> Unit {
   let model = shell_model_with_space_mode(model)
   let covered = match cover { Some(c) => c.on, None => fn() { false } }
@@ -7526,6 +7548,7 @@ pub fn build_embedded_sidebar(
           sidebar_paper=sidebar_paper,
           windows_flyout=windows_flyout,
           covered=covered,
+          body_veil=body_veil,
           // (the cover reaches out over the sidebar's own edges, from its top row down to its foot)
           cover_slot=match cover {
             Some(c) => Some(fn(outer : view::View) -> Unit {

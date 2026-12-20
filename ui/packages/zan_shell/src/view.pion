@@ -2602,7 +2602,7 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
   let dl_body = root.box(fn(b : view::View) -> Unit {
     let _ = b.over_at(view::Live::By(fn() { (Some(0.0), Some(0.0), Some(trailing_seam()), Some(0.0)) })).points(view::Live::Is(false)).stacked(view::Live::Is(48))
   })
-  let dl_peek = zan_dl_peek(dl_body, store, spaced, sidebar_frame)
+  let (dl_peek, dl_veil) = zan_dl_peek(dl_body, store)
   // (the Library laid over the sidebar by its button, the button kept to take the focus back: library_view.pion)
   let library_opener : signals::Ref[Option[(view::NodeId, Bool)]] = ui::ref_new(None)
   let trailing = fn() {
@@ -2625,6 +2625,7 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
     // (Chromium centers the traffic lights in the top toolbar while it is shown, in its own caption otherwise)
     lights_caption=Some(fn() { if store.top_toolbar_visible.get() { shell_ui::TOP_TOOLBAR_H } else { shell_ui::SHELL_MAC_CAPTION_H } }),
     on_drag_rect=Some(store.set_drag_rect),
+    body_veil=Some(dl_veil),
     top_trailing_slot=Some(fn(top : view::View) -> Unit {
       extension_toolbar(top, store, controls_opener, dark_by=model.dark)
     }),
