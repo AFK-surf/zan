@@ -1,8 +1,7 @@
 // Thin Chromium <-> Farview `shell_ui` adapter for Zan's transparent overlay
 // surface (`ZanOverlayWidget`).
-// Directly reuses Farview's exact four overlay builders:
+// Directly reuses Farview's exact three overlay builders:
 //   - `shell_ui::build_omnibox_palette`     (Cmd+L / Cmd+T / Address Bar click)
-//   - `shell_ui::build_command_bar_overlay` (Cmd+K command palette)
 //   - `shell_ui::build_tab_search_overlay`  (Cmd+Shift+A tab search)
 //   - `shell_ui::build_settings_panel`      (Cmd+, Tahoe Settings + Zan Profiles/Spaces/Chrome)
 // Single-layer `lg` glass lives strictly on Farview's outer dialog shell; all
@@ -252,11 +251,10 @@ fn ov_is_omnibox(store : SidebarStore) -> Bool {
   }
   let intent = store.overlay_intent.get()
   let sc = store.overlay_scope.get()
-  sc != "tabs" && (intent == "navigate" || intent == "newTab")
-}
-
-fn ov_is_command_bar(store : SidebarStore) -> Bool {
-  store.overlay_open.get() && store.overlay_intent.get() == "command" && store.overlay_scope.get() != "tabs" && !zan_space_delete_on(store)
+  if sc == "tabs" {
+    return false
+  }
+  intent == "navigate" || intent == "newTab" || (intent == "command" && !zan_space_delete_on(store))
 }
 
 fn ov_is_tab_search(store : SidebarStore) -> Bool {
@@ -472,6 +470,8 @@ fn ov_sm_item_to_submit(it : OmniSmItem) -> OmniSmSubmit {
     OmniSmSubmit::SubmitSwitchTab(it.target)
   } else if it.kind == "command" {
     OmniSmSubmit::SubmitCommand(it.target)
+  } else if it.kind == "switch_space" {
+    OmniSmSubmit::SubmitSwitchSpace(it.target)
   } else if it.kind == "calc" {
     OmniSmSubmit::SubmitCopy(it.target)
   } else {
@@ -563,10 +563,71 @@ fn ov_build_omnibox_base_for_query(
   let ql = ov_ascii_lower(trimmed)
   let snap = store.snapshot.get()
   let active_sp = store.active_space_id.get()
-  let eff_space = if active_sp != "" { active_sp } else { snap.active_space_id }
+  let eff_space = if active_sp != "" {
+    active_sp
+  } else if snap.active_space_id != "" {
+    snap.active_space_id
+  } else {
+    ov_active_space_id_for_profile(snap)
+  }
   let items : Array[proto::OmniSuggestItem] = []
   let sm_items : Array[OmniSmItem] = []
   let seen_urls : Map[String, Bool] = Map::new()
+  let is_space_switch_query = ql.length() >= 2 &&
+    !ov_looks_like_url(trimmed) &&
+    (ql == "space" || ql == "spaces" || ql == "switch space" || ql == "switch spaces" || ql.starts_with("switch space "))
+  let space_suffix = if ql.starts_with("switch space ") {
+    ql.slice(13, ql.length()).trim()
+  } else {
+    ""
+  }
+  let push_matching_spaces = fn() -> Unit {
+    if store.is_off_the_record.get() || ql.length() < 2 || ov_looks_like_url(trimmed) {
+      return
+    }
+    let sp_cap = if is_space_switch_query { 4 } else { 2 }
+    let total_cap = if is_space_switch_query { 8 } else { 5 }
+    let mut sp_added = 0
+    for sp in snap.spaces {
+      if sp_added >= sp_cap || items.length() >= total_cap {
+        break
+      }
+      if !is_space_switch_query && sp.id == eff_space {
+        continue
+      }
+      let matched = if is_space_switch_query {
+        space_suffix == "" || ov_word_prefix_ci(sp.name, space_suffix)
+      } else {
+        ov_word_prefix_ci(sp.name, ql)
+      }
+      if matched {
+        let prof_label = if sp.profile_id != "" { sp.profile_id } else { "Default" }
+        let is_cur = sp.id == eff_space
+        items.push(proto::OmniSuggestItem::{
+          category: proto::OmniSuggestCategory::Action,
+          title: sp.name,
+          url: "space:" + sp.id,
+          subtitle: (if is_cur { "Current Space · " } else { "Switch Space · " }) + prof_label,
+          badge_label: if is_cur { "Active" } else { "Switch Space" },
+          section_title: "Spaces",
+          tab_id: "",
+          visits: 0,
+          score: 90.0,
+        })
+        sm_items.push(OmniSmItem::{
+          key: "space:" + sp.id,
+          kind: "switch_space",
+          preview_text: sp.name,
+          target: sp.id,
+          is_switch_tab: false,
+        })
+        sp_added = sp_added + 1
+      }
+    }
+  }
+  if is_space_switch_query {
+    push_matching_spaces()
+  }
   let max_tabs = if ql == "" { 4 } else { 3 }
   let mut count = 0
   for t in snap.tabs {
@@ -650,6 +711,9 @@ fn ov_build_omnibox_base_for_query(
         })
         act_added = act_added + 1
       }
+    }
+    if !is_space_switch_query {
+      push_matching_spaces()
     }
   }
   // Append real Chromium AutocompleteController suggestions strictly for the
@@ -808,6 +872,12 @@ fn ov_dispatch_omni_submit(
       ov_stop_omnibox(store)
       ov_execute_action_id(store, aid)
     }
+    OmniSmSubmit::SubmitSwitchSpace(sid) => {
+      ov_stop_omnibox(store)
+      let sp = store.space_signal(sid).untracked()
+      let pid = if sp.profile_id != "" { sp.profile_id } else { "Default" }
+      (store.invoke)("showProfileInWindow", json_obj_space_switch(pid, sid))
+    }
     OmniSmSubmit::SubmitCopy(ans) => {
       if ans != "" {
         (store.invoke)("copyText", json_obj_str("text", ans))
@@ -888,222 +958,6 @@ fn ov_active_space_id_for_profile(snap : SidebarSnapshot) -> String {
     }
   }
   ""
-}
-
-/// Builds ranked `proto::CommandBarItem` rows for Farview's `build_command_bar_overlay`.
-fn ov_build_command_bar_items(store : SidebarStore) -> Array[proto::CommandBarItem] {
-  let q = store.command_bar_field.text().trim()
-  let ql = ov_ascii_lower(q)
-  let snap = store.snapshot.get()
-  let out : Array[proto::CommandBarItem] = []
-
-  let actions = ov_builtin_actions(store)
-
-  // Cap Command Bar rows to 5 when empty/filtered so Farview's 12-slot
-  // `build_command_bar_overlay` stays strictly under Invar's 64-subscriber fan-out limit.
-  let max_cb_items = 5
-
-  // When query is empty, show core actions first (index 0 = New Tab, 1 = Reload),
-  // followed by open tabs so Command Palette feels instant and deterministic.
-  let exact_action_ids : Array[String] = []
-  let mut has_sub_action = false
-  if ql == "" {
-    let mut ai = 0
-    while ai < 3 && ai < actions.length() && out.length() < max_cb_items {
-      let (aid, title, sc) = actions[ai]
-      out.push(proto::CommandBarItem::{
-        kind: proto::CommandKind::Action,
-        id: aid,
-        title,
-        subtitle: "",
-        badge: "",
-        shortcut: sc,
-        monogram: "",
-        accent: 0L,
-        is_tab: false,
-        is_space: false,
-      })
-      ai = ai + 1
-    }
-  } else {
-    // B03: Exact-match system actions (e.g. typing "Settings" with 4+ tabs whose
-    // titles contain "Settings") ALWAYS rank before matching open tabs so system
-    // commands are never crowded out of the 5-row cap.
-    for act in actions {
-      let (aid, title, sc) = act
-      let tl = ov_ascii_lower(title)
-      if (tl == ql || aid == ql) && out.length() < max_cb_items - 1 {
-        exact_action_ids.push(aid)
-        out.push(proto::CommandBarItem::{
-          kind: proto::CommandKind::Action,
-          id: aid,
-          title,
-          subtitle: "",
-          badge: "",
-          shortcut: sc,
-          monogram: "",
-          accent: 0L,
-          is_tab: false,
-          is_space: false,
-        })
-      } else if ov_contains_ci(title, ql) || ov_contains_ci(aid, ql) {
-        has_sub_action = true
-      }
-    }
-  }
-
-  // Open tabs and Spaces share `non_action_limit` so when a non-exact action
-  // matches `ql` (and no exact action already matched), neither tabs nor matching
-  // Spaces can crowd out the action slot before the search fallback (B03).
-  // Explicit Space-switch commands (e.g. "Switch Space", "Switch Space Work",
-  // "space") rank matching Spaces BEFORE open tabs so matching tab titles can
-  // never crowd Spaces out of the 5-row cap.
-  let non_action_limit = if ql == "" { max_cb_items } else if exact_action_ids.length() == 0 && has_sub_action { max_cb_items - 2 } else { max_cb_items - 1 }
-  let eff_sp = ov_active_space_id_for_profile(snap)
-  let is_space_switch_query = ql.starts_with("switch s") || ql == "space" || ql == "spaces"
-  let push_matching_spaces = fn() -> Unit {
-    let mut sp_idx = 0
-    for sp in snap.spaces {
-      if ql != "" &&
-      (ql == "spaces" || ov_contains_ci(sp.name, ql) || ov_contains_ci("switch space " + sp.name, ql)) &&
-      out.length() < non_action_limit {
-        let accent = zan_space_accent_of(sp, sp_idx)
-        out.push(proto::CommandBarItem::{
-          kind: proto::CommandKind::SwitchSpace,
-          id: "space:" + sp.id,
-          title: sp.name,
-          subtitle: "Switch Space · " + sp.profile_id,
-          badge: if sp.id == eff_sp { "Active" } else { "" },
-          shortcut: "",
-          monogram: "",
-          accent,
-          is_tab: false,
-          is_space: true,
-        })
-      }
-      sp_idx = sp_idx + 1
-    }
-  }
-  if is_space_switch_query {
-    push_matching_spaces()
-  }
-
-  let mut tab_n = 0
-  let tab_cap = if ql == "" { 2 } else if exact_action_ids.length() == 0 && has_sub_action { 3 } else { 4 }
-  for t in snap.tabs {
-    if tab_n >= tab_cap || out.length() >= non_action_limit {
-      break
-    }
-    let title = tab_display_title(t)
-    if ql == "" || ov_contains_ci(title, ql) || ov_contains_ci(t.url, ql) {
-      out.push(proto::CommandBarItem::{
-        kind: proto::CommandKind::SwitchTab,
-        id: "tab:" + t.id.to_string(),
-        title,
-        subtitle: t.url,
-        badge: "",
-        shortcut: "",
-        monogram: "",
-        accent: 0L,
-        is_tab: true,
-        is_space: false,
-      })
-      tab_n = tab_n + 1
-    }
-  }
-
-  // Spaces matching query (when not already emitted ahead of tabs).
-  if !is_space_switch_query {
-    push_matching_spaces()
-  }
-
-  // Matching actions (remaining when ql == "", or non-exact matches when ql != "").
-  let mut aj = if ql == "" { 3 } else { 0 }
-  while aj < actions.length() {
-    if out.length() >= (if q != "" { max_cb_items - 1 } else { max_cb_items }) {
-      break
-    }
-    let (aid, title, sc) = actions[aj]
-    if !exact_action_ids.contains(aid) && (ql == "" || ov_contains_ci(title, ql) || ov_contains_ci(aid, ql)) {
-      out.push(proto::CommandBarItem::{
-        kind: proto::CommandKind::Action,
-        id: aid,
-        title,
-        subtitle: "",
-        badge: "",
-        shortcut: sc,
-        monogram: "",
-        accent: 0L,
-        is_tab: false,
-        is_space: false,
-      })
-    }
-    aj = aj + 1
-  }
-
-  // Web navigation / search fallback when user typed non-empty text.
-  if q != "" && out.length() < max_cb_items {
-    if ov_looks_like_url(q) {
-      out.push(proto::CommandBarItem::{
-        kind: proto::CommandKind::NavigateUrl,
-        id: q,
-        title: q,
-        subtitle: "",
-        badge: "",
-        shortcut: "",
-        monogram: "",
-        accent: 0L,
-        is_tab: false,
-        is_space: false,
-      })
-    } else {
-      out.push(proto::CommandBarItem::{
-        kind: proto::CommandKind::SearchWeb,
-        id: q,
-        title: "Search " + q,
-        subtitle: "",
-        badge: "",
-        shortcut: "",
-        monogram: "",
-        accent: 0L,
-        is_tab: false,
-        is_space: false,
-      })
-    }
-  }
-  out
-}
-
-fn ov_execute_command_bar_item(store : SidebarStore, item : proto::CommandBarItem) -> Unit {
-  match item.kind {
-    proto::CommandKind::SwitchTab => {
-      if item.id.starts_with("tab:") {
-        let raw_id = item.id.slice(4, item.id.length())
-        match zan_parse_int_opt(raw_id) {
-          Some(tid) => (store.invoke)("activateTab", json_obj_int("id", tid))
-          None => ()
-        }
-      }
-      ov_close(store)
-    }
-    proto::CommandKind::SwitchSpace => {
-      if item.id.starts_with("space:") {
-        let sid = item.id.slice(6, item.id.length())
-        let sp = store.space_signal(sid).untracked()
-        let pid = if sp.profile_id != "" { sp.profile_id } else { "Default" }
-        (store.invoke)("showProfileInWindow", json_obj_space_switch(pid, sid))
-      }
-    }
-    proto::CommandKind::NavigateUrl | proto::CommandKind::SearchWeb => {
-      store.submit_url_text(item.id)
-      ov_close(store)
-    }
-    proto::CommandKind::NewSpace => {
-      (store.invoke)("openCommandOverlay", json_obj_overlay("settings", "all"))
-    }
-    proto::CommandKind::Action =>
-    ov_execute_action_id(store, item.id)
-  }
 }
 
 fn ov_lookup_space_meta(spaces : Array[SpaceItem], space_id : String) -> (String, Int64) {
@@ -2524,20 +2378,6 @@ fn build_zan_settings_extra_about(parent : view::View, store : SidebarStore, q :
   )
 }
 
-fn ov_command_bar_items_same(a : Array[proto::CommandBarItem], b : Array[proto::CommandBarItem]) -> Bool {
-  if a.length() != b.length() {
-    return false
-  }
-  let mut i = 0
-  while i < a.length() {
-    if a[i] != b[i] {
-      return false
-    }
-    i = i + 1
-  }
-  true
-}
-
 fn ov_omni_cat_id(cat : proto::OmniSuggestCategory) -> Int {
   match cat {
     proto::OmniSuggestCategory::Calc => 0
@@ -2581,34 +2421,14 @@ fn ov_omni_suggest_same(a : proto::OmniSuggestState, b : proto::OmniSuggestState
 }
 
 /// Mounts Zan's transparent overlay surface directly via vendored `shell_ui`
-/// Omnibox Palette, Command Bar, Tab Search, and Tahoe Settings panel.
+/// Omnibox Palette, Tab Search, and Tahoe Settings panel.
 pub fn build_overlay_view(root : view::View, store : SidebarStore) -> Unit {
   let _ = root.fill().ground(view::Live::Is(0L))
   // (its window's Create a Space draft painted behind the theme editor, as on its sidebar)
   root.reacts(fn() { store.snapshot.get().window_id }, fn(w) { shell_ui::space_theme_window.set(w) }, at_start=true)
 
-  // Register Farview's `CommandBarField` key bindings so Up/Down/Escape work in Command Bar.
-  let _ = root.keymap(view::Live::Is(view::Keymap::new([
-    view::Binding::{
-      keys: [view::Stroke::{ code: ui::key_code_down, mods: 0 }],
-      action: "commandbar.down",
-      when: view::KeyWhen::In("CommandBarField"),
-    },
-    view::Binding::{
-      keys: [view::Stroke::{ code: ui::key_code_up, mods: 0 }],
-      action: "commandbar.up",
-      when: view::KeyWhen::In("CommandBarField"),
-    },
-    view::Binding::{
-      keys: [view::Stroke::{ code: proto::KEY_ESCAPE, mods: 0 }],
-      action: "commandbar.escape",
-      when: view::KeyWhen::In("CommandBarField"),
-    },
-  ])))
-
   let ex_empty = shell_ui::ExclusiveState::empty()
   let ex_omni = ex_empty.open(shell_ui::ExclusiveKind::OmniboxSuggest, tag="shell_omnibox")
-  let ex_cmd = ex_empty.open(shell_ui::ExclusiveKind::CommandBar, tag="command_bar")
   let ex_tabs = ex_empty.open(shell_ui::ExclusiveKind::TabSearch, tag="tab_search")
   let exclusive_fn = fn() -> shell_ui::ExclusiveState {
     if !store.overlay_open.get() {
@@ -2616,11 +2436,8 @@ pub fn build_overlay_view(root : view::View, store : SidebarStore) -> Unit {
     }
     let intent = store.overlay_intent.get()
     let sc = store.overlay_scope.get()
-    if sc != "tabs" && (intent == "navigate" || intent == "newTab") {
+    if sc != "tabs" && (intent == "navigate" || intent == "newTab" || (intent == "command" && !zan_space_delete_on(store))) {
       ex_omni
-    } else if intent == "command" && sc != "tabs" {
-      // (Delete Space asked again where the host opens the overlay as the Command Bar's: the dialog alone, space_delete.pion)
-      if zan_space_delete_on(store) { ex_empty } else { ex_cmd }
     } else if sc == "tabs" && intent != "settings" {
       ex_tabs
     } else {
@@ -2629,12 +2446,7 @@ pub fn build_overlay_view(root : view::View, store : SidebarStore) -> Unit {
   }
 
   // Isolated per-overlay derived signals so a `store.snapshot` write only
-  // updates the currently active overlay instead of fanning out to all 4 overlays.
-  let empty_cb : Array[proto::CommandBarItem] = []
-  let cb_items_sig = signals::signal_by(
-    empty_cb,
-    same=ov_command_bar_items_same,
-  )
+  // updates the currently active overlay instead of fanning out to all overlays.
   let ts_res_sig = signals::signal_by(
     proto::TabSearchResult::empty(),
     same=ov_tab_search_result_same,
@@ -2884,11 +2696,9 @@ pub fn build_overlay_view(root : view::View, store : SidebarStore) -> Unit {
       let sc = store.overlay_scope.get()
       let ov_seq = store.overlay_seq.get()
       let prof_id = store.active_profile_id.get()
-      let is_omni = sc != "tabs" && (intent == "navigate" || intent == "newTab")
+      let is_omni = ov_is_omnibox(store)
       let q_active = if sc == "tabs" && intent != "settings" {
         store.tab_search_field.text()
-      } else if intent == "command" && sc != "tabs" {
-        store.command_bar_field.text()
       } else {
         store.overlay_query_field.text()
       }
@@ -2916,7 +2726,7 @@ pub fn build_overlay_view(root : view::View, store : SidebarStore) -> Unit {
         return
       }
       signals::untracked(fn() -> Unit {
-        if sc != "tabs" && (intent == "navigate" || intent == "newTab") {
+        if ov_is_omnibox(store) {
           let cur_key = (true, intent, sc, ov_seq, prof_id)
           if omni_session_key_ref.v != cur_key {
             omni_session_key_ref.v = cur_key
@@ -2929,8 +2739,6 @@ pub fn build_overlay_view(root : view::View, store : SidebarStore) -> Unit {
             }
           }
           reconcile_omni_now(true)
-        } else if intent == "command" && sc != "tabs" {
-          cb_items_sig.set(ov_build_command_bar_items(store))
         } else if sc == "tabs" && intent != "settings" {
           ts_res_sig.set(ov_build_tab_search_results(store))
         }
@@ -3027,8 +2835,8 @@ pub fn build_overlay_view(root : view::View, store : SidebarStore) -> Unit {
     },
     omni_wrap_ref,
     omni_panel_ref,
-    // (Cmd+T's and Cmd+L's floating palette centers on the whole window, sidebar and all, as Arc's does; Cmd+K's
-    // command bar and Tab Search keep the page column; the address popover keeps its anchor)
+    // (Cmd+T's and Cmd+L's floating palette centers on the whole window, sidebar and all, as Arc's does; Tab Search
+    // keeps the page column; the address popover keeps its anchor)
     fn() { 0.0 },
     fn() {
       let w = root.window_w()
@@ -3115,54 +2923,7 @@ pub fn build_overlay_view(root : view::View, store : SidebarStore) -> Unit {
     },
   )
 
-  // 2. Farview Command Bar (Cmd+K, scope="all").
-  shell_ui::build_command_bar_overlay(
-    root,
-    model,
-    shell_ui::CommandBarProps::{
-      field: store.command_bar_field,
-      items: fn() { cb_items_sig.get() },
-      selected: fn() { store.overlay_selected_index.get() },
-      on_query_change: fn(_q : String) -> Unit {
-        store.overlay_selected_index.set(0)
-      },
-      on_step: fn(delta : Int) -> Bool {
-        let items = ov_build_command_bar_items(store)
-        let n = items.length()
-        if n <= 0 {
-          return false
-        }
-        let cur = store.overlay_selected_index.untracked()
-        let base = if cur < 0 || cur >= n { 0 } else { cur }
-        let next = (base + delta) % n
-        store.overlay_selected_index.set(if next < 0 { next + n } else { next })
-        true
-      },
-      on_submit: fn(raw_q : String) -> Unit {
-        let items = ov_build_command_bar_items(store)
-        let sel = store.overlay_selected_index.untracked()
-        if sel >= 0 && sel < items.length() {
-          ov_execute_command_bar_item(store, items[sel])
-        } else {
-          let trimmed = raw_q.trim()
-          if trimmed != "" {
-            store.submit_url_text(trimmed)
-          }
-          ov_close(store)
-        }
-      },
-      on_execute: fn(item : proto::CommandBarItem) -> Unit {
-        ov_execute_command_bar_item(store, item)
-      },
-      on_close: fn() -> Unit { ov_close(store) },
-      on_row_view: None,
-      on_clear_rows: None,
-    },
-    column=(col_left, col_w),
-    open_seq=fn() { store.overlay_seq.get() },
-  )
-
-  // 3. Farview Tab Search (Cmd+Shift+A, scope="tabs").
+  // 2. Farview Tab Search (Cmd+Shift+A, scope="tabs").
   shell_ui::build_tab_search_overlay(
     root,
     model,
@@ -3432,9 +3193,7 @@ pub fn build_overlay_view(root : view::View, store : SidebarStore) -> Unit {
         if cur.length() > 0 {
           f.set_selection(0, utf16_code_unit_len(cur))
         }
-        let intent_now = store.overlay_intent.untracked()
-        let scope_now = store.overlay_scope.untracked()
-        if scope_now != "tabs" && (intent_now == "navigate" || intent_now == "newTab") {
+        if ov_is_omnibox(store) {
           ov_request_omnibox(store, cur)
         }
       })

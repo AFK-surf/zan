@@ -454,8 +454,8 @@ bool InstallZanMacMainMenu() {
     if (lists_spaces[i]) menu.delegate = Controller();
   }
 
-  // Edit: Copy URL under Copy; Find without "Search the Web…" (the Command
-  // Bar, now under File) and the separator under it.
+  // Edit: Copy URL under Copy; Find without "Search the Web…"
+  // (IDC_FOCUS_SEARCH) and the separator under it.
   NSMenu* edit_menu = edit.submenu;
   const NSInteger copy_at = [edit_menu indexOfItemWithTag:IDC_CONTENT_CONTEXT_COPY];
   if (NSMenuItem* copy_url = MakeChromium(mm::kEditCopyUrl, h); copy_url) {

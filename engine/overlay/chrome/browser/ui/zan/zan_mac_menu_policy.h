@@ -120,7 +120,6 @@ inline constexpr Item kFileItems[] = {
     Cmd("New Window", "IDC_NEW_WINDOW", {"n", kCmd}),
     Cmd("New Private Window", "IDC_NEW_INCOGNITO_WINDOW", {"n", kCmd | kShift}),
     Cmd("Reopen Closed Tab", "IDC_RESTORE_TAB", {"t", kCmd | kShift}), Sep(),
-    Cmd("Command Bar\xE2\x80\xA6", "IDC_FOCUS_SEARCH", {"k", kCmd}, true),
     Cmd("Open Location\xE2\x80\xA6", "IDC_FOCUS_LOCATION", {"l", kCmd}),
     Cmd("Open File\xE2\x80\xA6", "IDC_OPEN_FILE", {"o", kCmd}), Sep(),
     Cmd("Close Tab", "IDC_CLOSE_TAB", {"w", kCmd}),
@@ -229,7 +228,7 @@ inline constexpr std::array<Menu, 9> kMenus = {{
 // Edit stays Chromium's (AppKit's text rows, Spelling, Substitutions,
 // Transformations, Speech, the Dictation and Emoji rows AppKit adds) with
 // Copy URL under Copy, and Find without "Search the Web…" (IDC_FOCUS_SEARCH,
-// which is the Command Bar, under File) or the separator under it.
+// which is retired so Cmd+K stays with web apps) or the separator under it.
 inline constexpr Item kEditCopyUrl =
     Cmd("Copy URL", "IDC_COPY_URL", {"c", kCmd | kShift}, true);
 inline constexpr std::string_view kEditFindRemoved = "IDC_FOCUS_SEARCH";

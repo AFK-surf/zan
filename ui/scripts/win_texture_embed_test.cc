@@ -2138,8 +2138,9 @@ void TestTextureInput() {
     return RouteTextureKey(vk, mods, editable, false, false,
                            vk >= 'A' && vk <= 'Z' ? vk : 0);
   };
-  for (char vk : std::string("TLKWRFS"))
+  for (char vk : std::string("TLWRFS"))
     assert(route(vk, 2).route == R::kBrowser);
+  assert(route('K', 2).route != R::kBrowser);
   for (char vk : std::string("SCATIBN"))
     assert(route(vk, 3).route == R::kBrowser);
   assert(ShouldInsertTextureChar(false, false, false, false));

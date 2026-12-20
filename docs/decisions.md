@@ -125,6 +125,6 @@ Rules:
 ## PDR-005 — Keep `chrome://settings` as an explicit fallback entry
 
 - **Status**: Accepted · **Date**: 2026-12-18 · **Ref**: `ui/packages/zan_shell/src/overlay_view.pion` (Browsing Data & Privacy, `open_chromium_settings`)
-- **Decision**: Zan Settings covers Zan's own surfaces; everything Chromium still owns (passwords, search engine, cookies, site permissions, clearing browsing data) stays on Chromium's own settings page, reached by name: the **Chromium Settings** row in Zan Settings → General → Browsing Data & Privacy, the **Chromium Settings** Command Bar action, the per-site Site Settings sub-pages, and typing `chrome://settings` in the address bar.
+- **Decision**: Zan Settings covers Zan's own surfaces; everything Chromium still owns (passwords, search engine, cookies, site permissions, clearing browsing data) stays on Chromium's own settings page, reached by name: the **Chromium Settings** row in Zan Settings → General → Browsing Data & Privacy, the **Chromium Settings** action in the unified `Cmd+T` palette, the per-site Site Settings sub-pages, and typing `chrome://settings` in the address bar.
 - **Why**: Rebuilding every Chromium setting natively is out of scope; hiding or sealing off Chromium's page would strand those settings.
 - **Consequences**: Do not remove or rename away these entries without a superseding PDR. A setting Zan rebuilds natively still keeps its Chromium page reachable.

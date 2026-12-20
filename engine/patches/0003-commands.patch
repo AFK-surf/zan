@@ -1,16 +1,3 @@
-diff --git a/chrome/browser/global_keyboard_shortcuts_mac.mm b/chrome/browser/global_keyboard_shortcuts_mac.mm
-index 4e41528d09564f6b11c0d691565568c36aa25dc3..0289246a21cddf94046149bc73647470d82d4c17 100644
---- a/chrome/browser/global_keyboard_shortcuts_mac.mm
-+++ b/chrome/browser/global_keyboard_shortcuts_mac.mm
-@@ -151,6 +151,8 @@ const std::vector<KeyboardShortcutData>& GetShortcutsNotPresentInMainMenu() {
-       {true,  false, false, true,  kVK_UpArrow,           IDC_FOCUS_PREVIOUS_PANE},
-       {true,  true,  false, true,  kVK_ANSI_A,            IDC_FOCUS_INACTIVE_POPUP_FOR_ACCESSIBILITY},
-       {true,  false, false, true,  kVK_ANSI_R,            IDC_SHOW_READING_MODE_KEYBOARD},
-+      // ZAN_MAC_CMD_K_SHORTCUT
-+      {true,  false, false, false, kVK_ANSI_K,            IDC_FOCUS_SEARCH},
-     });
-     // clang-format on
- 
 diff --git a/chrome/browser/ui/BUILD.gn b/chrome/browser/ui/BUILD.gn
 index 8efc130eb69255aa36fa0ba4aa317ab60b539d81..974cfad158331ebd10ff6c876529176eafbe48e3 100644
 --- a/chrome/browser/ui/BUILD.gn

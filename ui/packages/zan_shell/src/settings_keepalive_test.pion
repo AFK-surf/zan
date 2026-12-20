@@ -83,7 +83,7 @@ test "Zan Settings warm keep-alive: lazy mount before open, zero rebuild across 
     debug_assert(ka_alive_nodes() > nodes_cmdbar_cold, "Settings subtree stays warm in tree while dormant")
     t.type_text("tabs")
     t.draw()
-    debug_assert(t.get(view::Role::TextField, label="Command Bar Search").value == "tabs", "Command Bar must receive typing cleanly while Settings is dormant")
+    debug_assert(t.get(view::Role::TextField, label="Address Bar").value == "tabs", "Unified palette must receive typing cleanly while Settings is dormant")
 
     // 4. Reopen Settings #2 (General): node count unchanged, full reopen rise/fade plays, filter focused, Apple UI green.
     store.apply_snapshot(parse_snapshot_json(ka_snapshot(true, "settings", "all", 4)))

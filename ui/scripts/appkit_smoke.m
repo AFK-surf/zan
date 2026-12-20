@@ -616,11 +616,11 @@ int main(int argc, const char **argv) {
       return 30;
     }
 
-    // VoiceOver AXPress on Command Palette "Reload" button AND Settings "Top Address Toolbar: Hidden" button!
+    // VoiceOver AXPress on Unified Palette "Reload" button AND Settings "Top Address Toolbar: Hidden" button!
     const char *ovAxCmd =
         "{\"windowId\":\"A\",\"activeProfileId\":\"Default\",\"activeTabId\":11,"
         "\"topToolbarVisible\":false,\"sidebarWidth\":240,"
-        "\"overlay\":{\"open\":true,\"seq\":9,\"intent\":\"command\",\"scope\":\"all\",\"initialQuery\":\"\"},"
+        "\"overlay\":{\"open\":true,\"seq\":9,\"intent\":\"command\",\"scope\":\"all\",\"initialQuery\":\"Reload\"},"
         "\"tabs\":[{\"id\":11,\"title\":\"WindowAlphaTab\",\"url\":\"https://alpha.test\"}]}";
     push(sidOv, ovAxCmd, (uint32_t)strlen(ovAxCmd));
     __block id reloadBtn = nil;

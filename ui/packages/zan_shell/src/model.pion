@@ -1967,7 +1967,6 @@ pub struct SidebarStore {
   pub last_overlay_seq : signals::Ref[Int]
   pub overlay_profile_id : signals::Ref[String]
   pub overlay_query_field : ui::Field
-  pub command_bar_field : ui::Field
   pub tab_search_field : ui::Field
   pub new_profile_field : ui::Field
   pub rename_profile_field : ui::Field
@@ -2350,7 +2349,6 @@ pub fn SidebarStore::new(
     last_overlay_seq: signals::ref_new(-1),
     overlay_profile_id: signals::ref_new(""),
     overlay_query_field: ui::Field::new(),
-    command_bar_field: ui::Field::new(),
     tab_search_field: ui::Field::new(),
     new_profile_field: ui::Field::new(),
     rename_profile_field: ui::Field::new(),
@@ -2875,15 +2873,13 @@ pub fn SidebarStore::active_overlay_field(self : SidebarStore) -> ui::Field {
   let sc = self.overlay_scope.untracked()
   if sc == "tabs" && intent != "settings" {
     self.tab_search_field
-  } else if intent == "command" && sc != "tabs" {
-    self.command_bar_field
   } else {
     self.overlay_query_field
   }
 }
 
 pub fn default_overlay_selected_index(intent : String, ov_scope : String) -> Int {
-  if ov_scope != "tabs" && (intent == "navigate" || intent == "newTab") {
+  if ov_scope != "tabs" && (intent == "navigate" || intent == "newTab" || intent == "command") {
     -1
   } else {
     0
@@ -3023,15 +3019,11 @@ pub fn SidebarStore::apply_overlay_only(self : SidebarStore, ov : OverlayState) 
       self.overlay_selected_index.set(default_overlay_selected_index(ov.intent, ov.ov_scope))
       reset_field_clean(
         self.overlay_query_field,
-        if ov.ov_scope != "tabs" && (ov.intent == "navigate" || ov.intent == "newTab") {
+        if ov.ov_scope != "tabs" && (ov.intent == "navigate" || ov.intent == "newTab" || ov.intent == "command") {
           ov.initial_query
         } else {
           ""
         },
-      )
-      reset_field_clean(
-        self.command_bar_field,
-        if ov.intent == "command" && ov.ov_scope != "tabs" { ov.initial_query } else { "" },
       )
       reset_field_clean(
         self.tab_search_field,
@@ -3881,8 +3873,7 @@ fn SidebarStore::apply_snapshot_inner(self : SidebarStore, snap : SidebarSnapsho
     self.overlay_anchor.set(snap.overlay.anchor)
     self.overlay_scope.set(snap.overlay.ov_scope)
     self.overlay_selected_index.set(default_overlay_selected_index(snap.overlay.intent, snap.overlay.ov_scope))
-    reset_field_clean(self.overlay_query_field, if snap.overlay.ov_scope != "tabs" && (snap.overlay.intent == "navigate" || snap.overlay.intent == "newTab") { snap.overlay.initial_query } else { "" })
-    reset_field_clean(self.command_bar_field, if snap.overlay.intent == "command" && snap.overlay.ov_scope != "tabs" { snap.overlay.initial_query } else { "" })
+    reset_field_clean(self.overlay_query_field, if snap.overlay.ov_scope != "tabs" && (snap.overlay.intent == "navigate" || snap.overlay.intent == "newTab" || snap.overlay.intent == "command") { snap.overlay.initial_query } else { "" })
     reset_field_clean(self.tab_search_field, if snap.overlay.ov_scope == "tabs" && snap.overlay.intent != "settings" { snap.overlay.initial_query } else { "" })
     reset_field_clean(self.new_profile_field, "")
     reset_field_clean(self.new_space_field, "")
@@ -3907,7 +3898,6 @@ fn SidebarStore::apply_snapshot_inner(self : SidebarStore, snap : SidebarSnapsho
     // Profile's unsubmitted drafts and Undo/Redo history so they can NEVER leak into Profile B.
     self.overlay_profile_id.v = snap.active_profile_id
     reset_field_clean(self.overlay_query_field, "")
-    reset_field_clean(self.command_bar_field, "")
     reset_field_clean(self.tab_search_field, "")
     reset_field_clean(self.new_profile_field, "")
     reset_field_clean(self.new_space_field, "")

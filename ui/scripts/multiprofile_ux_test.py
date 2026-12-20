@@ -5,8 +5,8 @@ Extracts and runs the REAL production logic from `zan_hooks.cc`,
 `zan_window_group.cc`, `zan_overlay_widget.cc`, and `zan_invar_sidebar.cc`
 under `-Wall -Wextra -Werror` (and ASan/UBSan on macOS/Linux):
   1. [P0] Member Browser shortcut forwarding (`zan_hooks.cc`):
-     - `Cmd+K` (`IDC_FOCUS_SEARCH`), `Cmd+L` (`IDC_FOCUS_LOCATION`),
-       `Cmd+T` (`IDC_NEW_TAB`), `IDC_TAB_SEARCH`, `IDC_TOGGLE_VERTICAL_TABS`,
+     - `Cmd+L` (`IDC_FOCUS_LOCATION`), `Cmd+T` (`IDC_NEW_TAB`),
+       `IDC_TAB_SEARCH`, `IDC_TOGGLE_VERTICAL_TABS`,
        and `Cmd+,` (`IDC_OPTIONS` -> `"open_settings"`) invoked on a focused
        Member Browser route to its owning Host Browser's shortcut handler.
      - `ScopedBypassShortcutIntercept` still bypasses interception cleanly
@@ -834,7 +834,9 @@ int main() {
   }
   Expect(handled.empty(), "Help never dispatches an overlay action");
   Expect(TryHandleBrowserShortcut(&member, IDC_FOCUS_SEARCH),
-         "1b: Cmd+K on focused member routes to host handler");
+         "1b: IDC_FOCUS_SEARCH on hidden Views toolbar is silently consumed without opening an overlay");
+  Expect(handled.empty(),
+         "1b2: IDC_FOCUS_SEARCH never dispatches an overlay action");
   Expect(TryHandleBrowserShortcut(&member, IDC_FOCUS_LOCATION),
          "1c: Cmd+L on focused member routes to host handler");
   Expect(TryHandleBrowserShortcut(&member, IDC_NEW_TAB),
@@ -856,10 +858,10 @@ int main() {
   }
   Expect(TryHandleBrowserShortcut(&member, IDC_OPTIONS),
          "1g: Cmd+, (IDC_OPTIONS) on focused member routes to open_settings");
-  Expect(handled == std::vector<string>({"command_palette", "focus_location",
+  Expect(handled == std::vector<string>({"focus_location",
                                          "new_tab", "search_tabs",
                                          "toggle_sidebar", "open_settings"}),
-         "1h: all 6 shortcut commands forwarded with exact action names");
+         "1h: all 5 shortcut commands forwarded with exact action names");
   for (int id : {IDC_FIND, IDC_FIND_NEXT, IDC_FIND_PREVIOUS}) {
     Expect(TryHandleBrowserShortcut(&host, id) && handled.back() == "find",
            "1h1: Find / Find Next / Find Previous route to find action on host");
@@ -870,11 +872,12 @@ int main() {
   // must skip pre-dismissal in zan_overlay_command_policy.h, while every
   // non-overlay action must dismiss the overlay first.
   const auto is_overlay_retargeting_action = [](const string& action) {
-    return action == "focus_location" || action == "command_palette" ||
-           action == "new_tab" || action == "search_tabs" ||
-           action == "open_settings";
+    return action == "focus_location" || action == "new_tab" ||
+           action == "search_tabs" || action == "open_settings";
   };
-  for (int id : {IDC_FOCUS_LOCATION, IDC_FOCUS_SEARCH, IDC_NEW_TAB,
+  Expect(MapCommandIdToAction(IDC_FOCUS_SEARCH) == nullptr,
+         "1h1a: IDC_FOCUS_SEARCH is no longer mapped to an overlay action");
+  for (int id : {IDC_FOCUS_LOCATION, IDC_NEW_TAB,
                  IDC_TAB_SEARCH, IDC_OPTIONS, IDC_FIND, IDC_FIND_NEXT,
                  IDC_FIND_PREVIOUS, IDC_CLOSE_TAB, IDC_RELOAD,
                  IDC_RELOAD_BYPASSING_CACHE, IDC_STOP, IDC_BACK, IDC_FORWARD,
@@ -938,7 +941,7 @@ int main() {
   UnregisterMemberBrowser(&member);
   SetTopToolbarHiddenForBrowser(&member, false);
   Expect(GetHostForMemberBrowser(&member) == nullptr &&
-             !TryHandleBrowserShortcut(&member, IDC_FOCUS_SEARCH),
+             !TryHandleBrowserShortcut(&member, IDC_FOCUS_LOCATION),
          "1k: UnregisterMemberBrowser stops member->host routing");
   RegisterMemberBrowser(&member, &host);
   FrameThemeSpec paper_theme = MakeSolidFrameTheme(0xFFECEAE4u);

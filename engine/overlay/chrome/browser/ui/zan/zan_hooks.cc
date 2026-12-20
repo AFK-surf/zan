@@ -179,8 +179,6 @@ const char* MapCommandIdToAction(int command_id) {
   switch (command_id) {
     case IDC_FOCUS_LOCATION:
       return "focus_location";
-    case IDC_FOCUS_SEARCH:
-      return "command_palette";
     case IDC_NEW_TAB:
       return "new_tab";
     case IDC_TAB_SEARCH:
@@ -420,11 +418,19 @@ bool TryHandleBrowserShortcut(const BrowserWindowInterface* browser,
   if (command_id == IDC_HELP_PAGE_VIA_KEYBOARD) {
     return true;
   }
+  // Cmd/Ctrl+K belongs to web apps. If an unhandled IDC_FOCUS_SEARCH (e.g.
+  // Windows Ctrl+K / Ctrl+E) still reaches the browser, consume it silently
+  // while the Views toolbar is hidden so it neither focuses a hidden
+  // LocationBar nor pops an overlay.
+  if (command_id == IDC_FOCUS_SEARCH &&
+      IsViewsToolbarHiddenForBrowser(browser)) {
+    return true;
+  }
   // A missing or declining overlay must not hand focus to a hidden
   // LocationBar. Compute this before dispatch, which can close the window.
   const bool block_fallback =
-      (command_id == IDC_FOCUS_SEARCH || command_id == IDC_FOCUS_LOCATION ||
-       command_id == IDC_FOCUS_TOOLBAR || command_id == IDC_NEW_TAB) &&
+      (command_id == IDC_FOCUS_LOCATION || command_id == IDC_FOCUS_TOOLBAR ||
+       command_id == IDC_NEW_TAB) &&
       IsViewsToolbarHiddenForBrowser(browser);
   const char* action = command_id == IDC_FOCUS_TOOLBAR && block_fallback
                            ? "focus_location"

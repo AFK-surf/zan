@@ -169,7 +169,6 @@ int main() {
       {"Zan", "Quit Zan", {"q", kCmd}},
       {"File", "New Tab\xE2\x80\xA6", {"t", kCmd}},
       {"File", "New Private Window", {"n", kCmd | kShift}},
-      {"File", "Command Bar\xE2\x80\xA6", {"k", kCmd}},
       {"File", "Open Location\xE2\x80\xA6", {"l", kCmd}},
       {"File", "Close Tab", {"w", kCmd}},
       {"File", "Close Window", {"w", kCmd | kShift}},

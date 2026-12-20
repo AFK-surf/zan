@@ -202,7 +202,6 @@ pub fn sp_zan_shortcut_groups_for(mac : Bool) -> Array[SpShortcutGroup] {
   let smod_k = fn(k : String) -> String { proto::shortcut_shift_mod_label(mac, k) }
   let amod_k = fn(k : String) -> String { proto::shortcut_alt_mod_label(mac, k) }
   let cmd_items : Array[SpShortcutItem] = [
-    SpShortcutItem::{ id: "commandBar", action: "Command Bar", keys: mod_k("K") },
     SpShortcutItem::{ id: "searchTabs", action: "Search Open Tabs", keys: smod_k("A") },
     SpShortcutItem::{ id: "toggleSidebar", action: "Toggle Sidebar", keys: proto::shortcut_toggle_sidebar(mac) },
     SpShortcutItem::{ id: "savePage", action: "Save Page", keys: proto::shortcut_save_page(mac) },

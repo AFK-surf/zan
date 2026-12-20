@@ -9,7 +9,6 @@ gap:historical	app-menu	Button/New Tab	0	activate	openCommandOverlay
 gap:historical	app-menu	Button/Reload	0	activate	executeCommand
 gap:historical	app-menu	Button/Space Work	0	activate	showProfileInWindow
 gap:historical	app-menu	Button/Toggle Sidebar	0	activate	toggleSidebar
-case_app_menu_command_bar	app-menu	MenuItem/Command Bar	0	activate	openCommandOverlay
 gap:historical	app-menu	MenuItem/Downloads	0	activate	executeCommand
 gap:historical	app-menu	MenuItem/Extensions	0	activate	executeCommand
 gap:historical	app-menu	MenuItem/Find in Page	0	activate	executeCommand

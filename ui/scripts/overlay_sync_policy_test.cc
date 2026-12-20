@@ -275,9 +275,9 @@ void TestFindShortcutHidesVisibleOverlayAndPassesThrough() {
   assert(router.hide_calls == 1);
 
   // Other shortcuts do not trigger the find pre-hide helper.
-  assert(!ShouldHideOverlayBeforeShortcut("command_palette", true));
   assert(!ShouldHideOverlayBeforeShortcut("focus_location", true));
   assert(!ShouldHideOverlayBeforeShortcut("new_tab", true));
+  assert(!ShouldHideOverlayBeforeShortcut("search_tabs", true));
   assert(!ShouldHideOverlayBeforeShortcut("", true));
 }
 

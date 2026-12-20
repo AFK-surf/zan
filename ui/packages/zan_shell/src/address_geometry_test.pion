@@ -12,7 +12,7 @@ fn ag_column(width : Double, side : Double) -> (Double, Double) {
   if width > side + 540.0 { (side, width - side) } else { (0.0, width) }
 }
 
-test "Address and New Tab palettes center on the whole window, command and tab search on the page column" {
+test "Address, New Tab, and legacy command palettes center on the whole window, tab search on the page column" {
   with_zan_test_globals(fn() {
     for mode in ["navigate", "newTab", "command", "tabs"] {
       // (viewport, address width, search width and left edge measured on main).
@@ -23,7 +23,7 @@ test "Address and New Tab palettes center on the whole window, command and tab s
       ] {
         let width = size.0
         let address_width = size.1
-        let address = mode == "navigate" || mode == "newTab"
+        let address = mode == "navigate" || mode == "newTab" || mode == "command"
         let intent = if mode == "tabs" { "command" } else { mode }
         let search_scope = if mode == "tabs" { "tabs" } else { "all" }
         let store = SidebarStore::new(92, fn(_,_) { () }, fn(_,_,_,_) { () })

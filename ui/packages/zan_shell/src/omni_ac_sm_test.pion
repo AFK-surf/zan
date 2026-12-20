@@ -41,6 +41,7 @@ fn sm_submit_str(s : OmniSmSubmit) -> String {
     OmniSmSubmit::SubmitText(t) => "text:" + t
     OmniSmSubmit::SubmitSwitchTab(id) => "tab:" + id
     OmniSmSubmit::SubmitCommand(c) => "cmd:" + c
+    OmniSmSubmit::SubmitSwitchSpace(id) => "space:" + id
     OmniSmSubmit::SubmitCopy(v) => "copy:" + v
     OmniSmSubmit::SubmitItemUrl(u) => "url:" + u
   }

@@ -715,7 +715,7 @@ def case_delete_space_menu(browser, name, space_id):
     def removed():
         last["spaces"] = {key: item.get("name") for key, item in stored_spaces(browser).items()}
         last["after"] = {label: len(browser.desktop.find(label))
-                         for label in (confirm, "Cancel Delete Space", "Command Bar")}
+                         for label in (confirm, "Cancel Delete Space", "Omnibox Suggestions")}
         return space_id not in last["spaces"] and not any(last["after"].values())
 
     try:
@@ -892,9 +892,6 @@ def check_profiles(exe, lib):
             if TRACE.enabled:
                 case_rename(browser, created)
                 close_settings(browser, "Settings closed before trace cases")
-                # (the Zan Menu is the sidebar's on Windows alone: macOS keeps its menu bar, runtime_inventory.STATE_PLATFORMS)
-                if sys.platform == "win32":
-                    app_menu.check_command_bar(browser, until)
                 case_drag_before(browser)
                 check_navigation(browser, until, before_input=TRACE.finish)
                 app_menu.check_pages(browser, until, settings=True)

@@ -364,7 +364,7 @@ int main() {
     // 5. End-to-end AppKit commandDispatch -> ZanOverlayWidget::ExecuteBrowserCommand:
     //    Non-overlay commands (IDC_FIND*, IDC_CLOSE_TAB, IDC_RELOAD, IDC_PRINT)
     //    must Hide() before ExecuteCommand, while IDC_FOCUS_LOCATION /
-    //    IDC_FOCUS_SEARCH / IDC_NEW_TAB must NEVER Hide() beforehand.
+    //    IDC_NEW_TAB must NEVER Hide() beforehand.
     {
       views::NativeViewHost host;
       host.widget = &fake_widget;
@@ -384,7 +384,6 @@ int main() {
       constexpr int kIdcFindPrevious = 37002;
       constexpr int kIdcFocusToolbar = 39000;
       constexpr int kIdcFocusLocation = 39001;
-      constexpr int kIdcFocusSearch = 39002;
       constexpr int kIdcOptions = 40015;
       constexpr int kIdcTabSearch = 52500;
       chrome::g_enabled.clear();
@@ -396,7 +395,6 @@ int main() {
       chrome::g_enabled.insert({&host_browser, kIdcPrint});
       chrome::g_enabled.insert({&host_browser, kIdcFocusToolbar});
       chrome::g_enabled.insert({&host_browser, kIdcFocusLocation});
-      chrome::g_enabled.insert({&host_browser, kIdcFocusSearch});
       chrome::g_enabled.insert({&host_browser, kIdcNewTab});
       chrome::g_enabled.insert({&host_browser, kIdcOptions});
       chrome::g_enabled.insert({&host_browser, kIdcTabSearch});
@@ -440,7 +438,7 @@ int main() {
       }
 
       // Overlay-retargeting commands (ShowFromHost) -> ExecuteCommand without prior Hide().
-      for (int cmd : {kIdcFocusToolbar, kIdcFocusLocation, kIdcFocusSearch,
+      for (int cmd : {kIdcFocusToolbar, kIdcFocusLocation,
                       kIdcNewTab, kIdcOptions, kIdcTabSearch}) {
         overlay.showing = true;
         window.fakeVisible = YES;

@@ -1,6 +1,5 @@
 ///| Lean pure-data UI contracts shared between `shell_ui` and `zan_shell` (MIT, adapted from Farview proto).
 
-pub let COMMAND_BAR_MAX_ITEMS : Int = 7
 pub let TAB_SEARCH_MAX_OPEN : Int = 8
 pub let TAB_SEARCH_MAX_CLOSED : Int = 4
 
@@ -45,32 +44,6 @@ pub fn shortcut_toggle_sidebar(mac : Bool) -> String {
 
 pub fn shortcut_save_page(mac : Bool) -> String {
   if mac { shortcut_shift_mod_label(mac, "S") } else { shortcut_mod_label(mac, "S") }
-}
-
-// --- Command Bar ---
-
-#derive(Eq)
-pub enum CommandKind {
-  SwitchTab
-  SwitchSpace
-  NewSpace
-  Action
-  NavigateUrl
-  SearchWeb
-}
-
-#derive(Eq)
-pub struct CommandBarItem {
-  pub kind : CommandKind
-  pub id : String
-  pub title : String
-  pub subtitle : String
-  pub badge : String
-  pub shortcut : String
-  pub monogram : String
-  pub accent : Int64
-  pub is_tab : Bool
-  pub is_space : Bool
 }
 
 // --- Omnibox Suggestions ---
