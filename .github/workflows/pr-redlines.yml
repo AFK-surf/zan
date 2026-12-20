@@ -83,7 +83,7 @@ jobs:
           if [ "${RUN_PREBUILT_PION_TEST:-0}" = "1" ]; then
             PION_TEST_LOG="$(mktemp)"
             trap 'rm -f "$PION_TEST_LOG"' EXIT
-            python3 -B .github/scripts/test_fetch_prebuilt_pion.py > "$PION_TEST_LOG" 2>&1 &
+            python3 -B ui/scripts/run_prebuilt_pion_tests.py > "$PION_TEST_LOG" 2>&1 &
             PION_TEST_PID=$!
           fi
           BUDGET_RC=0
