@@ -7,11 +7,13 @@ import test from "node:test";
 import {
   assertCleanZanEngineTree,
   buildCompileCommand,
+  buildLockedReenterArgs,
   buildManifestSnippet,
   collectPatchPaths,
   inferPrevEngineVersion,
   parseBuildArgs,
   readPatchSurface,
+  resolveChromiumLock,
   resolveDeveloperDir,
   resolveGitCachePath,
   restoreUnchangedMtimes,
@@ -449,4 +451,178 @@ test("manifest-out writes manifest JSON to nested path and buildEnv forwards GIT
   assert.equal(res.manifestOut, manifestOut);
   assert.equal(fs.existsSync(manifestOut), true);
   assert.deepEqual(JSON.parse(fs.readFileSync(manifestOut, "utf8")), res.snippet);
+});
+
+test("resolveChromiumLock respects ZAN_CHROMIUM_LOCK_HELD, ZAN_CHROMIUM_LOCK, PATH, and ~/.local/bin fallback", () => {
+  const existsOnly = (...allowed) => (p) => allowed.includes(p);
+
+  assert.equal(
+    resolveChromiumLock({
+      env: { ZAN_CHROMIUM_LOCK_HELD: "1", ZAN_CHROMIUM_LOCK: "/opt/bin/zan-chromium-lock" },
+      homeDir: "/Users/sf-00",
+      existsSync: existsOnly("/opt/bin/zan-chromium-lock", "/Users/sf-00/.local/bin/zan-chromium-lock"),
+    }),
+    "",
+    "must not re-acquire lock when ZAN_CHROMIUM_LOCK_HELD=1",
+  );
+
+  assert.equal(
+    resolveChromiumLock({
+      env: { ZAN_CHROMIUM_LOCK: "~/custom/zan-chromium-lock" },
+      homeDir: "/Users/sf-00",
+      existsSync: existsOnly("/Users/sf-00/custom/zan-chromium-lock"),
+    }),
+    "/Users/sf-00/custom/zan-chromium-lock",
+  );
+
+  assert.equal(
+    resolveChromiumLock({
+      env: { ZAN_CHROMIUM_LOCK: "custom-lock", PATH: "/usr/bin:/opt/locks" },
+      homeDir: "/Users/sf-00",
+      existsSync: existsOnly("/opt/locks/custom-lock"),
+    }),
+    "/opt/locks/custom-lock",
+    "explicit bare ZAN_CHROMIUM_LOCK command name must resolve via PATH",
+  );
+
+  assert.throws(
+    () =>
+      resolveChromiumLock({
+        env: { ZAN_CHROMIUM_LOCK: "/nonexistent/zan-chromium-lock" },
+        homeDir: "/Users/sf-00",
+        existsSync: () => false,
+      }),
+    /Configured ZAN_CHROMIUM_LOCK is not an executable file/,
+    "explicit invalid ZAN_CHROMIUM_LOCK path must fail closed instead of silently running unlocked",
+  );
+
+  assert.throws(
+    () =>
+      resolveChromiumLock({
+        env: { ZAN_CHROMIUM_LOCK: "missing-lock-cmd", PATH: "/usr/bin" },
+        homeDir: "/Users/sf-00",
+        existsSync: () => false,
+      }),
+    /Configured ZAN_CHROMIUM_LOCK is not an executable file/,
+    "explicit missing bare ZAN_CHROMIUM_LOCK command must fail closed",
+  );
+
+  assert.equal(
+    resolveChromiumLock({
+      env: { PATH: "/usr/bin:/Users/sf-00/.local/bin" },
+      homeDir: "/Users/sf-00",
+      existsSync: existsOnly("/Users/sf-00/.local/bin/zan-chromium-lock"),
+    }),
+    "/Users/sf-00/.local/bin/zan-chromium-lock",
+  );
+
+  assert.equal(
+    resolveChromiumLock({
+      env: { PATH: "/usr/bin" },
+      homeDir: "/Users/sf-00",
+      existsSync: existsOnly("/Users/sf-00/.local/bin/zan-chromium-lock"),
+    }),
+    "/Users/sf-00/.local/bin/zan-chromium-lock",
+  );
+
+  assert.equal(
+    resolveChromiumLock({
+      env: { PATH: "/usr/bin" },
+      homeDir: "/Users/ci",
+      existsSync: () => false,
+    }),
+    "",
+    "must be transparent on machines without zan-chromium-lock (e.g. CI)",
+  );
+});
+
+test("runMacHostBuild wraps non-dry-run builds with zan-chromium-lock unless already held or --no-lock", (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "zan-mac-lock-test-"));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+
+  const lockBin = path.join(tmp, ".local", "bin", "zan-chromium-lock");
+  fs.mkdirSync(path.dirname(lockBin), { recursive: true });
+  fs.writeFileSync(lockBin, "#!/bin/sh\nexit 0\n");
+  fs.chmodSync(lockBin, 0o755);
+
+  const outDir = path.join(tmp, "out");
+  fs.mkdirSync(outDir, { recursive: true });
+
+  // 1) --dry-run skips lock invocation but surfaces lockCmd in plan.
+  const dryOpts = parseBuildArgs(["--dry-run", "--out-dir", outDir, "--engine-version", "0.5.11-m159.0.8154.113"], {
+    repoDir,
+    env: {},
+    homeDir: tmp,
+    cpuCount: 8,
+    existsSync: fs.existsSync,
+  });
+  assert.equal(dryOpts.lockCmd, lockBin);
+  let dryRuns = 0;
+  const dryRes = runMacHostBuild(dryOpts, {
+    run: () => {
+      dryRuns++;
+      return "";
+    },
+    log: () => {},
+    env: {},
+  });
+  assert.equal(dryRuns, 0);
+  assert.equal(dryRes.plan.lockCmd, lockBin);
+
+  // 2) Direct run without ZAN_CHROMIUM_LOCK_HELD wraps entire build via zan-chromium-lock --label ... -- node build-mac-host.mjs --no-lock ...
+  const buildOpts = parseBuildArgs(["--out-dir", outDir, "--engine-version", "0.5.11-m159.0.8154.113", "--jobs", "6"], {
+    repoDir,
+    env: {},
+    homeDir: tmp,
+    cpuCount: 8,
+    existsSync: fs.existsSync,
+  });
+  const calls = [];
+  const lockedRes = runMacHostBuild(buildOpts, {
+    run: (cmd, args) => {
+      calls.push({ cmd, args });
+      return "";
+    },
+    log: () => {},
+    env: {},
+  });
+  assert.equal(lockedRes.locked, true);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].cmd, lockBin);
+  assert.deepEqual(calls[0].args, buildLockedReenterArgs(buildOpts));
+  assert.equal(calls[0].args[0], "--label");
+  assert.equal(calls[0].args[1], "build-mac-host:0.5.11-m159.0.8154.113");
+  assert.equal(calls[0].args[2], "--");
+  assert.ok(calls[0].args.includes("--no-lock"), "re-entered command must pass --no-lock to prevent recursion");
+
+  // 3) When ZAN_CHROMIUM_LOCK_HELD=1 (e.g. called from ensure-mac-host.mjs), do NOT invoke lockBin.
+  const heldOpts = parseBuildArgs(["--out-dir", outDir, "--engine-version", "0.5.11-m159.0.8154.113"], {
+    repoDir,
+    env: { ZAN_CHROMIUM_LOCK_HELD: "1" },
+    homeDir: tmp,
+    cpuCount: 8,
+    existsSync: fs.existsSync,
+  });
+  assert.equal(heldOpts.lockCmd, "");
+  assert.throws(
+    () =>
+      runMacHostBuild(heldOpts, {
+        run: (cmd, args) => {
+          if (cmd === lockBin) throw new Error("must not re-invoke zan-chromium-lock when ZAN_CHROMIUM_LOCK_HELD=1");
+          if (cmd === "git" && args.includes("--porcelain")) return " M engine/VERSION\n";
+          return "";
+        },
+        log: () => {},
+        env: { ZAN_CHROMIUM_LOCK_HELD: "1" },
+      }),
+    /dirty Zan tree/,
+  );
+
+  // 4) Non-executable lock file is ignored.
+  fs.chmodSync(lockBin, 0o644);
+  assert.equal(
+    resolveChromiumLock({ env: {}, homeDir: tmp, existsSync: fs.existsSync }),
+    "",
+    "non-executable zan-chromium-lock must be ignored",
+  );
 });

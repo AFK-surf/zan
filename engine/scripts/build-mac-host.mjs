@@ -40,6 +40,78 @@ export function inferPrevEngineVersion(prevTarball) {
   return m ? m[1] : "";
 }
 
+function isExecutableFile(p, existsSync = fs.existsSync) {
+  if (!p) return false;
+  if (existsSync !== fs.existsSync) return Boolean(existsSync(p));
+  try {
+    fs.accessSync(p, fs.constants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function findExecutableInPath(cmd, { env = process.env, existsSync = fs.existsSync } = {}) {
+  if (!cmd) return "";
+  if (cmd.includes(path.sep) || cmd.includes("/")) {
+    return isExecutableFile(cmd, existsSync) ? cmd : "";
+  }
+  for (const dir of (env.PATH || "").split(path.delimiter)) {
+    if (!dir) continue;
+    const full = path.join(dir, cmd);
+    if (isExecutableFile(full, existsSync)) return full;
+  }
+  return "";
+}
+
+export function resolveChromiumLock({ env = process.env, homeDir = os.homedir(), existsSync = fs.existsSync } = {}) {
+  if (env.ZAN_CHROMIUM_LOCK_HELD === "1") return "";
+  const explicit = (env.ZAN_CHROMIUM_LOCK || "").trim();
+  if (explicit) {
+    const hasPathSep = explicit.includes(path.sep) || explicit.includes("/") || explicit === "~" || explicit.startsWith("~/");
+    const resolved = hasPathSep
+      ? (isExecutableFile(expandHome(explicit, homeDir), existsSync) ? expandHome(explicit, homeDir) : "")
+      : findExecutableInPath(explicit, { env, existsSync });
+    if (!resolved) {
+      throw new Error(`Configured ZAN_CHROMIUM_LOCK is not an executable file: ${explicit}`);
+    }
+    return resolved;
+  }
+  const inPath = findExecutableInPath("zan-chromium-lock", { env, existsSync });
+  if (inPath) return inPath;
+  const fallback = path.join(homeDir, ".local", "bin", "zan-chromium-lock");
+  return isExecutableFile(fallback, existsSync) ? fallback : "";
+}
+
+export function buildLockedReenterArgs(
+  opts,
+  { scriptPath = fileURLToPath(import.meta.url), nodePath = process.execPath } = {},
+) {
+  const innerArgs = [
+    scriptPath,
+    "--no-lock",
+    "--chromium-src",
+    opts.chromiumSrc,
+    "--depot-tools",
+    opts.depotTools,
+    ...(opts.developerDir ? ["--developer-dir", opts.developerDir] : []),
+    "--engine-version",
+    opts.engineVersion,
+    "--out-dir",
+    opts.outDir,
+    "--jobs",
+    String(opts.jobs),
+    "--gn-profile",
+    opts.gnProfile,
+    ...(opts.prevTarball ? ["--prev-tarball", opts.prevTarball] : []),
+    ...(opts.prevEngineVersion ? ["--prev-engine-version", opts.prevEngineVersion] : []),
+    ...(opts.expectedChromiumCommit ? ["--allow-chromium-commit", opts.expectedChromiumCommit] : []),
+    ...(opts.manifestOut ? ["--manifest-out", opts.manifestOut] : []),
+    ...(opts.skipCompile ? ["--skip-compile"] : []),
+  ];
+  return ["--label", `build-mac-host:${opts.engineVersion}`, "--", nodePath, ...innerArgs];
+}
+
 export function resolveGitCachePath({ env = process.env, homeDir = os.homedir(), existsSync = fs.existsSync } = {}) {
   const explicit = (env.GIT_CACHE_PATH || "").trim();
   if (explicit) return explicit;
@@ -80,6 +152,7 @@ export function parseBuildArgs(
     allowChromiumCommit: "",
     gnProfile: "default",
     manifestOut: "",
+    noLock: false,
     skipCompile: false,
     dryRun: false,
   };
@@ -100,7 +173,9 @@ export function parseBuildArgs(
 
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
-    if (a === "--skip-compile") {
+    if (a === "--no-lock") {
+      flags.noLock = true;
+    } else if (a === "--skip-compile") {
       flags.skipCompile = true;
     } else if (a === "--dry-run") {
       flags.dryRun = true;
@@ -141,6 +216,7 @@ export function parseBuildArgs(
   const prevEngineVersion = flags.prevEngineVersion || inferPrevEngineVersion(prevTarball);
   const manifestOut = flags.manifestOut ? path.resolve(expandHome(flags.manifestOut, homeDir)) : "";
   const gitCachePath = resolveGitCachePath({ env, homeDir, existsSync });
+  const lockCmd = flags.noLock ? "" : resolveChromiumLock({ env, homeDir, existsSync });
 
   return {
     repoDir,
@@ -157,6 +233,8 @@ export function parseBuildArgs(
     gnProfile: flags.gnProfile,
     manifestOut,
     gitCachePath,
+    lockCmd,
+    noLock: flags.noLock,
     skipCompile: flags.skipCompile,
     dryRun: flags.dryRun,
   };
@@ -287,6 +365,7 @@ export function runMacHostBuild(
     run = execFileSync,
     log = console.log,
     existsSync = fs.existsSync,
+    env = process.env,
     computeTreeSha256 = (dir) => defaultComputeTreeSha256(dir, run),
     buildDelta = null,
     buildRecordFn = (sha256) => recordFor(opts.repoDir, "HEAD", PLATFORM, sha256, "receipt", opts.gnProfile),
@@ -296,7 +375,13 @@ export function runMacHostBuild(
   const tarballPath = path.join(opts.outDir, tarballName);
   const compileCmd = buildCompileCommand(opts);
   const gitCachePath =
-    opts.gitCachePath !== undefined ? opts.gitCachePath : resolveGitCachePath({ env: process.env, existsSync });
+    opts.gitCachePath !== undefined ? opts.gitCachePath : resolveGitCachePath({ env, existsSync });
+  const lockCmd =
+    opts.noLock || env.ZAN_CHROMIUM_LOCK_HELD === "1"
+      ? ""
+      : opts.lockCmd !== undefined
+        ? opts.lockCmd
+        : resolveChromiumLock({ env, existsSync });
   const plan = {
     platform: PLATFORM,
     repoDir: opts.repoDir,
@@ -310,6 +395,7 @@ export function runMacHostBuild(
     jobs: opts.jobs,
     manifestOut: opts.manifestOut || null,
     gitCachePath: gitCachePath || null,
+    lockCmd: lockCmd || null,
     skipCompile: opts.skipCompile,
     prevTarball: opts.prevTarball || null,
     prevEngineVersion: opts.prevEngineVersion || null,
@@ -340,9 +426,25 @@ export function runMacHostBuild(
     return { dryRun: true, plan };
   }
 
+  if (lockCmd) {
+    const lockArgs = buildLockedReenterArgs(opts);
+    log(`Acquiring Chromium build lock via ${lockCmd} ...`);
+    run(lockCmd, lockArgs, { stdio: "inherit", env });
+    const snippetPath = path.join(opts.outDir, `${PLATFORM}.manifest.json`);
+    const snippet = fs.existsSync(snippetPath) ? JSON.parse(fs.readFileSync(snippetPath, "utf8")) : null;
+    return {
+      dryRun: false,
+      locked: true,
+      tarballPath,
+      snippetPath,
+      manifestOut: opts.manifestOut || null,
+      snippet,
+    };
+  }
+
   const buildEnv = {
-    ...process.env,
-    PATH: `${opts.depotTools}:${process.env.PATH || ""}`,
+    ...env,
+    PATH: `${opts.depotTools}:${env.PATH || ""}`,
     DEPOT_TOOLS_UPDATE: "0",
     ...(opts.developerDir ? { DEVELOPER_DIR: opts.developerDir } : {}),
     ...(gitCachePath ? { GIT_CACHE_PATH: gitCachePath } : {}),

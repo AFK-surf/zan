@@ -348,3 +348,143 @@ test("sync-engine.mjs --dev supports local hosts fast path, R2 download + SHA-25
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test("sync-engine.mjs --dev retries archive download once with ?cb= on 404 to bypass stale edge 404 cache", async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "zan-sync-404-retry-test-"));
+  const rootDir = path.resolve(scriptDir, "..", "..");
+  const platform = "darwin-arm64";
+  const engineKey = computeEngineKey(rootDir, "HEAD", platform).key;
+  let server;
+  try {
+    const r2Src = path.join(tmp, "r2-src");
+    fs.mkdirSync(path.join(r2Src, "Chromium.app", "Contents", "MacOS"), { recursive: true });
+    fs.writeFileSync(path.join(r2Src, "Chromium.app", "Contents", "MacOS", "Chromium"), "r2-recovered-after-404");
+    const r2Tar = path.join(tmp, "r2-dev.tar.gz");
+    execFileSync("tar", ["-C", r2Src, "-czf", r2Tar, "Chromium.app"]);
+    const r2Sha = sha256File(r2Tar);
+
+    const archiveHits = [];
+    let archiveMode = "404-then-cb-200";
+    let archiveQuerySuffix = "";
+    server = http.createServer((req, res) => {
+      const parsed = new URL(req.url, "http://127.0.0.1");
+      if (parsed.pathname === `/dev/${engineKey}/build.json`) {
+        res.setHeader("Content-Type", "application/json");
+        res.end(
+          JSON.stringify({
+            engineKey,
+            url: `dev/${engineKey}/zan-engine-${platform}.tar.gz${archiveQuerySuffix}`,
+            sha256: r2Sha,
+          }),
+        );
+        return;
+      }
+      if (parsed.pathname === `/dev/${engineKey}/zan-engine-${platform}.tar.gz`) {
+        const cb = parsed.searchParams.get("cb");
+        archiveHits.push({ pathname: parsed.pathname, v: parsed.searchParams.get("v"), cb });
+        if (archiveMode === "404-then-cb-200" && !cb) {
+          res.statusCode = 404;
+          res.end("stale edge 404");
+          return;
+        }
+        if (archiveMode === "always-404") {
+          res.statusCode = 404;
+          res.end("missing");
+          return;
+        }
+        fs.createReadStream(r2Tar).pipe(res);
+        return;
+      }
+      res.statusCode = 404;
+      res.end("not found");
+    });
+    await new Promise((r) => server.listen(0, "127.0.0.1", r));
+    const baseUrl = `http://127.0.0.1:${server.address().port}`;
+    const emptyHostsDir = path.join(tmp, "empty-hosts");
+
+    // 1. Stale 404 on bare GET -> automatic single retry with ?cb= -> 200 succeeds.
+    const engineDirRetry = path.join(tmp, "engine-retry");
+    await execFileAsync(process.execPath, [
+      syncScript,
+      "--dev",
+      "--platform",
+      platform,
+      "--engine-dir",
+      engineDirRetry,
+      "--hosts-dir",
+      emptyHostsDir,
+      "--r2-base-url",
+      baseUrl,
+    ]);
+    assert.equal(archiveHits.length, 2, "must try bare URL first then retry once with ?cb=");
+    assert.equal(archiveHits[0].cb, null);
+    assert.ok(archiveHits[1].cb && archiveHits[1].cb.length > 0, "retry request must carry ?cb= cache-buster");
+    assert.equal(
+      fs.readFileSync(
+        path.join(engineDirRetry, `dev-${engineKey}`, platform, "Chromium.app", "Contents", "MacOS", "Chromium"),
+        "utf8",
+      ),
+      "r2-recovered-after-404",
+    );
+
+    // 1b. Query + fragment (?v=1#abc): cb= must be added as a real query parameter (not swallowed by #abc) and ext resolved from pathname.
+    archiveHits.length = 0;
+    archiveQuerySuffix = "?v=1#abc";
+    const engineDirFragment = path.join(tmp, "engine-fragment");
+    await execFileAsync(process.execPath, [
+      syncScript,
+      "--dev",
+      "--platform",
+      platform,
+      "--engine-dir",
+      engineDirFragment,
+      "--hosts-dir",
+      emptyHostsDir,
+      "--r2-base-url",
+      baseUrl,
+    ]);
+    assert.equal(archiveHits.length, 2);
+    assert.equal(archiveHits[0].v, "1");
+    assert.equal(archiveHits[0].cb, null);
+    assert.equal(archiveHits[1].v, "1");
+    assert.ok(archiveHits[1].cb && archiveHits[1].cb.length > 0, "retry must send cb as a real query param before #abc");
+    assert.equal(
+      fs.readFileSync(
+        path.join(engineDirFragment, `dev-${engineKey}`, platform, "Chromium.app", "Contents", "MacOS", "Chromium"),
+        "utf8",
+      ),
+      "r2-recovered-after-404",
+    );
+    archiveQuerySuffix = "";
+
+    // 2. Real 404 (both bare GET and ?cb= return 404) fails after exactly 2 requests.
+    archiveHits.length = 0;
+    archiveMode = "always-404";
+    const engineDirAlways404 = path.join(tmp, "engine-always-404");
+    await assert.rejects(
+      () =>
+        execFileAsync(process.execPath, [
+          syncScript,
+          "--dev",
+          "--platform",
+          platform,
+          "--engine-dir",
+          engineDirAlways404,
+          "--hosts-dir",
+          emptyHostsDir,
+          "--r2-base-url",
+          baseUrl,
+        ]),
+      (err) => /HTTP 404/.test(err.stderr || err.message),
+    );
+    assert.equal(archiveHits.length, 2, "must not retry more than once on persistent 404");
+    assert.equal(archiveHits[0].cb, null);
+    assert.ok(archiveHits[1].cb && archiveHits[1].cb.length > 0);
+  } finally {
+    if (server) {
+      server.closeAllConnections?.();
+      await new Promise((r) => server.close(r));
+    }
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

@@ -52,8 +52,22 @@ function resolveArtifactUrl(relOrAbs, baseUrl) {
     : `${baseUrl.replace(/\/+$/, "")}/${relOrAbs.replace(/^\/+/, "")}`;
 }
 
+function hasCacheBustParam(url) {
+  try {
+    return new URL(url).searchParams.has("cb");
+  } catch {
+    return /[?&]cb=/.test(url);
+  }
+}
+
 async function downloadAndVerify(url, dstPath, expectedSha) {
-  const res = await fetch(url, { headers });
+  let fetchUrl = url;
+  let res = await fetch(fetchUrl, { headers });
+  if (res.status === 404 && !hasCacheBustParam(fetchUrl)) {
+    await res.body?.cancel?.().catch(() => {});
+    fetchUrl = withCacheBust(url);
+    res = await fetch(fetchUrl, { headers });
+  }
   if (!res.ok || !res.body) {
     throw new Error(`Download failed: HTTP ${res.status} ${res.statusText}`);
   }
@@ -113,9 +127,29 @@ function swapIntoCache(extractDir, cacheDir) {
   }
 }
 
+function archiveExtForUrl(url) {
+  let pathname = url;
+  try {
+    pathname = new URL(url).pathname;
+  } catch {
+    pathname = url.split(/[?#]/)[0];
+  }
+  return pathname.endsWith(".zip") ? ".zip" : pathname.endsWith(".tar.gz") ? ".tar.gz" : ".tar.zst";
+}
+
 function withCacheBust(url) {
-  const sep = url.includes("?") ? "&" : "?";
-  return `${url}${sep}cb=${Date.now()}-${crypto.randomBytes(6).toString("hex")}`;
+  const token = `${Date.now()}-${crypto.randomBytes(6).toString("hex")}`;
+  try {
+    const parsed = new URL(url);
+    parsed.searchParams.set("cb", token);
+    return parsed.toString();
+  } catch {
+    const hashIdx = url.indexOf("#");
+    const base = hashIdx >= 0 ? url.slice(0, hashIdx) : url;
+    const hash = hashIdx >= 0 ? url.slice(hashIdx) : "";
+    const sep = base.includes("?") ? "&" : "?";
+    return `${base}${sep}cb=${token}${hash}`;
+  }
 }
 
 async function runDevSync() {
@@ -180,7 +214,7 @@ async function runDevSync() {
     }
 
     const archiveUrl = resolveArtifactUrl(buildJson.url, r2BaseUrl);
-    const ext = archiveUrl.endsWith(".zip") ? ".zip" : archiveUrl.endsWith(".tar.gz") ? ".tar.gz" : ".tar.zst";
+    const ext = archiveExtForUrl(archiveUrl);
     const archivePath = path.join(stageDir, `host${ext}`);
     console.log(`Downloading ${archiveUrl} ...`);
     await downloadAndVerify(archiveUrl, archivePath, buildJson.sha256);
@@ -309,7 +343,7 @@ async function tryIncrementalDeltaSync(stageDir, extractDir) {
 fs.mkdirSync(engineRoot, { recursive: true });
 const stageDir = fs.mkdtempSync(path.join(engineRoot, `.stage-${platformKey}-`));
 const archiveUrl = resolveArtifactUrl(entry.url, manifest.r2BaseUrl);
-const ext = archiveUrl.endsWith(".zip") ? ".zip" : archiveUrl.endsWith(".tar.gz") ? ".tar.gz" : ".tar.zst";
+const ext = archiveExtForUrl(archiveUrl);
 const archivePath = path.join(stageDir, `host${ext}`);
 const extractDir = path.join(stageDir, "unpacked");
 fs.mkdirSync(extractDir, { recursive: true });

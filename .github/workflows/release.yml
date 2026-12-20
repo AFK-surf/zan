@@ -13,13 +13,13 @@ on:
       publish_release:
         description: "Publish release artifacts to R2 & create/verify Git tag v<version>"
         type: boolean
-        default: true
+        default: false
       create_github_release:
         description: "Also create/upload a GitHub Release (default false: GitHub tags only, binaries on R2)"
         type: boolean
         default: false
       reuse_run_id:
-        description: "Optional prior Release Zan run ID whose signed macOS and packaged Windows artifacts to reuse for R2 publish"
+        description: "Optional prior Release Zan run ID whose signed macOS and packaged Windows artifacts to reuse for R2 publish (dispatch from --ref main; tag is placed on the reused run's SHA—avoid workflow edits between dry-run and publish)"
         type: string
         default: ""
       require_win_signing:
