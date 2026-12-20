@@ -114,6 +114,9 @@ class ZanShellView : public views::View,
   int trailing_seam_inset_dip() const { return trailing_seam_inset_dip_; }
   void SetFlyoutLayoutActive(bool active, ShadowFrameView* shadow);
   bool flyout_layout_active() const { return flyout_layout_active_; }
+  bool ShouldKeepFlyoutOpenForFocus(const views::View* focused_view) const;
+  void ReleaseFlyoutPassiveFocus();
+  void CancelFlyoutPassiveFocusRelease();
   void SetDockingFlyoutActive(bool active);
   bool docking_flyout_active() const { return docking_flyout_active_; }
   int GetFlyoutWindowInset() const;
@@ -204,6 +207,7 @@ class ZanShellView : public views::View,
   void OnWinFlyoutTextureDragRects(const ZanInvarRect* rects, uint32_t count);
   bool OnWinFlyoutTextureUnhandledKey(uint32_t key_code, uint32_t mods);
 #endif
+  void CompleteReleaseFlyoutPassiveFocus(uint64_t generation);
   void OnCopyCurrentUrlVerified(std::u16string expected,
                                 base::OnceCallback<void(bool)> done,
                                 std::u16string actual);
@@ -241,6 +245,8 @@ class ZanShellView : public views::View,
   bool win_flyout_texture_fallback_ = false;
   bool win_flyout_texture_active_ = false;
   bool deferred_invar_init_pending_ = false;
+  uint64_t flyout_focus_release_gen_ = 0;
+  bool sidebar_transient_open_ = false;
 #endif
   raw_ptr<views::View> extension_popup_anchor_ = nullptr;
   bool last_fullscreen_ = false;

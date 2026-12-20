@@ -1248,6 +1248,26 @@ void TestWinZeroVblankPopupAndFlyoutPolicy() {
   { auto t = clear_ok; t.has_surface_id = false; assert(!ShouldClearFlyoutVisualAfterHide(t)); }
 }
 
+void TestFlyoutFocusKeepOpenPolicy() {
+  using zan::ShouldKeepFlyoutOpenForFocusedView;
+  // Focus outside region never pins flyout open.
+  assert(!ShouldKeepFlyoutOpenForFocusedView(false, false, false, false));
+  assert(!ShouldKeepFlyoutOpenForFocusedView(false, true, true, true));
+  // Passive pointer focus left on Windows ZanInvarTextureViewWin (no active
+  // text input, no transient sidebar menu) must NOT pin the hover flyout open
+  // after pointer exit.
+  assert(!ShouldKeepFlyoutOpenForFocusedView(true, true, false, false));
+  // Active inline text editing / IME inside ZanInvarTextureViewWin DOES keep
+  // the flyout open so renaming a tab/folder never collapses mid-typing.
+  assert(ShouldKeepFlyoutOpenForFocusedView(true, true, true, false));
+  // Open transient sidebar menu (e.g. Alt+F / F10 Zan Menu) DOES keep the
+  // flyout open until dismissed.
+  assert(ShouldKeepFlyoutOpenForFocusedView(true, true, false, true));
+  // Other focused child views inside region (e.g. keyboard resize handle) still
+  // keep the flyout open.
+  assert(ShouldKeepFlyoutOpenForFocusedView(true, false, false, false));
+}
+
 }  // namespace
 
 int main() {
@@ -1268,6 +1288,7 @@ int main() {
   TestBackgroundTabToastPolicy();
   TestFlyoutPresentNowPolicy();
   TestWinZeroVblankPopupAndFlyoutPolicy();
+  TestFlyoutFocusKeepOpenPolicy();
   std::printf("win_layout_policy_test: PASS (endpoint rounding, 3-state sidebar, page-inset trigger, header contrast, 16ms snapshot gate, child HWND placement + member Z-epoch + retry, overlay base flush, child HWND shortcut forwarding, favicon host/hash parity, omnibox policy, extensions policy, updater policy, copy-url & background-tab toast policy, flyout present_now policy, win 0-vblank popup/flyout policy)\n");
   return 0;
 }

@@ -2492,6 +2492,16 @@ def run_toggle_sidebar_probe(td: pathlib.Path, hover: str) -> None:
         "ZanVtsHelper::", "Harness::")
     dock_target = upto(apply_src, "        const int target_width = zan::IsShellEnabled()",
                        "\n        if (last_vertical_tab_strip_width_ > target_width) {")
+    focus_keeps_expanded_block = upto(
+        apply_src,
+        "  const views::View* focused_view =",
+        "\n  const bool should_expand =",
+    )
+    animate_focus_release_block = upto(
+        apply_src,
+        "  if (zan::IsShellEnabled()) {\n    if (auto* shell = static_cast<zan::ZanShellView*>(",
+        "\n  if (auto it = ZanVtsHelpers().find(this);",
+    )
     probe = prelude + stubs.STD_INCLUDES + r"""#include <array>
 #include <cmath>
 #include <cstddef>
@@ -2712,6 +2722,14 @@ struct ZanShellView {
   void SetFlyoutCornerRadii(int, int) {}
   void SetVisible(bool v) { visible = v; }
   void SetBoundsRect(gfx::Rect r) { rect = r; }
+  bool keep_flyout_open_for_focus = true;
+  int cancel_focus_release_calls = 0;
+  int release_focus_calls = 0;
+  bool ShouldKeepFlyoutOpenForFocus(const views::View*) const {
+    return keep_flyout_open_for_focus;
+  }
+  void CancelFlyoutPassiveFocusRelease() { ++cancel_focus_release_calls; }
+  void ReleaseFlyoutPassiveFocus() { ++release_focus_calls; }
 };
 }  // namespace zan
 
@@ -2736,8 +2754,8 @@ struct StateController {
 };
 
 struct FocusManager {
-  const void* focused = nullptr;
-  const void* GetFocusedView() const { return focused; }
+  const views::View* focused = nullptr;
+  const views::View* GetFocusedView() const { return focused; }
 };
 
 class VerticalTabStripRegionView;
@@ -2747,7 +2765,7 @@ ZanVtsHelpers() {
   return map;
 }
 
-class VerticalTabStripRegionView {
+class VerticalTabStripRegionView : public views::View {
  public:
   void RequestCollapse(bool collapse);  // production head + StartDockedMotion()
   void Layout();                        // production shell block
@@ -2781,11 +2799,11 @@ class VerticalTabStripRegionView {
       }
       return;
     }
+""" + focus_keeps_expanded_block + r"""
     const bool should_expand =
         !suppress_expand_on_hover_ &&
         state_controller_->IsExpandOnHoverEnabled() &&
-        (hovered.value_or(IsMouseHovered()) ||
-         (GetFocusManager() && Contains(GetFocusManager()->GetFocusedView())));
+        (hovered.value_or(IsMouseHovered()) || focus_keeps_expanded);
     if (!should_expand) {
       if (is_expanded_on_hover_ && keep_current_state_lock_count_ == 0) {
         AnimateExpandOnHover(/*expand=*/false);
@@ -2808,6 +2826,7 @@ class VerticalTabStripRegionView {
   void OnMouseMoved() { UpdateExpandOnHoverState(true); }
   void AnimateExpandOnHover(bool expand) {
     is_expanded_on_hover_ = expand;
+""" + animate_focus_release_block + r"""
     ++(expand ? reveals : hides);
     BrowserAnimationController::Get().Start(
         expand ? TabStripAnimations::kExpandOnHover
@@ -2866,7 +2885,7 @@ class VerticalTabStripRegionView {
   Browser* browser_view() { return &browser; }
   Widget* GetWidget() { return &widget; }
   FocusManager* GetFocusManager() { return &focus_manager; }
-  bool Contains(const void* view) const { return view != nullptr; }
+  bool Contains(const views::View* view) const { return view != nullptr; }
   zan::ZanShellView* GetViewByID(int id) {
     return id == zan::kZanShellViewId ? &shell : nullptr;
   }
@@ -3440,6 +3459,32 @@ int main() {
     });
     assert(!r.shell.saw_translucent_while_docking);
     assert(r.state.collapsed && !r.shell.visible && !r.shell.flyout_active && !r.shell.docking_flyout);
+  }
+  // 5) Windows hover-flyout focus arbitration: passive click focus must retract
+  //    on pointer exit and schedule passive-focus release; active focus (inline
+  //    text edit or transient menu) keeps the flyout open; re-expanding cancels
+  //    any pending release.
+  {
+    Scene scene(240);
+    auto& r = scene.r;
+    scene.OpenFlyout();
+    assert(r.shell.cancel_focus_release_calls == 1);
+    r.focus_manager.focused = &r;
+
+    // Active focus (text edit / transient menu): pointer exit must keep flyout open.
+    r.shell.keep_flyout_open_for_focus = true;
+    r.pointer_in_region = false;
+    r.UpdateExpandOnHoverState(/*hovered=*/false);
+    assert(r.is_expanded_on_hover_ && r.shell.release_focus_calls == 0);
+
+    // Passive click focus: pointer exit retracts and schedules focus release.
+    r.shell.keep_flyout_open_for_focus = false;
+    r.UpdateExpandOnHoverState(/*hovered=*/false);
+    assert(!r.is_expanded_on_hover_ && r.shell.release_focus_calls == 1);
+
+    // Re-expanding cancels any pending async focus release.
+    r.AnimateExpandOnHover(/*expand=*/true);
+    assert(r.is_expanded_on_hover_ && r.shell.cancel_focus_release_calls == 2);
   }
   return 0;
 }
@@ -4303,6 +4348,405 @@ int Run() {
     return probe
 
 
+def run_flyout_passive_focus_probe(td: pathlib.Path) -> None:
+    """Compile and execute the real production `ZanShellView` Windows flyout
+    passive-focus methods (`ShouldKeepFlyoutOpenForFocus`,
+    `CancelFlyoutPassiveFocusRelease`, `ReleaseFlyoutPassiveFocus`,
+    `CompleteReleaseFlyoutPassiveFocus`) directly from `zan_shell_view.cc`
+    together with `zan_win_layout_policy.h`."""
+    shell_src = (
+        ROOT / "engine" / "overlay" / "chrome" / "browser" / "ui" / "zan"
+        / "zan_shell_view.cc"
+    ).read_text(encoding="utf-8")
+    methods = upto(
+        shell_src,
+        "bool ZanShellView::ShouldKeepFlyoutOpenForFocus(",
+        "\nBEGIN_METADATA(ZanShellView)",
+    )
+    probe = r'''
+#include <cassert>
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <vector>
+
+#include "chrome/browser/ui/zan/zan_win_layout_policy.h"
+
+#define BUILDFLAG(X) BUILDFLAG_##X
+#define BUILDFLAG_IS_WIN 1
+#define FROM_HERE 0
+
+namespace ui {
+enum TextInputType {
+  TEXT_INPUT_TYPE_NONE = 0,
+  TEXT_INPUT_TYPE_TEXT = 1,
+};
+}  // namespace ui
+
+namespace base {
+struct TaskQueue {
+  std::vector<std::function<void()>> tasks;
+  void PostTask(int, std::function<void()> cb) { tasks.push_back(std::move(cb)); }
+  void RunAll() {
+    while (!tasks.empty()) {
+      auto next = std::move(tasks);
+      tasks.clear();
+      for (auto& fn : next) fn();
+    }
+  }
+};
+
+struct SingleThreadTaskRunner {
+  static TaskQueue* GetCurrentDefault() {
+    static TaskQueue q;
+    return &q;
+  }
+};
+
+template <class T>
+struct WeakPtr {
+  std::shared_ptr<bool> alive;
+  T* ptr = nullptr;
+  explicit operator bool() const { return alive && *alive && ptr != nullptr; }
+  T* get() const { return (*this) ? ptr : nullptr; }
+};
+
+template <class T>
+struct WeakPtrFactory {
+  std::shared_ptr<bool> alive = std::make_shared<bool>(true);
+  T* ptr = nullptr;
+  explicit WeakPtrFactory(T* p) : ptr(p) {}
+  ~WeakPtrFactory() { *alive = false; }
+  WeakPtr<T> GetWeakPtr() const { return WeakPtr<T>{alive, ptr}; }
+};
+
+template <class C, class... Args>
+std::function<void()> BindOnce(void (C::*fn)(Args...), WeakPtr<C> self, Args... args) {
+  return [fn, self, args...]() {
+    if (self) (self.get()->*fn)(args...);
+  };
+}
+}  // namespace base
+
+namespace content {
+struct WebContents {
+  int focus_calls = 0;
+  void Focus() { ++focus_calls; }
+};
+}  // namespace content
+
+struct TabStripModel {
+  content::WebContents* active = nullptr;
+  content::WebContents* GetActiveWebContents() const { return active; }
+};
+
+struct BrowserWindowInterface {
+  TabStripModel model;
+  TabStripModel* GetTabStripModel() { return &model; }
+};
+
+namespace views {
+struct View {
+  bool focused = false;
+  bool HasFocus() const { return focused; }
+};
+
+struct FocusManager {
+  const View* focused = nullptr;
+  int clear_calls = 0;
+  std::function<void()> on_clear;
+  const View* GetFocusedView() const { return focused; }
+  void ClearFocus() {
+    ++clear_calls;
+    focused = nullptr;
+    if (on_clear) on_clear();
+  }
+};
+
+struct Widget {
+  bool closed = false;
+  bool active = true;
+  bool fullscreen = false;
+  bool IsClosed() const { return closed; }
+  bool IsActive() const { return active; }
+  bool IsFullscreen() const { return fullscreen; }
+};
+
+struct EventMonitor {};
+}  // namespace views
+
+namespace zan {
+struct StateController {
+  bool collapsed = true;
+  bool IsCollapsed() const { return collapsed; }
+};
+
+struct ZanInvarTextureViewWin : views::View {
+  ui::TextInputType text_input_type = ui::TEXT_INPUT_TYPE_NONE;
+  bool composition = false;
+  ui::TextInputType GetTextInputType() const { return text_input_type; }
+  bool HasCompositionText() const { return composition; }
+};
+
+struct ZanOverlayWidget {
+  bool showing = false;
+  bool IsShowing() const { return showing; }
+};
+
+struct ZanWindowGroup {
+  BrowserWindowInterface* active = nullptr;
+  BrowserWindowInterface* active_member() const { return active; }
+};
+
+struct ZanWindowGroupManager {
+  static ZanWindowGroupManager* instance;
+  ZanWindowGroup* group = nullptr;
+  static ZanWindowGroupManager* GetInstance() { return instance; }
+  ZanWindowGroup* GetGroupForHost(BrowserWindowInterface*) const { return group; }
+};
+ZanWindowGroupManager* ZanWindowGroupManager::instance = nullptr;
+
+class ZanShellView {
+ public:
+  bool ShouldKeepFlyoutOpenForFocus(const views::View* focused_view) const;
+  void CancelFlyoutPassiveFocusRelease();
+  void ReleaseFlyoutPassiveFocus();
+  void CompleteReleaseFlyoutPassiveFocus(uint64_t generation);
+
+  views::Widget* GetWidget() const { return widget_; }
+  views::FocusManager* GetFocusManager() const { return focus_; }
+
+  views::Widget* widget_ = nullptr;
+  views::FocusManager* focus_ = nullptr;
+  StateController* state_controller_ = nullptr;
+  BrowserWindowInterface* browser_ = nullptr;
+  ZanInvarTextureViewWin* invar_texture_view_ = nullptr;
+  std::unique_ptr<views::EventMonitor> sidebar_press_monitor_;
+  std::unique_ptr<ZanOverlayWidget> overlay_;
+  bool sidebar_transient_open_ = false;
+  uint64_t flyout_focus_release_gen_ = 0;
+  base::WeakPtrFactory<ZanShellView> weak_factory_{this};
+};
+
+''' + methods + r'''
+
+}  // namespace zan
+
+int main() {
+  using namespace zan;
+  auto* queue = base::SingleThreadTaskRunner::GetCurrentDefault();
+
+  // 1) Passive click focus: async release clears focus and focuses active
+  //    webpage (or active ZanWindowGroup member).
+  {
+    views::Widget widget;
+    views::FocusManager focus;
+    StateController state;
+    BrowserWindowInterface host_browser;
+    BrowserWindowInterface member_browser;
+    content::WebContents host_wc;
+    content::WebContents member_wc;
+    host_browser.model.active = &host_wc;
+    member_browser.model.active = &member_wc;
+    ZanInvarTextureViewWin tex;
+    tex.focused = true;
+    focus.focused = &tex;
+    focus.on_clear = [&] { tex.focused = false; };
+
+    ZanShellView shell;
+    shell.widget_ = &widget;
+    shell.focus_ = &focus;
+    shell.state_controller_ = &state;
+    shell.browser_ = &host_browser;
+    shell.invar_texture_view_ = &tex;
+
+    assert(!shell.ShouldKeepFlyoutOpenForFocus(&tex));
+    shell.ReleaseFlyoutPassiveFocus();
+    // Must be async (does not run ClearFocus synchronously inside AnimateExpandOnHover).
+    assert(focus.clear_calls == 0 && host_wc.focus_calls == 0 && queue->tasks.size() == 1);
+    queue->RunAll();
+    assert(focus.clear_calls == 1 && host_wc.focus_calls == 1 && member_wc.focus_calls == 0);
+
+    // Grouped window: routes focus to active member's WebContents.
+    ZanWindowGroup group{&member_browser};
+    ZanWindowGroupManager mgr{&group};
+    ZanWindowGroupManager::instance = &mgr;
+    tex.focused = true;
+    focus.focused = &tex;
+    shell.ReleaseFlyoutPassiveFocus();
+    queue->RunAll();
+    assert(focus.clear_calls == 2 && host_wc.focus_calls == 1 && member_wc.focus_calls == 1);
+    ZanWindowGroupManager::instance = nullptr;
+  }
+
+  // 2) Transient menu (Alt+F / F10 Zan Menu inline or popup overlay) and
+  //    active text edit / IME composition keep flyout open and do not release.
+  {
+    views::Widget widget;
+    views::FocusManager focus;
+    StateController state;
+    BrowserWindowInterface browser;
+    content::WebContents wc;
+    browser.model.active = &wc;
+    ZanInvarTextureViewWin tex;
+    tex.focused = true;
+    focus.focused = &tex;
+
+    ZanShellView shell;
+    shell.widget_ = &widget;
+    shell.focus_ = &focus;
+    shell.state_controller_ = &state;
+    shell.browser_ = &browser;
+    shell.invar_texture_view_ = &tex;
+    shell.overlay_ = std::make_unique<ZanOverlayWidget>();
+
+    // Inline transient menu via SetSidebarTransientOpen(true) flag.
+    shell.sidebar_transient_open_ = true;
+    assert(shell.ShouldKeepFlyoutOpenForFocus(&tex));
+    shell.ReleaseFlyoutPassiveFocus();
+    assert(queue->tasks.empty());
+    shell.sidebar_transient_open_ = false;
+
+    // Inline transient menu via active EventMonitor.
+    shell.sidebar_press_monitor_ = std::make_unique<views::EventMonitor>();
+    assert(shell.ShouldKeepFlyoutOpenForFocus(&tex));
+    shell.sidebar_press_monitor_.reset();
+
+    // Non-activating popup menu overlay.
+    shell.overlay_->showing = true;
+    assert(shell.ShouldKeepFlyoutOpenForFocus(&tex));
+    shell.overlay_->showing = false;
+
+    // Active text edit & IME composition.
+    tex.text_input_type = ui::TEXT_INPUT_TYPE_TEXT;
+    assert(shell.ShouldKeepFlyoutOpenForFocus(&tex));
+    tex.text_input_type = ui::TEXT_INPUT_TYPE_NONE;
+    tex.composition = true;
+    assert(shell.ShouldKeepFlyoutOpenForFocus(&tex));
+    tex.composition = false;
+
+    // Once transient/text ends, passive focus retracts normally.
+    assert(!shell.ShouldKeepFlyoutOpenForFocus(&tex));
+    shell.ReleaseFlyoutPassiveFocus();
+    queue->RunAll();
+    assert(focus.clear_calls == 1 && wc.focus_calls == 1);
+  }
+
+  // 3) Re-entrant ClearFocus() side effects:
+  //    a) Callback moves focus to another control -> must NOT steal focus to webpage.
+  //    b) Callback closes or deactivates widget -> must NOT focus webpage.
+  //    c) Callback destroys ZanShellView -> WeakPtr catches destruction, 0 UAF.
+  {
+    views::Widget widget;
+    views::FocusManager focus;
+    StateController state;
+    BrowserWindowInterface browser;
+    content::WebContents wc;
+    browser.model.active = &wc;
+    ZanInvarTextureViewWin tex;
+    views::View other_control;
+    tex.focused = true;
+    focus.focused = &tex;
+
+    auto shell = std::make_unique<ZanShellView>();
+    shell->widget_ = &widget;
+    shell->focus_ = &focus;
+    shell->state_controller_ = &state;
+    shell->browser_ = &browser;
+    shell->invar_texture_view_ = &tex;
+
+    // (a) OnBlur moves focus to another control.
+    focus.on_clear = [&] {
+      tex.focused = false;
+      focus.focused = &other_control;
+    };
+    shell->ReleaseFlyoutPassiveFocus();
+    queue->RunAll();
+    assert(focus.clear_calls == 1 && focus.focused == &other_control && wc.focus_calls == 0);
+
+    // (b) OnBlur deactivates or closes widget.
+    tex.focused = true;
+    focus.focused = &tex;
+    focus.on_clear = [&] {
+      tex.focused = false;
+      widget.active = false;
+    };
+    shell->ReleaseFlyoutPassiveFocus();
+    queue->RunAll();
+    assert(focus.clear_calls == 2 && wc.focus_calls == 0);
+
+    widget.active = true;
+    tex.focused = true;
+    focus.focused = &tex;
+    focus.on_clear = [&] {
+      tex.focused = false;
+      widget.closed = true;
+    };
+    shell->ReleaseFlyoutPassiveFocus();
+    queue->RunAll();
+    assert(focus.clear_calls == 3 && wc.focus_calls == 0);
+
+    // (c) OnBlur destroys ZanShellView synchronously inside ClearFocus().
+    widget.closed = false;
+    tex.focused = true;
+    focus.focused = &tex;
+    focus.on_clear = [&] {
+      tex.focused = false;
+      shell.reset();
+    };
+    shell->ReleaseFlyoutPassiveFocus();
+    queue->RunAll();
+    assert(!shell && focus.clear_calls == 4 && wc.focus_calls == 0);
+  }
+
+  // 4) Stale async release cancellation:
+  //    a) Re-expanding calls CancelFlyoutPassiveFocusRelease -> stale task no-ops.
+  //    b) Pinning in windowed mode (collapsed=false, fullscreen=false) -> no-ops.
+  //    c) Fullscreen flyout (collapsed=false, fullscreen=true) -> still releases.
+  {
+    views::Widget widget;
+    views::FocusManager focus;
+    StateController state;
+    BrowserWindowInterface browser;
+    content::WebContents wc;
+    browser.model.active = &wc;
+    ZanInvarTextureViewWin tex;
+    tex.focused = true;
+    focus.focused = &tex;
+    focus.on_clear = [&] { tex.focused = false; };
+
+    ZanShellView shell;
+    shell.widget_ = &widget;
+    shell.focus_ = &focus;
+    shell.state_controller_ = &state;
+    shell.browser_ = &browser;
+    shell.invar_texture_view_ = &tex;
+
+    // (a) Re-expand cancels stale generation.
+    shell.ReleaseFlyoutPassiveFocus();
+    shell.CancelFlyoutPassiveFocusRelease();
+    queue->RunAll();
+    assert(focus.clear_calls == 0 && wc.focus_calls == 0 && tex.focused);
+
+    // (b) Windowed pin cancels release.
+    shell.ReleaseFlyoutPassiveFocus();
+    state.collapsed = false;
+    widget.fullscreen = false;
+    queue->RunAll();
+    assert(focus.clear_calls == 0 && wc.focus_calls == 0 && tex.focused);
+
+    // (c) Fullscreen flyout still releases passive focus even when collapsed==false.
+    widget.fullscreen = true;
+    shell.ReleaseFlyoutPassiveFocus();
+    queue->RunAll();
+    assert(focus.clear_calls == 1 && wc.focus_calls == 1 && !tex.focused);
+  }
+  return 0;
+}
+'''
+    compile_and_run(probe, "probe_flyout_passive_focus", tmp_dir=td)
+
+
 def main() -> int:
     from concurrent.futures import ThreadPoolExecutor
     import os
@@ -4317,6 +4761,7 @@ def main() -> int:
             ("input_subclass", run_input_subclass_probe),
             ("zen_curve", run_zen_curve_continuity_probe),
             ("toggle_sidebar", lambda d: run_toggle_sidebar_probe(d, probe_code)),
+            ("flyout_passive_focus", run_flyout_passive_focus_probe),
         ]
         workers = max(1, min(os.cpu_count() or 2, 4, len(probes)))
         with ThreadPoolExecutor(max_workers=workers) as pool:
@@ -4327,7 +4772,7 @@ def main() -> int:
                 futs.append(pool.submit(fn, sub_dir))
             for fut in futs:
                 fut.result()
-    print("VTS_HOVER_PROBE_TEST_PASS (mac_cocoa + win_aura, hover_off, drag_reject, lock_arbitration, asymmetric_flyout_rgn, sidebar_attach_fallback, post_layout_radii, child_hwnd_serializer, input_subclass, zen_curve_continuity, toggle_sidebar, flyout_present_now)")
+    print("VTS_HOVER_PROBE_TEST_PASS (mac_cocoa + win_aura, hover_off, drag_reject, lock_arbitration, asymmetric_flyout_rgn, sidebar_attach_fallback, post_layout_radii, child_hwnd_serializer, input_subclass, zen_curve_continuity, toggle_sidebar, flyout_present_now, flyout_passive_focus)")
     return 0
 
 

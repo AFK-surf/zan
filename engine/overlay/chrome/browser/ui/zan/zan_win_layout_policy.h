@@ -250,6 +250,26 @@ inline bool IsPointInFlyoutKeepAliveZone(int cursor_x,
   return cursor_x >= window_x - outer_x && cursor_x < window_x;
 }
 
+// Hover-expanded sidebars stay open for keyboard focus (e.g. resize grip,
+// active inline text edit, or open transient sidebar menu/Zan Menu in Windows'
+// ZanInvarTextureViewWin), but passive pointer focus left on the Windows Invar
+// texture view after clicking a tab, Space, or sidebar button must not pin the
+// flyout open once the pointer leaves.
+inline constexpr bool ShouldKeepFlyoutOpenForFocusedView(
+    bool region_contains_focus,
+    bool focused_is_win_invar_texture,
+    bool win_invar_has_active_text_input,
+    bool sidebar_transient_open = false) {
+  if (!region_contains_focus) {
+    return false;
+  }
+  if (focused_is_win_invar_texture && !win_invar_has_active_text_input &&
+      !sidebar_transient_open) {
+    return false;
+  }
+  return true;
+}
+
 // Zen `_getCrossedEdge()` parity: when the mouse exits a windowed browser
 // across its leading edge (fast flick past Win11's invisible left resize
 // border), reveal the collapsed flyout immediately.
