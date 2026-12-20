@@ -1,5 +1,9 @@
 ///| Non-elevated machine checks never publish a per-user app directory.
+import "crypto"
 import "fs"
+import "ioerr"
+import "proc"
+import "rand"
 import "fs_ops"
 import "os"
 import "win_ops"
@@ -331,4 +335,173 @@ fn machine_handoff(w : World, data : String, pending : PendingAppUpdate) -> Resu
   if !machine_complete(machine_state(w, root), pending.version) { return Err("machine update did not commit") }
   let _ = machine_settle(w, data, pending)
   Ok(0)
+}
+
+fn machine_unavailable(error : win_ops::WinOpsError) -> Bool {
+  match error {
+    win_ops::WinOpsError::NotFound(_) | win_ops::WinOpsError::OsError(1058, _) | win_ops::WinOpsError::OsError(5, _) => true
+    _ => false
+  }
+}
+
+fn machine_service_exit(win32 : Int, code : Int) -> Int {
+  if win32 == 0 { return 0 }
+  if win32 == 1066 && (code == SERVICE_EXIT_NETWORK_ERROR || code == 15) { return code }
+  1
+}
+
+fn machine_mirror(w : World, ctx : UpdateContext) -> Result[UpdateStatus, String] {
+  machine_mirror_status(ctx, machine_read(w, path_join(ctx.install, MACHINE_PUBLIC_STATUS_FILE), 65536)?)
+}
+
+fn machine_mirror_status(ctx : UpdateContext, raw : String) -> Result[UpdateStatus, String] {
+  let status = parse_update_status(raw)?
+  write_update_status(ctx.user_data, marshal_update_status(status))?
+  Ok(status)
+}
+
+fn machine_wait_service(w : World, ctx : UpdateContext) -> Result[Option[Int], String] {
+  let deadline = proc::monotonic_ms(w) + 600000L
+  let mut res = match win_ops::service_start_and_wait(MACHINE_SERVICE_NAME, 400L) {
+    Err(e) => if machine_unavailable(e) { return Ok(None) } else { return Err(e.message()) }
+    Ok(result) => result
+  }
+  while !res.completed {
+    let _ = machine_mirror(w, ctx)
+    if proc::monotonic_ms(w) >= deadline { return Err("machine update timed out") }
+    sleep_ms(w, 400)
+    res = win_result(win_ops::service_query_status(MACHINE_SERVICE_NAME))?
+  }
+  let _ = machine_mirror(w, ctx)
+  Ok(Some(machine_service_exit(res.win32_exit_code, res.service_exit_code)))
+}
+
+// Names in the shared directory are enumerable. Derive the public name
+// from a private random journal value so copying another user's directory
+// name into a journal cannot direct elevated cleanup at their request.
+fn machine_request_name(token : String) -> String {
+  let hash = crypto::Sha256::new()
+  hash.update(token.to_bytes())
+  "req-" + hash.finalize_hex().slice(0, 32)
+}
+
+fn machine_remove_request(w : World, dir : String, journal : String) -> Result[Unit, String] {
+  match fs::lstat(w, dir) {
+    Ok(m) => if m.reparse_tag == 0 && m.kind is fs::FileKind::Dir { io_result(fs::remove_all(w, dir))? }
+    Err(e) => if !ioerr::is_not_found(e) { return Err(e.message) }
+  }
+  setup_remove(w, journal)
+}
+
+fn machine_clear_request(w : World, inbox : String, journal : String) -> Result[Unit, String] {
+  if read_optional_updater_file(w, journal)? is Some(token) && validate_sha256(token).is_ok() {
+    machine_remove_request(w, path_join(inbox, machine_request_name(token)), journal)?
+  }
+  Ok(())
+}
+
+fn machine_proxy(w : World, ctx : UpdateContext, trust : UpdaterTrust, previous : ClientState) -> Result[Option[Int], String] {
+  let inbox = match machine_inbox() { Ok(dir) => dir, Err(_) => return Ok(None) }
+  let journal = path_join(ctx.user_data, "updates/inbox-request")
+  let keys = production_update_keys()?
+  if trust.test_key is Some(key) { keys.push(key) }
+  let http = trust.test_key is Some(_)
+  let urls = if ctx.base_urls.is_empty() { default_release_base_urls() } else { ctx.base_urls }
+  let env = fetch_latest_envelope(w, base_urls=urls, allow_http=http)?
+  let mark = Watermark::{ high_water_version: previous.high_water_version, high_water_published_at: previous.high_water_published_at,
+    revoked_key_ids: previous.revoked_key_ids }
+  let release = verify_update_envelope(env.body, keys, mark, ctx.now, false)?.manifest
+  let current = ctx.bundle.version
+  if release.paused || previous.device_bucket >= release.rollout_percent || compare_semver(release.version, current)? <= 0 {
+    write_workflow_status(w, ctx, current, UpdateState::UpToDate)?
+    return Ok(Some(0))
+  }
+  let artifact = match release.platforms.get("win32-x64") { Some(a) => a, None => return Err("missing Windows release") }
+  if machine_delta_for(artifact, current) is Ok(d) && !machine_delta_failed(w, ctx.user_data, d.sha256) &&
+  machine_delta_base(w, ctx.bundle_dir, d).is_ok() {
+    let attempt = machine_proxy_submit(w, ctx, inbox, journal, env, urls, http, release.version, machine_delta_payload(d))
+    match attempt {
+      Ok(None) => return Ok(None)
+      Ok(Some(0)) => return Ok(Some(0))
+      Ok(Some(code)) => machine_record_delta_result(ctx.user_data, d.sha256, code)
+      Err(_) => ()
+    }
+    // Retry the full installer only after retiring the delta request.
+    if machine_clear_request(w, inbox, journal).is_err() { return attempt }
+  }
+  machine_proxy_submit(w, ctx, inbox, journal, env, urls, http, release.version, artifact.installer)
+}
+
+fn machine_proxy_submit(w : World, ctx : UpdateContext, inbox : String, journal : String,
+  env : FetchedEnvelope, urls : Array[String], http : Bool, version : String, payload : FileArtifact) -> Result[Option[Int], String] {
+  validate_machine_payload(payload.size, payload.sha256)?
+  let token = io_result(rand::random_hex(w, 32))?
+  let dir = path_join(inbox, machine_request_name(token))
+  if !(fs::create_dir(w, dir) is Ok(true)) { return Ok(None) }
+  if setup_atomic(journal, token) is Err(e) {
+    let _ = fs::remove_dir(w, dir)
+    return Err(e)
+  }
+  let submit = fn() -> Result[Option[Int], String] {
+    let tmp = download_verified_artifact(w, env.base_url, payload.url, payload.sha256, payload.size, temp_dir=dir,
+      allow_http=http, fallback_bases=artifact_fallback_bases(urls, env.base_url))?
+    io_result(fs::rename(w, tmp, path_join(dir, "payload.bin")))?
+    setup_atomic(path_join(dir, "envelope.json"), env.body)?
+    let result = machine_wait_service(w, ctx)?
+    if result is Some(0) && !machine_complete(machine_state(w, ctx.install), version) {
+      return Err("machine service did not accept the update")
+    }
+    Ok(result)
+  }
+  let result = submit()
+  // Keep the journal for retry on cleanup failure. Never replay a committed update.
+  let _ = machine_remove_request(w, dir, journal)
+  result
+}
+
+fn machine_ready(w : World, ctx : UpdateContext, running : String) -> Result[Bool, String] {
+  let active = machine_pointer(w, ctx.install)
+  if active == "" { return Ok(false) }
+  let version = active.slice(4, active.length())
+  if compare_semver(version, running)? <= 0 || !machine_complete(machine_state(w, ctx.install), version) { return Ok(false) }
+  if mac_read_pending(w, ctx.user_data) is Ok(Some(pending)) && pending.method == "installer" {
+    machine_drop_pending(w, ctx.user_data, pending)?
+  }
+  let status = machine_mirror(w, ctx)
+  if status is Ok(s) && s.available_version == version {
+    staged_status(w, ctx, running, version, s.layer, s.downloaded_bytes, s.full_archive_bytes)?
+  } else { staged_status(w, ctx, running, version, "", 0L, 0L)? }
+  Ok(true)
+}
+
+fn machine_client_check(w : World, ctx : UpdateContext, trust : UpdaterTrust, force : Bool, recent : Bool) -> Result[Bool, String] {
+  let running = match read_bundle_version(w, path_join(ctx.running, "zan-version.json")) {
+    Ok(bundle) => bundle.version
+    Err(_) => ctx.bundle.version
+  }
+  let previous = load_updater_state(w, ctx.user_data)?
+  let journal = path_join(ctx.user_data, "updates/inbox-request")
+  if win_regular(w, journal) && machine_inbox() is Ok(inbox) {
+    let _ = machine_clear_request(w, inbox, journal)
+  }
+  if !force && machine_ready(w, ctx, running)? {
+    record_check_completed(w, ctx, previous)
+    return Ok(true)
+  }
+  if recent { return Ok(true) }
+  if win_ops::service_query_status(MACHINE_SERVICE_NAME) is Err(e) {
+    if machine_unavailable(e) { return Ok(false) }
+    return Err(e.message())
+  }
+  let first = machine_wait_service(w, ctx)?
+  let result = if first is Some(code) && code == SERVICE_EXIT_NETWORK_ERROR { machine_proxy(w, ctx, trust, previous)? } else { first }
+  match result {
+    None => Ok(false)
+    Some(0) => {
+      let _ = machine_ready(w, ctx, running)?
+      record_check_completed(w, ctx, previous)
+      Ok(true)
+    }
+    Some(_) => Err("machine update service failed")
+  }
 }

@@ -1,0 +1,420 @@
+///| The SCM accepts no update inputs. Only the installed updater, protected
+///| machine state and signed release data participate in activation.
+import "fs"
+import "ioerr"
+import "json"
+import "os"
+import "proc"
+import "rand"
+import "strs"
+import "win_ops"
+
+let MACHINE_SERVICE_NAME : String = "ZanUpdateService"
+let MACHINE_SERVICE_DISPLAY : String = "Zan Update Service"
+let MACHINE_SERVICE_DESC : String = "Keeps Zan Browser up to date in the background."
+let MACHINE_SERVICE_SDDL : String = "D:(A;;CCLCSWRPWPDTLOCRRC;;;SY)(A;;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;BA)(A;;CCLCLORP;;;IU)"
+let MACHINE_TASK_NAME : String = "ZanUpdateTaskMachine"
+let MACHINE_INBOX_PREFIX : String = "ZanUpdateInbox-"
+let MACHINE_INBOX_VALUE : String = "UpdateInboxName"
+let SERVICE_EXIT_NETWORK_ERROR : Int = 20
+let SERVICE_COOLDOWN_SECS : Int64 = 30L
+let MACHINE_PUBLIC_STATUS_FILE : String = "updater-status.json"
+
+fn machine_inbox_path(name : String) -> Result[String, String] {
+  if !service_inbox_name(name) { return Err("invalid machine inbox name") }
+  let data = win_result(win_ops::known_folder(win_ops::KnownFolder::ProgramData))?
+  machine_parents(data)?
+  Ok(path_join(data, name))
+}
+
+// Only an administrator can publish the name. Never adopt or delete an
+// existing directory solely because its name matches the expected form.
+fn machine_inbox() -> Result[String, String] {
+  let name = win_result(win_ops::reg_get_string(win_ops::RegHive::LocalMachine, SETUP_UNINSTALL, MACHINE_INBOX_VALUE))?
+  let inbox = machine_inbox_path(name)?
+  win_result(win_ops::verify_path_security(inbox, true, win_ops::AdminAclPolicy::ManagedParent))?
+  Ok(inbox)
+}
+
+fn machine_install_inbox(w : World) -> Result[Unit, String] {
+  if machine_inbox().is_ok() { return Ok(()) }
+  let name = MACHINE_INBOX_PREFIX + io_result(rand::random_hex(w, 16))?
+  let inbox = machine_inbox_path(name)?
+  win_result(win_ops::ensure_managed_parent_dir(inbox))?
+  let saved = win_result(win_ops::reg_set_string(win_ops::RegHive::LocalMachine, SETUP_UNINSTALL, MACHINE_INBOX_VALUE, name))
+  if saved.is_err() { let _ = fs::remove_dir(w, inbox) }
+  saved
+}
+
+fn machine_task_xml(exe : String) -> String {
+  let command = exe.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;").replace("'", "&apos;")
+  "<?xml version=\"1.0\" encoding=\"UTF-16\"?><Task version=\"1.2\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">" +
+  "<Triggers><LogonTrigger><Delay>PT2M</Delay></LogonTrigger><TimeTrigger><Repetition><Interval>PT4H</Interval></Repetition>" +
+  "<StartBoundary>2026-01-01T00:00:00</StartBoundary></TimeTrigger></Triggers>" +
+  "<Principals><Principal id=\"System\"><UserId>S-1-5-18</UserId><RunLevel>HighestAvailable</RunLevel></Principal></Principals>" +
+  "<Settings><MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy><DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>" +
+  "<StopIfGoingOnBatteries>false</StopIfGoingOnBatteries><StartWhenAvailable>true</StartWhenAvailable><ExecutionTimeLimit>PT30M</ExecutionTimeLimit></Settings>" +
+  "<Actions Context=\"System\"><Exec><Command>" + command + "</Command><Arguments>service-tick</Arguments></Exec></Actions></Task>"
+}
+
+fn task_utf16(text : String) -> Bytes {
+  let buf = Bytes::new(2 + text.length() * 2)
+  let mut n = 0
+  let emit = fn(unit : Int) -> Unit {
+    buf[n] = (unit & 255).to_byte()
+    buf[n + 1] = (unit >> 8).to_byte()
+    n = n + 2
+  }
+  emit(65279)
+  for ch in strs::scalars(text) {
+    let c = ch.to_int()
+    if c < 65536 { emit(c) } else {
+      emit(55296 + ((c - 65536) >> 10))
+      emit(56320 + (c & 1023))
+    }
+  }
+  buf.slice(0, n)
+}
+
+// Provision independently after commit. A disabled scheduler or inaccessible
+// ProgramData must not turn a successful activation into a failed install.
+fn machine_install_service_and_task(w : World, root : String) -> Unit {
+  let exe = path_join(root, "zan-updater.exe")
+  let _ = win_ops::service_install_or_update(win_ops::ServiceConfig::{
+    name: MACHINE_SERVICE_NAME, display_name: MACHINE_SERVICE_DISPLAY, description: MACHINE_SERVICE_DESC,
+    bin_path: "\"" + exe + "\" service-run", dacl_sddl: MACHINE_SERVICE_SDDL, demand_start: true,
+  })
+  let _ = machine_install_inbox(w)
+  let _ = machine_install_task(w, exe)
+}
+
+fn machine_install_task(w : World, exe : String) -> Result[Unit, String] {
+  let tool = machine_system_tool("schtasks.exe")?
+  let file = io_result(fs::create_temp(w, machine_data_dir()?, "task-*.xml"))?
+  let written = io_result(fs::write_all(w, file, task_utf16(machine_task_xml(exe))))
+  let closed = io_result(fs::close(w, file))
+  let install = fn() -> Result[Unit, String] {
+    written?
+    closed?
+    win_result(win_ops::verify_path_security(file.path, false, win_ops::AdminAclPolicy::AdminOnly))?
+    let _ = run_updater_tool(w, [tool, "/Create", "/F", "/TN", MACHINE_TASK_NAME, "/XML", file.path])?
+    Ok(())
+  }
+  let result = install()
+  setup_remove(w, file.path)?
+  result
+}
+
+// Uninstall only. Use handle-relative lstat and no-follow opens so a
+// concurrent rename cannot turn an inspected directory into a junction.
+// A locked child must not prevent cleanup of its siblings.
+fn machine_empty_inbox(w : World, parent : fs::Dir, depth : Int = 0) -> Unit {
+  if depth >= 128 { return }
+  if fs::dir_read_dir(w, parent) is Ok(entries) {
+    for entry in entries {
+      let name = entry.name
+      if fs::dir_symlink_metadata_at(w, parent, name) is Ok(meta) {
+        if meta.reparse_tag != 0 || meta.kind is fs::FileKind::Symlink {
+          let _ = fs::dir_remove_file(w, parent, name)
+        } else if meta.kind is fs::FileKind::Dir {
+          if fs::open_subdir(w, parent, name) is Ok(child) {
+            machine_empty_inbox(w, child, depth=depth + 1)
+            let _ = fs::dir_close(w, child)
+          }
+          let _ = fs::dir_remove_dir(w, parent, name)
+        } else { let _ = fs::dir_remove_file(w, parent, name) }
+      }
+    }
+  }
+}
+
+fn machine_remove_inbox(w : World, inbox : String) -> Unit {
+  if fs::open_dir(w, inbox) is Ok(dir) {
+    machine_empty_inbox(w, dir)
+    let _ = fs::dir_close(w, dir)
+  }
+  if fs::remove_dir(w, inbox) is Err(e) &&
+  (e.kind is ioerr::ErrorKind::DirectoryNotEmpty || e.kind is ioerr::ErrorKind::ResourceBusy ||
+    e.code == 32 || e.code == 33 || e.code == 145) {
+    let _ = win_ops::move_file_ex(inbox, "", false, true)
+  }
+}
+
+fn machine_remove_service_and_task(w : World) -> Result[Unit, String] {
+  match win_ops::service_delete(MACHINE_SERVICE_NAME, 15000L) {
+    Err(win_ops::WinOpsError::NotFound(_)) | Ok(_) => ()
+    Err(e) => return Err(e.message())
+  }
+  if machine_system_tool("schtasks.exe") is Ok(tool) {
+    let _ = run_updater_tool(w, [tool, "/Delete", "/F", "/TN", MACHINE_TASK_NAME])
+  }
+  if machine_inbox() is Ok(inbox) { machine_remove_inbox(w, inbox) }
+  Ok(())
+}
+
+struct ServiceState {
+  bucket : Int64
+  mut attempt : Int64
+  mut checked : String
+  mut failed : String
+}
+
+fn service_json(state : ServiceState) -> String {
+  let fields : Array[json::JsonField] = []
+  jf_i(fields, "deviceBucket", state.bucket)
+  jf_i(fields, "lastAttemptUnix", state.attempt)
+  jf_s(fields, "lastCheckAt", state.checked)
+  jf_s(fields, "failedDeltaSha", state.failed)
+  json::stringify(json::JsonValue::JObj(fields))
+}
+
+fn service_parse(raw : String) -> Result[ServiceState, String] {
+  let fields = parse_json_obj(raw)?
+  let bucket = obj_i64(fields, "deviceBucket")?
+  if bucket < 0L || bucket >= 100L { return Err("invalid service rollout bucket") }
+  Ok(ServiceState::{ bucket, attempt: obj_i64(fields, "lastAttemptUnix")?, checked: obj_str(fields, "lastCheckAt")?, failed: obj_str(fields, "failedDeltaSha")? })
+}
+
+fn service_read(w : World, path : String) -> Result[Option[String], String] {
+  match win_ops::verify_path_security(path, false, win_ops::AdminAclPolicy::AdminOnly) {
+    Err(win_ops::WinOpsError::NotFound(_)) => Ok(None)
+    Err(e) => Err(e.message())
+    Ok(_) => {
+      if !win_regular(w, path) { return Err("invalid service file") }
+      Ok(Some(machine_read(w, path, 65536)?))
+    }
+  }
+}
+
+fn service_state(w : World, data : String) -> Result[ServiceState, String] {
+  match service_read(w, path_join(data, "service-state.json"))? {
+    Some(raw) => service_parse(raw)
+    None => Ok(ServiceState::{ bucket: io_result(rand::random_below64(w, 100L))?, attempt: 0L, checked: "", failed: "" })
+  }
+}
+
+fn service_save(cfg : MachineApply, state : ServiceState) -> Result[Unit, String] {
+  setup_atomic(path_join(cfg.data, "service-state.json"), service_json(state))
+}
+
+fn service_recent(now : Int64, last : Int64, interval : Int64) -> Bool {
+  last > 0L && last <= now && now - last < interval
+}
+
+struct ServiceFeed {
+  urls : Array[String]
+  http : Bool
+  cooldown : Int64
+}
+
+fn service_feed(w : World, cfg : MachineApply, trust : UpdaterTrust) -> Result[ServiceFeed, String] {
+  if trust.test_key is Some(key) {
+    if service_read(w, path_join(cfg.data, "test-service-config.json"))? is Some(raw) {
+      let fields = parse_json_obj(raw)?
+      let url = obj_str(fields, "feedUrl")?
+      cfg.keys.push(e2e_trust_key(obj_str(fields, "testKeyB64")?)?.unwrap_or(key))
+      let mut cooldown = SERVICE_COOLDOWN_SECS
+      for field in fields { if field.key == "cooldownSecs" { cooldown = obj_i64(fields, field.key)? } }
+      return Ok(ServiceFeed::{ urls: if url == "" { default_release_base_urls() } else { [url] }, http: obj_bool(fields, "allowHttp")?, cooldown })
+    }
+    cfg.keys.push(key)
+  }
+  Ok(ServiceFeed::{ urls: default_release_base_urls(), http: false, cooldown: SERVICE_COOLDOWN_SECS })
+}
+
+fn service_status(cfg : MachineApply, current : String, state : String, version : String = "", layer : String = "",
+  done : Int64 = 0L, total : Int64 = 0L, full : Int64 = 0L) -> Result[Unit, String] {
+  setup_atomic(path_join(cfg.root, MACHINE_PUBLIC_STATUS_FILE), marshal_update_status(UpdateStatus::{
+    state, current_version: current, bundle_version: current, available_version: version, layer, downloaded_bytes: done,
+    total_bytes: total, full_archive_bytes: full, checked_at: format_updater_time(cfg.now)?, message: "",
+  }))
+}
+
+fn service_complete(cfg : MachineApply, state : ServiceState, current : String, version : String = "", delta : Bool = false,
+  size : Int64 = 0L, full : Int64 = 0L) -> Result[Int, String] {
+  if version == "" { service_status(cfg, current, "up_to_date")? } else {
+    service_status(cfg, current, "staged_app", version=version, layer=if delta { "delta" } else { "full" }, done=size, total=size, full=full)?
+  }
+  state.checked = format_updater_time(cfg.now)?
+  service_save(cfg, state)?
+  Ok(0)
+}
+
+fn service_inbox_name(name : String) -> Bool { service_random_name(name, MACHINE_INBOX_PREFIX) }
+
+fn service_request_name(name : String) -> Bool { service_random_name(name, "req-") }
+
+fn service_random_name(name : String, prefix : String) -> Bool {
+  if !name.starts_with(prefix) || name.length() != prefix.length() + 32 { return false }
+  for i in prefix.length()..<name.length() {
+    let c = name.code_unit_at(i)
+    if !(c >= 48 && c <= 57 || c >= 97 && c <= 102) { return false }
+  }
+  true
+}
+
+fn service_requests(w : World, inbox : String) -> Result[Array[String], String] {
+  let names : Array[String] = []
+  let times : Array[Int64] = []
+  for entry in io_result(fs::read_dir(w, inbox))? {
+    if !service_request_name(entry.name) { continue }
+    if fs::lstat(w, path_join(inbox, entry.name)) is Ok(meta) && meta.reparse_tag == 0 && meta.kind is fs::FileKind::Dir {
+      let mut i = names.length()
+      if i < 8 { names.push(""); times.push(0L) }
+      while i > 0 && times[i - 1] < meta.mtime_ms {
+        if i < 8 { names[i] = names[i - 1]; times[i] = times[i - 1] }
+        i = i - 1
+      }
+      if i < 8 { names[i] = entry.name; times[i] = meta.mtime_ms }
+    }
+  }
+  Ok(names)
+}
+
+fn service_request(w : World, cfg : MachineApply, state : ServiceState, current : String, dir : fs::Dir) -> Result[Int, String] {
+  let opts = fs::OpenOptions::{ ..fs::open_options(), nofollow: true, nonblock: true }
+  let env = io_result(fs::dir_open_file(w, dir, "envelope.json", opts))?
+  let raw = machine_read_limited(w, env, MAX_RELEASE_MANIFEST_BYTES.to_int())
+  let _ = fs::close(w, env)
+  let envelope = raw?
+  let (release, mark) = machine_verify_release(w, cfg, envelope)?
+  if release.paused || state.bucket >= release.rollout_percent || compare_semver(release.version, current)? <= 0 ||
+  (mark.high_water_version != "" && compare_semver(release.version, mark.high_water_version)? <= 0) { return Ok(17) }
+  let artifact = match release.platforms.get("win32-x64") { Some(a) => a, None => return Ok(17) }
+  let file = io_result(fs::dir_open_file(w, dir, "payload.bin", opts))?
+  let apply = fn() -> Result[Int, String] {
+    let meta = io_result(fs::file_metadata(w, file))?
+    if !(meta.kind is fs::FileKind::File) || meta.size <= 0L || meta.size > MAX_MACHINE_SETUP { return Ok(17) }
+    let patch = machine_delta_for(artifact, current)
+    let delta = patch is Ok(d) && d.size == meta.size && d.sha256 != state.failed
+    if !delta && meta.size != artifact.installer.size { return Ok(17) }
+    let code = machine_apply_locked(w, cfg, envelope, file, if delta { Some(machine_registration()) } else { None })?
+    if delta && code == 15 && patch is Ok(d) {
+      state.failed = d.sha256
+      service_save(cfg, state)?
+    }
+    if code != 0 { return Ok(code) }
+    service_complete(cfg, state, current, version=release.version, delta=delta, size=meta.size, full=artifact.installer.size)
+  }
+  let result = apply()
+  let _ = fs::close(w, file)
+  result
+}
+
+fn service_inbox(w : World, cfg : MachineApply, state : ServiceState, current : String) -> Result[Option[Int], String] {
+  let inbox = machine_inbox()?
+  let requests = service_requests(w, inbox)?
+  let parent = io_result(fs::open_dir(w, inbox))?
+  let mut applied : Option[Int] = None
+  for name in requests {
+    if fs::open_subdir(w, parent, name) is Ok(dir) {
+      let result = service_request(w, cfg, state, current, dir)
+      let _ = fs::dir_close(w, dir)
+      if result is Ok(0) { applied = Some(0); break }
+      if result is Ok(15) { applied = Some(15) }
+    }
+  }
+  let _ = fs::dir_close(w, parent)
+  Ok(applied)
+}
+
+fn service_download(w : World, cfg : MachineApply, session : win_ops::ServiceSession, feed : ServiceFeed,
+  env : FetchedEnvelope, current : String, version : String, full : Int64, payload : FileArtifact, delta : Bool) -> Result[Int, String] {
+  validate_machine_payload(payload.size, payload.sha256)?
+  let mut last = -1000L
+  let progress = fn(done : Int64, total : Int64) -> Unit {
+    let now = proc::monotonic_ms(w)
+    if done != total && now - last < 400L { return }
+    last = now
+    let _ = service_status(cfg, current, "downloading", version=version, layer=if delta { "delta" } else { "full" }, done=done, total=total, full=full)
+  }
+  let download = download_verified_artifact(w, env.base_url, payload.url, payload.sha256, payload.size,
+    temp_dir=cfg.data, cancelled=fn() { session.stop_requested() }, allow_http=feed.http, on_progress=Some(progress),
+    fallback_bases=artifact_fallback_bases(feed.urls, env.base_url))
+  if session.stop_requested() {
+    if download is Ok(tmp) { let _ = fs::remove_file(w, tmp) }
+    return Ok(1)
+  }
+  let path = match download { Ok(tmp) => tmp, Err(_) => return Ok(SERVICE_EXIT_NETWORK_ERROR) }
+  let result = match machine_open_input(w, path) {
+    Err(e) => Err(e)
+    Ok(file) => {
+      let applied = machine_apply_locked(w, cfg, env.body, file, if delta { Some(machine_registration()) } else { None })
+      let _ = fs::close(w, file)
+      applied
+    }
+  }
+  let _ = fs::remove_file(w, path)
+  result
+}
+
+fn service_check(w : World, cfg : MachineApply, session : win_ops::ServiceSession, trust : UpdaterTrust, current : String) -> Result[Int, String] {
+  let state = service_state(w, cfg.data)?
+  let feed = service_feed(w, cfg, trust)?
+  if service_inbox(w, cfg, state, current) is Ok(Some(code)) { return Ok(code) }
+  if service_recent(cfg.now, state.attempt, feed.cooldown) { return Ok(0) }
+  state.attempt = cfg.now
+  service_save(cfg, state)?
+  service_status(cfg, current, "checking")?
+  let env = match fetch_latest_envelope(w, base_urls=feed.urls, allow_http=feed.http) {
+    Ok(value) => value
+    Err(_) => return Ok(SERVICE_EXIT_NETWORK_ERROR)
+  }
+  let (release, _) = machine_verify_release(w, cfg, env.body)?
+  if release.paused || state.bucket >= release.rollout_percent || compare_semver(release.version, current)? <= 0 {
+    return service_complete(cfg, state, current)
+  }
+  let artifact = match release.platforms.get("win32-x64") { Some(a) => a, None => return Err("missing Windows release") }
+  let full = artifact.installer.size
+  let app = path_join(cfg.root, machine_state(w, cfg.root).app_dir)
+  if machine_delta_for(artifact, current) is Ok(d) && state.failed != d.sha256 && machine_delta_base(w, app, d).is_ok() {
+    let code = service_download(w, cfg, session, feed, env, current, release.version, full, machine_delta_payload(d), true)?
+    if code == 0 { return service_complete(cfg, state, current, version=release.version, delta=true, size=d.size, full=full) }
+    if code == 15 {
+      state.failed = d.sha256
+      service_save(cfg, state)?
+    } else if code != SERVICE_EXIT_NETWORK_ERROR { return Ok(code) }
+  }
+  let code = service_download(w, cfg, session, feed, env, current, release.version, full, artifact.installer, false)?
+  if code != 0 { return Ok(code) }
+  service_complete(cfg, state, current, version=release.version, size=full, full=full)
+}
+
+fn service_run(w : World, trust : UpdaterTrust, session : win_ops::ServiceSession) -> Result[Int, String] {
+  if !win_result(win_ops::is_admin())? { return Ok(5) }
+  let root = machine_root()?
+  let (_, publisher) = machine_updater(w, root, trust)?
+  let data = machine_data_dir()?
+  io_result(os::chdir(w, data))?
+  let lock = path_join(data, "apply.lock")
+  with_update_lock(w, lock, fn() -> Result[Int, String] {
+    win_result(win_ops::verify_path_security(lock, false, win_ops::AdminAclPolicy::AdminOnly))?
+    let cfg = MachineApply::{ root, data, publisher, keys: production_update_keys()?, now: clock_now_ms(w) / 1000L,
+      setup: machine_run_setup, mutex: MACHINE_INSTALL_MUTEX }
+    let current = machine_protected_state(w, root)?.committed
+    let result = service_check(w, cfg, session, trust, current)
+    if result is Ok(0) {
+      let _ = machine_with_mutex(cfg.mutex, fn() -> Result[Unit, String] {
+        machine_gc_old_versions(w, root)
+        Ok(())
+      })
+    } else { let _ = service_status(cfg, current, "error") }
+    result
+  }, retries=200, busy=Some(0))
+}
+
+fn machine_service_command(w : World, trust : UpdaterTrust, tick : Bool) -> Result[Int, String] {
+  win_result(win_ops::set_default_dll_directories_system32())?
+  if tick {
+    if !win_result(win_ops::is_admin())? { return Ok(5) }
+    let _ = machine_updater(w, machine_root()?, trust)?
+    let state = service_state(w, machine_data_dir()?)?
+    if parse_rfc3339(state.checked) is Ok(t) && service_recent(clock_now_ms(w) / 1000L, t.secs, 14400L) { return Ok(0) }
+    let res = win_result(win_ops::service_start_and_wait(MACHINE_SERVICE_NAME, 900000L))?
+    return Ok(if res.completed { res.win32_exit_code } else { 1 })
+  }
+  let session = win_result(win_ops::ServiceSession::start(MACHINE_SERVICE_NAME))?
+  let result = service_run(w, trust, session)
+  win_result(session.finish(result.unwrap_or(1)))?
+  result
+}

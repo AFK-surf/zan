@@ -1,5 +1,5 @@
 # Windows PF64 machine-installer acceptance test suite (ZANSFX02, runs on GitHub Actions windows-latest).
-# Covers T1-T17 (T15a uses a synthetic legacy NSIS machine-install fixture; T15b SFX->NSIS retired): /D= rejection, reparse/ACL/unowned pre-existing dir rejection, clean PF64 install, real standard-user
+# Covers T1-T18 (T15a uses a synthetic legacy NSIS machine-install fixture; T15b SFX->NSIS retired): /D= rejection, reparse/ACL/unowned pre-existing dir rejection, clean PF64 install, real standard-user
 # write/rename/delete denial, standard-user launch + Profile preservation, running-browser upgrade rejection,
 # clean upgrade, 3 swap crash-point recoveries, uninstall, updater self-replacement, legacy per-user cleanup,
 # synthetic legacy NSIS -> SFX in-place upgrade + uninstall, installer mutex, machine-apply rows/delta,
@@ -17,6 +17,7 @@ New-Item -ItemType Directory -Force -Path $work | Out-Null
 $stdUser = "zanstdtest"
 $stdPassPlain = "ZanTest!" + [Guid]::NewGuid().ToString("N").Substring(0, 12) + "9a"
 $stdUserCreated = $false
+$t18SquatCreated = $false
 $heldProc = $null
 
 # T6's standard user goes through netapi32 in this process: the LocalAccounts cmdlets need Windows PowerShell 5.1
@@ -448,6 +449,26 @@ try {
   }
   Write-Host "PASS T5b: the release root updater trusts no test key and runs no unsigned Setup"
 
+  # Exercise the installed release service with a test-only feed present.
+  # This unsigned production fixture must also fail its publisher check.
+  $trapFeed = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0)
+  $trapFeed.Start()
+  $testConfig = Join-Path $env:ProgramData "Zan\Updater\test-service-config.json"
+  try {
+    $url = "http://127.0.0.1:$($trapFeed.LocalEndpoint.Port)"
+    $text = @{ feedUrl = $url; allowHttp = $true; cooldownSecs = 0; testKeyB64 = [Convert]::ToBase64String([byte[]]::new(32)) } | ConvertTo-Json
+    [IO.File]::WriteAllText($testConfig, $text, [Text.UTF8Encoding]::new($false))
+    & sc.exe start ZanUpdateService | Out-Host
+    Assert-True ($LASTEXITCODE -in @(0, 1066)) "T5b: release SCM dispatch"
+    $controller = Get-Service ZanUpdateService
+    try { $controller.WaitForStatus("Stopped", [TimeSpan]::FromSeconds(30)) } finally { $controller.Dispose() }
+    Assert-True (-not $trapFeed.Pending()) "T5b: production ignores test-service-config.json"
+    Assert-True (-not (Test-Path "$env:ProgramData\Zan\Updater\service-state.json")) "T5b: unsigned production updater rejected"
+  } finally {
+    $trapFeed.Stop()
+    Remove-IfExists $testConfig
+  }
+
   # T6: Real standard-user ACL enforcement (write/rename/delete fail) + standard-user launch with own Profile
   $waitClock = [Diagnostics.Stopwatch]::StartNew()
   $stdSetup = Wait-StdUserSetup
@@ -727,6 +748,8 @@ if (-not (Test-Path `$probePath)) { throw "Standard-user chrome-probe.json not w
   $rootLauncher = Join-Path $installDir "ZanLauncher.exe"
   Assert-True (Test-Path $rootUpdater) "T12: root zan-updater.exe must be installed outside Application\"
 
+  # Setup now prepares the private task XML directory. Reset it to test creation by machine-apply alone.
+  Remove-IfExists $progDataZan
   # T12a: Standard user invoking root zan-updater.exe machine-apply MUST exit 5 with zero ProgramData side effects
   $nonAdminProc = Start-Process -FilePath $rootUpdater -ArgumentList "machine-apply --envelope C:\nonexistent.json --installer C:\nonexistent.exe" -Credential $cred -WorkingDirectory $installDir -Wait -PassThru -NoNewWindow
   Assert-Eq $nonAdminProc.ExitCode 5 "T12a: non-admin machine-apply must exit 5"
@@ -754,7 +777,7 @@ if (-not (Test-Path `$probePath)) { throw "Standard-user chrome-probe.json not w
   $deadline = (Get-Date).AddSeconds(30)
   while ((Test-Path $installDir) -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 250 }
   Assert-True (-not (Test-Path $installDir)) "T12d: cleanup uninstall must remove entire PF64 installDir"
-  Remove-IfExists $progDataZan
+  # Preserve the protected staging parent for the legacy handoff in T15a.
   Write-Host "PASS T12: real root zan-updater.exe self-replacement E2E (0.4.6 -> 0.4.7 -> 0.4.8) verified"
 
   # T13: Safe legacy per-user cleanup via unprivileged PF64 ZanLauncher.exe under disposable standard user ($cred)
@@ -1084,6 +1107,158 @@ Set-Content -Path '$t13Out' -Value 'PASS_T13_ALL' -Encoding UTF8
   Remove-IfExists $progDataZan
   Write-Host "PASS T17: real root zan-updater.exe machine-apply --delta (0.4.6 -> 0.4.7 -> 0.4.8) and preserved Uninstall.exe verified"
 
+  # T18. The feed runner owns the private key. Only its public key crosses
+  # into the standard user's session, via the E2E updater's existing input.
+  function Invoke-Standard([string]$body) {
+    $scriptText = @"
+`$ErrorActionPreference = 'Stop'
+`$env:USERPROFILE = 'C:\Users\$stdUser'
+`$env:LOCALAPPDATA = 'C:\Users\$stdUser\AppData\Local'
+if ([Security.Principal.WindowsIdentity]::GetCurrent().Name.Split('\')[-1] -ne '$stdUser') { throw 'wrong user' }
+if (([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { throw 'admin token' }
+$body
+"@
+    # Keep the CreateProcessWithLogonW command line short, as in T6 and T13.
+    $stdScript = Join-Path $env:PUBLIC ("zan-std-t18-" + [Guid]::NewGuid().ToString("N") + ".ps1")
+    try {
+      Set-Content -LiteralPath $stdScript -Value $scriptText -Encoding UTF8
+      $proc = Start-Process -FilePath (Get-Process -Id $PID).Path -ArgumentList @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", $stdScript) -Credential $cred -LoadUserProfile -WindowStyle Hidden -RedirectStandardError $stdErrFile -Wait -PassThru
+      if ($proc.ExitCode -ne 0) { throw "T18: standard user failed: $(Get-Content $stdErrFile -Raw)" }
+    } finally {
+      Remove-Item -LiteralPath $stdScript -Force -ErrorAction SilentlyContinue
+    }
+  }
+  function Send-FeedStep([string]$step) {
+    $feed.StandardInput.WriteLine($step)
+    Assert-Eq ($feed.StandardOutput.ReadLine()) "OK" "T18: $step"
+  }
+  function Invoke-StandardCheck {
+    Invoke-Standard @"
+`$env:ZAN_TEST_PINNED_KEY_B64 = '$($fixture.key)'
+`$check = Start-Process -FilePath '$rootUpdater' -ArgumentList 'check --force --base-url $($fixture.url)' -Wait -PassThru -NoNewWindow
+exit `$check.ExitCode
+"@
+    Assert-True (-not (Test-Path "$stdProfileDir\updates\pending.json")) "T18: no pending UAC offer"
+  }
+  $squat = Join-Path $env:ProgramData "ZanUpdateInbox"
+  Assert-True (-not (Test-Path $squat)) "T18: fixture path already exists"
+  Invoke-Standard @"
+New-Item -ItemType Directory -Path '$squat' | Out-Null
+Set-Content -LiteralPath '$squat\sentinel' -Value 'untouched'
+"@
+  $t18SquatCreated = $true
+  $squatAcl = (Get-Acl $squat).Sddl
+  function Assert-SquatterUntouched {
+    Assert-Eq (Get-Content "$squat\sentinel") "untouched" "T18: fixed-name directory preserved"
+    Assert-Eq (Get-Acl $squat).Sddl $squatAcl "T18: fixed-name ACL unchanged"
+    Assert-Eq (@(Get-ChildItem -Force $squat).Count) 1 "T18: no fixed-name requests"
+  }
+  foreach ($mode in @("delta", "proxy")) {
+    Assert-Eq (Invoke-Setup $e2eSetups["0.4.6"] "/S") 0 "T18: install 0.4.6"
+    Assert-SquatterUntouched
+    $inboxName = Get-ItemPropertyValue $uninstKey "UpdateInboxName"
+    Assert-True ($inboxName -cmatch '^ZanUpdateInbox-[0-9a-f]{32}$') "T18: registered inbox name"
+    $inbox = Join-Path $env:ProgramData $inboxName
+    Assert-True (Test-Path $inbox -PathType Container) "T18: provisioned inbox"
+    $serviceAcl = (& sc.exe sdshow ZanUpdateService | Out-String)
+    Assert-True ($serviceAcl.Contains(';;;IU)') -and -not $serviceAcl.Contains(';;;AU)')) "T18: interactive service access"
+    $svc = Get-CimInstance Win32_Service -Filter "Name='ZanUpdateService'"
+    Assert-Eq $svc.StartName "LocalSystem" "T18: service account"
+    Assert-Eq $svc.StartMode "Manual" "T18: demand start"
+    Assert-Eq $svc.PathName ('"' + $rootUpdater + '" service-run') "T18: service image"
+    $task = [xml](& schtasks.exe /Query /TN ZanUpdateTaskMachine /XML | Out-String)
+    Assert-Eq $task.Task.Principals.Principal.UserId "S-1-5-18" "T18: task principal"
+    Assert-Eq $task.Task.Triggers.TimeTrigger.Repetition.Interval "PT4H" "T18: task interval"
+    Assert-Eq $task.Task.Actions.Exec.Arguments "service-tick" "T18: task action"
+    Invoke-Standard @'
+& sc.exe stop ZanUpdateService
+if ($LASTEXITCODE -ne 5) { throw 'stop was not denied' }
+& sc.exe config ZanUpdateService start= disabled
+if ($LASTEXITCODE -ne 5) { throw 'config was not denied' }
+& sc.exe delete ZanUpdateService
+if ($LASTEXITCODE -ne 5) { throw 'delete was not denied' }
+'@
+    $info = [Diagnostics.ProcessStartInfo]::new()
+    $info.FileName = (Get-Command python).Source
+    $info.Arguments = "-X utf8 `"$machineE2e`" service --tool `"$releaseTool`""
+    $info.UseShellExecute = $false
+    $info.RedirectStandardInput = $true
+    $info.RedirectStandardOutput = $true
+    $info.EnvironmentVariables["ZAN_WIN_E2E_DELTA_STAGE47"] = Join-Path $work "stage-0.4.7-e2e"
+    $info.EnvironmentVariables["ZAN_WIN_E2E_DELTA_STAGE48"] = Join-Path $work "stage-0.4.8-e2e"
+    $info.EnvironmentVariables["ZAN_WIN_E2E_SETUP48"] = $e2eSetups["0.4.8"]
+    $feed = [Diagnostics.Process]::Start($info)
+    try {
+      $fixture = $feed.StandardOutput.ReadLine() | ConvertFrom-Json
+      Assert-True ($null -ne $fixture.key) "T18: signed test feed"
+      Send-FeedStep $mode
+      if ($mode -eq "proxy") {
+        $target = New-Item -ItemType Directory -Path (Join-Path $work "inbox-target")
+        Set-Content -Path "$target\sentinel" -Value "untouched"
+        foreach ($name in @("req-evil", ("req-" + ("a" * 32)))) {
+          New-Item -ItemType Junction -Path "$inbox\$name" -Target $target.FullName | Out-Null
+        }
+      }
+      $old = Join-Path $installDir "app-0.4.6\chrome.exe"
+      $original = (Get-FileHash $old).Hash
+      $heldProc = Start-Process -FilePath $old -ArgumentList "--hold-lock" -PassThru -NoNewWindow
+      Start-Sleep -Milliseconds 400
+      try {
+        Invoke-StandardCheck
+        Send-FeedStep "0.4.7"
+        $statePath = Join-Path $progDataZan "Updater\service-state.json"
+        $lastCheck = (Get-Content $statePath -Raw | ConvertFrom-Json).lastCheckAt
+        Assert-True (-not [string]::IsNullOrEmpty($lastCheck)) "T18: service recorded a check"
+        $tick = Start-Process -FilePath $rootUpdater -ArgumentList "service-tick" -Wait -PassThru -NoNewWindow
+        Assert-Eq $tick.ExitCode 0 "T18: recent service-tick"
+        Assert-Eq (Get-Content $statePath -Raw | ConvertFrom-Json).lastCheckAt $lastCheck "T18: tick skipped a fresh check"
+        if ($mode -eq "delta") { Send-FeedStep "full" } else { Send-FeedStep "proxy-retry" }
+        Invoke-StandardCheck
+        Send-FeedStep "0.4.8"
+        if ($mode -eq "proxy") {
+          $failed = (Get-Content $statePath -Raw | ConvertFrom-Json).failedDeltaSha
+          Assert-Eq (Get-Content "$stdProfileDir\updates\failed-delta" -Raw) $failed "T18: client recorded rejected proxy delta"
+          Assert-Eq (@(Get-ChildItem -Force $inbox).Count) 2 "T18: only rejected junctions remain"
+          Assert-True (Test-Path "$inbox\req-evil") "T18: SYSTEM never deletes rejected requests"
+          Assert-Eq (Get-Content "$target\sentinel") "untouched" "T18: junction target"
+        }
+        Assert-True (-not $heldProc.HasExited) "T18: old browser still running"
+        Assert-Eq (Get-FileHash $old).Hash $original "T18: old browser intact"
+        $mirror = Get-Content "$stdProfileDir\updates\status.json" -Raw | ConvertFrom-Json
+        Assert-Eq $mirror.state "staged_app" "T18: per-user status"
+        Assert-Eq $mirror.availableVersion (Get-Content "$installDir\current.json" -Raw | ConvertFrom-Json).version "T18: mirrored version"
+      } finally {
+        if (-not $heldProc.HasExited) { $heldProc.Kill(); $heldProc.WaitForExit() }
+      }
+      if ($mode -eq "delta") {
+        Remove-IfExists "$stdProfileDir\chrome-probe.json"
+        Invoke-Standard "`$launch = Start-Process -FilePath '$rootLauncher' -Wait -PassThru -NoNewWindow; exit `$launch.ExitCode"
+        $probe = Get-Content "$stdProfileDir\chrome-probe.json" -Raw | ConvertFrom-Json
+        Assert-Eq $probe.user $stdUser "T18: launch user"
+        Assert-Eq $probe.exe "$installDir\app-0.4.8\chrome.exe" "T18: active browser after restart"
+        Invoke-StandardCheck
+        foreach ($version in @("0.4.6", "0.4.7")) {
+          Assert-True (-not (Test-Path "$installDir\app-$version")) "T18: idle $version collected"
+        }
+      }
+    } finally {
+      $feed.StandardInput.Close()
+      $feed.WaitForExit()
+      Assert-Eq $feed.ExitCode 0 "T18: feed verification"
+    }
+    Assert-SquatterUntouched
+    Assert-Eq (Get-ItemPropertyValue $uninstKey "UpdateInboxName") $inboxName "T18: upgrade reused the inbox"
+    Uninstall-AndWait "T18"
+    Assert-SquatterUntouched
+    Assert-True (-not (Test-Path $uninstKey)) "T18: removed inbox registration"
+    Assert-True ($null -eq (Get-Service ZanUpdateService -ErrorAction SilentlyContinue)) "T18: service removed"
+    Assert-True ($null -eq (Get-ScheduledTask -TaskName ZanUpdateTaskMachine -ErrorAction SilentlyContinue)) "T18: task removed"
+    Assert-True (-not (Test-Path $inbox)) "T18: inbox removed"
+    if ($mode -eq "proxy") { Assert-Eq (Get-Content "$target\sentinel") "untouched" "T18: uninstall never follows junctions" }
+    Remove-IfExists $progDataZan
+  }
+  Write-Host "PASS T18: standard-user live delta, full Setup, restart, idle GC and proxy delivery"
+
   # T14: Authenticode-signed SFX (self-signed certificate, signtool): the installer reads its payload back
   # behind the certificate table and installs the separately signed Uninstall.exe it carries.
   Wait-Builds @($bMachineStub)
@@ -1120,6 +1295,10 @@ Set-Content -Path '$t13Out' -Value 'PASS_T13_ALL' -Encoding UTF8
   Write-Host "PASS T14: self-signed (signtool) SFX install 0.4.7 -> upgrade 0.4.8 -> signed Uninstall.exe removal"
   Write-Host "ALL_PF64_MACHINE_INSTALLER_TESTS_PASSED"
 } finally {
+  if ($t18SquatCreated) {
+    Remove-Item -LiteralPath "$squat\sentinel" -Force -ErrorAction SilentlyContinue
+    try { [IO.Directory]::Delete($squat) } catch { Write-Warning $_.Exception.Message }
+  }
   # Each cleanup on its own: one that throws never skips the next, above all the user's removal.
   # The user is not deleted under a setup still creating it, nor its logon left running.
   try {

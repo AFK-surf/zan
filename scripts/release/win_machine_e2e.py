@@ -27,6 +27,8 @@ import winreg
 from contextlib import contextmanager
 from ctypes import wintypes
 from pathlib import Path
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from threading import Thread
 
 LAYOUT_LINE = "layout=machine-versioned-v2"
 STAGING_MARKER = ".zan-staging"
@@ -83,11 +85,14 @@ def same_version(a: str, b: str) -> bool:
 
 
 def active_app() -> Path:
-    pointer = json.loads((ROOT / "current.json").read_bytes())
-    version = pointer["version"]
-    if pointer["appDir"] != f"app-{version}" or not pointer.get("updatedAt"):
-        fail(f"invalid current pointer: {pointer}")
-    return ROOT / pointer["appDir"]
+    try:
+        pointer = json.loads((ROOT / "current.json").read_bytes())
+        version = pointer["version"]
+        if not isinstance(version, str) or not version or pointer["appDir"] != f"app-{version}" or not pointer.get("updatedAt"):
+            fail(f"invalid current pointer: {pointer}")
+        return ROOT / pointer["appDir"]
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        fail(f"missing or corrupt current.json: {exc}")
 
 
 def complete(version: str) -> bool:
@@ -190,14 +195,18 @@ class Release:
             "archive": {"url": f"releases/{version}/Zan-{version}-win32-x64.zip", "sha256": "b" * 64, "size": 1024},
         })
 
-    def delta(self, base: Path, target: Path, from_version: str, to_version: str) -> tuple[Path, Path]:
+    def delta(self, base: Path, target: Path, from_version: str, to_version: str, *,
+              fallback: Path | None = None) -> tuple[Path, Path]:
         patch = self.stage / f"Zan-Delta-{to_version}-from-{from_version}-win32-x64.zdelta"
         stats = json.loads(self.run("delta", "--old-dir", str(base), "--new-dir", str(target), "--platform", "win32-x64",
                                     "--from-version", from_version, "--to-version", to_version, "--out", str(patch)))
         size = stats["DeltaSize"]
+        # The fallback fixture passes download verification but fails the target tree check.
         env = self.envelope(f"Zan-Delta-{to_version}-latest", to_version, {
-            "treeSha256": stats["ToTreeSHA"],
-            "installer": {"url": f"releases/{to_version}/Zan-Setup-{to_version}-win32-x64.exe", "sha256": "d" * 64, "size": size * 4},
+            "treeSha256": "a" * 64 if fallback else stats["ToTreeSHA"],
+            "installer": {"url": f"releases/{to_version}/Zan-Setup-{to_version}-win32-x64.exe",
+                          "sha256": sha256(fallback) if fallback else "d" * 64,
+                          "size": fallback.stat().st_size if fallback else size * 4},
             "archive": {"url": f"releases/{to_version}/Zan-{to_version}-win32-x64.zip", "sha256": "b" * 64, "size": size * 4},
             "deltas": [{"fromVersion": from_version, "fromTreeSha256": stats["FromTreeSHA"],
                         "url": f"releases/{to_version}/deltas/win32-x64-from-{from_version}.zdelta",
@@ -356,9 +365,78 @@ def release_refuses(release: Release) -> None:
         fail(f"the refused update changed Application from {before!r} to {tree_version()!r}")
 
 
+
+def service(release: Release) -> None:
+    """Serve only the signed feed and payloads. PowerShell owns the standard-user token."""
+    target, setup = need("ZAN_WIN_E2E_DELTA_STAGE47", "ZAN_WIN_E2E_SETUP48")
+    env47, delta = release.delta(active_app(), target, "0.4.6", "0.4.7")
+    env48 = release.full("0.4.8", setup)
+    files = {"/releases/0.4.7/deltas/win32-x64-from-0.4.6.zdelta": delta,
+             "/releases/0.4.8/Zan-Setup-0.4.8-win32-x64.exe": setup}
+    requests = []
+
+    class Feed(BaseHTTPRequestHandler):
+        def do_GET(self):
+            path = self.path.split("?", 1)[0]
+            requests.append(path)
+            if path not in files:
+                self.send_error(404)
+                return
+            body = files[path].read_bytes()
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    config = UPDATER_DATA / "test-service-config.json"
+    pin = r"SOFTWARE\ZanUpdaterE2E"
+    with ThreadingHTTPServer(("127.0.0.1", 0), Feed) as server:
+        url = f"http://127.0.0.1:{server.server_port}/"
+        Thread(target=server.serve_forever, daemon=True).start()
+        with winreg.CreateKey(winreg.HKEY_LOCAL_MACHINE, pin) as key:
+            winreg.SetValueEx(key, "TestKey", 0, winreg.REG_SZ, release.public)
+        try:
+            print(json.dumps(dict(url=url, key=release.public)), flush=True)
+            retry = None
+            for command in sys.stdin:
+                step = command.strip()
+                if step == "quit":
+                    break
+                if step in ("delta", "full", "proxy", "proxy-retry"):
+                    if step == "proxy-retry":
+                        stage48, = need("ZAN_WIN_E2E_DELTA_STAGE48")
+                        env48, retry = release.delta(active_app(), stage48, "0.4.7", "0.4.8", fallback=setup)
+                        files["/releases/0.4.8/deltas/win32-x64-from-0.4.7.zdelta"] = retry
+                    files["/latest.json"] = env48 if step in ("full", "proxy-retry") else env47
+                    feed = "http://127.0.0.1:1/" if step.startswith("proxy") else url
+                    config.write_text(json.dumps(dict(feedUrl=feed, allowHttp=True, testKeyB64=release.public,
+                                                      cooldownSecs=0)), encoding="utf-8")
+                    requests.clear()
+                else:
+                    version = step
+                    if not complete(version) or watermark() != version or display_version() != version:
+                        fail(f"service did not commit {version} to disk, watermark and HKLM")
+                    status = json.loads((ROOT / "updater-status.json").read_bytes())
+                    layer = "delta" if version == "0.4.7" else "full"
+                    if status["state"] != "staged_app" or status["layer"] != layer or status["availableVersion"] != version:
+                        fail(f"unexpected public status {status}")
+                    if "/latest.json" not in requests or not any(path.startswith("/releases/") for path in requests):
+                        fail(f"missing HTTP transfers {requests}")
+                    if retry:
+                        state = json.loads((UPDATER_DATA / "service-state.json").read_bytes())
+                        if state.get("failedDeltaSha") != sha256(retry) or not any(p.endswith(".zdelta") for p in requests):
+                            fail(f"proxy delta failure was not recorded before full Setup: {requests}")
+                    no_private_stages()
+                print("OK", flush=True)
+        finally:
+            server.shutdown()
+            config.unlink(missing_ok=True)
+            winreg.DeleteKey(winreg.HKEY_LOCAL_MACHINE, pin)
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument("check", choices=("self-replace", "apply-rows", "delta", "release-refuses"))
+    ap.add_argument("check", choices=("self-replace", "apply-rows", "delta", "release-refuses", "service"))
     ap.add_argument("--tool", required=True, type=Path, help="Pion zan-release-tool.exe")
     args = ap.parse_args()
     if not ctypes.windll.shell32.IsUserAnAdmin():
@@ -366,7 +444,7 @@ def main() -> None:
     with tempfile.TemporaryDirectory(prefix="zan-machine-e2e-") as stage:
         release = Release(args.tool.resolve(), Path(os.path.realpath(stage)))
         {"self-replace": self_replace, "apply-rows": apply_rows, "delta": delta,
-         "release-refuses": release_refuses}[args.check](release)
+         "release-refuses": release_refuses, "service": service}[args.check](release)
     print(f"PASS {args.check}", flush=True)
 
 

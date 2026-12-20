@@ -36,7 +36,7 @@ fn setup_inspect_machine(w : World, engine : SetupEngine) -> Result[Unit, String
     let (path, dir) = item
     setup_inspect(engine, path, dir)?
   }
-  let files = ["current.json.tmp", ".zan-installed.tmp", ".zan-staging", ".zan-staging.tmp",
+  let files = [MACHINE_PUBLIC_STATUS_FILE, MACHINE_PUBLIC_STATUS_FILE + ".tmp", "current.json.tmp", ".zan-installed.tmp", ".zan-staging", ".zan-staging.tmp",
     "Application/chrome.exe", "Application/zan-version.json", "Application/chrome.dll",
     "Application/zan_invar_shell.dll", "Application/ZanLauncher.exe", "Application/zan-updater.exe", "Application/zan-setup-ui.exe"]
   for name in setup_machine_files() {
@@ -204,7 +204,7 @@ fn setup_windows[Info](
   } else if opts.install_dir != "" { clean_path(opts.install_dir) } else { path_join(local, "Programs/Zan") }
   let stage = path_dir(exe)
   let legacy_v1_compat = machine && opts.silent && !opts.install_pipe && !opts.layout_v2 &&
-  eq_ignore_ascii_case(path_base(exe), "Zan-Setup.exe") && path_base(stage).starts_with("stage-") &&
+  eq_ignore_ascii_case(path_base(exe), "Zan-Setup.exe") && (path_base(stage).starts_with("stage-") || path_base(stage).starts_with("apply-")) &&
   win_ops::known_folder(win_ops::KnownFolder::ProgramData) is Ok(data) &&
   eq_ignore_ascii_case(path_dir(stage), path_join(data, "Zan/Updater"))
   let engine = SetupEngine::{

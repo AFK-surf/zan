@@ -3,6 +3,7 @@
 ///| the marker and the running uninstaller survive any partial cleanup.
 import "base64"
 import "fs"
+import "strs"
 import "fs_ops"
 import "ioerr"
 import "json"
@@ -47,7 +48,7 @@ fn setup_machine_files() -> Array[String] {
 
 fn setup_clean_machine_stage(w : World, root : String) -> Result[Unit, String] {
   for entry in io_result(fs::read_dir(w, root))? {
-    if entry.name == "Application.staging" || win_staging_name(entry.name) {
+    if eq_ignore_ascii_case(entry.name, "Application.staging") || win_staging_name(strs::to_lower(entry.name)) {
       setup_remove(w, path_join(root, entry.name), dir=true)?
     }
   }
@@ -168,7 +169,9 @@ fn setup_install_open(
     if !engine.legacy_v1_compat { let _ = machine_target_allowed(w, root, app)? }
     setup_idle(w, engine, app)?
     saved = setup_marker(w, root, ".zan-staging")?
-    let text = machine_layout_text(t.version, app) + "sha256=" + sha + "\r\n"
+    // Carry every interrupted rename across a later repair, even to a different version.
+    let prior = machine_marker(saved.unwrap_or("")).owned
+    let text = machine_owned_text(t.version, app, prior) + "sha256=" + sha + "\r\n"
     if setup_atomic(marker, text) is Err(e) { return setup_fail(engine, 16, e) }
     root
   } else { io_result(fs::create_temp_dir(w, root, ".zan-staging-*"))? }
@@ -227,6 +230,9 @@ fn setup_install_open(
   if engine.machine {
     if setup_remove(w, marker) is Err(e) { return setup_fail(engine, 16, e) }
     let _ = setup_remove(w, marker + ".tmp")
+    if os::is_windows() && machine_root() is Ok(expected) && eq_ignore_ascii_case(clean_path(root), expected) {
+      machine_install_service_and_task(w, root)
+    }
     machine_cleanup_after_commit(w, root)
   } else {
     let _ = setup_remove(w, prepared, dir=true)
@@ -256,9 +262,13 @@ fn setup_uninstall_machine(w : World, engine : SetupEngine) -> Result[Unit, Stri
     return setup_fail(engine, 14, "missing machine installation marker")
   }
   let owned = machine_owned_dirs(w, root)?
-  let staged = machine_marker(setup_marker(w, root, ".zan-staging")?.unwrap_or("")).app
-  if staged != "" && !owned.contains(staged) { owned.push(staged) }
+  for staged in machine_marker(setup_marker(w, root, ".zan-staging")?.unwrap_or("")).owned {
+    if !owned.contains(staged) { owned.push(staged) }
+  }
   for name in owned { setup_idle(w, engine, name)? }
+  if os::is_windows() && eq_ignore_ascii_case(clean_path(root), machine_root()?) { machine_remove_service_and_task(w)? }
+  setup_remove(w, path_join(root, MACHINE_PUBLIC_STATUS_FILE))?
+  setup_remove(w, path_join(root, MACHINE_PUBLIC_STATUS_FILE + ".tmp"))?
   let shell = engine.open_shell(engine)?
   let markers : Array[String] = []
   for item in machine_delta_backups(w, root, setup=true)? {
