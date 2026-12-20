@@ -92,6 +92,16 @@ fn mac_inside_root(path : String, root : String) -> Bool {
   path == root || path.starts_with(root + "/")
 }
 
+fn mac_ignorable_helper_path(command : String, root : String) -> Bool {
+  // Chromium's Crashpad handler lives under Contents/Frameworks/.../Helpers/chrome_crashpad_handler
+  // and can outlive the browser process (e.g., while finishing an upload, or when a relaunch helper
+  // spawned by an older Chromium inherited its Mach exception port). APFS rename_exchange swaps the
+  // bundle atomically without disturbing it, so it must not block offline bundle replacement.
+  if !mac_inside_root(command, root) { return false }
+  let rel = command.slice(root.length(), command.length())
+  rel.starts_with("/Contents/Frameworks/") && rel.ends_with("/Helpers/chrome_crashpad_handler")
+}
+
 fn mac_bundle_processes(ps : String, roots : Array[String], excluded : Array[Int]) -> Array[Int] {
   let result : Array[Int] = []
   for raw in ps.split("\n") {
@@ -105,7 +115,7 @@ fn mac_bundle_processes(ps : String, roots : Array[String], excluded : Array[Int
     if excluded.contains(pid) { continue }
     let command = trim_go_space(line.slice(split, line.length()))
     for root in roots {
-      if mac_inside_root(command, root) {
+      if mac_inside_root(command, root) && !mac_ignorable_helper_path(command, root) {
         result.push(pid)
         break
       }

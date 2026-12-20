@@ -105,8 +105,8 @@ test "mac apply refuses changed staging and leaves current bundle available" (w 
 }
 
 test "mac process and code-sign identity match on full field boundaries" {
-  let ps = "  3 /tmp/Zan.app/leaf\n  4 /tmp/Zan.app.old/leaf\n  5\t/tmp/Zan Copy.app/leaf\n  2 /tmp/Zan.app/helper\n"
-  debug_assert(mac_bundle_processes(ps, ["/tmp/Zan.app", "/tmp/Zan Copy.app"], [2]) == [3, 5], "exact bundle path and exclusions")
+  let ps = "  3 /tmp/Zan.app/leaf\n  4 /tmp/Zan.app.old/leaf\n  5\t/tmp/Zan Copy.app/leaf\n  2 /tmp/Zan.app/helper\n  6 /tmp/Zan.app/Contents/Frameworks/Chromium Framework.framework/Versions/159.0.8154.113/Helpers/chrome_crashpad_handler\n  7 /tmp/Zan.app/Contents/MacOS/chrome_crashpad_handler\n  8 /tmp/Zan.app/Contents/Frameworks/Chromium Framework.framework/Versions/159.0.8154.113/Helpers/Chromium Helper (Aperitif).app/Contents/MacOS/Chromium Helper (Aperitif)\n"
+  debug_assert(mac_bundle_processes(ps, ["/tmp/Zan.app", "/tmp/Zan Copy.app"], [2]) == [3, 5, 7, 8], "exact bundle path, exclusions, and framework crashpad handler")
   debug_assert(mac_has_signing_identity("Identifier=surf.afk.zan\nTeamIdentifier=D9AAN3VJK8\n"), "correct identity")
   debug_assert(!mac_has_signing_identity("Identifier=surf.afk.zan.other\nTeamIdentifier=D9AAN3VJK8\n"), "bundle identity cannot be a prefix")
 }
