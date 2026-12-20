@@ -640,3 +640,21 @@ index 24638e51ef5ecff1124c6a0e1eef804709e52767..de9e8f1d063a25d701d477262b9a9916
                       base::SingleThreadTaskRunner::GetCurrentDefault(),
                       base::BindOnce(&SelectFileDialogImpl::OnSelectFileExecuted,
                                      this, type, std::move(run_state))));
+diff --git a/chrome/browser/downgrade/downgrade_manager_delegate_impl.cc b/chrome/browser/downgrade/downgrade_manager_delegate_impl.cc
+index dcbbe4030f689baccb590374ddf4d37b0e736a95..660df0075a0fb7da5e222bd8f9745933a742b3aa 100644
+--- a/chrome/browser/downgrade/downgrade_manager_delegate_impl.cc
++++ b/chrome/browser/downgrade/downgrade_manager_delegate_impl.cc
+@@ -22,11 +22,8 @@ int DowngradeManagerDelegateImpl::GetMaxNumberOfSnapshots() const {
+ }
+ 
+ bool DowngradeManagerDelegateImpl::UserDataSnapshotEnabled() const {
+-  return
+-#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC)
+-      base::IsEnterpriseDevice() ||
+-#endif
+-      policy::BrowserDMTokenStorage::Get()->RetrieveDMToken().is_valid();
++  // Zan does not use Chromium enterprise downgrade snapshot restore.
++  return false;
+ }
+ 
+ base::FilePath DowngradeManagerDelegateImpl::GetDiskCacheDir() const {

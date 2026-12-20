@@ -512,3 +512,12 @@ test("each declared behavior contract names runnable tests", () => {
     }
   }
 });
+
+test("Chromium downgrade user-data snapshot restore is unconditionally disabled", () => {
+  const delegate = postImage("chrome/browser/downgrade/downgrade_manager_delegate_impl.cc");
+  assert.match(
+    delegate,
+    /bool DowngradeManagerDelegateImpl::UserDataSnapshotEnabled\(\) const \{\n\s+\/\/[^\n]*\n\s+return false;\n\}/,
+  );
+  assert.doesNotMatch(delegate, /IsEnterpriseDevice|RetrieveDMToken/);
+});
