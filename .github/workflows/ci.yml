@@ -421,32 +421,18 @@ jobs:
           if (!$hash) { throw "Missing embedded Authenticode test fixture" }
 
       - name: Test Pion updater, WinVerifyTrust and command parity with recorded reference results on Windows
-        shell: cmd
+        shell: pwsh
+        env:
+          PION_CACHE_DIR: ${{ runner.temp }}\pion-cas
         run: |
-          set "VSINSTALL="
-          for /f "usebackq delims=" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set "VSINSTALL=%%i"
-          if not defined VSINSTALL (echo Missing Visual Studio VC Tools & exit /b 1)
-          call "%VSINSTALL%\VC\Auxiliary\Build\vcvars64.bat"
-          if errorlevel 1 exit /b 1
-          set "CC="
-          if exist "C:\Program Files\LLVM\bin\clang.exe" (
-            set "PATH=C:\Program Files\LLVM\bin;%PATH%"
-            set "CC=C:\Program Files\LLVM\bin\clang.exe"
-          ) else (
-            for /f "delims=" %%i in ('where clang.exe') do if not defined CC set "CC=%%i"
-          )
-          if not defined CC (echo Missing clang.exe & exit /b 1)
-          echo Using "%CC%"
-          set "PION_WIN_ABI=msvc"
-          set "PIONC=%CD%\.pion\out\pionc_win_s3.exe"
-          set "PION_QBE=%CD%\.pion\out\qbe.exe"
-          set "PION_SRC=%CD%\.pion"
-          set "CPATH=%CD%\.pion\runtime"
-          set "PION_CACHE_DIR=%RUNNER_TEMP%\pion-cas"
-          "%PIONC%" check --locked --json updater/pion
-          if errorlevel 1 exit /b 1
-          rem Command parity starts once its five binaries are built, alongside pionc test.
-          python -X utf8 .github/scripts/test-updater-win.py --run-parity
+          . scripts/release/win-pion-env.ps1
+          Use-PionToolchain (Resolve-Path ".").Path -Direct
+          & $env:PIONC check --locked --json updater/pion
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          # Let Windows PowerShell 5.1 children of Python and Pion discover their own modules, as under cmd. pwsh adds incompatible PS7 paths.
+          Remove-Item Env:PSModulePath -ErrorAction SilentlyContinue
+          & python -X utf8 .github/scripts/test-updater-win.py --run-parity
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       # Keeps only the git checkouts updater/pion locks and what this run used, then main saves it.
       # Pull requests pack too, so a broken pack fails them instead of silently stopping main's saves.
@@ -487,7 +473,7 @@ jobs:
           fi
 
   updater-win-sfx:
-    # Full PF64 machine-scope ZANSFX02 acceptance suite (T1-T17; T15a uses a synthetic legacy NSIS fixture, T15b retired), including signtool-signed SFX.
+    # Full PF64 machine-scope ZANSFX02 acceptance suite (T1-T18; T15a uses a synthetic legacy NSIS fixture, T15b retired), including signtool-signed SFX.
     name: Windows PF64 Machine Installer Acceptance (ZANSFX02)
     needs: changes
     if: needs.changes.outputs.updater_win == 'true' && github.event_name != 'pull_request' && github.event_name != 'schedule'
@@ -524,10 +510,6 @@ jobs:
           key: zan-win-updater-pion-cas-v2-${{ env.WIN_TC_ID }}-${{ steps.deps.outputs.pion_rev }}-${{ hashFiles('updater/pion/**') }}
           restore-keys: |
             zan-win-updater-pion-cas-v2-${{ env.WIN_TC_ID }}-${{ steps.deps.outputs.pion_rev }}-
-
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 24
 
       - name: Run Windows PF64 Machine Installer Acceptance Tests (ZANSFX02)
         shell: pwsh

@@ -1,12 +1,59 @@
+# Match the highest versions used by WIN_TC_ID. Release packaging keeps vcvars64.bat.
+function Get-LatestToolVersion([string]$root) {
+  Get-ChildItem -LiteralPath $root -Directory -ErrorAction SilentlyContinue |
+    Where-Object { $_.Name -as [version] } |
+    Sort-Object { [version]$_.Name } -Descending |
+    Select-Object -First 1 -ExpandProperty Name
+}
+
+function Use-DirectMsvc([string]$vs) {
+  $sdkRoot = "${env:ProgramFiles(x86)}\Windows Kits\10"
+  $msvcVer = Get-LatestToolVersion "$vs\VC\Tools\MSVC"
+  $sdkVer = Get-LatestToolVersion "$sdkRoot\Include"
+  if (-not $msvcVer -or -not $sdkVer) { return $false }
+
+  $msvcDir = "$vs\VC\Tools\MSVC\$msvcVer"
+  $msvcBin = "$msvcDir\bin\Hostx64\x64"
+  $sdkBin = "$sdkRoot\bin\$sdkVer\x64"
+  $sdkInc = "$sdkRoot\Include\$sdkVer"
+  $sdkLib = "$sdkRoot\Lib\$sdkVer"
+  $includes = @("$msvcDir\include", "$sdkInc\ucrt", "$sdkInc\um", "$sdkInc\shared")
+  $libs = @("$msvcDir\lib\x64", "$sdkLib\ucrt\x64", "$sdkLib\um\x64")
+  foreach ($dir in $includes + $libs + @($msvcBin, $sdkBin)) {
+    if (-not (Test-Path -LiteralPath $dir -PathType Container)) { return $false }
+  }
+  foreach ($tool in @("$msvcBin\cl.exe", "$msvcBin\link.exe", "$msvcBin\lib.exe", "$sdkBin\rc.exe", "$sdkBin\signtool.exe")) {
+    if (-not (Test-Path -LiteralPath $tool -PathType Leaf)) { return $false }
+  }
+
+  $includes += @("$msvcDir\atlmfc\include", "$sdkInc\winrt", "$sdkInc\cppwinrt") | Where-Object { Test-Path -LiteralPath $_ -PathType Container }
+  $libs += @("$msvcDir\atlmfc\lib\x64") | Where-Object { Test-Path -LiteralPath $_ -PathType Container }
+  $libPaths = @("$msvcDir\lib\x64", "$msvcDir\atlmfc\lib\x64", "$sdkRoot\UnionMetadata\$sdkVer", "$sdkRoot\References\$sdkVer") |
+    Where-Object { Test-Path -LiteralPath $_ -PathType Container }
+  $env:VCToolsInstallDir = "$msvcDir\"
+  $env:WindowsSdkDir = "$sdkRoot\"
+  $env:WindowsSDKVersion = "$sdkVer\"
+  $env:INCLUDE = ($includes + $env:INCLUDE | Where-Object { $_ }) -join ';'
+  $env:LIB = ($libs + $env:LIB | Where-Object { $_ }) -join ';'
+  $env:LIBPATH = (@($libPaths) + $env:LIBPATH | Where-Object { $_ }) -join ';'
+  $env:PATH = "$msvcBin;$sdkBin;$env:PATH"
+  $env:VSCMD_VER = "direct-$msvcVer"
+  return $true
+}
+
 # Dot-source in a Windows CI pwsh step after .github/actions/setup-win-pion: Use-PionToolchain
 # puts the MSVC environment and the pinned pionc in this process, as the cmd steps set them,
 # and Build-CProgram compiles a small C fixture with clang.
-function Use-PionToolchain([string]$repoRoot) {
+function Use-PionToolchain([string]$repoRoot, [switch]$Direct) {
   if (-not $env:VSCMD_VER) {
     $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
     if (-not $vs) { throw "Missing Visual Studio VC Tools" }
-    foreach ($line in & cmd.exe /c "`"$vs\VC\Auxiliary\Build\vcvars64.bat`" >nul && set") {
-      if ($line -match '^([^=]+)=(.*)$') { [Environment]::SetEnvironmentVariable($Matches[1], $Matches[2]) }
+    if (-not $Direct -or -not (Use-DirectMsvc $vs)) {
+      if ($Direct) { Write-Host "Incomplete MSVC or Windows SDK layout, using vcvars64.bat" }
+      foreach ($line in & cmd.exe /c "`"$vs\VC\Auxiliary\Build\vcvars64.bat`" >nul && set") {
+        if ($line -match '^([^=]+)=(.*)$') { [Environment]::SetEnvironmentVariable($Matches[1], $Matches[2]) }
+      }
+      if ($LASTEXITCODE -ne 0) { throw "vcvars64.bat failed ($LASTEXITCODE)" }
     }
   }
   $llvm = "C:\Program Files\LLVM\bin"

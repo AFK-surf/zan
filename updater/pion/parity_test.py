@@ -77,6 +77,12 @@ def _tar_info_epoch(self, *a, **k):
 
 tarfile.TarFile.gettarinfo = _tar_info_epoch
 
+
+def win_powershell_env() -> dict[str, str]:
+    # Windows PowerShell 5.1 cannot autoload its security module with pwsh 7's module paths.
+    return {k: v for k, v in os.environ.items() if k.upper() != "PSMODULEPATH"}
+
+
 def run_concurrently(tasks, workers: int | None = None) -> list:
     """Run independent checks in threads and re-raise the first failure in task order."""
     if not tasks:
@@ -1061,7 +1067,7 @@ pub fn main(w : World) -> Int {
             if os.name == "nt":
                 with _WIN_CERT_LOCK:
                     subprocess.check_call(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass",
-                                           "-File", tmp / "sfx-win" / "sign.ps1", exe])
+                                           "-File", tmp / "sfx-win" / "sign.ps1", exe], env=win_powershell_env())
             else:
                 exe.write_bytes(fake_sign(exe.read_bytes()))
         for idx, tool in enumerate((go_bin, binary)):
@@ -2043,7 +2049,7 @@ def check_windows_launcher_resources(pion_launcher: Path, release_launcher: Path
         '}\n', encoding="utf-8")
     with _WIN_CERT_LOCK:
         status = subprocess.check_output(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(script), str(signed)],
-                                         text=True, timeout=120).strip()
+                                         env=win_powershell_env(), text=True, timeout=120).strip()
     assert status == "Valid", status
     assert pe_identity(signed) == released and signed.stat().st_size > release_launcher.stat().st_size
     return 4
@@ -2159,7 +2165,7 @@ def check_windows_legacy_cleanup(pion_bin: Path, tmp: Path) -> int:
     script = "".join(
         f"$s = (New-Object -ComObject WScript.Shell).CreateShortcut('{lnk}'); $s.TargetPath = '{target}'; $s.Save();"
         for lnk, target in links)
-    subprocess.check_call(["powershell", "-NoProfile", "-Command", script])
+    subprocess.check_call(["powershell", "-NoProfile", "-Command", script], env=win_powershell_env())
     keys = {
         r"Software\Microsoft\Windows\CurrentVersion\Uninstall\Zan": {"DisplayName": "Zan", "InstallLocation": str(legacy)},
         r"Software\Clients\StartMenuInternet\Zan\shell\open\command": {"": f'"{legacy / "ZanLauncher.exe"}"'},
@@ -2440,7 +2446,8 @@ def check_windows_setup_pack(pion_tool: Path, tmp: Path) -> int:
 
     def sign(*files: Path) -> None:
         with _WIN_CERT_LOCK:
-            subprocess.check_call(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(script), *map(str, files)], timeout=300)
+            subprocess.check_call(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(script), *map(str, files)],
+                                  env=win_powershell_env(), timeout=300)
         for f in files:
             assert pe_cert_size(f.read_bytes()) > 0, f"{f} has no certificate table after signing"
     sign(uninstaller)
