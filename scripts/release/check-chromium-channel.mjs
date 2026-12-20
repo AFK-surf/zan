@@ -326,7 +326,7 @@ export async function runCheck({
     const manifest = JSON.parse(fs.readFileSync(manifestFile, "utf8"));
     pinned = verifyPinnedVersion({ versionText, manifest });
   } catch (error) {
-    err(`ERROR: ${error.message}`);
+    err(`ERROR: ${escapeActionsCommand(error.message)}`);
     return 1;
   }
 
@@ -350,7 +350,7 @@ export async function runCheck({
         );
         return 0;
       }
-      err(`ERROR: ${msg} (--strict-network enabled; refusing to skip Stable channel check).`);
+      err(`ERROR: ${escapeActionsCommand(`${msg} (--strict-network enabled; refusing to skip Stable channel check).`)}`);
       return 1;
     }
     log(`::warning title=Chromium Dash unreachable::${escapeActionsCommand(`${msg} (non-strict mode; continuing).`)}`);
@@ -391,7 +391,7 @@ export async function runCheck({
     log(`::warning title=Chromium Stable channel::${escapeActionsCommand(verdict.warning)}`);
   }
   if (verdict.error) {
-    err(`ERROR: ${verdict.error}`);
+    err(`ERROR: ${escapeActionsCommand(verdict.error)}`);
   }
   return verdict.exitCode;
 }
