@@ -261,7 +261,7 @@ test "downloads peek: height adapts to 1 vs 5 items, reaches flush to the foot, 
     t.run_for(600.0)
     let (_, gy1, _, gh1) = t.get(view::Role::Group, label="Recent Downloads").rect
     debug_assert(gh1 == 64.0, "1-item card height should be 64pt (56 row + 8 bottom), got \{gh1}")
-    debug_assert((gy1 + gh1 - foot_y).abs() < 0.5, "card/wash must reach flush to foot_y (got \{gy1 + gh1} vs \{foot_y})")
+    debug_assert((gy1 + gh1 - foot_y).abs() < 0.5, "card must reach flush to foot_y (got \{gy1 + gh1} vs \{foot_y})")
     debug_assert(t.words_over_faults().length() == 0, "no words over words on 3-stop full sidebar: " + t.words_over_faults().join("; "))
     debug_assert(t.contrast_faults().length() == 0, "contrast: " + t.contrast_faults().join("; "))
     t.assert_shadow_clip(sigma=2.5, include_viewport=true, label="3-stop 1-item peek")
@@ -272,7 +272,7 @@ test "downloads peek: height adapts to 1 vs 5 items, reaches flush to the foot, 
     t.run_for(400.0)
     let (_, gy5, _, gh5) = t.get(view::Role::Group, label="Recent Downloads").rect
     debug_assert(gh5 == 288.0, "5-item card height should be 288pt (5*56 + 8), got \{gh5}")
-    debug_assert((gy5 + gh5 - foot_y).abs() < 0.5, "5-item card/wash must still reach flush to foot_y (got \{gy5 + gh5} vs \{foot_y})")
+    debug_assert((gy5 + gh5 - foot_y).abs() < 0.5, "5-item card must still reach flush to foot_y (got \{gy5 + gh5} vs \{foot_y})")
     t.dispose()
   })
   debug_assert(lg::dark_override() == appearance, "preserve appearance override")

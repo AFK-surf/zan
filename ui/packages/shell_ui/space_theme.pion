@@ -886,7 +886,7 @@ pub fn build_space_theme_ground(
         (-ox, -oy)
       }))
       // Two or more stops: the last one comes in from the right (via LinearGradient, never View::fades,
-      // so an ancestor fade mask like the Library downloads peek wash composes cleanly over all stops).
+      // so an ancestor fade mask composes cleanly over all stops).
       canvas.show(fn() { stops().length() >= 2 }, fn(g : view::View) -> Unit {
         let _ = g
         .over(view::Live::Is(true))
