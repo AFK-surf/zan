@@ -1376,6 +1376,7 @@ let ov_kw_appearance : String = "general appearance theme light dark system colo
 let ov_kw_chrome : String = "general chrome; sidebar & toolbar; top address toolbar; expand sidebar on hover"
 let ov_kw_little_zan : String = "general little zan; open external links in little zan; external links quick window"
 let ov_kw_pip : String = "general media; picture in picture pip automatic picture-in-picture video floating mini player"
+let ov_kw_crash : String = "general crash reports; send crash reports; crashes crashed crash reporting quits unexpectedly bug diagnostics privacy"
 let ov_kw_profiles : String = "profiles profile switch rename delete add account"
 let ov_kw_spaces : String = "spaces space workspace switch create add delete"
 let ov_kw_folders : String = "general folders folder create add delete move tab"
@@ -1386,6 +1387,9 @@ let ov_kw_extensions : String = "general extensions extension add-ons addons pin
 fn ov_general_has_match(store : SidebarStore, query : String) -> Bool {
   let m = fn(kw : String) -> Bool { shell_ui::shell_settings_matches_filter(query, kw) }
   if m(ov_kw_appearance) || m(ov_kw_chrome) || m(ov_kw_little_zan) || m(ov_kw_chromium) || m(ov_kw_extensions) {
+    return true
+  }
+  if store.crash_reporting_enabled.get() is Some(_) && m(ov_kw_crash) {
     return true
   }
   if !store.is_off_the_record.get() && (m(ov_kw_pip) || m(ov_kw_folders) || m(ov_kw_favorites) || arc_import_matches(store, query)) {
@@ -2346,6 +2350,34 @@ fn build_zan_settings_general_lists(parent : view::View, store : SidebarStore, f
       page_row("Open Bookmarks", shell_ui::ICON_BOOKMARK, "Bookmarks", "openBookmarks")
       shell_ui::shell_settings_rule(g)
       page_row("Open Chromium Settings", shell_ui::ICON_SETTINGS, "Chromium Settings", "openSettings")
+    },
+  )
+
+  // 6b. Crash reports (on by default, backed by `zan.crash_reporting_enabled`). A host without crash reporting sends
+  //     no `crashReportingEnabled`: the whole group stays out, and out of search, rather than a switch that does nothing.
+  shell_ui::shell_settings_group(
+    parent,
+    "Crash Reports",
+    "When Zan quits unexpectedly, a report of the crash with the Zan version and system details helps fix the problem. Browsing history and page addresses aren’t added to reports.",
+    fn() { store.crash_reporting_enabled.get() is Some(_) && matches(ov_kw_crash) },
+    fn(g : view::View) -> Unit {
+      let on = fn() { store.crash_reporting_enabled.get().unwrap_or(false) }
+      shell_ui::shell_settings_row(
+        g,
+        shell_ui::ICON_ACTIVITY,
+        "Send Crash Reports",
+        fn(tr : view::View) -> Unit {
+          let _ = shell_ui::shell_settings_toggle(
+            tr,
+            on,
+            fn(next : Bool) -> Unit {
+              (store.invoke)("setPref", json_obj_set_pref_bool("zan.crash_reporting_enabled", next))
+            },
+            fn() { if on() { "Send Crash Reports: On" } else { "Send Crash Reports: Off" } },
+          )
+        },
+        group=0,
+      )
     },
   )
 
