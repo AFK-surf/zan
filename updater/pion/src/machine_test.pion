@@ -67,16 +67,17 @@ test "Windows waits for exit codes 0, 20 and 1 and reports a live process on tim
 test "Windows Setup preserves full exit codes 256 and 1223" (w : World) {
   if !os::is_windows() { return }
   let dir = mk_tmp(w, "setup-exit")
-  let source = path_join(dir, "setup.go")
+  let source = path_join(dir, "setup.c")
   let exe = path_join(dir, "setup.exe")
   let cancel = path_join(dir, "cancel.exe")
   // Exercise the real wait and close path with a harmless /S-only fixture.
-  write_fake(w, source, "package main\nimport (\"os\"; \"path/filepath\")\n" +
-    "func main() {\n" +
-    " if len(os.Args) != 2 || os.Args[1] != \"/S\" { os.Exit(2) }\n" +
-    " if filepath.Base(os.Args[0]) == \"cancel.exe\" { os.Exit(1223) }\n" +
-    " os.Exit(256)\n}\n")
-  let _ = must_ok(run_updater_tool(w, ["go", "build", "-o", exe, source]))
+  write_fake(w, source, "#include <string.h>\n" +
+    "int main(int argc, char **argv) {\n" +
+    "  if (argc != 2 || strcmp(argv[1], \"/S\")) return 2;\n" +
+    "  const char *name = argv[0];\n" +
+    "  for (const char *p = name; *p; ++p) if (*p == '/' || *p == '\\\\') name = p + 1;\n" +
+    "  return strcmp(name, \"cancel.exe\") == 0 ? 1223 : 256;\n}\n")
+  let _ = must_ok(run_updater_tool(w, [env_get(w, "CC").unwrap_or("clang"), source, "-o", exe]))
   debug_assert(must_ok(machine_run_setup(w, exe)) == 256, "nonzero high byte must not become success")
   must_ok(io_result(fs::rename(w, exe, cancel)))
   debug_assert(must_ok(machine_run_setup(w, cancel)) == 1223, "preserve ERROR_CANCELLED")
