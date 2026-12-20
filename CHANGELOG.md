@@ -6,6 +6,16 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.5.13] - 2026-12-20
+
+### Added & Improved
+- **Windows interaction & sidebar fixes (#944, #945, #946, #955)**: Restores full-width hover reveal and keep-open for the Windows compact top bar (including mixed-DPI cross-monitor coordinates and a top-edge fling-out fallback), lets the hover-expanded Windows sidebar retract after clicking a passive area while keeping it open for inputs and transient menus, fixes Peek `Shift+Click` (`<a target="_blank">`), CJK IME `Shift`, and `kKeyDown` `Esc` handling, and fixes Windows close buttons that intermittently stopped working and lost the close-tab animation when several sidebar trees were mounted.
+- **Sidebar, command bar & Little Zan polish (#915, #949, #950, #951, #952, #953, #954, #956)**: Tunes tab close/open motion to 280ms/240ms, matches Arc Semibold (600) input weight in the floating New Tab command bar, raises active Space contrast in dark mode, draws site icons without a backing plate, paints opaque context menus and routes the Space menu through a work-area-bounded popup overlay, draws the footer `+` button in the Semibold stroke, and makes Little Zan forward unhandled keys and reload on `Cmd/Ctrl+R`.
+- **Crash reporting privacy & pipeline (#938, #942, #948)**: Adds a default-on "Send Crash Reports" switch to Settings (hidden on older hosts without crash reporting), wires Sentry Crashpad crash upload with command-line PII scrubbing and uploads disabled in headless/CI runs, and adds attempt-bound symbol upload to the release pipeline.
+
+### Engine
+- Rebuilt both `darwin-arm64` (`161.07 MiB`, `0.5.12-r2 → 0.5.13` `.zdelta` `70.24 MiB`, `-56.4%`, built at `6c589588`) and `win32-x64` (`211.28 MiB`, `0.5.12-r2 → 0.5.13` `.zdelta` `47.74 MiB`, `-77.4%`, built at `6c589588`) `0.5.13-m159.0.8154.113` hosts on Chromium Stable `159.0.8154.113` (`d5259508`) hosted on `https://engine.zan.bz`, paired with Pion `edc8d48b` and Invar `df9364eb` (0 post-cut engine commits).
+
 ## [0.5.12] - 2026-12-20
 
 ### Performance

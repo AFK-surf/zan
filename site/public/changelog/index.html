@@ -31,6 +31,21 @@
   </header>
 
   <main class="cl-list">
+    <article class="cl-entry" id="v0.5.13">
+      <div class="cl-meta">
+        <span class="cl-ver">v0.5.13</span>
+        <time class="cl-date" datetime="2026-12-20">December 20, 2026</time>
+        <span class="cl-chip">Chromium 159 Stable</span>
+      </div>
+      <h2 class="cl-summary">Windows compact top bar, sidebar retract &amp; Peek input fixes, sidebar and command bar polish, opt-out crash reporting, rebuilt M159 hosts</h2>
+      <ul class="cl-items">
+        <li><strong>Windows interaction &amp; sidebar fixes (#944, #945, #946, #955)</strong>: Restores full-width hover reveal and keep-open for the Windows compact top bar (including mixed-DPI cross-monitor coordinates and a top-edge fling-out fallback), lets the hover-expanded Windows sidebar retract after clicking a passive area while keeping it open for inputs and transient menus, fixes Peek <code>Shift+Click</code> (<code>&lt;a target="_blank"&gt;</code>), CJK IME <code>Shift</code>, and <code>kKeyDown</code> <code>Esc</code> handling, and fixes Windows close buttons that intermittently stopped working and lost the close-tab animation when several sidebar trees were mounted.</li>
+        <li><strong>Sidebar, command bar &amp; Little Zan polish (#915, #949, #950, #951, #952, #953, #954, #956)</strong>: Tunes tab close/open motion to 280ms/240ms, matches Arc Semibold (600) input weight in the floating New Tab command bar, raises active Space contrast in dark mode, draws site icons without a backing plate, paints opaque context menus and routes the Space menu through a work-area-bounded popup overlay, draws the footer <code>+</code> button in the Semibold stroke, and makes Little Zan forward unhandled keys and reload on <code>Cmd/Ctrl+R</code>.</li>
+        <li><strong>Crash reporting privacy &amp; pipeline (#938, #942, #948)</strong>: Adds a default-on "Send Crash Reports" switch to Settings (hidden on older hosts without crash reporting), wires Sentry Crashpad crash upload with command-line PII scrubbing and uploads disabled in headless/CI runs, and adds attempt-bound symbol upload to the release pipeline.</li>
+        <li><strong>Engine</strong>: Rebuilt both <code>darwin-arm64</code> (<code>161.07 MiB</code>, <code>0.5.12-r2 → 0.5.13</code> <code>.zdelta</code> <code>70.24 MiB</code>, <code>-56.4%</code>, built at <code>6c589588</code>) and <code>win32-x64</code> (<code>211.28 MiB</code>, <code>0.5.12-r2 → 0.5.13</code> <code>.zdelta</code> <code>47.74 MiB</code>, <code>-77.4%</code>, built at <code>6c589588</code>) <code>0.5.13-m159.0.8154.113</code> hosts on Chromium Stable <code>159.0.8154.113</code> (<code>d5259508</code>) hosted on <code>https://engine.zan.bz</code>, paired with Pion <code>edc8d48b</code> and Invar <code>df9364eb</code> (0 post-cut engine commits).</li>
+      </ul>
+    </article>
+
     <article class="cl-entry" id="v0.5.12">
       <div class="cl-meta">
         <span class="cl-ver">v0.5.12</span>
