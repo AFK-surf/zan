@@ -17,6 +17,8 @@ fn updater_command_spec() -> argp::Spec {
   .opt("startup-delay", "", "DURATION", "Initial delay before fetching the release feed").default("0")
   .opt("watch-pid", "", "PID", "Browser PID to watch after staging").int()
   .flag("force", "", "Ignore the minimum interval")
+  .sub("service-run", "Run the machine update service")
+  .sub("service-tick", "Start a due machine check")
   .sub("machine-apply", "Verify and apply a Windows machine update")
   .opt("envelope", "", "PATH", "Signed release envelope")
   .opt("installer", "", "PATH", "Full installer candidate")
@@ -147,18 +149,21 @@ fn wait_startup_delay(w : World, user_data : String, delay_ms : Int, watch_pid :
   true
 }
 
-fn updater_begin_check(w : World, args : argp::Matches, user_data : String) -> Result[Int, String] {
+fn updater_begin_check(w : World, args : argp::Matches, user_data : String, trust : UpdaterTrust) -> Result[Int, String] {
   let force = args.flag("force")
   let interval = updater_duration_ms(args.str("min-interval").unwrap_or("4h"))?
   let delay = updater_wait_ms(args.str("startup-delay").unwrap_or("0"))?
   let now = clock_now_ms(w) / 1000L
-  if update_not_due(w, user_data, now, interval, force) { return Ok(0) }
+  let recent = update_not_due(w, user_data, now, interval, force)
+  // A scheduled machine update can advance current.json during the user's
+  // check interval. Reconcile the running version without another fetch.
+  if recent && (!os::is_windows() || args.str("running-bundle-dir").unwrap_or("") == "") { return Ok(0) }
   let watched = args.int("watch-pid").unwrap_or(0)
-  if !wait_startup_delay(w, user_data, delay, watched) { return Ok(0) }
+  if !recent && !wait_startup_delay(w, user_data, delay, watched) { return Ok(0) }
   let path = path_join(user_data, "updates/check.lock")
   for attempt in 0..<5 {
     if try_updater_lock(w, path)? is Some(lock) {
-      let result = updater_check_locked(w, args, user_data, interval, force)
+      let result = updater_check_locked(w, args, user_data, interval, force, trust)
       let closed = io_result(fs::close(w, lock))
       let pending = result?
       closed?
@@ -173,12 +178,13 @@ fn updater_begin_check(w : World, args : argp::Matches, user_data : String) -> R
 }
 
 fn updater_check_locked(
-  w : World, args : argp::Matches, user_data : String, interval : Int64, force : Bool,
+  w : World, args : argp::Matches, user_data : String, interval : Int64, force : Bool, trust : UpdaterTrust,
 ) -> Result[Option[PendingAppUpdate], String] {
   let now = clock_now_ms(w) / 1000L
-  if update_not_due(w, user_data, now, interval, force) { return Ok(None) }
+  let recent = update_not_due(w, user_data, now, interval, force)
   let (bundle_dir, install, version) = updater_check_locations(w, args)?
   let machine = os::is_windows() && machine_app_layout_root(w, install) is Some(_)
+  if recent && !machine { return Ok(None) }
   let parsed = if machine { machine_bundle(w, install, version)? } else { read_bundle_version_file(w, version)? }
   let arch = match os::arch() {
     "x86_64" => "amd64"
@@ -199,6 +205,7 @@ fn updater_check_locked(
     user_data, bundle: BundleVersion::{ ..parsed, platform }, bundle_dir, install,
     running: if running == "" { bundle_dir } else { running }, base_urls: urls, now,
   }
+  if machine && machine_client_check(w, ctx, trust, force, recent)? { return Ok(None) }
   if os::is_windows() && !machine { win_cleanup_check_artifacts(w, ctx) }
   if os::os_name() == "macos" {
     // check.lock owns the download. A watcher must be able to install an
@@ -256,13 +263,14 @@ fn updater_relaunch_command(w : World, args : argp::Matches, user_data : String)
 }
 
 fn execute_updater_command(w : World, args : argp::Matches, trust : UpdaterTrust) -> Result[Int, String] {
+  if args.sub() == "service-run" || args.sub() == "service-tick" { return machine_service_command(w, trust, args.sub() == "service-tick") }
   if args.sub() == "machine-apply" { return machine_apply_command(w, args, trust) }
   let user_data = match args.str("user-data-dir") {
     Some(dir) => dir
     None => updater_default_user_data(w)?
   }
   match args.sub() {
-    "check" => updater_begin_check(w, args, user_data)
+    "check" => updater_begin_check(w, args, user_data, trust)
     "status" => updater_status_command(w, user_data)
     "apply" => updater_apply_command(w, args, user_data)
     "watch" => updater_watch_command(w, args, user_data)
@@ -272,7 +280,7 @@ fn execute_updater_command(w : World, args : argp::Matches, trust : UpdaterTrust
 }
 
 fn maybe_updater_command(w : World, argv : Array[String], trust : UpdaterTrust) -> Option[Int] {
-  if argv.length() < 2 || !["machine-apply", "check", "status", "apply", "watch", "relaunch"].contains(argv[1]) { return None }
+  if argv.length() < 2 || !["service-run", "service-tick", "machine-apply", "check", "status", "apply", "watch", "relaunch"].contains(argv[1]) { return None }
   let parsed = argp::parse(updater_command_spec(), argv, fn(name : String) -> Option[String] { env_get(w, name) })
   match parsed {
     Err(exit) => {

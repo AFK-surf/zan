@@ -309,10 +309,12 @@ fn stream_artifact(
   allow_http : Bool,
   on_progress : Option[(Int64, Int64) -> Unit] = None,
   max_attempts : Int = ARTIFACT_MAX_TOTAL_ATTEMPTS,
+  cancelled : () -> Bool = fn() { false },
   on_delay : Option[(Int) -> Unit] = None,
 ) -> Result[Unit, String] {
   let mut consecutive_fails = 0
   while dl.attempts < max_attempts {
+    if cancelled() { return Err(path + ": request canceled") }
     dl.attempts = dl.attempts + 1
     let before = dl.written
     let result = release_transfer(w, base, path, allow_http, dl.written, dl.etag,
@@ -320,6 +322,7 @@ fn stream_artifact(
         accept_artifact_head(w, dl, path, size, head, on_progress=on_progress)
       },
       fn(chunk : Bytes) -> Result[Unit, String] {
+        if cancelled() { return Err(path + ": request canceled") }
         let count = chunk.length().to_int64()
         if count > size - dl.written { return Err(download_size_mismatch(path, size + 1L, size)) }
         if fs::write_all(w, dl.file, chunk) is Err(_) { return Err("write " + path + " failed") }
@@ -367,6 +370,7 @@ pub fn download_verified_artifact(
   allow_http : Bool = false,
   on_progress : Option[(Int64, Int64) -> Unit] = None,
   fallback_bases : Array[String] = [],
+  temp_dir : String = "", cancelled : () -> Bool = fn() { false },
   on_delay : Option[(Int) -> Unit] = None,
 ) -> Result[String, String] {
   if validate_relative_url(path) is Err(_) { return Err("invalid release path") }
@@ -376,7 +380,7 @@ pub fn download_verified_artifact(
     let candidate = trim_release_base(raw)
     if candidate != "" && !origins.contains(candidate) { origins.push(candidate) }
   }
-  let file = io_result(fs::create_temp(w, "", "zan-dl-*"))?
+  let file = io_result(fs::create_temp(w, temp_dir, "zan-dl-*"))?
   let dl = ArtifactDownload::{ file, hash: crypto::Sha256::new(), written: 0L, etag: "", attempts: 0 }
   let mut result : Result[Unit, String] = Err("request failed")
   for i = 0; i < origins.length(); i = i + 1 {
@@ -390,7 +394,7 @@ pub fn download_verified_artifact(
       ARTIFACT_MAX_TOTAL_ATTEMPTS
     }
     result = stream_artifact(w, dl, origins[i], path, size, allow_http,
-      on_progress=on_progress, max_attempts=origin_limit, on_delay=on_delay)
+      on_progress=on_progress, max_attempts=origin_limit, cancelled=cancelled, on_delay=on_delay)
     if result.is_ok() || dl.written == size { break }
     if result is Err(e) && (e == "write " + path + " failed" || e.ends_with(": request canceled")) { break }
   }

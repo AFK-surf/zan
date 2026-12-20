@@ -256,7 +256,7 @@ test "machine GC keeps active, busy, unsafe and immovable versions and retires s
   let active = "app-5.0.0"
   let names = [active, "app-1.0.0", "app-2.0.0", "app-3.0.0", "Application"]
   let marker = path_join(root, ".zan-installed")
-  write_fake(w, marker, machine_owned_text("5.0.0", active, names))
+  write_fake(w, marker, machine_owned_text("5.0.0", active, names) + "owned=app-0.1.0\r\n")
   write_fake(w, path_join(root, "current.json"), "{\"version\":\"5.0.0\",\"appDir\":\"app-5.0.0\"}")
   for name in names { write_fake(w, path_join(path_join(root, name), "chrome.exe"), name) }
   write_fake(w, path_join(root, "app-5.0.0/zan-version.json"), "{\"version\":\"5.0.0\"}")
@@ -271,7 +271,7 @@ test "machine GC keeps active, busy, unsafe and immovable versions and retires s
     path_base(src) != names[3] && fs::rename_noreplace(w, src, dst).is_ok()
   })
   debug_assert(moves == ["app-3.0.0", "Application"], "only idle protected versions")
-  debug_assert(machine_read_marker(w, root, ".zan-installed").owned == [active, names[1], names[2], names[3]], "only successful move retired")
+  debug_assert(machine_read_marker(w, root, ".zan-installed").owned == [active, names[1], names[2], names[3]], "retire missing and successfully moved versions")
   for entry in must_ok(io_result(fs::read_dir(w, root))) {
     debug_assert(!machine_trash_dir(entry.name) || entry.name == ".trash-unsafe", "no leftover safe trash")
   }

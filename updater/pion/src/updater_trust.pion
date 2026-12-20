@@ -3,6 +3,7 @@
 ///| ZAN_TEST_PINNED_KEY_B64 key as test-rel-1 and, while the updater itself is
 ///| unsigned, unsigned Setups: Go's zan_test_keys build.
 import "os"
+import "win_ops"
 
 struct UpdaterTrust {
   test_key : Option[UpdateKey]
@@ -24,13 +25,18 @@ fn e2e_trust_key(raw : String) -> Result[Option[UpdateKey], String] {
 
 ///| zan-updater.exe: the updater subcommands. Only the E2E entry point passes true.
 pub fn updater_main(w : World, allow_test_keys : Bool) -> Int {
+  let args = world_args(w)
   let trust = if !allow_test_keys { release_trust() } else {
-    match e2e_trust_key(env_get(w, "ZAN_TEST_PINNED_KEY_B64").unwrap_or("")) {
+    // SCM does not inherit the test runner's environment. The E2E
+    // harness pins its ephemeral key under HKLM for that process only.
+    let raw = if args.length() > 1 && args[1] == "service-run" {
+      win_ops::reg_get_string(win_ops::RegHive::LocalMachine, "SOFTWARE\\ZanUpdaterE2E", "TestKey").unwrap_or("")
+    } else { env_get(w, "ZAN_TEST_PINNED_KEY_B64").unwrap_or("") }
+    match e2e_trust_key(raw) {
       Ok(key) => UpdaterTrust::{ test_key: key, unsigned_setups: true }
       Err(e) => { let _ = os::stderr_write_str(w, "zan-updater: " + e + "\n"); return 1 }
     }
   }
-  let args = world_args(w)
   if maybe_updater_command(w, args, trust) is Some(code) { return code }
   let _ = os::stderr_write_str(w, if args.length() < 2 {
     "usage: zan-updater <check|apply|machine-apply|relaunch|status> [flags]\n"

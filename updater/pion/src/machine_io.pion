@@ -286,7 +286,7 @@ fn machine_protected_state(w : World, root : String) -> Result[MachineState, Str
       Ok(_) => Ok(())
     }
   })?
-  for rel in ["Application", "current.json", "zan.ico", ".zan-installed", ".zan-staging", "Application/zan-version.json",
+  for rel in [MACHINE_PUBLIC_STATUS_FILE, MACHINE_PUBLIC_STATUS_FILE + ".tmp", "Application", "current.json", "zan.ico", ".zan-installed", ".zan-staging", "Application/zan-version.json",
     "Application/chrome.exe", "ZanLauncher.exe", "zan-updater.exe", "Uninstall.exe"] {
     let path = path_join(root, rel)
     match win_ops::verify_path_security(path, rel == "Application", policy) {

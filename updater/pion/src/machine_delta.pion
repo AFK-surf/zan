@@ -1,6 +1,7 @@
 ///| Machine deltas run under both updater and installer locks. A failed
 ///| rollback retains the marker and every remaining backup for Setup repair.
 import "fs"
+import "strs"
 import "fs_ops"
 import "rand"
 import "ioerr"
@@ -145,7 +146,7 @@ fn machine_delta_guard(w : World, root : String) -> Result[Int, String] {
     paths.push((path, dir))
     Ok(())
   })?
-  for file in ["current.json", "current.json.tmp", ".zan-installed.tmp", ".zan-staging.tmp",
+  for file in [MACHINE_PUBLIC_STATUS_FILE, MACHINE_PUBLIC_STATUS_FILE + ".tmp", "current.json", "current.json.tmp", ".zan-installed.tmp", ".zan-staging.tmp",
     "Application/zan-setup-ui.exe", "zan.ico", "Application/ZanLauncher.exe", "Application/zan-updater.exe",
     "Application/chrome.dll", "Application/zan_invar_shell.dll"] {
     paths.push((path_join(root, file), false))
@@ -164,7 +165,7 @@ fn machine_delta_guard(w : World, root : String) -> Result[Int, String] {
 
 fn machine_discard_prepared(w : World, root : String) -> Result[Unit, String] {
   for entry in io_result(fs::read_dir(w, root))? {
-    if win_staging_name(entry.name) { setup_remove(w, path_join(root, entry.name), dir=true)? }
+    if win_staging_name(strs::to_lower(entry.name)) { setup_remove(w, path_join(root, entry.name), dir=true)? }
   }
   for name in machine_delta_names() {
     let dst = path_join(root, name)
@@ -186,13 +187,17 @@ fn machine_install_root_file(w : World, src : String, dst : String) -> Result[Un
 // The elevated updater must not resolve icacls through the user's PATH or
 // SystemRoot. Use the machine registry and verify the tool and its parents.
 fn machine_grant_sandbox(w : World, dir : String) -> Result[Unit, String] {
+  win_grant_with_tool(w, dir, machine_system_tool("icacls.exe")?)
+}
+
+fn machine_system_tool(name : String) -> Result[String, String] {
   let windows = win_result(win_ops::reg_get_string(win_ops::RegHive::LocalMachine,
     "SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion", "SystemRoot"))?
   let sys = path_join(windows, "System32")
   machine_parents(sys)?
-  let tool = path_join(sys, "icacls.exe")
+  let tool = path_join(sys, name)
   win_result(win_ops::verify_path_security(tool, false, win_ops::AdminAclPolicy::NonAdminReadExec))?
-  win_grant_with_tool(w, dir, tool)
+  Ok(tool)
 }
 
 fn machine_prepare_delta(
@@ -285,6 +290,9 @@ fn machine_activate_delta(
     Ok(_) => ()
   }
   if fs::remove_file(w, marker) is Err(e) { return machine_exit(w, 16, e.message) }
+  if cfg.mutex == MACHINE_INSTALL_MUTEX && win_ops::service_query_status(MACHINE_SERVICE_NAME) is Err(win_ops::WinOpsError::NotFound(_)) {
+    machine_install_service_and_task(w, root)
+  }
   machine_cleanup_after_commit(w, root)
   Ok(0)
 }

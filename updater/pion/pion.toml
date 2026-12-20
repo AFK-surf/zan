@@ -23,4 +23,4 @@ updater = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "dc9661
 argp = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "dc9661411bec3854a90a2234c76d4ff22c3accc0", subdir = "packages/argp" }
 rand = { std = true }
 term = { std = true }
-win_ops = { git = "https://github.com/AFK-surf/pion-native.git", tag = "win_ops-v0.3.1", subdir = "packages/win_ops" }
+win_ops = { git = "https://github.com/AFK-surf/pion-native.git", tag = "win_ops-v0.4.0", subdir = "packages/win_ops" }

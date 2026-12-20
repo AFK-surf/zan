@@ -51,6 +51,9 @@ fn machine_publish(
   let saved : Array[(String, Option[String])] = []
   let publish = fn() -> Result[Unit, String] {
     let owned = machine_owned_dirs(w, root)?
+    for staged in machine_marker(setup_marker(w, root, ".zan-staging")?.unwrap_or("")).owned {
+      if !owned.contains(staged) { owned.push(staged) }
+    }
     if !owned.contains(app) { owned.push(app) }
     let pointer = WindowsCurrentPointer::{ version, app_dir: app, updated_at: format_updater_time(clock_now_ms(w) / 1000L)? }
     for item in [("current.json", marshal_windows_current_pointer(pointer)), (".zan-installed", machine_owned_text(version, app, owned))] {
@@ -130,6 +133,12 @@ fn machine_gc_core(
   for name in marker.owned {
     if eq_ignore_ascii_case(name, active) { continue }
     let dir = path_join(root, name)
+    if setup_root_exists(w, dir) is Ok(false) {
+      let next = win_without(owned, name)
+      if setup_atomic(path_join(root, ".zan-installed"), machine_owned_text(marker.version, active, next)).is_err() { return }
+      owned = next
+      continue
+    }
     if !verify(dir) || busy(dir) { continue }
     let nonce = match rand::random_hex(w, 12) { Ok(s) => s, Err(_) => continue }
     let trash = path_join(root, ".trash-" + name + "-" + nonce)
