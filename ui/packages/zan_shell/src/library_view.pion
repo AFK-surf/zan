@@ -655,6 +655,7 @@ pub fn build_zan_library(
         return true
       }
       if k.code == ui::key_escape {
+        if store.context_menu_kind.untracked() != "" { store.close_context_menu(); return true }
         if zan_space_edit_escape(store, "library") { return true }
         if ff.text() != "" { ff.set("") } else { zan_library_close(store, root, opener) }
         return true
@@ -746,7 +747,7 @@ pub fn build_zan_library(
           // (the Spaces side by side, a column each, where the Library is wide enough for one; else the list)
           let cols = fn() { sec == "spaces" && zan_lib_cols_on(zan_lib_w(store, root)) }
           page.show(fn() { keys.get().length() > 0 && cols() }, at_once=true, fn(strip : view::View) -> Unit {
-            build_zan_lib_space_cols(strip, lv, store, model, fn() { keys.get() }, space_menu, space_drag)
+            build_zan_lib_space_cols(strip, lv, root, store, model, fn() { keys.get() }, space_menu, space_drag)
           })
           page.show(fn() { keys.get().length() > 0 && !cols() }, at_once=true, fn(lst : view::View) -> Unit {
             let sc = view::Scroll::new()
@@ -779,7 +780,7 @@ pub fn build_zan_library(
     cs_icon_picker(lv, se.menu_at, se.picker, se.emoji_query, fn() { se.icon.get() }, fn(icon : String) { zan_space_edit_pick(store, icon) },
       fn() { zan_space_edit_picker_close(store) }, on=fn() { se.place.get() == "library" })
     build_zan_lib_space_menu(lv, store, space_menu, edit_theme, space_drag, fn() { keys.get() })
-    lv.owns(fn() { space_menu.close() }) |> ignore
+    lv.owns(fn() { space_menu.close(); store.close_context_menu() }) |> ignore
     arrive()
   })
 }
