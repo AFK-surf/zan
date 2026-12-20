@@ -92,7 +92,10 @@ PeekInputEvent ToPeekInputEvent(const blink::WebInputEvent& event) {
     const auto& key = static_cast<const blink::WebKeyboardEvent&>(event);
     out.kind = PeekInputKind::kRawKeyDown;
     out.is_return_key = key.windows_key_code == ui::VKEY_RETURN;
-    out.is_modifier_key = IsModifierKeyCode(key.windows_key_code);
+    // Windows CJK IMEs emit VKEY_PROCESSKEY while Shift is held/repeating.
+    out.is_modifier_key =
+        IsModifierKeyCode(key.windows_key_code) ||
+        (key.windows_key_code == ui::VKEY_PROCESSKEY && out.shift);
   }
   return out;
 }
@@ -352,22 +355,55 @@ bool MaybeOpenLinkInPeek(const NavigateParams& params) {
   ZanPeekWidget* peek = PeekForSource(source);
   const std::optional<gfx::Point> arm_point = arm->arm_point();
   if (params.disposition == ui::mojom::WindowOpenDisposition::kNewWindow) {
+    const bool inserting_contents = params.contents_to_insert != nullptr;
+    const CreatedWindowInfo* created_info =
+        inserting_contents
+            ? GetCreatedWindowInfo(params.contents_to_insert.get())
+            : nullptr;
+    const bool has_opener =
+        params.opener != nullptr || params.opened_by_another_window;
+    const bool opener_suppressed =
+        inserting_contents
+            ? (created_info && created_info->opener_suppressed && !has_opener)
+            : !has_opener;
+    const bool from_primary_main_frame =
+        inserting_contents
+            ? (created_info && created_info->from_primary_main_frame)
+            : true;
+    const bool form_submission =
+        inserting_contents && created_info && created_info->is_form_submission;
+    const bool has_popup_features =
+        inserting_contents && created_info && created_info->has_popup_features;
+    const bool post =
+        params.post_data != nullptr ||
+        (inserting_contents && created_info && created_info->has_post_data);
+    const bool renderer_link =
+        (inserting_contents ? (created_info != nullptr)
+                            : params.is_renderer_initiated) &&
+        ui::PageTransitionCoreTypeIs(params.transition,
+                                     ui::PAGE_TRANSITION_LINK);
     const PeekNavigation nav{
         .scheme = params.url.scheme(),
         .new_window = true,
         .user_gesture = params.user_gesture && params.original_user_gesture,
-        .renderer_link = params.is_renderer_initiated &&
-                         ui::PageTransitionCoreTypeIs(params.transition,
-                                                      ui::PAGE_TRANSITION_LINK),
+        .renderer_link = renderer_link,
         .context_menu = params.started_from_context_menu,
-        .inserting_contents = params.contents_to_insert || params.opener ||
-                              params.opened_by_another_window,
-        .post = params.post_data != nullptr,
+        .inserting_contents = inserting_contents || has_opener,
+        .post = post,
         .service_worker = params.is_service_worker_open_window,
+        .opener_suppressed = opener_suppressed,
+        .form_submission = form_submission,
+        .has_popup_features = has_popup_features,
+        .from_primary_main_frame = from_primary_main_frame,
     };
+    const content::Referrer referrer =
+        (inserting_contents && created_info) ? created_info->referrer
+                                             : params.referrer;
+    const std::optional<url::Origin> initiator_origin =
+        (inserting_contents && created_info) ? created_info->initiator_origin
+                                             : params.initiator_origin;
     return arm->Claim(nav, IsSourceActive(source, peek)) &&
-           peek->Open(params.url, params.referrer, params.initiator_origin,
-                      arm_point);
+           peek->Open(params.url, referrer, initiator_origin, arm_point);
   }
   if (params.disposition ==
       ui::mojom::WindowOpenDisposition::kNewForegroundTab) {

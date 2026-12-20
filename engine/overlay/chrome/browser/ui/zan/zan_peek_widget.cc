@@ -2186,12 +2186,21 @@ content::KeyboardEventProcessingResult ZanPeekWidget::PreHandleKeyboardEvent(
     content::WebContents* source,
     const input::NativeWebKeyboardEvent& event) {
   using Result = content::KeyboardEventProcessingResult;
+  const auto type = event.GetType();
   if (source != contents_.get() || !widget_ ||
-      event.GetType() != blink::WebInputEvent::Type::kRawKeyDown) {
+      (type != blink::WebInputEvent::Type::kRawKeyDown &&
+       type != blink::WebInputEvent::Type::kKeyDown)) {
     return Result::NOT_HANDLED;
   }
   const ui::Accelerator key =
       ui::GetAcceleratorFromNativeWebKeyboardEvent(event);
+  if (key.key_code() == ui::VKEY_ESCAPE &&
+      ui::Accelerator::MaskOutKeyEventFlags(key.modifiers()) == ui::EF_NONE) {
+    if (!key.IsRepeat()) {
+      OnEscape();
+    }
+    return Result::HANDLED;
+  }
   views::FocusManager* focus = widget_->GetFocusManager();
   if (focus && focus->HasPriorityHandler(key) &&
       focus->ProcessAccelerator(key)) {
