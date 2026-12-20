@@ -13,7 +13,6 @@ inline constexpr int kZanIdcFindNext = 37001;        // IDC_FIND_NEXT
 inline constexpr int kZanIdcFindPrevious = 37002;    // IDC_FIND_PREVIOUS
 inline constexpr int kZanIdcFocusToolbar = 39000;    // IDC_FOCUS_TOOLBAR
 inline constexpr int kZanIdcFocusLocation = 39001;   // IDC_FOCUS_LOCATION
-inline constexpr int kZanIdcFocusSearch = 39002;     // IDC_FOCUS_SEARCH
 inline constexpr int kZanIdcOptions = 40015;         // IDC_OPTIONS
 inline constexpr int kZanIdcTabSearch = 52500;       // IDC_TAB_SEARCH
 
@@ -21,14 +20,13 @@ inline constexpr int kZanIdcTabSearch = 52500;       // IDC_TAB_SEARCH
 // command (e.g., Cmd+W close tab, Cmd+R reload, Cmd+P print, Cmd+F find) so
 // the overlay never lingers over the affected page or native dialog. Only
 // commands that reuse or retarget the overlay itself via ShowFromHost
-// (IDC_NEW_TAB, IDC_FOCUS_TOOLBAR, IDC_FOCUS_LOCATION, IDC_FOCUS_SEARCH,
-// IDC_OPTIONS, IDC_TAB_SEARCH) skip pre-dismissal to preserve
-// zero-focus-ping-pong transitions.
+// (IDC_NEW_TAB, IDC_FOCUS_TOOLBAR, IDC_FOCUS_LOCATION, IDC_OPTIONS,
+// IDC_TAB_SEARCH) skip pre-dismissal to preserve zero-focus-ping-pong
+// transitions.
 constexpr bool ShouldDismissOverlayBeforeBrowserCommand(
     int command_id) noexcept {
   return command_id != kZanIdcNewTab && command_id != kZanIdcFocusToolbar &&
-         command_id != kZanIdcFocusLocation &&
-         command_id != kZanIdcFocusSearch && command_id != kZanIdcOptions &&
+         command_id != kZanIdcFocusLocation && command_id != kZanIdcOptions &&
          command_id != kZanIdcTabSearch;
 }
 

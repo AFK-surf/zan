@@ -81,7 +81,6 @@ pub struct ShellHostHooks {
   pub hide_demo_export_pdf : Bool
   pub peek_can_back : Option[() -> Bool]
   pub peek_can_forward : Option[() -> Bool]
-  pub command_bar : Option[CommandBarProps]
   pub tab_search : Option[TabSearchProps]
   pub body_overlays : Option[(view::View) -> Unit]
   ///| Whether the page in a pane is loading (drawn as the load line along that card's top edge). Without it, the
@@ -160,7 +159,6 @@ pub fn ShellHostHooks::empty() -> ShellHostHooks {
     hide_demo_export_pdf: false,
     peek_can_back: None,
     peek_can_forward: None,
-    command_bar: None,
     tab_search: None,
     body_overlays: None,
     downloads_activity: None,
@@ -7109,7 +7107,7 @@ pub fn build_omnibox_palette(
                             if is_tab() || is_glyph() { "" } else { let (host, rest) = shell_url_parts(row_sig.get().subtitle); let shown = host + rest; if shown == "" { "" } else { "— " + shown } }
                           },
                           action: fn() { omnibox_row_action(row_sig.get(), is_sel()) },
-                          // A command row (Cmd+K's catalog) shows its shortcut, as in the Command Bar.
+                          // A command or Space row shows its shortcut or hint subtitle.
                           hint: fn() { if kind() is proto::OmniSuggestCategory::Action { row_sig.get().subtitle } else { "" } },
                           leading: fn(lead : view::View, selected : () -> Bool) -> Unit {
                             lead.show(is_glyph, at_once=true, fn(g : view::View) -> Unit {

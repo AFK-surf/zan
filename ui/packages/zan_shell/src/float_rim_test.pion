@@ -60,7 +60,7 @@ fn rim_near(a : Double, b : Double) -> Bool {
   a - b < 0.001 && b - a < 0.001
 }
 
-test "a floating surface just opened casts the shadow its room where it rests asks, the one it casts once laid out again (Settings, Command Bar, Tab Search, address palette; Light+Dark)" {
+test "a floating surface just opened casts the shadow its room where it rests asks, the one it casts once laid out again (Settings, Tab Search, address palette; Light+Dark)" {
   with_zan_test_globals(fn() {
     // (Tab Search with words no tab has: its rows' tiles are not what is held here)
     let scenes : Array[(String, String, String, String, Double, Double)] = [
@@ -68,7 +68,6 @@ test "a floating surface just opened casts the shadow its room where it rests as
       ("Settings 360x800", "settings", "all", "", 360.0, 800.0),
       ("Settings 780x670", "settings", "all", "", 780.0, 670.0),
       ("Settings 1280x900", "settings", "all", "", 1280.0, 900.0),
-      ("Command Bar 1100x480", "command", "all", "", 1100.0, 480.0),
       ("Tab Search 1100x480", "command", "tabs", "qqq", 1100.0, 480.0),
       ("address palette 900x480", "newTab", "all", "", 900.0, 480.0),
     ]
@@ -121,10 +120,9 @@ test "a floating surface its window moves without resizing is cast by the layout
   })
 }
 
-test "a palette the sidebar's width moves in the same window is cast by where it stands then, as one opened there (Command Bar, Tab Search; 240 <-> 272pt; Light+Dark)" {
+test "a palette the sidebar's width moves in the same window is cast by where it stands then, as one opened there (Tab Search; 240 <-> 272pt; Light+Dark)" {
   with_zan_test_globals(fn() {
     let scenes : Array[(String, String, String, String)] = [
-      ("Command Bar", "command", "all", ""),
       ("Tab Search", "command", "tabs", "qqq"),
     ]
     let (w, h) = (960.0, 670.0)
@@ -194,7 +192,6 @@ test "a floating surface's shadow is cut by no edge of its window in any frame o
     // once, as Zen's floating address bar)
     let scenes : Array[(String, String, String, String, Double, Double, Bool)] = [
       ("Settings 639x350", "settings", "all", "", 639.0, 350.0, true),
-      ("Command Bar 960x480", "command", "all", "", 960.0, 480.0, false),
       ("Tab Search 960x480", "command", "tabs", "qqq", 960.0, 480.0, true),
       ("address palette 960x480", "navigate", "all", "", 960.0, 480.0, false),
       ("new tab palette 960x480", "newTab", "all", "", 960.0, 480.0, false),

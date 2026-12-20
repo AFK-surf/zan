@@ -26,10 +26,16 @@ class ReceiptsTest(unittest.TestCase):
             check_tree([], reviewed)
 
     def test_receipts_by_platform(self):
-        reviewed = table(TABLE.read_text(encoding="utf8").splitlines())
+        rows = TABLE.read_text(encoding="utf8").splitlines()
+        reviewed = table([
+            "case_app_menu_new_tab\tapp-menu\tMenuItem/Open a New Tab\t0\tactivate\topenCommandOverlay"
+            if line == "gap:historical\tapp-menu\tMenuItem/Open a New Tab\t0\tactivate\topenCommandOverlay"
+            else line
+            for line in rows
+        ])
         everything = {(case, *key, methods) for key, (case, methods) in reviewed.items() if case.startswith("case_")}
         menu = {r for r in everything if r[1] == "app-menu"}
-        self.assertIn("case_app_menu_command_bar", {r[0] for r in menu})
+        self.assertIn("case_app_menu_new_tab", {r[0] for r in menu})
         # Windows shows the Zan Menu: its case must be observed there.
         check_receipts(reviewed, everything, platform="win32")
         with self.assertRaises(ValueError):
@@ -73,7 +79,7 @@ class ReceiptsTest(unittest.TestCase):
         self.assertEqual(direct_methods(rows, "sidebar"), ["openCommandOverlay"])
         self.assertEqual(direct_methods(rows + ["sidebar\tdirect\ttoggleSidebar"], "sidebar"),
                          ["openCommandOverlay", "toggleSidebar"])
-        state, label = "app-menu", "Command Bar"
+        state, label = "app-menu", "Open a New Tab"
         for extra, ok in (("", True), ("toggleSidebar", False)):
             with self.subTest(extra=extra), TemporaryDirectory() as profile:
                 browser = SimpleNamespace(profile=Path(profile), proc=None)

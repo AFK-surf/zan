@@ -47,7 +47,6 @@
     "chrome/browser/ui/tabs/BUILD.gn",
     "chrome/browser/ui/tabs/tab_strip_model.cc",
     "chrome/browser/ui/browser_command_controller.cc",
-    "chrome/browser/global_keyboard_shortcuts_mac.mm",
     "chrome/browser/ui/views/frame/browser_caption_button_container_win.h",
     "chrome/browser/ui/views/frame/browser_caption_button_container_win.cc",
     "chrome/browser/ui/views/frame/browser_frame_view_win.h",

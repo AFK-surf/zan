@@ -3,7 +3,7 @@ import "shell_ui"
 import "ui"
 import "view"
 
-test "Address, New Tab, Command Bar and Tab Search cards are opaque in the transparent overlay window, with aligned divider, Space-theme selection and cross-Space labels" {
+test "Address, New Tab, legacy command and Tab Search cards are opaque in the transparent overlay window, with aligned divider, Space-theme selection and cross-Space labels" {
   with_zan_test_globals(fn() {
     debug_assert(
       shell_ui::shell_palette_ground(false) == 0xFFFFFFFFL && shell_ui::shell_palette_ground(true) == 0x1A1A1AFFL,
@@ -11,7 +11,7 @@ test "Address, New Tab, Command Bar and Tab Search cards are opaque in the trans
     )
     for dark in [false, true] {
       for mode in ["navigate", "newTab", "command", "tabs"] {
-        let address = mode == "navigate" || mode == "newTab"
+        let address = mode == "navigate" || mode == "newTab" || mode == "command"
         let intent = if mode == "tabs" { "command" } else { mode }
         let search_scope = if mode == "tabs" { "tabs" } else { "all" }
         let store = SidebarStore::new(93, fn(_, _) { () }, fn(_, _, _, _) { () })

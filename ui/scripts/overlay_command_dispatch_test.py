@@ -183,7 +183,7 @@ int main() {
   static_assert(!zan::ShouldDismissOverlayBeforeBrowserCommand(kIdcNewTab));
   static_assert(!zan::ShouldDismissOverlayBeforeBrowserCommand(kIdcFocusToolbar));
   static_assert(!zan::ShouldDismissOverlayBeforeBrowserCommand(kIdcFocusLocation));
-  static_assert(!zan::ShouldDismissOverlayBeforeBrowserCommand(kIdcFocusSearch));
+  static_assert(zan::ShouldDismissOverlayBeforeBrowserCommand(kIdcFocusSearch));
   static_assert(!zan::ShouldDismissOverlayBeforeBrowserCommand(kIdcOptions));
   static_assert(!zan::ShouldDismissOverlayBeforeBrowserCommand(kIdcTabSearch));
 
@@ -266,7 +266,7 @@ int main() {
   }
 
   // Overlay-retargeting commands (ShowFromHost) must NOT dismiss overlay before executing.
-  for (int cmd : {kIdcNewTab, kIdcFocusToolbar, kIdcFocusSearch, kIdcOptions,
+  for (int cmd : {kIdcNewTab, kIdcFocusToolbar, kIdcOptions,
                   kIdcTabSearch}) {
     overlay.showing = true;
     const int hides_before = overlay.hide_count;

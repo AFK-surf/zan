@@ -2214,17 +2214,21 @@ int main() {
   ZanInvarShortcutSubclassProc(overlay_hwnd, WM_LBUTTONDOWN, 0, 0, kZanInvarShortcutSubclassId, 0);
   assert(pump->kicks.size() == 3 && pump->kicks.back() == 0xCAFE);
 
-  // 2. Overlay does NOT forward Ctrl+K; Sidebar DOES forward Ctrl+K and kicks pump.
+  // 2. Neither Overlay nor Sidebar forwards Ctrl+K (belongs to web apps);
+  //    Overlay does NOT forward Ctrl+T; Sidebar DOES forward Ctrl+T and kicks pump.
   g_ctrl_down = true;
   g_send_calls = 0;
   ZanInvarShortcutSubclassProc(overlay_hwnd, WM_KEYDOWN, 'K', 0, kZanInvarShortcutSubclassId, 0);
+  ZanInvarShortcutSubclassProc(sidebar_hwnd, WM_KEYDOWN, 'K', 0, kZanInvarShortcutSubclassId, 0);
+  assert(g_send_calls == 0);
+  ZanInvarShortcutSubclassProc(overlay_hwnd, WM_KEYDOWN, 'T', 0, kZanInvarShortcutSubclassId, 0);
   assert(g_send_calls == 0);
   base::TimeTicks::g_now_ms = 1250;
-  ZanInvarShortcutSubclassProc(sidebar_hwnd, WM_KEYDOWN, 'K', 0, kZanInvarShortcutSubclassId, 0);
+  ZanInvarShortcutSubclassProc(sidebar_hwnd, WM_KEYDOWN, 'T', 0, kZanInvarShortcutSubclassId, 0);
   assert(g_send_calls == 1);
   assert(pump->kicks.size() == 4 && pump->kicks.back() == 0xBEEF);
 
-  ZanInvarShortcutSubclassProc(sidebar_hwnd, WM_KEYUP, 'K', 0, kZanInvarShortcutSubclassId, 0);
+  ZanInvarShortcutSubclassProc(sidebar_hwnd, WM_KEYUP, 'T', 0, kZanInvarShortcutSubclassId, 0);
   HWND browser = reinterpret_cast<HWND>(0x300);
   SetInvarPopupShortcutTarget(overlay_hwnd, browser);
   for (int mods = 0; mods < 8; ++mods) {

@@ -567,7 +567,7 @@ void TestOverlayFlushPreventsStaleTitle() {
 void TestChildHwndShortcutForwardingPolicy() {
   using zan::ShouldForwardChildHwndKeyToParent;
   // Core browser shortcuts MUST forward from focused sidebar child HWND:
-  assert(ShouldForwardChildHwndKeyToParent('K', true, false, false, false));   // Ctrl+K
+  assert(!ShouldForwardChildHwndKeyToParent('K', true, false, false, false));  // Ctrl+K belongs to web apps
   assert(ShouldForwardChildHwndKeyToParent('L', true, false, false, false));   // Ctrl+L
   assert(ShouldForwardChildHwndKeyToParent('T', true, false, false, false));   // Ctrl+T
   assert(ShouldForwardChildHwndKeyToParent('W', true, false, false, false));   // Ctrl+W

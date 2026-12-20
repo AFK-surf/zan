@@ -67,7 +67,7 @@ fn bind_overlay_card_observer(
     }
     let settings = ov_is_settings(store)
     let mut reported = false
-    if settings || ov_is_omnibox(store) || ov_is_command_bar(store) || ov_is_tab_search(store) {
+    if settings || ov_is_omnibox(store) || ov_is_tab_search(store) {
       let mut idx = panels.length() - 1
       while idx >= 0 {
         let item = panels[idx]

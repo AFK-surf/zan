@@ -1,5 +1,4 @@
 """Exercise Chromium pages opened from the Windows Zan menu and native Settings."""
-import sys
 from urllib.parse import urlsplit
 
 import settings_local
@@ -11,37 +10,6 @@ MENU = ((("History",), "history"), (("Downloads",), "downloads"),
 SETTINGS = (("Open History", "history"), ("Open Downloads", "downloads"),
             ("Open Bookmarks", "bookmarks"), ("Open Chromium Settings", "settings"),
             ("Close Settings", None))
-
-
-def check_command_bar(browser, until, unchanged=None):
-    """Zan Menu > Command Bar opens the bar over the page; Escape, once its field has the keys, puts it away."""
-    def shown():
-        return [el for el in browser.desktop.find("Command Bar") if el.element_info.control_type != "MenuItem"]
-
-    def field_focused():
-        # The overlay shows inactive and then takes the keys: Escape before that would reach the page instead.
-        # (UI Automation may fail for a moment as the field comes and goes: asked again, as windows.py does)
-        try:
-            fields = browser.desktop.find("Command Bar Search", control_type="Edit")
-            return len(fields) == 1 and bool(fields[0].element_info.element.CurrentHasKeyboardFocus)
-        except Exception as error:
-            if sys.platform == "win32":
-                from windows import _is_transient_uia_error
-                if _is_transient_uia_error(error):
-                    return False
-            raise
-
-    check = unchanged or (lambda: None)
-    browser.click("Zan Menu", control_type="Button")
-    browser.click("Command Bar", control_type="MenuItem", invoke=True,
-                  witness=("case_app_menu_command_bar", "app-menu"), preflight=check)
-    until("Command Bar opened from the Zan Menu", lambda: shown() or None, browser.proc)
-    until("Command Bar Search has the keys", field_focused, browser.proc)
-    check()
-    browser.desktop.shortcut("{ESC}")
-    until("Escape closed the Command Bar", lambda: not shown(), browser.proc)
-    browser.check("Zan Menu opened and Escape closed the Command Bar")
-    check()
 
 
 def check_pages(browser, until, *, settings=False):
@@ -73,9 +41,6 @@ def check_pages(browser, until, *, settings=False):
     def unchanged():
         if pages() != initial or window(original) != original_window:
             raise AssertionError("Settings changed the original page or tab set")
-
-    if not settings:
-        check_command_bar(browser, until, unchanged)
 
     for label, host in SETTINGS if settings else MENU:
         if settings:

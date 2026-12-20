@@ -105,7 +105,6 @@ pub enum ExclusiveKind {
   Sheet
   Popover
   TabSearch
-  CommandBar
 }
 
 ///| Exclusive overlay state:
@@ -428,6 +427,9 @@ pub impl Eq for ShellOmniboxRow {
 ///| A built-in command's glyph in the address panel's rows (`action:<id>`), the one its menu row or button carries:
 ///| the one place that says it, for the address panel and the blank page alike; an unknown command, `⌘`.
 pub fn shell_omnibox_action_icon(url : String) -> String {
+  if url.starts_with("space:") {
+    return ICON_LAYERS
+  }
   let id = if url.starts_with("action:") { url.slice(7, url.length()) } else { url }
   match id {
     "new_tab" => ICON_PLUS

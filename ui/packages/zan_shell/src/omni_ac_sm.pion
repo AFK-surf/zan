@@ -25,7 +25,7 @@ pub struct OmniDraft {
 
 pub struct OmniSmItem {
   pub key : String
-  pub kind : String // "visit" | "switch_tab" | "navigate" | "command" | "calc"
+  pub kind : String // "visit" | "switch_tab" | "switch_space" | "navigate" | "command" | "calc"
   pub preview_text : String
   pub target : String
   pub is_switch_tab : Bool
@@ -71,6 +71,8 @@ pub enum OmniSmSubmit {
   SubmitSwitchTab(String)
   /// Execute a built-in command action.
   SubmitCommand(String)
+  /// Switch to another Space by id.
+  SubmitSwitchSpace(String)
   /// Copy a calculator result to the clipboard.
   SubmitCopy(String)
   /// Navigate/open a dropdown item's canonical URL.
@@ -741,6 +743,8 @@ pub fn omni_sm_submit(
           OmniSmSubmit::SubmitSwitchTab(it.target)
         } else if it.kind == "command" {
           OmniSmSubmit::SubmitCommand(it.target)
+        } else if it.kind == "switch_space" {
+          OmniSmSubmit::SubmitSwitchSpace(it.target)
         } else if it.kind == "calc" {
           OmniSmSubmit::SubmitCopy(it.target)
         } else {

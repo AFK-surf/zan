@@ -139,7 +139,7 @@ ZanShellView::ZanShellView(
       this, browser, state_controller, invar_host_, window_id_);
   if (!invar_sidebar_->Init()) {
     invar_sidebar_.reset();
-    // Release shortcut interception so Cmd+L / Cmd+T / Cmd+K fall through to
+    // Release shortcut interception so Cmd+L / Cmd+T fall through to
     // Chromium's native commands when the native GPU library is unavailable.
     if (shortcut_token_ != 0 && browser_) {
       UnregisterShortcutHandler(browser_, shortcut_token_);
@@ -1110,9 +1110,6 @@ bool ZanShellView::HandleBrowserShortcut(const std::string& action) {
       }
     }
     return overlay_->ShowFromHost("navigate", "all", initial);
-  }
-  if (action == "command_palette") {
-    return overlay_->ShowFromHost("command", "all");
   }
   if (action == "new_tab") {
     if (IsEmptyPlaceholderTab(active_wc) && empty_ntp_ &&

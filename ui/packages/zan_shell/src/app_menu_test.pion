@@ -46,7 +46,6 @@ test "app menu: Windows top row opens it below the button, every row reaches the
 
     // (each row of the menu, and of its More Tools page: `true` where More Tools is pressed first)
     let rows = [
-      ("Command Bar", false, "openCommandOverlay:{\"intent\":\"command\",\"scope\":\"all\"}"),
       ("Open a New Tab", false, "openCommandOverlay:{\"intent\":\"newTab\",\"scope\":\"all\"}"),
       ("Reopen Closed Tab", false, "executeCommand:{\"command\":\"restoreTab\"}"),
       ("Find in Page", false, "executeCommand:{\"command\":\"find\"}"),
@@ -75,7 +74,7 @@ test "app menu: Windows top row opens it below the button, every row reaches the
         t.click(view::Role::MenuItem, label="More Tools")
         t.draw()
         debug_assert(calls.length() == 0, "More Tools tells the host nothing: " + calls.join(","))
-        debug_assert(store.context_menu_kind.get() == "app" && t.query(view::Role::MenuItem, label="Command Bar") is None, "More Tools shows its page in place of the menu's")
+        debug_assert(store.context_menu_kind.get() == "app" && t.query(view::Role::MenuItem, label="Open a New Tab") is None, "More Tools shows its page in place of the menu's")
       }
       debug_assert(t.query(view::Role::MenuItem, label=label) is Some(_), "app menu lists " + label)
       calls.clear()
@@ -100,7 +99,7 @@ test "app menu: Windows top row opens it below the button, every row reaches the
       if txt == "T" { saw_new_tab_keys = true }
       if txt == "Reopen Closed Tab" && menu_top < 0.0 { menu_top = d.y }
       // No row's label is cut to an ellipsis beside its shortcut at 240pt.
-      for name in ["Command Bar", "New Tab", "Reopen Closed Tab", "Find in Page", "History", "Downloads", "Extensions", "More Tools", "Settings"] {
+      for name in ["New Tab", "Reopen Closed Tab", "Find in Page", "History", "Downloads", "Extensions", "More Tools", "Settings"] {
         if txt == name {
           let (ink_w, _) = ui::host_words_measure(txt, d.words_look, -1.0, 1.0)
           debug_assert(d.w >= ink_w, "'" + name + "' is cut at 240pt: allotted=\{d.w} full=\{ink_w}")
@@ -167,19 +166,18 @@ test "app menu: keys stay in it (arrows move along its rows, Enter runs one, Esc
     store.apply_snapshot(am_snapshot())
     t.draw()
 
-    // Arrow Down three times from the first row, Enter: the fourth action runs, not what lies under the menu.
+    // Arrow Down twice from the first row (New Tab -> Reopen Closed Tab -> Find in Page), Enter: the third action runs, not what lies under the menu.
     t.key(ui::key_tab)
     t.key(ui::key_code_enter)
     t.draw()
     t.run_for(200.0)
     t.key(ui::key_code_down)
     t.key(ui::key_code_down)
-    t.key(ui::key_code_down)
     t.draw()
     calls.clear()
     t.key(ui::key_code_enter)
     t.draw()
-    debug_assert(calls.contains("executeCommand:{\"command\":\"find\"}"), "Down ×3, Enter runs Find in Page, got " + calls.join(","))
+    debug_assert(calls.contains("executeCommand:{\"command\":\"find\"}"), "Down ×2, Enter runs Find in Page, got " + calls.join(","))
     debug_assert(!calls.contains("toggleSidebar:{}"), "keys in the menu never reach the sidebar toggle under it")
     debug_assert(store.context_menu_kind.get() == "", "running a row closes the menu")
 
@@ -244,15 +242,14 @@ test "app menu: opened from cold by the keyboard alone (Tab to its button, Enter
       t
     }
 
-    // Down ×3, Enter: the fourth row.
+    // Down ×2, Enter: the third row (Find in Page).
     let t1 = fresh()
-    t1.key(ui::key_code_down)
     t1.key(ui::key_code_down)
     t1.key(ui::key_code_down)
     t1.draw()
     t1.key(ui::key_code_enter)
     t1.draw()
-    debug_assert(calls.contains("executeCommand:{\"command\":\"find\"}"), "cold keyboard: Down ×3, Enter runs Find in Page, got " + calls.join(","))
+    debug_assert(calls.contains("executeCommand:{\"command\":\"find\"}"), "cold keyboard: Down ×2, Enter runs Find in Page, got " + calls.join(","))
     debug_assert(store.context_menu_kind.get() == "", "and closes the menu")
     t1.dispose()
 
@@ -260,7 +257,7 @@ test "app menu: opened from cold by the keyboard alone (Tab to its button, Enter
     let t2 = fresh()
     t2.key(ui::key_code_enter)
     t2.draw()
-    debug_assert(calls.contains("openCommandOverlay:{\"intent\":\"command\",\"scope\":\"all\"}"), "cold keyboard: Enter runs the first row (Command Bar), got " + calls.join(","))
+    debug_assert(calls.contains("openCommandOverlay:{\"intent\":\"newTab\",\"scope\":\"all\"}"), "cold keyboard: Enter runs the first row (Open a New Tab), got " + calls.join(","))
     t2.dispose()
 
     // Tab out: closed, and Enter after it acts on nothing under an open menu.
@@ -377,7 +374,7 @@ test "app menu: rows keep their inset, group rules run edge to edge, and keyboar
     t.run_for(200.0)
     let item = fn(label : String) { t.get(view::Role::MenuItem, label=label).rect }
     let (cx, cy, cw, ch) = t.get(view::Role::Region, label="Sidebar Context Menu").rect
-    let (x, y, w, _) = item("Command Bar")
+    let (x, y, w, _) = item("Open a New Tab")
     let (_, last_y, _, last_h) = item("Settings")
     debug_assert(y - cy == CTX_CARD_PAD && cy + ch - last_y - last_h == CTX_CARD_PAD, "vertical menu padding")
     debug_assert(x - cx == CTX_CARD_PAD && cx + cw - x - w == CTX_CARD_PAD, "horizontal menu padding")
@@ -402,8 +399,8 @@ test "app menu: rows keep their inset, group rules run edge to edge, and keyboar
       store.dark_mode.set(dark)
       t.draw()
       t.run_for(200.0)
-      for label in ["Command Bar", "Open a New Tab"] {
-        if label == "Open a New Tab" { t.key(ui::key_code_down); t.draw() }
+      for label in ["Open a New Tab", "Reopen Closed Tab"] {
+        if label == "Reopen Closed Tab" { t.key(ui::key_code_down); t.draw() }
         let (fx, fy, fw, fh) = item(label)
         guard t.drawn_by_name(label, role=view::Role::MenuItem) is Some(row) else {
           debug_assert(false, "missing drawn row " + label)
@@ -455,7 +452,7 @@ test "sidebar menus: pointer opens with no selection, keyboard navigation shows 
         debug_assert(store.context_menu_kind.get() == kind, "pointer opens " + kind)
       }
       let role = if kind == "app" { view::Role::MenuItem } else { view::Role::Button }
-      let first = if kind == "app" { "Command Bar" } else if kind == "tab" { "New Tab" } else { "Space S0" }
+      let first = if kind == "app" { "Open a New Tab" } else if kind == "tab" { "New Tab" } else { "Space S0" }
       let row = fn() {
         t.get(role, label=first, within=t.get(view::Role::Region, label="Sidebar Context Menu"))
       }
@@ -516,7 +513,7 @@ test "sidebar menus: pointer opens with no selection, keyboard navigation shows 
       calls.clear()
       t.key(ui::key_code_enter)
       t.draw()
-      let want = if kind == "app" { "openCommandOverlay:{\"intent\":\"command\",\"scope\":\"all\"}" } else if kind == "tab" { "createTab:{}" } else { "showProfileInWindow:{\"id\":\"Default\",\"spaceId\":\"s0\"}" }
+      let want = if kind == "app" { "openCommandOverlay:{\"intent\":\"newTab\",\"scope\":\"all\"}" } else if kind == "tab" { "createTab:{}" } else { "showProfileInWindow:{\"id\":\"Default\",\"spaceId\":\"s0\"}" }
       debug_assert(calls.contains(want) && store.context_menu_kind.get() == "", "Enter runs " + first + ": " + calls.join(","))
       for _i in 0..<40 {
         if t.get(view::Role::Button, label=trigger).focused { break }
@@ -552,7 +549,7 @@ test "sidebar menus: exit destinations and the next Enter match the baseline" {
   with_zan_test_globals(fn() {
     for kind in ["app", "tab"] {
       let (trigger, first, first_command) = match kind {
-        "app" => ("Zan Menu", "Command Bar", "openCommandOverlay:{\"intent\":\"command\",\"scope\":\"all\"}")
+        "app" => ("Zan Menu", "Open a New Tab", "openCommandOverlay:{\"intent\":\"newTab\",\"scope\":\"all\"}")
         "tab" => ("Alpha", "New Tab", "createTab:{}")
         _ => ("Alpha", "New Tab", "createTab:{}")
       }
@@ -724,8 +721,8 @@ test "app menu: More Tools turns the card to its own page in place; its top row,
         _ => ("<none>", false)
       }
     }
-    let on_main = fn() { t.query(view::Role::MenuItem, label="Command Bar") is Some(_) && t.query(view::Role::MenuItem, label="Back to Zan Menu") is None }
-    let on_more = fn() { t.query(view::Role::MenuItem, label="Back to Zan Menu") is Some(_) && t.query(view::Role::MenuItem, label="Command Bar") is None }
+    let on_main = fn() { t.query(view::Role::MenuItem, label="Open a New Tab") is Some(_) && t.query(view::Role::MenuItem, label="Back to Zan Menu") is None }
+    let on_more = fn() { t.query(view::Role::MenuItem, label="Back to Zan Menu") is Some(_) && t.query(view::Role::MenuItem, label="Open a New Tab") is None }
 
     // 1. By the pointer: in, nothing lit; its top row back, the focus on More Tools unshown.
     t.click(view::Role::Button, label="Zan Menu")
@@ -875,7 +872,7 @@ test "app menu: a private window's More Tools has no Bookmarks or Import, and no
           t.run_for(200.0)
           debug_assert(store.context_menu_kind.get() == "app", tag + ": the dot takes no press from its button")
           let seq = am_rules_sequence(t)
-          debug_assert(seq.starts_with(if ready { "Restart to Update / | / Command Bar" } else { "Command Bar" }), tag + ": the menu's top: " + seq)
+          debug_assert(seq.starts_with(if ready { "Restart to Update / | / Open a New Tab" } else { "Open a New Tab" }), tag + ": the menu's top: " + seq)
           am_assert_rules(t, tag + " menu")
           let menu_rules = fn() { let mut n = 0; for part in am_rules_sequence(t).split(" / ") { if part == "|" { n += 1 } }; n }
           debug_assert(menu_rules() == (if ready { 4 } else { 3 }), tag + ": the menu's rules: " + am_rules_sequence(t))

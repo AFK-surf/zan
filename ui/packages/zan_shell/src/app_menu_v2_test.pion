@@ -223,8 +223,8 @@ test "app menu v2: the keys pass the Zoom row with one step each way, move along
     t.key(ui::key_tab)
     t.key(ui::key_code_enter)
     t.run_for(200.0)
-    // Command Bar, New Tab, New Window, New Private Window, Reopen Closed Tab: four Downs to Reopen.
-    for _ in 0..<4 { t.key(ui::key_code_down) }
+    // New Tab, New Window, New Private Window, Reopen Closed Tab: three Downs to Reopen.
+    for _ in 0..<3 { t.key(ui::key_code_down) }
     t.draw()
     debug_assert(amv2_focused() == ("Reopen Closed Tab", true), "on Reopen Closed Tab (" + amv2_focused().0 + ")")
     t.key(ui::key_code_down)
@@ -256,7 +256,7 @@ test "app menu v2: the keys pass the Zoom row with one step each way, move along
     t.draw()
     t.key(ui::key_code_enter)
     t.run_for(200.0)
-    for _ in 0..<5 { t.key(ui::key_code_down) }
+    for _ in 0..<4 { t.key(ui::key_code_down) }
     debug_assert(amv2_focused().0 == "Enter Full Screen", "empty tab: Down enters the row at Full Screen (" + amv2_focused().0 + ")")
     t.key(ui::key_code_left)
     debug_assert(amv2_focused().0 == "Enter Full Screen", "empty tab: ← finds nothing to land on (" + amv2_focused().0 + ")")
@@ -282,7 +282,7 @@ test "app menu v2: Alt+F / F10 (appMenuToggleSeq) open the menu as the keys do a
     t.draw()
     t.run_for(200.0)
     debug_assert(store.context_menu_kind.get() == "app", "the next count opens the Zan Menu")
-    debug_assert(amv2_focused() == ("Command Bar", true), "opened by the keys: the first row has the focus, shown (" + amv2_focused().0 + ")")
+    debug_assert(amv2_focused() == ("Open a New Tab", true), "opened by the keys: the first row has the focus, shown (" + amv2_focused().0 + ")")
     store.apply_snapshot(amv2_snapshot("\"appMenuToggleSeq\":6,"))
     t.draw()
     t.run_for(200.0)

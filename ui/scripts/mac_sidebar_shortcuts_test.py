@@ -13,7 +13,6 @@ start = cocoa.index("void UpdateSidebarAccelerators(")
 update = cocoa[start:cocoa.index("\n}", start) + 2]
 assert "UpdateSidebarAccelerators(accelerators_);" in cocoa
 assert "UpdateSidebarAccelerators(GetInstance()->accelerators_);" in cocoa
-assert "kVK_ANSI_S," not in patch_source("chrome/browser/global_keyboard_shortcuts_mac.mm")
 assert "IDC_TOGGLE_VERTICAL_TABS" in patch_source(
     "chrome/browser/ui/cocoa/chrome_command_dispatcher_delegate.mm")
 

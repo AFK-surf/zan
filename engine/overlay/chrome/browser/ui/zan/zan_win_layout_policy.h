@@ -828,7 +828,6 @@ inline bool ShouldForwardChildHwndKeyToParent(uint32_t vk,
       // Core Ctrl+<key> browser shortcuts; deliberately excludes clipboard/undo
       // & selection keys (A, C, V, X, Z, Y) so sidebar text inputs work natively.
       switch (vk) {
-        case 'K':     // Command Palette / Focus Search
         case 'L':     // Address Bar / Location
         case 'T':     // New Tab
         case 'W':     // Close Tab

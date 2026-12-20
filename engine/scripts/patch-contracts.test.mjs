@@ -261,16 +261,19 @@ test("Zan shuts off AIM and rejects suppressed WebUI before creation or display"
   }
 });
 
-test("only internal and blank pages pre-handle search accelerators", () => {
+test("Cmd/Ctrl+K and Ctrl+E are not hijacked as search accelerators", () => {
+  const cmdPatch = fs.readFileSync(
+    path.join(root, "engine/patches/0003-commands.patch"),
+    "utf8",
+  );
+  assert.doesNotMatch(cmdPatch, /kVK_ANSI_K/);
+  assert.doesNotMatch(cmdPatch, /ZAN_MAC_CMD_K_SHORTCUT/);
   const view = postImage("chrome/browser/ui/views/frame/browser_view.cc");
   const pre = view.split("ZAN_WAVE5_PREHANDLE_KBD")[1].split("browser_widget_->PreHandleKeyboardEvent")[0];
-  assert.match(pre, /active_url\.SchemeIs\("chrome"\) \|\|\s+active_url\.spec\(\) == "about:blank"/);
-  assert.equal(pre.match(/zan_cmd = IDC_FOCUS_SEARCH;/g)?.length, 2);
-  inOrder(pre, "#if !BUILDFLAG(IS_MAC)", "ui::VKEY_E");
-  for (const key of ["VKEY_K", "VKEY_E"]) {
-    assert.ok(pre.includes("if (is_internal_or_blank && event.windows_key_code == ui::" + key));
-    assert.match(pre.split("ui::" + key)[1], /^[^{]+\{\s+zan_cmd = IDC_FOCUS_SEARCH;/);
-  }
+  assert.doesNotMatch(pre, /ui::VKEY_K/);
+  assert.doesNotMatch(pre, /ui::VKEY_E/);
+  assert.doesNotMatch(pre, /IDC_FOCUS_SEARCH/);
+  assert.match(pre, /ui::VKEY_C[\s\S]*?zan_cmd = IDC_COPY_URL;/);
   assert.match(pre, /!keyboard_locked && !IsRunningInForcedAppMode\(\)/);
   assert.match(pre, /zan::TryHandleBrowserShortcut\(browser_, zan_cmd\)/);
   assert.match(view, /if \(include_toolbar\) \{\s+panes->push_back/);

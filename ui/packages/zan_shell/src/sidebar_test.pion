@@ -233,34 +233,27 @@ test "native GPU overlay Command Palette & Settings pass Apple UI Light/Dark, ta
     t.draw()
     lg::assert_apple_ui(t, label="zan-overlay-palette-light", allow_large_overlay=true)
 
-    // VoiceOver AX buttons exist in Command Palette
-    debug_assert(t.query(view::Role::Button, label="Reload") is Some(_), "Reload AXButton exposed")
-    debug_assert(t.query(view::Role::Button, label="Private budget") is Some(_), "Tab AXButton exposed")
+    // VoiceOver AX buttons exist in unified Cmd+T palette (open tabs + commands)
+    debug_assert(t.query(view::Role::Button, label="Pinned Mail") is Some(_), "Tab AXButton exposed")
 
     // Escape while query field is focused closes overlay
-    store.command_bar_field.focus()
+    store.overlay_query_field.focus()
     t.key(ui::key_escape)
     debug_assert(calls.contains("overlayClose:{}"), "Escape emits overlayClose")
 
-    // Arrow Down selects Reload (index 1 after New Tab) -> Return runs executeCommand reload, 0 navigate!
+    // Typing "Reload" + Down + Enter runs Reload command, NOT navigate
     calls.clear()
-    store.command_bar_field.set("")
-    store.overlay_selected_index.set(0)
+    store.overlay_query_field.set("Reload")
+    t.draw()
+    debug_assert(t.query(view::Role::Button, label="Reload") is Some(_), "Reload AXButton exposed")
     t.key(ui::key_code_down)
     t.key(ui::key_enter)
-    debug_assert(calls.contains("executeCommand:{\"command\":\"reload\"}"), "Arrow Down + Enter runs Reload")
+    debug_assert(calls.contains("executeCommand:{\"command\":\"reload\"}"), "typing Reload + Down + Enter executes command")
     debug_assert(!calls.contains("navigate:{\"url\":\"Reload\"}"), "Reload never sent to navigate")
 
-    // Typing "Reload" + Enter runs Reload command, NOT navigate
+    // Typing unmatched Chinese query + Enter submits navigate + overlayClose
     calls.clear()
-    store.command_bar_field.set("Reload")
-    t.draw()
-    t.key(ui::key_enter)
-    debug_assert(calls.contains("executeCommand:{\"command\":\"reload\"}"), "typing Reload + Enter executes command")
-
-    // Typing unmatched Chinese URL + Enter submits navigate + overlayClose
-    calls.clear()
-    store.command_bar_field.set("你好CmdK")
+    store.overlay_query_field.set("你好CmdK")
     t.draw()
     t.key(ui::key_enter)
     debug_assert(calls.contains("navigate:{\"url\":\"你好CmdK\"}"), "unmatched query submits navigate")
@@ -481,11 +474,12 @@ test "Stage 3A parity: folders, favorites star/remove, mute, archive drawer rest
       theme=lg::ui_theme,
     )
     tov.draw()
-    ov_store.command_bar_field.focus()
-    ov_store.command_bar_field.set("Swap Split")
+    ov_store.overlay_query_field.focus()
+    ov_store.overlay_query_field.set("Swap Split")
     tov.draw()
+    tov.key(ui::key_code_down)
     tov.key(ui::key_enter)
-    debug_assert(ov_calls.contains("swapSplitPanes:{}"), "Command Palette Swap Split Panes executes")
+    debug_assert(ov_calls.contains("swapSplitPanes:{}"), "Unified Palette Swap Split Panes executes")
 
     ov_store.apply_snapshot(parse_snapshot_json(
       "{\"windowId\":\"win-3a\",\"activeProfileId\":\"Default\",\"activeTabId\":102,\"splitActive\":false,\"sidebarExpandOnHover\":false,\"profiles\":[{\"id\":\"Default\",\"name\":\"Work\",\"active\":true},{\"id\":\"Profile 1\",\"name\":\"Personal\",\"active\":false}],\"overlay\":{\"open\":true,\"seq\":2,\"intent\":\"settings\",\"scope\":\"all\",\"initialQuery\":\"\"},\"tabs\":[]}",
@@ -1088,30 +1082,30 @@ test "PR #63 R2 gates: live search re-filtering, Folder/Favorite CRUD, StopLoadi
     t.tap_text("Tab 5")
     debug_assert(calls.contains("activateTab:{\"id\":5}"), "Omnibox clicking filtered Tab 5 activates tab 5")
 
-    // 1b. Command Bar (command): type "Tab 5" -> "New Tab" disappears, clicking "Tab 5" activates tab 5!
+    // 1b. Legacy host intent="command" routes into unified Cmd+T palette (mixed-version compatibility):
     store.apply_snapshot(parse_snapshot_json(
       "{\"activeProfileId\":\"Default\",\"activeTabId\":1,\"activeUrl\":\"https://t1.example\",\"overlay\":{\"open\":true,\"seq\":2,\"intent\":\"command\",\"scope\":\"all\",\"initialQuery\":\"\"},\"tabs\":\{tabs12}}",
     ))
     t.draw()
-    debug_assert(t.find("New Tab") is Some(_), "Command Bar initially lists New Tab")
-    store.command_bar_field.set("Tab 5")
+    store.overlay_query_field.set("Tab 5")
     t.draw()
-    debug_assert(t.find("Tab 5") is Some(_), "Command Bar live-filters to Tab 5 on keystroke")
-    debug_assert(t.find("New Tab") is None, "Command Bar evicts stale New Tab row on keystroke")
+    debug_assert(t.find("Tab 5") is Some(_), "Unified palette live-filters to Tab 5 on keystroke")
+    debug_assert(t.find("Tab 1") is None, "Unified palette evicts stale Tab 1 row on keystroke")
     calls.clear()
     t.tap_text("Tab 5")
-    debug_assert(calls.contains("activateTab:{\"id\":5}"), "Command Bar clicking filtered Tab 5 activates tab 5")
+    debug_assert(calls.contains("activateTab:{\"id\":5}"), "Unified palette clicking filtered Tab 5 activates tab 5")
 
-    // 1c. Command Bar: Reopen Closed Tab executes restoreTab + overlayClose!
+    // 1c. Unified palette: Reopen Closed Tab executes restoreTab + overlayClose!
     store.apply_snapshot(parse_snapshot_json(
-      "{\"activeProfileId\":\"Default\",\"activeTabId\":1,\"activeUrl\":\"https://t1.example\",\"overlay\":{\"open\":true,\"seq\":3,\"intent\":\"command\",\"scope\":\"all\",\"initialQuery\":\"\"},\"tabs\":\{tabs12}}",
+      "{\"activeProfileId\":\"Default\",\"activeTabId\":1,\"activeUrl\":\"https://t1.example\",\"overlay\":{\"open\":true,\"seq\":3,\"intent\":\"newTab\",\"scope\":\"all\",\"initialQuery\":\"\"},\"tabs\":\{tabs12}}",
     ))
     t.draw()
     calls.clear()
-    store.command_bar_field.focus()
-    store.command_bar_field.set("Reopen")
+    store.overlay_query_field.focus()
+    store.overlay_query_field.set("Reopen")
     t.draw()
-    debug_assert(t.find("Reopen Closed Tab") is Some(_), "Command Bar exposes Reopen Closed Tab")
+    debug_assert(t.find("Reopen Closed Tab") is Some(_), "Unified palette exposes Reopen Closed Tab")
+    t.key(ui::key_code_down)
     t.key(ui::key_enter)
     debug_assert(calls.contains("executeCommand:{\"command\":\"restoreTab\"}"), "Reopen Closed Tab dispatches restoreTab")
     debug_assert(calls.contains("overlayClose:{}"), "Reopen Closed Tab closes overlay")
@@ -1130,19 +1124,20 @@ test "PR #63 R2 gates: live search re-filtering, Folder/Favorite CRUD, StopLoadi
     t.click(view::Role::Button, label="Switch to Tab 5")
     debug_assert(calls.contains("activateTab:{\"id\":5}"), "Tab Search clicking filtered Tab 5 activates tab 5")
 
-    // 2. Space switch from Command Bar & Settings waits for host reply before closing!
+    // 2. Space switch from Unified Palette & Settings waits for host reply before closing!
     store.apply_snapshot(parse_snapshot_json(
-      "{\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-a\",\"activeTabId\":1,\"spaces\":[{\"id\":\"sp-a\",\"name\":\"Alpha\",\"profileId\":\"Default\"},{\"id\":\"sp-b\",\"name\":\"Beta\",\"profileId\":\"Profile 1\"}],\"overlay\":{\"open\":true,\"seq\":5,\"intent\":\"command\",\"scope\":\"all\",\"initialQuery\":\"\"},\"tabs\":[]}",
+      "{\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-a\",\"activeTabId\":1,\"spaces\":[{\"id\":\"sp-a\",\"name\":\"Alpha\",\"profileId\":\"Default\"},{\"id\":\"sp-b\",\"name\":\"Beta\",\"profileId\":\"Profile 1\"}],\"overlay\":{\"open\":true,\"seq\":5,\"intent\":\"newTab\",\"scope\":\"all\",\"initialQuery\":\"\"},\"tabs\":[]}",
     ))
     t.draw()
     calls.clear()
-    store.command_bar_field.focus()
-    store.command_bar_field.set("Beta")
+    store.overlay_query_field.focus()
+    store.overlay_query_field.set("Beta")
     t.draw()
     store.track_invoke(101L, "showProfileInWindow")
+    t.key(ui::key_code_down)
     t.key(ui::key_enter)
-    debug_assert(calls.contains("showProfileInWindow:{\"id\":\"Profile 1\",\"spaceId\":\"sp-b\"}"), "Command Bar dispatches Space switch")
-    debug_assert(!calls.contains("overlayClose:{}"), "Command Bar Space switch must wait for host reply before closing")
+    debug_assert(calls.contains("showProfileInWindow:{\"id\":\"Profile 1\",\"spaceId\":\"sp-b\"}"), "Unified palette dispatches Space switch")
+    debug_assert(!calls.contains("overlayClose:{}"), "Unified palette Space switch must wait for host reply before closing")
     store.handle_invoke_reply(101L, false, "\"profile_switch_failed\"")
     debug_assert(!calls.contains("overlayClose:{}"), "Failed Space switch keeps overlay open")
     debug_assert(store.status_notice.get() == "Could not switch profile", "Failed Space switch surfaces error notice")
@@ -1647,63 +1642,61 @@ test "sidebar drag region ends at Back in both presentations" {
   })
 }
 
-test "B03 command bar: exact and substring system actions are never crowded out by 4 matching tabs" {
+test "B03 unified palette: exact and substring system actions are never crowded out by 4 matching tabs" {
   let store = SidebarStore::new(1, fn(_, _) { () }, fn(_, _, _, _) { () })
   store.apply_snapshot(parse_snapshot_json(
-    "{\"activeProfileId\":\"Default\",\"activeSpaceId\":\"home\",\"activeTabId\":1,\"profiles\":[{\"id\":\"Default\",\"name\":\"Default\",\"active\":true}],\"spaces\":[{\"id\":\"home\",\"name\":\"Home\",\"profileId\":\"Default\"}],\"tabs\":[{\"id\":1,\"title\":\"Settings - Account\",\"url\":\"https://a.example/settings\"},{\"id\":2,\"title\":\"Settings - Billing\",\"url\":\"https://b.example/settings\"},{\"id\":3,\"title\":\"Settings - Team\",\"url\":\"https://c.example/settings\"},{\"id\":4,\"title\":\"Settings - API\",\"url\":\"https://d.example/settings\"}]}",
+    "{\"activeProfileId\":\"Default\",\"activeSpaceId\":\"home\",\"activeTabId\":1,\"overlay\":{\"open\":true,\"seq\":1,\"intent\":\"newTab\",\"scope\":\"all\"},\"profiles\":[{\"id\":\"Default\",\"name\":\"Default\",\"active\":true}],\"spaces\":[{\"id\":\"home\",\"name\":\"Home\",\"profileId\":\"Default\"}],\"tabs\":[{\"id\":1,\"title\":\"Settings - Account\",\"url\":\"https://a.example/settings\"},{\"id\":2,\"title\":\"Settings - Billing\",\"url\":\"https://b.example/settings\"},{\"id\":3,\"title\":\"Settings - Team\",\"url\":\"https://c.example/settings\"},{\"id\":4,\"title\":\"Settings - API\",\"url\":\"https://d.example/settings\"}]}",
   ))
 
-  // 1. Exact query "Settings" MUST rank the system `open_settings` action first even with 4 matching tabs.
-  store.command_bar_field.set("Settings")
-  let exact_items = ov_build_command_bar_items(store)
-  let first_id = if exact_items.length() > 0 { exact_items[0].id } else { "<empty>" }
-  debug_assert(exact_items.length() <= 5, "command bar must stay <= 5 items, got \{exact_items.length()}")
-  debug_assert(
-    exact_items.length() > 0 && exact_items[0].id == "open_settings",
-    "exact query 'Settings' must put open_settings at index 0, got \{first_id}",
-  )
+  // 1. Exact query "Settings" surfaces `open_settings` and `open_chromium_settings` even with 4 matching tabs.
+  let (exact_items, exact_sm) = ov_build_omnibox_base_for_query(store, "Settings")
+  let mut has_settings = false
+  let mut has_chrome_settings = false
+  for si in exact_sm {
+    if si.kind == "command" && si.target == "open_settings" { has_settings = true }
+    if si.kind == "command" && si.target == "open_chromium_settings" { has_chrome_settings = true }
+  }
+  debug_assert(exact_items.length() <= 8, "unified palette must stay <= 8 items, got \{exact_items.length()}")
+  debug_assert(has_settings && has_chrome_settings, "exact query 'Settings' must include open_settings and open_chromium_settings")
 
-  // 2. Partial query "set" MUST still surface `open_settings` alongside matching tabs and search fallback.
-  store.command_bar_field.set("set")
-  let partial_items = ov_build_command_bar_items(store)
-  debug_assert(partial_items.length() <= 5, "partial command bar must stay <= 5 items, got \{partial_items.length()}")
+  // 2. Partial query "set" MUST still surface `open_settings` alongside matching tabs.
+  let (partial_items, partial_sm) = ov_build_omnibox_base_for_query(store, "set")
+  debug_assert(partial_items.length() <= 8, "partial unified palette must stay <= 8 items, got \{partial_items.length()}")
   let mut found_settings = false
-  for item in partial_items {
-    if item.id == "open_settings" {
+  for si in partial_sm {
+    if si.kind == "command" && si.target == "open_settings" {
       found_settings = true
     }
   }
   debug_assert(found_settings, "partial query 'set' must still include open_settings despite 4 matching tabs")
 }
 
-test "command bar: Chromium Settings opens chrome://settings and never outranks Settings" {
+test "unified palette: Chromium Settings opens chrome://settings and never outranks Settings" {
   with_zan_test_globals(fn() {
     let calls : Array[String] = []
     let store = SidebarStore::new(62, fn(m : String, p : String) { calls.push(m + ":" + p) }, fn(_, _, _, _) { () })
     store.apply_snapshot(parse_snapshot_json(
-      "{\"activeProfileId\":\"Default\",\"overlay\":{\"open\":true,\"seq\":1,\"intent\":\"command\",\"scope\":\"all\",\"initialQuery\":\"Chromium\"}}",
+      "{\"activeProfileId\":\"Default\",\"overlay\":{\"open\":true,\"seq\":1,\"intent\":\"newTab\",\"scope\":\"all\",\"initialQuery\":\"Chromium\"}}",
     ))
-    store.command_bar_field.set("Chromium")
-    let items = ov_build_command_bar_items(store)
-    let first_id = if items.length() > 0 { items[0].id } else { "<empty>" }
+    let (items, sm_items) = ov_build_omnibox_base_for_query(store, "Chromium")
+    let first_id = if sm_items.length() > 0 { sm_items[0].target } else { "<empty>" }
     debug_assert(first_id == "open_chromium_settings", "query 'Chromium' must put open_chromium_settings first, got \{first_id}")
     debug_assert(items[0].title == "Chromium Settings", "the action reads Chromium Settings")
-    store.command_bar_field.set("Settings")
-    let exact = ov_build_command_bar_items(store)
-    debug_assert(exact.length() > 0 && exact[0].id == "open_settings", "query 'Settings' still puts Zan Settings first")
+    let (_exact, exact_sm) = ov_build_omnibox_base_for_query(store, "Settings")
+    debug_assert(exact_sm.length() > 0 && exact_sm[0].target == "open_settings", "query 'Settings' still puts Zan Settings first")
     let mut found = false
-    for item in exact {
-      if item.id == "open_chromium_settings" { found = true }
+    for si in exact_sm {
+      if si.kind == "command" && si.target == "open_chromium_settings" { found = true }
     }
     debug_assert(found, "query 'Settings' also lists Chromium Settings")
-    ov_execute_command_bar_item(store, items[0])
+    ov_dispatch_omni_submit(store, ov_sm_item_to_submit(sm_items[0]))
     debug_assert(calls.contains("executeCommand:{\"command\":\"openSettings\"}"), "Chromium Settings invokes openSettings: " + calls.join(","))
     debug_assert(calls.contains("overlayClose:{}"), "Chromium Settings closes the overlay: " + calls.join(","))
     debug_assert(!calls.contains("openCommandOverlay:{\"intent\":\"settings\",\"scope\":\"all\"}"), "Chromium Settings must not open Zan Settings")
     for dark in [false, true] {
       let shown = SidebarStore::new(63, fn(_, _) { () }, fn(_, _, _, _) { () })
       shown.apply_snapshot(parse_snapshot_json(
-        "{\"activeProfileId\":\"Default\",\"darkMode\":\{dark},\"overlay\":{\"open\":true,\"seq\":1,\"intent\":\"command\",\"scope\":\"all\",\"initialQuery\":\"Chromium\"}}",
+        "{\"activeProfileId\":\"Default\",\"darkMode\":\{dark},\"overlay\":{\"open\":true,\"seq\":1,\"intent\":\"newTab\",\"scope\":\"all\",\"initialQuery\":\"Chromium\"}}",
       ))
       let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_overlay_view(root, shown) }, w=940.0, h=520.0, theme=lg::ui_theme)
       t.run_for(250.0)
@@ -1713,32 +1706,30 @@ test "command bar: Chromium Settings opens chrome://settings and never outranks 
   })
 }
 
-test "B03 command bar with matching Space: partial query still surfaces open_settings" {
+test "B03 unified palette with matching Space: partial query still surfaces open_settings" {
   let store = SidebarStore::new(1, fn(_, _) { () }, fn(_, _, _, _) { () })
   store.apply_snapshot(parse_snapshot_json(
-    "{\"activeProfileId\":\"Default\",\"activeSpaceId\":\"home\",\"activeTabId\":1,\"profiles\":[{\"id\":\"Default\",\"name\":\"Default\",\"active\":true}],\"spaces\":[{\"id\":\"home\",\"name\":\"Settings Work\",\"profileId\":\"Default\"}],\"tabs\":[{\"id\":1,\"title\":\"Settings - Account\",\"url\":\"https://a.example/settings\"},{\"id\":2,\"title\":\"Settings - Billing\",\"url\":\"https://b.example/settings\"},{\"id\":3,\"title\":\"Settings - Team\",\"url\":\"https://c.example/settings\"},{\"id\":4,\"title\":\"Settings - API\",\"url\":\"https://d.example/settings\"}]}",
+    "{\"activeProfileId\":\"Default\",\"activeSpaceId\":\"home\",\"activeTabId\":1,\"overlay\":{\"open\":true,\"seq\":1,\"intent\":\"newTab\",\"scope\":\"all\"},\"profiles\":[{\"id\":\"Default\",\"name\":\"Default\",\"active\":true}],\"spaces\":[{\"id\":\"home\",\"name\":\"Settings Work\",\"profileId\":\"Default\"}],\"tabs\":[{\"id\":1,\"title\":\"Settings - Account\",\"url\":\"https://a.example/settings\"},{\"id\":2,\"title\":\"Settings - Billing\",\"url\":\"https://b.example/settings\"},{\"id\":3,\"title\":\"Settings - Team\",\"url\":\"https://c.example/settings\"},{\"id\":4,\"title\":\"Settings - API\",\"url\":\"https://d.example/settings\"}]}",
   ))
 
-  store.command_bar_field.set("Settings")
-  let exact_items = ov_build_command_bar_items(store)
-  let first_id = if exact_items.length() > 0 { exact_items[0].id } else { "<empty>" }
-  debug_assert(exact_items.length() <= 5, "command bar must stay <= 5 items, got \{exact_items.length()}")
-  debug_assert(
-    exact_items.length() > 0 && exact_items[0].id == "open_settings",
-    "exact query 'Settings' must put open_settings at index 0, got \{first_id}",
-  )
+  let (exact_items, exact_sm) = ov_build_omnibox_base_for_query(store, "Settings")
+  debug_assert(exact_items.length() <= 8, "unified palette must stay <= 8 items, got \{exact_items.length()}")
+  let mut has_exact_settings = false
+  for si in exact_sm {
+    if si.kind == "command" && si.target == "open_settings" { has_exact_settings = true }
+  }
+  debug_assert(has_exact_settings, "exact query 'Settings' must include open_settings")
 
-  store.command_bar_field.set("set")
-  let partial_items = ov_build_command_bar_items(store)
-  debug_assert(partial_items.length() <= 5, "partial command bar must stay <= 5 items, got \{partial_items.length()}")
+  let (partial_items, partial_sm) = ov_build_omnibox_base_for_query(store, "set")
+  debug_assert(partial_items.length() <= 8, "partial unified palette must stay <= 8 items, got \{partial_items.length()}")
   let mut found_settings = false
-  for item in partial_items {
-    if item.id == "open_settings" {
+  for si in partial_sm {
+    if si.kind == "command" && si.target == "open_settings" {
       found_settings = true
     }
   }
   let ids : Array[String] = []
-  for item in partial_items { ids.push(item.id) }
+  for si in partial_sm { ids.push(si.target) }
   let actual = ids.join(",")
   debug_assert(found_settings, "partial query 'set' must include open_settings despite 4 matching tabs + matching Space; rows=\{actual}")
 }
@@ -2085,20 +2076,19 @@ test "Win11 Computer Use G2/G5/G6 fixes: unhovered tab right-edge click never cl
     debug_assert(tf.query(view::Role::Radio, label="Light") is Some(_), "Clearing filter restores pre-filter General tab")
     tf.dispose()
 
-    // 3. G6 Command Bar: typing "Switch Space" surfaces available Spaces!
+    // 3. G6 Unified Palette: typing "Switch Space" surfaces available Spaces!
     let cb_store = SidebarStore::new(202, fn(_, _) { () }, fn(_, _, _, _) { () })
     cb_store.apply_snapshot(parse_snapshot_json(
-      "{\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-1\",\"spaces\":[{\"id\":\"sp-1\",\"name\":\"Work\",\"profileId\":\"Default\"},{\"id\":\"sp-2\",\"name\":\"QA Space\",\"profileId\":\"Default\"}],\"tabs\":[]}",
+      "{\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-1\",\"overlay\":{\"open\":true,\"seq\":1,\"intent\":\"newTab\",\"scope\":\"all\"},\"spaces\":[{\"id\":\"sp-1\",\"name\":\"Work\",\"profileId\":\"Default\"},{\"id\":\"sp-2\",\"name\":\"QA Space\",\"profileId\":\"Default\"}],\"tabs\":[]}",
     ))
-    cb_store.command_bar_field.set("Switch Space")
-    let cb_items = ov_build_command_bar_items(cb_store)
+    let (_cb_proto, cb_sm) = ov_build_omnibox_base_for_query(cb_store, "Switch Space")
     let mut found_qa_space = false
-    for it in cb_items {
-      if it.kind == proto::CommandKind::SwitchSpace && it.id == "space:sp-2" {
+    for si in cb_sm {
+      if si.kind == "switch_space" && si.target == "sp-2" {
         found_qa_space = true
       }
     }
-    debug_assert(found_qa_space, "Command Bar query 'Switch Space' must surface SwitchSpace items")
+    debug_assert(found_qa_space, "Unified palette query 'Switch Space' must surface switch_space items")
   })
 }
 
@@ -2164,16 +2154,15 @@ test "PR #85 R1 Astra probes: canceled down + AX close, 250ms hold, cross-profil
     debug_assert(txp2.query(view::Role::Button, label="Switch to Space Office") is Some(_), "foreign Office must keep Switch when active profile has no spaces")
     txp2.dispose()
 
-    // 5. Command Bar "Switch Space" with 4 matching tabs still ranks SwitchSpace items inside 5-row cap.
+    // 5. Unified palette "Switch Space" with 4 matching tabs still ranks switch_space items first inside 8-row cap.
     let sw_store = SidebarStore::new(215, fn(_, _) { () }, fn(_, _, _, _) { () })
-    sw_store.apply_snapshot(parse_snapshot_json("{\"activeProfileId\":\"Default\",\"activeSpaceId\":\"own\",\"spaces\":[{\"id\":\"own\",\"name\":\"Home\",\"profileId\":\"Default\"},{\"id\":\"work\",\"name\":\"Work\",\"profileId\":\"Default\"}],\"tabs\":[{\"id\":1,\"title\":\"Switch Space 1\",\"url\":\"https://example.com\"},{\"id\":2,\"title\":\"Switch Space 2\",\"url\":\"https://example.com\"},{\"id\":3,\"title\":\"Switch Space 3\",\"url\":\"https://example.com\"},{\"id\":4,\"title\":\"Switch Space 4\",\"url\":\"https://example.com\"}]}"))
-    sw_store.command_bar_field.set("Switch Space")
-    let sw_items = ov_build_command_bar_items(sw_store)
+    sw_store.apply_snapshot(parse_snapshot_json("{\"activeProfileId\":\"Default\",\"activeSpaceId\":\"own\",\"overlay\":{\"open\":true,\"seq\":1,\"intent\":\"newTab\",\"scope\":\"all\"},\"spaces\":[{\"id\":\"own\",\"name\":\"Home\",\"profileId\":\"Default\"},{\"id\":\"work\",\"name\":\"Work\",\"profileId\":\"Default\"}],\"tabs\":[{\"id\":1,\"title\":\"Switch Space 1\",\"url\":\"https://example.com\"},{\"id\":2,\"title\":\"Switch Space 2\",\"url\":\"https://example.com\"},{\"id\":3,\"title\":\"Switch Space 3\",\"url\":\"https://example.com\"},{\"id\":4,\"title\":\"Switch Space 4\",\"url\":\"https://example.com\"}]}"))
+    let (sw_items, sw_sm) = ov_build_omnibox_base_for_query(sw_store, "Switch Space")
     let mut sw_count = 0
-    for it in sw_items {
-      if it.kind == proto::CommandKind::SwitchSpace { sw_count = sw_count + 1 }
+    for si in sw_sm {
+      if si.kind == "switch_space" { sw_count = sw_count + 1 }
     }
-    debug_assert(sw_count >= 2 && sw_items.length() <= 5, "Switch Space must prioritize Spaces within 5-row cap")
+    debug_assert(sw_count >= 2 && sw_items.length() <= 8, "Switch Space must prioritize Spaces within 8-row cap")
 
     // 6. Settings filter pre_filter_tab survives overlay switch (Settings -> Command Bar -> Settings).
     let rem_st = SidebarStore::new(220, fn(_, _) { () }, fn(_, _, _, _) { () })
@@ -2212,24 +2201,25 @@ test "PR #85 R1 Astra probes: canceled down + AX close, 250ms hold, cross-profil
       tbtn.dispose()
     }
 
-    // 8. R2 Astra probe: plural "Spaces" in Command Bar lists Spaces and Enter dispatches showProfileInWindow.
+    // 8. R2 Astra probe: plural "Spaces" in Unified Palette lists Spaces and Down+Enter dispatches showProfileInWindow.
     let pl_calls : Array[String] = []
     let pl_store = SidebarStore::new(221, fn(m, p) { pl_calls.push(m + ":" + p) }, fn(_, _, _, _) { () })
     pl_store.apply_snapshot(parse_snapshot_json(
-      "{\"activeSpaceId\":\"home\",\"activeProfileId\":\"Default\",\"activeTabId\":1,\"spaces\":[{\"id\":\"work\",\"name\":\"Work\",\"profileId\":\"Other\"},{\"id\":\"home\",\"name\":\"Home\",\"profileId\":\"Default\"}],\"overlay\":{\"open\":true,\"seq\":1,\"intent\":\"command\",\"scope\":\"all\"}}",
+      "{\"activeSpaceId\":\"home\",\"activeProfileId\":\"Default\",\"activeTabId\":1,\"spaces\":[{\"id\":\"work\",\"name\":\"Work\",\"profileId\":\"Other\"},{\"id\":\"home\",\"name\":\"Home\",\"profileId\":\"Default\"}],\"overlay\":{\"open\":true,\"seq\":1,\"intent\":\"newTab\",\"scope\":\"all\"}}",
     ))
     let tpl = ui::Tester::tree(fn(root : view::View) -> Unit { build_overlay_view(root, pl_store) }, w=900.0, h=700.0, theme=lg::ui_theme, corners_held=false)
     tpl.run_for(250.0)
-    pl_store.command_bar_field.focus()
-    pl_store.command_bar_field.set("Spaces")
+    pl_store.overlay_query_field.focus()
+    pl_store.overlay_query_field.set("Spaces")
     tpl.draw()
-    let pl_items = ov_build_command_bar_items(pl_store)
+    let (_pl_proto, pl_sm) = ov_build_omnibox_base_for_query(pl_store, "Spaces")
     pl_calls.clear()
+    tpl.key(ui::key_code_down)
     tpl.key(ui::key_enter)
     debug_assert(
-      pl_items.length() >= 2 && pl_items[0].kind == proto::CommandKind::SwitchSpace &&
+      pl_sm.length() >= 2 && pl_sm[0].kind == "switch_space" &&
       pl_calls.contains("showProfileInWindow:{\"id\":\"Other\",\"spaceId\":\"work\"}"),
-      "plural Spaces command must list Spaces and Enter must dispatch showProfileInWindow, got " + pl_calls.join(","),
+      "plural Spaces query must list Spaces and Down+Enter must dispatch showProfileInWindow, got " + pl_calls.join(","),
     )
     tpl.dispose()
   })
@@ -2881,15 +2871,15 @@ fn run_extensions_toolbar_fixture() -> Unit {
     t.draw()
     debug_assert(!store.extensions_menu_open.untracked(), "Switching Profile must close Site Controls")
 
-    // Command Palette surfaces Extensions action:
+    // Unified Palette surfaces Extensions action:
     let ov_calls : Array[String] = []
     let ov_store = SidebarStore::new(61, fn(m : String, p : String) { ov_calls.push(m + ":" + p) }, fn(_x, _y, _w, _h) { () })
     ov_store.apply_snapshot(parse_snapshot_json(
-      "{\"activeProfileId\":\"Default\",\"overlay\":{\"open\":true,\"seq\":1,\"intent\":\"command\",\"scope\":\"all\",\"initialQuery\":\"Extensions\"}}",
+      "{\"activeProfileId\":\"Default\",\"overlay\":{\"open\":true,\"seq\":1,\"intent\":\"newTab\",\"scope\":\"all\",\"initialQuery\":\"Extensions\"}}",
     ))
-    let cb_items = ov_build_command_bar_items(ov_store)
-    debug_assert(cb_items.length() > 0 && cb_items[0].id == "open_extensions", "Command Palette query 'Extensions' must surface open_extensions first")
-    ov_execute_command_bar_item(ov_store, cb_items[0])
+    let (_cb_proto, cb_sm) = ov_build_omnibox_base_for_query(ov_store, "Extensions")
+    debug_assert(cb_sm.length() > 0 && cb_sm[0].target == "open_extensions", "Unified Palette query 'Extensions' must surface open_extensions first")
+    ov_dispatch_omni_submit(ov_store, ov_sm_item_to_submit(cb_sm[0]))
     debug_assert(ov_calls.contains("executeCommand:{\"command\":\"openExtensions\"}"), "Executing Extensions command must invoke openExtensions")
 
     t.dispose()
@@ -2955,29 +2945,29 @@ test "R2 incremental updater UI: sidebar Restart pill, Settings About Software U
     t_ov.draw()
     debug_assert(ov_calls.contains("restartToUpdate:{}"), "Settings Restart to Update button invokes restartToUpdate RPC")
 
-    // Command Bar exposes Check for Updates & Restart to Update Zan when ready:
+    // Unified Palette exposes Check for Updates & Restart to Update Zan when ready:
     ov_calls.clear()
     ov_store.apply_snapshot(parse_snapshot_json(
-      "{\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-1\",\"activeTabId\":1,\"overlay\":{\"open\":true,\"seq\":2,\"intent\":\"command\",\"scope\":\"all\",\"initialQuery\":\"update\"},\"updateStatus\":{\"state\":\"ready\",\"currentVersion\":\"0.3.4\",\"availableVersion\":\"0.3.5\",\"layer\":\"delta\",\"downloadedBytes\":12582912,\"fullArchiveBytes\":188743680,\"savingsPercent\":93,\"checkedAt\":\"\",\"message\":\"\"},\"spaces\":[{\"id\":\"sp-1\",\"name\":\"Work\",\"profileId\":\"Default\"}],\"tabs\":[{\"id\":1,\"title\":\"Home\",\"url\":\"https://example.com/\",\"active\":true,\"spaceId\":\"sp-1\"}]}",
+      "{\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-1\",\"activeTabId\":1,\"overlay\":{\"open\":true,\"seq\":2,\"intent\":\"newTab\",\"scope\":\"all\",\"initialQuery\":\"update\"},\"updateStatus\":{\"state\":\"ready\",\"currentVersion\":\"0.3.4\",\"availableVersion\":\"0.3.5\",\"layer\":\"delta\",\"downloadedBytes\":12582912,\"fullArchiveBytes\":188743680,\"savingsPercent\":93,\"checkedAt\":\"\",\"message\":\"\"},\"spaces\":[{\"id\":\"sp-1\",\"name\":\"Work\",\"profileId\":\"Default\"}],\"tabs\":[{\"id\":1,\"title\":\"Home\",\"url\":\"https://example.com/\",\"active\":true,\"spaceId\":\"sp-1\"}]}",
     ))
     t_ov.draw()
-    let cb_items = ov_build_command_bar_items(ov_store)
+    let (_cb_proto, cb_sm) = ov_build_omnibox_base_for_query(ov_store, "update")
     let mut has_check = false
     let mut has_restart = false
-    for it in cb_items {
-      if it.id == "check_for_updates" { has_check = true }
-      if it.id == "restart_to_update" { has_restart = true }
+    for it in cb_sm {
+      if it.target == "check_for_updates" { has_check = true }
+      if it.target == "restart_to_update" { has_restart = true }
     }
-    debug_assert(has_check && has_restart, "Command Bar exposes Check for Updates and Restart to Update Zan when ready")
-    // Executing Check for Updates from Command Bar targets Settings -> About (scope="about") directly:
+    debug_assert(has_check && has_restart, "Unified Palette exposes Check for Updates and Restart to Update Zan when ready")
+    // Executing Check for Updates from Unified Palette targets Settings -> About (scope="about") directly:
     ov_calls.clear()
-    for it in cb_items {
-      if it.id == "check_for_updates" {
-        ov_execute_command_bar_item(ov_store, it)
+    for it in cb_sm {
+      if it.target == "check_for_updates" {
+        ov_dispatch_omni_submit(ov_store, ov_sm_item_to_submit(it))
       }
     }
-    debug_assert(ov_calls.contains("checkForUpdates:{}"), "Command Bar Check for Updates invokes checkForUpdates")
-    debug_assert(ov_calls.contains("openCommandOverlay:{\"intent\":\"settings\",\"scope\":\"about\"}"), "Command Bar Check for Updates opens Settings -> About directly: " + ov_calls.join(","))
+    debug_assert(ov_calls.contains("checkForUpdates:{}"), "Unified Palette Check for Updates invokes checkForUpdates")
+    debug_assert(ov_calls.contains("openCommandOverlay:{\"intent\":\"settings\",\"scope\":\"about\"}"), "Unified Palette Check for Updates opens Settings -> About directly: " + ov_calls.join(","))
     ov_store.apply_snapshot(parse_snapshot_json(
       "{\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-1\",\"activeTabId\":1,\"overlay\":{\"open\":true,\"seq\":3,\"intent\":\"settings\",\"scope\":\"about\"},\"updateStatus\":{\"state\":\"checking\",\"currentVersion\":\"0.3.4\",\"availableVersion\":\"\",\"layer\":\"\",\"downloadedBytes\":0,\"fullArchiveBytes\":0,\"savingsPercent\":0,\"checkedAt\":\"\",\"message\":\"\"},\"spaces\":[{\"id\":\"sp-1\",\"name\":\"Work\",\"profileId\":\"Default\"}],\"tabs\":[{\"id\":1,\"title\":\"Home\",\"url\":\"https://example.com/\",\"active\":true,\"spaceId\":\"sp-1\"}]}",
     ))
@@ -3748,14 +3738,14 @@ test "Cycle 3: warm-parked Command Bar and Tab Search overlays (pick_kept), zero
     )
     t.draw()
 
-    // 1. First open Command Bar -> settle within 110ms -> Apple UI & contrast==0.
+    // 1. First open Unified Palette (legacy intent="command" fallback) -> settle within 110ms -> Apple UI & contrast==0.
     store.apply_overlay_only(OverlayState::{ open: true, seq: 1, intent: "command", ov_scope: "all", initial_query: "", anchor: PopupRect::empty() })
     t.draw()
     t.frame(ms=110.0)
-    debug_assert(t.query(view::Role::Button, label="Reload") is Some(_), "1st open renders Command Bar Reload row")
-    debug_assert(t.contrast_faults().length() == 0, "Command Bar 1st open Light contrast == 0")
+    debug_assert(t.query(view::Role::Button, label="Release Tracker") is Some(_), "1st open renders Release Tracker row")
+    debug_assert(t.contrast_faults().length() == 0, "Unified Palette 1st open Light contrast == 0")
     lg::assert_apple_ui(t, label="c3-cmdbar-open-1-light", allow_large_overlay=true)
-    let reload_rect = t.get(view::Role::Button, label="Reload").rect
+    let row_rect = t.get(view::Role::Button, label="Release Tracker").rect
 
     // Toggle keyboard hints open, then dismiss via Escape -> must emit overlayClose.
     match t.query(view::Role::Button, label="Keyboard hints") {
@@ -3769,40 +3759,40 @@ test "Cycle 3: warm-parked Command Bar and Tab Search overlays (pick_kept), zero
     t.key(ui::key_escape)
     debug_assert(calls.contains("overlayClose:{}"), "1st open Escape emits overlayClose")
 
-    // Close (parks Command Bar in DisplayNone) -> ZERO ghost AX buttons and clicking old Reload rect emits ZERO calls.
+    // Close (parks Unified Palette in DisplayNone) -> ZERO ghost AX buttons and clicking old row rect emits ZERO calls.
     store.apply_overlay_only(OverlayState::{ open: false, seq: 2, intent: "command", ov_scope: "all", initial_query: "", anchor: PopupRect::empty() })
     t.draw()
-    debug_assert(t.query(view::Role::Button, label="Reload") is None, "parked closed Command Bar must expose zero ghost AX buttons")
+    debug_assert(t.query(view::Role::Button, label="Release Tracker") is None, "parked closed palette must expose zero ghost AX buttons")
     calls.clear()
-    let rx = reload_rect.0 + reload_rect.2 * 0.5
-    let ry = reload_rect.1 + reload_rect.3 * 0.5
+    let rx = row_rect.0 + row_rect.2 * 0.5
+    let ry = row_rect.1 + row_rect.3 * 0.5
     t.press_at(rx, ry)
     t.release(rx, ry)
     t.draw()
-    debug_assert(calls.length() == 0, "clicking old rect of parked closed Command Bar must emit zero calls")
+    debug_assert(calls.length() == 0, "clicking old rect of parked closed palette must emit zero calls")
 
-    // 2. Reopen Command Bar (2nd open via pick_kept warm reuse) -> hints reset, Escape & outside click still work!
+    // 2. Reopen Unified Palette (2nd open via pick_kept warm reuse) -> hints reset, Escape & outside click still work!
     store.apply_overlay_only(OverlayState::{ open: true, seq: 3, intent: "command", ov_scope: "all", initial_query: "", anchor: PopupRect::empty() })
     t.draw()
     t.frame(ms=110.0)
-    debug_assert(t.query(view::Role::Button, label="Reload") is Some(_), "2nd warm open renders Reload row")
-    debug_assert(t.contrast_faults().length() == 0, "Command Bar 2nd warm open Light contrast == 0")
+    debug_assert(t.query(view::Role::Button, label="Release Tracker") is Some(_), "2nd warm open renders Release Tracker row")
+    debug_assert(t.contrast_faults().length() == 0, "Unified Palette 2nd warm open Light contrast == 0")
     lg::assert_apple_ui(t, label="c3-cmdbar-open-2-light", allow_large_overlay=true)
 
     // IME composition guard in set_field_if_changed: active composition on empty field must clear on reopen.
-    store.command_bar_field.focus()
+    store.overlay_query_field.focus()
     t.draw()
     t.compose("に")
-    debug_assert(store.command_bar_field.composing(), "precondition: IME composing active while focused")
+    debug_assert(store.overlay_query_field.composing(), "precondition: IME composing active while focused")
     store.apply_overlay_only(OverlayState::{ open: true, seq: 30, intent: "command", ov_scope: "all", initial_query: "", anchor: PopupRect::empty() })
-    debug_assert(!store.command_bar_field.composing(), "reopening overlay with new seq must clear stale IME composition even when text is empty")
+    debug_assert(!store.overlay_query_field.composing(), "reopening overlay with new seq must clear stale IME composition even when text is empty")
 
     // Outside click on warm-reopened dialog must still dismiss cleanly.
     calls.clear()
     t.press_at(12.0, 12.0)
     t.release(12.0, 12.0)
     t.draw()
-    debug_assert(calls.contains("overlayClose:{}"), "warm-reopened Command Bar outside click emits overlayClose")
+    debug_assert(calls.contains("overlayClose:{}"), "warm-reopened palette outside click emits overlayClose")
 
     // Rapid 5-cycle open/close toggle stress under default fanout_limit=64.
     let mut cyc = 4
@@ -3811,7 +3801,7 @@ test "Cycle 3: warm-parked Command Bar and Tab Search overlays (pick_kept), zero
       store.apply_overlay_only(OverlayState::{ open: is_op, seq: cyc, intent: "command", ov_scope: "all", initial_query: "", anchor: PopupRect::empty() })
       t.draw()
       if !is_op {
-        debug_assert(t.query(view::Role::Button, label="Reload") is None, "closed cycle exposes zero ghost buttons")
+        debug_assert(t.query(view::Role::Button, label="Release Tracker") is None, "closed cycle exposes zero ghost buttons")
       }
       cyc = cyc + 1
     }
@@ -4889,27 +4879,27 @@ test "Cycle 7: zero-show address security/star chrome, Computed tab-row projecti
     lg::assert_no_nested_glass(tcb, label="c7_cmdbar_light")
 
     // Filter from full list -> narrow command ("Settings") -> site-icon tabs ("Pull Request") -> empty query -> warm close/reopen.
-    cb_store.command_bar_field.set("Settings")
+    cb_store.overlay_query_field.set("Settings")
     tcb.draw()
-    debug_assert(tcb.query(view::Role::Button, label="Settings") is Some(_), "Command Bar filters down to Settings")
+    debug_assert(tcb.query(view::Role::Button, label="Settings") is Some(_), "Unified palette filters down to Settings")
 
-    cb_store.command_bar_field.set("Pull Request")
+    cb_store.overlay_query_field.set("Pull Request")
     tcb.draw()
-    debug_assert(tcb.find("Pull Request Alpha") is Some(_) && tcb.find("Pull Request Beta") is Some(_), "Command Bar flips slots to SwitchTab site tiles")
+    debug_assert(tcb.find("Pull Request Alpha") is Some(_) && tcb.find("Pull Request Beta") is Some(_), "Unified palette flips slots to SwitchTab site tiles")
 
-    cb_store.command_bar_field.set("")
+    cb_store.overlay_query_field.set("")
     tcb.draw()
-    // Warm close & reopen via pick_kept then execute a tab switch to verify zero stale cb_syncs closures.
+    // Warm close & reopen via pick_kept then execute a tab switch to verify zero stale closures.
     cb_store.apply_overlay_only(OverlayState::{ open: false, seq: 2, intent: "command", ov_scope: "all", initial_query: "", anchor: PopupRect::empty() })
     tcb.draw()
     cb_store.apply_overlay_only(OverlayState::{ open: true, seq: 3, intent: "command", ov_scope: "all", initial_query: "", anchor: PopupRect::empty() })
     tcb.draw()
-    cb_store.command_bar_field.set("Pull Request Beta")
+    cb_store.overlay_query_field.set("Pull Request Beta")
     tcb.draw()
     cb_calls.clear()
     tcb.act(view::Role::Button, view::Action::Activate, label="Pull Request Beta")
     tcb.draw()
-    debug_assert(cb_calls.contains("activateTab:{\"id\":2002}"), "Command Bar consolidated slot activates fresh tab 2002 after warm reopen")
+    debug_assert(cb_calls.contains("activateTab:{\"id\":2002}"), "Unified palette activates fresh tab 2002 after warm reopen")
 
     cb_store.has_host_dark_mode.set(true)
     cb_store.dark_mode.set(true)
@@ -5056,7 +5046,7 @@ test "Open Loop audit Part 1: warm Command Bar & Tab Search scroll/seq reset, sh
       di += 1
     }
     doc_tabs.write_string("]")
-    let cb_open_json = "{\"windowId\":\"w-cb\",\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-1\",\"darkMode\":false,\"activeTabId\":6000,\"activeUrl\":\"https://docs.example.test/doc/0\",\"sidebarWidth\":0,\"overlay\":{\"open\":true,\"seq\":1,\"intent\":\"command\",\"scope\":\"all\",\"initialQuery\":\"doc\"},\"spaces\":[{\"id\":\"sp-1\",\"name\":\"Work\",\"profileId\":\"Default\"}],\"tabs\":\{doc_tabs.to_string()}}"
+    let cb_open_json = "{\"windowId\":\"w-cb\",\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-1\",\"darkMode\":false,\"activeTabId\":6000,\"activeUrl\":\"https://docs.example.test/doc/0\",\"sidebarWidth\":0,\"overlay\":{\"open\":true,\"seq\":1,\"intent\":\"command\",\"scope\":\"tabs\",\"initialQuery\":\"doc\"},\"spaces\":[{\"id\":\"sp-1\",\"name\":\"Work\",\"profileId\":\"Default\"}],\"tabs\":\{doc_tabs.to_string()}}"
     cb_store.apply_snapshot(parse_snapshot_json(cb_open_json))
     let tcb = ui::Tester::tree(
       fn(root : view::View) -> Unit { build_overlay_view(root, cb_store) },
@@ -5066,33 +5056,33 @@ test "Open Loop audit Part 1: warm Command Bar & Tab Search scroll/seq reset, sh
       fanout_limit=64,
     )
     tcb.run_for(250.0)
-    let first_top_initial = tcb.get(view::Role::Button, label="Doc Match 0").rect.1
+    let first_top_initial = tcb.get(view::Role::Button, label="Switch to Doc Match 0").rect.1
     // Scroll down inside the palette rows list.
     tcb.wheel(400.0, 180.0, 140.0)
     tcb.run_for(160.0)
-    let first_top_scrolled = tcb.get(view::Role::Button, label="Doc Match 0").rect.1
-    debug_assert(first_top_scrolled < first_top_initial - 10.0, "command bar wheel scroll actually shifted first row up")
+    let first_top_scrolled = tcb.get(view::Role::Button, label="Switch to Doc Match 0").rect.1
+    debug_assert(first_top_scrolled < first_top_initial - 10.0, "tab search wheel scroll actually shifted first row up")
     // Close via overlay delta, then reopen with the exact same query `"doc"`.
     cb_store.apply_overlay_only(OverlayState::closed())
     tcb.run_for(120.0)
-    cb_store.apply_overlay_only(OverlayState::{ open: true, seq: 2, intent: "command", ov_scope: "all", initial_query: "doc", anchor: PopupRect::empty() })
+    cb_store.apply_overlay_only(OverlayState::{ open: true, seq: 2, intent: "command", ov_scope: "tabs", initial_query: "doc", anchor: PopupRect::empty() })
     tcb.run_for(250.0)
-    let first_top_reopened = tcb.get(view::Role::Button, label="Doc Match 0").rect.1
+    let first_top_reopened = tcb.get(view::Role::Button, label="Switch to Doc Match 0").rect.1
     debug_assert(
       (first_top_reopened - first_top_initial).abs() < 1.0,
-      "warm-reopened command bar must reset scroll so first row top (\{first_top_reopened}) matches initial (\{first_top_initial})",
+      "warm-reopened tab search must reset scroll so first row top (\{first_top_reopened}) matches initial (\{first_top_initial})",
     )
     // Stay visible, scroll down again, then receive a fresh open seq (host >150ms dedupe path):
     tcb.wheel(400.0, 180.0, 180.0)
     tcb.run_for(180.0)
-    let first_top_scrolled2 = tcb.get(view::Role::Button, label="Doc Match 0").rect.1
+    let first_top_scrolled2 = tcb.get(view::Role::Button, label="Switch to Doc Match 0").rect.1
     debug_assert(first_top_scrolled2 < first_top_initial - 10.0, "second wheel scroll shifted first row up")
-    cb_store.apply_overlay_only(OverlayState::{ open: true, seq: 3, intent: "command", ov_scope: "all", initial_query: "doc", anchor: PopupRect::empty() })
+    cb_store.apply_overlay_only(OverlayState::{ open: true, seq: 3, intent: "command", ov_scope: "tabs", initial_query: "doc", anchor: PopupRect::empty() })
     tcb.run_for(220.0)
-    let first_top_fresh_seq = tcb.get(view::Role::Button, label="Doc Match 0").rect.1
+    let first_top_fresh_seq = tcb.get(view::Role::Button, label="Switch to Doc Match 0").rect.1
     debug_assert(
       (first_top_fresh_seq - first_top_initial).abs() < 1.0,
-      "visible command bar fresh seq must reset scroll so first row top (\{first_top_fresh_seq}) matches initial (\{first_top_initial})",
+      "visible tab search fresh seq must reset scroll so first row top (\{first_top_fresh_seq}) matches initial (\{first_top_initial})",
     )
     debug_assert(tcb.contrast_faults().length() == 0, "command bar reopen light contrast == 0")
     cb_store.has_host_dark_mode.set(true)
@@ -7969,5 +7959,82 @@ test "PR-FAVICON-FULL: chrome-extension, chrome://, port isolation, UTF-8/bracke
     debug_assert(!dl_cleared.contains("fvicon:"), "clear_scope must clear all rendered site PNGs")
     debug_assert(t.find("G") is Some(_) && t.find("飞") is Some(_) && t.find("P") is Some(_) && t.find("\u{FFFD}") is None, "clear_scope falls back cleanly to monograms")
     t.dispose()
+  })
+}
+
+test "Cmd+T Space rows: no substring pollution on ch/sp/wi/it/pa/ac/or/er, explicit Current Space subtitle, local cap <= 5, and OTR guard" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let store = SidebarStore::new(9876, fn(m, p) { calls.push("\{m}:\{p}") }, fn(_, _, _, _) { () })
+    let snap_json = "{\"windowId\":\"sp-q\",\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-personal\",\"activeTabId\":1,\"activeUrl\":\"https://example.com/\",\"topToolbarVisible\":false,\"sidebarWidth\":240,\"profiles\":[{\"id\":\"Default\",\"name\":\"Default\",\"active\":true},{\"id\":\"Profile 1\",\"name\":\"WorkProf\",\"active\":false}],\"spaces\":[{\"id\":\"sp-personal\",\"name\":\"Personal\",\"profileId\":\"Default\"},{\"id\":\"sp-work\",\"name\":\"Work\",\"profileId\":\"Default\"},{\"id\":\"sp-research\",\"name\":\"Research\",\"profileId\":\"Profile 1\"},{\"id\":\"sp-alpha\",\"name\":\"Work Alpha\",\"profileId\":\"Default\"},{\"id\":\"sp-beta\",\"name\":\"Work Beta\",\"profileId\":\"Default\"}],\"tabs\":[{\"id\":1,\"title\":\"Active\",\"url\":\"https://example.com/\",\"spaceId\":\"sp-personal\"},{\"id\":2,\"title\":\"Work Docs 1\",\"url\":\"https://work1.example/\",\"spaceId\":\"sp-work\"},{\"id\":3,\"title\":\"Work Docs 2\",\"url\":\"https://work2.example/\",\"spaceId\":\"sp-work\"},{\"id\":4,\"title\":\"Work Docs 3\",\"url\":\"https://work3.example/\",\"spaceId\":\"sp-work\"}],\"overlay\":{\"open\":true,\"seq\":1,\"intent\":\"newTab\",\"scope\":\"all\",\"initialQuery\":\"\"}}"
+    store.apply_snapshot(parse_snapshot_json(snap_json))
+
+    let count_spaces = fn(q : String) -> Array[proto::OmniSuggestItem] {
+      let (items, _) = ov_build_omnibox_base_for_query(store, q)
+      let out : Array[proto::OmniSuggestItem] = []
+      for it in items {
+        if it.url.starts_with("space:") {
+          out.push(it)
+        }
+      }
+      out
+    }
+
+    // 1. Substrings of "switch space " or mid-word substrings of Space names must produce 0 Space rows.
+    for noisy in ["ch", "sp", "wi", "it", "pa", "ac", "or", "er", "sw", "spa", "itch"] {
+      let sp_rows = count_spaces(noisy)
+      debug_assert(sp_rows.length() == 0, "query '\{noisy}' must produce 0 Space rows, got \{sp_rows.length()}")
+    }
+
+    // 2. Active Space is skipped on non-explicit word-prefix query.
+    debug_assert(count_spaces("pers").length() == 0, "active Space 'Personal' skipped on non-explicit query 'pers'")
+
+    // 3. Explicit "spaces" / "switch space" lists active Space with "Current Space · ..." and inactive with "Switch Space · ...".
+    for explicit in ["space", "spaces", "switch space"] {
+      let sp_rows = count_spaces(explicit)
+      debug_assert(sp_rows.length() >= 3, "explicit query '\{explicit}' lists Spaces (got \{sp_rows.length()})")
+      let mut found_cur = false
+      let mut found_work = false
+      for it in sp_rows {
+        if it.url == "space:sp-personal" {
+          debug_assert(it.subtitle == "Current Space · Default", "active Space subtitle must be 'Current Space · Default', got '\{it.subtitle}'")
+          found_cur = true
+        }
+        if it.url == "space:sp-work" {
+          debug_assert(it.subtitle == "Switch Space · Default", "inactive Space subtitle must be 'Switch Space · Default', got '\{it.subtitle}'")
+          found_work = true
+        }
+      }
+      debug_assert(found_cur && found_work, "explicit query '\{explicit}' includes Personal and Work")
+    }
+
+    // 4. Explicit "switch space work" filters by word prefix.
+    let sw_work = count_spaces("switch space work")
+    debug_assert(sw_work.length() == 3 && sw_work[0].url == "space:sp-work", "switch space work filters to Work Spaces")
+
+    // 5. Non-explicit word-prefix "work": matches inactive Spaces, capped at <= 2 and total local rows <= 5.
+    let (work_all, _) = ov_build_omnibox_base_for_query(store, "work")
+    let work_spaces = count_spaces("work")
+    debug_assert(work_spaces.length() >= 1 && work_spaces.length() <= 2, "non-explicit 'work' caps Space rows <= 2 (got \{work_spaces.length()})")
+    debug_assert(work_all.length() <= 5, "non-explicit local rows capped <= 5 to reserve Chromium slots (got \{work_all.length()})")
+
+    // 6. Executing a matched Space row via Cmd+T invokes showProfileInWindow.
+    let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_overlay_view(root, store) }, w=960.0, h=640.0, theme=lg::ui_theme)
+    t.draw()
+    calls.clear()
+    store.overlay_query_field.focus()
+    store.overlay_query_field.set("switch space research")
+    t.draw()
+    t.key(ui::key_code_down)
+    t.key(ui::key_enter)
+    debug_assert(calls.contains("showProfileInWindow:{\"id\":\"Profile 1\",\"spaceId\":\"sp-research\"}"), "Cmd+T switch space research executes showProfileInWindow, got " + calls.join(","))
+    t.dispose()
+
+    // 7. OTR window never emits Space rows even on explicit "spaces" / "switch space".
+    let otr_json = "{\"windowId\":\"sp-otr\",\"isOffTheRecord\":true,\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-personal\",\"activeTabId\":1,\"activeUrl\":\"https://example.com/\",\"spaces\":[{\"id\":\"sp-personal\",\"name\":\"Personal\",\"profileId\":\"Default\"},{\"id\":\"sp-work\",\"name\":\"Work\",\"profileId\":\"Default\"}],\"overlay\":{\"open\":true,\"seq\":2,\"intent\":\"newTab\",\"scope\":\"all\",\"initialQuery\":\"\"}}"
+    store.apply_snapshot(parse_snapshot_json(otr_json))
+    debug_assert(count_spaces("spaces").length() == 0, "OTR window emits 0 Space rows for 'spaces'")
+    debug_assert(count_spaces("switch space").length() == 0, "OTR window emits 0 Space rows for 'switch space'")
+    debug_assert(count_spaces("work").length() == 0, "OTR window emits 0 Space rows for 'work'")
   })
 }

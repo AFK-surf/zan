@@ -1793,7 +1793,6 @@ fn build_sidebar_context_menu(
                 icon_ink=Some(fn(ic) { zan_menu_mark_ink(zan_menu_hue_ctx.get(ic), lg::is_dark_in(ic)) })) |> ignore
               sidebar_ctx_divider(u)
             })
-            sidebar_menu_item(menu, panel, fn() { "Command Bar" }, fn() { shell_ui::ICON_COMMAND }, open_overlay("command"), keys_by=keys(proto::shortcut_mod_label(mac, "K"))) |> ignore
             sidebar_menu_item(menu, panel, fn() { "New Tab" }, fn() { shell_ui::ICON_PLUS }, open_overlay("newTab"), keys_by=keys(proto::shortcut_mod_label(mac, "T")), a11y_by=Some(fn() { "Open a New Tab" })) |> ignore
             // (a window and a private one, where the host opens them: an older host shows neither)
             // (the two window rows show their shortcuts together, where the longer one keeps its label whole)
