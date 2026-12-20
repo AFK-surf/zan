@@ -6,7 +6,7 @@
  *
  * Security invariants enforced:
  * - P1-1: Single-file Ed25519 signed envelope `latest.json` uploaded LAST in one atomic PUT.
- * - P1-2: Immutable `releases/<ver>/*` objects refuse overwrite (checked via public HEAD first);
+ * - P1-2: Immutable `releases/<ver>/*` objects refuse overwrite (checked via documented GET first);
  *         strictly enforces `newVersion > live latest.version`.
  * - P1-7 & P2: `fromTreeSha256` for prior base versions is verified against prior signed manifests.
  * - P1-3: Runs ONLY inside the isolated `publish-release` job (never in build/npm-ci jobs).
@@ -25,7 +25,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { execFileSync } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { ensureR2BucketIdempotent, fetchR2JsonObject, probeR2Object } from "./r2-state.mjs";
 import { buildAwsS3CpInvocation, buildAwsS3RmInvocation, resolveS3Credentials, shouldUploadViaS3 } from "./r2-s3.mjs";
@@ -79,7 +79,44 @@ function runCapture(cmd, cmdArgs, opts = {}) {
   return execFileSync(cmd, cmdArgs, { encoding: "utf8", stdio: ["ignore", "pipe", "inherit"], ...opts }).trim();
 }
 
+function runAsync(cmd, args, { capture = false, ...options } = {}) {
+  return new Promise((resolve, reject) => {
+    execFile(cmd, args, { encoding: "utf8", maxBuffer: 16 * 1024 * 1024, ...options }, (error, stdout, stderr) => {
+      if (!capture && stdout) process.stdout.write(stdout);
+      if (stderr) process.stderr.write(stderr);
+      if (error) reject(error);
+      else resolve(capture ? stdout.trim() : undefined);
+    });
+  });
+}
+
+// Keep input order. On failure stop dispatching and drain active children before workDir cleanup.
+async function mapLimited(items, limit, fn) {
+  const results = [];
+  let next = 0;
+  let failure;
+  async function worker() {
+    while (next < items.length) {
+      const i = next++;
+      try {
+        results[i] = await fn(items[i]);
+      } catch (error) {
+        failure ??= { error };
+        next = items.length;
+      }
+    }
+  }
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, worker));
+  if (failure) throw failure.error;
+  return results;
+}
+
+const hashes = new Map();
 function sha256AndSize(filePath) {
+  const { dev, ino, size: bytes, mtimeNs, ctimeNs } = fs.statSync(filePath, { bigint: true });
+  const stamp = [dev, ino, bytes, mtimeNs, ctimeNs].join(":");
+  const cached = hashes.get(filePath);
+  if (cached?.stamp === stamp) return cached.info;
   const h = crypto.createHash("sha256");
   const fd = fs.openSync(filePath, "r");
   const buf = Buffer.alloc(1024 * 1024);
@@ -93,7 +130,9 @@ function sha256AndSize(filePath) {
   } finally {
     fs.closeSync(fd);
   }
-  return { sha256: h.digest("hex"), size };
+  const info = { sha256: h.digest("hex"), size };
+  hashes.set(filePath, { stamp, info });
+  return info;
 }
 
 function verifyEnvelopeWithTool(toolBin, envPath, { allowExpired = false } = {}) {
@@ -140,7 +179,7 @@ function ensureR2Bucket() {
 }
 
 async function downloadFile(url, dstPath, expectedSha) {
-  run("curl", [
+  await runAsync("curl", [
     "-fSL",
     "--retry",
     "5",
@@ -162,6 +201,10 @@ async function downloadFile(url, dstPath, expectedSha) {
 }
 
 let s3Credentials = null;
+let credentialsPromise;
+function getS3Credentials() {
+  return credentialsPromise ??= resolveS3Credentials({ env: process.env, apiToken: CF_API_TOKEN, accountId: CF_ACCOUNT_ID });
+}
 
 function s3Target(relKey) {
   return { accountId: CF_ACCOUNT_ID, bucket: R2_BUCKET, relKey, ...s3Credentials, baseEnv: process.env };
@@ -170,11 +213,11 @@ function s3Target(relKey) {
 async function s3PutAndVerify(relKey, localPath, contentType, cacheControl, localInfo) {
   // The preflight covers the four main assets; any other large object (a .zdelta) resolves here.
   if (!s3Credentials) {
-    s3Credentials = await resolveS3Credentials({ env: process.env, apiToken: CF_API_TOKEN, accountId: CF_ACCOUNT_ID });
+    s3Credentials = await getS3Credentials();
   }
   const inv = buildAwsS3CpInvocation({ ...s3Target(relKey), localPath, contentType, cacheControl });
   console.log(`R2 PUT ${R2_BUCKET}/${relKey} via S3 endpoint (${localInfo.size} B)`);
-  run(inv.cmd, inv.args, { env: inv.env });
+  await runAsync(inv.cmd, inv.args, { env: inv.env });
   const probe = await probeR2Object(relKey, r2StateOpts);
   if (!probe.found || probe.sha256 !== localInfo.sha256 || probe.size !== localInfo.size) {
     throw new Error(
@@ -190,7 +233,7 @@ async function s3PutAndVerify(relKey, localPath, contentType, cacheControl, loca
  */
 async function preflightS3Upload() {
   run("aws", ["--version"]);
-  s3Credentials = await resolveS3Credentials({ env: process.env, apiToken: CF_API_TOKEN, accountId: CF_ACCOUNT_ID });
+  s3Credentials = await getS3Credentials();
   console.log(`R2 S3 credentials: ${s3Credentials.source}`);
   const relKey = `_probe/s3-preflight-${version}-${crypto.randomBytes(6).toString("hex")}.txt`;
   const probePath = path.join(workDir, "s3-preflight.txt");
@@ -208,6 +251,7 @@ async function preflightS3Upload() {
   console.log("R2 S3 upload preflight passed.");
 }
 
+let wrangler;
 async function r2Put(relKey, localPath, contentType, cacheControl) {
   if (dryRun) {
     console.log(`[dry-run] R2 PUT ${R2_BUCKET}/${relKey} (${contentType}, ${cacheControl})`);
@@ -218,9 +262,7 @@ async function r2Put(relKey, localPath, contentType, cacheControl) {
     await s3PutAndVerify(relKey, localPath, contentType, cacheControl, localInfo);
     return;
   }
-  run("npx", [
-    "--yes",
-    "wrangler@4",
+  const args = [
     "r2",
     "object",
     "put",
@@ -232,12 +274,17 @@ async function r2Put(relKey, localPath, contentType, cacheControl) {
     "--cache-control",
     cacheControl,
     "--remote",
-  ]);
+  ];
+  // Never run concurrent npx installs. Resolve once on the Linux publisher after bucket setup.
+  if (process.platform === "win32") return run("npx", ["--yes", "wrangler@4", ...args]);
+  wrangler ??= runCapture("npx", ["--yes", "--package=wrangler@4", "-c", "command -v wrangler"]);
+  if (!path.isAbsolute(wrangler)) throw new Error("Expected an absolute Wrangler executable path");
+  await runAsync(wrangler, args);
 }
 
-function extractArchive(toolBin, archivePath, outDir) {
+async function extractArchive(toolBin, archivePath, outDir) {
   fs.mkdirSync(outDir, { recursive: true });
-  run(toolBin, ["extract-archive", "--archive", archivePath, "--out-dir", outDir]);
+  await runAsync(toolBin, ["extract-archive", "--archive", archivePath, "--out-dir", outDir]);
   return outDir;
 }
 
@@ -318,45 +365,57 @@ try {
     }
   }
 
-  // 4. Unpack current release bundles & compute platform-aware canonical treeSha256 (P0-2)
-  const curMacDir = extractArchive(toolBin, macTar, path.join(workDir, "cur-mac"));
-  const curWinDir = extractArchive(toolBin, winZip, path.join(workDir, "cur-win"));
-  const curMacTree = runCapture(toolBin, ["tree-hash", "--platform", "darwin-arm64", "--dir", curMacDir]);
-  const curWinTree = runCapture(toolBin, ["tree-hash", "--platform", "win32-x64", "--dir", curWinDir]);
-  console.log(`Current treeSha256 darwin-arm64: ${curMacTree}`);
-  console.log(`Current treeSha256 win32-x64:    ${curWinTree}`);
-
-  // 5. Ensure target R2 bucket exists, then fetch & cryptographically verify live latest.json directly from R2.
-  ensureR2Bucket();
-  // Fail before the minutes of delta building if an asset needs the S3 path and it is not usable.
-  if (!dryRun && [macDmg, macTar, winExe, winZip].some((f) => shouldUploadViaS3(fs.statSync(f).size))) {
-    await preflightS3Upload();
-  }
-  const prevRes = await fetchR2JsonObject("latest.json", r2StateOpts);
   const prevEnvPath = path.join(workDir, "prev-latest.json");
-  const baseVersions = [];
-  let prevManifest = null;
-  if (prevRes.found) {
-    fs.writeFileSync(prevEnvPath, prevRes.rawText);
-    prevManifest = verifyEnvelopeWithTool(toolBin, prevEnvPath, { allowExpired: true });
-    if (prevManifest && prevManifest.version && prevManifest.version !== version) {
-      baseVersions.push(prevManifest);
-      // Also collect recent ancestors from prior signed manifests (up to maxDeltaBases)
-      const macDeltas = prevManifest.platforms?.["darwin-arm64"]?.deltas || [];
-      for (const d of macDeltas) {
-        if (baseVersions.length >= maxDeltaBases) break;
-        if (d.fromVersion && d.fromVersion !== version && !baseVersions.some((b) => b.version === d.fromVersion)) {
-          const oldRes = await fetchR2JsonObject(`releases/${d.fromVersion}/manifest.json`, r2StateOpts);
-          if (oldRes.found) {
-            const oldPath = path.join(workDir, `old-manifest-${d.fromVersion}.json`);
-            fs.writeFileSync(oldPath, oldRes.rawText);
-            const oldM = verifyEnvelopeWithTool(toolBin, oldPath, { allowExpired: true });
-            if (oldM && oldM.version === d.fromVersion) baseVersions.push(oldM);
+  async function currentTree(platform, archive, dir) {
+    await extractArchive(toolBin, archive, dir);
+    return runAsync(toolBin, ["tree-hash", "--platform", platform, "--dir", dir], { capture: true });
+  }
+
+  async function loadBases() {
+    // 5. Ensure target R2 bucket exists, then fetch & cryptographically verify live latest.json directly from R2.
+    ensureR2Bucket();
+    // Fail before the minutes of delta building if an asset needs the S3 path and it is not usable.
+    if (!dryRun && [macDmg, macTar, winExe, winZip].some((f) => shouldUploadViaS3(fs.statSync(f).size))) {
+      await preflightS3Upload();
+    }
+    const prevRes = await fetchR2JsonObject("latest.json", r2StateOpts);
+    const baseVersions = [];
+    let prevManifest = null;
+    if (prevRes.found) {
+      fs.writeFileSync(prevEnvPath, prevRes.rawText);
+      prevManifest = verifyEnvelopeWithTool(toolBin, prevEnvPath, { allowExpired: true });
+      if (prevManifest && prevManifest.version && prevManifest.version !== version) {
+        baseVersions.push(prevManifest);
+        // Also collect recent ancestors from prior signed manifests (up to maxDeltaBases)
+        const macDeltas = prevManifest.platforms?.["darwin-arm64"]?.deltas || [];
+        for (const d of macDeltas) {
+          if (baseVersions.length >= maxDeltaBases) break;
+          if (d.fromVersion && d.fromVersion !== version && !baseVersions.some((b) => b.version === d.fromVersion)) {
+            const oldRes = await fetchR2JsonObject(`releases/${d.fromVersion}/manifest.json`, r2StateOpts);
+            if (oldRes.found) {
+              const oldPath = path.join(workDir, `old-manifest-${d.fromVersion}.json`);
+              fs.writeFileSync(oldPath, oldRes.rawText);
+              const oldM = verifyEnvelopeWithTool(toolBin, oldPath, { allowExpired: true });
+              if (oldM && oldM.version === d.fromVersion) baseVersions.push(oldM);
+            }
           }
         }
       }
     }
+
+    return baseVersions;
   }
+
+  // 4–5. Overlap two independent archive trees with bucket setup and verified history.
+  const curMacDir = path.join(workDir, "cur-mac");
+  const curWinDir = path.join(workDir, "cur-win");
+  const [curMacTree, curWinTree, baseVersions] = await mapLimited([
+    () => currentTree("darwin-arm64", macTar, curMacDir),
+    () => currentTree("win32-x64", winZip, curWinDir),
+    loadBases,
+  ], 3, (task) => task());
+  console.log(`Current treeSha256 darwin-arm64: ${curMacTree}`);
+  console.log(`Current treeSha256 win32-x64:    ${curWinTree}`);
 
   // Every release ships native binaries, so clients need at least this version's bundle.
   const minBinaryVersion = explicitMinBinaryVersion || version;
@@ -371,6 +430,7 @@ try {
   // A delta across a Chromium engine change costs ~7 min per platform and base (0.3.x -> 0.4.0: three
   // bases took 22 of the job's 25 minutes). Only the newest such base gets one; older installs take
   // the full archive. Same-engine deltas build in seconds and keep all their bases.
+  const jobs = [];
   let crossEngineBases = 0;
   for (const baseM of baseVersions) {
     const baseVer = baseM.version;
@@ -384,55 +444,65 @@ try {
     ]) {
       const basePlat = baseM.platforms?.[platKey];
       if (!basePlat?.archive?.url || !basePlat?.archive?.sha256) continue;
-      console.log(`Building Layer B .zdelta (${platKey}): ${baseVer} -> ${version} ...`);
-      try {
-        const baseArchPath = path.join(workDir, `base-${platKey}-${baseVer}${isMac ? ".tar.gz" : ".zip"}`);
-        await downloadFile(`${PUBLIC_BASE_URL}/${basePlat.archive.url}`, baseArchPath, basePlat.archive.sha256);
-        const baseExtract = extractArchive(toolBin, baseArchPath, path.join(workDir, `base-dir-${platKey}-${baseVer}`));
-        const baseTree = runCapture(toolBin, ["tree-hash", "--platform", platKey, "--dir", baseExtract]);
-        if (basePlat.treeSha256 && baseTree !== basePlat.treeSha256) {
-          console.warn(`Skipping delta for ${platKey} ${baseVer}: extracted treeSha256 mismatch`);
-          continue;
-        }
-        const deltaFileName = `${platKey}-from-${baseVer}.zdelta`;
-        const deltaOut = path.join(workDir, deltaFileName);
-        const stats = JSON.parse(
-          runCapture(toolBin, [
-            "delta",
-            "--old-dir",
-            baseExtract,
-            "--new-dir",
-            curDir,
-            "--platform",
-            platKey,
-            "--from-version",
-            baseVer,
-            "--to-version",
-            version,
-            "--out",
-            deltaOut,
-          ]),
-        );
-        if (stats.DeltaSize < curArchiveInfo.size * DELTA_FALLBACK_RATIO) {
-          const relKey = `releases/${version}/deltas/${deltaFileName}`;
-          targetList.push({
-            fromVersion: baseVer,
-            fromTreeSha256: baseTree,
-            url: relKey,
-            sha256: stats.DeltaSHA256,
-            size: stats.DeltaSize,
-            format: "zdelta-v1",
-          });
-          deltaUploads.push({ relKey, localPath: deltaOut });
-          const pct = ((1 - stats.DeltaSize / curArchiveInfo.size) * 100).toFixed(1);
-          console.log(`  -> ${deltaFileName}: ${stats.DeltaSize} B (${pct}% smaller than full archive)`);
-        } else {
-          console.log(`  -> skipping ${deltaFileName} (${stats.DeltaSize} B >= 80% of full archive)`);
-        }
-      } catch (err) {
-        console.warn(`Delta generation skipped for ${platKey} from ${baseVer}: ${err.message}`);
-      }
+      jobs.push({ platKey, isMac, curDir, curArchiveInfo, targetList, basePlat, baseVer });
     }
+  }
+
+  const patches = await mapLimited(jobs, 2, async (job) => {
+    const { platKey, isMac, curDir, curArchiveInfo, targetList, basePlat, baseVer } = job;
+    console.log(`Building Layer B .zdelta (${platKey}): ${baseVer} -> ${version} ...`);
+    try {
+      const baseArchPath = path.join(workDir, `base-${platKey}-${baseVer}${isMac ? ".tar.gz" : ".zip"}`);
+      await downloadFile(`${PUBLIC_BASE_URL}/${basePlat.archive.url}`, baseArchPath, basePlat.archive.sha256);
+      const baseExtract = await extractArchive(toolBin, baseArchPath, path.join(workDir, `base-dir-${platKey}-${baseVer}`));
+      const baseTree = await runAsync(toolBin, ["tree-hash", "--platform", platKey, "--dir", baseExtract], { capture: true });
+      if (basePlat.treeSha256 && baseTree !== basePlat.treeSha256) {
+        console.warn(`Skipping delta for ${platKey} ${baseVer}: extracted treeSha256 mismatch`);
+        return;
+      }
+      const deltaFileName = `${platKey}-from-${baseVer}.zdelta`;
+      const deltaOut = path.join(workDir, deltaFileName);
+      const stats = JSON.parse(
+        await runAsync(toolBin, [
+          "delta",
+          "--old-dir",
+          baseExtract,
+          "--new-dir",
+          curDir,
+          "--platform",
+          platKey,
+          "--from-version",
+          baseVer,
+          "--to-version",
+          version,
+          "--out",
+          deltaOut,
+        ], { capture: true }),
+      );
+      if (stats.DeltaSize < curArchiveInfo.size * DELTA_FALLBACK_RATIO) {
+        const relKey = `releases/${version}/deltas/${deltaFileName}`;
+        const delta = {
+          fromVersion: baseVer,
+          fromTreeSha256: baseTree,
+          url: relKey,
+          sha256: stats.DeltaSHA256,
+          size: stats.DeltaSize,
+          format: "zdelta-v1",
+        };
+        const pct = ((1 - stats.DeltaSize / curArchiveInfo.size) * 100).toFixed(1);
+        console.log(`  -> ${deltaFileName}: ${stats.DeltaSize} B (${pct}% smaller than full archive)`);
+        return { targetList, delta, upload: { relKey, localPath: deltaOut } };
+      } else {
+        console.log(`  -> skipping ${deltaFileName} (${stats.DeltaSize} B >= 80% of full archive)`);
+      }
+    } catch (err) {
+      console.warn(`Delta generation skipped for ${platKey} from ${baseVer}: ${err.message}`);
+    }
+  });
+  for (const patch of patches) {
+    if (!patch) continue;
+    patch.targetList.push(patch.delta);
+    deltaUploads.push(patch.upload);
   }
 
   // 7. Build & Ed25519-sign single-file manifest envelope (enforces monotonic version > live)
@@ -512,8 +582,11 @@ try {
   const toUpload = [];
   if (!dryRun && !allowOverwriteDev) {
     const localManifest = verifyEnvelopeWithTool(toolBin, signedPath, { allowExpired: false });
-    for (const obj of immutableObjects) {
-      const probe = await probeR2Object(obj.key, { ...r2StateOpts, wantText: !!obj.isManifest });
+    const probes = await mapLimited(immutableObjects, 4, (obj) =>
+      probeR2Object(obj.key, { ...r2StateOpts, wantText: !!obj.isManifest }),
+    );
+    for (const [i, obj] of immutableObjects.entries()) {
+      const probe = probes[i];
       if (!probe.found) {
         toUpload.push(obj);
         continue;
@@ -541,9 +614,9 @@ try {
     toUpload.push(...immutableObjects);
   }
 
-  for (const obj of toUpload) {
+  await mapLimited(toUpload, 3, async (obj) => {
     await r2Put(obj.key, obj.file, obj.ct, "public, max-age=31536000, immutable");
-  }
+  });
 
   // 9. P1-1: Single atomic PUT flipping live latest.json LAST after all immutable assets exist.
   await r2Put("latest.json", latestUploadPath, "application/json; charset=utf-8", "no-cache");
