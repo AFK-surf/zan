@@ -1,12 +1,20 @@
 #ifndef CHROME_BROWSER_UI_ZAN_ZAN_INVAR_LOADER_H_
 #define CHROME_BROWSER_UI_ZAN_ZAN_INVAR_LOADER_H_
 
+#include <atomic>
+#include <memory>
 #include <string_view>
+#include <vector>
 
 #include "base/functional/callback.h"
 #include "base/memory/raw_ptr_exclusion.h"
 #include "base/no_destructor.h"
+#include "base/synchronization/lock.h"
 #include "build/build_config.h"
+#if BUILDFLAG(IS_WIN)
+#include "base/files/file_path.h"
+#include "base/threading/platform_thread.h"
+#endif
 #include "chrome/browser/ui/zan/zan_diag_abi.h"
 #include "chrome/browser/ui/zan/zan_invar_abi.h"
 #include "chrome/browser/ui/zan/zan_texture_embed_policy.h"
@@ -31,6 +39,12 @@ class ZanInvarLoader {
   ZanInvarLoader& operator=(const ZanInvarLoader&) = delete;
 
   bool EnsureLoaded();
+#if BUILDFLAG(IS_WIN)
+  void StartWinPrewarmIfEligible();
+  void ShutdownWinPrewarm();
+  bool ShouldDeferStartupInit() const;
+  void WaitForPrewarmThenRun(base::OnceClosure callback);
+#endif
   void BindDiagnostics(const ZanDiagApi& api);
   bool is_loaded() const { return loaded_; }
 
@@ -131,6 +145,23 @@ class ZanInvarLoader {
   static ZanInvarLoader* Remote();
   bool attempted_ = false;
   bool loaded_ = false;
+#if BUILDFLAG(IS_WIN)
+  class WinPrewarmThreadDelegate;
+  void RunWinPrewarmWorker(const base::FilePath& lib_path);
+  void OnPrewarmWaitComplete();
+  mutable base::Lock prewarm_lock_;
+  std::atomic<bool> prewarm_started_{false};
+  std::atomic<bool> prewarm_finished_{false};
+  bool prewarm_cancel_requested_ = false;
+  base::PlatformThreadHandle prewarm_thread_handle_;
+  std::unique_ptr<WinPrewarmThreadDelegate> prewarm_thread_delegate_;
+  RAW_PTR_EXCLUSION void* prewarm_done_event_ = nullptr;
+  RAW_PTR_EXCLUSION void* prewarm_module_ = nullptr;
+  zan_invar_warm_embed_status_fn prewarm_status_fn_ = nullptr;
+  zan_invar_warm_embed_discard_fn prewarm_discard_fn_ = nullptr;
+  bool prewarm_wait_posted_ = false;
+  std::vector<base::OnceClosure> prewarm_callbacks_;
+#endif
 #if !BUILDFLAG(IS_MAC)
   RAW_PTR_EXCLUSION void* lib_handle_ = nullptr;
 
@@ -212,6 +243,11 @@ class ScopedInvarRootCloak {
   int32_t surface_id_ = -1;
   bool cloaked_ = false;
 };
+
+#if BUILDFLAG(IS_WIN)
+void MaybeStartWinInvarPrewarm();
+void ShutdownWinInvarPrewarm();
+#endif
 
 }  // namespace zan
 

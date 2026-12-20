@@ -335,6 +335,7 @@ source_set("zan") {
     "zan_window_bridge.h",
     "zan_window_group.cc",
     "zan_window_group.h",
+    "zan_win_prewarm_policy.h",
   ]
   public_deps = [
     ":crash_recovery",

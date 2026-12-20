@@ -6,13 +6,19 @@
 #include "base/logging.h"
 #include "base/strings/string_util.h"
 #include <algorithm>
+#include <utility>
 #include "build/build_config.h"
 #include "chrome/browser/ui/zan/zan_switches.h"
 
 #if BUILDFLAG(IS_WIN)
 #include <windows.h>
 
+#include "base/functional/bind.h"
+#include "base/task/sequenced_task_runner.h"
+#include "base/task/thread_pool.h"
+#include "base/threading/platform_thread.h"
 #include "chrome/browser/ui/zan/zan_texture_embed_policy.h"
+#include "chrome/browser/ui/zan/zan_win_prewarm_policy.h"
 #include "content/public/browser/gpu_data_manager.h"
 #include "gpu/config/gpu_info.h"
 #elif !BUILDFLAG(IS_MAC)
@@ -52,6 +58,22 @@ bool ResolveSymbol(void* lib, const char* name, Fn* out) {
 }  // namespace
 #endif
 
+#if BUILDFLAG(IS_WIN)
+class ZanInvarLoader::WinPrewarmThreadDelegate final
+    : public base::PlatformThread::Delegate {
+ public:
+  WinPrewarmThreadDelegate(ZanInvarLoader* loader, base::FilePath lib_path)
+      : loader_(loader), lib_path_(std::move(lib_path)) {}
+  ~WinPrewarmThreadDelegate() override = default;
+
+  void ThreadMain() override { loader_->RunWinPrewarmWorker(lib_path_); }
+
+ private:
+  RAW_PTR_EXCLUSION ZanInvarLoader* loader_;
+  base::FilePath lib_path_;
+};
+#endif
+
 ZanInvarLoader::ZanInvarLoader() = default;
 ZanInvarLoader::~ZanInvarLoader() = default;
 
@@ -60,6 +82,210 @@ ZanInvarLoader* ZanInvarLoader::Get() {
   static base::NoDestructor<ZanInvarLoader> instance;
   return instance.get();
 }
+
+#if BUILDFLAG(IS_WIN)
+void MaybeStartWinInvarPrewarm() {
+  ZanInvarLoader::Get()->StartWinPrewarmIfEligible();
+}
+
+void ShutdownWinInvarPrewarm() {
+  ZanInvarLoader::Get()->ShutdownWinPrewarm();
+}
+
+void ZanInvarLoader::StartWinPrewarmIfEligible() {
+  const base::CommandLine* cmd = base::CommandLine::ForCurrentProcess();
+  if (!cmd) {
+    return;
+  }
+  const WinPrewarmLaunchFlags flags{
+      .is_browser = !cmd->HasSwitch("type"),
+      .disable_zan_shell = cmd->HasSwitch("disable-zan-shell"),
+      .headless = cmd->HasSwitch("headless"),
+      .uninstall = cmd->HasSwitch("uninstall"),
+      .version = cmd->HasSwitch("version"),
+      .dump_dom = cmd->HasSwitch("dump-dom"),
+      .screenshot = cmd->HasSwitch("screenshot"),
+      .print_to_pdf = cmd->HasSwitch("print-to-pdf"),
+      .diagnostics = cmd->HasSwitch("diagnostics"),
+      .pack_extension = cmd->HasSwitch("pack-extension"),
+      .silent_launch = cmd->HasSwitch("silent-launch"),
+      .no_startup_window = cmd->HasSwitch("no-startup-window"),
+  };
+  if (!ShouldStartWinInvarPrewarm(flags)) {
+    return;
+  }
+  // Resolve the DLL path on the main thread before spawning the worker so the
+  // worker never reads CommandLine::switches_ concurrently with Chromium's
+  // CreateFeatureList() mutations.
+  const base::FilePath lib_path = GetInvarLibraryPath();
+  if (lib_path.empty()) {
+    return;
+  }
+  base::AutoLock lock(prewarm_lock_);
+  if (prewarm_started_.load(std::memory_order_relaxed) ||
+      prewarm_cancel_requested_) {
+    return;
+  }
+  HANDLE done_event = ::CreateEventW(nullptr, TRUE, FALSE, nullptr);
+  if (!done_event) {
+    return;
+  }
+  prewarm_done_event_ = static_cast<void*>(done_event);
+  prewarm_started_.store(true, std::memory_order_release);
+  auto delegate = std::make_unique<WinPrewarmThreadDelegate>(this, lib_path);
+  base::PlatformThreadHandle handle;
+  if (!base::PlatformThread::Create(0, delegate.get(), &handle)) {
+    prewarm_finished_.store(true, std::memory_order_release);
+    ::SetEvent(done_event);
+    return;
+  }
+  prewarm_thread_handle_ = handle;
+  prewarm_thread_delegate_ = std::move(delegate);
+}
+
+void ZanInvarLoader::RunWinPrewarmWorker(const base::FilePath& lib_path) {
+  base::PlatformThread::SetName("ZanInvarPrewarm");
+  auto finish = [this]() {
+    prewarm_finished_.store(true, std::memory_order_release);
+    HANDLE done_event = nullptr;
+    {
+      base::AutoLock lock(prewarm_lock_);
+      done_event = static_cast<HANDLE>(prewarm_done_event_);
+    }
+    if (done_event) {
+      ::SetEvent(done_event);
+    }
+  };
+  bool early_cancelled = false;
+  {
+    base::AutoLock lock(prewarm_lock_);
+    early_cancelled = prewarm_cancel_requested_;
+  }
+  if (early_cancelled) {
+    finish();
+    return;
+  }
+  // Intentionally keep the module loaded for process lifetime, matching
+  // EnsureLoaded() so no DLL unload races can occur before ExitProcess.
+  HMODULE mod = ::LoadLibraryW(lib_path.value().c_str());
+  if (!mod) {
+    finish();
+    return;
+  }
+  zan_invar_warm_embed_sync_fn warm_sync_fn = nullptr;
+  zan_invar_warm_embed_status_fn warm_status_fn = nullptr;
+  zan_invar_warm_embed_discard_fn warm_discard_fn = nullptr;
+  ResolveOptionalSymbol(static_cast<void*>(mod), "zan_invar_warm_embed_sync",
+                        &warm_sync_fn);
+  ResolveOptionalSymbol(static_cast<void*>(mod), "zan_invar_warm_embed_status",
+                        &warm_status_fn);
+  ResolveOptionalSymbol(static_cast<void*>(mod), "zan_invar_warm_embed_discard",
+                        &warm_discard_fn);
+  bool cancelled = false;
+  {
+    base::AutoLock lock(prewarm_lock_);
+    prewarm_module_ = static_cast<void*>(mod);
+    prewarm_status_fn_ = warm_status_fn;
+    prewarm_discard_fn_ = warm_discard_fn;
+    cancelled = prewarm_cancel_requested_;
+  }
+  if (!cancelled && warm_sync_fn) {
+    warm_sync_fn();
+  }
+  finish();
+}
+
+void ZanInvarLoader::ShutdownWinPrewarm() {
+  base::PlatformThreadHandle thread_handle;
+  std::unique_ptr<WinPrewarmThreadDelegate> delegate;
+  zan_invar_warm_embed_discard_fn discard_fn = nullptr;
+  {
+    base::AutoLock lock(prewarm_lock_);
+    prewarm_cancel_requested_ = true;
+    discard_fn = prewarm_discard_fn_;
+    thread_handle = prewarm_thread_handle_;
+    prewarm_thread_handle_ = base::PlatformThreadHandle();
+    delegate = std::move(prewarm_thread_delegate_);
+  }
+  if (discard_fn) {
+    discard_fn();
+  }
+  if (!thread_handle.is_null()) {
+    base::PlatformThread::Join(thread_handle);
+  }
+  delegate.reset();
+  zan_invar_warm_embed_discard_fn late_discard_fn = nullptr;
+  {
+    base::AutoLock lock(prewarm_lock_);
+    if (!discard_fn) {
+      late_discard_fn = prewarm_discard_fn_;
+    }
+  }
+  if (late_discard_fn) {
+    late_discard_fn();
+  }
+}
+
+bool ZanInvarLoader::ShouldDeferStartupInit() const {
+  // Coordinates deferred initial sidebar creation with the loader-owned
+  // background prewarm. Direct EnsureLoaded() callers (e.g. restored split
+  // headers) synchronize safely inside mb_render_init() when needed.
+  const bool in_flight = prewarm_started_.load(std::memory_order_acquire) &&
+                         !prewarm_finished_.load(std::memory_order_acquire);
+  if (loaded_ || attempted_ || !in_flight) {
+    return false;
+  }
+  zan_invar_warm_embed_status_fn status_fn = nullptr;
+  {
+    base::AutoLock lock(prewarm_lock_);
+    status_fn = prewarm_status_fn_;
+  }
+  const int32_t status = status_fn ? status_fn() : kWinWarmStatusIdle;
+  return DecideWinDeferredSidebarInit(
+             loaded_ || attempted_, in_flight, status_fn != nullptr, status) ==
+         WinDeferredInitDecision::kDeferUntilPrewarmReady;
+}
+
+void ZanInvarLoader::WaitForPrewarmThenRun(base::OnceClosure callback) {
+  prewarm_callbacks_.push_back(std::move(callback));
+  if (prewarm_wait_posted_) {
+    return;
+  }
+  prewarm_wait_posted_ = true;
+  HANDLE done_event = nullptr;
+  if (!prewarm_finished_.load(std::memory_order_acquire)) {
+    base::AutoLock lock(prewarm_lock_);
+    done_event = static_cast<HANDLE>(prewarm_done_event_);
+  }
+  if (!done_event) {
+    base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
+        FROM_HERE, base::BindOnce(&ZanInvarLoader::OnPrewarmWaitComplete,
+                                  base::Unretained(this)));
+    return;
+  }
+  base::ThreadPool::PostTaskAndReply(
+      FROM_HERE, {base::MayBlock(), base::TaskPriority::USER_BLOCKING},
+      base::BindOnce(
+          [](uintptr_t raw_event) {
+            ::WaitForSingleObject(reinterpret_cast<HANDLE>(raw_event),
+                                  INFINITE);
+          },
+          reinterpret_cast<uintptr_t>(done_event)),
+      base::BindOnce(&ZanInvarLoader::OnPrewarmWaitComplete,
+                     base::Unretained(this)));
+}
+
+void ZanInvarLoader::OnPrewarmWaitComplete() {
+  prewarm_wait_posted_ = false;
+  std::vector<base::OnceClosure> callbacks;
+  callbacks.swap(prewarm_callbacks_);
+  for (auto& cb : callbacks) {
+    if (cb) {
+      std::move(cb).Run();
+    }
+  }
+}
+#endif
 
 bool ZanInvarLoader::EnsureLoaded() {
 #if BUILDFLAG(IS_MAC)

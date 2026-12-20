@@ -77,6 +77,10 @@ extern void mb_embed_inject_wheel(int32_t wid, double x, double y, double dx,
 extern int32_t mb_embed_get_cursor(int32_t wid);
 extern void mb_render_set_preferred_adapter_luid(uint32_t low_part,
                                                  int32_t high_part);
+extern int mb_render_warm_embed_sync(void);
+extern int mb_render_warm_embed_status(void);
+extern int mb_render_warm_embed_wait(void);
+extern void mb_render_warm_embed_discard(void);
 BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID reserved) {
   (void)reserved;
   if (reason == DLL_PROCESS_ATTACH) {
@@ -524,6 +528,22 @@ ZAN_INVAR_EXPORT int32_t zan_invar_get_cursor(int32_t sid) {
 ZAN_INVAR_EXPORT void zan_invar_set_preferred_adapter_luid(uint32_t low_part,
                                                            int32_t high_part) {
   mb_render_set_preferred_adapter_luid(low_part, high_part);
+}
+
+ZAN_INVAR_EXPORT int32_t zan_invar_warm_embed_sync(void) {
+  return (int32_t)mb_render_warm_embed_sync();
+}
+
+ZAN_INVAR_EXPORT int32_t zan_invar_warm_embed_status(void) {
+  return (int32_t)mb_render_warm_embed_status();
+}
+
+ZAN_INVAR_EXPORT int32_t zan_invar_warm_embed_wait(void) {
+  return (int32_t)mb_render_warm_embed_wait();
+}
+
+ZAN_INVAR_EXPORT void zan_invar_warm_embed_discard(void) {
+  mb_render_warm_embed_discard();
 }
 #endif
 
