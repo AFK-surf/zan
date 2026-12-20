@@ -36,6 +36,32 @@ inline constexpr uint32_t kCustomGrainSeed = 0x2F6B3A1Du;
 inline constexpr double kCustomGrainMaxAlpha = 0.5;
 inline constexpr uint8_t kCustomGrainPeakAlpha = 44;
 
+// Translucent Paper overlay policy per platform:
+// - Dark mode (all platforms): 40% black scrim (matching Zen).
+// - Light mode on macOS: clear so native NSVisualEffectView vibrancy shines
+//   directly through unchanged.
+// - Light mode on Windows: subtle Paper gradient tint (alpha 0.35) so Win11
+//   Acrylic over dark wallpapers keeps the 8px top gap bright and avoids a
+//   warm-to-cold jump when docking the Paper flyout, while staying translucent.
+inline constexpr double kWinLightPaperTranslucentAlpha = 0.35;
+inline constexpr uint32_t kDarkPaperTranslucentScrimArgb = 0x66000000u;
+
+enum class TranslucentPaperPaintMode {
+  kClear,
+  kDarkScrim,
+  kPaperGradient,
+};
+
+inline constexpr TranslucentPaperPaintMode ResolveTranslucentPaperPaintMode(
+    bool dark,
+    bool is_windows) noexcept {
+  if (dark) {
+    return TranslucentPaperPaintMode::kDarkScrim;
+  }
+  return is_windows ? TranslucentPaperPaintMode::kPaperGradient
+                    : TranslucentPaperPaintMode::kClear;
+}
+
 struct FrameThemeSpec {
   uint32_t solid_argb = 0xFFECEAE4u;
   std::array<uint32_t, kMaxFrameThemeStops> stops = {0xFFECEAE4u, 0u, 0u};
@@ -45,18 +71,28 @@ struct FrameThemeSpec {
   double grain = 0.0;
   bool translucent = false;
   double alpha = 1.0;
+  double paper_alpha = 0.0;
 
   constexpr bool IsTranslucent() const noexcept { return translucent; }
+  constexpr bool HasPaperOverlay() const noexcept {
+    return !paper && !dark && paper_alpha > 0.0001;
+  }
   constexpr bool IsTextured() const noexcept {
-    return paper || stop_count >= 2 || grain > 0.0001;
+    return paper || stop_count >= 2 || grain > 0.0001 || HasPaperOverlay();
   }
   constexpr bool HasGradient() const noexcept { return paper || stop_count >= 2; }
   constexpr bool HasCustomGrain() const noexcept { return !paper && grain > 0.0001; }
-  constexpr bool operator==(const FrameThemeSpec&) const = default;
+  constexpr bool operator==(const FrameThemeSpec& o) const noexcept {
+    const double d_pa = paper_alpha - o.paper_alpha;
+    return solid_argb == o.solid_argb && stops == o.stops &&
+           stop_count == o.stop_count && paper == o.paper && dark == o.dark &&
+           grain == o.grain && translucent == o.translucent &&
+           alpha == o.alpha && (d_pa < 0.0 ? -d_pa : d_pa) < 1e-4;
+  }
 };
 
 inline constexpr FrameThemeSpec MakeSolidFrameTheme(uint32_t argb) noexcept {
-  return FrameThemeSpec{argb, {argb, 0u, 0u}, 1, false, false, 0.0, false, 1.0};
+  return FrameThemeSpec{argb, {argb, 0u, 0u}, 1, false, false, 0.0, false, 1.0, 0.0};
 }
 
 // The theme a surface reports with `setFrameColor`: its ground color, then up
@@ -69,7 +105,8 @@ inline FrameThemeSpec MakeFrameThemeSpec(int r,
                                          double grain,
                                          const std::vector<int>& stops,
                                          bool translucent = false,
-                                         double alpha = 1.0) {
+                                         double alpha = 1.0,
+                                         double paper_alpha = 0.0) {
   const auto channel = [](int v) {
     return static_cast<uint32_t>(std::clamp(v, 0, 255));
   };
@@ -80,6 +117,9 @@ inline FrameThemeSpec MakeFrameThemeSpec(int r,
   spec.grain = std::clamp(grain, 0.0, 1.0);
   spec.translucent = translucent;
   spec.alpha = std::clamp(alpha, 0.0, 1.0);
+  spec.paper_alpha = (spec.translucent && !spec.paper && !spec.dark)
+                         ? std::clamp(paper_alpha, 0.0, 1.0)
+                         : 0.0;
   uint8_t count = 0;
   for (int rgb : stops) {
     if (count >= kMaxFrameThemeStops) {
@@ -95,6 +135,38 @@ inline FrameThemeSpec MakeFrameThemeSpec(int r,
 
 inline constexpr double Clamp01(double v) noexcept {
   return v <= 0.0 ? 0.0 : (v >= 1.0 ? 1.0 : v);
+}
+
+// Opacity of the Windows light-mode Paper gradient tint overlaid on Win11
+// Acrylic: 0 on non-Windows, dark mode, or opaque themes; 0.35 on pure Paper;
+// and 0.35 * paper_alpha during light translucent Space<->Paper crossfades so
+// crossing the 0.999 / 0.001 thresholds stays continuous.
+inline constexpr double ResolveTranslucentPaperOverlayAlpha(
+    const FrameThemeSpec& spec,
+    bool is_windows) noexcept {
+  if (!is_windows || !spec.IsTranslucent() || spec.dark) {
+    return 0.0;
+  }
+  if (spec.paper) {
+    return kWinLightPaperTranslucentAlpha;
+  }
+  if (!spec.HasPaperOverlay()) {
+    return 0.0;
+  }
+  return kWinLightPaperTranslucentAlpha * Clamp01(spec.paper_alpha);
+}
+
+// Opacity of the Paper gradient + grain overlay on an opaque surface that
+// forced `translucent = false` (e.g. ZanCompactTopbarView and ZanBarCardCutout)
+// during a light translucent Space<->Paper swipe: blends smoothly over the
+// already-opaque custom fill so crossing 0.999 / 0.001 stays continuous with
+// final pixel alpha strictly 1.0.
+inline constexpr double ResolveOpaquePaperOverlayAlpha(
+    const FrameThemeSpec& spec) noexcept {
+  if (spec.IsTranslucent() || !spec.HasPaperOverlay()) {
+    return 0.0;
+  }
+  return Clamp01(spec.paper_alpha);
 }
 inline constexpr uint8_t ArgbA(uint32_t c) noexcept { return static_cast<uint8_t>((c >> 24) & 0xFFu); }
 inline constexpr uint8_t ArgbR(uint32_t c) noexcept { return static_cast<uint8_t>((c >> 16) & 0xFFu); }

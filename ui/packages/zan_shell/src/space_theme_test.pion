@@ -546,5 +546,26 @@ test "windowTranslucent: docked sidebar/NTP/TopToolbar stay clear, flyout and Pr
     let light_mid = shell_ui::shell_frame_theme_payload_blended(
       [0x3A58C8FFL], 0.5, false, 0.0, translucent=true, alpha=0.45)
     debug_assert(light_mid.contains("\"alpha\":0.225"), "light Paper<->Tinted midpoint alpha fades toward 0.0: \{light_mid}")
+    debug_assert(light_mid.contains("\"paperAlpha\":0.5"), "light Paper<->Tinted midpoint emits paperAlpha: \{light_mid}")
+
+    // 8. Light Paper <-> Tinted bidirectional cross-threshold paperAlpha contract:
+    //    intermediate (0.002 / 0.5 / 0.998) emits paperAlpha; endpoints (<=0.001 / >=0.999),
+    //    dark translucent, and opaque payloads omit paperAlpha byte-identically.
+    let light_lo = shell_ui::shell_frame_theme_payload_blended(
+      [0x3A58C8FFL], 0.002, false, 0.0, translucent=true, alpha=0.45)
+    debug_assert(light_lo.contains("\"paperAlpha\":0.002"), "0.002 emits paperAlpha: \{light_lo}")
+    let light_hi = shell_ui::shell_frame_theme_payload_blended(
+      [0x3A58C8FFL], 0.998, false, 0.0, translucent=true, alpha=0.45)
+    debug_assert(light_hi.contains("\"paperAlpha\":0.998"), "0.998 emits paperAlpha: \{light_hi}")
+    let light_at_tinted = shell_ui::shell_frame_theme_payload_blended(
+      [0x3A58C8FFL], 0.001, false, 0.0, translucent=true, alpha=0.45)
+    debug_assert(!light_at_tinted.contains("paperAlpha"), "<=0.001 omits paperAlpha: \{light_at_tinted}")
+    let light_at_paper = shell_ui::shell_frame_theme_payload_blended(
+      [0x3A58C8FFL], 0.999, false, 0.0, translucent=true, alpha=0.45)
+    debug_assert(!light_at_paper.contains("paperAlpha"), ">=0.999 omits paperAlpha: \{light_at_paper}")
+    debug_assert(!dark_mid.contains("paperAlpha"), "dark translucent omits paperAlpha: \{dark_mid}")
+    let opaque_mid = shell_ui::shell_frame_theme_payload_blended(
+      [0x3A58C8FFL], 0.5, false, 0.0, translucent=false, alpha=1.0)
+    debug_assert(!opaque_mid.contains("paperAlpha"), "opaque omits paperAlpha: \{opaque_mid}")
   })
 }

@@ -1696,6 +1696,48 @@ void TestBarCardCutout() {
           "Same 0 1px 6px card shadow as the card's own tiles");
   }
 
+  // 1b. Single-stop solid (no grain & fading initial grain) Space <-> light
+  // Paper swipe on forced-opaque bar cutout: both left & right tiles must keep
+  // dispatching PaintZanFrameTheme across 0.002..0.999 (never falling back to
+  // flat DrawColor) and SchedulePaintIfTextured must repaint on geometry shift.
+  for (double init_grain : {0.0, 0.4}) {
+    for (double pa : {0.001, 0.002, 0.500, 0.994, 0.996, 0.998, 0.999,
+                      0.998, 0.996, 0.994, 0.500, 0.002, 0.001}) {
+      const bool is_paper = pa >= 0.999;
+      const double eff_pa = (pa <= 0.001 || pa >= 0.999) ? 0.0 : pa;
+      const double raw_grain = is_paper ? 0.0 : init_grain * (1.0 - pa);
+      const double quant_grain = std::round(raw_grain * 1000.0) / 1000.0;
+      zan::FrameThemeSpec theme = zan::MakeFrameThemeSpec(
+          0xEB, 0xEB, 0xEB, is_paper, false, quant_grain, {0xEBEBEB},
+          /*translucent=*/true, 0.45 * (1.0 - pa), eff_pa);
+      // Mirror ZanCompactTopbarView::UpdateAppearance forcing opaque for cutout.
+      theme.translucent = false;
+      cutout->Sync(0xFFEBEBEBu, theme);
+      const int before_calls = zan::g_paint_frame_theme_calls;
+      for (views::View* piece : {left, right}) {
+        gfx::Canvas c;
+        check(piece->GetVisible(), "Cutout tile visible during Space<->Paper swipe");
+        piece->OnPaint(&c);
+        check(c.ops().size() == 3, "Cutout tile paints clip + fill + shadow");
+      }
+      const bool expect_themed = is_paper || eff_pa > 0.0001 || quant_grain > 0.0001;
+      check((zan::g_paint_frame_theme_calls - before_calls) == (expect_themed ? 2 : 0),
+            "Both left & right cutout tiles dispatch PaintZanFrameTheme whenever "
+            "Paper overlay or grain is active (zero flat DrawColor jump)");
+      if (eff_pa == 0.998 && init_grain == 0.0) {
+        // Verify SchedulePaintIfTextured repaints when window geometry changes.
+        const int before_paint = right->paint_count_;
+        w.LayOutCard(1440, true);
+        w.LayOutFrame(1440, 240);
+        check(right->paint_count_ > before_paint,
+              "SchedulePaintIfTextured repaints solid+paperOverlay cutout on geometry move");
+        w.LayOutCard(1280, true);
+        w.LayOutFrame(1280, 240);
+      }
+    }
+  }
+  cutout->Sync(kSpaceBg);
+
   // 2. Unchanged Sync does not repaint; a Space colour change does, with the
   // denser shadow on a dark frame.
   const int paints = left->paint_count_;
@@ -2585,6 +2627,15 @@ def run_mcv_v4_helper_probe(compiler: str, tmp_path: pathlib.Path):
     start = js.index("namespace {\n#if defined(USE_AURA)\nconstexpr bool kZanUseAuraCornerMask = true;")
     end = js.index("\n\nMultiContentsView::MultiContentsView(", start)
     helpers_cpp = js[start:end]
+    layout_start = js.index(
+        "const bool has_solid =",
+        js.index("zan_state && zan_state->frame_backdrop)"),
+    )
+    layout_end = js.index(
+        "layouts.child_layouts.emplace_back(zan_state->frame_backdrop",
+        layout_start,
+    )
+    layout_backdrop_cpp = js[layout_start:layout_end]
 
     probe_src = f"""
 #define USE_AURA 1
@@ -3126,6 +3177,51 @@ int main() {{
   sync_now(false, true);
   check(frame_backdrop_storage.paint_calls > paints_before,
         "Textured ZanFrameBackdropView schedules repaint on layout/bounds sync");
+
+  // 11b. SyncZanInsetFrameVisuals (want_backdrop) and CalculateProposedLayout
+  //      (show_backdrop) MUST agree on frame_backdrop visibility across
+  //      translucent light Space<->Paper swipes and opaque themes.
+  {{
+    auto eval_proposed_backdrop = [&]() -> bool {{
+      auto* browser_view_ = &bv;
+      auto* background_view_ = &bg;
+      const bool show_background = IsZanInsetActive(&bv);
+{layout_backdrop_cpp}
+      return show_backdrop;
+    }};
+    // Translucent single-stop light Space <-> Paper bidirectional swipe:
+    // BrowserView owns the translucent backdrop, so MultiContentsView's
+    // frame_backdrop MUST stay hidden in both Sync and ProposedLayout.
+    for (double pa : {{0.0, 0.002, 0.500, 0.998, 0.999, 0.998, 0.002, 0.0}}) {{
+      const bool is_paper = pa >= 0.999;
+      zan::g_space_theme = zan::MakeFrameThemeSpec(
+          236, 234, 228, is_paper, false, 0.0, {{0xECEAE4}}, true,
+          is_paper ? 0.45 : 0.45 * (1.0 - pa), is_paper ? 0.0 : pa);
+      sync_now(false, false);
+      const bool proposed = eval_proposed_backdrop();
+      check(!proposed && !frame_backdrop_storage.GetVisible(),
+            "Translucent light Space/Paper swipe keeps frame_backdrop hidden in both layout and sync");
+    }}
+    // Opaque textured (2-stop gradient) and opaque pure Paper: both MUST show.
+    zan::g_space_theme = zan::MakeFrameThemeSpec(
+        236, 234, 228, false, false, 0.0, {{0xECEAE4, 0xD9D5CC}}, false,
+        1.0, 0.0);
+    sync_now(false, false);
+    check(eval_proposed_backdrop() && frame_backdrop_storage.GetVisible(),
+          "Opaque textured theme shows frame_backdrop in both layout and sync");
+
+    zan::g_space_theme = paper_theme;
+    sync_now(false, false);
+    check(eval_proposed_backdrop() && frame_backdrop_storage.GetVisible(),
+          "Opaque Paper theme shows frame_backdrop in both layout and sync");
+
+    // Opaque untextured single-stop solid: both MUST hide.
+    zan::g_space_theme = zan::MakeSolidFrameTheme(0xFFECEAE4u);
+    sync_now(false, false);
+    check(!eval_proposed_backdrop() && !frame_backdrop_storage.GetVisible(),
+          "Opaque untextured solid theme keeps frame_backdrop hidden in both layout and sync");
+  }}
+
   zan::g_space_theme = std::nullopt;
   bg.layer()->textured = true;
 

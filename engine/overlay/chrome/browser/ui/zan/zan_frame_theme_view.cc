@@ -6,6 +6,7 @@
 #include <vector>
 
 #include "base/no_destructor.h"
+#include "build/build_config.h"
 #include "cc/paint/paint_canvas.h"
 #include "cc/paint/paint_flags.h"
 #include "cc/paint/paint_image.h"
@@ -195,18 +196,11 @@ void PaintZanFrameTheme(gfx::Canvas* canvas,
       static_cast<SkScalar>(paint_rect.width()),
       static_cast<SkScalar>(paint_rect.height()));
 
-  // Translucent Paper lets the native OS backdrop (macOS vibrancy / Win11
-  // Acrylic) shine directly through: clear in light mode, 40% black scrim in
-  // dark mode (matching Zen).
-  if (spec.IsTranslucent() && spec.paper) {
-    if (spec.dark) {
-      cc::PaintFlags flags;
-      flags.setStyle(cc::PaintFlags::kFill_Style);
-      flags.setColor(SkColorSetARGB(0x66, 0, 0, 0));
-      sk_canvas->drawRect(dst_rect, flags);
-    }
-    return;
-  }
+#if BUILDFLAG(IS_WIN)
+  constexpr bool kIsWindowsFrameTheme = true;
+#else
+  constexpr bool kIsWindowsFrameTheme = false;
+#endif
 
   const float win_w = static_cast<float>(
       std::max(1, window_size.width() > 0 ? window_size.width()
@@ -216,6 +210,48 @@ void PaintZanFrameTheme(gfx::Canvas* canvas,
                                            : paint_rect.height()));
 
   FrameThemeImageCache& cache = FrameThemeImageCache::Get();
+  const auto paint_light_paper_overlay = [&](float overlay_alpha) {
+    if (overlay_alpha <= 0.0f) {
+      return;
+    }
+    SkMatrix grad_matrix;
+    grad_matrix.setScaleTranslate(
+        win_w / static_cast<float>(kFrameThemeGradientWidth),
+        win_h / static_cast<float>(kFrameThemeGradientHeight),
+        static_cast<float>(-origin_in_window.x()),
+        static_cast<float>(-origin_in_window.y()));
+    cc::PaintFlags flags;
+    flags.setStyle(cc::PaintFlags::kFill_Style);
+    flags.setFilterQuality(cc::PaintFlags::FilterQuality::kLow);
+    flags.setAlphaf(overlay_alpha);
+    flags.setShader(cc::PaintShader::MakeImage(
+        cache.GetPaperGradient(false), SkTileMode::kClamp, SkTileMode::kClamp,
+        &grad_matrix));
+    sk_canvas->drawRect(dst_rect, flags);
+  };
+
+  // Translucent Paper lets the native OS backdrop shine through: clear on
+  // macOS light vibrancy, subtle Paper gradient tint on Windows 11 light
+  // Acrylic (preventing dark-wallpaper 8px top seam and warm-to-cold dock
+  // jump), and 40% black scrim in dark mode (matching Zen).
+  if (spec.IsTranslucent() && spec.paper) {
+    switch (ResolveTranslucentPaperPaintMode(spec.dark, kIsWindowsFrameTheme)) {
+      case TranslucentPaperPaintMode::kClear:
+        return;
+      case TranslucentPaperPaintMode::kDarkScrim: {
+        cc::PaintFlags flags;
+        flags.setStyle(cc::PaintFlags::kFill_Style);
+        flags.setColor(static_cast<SkColor>(kDarkPaperTranslucentScrimArgb));
+        sk_canvas->drawRect(dst_rect, flags);
+        return;
+      }
+      case TranslucentPaperPaintMode::kPaperGradient:
+        paint_light_paper_overlay(static_cast<float>(
+            ResolveTranslucentPaperOverlayAlpha(spec, kIsWindowsFrameTheme)));
+        return;
+    }
+  }
+
   const float base_alpha =
       spec.IsTranslucent() ? static_cast<float>(Clamp01(spec.alpha)) : 1.0f;
 
@@ -280,6 +316,41 @@ void PaintZanFrameTheme(gfx::Canvas* canvas,
         static_cast<float>(Clamp01(spec.grain) * kCustomGrainMaxAlpha));
     grain_flags.setShader(cc::PaintShader::MakeImage(
         cache.GetCustomGrain(), SkTileMode::kRepeat, SkTileMode::kRepeat,
+        &grain_matrix));
+    sk_canvas->drawRect(dst_rect, grain_flags);
+  }
+
+  // 3. Crossfade the Paper overlay during light Space<->Paper swipes so
+  //    crossing 0.999 / 0.001 has no jump:
+  //    - Translucent frame on Windows: subtle Paper gradient tint (0.35 * pa).
+  //    - Forced-opaque surfaces (ZanCompactTopbarView / ZanBarCardCutout):
+  //      full Paper gradient + grain over the 100%-opaque base fill (final
+  //      pixel alpha stays strictly 1.0).
+  if (spec.IsTranslucent()) {
+    if constexpr (kIsWindowsFrameTheme) {
+      const double overlay_alpha =
+          ResolveTranslucentPaperOverlayAlpha(spec, kIsWindowsFrameTheme);
+      if (overlay_alpha > 0.0) {
+        paint_light_paper_overlay(static_cast<float>(overlay_alpha));
+      }
+    }
+  } else if (const double opaque_paper_alpha =
+                 ResolveOpaquePaperOverlayAlpha(spec);
+             opaque_paper_alpha > 0.0) {
+    const float pa = static_cast<float>(opaque_paper_alpha);
+    paint_light_paper_overlay(pa);
+    const float scale =
+        static_cast<float>(kPaperGrainTileDip / kPaperGrainPixels);
+    SkMatrix grain_matrix;
+    grain_matrix.setScaleTranslate(scale, scale,
+                                   static_cast<float>(-origin_in_window.x()),
+                                   static_cast<float>(-origin_in_window.y()));
+    cc::PaintFlags grain_flags;
+    grain_flags.setStyle(cc::PaintFlags::kFill_Style);
+    grain_flags.setFilterQuality(cc::PaintFlags::FilterQuality::kLow);
+    grain_flags.setAlphaf(pa);
+    grain_flags.setShader(cc::PaintShader::MakeImage(
+        cache.GetPaperGrain(), SkTileMode::kRepeat, SkTileMode::kRepeat,
         &grain_matrix));
     sk_canvas->drawRect(dst_rect, grain_flags);
   }
