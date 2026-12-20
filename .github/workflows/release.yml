@@ -585,12 +585,18 @@ jobs:
           Write-Host "Installing $setup silently to $installDir ..."
           $p = Start-Process -FilePath $setup -ArgumentList "/S" -Wait -PassThru -NoNewWindow
           if ($p.ExitCode -ne 0) { throw "Setup.exe failed with exit code $($p.ExitCode)" }
-          foreach ($rel in @("Application\chrome.exe", "Application\zan_invar_shell.dll", "Application\zan-version.json", "ZanLauncher.exe", ".zan-installed", "Uninstall.exe")) {
+          # Machine installs are versioned side by side: app-<version>\ plus the root current.json pointer.
+          $appDir = "app-$($env:ZAN_VERSION)"
+          foreach ($rel in @("$appDir\chrome.exe", "$appDir\zan_invar_shell.dll", "$appDir\zan-version.json", "$appDir\zan-updater.exe", "ZanLauncher.exe", "zan-updater.exe", ".zan-installed", "Uninstall.exe", "current.json")) {
             $full = Join-Path $installDir $rel
             if (-not (Test-Path $full)) { throw "Missing expected installed file: $full" }
           }
-          if (Test-Path (Join-Path $installDir "Application\zan-shell")) {
-            throw "Unexpected legacy zan-shell directory found in native GPU package"
+          $active = (Get-Content (Join-Path $installDir "current.json") -Raw | ConvertFrom-Json).appDir
+          if ($active -ne $appDir) { throw "current.json appDir mismatch: got '$active', want '$appDir'" }
+          foreach ($legacy in @("$appDir\zan-shell", "Application\zan-shell")) {
+            if (Test-Path (Join-Path $installDir $legacy)) {
+              throw "Unexpected legacy zan-shell directory found in native GPU package: $legacy"
+            }
           }
           $dispVer = Get-ItemPropertyValue "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\Zan" "DisplayVersion"
           if ($dispVer -ne $env:ZAN_VERSION) {
@@ -610,10 +616,11 @@ jobs:
             "${INSTALL_DIR}" \
             "${INSTALL_DIR}/Uninstall.exe" \
             "${INSTALL_DIR}/ZanLauncher.exe" \
-            "${INSTALL_DIR}/Application/chrome.exe" \
-            "${INSTALL_DIR}/Application/chrome.dll" \
-            "${INSTALL_DIR}/Application/zan_invar_shell.dll" \
-            "${INSTALL_DIR}/Application/zan-updater.exe"
+            "${INSTALL_DIR}/zan-updater.exe" \
+            "${INSTALL_DIR}/app-${ZAN_VERSION}/chrome.exe" \
+            "${INSTALL_DIR}/app-${ZAN_VERSION}/chrome.dll" \
+            "${INSTALL_DIR}/app-${ZAN_VERSION}/zan_invar_shell.dll" \
+            "${INSTALL_DIR}/app-${ZAN_VERSION}/zan-updater.exe"
 
       - name: Verify silent PF64 uninstall
         shell: pwsh
