@@ -846,3 +846,205 @@ test("formatReuseDiskCommand preserves all non-default invocation options and cl
   });
   assert.ok(res.auditText.includes(`reuse: ${cmd}`), `expected gcp-audit.txt to contain full reuse command:\n${res.auditText}`);
 });
+
+test("gcp-win-release supports --gn-profile release and --upload-symbols (offline parsing, bash -n, dry-run, fail-fast without token leak)", async () => {
+  const defaults = parseReleaseArgs([], { repoDir });
+  assert.equal(defaults.gnProfile, "default");
+  assert.equal(defaults.uploadSymbols, false);
+
+  const relOpts = parseReleaseArgs(["--gn-profile", "release", "--upload-symbols", "--dry-run", "--run-id", "sym-1"], {
+    repoDir,
+  });
+  assert.equal(relOpts.gnProfile, "release");
+  assert.equal(relOpts.uploadSymbols, true);
+
+  assert.throws(
+    () => parseReleaseArgs(["--gn-profile", "bogus"], { repoDir }),
+    /Unsupported --gn-profile "bogus"/,
+  );
+
+  const reuseCmd = formatReuseDiskCommand(relOpts, "zan-win-sym-1-boot");
+  assert.ok(reuseCmd.includes("--gn-profile release"));
+  assert.ok(reuseCmd.includes("--upload-symbols"));
+
+  const surface = readPatchSurface(repoDir);
+  const secretTok = "sntrys_super_secret_win_token_999";
+  const rendered = renderVmStartupScript({
+    gcsBucket: "zan-build-afk-internal",
+    gcsPrefix: "win-release",
+    chromiumVersion: "161.0.9999.1",
+    expectedChromiumCommit: "a".repeat(40),
+    zanOwnedDirs: surface.zanOwnedDirs,
+    upstreamDirAdditions: surface.upstreamDirAdditions,
+    gnProfile: "release",
+    uploadSymbols: true,
+  });
+  validateBashSyntax(rendered);
+  assert.ok(rendered.includes('--profile "release" --force'));
+  assert.ok(rendered.includes('phase "package_host_symbols"'));
+  assert.ok(
+    rendered.indexOf('OK="true"') < rendered.indexOf('phase "package_host_symbols"'),
+    "VM startup script must set OK=true right after host.zip upload so optional symbol packaging cannot fail the build",
+  );
+  assert.ok(rendered.includes("chrome.dll.pdb chrome.exe.pdb chrome_elf.dll.pdb"));
+  assert.ok(rendered.includes("host-symbols.tar.gz"));
+  assert.equal(rendered.includes("sentry-token"), false, "VM script must never fetch or handle Sentry tokens");
+  assert.equal(rendered.includes("sentry-cli"), false, "VM script must not run sentry-cli; upload runs locally");
+  assert.equal(rendered.includes("SENTRY_AUTH_TOKEN"), false, "VM script must never reference SENTRY_AUTH_TOKEN");
+  assert.equal(rendered.includes(secretTok), false, "startup script must never embed SENTRY_AUTH_TOKEN");
+
+  // Dry-run succeeds with --gn-profile release and --upload-symbols without invoking gcloud or leaking secrets.
+  const dryLogs = [];
+  const dryRes = await runWinRelease(relOpts, {
+    run: (cmd, args, runOpts) => {
+      if (cmd === "gcloud") throw new Error("gcloud must not be invoked during --dry-run");
+      if (cmd === "git" && args.includes("--porcelain")) return "";
+      if (cmd === "git" && args.includes("rev-parse")) return `${"1".repeat(40)}\n`;
+      return execFileSync(cmd, args, runOpts);
+    },
+    log: (m) => dryLogs.push(m),
+    env: { SENTRY_AUTH_TOKEN: secretTok, SENTRY_ORG: "afk-surf", SENTRY_PROJECT: "zan" },
+  });
+  assert.equal(dryRes.dryRun, true);
+  assert.equal(dryRes.plan.gnProfile, "release");
+  assert.equal(dryRes.plan.uploadSymbols, true);
+  assert.equal(dryRes.startupScript.includes(secretTok), false);
+  assert.equal(dryLogs.join("\n").includes(secretTok), false);
+
+  // Non-dry-run with --upload-symbols fails fast before GCP when Sentry env vars are missing.
+  const liveOpts = parseReleaseArgs(["--gn-profile", "release", "--upload-symbols", "--run-id", "sym-2"], {
+    repoDir,
+  });
+  const failFastRun = (cmd, args, runOpts) => {
+    if (cmd === "gcloud") throw new Error("gcloud must not be called on fail-fast");
+    if (cmd === "git" && args.includes("--porcelain")) return "";
+    if (cmd === "git" && args.includes("rev-parse")) return `${"1".repeat(40)}\n`;
+    return execFileSync(cmd, args, runOpts);
+  };
+  await assert.rejects(
+    () => runWinRelease(liveOpts, { run: failFastRun, log: () => {}, env: { SENTRY_ORG: "afk-surf" } }),
+    /--upload-symbols requires SENTRY_AUTH_TOKEN, SENTRY_PROJECT/,
+  );
+});
+
+test("runWinRelease still publishes valid host.zip & manifest when optional host-symbols.tar.gz is corrupted, without leaking SENTRY_AUTH_TOKEN", async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "zan-gcp-corrupt-sym-test-"));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+
+  const outDir = path.join(tmp, "out");
+  const opts = parseReleaseArgs(
+    ["--ref", "HEAD", "--run-id", "corruptsym-1", "--out-dir", outDir, "--gn-profile", "release", "--upload-symbols"],
+    { repoDir },
+  );
+
+  // Build a valid minimal Windows host.zip matching verify-host-artifacts / finalizeWinHostArtifacts.
+  const hostStage = path.join(tmp, "host-stage", "zan-host-win32-x64");
+  fs.mkdirSync(path.join(hostStage, "locales"), { recursive: true });
+  for (const fn of ["chrome.exe", "chrome.dll", "chrome_elf.dll", "icudtl.dat", "resources.pak", "snapshot_blob.bin"]) {
+    fs.writeFileSync(path.join(hostStage, fn), `fake-${fn}`);
+  }
+  fs.writeFileSync(path.join(hostStage, "locales", "en-US.pak"), "Customize Zan");
+  fs.writeFileSync(path.join(hostStage, `${opts.chromiumVersion}.manifest`), "<assembly/>");
+
+  const sampleZip = path.join(tmp, "sample-host.zip");
+  execFileSync("python3", [
+    "-c",
+    `import os, sys, zipfile
+root, out = sys.argv[1], sys.argv[2]
+with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as zf:
+  for dp, _, fns in os.walk(root):
+    for fn in sorted(fns):
+      fp = os.path.join(dp, fn)
+      rel = os.path.relpath(fp, os.path.dirname(root)).replace("\\\\", "/")
+      zf.write(fp, rel)`,
+    hostStage,
+    sampleZip,
+  ]);
+  const sampleSha = execFileSync("shasum", ["-a", "256", sampleZip], { encoding: "utf8" }).split(/\s+/)[0];
+  const sampleBytes = fs.statSync(sampleZip).size;
+  const secretTok = "sntrys_corrupt_sym_secret_token_42";
+  const logs = [];
+  const childEnvs = [];
+
+  const headSha = execFileSync("git", ["-C", repoDir, "rev-parse", "HEAD"], { encoding: "utf8" }).trim();
+  const mockRun = (cmd, args, runOpts) => {
+    if (cmd !== "sentry-cli" && runOpts?.env) {
+      childEnvs.push({ cmd, hasToken: "SENTRY_AUTH_TOKEN" in runOpts.env });
+    }
+    if (cmd === "git" && args.includes("--porcelain")) return "";
+    if (cmd === "git" && args.includes("rev-parse")) return `${headSha}\n`;
+    if (cmd === "git" && args.includes("archive")) {
+      fs.writeFileSync(args[args.indexOf("-o") + 1], "fake-tar-gz");
+      return "";
+    }
+    if (cmd === "bash" && args[0] === "-n") return execFileSync(cmd, args, runOpts);
+    if (cmd === "tar") {
+      // Simulate real tar failing on corrupted host-symbols.tar.gz while echoing the token to verify redaction.
+      const err = new Error(`tar failed for corrupted archive (${secretTok})`);
+      err.stderr = `gzip: stdin: not in gzip format (${secretTok})`;
+      throw err;
+    }
+    if (cmd === "python3" && args[0] === "-c") {
+      return execFileSync(cmd, args, runOpts);
+    }
+    if (cmd.endsWith("zan-release-tool") || args[0] === "tree-hash") {
+      return `${"a".repeat(64)}\n`;
+    }
+    if (cmd === "gcloud") {
+      if (args[0] === "compute" && args[1] === "disks" && args[2] === "describe") return "READY\n";
+      if (args[0] === "storage" && args[1] === "ls") return "gs://bucket/ok\n";
+      if (args[0] === "storage" && args[1] === "cp" && args[2].endsWith("/RESULT.json")) {
+        fs.writeFileSync(
+          args[3],
+          JSON.stringify({
+            runId: "corruptsym-1",
+            ok: true,
+            phase: "complete",
+            hostSha256: sampleSha,
+            hostBytes: sampleBytes,
+          }),
+        );
+        return "";
+      }
+      if (args[0] === "storage" && args[1] === "cp" && args[2].endsWith("/host.zip")) {
+        fs.copyFileSync(sampleZip, args[3]);
+        return "";
+      }
+      if (args[0] === "storage" && args[1] === "cp" && args[2].endsWith("/host-symbols.tar.gz")) {
+        fs.writeFileSync(args[3], "NOT-A-VALID-GZIP-ARCHIVE");
+        return "";
+      }
+      return "";
+    }
+    if (cmd === "sentry-cli") {
+      throw new Error("sentry-cli must not be invoked when host-symbols.tar.gz fails to extract");
+    }
+    return "";
+  };
+
+  const res = await runWinRelease(opts, {
+    run: mockRun,
+    log: (m) => logs.push(m),
+    sleep: () => {},
+    env: {
+      PATH: process.env.PATH,
+      SENTRY_AUTH_TOKEN: secretTok,
+      SENTRY_ORG: "afk-surf",
+      SENTRY_PROJECT: "zan",
+    },
+  });
+
+  assert.equal(res.symbolsUploaded, false);
+  assert.equal(fs.existsSync(res.snippetPath), true, "host manifest must still be generated");
+  assert.equal(res.snippet.sha256, sampleSha);
+  assert.equal(res.snippet.size, sampleBytes);
+  const joinedLogs = logs.join("\n");
+  assert.match(joinedLogs, /WARNING: optional Windows symbol upload failed \(non-fatal; host zip still published\)/);
+  assert.equal(joinedLogs.includes(secretTok), false, "logs must never leak SENTRY_AUTH_TOKEN");
+  assert.ok(childEnvs.length > 0, "non-sentry child processes must receive stripped env");
+  assert.equal(
+    childEnvs.some((e) => e.hasToken),
+    false,
+    "non-sentry child processes must never receive SENTRY_AUTH_TOKEN",
+  );
+});

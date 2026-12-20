@@ -319,6 +319,7 @@ jobs:
           PION_QBE: ${{ github.workspace }}/.pion/out/qbe
           PION_CACHE_DIR: ${{ runner.temp }}/pion-cas
           PION_RT_LIB: ${{ github.workspace }}/.pion/out/libpionrt.a
+          ZAN_DSYM_OUT_DIR: ${{ (inputs.publish_release == true || inputs.require_win_signing == true || startsWith(github.ref, 'refs/tags/')) && format('{0}/zan-dsyms', runner.temp) || '' }}
         run: |
           set -euo pipefail
           chmod +x "$PIONC" "$PION_QBE"
@@ -344,6 +345,9 @@ jobs:
         timeout-minutes: 15
         env:
           MACOS_PROVISION_PROFILE_B64: ${{ secrets.MACOS_PROVISION_PROFILE_B64 }}
+          ZAN_CRASH_CONFIG_ENABLED: ${{ (inputs.publish_release == true || inputs.require_win_signing == true || startsWith(github.ref, 'refs/tags/')) && '1' || '' }}
+          ZAN_SENTRY_MINIDUMP_URL_SECRET: ${{ (inputs.publish_release == true || inputs.require_win_signing == true || startsWith(github.ref, 'refs/tags/')) && secrets.ZAN_SENTRY_MINIDUMP_URL || '' }}
+          ZAN_DSYM_OUT_DIR: ${{ (inputs.publish_release == true || inputs.require_win_signing == true || startsWith(github.ref, 'refs/tags/')) && format('{0}/zan-dsyms', runner.temp) || '' }}
           ZAN_MAC_STAGE: ${{ runner.temp }}/zan-mac-stage
           # package-mac.mjs builds zan-updater and the release tool with the pinned pionc and std.
           PIONC: ${{ github.workspace }}/.pion/out/pionc2
@@ -360,6 +364,15 @@ jobs:
             chmod 600 "${PROFILE_PATH}"
             PROFILE_ARGS=(--provision-profile "${PROFILE_PATH}")
           fi
+          unset ZAN_SENTRY_MINIDUMP_URL ZAN_CRASH_ENVIRONMENT
+          if [[ "${ZAN_CRASH_CONFIG_ENABLED:-}" == "1" && -n "${ZAN_SENTRY_MINIDUMP_URL_SECRET:-}" ]]; then
+            export ZAN_SENTRY_MINIDUMP_URL="${ZAN_SENTRY_MINIDUMP_URL_SECRET}"
+            export ZAN_CRASH_ENVIRONMENT="release"
+          fi
+          DSYM_ARGS=()
+          if [[ -n "${ZAN_DSYM_OUT_DIR:-}" ]]; then
+            DSYM_ARGS=(--dsym-dir "${ZAN_DSYM_OUT_DIR}")
+          fi
           node scripts/release/package-mac.mjs \
             --stage build-app \
             --stage-dir "${ZAN_MAC_STAGE}" \
@@ -371,7 +384,8 @@ jobs:
             --require-signing \
             --require-notarization \
             --require-touchid \
-            ${PROFILE_ARGS[@]+"${PROFILE_ARGS[@]}"}
+            ${PROFILE_ARGS[@]+"${PROFILE_ARGS[@]}"} \
+            ${DSYM_ARGS[@]+"${DSYM_ARGS[@]}"}
 
       - name: Notarize Zan.app
         if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/')
@@ -420,6 +434,16 @@ jobs:
           if-no-files-found: error
           name: zan-release-darwin-arm64-attempt-${{ github.run_attempt }}
           path: dist/darwin-arm64
+          retention-days: 14
+
+      - name: Upload macOS debug symbols artifact
+        if: ${{ inputs.publish_release == true || inputs.require_win_signing == true || startsWith(github.ref, 'refs/tags/') }}
+        timeout-minutes: 5
+        uses: actions/upload-artifact@v4
+        with:
+          if-no-files-found: ignore
+          name: zan-debug-symbols-darwin-arm64-a${{ github.run_attempt }}
+          path: ${{ runner.temp }}/zan-dsyms
           retention-days: 14
 
       - name: Check 60s duration target
@@ -588,6 +612,8 @@ jobs:
           CERTUM_SIMPLYSIGN_TOTP_SECRET: ${{ secrets.CERTUM_SIMPLYSIGN_TOTP_SECRET }}
           CERTUM_SIMPLYSIGN_CARD: ${{ secrets.CERTUM_SIMPLYSIGN_CARD }}
           CERTUM_SIMPLYSIGN_ALIAS: ${{ secrets.CERTUM_SIMPLYSIGN_ALIAS }}
+          ZAN_CRASH_CONFIG_ENABLED: ${{ (inputs.publish_release == true || inputs.require_win_signing == true || startsWith(github.ref, 'refs/tags/')) && '1' || '' }}
+          ZAN_SENTRY_MINIDUMP_URL_SECRET: ${{ (inputs.publish_release == true || inputs.require_win_signing == true || startsWith(github.ref, 'refs/tags/')) && secrets.ZAN_SENTRY_MINIDUMP_URL || '' }}
           ZAN_JSIGN_JAR: ${{ runner.temp }}\jsign\jsign.jar
           WIN_SIGNING: ${{ steps.winsign.outputs.enabled }}
         run: |
@@ -598,6 +624,12 @@ jobs:
           . scripts/release/win-pion-env.ps1
           Use-PionToolchain $PWD.Path
           $signing = if ($env:WIN_SIGNING -eq "1") { "--require-signing" } else { "--skip-signing" }
+          Remove-Item Env:ZAN_SENTRY_MINIDUMP_URL -ErrorAction SilentlyContinue
+          Remove-Item Env:ZAN_CRASH_ENVIRONMENT -ErrorAction SilentlyContinue
+          if ($env:ZAN_CRASH_CONFIG_ENABLED -eq "1" -and -not [string]::IsNullOrWhiteSpace($env:ZAN_SENTRY_MINIDUMP_URL_SECRET)) {
+            $env:ZAN_SENTRY_MINIDUMP_URL = $env:ZAN_SENTRY_MINIDUMP_URL_SECRET
+            $env:ZAN_CRASH_ENVIRONMENT = "release"
+          }
           node scripts/release/package-win.mjs `
             --version $env:ZAN_VERSION `
             --out-dir dist/win32-x64 `
@@ -609,6 +641,8 @@ jobs:
 
       - name: Smoke test Windows Setup.exe PF64 silent install
         shell: pwsh
+        env:
+          ZAN_DISABLE_CRASH_UPLOAD: "1"
         run: |
           $ErrorActionPreference = "Stop"
           $pf64 = [Environment]::GetFolderPath([Environment+SpecialFolder]::ProgramFiles)
@@ -682,6 +716,35 @@ jobs:
           if-no-files-found: error
           name: zan-release-win32-x64-attempt-${{ github.run_attempt }}
           path: dist/win32-x64
+          retention-days: 14
+
+      - name: Stage Windows debug symbols
+        if: ${{ inputs.publish_release == true || inputs.require_win_signing == true || startsWith(github.ref, 'refs/tags/') }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          PDB_STAGE="${RUNNER_TEMP}/zan-pdbs"
+          rm -rf "${PDB_STAGE}"
+          mkdir -p "${PDB_STAGE}"
+          FOUND=0
+          while IFS= read -r -d '' f; do
+            cp "$f" "${PDB_STAGE}/"
+            FOUND=$((FOUND + 1))
+          done < <(find ui/out -maxdepth 2 -type f -name '*.pdb' -print0 2>/dev/null || true)
+          if [[ "${FOUND}" -eq 0 ]]; then
+            echo "INFO: no Windows UI .pdb files produced under ui/out; skipping Windows symbol staging."
+            rm -rf "${PDB_STAGE}"
+          else
+            echo "Staged ${FOUND} Windows .pdb file(s) in ${PDB_STAGE}."
+          fi
+
+      - name: Upload Windows debug symbols artifact
+        if: ${{ inputs.publish_release == true || inputs.require_win_signing == true || startsWith(github.ref, 'refs/tags/') }}
+        uses: actions/upload-artifact@v4
+        with:
+          if-no-files-found: ignore
+          name: zan-debug-symbols-win32-x64-a${{ github.run_attempt }}
+          path: ${{ runner.temp }}/zan-pdbs
           retention-days: 14
 
       - name: Check 60s duration target
@@ -1047,6 +1110,63 @@ jobs:
             --version "${VER}" \
             --assets-dir release-assets \
             --engine-manifest "${MANIFEST_PATH}"
+
+      - name: Upload debug symbols to Sentry
+        if: ${{ (inputs.publish_release == true || startsWith(github.ref, 'refs/tags/')) && vars.SENTRY_ORG != '' && vars.SENTRY_PROJECT != '' }}
+        continue-on-error: true
+        timeout-minutes: 5
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_RUN: ${{ needs.resolve-version.outputs.reuse_run_id || github.run_id }}
+          SOURCE_ATTEMPT: ${{ steps.reuse.outputs.attempt || github.run_attempt }}
+          SENTRY_AUTH_TOKEN: ${{ secrets.SENTRY_AUTH_TOKEN }}
+          SENTRY_ORG: ${{ vars.SENTRY_ORG }}
+          SENTRY_PROJECT: ${{ vars.SENTRY_PROJECT }}
+          VER: ${{ needs.resolve-version.outputs.version }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${SENTRY_AUTH_TOKEN:-}" ]]; then
+            echo "SENTRY_AUTH_TOKEN not configured; skipping Sentry symbol upload."
+            exit 0
+          fi
+          SYM_DIR="${RUNNER_TEMP}/zan-sentry-symbols"
+          rm -rf "${SYM_DIR}"
+          mkdir -p "${SYM_DIR}"
+          if ! ARTIFACT_NAMES="$(gh api --paginate "repos/${GITHUB_REPOSITORY}/actions/runs/${SOURCE_RUN}/artifacts" --jq '.artifacts[] | select(.expired | not) | .name')"; then
+            echo "::warning::failed to list artifacts for run ${SOURCE_RUN} (attempt ${SOURCE_ATTEMPT}); skipping Sentry symbol upload."
+            exit 0
+          fi
+          for PLAT in darwin-arm64 win32-x64; do
+            ART="zan-debug-symbols-${PLAT}-a${SOURCE_ATTEMPT}"
+            if ! printf '%s\n' "${ARTIFACT_NAMES}" | grep -Fxq "${ART}"; then
+              echo "INFO: optional symbol artifact ${ART} not present in run ${SOURCE_RUN} (attempt ${SOURCE_ATTEMPT}); skipping."
+              continue
+            fi
+            DEST="${SYM_DIR}/${ART}"
+            mkdir -p "${DEST}"
+            if ! gh run download "${SOURCE_RUN}" --name "${ART}" --dir "${DEST}"; then
+              rm -rf "${DEST}"
+              echo "::warning::failed to download symbol artifact ${ART} from run ${SOURCE_RUN} (attempt ${SOURCE_ATTEMPT})"
+            fi
+          done
+          if ! find "${SYM_DIR}" -mindepth 1 -print -quit | grep -q .; then
+            echo "INFO: no debug symbol artifacts downloaded for run ${SOURCE_RUN} (attempt ${SOURCE_ATTEMPT}); skipping Sentry upload."
+            exit 0
+          fi
+          SENTRY_CLI_VERSION="4.9.0"
+          SENTRY_CLI_BIN=""
+          if command -v sentry-cli >/dev/null 2>&1 && sentry-cli --version 2>/dev/null | grep -Fq "${SENTRY_CLI_VERSION}"; then
+            SENTRY_CLI_BIN="$(command -v sentry-cli)"
+          else
+            SENTRY_CLI_PREFIX="${RUNNER_TEMP}/sentry-cli-${SENTRY_CLI_VERSION}"
+            rm -rf "${SENTRY_CLI_PREFIX}"
+            mkdir -p "${SENTRY_CLI_PREFIX}"
+            npm install --prefix "${SENTRY_CLI_PREFIX}" --no-save "@sentry/cli@${SENTRY_CLI_VERSION}" >/dev/null
+            SENTRY_CLI_BIN="${SENTRY_CLI_PREFIX}/node_modules/.bin/sentry-cli"
+          fi
+          "${SENTRY_CLI_BIN}" debug-files upload "${SYM_DIR}"
+          "${SENTRY_CLI_BIN}" releases new "zan@${VER}"
+          "${SENTRY_CLI_BIN}" releases finalize "zan@${VER}"
 
       - name: Check 60s duration target
         if: always()

@@ -108,6 +108,7 @@ export function buildLockedReenterArgs(
     ...(opts.expectedChromiumCommit ? ["--allow-chromium-commit", opts.expectedChromiumCommit] : []),
     ...(opts.manifestOut ? ["--manifest-out", opts.manifestOut] : []),
     ...(opts.skipCompile ? ["--skip-compile"] : []),
+    ...(opts.uploadSymbols ? ["--upload-symbols"] : []),
   ];
   return ["--label", `build-mac-host:${opts.engineVersion}`, "--", nodePath, ...innerArgs];
 }
@@ -154,6 +155,7 @@ export function parseBuildArgs(
     manifestOut: "",
     noLock: false,
     skipCompile: false,
+    uploadSymbols: false,
     dryRun: false,
   };
 
@@ -177,6 +179,8 @@ export function parseBuildArgs(
       flags.noLock = true;
     } else if (a === "--skip-compile") {
       flags.skipCompile = true;
+    } else if (a === "--upload-symbols") {
+      flags.uploadSymbols = true;
     } else if (a === "--dry-run") {
       flags.dryRun = true;
     } else if (valueFlags.has(a)) {
@@ -236,7 +240,20 @@ export function parseBuildArgs(
     lockCmd,
     noLock: flags.noLock,
     skipCompile: flags.skipCompile,
+    uploadSymbols: flags.uploadSymbols,
     dryRun: flags.dryRun,
+  };
+}
+
+export function validateSentrySymbolEnv(env = process.env) {
+  const missing = ["SENTRY_AUTH_TOKEN", "SENTRY_ORG", "SENTRY_PROJECT"].filter((k) => !(env[k] || "").trim());
+  if (missing.length > 0) {
+    throw new Error(`--upload-symbols requires ${missing.join(", ")} in the environment`);
+  }
+  return {
+    authToken: env.SENTRY_AUTH_TOKEN.trim(),
+    org: env.SENTRY_ORG.trim(),
+    project: env.SENTRY_PROJECT.trim(),
   };
 }
 
@@ -319,9 +336,10 @@ export function readPatchSurface(repoDir) {
   return { zanOwnedDirs, upstreamDirAdditions, allowedModified };
 }
 
-export function assertCleanZanEngineTree(repoDir, run = execFileSync) {
+export function assertCleanZanEngineTree(repoDir, run = execFileSync, env = undefined) {
   const dirty = run("git", ["-C", repoDir, "status", "--porcelain", "--", "engine", "engine-manifest.json"], {
     encoding: "utf8",
+    ...(env ? { env } : {}),
   }).trim();
   if (dirty) {
     throw new Error(
@@ -330,9 +348,12 @@ export function assertCleanZanEngineTree(repoDir, run = execFileSync) {
   }
 }
 
-export function collectPatchPaths(repoDir, chromiumSrc, run = execFileSync) {
+export function collectPatchPaths(repoDir, chromiumSrc, run = execFileSync, env = undefined) {
   const surface = readPatchSurface(repoDir);
-  const modified = run("git", ["-C", chromiumSrc, "diff", "--name-only"], { encoding: "utf8" })
+  const modified = run("git", ["-C", chromiumSrc, "diff", "--name-only"], {
+    encoding: "utf8",
+    ...(env ? { env } : {}),
+  })
     .split(/\r?\n/)
     .filter(Boolean);
   const unexpected = modified.filter((p) => !surface.allowedModified.has(p));
@@ -397,6 +418,7 @@ export function runMacHostBuild(
     gitCachePath: gitCachePath || null,
     lockCmd: lockCmd || null,
     skipCompile: opts.skipCompile,
+    uploadSymbols: Boolean(opts.uploadSymbols),
     prevTarball: opts.prevTarball || null,
     prevEngineVersion: opts.prevEngineVersion || null,
     outDir: opts.outDir,
@@ -415,6 +437,7 @@ export function runMacHostBuild(
       `package-mac.sh -> ${tarballName}`,
       "compute sha256, size, treeSha256 & verify-host-artifacts",
       ...(opts.prevTarball ? [`build-engine-delta.mjs from ${opts.prevEngineVersion} (drop if delta >= full)`] : []),
+      ...(opts.uploadSymbols ? ["sentry-cli debug-files upload out/Release/*.dSYM"] : []),
       opts.skipCompile
         ? "emit engine-manifest.json darwin-arm64 snippet (omitting build receipt under --skip-compile)"
         : "emit engine-manifest.json darwin-arm64 snippet with build receipt",
@@ -425,6 +448,8 @@ export function runMacHostBuild(
     log(JSON.stringify({ dryRun: true, plan }, null, 2));
     return { dryRun: true, plan };
   }
+
+  const sentry = opts.uploadSymbols ? validateSentrySymbolEnv(env) : null;
 
   if (lockCmd) {
     const lockArgs = buildLockedReenterArgs(opts);
@@ -442,17 +467,20 @@ export function runMacHostBuild(
     };
   }
 
+  const cleanEnv = { ...env };
+  delete cleanEnv.SENTRY_AUTH_TOKEN;
+
   const buildEnv = {
-    ...env,
-    PATH: `${opts.depotTools}:${env.PATH || ""}`,
+    ...cleanEnv,
+    PATH: `${opts.depotTools}:${cleanEnv.PATH || ""}`,
     DEPOT_TOOLS_UPDATE: "0",
     ...(opts.developerDir ? { DEVELOPER_DIR: opts.developerDir } : {}),
     ...(gitCachePath ? { GIT_CACHE_PATH: gitCachePath } : {}),
   };
 
-  assertCleanZanEngineTree(opts.repoDir, run);
+  assertCleanZanEngineTree(opts.repoDir, run, cleanEnv);
 
-  const head = run("git", ["-C", opts.chromiumSrc, "rev-parse", "HEAD"], { encoding: "utf8" }).trim().toLowerCase();
+  const head = run("git", ["-C", opts.chromiumSrc, "rev-parse", "HEAD"], { encoding: "utf8", env: cleanEnv }).trim().toLowerCase();
   if (head !== opts.expectedChromiumCommit) {
     throw new Error(
       `Chromium HEAD (${head}) does not match expected commit (${opts.expectedChromiumCommit}); pass --allow-chromium-commit <sha> to override`,
@@ -460,11 +488,11 @@ export function runMacHostBuild(
   }
 
   if (!opts.skipCompile) {
-    const { paths, modified, surface } = collectPatchPaths(opts.repoDir, opts.chromiumSrc, run);
+    const { paths, modified, surface } = collectPatchPaths(opts.repoDir, opts.chromiumSrc, run, cleanEnv);
     const snap = snapshotTreeFiles(opts.chromiumSrc, paths);
 
     if (modified.length > 0) {
-      run("git", ["-C", opts.chromiumSrc, "checkout", "--", ...modified], { stdio: "inherit" });
+      run("git", ["-C", opts.chromiumSrc, "checkout", "--", ...modified], { stdio: "inherit", env: cleanEnv });
     }
     for (const rel of [...surface.zanOwnedDirs, ...surface.upstreamDirAdditions, ".zan-patch-state.json"]) {
       fs.rmSync(path.join(opts.chromiumSrc, rel), { recursive: true, force: true });
@@ -474,6 +502,7 @@ export function runMacHostBuild(
     for (let pass = 1; pass <= 2; pass++) {
       run(process.execPath, [patchScript, "apply", "--src", opts.chromiumSrc, "--repo", opts.repoDir], {
         stdio: "inherit",
+        env: cleanEnv,
       });
     }
     const { checked, restored } = restoreUnchangedMtimes(opts.chromiumSrc, snap);
@@ -522,7 +551,7 @@ export function runMacHostBuild(
   try {
     const newDir = path.join(stage, "new");
     fs.mkdirSync(newDir, { recursive: true });
-    run("tar", ["-xzf", tarballPath, "-C", newDir], { stdio: "inherit" });
+    run("tar", ["-xzf", tarballPath, "-C", newDir], { stdio: "inherit", env: cleanEnv });
 
     const id = { platform: PLATFORM, profile: opts.gnProfile, role: "host" };
     const candInv = inventory(tarballPath, id);
@@ -546,7 +575,7 @@ export function runMacHostBuild(
       }
       const oldDir = path.join(stage, "old");
       fs.mkdirSync(oldDir, { recursive: true });
-      run("tar", ["-xzf", opts.prevTarball, "-C", oldDir], { stdio: "inherit" });
+      run("tar", ["-xzf", opts.prevTarball, "-C", oldDir], { stdio: "inherit", env: cleanEnv });
       const deltaName = `${PLATFORM}-from-${opts.prevEngineVersion}.zdelta`;
       const deltaOut = path.join(opts.outDir, deltaName);
       const deltaUrl = `${opts.engineVersion}/deltas/${deltaName}`;
@@ -585,6 +614,41 @@ export function runMacHostBuild(
     fs.rmSync(stage, { recursive: true, force: true });
   }
 
+  let symbolsUploaded = false;
+  if (sentry) {
+    const releaseDir = path.join(opts.chromiumSrc, "out", "Release");
+    const dsyms = fs.existsSync(releaseDir)
+      ? fs
+          .readdirSync(releaseDir)
+          .filter((name) => name.endsWith(".dSYM"))
+          .sort()
+          .map((name) => path.join(releaseDir, name))
+      : [];
+    if (dsyms.length === 0) {
+      log(`WARNING: no *.dSYM bundles found in ${releaseDir} (expected --gn-profile release); skipping symbol upload`);
+    } else {
+      const redact = (text) => (sentry.authToken ? String(text || "").split(sentry.authToken).join("***") : String(text || ""));
+      log(`Uploading ${dsyms.length} macOS dSYM bundle(s) to Sentry (${sentry.org}/${sentry.project})...`);
+      try {
+        const out = run("sentry-cli", ["debug-files", "upload", ...dsyms], {
+          encoding: "utf8",
+          stdio: ["ignore", "pipe", "pipe"],
+          env: {
+            ...buildEnv,
+            SENTRY_AUTH_TOKEN: sentry.authToken,
+            SENTRY_ORG: sentry.org,
+            SENTRY_PROJECT: sentry.project,
+          },
+        });
+        if (out && String(out).trim()) log(redact(String(out).trim()));
+        symbolsUploaded = true;
+      } catch (err) {
+        const rawMsg = `${err instanceof Error ? err.message : String(err)}\n${err?.stdout || ""}\n${err?.stderr || ""}`.trim();
+        log(`WARNING: sentry-cli debug-files upload failed (non-fatal): ${redact(rawMsg)}`);
+      }
+    }
+  }
+
   let buildRecord;
   if (opts.skipCompile) {
     log("--skip-compile: omitting build receipt (local packaging only)");
@@ -608,7 +672,7 @@ export function runMacHostBuild(
     fs.writeFileSync(opts.manifestOut, snippetJson);
   }
   log(JSON.stringify(snippet, null, 2));
-  return { dryRun: false, tarballPath, snippetPath, manifestOut: opts.manifestOut || null, snippet };
+  return { dryRun: false, tarballPath, snippetPath, manifestOut: opts.manifestOut || null, snippet, symbolsUploaded };
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {

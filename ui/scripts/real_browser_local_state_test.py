@@ -271,6 +271,20 @@ class BoundedPollBackoffTest(unittest.TestCase):
         self.assertEqual(sleeps[:6], [0.025, 0.0375, 0.05625, 0.084375, 0.1, 0.1])
         self.assertAlmostEqual(now[0], 12.0, places=6)
 
+    def test_environment_sets_disable_crash_upload_by_default_and_allows_override(self):
+        with tempfile.TemporaryDirectory() as raw:
+            profile = Path(raw)
+            with mock.patch.dict(crashpad.os.environ, {}, clear=True):
+                env = crashpad.environment(profile)
+            self.assertEqual(env["ZAN_DISABLE_CRASH_UPLOAD"], "1")
+            self.assertNotIn("CHROME_HEADLESS", env)
+            self.assertEqual(env["BREAKPAD_DUMP_LOCATION"], str((profile.resolve() / "Crashpad")))
+
+            with mock.patch.dict(crashpad.os.environ, {"ZAN_DISABLE_CRASH_UPLOAD": "1"}, clear=True):
+                env_enabled = crashpad.environment(profile, disable_crash_upload=False)
+            self.assertNotIn("ZAN_DISABLE_CRASH_UPLOAD", env_enabled)
+            self.assertNotIn("CHROME_HEADLESS", env_enabled)
+
 
 class InitialProfileNameAndFastDeleteTest(unittest.TestCase):
     """Avoid idling on Chromium's 10s Local State timer at startup and before immediate shutdown."""
