@@ -488,6 +488,7 @@ source_set("zan") {
       "zan_invar_view_mac.mm",
       "zan_overlay_corner_policy.h",
       "zan_overlay_widget_mac.mm",
+      "zan_peek_widget_mac.mm",
       "zan_little_zan_mac.mm",
       "zan_little_zan_present_mac.mm",
       "zan_remote_api.h",

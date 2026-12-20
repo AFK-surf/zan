@@ -35,11 +35,13 @@
 #include "chrome/browser/ui/zan/zan_peek_motion_policy.h"
 #include "chrome/browser/ui/zan/zan_peek_rail_policy.h"
 #include "chrome/browser/ui/zan/zan_peek_rail_widget.h"
+#include "components/input/native_web_keyboard_event.h"
 #include "components/javascript_dialogs/app_modal_dialog_manager.h"
 #include "components/split_tabs/split_tab_id.h"
 #include "components/split_tabs/split_tab_visual_data.h"
 #include "components/vector_icons/vector_icons.h"
 #include "content/public/browser/file_select_listener.h"
+#include "content/public/browser/keyboard_event_processing_result.h"
 #include "content/public/browser/media_stream_request.h"
 #include "content/public/browser/invalidate_type.h"
 #include "content/public/browser/javascript_dialog_manager.h"
@@ -51,11 +53,13 @@
 #include "content/public/browser/web_contents.h"
 #include "content/public/browser/web_contents_observer.h"
 #include "content/public/common/referrer.h"
+#include "third_party/blink/public/common/input/web_input_event.h"
 #include "third_party/blink/public/mojom/mediastream/media_stream.mojom.h"
 #include "third_party/skia/include/core/SkColor.h"
 #include "ui/accessibility/ax_action_data.h"
 #include "ui/accessibility/ax_enums.mojom.h"
 #include "ui/base/accelerators/accelerator.h"
+#include "ui/base/accelerators/accelerator_manager.h"
 #include "ui/base/metadata/metadata_header_macros.h"
 #include "ui/base/metadata/metadata_impl_macros.h"
 #include "ui/base/models/image_model.h"
@@ -68,6 +72,7 @@
 #include "ui/compositor/layer.h"
 #include "ui/compositor/layer_observer.h"
 #include "ui/compositor/layer_solid_color.h"
+#include "ui/content_accelerators/accelerator_util.h"
 #include "ui/events/event.h"
 #include "ui/events/event_constants.h"
 #include "ui/events/keycodes/keyboard_codes.h"
@@ -86,6 +91,7 @@
 #include "ui/views/controls/highlight_path_generator.h"
 #include "ui/views/controls/native/native_view_host.h"
 #include "ui/views/controls/webview/webview.h"
+#include "ui/views/focus/focus_manager.h"
 #include "ui/views/view.h"
 #include "ui/views/view_utils.h"
 #include "url/gurl.h"
@@ -93,6 +99,10 @@
 #include "url/url_constants.h"
 
 namespace zan {
+
+#if BUILDFLAG(IS_MAC)
+void InstallPeekMacCommands(views::Widget* widget);
+#endif
 
 namespace {
 
@@ -588,7 +598,7 @@ class ZanPeekRootView : public views::View, public PeekRailHost {
 
  public:
   struct Callbacks {
-    base::RepeatingClosure close, open_as_tab, split, escape;
+    base::RepeatingClosure close, open_as_tab, split;
     base::RepeatingClosure landed;  // the card reached its place
     // The motion back of the close with this generation ended.
     base::RepeatingCallback<void(uint64_t)> closed;
@@ -597,6 +607,7 @@ class ZanPeekRootView : public views::View, public PeekRailHost {
   ZanPeekRootView(std::unique_ptr<views::WebView> web_view, Callbacks callbacks)
       : callbacks_(std::move(callbacks)) {
     SetMirrored(false);
+    SetFocusBehavior(FocusBehavior::ALWAYS);
     GetViewAccessibility().SetRole(ax::mojom::Role::kDialog);
     SetTitle({});
     scrim_ = AddChildView(std::make_unique<views::View>());
@@ -638,8 +649,6 @@ class ZanPeekRootView : public views::View, public PeekRailHost {
       buttons_[i]->SetVisible(false);
       buttons_[i]->SetCanProcessEventsWithinSubtree(false);
     }
-    AddAccelerator(ui::Accelerator(ui::VKEY_W, ui::EF_PLATFORM_ACCELERATOR));
-    AddAccelerator(ui::Accelerator(ui::VKEY_ESCAPE, ui::EF_NONE));
   }
   ZanPeekRootView(const ZanPeekRootView&) = delete;
   ZanPeekRootView& operator=(const ZanPeekRootView&) = delete;
@@ -836,18 +845,6 @@ class ZanPeekRootView : public views::View, public PeekRailHost {
       return true;
     }
     return false;
-  }
-
-  bool AcceleratorPressed(const ui::Accelerator& accelerator) override {
-    if (accelerator.key_code() == ui::VKEY_W) {
-      callbacks_.close.Run();
-      return true;
-    }
-    if (accelerator.key_code() == ui::VKEY_ESCAPE) {
-      callbacks_.escape.Run();
-      return true;
-    }
-    return views::View::AcceleratorPressed(accelerator);
   }
 
   void OnThemeChanged() override {
@@ -1199,6 +1196,8 @@ ZanPeekWidget::ZanPeekWidget(views::View* anchor_view,
 ZanPeekWidget::~ZanPeekWidget() {
   page_observer_.reset();
   std::erase(PeekRegistry(), this);
+  UnregisterAcceleratorsFrom(widget_.get());
+  UnregisterAcceleratorsFrom(browser_widget_);
   widget_observations_.RemoveAllObservations();
   afterglow_deadline_.Stop();
   afterglow_.reset();
@@ -1317,7 +1316,8 @@ bool ZanPeekWidget::Open(const GURL& url) {
 bool ZanPeekWidget::Open(const GURL& url,
                          const content::Referrer& referrer,
                          const std::optional<url::Origin>& initiator_origin,
-                         std::optional<gfx::Point> anchor_in_screen) {
+                         std::optional<gfx::Point> anchor_in_screen,
+                         bool reassert_focus) {
   if (!IsAllowedUrl(url) || !browser_) {
     return false;
   }
@@ -1365,7 +1365,7 @@ bool ZanPeekWidget::Open(const GURL& url,
   if (!widget_ || !contents_) {
     return false;  // the load closed Peek, or took its page, re-entrantly
   }
-  DidOpen(shown, anchor_in_screen);
+  DidOpen(shown, anchor_in_screen, reassert_focus);
   return true;
 }
 
@@ -1382,15 +1382,24 @@ void ZanPeekWidget::EndMotionsBeforeOpen(bool shown) {
 }
 
 void ZanPeekWidget::DidOpen(bool was_shown,
-                            std::optional<gfx::Point> anchor_in_screen) {
+                            std::optional<gfx::Point> anchor_in_screen,
+                            bool reassert_focus) {
   beforeunload_pending_ = false;
   ++open_generation_;
-  ShowAndFocus();
+  ShowAndFocus(/*focus_contents=*/was_shown);
   if (!widget_ || !contents_) {
     return;  // closed, or its page taken, re-entrantly: nothing to open
   }
   if (!was_shown) {
     BeginOpening(anchor_in_screen);
+  }
+  if (reassert_focus) {
+    // Defend against Windows context menu teardown handing focus back to the
+    // parent browser window right after ExecuteCommand() returns.
+    base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
+        FROM_HERE,
+        base::BindOnce(&ZanPeekWidget::ReassertFocusIfBrowserTookIt,
+                       weak_factory_.GetWeakPtr(), open_generation_));
   }
   NotifyStateChanged();
 }
@@ -1501,7 +1510,6 @@ bool ZanPeekWidget::EnsureWidget() {
         }
       },
       weak);
-  callbacks.escape = base::BindRepeating(&ZanPeekWidget::OnEscape, weak);
   callbacks.landed = base::BindRepeating(
       [](base::WeakPtr<ZanPeekWidget> self) {
         if (self && self->opening_) {
@@ -1525,6 +1533,11 @@ bool ZanPeekWidget::EnsureWidget() {
   root_view_ = root.get();
   web_view_ = root->web_view();
   widget_->SetContentsView(std::move(root));
+#if BUILDFLAG(IS_MAC)
+  InstallPeekMacCommands(widget_.get());
+#endif
+  RegisterAcceleratorsOn(widget_.get(), /*include_window_commands=*/true);
+  RegisterAcceleratorsOn(browser_widget, /*include_window_commands=*/false);
 
   widget_observations_.AddObservation(widget_.get());
   if (!widget_observations_.IsObservingSource(browser_widget)) {
@@ -1544,7 +1557,7 @@ void ZanPeekWidget::SyncBounds() {
   }
 }
 
-void ZanPeekWidget::ShowAndFocus() {
+void ZanPeekWidget::ShowAndFocus(bool focus_contents) {
   if (!widget_) {
     return;
   }
@@ -1562,11 +1575,68 @@ void ZanPeekWidget::ShowAndFocus() {
         static_cast<SkColor>(GetFrameColorForBrowser(browser_).value_or(
             SK_ColorWHITE)));
   }
-  if (web_view_) {
-    web_view_->RequestFocus();
+  if (focus_contents && !opening_) {
+    if (web_view_) {
+      web_view_->RequestFocus();
+    }
+    if (contents_) {
+      contents_->Focus();
+    }
+  } else if (root_view_) {
+    // Keep focus on the root view while the opening animation locks web input
+    // so high-priority Esc / Cmd+W / Cmd+O still reach FocusManager.
+    root_view_->RequestFocus();
   }
-  if (contents_) {
-    contents_->Focus();
+}
+
+void ZanPeekWidget::RegisterAcceleratorsOn(views::Widget* target,
+                                           bool include_window_commands) {
+  views::FocusManager* focus = target ? target->GetFocusManager() : nullptr;
+  if (!focus) {
+    return;
+  }
+  focus->UnregisterAccelerators(this);
+  focus->RegisterAccelerator(
+      ui::Accelerator(ui::VKEY_ESCAPE, ui::EF_NONE),
+      ui::AcceleratorManager::kHighPriority, this);
+  if (include_window_commands) {
+    focus->RegisterAccelerator(
+        ui::Accelerator(ui::VKEY_W, ui::EF_PLATFORM_ACCELERATOR),
+        ui::AcceleratorManager::kHighPriority, this);
+    focus->RegisterAccelerator(
+        ui::Accelerator(ui::VKEY_O, ui::EF_PLATFORM_ACCELERATOR),
+        ui::AcceleratorManager::kHighPriority, this);
+  }
+}
+
+void ZanPeekWidget::UnregisterAcceleratorsFrom(views::Widget* target) {
+  if (views::FocusManager* focus =
+          target ? target->GetFocusManager() : nullptr) {
+    focus->UnregisterAccelerators(this);
+  }
+}
+
+void ZanPeekWidget::ReassertFocusIfBrowserTookIt(uint64_t generation) {
+  if (!IsOpen() || open_generation_ != generation || widget_->IsActive() ||
+      open_page_dialogs_ > 0 || beforeunload_pending_) {
+    return;
+  }
+  views::Widget* browser_widget = GetBrowserWidget();
+  if (!browser_widget || !browser_widget->IsActive()) {
+    return;
+  }
+  widget_->Activate();
+  if (opening_) {
+    if (root_view_) {
+      root_view_->RequestFocus();
+    }
+  } else {
+    if (web_view_) {
+      web_view_->RequestFocus();
+    }
+    if (contents_) {
+      contents_->Focus();
+    }
   }
 }
 
@@ -1645,6 +1715,8 @@ bool ZanPeekWidget::CloseInternal(CloseKind kind) {
     return !IsOpen();
   }
   CancelOpening();
+  UnregisterAcceleratorsFrom(widget_.get());
+  UnregisterAcceleratorsFrom(browser_widget_);
   paint_as_active_lock_.reset();
   if (browser_widget_) {
     widget_observations_.RemoveObservation(browser_widget_);
@@ -1944,9 +2016,9 @@ void ZanPeekWidget::UpdateControls() {
   }
 }
 
-void ZanPeekWidget::CloseIfFocusMovedToBrowser() {
-  if (!IsOpen() || widget_->IsActive() || open_page_dialogs_ > 0 ||
-      beforeunload_pending_) {
+void ZanPeekWidget::CloseIfFocusMovedToBrowser(uint64_t generation) {
+  if (!IsOpen() || open_generation_ != generation || widget_->IsActive() ||
+      open_page_dialogs_ > 0 || beforeunload_pending_) {
     return;
   }
   // Switching to another application keeps Peek; clicking back into this
@@ -2084,11 +2156,55 @@ void ZanPeekWidget::OnPageDialogClosed() {
                      weak_factory_.GetWeakPtr(), contents_generation_));
 }
 
+bool ZanPeekWidget::CanHandleAccelerators() const {
+  return IsOpen();
+}
+
+bool ZanPeekWidget::AcceleratorPressed(const ui::Accelerator& accelerator) {
+  if (accelerator.IsRepeat()) {
+    return true;
+  }
+  if (accelerator.key_code() == ui::VKEY_ESCAPE &&
+      accelerator.modifiers() == ui::EF_NONE) {
+    OnEscape();
+    return true;
+  }
+  if (accelerator.key_code() == ui::VKEY_W &&
+      accelerator.modifiers() == ui::EF_PLATFORM_ACCELERATOR) {
+    RequestClose();
+    return true;
+  }
+  if (accelerator.key_code() == ui::VKEY_O &&
+      accelerator.modifiers() == ui::EF_PLATFORM_ACCELERATOR) {
+    PromoteFromButton(/*split=*/false);
+    return true;
+  }
+  return false;
+}
+
+content::KeyboardEventProcessingResult ZanPeekWidget::PreHandleKeyboardEvent(
+    content::WebContents* source,
+    const input::NativeWebKeyboardEvent& event) {
+  using Result = content::KeyboardEventProcessingResult;
+  if (source != contents_.get() || !widget_ ||
+      event.GetType() != blink::WebInputEvent::Type::kRawKeyDown) {
+    return Result::NOT_HANDLED;
+  }
+  const ui::Accelerator key =
+      ui::GetAcceleratorFromNativeWebKeyboardEvent(event);
+  views::FocusManager* focus = widget_->GetFocusManager();
+  if (focus && focus->HasPriorityHandler(key) &&
+      focus->ProcessAccelerator(key)) {
+    return Result::HANDLED;
+  }
+  return Result::NOT_HANDLED;
+}
+
 bool ZanPeekWidget::HandleKeyboardEvent(
     content::WebContents* source,
     const input::NativeWebKeyboardEvent& event) {
-  // Unhandled keys go through the Peek widget's FocusManager, where the root
-  // view's Esc accelerator closes Peek.
+  // Unhandled keys go through the Peek widget's FocusManager, where the
+  // high-priority Esc / Cmd+W / Cmd+O accelerators handle Peek commands.
   if (!widget_) {
     return false;
   }
@@ -2187,7 +2303,7 @@ void ZanPeekWidget::OnWidgetActivationChanged(views::Widget* widget,
   base::SequencedTaskRunner::GetCurrentDefault()->PostDelayedTask(
       FROM_HERE,
       base::BindOnce(&ZanPeekWidget::CloseIfFocusMovedToBrowser,
-                     weak_factory_.GetWeakPtr()),
+                     weak_factory_.GetWeakPtr(), open_generation_),
       kDeactivationSettleDelay);
 }
 
@@ -2198,10 +2314,12 @@ void ZanPeekWidget::OnWidgetDestroying(views::Widget* widget) {
     return;
   }
   if (widget == widget_.get()) {
+    UnregisterAcceleratorsFrom(widget);
     // The Peek window closed natively: Peek ends at once, never hidden nor
     // moved while its widget is destroyed.
     CloseInternal(CloseKind::kTornDown);
   } else if (widget == browser_widget_) {
+    UnregisterAcceleratorsFrom(widget);
     // The browser window is closing, its compositor with it: Peek goes at
     // once, nothing moving on it any more.
     ++afterglow_generation_;

@@ -71,7 +71,42 @@ template <class T> struct AutoReset {
   T* p_;
   T old_;
 };
-template <class... A> int BindOnce(A&&...) { return 0; }
+template <class T> struct WeakPtr {
+  T* ptr = nullptr;
+  std::shared_ptr<bool> alive;
+  explicit operator bool() const { return ptr && alive && *alive; }
+};
+template <class T> struct WeakPtrFactory {
+  T* owner = nullptr;
+  std::shared_ptr<bool> alive = std::make_shared<bool>(true);
+  explicit WeakPtrFactory(T* o) : owner(o) {}
+  ~WeakPtrFactory() { *alive = false; }
+  WeakPtr<T> GetWeakPtr() { return {owner, alive}; }
+};
+template <class T, class... MethodArgs, class... BoundArgs>
+std::function<void()> BindOnce(void (T::*method)(MethodArgs...),
+                               WeakPtr<T> self,
+                               BoundArgs... args) {
+  return [method, self, args...]() {
+    if (self) {
+      (self.ptr->*method)(args...);
+    }
+  };
+}
+static std::vector<std::function<void()>> g_posted_tasks;
+static std::vector<std::function<void()>> g_delayed_tasks;
+struct SequencedTaskRunner {
+  static SequencedTaskRunner* GetCurrentDefault() {
+    static SequencedTaskRunner r;
+    return &r;
+  }
+  void PostTask(int, std::function<void()> cb) {
+    g_posted_tasks.push_back(std::move(cb));
+  }
+  void PostDelayedTask(int, std::function<void()> cb, int) {
+    g_delayed_tasks.push_back(std::move(cb));
+  }
+};
 struct OneShotTimer {
   bool started = false;
   template <class... A> void Start(A&&...) { started = true; }
@@ -103,8 +138,52 @@ struct Rect {
 };
 struct Animation { static bool PrefersReducedMotion() { return g_reduced; } };
 }  // namespace gfx
-namespace ui { struct Layer; }
+namespace ui {
+struct Layer;
+enum KeyboardCode { VKEY_UNKNOWN = 0, VKEY_ESCAPE = 27, VKEY_O = 79, VKEY_W = 87 };
+constexpr int EF_NONE = 0;
+constexpr int EF_SHIFT_DOWN = 1 << 0;
+constexpr int EF_PLATFORM_ACCELERATOR = 1 << 1;
+struct Accelerator {
+  KeyboardCode code = VKEY_UNKNOWN;
+  int mods = EF_NONE;
+  bool repeat = false;
+  Accelerator() = default;
+  Accelerator(KeyboardCode c, int m, bool r = false) : code(c), mods(m), repeat(r) {}
+  KeyboardCode key_code() const { return code; }
+  int modifiers() const { return mods; }
+  bool IsRepeat() const { return repeat; }
+  bool operator==(const Accelerator& o) const { return code == o.code && mods == o.mods; }
+};
+struct AcceleratorTarget {
+  virtual ~AcceleratorTarget() = default;
+  virtual bool CanHandleAccelerators() const = 0;
+  virtual bool AcceleratorPressed(const Accelerator&) = 0;
+};
+struct AcceleratorManager {
+  enum HandlerPriority { kNormalPriority, kHighPriority };
+};
+}  // namespace ui
+namespace blink {
+struct WebInputEvent {
+  enum class Type { kRawKeyDown, kKeyUp };
+};
+}  // namespace blink
+namespace input {
+struct NativeWebKeyboardEvent {
+  blink::WebInputEvent::Type type = blink::WebInputEvent::Type::kRawKeyDown;
+  ui::Accelerator accel;
+  blink::WebInputEvent::Type GetType() const { return type; }
+};
+}  // namespace input
+namespace ui {
+inline Accelerator GetAcceleratorFromNativeWebKeyboardEvent(
+    const input::NativeWebKeyboardEvent& e) {
+  return e.accel;
+}
+}  // namespace ui
 namespace content {
+enum class KeyboardEventProcessingResult { NOT_HANDLED, HANDLED };
 struct WebContents {
   std::string name;
   bool listener = false;
@@ -138,16 +217,55 @@ struct WebContents {
 }  // namespace content
 static void InvalidatePeekLinkArming(content::WebContents*) {}
 namespace views {
+struct FocusManager {
+  struct Entry {
+    ui::Accelerator accel;
+    ui::AcceleratorManager::HandlerPriority priority;
+    ui::AcceleratorTarget* target;
+  };
+  std::vector<Entry> entries;
+  void RegisterAccelerator(const ui::Accelerator& a,
+                           ui::AcceleratorManager::HandlerPriority p,
+                           ui::AcceleratorTarget* t) {
+    entries.push_back({a, p, t});
+  }
+  void UnregisterAccelerators(ui::AcceleratorTarget* t) {
+    std::erase_if(entries, [t](const Entry& e) { return e.target == t; });
+  }
+  bool HasPriorityHandler(const ui::Accelerator& a) const {
+    for (const auto& e : entries) {
+      if (e.accel == a && e.priority == ui::AcceleratorManager::kHighPriority &&
+          e.target->CanHandleAccelerators()) {
+        return true;
+      }
+    }
+    return false;
+  }
+  bool ProcessAccelerator(const ui::Accelerator& a) {
+    for (const auto& e : entries) {
+      if (e.accel == a && e.target->CanHandleAccelerators()) {
+        return e.target->AcceleratorPressed(a);
+      }
+    }
+    return false;
+  }
+};
 struct View {};
 struct Widget {
   std::string name;
   bool visible = true;
+  bool active = true;
   bool closed = false;
   bool has_compositor = true;
+  int activations = 0;
   float opacity = 1.0f;
   gfx::Rect bounds{100, 50, 1000, 700};
+  FocusManager focus_manager;
   bool IsVisible() const { return visible; }
+  bool IsActive() const { return active; }
   bool IsClosed() const { return closed; }
+  void Activate() { active = true; ++activations; }
+  FocusManager* GetFocusManager() { return &focus_manager; }
   void* GetCompositor() const { return has_compositor ? const_cast<Widget*>(this) : nullptr; }
   View* GetRootView() { return nullptr; }
   gfx::Rect GetClientAreaBoundsInScreen() const { return gfx::Rect(0, 0, 0, 700); }
@@ -187,7 +305,9 @@ struct ZanPeekRootView {
   views::WebView view;
   int arc_starts = 0;
   int rail_hides = 0;
+  int root_focus_requests = 0;
   std::optional<gfx::Point> arc_anchor;
+  void RequestFocus() { ++root_focus_requests; }
   void StartArc(std::optional<gfx::Point> anchor) { ++arc_starts; arc_anchor = anchor; }
   void HideRail() { ++rail_hides; g_log.push_back("hide_rail " + name); }
   void ReleaseLayers() { ++released; moves = false; g_log.push_back("release " + name); }
@@ -223,19 +343,44 @@ struct Observations {
   }
 };
 constexpr int kMotionDeadline = 1000;
+constexpr int kDeactivationSettleDelay = 120;
 
-class ZanPeekWidget {
+static void RunPostedTasks() {
+  auto tasks = std::move(base::g_posted_tasks);
+  base::g_posted_tasks.clear();
+  for (auto& cb : tasks) cb();
+}
+
+static void RunDelayedTasks() {
+  auto tasks = std::move(base::g_delayed_tasks);
+  base::g_delayed_tasks.clear();
+  for (auto& cb : tasks) cb();
+}
+
+class ZanPeekWidget : public ui::AcceleratorTarget {
  public:
   struct Opening;
   struct Closing;
   enum class ClosingEnd { kHide, kTornDown, kOwnerGone };
   enum class CloseKind { kMoving, kAtOnce, kTornDown };
   void EndMotionsBeforeOpen(bool shown);
-  void DidOpen(bool was_shown, std::optional<gfx::Point> anchor_in_screen);
+  void DidOpen(bool was_shown,
+               std::optional<gfx::Point> anchor_in_screen,
+               bool reassert_focus = false);
   void BeginOpening(std::optional<gfx::Point> anchor_in_screen);
   void OnLandingDeadline(uint64_t generation);
   void OnLanded(uint64_t generation);
   void CancelOpening();
+  void RegisterAcceleratorsOn(views::Widget* target, bool include_window_commands);
+  void UnregisterAcceleratorsFrom(views::Widget* target);
+  void ReassertFocusIfBrowserTookIt(uint64_t generation);
+  void CloseIfFocusMovedToBrowser(uint64_t generation);
+  void OnWidgetActivationChanged(views::Widget* widget, bool active);
+  bool CanHandleAccelerators() const override;
+  bool AcceleratorPressed(const ui::Accelerator& accelerator) override;
+  content::KeyboardEventProcessingResult PreHandleKeyboardEvent(
+      content::WebContents* source,
+      const input::NativeWebKeyboardEvent& event);
   std::unique_ptr<content::WebContents> TakeContents(bool detach_view = true, bool cancel_dialogs = true);
   bool beforeunload_pending_ = false;
   bool RequestClose();
@@ -246,6 +391,11 @@ class ZanPeekWidget {
   void FinishClosing(uint64_t generation, ClosingEnd end = ClosingEnd::kHide);
   void OnWidgetDestroying(views::Widget* widget);
   bool IsOpen() const { return contents_ && widget_ && widget_->IsVisible(); }
+  bool PromoteToTab(bool activate = true) {
+    (void)activate;
+    ++promoted_tab_calls;
+    return Close();
+  }
 
   std::unique_ptr<views::Widget> widget_;
   std::unique_ptr<content::WebContents> contents_;
@@ -273,16 +423,34 @@ class ZanPeekWidget {
   int notified = 0;
   int posted_deletes = 0;
   int shown_and_focused = 0;
+  int shown_focus_contents_calls = 0;
+  int promoted_tab_calls = 0;
+  int promoted_split_calls = 0;
   int dialog_cancels = 0;
   std::function<void()> on_cancel_dialogs;
   std::function<void()> on_notify;
   std::function<void()> on_show;
 
-  struct { int GetWeakPtr() { return 0; } } weak_factory_;
-  views::Widget* GetBrowserWidget() const { return nullptr; }
+  base::WeakPtrFactory<ZanPeekWidget> weak_factory_{this};
+  views::Widget* GetBrowserWidget() const { return browser_widget_; }
   std::vector<content::WebContents*> GetVisiblePanes() const { return {}; }
-  void ShowAndFocus() {
+  void PromoteFromButton(bool split) {
+    if (split) {
+      ++promoted_split_calls;
+    } else {
+      ++promoted_tab_calls;
+    }
+    Close();
+  }
+  void ShowAndFocus(bool focus_contents = true) {
     ++shown_and_focused;
+    if (focus_contents && !opening_) {
+      ++shown_focus_contents_calls;
+      if (web_view_) web_view_->RequestFocus();
+      if (contents_) contents_->Focus();
+    } else if (root_view_) {
+      root_view_->RequestFocus();
+    }
     if (on_show) {
       auto f = std::exchange(on_show, nullptr);
       f();
@@ -314,7 +482,8 @@ static void Check(bool ok, const char* what) {
 
 // What Open() and EnsureWidget() do around DidOpen().
 static content::WebContents* Open(ZanPeekWidget& p, ZanPeekRootView& root, const char* name,
-                                  bool moves = false, gfx::Point anchor = {110, 60}) {
+                                  bool moves = false, gfx::Point anchor = {110, 60},
+                                  bool reassert_focus = false) {
   const bool shown = p.widget_ != nullptr;
   p.EndMotionsBeforeOpen(shown);
   g_log.push_back(std::string("open ") + name);
@@ -329,6 +498,10 @@ static content::WebContents* Open(ZanPeekWidget& p, ZanPeekRootView& root, const
     p.widget_observations_.sources.push_back(p.widget_.get());
     p.root_view_ = &root;
     p.web_view_ = root.web_view();
+    p.RegisterAcceleratorsOn(p.widget_.get(), true);
+    if (p.browser_widget_) {
+      p.RegisterAcceleratorsOn(p.browser_widget_, false);
+    }
     root.name = name;
     root.moves = moves;
     root.lands_at_once = !moves;
@@ -338,7 +511,7 @@ static content::WebContents* Open(ZanPeekWidget& p, ZanPeekRootView& root, const
   }
   content::WebContents* page = p.contents_.get();
   p.web_view_->SetWebContents(page);
-  p.DidOpen(shown, anchor);
+  p.DidOpen(shown, anchor, reassert_focus);
   return page;
 }
 
@@ -658,6 +831,157 @@ int main() {
     lock.emplace(page->IgnoreInputEvents(std::nullopt));
     page.reset();
     lock.reset();
+  }
+  {  // 14. PreHandleKeyboardEvent, kHighPriority Esc / Cmd+W / Cmd+O, opening focus & queued focus/blur callbacks
+    base::g_posted_tasks.clear();
+    base::g_delayed_tasks.clear();
+    ZanPeekWidget p; ZanPeekRootView root;
+    views::Widget browser;
+    browser.name = "browser";
+    browser.active = false;
+    p.browser_widget_ = &browser;
+
+    // 14a. Context-menu open (reassert_focus=true) + early focus steal during opening animation:
+    // menu teardown hands activation to browser -> OnWidgetActivationChanged queues 120ms close ->
+    // queued ReassertFocusIfBrowserTookIt pulls activation back to Peek with focus on root_view_ ->
+    // 120ms close callback runs and sees Peek active so it does NOT dismiss Peek.
+    content::WebContents* page =
+        Open(p, root, "CtxMenuEarly", /*moves=*/true, {110, 60}, /*reassert_focus=*/true);
+    Check(p.opening_ && page->ignoring() == 1 && !page->focused &&
+          root.view.focus_requests == 0 && root.root_focus_requests == 1 &&
+          base::g_posted_tasks.size() == 1,
+          "context-menu opening keeps focus on root_view_ and enqueues reassert task");
+    // Repeated registration is idempotent (no duplicate FocusManager entries).
+    p.RegisterAcceleratorsOn(p.widget_.get(), true);
+    p.RegisterAcceleratorsOn(&browser, false);
+    Check(p.widget_->GetFocusManager()->entries.size() == 3 &&
+          browser.GetFocusManager()->entries.size() == 1,
+          "high-priority Esc/Cmd+W/Cmd+O on Peek widget and Esc fallback on browser widget (idempotent)");
+
+    p.widget_->active = false;
+    browser.active = true;
+    p.OnWidgetActivationChanged(p.widget_.get(), false);
+    Check(base::g_delayed_tasks.size() == 1, "deactivation queues 120ms settle callback");
+    RunPostedTasks();
+    Check(p.widget_->active && p.widget_->activations == 1 &&
+          root.root_focus_requests == 2 && !page->focused,
+          "queued reassert pulls activation back to Peek and keeps focus on root_view_ during opening");
+    RunDelayedTasks();
+    Check(p.IsOpen(), "120ms settle callback does not close Peek after early reassert");
+
+    // Esc during opening animation closes Peek via FocusManager and cleans up accelerators.
+    Check(p.widget_->GetFocusManager()->ProcessAccelerator(
+              ui::Accelerator(ui::VKEY_ESCAPE, ui::EF_NONE)),
+          "Esc closes Peek even during opening IgnoreInputEvents window");
+    Check(!p.IsOpen() && p.widget_ == nullptr && browser.GetFocusManager()->entries.empty(),
+          "closing unregisters accelerators from both Peek and browser widgets");
+
+    // 14b. Context-menu open + late focus steal after landing:
+    // queued ReassertFocusIfBrowserTookIt restores web_view_ & contents_ focus.
+    base::g_posted_tasks.clear();
+    base::g_delayed_tasks.clear();
+    p.browser_widget_ = &browser;
+    browser.active = false;
+    page = Open(p, root, "CtxMenuLate", /*moves=*/true, {110, 60}, /*reassert_focus=*/true);
+    p.OnLanded(p.landing_generation_);
+    Check(!p.opening_ && page->ignoring() == 0 && page->focused && root.view.focus_requests == 1,
+          "after landing, web_view_ and contents_ receive focus");
+    p.widget_->active = false;
+    browser.active = true;
+    page->focused = false;
+    RunPostedTasks();
+    Check(p.widget_->active && page->focused && root.view.focus_requests == 2,
+          "post-landing queued reassert restores web contents focus");
+
+    // 14c. Context-menu open when user switched to another app (browser inactive): no focus steal.
+    base::g_posted_tasks.clear();
+    page = Open(p, root, "OtherApp", /*moves=*/false, {110, 60}, /*reassert_focus=*/true);
+    p.widget_->active = false;
+    browser.active = false;
+    const int acts_before = p.widget_->activations;
+    RunPostedTasks();
+    Check(!p.widget_->active && p.widget_->activations == acts_before,
+          "queued reassert never steals focus from another app");
+    p.widget_->active = true;
+
+    // 14d. Rapid reopen: stale 120ms CloseIfFocusMovedToBrowser(old_gen) is ignored.
+    base::g_posted_tasks.clear();
+    base::g_delayed_tasks.clear();
+    p.widget_->active = false;
+    browser.active = true;
+    p.OnWidgetActivationChanged(p.widget_.get(), false);  // binds old open_generation_
+    Open(p, root, "Reopened", /*moves=*/false, {110, 60}, /*reassert_focus=*/false);
+    p.widget_->active = false;  // even if momentarily inactive, old generation must not close it
+    RunDelayedTasks();
+    Check(p.IsOpen(), "stale 120ms blur-dismiss from prior open_generation_ is ignored");
+
+    // 14e. Shift+Click open (reassert_focus=false): never enqueues reassert; clicking back into
+    // parent browser window dismisses Peek cleanly after 120ms settle delay.
+    base::g_posted_tasks.clear();
+    base::g_delayed_tasks.clear();
+    p.Close();
+    p.browser_widget_ = &browser;
+    browser.active = false;
+    page = Open(p, root, "ShiftClick", /*moves=*/false, {110, 60}, /*reassert_focus=*/false);
+    Check(base::g_posted_tasks.empty(), "Shift+Click open does not enqueue focus reassert");
+    p.widget_->active = false;
+    browser.active = true;
+    p.OnWidgetActivationChanged(p.widget_.get(), false);
+    RunPostedTasks();
+    Check(!p.widget_->active, "Shift+Click open does not steal focus when user clicks parent browser");
+    RunDelayedTasks();
+    Check(!p.IsOpen(), "clicking back into parent browser dismisses Shift+Click Peek after 120ms");
+
+    // 14f. PreHandleKeyboardEvent intercepts Esc / Cmd+W / Cmd+O before page JS.
+    p.browser_widget_ = &browser;
+    browser.active = false;
+    page = Open(p, root, "PreHandle", /*moves=*/false);
+    input::NativeWebKeyboardEvent shift_esc{
+        blink::WebInputEvent::Type::kRawKeyDown,
+        ui::Accelerator(ui::VKEY_ESCAPE, ui::EF_SHIFT_DOWN)};
+    Check(p.PreHandleKeyboardEvent(page, shift_esc) ==
+              content::KeyboardEventProcessingResult::NOT_HANDLED,
+          "Shift+Esc is not intercepted");
+    input::NativeWebKeyboardEvent key_up{
+        blink::WebInputEvent::Type::kKeyUp,
+        ui::Accelerator(ui::VKEY_ESCAPE, ui::EF_NONE)};
+    Check(p.PreHandleKeyboardEvent(page, key_up) ==
+              content::KeyboardEventProcessingResult::NOT_HANDLED,
+          "KeyUp is not intercepted");
+
+    input::NativeWebKeyboardEvent repeat_o{
+        blink::WebInputEvent::Type::kRawKeyDown,
+        ui::Accelerator(ui::VKEY_O, ui::EF_PLATFORM_ACCELERATOR, /*repeat=*/true)};
+    Check(p.PreHandleKeyboardEvent(page, repeat_o) ==
+              content::KeyboardEventProcessingResult::HANDLED &&
+          p.IsOpen() && p.promoted_tab_calls == 0,
+          "auto-repeat Cmd/Ctrl+O is swallowed without promoting");
+
+    input::NativeWebKeyboardEvent cmd_o{
+        blink::WebInputEvent::Type::kRawKeyDown,
+        ui::Accelerator(ui::VKEY_O, ui::EF_PLATFORM_ACCELERATOR)};
+    Check(p.PreHandleKeyboardEvent(page, cmd_o) ==
+              content::KeyboardEventProcessingResult::HANDLED &&
+          !p.IsOpen() && p.promoted_tab_calls == 1,
+          "PreHandleKeyboardEvent intercepts Cmd/Ctrl+O and promotes Peek to tab");
+    Check(!p.CanHandleAccelerators(), "closed Peek refuses accelerators");
+
+    p.browser_widget_ = &browser;
+    page = Open(p, root, "CmdW", /*moves=*/false);
+    input::NativeWebKeyboardEvent cmd_w{
+        blink::WebInputEvent::Type::kRawKeyDown,
+        ui::Accelerator(ui::VKEY_W, ui::EF_PLATFORM_ACCELERATOR)};
+    Check(p.PreHandleKeyboardEvent(page, cmd_w) ==
+              content::KeyboardEventProcessingResult::HANDLED &&
+          !p.IsOpen(),
+          "PreHandleKeyboardEvent intercepts Cmd/Ctrl+W and closes Peek");
+
+    p.browser_widget_ = &browser;
+    page = Open(p, root, "BrowserEsc", /*moves=*/false);
+    Check(browser.GetFocusManager()->ProcessAccelerator(
+              ui::Accelerator(ui::VKEY_ESCAPE, ui::EF_NONE)) &&
+          !p.IsOpen(),
+          "Esc on parent browser widget closes open Peek");
   }
   std::printf("peek_lifecycle_test (life): PASS\n");
   return 0;
@@ -1037,6 +1361,14 @@ def main() -> int:
         + take("void ZanPeekWidget::OnLandingDeadline(uint64_t generation) {")
         + take("void ZanPeekWidget::OnLanded(uint64_t generation) {")
         + take("void ZanPeekWidget::CancelOpening() {")
+        + take("void ZanPeekWidget::RegisterAcceleratorsOn(")
+        + take("void ZanPeekWidget::UnregisterAcceleratorsFrom(")
+        + take("void ZanPeekWidget::ReassertFocusIfBrowserTookIt(")
+        + take("void ZanPeekWidget::CloseIfFocusMovedToBrowser(")
+        + take("void ZanPeekWidget::OnWidgetActivationChanged(")
+        + take("bool ZanPeekWidget::CanHandleAccelerators() const {")
+        + take("bool ZanPeekWidget::AcceleratorPressed(")
+        + take("content::KeyboardEventProcessingResult ZanPeekWidget::PreHandleKeyboardEvent(")
         + take("std::unique_ptr<content::WebContents> ZanPeekWidget::TakeContents(")
         + take("void ZanPeekWidget::OnEscape() {")
         + request
@@ -1056,6 +1388,19 @@ def main() -> int:
         + MOTION_MAIN.replace("@AFTERGLOW@", take("class ZanPeekWidget::Afterglow : public ui::CompositorAnimationObserver,", "\n};\n"))
     )
     build_and_run(motion, "peek_motion", (ZAN_DIR / "zan_peek_motion_policy.cc",))
+    # Verify macOS command dispatcher and root view focus contracts.
+    assert "SetFocusBehavior(FocusBehavior::ALWAYS)" in SRC, (
+        "ZanPeekRootView must be focusable during opening animation"
+    )
+    assert "InstallPeekMacCommands(" in SRC, (
+        "EnsureWidget must install macOS prePerformKeyEquivalent command handler"
+    )
+    mac_src = (ZAN_DIR / "zan_peek_widget_mac.mm").read_text(encoding="utf-8")
+    for token in ("prePerformKeyEquivalent:", 'isEqual:@"w"', 'isEqual:@"o"',
+                  "VKEY_ESCAPE", "ProcessAccelerator"):
+        assert token in mac_src, f"zan_peek_widget_mac.mm missing {token}"
+    build_gn = (ZAN_DIR / "BUILD.gn").read_text(encoding="utf-8")
+    assert '"zan_peek_widget_mac.mm"' in build_gn, "BUILD.gn missing zan_peek_widget_mac.mm"
     print("peek_lifecycle_test: PASS")
     return 0
 
