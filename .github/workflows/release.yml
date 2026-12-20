@@ -256,6 +256,21 @@ jobs:
           source ui/deps.env
           echo "pion_rev=${PION_REV}" >> "$GITHUB_OUTPUT"
           echo "invar_rev=${INVAR_REV}" >> "$GITHUB_OUTPUT"
+          CLANG_ID="$(clang --version | head -n 1 | tr -cs 'A-Za-z0-9._-' '-' | sed 's/-$//')"
+          SDK_ID="$(xcrun --show-sdk-version 2>/dev/null || echo unknown)"
+          echo "MACOS_TC_ID=${CLANG_ID}-sdk${SDK_ID}" >> "$GITHUB_ENV"
+
+      # Limit reuse of CI's compiled objects to main. Keep both pins and
+      # the native toolchain in the fallback key, and never save from release.
+      - name: Restore macOS UI Pion CAS from main CI
+        if: github.ref == 'refs/heads/main'
+        timeout-minutes: 2
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/pion-cas
+          key: zan-macos-ui-pion-cas-v2-${{ env.MACOS_TC_ID }}-${{ steps.deps.outputs.pion_rev }}-${{ steps.deps.outputs.invar_rev }}-${{ hashFiles('ui/packages/**', 'updater/pion/**', 'ui/scripts/deps-icons.sh', 'ui/scripts/gen_icon_pack.py', 'ui/scripts/icon_map.txt', 'ui/scripts/icon_pack_empty/**') }}
+          restore-keys: |
+            zan-macos-ui-pion-cas-v2-${{ env.MACOS_TC_ID }}-${{ steps.deps.outputs.pion_rev }}-${{ steps.deps.outputs.invar_rev }}-
 
       - name: Restore Pion toolchain cache (macOS arm64)
         id: pion-cache
@@ -302,6 +317,7 @@ jobs:
         env:
           PIONC: ${{ github.workspace }}/.pion/out/pionc2
           PION_QBE: ${{ github.workspace }}/.pion/out/qbe
+          PION_CACHE_DIR: ${{ runner.temp }}/pion-cas
           PION_RT_LIB: ${{ github.workspace }}/.pion/out/libpionrt.a
         run: |
           set -euo pipefail
@@ -332,6 +348,7 @@ jobs:
           # package-mac.mjs builds zan-updater and the release tool with the pinned pionc and std.
           PIONC: ${{ github.workspace }}/.pion/out/pionc2
           PION_QBE: ${{ github.workspace }}/.pion/out/qbe
+          PION_CACHE_DIR: ${{ runner.temp }}/pion-cas
           PION_RT_LIB: ${{ github.workspace }}/.pion/out/libpionrt.a
           PION_SRC: ${{ github.workspace }}/ui/deps/pion
         run: |
@@ -469,6 +486,22 @@ jobs:
           source ui/deps.env
           echo "pion_rev=${PION_REV}" >> "$GITHUB_OUTPUT"
           echo "invar_rev=${INVAR_REV}" >> "$GITHUB_OUTPUT"
+          CLANG_ID="$("/c/Program Files/LLVM/bin/clang.exe" --version | head -n 1 | tr -cs 'A-Za-z0-9._-' '-' | sed 's/-$//')"
+          MSVC_ID="$(ls "/c/Program Files/Microsoft Visual Studio/2022/Enterprise/VC/Tools/MSVC" 2>/dev/null | grep -E '^[0-9][0-9.]*$' | sort -V | tail -n 1 || true)"
+          WINSDK_ID="$(ls "/c/Program Files (x86)/Windows Kits/10/Include" 2>/dev/null | grep -E '^[0-9][0-9.]*$' | sort -V | tail -n 1 || true)"
+          echo "WIN_TC_ID=${CLANG_ID}-msvc${MSVC_ID:-unknown}-sdk${WINSDK_ID:-unknown}" >> "$GITHUB_ENV"
+
+      # Limit reuse of CI's compiled objects to main. Keep both pins and
+      # the native toolchain in the fallback key, and never save from release.
+      - name: Restore Windows UI Pion CAS from main CI
+        if: github.ref == 'refs/heads/main'
+        timeout-minutes: 2
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}\pion-cas
+          key: zan-win-ui-pion-cas-v2-${{ env.WIN_TC_ID }}-${{ steps.deps.outputs.pion_rev }}-${{ steps.deps.outputs.invar_rev }}-${{ hashFiles('ui/packages/**', 'updater/pion/**', 'ui/scripts/deps-icons.sh', 'ui/scripts/gen_icon_pack.py', 'ui/scripts/icon_map.txt', 'ui/scripts/icon_pack_empty/**') }}
+          restore-keys: |
+            zan-win-ui-pion-cas-v2-${{ env.WIN_TC_ID }}-${{ steps.deps.outputs.pion_rev }}-${{ steps.deps.outputs.invar_rev }}-
 
       - name: Setup Windows pionc toolchain
         uses: ./.github/actions/setup-win-pion
