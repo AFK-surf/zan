@@ -23,6 +23,12 @@ on:
       signed_windows:
         type: boolean
         default: false
+      repeats:
+        type: string
+        default: '1'
+      suites:
+        type: string
+        default: 'all'
 
 permissions:
   contents: read
@@ -31,6 +37,7 @@ permissions:
 jobs:
   desktop:
     name: ${{ matrix.suite }}
+    if: inputs.repeats == '1' && inputs.suites == 'all'
     strategy:
       fail-fast: false
       matrix:
@@ -233,9 +240,197 @@ jobs:
             fi
           fi
 
+  soak:
+    name: soak
+    if: inputs.version == '' && (inputs.repeats != '1' || inputs.suites != 'all')
+    runs-on: ${{ inputs.platform == 'win32-x64' && 'windows-2022' || 'macos-15' }}
+    timeout-minutes: 25
+    env:
+      ZAN_VERSION: ${{ inputs.version }}
+      ZAN_CAPTURE_CRASHPAD: ${{ inputs.platform == 'win32-x64' }}
+      ZAN_DISABLE_CRASH_UPLOAD: "1"
+    steps:
+      - name: Record job start
+        shell: bash
+        run: echo "JOB_START_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
+
+      - name: Disable Spotlight
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          (sudo mdutil -a -i off >/dev/null 2>&1 || true) </dev/null >/dev/null 2>&1 &
+          touch "$RUNNER_TEMP/.metadata_never_index" 2>/dev/null || true
+
+      - name: Turn off Defender real-time scan
+        if: runner.os == 'Windows' && inputs.version == ''
+        shell: pwsh
+        run: |
+          $sw = [Diagnostics.Stopwatch]::StartNew()
+          $paths = @($env:GITHUB_WORKSPACE, $env:RUNNER_TEMP, $env:RUNNER_TOOL_CACHE, (Join-Path $env:USERPROFILE ".cache"), $env:LOCALAPPDATA) |
+            Where-Object { $_ }
+          $ps = [powershell]::Create()
+          [void]$ps.AddScript({
+            param($paths)
+            try { Set-MpPreference -DisableRealtimeMonitoring $true -ErrorAction Stop } catch { $err = " ($($_.Exception.Message))" }
+            try { Add-MpPreference -ExclusionPath $paths -ErrorAction Stop; $ex = "excluded $($paths.Count) dirs" }
+            catch { $ex = "exclusions skipped: $($_.Exception.Message)" }
+            try { $rtp = if ((Get-MpComputerStatus).RealTimeProtectionEnabled) { "enabled$err" } else { "disabled" } }
+            catch { $rtp = "unknown: $($_.Exception.Message)" }
+            "Defender rtp=$rtp; $ex"
+          }).AddArgument($paths)
+          $run = $ps.BeginInvoke()
+          if ($run.AsyncWaitHandle.WaitOne(12000)) {
+            Write-Host "$($ps.EndInvoke($run)); configured in $($sw.ElapsedMilliseconds) ms"
+          } else {
+            [void]$ps.BeginStop($null, $null)
+            Write-Host "::warning title=Defender::not configured after $($sw.ElapsedMilliseconds) ms; continuing with the runner default"
+            [Console]::Out.Flush()
+            [Environment]::Exit(0)
+          }
+
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Verify artifact ${{ inputs.artifact_id }} sha256:${{ inputs.digest }}
+        id: verify_artifact
+        shell: bash
+        env:
+          SUITES: ${{ inputs.suites }}
+          GH_TOKEN: ${{ github.token }}
+          PLATFORM: ${{ inputs.platform }}
+          ART_ID: ${{ inputs.artifact_id }}
+          DIGEST: ${{ inputs.digest }}
+        run: |
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            ZAN_GIT_BASH="$(cygpath -w "${BASH%.[eE][xX][eE]}.exe")"
+            export ZAN_GIT_BASH
+            if [[ "$SUITES" == all ]]; then
+              printf 'ZAN_GIT_BASH=%s\n' "$ZAN_GIT_BASH" >> "$GITHUB_OUTPUT"
+            fi
+          fi
+          python .github/scripts/browser_desktops.py download "$PLATFORM" "$ART_ID" "$DIGEST"
+
+      - name: Prepare browser
+        timeout-minutes: 3
+        uses: ./.github/actions/real-browser
+        with:
+          platform: ${{ inputs.platform }}
+          version: ${{ inputs.version }}
+
+      - name: Run profiles
+        id: suite
+        timeout-minutes: 20
+        shell: bash
+        env:
+          REPEATS: ${{ inputs.repeats }}
+        run: |
+          set -euo pipefail
+          if [[ ! "${REPEATS}" =~ ^[1-8]$ ]]; then
+            echo "::error::Invalid repeats='${REPEATS}' (expected integer 1..8)" >&2
+            exit 1
+          fi
+          for iter in $(seq 1 "${REPEATS}"); do
+            echo "=== [soak] suite=profiles repeat=${iter}/${REPEATS} ==="
+            if [[ "${iter}" -eq 1 ]]; then
+              python ui/scripts/real_browser/profiles.py --suite profiles "$CANDIDATE_FLAG" "$CANDIDATE"
+            else
+              GITHUB_OUTPUT="" python ui/scripts/real_browser/profiles.py --suite profiles "$CANDIDATE_FLAG" "$CANDIDATE"
+            fi
+          done
+
+      - name: Run multiselect
+        id: multiselect
+        if: success()
+        timeout-minutes: 2
+        shell: bash
+        env:
+          ENGINE_EXE: ${{ steps.suite.outputs.engine_exe }}
+        run: |
+          set -euo pipefail
+          test "$CANDIDATE_FLAG" = --ui
+          python ui/scripts/real_browser/multiselect.py --exe "${ENGINE_EXE:?}" --ui "${CANDIDATE:?}"
+
+      - name: Run sidebar
+        if: success() && steps.suite.outcome == 'success' && steps.multiselect.outcome == 'success'
+        timeout-minutes: 2
+        shell: bash
+        env:
+          ENGINE_EXE: ${{ steps.suite.outputs.engine_exe }}
+        run: |
+          set -euo pipefail
+          test "$CANDIDATE_FLAG" = --ui
+          python ui/scripts/real_browser/profiles.py --suite sidebar --exe "${ENGINE_EXE:?}" --ui "${CANDIDATE:?}"
+
+      - name: Run layout
+        if: inputs.suites == 'all'
+        timeout-minutes: 20
+        shell: bash
+        env:
+          REPEATS: ${{ inputs.repeats }}
+        run: |
+          set -euo pipefail
+          if [[ ! "${REPEATS}" =~ ^[1-8]$ ]]; then
+            echo "::error::Invalid repeats='${REPEATS}' (expected integer 1..8)" >&2
+            exit 1
+          fi
+          for iter in $(seq 1 "${REPEATS}"); do
+            echo "=== [soak] suite=layout repeat=${iter}/${REPEATS} ==="
+            GITHUB_OUTPUT="" python ui/scripts/real_browser/profiles.py --suite layout "$CANDIDATE_FLAG" "$CANDIDATE"
+          done
+
+      - name: Verify trace ${{ inputs.trace_id }} sha256:${{ inputs.trace_digest }}
+        if: inputs.suites == 'all' && inputs.trace_id != ''
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PLATFORM: ${{ inputs.platform }}
+          ZAN_GIT_BASH: ${{ steps.verify_artifact.outputs.ZAN_GIT_BASH }}
+          TRACE_ID: ${{ inputs.trace_id }}
+          TRACE_DIGEST: ${{ inputs.trace_digest }}
+        run: python .github/scripts/browser_desktops.py trace "$PLATFORM" "$TRACE_ID" "$TRACE_DIGEST"
+
+      - name: Run trace
+        if: inputs.suites == 'all' && inputs.trace_id != ''
+        timeout-minutes: 2
+        shell: bash
+        env:
+          ZAN_REQUIRE_ACTION_TRACE: '1'
+        run: python ui/scripts/real_browser/profiles.py --suite profiles --ui "ui/out/trace/${CANDIDATE##*/}"
+
+      - name: Summarize Windows browser crashes
+        if: failure() && runner.os == 'Windows'
+        env:
+          SUITE: soak
+        run: python ui/scripts/real_browser/crash_artifacts.py
+
+      - name: Upload Windows browser crashes
+        if: failure() && runner.os == 'Windows'
+        uses: actions/upload-artifact@v4
+        with:
+          name: browser-crashes-win32-x64-soak-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/zan-crashes/**/*.dmp
+            ${{ runner.temp }}/zan-crashes/**/*.json
+          retention-days: 3
+
+      - name: Check 60s duration target
+        if: always()
+        shell: bash
+        run: |
+          if [[ "${JOB_START_EPOCH:-}" =~ ^[0-9]+$ ]]; then
+            ELAPSED=$(( $(date +%s) - JOB_START_EPOCH ))
+            echo "soak took ${ELAPSED}s"
+            if [ "$ELAPSED" -gt 60 ]; then
+              echo "::warning title=CI duration > 60s::soak took ${ELAPSED}s (target <= 60s)"
+            fi
+          fi
+
   budget:
     name: Wall clock
-    needs: desktop
+    needs: [desktop, soak]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 3
@@ -256,8 +451,16 @@ jobs:
           ZAN_VERSION: ${{ inputs.version }}
           TRACE_ID: ${{ inputs.trace_id }}
           TRACE_DIGEST: ${{ inputs.trace_digest }}
+          SOAK_REPEATS: ${{ inputs.repeats }}
+          SOAK_SUITES: ${{ inputs.suites }}
         run: |
-          test "${{ needs.desktop.result }}" = success
+          if [[ "${SOAK_REPEATS}" == "1" && "${SOAK_SUITES}" == "all" ]]; then
+            test "${{ needs.desktop.result }}" = success
+            test "${{ needs.soak.result }}" = skipped
+          else
+            test "${{ needs.soak.result }}" = success
+            test "${{ needs.desktop.result }}" = skipped
+          fi
           python3 .github/scripts/browser_desktops.py check "$PLATFORM" "$ART_ID" "$DIGEST"
 
       - name: Check 60s duration target

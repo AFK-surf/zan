@@ -502,9 +502,14 @@ class DesktopTest(unittest.TestCase):
 
     def test_ci_and_release_share_only_the_tested_artifact(self):
         workflows = Path(__file__).resolve().parents[1] / "workflows"
-        desktop = (workflows / "browser-desktops.yml").read_text()
+        full = (workflows / "browser-desktops.yml").read_text()
+        desktop = full.split("\n  desktop:\n", 1)[1].split("\n  soak:\n", 1)[0]
+        soak = full.split("\n  soak:\n", 1)[1].split("\n  budget:\n", 1)[0]
+        budget = full.split("\n  budget:\n", 1)[1]
         self.assertIn('printf \'ZAN_GIT_BASH=%s\\n\' "$ZAN_GIT_BASH" >> "$GITHUB_OUTPUT"', desktop)
         self.assertIn('ZAN_GIT_BASH: ${{ steps.verify_artifact.outputs.ZAN_GIT_BASH }}', desktop)
+        self.assertIn("if: inputs.repeats == '1' && inputs.suites == 'all'\n", desktop)
+        self.assertIn("timeout-minutes: 5\n", desktop)
         self.assertIn("suite: [profiles, layout]", desktop)
         self.assertIn("timeout-minutes: ${{ matrix.suite == 'profiles' && 3 || 2 }}", desktop)
         self.assertIn('profiles.py --suite "$SUITE" "$CANDIDATE_FLAG" "$CANDIDATE"', desktop)
@@ -523,8 +528,12 @@ class DesktopTest(unittest.TestCase):
         self.assertLess(desktop.index("Verify trace "), desktop.index("Run trace"))
         self.assertEqual(desktop.count("ZAN_REQUIRE_ACTION_TRACE: '1'"), 1)
         self.assertIn('profiles.py --suite profiles --ui "ui/out/trace/${CANDIDATE##*/}"', desktop)
-        self.assertIn("needs: desktop", desktop)
-        self.assertIn("browser_desktops.py check", desktop)
+        # Soak job uses a dedicated non-matrix job with its own real-browser preparation and trace gate.
+        self.assertNotIn("strategy:", soak)
+        self.assertEqual(soak.count("uses: ./.github/actions/real-browser"), 1)
+        self.assertEqual(soak.count("ZAN_REQUIRE_ACTION_TRACE: '1'"), 1)
+        self.assertIn("needs: [desktop, soak]", budget)
+        self.assertIn("browser_desktops.py check", budget)
         for source, jobs in (("ci", ("native-ui", "native-ui-win")), ("release", ("macos-arm64", "windows-x64"))):
             text = (workflows / f"{source}.yml").read_text()
             self.assertEqual(text.count("uses: ./.github/workflows/browser-desktops.yml"), 2)
@@ -541,6 +550,242 @@ class DesktopTest(unittest.TestCase):
                 self.assertIn(f"name: Browser {platform}\n", text)
                 self.assertIn("artifact_id: ${{ needs."+job+".outputs.artifact_id }}", text)
                 self.assertIn("digest: ${{ needs."+job+".outputs.digest }}", text)
+
+    def test_soak_job_budgets_alignment_and_validation(self):
+        def soak_fixture(platform, *, suites="profiles", prepare=20, profiles_dur=1200,
+                         multiselect_dur=20, sidebar_dur=56, layout_dur=120, trace_dur=60, tail=10):
+            row, jobs, trace = ci_fixture(platform, skew=0)
+            skipped_desktops = [
+                dict(jobs[0], status="completed", conclusion="skipped", steps=[]),
+                dict(jobs[1], status="completed", conclusion="skipped", steps=[]),
+            ]
+            t = prepare
+            items = [
+                step(f"Verify artifact 31 {row['digest']}", 0, 4),
+                step("Prepare browser", 5, prepare),
+                step("Run profiles", t, t + profiles_dur),
+            ]
+            t += profiles_dur
+            items.append(step("Run multiselect", t, t + multiselect_dur))
+            t += multiselect_dur
+            items.append(step("Run sidebar", t, t + sidebar_dur))
+            t += sidebar_dur
+            if suites == "all":
+                items.append(step("Run layout", t, t + layout_dur))
+                t += layout_dur
+                items.append(step(f"Verify trace 32 {trace['digest']}", t, t + 5))
+                t += 5
+                items.append(step("Run trace", t, t + trace_dur))
+                t += trace_dur
+            else:
+                items.extend([
+                    dict(step("Run layout", 0, 0), conclusion="skipped"),
+                    dict(step(f"Verify trace 32 {trace['digest']}", 0, 0), conclusion="skipped"),
+                    dict(step("Run trace", 0, 0), conclusion="skipped"),
+                ])
+            soak_job = dict(
+                name=f"Browser {platform} / soak", status="completed", conclusion="success",
+                run_id=42, run_attempt=2, created_at=stamp(0), started_at=stamp(0),
+                completed_at=stamp(t + tail), steps=items,
+            )
+            return row, [*skipped_desktops, soak_job], trace
+
+        for platform in ("darwin-arm64", "win32-x64"):
+            # 8x profiles soak at exact step limit (1200s = 20m YAML cap) and within 1500s wall passes.
+            row, jobs, _trace = soak_fixture(platform, suites="profiles", prepare=20, profiles_dur=1200)
+            with redirect_stdout(io.StringIO()) as out:
+                gates.check(jobs, 42, 2, platform, row, False, repeats=8, suites="profiles")
+            self.assertIn(f"{platform} soak (profiles x8): prepare 20s, profiles 1200s", out.getvalue())
+
+            # Exceeding the unified 1200s (20m) step cap fails even for repeats=8 (not 1440s).
+            row_over, jobs_over, _ = soak_fixture(platform, suites="profiles", prepare=20, profiles_dur=1201)
+            with redirect_stdout(io.StringIO()), self.assertRaisesRegex(ValueError, "profiles exceeded 1200s"):
+                gates.check(jobs_over, 42, 2, platform, row_over, False, repeats=8, suites="profiles")
+
+            # Exceeding profiles_total = min(1380, 180 + 1200) = 1380s fails (prepare 181s -> prep cap; 180+1200=1380 passes).
+            row_tot, jobs_tot, _ = soak_fixture(platform, suites="profiles", prepare=180, profiles_dur=1200,
+                                                multiselect_dur=10, sidebar_dur=10, tail=0)
+            with redirect_stdout(io.StringIO()):
+                gates.check(jobs_tot, 42, 2, platform, row_tot, False, repeats=8, suites="profiles")
+
+            # Exceeding the 25m (1500s) soak job wall cap fails.
+            with redirect_stdout(io.StringIO()), self.assertRaisesRegex(ValueError, "1501s"):
+                jobs[-1]["completed_at"] = stamp(1501)
+                gates.check(jobs, 42, 2, platform, row, False, repeats=8, suites="profiles")
+
+            # suites=all with repeats=8 checks layout (limit min(1200, 120*8)=960s) and trace.
+            row_all, jobs_all, trace_all = soak_fixture(platform, suites="all", prepare=20, profiles_dur=300,
+                                                        layout_dur=960, trace_dur=60, tail=10)
+            with redirect_stdout(io.StringIO()):
+                gates.check(jobs_all, 42, 2, platform, row_all, False, trace=trace_all, repeats=8, suites="all")
+            row_l_over, jobs_l_over, trace_l_over = soak_fixture(platform, suites="all", prepare=20, profiles_dur=200,
+                                                                 layout_dur=961, trace_dur=60, tail=10)
+            with redirect_stdout(io.StringIO()), self.assertRaisesRegex(ValueError, "layout exceeded 960s"):
+                gates.check(jobs_l_over, 42, 2, platform, row_l_over, False, trace=trace_l_over, repeats=8, suites="all")
+
+            # If layout or trace unexpectedly ran under suites=profiles, fail.
+            row_bad, jobs_bad, _ = soak_fixture(platform, suites="profiles", prepare=20, profiles_dur=100)
+            jobs_bad[-1]["steps"][-3]["conclusion"] = "success"
+            with redirect_stdout(io.StringIO()), self.assertRaisesRegex(ValueError, "Unexpected layout or trace"):
+                gates.check(jobs_bad, 42, 2, platform, row_bad, False, repeats=8, suites="profiles")
+
+            # If a desktop job was not skipped during soak mode, fail.
+            row_d, jobs_d, _ = soak_fixture(platform, suites="profiles", prepare=20, profiles_dur=100)
+            jobs_d[0]["conclusion"] = "success"
+            with redirect_stdout(io.StringIO()), self.assertRaisesRegex(ValueError, "Expected profiles desktop job to be skipped"):
+                gates.check(jobs_d, 42, 2, platform, row_d, False, repeats=8, suites="profiles")
+
+            # Release checks can never run soak mode.
+            row_rel, jobs_rel, _ = soak_fixture(platform, suites="profiles", prepare=20, profiles_dur=100)
+            with self.assertRaisesRegex(ValueError, "Release checks require"):
+                gates.check(jobs_rel, 42, 2, platform, row_rel, True, repeats=8, suites="profiles")
+            with self.assertRaisesRegex(ValueError, "Release checks require"):
+                gates.check(jobs_rel, 42, 2, platform, row_rel, True, repeats=2, suites="all")
+
+        # Default mode fails if soak job unexpectedly ran instead of being skipped.
+        row, jobs, trace = ci_fixture("win32-x64", skew=0)
+        soak_ran = dict(jobs[0], name="Browser win32-x64 / soak", conclusion="success")
+        with redirect_stdout(io.StringIO()), self.assertRaisesRegex(ValueError, "Unexpected soak job run"):
+            gates.check([*jobs, soak_ran], 42, 2, "win32-x64", row, False, trace=trace)
+
+        for bad_repeats in (0, 9, -1, True, "8"):
+            with self.assertRaisesRegex(ValueError, "Invalid repeats"):
+                gates.check(jobs, 42, 2, "win32-x64", row, False, trace=trace, repeats=bad_repeats)
+        for bad_suites in ("", "layout", "both"):
+            with self.assertRaisesRegex(ValueError, "Invalid suites"):
+                gates.check(jobs, 42, 2, "win32-x64", row, False, trace=trace, suites=bad_suites)
+
+    def test_workflow_dispatch_soak_inputs_and_zero_non_dispatch_impact(self):
+        workflows = Path(__file__).resolve().parents[1] / "workflows"
+        ci = (workflows / "ci.yml").read_text()
+        full_bd = (workflows / "browser-desktops.yml").read_text()
+        desktop = full_bd.split("\n  desktop:\n", 1)[1].split("\n  soak:\n", 1)[0]
+        soak = full_bd.split("\n  soak:\n", 1)[1].split("\n  budget:\n", 1)[0]
+        budget = full_bd.split("\n  budget:\n", 1)[1]
+        release = (workflows / "release.yml").read_text()
+
+        # ci.yml exposes all 1..8 options and forwards resolved outputs to both browser jobs.
+        for n in range(1, 9):
+            self.assertIn(f"          - '{n}'\n", ci)
+        for snippet in (
+            "browser_repeats:",
+            "browser_suites:",
+            "browser_repeats: ${{ steps.soak.outputs.repeats }}",
+            "browser_suites: ${{ steps.soak.outputs.suites }}",
+            "repeats: ${{ needs.changes.outputs.browser_repeats }}",
+            "suites: ${{ needs.changes.outputs.browser_suites }}",
+        ):
+            self.assertIn(snippet, ci)
+        self.assertEqual(ci.count("repeats: ${{ needs.changes.outputs.browser_repeats }}"), 2)
+        self.assertEqual(ci.count("suites: ${{ needs.changes.outputs.browser_suites }}"), 2)
+
+        # browser-desktops.yml keeps desktop 100% original (5m timeout) and isolates soak in its own 25m job.
+        for snippet in (
+            "      repeats:\n        type: string\n        default: '1'\n",
+            "      suites:\n        type: string\n        default: 'all'\n",
+        ):
+            self.assertIn(snippet, full_bd)
+        self.assertIn("    if: inputs.repeats == '1' && inputs.suites == 'all'\n", desktop)
+        self.assertIn("    runs-on: ${{ inputs.platform == 'win32-x64' && 'windows-2022' || 'macos-15' }}\n", desktop)
+        self.assertIn("    timeout-minutes: 5\n", desktop)
+        self.assertIn('      ZAN_DISABLE_CRASH_UPLOAD: "1"\n', desktop)
+        self.assertIn("          name: browser-crashes-win32-x64-${{ matrix.suite }}-${{ github.run_attempt }}\n", desktop)
+
+        self.assertIn("    if: inputs.version == '' && (inputs.repeats != '1' || inputs.suites != 'all')\n", soak)
+        self.assertIn("    runs-on: ${{ inputs.platform == 'win32-x64' && 'windows-2022' || 'macos-15' }}\n", soak)
+        self.assertIn("    timeout-minutes: 25\n", soak)
+        self.assertIn('      ZAN_DISABLE_CRASH_UPLOAD: "1"\n', soak)
+        self.assertIn("          name: browser-crashes-win32-x64-soak-${{ github.run_attempt }}\n", soak)
+        self.assertIn("          SOAK_REPEATS: ${{ inputs.repeats }}\n", budget)
+        self.assertIn("          SOAK_SUITES: ${{ inputs.suites }}\n", budget)
+        self.assertNotIn("repeats:", release)
+        self.assertNotIn("suites:", release)
+
+        # Execute the exact soak resolver script from ci.yml against all events and edge inputs.
+        soak_step = ci.split("- name: Resolve browser soak inputs\n", 1)[1].split("run: |\n", 1)[1]
+        soak_lines = []
+        for line in soak_step.splitlines():
+            if line and not line.startswith("          "):
+                break
+            soak_lines.append(line[10:] if len(line) >= 10 else "")
+        soak_script = "\n".join(soak_lines) + "\n"
+        with tempfile.TemporaryDirectory() as tmp:
+            for event in ("pull_request", "push", "merge_group", "schedule"):
+                out = Path(tmp, f"{event}.out")
+                res = subprocess.run(
+                    ["bash", "-e", "-c", soak_script],
+                    env={"PATH": "/usr/bin:/bin", "EVENT_NAME": event, "INPUT_REPEATS": "8",
+                         "INPUT_SUITES": "profiles", "GITHUB_OUTPUT": str(out)},
+                    capture_output=True, text=True,
+                )
+                self.assertEqual(res.returncode, 0, res.stderr)
+                self.assertEqual(out.read_text(), "repeats=1\nsuites=all\n")
+
+            for inp_r, inp_s, want_r, want_s in (
+                ("", "", "1", "all"),
+                ("1", "all", "1", "all"),
+                ("3", "profiles", "3", "profiles"),
+                ("8", "profiles", "8", "profiles"),
+                ("4", "all", "4", "all"),
+            ):
+                out = Path(tmp, f"ok-{inp_r}-{inp_s}.out")
+                res = subprocess.run(
+                    ["bash", "-e", "-c", soak_script],
+                    env={"PATH": "/usr/bin:/bin", "EVENT_NAME": "workflow_dispatch", "INPUT_REPEATS": inp_r,
+                         "INPUT_SUITES": inp_s, "GITHUB_OUTPUT": str(out)},
+                    capture_output=True, text=True,
+                )
+                self.assertEqual(res.returncode, 0, res.stderr)
+                self.assertEqual(out.read_text(), f"repeats={want_r}\nsuites={want_s}\n")
+
+            for bad_r, bad_s in (("0", "all"), ("9", "all"), ("abc", "all"), ("1", "layout"), ("8", "invalid")):
+                out = Path(tmp, f"bad-{bad_r}-{bad_s}.out")
+                res = subprocess.run(
+                    ["bash", "-e", "-c", soak_script],
+                    env={"PATH": "/usr/bin:/bin", "EVENT_NAME": "workflow_dispatch", "INPUT_REPEATS": bad_r,
+                         "INPUT_SUITES": bad_s, "GITHUB_OUTPUT": str(out)},
+                    capture_output=True, text=True,
+                )
+                self.assertNotEqual(res.returncode, 0, f"Expected failure for repeats={bad_r!r} suites={bad_s!r}")
+
+        # Execute the exact Run profiles loop script from soak job with a stub python.
+        run_step = soak.split("- name: Run profiles\n", 1)[1].split("run: |\n", 1)[1]
+        run_lines = []
+        for line in run_step.splitlines():
+            if line and not line.startswith("          "):
+                break
+            run_lines.append(line[10:] if len(line) >= 10 else "")
+        run_script = "\n".join(run_lines) + "\n"
+        with tempfile.TemporaryDirectory() as tmp:
+            calls_log = Path(tmp, "calls.log")
+            gh_out = Path(tmp, "gh.out")
+            stub = (
+                f'python() {{\n'
+                f'  printf "args=%s gh_out=%s\\n" "$*" "${{GITHUB_OUTPUT:-}}" >> "{calls_log}"\n'
+                f'  if [[ -n "${{GITHUB_OUTPUT:-}}" ]]; then echo "engine_exe=/fake/chrome" >> "$GITHUB_OUTPUT"; fi\n'
+                f'}}\n'
+            )
+            res = subprocess.run(
+                ["bash", "-e", "-c", stub + run_script],
+                env={"PATH": "/usr/bin:/bin", "REPEATS": "3",
+                     "CANDIDATE_FLAG": "--ui", "CANDIDATE": "ui/out/zan.dll", "GITHUB_OUTPUT": str(gh_out)},
+                capture_output=True, text=True,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            calls = calls_log.read_text().splitlines()
+            self.assertEqual(len(calls), 3)
+            self.assertIn(f"gh_out={gh_out}", calls[0])
+            self.assertTrue(calls[1].endswith("gh_out="))
+            self.assertTrue(calls[2].endswith("gh_out="))
+            self.assertEqual(gh_out.read_text().splitlines(), ["engine_exe=/fake/chrome"])
+            for bad_r in ("0", "9", "x"):
+                bad_res = subprocess.run(
+                    ["bash", "-e", "-c", stub + run_script],
+                    env={"PATH": "/usr/bin:/bin", "REPEATS": bad_r,
+                         "CANDIDATE_FLAG": "--ui", "CANDIDATE": "ui/out/zan.dll", "GITHUB_OUTPUT": str(gh_out)},
+                    capture_output=True, text=True,
+                )
+                self.assertNotEqual(bad_res.returncode, 0)
 
 
 if __name__ == "__main__":
