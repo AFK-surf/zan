@@ -624,7 +624,7 @@ pub fn zan_store_to_shell_model(
     dock: fn() {
       let d = shell_ui::DockState::default()
       let sw = store.sidebar_width.get()
-      shell_ui::DockState::{ ..d, sidebar_open: store.sidebar_pinned.get(), sidebar_width: sw.to_double() }
+      shell_ui::DockState::{ ..d, sidebar_open: store.sidebar_pinned.get(), sidebar_docking: store.sidebar_docking.get(), sidebar_width: sw.to_double() }
     },
     page: fn() {
       let base = shell_ui::PageLayoutState::default()

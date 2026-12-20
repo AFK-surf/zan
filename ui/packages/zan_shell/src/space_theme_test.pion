@@ -498,6 +498,19 @@ test "windowTranslucent: docked sidebar/NTP/TopToolbar stay clear, flyout and Pr
     t.run_for(100.0)
     debug_assert(has_opaque_bg(t, 240.0, 720.0), "floating flyout sidebar must remain opaque")
 
+    // 3b. Docking transition (sidebarPresentation=pinned + sidebarDocking=true) keeps
+    //     docked layout geometry (sidebar_open=true) while holding opaque card ground
+    //     until sidebarDocking clears.
+    let docking_snap = mk_snap(true, "pinned", false).replace("\"sidebarPresentation\":\"pinned\"", "\"sidebarPresentation\":\"pinned\",\"sidebarDocking\":true")
+    store.apply_snapshot(parse_snapshot_json(docking_snap))
+    t.run_for(100.0)
+    debug_assert(store.sidebar_pinned.untracked() && store.sidebar_docking.untracked(), "docking keeps pinned layout + docking flag")
+    debug_assert(has_opaque_bg(t, 240.0, 720.0), "docking flyout sidebar must remain opaque while over web page")
+    store.apply_snapshot(parse_snapshot_json(mk_snap(true, "pinned", false)))
+    t.run_for(100.0)
+    debug_assert(!store.sidebar_docking.untracked(), "settled docked snapshot clears sidebar_docking")
+    debug_assert(!has_opaque_bg(t, 240.0, 720.0), "settled docked sidebar restores translucent root ground")
+
     // 4. Private window receives windowTranslucent=false from host single source of truth.
     store.apply_snapshot(parse_snapshot_json(mk_snap(false, "pinned", true)))
     t.run_for(100.0)

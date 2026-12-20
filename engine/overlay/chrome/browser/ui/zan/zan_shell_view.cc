@@ -588,6 +588,18 @@ void ZanShellView::SetTrailingSeamInsetDip(int inset_dip) {
   }
 }
 
+void ZanShellView::SetDockingFlyoutActive(bool active) {
+  if (docking_flyout_active_ != active) {
+    docking_flyout_active_ = active;
+    // Publish before sizing the native child so the sidebar keeps an opaque
+    // backdrop while docking_flyout slides over the page and restores
+    // translucency as soon as the dock settles.
+    if (invar_sidebar_) {
+      invar_sidebar_->PushSnapshot();
+    }
+  }
+}
+
 int ZanShellView::GetFlyoutWindowInset() const {
   auto* contents = browser_->GetTabStripModel()->GetActiveWebContents();
   return FlyoutWindowInset(GetWidget() && GetWidget()->IsFullscreen(),

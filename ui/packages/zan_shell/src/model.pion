@@ -309,6 +309,7 @@ pub struct SidebarSnapshot {
   pub split_active : Bool
   pub sidebar_width : Int
   pub sidebar_presentation : String
+  pub sidebar_docking : Bool
   ///| The sidebar's style (`zan.sidebar_mode`): `"arc"` (the wide sidebar, and what an older host that says nothing
   ///| means) or `"icon_rail"` (Zen's collapsed rail of icons).
   pub sidebar_mode : String
@@ -385,6 +386,7 @@ pub fn SidebarSnapshot::empty() -> SidebarSnapshot {
     split_active: false,
     sidebar_width: 240,
     sidebar_presentation: "",
+    sidebar_docking: false,
     sidebar_mode: SIDEBAR_MODE_ARC,
     sidebar_side: SIDEBAR_SIDE_LEFT,
     window_width: 0,
@@ -1210,6 +1212,7 @@ pub fn parse_snapshot_packet(raw : String) -> SnapshotPacket {
   let mut auto_pip_enabled = true
   let mut split_active = false
   let mut sidebar_presentation = ""
+  let mut sidebar_docking = false
   let mut sidebar_width = 240
   let mut sidebar_mode = SIDEBAR_MODE_ARC
   let mut sidebar_side = SIDEBAR_SIDE_LEFT
@@ -1286,6 +1289,7 @@ pub fn parse_snapshot_packet(raw : String) -> SnapshotPacket {
     else if sj_key_eq(j, "autoPipEnabled") { auto_pip_enabled = sj_read_bool(j, true) }
     else if sj_key_eq(j, "splitActive") { split_active = sj_read_bool(j, false) }
     else if sj_key_eq(j, "sidebarPresentation") { sidebar_presentation = sj_read_str(j, "") }
+    else if sj_key_eq(j, "sidebarDocking") { sidebar_docking = sj_read_bool(j, false) }
     else if sj_key_eq(j, "sidebarWidth") { sidebar_width = sj_read_int(j, 240) }
     else if sj_key_eq(j, "sidebarMode") { sidebar_mode = sidebar_mode_of(sj_read_str(j, "")) }
     else if sj_key_eq(j, "sidebarSide") { sidebar_side = sidebar_side_of(sj_read_str(j, "")) }
@@ -1394,7 +1398,7 @@ pub fn parse_snapshot_packet(raw : String) -> SnapshotPacket {
     },
     boosts, boosts_known, boost_zap_active,
     active_boost_host: match active_boost_host { Some(h) => h; None => boost_host_of_url(active_url) },
-    top_toolbar_visible, sidebar_expand_on_hover, little_zan_external_links, auto_pip_enabled, split_active, sidebar_width, sidebar_presentation, sidebar_mode, sidebar_side,
+    top_toolbar_visible, sidebar_expand_on_hover, little_zan_external_links, auto_pip_enabled, split_active, sidebar_width, sidebar_presentation, sidebar_docking, sidebar_mode, sidebar_side,
     window_width, window_height, sidebar_origin_x, sidebar_origin_y,
     top_toolbar_preferred_visible: top_toolbar_preferred_visible.unwrap_or(top_toolbar_visible), top_toolbar_requires_own_window,
     top_inset, leading_inset, trailing_seam_inset, overlay, omnibox_seq, omnibox_query, omnibox_matches,
@@ -1946,6 +1950,7 @@ pub struct SidebarStore {
   pub sidebar_origin_x : signals::Signal[Int]
   pub sidebar_origin_y : signals::Signal[Int]
   sidebar_pinned : signals::Signal[Bool]
+  sidebar_docking : signals::Signal[Bool]
   pub overlay_open : signals::Signal[Bool]
   pub overlay_seq : signals::Signal[Int]
   pub overlay_intent : signals::Signal[String]
@@ -2329,6 +2334,7 @@ pub fn SidebarStore::new(
     sidebar_origin_x: signals::signal(0),
     sidebar_origin_y: signals::signal(0),
     sidebar_pinned: signals::signal(true),
+    sidebar_docking: signals::signal(false),
     overlay_open: signals::signal(false),
     overlay_seq: signals::signal(0),
     overlay_intent: signals::signal("command"),
@@ -3837,6 +3843,7 @@ fn SidebarStore::apply_snapshot_inner(self : SidebarStore, snap : SidebarSnapsho
     "floating" => self.sidebar_pinned.set(false)
     _ => if snap.sidebar_width >= 0 { self.sidebar_pinned.set(snap.sidebar_width > 0) }
   }
+  self.sidebar_docking.set(snap.sidebar_docking)
   let effective_sidebar_mode = sidebar_mode_of(snap.sidebar_mode)
   self.sidebar_mode.set(effective_sidebar_mode)
   self.sidebar_side.set(snap.sidebar_side)

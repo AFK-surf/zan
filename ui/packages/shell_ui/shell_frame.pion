@@ -7236,10 +7236,12 @@ pub fn build_embedded_sidebar(
   let frame_paper_alpha = fn() { frame_vis().1 }
   let frame_grain = fn() { frame_vis().2 }
   // Docked non-private sidebar on a translucent OS window lets BrowserView paint
-  // the single tint layer over the OS backdrop; floating flyout stays opaque so
-  // the page underneath never bleeds through.
+  // the single tint layer over the OS backdrop; floating flyout (and the brief
+  // docking transition while still floating over the page) stays opaque so the
+  // page underneath never bleeds through.
   let surface_translucent = fn() -> Bool {
-    (model.window_translucent)() && (model.dock)().sidebar_open
+    let d = (model.dock)()
+    (model.window_translucent)() && d.sidebar_open && !d.sidebar_docking
   }
   let _ = root.ground(view::Live::By(fn() {
     if surface_translucent() { 0x00000000L } else { frame_stops()[0] }
