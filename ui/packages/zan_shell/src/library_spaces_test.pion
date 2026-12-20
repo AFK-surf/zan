@@ -252,3 +252,192 @@ test "Library Spaces columns: trailing + button opens Create a Space, closes Lib
     to.dispose()
   })
 }
+
+fn lib_spaces_rich_snapshot(projects_collapsed~ : Bool = false) -> SidebarSnapshot {
+  let col_s = if projects_collapsed { "true" } else { "false" }
+  let raw = "{\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-a\",\"activeTabId\":12,\"sidebarWidth\":240,\"sidebarPushDocked\":240,\"sidebarPresentation\":\"pinned\",\"windowWidth\":1280,\"windowHeight\":720,\"hostCaps\":{\"sidebarPushV1\":true,\"updateSpaceV1\":true,\"reorderSpacesV1\":true}," +
+    "\"profiles\":[{\"id\":\"Default\",\"name\":\"Personal\"},{\"id\":\"Studio\",\"name\":\"Studio\"}]," +
+    "\"spaces\":[" +
+      "{\"id\":\"sp-a\",\"name\":\"Home\",\"profileId\":\"Default\",\"icon\":\"icon:home\",\"theme\":{\"points\":[{\"x\":0.2,\"y\":0.2,\"color\":\"#4F46E5\"},{\"x\":0.8,\"y\":0.8,\"color\":\"#EC4899\"}],\"mode\":\"auto\",\"grain\":0.7,\"intensity\":0.8}}," +
+      "{\"id\":\"sp-b\",\"name\":\"Work\",\"profileId\":\"Default\",\"icon\":\"icon:briefcase\",\"theme\":{\"points\":[{\"x\":0.3,\"y\":0.3,\"color\":\"#059669\"},{\"x\":0.7,\"y\":0.7,\"color\":\"#0EA5E9\"}],\"mode\":\"light\",\"grain\":0.5,\"intensity\":0.7}}," +
+      "{\"id\":\"sp-c\",\"name\":\"Reading\",\"profileId\":\"Studio\",\"icon\":\"icon:book\",\"theme\":{\"points\":[{\"x\":0.5,\"y\":0.5,\"color\":\"#D97706\"}],\"mode\":\"dark\",\"grain\":0.4,\"intensity\":0.7}}" +
+    "]," +
+    "\"folders\":[" +
+      "{\"id\":\"f-proj\",\"name\":\"Projects\",\"spaceId\":\"sp-a\",\"parentId\":\"\",\"collapsed\":" + col_s + ",\"items\":[{\"id\":\"fi-1\",\"title\":\"Saved Ref\",\"url\":\"https://ref.example.com/\"}]}," +
+      "{\"id\":\"f-spec\",\"name\":\"Specs\",\"spaceId\":\"sp-a\",\"parentId\":\"f-proj\",\"collapsed\":false,\"items\":[]}," +
+      "{\"id\":\"f-design\",\"name\":\"Design\",\"spaceId\":\"sp-b\",\"parentId\":\"\",\"collapsed\":false,\"items\":[]}" +
+    "]," +
+    "\"tabs\":[" +
+      "{\"id\":10,\"title\":\"Spec Doc\",\"url\":\"https://spec.example.com/\",\"pinned\":true,\"spaceId\":\"sp-a\",\"folderId\":\"f-spec\"}," +
+      "{\"id\":11,\"title\":\"Dashboard\",\"url\":\"https://dash.example.com/\",\"pinned\":true,\"spaceId\":\"sp-a\"}," +
+      "{\"id\":12,\"title\":\"Alpha\",\"url\":\"https://alpha.example.com/\",\"pinned\":false,\"spaceId\":\"sp-a\"}," +
+      "{\"id\":13,\"title\":\"Beta\",\"url\":\"https://beta.example.com/\",\"pinned\":false,\"spaceId\":\"sp-a\"}," +
+      "{\"id\":14,\"title\":\"Split Left\",\"url\":\"https://left.example.com/\",\"pinned\":false,\"spaceId\":\"sp-a\",\"splitId\":\"sp-pair-1\"}," +
+      "{\"id\":15,\"title\":\"Split Right\",\"url\":\"https://right.example.com/\",\"pinned\":false,\"spaceId\":\"sp-a\",\"splitId\":\"sp-pair-1\"}," +
+      "{\"id\":20,\"title\":\"Figma\",\"url\":\"https://figma.example.com/\",\"pinned\":true,\"spaceId\":\"sp-b\",\"folderId\":\"f-design\"}," +
+      "{\"id\":21,\"title\":\"Inbox\",\"url\":\"https://inbox.example.com/\",\"pinned\":true,\"spaceId\":\"sp-b\"}," +
+      "{\"id\":22,\"title\":\"Docs\",\"url\":\"https://docs.example.com/\",\"pinned\":false,\"spaceId\":\"sp-b\"}" +
+    "]}"
+  parse_snapshot_json(raw)
+}
+
+test "Library Spaces columns: real Space ground (gradient+grain), interactive folders, Split View, New Tab, hover close, and tab click across Spaces" {
+  with_zan_test_globals(fn() {
+    for dark in [false, true] {
+      let calls : Array[String] = []
+      let store = SidebarStore::new(if dark { 5821 } else { 5820 }, fn(m : String, p : String) { if m != "setFrameColor" { calls.push(m + ":" + p) } }, fn(_, _, _, _) { () })
+      store.apply_snapshot(lib_spaces_rich_snapshot())
+      let t = ui::Tester::tree(fn(root : view::View) -> Unit {
+        lg::provide_dark(root, Some(dark))
+        build_sidebar_view(root, store)
+      }, w=960.0, h=720.0, theme=lg::ui_theme, fanout_limit=64)
+      t.draw()
+      lib_cols_open(t)
+      fd_audit(t, if dark { "library spaces rich dark" } else { "library spaces rich light" })
+      // Real folders, nested children, saved folder link, pinned, Split View pair, and non-active Space tabs are all visible.
+      let home = t.get(view::Role::Group, label="Space Home Column")
+      let work = t.get(view::Role::Group, label="Space Work Column")
+      for lbl in ["Projects", "Specs", "Spec Doc", "Saved Ref", "Dashboard", "Alpha", "Beta", "Split Left", "Split Right", "New Tab in Home"] {
+        debug_assert(t.query(view::Role::Button, label=lbl, within=home) is Some(_), "'\{lbl}' interactive in Home column")
+      }
+      for lbl in ["Design", "Figma", "Inbox", "Docs", "New Tab in Work"] {
+        debug_assert(t.query(view::Role::Button, label=lbl, within=work) is Some(_), "'\{lbl}' interactive in Work column")
+      }
+      // Split View pair sits side-by-side on the same row.
+      let (_, ly, _, _) = t.get(view::Role::Button, label="Split Left", within=home).rect
+      let (_, ry, _, _) = t.get(view::Role::Button, label="Split Right", within=home).rect
+      debug_assert((ly - ry).abs() < 1.0, "Split Left and Split Right share one row (\{ly} vs \{ry})")
+      // Clicking a folder toggles collapse without closing the Library.
+      calls.clear()
+      t.click(view::Role::Button, label="Projects", within=home)
+      t.run_for(200.0)
+      debug_assert(store.library_open.get(), "clicking folder keeps Library open")
+      debug_assert(calls == ["toggleFolderCollapsed:{\"id\":\"f-proj\",\"collapsed\":true}"], "folder toggle RPC: " + calls.join(","))
+      store.apply_snapshot(lib_spaces_rich_snapshot(projects_collapsed=true))
+      t.run_for(200.0)
+      debug_assert(t.query(view::Role::Button, label="Specs", within=home) is None && t.query(view::Role::Button, label="Spec Doc", within=home) is None, "collapsed folder hides nested folder and child tabs")
+      // Hovering a live tab mounts its close button; clicking close does not close Library.
+      debug_assert(t.query(view::Role::Button, label="Close Docs", within=work) is None, "close button unmounted until hover")
+      let (dx, dy, dw, dh) = t.get(view::Role::Button, label="Docs", within=work).rect
+      t.move_to(dx + dw * 0.5, dy + dh * 0.5)
+      t.run_for(120.0)
+      debug_assert(t.query(view::Role::Button, label="Close Docs", within=work) is Some(_), "close button mounts on hover")
+      calls.clear()
+      t.click(view::Role::Button, label="Close Docs", within=work)
+      t.run_for(120.0)
+      debug_assert(store.library_open.get() && calls == ["closeTab:{\"id\":22}"], "hover close closes tab without closing Library: " + calls.join(","))
+      // Clicking a live tab in a non-active Space closes Library and activates that tab.
+      calls.clear()
+      t.click(view::Role::Button, label="Inbox", within=work)
+      t.run_for(200.0)
+      debug_assert(!store.library_open.get() && calls.contains("activateTab:{\"id\":21}"), "clicking non-active Space tab closes Library and activates it: " + calls.join(","))
+      t.dispose()
+    }
+    // Clicking a saved folder link opens its URL; clicking + New Tab in a non-active Space switches Space and creates a tab.
+    let calls2 : Array[String] = []
+    let store2 = SidebarStore::new(5822, fn(m : String, p : String) { if m != "setFrameColor" { calls2.push(m + ":" + p) } }, fn(_, _, _, _) { () })
+    store2.apply_snapshot(lib_spaces_rich_snapshot())
+    let t2 = lib_tester(store2, 960.0)
+    t2.draw()
+    lib_cols_open(t2)
+    calls2.clear()
+    t2.click(view::Role::Button, label="Saved Ref")
+    t2.run_for(200.0)
+    debug_assert(!store2.library_open.get() && calls2.contains("createTab:{\"url\":\"https://ref.example.com/\"}"), "saved folder link opens URL: " + calls2.join(","))
+    lib_cols_open(t2)
+    calls2.clear()
+    t2.click(view::Role::Button, label="New Tab in Work")
+    t2.run_for(200.0)
+    debug_assert(!store2.library_open.get() && calls2.contains("showProfileInWindow:" + json_obj_space_switch("Default", "sp-b")) && calls2.contains("openCommandOverlay:" + json_obj_overlay("newTab", "all")), "New Tab in Work switches Space and opens New Tab command bar: " + calls2.join(","))
+    t2.dispose()
+  })
+}
+
+test "Library Spaces columns: right-click context menus on tabs, folders, and saved links work across all Spaces without closing Library" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let store = SidebarStore::new(5823, fn(m : String, p : String) { if m != "setFrameColor" { calls.push(m + ":" + p) } }, fn(_, _, _, _) { () })
+    store.apply_snapshot(lib_spaces_rich_snapshot())
+    let t = lib_tester(store, 960.0)
+    t.draw()
+    lib_cols_open(t)
+    let work = t.get(view::Role::Group, label="Space Work Column")
+    let home = t.get(view::Role::Group, label="Space Home Column")
+    // 1. Right-click a tab in non-active Space Work: opens Tab context menu with Move to Folder scoped to Work's folders.
+    let (dx, dy, dw, dh) = t.get(view::Role::Button, label="Docs", within=work).rect
+    t.right_click(dx + dw * 0.5, dy + dh * 0.5)
+    t.run_for(200.0)
+    debug_assert(store.library_open.get() && store.context_menu_kind.get() == "tab" && store.context_menu_target_id.get() == "22", "tab right-click opens tab menu without closing Library")
+    t.click(view::Role::Button, label="Move to Folder")
+    t.run_for(150.0)
+    // Work's folder "Design" is shown; Home's "Projects" is not mixed into Work's folder picker.
+    let ctx_menu = t.get(view::Role::Region, label="Sidebar Context Menu")
+    debug_assert(t.query(view::Role::Button, label="Move to Folder Design", within=ctx_menu) is Some(_), "Move to Folder lists Work's folder Design")
+    debug_assert(t.query(view::Role::Button, label="Move to Folder Projects", within=ctx_menu) is None, "Move to Folder does not list Home's folder Projects")
+    calls.clear()
+    t.click(view::Role::Button, label="Move to Folder Design", within=ctx_menu)
+    t.run_for(150.0)
+    debug_assert(calls == ["moveTabToFolder:{\"id\":22,\"folderId\":\"f-design\",\"spaceId\":\"sp-b\"}"], "Move to Folder targets Work's spaceId: " + calls.join(","))
+    debug_assert(store.library_open.get() && store.context_menu_kind.get() == "", "context menu closes after action while Library stays open")
+    // 2. Right-click a folder in Work: opens Folder context menu without closing Library; Escape closes menu first, keeping Library open.
+    let (fx, fy, fw, fh) = t.get(view::Role::Button, label="Design", within=work).rect
+    t.right_click(fx + fw * 0.5, fy + fh * 0.5)
+    t.run_for(200.0)
+    debug_assert(store.library_open.get() && store.context_menu_kind.get() == "folder" && store.context_menu_target_id.get() == "f-design", "folder right-click opens folder menu")
+    t.key(ui::key_escape)
+    t.run_for(150.0)
+    debug_assert(store.library_open.get() && store.context_menu_kind.get() == "", "first Escape closes context menu without closing Library")
+    // 3. Right-click a saved folder link in Home: opens fitem context menu.
+    let (sx, sy, sw, sh) = t.get(view::Role::Button, label="Saved Ref", within=home).rect
+    t.right_click(sx + sw * 0.5, sy + sh * 0.5)
+    t.run_for(200.0)
+    debug_assert(store.library_open.get() && store.context_menu_kind.get() == "fitem", "saved link right-click opens fitem menu")
+    t.key(ui::key_escape)
+    t.run_for(150.0)
+    t.key(ui::key_escape)
+    t.run_for(200.0)
+    debug_assert(!store.library_open.get(), "second Escape closes Library")
+    t.dispose()
+  })
+}
+
+test "Library Spaces columns: tab drag-and-drop supports intra-Space reorder, drop into folder, cross-Space move, and ignores other Profile Spaces" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let store = SidebarStore::new(5824, fn(m : String, p : String) { if m != "setFrameColor" { calls.push(m + ":" + p) } }, fn(_, _, _, _) { () })
+    store.apply_snapshot(lib_spaces_rich_snapshot())
+    let t = lib_tester(store, 960.0)
+    t.draw()
+    lib_cols_open(t)
+    let home = t.get(view::Role::Group, label="Space Home Column")
+    let work = t.get(view::Role::Group, label="Space Work Column")
+    let reading = t.get(view::Role::Group, label="Space Reading Column")
+    // 1. Intra-Space reorder: drag Beta above Alpha in Home.
+    let (bx, by, bw, bh) = t.get(view::Role::Button, label="Beta", within=home).rect
+    let (ax, ay, aw, _) = t.get(view::Role::Button, label="Alpha", within=home).rect
+    calls.clear()
+    t.drag(bx + bw * 0.5, by + bh * 0.5, ax + aw * 0.5, ay + 4.0, steps=10)
+    t.run_for(200.0)
+    debug_assert(calls == ["moveTab:{\"id\":13,\"beforeId\":12}"], "intra-Space drag reorders Beta before Alpha: " + calls.join(","))
+    // 2. Cross-Space drag into a folder: drag Docs from Work onto Projects folder in Home.
+    let (dx, dy, dw, dh) = t.get(view::Role::Button, label="Docs", within=work).rect
+    let (px, py, pw, ph) = t.get(view::Role::Button, label="Projects", within=home).rect
+    calls.clear()
+    t.drag(dx + dw * 0.5, dy + dh * 0.5, px + pw * 0.5, py + ph * 0.5, steps=12)
+    t.run_for(200.0)
+    debug_assert(calls == ["moveTabToFolder:{\"id\":22,\"folderId\":\"f-proj\",\"spaceId\":\"sp-a\"}"], "cross-Space drag onto folder moves tab into that Space's folder: " + calls.join(","))
+    // 3. Cross-Space drag with Pin state change: drag pinned Inbox from Work above unpinned Alpha in Home.
+    let (ix, iy, iw, ih) = t.get(view::Role::Button, label="Inbox", within=work).rect
+    calls.clear()
+    t.drag(ix + iw * 0.5, iy + ih * 0.5, ax + aw * 0.5, ay + 4.0, steps=12)
+    t.run_for(200.0)
+    debug_assert(calls.contains("moveTabToFolder:{\"id\":21,\"folderId\":\"\",\"spaceId\":\"sp-a\"}") && calls.contains("setTabPinned:{\"id\":21,\"pinned\":false}") && calls.contains("moveTab:{\"id\":21,\"beforeId\":12}"), "cross-Space pinned->today drag moves Space, unpins, and positions: " + calls.join(","))
+    // 4. Dragging onto another Profile's Space (Reading) is a no-op.
+    let (rx, ry, rw, rh) = reading.rect
+    calls.clear()
+    t.drag(dx + dw * 0.5, dy + dh * 0.5, rx + rw * 0.5, ry + rh * 0.5, steps=10)
+    t.run_for(200.0)
+    debug_assert(calls.length() == 0, "dragging onto another Profile's Space does nothing: " + calls.join(","))
+    t.dispose()
+  })
+}

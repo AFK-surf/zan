@@ -1,12 +1,11 @@
-// The Library's Spaces as Arc lays them out: one column a Space, side by side, each drawn on its own Space's ground
-// with what the Space holds (its folders and what is in them, its pinned tabs, its tabs), so the Spaces are seen and
-// not only named. The page is moved aside for as many columns as the window has room for (library_view.pion's
-// `zan_lib_push_want`); more than that scroll across. Each column is edited where it is: its icon and its name (the
-// row's own editor, space_edit.pion), and from its … or a secondary press on it its theme and Delete Space (asked
-// again in the menu before it goes). A press on its name or on what it holds goes to the Space. Where the host can
-// (`reorderSpaces`), a column is put before or after its neighbours by its foot's handle, dragged across them, or by
-// Move Left and Move Right in its menu: only among the Spaces of the Profile in use, the others keeping their places.
+// The Library's Spaces as Arc lays them out: one column a Space, side by side, each drawn with its own real Space
+// ground (multi-stop gradient, Paper material, and grain/noise texture) and its full interactive contents (animated
+// folders with expand/collapse, pinned tabs, split view pairs, divider + New Tab, today tabs, vertical scroll).
+// Every tab and folder across all Spaces of the active Profile supports full operations directly in the Library:
+// click to open/activate (switching to its Space and closing Library), folder click to expand/collapse, drag-and-drop
+// (within a Space, into/out of folders, Pinned <-> Today, and across Space columns), and full right-click context menus.
 
+import "dmath"
 import "headless"
 import "lg"
 import "motion"
@@ -21,9 +20,8 @@ pub let ZAN_LIB_COL_GAP : Double = 24.0
 let ZAN_LIB_COL_LEAD : Double = 20.0
 /// The trailing `+` button after the last column: a 36pt circle to open Create a Space.
 pub let ZAN_LIB_ADD_W : Double = 36.0
-let ZAN_LIB_COL_ROW_H : Double = 32.0
-/// The rows a column draws at most (the rest are in the Space itself).
-let ZAN_LIB_COL_ROWS : Int = 40
+let ZAN_LIB_COL_ROW_H : Double = 34.0
+let ZAN_LIB_TAB_DRAG_SLOP : Double = 5.0
 
 /// How wide the Library is with `n` Spaces' columns whole beside its named rail (plus the trailing `+` when `add`).
 pub fn zan_lib_cols_w(n : Int, add~ : Bool = true) -> Double {
@@ -134,6 +132,295 @@ fn LibSpaceMenu::close(self : LibSpaceMenu) -> Unit {
   self.sid.set("")
 }
 
+// ============================================================================
+// Cross-Space / In-Space Tab Drag-and-Drop in Library Spaces
+// ============================================================================
+
+struct LibTabDropRow {
+  tid : Int
+  sid : String
+  section : String // "folder" | "pinned" | "today"
+  folder_id : String
+  v : view::View
+}
+
+struct LibFolderDropRow {
+  fid : String
+  sid : String
+  v : view::View
+}
+
+/// Shared drag state for dragging tabs within and across Space columns in the Library.
+struct LibTabDrag {
+  tid : signals::Signal[Int]
+  title : signals::Signal[String]
+  url : signals::Signal[String]
+  from_space : signals::Ref[String]
+  from_folder : signals::Ref[String]
+  from_pinned : signals::Ref[Bool]
+  wx : signals::Signal[Double]
+  wy : signals::Signal[Double]
+  aim_space : signals::Signal[String]
+  aim_kind : signals::Signal[String] // "folder" | "pinned" | "today" | ""
+  aim_folder : signals::Signal[String]
+  aim_before : signals::Signal[Int]
+  aim_line : signals::Signal[(Double, Double, Double, Bool)] // (wx, wy, w, visible)
+  cols : signals::Ref[Map[String, view::View]]
+  folders : signals::Ref[Map[String, LibFolderDropRow]]
+  tabs : signals::Ref[Map[String, LibTabDropRow]]
+}
+
+fn LibTabDrag::new() -> LibTabDrag {
+  LibTabDrag::{
+    tid: signals::signal(0),
+    title: signals::signal(""),
+    url: signals::signal(""),
+    from_space: signals::ref_new(""),
+    from_folder: signals::ref_new(""),
+    from_pinned: signals::ref_new(false),
+    wx: signals::signal(0.0),
+    wy: signals::signal(0.0),
+    aim_space: signals::signal(""),
+    aim_kind: signals::signal(""),
+    aim_folder: signals::signal(""),
+    aim_before: signals::signal(0),
+    aim_line: signals::signal((0.0, 0.0, 0.0, false)),
+    cols: signals::ref_new(Map::new()),
+    folders: signals::ref_new(Map::new()),
+    tabs: signals::ref_new(Map::new()),
+  }
+}
+
+fn LibTabDrag::active(self : LibTabDrag) -> Bool {
+  self.tid.get() > 0
+}
+
+fn LibTabDrag::clear_aim(self : LibTabDrag) -> Unit {
+  self.aim_space.set("")
+  self.aim_kind.set("")
+  self.aim_folder.set("")
+  self.aim_before.set(0)
+  self.aim_line.set((0.0, 0.0, 0.0, false))
+}
+
+fn LibTabDrag::clear(self : LibTabDrag) -> Unit {
+  signals::batch(fn() {
+    self.tid.set(0)
+    self.title.set("")
+    self.url.set("")
+    self.from_space.v = ""
+    self.from_folder.v = ""
+    self.from_pinned.v = false
+    self.clear_aim()
+  })
+}
+
+fn LibTabDrag::start(
+  self : LibTabDrag,
+  tid : Int,
+  title : String,
+  url : String,
+  from_space : String,
+  from_folder : String,
+  from_pinned : Bool,
+  wx : Double,
+  wy : Double,
+) -> Unit {
+  signals::batch(fn() {
+    self.from_space.v = from_space
+    self.from_folder.v = from_folder
+    self.from_pinned.v = from_pinned
+    self.title.set(title)
+    self.url.set(url)
+    self.wx.set(wx)
+    self.wy.set(wy)
+    self.tid.set(tid)
+  })
+}
+
+fn LibTabDrag::update_aim(self : LibTabDrag, store : SidebarStore, wx : Double, wy : Double) -> Unit {
+  self.wx.set(wx)
+  self.wy.set(wy)
+  // 1. Find which editable Space column contains (wx, wy).
+  let mut hit_sid = ""
+  let mut col_x = 0.0
+  let mut col_w = 0.0
+  for sid in self.cols.v.keys() {
+    if !zan_space_can_edit(store, sid) { continue }
+    match self.cols.v.get(sid) {
+      Some(cv) if cv.alive() => {
+        let (cx, cy, cw, ch) = cv.placed_window_now()
+        if wx >= cx && wx <= cx + cw && wy >= cy && wy <= cy + ch {
+          hit_sid = sid
+          col_x = cx
+          col_w = cw
+          break
+        }
+      }
+      _ => ()
+    }
+  }
+  if hit_sid == "" {
+    self.clear_aim()
+    return
+  }
+  // 2. Check if hovering a folder row in `hit_sid` (drop directly into folder).
+  for key in self.folders.v.keys() {
+    match self.folders.v.get(key) {
+      Some(fe) if fe.sid == hit_sid && fe.v.alive() => {
+        let (fx, fy, fw, fh) = fe.v.placed_window_now()
+        if fw > 0.0 && fh > 0.0 && wx >= fx && wx <= fx + fw && wy >= fy + fh * 0.15 && wy <= fy + fh * 0.85 {
+          signals::batch(fn() {
+            self.aim_space.set(hit_sid)
+            self.aim_kind.set("folder")
+            self.aim_folder.set(fe.fid)
+            self.aim_before.set(0)
+            self.aim_line.set((0.0, 0.0, 0.0, false))
+          })
+          return
+        }
+      }
+      _ => ()
+    }
+  }
+  // 3. Collect visible tab rows in `hit_sid` sorted by vertical position.
+  let rows : Array[(LibTabDropRow, Double, Double, Double, Double)] = []
+  for key in self.tabs.v.keys() {
+    match self.tabs.v.get(key) {
+      Some(te) if te.sid == hit_sid && te.v.alive() => {
+        let (tx, ty, tw, th) = te.v.placed_window_now()
+        if tw > 0.0 && th > 0.0 {
+          rows.push((te, tx, ty, tw, th))
+        }
+      }
+      _ => ()
+    }
+  }
+  // Insertion sort by (ty, tx) — small list per column.
+  let mut i = 1
+  while i < rows.length() {
+    let cur = rows[i]
+    let mut j = i - 1
+    while j >= 0 && (rows[j].2 > cur.2 || (rows[j].2 == cur.2 && rows[j].1 > cur.1)) {
+      rows[j + 1] = rows[j]
+      j -= 1
+    }
+    rows[j + 1] = cur
+    i += 1
+  }
+  if rows.length() == 0 {
+    signals::batch(fn() {
+      self.aim_space.set(hit_sid)
+      self.aim_kind.set("today")
+      self.aim_folder.set("")
+      self.aim_before.set(0)
+      self.aim_line.set((0.0, 0.0, 0.0, false))
+    })
+    return
+  }
+  let line_x = col_x + 12.0
+  let line_w = (col_w - 24.0).max(40.0)
+  // Find best insertion slot relative to rows in `hit_sid`.
+  let mut chosen_idx = rows.length() - 1
+  let mut before_flag = false
+  for idx, entry in rows {
+    let (_, _, ty, _, th) = entry
+    let mid = ty + th * 0.5
+    if wy < mid {
+      chosen_idx = idx
+      before_flag = true
+      break
+    }
+  }
+  let (row, _, ry, _, rh) = rows[chosen_idx]
+  if before_flag {
+    signals::batch(fn() {
+      self.aim_space.set(hit_sid)
+      self.aim_kind.set(row.section)
+      self.aim_folder.set(row.folder_id)
+      self.aim_before.set(row.tid)
+      self.aim_line.set((line_x, ry, line_w, true))
+    })
+  } else {
+    // Dropped after the last row (or in the empty Today area below all rows).
+    let mut next_before = 0
+    let mut drop_section = row.section
+    let mut drop_folder = row.folder_id
+    if chosen_idx + 1 < rows.length() {
+      let nxt = rows[chosen_idx + 1].0
+      if nxt.section == row.section && nxt.folder_id == row.folder_id {
+        next_before = nxt.tid
+      }
+    } else if wy > ry + rh + 24.0 && row.section != "today" {
+      drop_section = "today"
+      drop_folder = ""
+    }
+    signals::batch(fn() {
+      self.aim_space.set(hit_sid)
+      self.aim_kind.set(drop_section)
+      self.aim_folder.set(drop_folder)
+      self.aim_before.set(next_before)
+      self.aim_line.set((line_x, ry + rh, line_w, true))
+    })
+  }
+}
+
+fn LibTabDrag::commit(self : LibTabDrag, store : SidebarStore) -> Unit {
+  let tid = self.tid.untracked()
+  let from_space = self.from_space.v
+  let from_folder = self.from_folder.v
+  let from_pinned = self.from_pinned.v
+  let target_space = self.aim_space.untracked()
+  let target_kind = self.aim_kind.untracked()
+  let target_folder = self.aim_folder.untracked()
+  let before_tid = self.aim_before.untracked()
+  self.clear()
+  if tid <= 0 || target_space == "" || !zan_space_can_edit(store, target_space) {
+    return
+  }
+  let snap = store.snapshot.untracked()
+  if target_folder != "" {
+    if target_space != from_space || target_folder != from_folder {
+      (store.invoke)("moveTabToFolder", json_obj_move_tab_to_folder(tid, target_folder, target_space))
+    }
+    if before_tid > 0 && before_tid != tid {
+      (store.invoke)("moveTab", json_obj_move_tab_before(tid, before_tid))
+    }
+    return
+  }
+  let to_pinned = target_kind == "pinned"
+  let need_space_or_unfolder = target_space != from_space || from_folder != ""
+  if need_space_or_unfolder {
+    (store.invoke)("moveTabToFolder", json_obj_move_tab_to_folder(tid, "", target_space))
+  }
+  if to_pinned != from_pinned {
+    (store.invoke)("setTabPinned", json_obj_int_bool(tid, "pinned", to_pinned))
+  }
+  if before_tid > 0 && before_tid != tid {
+    (store.invoke)("moveTab", json_obj_move_tab_before(tid, before_tid))
+  } else if !need_space_or_unfolder && to_pinned == from_pinned {
+    // Reorder to the end of its own section if not already at the end.
+    let mut pinned_cnt = 0
+    for t in snap.tabs {
+      if t.pinned { pinned_cnt += 1 }
+    }
+    let end_idx = if !to_pinned {
+      snap.tabs.length() - 1
+    } else if pinned_cnt > 0 {
+      pinned_cnt - 1
+    } else {
+      0
+    }
+    if end_idx >= 0 && end_idx < snap.tabs.length() && snap.tabs[end_idx].id != tid {
+      (store.invoke)("moveTab", json_obj_move_tab_index(tid, end_idx))
+    }
+  }
+}
+
+// ============================================================================
+// Helpers: Space dark mode, Split grouping, Folder active-child check, Context menu
+// ============================================================================
+
 /// Whether Space `sid`'s theme is dark as its column draws it (its own mode; Auto: the app's).
 fn zan_lib_col_dark(store : SidebarStore, model : shell_ui::ShellModel, sid : String) -> Bool {
   match zan_space_theme_of(store, sid).mode {
@@ -143,88 +430,526 @@ fn zan_lib_col_dark(store : SidebarStore, model : shell_ui::ShellModel, sid : St
   }
 }
 
-/// One row of a column: `lead` (a favicon, a folder's glyph) before its words, `indent` in.
-fn zan_lib_col_row(list : view::View, lead : (view::View) -> Unit, title : String, indent : Double, strong : Bool, dim : Bool) -> Unit {
-  let _ = list.box(fn(r : view::View) -> Unit {
-    let _ = r.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).height(view::Live::Is(Some(ZAN_LIB_COL_ROW_H))).rigid()
-    .padding(view::Live::Is((12.0 + indent, 0.0, 12.0, 0.0))).gap(view::Live::Is(10.0)).points(view::Live::Is(false))
-    lead(r)
-    let _ = r.box(fn(tw : view::View) -> Unit {
-      let _ = tw.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_width(view::Live::Is(Some(0.0))).clips(view::Live::Is(true))
-      let _ = <ui::Text in={tw} size={13.0} weight={if strong { 600 } else { 400 }} lines={1}
-        color_by=>{let d = lg::is_dark_in(tw); if dim { shell_ui::shell_frame_ink_secondary(d) } else { shell_ui::shell_frame_ink(d) }} text={title} />.allow_ellipsis(view::Live::Is(true))
+/// Groups adjacent tabs sharing a non-empty `split_id` into a 2-element Split View row.
+fn zan_lib_split_groups(tabs : Array[shell_ui::ShellTabItem]) -> Array[Array[shell_ui::ShellTabItem]] {
+  let out : Array[Array[shell_ui::ShellTabItem]] = []
+  let mut i = 0
+  while i < tabs.length() {
+    let t = tabs[i]
+    if t.split_id != "" && i + 1 < tabs.length() && tabs[i + 1].split_id == t.split_id {
+      out.push([t, tabs[i + 1]])
+      i += 2
+    } else {
+      out.push([t])
+      i += 1
+    }
+  }
+  out
+}
+
+/// Opens the sidebar's real tab / folder / fitem context menu from a Library Space column without closing the Library.
+fn zan_lib_open_ctx(
+  store : SidebarStore,
+  root : view::View,
+  space_menu : LibSpaceMenu,
+  kind : String,
+  target : String,
+  button : view::View,
+  wx : Double,
+  wy : Double,
+) -> Unit {
+  space_menu.close()
+  zan_close_inline_creators(store)
+  store.extensions_menu_open.set(false)
+  store.context_menu_folders_open.set(false)
+  store.context_menu_anchor_x.set(wx)
+  store.context_menu_anchor_y.set(wy)
+  store.select_context_menu(kind, target)
+  store.begin_popup(kind, target, button, root, wx, wy, false)
+}
+
+/// Activates a tab (live tab or saved folder link) in Space `sid` and closes the Library.
+fn zan_lib_activate_tab(store : SidebarStore, sid : String, t : shell_ui::ShellTabItem) -> Unit {
+  store.close_context_menu()
+  store.library_open.set(false)
+  if t.id.starts_with("fitem:") {
+    if sid != "" && store.active_space_id.untracked() != sid {
+      handle_sidebar_intent(store, shell_ui::ShellIntent::SelectSpace(sid))
+    }
+    if t.url != "" {
+      (store.invoke)("createTab", json_obj_str("url", t.url))
+    }
+  } else {
+    match zan_parse_int_opt(t.id) {
+      Some(tid) => (store.invoke)("activateTab", json_obj_int("id", tid))
+      None => ()
+    }
+  }
+}
+
+/// Renders one interactive tab cell (used both for full-width tab rows and each half of a Split View pair).
+fn zan_lib_tab_cell(
+  parent : view::View,
+  root : view::View,
+  store : SidebarStore,
+  col_model : shell_ui::ShellModel,
+  col_dark : () -> Bool,
+  col_paper : () -> Bool,
+  sid : String,
+  section : String,
+  folder_id : String,
+  t : shell_ui::ShellTabItem,
+  indent : Double,
+  split_half : Bool,
+  space_menu : LibSpaceMenu,
+  tab_drag : LibTabDrag,
+) -> Unit {
+  let tid_opt = if t.id.starts_with("fitem:") { None } else { zan_parse_int_opt(t.id) }
+  let is_live = tid_opt is Some(_)
+  let tid_int = match tid_opt { Some(n) => n, None => 0 }
+  let is_active = fn() { is_live && store.active_tab_id.get() == tid_int }
+  let is_dragged = fn() { is_live && tab_drag.tid.get() == tid_int }
+  let row_hovered = signals::signal(false)
+  let action_hovered = signals::signal(false)
+  let hovered = fn() { row_hovered.get() || action_hovered.get() }
+  let has_audio = is_live && !split_half && (t.playing_audio || t.muted)
+  let _ = parent.box(fn(slot : view::View) -> Unit {
+    if split_half {
+      let _ = slot.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_width(view::Live::Is(Some(0.0))).height(view::Live::Is(Some(ZAN_LIB_COL_ROW_H)))
+    } else {
+      let _ = slot.height(view::Live::Is(Some(ZAN_LIB_COL_ROW_H))).rigid().padding(view::Live::Is((8.0 + indent, 0.0, 8.0, 0.0)))
+    }
+    let _ = headless::button(slot, fn() { t.title }, fn(_v) {
+      if is_live && shell_ui::shell_middle_press() {
+        (store.invoke)("closeTab", json_obj_int("id", tid_int))
+      } else {
+        zan_lib_activate_tab(store, sid, t)
+      }
+    }, fn(b : view::View, btn : headless::Button) -> Unit {
+      b.reacts(fn() { btn.hovered() }, fn(h : Bool) { row_hovered.set(h) }, at_start=true)
+      let hover_t = shell_ui::shell_fade(b, fn() { (hovered() || btn.pressed()) && !is_active() })
+      let _ = b
+      .fill()
+      .row(view::Live::Is(true))
+      .lines_up(view::Live::Is(Some(view::Along::Middle)))
+      .padding(view::Live::By(fn() {
+        let right = if split_half {
+          6.0
+        } else {
+          let show_close = is_live && hovered() && !tab_drag.active()
+          let slots = (if has_audio { 1 } else { 0 }) + (if show_close { 1 } else { 0 })
+          if slots >= 2 { 48.0 } else if slots == 1 { 28.0 } else { 8.0 }
+        }
+        (if split_half { 6.0 } else { 8.0 }, 0.0, right, 0.0)
+      }))
+      .gap(view::Live::Is(if split_half { 6.0 } else { 8.0 }))
+      .radius(view::Live::Is(shell_ui::SHELL_ROW_R))
+      .alpha(view::Live::By(fn() { if is_dragged() { 0.35 } else { 1.0 } }))
+      .ground(view::Live::By(fn() {
+        if is_active() {
+          shell_ui::shell_tab_selected(col_model)
+        } else {
+          lg::alpha(shell_ui::shell_wash_hover(col_dark()), hover_t())
+        }
+      }))
+      .edge(view::Live::By(fn() {
+        if is_active() {
+          shell_ui::shell_tab_selected_edge(col_dark())
+        } else {
+          (0.0, 0x00000000L)
+        }
+      }))
+      .focus_ring(view::Live::By(fn() { Some((2.0, 0.0, lg::surface_in(b).accent)) }))
+      .ring_inset(true)
+      .on_menu(fn(m : view::Menu) -> Unit {
+        let kind = if is_live { "tab" } else { "fitem" }
+        zan_lib_open_ctx(store, root, space_menu, kind, t.id, b, m.wx, m.wy)
+      })
+      if is_live {
+        let reg_key = sid + ":" + t.id
+        tab_drag.tabs.v[reg_key] = LibTabDropRow::{ tid: tid_int, sid, section, folder_id, v: b }
+        b.owns(fn() { tab_drag.tabs.v.remove(reg_key) }) |> ignore
+        let _ = b.gesture(
+          ZAN_LIB_TAB_DRAG_SLOP,
+          tap=fn(d : view::Drag) {
+            if b.finger_target(d.wx, d.wy) {
+              let _ = b.press()
+            }
+          },
+          drag=fn(d : view::Drag) {
+            match d.kind {
+              Down => {
+                space_menu.close()
+                store.close_context_menu()
+                tab_drag.start(tid_int, t.title, t.url, sid, folder_id, t.pinned, d.wx, d.wy)
+                tab_drag.update_aim(store, d.wx, d.wy)
+              }
+              Moved => if tab_drag.tid.untracked() == tid_int { tab_drag.update_aim(store, d.wx, d.wy) }
+              Up => if tab_drag.tid.untracked() == tid_int { tab_drag.commit(store) }
+              Off => if tab_drag.tid.untracked() == tid_int { tab_drag.clear() }
+            }
+          },
+        )
+      }
+      // Favicon (laid over its 16pt slot: a mark hung in the row's leading end, its own 4pt corner, not the row's)
+      let _ = b.box(fn(fslot : view::View) -> Unit {
+        let _ = fslot.width(view::Live::Is(Some(16.0))).height(view::Live::Is(Some(16.0))).rigid().center().points(view::Live::Is(false))
+        .alpha(view::Live::Is(if t.discarded { 0.55 } else { 1.0 }))
+        let _ = fslot.box(fn(tile : view::View) -> Unit {
+          let _ = tile.over(view::Live::Is(true))
+          let _ = shell_ui::shell_favicon_tile(tile, fn() { t.url }, size=16.0, awaits_cached=true, scope_by=fn() { store.favicon_scope.get() }, alone=false, dark_by=col_dark)
+        })
+      })
+      // Title
+      let _ = b.box(fn(tw : view::View) -> Unit {
+        let _ = tw.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_width(view::Live::Is(Some(0.0))).clips(view::Live::Is(true)).points(view::Live::Is(false))
+        let _ = <ui::Text in={tw} size={13.0} weight={if is_live && store.active_tab_id.untracked() == tid_int { 500 } else { 400 }} lines={1}
+          color_by=>{
+            shell_ui::shell_tab_title_ink(col_dark(), col_paper(), is_active(), hovered(), t.unloaded || t.discarded)
+          } text={t.title} />.allow_ellipsis(view::Live::Is(true))
+      })
+    })
+    // Trailing action buttons overlaid on `slot` (siblings of `b` so `b`'s drag gesture never steals their clicks).
+    if is_live && !split_half {
+      slot.show(fn() { has_audio || (hovered() && !tab_drag.active()) }, at_once=true, fn(actions : view::View) -> Unit {
+        let _ = actions
+        .over(view::Live::Is(true), edges=(None, Some(0.0), Some(14.0), Some(0.0)))
+        .row(view::Live::Is(true))
+        .lines_up(view::Live::Is(Some(view::Along::Middle)))
+        .gap(view::Live::Is(2.0))
+        if has_audio {
+          let _ = headless::button(actions, fn() { if t.muted { "Unmute " + t.title } else { "Mute " + t.title } }, fn(_v) {
+            (store.invoke)("setTabMuted", json_obj_int_bool(tid_int, "muted", !t.muted))
+          }, fn(mb : view::View, mbtn : headless::Button) -> Unit {
+            mb.reacts(fn() { mbtn.hovered() }, fn(h : Bool) { action_hovered.set(h) }, at_start=true)
+            let mh = shell_ui::shell_fade(mb, fn() { mbtn.hovered() || mbtn.pressed() })
+            let _ = mb.width(view::Live::Is(Some(20.0))).height(view::Live::Is(Some(20.0))).radius(view::Live::Is(10.0)).rigid().center()
+            .ground(view::Live::By(fn() { lg::alpha(shell_ui::shell_wash_hover(col_dark()), mh()) }))
+            let _ = shell_ui::shell_icon(mb, if t.muted { shell_ui::ICON_VOLUME_MUTE } else { shell_ui::ICON_VOLUME }, size=12.0,
+              color_by=fn() { shell_ui::shell_frame_ink_secondary(col_dark()) })
+          })
+        }
+        actions.show(fn() { hovered() && !tab_drag.active() }, at_once=true, fn(cw : view::View) -> Unit {
+          let _ = cw.rigid()
+          let _ = headless::button(cw, fn() { "Close " + t.title }, fn(_v) {
+            (store.invoke)("closeTab", json_obj_int("id", tid_int))
+          }, fn(cb : view::View, cbtn : headless::Button) -> Unit {
+            cb.reacts(fn() { cbtn.hovered() }, fn(h : Bool) { action_hovered.set(h) }, at_start=true)
+            let ch = shell_ui::shell_fade(cb, fn() { cbtn.hovered() || cbtn.pressed() })
+            let _ = cb.width(view::Live::Is(Some(20.0))).height(view::Live::Is(Some(20.0))).radius(view::Live::Is(10.0)).rigid().center()
+            .ground(view::Live::By(fn() { lg::alpha(shell_ui::shell_wash_hover(col_dark()), ch()) }))
+            let _ = shell_ui::shell_icon(cb, shell_ui::ICON_CLOSE, size=11.0,
+              color_by=fn() { shell_ui::shell_frame_ink_secondary(col_dark()) })
+          })
+        })
+      })
+    }
+  })
+}
+
+/// Renders a list of tabs (grouping Split View pairs into side-by-side capsules).
+fn zan_lib_tab_rows(
+  list : view::View,
+  root : view::View,
+  store : SidebarStore,
+  col_model : shell_ui::ShellModel,
+  col_dark : () -> Bool,
+  col_paper : () -> Bool,
+  sid : String,
+  section : String,
+  folder_id : String,
+  tabs : Array[shell_ui::ShellTabItem],
+  indent : Double,
+  space_menu : LibSpaceMenu,
+  tab_drag : LibTabDrag,
+) -> Unit {
+  for grp in zan_lib_split_groups(tabs) {
+    if grp.length() == 2 {
+      let _ = list.box(fn(sr : view::View) -> Unit {
+        let _ = sr.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle)))
+        .height(view::Live::Is(Some(ZAN_LIB_COL_ROW_H))).rigid().padding(view::Live::Is((8.0 + indent, 0.0, 8.0, 0.0))).gap(view::Live::Is(2.0))
+        zan_lib_tab_cell(sr, root, store, col_model, col_dark, col_paper, sid, section, folder_id, grp[0], 0.0, true, space_menu, tab_drag)
+        let _ = sr.box(fn(sep : view::View) -> Unit {
+          let _ = sep.width(view::Live::Is(Some(1.0))).height(view::Live::Is(Some(16.0))).rigid().points(view::Live::Is(false))
+          .ground(view::Live::By(fn() { if col_dark() { 0xFFFFFF24L } else { 0x0000001FL } }))
+        })
+        zan_lib_tab_cell(sr, root, store, col_model, col_dark, col_paper, sid, section, folder_id, grp[1], 0.0, true, space_menu, tab_drag)
+      })
+    } else {
+      zan_lib_tab_cell(list, root, store, col_model, col_dark, col_paper, sid, section, folder_id, grp[0], indent, false, space_menu, tab_drag)
+    }
+  }
+}
+
+/// Renders one real interactive folder row (animated `shell_folder_icon`, click to toggle collapse, right-click menu,
+/// drop target highlight when dragging a tab over it).
+fn zan_lib_folder_row(
+  list : view::View,
+  root : view::View,
+  store : SidebarStore,
+  col_dark : () -> Bool,
+  col_accent : () -> Int64,
+  sid : String,
+  folder : shell_ui::ShellFolderItem,
+  indent : Double,
+  has_active_child : Bool,
+  space_menu : LibSpaceMenu,
+  tab_drag : LibTabDrag,
+) -> Unit {
+  let fid = folder.id
+  let drop_lit = fn() { tab_drag.aim_space.get() == sid && tab_drag.aim_folder.get() == fid && tab_drag.aim_kind.get() == "folder" }
+  let _ = list.box(fn(slot : view::View) -> Unit {
+    let _ = slot.height(view::Live::Is(Some(ZAN_LIB_COL_ROW_H))).rigid().padding(view::Live::Is((8.0 + indent, 0.0, 8.0, 0.0)))
+    let _ = headless::button(slot, fn() { folder.name }, fn(_v) {
+      let cur = store.folder_signal(fid).untracked().collapsed
+      (store.invoke)("toggleFolderCollapsed", json_obj_str_bool(fid, "collapsed", !cur))
+    }, fn(b : view::View, btn : headless::Button) -> Unit {
+      let hover_t = shell_ui::shell_fade(b, fn() { btn.hovered() || btn.pressed() })
+      let turn = motion::NodeWay::new(if folder.collapsed { 0.0 } else { 1.0 })
+      b.reacts(fn() { store.folder_signal(fid).get().collapsed }, fn(c : Bool) -> Unit {
+        shell_ui::shell_go(turn, b, if c { 0.0 } else { 1.0 }, 180.0, ease=shell_ui::shell_ease_emil())
+      }, at_start=false)
+      let reg_key = sid + ":" + fid
+      tab_drag.folders.v[reg_key] = LibFolderDropRow::{ fid, sid, v: b }
+      b.owns(fn() { tab_drag.folders.v.remove(reg_key) }) |> ignore
+      let _ = b
+      .fill()
+      .row(view::Live::Is(true))
+      .lines_up(view::Live::Is(Some(view::Along::Middle)))
+      .padding(view::Live::Is((4.0, 0.0, 8.0, 0.0)))
+      .gap(view::Live::Is(4.0))
+      .radius(view::Live::Is(shell_ui::SHELL_ROW_R))
+      .ground(view::Live::By(fn() {
+        if drop_lit() {
+          lg::alpha(lg::surface_in(b).accent, 0.16)
+        } else {
+          lg::alpha(shell_ui::shell_wash_hover(col_dark()), hover_t())
+        }
+      }))
+      .edge(view::Live::By(fn() {
+        if drop_lit() { (1.5, lg::surface_in(b).accent) } else { (0.0, 0x00000000L) }
+      }))
+      .focus_ring(view::Live::By(fn() { Some((2.0, 0.0, lg::surface_in(b).accent)) }))
+      .ring_inset(true)
+      .on_menu(fn(m : view::Menu) -> Unit {
+        zan_lib_open_ctx(store, root, space_menu, "folder", fid, b, m.wx, m.wy)
+      })
+      let _ = shell_ui::shell_folder_icon(b, col_accent, col_dark, fn(n) { turn.shown(n) }, marked=fn() { has_active_child })
+      let _ = b.box(fn(tw : view::View) -> Unit {
+        let _ = tw.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_width(view::Live::Is(Some(0.0))).clips(view::Live::Is(true)).points(view::Live::Is(false))
+        let _ = <ui::Text in={tw} size={13.0} weight={600} lines={1}
+          color_by=>{shell_ui::shell_frame_ink(col_dark())} text={folder.name} />.allow_ellipsis(view::Live::Is(true))
+      })
     })
   })
 }
 
-/// What Space `sid` holds, as its column lists it: its folders, each with what is in it under it (a folder in a folder
-/// further in), its pinned tabs, a line, its tabs; at most ZAN_LIB_COL_ROWS rows. A Space of another Profile, whose
-/// tabs this window does not have, says so.
-fn zan_lib_col_body(list : view::View, store : SidebarStore, sid : String) -> Unit {
+/// What Space `sid` holds, rendered interactively like a real Space sidebar: nested folders with real `shell_folder_icon`,
+/// pinned tabs (with Split View pairs), divider + New Tab, today tabs, and empty-space button to open the Space.
+fn zan_lib_col_body(
+  list : view::View,
+  root : view::View,
+  layer : view::View,
+  store : SidebarStore,
+  col_model : shell_ui::ShellModel,
+  col_dark : () -> Bool,
+  col_paper : () -> Bool,
+  col_accent : () -> Int64,
+  sid : String,
+  space_name : String,
+  go : () -> Unit,
+  space_menu : LibSpaceMenu,
+  tab_drag : LibTabDrag,
+) -> Unit {
   let sp = store.space_signal(sid).untracked()
   let snap = store.snapshot.untracked()
-  let active = if snap.active_profile_id != "" { snap.active_profile_id } else { "Default" }
-  if (if sp.profile_id != "" { sp.profile_id } else { "Default" }) != active {
+  let active_pid = if snap.active_profile_id != "" { snap.active_profile_id } else { "Default" }
+  if (if sp.profile_id != "" { sp.profile_id } else { "Default" }) != active_pid {
     let _ = list.box(fn(n : view::View) -> Unit {
       let _ = n.padding(view::Live::Is((12.0, 8.0, 12.0, 0.0))).points(view::Live::Is(false))
-      let _ = <ui::Text in={n} size={12.0} lines={2} wrap color_by=>{shell_ui::shell_frame_ink_secondary(lg::is_dark_in(n))} text={"Its tabs are in another Profile"} />
+      let _ = <ui::Text in={n} size={12.0} lines={2} wrap color_by=>{shell_ui::shell_frame_ink_secondary(col_dark())} text={"Its tabs are in another Profile"} />
+    })
+    let _ = headless::button(list, fn() { "Open Space " + space_name }, fn(_v) { go() }, fn(b : view::View, _btn : headless::Button) -> Unit {
+      let _ = b.grow(view::Live::Is(1.0)).min_height(view::Live::Is(Some(28.0)))
+      .focus_ring(view::Live::By(fn() { Some((2.0, 0.0, lg::surface_in(b).accent)) })).ring_inset(true)
     })
     return
   }
   let page = zan_space_page(store, sid)
-  let made = signals::ref_new(0)
-  let room = fn() { made.v < ZAN_LIB_COL_ROWS }
-  let tab = fn(t : shell_ui::ShellTabItem, indent : Double) -> Unit {
-    if !room() { return }
-    made.v += 1
-    zan_lib_col_row(list, fn(r) {
-      let _ = shell_ui::shell_favicon_tile(r, fn() { t.url }, size=16.0, awaits_cached=true, scope_by=fn() { store.favicon_scope.get() }, alone=false)
-    }, t.title, indent, false, t.unloaded || t.discarded)
+  let active_tid = store.active_tab_id.untracked().to_string()
+  // Build cycle-safe folder tree order (matching space_swipe.pion / shell_frame.pion).
+  let by_id : Map[String, (shell_ui::ShellFolderItem, Array[shell_ui::ShellTabItem])] = Map::new()
+  let children : Map[String, Array[String]] = Map::new()
+  for f in page.folders { by_id.set(f.0.id, f) }
+  let roots : Array[String] = []
+  for f in page.folders {
+    let fl = f.0
+    if fl.parent_id != "" && fl.parent_id != fl.id && by_id.get(fl.parent_id) is Some(_) {
+      match children.get(fl.parent_id) {
+        Some(arr) => arr.push(fl.id)
+        None => children.set(fl.parent_id, [fl.id])
+      }
+    } else {
+      roots.push(fl.id)
+    }
   }
-  // (how far in a folder is: one step a folder it is in, three at most)
-  let parent : Map[String, String] = Map::new()
-  for f in page.folders { parent[f.0.id] = f.0.parent_id }
-  let depth_of = fn(id : String) -> Int {
-    let mut d = 0
-    let mut at = id
-    while d < 3 {
-      match parent.get(at) {
-        Some(p) if p != "" && p != at && parent.contains(p) => { d += 1; at = p }
-        _ => break
+  let folder_has_active = fn(root_fid : String) -> Bool {
+    let st : Array[String] = [root_fid]
+    let vis : Map[String, Bool] = Map::new()
+    while st.length() > 0 {
+      match st.pop() {
+        Some(fid) if vis.get(fid) is None => {
+          vis.set(fid, true)
+          if by_id.get(fid) is Some((_, tabs)) {
+            for t in tabs { if t.id == active_tid { return true } }
+          }
+          if children.get(fid) is Some(kids) {
+            for k in kids { st.push(k) }
+          }
+        }
+        _ => ()
       }
     }
-    d
+    false
   }
-  for f in page.folders {
-    if !room() { break }
-    let (folder, tabs) = f
-    let indent = depth_of(folder.id).to_double() * 14.0
-    made.v += 1
-    zan_lib_col_row(list, fn(r) {
-      let _ = shell_ui::shell_icon(r, shell_ui::ICON_FOLDER, size=shell_ui::IC_MD, color_by=fn() { shell_ui::shell_frame_ink(lg::is_dark_in(r)) })
-    }, folder.name, indent, true, false)
-    if !folder.collapsed {
-      for t in tabs { tab(t, indent + 14.0) }
+  let seen : Map[String, Bool] = Map::new()
+  let stack : Array[(String, Int, Int)] = []
+  let mut ri = roots.length()
+  while ri > 0 {
+    ri -= 1
+    stack.push((roots[ri], 0, 0))
+  }
+  let drain = fn() {
+    while stack.length() > 0 {
+      match stack.pop() {
+        Some((fid, depth, phase)) => {
+          if phase == 1 {
+            if by_id.get(fid) is Some((_, tabs)) {
+              let clamped = if depth > shell_ui::SHELL_FOLDER_MAX_DEPTH { shell_ui::SHELL_FOLDER_MAX_DEPTH } else { depth }
+              let tab_ind = (clamped + 1).to_double() * shell_ui::SHELL_FOLDER_INDENT
+              zan_lib_tab_rows(list, root, store, col_model, col_dark, col_paper, sid, "folder", fid, tabs, tab_ind, space_menu, tab_drag)
+            }
+          } else if seen.get(fid) is None && depth <= 16 {
+            if by_id.get(fid) is Some((folder, _)) {
+              seen.set(fid, true)
+              let clamped = if depth > shell_ui::SHELL_FOLDER_MAX_DEPTH { shell_ui::SHELL_FOLDER_MAX_DEPTH } else { depth }
+              let ind = clamped.to_double() * shell_ui::SHELL_FOLDER_INDENT
+              zan_lib_folder_row(list, root, store, col_dark, col_accent, sid, folder, ind, folder_has_active(fid), space_menu, tab_drag)
+              if folder.collapsed {
+                let hide_stack : Array[String] = [fid]
+                while hide_stack.length() > 0 {
+                  match hide_stack.pop() {
+                    Some(hid) => match children.get(hid) {
+                      Some(kids) => {
+                        for k in kids {
+                          if seen.get(k) is None {
+                            seen.set(k, true)
+                            hide_stack.push(k)
+                          }
+                        }
+                      }
+                      None => ()
+                    }
+                    None => ()
+                  }
+                }
+              } else {
+                stack.push((fid, depth, 1))
+                match children.get(fid) {
+                  Some(kids) => {
+                    let mut ki = kids.length()
+                    while ki > 0 {
+                      ki -= 1
+                      stack.push((kids[ki], depth + 1, 0))
+                    }
+                  }
+                  None => ()
+                }
+              }
+            }
+          }
+        }
+        None => ()
+      }
     }
   }
-  for t in page.pinned { tab(t, 0.0) }
-  if made.v > 0 && page.today.length() > 0 && room() {
-    let _ = list.box(fn(line : view::View) -> Unit {
-      let _ = line.height(view::Live::Is(Some(1.0))).rigid().margin(view::Live::Is((12.0, 6.0, 12.0, 6.0))).points(view::Live::Is(false))
-      .ground(view::Live::By(fn() { lg::alpha(lg::surface_in(line).ink, 0.12) }))
+  drain()
+  for f in page.folders {
+    if seen.get(f.0.id) is None {
+      stack.push((f.0.id, 0, 0))
+      drain()
+    }
+  }
+  zan_lib_tab_rows(list, root, store, col_model, col_dark, col_paper, sid, "pinned", "", page.pinned, 0.0, space_menu, tab_drag)
+  let has_above = page.folders.length() > 0 || page.pinned.length() > 0
+  if has_above || page.today.length() > 0 {
+    let _ = list.box(fn(divider : view::View) -> Unit {
+      let _ = divider.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).height(view::Live::Is(Some(14.0))).rigid().points(view::Live::Is(false))
+      let _ = divider.box(fn(line : view::View) -> Unit {
+        let _ = line.grow(view::Live::Is(1.0)).height(view::Live::Is(Some(1.0))).margin(view::Live::Is((12.0, 0.0, 12.0, 0.0)))
+        .ground(view::Live::By(fn() {
+          if !has_above { 0x00000000L } else if col_dark() { 0xFFFFFF1AL } else { 0x0000001AL }
+        }))
+      })
     })
   }
-  for t in page.today { tab(t, 0.0) }
-  if made.v == 0 {
+  // `+ New Tab` row (matching real Space sidebar)
+  let _ = list.box(fn(nt_slot : view::View) -> Unit {
+    let _ = nt_slot.height(view::Live::Is(Some(ZAN_LIB_COL_ROW_H))).rigid().padding(view::Live::Is((8.0, 0.0, 8.0, 0.0)))
+    let _ = headless::button(nt_slot, fn() { "New Tab in " + space_name }, fn(_v) {
+      store.close_context_menu()
+      store.library_open.set(false)
+      if store.active_space_id.untracked() != sid {
+        handle_sidebar_intent(store, shell_ui::ShellIntent::SelectSpace(sid))
+      }
+      handle_sidebar_intent(store, shell_ui::ShellIntent::NewTab)
+    }, fn(b : view::View, btn : headless::Button) -> Unit {
+      let hover_t = shell_ui::shell_fade(b, fn() { btn.hovered() || btn.pressed() })
+      let _ = b.fill().row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle)))
+      .padding(view::Live::Is((8.0, 0.0, 8.0, 0.0))).gap(view::Live::Is(8.0)).radius(view::Live::Is(shell_ui::SHELL_ROW_R))
+      .ground(view::Live::By(fn() { lg::alpha(shell_ui::shell_wash_hover(col_dark()), hover_t()) }))
+      .focus_ring(view::Live::By(fn() { Some((2.0, 0.0, lg::surface_in(b).accent)) })).ring_inset(true)
+      let _ = b.box(fn(ic : view::View) -> Unit {
+        let _ = ic.width(view::Live::Is(Some(16.0))).height(view::Live::Is(Some(16.0))).rigid().center().points(view::Live::Is(false))
+        let _ = shell_ui::shell_icon(ic, shell_ui::ICON_PLUS, size=shell_ui::IC_MD, color_by=fn() { shell_ui::shell_frame_ink_secondary(col_dark()) })
+      })
+      let _ = <ui::Text in={b} size={13.0} weight={400} lines={1}
+        color_by=>{shell_ui::shell_frame_ink_secondary(col_dark())} text={"New Tab"} />
+    })
+  })
+  zan_lib_tab_rows(list, root, store, col_model, col_dark, col_paper, sid, "today", "", page.today, 0.0, space_menu, tab_drag)
+  if !has_above && page.today.length() == 0 {
     let _ = list.box(fn(n : view::View) -> Unit {
-      let _ = n.padding(view::Live::Is((12.0, 8.0, 12.0, 0.0))).points(view::Live::Is(false))
-      let _ = <ui::Text in={n} size={12.0} lines={1} color_by=>{shell_ui::shell_frame_ink_secondary(lg::is_dark_in(n))} text={"No tabs"} />
+      let _ = n.padding(view::Live::Is((16.0, 8.0, 16.0, 0.0))).points(view::Live::Is(false))
+      let _ = <ui::Text in={n} size={12.0} lines={1} color_by=>{shell_ui::shell_frame_ink_secondary(col_dark())} text={"No tabs"} />
     })
   }
+  // Empty area below the tabs: clicking it switches to this Space and closes the Library; right-click opens Space menu.
+  let _ = headless::button(list, fn() { "Open Space " + space_name }, fn(_v) { go() }, fn(b : view::View, _btn : headless::Button) -> Unit {
+    let _ = b.grow(view::Live::Is(1.0)).min_height(view::Live::Is(Some(28.0)))
+    .focus_ring(view::Live::By(fn() { Some((2.0, 0.0, lg::surface_in(b).accent)) })).ring_inset(true)
+    .on_menu(fn(m : view::Menu) -> Unit {
+      if zan_space_can_edit(store, sid) {
+        store.close_context_menu()
+        space_menu.open(layer, sid, m.wx, m.wy)
+      }
+    })
+  })
 }
 
 /// Space `sid`'s column in the strip, the Library `layer` its picker and menu hang in.
-fn zan_lib_space_col(strip : view::View, layer : view::View, store : SidebarStore, model : shell_ui::ShellModel, sid : String, menu : LibSpaceMenu, drag : LibSpaceDrag, ids : Array[String]) -> Unit {
+fn zan_lib_space_col(
+  strip : view::View,
+  layer : view::View,
+  root : view::View,
+  store : SidebarStore,
+  model : shell_ui::ShellModel,
+  sid : String,
+  menu : LibSpaceMenu,
+  drag : LibSpaceDrag,
+  tab_drag : LibTabDrag,
+  ids : Array[String],
+) -> Unit {
   let pitch = ZAN_LIB_COL_W + ZAN_LIB_COL_GAP
   let mut mine = 0
   for i, id in ids { if id == sid { mine = i } }
@@ -246,26 +971,56 @@ fn zan_lib_space_col(strip : view::View, layer : view::View, store : SidebarStor
   let sp = fn() { store.space_signal(sid).get() }
   let se = store.space_edit
   let go = fn() { zan_lib_act(store, "spaces", sid) }
+  let col_dark = fn() { zan_lib_col_dark(store, model, sid) }
+  let col_model = shell_ui::ShellModel::{ ..model, dark: col_dark, active_space_id: fn() { sid } }
+  let col_theme = fn() { zan_space_theme_of(store, sid) }
+  let col_stops = fn() { shell_ui::shell_space_stops_of(col_theme(), col_dark()) }
+  let col_paper = fn() { shell_ui::shell_space_uses_sidebar_paper(col_model) }
+  let col_grain = fn() { shell_ui::shell_grain_alpha(col_theme().grain) }
+  let col_accent = fn() { shell_ui::shell_space_accent(col_model) }
+  let col_drop_lit = fn() { tab_drag.aim_space.get() == sid && tab_drag.active() }
   let _ = strip.box(fn(c : view::View) -> Unit {
-    lg::provide_dark_by(c, fn() { Some(zan_lib_col_dark(store, model, sid)) })
+    lg::provide_dark_by(c, fn() { Some(col_dark()) })
+    tab_drag.cols.v[sid] = c
+    c.owns(fn() { tab_drag.cols.v.remove(sid) }) |> ignore
     let _ = c
     .width(view::Live::Is(Some(ZAN_LIB_COL_W)))
     .rigid()
     .radius(view::Live::Is(12.0))
     .clips(view::Live::Is(true))
     .ground(view::Live::By(fn() {
-      let stops = shell_ui::shell_space_stops_of(zan_space_theme_of(store, sid), zan_lib_col_dark(store, model, sid))
+      let stops = col_stops()
       (if stops.length() > 0 { stops[0] } else { 0xEDEDEFFFL }) | 0xFFL
     }))
-    .edge(view::Live::By(fn() { (0.5, if lg::is_dark_in(c) { 0xFFFFFF1FL } else { 0x0000001FL }) }))
+    .edge(view::Live::By(fn() {
+      if col_drop_lit() {
+        (1.5, lg::surface_in(c).accent)
+      } else {
+        (0.5, if col_dark() { 0xFFFFFF1FL } else { 0x0000001FL })
+      }
+    }))
     .says(view::Live::By(fn() { Some(view::said(view::Role::Group, label="Space " + sp().name + " Column")) }))
-    .on_menu(fn(m : view::Menu) -> Unit { if zan_space_can_edit(store, sid) { menu.open(layer, sid, m.wx, m.wy) } })
+    .on_menu(fn(m : view::Menu) -> Unit {
+      if zan_space_can_edit(store, sid) {
+        store.close_context_menu()
+        menu.open(layer, sid, m.wx, m.wy)
+      }
+    })
+    // Real Space material ground: multi-stop gradient, Paper texture, and grain/noise tiles clipped to the column.
+    shell_ui::build_space_theme_ground(
+      c,
+      col_model,
+      stops_by=col_stops,
+      sidebar_paper=col_paper,
+      grain_by=Some(col_grain),
+      window_frame=None,
+    )
     let way = motion::NodeWay::new(0.0)
     c.reacts(shift, fn(to : Double) -> Unit { shell_ui::shell_go(way, c, to, 180.0, ease=shell_ui::shell_ease_emil()) }, at_start=false)
     let _ = c
     .offset(view::Live::By(fn() { (if drag.sid.get() == sid { drag.dx.get() } else { way.shown(c) }, 0.0) }))
     .alpha(view::Live::By(fn() { if drag.sid.get() == sid { 0.92 } else { 1.0 } }))
-    let ink = fn() { shell_ui::shell_frame_ink(lg::is_dark_in(c)) }
+    let ink = fn() { shell_ui::shell_frame_ink(col_dark()) }
     // Its head: its icon (a press picks another), its name (a press goes to it), its Profile, its pen.
     c.pick(fn() { zan_space_editing(store, "library", sid, mode=SPACE_EDIT_ROW) }, at_once=true, fn(h : view::View, editing : Bool) -> Unit {
       let _ = h.rigid()
@@ -307,7 +1062,7 @@ fn zan_lib_space_col(strip : view::View, layer : view::View, store : SidebarStor
         let _ = b.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_width(view::Live::Is(Some(0.0)))
         .row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).height(view::Live::Is(Some(28.0)))
         .padding(view::Live::Is((6.0, 0.0, 6.0, 0.0))).gap(view::Live::Is(6.0)).radius(view::Live::Is(8.0))
-        .ground(view::Live::By(fn() { lg::alpha(shell_ui::shell_wash_hover(lg::is_dark_in(b)), hover_t()) }))
+        .ground(view::Live::By(fn() { lg::alpha(shell_ui::shell_wash_hover(col_dark()), hover_t()) }))
         .focus_ring(view::Live::By(fn() { Some((2.0, 0.0, lg::surface_in(b).accent)) }))
         .ring_inset(true)
         let _ = b.box(fn(nm : view::View) -> Unit {
@@ -318,8 +1073,8 @@ fn zan_lib_space_col(strip : view::View, layer : view::View, store : SidebarStor
         let _ = b.box(fn(chip : view::View) -> Unit {
           let _ = chip.rigid().max_width(view::Live::Is(Some(88.0))).clips(view::Live::Is(true)).height(view::Live::Is(Some(18.0))).radius(view::Live::Is(9.0))
           .padding(view::Live::Is((7.0, 0.0, 7.0, 0.0))).center().points(view::Live::Is(false))
-          .ground(view::Live::By(fn() { shell_ui::shell_wash(lg::is_dark_in(chip)) }))
-          let _ = <ui::Text in={chip} size={10.0} weight={500} lines={1} color_by=>{shell_ui::shell_frame_ink_secondary(lg::is_dark_in(chip))} text_by=>{
+          .ground(view::Live::By(fn() { shell_ui::shell_wash(col_dark()) }))
+          let _ = <ui::Text in={chip} size={10.0} weight={500} lines={1} color_by=>{shell_ui::shell_frame_ink_secondary(col_dark())} text_by=>{
             let pid = sp().profile_id
             let pr = store.profile_signal(pid).get()
             let profile = if pr.name != "" { pr.name } else { pid }
@@ -332,14 +1087,16 @@ fn zan_lib_space_col(strip : view::View, layer : view::View, store : SidebarStor
         zan_dl_icon_btn(e, fn() { "Edit Space " + sp().name }, fn() { "pen" }, fn() { zan_space_edit_open(store, "library", sid, SPACE_EDIT_ROW) }, size=22.0)
       })
     })
-    // What it holds, as the last snapshot says it: a press on it goes to the Space.
-    let _ = headless::button(c, fn() { "Open Space " + sp().name }, fn(_v) { go() }, fn(b : view::View, _btn : headless::Button) -> Unit {
-      let _ = b.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_height(view::Live::Is(Some(0.0))).clips(view::Live::Is(true))
-      .focus_ring(view::Live::By(fn() { Some((2.0, 0.0, lg::surface_in(b).accent)) }))
-      .ring_inset(true)
-      b.pick(fn() { store.snapshot.get() }, at_once=true, fn(list : view::View, _snap : SidebarSnapshot) -> Unit {
-        let _ = list.fill().points(view::Live::Is(false))
-        zan_lib_col_body(list, store, sid)
+    // What it holds: vertically scrollable interactive folders and tabs.
+    let _ = c.box(fn(body_wrap : view::View) -> Unit {
+      let _ = body_wrap.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_height(view::Live::Is(Some(0.0))).clips(view::Live::Is(true))
+      let _ = ui::scroll_box(body_wrap, fn(sc_content : view::View) -> Unit {
+        let _ = sc_content.min_height(view::Live::Is(Some(0.0)))
+        sc_content.pick(fn() { store.snapshot.get() }, at_once=true, fn(list : view::View, _snap : SidebarSnapshot) -> Unit {
+          let _ = list.fill().gap(view::Live::Is(1.0)).padding(view::Live::Is((0.0, 4.0, 0.0, 4.0)))
+          let col_name = store.space_signal(sid).untracked().name
+          zan_lib_col_body(list, root, layer, store, col_model, col_dark, col_paper, col_accent, sid, col_name, go, menu, tab_drag)
+        })
       })
     })
     // Its foot: what more can be done with it.
@@ -352,7 +1109,7 @@ fn zan_lib_space_col(strip : view::View, layer : view::View, store : SidebarStor
         let _ = hw.box(fn(grip : view::View) -> Unit {
           let _ = grip.width(view::Live::Is(Some(24.0))).height(view::Live::Is(Some(24.0))).radius(view::Live::Is(12.0)).rigid().center()
           .says(view::Live::By(fn() { Some(view::said(view::Role::Button, label="Move Space " + sp().name)) }))
-          .ground(view::Live::By(fn() { if drag.sid.get() == sid { shell_ui::shell_wash_hover(lg::is_dark_in(grip)) } else { 0x00000000L } }))
+          .ground(view::Live::By(fn() { if drag.sid.get() == sid { shell_ui::shell_wash_hover(col_dark()) } else { 0x00000000L } }))
           .on_drag(fn(d : view::Drag) -> Unit {
             if d.kind == view::DragIs::Down {
               drag.from.v = d.wx
@@ -375,20 +1132,21 @@ fn zan_lib_space_col(strip : view::View, layer : view::View, store : SidebarStor
               zan_lib_space_move(store, drag, ids, sid, by)
             }
           }, captures=true)
-          let _ = shell_ui::shell_icon(grip, "menu", size=shell_ui::IC_MD, color_by=fn() { shell_ui::shell_frame_ink_secondary(lg::is_dark_in(grip)) })
+          let _ = shell_ui::shell_icon(grip, "menu", size=shell_ui::IC_MD, color_by=fn() { shell_ui::shell_frame_ink_secondary(col_dark()) })
         })
       })
       let _ = ft.box(fn(gap : view::View) -> Unit { let _ = gap.grow(view::Live::Is(1.0)).points(view::Live::Is(false)) })
       let _ = headless::button(ft, fn() { "More for Space " + sp().name }, fn(v) {
         let (bx, by, _, bh) = v.placed_window_now()
+        store.close_context_menu()
         menu.open(layer, sid, bx, by + bh + 4.0)
       }, fn(b : view::View, btn : headless::Button) -> Unit {
         let hover_t = shell_ui::shell_fade(b, fn() { btn.hovered() || btn.pressed() })
         let _ = b.width(view::Live::Is(Some(24.0))).height(view::Live::Is(Some(24.0))).radius(view::Live::Is(12.0)).rigid().center()
-        .ground(view::Live::By(fn() { lg::alpha(shell_ui::shell_wash_hover(lg::is_dark_in(b)), hover_t()) }))
+        .ground(view::Live::By(fn() { lg::alpha(shell_ui::shell_wash_hover(col_dark()), hover_t()) }))
         .focus_ring(view::Live::By(fn() { Some((2.0, 0.0, lg::surface_in(b).accent)) }))
         shell_ui::shell_press(b, fn() { btn.pressed() })
-        let _ = shell_ui::shell_icon(b, shell_ui::ICON_MORE, size=shell_ui::IC_MD, color_by=fn() { shell_ui::shell_frame_ink_secondary(lg::is_dark_in(b)) })
+        let _ = shell_ui::shell_icon(b, shell_ui::ICON_MORE, size=shell_ui::IC_MD, color_by=fn() { shell_ui::shell_frame_ink_secondary(col_dark()) })
       })
     })
   })
@@ -421,11 +1179,72 @@ fn zan_lib_space_add_btn(parent : view::View, store : SidebarStore, model : shel
   })
 }
 
+/// Floating drop-indicator line and tab drag ghost pill mounted over the Library strip.
+fn zan_lib_tab_drag_overlay(host : view::View, store : SidebarStore, model : shell_ui::ShellModel, tab_drag : LibTabDrag) -> Unit {
+  host.show(fn() { tab_drag.aim_line.get().3 }, at_once=true, fn(line : view::View) -> Unit {
+    let _ = line
+    .over_at(view::Live::By(fn() {
+      let (lx, ly, _, _) = host.placed_window_now()
+      let (ax, ay, _, _) = tab_drag.aim_line.get()
+      (Some(ax - lx), Some(ay - ly - 1.0), None, None)
+    }))
+    .width(view::Live::By(fn() { Some(tab_drag.aim_line.get().2) }))
+    .height(view::Live::Is(Some(2.0)))
+    .radius(view::Live::Is(1.0))
+    .points(view::Live::Is(false))
+    .ground(view::Live::By(fn() { lg::surface_in(line).accent }))
+  })
+  host.show(fn() { tab_drag.active() }, at_once=true, fn(ghost : view::View) -> Unit {
+    let _ = ghost
+    .over_at(view::Live::By(fn() {
+      let (lx, ly, _, _) = host.placed_window_now()
+      (Some(tab_drag.wx.get() - lx - 108.0), Some(tab_drag.wy.get() - ly - 16.0), None, None)
+    }))
+    .width(view::Live::Is(Some(216.0)))
+    .height(view::Live::Is(Some(32.0)))
+    .radius(view::Live::Is(shell_ui::SHELL_ROW_R))
+    .row(view::Live::Is(true))
+    .lines_up(view::Live::Is(Some(view::Along::Middle)))
+    .padding(view::Live::Is((10.0, 0.0, 10.0, 0.0)))
+    .gap(view::Live::Is(8.0))
+    .points(view::Live::Is(false))
+    .ground(view::Live::By(fn() {
+      let base = if lg::is_dark_in(ghost) { 0x26262BFFL } else { 0xFFFFFFFFL }
+      lg::over(base, shell_ui::shell_tab_selected(model))
+    }))
+    .edge(view::Live::By(fn() { shell_ui::shell_tab_selected_edge(lg::is_dark_in(ghost)) }))
+    .shadow(view::Live::By(fn() { shell_ui::sk_raised_shadow(lg::is_dark_in(ghost)) }))
+    .shadow_outside(true)
+    let _ = ghost.box(fn(ic : view::View) -> Unit {
+      let _ = ic.width(view::Live::Is(Some(16.0))).height(view::Live::Is(Some(16.0))).rigid().center().points(view::Live::Is(false))
+      let _ = ic.box(fn(tile : view::View) -> Unit {
+        let _ = tile.over(view::Live::Is(true))
+        let _ = shell_ui::shell_favicon_tile(tile, fn() { tab_drag.url.get() }, size=16.0, awaits_cached=true, scope_by=fn() { store.favicon_scope.get() }, alone=false)
+      })
+    })
+    let _ = ghost.box(fn(tw : view::View) -> Unit {
+      let _ = tw.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_width(view::Live::Is(Some(0.0))).clips(view::Live::Is(true)).points(view::Live::Is(false))
+      let _ = <ui::Text in={tw} size={13.0} weight={500} lines={1}
+        color_by=>{shell_ui::shell_frame_ink(lg::is_dark_in(tw))} text_by=>{tab_drag.title.get()} />.allow_ellipsis(view::Live::Is(true))
+    })
+  })
+}
+
 /// The Spaces `keys` names as columns in `host`, side by side from the rail, scrolled across where they do not all fit.
-pub fn build_zan_lib_space_cols(host : view::View, layer : view::View, store : SidebarStore, model : shell_ui::ShellModel, keys : () -> Array[String], menu : LibSpaceMenu, drag : LibSpaceDrag) -> Unit {
+pub fn build_zan_lib_space_cols(
+  host : view::View,
+  layer : view::View,
+  root : view::View,
+  store : SidebarStore,
+  model : shell_ui::ShellModel,
+  keys : () -> Array[String],
+  menu : LibSpaceMenu,
+  drag : LibSpaceDrag,
+) -> Unit {
+  let tab_drag = LibTabDrag::new()
   // (the host's own order, once it says it, is the one shown)
   host.reacts(fn() { store.space_ids.get() }, fn(_ids) { drag.held.set([]) }, at_start=false)
-  host.owns(fn() { drag.sid.set(""); drag.dx.set(0.0) }) |> ignore
+  host.owns(fn() { drag.sid.set(""); drag.dx.set(0.0); tab_drag.clear() }) |> ignore
   let _ = host.fill().padding(view::Live::Is((0.0, 0.0, 0.0, 8.0)))
   let _ = host.box(fn(vp : view::View) -> Unit {
     let _ = vp.fill().scrolls(view::Scroll::across(), fn(strip : view::View) -> Unit {
@@ -433,13 +1252,14 @@ pub fn build_zan_lib_space_cols(host : view::View, layer : view::View, store : S
       .padding(view::Live::Is((ZAN_LIB_COL_LEAD - 8.0, 0.0, ZAN_LIB_COL_GAP, 0.0)))
       strip.pick(fn() { drag.order(keys()) }, at_once=true, fn(row : view::View, ids : Array[String]) -> Unit {
         let _ = row.row(view::Live::Is(true)).gap(view::Live::Is(ZAN_LIB_COL_GAP)).rigid()
-        for sid in ids { zan_lib_space_col(row, layer, store, model, sid, menu, drag, ids) }
+        for sid in ids { zan_lib_space_col(row, layer, root, store, model, sid, menu, drag, tab_drag, ids) }
       })
       strip.show(fn() { !store.is_off_the_record.get() }, at_once=true, fn(add : view::View) -> Unit {
         zan_lib_space_add_btn(add, store, model, menu)
       })
     }, slop=ui::touch_slop(), fill=true)
   })
+  zan_lib_tab_drag_overlay(host, store, model, tab_drag)
 }
 
 /// A column's menu, hung where it was asked for: Rename…, Edit Theme Color… | Delete Space (red; asked again in a

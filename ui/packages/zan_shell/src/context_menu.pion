@@ -209,7 +209,7 @@ fn context_menu_escape(store : SidebarStore, kind : String, target_id : String, 
           match store.tab_by_id(tid) {
             Some(t) =>
               sidebar_url_is_copyable(t.url) &&
-              (t.folder_id != "" || store.folder_ids.untracked().length() > 0)
+              (t.folder_id != "" || store.space_folder_ids(if t.space_id != "" { t.space_id } else { store.active_space_id.untracked() }).length() > 0)
             None => false
           }
         None => false
@@ -292,6 +292,26 @@ fn build_tab_folder_menu_body(
         (store.invoke)("createTab", "{}")
       },
     )
+    let tab_space_id = fn() -> String {
+      let snap = store.snapshot.untracked()
+      let eff = zan_effective_space_id(snap)
+      match parse_tab_id_str(signals::untracked(target_id_by)) {
+        Some(tid) =>
+          match store.tab_by_id(tid) {
+            Some(t) if t.space_id != "" => {
+              for sp in snap.spaces {
+                if sp.id == t.space_id { return t.space_id }
+              }
+              eff
+            }
+            _ => eff
+          }
+        None => eff
+      }
+    }
+    let tab_space_folders = fn() -> Array[String] {
+      store.space_folder_ids(tab_space_id())
+    }
     tm.show(
       fn() {
         if store.is_off_the_record.get() {
@@ -300,7 +320,7 @@ fn build_tab_folder_menu_body(
         match get_tab() {
           Some(t) =>
             sidebar_url_is_copyable(t.url) &&
-            (t.folder_id != "" || store.folder_ids.get().length() > 0)
+            (t.folder_id != "" || tab_space_folders().length() > 0)
           None => false
         }
       },
@@ -321,13 +341,13 @@ fn build_tab_folder_menu_body(
           build_folder_pick_list(sub, store, fn(fid) { target_folder_keyed.has(fid) }, fn(fid) {
             match parse_tab_id_str(signals::untracked(target_id_by)) {
               Some(tid) => {
-                let eff_sp = zan_effective_space_id(store.snapshot.untracked())
-                (store.invoke)("moveTabToFolder", json_obj_move_tab_to_folder(tid, fid, eff_sp))
+                let target_sp = signals::untracked(tab_space_id)
+                (store.invoke)("moveTabToFolder", json_obj_move_tab_to_folder(tid, fid, target_sp))
               }
               None => ()
             }
             close()
-          })
+          }, folder_ids_by=tab_space_folders)
           sub.show(
             fn() {
               match get_tab() {
@@ -344,8 +364,8 @@ fn build_tab_folder_menu_body(
                 fn() {
                   match parse_tab_id_str(signals::untracked(target_id_by)) {
                     Some(tid) => {
-                      let eff_sp = zan_effective_space_id(store.snapshot.untracked())
-                      (store.invoke)("moveTabToFolder", json_obj_move_tab_to_folder(tid, "", eff_sp))
+                      let target_sp = signals::untracked(tab_space_id)
+                      (store.invoke)("moveTabToFolder", json_obj_move_tab_to_folder(tid, "", target_sp))
                     }
                     None => ()
                   }
@@ -654,10 +674,11 @@ fn build_tab_folder_menu_body(
       if fid == "" {
         return false
       }
-      if store.folder_signal(fid).get().items.length() > 0 {
+      let fl = store.folder_signal(fid).get()
+      if fl.items.length() > 0 {
         return true
       }
-      for other_id in store.folder_ids.get() {
+      for other_id in store.space_folder_ids(fl.space_id) {
         if other_id != fid && store.folder_signal(other_id).get().parent_id == fid {
           return true
         }
@@ -686,7 +707,9 @@ fn build_tab_folder_menu_body(
         let tid = store.active_tab_id.untracked()
         let fid = signals::untracked(target_id_by)
         if tid >= 0 && fid != "" {
-          (store.invoke)("moveTabToFolder", json_obj_move_tab_to_folder(tid, fid, zan_effective_space_id(store.snapshot.untracked())))
+          let fsp = store.folder_signal(fid).untracked().space_id
+          let target_sp = if fsp != "" { fsp } else { zan_effective_space_id(store.snapshot.untracked()) }
+          (store.invoke)("moveTabToFolder", json_obj_move_tab_to_folder(tid, fid, target_sp))
         }
         close()
       }, a11y_by=Some(fn() { "Add Tab to " + name() }))
@@ -722,10 +745,16 @@ fn build_tab_folder_menu_body(
 
 ///| The folders of the sidebar as rows of a menu (a short list that scrolls past five): pressing one hands its id to
 ///| `pick`; `checked` marks the ones the menu's tabs are in already.
-fn build_folder_pick_list(sub : view::View, store : SidebarStore, checked : (String) -> Bool, pick : (String) -> Unit) -> Unit {
+fn build_folder_pick_list(
+  sub : view::View,
+  store : SidebarStore,
+  checked : (String) -> Bool,
+  pick : (String) -> Unit,
+  folder_ids_by~ : () -> Array[String] = fn() { store.folder_ids.get() },
+) -> Unit {
   let ordered_folders = signals::computed(fn(_prev) -> Array[(String, Int)] {
     let items : Array[shell_ui::ShellFolderItem] = []
-    for fid in store.folder_ids.get() {
+    for fid in folder_ids_by() {
       let fl = store.folder_signal(fid).get()
       items.push(shell_ui::ShellFolderItem::{
         id: fl.id,
@@ -755,10 +784,10 @@ fn build_folder_pick_list(sub : view::View, store : SidebarStore, checked : (Str
     }
     0
   }
-  sub.show(fn() { store.folder_ids.get().length() > 0 }, at_once=true, fn(flist_wrap : view::View) -> Unit {
+  sub.show(fn() { folder_ids_by().length() > 0 }, at_once=true, fn(flist_wrap : view::View) -> Unit {
     let sub_scroll = view::Scroll::new()
     let list_h = fn() -> Double {
-      ctx_sub_list_h(store.folder_ids.get().length())
+      ctx_sub_list_h(folder_ids_by().length())
     }
     let _ = flist_wrap
     .height(view::Live::By(fn() { Some(list_h()) }))

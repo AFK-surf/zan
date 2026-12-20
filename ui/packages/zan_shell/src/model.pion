@@ -2577,6 +2577,34 @@ pub fn SidebarStore::folder_signal(self : SidebarStore, fid : String) -> signals
   }
 }
 
+///| Folder IDs belonging to Space `sid` (active Space: `self.folder_ids`; any other Space of the active Profile:
+///| filtered from `self.snapshot.folders`).
+pub fn SidebarStore::space_folder_ids(self : SidebarStore, sid : String) -> Array[String] {
+  let snap_u = self.snapshot.untracked()
+  let eff = zan_effective_space_id(snap_u)
+  if sid == "" || sid == eff {
+    return self.folder_ids.get()
+  }
+  let mut known = false
+  for sp in snap_u.spaces {
+    if sp.id == sid {
+      known = true
+      break
+    }
+  }
+  if !known {
+    return self.folder_ids.get()
+  }
+  let snap = self.snapshot.get()
+  let out : Array[String] = []
+  for fl in snap.folders {
+    if fl.space_id == sid {
+      out.push(fl.id)
+    }
+  }
+  out
+}
+
 pub fn SidebarStore::folder_tabs_signal(self : SidebarStore, fid : String) -> signals::Signal[Array[Int]] {
   match self.folder_tab_signals.get(fid) {
     Some(sig) => sig
@@ -3349,7 +3377,7 @@ fn SidebarStore::apply_snapshot_inner(self : SidebarStore, snap : SidebarSnapsho
   let folders_same =
     scope_same &&
     snap.folders == prev.folders &&
-    self.folder_signals.length() == self.folder_ids.untracked().length()
+    self.folder_signals.length() == snap.folders.length()
   let tabs_layout_same = folders_same && same_tab_layout(prev.tabs, snap.tabs)
 
   if !folders_same || !tabs_layout_same {
@@ -3367,10 +3395,6 @@ fn SidebarStore::apply_snapshot_inner(self : SidebarStore, snap : SidebarSnapsho
       let seen_folders : Map[String, Bool] = Map::new()
       let seen_fitems : Map[String, Bool] = Map::new()
       for fl in snap.folders {
-        if eff_space_id != "" && fl.space_id != "" && valid_spaces.contains(fl.space_id) && fl.space_id != eff_space_id {
-          continue
-        }
-        next_folders.push(fl.id)
         seen_folders[fl.id] = true
         match self.folder_signals.get(fl.id) {
           Some(sig) => sig.set(fl)
@@ -3388,6 +3412,10 @@ fn SidebarStore::apply_snapshot_inner(self : SidebarStore, snap : SidebarSnapsho
             }
           }
         }
+        if eff_space_id != "" && fl.space_id != "" && valid_spaces.contains(fl.space_id) && fl.space_id != eff_space_id {
+          continue
+        }
+        next_folders.push(fl.id)
       }
       let stale_folders : Array[String] = []
       for fid in self.folder_signals.keys() {
