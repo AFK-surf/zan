@@ -6,6 +6,18 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.5.11] - 2026-12-20
+
+### Added & Improved
+- **Unified `Cmd+T` / `Ctrl+T` palette & freed `Cmd/Ctrl+K` (#912)**: Consolidates the legacy `Cmd+K` Command Bar into the unified `Cmd+T` palette (adding word-prefix Space switching alongside all 24+ built-in commands) and removes `Cmd/Ctrl+K` shortcut interception and menu entries so web apps (Slack, Linear, Notion, GitHub, etc.) receive `Cmd/Ctrl+K` cleanly; retains `Cmd/Ctrl+Shift+A` Tab Search.
+- **Windows Little Zan top bar & window dragging (#913, #914 / `invar#2138`)**: Mirrors the Windows Little Zan top bar around the native window controls—moving `Open in <Space>` and Copy URL to the left and placing the Profile tag beside Minimize/Maximize/Close with a left-aligned Space dropdown—and fixes Windows embedded child-window drag handoff so Little Zan, top bar, sidebar, and empty tab surfaces drag smoothly.
+- **Sidebar drag-to-split & Space icon menu (#866, #886)**: Requires a 160ms linger in the middle band before arming drag-to-split (keeping quick drag-to-reorder crisp), collapses vacated slots during Split View previews with zero empty gap, renders opaque dragged cards over the sidebar ground in light and dark modes, and adds **Change Icon…** to the Space menu with an icon-anchored Liquid Glass picker.
+- **Spaces, Split View, Little Zan & macOS overlay reliability (`b4b1fb13`, `a1772d1e`, `83667009`, `ef891b67`, `d2c7839d`, `80548865` / #896, `0f3d26ed`, `0f0b39a6`)**: Ships all post-`0.5.10` engine fixes—bidirectional active-tab and active-Space sync with per-Space active-tab memory, undo/redo when deleting a Space with a toast hint, split-undo neighbor tab anchor, keeping existing Zan windows behind the source app when opening links into Little Zan on macOS, auto-dismissing overlays before browser commands, discarding pre-hide stale frames on rapid macOS overlay reopen, steady Space header vertical position during collapse, and docked scrollbar gap alignment on empty placeholder tabs.
+- **Chromium downgrade snapshot guard (#916)**: Disables Chromium’s enterprise downgrade user-data snapshot restore (`DowngradeManagerDelegateImpl::UserDataSnapshotEnabled() = false`) so cross-milestone switches never roll back user data to an older snapshot.
+
+### Engine
+- Rebuilt both `darwin-arm64` (`161.05 MiB`, `0.5.10 → 0.5.11` `.zdelta` `89.42 MiB`, `-44.5%`, built at `e42557e1`) and `win32-x64` (`211.25 MiB`, `0.5.10 → 0.5.11` `.zdelta` `41.70 MiB`, `-80.3%`, built at `e42557e1`) hosts on Chromium Stable `159.0.8154.113` (`d5259508`) hosted on `https://engine.zan.bz`, paired with Pion `edc8d48b` and Invar `4c36ec6a` (0 post-cut engine commits).
+
 ## [0.5.10] - 2026-12-19
 
 ### Changed

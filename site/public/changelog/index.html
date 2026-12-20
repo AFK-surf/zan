@@ -31,6 +31,23 @@
   </header>
 
   <main class="cl-list">
+    <article class="cl-entry" id="v0.5.11">
+      <div class="cl-meta">
+        <span class="cl-ver">v0.5.11</span>
+        <time class="cl-date" datetime="2026-12-20">December 20, 2026</time>
+        <span class="cl-chip">Chromium 159 Stable</span>
+      </div>
+      <h2 class="cl-summary">Unified Cmd+T palette &amp; freed Cmd/Ctrl+K, Windows Little Zan bar &amp; dragging, drag-to-split linger &amp; Change Icon…, rebuilt M159 hosts with all post-0.5.10 fixes</h2>
+      <ul class="cl-items">
+        <li><strong>Unified <code>Cmd+T</code> / <code>Ctrl+T</code> palette &amp; freed <code>Cmd/Ctrl+K</code> (#912)</strong>: Consolidates the legacy <code>Cmd+K</code> Command Bar into the unified <code>Cmd+T</code> palette (adding word-prefix Space switching alongside all 24+ built-in commands) and removes <code>Cmd/Ctrl+K</code> shortcut interception and menu entries so web apps (Slack, Linear, Notion, GitHub, etc.) receive <code>Cmd/Ctrl+K</code> cleanly; retains <code>Cmd/Ctrl+Shift+A</code> Tab Search.</li>
+        <li><strong>Windows Little Zan top bar &amp; window dragging (#913, #914 / <code>invar#2138</code>)</strong>: Mirrors the Windows Little Zan top bar around the native window controls—moving <code>Open in &lt;Space&gt;</code> and Copy URL to the left and placing the Profile tag beside Minimize/Maximize/Close with a left-aligned Space dropdown—and fixes Windows embedded child-window drag handoff so Little Zan, top bar, sidebar, and empty tab surfaces drag smoothly.</li>
+        <li><strong>Sidebar drag-to-split &amp; Space icon menu (#866, #886)</strong>: Requires a 160ms linger in the middle band before arming drag-to-split (keeping quick drag-to-reorder crisp), collapses vacated slots during Split View previews with zero empty gap, renders opaque dragged cards over the sidebar ground in light and dark modes, and adds <strong>Change Icon…</strong> to the Space menu with an icon-anchored Liquid Glass picker.</li>
+        <li><strong>Spaces, Split View, Little Zan &amp; macOS overlay reliability (<code>b4b1fb13</code>, <code>a1772d1e</code>, <code>83667009</code>, <code>ef891b67</code>, <code>d2c7839d</code>, <code>80548865</code> / #896, <code>0f3d26ed</code>, <code>0f0b39a6</code>)</strong>: Ships all post-<code>0.5.10</code> engine fixes—bidirectional active-tab and active-Space sync with per-Space active-tab memory, undo/redo when deleting a Space with a toast hint, split-undo neighbor tab anchor, keeping existing Zan windows behind the source app when opening links into Little Zan on macOS, auto-dismissing overlays before browser commands, discarding pre-hide stale frames on rapid macOS overlay reopen, steady Space header vertical position during collapse, and docked scrollbar gap alignment on empty placeholder tabs.</li>
+        <li><strong>Chromium downgrade snapshot guard (#916)</strong>: Disables Chromium’s enterprise downgrade user-data snapshot restore (<code>DowngradeManagerDelegateImpl::UserDataSnapshotEnabled() = false</code>) so cross-milestone switches never roll back user data to an older snapshot.</li>
+        <li><strong>Engine</strong>: Rebuilt both <code>darwin-arm64</code> (<code>161.05 MiB</code>, <code>0.5.10 → 0.5.11</code> <code>.zdelta</code> <code>89.42 MiB</code>, <code>-44.5%</code>, built at <code>e42557e1</code>) and <code>win32-x64</code> (<code>211.25 MiB</code>, <code>0.5.10 → 0.5.11</code> <code>.zdelta</code> <code>41.70 MiB</code>, <code>-80.3%</code>, built at <code>e42557e1</code>) hosts on Chromium Stable <code>159.0.8154.113</code> (<code>d5259508</code>) hosted on <code>https://engine.zan.bz</code>, paired with Pion <code>edc8d48b</code> and Invar <code>4c36ec6a</code> (0 post-cut engine commits).</li>
+      </ul>
+    </article>
+
     <article class="cl-entry" id="v0.5.10">
       <div class="cl-meta">
         <span class="cl-ver">v0.5.10</span>
