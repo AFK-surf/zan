@@ -366,6 +366,25 @@ void TestBindThenVerifyAdapterLuidAndFlipProbe() {
   ok_ops.invar_luid = 44;
   assert(BindAndVerifyAdapterBeforeAttach(ok_ops));
   assert(ok_ops.bound && ok_ops.unbind_calls == 0);
+
+  struct SoftwareFallbackOps {
+    bool query_called = false;
+    bool attach_called = false;
+    int unbind_calls = 0;
+    void BindContextProvider() {}
+    void UnbindContextProvider() { ++unbind_calls; }
+    bool IsContextReady() const { return false; }
+    LuidSnapshot QueryChromiumLuid() {
+      query_called = true;
+      return {false, false, 0, 0};
+    }
+    bool AttachWithLuid(uint32_t, int32_t) {
+      attach_called = true;
+      return false;
+    }
+  } sw_ops;
+  assert(!BindAndVerifyAdapterBeforeAttach(sw_ops));
+  assert(!sw_ops.query_called && !sw_ops.attach_called && sw_ops.unbind_calls == 1);
   std::puts("[PASS] BindThenVerifyAdapterLuidAndFlipProbe");
 }
 

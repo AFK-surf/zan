@@ -883,6 +883,8 @@ bool ZanInvarTextureViewWin::IsContextReady() const {
 }
 void ZanInvarTextureViewWin::BindContextProvider() {
   if (context_provider_) return;
+  auto* gpu = content::GpuDataManager::GetInstance();
+  if (gpu && !gpu->HardwareAccelerationEnabled()) return;
   views::Widget* w = GetWidget();
   ui::Compositor* c = w ? w->GetCompositor() : nullptr;
   if (c && c->context_factory()) {

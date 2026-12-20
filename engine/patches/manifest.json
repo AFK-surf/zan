@@ -29,6 +29,8 @@
     "ui/shell_dialogs/base_shell_dialog_win.cc",
     "ui/shell_dialogs/select_file_dialog_win.cc",
     "chrome/browser/downgrade/downgrade_manager_delegate_impl.cc",
+    "content/browser/compositor/viz_process_transport_factory.cc",
+    "content/browser/compositor/viz_process_transport_factory.h",
     "chrome/browser/ui/startup/startup_browser_creator_impl.cc",
     "chrome/browser/ui/views/frame/BUILD.gn",
     "chrome/browser/ui/views/frame/browser_view.cc",
@@ -256,6 +258,27 @@
       ],
       "negativeTestIds": [
         "engine/scripts/patch-contracts.test.mjs#Windows shell dialogs never treat a WS_CHILD member window as their owner"
+      ]
+    },
+    {
+      "id": "viz-shared-context-reentrancy",
+      "sideEffect": "Prevent M159 FATAL CHECK(!is_gpu_compositing_disabled_) crash and duplicate DisableGpuCompositing() calls when EstablishGpuChannelSync() synchronously re-enters OnEstablishedGpuChannel() during software compositing fallback, and skip SharedMainThreadRasterContextProvider() in ZanInvarTextureViewWin when hardware acceleration is disabled.",
+      "guardSymbol": "is_gpu_compositing_disabled_",
+      "writes": {
+        "engine/patches/0001-startup-and-crash.patch": [
+          "content/browser/compositor/viz_process_transport_factory.cc",
+          "content/browser/compositor/viz_process_transport_factory.h"
+        ],
+        "engine/overlay": [
+          "chrome/browser/ui/zan/zan_invar_texture_view_win.cc"
+        ]
+      },
+      "positiveTestIds": [
+        "engine/scripts/patch-contracts.test.mjs#VizProcessTransportFactory guards software-compositing re-entrancy after EstablishGpuChannelSync",
+        "ui/scripts/viz_reentrancy_test.py"
+      ],
+      "negativeTestIds": [
+        "engine/scripts/patch-contracts.test.mjs#removing VizProcessTransportFactory re-entrancy or BindContextProvider hardware-accel guards fails the contract"
       ]
     }
   ]
