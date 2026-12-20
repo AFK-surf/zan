@@ -17,9 +17,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - **Sidebar stability & Windows flyout docking (#921)**: Fixes a crash (`CHECK(current_motion_)`) when collapsing the sidebar on an empty tab and removes the 250ms translucent dock flash when pinning the Windows flyout sidebar.
 - **Peek & `Cmd+T` palette (#919, #923, #930)**: Auto-opens cross-site links from Pinned/Favorite tabs in Peek, hardens `Shift+Click` and `Esc` handling, adds `Cmd/Ctrl+O` to promote Peek to a full tab, and aligns `Cmd+T` keyword matching, ranking, and Row 0 selection with Zen.
 - **Windows machine-wide updater (#926, #928)**: Activates versioned Windows machine installs side by side and supports signed on-demand machine updates without UAC prompts.
+- **M159 software-compositing crash fix (#936)**: Guards `VizProcessTransportFactory::SharedMainThreadRasterContextProvider()` against synchronous re-entrancy into `DisableGpuCompositing()` during `EstablishGpuChannelSync()` and returns the retried GPU channel host to callers on M159.
 
 ### Engine
-- Rebuilt both `darwin-arm64` (`161.06 MiB`, `0.5.11 → 0.5.12` `.zdelta` `79.17 MiB`, `-50.8%`, built at `dc86b727`) and `win32-x64` (`211.26 MiB`, `0.5.11 → 0.5.12` `.zdelta` `64.91 MiB`, `-69.3%`, built at `dc86b727`) hosts on Chromium Stable `159.0.8154.113` (`d5259508`) hosted on `https://engine.zan.bz`, paired with Pion `edc8d48b` and Invar `99188b55` (0 post-cut engine commits).
+- Rebuilt both `darwin-arm64` (`161.06 MiB`, `0.5.11 → 0.5.12` `.zdelta` `80.30 MiB`, `-50.1%`, built at `09256bd9`) and `win32-x64` (`211.26 MiB`, `0.5.11 → 0.5.12` `.zdelta` `64.63 MiB`, `-69.4%`, built at `09256bd9`) `0.5.12-r2-m159.0.8154.113` hosts on Chromium Stable `159.0.8154.113` (`d5259508`) hosted on `https://engine.zan.bz`, paired with Pion `edc8d48b` and Invar `99188b55` (0 post-cut engine commits).
 
 ## [0.5.11] - 2026-12-20
 
