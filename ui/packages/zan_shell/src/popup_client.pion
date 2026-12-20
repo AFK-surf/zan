@@ -276,6 +276,7 @@ fn build_popup_menu(root : view::View, store : SidebarStore) -> Unit {
       build_essential_menu_rows(body, store, kind_by, target_by, fn() { close("action") })
     }),
     anchors_all=true,
+    own_window=true,
     // (the window hangs its card 8pt in from its edges at the point the host placed it beside the anchor: the card
     // unfolds from that anchor's point of it, below the pointer or flipped above it alike)
     pivot_by=Some(fn() {

@@ -1,0 +1,218 @@
+// What a menu card is made of. In a surface over the sidebar, and on macOS everywhere, it is Liquid Glass (a veil over
+// `lg`'s panel glass). On Windows a card alone in a transparent window of its own (the page's context menu, each of its
+// submenus, and the host's popup that holds the sidebar's row menus) has nothing under it for Liquid Glass to take: no
+// page in its window, and the system blurs nothing under a transparent window by itself, so the glass reads as a grey
+// smear. There the card is the system's acrylic instead: the host lays it under the card's own rounded rect only
+// (hostapi::set_window_backdrop_rect, so the shadow round the card stays the card's own, crisp) and the card tints it;
+// where the host gives none (software rendering, transparency effects off, battery saver, a remote session) the card
+// is solid, its words as they read on the menus' solid ground.
+
+import "hostapi"
+import "lg"
+import "shell_ui"
+import "signals"
+import "ui"
+import "view"
+
+/// The tint over the acrylic under a Windows menu card (Windows 11's own menus: a near-white or near-black wash over
+/// the blurred page). Only as clear as keeps every ink of the menus (the secondary words, a Space's shortcuts, the
+/// danger red, lit or at rest) at 4.5:1 whatever the page under it is: over black (light) or white (dark).
+fn zan_menu_acrylic_tint(dark : Bool) -> Int64 {
+  if dark { 0x1F1F1FE6L } else { 0xF9F9F9EDL }
+}
+
+/// The rect the host lays acrylic under: none.
+let ZAN_MENU_NO_BACKDROP : (Double, Double, Double, Double, Double) = (0.0, 0.0, 0.0, 0.0, 0.0)
+
+/// Decorates `card` (radius CTX_CARD_R) as a menu card. `own_window`: the card is alone in a transparent window of its
+/// own, shown while `shown` holds (read tracked: the card hides as it stops) and it is not leaving; each change of
+/// `reopen_key` is another opening of it, unfolding anew (a submenu's level shown for another parent row).
+fn zan_menu_card_surface(
+  card : view::View,
+  dark : () -> Bool,
+  own_window~ : Bool,
+  shown~ : () -> Bool = fn() { true },
+  reopen_key~ : () -> String = fn() { "" },
+) -> Unit {
+  if !own_window || ui::platform() != 3 {
+    lg::liquid_panel_surface_decorate(
+      card,
+      radius=CTX_CARD_R,
+      solid=fn() { sidebar_menu_ground_for(dark()) },
+      shadow=fn() { shell_ui::shell_popover_shadow(dark(), room=8.0) },
+      solid_edge=fn() { (0.5, shell_ui::shell_popover_edge_color(dark())) },
+    ) |> ignore
+    card.box(fn(veil : view::View) -> Unit {
+      veil
+      .over(view::Live::Is(true))
+      .radius(view::Live::Is(CTX_CARD_R))
+      .points(view::Live::Is(false))
+      .ground(view::Live::By(fn() { zan_menu_glass_veil(dark()) })) |> ignore
+    })
+    return
+  }
+  // (solid until the host has said yes to this card: never a translucent card over nothing)
+  let backed = signals::signal(false)
+  card
+  .radius(view::Live::Is(CTX_CARD_R))
+  .clips(view::Live::Is(true))
+  .ground(view::Live::By(fn() { if backed.get() { zan_menu_acrylic_tint(dark()) } else { sidebar_menu_ground_for(dark()) } }))
+  .edge(view::Live::By(fn() { (0.5, shell_ui::shell_popover_edge_color(dark())) }))
+  .shadow(view::Live::By(fn() { shell_ui::shell_popover_shadow(dark(), room=8.0) }))
+  .shadow_outside(view::Live::Is(true)) |> ignore
+  zan_menu_follow_backdrop(card, backed, shown, reopen_key)
+}
+
+/// What the host holds under a window's menu card, by window (the host's rect is the window's, not a card's), while
+/// the window lives: a card let go of while its window was not the host's in place leaves its rect here, for that
+/// window's next card to replace (a refusal of which clears it) or, with none, its next frame to clear (`clear_hook`).
+/// A window gone for good (detached, closed) is forgotten at once, what was left for its next frame with it: its id
+/// may come back as another surface, which no clear of a menu's may reach.
+struct ZanMenuBackdrop {
+  mut rect : (Double, Double, Double, Double, Double)
+  mut cards : Int
+  mut clear_hook : Int
+  mut live : Bool
+}
+
+let zan_menu_backdrops : Map[Int, ZanMenuBackdrop] = Map::new()
+
+let zan_menu_backdrops_watched : signals::Ref[Bool] = signals::ref_new(false)
+
+fn zan_menu_backdrop_at(wid : Int) -> ZanMenuBackdrop {
+  if !zan_menu_backdrops_watched.v {
+    zan_menu_backdrops_watched.v = true
+    ui::when_window_closed(forget_menu_backdrop)
+    // (a Tester started anew: no window of the run before is left, nor its frame hooks)
+    ui::on_reset(fn() { zan_menu_backdrops.clear() })
+  }
+  match zan_menu_backdrops.get(wid) {
+    Some(b) => b
+    None => {
+      let b = ZanMenuBackdrop::{ rect: ZAN_MENU_NO_BACKDROP, cards: 0, clear_hook: -1, live: true }
+      zan_menu_backdrops[wid] = b
+      b
+    }
+  }
+}
+
+/// Window `wid` gone for good (entry.pion's forget_surface, Invar's close): nothing of a menu's left to it.
+fn forget_menu_backdrop(wid : Int) -> Unit {
+  guard zan_menu_backdrops.get(wid) is Some(b) else { return }
+  b.live = false
+  if b.clear_hook >= 0 { ui::remove_before_frame(b.clear_hook) }
+  b.clear_hook = -1
+  zan_menu_backdrops.remove(wid)
+}
+
+/// Clears what window `wid` holds, as the host's window in place (in its frame, or told while it is in place).
+fn zan_menu_backdrop_clear(wid : Int, b : ZanMenuBackdrop) -> Unit {
+  if b.rect != ZAN_MENU_NO_BACKDROP {
+    b.rect = ZAN_MENU_NO_BACKDROP
+    hostapi::set_window_backdrop_rect(0.0, 0.0, 0.0, 0.0, 0.0) |> ignore
+  }
+  if b.cards == 0 && b.clear_hook < 0 { zan_menu_backdrops.remove(wid) }
+}
+
+/// Keeps the host's acrylic under `card` (its refusals and ground the card's own; the rect the window's). The host is
+/// asked only before a frame of the card's window is painted, so a refusal paints that very frame solid:
+/// - where the card is laid out anew, that place: whole where it already stands at its full size, else (an opening,
+///   which unfolds from a smaller scale) the middle 90%, which it covers at any point of its unfolding;
+/// - else where it was drawn the frame before, which an unfolding card only grows past. A frame that leaves it drawn
+///   where the host was not yet told asks its window (alone) for one more frame, which tells it;
+/// - as it stops showing or starts to leave, at once, even with no frame to come (a hidden window draws none): cleared
+///   where its window is the host's in place, and a refusal forgotten, so the next opening asks again.
+/// Asked at least once each time it shows, then only as the rect changes; a host that refuses is not asked again until
+/// the card has been hidden.
+fn zan_menu_follow_backdrop(card : view::View, backed : signals::Signal[Bool], shown : () -> Bool, reopen_key : () -> String) -> Unit {
+  let wid = ui::current_window_id()
+  let held = zan_menu_backdrop_at(wid)
+  held.cards += 1
+  if held.clear_hook >= 0 {
+    ui::remove_before_frame(held.clear_hook)
+    held.clear_hook = -1
+  }
+  let no_laid = (0.0, 0.0, 0.0, 0.0)
+  // (where the card was laid out as last asked for: no_laid since it last showed or opened anew)
+  let told_laid : signals::Ref[(Double, Double, Double, Double)] = signals::ref_new(no_laid)
+  let refused = signals::ref_new(false)
+  // (asked since it last showed: a rect the window still holds from before is no answer for this showing)
+  let probed = signals::ref_new(false)
+  let hide = fn() -> Unit {
+    refused.v = false
+    probed.v = false
+    told_laid.v = no_laid
+  }
+  let tell = fn(r : (Double, Double, Double, Double, Double)) -> Unit {
+    let (x, y, w, h, radius) = r
+    if refused.v || (probed.v && r == held.rect) || !(w > 0.0 && h > 0.0) { return }
+    probed.v = true
+    let had = held.rect != ZAN_MENU_NO_BACKDROP
+    held.rect = r
+    let ok = hostapi::set_window_backdrop_rect(x, y, w, h, radius)
+    if !ok {
+      refused.v = true
+      held.rect = ZAN_MENU_NO_BACKDROP
+      // (a host that refuses a new rect keeps the one before, another card's too: none of it may show past this one)
+      if had { hostapi::set_window_backdrop_rect(0.0, 0.0, 0.0, 0.0, 0.0) |> ignore }
+    }
+    if backed.untracked() != ok { backed.set(ok) }
+  }
+  let showing = fn() -> Bool { card.alive() && !card.leaving_now() && signals::untracked(shown) }
+  let drawn = fn() -> (Double, Double, Double, Double, Double) {
+    let (x, y, w, h) = card.rect()
+    (x, y, w, h, CTX_CARD_R * card.drawn_scale())
+  }
+  let ahead = fn() -> Unit {
+    if !showing() {
+      hide()
+      zan_menu_backdrop_clear(wid, held)
+      return
+    }
+    let laid = card.laid_window_now()
+    let (x, y, w, h) = laid
+    if !(w > 0.0 && h > 0.0) { return }
+    if laid != told_laid.v {
+      let opening = told_laid.v == no_laid || card.drawn_scale() < 0.9999
+      told_laid.v = laid
+      tell(if opening { (x + 0.05 * w, y + 0.05 * h, 0.9 * w, 0.9 * h, 0.9 * CTX_CARD_R) } else { (x, y, w, h, CTX_CARD_R) })
+      return
+    }
+    tell(drawn())
+  }
+  let settled = fn() -> Unit {
+    if ui::current_window_id() != wid || !showing() || refused.v { return }
+    let r = drawn()
+    let (_, _, w, h, _) = r
+    if w > 0.0 && h > 0.0 && r != held.rect { hostapi::request_frame_here() }
+  }
+  let hook = ui::on_before_frame(fn() {
+    if ui::current_window_id() != wid { return }
+    ahead()
+    ui::after_frame(settled)
+  })
+  card.reacts(fn() { card.alive() && !card.leaving() && shown() }, fn(on : Bool) {
+    if on { return }
+    hide()
+    if hostapi::window_current() == wid { zan_menu_backdrop_clear(wid, held) }
+  }, at_start=false)
+  card.reacts(reopen_key, fn(_ : String) { told_laid.v = no_laid }, at_start=false)
+  card.owns(fn() {
+    ui::remove_before_frame(hook)
+    held.cards -= 1
+    if !held.live { return }
+    if held.rect == ZAN_MENU_NO_BACKDROP || hostapi::window_current() == wid {
+      zan_menu_backdrop_clear(wid, held)
+      return
+    }
+    // (its window not the host's in place, no other card of it: its next frame clears what is left, unless a card of
+    // it takes over first or it is gone for good)
+    if held.cards > 0 || held.clear_hook >= 0 { return }
+    held.clear_hook = ui::on_before_frame(fn() {
+      if ui::current_window_id() != wid { return }
+      ui::remove_before_frame(held.clear_hook)
+      held.clear_hook = -1
+      zan_menu_backdrop_clear(wid, held)
+    })
+  }) |> ignore
+}

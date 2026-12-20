@@ -792,20 +792,6 @@ fn build_page_menu_card_with(
     .max_width(Some(PAGE_MENU_MAX_W))
     .says(Some(view::said(view::Role::Menu, label="Page Context Menu")))
     .on_wheel(fn(_w) { () })
-    let _ = lg::liquid_panel_surface_decorate(
-      card,
-      radius=12.0,
-      solid=fn() { sidebar_menu_ground_for(dark()) },
-      shadow=fn() { shell_ui::shell_popover_shadow(dark(), room=8.0) },
-      solid_edge=fn() { (0.5, shell_ui::shell_popover_edge_color(dark())) },
-    )
-    let _ = card.box(fn(veil : view::View) -> Unit {
-      let _ = veil
-      .over(view::Live::Is(true))
-      .radius(view::Live::Is(12.0))
-      .points(view::Live::Is(false))
-      .ground(view::Live::By(fn() { zan_menu_glass_veil(dark()) }))
-    })
     // Each opening unfolds from the point the host opened it from (`pivot_x`, `pivot_y`: the pointer, a submenu its
     // parent row's side, wherever the card flipped or was held to the work area) as the sidebar's menus do: the
     // window is kept warm between menus, so its rows arriving is the opening, their going (the window parked, the host
@@ -818,6 +804,9 @@ fn build_page_menu_card_with(
       for k in 0..<level.min(path.length()) { rows.push(path[k].to_string()) }
       rows.join(",")
     }
+    // (each level is a transparent window of its own: on Windows the system's acrylic while it shows rows, each
+    // opening, another parent row's too, unfolding anew: menu_card_surface.pion)
+    zan_menu_card_surface(card, dark, own_window=true, shown~, reopen_key=parent_rows)
     shell_ui::shell_menu_reveal(card, fn() { let st = state.get(); (st.pivot_x, st.pivot_y) }, key_by=fn() { if shown() { "open:" + parent_rows() } else { "" } },
       ready_by=fn() { shown() && (match card.laid_size_told() { Some(size) => size.1 > 0.0, None => false }) })
     // Anything that changes the menu but this card's own step drops what is pending, as the pointer leaving does (its

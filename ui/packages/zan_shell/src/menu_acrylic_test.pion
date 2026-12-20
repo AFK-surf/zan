@@ -1,0 +1,841 @@
+// Windows menus in a window of their own (the page's context menu, the host's popup of the sidebar's row menus) are the
+// system's acrylic, not Liquid Glass (menu_card_surface.pion): the host is asked for it under the card's own rounded
+// rect only, as the card is drawn (its unfolding too), told nothing once it is hidden; a host that refuses it gets a
+// solid card. The sidebar's own menus, and every menu on macOS, stay Liquid Glass and never ask. Mock host, ui::Tester.
+
+import "hostapi"
+import "lg"
+import "signals"
+import "ui"
+import "view"
+
+/// Every set_window_backdrop_rect the card asks of the host, which gives acrylic while `accept` holds.
+fn ma_host(accept : signals::Ref[Bool], asked : Array[(Double, Double, Double, Double, Double)]) -> Unit {
+  let h = hostapi::host()
+  h.set_window_backdrop_rect = Some(fn(x, y, w, hh, r) {
+    asked.push((x, y, w, hh, r))
+    !(w > 0.0 && hh > 0.0) || accept.v
+  })
+  hostapi::set_host(h)
+}
+
+fn ma_s(r : (Double, Double, Double, Double, Double)) -> String {
+  let (x, y, w, h, rad) = r
+  "(\{x}, \{y}, \{w}, \{h}, r=\{rad})"
+}
+
+fn ma_last(asked : Array[(Double, Double, Double, Double, Double)]) -> (Double, Double, Double, Double, Double) {
+  if asked.length() == 0 { (-1.0, -1.0, -1.0, -1.0, -1.0) } else { asked[asked.length() - 1] }
+}
+
+fn ma_solid_asks(asked : Array[(Double, Double, Double, Double, Double)]) -> Int {
+  let mut n = 0
+  for r in asked {
+    let (_, _, w, h, _) = r
+    if w > 0.0 && h > 0.0 { n += 1 }
+  }
+  n
+}
+
+/// The menu card's ground as drawn (the largest box of the card's corner).
+fn ma_card_ground(t : ui::Tester) -> Int64 {
+  let mut best = 0.0
+  let mut ground = -1L
+  for d in t.drawn() {
+    if d.radius == CTX_CARD_R && d.w >= 120.0 && d.h >= 40.0 && d.w * d.h > best {
+      best = d.w * d.h
+      ground = d.ground
+    }
+  }
+  ground
+}
+
+fn ma_has_veil(t : ui::Tester, dark : Bool) -> Bool {
+  let veil = zan_menu_glass_veil(dark)
+  for d in t.drawn() {
+    if d.radius == CTX_CARD_R && d.ground == veil { return true }
+  }
+  false
+}
+
+fn ma_page_items(extra : Int) -> Array[PageMenuItem] {
+  let items = [
+    page_menu_cmd(1, "Back", accel="Alt+Left Arrow", icon="arrow-left"),
+    page_menu_cmd(2, "Forward", enabled=false, icon="arrow-right"),
+    page_menu_sep(),
+    page_menu_cmd(3, "Save As…", accel="Ctrl+S"),
+    page_menu_cmd(4, "Inspect", icon="code"),
+  ]
+  for i in 0..<extra { items.push(page_menu_cmd(10 + i, "More \{i}")) }
+  items
+}
+
+fn ma_page_state(dark : Bool, extra~ : Int = 0, epoch~ : Int = 1) -> PageMenuState {
+  PageMenuState::{ ..PageMenuState::of(ma_page_items(extra), epoch~), dark_mode: Some(dark) }
+}
+
+fn ma_close(a : (Double, Double, Double, Double, Double), b : (Double, Double, Double, Double, Double)) -> Bool {
+  let (ax, ay, aw, ah, ar) = a
+  let (bx, by, bw, bh, br) = b
+  (ax - bx).abs() < 0.01 && (ay - by).abs() < 0.01 && (aw - bw).abs() < 0.01 && (ah - bh).abs() < 0.01 && (ar - br).abs() < 0.01
+}
+
+test "Windows menu acrylic: every ink reads at 4.5:1 at rest whatever page lies under the tint, and lit never worse than the glass it replaces" {
+  for dark in [false, true] {
+    let tint = zan_menu_acrylic_tint(dark)
+    // (the Liquid Glass card's worst ground, which its shortcuts' ink is worked out against: zan_menu_key_ink)
+    let glass_worst = if dark { 0x6E5862FFL } else { 0xDFDCD8FFL }
+    let hues : Array[Option[Int64]] = [None]
+    for i in 1..<zan_space_preset_order.length() {
+      let (accent, _) = zan_space_preset_at(i)
+      hues.push(Some((accent & 0xFFFFFF00L) | 0xFFL))
+    }
+    // (pure black and white: the farthest a page under the menu can be from its tint)
+    for under in [0x000000FFL, 0xFFFFFFFFL, 0x7F7F7FFFL, 0x0A84FFFFL, 0xFF453AFFL, 0x30D158FFL] {
+      let rest = lg::over(under, tint)
+      for hue in hues {
+        let wash = zan_menu_row_ground(hue, dark, 1.0)
+        let lit = lg::over(rest, wash)
+        let label = "dark=\{dark} under=\{under} hue=\{match hue { Some(c) => c; None => -1L }}"
+        let ink = lg::surface_for(dark).ink
+        debug_assert(ui::contrast_ratio(ink, rest) >= 4.5 && ui::contrast_ratio(ink, lit) >= 4.5, label + " words")
+        debug_assert(ui::contrast_ratio(zan_menu_off_ink(dark), rest) >= 4.5, label + " a row that takes no press")
+        for ink in [zan_menu_key_ink(hue, dark), zan_menu_danger_ink(dark), zan_menu_mark_ink(hue, dark)] {
+          debug_assert(ui::contrast_ratio(ink, rest) >= 4.5, label + " ink \{ink} at rest \{ui::contrast_ratio(ink, rest)}")
+          let glass = ui::contrast_ratio(ink, lg::over(glass_worst, wash))
+          let lit_min = if glass < 4.5 { glass } else { 4.5 }
+          debug_assert(ui::contrast_ratio(ink, lit) >= lit_min, label + " ink \{ink} lit \{ui::contrast_ratio(ink, lit)} under the glass's \{lit_min}")
+        }
+      }
+    }
+  }
+}
+
+test "Windows page menu: acrylic under the card alone, following it as it unfolds, grows and hides; solid where refused" {
+  with_zan_test_globals(fn() {
+    for dark in [false, true] {
+      let state = signals::signal(PageMenuState::empty())
+      let t = ui::Tester::tree(fn(r : view::View) -> Unit {
+        build_page_menu_level(r, state, fn(_, _) { () })
+      }, w=300.0, h=320.0, platform=3, keys=3, theme=lg::ui_theme)
+      let asked : Array[(Double, Double, Double, Double, Double)] = []
+      let accept = signals::ref_new(true)
+      ma_host(accept, asked)
+      t.draw()
+      debug_assert(asked.length() == 0, "dark=\{dark}: nothing asked before the menu shows")
+
+      // Opens: the rect is the card as drawn each frame (smaller while it unfolds), at rest exactly the card.
+      state.set(ma_page_state(dark))
+      let seen : Array[(Double, Double, Double, Double, Double)] = []
+      for _ in 0..<20 {
+        t.frame(ms=1000.0 / 60.0)
+        seen.push(ma_last(asked))
+      }
+      let (cx, cy, cw, ch) = t.get(view::Role::Menu, label="Page Context Menu").rect
+      let rest = (cx, cy, cw, ch, CTX_CARD_R)
+      debug_assert(ma_close(ma_last(asked), rest), "dark=\{dark}: at rest the card's own rect \{ma_s(rest)}, asked \{ma_s(ma_last(asked))}")
+      let (_, _, w0, h0, r0) = asked[0]
+      debug_assert(w0 > 0.0 && w0 < cw && h0 < ch && r0 < CTX_CARD_R, "dark=\{dark}: the first ask is the card unfolding \{ma_s(asked[0])} of \{ma_s(rest)}")
+      for r in asked {
+        let (x, y, w, h, _) = r
+        debug_assert(x >= cx - 0.01 && y >= cy - 0.01 && x + w <= cx + cw + 0.01 && y + h <= cy + ch + 0.01, "dark=\{dark}: never past the card (its shadow stays crisp) \{ma_s(r)}")
+      }
+      debug_assert(ma_card_ground(t) == zan_menu_acrylic_tint(dark), "dark=\{dark}: tinted over acrylic, ground \{ma_card_ground(t)}")
+      debug_assert(!ma_has_veil(t, dark), "dark=\{dark}: no Liquid Glass veil on Windows")
+      lg::assert_no_nested_glass(t, label="windows page menu")
+      debug_assert(t.contrast_faults().length() == 0, "dark=\{dark}: contrast \{t.contrast_faults().join("; ")}")
+      t.assert_shadow_clip(label="windows page menu acrylic")
+      // At rest nothing more is asked.
+      let n = asked.length()
+      t.run_for(300.0)
+      debug_assert(asked.length() == n, "dark=\{dark}: nothing asked at rest")
+      // A pointer over the rows draws frames (their washes): the card stays where it is, nothing is asked.
+      let (rx, ry, _, rh) = t.get(view::Role::Button, label="Save As…").rect
+      t.move_to(rx + 20.0, ry + rh / 2.0)
+      t.run_for(300.0)
+      debug_assert(asked.length() == n, "dark=\{dark}: nothing asked as rows light, \{asked.length() - n} asks")
+
+      // More rows: the rect grows with the card.
+      state.set(ma_page_state(dark, extra=3, epoch=2))
+      t.run_for(200.0)
+      let (gx, gy, gw, gh) = t.get(view::Role::Menu, label="Page Context Menu").rect
+      debug_assert(gh > ch && ma_close(ma_last(asked), (gx, gy, gw, gh, CTX_CARD_R)), "dark=\{dark}: follows the card's new size \{ma_s(ma_last(asked))}")
+
+      // Hidden (the host pushes it empty before parking the window): nothing left under it.
+      state.set(PageMenuState::empty())
+      t.draw()
+      debug_assert(ma_close(ma_last(asked), ZAN_MENU_NO_BACKDROP), "dark=\{dark}: cleared as it hides \{ma_s(ma_last(asked))}")
+
+      // A host that gives no acrylic: one ask, a solid card with its edge and shadow, asked again only after hiding.
+      accept.v = false
+      asked.clear()
+      state.set(ma_page_state(dark, epoch=3))
+      t.run_for(300.0)
+      debug_assert(ma_solid_asks(asked) == 1, "dark=\{dark}: asked once while refused, \{asked.length()} asks")
+      debug_assert(ma_card_ground(t) == sidebar_menu_ground_for(dark), "dark=\{dark}: solid where refused, ground \{ma_card_ground(t)}")
+      debug_assert(t.contrast_faults().length() == 0, "dark=\{dark}: solid contrast \{t.contrast_faults().join("; ")}")
+      t.assert_shadow_clip(label="windows page menu solid")
+      state.set(PageMenuState::empty())
+      t.draw()
+      accept.v = true
+      state.set(ma_page_state(dark, epoch=4))
+      t.run_for(300.0)
+      let (ax, ay, aw, ah) = t.get(view::Role::Menu, label="Page Context Menu").rect
+      debug_assert(ma_solid_asks(asked) >= 2 && ma_close(ma_last(asked), (ax, ay, aw, ah, CTX_CARD_R)) && ma_card_ground(t) == zan_menu_acrylic_tint(dark),
+        "dark=\{dark}: asked anew once shown again, \{asked.length()} asks, last \{ma_s(ma_last(asked))}")
+
+      // Let go of while shown: cleared.
+      t.dispose()
+      debug_assert(ma_close(ma_last(asked), ZAN_MENU_NO_BACKDROP), "dark=\{dark}: cleared as the card is let go \{ma_s(ma_last(asked))}")
+    }
+  })
+}
+
+test "Windows host popup: the sidebar's row menu is acrylic in its own window and clears as it starts to leave" {
+  with_zan_test_globals(fn() {
+    let anchor = PopupRect::{ x: 218, y: 130, w: 0, h: 0 }
+    let bounds = PopupRect::{ x: 210, y: 122, w: 212, h: 500 }
+    for dark in [false, true] {
+      let store = SidebarStore::new(7602, fn(_, _) { () }, fn(_, _, _, _) { () })
+      let raw = popup_open_json("item", "opener", "tab", "1", false, anchor, bounds)
+      let packet = raw.slice(0, raw.length() - 1) + ",\"windowId\":\"A\",\"generation\":8,\"workAreaLocalDip\":{\"x\":0,\"y\":0,\"w\":920,\"h\":720}}"
+      let overlay = "\"overlay\":{\"intent\":\"popup\",\"open\":true,\"seq\":8,\"popup\":" + packet + "}"
+      store.apply_snapshot(parse_snapshot_json(popup_fixture("A", dark, "")))
+      let t = ui::Tester::tree(fn(root) { build_overlay_view(root, store) }, w=212.0, h=500.0, platform=3, keys=3, theme=lg::ui_theme)
+      let asked : Array[(Double, Double, Double, Double, Double)] = []
+      let accept = signals::ref_new(true)
+      ma_host(accept, asked)
+      store.apply_snapshot(parse_snapshot_json(popup_fixture("A", dark, "," + overlay)))
+      t.run_for(300.0)
+      let (x, y, w, h) = t.get(view::Role::Region, label="Sidebar Context Menu").rect
+      debug_assert(ma_close(ma_last(asked), (x, y, w, h, CTX_CARD_R)), "dark=\{dark}: the card's own rect \{ma_s(ma_last(asked))} vs \{ma_s((x, y, w, h, CTX_CARD_R))}")
+      debug_assert(ma_card_ground(t) == zan_menu_acrylic_tint(dark) && !ma_has_veil(t, dark), "dark=\{dark}: acrylic tint, no glass veil")
+      debug_assert(t.contrast_faults().length() == 0, "dark=\{dark}: contrast \{t.contrast_faults().join("; ")}")
+      t.assert_shadow_clip(sigma=2.5, include_viewport=true, label="windows popup acrylic")
+      // Move to Folder opens its list in the card: the rect follows the taller card.
+      t.click(view::Role::Button, label="Move to Folder")
+      t.run_for(200.0)
+      let (fx, fy, fw, fh) = t.get(view::Role::Region, label="Sidebar Context Menu").rect
+      debug_assert(fh > h && ma_close(ma_last(asked), (fx, fy, fw, fh, CTX_CARD_R)), "dark=\{dark}: follows the nested list \{ma_s(ma_last(asked))}")
+      // The host closes it: cleared on the first frame of its way out (the tint fades over the page alone).
+      store.apply_snapshot(parse_snapshot_json(popup_fixture("A", dark, ",\"overlay\":{\"open\":false,\"seq\":9}")))
+      t.frame(ms=1000.0 / 60.0)
+      debug_assert(ma_close(ma_last(asked), ZAN_MENU_NO_BACKDROP), "dark=\{dark}: cleared as it leaves \{ma_s(ma_last(asked))}")
+      let n = asked.length()
+      t.run_for(300.0)
+      debug_assert(asked.length() == n, "dark=\{dark}: nothing more once gone")
+      t.dispose()
+    }
+  })
+}
+
+test "menus that stay Liquid Glass never ask for acrylic: the sidebar's own on Windows, the page menu on macOS" {
+  with_zan_test_globals(fn() {
+    // The sidebar's own menu (Create New), drawn over the sidebar in its surface.
+    let store = SidebarStore::new(7603, fn(_, _) { () }, fn(_, _, _, _) { () })
+    let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_sidebar_view(root, store) }, w=240.0, h=720.0, platform=3, keys=3, theme=lg::ui_theme)
+    let asked : Array[(Double, Double, Double, Double, Double)] = []
+    ma_host(signals::ref_new(true), asked)
+    store.apply_snapshot(fm_snapshot())
+    t.run_for(300.0)
+    t.click(view::Role::Button, label="Create New")
+    t.run_for(300.0)
+    debug_assert(t.query(view::Role::Region, label="Sidebar Context Menu") is Some(_), "Create New opens in the sidebar")
+    debug_assert(asked.length() == 0 && ma_has_veil(t, false), "the sidebar's own menu: glass, \{asked.length()} asks")
+    t.dispose()
+
+    // The page menu on macOS: its glass as it was, nothing asked.
+    let state = signals::signal(PageMenuState::empty())
+    let m = ui::Tester::tree(fn(r : view::View) -> Unit {
+      build_page_menu_level(r, state, fn(_, _) { () })
+    }, w=300.0, h=320.0, platform=1, keys=1, theme=lg::ui_theme)
+    let mac_asked : Array[(Double, Double, Double, Double, Double)] = []
+    ma_host(signals::ref_new(true), mac_asked)
+    for dark in [false, true] {
+      state.set(ma_page_state(dark, epoch=if dark { 2 } else { 1 }))
+      m.run_for(300.0)
+      debug_assert(mac_asked.length() == 0 && ma_has_veil(m, dark), "macOS dark=\{dark}: glass, \{mac_asked.length()} asks")
+    }
+    m.dispose()
+  })
+}
+
+// Regressions from the independent review of #925 (hidden warm windows draw no frame; a refusal paints its own frame).
+
+test "Windows page menu: a refusal is forgotten as the warm window is emptied with no frame, the next menu asks again" {
+ with_zan_test_globals(fn() {
+  let state = signals::signal(PageMenuState::empty())
+  let t = ui::Tester::tree(fn(r : view::View) -> Unit { build_page_menu_level(r, state, fn(_, _) { () }) }, w=300.0,h=320.0,platform=3,keys=3,theme=lg::ui_theme)
+  let asked : Array[(Double, Double, Double, Double, Double)] = []
+  let accept = signals::ref_new(false)
+  ma_host(accept,asked)
+  t.draw()
+  state.set(ma_page_state(false))
+  t.run_for(300.0)
+  let n = ma_solid_asks(asked)
+  state.set(PageMenuState::empty())
+  accept.v = true
+  state.set(ma_page_state(false,epoch=2,extra=2))
+  t.run_for(300.0)
+  debug_assert(ma_solid_asks(asked)>n,"positive calls before=\{n} after reopen=\{ma_solid_asks(asked)} last=\{ma_s(ma_last(asked))}")
+  t.dispose()
+ })
+}
+
+test "Windows page menu: emptied with no frame to come (a hidden warm window), the acrylic is cleared at once" {
+ with_zan_test_globals(fn() {
+  let state = signals::signal(PageMenuState::empty())
+  let t = ui::Tester::tree(fn(r : view::View) -> Unit { build_page_menu_level(r, state, fn(_, _) { () }) }, w=300.0,h=320.0,platform=3,keys=3,theme=lg::ui_theme)
+  let asked : Array[(Double, Double, Double, Double, Double)] = []
+  ma_host(signals::ref_new(true),asked)
+  t.draw()
+  state.set(ma_page_state(false))
+  t.run_for(300.0)
+  state.set(PageMenuState::empty())
+  debug_assert(ma_close(ma_last(asked),ZAN_MENU_NO_BACKDROP),"last after empty=\{ma_s(ma_last(asked))}")
+  t.dispose()
+ })
+}
+
+test "Windows page menu: a refusal as the card grows paints that very frame solid and clears the old rect once" {
+ with_zan_test_globals(fn() {
+  let state = signals::signal(PageMenuState::empty())
+  let t = ui::Tester::tree(fn(r : view::View) -> Unit { build_page_menu_level(r, state, fn(_, _) { () }) }, w=300.0,h=320.0,platform=3,keys=3,theme=lg::ui_theme)
+  let asked : Array[(Double, Double, Double, Double, Double)] = []
+  let accept = signals::ref_new(true)
+  ma_host(accept,asked)
+  t.draw()
+  state.set(ma_page_state(false))
+  t.run_for(300.0)
+  asked.clear()
+  accept.v = false
+  state.set(ma_page_state(false,epoch=2,extra=2))
+  t.frame(ms=16.7)
+  let first = ma_card_ground(t)
+  t.run_for(300.0)
+  debug_assert(asked.length()==2 && ma_close(ma_last(asked),ZAN_MENU_NO_BACKDROP) && ma_card_ground(t)==sidebar_menu_ground_for(false),"expected 1 nonempty, 1 clear and solid at rest; calls=\{asked.length()}")
+  debug_assert(first==sidebar_menu_ground_for(false),"first=\{first} tint=\{zan_menu_acrylic_tint(false)} rest=\{ma_card_ground(t)}")
+  t.dispose()
+ })
+}
+
+test "Windows page submenu: another parent row's level follows the card it shows" {
+ with_zan_test_globals(fn() {
+  let sub = fn(i : Int) { PageMenuState::of([page_menu_sub(1,"A",ma_page_items(0)),page_menu_sub(2,"B",ma_page_items(2))],level=1,path=[i,-1]) }
+  let state = signals::signal(PageMenuState::{ ..PageMenuState::empty(), level: 1 })
+  let t = ui::Tester::tree(fn(r : view::View) -> Unit { build_page_menu_level(r, state, fn(_, _) { () }) }, w=300.0,h=320.0,platform=3,keys=3,theme=lg::ui_theme)
+  let asked : Array[(Double, Double, Double, Double, Double)] = []
+  ma_host(signals::ref_new(true),asked)
+  state.set(sub(0))
+  t.run_for(300.0)
+  let (_,_,_,h0,_) = ma_last(asked)
+  state.set(sub(1))
+  t.run_for(300.0)
+  let (x,y,w,h) = t.get(view::Role::Menu, label="Page Context Menu").rect
+  debug_assert(h0>0.0 && h>h0 && ma_close(ma_last(asked),(x,y,w,h,CTX_CARD_R)),"old height=\{h0} last=\{ma_s(ma_last(asked))}")
+  t.dispose()
+ })
+}
+
+test "Windows host popup: every row menu kind follows its card and clears the moment it closes, no frame needed" {
+ with_zan_test_globals(fn() {
+  let anchor = PopupRect::{ x: 218, y: 130, w: 0, h: 0 }
+  let bounds = PopupRect::{ x: 210, y: 122, w: 212, h: 500 }
+  let store = SidebarStore::new(7602, fn(_, _) { () }, fn(_, _, _, _) { () })
+  store.apply_snapshot(parse_snapshot_json(popup_fixture("A", false, "")))
+  let t = ui::Tester::tree(fn(root) { build_overlay_view(root, store) }, w=212.0, h=500.0, platform=3, keys=3, theme=lg::ui_theme)
+  let asked : Array[(Double, Double, Double, Double, Double)] = []
+  ma_host(signals::ref_new(true),asked)
+  let mut gen = 7
+  for item in [("tab","1"),("folder","f"),("fitem","f-1"),("favorite","favorite"),("tabs","{\"w\":\"A\",\"p\":\"Default\",\"s\":\"w\",\"ids\":\"2,4\"}"),("tab","1"),("tab","1")] {
+   let (kind,target) = item
+   gen += 2
+   let raw = popup_open_json("item", "opener",kind,target,false,anchor,bounds)
+   let packet = raw.slice(0, raw.length() - 1) + ",\"windowId\":\"A\",\"generation\":\{gen},\"workAreaLocalDip\":{\"x\":0,\"y\":0,\"w\":920,\"h\":720}}"
+   let overlay = ",\"overlay\":{\"intent\":\"popup\",\"open\":true,\"seq\":\{gen},\"popup\":" + packet + "}"
+   let json = if kind=="tabs" { msel_snapshot("w",false,1,3,overlay) } else if kind=="favorite" { review_snapshot(false,overlay) } else { popup_fixture("A",false,overlay) }
+   asked.clear()
+   store.apply_snapshot(parse_snapshot_json(json))
+   t.run_for(300.0)
+   let (x,y,w,h) = t.get(view::Role::Region,label="Sidebar Context Menu").rect
+   debug_assert(ma_close(ma_last(asked),(x,y,w,h,CTX_CARD_R)),"kind=\{kind} last=\{ma_s(ma_last(asked))}")
+   store.apply_snapshot(parse_snapshot_json(popup_fixture("A",false,",\"overlay\":{\"open\":false,\"seq\":\{gen+1}}")))
+   debug_assert(ma_close(ma_last(asked),ZAN_MENU_NO_BACKDROP),"kind=\{kind} last immediately after closing=\{ma_s(ma_last(asked))}")
+  }
+  t.frame(ms=16.7)
+  debug_assert(ma_close(ma_last(asked),ZAN_MENU_NO_BACKDROP),"clear after popup")
+  t.dispose()
+ })
+}
+
+// Regressions from the second independent review of #925 (the rect is the window's; a refusal mid-unfold).
+
+fn r2_card(t : ui::Tester) -> Int64 {
+ let mut best = 0.0
+ let mut c = -1L
+ for d in t.drawn() {
+  if d.w > 120.0 && d.h > 40.0 && d.radius > 10.0 && d.w*d.h > best {
+   best=d.w*d.h
+   c=d.ground
+  }
+ }
+ c
+}
+
+fn r2_dump(asked : Array[(Double, Double, Double, Double, Double)]) -> String {
+ let rs : Array[String] = []
+ for r in asked { rs.push(ma_s(r)) }
+ rs.join(",")
+}
+
+test "Windows host popup closed while its window is not the host's, then something else shown there: its next frame clears the rect" {
+ with_zan_test_globals(fn() {
+  let t = ui::Tester::tree(fn(_r : view::View) { () },w=300.0,h=500.0,platform=3,keys=3,theme=lg::ui_theme,windows_beside=true)
+  let store = SidebarStore::new(7602, fn(_, _) { () }, fn(_, _, _, _) { () })
+  ui::set_window_tree(fn(_id : Int,_what : String) { fn(r : view::View) { build_overlay_view(r,store) } })
+  let wid = ui::window_open_here("overlay")
+  debug_assert(wid>0,"no window")
+  t.set_window_beside_size(wid,212.0,500.0)
+  let asked : Array[(Double, Double, Double, Double, Double)] = []
+  let h = hostapi::host()
+  h.set_window_backdrop_rect=Some(fn(x,y,w,hh,r) {
+    debug_assert(hostapi::window_current()==wid,"wrong host")
+    asked.push((x,y,w,hh,r))
+    true
+  })
+  hostapi::set_host(h)
+  let anchor = PopupRect::{ x:218,y:130,w:0,h:0 }
+  let bounds = PopupRect::{ x:210,y:122,w:212,h:500 }
+  let raw = popup_open_json("item","opener","tab","1",false,anchor,bounds)
+  let packet = raw.slice(0,raw.length()-1)+",\"windowId\":\"A\",\"generation\":8,\"workAreaLocalDip\":{\"x\":0,\"y\":0,\"w\":920,\"h\":720}}"
+  let overlay = ",\"overlay\":{\"intent\":\"popup\",\"open\":true,\"seq\":8,\"popup\":"+packet+"}"
+  ui::in_window(wid,fn() { store.apply_snapshot(parse_snapshot_json(popup_fixture("A",false,overlay))) })
+  for _ in 0..<20 { t.frame(ms=16.7) }
+  debug_assert(ma_solid_asks(asked)>0 && ma_last(asked).2>0.0,"no live rect")
+  let old = ma_last(asked)
+  asked.clear()
+  ui::in_window(wid,fn() {
+    debug_assert(hostapi::window_current()!=wid && ui::current_window_id()==wid,"host should be elsewhere")
+    guard parse_overlay_only_json("{\"overlayOnly\":true,\"overlay\":{\"open\":false,\"seq\":8}}") is Some(ov) else { panic("delta parse") }
+    store.apply_overlay_only(ov)
+    debug_assert(store.popup.surface.untracked() is None,"still open")
+  })
+  debug_assert(asked.length()==0,"no write into other host")
+  let empty = r2_dump(asked)
+  ui::in_window(wid,fn() { store.apply_snapshot(parse_snapshot_json(popup_fixture("A",false,",\"overlay\":{\"open\":true,\"seq\":10,\"intent\":\"navigate\"}"))) })
+  t.frame(ms=16.7)
+  let result = "wid=\{wid} host=\{hostapi::window_current()} previous=\{ma_s(old)} before reuse (0 hidden frames)=[\{empty}] after reuse=[\{r2_dump(asked)}]"
+  debug_assert(asked.length()==1 && ma_last(asked)==ZAN_MENU_NO_BACKDROP,result)
+  t.dispose()
+ })
+}
+
+test "Windows page menu: every refusal is known before the frame it paints (growing, reopening, mid-unfold), that frame solid" {
+ with_zan_test_globals(fn() {
+  let state=signals::signal(PageMenuState::empty())
+  let t=ui::Tester::tree(fn(r : view::View) { build_page_menu_level(r,state,fn(_,_) { () }) },w=300.0,h=320.0,platform=3,keys=3,theme=lg::ui_theme)
+  let asked : Array[(Double, Double, Double, Double, Double)] = []
+  let accept=signals::ref_new(true)
+  ma_host(accept,asked)
+  let records : Array[String]=[]
+  let frame=fn(tag : String) {
+    asked.clear()
+    t.frame(ms=16.7)
+    records.push("\{tag} ground=\{r2_card(t)} calls=\{asked.length()} [\{r2_dump(asked)}]")
+  }
+  t.draw()
+  state.set(ma_page_state(false))
+  for i in 0..<12 { frame("open \{i}") }
+  state.set(ma_page_state(false,epoch=2,extra=2))
+  frame("resize accept")
+  t.run_for(250.0)
+  accept.v=false
+  state.set(ma_page_state(false,epoch=3,extra=3))
+  frame("resize refuse")
+  let resize = r2_card(t)
+  for hide in [false,true] {
+    state.set(PageMenuState::empty())
+    accept.v=true
+    state.set(ma_page_state(false,epoch=4))
+    t.run_for(250.0)
+    state.set(PageMenuState::empty())
+    if hide { frame("hidden") }
+    accept.v=false
+    state.set(ma_page_state(false,epoch=5,extra=2))
+    frame("reopen hideframe=\{hide}")
+    frame("reopen second")
+    t.run_for(250.0)
+  }
+  state.set(PageMenuState::empty())
+  accept.v=true
+  state.set(ma_page_state(false,epoch=6))
+  for i in 0..<3 { frame("animation accept \{i}") }
+  accept.v=false
+  frame("animation refusal 0")
+  let refusal = r2_card(t)
+  for i in 1..<5 { frame("animation refusal \{i}") }
+  debug_assert(refusal==sidebar_menu_ground_for(false),"animation refusal first=\{refusal} expected=\{sidebar_menu_ground_for(false)}")
+  debug_assert(resize==sidebar_menu_ground_for(false),"resize refusal not solid: \{resize}")
+  t.dispose()
+ })
+}
+
+test "Windows page menu in a second window: emptied while another is the host's, reopened refused, the old rect cleared" {
+ with_zan_test_globals(fn() {
+  let t = ui::Tester::tree(fn(_r : view::View) { () },w=300.0,h=500.0,platform=3,keys=3,theme=lg::ui_theme,windows_beside=true)
+  let state=signals::signal(PageMenuState::empty())
+  ui::set_window_tree(fn(_id : Int,_what : String) { fn(r : view::View) { build_page_menu_level(r,state,fn(_,_) { () }) } })
+  let wid = ui::window_open_here("context_menu")
+  t.set_window_beside_size(wid,300.0,320.0)
+  let asked : Array[(Double, Double, Double, Double, Double)] = []
+  let h = hostapi::host()
+  let accept = signals::ref_new(true)
+  h.set_window_backdrop_rect=Some(fn(x,y,w,hh,r) {
+    debug_assert(hostapi::window_current()==wid,"wrong host")
+    asked.push((x,y,w,hh,r))
+    w<=0.0 || accept.v
+  })
+  hostapi::set_host(h)
+  ui::in_window(wid,fn() { state.set(ma_page_state(false)) })
+  for _ in 0..<20 { t.frame(ms=16.7) }
+  debug_assert(ma_last(asked).2>0.0,"not open")
+  asked.clear()
+  ui::in_window(wid,fn() { state.set(PageMenuState::empty()) })
+  debug_assert(asked.length()==0,"wrong host should not clear")
+  accept.v=false
+  ui::in_window(wid,fn() { state.set(ma_page_state(false,epoch=2)) })
+  t.frame(ms=16.7)
+  t.in_window(wid,fn() {
+    let c=r2_card(t)
+    debug_assert(c==sidebar_menu_ground_for(false) && asked.length()==2 && ma_last(asked)==ZAN_MENU_NO_BACKDROP,"reopen solid? ground=\{c} calls=\{r2_dump(asked)}")
+  })
+  t.dispose()
+ })
+}
+test "Windows host popup closed while its window is not the host's, reopened at once and refused: the old rect cleared once" {
+ with_zan_test_globals(fn() {
+  let t = ui::Tester::tree(fn(_r : view::View) { () },w=300.0,h=500.0,platform=3,keys=3,theme=lg::ui_theme,windows_beside=true)
+  let store = SidebarStore::new(7602, fn(_, _) { () }, fn(_, _, _, _) { () })
+  ui::set_window_tree(fn(_id : Int,_what : String) { fn(r : view::View) { build_overlay_view(r,store) } })
+  let wid = ui::window_open_here("overlay")
+  debug_assert(wid>0,"no window")
+  t.set_window_beside_size(wid,212.0,500.0)
+  let asked : Array[(Double, Double, Double, Double, Double)] = []
+  let accept = signals::ref_new(true)
+  let h = hostapi::host()
+  h.set_window_backdrop_rect=Some(fn(x,y,w,hh,r) {
+    debug_assert(hostapi::window_current()==wid,"wrong host")
+    asked.push((x,y,w,hh,r))
+    w<=0.0 || accept.v
+  })
+  hostapi::set_host(h)
+  let anchor = PopupRect::{ x:218,y:130,w:0,h:0 }
+  let bounds = PopupRect::{ x:210,y:122,w:212,h:500 }
+  let raw = popup_open_json("item","opener","tab","1",false,anchor,bounds)
+  let packet = raw.slice(0,raw.length()-1)+",\"windowId\":\"A\",\"generation\":8,\"workAreaLocalDip\":{\"x\":0,\"y\":0,\"w\":920,\"h\":720}}"
+  let overlay = ",\"overlay\":{\"intent\":\"popup\",\"open\":true,\"seq\":8,\"popup\":"+packet+"}"
+  ui::in_window(wid,fn() { store.apply_snapshot(parse_snapshot_json(popup_fixture("A",false,overlay))) })
+  for _ in 0..<20 { t.frame(ms=16.7) }
+  debug_assert(ma_solid_asks(asked)>0 && ma_last(asked).2>0.0,"no live rect")
+  let old = ma_last(asked)
+  asked.clear()
+  ui::in_window(wid,fn() {
+    debug_assert(hostapi::window_current()!=wid && ui::current_window_id()==wid,"host should be elsewhere")
+    guard parse_overlay_only_json("{\"overlayOnly\":true,\"overlay\":{\"open\":false,\"seq\":8}}") is Some(ov) else { panic("delta parse") }
+    store.apply_overlay_only(ov)
+    debug_assert(store.popup.surface.untracked() is None,"still open")
+  })
+  debug_assert(asked.length()==0,"no write into other host")
+  let empty = r2_dump(asked)
+  accept.v=false
+  let nextPacket = raw.slice(0,raw.length()-1)+",\"windowId\":\"A\",\"generation\":10,\"workAreaLocalDip\":{\"x\":0,\"y\":0,\"w\":920,\"h\":720}}"
+  let next = ",\"overlay\":{\"intent\":\"popup\",\"open\":true,\"seq\":10,\"popup\":"+nextPacket+"}"
+  ui::in_window(wid,fn() { store.apply_snapshot(parse_snapshot_json(popup_fixture("A",false,next))) })
+  debug_assert(store.popup.surface.untracked() is Some(_),"failed reopen")
+  for _ in 0..<20 { t.frame(ms=16.7) }
+  let result = "wid=\{wid} host=\{hostapi::window_current()} previous=\{ma_s(old)} before reuse (0 hidden frames)=[\{empty}] after reuse=[\{r2_dump(asked)}]"
+  debug_assert(ma_solid_asks(asked)==1 && asked.length()==2,result)
+  t.dispose()
+ })
+}
+
+
+test "Windows menu card: no rect while it has no size, asked once as it gets one back" {
+ with_zan_test_globals(fn() {
+  let shown=signals::signal(false)
+  let size=signals::signal(180.0)
+  let t=ui::Tester::tree(fn(root : view::View) { let _ = root.box(fn(card : view::View) {
+    let _ = card.width(view::Live::By(fn() { Some(size.get()) })).height(view::Live::By(fn() { Some(size.get()) }))
+    zan_menu_card_surface(card,fn() { false },own_window=true,shown=fn() { shown.get() })
+  }) },w=300.0,h=320.0,platform=3,keys=3,theme=lg::ui_theme)
+  let asked : Array[(Double, Double, Double, Double, Double)] = []
+  let accept=signals::ref_new(true)
+  ma_host(accept,asked)
+  t.draw()
+  shown.set(true)
+  t.run_for(300.0)
+  debug_assert(r2_card(t)==zan_menu_acrylic_tint(false),"initial=\{r2_card(t)} calls=\{r2_dump(asked)}")
+  shown.set(false)
+  size.set(0.0)
+  t.frame(ms=16.7)
+  asked.clear()
+  accept.v=false
+  shown.set(true)
+  t.frame(ms=16.7)
+  debug_assert(asked.length()==0,"empty size")
+  size.set(180.0)
+  t.frame(ms=16.7)
+  debug_assert(r2_card(t)==sidebar_menu_ground_for(false) && ma_solid_asks(asked)==1,"restored=\{r2_card(t)} calls=\{r2_dump(asked)}")
+  t.dispose()
+ })
+}
+
+// Regressions from the third independent review of #925 (a window gone for good; no ask after a frame is painted).
+
+fn r3_status(id : Int) -> String {
+  match zan_menu_backdrops.get(id) {
+    Some(held) => "id=\{id} cards=\{held.cards} rect=\{ma_s(held.rect)}"
+    None => "none"
+  }
+}
+
+test "Windows page submenu detached with no frame to come: its window forgotten at once, nothing reaches a surface that takes its id" {
+ with_zan_test_globals(fn() {
+  let t=ui::Tester::tree(fn(_r : view::View) { () },w=300.0,h=500.0,platform=3,keys=3,theme=lg::ui_theme,windows_beside=true)
+  install_surface_hooks()
+  ui::set_window_tree(fn(id : Int,what : String) { resolve_surface_builder(id,what) })
+  let asked : Array[(Double,Double,Double,Double,Double)]=[]
+  let h = hostapi::host()
+  let owner=signals::ref_new(0)
+  let reuse=signals::ref_new(false)
+  let open_id=h.window_open_id
+  h.window_open_id=fn(what) { if reuse.v { owner.v } else { open_id(what) } }
+  h.set_window_backdrop_rect=Some(fn(x,y,w,hh,r) {
+   debug_assert(hostapi::window_current()==owner.v,"wrong host")
+   asked.push((x,y,w,hh,r))
+   true
+  })
+  hostapi::set_host(h)
+  let logs : Array[String]=[]
+  for i in 0..<3 {
+   let wid=ui::window_open_here("context_menu")
+   owner.v=wid
+   debug_assert(wid>0,"no window")
+   register_attached_surface(wid,"context_menu")
+   route_snapshot(wid,"{\"pageMenuOnly\":true,\"menu\":{\"epoch\":7,\"level\":1,\"path\":[0,-1],\"items\":[{\"type\":\"submenu\",\"id\":2,\"label\":\"Ext\",\"items\":[{\"type\":\"command\",\"id\":21,\"label\":\"Do\"},{\"type\":\"command\",\"id\":22,\"label\":\"More\"}]}]}}")
+   t.set_window_beside_size(wid,300.0,320.0)
+   for _ in 0..<20 { t.frame(ms=16.7) }
+   debug_assert(ma_last(asked).2>0.0 && hostapi::window_current()!=wid,"no rect")
+   logs.push("live "+r3_status(wid))
+   asked.clear()
+   zan_pion_detach(wid)
+   debug_assert(!page_menus_by_wid.contains(wid),"still registered")
+   for _ in 0..<3 { t.frame(ms=16.7) }
+   logs.push("detached "+r3_status(wid)+" keys=\{zan_menu_backdrops.keys().length()} calls=\{r2_dump(asked)}")
+  }
+  let remaining=zan_menu_backdrops.keys().length()
+  reuse.v=true
+  let next=ui::window_open_here("drag_card")
+  debug_assert(next==owner.v,"not reused")
+  register_attached_surface(next,"drag_card")
+  route_snapshot(next,"{\"dragCardOnly\":true,\"dragCard\":{\"title\":\"Notes\",\"sideways\":true}}")
+  t.frame(ms=16.7)
+  logs.push("reused id=\{next} non-menu calls=[\{r2_dump(asked)}] remaining keys=\{zan_menu_backdrops.keys().length()}")
+  debug_assert(remaining==0 && asked.length()==0,"remaining=\{remaining} non-menu calls=[\{r2_dump(asked)}]")
+  t.dispose()
+ })
+}
+
+test "Windows page menu: a refusal of the rested card's exact rect paints that very frame solid" {
+ with_zan_test_globals(fn() {
+  let state=signals::signal(PageMenuState::empty())
+  let cards : Array[view::View]=[]
+  let t=ui::Tester::tree(fn(r : view::View) {
+   let _=r.fill().ground(0L).padding((8.0,8.0,8.0,8.0)).lines_up(Some(view::Along::Start))
+   cards.push(build_page_menu_card(r,state,0,fn(_,_) { () }))
+  },w=300.0,h=320.0,platform=3,keys=3,theme=lg::ui_theme)
+  let asked : Array[(Double,Double,Double,Double,Double)]=[]
+  let h=hostapi::host()
+  let reject=signals::ref_new(false)
+  h.set_window_backdrop_rect=Some(fn(x,y,w,hh,r) {
+    asked.push((x,y,w,hh,r))
+    !(reject.v && r==12.0 && w>0.0)
+  })
+  hostapi::set_host(h)
+  t.draw()
+  let card=cards[0]
+  let records : Array[String]=[]
+  let mut wrong=0
+  for pass in 0..<2 {
+    reject.v=pass==1
+    state.set(ma_page_state(false,epoch=pass+1))
+    for i in 0..<12 {
+      asked.clear()
+      t.frame(ms=16.7)
+      let (x,y,w,hh)=card.rect()
+      let actual=(x,y,w,hh,CTX_CARD_R*card.drawn_scale())
+      let ground=r2_card(t)
+      let last=zan_menu_backdrops.get(ui::current_window_id()).unwrap_or( ZanMenuBackdrop::{rect:ZAN_MENU_NO_BACKDROP,cards:0,clear_hook:-1,live:false} ).rect
+      records.push("pass=\{pass} frame=\{i} actual=\{ma_s(actual)} held=\{ma_s(last)} ground=\{ground} calls=[\{r2_dump(asked)}]")
+      if pass==1 && ma_solid_asks(asked)>0 && ma_last(asked)==ZAN_MENU_NO_BACKDROP && ground!=sidebar_menu_ground_for(false) { wrong+=1 }
+    }
+    state.set(PageMenuState::empty())
+    t.draw()
+  }
+  t.dispose()
+  debug_assert(wrong==0,"refusal painted translucent frames=\{wrong}")
+ })
+}
+
+test "Windows page submenu shown for another parent row at the same size: acrylic never past the unfolding card" {
+ with_zan_test_globals(fn() {
+  let state=signals::signal(PageMenuState::{ ..PageMenuState::empty(),level:1 })
+  let sub=fn(i : Int) { PageMenuState::of([page_menu_sub(1,"A",ma_page_items(0)),page_menu_sub(2,"B",ma_page_items(0))],level=1,path=[i,-1]) }
+  let cards : Array[view::View]=[]
+  let t=ui::Tester::tree(fn(r : view::View) {
+   let _=r.fill().ground(0L).padding((8.0,8.0,8.0,8.0)).lines_up(Some(view::Along::Start))
+   cards.push(build_page_menu_card(r,state,1,fn(_,_) { () }))
+  },w=300.0,h=320.0,platform=3,keys=3,theme=lg::ui_theme)
+  let asked : Array[(Double,Double,Double,Double,Double)]=[]
+  ma_host(signals::ref_new(true),asked)
+  t.draw()
+  state.set(sub(0))
+  t.run_for(300.0)
+  let card=cards[0]
+  let records : Array[String]=[]
+  let mut outside=0
+  state.set(sub(1))
+  for i in 0..<12 {
+   asked.clear()
+   t.frame(ms=16.7)
+   let (x,y,w,hh)=card.rect()
+   let actual=(x,y,w,hh,CTX_CARD_R*card.drawn_scale())
+   let last=zan_menu_backdrop_at(0).rect
+   let (u,v,a,b,_)=last
+   if u<x-0.01 || v<y-0.01 || u+a>x+w+0.01 || v+b>y+hh+0.01 { outside+=1 }
+   records.push("frame=\{i} actual=\{ma_s(actual)} held=\{ma_s(last)} calls=[\{r2_dump(asked)}]")
+  }
+  t.dispose()
+  debug_assert(outside==0,"frames with acrylic outside the card=\{outside}")
+ })
+}
+
+test "Windows page menu closed and reopened again and again while another window is the host's: one card, forgotten as its window closes" {
+ with_zan_test_globals(fn() {
+  let t=ui::Tester::tree(fn(_r : view::View) { () },w=300.0,h=500.0,platform=3,keys=3,theme=lg::ui_theme,windows_beside=true)
+  let state=signals::signal(PageMenuState::empty())
+  ui::set_window_tree(fn(_id : Int,_what : String) { fn(r : view::View) { build_page_menu_level(r,state,fn(_,_) { () }) } })
+  let wid=ui::window_open_here("context_menu")
+  t.set_window_beside_size(wid,300.0,320.0)
+  let asked : Array[(Double,Double,Double,Double,Double)]=[]
+  let h=hostapi::host()
+  let accept=signals::ref_new(true)
+  h.set_window_backdrop_rect=Some(fn(x,y,w,hh,r) {
+   debug_assert(hostapi::window_current()==wid,"wrong host")
+   asked.push((x,y,w,hh,r))
+   w<=0.0 || accept.v
+  })
+  hostapi::set_host(h)
+  for pass in 0..<20 {
+    asked.clear()
+    accept.v=pass%2==0
+    ui::in_window(wid,fn() { state.set(ma_page_state(false,epoch=pass+1)) })
+    for _ in 0..<12 { t.frame(ms=16.7) }
+    if accept.v { debug_assert(ma_last(asked).2>0.0,"no rect") }
+    else { debug_assert(asked.length()==2 && ma_last(asked)==ZAN_MENU_NO_BACKDROP,"expected refusal plus one clear") }
+    debug_assert(zan_menu_backdrop_at(wid).cards==1,"wrong card count")
+    ui::in_window(wid,fn() { state.set(PageMenuState::empty()) })
+  }
+  t.frame(ms=16.7)
+  t.close_window_beside(wid)
+  t.frame(ms=16.7)
+  debug_assert(!zan_menu_backdrops.contains(wid),"empty detached window retained")
+  t.dispose()
+ })
+}
+
+// Regressions from the fourth independent review of #925.
+
+test "Windows page menu shown one frame, closed while another window is the host's, reopened refused: solid from frame 0" {
+  with_zan_test_globals(fn() {
+    let t = ui::Tester::tree(fn(_r : view::View) { () }, w=300.0, h=500.0, platform=3, keys=3, theme=lg::ui_theme, windows_beside=true)
+    let state = signals::signal(PageMenuState::empty())
+    ui::set_window_tree(fn(_id : Int, _what : String) { fn(r : view::View) { build_page_menu_level(r, state, fn(_, _) { () }) } })
+    let wid = ui::window_open_here("context_menu")
+    t.set_window_beside_size(wid, 300.0, 320.0)
+    let asked : Array[(Double, Double, Double, Double, Double)] = []
+    let accept = signals::ref_new(true)
+    let h = hostapi::host()
+    h.set_window_backdrop_rect = Some(fn(x, y, w, hh, r) {
+      debug_assert(hostapi::window_current() == wid, "wrong host")
+      asked.push((x, y, w, hh, r))
+      w <= 0.0 || accept.v
+    })
+    hostapi::set_host(h)
+    ui::in_window(wid, fn() { state.set(ma_page_state(false)) })
+    t.frame(ms=16.7)
+    let first = ma_last(asked)
+    debug_assert(ma_solid_asks(asked) >= 1, "the opening asked: \{r2_dump(asked)}")
+    // (closed with the host elsewhere: the window keeps that rect)
+    ui::in_window(wid, fn() { state.set(PageMenuState::empty()) })
+    asked.clear()
+    accept.v = false
+    ui::in_window(wid, fn() { state.set(ma_page_state(false, epoch=2)) })
+    t.frame(ms=16.7)
+    t.in_window(wid, fn() {
+      let ground = r2_card(t)
+      debug_assert(ground == sidebar_menu_ground_for(false), "frame 0 of the reopening solid, ground=\{ground}, first=\{ma_s(first)}, asks=\{r2_dump(asked)}")
+    })
+    debug_assert(ma_solid_asks(asked) == 1 && ma_last(asked) == ZAN_MENU_NO_BACKDROP, "asked anew, refused, the old rect cleared: \{r2_dump(asked)}")
+    t.close_window_beside(wid)
+    t.dispose()
+  })
+}
+
+test "Windows menu card asks only its own window for the frame that tells its rested rect, never every window" {
+  with_zan_test_globals(fn() {
+    let t = ui::Tester::tree(fn(_r : view::View) { () }, w=300.0, h=500.0, platform=3, keys=3, theme=lg::ui_theme, windows_beside=true)
+    let state = signals::signal(PageMenuState::empty())
+    ui::set_window_tree(fn(_id : Int, _what : String) { fn(r : view::View) { build_page_menu_level(r, state, fn(_, _) { () }) } })
+    let wid = ui::window_open_here("context_menu")
+    t.set_window_beside_size(wid, 300.0, 320.0)
+    let h = hostapi::host()
+    let all = signals::ref_new(0)
+    let here = signals::ref_new(0)
+    let original = h.request_frame
+    // (a host with no frame for one window: what asked for one there would ask every window)
+    h.request_frame_for = None
+    h.request_frame_here = Some(fn() { here.v += 1; original() })
+    h.request_frame = fn() { all.v += 1; original() }
+    h.set_window_backdrop_rect = Some(fn(_, _, _, _, _) { true })
+    hostapi::set_host(h)
+    ui::in_window(wid, fn() { state.set(ma_page_state(false)) })
+    let mut every = 0
+    for _ in 0..<14 {
+      all.v = 0
+      t.frame(ms=16.7)
+      every += all.v
+    }
+    debug_assert(here.v > 0 && every == 0, "own window asked \{here.v} times, every window \{every}")
+    t.close_window_beside(wid)
+    t.dispose()
+  })
+}
+
+test "Windows menu backdrops: a Tester started anew holds nothing of a window the run before left open" {
+  with_zan_test_globals(fn() {
+    let t = ui::Tester::tree(fn(_r : view::View) { () }, w=300.0, h=500.0, platform=3, keys=3, theme=lg::ui_theme, windows_beside=true)
+    let state = signals::signal(PageMenuState::empty())
+    ui::set_window_tree(fn(_id : Int, _what : String) { fn(r : view::View) { build_page_menu_level(r, state, fn(_, _) { () }) } })
+    let wid = ui::window_open_here("context_menu")
+    t.set_window_beside_size(wid, 300.0, 320.0)
+    ma_host(signals::ref_new(true), [])
+    ui::in_window(wid, fn() { state.set(ma_page_state(false)) })
+    for _ in 0..<14 { t.frame(ms=16.7) }
+    debug_assert(zan_menu_backdrops.contains(wid), "the window holds its card's rect")
+    t.dispose()
+    let next = ui::Tester::tree(fn(_r : view::View) { () }, w=100.0, h=100.0, platform=3, theme=lg::ui_theme)
+    debug_assert(zan_menu_backdrops.keys().length() == 0, "left over: \{zan_menu_backdrops.keys().length()}")
+    next.dispose()
+  })
+}
