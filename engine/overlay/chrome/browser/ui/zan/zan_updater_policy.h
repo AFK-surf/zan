@@ -1,6 +1,7 @@
 #ifndef CHROME_BROWSER_UI_ZAN_ZAN_UPDATER_POLICY_H_
 #define CHROME_BROWSER_UI_ZAN_ZAN_UPDATER_POLICY_H_
 
+#include <algorithm>
 #include <cstdint>
 #include <string>
 #include <string_view>
@@ -428,6 +429,31 @@ inline bool WinPathsEqual(std::string_view a_raw, std::string_view b_raw) {
   return true;
 }
 
+inline bool IsNewerMachineApp(std::string_view bundle,
+                              const std::string& version,
+                              std::string_view dir) {
+  // CompareSemverSimple has a lexical fallback for old status records.
+  // Never use that fallback to turn a malformed pointer into a restart.
+  std::string_view core(version);
+  if (core.starts_with("v")) core.remove_prefix(1);
+  const size_t dash = core.find('-');
+  if (dash != std::string_view::npos) {
+    if (dash + 1 == core.size()) return false;
+    core = core.substr(0, dash);
+  }
+  if (core.empty() || core.front() == '.' || core.back() == '.' ||
+      core.find_first_not_of("0123456789.") != std::string_view::npos ||
+      std::count(core.begin(), core.end(), '.') != 2) {
+    return false;
+  }
+  return !bundle.empty() && version.size() <= 32 &&
+         version.find_first_not_of("0123456789abcdefghijklmnopqrstuvwxyz"
+                                   "ABCDEFGHIJKLMNOPQRSTUVWXYZ.-") ==
+             std::string::npos &&
+         version.find("..") == std::string::npos && version.back() != '.' &&
+         dir == "app-" + version && CompareSemverSimple(version, bundle) > 0;
+}
+
 inline bool HasMachineLayoutMarker(std::string_view raw) {
   if (raw.size() >= 3 && raw[0] == '\xef' && raw[1] == '\xbb' &&
       raw[2] == '\xbf') {
@@ -447,7 +473,8 @@ inline bool HasMachineLayoutMarker(std::string_view raw) {
             line.back() == '\r')) {
       line.remove_suffix(1);
     }
-    if (line == "layout=machine-application-v1") {
+    if (line == "layout=machine-application-v1" ||
+        line == "layout=machine-versioned-v2") {
       return true;
     }
     if (nl == std::string_view::npos) {
@@ -496,7 +523,8 @@ inline ResolvedUpdaterPaths ResolveUpdaterPaths(
   const std::string_view base = PathBasename(exe_dir);
   const std::string_view parent = PathParent(exe_dir);
   if (!confirmed_machine_root_raw.empty() &&
-      EqualsIgnoreAsciiCase(base, "Application") && !parent.empty() &&
+      (EqualsIgnoreAsciiCase(base, "Application") || base.starts_with("app-")) &&
+      !parent.empty() &&
       WinPathsEqual(parent, confirmed_machine_root_raw)) {
     out.is_machine_install = true;
     out.install_root = std::string(parent);

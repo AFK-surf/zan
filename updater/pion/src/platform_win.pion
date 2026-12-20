@@ -17,7 +17,10 @@ fn win_check_locations(
 ) -> Result[(String, String, String), String] {
   if bundle == "" { return Err("missing Windows bundle directory") }
   let (app, root) = match machine_app_layout_root(w, bundle) {
-    Some(root) => (path_join(root, MACHINE_APP_DIR_NAME), root)
+    Some(root) => {
+      let active = path_join(root, machine_state(w, root).app_dir)
+      return Ok((active, root, path_join(active, "zan-version.json")))
+    }
     None => {
       let inferred = if path_base(bundle).starts_with("app-") { path_dir(bundle) } else { bundle }
       (bundle, if install == "" { inferred } else { install })

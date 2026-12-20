@@ -3,6 +3,7 @@
 import "strs"
 
 struct SetupOptions {
+  mut layout_v2 : Bool
   mut silent : Bool
   mut install_pipe : Bool
   mut uninstall : Bool
@@ -16,7 +17,7 @@ struct SetupOptions {
 
 fn setup_args(args : Array[String], raw : String) -> SetupOptions {
   let o = SetupOptions::{
-    silent: false, install_pipe: false, uninstall: false, no_launch: false, no_desktop: false,
+    layout_v2: false, silent: false, install_pipe: false, uninstall: false, no_launch: false, no_desktop: false,
     default_browser: false, elevated: false, install_dir: "", uninst_dir: "",
   }
   let mut i = 0
@@ -25,6 +26,7 @@ fn setup_args(args : Array[String], raw : String) -> SetupOptions {
     i = i + 1
     let flag = strs::to_upper(a)
     match flag {
+      "--LAYOUT-V2" => o.layout_v2 = true
       "/S" | "--SILENT" => o.silent = true
       "--INSTALL-PIPE" => o.install_pipe = true
       "--UNINSTALL" | "/UNINSTALL" => o.uninstall = true

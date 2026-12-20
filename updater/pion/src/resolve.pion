@@ -2,6 +2,35 @@
 ///| the retired Go launcher's resolution and machine layout.
 
 import "fs"
+import "strs"
+
+pub let MACHINE_LAYOUT_V2_MARKER_LINE : String = "layout=machine-versioned-v2"
+
+fn is_machine_layout_line(s : String) -> Bool {
+  s == MACHINE_LAYOUT_MARKER_LINE || s == MACHINE_LAYOUT_V2_MARKER_LINE
+}
+
+fn machine_version_dir(name : String) -> Bool {
+  if !name.starts_with("app-") { return false }
+  let version = name.slice(4, name.length())
+  validate_installer_version(version).is_ok() && parse_semver(version).is_ok()
+}
+
+fn machine_pointer(w : World, root : String) -> String {
+  let path = path_join(root, "current.json")
+  if win_regular(w, path) && win_current(w, root) is Ok(ptr) &&
+  ptr.app_dir == "app-" + ptr.version && machine_version_dir(ptr.app_dir) &&
+  setup_root_exists(w, path_join(root, ptr.app_dir)) is Ok(true) { return ptr.app_dir }
+  ""
+}
+
+fn machine_launchable(w : World, root : String, app : String) -> Bool {
+  let dir = path_join(root, app)
+  (machine_version_dir(app) || app == MACHINE_APP_DIR_NAME) && setup_root_exists(w, dir) is Ok(true) &&
+  win_regular(w, path_join(dir, "chrome.exe")) && win_regular(w, path_join(dir, "zan-version.json")) &&
+  read_bundle_version(w, path_join(dir, "zan-version.json")) is Ok(bundle) &&
+  (app == MACHINE_APP_DIR_NAME || machine_same(bundle.version, app.slice(4, app.length())))
+}
 
 pub let MACHINE_APP_DIR_NAME : String = "Application"
 pub let MACHINE_LAYOUT_MARKER_LINE : String = "layout=machine-application-v1"
@@ -122,6 +151,7 @@ pub fn is_safe_child_app_dir(name : String) -> Bool {
 pub fn is_temp_machine_app_dir(dir : String) -> Bool {
   if dir.length() == 0 { return false }
   let base = path_base(clean_path(dir))
+  strs::to_lower(base).starts_with(".staging-app-") || strs::to_lower(base).starts_with(".trash-") ||
   eq_ignore_ascii_case(base, "Application.old") || eq_ignore_ascii_case(base, "Application.staging")
 }
 
@@ -130,19 +160,13 @@ fn is_non_dir_file(w : World, path : String) -> Bool {
 }
 
 fn has_machine_marker(w : World, path : String) -> Bool {
-  match fs::read_to_string(w, path) {
-    Ok(txt) => {
-      for line in txt.split("\n") { if trim_go_space(line) == MACHINE_LAYOUT_MARKER_LINE { return true } }
-      false
-    }
-    Err(_) => false
-  }
+  win_regular(w, path) && read_text(w, path) is Ok(raw) && machine_marker(raw).layout != ""
 }
 
 pub fn machine_app_layout_root(w : World, dir : String) -> Option[String] {
   if dir.length() == 0 { return None }
   let clean = clean_path(dir)
-  let root = if eq_ignore_ascii_case(path_base(clean), MACHINE_APP_DIR_NAME) || is_temp_machine_app_dir(clean) {
+  let root = if eq_ignore_ascii_case(path_base(clean), MACHINE_APP_DIR_NAME) || machine_version_dir(path_base(clean)) || is_temp_machine_app_dir(clean) {
     path_dir(clean)
   } else { clean }
   if has_machine_marker(w, path_join(root, ".zan-installed")) || has_machine_marker(w, path_join(root, ".zan-staging")) ||
@@ -168,6 +192,19 @@ pub fn resolve_active_app_dir(w : World, inst_dir : String, strict_current : Boo
   if is_temp_machine_app_dir(inst_dir) { return Err("refusing to launch from temporary directory") }
   match machine_app_layout_root(w, inst_dir) {
     Some(root) => {
+      let installed = machine_read_marker(w, root, ".zan-installed")
+      let staging = machine_read_marker(w, root, ".zan-staging")
+      if installed.layout == MACHINE_LAYOUT_V2_MARKER_LINE || staging.layout == MACHINE_LAYOUT_V2_MARKER_LINE ||
+      ((installed.layout != "" || staging.layout != "") && fs::lstat(w, path_join(root, "current.json")).is_ok()) {
+        let pointer = machine_pointer(w, root)
+        for active in [pointer, installed.app, MACHINE_APP_DIR_NAME] {
+          if machine_launchable(w, root, active) {
+            return Ok(ResolvedAppDir::{ dir: path_join(root, active), active, is_machine: true })
+          }
+          if strict_current { break }
+        }
+        return Err("invalid machine current.json or incomplete application")
+      }
       let app_dir = path_join(root, MACHINE_APP_DIR_NAME)
       let _ = read_bundle_version(w, path_join(app_dir, "zan-version.json"))?
       if !is_non_dir_file(w, path_join(app_dir, "chrome.exe")) { return Err("machine install chrome.exe missing") }
@@ -223,6 +260,10 @@ pub fn resolve_active_app_dir(w : World, inst_dir : String, strict_current : Boo
 }
 
 pub fn resolve_updater_exe(w : World, exe_dir : String, app_dir : String, is_machine : Bool) -> String {
+  if is_machine && machine_version_dir(path_base(app_dir)) {
+    let updater = path_join(path_dir(app_dir), "zan-updater.exe")
+    if is_non_dir_file(w, updater) { return updater }
+  }
   if is_machine && is_non_dir_file(w, path_join(exe_dir, "zan-updater.exe")) { return path_join(exe_dir, "zan-updater.exe") }
   path_join(app_dir, "zan-updater.exe")
 }

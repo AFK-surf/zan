@@ -24,7 +24,7 @@ fn machine_exit(w : World, code : Int, message : String) -> Result[Int, String] 
 }
 
 fn machine_run_setup(w : World, exe : String) -> Result[Int, String] {
-  let child = io_result(proc::start(w, [exe, "/S"], proc::SpawnOptions::{
+  let child = io_result(proc::start(w, [exe, "/S", "--layout-v2"], proc::SpawnOptions::{
     ..proc::spawn_options(), cwd: path_dir(exe), keep_tree_on_close: true,
   }))?
   let status = proc::child_wait(w, child)
@@ -101,15 +101,21 @@ fn machine_apply_locked(
   let next = Watermark::{
     ..revoked, high_water_version: release.version, high_water_published_at: format_updater_time(parse_rfc3339(release.published_at)?.secs)?,
   }
-  let decision = machine_with_mutex_wait(w, cfg.mutex, 5000, fn() -> Result[(MachinePlan, MachineState), String] {
+  let decision = machine_with_mutex_wait(w, cfg.mutex, 5000, fn() -> Result[Result[(MachinePlan, MachineState), Int], String] {
+    // Classify ACL failures before the generic protected-state read loses the Windows error code.
+    if delta is Some(_) {
+      let code = machine_delta_guard(w, cfg.root)?
+      if code != 0 { return Ok(Err(code)) }
+    }
     let state = machine_protected_state(w, cfg.root)?
     let plan = machine_plan(state, release.version, payload.sha256, mark.high_water_version)
     if plan is MachinePlan::Receipt { machine_receipt(w, cfg, path, next)? }
-    Ok((plan, state))
+    Ok(Ok((plan, state)))
   })?
   let (plan, state) = match decision {
     None => return machine_exit(w, 4, "machine installer busy")
-    Some(pair) => pair
+    Some(Err(code)) => return Ok(code)
+    Some(Ok(pair)) => pair
   }
   match plan {
     MachinePlan::Receipt => return Ok(0)

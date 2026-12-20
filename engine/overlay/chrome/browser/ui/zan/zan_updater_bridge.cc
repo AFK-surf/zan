@@ -307,7 +307,35 @@ UpdateStatusInfo ReadUpdateStatus(const base::FilePath& user_data_dir,
           base::PathExists(base::FilePath::FromUTF8Unsafe(staged_path));
       staged.valid = !staged.version.empty() && staged_present;
     }
-  } else if (paths.is_machine_install) {
+  } else if (!paths.install_root.empty()) {
+    const base::FilePath install_root_path =
+        base::FilePath::FromUTF8Unsafe(paths.install_root);
+    const base::FilePath current_ptr =
+        install_root_path.AppendASCII("current.json");
+    if (auto cur = ReadJsonDictFile(current_ptr)) {
+      staged.version = ReadStringField(*cur, "version");
+      std::string app_dir = ReadStringField(*cur, "appDir");
+      if (!paths.is_machine_install && app_dir.empty() && !staged.version.empty()) {
+        app_dir = "app-" + staged.version;
+      }
+      const bool safe_dir =
+          (!paths.is_machine_install ||
+           IsNewerMachineApp(bundle_version, staged.version, app_dir)) &&
+          !app_dir.empty() && app_dir.starts_with("app-") &&
+          app_dir.find('/') == std::string::npos &&
+          app_dir.find('\\') == std::string::npos &&
+          app_dir.find("..") == std::string::npos;
+      const base::FilePath target_exe =
+          safe_dir
+              ? install_root_path.AppendASCII(app_dir).AppendASCII("chrome.exe")
+              : base::FilePath();
+      staged.valid = !staged.version.empty() && safe_dir &&
+                     base::PathExists(target_exe) &&
+                     !base::DirectoryExists(target_exe);
+    }
+  }
+  if (paths.is_machine_install && !staged.valid) {
+    staged = StagedAppTarget{};
     if (auto pend = ReadJsonDictFile(updates_dir.AppendASCII("pending.json"))) {
       staged.version = ReadStringField(*pend, "version");
       staged.method = ReadStringField(*pend, "method");
@@ -329,29 +357,6 @@ UpdateStatusInfo ReadUpdateStatus(const base::FilePath& user_data_dir,
                      staged.downloaded_bytes > 0 && IsHexSHA256(sha) &&
                      paths_ok;
       staged.resume = pend->FindBool("resume").value_or(false);
-    }
-  } else if (!paths.install_root.empty()) {
-    const base::FilePath install_root_path =
-        base::FilePath::FromUTF8Unsafe(paths.install_root);
-    const base::FilePath current_ptr =
-        install_root_path.AppendASCII("current.json");
-    if (auto cur = ReadJsonDictFile(current_ptr)) {
-      staged.version = ReadStringField(*cur, "version");
-      std::string app_dir = ReadStringField(*cur, "appDir");
-      if (app_dir.empty() && !staged.version.empty()) {
-        app_dir = "app-" + staged.version;
-      }
-      const bool safe_dir =
-          !app_dir.empty() && app_dir.starts_with("app-") &&
-          app_dir.find('/') == std::string::npos &&
-          app_dir.find('\\') == std::string::npos &&
-          app_dir.find("..") == std::string::npos;
-      const base::FilePath target_exe =
-          safe_dir
-              ? install_root_path.AppendASCII(app_dir).AppendASCII("chrome.exe")
-              : base::FilePath();
-      staged.valid = !staged.version.empty() && safe_dir &&
-                     base::PathExists(target_exe);
     }
   }
   int64_t status_age_seconds = -1;

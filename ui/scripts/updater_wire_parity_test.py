@@ -90,6 +90,16 @@ int main(int argc, char** argv) {
     assert(zan::HasMachineLayoutMarker("\xef\xbb\xbfzan=0.4.8\r\nlayout=machine-application-v1\r\nsha256=aaaa\r\n"));
     assert(!zan::HasMachineLayoutMarker("zan=0.4.7\r\n"));
     assert(!zan::HasMachineLayoutMarker("layout=machine-application-v1-fake\r\n"));
+    assert(zan::HasMachineLayoutMarker("zan=0.5.12\r\nlayout=machine-versioned-v2\r\n"));
+    assert(!zan::HasMachineLayoutMarker("layout=machine-versioned-v2-fake"));
+    auto v2 = zan::ResolveUpdaterPaths("C:\\Program Files\\Zan\\app-0.5.12", false, "C:\\Program Files\\Zan");
+    assert(v2.is_machine_install);
+    assert(v2.updater_exe == "C:\\Program Files\\Zan\\zan-updater.exe");
+    assert(v2.relaunch_target == "C:\\Program Files\\Zan\\ZanLauncher.exe");
+    assert(zan::IsNewerMachineApp("0.5.11", "0.5.12", "app-0.5.12"));
+    assert(!zan::IsNewerMachineApp("0.5.12", "0.5.12", "app-0.5.12"));
+    assert(!zan::IsNewerMachineApp("0.5.11", "0.5.12", "app-0.5.13"));
+    assert(!zan::IsNewerMachineApp("0.5.11", "0.5.12", "app-../bad"));
     auto m = zan::ResolveUpdaterPaths("C:\\Program Files\\Zan\\Application", false, "C:\\Program Files\\Zan");
     assert(m.is_machine_install);
     assert(m.updater_exe == "C:\\Program Files\\Zan\\zan-updater.exe");
@@ -209,6 +219,10 @@ def main() -> None:
     assert "paths.is_machine_install" in bridge_src and 'staged.method == "installer"' in bridge_src, (
         "bridge must reconcile PF64 pending.json installer targets"
     )
+    current = bridge_src.index('install_root_path.AppendASCII("current.json")')
+    fallback = bridge_src.index("if (paths.is_machine_install && !staged.valid)")
+    assert current < bridge_src.index("IsNewerMachineApp(") < fallback
+    assert 'updates_dir.AppendASCII("pending.json")' in bridge_src[fallback:]
     assert "ConfirmedWindowsMachineRoot()" in bridge_src, (
         "bridge must confirm PF64 machine install root before selecting root zan-updater.exe"
     )

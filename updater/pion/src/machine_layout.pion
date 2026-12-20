@@ -1,0 +1,156 @@
+///| Machine publication is serialized by the installer mutex. A pointer
+///| replacement never leaves a missing-file window for concurrent launchers.
+import "fs"
+import "rand"
+import "strs"
+import "win_ops"
+
+fn machine_stage_path(root : String, app : String) -> String {
+  path_join(root, if app == MACHINE_APP_DIR_NAME { "Application.staging" } else { ".staging-" + app })
+}
+
+fn machine_layout_text(version : String, app : String) -> String {
+  let prefix = "zan=" + version + "\r\n"
+  if app == MACHINE_APP_DIR_NAME { return prefix + MACHINE_LAYOUT_MARKER_LINE + "\r\n" }
+  prefix + MACHINE_LAYOUT_V2_MARKER_LINE + "\r\napp=" + app + "\r\n"
+}
+
+fn machine_owned_text(version : String, app : String, owned : Array[String]) -> String {
+  machine_layout_text(version, app) + "owned=" + owned.join(",") + "\r\n"
+}
+
+fn machine_owned_dirs(w : World, root : String) -> Result[Array[String], String] {
+  // A read error must never shrink the inventory on the next publication.
+  let text = setup_marker(w, root, ".zan-installed")?
+  let owned = machine_marker(text.unwrap_or("")).owned
+  if !owned.contains(MACHINE_APP_DIR_NAME) && setup_root_exists(w, path_join(root, MACHINE_APP_DIR_NAME))? {
+    owned.push(MACHINE_APP_DIR_NAME)
+  }
+  Ok(owned)
+}
+
+fn machine_target_allowed(w : World, root : String, app : String) -> Result[Bool, String] {
+  if !machine_version_dir(app) { return Err("invalid machine application version") }
+  if !setup_root_exists(w, path_join(root, app))? { return Ok(false) }
+  let marker = machine_read_marker(w, root, ".zan-staging")
+  if !machine_owned_dirs(w, root)?.contains(app) && marker.app != app {
+    return Err("unowned machine application directory")
+  }
+  Ok(true)
+}
+
+fn machine_same_icon(w : World, root : String, src : String) -> Bool {
+  let dst = path_join(root, "zan.ico")
+  win_regular(w, dst) && hash_bundle_file(w, src) is Ok(a) && hash_bundle_file(w, dst) is Ok(b) && a.sha256 == b.sha256
+}
+
+fn machine_publish(
+  w : World, root : String, app : String, commit : () -> Result[Unit, String],
+) -> Result[Unit, (Bool, String)] {
+  let version = app.slice(4, app.length())
+  let saved : Array[(String, Option[String])] = []
+  let publish = fn() -> Result[Unit, String] {
+    let owned = machine_owned_dirs(w, root)?
+    if !owned.contains(app) { owned.push(app) }
+    let pointer = WindowsCurrentPointer::{ version, app_dir: app, updated_at: format_updater_time(clock_now_ms(w) / 1000L)? }
+    for item in [("current.json", marshal_windows_current_pointer(pointer)), (".zan-installed", machine_owned_text(version, app, owned))] {
+      let (name, text) = item
+      let previous = setup_marker(w, root, name)?
+      let path = path_join(root, name)
+      setup_atomic(path, text)?
+      saved.push((path, previous))
+    }
+    commit()
+  }
+  if publish() is Err(reason) {
+    let errors : Array[String] = []
+    for item in saved {
+      let (path, previous) = item
+      let result = match previous {
+        Some(text) => setup_atomic(path, text)
+        None => setup_remove(w, path)
+      }
+      if result is Err(e) { errors.push(e) }
+    }
+    if !errors.is_empty() { return Err((false, reason + ", pointer rollback failed: " + errors.join(", "))) }
+    return Err((true, reason))
+  }
+  Ok(())
+}
+
+fn machine_temp_dir(name : String) -> Bool {
+  let lower = strs::to_lower(name)
+  lower == "application.staging" || win_staging_name(lower) || machine_trash_dir(name)
+}
+
+fn machine_trash_dir(name : String) -> Bool {
+  strs::to_lower(name).starts_with(".trash-") && is_safe_child_app_dir(name)
+}
+
+fn machine_inspect_apps(
+  w : World, root : String, inspect : (String, Bool) -> Result[Unit, String],
+) -> Result[Unit, String] {
+  for entry in io_result(fs::read_dir(w, root))? {
+    let name = entry.name
+    let normalized = strs::to_lower(name)
+    if !machine_temp_dir(normalized) && !machine_version_dir(normalized) { continue }
+    let dir = path_join(root, name)
+    inspect(dir, true)?
+    if machine_version_dir(normalized) {
+      for file in ["chrome.exe", "zan-version.json", "chrome.dll", "zan_invar_shell.dll", "ZanLauncher.exe", "zan-updater.exe", "zan-setup-ui.exe"] {
+        inspect(path_join(dir, file), false)?
+      }
+    }
+  }
+  Ok(())
+}
+
+fn machine_gc_old_versions(w : World, root : String) -> Unit {
+  machine_gc_core(w, root,
+    fn(path : String) { win_ops::verify_path_security(path, true, win_ops::AdminAclPolicy::NonAdminReadExec).is_ok() },
+    fn(path : String) { win_app_busy(w, path) },
+    fn(src : String, dst : String) { win_ops::move_file_ex(src, dst, false, false).is_ok() })
+}
+
+fn machine_gc_core(
+  w : World, root : String, verify : (String) -> Bool, busy : (String) -> Bool, move_dir : (String, String) -> Bool,
+) -> Unit {
+  let marker = machine_read_marker(w, root, ".zan-installed")
+  let active = machine_pointer(w, root)
+  if active == "" || active != marker.app || !machine_launchable(w, root, active) { return }
+  let mut owned = marker.owned
+  if fs::read_dir(w, root) is Ok(entries) {
+    for entry in entries {
+      let path = path_join(root, entry.name)
+      if machine_trash_dir(entry.name) && verify(path) {
+        let _ = setup_remove(w, path, dir=true)
+      }
+    }
+  }
+  for name in marker.owned {
+    if eq_ignore_ascii_case(name, active) { continue }
+    let dir = path_join(root, name)
+    if !verify(dir) || busy(dir) { continue }
+    let nonce = match rand::random_hex(w, 12) { Ok(s) => s, Err(_) => continue }
+    let trash = path_join(root, ".trash-" + name + "-" + nonce)
+    if !move_dir(dir, trash) { continue }
+    let next = win_without(owned, name)
+    if setup_atomic(path_join(root, ".zan-installed"), machine_owned_text(marker.version, active, next)).is_err() {
+      let _ = move_dir(trash, dir)
+      return
+    }
+    owned = next
+    let _ = setup_remove(w, trash, dir=true)
+  }
+}
+
+fn machine_cleanup_after_commit(w : World, root : String) -> Unit {
+  if machine_delta_backups(w, root, setup=true) is Ok(backups) {
+    for item in backups {
+      let (path, dir) = item
+      if fs::is_windows() && !win_ops::verify_path_security(path, dir, win_ops::AdminAclPolicy::NonAdminReadExec).is_ok() { continue }
+      let _ = setup_remove(w, path, dir=dir)
+    }
+  }
+  machine_gc_old_versions(w, root)
+}

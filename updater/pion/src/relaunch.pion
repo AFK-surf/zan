@@ -134,7 +134,11 @@ fn record_win_relaunch_failure_status(
   if user_data == "" || apply_error == "" { return }
   if apply_error == "pending update targets another installation" ||
   apply_error == "machine update targets another installation" { return }
-  let current = match read_bundle_version_file(w, path_join(path_dir(target), "zan-version.json")) {
+  let dir = match resolve_active_app_dir(w, path_dir(target), false) {
+    Ok(active) => active.dir
+    Err(_) => path_dir(target)
+  }
+  let current = match read_bundle_version_file(w, path_join(dir, "zan-version.json")) {
     Ok(bundle) => bundle.version
     Err(_) => pending.from_version
   }

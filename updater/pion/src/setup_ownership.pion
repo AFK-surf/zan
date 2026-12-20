@@ -30,7 +30,7 @@ fn setup_root_exists(w : World, root : String) -> Result[Bool, String] {
 fn setup_machine_owned(w : World, root : String) -> Result[Bool, String] {
   if !setup_root_exists(w, root)? { return Ok(false) }
   for name in [".zan-installed", ".zan-staging"] {
-    if setup_marker(w, root, name)? is Some(text) && text.replace("\r\n", "\n").split("\n").contains(MACHINE_LAYOUT_MARKER_LINE) {
+    if setup_marker(w, root, name)? is Some(text) && machine_marker(text).layout != "" {
       return Ok(true)
     }
   }
@@ -42,8 +42,9 @@ fn setup_machine_owned(w : World, root : String) -> Result[Bool, String] {
 
 fn setup_user_owned(w : World, root : String) -> Result[Option[SetupOwnership], String] {
   if !setup_root_exists(w, root)? { return Ok(None) }
+  if machine_read_marker(w, root, ".zan-staging").layout != "" { return Err("machine installation requires machine Setup") }
   if setup_marker(w, root, ".zan-installed")? is Some(text) {
-    if text.replace("\r\n", "\n").split("\n").contains(MACHINE_LAYOUT_MARKER_LINE) {
+    if machine_marker(text).layout != "" {
       return Err("machine installation requires machine Setup")
     }
     let marker = win_marker(text)?

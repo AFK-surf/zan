@@ -16,14 +16,18 @@ let RELAUNCH_REOPENS : String = " Zan reopens on the version you had."
 
 let RELAUNCH_UI_NO_QUIT : String = "Zan didn’t quit in time. Quit Zan and open it again to finish updating."
 
-/// zan-setup-ui beside this zan-updater (macOS: Contents/MacOS), or in Application\ beside a PF64 root's; "" if none.
+/// zan-setup-ui beside this zan-updater (macOS: Contents/MacOS), or in the active app directory beside a PF64 root's; "" if none.
 pub fn relaunch_ui_program(w : World) -> String {
   let name = if os::is_windows() { "zan-setup-ui.exe" } else { "zan-setup-ui" }
   let dir = match os::current_exe(w) {
     Ok(exe) => path_dir(exe)
     Err(_) => return ""
   }
-  for candidate in [path_join(dir, name), path_join(path_join(dir, MACHINE_APP_DIR_NAME), name)] {
+  let candidates = [path_join(dir, name)]
+  if machine_app_layout_root(w, dir) is Some(root) && resolve_active_app_dir(w, root, false) is Ok(active) {
+    candidates.push(path_join(active.dir, name))
+  }
+  for candidate in candidates {
     if fs::stat(w, candidate) is Ok(info) && info.kind is fs::FileKind::File { return candidate }
   }
   ""
@@ -184,8 +188,8 @@ fn RelaunchUi::close(self : RelaunchUi, w : World) -> Unit {
 }
 
 /// How far the elevated machine Setup is, from what it leaves in the PF64 root, never going back: 1 once it has
-/// claimed the install (.zan-staging written), 2 while it writes Application.staging, 3 once that is gone again (moved
-/// into place). `marker_new` / `stage_new`: changed since the wait began; `stage_there`: Application.staging exists.
+/// claimed the install (.zan-staging written), 2 while it writes the staging directory, 3 once that is gone again (moved
+/// into place). `marker_new` / `stage_new`: changed since the wait began; `stage_there`: staging directory exists.
 fn relaunch_machine_level(level : Int, marker_new : Bool, stage_new : Bool, stage_there : Bool) -> Int {
   if level == 2 && !stage_there { return 3 }
   if level < 2 && stage_new && stage_there { return 2 }
@@ -216,14 +220,17 @@ fn relaunch_poll_machine(
 ) -> Unit {
   let (program, user_data, version) = later
   let marker = path_join(root, ".zan-staging")
-  let stage = path_join(root, "Application.staging")
+  let stage_stamp = fn() -> Int64 {
+    let stamp = relaunch_stamp(w, path_join(root, ".staging-app-" + version))
+    if stamp >= 0L { stamp } else { relaunch_stamp(w, path_join(root, "Application.staging")) }
+  }
   let marker_was = relaunch_stamp(w, marker)
-  let stage_was = relaunch_stamp(w, stage)
+  let stage_was = stage_stamp()
   let mut level = 0
   let mut window : Option[proc::Child] = None
   while stop.load() == 0 {
     let marker_now = relaunch_stamp(w, marker)
-    let stage_now = relaunch_stamp(w, stage)
+    let stage_now = stage_stamp()
     let next = relaunch_machine_level(level, marker_now >= 0L && marker_now != marker_was,
       stage_now >= 0L && stage_now != stage_was, stage_now >= 0L)
     if next != level {

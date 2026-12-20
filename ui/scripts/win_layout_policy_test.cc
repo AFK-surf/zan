@@ -922,6 +922,18 @@ void TestUpdaterPolicyPathResolutionAndDeltaSavings() {
   assert(pf64.version_file == "C:\\Program Files\\Zan\\Application\\zan-version.json");
   assert(pf64.relaunch_target == "C:\\Program Files\\Zan\\ZanLauncher.exe");
 
+  assert(zan::HasMachineLayoutMarker("zan=0.5.12\r\nlayout=machine-versioned-v2\r\n"));
+  assert(!zan::HasMachineLayoutMarker("layout=machine-versioned-v2-fake"));
+  auto v2 = zan::ResolveUpdaterPaths("C:\\Program Files\\Zan\\app-0.5.12", false, "C:\\Program Files\\Zan");
+  assert(v2.is_machine_install);
+  assert(v2.updater_exe == "C:\\Program Files\\Zan\\zan-updater.exe");
+  assert(v2.relaunch_target == "C:\\Program Files\\Zan\\ZanLauncher.exe");
+  assert(zan::IsNewerMachineApp("0.5.11", "0.5.12", "app-0.5.12"));
+  assert(!zan::IsNewerMachineApp("0.5.12", "0.5.12", "app-0.5.12"));
+  assert(!zan::IsNewerMachineApp("0.5.11", "0.5.12", "app-0.5.13"));
+  assert(!zan::IsNewerMachineApp("0.5.11", "0.5.12", "app-../bad"));
+  assert(!zan::IsNewerMachineApp("0.5.11", "xyz", "app-xyz"));
+  assert(!zan::IsNewerMachineApp("0.5.11", "1.2.3.4", "app-1.2.3.4"));
   // Portable directory also named "Application" outside PF64 keeps in-bundle updater:
   const auto portable_app = zan::ResolveUpdaterPaths(
       "D:\\Portable\\Zan\\Application", false, "C:\\Program Files\\Zan");
