@@ -378,6 +378,23 @@ def main() -> None:
             assert run_cpp(batch, bundle_ver="0.3.0", is_mac=True, status_obj=expired_st, staged=mac_pend) == (
                 "ready", "0.3.0", "0.3.2", "delta", 93, "manifest expired"
             )
+            # 3b. macOS relaunch failure: unrecoverable/readonly/permission failures drop pending.json -> error (no ready loop);
+            # retryable Busy keeps pending.json -> ready while preserving the failure message.
+            for raw_state, msg in [
+                ("error", "The downloaded update couldn't be verified. Check for updates to download it again."),
+                ("readonly_install", "Zan is running from a disk image or read-only location. Move Zan.app to Applications and reopen to update."),
+                ("permission_required", "Zan doesn't have permission to update its application folder."),
+            ]:
+                st_fail = {"state": raw_state, "currentVersion": "0.3.0", "availableVersion": "0.3.2", "layer": "delta", "message": msg}
+                assert run_cpp(batch, bundle_ver="0.3.0", is_mac=True, status_obj=st_fail, staged=None) == (
+                    "error", "0.3.0", "0.3.2", "delta", 0, msg
+                )
+            busy_st = {"state": "error", "currentVersion": "0.3.0", "availableVersion": "0.3.2", "layer": "delta",
+                       "message": "Another Zan window is still open. Close it and click Restart to Update to try again."}
+            assert run_cpp(batch, bundle_ver="0.3.0", is_mac=True, status_obj=busy_st, staged=mac_pend) == (
+                "ready", "0.3.0", "0.3.2", "delta", 93,
+                "Another Zan window is still open. Close it and click Restart to Update to try again."
+            )
 
             # 4. Retired WebUI Layer A shell status never promotes unbooted version above bundle_version.
             shell_st = {"state": "up_to_date", "currentVersion": "0.3.3", "layer": "shell"}

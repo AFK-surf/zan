@@ -2946,9 +2946,49 @@ test "R2 incremental updater UI: sidebar Restart pill, Settings About Software U
     t_sb.draw()
     debug_assert(t_sb.query(view::Role::Button, label="Update v0.3.5 · Restart") is Some(_), "Ready state shows compact Restart pill in sidebar footer")
     debug_assert(t_sb.contrast_faults().length() == 0, "Sidebar Restart pill passes contrast gate")
+    sb_calls.clear()
     t_sb.act(view::Role::Button, view::Action::Activate, label="Update v0.3.5 · Restart")
     t_sb.draw()
     debug_assert(sb_calls.contains("restartToUpdate:{}"), "Clicking sidebar Restart pill invokes restartToUpdate")
+    debug_assert(t_sb.query(view::Role::Button, label="Restarting…") is Some(_), "Clicking sidebar Restart pill immediately enters Restarting… state")
+    // Clicking again while restarting is deduplicated:
+    t_sb.act(view::Role::Button, view::Action::Activate, label="Restarting…")
+    t_sb.draw()
+    let mut restart_count = 0
+    for c in sb_calls {
+      if c == "restartToUpdate:{}" { restart_count += 1 }
+    }
+    debug_assert(restart_count == 1, "Repeated clicks while restarting do not duplicate restartToUpdate: " + restart_count.to_string())
+    // Host refusal restores button label and surfaces readable update_action_notice:
+    sb_store.track_invoke(801L, "restartToUpdate")
+    sb_store.handle_invoke_reply(801L, false, "\"relaunch_helper_unavailable\"")
+    t_sb.draw()
+    debug_assert(t_sb.query(view::Role::Button, label="Update v0.3.5 · Restart") is Some(_), "Failed relaunch restores sidebar Restart pill label")
+    debug_assert(sb_store.update_action_notice.get().contains("Could not start the updater"), "relaunch_helper_unavailable sets readable update_action_notice: " + sb_store.update_action_notice.get())
+    debug_assert(sb_store.status_notice.get() == "", "restartToUpdate refusal stays isolated from global status_notice")
+    debug_assert(t_sb.contrast_faults().length() == 0, "Sidebar failure notice passes contrast gate")
+    // Cancelled quit (ok=true, window stays alive): watchdog resets Restarting… so a second click sends restartToUpdate again.
+    sb_calls.clear()
+    t_sb.act(view::Role::Button, view::Action::Activate, label="Update v0.3.5 · Restart")
+    t_sb.draw()
+    sb_store.track_invoke(804L, "restartToUpdate")
+    sb_store.handle_invoke_reply(804L, true, "true")
+    t_sb.draw()
+    debug_assert(t_sb.query(view::Role::Button, label="Restarting…") is Some(_), "ok=true keeps Restarting… while awaiting exit")
+    t_sb.run_for(7200.0)
+    t_sb.draw()
+    debug_assert(t_sb.query(view::Role::Button, label="Update v0.3.5 · Restart") is Some(_), "Cancelled quit watchdog restores sidebar Restart pill")
+    debug_assert(sb_store.update_action_notice.get().contains("didn’t quit"), "Cancelled quit watchdog sets readable update_action_notice")
+    sb_calls.clear()
+    t_sb.act(view::Role::Button, view::Action::Activate, label="Update v0.3.5 · Restart")
+    t_sb.draw()
+    debug_assert(sb_calls.contains("restartToUpdate:{}"), "Retry after cancelled quit sends restartToUpdate again")
+    // Newer ready version snapshot also unlocks Restarting… immediately:
+    sb_store.apply_snapshot(parse_snapshot_json(
+      "{\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-1\",\"activeTabId\":1,\"updateStatus\":{\"state\":\"ready\",\"currentVersion\":\"0.3.4\",\"availableVersion\":\"0.3.6\",\"layer\":\"delta\",\"downloadedBytes\":12582912,\"fullArchiveBytes\":188743680,\"savingsPercent\":93,\"checkedAt\":\"2026-12-09T11:05:00Z\",\"message\":\"\"},\"spaces\":[{\"id\":\"sp-1\",\"name\":\"Work\",\"profileId\":\"Default\"}],\"tabs\":[{\"id\":1,\"title\":\"Home\",\"url\":\"https://example.com/\",\"active\":true,\"spaceId\":\"sp-1\"}]}",
+    ))
+    t_sb.draw()
+    debug_assert(t_sb.query(view::Role::Button, label="Update v0.3.6 · Restart") is Some(_), "Newer ready version resets Restarting… and shows new version pill")
     t_sb.dispose()
 
     // Settings -> About Software Update card (filter 'update' jumps to About, shows delta savings + Restart button; idle shows Check Now):
@@ -2973,6 +3013,14 @@ test "R2 incremental updater UI: sidebar Restart pill, Settings About Software U
     ))
     t_ov.draw()
     t_ov.run_for(200.0)
+    // Unrelated global status_notice (e.g. from Spaces) must never bleed into Settings About Software Update:
+    ov_store.status_notice.set("Enter a space name")
+    t_ov.draw()
+    for w in t_ov.drawn_words_found() {
+      let (_, _, _, txt, _) = w
+      debug_assert(!txt.contains("space name"), "Global status_notice must not bleed into Settings About update reason")
+    }
+    ov_store.status_notice.set("")
     debug_assert(t_ov.query(view::Role::Button, label="Restart to Update") is Some(_), "Ready state shows Restart to Update button in About")
     let mut saw_savings = false
     let mut saw_size = false
@@ -2986,6 +3034,23 @@ test "R2 incremental updater UI: sidebar Restart pill, Settings About Software U
     t_ov.act(view::Role::Button, view::Action::Activate, label="Restart to Update")
     t_ov.draw()
     debug_assert(ov_calls.contains("restartToUpdate:{}"), "Settings Restart to Update button invokes restartToUpdate RPC")
+    debug_assert(t_ov.query(view::Role::Button, label="Restarting…") is Some(_), "Settings Restart to Update button enters Restarting… state")
+    ov_store.track_invoke(802L, "restartToUpdate")
+    ov_store.handle_invoke_reply(802L, false, "\"relaunch_helper_unavailable\"")
+    t_ov.draw()
+    debug_assert(t_ov.query(view::Role::Button, label="Restart to Update") is Some(_), "Failed relaunch restores Settings Restart to Update button")
+    debug_assert(ov_store.update_action_notice.get().contains("Could not start the updater"), "Settings failure sets readable update_action_notice")
+    let mut saw_err = false
+    for w in t_ov.drawn_words_found() {
+      let (_, _, _, txt, _) = w
+      if txt.contains("updater") { saw_err = true }
+    }
+    debug_assert(saw_err, "Settings About renders relaunch failure notice")
+    debug_assert(t_ov.contrast_faults().length() == 0, "Settings About failure notice passes contrast gate")
+    // no_update_ready refusal also produces a readable message:
+    ov_store.track_invoke(803L, "restartToUpdate")
+    ov_store.handle_invoke_reply(803L, false, "\"no_update_ready\"")
+    debug_assert(ov_store.update_action_notice.get().contains("No update is ready"), "no_update_ready sets readable update_action_notice")
 
     // Unified Palette exposes Check for Updates & Restart to Update Zan when ready:
     ov_calls.clear()
@@ -3023,6 +3088,38 @@ test "R2 incremental updater UI: sidebar Restart pill, Settings About Software U
     }
     debug_assert(saw_checking_in_about, "Settings opened with scope='about' lands directly on About tab showing Checking state")
     t_ov.dispose()
+
+    // Command Bar restart without ever opening Settings: ok=true + cancelled quit resets after 7s so second click sends restartToUpdate again.
+    let cmd_calls : Array[String] = []
+    let cmd_store = SidebarStore::new(42, fn(m : String, p : String) { cmd_calls.push(m + ":" + p) }, fn(_x, _y, _w, _h) { () })
+    let t_cmd = ui::Tester::tree(fn(root : view::View) -> Unit { build_overlay_view(root, cmd_store) }, w=1280.0, h=800.0, theme=lg::ui_theme)
+    cmd_store.apply_snapshot(parse_snapshot_json(
+      "{\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-1\",\"activeTabId\":1,\"overlay\":{\"open\":true,\"seq\":1,\"intent\":\"newTab\",\"scope\":\"all\",\"initialQuery\":\"update\"},\"updateStatus\":{\"state\":\"ready\",\"currentVersion\":\"0.3.4\",\"availableVersion\":\"0.3.5\",\"layer\":\"delta\",\"downloadedBytes\":12582912,\"fullArchiveBytes\":188743680,\"savingsPercent\":93,\"checkedAt\":\"\",\"message\":\"\"},\"spaces\":[{\"id\":\"sp-1\",\"name\":\"Work\",\"profileId\":\"Default\"}],\"tabs\":[{\"id\":1,\"title\":\"Home\",\"url\":\"https://example.com/\",\"active\":true,\"spaceId\":\"sp-1\"}]}",
+    ))
+    t_cmd.draw()
+    let (_, cmd_sm) = ov_build_omnibox_base_for_query(cmd_store, "update")
+    cmd_calls.clear()
+    for it in cmd_sm {
+      if it.target == "restart_to_update" { ov_dispatch_omni_submit(cmd_store, ov_sm_item_to_submit(it)) }
+    }
+    debug_assert(cmd_calls.contains("restartToUpdate:{}"), "Command Bar first Restart to Update sends restartToUpdate")
+    cmd_store.track_invoke(810L, "restartToUpdate")
+    cmd_store.handle_invoke_reply(810L, true, "true")
+    t_cmd.draw()
+    t_cmd.run_for(7200.0)
+    t_cmd.draw()
+    cmd_calls.clear()
+    for it in cmd_sm {
+      if it.target == "restart_to_update" { ov_dispatch_omni_submit(cmd_store, ov_sm_item_to_submit(it)) }
+    }
+    debug_assert(cmd_calls.contains("restartToUpdate:{}"), "Command Bar second Restart to Update after 7s cancelled-quit watchdog sends restartToUpdate")
+    // Deadline check inside request_restart_to_update also unlocks even without a view timer:
+    cmd_store.update_restarting.set(true)
+    cmd_store.update_restarting_started_ms.v = ui::clock_now() - 8000.0
+    cmd_calls.clear()
+    cmd_store.request_restart_to_update()
+    debug_assert(cmd_calls.contains("restartToUpdate:{}"), "Deadline fallback in request_restart_to_update unlocks stale restarting state")
+    t_cmd.dispose()
   })
 }
 

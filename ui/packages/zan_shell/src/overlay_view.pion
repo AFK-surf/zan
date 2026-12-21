@@ -446,7 +446,7 @@ fn ov_execute_action_id(store : SidebarStore, action_id : String) -> Unit {
     (store.invoke)("checkForUpdates", "{}")
     (store.invoke)("openCommandOverlay", json_obj_overlay("settings", "about"))
   } else if action_id == "restart_to_update" {
-    (store.invoke)("restartToUpdate", "{}")
+    store.request_restart_to_update()
     ov_close(store)
   } else {
     ov_close(store)
@@ -2431,10 +2431,21 @@ fn ov_update_status_label(u : UpdateStatusState) -> String {
 
 fn build_zan_settings_extra_about(parent : view::View, store : SidebarStore, q : () -> String) -> Unit {
   let kw = "local diagnostics; preview export; diagnostics diagnostic export slow frames about software update updates check restart download version chromium changelog release notes what's new whats new"
-  let has_reason = fn() -> Bool {
+  let reason_text = fn() -> String {
+    let notice = store.update_action_notice.get()
+    if notice != "" {
+      return notice
+    }
     let u = store.update_status.get()
-    u.state == "error" && u.message != ""
+    if u.state == "error" && u.message != "" {
+      u.message
+    } else if u.state == "ready" && u.message != "" && (!u.message.starts_with("Update ") || u.message.starts_with("Update failed")) {
+      u.message
+    } else {
+      ""
+    }
   }
+  let has_reason = fn() -> Bool { reason_text() != "" }
   let status_label = fn() -> String {
     ov_update_status_label(store.update_status.get())
   }
@@ -2442,12 +2453,11 @@ fn build_zan_settings_extra_about(parent : view::View, store : SidebarStore, q :
     let u = store.update_status.get()
     if u.state == "ready" {
       let ver = if u.available_version != "" { "v" + u.available_version + " " } else { "" }
-      let base_msg = if u.layer == "delta" && u.savings_percent > 0 && u.downloaded_bytes > 0L {
+      if u.layer == "delta" && u.savings_percent > 0 && u.downloaded_bytes > 0L {
         "Update " + ver + "ready (" + ov_format_update_bytes(u.downloaded_bytes) + ", " + u.savings_percent.to_string() + "% smaller). Restart to apply."
       } else {
         "Update " + ver + "ready. Restart to apply."
       }
-      if u.message != "" && !u.message.starts_with("Update ") { base_msg + " Last check: " + u.message } else { base_msg }
     } else if u.state == "error" {
       ""
     } else if u.state == "downloading" {
@@ -2564,11 +2574,14 @@ fn build_zan_settings_extra_about(parent : view::View, store : SidebarStore, q :
               />.allow_ellipsis(view::Live::Is(true))
             })
             ctrl.show(fn() { store.update_status.get().state == "ready" }, at_once=true, fn(btn_wrap : view::View) -> Unit {
+              let restart_label = fn() -> String {
+                if store.update_restarting.get() { "Restarting…" } else { "Restart to Update" }
+              }
               let _ = shell_ui::shell_settings_primary(
                 btn_wrap,
-                fn() { "Restart to Update" },
-                fn() { (store.invoke)("restartToUpdate", "{}") },
-                text_by=fn() { "Restart to Update" },
+                restart_label,
+                fn() { store.request_restart_to_update() },
+                text_by=restart_label,
               )
             })
             ctrl.show(
@@ -2594,7 +2607,20 @@ fn build_zan_settings_extra_about(parent : view::View, store : SidebarStore, q :
       g.show(has_reason, at_once=true, fn(reason : view::View) -> Unit {
         // Align with the row label after its 16pt inset, 24pt icon and 12pt gap.
         let _ = reason.padding(view::Live::Is((52.0, 0.0, 16.0, 6.0))).rigid()
-        <ui::Text in={reason} size={shell_ui::TX_FOOTNOTE} wrap lines={0} color_by=>{lg::surface_in(reason).ink_secondary} text_by=>{store.update_status.get().message} />
+        <ui::Text
+          in={reason}
+          size={shell_ui::TX_FOOTNOTE}
+          wrap
+          lines={0}
+          color_by=>{
+            if store.update_action_notice.get() != "" || store.update_status.get().state == "error" {
+              lg::surface_in(reason).warning
+            } else {
+              lg::surface_in(reason).ink_secondary
+            }
+          }
+          text_by=>{reason_text()}
+        />
       })
       shell_ui::shell_settings_rule(g)
       build_diagnostics_row(g, store)
@@ -2669,6 +2695,7 @@ pub fn build_overlay_view(root : view::View, store : SidebarStore) -> Unit {
   let _ = root.fill().ground(view::Live::Is(0L))
   // (its window's Create a Space draft painted behind the theme editor, as on its sidebar)
   root.reacts(fn() { store.snapshot.get().window_id }, fn(w) { shell_ui::space_theme_window.set(w) }, at_start=true)
+  zan_bind_update_restart_timeout(root, store)
 
   let ex_empty = shell_ui::ExclusiveState::empty()
   let ex_omni = ex_empty.open(shell_ui::ExclusiveKind::OmniboxSuggest, tag="shell_omnibox")

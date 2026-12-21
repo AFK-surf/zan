@@ -32,6 +32,15 @@ fn mac_nonwritable_location(path : String) -> Bool {
   path == "/Volumes" || path.starts_with("/Volumes/") || path.contains("/AppTranslocation/")
 }
 
+fn mac_write_probe_error(parent : String, e : ioerr::IoError) -> String {
+  match e.kind {
+    ioerr::ErrorKind::ReadOnlyFilesystem =>
+    "Zan is running from a disk image or read-only location. Move Zan.app to Applications and reopen to update."
+    ioerr::ErrorKind::PermissionDenied => "parent directory is not writable by current user: " + parent
+    _ => "unable to probe install directory " + parent + ": " + e.message
+  }
+}
+
 fn mac_check_writable(w : World, path : String) -> Result[Unit, String] {
   let real = mac_path(w, path)
   if mac_nonwritable_location(real) {
@@ -40,7 +49,7 @@ fn mac_check_writable(w : World, path : String) -> Result[Unit, String] {
   let parent = path_dir_for(real, false)
   let file = match fs::create_temp(w, parent, ".zan-write-probe-*") {
     Ok(file) => file
-    Err(_) => return Err("parent directory is not writable by current user: " + parent)
+    Err(e) => return Err(mac_write_probe_error(parent, e))
   }
   let _ = fs::close(w, file)
   let _ = fs::remove_file(w, file.path)
