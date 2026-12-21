@@ -1,8 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
-
 # What the long leak gate (step 4) is for: the pins and what the packages are built from, the embed layer and what
 # it keeps for a surface and lets go at its detach (entry.pion's two maps, diagnostics.pion's, frame_log's records),
 # the gate, and what runs it (this script, the CI workflow). The one list, and the one place that says what changed:
@@ -12,6 +10,28 @@ ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 # what changed cannot be told, the long form is due. (Before anything below that needs the toolchain or the pins:
 # the classifier runs this on Linux.)
 LEAK_LONG_PATHS='^(ui/deps\.env|ui/packages/(zan_shell|shell_ui)/pion\.(toml|lock)|ui/packages/zan_shell/src/(entry\.pion|diagnostics\.pion|zan_invar_bridge\.c)|ui/packages/frame_log/.*|engine/overlay/chrome/browser/ui/zan/zan_invar_abi\.h|ui/scripts/(appkit_leak_gate\.m|verify-native-ui\.sh)|\.github/workflows/ci\.yml)$'
+# Internal classifier input only. Require the whole producer stream, at least
+# one path and a final empty record. A missing answer keeps the gate due.
+if [[ "${1:-}" == --leak-long-from-diff ]]; then
+  [[ $# == 3 && -f "$2" && -s "$2" && -n "$3" ]] || exit 1
+  paths=()
+  while IFS= read -r -d '' path; do
+    if [[ -z "$path" ]]; then
+      (( ${#paths[@]} )) || exit 1
+      if IFS= read -r -d '' path || [[ -n "$path" ]]; then exit 1; fi
+      # Check the exact bytes we consumed, without reopening a replaceable path.
+      actual="$(printf '%s\0' "${paths[@]}" '' | cksum)"
+      [[ "$actual" == "$3" ]] || exit 1
+      echo not-due
+      exit 0
+    fi
+    [[ "$path" =~ $LEAK_LONG_PATHS ]] && exit 1
+    paths+=("$path")
+  done < "$2"
+  exit 1
+fi
+
+ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 leak_long_due() { # <base> [<head>]: what changed since <base>, to <head> or else in the tree as it stands
   local changed path due=1
   changed="$(mktemp)"

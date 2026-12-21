@@ -96,7 +96,13 @@ if ! git -C "${REPO_DIR}" cat-file -e "${HEAD_SHA}^{commit}" 2>/dev/null; then
   fallback_all_true "head commit '${HEAD_SHA}' is not reachable locally"
 fi
 
-git -C "${REPO_DIR}" diff -z --no-renames --name-only "${BASE_SHA}" "${HEAD_SHA}" > "${CHANGED_RAW}"
+# Seal the successful diff with an empty record (never a Git path). Checksum
+# the producer's bytes, independently of the file the leak gate reads.
+diff_sum="$(
+  { git -C "${REPO_DIR}" diff -z --no-renames --name-only "${BASE_SHA}" "${HEAD_SHA}" && printf '\0'; } |
+    tee "${CHANGED_RAW}" | cksum
+)"
+chmod 400 "${CHANGED_RAW}"
 
 updater=false
 updater_win=false
@@ -108,7 +114,9 @@ patch_cold=false
 seen=0
 
 echo "Changed files (${EVENT_NAME} ${BASE_SHA:0:12}..${HEAD_SHA:0:12}):" >&2
-while IFS= read -r -d '' p; do
+while :; do
+  IFS= read -r -d '' p || fallback_all_true "incomplete changed paths"
+  [[ -n "$p" ]] || break
   seen=1
   printf '%s\n' "${p}" >&2
   case "${p}" in
@@ -227,7 +235,10 @@ fi
 # the list of paths that is due for and exits 0 only when this range changes none of them; the script missing or
 # failing leaves it due.
 leak_long=true
-if bash "${REPO_DIR}/ui/scripts/verify-native-ui.sh" --leak-long-not-due "${BASE_SHA}" "${HEAD_SHA}"; then
+gate="${REPO_DIR}/ui/scripts/verify-native-ui.sh"
+if [[ "$seen" == 0 ]]; then
+  if bash "$gate" --leak-long-not-due "$BASE_SHA" "$HEAD_SHA"; then leak_long=false; fi
+elif answer="$(bash "$gate" --leak-long-from-diff "$CHANGED_RAW" "$diff_sum")" && [[ "$answer" == not-due ]]; then
   leak_long=false
 fi
 
