@@ -1568,6 +1568,60 @@ test("R02 anti-cheat: e2e-real-engine enforces post-discovery +1 new-tab attribu
   }
 });
 
+test("measureProcessTree retries only a transient non-root child snapshot tear and never masks root or collector failures", () => {
+  const root = { pid: 500, ppid: 1, pgid: 500, rssKb: 102400, startKey: "2026-12-08T19:00:00.0000000Z" };
+  const child = { pid: 501, ppid: 500, pgid: 500, rssKb: 51200, startKey: "2026-12-08T19:00:01.0000000Z" };
+  const exitedChild = (fields) => ({ pid: 6848, ppid: 500, pgid: 500, rssKb: 2048, startKey: "2026-12-08T19:00:02.0000000Z", ...fields });
+  const scripted = (snaps) => {
+    let calls = 0;
+    const captureSnapshot = () => {
+      const snap = snaps[Math.min(calls, snaps.length - 1)];
+      calls += 1;
+      if (snap instanceof Error) throw snap;
+      return snap.map((row) => ({ ...row }));
+    };
+    return { captureSnapshot, calls: () => calls };
+  };
+  const opts = (captureSnapshot, extra = {}) => ({ captureSnapshot, retryDelayMs: 0, ...extra });
+
+  // 1. Child torn on first snapshot (missing startKey, then missing rssKb), gone on the second -> passes on attempt 2.
+  for (const torn of [exitedChild({ startKey: "" }), exitedChild({ rssKb: null })]) {
+    const cap = scripted([[root, child, torn], [root, child]]);
+    const tree = measureProcessTree(500, opts(cap.captureSnapshot));
+    assert.equal(cap.calls(), 2);
+    assert.equal(tree.procCount, 2);
+    assert.equal(tree.rssMB, 150);
+  }
+
+  // 2. Child persistently missing startKey -> still INVALID_TELEMETRY after all 3 attempts.
+  {
+    const cap = scripted([[root, child, exitedChild({ startKey: "" })]]);
+    assert.throws(() => measureProcessTree(500, opts(cap.captureSnapshot)), /INVALID_TELEMETRY: process tree member PID 6848 missing startKey/);
+    assert.equal(cap.calls(), 3);
+  }
+
+  // 3. Root itself incomplete or absent -> fails on the first attempt, no retry.
+  for (const snap of [[{ ...root, startKey: "" }, child], [{ ...root, rssKb: null }, child], [child]]) {
+    const cap = scripted([snap, [root, child]]);
+    assert.throws(() => measureProcessTree(500, opts(cap.captureSnapshot)), /INVALID_TELEMETRY/);
+    assert.equal(cap.calls(), 1);
+  }
+
+  // 4. Collector failure -> thrown immediately, no retry.
+  {
+    const cap = scripted([new Error("snapshot collector crashed"), [root, child]]);
+    assert.throws(() => measureProcessTree(500, opts(cap.captureSnapshot)), /snapshot collector crashed/);
+    assert.equal(cap.calls(), 1);
+  }
+
+  // 5. maxAttempts: 1 disables retry even for a non-root tear.
+  {
+    const cap = scripted([[root, child, exitedChild({ startKey: "" })], [root, child]]);
+    assert.throws(() => measureProcessTree(500, opts(cap.captureSnapshot, { maxAttempts: 1 })), /PID 6848 missing startKey/);
+    assert.equal(cap.calls(), 1);
+  }
+});
+
 test("Windows process snapshots come from win32_process_snapshot.py, fall back to PowerShell only without Python, and never swallow a failed run", () => {
   const rows = [
     { pid: 300, ppid: 4, rssBytes: 2048, startKey: "2026-12-09T01:00:00.1234567Z", name: "chrome.exe", args: "chrome.exe" },

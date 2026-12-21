@@ -774,9 +774,42 @@ function captureSystemProcessSnapshot({ python = "" } = {}) {
   return parseUnixPsSnapshot(out, commOut);
 }
 
-export function measureProcessTree(rootPid, { python = "", ...opts } = {}) {
-  const snapshot = captureSystemProcessSnapshot({ python });
-  return assertValidProcessTreeMetrics(collectProcessTree(snapshot, rootPid, opts));
+function hasValidStartKey(row) {
+  return typeof row?.startKey === "string" && row.startKey.trim().length > 0;
+}
+
+function hasValidRssKb(row) {
+  return typeof row?.rssKb === "number" && Number.isFinite(row.rssKb) && row.rssKb >= 0;
+}
+
+// A short-lived child that exits between the Toolhelp snapshot and OpenProcess leaves a row with no
+// startKey/rssKb (kept on purpose to preserve parent links). Only that tear is retryable: the root must be
+// present and complete, and only non-root members may be missing telemetry.
+function isTransientChildTear(metrics, rootPid) {
+  const members = Array.isArray(metrics?.members) ? metrics.members : [];
+  const root = members.find((m) => m?.pid === rootPid);
+  if (!root || !hasValidStartKey(root) || !hasValidRssKb(root)) return false;
+  return members.some((m) => m?.pid !== rootPid && (!hasValidStartKey(m) || !hasValidRssKb(m)));
+}
+
+export function measureProcessTree(
+  rootPid,
+  { python = "", captureSnapshot = null, maxAttempts = 3, retryDelayMs = 25, ...opts } = {},
+) {
+  const capture = typeof captureSnapshot === "function" ? captureSnapshot : () => captureSystemProcessSnapshot({ python });
+  const attempts = Math.max(1, Math.trunc(Number(maxAttempts)) || 1);
+  for (let attempt = 1; ; attempt += 1) {
+    // Collector failures and a missing root throw here and are never retried.
+    const metrics = collectProcessTree(capture(), rootPid, opts);
+    try {
+      return assertValidProcessTreeMetrics(metrics);
+    } catch (err) {
+      if (attempt >= attempts || !isTransientChildTear(metrics, rootPid)) throw err;
+    }
+    if (retryDelayMs > 0) {
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, retryDelayMs);
+    }
+  }
 }
 
 export async function waitForNoResidualProcesses(
