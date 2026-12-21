@@ -2198,7 +2198,17 @@ void TestTextureInput() {
              R::kIgnore);
       assert(!skip(vk, mods));
     }
-    assert(skip(9, 0) && skip(27, 0) && skip('C', 2) && skip('V', 2));
+    assert(skip(9, 0) && skip(27, 0) && skip(0x2d, 1));
+    for (char vk : std::string("ACXV")) {
+      assert(skip(vk, 2));
+      assert(!skip(vk, 3) && !skip(vk, 6) && !skip(vk, 7));
+      const auto ime = RouteTextureKey(vk, 3, editable, true, false, vk);
+      assert(ime.route == R::kCharacter && ime.SkipDefault(editable, true, false));
+      const auto altgr = RouteTextureKey(vk, 6, editable, false, true, vk);
+      assert(altgr.route == R::kCharacter && altgr.SkipDefault(editable, false, true));
+    }
+    assert(!skip('P', 3));
+    assert(skip('Z', 3) && route('Z', 3, editable).code == 1000 + 'z');
     assert(!skip(0x21, 2) && !skip(0x22, 2) && !skip(0x73, 2));
     assert(!skip(0x73, 4) && !skip('T', 2) && !skip(0x25, 4));
     assert(skip(0x27, 4));
@@ -2378,6 +2388,17 @@ void TestTextureInput() {
     TextureImeState st;
     assert(st.Begin(true, true));
     st.Update(true, caret, kInvarImeActionNone);
+
+    // A consumed key never reaches Widget's accelerator processing.
+    for (int mods : {3, 6, 7}) {
+      for (char vk : std::string("XVAC")) {
+        const auto key = route(vk, mods);
+        const auto dn = DispatchTextureVkKey(st, vk, 0, false, key.route, ops);
+        const auto up = DispatchTextureVkKey(st, vk, 0, true, route(vk).route, ops);
+        assert(!dn.forwarded && !dn.set_handled && !up.forwarded && !up.set_handled);
+      }
+    }
+    assert(ops.calls.empty());
 
     // P1-1: AltGr+A/C/X/V and ordinary printable 'A' stay on WM_CHAR, never inject_vk.
     for (uint32_t ch : {'A', 'C', 'X', 'V'}) {

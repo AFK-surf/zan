@@ -84,9 +84,17 @@ inline TextureKey RouteTextureKey(int vk,
   if (ShouldForwardChildHwndKeyToParent(vk, ctrl, alt, shift, alt) ||
       (ctrl && !alt && (vk == 0x21 || vk == 0x22 || vk == 0x73)))
     return {R::kBrowser};
-  if ((ctrl && vk == 'V') || (mods == 1 && vk == 0x2d))
+  if (mods == 1 && vk == 0x2d)
     return {R::kPaste};
-  if (ctrl) {
+  if (ctrl && (shift || alt)) {
+    // Leave accelerators unhandled before the printable-key fallback can
+    // inject them into Invar. Ctrl+Shift+Z stays local for redo.
+    const bool edit_key = vk == 'A' || vk == 'C' || vk == 'X' || vk == 'V';
+    if (edit_key || (!alt && vk >= 'A' && vk < 'Z'))
+      return {R::kIgnore};
+  } else if (ctrl) {
+    if (vk == 'V')
+      return {R::kPaste};
     if (vk == 'A')
       return {R::kKey, 12};
     if (vk == 'C')
