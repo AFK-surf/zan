@@ -442,12 +442,26 @@ void ZanBoostManager::UndoZap(const base::DictValue& params, WriteDoneCallback c
 void ZanBoostManager::ResetZaps(const base::DictValue& params, WriteDoneCallback cb) {
   const std::string host = ResolveTargetHost(params);
   if (host.empty()) { std::move(cb).Run(false, "invalid_host"); return; }
-  auto it = boosts_by_host_.find(host);
-  if (it == boosts_by_host_.end()) { std::move(cb).Run(false, "boost_not_found"); return; }
   const std::string pid = profile_id_;
   if (!pid.empty()) {
     BumpProfileMutationSeq(SharedZapEpochs(), pid);
     InvalidateZapHostEpoch(SharedZapEpochs(), pid, host);
+  } else {
+    InvalidateLocalZapHostEpoch(local_host_cancel_epochs_, host);
+  }
+  auto it = boosts_by_host_.find(host);
+  if (it == boosts_by_host_.end()) {
+    if (zap_active_ && zap_target_host_ == host) {
+      SyncZapOverlayState(/*clear_pending=*/true);
+    }
+    const auto peer_snapshots = SnapshotPeersForProfile(this, pid);
+    for (const base::WeakPtr<ZanBoostManager>& peer_weak : peer_snapshots) {
+      ZanBoostManager* peer = peer_weak.get();
+      if (!peer || peer->profile_id_ != pid) continue;
+      peer->ApplyPeerHostMutation(host, /*is_delete=*/false);
+    }
+    std::move(cb).Run(false, "boost_not_found");
+    return;
   }
   const auto peer_snapshots = SnapshotPeersForProfile(this, pid);
   BoostConfig updated = it->second.config;

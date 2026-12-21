@@ -53,8 +53,9 @@ fn boost_css_lines(css : String) -> Int {
 fn boost_tags(b : BoostItem) -> Array[String] {
   let out : Array[String] = []
   if b.color_hex != "" { out.push("Tint") }
+  if b.color_saturation != 100 { out.push("Saturation " + b.color_saturation.to_string() + "%") }
   if b.invert { out.push("Smart Dark") }
-  if b.font_family != "" { out.push(if b.font_family == "sans" { "Sans" } else if b.font_family == "serif" { "Serif" } else if b.font_family == "mono" { "Mono" } else { "Rounded" }) }
+  if b.font_family != "" { out.push(boost_font_label(b.font_family)) }
   if b.font_size_pct != 100 { out.push(b.font_size_pct.to_string() + "%") }
   if b.text_case != "" { out.push(if b.text_case == "uppercase" { "Uppercase" } else { "Lowercase" }) }
   let z = b.zapped_selectors.length()
@@ -109,7 +110,7 @@ fn boost_css_matches(store : SidebarStore, q : String) -> Array[String] {
 /// Whether the Boost is one the search asks for: by its site, what it changes, its zapped elements or its CSS.
 fn boost_found(b : BoostItem, q : String, css_matches : Array[String]) -> Bool {
   let m = fn(s : String) { shell_ui::shell_settings_matches_filter(q, s) }
-  if m(b.host) || m(boost_summary(b)) { return true }
+  if m(b.host) || m(b.name) || m(boost_summary(b)) { return true }
   if b.custom_css_omitted { if css_matches.contains(b.host) { return true } }
   else if m(b.custom_css) { return true }
   for z in b.zapped_selectors { if m(z) { return true } }
@@ -326,7 +327,7 @@ fn bs_editor(parent : view::View, store : SidebarStore, host : String, is_asking
         let _ = acts.row(true).lines_up(Some(view::Along::Middle)).gap(8.0).rigid()
         let _ = shell_ui::sk_button(acts, fn() { "Reset Style of " + host }, fn() {
           let b = cur()
-          boost_put(store, BoostItem::{ ..BoostItem::blank(host), enabled: b.enabled, zapped_selectors: b.zapped_selectors,
+          boost_put(store, BoostItem::{ ..BoostItem::blank(host), name: b.name, enabled: b.enabled, zapped_selectors: b.zapped_selectors,
             custom_css: b.custom_css, custom_css_omitted: b.custom_css_omitted,
             custom_css_lines: b.custom_css_lines, custom_css_revision: b.custom_css_revision,
           })
@@ -363,8 +364,14 @@ fn bs_row(slot : view::View, store : SidebarStore, it : signals::Signal[(Int, Bo
     let _ = lead.box(fn(words : view::View) -> Unit {
       let _ = words.grow(1.0).basis(0.0).min_width(0.0).gap(2.0)
       // (the site's name whole, as a person tells sites apart by their ends; what it changes gives way)
-      <ui::Text in={words} size={shell_ui::TX_BODY} weight={500} wrap={true} color_by=>{let s = lg::surface_in(words); if b().enabled { s.ink } else { s.ink_secondary }} text={host} />
-      <ui::Text in={words} size={shell_ui::TX_FOOTNOTE} lines={2} color_by=>{lg::surface_in(words).ink_secondary} text_by=>{(if b().enabled { "" } else { "Off · " }) + boost_summary(b())} />.allow_ellipsis(true)
+      <ui::Text in={words} size={shell_ui::TX_BODY} weight={500} wrap={true} color_by=>{let s = lg::surface_in(words); if b().enabled { s.ink } else { s.ink_secondary }} text_by=>{boost_display_name(b())} />
+      <ui::Text in={words} size={shell_ui::TX_FOOTNOTE} lines={2} color_by=>{lg::surface_in(words).ink_secondary} text_by=>{
+        let cur_b = b()
+        let prefix = if cur_b.enabled { "" } else { "Off · " }
+        let named = cur_b.name.trim()
+        let site_part = if named != "" && named != host { host + " · " } else { "" }
+        prefix + site_part + boost_summary(cur_b)
+      } />.allow_ellipsis(true)
     })
     })
     row.show(fn() { !is_asking() }, at_once=true, fn(acts : view::View) -> Unit {

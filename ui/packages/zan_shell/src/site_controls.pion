@@ -491,8 +491,9 @@ fn build_site_controls_card(card : view::View, root : view::View, store : Sideba
         }, dark_by=dark_by)
       })
 
+      site_boosts_section(body, store, close, dark_by=dark_by)
+
       site_section(body, "Settings", fn(section : view::View) -> Unit {
-        site_boost_row(section, store, close, dark_by=dark_by)
         site_row(section, store, fn(row : view::View) -> Unit {
           let _ = site_row_button(row, store, fn() { "Site Settings" }, fn(_) { open_url(zan_site_settings_url(signals::untracked(url))) }, fn(b, lit_t, pressed) {
             site_row_disc(b, fn() { shell_ui::ICON_DRAWER }, dark_by=dark_by, lit=lit_t, pressed=pressed)

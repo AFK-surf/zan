@@ -117,6 +117,39 @@ test "Settings Boosts editor: Apply and ⌘Return save the CSS, Revert, a refusa
   })
 }
 
+test "Settings Boosts R3: Reset Style preserves name, displays custom name and searches by name, saturation tag shown" {
+  with_zan_test_globals(fn() {
+    let calls : Array[(String, String)] = []
+    let named_json = "{\"host\":\"docs.example.com\",\"name\":\"Docs Warm\",\"enabled\":true,\"colorHex\":\"#e5484d\",\"colorSaturation\":65,\"fontFamily\":\"serif\"}"
+    let (store, t) = bs_open(19715, false, named_json, calls)
+    store.apply_snapshot(bs_settings_snap(bs_boosts(named_json) + ",\"hostCaps\":{\"boostFloatingV1\":true}"))
+    t.run_for(100.0)
+    debug_assert(t.find_last("Docs Warm") is Some(_) && t.find_last("docs.example.com · Tint · Saturation 65% · Serif") is Some(_), "named Boost shows custom name and host in summary")
+    // Search by custom name matches.
+    t.click(.TextField, label="Filter Settings")
+    t.type_text("Docs Warm")
+    t.run_for(200.0)
+    debug_assert(t.query(.Switch, label="Boost docs.example.com") is Some(_), "found by custom name")
+    t.key(ui::key_code_select_all)
+    t.key(ui::key_code_backspace)
+    t.run_for(200.0)
+    // Saturation-only Boost is summarized with its Saturation tag.
+    let sat_only = BoostItem::{ ..BoostItem::blank("sat.example.com"), color_saturation: 60 }
+    debug_assert(boost_tags(sat_only) == ["Saturation 60%"], "color_saturation != 100 appears in boost_tags")
+    // Reset Style preserves name in saveBoost payload and in store.
+    t.click(.Button, label="Edit Boost docs.example.com")
+    t.run_for(250.0)
+    let _ = t.scroll_all_to_end()
+    t.run_for(300.0)
+    t.click(.Button, label="Reset Style of docs.example.com")
+    t.run_for(200.0)
+    let saved = boost_calls_with(calls, "saveBoost")
+    debug_assert(saved.length() == 1 && saved[0].contains("\"name\":\"Docs Warm\""), "Reset Style preserves name in saveBoost payload: " + saved.join(" | "))
+    debug_assert(store.boosts.get()[0].name == "Docs Warm" && store.boosts.get()[0].color_hex == "" && store.boosts.get()[0].color_saturation == 100, "Reset Style keeps name and resets style")
+    t.dispose()
+  })
+}
+
 test "Settings Boosts: search by site, CSS or zap; Escape closes asking, then editing, then Settings; another Profile and private windows" {
   with_zan_test_globals(fn() {
     let calls : Array[(String, String)] = []
