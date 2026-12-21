@@ -137,7 +137,7 @@ index bda5b2b0ab02d4d4b254bf3ed64e1ccbfbf51b83..c2eb348738b7eaadf2b9970b81683140
    const raw_ptr<WindowsCaptionButton> minimize_button_;
    const raw_ptr<WindowsCaptionButton> maximize_button_;
 diff --git a/chrome/browser/ui/views/frame/browser_frame_view_win.cc b/chrome/browser/ui/views/frame/browser_frame_view_win.cc
-index 8bcc77c6b9a6e0926fa220831cd32773f010d0ae..83726b4fb05e79d5eecba92e4bbb6b78a757fcf1 100644
+index 8bcc77c6b9a6e0926fa220831cd32773f010d0ae..c34f5950d8b09d5acfd41eadb57db36ed6a1d061 100644
 --- a/chrome/browser/ui/views/frame/browser_frame_view_win.cc
 +++ b/chrome/browser/ui/views/frame/browser_frame_view_win.cc
 @@ -23,7 +23,37 @@
@@ -178,7 +178,7 @@ index 8bcc77c6b9a6e0926fa220831cd32773f010d0ae..83726b4fb05e79d5eecba92e4bbb6b78
  #include "chrome/browser/ui/views/frame/minimize_button_metrics_win.h"
  #include "chrome/browser/ui/views/frame/safe_invoke/safe_invoke.h"
  #include "chrome/browser/ui/views/frame/tab_strip_region_view.h"
-@@ -76,9 +106,508 @@ constexpr int kMinimumTitleLeftBorderMargin = 11;
+@@ -76,9 +106,510 @@ constexpr int kMinimumTitleLeftBorderMargin = 11;
  constexpr int kMaximizedLeftMargin = 2;
  
  constexpr int kIconTitleSpacing = 5;
@@ -305,7 +305,9 @@ index 8bcc77c6b9a6e0926fa220831cd32773f010d0ae..83726b4fb05e79d5eecba92e4bbb6b78
 +    // Paper fill (and pass the same opaque theme to its bottom corner cutouts)
 +    // and keep SetFillsBoundsOpaquely strictly consistent with OnPaint.
 +    if (theme_) {
-+      theme_->empty_card = empty_page && theme_->IsTranslucent();
++      const bool was_translucent = theme_->IsTranslucent();
++      theme_->empty_card = empty_page && was_translucent;
++      theme_->translucent_surface_fallback = was_translucent;
 +      theme_->translucent = false;
 +    }
 +    card_cutout_.Sync(bg_color_, theme_);
@@ -687,7 +689,7 @@ index 8bcc77c6b9a6e0926fa220831cd32773f010d0ae..83726b4fb05e79d5eecba92e4bbb6b78
  
  
  ///////////////////////////////////////////////////////////////////////////////
-@@ -124,11 +653,19 @@ BrowserFrameViewWin::BrowserFrameViewWin(BrowserWidget* widget,
+@@ -124,11 +655,19 @@ BrowserFrameViewWin::BrowserFrameViewWin(BrowserWidget* widget,
      AddChildViewRaw(window_title_.get());
    }
  
@@ -708,7 +710,7 @@ index 8bcc77c6b9a6e0926fa220831cd32773f010d0ae..83726b4fb05e79d5eecba92e4bbb6b78
  
  ///////////////////////////////////////////////////////////////////////////////
  // BrowserFrameViewWin, BrowserFrameView implementation:
-@@ -244,6 +781,13 @@ void BrowserFrameViewWin::PaintAsActiveChanged() {
+@@ -244,6 +783,13 @@ void BrowserFrameViewWin::PaintAsActiveChanged() {
    // painted to a layer and is not repainted by
    // BrowserFrameView::PaintAsActiveChanged. Schedule a re-paint here
    // to update the caption button colors.
@@ -722,7 +724,7 @@ index 8bcc77c6b9a6e0926fa220831cd32773f010d0ae..83726b4fb05e79d5eecba92e4bbb6b78
    if (caption_button_container_->layer()) {
      caption_button_container_->SchedulePaint();
    }
-@@ -277,11 +821,54 @@ gfx::Rect BrowserFrameViewWin::GetWindowBoundsForClientBounds(
+@@ -277,11 +823,54 @@ gfx::Rect BrowserFrameViewWin::GetWindowBoundsForClientBounds(
  }
  
  int BrowserFrameViewWin::NonClientHitTest(const gfx::Point& point) {
@@ -777,7 +779,7 @@ index 8bcc77c6b9a6e0926fa220831cd32773f010d0ae..83726b4fb05e79d5eecba92e4bbb6b78
    // If the point isn't within our bounds, then it's in the native portion of
    // the frame so again Windows can figure it out.
    if (!bounds().Contains(point)) {
-@@ -333,20 +920,24 @@ int BrowserFrameViewWin::NonClientHitTest(const gfx::Point& point) {
+@@ -333,20 +922,24 @@ int BrowserFrameViewWin::NonClientHitTest(const gfx::Point& point) {
      // that the hit target should be top resize since the tabstrip region paints
      // to the top of the frame. If the frame registered a hit for the Top
      // resize, override the client frame target.
@@ -810,7 +812,7 @@ index 8bcc77c6b9a6e0926fa220831cd32773f010d0ae..83726b4fb05e79d5eecba92e4bbb6b78
      }
    }
  
-@@ -405,6 +996,9 @@ void BrowserFrameViewWin::UpdateWindowTitle() {
+@@ -405,6 +998,9 @@ void BrowserFrameViewWin::UpdateWindowTitle() {
    if (window_title_ && window_title_->GetVisible()) {
      window_title_->SchedulePaint();
    }
@@ -820,7 +822,7 @@ index 8bcc77c6b9a6e0926fa220831cd32773f010d0ae..83726b4fb05e79d5eecba92e4bbb6b78
  }
  
  void BrowserFrameViewWin::ResetWindowControls() {
-@@ -414,6 +1008,9 @@ void BrowserFrameViewWin::ResetWindowControls() {
+@@ -414,6 +1010,9 @@ void BrowserFrameViewWin::ResetWindowControls() {
  
  void BrowserFrameViewWin::OnThemeChanged() {
    BrowserFrameView::OnThemeChanged();
@@ -830,7 +832,7 @@ index 8bcc77c6b9a6e0926fa220831cd32773f010d0ae..83726b4fb05e79d5eecba92e4bbb6b78
  }
  
  gfx::RoundedCornersF BrowserFrameViewWin::GetWindowRoundedCorners() const {
-@@ -462,6 +1059,244 @@ bool BrowserFrameViewWin::IsMaximized() const {
+@@ -462,6 +1061,240 @@ bool BrowserFrameViewWin::IsMaximized() const {
  ///////////////////////////////////////////////////////////////////////////////
  // BrowserFrameViewWin, views::View overrides:
  
@@ -891,14 +893,10 @@ index 8bcc77c6b9a6e0926fa220831cd32773f010d0ae..83726b4fb05e79d5eecba92e4bbb6b78
 +  if (size.IsEmpty()) {
 +    return std::nullopt;
 +  }
-+  const auto color = zan::EvaluateFrameThemeGradientArgb(
++  return zan::EvaluateForcedOpaqueCompactBackdropArgb(
 +      *theme, (origin.x() + button->width() * 0.5) / size.width(),
-+      (origin.y() + button->height() * 0.5) / size.height());
-+  if (theme->IsTranslucent() && IsZanEmptyPage()) {
-+    return zan::MixArgbSrgb(color, 0xFFFFFFFFu,
-+                            zan::ArgbA(theme->EmptyCardLift()) / 255.0);
-+  }
-+  return color;
++      (origin.y() + button->height() * 0.5) / size.height(),
++      /*is_windows=*/true, IsZanEmptyPage());
 +}
 +
 +bool BrowserFrameViewWin::IsZanEmptyPage() const {
@@ -1075,7 +1073,7 @@ index 8bcc77c6b9a6e0926fa220831cd32773f010d0ae..83726b4fb05e79d5eecba92e4bbb6b78
  void BrowserFrameViewWin::OnPaint(gfx::Canvas* canvas) {
    TRACE_EVENT0("views.frame", "BrowserFrameViewWin::OnPaint");
    PaintTitlebar(canvas);
-@@ -606,12 +1441,29 @@ bool BrowserFrameViewWin::ShouldShowWindowTitle(TitlebarType type) const {
+@@ -606,12 +1439,29 @@ bool BrowserFrameViewWin::ShouldShowWindowTitle(TitlebarType type) const {
    return GetBrowserView()->ShouldShowWindowTitle();
  }
  
@@ -1105,7 +1103,7 @@ index 8bcc77c6b9a6e0926fa220831cd32773f010d0ae..83726b4fb05e79d5eecba92e4bbb6b78
  
    // This is the pixel-accurate version of WindowTopY(). Scaling the DIP values
    // here compounds precision error, which exposes unpainted client area. When
-@@ -727,13 +1579,70 @@ void BrowserFrameViewWin::LayoutTitleBar() {
+@@ -727,13 +1577,70 @@ void BrowserFrameViewWin::LayoutTitleBar() {
  void BrowserFrameViewWin::LayoutCaptionButtons() {
    TRACE_EVENT0("views.frame", "BrowserFrameViewWin::LayoutCaptionButtons");
  
@@ -1179,7 +1177,7 @@ index 8bcc77c6b9a6e0926fa220831cd32773f010d0ae..83726b4fb05e79d5eecba92e4bbb6b78
    const int height =
        !GetBrowserView()->GetWebAppFrameToolbarPreferredSize().IsEmpty()
            ? (TitlebarHeight(false) - WindowTopY())
-@@ -746,6 +1655,9 @@ void BrowserFrameViewWin::LayoutCaptionButtons() {
+@@ -746,6 +1653,9 @@ void BrowserFrameViewWin::LayoutCaptionButtons() {
  
  void BrowserFrameViewWin::LayoutClientView() {
    client_view_bounds_ = GetLocalBounds();

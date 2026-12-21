@@ -288,6 +288,182 @@ int main() {
           "Dark theme returns 0 for opaque overlay");
   }
 
+  // 9. Forced-opaque translucent fallback policy (Win11 Compact Header & cutout).
+  {
+    // Backdrop base colors are strictly opaque (alpha == 0xFF) for light & dark.
+    const uint32_t light_base = zan::ResolveForcedOpaqueBackdropBaseArgb(false);
+    const uint32_t dark_base = zan::ResolveForcedOpaqueBackdropBaseArgb(true);
+    Check(zan::ArgbA(light_base) == 0xFFu && light_base == 0xFFEBEAE6u,
+          "Light forced-opaque backdrop base is strictly opaque 0xFFEBEAE6");
+    Check(zan::ArgbA(dark_base) == 0xFFu && dark_base == 0xFF202020u,
+          "Dark forced-opaque backdrop base is strictly opaque 0xFF202020");
+
+    // operator== distinguishes translucent_surface_fallback and IsTextured() includes it.
+    zan::FrameThemeSpec fb_solid = zan::MakeSolidFrameTheme(0xFF3A58C8u);
+    fb_solid.alpha = 0.45;
+    zan::FrameThemeSpec plain_solid = fb_solid;
+    fb_solid.translucent_surface_fallback = true;
+    Check(fb_solid != plain_solid,
+          "operator== distinguishes translucent_surface_fallback");
+    Check(fb_solid.IsTextured() && !plain_solid.IsTextured(),
+          "translucent_surface_fallback marks 1-stop solid Space as textured for cutout parity");
+
+    // Light Paper fallback: no grain, 0.35 Paper overlay on Windows, 0.0 on macOS.
+    zan::FrameThemeSpec light_paper_fb = zan::MakeFrameThemeSpec(
+        0xEC, 0xEA, 0xE4, /*paper=*/true, /*dark=*/false, 0.0, {},
+        /*translucent=*/true, 0.39, 0.0);
+    light_paper_fb.translucent_surface_fallback = true;
+    light_paper_fb.translucent = false;
+    Check(!zan::ShouldPaintPaperGrain(light_paper_fb),
+          "Light Paper translucent fallback never paints coarse Paper grain");
+    Check(std::abs(zan::ResolveForcedOpaquePaperOverlayAlpha(light_paper_fb, true) -
+                   zan::kWinLightPaperTranslucentAlpha) < 1e-6,
+          "Windows light Paper fallback uses 0.35 Paper overlay matching sidebar");
+    Check(zan::ResolveForcedOpaquePaperOverlayAlpha(light_paper_fb, false) == 0.0,
+          "macOS light Paper fallback uses 0.0 Paper overlay");
+    Check(zan::ResolveOpaquePaperOverlayAlpha(light_paper_fb) == 0.0,
+          "Fallback never leaks into legacy 100% opaque Paper overlay");
+
+    // Dark Paper fallback: no grain, 0.0 light overlay (uses dark scrim instead).
+    zan::FrameThemeSpec dark_paper_fb = zan::MakeFrameThemeSpec(
+        0x19, 0x19, 0x19, /*paper=*/true, /*dark=*/true, 0.0, {},
+        /*translucent=*/true, 0.39, 0.0);
+    dark_paper_fb.translucent_surface_fallback = true;
+    dark_paper_fb.translucent = false;
+    Check(!zan::ShouldPaintPaperGrain(dark_paper_fb),
+          "Dark Paper translucent fallback never paints Paper grain");
+    Check(zan::ResolveForcedOpaquePaperOverlayAlpha(dark_paper_fb, true) == 0.0 &&
+              zan::ResolveForcedOpaquePaperOverlayAlpha(dark_paper_fb, false) == 0.0,
+          "Dark Paper fallback never overlays light Paper gradient");
+
+    // Custom Space fallback without Paper overlay: no grain, 0.0 Paper overlay.
+    zan::FrameThemeSpec custom_fb = zan::MakeFrameThemeSpec(
+        0x3A, 0x58, 0xC8, /*paper=*/false, /*dark=*/false, 0.25,
+        {0x3A58C8, 0x7090E8}, /*translucent=*/true, 0.45, 0.0);
+    custom_fb.translucent_surface_fallback = true;
+    custom_fb.translucent = false;
+    Check(!zan::ShouldPaintPaperGrain(custom_fb),
+          "Custom Space fallback never paints Paper grain");
+    Check(custom_fb.HasCustomGrain(),
+          "Custom Space fallback preserves custom grain flag");
+    Check(zan::ResolveForcedOpaquePaperOverlayAlpha(custom_fb, true) == 0.0,
+          "Custom Space fallback with paper_alpha==0 has 0.0 Paper overlay");
+
+    // Space <-> light Paper swipe continuity across 0.001..0.999 under fallback.
+    double prev_overlay = -1.0;
+    for (double pa : {0.0, 0.001, 0.002, 0.25, 0.5, 0.75, 0.998, 0.999, 1.0}) {
+      const bool is_paper = pa >= 0.999;
+      const double eff_pa = (pa <= 0.001 || pa >= 0.999) ? 0.0 : pa;
+      zan::FrameThemeSpec step = zan::MakeFrameThemeSpec(
+          0x3A, 0x58, 0xC8, is_paper, false, 0.0, {0x3A58C8},
+          /*translucent=*/true, 0.45 * (1.0 - pa), eff_pa);
+      const double sidebar_alpha =
+          zan::ResolveTranslucentPaperOverlayAlpha(step, true);
+      step.translucent_surface_fallback = true;
+      step.translucent = false;
+      const double topbar_alpha =
+          zan::ResolveForcedOpaquePaperOverlayAlpha(step, true);
+      Check(!zan::ShouldPaintPaperGrain(step),
+            "Swipe step under fallback never activates Paper grain");
+      Check(zan::ResolveOpaquePaperOverlayAlpha(step) == 0.0,
+            "Swipe step under fallback never triggers 100% opaque overlay");
+      Check(std::abs(topbar_alpha - sidebar_alpha) < 1e-9,
+            "Fallback Paper overlay matches translucent sidebar 1:1 across 0..1");
+      if (prev_overlay >= 0.0) {
+        Check(topbar_alpha + 1e-9 >= prev_overlay,
+              "Fallback Paper overlay is monotonically non-decreasing");
+      }
+      prev_overlay = topbar_alpha;
+    }
+
+    // Explicitly opaque (non-fallback) Paper & non-Paper themes keep original behavior.
+    zan::FrameThemeSpec opaque_paper = zan::MakeFrameThemeSpec(
+        0xEC, 0xEA, 0xE4, /*paper=*/true, /*dark=*/false, 0.0, {},
+        /*translucent=*/false, 1.0, 0.0);
+    Check(zan::ShouldPaintPaperGrain(opaque_paper),
+          "Explicitly opaque Paper keeps Paper grain enabled");
+    Check(zan::ResolveForcedOpaquePaperOverlayAlpha(opaque_paper, true) == 0.0,
+          "Explicitly opaque Paper does not use translucent fallback overlay");
+    Check(!zan::ShouldPaintPaperGrain(solid),
+          "Plain opaque non-Paper solid does not paint Paper grain");
+    zan::FrameThemeSpec translucent_paper = zan::MakeFrameThemeSpec(
+        0xEC, 0xEA, 0xE4, /*paper=*/true, /*dark=*/false, 0.0, {},
+        /*translucent=*/true, 0.39, 0.0);
+    Check(!zan::ShouldPaintPaperGrain(translucent_paper),
+          "Translucent Paper never paints Paper grain");
+
+    // EvaluateForcedOpaqueCompactBackdropArgb: Light Paper, Dark Paper, Custom
+    // Space, Space<->Paper continuity, empty_page lift, and opaque pass-through.
+    {
+      const uint32_t raw_light_paper =
+          zan::EvaluateFrameThemeGradientArgb(translucent_paper, 0.9, 0.05);
+      const uint32_t want_win_light = zan::MixArgbSrgb(
+          light_base, raw_light_paper, zan::kWinLightPaperTranslucentAlpha);
+      const uint32_t got_win_light = zan::EvaluateForcedOpaqueCompactBackdropArgb(
+          translucent_paper, 0.9, 0.05, /*is_windows=*/true, /*empty_page=*/false);
+      Check(zan::ArgbA(got_win_light) == 0xFFu && got_win_light == want_win_light,
+            "Win translucent Light Paper compact backdrop mixes 35% Paper over neutral base");
+      Check(got_win_light ==
+                zan::EvaluateForcedOpaqueCompactBackdropArgb(
+                    light_paper_fb, 0.9, 0.05, /*is_windows=*/true, false),
+            "Incoming translucent and normalized fallback Light Paper evaluate identically");
+      Check(zan::EvaluateForcedOpaqueCompactBackdropArgb(
+                translucent_paper, 0.9, 0.05, /*is_windows=*/false, false) ==
+                light_base,
+            "Non-Windows Light Paper fallback stays neutral base (kClear mode)");
+
+      const uint32_t want_light_empty = zan::MixArgbSrgb(
+          want_win_light, 0xFFFFFFFFu,
+          static_cast<double>(zan::ArgbA(translucent_paper.EmptyCardLift())) / 255.0);
+      Check(zan::EvaluateForcedOpaqueCompactBackdropArgb(
+                translucent_paper, 0.9, 0.05, /*is_windows=*/true, /*empty_page=*/true) ==
+                want_light_empty,
+            "Light Paper compact backdrop with empty_page applies light EmptyCardLift");
+
+      const zan::FrameThemeSpec tr_dark_paper = zan::MakeFrameThemeSpec(
+          0x19, 0x19, 0x19, /*paper=*/true, /*dark=*/true, 0.0, {},
+          /*translucent=*/true, 0.39, 0.0);
+      const uint32_t want_dark_paper = zan::MixArgbSrgb(
+          dark_base, 0xFF000000u,
+          static_cast<double>(zan::ArgbA(zan::kDarkPaperTranslucentScrimArgb)) / 255.0);
+      const uint32_t got_dark_paper = zan::EvaluateForcedOpaqueCompactBackdropArgb(
+          tr_dark_paper, 0.9, 0.05, /*is_windows=*/true, /*empty_page=*/false);
+      Check(zan::ArgbA(got_dark_paper) == 0xFFu && got_dark_paper == want_dark_paper,
+            "Dark Paper compact backdrop composites 40% black scrim over dark neutral base");
+      const uint32_t want_dark_empty = zan::MixArgbSrgb(
+          want_dark_paper, 0xFFFFFFFFu,
+          static_cast<double>(zan::ArgbA(tr_dark_paper.EmptyCardLift())) / 255.0);
+      Check(zan::EvaluateForcedOpaqueCompactBackdropArgb(
+                tr_dark_paper, 0.9, 0.05, /*is_windows=*/true, /*empty_page=*/true) ==
+                want_dark_empty,
+            "Dark Paper compact backdrop with empty_page applies dark EmptyCardLift");
+
+      const zan::FrameThemeSpec tr_custom = zan::MakeFrameThemeSpec(
+          0x3A, 0x58, 0xC8, /*paper=*/false, /*dark=*/false, 0.0,
+          {0x3A58C8, 0x88A0F0}, /*translucent=*/true, 0.45, 0.0);
+      const uint32_t custom_grad =
+          zan::EvaluateFrameThemeGradientArgb(tr_custom, 0.9, 0.05);
+      const uint32_t want_custom = zan::MixArgbSrgb(light_base, custom_grad, 0.45);
+      Check(zan::EvaluateForcedOpaqueCompactBackdropArgb(
+                tr_custom, 0.9, 0.05, /*is_windows=*/true, false) == want_custom,
+            "Translucent Custom Space compact backdrop composites alpha over neutral base");
+
+      // Continuous across Space <-> Paper 0.998 -> 0.999 threshold.
+      const zan::FrameThemeSpec swipe_998 = zan::MakeFrameThemeSpec(
+          0x3A, 0x58, 0xC8, false, false, 0.0, {0x3A58C8}, true, 0.45 * 0.002, 0.998);
+      const uint32_t c_998 = zan::EvaluateForcedOpaqueCompactBackdropArgb(
+          swipe_998, 0.9, 0.05, /*is_windows=*/true, false);
+      Check(MaxRgbDiff(c_998, got_win_light) <= 1,
+            "Compact backdrop color stays continuous (<=1 RGB) across 0.998->Paper");
+
+      // Explicitly opaque theme passes through its exact gradient/solid color.
+      Check(zan::EvaluateForcedOpaqueCompactBackdropArgb(
+                opaque_paper, 0.9, 0.05, /*is_windows=*/true, /*empty_page=*/true) ==
+                zan::EvaluateFrameThemeGradientArgb(opaque_paper, 0.9, 0.05),
+            "Explicitly opaque theme does not apply translucent fallback or empty lift");
+    }
+  }
+
   std::cout << "FRAME_THEME_POLICY_TEST_PASS checks=" << g_checks << "\n";
   return 0;
 }

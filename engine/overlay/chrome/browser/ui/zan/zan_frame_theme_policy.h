@@ -46,6 +46,21 @@ inline constexpr uint8_t kCustomGrainPeakAlpha = 44;
 inline constexpr double kWinLightPaperTranslucentAlpha = 0.35;
 inline constexpr uint32_t kDarkPaperTranslucentScrimArgb = 0x66000000u;
 
+// Neutral opaque backdrop base colors used when a translucent Acrylic surface
+// is forced opaque (e.g. ZanCompactTopbarView / ZanBarCardCutout floating over
+// web ContentsWebView without reflowing the page). Because the bar must stay
+// strictly opaque (alpha == 1.0) and cannot pass through live desktop DWM
+// Acrylic directly, it lays down a neutral Win11 frosted base and composites
+// the same 35% light Paper tint / 40% dark scrim as the sidebar for a smooth
+// visual transition while keeping normal sidebar Acrylic unchanged.
+inline constexpr uint32_t kForcedOpaqueBackdropLightArgb = 0xFFEBEAE6u;
+inline constexpr uint32_t kForcedOpaqueBackdropDarkArgb = 0xFF202020u;
+
+inline constexpr uint32_t ResolveForcedOpaqueBackdropBaseArgb(
+    bool dark) noexcept {
+  return dark ? kForcedOpaqueBackdropDarkArgb : kForcedOpaqueBackdropLightArgb;
+}
+
 enum class TranslucentPaperPaintMode {
   kClear,
   kDarkScrim,
@@ -73,6 +88,7 @@ struct FrameThemeSpec {
   double alpha = 1.0;
   double paper_alpha = 0.0;
   bool empty_card = false;
+  bool translucent_surface_fallback = false;
 
   // Same white lift as shell_empty_card_fill in ntp_surface.pion.
   constexpr uint32_t EmptyCardLift() const {
@@ -84,13 +100,16 @@ struct FrameThemeSpec {
     return !paper && !dark && paper_alpha > 0.0001;
   }
   constexpr bool IsTextured() const noexcept {
-    return empty_card || paper || stop_count >= 2 || grain > 0.0001 || HasPaperOverlay();
+    return empty_card || translucent_surface_fallback || paper ||
+           stop_count >= 2 || grain > 0.0001 || HasPaperOverlay();
   }
   constexpr bool HasGradient() const noexcept { return paper || stop_count >= 2; }
   constexpr bool HasCustomGrain() const noexcept { return !paper && grain > 0.0001; }
   constexpr bool operator==(const FrameThemeSpec& o) const noexcept {
     const double d_pa = paper_alpha - o.paper_alpha;
-    return empty_card == o.empty_card && solid_argb == o.solid_argb && stops == o.stops &&
+    return empty_card == o.empty_card &&
+           translucent_surface_fallback == o.translucent_surface_fallback &&
+           solid_argb == o.solid_argb && stops == o.stops &&
            stop_count == o.stop_count && paper == o.paper && dark == o.dark &&
            grain == o.grain && translucent == o.translucent &&
            alpha == o.alpha && (d_pa < 0.0 ? -d_pa : d_pa) < 1e-4;
@@ -162,14 +181,45 @@ inline constexpr double ResolveTranslucentPaperOverlayAlpha(
   return kWinLightPaperTranslucentAlpha * Clamp01(spec.paper_alpha);
 }
 
-// Opacity of the Paper gradient + grain overlay on an opaque surface that
-// forced `translucent = false` (e.g. ZanCompactTopbarView and ZanBarCardCutout)
-// during a light translucent Space<->Paper swipe: blends smoothly over the
-// already-opaque custom fill so crossing 0.999 / 0.001 stays continuous with
-// final pixel alpha strictly 1.0.
+// Whether to paint the Paper grain noise overlay. Translucent surfaces and
+// forced-opaque fallbacks converted from translucent Acrylic never paint Paper
+// grain so they match the smooth frosted sidebar without coarse speckles.
+inline constexpr bool ShouldPaintPaperGrain(const FrameThemeSpec& spec) noexcept {
+  if (spec.IsTranslucent() || spec.translucent_surface_fallback) {
+    return false;
+  }
+  return spec.paper || spec.HasPaperOverlay();
+}
+
+// Opacity of the Windows light-mode Paper gradient tint overlaid on a
+// forced-opaque fallback surface (e.g. ZanCompactTopbarView / ZanBarCardCutout)
+// converted from translucent Acrylic: matches ResolveTranslucentPaperOverlayAlpha
+// (0.35 on pure Paper, 0.35 * paper_alpha during Space<->Paper crossfades) so
+// the compact bar avoids 100%-saturated Paper tint and keeps Space<->Paper
+// threshold crossings (0.999 / 0.001) continuous.
+inline constexpr double ResolveForcedOpaquePaperOverlayAlpha(
+    const FrameThemeSpec& spec,
+    bool is_windows) noexcept {
+  if (!is_windows || spec.IsTranslucent() ||
+      !spec.translucent_surface_fallback || spec.dark) {
+    return 0.0;
+  }
+  if (spec.paper) {
+    return kWinLightPaperTranslucentAlpha;
+  }
+  if (!spec.HasPaperOverlay()) {
+    return 0.0;
+  }
+  return kWinLightPaperTranslucentAlpha * Clamp01(spec.paper_alpha);
+}
+
+// Opacity of the Paper gradient + grain overlay on an explicitly opaque
+// surface (not a translucent_surface_fallback) during a light Space<->Paper
+// swipe: blends smoothly over the opaque custom fill.
 inline constexpr double ResolveOpaquePaperOverlayAlpha(
     const FrameThemeSpec& spec) noexcept {
-  if (spec.IsTranslucent() || !spec.HasPaperOverlay()) {
+  if (spec.IsTranslucent() || spec.translucent_surface_fallback ||
+      !spec.HasPaperOverlay()) {
     return 0.0;
   }
   return Clamp01(spec.paper_alpha);
@@ -303,6 +353,96 @@ inline uint32_t EvaluateFrameThemeGradientArgb(
     c = MixArgbSrgb(c, spec.stops[1], SmoothFadeCurve(ny));
   }
   return c;
+}
+
+// Evaluates the final strictly-opaque (0xFF......) color painted by the
+// forced-opaque compact topbar at normalized window coordinates (nx, ny),
+// matching PaintZanFrameTheme's exact compositing order for both translucent
+// fallback surfaces (neutral backdrop base + 0.35 light Paper tint / 40% dark
+// scrim / custom alpha + optional empty-page lift) and explicitly opaque
+// themes. Used by caption-button contrast sampling so glyph contrast tracks
+// the actual painted compact header pixels.
+inline uint32_t EvaluateForcedOpaqueCompactBackdropArgb(
+    const FrameThemeSpec& spec,
+    double nx,
+    double ny,
+    bool is_windows,
+    bool empty_page = false) noexcept {
+  const bool uses_fallback =
+      spec.IsTranslucent() || spec.translucent_surface_fallback;
+  uint32_t color = 0xFF000000u;
+
+  if (uses_fallback) {
+    FrameThemeSpec eff = spec;
+    eff.translucent_surface_fallback = true;
+    eff.translucent = false;
+
+    color = ResolveForcedOpaqueBackdropBaseArgb(eff.dark);
+    if (eff.paper) {
+      switch (ResolveTranslucentPaperPaintMode(eff.dark, is_windows)) {
+        case TranslucentPaperPaintMode::kClear:
+          break;
+        case TranslucentPaperPaintMode::kDarkScrim:
+          color = MixArgbSrgb(
+              color, 0xFF000000u,
+              static_cast<double>(ArgbA(kDarkPaperTranslucentScrimArgb)) /
+                  255.0);
+          break;
+        case TranslucentPaperPaintMode::kPaperGradient: {
+          const double overlay_alpha =
+              ResolveForcedOpaquePaperOverlayAlpha(eff, is_windows);
+          if (overlay_alpha > 0.0) {
+            const uint32_t paper_rgb =
+                EvaluateFrameThemeGradientArgb(eff, nx, ny);
+            color = MixArgbSrgb(color, paper_rgb, overlay_alpha);
+          }
+          break;
+        }
+      }
+    } else {
+      const double base_alpha = Clamp01(eff.alpha);
+      if (base_alpha > 0.0) {
+        const uint32_t fill_rgb =
+            eff.HasGradient() ? EvaluateFrameThemeGradientArgb(eff, nx, ny)
+                              : eff.solid_argb;
+        color = MixArgbSrgb(color, fill_rgb, base_alpha);
+      }
+      const double overlay_alpha =
+          ResolveForcedOpaquePaperOverlayAlpha(eff, is_windows);
+      if (overlay_alpha > 0.0) {
+        FrameThemeSpec light_paper = MakeSolidFrameTheme(color);
+        light_paper.paper = true;
+        light_paper.dark = false;
+        const uint32_t paper_rgb =
+            EvaluateFrameThemeGradientArgb(light_paper, nx, ny);
+        color = MixArgbSrgb(color, paper_rgb, overlay_alpha);
+      }
+    }
+    if (empty_page || eff.empty_card) {
+      color = MixArgbSrgb(
+          color, 0xFFFFFFFFu,
+          static_cast<double>(ArgbA(eff.EmptyCardLift())) / 255.0);
+    }
+    return color;
+  }
+
+  color = spec.HasGradient() ? EvaluateFrameThemeGradientArgb(spec, nx, ny)
+                             : spec.solid_argb;
+  const double opaque_overlay = ResolveOpaquePaperOverlayAlpha(spec);
+  if (opaque_overlay > 0.0) {
+    FrameThemeSpec light_paper = MakeSolidFrameTheme(color);
+    light_paper.paper = true;
+    light_paper.dark = false;
+    const uint32_t paper_rgb =
+        EvaluateFrameThemeGradientArgb(light_paper, nx, ny);
+    color = MixArgbSrgb(color, paper_rgb, opaque_overlay);
+  }
+  if (spec.empty_card) {
+    color = MixArgbSrgb(
+        color, 0xFFFFFFFFu,
+        static_cast<double>(ArgbA(spec.EmptyCardLift())) / 255.0);
+  }
+  return color;
 }
 
 inline std::vector<uint32_t> RenderFrameThemeGradientArgb(
