@@ -319,7 +319,7 @@ try {
     console.log(`Building ZANSFX02 native GPU installer (${path.basename(exeOut)}) ...`);
     // Signs the uninstaller and the UI it packs, then the installer, and reads the signed installer back.
     // The release installer is the per-machine one (%ProgramFiles%\Zan).
-    await packWinSfx({ src: payloadDir, version, outPath: exeOut, uiExe: sfxUiPath, scope: "machine", signer });
+    await packWinSfx({ src: payloadDir, version, outPath: exeOut, uiExe: sfxUiPath, scope: "machine", signer, packerExe: releaseTool });
     const exeSha = writeSha256(exeOut);
     console.log(`Packaged installer:    ${exeOut}`);
     console.log(`SHA-256:               ${exeSha}`);

@@ -211,12 +211,78 @@ jobs:
             fi
           fi
 
+  native-ui-offline:
+    name: Native UI Offline Tests (C++20 Sanitizers & Python)
+    needs: [resolve-version]
+    if: ${{ needs.resolve-version.outputs.reuse_run_id == '' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - name: Record job start
+        shell: bash
+        run: echo "JOB_START_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
+
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: Checkout pinned Invar and Pion std
+        env:
+          ZAN_ICONS: invar
+        run: bash ui/scripts/fetch-deps.sh
+
+      - name: Ensure the clang sanitizer runtime
+        run: |
+          set -euo pipefail
+          probe="$(mktemp -d)"
+          trap 'rm -rf "$probe"' EXIT
+          printf 'int main() { return 0; }\n' > "$probe/probe.cc"
+          if ! clang++ -std=c++20 -fsanitize=address,undefined "$probe/probe.cc" -o "$probe/probe" 2>/dev/null; then
+            major="$(clang++ -dumpversion | cut -d. -f1)"
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq --no-install-recommends "libclang-rt-${major}-dev"
+            clang++ -std=c++20 -fsanitize=address,undefined "$probe/probe.cc" -o "$probe/probe"
+          fi
+          "$probe/probe"
+
+      - name: Identify clang for the C++ test CAS
+        run: echo "CLANG_ID=$(clang++ --version | head -n 1 | tr -cs 'A-Za-z0-9._-' '-' | sed 's/-$//')" >> "$GITHUB_ENV"
+
+      - name: Restore Linux C++ test CAS
+        if: github.ref == 'refs/heads/main'
+        timeout-minutes: 2
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/zan-cpp-cas
+          key: zan-linux-cpp-cas-v1-${{ runner.arch }}-${{ env.CLANG_ID }}-${{ hashFiles('ui/scripts/**', 'engine/**', 'ui/packages/**', 'ui/deps.env') }}
+          restore-keys: |
+            zan-linux-cpp-cas-v1-${{ runner.arch }}-${{ env.CLANG_ID }}-
+
+      - name: Run the offline native UI gates (verify-native-ui.sh --offline-only)
+        env:
+          ZAN_CPP_CAS_DIR: ${{ runner.temp }}/zan-cpp-cas
+        run: bash ui/scripts/verify-native-ui.sh --offline-only
+
+      - name: Check 60s duration target
+        if: always()
+        shell: bash
+        run: |
+          if [[ "${JOB_START_EPOCH:-}" =~ ^[0-9]+$ ]]; then
+            ELAPSED=$(( $(date +%s) - JOB_START_EPOCH ))
+            echo "native-ui-offline took ${ELAPSED}s"
+            if [ "$ELAPSED" -gt 60 ]; then
+              echo "::warning title=CI duration > 60s::native-ui-offline took ${ELAPSED}s (target <= 60s)"
+            fi
+          fi
+
   macos-arm64:
     outputs:
       artifact_id: ${{ steps.candidate.outputs.artifact-id }}
       digest: ${{ steps.candidate.outputs.artifact-digest }}
     name: macOS arm64 (Native GPU UI + DMG + AFK Signing)
-    needs: [resolve-version, test-updater]
+    needs: [resolve-version, test-updater, native-ui-offline]
     if: ${{ needs.resolve-version.outputs.reuse_run_id == '' }}
     runs-on: macos-15
     # Every run of this workflow (a v* tag or a dispatch) signs and notarizes with the AFK Developer ID: the org CI
@@ -328,7 +394,9 @@ jobs:
           for pack in ui/deps/icon_pack installer/deps/icon_pack; do
             grep -q '"central"' "$pack/src/pack.pion" || { echo "$pack is not Central Icons" >&2; exit 1; }
           done
-          bash ui/scripts/verify-native-ui.sh
+          # The offline runner has no PIONC, so keep the real updater CLI check here.
+          PION_SRC="$PWD/ui/deps/pion" python3 ui/scripts/updater_wire_parity_test.py
+          bash ui/scripts/verify-native-ui.sh --macos-only
 
       - name: Import AFK Developer ID signing keychain
         timeout-minutes: 3
@@ -465,7 +533,7 @@ jobs:
       digest: ${{ steps.candidate.outputs.artifact-digest }}
       signed: ${{ steps.winsign.outputs.enabled }}
     name: Windows x64 (Native GPU UI + Installer + Portable Zip)
-    needs: [resolve-version, test-updater]
+    needs: [resolve-version, test-updater, native-ui-offline]
     if: ${{ needs.resolve-version.outputs.reuse_run_id == '' }}
     runs-on: windows-2022
     timeout-minutes: 25
@@ -790,14 +858,14 @@ jobs:
 
   publish-release:
     name: Tag & Publish R2 Incremental Feed
-    needs: [resolve-version, test-updater, macos-arm64, windows-x64, browser-mac, browser-win]
+    needs: [resolve-version, test-updater, native-ui-offline, macos-arm64, windows-x64, browser-mac, browser-win]
     if: >-
       ${{ !failure() && !cancelled() &&
       needs.resolve-version.result == 'success' &&
       ((github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) ||
        (github.event_name == 'workflow_dispatch' && inputs.publish_release == true)) &&
       ((needs.resolve-version.outputs.reuse_run_id != '') ||
-       (needs.test-updater.result == 'success' && needs.macos-arm64.result == 'success' && needs.windows-x64.result == 'success' &&
+       (needs.test-updater.result == 'success' && needs.native-ui-offline.result == 'success' && needs.macos-arm64.result == 'success' && needs.windows-x64.result == 'success' &&
         needs.browser-mac.result == 'success' && needs.browser-win.result == 'success')) }}
     concurrency:
       group: zan-r2-release-feed

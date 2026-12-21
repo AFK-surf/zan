@@ -1144,6 +1144,25 @@ class NativeCI(unittest.TestCase):
             out.append(line)
         return "".join(out)
 
+    def test_release_native_ui_gates(self):
+        workflow = (SCRIPTS.parents[1] / ".github/workflows/release.yml").read_text(encoding="utf-8")
+        offline = self._extract_job_block(workflow, "native-ui-offline")
+        self.assertIn("needs: [resolve-version]", offline)
+        self.assertIn("needs.resolve-version.outputs.reuse_run_id == ''", offline)
+        self.assertIn("runs-on: ubuntu-latest", offline)
+        self.assertIn("run: bash ui/scripts/verify-native-ui.sh --offline-only", offline)
+        self.assertIn("ZAN_CPP_CAS_DIR:", offline)
+        self.assertIn("uses: actions/cache/restore@", offline)
+        self.assertNotRegex(offline, r"uses: actions/cache(?:/save)?@")
+        for name in ("macos-arm64", "windows-x64", "publish-release"):
+            self.assertRegex(self._extract_job_block(workflow, name), r"needs: \[[^\]]*\bnative-ui-offline\b")
+        mac = self._extract_job_block(workflow, "macos-arm64")
+        self.assertIn('PION_SRC="$PWD/ui/deps/pion" python3 ui/scripts/updater_wire_parity_test.py', mac)
+        self.assertIn("bash ui/scripts/verify-native-ui.sh --macos-only", mac)
+        publish = self._extract_job_block(workflow, "publish-release")
+        self.assertIn("needs.resolve-version.outputs.reuse_run_id != ''", publish)
+        self.assertIn("needs.native-ui-offline.result == 'success'", publish)
+
     def test_windows_pion_toolchain_cache_includes_std(self):
         action = SCRIPTS.parents[1] / ".github/actions/setup-win-pion/action.yml"
         steps = action.read_text(encoding="utf-8").split("    - name: ")
