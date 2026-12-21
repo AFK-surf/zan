@@ -92,6 +92,9 @@ pub struct ShellHostHooks {
   pub on_downloads_activity : Option[() -> Unit]
   ///| Called with `true` when interactive sidebar/split divider drag starts and `false` on release.
   pub on_interactive_resize : Option[(Bool) -> Unit]
+  pub row_session : Option[(String) -> String]
+  ///| Current session id to (stable row id, pinned, away from the recorded URL).
+  pub tab_row_info : Option[(String) -> (String, Bool, Bool)]
   ///| Tab id whose active card should snap to 1.0 immediately (e.g. successor after closing the active tab).
   pub active_tab_snap_id : Option[() -> String]
   ///| The window's multi-selection of tab rows (Cmd/Ctrl and Shift clicks). Without it a click with them shows the
@@ -165,6 +168,8 @@ pub fn ShellHostHooks::empty() -> ShellHostHooks {
     on_downloads_activity: None,
     on_interactive_resize: None,
     pane_loading: None,
+    row_session: None,
+    tab_row_info: None,
     active_tab_snap_id: None,
     tab_selection: None,
     sidebar_takeover: None,
@@ -3174,6 +3179,55 @@ pub fn shell_audio_shown(v : view::View, state : () -> (String, Bool, Bool, Bool
   signals::computed(fn(_prev) -> Bool { heard.get() || state().2 })
 }
 
+struct SidebarRows {
+  raw : Array[String]
+  keys : Array[String]
+  pins : Map[String, Bool]
+  previous : Map[String, Bool]
+}
+
+fn tab_row_info(hooks : Option[ShellHostHooks], id : String) -> (String, Bool, Bool) {
+  if hooks is Some(h) && h.tab_row_info is Some(info) { return info(id) }
+  (id, false, false)
+}
+
+fn tab_close_lines(ink : Int64, center : Double, cross : Double) -> Array[paint::Line] {
+  let unit = center / 12.0
+  let x = (6.0 - 0.6966991411 * cross) * unit
+  let y = 5.3033008589 * cross * unit
+  let width = if center == 12.0 { 1.5 } else { 1.4 }
+  if cross <= 0.001 {
+    return [paint::line([(center - x, center), (center + x, center)], width~, color=ink)]
+  }
+  [
+    paint::line([(center - x, center - y), (center + x, center + y)], width~, color=ink),
+    paint::line([(center + x, center - y), (center - x, center + y)], width~, color=ink),
+  ]
+}
+
+fn tab_keeps_pin(t : ShellTabItem, active : () -> Bool, hooks : Option[ShellHostHooks]) -> Bool {
+  t.pinned && !t.discarded && !t.unloaded && (active() || tab_row_info(hooks, t.id).2)
+}
+
+fn tab_close_cross(face : view::View, item : () -> ShellTabItem, active : () -> Bool, hooks : Option[ShellHostHooks]) -> () -> Double {
+  let state = fn() -> (String, Double) {
+    let t = item()
+    (tab_row_info(hooks, t.id).0, if tab_keeps_pin(t, active, hooks) { 0.0 } else { 1.0 })
+  }
+  let (key, value) = signals::untracked(state)
+  let bound = signals::ref_new(key)
+  let way = motion::NodeWay::new(value)
+  face.reacts(state, fn(next) {
+    if next.0 != bound.v || ui::reduced_motion() {
+      bound.v = next.0
+      way.put(next.1)
+    } else {
+      shell_go(way, face, next.1, 140.0, ease=motion::cubic_bezier(0.52, 0.0, 0.48, 1.0))
+    }
+  }, at_start=false)
+  fn() { way.shown(face) }
+}
+
 fn build_tab_row_by(
   parent : view::View,
   item_by : () -> ShellTabItem,
@@ -3190,7 +3244,6 @@ fn build_tab_row_by(
   let row_active_flag_c = signals::computed(fn(_prev) -> Bool { item_by().active })
   let row_url_c = signals::computed(fn(_prev) -> String { item_by().url })
   let row_loading_c = signals::computed(fn(_prev) -> Bool { item_by().loading })
-  let row_pinned_c = signals::computed(fn(_prev) -> Bool { item_by().pinned })
   let row_unloaded_c = signals::computed(fn(_prev) -> Bool { item_by().unloaded })
   let row_discarded_c = signals::computed(fn(_prev) -> Bool { item_by().discarded })
   let is_active = fn() -> Bool {
@@ -3270,6 +3323,13 @@ fn build_tab_row_by(
     let sel_t = shell_fade(slot, in_selection, duration_ms=MO_KEY_MS)
     let home = motion::NodeWay::new(0.0)
     let home_from = view::ref_new((0.0, 0.0))
+    let recoil = motion::NodeWay::new(0.0)
+    let inset = fn() -> Double {
+      let progress = recoil.shown(slot)
+      if progress <= 0.0 { return 0.0 }
+      let (_, _, width, _) = slot.laid_window_now()
+      (width - lead) * 0.045 * progress
+    }
     let split_t = motion::NodeWay::new(0.0)
     let split_right = motion::NodeWay::new(0.0)
     let wash_v : signals::Ref[Option[view::View]] = view::ref_new(None)
@@ -3282,7 +3342,9 @@ fn build_tab_row_by(
       shell_go(home, slot, 0.0, MO_SETTLE_MS, ease=shell_ease_out())
       dr.settled_now.v.push(fn() { home.put(0.0) })
     }
+    let bound_row = signals::ref_new("")
     let sync_row_id = fn(next_id : String) -> Unit {
+      let key = signals::untracked(fn() { tab_row_info(hooks, next_id).0 })
       let prev = bound_id.v
       if prev != next_id {
         if prev != "" {
@@ -3298,17 +3360,20 @@ fn build_tab_row_by(
             dr.settlers.remove(prev)
             dr.row_leads.remove(prev)
           }
-          // Reset transient per-row motion state when a pooled slot is recycled to another tab.
-          home.put(0.0)
-          split_t.put(0.0)
-          split_right.put(0.0)
-          pressed.set(false)
-          if signals::untracked(fn() { slot.pointed() || slot.pointed_in() }) {
-            close_arm.arm_after_paint(slot, close_id)
-          } else {
-            close_arm.disarm()
+          if bound_row.v != key {
+            recoil.put(0.0)
+            home.put(0.0)
+            split_t.put(0.0)
+            split_right.put(0.0)
+            pressed.set(false)
+            if signals::untracked(fn() { slot.pointed() || slot.pointed_in() }) {
+              close_arm.arm_after_paint(slot, close_id)
+            } else {
+              close_arm.disarm()
+            }
           }
         }
+        bound_row.v = key
         bound_id.v = next_id
         if next_id != "" {
           dr.rows.set(next_id, slot)
@@ -3322,7 +3387,13 @@ fn build_tab_row_by(
     }
     sync_row_id(item_untracked().id)
     slot.reacts(fn() { row_id_c.get() }, sync_row_id, at_start=false)
-    let close = fn() -> Unit { emit(ShellIntent::CloseTab(item_untracked().id)) }
+    let close = fn() -> Unit {
+      let t = item_untracked()
+      if !ui::reduced_motion() && signals::untracked(fn() { tab_keeps_pin(t, is_active, hooks) }) {
+        recoil.go_from(slot, 1.0, 0.0, motion::tween_to(duration=245.0, ease=fn(x) { x }))
+      }
+      emit(ShellIntent::CloseTab(t.id))
+    }
     tab_close_rows.v.push((fn() { item_untracked().id }, slot, close))
     let _ = slot.owns(fn() {
       close_arm.disarm()
@@ -3502,7 +3573,8 @@ fn build_tab_row_by(
     let split_insets = fn() -> (Double, Double, Double) {
       let t = split_t.shown(slot)
       if t <= 0.0001 {
-        return (0.0, 0.0, 0.0)
+        let dx = inset()
+        return (dx, dx, 0.0)
       }
       let (_, _, sw, _) = slot.laid_window_now()
       let full_w = if sw > lead { sw - lead } else { 0.0 }
@@ -3794,8 +3866,7 @@ fn build_tab_row_by(
           .padding(view::Live::Is((SP_0, SP_0, SP_4, SP_0)))
           .center()
           let _ = cb.box(fn(face : view::View) -> Unit {
-            // Zen's X: two 15pt strokes, 1.5pt, crossed at 45 degrees; a pinned tab's is one 12pt bar (its reset).
-            // The wash is 10% of the ink on hover, 20% held, never a warning color.
+            let cross = tab_close_cross(face, item_by, is_active, hooks)
             let _ = face
             .width(view::Live::Is(Some(SP_24)))
             .height(view::Live::Is(Some(SP_24)))
@@ -3805,17 +3876,8 @@ fn build_tab_row_by(
             .ground(view::Live::By(fn() {
               lg::alpha(shell_frame_ink(model.dark()), 0.10 * face_t() + 0.10 * down_t())
             }))
-            .lines(view::Live::By(fn() {
-              // Hover close glyph (1.5pt crossed X, 15pt strokes at 45 degrees, shown whole with no enter animation):
-              // unloads live pinned tabs via CloseTab policy; Reset Pinned Tab lives in the pinned context menu.
-              let _ = row_pinned_c.get()
-              let ink = shell_frame_ink(model.dark())
-              let half_arm = 5.303300858899107
-              [
-                paint::line([(12.0 - half_arm, 12.0 - half_arm), (12.0 + half_arm, 12.0 + half_arm)], width=1.5, color=ink),
-                paint::line([(12.0 + half_arm, 12.0 - half_arm), (12.0 - half_arm, 12.0 + half_arm)], width=1.5, color=ink),
-              ]
-            }))
+            .offset(view::Live::By(fn() { (0.0 - inset(), 0.0) }))
+            .lines(view::Live::By(fn() { tab_close_lines(shell_frame_ink(model.dark()), 12.0, cross()) }))
             shell_press(face, fn() { btn.pressed() })
             shell_focus_ring(face, fn() { btn.focus_shown() }, SP_6)
           })
@@ -4500,6 +4562,7 @@ fn build_split_tab_half(
           .height(view::Live::By(fn() { Some(height_by()) }))
           .center()
           let _ = cb.box(fn(face : view::View) -> Unit {
+            let cross = tab_close_cross(face, item_by, is_active, hooks)
             let _ = face
             .width(view::Live::Is(Some(SP_20)))
             .height(view::Live::Is(Some(SP_20)))
@@ -4509,14 +4572,7 @@ fn build_split_tab_half(
             .ground(view::Live::By(fn() {
               lg::alpha(shell_frame_ink(model.dark()), 0.10 * face_t() + 0.10 * down_t())
             }))
-            .lines(view::Live::By(fn() {
-              let ink = shell_frame_ink(model.dark())
-              let half_arm = 4.2
-              [
-                paint::line([(10.0 - half_arm, 10.0 - half_arm), (10.0 + half_arm, 10.0 + half_arm)], width=1.4, color=ink),
-                paint::line([(10.0 + half_arm, 10.0 - half_arm), (10.0 - half_arm, 10.0 + half_arm)], width=1.4, color=ink),
-              ]
-            }))
+            .lines(view::Live::By(fn() { tab_close_lines(shell_frame_ink(model.dark()), 10.0, cross()) }))
             shell_press(face, fn() { btn.pressed() })
             shell_focus_ring(face, fn() { btn.focus_shown() }, SHELL_ROW_R)
           })
@@ -6385,6 +6441,42 @@ fn build_sidebar_contents(
         5
       }
     }
+    // Only the virtual list uses tab handles. Drag, selection and every RPC use the current session IDs.
+    let translate_key = fn(k : String, translate : (String) -> String) -> String {
+      let shape = sidebar_row_shape(k)
+      if shape == 0 || shape == 1 {
+        let n = if shape == 0 { 2 } else { 3 }
+        return k.slice(0, n) + translate(k.slice(n, k.length()))
+      }
+      if shape == 6 || shape == 7 {
+        let n = if shape == 6 { 3 } else { 4 }
+        if split_pair_key_ids(k.slice(n, k.length())) is Some((a, b)) {
+          return k.slice(0, n) + translate(a) + "|" + translate(b)
+        }
+      }
+      k
+    }
+    let stable_key = fn(k : String) {
+      translate_key(k, fn(id) { signals::untracked(fn() { tab_row_info(hooks, id).0 }) })
+    }
+    let session_id = match hooks {
+      Some(h) => h.row_session.unwrap_or(fn(key) { key })
+      None => fn(key : String) { key }
+    }
+    let rows = signals::computed_by(fn(prev) -> SidebarRows {
+      let keys : Array[String] = []
+      let pins : Map[String, Bool] = Map::new()
+      let raw = sidebar_list_keys()
+      for k in raw {
+        let stable = stable_key(k)
+        keys.push(stable)
+        if k.starts_with("t:") && signals::untracked(fn() { tab_row_info(hooks, k.slice(2, k.length())).1 }) {
+          pins[stable] = true
+        }
+      }
+      let previous = match prev { Some(old) => old.pins, None => Map::new() }
+      SidebarRows::{ raw, keys, pins, previous }
+    }, same=fn(a, b) { a.raw == b.raw && a.keys == b.keys })
     let sidebar_row_reuses = fn(k : String) -> Bool {
       k != "__div__" && k != "__newtab__"
     }
@@ -6414,7 +6506,7 @@ fn build_sidebar_contents(
           if !visible_now {
             for key in signals::untracked(sidebar_list_keys) {
               if key_contains_tab(key, aid) {
-                list_place.bring(key, offset=0.0 - SP_8)
+                list_place.bring(stable_key(key), offset=0.0 - SP_8)
                 break
               }
             }
@@ -6505,7 +6597,12 @@ fn build_sidebar_contents(
       a.id == b.id && a.name == b.name && a.collapsed == b.collapsed && a.parent_id == b.parent_id
     }
     let blank_menu = match hooks { Some(h) => h.on_list_blank_menu, None => None }
-    let make_sidebar_row = fn(row_host : view::View, key_by : () -> String) -> Unit {
+    let make_sidebar_row = fn(row_host : view::View, stable_by : () -> String) -> Unit {
+      let current_key = signals::computed(fn(_prev) -> String {
+        let k = stable_by()
+        translate_key(k, session_id)
+      })
+      let key_by = fn() { current_key.get() }
       // (a row's menu is its own, or none: only the list's empty end opens the host's)
       if blank_menu is Some(_) { row_host.on_menu(fn(_m : view::Menu) -> Unit { () }) |> ignore }
       // Unified live-reorder transform offset on every list row (`t:*`, `ft:*`, `f:*`, `sp:*`, `fsp:*`,
@@ -6948,13 +7045,20 @@ fn build_sidebar_contents(
       let _ = vp
       .scrolls_reused(
         list_scroll,
-        sidebar_list_keys,
+        fn() { rows.get().keys },
         make_sidebar_row,
         // (a tab opening or closing, told as a transition (SidebarStore::apply_snapshot): its row's way the list's,
         // as Zen's, drawn whole over the room it opens or closes)
         uncut=fn(k) { let s = sidebar_row_shape(k); s == 0 || s == 6 },
         comes_way=fn(k) { let s = sidebar_row_shape(k); if s == 0 || s == 6 { Some((TAB_OPEN_MS, tab_open_ease)) } else { None } },
-        goes_way=fn(k) { let s = sidebar_row_shape(k); if s == 0 || s == 6 { Some((TAB_CLOSE_MS, tab_close_ease)) } else { None } },
+        goes_way=fn(k) {
+          let s = sidebar_row_shape(k)
+          if rows.get().previous.contains(k) {
+            Some((125.0, motion::cubic_bezier(0.25, 0.0, 0.25, 1.0)))
+          } else if s == 0 || s == 6 {
+            Some((TAB_CLOSE_MS, tab_close_ease))
+          } else { None }
+        },
         shape=sidebar_row_shape,
         reuses=sidebar_row_reuses,
         est=SHELL_ROW_SLOT_H,
@@ -6964,7 +7068,11 @@ fn build_sidebar_contents(
         slop=ui::touch_slop(),
         bar=sb_bar,
         place=list_place,
-        keep_alive=keep_sidebar_rows,
+        keep_alive=fn() {
+          let keys : Array[String] = []
+          for k in keep_sidebar_rows() { keys.push(stable_key(k)) }
+          keys
+        },
         end_room=fn() { SP_6 },
       )
       .fill()

@@ -89,3 +89,37 @@ test "tab row on_layout bring: skips stale scroll when slot deactivates or rebin
   debug_assert(scroll_at() > 0.0, "active off-screen row scrolls into sight on layout (got \{scroll_at()})")
   t.dispose()
 }
+
+test "Arc close draws one translucent minus stroke and two opening scissor arms" {
+  for center in [10.0, 12.0] {
+    for cross in [0.0, 0.001, 0.002, 0.5, 1.0] {
+      let lines = tab_close_lines(0xFFFFFFE6L, center, cross)
+      debug_assert(lines.length() == (if cross <= 0.001 { 1 } else { 2 }), "stroke count at \{cross}")
+    }
+  }
+}
+
+test "Arc close snaps when a pooled face changes rows even mid-morph" {
+  let pin = ShellTabItem::{ ..bring_test_tab("a", true), pinned: true }
+  let other = bring_test_tab("b", false)
+  let item = signals::signal(pin)
+  let read : signals::Ref[() -> Double] = signals::ref_new(fn() { -1.0 })
+  let t = ui::Tester::tree(fn(root) {
+    read.v = tab_close_cross(root, fn() { item.get() }, fn() { item.get().active }, None)
+  }, w=40.0, h=40.0)
+  t.draw()
+  debug_assert((read.v)() == 0.0, "active pin")
+  item.set(other)
+  t.frame(ms=16.0)
+  debug_assert((read.v)() == 1.0, "pooled Today slot must show the complete cross on frame one")
+  item.set(pin)
+  t.frame(ms=16.0)
+  debug_assert((read.v)() == 0.0, "pooled active pin must immediately show minus")
+  item.set(ShellTabItem::{ ..pin, discarded: true })
+  t.frame(ms=50.0)
+  debug_assert((read.v)() > 0.0 && (read.v)() < 1.0, "same row morphs")
+  item.set(other)
+  t.frame(ms=16.0)
+  debug_assert((read.v)() == 1.0, "new row cancels even a same-target morph")
+  t.dispose()
+}

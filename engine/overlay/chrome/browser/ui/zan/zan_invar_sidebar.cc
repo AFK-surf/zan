@@ -3434,6 +3434,23 @@ void ZanInvarSidebar::OnTabStripModelChanged(
       }
       SyncSpaceToActivatedTab(active, tab_strip_model, selection.new_contents);
     }
+    content::WebContents* activated = selection.new_contents;
+    auto* placement = FindTabPlacement(
+        ProfileIdFor(Profile::FromBrowserContext(activated->GetBrowserContext())),
+        sessions::SessionTabHelper::IdForTab(activated).id());
+    if (placement && ConsumePinnedWakeReset(placement->reset_from_url,
+                                            activated->GetVisibleURL().spec())) {
+      const GURL target(placement->pinned_url);
+      if (target.is_valid() && target.SchemeIsHTTPOrHTTPS() &&
+          target != activated->GetVisibleURL()) {
+        activated->GetController().LoadURL(
+            target, content::Referrer(), ui::PAGE_TRANSITION_AUTO_BOOKMARK,
+            std::string());
+        if (!weak_self) {
+          return;
+        }
+      }
+    }
     if (!IsEmptyPlaceholderTab(selection.new_contents) && tab_strip_model) {
       std::vector<base::WeakPtr<content::WebContents>> placeholder_wcs;
       for (int i = 0; i < tab_strip_model->count(); ++i) {
@@ -4159,12 +4176,9 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
     content::WebContents* wc = model->GetWebContentsAt(*idx);
     const int tab_id = *id;
     std::string recorded_url;
-    const std::string pid = GetActiveProfileId();
-    if (auto p_it = tab_placements_by_profile_.find(pid);
-        p_it != tab_placements_by_profile_.end()) {
-      if (auto pit = p_it->second.find(tab_id); pit != p_it->second.end()) {
-        recorded_url = pit->second.pinned_url;
-      }
+    if (auto* placement = FindTabPlacement(GetActiveProfileId(), tab_id)) {
+      placement->reset_from_url.clear();
+      recorded_url = placement->pinned_url;
     }
     const std::string current_url =
         wc ? wc->GetVisibleURL().spec() : std::string();
@@ -8228,6 +8242,10 @@ base::DictValue ZanInvarSidebar::BuildSnapshot() const {
         const bool in_split = split_id.has_value();
         base::DictValue entry;
         entry.Set("id", tab_id);
+        // The tab survives a discard even when its WebContents session ID changes.
+        if (auto* tab = model->GetTabAtIndex(i)) {
+          entry.Set("rowKey", static_cast<int>(tab->GetHandle().raw_value()));
+        }
         entry.Set("title", base::UTF16ToUTF8(wc->GetTitle()));
         const std::string url = wc->GetVisibleURL().spec();
         entry.Set("url", url);
@@ -8427,6 +8445,17 @@ void ZanInvarSidebar::DetachSurface() {
   composed_.reset();
 }
 
+ZanInvarSidebar::TabPlacement* ZanInvarSidebar::FindTabPlacement(
+    const std::string& profile_id,
+    int tab_id) {
+  auto profile = tab_placements_by_profile_.find(profile_id);
+  if (profile == tab_placements_by_profile_.end()) {
+    return nullptr;
+  }
+  auto tab = profile->second.find(tab_id);
+  return tab == profile->second.end() ? nullptr : &tab->second;
+}
+
 void ZanInvarSidebar::SyncPinnedUrlForTab(TabStripModel* model, int index) {
   if (!model || index < 0 || index >= model->count()) {
     return;
@@ -8460,8 +8489,10 @@ void ZanInvarSidebar::SyncPinnedUrlForTab(TabStripModel* model, int index) {
     }
     SaveSessionTab(wc);
   } else if (auto it = placements.find(tab_id);
-             it != placements.end() && !it->second.pinned_url.empty()) {
+             it != placements.end() && (!it->second.pinned_url.empty() ||
+                                        !it->second.reset_from_url.empty())) {
     it->second.pinned_url.clear();
+    it->second.reset_from_url.clear();
     SaveSessionTab(wc);
   }
 }
@@ -8694,16 +8725,41 @@ bool ZanInvarSidebar::HandleCloseTabWithPolicy(
     return false;
   }
   const int tab_id = sessions::SessionTabHelper::IdForTab(wc).id();
-  const bool is_essential =
-      IsTabBoundToEssential(GetActiveProfileId(), tab_id);
+  const std::string pid = GetActiveProfileId();
+  const bool is_essential = IsTabBoundToEssential(pid, tab_id);
+  const bool pinned = model->IsTabPinned(index);
+  bool away_from_pin = false;
+  if (pinned && trigger == PinnedCloseTrigger::kSidebarRowClose) {
+    if (const auto* placement = FindTabPlacement(pid, tab_id)) {
+      const std::string& url = placement->pinned_url;
+      away_from_pin = !url.empty() && url != wc->GetVisibleURL().spec();
+    }
+  }
   const PinnedTabCloseAction action = DecideEssentialCloseAction(
-      is_essential, model->IsTabPinned(index), IsTabDiscarded(wc), trigger);
+      is_essential, pinned, IsTabDiscarded(wc), trigger,
+      index == model->active_index(), away_from_pin);
   switch (action) {
     case PinnedTabCloseAction::kCloseTab:
       CloseTabForUser(model, index);
       return true;
-    case PinnedTabCloseAction::kUnloadAndSwitch:
-      return UnloadTabAtIndex(active_browser, model, index);
+    case PinnedTabCloseAction::kUnloadAndSwitch: {
+      if (!ResetOnPinnedWake(trigger, is_essential, away_from_pin)) {
+        return UnloadTabAtIndex(active_browser, model, index);
+      }
+      // Discard copies the child navigation. Loading the pin now would wake it.
+      auto self = weak_factory_.GetWeakPtr();
+      auto handle = model->GetTabAtIndex(index)->GetHandle();
+      std::string from_url = wc->GetVisibleURL().spec();
+      const bool ok = UnloadTabAtIndex(active_browser, model, index);
+      if (ok && self && handle.Get()) {
+        const int id =
+            sessions::SessionTabHelper::IdForTab(handle.Get()->GetContents()).id();
+        if (auto* placement = self->FindTabPlacement(pid, id)) {
+          placement->reset_from_url = std::move(from_url);
+        }
+      }
+      return ok;
+    }
     case PinnedTabCloseAction::kSwitchOrNoop: {
       if (index == model->active_index()) {
         const auto candidates = BuildUnloadCandidates(model, index);

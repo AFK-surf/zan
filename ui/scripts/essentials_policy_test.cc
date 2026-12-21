@@ -74,6 +74,13 @@ int main() {
                                     PinnedCloseTrigger::kShortcut) ==
          PinnedTabCloseAction::kCloseTab);
 
+  assert(DecideEssentialCloseAction(true, true, true,
+                                    PinnedCloseTrigger::kSidebarRowClose) ==
+         PinnedTabCloseAction::kSwitchOrNoop);
+  assert(DecideEssentialCloseAction(false, true, false,
+                                    PinnedCloseTrigger::kSidebarRowClose) ==
+         PinnedTabCloseAction::kCloseTab);
+
   // 6. Reset Essential execution guard.
   assert(!ShouldExecuteResetEssential("https://a.test/", false, "", false));
   assert(!ShouldExecuteResetEssential("javascript:alert(1)", true,

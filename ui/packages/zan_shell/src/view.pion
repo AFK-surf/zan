@@ -2388,6 +2388,19 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
       store.space_edit.place.get() == "sidebar"
     }),
     tab_selection: Some(store.tab_selection),
+    row_session: Some(fn(key) {
+      if zan_parse_int_opt(key) is Some(n) && n < -1 && store.row_sessions.get(-1 - n) is Some(sig) {
+        return sig.get().to_string()
+      }
+      key
+    }),
+    tab_row_info: Some(fn(id) {
+      if zan_parse_int_opt(id) is Some(tid) && store.tab_signals.get(tid) is Some(sig) {
+        let t = sig.get()
+        return (t.row_id().to_string(), t.pinned, t.pinned_url != "" && t.pinned_url != t.url)
+      }
+      (id, false, false)
+    }),
     active_tab_snap_id: Some(fn() {
       let id = store.snap_active_tab_id.v
       if id >= 0 { id.to_string() } else { "" }

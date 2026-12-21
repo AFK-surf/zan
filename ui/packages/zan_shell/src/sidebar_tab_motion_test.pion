@@ -565,3 +565,139 @@ test "shell motion responsiveness: pure-transform press (65ms) and release (120m
     t.dispose()
   })
 }
+
+fn tm_pin(id : Int, away~ : Bool = false, asleep~ : Bool = false) -> TabItem {
+  let page = if away { "child" } else { "" }
+  parse_snapshot_json("{\"tabs\":[{\"id\":\{id},\"rowKey\":81,\"spaceId\":\"work\",\"title\":\"Mail\",\"pinned\":true,\"pinnedUrl\":\"https://mail.test/\",\"url\":\"https://mail.test/\{page}\",\"discarded\":\{asleep}}]}").tabs[0]
+}
+
+fn tm_close_span(t : ui::Tester, y : Double) -> Double {
+  for d in t.drawn() {
+    if d.w == 24.0 && d.x > 220.0 && (d.y + 12.0 - y).abs() < 1.0 && (d.lines.length() == 1 || d.lines.length() == 2) {
+      let p = d.lines[0].points
+      return (p[1].1 - p[0].1).abs()
+    }
+  }
+  -1.0
+}
+
+test "Arc pinned row: active and background child use minus, home and discarded use cross" {
+  with_zan_test_globals(fn() {
+    let store = SidebarStore::new(51, fn(_, _) { () }, fn(_, _, _, _) { () })
+    let other = tm_tab(3, "Other")
+    let first = TabItem::{ ..tm_pin(1), row_key: 1 }
+    debug_assert(first.row_id() != TabItem::empty(-1).row_id(), "first handle is not an empty row")
+    store.apply_snapshot(tm_snapshot([tm_pin(1), other]))
+    let t = tm_tree(store)
+    let r = t.get(view::Role::Button, label="Mail").rect
+    let y = r.1 + r.3 * 0.5
+    t.move_to(r.0 + r.2 - 14.0, y)
+    debug_assert(tm_close_span(t, y) == 0.0, "active minus \{tm_close_span(t, y)}")
+    for pin in [tm_pin(1), tm_pin(1, away=true), tm_pin(1, away=true, asleep=true)] {
+      store.apply_snapshot(tm_snapshot([pin, other], active=3))
+      t.run_for(250.0)
+      let span = tm_close_span(t, y)
+      debug_assert(if pin.discarded || pin.url == pin.pinned_url { span > 10.0 } else { span == 0.0 }, "background glyph \{span}")
+    }
+    t.dispose()
+  })
+}
+
+test "Arc pinned row: replacement keeps hover and geometry through recoil and scissors, second tap archives current id" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let store = SidebarStore::new(52, fn(m, p) { calls.push(m + ":" + p) }, fn(_, _, _, _) { () })
+    let next = TabItem::{ ..tm_tab(2, "Next pin"), pinned: true }
+    let today = tm_tab(3, "Today row")
+    let before = tm_snapshot([tm_pin(1), next, today])
+    let after = tm_snapshot([tm_pin(9, asleep=true), next, today], active=3)
+    debug_assert(!snapshot_tabs_come_or_go(true, before, after), "replacement is neither open nor close")
+    store.apply_snapshot(before)
+    let t = tm_tree(store)
+    let r = t.get(view::Role::Button, label="Mail").rect
+    let (x, y) = (r.0 + r.2 - 14.0, r.1 + r.3 * 0.5)
+    t.move_to(x, y)
+    let button = t.get(view::Role::Button, label="Close Mail").id
+    let start = t.drawn_of("Mail").unwrap_or((-1.0, -1.0))
+    let below = tm_y(t, "Next pin")
+    let foot = tm_y(t, "Today row")
+    t.tap_once(x, y)
+    debug_assert(calls.contains("closeTab:{\"id\":1}"), "minus RPC")
+    store.apply_snapshot(after)
+    let mut last = 20.0
+    let mut scissors = false
+    for i in 0..<15 {
+      t.frame(ms=1000.0 / 60.0)
+      debug_assert(t.get(view::Role::Button, label="Close Mail").id == button, "same button frame \{i}")
+      let at = t.drawn_of("Mail").unwrap_or((-1.0, -1.0))
+      debug_assert(tm_alpha(t, "Mail") == 1.0, "no fade on discard")
+      let dx = at.0 - start.0
+      debug_assert(at.1 == start.1 && tm_y(t, "Next pin") == below && tm_y(t, "Today row") == foot, "no vertical motion")
+      debug_assert(dx <= last + 0.1 && dx >= -0.1 && (i > 0 || dx > 8.0), "recoil frame \{i} dx \{dx}")
+      last = dx
+      let span = tm_close_span(t, y)
+      if span > 0.1 && span < 10.0 { scissors = true }
+    }
+    debug_assert(last < 0.5 && scissors && tm_close_span(t, y) > 10.0, "returns to cross")
+    t.tap_once(x, y)
+    debug_assert(calls.contains("closeTab:{\"id\":9}"), "cross uses replacement id")
+    t.dispose()
+  })
+}
+
+test "Arc pinned row: archive brings next pin and Today up together under stationary pointer" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let store = SidebarStore::new(53, fn(m, p) { calls.push(m + ":" + p) }, fn(_, _, _, _) { () })
+    let next = TabItem::{ ..tm_tab(2, "Next pin"), pinned: true }
+    let today = tm_tab(3, "Today row")
+    store.apply_snapshot(tm_snapshot([tm_pin(1), next, today], active=3))
+    let t = tm_tree(store)
+    let r = t.get(view::Role::Button, label="Mail").rect
+    let (x, y) = (r.0 + r.2 - 14.0, r.1 + r.3 * 0.5)
+    t.move_to(x, y)
+    let below = tm_y(t, "Next pin")
+    let row = below - tm_y(t, "Mail")
+    let foot = tm_y(t, "Today row")
+    t.tap_once(x, y)
+    store.apply_snapshot(tm_snapshot([next, today], active=3))
+    let mut last = 0.0
+    for i in 0..<10 {
+      t.frame(ms=16.0)
+      let dy = below - tm_y(t, "Next pin")
+      debug_assert(dy >= last && dy <= row + 0.5 && (foot - tm_y(t, "Today row") - dy).abs() < 1.0, "together frame \{i}: \{dy}")
+      if i == 0 { debug_assert(dy > 0.0 && dy < row && t.drawn_of("Mail") is Some(_), "first frame") }
+      last = dy
+    }
+    debug_assert((last - row).abs() < 0.5, "settled after 160ms \{last} of \{row}")
+    t.tap_once(x, y)
+    debug_assert(calls.contains("closeTab:{\"id\":2}"), "stationary consecutive archive")
+    t.dispose()
+  })
+}
+
+test "Arc pinned row: background child survives discard and wake under a stationary pointer" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let store = SidebarStore::new(54, fn(m, p) { calls.push(m + ":" + p) }, fn(_, _, _, _) { () })
+    let today = tm_tab(3, "Today row")
+    store.apply_snapshot(tm_snapshot([tm_pin(1, away=true), today], active=3))
+    let t = tm_tree(store)
+    let r = t.get(view::Role::Button, label="Mail").rect
+    let (x, y) = (r.0 + r.2 - 14.0, r.1 + r.3 * 0.5)
+    t.move_to(x, y)
+    let button = t.get(view::Role::Button, label="Close Mail").id
+    let foot = tm_y(t, "Today row")
+    t.tap_once(x, y)
+    debug_assert(calls.contains("closeTab:{\"id\":1}"), "background close")
+    store.apply_snapshot(tm_snapshot([tm_pin(11, asleep=true), today], active=3))
+    t.run_for(250.0)
+    debug_assert(tm_close_span(t, y) > 10.0 && tm_y(t, "Today row") == foot, "asleep, no shift")
+    store.apply_snapshot(tm_snapshot([tm_pin(12), today], active=12))
+    t.run_for(250.0)
+    debug_assert(t.get(view::Role::Button, label="Close Mail").id == button && tm_close_span(t, y) == 0.0, "wake in place")
+    t.tap_once(x, y)
+    debug_assert(calls.contains("closeTab:{\"id\":12}"), "wake uses newest id")
+    t.dispose()
+  })
+}

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """C++20 offline test for ZanInvarSidebar PushSnapshot() splitId serialization."""
 
-from cpp_host_harness import ZAN_DIR, compile_and_run
+from cpp_host_harness import ZAN_DIR, compile_and_run, extract_braced
 from chromium_test_stubs import STD_INCLUDES
 
 SIDEBAR = ZAN_DIR / "zan_invar_sidebar.cc"
@@ -48,6 +48,16 @@ peek_loading_end = PEEK_SOURCE.index("\n}", peek_loading_start) + 2
 assert "NotifyStateChanged();" in PEEK_SOURCE[peek_loading_start:peek_loading_end], (
     "ZanPeekWidget::LoadingStateChanged must notify so Peek loading-UI transitions flush"
 )
+
+activation = extract_braced(SOURCE, "if (selection.active_tab_changed() && selection.new_contents)")
+active_only = extract_braced(activation, "if (BrowserWindowInterface* active = GetActiveBrowser();")
+assert "ConsumePinnedWakeReset(" in activation.replace(active_only, ""), (
+    "Activating a tab in an inactive window must also consume its pending reset"
+)
+reset = extract_braced(SOURCE, 'if (method == "resetPinnedTab")')
+assert reset.index("reset_from_url.clear()") < reset.index("ActivateTabAt(")
+unpin = extract_braced(SOURCE, "void ZanInvarSidebar::SyncPinnedUrlForTab(")
+assert "reset_from_url.clear()" in unpin.split("pinned_url.clear();")[1]
 
 # Extract the production per-tab serialization loop from PushSnapshot().
 loop_start = SOURCE.index("      const int active_index = model->active_index();")
@@ -154,9 +164,15 @@ bool CanGoBack(content::WebContents*) { return false; }
 }  // namespace chrome
 
 struct TabRow {
+  struct Handle {
+    int value;
+    int raw_value() const { return value; }
+  };
+  Handle GetHandle() const { return {handle}; }
   content::WebContents wc;
   bool pinned = false;
   std::optional<split_tabs::SplitTabId> split;
+  int handle = 0;
 };
 
 struct TabStripModel {
@@ -164,6 +180,7 @@ struct TabStripModel {
   int active = 0;
   int active_index() const { return active; }
   int count() const { return static_cast<int>(rows.size()); }
+  TabRow* GetTabAtIndex(int i) { return &rows[static_cast<size_t>(i)]; }
   content::WebContents* GetWebContentsAt(int i) { return &rows[static_cast<size_t>(i)].wc; }
   bool IsTabPinned(int i) const { return rows[static_cast<size_t>(i)].pinned; }
   std::optional<split_tabs::SplitTabId> GetSplitForTab(int i) const {
@@ -206,6 +223,7 @@ int main() {
   model_obj.rows.push_back({{102, "Right A", {"https://a2.example"}, true, true, {}}, false, split_tabs::SplitTabId("00112233445566778899AABBCCDDEEFF")});
   model_obj.rows.push_back({{103, "Left B", {"https://b1.example"}, false, false, {}}, false, split_tabs::SplitTabId("FFEEDDCCBBAA99887766554433221100")});
   model_obj.active = 1;
+  for (int i = 0; i < model_obj.count(); ++i) model_obj.GetTabAtIndex(i)->handle = 80 + i;
 
   TabStripModel* model = &model_obj;
   base::ListValue tabs;
@@ -229,6 +247,7 @@ int main() {
 """ + loop_snippet + r"""
 
   assert(tabs.items.size() == 4);
+  assert(tabs.items[1].FindInt("rowKey") == 81);
   assert(active_tab_id == 101);
   assert(split_active == true);
   (void)can_go_back;
@@ -271,6 +290,13 @@ int main() {
   assert(*tabs.items[3].FindString("splitId") == "FFEEDDCCBBAA99887766554433221100");
   assert(*tabs.items[3].FindString("splitId") != *tabs.items[1].FindString("splitId"));
 
+  model_obj.rows[1].wc.id = 301;
+  tabs.items.clear();
+  {
+""" + loop_snippet + r"""
+  }
+  assert(tabs.items[1].FindInt("id") == 301);
+  assert(tabs.items[1].FindInt("rowKey") == 81);
   std::cout << "SPLIT_TAB_SNAPSHOT_TEST_OK\n";
   return 0;
 }
