@@ -15,7 +15,7 @@ Exercises real signed R2 macOS Zan.app bundles and Ed25519-signed release feeds:
 """
 from __future__ import annotations
 
-import argparse, datetime, json, os, plistlib, secrets, shutil, signal, subprocess, sys, tempfile, time, urllib.request
+import argparse, ctypes, datetime, json, os, plistlib, secrets, shutil, signal, sqlite3, subprocess, sys, tempfile, time, urllib.parse, urllib.request
 from pathlib import Path
 from typing import Any, Callable
 
@@ -31,6 +31,10 @@ from adr010_real_upgrade_drill import (  # noqa: E402
 
 EXPECTED_TEAM_ID = "D9AAN3VJK8"
 EXPECTED_BUNDLE_ID = "surf.afk.zan"
+COOKIE_STORE_RELPATHS = (
+    "Default/Cookies",
+    "Default/Network/Cookies",
+)
 PERSISTENCE_VALUE_FIELDS = (
     "preferencesZanSeed",
     "preferencesZanSha256",
@@ -263,6 +267,186 @@ def read_preferences_zan_sha256(profile: Path) -> tuple[dict[str, Any], str]:
     return zan, canonical_json_sha256(zan)
 
 
+def _classify_enc_format(prefix: Any) -> str:
+    if prefix is None:
+        return "empty"
+    raw = prefix.encode("utf-8") if isinstance(prefix, str) else bytes(prefix)
+    if not raw:
+        return "empty"
+    if raw == b"v10":
+        return "v10"
+    if raw == b"v11":
+        return "v11"
+    return "unknown"
+
+
+def inspect_cookie_store(profile: Path) -> dict[str, Any]:
+    stores: dict[str, Any] = {}
+    for rel in COOKIE_STORE_RELPATHS:
+        p = profile / rel
+        entry: dict[str, Any] = {
+            "exists": p.is_file(),
+            "sizeBytes": 0,
+            "walExists": Path(f"{p}-wal").is_file(),
+            "journalExists": Path(f"{p}-journal").is_file(),
+            "rowCount": 0,
+            "rows": [],
+        }
+        if entry["exists"]:
+            try:
+                entry["sizeBytes"] = p.stat().st_size
+            except OSError:
+                pass
+            last_exc: Exception | None = None
+            for attempt in range(3):
+                conn: sqlite3.Connection | None = None
+                try:
+                    with tempfile.TemporaryDirectory(prefix="zan-cookie-inspect-") as snap_dir:
+                        snap_db = Path(snap_dir) / "Cookies"
+                        shutil.copy2(p, snap_db)
+                        for suffix in ("-wal", "-shm", "-journal"):
+                            side = Path(f"{p}{suffix}")
+                            if side.is_file():
+                                shutil.copy2(side, Path(f"{snap_db}{suffix}"))
+                        uri_path = urllib.parse.quote(str(snap_db), safe="/:")
+                        uri = f"file:{uri_path}?mode=ro"
+                        try:
+                            conn = sqlite3.connect(uri, uri=True, timeout=2.0)
+                            cur = conn.execute(
+                                "SELECT name, host_key, substr(encrypted_value, 1, 3), "
+                                "length(encrypted_value), length(value) FROM cookies ORDER BY name"
+                            )
+                            rows = [
+                                {
+                                    "name": str(r[0] or ""),
+                                    "hostKey": str(r[1] or ""),
+                                    "encFormat": _classify_enc_format(r[2]),
+                                    "encLen": int(r[3] or 0),
+                                    "plainLen": int(r[4] or 0),
+                                }
+                                for r in cur.fetchall()
+                            ]
+                            entry["rowCount"] = len(rows)
+                            entry["rows"] = rows
+                            last_exc = None
+                            break
+                        finally:
+                            if conn is not None:
+                                try:
+                                    conn.close()
+                                except Exception:
+                                    pass
+                                conn = None
+                except (sqlite3.Error, OSError) as exc:
+                    last_exc = exc
+                    if attempt < 2:
+                        time.sleep(0.1)
+            if last_exc is not None:
+                entry["error"] = f"{type(last_exc).__name__}: {last_exc}"
+        stores[rel] = entry
+
+    local_state_path = profile / "Local State"
+    local_state: dict[str, Any] = {
+        "exists": local_state_path.is_file(),
+        "osCryptKeys": [],
+    }
+    if local_state["exists"]:
+        try:
+            raw = json.loads(local_state_path.read_text(encoding="utf-8"))
+            if isinstance(raw, dict) and isinstance(raw.get("os_crypt"), dict):
+                local_state["osCryptKeys"] = sorted(str(k) for k in raw["os_crypt"].keys())
+        except (OSError, ValueError, TypeError) as exc:
+            local_state["error"] = f"{type(exc).__name__}: {exc}"
+
+    return {"stores": stores, "localState": local_state}
+
+
+def format_cookie_checkpoints_summary(checkpoints: dict[str, Any]) -> str:
+    parts: list[str] = []
+    for cp_name, snap in checkpoints.items():
+        if not isinstance(snap, dict):
+            continue
+        store_parts: list[str] = []
+        stores = snap.get("stores") if isinstance(snap.get("stores"), dict) else {}
+        for rel in COOKIE_STORE_RELPATHS:
+            st = stores.get(rel)
+            if not isinstance(st, dict):
+                continue
+            label = rel.removeprefix("Default/")
+            if not st.get("exists"):
+                store_parts.append(f"{label}=absent")
+                continue
+            flags = [f for f, k in (("wal", "walExists"), ("journal", "journalExists")) if st.get(k)]
+            flag_s = f",{'+'.join(flags)}" if flags else ""
+            if st.get("error"):
+                store_parts.append(f"{label}=err({st['error']},size={st.get('sizeBytes', 0)}{flag_s})")
+                continue
+            rows = st.get("rows") if isinstance(st.get("rows"), list) else []
+            row_s = ",".join(
+                f"{r.get('name', '')}:fmt={r.get('encFormat') or 'unknown'}/enc={r.get('encLen', 0)}/plain={r.get('plainLen', 0)}"
+                for r in rows
+                if isinstance(r, dict)
+            )
+            store_parts.append(f"{label}=rows:{st.get('rowCount', 0)},size:{st.get('sizeBytes', 0)}{flag_s}[{row_s}]")
+        ls = snap.get("localState") if isinstance(snap.get("localState"), dict) else {}
+        if ls.get("error"):
+            ls_s = f"os_crypt=err({ls['error']})"
+        elif ls.get("exists"):
+            ls_s = f"os_crypt={ls.get('osCryptKeys', [])}"
+        else:
+            ls_s = "os_crypt=absent"
+        parts.append(f"{cp_name}({'; '.join((*store_parts, ls_s))})")
+    return " | ".join(parts)
+
+
+def probe_keychain_status() -> dict[str, Any]:
+    if sys.platform != "darwin":
+        return {"supported": False, "platform": sys.platform}
+    try:
+        sec = ctypes.CDLL("/System/Library/Frameworks/Security.framework/Security")
+        get_status = sec.SecKeychainGetStatus
+        get_status.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32)]
+        get_status.restype = ctypes.c_int32
+        status = ctypes.c_uint32(0)
+        rc = int(get_status(None, ctypes.byref(status)))
+        return {
+            "supported": True,
+            "statusRc": rc,
+            "unlocked": rc == 0 and bool(status.value & 1),
+        }
+    except Exception as exc:
+        return {"supported": True, "error": f"{type(exc).__name__}: {exc}"}
+
+
+def _is_keychain_unlocked(keychain_info: dict[str, Any]) -> bool:
+    if not isinstance(keychain_info, dict):
+        return False
+    rc = keychain_info.get("statusRc")
+    unlocked = keychain_info.get("unlocked")
+    return type(rc) is int and rc == 0 and unlocked is True
+
+
+def resolve_keychain_mode(requested_mode: str, keychain_info: dict[str, Any]) -> str:
+    if requested_mode in ("real", "mock"):
+        return requested_mode
+    if requested_mode != "auto":
+        raise ValueError(f"unsupported keychain mode: {requested_mode!r}")
+    return "real" if _is_keychain_unlocked(keychain_info) else "mock"
+
+
+def build_chromium_launch_args(app_path: Path, profile: Path, *, use_mock_keychain: bool = False) -> list[str]:
+    args = [
+        str(app_path / "Contents" / "MacOS" / "Chromium"),
+        f"--user-data-dir={profile}",
+        "--no-first-run",
+        "--no-default-browser-check",
+    ]
+    if use_mock_keychain:
+        args.append("--use-mock-keychain")
+    args.extend(["--remote-debugging-port=0", "--window-size=1280,800", "about:blank"])
+    return args
+
+
 def _is_empty_crash_dumps(snapshot: dict[str, Any]) -> bool:
     dumps = snapshot.get("crashDumps")
     return isinstance(dumps, list) and len(dumps) == 0
@@ -273,7 +457,8 @@ def compare_persistence_snapshots(baseline: dict[str, Any], actual: dict[str, An
     for k in PERSISTENCE_VALUE_FIELDS:
         want, got = baseline.get(k), actual.get(k)
         if not want or not got or want != got:
-            mismatches.append(f"{k}: got {got!r}, want {want!r}")
+            status = "missing" if not got else ("missing_baseline" if not want else "mismatch")
+            mismatches.append(f"{k}: {status}")
     for f in PERSISTENCE_BOOL_FIELDS:
         if actual.get(f) is not True:
             mismatches.append(f"{f}: expected True")
@@ -391,17 +576,15 @@ def _unpack_app(archive: Path, dest_dir: Path) -> Path:
     return app.resolve()
 
 
-def _launch_chromium(app_path: Path, profile: Path, tracked_procs: list[subprocess.Popen[Any]]) -> tuple[subprocess.Popen[bytes], CdpClient, int]:
+def _launch_chromium(
+    app_path: Path, profile: Path, tracked_procs: list[subprocess.Popen[Any]], *, use_mock_keychain: bool = False
+) -> tuple[subprocess.Popen[bytes], CdpClient, int]:
     endpoint = profile / "DevToolsActivePort"
     endpoint.unlink(missing_ok=True)
     (profile / "Crashpad").mkdir(parents=True, exist_ok=True)
     env = {k: v for k, v in os.environ.items() if k not in ("ZAN_LAUNCHER_DONE", "ZAN_UPDATE_APPLIED")}
     env.update({"ZAN_DISABLE_CRASH_UPLOAD": "1", "BREAKPAD_DUMP_LOCATION": str((profile / "Crashpad").resolve())})
-    args = [
-        str(app_path / "Contents" / "MacOS" / "Chromium"), f"--user-data-dir={profile}",
-        "--no-first-run", "--no-default-browser-check", "--use-mock-keychain",
-        "--remote-debugging-port=0", "--window-size=1280,800", "about:blank",
-    ]
+    args = build_chromium_launch_args(app_path, profile, use_mock_keychain=use_mock_keychain)
     proc = subprocess.Popen(args, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     tracked_procs.append(proc)
     deadline = time.monotonic() + 45.0
@@ -422,7 +605,7 @@ def _launch_chromium(app_path: Path, profile: Path, tracked_procs: list[subproce
 
 def _close_browser_clean(
     proc: subprocess.Popen[bytes], cdp: CdpClient, bpid: int, app_path: Path, tracked_procs: list[subprocess.Popen[Any]], *, wait_residual: bool = True
-) -> int:
+) -> tuple[int, bool]:
     try:
         cdp.call("Browser.close")
     except Exception:
@@ -448,7 +631,7 @@ def _close_browser_clean(
     _req(ok, f"Chromium exited abnormally after Browser.close/SIGTERM (sent_sigterm={sent_sigterm}): rc={rc}")
     if wait_residual:
         _req(not (rem := _wait_no_bundle_pids(app_path, timeout_s=10.0)), f"Residual processes remained after closing browser: {rem}")
-    return rc
+    return rc, sent_sigterm
 
 
 def _verify_web_persistence(cdp: CdpClient, server: LocalDrillServer) -> dict[str, Any]:
@@ -465,34 +648,54 @@ def _verify_web_persistence(cdp: CdpClient, server: LocalDrillServer) -> dict[st
 
 def _seed_and_capture_baseline(
     path_label: str, app_path: Path, profile: Path, server: LocalDrillServer, bookmark_name: str,
-    tracked_procs: list[subprocess.Popen[Any]],
+    tracked_procs: list[subprocess.Popen[Any]], *, use_mock_keychain: bool = False,
 ) -> dict[str, Any]:
     seed_profile_files(profile, server.seed_url, bookmark_name)
-    proc, cdp, bpid = _launch_chromium(app_path, profile, tracked_procs)
+    proc, cdp, bpid = _launch_chromium(app_path, profile, tracked_procs, use_mock_keychain=use_mock_keychain)
     cdp.navigate_and_eval(server.seed_url, "window.__drillSeed()")
     web_base = _verify_web_persistence(cdp, server)
     _close_browser_clean(proc, cdp, bpid, app_path, tracked_procs)
     baseline = {**web_base, **read_disk_persistence(profile, server.seed_url, bookmark_name, server.seed_url)}
-    _req(
-        baseline["httpCookie"] == server.http_cookie_val and baseline["jsCookie"] == server.js_cookie_val
-        and baseline["localStorage"] == server.ls_val and baseline["indexedDb"] == server.idb_val
-        and baseline["preferencesZanSeed"] == DEFAULT_ZAN_PREFS and baseline["bookmarkPresent"]
-        and baseline["historyPresent"] and _is_empty_crash_dumps(baseline),
-        f"{path_label}: baseline persistence failed: {baseline}",
-    )
+    failed_checks = [
+        name
+        for name, ok in (
+            ("httpCookie", baseline["httpCookie"] == server.http_cookie_val),
+            ("jsCookie", baseline["jsCookie"] == server.js_cookie_val),
+            ("localStorage", baseline["localStorage"] == server.ls_val),
+            ("indexedDb", baseline["indexedDb"] == server.idb_val),
+            ("preferencesZanSeed", baseline["preferencesZanSeed"] == DEFAULT_ZAN_PREFS),
+            ("bookmarkPresent", bool(baseline["bookmarkPresent"])),
+            ("historyPresent", bool(baseline["historyPresent"])),
+            ("crashDumps", _is_empty_crash_dumps(baseline)),
+        )
+        if not ok
+    ]
+    _req(not failed_checks, f"{path_label}: baseline persistence failed: {failed_checks}")
     return baseline
 
 
 def _verify_upgraded_persistence(
     path_label: str, app_path: Path, profile: Path, server: LocalDrillServer, bookmark_name: str,
     baseline: dict[str, Any], tracked_procs: list[subprocess.Popen[Any]],
+    *, cookie_checkpoints: dict[str, Any] | None = None, use_mock_keychain: bool = False,
+    on_checkpoint: Callable[[], None] | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any], list[str]]:
-    proc, cdp, bpid = _launch_chromium(app_path, profile, tracked_procs)
+    proc, cdp, bpid = _launch_chromium(app_path, profile, tracked_procs, use_mock_keychain=use_mock_keychain)
     web_after = _verify_web_persistence(cdp, server)
     _close_browser_clean(proc, cdp, bpid, app_path, tracked_procs)
+    if cookie_checkpoints is not None:
+        cookie_checkpoints["afterVerify"] = inspect_cookie_store(profile)
+        if on_checkpoint is not None:
+            on_checkpoint()
     disk_after = read_disk_persistence(profile, server.seed_url, bookmark_name, server.seed_url)
     diff = compare_persistence_snapshots(baseline, {**web_after, **disk_after})
-    _req(diff["ok"], f"{path_label}: persistence mismatch: {diff['mismatches']}")
+    if not diff["ok"]:
+        suffix = (
+            f" | cookieCheckpoints: {format_cookie_checkpoints_summary(cookie_checkpoints)}"
+            if cookie_checkpoints
+            else ""
+        )
+        _req(False, f"{path_label}: persistence mismatch: {diff['mismatches']}{suffix}")
     return web_after, disk_after, diff["verifiedFields"]
 
 
@@ -521,6 +724,7 @@ def initial_cold_launch_report() -> dict[str, Any]:
         "passed": False,
         "persistencePassed": False,
         "persistenceVerifiedFields": [],
+        "cookieCheckpoints": {},
     }
 
 
@@ -533,6 +737,7 @@ def initial_relaunch_report(*, simulate_lingering_requested: bool) -> dict[str, 
         "lingeringCrashpadSimulated": False,
         "lingeringCrashpadVerified": False,
         "persistenceVerifiedFields": [],
+        "cookieCheckpoints": {},
     }
 
 
@@ -588,7 +793,20 @@ def build_report(
 
 def _write_report(path: Path, report: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    payload = json.dumps(report, indent=2) + "\n"
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(payload)
+            f.flush()
+        os.replace(tmp_path, path)
+    except BaseException:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
 
 
 def run_drill(args: argparse.Namespace) -> dict[str, Any]:
@@ -608,6 +826,18 @@ def run_drill(args: argparse.Namespace) -> dict[str, Any]:
             parse_signed_manifest(resp.read().decode("utf-8")), base_ver, target_ver, allow_full_fallback=args.allow_full_fallback
         )
     _req(preflight["ok"], f"Live feed preflight failed: {preflight['errors']}")
+    keychain_info = probe_keychain_status()
+    preflight["keychainInfo"] = keychain_info
+    preflight["keychainModeRequested"] = args.keychain_mode
+    _req(
+        not (args.keychain_mode == "mock" and _is_keychain_unlocked(keychain_info)),
+        "--keychain-mode=mock cannot align with zan-updater relaunch on a host with an unlocked macOS Keychain "
+        "(relaunch does not pass --use-mock-keychain); use --keychain-mode=auto or real",
+    )
+    keychain_mode_used = resolve_keychain_mode(args.keychain_mode, keychain_info)
+    preflight["keychainModeUsed"] = keychain_mode_used
+    preflight["keychainAlignment"] = "real-aligned" if keychain_mode_used == "real" else "headless-mock-fallback"
+    use_mock_keychain = keychain_mode_used == "mock"
 
     work_dir = Path(tempfile.mkdtemp(prefix="zan-mac-drill-")).resolve()
     nonce = secrets.token_hex(8)
@@ -637,19 +867,26 @@ def run_drill(args: argparse.Namespace) -> dict[str, Any]:
         _req((v1 := read_info_plist_version(app1)) == base_ver, f"Path 1: Info.plist={v1!r}, want {base_ver!r}")
         preflight["baseCodesign"] = _verify_codesign(app1)
 
-        baseline = _seed_and_capture_baseline("Path 1", app1, udd1, server, bookmark_name, tracked_procs)
+        baseline = _seed_and_capture_baseline(
+            "Path 1", app1, udd1, server, bookmark_name, tracked_procs, use_mock_keychain=use_mock_keychain,
+        )
+        cold_launch["cookieCheckpoints"]["afterBaseline"] = inspect_cookie_store(udd1)
 
         chk1 = _run_updater_check(app1, udd1, feed_base, base_ver, target_ver, allow_full_fallback=args.allow_full_fallback)
-        _, disk_after, verified_fields1 = _verify_upgraded_persistence("Path 1", app1, udd1, server, bookmark_name, baseline, tracked_procs)
+        _, disk_after, verified_fields1 = _verify_upgraded_persistence(
+            "Path 1", app1, udd1, server, bookmark_name, baseline, tracked_procs,
+            cookie_checkpoints=cold_launch["cookieCheckpoints"], use_mock_keychain=use_mock_keychain,
+            on_checkpoint=lambda: _finalize(""),
+        )
 
         _req((after_ver1 := read_info_plist_version(app1)) == target_ver, f"Path 1: upgraded Info.plist={after_ver1!r}, want {target_ver!r}")
         cs1_after = _verify_codesign(app1)
-        cold_launch = {
+        cold_launch.update({
             "passed": True, "persistencePassed": True, "layer": chk1["statusEval"]["layer"],
             "downloadedBytes": chk1["status"].get("downloadedBytes"), "fullArchiveBytes": chk1["status"].get("fullArchiveBytes"),
             "upgradedVersion": after_ver1, "codesign": cs1_after, "preferencesZanSha256": disk_after["preferencesZanSha256"],
             "persistenceVerifiedFields": verified_fields1,
-        }
+        })
         _finalize("")
 
         # ---- PATH 2: Real Restart to Update (zan-updater relaunch) ----
@@ -658,9 +895,13 @@ def run_drill(args: argparse.Namespace) -> dict[str, Any]:
         _req(read_info_plist_version(app2) == base_ver, "Path 2: base Info.plist mismatch")
 
         # Warmup base run with full local HTTP + disk seed so cookies, storage, bookmarks, history, and Preferences.zan settle on disk.
-        baseline2 = _seed_and_capture_baseline("Path 2", app2, udd2, server, bookmark_name, tracked_procs)
+        baseline2 = _seed_and_capture_baseline(
+            "Path 2", app2, udd2, server, bookmark_name, tracked_procs, use_mock_keychain=use_mock_keychain,
+        )
+        relaunch["cookieCheckpoints"]["afterBaseline"] = inspect_cookie_store(udd2)
+        _finalize("")
 
-        p2, cdp2, bpid2 = _launch_chromium(app2, udd2, tracked_procs)
+        p2, cdp2, bpid2 = _launch_chromium(app2, udd2, tracked_procs, use_mock_keychain=use_mock_keychain)
         chk2 = _run_updater_check(app2, udd2, feed_base, base_ver, target_ver, allow_full_fallback=args.allow_full_fallback)
 
         crashpad_pids = find_bundle_pids(_ps_output("pid=,comm="), app2, only_crashpad=True)
@@ -677,6 +918,8 @@ def run_drill(args: argparse.Namespace) -> dict[str, Any]:
                 relaunch["lingeringCrashpadSimulated"] = True
             _req(bool(paused_crashpads), f"Path 2: failed to capture and pause chrome_crashpad_handler ({crashpad_pids})")
 
+        relaunch["cookieCheckpoints"]["beforeRelaunch"] = inspect_cookie_store(udd2)
+        _finalize("")
         relaunch_bin = relaunch_override if relaunch_override is not None else (app2 / "Contents" / "MacOS" / "zan-updater")
         relaunch_proc = subprocess.Popen(
             [str(relaunch_bin), "relaunch", "--wait-pid", str(bpid2), "--user-data-dir", str(udd2), "--target", str(app2), "--running-bundle-dir", str(app2), "--timeout", "30s"],
@@ -687,7 +930,8 @@ def run_drill(args: argparse.Namespace) -> dict[str, Any]:
         time.sleep(0.3)
         _req(relaunch_proc.poll() is None, f"Path 2: relaunch helper exited before browser quit: rc={relaunch_proc.returncode}")
 
-        _close_browser_clean(p2, cdp2, bpid2, app2, tracked_procs, wait_residual=False)
+        close_rc, close_sent_sigterm = _close_browser_clean(p2, cdp2, bpid2, app2, tracked_procs, wait_residual=False)
+        relaunch["closeBeforeRelaunch"] = {"rc": close_rc, "sentSigterm": close_sent_sigterm}
         r_out, r_err = relaunch_proc.communicate(timeout=60.0)
         if relaunch_proc in tracked_procs:
             tracked_procs.remove(relaunch_proc)
@@ -757,9 +1001,15 @@ def run_drill(args: argparse.Namespace) -> dict[str, Any]:
         for rp in relaunched_pids:
             _req(_terminate_bundle_pid(rp, app2, timeout_s=15.0, allow_sigkill=False), f"Path 2: relaunched Chromium PID {rp} did not exit cleanly on SIGTERM")
         _req(not (rem2 := _wait_no_bundle_pids(app2, timeout_s=10.0)), f"Path 2: residual processes remained: {rem2}")
+        relaunch["cookieCheckpoints"]["afterRelaunchClose"] = inspect_cookie_store(udd2)
+        _finalize("")
 
-        _, disk_after2, verified_fields2 = _verify_upgraded_persistence("Path 2", app2, udd2, server, bookmark_name, baseline2, tracked_procs)
-        relaunch = {
+        _, disk_after2, verified_fields2 = _verify_upgraded_persistence(
+            "Path 2", app2, udd2, server, bookmark_name, baseline2, tracked_procs,
+            cookie_checkpoints=relaunch["cookieCheckpoints"], use_mock_keychain=use_mock_keychain,
+            on_checkpoint=lambda: _finalize(""),
+        )
+        relaunch.update({
             "passed": True, "persistencePassed": True, "layer": chk2["statusEval"]["layer"],
             "relaunchTrigger": relaunch_trigger,
             "crashpadPidsObserved": crashpad_pids,
@@ -769,12 +1019,15 @@ def run_drill(args: argparse.Namespace) -> dict[str, Any]:
             "lastRelaunch": diag, "upgradedVersion": after_ver2, "codesign": cs2_after,
             "relaunchedBrowserPids": relaunched_pids, "preferencesZanSha256": disk_after2["preferencesZanSha256"],
             "persistenceVerifiedFields": verified_fields2,
-        }
+        })
         return _finalize("")
     except Exception as exc:
         primary_err = f"{type(exc).__name__}: {exc}"
-        _finalize(primary_err)
         exc._report_written = True  # type: ignore[attr-defined]
+        try:
+            _finalize(primary_err)
+        except OSError:
+            pass
         raise
     finally:
         cleanup_errs: list[str] = []
@@ -814,7 +1067,10 @@ def run_drill(args: argparse.Namespace) -> dict[str, Any]:
                 cleanup_errs.append(f"rmtree {work_dir}: {exc}")
         if cleanup_errs:
             combined = "; ".join(p for p in (primary_err, f"cleanup: {'; '.join(cleanup_errs)}") if p)
-            _finalize(combined)
+            try:
+                _finalize(combined)
+            except OSError:
+                pass
             if not primary_err:
                 err = RuntimeError(f"Cleanup failed: {'; '.join(cleanup_errs)}")
                 err._report_written = True  # type: ignore[attr-defined]
@@ -825,6 +1081,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap = argparse.ArgumentParser(description="macOS real-package in-place upgrade drill")
     for flag, default in (("--base-version", "0.5.14"), ("--target-version", "0.5.15"), ("--feed-base-url", "https://zan.bz/r"), ("--relaunch-updater", ""), ("--report-out", "mac-real-upgrade-report.json")):
         ap.add_argument(flag, default=default)
+    ap.add_argument("--keychain-mode", choices=("auto", "real", "mock"), default="auto")
     ap.add_argument("--simulate-lingering-crashpad", action=argparse.BooleanOptionalAction, default=True)
     for flag in ("--allow-full-fallback", "--keep-work"):
         ap.add_argument(flag, action="store_true")
@@ -837,13 +1094,16 @@ def main(argv: list[str] | None = None) -> int:
         return 0 if run_drill(args)["overallPassed"] else 1
     except Exception as exc:
         if not getattr(exc, "_report_written", False):
-            _write_report(Path(args.report_out), build_report(
-                base_version=args.base_version, target_version=args.target_version, feed_base_url=args.feed_base_url,
-                relaunch_updater_source="override" if args.relaunch_updater else "bundle",
-                cold_launch=initial_cold_launch_report(),
-                relaunch=initial_relaunch_report(simulate_lingering_requested=bool(args.simulate_lingering_crashpad)),
-                error=f"{type(exc).__name__}: {exc}",
-            ))
+            try:
+                _write_report(Path(args.report_out), build_report(
+                    base_version=args.base_version, target_version=args.target_version, feed_base_url=args.feed_base_url,
+                    relaunch_updater_source="override" if args.relaunch_updater else "bundle",
+                    cold_launch=initial_cold_launch_report(),
+                    relaunch=initial_relaunch_report(simulate_lingering_requested=bool(args.simulate_lingering_crashpad)),
+                    error=f"{type(exc).__name__}: {exc}",
+                ))
+            except OSError:
+                pass
         raise
 
 
