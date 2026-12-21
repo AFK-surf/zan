@@ -2016,17 +2016,22 @@ def pe_identity(path: Path) -> dict:
 
 
 def check_windows_launcher_resources(pion_launcher: Path, release_launcher: Path, tmp: Path) -> int:
-    """Pion launchers carry the Zan icon and VERSIONINFO Go's winres writes, and stay valid once signed."""
+    """Pion launchers carry the current Zan icon and VERSIONINFO Go's winres writes, and stay valid once signed."""
     ico = (PION_PKG_DIR / "res/zan.ico").read_bytes()
+    count = struct.unpack_from("<H", ico, 4)[0]
     images = sorted(hashlib.sha256(ico[o:o + n]).hexdigest() for n, o in (struct.unpack_from("<II", ico, 6 + 16 * i + 8)
-                                                                          for i in range(struct.unpack_from("<H", ico, 4)[0])))
+                                                                          for i in range(count)))
+    group = (ico[:6] + b"".join(ico[6 + 16 * i:6 + 16 * i + 12] + struct.pack("<H", i + 1)
+                                for i in range(count))).hex()
     version = "1.2.3-rc.1"
     expected = ORACLE.value("go-launcher-identity")
-    assert expected["icons"] == images and expected["strings"]["FileVersion"] == version, expected["strings"]
+    assert expected["strings"]["FileVersion"] == version, expected["strings"]
+    # The recorded Go oracle captured an earlier zan.ico; compare VERSIONINFO against Go and RT_ICON/RT_GROUP_ICON against live res/zan.ico.
+    expected = {**expected, "icons": images, "group": group}
     released = pe_identity(release_launcher)
     assert released == expected, ("Pion and Go launcher identity", released["strings"], expected["strings"])
     default = pe_identity(pion_launcher)
-    assert default["icons"] == images and default["versions"] == [0, 0, 0, 0], default["versions"]
+    assert default["icons"] == images and default["group"] == group and default["versions"] == [0, 0, 0, 0], default["versions"]
     assert default["strings"] == {**expected["strings"], "FileVersion": "0.0.0", "ProductVersion": "0.0.0"}
 
     signed = tmp / "signed" / "ZanLauncher.exe"
