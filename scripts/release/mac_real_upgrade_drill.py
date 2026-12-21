@@ -5,11 +5,13 @@ Exercises real signed R2 macOS Zan.app bundles and Ed25519-signed release feeds:
   Path 1 (coldLaunch): zan-updater check --force -> cold launch via Chromium
     ZAN_LAUNCHER_TRAMPOLINE_V1 -> ZanLauncher -> zan-updater apply -> exec new
     bundle, verifying full profile persistence and codesign integrity.
-  Path 2 (relaunch): warmup base Zan.app -> stable Preferences.zan baseline ->
+  Path 2 (relaunch): warmup base Zan.app -> full profile baseline (HTTP/JS
+    Cookies, localStorage, IndexedDB, Bookmarks, History, Preferences.zan) ->
     live base Zan.app -> zan-updater check --force -> zan-updater relaunch
     --wait-pid <browser_pid> -> SIGTERM browser -> last-relaunch.json + live
-    upgraded Chromium verification + codesign + Preferences.zan persistence
-    (plus optional lingering chrome_crashpad_handler verification for #959).
+    upgraded Chromium verification + codesign (with strict spctl) + full
+    profile persistence re-verification (with lingering chrome_crashpad_handler
+    SIGSTOP verification for #959 enabled by default).
 """
 from __future__ import annotations
 
@@ -29,6 +31,30 @@ from adr010_real_upgrade_drill import (  # noqa: E402
 
 EXPECTED_TEAM_ID = "D9AAN3VJK8"
 EXPECTED_BUNDLE_ID = "surf.afk.zan"
+PERSISTENCE_VALUE_FIELDS = (
+    "preferencesZanSeed",
+    "preferencesZanSha256",
+    "httpCookie",
+    "jsCookie",
+    "localStorage",
+    "indexedDb",
+)
+PERSISTENCE_BOOL_FIELDS = ("bookmarkPresent", "historyPresent")
+PERSISTENCE_VERIFIED_FIELDS = (
+    "httpCookie",
+    "jsCookie",
+    "localStorage",
+    "indexedDb",
+    "bookmarkPresent",
+    "historyPresent",
+    "preferencesZanSeed",
+    "preferencesZanSha256",
+    "crashDumps",
+)
+
+
+def relaunch_trigger_for_updater(relaunch_updater: str | Path | None) -> str:
+    return "cli_override_updater" if relaunch_updater else "cli_bundle_updater"
 
 
 def _req(cond: bool, msg: str) -> None:
@@ -237,16 +263,27 @@ def read_preferences_zan_sha256(profile: Path) -> tuple[dict[str, Any], str]:
     return zan, canonical_json_sha256(zan)
 
 
+def _is_empty_crash_dumps(snapshot: dict[str, Any]) -> bool:
+    dumps = snapshot.get("crashDumps")
+    return isinstance(dumps, list) and len(dumps) == 0
+
+
 def compare_persistence_snapshots(baseline: dict[str, Any], actual: dict[str, Any]) -> dict[str, Any]:
-    mismatches = [
-        f"{k}: got {actual.get(k)!r}, want {baseline.get(k)!r}"
-        for k in ("preferencesZanSeed", "preferencesZanSha256", "httpCookie", "jsCookie", "localStorage", "indexedDb")
-        if baseline.get(k) != actual.get(k)
-    ]
-    mismatches.extend(f"{f}: expected True" for f in ("bookmarkPresent", "historyPresent") if not actual.get(f))
-    if actual.get("crashDumps"):
-        mismatches.append(f"crashDumps: {actual.get('crashDumps')!r}")
-    return {"ok": not mismatches, "mismatches": mismatches}
+    mismatches: list[str] = []
+    for k in PERSISTENCE_VALUE_FIELDS:
+        want, got = baseline.get(k), actual.get(k)
+        if not want or not got or want != got:
+            mismatches.append(f"{k}: got {got!r}, want {want!r}")
+    for f in PERSISTENCE_BOOL_FIELDS:
+        if actual.get(f) is not True:
+            mismatches.append(f"{f}: expected True")
+    if not _is_empty_crash_dumps(actual):
+        mismatches.append(f"crashDumps: expected empty list [], got {actual.get('crashDumps')!r}")
+    return {
+        "ok": not mismatches,
+        "mismatches": mismatches,
+        "verifiedFields": list(PERSISTENCE_VERIFIED_FIELDS) if not mismatches else [],
+    }
 
 
 def _ps_output(fmt: str) -> str:
@@ -315,6 +352,24 @@ def _wait_no_bundle_pids(app_path: Path, timeout_s: float = 12.0) -> list[int]:
     return rem
 
 
+def is_spctl_accepted(app_path: Path, spctl_out: str) -> bool:
+    accepted_targets = {
+        f"{str(app_path).rstrip('/')}: accepted".lower(),
+        f"{str(app_path.resolve()).rstrip('/')}: accepted".lower(),
+        f"{app_path.name}: accepted".lower(),
+    }
+    has_accepted = False
+    for raw in spctl_out.splitlines():
+        line = raw.strip().lower()
+        if not line:
+            continue
+        if any(tok in line for tok in (": rejected", ": not accepted", ": unaccepted")):
+            return False
+        if line in accepted_targets:
+            has_accepted = True
+    return has_accepted
+
+
 def _verify_codesign(app_path: Path) -> dict[str, Any]:
     v = subprocess.run(["/usr/bin/codesign", "--verify", "--deep", "--strict", str(app_path)], capture_output=True, text=True, timeout=60)
     _req(v.returncode == 0, f"codesign --verify failed on {app_path}: {v.stderr.strip()}")
@@ -322,7 +377,9 @@ def _verify_codesign(app_path: Path) -> dict[str, Any]:
     _req(d.returncode == 0, f"codesign -dvv failed on {app_path}: {d.stderr.strip()}")
     _req(has_expected_codesign_identity(f"{d.stderr}\n{d.stdout}"), f"unexpected codesign identity on {app_path}")
     sp = subprocess.run(["/usr/sbin/spctl", "-a", "-t", "exec", "-vv", str(app_path)], capture_output=True, text=True, timeout=30)
-    return {"verified": True, "spctlRc": sp.returncode, "spctlOutput": (sp.stderr or sp.stdout).strip()}
+    sp_out = "\n".join(s for s in ((sp.stderr or "").strip(), (sp.stdout or "").strip()) if s)
+    _req(sp.returncode == 0 and is_spctl_accepted(app_path, sp_out), f"spctl assessment failed on {app_path} rc={sp.returncode}: {sp_out}")
+    return {"verified": True, "spctlRc": sp.returncode, "spctlOutput": sp_out}
 
 
 def _unpack_app(archive: Path, dest_dir: Path) -> Path:
@@ -406,6 +463,39 @@ def _verify_web_persistence(cdp: CdpClient, server: LocalDrillServer) -> dict[st
     }
 
 
+def _seed_and_capture_baseline(
+    path_label: str, app_path: Path, profile: Path, server: LocalDrillServer, bookmark_name: str,
+    tracked_procs: list[subprocess.Popen[Any]],
+) -> dict[str, Any]:
+    seed_profile_files(profile, server.seed_url, bookmark_name)
+    proc, cdp, bpid = _launch_chromium(app_path, profile, tracked_procs)
+    cdp.navigate_and_eval(server.seed_url, "window.__drillSeed()")
+    web_base = _verify_web_persistence(cdp, server)
+    _close_browser_clean(proc, cdp, bpid, app_path, tracked_procs)
+    baseline = {**web_base, **read_disk_persistence(profile, server.seed_url, bookmark_name, server.seed_url)}
+    _req(
+        baseline["httpCookie"] == server.http_cookie_val and baseline["jsCookie"] == server.js_cookie_val
+        and baseline["localStorage"] == server.ls_val and baseline["indexedDb"] == server.idb_val
+        and baseline["preferencesZanSeed"] == DEFAULT_ZAN_PREFS and baseline["bookmarkPresent"]
+        and baseline["historyPresent"] and _is_empty_crash_dumps(baseline),
+        f"{path_label}: baseline persistence failed: {baseline}",
+    )
+    return baseline
+
+
+def _verify_upgraded_persistence(
+    path_label: str, app_path: Path, profile: Path, server: LocalDrillServer, bookmark_name: str,
+    baseline: dict[str, Any], tracked_procs: list[subprocess.Popen[Any]],
+) -> tuple[dict[str, Any], dict[str, Any], list[str]]:
+    proc, cdp, bpid = _launch_chromium(app_path, profile, tracked_procs)
+    web_after = _verify_web_persistence(cdp, server)
+    _close_browser_clean(proc, cdp, bpid, app_path, tracked_procs)
+    disk_after = read_disk_persistence(profile, server.seed_url, bookmark_name, server.seed_url)
+    diff = compare_persistence_snapshots(baseline, {**web_after, **disk_after})
+    _req(diff["ok"], f"{path_label}: persistence mismatch: {diff['mismatches']}")
+    return web_after, disk_after, diff["verifiedFields"]
+
+
 def _run_updater_check(
     app_path: Path, profile: Path, feed_base: str, base_ver: str, target_ver: str, *, allow_full_fallback: bool
 ) -> dict[str, Any]:
@@ -424,6 +514,59 @@ def _run_updater_check(
     pd_eval = evaluate_pending_update(pending, target_ver)
     _req(pd_eval["ok"], f"updates/pending.json check failed: {pd_eval['errors']} ({pending})")
     return {"status": status, "pending": pending, "statusEval": st_eval}
+
+
+def initial_cold_launch_report() -> dict[str, Any]:
+    return {
+        "passed": False,
+        "persistencePassed": False,
+        "persistenceVerifiedFields": [],
+    }
+
+
+def initial_relaunch_report(*, simulate_lingering_requested: bool) -> dict[str, Any]:
+    return {
+        "passed": False,
+        "persistencePassed": False,
+        "relaunchTrigger": "",
+        "lingeringCrashpadRequested": bool(simulate_lingering_requested),
+        "lingeringCrashpadSimulated": False,
+        "lingeringCrashpadVerified": False,
+        "persistenceVerifiedFields": [],
+    }
+
+
+def _cleanup_paused_crashpads(
+    paused_crashpads: list[tuple[int, Path, str]], cleanup_errs: list[str]
+) -> None:
+    for entry in list(paused_crashpads):
+        cp, cp_root, cp_lstart = entry
+        try:
+            if not _pid_alive(cp):
+                paused_crashpads.remove(entry)
+                continue
+            if not _pid_matches_crashpad_identity(cp, cp_root, cp_lstart):
+                cleanup_errs.append(f"SIGCONT {cp}: crashpad identity not confirmed")
+                continue
+            try:
+                os.kill(cp, signal.SIGCONT)
+            except ProcessLookupError:
+                paused_crashpads.remove(entry)
+                continue
+            if _wait_pid_exit(cp, 5.0):
+                paused_crashpads.remove(entry)
+                continue
+            if _pid_matches_crashpad_identity(cp, cp_root, cp_lstart):
+                if _terminate_bundle_pid(cp, cp_root, timeout_s=5.0, allow_sigkill=True):
+                    paused_crashpads.remove(entry)
+                else:
+                    cleanup_errs.append(f"terminate paused crashpad {cp}: still alive")
+            elif not _pid_alive(cp):
+                paused_crashpads.remove(entry)
+            else:
+                cleanup_errs.append(f"terminate paused crashpad {cp}: identity not confirmed")
+        except (OSError, subprocess.SubprocessError) as exc:
+            cleanup_errs.append(f"SIGCONT {cp}: {exc}")
 
 
 def build_report(
@@ -457,7 +600,8 @@ def run_drill(args: argparse.Namespace) -> dict[str, Any]:
     if relaunch_override is not None:
         _req(relaunch_override.is_file(), f"--relaunch-updater not found: {relaunch_override}")
     relaunch_source = "override" if relaunch_override is not None else "bundle"
-    simulate_lingering = bool(relaunch_override is not None or args.simulate_lingering_crashpad)
+    relaunch_trigger = relaunch_trigger_for_updater(relaunch_override)
+    simulate_lingering = bool(args.simulate_lingering_crashpad)
 
     with urllib.request.urlopen(urllib.request.Request(latest_feed_url(feed_base), headers={"User-Agent": "Zan-Mac-Upgrade-Drill/1.0"}), timeout=30) as resp:
         preflight = validate_live_feed_preflight(
@@ -471,8 +615,8 @@ def run_drill(args: argparse.Namespace) -> dict[str, Any]:
     tracked_procs: list[subprocess.Popen[Any]] = []
     paused_crashpads: list[tuple[int, Path, str]] = []
     tracked_apps: list[Path] = []
-    cold_launch: dict[str, Any] = {"passed": False, "persistencePassed": False}
-    relaunch: dict[str, Any] = {"passed": False, "persistencePassed": False}
+    cold_launch = initial_cold_launch_report()
+    relaunch = initial_relaunch_report(simulate_lingering_requested=simulate_lingering)
     primary_err = ""
 
     def _finalize(err: str) -> dict[str, Any]:
@@ -493,33 +637,18 @@ def run_drill(args: argparse.Namespace) -> dict[str, Any]:
         _req((v1 := read_info_plist_version(app1)) == base_ver, f"Path 1: Info.plist={v1!r}, want {base_ver!r}")
         preflight["baseCodesign"] = _verify_codesign(app1)
 
-        seed_profile_files(udd1, server.seed_url, bookmark_name)
-        p1, cdp1, bpid1 = _launch_chromium(app1, udd1, tracked_procs)
-        cdp1.navigate_and_eval(server.seed_url, "window.__drillSeed()")
-        web_base = _verify_web_persistence(cdp1, server)
-        _close_browser_clean(p1, cdp1, bpid1, app1, tracked_procs)
-        baseline = {**web_base, **read_disk_persistence(udd1, server.seed_url, bookmark_name, server.seed_url)}
-        _req(
-            baseline["httpCookie"] == server.http_cookie_val and baseline["jsCookie"] == server.js_cookie_val
-            and baseline["localStorage"] == server.ls_val and baseline["indexedDb"] == server.idb_val
-            and baseline["preferencesZanSeed"] == DEFAULT_ZAN_PREFS and baseline["bookmarkPresent"]
-            and baseline["historyPresent"] and not baseline["crashDumps"],
-            f"Path 1: baseline persistence failed: {baseline}",
-        )
+        baseline = _seed_and_capture_baseline("Path 1", app1, udd1, server, bookmark_name, tracked_procs)
 
         chk1 = _run_updater_check(app1, udd1, feed_base, base_ver, target_ver, allow_full_fallback=args.allow_full_fallback)
-        p1_new, cdp1_new, bpid1_new = _launch_chromium(app1, udd1, tracked_procs)
-        web_after = _verify_web_persistence(cdp1_new, server)
-        _close_browser_clean(p1_new, cdp1_new, bpid1_new, app1, tracked_procs)
+        _, disk_after, verified_fields1 = _verify_upgraded_persistence("Path 1", app1, udd1, server, bookmark_name, baseline, tracked_procs)
 
         _req((after_ver1 := read_info_plist_version(app1)) == target_ver, f"Path 1: upgraded Info.plist={after_ver1!r}, want {target_ver!r}")
         cs1_after = _verify_codesign(app1)
-        disk_after = read_disk_persistence(udd1, server.seed_url, bookmark_name, server.seed_url)
-        _req((diff1 := compare_persistence_snapshots(baseline, {**web_after, **disk_after}))["ok"], f"Path 1: persistence mismatch: {diff1['mismatches']}")
         cold_launch = {
             "passed": True, "persistencePassed": True, "layer": chk1["statusEval"]["layer"],
             "downloadedBytes": chk1["status"].get("downloadedBytes"), "fullArchiveBytes": chk1["status"].get("fullArchiveBytes"),
             "upgradedVersion": after_ver1, "codesign": cs1_after, "preferencesZanSha256": disk_after["preferencesZanSha256"],
+            "persistenceVerifiedFields": verified_fields1,
         }
         _finalize("")
 
@@ -527,13 +656,9 @@ def run_drill(args: argparse.Namespace) -> dict[str, Any]:
         app2, udd2 = _unpack_app(archive, work_dir / "path2"), (work_dir / "path2" / "profile").resolve()
         tracked_apps.append(app2)
         _req(read_info_plist_version(app2) == base_ver, "Path 2: base Info.plist mismatch")
-        seed_profile_files(udd2, server.seed_url, bookmark_name)
 
-        # Warmup base run so first-run Preferences.zan keys settle cleanly on disk before taking baseline SHA-256.
-        p2_warm, cdp2_warm, bpid2_warm = _launch_chromium(app2, udd2, tracked_procs)
-        _close_browser_clean(p2_warm, cdp2_warm, bpid2_warm, app2, tracked_procs)
-        zan_before, prefs_sha_before = read_preferences_zan_sha256(udd2)
-        _req({k: zan_before.get(k) for k in DEFAULT_ZAN_PREFS} == DEFAULT_ZAN_PREFS, f"Path 2: warmup Preferences.zan seed mismatch: {zan_before}")
+        # Warmup base run with full local HTTP + disk seed so cookies, storage, bookmarks, history, and Preferences.zan settle on disk.
+        baseline2 = _seed_and_capture_baseline("Path 2", app2, udd2, server, bookmark_name, tracked_procs)
 
         p2, cdp2, bpid2 = _launch_chromium(app2, udd2, tracked_procs)
         chk2 = _run_updater_check(app2, udd2, feed_base, base_ver, target_ver, allow_full_fallback=args.allow_full_fallback)
@@ -542,10 +667,14 @@ def run_drill(args: argparse.Namespace) -> dict[str, Any]:
         _req(bool(crashpad_pids), f"Path 2: no active chrome_crashpad_handler found under {app2}")
         if simulate_lingering:
             for cp in crashpad_pids:
-                lstart = _ps_pid_field(cp, "lstart=")
-                if lstart and _pid_in_bundle(cp, app2):
-                    os.kill(cp, signal.SIGSTOP)
-                    paused_crashpads.append((cp, work_dir, lstart))
+                cp_lstart = _ps_pid_field(cp, "lstart=")
+                _req(
+                    bool(cp_lstart) and _pid_matches_crashpad_identity(cp, app2, cp_lstart),
+                    f"Path 2: PID {cp} failed chrome_crashpad_handler identity check under {app2} before SIGSTOP",
+                )
+                os.kill(cp, signal.SIGSTOP)
+                paused_crashpads.append((cp, work_dir, cp_lstart))
+                relaunch["lingeringCrashpadSimulated"] = True
             _req(bool(paused_crashpads), f"Path 2: failed to capture and pause chrome_crashpad_handler ({crashpad_pids})")
 
         relaunch_bin = relaunch_override if relaunch_override is not None else (app2 / "Contents" / "MacOS" / "zan-updater")
@@ -553,6 +682,7 @@ def run_drill(args: argparse.Namespace) -> dict[str, Any]:
             [str(relaunch_bin), "relaunch", "--wait-pid", str(bpid2), "--user-data-dir", str(udd2), "--target", str(app2), "--running-bundle-dir", str(app2), "--timeout", "30s"],
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
         )
+        relaunch["relaunchTrigger"] = relaunch_trigger
         tracked_procs.append(relaunch_proc)
         time.sleep(0.3)
         _req(relaunch_proc.poll() is None, f"Path 2: relaunch helper exited before browser quit: rc={relaunch_proc.returncode}")
@@ -578,19 +708,34 @@ def run_drill(args: argparse.Namespace) -> dict[str, Any]:
                 f"Path 2: simulated lingering crashpad was not in stopped state after relaunch ({crashpad_pids})",
             )
             lingering_verified = True
+            relaunch["lingeringCrashpadVerified"] = True
             natural_all = True
-            for cp, cp_root, cp_lstart in list(paused_crashpads):
-                if _pid_matches_crashpad_identity(cp, cp_root, cp_lstart):
-                    try:
-                        os.kill(cp, signal.SIGCONT)
-                    except ProcessLookupError:
-                        pass
-                paused_crashpads.remove((cp, cp_root, cp_lstart))
-                if not _wait_pid_exit(cp, 5.0):
+            for entry in list(paused_crashpads):
+                cp, cp_root, cp_lstart = entry
+                if not _pid_alive(cp):
+                    paused_crashpads.remove(entry)
+                    continue
+                if not _pid_matches_crashpad_identity(cp, cp_root, cp_lstart):
                     natural_all = False
-                    if _pid_matches_crashpad_identity(cp, cp_root, cp_lstart):
-                        _terminate_bundle_pid(cp, cp_root, timeout_s=5.0)
+                    continue
+                try:
+                    os.kill(cp, signal.SIGCONT)
+                except ProcessLookupError:
+                    paused_crashpads.remove(entry)
+                    continue
+                if _wait_pid_exit(cp, 5.0):
+                    paused_crashpads.remove(entry)
+                    continue
+                natural_all = False
+                terminated = False
+                if _pid_matches_crashpad_identity(cp, cp_root, cp_lstart):
+                    terminated = _terminate_bundle_pid(cp, cp_root, timeout_s=5.0)
+                elif not _pid_alive(cp):
+                    terminated = True
+                _req(terminated, f"Path 2: failed to terminate resumed lingering crashpad PID {cp}")
+                paused_crashpads.remove(entry)
             lingering_exited_naturally = natural_all
+            relaunch["lingeringCrashpadNaturalExit"] = lingering_exited_naturally
 
         diag_path = udd2 / "updates" / "last-relaunch.json"
         _req(diag_path.is_file(), f"Path 2: missing {diag_path}")
@@ -613,16 +758,17 @@ def run_drill(args: argparse.Namespace) -> dict[str, Any]:
             _req(_terminate_bundle_pid(rp, app2, timeout_s=15.0, allow_sigkill=False), f"Path 2: relaunched Chromium PID {rp} did not exit cleanly on SIGTERM")
         _req(not (rem2 := _wait_no_bundle_pids(app2, timeout_s=10.0)), f"Path 2: residual processes remained: {rem2}")
 
-        zan_after, prefs_sha_after = read_preferences_zan_sha256(udd2)
-        _req(prefs_sha_after == prefs_sha_before and {k: zan_after.get(k) for k in DEFAULT_ZAN_PREFS} == DEFAULT_ZAN_PREFS,
-             f"Path 2: Preferences.zan changed ({prefs_sha_before} -> {prefs_sha_after})")
-        _req(not (dumps2 := sorted(str(p.relative_to(udd2)) for p in udd2.rglob("*.dmp"))), f"Path 2: crash dumps found: {dumps2}")
+        _, disk_after2, verified_fields2 = _verify_upgraded_persistence("Path 2", app2, udd2, server, bookmark_name, baseline2, tracked_procs)
         relaunch = {
             "passed": True, "persistencePassed": True, "layer": chk2["statusEval"]["layer"],
-            "crashpadPidsObserved": crashpad_pids, "lingeringCrashpadSimulated": simulate_lingering,
+            "relaunchTrigger": relaunch_trigger,
+            "crashpadPidsObserved": crashpad_pids,
+            "lingeringCrashpadRequested": simulate_lingering,
+            "lingeringCrashpadSimulated": bool(relaunch["lingeringCrashpadSimulated"]),
             "lingeringCrashpadVerified": lingering_verified, "lingeringCrashpadNaturalExit": lingering_exited_naturally,
             "lastRelaunch": diag, "upgradedVersion": after_ver2, "codesign": cs2_after,
-            "relaunchedBrowserPids": relaunched_pids, "preferencesZanSha256": prefs_sha_after,
+            "relaunchedBrowserPids": relaunched_pids, "preferencesZanSha256": disk_after2["preferencesZanSha256"],
+            "persistenceVerifiedFields": verified_fields2,
         }
         return _finalize("")
     except Exception as exc:
@@ -632,12 +778,8 @@ def run_drill(args: argparse.Namespace) -> dict[str, Any]:
         raise
     finally:
         cleanup_errs: list[str] = []
-        for cp, cp_root, cp_lstart in list(paused_crashpads):
-            try:
-                if _pid_matches_crashpad_identity(cp, cp_root, cp_lstart):
-                    os.kill(cp, signal.SIGCONT)
-            except OSError as exc:
-                cleanup_errs.append(f"SIGCONT {cp}: {exc}")
+        _cleanup_paused_crashpads(paused_crashpads, cleanup_errs)
+        skipped_pids = {cp for cp, _, _ in paused_crashpads}
         for proc in list(tracked_procs):
             try:
                 if proc.poll() is None:
@@ -647,13 +789,18 @@ def run_drill(args: argparse.Namespace) -> dict[str, Any]:
                     except subprocess.TimeoutExpired:
                         proc.kill()
                         proc.wait(timeout=5.0)
-            except OSError as exc:
+            except (OSError, subprocess.SubprocessError) as exc:
                 cleanup_errs.append(f"reap proc {proc.pid}: {exc}")
         for root in (*tracked_apps, work_dir):
             try:
                 for pid in find_bundle_pids(_ps_output("pid=,comm="), root):
-                    if not _terminate_bundle_pid(pid, root, timeout_s=5.0, allow_sigkill=True):
-                        cleanup_errs.append(f"residual pid {pid} in {root}")
+                    if pid in skipped_pids:
+                        continue
+                    try:
+                        if not _terminate_bundle_pid(pid, root, timeout_s=5.0, allow_sigkill=True):
+                            cleanup_errs.append(f"residual pid {pid} in {root}")
+                    except (OSError, subprocess.SubprocessError) as exc:
+                        cleanup_errs.append(f"terminate pid {pid} in {root}: {exc}")
             except Exception as exc:
                 cleanup_errs.append(f"cleanup {root}: {exc}")
         try:
@@ -676,9 +823,10 @@ def run_drill(args: argparse.Namespace) -> dict[str, Any]:
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap = argparse.ArgumentParser(description="macOS real-package in-place upgrade drill")
-    for flag, default in (("--base-version", "0.5.12"), ("--target-version", "0.5.13"), ("--feed-base-url", "https://zan.bz/r"), ("--relaunch-updater", ""), ("--report-out", "mac-real-upgrade-report.json")):
+    for flag, default in (("--base-version", "0.5.14"), ("--target-version", "0.5.15"), ("--feed-base-url", "https://zan.bz/r"), ("--relaunch-updater", ""), ("--report-out", "mac-real-upgrade-report.json")):
         ap.add_argument(flag, default=default)
-    for flag in ("--allow-full-fallback", "--simulate-lingering-crashpad", "--keep-work"):
+    ap.add_argument("--simulate-lingering-crashpad", action=argparse.BooleanOptionalAction, default=True)
+    for flag in ("--allow-full-fallback", "--keep-work"):
         ap.add_argument(flag, action="store_true")
     return ap.parse_args(argv)
 
@@ -689,11 +837,12 @@ def main(argv: list[str] | None = None) -> int:
         return 0 if run_drill(args)["overallPassed"] else 1
     except Exception as exc:
         if not getattr(exc, "_report_written", False):
-            empty = {"passed": False, "persistencePassed": False}
             _write_report(Path(args.report_out), build_report(
                 base_version=args.base_version, target_version=args.target_version, feed_base_url=args.feed_base_url,
                 relaunch_updater_source="override" if args.relaunch_updater else "bundle",
-                cold_launch=empty, relaunch=empty, error=f"{type(exc).__name__}: {exc}",
+                cold_launch=initial_cold_launch_report(),
+                relaunch=initial_relaunch_report(simulate_lingering_requested=bool(args.simulate_lingering_crashpad)),
+                error=f"{type(exc).__name__}: {exc}",
             ))
         raise
 
