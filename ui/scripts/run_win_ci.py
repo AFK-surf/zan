@@ -285,6 +285,21 @@ def _run_lane_a(
         return rc, "".join(chunks), time.monotonic() - started
 
     # 9. Compile and run cross-DLL WARP E2E + IV_DEVICE_LOST + COM refcount gate
+    iv_wire_obj_rel = os.path.join("ui", "out", "remote_win_gpu_iv_wire.o")
+    iv_wire_cmd = [
+        cc,
+        "-O2",
+        "-c",
+        "-Iui/deps/invar/packages/host/wire",
+        "ui/deps/invar/packages/host/wire/iv_wire.c",
+        "-o",
+        iv_wire_obj_rel,
+    ]
+    rc, out = _timed_step(timings, "iv_wire.c", iv_wire_cmd, env=clean_env, cwd=cwd)
+    chunks.append(out)
+    if rc != 0:
+        return rc, "".join(chunks), time.monotonic() - started
+
     cxx = base_env.get("CXX") or cc
     remote_test_rel = os.path.join("ui", "out", "remote_win_gpu_test.exe")
     remote_test_cmd = [
@@ -297,7 +312,9 @@ def _run_lane_a(
         "-Iengine/overlay/gpu/ipc/service/zan",
         "-Iengine/overlay/chrome/browser/ui/zan",
         "-Iui/native",
+        "-Iui/deps/invar/packages/host/wire",
         "ui/scripts/remote_win_gpu_test.cpp",
+        iv_wire_obj_rel,
         "-ld3d11",
         "-ldxgi",
         "-lole32",

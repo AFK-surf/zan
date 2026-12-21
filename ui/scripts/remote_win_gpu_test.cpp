@@ -42,6 +42,7 @@
 #include <string>
 #include <vector>
 
+#include "iv_wire.h"
 #include "zan_gpu_win_api.h"
 #include "zan_remote_win_api.h"
 
@@ -274,6 +275,106 @@ uint64_t rd64(const uint8_t* p) {
   uint64_t v = 0;
   memcpy(&v, p, sizeof(v));
   return v;
+}
+
+void wr32(uint8_t* p, uint32_t v) {
+  memcpy(p, &v, sizeof(v));
+}
+
+void wr64(uint8_t* p, uint64_t v) {
+  memcpy(p, &v, sizeof(v));
+}
+
+void wrf(uint8_t* p, float v) {
+  memcpy(p, &v, sizeof(v));
+}
+
+// Builds a minimal, structurally valid IV_WIRE_V2 packet (168-byte header,
+// 0 instances/damage/updates/ops) that passes iv_wire_inspect() so we can test
+// that a v1 GPU device rejects it by abi_version BEFORE calling iv_gpu_bind().
+std::vector<uint8_t> build_valid_v2_packet(const ZanLease& lease) {
+  constexpr uint32_t kHeaderV2 = 168;
+  std::vector<uint8_t> pkt(kHeaderV2, 0);
+  memcpy(pkt.data(), "IVFR", 4);
+  wr32(pkt.data() + 4, kHeaderV2);
+  wr32(pkt.data() + 8, 2u);  // IV_WIRE_V2
+  wr32(pkt.data() + 12, 0u);  // capabilities
+  wr32(pkt.data() + 16, kHeaderV2);  // total length
+  wr32(pkt.data() + 20, kWireFullFrame | kWireFullResources);
+  wr64(pkt.data() + 24, lease.epoch);
+  wr32(pkt.data() + 32, lease.surface);
+  wr32(pkt.data() + 36, lease.slot);
+  wr64(pkt.data() + 40, lease.generation);
+  wr64(pkt.data() + 48, lease.serial);
+  wr64(pkt.data() + 56, 0u);  // base_serial
+  wr64(pkt.data() + 64, 0u);  // ticket
+  wr32(pkt.data() + 72, 1u);  // atlas_generation
+  wr32(pkt.data() + 76, static_cast<uint32_t>(kWidth));
+  wr32(pkt.data() + 80, static_cast<uint32_t>(kHeight));
+  wrf(pkt.data() + 84, static_cast<float>(kScale));
+  wrf(pkt.data() + 88, 0.0f);
+  wrf(pkt.data() + 92, 0.0f);
+  wrf(pkt.data() + 96, static_cast<float>(kWidth));
+  wrf(pkt.data() + 100, static_cast<float>(kHeight));
+  wrf(pkt.data() + 104, 0.0f);
+  wrf(pkt.data() + 108, 0.0f);
+  wrf(pkt.data() + 112, 0.0f);
+  wrf(pkt.data() + 116, 1.0f);
+  wr32(pkt.data() + 120, 0u);  // backdrop
+  wr32(pkt.data() + 124, 0u);  // instance_count
+  wr32(pkt.data() + 128, 0u);  // damage_count
+  wr32(pkt.data() + 132, 0u);  // update_count
+  wr32(pkt.data() + 136, kHeaderV2);  // damage_off
+  wr32(pkt.data() + 140, kHeaderV2);  // updates_off
+  wr32(pkt.data() + 144, kHeaderV2);  // instances_off
+  wr32(pkt.data() + 148, kHeaderV2);  // pixels_off
+  wr32(pkt.data() + 152, 0u);  // op_count
+  wr32(pkt.data() + 156, kHeaderV2);  // ops_off
+  wr64(pkt.data() + 160, 0u);  // ops_first_seq
+  return pkt;
+}
+
+// Builds a minimal, structurally valid IV_WIRE_V1 packet (152-byte header) with
+// a non-zero backdrop id so we verify zan_gpu_win.cpp pre-rejects it before
+// iv_gpu_bind() disturbs the live surface binding.
+std::vector<uint8_t> build_valid_v1_backdrop_packet(const ZanLease& lease,
+                                                    uint32_t backdrop_id) {
+  constexpr uint32_t kHeaderV1 = 152;
+  std::vector<uint8_t> pkt(kHeaderV1, 0);
+  memcpy(pkt.data(), "IVFR", 4);
+  wr32(pkt.data() + 4, kHeaderV1);
+  wr32(pkt.data() + 8, 1u);  // IV_WIRE_V1
+  wr32(pkt.data() + 12, IV_CAP_BACKDROP);  // required by iv_wire.c for non-zero backdrop
+  wr32(pkt.data() + 16, kHeaderV1);  // total length
+  wr32(pkt.data() + 20, kWireFullFrame | kWireFullResources);
+  wr64(pkt.data() + 24, lease.epoch);
+  wr32(pkt.data() + 32, lease.surface);
+  wr32(pkt.data() + 36, lease.slot);
+  wr64(pkt.data() + 40, lease.generation);
+  wr64(pkt.data() + 48, lease.serial);
+  wr64(pkt.data() + 56, 0u);  // base_serial
+  wr64(pkt.data() + 64, 0u);  // ticket
+  wr32(pkt.data() + 72, 1u);  // atlas_generation
+  wr32(pkt.data() + 76, static_cast<uint32_t>(kWidth));
+  wr32(pkt.data() + 80, static_cast<uint32_t>(kHeight));
+  wrf(pkt.data() + 84, static_cast<float>(kScale));
+  wrf(pkt.data() + 88, 0.0f);
+  wrf(pkt.data() + 92, 0.0f);
+  wrf(pkt.data() + 96, static_cast<float>(kWidth));
+  wrf(pkt.data() + 100, static_cast<float>(kHeight));
+  wrf(pkt.data() + 104, 0.0f);
+  wrf(pkt.data() + 108, 0.0f);
+  wrf(pkt.data() + 112, 0.0f);
+  wrf(pkt.data() + 116, 1.0f);
+  wr32(pkt.data() + 120, backdrop_id);
+  wr32(pkt.data() + 124, 0u);  // instance_count
+  wr32(pkt.data() + 128, 0u);  // damage_count
+  wr32(pkt.data() + 132, 0u);  // update_count
+  wr32(pkt.data() + 136, kHeaderV1);  // damage_off
+  wr32(pkt.data() + 140, kHeaderV1);  // updates_off
+  wr32(pkt.data() + 144, kHeaderV1);  // instances_off
+  wr32(pkt.data() + 148, kHeaderV1);  // pixels_off
+  return pkt;
 }
 
 bool parse_wire_header(const std::vector<uint8_t>& pkt, WireHeaderInfo& out) {
@@ -619,6 +720,38 @@ int main(int argc, char** argv) {
   high_gen_lease.generation = next_gen;
   CHECK(!gpu_api->encode(gpu1, high_gen_lease, wt1.ctx, wt1.target,
                          trunc_high_gen.data(), trunc_high_gen.size()));
+
+  // Structurally valid higher-generation wire v2 packet sent to a v1 device:
+  // prove iv_wire_inspect accepts it first, then verify abi_version != IV_WIRE_V1
+  // rejects BEFORE iv_gpu_bind so the original generation binding survives.
+  ZanLease high_gen_v2_lease = high_gen_lease;
+  high_gen_v2_lease.serial = 1;
+  const std::vector<uint8_t> valid_high_gen_v2 =
+      build_valid_v2_packet(high_gen_v2_lease);
+  iv_frame v2_inspected = {};
+  v2_inspected.struct_size = sizeof(v2_inspected);
+  CHECK(iv_wire_inspect(valid_high_gen_v2.data(), valid_high_gen_v2.size(),
+                        &v2_inspected) == IV_OK);
+  CHECK(v2_inspected.abi_version == IV_WIRE_V2);
+  CHECK(!gpu_api->encode(gpu1, high_gen_v2_lease, wt1.ctx, wt1.target,
+                         valid_high_gen_v2.data(), valid_high_gen_v2.size()));
+
+  // Structurally valid higher-generation wire v1 packet with non-zero backdrop:
+  // prove iv_wire_inspect accepts it (with IV_CAP_BACKDROP), then verify
+  // zan_gpu_win.cpp rejects BEFORE iv_gpu_bind so original binding survives.
+  const std::vector<uint8_t> valid_high_gen_backdrop =
+      build_valid_v1_backdrop_packet(high_gen_v2_lease, 1u);
+  iv_frame bd_inspected = {};
+  bd_inspected.struct_size = sizeof(bd_inspected);
+  CHECK(iv_wire_inspect(valid_high_gen_backdrop.data(),
+                        valid_high_gen_backdrop.size(),
+                        &bd_inspected) == IV_OK);
+  CHECK(bd_inspected.abi_version == IV_WIRE_V1);
+  CHECK(bd_inspected.capabilities == IV_CAP_BACKDROP);
+  CHECK(bd_inspected.backdrop == 1u);
+  CHECK(!gpu_api->encode(gpu1, high_gen_v2_lease, wt1.ctx, wt1.target,
+                         valid_high_gen_backdrop.data(),
+                         valid_high_gen_backdrop.size()));
 
   // Null / zero / oversized / malformed wire payloads.
   CHECK(!gpu_api->encode(gpu1, to_gpu_lease(pkt3.lease), wt1.ctx, wt1.target,

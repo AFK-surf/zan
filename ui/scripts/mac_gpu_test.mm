@@ -94,6 +94,52 @@ static void Run(const ZanGpuApi* api, id<MTLDevice> device, uint64_t epoch) {
     packet[0] ^= 1;
     assert(!encode([queue commandBuffer], length));
     packet[0] ^= 1;
+    // Single-field serial mismatch must be rejected before iv_gpu_bind/encode.
+    ZanLease bad_serial = key;
+    bad_serial.serial = key.serial + 1;
+    assert(!api->encode(gpu, bad_serial, (__bridge void*)[queue commandBuffer],
+                        (__bridge void*)target, packet, length));
+    // Single-field epoch mismatch must be rejected on encode, retire and unbind.
+    ZanLease bad_epoch = key;
+    bad_epoch.epoch = epoch + 99;
+    assert(!api->encode(gpu, bad_epoch, (__bridge void*)[queue commandBuffer],
+                        (__bridge void*)target, packet, length));
+    assert(!api->retire(gpu, bad_epoch));
+    assert(!api->unbind(gpu, bad_epoch));
+    // Truncated higher-generation packet with matching outer lease must be
+    // rejected by iv_wire_inspect before iv_gpu_bind disturbs the live binding.
+    {
+      iv_frame high_f = f;
+      high_f.flags = IV_FULL_FRAME | IV_FULL_RESOURCES;
+      high_f.generation = f.generation + 1;
+      uint8_t high_pkt[1024];
+      size_t high_len = 0;
+      assert(iv_wire_encode(&high_f, quad, IV_INSTANCE_FLOATS, high_pkt,
+                            sizeof(high_pkt), &high_len) == IV_OK);
+      assert(high_len > 160);
+      ZanLease high_key{epoch, high_f.generation, high_f.serial, high_f.surface,
+                        high_f.slot};
+      assert(!api->encode(gpu, high_key, (__bridge void*)[queue commandBuffer],
+                          (__bridge void*)target, high_pkt, high_len - 1));
+      // Structurally valid higher-generation wire v2 packet sent to a v1 device
+      // must also be pre-rejected before iv_gpu_bind.
+      high_f.abi_version = IV_WIRE_V2;
+      size_t v2_len = 0;
+      assert(iv_wire_encode(&high_f, quad, IV_INSTANCE_FLOATS, high_pkt,
+                            sizeof(high_pkt), &v2_len) == IV_OK);
+      assert(!api->encode(gpu, high_key, (__bridge void*)[queue commandBuffer],
+                          (__bridge void*)target, high_pkt, v2_len));
+      // Structurally valid higher-generation wire v1 packet claiming an
+      // ungranted capability (IV_CAP_BACKDROP) must also be pre-rejected
+      // before iv_gpu_bind so original generation binding survives.
+      high_f.abi_version = IV_WIRE_V1;
+      high_f.capabilities = IV_CAP_BACKDROP;
+      size_t cap_len = 0;
+      assert(iv_wire_encode(&high_f, quad, IV_INSTANCE_FLOATS, high_pkt,
+                            sizeof(high_pkt), &cap_len) == IV_OK);
+      assert(!api->encode(gpu, high_key, (__bridge void*)[queue commandBuffer],
+                          (__bridge void*)target, high_pkt, cap_len));
+    }
     auto cb = [queue commandBuffer];
     int ended = -1, reply = -1, retires = 0;
     auto retire = [&](ZanLease k) {
@@ -121,7 +167,9 @@ static void Run(const ZanGpuApi* api, id<MTLDevice> device, uint64_t epoch) {
     assert(ended == -1 && !retires && cb.status != MTLCommandBufferStatusCompleted);
     gate.signaledValue = n+1;
     if (n == 3) {
-      assert(slots.Drain(retire));
+      assert(slots.Drain(retire, [](TestSlot& s) {
+        [s.buffer waitUntilCompleted];
+      }));
       assert(ended == 0 && reply == -1 && retires == 1);
     }
     auto read = [reader commandBuffer];
@@ -156,8 +204,13 @@ static void Run(const ZanGpuApi* api, id<MTLDevice> device, uint64_t epoch) {
     for (int j = 0; j < 4096; ++j)
       assert(pixels[j] == (j % 64 < 32 ? image : clear));
     if (n < 3) {
-      assert(slots.Finish(n, retire, [](uint32_t) { return false; },
-                          [] { return std::optional<std::vector<uint8_t>>(); }));
+      assert(slots.Finish(
+          n,
+          [](const TestSlot& s) {
+            return s.buffer.status == MTLCommandBufferStatusCompleted;
+          },
+          retire, [](uint32_t) { return false; },
+          [] { return std::optional<std::vector<uint8_t>>(); }));
       assert(ended == (n != 2) && reply == (n == 0));
       if (!n) {
         // The consumer is still sampling this mailbox. A new generation may
@@ -177,7 +230,55 @@ static void Run(const ZanGpuApi* api, id<MTLDevice> device, uint64_t epoch) {
   }
   assert(api->destroy(gpu));
   printf("epoch=%llu surfaces=2 frames=4 same IOSurface, scheduled, bidirectional waits, "
-         "full + incremental image, 16384 pixels exact, corrupt/truncated/oversize/stale rejected, release/cancel/forget/context drain retired once\n", epoch);
+         "full + incremental image, 16384 pixels exact, corrupt/truncated/oversize/stale/serial/epoch/high-gen-v2 rejected, release/cancel/forget/context drain retired once\n", epoch);
+}
+
+static void RunV2Smoke(const ZanGpuApi2* api2, id<MTLDevice> device, uint64_t epoch) {
+  assert(api2 && api2->struct_size >= sizeof(ZanGpuApi2) && api2->take_report);
+  auto queue = [device newCommandQueue];
+  auto gpu = api2->calls.create((__bridge void*)device, (__bridge void*)queue, epoch);
+  assert(gpu);
+  NSDictionary* info = @{(id)kIOSurfaceWidth: @32, (id)kIOSurfaceHeight: @32,
+                         (id)kIOSurfaceBytesPerElement: @4, (id)kIOSurfacePixelFormat: @(0x42475241u)};
+  auto surface = IOSurfaceCreate((__bridge CFDictionaryRef)info);
+  auto target = gpu::ZanTarget(device, surface);
+  CFRelease(surface);
+  iv_frame f = {};
+  f.struct_size = sizeof(f);
+  f.abi_version = IV_WIRE_V2;
+  f.flags = IV_FULL_FRAME | IV_FULL_RESOURCES;
+  f.epoch = epoch;
+  f.surface = 1;
+  f.generation = 1;
+  f.serial = 1;
+  f.slot = 0;
+  f.width = f.logical_width = f.height = f.logical_height = 32;
+  f.scale = f.atlas_generation = 1;
+  f.clear[3] = 1;
+  uint8_t pkt[512];
+  size_t len = 0;
+  assert(iv_wire_encode(&f, nullptr, 0, pkt, sizeof(pkt), &len) == IV_OK);
+  ZanLease key{epoch, f.generation, f.serial, f.surface, f.slot};
+  ZanLease bad_epoch = key;
+  bad_epoch.epoch = epoch + 1;
+  assert(!api2->calls.encode(gpu, bad_epoch, (__bridge void*)[queue commandBuffer],
+                             (__bridge void*)target, pkt, len));
+  auto cb = [queue commandBuffer];
+  assert(api2->calls.encode(gpu, key, (__bridge void*)cb, (__bridge void*)target, pkt, len));
+  [cb commit];
+  [cb waitUntilCompleted];
+  assert(cb.status == MTLCommandBufferStatusCompleted);
+  uint8_t report[ZAN_MAX_REPORT];
+  (void)api2->take_report(gpu, report, sizeof(report));
+  // Busy lease: destroy MUST return false without freeing handle; after retire
+  // it MUST succeed cleanly.
+  assert(!api2->calls.destroy(gpu));
+  assert(!api2->calls.retire(gpu, bad_epoch));
+  assert(api2->calls.retire(gpu, key));
+  assert(!api2->calls.unbind(gpu, bad_epoch));
+  assert(api2->calls.unbind(gpu, key));
+  assert(api2->calls.destroy(gpu));
+  printf("epoch=%llu zan_gpu_v2 wire-v2 encode/retire/unbind/destroy ok\n", epoch);
 }
 
 int main(int argc, char** argv) {
@@ -187,7 +288,8 @@ int main(int argc, char** argv) {
     if (!handle) fprintf(stderr, "%s\n", dlerror());
     assert(handle);
     auto api = reinterpret_cast<const ZanGpuApi* (*)()>(dlsym(handle, "zan_gpu_v1"));
-    assert(api);
+    auto api2 = reinterpret_cast<const ZanGpuApi2* (*)()>(dlsym(handle, "zan_gpu_v2"));
+    assert(api && api2);
     auto device = MTLCreateSystemDefaultDevice();
     if (!device) {
       puts("No Metal device, checked GPU library load only");
@@ -196,6 +298,7 @@ int main(int argc, char** argv) {
     printf("%s loaded %s\n", device.name.UTF8String, argv[1]);
     Run(api(), device, 1);
     Run(api(), device, 2);
+    RunV2Smoke(api2(), device, 3);
   }
   return 0;
 }
