@@ -1,26 +1,26 @@
-name: Windows ADR-010 Real Upgrade Drill
+name: Windows Real Upgrade Drill (ADR-011 / ADR-010)
 
 on:
   workflow_dispatch:
     inputs:
       legacy_version:
-        description: Legacy v1 release version (Application\ layout)
+        description: Legacy v1 release version (used only for ADR-010 v2 target drills)
         type: string
         default: '0.5.11'
       base_version:
-        description: Base v2 release version (app-<ver>\ layout + ZanUpdateService)
+        description: Base release version to upgrade from (e.g. 0.5.14 ADR-010 v2 or 0.5.15 ADR-011 fixed Application\)
         type: string
-        default: '0.5.12'
+        default: '0.5.14'
       target_version:
-        description: Target v2 release version served by live feed
+        description: Target release version served by live feed
         type: string
-        default: '0.5.13'
+        default: '0.5.15'
       feed_base_url:
         description: Official signed release feed base URL
         type: string
         default: 'https://zan.bz/r'
       allow_full_fallback:
-        description: Allow full installer fallback in Path 2 instead of requiring delta
+        description: Allow full installer fallback in legacy ADR-010 Path 2 instead of requiring delta
         type: boolean
         default: false
 
@@ -110,6 +110,30 @@ jobs:
           if (Test-Path -LiteralPath $dir) { throw "Residual $dir remained after uninstall" }
           if ($null -ne (Get-Service -Name ZanUpdateService -ErrorAction SilentlyContinue)) { throw "ZanUpdateService still registered after uninstall" }
           if ($null -ne (Get-ScheduledTask -TaskName ZanUpdateTaskMachine -ErrorAction SilentlyContinue)) { throw "ZanUpdateTaskMachine still registered after uninstall" }
+          $inboxes = @(Get-ChildItem -LiteralPath $env:ProgramData -Filter 'ZanUpdateInbox-*' -ErrorAction SilentlyContinue)
+          if ($inboxes.Count -gt 0) { throw "Residual ProgramData inbox directories remained: $($inboxes.FullName -join ', ')" }
+          $updaterData = Join-Path $env:ProgramData 'Zan\Updater'
+          if (Test-Path -LiteralPath $updaterData) {
+            $stages = @(Get-ChildItem -LiteralPath $updaterData -ErrorAction SilentlyContinue | Where-Object { $_.Name -like 'stage-*' -or $_.Name -like 'apply-*' })
+            if ($stages.Count -gt 0) { throw "Residual ProgramData\Zan\Updater stage/apply directories remained: $($stages.FullName -join ', ')" }
+          }
+          foreach ($rk in @(
+            'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\Zan',
+            'HKLM:\SOFTWARE\Clients\StartMenuInternet\Zan',
+            'HKLM:\SOFTWARE\Classes\ZanHTML'
+          )) {
+            if (Test-Path -LiteralPath $rk) { throw "Residual registry key remained after uninstall: $rk" }
+          }
+          if ($null -ne (Get-ItemProperty -Path 'HKLM:\SOFTWARE\RegisteredApplications' -Name 'Zan' -ErrorAction SilentlyContinue)) {
+            throw "Residual HKLM RegisteredApplications\Zan remained after uninstall"
+          }
+          foreach ($lnk in @(
+            (Join-Path $env:ProgramData 'Microsoft\Windows\Start Menu\Programs\Zan\Zan.lnk'),
+            (Join-Path $env:ProgramData 'Microsoft\Windows\Start Menu\Programs\Zan\Uninstall Zan.lnk'),
+            (Join-Path $env:PUBLIC 'Desktop\Zan.lnk')
+          )) {
+            if (Test-Path -LiteralPath $lnk) { throw "Residual shortcut remained after uninstall: $lnk" }
+          }
           Remove-Item -LiteralPath $marker -Force -ErrorAction SilentlyContinue
 
       - name: Check 60s duration target
