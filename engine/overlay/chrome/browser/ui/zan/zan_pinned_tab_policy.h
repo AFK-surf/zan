@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <limits>
 #include <span>
+#include <string>
 #include <string_view>
 
 namespace zan {
@@ -129,17 +130,18 @@ enum class PinnedTabCloseAction {
   kSwitchOrNoop,    // Already-unloaded pinned tab: switch focus away or no-op
 };
 
-// Matches Zen's `onCloseTabShortcut` with `unload-switch` and
-// `closeIfPending = false`:
-// - Unpinned tabs always close.
-// - Explicit context-menu "Close Tab" or batch close closes pinned tabs too.
-// - Ctrl/Cmd+W or row close on a live pinned tab unloads it and switches away.
-// - Ctrl/Cmd+W or row close on an already-unloaded pinned tab never deletes it;
-//   it switches focus to another live tab if active, or no-ops.
+// The row keeps live active or away-from-home pins. Shortcuts keep every pin.
 constexpr PinnedTabCloseAction DecidePinnedTabClose(
     bool is_pinned,
     bool is_discarded,
-    PinnedCloseTrigger trigger) noexcept {
+    PinnedCloseTrigger trigger,
+    bool active = false,
+    bool away_from_pin = false) noexcept {
+  if (trigger == PinnedCloseTrigger::kSidebarRowClose) {
+    return is_pinned && !is_discarded && (active || away_from_pin)
+               ? PinnedTabCloseAction::kUnloadAndSwitch
+               : PinnedTabCloseAction::kCloseTab;
+  }
   if (!is_pinned) {
     return PinnedTabCloseAction::kCloseTab;
   }
@@ -149,6 +151,21 @@ constexpr PinnedTabCloseAction DecidePinnedTabClose(
   }
   return is_discarded ? PinnedTabCloseAction::kSwitchOrNoop
                       : PinnedTabCloseAction::kUnloadAndSwitch;
+}
+
+constexpr bool ResetOnPinnedWake(PinnedCloseTrigger trigger,
+                                 bool essential,
+                                 bool away_from_pin) noexcept {
+  return trigger == PinnedCloseTrigger::kSidebarRowClose && !essential &&
+         away_from_pin;
+}
+
+// A background wake may already have navigated elsewhere. Never retry a stale reset.
+inline bool ConsumePinnedWakeReset(std::string& reset_from_url,
+                                   std::string_view visible_url) noexcept {
+  const bool reset = !reset_from_url.empty() && reset_from_url == visible_url;
+  reset_from_url.clear();
+  return reset;
 }
 
 struct PinnedUnloadCandidate {

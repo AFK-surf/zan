@@ -68,9 +68,14 @@ constexpr PinnedTabCloseAction DecideEssentialCloseAction(
     bool is_essential_bound,
     bool is_pinned,
     bool is_discarded,
-    PinnedCloseTrigger trigger) noexcept {
+    PinnedCloseTrigger trigger,
+    bool active = false,
+    bool away_from_pin = false) noexcept {
+  if (is_essential_bound && trigger == PinnedCloseTrigger::kSidebarRowClose) {
+    trigger = PinnedCloseTrigger::kShortcut;
+  }
   return DecidePinnedTabClose(is_pinned || is_essential_bound, is_discarded,
-                              trigger);
+                              trigger, active, away_from_pin);
 }
 
 // Executing `resetFavorite` navigates a live/discarded Essential-bound tab back

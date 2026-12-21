@@ -13,6 +13,7 @@ import "view"
 
 #derive(Eq)
 pub struct TabItem {
+  pub row_key : Int
   pub id : Int
   pub title : String
   pub url : String
@@ -433,6 +434,7 @@ pub fn SidebarSnapshot::empty() -> SidebarSnapshot {
 
 pub fn TabItem::empty(id : Int) -> TabItem {
   TabItem::{
+    row_key: 0,
     id,
     title: "",
     url: "",
@@ -921,6 +923,7 @@ fn sj_parse_tabs(j : SnapJson) -> Array[TabItem] {
       let mut audible = false
       let mut muted = false
       let mut discarded = false
+      let mut row_key = 0
       let mut pinned_url = ""
       let mut essential_id = ""
       while sj_next_key(j) {
@@ -936,11 +939,12 @@ fn sj_parse_tabs(j : SnapJson) -> Array[TabItem] {
         else if r.key_is("audible") { audible = sj_read_bool(j, false) }
         else if r.key_is("muted") { muted = sj_read_bool(j, false) }
         else if r.key_is("discarded") { discarded = sj_read_bool(j, false) }
+        else if r.key_is("rowKey") { row_key = sj_read_int(j, 0) }
         else if r.key_is("pinnedUrl") { pinned_url = sj_read_str(j, "") }
         else if r.key_is("essentialId") { essential_id = sj_read_str(j, "") }
         else { sj_skip(j) }
       }
-      out.push(TabItem::{ id, title, url, space_id, folder_id, pinned, in_split, split_id, loading, audible, muted, discarded, pinned_url, essential_id })
+      out.push(TabItem::{ row_key, id, title, url, space_id, folder_id, pinned, in_split, split_id, loading, audible, muted, discarded, pinned_url, essential_id })
     }
   }
   out
@@ -2083,6 +2087,7 @@ pub struct SidebarStore {
   last_sidebar_dismiss_seq : signals::Ref[Int]
   pub has_applied_snapshot : signals::Ref[Bool]
   pub last_effective_space_id : signals::Ref[String]
+  pub row_sessions : Map[Int, signals::Signal[Int]]
   pub tab_signals : Map[Int, signals::Signal[TabItem]]
   pub profile_signals : Map[String, signals::Signal[ProfileItem]]
   pub space_signals : Map[String, signals::Signal[SpaceItem]]
@@ -2474,6 +2479,7 @@ pub fn SidebarStore::new(
     last_sidebar_dismiss_seq: signals::ref_new(0),
     has_applied_snapshot: signals::ref_new(false),
     last_effective_space_id: signals::ref_new(""),
+    row_sessions: Map::new(),
     tab_signals: Map::new(),
     profile_signals: Map::new(),
     space_signals: Map::new(),
@@ -3120,7 +3126,7 @@ fn same_tab_layout(a : Array[TabItem], b : Array[TabItem]) -> Bool {
   while i < a.length() {
     let x = a[i]
     let y = b[i]
-    if x.id != y.id || x.space_id != y.space_id || x.folder_id != y.folder_id || x.pinned != y.pinned || x.essential_id != y.essential_id {
+    if x.id != y.id || x.row_key != y.row_key || x.space_id != y.space_id || x.folder_id != y.folder_id || x.pinned != y.pinned || x.essential_id != y.essential_id {
       return false
     }
     i = i + 1
@@ -3353,6 +3359,10 @@ fn snapshot_matches_ahead_layout(prev : SidebarSnapshot, next : SidebarSnapshot)
   true
 }
 
+fn TabItem::row_id(self : TabItem) -> Int {
+  if self.row_key > 0 { -1 - self.row_key } else { self.id }
+}
+
 fn snapshot_tabs_layout_changed(prev : Array[TabItem], next : Array[TabItem]) -> Bool {
   if prev.length() != next.length() {
     return true
@@ -3360,7 +3370,7 @@ fn snapshot_tabs_layout_changed(prev : Array[TabItem], next : Array[TabItem]) ->
   for i in 0..<prev.length() {
     let a = prev[i]
     let b = next[i]
-    if a.id != b.id || a.space_id != b.space_id || a.folder_id != b.folder_id ||
+    if a.row_id() != b.row_id() || a.space_id != b.space_id || a.folder_id != b.folder_id ||
       a.pinned != b.pinned || a.in_split != b.in_split || a.split_id != b.split_id {
       return true
     }
@@ -3434,8 +3444,12 @@ fn snapshot_active_tab_closed(had : Bool, prev : SidebarSnapshot, next : Sidebar
   if prev.active_tab_id <= 0 || next.active_tab_id <= 0 || next.active_tab_id == prev.active_tab_id {
     return false
   }
+  let mut active_row = prev.active_tab_id
+  for t in prev.tabs {
+    if t.id == prev.active_tab_id { active_row = t.row_id(); break }
+  }
   for t in next.tabs {
-    if t.id == prev.active_tab_id {
+    if t.row_id() == active_row {
       return false
     }
   }
@@ -3453,12 +3467,12 @@ fn snapshot_tabs_come_or_go(had : Bool, prev : SidebarSnapshot, next : SidebarSn
   }
   let was : Map[Int, Bool] = Map::new()
   for t in prev.tabs {
-    was[t.id] = true
+    was[t.row_id()] = true
   }
   let mut kept = 0
   let mut came = 0
   for t in next.tabs {
-    if was.contains(t.id) {
+    if was.contains(t.row_id()) {
       kept += 1
     } else {
       came += 1
@@ -3619,6 +3633,12 @@ fn SidebarStore::apply_snapshot_inner(self : SidebarStore, snap : SidebarSnapsho
     let next_unpinned : Array[Int] = []
     for t in snap.tabs {
       index[t.id] = t
+      if t.row_key > 0 {
+        match self.row_sessions.get(t.row_key) {
+          Some(sig) => sig.set(t.id)
+          None => self.row_sessions[t.row_key] = signals::signal(t.id)
+        }
+      }
       next_live_ids.push(t.id)
       match self.tab_signals.get(t.id) {
         Some(sig) => sig.set(t)
@@ -3660,6 +3680,11 @@ fn SidebarStore::apply_snapshot_inner(self : SidebarStore, snap : SidebarSnapsho
         None => {
           self.folder_tab_signals[fid] = signals::signal(members)
         }
+      }
+    }
+    for t in prev.tabs {
+      if t.row_key > 0 && self.row_sessions.get(t.row_key) is Some(sig) && !index.contains(sig.untracked()) {
+        self.row_sessions.remove(t.row_key)
       }
     }
     self.tabs_by_id.v = index

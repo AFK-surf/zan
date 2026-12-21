@@ -635,7 +635,9 @@ class ZanInvarSidebar : public TabStripModelObserver,
     std::string folder_id;
     std::string pinned_url = {};
     std::string essential_id = {};
+    std::string reset_from_url = {};
   };
+  TabPlacement* FindTabPlacement(const std::string& profile_id, int tab_id);
 
   struct PendingArchive {
     PendingArchive();

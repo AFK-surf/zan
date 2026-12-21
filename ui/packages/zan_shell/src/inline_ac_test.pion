@@ -2,6 +2,7 @@
 
 fn mk_ac_tab(id : Int, title : String, url : String) -> TabItem {
   TabItem::{
+    row_key: 0,
     id,
     title,
     url,

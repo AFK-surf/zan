@@ -59,7 +59,7 @@ int main() {
   assert(ShouldExecuteResetPinnedTab(true, "https://a.test/",
                                      "https://a.test/sub", false));
 
-  // 3. Close decision matrix (Zen unload-switch, closeIfPending=false).
+  // 3. Close decision matrix.
   assert(DecidePinnedTabClose(false, false, PinnedCloseTrigger::kShortcut) ==
          PinnedTabCloseAction::kCloseTab);
   assert(DecidePinnedTabClose(false, true, PinnedCloseTrigger::kShortcut) ==
@@ -68,12 +68,23 @@ int main() {
          PinnedTabCloseAction::kUnloadAndSwitch);
   assert(DecidePinnedTabClose(true, true, PinnedCloseTrigger::kShortcut) ==
          PinnedTabCloseAction::kSwitchOrNoop);
-  assert(DecidePinnedTabClose(true, false,
-                              PinnedCloseTrigger::kSidebarRowClose) ==
-         PinnedTabCloseAction::kUnloadAndSwitch);
-  assert(DecidePinnedTabClose(true, true,
-                              PinnedCloseTrigger::kSidebarRowClose) ==
-         PinnedTabCloseAction::kSwitchOrNoop);
+  for (bool active : {false, true}) {
+    for (bool away : {false, true}) {
+      for (bool discarded : {false, true}) {
+        const auto row = PinnedCloseTrigger::kSidebarRowClose;
+        assert(DecidePinnedTabClose(true, discarded, row, active, away) ==
+               (!discarded && (active || away)
+                    ? PinnedTabCloseAction::kUnloadAndSwitch
+                    : PinnedTabCloseAction::kCloseTab));
+        assert(DecidePinnedTabClose(false, discarded, row, active, away) ==
+               PinnedTabCloseAction::kCloseTab);
+        assert(DecidePinnedTabClose(true, discarded,
+                                    PinnedCloseTrigger::kShortcut, active, away) ==
+               (discarded ? PinnedTabCloseAction::kSwitchOrNoop
+                          : PinnedTabCloseAction::kUnloadAndSwitch));
+      }
+    }
+  }
   assert(DecidePinnedTabClose(true, false,
                               PinnedCloseTrigger::kContextMenuClose) ==
          PinnedTabCloseAction::kCloseTab);
@@ -82,6 +93,28 @@ int main() {
          PinnedTabCloseAction::kCloseTab);
   assert(DecidePinnedTabClose(true, false, PinnedCloseTrigger::kBatchClose) ==
          PinnedTabCloseAction::kCloseTab);
+
+  assert(ResetOnPinnedWake(PinnedCloseTrigger::kSidebarRowClose, false, true));
+  assert(!ResetOnPinnedWake(PinnedCloseTrigger::kShortcut, false, true));
+  assert(!ResetOnPinnedWake(PinnedCloseTrigger::kSidebarRowClose, true, true));
+  assert(!ResetOnPinnedWake(PinnedCloseTrigger::kSidebarRowClose, false, false));
+
+  {
+    const std::string child = "https://docs.example/thread";
+    std::string from = child;
+    assert(ConsumePinnedWakeReset(from, child));
+    assert(from.empty());
+    assert(!ConsumePinnedWakeReset(from, child));
+
+    from = child;
+    assert(!ConsumePinnedWakeReset(from, "https://docs.example/new"));
+    assert(from.empty());
+    assert(!ConsumePinnedWakeReset(from, child));
+
+    from = child;
+    assert(!ConsumePinnedWakeReset(from, ""));
+    assert(from.empty());
+  }
 
   // 4. Focus target selection after unloading a pinned tab.
   {
