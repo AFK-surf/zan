@@ -1,0 +1,82 @@
+// First run's opening: every timing and strength of it, by name.
+
+pub let OB_HINT_MS : Int = 0
+pub let OB_HINT_LIFT : Int = 1
+pub let OB_SPEED : Int = 2
+pub let OB_REFRACT : Int = 3
+pub let OB_MESH : Int = 4
+pub let OB_RECOIL : Int = 5
+pub let OB_RIDGE_TO : Int = 6
+pub let OB_RIDGE_W : Int = 7
+pub let OB_CURVE : Int = 8
+pub let OB_BLUR : Int = 9
+pub let OB_DIM : Int = 10
+pub let OB_DIM_REST : Int = 11
+pub let OB_GLOW : Int = 12
+pub let OB_RAINBOW : Int = 13
+pub let OB_RAINBOW_R : Int = 14
+pub let OB_RAINBOW_SOFT : Int = 15
+pub let OB_CHROMA : Int = 16
+pub let OB_MOTES : Int = 17
+pub let OB_MOTE_RATE : Int = 18
+pub let OB_MOTE_SIZE : Int = 19
+pub let OB_CAT_AT : Int = 20
+pub let OB_CAT_RISE_MS : Int = 21
+pub let OB_CAT_BIG : Int = 22
+pub let OB_CAT_W : Int = 23
+pub let OB_SHRINK_AT : Int = 24
+pub let OB_SHRINK_MS : Int = 25
+pub let OB_SHRINK_SPRING : Int = 26
+pub let OB_WHITE_FROM : Int = 27
+pub let OB_WHITE_BY : Int = 28
+pub let OB_RADIUS : Int = 29
+pub let OB_WORDS_MS : Int = 30
+pub let OB_WORDS_RISE : Int = 31
+pub let OB_IMPORT_MS : Int = 32
+
+///| The opening's numbers, by `OB_…`.
+pub struct ObTune {
+  vals : Array[Double]
+}
+
+pub fn ob_tune_new() -> ObTune {
+  ObTune::{ vals: [
+    1000.0, // OB_HINT_MS
+    1.0, // OB_HINT_LIFT
+    1.0, // OB_SPEED
+    2.5, // OB_REFRACT
+    2.0, // OB_MESH
+    2.0, // OB_RECOIL
+    0.34, // OB_RIDGE_TO
+    0.09, // OB_RIDGE_W
+    0.045, // OB_CURVE
+    8.0, // OB_BLUR
+    0.5, // OB_DIM
+    0.123, // OB_DIM_REST
+    1.0, // OB_GLOW
+    1.0, // OB_RAINBOW
+    1.0, // OB_RAINBOW_R
+    2.4, // OB_RAINBOW_SOFT
+    1.0, // OB_CHROMA
+    1.0, // OB_MOTES
+    360.0, // OB_MOTE_RATE
+    0.4, // OB_MOTE_SIZE
+    1100.0, // OB_CAT_AT
+    1200.0, // OB_CAT_RISE_MS
+    0.78, // OB_CAT_BIG
+    250.0, // OB_CAT_W
+    3480.0, // OB_SHRINK_AT
+    650.0, // OB_SHRINK_MS
+    7.0, // OB_SHRINK_SPRING
+    0.12, // OB_WHITE_FROM
+    0.6, // OB_WHITE_BY
+    26.0, // OB_RADIUS
+    260.0, // OB_WORDS_MS
+    8.0, // OB_WORDS_RISE
+    440.0, // OB_IMPORT_MS
+  ] }
+}
+
+pub fn ObTune::of(self : ObTune, at : Int) -> Double {
+  self.vals[at]
+}

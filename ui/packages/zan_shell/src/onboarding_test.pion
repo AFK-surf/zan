@@ -1,0 +1,55 @@
+// Onboarding welcome scene and Settings -> About replay entry.
+
+import "lg"
+import "ui"
+import "view"
+
+fn onboarding_snapshot(dark : Bool, intent : String, ov_scope~ : String = "all", seq~ : Int = 1) -> String {
+  "{\"windowId\":\"w-ob\",\"darkMode\":\{dark},\"activeProfileId\":\"A\",\"activeSpaceId\":\"spA\",\"activeTabId\":1,\"activeUrl\":\"https://docs.example/\",\"sidebarWidth\":230,\"spaces\":[{\"id\":\"spA\",\"name\":\"Work\",\"profileId\":\"A\"}],\"tabs\":[{\"id\":1,\"title\":\"Docs\",\"url\":\"https://docs.example/\",\"spaceId\":\"spA\"}],\"updateStatus\":{\"state\":\"up-to-date\",\"currentVersion\":\"0.5.16\",\"chromiumVersion\":\"159.0.8154.113\",\"availableVersion\":\"\",\"layer\":\"\",\"downloadedBytes\":0,\"fullArchiveBytes\":0,\"savingsPercent\":0,\"checkedAt\":\"2026-12-21T16:00:00Z\",\"message\":\"\"},\"overlay\":{\"open\":true,\"seq\":\{seq},\"intent\":\"\{intent}\",\"scope\":\"\{ov_scope}\",\"initialQuery\":\"\"}}"
+}
+
+test "Settings About includes Onboarding Replay button that opens welcome overlay" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let store = SidebarStore::new(19901, fn(m, p) { calls.push(m + ":" + p) }, fn(_, _, _, _) { () })
+    let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_overlay_view(root, store) }, w=1280.0, h=900.0, theme=lg::ui_theme)
+    t.draw()
+    store.apply_snapshot(parse_snapshot_json(onboarding_snapshot(false, "settings", ov_scope="about")))
+    t.run_for(300.0)
+    t.draw()
+
+    debug_assert(t.find("Onboarding") is Some(_), "Settings -> About should show Onboarding row")
+    debug_assert(t.query(view::Role::Button, label="Replay") is Some(_), "Settings -> About should show Replay button")
+    calls.clear()
+    t.click(view::Role::Button, label="Replay")
+    t.draw()
+    debug_assert(
+      calls.contains("openCommandOverlay:{\"intent\":\"welcome\",\"scope\":\"all\"}"),
+      "clicking Replay must invoke openCommandOverlay welcome, got: " + calls.join(", "),
+    )
+    t.dispose()
+  })
+}
+
+test "Welcome onboarding overlay renders Welcome to Zan, transitions to import on Get Started, and closes on Escape" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let store = SidebarStore::new(19902, fn(m, p) { calls.push(m + ":" + p) }, fn(_, _, _, _) { () })
+    let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_overlay_view(root, store) }, w=1280.0, h=900.0, theme=lg::ui_theme)
+    t.draw()
+    store.apply_snapshot(parse_snapshot_json(onboarding_snapshot(false, "welcome")))
+    t.run_for(1200.0)
+    t.draw()
+
+    debug_assert(t.find("Welcome to Zan") is Some(_), "Welcome overlay must render title")
+    debug_assert(t.query(view::Role::Button, label="Get Started") is Some(_), "Welcome overlay must render Get Started button")
+    t.click(view::Role::Button, label="Get Started")
+    t.run_for(600.0)
+    t.draw()
+    calls.clear()
+    t.key(ui::key_escape)
+    t.draw()
+    debug_assert(calls.contains("overlayClose:{}"), "Escape must close Welcome overlay, got: " + calls.join(", "))
+    t.dispose()
+  })
+}

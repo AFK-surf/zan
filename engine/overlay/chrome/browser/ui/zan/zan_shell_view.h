@@ -250,6 +250,9 @@ class ZanShellView : public views::View,
 #endif
   raw_ptr<views::View> extension_popup_anchor_ = nullptr;
   bool last_fullscreen_ = false;
+  // Whether this window has had its one chance to open the first-run welcome.
+  bool welcome_considered_ = false;
+  void ShowWelcome(bool mark_seen = false);
   std::unique_ptr<ZanInvarSidebar> invar_sidebar_;
   std::unique_ptr<HeartbeatWindow> heartbeat_;
   std::unique_ptr<ZanContentWindowDragController> content_window_drag_;

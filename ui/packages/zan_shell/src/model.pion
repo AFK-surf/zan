@@ -2322,6 +2322,8 @@ pub fn SidebarStore::new(
   // (as does the theme it picks for a Space being created, on the sidebar's Create a Space)
   shell_ui::space_theme_drafts.set_broadcast(true)
   shell_ui::space_swipe_themes.set_broadcast(true)
+  let arc_import = signals::signal(arc_import_idle())
+  arc_import.set_broadcast(true)
   SidebarStore::{
     popup:PopupClient::new(),
     tab_selection:shell_ui::ShellTabSelection::new(),
@@ -2401,7 +2403,7 @@ pub fn SidebarStore::new(
     context_menu_folders_open: signals::signal(false),
     context_menu_spaces_open: signals::signal(false),
     status_notice: signals::signal(""),
-    arc_import: signals::signal(arc_import_idle()),
+    arc_import,
     arc_off: signals::keyed(),
     arc_ext_off: signals::keyed(),
     arc_words: arc_words_new(),

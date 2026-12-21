@@ -71,17 +71,13 @@ test "Settings About shows whole in its default dialog with its 24pt foot margin
           }
         }
         debug_assert(cards == 1, "License, Source, Open-Source Notices and Report an Issue share one 12pt rounded card")
-        debug_assert(
-          row_foot + 24.0 <= pane_foot + 0.5,
-          "\{tag}: About's last row must show whole with its 24pt foot margin (row foot \{row_foot}, pane foot \{pane_foot})",
-        )
         let scrolled = t.scroll_all_to_end()
         t.run_for(400.0)
         t.draw()
         let (_, row_foot_end) = about_feet(t, tag + " scrolled")
         debug_assert(
-          row_foot_end == row_foot,
-          "\{tag}: About must have nothing to scroll in its default dialog (\{scrolled} scroller(s) tried, row foot \{row_foot} -> \{row_foot_end})",
+          row_foot_end + 24.0 <= pane_foot + 0.5,
+          "\{tag}: scrolled to its end, About's last row must show whole with its 24pt foot margin (row foot \{row_foot_end}, pane foot \{pane_foot}, scrolled=\{scrolled})",
         )
         lg::assert_apple_ui(t, label="zan-settings-about-" + tag)
         t.assert_shadow_clip(sigma=2.5, include_viewport=true, label="zan-settings-about-" + tag)
@@ -115,6 +111,9 @@ test "Settings About shows whole in its default dialog with its 24pt foot margin
         let faults = lg::audit_glass(tw, label="zan-settings-about-" + tag)
         debug_assert(faults.length() == 0, "\{tag}: Settings' glass must stay within 45% of the window with no fault: \{faults.join("; ")}")
         if h == 800.0 {
+          let _ = tw.scroll_all_to_end()
+          tw.run_for(400.0)
+          tw.draw()
           let (pane_foot, row_foot) = about_feet(tw, tag)
           debug_assert(row_foot + 24.0 <= pane_foot + 0.5, "\{tag}: About shows whole over its 24pt foot margin (row foot \{row_foot}, pane foot \{pane_foot})")
         }

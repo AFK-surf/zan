@@ -6,6 +6,7 @@
 #include <optional>
 #include <utility>
 
+#include "base/command_line.h"
 #include "base/functional/bind.h"
 #include "base/i18n/rtl.h"
 #include "base/functional/callback.h"
@@ -19,7 +20,9 @@
 #if BUILDFLAG(IS_ANDROID) || BUILDFLAG(IS_CHROMEOS)
 #include "chrome/app/chrome_command_ids.h"
 #else
+#include "chrome/browser/browser_process.h"
 #include "chrome/browser/profiles/profile.h"
+#include "chrome/common/chrome_switches.h"
 #include "chrome/common/pref_names.h"
 #include "components/prefs/pref_service.h"
 #endif
@@ -37,6 +40,7 @@
 #include "chrome/browser/ui/zan/zan_invar_loader.h"
 #include "chrome/browser/ui/zan/zan_invar_sidebar.h"
 #include "chrome/browser/ui/zan/zan_omnibox_policy.h"
+#include "chrome/browser/ui/zan/zan_onboarding_policy.h"
 #include "chrome/browser/ui/zan/zan_overlay_widget.h"
 #include "chrome/browser/ui/zan/zan_popup.h"
 #include "chrome/browser/ui/zan/zan_peek_widget.h"
@@ -401,6 +405,8 @@ bool ZanShellView::ShowCommandOverlay(const std::string& intent,
     CompleteDeferredInvarInit();
   }
 #endif
+  if (intent == "welcome")
+    return overlay_ && overlay_->ShowWelcome();
   if (intent == "settings" || intent == "command")
     ZanInvarLoader::Get()->MarkAction(intent == "settings" ? 6 : 7);
   return overlay_ && overlay_->ShowFromHost(intent, scope, initial_query);
@@ -843,7 +849,49 @@ void ZanShellView::OnEvent(const ui::Event& event) {
   }
 }
 
+void ZanShellView::ShowWelcome(bool mark_seen) {
+  if (!overlay_ || !browser_ || !browser_->GetProfile() ||
+      browser_->GetProfile()->IsOffTheRecord()) {
+    return;
+  }
+  if (overlay_->ShowWelcome() && mark_seen) {
+#if !BUILDFLAG(IS_ANDROID) && !BUILDFLAG(IS_CHROMEOS)
+    if (PrefService* local_state =
+            g_browser_process ? g_browser_process->local_state() : nullptr;
+        local_state && local_state->FindPreference(kOnboardingSeenPref)) {
+      local_state->SetBoolean(kOnboardingSeenPref, true);
+    }
+#endif
+  }
+}
+
 void ZanShellView::OnWidgetActivationChanged(views::Widget*, bool active) {
+  // Cold start plays onboarding once when the user has not seen it yet
+  // (`zan.onboarding_seen` is false), or on `--force-first-run`.
+  if (active && !welcome_considered_) {
+    welcome_considered_ = true;
+    static bool welcomed = false;
+#if !BUILDFLAG(IS_ANDROID) && !BUILDFLAG(IS_CHROMEOS)
+    const base::CommandLine* cmd = base::CommandLine::ForCurrentProcess();
+    const PrefService* local_state =
+        g_browser_process ? g_browser_process->local_state() : nullptr;
+    const bool seen =
+        local_state && local_state->FindPreference(kOnboardingSeenPref) &&
+        local_state->GetBoolean(kOnboardingSeenPref);
+    const bool is_otr = !browser_ || !browser_->GetProfile() ||
+                        browser_->GetProfile()->IsOffTheRecord();
+    if (ShouldAutoShowOnboarding(
+            welcomed, is_otr,
+            cmd && cmd->HasSwitch(switches::kNoFirstRun),
+            cmd && cmd->HasSwitch(switches::kForceFirstRun), seen)) {
+      welcomed = true;
+      base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
+          FROM_HERE, base::BindOnce(&ZanShellView::ShowWelcome,
+                                    weak_factory_.GetWeakPtr(),
+                                    /*mark_seen=*/true));
+    }
+#endif
+  }
   RefreshTopToolbar(browser_);
   if (!active) {
     DismissSidebarTransientPopovers();
