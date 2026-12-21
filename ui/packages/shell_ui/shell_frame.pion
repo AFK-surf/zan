@@ -782,9 +782,9 @@ fn tab_drop_on_tab(c : String) -> Bool {
   c == TAB_DROP_SPLIT_LEFT || c == TAB_DROP_SPLIT_RIGHT || c == TAB_DROP_SWAP
 }
 
-///| The share of a row's height at its top and at its foot that still drops between rows (14pt of 40pt each); only
-///| the 30% between them (12pt) can pair, and only once the pointer lingers there (TAB_SPLIT_DWELL_MS).
-let TAB_DROP_EDGE : Double = 0.35
+///| The share of a row's height at its top and at its foot that still drops between rows (10pt of 40pt each); the
+///| 50% between them (20pt) can pair, and only once the pointer lingers there (TAB_SPLIT_DWELL_MS).
+let TAB_DROP_EDGE : Double = 0.25
 
 ///| How long the pointer lingers in a lone row's middle before a drop there pairs it into a Split View (ms): a
 ///| pointer sweeping across rows to reorder never flashes a split preview, and a release sooner reorders.
@@ -1796,7 +1796,11 @@ fn tab_drag_arm_split_later(dr : TabDrag, model : ShellModel, emit : (ShellInten
     return
   }
   let _ = sb.at_moment(sb.cause_at() + TAB_SPLIT_DWELL_MS, fn() {
-    if dr.split_dwell_gen.v != gen || dr.split_dwell_id.v != core || dr.id.untracked() == "" || dr.ext_out.untracked() {
+    if dr.split_dwell_gen.v != gen || dr.split_dwell_id.v != core || dr.id.untracked() == "" {
+      return
+    }
+    if tab_drag_outside_sidebar(dr, dr.at_x.untracked(), dr.at_y.untracked()) {
+      dr.split_disarm()
       return
     }
     // (the list scrolled under the linger: another row is under the pointer now, never armed for this one)
@@ -5936,7 +5940,7 @@ fn build_sidebar_contents(
     // sidebar, and only past a point of scroll.)
     let scroll_seen = view::ref_new(0.0)
     scroll_host.reacts(fn() { list_scroll.drawn_now() }, fn(at : Double) -> Unit {
-      if dr.id.untracked() == "" || dr.ext_out.untracked() {
+      if dr.id.untracked() == "" || tab_drag_outside_sidebar(dr, dr.at_x.untracked(), dr.at_y.untracked()) {
         scroll_seen.v = at
         return
       }

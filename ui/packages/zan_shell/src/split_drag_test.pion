@@ -936,3 +936,60 @@ test "WebView drag_out: out over the page the host's card is the one copy, the s
     t.dispose()
   })
 }
+
+
+test "Split drag: horizontal overhang inside sidebar still arms Split View and cancels host card" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let st = sd_store(calls, [sd_tab(1, "Alpha"), sd_tab(2, "Beta")], active=1, host_back=false)
+    st.apply_snapshot(SidebarSnapshot::{ ..st.snapshot.untracked(), webview_split_drag_capable: true })
+    let t = sd_tree(st)
+    // Grab Beta near its middle, then move onto Alpha's right side (horizontal shift > 8pt makes the dragged card
+    // overhang the sidebar right edge so the host floating card activates while the pointer is still inside sidebar).
+    let (sx, sy) = sd_at(t, "Beta", 0.5, 0.5)
+    let (ex, ey) = sd_at(t, "Alpha", 0.8, 0.5)
+    t.move_to(sx, sy)
+    t.press_at(sx, sy)
+    t.hold_move(ex, ey)
+    // Before dwell completes, external floating card was activated because the card overhung the sidebar edge.
+    let mut saw_ext_move = false
+    for c in calls {
+      if c.starts_with("tabDragUpdate:{\"phase\":\"move\"") { saw_ext_move = true }
+    }
+    debug_assert(saw_ext_move, "horizontal overhang should activate host floating card before split arms: " + calls.join(","))
+    // Linger past TAB_SPLIT_DWELL_MS: Split View must still arm and cancel the host floating card.
+    t.run_for(SD_DWELL_MS)
+    let mut saw_ext_cancel = false
+    for c in calls {
+      if c == "tabDragUpdate:{\"phase\":\"cancel\"}" { saw_ext_cancel = true }
+    }
+    debug_assert(saw_ext_cancel, "arming Split View must cancel host floating card: " + calls.join(","))
+    t.release(ex, ey)
+    t.run_for(450.0)
+    debug_assert(calls.contains("pairSplitTabs:{\"sourceId\":2,\"targetId\":1,\"side\":\"right\"}"),
+      "release after overhang dwell must pair Split View: " + calls.join(","))
+    debug_assert(t.fanout_faults().length() == 0, "fanout <= 64")
+    t.dispose()
+  })
+}
+
+test "Split drag: widened middle band (25%..75%) pairs while outer 25% edges still reorder" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let st = sd_store(calls, [sd_tab(1, "Alpha"), sd_tab(2, "Beta"), sd_tab(3, "Gamma")])
+    let t = sd_tree(st)
+    sd_drag(t, "Gamma", sd_at(t, "Alpha", 0.5, 0.15))
+    debug_assert(calls == ["moveTab:{\"id\":3,\"beforeId\":1}"], "top 25% edge reorders: " + calls.join(","))
+    calls.clear()
+    sd_drag(t, "Gamma", sd_at(t, "Alpha", 0.5, 0.85))
+    debug_assert(calls == ["moveTab:{\"id\":3,\"beforeId\":2}"], "bottom 25% edge reorders: " + calls.join(","))
+    calls.clear()
+    sd_drag(t, "Gamma", sd_at(t, "Alpha", 0.25, 0.30))
+    debug_assert(calls == ["pairSplitTabs:{\"sourceId\":3,\"targetId\":1,\"side\":\"left\"}"], "30% height pairs left: " + calls.join(","))
+    calls.clear()
+    sd_drag(t, "Gamma", sd_at(t, "Alpha", 0.75, 0.70))
+    debug_assert(calls == ["pairSplitTabs:{\"sourceId\":3,\"targetId\":1,\"side\":\"right\"}"], "70% height pairs right: " + calls.join(","))
+    debug_assert(t.fanout_faults().length() == 0, "fanout <= 64")
+    t.dispose()
+  })
+}
