@@ -12,9 +12,10 @@
 #   GITHUB_OUTPUT    if set, outputs are appended here; otherwise printed to stdout
 #   GH_TOKEN         read-only Actions token for main pushes and scheduled runs
 #
-# Outputs: updater, updater_win, updater_win_sfx, installer, ui, browser, patch_cold (which jobs and steps run) and leak_long (see the
+# Outputs: updater, updater_win, updater_win_sfx, installer, ui, ui_win_pr, browser, patch_cold (which jobs and steps run) and leak_long (see the
 # end of this script). updater is the Linux job (Pion updater tests, Node script checks, test-classify-ci-changes.sh); updater_win
 # runs Windows updater tests. updater_win_sfx follows it except for scheduled or queue-verified cache refreshes.
+# ui_win_pr narrows pull_request runs of native-ui-win to Windows-specific UI/reach-cache/overlay/CI paths.
 # browser is the real browser cases on two desktops after each native UI job. patch_cold runs patch-manifest.mjs cold-check
 # on the pinned Chromium commit for what the patch applier reads.
 set -euo pipefail
@@ -31,10 +32,10 @@ CHANGED_RAW="$(mktemp)"
 trap 'rm -f "${CHANGED_RAW}"' EXIT
 
 emit_outputs() {
-  local updater="$1" updater_win="$2" installer="$3" ui="$4" browser="$5" leak_long="$6" patch_cold="$7" updater_win_sfx="$8"
+  local updater="$1" updater_win="$2" installer="$3" ui="$4" ui_win_pr="$5" browser="$6" leak_long="$7" patch_cold="$8" updater_win_sfx="$9"
   local lines
-  lines="$(printf 'updater=%s\nupdater_win=%s\nupdater_win_sfx=%s\ninstaller=%s\nui=%s\nbrowser=%s\nleak_long=%s\npatch_cold=%s' \
-    "${updater}" "${updater_win}" "${updater_win_sfx}" "${installer}" "${ui}" "${browser}" "${leak_long}" "${patch_cold}")"
+  lines="$(printf 'updater=%s\nupdater_win=%s\nupdater_win_sfx=%s\ninstaller=%s\nui=%s\nui_win_pr=%s\nbrowser=%s\nleak_long=%s\npatch_cold=%s' \
+    "${updater}" "${updater_win}" "${updater_win_sfx}" "${installer}" "${ui}" "${ui_win_pr}" "${browser}" "${leak_long}" "${patch_cold}")"
   if [[ -n "${GITHUB_OUTPUT:-}" ]]; then
     printf '%s\n' "${lines}" >> "${GITHUB_OUTPUT}"
   else
@@ -44,7 +45,7 @@ emit_outputs() {
 
 fallback_all_true() {
   echo "Fallback to full CI matrix: $1" >&2
-  emit_outputs true true true true true true true true
+  emit_outputs true true true true true true true true true
   exit 0
 }
 
@@ -62,11 +63,11 @@ emit_main_plan() {
     helper="$(cd "$(dirname "$0")" && pwd)/main-ci-reuse.py"
     skip="$(cd "${REPO_DIR}" && python3 -I -B "${helper}" "${args[@]}" "${groups[@]}")" || skip=run
     echo "Main CI reuse for ${HEAD_SHA}: ${skip}" >&2
-    for key in updater updater_win updater_win_sfx installer ui browser leak_long patch_cold; do
+    for key in updater updater_win updater_win_sfx installer ui ui_win_pr browser leak_long patch_cold; do
       if [[ " ${skip} " == *" ${key} "* ]]; then printf -v "${key}" false; fi
     done
   fi
-  emit_outputs "${updater}" "${updater_win}" "${installer}" "${ui}" "${browser}" "${leak_long}" "${patch_cold}" "${updater_win_sfx}"
+  emit_outputs "${updater}" "${updater_win}" "${installer}" "${ui}" "${ui_win_pr}" "${browser}" "${leak_long}" "${patch_cold}" "${updater_win_sfx}"
 }
 
 case "${EVENT_NAME}" in
@@ -74,11 +75,11 @@ case "${EVENT_NAME}" in
   push) BASE_SHA="${PUSH_BEFORE_SHA}" ;;
   merge_group) BASE_SHA="${MERGE_GROUP_BASE_SHA}" ;;
   schedule)
-    updater=false updater_win=true updater_win_sfx=false installer=true ui=true browser=false leak_long=false patch_cold=true
+    updater=false updater_win=true updater_win_sfx=false installer=true ui=true ui_win_pr=false browser=false leak_long=false patch_cold=true
     emit_main_plan --schedule
     exit 0
     ;;
-  workflow_dispatch) emit_outputs true true true true true true true true; exit 0 ;;
+  workflow_dispatch) emit_outputs true true true true true true true true true; exit 0 ;;
   *) fallback_all_true "event '${EVENT_NAME}' has no diff base" ;;
 esac
 
@@ -101,6 +102,7 @@ updater=false
 updater_win=false
 installer=false
 ui=false
+ui_win_pr=false
 browser=false
 patch_cold=false
 seen=0
@@ -110,7 +112,16 @@ while IFS= read -r -d '' p; do
   seen=1
   printf '%s\n' "${p}" >&2
   case "${p}" in
+    engine/scripts/*|engine/patches/*|engine/overlay/*|engine-manifest.json)
+      # what patch-manifest.mjs cold-check reads: the patch applier and every script beside it
+      # it may load, the declared surface and patches, the overlay it copies, and the pinned Chromium commit.
+      # test-classify-ci-changes.sh holds this arm to the files the applier really reads.
+      patch_cold=true
+      ;;
+  esac
+  case "${p}" in
     docs/*|site/*|scripts/site/*|*.md|LICENSE|.gitignore|.github/workflows/pages.yml)
+      continue
       ;;
     ui/deps.env|installer/deps.env)
       # Both updater parity steps also read the Pion pin from ui/deps.env.
@@ -189,16 +200,21 @@ while IFS= read -r -d '' p; do
       updater_win=true
       installer=true
       ui=true
+      ui_win_pr=true
       browser=true
       patch_cold=true
       ;;
   esac
   case "${p}" in
-    engine/scripts/*|engine/patches/*|engine/overlay/*|engine-manifest.json)
-      # what patch-manifest.mjs cold-check reads: the patch applier and every script beside it
-      # it may load, the declared surface and patches, the overlay it copies, and the pinned Chromium commit.
-      # test-classify-ci-changes.sh holds this arm to the files the applier really reads.
-      patch_cold=true
+    ui/scripts/run_win_*|ui/scripts/*pion_reach*|ui/scripts/win_*|ui/scripts/*_win_*|ui/scripts/*_win.*|\
+    ui/scripts/compact_header_policy_test.*|ui/scripts/context_menu_hooks_test.*|ui/scripts/little_zan_backdrop_test.*|\
+    ui/scripts/real_browser/windows.py|\
+    ui/packages/*_win.*|ui/packages/*/win_*|ui/packages/*_win_*|\
+    engine/patches/*windows*|\
+    engine/overlay/*_win.*|engine/overlay/*/win_*|engine/overlay/*_win_*)
+      # Windows-specific UI/reach-cache/overlay/patch paths: run native-ui-win on pull requests too
+      # so Windows-only regressions do not wait until the merge queue.
+      ui_win_pr=true
       ;;
   esac
 done < "${CHANGED_RAW}"
@@ -219,5 +235,5 @@ updater_win_sfx=$updater_win
 if [[ "${EVENT_NAME}" == push ]]; then
   emit_main_plan
 else
-  emit_outputs "${updater}" "${updater_win}" "${installer}" "${ui}" "${browser}" "${leak_long}" "${patch_cold}" "${updater_win_sfx}"
+  emit_outputs "${updater}" "${updater_win}" "${installer}" "${ui}" "${ui_win_pr}" "${browser}" "${leak_long}" "${patch_cold}" "${updater_win_sfx}"
 fi

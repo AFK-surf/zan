@@ -59,7 +59,7 @@ def reuse(head, schedule, groups, api, now):
                        and (r.get("head_branch") or "").startswith("gh-readonly-queue/main/")
                        for r in runs(f"event=merge_group&head_sha={head}")):
                 return skip
-            skip.update(("browser", "leak_long", "updater_win_sfx"))
+            skip.update(("browser", "leak_long", "updater_win_sfx", "ui_win_pr"))
 
         # Walk newest first. Each job list answers all outstanding groups. Both UI
         # writers must have succeeded together, and no-op runs never extend a group's window.
