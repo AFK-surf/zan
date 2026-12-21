@@ -1999,6 +1999,8 @@ pub struct SidebarStore {
   pub create_space : CreateSpaceState
   ///| A Space's name and icon edited in the Library or Settings (space_edit.pion).
   pub space_edit : SpaceEditState
+  ///| A new Space placeholder column being created inline in the Library (library_spaces.pion).
+  pub lib_space_create : LibSpaceCreateState
   pub new_folder_field : ui::Field
   pub pending_invokes : Map[Int64, (String, String, Int, Int)]
   pub pending_select_fav_fid : signals::Ref[String]
@@ -2386,6 +2388,7 @@ pub fn SidebarStore::new(
     sidebar_new_space_field: ui::Field::new(),
     create_space: CreateSpaceState::new(),
     space_edit: SpaceEditState::new(),
+    lib_space_create: LibSpaceCreateState::new(),
     new_folder_field: ui::Field::new(),
     pending_invokes: Map::new(),
     pending_select_fav_fid: signals::ref_new(""),
@@ -2617,7 +2620,7 @@ pub fn SidebarStore::folder_tabs_signal(self : SidebarStore, fid : String) -> si
 }
 
 pub fn SidebarStore::track_invoke(self : SidebarStore, req_id : Int64, method : String) -> Unit {
-  let sp_epoch = if method == "createSpace" && self.new_space_in_flight.v { self.new_space_epoch.v } else if method == "updateSpace" { self.space_edit.epoch.v } else if method == "popupClose" && self.popup.closing.v is Some(old) { old.epoch } else if method.starts_with("popup") { self.popup.epoch.v } else if method == "tabDragUpdate" { self.external_drag_epoch.v } else if method == "getBoostCss" { self.boost_css_epoch.v } else if method == "searchBoostCss" { self.boost_css_search_epoch.v } else if site_info_epoch_of(self, method) >= 0 { site_info_epoch_of(self, method) } else { 0 }
+  let sp_epoch = if method == "createSpace" && self.new_space_in_flight.v { self.new_space_epoch.v } else if method == "createSpace" && self.lib_space_create.busy.untracked() { 0 - self.lib_space_create.epoch.v } else if method == "updateSpace" { self.space_edit.epoch.v } else if method == "popupClose" && self.popup.closing.v is Some(old) { old.epoch } else if method.starts_with("popup") { self.popup.epoch.v } else if method == "tabDragUpdate" { self.external_drag_epoch.v } else if method == "getBoostCss" { self.boost_css_epoch.v } else if method == "searchBoostCss" { self.boost_css_search_epoch.v } else if site_info_epoch_of(self, method) >= 0 { site_info_epoch_of(self, method) } else { 0 }
   self.pending_invokes[req_id] = (method, self.active_profile_id.get(), self.last_overlay_seq.v, sp_epoch)
   if self.split_ahead_calling.v {
     self.split_ahead_req.v = req_id
@@ -2854,6 +2857,10 @@ pub fn SidebarStore::handle_invoke_reply(
     }
   }
   if (method == "pairSplitTabs" || method == "unsplitTab") && !ok && payload_json == "\"unknown_method\"" {
+    return
+  }
+  if method == "createSpace" && origin_space_epoch < 0 {
+    zan_lib_space_create_reply(self, 0 - origin_space_epoch, ok, payload_json)
     return
   }
   if method == "createSpace" && origin_space_epoch > 0 {
@@ -3673,6 +3680,7 @@ fn SidebarStore::apply_snapshot_inner(self : SidebarStore, snap : SidebarSnapsho
   if prev_profile != "" && prev_profile != snap.active_profile_id {
     self.library_open.set(false)
     zan_space_edit_close(self)
+    zan_lib_space_create_close(self)
     self.new_folder_open.set(false)
     reset_field_clean(self.new_folder_field, "")
     // (Create a Space left, its draft and pickers with it; a Space landing goes on: its own move to another Profile)
