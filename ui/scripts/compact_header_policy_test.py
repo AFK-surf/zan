@@ -78,6 +78,22 @@ static void check(bool cond, const char* msg) {
 
 int main() {
   using namespace zan;
+  check(CompactSlideTravel(32, 0, 4) == 32 &&
+        CompactSlideTravel(32, 1, 4) == 36 &&
+        CompactSlideTravel(44, 1, 4) == 48 &&
+        CompactSlideTravel(56, 1, 4) == 60, "Bare, partial and full cutout travel");
+  for (bool rtl : {false, true}) {
+    CompactHeaderRect region{rtl ? 1040 : 0, 0, 240, 800};
+    CompactHeaderRect flyout{rtl ? 1044 : 4, 4, 232, 792};
+    check(ComputeCompactHeaderLogicalBounds(1280, 1, 32, region, true, rtl,
+                                           false, flyout).x == 236,
+          "Flyout stops at the card, excluding the resize strip");
+    check(ComputeCompactHeaderLogicalBounds(1280, 1, 32, region, true, rtl).x == 240,
+          "Docked sidebar owns the seam");
+    check(ComputeCompactHeaderLogicalBounds(1280, 1, 32, region, true, rtl,
+                                           true, flyout).x == 0,
+          "Trailing flyout keeps the full caption strip");
+  }
   check(ComputeEmptyNtpTopClipPx(8, 0, 1, 600) == 0, "hidden or fullscreen");
   check(ComputeEmptyNtpTopClipPx(-8, 0, 1, 600) == 0, "hidden with negative origin");
   check(ComputeEmptyNtpTopClipPx(32, 32, 1, 600) == 0, "touching edges");
@@ -199,7 +215,9 @@ int main() {
   check(ShouldKeepCompactHeaderOpen({180, 120, 0, rtl_visual, 8, true}),
         "Snap Layouts keep-open flag keeps compact header open in RTL");
 
-  // 6. Reveal-source watchdog policy: ONLY kHover runs the mouse-exit watchdog.
+  // 6. Both mouse sources run the exit watchdog.
+  check(ShouldRunCompactHoverExitWatchdog(CompactRevealSource::kEmptyPageCaptionHover),
+        "Empty-only caption reveal also runs the watchdog");
   check(ShouldRunCompactHoverExitWatchdog(CompactRevealSource::kHover),
         "Hover reveal enables mouse-exit watchdog");
   check(!ShouldRunCompactHoverExitWatchdog(CompactRevealSource::kKeyboard),
@@ -275,6 +293,10 @@ def run_extracted_descent_and_snap_probes(compiler: str, tmp_path: pathlib.Path)
     # Extract real BrowserFrameViewWin::NonClientHitTest revealed + slide-out branches
     nc_start = js.index("  if (IsZanCompactTopbarMode() && zan_compact_revealed_ &&")
     nc_end = js.index("\n\n  // If the point isn't within our bounds", nc_start)
+    stale_start = js.index("  if (zan_compact_hover_monitor_) {",
+                           js.index("int BrowserFrameViewWin::NonClientHitTest("))
+    stale_cpp = js[stale_start:js.index("  int super_component", stale_start)]
+    assert "DismissStaleCaptionHover()" in stale_cpp
     nchit_revealed_cpp = js[nc_start:nc_end]
     v7_hit = (
         "    const gfx::Point topbar_point =\n"
@@ -505,6 +527,8 @@ namespace views {{
 struct View;
 struct Widget {{
   bool button_down = false;
+  int hover_refreshes = 0;
+  void SynthesizeMouseMoveEvent() {{ ++hover_refreshes; }}
   bool active = true;
   bool IsMouseButtonDown() const {{ return button_down; }}
   bool IsActive() const {{ return active; }}
@@ -681,9 +705,18 @@ struct BrowserFrameViewWin : public views::View {{
     return gfx::Rect(1280 - r.right(), r.y(), r.width(), r.height());
   }}
   views::Widget* GetWidget() {{ return &widget_storage; }}
-  void SetZanCompactTopbarRevealed(bool r) {{
-    zan_compact_revealed_ = r;
+  views::View* zan_compact_topbar_ = nullptr;
+  bool empty = false;
+  bool immediate = false;
+  bool IsZanEmptyPage() const {{ return empty; }}
+  void SetZanCompactTopbarRevealed(bool r, bool settle = false) {{
+    immediate = settle;
+    cap_btns_storage.vis = r;
+    SetRevealed(r);
     if (!r) ++hide_calls;
+  }}
+  void SetRevealed(bool revealed) {{
+{transition_cpp}
   }}
 }};
 
@@ -695,12 +728,14 @@ constexpr int HTTOPLEFT = 13;
 constexpr int HTTOPRIGHT = 14;
 enum class LayoutConstant {{ kTabStripPadding }};
 
+{monitor_cpp}
+
 struct HarnessNativeFrame : public BrowserFrameViewWin {{
+  ZanCompactHoverMonitor* zan_compact_hover_monitor_ = nullptr;
   struct Delegate {{ bool CanResize() const {{ return true; }} }};
   Delegate del;
   Delegate* widget_delegate() {{ return &del; }}
   HarnessNativeFrame* browser_widget() {{ return this; }}
-  views::View* zan_compact_topbar_ = nullptr;
   bool maximized = false;
   bool IsMaximized() const {{ return maximized; }}
   const void* parent() const {{ return nullptr; }}
@@ -710,10 +745,8 @@ struct HarnessNativeFrame : public BrowserFrameViewWin {{
     if (can_resize && p.y() < top_border.top) return HTTOP;
     return HTNOWHERE;
   }}
-  void SetRevealed(bool revealed) {{
-{transition_cpp}
-  }}
   int EvalNonClientHitTest(const gfx::Point& point, int fallback = HTCLIENT) {{
+{stale_cpp}
 {nchit_revealed_cpp}
 {fallback_cpp}
     return fallback;
@@ -731,8 +764,6 @@ struct HarnessBrowserView : public aura::WindowDelegate {{
     return true;
   }}
 }};
-
-{monitor_cpp}
 
 struct CustomInsetsAndRoutingTargeter : public aura::WindowTargeter {{
   aura::Window* custom_page_child = nullptr;
@@ -860,6 +891,42 @@ int main() {{
           "Disabled Zan shell never blocks event descent");
     zan::g_shell_enabled = true;
 
+    {{
+      HarnessNativeFrame frame;
+      frame.zan_compact_topbar_ = &header2;
+      ZanCompactHoverMonitor mon(&frame);
+      frame.zan_compact_hover_monitor_ = &mon;
+      ui::LocatedEvent click(ui::EventType::kMousePressed, {{1256, 20}});
+      auto over_page = [&] {{
+        return frame.EvalNonClientHitTest(click.location()) == HTCLIENT &&
+               content_win.targeter()->FindTargetForEvent(&content_win, &click) == &custom_child;
+      }};
+      auto switch_page = [&](int y) {{
+        frame.SetRevealed(false);
+        frame.empty = true;
+        display::Screen::Get()->cursor = {{1256, y}};
+        mon.OnEvent(ui::LocatedEvent(ui::EventType::kMouseMoved, {{1256, y}}));
+        mon.StartExitPoll();
+        check(frame.zan_compact_revealed_ && mon.exit_poll_timer_.IsRunning() &&
+              frame.EvalNonClientHitTest(click.location()) == HTCLOSE,
+              "Empty caption hover starts with live controls");
+        frame.empty = false;
+      }};
+      switch_page(20);
+      check(over_page() && !frame.zan_compact_revealed_ && frame.immediate,
+            "A click before the first poll belongs to the web page");
+      switch_page(20);
+      mon.CheckCompactExit();
+      check(!frame.zan_compact_revealed_ && over_page(),
+            "Stationary cursor must release native and Aura hits after switching tabs");
+      check(!mon.exit_poll_timer_.IsRunning(), "The stale reveal stops polling");
+      switch_page(7);
+      mon.CheckCompactExit();
+      check(frame.zan_compact_revealed_ && !over_page(),
+            "The regular top bezel survives the same page switch");
+      frame.SetRevealed(true);
+    }}
+
     // 8. Astra R3 P2 matrix: BrowserView::ShouldDescendIntoChildForEventHandling AND
     //    BrowserFrameViewWin::NonClientHitTest MUST agree across LTR/RTL and layer slide
     //    translations dy in {{-32, -16, 0}} (zero exposed-webpage HTCAPTION mismatch!).
@@ -975,6 +1042,28 @@ int main() {{
         }}
         base::i18n::g_is_rtl = false;
       }}
+      frame.empty = true;
+      frame.bar_bounds = {{240, 1, 1040, 32}};
+      frame.cap_btns_storage.b = {{1142, 1, 138, 32}};
+      frame.cap_btns_storage.vis = false;
+      int moves = frame.widget_storage.hover_refreshes;
+      check(!reveal(1141, 20) && !reveal(1210, 33) && !reveal(1280, 20),
+            "Empty page drag remains outside the actual caption bounds");
+      check(!reveal(1210, 20, ui::EF_LEFT_MOUSE_BUTTON) &&
+            !reveal(1210, 20, 0, true), "Caption cannot interrupt a drag");
+      check(reveal(1210, 20) && frame.immediate && mon.last_hovered_max_button_ &&
+            frame.widget_storage.hover_refreshes == moves + 1,
+            "Stationary maximize hover settles both layers and seeds Snap");
+      check(reveal(1279, 32) && frame.immediate && !mon.last_hovered_max_button_ &&
+            frame.widget_storage.hover_refreshes == moves + 2,
+            "Last close pixel refreshes hover without inheriting Snap");
+      check(reveal(1142, 8) && !reveal(600, 8) && reveal(600, 7) && !frame.immediate,
+            "Extra trigger covers only buttons and preserves normal edge slide");
+      base::i18n::g_is_rtl = true;
+      check(reveal(10, 20) && !reveal(138, 20), "Mirrored empty caption");
+      base::i18n::g_is_rtl = false;
+      frame.empty = false;
+      check(!reveal(1210, 20), "Web page does not reveal under the bezel");
       // Moving across full bar while revealed keeps header open; leaving horizontally hides.
       frame.bar_bounds = {{240, 1, 1040, 32}};
       frame.cap_btns_storage.b = {{1142, 1, 138, 32}};
@@ -991,6 +1080,13 @@ int main() {{
       mon.hide_timer_.Fire();
       check(!frame.zan_compact_revealed_ && frame.hide_calls == 1,
             "Header hides after leaving full bar into sidebar");
+      frame.empty = true;
+      display::Screen::Get()->cursor = {{1210, 20}};
+      mon.OnEvent(ui::LocatedEvent(ui::EventType::kMouseExited, {{600, 50}}));
+      check(frame.zan_compact_revealed_ && frame.immediate &&
+                mon.last_hovered_max_button_, "Exit into empty caption uses live cursor");
+      mon.StopExitPoll();
+      frame.empty = false;
       // Fast upward flick producing kMouseExited directly at top edge reveals header.
       frame.zan_compact_revealed_ = false;
       frame.widget_storage.active = true;
@@ -1398,6 +1494,8 @@ auto GetFrameThemeForBrowser(int) { return theme; }
 }
 struct BrowserFrameViewWin {
   bool compact = true;
+  bool empty = false;
+  bool IsZanEmptyPage() const { return empty; }
   bool IsZanCompactTopbarMode() const { return compact; }
   const BrowserFrameViewWin* GetBrowserView() const { return this; }
   int browser() const { return 1; }
@@ -1470,6 +1568,10 @@ def run_compact_topbar_opaque_and_acrylic_probe(compiler: str, tmp_path: pathlib
     """
     frame_cc = patch_source(FRAME_WIN_CC)
     topbar_cls = cpp_method(frame_cc, "class BrowserFrameViewWin::ZanCompactTopbarView")
+    slide_fn = cpp_method(topbar_cls, "int PrepareSlide(")
+    host = patch_source("chrome/browser/ui/views/frame/browser_desktop_window_tree_host_win.cc")
+    insets_fn = cpp_method(host, "if (zan::IsWindowBackdropTranslucent(")
+    assert "return zan::IsWindowBackdropTranslucent(browser_view_->browser());" in host
     update_fn = cpp_method(topbar_cls, "void UpdateAppearance(")
     paint_fn = cpp_method(topbar_cls, "void OnPaint(")
     reveal_fn = cpp_method(frame_cc, "void BrowserFrameViewWin::SetZanCompactTopbarRevealed(")
@@ -1488,6 +1590,9 @@ def run_compact_topbar_opaque_and_acrylic_probe(compiler: str, tmp_path: pathlib
 
     topbar_probe = r"""
 #include <cassert>
+#include <vector>
+#include "zan_compact_header_policy.h"
+#include "zan_inset_corner_policy.h"
 #include <cstdint>
 #include <optional>
 #include <utility>
@@ -1501,7 +1606,18 @@ inline uint8_t SkColorGetA(SkColor c) { return static_cast<uint8_t>((c >> 24) & 
 namespace gfx {
 struct Point { int x = 0, y = 0; };
 struct Size { int w = 0, h = 0; };
-struct Rect { int x = 0, y = 0, w = 800, h = 32; };
+struct Rect { int x = 0, y = 0, w = 0, h = 0; };
+struct Insets {
+  int t, l, b, r;
+  explicit Insets(int v) : t(v), l(v), b(v), r(v) {}
+  static Insets TLBR(int top, int left, int bottom, int right) {
+    Insets out(top);
+    out.l = left;
+    out.b = bottom;
+    out.r = right;
+    return out;
+  }
+};
 struct Canvas {
   int fill_rect_calls = 0;
   SkColor last_fill = 0;
@@ -1511,10 +1627,30 @@ struct Canvas {
 
 namespace ui {
 struct Layer {
+  gfx::Rect clip;
+  void SetClipRect(gfx::Rect value) { clip = value; }
   bool fills_opaque = false;
   void SetFillsBoundsOpaquely(bool v) { fills_opaque = v; }
 };
 }  // namespace ui
+
+namespace zan {
+bool IsWindowBackdropTranslucent(bool enabled) { return enabled; }
+}
+constexpr int GWL_EXSTYLE = -20;
+constexpr int WS_EX_NOREDIRECTIONBITMAP = 0x00200000;
+int GetWindowLongPtr(int hwnd, int index) { assert(index == GWL_EXSTYLE); return hwnd; }
+struct Host {
+  int style;
+  bool enabled;
+  int GetHWND() const { return style; }
+  bool browser() const { return enabled; }
+  bool InsetsForWindow(gfx::Insets* insets) const {
+    auto* browser_view_ = this;
+""" + insets_fn + r"""
+    return false;
+  }
+};
 
 namespace zan {
 struct PaintedCall {
@@ -1550,7 +1686,26 @@ struct BaseView {
   virtual void OnPaint(gfx::Canvas*) {}
 };
 
+namespace views {
+struct View {
+  int edge;
+  bool visible;
+  float alpha;
+  bool GetVisible() const { return visible; }
+  const View* layer() const { return this; }
+  float opacity() const { return alpha; }
+  const View& bounds() const { return *this; }
+  int bottom() const { return edge; }
+};
+}
+
 struct ZanCompactTopbarViewHarness : BaseView {
+  std::vector<views::View*> pieces;
+  const auto& children() const { return pieces; }
+  int height() const { return 32; }
+  int width() const { return 800; }
+  int y() const { return 1; }
+""" + slide_fn + r"""
   ui::Layer layer_;
   int schedule_paint_calls = 0;
   SkColor bg_color_ = SK_ColorTRANSPARENT;
@@ -1566,6 +1721,29 @@ struct ZanCompactTopbarViewHarness : BaseView {
 
 int main() {
   ZanCompactTopbarViewHarness bar;
+  views::View hidden{56, false, 1.0f}, suppressed{56, true, 0.0f}, strip{32, true, 1.0f};
+  bar.pieces = {&hidden, &suppressed, &strip};
+  assert(bar.PrepareSlide(false) == 36);
+  hidden.visible = true;
+  suppressed.alpha = 1.0f;
+  assert(bar.layer_.clip.h == 32 && bar.layer_.clip.w == 800);
+  assert(bar.PrepareSlide(true) == 60 && bar.layer_.clip.h == 0);
+  suppressed.alpha = 0.0f;
+  hidden.edge = 44;
+  assert(bar.PrepareSlide(false) == 48);
+  hidden.edge = 56;
+  assert(bar.layer_.clip.h == 44);
+  assert(bar.PrepareSlide(true) == 60 && bar.layer_.clip.h == 0);
+
+  gfx::Insets insets(0);
+  Host host{WS_EX_NOREDIRECTIONBITMAP | 8, true};
+  assert(host.InsetsForWindow(&insets) && insets.t == 1 &&
+         insets.l == 0 && insets.b == 0 && insets.r == 0);
+  host.style = 8;
+  assert(host.InsetsForWindow(&insets) && insets.t == -1 &&
+         insets.l == -1 && insets.b == -1 && insets.r == -1);
+  host.enabled = false;
+  assert(!host.InsetsForWindow(&insets));
   gfx::Canvas canvas;
 
   // 1. Light Paper + Win11 Acrylic (translucent=true): must force opaque for
@@ -1611,7 +1789,7 @@ int main() {
 }
 """
     _compile_and_run(topbar_probe, "compact_topbar_opaque", tmp_dir=tmp_path,
-                     include_dirs=[ZAN_DIR], cxx=compiler)
+                     include_dirs=[ZAN_DIR], include_overlay=True, cxx=compiler)
 
     # Also verify real PaintZanFrameTheme under both Windows (IS_WIN=1) and
     # macOS (IS_WIN=0) for light/dark translucent Paper.
@@ -1903,6 +2081,20 @@ struct CompactTopbarE2E : BaseView {
 };
 
 int main() {
+  for (bool dark : {false, true}) {
+    CompactTopbarE2E bar;
+    auto paper = zan::MakeFrameThemeSpec(235, 235, 235, true, dark, 0, {}, true);
+    bar.UpdateAppearance(0xffebebebu, paper, true);
+    gfx::Canvas empty;
+    bar.OnPaint(&empty);
+    assert(bar.layer_.fills_opaque && bar.card_cutout_.last_theme->empty_card);
+    assert(empty.sk.draws[empty.sk.draw_count - 1].color == (dark ? 0x1affffffu : 0xadffffffu));
+    bar.UpdateAppearance(0xffebebebu, paper, false);
+    gfx::Canvas web;
+    bar.OnPaint(&web);
+    assert(bar.layer_.fills_opaque && !bar.card_cutout_.last_theme->empty_card);
+    assert(web.sk.draw_count + 1 == empty.sk.draw_count);
+  }
   struct Sample {
     float base_alpha = 0.0f;
     float paper_grad_alpha = 0.0f;

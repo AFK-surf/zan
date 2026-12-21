@@ -72,19 +72,25 @@ struct FrameThemeSpec {
   bool translucent = false;
   double alpha = 1.0;
   double paper_alpha = 0.0;
+  bool empty_card = false;
+
+  // Same white lift as shell_empty_card_fill in ntp_surface.pion.
+  constexpr uint32_t EmptyCardLift() const {
+    return dark ? 0x1AFFFFFFu : 0xADFFFFFFu;
+  }
 
   constexpr bool IsTranslucent() const noexcept { return translucent; }
   constexpr bool HasPaperOverlay() const noexcept {
     return !paper && !dark && paper_alpha > 0.0001;
   }
   constexpr bool IsTextured() const noexcept {
-    return paper || stop_count >= 2 || grain > 0.0001 || HasPaperOverlay();
+    return empty_card || paper || stop_count >= 2 || grain > 0.0001 || HasPaperOverlay();
   }
   constexpr bool HasGradient() const noexcept { return paper || stop_count >= 2; }
   constexpr bool HasCustomGrain() const noexcept { return !paper && grain > 0.0001; }
   constexpr bool operator==(const FrameThemeSpec& o) const noexcept {
     const double d_pa = paper_alpha - o.paper_alpha;
-    return solid_argb == o.solid_argb && stops == o.stops &&
+    return empty_card == o.empty_card && solid_argb == o.solid_argb && stops == o.stops &&
            stop_count == o.stop_count && paper == o.paper && dark == o.dark &&
            grain == o.grain && translucent == o.translucent &&
            alpha == o.alpha && (d_pa < 0.0 ? -d_pa : d_pa) < 1e-4;
