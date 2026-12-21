@@ -358,6 +358,7 @@ jobs:
           names=() pids=()
           start_suite pion pion_tests
           start_suite node-scripts node_tests
+          start_suite release-py nice -n 5 python3 -B -m unittest discover -s scripts/release -p 'test_*.py' -v
           start_suite classify nice -n 5 bash .github/scripts/test-classify-ci-changes.sh
           start_suite prune nice -n 5 sh .github/scripts/test-ci-prune-caches.sh
           start_suite reuse nice -n 5 bash .github/scripts/test-verify-reuse-run-sha.sh

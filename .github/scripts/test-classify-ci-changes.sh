@@ -211,6 +211,9 @@ assert_case "push-main-release-native-host-check" push "" "${BASE_SHA}" "${HEAD}
 HEAD="$(commit_paths scripts/release/win-pion-build.mjs)"
 assert_case "push-main-win-pion-build" push "" "${BASE_SHA}" "${HEAD}" true true false false
 
+HEAD="$(commit_paths scripts/release/adr010_real_upgrade_drill.py)"
+assert_case "pr-release-drill-py" pull_request "${BASE_SHA}" "" "${HEAD}" true true false false
+
 HEAD="$(commit_paths scripts/release/zan.ico)"
 assert_case "push-main-zan-ico" push "" "${BASE_SHA}" "${HEAD}" true true false false
 
@@ -685,6 +688,23 @@ if "          ZAN_LEAK_LONG: ${{ needs.changes.outputs.leak_long == 'true' && '1
 m_upd = re.search(r"(?m)^  updater:\n(?P<body>(?:(?:    .*|)\n)+?)(?=^  [a-zA-Z0-9_-]+:|\Z)", text)
 if not m_upd or "ui/scripts/updater_wire_parity_test.py" not in m_upd.group("body"):
     sys.exit("ci.yml updater job must run ui/scripts/updater_wire_parity_test.py")
+RELEASE_PY = "start_suite release-py nice -n 5 python3 -B -m unittest discover -s scripts/release -p 'test_*.py' -v"
+
+
+def has_release_py_suite(body):
+    lines = [line.strip() for line in body.splitlines()]
+    waits = [i for i, line in enumerate(lines) if line == "wait_suites"]
+    return bool(waits) and RELEASE_PY in lines[:waits[-1]]
+
+
+for bad in ("  # " + RELEASE_PY + "\n  wait_suites\n", "  echo " + RELEASE_PY + "\n  wait_suites\n",
+            "  wait_suites\n  " + RELEASE_PY + "\n"):
+    if has_release_py_suite(bad):
+        sys.exit(f"has_release_py_suite accepts {bad!r}")
+if not has_release_py_suite("  " + RELEASE_PY + "\n  wait_suites\n"):
+    sys.exit("has_release_py_suite rejects the release-py suite")
+if not has_release_py_suite(m_upd.group("body")):
+    sys.exit("ci.yml updater job must start the release-py suite (every scripts/release/test_*.py) before its last wait_suites")
 
 # updater_win and browser reach what they switch on, and the changes job runs this file on every run, before it
 # classifies (sections 13 and 14 count on that: a change to what reads a file starts no other job that runs them)
