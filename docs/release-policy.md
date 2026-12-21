@@ -17,10 +17,11 @@ Repository-level release policy for `AFK-surf/zan`, enforced by `scripts/release
 
 ## 3. Mac-First, Then Win & Zero-Leak GCP
 
-1. **Mac first**: Build (`build-mac-host.mjs` under `zan-chromium-lock`), upload (`upload-engine-r2.mjs`), and verify `HEAD 200` on `https://engine.zan.bz` before promoting `<outDir>/<ver>-darwin-arm64.manifest.json`. Even on Windows-only drift, the current macOS host must verify `status=current` + `HEAD 200` first.
-2. **Retry safety**: Build outputs are staged under `<outDir>/.staging/` and promoted atomically only after upload + `HEAD 200`. Retries reuse already-verified platform snippets without re-uploading immutable R2 keys.
-3. **Win GCP hygiene**: Single human `gcloud auth login` only (rejects IAM/WIF, credential override env vars, and impersonation). Full-phase `try/catch` cleanup (`--cleanup --run-id <id>`) + `0 instances / 0 disks / 0 routers` audit.
-4. **Local 2-version warm baselines**: Keep the latest 2 archives per platform in `~/.cache/zan-release-baselines` for automatic `.zdelta` generation.
+1. **Mac first**: Build (`build-mac-host.mjs` under `zan-chromium-lock`), upload (`upload-engine-r2.mjs` via CF API Token, or `wrangler r2 object put --remote` fallback when `wrangler` is in `PATH` and every object is `< 300 MiB`), and verify `HEAD 200` + `content-length` on `https://engine.zan.bz` before promoting `<outDir>/<ver>-darwin-arm64.manifest.json`. Even on Windows-only drift, the current macOS host must verify `status=current` + `HEAD 200` first.
+2. **Two-host builder mode**: When `cut-hosts` runs on a build host without `gh` CLI (e.g. `sf-00`), handle PR triage, `ZAN_ENGINE_FREEZE`, and `ZAN_RELEASE_CUT_LOCK` from the control host and invoke `cut-hosts --external-github-coordination --skip-freeze --allow-open-engine-prs "<reason>"` (both companion flags are required; missing either fails closed).
+3. **Retry safety**: Build outputs are staged under `<outDir>/.staging/` and promoted atomically only after upload + `HEAD 200`. Retries reuse already-verified platform snippets without re-uploading immutable R2 keys.
+4. **Win GCP hygiene**: Single human `gcloud auth login` only (rejects IAM/WIF, credential override env vars, and impersonation). Full-phase `try/catch` cleanup (`--cleanup --run-id <id>`) + `0 instances / 0 disks / 0 routers` audit.
+5. **Local 2-version warm baselines**: Keep the latest 2 archives per platform in `~/.cache/zan-release-baselines` for automatic `.zdelta` generation.
 
 ## 4. One-Run Two-Use & Human Publish Gate
 

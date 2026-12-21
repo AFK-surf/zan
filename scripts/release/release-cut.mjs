@@ -19,6 +19,7 @@ import {
 } from "../../engine/scripts/engine-build-id.mjs";
 import { inferPrevEngineVersion } from "../../engine/scripts/build-mac-host.mjs";
 import { inferPrevWinEngineVersion, loadReleaseConfig } from "../../engine/scripts/gcp-win-release.mjs";
+import { resolveR2UploadAuth, uploadEngineFilesWithWrangler } from "../../engine/scripts/upload-engine-r2.mjs";
 import { detectGitHubRepoSlug, isEngineInputPath } from "./check-changelog-drift.mjs";
 
 export const SEMVER_RE = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/;
@@ -56,7 +57,8 @@ const ALLOWED_FLAGS = {
   plan: new Set(["--repo", "--head", "--json"]),
   "cut-hosts": new Set([
     "--repo", "--version", "--out-dir", "--prev-mac", "--prev-win", "--baseline-dir",
-    "--min-free-gib", "--allow-open-engine-prs", "--skip-freeze", "--dry-run", "--json",
+    "--min-free-gib", "--allow-open-engine-prs", "--skip-freeze", "--external-github-coordination",
+    "--dry-run", "--json",
   ]),
   prepare: new Set([
     "--repo", "--version", "--manifest-dir", "--update-manifest", "--dispatch-dry-run",
@@ -227,9 +229,17 @@ export async function verifyR2Head200(url, fetchImpl = fetch, { expectedSize = n
     err.httpStatus = res.status;
     throw err;
   }
-  const cl = res.headers?.get?.("content-length");
-  if (expectedSize !== null && cl !== null && cl !== undefined && String(cl).trim() !== "" && Number(cl) !== expectedSize) {
-    throw new Error(`R2 HEAD content-length mismatch for ${url}: got ${cl}, expected ${expectedSize}`);
+  if (expectedSize !== null && expectedSize !== undefined) {
+    if (!Number.isSafeInteger(expectedSize) || expectedSize <= 0) {
+      throw new Error(`Invalid expectedSize for ${url}: ${expectedSize}`);
+    }
+    const rawLen = res.headers?.get?.("content-length");
+    const trimmed = rawLen === null || rawLen === undefined ? "" : String(rawLen).trim();
+    if (!/^\d+$/.test(trimmed) || Number(trimmed) !== expectedSize) {
+      throw new Error(
+        `R2 HEAD content-length mismatch for ${url}: got ${rawLen === null || rawLen === undefined ? "missing" : JSON.stringify(rawLen)}, expected ${expectedSize}`,
+      );
+    }
   }
   return { url, status: res.status };
 }
@@ -306,9 +316,40 @@ async function withReleaseCutLock(repo, repoSlug, run, env, lockValue, fn) {
 
 async function verifyArtifactHead200(r2BaseUrl, artifact, fetchImpl) {
   if (!artifact?.url) throw new Error("Artifact is missing url for R2 HEAD verification");
-  const checks = [await verifyR2Head200(`${r2BaseUrl}/${artifact.url}`, fetchImpl)];
-  for (const d of artifact.deltas || []) checks.push(await verifyR2Head200(`${r2BaseUrl}/${d.url}`, fetchImpl));
+  if (!Number.isSafeInteger(artifact.size) || artifact.size <= 0) {
+    throw new Error(`Artifact ${artifact.url} is missing positive integer size for R2 HEAD verification`);
+  }
+  const checks = [await verifyR2Head200(`${r2BaseUrl}/${artifact.url}`, fetchImpl, { expectedSize: artifact.size })];
+  for (const d of artifact.deltas || []) {
+    if (!d?.url) throw new Error("Delta artifact is missing url for R2 HEAD verification");
+    if (!Number.isSafeInteger(d.size) || d.size <= 0) {
+      throw new Error(`Delta ${d.url} is missing positive integer size for R2 HEAD verification`);
+    }
+    checks.push(await verifyR2Head200(`${r2BaseUrl}/${d.url}`, fetchImpl, { expectedSize: d.size }));
+  }
   return checks;
+}
+
+async function uploadReleaseArtifactsToR2({
+  repo, r2BaseUrl, files, run, env, fetchImpl = fetch, existsSync = fs.existsSync, statSync = fs.statSync,
+}) {
+  const r2Auth = resolveR2UploadAuth({ env, existsSync });
+  if (!r2Auth) {
+    throw new Error(
+      "Missing R2 upload credentials: set CLOUDFLARE_ACCOUNT_ID and ZAN_ENGINE_CF_API_TOKEN (or CLOUDFLARE_API_TOKEN), or install wrangler in PATH.",
+    );
+  }
+  if (r2Auth.method === "api") {
+    const uploadArgs = [path.join(repo, "engine", "scripts", "upload-engine-r2.mjs"), "--r2-base-url", r2BaseUrl];
+    for (const { localPath, r2Key } of files) uploadArgs.push("--file", `${localPath}:${r2Key}`);
+    run(process.execPath, uploadArgs, { cwd: repo, env });
+    return "api";
+  }
+  await uploadEngineFilesWithWrangler(
+    { files, wranglerBin: r2Auth.wranglerBin, allowOverwrite: false, bucket: r2Auth.bucket, r2BaseUrl },
+    { run, fetchImpl, env, statSync, verify: false, cwd: repo, log: () => {} },
+  );
+  return "wrangler";
 }
 
 function listOpenPrs(repo, run, env = process.env, explicitSlug = "") {
@@ -453,7 +494,7 @@ function listCandidateSnippets(outDir, version, platform) {
 }
 
 async function tryReuseVerifiedSnippet({
-  repo, baseManifest, platform, version, engineVersion, outDir, r2BaseUrl, fetchImpl, run, env, gcloudEnv,
+  repo, baseManifest, platform, version, engineVersion, outDir, r2BaseUrl, fetchImpl, run, env, gcloudEnv, existsSync, statSync,
 }) {
   const promotedPath = path.join(outDir, `${version}-${platform}.manifest.json`);
   for (const { filePath, staged } of listCandidateSnippets(outDir, version, platform)) {
@@ -509,16 +550,16 @@ async function tryReuseVerifiedSnippet({
     if (presentCount === 0) continue;
 
     if (missing.length > 0) {
-      const uploadArgs = [path.join(repo, "engine", "scripts", "upload-engine-r2.mjs"), "--r2-base-url", r2BaseUrl];
+      const backfillFiles = [];
       for (const obj of missing) {
         const localPath = path.join(path.dirname(filePath), path.basename(obj.url));
         if (!fs.existsSync(localPath)) {
           throw new Error(`Partial R2 upload for ${platform}: ${obj.url} is missing on R2 and staged file ${localPath} is absent; manual recovery required`);
         }
         await verifyLocalFileIntegrity(localPath, obj.size ?? null, obj.sha256);
-        uploadArgs.push("--file", `${localPath}:${obj.url}`);
+        backfillFiles.push({ localPath, r2Key: obj.url });
       }
-      run(process.execPath, uploadArgs, { cwd: repo, env });
+      await uploadReleaseArtifactsToR2({ repo, r2BaseUrl, files: backfillFiles, run, env, fetchImpl, existsSync, statSync });
       for (const obj of missing) {
         const fullUrl = `${r2BaseUrl}/${obj.url}`;
         headChecks.push(await verifyR2Head200(fullUrl, fetchImpl, { expectedSize: obj.size ?? null }));
@@ -574,8 +615,18 @@ export async function runCutHosts(opts, deps = {}) {
   const env = deps.env || process.env;
   const homeDir = deps.homeDir || os.homedir();
   const nowSec = deps.nowSec || (() => Math.floor(Date.now() / 1000));
+  const existsSync = deps.existsSync || fs.existsSync;
+  const statSync = deps.statSync || fs.statSync;
 
   const version = normalizeVersion(opts.version);
+  const externalGithubCoordination = Boolean(opts.externalGithubCoordination);
+  if (externalGithubCoordination) {
+    if (!opts.skipFreeze || !String(opts.allowOpenEnginePrs || "").trim()) {
+      throw new Error(
+        "Refusing --external-github-coordination: requires both --skip-freeze and --allow-open-engine-prs <reason>.",
+      );
+    }
+  }
   const repo = path.resolve(opts.repo || defaultRepoDir());
   const outDir = path.resolve(expandHome(opts.outDir || path.join(repo, "dist", "engine-host"), homeDir));
   const baselineDir = path.resolve(expandHome(opts.baselineDir || path.join(homeDir, ".cache", "zan-release-baselines"), homeDir));
@@ -612,10 +663,12 @@ export async function runCutHosts(opts, deps = {}) {
     };
   }
 
-  const prs = classifyOpenPrs(listOpenPrs(repo, run, env, opts.githubRepo), ENGINE_INPUTS);
-  if (prs.blocks_freeze.length > 0 && !String(opts.allowOpenEnginePrs || "").trim()) {
-    const list = prs.blocks_freeze.map((p) => `#${p.number} (${p.title})`).join(", ");
-    throw new Error(`Refusing cut-hosts with ${prs.blocks_freeze.length} untriaged ENGINE_INPUTS PR(s): ${list}. Pass --allow-open-engine-prs <reason> to override.`);
+  if (!externalGithubCoordination) {
+    const prs = classifyOpenPrs(listOpenPrs(repo, run, env, opts.githubRepo), ENGINE_INPUTS);
+    if (prs.blocks_freeze.length > 0 && !String(opts.allowOpenEnginePrs || "").trim()) {
+      const list = prs.blocks_freeze.map((p) => `#${p.number} (${p.title})`).join(", ");
+      throw new Error(`Refusing cut-hosts with ${prs.blocks_freeze.length} untriaged ENGINE_INPUTS PR(s): ${list}. Pass --allow-open-engine-prs <reason> to override.`);
+    }
   }
 
   let gcloudAccount = null;
@@ -626,10 +679,11 @@ export async function runCutHosts(opts, deps = {}) {
     gcloudEnv = auth.gcloudEnv;
   }
 
-  const accountId = (env.CLOUDFLARE_ACCOUNT_ID || "").trim();
-  const apiToken = (env.ZAN_ENGINE_CF_API_TOKEN || env.CLOUDFLARE_API_TOKEN || "").trim();
-  if (!accountId || !apiToken) {
-    throw new Error("Missing R2 upload credentials: set CLOUDFLARE_ACCOUNT_ID and ZAN_ENGINE_CF_API_TOKEN (or CLOUDFLARE_API_TOKEN).");
+  const r2Auth = resolveR2UploadAuth({ env, existsSync });
+  if (!r2Auth) {
+    throw new Error(
+      "Missing R2 upload credentials: set CLOUDFLARE_ACCOUNT_ID and ZAN_ENGINE_CF_API_TOKEN (or CLOUDFLARE_API_TOKEN), or install wrangler in PATH.",
+    );
   }
 
   const baselines = discoverBaselines(baselineDir, { excludeEngineVersion: engineVersion });
@@ -643,6 +697,7 @@ export async function runCutHosts(opts, deps = {}) {
     return {
       command: "cut-hosts", version, engineVersion, channel: "Full-Host", dryRun: true,
       freeGib: Number(freeGib.toFixed(1)), gcloudAccount, freezeValue: opts.skipFreeze ? null : freezeValue,
+      externalGithubCoordination, r2UploadMethod: r2Auth.method,
       baselines, selectedPrev: { "darwin-arm64": prevMac || null, "win32-x64": prevWin || null },
     };
   }
@@ -668,7 +723,7 @@ export async function runCutHosts(opts, deps = {}) {
     }
 
     if (needMac) {
-      const reused = await tryReuseVerifiedSnippet({ repo, baseManifest: manifest, platform: "darwin-arm64", version, engineVersion, outDir, r2BaseUrl, fetchImpl, run, env, gcloudEnv });
+      const reused = await tryReuseVerifiedSnippet({ repo, baseManifest: manifest, platform: "darwin-arm64", version, engineVersion, outDir, r2BaseUrl, fetchImpl, run, env, gcloudEnv, existsSync, statSync });
       if (reused) {
         outputs["darwin-arm64"] = reused;
       } else {
@@ -677,9 +732,14 @@ export async function runCutHosts(opts, deps = {}) {
         const stagedMacManifest = path.join(macStage, "darwin-arm64.manifest.json");
         run(process.execPath, [path.join(repo, "engine", "scripts", "build-mac-host.mjs"), "--engine-version", engineVersion, "--out-dir", macStage, "--manifest-out", stagedMacManifest, ...(prevMac ? ["--prev-tarball", prevMac] : [])], { cwd: repo, env });
         const macSnippet = readJsonFile(stagedMacManifest);
-        const uploadArgs = [path.join(repo, "engine", "scripts", "upload-engine-r2.mjs"), "--r2-base-url", r2BaseUrl, "--file", `${path.join(macStage, path.basename(macSnippet.url))}:${macSnippet.url}`];
-        for (const d of macSnippet.deltas || []) uploadArgs.push("--file", `${path.join(macStage, path.basename(d.url))}:${d.url}`);
-        run(process.execPath, uploadArgs, { cwd: repo, env });
+        const macFiles = [
+          { localPath: path.join(macStage, path.basename(macSnippet.url)), r2Key: macSnippet.url },
+          ...(macSnippet.deltas || []).map((d) => ({
+            localPath: path.join(macStage, path.basename(d.url)),
+            r2Key: d.url,
+          })),
+        ];
+        await uploadReleaseArtifactsToR2({ repo, r2BaseUrl, files: macFiles, run, env, fetchImpl, existsSync, statSync });
         const headChecks = await verifyArtifactHead200(r2BaseUrl, macSnippet, fetchImpl);
         atomicWriteJson(macManifestPath, macSnippet);
         outputs["darwin-arm64"] = { manifestPath: macManifestPath, snippet: macSnippet, headChecks, reused: false };
@@ -692,7 +752,7 @@ export async function runCutHosts(opts, deps = {}) {
     }
 
     if (needWin) {
-      const reused = await tryReuseVerifiedSnippet({ repo, baseManifest: manifest, platform: "win32-x64", version, engineVersion, outDir, r2BaseUrl, fetchImpl, run, env, gcloudEnv });
+      const reused = await tryReuseVerifiedSnippet({ repo, baseManifest: manifest, platform: "win32-x64", version, engineVersion, outDir, r2BaseUrl, fetchImpl, run, env, gcloudEnv, existsSync, statSync });
       if (reused) {
         outputs["win32-x64"] = reused;
       } else {
@@ -724,11 +784,17 @@ export async function runCutHosts(opts, deps = {}) {
     }
   };
 
-  const { lockReleaseError } = await withReleaseCutLock(repo, repoSlug, run, env, `cut-hosts:${version}:${process.pid}`, executeCut);
+  let lockReleaseError = null;
+  if (externalGithubCoordination) {
+    await executeCut();
+  } else {
+    ({ lockReleaseError } = await withReleaseCutLock(repo, repoSlug, run, env, `cut-hosts:${version}:${process.pid}`, executeCut));
+  }
 
   return {
     command: "cut-hosts", version, engineVersion, channel: "Full-Host", dryRun: false,
-    freeGib: Number(freeGib.toFixed(1)), gcloudAccount, freezeSet, lockReleaseError, baselines, artifacts: outputs,
+    freeGib: Number(freeGib.toFixed(1)), gcloudAccount, freezeSet, lockReleaseError,
+    externalGithubCoordination, r2UploadMethod: r2Auth.method, baselines, artifacts: outputs,
   };
 }
 
@@ -1021,7 +1087,8 @@ export function parseCliArgs(argv) {
 
   const opts = {
     repo: "", head: "HEAD", version: "", outDir: "", prevMac: "", prevWin: "", baselineDir: "",
-    minFreeGib: DEFAULT_MIN_FREE_GIB, allowOpenEnginePrs: "", skipFreeze: false, dryRun: false,
+    minFreeGib: DEFAULT_MIN_FREE_GIB, allowOpenEnginePrs: "", skipFreeze: false,
+    externalGithubCoordination: false, dryRun: false,
     manifestDir: "", updateManifest: false, dispatchDryRun: false, runId: "", allowChannelMismatch: "",
     confirmPublish: false, revokeGcloud: false, json: false,
   };
@@ -1032,7 +1099,8 @@ export function parseCliArgs(argv) {
     ["--manifest-dir", "manifestDir"], ["--run-id", "runId"], ["--allow-channel-mismatch", "allowChannelMismatch"],
   ]);
   const boolFlags = new Map([
-    ["--skip-freeze", "skipFreeze"], ["--dry-run", "dryRun"], ["--update-manifest", "updateManifest"],
+    ["--skip-freeze", "skipFreeze"], ["--external-github-coordination", "externalGithubCoordination"],
+    ["--dry-run", "dryRun"], ["--update-manifest", "updateManifest"],
     ["--dispatch-dry-run", "dispatchDryRun"], ["--confirm-publish", "confirmPublish"],
     ["--revoke-gcloud", "revokeGcloud"], ["--json", "json"],
   ]);
@@ -1045,7 +1113,9 @@ export function parseCliArgs(argv) {
     if (boolFlags.has(arg)) {
       opts[boolFlags.get(arg)] = true;
     } else if (valueFlags.has(arg)) {
-      if (i + 1 >= rest.length) throw new Error(`${arg} requires a value`);
+      if (i + 1 >= rest.length || rest[i + 1].startsWith("--")) {
+        throw new Error(`${arg} requires a value`);
+      }
       const key = valueFlags.get(arg);
       const val = rest[++i];
       opts[key] = key === "minFreeGib" ? Number(val) : val;
@@ -1092,7 +1162,8 @@ export async function main(argv = process.argv.slice(2), deps = {}) {
       "Usage: node scripts/release/release-cut.mjs <plan|cut-hosts|prepare|publish> [options]\n" +
         "  plan      [--repo PATH] [--head REV] [--json]\n" +
         "  cut-hosts --version X.Y.Z [--out-dir DIR] [--prev-mac PATH] [--prev-win PATH] [--baseline-dir DIR]\n" +
-        "            [--min-free-gib 40] [--allow-open-engine-prs REASON] [--skip-freeze] [--dry-run] [--json]\n" +
+        "            [--min-free-gib 40] [--allow-open-engine-prs REASON] [--skip-freeze] [--external-github-coordination]\n" +
+        "            [--dry-run] [--json]\n" +
         "  prepare   --version X.Y.Z [--manifest-dir DIR] [--update-manifest] [--dispatch-dry-run]\n" +
         "            [--allow-channel-mismatch REASON] [--dry-run] [--json]\n" +
         "  publish   --run-id ID [--allow-channel-mismatch REASON] [--confirm-publish] [--revoke-gcloud] [--json]",
