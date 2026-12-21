@@ -7,10 +7,12 @@ import json
 import os
 import plistlib
 import signal
+import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import mac_real_upgrade_drill as drill
@@ -130,6 +132,72 @@ class TestStatusPendingRelaunchAndExit(unittest.TestCase):
         self.assertTrue(drill.has_expected_codesign_identity(good_cs))
         self.assertFalse(drill.has_expected_codesign_identity("Identifier=surf.afk.zan.other\nTeamIdentifier=D9AAN3VJK8\n"))
         self.assertFalse(drill.has_expected_codesign_identity("Identifier=surf.afk.zan\nTeamIdentifier=OTHER\n"))
+
+    def test_close_browser_clean_prefers_cdp_close_and_falls_back_to_sigterm(self) -> None:
+        class FakeCdp:
+            def __init__(self, events: list[str], *, call_exc: Exception | None = None) -> None:
+                self.events = events
+                self.call_exc = call_exc
+
+            def call(self, method: str) -> dict:
+                self.events.append(f"call:{method}")
+                if self.call_exc is not None:
+                    raise self.call_exc
+                return {}
+
+            def close(self) -> None:
+                self.events.append("close")
+
+        class FakeProc:
+            def __init__(self, pid: int, waits: list[int | Exception], events: list[str]) -> None:
+                self.pid = pid
+                self._waits = list(waits)
+                self.events = events
+
+            def wait(self, timeout: float) -> int:
+                self.events.append(f"wait:{timeout}")
+                nxt = self._waits.pop(0)
+                if isinstance(nxt, Exception):
+                    raise nxt
+                return nxt
+
+        app = Path("/tmp/Zan.app")
+
+        def run_case(pid: int, waits: list[int | Exception], *, call_exc: Exception | None = None) -> tuple[int, list[str], list]:
+            events: list[str] = []
+            cdp = FakeCdp(events, call_exc=call_exc)
+            proc = FakeProc(pid, waits, events)
+            tracked: list = [proc]
+            with mock.patch.object(drill.os, "kill", side_effect=lambda p, sig: events.append(f"kill:{p}:{signal.Signals(sig).name}")):
+                rc = drill._close_browser_clean(proc, cdp, pid, app, tracked, wait_residual=False)  # type: ignore[arg-type]
+            return rc, events, tracked
+
+        # Path A: Browser.close causes clean rc=0 exit within 8s -> no SIGTERM sent.
+        rc_a, ev_a, tr_a = run_case(1234, [0])
+        self.assertEqual(rc_a, 0)
+        self.assertEqual(ev_a, ["call:Browser.close", "close", "wait:8.0"])
+        self.assertEqual(tr_a, [])
+
+        # Path B: Browser.close times out after 8s -> falls back to SIGTERM and waits 10s.
+        rc_b, ev_b, tr_b = run_case(5678, [subprocess.TimeoutExpired("Chromium", 8.0), -signal.SIGTERM])
+        self.assertEqual(rc_b, -signal.SIGTERM)
+        self.assertEqual(ev_b, ["call:Browser.close", "close", "wait:8.0", "kill:5678:SIGTERM", "wait:10.0"])
+        self.assertEqual(tr_b, [])
+
+        # Path C: Browser.close raises TimeoutError -> still runs close -> wait(8.0) -> SIGTERM -> wait(10.0).
+        rc_c, ev_c, tr_c = run_case(
+            9012,
+            [subprocess.TimeoutExpired("Chromium", 8.0), 128 + signal.SIGTERM],
+            call_exc=TimeoutError("cdp timeout"),
+        )
+        self.assertEqual(rc_c, 128 + signal.SIGTERM)
+        self.assertEqual(ev_c, ["call:Browser.close", "close", "wait:8.0", "kill:9012:SIGTERM", "wait:10.0"])
+        self.assertEqual(tr_c, [])
+
+        # Path D: first wait(8.0) exits with -SIGTERM or 143 without us sending SIGTERM -> must fail.
+        for bad_rc in (-signal.SIGTERM, 128 + signal.SIGTERM):
+            with self.assertRaises(RuntimeError):
+                run_case(3456, [bad_rc])
 
 
 class TestProcessMatchingPlistAndArgs(unittest.TestCase):
