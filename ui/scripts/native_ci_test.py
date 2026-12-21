@@ -283,9 +283,11 @@ class NativeCI(unittest.TestCase):
             "INVAR_ALLOW_OPAQUE_CLEAR": "stale",
         }
 
-    def test_run_win_ci_parallel_and_serial_lane_a_order(self):
+    def test_run_win_ci_parallel_lane_a_order(self):
         env = self._base_win_ci_env(browser_changed=True)
         barrier = threading.Barrier(2, timeout=5.0)
+        overlap = threading.Barrier(2, timeout=5.0)
+        gpu_threads = []
         lane_a_steps: list[tuple[list[str], dict[str, str]]] = []
         lane_b_steps: list[tuple[list[str], dict[str, str]]] = []
         prebuild_steps: list[tuple[list[str], dict[str, str]]] = []
@@ -295,10 +297,10 @@ class NativeCI(unittest.TestCase):
         def fake_run(cmd, *, env: dict[str, str], cwd=None):
             cmd_list = list(cmd)
             if cmd_list[:4] == ["mock-pionc", "build", "--locked", "updater/pion/updater"]:
-                # Runs only after all Lane A Pion steps (shell_ui, zan_shell, dll, build_trace) finished:
+                # Runs only after all Lane A Pion steps (shell_ui, zan_shell, dll, build_trace, remote_dll) finished:
                 # strictly one pionc writes PION_CACHE_DIR at a time.
                 with lock:
-                    self.assertGreaterEqual(len(lane_a_steps), 4)
+                    self.assertGreaterEqual(len(lane_a_steps), 5)
                     prebuild_steps.append((cmd_list, dict(env)))
                 return 0, "updater built\n"
             if len(cmd_list) >= 2 and cmd_list[1] == "ui/scripts/run_win_tests.py":
@@ -314,6 +316,15 @@ class NativeCI(unittest.TestCase):
                 dll.write_bytes(b"MZ" + b"\x00" * 100)
             with lock:
                 lane_a_steps.append((cmd_list, dict(env)))
+            if "--expect-clear-fail" in cmd_list or cmd_list[-1] == os.path.join("ui", "out", "zan_invar_gpu.dll"):
+                overlap.wait()
+            if ("ui/scripts/build-win-gpu.py" in cmd_list or
+                "ui/deps/invar/packages/host/wire/iv_wire.c" in cmd_list or
+                "ui/scripts/remote_win_gpu_test.cpp" in cmd_list):
+                gpu_threads.append(threading.current_thread())
+            if cmd_list[0].endswith("remote_win_gpu_test.exe"):
+                self.assertEqual(len(gpu_threads), 4)
+                self.assertFalse(gpu_threads[0].is_alive())
             if cmd_list[0] == "mock-dumpbin":
                 return 0, "  1000 entry point\n  2 subsystem\n  2022 characteristics\n  ignored line\n"
             return 0, f"ok {' '.join(cmd_list)}\n"
@@ -324,7 +335,7 @@ class NativeCI(unittest.TestCase):
             rc = run_win_ci.run_win_ci(env, cwd=str(self.root), python_exe="mock-py")
         self.assertEqual(rc, 0)
 
-        # zan-updater was built once, before both lanes, and Lane B runs that binary instead of building it.
+        # zan-updater was built once after the Pion steps, and Lane B runs that binary instead of building it.
         self.assertEqual(len(prebuild_steps), 1)
         updater_bin = prebuild_steps[0][0][5]
         self.assertEqual(prebuild_steps[0][0][4], "-o")
@@ -342,7 +353,14 @@ class NativeCI(unittest.TestCase):
         self.assertNotIn("INVAR_NO_DCOMP", lane_b_steps[0][1])
         self.assertNotIn("INVAR_ALLOW_OPAQUE_CLEAR", lane_b_steps[0][1])
 
-        # Lane A executed all 15 steps in strict serial order with exact env isolation.
+        # Only steps 7..13 may interleave. Check each stream in actual invocation order.
+        self.assertEqual(len(lane_a_steps), 15)
+        self.assertEqual(len(set(gpu_threads)), 1)
+        parallel = lane_a_steps[7:14]
+        smoke = [step for step in parallel if step[0][0] == smoke_exec]
+        gpu = [step for step in parallel if step[0][0] != smoke_exec]
+        self.assertEqual((len(smoke), len(gpu)), (3, 4))
+        lane_a_steps[7:14] = smoke + gpu
         cmds = [c for c, _ in lane_a_steps]
         envs = [e for _, e in lane_a_steps]
         remote_test_exec = str(self.root / "ui" / "out" / "remote_win_gpu_test.exe")
@@ -369,11 +387,19 @@ class NativeCI(unittest.TestCase):
         self.assertEqual(envs[9].get("INVAR_ALLOW_OPAQUE_CLEAR"), "1")
         self.assertEqual(cmds[10], ["mock-py", "-B", "ui/scripts/build-win-gpu.py", "--out", os.path.join("ui", "out", "zan_invar_gpu.dll")])
         self.assertEqual(cmds[11], ["mock-py", "-B", "ui/scripts/build-win-gpu.py", "--test-faults", "--out", os.path.join("ui", "out", "zan_invar_gpu_test.dll")])
-        self.assertEqual(cmds[12][0], "mock-clang")
-        self.assertIn("ui/deps/invar/packages/host/wire/iv_wire.c", cmds[12])
-        self.assertEqual(cmds[13][0], "mock-clang")
-        self.assertIn("ui/scripts/remote_win_gpu_test.cpp", cmds[13])
-        self.assertIn("-Iui/deps/invar/packages/host/wire", cmds[13])
+        iv_wire_obj_rel = os.path.join("ui", "out", "remote_win_gpu_iv_wire.o")
+        self.assertEqual(cmds[12], [
+            "mock-clang", "-O2", "-c", "-Iui/deps/invar/packages/host/wire",
+            "ui/deps/invar/packages/host/wire/iv_wire.c", "-o", iv_wire_obj_rel,
+        ])
+        self.assertEqual(cmds[13], [
+            "mock-clang", "-std=c++20", "-O2", "-Wall", "-Wextra", "-Werror",
+            "-Iengine/overlay/gpu/ipc/service/zan", "-Iengine/overlay/chrome/browser/ui/zan",
+            "-Iui/native", "-Iui/deps/invar/packages/host/wire",
+            "ui/scripts/remote_win_gpu_test.cpp", iv_wire_obj_rel, "-ld3d11", "-ldxgi", "-lole32",
+            "-o", os.path.join("ui", "out", "remote_win_gpu_test.exe"),
+        ])
+        self.assertEqual(envs[10:15], [envs[8]] * 5)
         self.assertEqual(cmds[14], [
             remote_test_exec,
             os.path.join("ui", "out", "zan_remote.dll"),
@@ -385,11 +411,103 @@ class NativeCI(unittest.TestCase):
         self.assertIn("entry point", out)
         self.assertNotIn("ignored line", out)
         self.assertIn("WIN_CI_LANES:", out)
-        # Lane A says how long each step took, in the order they ran.
+        # Timing output is deterministic regardless of thread scheduling.
         self.assertRegex(out, r"LANE_A_STEPS: shell_ui [0-9.]+s, zan_shell [0-9.]+s, dll [0-9.]+s, build_trace [0-9.]+s, "
                               r"remote_dll [0-9.]+s, win_embed_smoke\.c [0-9.]+s, dumpbin [0-9.]+s, smoke_r1 [0-9.]+s, "
                               r"smoke_r2 [0-9.]+s, smoke_r3 [0-9.]+s, gpu_dll [0-9.]+s, gpu_test_dll [0-9.]+s, "
-                              r"iv_wire\.c [0-9.]+s, remote_win_gpu_test\.cpp [0-9.]+s, remote_win_gpu_test [0-9.]+s\n")
+                              r"iv_wire\.c [0-9.]+s, remote_win_gpu_test\.cpp [0-9.]+s, smoke [0-9.]+s, gpu_build [0-9.]+s, "
+                              r"parallel_wall [0-9.]+s, remote_win_gpu_test [0-9.]+s\n")
+
+    def test_parallel_tail_failures_drain_both_sides_before_return(self):
+        base = self._base_win_ci_env(browser_changed=False)
+        parent = threading.current_thread()
+        for smoke_rc, gpu_rc in ((23, 0), (0, 37), (23, 37), (None, 0), (0, None), (None, None)):
+            with self.subTest(smoke=smoke_rc, gpu=gpu_rc):
+                barrier = threading.Barrier(2, timeout=5.0)
+                smoke, gpu, warp = [], [], []
+
+                def fake_run(cmd, *, env, cwd):
+                    if cmd[0].endswith("win_embed_smoke.exe"):
+                        smoke.append(threading.current_thread())
+                        steps, code, name = smoke, smoke_rc, "smoke"
+                    elif ("ui/scripts/build-win-gpu.py" in cmd or
+                          "ui/deps/invar/packages/host/wire/iv_wire.c" in cmd or
+                          "ui/scripts/remote_win_gpu_test.cpp" in cmd):
+                        gpu.append(threading.current_thread())
+                        steps, code, name = gpu, gpu_rc, "gpu"
+                    else:
+                        if cmd[0].endswith("remote_win_gpu_test.exe"):
+                            warp.append(cmd)
+                        return 0, ""
+                    if len(steps) == 1:
+                        barrier.wait()
+                    if len(steps) == 2:
+                        if code is None:
+                            raise OSError(name + " launch failed")
+                        return code, name + " second\n"
+                    return 0, name + str(len(steps)) + "\n"
+
+                with mock.patch.object(run_win_ci, "_run_step", side_effect=fake_run):
+                    rc, out, _ = run_win_ci.run_lane_a(base, cwd=str(self.root))
+                self.assertEqual(warp, [])
+                self.assertEqual(smoke, [parent] * (3 if smoke_rc == 0 else 2))
+                self.assertEqual(len(gpu), 4 if gpu_rc == 0 else 2)
+                self.assertNotIn(parent, gpu)
+                self.assertFalse(any(thread.is_alive() for thread in gpu))
+                for name, code in (("smoke", smoke_rc), ("gpu", gpu_rc)):
+                    self.assertIn(name + "1\n", out)
+                    self.assertIn(name + (" launch failed" if code is None else " second\n"), out)
+                    if code == 0:
+                        self.assertIn(name + "3\n", out)
+                        if name == "gpu":
+                            self.assertIn("gpu4\n", out)
+                expected_smoke = 1 if smoke_rc is None else smoke_rc
+                expected_gpu = 1 if gpu_rc is None else gpu_rc
+                self.assertEqual(rc, expected_smoke or expected_gpu)
+                self.assertIn(f"smoke rc={expected_smoke}, gpu_build rc={expected_gpu}", out)
+                self.assertIn("parallel_wall", out)
+
+    def test_parallel_tail_keeps_output_on_cdb_or_warp_launch_error(self):
+        base = self._base_win_ci_env()
+        for cdb in (True, False):
+            with self.subTest(cdb=cdb):
+                def fake_run(cmd, *, env, cwd):
+                    if cmd[0] == base["ZAN_WIN_CDB_PATH"]:
+                        raise OSError("cdb unavailable")
+                    if cmd[0].endswith("remote_win_gpu_test.exe"):
+                        raise OSError("WARP unavailable")
+                    if cdb and cmd[0].endswith("win_embed_smoke.exe") and len(cmd) == 2:
+                        return 42, "smoke crash\n"
+                    return 0, f"ok {cmd[-1]}\n"
+
+                with mock.patch.object(run_win_ci, "_run_step", side_effect=fake_run):
+                    rc, out, _ = run_win_ci.run_lane_a(base, cwd=str(self.root))
+                self.assertEqual(rc, 42 if cdb else 1)
+                self.assertIn("ok --expect-clear-fail", out)
+                self.assertIn("zan_invar_gpu_test.dll", out)
+                self.assertIn("cdb unavailable" if cdb else "WARP unavailable", out)
+                if cdb:
+                    self.assertIn("smoke crash", out)
+                    self.assertNotIn("WARP unavailable", out)
+
+    def test_gpu_test_cas_failure_preserves_smoke_and_blocks_warp(self):
+        env = dict(self._base_win_ci_env(), ZAN_CPP_CAS_DIR=str(self.root / "cas"), CXX="mock-cxx")
+
+        def fake_cas(cmd, out, *, work, run):
+            if cmd[0] == "mock-cxx":
+                return 54, "compile failed\n", "fail"
+            return 0, "", "hit"
+
+        with mock.patch.dict(os.environ, ZAN_CPP_CAS_DIR=env["ZAN_CPP_CAS_DIR"]), \
+                mock.patch.object(run_win_ci, "cas_build", side_effect=fake_cas) as cas, \
+                mock.patch.object(run_win_ci, "_run_step", return_value=(0, "ok\n")) as step:
+            rc, out, _ = run_win_ci.run_lane_a(env, cwd=str(self.root))
+        self.assertEqual(rc, 54)
+        self.assertEqual(cas.call_count, 2)
+        self.assertIn("remote_win_gpu_test.cpp cas=fail", out)
+        self.assertIn("compile failed", out)
+        self.assertIn("smoke_r3", out)
+        self.assertFalse(any(c.args[0][0].endswith("remote_win_gpu_test.exe") for c in step.call_args_list))
 
     def test_run_win_ci_browser_false_skips_inventory_and_trace(self):
         env = self._base_win_ci_env(browser_changed=False)
