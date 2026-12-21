@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import zlib from "node:zlib";
 
 const scriptDir = path.dirname(fileURLToPath(import.meta.url));
 
@@ -61,4 +62,89 @@ test("Windows branding overlay: win.gn selects a placeholder-free Zan BRANDING a
       .equals(fs.readFileSync(path.join(scriptDir, "../../scripts/release/zan.ico"))),
     "engine chromium.ico overlay must stay byte-identical to scripts/release/zan.ico",
   );
+});
+
+const PNG_SIG = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+
+function inspectRgbaPngTopLeft(pngBuf) {
+  assert.ok(pngBuf.length >= 33, "PNG payload too short");
+  assert.equal(pngBuf.subarray(0, 8).equals(PNG_SIG), true, "ICO entry must be PNG-encoded");
+  let off = 8;
+  let width = 0;
+  let height = 0;
+  let bitDepth = 0;
+  let colorType = -1;
+  let interlace = -1;
+  const idatChunks = [];
+  while (off + 8 <= pngBuf.length) {
+    const len = pngBuf.readUInt32BE(off);
+    const type = pngBuf.subarray(off + 4, off + 8).toString("ascii");
+    const dataStart = off + 8;
+    const dataEnd = dataStart + len;
+    assert.ok(dataEnd + 4 <= pngBuf.length, `truncated PNG chunk ${type}`);
+    const data = pngBuf.subarray(dataStart, dataEnd);
+    if (type === "IHDR") {
+      assert.equal(len, 13, "IHDR must be 13 bytes");
+      width = data.readUInt32BE(0);
+      height = data.readUInt32BE(4);
+      bitDepth = data[8];
+      colorType = data[9];
+      interlace = data[12];
+    } else if (type === "IDAT") {
+      idatChunks.push(data);
+    } else if (type === "IEND") {
+      break;
+    }
+    off = dataEnd + 4;
+  }
+  assert.equal(bitDepth, 8, "PNG must be 8-bit per channel");
+  assert.equal(colorType, 6, "PNG must be RGBA (colorType=6)");
+  assert.equal(interlace, 0, "PNG must be non-interlaced");
+  const raw = zlib.inflateSync(Buffer.concat(idatChunks));
+  assert.equal(raw.length, height * (1 + width * 4), "decoded PNG scanlines length mismatch");
+  // For pixel (0, 0), left/up/up-left neighbors are all 0, so every PNG filter (0..4) reconstructs directly to raw[1..4].
+  assert.ok(raw[0] <= 4, `invalid PNG filter type ${raw[0]}`);
+  return { width, height, topLeftAlpha: raw[4] };
+}
+
+test("Windows .ico assets stay byte-identical across all 3 copies with 7 transparent RGBA PNG sizes", () => {
+  const repoRoot = path.join(scriptDir, "../..");
+  const releaseIco = fs.readFileSync(path.join(repoRoot, "scripts/release/zan.ico"));
+  const updaterIco = fs.readFileSync(path.join(repoRoot, "updater/pion/res/zan.ico"));
+  const engineIco = fs.readFileSync(path.join(repoRoot, "engine/overlay/chrome/app/theme/chromium/win/chromium.ico"));
+
+  assert.equal(updaterIco.equals(releaseIco), true, "updater/pion/res/zan.ico must be byte-identical to scripts/release/zan.ico");
+  assert.equal(engineIco.equals(releaseIco), true, "engine chromium.ico overlay must be byte-identical to scripts/release/zan.ico");
+
+  assert.ok(releaseIco.length >= 6, "zan.ico too short for ICONDIR header");
+  assert.equal(releaseIco.readUInt16LE(0), 0, "ICONDIR.idReserved must be 0");
+  assert.equal(releaseIco.readUInt16LE(2), 1, "ICONDIR.idType must be 1 (ICO)");
+  const count = releaseIco.readUInt16LE(4);
+  assert.equal(count, 7, "zan.ico must contain 7 icon sizes");
+
+  const sizes = [];
+  let entry256 = null;
+  for (let i = 0; i < count; i++) {
+    const entryOff = 6 + i * 16;
+    const width = releaseIco[entryOff] || 256;
+    const height = releaseIco[entryOff + 1] || 256;
+    const planes = releaseIco.readUInt16LE(entryOff + 4);
+    const bitCount = releaseIco.readUInt16LE(entryOff + 6);
+    const bytesInRes = releaseIco.readUInt32LE(entryOff + 8);
+    const imageOffset = releaseIco.readUInt32LE(entryOff + 12);
+    assert.equal(width, height, `ICO entry ${i} must be square`);
+    assert.equal(planes, 1, `ICO entry ${i} planes must be 1`);
+    assert.equal(bitCount, 32, `ICO entry ${i} must be 32-bit RGBA`);
+    assert.ok(imageOffset + bytesInRes <= releaseIco.length, `ICO entry ${i} out of bounds`);
+    sizes.push(width);
+    const pngInfo = inspectRgbaPngTopLeft(releaseIco.subarray(imageOffset, imageOffset + bytesInRes));
+    assert.equal(pngInfo.width, width, `ICO entry ${i} PNG width mismatch`);
+    assert.equal(pngInfo.height, height, `ICO entry ${i} PNG height mismatch`);
+    assert.equal(pngInfo.topLeftAlpha, 0, `ICO ${width}x${height} top-left pixel must be transparent (alpha=0)`);
+    if (width === 256) entry256 = pngInfo;
+  }
+
+  assert.deepEqual(sizes, [16, 24, 32, 48, 64, 128, 256], "zan.ico must provide standard 7 sizes");
+  assert.ok(entry256, "256x256 PNG entry must exist");
+  assert.equal(entry256.topLeftAlpha, 0, "256x256 Windows icon top-left corner must remain transparent (not white-boxed)");
 });
