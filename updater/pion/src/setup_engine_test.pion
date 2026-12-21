@@ -20,7 +20,10 @@ fn setup_fixture(w : World, root : String, machine : Bool, fault : String, log :
     },
     write: fn(_key : String, _name : String, _value : Option[SetupValue]) -> Result[Unit, String] { Ok(()) },
     delete_tree: fn(_key : String) -> Result[Unit, String] { Ok(()) },
-    notify: fn() -> Unit { log.push("notify") },
+    notify: fn() -> Result[Unit, String] {
+      log.push("notify")
+      if fault == "notify" { Err("injected notification error") } else { Ok(()) }
+    },
   }
   SetupEngine::{
     idle_wait_ms: SETUP_IDLE_WAIT_MS, mutex_wait_ms: SETUP_MUTEX_WAIT_MS,
@@ -43,6 +46,12 @@ fn setup_fixture(w : World, root : String, machine : Bool, fault : String, log :
       Ok(())
     },
   }
+}
+
+fn setup_notifications(log : Array[String]) -> Int {
+  let mut count = 0
+  for entry in log { if entry == "notify" { count += 1 } }
+  count
 }
 
 fn setup_fixture_run(w : World, engine : SetupEngine, exe : String, remove : Bool) -> Result[Unit, String] {
@@ -82,12 +91,13 @@ test "Setup engine rolls back failed installs and keeps the marker through unins
       let log : Array[String] = []
       let e = setup_fixture(w, root, machine, fault, log)
       debug_assert(setup_fixture_run(w, e, exe, false).is_err(), fault)
+      debug_assert(!log.contains("notify"), "failed install must not notify Explorer")
       debug_assert(!must_ok(setup_root_exists(w, root)), "fresh failure cleans root")
     }
     let log : Array[String] = []
     let e = setup_fixture(w, root, machine, "", log)
     must_ok(setup_fixture_run(w, e, exe, false))
-    debug_assert(log.contains("notify"), "shell registered")
+    debug_assert(setup_notifications(log) == 1, "one notification on install")
     if !machine { debug_assert(log[log.length() - 1] == "DONE\t" + root + "\n", "completion") }
     let uninstall = path_join(root, "Uninstall.exe")
     debug_assert(sfx_same(must_ok(io_result(fs::read_file(w, uninstall))), sfx_test_pe(4096)), "entire stub")
@@ -111,14 +121,17 @@ test "Setup engine rolls back failed installs and keeps the marker through unins
       write_fake(w, path_join(root, "Uninstall.exe.new"), "old")
     }
     for fault in ["cancel", "acl", "fail"] {
-      let f = setup_fixture(w, root, machine, fault, [])
+      let failed : Array[String] = []
+      let f = setup_fixture(w, root, machine, fault, failed)
       debug_assert(setup_fixture_run(w, f, exe, false).is_err(), fault)
+      debug_assert(!failed.contains("notify"), "rolled back repair must not notify Explorer")
       debug_assert(must_ok(read_text(w, path_join(app, "chrome.exe"))) == "original", "restore app")
       debug_assert(must_ok(read_text(w, path_join(root, "ZanLauncher.exe"))) == "original", "restore launcher")
       debug_assert(sfx_same(must_ok(io_result(fs::read_file(w, uninstall))), sfx_test_pe(4096)), "restore stub")
       if machine { debug_assert(machine_state(w, root).staged == "0.9.0", "restore staging marker") }
     }
     must_ok(setup_fixture_run(w, e, exe, false))
+    debug_assert(setup_notifications(log) == 2, "one more notification on repair")
     debug_assert(sfx_same(must_ok(io_result(fs::read_file(w, uninstall))), signed), "payload uninstaller")
     debug_assert(fs::lstat(w, path_join(app, "Uninstall.exe")).is_err(), "no duplicate")
     if machine {
@@ -139,12 +152,14 @@ test "Setup engine rolls back failed installs and keeps the marker through unins
     }
     let foreign = path_join(root, "app-foreign/data")
     write_fake(w, foreign, "mine")
-    debug_assert(setup_fixture_run(w, setup_fixture(w, root, machine, "retry", []), exe, true).is_err(), "unregister")
+    debug_assert(setup_fixture_run(w, setup_fixture(w, root, machine, "retry", log), exe, true).is_err(), "unregister")
+    debug_assert(setup_notifications(log) == 2, "partial uninstall is not a commit")
     debug_assert(win_regular(w, marker) && win_regular(w, uninstall), "retry entry")
     // Uninstalled from outside (_?=), Uninstall.exe goes with the rest; the root
     // then goes too, but only once nothing else (User Data, say) is left in it.
     let outside = SetupEngine::{ ..e, retire: fn() -> Result[Unit, String] { setup_remove(w, uninstall) } }
     must_ok(setup_fixture_run(w, outside, exe, true))
+    debug_assert(setup_notifications(log) == 3, "one more notification on uninstall")
     debug_assert(!win_regular(w, marker) && !win_regular(w, uninstall) && win_regular(w, foreign), "remove only owned files")
     debug_assert(fs::lstat(w, path_join(root, ".staging-app-1")).is_err(), "stale staging removed")
     must_ok(io_result(fs::remove_all(w, path_join(root, "app-foreign"))))
@@ -349,7 +364,8 @@ test "Setup engine migrates ADR-010 app-0.5.14 layout to fixed Application, roll
   let _ = must_ok(pack_sfx(w, stub, "", "", src, "0.5.15", exe))
 
   // 1. Registry/shortcut failure during migration rolls back completely to intact v0.5.14.
-  let fail_engine = setup_fixture(w, root, true, "fail", [])
+  let log : Array[String] = []
+  let fail_engine = setup_fixture(w, root, true, "fail", log)
   debug_assert(setup_fixture_run(w, fail_engine, exe, false).is_err(), "injected commit failure")
   debug_assert(must_ok(read_text(w, marker)) == v2_marker, "v2 marker restored on rollback")
   debug_assert(must_ok(read_text(w, path_join(legacy_app, "chrome.exe"))) == "old-0.5.14", "legacy app preserved on rollback")
@@ -359,8 +375,10 @@ test "Setup engine migrates ADR-010 app-0.5.14 layout to fixed Application, roll
   debug_assert(fs::lstat(w, path_join(root, "Application.staging")).is_err(), "staging removed on rollback")
 
   // 2. Successful migration commits Application\, removes current.json & updater-status.json, and GCs idle app-0.5.14.
-  let ok_engine = setup_fixture(w, root, true, "", [])
+  debug_assert(!log.contains("notify"), "no notification after migration rollback")
+  let ok_engine = setup_fixture(w, root, true, "notify", log)
   must_ok(setup_fixture_run(w, ok_engine, exe, false))
+  debug_assert(setup_notifications(log) == 1, "migration survives notification failure")
   debug_assert(must_ok(read_text(w, path_join(root, "Application/chrome.exe"))) == "new-0.5.15-chrome.exe", "fixed Application installed")
   debug_assert(must_ok(read_text(w, marker)) == "zan=0.5.15\r\nlayout=machine-application-v1\r\n", "clean v1 marker after GC")
   debug_assert(fs::lstat(w, pointer).is_err(), "current.json removed after commit")

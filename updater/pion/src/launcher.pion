@@ -195,7 +195,7 @@ fn run_launcher(w : World) -> Int {
     Ok((_, Some(code))) if code != 0 => return LAUNCH_EARLY_CRASH
     Ok(_) => ()
   }
-  if resolved.is_machine { cleanup_legacy_per_user_install(w, root, user_data) }
+  if resolved.is_machine { integrate_machine_launch(w, root, user_data) }
   if fs::stat(w, updater).is_ok() {
     spawn_background(w, [updater, "check", "--user-data-dir", user_data, "--bundle-dir", resolved.dir,
       "--install-root", root, "--version-file", version_file, "--startup-delay", "15s", "--min-interval", "4h"])

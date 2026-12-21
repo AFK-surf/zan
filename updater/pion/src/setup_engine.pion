@@ -261,6 +261,7 @@ fn setup_install_open(
       }
     }
   }
+  let _ = shell.registry.notify()
   Ok(())
 }
 
@@ -317,6 +318,7 @@ fn setup_uninstall_machine(w : World, engine : SetupEngine) -> Result[Unit, Stri
   // Uninstalled from outside, nothing may be left (Go's os.Remove); the
   // running Uninstall.exe instead removes the root when it deletes itself.
   let _ = fs::remove_dir(w, root)
+  let _ = shell.registry.notify()
   Ok(())
 }
 
@@ -339,7 +341,9 @@ fn setup_uninstall_user(w : World, engine : SetupEngine, previous : Option[Setup
   for name in owned.marker.files { setup_remove(w, path_join(root, name))? }
   setup_unregister(shell, root)?
   engine.retire()?
-  setup_remove(w, path_join(root, ".zan-installed"))
+  setup_remove(w, path_join(root, ".zan-installed"))?
+  let _ = shell.registry.notify()
+  Ok(())
 }
 
 fn setup_user_transaction(
