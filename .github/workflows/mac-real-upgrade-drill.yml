@@ -1,0 +1,120 @@
+name: macOS Real Upgrade Drill
+
+on:
+  workflow_dispatch:
+    inputs:
+      base_version:
+        description: Base macOS release version to unpack and upgrade from
+        type: string
+        default: '0.5.12'
+      target_version:
+        description: Target macOS release version served by live feed
+        type: string
+        default: '0.5.13'
+      feed_base_url:
+        description: Official signed release feed base URL
+        type: string
+        default: 'https://zan.bz/r'
+      allow_full_fallback:
+        description: Allow full archive fallback instead of requiring delta
+        type: boolean
+        default: false
+      use_head_relaunch_updater:
+        description: Build HEAD updater/pion and pass via --relaunch-updater for Path 2
+        type: boolean
+        default: false
+
+concurrency:
+  group: mac-real-upgrade-drill-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  drill:
+    name: macOS real-package upgrade drill
+    runs-on: macos-15
+    timeout-minutes: 25
+    env:
+      ZAN_DISABLE_CRASH_UPLOAD: "1"
+    steps:
+      - name: Record job start
+        shell: bash
+        run: echo "JOB_START_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
+
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Initialize placeholder failure report
+        shell: bash
+        run: |
+          printf '%s\n' '{"schemaVersion":1,"stage":"init","overallPassed":false,"pathsPassed":"0/2","persistenceVerified":"0/2","error":"drill did not complete (failed during unit tests or setup)"}' > mac-real-upgrade-report.json
+
+      - name: Run unit tests for macOS upgrade drill
+        shell: bash
+        run: python3 -m unittest -v scripts/release/test_mac_real_upgrade_drill.py
+
+      - name: Build HEAD zan-updater for Path 2 relaunch drill
+        if: inputs.use_head_relaunch_updater
+        shell: bash
+        run: |
+          set -euo pipefail
+          PION_REV="$(grep -E '^PION_REV=' ui/deps.env | cut -d= -f2 | tr -d '[:space:]')"
+          PION_REV="$PION_REV" bash .github/scripts/fetch-prebuilt-pion.sh darwin-arm64
+          PION_QBE="$PWD/.pion/out/qbe" \
+          PION_RT_LIB="$PWD/.pion/out/libpionrt.a" \
+          PION_SRC="$PWD/.pion" \
+          "$PWD/.pion/out/pionc2" build --locked updater/pion/updater -o "$RUNNER_TEMP/zan-updater-head"
+          chmod 755 "$RUNNER_TEMP/zan-updater-head"
+
+      - name: Run macOS real-package upgrade drill
+        shell: bash
+        env:
+          BASE_VERSION: ${{ inputs.base_version }}
+          TARGET_VERSION: ${{ inputs.target_version }}
+          FEED_BASE_URL: ${{ inputs.feed_base_url }}
+          ALLOW_FULL_FALLBACK: ${{ inputs.allow_full_fallback }}
+          USE_HEAD_RELAUNCH_UPDATER: ${{ inputs.use_head_relaunch_updater }}
+        run: |
+          set -euo pipefail
+          cmd=(
+            python3 scripts/release/mac_real_upgrade_drill.py
+            --base-version "$BASE_VERSION"
+            --target-version "$TARGET_VERSION"
+            --feed-base-url "$FEED_BASE_URL"
+            --report-out mac-real-upgrade-report.json
+          )
+          if [ "$ALLOW_FULL_FALLBACK" = "true" ]; then
+            cmd+=(--allow-full-fallback)
+          fi
+          if [ "$USE_HEAD_RELAUNCH_UPDATER" = "true" ]; then
+            cmd+=(--relaunch-updater "$RUNNER_TEMP/zan-updater-head")
+          fi
+          "${cmd[@]}"
+
+      - name: Upload macOS upgrade drill report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: mac-real-upgrade-report-${{ github.run_id }}-${{ github.run_attempt }}
+          path: mac-real-upgrade-report.json
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Check 60s duration target
+        if: always()
+        shell: bash
+        run: |
+          if [[ "${JOB_START_EPOCH:-}" =~ ^[0-9]+$ ]]; then
+            ELAPSED=$(( $(date +%s) - JOB_START_EPOCH ))
+            echo "drill took ${ELAPSED}s"
+            if [ "$ELAPSED" -gt 60 ]; then
+              echo "::warning title=CI duration > 60s::drill took ${ELAPSED}s (target <= 60s)"
+            fi
+          fi
