@@ -9,6 +9,7 @@
 #include "base/scoped_observation.h"
 #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
 #include "chrome/browser/ui/zan/zan_content_window_drag_policy.h"
+#include "chrome/browser/ui/zan/zan_overlay_widget.h"
 #include "chrome/browser/ui/zan/zan_shell_view.h"
 #include "ui/aura/window.h"
 #include "ui/aura/window_observer.h"
@@ -144,7 +145,9 @@ class WinContentWindowDragController final
     in.window_movable = !host_widget_->IsFullscreen();
     in.is_normal_window =
         browser_ && browser_->GetType() == BrowserWindowInterface::TYPE_NORMAL;
-    in.overlay_or_modal_open = shell_view_->IsOverlayShowing();
+    in.overlay_or_modal_open =
+        shell_view_->overlay() &&
+        shell_view_->overlay()->BlocksContentWindowDrag();
     in.is_empty_ntp = shell_view_->IsEmptyNtpShowing();
     in.is_left_button_only = event->IsOnlyLeftMouseButton() &&
                              !event->IsShiftDown() &&

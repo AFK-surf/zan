@@ -2,11 +2,30 @@
 // omnibox PostTask generation fencing (`zan_omnibox_policy.h`).
 
 #include <cassert>
+#include <climits>
 #include <cstdint>
 #include <cstdio>
 
 #include "chrome/browser/ui/zan/zan_invar_abi.h"
 #include "chrome/browser/ui/zan/zan_omnibox_policy.h"
+// Guard Windows compilation units that include <windows.h> without NOMINMAX.
+#ifndef min
+#define min(a, b) (((a) < (b)) ? (a) : (b))
+#define ZAN_TEST_DEFINED_MIN 1
+#endif
+#ifndef max
+#define max(a, b) (((a) > (b)) ? (a) : (b))
+#define ZAN_TEST_DEFINED_MAX 1
+#endif
+#include "chrome/browser/ui/zan/zan_overlay_floating_policy.h"
+#ifdef ZAN_TEST_DEFINED_MIN
+#undef min
+#undef ZAN_TEST_DEFINED_MIN
+#endif
+#ifdef ZAN_TEST_DEFINED_MAX
+#undef max
+#undef ZAN_TEST_DEFINED_MAX
+#endif
 
 namespace {
 
@@ -281,6 +300,74 @@ void TestFindShortcutHidesVisibleOverlayAndPassesThrough() {
   assert(!ShouldHideOverlayBeforeShortcut("", true));
 }
 
+void TestFloatingBoostBoundsAndPolicies() {
+  using zan::ComputeFloatingBoostBounds;
+  using zan::FloatingOverlayRect;
+  using zan::ShouldAutoDismissOverlayOnFocusLoss;
+  using zan::ShouldUseFloatingWindowStyle;
+
+  // Standard 1440x900 window at origin: right-aligned (4 DIP inset),
+  // 284x560, vertically centered.
+  const FloatingOverlayRect std_bounds =
+      ComputeFloatingBoostBounds({0, 0, 1440, 900});
+  assert(std_bounds == (FloatingOverlayRect{1152, 170, 284, 560}));
+
+  // Narrow 240x300 window: width clamped to 240, x clamped to browser x (0),
+  // height clamped to 300 - 24 = 276, vertically centered at y = 12.
+  const FloatingOverlayRect narrow_bounds =
+      ComputeFloatingBoostBounds({0, 0, 240, 300});
+  assert(narrow_bounds == (FloatingOverlayRect{0, 12, 240, 276}));
+
+  // Short 1280x200 window: height clamped to browser_client.height (200),
+  // y clamped to 0, x = 1280 - 284 - 4 = 992.
+  const FloatingOverlayRect short_bounds =
+      ComputeFloatingBoostBounds({0, 0, 1280, 200});
+  assert(short_bounds == (FloatingOverlayRect{992, 0, 284, 200}));
+
+  // Non-zero screen offset (1920, 100) on secondary monitor.
+  const FloatingOverlayRect offset_bounds =
+      ComputeFloatingBoostBounds({1920, 100, 1440, 900});
+  assert(offset_bounds == (FloatingOverlayRect{3072, 270, 284, 560}));
+
+  // Degenerate zero/negative window sizes clamp safely to 0 without inverting.
+  const FloatingOverlayRect empty_bounds =
+      ComputeFloatingBoostBounds({50, 80, 0, 0});
+  assert(empty_bounds == (FloatingOverlayRect{50, 80, 0, 0}));
+
+  // Extreme origin coordinates (INT_MIN / INT_MAX) must not trigger signed
+  // integer overflow under UBSan.
+  const FloatingOverlayRect min_origin_bounds =
+      ComputeFloatingBoostBounds({INT_MIN, 0, 1, 100});
+  assert(min_origin_bounds == (FloatingOverlayRect{INT_MIN, 0, 1, 100}));
+
+  const FloatingOverlayRect max_origin_bounds =
+      ComputeFloatingBoostBounds({INT_MAX, INT_MAX, 1440, 900});
+  assert(max_origin_bounds == (FloatingOverlayRect{INT_MAX, INT_MAX, 284, 560}));
+
+  // Non-modal focus loss policy: floating boost never auto-dismisses on focus
+  // loss; modal overlays and popups still do.
+  assert(!ShouldAutoDismissOverlayOnFocusLoss(/*is_popup=*/false,
+                                              /*is_floating_boost=*/true));
+  assert(!ShouldAutoDismissOverlayOnFocusLoss(/*is_popup=*/true,
+                                              /*is_floating_boost=*/true));
+  assert(ShouldAutoDismissOverlayOnFocusLoss(/*is_popup=*/false,
+                                             /*is_floating_boost=*/false));
+  assert(ShouldAutoDismissOverlayOnFocusLoss(/*is_popup=*/true,
+                                             /*is_floating_boost=*/false));
+
+  // Floating window style (no DWM rounding/border on Win11, no corner mask on
+  // macOS) applies to both popups and floating boost overlays, not full-window
+  // modal overlays.
+  assert(!ShouldUseFloatingWindowStyle(/*is_popup=*/false,
+                                       /*is_floating_boost=*/false));
+  assert(ShouldUseFloatingWindowStyle(/*is_popup=*/true,
+                                      /*is_floating_boost=*/false));
+  assert(ShouldUseFloatingWindowStyle(/*is_popup=*/false,
+                                      /*is_floating_boost=*/true));
+  assert(ShouldUseFloatingWindowStyle(/*is_popup=*/true,
+                                      /*is_floating_boost=*/true));
+}
+
 }  // namespace
 
 int main() {
@@ -295,6 +382,7 @@ int main() {
   TestWarmHiddenOverlayReclaimDelayBounds();
   TestOmniboxDeltaDispatchCapabilityAndFallback();
   TestFindShortcutHidesVisibleOverlayAndPassesThrough();
+  TestFloatingBoostBoundsAndPolicies();
   std::printf("OVERLAY_SYNC_POLICY_TEST_PASS\n");
   return 0;
 }

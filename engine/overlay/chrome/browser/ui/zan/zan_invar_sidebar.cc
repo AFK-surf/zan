@@ -4479,19 +4479,31 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
       if (intent_copy == "settings") {
         RefreshUpdateStatusAsync();
       }
+      const uint64_t boost_profile_revision = profile_revision_;
+      const std::string boost_profile_id =
+          (intent_copy == "boost") ? GetActiveProfileId() : std::string();
       // Post asynchronously out of the C-ABI invoke stack so switching or
       // creating the overlay surface never re-enters Invar inside a callback.
       base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
           FROM_HERE,
           base::BindOnce(
               [](base::WeakPtr<ZanInvarSidebar> self, std::string intent_v,
-                 std::string scope_v, std::string query_v) {
-                if (self && self->shell_view_) {
-                  self->shell_view_->ShowCommandOverlay(intent_v, scope_v,
-                                                        query_v);
+                 std::string scope_v, std::string query_v,
+                 uint64_t expected_profile_rev,
+                 std::string expected_profile_id) {
+                if (!self || !self->shell_view_) {
+                  return;
                 }
+                if (intent_v == "boost" &&
+                    (self->profile_revision_ != expected_profile_rev ||
+                     self->GetActiveProfileId() != expected_profile_id)) {
+                  return;
+                }
+                self->shell_view_->ShowCommandOverlay(intent_v, scope_v,
+                                                      query_v);
               },
-              weak_factory_.GetWeakPtr(), intent_copy, scope_copy, query_copy));
+              weak_factory_.GetWeakPtr(), intent_copy, scope_copy, query_copy,
+              boost_profile_revision, boost_profile_id));
     }
     Reply(reply_surface_id, req_id, ok, base::Value(ok));
     return;
@@ -7703,6 +7715,7 @@ base::DictValue ZanInvarSidebar::BuildSnapshot() const {
   // data, task manager and exit by `executeCommand`; `zoomPercent`,
   // `isFullscreen`; Alt+F / F10 by `appMenuToggleSeq`)
   caps.Set("appMenuV2", true);
+  caps.Set("boostFloatingV1", true);
   snap.Set("hostCaps", std::move(caps));
   if (transient_dismiss_.dismiss_seq() > 0)
     snap.Set("sidebarDismissSeq", transient_dismiss_.dismiss_seq());

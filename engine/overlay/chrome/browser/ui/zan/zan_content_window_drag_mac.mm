@@ -8,6 +8,7 @@
 #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
 #include "chrome/browser/ui/zan/zan_content_window_drag.h"
 #include "chrome/browser/ui/zan/zan_content_window_drag_policy.h"
+#include "chrome/browser/ui/zan/zan_overlay_widget.h"
 #include "chrome/browser/ui/zan/zan_shell_view.h"
 #include "chrome/browser/ui/zan/zan_window_group.h"
 #include "ui/gfx/geometry/rect.h"
@@ -215,7 +216,9 @@ class MacContentWindowDragController final
     in.window_movable = !host_widget_->IsFullscreen() && [host_win isMovable];
     in.is_normal_window =
         browser_ && browser_->GetType() == BrowserWindowInterface::TYPE_NORMAL;
-    in.overlay_or_modal_open = shell_view_->IsOverlayShowing();
+    in.overlay_or_modal_open =
+        shell_view_->overlay() &&
+        shell_view_->overlay()->BlocksContentWindowDrag();
     in.is_empty_ntp = shell_view_->IsEmptyNtpShowing();
     in.is_left_button_only = !HasDisqualifyingModifiers(event);
     in.hit_web_content = (rwhv != nil);
