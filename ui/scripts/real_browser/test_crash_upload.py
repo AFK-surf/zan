@@ -9,15 +9,21 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import base64
+from collections.abc import Callable
 from dataclasses import dataclass
 from email.parser import BytesParser
 from email.policy import default as email_default_policy
 import gzip
+import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
 import os
 from pathlib import Path
 import shutil
 import signal
+import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -189,6 +195,187 @@ def _build_env(profile: Path, server_url: str, *, extra_env: dict[str, str] | No
     return env
 
 
+_WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+
+
+def read_devtools_active_port(port_file: Path) -> tuple[int, str] | None:
+    """Parse Chromium's DevToolsActivePort file into (port, ws_path) once fully written."""
+    if not port_file.is_file():
+        return None
+    try:
+        raw = port_file.read_text(encoding="utf-8", errors="strict")
+    except (OSError, UnicodeDecodeError):
+        return None
+    lines = raw.splitlines()
+    if len(lines) < 2:
+        return None
+    port_str = lines[0].strip()
+    ws_path = lines[1].strip()
+    if not (port_str.isascii() and port_str.isdigit()):
+        return None
+    port = int(port_str)
+    if not (1 <= port <= 65535):
+        return None
+    prefix = "/devtools/browser/"
+    if not ws_path.startswith(prefix):
+        return None
+    browser_id = ws_path[len(prefix) :]
+    if not browser_id or "/" in browser_id:
+        return None
+    if any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in ws_path):
+        return None
+    return port, ws_path
+
+
+def _encode_ws_client_text_frame(payload: bytes) -> bytes:
+    """Encode a single FIN masked RFC 6455 text frame (client -> server)."""
+    length = len(payload)
+    if length < 126:
+        header = struct.pack("!BB", 0x81, 0x80 | length)
+    elif length < 65536:
+        header = struct.pack("!BBH", 0x81, 0x80 | 126, length)
+    else:
+        header = struct.pack("!BBQ", 0x81, 0x80 | 127, length)
+    mask = os.urandom(4)
+    masked = bytes(b ^ mask[i & 3] for i, b in enumerate(payload))
+    return header + mask + masked
+
+
+def _ws_accept_key(ws_key: str) -> str:
+    digest = hashlib.sha1((ws_key + _WS_GUID).encode("ascii")).digest()
+    return base64.b64encode(digest).decode("ascii")
+
+
+def send_cdp_command(
+    port: int,
+    ws_path: str,
+    method: str,
+    *,
+    host: str = "127.0.0.1",
+    timeout: float = 5.0,
+    command_id: int = 1,
+    tolerate_disconnect_after_send: bool = True,
+    connect_fn: Callable[..., socket.socket] = socket.create_connection,
+) -> None:
+    """Send a single CDP JSON-RPC command over a minimal stdlib RFC 6455 WebSocket."""
+    ws_key = base64.b64encode(os.urandom(16)).decode("ascii")
+    expected_accept = _ws_accept_key(ws_key)
+    request = (
+        f"GET {ws_path} HTTP/1.1\r\n"
+        f"Host: {host}:{port}\r\n"
+        "Upgrade: websocket\r\n"
+        "Connection: Upgrade\r\n"
+        f"Sec-WebSocket-Key: {ws_key}\r\n"
+        "Sec-WebSocket-Version: 13\r\n"
+        "\r\n"
+    ).encode("ascii")
+
+    with connect_fn((host, port), timeout=timeout) as sock:
+        sock.settimeout(timeout)
+        sock.sendall(request)
+
+        buf = bytearray()
+        while b"\r\n\r\n" not in buf:
+            chunk = sock.recv(4096)
+            if not chunk:
+                raise RuntimeError(f"CDP WebSocket handshake closed before headers from {host}:{port}{ws_path}")
+            buf.extend(chunk)
+            if len(buf) > 65536:
+                raise RuntimeError("CDP WebSocket handshake response exceeded 64 KiB")
+
+        header_bytes = bytes(buf[: buf.index(b"\r\n\r\n")])
+        header_lines = header_bytes.decode("iso-8859-1").split("\r\n")
+        status_parts = header_lines[0].split(None, 2) if header_lines else []
+        if len(status_parts) < 2 or status_parts[1] != "101":
+            raise RuntimeError(f"CDP WebSocket handshake rejected: {header_lines[0] if header_lines else '<empty>'!r}")
+        headers: dict[str, str] = {}
+        for line in header_lines[1:]:
+            if ":" in line:
+                k, v = line.split(":", 1)
+                headers[k.strip().lower()] = v.strip()
+        if headers.get("upgrade", "").lower() != "websocket":
+            raise RuntimeError(
+                f"CDP WebSocket handshake missing/invalid Upgrade header: {headers.get('upgrade')!r}"
+            )
+        conn_tokens = {tok.strip().lower() for tok in headers.get("connection", "").split(",") if tok.strip()}
+        if "upgrade" not in conn_tokens:
+            raise RuntimeError(
+                f"CDP WebSocket handshake missing Upgrade in Connection header: {headers.get('connection')!r}"
+            )
+        if headers.get("sec-websocket-accept") != expected_accept:
+            raise RuntimeError(
+                "CDP WebSocket handshake Sec-WebSocket-Accept mismatch: "
+                f"got {headers.get('sec-websocket-accept')!r}"
+            )
+
+        payload = json.dumps({"id": command_id, "method": method}).encode("utf-8")
+        sock.sendall(_encode_ws_client_text_frame(payload))
+
+        if tolerate_disconnect_after_send:
+            try:
+                sock.settimeout(min(timeout, 0.5))
+                sock.recv(1024)
+            except OSError:
+                pass
+
+
+def trigger_browser_crash(
+    proc: object,
+    port_file: Path,
+    *,
+    platform: str = sys.platform,
+    kill_fn: Callable[[int, int], None] = os.kill,
+    cdp_timeout: float = 5.0,
+    connect_fn: Callable[..., socket.socket] = socket.create_connection,
+) -> str:
+    """Trigger a Crashpad-capturable browser-process crash via CDP Browser.crash.
+
+    On Windows (`win32`), `os.kill(pid, SIGABRT)` maps to `TerminateProcess`, which
+    bypasses Crashpad's UnhandledExceptionFilter and produces 0 minidumps. Therefore
+    `win32` requires CDP `Browser.crash` and fails loudly if DevToolsActivePort is
+    missing or CDP fails. Non-Windows platforms prefer CDP `Browser.crash` and only
+    fall back to `SIGABRT` if DevToolsActivePort is missing or CDP fails before send.
+    """
+    rc = proc.poll()
+    if rc is not None:
+        raise RuntimeError(f"Browser process exited before crash trigger (exit code {rc})")
+
+    parsed = read_devtools_active_port(port_file)
+    if parsed is not None:
+        port, ws_path = parsed
+        try:
+            send_cdp_command(
+                port,
+                ws_path,
+                "Browser.crash",
+                timeout=cdp_timeout,
+                tolerate_disconnect_after_send=True,
+                connect_fn=connect_fn,
+            )
+            return "cdp"
+        except Exception as exc:
+            if platform == "win32":
+                raise RuntimeError(
+                    f"CDP Browser.crash failed on win32 ({port_file}, 127.0.0.1:{port}{ws_path}): {exc}"
+                ) from exc
+    elif platform == "win32":
+        raise RuntimeError(
+            f"DevToolsActivePort missing or incomplete on win32 ({port_file}); "
+            "refusing to fall back to os.kill(SIGABRT)/TerminateProcess because it bypasses Crashpad"
+        )
+
+    rc = proc.poll()
+    if rc is not None:
+        raise RuntimeError(f"Browser process exited before SIGABRT fallback (exit code {rc})")
+    sig = getattr(signal, "SIGABRT", None)
+    if sig is None:
+        raise RuntimeError("SIGABRT is unavailable for crash fallback")
+    if proc.pid <= 0:
+        raise RuntimeError(f"Invalid browser pid for SIGABRT fallback: {proc.pid}")
+    kill_fn(proc.pid, sig)
+    return "sigabrt"
+
+
 def _run_crash_case(
     binary: Path,
     server: MockSentryServer,
@@ -231,24 +418,33 @@ def _run_crash_case(
             stderr=subprocess.PIPE,
         )
         handler = None
-        if crashpad_helper is not None:
-            try:
-                handler = crashpad_helper.verify_handler(proc.pid, profile)
-            except Exception:
-                handler = None
-        # Wait for the browser to finish startup (DevToolsActivePort written)
-        # so Crashpad annotations and command-line crash keys are populated.
-        port_file = profile / "DevToolsActivePort"
-        deadline = time.monotonic() + 15.0
-        while time.monotonic() < deadline and proc.poll() is None:
-            if port_file.exists():
-                break
-            time.sleep(0.1)
-        # Give the initial navigation / Crashpad init a brief beat before crashing.
-        time.sleep(0.5)
-        if proc.poll() is None and proc.pid > 0:
-            if hasattr(signal, "SIGABRT"):
-                os.kill(proc.pid, signal.SIGABRT)
+        try:
+            if crashpad_helper is not None:
+                try:
+                    handler = crashpad_helper.verify_handler(proc.pid, profile)
+                except Exception:
+                    handler = None
+            # Wait for the browser to finish startup (DevToolsActivePort written with
+            # both port and WebSocket path) so Crashpad annotations and command-line
+            # crash keys are populated.
+            port_file = profile / "DevToolsActivePort"
+            deadline = time.monotonic() + 15.0
+            while time.monotonic() < deadline and proc.poll() is None:
+                if read_devtools_active_port(port_file) is not None:
+                    break
+                time.sleep(0.1)
+            # Give the initial navigation / Crashpad init a brief beat before crashing.
+            time.sleep(0.5)
+            trigger_browser_crash(proc, port_file)
+        except Exception:
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=5)
+            raise
         try:
             rc = proc.wait(timeout=20)
         except subprocess.TimeoutExpired:
@@ -302,6 +498,320 @@ def _run_crash_case(
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+class _FakeProc:
+    def __init__(self, pid: int = 424242, returncode: int | None = None) -> None:
+        self.pid = pid
+        self._returncode = returncode
+
+    def poll(self) -> int | None:
+        return self._returncode
+
+
+def _recv_exact(conn: socket.socket, count: int) -> bytes:
+    out = bytearray()
+    while len(out) < count:
+        chunk = conn.recv(count - len(out))
+        if not chunk:
+            raise EOFError(f"Expected {count} bytes, got {len(out)}")
+        out.extend(chunk)
+    return bytes(out)
+
+
+def _start_fake_cdp_server(
+    expected_path: str,
+    *,
+    hard_reset_after_frame: bool = False,
+    response_headers_override: list[str] | None = None,
+    expect_no_frame: bool = False,
+) -> tuple[int, dict[str, object], threading.Thread, socket.socket]:
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(1)
+    srv.settimeout(5.0)
+    port = srv.getsockname()[1]
+    result: dict[str, object] = {"frame_received": False}
+
+    def serve_one() -> None:
+        try:
+            conn, _ = srv.accept()
+            try:
+                conn.settimeout(5.0)
+                buf = bytearray()
+                while b"\r\n\r\n" not in buf:
+                    chunk = conn.recv(4096)
+                    if not chunk:
+                        raise EOFError("Client closed during HTTP upgrade")
+                    buf.extend(chunk)
+                head_end = buf.index(b"\r\n\r\n")
+                req_lines = bytes(buf[:head_end]).decode("iso-8859-1").split("\r\n")
+                result["request_line"] = req_lines[0]
+                req_headers: dict[str, str] = {}
+                for line in req_lines[1:]:
+                    if ":" in line:
+                        k, v = line.split(":", 1)
+                        req_headers[k.strip().lower()] = v.strip()
+                ws_key = req_headers["sec-websocket-key"]
+                assert req_lines[0] == f"GET {expected_path} HTTP/1.1", req_lines[0]
+                assert req_headers.get("upgrade", "").lower() == "websocket"
+                assert req_headers.get("sec-websocket-version") == "13"
+
+                accept = _ws_accept_key(ws_key)
+                if response_headers_override is not None:
+                    hdr_lines = [line.format(accept=accept) for line in response_headers_override]
+                else:
+                    hdr_lines = [
+                        "Upgrade: websocket",
+                        "Connection: Upgrade",
+                        f"Sec-WebSocket-Accept: {accept}",
+                    ]
+                resp = ("HTTP/1.1 101 Switching Protocols\r\n" + "\r\n".join(hdr_lines) + "\r\n\r\n").encode("ascii")
+                conn.sendall(resp)
+
+                if expect_no_frame:
+                    conn.settimeout(1.0)
+                    extra = bytes(buf[head_end + 4 :])
+                    if extra:
+                        result["frame_received"] = True
+                    else:
+                        try:
+                            trailing = conn.recv(64)
+                            result["frame_received"] = bool(trailing)
+                        except OSError:
+                            result["frame_received"] = False
+                    return
+
+                # Decode RFC 6455 masked client text frame.
+                extra = bytes(buf[head_end + 4 :])
+                stream = bytearray(extra)
+
+                def read_n(n: int) -> bytes:
+                    while len(stream) < n:
+                        stream.extend(_recv_exact(conn, n - len(stream)))
+                    chunk_out = bytes(stream[:n])
+                    del stream[:n]
+                    return chunk_out
+
+                b0, b1 = read_n(2)
+                result["frame_received"] = True
+                result["fin"] = bool(b0 & 0x80)
+                result["opcode"] = b0 & 0x0F
+                masked = bool(b1 & 0x80)
+                result["masked"] = masked
+                payload_len = b1 & 0x7F
+                if payload_len == 126:
+                    (payload_len,) = struct.unpack("!H", read_n(2))
+                elif payload_len == 127:
+                    (payload_len,) = struct.unpack("!Q", read_n(8))
+                mask = read_n(4) if masked else b"\x00\x00\x00\x00"
+                raw_payload = read_n(payload_len)
+                decoded = bytes(b ^ mask[i & 3] for i, b in enumerate(raw_payload))
+                result["payload_text"] = decoded.decode("utf-8")
+                result["payload_json"] = json.loads(result["payload_text"])
+
+                if hard_reset_after_frame:
+                    linger_fmt = "HH" if sys.platform == "win32" else "ii"
+                    conn.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack(linger_fmt, 1, 0))
+            finally:
+                conn.close()
+        except Exception as exc:
+            result["error"] = exc
+        finally:
+            srv.close()
+
+    thread = threading.Thread(target=serve_one, daemon=True)
+    thread.start()
+    return port, result, thread, srv
+
+
+class _SettimeoutFailsAfterSendSocket:
+    """Wrapper around a real socket that raises OSError on post-send settimeout()."""
+
+    def __init__(self, inner: socket.socket) -> None:
+        self._inner = inner
+        self._settimeout_calls = 0
+
+    def __enter__(self) -> _SettimeoutFailsAfterSendSocket:
+        self._inner.__enter__()
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self._inner.__exit__(*exc)
+
+    def settimeout(self, value: float | None) -> None:
+        self._settimeout_calls += 1
+        if self._settimeout_calls >= 2:
+            raise OSError("simulated post-send socket reset on settimeout")
+        self._inner.settimeout(value)
+
+    def sendall(self, data: bytes) -> None:
+        self._inner.sendall(data)
+
+    def recv(self, bufsize: int) -> bytes:
+        return self._inner.recv(bufsize)
+
+
+def _run_cdp_self_tests() -> None:
+    ws_path = "/devtools/browser/test-crash-id"
+    tmp = Path(tempfile.mkdtemp(prefix="zan-crash-selftest-"))
+    try:
+        # 0. DevToolsActivePort parser rejects half-written, non-ASCII, truncated,
+        #    empty-id, NUL, and control-char files.
+        bad_contents = [
+            "9222\n",
+            "not-a-port\n/devtools/browser/abc\n",
+            "0\n/devtools/browser/abc\n",
+            "70000\n/devtools/browser/abc\n",
+            "9222²\n/devtools/browser/abc\n",
+            "²\n/devtools/browser/abc\n",
+            "9222\n/devtools/b\n",
+            "9222\n/devtools/browser/\n",
+            "9222\n/devtools/browser/abc/extra\n",
+            "9222\n/devtools/browser/abc\x00def\n",
+            "9222\n/devtools/browser/abc\x07def\n",
+        ]
+        bad_file = tmp / "DevToolsActivePort.bad"
+        for content in bad_contents:
+            bad_file.write_text(content, encoding="utf-8")
+            assert read_devtools_active_port(bad_file) is None, f"Should reject {content!r}"
+
+        # 1 & 2. RFC 6455 handshake + masked text frame decodes to Browser.crash, and
+        #        immediate disconnect / RST after frame (simulating instant crash) succeeds.
+        for hard_reset in (False, True):
+            port, result, thread, _ = _start_fake_cdp_server(
+                ws_path,
+                hard_reset_after_frame=hard_reset,
+            )
+            port_file = tmp / f"DevToolsActivePort-{int(hard_reset)}"
+            port_file.write_text(f"{port}\n{ws_path}\n", encoding="utf-8")
+            assert read_devtools_active_port(port_file) == (port, ws_path)
+            kill_calls: list[tuple[int, int]] = []
+            mode = trigger_browser_crash(
+                _FakeProc(),
+                port_file,
+                platform="win32",
+                kill_fn=lambda pid, sig: kill_calls.append((pid, sig)),
+            )
+            thread.join(timeout=5.0)
+            assert "error" not in result, f"Fake CDP server error: {result.get('error')!r}"
+            assert mode == "cdp", f"Expected 'cdp', got {mode!r}"
+            assert not kill_calls, f"Unexpected kill_fn calls: {kill_calls!r}"
+            assert result.get("fin") is True
+            assert result.get("opcode") == 1
+            assert result.get("masked") is True
+            assert result.get("payload_json") == {"id": 1, "method": "Browser.crash"}, result
+
+        # 2b. RFC 6455 §4.1 handshake validation rejects missing Upgrade or Connection: close
+        #     before sending any WebSocket frame.
+        bad_handshakes = [
+            ["Connection: Upgrade", "Sec-WebSocket-Accept: {accept}"],
+            ["Upgrade: websocket", "Connection: close", "Sec-WebSocket-Accept: {accept}"],
+        ]
+        for hdrs in bad_handshakes:
+            port, result, thread, _ = _start_fake_cdp_server(
+                ws_path,
+                response_headers_override=hdrs,
+                expect_no_frame=True,
+            )
+            try:
+                send_cdp_command(port, ws_path, "Browser.crash", timeout=2.0)
+            except RuntimeError:
+                pass
+            else:
+                raise AssertionError(f"Expected RuntimeError for invalid handshake headers {hdrs!r}")
+            thread.join(timeout=5.0)
+            assert "error" not in result, f"Fake CDP server error: {result.get('error')!r}"
+            assert result.get("frame_received") is False, f"Frame sent despite invalid handshake {hdrs!r}"
+
+        # 2c. Post-send settimeout() OSError after sendall() succeeds must not bubble up
+        #     or trigger POSIX SIGABRT fallback.
+        port, result, thread, _ = _start_fake_cdp_server(ws_path)
+        port_file = tmp / "DevToolsActivePort.post-send-err"
+        port_file.write_text(f"{port}\n{ws_path}\n", encoding="utf-8")
+        post_send_kills: list[tuple[int, int]] = []
+        mode = trigger_browser_crash(
+            _FakeProc(),
+            port_file,
+            platform="darwin",
+            kill_fn=lambda pid, sig: post_send_kills.append((pid, sig)),
+            connect_fn=lambda addr, timeout=5.0: _SettimeoutFailsAfterSendSocket(
+                socket.create_connection(addr, timeout=timeout)
+            ),
+        )
+        thread.join(timeout=5.0)
+        assert "error" not in result, f"Fake CDP server error: {result.get('error')!r}"
+        assert mode == "cdp", f"Expected 'cdp', got {mode!r}"
+        assert not post_send_kills, f"Post-send settimeout error must not trigger SIGABRT: {post_send_kills!r}"
+        assert result.get("payload_json") == {"id": 1, "method": "Browser.crash"}, result
+
+        # 3. win32 with missing DevToolsActivePort or CDP connection failure fails loudly
+        #    and never calls os.kill.
+        missing_port_file = tmp / "DevToolsActivePort.missing"
+        win_kills: list[tuple[int, int]] = []
+        try:
+            trigger_browser_crash(
+                _FakeProc(),
+                missing_port_file,
+                platform="win32",
+                kill_fn=lambda pid, sig: win_kills.append((pid, sig)),
+            )
+        except RuntimeError as exc:
+            assert "DevToolsActivePort" in str(exc) and "win32" in str(exc)
+        else:
+            raise AssertionError("Expected RuntimeError on win32 when DevToolsActivePort is missing")
+        assert not win_kills, f"win32 must never fall back to os.kill, got {win_kills!r}"
+
+        closed_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        closed_sock.bind(("127.0.0.1", 0))
+        closed_port = closed_sock.getsockname()[1]
+        closed_sock.close()
+        closed_port_file = tmp / "DevToolsActivePort.closed"
+        closed_port_file.write_text(f"{closed_port}\n{ws_path}\n", encoding="utf-8")
+        try:
+            trigger_browser_crash(
+                _FakeProc(),
+                closed_port_file,
+                platform="win32",
+                kill_fn=lambda pid, sig: win_kills.append((pid, sig)),
+                cdp_timeout=1.0,
+            )
+        except RuntimeError as exc:
+            assert "CDP Browser.crash failed on win32" in str(exc)
+        else:
+            raise AssertionError("Expected RuntimeError on win32 when CDP connection fails")
+        assert not win_kills, f"win32 must never fall back to os.kill on CDP failure, got {win_kills!r}"
+
+        # 4. darwin with missing DevToolsActivePort falls back to os.kill(pid, SIGABRT).
+        darwin_kills: list[tuple[int, int]] = []
+        mode = trigger_browser_crash(
+            _FakeProc(pid=51515),
+            missing_port_file,
+            platform="darwin",
+            kill_fn=lambda pid, sig: darwin_kills.append((pid, sig)),
+        )
+        assert mode == "sigabrt", f"Expected 'sigabrt', got {mode!r}"
+        assert darwin_kills == [(51515, signal.SIGABRT)], darwin_kills
+
+        # 5. Browser exited before crash trigger must raise RuntimeError on both win32 and darwin
+        #    and never call os.kill.
+        for plat in ("win32", "darwin"):
+            early_kills: list[tuple[int, int]] = []
+            try:
+                trigger_browser_crash(
+                    _FakeProc(pid=51515, returncode=1),
+                    missing_port_file,
+                    platform=plat,
+                    kill_fn=lambda pid, sig: early_kills.append((pid, sig)),
+                )
+            except RuntimeError as exc:
+                assert "exit code 1" in str(exc), str(exc)
+            else:
+                raise AssertionError(f"Expected RuntimeError on {plat} when process already exited")
+            assert not early_kills, f"Unexpected kill_fn calls on early exit ({plat}): {early_kills!r}"
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 def run_self_test() -> int:
     server = MockSentryServer()
     server.start()
@@ -331,6 +841,7 @@ def run_self_test() -> int:
         uploads = server.wait_for_upload(timeout=2.0)
         assert len(uploads) == 1
         verify_positive_upload(uploads[0], ["secret.example.com", "/Users/alice"])
+        _run_cdp_self_tests()
         print("test_crash_upload --self-test: PASS", flush=True)
         return 0
     finally:
