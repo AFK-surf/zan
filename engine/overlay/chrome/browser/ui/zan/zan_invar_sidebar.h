@@ -288,6 +288,7 @@ class ZanInvarSidebar : public TabStripModelObserver,
                                           BrowserWindowInterface* member);
 
   // TabStripModelObserver:
+  void OnTabWillBeRemoved(tabs::TabInterface* tab, int index) override;
   void OnTabStripModelChanged(
       TabStripModel* tab_strip_model,
       const TabStripModelChange& change,
@@ -443,6 +444,16 @@ class ZanInvarSidebar : public TabStripModelObserver,
   void OnDeletedSpaceRestored(const std::string& pid,
                               zan::DeleteSpaceUndoRecord record,
                               const base::DictValue& applied);
+  // Restores tab(s) closed in one user operation and pushes a matching redo.
+  bool UndoCloseTab(const std::string& pid, zan::CloseTabUndoRecord record);
+  // Closes tab(s) previously restored by UndoCloseTab and re-pushes to undo.
+  bool RedoCloseTab(const std::string& pid, zan::CloseTabRedoRecord record);
+  void BeginCloseTabUndoBatch(const std::string& pid, bool is_redo);
+  void RecordRemovedTabsForUndo(
+      const std::vector<TabStripModelChange::RemovedTab>& removed_tabs,
+      const std::string& active_pid,
+      bool closing_all);
+  void EndCloseTabUndoBatch();
   bool IsActiveHostWindow() const;
   bool IsSiteWindowActive() const;
 
@@ -712,7 +723,16 @@ class ZanInvarSidebar : public TabStripModelObserver,
       tab_placements_by_profile_;
   zan::SpaceActiveTabTracker space_active_tabs_;
   bool suppress_space_follow_on_activate_ = false;
+  struct ActiveCloseTabUndoBatch {
+    std::string profile_id;
+    std::string prev_active_space_id;
+    bool is_redo = false;
+    std::vector<zan::ClosedTabRecord> tabs;
+  };
   zan::TabUndoStack tab_undo_stack_;
+  base::flat_map<int, zan::ClosedTabRecord> pending_close_undo_by_tid_;
+  int suppress_close_tab_undo_depth_ = 0;
+  std::optional<ActiveCloseTabUndoBatch> active_close_tab_undo_batch_;
   std::unique_ptr<ActiveSecurityObserver> active_security_observer_;
   std::unique_ptr<ActiveContentSettingsObserver>
       active_content_settings_observer_;

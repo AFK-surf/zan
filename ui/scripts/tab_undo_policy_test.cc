@@ -469,12 +469,12 @@ void TestDeleteSpaceUndoAndRedo() {
         "a Space deletion comes back off the stack whole");
 
   // Undone, it can be redone; the redo stays until it is done or dropped.
-  stack.PushRedo("p", {zan::TabUndoOpKind::kDeleteSpace, "s1"});
+  stack.PushRedo("p", {zan::TabUndoOpKind::kDeleteSpace, "s1", {}});
   Check(stack.RedoSize("p") == 1 && stack.PeekRedo("p")->space_id == "s1" &&
             stack.RedoSize("p") == 1,
         "PeekRedo leaves the redo where it is (asked again, it may be called off)");
   Check(!stack.PeekRedo("other"), "redo is per Profile");
-  stack.PushRedo("p", {zan::TabUndoOpKind::kDeleteSpace, ""});
+  stack.PushRedo("p", {zan::TabUndoOpKind::kDeleteSpace, "", {}});
   Check(stack.RedoSize("p") == 1, "a redo naming no Space is not recorded");
 
   // Done again (a new deletion pushed), nothing is left to redo.
@@ -482,14 +482,14 @@ void TestDeleteSpaceUndoAndRedo() {
   Check(stack.RedoSize("p") == 0 && !stack.PeekRedo("p"),
         "a new operation clears what could be redone");
 
-  stack.PushRedo("p", {zan::TabUndoOpKind::kDeleteSpace, "s2"});
-  stack.PushRedo("p", {zan::TabUndoOpKind::kDeleteSpace, "s3"});
+  stack.PushRedo("p", {zan::TabUndoOpKind::kDeleteSpace, "s2", {}});
+  stack.PushRedo("p", {zan::TabUndoOpKind::kDeleteSpace, "s3", {}});
   stack.DropRedo("p");
   Check(stack.PeekRedo("p")->space_id == "s2", "DropRedo takes the top one off");
   stack.ClearProfile("p");
   Check(stack.Empty("p") && stack.RedoSize("p") == 0,
         "ClearProfile clears undo and redo");
-  stack.PushRedo("q", {zan::TabUndoOpKind::kDeleteSpace, "s9"});
+  stack.PushRedo("q", {zan::TabUndoOpKind::kDeleteSpace, "s9", {}});
   stack.ClearAll();
   Check(stack.RedoSize("q") == 0, "ClearAll clears redo");
 
@@ -505,8 +505,124 @@ void TestDeleteSpaceUndoAndRedo() {
 
 }  // namespace
 
+void TestCloseTabUndoAndRedo() {
+  zan::TabUndoStack stack(4);
+  auto closed_tab = [](int entry_id, const std::string& url, int prev_idx,
+                       int left_id, int right_id, bool pinned,
+                       const std::string& space_id,
+                       const std::string& folder_id, bool was_active) {
+    zan::ClosedTabRecord r;
+    r.restore_entry_id = entry_id;
+    r.url = url;
+    r.prev_index = prev_idx;
+    r.prev_left_tab_id = left_id;
+    r.prev_right_tab_id = right_id;
+    r.pinned = pinned;
+    r.space_id = space_id;
+    r.folder_id = folder_id;
+    r.was_active = was_active;
+    return r;
+  };
+  auto closed_entry = [&](std::vector<zan::ClosedTabRecord> tabs,
+                          const std::string& active_space = "s1") {
+    TabUndoEntry e;
+    e.kind = zan::TabUndoOpKind::kCloseTab;
+    e.close_tab.tabs = std::move(tabs);
+    e.close_tab.prev_active_space_id = active_space;
+    return e;
+  };
+
+  // Invalid records rejected: empty tabs or missing both entry id and url.
+  stack.Push("p", closed_entry({}));
+  Check(stack.Empty("p"), "close tab entry with no tabs is rejected");
+  stack.Push("p", closed_entry({closed_tab(0, "", 1, -1, -1, false, "s1", "", false)}));
+  Check(stack.Empty("p"), "close tab without restore_entry_id or url is rejected");
+
+  // Valid by restore_entry_id alone or url alone.
+  stack.Push("p", closed_entry({closed_tab(42, "", 2, 10, 12, false, "s1", "", true)}));
+  stack.Push("p", closed_entry({closed_tab(0, "https://example.test/", 0, -1, 10, true, "s1", "f1", false)}));
+  Check(stack.Size("p") == 2, "both close tab entries pushed");
+
+  auto top = stack.Pop("p");
+  Check(top && top->kind == zan::TabUndoOpKind::kCloseTab &&
+            top->close_tab.tabs.size() == 1 &&
+            top->close_tab.tabs[0].url == "https://example.test/" &&
+            top->close_tab.tabs[0].pinned &&
+            top->close_tab.tabs[0].folder_id == "f1",
+        "LIFO pop returns latest closed tab");
+  auto prev = stack.Pop("p");
+  Check(prev && prev->kind == zan::TabUndoOpKind::kCloseTab &&
+            prev->close_tab.tabs[0].restore_entry_id == 42 &&
+            prev->close_tab.tabs[0].was_active,
+        "second pop returns earlier closed tab");
+
+  // Redo stack: PushRedo + PopRedo + PushUndoPreservingRedo keeps remaining redo.
+  zan::TabRedoEntry r1;
+  r1.kind = zan::TabUndoOpKind::kCloseTab;
+  r1.close_tab.tab_ids = {101};
+  zan::TabRedoEntry r2;
+  r2.kind = zan::TabUndoOpKind::kCloseTab;
+  r2.close_tab.tab_ids = {102, 103};
+  zan::TabRedoEntry bad_redo;
+  bad_redo.kind = zan::TabUndoOpKind::kCloseTab;
+  bad_redo.close_tab.tab_ids = {0, -1};
+  stack.PushRedo("p", bad_redo);
+  Check(stack.RedoSize("p") == 0, "close tab redo with no positive tab id is rejected");
+
+  stack.PushRedo("p", r1);
+  stack.PushRedo("p", r2);
+  Check(stack.RedoSize("p") == 2, "two close tab redo entries recorded");
+  auto popped_redo = stack.PopRedo("p");
+  Check(popped_redo && popped_redo->kind == zan::TabUndoOpKind::kCloseTab &&
+            popped_redo->close_tab.tab_ids.size() == 2 &&
+            popped_redo->close_tab.tab_ids[0] == 102 &&
+            stack.RedoSize("p") == 1,
+        "PopRedo pops top close tab redo and leaves earlier one");
+
+  // Redoing pushes back to undo stack WITHOUT clearing remaining redo entries.
+  stack.PushUndoPreservingRedo(
+      "p", closed_entry({closed_tab(77, "https://b.test/", 1, 10, 12, false, "s1", "", true)}));
+  Check(stack.Size("p") == 1 && stack.RedoSize("p") == 1,
+        "PushUndoPreservingRedo keeps remaining redo stack intact");
+
+  // A brand new user action clears redo stack.
+  stack.Push("p", closed_entry({closed_tab(78, "https://c.test/", 1, 10, 12, false, "s1", "", false)}));
+  Check(stack.Size("p") == 2 && stack.RedoSize("p") == 0,
+        "new Push clears redo stack");
+
+  // Recording guard checks.
+  Check(zan::ShouldRecordClosedTabUndo(false, true, false, false, false),
+        "normal user tab close is recorded");
+  Check(!zan::ShouldRecordClosedTabUndo(true, true, false, false, false),
+        "placeholder tab is not recorded");
+  Check(!zan::ShouldRecordClosedTabUndo(false, false, false, false, false),
+        "non-deleted removal (tear-off/move) is not recorded");
+  Check(!zan::ShouldRecordClosedTabUndo(false, true, true, false, false),
+        "closing_all window close is not recorded");
+  Check(!zan::ShouldRecordClosedTabUndo(false, true, false, true, false),
+        "suppressed close (e.g. Delete Space) is not recorded");
+  Check(!zan::ShouldRecordClosedTabUndo(false, true, false, false, true),
+        "pending archive / clearToday is not recorded");
+
+  // Batch close reverse-order anchor restoration: [A(1), B(2), C(3), D(4)]
+  // Close B then C -> remaining [A(1), D(4)].
+  // Restore C (new id 5, appended at index 2, left=A@0): lands at 1 -> [A, C', D].
+  auto c_target = zan::ComputeAnchoredUndoMoveIndex(
+      /*current_index=*/2, /*desired_index=*/1,
+      /*left_anchor_index=*/0, /*right_anchor_index=*/1,
+      /*is_pinned=*/false, /*first_non_pinned=*/0, /*tab_count=*/3);
+  Check(c_target && *c_target == 1, "batch undo: C' lands right after A");
+  // Restore B (new id 6, appended at index 3, left=A@0, right=C(gone)): lands at 1 -> [A, B', C', D].
+  auto b_target = zan::ComputeAnchoredUndoMoveIndex(
+      /*current_index=*/3, /*desired_index=*/1,
+      /*left_anchor_index=*/0, /*right_anchor_index=*/std::nullopt,
+      /*is_pinned=*/false, /*first_non_pinned=*/0, /*tab_count=*/4);
+  Check(b_target && *b_target == 1, "batch undo: B' lands right after A and before C'");
+}
+
 int main() {
   TestDeleteSpaceUndoAndRedo();
+  TestCloseTabUndoAndRedo();
   TestRoundTripSamePartition();
   TestRoundTripCrossPinFolderSpace();
   TestStaleEntriesDiscardedSafely();
