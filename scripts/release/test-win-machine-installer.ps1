@@ -1,5 +1,5 @@
 # Windows PF64 machine-installer acceptance test suite (ZANSFX02, runs on GitHub Actions windows-latest).
-# Covers T1-T17 (T15a uses a synthetic ADR-010 app-0.4.6 machine-install fixture; T15b/T18 retired): /D= rejection, reparse/ACL/unowned pre-existing dir rejection, clean PF64 install, real standard-user
+# Covers T1-T17 (T15a uses the real v0.5.14 service; T15b/T18 retired): /D= rejection, reparse/ACL/unowned pre-existing dir rejection, clean PF64 install, real standard-user
 # write/rename/delete denial, standard-user launch + Profile preservation, running-browser upgrade rejection,
 # clean upgrade, 3 swap crash-point recoveries, uninstall, updater self-replacement, legacy per-user cleanup,
 # synthetic ADR-010 -> fixed Application\ migration + uninstall, installer mutex, machine-apply rows/delta,
@@ -266,15 +266,15 @@ int wmain(int argc, wchar_t **argv) {
   # tool as buildPionTool does (in place: it links no resources), which every package-win-sfx.mjs below packs with.
   $pionBuild = Join-Path $repoRoot "scripts\release\win-pion-build.mjs"
   $releaseTool = Join-Path $toolsBinDir "zan-release-tool.exe"
-  # Refill the probe and launcher slots with the two machine stubs. Both
-  # sets of packages use the same setup/machine binary for a given version.
-  function Get-MachineStub([string]$ver) {
-    Join-Path $work "zan-setup-machine-$ver.exe"
+  # Separate paths keep the short-wait E2E stubs out of production and signed bundles.
+  function Get-MachineStub([string]$ver, [string]$suffix = "") {
+    Join-Path $work "zan-setup-machine-$ver$suffix.exe"
   }
-  function Start-MachineStub([string]$ver) {
-    Start-Build "pion setup/machine $ver" "node" @($pionBuild, "setup/machine", $ver, (Get-MachineStub $ver)) $repoRoot
+  function Start-MachineStub([string]$ver, [string]$suffix = "") {
+    $pkg = if ($suffix -eq "-e2e") { "setup/machine_e2e" } else { "setup/machine" }
+    Start-Build "pion $pkg $ver" "node" @($pionBuild, $pkg, $ver, (Get-MachineStub $ver $suffix)) $repoRoot
   }
-  $toolBuild = Start-Build "pion zan-release-tool" "node" @($pionBuild, "--tool", ".", $releaseTool) $repoRoot
+  $toolBuild = Start-Build "pion zan-release-tool" "node" @($pionBuild, "--tool", ".", $releaseTool, "--debug") $repoRoot
   $probeBuild = Start-Build "chrome probe" $env:CC @("-O1", "-D_CRT_SECURE_NO_WARNINGS", "-D_WINSOCK_DEPRECATED_NO_WARNINGS", $probeSrc, "-o", $chromeBin, "-lshell32", "-ladvapi32") $work
   $launcherBuild = Start-Build "pion launcher" "node" @($pionBuild, "launcher", "0.4.6", $launcherBin) $repoRoot
   $updaterBuild = Start-Build "pion updater" "node" @($pionBuild, "updater", "0.4.6", $updaterBin) $repoRoot
@@ -312,7 +312,7 @@ int wmain(int argc, wchar_t **argv) {
   function Start-Setup([string]$ver, [string]$lBin = "", [string]$uBin = "", [string]$suffix = "") {
     $stage = New-Stage $ver $lBin $uBin $suffix
     $outExe = Get-SetupOut $ver $suffix
-    $b = Start-Build "package-win-sfx.mjs --scope machine $ver$suffix" "node" @((Join-Path $repoRoot "scripts\release\package-win-sfx.mjs"), "--src", $stage, "--version", $ver, "--out", $outExe, "--scope", "machine", "--packer", $releaseTool, "--stub", (Get-MachineStub $ver), "--skip-signing") $repoRoot
+    $b = Start-Build "package-win-sfx.mjs --scope machine $ver$suffix" "node" @((Join-Path $repoRoot "scripts\release\package-win-sfx.mjs"), "--src", $stage, "--version", $ver, "--out", $outExe, "--scope", "machine", "--packer", $releaseTool, "--stub", (Get-MachineStub $ver $suffix), "--skip-signing") $repoRoot
     $b.Out = $outExe
     return $b
   }
@@ -328,7 +328,7 @@ int wmain(int argc, wchar_t **argv) {
   # zan-updater first (its packages compile once), the other e2e binaries at most three at a time,
   # then the three bundles. It is this script's own build functions in a child pwsh, so the stage
   # directories (T17 reads stage-0.4.7-e2e and stage-0.4.8-e2e) and installer names are the same.
-  # Only the updater differs in the test-key build.
+  # The signed tests still need the production 0.4.8 stub, built alongside the launchers.
   Copy-Item $launcherBin (Join-Path $work "ZanLauncher-e2e-0.4.6.exe")
   $e2ePipelineScript = Join-Path $work "e2e-pipeline.ps1"
   $e2ePipelineBody = @'
@@ -352,8 +352,29 @@ try {
   Write-Step "ZanLauncher e2e 0.4.7 0.4.8 and machine stub 0.4.8"
   Wait-Builds @((Start-E2eUpdater "0.4.7"), (Start-E2eUpdater "0.4.8"))
   Write-Step "zan-updater e2e 0.4.7 0.4.8"
+  Wait-Builds @($versions | ForEach-Object { Start-MachineStub $_ "-e2e" })
+  Write-Step "machine stub e2e 0.4.6 0.4.7 0.4.8"
   Wait-Builds @($versions | ForEach-Object { Start-Setup $_ (Join-Path $work "ZanLauncher-e2e-$_.exe") (Join-Path $work "zan-updater-e2e-$_.exe") "-e2e" })
   Write-Step "e2e bundles (sfx) 0.4.6 0.4.7 0.4.8"
+
+  # Build the historical service here. T15a signs it with the T14 certificate.
+  $v0514Rev = "01999a6c0ae32f446742af77513fd0cd187c13fe"
+  & git -C $repoRoot cat-file -e "$v0514Rev^{commit}" 2>$null
+  if ($LASTEXITCODE -ne 0) {
+    & git -C $repoRoot fetch --depth=1 origin $v0514Rev | Out-Host
+    Assert-Eq $LASTEXITCODE 0 "T15a: fetch v0.5.14 commit $v0514Rev"
+  }
+  $v0514Src = Join-Path $work "v0514-src"
+  $v0514Tar = Join-Path $work "v0514-updater.tar"
+  New-Item -ItemType Directory -Force -Path $v0514Src | Out-Null
+  & git -C $repoRoot archive --format=tar -o $v0514Tar $v0514Rev updater/pion | Out-Host
+  Assert-Eq $LASTEXITCODE 0 "T15a: git archive $v0514Rev updater/pion"
+  & tar -xf $v0514Tar -C $v0514Src | Out-Host
+  Assert-Eq $LASTEXITCODE 0 "T15a: extract v0.5.14 updater/pion"
+  $v0514UpdaterBin = Join-Path $work "zan-updater-v0514-e2e.exe"
+  & $env:PIONC build --locked (Join-Path $v0514Src "updater\pion\updater_e2e") -o $v0514UpdaterBin | Out-Host
+  Assert-Eq $LASTEXITCODE 0 "T15a: build real v0.5.14 updater_e2e"
+  Write-Step "v0.5.14 service"
 } catch {
   Write-Host "e2e pipeline FAILED: $($_ | Out-String)"
   exit 1
@@ -369,7 +390,7 @@ try {
     'param([string]$work, [string]$repoRoot, [string]$chromeBin, [string]$releaseTool)'
     '$ErrorActionPreference = "Stop"'
     '$buildProcs = @()'
-    @("Start-Build", "Wait-Builds", "Get-MachineStub", "Start-MachineStub", "New-Stage", "Get-SetupOut", "Start-Setup") | ForEach-Object {
+    @("Assert-Eq", "Start-Build", "Wait-Builds", "Get-MachineStub", "Start-MachineStub", "New-Stage", "Get-SetupOut", "Start-Setup") | ForEach-Object {
       (Get-Command $_ -CommandType Function).ScriptBlock.Ast.Extent.Text
     }
     $e2ePipelineBody
@@ -527,24 +548,6 @@ if (-not (Test-Path `$probePath)) { throw "Standard-user chrome-probe.json not w
   Assert-True (Test-Path (Join-Path $stdProfileDir "profile-sentinel.json")) "T6: profile sentinel created"
   Remove-Item $stdScript, $stdResultFile -Force -ErrorAction SilentlyContinue
   Write-Host "PASS T6: standard-user write/rename/delete denied & launch uses standard user Profile"
-
-  # T7: Running Application\chrome.exe or standalone chrome_crashpad_handler.exe blocks upgrade and uninstall with rc=3 without damaging 0.4.6.
-  foreach ($busyExeName in @("chrome.exe", "chrome_crashpad_handler.exe")) {
-    $appBusy = Join-Path $installDir "Application\$busyExeName"
-    $heldProc = Start-Process -FilePath $appBusy -ArgumentList "--hold-lock" -PassThru -NoNewWindow
-    Start-Sleep -Milliseconds 400
-    Assert-Eq (Invoke-Setup $setup46 "/S") 3 "T7 ($busyExeName): busy same-version repair"
-    Assert-Eq (Invoke-Setup $setup47 "/S") 3 "T7 ($busyExeName): busy upgrade blocked"
-    Assert-Eq ((Get-Content (Join-Path $installDir "Application\zan-version.json") -Raw | ConvertFrom-Json).version) "0.4.6" "T7 ($busyExeName): 0.4.6 untouched"
-    Assert-True (-not $heldProc.HasExited -and (Test-Path $appBusy)) "T7 ($busyExeName): running process survived"
-    $busy = Start-Process -FilePath (Join-Path $installDir "Uninstall.exe") -ArgumentList "/S" -Wait -PassThru -NoNewWindow
-    Assert-Eq $busy.ExitCode 3 "T7 ($busyExeName): running process blocks uninstall"
-    Assert-True (Test-Path (Join-Path $installDir "Application\chrome.exe")) "T7 ($busyExeName): Application tree intact"
-    Stop-Process -Id $heldProc.Id -Force
-    $heldProc.WaitForExit(5000) | Out-Null
-    $heldProc = $null
-  }
-  Write-Host "PASS T7: busy chrome.exe and standalone chrome_crashpad_handler.exe blocked upgrade/uninstall (rc=3) and 0.4.6 preserved"
 
   # T8: Clean in-place upgrade 0.4.6 -> 0.4.7 in fixed Application\
   $rc = Invoke-Setup $setup47 "/S"
@@ -735,6 +738,25 @@ if (-not (Test-Path `$probePath)) { throw "Standard-user chrome-probe.json not w
   }
   $rc = Invoke-Setup $e2eSetups["0.4.6"] "/S"
   Assert-Eq $rc 0 "T12: install 0.4.6 e2e bundle"
+
+  # T7: Running Application\chrome.exe or standalone chrome_crashpad_handler.exe blocks upgrade and uninstall with rc=3 without damaging 0.4.6.
+  foreach ($busyExeName in @("chrome.exe", "chrome_crashpad_handler.exe")) {
+    $appBusy = Join-Path $installDir "Application\$busyExeName"
+    $heldProc = Start-Process -FilePath $appBusy -ArgumentList "--hold-lock" -PassThru -NoNewWindow
+    Start-Sleep -Milliseconds 400
+    Assert-Eq (Invoke-Setup $e2eSetups["0.4.6"] "/S") 3 "T7 ($busyExeName): busy same-version repair"
+    Assert-Eq (Invoke-Setup $e2eSetups["0.4.7"] "/S") 3 "T7 ($busyExeName): busy upgrade blocked"
+    Assert-Eq ((Get-Content (Join-Path $installDir "Application\zan-version.json") -Raw | ConvertFrom-Json).version) "0.4.6" "T7 ($busyExeName): 0.4.6 untouched"
+    Assert-True (-not $heldProc.HasExited -and (Test-Path $appBusy)) "T7 ($busyExeName): running process survived"
+    $busy = Start-Process -FilePath (Join-Path $installDir "Uninstall.exe") -ArgumentList "/S" -Wait -PassThru -NoNewWindow
+    Assert-Eq $busy.ExitCode 3 "T7 ($busyExeName): running process blocks uninstall"
+    Assert-True (Test-Path (Join-Path $installDir "Application\chrome.exe")) "T7 ($busyExeName): Application tree intact"
+    Stop-Process -Id $heldProc.Id -Force
+    $heldProc.WaitForExit(5000) | Out-Null
+    $heldProc = $null
+  }
+  Write-Host "PASS T7: busy chrome.exe and standalone chrome_crashpad_handler.exe blocked upgrade/uninstall (rc=3) and 0.4.6 preserved"
+
   $rootUpdater = Join-Path $installDir "zan-updater.exe"
   $rootLauncher = Join-Path $installDir "ZanLauncher.exe"
   Assert-True (Test-Path $rootUpdater) "T12: root zan-updater.exe must be installed outside Application\"
@@ -1000,7 +1022,7 @@ Set-Content -Path '$t13Out' -Value 'PASS_T13_ALL' -Encoding UTF8
   # T15c: the SFX takes the machine installer mutex
   $mutex = New-Object System.Threading.Mutex($true, "Global\ZanMachineInstallerLock")
   try {
-    Assert-Eq (Invoke-Setup $setup46 "/S") 4 "T15c: setup while another installer holds the mutex"
+    Assert-Eq (Invoke-Setup $e2eSetups["0.4.6"] "/S") 4 "T15c: setup while another installer holds the mutex"
     Assert-True (-not (Test-Path $installDir)) "T15c: refused setup must not create $installDir"
   } finally {
     $mutex.ReleaseMutex()
@@ -1084,22 +1106,7 @@ Set-Content -Path '$t13Out' -Value 'PASS_T13_ALL' -Encoding UTF8
 
   # T15a: REAL v0.5.14 (01999a6c) ZanUpdateService end-to-end full-Setup handoff (both exited & running browser)
   # plus P2-4 locked legacy inbox uninstall retry (preserves UpdateInboxName until unlocked).
-  $v0514Rev = "01999a6c0ae32f446742af77513fd0cd187c13fe"
-  & git -C $repoRoot cat-file -e "$v0514Rev^{commit}" 2>$null
-  if ($LASTEXITCODE -ne 0) {
-    & git -C $repoRoot fetch --depth=1 origin $v0514Rev | Out-Host
-    Assert-Eq $LASTEXITCODE 0 "T15a: fetch v0.5.14 commit $v0514Rev"
-  }
-  $v0514Src = Join-Path $work "v0514-src"
-  $v0514Tar = Join-Path $work "v0514-updater.tar"
-  New-Item -ItemType Directory -Force -Path $v0514Src | Out-Null
-  & git -C $repoRoot archive --format=tar -o $v0514Tar $v0514Rev updater/pion | Out-Host
-  Assert-Eq $LASTEXITCODE 0 "T15a: git archive $v0514Rev updater/pion"
-  & tar -xf $v0514Tar -C $v0514Src | Out-Host
-  Assert-Eq $LASTEXITCODE 0 "T15a: extract v0.5.14 updater/pion"
   $v0514UpdaterBin = Join-Path $work "zan-updater-v0514-e2e.exe"
-  & $env:PIONC build --locked (Join-Path $v0514Src "updater\pion\updater_e2e") -o $v0514UpdaterBin | Out-Host
-  Assert-Eq $LASTEXITCODE 0 "T15a: build real v0.5.14 updater_e2e"
   Invoke-SignTool $v0514UpdaterBin
   $signed0515 = Build-SignedSfxSetup "0.5.15"
   $quotedUninst = '"' + (Join-Path $installDir "Uninstall.exe") + '"'

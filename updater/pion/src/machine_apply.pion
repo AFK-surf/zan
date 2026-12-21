@@ -8,6 +8,7 @@ import "rand"
 import "win_ops"
 
 struct MachineApply {
+  idle_wait_ms : Int
   root : String
   data : String
   publisher : MachineTrustAnchor
@@ -182,7 +183,10 @@ fn machine_apply_command(w : World, args : argp::Matches, trust : UpdaterTrust) 
     }
     let data = machine_data_dir()?
     io_result(os::chdir(w, data))?
-    let cfg = MachineApply::{ root, data, publisher, keys, now, setup: machine_run_setup, mutex: MACHINE_INSTALL_MUTEX }
+    let cfg = MachineApply::{
+      root, data, publisher, keys, now, setup: machine_run_setup, mutex: MACHINE_INSTALL_MUTEX,
+      idle_wait_ms: machine_idle_wait(trust),
+    }
     machine_apply_file(w, cfg, envelope, file, delta=delta)
   }
   let result = apply()

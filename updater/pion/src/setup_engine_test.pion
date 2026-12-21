@@ -23,6 +23,7 @@ fn setup_fixture(w : World, root : String, machine : Bool, fault : String, log :
     notify: fn() -> Unit { log.push("notify") },
   }
   SetupEngine::{
+    idle_wait_ms: SETUP_IDLE_WAIT_MS, mutex_wait_ms: SETUP_MUTEX_WAIT_MS,
     root, machine, silent: false, desktop: true, pipe, code: if machine { 15 } else { 1 },
     retire: fn() -> Result[Unit, String] { Ok(()) },
     open_shell: fn(_engine : SetupEngine) -> Result[SetupShell, String] { Ok(SetupShell::{
@@ -375,4 +376,14 @@ test "Setup engine migrates ADR-010 app-0.5.14 layout to fixed Application, roll
   must_ok(setup_fixture_run(w, outside, exe, true))
   debug_assert(fs::lstat(w, root).is_err(), "zero residue after uninstall")
   let _ = fs::remove_all(w, tmp)
+}
+
+test "Setup production waits and independent E2E overrides" (w : World) {
+  let host = bind_windows_host()
+  let opts = setup_args(["/S"], "")
+  let pipe = setup_fixture(w, "unused", true, "", []).pipe
+  let normal = setup_windows_engine(w, host, pipe, "unused", opts, true, "unused")
+  debug_assert(normal.idle_wait_ms == 15000 && normal.mutex_wait_ms == 5000, "production waits")
+  let fast = setup_windows_engine(w, host, pipe, "unused", opts, true, "unused", idle_wait_ms=450, mutex_wait_ms=600)
+  debug_assert(fast.idle_wait_ms == 450 && fast.mutex_wait_ms == 600, "independent wait budgets")
 }

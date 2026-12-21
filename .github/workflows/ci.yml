@@ -53,6 +53,7 @@ jobs:
     outputs:
       updater: ${{ steps.filter.outputs.updater }}
       updater_win: ${{ steps.filter.outputs.updater_win }}
+      updater_win_sfx: ${{ steps.filter.outputs.updater_win_sfx }}
       installer: ${{ steps.filter.outputs.installer }}
       ui: ${{ steps.filter.outputs.ui }}
       browser: ${{ steps.filter.outputs.browser }}
@@ -250,6 +251,7 @@ jobs:
             "$PIONC" check --locked --json updater/pion/launcher
             "$PIONC" check --locked --json updater/pion/setup
             "$PIONC" check --locked --json updater/pion/setup/machine
+            "$PIONC" check --locked --json updater/pion/setup/machine_e2e
             "$PIONC" check --locked --json updater/pion/updater
             "$PIONC" check --locked --json updater/pion/updater_e2e
             "$PIONC" test --locked --json updater/pion
@@ -527,10 +529,10 @@ jobs:
           fi
 
   updater-win-sfx:
-    # Full PF64 machine-scope ZANSFX02 acceptance suite (T1-T18; T15a uses a synthetic legacy NSIS fixture, T15b retired), including signtool-signed SFX.
+    # Full PF64 machine-scope ZANSFX02 acceptance suite (T1-T17 including the v0.5.14 service handoff), including signtool-signed SFX.
     name: Windows PF64 Machine Installer Acceptance (ZANSFX02)
     needs: changes
-    if: needs.changes.outputs.updater_win == 'true' && github.event_name != 'pull_request' && github.event_name != 'schedule'
+    if: needs.changes.outputs.updater_win_sfx == 'true' && github.event_name != 'pull_request' && github.event_name != 'schedule'
     runs-on: windows-latest
     timeout-minutes: 20
     steps:

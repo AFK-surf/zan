@@ -13,7 +13,7 @@ import json
 import os
 import sys
 
-OUTPUTS = ("updater", "updater_win", "installer", "ui", "browser", "leak_long", "patch_cold")
+OUTPUTS = ("updater", "updater_win", "updater_win_sfx", "installer", "ui", "browser", "leak_long", "patch_cold")
 
 # One definition for both --spec and the gate. Ready and draft PRs use the same updater checks.
 def job(output, *excluded):
@@ -26,7 +26,7 @@ def job(output, *excluded):
 JOBS = {
     "updater": job("updater"),
     "updater-win": job("updater_win"),
-    "updater-win-sfx": job("updater_win", "pull_request", "schedule"),
+    "updater-win-sfx": job("updater_win_sfx", "pull_request", "schedule"),
     "win-installer-smoke": job("installer", "pull_request"),
     "native-ui": job("ui", "pull_request"),
     "native-ui-offline": job("ui"),
@@ -63,7 +63,7 @@ def judge(needs, event):
         outputs[name] = value == "true"
     if event not in ("pull_request", "merge_group", "push", "schedule", "workflow_dispatch"):
         bad(f"unknown event {event!r}")
-    if event == "schedule" and any(outputs[k] for k in ("updater", "browser", "leak_long")):
+    if event == "schedule" and any(outputs[k] for k in ("updater", "updater_win_sfx", "browser", "leak_long")):
         bad("schedule may only select cache jobs")
     if event == "workflow_dispatch" and not all(outputs.values()):
         bad("workflow_dispatch must select the full matrix")

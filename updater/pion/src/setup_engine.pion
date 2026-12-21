@@ -10,7 +10,12 @@ import "json"
 import "os"
 import "win_ops"
 
+let SETUP_IDLE_WAIT_MS : Int = 15000
+let SETUP_MUTEX_WAIT_MS : Int = 5000
+
 struct SetupEngine {
+  idle_wait_ms : Int
+  mutex_wait_ms : Int
   root : String
   machine : Bool
   silent : Bool
@@ -70,7 +75,7 @@ fn setup_app(engine : SetupEngine, version : String) -> String {
 
 fn setup_idle(w : World, engine : SetupEngine, app : String) -> Result[Unit, String] {
   if engine.machine && setup_root_exists(w, path_join(engine.root, app))? && !win_wait_app_idle(w, path_join(engine.root, app),
-    timeout_ms=15000, cancelled=engine.pipe.cancelled) {
+    timeout_ms=engine.idle_wait_ms, cancelled=engine.pipe.cancelled) {
     if engine.pipe.cancelled() { return setup_fail(engine, 1, "cancelled") }
     return setup_fail(engine, 3, "Zan is running")
   }

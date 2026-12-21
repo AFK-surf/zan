@@ -227,6 +227,11 @@ fn machine_prepare_delta(
   Ok((names, total / 1024L))
 }
 
+// Only updater_e2e can admit a test key. The release entry always uses release_trust().
+fn machine_idle_wait(trust : UpdaterTrust) -> Int {
+  if trust.test_key is Some(_) { 450 } else { SETUP_IDLE_WAIT_MS }
+}
+
 fn machine_activate_delta(
   w : World, cfg : MachineApply, patch : String, reg : MachineRegistration,
   d : DeltaArtifact, artifact : PlatformArtifact, version : String,
@@ -234,7 +239,7 @@ fn machine_activate_delta(
   let root = cfg.root
   let target = MACHINE_APP_DIR_NAME
   let app = path_join(root, target)
-  if setup_root_exists(w, app)? && !win_wait_app_idle(w, app, timeout_ms=15000) { return machine_exit(w, 3, "Zan is running") }
+  if setup_root_exists(w, app)? && !win_wait_app_idle(w, app, timeout_ms=cfg.idle_wait_ms) { return machine_exit(w, 3, "Zan is running") }
   let base = match machine_delta_base(w, path_join(root, machine_state(w, root).app_dir), d) {
     Ok(tree) => tree
     Err(error) => return machine_exit(w, 15, error)

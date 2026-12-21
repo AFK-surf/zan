@@ -88,7 +88,7 @@ fn setup_machine_attempt(
     return setup_fail(engine, 11, "machine installation requires " + root)
   }
   if !(win_ops::is_admin() is Ok(true)) { return setup_fail(engine, 5, "administrator privileges required") }
-  if machine_with_mutex_wait(w, MACHINE_INSTALL_MUTEX, 5000, fn() -> Result[Unit, String] {
+  if machine_with_mutex_wait(w, MACHINE_INSTALL_MUTEX, engine.mutex_wait_ms, fn() -> Result[Unit, String] {
     let pf = path_dir(root)
     if !uninstall { setup_begin(engine)? }
     setup_inspect_parents(engine, pf)?
@@ -192,14 +192,12 @@ fn setup_transaction(
   Ok(())
 }
 
-fn setup_windows[Info](
-  w : World, host : SetupHost[Info], pipe : SetupPipe, exe : String, opts : SetupOptions, machine : Bool,
-) -> Result[Int, String] {
-  let local = if machine { "" } else { win_result(win_ops::known_folder(win_ops::KnownFolder::LocalAppData))? }
-  let root = if machine { machine_root()? } else if opts.uninstall {
-    if opts.uninst_dir == "" { path_dir(exe) } else { clean_path(opts.uninst_dir) }
-  } else if opts.install_dir != "" { clean_path(opts.install_dir) } else { path_join(local, "Programs/Zan") }
-  let engine = SetupEngine::{
+fn setup_windows_engine[Info](
+  w : World, host : SetupHost[Info], pipe : SetupPipe, exe : String, opts : SetupOptions, machine : Bool, root : String,
+  idle_wait_ms : Int = SETUP_IDLE_WAIT_MS, mutex_wait_ms : Int = SETUP_MUTEX_WAIT_MS,
+) -> SetupEngine {
+  SetupEngine::{
+    idle_wait_ms, mutex_wait_ms,
     root, machine, pipe, silent: opts.silent && !opts.install_pipe, desktop: !opts.no_desktop,
     code: if machine { 15 } else { 1 },
     retire: fn() -> Result[Unit, String] { setup_retire(w, exe, root, win_result(host.system_directory())?, machine) },
@@ -211,6 +209,18 @@ fn setup_windows[Info](
       Ok(())
     },
   }
+}
+
+fn setup_windows[Info](
+  w : World, host : SetupHost[Info], pipe : SetupPipe, exe : String, opts : SetupOptions, machine : Bool,
+  idle_wait_ms : Int = SETUP_IDLE_WAIT_MS, mutex_wait_ms : Int = SETUP_MUTEX_WAIT_MS,
+) -> Result[Int, String] {
+  let local = if machine { "" } else { win_result(win_ops::known_folder(win_ops::KnownFolder::LocalAppData))? }
+  let root = if machine { machine_root()? } else if opts.uninstall {
+    if opts.uninst_dir == "" { path_dir(exe) } else { clean_path(opts.uninst_dir) }
+  } else if opts.install_dir != "" { clean_path(opts.install_dir) } else { path_join(local, "Programs/Zan") }
+  let engine = setup_windows_engine(w, host, pipe, exe, opts, machine, root,
+    idle_wait_ms=idle_wait_ms, mutex_wait_ms=mutex_wait_ms)
   let defaults = fn() -> Unit { let _ = host.shell_open("ms-settings:defaultapps") }
   if setup_transaction(w, engine, exe, opts, path_join(local, "Zan/User Data"), defaults=Some(defaults)) is Err(reason) {
     if !opts.install_pipe { return Ok(setup_report(w, host, opts, engine.code, reason)) }
