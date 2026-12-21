@@ -5,7 +5,7 @@ license = "MIT"
 
 [link]
 c_sources = ["src/zan_invar_bridge.c"]
-cc_flags = ["-O2", "-I../../../engine/overlay/chrome/browser/ui/zan"]
+cc_flags = ["-O2", "-DZAN_SHELL_EXPORT_DIAG=1", "-I../../../engine/overlay/chrome/browser/ui/zan"]
 
 [dependencies]
 frame_log = { path = "../frame_log" }

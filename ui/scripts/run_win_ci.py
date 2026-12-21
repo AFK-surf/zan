@@ -175,6 +175,18 @@ def _run_lane_a(
         if rc != 0:
             return rc, "".join(chunks), time.monotonic() - started
 
+    # 4b. Build Windows windowless remote UI producer DLL (writes PION_CACHE_DIR; must finish before on_pion_done)
+    remote_dll_rel = os.path.join("ui", "out", "zan_remote.dll")
+    rc, out = _timed_step(
+        timings, "remote_dll",
+        [python_exe, "-B", "ui/scripts/build-win-remote.py", "--out", remote_dll_rel],
+        env=clean_env,
+        cwd=cwd,
+    )
+    chunks.append(out)
+    if rc != 0:
+        return rc, "".join(chunks), time.monotonic() - started
+
     # All PION_CACHE_DIR writers in Lane A are now done; release prebuild_updater to overlap with win_embed_smoke.
     if on_pion_done is not None:
         on_pion_done()
@@ -247,6 +259,75 @@ def _run_lane_a(
             )
             if cdb_out:
                 chunks.append(cdb_out)
+        return rc, "".join(chunks), time.monotonic() - started
+
+    # 8. Build Windows D3D11 remote GPU replay DLLs (production + test-faults variant)
+    gpu_dll_rel = os.path.join("ui", "out", "zan_invar_gpu.dll")
+    gpu_test_dll_rel = os.path.join("ui", "out", "zan_invar_gpu_test.dll")
+    rc, out = _timed_step(
+        timings, "gpu_dll",
+        [python_exe, "-B", "ui/scripts/build-win-gpu.py", "--out", gpu_dll_rel],
+        env=clean_env,
+        cwd=cwd,
+    )
+    chunks.append(out)
+    if rc != 0:
+        return rc, "".join(chunks), time.monotonic() - started
+
+    rc, out = _timed_step(
+        timings, "gpu_test_dll",
+        [python_exe, "-B", "ui/scripts/build-win-gpu.py", "--test-faults", "--out", gpu_test_dll_rel],
+        env=clean_env,
+        cwd=cwd,
+    )
+    chunks.append(out)
+    if rc != 0:
+        return rc, "".join(chunks), time.monotonic() - started
+
+    # 9. Compile and run cross-DLL WARP E2E + IV_DEVICE_LOST + COM refcount gate
+    cxx = base_env.get("CXX") or cc
+    remote_test_rel = os.path.join("ui", "out", "remote_win_gpu_test.exe")
+    remote_test_cmd = [
+        cxx,
+        "-std=c++20",
+        "-O2",
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+        "-Iengine/overlay/gpu/ipc/service/zan",
+        "-Iengine/overlay/chrome/browser/ui/zan",
+        "-Iui/native",
+        "ui/scripts/remote_win_gpu_test.cpp",
+        "-ld3d11",
+        "-ldxgi",
+        "-lole32",
+        "-o",
+        remote_test_rel,
+    ]
+    if base_env.get(CAS_DIR_ENV) and os.environ.get(CAS_DIR_ENV) == base_env.get(CAS_DIR_ENV):
+        rt_started = time.monotonic()
+        rc, out, _ = cas_build(
+            remote_test_cmd,
+            os.path.join(work_root, remote_test_rel),
+            work=cwd,
+            run=lambda cmd: _run_step(cmd, env=clean_env, cwd=cwd),
+        )
+        timings.append(f"remote_win_gpu_test.cpp {time.monotonic() - rt_started:.1f}s")
+    else:
+        rc, out = _timed_step(timings, "remote_win_gpu_test.cpp", remote_test_cmd, env=clean_env, cwd=cwd)
+    chunks.append(out)
+    if rc != 0:
+        return rc, "".join(chunks), time.monotonic() - started
+
+    remote_test_exec = os.path.join(work_root, remote_test_rel)
+    rc, out = _timed_step(
+        timings, "remote_win_gpu_test",
+        [remote_test_exec, remote_dll_rel, gpu_dll_rel, gpu_test_dll_rel],
+        env=clean_env,
+        cwd=cwd,
+    )
+    chunks.append(out)
+    if rc != 0:
         return rc, "".join(chunks), time.monotonic() - started
 
     return 0, "".join(chunks), time.monotonic() - started

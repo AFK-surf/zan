@@ -29,12 +29,23 @@
 #include <string.h>
 
 #if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
+#endif
 #include <windows.h>
+#ifndef ZAN_REMOTE
 #include <d3d11.h>
 #include <dxgi.h>
 #include <imm.h>
 #define ZAN_INVAR_EXPORT __declspec(dllexport)
+#ifdef ZAN_SHELL_EXPORT_DIAG
+#pragma comment(linker, "/export:zan_diag_setup_v1")
+#pragma comment(linker, "/export:zan_diag_event_v1")
+#pragma comment(linker, "/export:zan_diag_child_v1")
+#pragma comment(linker, "/export:zan_diag_heartbeat_v2")
+#pragma comment(linker, "/export:zan_diag_mark_v1")
+#pragma comment(linker, "/export:zan_diag_action_v1")
+#endif
 extern void* mb_embed_view(int32_t wid);
 extern int mb_embed_needs_frame(void);
 extern void* mb_render_device_acquire(uint64_t* gen_out);
@@ -81,6 +92,9 @@ extern int mb_render_warm_embed_sync(void);
 extern int mb_render_warm_embed_status(void);
 extern int mb_render_warm_embed_wait(void);
 extern void mb_render_warm_embed_discard(void);
+#else
+#define ZAN_INVAR_EXPORT
+#endif
 BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID reserved) {
   (void)reserved;
   if (reason == DLL_PROCESS_ATTACH) {
@@ -225,7 +239,7 @@ static void zan_bridge_on_invar_unhandled_key_void(int32_t wid,
 }
 #endif
 
-#if defined(_WIN32)
+#if defined(_WIN32) && !defined(ZAN_REMOTE)
 static int g_unhandled_key_handler_registered = 0;
 
 static void maybe_register_unhandled_key_handler(
@@ -243,7 +257,7 @@ ZAN_INVAR_EXPORT int32_t zan_invar_init(uint32_t abi_version) {
     return -1;
   }
   memset(g_hosts, 0, sizeof(g_hosts));
-#if defined(_WIN32)
+#if defined(_WIN32) && !defined(ZAN_REMOTE)
   g_unhandled_key_handler_registered = 0;
 #endif
   int32_t ok = zan_pion_init();
@@ -255,7 +269,7 @@ ZAN_INVAR_EXPORT int32_t zan_invar_init(uint32_t abi_version) {
   return ok;
 }
 
-#if defined(_WIN32)
+#if defined(_WIN32) && !defined(ZAN_REMOTE)
 static int g_tex_ready_registered = 0;
 
 static void zan_bridge_on_invar_texture_ready(
@@ -370,7 +384,7 @@ ZAN_INVAR_EXPORT int32_t zan_invar_attach_ex(const char* surface_kind,
   g_hosts[sid].active = 1;
   g_hosts[sid].vtable = *vtable;
   g_hosts[sid].host_ctx = host_ctx;
-#if defined(_WIN32)
+#if defined(_WIN32) && !defined(ZAN_REMOTE)
   maybe_register_unhandled_key_handler(vtable);
 #endif
   return sid;
@@ -404,7 +418,7 @@ ZAN_INVAR_EXPORT int32_t zan_invar_attach_composited(
   return sid;
 }
 
-#if defined(_WIN32)
+#if defined(_WIN32) && !defined(ZAN_REMOTE)
 ZAN_INVAR_EXPORT int32_t zan_invar_attach_texture(
     const char* surface_kind, uint32_t kind_len, int32_t pw, int32_t ph,
     double scale, int32_t clear_bg, uint32_t expected_luid_low,
@@ -1026,7 +1040,7 @@ void zan_bridge_discard_ime(int32_t surface_id) {
       ((void(*)(id, SEL))objc_msgSend)(ctx, disc_sel);
     }
   }
-#elif defined(_WIN32)
+#elif defined(_WIN32) && !defined(ZAN_REMOTE)
   HWND hwnd = (HWND)mb_embed_view(surface_id);
   // Match Invar's Windows focus-ownership guard (`win_ime.h`): all HWNDs on the
   // UI thread share the thread-default HIMC, so never cancel composition for an

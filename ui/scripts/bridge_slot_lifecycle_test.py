@@ -38,7 +38,7 @@ def main() -> int:
     src = BRIDGE.read_text(encoding="utf-8")
     slots = between(src, "#define ZAN_MAX_SURFACES", "// Implemented in Pion")
     copy = between(src, "static char* copy_n_cstr", "ZAN_INVAR_EXPORT int32_t zan_invar_init")
-    attach = between(src, "ZAN_INVAR_EXPORT int32_t zan_invar_attach_ex(", "#if defined(_WIN32)\nZAN_INVAR_EXPORT int32_t zan_invar_attach_texture")
+    attach = between(src, "ZAN_INVAR_EXPORT int32_t zan_invar_attach_ex(", "#if defined(_WIN32) && !defined(ZAN_REMOTE)\nZAN_INVAR_EXPORT int32_t zan_invar_attach_texture")
     detach = between(src, "ZAN_INVAR_EXPORT void zan_invar_detach(", "#ifndef ZAN_REMOTE")
     menu = "menu_mouse" in slots
     probe = ("#define PROBE_MENU 1\n" if menu else "") + r'''

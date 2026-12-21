@@ -1,0 +1,189 @@
+#define WIN32_LEAN_AND_MEAN
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+
+#include <stdlib.h>
+
+#include "iv_gpu.h"
+#include "zan_gpu_win_api.h"
+
+static_assert(static_cast<size_t>(ZAN_MAX_FRAME) == static_cast<size_t>(IV_MAX_BYTES),
+              "wire limits must match");
+
+#ifdef IV_D3D11_TEST
+extern "C" void iv_d3d11_test_fault(int at, long hr);
+#endif
+
+namespace {
+
+struct ZanWinGpu {
+  iv_gpu* gpu;
+  uint64_t epoch;
+  bool device_lost;
+};
+
+void* win_create(void* device, void* queue, uint64_t epoch) {
+  if (!device || !queue) {
+    return nullptr;
+  }
+  iv_gpu_device d = {};
+  d.struct_size = sizeof(d);
+  d.abi_version = IV_WIRE_V1;
+  d.capabilities = IV_CAP_BACKDROP;
+  d.backend = IV_GPU_D3D11;
+  d.epoch = epoch;
+  d.native.d3d11.device = device;
+  d.native.d3d11.context = queue;
+  d.gpu3d_api = nullptr;
+  d.live_bytes = 0;
+
+  iv_gpu* gpu = nullptr;
+  if (iv_gpu_create(&d, &gpu) != IV_OK || !gpu) {
+    return nullptr;
+  }
+  auto* handle = static_cast<ZanWinGpu*>(calloc(1, sizeof(ZanWinGpu)));
+  if (!handle) {
+    iv_gpu_destroy(gpu);
+    return nullptr;
+  }
+  handle->gpu = gpu;
+  handle->epoch = epoch;
+  handle->device_lost = false;
+  return handle;
+}
+
+bool win_encode(void* handle,
+                ZanLease key,
+                void* buffer,
+                void* target,
+                const uint8_t* bytes,
+                size_t length) {
+  auto* w = static_cast<ZanWinGpu*>(handle);
+  if (!w || !w->gpu || w->device_lost) {
+    return false;
+  }
+  if (!bytes || !length || length > IV_MAX_BYTES || !key.serial ||
+      key.slot >= IV_SLOTS || key.epoch != w->epoch) {
+    return false;
+  }
+  iv_frame inspected = {};
+  inspected.struct_size = sizeof(inspected);
+  if (iv_wire_inspect(bytes, length, &inspected) != IV_OK ||
+      inspected.epoch != key.epoch || inspected.surface != key.surface ||
+      inspected.slot != key.slot || inspected.generation != key.generation ||
+      inspected.serial != key.serial) {
+    return false;
+  }
+  const iv_result bind_rc = iv_gpu_bind(w->gpu, key.surface, key.generation);
+  if (bind_rc == IV_DEVICE_LOST) {
+    w->device_lost = true;
+    return false;
+  }
+  if (bind_rc != IV_OK) {
+    return false;
+  }
+
+  iv_gpu_pass pass = {};
+  pass.struct_size = sizeof(pass);
+  pass.backend = IV_GPU_D3D11;
+  pass.surface = key.surface;
+  pass.slot = key.slot;
+  pass.backdrop_id = 0;
+  pass.native.d3d11.context = buffer;
+  pass.native.d3d11.target = target;
+  pass.native.d3d11.backdrop = nullptr;
+
+  iv_gpu_lease actual = {};
+  const iv_result rc = iv_gpu_encode(w->gpu, &pass, bytes, length, &actual);
+  if (rc == IV_DEVICE_LOST) {
+    w->device_lost = true;
+    return false;
+  }
+  if (rc != IV_OK) {
+    return false;
+  }
+  if (actual.serial != key.serial || actual.epoch != key.epoch ||
+      actual.generation != key.generation || actual.surface != key.surface ||
+      actual.slot != key.slot) {
+    iv_gpu_retire(w->gpu, &actual);
+    return false;
+  }
+  return true;
+}
+
+bool win_retire(void* handle, ZanLease k) {
+  auto* w = static_cast<ZanWinGpu*>(handle);
+  if (!w || !w->gpu || k.epoch != w->epoch) {
+    return false;
+  }
+  iv_gpu_lease lease = {k.epoch, k.generation, k.serial, k.surface, k.slot};
+  return iv_gpu_retire(w->gpu, &lease) == IV_OK;
+}
+
+bool win_unbind(void* handle, ZanLease k) {
+  auto* w = static_cast<ZanWinGpu*>(handle);
+  if (!w || !w->gpu || k.epoch != w->epoch) {
+    return false;
+  }
+  return iv_gpu_unbind(w->gpu, k.surface, k.generation) == IV_OK;
+}
+
+bool win_settling(void* handle, uint32_t surface) {
+  auto* w = static_cast<ZanWinGpu*>(handle);
+  if (!w || !w->gpu) {
+    return false;
+  }
+  return iv_gpu_settling(w->gpu, surface) != 0;
+}
+
+bool win_destroy(void* handle) {
+  auto* w = static_cast<ZanWinGpu*>(handle);
+  if (!w) {
+    return false;
+  }
+  if (!w->gpu) {
+    free(w);
+    return true;
+  }
+  const iv_result rc = iv_gpu_destroy(w->gpu);
+  if (rc != IV_OK) {
+    return false;
+  }
+  w->gpu = nullptr;
+  free(w);
+  return true;
+}
+
+}  // namespace
+
+extern "C" {
+
+BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID reserved) {
+  (void)reserved;
+  if (reason == DLL_PROCESS_ATTACH) {
+    DisableThreadLibraryCalls(hinst);
+  }
+  return TRUE;
+}
+
+__declspec(dllexport) const ZanGpuApi* zan_gpu_v1(void) {
+  static const ZanGpuApi api = {
+      win_create, win_encode, win_retire, win_unbind, win_settling, win_destroy,
+  };
+  return &api;
+}
+
+__declspec(dllexport) bool zan_gpu_device_lost(void* handle) {
+  auto* w = static_cast<ZanWinGpu*>(handle);
+  return w ? w->device_lost : false;
+}
+
+#ifdef IV_D3D11_TEST
+__declspec(dllexport) void zan_gpu_test_fault(int at, long hr) {
+  iv_d3d11_test_fault(at, hr);
+}
+#endif
+
+}  // extern "C"
