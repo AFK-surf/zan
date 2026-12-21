@@ -544,7 +544,7 @@ test "Split drag: a tab let go between rows lands on its place while the rows it
       t.move_to(sx, sy)
       t.press_at(sx, sy)
       t.hold_move(ex, ey)
-      t.run_for(40.0)
+      t.run_for(16.0)
       t.release(ex, ey)
       t.run_for(1000.0 / 60.0)
       debug_assert(shell_ui::shell_tab_landing() == !reduced, "landing only with motion (reduced=\{reduced})")

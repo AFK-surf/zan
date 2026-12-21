@@ -749,13 +749,12 @@ pub fn shell_url_parts(url : String) -> (String, String) {
 pub let MO_KEY_MS : Double = 100.0
 ///| The one hover / focus wash speed across the shell (sidebar rows, icon buttons, rows, chips): <= 160.
 pub let MO_HOVER_MS : Double = 120.0
-///| Asymmetric hover timings (emil-design-eng): crisp 90ms enter, silky 140ms release.
-pub let MO_HOVER_IN_MS : Double = 90.0
-pub let MO_HOVER_OUT_MS : Double = 140.0
-///| Press feedback: the face sinks over MO_PRESS_MS (the person's act) and the release (the system's answer)
-///| snaps back faster, over MO_RELEASE_MS.
-pub let MO_PRESS_MS : Double = 160.0
-pub let MO_RELEASE_MS : Double = 100.0
+///| Asymmetric hover timings (emil-design-eng): crisp 75ms enter, silky 120ms release.
+pub let MO_HOVER_IN_MS : Double = 75.0
+pub let MO_HOVER_OUT_MS : Double = 120.0
+///| Press feedback: instant 65ms tactile sink on pointer-down (visible even on quick clicks) and crisp 120ms release.
+pub let MO_PRESS_MS : Double = 65.0
+pub let MO_RELEASE_MS : Double = 120.0
 ///| How far a pressed face sinks (scale 0.97).
 pub let MO_PRESS_SINK : Double = 0.03
 ///| How far a pressed sidebar row sinks: Zen's `--zen-active-tab-scale` on macOS (0.985, `scale 0.1s ease`).
@@ -765,10 +764,10 @@ pub let MO_TIP_WARM_MS : Double = 400.0
 ///| How long the pointer rests on a tab row before its hover preview opens (the first one; warm ones open at once).
 pub let TAB_PREVIEW_DELAY_MS : Double = 500.0
 ///| Anchored popovers, menus (the More menu, bookmarks overflow, context menus), toasts and the capture sheet.
-pub let MO_POP_MS : Double = 140.0
-pub let MO_POP_OUT_MS : Double = 100.0
+pub let MO_POP_MS : Double = 125.0
+pub let MO_POP_OUT_MS : Double = 90.0
 ///| Modal dialogs (centered).
-pub let MO_DIALOG_MS : Double = 200.0
+pub let MO_DIALOG_MS : Double = 160.0
 pub let MO_DIALOG_OUT_MS : Double = 100.0
 ///| Reduced motion: opacity keeps easing (gentler, not zero), capped at this; scale and offset are dropped.
 pub let MO_REDUCED_MS : Double = 150.0
@@ -845,21 +844,26 @@ pub fn shell_fade(
   v : view::View,
   active : () -> Bool,
   duration_ms~ : Double = MO_HOVER_MS,
+  ease? : (Double) -> Double,
   instant_on~ : () -> Bool = fn() -> Bool { false },
   instant_off~ : () -> Bool = fn() -> Bool { false },
 ) -> () -> Double {
+  let e = match ease {
+    Some(f) => f
+    None => shell_ease()
+  }
   let way = motion::NodeWay::new(if signals::untracked(active) { 1.0 } else { 0.0 })
   v.reacts(active, fn(on : Bool) -> Unit {
     if on {
       if signals::untracked(instant_on) {
         way.put(1.0)
       } else {
-        shell_go(way, v, 1.0, duration_ms, ease=shell_ease())
+        shell_go(way, v, 1.0, duration_ms, ease=e)
       }
     } else if signals::untracked(instant_off) {
       way.put(0.0)
     } else {
-      shell_go(way, v, 0.0, duration_ms, ease=shell_ease())
+      shell_go(way, v, 0.0, duration_ms, ease=e)
     }
   }, at_start=false)
   fn() -> Double { way.shown(v) }
@@ -1264,20 +1268,20 @@ pub fn shell_scroll_box(
   })
 }
 
-///| Press feedback on a pressable face: it sinks to scale 0.97 over MO_PRESS_MS while `pressed` holds and
-///| snaps back over MO_RELEASE_MS, faster than the press (both within 100-160ms; never delays the press
-///| itself). Reduced motion: no scale.
-///| `sink` other than MO_PRESS_SINK (a sidebar row's Zen 0.985) eases both ways over MO_KEY_MS on `shell_ease`.
+///| Press feedback on a pressable face: it sinks to scale 0.97 over MO_PRESS_MS (65ms) while `pressed` holds and
+///| rebounds over MO_RELEASE_MS (120ms), both on `shell_ease_out` (never delays the press itself). Reduced motion: no scale.
+///| `sink` other than MO_PRESS_SINK (a sidebar row's Zen 0.985) sinks over MO_PRESS_MS (65ms) and releases over 110ms on `shell_ease_out`.
 pub fn shell_press(face : view::View, pressed : () -> Bool, sink~ : Double = MO_PRESS_SINK) -> Unit {
   let way = motion::NodeWay::new(0.0)
   let zen = sink != MO_PRESS_SINK
   face.reacts(pressed, fn(on : Bool) -> Unit {
     if zen {
-      way.go(face, if on { 1.0 } else { 0.0 }, shell_spec(MO_KEY_MS, ease=shell_ease()))
+      let ms = if on { MO_PRESS_MS } else { 110.0 }
+      way.go(face, if on { 1.0 } else { 0.0 }, shell_spec(ms, ease=shell_ease_out()))
     } else if on {
-      way.go(face, 1.0, shell_spec(MO_PRESS_MS))
+      way.go(face, 1.0, shell_spec(MO_PRESS_MS, ease=shell_ease_out()))
     } else {
-      way.go(face, 0.0, shell_spec(MO_RELEASE_MS))
+      way.go(face, 0.0, shell_spec(MO_RELEASE_MS, ease=shell_ease_out()))
     }
   }, at_start=false)
   let _ = face.scale(view::Live::By(fn() {

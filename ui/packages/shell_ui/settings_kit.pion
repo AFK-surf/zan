@@ -96,7 +96,8 @@ pub fn sk_face(b : view::View, hovered : () -> Bool, pressed : () -> Bool, sink~
     } else {
       MO_HOVER_OUT_MS
     }
-    shell_go(way, b, to, ms, ease=shell_ease())
+    let ease = if to >= 1.0 || from >= 1.0 { shell_ease_out() } else { shell_ease() }
+    shell_go(way, b, to, ms, ease=ease)
   }, at_start=false)
   let _ = b.scale(view::Live::By(fn() {
     if ui::reduced_motion() { 1.0 } else { 1.0 - sink * dmath::clamp(way.shown(b) * 2.0 - 1.0, 0.0, 1.0) }

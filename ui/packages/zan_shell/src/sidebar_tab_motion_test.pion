@@ -56,7 +56,7 @@ fn tm_wash_of(t : ui::Tester, words : String) -> Int64 {
   }
 }
 
-test "sidebar tab motion: a closed tab fades as its room closes and the row under it moves up the way, 280ms ease-out" {
+test "sidebar tab motion: a closed tab fades as its room closes and the row under it moves up the way, 220ms ease-out" {
   with_zan_test_globals(fn() {
     for selected in [1, 2] {
       let store = SidebarStore::new(31, fn(_, _) { () }, fn(_, _, _, _) { () })
@@ -163,7 +163,7 @@ test "sidebar tab motion: real pointer click on active tab close button snaps su
   })
 }
 
-test "sidebar tab motion: an opened tab grows in and the rows under it move down over 240ms, and closing it on its way goes back from where it is" {
+test "sidebar tab motion: an opened tab grows in and the rows under it move down over 180ms, and closing it on its way goes back from where it is" {
   with_zan_test_globals(fn() {
     let store = SidebarStore::new(32, fn(_, _) { () }, fn(_, _, _, _) { () })
     let (a, b) = (tm_tab(1, "Alpha row"), tm_tab(2, "Bravo stays"))
@@ -326,10 +326,12 @@ fn tm_without(tabs : Array[TabItem], id : Int) -> Array[TabItem] {
   out
 }
 
-test "sidebar tab motion: the closed row is seen fading for 5 frames at 60 Hz, not 2" {
+test "sidebar tab motion: the closed row is seen fading for 5 frames at 60 Hz, not 2, and settles within 234ms at 0Hz idle" {
   with_zan_test_globals(fn() {
     let (store, tabs) = tm_close_store(41)
     let t = tm_tree(store)
+    let from = tm_y(t, "Tab number 5")
+    let row = from - tm_y(t, "Tab number 4")
     store.apply_snapshot(tm_snapshot(tm_without(tabs, 4), active=1))
     let seen : Array[Double] = []
     for _ in 0..<5 {
@@ -343,13 +345,27 @@ test "sidebar tab motion: the closed row is seen fading for 5 frames at 60 Hz, n
         debug_assert(seen[i] < seen[i - 1], "frame \{i + 1}: fainter than the frame before: \{tm_list(seen)}")
       }
     }
-    t.run_for(300.0)
+    // 9 more frames = 14 frames total (233.3ms >= TAB_CLOSE_MS = 220ms): fully settled and closed row released.
+    let mut prev_y = tm_y(t, "Tab number 5")
+    for _ in 0..<9 {
+      t.frame(ms=1000.0 / 60.0)
+      let y = tm_y(t, "Tab number 5")
+      debug_assert(y <= prev_y + 0.01, "monotonic convergence: \{prev_y} -> \{y}")
+      prev_y = y
+    }
+    debug_assert((from - prev_y - row).abs() < 0.5, "settled within 234ms: \{from - prev_y} vs \{row}")
     debug_assert(t.drawn_of("Tab number 4") is None, "the closed row let go: \{tm_list(seen)}")
+    // Drain any trailing host frame, then verify true 0Hz idle via host clock (zero frames_on over 2000ms).
+    t.run_as_host(50.0, skip_unasked=true)
+    let f0 = t.frames_on()
+    t.run_as_host(2000.0, skip_unasked=true)
+    debug_assert(t.frames_on() == f0, "zero frames requested during 2000ms idle after close: \{f0} -> \{t.frames_on()}")
+    debug_assert(t.idle_said() is None, "0Hz idle after close settle")
     t.dispose()
   })
 }
 
-test "sidebar tab motion: a host answering 50ms late (the tab torn down before the next frame) still shows the row going" {
+test "sidebar tab motion: a host answering 50ms late (the tab torn down before the next frame) still shows the row going and settles within 234ms" {
   with_zan_test_globals(fn() {
     let (store, tabs) = tm_close_store(42)
     let t = tm_tree(store)
@@ -363,8 +379,17 @@ test "sidebar tab motion: a host answering 50ms late (the tab torn down before t
     let moved = (from - tm_y(t, "Tab number 5")) / row
     debug_assert(alpha > 0.25, "the closed row still seen on the first frame drawn: alpha \{alpha}")
     debug_assert(moved < 0.5, "the rows under it still on their way: \{moved} of a row")
-    t.run_for(300.0)
-    debug_assert((from - tm_y(t, "Tab number 5") - row).abs() < 0.5, "ends a row up")
+    // 50ms + 16.7ms + 10*16.7ms = 233.3ms >= TAB_CLOSE_MS (220ms): fully settled.
+    for _ in 0..<10 {
+      t.frame(ms=1000.0 / 60.0)
+    }
+    debug_assert((from - tm_y(t, "Tab number 5") - row).abs() < 0.5, "ends a row up within 234ms")
+    debug_assert(t.drawn_of("Tab number 4") is None, "closed row let go within 234ms")
+    t.run_as_host(50.0, skip_unasked=true)
+    let f0 = t.frames_on()
+    t.run_as_host(2000.0, skip_unasked=true)
+    debug_assert(t.frames_on() == f0, "zero frames requested during 2000ms idle after 50ms-late close: \{f0} -> \{t.frames_on()}")
+    debug_assert(t.idle_said() is None, "0Hz idle after 50ms-late close settle")
     t.dispose()
   })
 }
@@ -420,6 +445,123 @@ test "sidebar tab motion: with motion reduced a closed tab and an opened one are
     debug_assert(tm_alpha(t, "Opened now") == 1.0, "opened: whole on the first frame: \{tm_alpha(t, "Opened now")}")
     debug_assert((tm_y(t, "Tab number 5") - from).abs() < 0.5, "opened: the rows under it a row down on the first frame: \{tm_y(t, "Tab number 5")} vs \{from} (row \{row})")
     t.set_reduce_motion(false)
+    t.dispose()
+  })
+}
+
+test "sidebar motion responsiveness: drag drop lands within 9 frames (150ms at 60Hz) with zero ease-in hesitation and 0Hz idle" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let st = sd_store(calls, [sd_tab(1, "Alpha"), sd_tab(2, "Beta"), sd_tab(3, "Gamma"), sd_tab(4, "Delta")], active=1, host_back=false)
+    let t = sd_tree(st)
+    let dt60 = 1000.0 / 60.0
+    let a_y0 = t.get(view::Role::Button, label="Alpha").rect.1
+    let (sx, sy) = sd_at(t, "Delta", 0.4, 0.5)
+    let (ax, ay) = sd_at(t, "Alpha", 0.5, 0.1)
+    t.move_to(sx, sy)
+    t.press_at(sx, sy)
+    t.hold_move(ax, ay)
+    t.run_for(200.0)
+    // Release slightly below a_y0 so the landing card visibly travels up toward a_y0.
+    let drop_y = a_y0 + 30.0
+    t.hold_move(ax, drop_y)
+    t.frame(ms=dt60)
+    let find_land_ghost_y = fn() -> Double {
+      let mut best = -1.0
+      for d in t.drawn() {
+        if d.alpha > 0.5 && d.h >= 28.0 && d.h <= 38.0 && d.w >= 50.0 && d.w <= 260.0 && (d.ground & 0xFFL) > 0L &&
+          (d.radius - shell_ui::SHELL_ROW_R).abs() < 0.5 && d.y >= a_y0 - 4.0 && d.y < a_y0 + 35.0 {
+          best = d.y
+        }
+      }
+      best
+    }
+    let g0 = find_land_ghost_y()
+    debug_assert(g0 > a_y0 + 10.0, "ghost starts offset below target slot: \{g0} vs \{a_y0}")
+    t.release(ax, drop_y)
+    t.frame(ms=dt60)
+    debug_assert(shell_ui::shell_tab_landing(), "frame 1 after release must still be in landing flight")
+    let g1 = find_land_ghost_y()
+    debug_assert(g1 >= 0.0, "frame 1 landing ghost rect must be found (no -1.0 sentinel): \{g1}")
+    // Signed directed progress toward target a_y0 (no .abs()): must move toward target faster than linear average (12.3%) and not overshoot.
+    let dir_progress = (g1 - g0) / (a_y0 - g0)
+    debug_assert(
+      dir_progress > 0.25 && dir_progress < 1.0,
+      "frame 1 directed landing progress must be in (0.25, 1.0) with zero ease-in hesitation: g0=\{g0} g1=\{g1} target=\{a_y0} prog=\{dir_progress}",
+    )
+    // 8 more frames = 9 frames total (150ms at 60Hz >= MO_LAND_MS = 135ms): landing fully complete.
+    for _ in 0..<8 {
+      t.frame(ms=dt60)
+    }
+    debug_assert(!shell_ui::shell_tab_landing(), "drag landing must finish within <= 9 frames (150ms at 60Hz)")
+    t.run_as_host(50.0, skip_unasked=true)
+    let f0 = t.frames_on()
+    t.run_as_host(2000.0, skip_unasked=true)
+    debug_assert(t.frames_on() == f0, "zero frames requested during 2000ms idle after drag drop: \{f0} -> \{t.frames_on()}")
+    debug_assert(t.idle_said() is None, "0Hz idle after drag drop settle")
+    t.dispose()
+  })
+}
+
+test "shell motion responsiveness: pure-transform press (65ms) and release (120ms) settle with laid == 0 and 0Hz idle" {
+  with_zan_test_globals(fn() {
+    let pressed = signals::signal(false)
+    let btn_ref : signals::Ref[Option[view::View]] = signals::ref_new(None)
+    let t = ui::Tester::tree(fn(root) {
+      let _ = root.box(fn(b : view::View) {
+        let _ = b.width(Some(120.0)).height(Some(36.0))
+        shell_ui::shell_press(b, fn() { pressed.get() })
+        btn_ref.v = Some(b)
+      })
+    }, w=200.0, h=100.0, theme=lg::ui_theme)
+    t.run_for(100.0)
+    let tree = match ui::view_tree() {
+      Some(vt) => vt
+      None => {
+        debug_assert(false, "view_tree must be active")
+        return
+      }
+    }
+    let dt60 = 1000.0 / 60.0
+    // Stage 1: press-down (65ms strong ease-out). `laid == 0` applies specifically to this pure-transform scale motion.
+    let laid0 = tree.work().laid
+    pressed.set(true)
+    t.frame(ms=dt60)
+    let sc1 = match btn_ref.v { Some(n) => n.tree.scale_own(n.id()); None => 1.0 }
+    let f1_pct = (1.0 - sc1) / shell_ui::MO_PRESS_SINK
+    debug_assert(f1_pct > 0.60, "press feedback frame 1 must sink > 60% on 65ms strong ease-out: \{f1_pct}")
+    // 3 more frames = 4 frames total (66.7ms >= MO_PRESS_MS = 65ms): fully sunk.
+    for _ in 0..<3 {
+      t.frame(ms=dt60)
+    }
+    let sc_down = match btn_ref.v { Some(n) => n.tree.scale_own(n.id()); None => 1.0 }
+    debug_assert(((1.0 - sc_down) - shell_ui::MO_PRESS_SINK).abs() < 0.0005, "press settled within 65ms: scale=\{sc_down}")
+    debug_assert(tree.work().laid - laid0 == 0, "pure-transform press-down must cause laid == 0, got \{tree.work().laid - laid0}")
+    t.run_as_host(50.0, skip_unasked=true)
+    let f_down = t.frames_on()
+    t.run_as_host(2000.0, skip_unasked=true)
+    debug_assert(t.frames_on() == f_down, "zero frames requested during 2000ms idle while pressed: \{f_down} -> \{t.frames_on()}")
+    debug_assert(t.idle_said() is None, "0Hz idle while held down")
+
+    // Stage 2: release recovery (120ms strong ease-out). Pure-transform scale return must also keep laid == 0.
+    let laid1 = tree.work().laid
+    pressed.set(false)
+    t.frame(ms=dt60)
+    let sc_rel1 = match btn_ref.v { Some(n) => n.tree.scale_own(n.id()); None => 1.0 }
+    let rel_f1_pct = (sc_rel1 - sc_down) / shell_ui::MO_PRESS_SINK
+    debug_assert(rel_f1_pct > 0.35 && rel_f1_pct < 1.0, "release frame 1 recovery must beat linear average on 120ms strong ease-out: \{rel_f1_pct}")
+    // 7 more frames = 8 frames total (133.3ms >= MO_RELEASE_MS = 120ms): fully restored to 1.0.
+    for _ in 0..<7 {
+      t.frame(ms=dt60)
+    }
+    let sc_up = match btn_ref.v { Some(n) => n.tree.scale_own(n.id()); None => 1.0 }
+    debug_assert((sc_up - 1.0).abs() < 0.0005, "release settled within 120ms: scale=\{sc_up}")
+    debug_assert(tree.work().laid - laid1 == 0, "pure-transform release must cause laid == 0, got \{tree.work().laid - laid1}")
+    t.run_as_host(50.0, skip_unasked=true)
+    let f_up = t.frames_on()
+    t.run_as_host(2000.0, skip_unasked=true)
+    debug_assert(t.frames_on() == f_up, "zero frames requested during 2000ms idle after release: \{f_up} -> \{t.frames_on()}")
+    debug_assert(t.idle_said() is None, "0Hz idle after release settle")
     t.dispose()
   })
 }

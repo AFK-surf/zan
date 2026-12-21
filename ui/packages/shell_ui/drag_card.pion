@@ -364,7 +364,7 @@ pub fn build_drag_card(root : view::View, state : signals::Signal[DragCardState]
         None => ()
         Some(to) =>
           if morphed.v {
-            morph.go(card, to, shell_spec(180.0, ease=shell_ease()))
+            morph.go(card, to, shell_spec(130.0, ease=shell_ease_out()))
           } else {
             morph.put(to)
             morphed.v = true
@@ -383,7 +383,7 @@ pub fn build_drag_card(root : view::View, state : signals::Signal[DragCardState]
               // Turning while still in Row shape: snap the card aspect so Row -> Sideways morphs directly.
               turn.put(to)
             } else {
-              turn.go(card, to, shell_spec(180.0, ease=shell_ease()))
+              turn.go(card, to, shell_spec(130.0, ease=shell_ease_out()))
             }
           } else {
             turn.put(to)
@@ -419,7 +419,7 @@ pub fn build_drag_card(root : view::View, state : signals::Signal[DragCardState]
     let still_shown = fn() -> Bool { state.get().sideways && thumb_key.get() != "" }
     card.reacts(fn() { if still_shown() { 1.0 } else { 0.0 } }, fn(to : Double) -> Unit {
       if faced.v {
-        face.go(card, to, shell_spec(180.0, ease=shell_ease()))
+        face.go(card, to, shell_spec(130.0, ease=shell_ease_out()))
       } else {
         face.put(to)
         faced.v = true

@@ -529,7 +529,7 @@ test "Drag card row handover: starts at exact grab-anchored row rect, morphs smo
       if p.3 > prev_h + 0.2 {
         grew_steps += 1
       }
-      if (p.3 - prev_h).abs() > 28.0 || (p.0 - prev_x).abs() > 28.0 {
+      if (p.3 - prev_h).abs() > 42.0 || (p.0 - prev_x).abs() > 42.0 {
         panic("120Hz morph jumped: h \{prev_h}->\{p.3}, x \{prev_x}->\{p.0}")
       }
       prev_h = p.3
@@ -651,7 +651,7 @@ test "Drag card prewarm empty -> first row snapshot lands directly at row height
     }
     // Entering split zone morphs smoothly from the hover-ground row fill to the upright 135x175 card.
     state.set({ ..state.get(), zone: DRAG_CARD_ZONE_SPLIT_RIGHT })
-    t.frames(5, ms=16.0)
+    t.frames(2, ms=16.0)
     let p_mid = any_card_plate(t)
     if p_mid.3 <= row_h + 10.0 || p_mid.3 >= DRAG_CARD_UPRIGHT_H - 10.0 {
       panic("mid-morph height must be strictly between row_h and upright_h, got \{p_mid.3}")

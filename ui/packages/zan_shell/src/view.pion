@@ -2617,6 +2617,7 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
     model,
     fn(intent : shell_ui::ShellIntent) -> Unit { handle_sidebar_intent(store, intent) },
     hooks=Some(hooks),
+    window_id=fn() { store.snapshot.untracked().window_id },
     leading_inset=Some(fn() { store.leading_inset.get().to_double() }),
     top_inset=Some(fn() { store.top_inset.get().to_double() }),
     trailing_inset=Some(trailing),
