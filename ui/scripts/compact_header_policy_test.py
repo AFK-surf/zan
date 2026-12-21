@@ -1546,6 +1546,38 @@ int main() {
   zan::theme->stop_count = 2;
   zan::theme->stops[1] = 0xff000000u;
   assert(white_contrast(*sample()) > 18);  // right end, not solid_argb
+  // Translucent Light Paper / Dark Paper / Custom Space + empty_page must
+  // track EvaluateForcedOpaqueCompactBackdropArgb (matching painted pixels).
+  {
+    const double u = (940 + 40 * 0.5) / 1000.0;
+    const double v = (8 + 32 * 0.5) / 800.0;
+    zan::theme = zan::MakeFrameThemeSpec(
+        0xEC, 0xEA, 0xE4, /*paper=*/true, /*dark=*/false, 0.0, {},
+        /*translucent=*/true, 0.39);
+    frame.empty = false;
+    assert(*sample() ==
+           zan::EvaluateForcedOpaqueCompactBackdropArgb(*zan::theme, u, v, true, false));
+    assert(white_contrast(*sample()) < 2);
+    frame.empty = true;
+    assert(*sample() ==
+           zan::EvaluateForcedOpaqueCompactBackdropArgb(*zan::theme, u, v, true, true));
+    zan::theme = zan::MakeFrameThemeSpec(
+        0x19, 0x19, 0x19, /*paper=*/true, /*dark=*/true, 0.0, {},
+        /*translucent=*/true, 0.39);
+    frame.empty = false;
+    assert(*sample() ==
+           zan::EvaluateForcedOpaqueCompactBackdropArgb(*zan::theme, u, v, true, false));
+    assert(white_contrast(*sample()) > 15);
+    frame.empty = true;
+    assert(*sample() ==
+           zan::EvaluateForcedOpaqueCompactBackdropArgb(*zan::theme, u, v, true, true));
+    zan::theme = zan::MakeFrameThemeSpec(
+        0x10, 0x20, 0x60, /*paper=*/false, /*dark=*/true, 0.0,
+        {0x102060, 0x203080}, /*translucent=*/true, 0.45);
+    frame.empty = false;
+    assert(*sample() ==
+           zan::EvaluateForcedOpaqueCompactBackdropArgb(*zan::theme, u, v, true, false));
+  }
   frame.compact = false;
   assert(!sample());
 }
@@ -1800,9 +1832,11 @@ int main() {
     for is_win in (0, 1):
         acrylic_probe = f"#define ZAN_TEST_IS_WIN {is_win}\n" + r"""
 #include <algorithm>
+#include <array>
 #include <cassert>
 #include <cmath>
 #include <cstdint>
+#include <utility>
 #include "zan_frame_theme_policy.h"
 
 #define BUILDFLAG(flag) (ZAN_TEST_##flag)
@@ -1813,7 +1847,10 @@ struct SkRect {
   static SkRect MakeXYWH(float x, float y, float w, float h) { return {x, y, w, h}; }
 };
 struct SkMatrix {
-  void setScaleTranslate(float, float, float, float) {}
+  float sx = 1.0f, sy = 1.0f, tx = 0.0f, ty = 0.0f;
+  void setScaleTranslate(float a, float b, float c, float d) {
+    sx = a; sy = b; tx = c; ty = d;
+  }
 };
 enum class SkTileMode { kClamp, kRepeat };
 
@@ -1821,19 +1858,21 @@ namespace cc {
 struct PaintImage { int tag = 0; };
 struct PaintShader {
   int tag = 0;
-  static PaintShader MakeImage(const PaintImage& img, SkTileMode, SkTileMode, const SkMatrix*) {
-    return {img.tag};
+  SkMatrix matrix{};
+  static PaintShader MakeImage(const PaintImage& img, SkTileMode, SkTileMode, const SkMatrix* m) {
+    return {img.tag, m ? *m : SkMatrix{}};
   }
 };
 struct PaintFlags {
   enum Style { kFill_Style };
-  enum class FilterQuality { kLow };
+  enum class FilterQuality { kLow, kMedium };
   SkColor color = 0;
   float alpha = 1.0f;
+  FilterQuality filter_quality = FilterQuality::kLow;
   PaintShader shader{};
   void setStyle(Style) {}
   void setColor(SkColor c) { color = c; }
-  void setFilterQuality(FilterQuality) {}
+  void setFilterQuality(FilterQuality q) { filter_quality = q; }
   void setAlphaf(float a) { alpha = a; }
   void setShader(PaintShader s) { shader = s; }
 };
@@ -1896,6 +1935,7 @@ int main() {
 #if ZAN_TEST_IS_WIN
   assert(c_light.sk.draw_count == 1);
   assert(c_light.sk.last_flags.shader.tag == 101);
+  assert(c_light.sk.last_flags.filter_quality == cc::PaintFlags::FilterQuality::kLow);
   assert(std::fabs(c_light.sk.last_flags.alpha - static_cast<float>(kWinLightPaperTranslucentAlpha)) < 1e-5f);
 #else
   assert(c_light.sk.draw_count == 0);
@@ -1909,12 +1949,75 @@ int main() {
   assert(c_dark.sk.last_flags.color == kDarkPaperTranslucentScrimArgb);
   assert(c_dark.sk.last_flags.shader.tag == 0);
 
-  // Opaque light Paper (used by ZanCompactTopbarView): gradient + paper grain.
+  // Explicitly opaque light Paper (normal Frame/Sidebar, non-fallback):
+  // gradient + paper grain strictly keep FilterQuality::kLow.
   FrameThemeSpec opaque_light = light_paper;
   opaque_light.translucent = false;
   gfx::Canvas c_opaque;
   PaintZanFrameTheme(&c_opaque, opaque_light, origin, win, top_gap);
   assert(c_opaque.sk.draw_count == 2);
+  assert(c_opaque.sk.draws[0].filter_quality == cc::PaintFlags::FilterQuality::kLow);
+  assert(c_opaque.sk.draws[1].filter_quality == cc::PaintFlags::FilterQuality::kLow);
+
+  // Forced-opaque fallback light Paper (used by ZanCompactTopbarView):
+  // neutral opaque backdrop base + smooth 0.35 Paper tint (kMedium) on Windows
+  // (0 extra draws on macOS), zero coarse Paper grain; verify origin/window_size mapping.
+  FrameThemeSpec fallback_light = light_paper;
+  fallback_light.translucent_surface_fallback = true;
+  fallback_light.translucent = false;
+  for (const auto& geom : std::array<std::pair<gfx::Point, gfx::Size>, 2>{{
+           {{240, 0}, {1920, 1080}},
+           {{0, 8}, {800, 600}},
+       }}) {
+    gfx::Canvas c_fb_light;
+    PaintZanFrameTheme(&c_fb_light, fallback_light, geom.first, geom.second, top_gap);
+#if ZAN_TEST_IS_WIN
+    assert(c_fb_light.sk.draw_count == 2);
+    assert(c_fb_light.sk.draws[0].color == ResolveForcedOpaqueBackdropBaseArgb(false));
+    assert(c_fb_light.sk.draws[1].shader.tag == 101);
+    assert(c_fb_light.sk.draws[1].filter_quality == cc::PaintFlags::FilterQuality::kMedium);
+    assert(std::fabs(c_fb_light.sk.draws[1].alpha - static_cast<float>(kWinLightPaperTranslucentAlpha)) < 1e-5f);
+    assert(std::fabs(c_fb_light.sk.draws[1].shader.matrix.sx -
+                     static_cast<float>(geom.second.width()) / kFrameThemeGradientWidth) < 1e-4f);
+    assert(std::fabs(c_fb_light.sk.draws[1].shader.matrix.sy -
+                     static_cast<float>(geom.second.height()) / kFrameThemeGradientHeight) < 1e-4f);
+    assert(std::fabs(c_fb_light.sk.draws[1].shader.matrix.tx -
+                     static_cast<float>(-geom.first.x())) < 1e-4f);
+    assert(std::fabs(c_fb_light.sk.draws[1].shader.matrix.ty -
+                     static_cast<float>(-geom.first.y())) < 1e-4f);
+#else
+    assert(c_fb_light.sk.draw_count == 1);
+    assert(c_fb_light.sk.draws[0].color == ResolveForcedOpaqueBackdropBaseArgb(false));
+#endif
+  }
+
+  // Forced-opaque fallback dark Paper: dark opaque backdrop base + 40% black scrim, zero grain.
+  FrameThemeSpec fallback_dark = dark_paper;
+  fallback_dark.translucent_surface_fallback = true;
+  fallback_dark.translucent = false;
+  gfx::Canvas c_fb_dark;
+  PaintZanFrameTheme(&c_fb_dark, fallback_dark, origin, win, top_gap);
+  assert(c_fb_dark.sk.draw_count == 2);
+  assert(c_fb_dark.sk.draws[0].color == ResolveForcedOpaqueBackdropBaseArgb(true));
+  assert(c_fb_dark.sk.draws[1].color == kDarkPaperTranslucentScrimArgb);
+
+  // Translucent custom Space gradient: normal sidebar uses kLow, compact fallback uses kMedium.
+  FrameThemeSpec custom_grad = MakeFrameThemeSpec(
+      0x3A, 0x58, 0xC8, false, false, 0.3, {0x3A58C8, 0x80A0F0}, true, 0.45, 0.0);
+  gfx::Canvas c_custom_sidebar;
+  PaintZanFrameTheme(&c_custom_sidebar, custom_grad, origin, win, top_gap);
+  assert(c_custom_sidebar.sk.draw_count == 2);
+  assert(c_custom_sidebar.sk.draws[0].filter_quality == cc::PaintFlags::FilterQuality::kLow);
+  assert(c_custom_sidebar.sk.draws[1].filter_quality == cc::PaintFlags::FilterQuality::kLow);
+  FrameThemeSpec custom_fb = custom_grad;
+  custom_fb.translucent_surface_fallback = true;
+  custom_fb.translucent = false;
+  gfx::Canvas c_custom_fb;
+  PaintZanFrameTheme(&c_custom_fb, custom_fb, origin, win, top_gap);
+  assert(c_custom_fb.sk.draw_count == 3);
+  assert(c_custom_fb.sk.draws[0].color == ResolveForcedOpaqueBackdropBaseArgb(false));
+  assert(c_custom_fb.sk.draws[1].filter_quality == cc::PaintFlags::FilterQuality::kMedium);
+  assert(c_custom_fb.sk.draws[2].filter_quality == cc::PaintFlags::FilterQuality::kMedium);
 
   // Bidirectional cross-threshold swipe between tinted Space and light Paper:
   // paper_alpha = 0.001 (tinted endpoint), 0.002, 0.5, 0.998, 0.999 (Paper endpoint).
@@ -1978,7 +2081,10 @@ struct SkRect {
   static SkRect MakeXYWH(float x, float y, float w, float h) { return {x, y, w, h}; }
 };
 struct SkMatrix {
-  void setScaleTranslate(float, float, float, float) {}
+  float sx = 1.0f, sy = 1.0f, tx = 0.0f, ty = 0.0f;
+  void setScaleTranslate(float a, float b, float c, float d) {
+    sx = a; sy = b; tx = c; ty = d;
+  }
 };
 enum class SkTileMode { kClamp, kRepeat };
 
@@ -1986,19 +2092,21 @@ namespace cc {
 struct PaintImage { int tag = 0; };
 struct PaintShader {
   int tag = 0;
-  static PaintShader MakeImage(const PaintImage& img, SkTileMode, SkTileMode, const SkMatrix*) {
-    return {img.tag};
+  SkMatrix matrix{};
+  static PaintShader MakeImage(const PaintImage& img, SkTileMode, SkTileMode, const SkMatrix* m) {
+    return {img.tag, m ? *m : SkMatrix{}};
   }
 };
 struct PaintFlags {
   enum Style { kFill_Style };
-  enum class FilterQuality { kLow };
+  enum class FilterQuality { kLow, kMedium };
   SkColor color = 0;
   float alpha = 1.0f;
+  FilterQuality filter_quality = FilterQuality::kLow;
   PaintShader shader{};
   void setStyle(Style) {}
   void setColor(SkColor c) { color = c; }
-  void setFilterQuality(FilterQuality) {}
+  void setFilterQuality(FilterQuality q) { filter_quality = q; }
   void setAlphaf(float a) { alpha = a; }
   void setShader(PaintShader s) { shader = s; }
 };
@@ -2025,8 +2133,10 @@ struct Rect {
 };
 struct Canvas {
   cc::PaintCanvas sk;
+  int fill_rect_calls = 0;
+  SkColor last_fill = 0;
   cc::PaintCanvas* sk_canvas() { return &sk; }
-  void FillRect(const Rect&, SkColor) {}
+  void FillRect(const Rect&, SkColor c) { ++fill_rect_calls; last_fill = c; }
 };
 }  // namespace gfx
 
@@ -2112,11 +2222,13 @@ int main() {
     assert(bar.layer_.fills_opaque);
     assert(bar.card_cutout_.last_theme.has_value());
     assert(!bar.card_cutout_.last_theme->IsTranslucent());
+    assert(bar.card_cutout_.last_theme->translucent_surface_fallback);
     assert(std::fabs(bar.card_cutout_.last_theme->paper_alpha - eff_pa) < 1e-6);
 
     gfx::Canvas c;
     bar.OnPaint(&c);
     assert(c.sk.draw_count >= 1);
+    assert(c.sk.draws[0].color == zan::ResolveForcedOpaqueBackdropBaseArgb(false));
     Sample out{};
     out.base_alpha = c.sk.draws[0].alpha;
     for (int i = 0; i < c.sk.draw_count; ++i) {
@@ -2132,25 +2244,45 @@ int main() {
   const Sample s998 = run_step(0.998);
   const Sample s999 = run_step(0.999);
 
-  // Every step starts with a 100%-opaque base draw (final pixel alpha == 1.0).
+  // Every step starts with a 100%-opaque neutral backdrop base draw (final pixel alpha == 1.0).
   assert(s001.base_alpha == 1.0f && s002.base_alpha == 1.0f &&
          s500.base_alpha == 1.0f && s998.base_alpha == 1.0f &&
          s999.base_alpha == 1.0f);
 
-  // Paper gradient + grain overlay alphas match pa continuously across both thresholds.
+  // Paper gradient overlay matches the translucent sidebar (0.35 * pa) continuously
+  // across both thresholds, with zero coarse Paper grain at every step.
+  constexpr float kPaperTint = static_cast<float>(zan::kWinLightPaperTranslucentAlpha);
   assert(s001.paper_grad_alpha == 0.0f && s001.paper_grain_alpha == 0.0f);
-  assert(std::fabs(s002.paper_grad_alpha - 0.002f) < 1e-5f &&
-         std::fabs(s002.paper_grain_alpha - 0.002f) < 1e-5f);
-  assert(std::fabs(s500.paper_grad_alpha - 0.500f) < 1e-5f &&
-         std::fabs(s500.paper_grain_alpha - 0.500f) < 1e-5f);
-  assert(std::fabs(s998.paper_grad_alpha - 0.998f) < 1e-5f &&
-         std::fabs(s998.paper_grain_alpha - 0.998f) < 1e-5f);
-  assert(s999.paper_grad_alpha == 1.0f && s999.paper_grain_alpha == 1.0f);
+  assert(std::fabs(s002.paper_grad_alpha - kPaperTint * 0.002f) < 1e-5f &&
+         s002.paper_grain_alpha == 0.0f);
+  assert(std::fabs(s500.paper_grad_alpha - kPaperTint * 0.500f) < 1e-5f &&
+         s500.paper_grain_alpha == 0.0f);
+  assert(std::fabs(s998.paper_grad_alpha - kPaperTint * 0.998f) < 1e-5f &&
+         s998.paper_grain_alpha == 0.0f);
+  assert(std::fabs(s999.paper_grad_alpha - kPaperTint) < 1e-5f &&
+         s999.paper_grain_alpha == 0.0f);
 
-  assert(std::fabs(s002.paper_grad_alpha - s001.paper_grad_alpha) <= 0.002f);
-  assert(std::fabs(s002.paper_grain_alpha - s001.paper_grain_alpha) <= 0.002f);
-  assert(std::fabs(s999.paper_grad_alpha - s998.paper_grad_alpha) <= 0.002f);
-  assert(std::fabs(s999.paper_grain_alpha - s998.paper_grain_alpha) <= 0.002f);
+  assert(std::fabs(s002.paper_grad_alpha - s001.paper_grad_alpha) <= 0.001f);
+  assert(std::fabs(s999.paper_grad_alpha - s998.paper_grad_alpha) <= 0.001f);
+
+  // No-theme (std::nullopt) fallback path: paints FillRect with bg_color and
+  // tracks opacity from bg_color alpha without touching PaintZanFrameTheme.
+  {
+    CompactTopbarE2E bar;
+    bar.UpdateAppearance(0xFFEBEAE6u, std::nullopt);
+    assert(bar.layer_.fills_opaque && !bar.card_cutout_.last_theme.has_value());
+    gfx::Canvas c_opaque;
+    bar.OnPaint(&c_opaque);
+    assert(c_opaque.fill_rect_calls == 1 && c_opaque.last_fill == 0xFFEBEAE6u &&
+           c_opaque.sk.draw_count == 0);
+
+    bar.UpdateAppearance(0x80EBEAE6u, std::nullopt);
+    assert(!bar.layer_.fills_opaque);
+    gfx::Canvas c_alpha;
+    bar.OnPaint(&c_alpha);
+    assert(c_alpha.fill_rect_calls == 1 && c_alpha.last_fill == 0x80EBEAE6u &&
+           c_alpha.sk.draw_count == 0);
+  }
   return 0;
 }
 """

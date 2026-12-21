@@ -209,6 +209,14 @@ void PaintZanFrameTheme(gfx::Canvas* canvas,
       std::max(1, window_size.height() > 0 ? window_size.height()
                                            : paint_rect.height()));
 
+  // Keep normal frame/sidebar filtering unchanged at kLow; enable kMedium
+  // only for forced-opaque translucent fallback surfaces (compact topbar and
+  // its bottom cutouts) to smooth gradient/grain sampling over web content.
+  const cc::PaintFlags::FilterQuality filter_quality =
+      spec.translucent_surface_fallback
+          ? cc::PaintFlags::FilterQuality::kMedium
+          : cc::PaintFlags::FilterQuality::kLow;
+
   FrameThemeImageCache& cache = FrameThemeImageCache::Get();
   const auto paint_light_paper_overlay = [&](float overlay_alpha) {
     if (overlay_alpha <= 0.0f) {
@@ -222,7 +230,7 @@ void PaintZanFrameTheme(gfx::Canvas* canvas,
         static_cast<float>(-origin_in_window.y()));
     cc::PaintFlags flags;
     flags.setStyle(cc::PaintFlags::kFill_Style);
-    flags.setFilterQuality(cc::PaintFlags::FilterQuality::kLow);
+    flags.setFilterQuality(filter_quality);
     flags.setAlphaf(overlay_alpha);
     flags.setShader(cc::PaintShader::MakeImage(
         cache.GetPaperGradient(false), SkTileMode::kClamp, SkTileMode::kClamp,
@@ -252,8 +260,50 @@ void PaintZanFrameTheme(gfx::Canvas* canvas,
     }
   }
 
+  // Forced-opaque fallback for surfaces converted from translucent Acrylic
+  // (e.g. ZanCompactTopbarView and ZanBarCardCutout floating over web
+  // ContentsWebView without reflow): because the bar must stay strictly opaque
+  // (alpha == 1.0) and cannot pass through live desktop DWM Acrylic directly,
+  // lay down a neutral Win11 frosted backdrop base first, then apply the same
+  // 0.35 light Paper tint / 40% dark scrim as the sidebar with no coarse
+  // Paper grain.
+  if (!spec.IsTranslucent() && spec.translucent_surface_fallback) {
+    cc::PaintFlags backdrop;
+    backdrop.setStyle(cc::PaintFlags::kFill_Style);
+    backdrop.setColor(
+        static_cast<SkColor>(ResolveForcedOpaqueBackdropBaseArgb(spec.dark)));
+    sk_canvas->drawRect(dst_rect, backdrop);
+    if (spec.paper) {
+      switch (
+          ResolveTranslucentPaperPaintMode(spec.dark, kIsWindowsFrameTheme)) {
+        case TranslucentPaperPaintMode::kClear:
+          break;
+        case TranslucentPaperPaintMode::kDarkScrim: {
+          cc::PaintFlags flags;
+          flags.setStyle(cc::PaintFlags::kFill_Style);
+          flags.setColor(static_cast<SkColor>(kDarkPaperTranslucentScrimArgb));
+          sk_canvas->drawRect(dst_rect, flags);
+          break;
+        }
+        case TranslucentPaperPaintMode::kPaperGradient:
+          paint_light_paper_overlay(static_cast<float>(
+              ResolveForcedOpaquePaperOverlayAlpha(spec, kIsWindowsFrameTheme)));
+          break;
+      }
+      if (spec.empty_card) {
+        cc::PaintFlags lift;
+        lift.setStyle(cc::PaintFlags::kFill_Style);
+        lift.setColor(spec.EmptyCardLift());
+        sk_canvas->drawRect(dst_rect, lift);
+      }
+      return;
+    }
+  }
+
   const float base_alpha =
-      spec.IsTranslucent() ? static_cast<float>(Clamp01(spec.alpha)) : 1.0f;
+      (spec.IsTranslucent() || spec.translucent_surface_fallback)
+          ? static_cast<float>(Clamp01(spec.alpha))
+          : 1.0f;
 
   // 1. Base gradient or solid fill in full-window coordinates.
   if (base_alpha > 0.0f) {
@@ -269,7 +319,7 @@ void PaintZanFrameTheme(gfx::Canvas* canvas,
           static_cast<float>(-origin_in_window.y()));
       cc::PaintFlags flags;
       flags.setStyle(cc::PaintFlags::kFill_Style);
-      flags.setFilterQuality(cc::PaintFlags::FilterQuality::kLow);
+      flags.setFilterQuality(filter_quality);
       if (base_alpha < 1.0f) {
         flags.setAlphaf(base_alpha);
       }
@@ -288,7 +338,7 @@ void PaintZanFrameTheme(gfx::Canvas* canvas,
   }
 
   // 2. Phase-aligned repeating grain texture in full-window coordinates.
-  if (spec.paper) {
+  if (spec.paper && ShouldPaintPaperGrain(spec)) {
     const float scale =
         static_cast<float>(kPaperGrainTileDip / kPaperGrainPixels);
     SkMatrix grain_matrix;
@@ -297,7 +347,7 @@ void PaintZanFrameTheme(gfx::Canvas* canvas,
                                    static_cast<float>(-origin_in_window.y()));
     cc::PaintFlags grain_flags;
     grain_flags.setStyle(cc::PaintFlags::kFill_Style);
-    grain_flags.setFilterQuality(cc::PaintFlags::FilterQuality::kLow);
+    grain_flags.setFilterQuality(filter_quality);
     grain_flags.setShader(cc::PaintShader::MakeImage(
         cache.GetPaperGrain(), SkTileMode::kRepeat, SkTileMode::kRepeat,
         &grain_matrix));
@@ -311,7 +361,7 @@ void PaintZanFrameTheme(gfx::Canvas* canvas,
                                    static_cast<float>(-origin_in_window.y()));
     cc::PaintFlags grain_flags;
     grain_flags.setStyle(cc::PaintFlags::kFill_Style);
-    grain_flags.setFilterQuality(cc::PaintFlags::FilterQuality::kLow);
+    grain_flags.setFilterQuality(filter_quality);
     grain_flags.setAlphaf(
         static_cast<float>(Clamp01(spec.grain) * kCustomGrainMaxAlpha));
     grain_flags.setShader(cc::PaintShader::MakeImage(
@@ -323,13 +373,23 @@ void PaintZanFrameTheme(gfx::Canvas* canvas,
   // 3. Crossfade the Paper overlay during light Space<->Paper swipes so
   //    crossing 0.999 / 0.001 has no jump:
   //    - Translucent frame on Windows: subtle Paper gradient tint (0.35 * pa).
-  //    - Forced-opaque surfaces (ZanCompactTopbarView / ZanBarCardCutout):
-  //      full Paper gradient + grain over the 100%-opaque base fill (final
-  //      pixel alpha stays strictly 1.0).
+  //    - Forced-opaque translucent fallback (ZanCompactTopbarView / cutout):
+  //      same smooth 0.35 * pa Paper gradient tint over the opaque backdrop
+  //      base without Paper grain.
+  //    - Explicitly opaque surfaces: full Paper gradient + grain over the
+  //      100%-opaque base fill.
   if (spec.IsTranslucent()) {
     if constexpr (kIsWindowsFrameTheme) {
       const double overlay_alpha =
           ResolveTranslucentPaperOverlayAlpha(spec, kIsWindowsFrameTheme);
+      if (overlay_alpha > 0.0) {
+        paint_light_paper_overlay(static_cast<float>(overlay_alpha));
+      }
+    }
+  } else if (spec.translucent_surface_fallback) {
+    if constexpr (kIsWindowsFrameTheme) {
+      const double overlay_alpha =
+          ResolveForcedOpaquePaperOverlayAlpha(spec, kIsWindowsFrameTheme);
       if (overlay_alpha > 0.0) {
         paint_light_paper_overlay(static_cast<float>(overlay_alpha));
       }
@@ -339,20 +399,22 @@ void PaintZanFrameTheme(gfx::Canvas* canvas,
              opaque_paper_alpha > 0.0) {
     const float pa = static_cast<float>(opaque_paper_alpha);
     paint_light_paper_overlay(pa);
-    const float scale =
-        static_cast<float>(kPaperGrainTileDip / kPaperGrainPixels);
-    SkMatrix grain_matrix;
-    grain_matrix.setScaleTranslate(scale, scale,
-                                   static_cast<float>(-origin_in_window.x()),
-                                   static_cast<float>(-origin_in_window.y()));
-    cc::PaintFlags grain_flags;
-    grain_flags.setStyle(cc::PaintFlags::kFill_Style);
-    grain_flags.setFilterQuality(cc::PaintFlags::FilterQuality::kLow);
-    grain_flags.setAlphaf(pa);
-    grain_flags.setShader(cc::PaintShader::MakeImage(
-        cache.GetPaperGrain(), SkTileMode::kRepeat, SkTileMode::kRepeat,
-        &grain_matrix));
-    sk_canvas->drawRect(dst_rect, grain_flags);
+    if (ShouldPaintPaperGrain(spec)) {
+      const float scale =
+          static_cast<float>(kPaperGrainTileDip / kPaperGrainPixels);
+      SkMatrix grain_matrix;
+      grain_matrix.setScaleTranslate(scale, scale,
+                                     static_cast<float>(-origin_in_window.x()),
+                                     static_cast<float>(-origin_in_window.y()));
+      cc::PaintFlags grain_flags;
+      grain_flags.setStyle(cc::PaintFlags::kFill_Style);
+      grain_flags.setFilterQuality(filter_quality);
+      grain_flags.setAlphaf(pa);
+      grain_flags.setShader(cc::PaintShader::MakeImage(
+          cache.GetPaperGrain(), SkTileMode::kRepeat, SkTileMode::kRepeat,
+          &grain_matrix));
+      sk_canvas->drawRect(dst_rect, grain_flags);
+    }
   }
 
   if (spec.empty_card) {
