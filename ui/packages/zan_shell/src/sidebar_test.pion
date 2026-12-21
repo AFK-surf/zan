@@ -2045,6 +2045,35 @@ test "Win11 Computer Use G2/G5/G6 fixes: unhovered tab right-edge click never cl
     debug_assert(nf_calls.contains("closeTab:{\"id\":2}"), "a frame after the pointer came back, the click closes, got " + nf_calls.join(","))
     tnf.dispose()
 
+    // 1d. Idle window hover (real-world demand-driven rendering): moving straight onto the trailing
+    //     `×` of an already-active tab draws 1 frame to show `×`, then the window stays idle (no
+    //     further frames). Waiting >= 16ms with no extra frames and clicking MUST close on the first click.
+    let idle_calls : Array[String] = []
+    let idle_store = SidebarStore::new(205, fn(m, p) { idle_calls.push(m + ":" + p) }, fn(_, _, _, _) { () })
+    idle_store.apply_snapshot(parse_snapshot_json(
+      "{\"activeTabId\":1,\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-1\",\"spaces\":[{\"id\":\"sp-1\",\"name\":\"Work\",\"profileId\":\"Default\"}],\"tabs\":[{\"id\":1,\"title\":\"CatsJuice\",\"url\":\"https://example.com/a\",\"active\":true},{\"id\":2,\"title\":\"CatsJuice\",\"url\":\"https://example.com/a\",\"active\":false},{\"id\":3,\"title\":\"Home / X\",\"url\":\"https://x.com/home\",\"active\":false}]}",
+    ))
+    let tidle = ui::Tester::tree(fn(root : view::View) -> Unit { build_sidebar_view(root, idle_store) }, w=240.0, h=720.0, theme=lg::ui_theme)
+    tidle.run_for(250.0)
+    let cj_rows : Array[(Double, Double, Double, Double)] = []
+    for n in tidle.all(view::Role::Button) {
+      if n.label == "CatsJuice" { cj_rows.push(n.rect) }
+    }
+    debug_assert(cj_rows.length() == 2, "expected 2 CatsJuice rows, got \{cj_rows.length()}")
+    let (row0, row1) = if cj_rows[0].1 <= cj_rows[1].1 { (cj_rows[0], cj_rows[1]) } else { (cj_rows[1], cj_rows[0]) }
+    let r0x = row0.0 + row0.2 - 14.0
+    let r0y = row0.1 + row0.3 * 0.5
+    let r1y = row1.1 + row1.3 * 0.5
+    // Move onto lower tab's `×` column, then straight up onto the active top tab's `×` column.
+    tidle.move_to(r0x, r1y)
+    tidle.move_to(r0x, r0y)
+    // Advance clock without drawing any extra frames (exact idle demand-driven host behavior).
+    tidle.advance(100.0)
+    tidle.tap_once(r0x, r0y)
+    tidle.run_for(200.0)
+    debug_assert(idle_calls.contains("closeTab:{\"id\":1}"), "idle hover (>=16ms after 1 frame) on active tab X must close on first click, got " + idle_calls.join(","))
+    tidle.dispose()
+
     // 2. G5 P1 Settings Filter: typing "z" then "zzzzzz" must NOT strand user on About,
     //    and clearing filter keeps user on General.
     let f_store = SidebarStore::new(201, fn(_, _) { () }, fn(_, _, _, _) { () })

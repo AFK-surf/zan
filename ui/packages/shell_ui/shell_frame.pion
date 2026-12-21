@@ -2888,6 +2888,18 @@ pub fn shell_audio_shown(v : view::View, state : () -> (String, Bool, Bool, Bool
   signals::computed(fn(_prev) -> Bool { heard.get() || state().2 })
 }
 
+///| Whether a pointer press on a hover-revealed tab close button should close the tab:
+///| requires at least one frame to have painted the button since the pointer entered the row,
+///| plus either a subsequent frame or one 60Hz frame period (16ms) elapsed so an idle window
+///| that stops repainting after showing `×` still closes on the first click.
+fn tab_close_armed(from_frame : Int, from_ms : Double, cb : view::View) -> Bool {
+  if from_frame < 0 {
+    return false
+  }
+  let seq = cb.tree.frame_seq()
+  seq >= from_frame + 2 || (seq >= from_frame + 1 && from_ms >= 0.0 && cb.cause_at() - from_ms >= 16.0)
+}
+
 fn build_tab_row_by(
   parent : view::View,
   item_by : () -> ShellTabItem,
@@ -2948,12 +2960,15 @@ fn build_tab_row_by(
     }
     let on_hover_change : signals::Ref[(Bool) -> Unit] = ui::ref_new(fn(_on : Bool) -> Unit { () })
     let pointed_started : signals::Ref[Bool] = ui::ref_new(false)
-    // (the tree's frame count as the pointer came onto the row, -1 while it is off: a press on the close button closes
-    // only once two frames have begun since, the first drawing the button and the next following it, so the button
-    // has been on screen under the pointer for a whole frame)
+    // (the tree's frame count and event time as the pointer came onto the row, -1 while it is off:
+    // a press on the close button closes once at least one frame has painted it and either another
+    // frame has begun or 16ms have elapsed, so an idle window that stops repainting after showing `×`
+    // still closes on the first click while 0ms-dwell taps still select the tab)
     let pointed_from_frame : signals::Ref[Int] = ui::ref_new(-1)
+    let pointed_at_ms : signals::Ref[Double] = ui::ref_new(-1.0)
     slot.reacts(fn() { slot.pointed() || slot.pointed_in() }, fn(on : Bool) -> Unit {
       pointed_from_frame.v = if on { slot.tree.frame_seq() } else { -1 }
+      pointed_at_ms.v = if on { slot.cause_at() } else { -1.0 }
       closable.set(on)
       if pointed_started.v {
         (on_hover_change.v)(on)
@@ -3480,8 +3495,7 @@ fn build_tab_row_by(
           close_mods.v = shell_row_press_mods(cb)
           cb.reacts(fn() { cb.pressed() }, fn(down : Bool) -> Unit {
             if down {
-              let from = pointed_from_frame.v
-              armed_at_down.v = from >= 0 && cb.tree.frame_seq() >= from + 2
+              armed_at_down.v = tab_close_armed(pointed_from_frame.v, pointed_at_ms.v, cb)
             } else {
               // Always clear any disarmed latch once the pointer press ends
               // (including cancelled drag-off presses) so subsequent keyboard
@@ -3985,9 +3999,11 @@ fn build_split_tab_half(
     let closable : signals::Signal[Bool] = signals::signal(false)
     let close_id : signals::Ref[Option[view::NodeId]] = ui::ref_new(None)
     let pointed_from_frame : signals::Ref[Int] = ui::ref_new(-1)
+    let pointed_at_ms : signals::Ref[Double] = ui::ref_new(-1.0)
     let half_pointed = fn() -> Bool { half.pointed() || half.pointed_in() }
     half.reacts(half_pointed, fn(on : Bool) -> Unit {
       pointed_from_frame.v = if on { half.tree.frame_seq() } else { -1 }
+      pointed_at_ms.v = if on { half.cause_at() } else { -1.0 }
       closable.set(on)
     })
     let close_half = fn() -> Unit { emit(ShellIntent::CloseTab(item_untracked().id)) }
@@ -4183,8 +4199,7 @@ fn build_split_tab_half(
           close_mods.v = shell_row_press_mods(cb)
           cb.reacts(fn() { cb.pressed() }, fn(down : Bool) -> Unit {
             if down {
-              let from = pointed_from_frame.v
-              armed_at_down.v = from >= 0 && cb.tree.frame_seq() >= from + 2
+              armed_at_down.v = tab_close_armed(pointed_from_frame.v, pointed_at_ms.v, cb)
             } else {
               armed_at_down.v = true
             }

@@ -121,6 +121,20 @@ test "Split tab group interactions: click activates each half, right-click opens
       if c.0 == "closeTab" && c.1 == "{\"id\":201}" { closed_201 = true }
     }
     debug_assert(closed_201, "clicking hovered Close Left Pane must invoke closeTab 201")
+
+    // Idle hover on right half (1 frame from move_to, >=16ms elapsed with no extra frames): first click must close tab 202.
+    calls.clear()
+    let rcx = rx + rw - 10.0
+    let rcy = ry + rh * 0.5
+    t.move_to(rcx, rcy)
+    t.advance(100.0)
+    t.tap_once(rcx, rcy)
+    t.draw()
+    let mut closed_202 = false
+    for c in calls {
+      if c.0 == "closeTab" && c.1 == "{\"id\":202}" { closed_202 = true }
+    }
+    debug_assert(closed_202, "idle hover (>=16ms after 1 frame) on Close Right Pane must invoke closeTab 202 on first click")
     debug_assert(t.fanout_faults().length() == 0, "split interactions stay within fanout <= 64")
     t.dispose()
   })
