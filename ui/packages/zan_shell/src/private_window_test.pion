@@ -460,7 +460,7 @@ test "sidebar rim follows the floating card and its window's effective appearanc
   with_zan_test_globals(fn() {
     let win = SidebarStore::new(9129, fn(_, _) { () }, fn(_, _, _, _) { () })
     let tw = pw_sidebar(win)
-    win.composed.set(true)
+    win.composed.set(Some(true))
     pw_check_rims(tw, win, 3)
     tw.dispose()
     let store = SidebarStore::new(9131, fn(_, _) { () }, fn(_, _, _, _) { () })

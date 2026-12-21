@@ -650,7 +650,7 @@ pub fn zan_store_to_shell_model(
     spaces: spaces_fn,
     active_space_id: eff_space_fn,
     favicon_scope: fn() { store.favicon_scope.get() },
-    window_translucent: fn() { store.window_translucent.get() },
+    window_translucent: fn() { store.window_translucent.get() && store.composed.get().unwrap_or(true) },
     window_inset_override: None,
   }
 }
@@ -2332,7 +2332,7 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
   let menu_opener : signals::Ref[Option[(view::NodeId, Bool)]] = ui::ref_new(None)
   // Only a composed Windows surface clips its children to host-supplied radii.
   let card_radii = fn() -> (Double, Double) {
-    if store.composed.get() { store.flyout_radii.get() } else { (0.0, 0.0) }
+    if store.composed.get().unwrap_or(false) { store.flyout_radii.get() } else { (0.0, 0.0) }
   }
   root.corners(fn() {
     let (top, bottom) = card_radii()
@@ -2818,7 +2818,7 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
   // macOS the host rounds its own layer and sends no radii to the sidebar.
   let rim_radii = fn() -> (Double, Double) {
     if store.sidebar_pinned.get() { (0.0, 0.0) }
-    else if store.composed.get() { store.flyout_radii.get() }
+    else if store.composed.get().unwrap_or(false) { store.flyout_radii.get() }
     else { (ZAN_FLYOUT_CARD_R, ZAN_FLYOUT_CARD_R) }
   }
   let _ = root.box(fn(rim : view::View) -> Unit {

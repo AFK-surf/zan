@@ -520,7 +520,7 @@ fn watch_composed(wid : Int) -> Unit {
     }
     said.v = now
     c_zan_bridge_composed(wid, now)
-    store.composed.set(now == 1)
+    store.composed.set(Some(now == 1))
   })
 }
 

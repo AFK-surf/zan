@@ -2051,8 +2051,8 @@ pub struct SidebarStore {
   pub current_target_key : signals::Ref[String]
   /// The card's top and bottom corner radii (DIP) the Windows host gives a transparent sidebar (0 docked).
   pub flyout_radii : signals::Signal[(Double, Double)]
-  /// Whether the surface is drawn transparent now (`hostapi::render_composed`); only then are its corners rounded.
-  pub composed : signals::Signal[Bool]
+  /// None until the first report, or on surfaces without an opaque fallback.
+  pub composed : signals::Signal[Option[Bool]]
   pub top_inset : signals::Signal[Int]
   pub leading_inset : signals::Signal[Int]
   pub trailing_seam_inset : signals::Signal[Int]
@@ -2438,7 +2438,7 @@ pub fn SidebarStore::new(
     drafts_by_target: Map::new(),
     current_target_key: signals::ref_new(""),
     flyout_radii: signals::signal((0.0, 0.0)),
-    composed: signals::signal(false),
+    composed: signals::signal(None),
     top_inset: signals::signal(0),
     leading_inset: signals::signal(0),
     trailing_seam_inset: signals::signal(0),

@@ -603,10 +603,10 @@ class ZanInvarSidebar : public TabStripModelObserver,
   uint64_t surface_instance_ = 1;
   uint64_t profile_revision_ = 0;
   int32_t surface_id_ = -1;
-  // Attached transparent (zan_invar_attach_composited), and whether its frames
-  // are composed now; while opaque its corners are a hard window region.
+  // Until the first before-frame report, a composited attach allows backdrop
+  // in the snapshot but still needs the hard window region.
   bool composited_corners_ = false;
-  bool composed_ = false;
+  std::optional<bool> composed_;
   bool in_composed_ = false;
   bool attached_to_host_view_ = false;
   bool initial_snapshot_pushed_ = false;
