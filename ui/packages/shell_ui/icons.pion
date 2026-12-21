@@ -21,7 +21,7 @@ pub let ICON_SEARCH : String = "search"
 pub let ICON_BOOKMARK : String = "bookmark"
 pub let ICON_STAR : String = "star"
 pub let ICON_STAR_FILLED : String = "star-filled"
-pub let ICON_SPLIT : String = "panel-right"
+pub let ICON_SPLIT : String = "split"
 pub let ICON_DOWNLOAD : String = "download"
 pub let ICON_DRAWER : String = "sliders"
 pub let ICON_SETTINGS : String = "settings"
@@ -100,7 +100,7 @@ pub fn shell_icon_names() -> Array[String] {
     "layout-grid", "link", "list", "lock", "lock-filled", "menu", "mic", "moon", "moon-filled", "more-horizontal",
     "palette", "palette-filled", "panel-left", "panel-right", "pause", "pen", "picture-in-picture", "pin", "pin-filled", "play", "plus",
     "refresh", "search", "search-filled", "settings", "settings-filled", "shield", "shield-filled", "sidebar",
-    "sidebar-filled", "sliders", "sparkles-filled", "square", "star", "star-filled", "sun", "tab", "terminal",
+    "sidebar-filled", "sliders", "split", "sparkles-filled", "square", "star", "star-filled", "sun", "tab", "terminal",
     "trash", "undo", "user", "user-filled", "video", "volume", "volume-filled", "volume-mute", "volume-mute-filled", "window-filled", "zap",
     "zap-filled", "heart-filled", "bell-filled", "home-filled", "sun-filled", "mail-filled", "chat-filled",
     "calendar-filled", "server-filled", "key-filled", "tag-filled", "users-filled", "video-filled", "image-filled",
@@ -172,6 +172,7 @@ fn shell_icon_stand_in(name : String) -> Option[String] {
   else if name == ICON_FULLSCREEN || name == ICON_FULLSCREEN_EXIT { Some("square") }
   else if name == ICON_ACTIVITY { Some("zap") }
   else if name == ICON_DOOR { Some("arrow-right") }
+  else if name == ICON_SPLIT { Some("panel-right") }
   else { None }
 }
 

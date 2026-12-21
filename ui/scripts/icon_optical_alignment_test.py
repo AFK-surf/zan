@@ -27,6 +27,7 @@ class IconOpticalAlignmentTest(unittest.TestCase):
         self.assertEqual(by_name.get(("plus", "outlined")), "IconPlusLarge")
         self.assertEqual(by_name.get(("panel-left", "outlined")), "IconSidebarSimpleLeftSquare")
         self.assertEqual(by_name.get(("panel-right", "outlined")), "IconSidebarSimpleRightSquare")
+        self.assertEqual(by_name.get(("split", "outlined")), "IconSplit")
         self.assertEqual(by_name.get(("sidebar", "outlined")), "IconSidebarSimpleLeftSquare")
         self.assertEqual(by_name.get(("sidebar-filled", "filled")), "IconSidebarSimpleLeftSquare")
         for style in ("outlined", "filled"):

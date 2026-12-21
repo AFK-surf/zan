@@ -873,3 +873,10 @@ test "top_toolbar leadingSeamInset keeps first button aligned at card left edge 
     debug_assert((win_x1 - win_x0).abs() <= 0.5, "claimed first button window x must match unclaimed: claimed=" + win_x1.to_string() + " unclaimed=" + win_x0.to_string())
   })
 }
+
+test "top_toolbar uses a dedicated split icon instead of mirroring the sidebar fold glyph" {
+  debug_assert(shell_ui::ICON_SIDEBAR == "panel-left", "sidebar toggle stays panel-left")
+  debug_assert(shell_ui::ICON_SPLIT == "split", "split view uses dedicated split glyph")
+  debug_assert(shell_ui::ICON_SPLIT != shell_ui::ICON_SIDEBAR && shell_ui::ICON_SPLIT != "panel-right", "no mirrored fold icon")
+  debug_assert(shell_ui::shell_icon_shapes(shell_ui::ICON_SPLIT, 16.0, 0x010101FFL).length() > 0, "split icon has outlines")
+}

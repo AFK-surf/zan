@@ -74,6 +74,7 @@ settings            IconSettingsGear1             outlined
 shield              IconShield                    outlined
 sidebar             IconSidebarSimpleLeftSquare   outlined
 sliders             IconSettingsSliderHor         outlined
+split               IconSplit                     outlined
 square              IconFormSquare                outlined
 star                IconStar                      outlined
 sun                 IconSun                       outlined
