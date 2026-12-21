@@ -105,6 +105,44 @@ bool AttachInvarNativeViewPlatform(views::NativeViewHost* host,
                                    void* native_view,
                                    bool forward_browser_shortcuts = false,
                                    uint64_t vsync_surface_key = 0);
+// A window neither seen nor in the pointer's way (first run's opening plays
+// over the display before the browser window shows), or as it was.
+void SetWindowUnseenPlatform(views::Widget* widget, bool unseen);
+// macOS: a soft shade of the given colour (0xRRGGBB) just under the Dock, over
+// every other window, in that rect of the screen (DIP, from its top left): it
+// shows through the Dock's own glass. `alpha` 0 or an empty rect: none.
+void SetUnderDockShadePlatform(int x,
+                               int y,
+                               int width,
+                               int height,
+                               int rgb,
+                               double alpha);
+// Lets the pointer through `widget`'s window everywhere but over the rect
+// (x, y, width, height: DIP, in screen coordinates): the window takes pointer
+// events only while the pointer is there. An empty rect ends it and the window
+// takes them all again. While the pointer is elsewhere, `native_view` (the
+// window's Invar view) is still told where it moves, so what follows the
+// pointer keeps following it.
+void SetWindowPointerGatePlatform(views::Widget* widget,
+                                  void* native_view,
+                                  int x,
+                                  int y,
+                                  int width,
+                                  int height);
+
+// Frosts what is behind `widget`'s window (the desktop and the other windows)
+// within the rect (x, y, width, height: DIP, in the window, from its top left),
+// its corners rounded by `radius`: glass for a scene drawn translucent there.
+// An empty rect takes it away. `dark`: the dark glass or the light one;
+// `alpha` (0..1): how much of it is there yet (a window drawing itself in).
+void SetWindowGlassRegionPlatform(views::Widget* widget,
+                                  int x,
+                                  int y,
+                                  int width,
+                                  int height,
+                                  int radius,
+                                  bool dark,
+                                  double alpha);
 void SyncInvarNativeViewBoundsPlatform(views::NativeViewHost* host,
                                        void* native_view,
                                        int flyout_top_radius_dip = 0,

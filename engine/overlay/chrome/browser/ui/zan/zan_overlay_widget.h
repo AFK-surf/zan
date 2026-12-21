@@ -59,6 +59,16 @@ class ZanOverlayWidget : public views::WidgetObserver {
   bool ShowFromHost(const std::string& intent,
                     const std::string& scope,
                     const std::string& initial_query = std::string());
+  // First run: the welcome window. On macOS the overlay opens over the whole
+  // display (the request's `anchor`), above every window, while the browser
+  // window stays unseen: the opening plays there. The UI then asks for a
+  // window of its own size in the middle of the display (`onboardingStage`
+  // with w/h, `StageCard`), where Welcome and the import are. `EndStage`, as
+  // the overlay goes, shows the browser window where it was; it also happens
+  // kStageLimit into an opening that never asks.
+  bool ShowWelcome();
+  void StageCard(const gfx::Size& size, const gfx::Vector2d& moved);
+  void EndStage();
   bool Hide();
   // Hides the overlay only while it shows what the host asked for with
   // `intent` (the sidebar leaving Create a Space closes the theme editor on its
@@ -168,6 +178,11 @@ class ZanOverlayWidget : public views::WidgetObserver {
   std::unique_ptr<PopupMouseDispatch> popup_mouse_dispatch_;
 #endif
   gfx::Rect popup_screen_bounds_;
+  bool stage_ = false;
+  gfx::Rect stage_screen_bounds_;
+  // How far up from that display's foot a Dock shown along it reaches (0: none).
+  int stage_dock_ = 0;
+  base::OneShotTimer stage_timer_;
   uint64_t root_revision_ = 0;
 
   raw_ptr<views::View> anchor_view_;

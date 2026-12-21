@@ -24,6 +24,29 @@ bool AttachInvarNativeViewPlatform(views::NativeViewHost* /*host*/,
   return false;
 }
 
+void SetWindowUnseenPlatform(views::Widget* /*widget*/, bool /*unseen*/) {}
+void SetUnderDockShadePlatform(int /*x*/,
+                               int /*y*/,
+                               int /*width*/,
+                               int /*height*/,
+                               int /*rgb*/,
+                               double /*alpha*/) {}
+void SetWindowPointerGatePlatform(views::Widget* /*widget*/,
+                                  void* /*native_view*/,
+                                  int /*x*/,
+                                  int /*y*/,
+                                  int /*width*/,
+                                  int /*height*/) {}
+
+void SetWindowGlassRegionPlatform(views::Widget* /*widget*/,
+                                  int /*x*/,
+                                  int /*y*/,
+                                  int /*width*/,
+                                  int /*height*/,
+                                  int /*radius*/,
+                                  bool /*dark*/,
+                                  double /*alpha*/) {}
+
 void SyncInvarNativeViewBoundsPlatform(views::NativeViewHost* /*host*/,
                                        void* /*native_view*/,
                                        int /*flyout_top_radius_dip*/,

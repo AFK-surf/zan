@@ -8,6 +8,8 @@
 #include <dlfcn.h>
 
 #include <atomic>
+#include <optional>
+#include <vector>
 
 #include "base/apple/bundle_locations.h"
 #include "base/memory/weak_ptr.h"
@@ -31,16 +33,28 @@ using Client = mojo::Remote<mojom::ZanFrameClient>;
 std::atomic_flag active;
 
 #if BUILDFLAG(SKIA_USE_DAWN)
-const ZanGpuApi* LoadApi() {
-  static const ZanGpuApi* api = []() -> const ZanGpuApi* {
+struct Api {
+  raw_ptr<const ZanGpuApi> calls = nullptr;
+  // Null for a library with `zan_gpu_v1` alone: its device makes no reports.
+  size_t (*take_report)(void* gpu, uint8_t* dst, size_t capacity) = nullptr;
+};
+
+Api LoadApi() {
+  static const Api api = []() -> Api {
     auto path = base::apple::OuterBundlePath().AppendASCII(
         "Contents/Frameworks/libzan_invar_gpu.dylib");
     void* handle = dlopen(path.value().c_str(), RTLD_NOW | RTLD_LOCAL);
     if (!handle)
-      return nullptr;
+      return {};
+    if (auto get2 = reinterpret_cast<const ZanGpuApi2* (*)()>(
+            dlsym(handle, "zan_gpu_v2"))) {
+      const ZanGpuApi2* v2 = get2();
+      if (v2 && v2->struct_size >= sizeof(ZanGpuApi2) && v2->take_report)
+        return {&v2->calls, v2->take_report};
+    }
     auto get = reinterpret_cast<const ZanGpuApi* (*)()>(
         dlsym(handle, "zan_gpu_v1"));
-    return get ? get() : nullptr;
+    return {get ? get() : nullptr, nullptr};
   }();
   return api;
 }
@@ -93,19 +107,19 @@ class Service final : public ZanGpuService,
     Client client(std::move(f->client));
     ZanLease key{f->epoch, f->generation, f->serial, f->surface, f->slot};
     if (context_->context_lost() || !key.epoch || (gpu_ && key.epoch != epoch_)) {
-      client->Done(false, false);
+      client->Done(false, false, std::nullopt);
       return;
     }
     switch (f->action) {
       case mojom::ZanFrameAction::kUnbind:
-        client->Done(gpu_ && api_->unbind(gpu_, key), false);
+        client->Done(gpu_ && api_->unbind(gpu_, key), false, std::nullopt);
         return;
       case mojom::ZanFrameAction::kRelease:
-        client->Done(slots_.Release(f->mailbox, key), false);
+        client->Done(slots_.Release(f->mailbox, key), false, std::nullopt);
         return;
       case mojom::ZanFrameAction::kDraw:
         if (!Draw(*f, key, client))
-          client->Done(false, false);
+          client->Done(false, false, std::nullopt);
         return;
     }
   }
@@ -122,7 +136,9 @@ class Service final : public ZanGpuService,
       return false;
     id<MTLDevice> device =
         dawn::native::metal::GetMTLDevice(provider->GetDevice().Get());
-    api_ = LoadApi();
+    const Api api = LoadApi();
+    api_ = api.calls;
+    take_report_ = api.take_report;
     if (!api_ || !device || active.test_and_set())
       return false;
     queue_ = [device newCommandQueue];
@@ -169,9 +185,20 @@ class Service final : public ZanGpuService,
   // The deferred token orders submission only. Only Done(true) authorizes
   // sampling. Neither completion nor consumer release is a presentation.
   void Finish(Mailbox box) {
-    CHECK(slots_.Finish(box, Retire(), [this](uint32_t surface) {
-      return api_->settling(gpu_, surface);
-    }));
+    CHECK(slots_.Finish(
+        box, Retire(),
+        [this](uint32_t surface) { return api_->settling(gpu_, surface); },
+        [this] { return TakeReport(); }));
+  }
+
+  std::optional<std::vector<uint8_t>> TakeReport() {
+    if (!take_report_ || !gpu_)
+      return std::nullopt;
+    std::vector<uint8_t> bytes(ZAN_MAX_REPORT);
+    bytes.resize(take_report_(gpu_, bytes.data(), bytes.size()));
+    if (bytes.empty())
+      return std::nullopt;
+    return bytes;
   }
 
   const raw_ptr<SharedContextState> context_;
@@ -179,6 +206,7 @@ class Service final : public ZanGpuService,
   ZanSubmissions<Mailbox, Slot> slots_;
   uint64_t epoch_ = 0;
   raw_ptr<const ZanGpuApi> api_;
+  size_t (*take_report_)(void*, uint8_t*, size_t) = nullptr;
   raw_ptr<void> gpu_;
   id<MTLCommandQueue> queue_ = nil;
   base::WeakPtrFactory<Service> weak_{this};

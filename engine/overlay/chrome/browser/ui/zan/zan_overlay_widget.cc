@@ -12,6 +12,7 @@
 
 #include "base/functional/bind.h"
 #include "base/functional/callback.h"
+#include "base/json/json_reader.h"
 #include "base/json/json_writer.h"
 #include "base/location.h"
 #include "base/logging.h"
@@ -27,6 +28,7 @@
 #include "chrome/browser/ui/zan/zan_toast_widget.h"
 #include "chrome/browser/ui/zan/zan_window_group.h"
 #include "ui/base/metadata/metadata_header_macros.h"
+#include "ui/display/screen.h"
 #include "ui/base/metadata/metadata_impl_macros.h"
 #include "ui/views/controls/native/native_view_host.h"
 #include "ui/views/view.h"
@@ -75,6 +77,9 @@ std::vector<ZanOverlayWidget*>& HiddenWarmOverlays() {
   static base::NoDestructor<std::vector<ZanOverlayWidget*>> hidden;
   return *hidden;
 }
+
+// The longest the window stays unseen behind the first-run opening.
+constexpr base::TimeDelta kStageLimit = base::Seconds(12);
 
 base::DictValue RectDict(const gfx::Rect& rect) {
   base::DictValue d;
@@ -443,6 +448,64 @@ void ZanOverlayWidget::ExecuteBrowserCommand(int command_id) {
 void ZanOverlayWidget::HandleInvarInvoke(uint64_t req_id,
                                          const std::string& method,
                                          const std::string& params_json) {
+  if (method == "onboardingDockShade") {
+    // What the staged scene rests on the Dock is seen through the Dock under
+    // it: a shade of its colour `rgb`, `w` wide about `cx` across the display.
+    auto params = base::JSONReader::ReadDict(params_json, base::JSON_PARSE_RFC);
+    const int w = params ? params->FindInt("w").value_or(0) : 0;
+    if (stage_ && stage_dock_ > 0 && w > 0) {
+      SetUnderDockShadePlatform(
+          stage_screen_bounds_.x() + params->FindInt("cx").value_or(0) - w / 2,
+          stage_screen_bounds_.bottom() - stage_dock_, w, stage_dock_,
+          params->FindInt("rgb").value_or(0),
+          params->FindInt("a").value_or(0) / 100.0);
+    }
+    if (req_id != 0 && invar_surface_id_ > 0 && OverlayLoader()->is_loaded())
+      OverlayLoader()->invoke_reply()(invar_surface_id_, req_id, true, "true",
+                                      4);
+    return;
+  }
+  if (method == "onboardingGlass") {
+    // The staged scene's ground is glass: what is behind the overlay is seen
+    // through glass within the window as it is drawn now, `w` by `h` with
+    // corners `r`, `dx`, `dy` from the middle of the display.
+    auto params = base::JSONReader::ReadDict(params_json, base::JSON_PARSE_RFC);
+    const int w = params ? params->FindInt("w").value_or(0) : 0;
+    const int h = params ? params->FindInt("h").value_or(0) : 0;
+    if (stage_ && widget_ && w > 0 && h > 0) {
+      SetWindowGlassRegionPlatform(
+          widget_.get(),
+          (stage_screen_bounds_.width() - w) / 2 +
+              params->FindInt("dx").value_or(0),
+          (stage_screen_bounds_.height() - h) / 2 +
+              params->FindInt("dy").value_or(0),
+          w, h, params->FindInt("r").value_or(0),
+          params->FindBool("dark").value_or(false),
+          params->FindInt("a").value_or(100) / 100.0);
+    }
+    if (req_id != 0 && invar_surface_id_ > 0 && OverlayLoader()->is_loaded())
+      OverlayLoader()->invoke_reply()(invar_surface_id_, req_id, true, "true",
+                                      4);
+    return;
+  }
+  if (method == "onboardingStage") {
+    // With a size: the opening is over, and the overlay becomes a window of
+    // that size in the middle of the display, `dx`, `dy` from there once it has
+    // been dragged. Without: the stage ends.
+    auto params = base::JSONReader::ReadDict(params_json, base::JSON_PARSE_RFC);
+    const int w = params ? params->FindInt("w").value_or(0) : 0;
+    const int h = params ? params->FindInt("h").value_or(0) : 0;
+    if (w > 0 && h > 0)
+      StageCard(gfx::Size(w, h),
+                gfx::Vector2d(params->FindInt("dx").value_or(0),
+                              params->FindInt("dy").value_or(0)));
+    else
+      EndStage();
+    if (req_id != 0 && invar_surface_id_ > 0 && OverlayLoader()->is_loaded())
+      OverlayLoader()->invoke_reply()(invar_surface_id_, req_id, true, "true",
+                                      4);
+    return;
+  }
   if (method == "overlayClose") {
     base::WeakPtr<ZanOverlayWidget> weak_self = weak_factory_.GetWeakPtr();
     const auto caller = surface();
@@ -958,7 +1021,95 @@ bool ZanOverlayWidget::ShowFromHost(const std::string& intent,
     }
   }
   request.Set("targetWindowId", window_id_);
+  EndStage();
   return Show(std::move(request));
+}
+
+bool ZanOverlayWidget::ShowWelcome() {
+  views::Widget* browser_widget = GetBrowserWidget();
+  if (!browser_widget)
+    return false;
+  EndStage();
+  base::DictValue request;
+  request.Set("kind", "cmdk");
+  request.Set("intent", "welcome");
+  request.Set("scope", "all");
+  request.Set("targetWindowId", window_id_);
+#if BUILDFLAG(IS_MAC)
+  if (!browser_widget->IsFullscreen()) {
+    const display::Display stage_display =
+        display::Screen::Get()->GetDisplayNearestWindow(
+            browser_widget->GetNativeWindow());
+    stage_screen_bounds_ = stage_display.bounds();
+    // A Dock shown along the display's foot: the scene rests on it. The
+    // anchor's y says how far up from the display's foot the Dock's room
+    // reaches (0: no Dock there).
+    stage_dock_ = (std::max)(0, stage_display.bounds().bottom() -
+                                  stage_display.work_area().bottom());
+    request.Set("anchor", RectDict(gfx::Rect(gfx::Point(0, stage_dock_),
+                                             stage_screen_bounds_.size())));
+    stage_ = true;
+  }
+#endif
+  if (!Show(std::move(request))) {
+    stage_ = false;
+    return false;
+  }
+  if (stage_) {
+    SetWindowUnseenPlatform(browser_widget, true);
+    // Over every other window, the menu bar and the Dock, and over the
+    // desktop's warp under it.
+    if (widget_)
+      widget_->SetZOrderLevel(ui::ZOrderLevel::kSecuritySurface);
+    stage_timer_.Start(FROM_HERE, kStageLimit, this,
+                       &ZanOverlayWidget::EndStage);
+  }
+  return true;
+}
+
+void ZanOverlayWidget::StageCard(const gfx::Size& size,
+                                 const gfx::Vector2d& moved) {
+  views::Widget* browser_widget = GetBrowserWidget();
+  if (!stage_ || !browser_widget)
+    return;
+  stage_timer_.Stop();
+  // The overlay keeps the whole display, so the scene never changes hands
+  // between two windows (a translucent window's frame and its picture are not
+  // changed in step). It stops being in front of everything, and takes the
+  // pointer only over the scene's own window in the middle.
+  if (widget_) {
+    widget_->SetZOrderLevel(ui::ZOrderLevel::kNormal);
+    gfx::Rect card(size);
+    card.Offset(
+        stage_screen_bounds_.x() + (stage_screen_bounds_.width() - size.width()) / 2,
+        stage_screen_bounds_.y() + (stage_screen_bounds_.height() - size.height()) / 2);
+    // (the scene's window can be dragged about the display inside the overlay)
+    card.Offset(moved);
+    void* native_view =
+        invar_surface_id_ > 0 && OverlayLoader()->is_loaded()
+            ? OverlayLoader()->native_view()(invar_surface_id_)
+            : nullptr;
+    SetWindowPointerGatePlatform(widget_.get(), native_view, card.x(), card.y(),
+                                 card.width(), card.height());
+  }
+}
+
+void ZanOverlayWidget::EndStage() {
+  if (!stage_)
+    return;
+  stage_ = false;
+  stage_timer_.Stop();
+  SetUnderDockShadePlatform(0, 0, 0, 0, 0, 0.0);
+  if (widget_)
+    widget_->SetZOrderLevel(ui::ZOrderLevel::kNormal);
+  if (widget_) {
+    SetWindowPointerGatePlatform(widget_.get(), nullptr, 0, 0, 0, 0);
+    SetWindowGlassRegionPlatform(widget_.get(), 0, 0, 0, 0, 0, false, 0.0);
+  }
+  if (views::Widget* browser_widget = GetBrowserWidget()) {
+    SetWindowUnseenPlatform(browser_widget, false);
+  }
+  SyncBounds();
 }
 
 bool ZanOverlayWidget::HideHostIntent(const std::string& intent) {
@@ -978,6 +1129,7 @@ bool ZanOverlayWidget::Hide() {
 
 bool ZanOverlayWidget::HideInternal(bool restore_member_focus,
                                     bool externally_hidden) {
+  EndStage();
   const auto revision = root_revision_;
   const bool showing = IsShowing();
   if (!showing && (!externally_hidden || !widget_))
@@ -1286,6 +1438,7 @@ void ZanOverlayWidget::InvalidatePopupSurface() {
 void ZanOverlayWidget::DestroyWidget() {
   floating_boost_profile_id_.clear();
   last_overlay_request_.clear();
+  EndStage();
   InvalidatePopupSurface();
   release_hidden_timer_.Stop();
   UnregisterHiddenWarm();
@@ -1335,10 +1488,11 @@ void ZanOverlayWidget::SyncBounds() {
   widget_->SetBounds(
       popup_owner_.generation
           ? popup_screen_bounds_
-          : (IsFloatingBoost()
-                 ? FloatingBoostBoundsFor(
-                       browser_widget->GetClientAreaBoundsInScreen())
-                 : browser_widget->GetClientAreaBoundsInScreen()));
+          : stage_ ? stage_screen_bounds_
+                   : (IsFloatingBoost()
+                          ? FloatingBoostBoundsFor(
+                                browser_widget->GetClientAreaBoundsInScreen())
+                          : browser_widget->GetClientAreaBoundsInScreen()));
   if (!weak_self || weak_self->widget_.get() != target_widget) {
     return;
   }
@@ -1531,6 +1685,14 @@ void ZanOverlayWidget::HideIfFocusMovedToBrowser(uint64_t revision) {
   if (revision != root_revision_ || !IsShowing() || widget_->IsActive()) {
     return;
   }
+  // First run's window stays until it is done with: the browser window behind
+  // it is unseen, and taking the focus there closes nothing.
+  if (stage_)
+    return;
+  if (const std::string* intent = last_overlay_request_.FindString("intent");
+      intent && *intent == "welcome") {
+    return;
+  }
   if (!ShouldAutoDismissOverlayOnFocusLoss(popup_owner_.generation != 0,
                                            IsFloatingBoost())) {
     return;
@@ -1684,6 +1846,7 @@ void ZanOverlayWidget::OnWidgetDestroying(views::Widget* widget) {
   if (widget == widget_.get()) {
     floating_boost_profile_id_.clear();
     last_overlay_request_.clear();
+    EndStage();
     InvalidatePopupSurface();
     release_hidden_timer_.Stop();
     UnregisterHiddenWarm();

@@ -115,6 +115,12 @@ Rules:
   - Upgrading from ADR-010 (`v0.5.14`, `app-0.5.14`, `current.json`, `ZanUpdateService`, `ZanUpdateTaskMachine`, `UpdateInboxName`) does not block on a running legacy `app-*` browser; it commits `Application\` and `.zan-installed`, removes `current.json` and `updater-status.json`, best-effort removes the retired service/task/inbox (clearing `UpdateInboxName` only once the inbox directory is gone) without failing the install, and sweeps idle owned `app-*` directories (retaining any busy `app-*` in `owned=` for cleanup on the next upgrade or uninstall).
   - `ZanLauncher.exe` strictly launches `<root>\Application\chrome.exe` once `layout=machine-application-v1` is committed. `Uninstall.exe` checks `Application\` and all remaining owned `app-*` directories (including `chrome_crashpad_handler.exe`) before deleting anything, returning `rc=3` with zero mutation if busy, and otherwise removes everything including any legacy service/task/inbox and `updater-status.json` with zero residue.
 - **Consequences**: Machine-wide Restart to Update prompts UAC once per update; `C:\Program Files\Zan\Application\chrome.exe` remains stable across all releases for 1Password, Windows Defender Firewall, and system integrations.
+## ADR-009 — macOS GPU replay reports back to the UI host, and grants 3D pipelines
+
+- **Status**: Proposed · **Date**: 2026-12-20 · **Ref**: `engine/overlay/gpu/ipc/service/zan/zan_gpu_api.h` (`ZanGpuApi2`), `engine/overlay/chrome/browser/ui/zan/zan_remote_api.h` (`ZAN_REMOTE_DEVICE_REPORTS`), `engine/patches/0012-mac-gpu.patch`
+- **Decision**: The GPU-process replay library exports `zan_gpu_v2`: Invar wire v2 with shader, layer, mesh and 3D capabilities (pion-native `gpu` as the 3D backend), plus `take_report`. Each submission's `Done` carries that device report back over Mojo to `libzan_remote.dylib` (`report`), which is how the UI learns what the device supports and that a 3D resource failed. A host that does not pass `ZAN_REMOTE_DEVICE_REPORTS` gets the old wire and capabilities; `zan_gpu_v1` stays.
+- **Why**: Invar's remote host only turns 3D on after the device says it can; without the report channel `ui/gpu3d` never works in the split host (ADR-002).
+- **Consequences**: Shader sources are compiled at run time in the GPU process: MSL must pass `newLibraryWithSource`, which is stricter than offline `xcrun metal`. Windows has no 3D grant yet; a 3D view there shows nothing until an HLSL source and the Windows path are verified.
 
 ## PDR-001 — Headerless Arc-style Peek card + floating right 3-disc rail
 

@@ -71,7 +71,7 @@ class MacGpuContract(unittest.TestCase):
         self.assertNotIn("addScheduledHandler:", SERVICE)
         self.assertIn("!inner->purgeable_", WRITE)
         self.assertIn("if (!provider->GetDevice())", SERVICE)
-        self.assertIn("client->Done(false, false)", PATCH)
+        self.assertIn("client->Done(false, false, std::nullopt)", PATCH)
         self.assertLess(SLOTS.index("slot.write->End(ok)"), SLOTS.index("slot.client->Done(deliver"))
         self.assertEqual(SERVICE.count("newCommandQueue"), 1)
         self.assertNotIn("MTLCreateSystemDefaultDevice", SERVICE)

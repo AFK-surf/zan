@@ -17,6 +17,12 @@ enum {
   ZAN_REMOTE_LITTLE_ZAN = 1u << 7,
   ZAN_REMOTE_TOP_TOOLBAR = 1u << 8,
   ZAN_REMOTE_SPLIT_HEADER = 1u << 9,
+  // Not a surface: the host's GPU service drives `zan_gpu_v2` and returns each
+  // frame's device report through `report`. The UI may then run custom
+  // shaders, layer renders, meshes and 3D passes on the device. Both
+  // libraries of one bundle are built from one revision, so a UI library that
+  // answers ZAN_REMOTE_WITH_REPORTS is paired with a device that grants them.
+  ZAN_REMOTE_DEVICE_REPORTS = 1u << 31,
 };
 
 static const struct {
@@ -61,6 +67,7 @@ enum {
   ZAN_REMOTE_WITH_LAZY_BOOST_CSS = 4,
   ZAN_REMOTE_WITH_OMNIBOX_DELTA = 5,
   ZAN_REMOTE_WITH_SPLIT_HEADER = 6,
+  ZAN_REMOTE_WITH_REPORTS = 7,
 };
 
 typedef struct {
@@ -84,6 +91,10 @@ typedef struct {
   void (*cancel)(int, uint64_t);
   uint64_t (*presented)(ZanRemoteLease);
   ZanDiagApi diagnostics;  // Only at level >= ZAN_REMOTE_WITH_DIAGNOSTICS.
+  // Only at level ZAN_REMOTE_WITH_REPORTS: a device report (at most 8192
+  // bytes), in the order the device gave them. Main thread, never from a
+  // packet callback.
+  void (*report)(const uint8_t* bytes, size_t length);
 } ZanRemoteApi;
 
 #endif

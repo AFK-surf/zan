@@ -380,7 +380,8 @@ class RemoteHost final : public gpu::mojom::ZanFrameClient,
     auto* api = get ? get() : nullptr;
     if (!api || !api->start)
       return nullptr;
-    const int level = api->start(this, Wake, Packet, epoch_, kRemoteSurfaces);
+    const int level = api->start(this, Wake, Packet, epoch_,
+                                 kRemoteSurfaces | ZAN_REMOTE_DEVICE_REPORTS);
     if (level <= 0)
       return nullptr;
     if (level >= ZAN_REMOTE_WITH_DIAGNOSTICS)
@@ -389,6 +390,7 @@ class RemoteHost final : public gpu::mojom::ZanFrameClient,
     lazy_boost_css_ = level >= ZAN_REMOTE_WITH_LAZY_BOOST_CSS;
     omnibox_delta_ = level >= ZAN_REMOTE_WITH_OMNIBOX_DELTA;
     split_header_ = level >= ZAN_REMOTE_WITH_SPLIT_HEADER;
+    reports_ = level >= ZAN_REMOTE_WITH_REPORTS && api->report;
     if (receipts_)
       cc::SetZanFrameObserver(&RemoteHost::Submitted);
     api_ = api;
@@ -1012,9 +1014,15 @@ class RemoteHost final : public gpu::mojom::ZanFrameClient,
     Resolve(reply, success, settling, token);
   }
 
-  void Done(bool success, bool settling) override {
+  void Done(bool success,
+            bool settling,
+            const std::optional<std::vector<uint8_t>>& report) override {
     Reply reply = replies_.current_context();
     replies_.Remove(replies_.current_receiver());
+    // Before the frame's own completion: the UI settles what its operations
+    // came to first, in the order the device reported them.
+    if (reports_ && report && !report->empty())
+      api_->report(report->data(), report->size());
     HandleDone(reply, success, settling);
   }
 
@@ -1164,6 +1172,7 @@ class RemoteHost final : public gpu::mojom::ZanFrameClient,
   bool lazy_boost_css_ = false;
   bool omnibox_delta_ = false;
   bool split_header_ = false;
+  bool reports_ = false;
   bool pacing_settling_ = false;
   bool in_tick_ = false;
   bool wake_pending_ = false;

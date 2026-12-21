@@ -46,7 +46,10 @@ class ZanSubmissions {
     return true;
   }
 
-  bool Finish(const Box& box, auto retire, auto settling) {
+  // `report`: the device's pending report, taken once the buffer has finished
+  // so that it covers this frame's operations. It goes back with every
+  // completion, delivered or not: the UI reads reports in the order taken.
+  bool Finish(const Box& box, auto retire, auto settling, auto report) {
     auto node = slots_.extract(box);
     if (node.empty())
       return false;
@@ -63,7 +66,7 @@ class ZanSubmissions {
       owned_.at(box) = slot.key;
     else if (!ok || !retired)
       Forget(box);
-    slot.client->Done(deliver, deliver && settling(slot.key.surface));
+    slot.client->Done(deliver, deliver && settling(slot.key.surface), report());
     return retired;
   }
 

@@ -433,7 +433,7 @@ PY
     set -euo pipefail
     bash "$ROOT/ui/scripts/build-mac-gpu.sh"
     exports="$(nm -gjU "$GPU")"
-    [[ "$exports" == _zan_gpu_v1 ]] || { echo "Unexpected GPU exports: $exports" >&2; exit 1; }
+    [[ "$exports" == $'_zan_gpu_v1\n_zan_gpu_v2' ]] || { echo "Unexpected GPU exports: $exports" >&2; exit 1; }
     ZAN_MAC_GPU_DEFER_PROBE="$SELF_DIR/mac_gpu_probe" bash "$ROOT/ui/scripts/mac_gpu_test.sh" "$GPU"
   ) >"$SELF_DIR/mac-gpu.out" 2>&1 &
   GPU_PID=$!

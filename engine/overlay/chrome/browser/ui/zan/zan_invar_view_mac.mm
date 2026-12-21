@@ -214,6 +214,220 @@ bool AttachInvarNativeViewPlatform(views::NativeViewHost* host,
   return true;
 }
 
+void SetWindowUnseenPlatform(views::Widget* widget, bool unseen) {
+  NSWindow* window =
+      widget ? widget->GetNativeWindow().GetNativeNSWindow() : nil;
+  // (the widget keeps the opacity it was given: the window's own alpha does
+  // not outlast its being shown)
+  if (widget)
+    widget->SetOpacity(unseen ? 0.f : 1.f);
+  window.ignoresMouseEvents = unseen;
+}
+
+void SetUnderDockShadePlatform(int x,
+                               int y,
+                               int width,
+                               int height,
+                               int rgb,
+                               double alpha) {
+  static NSWindow* shade = nil;
+  if (width <= 0 || height <= 0 || alpha <= 0.0) {
+    [shade orderOut:nil];
+    shade = nil;
+    return;
+  }
+  if (!shade) {
+    shade = [[NSWindow alloc] initWithContentRect:NSZeroRect
+                                        styleMask:NSWindowStyleMaskBorderless
+                                          backing:NSBackingStoreBuffered
+                                            defer:NO];
+    shade.releasedWhenClosed = NO;
+    shade.opaque = NO;
+    shade.hasShadow = NO;
+    shade.backgroundColor = NSColor.clearColor;
+    shade.ignoresMouseEvents = YES;
+    shade.level = kCGDockWindowLevel - 1;
+    shade.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces |
+                               NSWindowCollectionBehaviorStationary |
+                               NSWindowCollectionBehaviorIgnoresCycle;
+    // Whole in the middle, thinning out to nothing at either side.
+    CAGradientLayer* body = [CAGradientLayer layer];
+    NSColor* ink = [NSColor colorWithSRGBRed:((rgb >> 16) & 0xFF) / 255.0
+                                       green:((rgb >> 8) & 0xFF) / 255.0
+                                        blue:(rgb & 0xFF) / 255.0
+                                       alpha:1.0];
+    CGColorRef none = [ink colorWithAlphaComponent:0.0].CGColor;
+    body.colors = @[ (__bridge id)none, (__bridge id)ink.CGColor,
+                     (__bridge id)ink.CGColor, (__bridge id)none ];
+    body.locations = @[ @0.0, @0.16, @0.84, @1.0 ];
+    body.startPoint = CGPointMake(0.0, 0.5);
+    body.endPoint = CGPointMake(1.0, 0.5);
+    body.autoresizingMask = kCALayerWidthSizable | kCALayerHeightSizable;
+    shade.contentView.wantsLayer = YES;
+    body.frame = shade.contentView.layer.bounds;
+    [shade.contentView.layer addSublayer:body];
+  }
+  // (AppKit measures up from the foot of the first screen)
+  const CGFloat top = NSScreen.screens.firstObject.frame.size.height;
+  [shade setFrame:NSMakeRect(x, top - y - height, width, height) display:YES];
+  shade.alphaValue = alpha;
+  [shade orderFront:nil];
+}
+
+namespace {
+NSTimer* g_pointer_gate = nil;
+}  // namespace
+
+void SetWindowPointerGatePlatform(views::Widget* widget,
+                                  void* native_view,
+                                  int x,
+                                  int y,
+                                  int width,
+                                  int height) {
+  [g_pointer_gate invalidate];
+  g_pointer_gate = nil;
+  NSWindow* window =
+      widget ? widget->GetNativeWindow().GetNativeNSWindow() : nil;
+  if (!window)
+    return;
+  if (width <= 0 || height <= 0) {
+    window.ignoresMouseEvents = NO;
+    return;
+  }
+  // (AppKit measures up from the foot of the primary screen)
+  const CGFloat top = NSMaxY(NSScreen.screens.firstObject.frame);
+  const NSRect gate = NSMakeRect(x, top - (y + height), width, height);
+  __weak NSWindow* weak_window = window;
+  __weak NSView* weak_view = (__bridge NSView*)native_view;
+  __block NSPoint last = NSMakePoint(-1, -1);
+  // A window that lets the pointer through hears nothing of it, so where the
+  // pointer is gets read each frame instead of waited for.
+  void (^update)(NSTimer*) = ^(NSTimer* timer) {
+    NSWindow* w = weak_window;
+    if (!w) {
+      [timer invalidate];
+      return;
+    }
+    const NSPoint at = NSEvent.mouseLocation;
+    const bool inside = NSPointInRect(at, gate);
+    // A press that began on either side of the gate ends on that side.
+    if (!NSEvent.pressedMouseButtons)
+      w.ignoresMouseEvents = !inside;
+    NSView* view = weak_view;
+    if (inside || !view || NSEqualPoints(at, last))
+      return;
+    last = at;
+    NSEvent* moved =
+        [NSEvent mouseEventWithType:NSEventTypeMouseMoved
+                           location:[w convertPointFromScreen:at]
+                      modifierFlags:0
+                          timestamp:NSProcessInfo.processInfo.systemUptime
+                       windowNumber:w.windowNumber
+                            context:nil
+                        eventNumber:0
+                         clickCount:0
+                           pressure:0];
+    // (`native_view` holds the view that takes the pointer)
+    NSView* hit = [w.contentView.superview hitTest:moved.locationInWindow];
+    if (hit && [hit isDescendantOf:view]) {
+      // INFRA-WORKAROUND(invar): Invar's remote input view drops every move
+      // while its window ignores mouse events, and has no way to say "let
+      // presses through here but keep telling me where the pointer is". Until
+      // Invar has a pointer-through region for a window (or reports the
+      // pointer's place on the screen), the window takes the pointer for the
+      // length of this one call.
+      const BOOL through = w.ignoresMouseEvents;
+      w.ignoresMouseEvents = NO;
+      [hit mouseMoved:moved];
+      w.ignoresMouseEvents = through;
+    }
+  };
+  g_pointer_gate = [NSTimer timerWithTimeInterval:1.0 / 60.0
+                                          repeats:YES
+                                            block:update];
+  [NSRunLoop.mainRunLoop addTimer:g_pointer_gate forMode:NSRunLoopCommonModes];
+  update(g_pointer_gate);
+}
+
+void SetWindowGlassRegionPlatform(views::Widget* widget,
+                                  int x,
+                                  int y,
+                                  int width,
+                                  int height,
+                                  int radius,
+                                  bool dark,
+                                  double alpha) {
+  static NSString* const kGlassId = @"zan-glass-region";
+  NSWindow* window =
+      widget ? widget->GetNativeWindow().GetNativeNSWindow() : nil;
+  NSView* content = window.contentView;
+  if (!content)
+    return;
+  NSView* glass = nil;
+  for (NSView* v in content.subviews) {
+    if ([v.identifier isEqualToString:kGlassId]) {
+      glass = v;
+      break;
+    }
+  }
+  if (width <= 0 || height <= 0) {
+    [glass removeFromSuperview];
+    return;
+  }
+  // The system's glass where it has it (macOS 26; reached by name, the
+  // build's SDK may be older), its frosted material before that. Either way
+  // under everything the window draws, so the pointer never finds it.
+  Class system_glass = NSClassFromString(@"NSGlassEffectView");
+  if (!glass) {
+    if (system_glass) {
+      glass = [[system_glass alloc] initWithFrame:NSZeroRect];
+      // (NSGlassEffectViewStyleRegular: it blurs what is behind it)
+      [glass setValue:@0 forKey:@"style"];
+    } else {
+      NSVisualEffectView* frost =
+          [[NSVisualEffectView alloc] initWithFrame:NSZeroRect];
+      frost.blendingMode = NSVisualEffectBlendingModeBehindWindow;
+      frost.material = NSVisualEffectMaterialPopover;
+      frost.state = NSVisualEffectStateActive;
+      glass = frost;
+    }
+    glass.identifier = kGlassId;
+    glass.autoresizingMask = NSViewNotSizable;
+    [content addSubview:glass positioned:NSWindowBelow relativeTo:nil];
+  }
+  // (as the scene over it is drawn, whatever the system is)
+  NSAppearanceName look = dark ? NSAppearanceNameDarkAqua : NSAppearanceNameAqua;
+  if (![glass.appearance.name isEqualToString:look])
+    glass.appearance = [NSAppearance appearanceNamed:look];
+  glass.alphaValue = std::clamp(alpha, 0.0, 1.0);
+  const CGFloat r = std::max(radius, 0);
+  if (system_glass) {
+    [glass setValue:@(r) forKey:@"cornerRadius"];
+  } else {
+    NSVisualEffectView* frost = (NSVisualEffectView*)glass;
+    const CGFloat side = 2 * r + 1;
+    if (!frost.maskImage || frost.maskImage.size.width != side) {
+      NSImage* mask = [NSImage imageWithSize:NSMakeSize(side, side)
+                                     flipped:NO
+                              drawingHandler:^BOOL(NSRect rect) {
+                                [NSColor.blackColor set];
+                                [[NSBezierPath bezierPathWithRoundedRect:rect
+                                                                 xRadius:r
+                                                                 yRadius:r] fill];
+                                return YES;
+                              }];
+      mask.capInsets = NSEdgeInsetsMake(r, r, r, r);
+      mask.resizingMode = NSImageResizingModeStretch;
+      frost.maskImage = mask;
+    }
+  }
+  [CATransaction begin];
+  [CATransaction setDisableActions:YES];
+  glass.frame = NSMakeRect(x, content.bounds.size.height - y - height, width,
+                           height);
+  [CATransaction commit];
+}
+
 void SyncInvarNativeViewBoundsPlatform(views::NativeViewHost* /*host*/,
                                        void* native_view,
                                        int flyout_top_radius_dip,
