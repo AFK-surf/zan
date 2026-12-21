@@ -574,6 +574,32 @@ m_win = re.search(r"(?m)^  native-ui-win:\n(?P<body>(?:(?:    .*|)\n)+?)(?=^  [a
 if not m_win or "if: needs.changes.outputs.ui == 'true'" not in m_win.group("body"):
     sys.exit("ci.yml native-ui-win must keep if: needs.changes.outputs.ui == 'true'")
 
+if ("    if: " + off_expr + " && github.event_name != 'pull_request'\n" not in m_win["body"]
+        or "python -X utf8 ui/scripts/run_win_ci.py --windows-only\n" not in m_win["body"]):
+    sys.exit("Windows-only selection requires the full Linux offline suite on the same UI changes")
+
+for slot, native in (("win", m_win), ("macos", m_mac)):
+    body = native["body"]
+    tc = slot.upper() + "_TC_ID"
+    prefix = ("zan-" + slot + "-reach-v1-${{ env." + tc + " }}-"
+              "${{ steps.deps.outputs.pion_rev }}-${{ steps.deps.outputs.invar_rev }}-"
+              "${{ hashFiles('ui/deps.env', 'ui/packages/shell_ui/pion.lock', 'ui/packages/zan_shell/pion.lock') }}-")
+    steps = body.split("\n      - name: ")
+    restore, = [step for step in steps if "id: reach\n" in step]
+    save, = [step for step in steps if "id: reach-save\n" in step]
+    if ("uses: actions/cache/restore@v4" not in restore
+            or re.findall(r"(?m)^          key: (.+)$", restore) != [prefix + "${{ github.sha }}"]
+            or re.findall(r"(?m)^          restore-keys: (.+)$", restore) != ["|"]
+            or re.findall(r"(?m)^          restore-keys: \|\n((?:           .*(?:\n|$))+)", restore)
+            != ["            " + prefix + "\n"]
+            or not body.index(tc + "=") < body.index("id: reach\n") < body.index("ZAN_REACH_DIR:") < body.index("id: reach-save")
+            or "if: github.ref == 'refs/heads/main' && steps.reach.outputs.cache-hit != 'true' && github.event_name == 'push'\n" not in save
+            or "uses: actions/cache/save@v4" not in save
+            or "key: ${{ steps.reach.outputs.cache-primary-key }}" not in save
+            or "steps.reach-save.outcome == 'success'" not in body
+            or '"zan-' + slot + '-reach-v1-${' + tc + '}-"' not in body):
+        sys.exit(f"{slot}: reach snapshots must stay within one toolchain and lock set, saved only on main pushes")
+
 if "      leak_long: ${{ steps.filter.outputs.leak_long }}\n" not in text:
     sys.exit("ci.yml changes job must output leak_long from the classifier step")
 if "          ZAN_LEAK_LONG: ${{ needs.changes.outputs.leak_long == 'true' && '1' || '0' }}\n" not in m_mac.group("body"):

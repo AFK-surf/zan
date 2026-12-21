@@ -2,6 +2,7 @@
 import ast
 import io
 import hashlib
+import json
 import os
 from pathlib import Path
 import re
@@ -19,6 +20,7 @@ if str(SCRIPTS) not in sys.path:
     sys.path.insert(0, str(SCRIPTS))
 
 import check_contrast_workarounds
+import pion_reach_cache
 import run_win_ci
 import run_win_tests
 import updater_wire_parity_test
@@ -179,6 +181,91 @@ class NativeCI(unittest.TestCase):
         )
         self.assertNotEqual(proc.returncode, 0)
         self.assertIn("Invalid ZAN_WIN_TEST_WORKERS", proc.stderr)
+
+    def test_windows_discovery(self):
+        cpp = self.root / "new_test.cc"
+        cpp.write_text('#include "middle.h"\n', encoding="utf-8")
+        (self.root / "middle.h").write_text('#include "inner.hpp"\n', encoding="utf-8")
+        inner = self.root / "inner.hpp"
+        inner.write_text('#include "middle.h"\n', encoding="utf-8")
+        self.assertFalse(run_win_tests.needs_windows(str(cpp)))
+        inner.write_text("#ifdef _WIN32\n#endif\n", encoding="utf-8")
+        self.assertTrue(run_win_tests.needs_windows(str(cpp)))
+        py = self.root / "new_test.py"
+        for source in ('if sys.platform == "win32": pass', '#if BUILDFLAG(IS_WIN)', '#include "middle.h"'):
+            py.write_text(source, encoding="utf-8")
+            self.assertTrue(run_win_tests.needs_windows(str(py)), source)
+        py.write_text('if sys.platform == "darwin": pass', encoding="utf-8")
+        self.assertFalse(run_win_tests.needs_windows(str(py)))
+
+    def test_windows_only_forwarding(self):
+        for enabled in (False, True):
+            args = ["--windows-only"] if enabled else []
+            with mock.patch.object(sys, "argv", ["run_win_ci.py", *args]), \
+                    mock.patch.object(run_win_ci, "run_win_ci") as launch, \
+                    mock.patch.object(run_win_ci, "_run_step", return_value=(0, "")) as step:
+                run_win_ci.main()
+                run_win_ci.run_lane_b(launch.call_args.args[0], python_exe="python")
+                self.assertEqual(step.call_args.args[0], ["python", "ui/scripts/run_win_tests.py", *args])
+
+    def test_windows_reach_inventory(self):
+        for browser in (True, False):
+            env = dict(self._base_win_ci_env(browser_changed=browser), ZAN_REACH_DIR=str(self.root))
+            with mock.patch.object(run_win_ci, "_run_step", return_value=(0, "")) as step:
+                run_win_ci.run_lane_a(env, cwd=str(self.root), python_exe="python")
+            first, second = step.call_args_list[:2]
+            self.assertEqual(first.args[0], ["python", "ui/scripts/pion_reach_cache.py", "mock-pionc", "shell_ui"])
+            self.assertNotIn("ZAN_RUNTIME_INVENTORY_OUT", first.kwargs["env"])
+            self.assertEqual(second.args[0], ["mock-pionc", "test", "ui/packages/zan_shell"])
+            if browser:
+                self.assertEqual(second.kwargs["env"]["ZAN_RUNTIME_INVENTORY_OUT"], env["INVENTORY"])
+            else:
+                self.assertNotIn("ZAN_RUNTIME_INVENTORY_OUT", second.kwargs["env"])
+
+    def test_reach_baselines_and_publication(self):
+        package = "zan_shell"
+        baseline = self.root / "zan_shell.json"
+        entry = {"package": package, "stable_id": package, "env_fp": "a" * 64,
+                 "tests": [{"name": "example", "fp": "b" * 64}]}
+        snapshot = {"format": "reach-snap-v1", "hash_mode": "noline-v1", "verified": True, "packages": [entry]}
+        good = json.dumps(snapshot)
+        passed = {"ok": True, "packages": [package], "total": 1, "passed": 1, "failed": 0}
+        selection = {"package": package, "selected": 0, "candidates": 1, "skipped": 1, "fallback_reason": None}
+        skipped = dict(passed, total=0, passed=0, selection={"mode": "affected", "packages": [selection]})
+
+        def check(source, affected, *, inventory="", report=passed, rc=0, output=good, success=True):
+            baseline.unlink(missing_ok=True)
+            if source is not None:
+                baseline.write_text(source, encoding="utf-8")
+
+            def compile_tests(cmd, **kwargs):
+                self.assertEqual("--affected-from" in cmd, affected)
+                if affected:
+                    self.assertEqual(cmd[cmd.index("--affected-from") + 1], str(baseline))
+                Path(cmd[cmd.index("--write-reach") + 1]).write_text(output, encoding="utf-8")
+                return subprocess.CompletedProcess(cmd, rc, json.dumps(report).encode())
+
+            with mock.patch.dict(os.environ, ZAN_RUNTIME_INVENTORY_OUT=inventory), \
+                    mock.patch.object(subprocess, "run", side_effect=compile_tests), \
+                    mock.patch("sys.stdout"), mock.patch("sys.stderr"):
+                result = pion_reach_cache.run("pionc", package, self.root)
+            self.assertEqual(result == 0, success)
+            self.assertEqual(baseline.read_text(encoding="utf-8") if baseline.exists() else None,
+                             good if success else source)
+
+        for invalid in (None, "{", "null", good.replace(package, "other"), good.replace("snap-v1", "snap-v2"),
+                        json.dumps(dict(snapshot, verified=False)), json.dumps(dict(snapshot, packages=[]))):
+            check(invalid, False)
+        check(good, True, report=skipped)
+        check(good, False, inventory="inventory.tsv")
+        check(good, True, report=dict(passed, selection={"mode": "affected", "packages": [
+            dict(selection, fallback_reason="env_changed", selected=1, skipped=0)]}))
+        check(None, False, rc=1, success=False)
+        check(None, False, report=dict(passed, failed=1), success=False)
+        check(None, False, report=dict(passed, ok=False), success=False)
+        check(None, False, output="", success=False)
+        check(None, False, output=good.replace(package, "other"), success=False)
+        check(good, True, report=passed, success=False)
 
     def _base_win_ci_env(self, *, browser_changed: bool = True):
         inv = self.root / "inventory.tsv"
