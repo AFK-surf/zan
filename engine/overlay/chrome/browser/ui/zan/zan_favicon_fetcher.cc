@@ -1,6 +1,7 @@
 #include "chrome/browser/ui/zan/zan_favicon_fetcher.h"
 
 #include <array>
+#include <unordered_set>
 #include <utility>
 
 #include "base/containers/span.h"
@@ -10,6 +11,7 @@
 #include "base/task/thread_pool.h"
 #include "base/time/time.h"
 #include "chrome/browser/favicon/favicon_service_factory.h"
+#include "chrome/browser/ui/zan/zan_favicon_disk_cache.h"
 #include "chrome/browser/ui/zan/zan_tab_meta.h"
 #include "components/favicon/core/favicon_service.h"
 #include "components/favicon_base/favicon_types.h"
@@ -38,11 +40,11 @@
 namespace zan {
 namespace {
 
-constexpr base::TimeDelta kTimeout = base::Seconds(8);
+constexpr base::TimeDelta kTimeout = base::Seconds(4);
 constexpr uint64_t kMaxDecodedBytes = 4 * 1024 * 1024;
 constexpr size_t kMaxHtmlAttempts = 3, kMaxOverflowRemote = 256;
 constexpr base::TaskTraits kPoolTraits = {
-    base::TaskPriority::BEST_EFFORT, base::TaskShutdownBehavior::CONTINUE_ON_SHUTDOWN};
+    base::TaskPriority::USER_VISIBLE, base::TaskShutdownBehavior::CONTINUE_ON_SHUTDOWN};
 
 SkBitmap DecodeAndResizeLocalOnPool(scoped_refptr<base::RefCountedMemory> data) {
   if (!data || data->size() == 0) return SkBitmap();
@@ -85,13 +87,112 @@ void ZanFaviconFetcher::EnqueueRemoteJob(std::string scope, std::string hk, GURL
   pending_queue_.push_back(std::move(job));
 }
 void ZanFaviconFetcher::Request(Profile* profile, const std::string& scope, const GURL& page_url, bool allow_remote) {
-  if (!profile || profile->IsOffTheRecord() || profile->IsGuestSession() || scope.empty() || !page_url.is_valid()) return;
+  if (!profile || !profile->IsRegularProfile() || scope.empty() || !page_url.is_valid()) return;
   const std::string hk = NormalizeFaviconHostKey(page_url.spec());
   if (hk.empty() || IsFaviconHostCached(scope, hk)) return;
   BindProfile(profile, scope);
   if (page_url.SchemeIs("chrome-extension")) { RequestExtensionFaviconAsync(profile, scope, hk, on_icon_pushed_); return; }
   if (!page_url.SchemeIsHTTPOrHTTPS() || !tracker_.TryStart(hk, allow_remote, allow_remote ? page_url.spec() : std::string(), NowMs())) return;
   QueryLocalFavicon(scope, hk, page_url, page_url, false, allow_remote);
+}
+
+void ZanFaviconFetcher::RequestBatch(Profile* profile,
+                                     const std::string& scope,
+                                     std::vector<PrefetchTarget> targets) {
+  if (!profile || !profile->IsRegularProfile() || scope.empty() ||
+      targets.empty()) {
+    return;
+  }
+  BindProfile(profile, scope);
+  std::vector<PendingDiskTarget> http_targets;
+  std::vector<std::string> host_keys;
+  std::unordered_map<std::string, size_t> index_by_host;
+  http_targets.reserve(targets.size());
+  host_keys.reserve(targets.size());
+
+  for (auto& target : targets) {
+    if (!target.url.is_valid()) {
+      continue;
+    }
+    const std::string hk = NormalizeFaviconHostKey(target.url.spec());
+    if (hk.empty() || IsFaviconHostCached(scope, hk)) {
+      continue;
+    }
+    if (target.url.SchemeIs("chrome-extension")) {
+      RequestExtensionFaviconAsync(profile, scope, hk, on_icon_pushed_);
+      continue;
+    }
+    if (!target.url.SchemeIsHTTPOrHTTPS()) {
+      continue;
+    }
+    if (auto it = index_by_host.find(hk); it != index_by_host.end()) {
+      if (target.allow_remote && !http_targets[it->second].allow_remote) {
+        http_targets[it->second].allow_remote = true;
+        http_targets[it->second].page_url = std::move(target.url);
+      }
+      continue;
+    }
+    index_by_host.emplace(hk, http_targets.size());
+    host_keys.push_back(hk);
+    http_targets.push_back(
+        PendingDiskTarget{hk, std::move(target.url), target.allow_remote});
+  }
+  if (http_targets.empty()) {
+    return;
+  }
+  ZanFaviconDiskCache::GetInstance()->ReadBatchAsync(
+      scope, std::move(host_keys),
+      base::BindOnce(&ZanFaviconFetcher::OnDiskBatchLoaded,
+                     weak_factory_.GetWeakPtr(), scope,
+                     std::move(http_targets)));
+}
+
+void ZanFaviconFetcher::OnDiskBatchLoaded(
+    std::string scope,
+    std::vector<PendingDiskTarget> targets,
+    std::vector<DiskFaviconBatchEntry> loaded) {
+  if (!profile_ || scope != scope_) {
+    return;
+  }
+  std::unordered_set<std::string> full_res_hits;
+  std::unordered_set<std::string> any_disk_hits;
+  full_res_hits.reserve(loaded.size());
+  any_disk_hits.reserve(loaded.size());
+  bool any_pushed = false;
+  for (const auto& entry : loaded) {
+    if (PushPreEncodedFaviconPngIfChanged(scope, entry.host_key,
+                                          entry.png_bytes,
+                                          /*overwrite_existing=*/false,
+                                          /*persist_to_disk=*/false)) {
+      any_pushed = true;
+    }
+    any_disk_hits.insert(entry.host_key);
+    if (entry.width >= static_cast<uint32_t>(kMaxFaviconPushDimension) ||
+        entry.height >= static_cast<uint32_t>(kMaxFaviconPushDimension)) {
+      tracker_.MarkSucceeded(entry.host_key);
+      full_res_hits.insert(entry.host_key);
+    }
+  }
+  if (any_pushed && on_icon_pushed_) {
+    on_icon_pushed_.Run();
+  }
+  for (const auto& target : targets) {
+    if (full_res_hits.contains(target.host_key)) {
+      continue;
+    }
+    if (any_disk_hits.contains(target.host_key)) {
+      if (tracker_.TryStart(target.host_key, /*allow_remote=*/false, {},
+                            NowMs())) {
+        QueryLocalFavicon(scope, target.host_key, target.page_url,
+                          target.page_url, false, /*allow_remote=*/false);
+      }
+      continue;
+    }
+    if (IsFaviconHostCached(scope, target.host_key)) {
+      continue;
+    }
+    Request(profile_, scope, target.page_url, target.allow_remote);
+  }
 }
 
 void ZanFaviconFetcher::QueryLocalFavicon(const std::string& scope, const std::string& hk, const GURL& page_url,
@@ -134,8 +235,8 @@ void ZanFaviconFetcher::OnLocalFaviconPrepared(std::string scope, std::string hk
   if (!tried_origin && origin.is_valid() && origin != page_url) { QueryLocalFavicon(scope, hk, page_url, origin, true, allow_remote); return; }
   const std::string upgraded = tracker_.TakePendingRemoteUrl(hk);
   const GURL rpage = !upgraded.empty() ? GURL(upgraded) : page_url, rorig = rpage.DeprecatedGetOriginAsURL();
-  if ((allow_remote || !upgraded.empty()) && !IsFaviconHostCached(scope, hk) && !profile_->IsOffTheRecord() &&
-      !profile_->IsGuestSession() && rorig.is_valid() && rorig.SchemeIsHTTPOrHTTPS()) {
+  if ((allow_remote || !upgraded.empty()) && !IsFaviconHostCached(scope, hk) && profile_->IsRegularProfile() &&
+      rorig.is_valid() && rorig.SchemeIsHTTPOrHTTPS()) {
     if (pending_queue_.size() < kMaxQueuedRemoteFaviconFetches) { EnqueueRemoteJob(std::move(scope), std::move(hk), rpage, rorig); PumpRemoteQueue(); }
     else if (overflow_remote_.size() < kMaxOverflowRemote) overflow_remote_.push_back(DeferredRemote{std::move(scope), std::move(hk), rpage});
     else tracker_.MarkDeferred(hk);
@@ -146,7 +247,7 @@ void ZanFaviconFetcher::OnLocalFaviconPrepared(std::string scope, std::string hk
 void ZanFaviconFetcher::PumpRemoteQueue() {
   while (pending_queue_.size() < kMaxQueuedRemoteFaviconFetches && !overflow_remote_.empty()) {
     DeferredRemote d = std::move(overflow_remote_.front()); overflow_remote_.pop_front();
-    if (!profile_ || profile_->IsOffTheRecord() || profile_->IsGuestSession() || d.scope != scope_ || IsFaviconHostCached(d.scope, d.host_key)) {
+    if (!profile_ || !profile_->IsRegularProfile() || d.scope != scope_ || IsFaviconHostCached(d.scope, d.host_key)) {
       tracker_.MarkSucceeded(d.host_key); continue;
     }
     const GURL orig = d.page_url.DeprecatedGetOriginAsURL();
@@ -155,7 +256,7 @@ void ZanFaviconFetcher::PumpRemoteQueue() {
   }
   while (active_jobs_.size() < kMaxConcurrentRemoteFaviconFetches && !pending_queue_.empty()) {
     auto job = std::move(pending_queue_.front()); pending_queue_.pop_front();
-    if (!profile_ || profile_->IsOffTheRecord() || profile_->IsGuestSession() || job->scope != scope_ || IsFaviconHostCached(job->scope, job->host_key)) {
+    if (!profile_ || !profile_->IsRegularProfile() || job->scope != scope_ || IsFaviconHostCached(job->scope, job->host_key)) {
       tracker_.MarkSucceeded(job->host_key); continue;
     }
     const uint64_t jid = job->id;
@@ -166,7 +267,7 @@ void ZanFaviconFetcher::PumpRemoteQueue() {
 }
 void ZanFaviconFetcher::StartDownload(uint64_t job_id, const GURL& url, bool is_html) {
   auto it = active_jobs_.find(job_id);
-  if (it == active_jobs_.end() || !profile_ || profile_->IsOffTheRecord() || profile_->IsGuestSession()) { FinishRemoteJob(job_id, false); return; }
+  if (it == active_jobs_.end() || !profile_ || !profile_->IsRegularProfile()) { FinishRemoteJob(job_id, false); return; }
   RemoteJob* job = it->second.get();
   if (!IsAllowedRemoteTarget(url, job->origin_url)) { if (is_html) FinishRemoteJob(job_id, false); else TryNextCandidateOrFail(job_id); return; }
   auto* part = profile_->GetDefaultStoragePartition();

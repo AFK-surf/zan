@@ -381,6 +381,7 @@ bool IsMemberBrowser(BrowserWindowInterface* b);
 void UnregisterMemberBrowser(BrowserWindowInterface* b);
 void UnregisterMemberShellPromoter(BrowserWindowInterface* b);
 bool PromoteMemberShellForBrowser(BrowserWindowInterface* b);
+void ForgetFaviconScope(const std::string&) {}
 
 // Verbatim ProfileIdFor from zan_window_group.cc
 """
