@@ -399,7 +399,8 @@ test("Little Zan registers the mounted surface and raises its menu over the rend
       "HTCAPTION", "new LittleZanFrame"]) {
     assert.ok(host.includes(required), required);
   }
-  assert.match(overlay("zan_invar_view_win.cc"), /caption_width \? RGN_DIFF : RGN_AND/);
+  assert.match(squash(overlay("zan_invar_view_win.cc")),
+      /if \(caption_width\) \{[^}]*CombineRgn\(top_half, top_half, clip, RGN_DIFF\)/);
 });
 
 test("Windows Little Zan draws its own window buttons: the whole top row is the bar's", () => {

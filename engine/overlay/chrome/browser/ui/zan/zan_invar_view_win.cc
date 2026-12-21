@@ -90,8 +90,10 @@ void SyncChildFlyoutRegion(HWND child,
                            int clip_top_px = 0,
                            int caption_width = 0,
                            int caption_height = 0) {
-  const int mid_y = px_h / 2;
-  const int tr = std::clamp(top_radius_px, 0, std::min(px_w / 2, mid_y));
+  clip_top_px = std::clamp(clip_top_px, 0, px_h);
+  const int mid_y = clip_top_px + (px_h - clip_top_px) / 2;
+  const int tr = std::clamp(top_radius_px, 0,
+                            (std::min)(px_w / 2, mid_y - clip_top_px));
   const int br = std::clamp(bottom_radius_px, 0, std::min(px_w / 2, px_h - mid_y));
   const uintptr_t key = reinterpret_cast<uintptr_t>(child);
   auto& regions = ChildFlyoutRegions();
@@ -115,7 +117,8 @@ void SyncChildFlyoutRegion(HWND child,
   // top/bottom radii while remaining symmetric across LTR and RTL). A child
   // drawn transparent antialiases its own corners: its region only keeps the
   // pixels they touch (zan_win_flyout_region.h).
-  HRGN top_half = ZanFlyoutRegionHalf(px_w, 0, mid_y, tr, /*is_top=*/1, coverage);
+  HRGN top_half = ZanFlyoutRegionHalf(px_w, clip_top_px, mid_y, tr,
+                                       /*is_top=*/1, coverage);
   HRGN bot_half =
       ZanFlyoutRegionHalf(px_w, mid_y, px_h, br, /*is_top=*/0, coverage);
   if (!top_half || !bot_half) {
@@ -133,17 +136,12 @@ void SyncChildFlyoutRegion(HWND child,
     DeleteObject(top_half);
     return;
   }
-  // One HWND has one region. Intersect the original rounded card so its
-  // bottom corners survive and hiding the bar restores all four corners.
   // Keep the DWM caption controls outside the child even with the menu up.
-  if (clip_top_px > 0 || caption_width) {
-    HRGN clip = caption_width
-                    ? CreateRectRgn(caption_width < 0 ? 0 : px_w - caption_width, 0,
-                                    caption_width < 0 ? -caption_width : px_w,
-                                    caption_height)
-                    : CreateRectRgn(0, clip_top_px, px_w, px_h);
-    const bool ok = clip && CombineRgn(top_half, top_half, clip,
-                                       caption_width ? RGN_DIFF : RGN_AND) != ERROR;
+  if (caption_width) {
+    HRGN clip = CreateRectRgn(caption_width < 0 ? 0 : px_w - caption_width, 0,
+                              caption_width < 0 ? -caption_width : px_w,
+                              caption_height);
+    const bool ok = clip && CombineRgn(top_half, top_half, clip, RGN_DIFF) != ERROR;
     if (clip) {
       DeleteObject(clip);
     }

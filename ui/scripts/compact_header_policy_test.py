@@ -1494,8 +1494,6 @@ auto GetFrameThemeForBrowser(int) { return theme; }
 }
 struct BrowserFrameViewWin {
   bool compact = true;
-  bool empty = false;
-  bool IsZanEmptyPage() const { return empty; }
   bool IsZanCompactTopbarMode() const { return compact; }
   const BrowserFrameViewWin* GetBrowserView() const { return this; }
   int browser() const { return 1; }
@@ -1546,37 +1544,26 @@ int main() {
   zan::theme->stop_count = 2;
   zan::theme->stops[1] = 0xff000000u;
   assert(white_contrast(*sample()) > 18);  // right end, not solid_argb
-  // Translucent Light Paper / Dark Paper / Custom Space + empty_page must
-  // track EvaluateForcedOpaqueCompactBackdropArgb (matching painted pixels).
   {
     const double u = (940 + 40 * 0.5) / 1000.0;
     const double v = (8 + 32 * 0.5) / 800.0;
     zan::theme = zan::MakeFrameThemeSpec(
         0xEC, 0xEA, 0xE4, /*paper=*/true, /*dark=*/false, 0.0, {},
         /*translucent=*/true, 0.39);
-    frame.empty = false;
     assert(*sample() ==
-           zan::EvaluateForcedOpaqueCompactBackdropArgb(*zan::theme, u, v, true, false));
+           zan::EvaluateForcedOpaqueCompactBackdropArgb(*zan::theme, u, v, true));
     assert(white_contrast(*sample()) < 2);
-    frame.empty = true;
-    assert(*sample() ==
-           zan::EvaluateForcedOpaqueCompactBackdropArgb(*zan::theme, u, v, true, true));
     zan::theme = zan::MakeFrameThemeSpec(
         0x19, 0x19, 0x19, /*paper=*/true, /*dark=*/true, 0.0, {},
         /*translucent=*/true, 0.39);
-    frame.empty = false;
     assert(*sample() ==
-           zan::EvaluateForcedOpaqueCompactBackdropArgb(*zan::theme, u, v, true, false));
+           zan::EvaluateForcedOpaqueCompactBackdropArgb(*zan::theme, u, v, true));
     assert(white_contrast(*sample()) > 15);
-    frame.empty = true;
-    assert(*sample() ==
-           zan::EvaluateForcedOpaqueCompactBackdropArgb(*zan::theme, u, v, true, true));
     zan::theme = zan::MakeFrameThemeSpec(
         0x10, 0x20, 0x60, /*paper=*/false, /*dark=*/true, 0.0,
         {0x102060, 0x203080}, /*translucent=*/true, 0.45);
-    frame.empty = false;
     assert(*sample() ==
-           zan::EvaluateForcedOpaqueCompactBackdropArgb(*zan::theme, u, v, true, false));
+           zan::EvaluateForcedOpaqueCompactBackdropArgb(*zan::theme, u, v, true));
   }
   frame.compact = false;
   assert(!sample());
@@ -1590,7 +1577,7 @@ int main() {
 def run_compact_topbar_opaque_and_acrylic_probe(compiler: str, tmp_path: pathlib.Path) -> None:
     """Extracts the real ZanCompactTopbarView::UpdateAppearance/OnPaint and
     PaintZanFrameTheme to prove:
-    1. ZanCompactTopbarView forces translucent=false before card_cutout_.Sync
+    1. ZanCompactTopbarView forces opacity only over web content
        and keeps SetFillsBoundsOpaquely strictly consistent with OnPaint (never
        paints 0 pixels while claiming opaque).
     2. SetZanCompactTopbarRevealed aligns caption_button_container_ bounds and
@@ -2192,18 +2179,36 @@ struct CompactTopbarE2E : BaseView {
 
 int main() {
   for (bool dark : {false, true}) {
-    CompactTopbarE2E bar;
-    auto paper = zan::MakeFrameThemeSpec(235, 235, 235, true, dark, 0, {}, true);
-    bar.UpdateAppearance(0xffebebebu, paper, true);
-    gfx::Canvas empty;
-    bar.OnPaint(&empty);
-    assert(bar.layer_.fills_opaque && bar.card_cutout_.last_theme->empty_card);
-    assert(empty.sk.draws[empty.sk.draw_count - 1].color == (dark ? 0x1affffffu : 0xadffffffu));
-    bar.UpdateAppearance(0xffebebebu, paper, false);
-    gfx::Canvas web;
-    bar.OnPaint(&web);
-    assert(bar.layer_.fills_opaque && !bar.card_cutout_.last_theme->empty_card);
-    assert(web.sk.draw_count + 1 == empty.sk.draw_count);
+    const auto custom = zan::MakeFrameThemeSpec(
+        245, 212, 184, false, dark, 0.35,
+        dark ? std::vector<int>{0x102060, 0x203080}
+             : std::vector<int>{0xffc590, 0xf5d4b8}, true, 0.45);
+    const auto paper = zan::MakeFrameThemeSpec(235, 235, 235, true, dark, 0, {}, true);
+    for (auto theme : {custom, paper}) {
+      CompactTopbarE2E bar;
+      for (bool empty : {true, false, true}) {
+        bar.UpdateAppearance(theme.solid_argb, theme, empty);
+        gfx::Canvas c;
+        bar.OnPaint(&c);
+        assert(bar.layer_.fills_opaque == !empty);
+        assert(bar.card_cutout_.last_theme == bar.theme_);
+        assert(bar.theme_->IsTranslucent() == empty);
+        assert(bar.theme_->translucent_surface_fallback == !empty);
+        if (empty) {
+          assert(*bar.theme_ == theme);
+          assert(c.sk.draw_count == 0 && c.fill_rect_calls == 0);
+        } else {
+          assert(c.sk.draw_count > 0 && c.sk.draws[0].alpha == 1.0f);
+          assert(c.sk.draws[0].color == zan::ResolveForcedOpaqueBackdropBaseArgb(dark));
+        }
+      }
+      theme.translucent = false;
+      bar.UpdateAppearance(theme.solid_argb, theme, true);
+      gfx::Canvas opaque;
+      bar.OnPaint(&opaque);
+      assert(bar.layer_.fills_opaque && bar.card_cutout_.last_theme == theme);
+      assert(opaque.sk.draw_count > 0 && opaque.sk.draws[0].alpha == 1.0f);
+    }
   }
   struct Sample {
     float base_alpha = 0.0f;

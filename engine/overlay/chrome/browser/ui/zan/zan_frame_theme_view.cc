@@ -290,12 +290,6 @@ void PaintZanFrameTheme(gfx::Canvas* canvas,
               ResolveForcedOpaquePaperOverlayAlpha(spec, kIsWindowsFrameTheme)));
           break;
       }
-      if (spec.empty_card) {
-        cc::PaintFlags lift;
-        lift.setStyle(cc::PaintFlags::kFill_Style);
-        lift.setColor(spec.EmptyCardLift());
-        sk_canvas->drawRect(dst_rect, lift);
-      }
       return;
     }
   }
@@ -415,12 +409,6 @@ void PaintZanFrameTheme(gfx::Canvas* canvas,
           &grain_matrix));
       sk_canvas->drawRect(dst_rect, grain_flags);
     }
-  }
-
-  if (spec.empty_card) {
-    cc::PaintFlags lift;
-    lift.setColor(spec.EmptyCardLift());
-    sk_canvas->drawRect(dst_rect, lift);
   }
 }
 
