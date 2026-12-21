@@ -71,7 +71,7 @@ def main() -> int:
         "engine/overlay/ok.cc": "#include <windows.h>\n#include <knownfolders.h>\n#include <shlobj.h>\n",
         "engine/overlay/ok.c": "#include <windows.h>\n#include <d3d11.h>\n#include <dxgi1_6.h>\n",
         "engine/overlay/ok.mm": "#include <windows.h>\n#include <dcomp.h>\n",
-        "engine/overlay/ok.h": "#include <windows.h>\n#include <shobjidl_core.h>\n",
+        "engine/overlay/ok.h": "#define NOMINMAX\n#include <windows.h>\n#include <shobjidl_core.h>\n",
     })
     assert res_ok.returncode == 0, f"expected pass for valid ordering, got: {res_ok.stderr!r}"
 
@@ -284,7 +284,200 @@ def main() -> int:
     })
     assert res_splice_ok.returncode == 0, f"expected pass for line-spliced windows.h first, got: {res_splice_ok.stderr!r}"
 
-    # 9. Real repository passes the standalone Win32 SDK header checker.
+    # 9. <windows.h> headers under engine/overlay/ require NOMINMAX before <windows.h> and zero bare std::min/max.
+    res_hdr_no_nominmax = run_checker({
+        "engine/overlay/win_hdr_bad.h": (
+            "#include <windows.h>\n"
+            "int clamp_x(int a, int b) { return a < b ? a : b; }\n"
+        ),
+    })
+    assert res_hdr_no_nominmax.returncode != 0, "expected failure for <windows.h> header without NOMINMAX"
+    assert "NOMINMAX" in res_hdr_no_nominmax.stderr, res_hdr_no_nominmax.stderr
+
+    res_hdr_bare_minmax = run_checker({
+        "engine/overlay/win_hdr_minmax.h": (
+            "#define NOMINMAX\n"
+            "#include <windows.h>\n"
+            "int f(int a, int b) { return std::min(a, b); }\n"
+        ),
+    })
+    assert res_hdr_bare_minmax.returncode != 0, "expected failure for bare std::min( in <windows.h> header"
+    assert "bare std::min(" in res_hdr_bare_minmax.stderr, res_hdr_bare_minmax.stderr
+    assert "(std::min)" in res_hdr_bare_minmax.stderr, res_hdr_bare_minmax.stderr
+
+    res_hdr_safe = run_checker({
+        "engine/overlay/win_hdr_ok.h": (
+            "// std::min(a, b) in comment is ignored\n"
+            "#ifndef NOMINMAX\n"
+            "#define NOMINMAX\n"
+            "#endif\n"
+            "#include <windows.h>\n"
+            'const char* msg = "std::max(a, b)";\n'
+            "int f(int a, int b) { return (std::min)(a, b) + (std::max)(a, b); }\n"
+        ),
+    })
+    assert res_hdr_safe.returncode == 0, f"expected pass for NOMINMAX + parenthesized std::min/max: {res_hdr_safe.stderr!r}"
+
+    # Preprocessor branch & #undef tracking for NOMINMAX in <windows.h> headers.
+    res_hdr_if0_nominmax = run_checker({
+        "engine/overlay/win_hdr_if0.h": (
+            "#if 0\n"
+            "#define NOMINMAX\n"
+            "#endif\n"
+            "#include <windows.h>\n"
+        ),
+    })
+    assert res_hdr_if0_nominmax.returncode != 0, "expected failure when NOMINMAX is only inside #if 0"
+    assert "NOMINMAX" in res_hdr_if0_nominmax.stderr, res_hdr_if0_nominmax.stderr
+
+    res_hdr_undef_nominmax = run_checker({
+        "engine/overlay/win_hdr_undef.h": (
+            "#define NOMINMAX\n"
+            "#undef NOMINMAX\n"
+            "#include <windows.h>\n"
+        ),
+    })
+    assert res_hdr_undef_nominmax.returncode != 0, "expected failure when NOMINMAX is #undef'd before <windows.h>"
+    assert "NOMINMAX" in res_hdr_undef_nominmax.stderr, res_hdr_undef_nominmax.stderr
+
+    res_hdr_elif_undef_nominmax = run_checker({
+        "engine/overlay/win_hdr_elif_undef.h": (
+            "#define NOMINMAX\n"
+            "#if defined(_WIN32)\n"
+            "#undef NOMINMAX\n"
+            "#elif defined(__APPLE__)\n"
+            "// NOMINMAX stays defined here\n"
+            "#endif\n"
+            "#include <windows.h>\n"
+        ),
+    })
+    assert res_hdr_elif_undef_nominmax.returncode != 0, (
+        "expected failure when #if branch #undef's NOMINMAX before #elif without #else"
+    )
+    assert "NOMINMAX" in res_hdr_elif_undef_nominmax.stderr, res_hdr_elif_undef_nominmax.stderr
+
+    # 10. Diff-scoped bare std::min/max gate (--base) catches newly added bare calls in .h/.hpp and non-NOMINMAX .cc/.cpp,
+    #     while skipping comments, strings, (std::min)/(std::max), and .cc/.cpp where NOMINMAX is active at that line.
+    with tempfile.TemporaryDirectory(prefix="zan_minmax_diff_") as td:
+        td_path = pathlib.Path(td)
+        subprocess.run(["git", "init", "-q"], cwd=td_path, check=True)
+        subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=td_path, check=True)
+        subprocess.run(["git", "config", "user.name", "Test"], cwd=td_path, check=True)
+        ov = td_path / "engine" / "overlay"
+        ov.mkdir(parents=True)
+        (ov / "legacy.h").write_text("int old(int a, int b) { return std::min(a, b); }\n", encoding="utf-8")
+        (ov / "multi_hunk.cc").write_text(
+            "int f(int i) {\n"
+            "  return i;\n"
+            "}\n"
+            "int g(int a, int b) {\n"
+            "  return a + b;\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        subprocess.run(["git", "add", "."], cwd=td_path, check=True)
+        subprocess.run(["git", "commit", "-q", "-m", "base"], cwd=td_path, check=True)
+
+        # Adding safe forms (comment, string, parenthesized, NOMINMAX .cc, #ifndef NOMINMAX .cc) passes.
+        (ov / "safe.hpp").write_text(
+            "// std::min(1, 2)\n"
+            'const char* s = "std::max(1, 2)";\n'
+            "int ok(int a, int b) { return (std::min)(a, b) + (std::max)(a, b); }\n",
+            encoding="utf-8",
+        )
+        (ov / "nominmax.cc").write_text(
+            "#define NOMINMAX\n"
+            "#include <windows.h>\n"
+            "int ok(int a, int b) { return std::max(a, b); }\n",
+            encoding="utf-8",
+        )
+        (ov / "nominmax_line2.cc").write_text(
+            "// File header comment before NOMINMAX (no <windows.h> include)\n"
+            "#ifndef NOMINMAX\n"
+            "#define NOMINMAX\n"
+            "#endif\n"
+            "int ok(int a, int b) { return std::max(a, b); }\n",
+            encoding="utf-8",
+        )
+        subprocess.run(["git", "add", "."], cwd=td_path, check=True)
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            rc_safe = check_win_sdk_headers.main([str(CHECKER), "--base", "HEAD", str(td_path)])
+        assert rc_safe == 0, f"expected pass for safe diff forms, got rc={rc_safe}, stderr={stderr.getvalue()!r}"
+
+        # Adding bare std::max( in a header (even with NOMINMAX), non-NOMINMAX .cpp, conditional/undef NOMINMAX .cc,
+        # <windows.h> header (reported once), or after an added `++ i;` line (`+++ i;` in diff) must fail.
+        (ov / "bad_hdr.h").write_text(
+            "#define NOMINMAX\n"
+            "int bad(int a, int b) { return std::max(a, b); }\n",
+            encoding="utf-8",
+        )
+        (ov / "bad_src.cpp").write_text(
+            "int bad(int a, int b) { return std::min(a, b); }\n",
+            encoding="utf-8",
+        )
+        (ov / "bad_if0_nominmax.cc").write_text(
+            "#if 0\n"
+            "#define NOMINMAX\n"
+            "#endif\n"
+            "int bad(int a, int b) { return std::min(a, b); }\n",
+            encoding="utf-8",
+        )
+        (ov / "bad_nonwin_nominmax.cc").write_text(
+            "#if !defined(_WIN32)\n"
+            "#define NOMINMAX\n"
+            "#endif\n"
+            "int bad(int a, int b) { return std::max(a, b); }\n",
+            encoding="utf-8",
+        )
+        (ov / "bad_undef_nominmax.cc").write_text(
+            "#define NOMINMAX\n"
+            "#undef NOMINMAX\n"
+            "int bad(int a, int b) { return std::min(a, b); }\n",
+            encoding="utf-8",
+        )
+        (ov / "bad_elif_undef_nominmax.cc").write_text(
+            "#define NOMINMAX\n"
+            "#if defined(_WIN32)\n"
+            "#undef NOMINMAX\n"
+            "#elif defined(__APPLE__)\n"
+            "// NOMINMAX stays defined here\n"
+            "#endif\n"
+            "int bad(int a, int b) { return std::min(a, b); }\n",
+            encoding="utf-8",
+        )
+        (ov / "bad_win_hdr.h").write_text(
+            "#define NOMINMAX\n"
+            "#include <windows.h>\n"
+            "int bad(int a, int b) { return std::min(a, b); }\n",
+            encoding="utf-8",
+        )
+        (ov / "multi_hunk.cc").write_text(
+            "int f(int i) {\n"
+            "++ i;\n"
+            "  return i;\n"
+            "}\n"
+            "int g(int a, int b) {\n"
+            "  return std::min(a, b);\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        subprocess.run(["git", "add", "."], cwd=td_path, check=True)
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            rc_bad = check_win_sdk_headers.main([str(CHECKER), "--base", "HEAD", str(td_path)])
+        assert rc_bad != 0, "expected failure for bare std::min/max in diff"
+        err_text = stderr.getvalue()
+        assert "engine/overlay/bad_hdr.h:2: bare std::max(" in err_text, err_text
+        assert "engine/overlay/bad_src.cpp:1: bare std::min(" in err_text, err_text
+        assert "engine/overlay/bad_if0_nominmax.cc:4: bare std::min(" in err_text, err_text
+        assert "engine/overlay/bad_nonwin_nominmax.cc:4: bare std::max(" in err_text, err_text
+        assert "engine/overlay/bad_undef_nominmax.cc:3: bare std::min(" in err_text, err_text
+        assert "engine/overlay/bad_elif_undef_nominmax.cc:7: bare std::min(" in err_text, err_text
+        assert err_text.count("engine/overlay/bad_win_hdr.h:3:") == 1, err_text
+        assert "engine/overlay/multi_hunk.cc:6: bare std::min(" in err_text, err_text
+
+    # 11. Real repository passes the standalone Win32 SDK header & min/max checker.
     res_repo = subprocess.run(
         [sys.executable, str(CHECKER), str(ROOT)],
         capture_output=True,
@@ -292,7 +485,7 @@ def main() -> int:
     )
     assert res_repo.returncode == 0, f"real repo failed Win32 header check: {res_repo.stderr!r}"
 
-    print("CHECK_PR_BUDGET_WIN_SDK_HEADER_GATE_PASS (9/9 cases)")
+    print("CHECK_PR_BUDGET_WIN_SDK_HEADER_GATE_PASS (11/11 cases)")
     return 0
 
 

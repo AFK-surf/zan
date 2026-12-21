@@ -109,7 +109,8 @@ def _read_ready_file(path: str) -> str | None:
         return None
     try:
         with open(path, encoding="utf-8") as f:
-            return f.read().strip()
+            content = f.read().strip()
+            return content or None  # empty file means write not yet committed; retry on next poll
     except OSError:
         return None  # being replaced right now; read again on the next poll
 

@@ -253,9 +253,15 @@ PID_CXX=$!
     fi
   fi
 
-  # 4f. Win32 SDK header ordering: any C/C++/ObjC++ file under engine/overlay/ including a
-  # <windows.h>-dependent Win32 SDK header must include <windows.h> first.
-  python3 "$ROOT/ui/scripts/check_win_sdk_headers.py" "$ROOT"
+  # 4f. Win32 SDK header ordering & <windows.h> min/max macro guard under engine/overlay/:
+  #     - Any C/C++/ObjC++ file including a <windows.h>-dependent Win32 SDK header must include <windows.h> first.
+  #     - Headers including <windows.h> must define NOMINMAX before it and avoid bare std::min(/std::max(.
+  #     - Added/modified lines in .h/.hpp (and non-NOMINMAX .cc/.cpp) must not introduce bare std::min(/std::max(.
+  if [ "$BASE_OK" -eq 1 ]; then
+    python3 "$ROOT/ui/scripts/check_win_sdk_headers.py" --base "$BASE_REF" "$ROOT"
+  else
+    python3 "$ROOT/ui/scripts/check_win_sdk_headers.py" "$ROOT"
+  fi
 
   # 4g. PR commits must not be authored by a bot identity (skip GitHub synthetic merge commits).
   if [ "$BASE_OK" -eq 1 ]; then
