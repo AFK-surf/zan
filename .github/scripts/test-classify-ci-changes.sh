@@ -473,6 +473,26 @@ assert_case "pr-leak-long-newline-path" pull_request "${BASE_SHA}" "" "${HEAD}" 
 HEAD="$(commit_paths $'ui/packages/proto/a\nui/deps.env')"
 assert_case "pr-leak-short-newline-not-listed" pull_request "${BASE_SHA}" "" "${HEAD}" false false true true false
 
+# Exercise the independent Git path, and the classifier's sealed stream.
+gate="${REPO}/ui/scripts/verify-native-ui.sh"
+bash "$gate" --leak-long-not-due "$BASE_SHA" "$HEAD" || fail "short standalone diff"
+if bash "$gate" --leak-long-not-due "$BASE_SHA" "$HEAD_SINGLE"; then fail "long standalone diff"; fi
+stream="$WORK/leak.bin"
+printf 'docs/a.md\0\0' > "$stream"
+sum="$(cksum < "$stream")"
+[[ "$(bash "$gate" --leak-long-from-diff "$stream" "$sum")" == not-due ]] || fail "valid stream"
+reject_stream() {
+  if bash "$gate" --leak-long-from-diff "$stream" "$1"; then fail "accepted $2 stream"; fi
+}
+printf 'docs/b.md\0\0' > "$stream"
+reject_stream "$sum" changed
+for bytes in '' '\0' 'docs/a.md' 'docs/a.md\0' 'docs/a.md\0\0ui/deps.env\0' 'ui/deps.env\0\0'; do
+  printf '%b' "$bytes" > "$stream"
+  reject_stream "$(cksum < "$stream")" "$bytes"
+done
+rm "$stream"
+reject_stream "$sum" missing
+
 # a listed file moved out of the list and changed still counts under the name it had (--no-renames)
 own_tree entry-rename
 mkdir -p "${REPO}/ui/packages/zan_shell/src"
@@ -872,6 +892,15 @@ def arguments(body, start):
         i += 1
     return body[start:i - 1]
 
+# Resolve imports by every possible sys.path suffix once per scan. Keep
+# all matches when different directories contain the same module.
+by_suffix = {}
+for path in tracked:
+    if path.endswith(".py"):
+        parts = path.split("/")
+        for i in range(len(parts)):
+            by_suffix.setdefault("/".join(parts[i:]), set()).add(path)
+
 def modules(path, body):
     """The repository's own modules that a Python file imports, wherever its sys.path may find them."""
     try:
@@ -897,7 +926,7 @@ def modules(path, body):
     found = set()
     for name in filter(None, names):
         for suffix in (name.replace(".", "/") + ".py", name.replace(".", "/") + "/__init__.py"):
-            found |= {p for p in tracked if p == suffix or p.endswith("/" + suffix)}
+            found.update(by_suffix.get(suffix, ()))
     return found
 
 def named(path):
@@ -1645,8 +1674,8 @@ part_judge() { # section 18: integration-required.py
 # 18. integration-required.py judged on toJSON(needs) as Actions hands it over: a due job must succeed, a job not due
 #     must be skipped, and a failed or malformed classification, a cancellation, a due job skipped, a job that ran
 #     although not due, or a needs set out of step with the table each fail it
-python3 - "${JUDGE}" <<'PY'
-import json, os, subprocess, sys
+python3 -I -B - "${JUDGE}" <<'PY'
+import contextlib, io, json, os, runpy, subprocess, sys
 judge = sys.argv[1]
 JOBS = ("updater", "updater-win", "updater-win-sfx", "win-installer-smoke", "native-ui", "native-ui-offline", "native-ui-win", "browser-mac", "browser-win", "patch-cold-check")
 FALSE = dict(updater="false", updater_win="false", updater_win_sfx="false", installer="false", ui="false", ui_win_pr="false", browser="false", leak_long="false",
@@ -1664,11 +1693,21 @@ def needs(outputs=None, changes="success", only_job="", **results):
         n[job] = {"result": results.get(job.replace("-", "_"), "success" if due else "skipped"), "outputs": {}}
     return n
 
-def run(n, event="merge_group", draft="", raw=None):
-    env = {k: v for k, v in os.environ.items() if k != "GITHUB_STEP_SUMMARY"}
-    env.update(NEEDS_JSON=raw if raw is not None else json.dumps(n), EVENT_NAME=event, PR_DRAFT=draft)
-    p = subprocess.run([sys.executable, "-I", "-B", judge], env=env, capture_output=True, text=True)
-    return p.returncode, p.stdout
+# Exercise the actual JSON, environment, report and exit paths on every permutation.
+# Keep process isolation checks at the CLI boundaries, comparing both streams exactly.
+main = runpy.run_path(judge)["main"]
+os.environ.pop("GITHUB_STEP_SUMMARY", None)
+
+def run(n, event="merge_group", draft="", raw=None, cli=False):
+    os.environ.update(NEEDS_JSON=raw if raw is not None else json.dumps(n), EVENT_NAME=event, PR_DRAFT=draft)
+    out, err = io.StringIO(), io.StringIO()
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        rc = main([judge])
+    if cli:
+        p = subprocess.run([sys.executable, "-I", "-B", judge], capture_output=True, text=True)
+        if (p.returncode, p.stdout, p.stderr) != (rc, out.getvalue(), err.getvalue()):
+            sys.exit(f"CLI differs from main for {event}: {p!r}")
+    return rc, out.getvalue()
 
 ALL = {k: "true" for k in FALSE}
 cases = [
@@ -1748,18 +1787,18 @@ cases.extend([
     ("push with only_job", needs(ALL, only_job="native-ui-win"), {"event": "push"}, 1),
     ("unknown event", needs(), {"event": "unknown"}, 1),
 ])
-# each case is a run of the judge of its own: side by side, judged in order
-from concurrent.futures import ThreadPoolExecutor
-with ThreadPoolExecutor(max_workers=max(2, os.cpu_count() or 2)) as pool:
-    results = list(pool.map(lambda case: run(case[1], **case[2]), cases))
-for (label, n, kw, want), (rc, out) in zip(cases, results):
+cli_cases = {"everything due and green", "unknown event", "pull_request with only_job"}
+for label, n, kw, want in cases:
+    rc, out = run(n, **kw, cli=label in cli_cases)
     if rc != want:
         sys.exit(f"integration-required.py ({label}): exit {rc}, want {want}\n{out}")
 for label, raw in (("NEEDS_JSON empty", ""), ("NEEDS_JSON not JSON", "{"), ("NEEDS_JSON a list", "[]")):
-    rc, out = run(None, raw=raw)
+    rc, out = run(None, raw=raw, cli=True)
     if rc != 1:
         sys.exit(f"integration-required.py ({label}): exit {rc}, want 1\n{out}")
-rc, out = run(needs(ALL, updater="failure", native_ui="cancelled"))
+rc, out = run(needs(ALL, updater="failure", native_ui="cancelled"), cli=True)
+if rc != 1:
+    sys.exit(f"multi-failure report exited {rc}, want 1")
 for want in ("FAIL  updater: due, result 'failure'", "FAIL  native-ui: due, result 'cancelled'", "ok    patch-cold-check: success"):
     if want not in out:
         sys.exit(f"integration-required.py report misses {want!r}:\n{out}")
@@ -1772,8 +1811,9 @@ part_main() { # section 19: the main classifier against an Actions stub
 # 19. Exercise the real main classifier with a local Actions API stub and actual Git history.
 check_main() {
   local head="$1"
-  python3 - "${SCRIPT}" "${REPO}" "${BASE_SHA}" "${head}" "$2" <<'PYTEST'
-import json, os, runpy, subprocess, sys, threading
+  local log="$WORK/main.${2//\//_}.log"
+  python3 -I -B - "${SCRIPT}" "${REPO}" "${BASE_SHA}" "${head}" "$2" 2>"$log" <<'PYTEST' || { cat "$log" >&2; return 1; }
+import contextlib, io, json, os, runpy, subprocess, sys, threading
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
@@ -1836,8 +1876,14 @@ scheduled = verified - {"updater"}
 def jobs(names):
     return {"jobs": [dict(name=name, conclusion="success" if name in names else "skipped") for name in writers]}
 
+# Each mode owns its interpreter and HTTP server. The Git fixture is shared. Exercise
+# the shell/CLI boundary on both events, including bypass and fallback paths.
+helper = os.path.join(os.path.dirname(script), "main-ci-reuse.py")
+entry = runpy.run_path(helper)
+os.chdir(repo)
+
 def check(label, want, mq=group, recent=(warm,), succeeded=writers, ref="refs/heads/main",
-          event="push", token="fixture", older=()):
+          event="push", token="fixture", older=(), cli=False):
     server.mq = {"workflow_runs": [mq]} if mq else None
     server.main = {"workflow_runs": recent} if recent is not None else None
     server.jobs = {"runs/1/jobs": jobs(succeeded), "runs/3/jobs": jobs(older), "runs/2/jobs": jobs([])}
@@ -1847,21 +1893,36 @@ def check(label, want, mq=group, recent=(warm,), succeeded=writers, ref="refs/he
     env = dict(os.environ, GITHUB_API_URL=f"http://127.0.0.1:{server.server_port}", GH_TOKEN=token,
                GITHUB_REF=ref, GITHUB_REPOSITORY="fixture/fixture", GITHUB_SHA=head, HEAD_SHA=head,
                EVENT_NAME=event, PUSH_BEFORE_SHA=base, REPO_DIR=repo, GITHUB_OUTPUT="")
-    output = subprocess.check_output(["bash", script], env=env, text=True, stderr=subprocess.PIPE)
-    active = {k for k, v in (line.split("=") for line in output.splitlines()) if v == "true"}
+    if cli:
+        output = subprocess.check_output(["bash", script], env=env, text=True, stderr=subprocess.PIPE)
+        active = {k for k, v in (line.split("=") for line in output.splitlines()) if v == "true"}
+    else:
+        # These heads select every writer on push, and the four scheduled writers on schedule.
+        # Keep the actual argument parser, HTTP transport, Git ancestry and path checks.
+        groups = scheduled if event == "schedule" else verified
+        sys.argv = [helper, *(["--schedule"] if event == "schedule" else []), head, *sorted(groups)]
+        os.environ.update(env)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            entry["main"]()
+        result = out.getvalue()
+        skipped = set() if result == "run\n" else set(result.split())
+        if not skipped <= full or result != (" ".join(sorted(skipped)) or "run") + "\n":
+            sys.exit(f"{label}: malformed reuse output {result!r}")
+        active = (scheduled if event == "schedule" else full) - skipped
     if active != want:
         sys.exit(f"main {event} {label}: {active}, want {want}")
 
 # the push and scheduled checks in three runs of their own (queue, window, scheduled), side by side
 if mode == "queue":
     for event in ("push", "workflow_dispatch", "schedule"):
-        check(event, set(), recent=[run("push", 0, id=2), run(event)])
+        check(event, set(), recent=[run("push", 0, id=2), run(event)], cli=event == "push")
     for field, value in (("head_sha", base), ("status", "in_progress"), ("event", "push"),
                          ("conclusion", "failure"), ("name", "other workflow"),
                          ("head_branch", "gh-readonly-queue/other/pr-1"), ("head_branch", "main")):
         check(field, full, mq={**group, field: value})
-    check("API error", full, mq=None)
-    check("other branch", full, ref="refs/heads/topic")
+    check("API error", full, mq=None, cli=True)
+    check("other branch", full, ref="refs/heads/topic", cli=True)
 elif mode == "window":
     check("only no-op runs", verified, recent=[run("push", id=2)])
     check("skipped writers", verified, succeeded=[])
@@ -1886,7 +1947,7 @@ elif mode == "window":
         sys.exit("main lookup must stop at 30 job lists on one HTTP connection")
 
     # Raise at the same boundary as the HTTP client's deadline, without a real 20-second stall.
-    reuse = runpy.run_path(os.path.join(os.path.dirname(script), "main-ci-reuse.py"))["reuse"]
+    reuse = entry["reuse"]
     def timeout_api(path):
         if "event=merge_group" in path:
             return {"workflow_runs": [group]}
@@ -1895,25 +1956,24 @@ elif mode == "window":
         if path.startswith("runs/1/"):
             return jobs([linux])
         raise TimeoutError("deadline")
-    os.chdir(repo)
     if reuse(head, False, verified, timeout_api, datetime.now(timezone.utc)) != {"browser", "leak_long", "updater_win_sfx", "ui_win_pr", "updater"}:
         sys.exit("timeout discarded a queue proof or an earlier cache hit")
 elif mode == "scheduled":
     same = [run("schedule", 23, head_sha=head)]
-    check("same SHA", set(), event="schedule", recent=same)
-    check("partial", scheduled - {"ui"}, event="schedule", recent=same, succeeded=[mac, offline, win])
+    check("same SHA", set(), event="schedule", recent=same, cli=True)
+    check("partial", scheduled - {"ui"}, event="schedule", recent=same, succeeded=[mac, offline, win], cli=True)
     check("partial UI", scheduled, event="schedule", recent=same, succeeded=[mac])
     check("unavailable base", scheduled, event="schedule", recent=[run("push", head_sha="0" * 40)])
     check("expired", scheduled, event="schedule", recent=[run("push", 24, head_sha=head)])
     check("API failure", scheduled, event="schedule", recent=None)
-    check("missing token", scheduled, event="schedule", recent=same, token="")
+    check("missing token", scheduled, event="schedule", recent=same, token="", cli=True)
 elif mode.startswith("schedule-"):
     wanted = set(filter(None, mode.split("-")[1:]))
     check(mode, wanted, event="schedule", recent=[run("push", 23)])
     check("expired " + mode, scheduled, event="schedule", recent=[run("push", 24)])
 else:
     check(mode, verified)
-    check(mode + " without queue proof", full, mq=None)
+    check(mode + " without queue proof", full, mq=None, cli=True)
 server.shutdown()
 server.server_close()
 PYTEST
