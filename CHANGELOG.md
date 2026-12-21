@@ -6,6 +6,18 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.5.14] - 2026-12-21
+
+### Added & Improved
+- **Shell motion & sidebar interaction (#986, #985, #984, #981, #977, #971)**: Tightens shell motion curves and durations for a crisper, non-sticky feel across drag, expand, and collapse; fixes clicking the tab close `×` button after an idle hover frame; disables desktop mouse drag-scrolling in the sidebar; aligns 2× favicon padding; paints an opaque Space switcher tooltip on translucent sidebars; keeps Split View drag dwell armed on horizontal card overhang with a wider middle hotzone; and lays the recent downloads peek directly on the sidebar's own ground with no opaque backing block or hard edge.
+- **Closed-tab undo/redo & Retina favicons (#983, #982)**: Records closed tabs in the per-window undo stack with `Cmd/Ctrl+Z` undo and redo support, and materializes lazy 2× `PNGImageSource` representations with Lanczos3 downscaling for sharp Retina/HiDPI favicons.
+- **Library upgrades (#974, #970, #958)**: Renders real Space background effects in Library columns with full tab and folder interactions, adds a Liquid Glass `+` button with an inline placeholder column for creating a new Space, and remembers the last shown Library section per Profile.
+- **Windows 11 frame, popups & shortcuts (#975, #976, #978, #980)**: Restores empty-page card corners, shadows, and compact bar cutouts; keeps DWM captions out of the compact frame and aligns compact header reveal on empty pages; suppresses the DWM frame around overlay popup shadows; and forwards modified clipboard shortcuts to Views in texture views.
+- **macOS updater reliability (#959)**: Prevents `chrome_crashpad_handler` from blocking **Restart to Update** on macOS.
+
+### Engine
+- Rebuilt both `darwin-arm64` (`161.07 MiB`, `0.5.13 → 0.5.14` `.zdelta` `62.38 MiB`, `-61.3%`, built at `f9999834`) and `win32-x64` (`211.30 MiB`, `0.5.13 → 0.5.14` `.zdelta` `42.21 MiB`, `-80.0%`, built at `f9999834`) `0.5.14-m159.0.8154.113` hosts on Chromium Stable `159.0.8154.113` (`d5259508`) hosted on `https://engine.zan.bz`, paired with Pion `77c3b899` and Invar `de9c9031` (0 post-cut engine commits).
+
 ## [0.5.13] - 2026-12-20
 
 ### Added & Improved

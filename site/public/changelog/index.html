@@ -31,6 +31,23 @@
   </header>
 
   <main class="cl-list">
+    <article class="cl-entry" id="v0.5.14">
+      <div class="cl-meta">
+        <span class="cl-ver">v0.5.14</span>
+        <time class="cl-date" datetime="2026-12-21">December 21, 2026</time>
+        <span class="cl-chip">Chromium 159 Stable</span>
+      </div>
+      <h2 class="cl-summary">Crisper shell motion &amp; sidebar interaction, closed-tab undo/redo &amp; Retina favicons, Library upgrades, Win11 frame &amp; popup fixes, macOS Restart to Update fix, rebuilt M159 hosts</h2>
+      <ul class="cl-items">
+        <li><strong>Shell motion &amp; sidebar interaction (#986, #985, #984, #981, #977, #971)</strong>: Tightens shell motion curves and durations for a crisper, non-sticky feel across drag, expand, and collapse; fixes clicking the tab close <code>×</code> button after an idle hover frame; disables desktop mouse drag-scrolling in the sidebar; aligns 2× favicon padding; paints an opaque Space switcher tooltip on translucent sidebars; keeps Split View drag dwell armed on horizontal card overhang with a wider middle hotzone; and lays the recent downloads peek directly on the sidebar’s own ground with no opaque backing block or hard edge.</li>
+        <li><strong>Closed-tab undo/redo &amp; Retina favicons (#983, #982)</strong>: Records closed tabs in the per-window undo stack with <code>Cmd/Ctrl+Z</code> undo and redo support, and materializes lazy 2× <code>PNGImageSource</code> representations with Lanczos3 downscaling for sharp Retina/HiDPI favicons.</li>
+        <li><strong>Library upgrades (#974, #970, #958)</strong>: Renders real Space background effects in Library columns with full tab and folder interactions, adds a Liquid Glass <code>+</code> button with an inline placeholder column for creating a new Space, and remembers the last shown Library section per Profile.</li>
+        <li><strong>Windows 11 frame, popups &amp; shortcuts (#975, #976, #978, #980)</strong>: Restores empty-page card corners, shadows, and compact bar cutouts; keeps DWM captions out of the compact frame and aligns compact header reveal on empty pages; suppresses the DWM frame around overlay popup shadows; and forwards modified clipboard shortcuts to Views in texture views.</li>
+        <li><strong>macOS updater reliability (#959)</strong>: Prevents <code>chrome_crashpad_handler</code> from blocking <strong>Restart to Update</strong> on macOS.</li>
+        <li><strong>Engine</strong>: Rebuilt both <code>darwin-arm64</code> (<code>161.07 MiB</code>, <code>0.5.13 → 0.5.14</code> <code>.zdelta</code> <code>62.38 MiB</code>, <code>-61.3%</code>, built at <code>f9999834</code>) and <code>win32-x64</code> (<code>211.30 MiB</code>, <code>0.5.13 → 0.5.14</code> <code>.zdelta</code> <code>42.21 MiB</code>, <code>-80.0%</code>, built at <code>f9999834</code>) <code>0.5.14-m159.0.8154.113</code> hosts on Chromium Stable <code>159.0.8154.113</code> (<code>d5259508</code>) hosted on <code>https://engine.zan.bz</code>, paired with Pion <code>77c3b899</code> and Invar <code>de9c9031</code> (0 post-cut engine commits).</li>
+      </ul>
+    </article>
+
     <article class="cl-entry" id="v0.5.13">
       <div class="cl-meta">
         <span class="cl-ver">v0.5.13</span>
