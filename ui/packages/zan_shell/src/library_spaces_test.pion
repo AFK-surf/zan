@@ -222,23 +222,67 @@ test "Library Spaces columns: a Space is put in a new place among the Profile in
   })
 }
 
-test "Library Spaces columns: trailing + button opens Create a Space, closes Library, and is hidden in private windows" {
+test "Library Spaces columns: trailing glass + appends inline placeholder without closing Library, hides + until saved/cancelled, and is hidden in private windows" {
   with_zan_test_globals(fn() {
     for dark in [false, true] {
       let calls : Array[String] = []
-      let store = lib_cols_store(if dark { 5809 } else { 5808 }, calls)
+      let rid = signals::ref_new(0L)
+      let store_ref : signals::Ref[Option[SidebarStore]] = signals::ref_new(None)
+      let store = SidebarStore::new(if dark { 5809 } else { 5808 }, fn(m : String, p : String) {
+        if m != "setFrameColor" { calls.push(m + ":" + p) }
+        rid.v += 1L
+        if store_ref.v is Some(s) { s.track_invoke(rid.v, m) }
+      }, fn(_, _, _, _) { () })
+      store_ref.v = Some(store)
+      store.apply_snapshot(lib_cols_snapshot(1280, 240, ""))
       let t = ui::Tester::tree(fn(root : view::View) -> Unit {
         lg::provide_dark(root, Some(dark))
         build_sidebar_view(root, store)
-      }, w=960.0, h=720.0, theme=lg::ui_theme, fanout_limit=64)
+      }, w=1200.0, h=720.0, theme=lg::ui_theme, fanout_limit=64)
       t.draw()
       lib_cols_open(t)
-      fd_audit(t, if dark { "library spaces add dark" } else { "library spaces add light" })
+      let tag = if dark { "dark" } else { "light" }
+      fd_audit(t, "library spaces add " + tag)
+      lg::assert_no_nested_glass(t, label="library spaces add glass " + tag)
+      // Clicking + keeps Library open, appends placeholder column at end, and hides + button.
       calls.clear()
       t.click(view::Role::Button, label="New Space")
       t.run_for(300.0)
-      debug_assert(!store.library_open.get() && zan_create_space_on(store), "clicking + closes Library and opens Create a Space")
-      debug_assert(lib_push_calls(calls) == ["setSidebarPush:{\"extra\":0}"], "push released when Create a Space opens: " + calls.join(","))
+      debug_assert(store.library_open.get() && !zan_create_space_on(store), "clicking + keeps Library open and does not open sidebar Create a Space")
+      debug_assert(t.query(view::Role::Button, label="New Space") is None, "+ button hidden while placeholder is open")
+      let ph = t.get(view::Role::Group, label="New Space Column")
+      let (_, _, pw, ph_h) = ph.rect
+      debug_assert(pw == ZAN_LIB_COL_W && ph_h > 400.0, "placeholder column 240pt wide and full height (\{pw}x\{ph_h})")
+      fd_audit(t, "library spaces placeholder " + tag)
+      // Escape cancels placeholder and restores + button.
+      t.key(ui::key_escape)
+      t.run_for(200.0)
+      debug_assert(store.library_open.get(), "Escape from placeholder keeps Library open")
+      debug_assert(t.query(view::Role::Group, label="New Space Column") is None, "Escape closes placeholder")
+      debug_assert(t.query(view::Role::Button, label="New Space") is Some(_), "+ button restored after cancel")
+      // Reopen placeholder, type name, submit -> sends createSpace; error keeps placeholder, ok closes it & restores +.
+      t.click(view::Role::Button, label="New Space")
+      t.run_for(200.0)
+      t.act(view::Role::TextField, view::Action::SetText("Studio"), label="New Space Name")
+      t.run_for(100.0)
+      calls.clear()
+      t.click(view::Role::Button, label="Save New Space")
+      t.run_for(100.0)
+      debug_assert(calls.contains("createSpace:{\"name\":\"Studio\",\"profileId\":\"Default\"}"), "Save sends createSpace: " + calls.join(","))
+      debug_assert(store.library_open.get() && t.query(view::Role::Button, label="New Space") is None, "+ stays hidden while createSpace is in flight")
+      // Error reply keeps placeholder open with error message.
+      store.handle_invoke_reply(rid.v, false, "\"name_too_long\"")
+      t.run_for(100.0)
+      debug_assert(t.query(view::Role::Group, label="New Space Column") is Some(_) && store.lib_space_create.error.get() != "", "error keeps placeholder open")
+      // Retry and succeed: closes placeholder, keeps Library open, restores + button.
+      calls.clear()
+      t.click(view::Role::Button, label="Save New Space")
+      t.run_for(100.0)
+      store.handle_invoke_reply(rid.v, true, "\"sp-new\"")
+      t.run_for(200.0)
+      debug_assert(store.library_open.get(), "Library stays open after saving new Space")
+      debug_assert(t.query(view::Role::Group, label="New Space Column") is None, "placeholder closes on ok reply")
+      debug_assert(t.query(view::Role::Button, label="New Space") is Some(_), "+ button reappears after save")
       t.dispose()
     }
     // Private window: no + button, and width push excludes it.
