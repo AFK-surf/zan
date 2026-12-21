@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import traceback
 
 from cpp_host_harness import CAS_DIR_ENV, cas_build
 
@@ -78,7 +79,7 @@ def run_lane_a(
     python_exe: str = sys.executable,
     on_pion_done: Callable[[], None] | None = None,
 ) -> tuple[int, str, float]:
-    """Serial Pion test/build + trace + Win32 embed smoke lane (single PION_CACHE_DIR writer), ending with one
+    """Serial Pion steps (single PION_CACHE_DIR writer), then GPU builds alongside Win32 smoke, ending with one
     LANE_A_STEPS line that says how long each step it ran took. Invokes `on_pion_done` once all Pion steps finish
     so `prebuild_updater` can overlap with the non-Pion Win32 embed smoke tail."""
     timings: list[str] = []
@@ -231,118 +232,157 @@ def _run_lane_a(
             chunks.append(out)
         return rc, "".join(chunks), time.monotonic() - started
 
-    # 7. Run all 3 rounds of win_embed_smoke.exe in original order
-    smoke_exec = os.path.join(work_root, smoke_rel)
-    env_r1 = _clean_env(clean_env, set_vars={"INVAR_NO_DCOMP": "1"}, unset_vars=("INVAR_ALLOW_OPAQUE_CLEAR",))
-    rc, out = _timed_step(timings, "smoke_r1", [smoke_exec, dll_rel, "--expect-clear-fail"], env=env_r1, cwd=cwd)
-    chunks.append(out)
-    if rc != 0:
-        return rc, "".join(chunks), time.monotonic() - started
-
-    env_r2 = _clean_env(clean_env, unset_vars=("INVAR_NO_DCOMP", "INVAR_ALLOW_OPAQUE_CLEAR"))
-    rc, out = _timed_step(timings, "smoke_r2", [smoke_exec, dll_rel, "--sidebar-corners", corners_rel], env=env_r2, cwd=cwd)
-    chunks.append(out)
-    if rc != 0:
-        return rc, "".join(chunks), time.monotonic() - started
-
-    env_r3 = _clean_env(clean_env, set_vars={"INVAR_ALLOW_OPAQUE_CLEAR": "1"}, unset_vars=("INVAR_NO_DCOMP",))
-    rc, out = _timed_step(timings, "smoke_r3", [smoke_exec, dll_rel], env=env_r3, cwd=cwd)
-    chunks.append(out)
-    if rc != 0:
-        chunks.append(f"win_embed_smoke failed with RC={rc}\n")
-        if os.path.isfile(cdb_path):
-            _, cdb_out = _timed_step(
-                timings, "cdb",
-                [cdb_path, "-g", "-c", "r; .exr -1; kp; q", smoke_exec, dll_rel],
-                env=env_r3,
-                cwd=cwd,
-            )
-            if cdb_out:
-                chunks.append(cdb_out)
-        return rc, "".join(chunks), time.monotonic() - started
-
-    # 8. Build Windows D3D11 remote GPU replay DLLs (production + test-faults variant)
+    # Only compile during smoke. WARP loads all three DLLs and must run alone.
     gpu_dll_rel = os.path.join("ui", "out", "zan_invar_gpu.dll")
     gpu_test_dll_rel = os.path.join("ui", "out", "zan_invar_gpu_test.dll")
-    rc, out = _timed_step(
-        timings, "gpu_dll",
-        [python_exe, "-B", "ui/scripts/build-win-gpu.py", "--out", gpu_dll_rel],
-        env=clean_env,
-        cwd=cwd,
-    )
-    chunks.append(out)
-    if rc != 0:
-        return rc, "".join(chunks), time.monotonic() - started
-
-    rc, out = _timed_step(
-        timings, "gpu_test_dll",
-        [python_exe, "-B", "ui/scripts/build-win-gpu.py", "--test-faults", "--out", gpu_test_dll_rel],
-        env=clean_env,
-        cwd=cwd,
-    )
-    chunks.append(out)
-    if rc != 0:
-        return rc, "".join(chunks), time.monotonic() - started
-
-    # 9. Compile and run cross-DLL WARP E2E + IV_DEVICE_LOST + COM refcount gate
-    iv_wire_obj_rel = os.path.join("ui", "out", "remote_win_gpu_iv_wire.o")
-    iv_wire_cmd = [
-        cc,
-        "-O2",
-        "-c",
-        "-Iui/deps/invar/packages/host/wire",
-        "ui/deps/invar/packages/host/wire/iv_wire.c",
-        "-o",
-        iv_wire_obj_rel,
-    ]
-    rc, out = _timed_step(timings, "iv_wire.c", iv_wire_cmd, env=clean_env, cwd=cwd)
-    chunks.append(out)
-    if rc != 0:
-        return rc, "".join(chunks), time.monotonic() - started
-
-    cxx = base_env.get("CXX") or cc
     remote_test_rel = os.path.join("ui", "out", "remote_win_gpu_test.exe")
-    remote_test_cmd = [
-        cxx,
-        "-std=c++20",
-        "-O2",
-        "-Wall",
-        "-Wextra",
-        "-Werror",
-        "-Iengine/overlay/gpu/ipc/service/zan",
-        "-Iengine/overlay/chrome/browser/ui/zan",
-        "-Iui/native",
-        "-Iui/deps/invar/packages/host/wire",
-        "ui/scripts/remote_win_gpu_test.cpp",
-        iv_wire_obj_rel,
-        "-ld3d11",
-        "-ldxgi",
-        "-lole32",
-        "-o",
-        remote_test_rel,
-    ]
-    if base_env.get(CAS_DIR_ENV) and os.environ.get(CAS_DIR_ENV) == base_env.get(CAS_DIR_ENV):
-        rt_started = time.monotonic()
-        rc, out, _ = cas_build(
-            remote_test_cmd,
-            os.path.join(work_root, remote_test_rel),
-            work=cwd,
-            run=lambda cmd: _run_step(cmd, env=clean_env, cwd=cwd),
-        )
-        timings.append(f"remote_win_gpu_test.cpp {time.monotonic() - rt_started:.1f}s")
-    else:
-        rc, out = _timed_step(timings, "remote_win_gpu_test.cpp", remote_test_cmd, env=clean_env, cwd=cwd)
-    chunks.append(out)
-    if rc != 0:
-        return rc, "".join(chunks), time.monotonic() - started
 
+    def run_smoke(chunks: list[str], timings: list[str]) -> int:
+        smoke_exec = os.path.join(work_root, smoke_rel)
+        env_r1 = _clean_env(clean_env, set_vars={"INVAR_NO_DCOMP": "1"}, unset_vars=("INVAR_ALLOW_OPAQUE_CLEAR",))
+        rc, out = _timed_step(timings, "smoke_r1", [smoke_exec, dll_rel, "--expect-clear-fail"], env=env_r1, cwd=cwd)
+        chunks.append(out)
+        if rc != 0:
+            return rc
+
+        env_r2 = _clean_env(clean_env, unset_vars=("INVAR_NO_DCOMP", "INVAR_ALLOW_OPAQUE_CLEAR"))
+        rc, out = _timed_step(timings, "smoke_r2", [smoke_exec, dll_rel, "--sidebar-corners", corners_rel], env=env_r2, cwd=cwd)
+        chunks.append(out)
+        if rc != 0:
+            return rc
+
+        env_r3 = _clean_env(clean_env, set_vars={"INVAR_ALLOW_OPAQUE_CLEAR": "1"}, unset_vars=("INVAR_NO_DCOMP",))
+        rc, out = _timed_step(timings, "smoke_r3", [smoke_exec, dll_rel], env=env_r3, cwd=cwd)
+        chunks.append(out)
+        if rc != 0:
+            chunks.append(f"win_embed_smoke failed with RC={rc}\n")
+            if os.path.isfile(cdb_path):
+                try:
+                    _, cdb_out = _timed_step(
+                        timings, "cdb",
+                        [cdb_path, "-g", "-c", "r; .exr -1; kp; q", smoke_exec, dll_rel],
+                        env=env_r3,
+                        cwd=cwd,
+                    )
+                    if cdb_out:
+                        chunks.append(cdb_out)
+                except Exception:
+                    # A diagnostic launch failure must not replace the smoke exit code.
+                    chunks.append(traceback.format_exc())
+        return rc
+
+    def build_gpu(chunks: list[str], timings: list[str]) -> int:
+        rc, out = _timed_step(
+            timings, "gpu_dll",
+            [python_exe, "-B", "ui/scripts/build-win-gpu.py", "--out", gpu_dll_rel],
+            env=clean_env,
+            cwd=cwd,
+        )
+        chunks.append(out)
+        if rc != 0:
+            return rc
+
+        rc, out = _timed_step(
+            timings, "gpu_test_dll",
+            [python_exe, "-B", "ui/scripts/build-win-gpu.py", "--test-faults", "--out", gpu_test_dll_rel],
+            env=clean_env,
+            cwd=cwd,
+        )
+        chunks.append(out)
+        if rc != 0:
+            return rc
+
+        iv_wire_obj_rel = os.path.join("ui", "out", "remote_win_gpu_iv_wire.o")
+        iv_wire_cmd = [
+            cc,
+            "-O2",
+            "-c",
+            "-Iui/deps/invar/packages/host/wire",
+            "ui/deps/invar/packages/host/wire/iv_wire.c",
+            "-o",
+            iv_wire_obj_rel,
+        ]
+        rc, out = _timed_step(timings, "iv_wire.c", iv_wire_cmd, env=clean_env, cwd=cwd)
+        chunks.append(out)
+        if rc != 0:
+            return rc
+
+        cxx = base_env.get("CXX") or cc
+        remote_test_cmd = [
+            cxx,
+            "-std=c++20",
+            "-O2",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-Iengine/overlay/gpu/ipc/service/zan",
+            "-Iengine/overlay/chrome/browser/ui/zan",
+            "-Iui/native",
+            "-Iui/deps/invar/packages/host/wire",
+            "ui/scripts/remote_win_gpu_test.cpp",
+            iv_wire_obj_rel,
+            "-ld3d11",
+            "-ldxgi",
+            "-lole32",
+            "-o",
+            remote_test_rel,
+        ]
+        if base_env.get(CAS_DIR_ENV) and os.environ.get(CAS_DIR_ENV) == base_env.get(CAS_DIR_ENV):
+            rt_started = time.monotonic()
+            rc, out, kind = cas_build(
+                remote_test_cmd,
+                os.path.join(work_root, remote_test_rel),
+                work=cwd,
+                run=lambda cmd: _run_step(cmd, env=clean_env, cwd=cwd),
+            )
+            chunks.append(f"remote_win_gpu_test.cpp cas={kind}\n")
+            timings.append(f"remote_win_gpu_test.cpp {time.monotonic() - rt_started:.1f}s")
+        else:
+            rc, out = _timed_step(timings, "remote_win_gpu_test.cpp", remote_test_cmd, env=clean_env, cwd=cwd)
+        chunks.append(out)
+        return rc
+
+    # Each side owns its output until both finish. Keep partial logs on launch errors.
+    def capture(step: Callable[[list[str], list[str]], int]) -> tuple[int, str, list[str], float]:
+        output: list[str] = []
+        steps: list[str] = []
+        begin = time.monotonic()
+        try:
+            code = step(output, steps)
+        except Exception:
+            output.append(traceback.format_exc())
+            code = 1
+        return code, "".join(output), steps, time.monotonic() - begin
+
+    parallel_start = time.monotonic()
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as worker:
+        build = worker.submit(capture, build_gpu)
+        smoke_rc, smoke_out, smoke_steps, smoke_secs = capture(run_smoke)
+        gpu_rc, gpu_out, gpu_steps, gpu_secs = build.result()
+    parallel_secs = time.monotonic() - parallel_start
+    chunks.append(smoke_out)
+    if smoke_out and not smoke_out.endswith("\n"):
+        chunks.append("\n")
+    chunks.append(gpu_out)
+    timings.extend(smoke_steps)
+    timings.extend(gpu_steps)
+    timings.extend((f"smoke {smoke_secs:.1f}s", f"gpu_build {gpu_secs:.1f}s", f"parallel_wall {parallel_secs:.1f}s"))
+    # Preserve the original failure priority even when the compiler finishes first.
+    if smoke_rc or gpu_rc:
+        chunks.append(f"\nsmoke rc={smoke_rc}, gpu_build rc={gpu_rc}\n")
+        return smoke_rc or gpu_rc, "".join(chunks), time.monotonic() - started
+
+    # Cross-DLL WARP E2E + IV_DEVICE_LOST + COM refcount gate.
     remote_test_exec = os.path.join(work_root, remote_test_rel)
-    rc, out = _timed_step(
-        timings, "remote_win_gpu_test",
-        [remote_test_exec, remote_dll_rel, gpu_dll_rel, gpu_test_dll_rel],
-        env=clean_env,
-        cwd=cwd,
-    )
+    try:
+        rc, out = _timed_step(
+            timings, "remote_win_gpu_test",
+            [remote_test_exec, remote_dll_rel, gpu_dll_rel, gpu_test_dll_rel],
+            env=clean_env,
+            cwd=cwd,
+        )
+    except OSError:
+        rc, out = 1, traceback.format_exc()
     chunks.append(out)
     if rc != 0:
         return rc, "".join(chunks), time.monotonic() - started
