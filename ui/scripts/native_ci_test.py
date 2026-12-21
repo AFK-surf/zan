@@ -342,11 +342,11 @@ class NativeCI(unittest.TestCase):
         self.assertNotIn("INVAR_NO_DCOMP", lane_b_steps[0][1])
         self.assertNotIn("INVAR_ALLOW_OPAQUE_CLEAR", lane_b_steps[0][1])
 
-        # Lane A executed all 14 steps in strict serial order with exact env isolation.
+        # Lane A executed all 15 steps in strict serial order with exact env isolation.
         cmds = [c for c, _ in lane_a_steps]
         envs = [e for _, e in lane_a_steps]
         remote_test_exec = str(self.root / "ui" / "out" / "remote_win_gpu_test.exe")
-        self.assertEqual(len(cmds), 14)
+        self.assertEqual(len(cmds), 15)
         self.assertEqual(cmds[0], ["mock-pionc", "test", "ui/packages/shell_ui"])
         self.assertNotIn("ZAN_RUNTIME_INVENTORY_OUT", envs[0])
         self.assertEqual(cmds[1], ["mock-pionc", "test", "ui/packages/zan_shell"])
@@ -370,8 +370,11 @@ class NativeCI(unittest.TestCase):
         self.assertEqual(cmds[10], ["mock-py", "-B", "ui/scripts/build-win-gpu.py", "--out", os.path.join("ui", "out", "zan_invar_gpu.dll")])
         self.assertEqual(cmds[11], ["mock-py", "-B", "ui/scripts/build-win-gpu.py", "--test-faults", "--out", os.path.join("ui", "out", "zan_invar_gpu_test.dll")])
         self.assertEqual(cmds[12][0], "mock-clang")
-        self.assertIn("ui/scripts/remote_win_gpu_test.cpp", cmds[12])
-        self.assertEqual(cmds[13], [
+        self.assertIn("ui/deps/invar/packages/host/wire/iv_wire.c", cmds[12])
+        self.assertEqual(cmds[13][0], "mock-clang")
+        self.assertIn("ui/scripts/remote_win_gpu_test.cpp", cmds[13])
+        self.assertIn("-Iui/deps/invar/packages/host/wire", cmds[13])
+        self.assertEqual(cmds[14], [
             remote_test_exec,
             os.path.join("ui", "out", "zan_remote.dll"),
             os.path.join("ui", "out", "zan_invar_gpu.dll"),
@@ -386,7 +389,7 @@ class NativeCI(unittest.TestCase):
         self.assertRegex(out, r"LANE_A_STEPS: shell_ui [0-9.]+s, zan_shell [0-9.]+s, dll [0-9.]+s, build_trace [0-9.]+s, "
                               r"remote_dll [0-9.]+s, win_embed_smoke\.c [0-9.]+s, dumpbin [0-9.]+s, smoke_r1 [0-9.]+s, "
                               r"smoke_r2 [0-9.]+s, smoke_r3 [0-9.]+s, gpu_dll [0-9.]+s, gpu_test_dll [0-9.]+s, "
-                              r"remote_win_gpu_test\.cpp [0-9.]+s, remote_win_gpu_test [0-9.]+s\n")
+                              r"iv_wire\.c [0-9.]+s, remote_win_gpu_test\.cpp [0-9.]+s, remote_win_gpu_test [0-9.]+s\n")
 
     def test_run_win_ci_browser_false_skips_inventory_and_trace(self):
         env = self._base_win_ci_env(browser_changed=False)

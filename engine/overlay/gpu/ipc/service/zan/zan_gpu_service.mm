@@ -89,7 +89,9 @@ class Service final : public ZanGpuService,
   void OnContextLost() override {
     weak_.InvalidateWeakPtrs();
     // Only drain on GPU sequence teardown, never on a browser thread.
-    CHECK(slots_.Drain(Retire()));
+    CHECK(slots_.Drain(Retire(), [](Slot& slot) {
+      [slot.buffer waitUntilCompleted];
+    }));
     if (gpu_) {
       CHECK(api_->destroy(gpu_.ExtractAsDangling()));
       queue_ = nil;
@@ -186,7 +188,11 @@ class Service final : public ZanGpuService,
   // sampling. Neither completion nor consumer release is a presentation.
   void Finish(Mailbox box) {
     CHECK(slots_.Finish(
-        box, Retire(),
+        box,
+        [](const Slot& slot) {
+          return slot.buffer.status == MTLCommandBufferStatusCompleted;
+        },
+        Retire(),
         [this](uint32_t surface) { return api_->settling(gpu_, surface); },
         [this] { return TakeReport(); }));
   }

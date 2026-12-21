@@ -21,6 +21,7 @@ namespace {
 struct ZanWinGpu {
   iv_gpu* gpu;
   uint64_t epoch;
+  uint32_t capabilities;
   bool device_lost;
 };
 
@@ -50,6 +51,7 @@ void* win_create(void* device, void* queue, uint64_t epoch) {
   }
   handle->gpu = gpu;
   handle->epoch = epoch;
+  handle->capabilities = d.capabilities;
   handle->device_lost = false;
   return handle;
 }
@@ -71,6 +73,9 @@ bool win_encode(void* handle,
   iv_frame inspected = {};
   inspected.struct_size = sizeof(inspected);
   if (iv_wire_inspect(bytes, length, &inspected) != IV_OK ||
+      inspected.abi_version != IV_WIRE_V1 ||
+      (inspected.capabilities & ~w->capabilities) != 0 ||
+      inspected.backdrop != 0 ||
       inspected.epoch != key.epoch || inspected.surface != key.surface ||
       inspected.slot != key.slot || inspected.generation != key.generation ||
       inspected.serial != key.serial) {
