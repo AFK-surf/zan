@@ -2290,6 +2290,19 @@ int main() {
                      tmp_dir=tmp_path, include_dirs=[ZAN_DIR], cxx=compiler)
     print("COMPACT_TOPBAR_OPAQUE_AND_ACRYLIC_PASS")
 
+    # Verify Windows non-compact LayoutCaptionButtons aligns caption button height
+    # to the 40 DIP native top toolbar (restored: 39 DIP, maximized: 40 DIP).
+    frame_src = patch_source("chrome/browser/ui/views/frame/browser_frame_view_win.cc")
+    lcb_start = frame_src.index("void BrowserFrameViewWin::LayoutCaptionButtons(")
+    lcb_end = frame_src.index("void BrowserFrameViewWin::LayoutClientView(", lcb_start)
+    layout_fn = frame_src[lcb_start:lcb_end]
+    assert "IsNativeTopToolbarActiveForBrowser(" in layout_fn, (
+        "LayoutCaptionButtons must check IsNativeTopToolbarActiveForBrowser"
+    )
+    assert "zan::ComputeTopToolbarCaptionHeight(" in layout_fn, (
+        "LayoutCaptionButtons must align caption height via ComputeTopToolbarCaptionHeight"
+    )
+
 
 def main() -> None:
     compiler = cxx_compiler()

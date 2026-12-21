@@ -5,13 +5,12 @@
 #include <optional>
 #include <string_view>
 
+#include "chrome/browser/ui/zan/zan_frame_spacing.h"
 #include "chrome/browser/ui/zan/zan_invar_abi.h"
 #include "chrome/browser/ui/zan/zan_top_toolbar.h"
 #include "chrome/browser/ui/zan/zan_top_toolbar_policy.h"
 
 namespace zan {
-
-inline constexpr int kTopToolbarHeight = 40;
 
 constexpr bool UseNativeTopToolbar(uint32_t capabilities,
                                    bool vertical,

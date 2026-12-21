@@ -137,7 +137,7 @@ index bda5b2b0ab02d4d4b254bf3ed64e1ccbfbf51b83..c2eb348738b7eaadf2b9970b81683140
    const raw_ptr<WindowsCaptionButton> minimize_button_;
    const raw_ptr<WindowsCaptionButton> maximize_button_;
 diff --git a/chrome/browser/ui/views/frame/browser_frame_view_win.cc b/chrome/browser/ui/views/frame/browser_frame_view_win.cc
-index 8bcc77c6b9a6e0926fa220831cd32773f010d0ae..c34f5950d8b09d5acfd41eadb57db36ed6a1d061 100644
+index 8bcc77c6b9a6e0926fa220831cd32773f010d0ae..bf0096cff018a0f22602154fde04b52fa7841793 100644
 --- a/chrome/browser/ui/views/frame/browser_frame_view_win.cc
 +++ b/chrome/browser/ui/views/frame/browser_frame_view_win.cc
 @@ -23,7 +23,37 @@
@@ -1103,7 +1103,7 @@ index 8bcc77c6b9a6e0926fa220831cd32773f010d0ae..c34f5950d8b09d5acfd41eadb57db36e
  
    // This is the pixel-accurate version of WindowTopY(). Scaling the DIP values
    // here compounds precision error, which exposes unpainted client area. When
-@@ -727,13 +1577,70 @@ void BrowserFrameViewWin::LayoutTitleBar() {
+@@ -727,17 +1577,83 @@ void BrowserFrameViewWin::LayoutTitleBar() {
  void BrowserFrameViewWin::LayoutCaptionButtons() {
    TRACE_EVENT0("views.frame", "BrowserFrameViewWin::LayoutCaptionButtons");
  
@@ -1177,7 +1177,21 @@ index 8bcc77c6b9a6e0926fa220831cd32773f010d0ae..c34f5950d8b09d5acfd41eadb57db36e
    const int height =
        !GetBrowserView()->GetWebAppFrameToolbarPreferredSize().IsEmpty()
            ? (TitlebarHeight(false) - WindowTopY())
-@@ -746,6 +1653,9 @@ void BrowserFrameViewWin::LayoutCaptionButtons() {
+-          : GetFrameHeight();
++          : (zan::IsShellEnabled() && GetBrowserView() &&
++                     GetBrowserView()->ShouldDrawVerticalTabStrip() &&
++                     GetBrowserView()->IsToolbarVisible() &&
++                     zan::IsNativeTopToolbarActiveForBrowser(
++                         GetBrowserView()->browser()) &&
++                     !browser_widget()->IsFullscreen() &&
++                     !GetBrowserView()->IsWindowControlsOverlayEnabled()
++                 ? zan::ComputeTopToolbarCaptionHeight(
++                       GetTopInset(false), WindowTopY(), zan::kTopToolbarHeight)
++                 : GetFrameHeight());
+ 
+   caption_button_container_->SetBounds(width() - preferred_size.width(),
+                                        WindowTopY(), preferred_size.width(),
+@@ -746,6 +1662,9 @@ void BrowserFrameViewWin::LayoutCaptionButtons() {
  
  void BrowserFrameViewWin::LayoutClientView() {
    client_view_bounds_ = GetLocalBounds();

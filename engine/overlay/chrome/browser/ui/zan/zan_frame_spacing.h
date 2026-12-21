@@ -4,6 +4,7 @@
 namespace zan {
 
 inline constexpr int kPageFrameInsetDip = 8;
+inline constexpr int kTopToolbarHeight = 40;
 inline constexpr int kFlyoutWindowInsetDip = kPageFrameInsetDip / 2;
 
 // Zen compact mode's borderless browser window uses a 10 DIP float.
