@@ -43,7 +43,7 @@ struct Region {
   bool ShouldPaintAsActive() const { return true; }
   bool initialized = true;
   Region* GetViewByID(int) { return window.shell ? this : nullptr; }
-  bool GetTabStripView() const { return initialized; }
+  const Region* GetTabStripView() const { return initialized ? this : nullptr; }
   const Region& GetPreferredSize() const { return *this; }
   int uncollapsed_width() const { return 300; }
   int width() const { return window.collapsed ? 0 : 300; }
@@ -58,9 +58,9 @@ struct BrowserView {
   bool browser_widget() const { return browser_widget_; }
   bool IsFullscreen() const { return window.window_full; }
   bool GetIsNormalType() const { return window.type == BrowserWindowInterface::Type::TYPE_NORMAL; }
-  bool Draw() {
+  bool Draw(bool mac_immersive = false) {
     /* TABSTRIP */
-    return !IsFullscreen() && GetIsNormalType() && window.vertical && region.initialized;
+    return (mac_immersive || !IsFullscreen()) && GetIsNormalType() && window.vertical && region.initialized;
   }
 };
 
@@ -268,6 +268,18 @@ int main() {
   BrowserView view;
   window = {};
   window.window_full = true;
+  // On macOS immersive fullscreen, BrowserView::ShouldDrawTabStrip() must stay
+  // true in content/extension fullscreen so ImmersiveModeControllerMac never
+  // reparents vertical_tab_strip_region_view_ into tab_overlay_view_ (which
+  // crashes CHECK(tabstrip_bounds) when exiting video fullscreen via Esc).
+  // Layout hides it via BrowserViewLayoutDelegateImpl::GetTabStripType().
+  for (auto flag : {&window.content_full, &window.pending, &window.extension}) {
+    *flag = true;
+    assert(!view.Draw(/*mac_immersive=*/false));
+    assert(view.Draw(/*mac_immersive=*/true));
+    assert(!zan::CanFloatSidebarInFullscreen(&window));
+    *flag = false;
+  }
   for (auto flag : {&window.extension, &window.app_mode, &window.member, &window.forced}) {
     *flag = true;
     assert(!view.Draw());
@@ -280,5 +292,5 @@ int main() {
   }
   window.type = BrowserWindowInterface::Type::TYPE_POPUP;
   assert(!view.Draw());
-  std::puts("Fullscreen sidebar: docked/collapsed x=3/1/0, zero rail, 5-DIP card, nested DOM, exit/restore and bypass gates passed");
+  std::puts("Fullscreen sidebar: docked/collapsed x=3/1/0, zero rail, 5-DIP card, nested DOM, macOS immersive content-fs, exit/restore and bypass gates passed");
 }

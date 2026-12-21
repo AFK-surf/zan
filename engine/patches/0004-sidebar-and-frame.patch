@@ -103,7 +103,7 @@ index 70eb3d5ac8ebd51ad55ac97076afc61a8798c748..168c2f07d65575e2778a686677e26d94
      ":contents_container_view",
      ":contents_separator",
 diff --git a/chrome/browser/ui/views/frame/browser_view.cc b/chrome/browser/ui/views/frame/browser_view.cc
-index bac0151e6196b9606e0fd5ddd58e67f81aea6662..30366501957a4054a32ebfc7b683820f3d536d99 100644
+index bac0151e6196b9606e0fd5ddd58e67f81aea6662..1682d41520b531d2350b735c32fcb93940a90199 100644
 --- a/chrome/browser/ui/views/frame/browser_view.cc
 +++ b/chrome/browser/ui/views/frame/browser_view.cc
 @@ -2,8 +2,17 @@
@@ -215,9 +215,9 @@ index bac0151e6196b9606e0fd5ddd58e67f81aea6662..30366501957a4054a32ebfc7b683820f
    // tabstrip is currently hidden, e.g. because we're in fullscreen.
 +  if (browser_widget_ && IsFullscreen() && zan::IsShellEnabled() &&
 +      GetIsNormalType() && vertical_tab_strip_region_view_ &&
-+      vertical_tab_strip_region_view_->GetViewByID(zan::kZanShellViewId)) {
-+    return vertical_tab_strip_region_view_->GetTabStripView() &&
-+           zan::CanFloatSidebarInFullscreen(browser_);
++      vertical_tab_strip_region_view_->GetViewByID(zan::kZanShellViewId) &&
++      zan::CanFloatSidebarInFullscreen(browser_)) {
++    return vertical_tab_strip_region_view_->GetTabStripView() != nullptr;
 +  }
    if (!WindowFeatureController::From(browser_)->SupportsWindowFeature(
            WindowFeatureController::WindowFeature::kFeatureTabStrip)) {
