@@ -929,11 +929,108 @@ void TestUpdaterPolicyPathResolutionAndDeltaSavings() {
   assert(v2.updater_exe == "C:\\Program Files\\Zan\\zan-updater.exe");
   assert(v2.relaunch_target == "C:\\Program Files\\Zan\\ZanLauncher.exe");
   assert(zan::IsNewerMachineApp("0.5.11", "0.5.12", "app-0.5.12"));
+  assert(zan::IsNewerMachineApp("0.5.14", "0.5.15", "Application"));
+  assert(zan::IsNewerMachineApp("0.5.14", "0.5.15", "application"));
+  assert(!zan::IsNewerMachineApp("0.5.15", "0.5.15", "Application"));
+  assert(!zan::IsNewerMachineApp("0.5.15", "0.5.14", "Application"));
   assert(!zan::IsNewerMachineApp("0.5.12", "0.5.12", "app-0.5.12"));
   assert(!zan::IsNewerMachineApp("0.5.11", "0.5.12", "app-0.5.13"));
   assert(!zan::IsNewerMachineApp("0.5.11", "0.5.12", "app-../bad"));
   assert(!zan::IsNewerMachineApp("0.5.11", "xyz", "app-xyz"));
+  assert(!zan::IsNewerMachineApp("0.5.11", "xyz", "Application"));
   assert(!zan::IsNewerMachineApp("0.5.11", "1.2.3.4", "app-1.2.3.4"));
+  assert(!zan::IsNewerMachineApp("0.5.11", "1.2.3.4", "Application"));
+  assert(zan::HasCommittedMachineApplicationMarker(
+      "zan=0.5.15\r\nlayout=machine-application-v1\r\n", "0.5.15"));
+  assert(zan::HasCommittedMachineApplicationMarker(
+      "\xef\xbb\xbf  layout=machine-application-v1 \r\n\tzan=0.5.15 \n", "0.5.15"));
+  assert(!zan::HasCommittedMachineApplicationMarker(
+      "zan=0.5.15\r\nlayout=machine-application-v1\r\n", "0.5.14"));
+  assert(!zan::HasCommittedMachineApplicationMarker(
+      "zan=0.5.15\r\nlayout=machine-versioned-v2\r\n", "0.5.15"));
+  assert(!zan::HasCommittedMachineApplicationMarker(
+      "layout=machine-application-v1\r\n", "0.5.15"));
+  assert(!zan::HasCommittedMachineApplicationMarker(
+      "zan=0.5.15\r\nlayout=machine-application-v1\r\n", ""));
+  // Last recognized layout= line wins (v1 followed by v2 -> v2, not v1).
+  const auto v1_then_v2 = zan::ParseMachineInstalledMarker(
+      "layout=machine-application-v1\r\nlayout=machine-versioned-v2\r\nzan=0.5.15\r\n");
+  assert(v1_then_v2.layout == zan::MachineInstallLayout::kVersionedV2 &&
+         v1_then_v2.version == "0.5.15");
+  assert(!zan::HasCommittedMachineApplicationMarker(
+      "layout=machine-application-v1\r\nlayout=machine-versioned-v2\r\nzan=0.5.15\r\n",
+      "0.5.15"));
+  // SelectMachineStagedTarget prioritizes valid pending.json over committed Application,
+  // enforces completeness, ignores leftover current.json in v1, and avoids cross-version metadata bleed.
+  {
+    const auto v1_marker = zan::ParseMachineInstalledMarker(
+        "zan=0.5.15\r\nlayout=machine-application-v1\r\n");
+    zan::StagedAppTarget pend16{true, "0.5.16", "installer", 123, 456, false};
+    const auto picked_pending = zan::SelectMachineStagedTarget(
+        "0.5.14", pend16, false, v1_marker, "0.5.15", true, "", "", false);
+    assert(picked_pending.valid && picked_pending.version == "0.5.16" &&
+           picked_pending.method == "installer" && picked_pending.downloaded_bytes == 123);
+
+    zan::StagedAppTarget no_pend{};
+    const auto incomplete = zan::SelectMachineStagedTarget(
+        "0.5.14", no_pend, false, v1_marker, "0.5.15", false, "", "", false);
+    assert(!incomplete.valid);
+    zan::UpdateStatusInfo err_status;
+    err_status.state = "error";
+    err_status.message = "Incomplete machine installation.";
+    const auto stays_err = zan::ReconcileUpdateStatus("0.5.14", err_status, incomplete, false);
+    assert(stays_err.state == "error");
+
+    const auto v2_not_app = zan::SelectMachineStagedTarget(
+        "0.5.14", no_pend, false, v1_then_v2, "0.5.15", true, "", "", false);
+    assert(!v2_not_app.valid);
+
+    const auto v1_16 = zan::ParseMachineInstalledMarker(
+        "zan=0.5.16\r\nlayout=machine-application-v1\r\n");
+    const auto ignores_current = zan::SelectMachineStagedTarget(
+        "0.5.14", no_pend, false, v1_16, "0.5.16", true, "0.5.15", "app-0.5.15", true);
+    assert(ignores_current.valid && ignores_current.version == "0.5.16");
+
+    const auto committed15 = zan::SelectMachineStagedTarget(
+        "0.5.14", no_pend, false, v1_marker, "0.5.15", true, "", "", false);
+    assert(committed15.valid && committed15.version == "0.5.15");
+    zan::UpdateStatusInfo stale16;
+    stale16.state = "ready";
+    stale16.available_version = "0.5.16";
+    stale16.layer = "delta";
+    stale16.downloaded_bytes = 123;
+    stale16.full_archive_bytes = 456;
+    stale16.total_bytes = 34567;
+    const auto no_bleed = zan::ReconcileUpdateStatus("0.5.14", stale16, committed15, false);
+    assert(no_bleed.state == "ready" && no_bleed.available_version == "0.5.15" &&
+           no_bleed.layer.empty() && no_bleed.downloaded_bytes == 0 &&
+           no_bleed.full_archive_bytes == 0 && no_bleed.total_bytes == 0);
+
+    // In-flight download/install of a newer release (0.5.16) must not be
+    // masked by a lower committed Application (0.5.15) while check_running=true.
+    zan::UpdateStatusInfo dl16;
+    dl16.state = "downloading";
+    dl16.available_version = "0.5.16";
+    dl16.layer = "delta";
+    dl16.downloaded_bytes = 456;
+    dl16.total_bytes = 34567;
+    const auto keep_dl = zan::ReconcileUpdateStatus("0.5.14", dl16, committed15, false, /*check_running=*/true);
+    assert(keep_dl.state == "downloading" && keep_dl.available_version == "0.5.16" &&
+           keep_dl.layer == "delta" && keep_dl.downloaded_bytes == 456 &&
+           keep_dl.total_bytes == 34567);
+    const auto settled_dl = zan::ReconcileUpdateStatus("0.5.14", dl16, committed15, false, /*check_running=*/false);
+    assert(settled_dl.state == "ready" && settled_dl.available_version == "0.5.15" &&
+           settled_dl.layer.empty() && settled_dl.downloaded_bytes == 0 &&
+           settled_dl.full_archive_bytes == 0 && settled_dl.total_bytes == 0);
+    zan::UpdateStatusInfo err16 = dl16;
+    err16.state = "error";
+    err16.message = "network error";
+    const auto fallback_err = zan::ReconcileUpdateStatus("0.5.14", err16, committed15, false, /*check_running=*/true);
+    assert(fallback_err.state == "ready" && fallback_err.available_version == "0.5.15" &&
+           fallback_err.layer.empty() && fallback_err.downloaded_bytes == 0 &&
+           fallback_err.full_archive_bytes == 0 && fallback_err.total_bytes == 0 &&
+           fallback_err.message == "network error");
+  }
   // Portable directory also named "Application" outside PF64 keeps in-bundle updater:
   const auto portable_app = zan::ResolveUpdaterPaths(
       "D:\\Portable\\Zan\\Application", false, "C:\\Program Files\\Zan");

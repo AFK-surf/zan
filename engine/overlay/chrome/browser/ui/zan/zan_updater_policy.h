@@ -253,7 +253,8 @@ inline UpdateStatusInfo ReconcileUpdateStatus(
     std::string_view bundle_version,
     UpdateStatusInfo info,
     const StagedAppTarget& staged,
-    bool /*is_macos*/ = false) {
+    bool /*is_macos*/ = false,
+    bool check_running = false) {
   if (!bundle_version.empty()) {
     info.current_version = std::string(bundle_version);
   }
@@ -278,11 +279,23 @@ inline UpdateStatusInfo ReconcileUpdateStatus(
        (staged.resume &&
         CompareSemverSimple(staged.version, bundle_version) == 0));
   if (staged_newer) {
+    if (staged.method.empty() && check_running &&
+        (info.state == "downloading" || info.state == "installing") &&
+        !info.available_version.empty() &&
+        CompareSemverSimple(info.available_version, staged.version) > 0) {
+      return info;
+    }
     const bool had_check_error = (info.state == "error");
+    const bool version_mismatch = (info.available_version != staged.version);
     info.state = "ready";
     info.available_version = staged.version;
     if (!staged.method.empty()) {
       info.layer = NormalizeUpdateLayer(staged.method);
+    } else if (version_mismatch) {
+      info.layer.clear();
+      info.downloaded_bytes = 0;
+      info.full_archive_bytes = 0;
+      info.total_bytes = 0;
     }
     if (staged.downloaded_bytes > 0) {
       info.downloaded_bytes = staged.downloaded_bytes;
@@ -446,19 +459,35 @@ inline bool IsNewerMachineApp(std::string_view bundle,
       std::count(core.begin(), core.end(), '.') != 2) {
     return false;
   }
+  const bool valid_dir =
+      dir == "app-" + version || EqualsIgnoreAsciiCase(dir, "Application");
   return !bundle.empty() && version.size() <= 32 &&
          version.find_first_not_of("0123456789abcdefghijklmnopqrstuvwxyz"
                                    "ABCDEFGHIJKLMNOPQRSTUVWXYZ.-") ==
              std::string::npos &&
          version.find("..") == std::string::npos && version.back() != '.' &&
-         dir == "app-" + version && CompareSemverSimple(version, bundle) > 0;
+         valid_dir && CompareSemverSimple(version, bundle) > 0;
 }
 
-inline bool HasMachineLayoutMarker(std::string_view raw) {
+enum class MachineInstallLayout {
+  kNone,
+  kApplicationV1,
+  kVersionedV2,
+};
+
+struct MachineInstalledMarker {
+  MachineInstallLayout layout = MachineInstallLayout::kNone;
+  std::string version;
+};
+
+inline MachineInstalledMarker ParseMachineInstalledMarker(
+    std::string_view raw) {
+  MachineInstalledMarker out;
   if (raw.size() >= 3 && raw[0] == '\xef' && raw[1] == '\xbb' &&
       raw[2] == '\xbf') {
     raw.remove_prefix(3);
   }
+  std::string_view found_version;
   while (!raw.empty()) {
     const size_t nl = raw.find('\n');
     std::string_view line =
@@ -473,16 +502,90 @@ inline bool HasMachineLayoutMarker(std::string_view raw) {
             line.back() == '\r')) {
       line.remove_suffix(1);
     }
-    if (line == "layout=machine-application-v1" ||
-        line == "layout=machine-versioned-v2") {
-      return true;
+    if (line == "layout=machine-application-v1") {
+      out.layout = MachineInstallLayout::kApplicationV1;
+    } else if (line == "layout=machine-versioned-v2") {
+      out.layout = MachineInstallLayout::kVersionedV2;
+    } else if (line.starts_with("zan=")) {
+      found_version = line.substr(4);
     }
     if (nl == std::string_view::npos) {
       break;
     }
     raw.remove_prefix(nl + 1);
   }
-  return false;
+  if (out.layout != MachineInstallLayout::kNone) {
+    out.version = std::string(found_version);
+  }
+  return out;
+}
+
+inline bool HasCommittedMachineApplicationMarker(
+    std::string_view raw,
+    std::string_view expected_version) {
+  if (expected_version.empty()) {
+    return false;
+  }
+  const MachineInstalledMarker marker = ParseMachineInstalledMarker(raw);
+  return marker.layout == MachineInstallLayout::kApplicationV1 &&
+         marker.version == expected_version;
+}
+
+inline bool HasMachineLayoutMarker(std::string_view raw) {
+  return ParseMachineInstalledMarker(raw).layout != MachineInstallLayout::kNone;
+}
+
+inline bool IsApplicableMachinePendingTarget(std::string_view bundle_version,
+                                             const StagedAppTarget& pending) {
+  return pending.valid && !pending.version.empty() &&
+         (bundle_version.empty() ||
+          CompareSemverSimple(pending.version, bundle_version) > 0 ||
+          (pending.resume &&
+           CompareSemverSimple(pending.version, bundle_version) == 0));
+}
+
+inline StagedAppTarget SelectMachineStagedTarget(
+    std::string_view bundle_version,
+    const StagedAppTarget& pending,
+    bool staging_exists,
+    const MachineInstalledMarker& marker,
+    std::string_view application_version,
+    bool application_complete,
+    std::string_view current_version,
+    std::string_view current_app_dir,
+    bool current_complete) {
+  if (IsApplicableMachinePendingTarget(bundle_version, pending)) {
+    return pending;
+  }
+  if (staging_exists) {
+    return StagedAppTarget{};
+  }
+  if (marker.layout == MachineInstallLayout::kApplicationV1) {
+    if (application_complete && !application_version.empty() &&
+        marker.version == application_version &&
+        IsNewerMachineApp(bundle_version, std::string(application_version),
+                          "Application")) {
+      StagedAppTarget out;
+      out.valid = true;
+      out.version = std::string(application_version);
+      return out;
+    }
+    return StagedAppTarget{};
+  }
+  const bool safe_dir =
+      !current_app_dir.empty() && current_app_dir.starts_with("app-") &&
+      current_app_dir.find('/') == std::string_view::npos &&
+      current_app_dir.find('\\') == std::string_view::npos &&
+      current_app_dir.find("..") == std::string_view::npos &&
+      IsNewerMachineApp(bundle_version, std::string(current_version),
+                        current_app_dir);
+  if (current_complete && !current_version.empty() && safe_dir) {
+    StagedAppTarget out;
+    out.valid = true;
+    out.version = std::string(current_version);
+    return out;
+  }
+  return StagedAppTarget{};
 }
 
 inline ResolvedUpdaterPaths ResolveUpdaterPaths(

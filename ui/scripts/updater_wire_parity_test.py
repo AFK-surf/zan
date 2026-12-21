@@ -97,9 +97,87 @@ int main(int argc, char** argv) {
     assert(v2.updater_exe == "C:\\Program Files\\Zan\\zan-updater.exe");
     assert(v2.relaunch_target == "C:\\Program Files\\Zan\\ZanLauncher.exe");
     assert(zan::IsNewerMachineApp("0.5.11", "0.5.12", "app-0.5.12"));
+    assert(zan::IsNewerMachineApp("0.5.14", "0.5.15", "Application"));
+    assert(zan::IsNewerMachineApp("0.5.14", "0.5.15", "application"));
+    assert(!zan::IsNewerMachineApp("0.5.15", "0.5.15", "Application"));
+    assert(!zan::IsNewerMachineApp("0.5.15", "0.5.14", "Application"));
     assert(!zan::IsNewerMachineApp("0.5.12", "0.5.12", "app-0.5.12"));
     assert(!zan::IsNewerMachineApp("0.5.11", "0.5.12", "app-0.5.13"));
     assert(!zan::IsNewerMachineApp("0.5.11", "0.5.12", "app-../bad"));
+    assert(zan::HasCommittedMachineApplicationMarker("zan=0.5.15\r\nlayout=machine-application-v1\r\n", "0.5.15"));
+    assert(zan::HasCommittedMachineApplicationMarker("\xef\xbb\xbfzan=0.5.15\nlayout=machine-application-v1\n", "0.5.15"));
+    assert(!zan::HasCommittedMachineApplicationMarker("zan=0.5.15\r\nlayout=machine-application-v1\r\n", "0.5.14"));
+    assert(!zan::HasCommittedMachineApplicationMarker("zan=0.5.15\r\nlayout=machine-versioned-v2\r\n", "0.5.15"));
+    assert(!zan::HasCommittedMachineApplicationMarker("zan=0.5.15\r\nlayout=machine-application-v1\r\n", ""));
+    // Last recognized layout= wins: v1 followed by v2 is v2 (not v1).
+    auto v1_then_v2 = zan::ParseMachineInstalledMarker(
+        "layout=machine-application-v1\r\nlayout=machine-versioned-v2\r\nzan=0.5.15\r\n");
+    assert(v1_then_v2.layout == zan::MachineInstallLayout::kVersionedV2 &&
+           v1_then_v2.version == "0.5.15");
+    assert(!zan::HasCommittedMachineApplicationMarker(
+        "layout=machine-application-v1\r\nlayout=machine-versioned-v2\r\nzan=0.5.15\r\n", "0.5.15"));
+    // (1) Application=0.5.15 + valid pending=0.5.16 -> ready with available=0.5.16 and 0.5.16 metadata.
+    auto m_v1_15 = zan::ParseMachineInstalledMarker("zan=0.5.15\r\nlayout=machine-application-v1\r\n");
+    zan::StagedAppTarget pend_16{true, "0.5.16", "installer", 123, 456, false};
+    auto sel_pend = zan::SelectMachineStagedTarget("0.5.14", pend_16, false, m_v1_15, "0.5.15", true, "", "", false);
+    assert(sel_pend.valid && sel_pend.version == "0.5.16" && sel_pend.downloaded_bytes == 123);
+    zan::UpdateStatusInfo st_16;
+    st_16.state = "ready";
+    st_16.available_version = "0.5.16";
+    st_16.layer = "delta";
+    st_16.downloaded_bytes = 123;
+    st_16.full_archive_bytes = 456;
+    auto rec_pend = zan::ReconcileUpdateStatus("0.5.14", st_16, sel_pend, false);
+    assert(rec_pend.state == "ready" && rec_pend.available_version == "0.5.16" &&
+           rec_pend.layer == "full" && rec_pend.downloaded_bytes == 123 && rec_pend.full_archive_bytes == 456);
+    // (2) Missing zan-updater.exe or Uninstall.exe (application_complete=false) -> stays error, not ready.
+    zan::StagedAppTarget no_pend{};
+    auto sel_incomp = zan::SelectMachineStagedTarget("0.5.14", no_pend, false, m_v1_15, "0.5.15", false, "", "", false);
+    assert(!sel_incomp.valid);
+    zan::UpdateStatusInfo st_err;
+    st_err.state = "error";
+    st_err.message = "Incomplete machine installation.";
+    auto rec_err = zan::ReconcileUpdateStatus("0.5.14", st_err, sel_incomp, false);
+    assert(rec_err.state == "error");
+    // (3) .zan-installed v1 followed by v2 -> treated as v2, does not match Application\.
+    auto sel_v2 = zan::SelectMachineStagedTarget("0.5.14", no_pend, false, v1_then_v2, "0.5.15", true, "", "", false);
+    assert(!sel_v2.valid);
+    // (4) Leftover current.json (app-0.5.15) + committed v1 (Application=0.5.16) -> matches Application 0.5.16.
+    auto m_v1_16 = zan::ParseMachineInstalledMarker("zan=0.5.16\r\nlayout=machine-application-v1\r\n");
+    auto sel_v1_16 = zan::SelectMachineStagedTarget("0.5.14", no_pend, false, m_v1_16, "0.5.16", true, "0.5.15", "app-0.5.15", true);
+    assert(sel_v1_16.valid && sel_v1_16.version == "0.5.16");
+    // (5) status.json has 0.5.16 layer=delta bytes=123 total=34567 + no valid pending + disk Application=0.5.15 -> ready 0.5.15 with cleared layer/bytes/total.
+    auto sel_15 = zan::SelectMachineStagedTarget("0.5.14", no_pend, false, m_v1_15, "0.5.15", true, "", "", false);
+    assert(sel_15.valid && sel_15.version == "0.5.15");
+    st_16.total_bytes = 34567;
+    auto rec_15 = zan::ReconcileUpdateStatus("0.5.14", st_16, sel_15, false);
+    assert(rec_15.state == "ready" && rec_15.available_version == "0.5.15" &&
+           rec_15.layer.empty() && rec_15.downloaded_bytes == 0 &&
+           rec_15.full_archive_bytes == 0 && rec_15.total_bytes == 0);
+    // (6) check_running=true with downloading 0.5.16 preserves progress over committed 0.5.15;
+    // check_running=false or error falls back to ready 0.5.15 with layer/bytes/total cleared.
+    zan::UpdateStatusInfo dl_16;
+    dl_16.state = "downloading";
+    dl_16.available_version = "0.5.16";
+    dl_16.layer = "delta";
+    dl_16.downloaded_bytes = 456;
+    dl_16.total_bytes = 34567;
+    auto rec_dl_live = zan::ReconcileUpdateStatus("0.5.14", dl_16, sel_15, false, true);
+    assert(rec_dl_live.state == "downloading" && rec_dl_live.available_version == "0.5.16" &&
+           rec_dl_live.layer == "delta" && rec_dl_live.downloaded_bytes == 456 &&
+           rec_dl_live.total_bytes == 34567);
+    auto rec_dl_done = zan::ReconcileUpdateStatus("0.5.14", dl_16, sel_15, false, false);
+    assert(rec_dl_done.state == "ready" && rec_dl_done.available_version == "0.5.15" &&
+           rec_dl_done.layer.empty() && rec_dl_done.downloaded_bytes == 0 &&
+           rec_dl_done.full_archive_bytes == 0 && rec_dl_done.total_bytes == 0);
+    zan::UpdateStatusInfo err_16 = dl_16;
+    err_16.state = "error";
+    err_16.message = "network error";
+    auto rec_err_16 = zan::ReconcileUpdateStatus("0.5.14", err_16, sel_15, false, true);
+    assert(rec_err_16.state == "ready" && rec_err_16.available_version == "0.5.15" &&
+           rec_err_16.layer.empty() && rec_err_16.downloaded_bytes == 0 &&
+           rec_err_16.full_archive_bytes == 0 && rec_err_16.total_bytes == 0 &&
+           rec_err_16.message == "network error");
     auto m = zan::ResolveUpdaterPaths("C:\\Program Files\\Zan\\Application", false, "C:\\Program Files\\Zan");
     assert(m.is_machine_install);
     assert(m.updater_exe == "C:\\Program Files\\Zan\\zan-updater.exe");
@@ -216,13 +294,25 @@ def main() -> None:
     bridge_src = (ROOT / "engine/overlay/chrome/browser/ui/zan/zan_updater_bridge.cc").read_text(encoding="utf-8")
     assert "IsCheckLockHeld(" in bridge_src, "bridge must probe check.lock contention cleanly"
     assert 'updates_dir.AppendASCII("pending.json")' in bridge_src, "bridge must parse pending.json"
-    assert "paths.is_machine_install" in bridge_src and 'staged.method == "installer"' in bridge_src, (
+    assert "paths.is_machine_install" in bridge_src and 'pending_target.method == "installer"' in bridge_src, (
         "bridge must reconcile PF64 pending.json installer targets"
     )
-    current = bridge_src.index('install_root_path.AppendASCII("current.json")')
-    fallback = bridge_src.index("if (paths.is_machine_install && !staged.valid)")
-    assert current < bridge_src.index("IsNewerMachineApp(") < fallback
-    assert 'updates_dir.AppendASCII("pending.json")' in bridge_src[fallback:]
+    machine_branch = bridge_src.index("else if (paths.is_machine_install)")
+    pending_idx = bridge_src.index('updates_dir.AppendASCII("pending.json")', machine_branch)
+    committed_idx = bridge_src.index("ParseMachineInstalledMarker(", machine_branch)
+    select_idx = bridge_src.index("SelectMachineStagedTarget(", machine_branch)
+    assert machine_branch < pending_idx < committed_idx < select_idx, (
+        "machine branch must evaluate pending.json before committed Application/current.json"
+    )
+    assert 'install_root_path.AppendASCII("Application")' in bridge_src[committed_idx:select_idx]
+    assert 'install_root_path.AppendASCII("current.json")' in bridge_src[committed_idx:select_idx]
+    assert "HasRequiredMachineFiles(" in bridge_src[committed_idx:select_idx]
+    assert bridge_src[machine_branch:select_idx].count("base::PathExists(staging_marker)") == 2, (
+        "machine committed probe must check .zan-staging both before and after reading marker/version"
+    )
+    assert "IsMacPlatform(), check_running);" in bridge_src, (
+        "bridge must pass check_running to ReconcileUpdateStatus so in-flight higher-version progress is preserved"
+    )
     assert "ConfirmedWindowsMachineRoot()" in bridge_src, (
         "bridge must confirm PF64 machine install root before selecting root zan-updater.exe"
     )

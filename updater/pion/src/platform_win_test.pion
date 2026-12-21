@@ -50,6 +50,21 @@ test "Windows checks resolve machine, app-version and portable directories" (w :
     let (x, y, z) = must_ok(win_check_locations(w, dir, "other", ""))
     debug_assert(x == machine && y == root && z == path_join(machine, "zan-version.json"), "machine")
   }
+  let running_ver = path_join(app, "zan-version.json")
+  write_fake(w, running_ver, "{\"version\":\"0.5.4\"}")
+  let (x1, y1, z1) = must_ok(win_check_locations(w, app, "other", running_ver))
+  debug_assert(x1 == machine && y1 == root && z1 == running_ver, "preserve explicit in-root version file")
+  let (x2, y2, z2) = must_ok(win_check_locations(w, app, "other", ""))
+  debug_assert(x2 == machine && y2 == root && z2 == running_ver, "infer running app-* version file")
+  let outside_dir = mk_tmp(w, "win-outside")
+  let outside_ver = path_join(outside_dir, "zan-version.json")
+  write_fake(w, outside_ver, "{\"version\":\"0.1.0\"}")
+  let traversal_ver = path_join(root, "../" + path_base(outside_dir) + "/zan-version.json")
+  for bad_ver in [outside_ver, traversal_ver] {
+    let (xb, yb, zb) = must_ok(win_check_locations(w, app, "other", bad_ver))
+    debug_assert(xb == machine && yb == root && zb == path_join(machine, "zan-version.json"), "reject out-of-root version file")
+  }
+  let _ = fs::remove_all(w, outside_dir)
   debug_assert(win_read_marker(w, root).is_err(), "machine marker never grants per-user ownership")
   let _ = fs::remove_all(w, root)
 }

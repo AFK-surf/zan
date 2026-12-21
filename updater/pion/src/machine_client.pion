@@ -4,19 +4,21 @@ import "fs_ops"
 import "os"
 import "win_ops"
 
-fn machine_bundle(w : World, install : String, version_file : String) -> Result[BundleVersion, String] {
-  if !eq_ignore_ascii_case(clean_path(install), machine_root()?) { return Err("machine installation outside PF64") }
+fn machine_bundle_in(w : World, install : String, version_file : String) -> Result[BundleVersion, String] {
   let state = machine_state(w, install)
-  let bundle = match read_bundle_version(w, version_file) {
-    Ok(bundle) => bundle
+  if state.committed != "" { validate_installer_version(state.committed)? }
+  match read_bundle_version(w, version_file) {
+    Ok(bundle) => Ok(bundle)
     Err(e) => {
       if state.committed == "" { return Err(e) }
-      BundleVersion::{ version: state.committed, engine_version: "", platform: "win32-x64" }
+      Ok(BundleVersion::{ version: state.committed, engine_version: "", platform: "win32-x64" })
     }
   }
-  if state.committed == "" { return Ok(bundle) }
-  validate_installer_version(state.committed)?
-  Ok(BundleVersion::{ ..bundle, version: state.committed })
+}
+
+fn machine_bundle(w : World, install : String, version_file : String) -> Result[BundleVersion, String] {
+  if !eq_ignore_ascii_case(clean_path(install), machine_root()?) { return Err("machine installation outside PF64") }
+  machine_bundle_in(w, install, version_file)
 }
 
 fn machine_paths(user_data : String, version : String, from : String = "") -> Result[(String, String), String] {
@@ -93,7 +95,7 @@ fn machine_delta_payload(d : DeltaArtifact) -> FileArtifact {
 
 fn machine_stage_payload(
   w : World, ctx : UpdateContext, envelope : FetchedEnvelope, release : Manifest, artifact : PlatformArtifact,
-  effective : String, resume : Bool, delta : Option[DeltaArtifact],
+  effective : String, installed : String, resume : Bool, delta : Option[DeltaArtifact],
 ) -> Result[Option[PendingAppUpdate], String] {
   let (payload, from, layer) = match delta {
     None => (artifact.installer, "", "full")
@@ -125,7 +127,7 @@ fn machine_stage_payload(
   }
   fs_result(fs_ops::write_file_atomic(env, envelope.body.to_bytes(), mode=384))?
   let pending = PendingAppUpdate::{
-    version: release.version, from_version: ctx.bundle.version, delta_from_version: from,
+    version: release.version, from_version: installed, delta_from_version: from,
     engine_version: release.engine_version, tree_sha256: artifact.tree_sha256,
     staged_path: exe, install_path: ctx.install, running_bundle_path: "",
     method: "installer", installer_sha256: payload.sha256, envelope_path: env,
@@ -160,23 +162,23 @@ fn machine_record_delta_result(data : String, sha : String, code : Int) -> Unit 
 
 fn machine_stage_update(
   w : World, ctx : UpdateContext, envelope : FetchedEnvelope, release : Manifest, artifact : PlatformArtifact,
-  effective : String, resume : Bool, state : MachineState,
+  effective : String, installed : String, resume : Bool, state : MachineState,
 ) -> Result[Option[PendingAppUpdate], String] {
   let attempt = fn() -> Result[Option[PendingAppUpdate], String] {
-    if resume || !machine_complete(state, ctx.bundle.version) { return Err("machine installation incomplete") }
-    let d = machine_delta_for(artifact, ctx.bundle.version)?
+    if resume || !machine_complete(state, installed) { return Err("machine installation incomplete") }
+    let d = machine_delta_for(artifact, installed)?
     if machine_delta_failed(w, ctx.user_data, d.sha256) {
       return Err("machine delta failed activation")
     }
     let _ = machine_delta_base(w, path_join(ctx.install, state.app_dir), d)?
-    machine_stage_payload(w, ctx, envelope, release, artifact, effective, false, Some(d))
+    machine_stage_payload(w, ctx, envelope, release, artifact, effective, installed, false, Some(d))
   }
   match attempt() {
     Ok(pending) => Ok(pending)
     Err(reason) => {
-      let line = format_updater_time(ctx.now)? + " win32-x64 " + ctx.bundle.version + " -> " + release.version + ": " + reason
+      let line = format_updater_time(ctx.now)? + " win32-x64 " + installed + " -> " + release.version + ": " + reason
       let _ = fs_ops::write_file_atomic(path_join(ctx.user_data, "updates/last-delta-fallback.log"), (line + "\n").to_bytes(), mode=384)
-      machine_stage_payload(w, ctx, envelope, release, artifact, effective, resume, None)
+      machine_stage_payload(w, ctx, envelope, release, artifact, effective, installed, resume, None)
     }
   }
 }
@@ -186,7 +188,13 @@ fn machine_check(
 ) -> Result[Option[PendingAppUpdate], String] {
   let state = machine_state(w, ctx.install)
   let active = !release.paused && bucket < release.rollout_percent
-  let cmp = compare_semver(release.version, effective)?
+  let installed = if state.committed != "" {
+    validate_installer_version(state.committed)?
+    if compare_semver(state.committed, effective)? > 0 { state.committed } else { effective }
+  } else {
+    effective
+  }
+  let cmp = compare_semver(release.version, installed)?
   if active && cmp >= 0 {
     if release.platforms.get("win32-x64") is Some(artifact) {
       let plan = machine_plan(state, release.version, artifact.installer.sha256, "")
@@ -199,15 +207,18 @@ fn machine_check(
         return Ok(None)
       }
       let resume = plan is MachinePlan::Resume
-      if cmp > 0 || resume { return machine_stage_update(w, ctx, envelope, release, artifact, effective, resume, state) }
+      if cmp > 0 || resume { return machine_stage_update(w, ctx, envelope, release, artifact, effective, installed, resume, state) }
     } else if cmp > 0 { return Err("manifest missing win32-x64") }
   }
-  if machine_complete(state, ctx.bundle.version) && mac_read_pending(w, ctx.user_data) is Ok(Some(p)) &&
-  p.method == "installer" && p.resume && machine_same(p.version, ctx.bundle.version) {
+  if machine_complete(state, installed) && mac_read_pending(w, ctx.user_data) is Ok(Some(p)) &&
+  p.method == "installer" && p.resume && machine_same(p.version, installed) {
     mac_write_json(mac_pending_path(ctx.user_data), marshal_pending_app_update(PendingAppUpdate::{ ..p, resume: false }))?
   }
   if state.tree == "" || !state.intact {
     write_workflow_status(w, ctx, effective, UpdateState::Error, message="Incomplete machine installation. Run Zan Setup to repair it.")?
+  } else if state.committed != "" && machine_complete(state, state.committed) && compare_semver(state.committed, effective)? > 0 {
+    write_workflow_status(w, ctx, effective, UpdateState::StagedApp, version=state.committed,
+      message="Update " + state.committed + " ready · Restart Zan to update")?
   } else {
     write_workflow_status(w, ctx, effective, UpdateState::UpToDate,
       message=if active { "Zan " + effective + " is up to date." } else { "No update active for this channel." })?
