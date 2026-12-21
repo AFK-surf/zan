@@ -1,5 +1,6 @@
 #include "chrome/browser/ui/zan/zan_empty_ntp_controller.h"
 
+#include <algorithm>
 #include <cmath>
 #include <memory>
 #include <vector>
@@ -14,13 +15,13 @@
 #include "chrome/browser/ui/zan/zan_invar_loader.h"
 #include "chrome/browser/ui/zan/zan_invar_sidebar.h"
 #include "chrome/browser/ui/zan/zan_switches.h"
+#include "ui/compositor/layer.h"
 #include "ui/views/controls/native/native_view_host.h"
 #include "ui/views/view_utils.h"
 #include "ui/views/widget/widget.h"
 #if BUILDFLAG(IS_MAC)
 #include "chrome/browser/ui/zan/zan_remote_gpu_mac.h"
 #include "chrome/browser/ui/zan/zan_window_corner_radius.h"
-#include "ui/compositor/layer.h"
 #endif
 #if BUILDFLAG(IS_WIN)
 #include "base/compiler_specific.h"
@@ -32,6 +33,7 @@
 #include "chrome/browser/ui/zan/zan_invar_texture_view_win.h"
 #include "chrome/browser/ui/zan/zan_texture_embed_policy.h"
 #include "chrome/browser/ui/zan/zan_vsync_pump.h"
+#include "ui/gfx/geometry/rounded_corners_f.h"
 #endif
 
 namespace zan {
@@ -180,7 +182,10 @@ bool ZanEmptyNtpController::IsShowingLegacyHwnd() const {
 }
 
 bool ZanEmptyNtpController::AttachTexture() {
-  texture_view_ = host_->AddChildView(
+  auto* clip = host_->AddChildView(std::make_unique<views::View>());
+  clip->SetPaintToLayer(ui::LAYER_NOT_DRAWN);
+  clip->layer()->SetMasksToBounds(true);
+  texture_view_ = clip->AddChildView(
       std::make_unique<ZanInvarTextureViewWin>("ntp"));
   texture_view_->SetInteractive(true);
   SyncBounds();
@@ -234,10 +239,10 @@ void ZanEmptyNtpController::RemoveTexture(bool host_is_deleting) {
   texture_view_->SetHaltedCallback({});
   texture_view_->SetInvokeJsonCallback({});
   texture_view_->Detach();
+  auto* clip = texture_view_->parent();
+  texture_view_ = nullptr;
   if (!host_is_deleting && host_) {
-    host_->RemoveChildViewT(texture_view_.ExtractAsDangling());
-  } else {
-    texture_view_ = nullptr;
+    host_->RemoveChildViewT(clip);
   }
 }
 
@@ -336,6 +341,7 @@ void ZanEmptyNtpController::SyncMount() {
       texture_fallback_, can_mount);
   if (presentation == EmptyNtpPresentation::kTexture && AttachTexture()) {
     ObserveTopbar();
+    SyncBounds();
     SetEmptyNtpMountedForView(multi_contents_view_, true);
     if (mount_changed_) {
       mount_changed_.Run(/*mounted=*/true);
@@ -504,8 +510,20 @@ void ZanEmptyNtpController::SyncBounds() {
 #if BUILDFLAG(IS_WIN)
   if (texture_view_ && host_) {
     const int radius = EmptyPageCardRadiusDip(host_.get());
-    texture_view_->SetCornerRadii(radius, radius);
-    texture_view_->SetBoundsRect(host_->GetLocalBounds());
+    const gfx::Rect bounds = host_->GetLocalBounds();
+    const int top = host_->ConvertRectToWidget(bounds).y();
+    const int inset = radius > 0 && topbar_bottom_ > 0
+                          ? std::clamp(topbar_bottom_ - top, 0, bounds.height())
+                          : 0;
+    auto* clip = texture_view_->parent();
+    clip->SetBoundsRect(
+        gfx::Rect(0, inset, bounds.width(), bounds.height() - inset));
+    clip->layer()->SetRoundedCornerRadius(gfx::RoundedCornersF(radius));
+    clip->layer()->SetIsFastRoundedCorner(radius > 0);
+    // Keep the texture's backing size and window origin fixed across reveals.
+    texture_view_->SetBoundsRect(
+        gfx::Rect(0, -inset, bounds.width(), bounds.height()));
+    clip->SetVisible(inset < bounds.height());
     return;
   }
 #endif

@@ -87,28 +87,21 @@ struct FrameThemeSpec {
   bool translucent = false;
   double alpha = 1.0;
   double paper_alpha = 0.0;
-  bool empty_card = false;
   bool translucent_surface_fallback = false;
-
-  // Same white lift as shell_empty_card_fill in ntp_surface.pion.
-  constexpr uint32_t EmptyCardLift() const {
-    return dark ? 0x1AFFFFFFu : 0xADFFFFFFu;
-  }
 
   constexpr bool IsTranslucent() const noexcept { return translucent; }
   constexpr bool HasPaperOverlay() const noexcept {
     return !paper && !dark && paper_alpha > 0.0001;
   }
   constexpr bool IsTextured() const noexcept {
-    return empty_card || translucent_surface_fallback || paper ||
+    return translucent_surface_fallback || paper ||
            stop_count >= 2 || grain > 0.0001 || HasPaperOverlay();
   }
   constexpr bool HasGradient() const noexcept { return paper || stop_count >= 2; }
   constexpr bool HasCustomGrain() const noexcept { return !paper && grain > 0.0001; }
   constexpr bool operator==(const FrameThemeSpec& o) const noexcept {
     const double d_pa = paper_alpha - o.paper_alpha;
-    return empty_card == o.empty_card &&
-           translucent_surface_fallback == o.translucent_surface_fallback &&
+    return translucent_surface_fallback == o.translucent_surface_fallback &&
            solid_argb == o.solid_argb && stops == o.stops &&
            stop_count == o.stop_count && paper == o.paper && dark == o.dark &&
            grain == o.grain && translucent == o.translucent &&
@@ -355,19 +348,13 @@ inline uint32_t EvaluateFrameThemeGradientArgb(
   return c;
 }
 
-// Evaluates the final strictly-opaque (0xFF......) color painted by the
-// forced-opaque compact topbar at normalized window coordinates (nx, ny),
-// matching PaintZanFrameTheme's exact compositing order for both translucent
-// fallback surfaces (neutral backdrop base + 0.35 light Paper tint / 40% dark
-// scrim / custom alpha + optional empty-page lift) and explicitly opaque
-// themes. Used by caption-button contrast sampling so glyph contrast tracks
-// the actual painted compact header pixels.
+// Caption contrast uses the opaque web fill as an estimate when the
+// empty page exposes live Acrylic, whose pixels are unavailable to Views.
 inline uint32_t EvaluateForcedOpaqueCompactBackdropArgb(
     const FrameThemeSpec& spec,
     double nx,
     double ny,
-    bool is_windows,
-    bool empty_page = false) noexcept {
+    bool is_windows) noexcept {
   const bool uses_fallback =
       spec.IsTranslucent() || spec.translucent_surface_fallback;
   uint32_t color = 0xFF000000u;
@@ -418,11 +405,6 @@ inline uint32_t EvaluateForcedOpaqueCompactBackdropArgb(
         color = MixArgbSrgb(color, paper_rgb, overlay_alpha);
       }
     }
-    if (empty_page || eff.empty_card) {
-      color = MixArgbSrgb(
-          color, 0xFFFFFFFFu,
-          static_cast<double>(ArgbA(eff.EmptyCardLift())) / 255.0);
-    }
     return color;
   }
 
@@ -436,11 +418,6 @@ inline uint32_t EvaluateForcedOpaqueCompactBackdropArgb(
     const uint32_t paper_rgb =
         EvaluateFrameThemeGradientArgb(light_paper, nx, ny);
     color = MixArgbSrgb(color, paper_rgb, opaque_overlay);
-  }
-  if (spec.empty_card) {
-    color = MixArgbSrgb(
-        color, 0xFFFFFFFFu,
-        static_cast<double>(ArgbA(spec.EmptyCardLift())) / 255.0);
   }
   return color;
 }

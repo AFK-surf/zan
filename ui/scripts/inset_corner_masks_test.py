@@ -1115,6 +1115,8 @@ class Layer {
   void SetFillsBoundsOpaquely(bool v) { fills_opaquely_ = v; }
   float opacity_ = 1.0f;
   void SetOpacity(float o) { opacity_ = o; }
+  gfx::Rect clip_;
+  void SetClipRect(gfx::Rect r) { clip_ = r; }
   const Layer* parent() const { return parent_; }
   const gfx::Rect& bounds() const { return bounds_; }
   float device_scale_factor() const { return g_device_scale_factor; }
@@ -1196,7 +1198,13 @@ class Rect {
   constexpr int x() const { return x_; }
   constexpr int y() const { return y_; }
   constexpr int width() const { return w_; }
+  constexpr int bottom() const { return y_ + h_; }
   constexpr int height() const { return h_; }
+  bool Intersects(const Rect& other) const {
+    return w_ > 0 && h_ > 0 && other.w_ > 0 && other.h_ > 0 &&
+           x_ < other.x_ + other.w_ && x_ + w_ > other.x_ &&
+           y_ < other.bottom() && bottom() > other.y_;
+  }
   constexpr bool operator==(const Rect&) const = default;
  private:
   int x_ = 0, y_ = 0, w_ = 0, h_ = 0;
@@ -1697,6 +1705,33 @@ void TestBarCardCutout() {
           "Same 0 1px 6px card shadow as the card's own tiles");
   }
 
+  auto acrylic = zan::MakeFrameThemeSpec(
+      245, 212, 184, false, false, 0.35, {0xffc590, 0xf5d4b8}, true, 0.45);
+  cutout->Sync(kSpaceBg, acrylic);
+  for (auto* piece : {left, right, strip}) {
+    gfx::Canvas canvas;
+    piece->OnPaint(&canvas);
+    check(canvas.ops().size() == 2 &&
+              canvas.ops().back().kind == cc::RecordedOp::kDrawRRect,
+          "Empty Acrylic cutout casts only the shadow without a second tint");
+  }
+  auto* original = w.mcv->children_[0].get();
+  check(original->layer()->clip_.y() >= original->height(),
+        "The empty card's original top shadow is outside the clip");
+  w.bar->SetVisible(false);
+  check(original->layer()->clip_ == gfx::Rect(), "Hide restores the original card shadow");
+  w.bar->SetVisible(true);
+  acrylic.translucent = false;
+  acrylic.translucent_surface_fallback = true;
+  cutout->Sync(kSpaceBg, acrylic);
+  check(original->layer()->clip_ == gfx::Rect(), "Web card shadow is unchanged");
+  for (auto* piece : {left, right}) {
+    gfx::Canvas canvas;
+    piece->OnPaint(&canvas);
+    check(canvas.ops().size() == 3 && canvas.ops()[1].kind == cc::RecordedOp::kDrawColor,
+          "Web cutout restores the opaque theme fill");
+  }
+
   // 1b. Single-stop solid (no grain & fading initial grain) Space <-> light
   // Paper swipe on forced-opaque bar cutout: both left & right tiles must keep
   // dispatching PaintZanFrameTheme across 0.002..0.999 (never falling back to
@@ -2129,15 +2164,16 @@ struct ClaimedWindow {
   }
 
   // `gap`: MultiContentsView's own left gutter (0 while the gap is claimed).
-  void LayOut(int region_w, int gap, SkColor frame = 0xFFF1EFEC, int card_h = 784) {
-    root->SetBoundsRect(gfx::Rect(0, 0, 1280, 800));
-    region->SetBoundsRect(gfx::Rect(0, 0, region_w, 800));
-    strip->SetBoundsRect(gfx::Rect(region_w - 4, 0, 4, 800));
-    mcv->SetBoundsRect(gfx::Rect(region_w, 0, 1280 - region_w, 800));
+  void LayOut(int region_w, int gap, SkColor frame = 0xFFF1EFEC,
+              int card_h = 784, int window_h = 800) {
+    root->SetBoundsRect(gfx::Rect(0, 0, 1280, window_h));
+    region->SetBoundsRect(gfx::Rect(0, 0, region_w, window_h));
+    strip->SetBoundsRect(gfx::Rect(region_w - 4, 0, 4, window_h));
+    mcv->SetBoundsRect(gfx::Rect(region_w, 0, 1280 - region_w, window_h));
     views::ProposedLayout layout;
     const gfx::Rect pane_rect(gap, 8, 1280 - region_w - gap - 8, card_h);
     layout.child_layouts.emplace_back(&pane, true, pane_rect);
-    masks.PopulateChildLayouts(gfx::Rect(0, 0, 1280 - region_w, 800), true,
+    masks.PopulateChildLayouts(gfx::Rect(0, 0, 1280 - region_w, window_h), true,
                                10.0f, true, pane_rect, &layout.child_layouts);
     masks.SyncFromAppliedLayout(layout, &pane, true, 10.0f, frame);
     for (const auto& cl : layout.child_layouts) {
@@ -2218,6 +2254,78 @@ void TestCardSideShadow() {
     w.masks.SetEmptyViews(nullptr, &ntp_host);
     w.web->SetVisible(false);
     check(side->GetVisible(), "Translucent NTP alone keeps the side shadow");
+    {
+      auto* bar = w.root->AddChildView(std::make_unique<views::View>());
+      bar->SetPaintToLayer();
+      bar->SetBoundsRect(gfx::Rect(248, 0, 1032, 32));
+      zan::ZanBarCardCutout cutout;
+      cutout.AttachToBar(bar);
+      auto acrylic = zan::MakeSolidFrameTheme(0xfff5d4b8);
+      acrylic.translucent = true;
+      w.LayOut(248, 0, 0xFFF1EFEC, 400, 416);
+      cutout.Sync(acrylic.solid_argb, acrylic);
+      bar->SetVisible(true);
+      auto* right = w.mcv->children_[zan::ZanInsetCornerMasks::kCornerCount +
+                                     static_cast<size_t>(zan::InsetEdge::kRight)].get();
+      auto check_right = [&] {
+        const auto clip = right->layer()->clip_;
+        check(right->height() == 760 && clip.y() == 36 &&
+                  clip.width() == right->width() && clip.bottom() == right->height(),
+              "Right shadow reaches the resized bottom before another cutout sync");
+      };
+      w.LayOut(248, 0);
+      check_right();
+
+      auto* corner = bar->children_[0].get();
+      auto in_window = [&](views::View* view) {
+        return views::View::ConvertRectToTarget(view, w.root.get(), view->GetLocalBounds());
+      };
+      const auto strip_bounds = in_window(side);
+      const auto corner_bounds = in_window(corner);
+      check(side->GetVisible() && corner->GetVisible() &&
+                strip_bounds.x() + strip_bounds.width() == corner_bounds.x() &&
+                strip_bounds.y() == corner_bounds.y() &&
+                strip_bounds.bottom() >= corner_bounds.bottom() &&
+                side->layer()->clip_ == gfx::Rect(),
+            "Strip meets the cutout throughout the hanging corner's height");
+      gfx::Canvas strip_canvas, corner_canvas;
+      side->OnPaint(&strip_canvas);
+      corner->OnPaint(&corner_canvas);
+      check(strip_canvas.ops().size() == 3 && corner_canvas.ops().size() == 2,
+            "Both adjoining shadows are painted");
+      const auto& a = strip_canvas.ops()[0].rrect;
+      const auto& b = corner_canvas.ops()[0].rrect;
+      check(strip_bounds.x() + a.rect.x == corner_bounds.x() + b.rect.x &&
+                strip_bounds.y() + a.rect.y == bar->bounds().bottom() &&
+                corner_bounds.y() + b.rect.y == bar->bounds().bottom() &&
+                a.rx == b.rx && a.rx == 10.0f,
+            "Strip and cutout cast the same rounded shadow at the visible card top");
+      bar->SetVisible(false);
+      check(side->bounds() == gfx::Rect(0, 0, 4, 800), "Hide restores the docked shadow");
+      bar->SetVisible(true);
+      cutout.Sync(acrylic.solid_argb);
+      check(side->bounds() == gfx::Rect(0, 0, 4, 800), "Web restores the docked shadow");
+      cutout.Sync(acrylic.solid_argb, acrylic);
+      check(in_window(side) == strip_bounds, "Empty page restores the raised shadow");
+      for (int card_h : {25, 24, 784}) {
+        w.LayOut(248, 0, 0xFFF1EFEC, card_h);
+        const bool visible = card_h > 24;
+        check(corner->GetVisible() == visible &&
+                  bar->children_[1]->GetVisible() == visible &&
+                  side->GetVisible() == visible,
+              "Both cutouts and the docked shadow follow exact coverage before another sync");
+      }
+      w.LayOut(248, 0, 0xFFF1EFEC, /*card_h=*/10);
+      check(!side->GetVisible(), "Fully covered cards leave no docked shadow");
+      check(right->layer()->clip_.width() > 0 && right->layer()->clip_.height() > 0 &&
+                right->layer()->clip_.y() >= right->height(),
+            "Full coverage clips outside the layer without clearing the clip");
+      w.LayOut(248, 0);
+      check_right();
+      check(side->GetVisible() && in_window(side) == strip_bounds,
+            "Expanding a covered card restores its docked shadow without another sync");
+    }
+    check(side->bounds() == gfx::Rect(0, 0, 4, 800), "Removing the bar restores the shadow");
     ntp_host.SetVisible(false);
     check(!side->GetVisible(), "Route D hides the side shadow");
     w.web->SetVisible(true);
