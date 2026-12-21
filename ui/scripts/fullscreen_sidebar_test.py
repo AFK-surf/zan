@@ -30,7 +30,7 @@ def generate(chromium):
     parts = {
         "ELIGIBLE": between(browser, "bool zan::CanFloatSidebarInFullscreen(", "\n}"),
         "TABSTRIP": between(browser, "  if (browser_widget_ && IsFullscreen() && zan::IsShellEnabled()",
-                            "zan::CanFloatSidebarInFullscreen(browser_);\n  }"),
+                            "vertical_tab_strip_region_view_->GetTabStripView() != nullptr;\n  }"),
         "EVENT_GUARD": between(vts, "    if (!zan::IsShellEnabled() || !browser_view_ || !state_controller_ ||",
                                "!vts_->GetWidget()->ShouldPaintAsActive()) {"),
         "EXPAND_GUARD": between(vts, "              if (!self->state_controller_->ShouldDisplayVerticalTabs() ||",
