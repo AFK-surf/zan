@@ -41,6 +41,9 @@
 #endif
 
 #if BUILDFLAG(IS_WIN)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 #include <windows.h>
 
 #include <commctrl.h>
@@ -1315,12 +1318,17 @@ void ZanOverlayWidget::ApplyWindowCorners() {
   if (!hwnd) {
     return;
   }
-  const bool square =
-      browser_widget->IsMaximized() || browser_widget->IsFullscreen();
+  // A popup's HWND includes transparent shadow padding around the menu.
+  // Restore the system border when the same HWND covers the browser again.
+  const bool is_popup = popup_owner_.generation != 0;
+  const bool square = is_popup || browser_widget->IsMaximized() ||
+                      browser_widget->IsFullscreen();
   const DWM_WINDOW_CORNER_PREFERENCE pref =
       square ? DWMWCP_DONOTROUND : DWMWCP_ROUND;
   DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &pref,
                         sizeof(pref));
+  const COLORREF border = is_popup ? DWMWA_COLOR_NONE : DWMWA_COLOR_DEFAULT;
+  DwmSetWindowAttribute(hwnd, DWMWA_BORDER_COLOR, &border, sizeof(border));
 #elif BUILDFLAG(IS_MAC)
   if (widget_ && browser_widget_)
     ApplyMacWindowCorners(browser_widget_);
