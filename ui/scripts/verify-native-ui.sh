@@ -219,6 +219,13 @@ for src in cc_tests:
     tasks.append((name, src, [CasBuild([*base_cxx, *srcs, *libs, "-o", out_bin], out_bin), [out_bin]], True))
 for script in py_tests:
     tasks.append((os.path.basename(script)[:-3], script, [[sys.executable, script]], True))
+crash_upload_script = f"{root}/ui/scripts/real_browser/test_crash_upload.py"
+tasks.append((
+    "test_crash_upload",
+    crash_upload_script,
+    [[sys.executable, crash_upload_script, "--self-test"]],
+    True,
+))
 
 def start_order(item):
     base = os.path.basename(item[1])
