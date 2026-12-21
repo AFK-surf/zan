@@ -47,10 +47,11 @@ fn PopupClient::set_opening(self : PopupClient, req : Option[PopupAttempt]) -> U
   self.pending.set(req is Some(_))
 }
 
-///| What the host says it can do: (popupV1, tabBatchV1, tabBatchV2, webviewSplitDragV1, updateSpaceV1, siteInfoV2, privateWindowV1, sidebarTransientDismissV1, sidebarPushV1, reorderSpacesV1, appMenuV2).
-fn sj_host_caps(j : SnapJson) -> (Bool, Bool, Bool, Bool, Bool, Bool, Bool, Bool, Bool, Bool, Bool) {
-  if !sj_begin_object(j) { return (false, false, false, false, false, false, false, false, false, false, false) }
+///| What the host says it can do: (popupV1, tabBatchV1, tabBatchV2, webviewSplitDragV1, updateSpaceV1, siteInfoV2, privateWindowV1, sidebarTransientDismissV1, sidebarPushV1, reorderSpacesV1, appMenuV2, boostFloatingV1).
+fn sj_host_caps(j : SnapJson) -> (Bool, Bool, Bool, Bool, Bool, Bool, Bool, Bool, Bool, Bool, Bool, Bool) {
+  if !sj_begin_object(j) { return (false, false, false, false, false, false, false, false, false, false, false, false) }
   let mut app_menu_v2 = false
+  let mut boost_floating_v1 = false
   let mut push = false
   let mut reorder = false
   let mut dismiss = false
@@ -73,9 +74,10 @@ fn sj_host_caps(j : SnapJson) -> (Bool, Bool, Bool, Bool, Bool, Bool, Bool, Bool
     else if sj_key_eq(j, "sidebarPushV1") { push = sj_read_bool(j, false) }
     else if sj_key_eq(j, "reorderSpacesV1") { reorder = sj_read_bool(j, false) }
     else if sj_key_eq(j, "appMenuV2") { app_menu_v2 = sj_read_bool(j, false) }
+    else if sj_key_eq(j, "boostFloatingV1") { boost_floating_v1 = sj_read_bool(j, false) }
     else { sj_skip(j) }
   }
-  (popup, batch, batch2, webview_split_drag, update_space, site_info_v2, private_window, dismiss, push, reorder, app_menu_v2)
+  (popup, batch, batch2, webview_split_drag, update_space, site_info_v2, private_window, dismiss, push, reorder, app_menu_v2, boost_floating_v1)
 }
 
 fn popup_id(epoch : Int) -> String { "sidebar-" + epoch.to_string() }

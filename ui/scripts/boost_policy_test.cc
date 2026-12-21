@@ -811,6 +811,55 @@ void TestApplyZapOps() {
       assert(wa->boosts.find("b.example") == wa->boosts.end());
       assert(wa->boosts.find("c.example") == wa->boosts.end());
     }
+
+    // 7. Full Reset invalidates in-flight OnZapStopDrainResult in both races:
+    //    (a) Styled boost with 0 saved zaps: Done starts stop-drain, then full
+    //        Reset emits resetBoostZaps before drain returns -> late ".pending"
+    //        is rejected and zapped_selectors stays empty.
+    //    (b) First Zap with NO saved boost record yet: ResetZaps bumps host
+    //        epoch BEFORE boost_not_found early return, then SaveBoost creates
+    //        blank record -> late ".pending" is rejected and list stays empty.
+    {
+      auto wa = make_win();
+
+      // (a) Existing styled boost with empty zapped_selectors.
+      BoostConfig styled;
+      styled.host = "styled.example";
+      styled.font_family = "serif";
+      wa->boosts["styled.example"] = styled;
+      const ZapEpochToken drain_tok_a = SnapshotZapEpoch(
+          shared, wa->local_hosts, wa->local_prof, "Default", "styled.example");
+      // Full Reset unconditionally calls ResetZaps -> bumps profile seq & host epoch.
+      zan::BumpProfileMutationSeq(shared, "Default");
+      InvalidateZapHostEpoch(shared, "Default", "styled.example");
+      BoostConfig blank_a;
+      blank_a.host = "styled.example";
+      wa->boosts["styled.example"] = blank_a;
+      assert(!CanCommitZapEpoch(shared, wa->local_hosts, wa->local_prof,
+                                drain_tok_a, "Default", wa->profile_id,
+                                "styled.example"));
+      assert(wa->boosts["styled.example"].zapped_selectors.empty());
+
+      // (b) First Zap on host with NO entry in boosts map yet.
+      assert(wa->boosts.find("fresh.example") == wa->boosts.end());
+      const ZapEpochToken drain_tok_b = SnapshotZapEpoch(
+          shared, wa->local_hosts, wa->local_prof, "Default", "fresh.example");
+      // ResetZaps invalidates host epoch BEFORE boost_not_found early return.
+      zan::BumpProfileMutationSeq(shared, "Default");
+      InvalidateZapHostEpoch(shared, "Default", "fresh.example");
+      const bool found_before_save =
+          wa->boosts.find("fresh.example") != wa->boosts.end();
+      assert(!found_before_save);
+      // Subsequent SaveBoost creates blank record for fresh.example.
+      BoostConfig blank_b;
+      blank_b.host = "fresh.example";
+      wa->boosts["fresh.example"] = blank_b;
+      // Late OnZapStopDrainResult carrying ".pending" must be rejected.
+      assert(!CanCommitZapEpoch(shared, wa->local_hosts, wa->local_prof,
+                                drain_tok_b, "Default", wa->profile_id,
+                                "fresh.example"));
+      assert(wa->boosts["fresh.example"].zapped_selectors.empty());
+    }
   }
 }
 
