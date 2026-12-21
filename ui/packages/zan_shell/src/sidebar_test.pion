@@ -1971,9 +1971,12 @@ test "Win11 Computer Use G2/G5/G6 fixes: unhovered tab right-edge click never cl
     let beta = ttab.get(view::Role::Button, label="Beta Docs").rect
     let close_x = beta.0 + beta.2 - 14.0
     let close_y = beta.1 + beta.3 * 0.5
-    // Move directly from outside sidebar to Beta Docs' trailing edge & click with 0ms hover dwell!
+    // Move directly from outside sidebar to Beta Docs' trailing edge & click with 0ms hover dwell (0 painted frames)!
+    ttab.set_frame_times([])
+    ttab.frames_by_clock(true)
     ttab.move_to(close_x, close_y)
     ttab.tap_once(close_x, close_y)
+    ttab.frames_by_clock(false)
     ttab.draw()
     debug_assert(!tab_calls.contains("closeTab:{\"id\":2}"), "0ms-dwell unhovered right-edge click must NEVER close Beta Docs")
     debug_assert(tab_calls.contains("activateTab:{\"id\":2}"), "0ms-dwell unhovered right-edge click must activate Beta Docs")
@@ -2018,9 +2021,12 @@ test "Win11 Computer Use G2/G5/G6 fixes: unhovered tab right-edge click never cl
     let g = tnf.get(view::Role::Button, label="Gamma").rect
     let gx = g.0 + g.2 - 14.0
     let gy = g.1 + g.3 * 0.5
+    tnf.set_frame_times([])
+    tnf.frames_by_clock(true)
     tnf.move_to(gx, gy)
     tnf.advance(1.0)
     tnf.tap_once(gx, gy)
+    tnf.frames_by_clock(false)
     tnf.run_for(200.0)
     debug_assert(nf_calls.contains("activateTab:{\"id\":3}") && !nf_calls.contains("closeTab:{\"id\":3}"), "hover, +1ms with no frame, click: selects, got " + nf_calls.join(","))
     nf_calls.clear()
@@ -2032,9 +2038,11 @@ test "Win11 Computer Use G2/G5/G6 fixes: unhovered tab right-edge click never cl
     tnf.act(view::Role::Button, view::Action::Focus, label="Close Beta Docs")
     tnf.move_to(b2.0 + 20.0, b2.1 - 200.0)
     tnf.run_for(100.0)
+    tnf.frames_by_clock(true)
     tnf.move_to(bx, by)
     tnf.advance(1.0)
     tnf.tap_once(bx, by)
+    tnf.frames_by_clock(false)
     tnf.run_for(200.0)
     debug_assert(!nf_calls.contains("closeTab:{\"id\":2}"), "pointer back onto a focus-kept close button, clicked at once: never closes, got " + nf_calls.join(","))
     nf_calls.clear()
@@ -2158,8 +2166,11 @@ test "PR #85 R1 Astra probes: canceled down + AX close, 250ms hold, cross-profil
     let hbeta = thold.get(view::Role::Button, label="Beta Docs").rect
     let hcx = hbeta.0 + hbeta.2 - 14.0
     let hcy = hbeta.1 + hbeta.3 * 0.5
+    thold.set_frame_times([])
+    thold.frames_by_clock(true)
     thold.move_to(hcx, hcy)
     thold.press_at(hcx, hcy)
+    thold.frames_by_clock(false)
     thold.run_for(250.0)
     thold.release(hcx, hcy)
     thold.run_for(250.0)
@@ -8083,5 +8094,90 @@ test "Cmd+T Space rows: no substring pollution on ch/sp/wi/it/pa/ac/or/er, expli
     debug_assert(count_spaces("spaces").length() == 0, "OTR window emits 0 Space rows for 'spaces'")
     debug_assert(count_spaces("switch space").length() == 0, "OTR window emits 0 Space rows for 'switch space'")
     debug_assert(count_spaces("work").length() == 0, "OTR window emits 0 Space rows for 'work'")
+  })
+}
+
+test "Desktop sidebar: mouse vertical drag reorders tabs without scrolling list, while wheel scrolling still works" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let store = SidebarStore::new(504, fn(m, p) { calls.push(m + ":" + p) }, fn(_, _, _, _) { () })
+    let mut tabs_json = ""
+    let mut i = 1
+    while i <= 20 {
+      if i > 1 { tabs_json = tabs_json + "," }
+      let label = if i < 10 { "Tab 0" + i.to_string() } else { "Tab " + i.to_string() }
+      let act = if i == 1 { "true" } else { "false" }
+      tabs_json = tabs_json + "{\"id\":" + i.to_string() + ",\"title\":\"" + label + "\",\"url\":\"https://t" + i.to_string() + ".example\",\"spaceId\":\"sp-1\",\"active\":" + act + "}"
+      i = i + 1
+    }
+    let snap_json = "{\"windowId\":\"w-drag-noscroll\",\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-1\",\"faviconScope\":\"p:DragNoScroll\",\"darkMode\":false,\"activeTabId\":1,\"sidebarWidth\":240,\"profiles\":[{\"id\":\"Default\",\"name\":\"Work\",\"active\":true}],\"spaces\":[{\"id\":\"sp-1\",\"name\":\"Work\",\"profileId\":\"Default\"}],\"favorites\":[],\"folders\":[],\"tabs\":[" + tabs_json + "]}"
+    store.apply_snapshot(parse_snapshot_json(snap_json))
+
+    let t = ui::Tester::tree(
+      fn(root : view::View) -> Unit { build_sidebar_view(root, store) },
+      w=240.0,
+      h=400.0,
+      platform=0,
+      theme=lg::ui_theme,
+    )
+    t.run_for(200.0)
+
+    let tab1_init = t.get(view::Role::Button, label="Tab 01").rect
+    let y0 = tab1_init.1
+    let tab2_rect = t.get(view::Role::Button, label="Tab 02").rect
+    let tab5_rect = t.get(view::Role::Button, label="Tab 05").rect
+
+    // 1) Mouse left-button vertical drag on Tab 02 -> Tab 05 must NOT scroll the list and must emit moveTab.
+    calls.clear()
+    let sx = tab2_rect.0 + 60.0
+    let sy = tab2_rect.1 + tab2_rect.3 * 0.5
+    let ey = tab5_rect.1 + tab5_rect.3 * 0.2
+    t.press_at(sx, sy)
+    t.hold_move(sx, sy + 20.0)
+    t.hold_move(sx, ey)
+    t.frame(ms=16.0)
+    let tab1_mid = t.get(view::Role::Button, label="Tab 01").rect
+    debug_assert(
+      (tab1_mid.1 - y0).abs() < 0.5,
+      "dragging Tab 02 vertically must not scroll sidebar list mid-drag (y0=" + y0.to_string() + ", got " + tab1_mid.1.to_string() + ")",
+    )
+    t.release(sx, ey)
+    t.run_for(120.0)
+    let tab1_after_drag = t.get(view::Role::Button, label="Tab 01").rect
+    debug_assert(
+      (tab1_after_drag.1 - y0).abs() < 0.5,
+      "releasing Tab 02 drag must keep sidebar list at scroll 0 (y0=" + y0.to_string() + ", got " + tab1_after_drag.1.to_string() + ")",
+    )
+    let mut saw_move = false
+    for c in calls {
+      if c.starts_with("moveTab:{\"id\":2,") { saw_move = true }
+    }
+    debug_assert(saw_move, "dragging Tab 02 vertically must still emit moveTab, got " + calls.join(","))
+
+    // 2) Mouse left-button vertical drag starting on a non-tab area inside the scrollable list (e.g. Today divider
+    //    above Tab 01) must NOT scroll the list.
+    let gx = 120.0
+    let gy = y0 - 14.0
+    t.press_at(gx, gy)
+    t.hold_move(gx, gy - 80.0)
+    t.frame(ms=16.0)
+    t.release(gx, gy - 80.0)
+    t.run_for(120.0)
+    let tab1_after_gap = t.get(view::Role::Button, label="Tab 01").rect
+    debug_assert(
+      (tab1_after_gap.1 - y0).abs() < 0.5,
+      "dragging list gap with mouse must not scroll sidebar list (y0=" + y0.to_string() + ", got " + tab1_after_gap.1.to_string() + ")",
+    )
+
+    // 3) Wheel scrolling still scrolls the overflowing sidebar list normally.
+    t.wheel(120.0, tab2_rect.1 + 40.0, 200.0)
+    t.run_for(120.0)
+    let scrolled = match t.query(view::Role::Button, label="Tab 01") {
+      Some(n) => n.rect.1 < y0 - 20.0
+      None => true
+    }
+    debug_assert(scrolled, "wheel scrolling must still scroll the overflowing sidebar list")
+
+    t.dispose()
   })
 }

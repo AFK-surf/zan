@@ -77,13 +77,16 @@ test "multi-select: Cmd and Shift change the selection only, plain click, Escape
     calls.clear()
     msel_click(t, "Alpha", ui::mod_alt)
     debug_assert(msel_ids(store) == "" && msel_methods(calls, "activateTab") == "{\"id\":2}", "Option click is plain")
-    // A tap that comes too soon to close (0ms on the row's trailing edge) with Cmd toggles: it neither closes nor shows.
+    // A tap that comes too soon to close (0ms on the row's trailing edge, 0 painted frames) with Cmd toggles: it neither closes nor shows.
     calls.clear()
     let (bx, by, bw, bh) = t.get(view::Role::Button, label="Beta").rect
+    t.set_frame_times([])
+    t.frames_by_clock(true)
     t.move_to(bx + bw - 14.0, by + bh / 2.0)
     t.hold_mods(ui::mod_cmd)
     t.tap_once(bx + bw - 14.0, by + bh / 2.0)
     t.hold_mods(0)
+    t.frames_by_clock(false)
     t.run_for(120.0)
     debug_assert(msel_ids(store) == "1,3" && calls.length() == 0, "unarmed X with Cmd only toggles: " + msel_ids(store) + " " + calls.length().to_string())
     // A drag moves one tab: the selection ends as it lifts.
