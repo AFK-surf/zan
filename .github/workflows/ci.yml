@@ -1434,7 +1434,7 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: ${{ runner.temp }}/pion-cas
-          key: zan-macos-ui-pion-cas-v2-${{ env.MACOS_TC_ID }}-${{ steps.deps.outputs.pion_rev }}-${{ steps.deps.outputs.invar_rev }}-${{ hashFiles('ui/packages/**', 'updater/pion/**', 'ui/scripts/deps-icons.sh', 'ui/scripts/gen_icon_pack.py', 'ui/scripts/icon_map.txt', 'ui/scripts/icon_pack_empty/**') }}
+          key: zan-macos-ui-pion-cas-v2-${{ env.MACOS_TC_ID }}-${{ steps.deps.outputs.pion_rev }}-${{ steps.deps.outputs.invar_rev }}-${{ hashFiles('ui/packages/**', 'updater/pion/**', 'ui/scripts/deps-icons.sh', 'ui/scripts/gen_icon_pack.py', 'ui/scripts/icon_map.txt', 'ui/scripts/icon_pack_empty/**', 'ui/scripts/build-mac-gpu.sh') }}
           restore-keys: |
             zan-macos-ui-pion-cas-v2-${{ env.MACOS_TC_ID }}-${{ steps.deps.outputs.pion_rev }}-${{ steps.deps.outputs.invar_rev }}-
             zan-macos-ui-pion-cas-v2-${{ env.MACOS_TC_ID }}-${{ steps.deps.outputs.pion_rev }}-
@@ -1521,7 +1521,7 @@ jobs:
           ZAN_BROWSER_CHANGED: ${{ needs.changes.outputs.browser }}
         run: |
           set -euo pipefail
-          pack_args=(cache pack-ci --cache-dir "$RUNNER_TEMP/pion-cas" --drop-ssa --drop-testbin --locks ui/packages/shell_ui/pion.lock,ui/packages/zan_shell/pion.lock,updater/pion/pion.lock --json)
+          pack_args=(cache pack-ci --cache-dir "$RUNNER_TEMP/pion-cas" --drop-ssa --drop-testbin --locks ui/packages/shell_ui/pion.lock,ui/packages/zan_shell/pion.lock,updater/pion/pion.lock,ui/deps/invar/pion.lock --json)
           if [ "$ZAN_BROWSER_CHANGED" = "true" ]; then
             pack_args+=(--used-since "$PION_CAS_SINCE")
           fi

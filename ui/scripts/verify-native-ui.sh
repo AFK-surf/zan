@@ -428,6 +428,12 @@ PY
     ARC_IMPORT_PID=$!
   fi
 
+  # A cold GPU checkout runs pionc check. Finish that cache write before the remote build starts.
+  (
+    source "$ROOT/ui/deps/invar/packages/host/remote/gpu_native.sh"
+    PIONC="$PIONC" iv_resolve_gpu_native_dir "$ROOT/ui/deps/invar" >/dev/null
+  )
+
   # Build and verify libzan_invar_gpu.dylib alongside the independent remote/shell cdylibs and AppKit harnesses.
   (
     set -euo pipefail

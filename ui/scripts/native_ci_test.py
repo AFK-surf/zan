@@ -994,6 +994,7 @@ class NativeCI(unittest.TestCase):
                     "ui/packages/zan_shell/pion.lock",
                     "updater/pion/pion.lock",
                 ),
+                "required_runtime_locks": ("ui/deps/invar/pion.lock",),
             },
             "native-ui-win": {
                 "shell": "cmd",
@@ -1069,7 +1070,7 @@ class NativeCI(unittest.TestCase):
                     errors.append(f"{job_name}: pion-cas-pack must pass --locks")
                 else:
                     locks = set(m_locks.group(1).split(","))
-                    for req in spec["required_locks"]:
+                    for req in spec["required_locks"] + spec.get("required_runtime_locks", ()):
                         if req not in locks:
                             errors.append(f"{job_name}: pion-cas-pack --locks missing {req}")
             for req in spec["required_locks"]:
@@ -1131,6 +1132,10 @@ class NativeCI(unittest.TestCase):
             1,
         )
         self.assertTrue(any("installer/ui/pion.lock" in e for e in self._check_pion_cas_pack_guards(mutated_missing_installer_lock, repo_root)))
+
+        missing_invar = ci_yml.replace(",ui/deps/invar/pion.lock", "")
+        self.assertIn("native-ui: pion-cas-pack --locks missing ui/deps/invar/pion.lock",
+                      self._check_pion_cas_pack_guards(missing_invar, repo_root))
 
         mutated_missing_macos_lock = ci_yml.replace(
             "--locks ui/packages/shell_ui/pion.lock,ui/packages/zan_shell/pion.lock,updater/pion/pion.lock",
@@ -1450,6 +1455,37 @@ class NativeCI(unittest.TestCase):
         leak_pos = verify_text.index("run_leak_gate_parallel")
         self.assertLess(run_pos, leak_pos)
         self.assertNotIn("wait ", verify_text[run_pos:leak_pos], f"no background wait may remain after {deferred_bin}")
+
+    def test_macos_gpu_cache_keys_match(self):
+        workflows = SCRIPTS.parent.parent / ".github/workflows"
+        ci, release = [(workflows / name).read_text(encoding="utf-8") for name in ("ci.yml", "release.yml")]
+
+        def keys_match(left, right):
+            pattern = r"(?m)^ +key: (zan-macos-ui-pion-cas-v2-.*)$"
+            keys = re.findall(pattern, left)
+            return (len(keys) == 1 and keys == re.findall(pattern, right)
+                    and re.search(r"hashFiles\([^)]*'ui/scripts/build-mac-gpu\.sh'", keys[0]) is not None)
+
+        self.assertTrue(keys_match(ci, release))
+        old_ci, old_release = [s.replace("'ui/scripts/build-mac-gpu.sh'", "'other'") for s in (ci, release)]
+        self.assertFalse(keys_match(old_ci, release))
+        self.assertFalse(keys_match(ci, old_release))
+        self.assertFalse(keys_match(old_ci, old_release))
+
+    def test_macos_gpu_checkout_precedes_parallel_builds(self):
+        script = (SCRIPTS / "verify-native-ui.sh").read_text(encoding="utf-8")
+        resolve = 'PIONC="$PIONC" iv_resolve_gpu_native_dir "$ROOT/ui/deps/invar" >/dev/null'
+
+        def serial_checkout(text):
+            checkout = text.find(f'{resolve}\n  )\n')
+            return 0 <= checkout < min(text.find(marker) for marker in (
+                'bash "$ROOT/ui/scripts/build-mac-gpu.sh"', "GPU_PID=$!", 'bash "$ROOT/ui/scripts/build-mac-remote.sh"',
+            ))
+
+        self.assertTrue(serial_checkout(script))
+        self.assertFalse(serial_checkout(script.replace(resolve, ":")))
+        self.assertFalse(serial_checkout(script.replace(resolve, ":") + f"{resolve}\n  )\n"))
+        self.assertFalse(serial_checkout(script.replace(f"{resolve}\n  )", f"{resolve}\n  ) &")))
 
     def test_macos_deferred_gpu_probe_runs_after_background_waits_and_before_leak_gate(self):
         verify_text = (SCRIPTS / "verify-native-ui.sh").read_text(encoding="utf-8")
