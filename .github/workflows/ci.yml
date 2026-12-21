@@ -29,6 +29,11 @@ on:
         options:
           - 'all'
           - 'profiles'
+      only_job:
+        description: 'Optional single job id to run on workflow_dispatch (empty or all = full matrix; e.g. updater-win-sfx, native-ui-win, native-ui, native-ui-offline, updater, updater-win, win-installer-smoke, browser-mac, browser-win, patch-cold-check)'
+        required: false
+        type: string
+        default: ''
   schedule:
     - cron: '17 */4 * * *'
   # The merge queue builds each queued group on the main it would land on; Integration Required judges that result.
@@ -39,7 +44,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.event_name }}-${{ github.ref }}
+  group: ci-${{ github.event_name }}-${{ github.ref }}${{ github.event_name == 'workflow_dispatch' && format('-{0}', github.run_id) || '' }}
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
@@ -56,11 +61,13 @@ jobs:
       updater_win_sfx: ${{ steps.filter.outputs.updater_win_sfx }}
       installer: ${{ steps.filter.outputs.installer }}
       ui: ${{ steps.filter.outputs.ui }}
+      ui_win_pr: ${{ steps.filter.outputs.ui_win_pr }}
       browser: ${{ steps.filter.outputs.browser }}
       leak_long: ${{ steps.filter.outputs.leak_long }}
       patch_cold: ${{ steps.filter.outputs.patch_cold }}
       browser_repeats: ${{ steps.soak.outputs.repeats }}
       browser_suites: ${{ steps.soak.outputs.suites }}
+      only_job: ${{ steps.only_job.outputs.only_job }}
     steps:
       - name: Record job start
         shell: bash
@@ -113,6 +120,27 @@ jobs:
             exit 1
           fi
           printf 'repeats=%s\nsuites=%s\n' "${repeats}" "${suites}" >> "$GITHUB_OUTPUT"
+      - name: Resolve workflow_dispatch only_job input
+        id: only_job
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_ONLY_JOB: ${{ inputs.only_job }}
+        run: |
+          set -euo pipefail
+          if [[ "${EVENT_NAME}" != "workflow_dispatch" ]]; then
+            printf 'only_job=\n' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          only_job="${INPUT_ONLY_JOB:-}"
+          case "${only_job}" in
+            ""|all) only_job="" ;;
+            updater|updater-win|updater-win-sfx|win-installer-smoke|native-ui|native-ui-offline|native-ui-win|browser-mac|browser-win|patch-cold-check) ;;
+            *)
+              echo "::error::Invalid only_job input (expected empty, 'all', or one of: updater, updater-win, updater-win-sfx, win-installer-smoke, native-ui, native-ui-offline, native-ui-win, browser-mac, browser-win, patch-cold-check)" >&2
+              exit 1
+              ;;
+          esac
+          printf 'only_job=%s\n' "${only_job}" >> "$GITHUB_OUTPUT"
       # On every run, whatever changed: which engine sources the published hosts in engine-manifest.json were not
       # built from (the real browser cases run those hosts, so a change listed here is C++ no case has compiled), and
       # that no published artifact's build record was changed, dropped or rebound since the base. Fails only on an
@@ -146,7 +174,7 @@ jobs:
     # Scheduled runs warm main's caches. Manual runs exercise the full matrix.
     name: Pion Updater Tests
     needs: changes
-    if: needs.changes.outputs.updater == 'true'
+    if: needs.changes.outputs.updater == 'true' && (github.event_name != 'workflow_dispatch' || needs.changes.outputs.only_job == '' || needs.changes.outputs.only_job == 'updater')
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -384,7 +412,7 @@ jobs:
   updater-win:
     name: Pion Updater Tests (Windows)
     needs: changes
-    if: needs.changes.outputs.updater_win == 'true'
+    if: needs.changes.outputs.updater_win == 'true' && (github.event_name != 'workflow_dispatch' || needs.changes.outputs.only_job == '' || needs.changes.outputs.only_job == 'updater-win')
     runs-on: windows-latest
     timeout-minutes: 10
     permissions:
@@ -532,7 +560,7 @@ jobs:
     # Full PF64 machine-scope ZANSFX02 acceptance suite (T1-T17 including the v0.5.14 service handoff), including signtool-signed SFX.
     name: Windows PF64 Machine Installer Acceptance (ZANSFX02)
     needs: changes
-    if: needs.changes.outputs.updater_win_sfx == 'true' && github.event_name != 'pull_request' && github.event_name != 'schedule'
+    if: needs.changes.outputs.updater_win_sfx == 'true' && github.event_name != 'pull_request' && github.event_name != 'schedule' && (github.event_name != 'workflow_dispatch' || needs.changes.outputs.only_job == '' || needs.changes.outputs.only_job == 'updater-win-sfx')
     runs-on: windows-latest
     timeout-minutes: 20
     steps:
@@ -587,7 +615,7 @@ jobs:
   win-installer-smoke:
     name: Windows Single-File Pion+Invar SFX E2E Smoke
     needs: changes
-    if: needs.changes.outputs.installer == 'true' && github.event_name != 'pull_request'
+    if: needs.changes.outputs.installer == 'true' && github.event_name != 'pull_request' && (github.event_name != 'workflow_dispatch' || needs.changes.outputs.only_job == '' || needs.changes.outputs.only_job == 'win-installer-smoke')
     runs-on: windows-2022
     timeout-minutes: 20
     permissions:
@@ -1264,7 +1292,7 @@ jobs:
       trace_digest: ${{ steps.trace.outputs.artifact-digest }}
     name: Native GPU UI (Pion+Invar macOS Tests & AppKit Smoke)
     needs: changes
-    if: needs.changes.outputs.ui == 'true' && github.event_name != 'pull_request'
+    if: needs.changes.outputs.ui == 'true' && github.event_name != 'pull_request' && (github.event_name != 'workflow_dispatch' || needs.changes.outputs.only_job == '' || needs.changes.outputs.only_job == 'native-ui' || needs.changes.outputs.only_job == 'browser-mac')
     runs-on: macos-15
     # 8m20s has been seen with the long leak gate and the real browser cases both due: 15 leaves a slow runner room.
     timeout-minutes: 15
@@ -1552,7 +1580,7 @@ jobs:
     # main it saves the Linux pinned Invar + Pion std cache so pull requests and merge groups skip cloning them.
     name: Native UI Offline Tests (C++20 Sanitizers & Python)
     needs: changes
-    if: needs.changes.outputs.ui == 'true'
+    if: needs.changes.outputs.ui == 'true' && (github.event_name != 'workflow_dispatch' || needs.changes.outputs.only_job == '' || needs.changes.outputs.only_job == 'native-ui-offline')
     runs-on: ubuntu-latest
     timeout-minutes: 8
     permissions:
@@ -1684,7 +1712,7 @@ jobs:
       trace_digest: ${{ steps.trace.outputs.artifact-digest }}
     name: Native GPU UI (Pion+Invar Windows DLL & Win32 Embed Smoke)
     needs: changes
-    if: needs.changes.outputs.ui == 'true' && github.event_name != 'pull_request'
+    if: needs.changes.outputs.ui == 'true' && (github.event_name != 'pull_request' || needs.changes.outputs.ui_win_pr == 'true') && (github.event_name != 'workflow_dispatch' || needs.changes.outputs.only_job == '' || needs.changes.outputs.only_job == 'native-ui-win' || needs.changes.outputs.only_job == 'browser-win')
     runs-on: windows-2022
     timeout-minutes: 15
     permissions:
@@ -1970,7 +1998,7 @@ jobs:
   browser-mac:
     name: Browser darwin-arm64
     needs: [changes, native-ui]
-    if: needs.changes.outputs.browser == 'true' && github.event_name != 'pull_request' && github.event_name != 'schedule'
+    if: needs.changes.outputs.browser == 'true' && github.event_name != 'pull_request' && github.event_name != 'schedule' && (github.event_name != 'workflow_dispatch' || needs.changes.outputs.only_job == '' || needs.changes.outputs.only_job == 'browser-mac')
     permissions:
       contents: read
       actions: read
@@ -1987,7 +2015,7 @@ jobs:
   browser-win:
     name: Browser win32-x64
     needs: [changes, native-ui-win]
-    if: needs.changes.outputs.browser == 'true' && github.event_name != 'pull_request' && github.event_name != 'schedule'
+    if: needs.changes.outputs.browser == 'true' && github.event_name != 'pull_request' && github.event_name != 'schedule' && (github.event_name != 'workflow_dispatch' || needs.changes.outputs.only_job == '' || needs.changes.outputs.only_job == 'browser-win')
     permissions:
       contents: read
       actions: read
@@ -2006,7 +2034,7 @@ jobs:
     # engine/patches/manifest.json.
     name: Patch Manifest Cold Check
     needs: changes
-    if: needs.changes.outputs.patch_cold == 'true'
+    if: needs.changes.outputs.patch_cold == 'true' && (github.event_name != 'workflow_dispatch' || needs.changes.outputs.only_job == '' || needs.changes.outputs.only_job == 'patch-cold-check')
     runs-on: ubuntu-latest
     timeout-minutes: 3
     steps:

@@ -13,27 +13,45 @@ import json
 import os
 import sys
 
-OUTPUTS = ("updater", "updater_win", "updater_win_sfx", "installer", "ui", "browser", "leak_long", "patch_cold")
+OUTPUTS = ("updater", "updater_win", "updater_win_sfx", "installer", "ui", "ui_win_pr", "browser", "leak_long", "patch_cold")
 
 # One definition for both --spec and the gate. Ready and draft PRs use the same updater checks.
-def job(output, *excluded):
-    expr = f"needs.changes.outputs.{output} == 'true'"
+def job(name, output, *excluded, pr_output=None, only_aliases=()):
+    parts = [f"needs.changes.outputs.{output} == 'true'"]
+    if pr_output is not None:
+        parts.append(f"(github.event_name != 'pull_request' || needs.changes.outputs.{pr_output} == 'true')")
     for event in excluded:
-        expr += f" && github.event_name != '{event}'"
-    return expr, lambda outputs, event: outputs[output] and event not in excluded
+        parts.append(f"github.event_name != '{event}'")
+    allowed = (name, *only_aliases)
+    only_checks = " || ".join(f"needs.changes.outputs.only_job == '{j}'" for j in allowed)
+    parts.append(f"(github.event_name != 'workflow_dispatch' || needs.changes.outputs.only_job == '' || {only_checks})")
+    expr = " && ".join(parts)
+
+    def due_fn(outputs, event, only_job):
+        if not outputs[output]:
+            return False
+        if pr_output is not None and event == "pull_request" and not outputs[pr_output]:
+            return False
+        if event in excluded:
+            return False
+        if event == "workflow_dispatch" and only_job and only_job not in allowed:
+            return False
+        return True
+
+    return expr, due_fn
 
 
 JOBS = {
-    "updater": job("updater"),
-    "updater-win": job("updater_win"),
-    "updater-win-sfx": job("updater_win_sfx", "pull_request", "schedule"),
-    "win-installer-smoke": job("installer", "pull_request"),
-    "native-ui": job("ui", "pull_request"),
-    "native-ui-offline": job("ui"),
-    "native-ui-win": job("ui", "pull_request"),
-    "browser-mac": job("browser", "pull_request", "schedule"),
-    "browser-win": job("browser", "pull_request", "schedule"),
-    "patch-cold-check": job("patch_cold"),
+    "updater": job("updater", "updater"),
+    "updater-win": job("updater-win", "updater_win"),
+    "updater-win-sfx": job("updater-win-sfx", "updater_win_sfx", "pull_request", "schedule"),
+    "win-installer-smoke": job("win-installer-smoke", "installer", "pull_request"),
+    "native-ui": job("native-ui", "ui", "pull_request", only_aliases=("browser-mac",)),
+    "native-ui-offline": job("native-ui-offline", "ui"),
+    "native-ui-win": job("native-ui-win", "ui", pr_output="ui_win_pr", only_aliases=("browser-win",)),
+    "browser-mac": job("browser-mac", "browser", "pull_request", "schedule"),
+    "browser-win": job("browser-win", "browser", "pull_request", "schedule"),
+    "patch-cold-check": job("patch-cold-check", "patch_cold"),
 }
 
 
@@ -61,26 +79,37 @@ def judge(needs, event):
         if value not in ("true", "false"):
             bad(f"changes: output {name}={value!r} (must be 'true' or 'false')")
         outputs[name] = value == "true"
+    only_job = raw.get("only_job", "")
+    if not isinstance(only_job, str):
+        bad(f"changes: output only_job={only_job!r} (must be a string)")
+        only_job = ""
     if event not in ("pull_request", "merge_group", "push", "schedule", "workflow_dispatch"):
         bad(f"unknown event {event!r}")
-    if event == "schedule" and any(outputs[k] for k in ("updater", "updater_win_sfx", "browser", "leak_long")):
+    if event != "workflow_dispatch" and only_job:
+        bad(f"{event} must not set only_job={only_job!r}")
+    if event == "workflow_dispatch" and only_job and only_job not in JOBS:
+        bad(f"workflow_dispatch unknown only_job={only_job!r}")
+    if event == "schedule" and any(outputs[k] for k in ("updater", "updater_win_sfx", "browser", "leak_long", "ui_win_pr")):
         bad("schedule may only select cache jobs")
+    if outputs.get("ui_win_pr") and not outputs.get("ui"):
+        bad("changes: ui_win_pr=true requires ui=true")
     if event == "workflow_dispatch" and not all(outputs.values()):
         bad("workflow_dispatch must select the full matrix")
     if not ok:
         return ok, lines
-    lines.append("ok    changes: success (" + " ".join(f"{k}={raw[k]}" for k in OUTPUTS) + ")")
-    for job, (_, due_fn) in JOBS.items():
-        result = needs[job].get("result")
-        due = due_fn(outputs, event)
+    suffix = f" only_job={only_job}" if only_job else ""
+    lines.append("ok    changes: success (" + " ".join(f"{k}={raw[k]}" for k in OUTPUTS) + suffix + ")")
+    for job_name, (_, due_fn) in JOBS.items():
+        result = needs[job_name].get("result")
+        due = due_fn(outputs, event, only_job)
         if due and result == "success":
-            lines.append(f"ok    {job}: success")
+            lines.append(f"ok    {job_name}: success")
         elif due:
-            bad(f"{job}: due, result {result!r}")
+            bad(f"{job_name}: due, result {result!r}")
         elif result == "skipped":
-            lines.append(f"ok    {job}: skipped as planned")
+            lines.append(f"ok    {job_name}: skipped as planned")
         else:
-            bad(f"{job}: not due, result {result!r} (integration-required.py out of date with ci.yml?)")
+            bad(f"{job_name}: not due, result {result!r} (integration-required.py out of date with ci.yml?)")
     return ok, lines
 
 
