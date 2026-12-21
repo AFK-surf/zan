@@ -447,20 +447,92 @@ class NativeCI(unittest.TestCase):
         t.start()
         return t, started, lock, first_batch, release, box
 
+    def _observe_ready_polls(self):
+        real_read = run_win_tests._read_ready_file
+        none_count = 0
+        polled_none = threading.Event()
+        polled_ready = threading.Event()
+
+        def spy(path: str):
+            nonlocal none_count
+            res = real_read(path)
+            if res is None:
+                none_count += 1
+                if none_count >= 2:
+                    polled_none.set()
+            else:
+                polled_ready.set()
+            return res
+
+        return spy, polled_none, polled_ready
+
+    def test_read_ready_file_treats_empty_file_as_pending(self):
+        ready_file = self.root / "updater_ready"
+        self.assertIsNone(run_win_tests._read_ready_file(str(ready_file)))
+        ready_file.write_text("", encoding="utf-8")
+        self.assertIsNone(run_win_tests._read_ready_file(str(ready_file)))
+        ready_file.write_text(" \n\t ", encoding="utf-8")
+        self.assertIsNone(run_win_tests._read_ready_file(str(ready_file)))
+        run_win_ci._write_ready_file(str(ready_file), True)
+        self.assertEqual(run_win_tests._read_ready_file(str(ready_file)), "ok")
+        run_win_ci._write_ready_file(str(ready_file), False)
+        self.assertEqual(run_win_tests._read_ready_file(str(ready_file)), "fail")
+
+        # An empty ready_file stays deferred instead of being misclassified as prebuild_updater failed.
+        ready_file.write_text("", encoding="utf-8")
+        tasks = [("updater_wire_parity_test.py", "updater_wire_parity_test.py", [["upd"]])]
+        spy, polled_none, polled_ready = self._observe_ready_polls()
+        started: list[str] = []
+        box: dict[str, object] = {}
+
+        def fake_runner(cmds):
+            started.append(cmds[0][0])
+            return 0, "ok\n", 0.01
+
+        with mock.patch.object(run_win_tests, "_read_ready_file", side_effect=spy):
+            t = threading.Thread(
+                target=lambda: box.__setitem__(
+                    "out",
+                    execute_tasks(
+                        tasks, workers=1, updater_ready_file=str(ready_file), poll_interval=0.02, runner=fake_runner,
+                    ),
+                )
+            )
+            t.start()
+            try:
+                self.assertTrue(polled_none.wait(timeout=5.0))
+                self.assertTrue(t.is_alive())
+                self.assertEqual(started, [])
+                run_win_ci._write_ready_file(str(ready_file), True)
+                self.assertTrue(polled_ready.wait(timeout=5.0))
+            finally:
+                if not ready_file.exists() or not ready_file.read_text(encoding="utf-8").strip():
+                    run_win_ci._write_ready_file(str(ready_file), False)
+                t.join(timeout=5.0)
+        self.assertFalse(t.is_alive())
+        self.assertEqual(started, ["upd"])
+        self.assertEqual(box["out"][0]["updater_wire_parity_test.py"][0], 0)
+
     def test_win_tests_defer_updater_parity_until_ready_ok(self):
         ready_file = self.root / "updater_ready"
         names = ["updater_wire_parity_test.py", "a_test.py", "b_test.py", "c_test.py", "d_test.py"]
         tasks = [(n, n, [[n]]) for n in names]
-        t, started, lock, first_batch, release, box = self._run_deferred_pool(tasks, ready_file)
-        self.assertTrue(first_batch.wait(timeout=5.0))
-        threading.Event().wait(0.1)
-        with lock:
-            # The other harnesses fill every slot at once; the updater one waits for the prebuild.
-            self.assertEqual(started, ["a_test.py", "b_test.py", "c_test.py"])
-        ready_file.write_text("ok\n", encoding="utf-8")
-        threading.Event().wait(0.1)
-        release.set()
-        t.join(timeout=5.0)
+        spy, polled_none, polled_ready = self._observe_ready_polls()
+        with mock.patch.object(run_win_tests, "_read_ready_file", side_effect=spy):
+            t, started, lock, first_batch, release, box = self._run_deferred_pool(tasks, ready_file)
+            try:
+                self.assertTrue(first_batch.wait(timeout=5.0))
+                self.assertTrue(polled_none.wait(timeout=5.0))
+                with lock:
+                    # The other harnesses fill every slot at once; the updater one waits for the prebuild.
+                    self.assertCountEqual(started, ["a_test.py", "b_test.py", "c_test.py"])
+                run_win_ci._write_ready_file(str(ready_file), True)
+                self.assertTrue(polled_ready.wait(timeout=5.0))
+            finally:
+                if not ready_file.exists() or not ready_file.read_text(encoding="utf-8").strip():
+                    run_win_ci._write_ready_file(str(ready_file), False)
+                release.set()
+                t.join(timeout=5.0)
         self.assertFalse(t.is_alive())
         completed, _ = box["out"]
         self.assertEqual(set(completed), set(names))
@@ -468,12 +540,19 @@ class NativeCI(unittest.TestCase):
 
         # Once ready, it jumps ahead of everything still queued (one slot, so the start order is the queue order).
         ready_file.unlink()
-        t, started, lock, first_batch, release, box = self._run_deferred_pool(tasks, ready_file, workers=1)
-        self.assertTrue(first_batch.wait(timeout=5.0))
-        ready_file.write_text("ok\n", encoding="utf-8")
-        threading.Event().wait(0.1)
-        release.set()
-        t.join(timeout=5.0)
+        spy, polled_none, polled_ready = self._observe_ready_polls()
+        with mock.patch.object(run_win_tests, "_read_ready_file", side_effect=spy):
+            t, started, lock, first_batch, release, box = self._run_deferred_pool(tasks, ready_file, workers=1)
+            try:
+                self.assertTrue(first_batch.wait(timeout=5.0))
+                self.assertTrue(polled_none.wait(timeout=5.0))
+                run_win_ci._write_ready_file(str(ready_file), True)
+                self.assertTrue(polled_ready.wait(timeout=5.0))
+            finally:
+                if not ready_file.exists() or not ready_file.read_text(encoding="utf-8").strip():
+                    run_win_ci._write_ready_file(str(ready_file), False)
+                release.set()
+                t.join(timeout=5.0)
         self.assertFalse(t.is_alive())
         self.assertEqual(started, ["a_test.py", "updater_wire_parity_test.py", "b_test.py", "c_test.py", "d_test.py"])
 
@@ -481,11 +560,18 @@ class NativeCI(unittest.TestCase):
         ready_file = self.root / "updater_ready"
         names = ["updater_wire_parity_test.py", "a_test.py", "b_test.py"]
         tasks = [(n, n, [[n]]) for n in names]
-        t, started, lock, first_batch, release, box = self._run_deferred_pool(tasks, ready_file)
-        self.assertTrue(first_batch.wait(timeout=5.0))
-        ready_file.write_text("fail\n", encoding="utf-8")
-        release.set()
-        t.join(timeout=5.0)
+        spy, _, polled_ready = self._observe_ready_polls()
+        with mock.patch.object(run_win_tests, "_read_ready_file", side_effect=spy):
+            t, started, lock, first_batch, release, box = self._run_deferred_pool(tasks, ready_file)
+            try:
+                self.assertTrue(first_batch.wait(timeout=5.0))
+                run_win_ci._write_ready_file(str(ready_file), False)
+                self.assertTrue(polled_ready.wait(timeout=5.0))
+            finally:
+                if not ready_file.exists() or not ready_file.read_text(encoding="utf-8").strip():
+                    run_win_ci._write_ready_file(str(ready_file), False)
+                release.set()
+                t.join(timeout=5.0)
         self.assertFalse(t.is_alive(), "must not hang once the prebuild failed")
         self.assertNotIn("updater_wire_parity_test.py", started)
         completed, _ = box["out"]
@@ -507,13 +593,20 @@ class NativeCI(unittest.TestCase):
                 tasks, workers=3, updater_ready_file=str(ready_file), poll_interval=0.02, runner=fake_runner,
             )
 
-        t = threading.Thread(target=run_pool)
-        t.start()
-        threading.Event().wait(0.15)
-        self.assertTrue(t.is_alive(), "must keep waiting for the ready file, never return with the task unrun")
-        self.assertEqual(started, [])
-        ready_file.write_text("ok\n", encoding="utf-8")
-        t.join(timeout=5.0)
+        spy, polled_none, polled_ready = self._observe_ready_polls()
+        with mock.patch.object(run_win_tests, "_read_ready_file", side_effect=spy):
+            t = threading.Thread(target=run_pool)
+            t.start()
+            try:
+                self.assertTrue(polled_none.wait(timeout=5.0))
+                self.assertTrue(t.is_alive(), "must keep waiting for the ready file, never return with the task unrun")
+                self.assertEqual(started, [])
+                run_win_ci._write_ready_file(str(ready_file), True)
+                self.assertTrue(polled_ready.wait(timeout=5.0))
+            finally:
+                if not ready_file.exists() or not ready_file.read_text(encoding="utf-8").strip():
+                    run_win_ci._write_ready_file(str(ready_file), False)
+                t.join(timeout=5.0)
         self.assertFalse(t.is_alive())
         self.assertEqual(started, ["upd"])
         self.assertEqual(box["out"][0]["updater_wire_parity_test.py"][0], 0)
