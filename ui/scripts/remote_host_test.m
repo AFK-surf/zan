@@ -2,6 +2,8 @@
 #include <assert.h>
 #include <dlfcn.h>
 #include <mach/mach.h>
+#include <stdio.h>
+#include <stdlib.h>
 #include "zan_remote_api.h"
 #include "zan_invar_clip_mac.h"
 #include "iv_gpu.h"
@@ -97,7 +99,30 @@ static NSData *drawSizeAt(const char *why, unsigned width, unsigned height, doub
   [out writeData:[NSData dataWithBytes:&size length:sizeof(size)]];
   [out writeData:packet];
   NSData *digest = [answers.fileHandleForReading readDataOfLength:32];
-  assert(digest.length == 32);
+  if (digest.length != 32) {
+    for (int i = 0; i < 20 && task.running; ++i)
+      [NSThread sleepForTimeInterval:0.01];
+    BOOL running = task.running;
+    if (running) {
+      fprintf(stderr,
+              "remote_host_test: short digest why=%s epoch=%llu generation=%llu surface=%u "
+              "serial=%llu slot=%u size=%ux%u digest.length=%zu gpu.pid=%d gpu.running=1\n",
+              why, (unsigned long long)lease.epoch, (unsigned long long)lease.generation,
+              lease.surface, (unsigned long long)lease.serial, lease.slot, width, height,
+              (size_t)digest.length, task.processIdentifier);
+    } else {
+      fprintf(stderr,
+              "remote_host_test: short digest why=%s epoch=%llu generation=%llu surface=%u "
+              "serial=%llu slot=%u size=%ux%u digest.length=%zu gpu.pid=%d gpu.running=0 "
+              "terminationReason=%ld terminationStatus=%d\n",
+              why, (unsigned long long)lease.epoch, (unsigned long long)lease.generation,
+              lease.surface, (unsigned long long)lease.serial, lease.slot, width, height,
+              (size_t)digest.length, task.processIdentifier,
+              (long)task.terminationReason, task.terminationStatus);
+    }
+    fflush(stderr);
+    abort();
+  }
   printf("%s epoch=%llu generation=%llu flags=%u instances=%u glyphs=%u images=%u sha256=",
          why, lease.epoch, lease.generation, frame.flags, frame.instance_count, glyphs, images);
   for (int i=0; i<32; ++i) printf("%02x", ((const uint8_t *)digest.bytes)[i]);
