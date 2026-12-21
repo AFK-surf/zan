@@ -127,7 +127,7 @@ jobs:
 
       - name: Run release script & patch unit tests
         run: |
-          node --test engine/scripts/patch-manifest.test.mjs engine/scripts/verify-host-artifacts.test.mjs engine/scripts/patch-contracts.test.mjs engine/scripts/engine-gn.test.mjs engine/scripts/engine-build-id.test.mjs scripts/release/provision-profile-mac.test.mjs scripts/release/notary-mac.test.mjs scripts/release/packaging.test.mjs scripts/release/sign-win.test.mjs scripts/release/r2-state.test.mjs scripts/release/r2-s3.test.mjs scripts/release/publish-r2-release.test.mjs scripts/release/size-gate.test.mjs scripts/release/check-chromium-channel.test.mjs scripts/release/check-changelog-drift.test.mjs
+          node --test engine/scripts/patch-manifest.test.mjs engine/scripts/verify-host-artifacts.test.mjs engine/scripts/patch-contracts.test.mjs engine/scripts/engine-gn.test.mjs engine/scripts/engine-build-id.test.mjs scripts/release/provision-profile-mac.test.mjs scripts/release/notary-mac.test.mjs scripts/release/packaging.test.mjs scripts/release/sign-win.test.mjs scripts/release/r2-state.test.mjs scripts/release/r2-s3.test.mjs scripts/release/publish-r2-release.test.mjs scripts/release/size-gate.test.mjs scripts/release/check-chromium-channel.test.mjs scripts/release/check-changelog-drift.test.mjs scripts/release/release-cut.test.mjs
           bash .github/scripts/test-verify-reuse-run-sha.sh
 
       - name: Verify Chromium Stable channel

@@ -1,0 +1,1112 @@
+import assert from "node:assert/strict";
+import crypto from "node:crypto";
+import { execFileSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { describe, it } from "node:test";
+import { recordFor } from "../../engine/scripts/engine-build-id.mjs";
+import {
+  classifyOpenPrs,
+  discoverBaselines,
+  main,
+  runCutHosts,
+  runPlan,
+  runPrepare,
+  runPublish,
+} from "./release-cut.mjs";
+
+const CHROMIUM_COMMIT = "d5259508ce2741a8a95a777bc5322901f84ffbf2";
+const CHROMIUM_VERSION = "159.0.8154.113";
+const SHA_MAC_1 = "1".repeat(64);
+const SHA_WIN_1 = "2".repeat(64);
+const SHA_MAC_2 = "3".repeat(64);
+const SHA_WIN_2 = "4".repeat(64);
+const TREE_MAC = "a".repeat(64);
+const TREE_WIN = "b".repeat(64);
+
+function git(repo, args) {
+  return execFileSync("git", ["-C", repo, ...args], {
+    encoding: "utf8",
+    stdio: ["ignore", "pipe", "pipe"],
+  }).trim();
+}
+
+function writeFile(repo, rel, content) {
+  const full = path.join(repo, rel);
+  fs.mkdirSync(path.dirname(full), { recursive: true });
+  fs.writeFileSync(full, content, "utf8");
+}
+
+function graphqlPrsResponse(prs, { hasNextPage = false, endCursor = null } = {}) {
+  return JSON.stringify({
+    data: {
+      repository: {
+        pullRequests: {
+          pageInfo: { hasNextPage, endCursor },
+          nodes: prs.map((p) => ({
+            number: p.number,
+            title: p.title,
+            headRefName: p.headRefName || "feat/x",
+            isDraft: Boolean(p.isDraft),
+            files: {
+              pageInfo: { hasNextPage: Boolean(p.filesTruncated) },
+              nodes: (p.files || []).map((f) => ({ path: typeof f === "string" ? f : f.path })),
+            },
+          })),
+        },
+      },
+    },
+  });
+}
+
+function encodeContentsManifest(obj) {
+  return JSON.stringify({
+    encoding: "base64",
+    content: Buffer.from(JSON.stringify(obj), "utf8").toString("base64"),
+  });
+}
+
+function createFixtureRepo({ driftMode = "none" } = {}) {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "zan-release-cut-test-"));
+  const repo = path.join(tmp, "repo");
+  fs.mkdirSync(repo, { recursive: true });
+
+  git(repo, ["init", "-q", "-b", "main"]);
+  git(repo, ["config", "user.name", "Test User"]);
+  git(repo, ["config", "user.email", "test@example.com"]);
+  git(repo, ["remote", "add", "origin", "https://github.com/AFK-surf/zan.git"]);
+
+  writeFile(repo, "engine/VERSION", `${CHROMIUM_VERSION}\n`);
+  writeFile(repo, "engine/gn/common.gn", "is_debug = false\n");
+  writeFile(repo, "engine/gn/mac.gn", 'target_cpu = "arm64"\n');
+  writeFile(repo, "engine/gn/win.gn", 'target_cpu = "x64"\n');
+  writeFile(repo, "engine/overlay/chrome/browser/ui/zan/stub.cc", "// v1\n");
+  writeFile(repo, "engine/patches/manifest.json", JSON.stringify({ upstreamPatches: [], overlay: {} }, null, 2));
+  writeFile(repo, "engine/scripts/gen-args.mjs", "// stub\n");
+  writeFile(repo, "engine/scripts/patch-manifest.mjs", "// stub\n");
+  writeFile(repo, "engine/scripts/verify-child-probe-binding.mjs", "// stub\n");
+  writeFile(
+    repo,
+    "engine/gcp/win-release.json",
+    JSON.stringify(
+      {
+        project: "afk-internal", region: "us-central1", zone: "us-central1-a",
+        vpc: "zan-vpc", subnet: "zan-subnet", router: "zan-router", nat: "zan-nat",
+        gcsBucket: "zan-bucket", gcsPrefix: "win-builds",
+        workerServiceAccount: "worker@afk-internal.iam.gserviceaccount.com",
+        snapshot: "zan-warm-snap", diskType: "pd-ssd", machineTypes: ["n2-standard-16"],
+        chromiumVersion: CHROMIUM_VERSION, chromiumCommit: CHROMIUM_COMMIT,
+      },
+      null,
+      2,
+    ),
+  );
+  writeFile(
+    repo,
+    "CHANGELOG.md",
+    "# Changelog\n\n## [0.5.14] - 2026-12-21\n\n### UI\n- Polish sidebar spacing (#960)\n\n### Engine\n- Rebuilt hosts.\n",
+  );
+  writeFile(
+    repo,
+    "site/public/changelog/index.html",
+    '<!doctype html><html><body><article class="cl-entry" id="v0.5.14"></article></body></html>\n',
+  );
+  writeFile(
+    repo,
+    "engine-manifest.json",
+    JSON.stringify(
+      {
+        appVersion: "0.5.13",
+        engineVersion: `0.5.13-m${CHROMIUM_VERSION}`,
+        chromiumVersion: CHROMIUM_VERSION,
+        chromiumCommit: CHROMIUM_COMMIT,
+        r2BaseUrl: "https://engine.zan.bz",
+        artifacts: {},
+      },
+      null,
+      2,
+    ),
+  );
+
+  git(repo, ["add", "."]);
+  git(repo, ["commit", "-q", "-m", "seed"]);
+  const baseSha = git(repo, ["rev-parse", "HEAD"]);
+
+  const macRecord = recordFor(repo, baseSha, "darwin-arm64", SHA_MAC_1, "receipt", "default");
+  const winRecord = recordFor(repo, baseSha, "win32-x64", SHA_WIN_1, "receipt", "default");
+  writeFile(
+    repo,
+    "engine-manifest.json",
+    JSON.stringify(
+      {
+        appVersion: "0.5.13",
+        engineVersion: `0.5.13-m${CHROMIUM_VERSION}`,
+        chromiumVersion: CHROMIUM_VERSION,
+        chromiumCommit: CHROMIUM_COMMIT,
+        r2BaseUrl: "https://engine.zan.bz",
+        artifacts: {
+          "darwin-arm64": {
+            platform: "darwin-arm64",
+            url: `0.5.13-m${CHROMIUM_VERSION}/zan-engine-0.5.13-m${CHROMIUM_VERSION}-darwin-arm64.tar.gz`,
+            sha256: SHA_MAC_1, size: 1000, treeSha256: TREE_MAC, symbolsUrl: "", build: macRecord, deltas: [],
+          },
+          "win32-x64": {
+            platform: "win32-x64",
+            url: `0.5.13-m${CHROMIUM_VERSION}/zan-engine-0.5.13-m${CHROMIUM_VERSION}-win32-x64.zip`,
+            sha256: SHA_WIN_1, size: 2000, treeSha256: TREE_WIN, symbolsUrl: "", build: winRecord, deltas: [],
+          },
+        },
+      },
+      null,
+      2,
+    ),
+  );
+  git(repo, ["add", "engine-manifest.json"]);
+  git(repo, ["commit", "-q", "-m", "chore(release): pin 0.5.13 hosts"]);
+
+  if (driftMode === "both") {
+    writeFile(repo, "engine/overlay/chrome/browser/ui/zan/stub.cc", "// v2 engine change\n");
+    git(repo, ["add", "engine/overlay/chrome/browser/ui/zan/stub.cc"]);
+    git(repo, ["commit", "-q", "-m", "fix(engine): update overlay (#961)"]);
+  } else if (driftMode === "win-only") {
+    writeFile(repo, "engine/gn/win.gn", 'target_cpu = "x64"\n# win tweak\n');
+    git(repo, ["add", "engine/gn/win.gn"]);
+    git(repo, ["commit", "-q", "-m", "fix(engine): tweak win gn (#962)"]);
+  }
+
+  const headSha = git(repo, ["rev-parse", "HEAD"]);
+  git(repo, ["update-ref", "refs/remotes/origin/main", headSha]);
+
+  return {
+    tmp, repo, headSha,
+    cleanup: () => fs.rmSync(tmp, { recursive: true, force: true }),
+  };
+}
+
+function makeSnippet(repo, commit, platform, version, sha256, treeSha256) {
+  const engineVersion = `${version}-m${CHROMIUM_VERSION}`;
+  const ext = platform === "darwin-arm64" ? "tar.gz" : "zip";
+  return {
+    platform,
+    url: `${engineVersion}/zan-engine-${engineVersion}-${platform}.${ext}`,
+    sha256, size: 123456, treeSha256, symbolsUrl: "",
+    build: recordFor(repo, commit, platform, sha256, "receipt", "default"),
+    deltas: [],
+  };
+}
+
+describe("release-cut plan", () => {
+  it("classifies UI-only channel and paginated open PRs into blocks_freeze, release_critical, and parallel_safe", async () => {
+    const fx = createFixtureRepo({ driftMode: "none" });
+    try {
+      let pageCalls = 0;
+      const run = (cmd, args) => {
+        if (cmd === "gh" && args[0] === "api" && args[1] === "graphql") {
+          pageCalls++;
+          if (pageCalls === 1) {
+            return graphqlPrsResponse(
+              [
+                { number: 970, title: "fix(engine): tweak overlay", files: ["engine/overlay/chrome/browser/ui/zan/stub.cc"] },
+                { number: 971, title: "fix(updater): handle retry", files: ["updater/pion/src/main.pion"] },
+              ],
+              { hasNextPage: true, endCursor: "cursor-2" },
+            );
+          }
+          return graphqlPrsResponse([
+            { number: 972, title: "fix: avoid crash on close", files: ["ui/packages/zan_shell/src/tab.pion"] },
+            { number: 973, title: "style(sidebar): tighten padding", files: ["ui/packages/zan_shell/src/sidebar.pion"] },
+          ]);
+        }
+        throw new Error(`Unexpected: ${cmd} ${args.join(" ")}`);
+      };
+
+      const res = await runPlan({ repo: fx.repo }, { run });
+      assert.equal(pageCalls, 2);
+      assert.equal(res.channel, "UI-only");
+      assert.deepEqual(res.prs.blocks_freeze.map((p) => p.number), [970]);
+      assert.deepEqual(res.prs.release_critical.map((p) => p.number), [971, 972]);
+      assert.deepEqual(res.prs.parallel_safe.map((p) => p.number), [973]);
+    } finally {
+      fx.cleanup();
+    }
+  });
+
+  it("marks channel as Blocked when a platform build record is invalid even with 0 drift", async () => {
+    const fx = createFixtureRepo({ driftMode: "none" });
+    try {
+      const mPath = path.join(fx.repo, "engine-manifest.json");
+      const m = JSON.parse(fs.readFileSync(mPath, "utf8"));
+      m.artifacts["darwin-arm64"].build.artifactSha256 = "f".repeat(64);
+      fs.writeFileSync(mPath, JSON.stringify(m, null, 2));
+
+      const run = (cmd, args) => {
+        if (cmd === "gh" && args[0] === "api" && args[1] === "graphql") return graphqlPrsResponse([]);
+        throw new Error(`Unexpected: ${cmd} ${args.join(" ")}`);
+      };
+      const res = await runPlan({ repo: fx.repo }, { run });
+      assert.equal(res.channel, "Blocked");
+      assert.deepEqual(res.blockedPlatforms, ["darwin-arm64"]);
+    } finally {
+      fx.cleanup();
+    }
+  });
+
+  it("detects Full-Host channel and fails closed on truncated PR files", async () => {
+    const fx = createFixtureRepo({ driftMode: "both" });
+    try {
+      const run = (cmd, args) => {
+        if (cmd === "gh" && args[0] === "api" && args[1] === "graphql") return graphqlPrsResponse([]);
+        throw new Error(`Unexpected: ${cmd} ${args.join(" ")}`);
+      };
+      const res = await runPlan({ repo: fx.repo }, { run });
+      assert.equal(res.channel, "Full-Host");
+      assert.deepEqual(res.driftedPlatforms, ["darwin-arm64", "win32-x64"]);
+
+      const runTrunc = () => graphqlPrsResponse([{ number: 999, title: "big", files: ["a"], filesTruncated: true }]);
+      await assert.rejects(() => runPlan({ repo: fx.repo }, { run: runTrunc }), /truncated/);
+    } finally {
+      fx.cleanup();
+    }
+  });
+
+  it("classifyOpenPrs handles release workflow path and rejects missing files", () => {
+    const buckets = classifyOpenPrs([
+      { number: 1, title: "ci: tune release workflow", files: [{ path: ".github/workflows/release.yml" }] },
+      { number: 2, title: "docs: clarify architecture", files: [{ path: "README.md" }] },
+    ]);
+    assert.deepEqual(buckets.release_critical.map((p) => p.number), [1]);
+    assert.deepEqual(buckets.parallel_safe.map((p) => p.number), [2]);
+    assert.throws(() => classifyOpenPrs([{ number: 3, title: "no files" }]), /missing files list/);
+  });
+});
+
+describe("release-cut cut-hosts", () => {
+  const validEnv = { CLOUDFLARE_ACCOUNT_ID: "acct-test", ZAN_ENGINE_CF_API_TOKEN: "tok-test" };
+  const plentyDisk = () => 80 * 1024 ** 3;
+  const head200 = async () => ({ status: 200, body: { cancel: async () => {} } });
+  const sha256Of = (buf) => crypto.createHash("sha256").update(buf).digest("hex");
+  const mockR2Fetch = (objectsByUrl) => async (url, init = {}) => {
+    const entry = objectsByUrl.get(url);
+    if (!entry) return { status: 404, body: { cancel: async () => {} } };
+    if (init.method === "HEAD") {
+      return {
+        status: 200,
+        headers: { get: (k) => (k.toLowerCase() === "content-length" ? String(entry.length) : null) },
+        body: { cancel: async () => {} },
+      };
+    }
+    return { status: 200, arrayBuffer: async () => entry };
+  };
+
+  function makeGitRunner(fx, handler) {
+    return (cmd, args, opts) => {
+      if (cmd === "git") {
+        if (args.includes("ls-remote")) return `${fx.headSha}\trefs/heads/main\n`;
+        return execFileSync(cmd, args, { encoding: "utf8", ...opts });
+      }
+      return handler(cmd, args, opts);
+    };
+  }
+
+  function gcloudAuthHandler(account = "operator@example.com", cfgOverride = {}) {
+    return (cmd, args) => {
+      if (cmd === "gcloud" && args[0] === "config" && args[1] === "list") {
+        return JSON.stringify({
+          core: { account: cfgOverride.coreAccount ?? account ?? "" },
+          auth: {
+            credential_file_override: cfgOverride.credentialFileOverride ?? "",
+            impersonate_service_account: cfgOverride.impersonate ?? "",
+            access_token_file: cfgOverride.accessTokenFile ?? "",
+          },
+        });
+      }
+      if (cmd === "gcloud" && args[0] === "auth" && args[1] === "list") {
+        return JSON.stringify(account ? [{ account, status: "ACTIVE" }] : []);
+      }
+      return null;
+    };
+  }
+
+  it("rejects free disk < 40 GiB and rejects --min-free-gib below 40 GiB floor", async () => {
+    const fx = createFixtureRepo({ driftMode: "both" });
+    try {
+      const run = makeGitRunner(fx, () => "");
+      await assert.rejects(
+        () => runCutHosts({ repo: fx.repo, version: "0.5.14", outDir: path.join(fx.tmp, "out"), minFreeGib: 10 }, { run, getFreeBytes: plentyDisk, env: validEnv }),
+        /must be >= 40 GiB/,
+      );
+      await assert.rejects(
+        () => runCutHosts({ repo: fx.repo, version: "0.5.14", outDir: path.join(fx.tmp, "out") }, { run, getFreeBytes: () => 25 * 1024 ** 3, env: validEnv }),
+        /Insufficient free disk space.*25\.0 GiB.*require >= 40 GiB/,
+      );
+    } finally {
+      fx.cleanup();
+    }
+  });
+
+  it("rejects gcloud override/token env vars, config overrides, core.account mismatch, and service accounts", async () => {
+    const fx = createFixtureRepo({ driftMode: "both" });
+    try {
+      const runEmpty = makeGitRunner(fx, (cmd, args) => {
+        if (cmd === "gh" && args[1] === "graphql") return graphqlPrsResponse([]);
+        return gcloudAuthHandler("")(cmd, args) ?? "";
+      });
+      for (const badEnv of [
+        { GOOGLE_APPLICATION_CREDENTIALS: "/tmp/sa.json" },
+        { CLOUDSDK_AUTH_ACCESS_TOKEN: "ya29.secret" },
+        { CLOUDSDK_AUTH_ACCESS_TOKEN_FILE: "/tmp/tok" },
+      ]) {
+        await assert.rejects(
+          () => runCutHosts({ repo: fx.repo, version: "0.5.14", outDir: path.join(fx.tmp, "out") }, {
+            run: runEmpty, getFreeBytes: plentyDisk, env: { ...validEnv, ...badEnv },
+          }),
+          /Refusing gcloud credential override env var/,
+        );
+      }
+
+      const runCfgOverride = makeGitRunner(fx, (cmd, args) => {
+        if (cmd === "gh" && args[1] === "graphql") return graphqlPrsResponse([]);
+        return gcloudAuthHandler("operator@example.com", { credentialFileOverride: "/tmp/cred.json" })(cmd, args) ?? "";
+      });
+      await assert.rejects(
+        () => runCutHosts({ repo: fx.repo, version: "0.5.14", outDir: path.join(fx.tmp, "out") }, { run: runCfgOverride, getFreeBytes: plentyDisk, env: validEnv }),
+        /auth\.credential_file_override/,
+      );
+
+      const runMismatch = makeGitRunner(fx, (cmd, args) => {
+        if (cmd === "gh" && args[1] === "graphql") return graphqlPrsResponse([]);
+        return gcloudAuthHandler("operator@example.com", { coreAccount: "other@example.com" })(cmd, args) ?? "";
+      });
+      await assert.rejects(
+        () => runCutHosts({ repo: fx.repo, version: "0.5.14", outDir: path.join(fx.tmp, "out") }, { run: runMismatch, getFreeBytes: plentyDisk, env: validEnv }),
+        /core\.account.*does not match/,
+      );
+
+      const runSa = makeGitRunner(fx, (cmd, args) => {
+        if (cmd === "gh" && args[1] === "graphql") return graphqlPrsResponse([]);
+        return gcloudAuthHandler("bot@afk-internal.iam.gserviceaccount.com")(cmd, args) ?? "";
+      });
+      await assert.rejects(
+        () => runCutHosts({ repo: fx.repo, version: "0.5.14", outDir: path.join(fx.tmp, "out") }, { run: runSa, getFreeBytes: plentyDisk, env: validEnv }),
+        /Refusing non-human gcloud identity/,
+      );
+    } finally {
+      fx.cleanup();
+    }
+  });
+
+  it("blocks cut-hosts when a platform build record is unrecorded or invalid before freeze or GCP", async () => {
+    const fx = createFixtureRepo({ driftMode: "none" });
+    try {
+      const mPath = path.join(fx.repo, "engine-manifest.json");
+      const m = JSON.parse(fs.readFileSync(mPath, "utf8"));
+      delete m.artifacts["win32-x64"].build;
+      fs.writeFileSync(mPath, JSON.stringify(m, null, 2));
+      git(fx.repo, ["add", "engine-manifest.json"]);
+      git(fx.repo, ["commit", "-q", "-m", "drop win build record"]);
+      fx.headSha = git(fx.repo, ["rev-parse", "HEAD"]);
+      git(fx.repo, ["update-ref", "refs/remotes/origin/main", fx.headSha]);
+
+      let ghCalled = false;
+      const run = makeGitRunner(fx, () => { ghCalled = true; return ""; });
+      await assert.rejects(
+        () => runCutHosts({ repo: fx.repo, version: "0.5.14", outDir: path.join(fx.tmp, "out") }, { run, getFreeBytes: plentyDisk, env: validEnv }),
+        /Refusing cut-hosts: engine-manifest\.json has invalid\/unrecorded build record\(s\) for win32-x64/,
+      );
+      assert.equal(ghCalled, false);
+    } finally {
+      fx.cleanup();
+    }
+  });
+
+  it("verifies Mac HEAD 200 before GCP on Windows-only drift", async () => {
+    const fx = createFixtureRepo({ driftMode: "win-only" });
+    try {
+      const headUrls = [];
+      let winStarted = false;
+      const run = makeGitRunner(fx, (cmd, args) => {
+        if (cmd === "gh" && args[1] === "graphql") return graphqlPrsResponse([]);
+        if (cmd === "gh" && args[0] === "variable") return "";
+        const auth = gcloudAuthHandler("operator@example.com")(cmd, args);
+        if (auth !== null) return auth;
+        if (cmd === process.execPath && args[0].endsWith("gcp-win-release.mjs")) {
+          winStarted = true;
+          return "";
+        }
+        return "";
+      });
+      await assert.rejects(
+        () => runCutHosts({ repo: fx.repo, version: "0.5.14", outDir: path.join(fx.tmp, "out") }, {
+          run, getFreeBytes: plentyDisk, env: validEnv,
+          fetchImpl: async (url) => { headUrls.push(url); return { status: 404, body: { cancel: async () => {} } }; },
+        }),
+        /R2 HEAD liveness check failed.*darwin-arm64/,
+      );
+      assert.equal(winStarted, false);
+      assert.equal(headUrls.length, 1);
+    } finally {
+      fx.cleanup();
+    }
+  });
+
+  it("enforces Mac-first: Mac failure never invokes Windows GCP build", async () => {
+    const fx = createFixtureRepo({ driftMode: "both" });
+    try {
+      const calls = [];
+      const run = makeGitRunner(fx, (cmd, args) => {
+        calls.push([cmd, ...args]);
+        if (cmd === "gh" && args[1] === "graphql") return graphqlPrsResponse([]);
+        if (cmd === "gh" && args[0] === "api" && args.includes("POST") && args.some((a) => a.includes("/actions/variables"))) return "";
+        if (cmd === "gh" && args[0] === "variable") return "";
+        const auth = gcloudAuthHandler("operator@example.com")(cmd, args);
+        if (auth !== null) return auth;
+        if (cmd === process.execPath && args[0].endsWith("build-mac-host.mjs")) throw new Error("mac compile error");
+        throw new Error(`Should not call: ${cmd} ${args.join(" ")}`);
+      });
+      await assert.rejects(
+        () => runCutHosts({ repo: fx.repo, version: "0.5.14", outDir: path.join(fx.tmp, "out") }, { run, getFreeBytes: plentyDisk, fetchImpl: head200, env: validEnv }),
+        /mac compile error/,
+      );
+      assert.equal(calls.some((c) => c.some((a) => String(a).includes("gcp-win-release.mjs"))), false);
+    } finally {
+      fx.cleanup();
+    }
+  });
+
+  it("reuses verified Mac snippet on retry without rebuilding or re-uploading Mac, and preserves cleanupError on Win failure", async () => {
+    const fx = createFixtureRepo({ driftMode: "both" });
+    try {
+      const outDir = path.join(fx.tmp, "out");
+      fs.mkdirSync(outDir, { recursive: true });
+      const macSnip = makeSnippet(fx.repo, fx.headSha, "darwin-arm64", "0.5.14", SHA_MAC_2, TREE_MAC);
+      fs.writeFileSync(path.join(outDir, "0.5.14-darwin-arm64.manifest.json"), JSON.stringify(macSnip, null, 2));
+
+      const calls = [];
+      const run = makeGitRunner(fx, (cmd, args) => {
+        calls.push([cmd, ...args]);
+        if (cmd === "gh" && args[1] === "graphql") return graphqlPrsResponse([]);
+        if (cmd === "gh" && args[0] === "api" && args.includes("POST") && args.some((a) => a.includes("/actions/variables"))) return "";
+        if (cmd === "gh" && args[0] === "variable") return "";
+        const auth = gcloudAuthHandler("operator@example.com")(cmd, args);
+        if (auth !== null) return auth;
+        if (cmd === "gcloud" && args[0] === "compute" && args[2] === "list") return "";
+        if (cmd === process.execPath && args[0].endsWith("gcp-win-release.mjs")) {
+          if (args.includes("--cleanup")) throw new Error("cleanup transient");
+          throw new Error("spot vm preempted");
+        }
+        throw new Error(`Unexpected: ${cmd} ${args.join(" ")}`);
+      });
+
+      let caught = null;
+      try {
+        await runCutHosts({ repo: fx.repo, version: "0.5.14", outDir }, {
+          run, getFreeBytes: plentyDisk, fetchImpl: head200, env: validEnv, nowSec: () => 1700000000,
+        });
+      } catch (err) {
+        caught = err;
+      }
+      assert.ok(caught);
+      assert.equal(calls.some((c) => c.some((a) => String(a).includes("build-mac-host.mjs"))), false);
+      assert.equal(calls.some((c) => c.some((a) => String(a).includes("upload-engine-r2.mjs"))), false);
+      assert.equal(caught.cleanupError, "cleanup transient");
+      assert.equal(caught.cleanupAudit.clean, true);
+    } finally {
+      fx.cleanup();
+    }
+  });
+
+  it("serializes same-version/cross-version cut-hosts and prepare via ZAN_RELEASE_CUT_LOCK while allowing sequential retry", async () => {
+    const fx = createFixtureRepo({ driftMode: "both" });
+    try {
+      const store = new Map();
+      const buildCalls = [];
+      const makeAtomicVarRunner = (tag, { onBuild } = {}) => makeGitRunner(fx, (cmd, args) => {
+        if (cmd === "gh" && args[1] === "graphql") return graphqlPrsResponse([]);
+        if (cmd === "gh" && args[0] === "api" && args.includes("POST") && args.some((a) => a.includes("/actions/variables"))) {
+          const name = (args.find((a) => a.startsWith("name=")) || "").slice("name=".length);
+          const val = (args.find((a) => a.startsWith("value=")) || "").slice("value=".length);
+          if (store.has(name)) {
+            const err = new Error(`HTTP 409: ${name} Already exists`);
+            err.stderr = "Already exists";
+            throw err;
+          }
+          store.set(name, val);
+          return "";
+        }
+        if (cmd === "gh" && args[0] === "variable" && args[1] === "get") {
+          return store.has(args[2]) ? `${store.get(args[2])}\n` : "";
+        }
+        if (cmd === "gh" && args[0] === "variable" && args[1] === "delete") {
+          store.delete(args[2]);
+          return "";
+        }
+        if (cmd === "gh" && args[0] === "api" && args[1].includes("contents/engine-manifest.json")) {
+          return encodeContentsManifest({ appVersion: "0.5.14" });
+        }
+        if (cmd === "gh" && args[0] === "api" && args[1].includes("/workflows/release.yml/runs?status=")) {
+          return JSON.stringify({ workflow_runs: [] });
+        }
+        const auth = gcloudAuthHandler("operator@example.com")(cmd, args);
+        if (auth !== null) return auth;
+        if (cmd === process.execPath && args[0].endsWith("build-mac-host.mjs")) {
+          buildCalls.push(tag);
+          if (onBuild) onBuild();
+          throw new Error(`winner-${tag}-entered-build`);
+        }
+        if (cmd === process.execPath && args[0].endsWith("check-changelog-drift.mjs")) {
+          return execFileSync(cmd, args, { encoding: "utf8" });
+        }
+        return "";
+      });
+
+      // 1. True concurrent same-version cut-hosts (0.5.14 vs 0.5.14): only 1 enters build, other gets 409 on ZAN_RELEASE_CUT_LOCK
+      const [s1, s2] = await Promise.allSettled([
+        runCutHosts({ repo: fx.repo, version: "0.5.14", outDir: path.join(fx.tmp, "out-s1") }, {
+          run: makeAtomicVarRunner("0.5.14-a"), getFreeBytes: plentyDisk, env: validEnv,
+        }),
+        runCutHosts({ repo: fx.repo, version: "0.5.14", outDir: path.join(fx.tmp, "out-s2") }, {
+          run: makeAtomicVarRunner("0.5.14-b"), getFreeBytes: plentyDisk, env: validEnv,
+        }),
+      ]);
+      assert.equal(buildCalls.length, 1);
+      assert.match(s1.reason.message, /winner-0\.5\.14-a-entered-build/);
+      assert.match(s2.reason.message, /ZAN_RELEASE_CUT_LOCK is already held/);
+      assert.equal(store.has("ZAN_RELEASE_CUT_LOCK"), false);
+      store.clear();
+      buildCalls.length = 0;
+
+      // 1b. True concurrent cross-version cut-hosts (0.5.14 vs 0.5.15): only 1 winner
+      const [c1, c2] = await Promise.allSettled([
+        runCutHosts({ repo: fx.repo, version: "0.5.14", outDir: path.join(fx.tmp, "out-c1") }, {
+          run: makeAtomicVarRunner("0.5.14-x"), getFreeBytes: plentyDisk, env: validEnv,
+        }),
+        runCutHosts({ repo: fx.repo, version: "0.5.15", outDir: path.join(fx.tmp, "out-c2") }, {
+          run: makeAtomicVarRunner("0.5.15-x"), getFreeBytes: plentyDisk, env: validEnv,
+        }),
+      ]);
+      assert.equal(buildCalls.length, 1);
+      assert.match(c1.reason.message, /winner-0\.5\.14-x-entered-build/);
+      assert.match(c2.reason.message, /ZAN_RELEASE_CUT_LOCK is already held/);
+      store.clear();
+      buildCalls.length = 0;
+
+      // 1c. Concurrent same-version cut-hosts with skipFreeze: true on 2nd caller still blocked by ZAN_RELEASE_CUT_LOCK
+      const [sf1, sf2] = await Promise.allSettled([
+        runCutHosts({ repo: fx.repo, version: "0.5.14", outDir: path.join(fx.tmp, "out-sf1") }, {
+          run: makeAtomicVarRunner("0.5.14-sf-a"), getFreeBytes: plentyDisk, env: validEnv,
+        }),
+        runCutHosts({ repo: fx.repo, version: "0.5.14", outDir: path.join(fx.tmp, "out-sf2"), skipFreeze: true }, {
+          run: makeAtomicVarRunner("0.5.14-sf-b"), getFreeBytes: plentyDisk, env: validEnv,
+        }),
+      ]);
+      assert.equal(buildCalls.length, 1);
+      assert.match(sf1.reason.message, /winner-0\.5\.14-sf-a-entered-build/);
+      assert.match(sf2.reason.message, /ZAN_RELEASE_CUT_LOCK is already held/);
+      store.clear();
+      buildCalls.length = 0;
+
+      // 2. Concurrent prepare --dispatch-dry-run while ZAN_RELEASE_CUT_LOCK is held -> 409 and freeze preserved
+      store.set("ZAN_RELEASE_CUT_LOCK", "cut-hosts:0.5.14:999");
+      store.set("ZAN_ENGINE_FREEZE", "Cutting Zan 0.5.14 hosts");
+      const fxClean = createFixtureRepo({ driftMode: "none" });
+      try {
+        await assert.rejects(
+          () => runPrepare({ repo: fxClean.repo, version: "0.5.14", dispatchDryRun: true }, {
+            run: makeAtomicVarRunner("prep-blocked"),
+          }),
+          /ZAN_RELEASE_CUT_LOCK is already held/,
+        );
+        assert.equal(store.get("ZAN_ENGINE_FREEZE"), "Cutting Zan 0.5.14 hosts");
+      } finally {
+        fxClean.cleanup();
+      }
+      store.clear();
+
+      // 3. First cut-hosts fails in build -> ZAN_RELEASE_CUT_LOCK released, ZAN_ENGINE_FREEZE kept -> sequential retry succeeds into build
+      await assert.rejects(
+        () => runCutHosts({ repo: fx.repo, version: "0.5.14", outDir: path.join(fx.tmp, "out-r1") }, {
+          run: makeAtomicVarRunner("0.5.14-try1"), getFreeBytes: plentyDisk, env: validEnv,
+        }),
+        /winner-0\.5\.14-try1-entered-build/,
+      );
+      assert.equal(store.has("ZAN_RELEASE_CUT_LOCK"), false);
+      assert.equal(store.get("ZAN_ENGINE_FREEZE"), "Cutting Zan 0.5.14 hosts");
+
+      // 3b. Different version rejected even after lock released (freeze still held by 0.5.14)
+      await assert.rejects(
+        () => runCutHosts({ repo: fx.repo, version: "0.5.15", outDir: path.join(fx.tmp, "out-other") }, {
+          run: makeAtomicVarRunner("0.5.15-blocked"), getFreeBytes: plentyDisk, env: validEnv,
+        }),
+        /ZAN_ENGINE_FREEZE is already held by "Cutting Zan 0\.5\.14 hosts"/,
+      );
+      assert.equal(store.has("ZAN_RELEASE_CUT_LOCK"), false);
+
+      // 3c. Same-version sequential retry acquires ZAN_RELEASE_CUT_LOCK, reuses ZAN_ENGINE_FREEZE, and enters build
+      await assert.rejects(
+        () => runCutHosts({ repo: fx.repo, version: "0.5.14", outDir: path.join(fx.tmp, "out-r2") }, {
+          run: makeAtomicVarRunner("0.5.14-retry2"), getFreeBytes: plentyDisk, env: validEnv,
+        }),
+        /winner-0\.5\.14-retry2-entered-build/,
+      );
+      assert.deepEqual(buildCalls, ["0.5.14-try1", "0.5.14-retry2"]);
+      assert.equal(store.has("ZAN_RELEASE_CUT_LOCK"), false);
+      assert.equal(store.get("ZAN_ENGINE_FREEZE"), "Cutting Zan 0.5.14 hosts");
+    } finally {
+      fx.cleanup();
+    }
+  });
+
+  it("recovers staged receipts across pure-UI commits, backfills missing delta without GCP, and rejects SHA-256 mismatch", async () => {
+    const fx = createFixtureRepo({ driftMode: "both" });
+    try {
+      const engineCommitSha = fx.headSha;
+      writeFile(fx.repo, "README.md", "# ui polish\n");
+      git(fx.repo, ["add", "README.md"]);
+      git(fx.repo, ["commit", "-q", "-m", "docs: polish"]);
+      fx.headSha = git(fx.repo, ["rev-parse", "HEAD"]);
+      git(fx.repo, ["update-ref", "refs/remotes/origin/main", fx.headSha]);
+
+      const outDir = path.join(fx.tmp, "out");
+      const macStage = path.join(outDir, ".staging", "mac-0.5.14-100");
+      const winStage = path.join(outDir, ".staging", "win-rel-0.5.14-100");
+      fs.mkdirSync(macStage, { recursive: true });
+      fs.mkdirSync(winStage, { recursive: true });
+
+      const macBytes = Buffer.from("mac-host-tarball-bytes");
+      const winBytes = Buffer.from("win-host-zip-bytes");
+      const deltaBytes = Buffer.from("win-delta-bytes");
+      const macSnip = makeSnippet(fx.repo, engineCommitSha, "darwin-arm64", "0.5.14", sha256Of(macBytes), TREE_MAC);
+      macSnip.size = macBytes.length;
+      const winSnip = makeSnippet(fx.repo, engineCommitSha, "win32-x64", "0.5.14", sha256Of(winBytes), TREE_WIN);
+      winSnip.size = winBytes.length;
+      const deltaRel = `0.5.14-m${CHROMIUM_VERSION}/deltas/win32-x64-from-0.5.13.zdelta`;
+      winSnip.deltas = [{ url: deltaRel, sha256: sha256Of(deltaBytes), size: deltaBytes.length }];
+
+      fs.writeFileSync(path.join(macStage, "darwin-arm64.manifest.json"), JSON.stringify(macSnip));
+      fs.writeFileSync(path.join(winStage, "win32-x64.manifest.json"), JSON.stringify(winSnip));
+      fs.writeFileSync(path.join(winStage, path.basename(deltaRel)), deltaBytes);
+
+      const r2Objects = new Map([
+        [`https://engine.zan.bz/${macSnip.url}`, macBytes],
+        [`https://engine.zan.bz/${winSnip.url}`, winBytes],
+      ]);
+      const calls = [];
+      const run = makeGitRunner(fx, (cmd, args) => {
+        calls.push([cmd, ...args]);
+        if (cmd === "gh" && args[1] === "graphql") return graphqlPrsResponse([]);
+        if (cmd === "gh" && args[0] === "api" && args.includes("POST") && args.some((a) => a.includes("/actions/variables"))) return "";
+        if (cmd === "gh" && args[0] === "variable") return "";
+        const auth = gcloudAuthHandler("operator@example.com")(cmd, args);
+        if (auth !== null) return auth;
+        if (cmd === "gcloud" && args[0] === "compute" && args[2] === "list") return "";
+        if (cmd === process.execPath && args[0].endsWith("upload-engine-r2.mjs")) {
+          r2Objects.set(`https://engine.zan.bz/${deltaRel}`, deltaBytes);
+          return "[]";
+        }
+        throw new Error(`Should not rebuild: ${cmd} ${args.join(" ")}`);
+      });
+
+      // 1. Transient 503 on staged HEAD must fail closed instead of rebuilding
+      await assert.rejects(
+        () => runCutHosts({ repo: fx.repo, version: "0.5.14", outDir }, {
+          run, getFreeBytes: plentyDisk, env: validEnv,
+          fetchImpl: async () => ({ status: 503, body: { cancel: async () => {} } }),
+        }),
+        /Staging verification incomplete.*HTTP 503/,
+      );
+
+      // 2. Mismatched SHA-256 on same R2 key (same byte length) must fail closed and NOT promote
+      const badR2 = new Map(r2Objects);
+      badR2.set(`https://engine.zan.bz/${macSnip.url}`, Buffer.from("MAC-HOST-TARBALL-BYTES"));
+      await assert.rejects(
+        () => runCutHosts({ repo: fx.repo, version: "0.5.14", outDir }, {
+          run, getFreeBytes: plentyDisk, env: validEnv, fetchImpl: mockR2Fetch(badR2),
+        }),
+        /SHA-256 mismatch/,
+      );
+      assert.equal(fs.existsSync(path.join(outDir, "0.5.14-darwin-arm64.manifest.json")), false);
+
+      // 2b. Corrupted local staged delta must fail closed BEFORE uploading to R2 (0 upload + 0 GCP calls)
+      const deltaLocalPath = path.join(winStage, path.basename(deltaRel));
+      fs.writeFileSync(deltaLocalPath, Buffer.from("WIN-DELTA-BYTES"));
+      calls.length = 0;
+      await assert.rejects(
+        () => runCutHosts({ repo: fx.repo, version: "0.5.14", outDir }, {
+          run, getFreeBytes: plentyDisk, env: validEnv, fetchImpl: mockR2Fetch(r2Objects),
+        }),
+        /Staged file SHA-256 mismatch.*refusing R2 upload/,
+      );
+      assert.equal(calls.some((c) => c.some((a) => String(a).includes("upload-engine-r2.mjs"))), false);
+      assert.equal(calls.some((c) => c.some((a) => String(a).includes("gcp-win-release.mjs"))), false);
+      assert.equal(fs.existsSync(path.join(outDir, "0.5.14-win32-x64.manifest.json")), false);
+      fs.writeFileSync(deltaLocalPath, deltaBytes);
+      calls.length = 0;
+
+      // 3. Win main archive 200+SHA match, delta 404 -> backfill delta via upload-engine-r2.mjs, 0 GCP calls!
+      const res = await runCutHosts({ repo: fx.repo, version: "0.5.14", outDir }, {
+        run, getFreeBytes: plentyDisk, env: validEnv, fetchImpl: mockR2Fetch(r2Objects),
+      });
+      assert.equal(res.artifacts["darwin-arm64"].reused, true);
+      assert.equal(res.artifacts["win32-x64"].recoveredFromStaging, true);
+      assert.deepEqual(res.artifacts["win32-x64"].backfilled, [deltaRel]);
+      assert.equal(calls.some((c) => c.some((a) => String(a).includes("gcp-win-release.mjs"))), false);
+      assert.equal(calls.filter((c) => c.some((a) => String(a).includes("upload-engine-r2.mjs"))).length, 1);
+      assert.ok(fs.existsSync(path.join(outDir, "0.5.14-darwin-arm64.manifest.json")));
+      assert.ok(fs.existsSync(path.join(outDir, "0.5.14-win32-x64.manifest.json")));
+    } finally {
+      fx.cleanup();
+    }
+  });
+
+  it("stages outputs, verifies HEAD 200, audits 0 GCP resources, and promotes both manifests on happy path", async () => {
+    const fx = createFixtureRepo({ driftMode: "both" });
+    try {
+      const outDir = path.join(fx.tmp, "out");
+      const baselineDir = path.join(fx.tmp, "baselines");
+      fs.mkdirSync(baselineDir, { recursive: true });
+      fs.writeFileSync(path.join(baselineDir, `zan-engine-0.5.13-m${CHROMIUM_VERSION}-darwin-arm64.tar.gz`), "cur");
+      fs.writeFileSync(path.join(baselineDir, `zan-engine-0.5.13-m${CHROMIUM_VERSION}-win32-x64.zip`), "cur");
+
+      const headUrls = [];
+      const run = makeGitRunner(fx, (cmd, args) => {
+        if (cmd === "gh" && args[1] === "graphql") return graphqlPrsResponse([]);
+        if (cmd === "gh" && args[0] === "api" && args.includes("POST") && args.some((a) => a.includes("/actions/variables"))) return "";
+        if (cmd === "gh" && args[0] === "variable") return "";
+        const auth = gcloudAuthHandler("operator@example.com")(cmd, args);
+        if (auth !== null) return auth;
+        if (cmd === "gcloud" && args[0] === "compute" && args[2] === "list") return "";
+        if (cmd === process.execPath && args[0].endsWith("build-mac-host.mjs")) {
+          const manifestOut = args[args.indexOf("--manifest-out") + 1];
+          assert.ok(manifestOut.includes(".staging"));
+          fs.writeFileSync(manifestOut, JSON.stringify(makeSnippet(fx.repo, fx.headSha, "darwin-arm64", "0.5.14", SHA_MAC_2, TREE_MAC)));
+          return "";
+        }
+        if (cmd === process.execPath && args[0].endsWith("upload-engine-r2.mjs")) return "[]";
+        if (cmd === process.execPath && args[0].endsWith("gcp-win-release.mjs")) {
+          const stageDir = args[args.indexOf("--out-dir") + 1];
+          assert.ok(stageDir.includes(".staging"));
+          fs.writeFileSync(path.join(stageDir, "win32-x64.manifest.json"), JSON.stringify(makeSnippet(fx.repo, fx.headSha, "win32-x64", "0.5.14", SHA_WIN_2, TREE_WIN)));
+          return "";
+        }
+        throw new Error(`Unexpected: ${cmd} ${args.join(" ")}`);
+      });
+
+      const res = await runCutHosts({ repo: fx.repo, version: "0.5.14", outDir, baselineDir }, {
+        run, getFreeBytes: plentyDisk, env: validEnv, nowSec: () => 1700000123,
+        fetchImpl: async (url) => { headUrls.push(url); return { status: 200, body: { cancel: async () => {} } }; },
+      });
+      assert.equal(res.freezeSet, true);
+      assert.equal(headUrls.length, 2);
+      assert.ok(fs.existsSync(path.join(outDir, "0.5.14-darwin-arm64.manifest.json")));
+      assert.ok(fs.existsSync(path.join(outDir, "0.5.14-win32-x64.manifest.json")));
+      assert.equal(discoverBaselines(baselineDir)["darwin-arm64"][0].engineVersion, `0.5.13-m${CHROMIUM_VERSION}`);
+    } finally {
+      fx.cleanup();
+    }
+  });
+});
+
+describe("release-cut prepare", () => {
+  it("--update-manifest --dry-run validates temp candidate manifest via --manifest without mutating engine-manifest.json", async () => {
+    const fx = createFixtureRepo({ driftMode: "both" });
+    try {
+      // Reference #961 (the drifted engine commit) in non-Engine section: fails against old manifest, passes against candidate!
+      writeFile(
+        fx.repo,
+        "CHANGELOG.md",
+        "# Changelog\n\n## [0.5.14] - 2026-12-21\n\n### UI\n- Overlay fix (#961)\n\n### Engine\n- Rebuilt hosts.\n",
+      );
+      const before = fs.readFileSync(path.join(fx.repo, "engine-manifest.json"), "utf8");
+      const manifestDir = path.join(fx.tmp, "manifests");
+      fs.mkdirSync(manifestDir, { recursive: true });
+      fs.writeFileSync(path.join(manifestDir, "0.5.14-darwin-arm64.manifest.json"), JSON.stringify(makeSnippet(fx.repo, fx.headSha, "darwin-arm64", "0.5.14", SHA_MAC_2, TREE_MAC)));
+      fs.writeFileSync(path.join(manifestDir, "0.5.14-win32-x64.manifest.json"), JSON.stringify(makeSnippet(fx.repo, fx.headSha, "win32-x64", "0.5.14", SHA_WIN_2, TREE_WIN)));
+
+      const res = await runPrepare({ repo: fx.repo, version: "0.5.14", manifestDir, updateManifest: true, dryRun: true });
+      assert.equal(res.mode, "Full-Host");
+      assert.equal(res.manifestUpdated, false);
+      assert.equal(fs.readFileSync(path.join(fx.repo, "engine-manifest.json"), "utf8"), before);
+    } finally {
+      fx.cleanup();
+    }
+  });
+
+  it("rejects --dispatch-dry-run when remote main appVersion mismatches or active release.yml run exists, preserving ZAN_ENGINE_FREEZE", async () => {
+    const fx = createFixtureRepo({ driftMode: "none" });
+    try {
+      const ghCalls = [];
+      const runMismatch = (cmd, args, opts) => {
+        if (cmd === process.execPath) return execFileSync(cmd, args, { encoding: "utf8", ...opts });
+        ghCalls.push(args);
+        if (args[0] === "api" && args[1].includes("contents/engine-manifest.json")) {
+          return encodeContentsManifest({ appVersion: "0.5.13" });
+        }
+        return "";
+      };
+      await assert.rejects(
+        () => runPrepare({ repo: fx.repo, version: "0.5.14", dispatchDryRun: true }, { run: runMismatch }),
+        /remote.*appVersion is "0\.5\.13", expected "0\.5\.14"/,
+      );
+      assert.equal(ghCalls.some((a) => a[0] === "variable" && a[1] === "delete"), false);
+
+      const ghCalls2 = [];
+      const runActive = (cmd, args, opts) => {
+        if (cmd === process.execPath) return execFileSync(cmd, args, { encoding: "utf8", ...opts });
+        ghCalls2.push(args);
+        if (args[0] === "api" && args[1].includes("contents/engine-manifest.json")) {
+          return encodeContentsManifest({ appVersion: "0.5.14" });
+        }
+        if (args[0] === "api" && args[1].includes("/workflows/release.yml/runs?status=in_progress")) {
+          return JSON.stringify({ workflow_runs: [{ id: 50666, status: "in_progress", event: "workflow_dispatch", display_title: "Release Zan" }] });
+        }
+        if (args[0] === "api" && args[1].includes("/workflows/release.yml/runs?status=")) {
+          return JSON.stringify({ workflow_runs: [] });
+        }
+        return "";
+      };
+      await assert.rejects(
+        () => runPrepare({ repo: fx.repo, version: "0.5.14", dispatchDryRun: true }, { run: runActive }),
+        /active release\.yml run\(s\) detected.*#50666/,
+      );
+      assert.equal(ghCalls2.some((a) => a[0] === "run" && a[1] === "cancel"), false);
+      assert.equal(ghCalls2.some((a) => a[0] === "variable" && a[1] === "delete"), false);
+    } finally {
+      fx.cleanup();
+    }
+  });
+
+  it("--dispatch-dry-run clears only matching version freeze, preserves other version freeze, and queries active runs by status", async () => {
+    const fx = createFixtureRepo({ driftMode: "none" });
+    try {
+      const makeRun = (freezeVal, ghCalls) => (cmd, args, opts) => {
+        if (cmd === process.execPath) return execFileSync(cmd, args, { encoding: "utf8", ...opts });
+        ghCalls.push(args);
+        if (args[0] === "api" && args[1].includes("contents/engine-manifest.json")) return encodeContentsManifest({ appVersion: "0.5.14" });
+        if (args[0] === "api" && args[1].includes("/workflows/release.yml/runs?status=")) return JSON.stringify({ workflow_runs: [] });
+        if (args[0] === "variable" && args[1] === "get") return `${freezeVal}\n`;
+        return "";
+      };
+
+      // Case 1: freeze belongs to another version (0.5.15) -> preserve it!
+      const ghCallsOther = [];
+      const resOther = await runPrepare(
+        { repo: fx.repo, version: "0.5.14", dispatchDryRun: true },
+        { run: makeRun("Cutting Zan 0.5.15 hosts", ghCallsOther) },
+      );
+      assert.equal(resOther.freezeCleared, false);
+      assert.equal(resOther.freezePreserved, "Cutting Zan 0.5.15 hosts");
+      assert.equal(ghCallsOther.some((a) => a[0] === "variable" && a[1] === "delete" && a[2] === "ZAN_ENGINE_FREEZE"), false);
+      assert.ok(ghCallsOther.some((a) => a[0] === "variable" && a[1] === "delete" && a[2] === "ZAN_RELEASE_CUT_LOCK"));
+      assert.ok(ghCallsOther.some((a) => a[0] === "api" && a[1].includes("status=waiting&per_page=100")));
+      assert.ok(ghCallsOther.some((a) => a[0] === "api" && a[1].includes("status=requested&per_page=100")));
+
+      // Case 2: freeze matches current version (0.5.14) -> delete it and forward --allow-channel-mismatch!
+      const ghCallsOwn = [];
+      const resOwn = await runPrepare(
+        { repo: fx.repo, version: "0.5.14", dispatchDryRun: true, allowChannelMismatch: "Dash outage" },
+        { run: makeRun("Cutting Zan 0.5.14 hosts", ghCallsOwn) },
+      );
+      assert.equal(resOwn.freezeCleared, true);
+      assert.equal(resOwn.freezePreserved, null);
+      assert.equal(resOwn.dryRunDispatched, true);
+      assert.ok(ghCallsOwn.some((a) => a[0] === "variable" && a[1] === "delete" && a[2] === "ZAN_ENGINE_FREEZE"));
+      const dispatch = ghCallsOwn.find((a) => a[0] === "workflow" && a[1] === "run");
+      assert.deepEqual(dispatch, [
+        "workflow", "run", "release.yml", "--ref", "main",
+        "-f", "publish_release=false", "-f", "require_win_signing=true", "-f", "allow_channel_mismatch=Dash outage",
+      ]);
+
+      // Case 3: lock delete failure + subsequent workflow dispatch failure preserves dispatch error and surfaces lockReleaseError
+      const runDoubleFail = (cmd, args, opts) => {
+        if (cmd === process.execPath) return execFileSync(cmd, args, { encoding: "utf8", ...opts });
+        if (args[0] === "api" && args[1].includes("contents/engine-manifest.json")) return encodeContentsManifest({ appVersion: "0.5.14" });
+        if (args[0] === "api" && args[1].includes("/workflows/release.yml/runs?status=")) return JSON.stringify({ workflow_runs: [] });
+        if (args[0] === "variable" && args[1] === "get") return "Cutting Zan 0.5.14 hosts\n";
+        if (args[0] === "variable" && args[1] === "delete" && args[2] === "ZAN_RELEASE_CUT_LOCK") throw new Error("lock delete 500");
+        if (args[0] === "workflow" && args[1] === "run") throw new Error("dispatch 502");
+        return "";
+      };
+      let doubleErr = null;
+      try {
+        await runPrepare({ repo: fx.repo, version: "0.5.14", dispatchDryRun: true }, { run: runDoubleFail });
+      } catch (err) {
+        doubleErr = err;
+      }
+      assert.ok(doubleErr);
+      assert.equal(doubleErr.lockReleaseError, "lock delete 500");
+      assert.match(doubleErr.message, /dispatch 502.*WARNING: failed to release ZAN_RELEASE_CUT_LOCK: lock delete 500/);
+    } finally {
+      fx.cleanup();
+    }
+  });
+});
+
+describe("release-cut publish", () => {
+  function makePublishRunner({
+    workflowPath = ".github/workflows/release.yml",
+    headRepo = "AFK-surf/zan",
+    attempt = 2,
+    artifactAttempt = 2,
+    includeUpdaterJob = true,
+    includePublishJob = true,
+    publishConclusion = "skipped",
+    macNotarized = true,
+    signed = true,
+    tagExists = false,
+    revokeFails = false,
+    ghCalls = [],
+    gcloudCalls = [],
+  } = {}) {
+    const macSteps = [
+      "Import AFK Developer ID signing keychain",
+      "Build and sign Zan.app",
+      "Notarize Zan.app",
+      "Staple Zan.app and build Zan.dmg",
+      "Notarize Zan.dmg",
+      "Staple and verify Zan.dmg",
+    ].map((name) => ({ name, conclusion: "success" }));
+    return (cmd, args) => {
+      if (cmd === "gh") {
+        ghCalls.push(args);
+        if (args[0] === "api" && args[1].endsWith("/runs/999001")) {
+          return JSON.stringify({
+            id: 999001, path: workflowPath,
+            ...(attempt !== null ? { run_attempt: attempt } : {}),
+            ...(headRepo ? { head_repository: { full_name: headRepo } } : {}),
+            head_branch: "main", head_sha: "abcdef1234567890abcdef1234567890abcdef12",
+            event: "workflow_dispatch", status: "completed", conclusion: "success",
+          });
+        }
+        if (args[0] === "api" && args[1].includes(`/runs/999001/attempts/${attempt}/jobs`)) {
+          return JSON.stringify({
+            jobs: [
+              ...(includeUpdaterJob ? [{ name: "Test Pion Updater & R2 Proxy", conclusion: "success", steps: [] }] : []),
+              {
+                name: "macOS arm64 (Native GPU UI + DMG + AFK Signing)",
+                conclusion: "success",
+                steps: macNotarized ? macSteps : macSteps.slice(4),
+              },
+              {
+                name: "Windows x64 (Native GPU UI + Installer + Portable Zip)",
+                conclusion: "success",
+                steps: signed ? [{ name: "Verify Authenticode signatures of Setup.exe and the installed files", conclusion: "success" }] : [],
+              },
+              ...(includePublishJob ? [{ name: "Tag & Publish R2 Incremental Feed", conclusion: publishConclusion, steps: [] }] : []),
+            ],
+          });
+        }
+        if (args[0] === "api" && args[1].includes("/runs/999001/artifacts")) {
+          return JSON.stringify({
+            artifacts: [
+              { name: `zan-release-darwin-arm64-attempt-${artifactAttempt}`, size_in_bytes: 150000000, digest: `sha256:${SHA_MAC_2}`, expired: false },
+              { name: `zan-release-win32-x64-attempt-${artifactAttempt}`, size_in_bytes: 200000000, digest: `sha256:${SHA_WIN_2}`, expired: false },
+            ],
+          });
+        }
+        if (args[0] === "api" && args[1].includes("contents/engine-manifest.json")) {
+          return encodeContentsManifest({ appVersion: "0.5.14" });
+        }
+        if (args[0] === "api" && args[1].includes("/git/ref/tags/v0.5.14")) {
+          if (tagExists) {
+            return JSON.stringify({
+              ref: "refs/tags/v0.5.14",
+              object: { sha: tagExists === "same" ? "abcdef1234567890abcdef1234567890abcdef12" : "9999999999999999999999999999999999999999" },
+            });
+          }
+          const err = new Error("HTTP 404: Not Found");
+          err.stderr = "Not Found";
+          throw err;
+        }
+        return "";
+      }
+      if (cmd === "gcloud") {
+        gcloudCalls.push(args);
+        if (args[0] === "config" && args[1] === "list") return JSON.stringify({ core: { account: "operator@example.com" }, auth: {} });
+        if (args[0] === "auth" && args[1] === "list") return JSON.stringify([{ account: "operator@example.com", status: "ACTIVE" }]);
+        if (args[0] === "auth" && args[1] === "revoke" && revokeFails) throw new Error("revoke network error");
+        return "";
+      }
+      throw new Error(`Unexpected: ${cmd} ${args.join(" ")}`);
+    };
+  }
+
+  it("rejects --dry-run --confirm-publish with zero external runner calls", async () => {
+    let calls = 0;
+    const run = () => { calls++; return ""; };
+    await assert.rejects(
+      () => main(["publish", "--run-id", "999001", "--dry-run", "--confirm-publish"], { run }),
+      /not allowed for subcommand "publish"/,
+    );
+    await assert.rejects(
+      () => runPublish({ runId: "999001", dryRun: true, confirmPublish: true }, { run }),
+      /does not accept --dry-run/,
+    );
+    assert.equal(calls, 0);
+  });
+
+  it("rejects wrong workflow path, missing head_repository/run_attempt, missing updater/Mac steps/publish job, and existing tag", async () => {
+    await assert.rejects(
+      () => runPublish({ runId: "999001", githubRepo: "AFK-surf/zan" }, { run: makePublishRunner({ workflowPath: ".github/workflows/ci.yml" }) }),
+      /workflow path/,
+    );
+    await assert.rejects(
+      () => runPublish({ runId: "999001", githubRepo: "AFK-surf/zan" }, { run: makePublishRunner({ headRepo: "" }) }),
+      /head_repository/,
+    );
+    await assert.rejects(
+      () => runPublish({ runId: "999001", githubRepo: "AFK-surf/zan" }, { run: makePublishRunner({ attempt: null }) }),
+      /invalid run_attempt/,
+    );
+    await assert.rejects(
+      () => runPublish({ runId: "999001", githubRepo: "AFK-surf/zan" }, { run: makePublishRunner({ includeUpdaterJob: false }) }),
+      /Test Pion Updater & R2 Proxy/,
+    );
+    await assert.rejects(
+      () => runPublish({ runId: "999001", githubRepo: "AFK-surf/zan" }, { run: makePublishRunner({ macNotarized: false }) }),
+      /Import AFK Developer ID signing keychain/,
+    );
+    await assert.rejects(
+      () => runPublish({ runId: "999001", githubRepo: "AFK-surf/zan" }, { run: makePublishRunner({ attempt: 2, artifactAttempt: 1 }) }),
+      /zan-release-darwin-arm64-attempt-2/,
+    );
+    await assert.rejects(
+      () => runPublish({ runId: "999001", githubRepo: "AFK-surf/zan" }, { run: makePublishRunner({ includePublishJob: false }) }),
+      /Tag & Publish R2 Incremental Feed/,
+    );
+    await assert.rejects(
+      () => runPublish({ runId: "999001", githubRepo: "AFK-surf/zan" }, { run: makePublishRunner({ tagExists: true }) }),
+      /tag v0\.5\.14 already exists.*conflicts/,
+    );
+    await assert.rejects(
+      () => runPublish({ runId: "999001", githubRepo: "AFK-surf/zan" }, { run: makePublishRunner({ tagExists: "same" }) }),
+      /same commit.*recover/,
+    );
+  });
+
+  it("returns verificationScope:metadata_only, dispatched:true, published:false, revokes single account, and preserves dispatched on revoke error", async () => {
+    const ghCalls = [];
+    const gcloudCalls = [];
+    const res = await runPublish(
+      { runId: "999001", githubRepo: "AFK-surf/zan", confirmPublish: true, revokeGcloud: true },
+      { run: makePublishRunner({ ghCalls, gcloudCalls }) },
+    );
+    assert.equal(res.verificationScope, "metadata_only");
+    assert.equal(res.dispatched, true);
+    assert.equal(res.published, false);
+    assert.equal(res.gcloudRevoked, true);
+    assert.equal(res.revokedAccount, "operator@example.com");
+    assert.ok(gcloudCalls.some((a) => a[0] === "auth" && a[1] === "revoke" && a[2] === "operator@example.com"));
+    assert.equal(gcloudCalls.some((a) => a.includes("--all")), false);
+
+    // Revoke failure after dispatch must preserve dispatched: true and surface revokeError
+    const resRevokeErr = await runPublish(
+      { runId: "999001", githubRepo: "AFK-surf/zan", confirmPublish: true, revokeGcloud: true },
+      { run: makePublishRunner({ revokeFails: true }) },
+    );
+    assert.equal(resRevokeErr.dispatched, true);
+    assert.equal(resRevokeErr.published, false);
+    assert.equal(resRevokeErr.gcloudRevoked, false);
+    assert.equal(resRevokeErr.revokeError, "revoke network error");
+  });
+});

@@ -292,6 +292,7 @@ jobs:
               scripts/release/win-pion-build.mjs \
               scripts/release/check-chromium-channel.mjs \
               scripts/release/check-changelog-drift.mjs \
+              scripts/release/release-cut.mjs \
               scripts/release/publish-r2-release.mjs | xargs -P 4 -n 1 nice -n 5 node --check || syntax_rc=1
             wait "$sign_pid" || syntax_rc=1
             if (( syntax_rc )); then return 1; fi
@@ -319,7 +320,8 @@ jobs:
               scripts/release/publish-r2-release.test.mjs \
               scripts/release/size-gate.test.mjs \
               scripts/release/check-chromium-channel.test.mjs \
-              scripts/release/check-changelog-drift.test.mjs
+              scripts/release/check-changelog-drift.test.mjs \
+              scripts/release/release-cut.test.mjs
             wait_suites
           }
 

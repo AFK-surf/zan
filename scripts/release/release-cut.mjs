@@ -1,0 +1,1118 @@
+#!/usr/bin/env node
+// Decoupled parallel release harness for Zan (engine host cuts vs UI-only releases).
+// Zero external dependencies; reuses repository SSOT modules. All external commands and HTTP
+// probes route through an injectable runner for deterministic offline testing.
+import crypto from "node:crypto";
+import { execFileSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import {
+  ENGINE_INPUTS,
+  PLATFORMS,
+  checkRebinding,
+  checkRecord,
+  engineDrift,
+  ensureCommit,
+  showAt,
+} from "../../engine/scripts/engine-build-id.mjs";
+import { inferPrevEngineVersion } from "../../engine/scripts/build-mac-host.mjs";
+import { inferPrevWinEngineVersion, loadReleaseConfig } from "../../engine/scripts/gcp-win-release.mjs";
+import { detectGitHubRepoSlug, isEngineInputPath } from "./check-changelog-drift.mjs";
+
+export const SEMVER_RE = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/;
+export const DEFAULT_MIN_FREE_GIB = 40;
+export const DEFAULT_R2_BASE_URL = "https://engine.zan.bz";
+export const RELEASE_WORKFLOW = "release.yml";
+export const RELEASE_WORKFLOW_PATH = ".github/workflows/release.yml";
+const UPDATER_JOB_NAME = "Test Pion Updater & R2 Proxy";
+const MAC_JOB_NAME = "macOS arm64 (Native GPU UI + DMG + AFK Signing)";
+const WIN_JOB_NAME = "Windows x64 (Native GPU UI + Installer + Portable Zip)";
+const PUBLISH_JOB_NAME = "Tag & Publish R2 Incremental Feed";
+const MAC_REQUIRED_STEPS = [
+  "Import AFK Developer ID signing keychain",
+  "Build and sign Zan.app",
+  "Notarize Zan.app",
+  "Staple Zan.app and build Zan.dmg",
+  "Notarize Zan.dmg",
+  "Staple and verify Zan.dmg",
+];
+const WIN_SIGN_VERIFY_STEP = "Verify Authenticode signatures of Setup.exe and the installed files";
+const RELEASE_CRITICAL_PREFIXES = ["updater/", "installer/", "scripts/release/"];
+const RELEASE_CRITICAL_EXACT = new Set([RELEASE_WORKFLOW_PATH]);
+const RELEASE_CRITICAL_TITLE_RE = /\b(crash|update|updater|install|installer|release)\b/i;
+const SERVICE_ACCOUNT_RE = /(?:^|[@/])[^@\s]+\.gserviceaccount\.com$|^principal(?:Set)?:\/\//i;
+const ACTIVE_RUN_STATUSES = ["in_progress", "queued", "waiting", "pending", "requested"];
+const FORBIDDEN_GCLOUD_ENV_VARS = [
+  "GOOGLE_APPLICATION_CREDENTIALS",
+  "CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE",
+  "CLOUDSDK_AUTH_ACCESS_TOKEN_FILE",
+  "CLOUDSDK_AUTH_ACCESS_TOKEN",
+  "CLOUDSDK_AUTH_IMPERSONATE_SERVICE_ACCOUNT",
+  "CLOUDSDK_CORE_IMPERSONATE_SERVICE_ACCOUNT",
+];
+const ALLOWED_FLAGS = {
+  plan: new Set(["--repo", "--head", "--json"]),
+  "cut-hosts": new Set([
+    "--repo", "--version", "--out-dir", "--prev-mac", "--prev-win", "--baseline-dir",
+    "--min-free-gib", "--allow-open-engine-prs", "--skip-freeze", "--dry-run", "--json",
+  ]),
+  prepare: new Set([
+    "--repo", "--version", "--manifest-dir", "--update-manifest", "--dispatch-dry-run",
+    "--allow-channel-mismatch", "--dry-run", "--json",
+  ]),
+  publish: new Set([
+    "--repo", "--run-id", "--allow-channel-mismatch", "--confirm-publish", "--revoke-gcloud", "--json",
+  ]),
+};
+const OPEN_PRS_GRAPHQL = `query($owner: String!, $name: String!, $cursor: String) {
+  repository(owner: $owner, name: $name) {
+    pullRequests(states: OPEN, first: 100, after: $cursor) {
+      pageInfo { hasNextPage endCursor }
+      nodes {
+        number title headRefName isDraft
+        files(first: 100) { pageInfo { hasNextPage } nodes { path } }
+      }
+    }
+  }
+}`;
+
+const defaultRepoDir = () => path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
+const defaultRun = (cmd, args, opts = {}) =>
+  execFileSync(cmd, args, { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], maxBuffer: 64 * 1024 * 1024, ...opts });
+
+function defaultGetFreeBytes(targetDir) {
+  let probe = path.resolve(targetDir);
+  while (!fs.existsSync(probe)) {
+    const parent = path.dirname(probe);
+    if (parent === probe) break;
+    probe = parent;
+  }
+  const st = fs.statfsSync(probe);
+  return Number(st.bavail) * Number(st.bsize);
+}
+
+const expandHome = (p, homeDir) => (!p ? "" : p === "~" ? homeDir : p.startsWith("~/") ? path.join(homeDir, p.slice(2)) : p);
+const readJsonFile = (p) => JSON.parse(fs.readFileSync(p, "utf8"));
+
+function atomicWriteJson(targetPath, obj) {
+  fs.mkdirSync(path.dirname(targetPath), { recursive: true });
+  const tmpPath = `${targetPath}.tmp.${process.pid}.${Date.now()}`;
+  fs.writeFileSync(tmpPath, `${JSON.stringify(obj, null, 2)}\n`, "utf8");
+  fs.renameSync(tmpPath, targetPath);
+}
+
+export function normalizeVersion(raw) {
+  const clean = String(raw || "").trim().replace(/^v/, "");
+  if (!SEMVER_RE.test(clean)) throw new Error(`Invalid semver version: ${JSON.stringify(raw)} (expected X.Y.Z)`);
+  return clean;
+}
+
+export function bumpPatchVersion(version) {
+  const [maj, min, pat] = normalizeVersion(version).split("-")[0].split(".").map((n) => Number.parseInt(n, 10));
+  return `${maj}.${min}.${pat + 1}`;
+}
+
+function validateChannelMismatchReason(raw) {
+  const clean = String(raw || "").trim();
+  if (clean && /[\r\n]/.test(clean)) throw new Error("--allow-channel-mismatch must be a single-line reason");
+  return clean;
+}
+
+function buildReleaseDispatchArgs({ publishRelease, reuseRunId = "", allowChannelMismatch = "" }) {
+  const reason = validateChannelMismatchReason(allowChannelMismatch);
+  const args = ["workflow", "run", RELEASE_WORKFLOW, "--ref", "main", "-f", `publish_release=${publishRelease ? "true" : "false"}`];
+  if (publishRelease) args.push("-f", `reuse_run_id=${reuseRunId}`);
+  else args.push("-f", "require_win_signing=true");
+  if (reason) args.push("-f", `allow_channel_mismatch=${reason}`);
+  return args;
+}
+
+function compareSemverDesc(a, b) {
+  const parse = (ver) => {
+    const m = String(ver || "").match(/^(\d+)\.(\d+)\.(\d+)(?:-r(\d+))?/);
+    return m ? [Number(m[1]), Number(m[2]), Number(m[3]), Number(m[4] || 0)] : [0, 0, 0, 0];
+  };
+  const pa = parse(a), pb = parse(b);
+  for (let i = 0; i < 4; i++) if (pa[i] !== pb[i]) return pb[i] - pa[i];
+  return String(b).localeCompare(String(a));
+}
+
+export function classifyPr(pr, engineInputs = ENGINE_INPUTS) {
+  if (!Array.isArray(pr?.files)) throw new Error(`Open PR #${pr?.number ?? "?"} is missing files list (fail-closed)`);
+  const files = pr.files.map((f) => (typeof f === "string" ? f : f?.path || "")).filter(Boolean).map((f) => f.replace(/\\/g, "/"));
+  const title = String(pr?.title || "");
+  const base = { number: pr.number, title, headRefName: pr.headRefName || "", isDraft: Boolean(pr.isDraft) };
+  const engineHits = files.filter((f) => isEngineInputPath(f, engineInputs));
+  if (engineHits.length > 0) return { ...base, category: "blocks_freeze", reasons: engineHits.map((f) => `ENGINE_INPUTS:${f}`) };
+  const critHits = files.filter((f) => RELEASE_CRITICAL_EXACT.has(f) || RELEASE_CRITICAL_PREFIXES.some((p) => f.startsWith(p)));
+  const titleHit = RELEASE_CRITICAL_TITLE_RE.exec(title);
+  if (critHits.length > 0 || titleHit) {
+    return {
+      ...base,
+      category: "release_critical",
+      reasons: [...critHits.map((f) => `path:${f}`), ...(titleHit ? [`title:${titleHit[0].toLowerCase()}`] : [])],
+    };
+  }
+  return { ...base, category: "parallel_safe", reasons: [] };
+}
+
+export function classifyOpenPrs(prs, engineInputs = ENGINE_INPUTS) {
+  const buckets = { blocks_freeze: [], release_critical: [], parallel_safe: [] };
+  for (const pr of prs || []) {
+    const item = classifyPr(pr, engineInputs);
+    buckets[item.category].push(item);
+  }
+  return buckets;
+}
+
+export function computePlatformDrifts(repo, manifest, head = "HEAD") {
+  const headPin = JSON.parse(showAt(repo, head, "engine-manifest.json")).chromiumCommit;
+  const results = {};
+  for (const platform of PLATFORMS) {
+    const build = manifest?.artifacts?.[platform]?.build;
+    if (!build || typeof build.zanCommit !== "string" || !build.zanCommit) {
+      results[platform] = {
+        platform, status: "unrecorded", zanCommit: null, gnProfile: "default", drift: [], hasDrift: true,
+        problems: [{ field: "build", detail: "missing build record" }],
+      };
+      continue;
+    }
+    ensureCommit(repo, build.zanCommit, { fetch: false });
+    const problems = checkRecord(repo, manifest, platform);
+    const gnProfile = build.gnProfile || "default";
+    const drift = engineDrift(repo, build.zanCommit, head, platform, gnProfile);
+    if (headPin && build.chromiumCommit && headPin !== build.chromiumCommit) {
+      drift.unshift(`Chromium pin ${build.chromiumCommit} -> ${headPin}`);
+    }
+    results[platform] = {
+      platform, status: problems.length ? "invalid" : drift.length ? "drift" : "current",
+      zanCommit: build.zanCommit, gnProfile, drift, hasDrift: drift.length > 0, problems,
+    };
+  }
+  return results;
+}
+
+export function discoverBaselines(baselineDir, { excludeEngineVersion = "" } = {}) {
+  const out = { "darwin-arm64": [], "win32-x64": [] };
+  if (!baselineDir || !fs.existsSync(baselineDir)) return out;
+  for (const ent of fs.readdirSync(baselineDir, { withFileTypes: true })) {
+    if (!ent.isFile()) continue;
+    const full = path.join(baselineDir, ent.name);
+    const macVer = inferPrevEngineVersion(ent.name);
+    if (macVer && macVer !== excludeEngineVersion) { out["darwin-arm64"].push({ engineVersion: macVer, path: full }); continue; }
+    const winVer = inferPrevWinEngineVersion(ent.name);
+    if (winVer && winVer !== excludeEngineVersion) out["win32-x64"].push({ engineVersion: winVer, path: full });
+  }
+  for (const p of PLATFORMS) {
+    out[p].sort((a, b) => compareSemverDesc(a.engineVersion, b.engineVersion));
+    out[p] = out[p].slice(0, 2);
+  }
+  return out;
+}
+
+export function resolveChannel(drifts) {
+  const blockedPlatforms = PLATFORMS.filter((p) => drifts[p].status === "invalid" || drifts[p].status === "unrecorded");
+  const driftedPlatforms = PLATFORMS.filter((p) => drifts[p].hasDrift);
+  const channel = blockedPlatforms.length > 0 ? "Blocked" : driftedPlatforms.length === 0 ? "UI-only" : "Full-Host";
+  return { channel, blockedPlatforms, driftedPlatforms };
+}
+
+export async function verifyR2Head200(url, fetchImpl = fetch, { expectedSize = null } = {}) {
+  const res = await fetchImpl(url, { method: "HEAD", headers: { "Cache-Control": "no-cache" } });
+  await res.body?.cancel?.().catch(() => {});
+  if (res.status !== 200) {
+    const err = new Error(`R2 HEAD liveness check failed for ${url}: HTTP ${res.status}`);
+    err.httpStatus = res.status;
+    throw err;
+  }
+  const cl = res.headers?.get?.("content-length");
+  if (expectedSize !== null && cl !== null && cl !== undefined && String(cl).trim() !== "" && Number(cl) !== expectedSize) {
+    throw new Error(`R2 HEAD content-length mismatch for ${url}: got ${cl}, expected ${expectedSize}`);
+  }
+  return { url, status: res.status };
+}
+
+async function verifyObjectSha256(url, expectedSha256, fetchImpl = fetch) {
+  const res = await fetchImpl(url, { method: "GET", headers: { "Cache-Control": "no-cache" } });
+  if (res.status !== 200) {
+    await res.body?.cancel?.().catch(() => {});
+    throw new Error(`R2 GET digest verification failed for ${url}: HTTP ${res.status}`);
+  }
+  const hash = crypto.createHash("sha256");
+  if (res.body && typeof res.body[Symbol.asyncIterator] === "function") {
+    for await (const chunk of res.body) hash.update(chunk);
+  } else if (typeof res.arrayBuffer === "function") {
+    hash.update(Buffer.from(await res.arrayBuffer()));
+  } else {
+    throw new Error(`R2 GET response for ${url} has no readable body`);
+  }
+  const actual = hash.digest("hex");
+  if (actual !== expectedSha256) {
+    throw new Error(`R2 content SHA-256 mismatch for ${url}: got ${actual}, expected ${expectedSha256}`);
+  }
+  return actual;
+}
+
+async function verifyLocalFileIntegrity(localPath, expectedSize, expectedSha256) {
+  const stat = fs.statSync(localPath);
+  if (expectedSize !== null && expectedSize !== undefined && stat.size !== expectedSize) {
+    throw new Error(`Staged file size mismatch for ${localPath}: got ${stat.size}, expected ${expectedSize}; refusing R2 upload`);
+  }
+  const hash = crypto.createHash("sha256");
+  for await (const chunk of fs.createReadStream(localPath)) hash.update(chunk);
+  const actual = hash.digest("hex");
+  if (actual !== expectedSha256) {
+    throw new Error(`Staged file SHA-256 mismatch for ${localPath}: got ${actual}, expected ${expectedSha256}; refusing R2 upload`);
+  }
+}
+
+function readCurrentFreeze(repo, run, env) {
+  try {
+    return String(run("gh", ["variable", "get", "ZAN_ENGINE_FREEZE"], { cwd: repo, env }) || "").trim();
+  } catch (err) {
+    if (/not found|404/i.test(`${err.stderr || ""}\n${err.message || ""}`)) return "";
+    throw err;
+  }
+}
+
+function createRepoVariable(repoSlug, name, value, run, repo, env) {
+  run("gh", ["api", "--method", "POST", `repos/${repoSlug}/actions/variables`, "-f", `name=${name}`, "-f", `value=${value}`], { cwd: repo, env });
+}
+
+async function withReleaseCutLock(repo, repoSlug, run, env, lockValue, fn) {
+  try {
+    createRepoVariable(repoSlug, "ZAN_RELEASE_CUT_LOCK", lockValue, run, repo, env);
+  } catch (err) {
+    if (/409|already exists/i.test(`${err.stderr || ""}\n${err.message || ""}`)) {
+      throw new Error("Refusing concurrent release operation: ZAN_RELEASE_CUT_LOCK is already held. Wait for the active run, or if a process crashed verify no active build and delete ZAN_RELEASE_CUT_LOCK manually.");
+    }
+    throw err;
+  }
+  let lockReleaseError = null, primaryErr = null, value;
+  try { value = await fn(); } catch (err) { primaryErr = err; }
+  try {
+    run("gh", ["variable", "delete", "ZAN_RELEASE_CUT_LOCK"], { cwd: repo, env });
+  } catch (delErr) {
+    lockReleaseError = delErr instanceof Error ? delErr.message : String(delErr);
+  }
+  if (primaryErr) {
+    if (lockReleaseError) primaryErr.message = `${primaryErr.message} (WARNING: failed to release ZAN_RELEASE_CUT_LOCK: ${lockReleaseError})`;
+    throw primaryErr;
+  }
+  return { value, lockReleaseError };
+}
+
+async function verifyArtifactHead200(r2BaseUrl, artifact, fetchImpl) {
+  if (!artifact?.url) throw new Error("Artifact is missing url for R2 HEAD verification");
+  const checks = [await verifyR2Head200(`${r2BaseUrl}/${artifact.url}`, fetchImpl)];
+  for (const d of artifact.deltas || []) checks.push(await verifyR2Head200(`${r2BaseUrl}/${d.url}`, fetchImpl));
+  return checks;
+}
+
+function listOpenPrs(repo, run, env = process.env, explicitSlug = "") {
+  const slug = explicitSlug || detectGitHubRepoSlug(repo, env) || "AFK-surf/zan";
+  const [owner, name] = slug.split("/");
+  const prs = [];
+  let cursor = null;
+  for (let page = 0; page < 50; page++) {
+    const args = ["api", "graphql", "-f", `query=${OPEN_PRS_GRAPHQL}`, "-f", `owner=${owner}`, "-f", `name=${name}`];
+    if (cursor) args.push("-f", `cursor=${cursor}`);
+    const payload = JSON.parse(run("gh", args, { cwd: repo, env }) || "{}");
+    const conn = payload?.data?.repository?.pullRequests;
+    if (!conn || !Array.isArray(conn.nodes)) throw new Error("Failed to paginate open PRs via GitHub GraphQL");
+    for (const node of conn.nodes) {
+      if (!node?.files || !Array.isArray(node.files.nodes)) {
+        throw new Error(`Open PR #${node?.number ?? "?"} returned incomplete files list`);
+      }
+      if (node.files.pageInfo?.hasNextPage) {
+        throw new Error(`Open PR #${node.number} has >100 changed files (truncated); inspect manually before cutting hosts`);
+      }
+      prs.push({
+        number: node.number, title: node.title, headRefName: node.headRefName,
+        isDraft: Boolean(node.isDraft), files: node.files.nodes.map((f) => ({ path: f.path })),
+      });
+    }
+    if (!conn.pageInfo?.hasNextPage) return prs;
+    cursor = conn.pageInfo.endCursor;
+    if (!cursor) throw new Error("Open PR pagination reported hasNextPage without endCursor");
+  }
+  throw new Error("Open PR pagination exceeded 50 pages (fail-closed)");
+}
+
+function assertSyncedWithRemoteMain(repo, run, env) {
+  const headSha = String(run("git", ["-C", repo, "rev-parse", "HEAD"], { env }) || "").trim();
+  const originMainSha = String(run("git", ["-C", repo, "rev-parse", "origin/main"], { env }) || "").trim();
+  if (headSha !== originMainSha) {
+    throw new Error(`Repository HEAD (${headSha.slice(0, 12)}) is not synced with origin/main (${originMainSha.slice(0, 12)})`);
+  }
+  const lsOut = String(run("git", ["-C", repo, "ls-remote", "origin", "refs/heads/main"], { env }) || "").trim();
+  const remoteMainSha = lsOut.split(/\s+/)[0] || "";
+  if (!/^[0-9a-f]{40}$/i.test(remoteMainSha)) {
+    throw new Error(`Failed to resolve remote refs/heads/main via git ls-remote (got ${JSON.stringify(lsOut)})`);
+  }
+  if (headSha.toLowerCase() !== remoteMainSha.toLowerCase()) {
+    throw new Error(`Local HEAD (${headSha.slice(0, 12)}) does not match live remote main (${remoteMainSha.slice(0, 12)}); pull first`);
+  }
+  return headSha;
+}
+
+function checkHumanGcloudAuth(run, env = process.env) {
+  for (const key of FORBIDDEN_GCLOUD_ENV_VARS) {
+    if (String(env[key] || "").trim()) {
+      throw new Error(`Refusing gcloud credential override env var ${key} (human gcloud auth login only; no IAM/WIF/impersonation/tokens)`);
+    }
+  }
+  const gcloudEnv = { ...env };
+  for (const key of FORBIDDEN_GCLOUD_ENV_VARS) delete gcloudEnv[key];
+
+  let cfg = {};
+  try {
+    cfg = JSON.parse(String(run("gcloud", ["config", "list", "--format=json"], { env: gcloudEnv }) || "{}"));
+  } catch (err) {
+    throw new Error(`Failed to inspect gcloud config list: ${err.message}`);
+  }
+  const isSet = (v) => Boolean(String(v || "").trim() && String(v).trim() !== "(unset)");
+  for (const prop of ["credential_file_override", "impersonate_service_account", "access_token_file"]) {
+    if (isSet(cfg?.auth?.[prop])) {
+      throw new Error(`Refusing gcloud config auth.${prop}=${cfg.auth[prop]} (human gcloud auth login only)`);
+    }
+  }
+
+  let parsed;
+  try {
+    const raw = String(run("gcloud", ["auth", "list", "--filter=status:ACTIVE", "--format=json"], { env: gcloudEnv }) || "").trim();
+    parsed = JSON.parse(raw || "[]");
+  } catch (err) {
+    throw new Error(`Active human gcloud login required for Windows GCP build. Run \`gcloud auth login\` manually. (${err.message})`);
+  }
+  if (!Array.isArray(parsed) || parsed.length !== 1) {
+    throw new Error(
+      `Expected exactly 1 active human gcloud account (found ${Array.isArray(parsed) ? parsed.length : 0}). Run \`gcloud auth login\` manually.`,
+    );
+  }
+  const entry = parsed[0];
+  const account = String(entry?.account || "").trim();
+  if (!account || (entry.status && entry.status !== "ACTIVE")) {
+    throw new Error("No active human gcloud account found. Run `gcloud auth login` manually.");
+  }
+  if (SERVICE_ACCOUNT_RE.test(account)) {
+    throw new Error(`Refusing non-human gcloud identity "${account}" (IAM/WIF forbidden). Run \`gcloud auth login\` with a human account.`);
+  }
+  if (isSet(cfg?.core?.account) && String(cfg.core.account).trim() !== account) {
+    throw new Error(`gcloud core.account (${cfg.core.account}) does not match active human account (${account})`);
+  }
+  return { account, gcloudEnv };
+}
+
+function auditZeroGcpResources(project, run, env) {
+  const remaining = {};
+  for (const kind of ["instances", "disks", "routers"]) {
+    const out = String(
+      run("gcloud", ["compute", kind, "list", `--project=${project}`, "--filter=name~^zan-", "--format=value(name)"], { env }) || "",
+    ).trim();
+    remaining[kind] = out ? out.split(/\r?\n/).map((s) => s.trim()).filter(Boolean) : [];
+  }
+  return {
+    project,
+    instances: remaining.instances.length,
+    disks: remaining.disks.length,
+    routers: remaining.routers.length,
+    remaining,
+    clean: remaining.instances.length === 0 && remaining.disks.length === 0 && remaining.routers.length === 0,
+  };
+}
+
+function fetchRemoteManifest(repoSlug, ref, run, repo, env) {
+  const payload = JSON.parse(
+    run("gh", ["api", `repos/${repoSlug}/contents/engine-manifest.json?ref=${encodeURIComponent(ref)}`], { cwd: repo, env }),
+  );
+  if (!payload?.content || payload.encoding !== "base64") {
+    throw new Error(`Unable to decode remote engine-manifest.json at ${repoSlug}@${ref}`);
+  }
+  return JSON.parse(Buffer.from(payload.content.replace(/\s+/g, ""), "base64").toString("utf8"));
+}
+
+function listCandidateSnippets(outDir, version, platform) {
+  const candidates = [];
+  const promoted = path.join(outDir, `${version}-${platform}.manifest.json`);
+  if (fs.existsSync(promoted)) candidates.push({ filePath: promoted, staged: false });
+  const stagingRoot = path.join(outDir, ".staging");
+  if (fs.existsSync(stagingRoot)) {
+    const prefix = platform === "darwin-arm64" ? "mac-" : "win-";
+    const entries = fs
+      .readdirSync(stagingRoot, { withFileTypes: true })
+      .filter((d) => d.isDirectory() && d.name.startsWith(prefix))
+      .map((d) => path.join(stagingRoot, d.name, `${platform}.manifest.json`))
+      .filter((p) => fs.existsSync(p))
+      .sort((a, b) => fs.statSync(b).mtimeMs - fs.statSync(a).mtimeMs || b.localeCompare(a));
+    for (const filePath of entries) candidates.push({ filePath, staged: true });
+  }
+  return candidates;
+}
+
+async function tryReuseVerifiedSnippet({
+  repo, baseManifest, platform, version, engineVersion, outDir, r2BaseUrl, fetchImpl, run, env, gcloudEnv,
+}) {
+  const promotedPath = path.join(outDir, `${version}-${platform}.manifest.json`);
+  for (const { filePath, staged } of listCandidateSnippets(outDir, version, platform)) {
+    let snippet;
+    try { snippet = readJsonFile(filePath); } catch { continue; }
+    if (snippet?.platform !== platform) continue;
+    if (typeof snippet?.url !== "string" || !snippet.url.startsWith(`${engineVersion}/`)) continue;
+    const candidate = structuredClone(baseManifest);
+    candidate.artifacts = { ...(candidate.artifacts || {}), [platform]: snippet };
+    if (checkRecord(repo, candidate, platform).length > 0) continue;
+    if (engineDrift(repo, snippet.build.zanCommit, "HEAD", platform, snippet.build.gnProfile || "default").length > 0) continue;
+
+    const objects = [
+      { url: snippet.url, sha256: snippet.sha256, size: snippet.size },
+      ...(snippet.deltas || []).map((d) => ({ url: d.url, sha256: d.sha256, size: d.size })),
+    ];
+
+    if (!staged) {
+      const headChecks = [];
+      let allPresent = true;
+      for (const obj of objects) {
+        try {
+          headChecks.push(await verifyR2Head200(`${r2BaseUrl}/${obj.url}`, fetchImpl, { expectedSize: obj.size ?? null }));
+        } catch (err) {
+          if (err.httpStatus === 404) { allPresent = false; break; }
+          throw err;
+        }
+      }
+      if (!allPresent) continue;
+      return { manifestPath: promotedPath, snippet, headChecks, reused: true, recoveredFromStaging: false };
+    }
+
+    // Staged recovery: probe every object; verify real GET SHA-256 on 200; backfill missing deltas without rebuilding
+    const headChecks = [];
+    const missing = [];
+    let presentCount = 0;
+    for (const obj of objects) {
+      const fullUrl = `${r2BaseUrl}/${obj.url}`;
+      try {
+        headChecks.push(await verifyR2Head200(fullUrl, fetchImpl, { expectedSize: obj.size ?? null }));
+        await verifyObjectSha256(fullUrl, obj.sha256, fetchImpl);
+        presentCount++;
+      } catch (err) {
+        if (err.httpStatus === 404) {
+          missing.push(obj);
+        } else if (/SHA-256 mismatch|content-length mismatch/.test(err.message)) {
+          throw err;
+        } else {
+          throw new Error(`Staging verification incomplete for ${platform} (${obj.url}): ${err.message}; retry verification instead of rebuilding`);
+        }
+      }
+    }
+    if (presentCount === 0) continue;
+
+    if (missing.length > 0) {
+      const uploadArgs = [path.join(repo, "engine", "scripts", "upload-engine-r2.mjs"), "--r2-base-url", r2BaseUrl];
+      for (const obj of missing) {
+        const localPath = path.join(path.dirname(filePath), path.basename(obj.url));
+        if (!fs.existsSync(localPath)) {
+          throw new Error(`Partial R2 upload for ${platform}: ${obj.url} is missing on R2 and staged file ${localPath} is absent; manual recovery required`);
+        }
+        await verifyLocalFileIntegrity(localPath, obj.size ?? null, obj.sha256);
+        uploadArgs.push("--file", `${localPath}:${obj.url}`);
+      }
+      run(process.execPath, uploadArgs, { cwd: repo, env });
+      for (const obj of missing) {
+        const fullUrl = `${r2BaseUrl}/${obj.url}`;
+        headChecks.push(await verifyR2Head200(fullUrl, fetchImpl, { expectedSize: obj.size ?? null }));
+        await verifyObjectSha256(fullUrl, obj.sha256, fetchImpl);
+      }
+    }
+
+    if (platform === "win32-x64") {
+      const gcpConfig = loadReleaseConfig(repo);
+      const audit = auditZeroGcpResources(gcpConfig.project, run, gcloudEnv);
+      if (!audit.clean) {
+        throw new Error(`Refusing to promote staged win32-x64 snippet: leftover GCP resources ${JSON.stringify(audit.remaining)}`);
+      }
+    }
+    atomicWriteJson(promotedPath, snippet);
+    return { manifestPath: promotedPath, snippet, headChecks, reused: true, recoveredFromStaging: true, backfilled: missing.map((m) => m.url) };
+  }
+  return null;
+}
+
+export async function runPlan(opts, deps = {}) {
+  const run = deps.run || defaultRun;
+  const env = deps.env || process.env;
+  const repo = path.resolve(opts.repo || defaultRepoDir());
+  const head = opts.head || "HEAD";
+  const manifest = readJsonFile(path.join(repo, "engine-manifest.json"));
+  const drifts = computePlatformDrifts(repo, manifest, head);
+  const { channel, blockedPlatforms, driftedPlatforms } = resolveChannel(drifts);
+  const prs = classifyOpenPrs(listOpenPrs(repo, run, env, opts.githubRepo), ENGINE_INPUTS);
+  const nextVersion = bumpPatchVersion(manifest.appVersion || "0.0.0");
+
+  const recommendedNextCommands =
+    channel === "Blocked"
+      ? [`# Fix invalid/unrecorded engine-manifest.json build record(s) for: ${blockedPlatforms.join(", ")}`]
+      : channel === "UI-only"
+        ? [`node scripts/release/release-cut.mjs prepare --version ${nextVersion} --update-manifest`]
+        : [
+            `node scripts/release/release-cut.mjs cut-hosts --version ${nextVersion}`,
+            `node scripts/release/release-cut.mjs prepare --version ${nextVersion} --update-manifest`,
+          ];
+
+  return {
+    command: "plan", repo, head,
+    currentAppVersion: manifest.appVersion, currentEngineVersion: manifest.engineVersion,
+    channel, blockedPlatforms, driftedPlatforms, platforms: drifts, prs, recommendedNextCommands,
+  };
+}
+
+export async function runCutHosts(opts, deps = {}) {
+  const run = deps.run || defaultRun;
+  const fetchImpl = deps.fetchImpl || fetch;
+  const getFreeBytes = deps.getFreeBytes || defaultGetFreeBytes;
+  const env = deps.env || process.env;
+  const homeDir = deps.homeDir || os.homedir();
+  const nowSec = deps.nowSec || (() => Math.floor(Date.now() / 1000));
+
+  const version = normalizeVersion(opts.version);
+  const repo = path.resolve(opts.repo || defaultRepoDir());
+  const outDir = path.resolve(expandHome(opts.outDir || path.join(repo, "dist", "engine-host"), homeDir));
+  const baselineDir = path.resolve(expandHome(opts.baselineDir || path.join(homeDir, ".cache", "zan-release-baselines"), homeDir));
+  const minFreeGib = Number.isFinite(opts.minFreeGib) ? opts.minFreeGib : DEFAULT_MIN_FREE_GIB;
+  if (minFreeGib < DEFAULT_MIN_FREE_GIB) {
+    throw new Error(`Invalid --min-free-gib ${opts.minFreeGib}: must be >= ${DEFAULT_MIN_FREE_GIB} GiB`);
+  }
+
+  const dirty = String(run("git", ["-C", repo, "status", "--porcelain"], { env }) || "").trim();
+  if (dirty) throw new Error(`Refusing cut-hosts on dirty repository:\n${dirty}`);
+  const headSha = assertSyncedWithRemoteMain(repo, run, env);
+
+  const freeGib = getFreeBytes(outDir) / 1024 ** 3;
+  if (freeGib < minFreeGib) {
+    throw new Error(`Insufficient free disk space at ${outDir}: ${freeGib.toFixed(1)} GiB available, require >= ${minFreeGib} GiB`);
+  }
+
+  const manifest = readJsonFile(path.join(repo, "engine-manifest.json"));
+  const chromiumVersion = fs.readFileSync(path.join(repo, "engine", "VERSION"), "utf8").trim();
+  const engineVersion = `${version}-m${chromiumVersion}`;
+  const r2BaseUrl = (env.ZAN_ENGINE_R2_BASE_URL || manifest.r2BaseUrl || DEFAULT_R2_BASE_URL).trim().replace(/\/+$/, "");
+  const drifts = computePlatformDrifts(repo, manifest, "HEAD");
+  const { channel, blockedPlatforms } = resolveChannel(drifts);
+  if (channel === "Blocked") {
+    throw new Error(`Refusing cut-hosts: engine-manifest.json has invalid/unrecorded build record(s) for ${blockedPlatforms.join(", ")}`);
+  }
+  const needMac = drifts["darwin-arm64"].hasDrift;
+  const needWin = drifts["win32-x64"].hasDrift;
+
+  if (channel === "UI-only") {
+    return {
+      command: "cut-hosts", version, engineVersion, channel: "UI-only", dryRun: Boolean(opts.dryRun),
+      skipped: true, reason: "Both platforms have 0 engine drift; use `prepare --update-manifest` directly.",
+    };
+  }
+
+  const prs = classifyOpenPrs(listOpenPrs(repo, run, env, opts.githubRepo), ENGINE_INPUTS);
+  if (prs.blocks_freeze.length > 0 && !String(opts.allowOpenEnginePrs || "").trim()) {
+    const list = prs.blocks_freeze.map((p) => `#${p.number} (${p.title})`).join(", ");
+    throw new Error(`Refusing cut-hosts with ${prs.blocks_freeze.length} untriaged ENGINE_INPUTS PR(s): ${list}. Pass --allow-open-engine-prs <reason> to override.`);
+  }
+
+  let gcloudAccount = null;
+  let gcloudEnv = env;
+  if (needWin) {
+    const auth = checkHumanGcloudAuth(run, env);
+    gcloudAccount = auth.account;
+    gcloudEnv = auth.gcloudEnv;
+  }
+
+  const accountId = (env.CLOUDFLARE_ACCOUNT_ID || "").trim();
+  const apiToken = (env.ZAN_ENGINE_CF_API_TOKEN || env.CLOUDFLARE_API_TOKEN || "").trim();
+  if (!accountId || !apiToken) {
+    throw new Error("Missing R2 upload credentials: set CLOUDFLARE_ACCOUNT_ID and ZAN_ENGINE_CF_API_TOKEN (or CLOUDFLARE_API_TOKEN).");
+  }
+
+  const baselines = discoverBaselines(baselineDir, { excludeEngineVersion: engineVersion });
+  const prevMac = opts.prevMac ? path.resolve(expandHome(opts.prevMac, homeDir)) : baselines["darwin-arm64"][0]?.path || "";
+  const prevWin = opts.prevWin ? path.resolve(expandHome(opts.prevWin, homeDir)) : baselines["win32-x64"][0]?.path || "";
+  const freezeValue = `Cutting Zan ${version} hosts`;
+  const macManifestPath = path.join(outDir, `${version}-darwin-arm64.manifest.json`);
+  const winManifestPath = path.join(outDir, `${version}-win32-x64.manifest.json`);
+
+  if (opts.dryRun) {
+    return {
+      command: "cut-hosts", version, engineVersion, channel: "Full-Host", dryRun: true,
+      freeGib: Number(freeGib.toFixed(1)), gcloudAccount, freezeValue: opts.skipFreeze ? null : freezeValue,
+      baselines, selectedPrev: { "darwin-arm64": prevMac || null, "win32-x64": prevWin || null },
+    };
+  }
+
+  fs.mkdirSync(outDir, { recursive: true });
+  const repoSlug = opts.githubRepo || detectGitHubRepoSlug(repo, env) || "AFK-surf/zan";
+  let freezeSet = false;
+  const outputs = {};
+
+  const executeCut = async () => {
+    if (!opts.skipFreeze) {
+      try {
+        createRepoVariable(repoSlug, "ZAN_ENGINE_FREEZE", freezeValue, run, repo, env);
+      } catch (err) {
+        if (!/409|already exists/i.test(`${err.stderr || ""}\n${err.message || ""}`)) throw err;
+        const holder = readCurrentFreeze(repo, run, env);
+        if (holder !== freezeValue) {
+          throw new Error(`Refusing cut-hosts: ZAN_ENGINE_FREEZE is already held by "${holder || "(unknown)"}" (cannot overwrite for Zan ${version})`);
+        }
+      }
+      freezeSet = true;
+      assertSyncedWithRemoteMain(repo, run, env);
+    }
+
+    if (needMac) {
+      const reused = await tryReuseVerifiedSnippet({ repo, baseManifest: manifest, platform: "darwin-arm64", version, engineVersion, outDir, r2BaseUrl, fetchImpl, run, env, gcloudEnv });
+      if (reused) {
+        outputs["darwin-arm64"] = reused;
+      } else {
+        const macStage = path.join(outDir, ".staging", `mac-${version}-${nowSec()}`);
+        fs.mkdirSync(macStage, { recursive: true });
+        const stagedMacManifest = path.join(macStage, "darwin-arm64.manifest.json");
+        run(process.execPath, [path.join(repo, "engine", "scripts", "build-mac-host.mjs"), "--engine-version", engineVersion, "--out-dir", macStage, "--manifest-out", stagedMacManifest, ...(prevMac ? ["--prev-tarball", prevMac] : [])], { cwd: repo, env });
+        const macSnippet = readJsonFile(stagedMacManifest);
+        const uploadArgs = [path.join(repo, "engine", "scripts", "upload-engine-r2.mjs"), "--r2-base-url", r2BaseUrl, "--file", `${path.join(macStage, path.basename(macSnippet.url))}:${macSnippet.url}`];
+        for (const d of macSnippet.deltas || []) uploadArgs.push("--file", `${path.join(macStage, path.basename(d.url))}:${d.url}`);
+        run(process.execPath, uploadArgs, { cwd: repo, env });
+        const headChecks = await verifyArtifactHead200(r2BaseUrl, macSnippet, fetchImpl);
+        atomicWriteJson(macManifestPath, macSnippet);
+        outputs["darwin-arm64"] = { manifestPath: macManifestPath, snippet: macSnippet, headChecks, reused: false };
+      }
+    } else if (needWin) {
+      if (drifts["darwin-arm64"].status !== "current") {
+        throw new Error(`Refusing Windows-only GCP cut: darwin-arm64 status is "${drifts["darwin-arm64"].status}" (expected "current")`);
+      }
+      outputs["darwin-arm64"] = { verifiedExisting: true, headChecks: await verifyArtifactHead200(r2BaseUrl, manifest.artifacts["darwin-arm64"], fetchImpl) };
+    }
+
+    if (needWin) {
+      const reused = await tryReuseVerifiedSnippet({ repo, baseManifest: manifest, platform: "win32-x64", version, engineVersion, outDir, r2BaseUrl, fetchImpl, run, env, gcloudEnv });
+      if (reused) {
+        outputs["win32-x64"] = reused;
+      } else {
+        const runId = `rel-${version.toLowerCase().replace(/[^a-z0-9-]+/g, "-")}-${nowSec()}`;
+        const winStage = path.join(outDir, ".staging", `win-${runId}`);
+        fs.mkdirSync(winStage, { recursive: true });
+        const gcpConfig = loadReleaseConfig(repo);
+        const winEnv = { ...gcloudEnv, ZAN_ENGINE_R2_BASE_URL: r2BaseUrl };
+        try {
+          run(process.execPath, [path.join(repo, "engine", "scripts", "gcp-win-release.mjs"), "--engine-version", engineVersion, "--run-id", runId, "--out-dir", winStage, "--upload-r2", ...(prevWin ? ["--prev-zip", prevWin] : [])], { cwd: repo, env: winEnv });
+          const winSnippet = readJsonFile(path.join(winStage, "win32-x64.manifest.json"));
+          const headChecks = await verifyArtifactHead200(r2BaseUrl, winSnippet, fetchImpl);
+          const audit = auditZeroGcpResources(gcpConfig.project, run, gcloudEnv);
+          if (!audit.clean) throw new Error(`Post-build GCP audit found leftover resources: ${JSON.stringify(audit.remaining)}`);
+          atomicWriteJson(winManifestPath, winSnippet);
+          outputs["win32-x64"] = { manifestPath: winManifestPath, snippet: winSnippet, headChecks, runId, audit, reused: false };
+        } catch (err) {
+          let cleanupError = null, cleanupAudit;
+          try {
+            run(process.execPath, [path.join(repo, "engine", "scripts", "gcp-win-release.mjs"), "--cleanup", "--run-id", runId, "--out-dir", winStage], { cwd: repo, env: winEnv });
+          } catch (cErr) { cleanupError = cErr.message; }
+          try { cleanupAudit = auditZeroGcpResources(gcpConfig.project, run, gcloudEnv); } catch (aErr) { cleanupAudit = { error: aErr.message, clean: false }; }
+          const wrapped = new Error(`Windows GCP phase failed (runId=${runId}); cleanup=${cleanupError ? `ERR(${cleanupError})` : "ok"}, audit=${JSON.stringify(cleanupAudit)}: ${err.message}`);
+          wrapped.cleanupError = cleanupError;
+          wrapped.cleanupAudit = cleanupAudit;
+          throw wrapped;
+        }
+      }
+    }
+  };
+
+  const { lockReleaseError } = await withReleaseCutLock(repo, repoSlug, run, env, `cut-hosts:${version}:${process.pid}`, executeCut);
+
+  return {
+    command: "cut-hosts", version, engineVersion, channel: "Full-Host", dryRun: false,
+    freeGib: Number(freeGib.toFixed(1)), gcloudAccount, freezeSet, lockReleaseError, baselines, artifacts: outputs,
+  };
+}
+
+export async function runPrepare(opts, deps = {}) {
+  const run = deps.run || defaultRun;
+  const env = deps.env || process.env;
+  const homeDir = deps.homeDir || os.homedir();
+
+  const version = normalizeVersion(opts.version);
+  const allowChannelMismatch = validateChannelMismatchReason(opts.allowChannelMismatch);
+  const repo = path.resolve(opts.repo || defaultRepoDir());
+  const manifestPath = path.join(repo, "engine-manifest.json");
+  const manifestDir = path.resolve(expandHome(opts.manifestDir || path.join(repo, "dist", "engine-host"), homeDir));
+  const gitBaseManifest = JSON.parse(showAt(repo, "HEAD", "engine-manifest.json"));
+  const workManifest = readJsonFile(manifestPath);
+  const chromiumVersion = fs.readFileSync(path.join(repo, "engine", "VERSION"), "utf8").trim();
+
+  let mode = "UI-only";
+  const updatedPlatforms = [];
+  let candidateManifest = null;
+  let tmpManifestPath = "";
+
+  if (opts.updateManifest) {
+    candidateManifest = structuredClone(workManifest);
+    candidateManifest.appVersion = version;
+    for (const platform of PLATFORMS) {
+      const candidatePath = path.join(manifestDir, `${version}-${platform}.manifest.json`);
+      if (fs.existsSync(candidatePath)) {
+        const snippet = readJsonFile(candidatePath);
+        if (snippet.platform && snippet.platform !== platform) {
+          throw new Error(`Manifest snippet ${candidatePath} has platform=${snippet.platform}, expected ${platform}`);
+        }
+        candidateManifest.artifacts = candidateManifest.artifacts || {};
+        candidateManifest.artifacts[platform] = snippet;
+        updatedPlatforms.push(platform);
+      }
+    }
+    if (updatedPlatforms.length > 0) {
+      mode = "Full-Host";
+      candidateManifest.engineVersion = `${version}-m${chromiumVersion}`;
+    }
+
+    const allProblems = [];
+    for (const platform of PLATFORMS) {
+      const recProblems = checkRecord(repo, candidateManifest, platform);
+      const rebindProblems = checkRebinding(gitBaseManifest, candidateManifest, platform);
+      for (const p of [...recProblems, ...rebindProblems]) allProblems.push(`${platform}.${p.field}: ${p.detail}`);
+      if (recProblems.length === 0) {
+        const build = candidateManifest.artifacts[platform].build;
+        const drift = engineDrift(repo, build.zanCommit, "HEAD", platform, build.gnProfile || "default");
+        if (drift.length > 0) allProblems.push(`${platform}.engineDrift: ${drift.length} unbuilt file(s): ${drift.join(", ")}`);
+      }
+    }
+    if (allProblems.length > 0) {
+      throw new Error(`Manifest validation failed (refusing to write engine-manifest.json):\n  - ${allProblems.join("\n  - ")}`);
+    }
+
+    tmpManifestPath = path.join(os.tmpdir(), `zan-candidate-manifest-${process.pid}-${Date.now()}.json`);
+    fs.writeFileSync(tmpManifestPath, `${JSON.stringify(candidateManifest, null, 2)}\n`, "utf8");
+  }
+
+  try {
+    const changelogScript = path.join(path.dirname(fileURLToPath(import.meta.url)), "check-changelog-drift.mjs");
+    const clArgs = [changelogScript, "--repo", repo, "--version", version];
+    if (tmpManifestPath) clArgs.push("--manifest", tmpManifestPath);
+    run(process.execPath, clArgs, { cwd: repo, env });
+
+    const siteChangelogPath = path.join(repo, "site", "public", "changelog", "index.html");
+    if (!fs.existsSync(siteChangelogPath)) throw new Error(`Missing website changelog: ${siteChangelogPath}`);
+    if (!fs.readFileSync(siteChangelogPath, "utf8").includes(`id="v${version}"`)) {
+      throw new Error(`Website changelog drift: ${siteChangelogPath} is missing entry id="v${version}"`);
+    }
+
+    if (candidateManifest && !opts.dryRun) {
+      atomicWriteJson(manifestPath, candidateManifest);
+    }
+  } finally {
+    if (tmpManifestPath) fs.rmSync(tmpManifestPath, { force: true });
+  }
+
+  let freezeCleared = false;
+  let freezePreserved = null;
+  let lockReleaseError = null;
+  let dryRunDispatched = false;
+
+  if (opts.dispatchDryRun) {
+    const repoSlug = opts.githubRepo || detectGitHubRepoSlug(repo, env) || "AFK-surf/zan";
+    const remoteManifest = fetchRemoteManifest(repoSlug, "main", run, repo, env);
+    if (remoteManifest?.appVersion !== version) {
+      throw new Error(
+        `Refusing --dispatch-dry-run: remote ${repoSlug}@main engine-manifest.json appVersion is "${remoteManifest?.appVersion}", expected "${version}" (merge release PR first; ZAN_ENGINE_FREEZE preserved)`,
+      );
+    }
+
+    const activeById = new Map();
+    for (const st of ACTIVE_RUN_STATUSES) {
+      const payload = JSON.parse(
+        run("gh", ["api", `repos/${repoSlug}/actions/workflows/${RELEASE_WORKFLOW}/runs?status=${st}&per_page=100`], { cwd: repo, env }) || "{}",
+      );
+      for (const r of payload.workflow_runs || []) activeById.set(r.id, r);
+    }
+    const active = [...activeById.values()];
+    if (active.length > 0) {
+      const desc = active.map((r) => `#${r.id} (${r.status}: ${r.display_title || r.event})`).join(", ");
+      throw new Error(
+        `Refusing --dispatch-dry-run: active release.yml run(s) detected: ${desc}. Wait for completion or cancel manually (never auto-cancels).`,
+      );
+    }
+
+    if (!opts.dryRun) {
+      const expectedFreeze = `Cutting Zan ${version} hosts`;
+      ({ lockReleaseError } = await withReleaseCutLock(repo, repoSlug, run, env, `prepare:${version}:${process.pid}`, () => {
+        const currentFreeze = readCurrentFreeze(repo, run, env);
+        if (currentFreeze === expectedFreeze) {
+          run("gh", ["variable", "delete", "ZAN_ENGINE_FREEZE"], { cwd: repo, env });
+          freezeCleared = true;
+        } else if (currentFreeze) {
+          freezePreserved = currentFreeze;
+        }
+      }));
+      try {
+        run("gh", buildReleaseDispatchArgs({ publishRelease: false, allowChannelMismatch }), { cwd: repo, env });
+      } catch (dispatchErr) {
+        if (lockReleaseError) {
+          dispatchErr.lockReleaseError = lockReleaseError;
+          dispatchErr.message = `${dispatchErr.message} (WARNING: failed to release ZAN_RELEASE_CUT_LOCK: ${lockReleaseError})`;
+        }
+        throw dispatchErr;
+      }
+      dryRunDispatched = true;
+    }
+  }
+
+  return {
+    command: "prepare", version, mode, dryRun: Boolean(opts.dryRun),
+    manifestUpdated: Boolean(candidateManifest && !opts.dryRun), updatedPlatforms,
+    changelogVerified: true, siteChangelogVerified: true,
+    freezeCleared, freezePreserved, lockReleaseError, dryRunDispatched, allowChannelMismatch: allowChannelMismatch || null,
+  };
+}
+
+export async function runPublish(opts, deps = {}) {
+  if (opts.dryRun) {
+    throw new Error("`publish` does not accept --dry-run (omit --confirm-publish for read-only verification)");
+  }
+  const run = deps.run || defaultRun;
+  const env = deps.env || process.env;
+  const repo = path.resolve(opts.repo || defaultRepoDir());
+  const runId = String(opts.runId || "").trim();
+  if (!/^\d+$/.test(runId)) throw new Error(`Invalid --run-id ${JSON.stringify(opts.runId)} (expected numeric run ID)`);
+  const allowChannelMismatch = validateChannelMismatchReason(opts.allowChannelMismatch);
+
+  const repoSlug = opts.githubRepo || detectGitHubRepoSlug(repo, env) || "AFK-surf/zan";
+  const runData = JSON.parse(run("gh", ["api", `repos/${repoSlug}/actions/runs/${runId}`], { cwd: repo, env }));
+  if (runData.path !== RELEASE_WORKFLOW_PATH) {
+    throw new Error(`Refusing run ${runId}: workflow path is "${runData.path}", expected "${RELEASE_WORKFLOW_PATH}"`);
+  }
+  if (runData.head_repository?.full_name !== repoSlug) {
+    throw new Error(`Refusing run ${runId}: head_repository "${runData.head_repository?.full_name ?? ""}" != "${repoSlug}"`);
+  }
+  if (runData.head_branch !== "main") throw new Error(`Refusing run ${runId}: head_branch is "${runData.head_branch}", expected "main"`);
+  if (runData.event !== "workflow_dispatch") throw new Error(`Refusing run ${runId}: event is "${runData.event}", expected "workflow_dispatch"`);
+  if (runData.status !== "completed" || runData.conclusion !== "success") {
+    throw new Error(`Refusing run ${runId}: status=${runData.status}, conclusion=${runData.conclusion} (must be completed/success)`);
+  }
+
+  const attempt = runData.run_attempt;
+  if (!Number.isSafeInteger(attempt) || attempt < 1) throw new Error(`Refusing run ${runId}: invalid run_attempt=${runData.run_attempt}`);
+
+  const jobsData = JSON.parse(
+    run("gh", ["api", `repos/${repoSlug}/actions/runs/${runId}/attempts/${attempt}/jobs?per_page=100`], { cwd: repo, env }),
+  );
+  const jobs = Array.isArray(jobsData?.jobs) ? jobsData.jobs : [];
+  const findExactJob = (name) => {
+    const matches = jobs.filter((j) => j.name === name);
+    return matches.length === 1 ? matches[0] : null;
+  };
+
+  const publishJob = findExactJob(PUBLISH_JOB_NAME);
+  if (!publishJob || publishJob.conclusion !== "skipped") {
+    throw new Error(`Refusing run ${runId}: job "${PUBLISH_JOB_NAME}" must exist with conclusion "skipped" (got "${publishJob?.conclusion ?? "missing"}")`);
+  }
+
+  const updaterJob = findExactJob(UPDATER_JOB_NAME);
+  if (!updaterJob || updaterJob.conclusion !== "success") {
+    throw new Error(`Refusing run ${runId}: job "${UPDATER_JOB_NAME}" did not succeed`);
+  }
+
+  const macJob = findExactJob(MAC_JOB_NAME);
+  if (!macJob || macJob.conclusion !== "success") {
+    throw new Error(`Refusing run ${runId}: job "${MAC_JOB_NAME}" did not succeed`);
+  }
+  for (const stepName of MAC_REQUIRED_STEPS) {
+    const st = (macJob.steps || []).find((s) => s.name === stepName);
+    if (!st || st.conclusion !== "success") {
+      throw new Error(`Refusing run ${runId}: macOS signing/notarization step "${stepName}" did not succeed`);
+    }
+  }
+
+  const winJob = findExactJob(WIN_JOB_NAME);
+  const winSignStep = (winJob?.steps || []).find((s) => s.name === WIN_SIGN_VERIFY_STEP);
+  if (!winJob || winJob.conclusion !== "success" || !winSignStep || winSignStep.conclusion !== "success") {
+    throw new Error(`Refusing run ${runId}: Windows Authenticode signing step ("${WIN_SIGN_VERIFY_STEP}") did not succeed (require_win_signing=true is mandatory)`);
+  }
+
+  const artifactsData = JSON.parse(
+    run("gh", ["api", `repos/${repoSlug}/actions/runs/${runId}/artifacts?per_page=100`], { cwd: repo, env }),
+  );
+  const wantMac = `zan-release-darwin-arm64-attempt-${attempt}`;
+  const wantWin = `zan-release-win32-x64-attempt-${attempt}`;
+  const allArts = Array.isArray(artifactsData?.artifacts) ? artifactsData.artifacts : [];
+  const artifacts = [wantMac, wantWin].map((name) => {
+    const a = allArts.find((x) => x.name === name && !x.expired);
+    if (!a) throw new Error(`Refusing run ${runId}: missing unexpired artifact "${name}"`);
+    if (!/^sha256:[0-9a-f]{64}$/.test(a.digest || "")) {
+      throw new Error(`Refusing run ${runId}: artifact "${name}" has missing/invalid sha256 digest (${JSON.stringify(a.digest)})`);
+    }
+    return { name: a.name, sizeBytes: a.size_in_bytes, digest: a.digest };
+  });
+
+  const runManifest = fetchRemoteManifest(repoSlug, runData.head_sha, run, repo, env);
+  const targetVersion = normalizeVersion(runManifest?.appVersion);
+  let tagRef = null;
+  try {
+    tagRef = JSON.parse(run("gh", ["api", `repos/${repoSlug}/git/ref/tags/v${targetVersion}`], { cwd: repo, env }) || "null");
+  } catch (err) {
+    if (!/not found|404/i.test(`${err.stderr || ""}\n${err.message || ""}`)) throw err;
+  }
+  if (tagRef) {
+    const tagSha = String(tagRef?.object?.sha || "");
+    if (tagSha && tagSha.toLowerCase() === String(runData.head_sha || "").toLowerCase()) {
+      throw new Error(
+        `Refusing run ${runId}: tag v${targetVersion} already exists on ${repoSlug} at same commit ${tagSha.slice(0, 12)} (likely tag succeeded before R2 publish failed — inspect existing publish run to recover)`,
+      );
+    }
+    throw new Error(
+      `Refusing run ${runId}: tag v${targetVersion} already exists on ${repoSlug} (commit ${tagSha.slice(0, 12) || "unknown"} conflicts with ${String(runData.head_sha || "").slice(0, 12)})`,
+    );
+  }
+
+  const postPublishCommands = [
+    `# 1. After workflow succeeds, update site/public/downloads.json for Zan ${targetVersion}`,
+    "node scripts/site/render-downloads.mjs",
+  ];
+
+  if (!opts.confirmPublish) {
+    return {
+      command: "publish", runId, attempt, repoSlug, targetVersion, headSha: runData.head_sha || null,
+      verified: true, verificationScope: "metadata_only",
+      confirmed: false, dispatched: false, published: false, gcloudRevoked: false, artifacts,
+      message: "Dry-run metadata verified (four-file sidecar verification runs inside release.yml). Re-run with --confirm-publish after owner approval.",
+    };
+  }
+
+  // Validate gcloud account BEFORE dispatching so auth errors never mask an already-dispatched publish
+  let gcloudTarget = null;
+  if (opts.revokeGcloud) {
+    gcloudTarget = checkHumanGcloudAuth(run, env);
+  }
+
+  run("gh", buildReleaseDispatchArgs({ publishRelease: true, reuseRunId: runId, allowChannelMismatch }), { cwd: repo, env });
+
+  let gcloudRevoked = false;
+  let revokedAccount = null;
+  let revokeError = null;
+  if (gcloudTarget) {
+    try {
+      run("gcloud", ["auth", "revoke", gcloudTarget.account, "--quiet"], { cwd: repo, env: gcloudTarget.gcloudEnv });
+      gcloudRevoked = true;
+      revokedAccount = gcloudTarget.account;
+    } catch (err) {
+      revokeError = err.message;
+    }
+  }
+
+  return {
+    command: "publish", runId, attempt, repoSlug, targetVersion, headSha: runData.head_sha || null,
+    verified: true, verificationScope: "metadata_only",
+    confirmed: true, dispatched: true, published: false,
+    allowChannelMismatch: allowChannelMismatch || null,
+    gcloudRevoked, revokedAccount, revokeError, artifacts, postPublishCommands,
+  };
+}
+
+export function parseCliArgs(argv) {
+  const [subcommand, ...rest] = argv;
+  if (!subcommand || subcommand === "-h" || subcommand === "--help") return { subcommand: "help", opts: {} };
+  const allowed = ALLOWED_FLAGS[subcommand];
+  if (!allowed) throw new Error(`Unknown subcommand: ${subcommand} (expected plan | cut-hosts | prepare | publish)`);
+
+  const opts = {
+    repo: "", head: "HEAD", version: "", outDir: "", prevMac: "", prevWin: "", baselineDir: "",
+    minFreeGib: DEFAULT_MIN_FREE_GIB, allowOpenEnginePrs: "", skipFreeze: false, dryRun: false,
+    manifestDir: "", updateManifest: false, dispatchDryRun: false, runId: "", allowChannelMismatch: "",
+    confirmPublish: false, revokeGcloud: false, json: false,
+  };
+  const valueFlags = new Map([
+    ["--repo", "repo"], ["--head", "head"], ["--version", "version"], ["--out-dir", "outDir"],
+    ["--prev-mac", "prevMac"], ["--prev-win", "prevWin"], ["--baseline-dir", "baselineDir"],
+    ["--min-free-gib", "minFreeGib"], ["--allow-open-engine-prs", "allowOpenEnginePrs"],
+    ["--manifest-dir", "manifestDir"], ["--run-id", "runId"], ["--allow-channel-mismatch", "allowChannelMismatch"],
+  ]);
+  const boolFlags = new Map([
+    ["--skip-freeze", "skipFreeze"], ["--dry-run", "dryRun"], ["--update-manifest", "updateManifest"],
+    ["--dispatch-dry-run", "dispatchDryRun"], ["--confirm-publish", "confirmPublish"],
+    ["--revoke-gcloud", "revokeGcloud"], ["--json", "json"],
+  ]);
+
+  for (let i = 0; i < rest.length; i++) {
+    const arg = rest[i];
+    const eq = arg.indexOf("=");
+    const flagName = eq > 0 ? arg.slice(0, eq) : arg;
+    if (!allowed.has(flagName)) throw new Error(`Argument ${flagName} is not allowed for subcommand "${subcommand}"`);
+    if (boolFlags.has(arg)) {
+      opts[boolFlags.get(arg)] = true;
+    } else if (valueFlags.has(arg)) {
+      if (i + 1 >= rest.length) throw new Error(`${arg} requires a value`);
+      const key = valueFlags.get(arg);
+      const val = rest[++i];
+      opts[key] = key === "minFreeGib" ? Number(val) : val;
+    } else if (eq > 0 && valueFlags.has(flagName)) {
+      const key = valueFlags.get(flagName);
+      const val = arg.slice(eq + 1);
+      opts[key] = key === "minFreeGib" ? Number(val) : val;
+    } else {
+      throw new Error(`Unknown argument: ${arg}`);
+    }
+  }
+  return { subcommand, opts };
+}
+
+function formatHuman(result) {
+  if (result.command === "plan") {
+    return [
+      `Release Plan (channel=${result.channel}, current=${result.currentAppVersion}, engine=${result.currentEngineVersion})`,
+      `  darwin-arm64: ${result.platforms["darwin-arm64"].status} (${result.platforms["darwin-arm64"].drift.length} drift file(s))`,
+      `  win32-x64:    ${result.platforms["win32-x64"].status} (${result.platforms["win32-x64"].drift.length} drift file(s))`,
+      `  Open PRs: blocks_freeze=${result.prs.blocks_freeze.length}, release_critical=${result.prs.release_critical.length}, parallel_safe=${result.prs.parallel_safe.length}`,
+      "  Next:", ...result.recommendedNextCommands.map((c) => `    ${c}`),
+    ].join("\n");
+  }
+  if (result.command === "publish") {
+    const lines = [
+      `Publish Check (run_id=${result.runId}, attempt=${result.attempt}, version=${result.targetVersion}, dispatched=${result.dispatched}, published=${result.published})`,
+      ...result.artifacts.map((a) => `  artifact: ${a.name} (${a.sizeBytes} bytes, digest=${a.digest})`),
+    ];
+    if (result.revokeError) lines.push(`  WARNING: gcloud auth revoke failed after dispatch: ${result.revokeError}`);
+    if (result.message) lines.push(`  ${result.message}`);
+    if (result.postPublishCommands) lines.push("  Post-publish:", ...result.postPublishCommands.map((c) => `    ${c}`));
+    return lines.join("\n");
+  }
+  const body = JSON.stringify(result, null, 2);
+  return result.lockReleaseError ? `${body}\nWARNING: failed to release ZAN_RELEASE_CUT_LOCK: ${result.lockReleaseError}` : body;
+}
+
+export async function main(argv = process.argv.slice(2), deps = {}) {
+  const log = deps.log || console.log;
+  const { subcommand, opts } = parseCliArgs(argv);
+  if (subcommand === "help") {
+    log(
+      "Usage: node scripts/release/release-cut.mjs <plan|cut-hosts|prepare|publish> [options]\n" +
+        "  plan      [--repo PATH] [--head REV] [--json]\n" +
+        "  cut-hosts --version X.Y.Z [--out-dir DIR] [--prev-mac PATH] [--prev-win PATH] [--baseline-dir DIR]\n" +
+        "            [--min-free-gib 40] [--allow-open-engine-prs REASON] [--skip-freeze] [--dry-run] [--json]\n" +
+        "  prepare   --version X.Y.Z [--manifest-dir DIR] [--update-manifest] [--dispatch-dry-run]\n" +
+        "            [--allow-channel-mismatch REASON] [--dry-run] [--json]\n" +
+        "  publish   --run-id ID [--allow-channel-mismatch REASON] [--confirm-publish] [--revoke-gcloud] [--json]",
+    );
+    return 0;
+  }
+  const result =
+    subcommand === "plan" ? await runPlan(opts, deps)
+      : subcommand === "cut-hosts" ? await runCutHosts(opts, deps)
+        : subcommand === "prepare" ? await runPrepare(opts, deps)
+          : await runPublish(opts, deps);
+  log(opts.json ? JSON.stringify(result, null, 2) : formatHuman(result));
+  return 0;
+}
+
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  try {
+    process.exitCode = await main(process.argv.slice(2));
+  } catch (err) {
+    console.error(`ERROR: ${err instanceof Error ? err.message : String(err)}`);
+    process.exitCode = 1;
+  }
+}
