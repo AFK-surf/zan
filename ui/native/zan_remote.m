@@ -128,14 +128,23 @@ static void diagnostic(void *unused, int sid, int kind, int detail, double elaps
 }
 
 static int start(void *ctx, void (*wake)(void *), ZanRemotePacket send, uint64_t epoch, uint32_t kinds) {
-  iv_remote_sink sink = {sizeof(sink), IV_WIRE_V1, ctx, wake, packet, NULL};
+  // A host that returns device reports drives zan_gpu_v2, whose device grants
+  // exactly these (zan_gpu.c). 3D capabilities arrive with the first report.
+  const int reports = (kinds & ZAN_REMOTE_DEVICE_REPORTS) != 0;
+  kinds &= ~ZAN_REMOTE_DEVICE_REPORTS;
+  iv_remote_sink sink = {sizeof(sink), reports ? IV_WIRE_V2 : IV_WIRE_V1, ctx, wake, packet, NULL,
+                         reports ? IV_CAP_SHADER | IV_CAP_LAYER | IV_CAP_MESH | IV_CAP_GPU3D : 0, 0};
   if (!kinds || !send || iv_remote_configure(&sink, epoch) != IV_OK) return 0;
   submit = send;
   allowed = kinds;
   if (zan_invar_init(ZAN_INVAR_ABI_VERSION) <= 0) return 0;
   // Process-wide like the recorder. No borrowed surface or host context.
   iv_remote_set_diagnostic(diagnostic, NULL);
-  return ZAN_REMOTE_WITH_SPLIT_HEADER;
+  return reports ? ZAN_REMOTE_WITH_REPORTS : ZAN_REMOTE_WITH_SPLIT_HEADER;
+}
+
+static void report(const uint8_t *bytes, size_t length) {
+  if (bytes && length && length <= IV_REPORT_MAX) iv_remote_ops_report(bytes, length);
 }
 
 static int permits(const char *kind, uint32_t len) {
@@ -299,7 +308,8 @@ __attribute__((visibility("default"))) const ZanRemoteApi *zan_remote_v1(void) {
     iv_remote_invalidate, retire, region, resize_region,
     iv_remote_request, iv_remote_cancel, presented,
     {zan_diag_setup_v1, zan_diag_event_v1, zan_diag_mark_v1, zan_diag_action_v1,
-     zan_diag_heartbeat_v2, zan_diag_child_v1}
+     zan_diag_heartbeat_v2, zan_diag_child_v1},
+    report
   };
   return &api;
 }

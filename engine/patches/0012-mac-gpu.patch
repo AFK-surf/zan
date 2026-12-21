@@ -261,17 +261,19 @@ index a9652ee40a878f1dda388e112c17cd12cde6bedc..561a896edd3b750fa55986d856be8809
    if (is_win) {
      sources += [
 diff --git a/gpu/ipc/common/gpu_channel.mojom b/gpu/ipc/common/gpu_channel.mojom
-index f826d21e53b54bc74e038890258b71155dd22d1c..e8ea0541ba87bf4ffcd8f1eed7e379d587f0da1f 100644
+index f826d21e53b54bc74e038890258b71155dd22d1c..b0a59b5a0bf358c1cb9c62ed47dbd50103370538 100644
 --- a/gpu/ipc/common/gpu_channel.mojom
 +++ b/gpu/ipc/common/gpu_channel.mojom
-@@ -365,6 +365,30 @@
+@@ -365,6 +365,32 @@
    int32 destroy_transfer_buffer;
  };
 
 +[EnableIf=is_mac]
 +interface ZanFrameClient {
-+  // Completion only. Never a presentation receipt.
-+  Done(bool success, bool settling);
++  // Completion only. Never a presentation receipt. `report`: what the
++  // device's shader, layer, mesh and 3D operations came to since the last
++  // one (opaque to the browser, at most 8192 bytes), for the UI library.
++  Done(bool success, bool settling, array<uint8>? report);
 +};
 +
 +[EnableIf=is_mac]
@@ -295,7 +297,7 @@ index f826d21e53b54bc74e038890258b71155dd22d1c..e8ea0541ba87bf4ffcd8f1eed7e379d5
  // Details of a batched request pertaining to shared image management.
  union DeferredSharedImageRequest {
    // Sent by clients to record a point in the sequence of pending deferred
-@@ -412,6 +436,8 @@
+@@ -412,6 +438,8 @@
 
    // See DestroySharedImagePoolParams.
    DestroySharedImagePoolParams destroy_shared_image_pool;
@@ -332,7 +334,7 @@ index 86a6d2345caae8300b7494bc02e226d4bd6dbd0b..25992fb5b1597e7ab09e3d186a22ba06
          "QuartzCore.framework",
        ]
 diff --git a/gpu/ipc/service/shared_image_stub.cc b/gpu/ipc/service/shared_image_stub.cc
-index abb260f63ca9d2014e68d7c7f0354204bc435a27..adfcbbfdd0e165e9d1f85d1bb9d80c5928874966 100644
+index abb260f63ca9d2014e68d7c7f0354204bc435a27..2e27ed6d0258a7ed63df958ea0b2c98e14e717ad 100644
 --- a/gpu/ipc/service/shared_image_stub.cc
 +++ b/gpu/ipc/service/shared_image_stub.cc
 @@ -36,6 +36,13 @@
@@ -372,7 +374,7 @@ index abb260f63ca9d2014e68d7c7f0354204bc435a27..adfcbbfdd0e165e9d1f85d1bb9d80c59
 +      auto frame = std::move(request->get_zan_frame());
 +      if (!zan_) {
 +        mojo::Remote<mojom::ZanFrameClient> client(std::move(frame->client));
-+        client->Done(false, false);
++        client->Done(false, false, std::nullopt);
 +        return;
 +      }
 +      zan_->Submit(std::move(frame));

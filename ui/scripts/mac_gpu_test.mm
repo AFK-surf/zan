@@ -1,6 +1,8 @@
 #import <Foundation/Foundation.h>
 #import <IOSurface/IOSurface.h>
 #import <Metal/Metal.h>
+#include <vector>
+#include <optional>
 #include <cassert>
 #include <memory>
 #include <dlfcn.h>
@@ -21,7 +23,7 @@ struct TestClient {
   int* reply;
   bool is_connected() const { return true; }
   TestClient* operator->() { return this; }
-  void Done(bool success, bool) {
+  void Done(bool success, bool, std::optional<std::vector<uint8_t>>) {
     assert(*reply == -1);
     *reply = success;
   }
@@ -154,7 +156,8 @@ static void Run(const ZanGpuApi* api, id<MTLDevice> device, uint64_t epoch) {
     for (int j = 0; j < 4096; ++j)
       assert(pixels[j] == (j % 64 < 32 ? image : clear));
     if (n < 3) {
-      assert(slots.Finish(n, retire, [](uint32_t) { return false; }));
+      assert(slots.Finish(n, retire, [](uint32_t) { return false; },
+                          [] { return std::optional<std::vector<uint8_t>>(); }));
       assert(ended == (n != 2) && reply == (n == 0));
       if (!n) {
         // The consumer is still sampling this mailbox. A new generation may

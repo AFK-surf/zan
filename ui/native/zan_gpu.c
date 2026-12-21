@@ -1,5 +1,6 @@
 #include "zan_gpu_api.h"
 #include "iv_gpu.h"
+#include "pion_gpu_host.h"
 
 _Static_assert(ZAN_MAX_FRAME == IV_MAX_BYTES, "wire limits must match");
 
@@ -47,5 +48,30 @@ static bool destroy(void* gpu) {
 
 const ZanGpuApi* zan_gpu_v1(void) {
   static const ZanGpuApi api = {create, encode, retire, unbind, settling, destroy};
+  return &api;
+}
+
+// What a host that returns reports lets the UI ask of the device. zan_remote.m
+// grants the UI the same set (`ZAN_REMOTE_DEVICE_CAPS`).
+_Static_assert(ZAN_MAX_REPORT == IV_REPORT_MAX, "report limits must match");
+
+static void* create2(void* device, void* queue, uint64_t epoch) {
+  iv_gpu_device d = {sizeof(d), IV_WIRE_V2,
+                     IV_CAP_SHADER | IV_CAP_LAYER | IV_CAP_MESH | IV_CAP_GPU3D,
+                     IV_GPU_METAL, epoch, {.metal = {device, queue}},
+                     pion_gpu_host_api_v1()};
+  iv_gpu* gpu = NULL;
+  return iv_gpu_create(&d, &gpu) == IV_OK ? gpu : NULL;
+}
+
+static size_t take_report(void* gpu, uint8_t* dst, size_t capacity) {
+  return iv_gpu_take_report(gpu, dst, capacity);
+}
+
+const ZanGpuApi2* zan_gpu_v2(void) {
+  static const ZanGpuApi2 api = {
+      sizeof(ZanGpuApi2),
+      {create2, encode, retire, unbind, settling, destroy},
+      take_report};
   return &api;
 }

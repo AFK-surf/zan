@@ -25,6 +25,19 @@ typedef struct {
   bool (*destroy)(void* gpu);
 } ZanGpuApi;
 
+// `zan_gpu_v2`: the same calls on a device that also runs what the UI's
+// custom shaders, layer renders, meshes and 3D passes ask of it. After each
+// encode the host takes the device's report (at most ZAN_MAX_REPORT bytes, 0:
+// none) and returns it to the UI with that frame's completion. A library
+// without the symbol is driven through `zan_gpu_v1` and grants none of these.
+enum { ZAN_MAX_REPORT = 8192 };
+
+typedef struct {
+  uint32_t struct_size;
+  ZanGpuApi calls;
+  size_t (*take_report)(void* gpu, uint8_t* dst, size_t capacity);
+} ZanGpuApi2;
+
 #ifdef __cplusplus
 template <typename Client>
 constexpr bool ZanAllowed(Client client) {
