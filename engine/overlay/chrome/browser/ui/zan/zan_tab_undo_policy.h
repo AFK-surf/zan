@@ -17,14 +17,17 @@ namespace zan {
 
 // Pure, Chromium-free per-window (profile-isolated) operation undo stack and
 // planning policy. Extensible via TabUndoOpKind; records drag-to-split pairing
-// operations and Space deletions. A Space deletion undone can be redone: the
-// redo stack holds which Space, and running it asks again before it deletes.
+// operations, Space deletions, and tab closures. Undone Space deletions and tab
+// closures can be redone (a Space deletion asks again before it deletes; a tab
+// closure closes the restored tab(s) again and pushes back to the undo stack
+// without clearing remaining redo entries).
 
 inline constexpr size_t kDefaultMaxTabUndoEntriesPerProfile = 32;
 
 enum class TabUndoOpKind {
   kPairSplit,
   kDeleteSpace,
+  kCloseTab,
 };
 
 struct PairSplitUndoRecord {
@@ -64,17 +67,50 @@ struct DeleteSpaceUndoRecord {
   bool was_active_space = false;
 };
 
+// A single tab closed by the user: prefers Chromium's TabRestoreService entry
+// (preserving navigation history), falling back to reopening `url` when no
+// historical entry exists (e.g. off-the-record or already consumed).
+struct ClosedTabRecord {
+  int restore_entry_id = 0;
+  std::string url;
+
+  int prev_index = -1;
+  int prev_left_tab_id = -1;
+  int prev_right_tab_id = -1;
+  bool pinned = false;
+  std::string folder_id;
+  std::string space_id;
+  bool was_active = false;
+};
+
+struct CloseTabUndoRecord {
+  // Tabs closed in one user operation, in the order they were removed.
+  std::vector<ClosedTabRecord> tabs;
+  std::string prev_active_space_id;
+};
+
+struct CloseTabRedoRecord {
+  // Restored tab IDs (in close order) to close again on redo.
+  std::vector<int> tab_ids;
+};
+
 struct TabUndoEntry {
   TabUndoOpKind kind = TabUndoOpKind::kPairSplit;
   PairSplitUndoRecord pair_split;
   DeleteSpaceUndoRecord delete_space;
+  CloseTabUndoRecord close_tab;
 };
 
 // What an undone operation leaves to be done again.
 struct TabRedoEntry {
   TabUndoOpKind kind = TabUndoOpKind::kDeleteSpace;
   std::string space_id;
+  CloseTabRedoRecord close_tab;
 };
+
+inline bool IsValidClosedTabRecord(const ClosedTabRecord& rec) {
+  return rec.restore_entry_id > 0 || !rec.url.empty();
+}
 
 inline bool IsValidTabUndoEntry(const TabUndoEntry& entry) {
   switch (entry.kind) {
@@ -86,8 +122,46 @@ inline bool IsValidTabUndoEntry(const TabUndoEntry& entry) {
     case TabUndoOpKind::kDeleteSpace:
       return !entry.delete_space.space_id.empty() &&
              !entry.delete_space.snapshot_json.empty();
+    case TabUndoOpKind::kCloseTab: {
+      if (entry.close_tab.tabs.empty()) {
+        return false;
+      }
+      for (const auto& tab : entry.close_tab.tabs) {
+        if (!IsValidClosedTabRecord(tab)) {
+          return false;
+        }
+      }
+      return true;
+    }
   }
   return false;
+}
+
+inline bool IsValidTabRedoEntry(const TabRedoEntry& entry) {
+  switch (entry.kind) {
+    case TabUndoOpKind::kDeleteSpace:
+      return !entry.space_id.empty();
+    case TabUndoOpKind::kCloseTab:
+      for (int id : entry.close_tab.tab_ids) {
+        if (id > 0) {
+          return true;
+        }
+      }
+      return false;
+    case TabUndoOpKind::kPairSplit:
+      return false;
+  }
+  return false;
+}
+
+// Guard for recording tab removals onto the per-window close-tab undo stack.
+inline bool ShouldRecordClosedTabUndo(bool is_placeholder,
+                                      bool is_deleted_reason,
+                                      bool is_closing_all,
+                                      bool is_suppressed,
+                                      bool is_pending_archive) {
+  return !is_placeholder && is_deleted_reason && !is_closing_all &&
+         !is_suppressed && !is_pending_archive;
 }
 
 class TabUndoStack {
@@ -103,6 +177,17 @@ class TabUndoStack {
       return;
     }
     redo_by_profile_.erase(profile_id);
+    PushUndoPreservingRedo(profile_id, std::move(entry));
+  }
+
+  // Re-records an operation performed by Redo without clearing remaining redo
+  // entries for the profile.
+  void PushUndoPreservingRedo(const std::string& profile_id,
+                              TabUndoEntry entry) {
+    if (profile_id.empty() || max_entries_per_profile_ == 0 ||
+        !IsValidTabUndoEntry(entry)) {
+      return;
+    }
     auto& stack = stacks_by_profile_[profile_id];
     stack.push_back(std::move(entry));
     while (stack.size() > max_entries_per_profile_) {
@@ -146,7 +231,7 @@ class TabUndoStack {
   // An operation undone, left to be done again.
   void PushRedo(const std::string& profile_id, TabRedoEntry entry) {
     if (profile_id.empty() || max_entries_per_profile_ == 0 ||
-        entry.space_id.empty()) {
+        !IsValidTabRedoEntry(entry)) {
       return;
     }
     auto& stack = redo_by_profile_[profile_id];
@@ -164,6 +249,19 @@ class TabUndoStack {
       return std::nullopt;
     }
     return it->second.back();
+  }
+
+  std::optional<TabRedoEntry> PopRedo(const std::string& profile_id) {
+    auto it = redo_by_profile_.find(profile_id);
+    if (it == redo_by_profile_.end() || it->second.empty()) {
+      return std::nullopt;
+    }
+    TabRedoEntry top = std::move(it->second.back());
+    it->second.pop_back();
+    if (it->second.empty()) {
+      redo_by_profile_.erase(it);
+    }
+    return top;
   }
 
   void DropRedo(const std::string& profile_id) {

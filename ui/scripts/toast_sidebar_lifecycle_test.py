@@ -464,6 +464,7 @@ struct ZanInvarSidebar : public TabStripModelObserver {
 
   std::map<string, std::map<int, Placement>> tab_placements_by_profile_;
   std::map<int, PendingArchive> pending_archives_;
+  std::map<int, int> pending_close_undo_by_tid_;
   std::map<TabStripModel*, std::unique_ptr<PendingModelObserver>>
       pending_model_observers_;
   std::map<uint64_t, ClearTodayBatch> clear_today_batches_;

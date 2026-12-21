@@ -316,6 +316,8 @@ class ZanInvarSidebar {
     if (auto f = on_save) f();
   }
   void PushSnapshot();
+  void BeginCloseTabUndoBatch(const std::string&, bool) {}
+  void EndCloseTabUndoBatch() {}
   void CloseTabForUser(TabStripModel* model, int index);
   void SyncPinnedUrlForTab(TabStripModel*, int) {}
   void PlaceTabInFolder(const std::string& pid, int tab_id, content::WebContents* wc,

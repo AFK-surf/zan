@@ -49,9 +49,13 @@
 #include "chrome/browser/profiles/profile_metrics.h"
 #include "chrome/browser/profiles/profiles_state.h"
 #include "chrome/browser/sessions/session_restore.h"
+#include "chrome/browser/sessions/tab_restore_service_factory.h"
 #include "chrome/browser/ui/browser_commands.h"
+#include "chrome/browser/ui/browser_live_tab_context.h"
 #include "chrome/browser/ui/browser_tabrestore.h"
 #include "chrome/browser/ui/browser_tabstrip.h"
+#include "components/sessions/core/live_tab.h"
+#include "components/sessions/core/tab_restore_service.h"
 #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
 #include "chrome/browser/ui/browser_window/public/create_browser_window.h"
 #include "chrome/browser/ui/browser_window/public/global_browser_collection.h"
@@ -3385,6 +3389,8 @@ void ZanInvarSidebar::OnTabStripModelChanged(
 #endif
   if (change.type() == TabStripModelChange::kRemoved) {
     auto p_it = tab_placements_by_profile_.find(active_pid);
+    RecordRemovedTabsForUndo(change.GetRemove()->contents, active_pid,
+                             tab_strip_model->closing_all());
     for (const auto& removed : change.GetRemove()->contents) {
       if (!removed.contents) {
         continue;
@@ -3472,6 +3478,7 @@ void ZanInvarSidebar::OnSplitTabChanged(const SplitTabChange& /*change*/) {
 void ZanInvarSidebar::OnTabStripModelDestroyed(TabStripModel* tab_strip_model) {
   ClearPendingArchivesForModel(tab_strip_model);
   if (observed_model_ == tab_strip_model) {
+    pending_close_undo_by_tid_.clear();
     active_zoom_observer_.reset();
     active_content_settings_observer_.reset();
     active_security_observer_.reset();
@@ -6708,6 +6715,15 @@ void ZanInvarSidebar::CloseTabsForDeletedSpace(
   }
 
   base::WeakPtr<ZanInvarSidebar> weak_self = weak_factory_.GetWeakPtr();
+  ++suppress_close_tab_undo_depth_;
+  struct ScopedSuppressRelease {
+    base::WeakPtr<ZanInvarSidebar> self;
+    ~ScopedSuppressRelease() {
+      if (self && self->suppress_close_tab_undo_depth_ > 0) {
+        --self->suppress_close_tab_undo_depth_;
+      }
+    }
+  } release_suppress{weak_self};
   for (const auto& b_weak : browsers) {
     if (!weak_self || !b_weak) {
       break;
@@ -7016,16 +7032,399 @@ void ZanInvarSidebar::OnDeletedSpaceRestored(
   tab_undo_stack_.PushRedo(pid, std::move(redo));
 }
 
+void ZanInvarSidebar::OnTabWillBeRemoved(tabs::TabInterface* tab, int index) {
+  if (!observed_model_ || !tab || observed_model_->closing_all() ||
+      index < 0 || index >= observed_model_->count()) {
+    return;
+  }
+  content::WebContents* wc = tab->GetContents();
+  if (!wc || IsEmptyPlaceholderTab(wc)) {
+    return;
+  }
+  const int tid = sessions::SessionTabHelper::IdForTab(wc).id();
+  if (tid <= 0) {
+    return;
+  }
+  const std::string active_pid = GetActiveProfileId();
+  zan::ClosedTabRecord rec;
+  const GURL& url = wc->GetVisibleURL();
+  if (url.is_valid() && !url.is_empty()) {
+    rec.url = url.spec();
+  }
+  rec.prev_index = index;
+  rec.pinned = observed_model_->IsTabPinned(index);
+  rec.was_active = (index == observed_model_->active_index());
+  const int first_non_pinned = observed_model_->IndexOfFirstNonPinnedTab();
+  const int part_min = rec.pinned ? 0 : first_non_pinned;
+  const int part_max =
+      rec.pinned ? (first_non_pinned - 1) : (observed_model_->count() - 1);
+  if (index - 1 >= part_min && index - 1 <= part_max) {
+    if (content::WebContents* left_wc =
+            observed_model_->GetWebContentsAt(index - 1);
+        left_wc && !IsEmptyPlaceholderTab(left_wc)) {
+      rec.prev_left_tab_id = sessions::SessionTabHelper::IdForTab(left_wc).id();
+    }
+  }
+  if (index + 1 >= part_min && index + 1 <= part_max) {
+    if (content::WebContents* right_wc =
+            observed_model_->GetWebContentsAt(index + 1);
+        right_wc && !IsEmptyPlaceholderTab(right_wc)) {
+      rec.prev_right_tab_id =
+          sessions::SessionTabHelper::IdForTab(right_wc).id();
+    }
+  }
+  rec.space_id = active_space_id_;
+  if (auto p_it = tab_placements_by_profile_.find(active_pid);
+      p_it != tab_placements_by_profile_.end()) {
+    if (auto pit = p_it->second.find(tid); pit != p_it->second.end()) {
+      if (!pit->second.space_id.empty()) {
+        rec.space_id = pit->second.space_id;
+      }
+      rec.folder_id = pit->second.folder_id;
+    }
+  }
+  pending_close_undo_by_tid_[tid] = std::move(rec);
+}
+
+void ZanInvarSidebar::RecordRemovedTabsForUndo(
+    const std::vector<TabStripModelChange::RemovedTab>& removed_tabs,
+    const std::string& active_pid,
+    bool closing_all) {
+  std::vector<zan::ClosedTabRecord> closed_for_undo;
+  for (const auto& removed : removed_tabs) {
+    if (!removed.contents) {
+      continue;
+    }
+    const int tid =
+        sessions::SessionTabHelper::IdForTab(removed.contents).id();
+    const bool was_pending_archive = pending_archives_.contains(tid);
+    auto snap_it = pending_close_undo_by_tid_.find(tid);
+    if (snap_it == pending_close_undo_by_tid_.end()) {
+      continue;
+    }
+    zan::ClosedTabRecord rec = std::move(snap_it->second);
+    pending_close_undo_by_tid_.erase(snap_it);
+    const bool is_deleted = removed.remove_reason == TabRemovedReason::kDeleted;
+    if (!zan::ShouldRecordClosedTabUndo(
+            is_deleted, closing_all, IsEmptyPlaceholderTab(removed.contents),
+            suppress_close_tab_undo_depth_ > 0, was_pending_archive)) {
+      continue;
+    }
+    if (removed.session_id.has_value() && removed.session_id->is_valid()) {
+      rec.restore_entry_id = removed.session_id->id();
+    }
+    if (zan::IsValidClosedTabRecord(rec)) {
+      closed_for_undo.push_back(std::move(rec));
+    }
+  }
+  if (closed_for_undo.empty() || active_pid.empty()) {
+    return;
+  }
+  if (active_close_tab_undo_batch_.has_value()) {
+    for (auto& rec : closed_for_undo) {
+      active_close_tab_undo_batch_->tabs.push_back(std::move(rec));
+    }
+    return;
+  }
+  zan::TabUndoEntry entry;
+  entry.kind = zan::TabUndoOpKind::kCloseTab;
+  entry.close_tab.tabs = std::move(closed_for_undo);
+  entry.close_tab.prev_active_space_id = active_space_id_;
+  tab_undo_stack_.Push(active_pid, std::move(entry));
+}
+
+void ZanInvarSidebar::BeginCloseTabUndoBatch(const std::string& pid,
+                                             bool is_redo) {
+  if (pid.empty() || active_close_tab_undo_batch_.has_value()) {
+    return;
+  }
+  ActiveCloseTabUndoBatch batch;
+  batch.profile_id = pid;
+  batch.prev_active_space_id = active_space_id_;
+  batch.is_redo = is_redo;
+  active_close_tab_undo_batch_ = std::move(batch);
+}
+
+void ZanInvarSidebar::EndCloseTabUndoBatch() {
+  if (!active_close_tab_undo_batch_.has_value()) {
+    return;
+  }
+  ActiveCloseTabUndoBatch batch = std::move(*active_close_tab_undo_batch_);
+  active_close_tab_undo_batch_.reset();
+  if (batch.profile_id.empty() || batch.tabs.empty()) {
+    return;
+  }
+  zan::TabUndoEntry entry;
+  entry.kind = zan::TabUndoOpKind::kCloseTab;
+  entry.close_tab.tabs = std::move(batch.tabs);
+  entry.close_tab.prev_active_space_id = std::move(batch.prev_active_space_id);
+  if (batch.is_redo) {
+    tab_undo_stack_.PushUndoPreservingRedo(batch.profile_id, std::move(entry));
+  } else {
+    tab_undo_stack_.Push(batch.profile_id, std::move(entry));
+  }
+}
+
+bool ZanInvarSidebar::UndoCloseTab(const std::string& pid,
+                                   zan::CloseTabUndoRecord record) {
+  BrowserWindowInterface* active_browser = GetActiveBrowser();
+  TabStripModel* model =
+      active_browser ? active_browser->GetTabStripModel() : nullptr;
+  Profile* prof = active_browser ? active_browser->GetProfile() : nullptr;
+  if (!model || !prof || record.tabs.empty()) {
+    return false;
+  }
+
+  std::set<std::string> profile_spaces;
+  const std::string fallback_space = EffectiveSpaceId(&profile_spaces);
+  auto folder_exists = [&](const std::string& folder_id) -> bool {
+    if (folder_id.empty()) {
+      return true;
+    }
+    if (cached_favorites_profile_id_ != pid) {
+      return false;
+    }
+    for (const base::Value& fitem : cached_folders_) {
+      if (const base::DictValue* fd = fitem.GetIfDict()) {
+        const std::string* fid = fd->FindString("id");
+        if (fid && *fid == folder_id) {
+          return true;
+        }
+      }
+    }
+    return false;
+  };
+
+  base::WeakPtr<ZanInvarSidebar> weak = weak_factory_.GetWeakPtr();
+  auto alive = [&]() -> bool {
+    if (!weak) {
+      return false;
+    }
+    BrowserWindowInterface* now = GetActiveBrowser();
+    return now == active_browser && now->GetTabStripModel() == model;
+  };
+
+  const bool was_suppressed = suppress_background_tab_toast_;
+  suppress_background_tab_toast_ = true;
+  auto restore_toast_flag = [&]() {
+    if (weak) {
+      weak->suppress_background_tab_toast_ = was_suppressed;
+    }
+  };
+
+  std::vector<int> restored_tab_ids;
+  int to_activate_tid = -1;
+  std::string to_activate_space;
+
+  // Restore in reverse removal order so neighbor anchors recorded during
+  // sequential or batch closes land each tab back in its original slot.
+  for (auto it = record.tabs.rbegin(); it != record.tabs.rend(); ++it) {
+    if (!alive()) {
+      break;
+    }
+    const zan::ClosedTabRecord& rec = *it;
+    content::WebContents* wc = nullptr;
+    if (rec.restore_entry_id > 0 && !prof->IsOffTheRecord()) {
+      if (sessions::TabRestoreService* service =
+              TabRestoreServiceFactory::GetForProfileIfExisting(prof)) {
+        if (sessions::LiveTabContext* context =
+                BrowserLiveTabContext::From(active_browser)) {
+          auto restored = service->RestoreEntryById(
+              context, SessionID::FromSerializedValue(rec.restore_entry_id),
+              WindowOpenDisposition::kNewBackgroundTab);
+          if (!weak) {
+            return true;
+          }
+          if (!alive()) {
+            break;
+          }
+          if (restored && !restored->empty()) {
+            for (sessions::LiveTab* lt : *restored) {
+              if (!lt) {
+                continue;
+              }
+              const int restored_tid = lt->GetSessionID().id();
+              if (const auto idx = FindTabIndexById(model, restored_tid)) {
+                wc = model->GetWebContentsAt(*idx);
+                break;
+              }
+            }
+          }
+        }
+      }
+    }
+    if (!wc && !rec.url.empty()) {
+      const GURL url(rec.url);
+      if (url.is_valid()) {
+        wc = chrome::AddAndReturnTabAt(active_browser, url, -1,
+                                       /*foreground=*/false);
+        if (!weak) {
+          return true;
+        }
+        if (!alive()) {
+          break;
+        }
+      }
+    }
+    if (!wc) {
+      continue;
+    }
+    const int cur_idx = model->GetIndexOfWebContents(wc);
+    if (cur_idx == TabStripModel::kNoTab) {
+      continue;
+    }
+    const int new_tid = sessions::SessionTabHelper::IdForTab(wc).id();
+    if (new_tid <= 0) {
+      continue;
+    }
+    if (model->IsTabPinned(cur_idx) != rec.pinned) {
+      model->SetTabPinned(cur_idx, rec.pinned);
+      if (!weak) {
+        return true;
+      }
+      if (!alive()) {
+        break;
+      }
+    }
+    const std::string target_space =
+        (!rec.space_id.empty() && profile_spaces.contains(rec.space_id))
+            ? rec.space_id
+            : fallback_space;
+    const std::string target_folder =
+        (!rec.folder_id.empty() && folder_exists(rec.folder_id))
+            ? rec.folder_id
+            : std::string();
+    if (const auto idx = FindTabIndexById(model, new_tid)) {
+      if (content::WebContents* live_wc = model->GetWebContentsAt(*idx)) {
+        auto& placement = tab_placements_by_profile_[pid][new_tid];
+        placement.space_id = target_space;
+        placement.folder_id = target_folder;
+        SaveSessionTab(live_wc);
+      }
+    }
+    if (const auto idx = FindTabIndexById(model, new_tid)) {
+      const std::optional<int> left_idx =
+          rec.prev_left_tab_id > 0
+              ? FindTabIndexById(model, rec.prev_left_tab_id)
+              : std::nullopt;
+      const std::optional<int> right_idx =
+          rec.prev_right_tab_id > 0
+              ? FindTabIndexById(model, rec.prev_right_tab_id)
+              : std::nullopt;
+      const auto target_idx = zan::ComputeAnchoredUndoMoveIndex(
+          *idx, rec.prev_index >= 0 ? rec.prev_index : *idx, left_idx,
+          right_idx, model->IsTabPinned(*idx),
+          model->IndexOfFirstNonPinnedTab(), model->count());
+      if (target_idx && *target_idx != *idx) {
+        model->MoveWebContentsAt(*idx, *target_idx, false);
+        if (!weak) {
+          return true;
+        }
+        if (!alive()) {
+          break;
+        }
+      }
+    }
+    restored_tab_ids.push_back(new_tid);
+    if (rec.was_active) {
+      to_activate_tid = new_tid;
+      to_activate_space = target_space;
+    }
+  }
+  restore_toast_flag();
+
+  if (restored_tab_ids.empty()) {
+    return false;
+  }
+
+  if (alive() && to_activate_tid > 0) {
+    if (!to_activate_space.empty() &&
+        profile_spaces.contains(to_activate_space) &&
+        active_space_id_ != to_activate_space) {
+      active_space_id_ = to_activate_space;
+      SaveWindowSpace(active_browser, active_space_id_);
+    }
+    if (const auto idx = FindTabIndexById(model, to_activate_tid)) {
+      model->ActivateTabAt(*idx);
+      if (!weak) {
+        return true;
+      }
+    }
+  }
+
+  std::reverse(restored_tab_ids.begin(), restored_tab_ids.end());
+  zan::TabRedoEntry redo;
+  redo.kind = zan::TabUndoOpKind::kCloseTab;
+  redo.close_tab.tab_ids = std::move(restored_tab_ids);
+  tab_undo_stack_.PushRedo(pid, std::move(redo));
+  PushSnapshot();
+  return true;
+}
+
+bool ZanInvarSidebar::RedoCloseTab(const std::string& pid,
+                                   zan::CloseTabRedoRecord record) {
+  BrowserWindowInterface* active_browser = GetActiveBrowser();
+  TabStripModel* model =
+      active_browser ? active_browser->GetTabStripModel() : nullptr;
+  if (!model || record.tab_ids.empty()) {
+    return false;
+  }
+  std::vector<int> live_ids;
+  for (int tid : record.tab_ids) {
+    if (tid > 0 && FindTabIndexById(model, tid).has_value()) {
+      live_ids.push_back(tid);
+    }
+  }
+  if (live_ids.empty()) {
+    return false;
+  }
+  base::WeakPtr<ZanInvarSidebar> weak = weak_factory_.GetWeakPtr();
+  BeginCloseTabUndoBatch(pid, /*is_redo=*/true);
+  struct ScopedBatchEnd {
+    base::WeakPtr<ZanInvarSidebar> self;
+    ~ScopedBatchEnd() {
+      if (self) {
+        self->EndCloseTabUndoBatch();
+      }
+    }
+  } end_batch{weak};
+  for (int tid : live_ids) {
+    if (!weak) {
+      return true;
+    }
+    BrowserWindowInterface* now = GetActiveBrowser();
+    if (now != active_browser || !now || now->GetTabStripModel() != model) {
+      break;
+    }
+    const auto idx = FindTabIndexById(model, tid);
+    if (!idx) {
+      continue;
+    }
+    CloseTabForUser(model, *idx);
+    if (!weak) {
+      return true;
+    }
+  }
+  return true;
+}
+
 bool ZanInvarSidebar::HandleRedoTabOperationShortcut() {
   const std::string pid = GetActiveProfileId();
-  if (pid.empty() || !shell_view_) {
+  if (pid.empty()) {
     return false;
   }
   std::set<std::string> profile_spaces;
   (void)EffectiveSpaceId(&profile_spaces);
   while (auto redo = tab_undo_stack_.PeekRedo(pid)) {
+    if (redo->kind == zan::TabUndoOpKind::kCloseTab) {
+      auto popped = tab_undo_stack_.PopRedo(pid);
+      if (popped && RedoCloseTab(pid, std::move(popped->close_tab))) {
+        return true;
+      }
+      continue;
+    }
     // (gone since, or the last one left: there is nothing to delete again)
-    if (redo->kind != zan::TabUndoOpKind::kDeleteSpace ||
+    if (redo->kind != zan::TabUndoOpKind::kDeleteSpace || !shell_view_ ||
         !profile_spaces.contains(redo->space_id) ||
         profile_spaces.size() <= 1) {
       tab_undo_stack_.DropRedo(pid);
@@ -9788,6 +10187,12 @@ bool ZanInvarSidebar::HandleUndoTabOperationShortcut() {
       }
       continue;
     }
+    if (entry->kind == zan::TabUndoOpKind::kCloseTab) {
+      if (UndoCloseTab(pid, std::move(entry->close_tab))) {
+        return true;
+      }
+      continue;
+    }
     if (entry->kind != zan::TabUndoOpKind::kPairSplit) {
       continue;
     }
@@ -10407,6 +10812,10 @@ void ZanInvarSidebar::HandleTabBatch(TabStripModel* model,
       }
     }
   } else {
+    const bool batched_close_undo = (req.op == zan::TabBatchOp::kClose);
+    if (batched_close_undo) {
+      BeginCloseTabUndoBatch(pid, /*is_redo=*/false);
+    }
     for (int tab_id : plan) {
       if (!weak) {
         return;
@@ -10457,6 +10866,9 @@ void ZanInvarSidebar::HandleTabBatch(TabStripModel* model,
         return;
       }
       ++done;
+    }
+    if (batched_close_undo && weak) {
+      EndCloseTabUndoBatch();
     }
   }
   // The tab shown went with them: the window follows it to that Space (as
