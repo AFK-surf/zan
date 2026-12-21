@@ -432,16 +432,20 @@ test "Import from Chromium browsers: multi-source picker, single-source skip, no
       debug_assert(t.query(.Dialog, label="Import from another browser") is Some(_), tone + ": dialog label")
       debug_assert(t.query(.Button, label="Arc") is Some(_) && t.query(.Button, label="Chrome") is Some(_) && t.query(.Button, label="Brave") is Some(_), tone + ": detected browsers listed")
       ai_audit(t, "import-sources-" + tone)
-      // Select Chrome -> profile picker appears; choose Work and continue.
+      // Any number of browsers can be ticked: leave Arc out, tick Chrome, and continue into Chrome's own step.
+      t.click(.Button, label="Arc")
       t.click(.Button, label="Chrome")
       t.run_for(150.0)
+      debug_assert(store.arc_import.get().picked_sources == ["chrome"], tone + ": only Chrome ticked")
+      t.click(.Button, label="Continue")
+      t.run_for(150.0)
+      debug_assert(ai_calls(calls, "arcImportScan").length() == 2 && ai_calls(calls, "arcImportScan")[1] == "{\"source\":\"chrome\",\"profile\":\"Default\"}", tone + ": scans the ticked browser's first profile")
+      // Its profiles are chosen in its own step; choosing Work looks through that profile anew.
       debug_assert(t.query(.Button, label="Personal") is Some(_) && t.query(.Button, label="Work") is Some(_), tone + ": Chrome profiles shown")
       ai_audit(t, "import-sources-profiles-" + tone)
       t.click(.Button, label="Work")
-      t.run_for(100.0)
-      t.click(.Button, label="Continue")
       t.run_for(150.0)
-      debug_assert(ai_calls(calls, "arcImportScan").length() == 2 && ai_calls(calls, "arcImportScan")[1] == "{\"source\":\"chrome\",\"profile\":\"Profile 1\"}", tone + ": scans selected browser+profile")
+      debug_assert(ai_calls(calls, "arcImportScan").length() == 3 && ai_calls(calls, "arcImportScan")[2] == "{\"source\":\"chrome\",\"profile\":\"Profile 1\"}", tone + ": scans selected browser+profile")
       ai_answer(store, "arcImportScan", true, ai_chrome_found)
       t.run_for(300.0)
       // 2. Non-Arc category page: title updates, Arc-proprietary categories are hidden.
@@ -910,16 +914,18 @@ test "Import Firefox family: source picker, multi-profile, Bookmarks/History onl
       // 1. Source picker shows Arc, Chrome, Firefox (2 profiles), Zen.
       debug_assert(t.query(.Button, label="Firefox") is Some(_) && t.query(.Button, label="Zen") is Some(_), tone + ": Firefox & Zen listed")
       ai_audit(t, "import-ff-sources-" + tone)
-      // Pick Firefox -> default profile (Profile1 / Work) preselected; switch to Profile0 / Personal.
+      // Tick Firefox alone and continue -> its default profile (Profile1 / Work) is looked through first; in its own
+      // step, switch to Profile0 / Personal.
+      t.click(.Button, label="Arc")
       t.click(.Button, label="Firefox")
+      t.run_for(200.0)
+      t.click(.Button, label="Continue")
       t.run_for(200.0)
       debug_assert(store.arc_import.get().picked_profile_id == "Profile1" && t.query(.Button, label="Work") is Some(_) && t.query(.Button, label="Personal") is Some(_), tone + ": Install-default profile preselected")
       t.click(.Button, label="Personal")
       t.run_for(200.0)
       debug_assert(store.arc_import.get().picked_profile_id == "Profile0", tone + ": switched Firefox profile")
-      t.click(.Button, label="Continue")
-      t.run_for(200.0)
-      debug_assert(ai_calls(calls, "arcImportScan").length() == 2 && ai_calls(calls, "arcImportScan")[1] == "{\"source\":\"firefox\",\"profile\":\"Profile0\"}",
+      debug_assert(ai_calls(calls, "arcImportScan").length() == 3 && ai_calls(calls, "arcImportScan")[2] == "{\"source\":\"firefox\",\"profile\":\"Profile0\"}",
         tone + ": scanned chosen Firefox profile: " + ai_calls(calls, "arcImportScan").join(" | "))
       ai_answer(store, "arcImportScan", true, ai_firefox_found)
       t.run_for(250.0)
@@ -1022,12 +1028,14 @@ test "Import source icons: catalog coverage, unknown fallback, and blueprint swi
       debug_assert(ui::has_image(source_icon_key("chrome")) && ui::has_image(source_icon_key("firefox")), tone + ": detected source icons registered")
       debug_assert(!ui::has_image(source_icon_key("future-browser")), tone + ": unknown source does not register image")
       ai_audit(t, "source-icons-chrome-" + tone)
-      // Switch to Firefox -> blueprint follows selected source.
+      // Tick Firefox in Chrome's place -> blueprint follows the first ticked source.
+      t.click(.Button, label="Chrome")
       t.click(.Button, label="Firefox")
       t.run_for(150.0)
       debug_assert(store.arc_import.get().picked_source_id == "firefox", tone + ": switched to firefox")
       ai_audit(t, "source-icons-firefox-" + tone)
-      // Switch to unknown future source -> blueprint falls back to globe without fault.
+      // Tick the unknown future source in its place -> blueprint falls back to globe without fault.
+      t.click(.Button, label="Firefox")
       t.click(.Button, label="Future Browser")
       t.run_for(150.0)
       debug_assert(store.arc_import.get().picked_source_id == "future-browser" && !ui::has_image(source_icon_key("future-browser")), tone + ": switched to unknown fallback")
@@ -1668,6 +1676,7 @@ test "Import from Safari: source picker with icon, Full Disk Access guidance, bo
       debug_assert(t.query(.Button, label="Safari") is Some(_) && ui::has_image(source_icon_key("safari")), tone + ": Safari listed with official icon")
       ai_audit(t, "import-safari-source-" + tone)
 
+      t.click(.Button, label="Chrome")
       t.click(.Button, label="Safari")
       t.run_for(150.0)
       t.click(.Button, label="Continue")
