@@ -28,6 +28,7 @@ import {
 } from "./package-mac.mjs";
 import { CdpClient } from "../../engine/scripts/e2e-cdp-client.mjs";
 import { ensureMacAxHelper, selectSingleNativeWindow } from "../../engine/scripts/e2e-ax-helper.mjs";
+import { WIN_INSTALL_LAYOUT, shouldGenerateDeltaForBase } from "./r2-state.mjs";
 import {
   buildZanVersionMetadata,
   validateCrashUploadUrl,
@@ -2147,4 +2148,21 @@ test("e2e-real-engine.mjs buildChromiumSpawnEnv enforces ZAN_DISABLE_CRASH_UPLOA
     disableCrashUpload: null,
   });
   assert.equal("ZAN_DISABLE_CRASH_UPLOAD" in nullEnv, false);
+});
+
+test("ADR-011: publish-r2-release skips win32-x64 .zdelta for legacy bases without winInstallLayout while keeping darwin-arm64 and v1 bases", () => {
+  const legacyBase0514 = { version: "0.5.14", platforms: { "darwin-arm64": {}, "win32-x64": {} } };
+  const v2Base = { version: "0.5.14", winInstallLayout: "machine-versioned-v2" };
+  const fixedBase0515 = { version: "0.5.15", winInstallLayout: WIN_INSTALL_LAYOUT };
+
+  assert.equal(shouldGenerateDeltaForBase(legacyBase0514, "win32-x64"), false);
+  assert.equal(shouldGenerateDeltaForBase(legacyBase0514, "darwin-arm64"), true);
+  assert.equal(shouldGenerateDeltaForBase(v2Base, "win32-x64"), false);
+  assert.equal(shouldGenerateDeltaForBase(v2Base, "darwin-arm64"), true);
+  assert.equal(shouldGenerateDeltaForBase(fixedBase0515, "win32-x64"), true);
+  assert.equal(shouldGenerateDeltaForBase(fixedBase0515, "darwin-arm64"), true);
+
+  const pubSrc = fs.readFileSync(path.join(scriptDir, "publish-r2-release.mjs"), "utf8");
+  assert.ok(pubSrc.includes("winInstallLayout: WIN_INSTALL_LAYOUT"), "publish-r2-release.mjs must emit winInstallLayout");
+  assert.ok(pubSrc.includes("shouldGenerateDeltaForBase(baseM, platKey)"), "publish-r2-release.mjs must gate delta bases");
 });

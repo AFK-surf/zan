@@ -41,6 +41,7 @@ fn sample_manifest_obj(ver : String, pub_at : String, exp_at : String) -> Manife
     version: ver,
     engine_version: "0.3.0-m159.0.8154.59",
     min_binary_version: "0.3.0",
+    win_install_layout: "",
     published_at: pub_at,
     expires_at: exp_at,
     paused: false,
@@ -86,9 +87,13 @@ test "manifest canonical json sorts platforms, omits empty, defaults missing opt
   let w_idx = body.index_of("\"win32-x64\"")
   debug_assert(d_idx >= 0 && w_idx >= 0 && d_idx < w_idx, "platforms sorted lexicographically")
   debug_assert(!body.contains("\"paused\""), "paused omitted when false")
+  debug_assert(!body.contains("\"winInstallLayout\""), "empty winInstallLayout omitted")
   debug_assert(!body.contains("\"shellDenylist\""), "empty shellDenylist omitted")
   let m2 = must_ok(parse_manifest(body))
   debug_assert(marshal_manifest(m2) == body, "round-trip byte identical")
+  let with_layout = marshal_manifest(Manifest::{ ..m, win_install_layout: "machine-application-v1" })
+  debug_assert(with_layout.contains("\"winInstallLayout\":\"machine-application-v1\""), "winInstallLayout serialized")
+  debug_assert(must_ok(parse_manifest(with_layout)).win_install_layout == "machine-application-v1", "winInstallLayout round-trip")
   let sha = sha_repeat("a")
   let no_inst_sz = "{\"schemaVersion\":1,\"channel\":\"stable\",\"version\":\"0.4.7\",\"engineVersion\":\"m160\",\"minBinaryVersion\":\"0.3.0\",\"publishedAt\":\"2026-12-16T1:00:00,5Z\",\"expiresAt\":\"2027-01-06T12:00:00.1234567890Z\",\"platforms\":{\"darwin-arm64\":{\"installer\":{\"url\":\"releases/0.4.7/Zan.dmg\",\"sha256\":\"" + sha + "\"},\"archive\":{\"url\":\"releases/0.4.7/Zan.tar.gz\",\"sha256\":\"" + sha + "\",\"size\":100},\"treeSha256\":\"" + sha + "\"}}}"
   let m3 = must_ok(parse_manifest(no_inst_sz))

@@ -73,7 +73,7 @@ test "Windows Setup preserves full exit codes 256 and 1223" (w : World) {
   // Exercise the real wait and close path with the new updater handoff arguments.
   write_fake(w, source, "#include <string.h>\n" +
     "int main(int argc, char **argv) {\n" +
-    "  if (argc != 3 || strcmp(argv[1], \"/S\") || strcmp(argv[2], \"--layout-v2\")) return 2;\n" +
+    "  if (argc != 2 || strcmp(argv[1], \"/S\")) return 2;\n" +
     "  const char *name = argv[0];\n" +
     "  for (const char *p = name; *p; ++p) if (*p == '/' || *p == '\\\\') name = p + 1;\n" +
     "  return strcmp(name, \"cancel.exe\") == 0 ? 1223 : 256;\n}\n")
@@ -207,97 +207,57 @@ test "Windows protected full machine transaction verifies private PE, enforces A
   must_ok(io_result(fs::remove_all(w, dir)))
 }
 
-test "machine pointer publication rolls back on registration failure and preserves a live v1 base" (w : World) {
-  let root = mk_tmp(w, "machine-publication")
-  test_machine_install(w, root, "1.0.0")
-  let marker = path_join(root, ".zan-installed")
-  let before = must_ok(read_text(w, marker))
-  let app = "app-2.0.0"
-  write_fake(w, path_join(root, app + "/chrome.exe"), "new")
-  write_fake(w, path_join(root, app + "/zan-version.json"), "{\"version\":\"2.0.0\"}")
-  debug_assert(machine_target_allowed(w, root, app).is_err(), "no adoption of an unowned directory")
-  let stage = path_join(root, ".zan-staging")
-  write_fake(w, stage, machine_layout_text("2.0.0", app) + "sha256=abc\r\n")
-  debug_assert(must_ok(machine_target_allowed(w, root, app)), "resume the claimed version")
-  debug_assert(must_ok(resolve_active_app_dir(w, root, false)).active == "Application", "migration fallback")
-  debug_assert(resolve_active_app_dir(w, root, true).is_err(), "strict pointer")
-  let failure = machine_publish(w, root, app, fn() -> Result[Unit, String] {
-    debug_assert(machine_pointer(w, root) == app, "pointer published before registry")
-    debug_assert(machine_state(w, root).owned == ["Application", app], "retain the running base")
-    Err("registry refused")
-  })
-  debug_assert(failure is Err((true, _)), "registration rollback")
-  debug_assert(must_ok(read_text(w, marker)) == before && machine_pointer(w, root) == "", "metadata restored")
-  debug_assert(machine_publish(w, root, app, fn() -> Result[Unit, String] { Ok(()) }).is_ok(), "retry")
-  let state = machine_state(w, root)
-  debug_assert(machine_plan(state, "2.0.0", "abc", "") is MachinePlan::Resume, "staging blocks receipt")
-  must_ok(setup_remove(w, stage))
-  debug_assert(machine_complete(machine_state(w, root), "2.0.0"), "receipt")
-  debug_assert(setup_user_owned(w, root).is_err() && must_ok(setup_machine_owned(w, root)), "scope isolation")
-  let pointer = path_join(root, "current.json")
-  write_fake(w, pointer, "{}")
-  debug_assert(!machine_state(w, root).intact, "corrupt pointer blocks receipt")
-  debug_assert(must_ok(resolve_active_app_dir(w, root, false)).active == app, "fallback to marker")
-  let _ = fs::remove_all(w, root)
-}
-
 test "machine ownership accepts only application basenames and excludes temporary launch paths" {
   let marker = machine_marker("zan=1.0.0\nlayout=machine-versioned-v2\napp=app-1.0.0\n" +
     "owned=..,app-3.0.0/../../other,app-1.0.0,app-1.0.0,app-invalid,Application,app-2.0.0-preview.1")
   debug_assert(marker.owned == ["app-1.0.0", "Application", "app-2.0.0-preview.1"], "validated and unique")
+  let v1 = machine_marker("zan=1.0.0\nlayout=machine-application-v1\nowned=..,app-0.5.14,app-0.5.14,app-invalid")
+  debug_assert(v1.app == "Application" && v1.owned == ["Application", "app-0.5.14"], "v1 retains validated legacy owned")
+  debug_assert(machine_owned_text("1.0.0", "Application", ["Application"]) == "zan=1.0.0\r\nlayout=machine-application-v1\r\n", "clean v1 marker omits owned")
+  debug_assert(machine_owned_text("1.0.0", "Application", ["Application", "app-0.5.14"]) == "zan=1.0.0\r\nlayout=machine-application-v1\r\nowned=app-0.5.14\r\n", "v1 marker records busy legacy app-*")
   for name in [".staging-app-1.0.0", ".trash-app-1.0.0-abcd", ".TRASH-Application-a"] {
     debug_assert(is_temp_machine_app_dir(name), "not a launchable location")
   }
-  debug_assert(setup_args(["/S", "--layout-v2"], "").layout_v2 && !setup_args(["/S"], "").layout_v2, "opt in")
+  debug_assert(setup_args(["/S", "--layout-v2"], "").layout_v2 && !setup_args(["/S"], "").layout_v2, "legacy flag accepted")
 }
 
-test "machine GC keeps active, busy, unsafe and immovable versions and retires safe trash" (w : World) {
+test "machine GC keeps active Application, busy, unsafe and immovable legacy versions and retires safe trash" (w : World) {
   let root = mk_tmp(w, "machine-gc")
-  let active = "app-5.0.0"
-  let names = [active, "app-1.0.0", "app-2.0.0", "app-3.0.0", "Application"]
+  let active = "Application"
+  let legacy = ["app-1.0.0", "app-2.0.0", "app-3.0.0", "app-4.0.0"]
   let marker = path_join(root, ".zan-installed")
-  write_fake(w, marker, machine_owned_text("5.0.0", active, names) + "owned=app-0.1.0\r\n")
-  write_fake(w, path_join(root, "current.json"), "{\"version\":\"5.0.0\",\"appDir\":\"app-5.0.0\"}")
-  for name in names { write_fake(w, path_join(path_join(root, name), "chrome.exe"), name) }
-  write_fake(w, path_join(root, "app-5.0.0/zan-version.json"), "{\"version\":\"5.0.0\"}")
+  write_fake(w, marker, machine_owned_text("5.0.0", active, legacy) + "owned=app-0.1.0\r\n")
+  write_fake(w, path_join(root, "Application/chrome.exe"), "Application")
+  write_fake(w, path_join(root, "Application/zan-version.json"), "{\"version\":\"5.0.0\"}")
+  for name in legacy { write_fake(w, path_join(path_join(root, name), "chrome.exe"), name) }
   write_fake(w, path_join(root, ".TRASH-leftover/file"), "old")
   write_fake(w, path_join(root, ".trash-unsafe/file"), "keep")
   let moves : Array[String] = []
   machine_gc_core(w, root, fn(path : String) {
-    debug_assert(path_base(path) != active, "never touch active")
-    path_base(path) != names[2] && path_base(path) != ".trash-unsafe"
-  }, fn(path : String) { path_base(path) == names[1] }, fn(src : String, dst : String) {
+    debug_assert(path_base(path) != active, "never touch active Application")
+    path_base(path) != legacy[1] && path_base(path) != ".trash-unsafe"
+  }, fn(path : String) { path_base(path) == legacy[0] }, fn(src : String, dst : String) {
     moves.push(path_base(src))
-    path_base(src) != names[3] && fs::rename_noreplace(w, src, dst).is_ok()
+    path_base(src) != legacy[2] && fs::rename_noreplace(w, src, dst).is_ok()
   })
-  debug_assert(moves == ["app-3.0.0", "Application"], "only idle protected versions")
-  debug_assert(machine_read_marker(w, root, ".zan-installed").owned == [active, names[1], names[2], names[3]], "retire missing and successfully moved versions")
-  for entry in must_ok(io_result(fs::read_dir(w, root))) {
-    debug_assert(!machine_trash_dir(entry.name) || entry.name == ".trash-unsafe", "no leftover safe trash")
-  }
-  debug_assert(win_regular(w, path_join(root, ".trash-unsafe/file")), "unsafe trash retained")
+  debug_assert(moves == ["app-3.0.0", "app-4.0.0"], "only idle protected legacy versions")
+  debug_assert(machine_read_marker(w, root, ".zan-installed").owned == [active, legacy[0], legacy[1], legacy[2]], "retire missing and successfully moved versions")
+  // Once remaining legacy dirs become idle and movable, GC cleans them and strips owned= from .zan-installed.
+  machine_gc_core(w, root, fn(_path : String) { true }, fn(_path : String) { false }, fn(src : String, dst : String) {
+    fs::rename_noreplace(w, src, dst).is_ok()
+  })
+  debug_assert(must_ok(read_text(w, marker)) == "zan=5.0.0\r\nlayout=machine-application-v1\r\n", "clean marker once all legacy dirs swept")
   debug_assert(machine_temp_dir("APPLICATION.STAGING") && machine_temp_dir(".STAGING-APP-1.0.0"), "case insensitive cleanup")
   must_ok(io_result(fs::remove_all(w, root)))
 }
 
 test "machine GC reverses a directory move when inventory publication fails" (w : World) {
   let root = mk_tmp(w, "machine-gc-undo")
-  test_machine_install(w, root, "1.0.0")
-  let app = "app-2.0.0"
-  let dir = path_join(root, app)
-  let old = path_join(root, "Application")
+  test_machine_install(w, root, "2.0.0")
+  let old = path_join(root, "app-1.0.0")
   let marker = path_join(root, ".zan-installed")
-  write_fake(w, path_join(dir, "chrome.exe"), "engine")
-  let bundle = path_join(dir, "zan-version.json")
-  debug_assert(machine_publish(w, root, app, fn() -> Result[Unit, String] { Ok(()) }).is_ok(), "publish")
-  for raw in ["{", "{\"version\":\"1.0.0\"}"] {
-    write_fake(w, bundle, raw)
-    debug_assert(resolve_active_app_dir(w, root, true).is_err(), "invalid bundle")
-    debug_assert(must_ok(resolve_active_app_dir(w, root, false)).active == "Application", "recover v1")
-  }
-  write_fake(w, bundle, "{\"version\":\"2.0.0\"}")
-  write_fake(w, path_join(dir, "zan-updater.exe"), "local")
-  debug_assert(resolve_updater_exe(w, dir, dir, true) == path_join(root, "zan-updater.exe"), "protected root updater")
+  write_fake(w, path_join(old, "chrome.exe"), "old-engine")
+  write_fake(w, marker, machine_owned_text("2.0.0", "Application", ["app-1.0.0"]))
   let moves : Array[(String, String)] = []
   machine_gc_core(w, root, fn(_path : String) { true }, fn(_path : String) { false }, fn(src : String, dst : String) {
     moves.push((src, dst))

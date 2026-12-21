@@ -23,7 +23,7 @@ fn setup_fixture(w : World, root : String, machine : Bool, fault : String, log :
     notify: fn() -> Unit { log.push("notify") },
   }
   SetupEngine::{
-    root, machine, legacy_v1_compat: false, silent: false, desktop: true, pipe, code: if machine { 15 } else { 1 },
+    root, machine, silent: false, desktop: true, pipe, code: if machine { 15 } else { 1 },
     retire: fn() -> Result[Unit, String] { Ok(()) },
     open_shell: fn(_engine : SetupEngine) -> Result[SetupShell, String] { Ok(SetupShell::{
       registry,
@@ -60,7 +60,7 @@ test "Setup engine rolls back failed installs and keeps the marker through unins
   for machine in [true, false] {
     let tmp = mk_tmp(w, "engine")
     let root = path_join(tmp, "Zan")
-    let app = path_join(root, "app-1.0.0")
+    let app = path_join(root, if machine { MACHINE_APP_DIR_NAME } else { "app-1.0.0" })
     let marker = path_join(root, ".zan-installed")
     let src = path_join(tmp, "payload")
     let stub = path_join(tmp, "stub")
@@ -317,5 +317,62 @@ test "Setup extract normalizes cancellation raised inside tar copy_data callback
   debug_assert(checks >= 3, "cancel triggered inside tar copy_data callback")
   debug_assert(result is Err("installation cancelled"), "exact canonical cancellation error")
   debug_assert(fs::lstat(w, stage).is_err(), "staging directory cleaned up on cancel")
+  let _ = fs::remove_all(w, tmp)
+}
+
+test "Setup engine migrates ADR-010 app-0.5.14 layout to fixed Application, rolls back on failure, and uninstalls cleanly" (w : World) {
+  let tmp = mk_tmp(w, "adr011-migrate")
+  let root = path_join(tmp, "Zan")
+  let legacy_app = path_join(root, "app-0.5.14")
+  let marker = path_join(root, ".zan-installed")
+  let pointer = path_join(root, "current.json")
+  let pub_status = path_join(root, MACHINE_PUBLIC_STATUS_FILE)
+  write_fake(w, path_join(legacy_app, "chrome.exe"), "old-0.5.14")
+  write_fake(w, path_join(legacy_app, "zan-version.json"), "{\"version\":\"0.5.14\"}")
+  for name in ["ZanLauncher.exe", "zan-updater.exe", "Uninstall.exe"] {
+    write_fake(w, path_join(root, name), "old-" + name)
+  }
+  let v2_marker = "zan=0.5.14\r\nlayout=machine-versioned-v2\r\napp=app-0.5.14\r\nowned=app-0.5.14\r\n"
+  write_fake(w, marker, v2_marker)
+  write_fake(w, pointer, "{\"version\":\"0.5.14\",\"appDir\":\"app-0.5.14\"}")
+  write_fake(w, pub_status, "{\"state\":\"up_to_date\"}")
+
+  let src = path_join(tmp, "payload")
+  let stub = path_join(tmp, "stub")
+  let exe = path_join(tmp, "Setup-0.5.15.exe")
+  must_ok(io_result(fs::write_file(w, stub, sfx_test_pe(4096))))
+  for name in ["chrome.exe", "ZanLauncher.exe", "zan-updater.exe", "zan.ico"] {
+    write_fake(w, path_join(src, name), "new-0.5.15-" + name)
+  }
+  write_fake(w, path_join(src, "zan-version.json"), "{\"version\":\"0.5.15\"}")
+  let _ = must_ok(pack_sfx(w, stub, "", "", src, "0.5.15", exe))
+
+  // 1. Registry/shortcut failure during migration rolls back completely to intact v0.5.14.
+  let fail_engine = setup_fixture(w, root, true, "fail", [])
+  debug_assert(setup_fixture_run(w, fail_engine, exe, false).is_err(), "injected commit failure")
+  debug_assert(must_ok(read_text(w, marker)) == v2_marker, "v2 marker restored on rollback")
+  debug_assert(must_ok(read_text(w, path_join(legacy_app, "chrome.exe"))) == "old-0.5.14", "legacy app preserved on rollback")
+  debug_assert(must_ok(read_text(w, path_join(root, "ZanLauncher.exe"))) == "old-ZanLauncher.exe", "old launcher restored")
+  debug_assert(win_regular(w, pointer), "current.json untouched on rollback")
+  debug_assert(fs::lstat(w, path_join(root, "Application")).is_err(), "Application removed on rollback")
+  debug_assert(fs::lstat(w, path_join(root, "Application.staging")).is_err(), "staging removed on rollback")
+
+  // 2. Successful migration commits Application\, removes current.json & updater-status.json, and GCs idle app-0.5.14.
+  let ok_engine = setup_fixture(w, root, true, "", [])
+  must_ok(setup_fixture_run(w, ok_engine, exe, false))
+  debug_assert(must_ok(read_text(w, path_join(root, "Application/chrome.exe"))) == "new-0.5.15-chrome.exe", "fixed Application installed")
+  debug_assert(must_ok(read_text(w, marker)) == "zan=0.5.15\r\nlayout=machine-application-v1\r\n", "clean v1 marker after GC")
+  debug_assert(fs::lstat(w, pointer).is_err(), "current.json removed after commit")
+  debug_assert(fs::lstat(w, pub_status).is_err(), "updater-status.json removed after commit")
+  debug_assert(fs::lstat(w, legacy_app).is_err(), "idle app-0.5.14 cleaned up")
+  let resolved = must_ok(resolve_active_app_dir(w, root, true))
+  debug_assert(resolved.is_machine && resolved.active == "Application", "launcher resolves fixed Application")
+
+  // 3. Uninstall removes Application\ and any leftover owned app-* with zero residue.
+  write_fake(w, path_join(root, "app-0.5.13/chrome.exe"), "stray-owned")
+  write_fake(w, marker, "zan=0.5.15\r\nlayout=machine-application-v1\r\nowned=app-0.5.13\r\n")
+  let outside = SetupEngine::{ ..ok_engine, retire: fn() -> Result[Unit, String] { setup_remove(w, path_join(root, "Uninstall.exe")) } }
+  must_ok(setup_fixture_run(w, outside, exe, true))
+  debug_assert(fs::lstat(w, root).is_err(), "zero residue after uninstall")
   let _ = fs::remove_all(w, tmp)
 }

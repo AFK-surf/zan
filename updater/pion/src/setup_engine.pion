@@ -13,7 +13,6 @@ import "win_ops"
 struct SetupEngine {
   root : String
   machine : Bool
-  mut legacy_v1_compat : Bool
   silent : Bool
   desktop : Bool
   pipe : SetupPipe
@@ -66,7 +65,7 @@ fn setup_candidate(state : MachineState, version : String, sha : String, silent 
 }
 
 fn setup_app(engine : SetupEngine, version : String) -> String {
-  if engine.machine && engine.legacy_v1_compat { MACHINE_APP_DIR_NAME } else { "app-" + version }
+  if engine.machine { MACHINE_APP_DIR_NAME } else { "app-" + version }
 }
 
 fn setup_idle(w : World, engine : SetupEngine, app : String) -> Result[Unit, String] {
@@ -76,6 +75,13 @@ fn setup_idle(w : World, engine : SetupEngine, app : String) -> Result[Unit, Str
     return setup_fail(engine, 3, "Zan is running")
   }
   Ok(())
+}
+
+fn setup_machine_idle(w : World, engine : SetupEngine) -> Result[Unit, String] {
+  if !engine.machine { return Ok(()) }
+  // Only block install/upgrade on Application\ itself; busy legacy ADR-010
+  // app-* dirs stay tracked in owned= and are swept once idle or on uninstall.
+  setup_idle(w, engine, MACHINE_APP_DIR_NAME)
 }
 
 fn setup_prepare(
@@ -116,7 +122,8 @@ fn setup_prepare(
   engine.grant(stage)?
   setup_check_cancel(engine.pipe)?
   if machine {
-    if engine.legacy_v1_compat { setup_atomic(path_join(prepared, ".zan-installed.new"), "zan=" + t.version + "\r\n" + MACHINE_LAYOUT_MARKER_LINE + "\r\n")? }
+    let owned = machine_all_owned_dirs(w, engine.root)?
+    setup_atomic(path_join(prepared, ".zan-installed.new"), machine_owned_text(t.version, MACHINE_APP_DIR_NAME, owned))?
   } else {
     let owned = [app]
     let staging : Array[String] = []
@@ -133,7 +140,7 @@ fn setup_prepare(
     mac_write_json(path_join(prepared, "current.json"), json::stringify(json::JsonValue::JObj(fields)))?
     names.push("current.json")
   }
-  if !machine || engine.legacy_v1_compat { names.push(".zan-installed") }
+  names.push(".zan-installed")
   for name in names {
     if name == app { continue }
     let path = path_join(engine.root, name)
@@ -143,7 +150,7 @@ fn setup_prepare(
     }
   }
   setup_emit(engine.pipe, SetupEvent::Progress(86, "Activating Zan " + t.version, "Preparing launcher and uninstaller"))?
-  setup_idle(w, engine, app)?
+  setup_machine_idle(w, engine)?
   setup_check_cancel(engine.pipe)?
   Ok(names)
 }
@@ -166,11 +173,10 @@ fn setup_install_open(
     if !setup_candidate(machine_state(w, root), t.version, sha, engine.silent) {
       return setup_fail(engine, 17, "conflicting machine installation")
     }
-    if !engine.legacy_v1_compat { let _ = machine_target_allowed(w, root, app)? }
-    setup_idle(w, engine, app)?
+    setup_machine_idle(w, engine)?
     saved = setup_marker(w, root, ".zan-staging")?
     // Carry every interrupted rename across a later repair, even to a different version.
-    let prior = machine_marker(saved.unwrap_or("")).owned
+    let prior = machine_all_owned_dirs(w, root)?
     let text = machine_owned_text(t.version, app, prior) + "sha256=" + sha + "\r\n"
     if setup_atomic(marker, text) is Err(e) { return setup_fail(engine, 16, e) }
     root
@@ -230,10 +236,17 @@ fn setup_install_open(
   if engine.machine {
     if setup_remove(w, marker) is Err(e) { return setup_fail(engine, 16, e) }
     let _ = setup_remove(w, marker + ".tmp")
-    if os::is_windows() && machine_root() is Ok(expected) && eq_ignore_ascii_case(clean_path(root), expected) {
-      machine_install_service_and_task(w, root)
+    let is_real_root = os::is_windows() && machine_root() is Ok(expected) && eq_ignore_ascii_case(clean_path(root), expected)
+    if is_real_root {
+      machine_cleanup_legacy_service(w)
     }
-    machine_cleanup_after_commit(w, root)
+    machine_cleanup_after_commit_with(w, root, fn(path : String, dir : Bool) {
+      if is_real_root {
+        win_ops::verify_path_security(path, dir, win_ops::AdminAclPolicy::NonAdminReadExec).is_ok()
+      } else {
+        !fs::is_windows() || (fs::lstat(w, path) is Ok(info) && info.reparse_tag == 0)
+      }
+    })
   } else {
     let _ = setup_remove(w, prepared, dir=true)
     if win_regular(w, path_join(root, "chrome.exe")) {
@@ -266,7 +279,11 @@ fn setup_uninstall_machine(w : World, engine : SetupEngine) -> Result[Unit, Stri
     if !owned.contains(staged) { owned.push(staged) }
   }
   for name in owned { setup_idle(w, engine, name)? }
-  if os::is_windows() && eq_ignore_ascii_case(clean_path(root), machine_root()?) { machine_remove_service_and_task(w)? }
+  if os::is_windows() && eq_ignore_ascii_case(clean_path(root), machine_root()?) {
+    if !machine_remove_service_and_task(w)? {
+      return setup_fail(engine, 3, "legacy update inbox is busy")
+    }
+  }
   setup_remove(w, path_join(root, MACHINE_PUBLIC_STATUS_FILE))?
   setup_remove(w, path_join(root, MACHINE_PUBLIC_STATUS_FILE + ".tmp"))?
   let shell = engine.open_shell(engine)?

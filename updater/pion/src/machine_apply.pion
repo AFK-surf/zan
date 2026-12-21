@@ -24,7 +24,7 @@ fn machine_exit(w : World, code : Int, message : String) -> Result[Int, String] 
 }
 
 fn machine_run_setup(w : World, exe : String) -> Result[Int, String] {
-  let child = io_result(proc::start(w, [exe, "/S", "--layout-v2"], proc::SpawnOptions::{
+  let child = io_result(proc::start(w, [exe, "/S"], proc::SpawnOptions::{
     ..proc::spawn_options(), cwd: path_dir(exe), keep_tree_on_close: true,
   }))?
   let status = proc::child_wait(w, child)

@@ -193,7 +193,7 @@ test "Windows signed machine delta checks the private patch and publisher, rotat
   debug_assert(must_ok(io_result(exited)).success() && live is Ok(None), "updater remained running")
   debug_assert(must_ok(applied) == 0, "activate delta")
   debug_assert(machine_complete(machine_state(w, root), m.version), "complete")
-  debug_assert(must_ok(scan_bundle_tree(w, path_join(root, "app-" + m.version), "win32-x64")).sha256 == tree, "new application")
+  debug_assert(must_ok(scan_bundle_tree(w, path_join(root, MACHINE_APP_DIR_NAME), "win32-x64")).sha256 == tree, "new application")
   debug_assert(must_ok(read_text(w, path_join(root, "Uninstall.exe"))) == "fixture", "preserve uninstaller")
   debug_assert(must_ok(read_text(w, path_join(root, "zan.ico"))) == "new icon", "publish optional icon")
   for name in ["ZanLauncher.exe", "zan-updater.exe"] {
