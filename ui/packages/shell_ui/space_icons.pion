@@ -269,10 +269,7 @@ fn space_tip_cap_rim(dark : Bool) -> (Double, Int64) {
 }
 
 fn space_tip_cap_side(dark : Bool) -> (Double, Double, Int64) {
-  // INFRA-WORKAROUND(invar): View::shadow reads a 0 sigma as no shadow, so a crisp one asks for 0.1 (which the
-  // renderers draw at their 0.25pt floor); exit: Invar draws a shadow of 0 sigma and a non-zero dy (in its backlog,
-  // agreed with its maintainer 2026-12-18), then this is (0.0, 1.0, ...)
-  (0.1, 1.0, space_tip_cap_rim(dark).1)
+  (0.0, 1.0, space_tip_cap_rim(dark).1)
 }
 
 ///| Opaque ground of a Space's tip (`#F4F4F4` light / `#1F1F1F` dark), matching the sidebar's
