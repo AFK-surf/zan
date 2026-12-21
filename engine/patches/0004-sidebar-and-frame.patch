@@ -1993,7 +1993,7 @@ index 563a91145c5feafe896c1d25a03bf5238840e3d2..e3162a852c609a80f42fabe4ba55346d
  
  #endif  // CHROME_BROWSER_UI_VIEWS_FRAME_MULTI_CONTENTS_DROP_TARGET_VIEW_H_
 diff --git a/chrome/browser/ui/views/frame/multi_contents_view.cc b/chrome/browser/ui/views/frame/multi_contents_view.cc
-index a756f076ffce50efa86bb84421b4ff8a77e8c581..5460801355f2db9f19cec19b2775322be2705ef0 100644
+index a756f076ffce50efa86bb84421b4ff8a77e8c581..e68162e79ead9c13b6390a15547101a0b600462d 100644
 --- a/chrome/browser/ui/views/frame/multi_contents_view.cc
 +++ b/chrome/browser/ui/views/frame/multi_contents_view.cc
 @@ -19,6 +19,9 @@
@@ -2934,7 +2934,7 @@ index a756f076ffce50efa86bb84421b4ff8a77e8c581..5460801355f2db9f19cec19b2775322b
        CalculateSeparatorLayouts(available_space, layouts.child_layouts);
  
 +  const int zan_top_inset =
-+      (zan_inset && zan::IsViewsToolbarHiddenForBrowser(browser_view_->browser()))
++      (zan_inset && zan::IsTopToolbarHiddenForBrowser(browser_view_->browser()))
 +          ? zan::kPageFrameInsetDip
 +          : 0;
    if (IsInSplitView()) {
@@ -3098,7 +3098,7 @@ index a756f076ffce50efa86bb84421b4ff8a77e8c581..5460801355f2db9f19cec19b2775322b
  
 +  if (IsZanInsetActive(browser_view_)) {
 +    const int zan_top_inset =
-+        zan::IsViewsToolbarHiddenForBrowser(browser_view_->browser())
++        zan::IsTopToolbarHiddenForBrowser(browser_view_->browser())
 +            ? zan::kPageFrameInsetDip
 +            : 0;
 +    const int pad = zan::kPageFrameInsetDip;

@@ -309,6 +309,9 @@ class ZanInvarTopToolbar final : public views::View {
     // when the height reported by GetFrameElementInfo() changes.
     if (auto* frame = view->browser_widget()->GetFrameView())
       frame->OnTabStripStateChanged();
+#elif BUILDFLAG(IS_WIN)
+    if (auto* frame = widget->non_client_view()->frame_view())
+      frame->InvalidateLayout();
 #endif
   }
 
@@ -321,7 +324,7 @@ class ZanInvarTopToolbar final : public views::View {
     last_.clear();
     if (browser_)
       SetNativeTopToolbar(browser_.get(), false);
-    if (BUILDFLAG(IS_MAC) && relayout)
+    if ((BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)) && relayout)
       ScheduleFrameRelayout();
 #if BUILDFLAG(IS_WIN)
     ZanWinVsyncPump::Get()->UnregisterSurface(Key());

@@ -221,14 +221,12 @@ int main(int argc, char** argv) {
     assert(bar.y() == 0 && bar.bottom() == 40 && top == 40);
     h.ApplySeparator({}, false, true);
     assert(!h.contents.show_separator && h.PageInset(false) == 0);
-    assert(top + h.PageInset(true) == 48);
-    for (int q = 4; q <= 7; ++q)
-      assert((top + h.PageInset(true)) * q / 4 - bar.bottom() * q / 4 == 2 * q);
+    assert(h.PageInset(true) == 0 && top + h.PageInset(true) == 40);
     h.Apply(bar);
     const auto region = h.layout.children.at(&h.region).bounds;
     assert(region.y() == 40 - 2 * zan::FlyoutWindowInset(false, false));
   }
-  std::puts("Native toolbar: y=40, no separators, 8 DIP page inset, RTL and flyout passed");
+  std::puts("Native toolbar: y=40, no separators, 0 DIP extra top inset, RTL and flyout passed");
   {
     Harness h;
     views::View tb{{0, 0, 1000, 46}};

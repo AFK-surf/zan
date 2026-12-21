@@ -1,3 +1,4 @@
+#include "chrome/browser/ui/zan/zan_compact_header_policy.h"
 #include "chrome/browser/ui/zan/zan_top_toolbar_host_policy.h"
 
 #include <cassert>
@@ -8,6 +9,10 @@ int main() {
   using namespace zan;
   static_assert(ZAN_INVAR_CAP_TOP_TOOLBAR == (1u << 14));
   static_assert(kTopToolbarHeight == 40);
+  static_assert(ComputeTopToolbarCaptionHeight(0, 1) == 39);
+  static_assert(ComputeTopToolbarCaptionHeight(8, 8) == 40);
+  static_assert(ComputeTopToolbarCaptionHeight(0, 1, 0) == 0);
+  static_assert(ComputeTopToolbarCaptionHeight(0, 45, 40) == 0);
   for (unsigned mask = 0; mask < 16; ++mask) {
     const uint32_t caps =
         (mask & 1) ? UINT32_MAX : ZAN_INVAR_CAP_LITTLE_ZAN_BAR;

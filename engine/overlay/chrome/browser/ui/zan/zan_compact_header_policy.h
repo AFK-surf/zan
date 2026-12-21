@@ -240,6 +240,21 @@ inline constexpr float ComputeCompactSlideOffsetY(bool revealed,
   return -static_cast<float>(bar_height);
 }
 
+// Height (DIP) for Windows caption buttons aligned to the native top toolbar
+// so their bottom stays flush with the toolbar (and web card) in both restored
+// (`top_inset=0, window_top_y=1 -> 39`) and maximized (`top_inset==window_top_y -> 40`)
+// states instead of Chromium's taller `toolbar_minimum_height + 2` titlebar.
+inline constexpr int ComputeTopToolbarCaptionHeight(
+    int top_inset,
+    int window_top_y,
+    int toolbar_height = kTopToolbarHeight) {
+  if (toolbar_height <= 0) {
+    return 0;
+  }
+  const int bottom = top_inset + toolbar_height;
+  return bottom > window_top_y ? bottom - window_top_y : 0;
+}
+
 }  // namespace zan
 
 #endif  // CHROME_BROWSER_UI_ZAN_ZAN_COMPACT_HEADER_POLICY_H_
