@@ -10,11 +10,13 @@ import "win_ops"
 struct MachineRegistration {
   hive : win_ops::RegHive
   key : String
+  notify : () -> Result[Unit, String]
 }
 
 fn machine_registration() -> MachineRegistration {
   MachineRegistration::{
     hive: win_ops::RegHive::LocalMachine,
+    notify: win_notify_shell,
     key: "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Zan",
   }
 }
@@ -36,8 +38,6 @@ fn machine_register_update(reg : MachineRegistration, version : String, kb : Int
     win_result(restored)?
     return Err(error.message())
   }
-  // Notification is advisory. Both registry values are already committed.
-  let _ = win_ops::shell_notify_assoc_changed()
   Ok(())
 }
 
@@ -310,7 +310,8 @@ fn machine_private_delta(
     if code != 0 { return Ok(code) }
     let state = machine_protected_state(w, cfg.root)?
     let version = next.high_water_version
-    match machine_plan(state, version, artifact.installer.sha256, high) {
+    let plan = machine_plan(state, version, artifact.installer.sha256, high)
+    match plan {
       MachinePlan::Receipt => ()
       MachinePlan::Candidate => {
         if !machine_complete(state, d.from_version) { return machine_exit(w, 15, "machine base changed") }
@@ -320,6 +321,7 @@ fn machine_private_delta(
       _ => return machine_exit(w, 17, "machine installation changed")
     }
     machine_receipt(w, cfg, path_join(cfg.data, "watermark.json"), next)?
+    if plan is MachinePlan::Candidate { let _ = reg.notify() }
     Ok(0)
   })?
   match result { Some(code) => Ok(code), None => machine_exit(w, 4, "machine installer busy") }

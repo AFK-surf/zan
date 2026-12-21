@@ -20,12 +20,16 @@ struct SetupRegistry {
   read : (String, String, Bool) -> Result[Option[SetupValue], String]
   write : (String, String, Option[SetupValue]) -> Result[Unit, String]
   delete_tree : (String) -> Result[Unit, String]
-  notify : () -> Unit
+  notify : () -> Result[Unit, String]
 }
 
 fn setup_allow_missing(result : Result[Unit, win_ops::WinOpsError]) -> Result[Unit, String] {
   if result is Err(win_ops::WinOpsError::NotFound(_)) { return Ok(()) }
   win_result(result)
+}
+
+fn win_notify_shell() -> Result[Unit, String] {
+  win_result(win_ops::shell_notify_assoc_changed())
 }
 
 fn setup_registry(hive : win_ops::RegHive) -> SetupRegistry {
@@ -53,7 +57,7 @@ fn setup_registry(hive : win_ops::RegHive) -> SetupRegistry {
       }
     },
     delete_tree: fn(key : String) -> Result[Unit, String] { setup_allow_missing(win_ops::reg_delete_tree(hive, key)) },
-    notify: fn() -> Unit { let _ = win_ops::shell_notify_assoc_changed() },
+    notify: win_notify_shell,
   }
 }
 
@@ -128,7 +132,6 @@ fn setup_register(
       if reg.write(key, name, previous) is Err(reason) { errors.push(reason) }
     }
   }
-  reg.notify()
   if errors.is_empty() { Ok(()) } else { Err(errors.join(", ")) }
 }
 
@@ -149,7 +152,6 @@ fn setup_unregister(shell : SetupShell, root : String) -> Result[Unit, String] {
     if reg.delete_tree(key) is Err(e) { errors.push(e) }
   }
   if errors.is_empty() && reg.delete_tree(SETUP_UNINSTALL) is Err(e) { errors.push(e) }
-  reg.notify()
   if errors.is_empty() { Ok(()) } else { Err(errors.join(", ")) }
 }
 

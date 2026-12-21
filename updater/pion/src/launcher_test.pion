@@ -24,6 +24,34 @@ test "Windows argument quoting and user data selection follow the C runtime rule
   debug_assert(line == "c --user-data-dir=U --flag=T --force-first-run", line)
 }
 
+test "machine launch requests a shell refresh per user and version and retries wrapper errors" {
+  let mut seen : Option[SetupValue] = None
+  let mut count = 0
+  let reg = SetupRegistry::{
+    read: fn(_ : String, _ : String, _ : Bool) -> Result[Option[SetupValue], String] { Ok(seen) },
+    write: fn(_ : String, _ : String, value : Option[SetupValue]) -> Result[Unit, String] { seen = value; Ok(()) },
+    delete_tree: fn(_ : String) -> Result[Unit, String] { panic("unexpected delete") },
+    notify: fn() -> Result[Unit, String] {
+      count += 1
+      if count == 1 || count == 5 { Err("injected notification error") } else { Ok(()) }
+    },
+  }
+  refresh_machine_shell(reg, "0.5.15", false)
+  debug_assert(seen is None, "failed notification cannot consume the version")
+  refresh_machine_shell(reg, "0.5.15", false)
+  refresh_machine_shell(reg, "0.5.15", false)
+  debug_assert(count == 2, "retry once and skip unchanged version")
+  refresh_machine_shell(reg, "0.5.16", true)
+  debug_assert(count == 3, "coalesce cleanup and upgrade")
+  refresh_machine_shell(reg, "0.5.17", false)
+  debug_assert(count == 4, "new version without legacy cleanup")
+  refresh_machine_shell(reg, "0.5.17", true)
+  debug_assert(seen is None, "failed cleanup notification invalidates the same version")
+  refresh_machine_shell(reg, "0.5.17", false)
+  refresh_machine_shell(reg, "0.5.17", false)
+  debug_assert(count == 6 && seen is Some(SetupValue::Text("0.5.17")), "retry cleanup once on next launch")
+}
+
 fn legacy_fixture(w : World, root : String) -> LegacyPaths {
   let local = path_join(root, "Local")
   let legacy = path_join(local, "Programs/Zan")

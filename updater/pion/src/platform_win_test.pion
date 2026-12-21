@@ -76,7 +76,7 @@ test "Windows activation validates ownership and digest before publishing the ne
   debug_assert(win_promote(w, root, stage, "0.5.5", sha, deny).is_err(), "ACL failure")
   debug_assert(must_ok(read_text(w, launcher)) == "before", "launcher unchanged")
   must_ok(win_register_stage(w, root, ".staging-app-test", true))
-  must_ok(win_promote(w, root, stage, "0.5.5", sha, grant))
+  debug_assert(must_ok(win_promote(w, root, stage, "0.5.5", sha, grant)), "new activation")
   debug_assert(must_ok(read_text(w, launcher)) == "after", "root launcher swapped")
   debug_assert(must_ok(read_text(w, launcher + ".old")) == "before", "old launcher retained")
   debug_assert(win_tree_matches(w, target, sha), "verified tree activated")
@@ -95,12 +95,11 @@ test "Windows launcher rollback never restores a stale .old" (w : World) {
   write_fake(w, dst, "good")
   write_fake(w, dst + ".old", "stale")
   write_fake(w, src, "good")
-  let noop = must_ok(win_swap_launcher(w, root, stage))
-  noop()
+  debug_assert(must_ok(win_swap_launcher(w, root, stage)) is None, "unchanged launcher")
   debug_assert(must_ok(read_text(w, dst)) == "good", "identical bytes")
   write_fake(w, src, "different")
   let undo = must_ok(win_swap_launcher(w, root, stage))
-  undo()
+  if undo is Some(restore) { restore() } else { panic("missing launcher rollback") }
   debug_assert(must_ok(read_text(w, dst)) == "good", "transaction restores previous launcher")
   let _ = fs::remove_all(w, root)
 }
@@ -152,7 +151,7 @@ test "Windows failed publication restores launcher, stage and ownership" (w : Wo
   debug_assert(win_tree_matches(w, stage, sha) && fs::lstat(w, path_join(root, "app-0.5.5")).is_err(), "tree rolled back")
   let undo = must_ok(win_swap_launcher(w, root, stage))
   must_ok(io_result(fs::remove_file(w, launcher + ".old")))
-  undo()
+  if undo is Some(restore) { restore() } else { panic("missing launcher rollback") }
   debug_assert(must_ok(read_text(w, launcher)) == "after", "keep working launcher if backup disappears")
   let _ = fs::remove_all(w, root)
 }
@@ -162,6 +161,10 @@ test "Windows retry repairs a corrupt pointer and retires the identical stage be
   write_fake(w, path_join(root, ".zan-installed"), "zan=0.5.4")
   write_fake(w, path_join(root, "current.json"), "{broken")
   let grant = fn(_w : World, _dir : String) -> Result[Unit, String] { Ok(()) }
+  let ctx = test_update_context(root)
+  write_fake(w, path_join(update_status_file(ctx.user_data), "block"), "status cannot be replaced")
+  let payload = UpdatePayload::{ url: "", sha: "", size: 1L, method: "full" }
+  let mut notifications = 0
   for name in [".staging-app-first", ".staging-app-retry"] {
     let scratch = path_join(root, name)
     let stage = path_join(scratch, "candidate")
@@ -169,17 +172,62 @@ test "Windows retry repairs a corrupt pointer and retires the identical stage be
     let sha = must_ok(scan_bundle_tree(w, stage, "win32-x64")).sha256
     must_ok(win_with_stage(w, root, scratch, fn() -> Result[Unit, String] {
       debug_assert(try_updater_lock(w, scratch + ".lock") is Ok(None), "live stage is locked")
-      win_promote(w, root, stage, "0.5.5", sha, grant)
+      let changed = win_promote(w, root, stage, "0.5.5", sha, grant)?
+      win_record_activation(w, ctx, "0.5.4", "0.5.5", payload, 1L, changed, notify=fn() -> Result[Unit, String] {
+        notifications += 1
+        Err("injected notification error")
+      })
+      Ok(())
     }))
     let (_, marker) = must_ok(win_read_marker(w, root))
     debug_assert(marker.staging.is_empty() && must_ok(win_current(w, root)).version == "0.5.5", "ownership and pointer")
     debug_assert(fs::lstat(w, scratch).is_err() && fs::lstat(w, scratch + ".lock").is_err(), "retired stage")
   }
-  let ctx = test_update_context(root)
-  write_fake(w, path_join(update_status_file(ctx.user_data), "block"), "status cannot be replaced")
-  let payload = UpdatePayload::{ url: "", sha: "", size: 1L, method: "full" }
-  win_record_activation(w, ctx, "0.5.4", "0.5.5", payload, 1L)
+  debug_assert(notifications == 1, "identical per-user replay must not notify twice")
   debug_assert(must_ok(win_current(w, root)).version == "0.5.5", "committed activation survives status error")
+  let _ = fs::remove_all(w, root)
+}
+
+test "Windows same-version promotion repairs the launcher, registry and icon without broadcasting on replay" (w : World) {
+  let root = mk_tmp(w, "win-shell-repair")
+  let stage = path_join(root, ".staging-app-test/candidate")
+  let grant = fn(_w : World, _dir : String) -> Result[Unit, String] { Ok(()) }
+  for dir in [path_join(root, "app-0.5.5"), stage] {
+    for name in ["chrome.exe", "ZanLauncher.exe", "zan.ico"] { write_fake(w, path_join(dir, name), "new") }
+  }
+  let sha = must_ok(scan_bundle_tree(w, stage, "win32-x64")).sha256
+  let values : Map[String, SetupValue] = Map()
+  let mut notifications = 0
+  let reg = SetupRegistry::{
+    ..setup_registry(win_ops::RegHive::CurrentUser),
+    read: fn(key : String, name : String, _ : Bool) -> Result[Option[SetupValue], String] { Ok(values.get(key + "|" + name)) },
+    write: fn(key : String, name : String, value : Option[SetupValue]) -> Result[Unit, String] {
+      if name == "DisplayVersion" && notifications == 0 { return Err("transient write failure") }
+      if value is Some(v) { values[key + "|" + name] = v }
+      Ok(())
+    },
+  }
+  let ctx = test_update_context(root)
+  let payload = UpdatePayload::{ url: "", sha: "", size: 1L, method: "full" }
+  let promote = fn() -> Bool {
+    let changed = must_ok(win_promote_and_refresh(w, root, stage, "0.5.5", sha, grant, reg))
+    win_record_activation(w, ctx, "0.5.5", "0.5.5", payload, 1L, changed, notify=fn() -> Result[Unit, String] {
+      notifications += 1
+      Ok(())
+    })
+    changed
+  }
+  write_fake(w, path_join(root, ".zan-installed"), "zan=0.5.5")
+  write_fake(w, path_join(root, "current.json"), "{\"version\":\"0.5.5\",\"appDir\":\"app-0.5.5\"}")
+  let icon = path_join(root, "zan.ico")
+  write_fake(w, icon, "new")
+  let display = SETUP_UNINSTALL + "|DisplayVersion"
+  debug_assert(promote() && values.length() == 5 && !values.contains(display), "only DisplayVersion failed")
+  debug_assert(promote() && values.get(display) is Some(SetupValue::Text("0.5.5")), "retry repairs DisplayVersion")
+  debug_assert(!promote() && notifications == 2, "notify for registry repair and skip identical replay")
+  write_fake(w, icon, "stale")
+  debug_assert(promote() && must_ok(read_text(w, icon)) == "new", "refresh stale icon")
+  debug_assert(!promote() && notifications == 3, "one notification for icon repair")
   let _ = fs::remove_all(w, root)
 }
 

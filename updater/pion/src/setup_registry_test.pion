@@ -21,7 +21,7 @@ test "Setup rolls back every registry write in reverse on a write or shortcut fa
         Ok(())
       },
       delete_tree: fn(_key : String) -> Result[Unit, String] { panic("never delete existing keys") },
-      notify: fn() -> Unit { notifications.push(writes.length()) },
+      notify: fn() -> Result[Unit, String] { notifications.push(writes.length()); Ok(()) },
     }
     let shell = SetupShell::{
       registry: reg,
@@ -34,7 +34,7 @@ test "Setup rolls back every registry write in reverse on a write or shortcut fa
     debug_assert(setup_register(shell, root, "2", true, 600L, true).is_err(), "injected failure")
     let count = writes.length()
     debug_assert(count == stop * 2 + (if stop == entries.length() { 0 } else { 1 }), "undo count")
-    debug_assert(notifications == [count], "one notification after rollback")
+    debug_assert(notifications.is_empty(), "rollback must not notify Explorer")
     for i in 0..<stop {
       let (key, name, expected) = entries[i]
       let (subkey, value_name, previous) = writes[count - 1 - i]
@@ -57,7 +57,6 @@ test "Windows Setup registers both scopes in isolated HKCU, rolls back and retri
   let id = "Software\\Zan-Setup-Test-" + must_ok(io_result(rand::random_hex(w, 12)))
   let prefix = id + "\\"
   let removed : Array[Bool] = []
-  let notifications : Array[Bool] = []
   let reg = SetupRegistry::{
     read: fn(key : String, name : String, number : Bool) -> Result[Option[SetupValue], String] {
       base.read(prefix + key, name, number)
@@ -69,7 +68,7 @@ test "Windows Setup registers both scopes in isolated HKCU, rolls back and retri
       if key == SETUP_CLIENT && removed.length() == 1 { return Err("injected delete failure") }
       base.delete_tree(prefix + key)
     },
-    notify: fn() -> Unit { notifications.push(true); base.notify() },
+    notify: fn() -> Result[Unit, String] { panic("registry writes alone must not notify") },
   }
   let root = "C:\\Test App\\Zan"
   let shell = SetupShell::{
@@ -94,11 +93,11 @@ test "Windows Setup registers both scopes in isolated HKCU, rolls back and retri
   must_ok(setup_register(shell, root, "2", true, 700L, true))
   debug_assert(get(SETUP_UNINSTALL, "QuietUninstallString") == cmd + " /S", "machine uninstall")
   must_ok(setup_unregister(shell, "C:\\Other"))
-  debug_assert(removed.is_empty() && notifications.length() == 3, "leave unrelated owner alone")
+  debug_assert(removed.is_empty(), "leave unrelated owner alone")
   debug_assert(setup_unregister(shell, "c:/test app/zan/").is_err(), "partial uninstall")
   debug_assert(get(SETUP_UNINSTALL, "InstallLocation") == root && get(SETUP_HTML, "") == "", "preserve retry key")
   must_ok(setup_unregister(shell, root))
   debug_assert(get(SETUP_UNINSTALL, "InstallLocation") == "" && get(SETUP_CLIENT, "") == "", "retry completed")
-  debug_assert(removed.length() == 2 && notifications.length() == 5, "notify after each transaction")
+  debug_assert(removed.length() == 2, "retry shortcut removal")
   must_ok(base.delete_tree(id))
 }

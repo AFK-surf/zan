@@ -6,6 +6,7 @@ import "ioerr"
 import "json"
 import "os"
 import "proc"
+import "win_ops"
 
 fn win_absolute(path : String) -> Bool {
   let n = win_volume_len(path, true)
@@ -148,38 +149,35 @@ fn win_grant_with_tool(w : World, dir : String, tool : String) -> Result[Unit, S
   Ok(())
 }
 
-fn win_refresh_shortcuts(w : World, root : String, dir : String, version : String) -> Unit {
-  let reg = match win_system_tool(w, "reg") { Ok(tool) => tool, Err(_) => return }
+fn win_refresh_shortcuts(w : World, root : String, dir : String, version : String, reg : SetupRegistry) -> Bool {
+  let mut changed = false
   let ico = path_join(root, "zan.ico")
-  if fs::read_file(w, path_join(dir, "zan.ico")) is Ok(bytes) {
-    let _ = fs_ops::write_file_atomic(ico, bytes, mode=420)
+  let src = path_join(dir, "zan.ico")
+  if win_regular(w, src) && !machine_same_icon(w, root, src) && fs::read_file(w, src) is Ok(bytes) {
+    changed = fs_ops::write_file_atomic(ico, bytes, mode=420).is_ok()
   }
   let icon = (if win_regular(w, ico) { ico } else { path_join(dir, "chrome.exe") }) + ",0"
-  let uninstall = "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Zan"
-  let html = "HKCU\\Software\\Classes\\ZanHTML"
-  let client = "HKCU\\Software\\Clients\\StartMenuInternet\\Zan"
   for entry in [
-    (uninstall, "DisplayVersion", version), (uninstall, "DisplayIcon", icon),
-    (html + "\\DefaultIcon", "", icon), (client + "\\DefaultIcon", "", icon),
-    (html + "\\Application", "ApplicationIcon", icon), (client + "\\Capabilities", "ApplicationIcon", icon),
+    (SETUP_UNINSTALL, "DisplayVersion", version), (SETUP_UNINSTALL, "DisplayIcon", icon),
+    (SETUP_HTML + "\\DefaultIcon", "", icon), (SETUP_CLIENT + "\\DefaultIcon", "", icon),
+    (SETUP_HTML + "\\Application", "ApplicationIcon", icon), (SETUP_CLIENT + "\\Capabilities", "ApplicationIcon", icon),
   ] {
     let (key, name, data) = entry
-    let args = [reg, "add", key]
-    if name == "" { args.push("/ve") } else { args.push("/v"); args.push(name) }
-    for arg in ["/t", "REG_SZ", "/d", data, "/f"] { args.push(arg) }
-    let _ = run_updater_tool(w, args)
+    if reg.read(key, name, false) is Ok(Some(SetupValue::Text(old))) && old == data { continue }
+    if reg.write(key, name, Some(SetupValue::Text(data))).is_ok() { changed = true }
   }
+  changed
 }
 
 // Return an undo action only for the launcher changed by this transaction.
 // A stale .old from an earlier successful update must never be restored.
-fn win_swap_launcher(w : World, root : String, stage : String) -> Result[() -> Unit, String] {
+fn win_swap_launcher(w : World, root : String, stage : String) -> Result[Option[() -> Unit], String] {
   let src = path_join(stage, "ZanLauncher.exe")
   let dst = path_join(root, "ZanLauncher.exe")
   let old = dst + ".old"
-  if !win_regular(w, src) { return Ok(fn() { () }) }
+  if !win_regular(w, src) { return Ok(None) }
   let next = hash_bundle_file(w, src)?
-  if hash_bundle_file(w, dst) is Ok(prev) && prev.sha256 == next.sha256 { return Ok(fn() { () }) }
+  if hash_bundle_file(w, dst) is Ok(prev) && prev.sha256 == next.sha256 { return Ok(None) }
   let raw = io_result(fs::read_file(w, src))?
   let had_old = win_regular(w, dst)
   if had_old {
@@ -190,17 +188,17 @@ fn win_swap_launcher(w : World, root : String, stage : String) -> Result[() -> U
     if had_old { let _ = fs::rename_noreplace(w, old, dst) }
     return Err(error)
   }
-  Ok(fn() {
+  Ok(Some(fn() {
     if had_old && !win_regular(w, old) { return }
     let _ = fs::remove_file(w, dst)
     if had_old { let _ = fs::rename_noreplace(w, old, dst) }
-  })
+  }))
 }
 
 fn win_promote(
   w : World, root : String, stage : String, version : String, expected : String,
   grant : (World, String) -> Result[Unit, String],
-) -> Result[Unit, String] {
+) -> Result[Bool, String] {
   validate_installer_version(version)?
   validate_sha256(expected)?
   let (raw, marker) = win_read_marker(w, root)?
@@ -221,8 +219,8 @@ fn win_promote(
       if !(info.kind is fs::FileKind::Dir) || !marker.owned.contains(app) { return Err("refusing to overwrite unowned " + app) }
       if current.app_dir == app && current.version == version && marker.version == version &&
       marker.app == app && win_tree_matches(w, target, expected) {
-        let _ = win_swap_launcher(w, root, stage)?
-        return Ok(())
+        let launcher = win_swap_launcher(w, root, stage)?
+        return Ok(launcher is Some(_))
       }
       backup = path_join(path_dir(stage), "previous")
       io_result(fs::rename_noreplace(w, target, backup))?
@@ -237,7 +235,7 @@ fn win_promote(
     }
   }
   if fs::rename_noreplace(w, stage, target) is Err(e) {
-    undo()
+    if undo is Some(restore) { restore() }
     if backup != "" { let _ = fs::rename_noreplace(w, backup, target) }
     return Err(e.message)
   }
@@ -252,11 +250,20 @@ fn win_promote(
     if recorded.is_ok() { let _ = fs_ops::write_file_atomic(path_join(root, ".zan-installed"), raw.to_bytes(), mode=420) }
     let _ = fs::rename_noreplace(w, target, stage)
     if backup != "" { let _ = fs::rename_noreplace(w, backup, target) }
-    undo()
+    if undo is Some(restore) { restore() }
     return Err(error)
   }
   if backup != "" { let _ = fs::remove_all(w, backup) }
-  Ok(())
+  Ok(true)
+}
+
+fn win_promote_and_refresh(
+  w : World, root : String, stage : String, version : String, expected : String,
+  grant : (World, String) -> Result[Unit, String], reg : SetupRegistry,
+) -> Result[Bool, String] {
+  let promoted = win_promote(w, root, stage, version, expected, grant)?
+  let shortcuts_changed = win_refresh_shortcuts(w, root, path_join(root, "app-" + version), version, reg)
+  Ok(promoted || shortcuts_changed)
 }
 
 // Reconstruct on the destination volume without holding the install-root lock.
@@ -317,12 +324,11 @@ fn win_stage_release(
     let payload = win_prepare_candidate(w, ctx, base, effective, version, artifact, delta, stage)?
     write_workflow_status(w, ctx, effective, UpdateState::Installing, version=version, layer=payload.method, downloaded=payload.size)?
     with_apply_lock(w, ctx.user_data, fn() -> Result[Unit, String] {
-      with_update_lock(w, path_join(ctx.install, ".install.lock"), fn() -> Result[Unit, String] {
-        win_promote(w, ctx.install, stage, version, artifact.tree_sha256, win_grant_sandbox)?
-        win_refresh_shortcuts(w, ctx.install, path_join(ctx.install, "app-" + version), version)
-        Ok(())
+      let changed = with_update_lock(w, path_join(ctx.install, ".install.lock"), fn() -> Result[Bool, String] {
+        win_promote_and_refresh(w, ctx.install, stage, version, artifact.tree_sha256, win_grant_sandbox,
+          setup_registry(win_ops::RegHive::CurrentUser))
       })?
-      win_record_activation(w, ctx, effective, version, payload, artifact.archive.size)
+      win_record_activation(w, ctx, effective, version, payload, artifact.archive.size, changed)
       Ok(())
     })
   })
@@ -335,7 +341,9 @@ fn win_stage_release(
 // Activation already committed current.json. Status mirroring is best effort.
 fn win_record_activation(
   w : World, ctx : UpdateContext, effective : String, version : String, payload : UpdatePayload, full : Int64,
+  changed : Bool, notify : () -> Result[Unit, String] = win_notify_shell,
 ) -> Unit {
+  if changed { let _ = notify() }
   let _ = fs::remove_file(w, mac_pending_path(ctx.user_data))
   let _ = staged_status(w, ctx, effective, version, payload.method, payload.size, full)
 }

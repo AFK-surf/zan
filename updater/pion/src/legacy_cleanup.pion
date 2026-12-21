@@ -306,23 +306,38 @@ fn win_legacy_backend(w : World) -> LegacyBackend {
     },
     app_busy: fn(dir : String) -> Bool { win_app_busy(w, dir) },
     exe_busy: fn(path : String) -> Bool { plain_file(w, path) && win_file_busy(w, path) },
-    notify: fn() -> Unit { let _ = win_ops::shell_notify_assoc_changed() },
+    notify: fn() -> Unit { let _ = win_notify_shell() },
   }
 }
 
 fn known(folder : win_ops::KnownFolder) -> String { win_ops::known_folder(folder).unwrap_or("") }
 
 // Runs for a standard user launched from a confirmed Program Files machine install.
-fn cleanup_legacy_per_user_install(w : World, machine_root : String, user_data : String) -> Unit {
+fn integrate_machine_launch(w : World, machine_root : String, user_data : String) -> Unit {
   if win_ops::is_admin().unwrap_or(true) { return }
   let pf64 = known(win_ops::KnownFolder::ProgramFilesX64)
-  if pf64 == "" || !same_win_path(machine_root, path_join(pf64, "Zan")) || !plain_dir(w, machine_root) ||
-  !machine_marker_file(w, path_join(machine_root, ".zan-installed")) { return }
+  if pf64 == "" || !same_win_path(machine_root, path_join(pf64, "Zan")) || !plain_dir(w, machine_root) { return }
+  let state = machine_state(w, machine_root)
+  if !machine_complete(state, state.committed) { return }
   let local = known(win_ops::KnownFolder::LocalAppData)
-  if local == "" { return }
+  let mut changed = false
   cleanup_legacy_with(w, LegacyPaths::{
     profile: known(win_ops::KnownFolder::Profile), local_app_data: local,
     legacy: path_join(path_join(local, "Programs"), "Zan"), desktop: known(win_ops::KnownFolder::Desktop),
     programs: known(win_ops::KnownFolder::Programs), user_data, machine_root,
-  }, win_legacy_backend(w))
+  }, LegacyBackend::{ ..win_legacy_backend(w), notify: fn() -> Unit { changed = true } })
+  refresh_machine_shell(setup_registry(win_ops::RegHive::CurrentUser), state.committed, changed)
+}
+
+// Setup may run in session 0. Record a broadcast attempt per version on interactive launch.
+// SHChangeNotify returns void, so this cannot confirm Explorer received it.
+fn refresh_machine_shell(reg : SetupRegistry, version : String, changed : Bool) -> Unit {
+  let key = "Software\\Zan"
+  let name = "ShellIconVersion"
+  if !changed && reg.read(key, name, false) is Ok(Some(SetupValue::Text(seen))) && seen == version { return }
+  if reg.notify().is_ok() {
+    let _ = reg.write(key, name, Some(SetupValue::Text(version)))
+  } else if changed {
+    let _ = reg.write(key, name, None)
+  }
 }
