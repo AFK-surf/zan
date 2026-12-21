@@ -1,0 +1,118 @@
+// The opening's coloured light (onboarding_light.metal), drawn into one picture the page lays over the whole display,
+// under its scene: the rainbow arc on the ridge, its shadow, the sheen after it and the fringes on the ridge's slopes.
+
+import "signals"
+import "ui"
+import "view"
+
+let ob_light_msl : String = include_str("onboarding_light.metal")
+
+pub struct ObLight {
+  target : ui::ShaderTarget
+  block : Bytes
+  mut pipe : Option[ui::Gpu3dPipeline]
+  mut motes : Option[ui::Gpu3dPipeline]
+  mut verts : Option[ui::Gpu3dBuffer]
+  mut uniforms : Option[ui::Gpu3dBuffer]
+}
+
+///| The light for `host`'s page. Nothing shows until `draw`.
+pub fn ob_light(host : view::View) -> ObLight {
+  let target = ui::ShaderTarget::new(2048, 1280)
+  target.bind(host)
+  let light = ObLight::{ target, block: Bytes::new(112), pipe: None, motes: None, verts: None, uniforms: None }
+  host.owns(fn() { light.drop() })
+  // (made as the GPU says it draws 3D, and again whenever it has lost them: the surface epoch moves at both)
+  host.reacts(fn() { ui::gpu_surface_epoch() }, fn(_) {
+    let _ = light.build()
+  }, at_start=true)
+  light
+}
+
+///| The picture: the caller lays it (`ui::shader_view`) over the display.
+pub fn ObLight::picture(self : ObLight) -> ui::ShaderTarget {
+  self.target
+}
+
+fn ObLight::drop(self : ObLight) -> Unit {
+  match self.pipe { Some(p) => p.release(); None => () }
+  match self.motes { Some(p) => p.release(); None => () }
+  match self.verts { Some(b) => b.release(); None => () }
+  match self.uniforms { Some(b) => b.release(); None => () }
+  self.pipe = None
+  self.motes = None
+  self.verts = None
+  self.uniforms = None
+}
+
+fn ObLight::held(self : ObLight) -> Bool {
+  guard self.pipe is Some(p) && self.motes is Some(m) && self.verts is Some(v) && self.uniforms is Some(u) else { return false }
+  p.is_alive() && m.is_alive() && v.is_alive() && u.is_alive()
+}
+
+fn ObLight::build(self : ObLight) -> Bool {
+  if !ui::gpu3d_supported() { return false }
+  if self.held() { return true }
+  self.drop()
+  self.verts = ui::Gpu3dBuffer::new(ui::Gpu3dBufferUsage::Vertex, Bytes::new(16))
+  self.uniforms = ui::Gpu3dBuffer::new(ui::Gpu3dBufferUsage::Uniform, self.block)
+  self.pipe = ui::Gpu3dPipeline::new(ui::Gpu3dPipelineDesc::{
+    ..ui::Gpu3dPipelineDesc::default(),
+    shader: ui::Gpu3dShaderSource::per_backend(msl="#define PART 0\n" + ob_light_msl),
+    uniform_blocks: [(0, "U")],
+    // Nothing is read from the vertex buffer: the three corners come from their index.
+    vertex_layout: ui::Gpu3dVertexLayout::{ stride: 4, attrs: [] },
+  })
+  self.motes = ui::Gpu3dPipeline::new(ui::Gpu3dPipelineDesc::{
+    ..ui::Gpu3dPipelineDesc::default(),
+    shader: ui::Gpu3dShaderSource::per_backend(msl="#define PART 1\n" + ob_light_msl),
+    uniform_blocks: [(0, "U")],
+    vertex_layout: ui::Gpu3dVertexLayout::{ stride: 4, attrs: [] },
+    blend_state: ui::Gpu3dBlendState::premul_alpha(),
+  })
+  if !self.held() {
+    self.drop()
+    return false
+  }
+  true
+}
+
+///| Draw the light as it is `hint` s into the hint and `shock` s into the shock wave (0: not begun), `show` (0..1) of
+/// it. `rainbow`, `fringe`, `ripple`: how strong the arc with its sheen, and the fringes on the ridge and on the
+/// ripple behind it, are. `to`, `wide`, `bow`: the ridge's run up the screen, its width and its bow. `hint_s`: how long
+/// the hint lasts; `motes`, `mote_size`, `mote_rate`: how strong and how big the motes are and how many are born a
+/// second. `aspect`: the display's width over its height; `arc`: the rainbow's radius at its largest, in display
+/// heights; `soft`: how soft it is. `glow_at`, `glow_lit`: the three glows, how far down the screen (in its heights)
+/// each one's middle is and how strong it is.
+pub fn ObLight::draw(
+  self : ObLight, hint : Double, shock : Double, show : Double,
+  rainbow~ : Double, fringe~ : Double, ripple~ : Double, to~ : Double, wide~ : Double, bow~ : Double,
+  hint_s~ : Double, motes~ : Double, mote_size~ : Double, mote_rate~ : Double,
+  aspect~ : Double, arc~ : Double, soft~ : Double,
+  glow_at~ : (Double, Double, Double), glow_lit~ : (Double, Double, Double),
+) -> Unit {
+  if !self.build() { return }
+  guard self.pipe is Some(pipe) && self.motes is Some(specks) && self.verts is Some(verts) && self.uniforms is Some(uniforms) else { return }
+  let vals = [hint, shock, if shock > 0.0 { 1.0 } else { 0.0 }, show, rainbow, fringe, ripple, arc, to, wide, bow, aspect, hint_s, motes, mote_size, mote_rate, soft, 0.0, 0.0, 0.0, glow_at.0, glow_at.1, glow_at.2, 0.0, glow_lit.0, glow_lit.1, glow_lit.2, 0.0]
+  for i, v in vals { self.block.write_f32_le(i * 4, v.to_float()) }
+  if !uniforms.update(0, self.block) { return }
+  let _ = self.target.draw_3d(ui::Gpu3dPassDesc::{
+    ..ui::Gpu3dPassDesc::default(),
+    clear_color: Some((0.0, 0.0, 0.0, 0.0)),
+    draws: [ui::Gpu3dDrawCall::{
+      ..ui::Gpu3dDrawCall::default(),
+      pipeline: pipe,
+      vertex_buffers: [verts],
+      count: 3,
+      uniforms: [(0, uniforms)],
+    }, ui::Gpu3dDrawCall::{
+      ..ui::Gpu3dDrawCall::default(),
+      pipeline: specks,
+      vertex_buffers: [verts],
+      count: 6,
+      // (all that can be alive at once: five seconds' worth)
+      instance_count: (mote_rate * 5.0).to_int() + 2,
+      uniforms: [(0, uniforms)],
+    }],
+  })
+}
