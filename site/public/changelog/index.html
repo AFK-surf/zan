@@ -31,6 +31,22 @@
   </header>
 
   <main class="cl-list">
+    <article class="cl-entry" id="v0.5.16">
+      <div class="cl-meta">
+        <span class="cl-ver">v0.5.16</span>
+        <time class="cl-date" datetime="2026-12-21">December 21, 2026</time>
+        <span class="cl-chip">Chromium 159 Stable</span>
+      </div>
+      <h2 class="cl-summary">Pinned tab discard stability &amp; Arc close motion, Win11 empty compact header backdrop, macOS content fullscreen exit fix, Windows machine updater status &amp; icon refresh, rebuilt M159 hosts</h2>
+      <ul class="cl-items">
+        <li><strong>Pinned tab discard stability &amp; Arc close motion (#1022)</strong>: Keeps pinned tab rows and hover state stable across Chromium tab discard without visual jumps, adds Arc-style symmetric 9% squeeze-and-bounce (245 ms) with a 140 ms <code>−</code> to <code>×</code> scissor morph when unloading an active pinned tab, smoothly archives unloaded/at-home pins in 125 ms, and restores the pinned URL on wake.</li>
+        <li><strong>Windows 11 empty compact header backdrop (#1020)</strong>: Exposes the Space backdrop transparently under the empty-page compact header and keeps card corner mask and docked sidebar shadow geometry synchronized across resize transitions.</li>
+        <li><strong>macOS content fullscreen exit stability (#1013)</strong>: Prevents <code>CHECK(tabstrip_bounds)</code> crashes when exiting video or webpage fullscreen with <code>Esc</code> by avoiding vertical tab strip reparenting in content fullscreen.</li>
+        <li><strong>Windows machine updater status &amp; icon refresh (#1018, #1019)</strong>: Fixes already-running pre-ADR-011 <code>app-*</code> processes falsely reporting <code>up_to_date</code> after a machine-wide upgrade commits to <code>Application\</code>, and refreshes the Windows Explorer icon cache on machine install/upgrade commits and first per-user launch.</li>
+        <li><strong>Engine</strong>: Rebuilt both <code>darwin-arm64</code> (<code>161.13 MiB</code>, <code>0.5.15 → 0.5.16</code> <code>.zdelta</code> <code>8.82 MiB</code>, <code>-94.5%</code>, built at <code>9d88c22f</code>) and <code>win32-x64</code> (<code>211.38 MiB</code>, <code>0.5.15 → 0.5.16</code> <code>.zdelta</code> <code>42.19 MiB</code>, <code>-80.0%</code>, built at <code>9d88c22f</code>) <code>0.5.16-m159.0.8154.113</code> hosts on Chromium Stable <code>159.0.8154.113</code> (<code>d5259508</code>) hosted on <code>https://engine.zan.bz</code>, paired with Pion <code>77c3b899</code> and Invar <code>2484f030</code> (0 post-cut engine commits).</li>
+      </ul>
+    </article>
+
     <article class="cl-entry" id="v0.5.15">
       <div class="cl-meta">
         <span class="cl-ver">v0.5.15</span>

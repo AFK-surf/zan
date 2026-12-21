@@ -6,6 +6,17 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.5.16] - 2026-12-21
+
+### Added & Improved
+- **Pinned tab discard stability & Arc close motion (#1022)**: Keeps pinned tab rows and hover state stable across Chromium tab discard without visual jumps, adds Arc-style symmetric 9% squeeze-and-bounce (245 ms) with a 140 ms `−` to `×` scissor morph when unloading an active pinned tab, smoothly archives unloaded/at-home pins in 125 ms, and restores the pinned URL on wake.
+- **Windows 11 empty compact header backdrop (#1020)**: Exposes the Space backdrop transparently under the empty-page compact header and keeps card corner mask and docked sidebar shadow geometry synchronized across resize transitions.
+- **macOS content fullscreen exit stability (#1013)**: Prevents `CHECK(tabstrip_bounds)` crashes when exiting video or webpage fullscreen with `Esc` by avoiding vertical tab strip reparenting in content fullscreen.
+- **Windows machine updater status & icon refresh (#1018, #1019)**: Fixes already-running pre-ADR-011 `app-*` processes falsely reporting `up_to_date` after a machine-wide upgrade commits to `Application\`, and refreshes the Windows Explorer icon cache on machine install/upgrade commits and first per-user launch.
+
+### Engine
+- Rebuilt both `darwin-arm64` (`161.13 MiB`, `0.5.15 → 0.5.16` `.zdelta` `8.82 MiB`, `-94.5%`, built at `9d88c22f`) and `win32-x64` (`211.38 MiB`, `0.5.15 → 0.5.16` `.zdelta` `42.19 MiB`, `-80.0%`, built at `9d88c22f`) `0.5.16-m159.0.8154.113` hosts on Chromium Stable `159.0.8154.113` (`d5259508`) hosted on `https://engine.zan.bz`, paired with Pion `77c3b899` and Invar `2484f030` (0 post-cut engine commits).
+
 ## [0.5.15] - 2026-12-21
 
 ### Added & Improved
