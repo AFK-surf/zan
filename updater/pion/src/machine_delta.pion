@@ -71,24 +71,15 @@ fn machine_swap_files(
       let path = path_join(root, name)
       match fs::lstat(w, path) {
         Ok(_) => {
-          let backup = if prepared == "" && machine_version_dir(name) {
-            path_join(root, ".trash-" + name + "-" + io_result(rand::random_hex(w, 12))?)
-          } else if prepared == "" { machine_backup_slot(w, path)? } else { path_join(prepared, "previous/" + name) }
+          let backup = if prepared == "" { machine_backup_slot(w, path)? } else { path_join(prepared, "previous/" + name) }
           advance(path, backup)?
         }
         Err(e) => if !ioerr::is_not_found(e) { return Err(e.message) }
       }
-      let source = if prepared == "" && machine_version_dir(name) { machine_stage_path(root, name) } else if prepared == "" {
+      let source = if prepared == "" {
         path + (if name == MACHINE_APP_DIR_NAME { ".staging" } else { ".new" })
       } else { path_join(prepared, name) }
       advance(source, path)?
-    }
-    if prepared == "" && !names.is_empty() && machine_version_dir(names[0]) {
-      if machine_publish(w, root, names[0], commit) is Err((ok, reason)) {
-        restored = ok
-        return Err(reason)
-      }
-      return Ok(())
     }
     commit()
   }
@@ -206,7 +197,7 @@ fn machine_prepare_delta(
 ) -> Result[(Array[String], Int64), String] {
   let root = cfg.root
   machine_discard_prepared(w, root)?
-  let app = "app-" + version
+  let app = MACHINE_APP_DIR_NAME
   let stage = machine_stage_path(root, app)
   let reconstructed = apply_release_delta_tree(
     w, path_join(root, machine_state(w, root).app_dir), file, stage, tree,
@@ -226,6 +217,9 @@ fn machine_prepare_delta(
     if name != "zan.ico" { machine_trusts(cfg.publisher, dst)? }
     names.push(name)
   }
+  let owned = machine_all_owned_dirs(w, root)?
+  setup_atomic(path_join(root, ".zan-installed.new"), machine_owned_text(version, MACHINE_APP_DIR_NAME, owned))?
+  names.push(".zan-installed")
   machine_grant_sandbox(w, stage)?
   win_result(win_ops::verify_path_security(stage, true, win_ops::AdminAclPolicy::NonAdminReadExec))?
   let mut total = 0L
@@ -238,10 +232,9 @@ fn machine_activate_delta(
   d : DeltaArtifact, artifact : PlatformArtifact, version : String,
 ) -> Result[Int, String] {
   let root = cfg.root
-  let target = "app-" + version
-  let repair = machine_target_allowed(w, root, target)?
+  let target = MACHINE_APP_DIR_NAME
   let app = path_join(root, target)
-  if repair && !win_wait_app_idle(w, app, timeout_ms=15000) { return machine_exit(w, 3, "Zan is running") }
+  if setup_root_exists(w, app)? && !win_wait_app_idle(w, app, timeout_ms=15000) { return machine_exit(w, 3, "Zan is running") }
   let base = match machine_delta_base(w, path_join(root, machine_state(w, root).app_dir), d) {
     Ok(tree) => tree
     Err(error) => return machine_exit(w, 15, error)
@@ -250,7 +243,7 @@ fn machine_activate_delta(
   // may be overwritten. Setup can resume even if this process is interrupted.
   let marker = path_join(root, ".zan-staging")
   let sha = if validate_sha256(artifact.installer.sha256).is_ok() { artifact.installer.sha256 } else { d.sha256 }
-  let body = machine_layout_text(version, target) + "sha256=" + sha + "\r\n"
+  let body = machine_owned_text(version, target, machine_all_owned_dirs(w, root)?) + "sha256=" + sha + "\r\n"
   if fs_result(fs_ops::write_file_atomic(marker, body.to_bytes(), mode=420)) is Err(error) {
     return machine_exit(w, 16, error)
   }
@@ -263,7 +256,7 @@ fn machine_activate_delta(
     Err(error) => return abandon(15, error)
     Ok(prepared) => prepared
   }
-  if repair && !win_wait_app_idle(w, app, timeout_ms=5000) { return abandon(3, "Zan is running") }
+  if setup_root_exists(w, app)? && !win_wait_app_idle(w, app, timeout_ms=5000) { return abandon(3, "Zan is running") }
   let commit = fn() -> Result[Unit, String] { machine_register_update(reg, version, kb) }
   let mut swap_busy = false
   let rename_file = fn(src : String, dst : String) -> Result[Unit, String] {
@@ -290,9 +283,7 @@ fn machine_activate_delta(
     Ok(_) => ()
   }
   if fs::remove_file(w, marker) is Err(e) { return machine_exit(w, 16, e.message) }
-  if cfg.mutex == MACHINE_INSTALL_MUTEX && win_ops::service_query_status(MACHINE_SERVICE_NAME) is Err(win_ops::WinOpsError::NotFound(_)) {
-    machine_install_service_and_task(w, root)
-  }
+  if cfg.mutex == MACHINE_INSTALL_MUTEX { machine_cleanup_legacy_service(w) }
   machine_cleanup_after_commit(w, root)
   Ok(0)
 }

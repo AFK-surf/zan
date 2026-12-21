@@ -154,6 +154,19 @@ export async function probeR2Object(relKey, opts = {}, fetchImpl = fetch) {
   return out;
 }
 
+export const WIN_INSTALL_LAYOUT = "machine-application-v1";
+
+/**
+ * ADR-011: Block cross-layout win32-x64 .zdelta generation from pre-ADR-011 bases
+ * (such as v0.5.14 with app-<ver>\) so legacy updaters fall back to the full Setup
+ * installer and migrate to Application\. darwin-arm64 deltas are unaffected, and
+ * win32-x64 deltas resume automatically once baseM.winInstallLayout matches.
+ */
+export function shouldGenerateDeltaForBase(baseM, platKey) {
+  if (platKey !== "win32-x64") return true;
+  return baseM?.winInstallLayout === WIN_INSTALL_LAYOUT;
+}
+
 /**
  * Concurrent-safe R2 bucket creation: checks info -> creates -> on conflict re-checks info.
  */

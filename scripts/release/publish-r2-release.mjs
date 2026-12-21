@@ -27,7 +27,13 @@ import os from "node:os";
 import path from "node:path";
 import { execFile, execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { ensureR2BucketIdempotent, fetchR2JsonObject, probeR2Object } from "./r2-state.mjs";
+import {
+  WIN_INSTALL_LAYOUT,
+  ensureR2BucketIdempotent,
+  fetchR2JsonObject,
+  probeR2Object,
+  shouldGenerateDeltaForBase,
+} from "./r2-state.mjs";
 import { buildAwsS3CpInvocation, buildAwsS3RmInvocation, resolveS3Credentials, shouldUploadViaS3 } from "./r2-s3.mjs";
 import { buildPionTool } from "./win-pion-build.mjs";
 
@@ -454,6 +460,10 @@ try {
       ["darwin-arm64", true, curMacDir, macTarInfo, macDeltas],
       ["win32-x64", false, curWinDir, winZipInfo, winDeltas],
     ]) {
+      if (!shouldGenerateDeltaForBase(baseM, platKey)) {
+        console.log(`Skipping .zdelta (${platKey}) from ${baseVer}: base winInstallLayout=${baseM.winInstallLayout || "legacy"} != ${WIN_INSTALL_LAYOUT}`);
+        continue;
+      }
       const basePlat = baseM.platforms?.[platKey];
       if (!basePlat?.archive?.url || !basePlat?.archive?.sha256) continue;
       jobs.push({ platKey, isMac, curDir, curArchiveInfo, targetList, basePlat, baseVer });
@@ -526,6 +536,7 @@ try {
     version,
     engineVersion: engineManifest.engineVersion,
     minBinaryVersion,
+    winInstallLayout: WIN_INSTALL_LAYOUT,
     rolloutPercent: 100,
     platforms: {
       "darwin-arm64": {

@@ -1012,7 +1012,6 @@ fn fixture_cli(w : World, args : Array[String]) -> Result[Unit, String] {
     return Ok(())
   }
   let engine = setup_fixture(w, path_join(args[3], "Zan"), args[4] == "machine", args[5], [])
-  // The recorded Go fixture predates v2. Exercise its original layout explicitly.
   if engine.machine && args[5] != "uninstall" {
     // The Windows transaction only retires backups in a protected machine tree.
     if os::is_windows() {
@@ -1021,7 +1020,6 @@ fn fixture_cli(w : World, args : Array[String]) -> Result[Unit, String] {
       let _ = io_result(fs::create_dir_all(w, engine.root))?
     }
     let _ = setup_machine_owned(w, engine.root)?
-    engine.legacy_v1_compat = true
     return setup_install(w, engine, args[2], None)
   }
   setup_fixture_run(w, engine, args[2], args[5] == "uninstall")

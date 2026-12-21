@@ -194,8 +194,7 @@ pub fn resolve_active_app_dir(w : World, inst_dir : String, strict_current : Boo
     Some(root) => {
       let installed = machine_read_marker(w, root, ".zan-installed")
       let staging = machine_read_marker(w, root, ".zan-staging")
-      if installed.layout == MACHINE_LAYOUT_V2_MARKER_LINE || staging.layout == MACHINE_LAYOUT_V2_MARKER_LINE ||
-      ((installed.layout != "" || staging.layout != "") && fs::lstat(w, path_join(root, "current.json")).is_ok()) {
+      if installed.layout == MACHINE_LAYOUT_V2_MARKER_LINE || staging.layout == MACHINE_LAYOUT_V2_MARKER_LINE {
         let pointer = machine_pointer(w, root)
         for active in [pointer, installed.app, MACHINE_APP_DIR_NAME] {
           if machine_launchable(w, root, active) {

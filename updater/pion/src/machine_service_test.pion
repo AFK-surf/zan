@@ -1,25 +1,5 @@
 import "fs"
 import "fs_ops"
-import "win_ops"
-
-test "machine state and cooldown boundaries" {
-  let state = ServiceState::{ bucket: 99L, attempt: 42L, checked: "2026-12-20T00:00:00Z", failed: sha_repeat("b") }
-  let saved = service_json(state)
-  debug_assert(service_json(must_ok(service_parse(saved))) == saved, "state round trip")
-  debug_assert(service_parse(service_json(ServiceState::{ ..state, bucket: 100L })).is_err(), "invalid bucket")
-  debug_assert(service_recent(71L, 42L, SERVICE_COOLDOWN_SECS) && !service_recent(72L, 42L, SERVICE_COOLDOWN_SECS), "30 seconds")
-  debug_assert(!service_recent(41L, 42L, 30L) && !service_recent(42L, 42L, 0L), "clock rollback and zero cooldown")
-  debug_assert(!service_recent(14442L, 42L, 14400L), "four hours")
-}
-
-test "machine task escapes paths, runs as SYSTEM and emits UTF-16LE" {
-  let xml = machine_task_xml("a&<b>\"'")
-  debug_assert(xml.contains("<Command>a&amp;&lt;b&gt;&quot;&apos;</Command>"), "XML escaping")
-  debug_assert(xml.contains("S-1-5-18") && xml.contains("PT4H") && xml.contains("PT2M"), "schedule")
-  let encoded = task_utf16("A😀")
-  debug_assert(base64::hex_encode(encoded) == "fffe41003dd800de", "BOM and surrogate pair")
-  debug_assert(MACHINE_SERVICE_SDDL.ends_with("(A;;CCLCLORP;;;IU)"), "start and query")
-}
 
 fn test_inbox_name() -> String { "ZanUpdateInbox-0123456789abcdef0123456789abcdef" }
 
@@ -33,50 +13,10 @@ test "machine inbox registry value is a literal randomized name" {
   }
 }
 
-test "machine inbox is a sibling of the private data directory and uses one literal child" {
-  let token = "req-0123456789abcdef0123456789abcdef"
-  debug_assert(service_request_name(token), "generated name")
-  for name in ["req-evil", "req-", token + ".", token + "/x", token.replace("0", "\\"), token.replace("0", ":")] {
-    debug_assert(!service_request_name(name), "reject " + name)
-  }
-  debug_assert(machine_local_path("C:\\ProgramData\\" + test_inbox_name() + "\\" + token), "local path")
-}
-
-test "machine status mirror only publishes parsed status" (w : World) {
-  let root = mk_tmp(w, "mirror")
-  let ctx = test_update_context(root)
-  let raw = "{\"state\":\"staged_app\",\"availableVersion\":\"0.4.8\",\"downloadedBytes\":123,\"layer\":\"delta\"}"
-  let status = must_ok(machine_mirror_status(ctx, raw))
-  debug_assert(machine_mirror_status(ctx, "{").is_err(), "invalid status")
-  let saved = test_read_update_status(w, ctx)
-  debug_assert(saved.available_version == "0.4.8" && saved.downloaded_bytes == 123L && saved.layer == status.layer && saved.state == "staged_app", "mirrored")
-  let _ = fs::remove_all(w, root)
-}
-
-test "only service-specific network failure triggers proxy" {
-  debug_assert(machine_service_exit(1066, 20) == SERVICE_EXIT_NETWORK_ERROR, "network")
-  debug_assert(machine_service_exit(0, 20) == 0 && machine_service_exit(20, 20) == 1 && machine_service_exit(1066, 15) == 15, "other exits")
-  debug_assert(machine_unavailable(win_ops::WinOpsError::NotFound("missing")), "not installed")
-  for code in [1058, 5, 87] {
-    debug_assert(machine_unavailable(win_ops::WinOpsError::OsError(code.to_int64(), "")) == (code != 87), "disabled or denied")
-  }
-}
-
-test "release service ignores a test configuration without opening it" (w : World) {
-  let dir = mk_tmp(w, "service-config")
-  write_fake(w, path_join(dir, "test-service-config.json"), "{invalid")
-  let cfg = MachineApply::{ root: dir, data: dir, publisher: MachineTrustAnchor::UnsignedTestOnly,
-    keys: must_ok(production_update_keys()), now: 1L, setup: machine_run_setup, mutex: "unused" }
-  let feed = must_ok(service_feed(w, cfg, release_trust()))
-  debug_assert(feed.urls == default_release_base_urls() && !feed.http && feed.cooldown == 30L, "production transport")
-  debug_assert(cfg.keys.length() == must_ok(production_update_keys()).length(), "production keys")
-  let _ = fs::remove_all(w, dir)
-}
-
-test "uninstall removes nested inbox links without descending into their targets" (w : World) {
+test "uninstall removes nested legacy inbox links without descending into their targets" (w : World) {
   let root = mk_tmp(w, "inbox-uninstall")
   let inbox = path_join(root, test_inbox_name())
-  let request = path_join(inbox, machine_request_name(sha_repeat("a")))
+  let request = path_join(inbox, "req-0123456789abcdef0123456789abcdef")
   let target = path_join(root, "outside")
   let sentinel = path_join(target, "sentinel")
   write_fake(w, sentinel, "keep")
@@ -85,28 +25,13 @@ test "uninstall removes nested inbox links without descending into their targets
   if fs::is_windows() {
     let _ = must_ok(run_updater_tool(w, ["cmd.exe", "/d", "/c", "mklink", "/J", link, target]))
   } else { must_ok(fs_result(fs_ops::symlink(target, link))) }
-  machine_remove_inbox(w, inbox)
+  debug_assert(machine_remove_inbox(w, inbox), "removed inbox returns true")
   debug_assert(!must_ok(setup_root_exists(w, inbox)), "removed inbox")
   debug_assert(must_ok(read_text(w, sentinel)) == "keep", "link target preserved")
-  let _ = fs::remove_all(w, root)
-}
-
-test "request recovery requires the private journal token and leaves other requests alone" (w : World) {
-  let root = mk_tmp(w, "inbox-journal")
-  let journal = path_join(root, "journal")
-  let inbox = path_join(root, test_inbox_name())
-  let token = sha_repeat("b")
-  let name = machine_request_name(token)
-  let request = path_join(inbox, name)
-  let other = path_join(inbox, machine_request_name(sha_repeat("a")))
-  debug_assert(service_request_name(name), "valid public request name")
-  write_fake(w, path_join(other, "payload.bin"), "other")
-  write_fake(w, path_join(request, "payload.bin"), "own")
-  write_fake(w, journal, name)
-  must_ok(machine_clear_request(w, inbox, journal))
-  debug_assert(must_ok(setup_root_exists(w, request)), "public name cannot authorize cleanup")
-  must_ok(setup_atomic(journal, token))
-  must_ok(machine_clear_request(w, inbox, journal))
-  debug_assert(!must_ok(setup_root_exists(w, request)) && must_ok(setup_root_exists(w, other)), "only own request removed")
+  debug_assert(machine_remove_inbox(w, inbox), "already-absent inbox returns true")
+  // Non-directory path cannot be removed by remove_dir -> returns false so UpdateInboxName is retained for retry.
+  let blocked = path_join(root, "not-a-dir")
+  write_fake(w, blocked, "hold")
+  debug_assert(!machine_remove_inbox(w, blocked), "incomplete removal returns false")
   let _ = fs::remove_all(w, root)
 }

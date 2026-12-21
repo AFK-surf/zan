@@ -1309,23 +1309,11 @@ class NativeCI(unittest.TestCase):
         self.assertNotIn("actions/setup-node", sfx)
         self.assertNotIn("MpPreference", sfx)
 
-    def test_machine_installer_reuses_standard_user_in_t18(self):
+    def test_machine_installer_fixed_application_and_cleanup(self):
         script = (SCRIPTS.parents[1] / "scripts/release/test-win-machine-installer.ps1").read_text(encoding="utf-8")
         self.assertIn('Use-PionToolchain $repoRoot -Direct', script)
-        t18 = script.split("  # T18.", 1)[1].split('Write-Host "PASS T18', 1)[0]
-        self.assertEqual(t18.count('$worker = [Diagnostics.Process]::Start('), 1)
-        self.assertIn('$start.Password = $cred.Password', t18)
-        self.assertIn('$start.LoadUserProfile = $true', t18)
-        self.assertEqual(t18.count('Assert-StandardIdentity\n'), 2)
-        self.assertIn('ZAN_STD_DONE:${token}:$code', t18)
-        self.assertIn('if ($Matches[1] -ne \'0\') { throw', t18)
-        self.assertIn('Remove-Item -LiteralPath $stdScript', t18)
-        self.assertLess(t18.index('$buildProcs += $worker'), t18.index('foreach ($mode'))
-        cleanup = t18.split('Remove-IfExists $progDataZan')[-1]
-        self.assertIn('} finally {', cleanup)
-        self.assertIn('$worker.StandardInput.WriteLine("EXIT")', cleanup)
-        self.assertIn('$worker.Kill($true)', cleanup)
-        self.assertIn('Remove-Item -LiteralPath $workerFile', cleanup)
+        self.assertIn('layout=machine-application-v1', script)
+        self.assertIn('T15a: migrate ADR-010 -> fixed Application', script)
         self.assertLess(script.rindex('foreach ($bp in $buildProcs)'), script.index('Remove-StdUser $stdUser'))
 
     def test_macos_spotlight_and_windows_defender_guards(self):

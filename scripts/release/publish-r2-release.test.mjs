@@ -243,3 +243,15 @@ test("dry runs avoid writes and development overwrite bypasses immutable probes"
   publishedLatestLast(overwrite);
   assert.ok(!overwrite.events.some((event) => event.startsWith(`get releases/${version}/`)));
 });
+
+test("ADR-011: legacy base without winInstallLayout skips win32-x64 delta while keeping darwin-arm64 delta and stamping winInstallLayout", (t) => {
+  const result = publish(t, "legacy-win-layout");
+  publishedLatestLast(result);
+  assert.deepEqual(result.events.filter((event) => event.startsWith("delta ")), ["delta darwin-arm64 0.3.8"]);
+  for (const filename of ["manifest.json", "latest.json"]) {
+    const manifest = JSON.parse(fs.readFileSync(path.join(result.tmp, filename), "utf8"));
+    assert.equal(manifest.winInstallLayout, "machine-application-v1", `${filename} winInstallLayout`);
+    assert.equal(manifest.platforms["darwin-arm64"].deltas.length, 1, `${filename} darwin-arm64 delta`);
+    assert.deepEqual(manifest.platforms["win32-x64"].deltas, [], `${filename} win32-x64 deltas skipped`);
+  }
+});

@@ -1,5 +1,5 @@
-///| Machine publication is serialized by the installer mutex. A pointer
-///| replacement never leaves a missing-file window for concurrent launchers.
+///| Machine publication is serialized by the installer mutex. Fixed Application\
+///| swaps use reversible backups and sweep idle legacy ADR-010 app-* trees.
 import "fs"
 import "rand"
 import "strs"
@@ -16,6 +16,14 @@ fn machine_layout_text(version : String, app : String) -> String {
 }
 
 fn machine_owned_text(version : String, app : String, owned : Array[String]) -> String {
+  if app == MACHINE_APP_DIR_NAME {
+    let legacy : Array[String] = []
+    for name in owned {
+      if machine_version_dir(name) && !legacy.contains(name) { legacy.push(name) }
+    }
+    if legacy.is_empty() { return machine_layout_text(version, app) }
+    return machine_layout_text(version, app) + "owned=" + legacy.join(",") + "\r\n"
+  }
   machine_layout_text(version, app) + "owned=" + owned.join(",") + "\r\n"
 }
 
@@ -29,56 +37,17 @@ fn machine_owned_dirs(w : World, root : String) -> Result[Array[String], String]
   Ok(owned)
 }
 
-fn machine_target_allowed(w : World, root : String, app : String) -> Result[Bool, String] {
-  if !machine_version_dir(app) { return Err("invalid machine application version") }
-  if !setup_root_exists(w, path_join(root, app))? { return Ok(false) }
-  let marker = machine_read_marker(w, root, ".zan-staging")
-  if !machine_owned_dirs(w, root)?.contains(app) && marker.app != app {
-    return Err("unowned machine application directory")
+fn machine_all_owned_dirs(w : World, root : String) -> Result[Array[String], String] {
+  let owned = machine_owned_dirs(w, root)?
+  for staged in machine_marker(setup_marker(w, root, ".zan-staging")?.unwrap_or("")).owned {
+    if !owned.contains(staged) { owned.push(staged) }
   }
-  Ok(true)
+  Ok(owned)
 }
 
 fn machine_same_icon(w : World, root : String, src : String) -> Bool {
   let dst = path_join(root, "zan.ico")
   win_regular(w, dst) && hash_bundle_file(w, src) is Ok(a) && hash_bundle_file(w, dst) is Ok(b) && a.sha256 == b.sha256
-}
-
-fn machine_publish(
-  w : World, root : String, app : String, commit : () -> Result[Unit, String],
-) -> Result[Unit, (Bool, String)] {
-  let version = app.slice(4, app.length())
-  let saved : Array[(String, Option[String])] = []
-  let publish = fn() -> Result[Unit, String] {
-    let owned = machine_owned_dirs(w, root)?
-    for staged in machine_marker(setup_marker(w, root, ".zan-staging")?.unwrap_or("")).owned {
-      if !owned.contains(staged) { owned.push(staged) }
-    }
-    if !owned.contains(app) { owned.push(app) }
-    let pointer = WindowsCurrentPointer::{ version, app_dir: app, updated_at: format_updater_time(clock_now_ms(w) / 1000L)? }
-    for item in [("current.json", marshal_windows_current_pointer(pointer)), (".zan-installed", machine_owned_text(version, app, owned))] {
-      let (name, text) = item
-      let previous = setup_marker(w, root, name)?
-      let path = path_join(root, name)
-      setup_atomic(path, text)?
-      saved.push((path, previous))
-    }
-    commit()
-  }
-  if publish() is Err(reason) {
-    let errors : Array[String] = []
-    for item in saved {
-      let (path, previous) = item
-      let result = match previous {
-        Some(text) => setup_atomic(path, text)
-        None => setup_remove(w, path)
-      }
-      if result is Err(e) { errors.push(e) }
-    }
-    if !errors.is_empty() { return Err((false, reason + ", pointer rollback failed: " + errors.join(", "))) }
-    return Err((true, reason))
-  }
-  Ok(())
 }
 
 fn machine_temp_dir(name : String) -> Bool {
@@ -108,19 +77,12 @@ fn machine_inspect_apps(
   Ok(())
 }
 
-fn machine_gc_old_versions(w : World, root : String) -> Unit {
-  machine_gc_core(w, root,
-    fn(path : String) { win_ops::verify_path_security(path, true, win_ops::AdminAclPolicy::NonAdminReadExec).is_ok() },
-    fn(path : String) { win_app_busy(w, path) },
-    fn(src : String, dst : String) { win_ops::move_file_ex(src, dst, false, false).is_ok() })
-}
-
 fn machine_gc_core(
   w : World, root : String, verify : (String) -> Bool, busy : (String) -> Bool, move_dir : (String, String) -> Bool,
 ) -> Unit {
   let marker = machine_read_marker(w, root, ".zan-installed")
-  let active = machine_pointer(w, root)
-  if active == "" || active != marker.app || !machine_launchable(w, root, active) { return }
+  let active = MACHINE_APP_DIR_NAME
+  if marker.layout != MACHINE_LAYOUT_MARKER_LINE || !machine_launchable(w, root, active) { return }
   let mut owned = marker.owned
   if fs::read_dir(w, root) is Ok(entries) {
     for entry in entries {
@@ -153,13 +115,29 @@ fn machine_gc_core(
   }
 }
 
-fn machine_cleanup_after_commit(w : World, root : String) -> Unit {
+fn machine_cleanup_after_commit_with(
+  w : World, root : String, verify : (String, Bool) -> Bool,
+) -> Unit {
+  for name in ["current.json", "current.json.tmp", MACHINE_PUBLIC_STATUS_FILE, MACHINE_PUBLIC_STATUS_FILE + ".tmp"] {
+    let _ = setup_remove(w, path_join(root, name))
+  }
   if machine_delta_backups(w, root, setup=true) is Ok(backups) {
     for item in backups {
       let (path, dir) = item
-      if fs::is_windows() && !win_ops::verify_path_security(path, dir, win_ops::AdminAclPolicy::NonAdminReadExec).is_ok() { continue }
+      if !verify(path, dir) { continue }
       let _ = setup_remove(w, path, dir=dir)
     }
   }
-  machine_gc_old_versions(w, root)
+  machine_gc_core(w, root,
+    fn(path : String) { verify(path, true) },
+    fn(path : String) { win_app_busy(w, path) },
+    fn(src : String, dst : String) {
+      if fs::is_windows() { win_ops::move_file_ex(src, dst, false, false).is_ok() } else { fs::rename_noreplace(w, src, dst).is_ok() }
+  })
+}
+
+fn machine_cleanup_after_commit(w : World, root : String) -> Unit {
+  machine_cleanup_after_commit_with(w, root, fn(path : String, dir : Bool) {
+    !fs::is_windows() || win_ops::verify_path_security(path, dir, win_ops::AdminAclPolicy::NonAdminReadExec).is_ok()
+  })
 }

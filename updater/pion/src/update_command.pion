@@ -154,16 +154,13 @@ fn updater_begin_check(w : World, args : argp::Matches, user_data : String, trus
   let interval = updater_duration_ms(args.str("min-interval").unwrap_or("4h"))?
   let delay = updater_wait_ms(args.str("startup-delay").unwrap_or("0"))?
   let now = clock_now_ms(w) / 1000L
-  let recent = update_not_due(w, user_data, now, interval, force)
-  // A scheduled machine update can advance current.json during the user's
-  // check interval. Reconcile the running version without another fetch.
-  if recent && (!os::is_windows() || args.str("running-bundle-dir").unwrap_or("") == "") { return Ok(0) }
+  if update_not_due(w, user_data, now, interval, force) { return Ok(0) }
   let watched = args.int("watch-pid").unwrap_or(0)
-  if !recent && !wait_startup_delay(w, user_data, delay, watched) { return Ok(0) }
+  if !wait_startup_delay(w, user_data, delay, watched) { return Ok(0) }
   let path = path_join(user_data, "updates/check.lock")
   for attempt in 0..<5 {
     if try_updater_lock(w, path)? is Some(lock) {
-      let result = updater_check_locked(w, args, user_data, interval, force, trust)
+      let result = updater_check_locked(w, args, user_data, interval, force)
       let closed = io_result(fs::close(w, lock))
       let pending = result?
       closed?
@@ -178,13 +175,12 @@ fn updater_begin_check(w : World, args : argp::Matches, user_data : String, trus
 }
 
 fn updater_check_locked(
-  w : World, args : argp::Matches, user_data : String, interval : Int64, force : Bool, trust : UpdaterTrust,
+  w : World, args : argp::Matches, user_data : String, interval : Int64, force : Bool,
 ) -> Result[Option[PendingAppUpdate], String] {
   let now = clock_now_ms(w) / 1000L
-  let recent = update_not_due(w, user_data, now, interval, force)
+  if update_not_due(w, user_data, now, interval, force) { return Ok(None) }
   let (bundle_dir, install, version) = updater_check_locations(w, args)?
   let machine = os::is_windows() && machine_app_layout_root(w, install) is Some(_)
-  if recent && !machine { return Ok(None) }
   let parsed = if machine { machine_bundle(w, install, version)? } else { read_bundle_version_file(w, version)? }
   let arch = match os::arch() {
     "x86_64" => "amd64"
@@ -205,7 +201,6 @@ fn updater_check_locked(
     user_data, bundle: BundleVersion::{ ..parsed, platform }, bundle_dir, install,
     running: if running == "" { bundle_dir } else { running }, base_urls: urls, now,
   }
-  if machine && machine_client_check(w, ctx, trust, force, recent)? { return Ok(None) }
   if os::is_windows() && !machine { win_cleanup_check_artifacts(w, ctx) }
   if os::os_name() == "macos" {
     // check.lock owns the download. A watcher must be able to install an

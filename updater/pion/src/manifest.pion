@@ -18,7 +18,7 @@ pub struct Watermark { pub high_water_version : String; pub high_water_published
 pub struct Timestamp { pub secs : Int64; pub nanos : Int }
 pub struct Manifest {
   pub schema_version : Int64; pub channel : String; pub version : String; pub engine_version : String
-  pub min_binary_version : String; pub published_at : String; pub expires_at : String
+  pub min_binary_version : String; pub win_install_layout : String; pub published_at : String; pub expires_at : String
   pub paused : Bool; pub rollout_percent : Int64; pub shell_updates_paused : Bool
   pub shell_denylist : Array[String]; pub revoked_key_ids : Array[String]
   pub shell : Option[ShellArtifact]; pub platforms : Map[String, PlatformArtifact]
@@ -151,6 +151,7 @@ pub fn parse_manifest(raw : String) -> Result[Manifest, String] {
   Ok(Manifest::{
     schema_version: obj_i64(fs, "schemaVersion")?, channel: obj_str(fs, "channel")?, version: obj_str(fs, "version")?,
     engine_version: obj_str(fs, "engineVersion")?, min_binary_version: obj_str(fs, "minBinaryVersion")?,
+    win_install_layout: obj_str(fs, "winInstallLayout")?,
     published_at: obj_str(fs, "publishedAt")?, expires_at: obj_str(fs, "expiresAt")?, paused: obj_bool(fs, "paused")?,
     rollout_percent: obj_i64(fs, "rolloutPercent")?, shell_updates_paused: obj_bool(fs, "shellUpdatesPaused")?,
     shell_denylist: obj_str_arr(fs, "shellDenylist")?, revoked_key_ids: obj_str_arr(fs, "revokedKeyIds")?,
@@ -193,6 +194,7 @@ pub fn manifest_to_jv(m : Manifest) -> json::JsonValue {
   let fs : Array[json::JsonField] = []
   jf_i(fs, "schemaVersion", m.schema_version); jf_s(fs, "channel", m.channel); jf_s(fs, "version", m.version)
   jf_s(fs, "engineVersion", m.engine_version); jf_s(fs, "minBinaryVersion", m.min_binary_version)
+  jf_s_opt(fs, "winInstallLayout", m.win_install_layout)
   jf_s(fs, "publishedAt", m.published_at); jf_s(fs, "expiresAt", m.expires_at); jf_b_opt(fs, "paused", m.paused)
   jf_i(fs, "rolloutPercent", m.rollout_percent); jf_b_opt(fs, "shellUpdatesPaused", m.shell_updates_paused)
   jf_arr_opt(fs, "shellDenylist", m.shell_denylist); jf_arr_opt(fs, "revokedKeyIds", m.revoked_key_ids)

@@ -80,7 +80,9 @@ globalThis.fetch = async (url, init) => {
     const engineVersion = ["mixed-bases", "reordered"].includes(SCENARIO) && base === "0.3.7"
       ? JSON.parse(fs.readFileSync(new URL("../../../engine-manifest.json", import.meta.url))).engineVersion
       : "old";
-    return Response.json({ version: base, engineVersion, platforms: { "darwin-arm64": platform, "win32-x64": platform } });
+    const baseObj = { version: base, engineVersion, platforms: { "darwin-arm64": platform, "win32-x64": platform } };
+    if (SCENARIO !== "legacy-win-layout") baseObj.winInstallLayout = "machine-application-v1";
+    return Response.json(baseObj);
   }
   if (SCENARIO === "limits") {
     record(`active probes ${++probes}`);

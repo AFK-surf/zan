@@ -129,17 +129,15 @@ jobs:
           if (Test-Path "$env:ProgramFiles\Zan") { throw "Expected a clean desktop" }
           $p = Start-Process $setup -ArgumentList "/S" -Wait -PassThru
           if ($p.ExitCode -ne 0) { throw "Setup failed with $($p.ExitCode)" }
-          $appDir = "app-$($env:ZAN_VERSION)"
-          if (!(Test-Path "$env:ProgramFiles\Zan\$appDir\chrome.exe")) { throw "Missing installed $appDir\chrome.exe" }
-          $active = (Get-Content "$env:ProgramFiles\Zan\current.json" -Raw | ConvertFrom-Json).appDir
-          if ($active -ne $appDir) { throw "current.json appDir mismatch: got '$active', want '$appDir'" }
+          if (!(Test-Path "$env:ProgramFiles\Zan\Application\chrome.exe")) { throw "Missing installed Application\chrome.exe" }
+          if (Test-Path "$env:ProgramFiles\Zan\current.json") { throw "Unexpected current.json in fixed Application layout" }
       - name: Verify installed signatures
         if: inputs.signed_windows
         shell: bash
         run: |
           node scripts/release/sign-win.mjs --verify "dist/win32-x64/Zan-Setup-${ZAN_VERSION}-win32-x64.exe" \
-            "C:/Program Files/Zan" "C:/Program Files/Zan/app-${ZAN_VERSION}/chrome.exe" \
-            "C:/Program Files/Zan/app-${ZAN_VERSION}/zan_invar_shell.dll"
+            "C:/Program Files/Zan" "C:/Program Files/Zan/Application/chrome.exe" \
+            "C:/Program Files/Zan/Application/zan_invar_shell.dll"
 
       - name: Prepare browser
         timeout-minutes: 3

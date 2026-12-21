@@ -23,7 +23,7 @@ runs:
           install_requirements
           flag=--exe
           if [[ "$RUNNER_OS" == Windows ]]; then
-            candidate="C:/Program Files/Zan/app-${VERSION}/chrome.exe"
+            candidate="C:/Program Files/Zan/Application/chrome.exe"
           else
             candidate="$RUNNER_TEMP/Zan.app"
           fi

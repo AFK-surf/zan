@@ -64,9 +64,6 @@ fn setup_machine_locked(
     inspect(w, engine)?
     if setup_machine_owned(w, root) is Err(e) { return setup_fail(engine, 14, e) }
     if uninstall { return setup_uninstall_machine(w, engine) }
-    if engine.legacy_v1_compat {
-      engine.legacy_v1_compat = machine_read_marker(w, root, ".zan-installed").layout == MACHINE_LAYOUT_MARKER_LINE
-    }
     setup_install(w, engine, exe, None)
   }
   let result = action()
@@ -202,13 +199,7 @@ fn setup_windows[Info](
   let root = if machine { machine_root()? } else if opts.uninstall {
     if opts.uninst_dir == "" { path_dir(exe) } else { clean_path(opts.uninst_dir) }
   } else if opts.install_dir != "" { clean_path(opts.install_dir) } else { path_join(local, "Programs/Zan") }
-  let stage = path_dir(exe)
-  let legacy_v1_compat = machine && opts.silent && !opts.install_pipe && !opts.layout_v2 &&
-  eq_ignore_ascii_case(path_base(exe), "Zan-Setup.exe") && (path_base(stage).starts_with("stage-") || path_base(stage).starts_with("apply-")) &&
-  win_ops::known_folder(win_ops::KnownFolder::ProgramData) is Ok(data) &&
-  eq_ignore_ascii_case(path_dir(stage), path_join(data, "Zan/Updater"))
   let engine = SetupEngine::{
-    legacy_v1_compat,
     root, machine, pipe, silent: opts.silent && !opts.install_pipe, desktop: !opts.no_desktop,
     code: if machine { 15 } else { 1 },
     retire: fn() -> Result[Unit, String] { setup_retire(w, exe, root, win_result(host.system_directory())?, machine) },

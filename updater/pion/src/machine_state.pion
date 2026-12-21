@@ -51,7 +51,13 @@ fn machine_marker(raw : String) -> MachineMarker {
     }
   }
   if layout == "" { return MachineMarker::{ layout, version: "", sha: "", app: "", owned: [] } }
-  if layout == MACHINE_LAYOUT_MARKER_LINE { return MachineMarker::{ layout, version, sha, app: MACHINE_APP_DIR_NAME, owned: [MACHINE_APP_DIR_NAME] } }
+  if layout == MACHINE_LAYOUT_MARKER_LINE {
+    let list : Array[String] = [MACHINE_APP_DIR_NAME]
+    for name in owned {
+      if machine_version_dir(name) && !list.contains(name) { list.push(name) }
+    }
+    return MachineMarker::{ layout, version, sha, app: MACHINE_APP_DIR_NAME, owned: list }
+  }
   if !machine_version_dir(app) || app != "app-" + version { app = "" }
   if app != "" && !owned.contains(app) { owned.push(app) }
   MachineMarker::{ layout, version, sha, app, owned }
