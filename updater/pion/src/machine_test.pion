@@ -164,6 +164,7 @@ test "Windows protected full machine transaction verifies private PE, enforces A
   let raw = signed(m)
   let mark = path_join(data, "watermark.json")
   let cfg = MachineApply::{
+    idle_wait_ms: SETUP_IDLE_WAIT_MS,
     root, data, publisher: MachineTrustAnchor::Signed(publisher), keys: [key], now: must_ok(parse_rfc3339(m.published_at)).secs,
     setup: fn(world : World, exe : String) -> Result[Int, String] {
       debug_assert(exe != src && path_dir(path_dir(exe)) == data, "private copy only")

@@ -117,6 +117,7 @@ test "Windows signed machine delta checks the private patch and publisher, rotat
   let raw = marshal_envelope(must_ok(sign_update_with_base64_key(m, key.id, base64::encode(seed))))
   let signer = must_ok(machine_signer(signed))
   let cfg = MachineApply::{
+    idle_wait_ms: SETUP_IDLE_WAIT_MS,
     root, data, publisher: MachineTrustAnchor::Signed(signer), keys: [key], now: must_ok(parse_rfc3339(m.published_at)).secs,
     setup: fn(_w : World, _exe : String) -> Result[Int, String] { panic("delta must not run Setup") },
     mutex: "Global\\ZanDeltaTest-" + id,

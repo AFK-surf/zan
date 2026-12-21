@@ -150,8 +150,10 @@ assert_case() {
     fail "${name}: patch_cold missing, duplicated or malformed:
 $(<"$out_file")"
   fi
-  printf -v want 'updater=%s\nupdater_win=%s\ninstaller=%s\nui=%s\nbrowser=%s\nleak_long=%s\n' \
-    "${want_updater}" "${want_updater_win}" "${want_installer}" "${want_ui}" "${want_browser}" "${want_leak_long}"
+  local want_sfx=$want_updater_win
+  if [[ "$event" == schedule ]]; then want_sfx=false; fi
+  printf -v want 'updater=%s\nupdater_win=%s\nupdater_win_sfx=%s\ninstaller=%s\nui=%s\nbrowser=%s\nleak_long=%s\n' \
+    "${want_updater}" "${want_updater_win}" "$want_sfx" "${want_installer}" "${want_ui}" "${want_browser}" "${want_leak_long}"
   if [[ "${got}" != "${want}" ]]; then
     fail "${name}: got:
 ${got}
@@ -646,8 +648,10 @@ if re.search(r"setup-go|\bgo (?:build|test|vet|run)\b", text):
     sys.exit("ci.yml must not set up or run Go")
 
 m_upd_win_sfx = re.search(r"(?m)^  updater-win-sfx:\n(?P<body>(?:(?:    .*|)\n)+?)(?=^  [a-zA-Z0-9_-]+:|\Z)", text)
-if not m_upd_win_sfx or "    if: needs.changes.outputs.updater_win == 'true' && github.event_name != 'pull_request' && github.event_name != 'schedule'\n" not in m_upd_win_sfx.group("body"):
-    sys.exit("ci.yml updater-win-sfx must require updater_win and exclude pull requests and schedules")
+if "      updater_win_sfx: ${{ steps.filter.outputs.updater_win_sfx }}\n" not in text:
+    sys.exit("ci.yml changes job must output updater_win_sfx")
+if not m_upd_win_sfx or "    if: needs.changes.outputs.updater_win_sfx == 'true' && github.event_name != 'pull_request' && github.event_name != 'schedule'\n" not in m_upd_win_sfx.group("body"):
+    sys.exit("ci.yml updater-win-sfx must require updater_win_sfx and exclude pull requests and schedules")
 for job, m_job, platform, lib in (("native-ui", m_mac, "darwin-arm64", "browser-mac/"),
                                   ("native-ui-win", m_win, "win32-x64", "zan_invar_shell.dll")):
     body = m_job.group("body")
@@ -1511,9 +1515,9 @@ python3 - "${JUDGE}" <<'PY'
 import json, os, subprocess, sys
 judge = sys.argv[1]
 JOBS = ("updater", "updater-win", "updater-win-sfx", "win-installer-smoke", "native-ui", "native-ui-offline", "native-ui-win", "browser-mac", "browser-win", "patch-cold-check")
-FALSE = dict(updater="false", updater_win="false", installer="false", ui="false", browser="false", leak_long="false",
+FALSE = dict(updater="false", updater_win="false", updater_win_sfx="false", installer="false", ui="false", browser="false", leak_long="false",
              patch_cold="false")
-DUE = {"updater": "updater", "updater-win": "updater_win", "updater-win-sfx": "updater_win", "win-installer-smoke": "installer", "native-ui": "ui",
+DUE = {"updater": "updater", "updater-win": "updater_win", "updater-win-sfx": "updater_win_sfx", "win-installer-smoke": "installer", "native-ui": "ui",
        "native-ui-offline": "ui", "native-ui-win": "ui", "browser-mac": "browser", "browser-win": "browser", "patch-cold-check": "patch_cold"}
 
 def needs(outputs=None, changes="success", **results):
@@ -1553,11 +1557,11 @@ cases = [
     ("merge group: ui on both halves of the native UI gate", needs({"ui": "true"}), {"event": "merge_group", "draft": ""}, 0),
     ("job not due ran anyway", needs(win_installer_smoke="success"), {}, 1),
     ("job not due failed", needs(updater_win="failure"), {}, 1),
-    ("ZANSFX02 acceptance failed", needs({"updater_win": "true"}, updater_win_sfx="failure"), {}, 1),
-    ("ZANSFX02 acceptance cancelled", needs({"updater_win": "true"}, updater_win_sfx="cancelled"), {}, 1),
-    ("ZANSFX02 acceptance skipped although due", needs({"updater_win": "true"}, updater_win_sfx="skipped"), {}, 1),
+    ("ZANSFX02 acceptance failed", needs({"updater_win": "true", "updater_win_sfx": "true"}, updater_win_sfx="failure"), {}, 1),
+    ("ZANSFX02 acceptance cancelled", needs({"updater_win": "true", "updater_win_sfx": "true"}, updater_win_sfx="cancelled"), {}, 1),
+    ("ZANSFX02 acceptance skipped although due", needs({"updater_win": "true", "updater_win_sfx": "true"}, updater_win_sfx="skipped"), {}, 1),
     ("ZANSFX02 acceptance ran although not due", needs(updater_win_sfx="success"), {}, 1),
-    ("updater_win only: both Windows installer jobs green", needs({"updater_win": "true"}), {}, 0),
+    ("updater_win only: both Windows installer jobs green", needs({"updater_win": "true", "updater_win_sfx": "true"}), {}, 0),
     ("two jobs green, their combination red", needs(ALL, native_ui="failure", native_ui_win="failure"), {}, 1),
     ("needs missing a job", {k: v for k, v in needs(ALL).items() if k != "patch-cold-check"}, {}, 1),
     ("needs with a job the table does not know", {**needs(ALL), "new-job": {"result": "success", "outputs": {}}}, {}, 1),
@@ -1570,7 +1574,7 @@ for label, event, draft, outputs, due in (
     ("UI-only PR", "pull_request", "false", {"ui": "true", "browser": "true"}, {"native-ui-offline"}),
     ("queued group", "merge_group", "", ALL, set(JOBS)),
     ("push without proof", "push", "", ALL, set(JOBS)),
-    ("verified push with cold caches", "push", "", {**ALL, "browser": "false", "leak_long": "false"}, set(JOBS) - {"browser-mac", "browser-win"}),
+    ("verified push with cold caches", "push", "", {**ALL, "browser": "false", "leak_long": "false", "updater_win_sfx": "false"}, set(JOBS) - {"browser-mac", "browser-win", "updater-win-sfx"}),
     ("verified warm push", "push", "", FALSE, set()),
     ("scheduled warm", "schedule", "", {DUE[j]: "true" for j in WARM}, WARM),
     ("scheduled UI only", "schedule", "", {"ui": "true"}, {"native-ui", "native-ui-offline", "native-ui-win"}),
@@ -1584,6 +1588,7 @@ for label, event, draft, outputs, due in (
         wrong = "skipped" if job in due else "success"
         cases.append((f"{label}: {job} {wrong}", needs(outputs, **{**results, job.replace("-", "_"): wrong}), kw, 1))
 cases.extend([
+    ("schedule with SFX", needs({"updater_win_sfx": "true"}, updater_win_sfx="skipped"), {"event": "schedule"}, 1),
     ("schedule with updater", needs({"updater": "true"}), {"event": "schedule"}, 1),
     ("schedule with browser", needs({"browser": "true"}, browser_mac="skipped", browser_win="skipped"), {"event": "schedule"}, 1),
     ("schedule with leak gate", needs({"leak_long": "true"}), {"event": "schedule"}, 1),
@@ -1672,7 +1677,7 @@ linux = "Pion Updater Tests"
 writers = [mac, offline, win, linux, "Pion Updater Tests (Windows)", "Windows Single-File Pion+Invar SFX E2E Smoke",
            "Patch Manifest Cold Check"]
 verified = {"updater", "updater_win", "installer", "ui", "patch_cold"}
-full = verified | {"browser", "leak_long"}
+full = verified | {"browser", "leak_long", "updater_win_sfx"}
 scheduled = verified - {"updater"}
 
 def jobs(names):
@@ -1738,7 +1743,7 @@ elif mode == "window":
             return jobs([linux])
         raise TimeoutError("deadline")
     os.chdir(repo)
-    if reuse(head, False, verified, timeout_api, datetime.now(timezone.utc)) != {"browser", "leak_long", "updater"}:
+    if reuse(head, False, verified, timeout_api, datetime.now(timezone.utc)) != {"browser", "leak_long", "updater_win_sfx", "updater"}:
         sys.exit("timeout discarded a queue proof or an earlier cache hit")
 elif mode == "scheduled":
     same = [run("schedule", 23, head_sha=head)]
@@ -1755,6 +1760,7 @@ elif mode.startswith("schedule-"):
     check("expired " + mode, scheduled, event="schedule", recent=[run("push", 24)])
 else:
     check(mode, verified)
+    check(mode + " without queue proof", full, mq=None)
 server.shutdown()
 server.server_close()
 PYTEST

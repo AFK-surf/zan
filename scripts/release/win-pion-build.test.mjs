@@ -113,6 +113,9 @@ test("the CLI's --tool builds with buildPionTool, in place and without a version
     assert.equal(res.status, 0, res.stderr);
     const pionDir = path.resolve(scriptDir, "..", "..", "updater", "pion");
     assert.deepEqual(fs.readFileSync(log, "utf8").trim().split("\n"), ["build", "--locked", "--release", path.join(pionDir, "."), "-o", out]);
+    const debug = spawnSync(process.execPath, [script, "--tool", ".", out, "--debug"], { encoding: "utf8", env: { ...process.env, PIONC: pionc } });
+    assert.equal(debug.status, 0, debug.stderr);
+    assert.deepEqual(fs.readFileSync(log, "utf8").trim().split("\n"), ["build", "--locked", pionDir, "-o", out]);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

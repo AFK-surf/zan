@@ -10,6 +10,8 @@ test "the E2E test key is an optional 32-byte standard base64 key, named test-re
     debug_assert(e2e_trust_key(bad) is Err(e) && e == "invalid ZAN_TEST_PINNED_KEY_B64", bad)
   }
   let release = release_trust()
+  debug_assert(machine_idle_wait(release) == 15000, "release delta wait")
+  debug_assert(machine_idle_wait(UpdaterTrust::{ test_key: key, unsigned_setups: true }) == 450, "E2E delta wait")
   debug_assert(release.test_key is None && !release.unsigned_setups, "release trusts no test key and no unsigned Setup")
 }
 

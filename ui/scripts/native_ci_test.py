@@ -1361,18 +1361,29 @@ class NativeCI(unittest.TestCase):
 
     def test_machine_installer_reuses_versioned_binaries(self):
         script = (SCRIPTS.parents[1] / "scripts/release/test-win-machine-installer.ps1").read_text(encoding="utf-8")
-        self.assertIn('Join-Path $work "zan-setup-machine-$ver.exe"', script)
-        self.assertIn('"setup/machine", $ver, (Get-MachineStub $ver)', script)
-        self.assertIn('"--stub", (Get-MachineStub $ver)', script)
-        self.assertEqual(re.findall(r'Start-MachineStub "([^"]+)"', script), ["0.4.6", "0.4.7", "0.4.8"])
+        self.assertIn('Join-Path $work "zan-setup-machine-$ver$suffix.exe"', script)
+        self.assertIn('$pkg = if ($suffix -eq "-e2e") { "setup/machine_e2e" } else { "setup/machine" }', script)
+        self.assertIn('$pkg, $ver, (Get-MachineStub $ver $suffix)', script)
+        self.assertIn('"--stub", (Get-MachineStub $ver $suffix)', script)
+        self.assertEqual(re.findall(r'Start-MachineStub ([^)}\n]+?) *(?=[)}\n])', script),
+                         ['"0.4.6"', '"0.4.7"', '"0.4.8"', '$_ "-e2e"'])
+        self.assertIn('$versions = @("0.4.6", "0.4.7", "0.4.8")', script)
+        self.assertLess(script.index('Wait-Builds @($versions | ForEach-Object { Start-MachineStub $_ "-e2e" })'),
+                        script.index('Wait-Builds @($versions | ForEach-Object { Start-Setup $_'))
         self.assertLess(script.index('Wait-Builds @($toolBuild, $updaterBuild, $stub46, $stub47)'),
                         script.index('$b46 = Start-Setup'))
-        child_functions = next(line for line in script.splitlines() if '@("Start-Build", "Wait-Builds"' in line)
+        child_functions = next(line for line in script.splitlines() if '@("Assert-Eq", "Start-Build", "Wait-Builds"' in line)
         for helper in ("Get-MachineStub", "Start-MachineStub"):
             self.assertIn(f'"{helper}"', child_functions)
         self.assertIn('Copy-Item $launcherBin (Join-Path $work "ZanLauncher-e2e-0.4.6.exe")', script)
         self.assertEqual(re.findall(r'Start-E2eLauncher "([^"]+)"', script), ["0.4.7", "0.4.8"])
         self.assertLess(script.index('Wait-Builds @($e2ePipeline)'), script.index('$machineStub = Get-MachineStub "0.4.8"'))
+        self.assertEqual(re.findall(r'\$machineStub = (.+)', script), ['Get-MachineStub "0.4.8"'])
+        signed = script.split('function Build-SignedSfxSetup', 1)[1].split('\n  }', 1)[0]
+        self.assertIn('Copy-Item $machineStub $uninst', signed)
+        self.assertIn('setup-pack --stub $machineStub --src', signed)
+        self.assertNotIn('-e2e', signed)
+        self.assertEqual(re.findall(r'Build-SignedSfxSetup "([^"]+)"', script), ["0.4.7", "0.4.8", "0.5.15"])
 
     def test_windows_update_window_joins_builds_before_packing(self):
         root = SCRIPTS.parents[1]

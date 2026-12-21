@@ -187,6 +187,7 @@ fn setup_interactive(opts : SetupOptions) -> Bool {
 // nor the environment can change scope after the executable is built.
 pub fn setup_main(
   w : World, elevation : Option[(String, String, win_ops::ElevateOptions) -> Result[Int, win_ops::WinOpsError]],
+  idle_wait_ms : Int = SETUP_IDLE_WAIT_MS, mutex_wait_ms : Int = SETUP_MUTEX_WAIT_MS,
 ) -> Int {
   if !os::is_windows() {
     let _ = os::stderr_write_str(w, "zan-setup is a Windows-only binary.\n")
@@ -238,7 +239,7 @@ pub fn setup_main(
     }
   }
   let pipe = setup_pipe(w, opts.install_pipe)
-  match setup_windows(w, host, pipe, exe, opts, machine) {
+  match setup_windows(w, host, pipe, exe, opts, machine, idle_wait_ms=idle_wait_ms, mutex_wait_ms=mutex_wait_ms) {
     Err(e) => fail(1, e)
     Ok(code) => code
   }

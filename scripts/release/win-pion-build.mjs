@@ -46,28 +46,29 @@ export function buildWinPionExe({ pkg, out, version, pionc = process.env.PIONC |
 // Builds a package under updater/pion for this host, as it is: the release tool
 // (".", run as zan-release-tool), or the macOS updater ("updater"). Its Windows
 // resources, and so a version, only matter to buildWinPionExe.
-export function buildPionTool({ pkg = ".", out, pionc = process.env.PIONC || "pionc", run = execFileSync, stdio = "inherit" }) {
+export function buildPionTool({ pkg = ".", out, debug = false, pionc = process.env.PIONC || "pionc", run = execFileSync, stdio = "inherit" }) {
   const target = path.resolve(out);
   fs.rmSync(target, { force: true });
   fs.mkdirSync(path.dirname(target), { recursive: true });
   // Optimize the compression tool only. The updater ships in the macOS bundle.
-  const profile = pkg === "." ? ["--release"] : [];
+  const profile = pkg === "." && !debug ? ["--release"] : [];
   run(pionc, ["build", "--locked", ...profile, path.join(pionDir, pkg), "-o", target], { stdio });
   return target;
 }
 
 const USAGE = "usage: node scripts/release/win-pion-build.mjs <package> <version> <out.exe>\n" +
-  "       node scripts/release/win-pion-build.mjs --tool <package> <out>   (buildPionTool: in place, no version)";
+  "       node scripts/release/win-pion-build.mjs --tool <package> <out> [--debug]   (buildPionTool: in place, no version)";
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const argv = process.argv.slice(2);
   if (argv[0] === "--tool") {
     const [, pkg, out] = argv;
-    if (!pkg || !out || argv.length !== 3) {
+    const debug = argv.length === 4 && argv[3] === "--debug";
+    if (!pkg || !out || (argv.length !== 3 && !debug)) {
       console.error(USAGE);
       process.exit(2);
     }
-    buildPionTool({ pkg, out });
+    buildPionTool({ pkg, out, debug });
   } else {
     const [pkg, version, out] = argv;
     if (!pkg || !version || !out) {
