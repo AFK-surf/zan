@@ -385,6 +385,10 @@ void EnsureSurvivingHostAfterRemoval(ProfileManager* pm,
                                      const std::string& deleted_pid,
                                      const base::FilePath& deleted_path,
                                      const base::FilePath& fallback_path);
+std::vector<std::string> g_forgotten_favicon_scopes;
+void ForgetFaviconScope(const std::string& scope) {
+  g_forgotten_favicon_scopes.push_back(scope);
+}
 
 namespace {
 """
@@ -659,6 +663,7 @@ int main() {
     g_opened_survivor_profiles.clear();
     g_opened_browsers.clear();
     g_reopened_urls.clear();
+    g_forgotten_favicon_scopes.clear();
     pm.storage.entries.clear();
     pm.loaded_profiles.clear();
     pm.keep_alives.clear();
@@ -910,6 +915,9 @@ int main() {
          "7a: unused profile picker deletion cleans ZanSharedStore");
   Expect(g_opened_survivor_profiles.empty(),
          "7b: unused profile picker deletion with 0 hosts opens 0 unwanted windows");
+  Expect(g_forgotten_favicon_scopes.size() == 1 &&
+             g_forgotten_favicon_scopes[0] == "p:Profile 1",
+         "7c: unused profile picker deletion with 0 sidebar windows forgets favicon scope");
 
   // =========================================================================
   // 8. Store DeleteProfile failure re-arms OrphanReconcileNeeded();

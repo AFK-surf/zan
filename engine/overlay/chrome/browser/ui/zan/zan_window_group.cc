@@ -31,6 +31,7 @@
 #include "chrome/browser/ui/zan/zan_profile_gate.h"
 #include "chrome/browser/ui/zan/zan_shared_store.h"
 #include "chrome/browser/ui/zan/zan_switches.h"
+#include "chrome/browser/ui/zan/zan_tab_meta.h"
 #include "content/public/browser/web_contents.h"
 #include "ui/base/base_window.h"
 #include "ui/views/controls/webview/webview.h"
@@ -1200,6 +1201,7 @@ void ZanWindowGroupManager::OnProfileWillBeRemoved(
     }
   }
   if (ZanSharedStore::IsSafeProfileId(pid)) {
+    ForgetFaviconScope("p:" + pid);
     if (auto* store = ZanSharedStore::GetInstance()) {
       store->DeleteProfile(
           pid, /*origin_id=*/0,

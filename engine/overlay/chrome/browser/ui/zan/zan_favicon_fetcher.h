@@ -30,6 +30,8 @@ namespace mojom { class URLResponseHead; }
 
 namespace zan {
 
+struct DiskFaviconBatchEntry;
+
 class ZanFaviconFetcher : public ProfileObserver {
  public:
   explicit ZanFaviconFetcher(base::RepeatingClosure on_icon_pushed);
@@ -37,8 +39,16 @@ class ZanFaviconFetcher : public ProfileObserver {
   ZanFaviconFetcher& operator=(const ZanFaviconFetcher&) = delete;
   ~ZanFaviconFetcher() override;
 
+  struct PrefetchTarget {
+    GURL url;
+    bool allow_remote = false;
+  };
+
   void Reset();
   void Request(Profile* profile, const std::string& scope, const GURL& page_url, bool allow_remote_fetch);
+  void RequestBatch(Profile* profile,
+                    const std::string& scope,
+                    std::vector<PrefetchTarget> targets);
   void InvalidateNegativeCache(const std::string& host_key) { tracker_.InvalidateFailed(host_key); }
   void ReconcileStoredUrls(Profile* profile, const std::string& scope,
                            StoredFaviconHosts urls) {
@@ -61,10 +71,18 @@ class ZanFaviconFetcher : public ProfileObserver {
     std::unique_ptr<network::SimpleURLLoader> loader;
   };
   struct DeferredRemote { std::string scope, host_key; GURL page_url; };
+  struct PendingDiskTarget {
+    std::string host_key;
+    GURL page_url;
+    bool allow_remote = false;
+  };
 
   static int64_t NowMs();
   static bool IsAllowedRemoteTarget(const GURL& target, const GURL& origin_url);
   void BindProfile(Profile* profile, const std::string& scope);
+  void OnDiskBatchLoaded(std::string scope,
+                         std::vector<PendingDiskTarget> targets,
+                         std::vector<DiskFaviconBatchEntry> loaded);
   void EnqueueRemoteJob(std::string scope, std::string hk, GURL page_url, GURL origin_url);
   void QueryLocalFavicon(const std::string& scope, const std::string& hk, const GURL& page_url,
                          const GURL& query_url, bool tried_origin, bool allow_remote);

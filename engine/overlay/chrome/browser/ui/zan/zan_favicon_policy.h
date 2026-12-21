@@ -20,7 +20,7 @@ inline constexpr int kMaxFaviconInputDimension = 1024, kMaxFaviconPushDimension 
 inline constexpr int64_t kMaxFaviconInputPixels = int64_t{kMaxFaviconInputDimension} * kMaxFaviconInputDimension;
 inline constexpr size_t kMaxFaviconPushPngBytes = 256 * 1024, kMaxFaviconHtmlScanBytes = 64 * 1024,
                         kMaxFaviconDataUrlBytes = 64 * 1024, kMaxFaviconRemoteDownloadBytes = 256 * 1024,
-                        kMaxConcurrentRemoteFaviconFetches = 4, kMaxQueuedRemoteFaviconFetches = 64,
+                        kMaxConcurrentRemoteFaviconFetches = 8, kMaxQueuedRemoteFaviconFetches = 64,
                         kMaxHtmlFaviconCandidates = 4;
 inline constexpr int64_t kFaviconLocalMissCooldownMs = 60 * 1000, kFaviconRemoteFailCooldownMs = 5 * 60 * 1000;
 
@@ -592,36 +592,66 @@ class FaviconFifoMapT {
     return it != hash_by_key_.end() && it->second == hash_hex;
   }
 
-  // Records `key -> hash_hex` and returns true iff the caller should push over
-  // the C ABI. Updating an existing key preserves its original FIFO slot
-  // (matching Pion's `fav_put_internal`).
+  // Records `key -> (hash_hex, pixel_area)` and returns true iff the caller
+  // should push over the C ABI. Higher resolution always upgrades; lower
+  // resolution never clobbers a cached higher-resolution icon; same-resolution
+  // updates follow `overwrite_existing`. Updating an existing key preserves its
+  // original FIFO slot (matching Pion's `fav_put_internal`).
   bool RecordAndShouldPush(const std::string& key,
                            const std::string& hash_hex,
-                           bool overwrite_existing) {
+                           bool overwrite_existing,
+                           uint32_t pixel_area = 0) {
     if (key.empty() || hash_hex.empty()) {
       return false;
     }
     auto it = hash_by_key_.find(key);
     if (it != hash_by_key_.end()) {
-      if (!overwrite_existing || it->second == hash_hex) {
+      const uint32_t existing_px = pixel_area_by_key_[key];
+      if (pixel_area > 0 && existing_px > 0 && pixel_area < existing_px) {
+        return false;
+      }
+      if (it->second == hash_hex) {
+        if (pixel_area > existing_px) {
+          pixel_area_by_key_[key] = pixel_area;
+        }
+        return false;
+      }
+      const bool higher_res = (pixel_area > existing_px && existing_px > 0);
+      if (!overwrite_existing && !higher_res) {
         return false;
       }
       it->second = hash_hex;
+      if (pixel_area > 0) {
+        pixel_area_by_key_[key] = pixel_area;
+      }
       return true;
     }
     while (order_.size() >= kMaxEntries) {
       std::string oldest = std::move(order_.front());
       order_.pop_front();
       hash_by_key_.erase(oldest);
+      pixel_area_by_key_.erase(oldest);
     }
     order_.push_back(key);
     hash_by_key_[key] = hash_hex;
+    pixel_area_by_key_[key] = pixel_area;
     return true;
+  }
+
+  uint32_t PixelArea(const std::string& key) const {
+    auto it = pixel_area_by_key_.find(key);
+    return it != pixel_area_by_key_.end() ? it->second : 0u;
+  }
+
+  std::string HashFor(const std::string& key) const {
+    auto it = hash_by_key_.find(key);
+    return it != hash_by_key_.end() ? it->second : std::string();
   }
 
   void ErasePrefix(std::string_view prefix) {
     for (auto it = hash_by_key_.begin(); it != hash_by_key_.end();) {
       if (it->first.starts_with(prefix)) {
+        pixel_area_by_key_.erase(it->first);
         it = hash_by_key_.erase(it);
       } else {
         ++it;
@@ -635,6 +665,7 @@ class FaviconFifoMapT {
 
  private:
   std::unordered_map<std::string, std::string> hash_by_key_;
+  std::unordered_map<std::string, uint32_t> pixel_area_by_key_;
   std::deque<std::string> order_;
 };
 

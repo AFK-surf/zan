@@ -15,6 +15,7 @@
 #include "chrome/browser/resource_coordinator/lifecycle_unit_state.mojom.h"
 #include "chrome/browser/resource_coordinator/tab_lifecycle_unit_external.h"
 #include "chrome/browser/ui/browser_commands.h"
+#include "chrome/browser/ui/zan/zan_favicon_disk_cache.h"
 #include "chrome/browser/ui/zan/zan_favicon_policy.h"
 #include "chrome/browser/ui/zan/zan_invar_loader.h"
 #include "components/blocked_content/popup_blocker_tab_helper.h"
@@ -185,14 +186,27 @@ bool PushFaviconBitmapIfChanged(const std::string& scope,
   }
 
   auto& cache = GetFaviconPushCache();
-  if (!overwrite_existing && cache.pushed.Contains(cache_key)) return false;
+  const uint32_t target_px =
+      static_cast<uint32_t>(dims.width) * static_cast<uint32_t>(dims.height);
+  const uint32_t existing_px = cache.pushed.PixelArea(cache_key);
+  if (existing_px > 0 && target_px < existing_px) return false;
+  if (!overwrite_existing && cache.pushed.Contains(cache_key) &&
+      target_px <= existing_px &&
+      !ZanFaviconDiskCache::GetInstance()->NeedsWrite(
+          scope, host_key, cache.pushed.HashFor(cache_key), target_px,
+          /*overwrite_existing=*/false)) {
+    return false;
+  }
 
   const uint32_t gen_id = bitmap.getGenerationID();
   if (source_key != 0 && gen_id != 0) {
     if (auto it = cache.last_gen_by_source.find(source_key);
         it != cache.last_gen_by_source.end() &&
         it->second.cache_key == cache_key && it->second.gen_id == gen_id &&
-        cache.pushed.Matches(cache_key, it->second.hash_hex)) {
+        cache.pushed.Matches(cache_key, it->second.hash_hex) &&
+        !ZanFaviconDiskCache::GetInstance()->NeedsWrite(
+            scope, host_key, it->second.hash_hex, target_px,
+            overwrite_existing)) {
       return false;
     }
   }
@@ -213,12 +227,87 @@ bool PushFaviconBitmapIfChanged(const std::string& scope,
     }
     cache.last_gen_by_source[source_key] = FaviconSourceGen{cache_key, gen_id, hash_hex};
   }
-  if (!cache.pushed.RecordAndShouldPush(cache_key, hash_hex, overwrite_existing)) return false;
+  if (!cache.pushed.RecordAndShouldPush(cache_key, hash_hex, overwrite_existing,
+                                        target_px)) {
+    if (cache.pushed.Matches(cache_key, hash_hex)) {
+      ZanFaviconDiskCache::GetInstance()->WriteAsyncIfChanged(
+          scope, host_key, hash_hex, std::move(*png), overwrite_existing);
+    }
+    return false;
+  }
   for (auto* target : {loader, remote}) {
     if (!target || !target->is_loaded() || !target->put_site_icon()) continue;
     target->put_site_icon()(cache_key.data(), static_cast<uint32_t>(cache_key.size()),
                             hash_hex.data(), static_cast<uint32_t>(hash_hex.size()),
                             png->data(), static_cast<uint32_t>(png->size()));
+  }
+  ZanFaviconDiskCache::GetInstance()->WriteAsyncIfChanged(
+      scope, host_key, hash_hex, std::move(*png), overwrite_existing);
+  return true;
+}
+
+bool PushPreEncodedFaviconPngIfChanged(const std::string& scope,
+                                       const std::string& host_key,
+                                       std::span<const uint8_t> png_bytes,
+                                       bool overwrite_existing,
+                                       bool persist_to_disk) {
+  const std::string cache_key = MakeScopedFaviconKey(scope, host_key);
+  const CachedFaviconPngInfo info = InspectCachedFaviconPng(png_bytes);
+  if (cache_key.empty() || !info.valid) {
+    return false;
+  }
+  ZanInvarLoader* loader = ZanInvarLoader::Get();
+#if BUILDFLAG(IS_MAC)
+  ZanInvarLoader* remote = ZanInvarLoader::RemoteIfLoaded();
+#else
+  ZanInvarLoader* remote = nullptr;
+#endif
+  if ((!loader->is_loaded() || !loader->put_site_icon()) &&
+      (!remote || !remote->put_site_icon())) {
+    return false;
+  }
+
+  auto& cache = GetFaviconPushCache();
+  const uint32_t target_px = info.pixel_area();
+  const uint32_t existing_px = cache.pushed.PixelArea(cache_key);
+  if (existing_px > 0 && target_px < existing_px) {
+    return false;
+  }
+  if (!overwrite_existing && cache.pushed.Contains(cache_key) &&
+      target_px <= existing_px &&
+      (!persist_to_disk ||
+       !ZanFaviconDiskCache::GetInstance()->NeedsWrite(
+           scope, host_key, cache.pushed.HashFor(cache_key), target_px,
+           /*overwrite_existing=*/false))) {
+    return false;
+  }
+  const std::string hash_hex = ComputeFaviconHash64Hex(png_bytes);
+  if (!cache.pushed.RecordAndShouldPush(cache_key, hash_hex, overwrite_existing,
+                                        target_px)) {
+    if (persist_to_disk && cache.pushed.Matches(cache_key, hash_hex)) {
+      ZanFaviconDiskCache::GetInstance()->WriteAsyncIfChanged(
+          scope, host_key, hash_hex,
+          std::vector<uint8_t>(png_bytes.begin(), png_bytes.end()),
+          overwrite_existing);
+    }
+    return false;
+  }
+  for (auto* target : {loader, remote}) {
+    if (!target || !target->is_loaded() || !target->put_site_icon()) {
+      continue;
+    }
+    target->put_site_icon()(cache_key.data(),
+                            static_cast<uint32_t>(cache_key.size()),
+                            hash_hex.data(),
+                            static_cast<uint32_t>(hash_hex.size()),
+                            png_bytes.data(),
+                            static_cast<uint32_t>(png_bytes.size()));
+  }
+  if (persist_to_disk) {
+    ZanFaviconDiskCache::GetInstance()->WriteAsyncIfChanged(
+        scope, host_key, hash_hex,
+        std::vector<uint8_t>(png_bytes.begin(), png_bytes.end()),
+        overwrite_existing);
   }
   return true;
 }
@@ -269,6 +358,7 @@ void ForgetFaviconScope(const std::string& scope) {
     }
   }
   cache.ext_flights.InvalidateScope(scope);
+  ZanFaviconDiskCache::GetInstance()->DeleteScopeAsync(scope);
   ZanInvarLoader* loader = ZanInvarLoader::Get();
 #if BUILDFLAG(IS_MAC)
   ZanInvarLoader* remote = ZanInvarLoader::RemoteIfLoaded();

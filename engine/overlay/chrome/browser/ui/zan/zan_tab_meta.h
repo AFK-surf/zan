@@ -2,6 +2,7 @@
 #define CHROME_BROWSER_UI_ZAN_ZAN_TAB_META_H_
 
 #include <cstdint>
+#include <span>
 #include <string>
 
 #include "base/functional/callback.h"
@@ -35,6 +36,11 @@ bool PushFaviconBitmapIfChanged(const std::string& scope,
                                 const SkBitmap& bitmap,
                                 uintptr_t source_key = 0,
                                 bool overwrite_existing = true);
+bool PushPreEncodedFaviconPngIfChanged(const std::string& scope,
+                                       const std::string& host_key,
+                                       std::span<const uint8_t> png_bytes,
+                                       bool overwrite_existing = false,
+                                       bool persist_to_disk = false);
 bool SyncFaviconForWebContents(
     content::WebContents* wc,
     const std::string& scope,
