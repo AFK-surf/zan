@@ -425,6 +425,9 @@ bool IsBlankOrInternalNewTab(const string& u) {
 }
 
 struct Shell {
+  bool popup = false;
+  Shell* overlay() { return this; }
+  void DismissPopup() { popup = false; }
   bool fullscreen = false;
   std::vector<string> shown;
   Shell* GetWidget() { return this; }
@@ -805,8 +808,12 @@ int main() {
   }
   {
     S x;
+    x.shell.popup = true;
+    x.OnSidebarCollapseChanged(false);
+    Check(x.shell.popup, "expanded sidebar keeps the popup");
     x.MarkExplicitSidebarToggle(true);
     x.OnSidebarCollapseChanged(true);
+    Check(!x.shell.popup, "collapse must dismiss the sidebar popup");
     x.OnSidebarCollapseChanged(true);
     x.OnSidebarCollapseChanged(false);
     x.shell.fullscreen = true;

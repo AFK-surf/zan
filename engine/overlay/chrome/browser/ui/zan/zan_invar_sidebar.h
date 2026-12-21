@@ -138,7 +138,8 @@ struct WinFlyoutPresentProbeState {
   bool child_currently_visible = false;
   bool hwnd_sync_in_flight = false;
 };
-void SetInvarPopupShortcutTarget(void* native_view, void* browser_hwnd);
+void SetInvarPopupShortcutTarget(void* native_view,
+                                 base::RepeatingCallback<void*()> target);
 void NotifyMemberWindowRaisedPlatform(void* host_hwnd_ptr);
 void RaiseFlyoutAboveSiblingsPlatform(views::NativeViewHost* host);
 WinFlyoutPresentProbeState QueryWinFlyoutPresentStatePlatform(

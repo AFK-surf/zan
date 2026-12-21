@@ -283,10 +283,32 @@ void ZanOverlayWidget::OnSidebarSnapshotUpdated(
 #if BUILDFLAG(IS_WIN)
 void ZanOverlayWidget::SyncPopupShortcutTarget(const base::DictValue& request,
                                                bool open) {
-  auto* browser = open && request.FindDict("popup") ? GetBrowserWidget() : nullptr;
   auto* native_view = OverlayLoader()->native_view()(invar_surface_id_);
-  SetInvarPopupShortcutTarget(native_view,
-                              browser ? views::HWNDForWidget(browser) : nullptr);
+  if (!open || !request.FindDict("popup")) {
+    SetInvarPopupShortcutTarget(native_view, {});
+    return;
+  }
+  // Views rejects accelerators on inactive top-level widgets. Closing the
+  // popup returns activation to the host or its active Profile member.
+  auto target = base::BindRepeating(
+      [](base::WeakPtr<ZanOverlayWidget> self) -> void* {
+        if (!self)
+          return nullptr;
+        const auto revision = self->root_revision_ + 1;
+        if (!self->ClosePopup("dismiss") || !self ||
+            self->root_revision_ != revision)
+          return nullptr;
+        auto* host = self->GetBrowserWidget();
+        if (CanFocusPopupWindowPlatform(host))
+          return views::HWNDForWidget(host);
+        auto* mgr = ZanWindowGroupManager::GetInstance();
+        auto* group = mgr ? mgr->GetGroupForHost(self->browser_) : nullptr;
+        auto* member = group ? group->GetActiveMemberWidget() : nullptr;
+        return CanFocusPopupWindowPlatform(member) ? views::HWNDForWidget(member)
+                                                   : nullptr;
+      },
+      weak_factory_.GetWeakPtr());
+  SetInvarPopupShortcutTarget(native_view, std::move(target));
 }
 #endif
 
