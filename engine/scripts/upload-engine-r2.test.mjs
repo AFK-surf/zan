@@ -8,6 +8,7 @@ import {
   DEFAULT_CACHE_CONTROL,
   NO_CACHE_CONTROL,
   contentTypeFor,
+  findWranglerInPath,
   parseUploadArgs,
   uploadEngineFiles,
   uploadEngineFilesWithWrangler,
@@ -265,4 +266,177 @@ test("uploadEngineFilesWithWrangler strips SENTRY_AUTH_TOKEN from child env whil
   assert.equal("SENTRY_AUTH_TOKEN" in receivedEnvs[0], false);
   assert.equal(receivedEnvs[0].PATH, "/fake/bin:/usr/bin");
   assert.equal(receivedEnvs[0].HOME, "/tmp/test-home");
+});
+
+test("uploadEngineFilesWithWrangler uses a clean temp cwd by default and removes it on success and error", async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "zan-upload-wrangler-cwd-"));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const file = path.join(tmp, "host.tar.gz");
+  const payload = "wrangler-cwd-payload";
+  fs.writeFileSync(file, payload);
+
+  // 1) Normal completion: auto-created temp cwd exists during run and is removed afterward.
+  let okCwd = "";
+  let okCwdExistedDuringRun = false;
+  let uploaded = false;
+  await uploadEngineFilesWithWrangler(
+    {
+      files: [{ localPath: file, r2Key: "0.5.15/host.tar.gz" }],
+      wranglerBin: "/fake/bin/wrangler",
+      bucket: "zan-engine",
+      r2BaseUrl: "https://engine.zan.bz",
+    },
+    {
+      env: { PATH: "/fake/bin:/usr/bin" },
+      run: (_cmd, _args, opts) => {
+        okCwd = opts.cwd;
+        okCwdExistedDuringRun = Boolean(okCwd && fs.existsSync(okCwd));
+        uploaded = true;
+        return "";
+      },
+      fetchImpl: async () => (uploaded ? fakeResponse(200, { "content-length": payload.length }) : fakeResponse(404)),
+      log: () => {},
+    },
+  );
+  assert.ok(okCwd && path.basename(okCwd).startsWith("zan-wrangler-"));
+  assert.equal(okCwdExistedDuringRun, true);
+  assert.equal(fs.existsSync(okCwd), false, "default temp cwd must be cleaned up after success");
+
+  // 2) Failure in run: auto-created temp cwd is still cleaned up in finally.
+  let errCwd = "";
+  let errCwdExistedDuringRun = false;
+  await assert.rejects(
+    uploadEngineFilesWithWrangler(
+      {
+        files: [{ localPath: file, r2Key: "0.5.15/host.tar.gz" }],
+        wranglerBin: "/fake/bin/wrangler",
+        bucket: "zan-engine",
+        r2BaseUrl: "https://engine.zan.bz",
+      },
+      {
+        env: { PATH: "/fake/bin:/usr/bin" },
+        run: (_cmd, _args, opts) => {
+          errCwd = opts.cwd;
+          errCwdExistedDuringRun = Boolean(errCwd && fs.existsSync(errCwd));
+          throw new Error("wrangler network error");
+        },
+        fetchImpl: async () => fakeResponse(404),
+        log: () => {},
+      },
+    ),
+    /wrangler network error/,
+  );
+  assert.ok(errCwd && path.basename(errCwd).startsWith("zan-wrangler-"));
+  assert.equal(errCwdExistedDuringRun, true);
+  assert.equal(fs.existsSync(errCwd), false, "default temp cwd must be cleaned up when run throws");
+
+  // 3) Explicit caller cwd is preserved and not deleted.
+  const explicitCwd = path.join(tmp, "caller-cwd");
+  fs.mkdirSync(explicitCwd, { recursive: true });
+  let seenExplicitCwd = "";
+  let uploadedExplicit = false;
+  await uploadEngineFilesWithWrangler(
+    {
+      files: [{ localPath: file, r2Key: "0.5.15/host-explicit.tar.gz" }],
+      wranglerBin: "/fake/bin/wrangler",
+      bucket: "zan-engine",
+      r2BaseUrl: "https://engine.zan.bz",
+    },
+    {
+      env: { PATH: "/fake/bin:/usr/bin" },
+      cwd: explicitCwd,
+      run: (_cmd, _args, opts) => {
+        seenExplicitCwd = opts.cwd;
+        uploadedExplicit = true;
+        return "";
+      },
+      fetchImpl: async () => (uploadedExplicit ? fakeResponse(200, { "content-length": payload.length }) : fakeResponse(404)),
+      log: () => {},
+    },
+  );
+  assert.equal(seenExplicitCwd, explicitCwd);
+  assert.equal(fs.existsSync(explicitCwd), true, "explicit caller cwd must not be deleted");
+});
+
+test("findWranglerInPath and uploadEngineFilesWithWrangler resolve relative PATH, relative wranglerBin, and relative localPath before switching cwd", async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "zan-upload-rel-"));
+  const origCwd = process.cwd();
+  t.after(() => {
+    process.chdir(origCwd);
+    fs.rmSync(tmp, { recursive: true, force: true });
+  });
+
+  const binDir = path.join(tmp, "bin");
+  const artifactsDir = path.join(tmp, "artifacts");
+  fs.mkdirSync(binDir, { recursive: true });
+  fs.mkdirSync(artifactsDir, { recursive: true });
+  const fakeWrangler = path.join(binDir, "wrangler");
+  fs.writeFileSync(fakeWrangler, "#!/bin/sh\nexit 0\n");
+  fs.chmodSync(fakeWrangler, 0o755);
+  const relPayloadPath = path.join("artifacts", "host.tar.gz");
+  const absPayloadPath = path.join(tmp, relPayloadPath);
+  const payload = "relative-path-payload";
+  fs.writeFileSync(absPayloadPath, payload);
+
+  process.chdir(tmp);
+  const realTmp = fs.realpathSync(tmp);
+
+  // 1) Relative PATH entry -> findWranglerInPath returns absolute path
+  const found = findWranglerInPath({ env: { PATH: `./bin${path.delimiter}/usr/bin` } });
+  assert.equal(path.isAbsolute(found), true);
+  assert.equal(found, path.join(realTmp, "bin", "wrangler"));
+
+  // 2) Relative wranglerBin (with path separator) + relative localPath -> both resolved before switching to tmpCwd
+  let seenCmd = "";
+  let seenFileArg = "";
+  let readableFromChildCwd = false;
+  let uploaded = false;
+  await uploadEngineFilesWithWrangler(
+    {
+      files: [{ localPath: relPayloadPath, r2Key: "0.5.15/host-rel.tar.gz" }],
+      wranglerBin: "./bin/wrangler",
+      bucket: "zan-engine",
+      r2BaseUrl: "https://engine.zan.bz",
+    },
+    {
+      env: { PATH: `./bin${path.delimiter}/usr/bin` },
+      run: (cmd, args, opts) => {
+        seenCmd = cmd;
+        seenFileArg = args[args.indexOf("--file") + 1];
+        readableFromChildCwd = fs.existsSync(path.resolve(opts.cwd, seenFileArg));
+        uploaded = true;
+        return "";
+      },
+      fetchImpl: async () => (uploaded ? fakeResponse(200, { "content-length": payload.length }) : fakeResponse(404)),
+      log: () => {},
+    },
+  );
+  assert.equal(path.isAbsolute(seenCmd), true);
+  assert.equal(seenCmd, path.join(realTmp, "bin", "wrangler"));
+  assert.equal(path.isAbsolute(seenFileArg), true);
+  assert.equal(seenFileArg, path.join(realTmp, "artifacts", "host.tar.gz"));
+  assert.equal(readableFromChildCwd, true);
+
+  // 3) Bare command name ("wrangler") is preserved for PATH lookup
+  let bareCmd = "";
+  let uploadedBare = false;
+  await uploadEngineFilesWithWrangler(
+    {
+      files: [{ localPath: relPayloadPath, r2Key: "0.5.15/host-bare.tar.gz" }],
+      wranglerBin: "wrangler",
+      bucket: "zan-engine",
+      r2BaseUrl: "https://engine.zan.bz",
+    },
+    {
+      env: { PATH: `/usr/bin` },
+      run: (cmd) => {
+        bareCmd = cmd;
+        uploadedBare = true;
+        return "";
+      },
+      fetchImpl: async () => (uploadedBare ? fakeResponse(200, { "content-length": payload.length }) : fakeResponse(404)),
+      log: () => {},
+    },
+  );
+  assert.equal(bareCmd, "wrangler");
 });

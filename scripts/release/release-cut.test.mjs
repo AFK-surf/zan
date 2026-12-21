@@ -877,9 +877,10 @@ describe("release-cut cut-hosts", () => {
       // 3) Happy path with wrangler fallback: HEAD 404 before put -> wrangler put -> HEAD 200 + content-length after put.
       const outDir2 = path.join(fx.tmp, "out-wrangler");
       const wranglerCalls = [];
+      const wranglerCwds = [];
       const r2State = new Map();
       const macDeltaRel = `0.5.14-m${CHROMIUM_VERSION}/deltas/darwin-arm64-from-0.5.13.zdelta`;
-      const runWranglerOk = makeGitRunner(fx, (cmd, args) => {
+      const runWranglerOk = makeGitRunner(fx, (cmd, args, opts) => {
         if (cmd === "gh" && args[1] === "graphql") return graphqlPrsResponse([]);
         if (cmd === "gh" && args[0] === "api" && args.includes("POST") && args.some((a) => a.includes("/actions/variables"))) return "";
         if (cmd === "gh" && args[0] === "variable") return "";
@@ -901,6 +902,7 @@ describe("release-cut cut-hosts", () => {
         }
         if (cmd === "/fake/bin/wrangler") {
           wranglerCalls.push([cmd, ...args]);
+          wranglerCwds.push({ cwd: opts?.cwd, existed: Boolean(opts?.cwd && fs.existsSync(opts.cwd)) });
           const key = args[3].slice("zan-engine/".length);
           const localFile = args[args.indexOf("--file") + 1];
           r2State.set(`https://engine.zan.bz/${key}`, fs.statSync(localFile).size);
@@ -935,6 +937,13 @@ describe("release-cut cut-hosts", () => {
       });
       assert.equal(res.r2UploadMethod, "wrangler");
       assert.equal(wranglerCalls.length, 2);
+      assert.equal(wranglerCwds.length, 2);
+      for (const rec of wranglerCwds) {
+        assert.ok(rec.cwd, "wrangler upload must pass a clean cwd");
+        assert.notEqual(path.resolve(rec.cwd), path.resolve(fx.repo), "wrangler cwd must not be the git repo");
+        assert.equal(rec.existed, true, "wrangler temp cwd must exist during execution");
+        assert.equal(fs.existsSync(rec.cwd), false, "wrangler temp cwd must be removed after upload");
+      }
       assert.ok(wranglerCalls[0].includes("--remote"));
       assert.equal(wranglerCalls[0][wranglerCalls[0].indexOf("--content-type") + 1], "application/gzip");
       assert.equal(wranglerCalls[0][wranglerCalls[0].indexOf("--cache-control") + 1], "public, max-age=31536000, immutable");
@@ -1165,6 +1174,98 @@ describe("release-cut cut-hosts", () => {
         assert.equal(wranglerEnvs.length, 1);
         assert.equal("SENTRY_AUTH_TOKEN" in wranglerEnvs[0], false, `${label}: SENTRY_AUTH_TOKEN must be stripped from wrangler env`);
         assert.equal(wranglerEnvs[0].HOME, "/tmp/test-home");
+      }
+    } finally {
+      fx.cleanup();
+    }
+  });
+
+  it("discoverBaselines follows symlinks to regular files and skips dangling or directory symlinks", () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "zan-baselines-symlink-"));
+    try {
+      const store = path.join(tmp, "store");
+      const baselineDir = path.join(tmp, "baselines");
+      const subDir = path.join(store, "subdir");
+      fs.mkdirSync(store, { recursive: true });
+      fs.mkdirSync(baselineDir, { recursive: true });
+      fs.mkdirSync(subDir, { recursive: true });
+
+      const macName = `zan-engine-0.5.14-m${CHROMIUM_VERSION}-darwin-arm64.tar.gz`;
+      const winName = `zan-engine-0.5.14-m${CHROMIUM_VERSION}-win32-x64.zip`;
+      const danglingName = `zan-engine-0.5.13-m${CHROMIUM_VERSION}-darwin-arm64.tar.gz`;
+      const dirLinkName = `zan-engine-0.5.12-m${CHROMIUM_VERSION}-darwin-arm64.tar.gz`;
+
+      const macTarget = path.join(store, macName);
+      const winTarget = path.join(store, winName);
+      fs.writeFileSync(macTarget, "mac-baseline-bytes");
+      fs.writeFileSync(winTarget, "win-baseline-bytes");
+
+      fs.symlinkSync(macTarget, path.join(baselineDir, macName));
+      fs.symlinkSync(winTarget, path.join(baselineDir, winName));
+      fs.symlinkSync(path.join(store, "missing-target.tar.gz"), path.join(baselineDir, danglingName));
+      fs.symlinkSync(subDir, path.join(baselineDir, dirLinkName));
+
+      const found = discoverBaselines(baselineDir);
+      assert.deepEqual(
+        found["darwin-arm64"].map((x) => x.engineVersion),
+        [`0.5.14-m${CHROMIUM_VERSION}`],
+      );
+      assert.equal(found["darwin-arm64"][0].path, path.join(baselineDir, macName));
+      assert.deepEqual(
+        found["win32-x64"].map((x) => x.engineVersion),
+        [`0.5.14-m${CHROMIUM_VERSION}`],
+      );
+      assert.equal(found["win32-x64"][0].path, path.join(baselineDir, winName));
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("rejects reused promoted or staged snippets with missing, zero, or non-integer size on main artifact or delta", async () => {
+    const fx = createFixtureRepo({ driftMode: "both" });
+    try {
+      const cases = [
+        { label: "promoted-missing-main-size", staged: false, mutate: (s) => { delete s.size; } },
+        { label: "promoted-zero-main-size", staged: false, mutate: (s) => { s.size = 0; } },
+        { label: "promoted-negative-delta-size", staged: false, mutate: (s) => { s.deltas = [{ url: `0.5.14-m${CHROMIUM_VERSION}/deltas/darwin-arm64-from-0.5.13.zdelta`, sha256: SHA_MAC_1, size: -1 }]; } },
+        { label: "staged-missing-delta-size", staged: true, mutate: (s) => { s.deltas = [{ url: `0.5.14-m${CHROMIUM_VERSION}/deltas/darwin-arm64-from-0.5.13.zdelta`, sha256: SHA_MAC_1 }]; } },
+        { label: "staged-float-main-size", staged: true, mutate: (s) => { s.size = 12.5; } },
+      ];
+
+      for (const tc of cases) {
+        const outDir = path.join(fx.tmp, `out-bad-size-${tc.label}`);
+        const snip = makeSnippet(fx.repo, fx.headSha, "darwin-arm64", "0.5.14", SHA_MAC_2, TREE_MAC);
+        tc.mutate(snip);
+        if (tc.staged) {
+          const stageDir = path.join(outDir, ".staging", "mac-0.5.14-100");
+          fs.mkdirSync(stageDir, { recursive: true });
+          fs.writeFileSync(path.join(stageDir, "darwin-arm64.manifest.json"), JSON.stringify(snip));
+        } else {
+          fs.mkdirSync(outDir, { recursive: true });
+          fs.writeFileSync(path.join(outDir, "0.5.14-darwin-arm64.manifest.json"), JSON.stringify(snip));
+        }
+
+        let headCalls = 0;
+        const run = makeGitRunner(fx, (cmd, args) => {
+          if (cmd === "gh" && args[1] === "graphql") return graphqlPrsResponse([]);
+          if (cmd === "gh" && args[0] === "api" && args.includes("POST") && args.some((a) => a.includes("/actions/variables"))) return "";
+          if (cmd === "gh" && args[0] === "variable") return "";
+          const auth = gcloudAuthHandler("operator@example.com")(cmd, args);
+          if (auth !== null) return auth;
+          throw new Error(`Should not build or upload on invalid snippet size (${tc.label}): ${cmd} ${args.join(" ")}`);
+        });
+
+        await assert.rejects(
+          () => runCutHosts({ repo: fx.repo, version: "0.5.14", outDir }, {
+            run,
+            getFreeBytes: plentyDisk,
+            env: validEnv,
+            fetchImpl: async () => { headCalls++; return head200(); },
+          }),
+          /missing positive integer size/,
+          tc.label,
+        );
+        assert.equal(headCalls, 0, `${tc.label}: must fail closed before HEAD verification`);
       }
     } finally {
       fx.cleanup();

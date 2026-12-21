@@ -9,6 +9,7 @@ import test from "node:test";
 import {
   LOCK_BUSY_EXIT_CODE,
   ensureMacHost,
+  findInPath,
   materializeHostFromTarball,
   parseEnsureArgs,
   probeRemoteBuildJson,
@@ -808,14 +809,24 @@ test("wrangler fallback passes --content-type and --cache-control for immutable 
     existsSync: () => false,
   });
   const wranglerCalls = [];
+  const wranglerRunOpts = [];
   const res = await ensureMacHost(opts, {
     computeKey: () => FAKE_KEY_INFO,
     fetchImpl: async () => ({ ok: false, status: 404 }),
-    env: { PATH: `/opt/wrangler${path.delimiter}${process.env.PATH || "/usr/bin:/bin"}` },
+    env: {
+      PATH: `/opt/wrangler${path.delimiter}${process.env.PATH || "/usr/bin:/bin"}`,
+      HOME: "/tmp/test-home",
+      SENTRY_AUTH_TOKEN: "dummy-sentry-token",
+    },
     existsSync: (p) => p === "/opt/wrangler/wrangler" || fs.existsSync(p),
     run: (cmd, args, runOpts) => {
       if (cmd === "/opt/wrangler/wrangler") {
         wranglerCalls.push(args);
+        wranglerRunOpts.push({
+          cwd: runOpts?.cwd,
+          cwdExisted: Boolean(runOpts?.cwd && fs.existsSync(runOpts.cwd)),
+          env: runOpts?.env,
+        });
         return "";
       }
       return execFileSync(cmd, args, runOpts);
@@ -829,6 +840,98 @@ test("wrangler fallback passes --content-type and --cache-control for immutable 
   assert.equal(wranglerCalls[1][wranglerCalls[1].indexOf("--cache-control") + 1], DEFAULT_CACHE_CONTROL);
   assert.equal(wranglerCalls[2][wranglerCalls[2].indexOf("--content-type") + 1], "application/json");
   assert.equal(wranglerCalls[2][wranglerCalls[2].indexOf("--cache-control") + 1], NO_CACHE_CONTROL);
+  assert.equal(wranglerRunOpts.length, 3);
+  for (const rec of wranglerRunOpts) {
+    assert.ok(rec.cwd && path.basename(rec.cwd).startsWith("zan-wrangler-"));
+    assert.notEqual(path.resolve(rec.cwd), path.resolve(opts.repoDir), "wrangler cwd must not be the repo dir");
+    assert.equal(rec.cwdExisted, true);
+    assert.equal(fs.existsSync(rec.cwd), false, "wrangler temp cwd must be cleaned up after upload");
+    assert.equal("SENTRY_AUTH_TOKEN" in rec.env, false, "SENTRY_AUTH_TOKEN must be stripped from wrangler env");
+    assert.equal(rec.env.HOME, "/tmp/test-home");
+  }
+
+  // Verify temp cwd is also cleaned up when wrangler throws
+  let failedCwd = "";
+  await assert.rejects(
+    ensureMacHost(opts, {
+      computeKey: () => FAKE_KEY_INFO,
+      fetchImpl: async () => ({ ok: false, status: 404 }),
+      env: {
+        PATH: `/opt/wrangler${path.delimiter}${process.env.PATH || "/usr/bin:/bin"}`,
+        SENTRY_AUTH_TOKEN: "dummy-sentry-token",
+      },
+      existsSync: (p) => p === "/opt/wrangler/wrangler" || fs.existsSync(p),
+      run: (cmd, args, runOpts) => {
+        if (cmd === "/opt/wrangler/wrangler") {
+          failedCwd = runOpts?.cwd || "";
+          assert.equal(fs.existsSync(failedCwd), true);
+          throw new Error("wrangler put failed");
+        }
+        return execFileSync(cmd, args, runOpts);
+      },
+    }),
+    /wrangler put failed/,
+  );
+  assert.ok(failedCwd && path.basename(failedCwd).startsWith("zan-wrangler-"));
+  assert.equal(fs.existsSync(failedCwd), false, "wrangler temp cwd must be cleaned up on error");
+
+  // Verify relative PATH (./bin) and relative TMPDIR resolve wranglerBin and --file to absolute paths readable from tmpCwd
+  const relRoot = fs.mkdtempSync(path.join(os.tmpdir(), "zan-ensure-rel-"));
+  const origCwd = process.cwd();
+  const origTmpdir = process.env.TMPDIR;
+  try {
+    const relBinDir = path.join(relRoot, "bin");
+    fs.mkdirSync(relBinDir, { recursive: true });
+    const relWrangler = path.join(relBinDir, "wrangler");
+    fs.writeFileSync(relWrangler, "#!/bin/sh\nexit 0\n");
+    fs.chmodSync(relWrangler, 0o755);
+
+    process.chdir(relRoot);
+    const realRelRoot = fs.realpathSync(relRoot);
+    const foundWrangler = findInPath("wrangler", { env: { PATH: `./bin${path.delimiter}/usr/bin` } });
+    assert.equal(path.isAbsolute(foundWrangler), true);
+    assert.equal(foundWrangler, path.join(realRelRoot, "bin", "wrangler"));
+
+    process.env.TMPDIR = ".";
+    const relCalls = [];
+    const relRes = await ensureMacHost(opts, {
+      computeKey: () => FAKE_KEY_INFO,
+      fetchImpl: async () => ({ ok: false, status: 404 }),
+      env: {
+        PATH: `./bin${path.delimiter}${process.env.PATH || "/usr/bin:/bin"}`,
+        SENTRY_AUTH_TOKEN: "dummy-sentry-token",
+      },
+      existsSync: fs.existsSync,
+      run: (cmd, args, runOpts) => {
+        if (cmd === foundWrangler) {
+          const fileArg = args[args.indexOf("--file") + 1];
+          relCalls.push({
+            cmd,
+            fileArg,
+            cwd: runOpts?.cwd,
+            readableFromChildCwd: fs.existsSync(path.resolve(runOpts.cwd, fileArg)),
+          });
+          return "";
+        }
+        return execFileSync(cmd, args, runOpts);
+      },
+    });
+    assert.equal(relRes.uploadMethod, "wrangler");
+    assert.equal(relCalls.length, 3);
+    for (const c of relCalls) {
+      assert.equal(path.isAbsolute(c.cmd), true);
+      assert.equal(c.cmd, path.join(realRelRoot, "bin", "wrangler"));
+      assert.equal(path.isAbsolute(c.fileArg), true);
+      assert.equal(path.isAbsolute(c.cwd), true);
+      assert.equal(c.readableFromChildCwd, true);
+      assert.equal(fs.existsSync(c.cwd), false);
+    }
+  } finally {
+    process.chdir(origCwd);
+    if (origTmpdir === undefined) delete process.env.TMPDIR;
+    else process.env.TMPDIR = origTmpdir;
+    fs.rmSync(relRoot, { recursive: true, force: true });
+  }
 
   // Also verify probeRemoteBuildJson state discrimination and cb= cache-busting directly
   let probedUrl = "";

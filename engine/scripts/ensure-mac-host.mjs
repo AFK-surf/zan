@@ -36,11 +36,11 @@ function expandHome(p, homeDir) {
 
 export function findInPath(cmd, { env = process.env, existsSync = fs.existsSync } = {}) {
   if (!cmd) return "";
-  if (cmd.includes(path.sep) || cmd.includes("/")) return existsSync(cmd) ? cmd : "";
+  if (cmd.includes(path.sep) || cmd.includes("/")) return existsSync(cmd) ? path.resolve(cmd) : "";
   for (const dir of (env.PATH || "").split(path.delimiter)) {
     if (!dir) continue;
     const full = path.join(dir, cmd);
-    if (existsSync(full)) return full;
+    if (existsSync(full)) return path.resolve(full);
   }
   return "";
 }
@@ -388,27 +388,36 @@ function uploadDevArtifacts(opts, fileSpecs, { env = process.env, run, existsSyn
   const wranglerBin = findInPath("wrangler", { env, existsSync });
   if (wranglerBin) {
     const bucket = (env.ZAN_ENGINE_R2_BUCKET || DEFAULT_R2_BUCKET).trim();
-    for (const { localPath, r2Key, mutable } of fileSpecs) {
-      run(
-        wranglerBin,
-        [
-          "r2",
-          "object",
-          "put",
-          `${bucket}/${r2Key}`,
-          "--file",
-          localPath,
-          "--remote",
-          "--content-type",
-          contentTypeFor(r2Key),
-          "--cache-control",
-          mutable ? NO_CACHE_CONTROL : DEFAULT_CACHE_CONTROL,
-        ],
-        {
-          stdio: "inherit",
-          env,
-        },
-      );
+    const resolvedSpecs = fileSpecs.map((spec) => ({ ...spec, localPath: path.resolve(spec.localPath) }));
+    const childEnv = { ...env };
+    delete childEnv.SENTRY_AUTH_TOKEN;
+    const tmpCwd = fs.mkdtempSync(path.join(path.resolve(os.tmpdir()), "zan-wrangler-"));
+    try {
+      for (const { localPath, r2Key, mutable } of resolvedSpecs) {
+        run(
+          wranglerBin,
+          [
+            "r2",
+            "object",
+            "put",
+            `${bucket}/${r2Key}`,
+            "--file",
+            localPath,
+            "--remote",
+            "--content-type",
+            contentTypeFor(r2Key),
+            "--cache-control",
+            mutable ? NO_CACHE_CONTROL : DEFAULT_CACHE_CONTROL,
+          ],
+          {
+            stdio: "inherit",
+            cwd: tmpCwd,
+            env: childEnv,
+          },
+        );
+      }
+    } finally {
+      fs.rmSync(tmpCwd, { recursive: true, force: true });
     }
     return "wrangler";
   }

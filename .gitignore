@@ -2,6 +2,7 @@
 Thumbs.db
 .cache/
 .engine/
+.wrangler/
 dist/
 out/
 build/
