@@ -45,6 +45,56 @@ class TestUrlManifestAndParams(unittest.TestCase):
         self.assertFalse(drill.validate_live_feed_preflight(parsed, "0.5.11", "0.5.13", allow_full_fallback=False)["ok"])
         self.assertTrue(drill.validate_live_feed_preflight(parsed, "0.5.11", "0.5.13", allow_full_fallback=True)["ok"])
 
+    def test_adr011_live_feed_preflight_and_cli_defaults(self) -> None:
+        manifest = {
+            "version": "0.5.15",
+            "winInstallLayout": "machine-application-v1",
+            "rolloutPercent": 100,
+            "platforms": {
+                "win32-x64": {
+                    "installer": {
+                        "url": "releases/0.5.15/Zan-Setup-0.5.15-win32-x64.exe",
+                        "sha256": "020f1175c924cf3cf40a958bb0dc64896e8ebeffec2ff116266ac12e60886597",
+                        "size": 173827576,
+                    }
+                }
+            },
+        }
+        # ADR-011 0.5.14 -> 0.5.15 has no Windows delta and must pass preflight without --allow-full-fallback
+        res = drill.validate_live_feed_preflight(manifest, "0.5.14", "0.5.15", allow_full_fallback=False)
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(res["winInstallLayout"], drill.WIN_LAYOUT_APP_V1)
+        self.assertIsNone(res["matchingDelta"])
+        self.assertEqual(res["installerSha256"], "020f1175c924cf3cf40a958bb0dc64896e8ebeffec2ff116266ac12e60886597")
+
+        # Missing installer.sha256, invalid installer.url, bool or !=100 rolloutPercent,
+        # non-increasing version, and unknown winInstallLayout must fail
+        no_sha = json.loads(json.dumps(manifest))
+        del no_sha["platforms"]["win32-x64"]["installer"]["sha256"]
+        self.assertFalse(drill.validate_live_feed_preflight(no_sha, "0.5.14", "0.5.15")["ok"])
+        for bad_url in ("", "http://evil.example/a.exe", "file:///C:/a.exe", "../escape.exe", "/abs/a.exe", "releases/0.5.15/a.exe?x=1"):
+            m_url = json.loads(json.dumps(manifest))
+            m_url["platforms"]["win32-x64"]["installer"]["url"] = bad_url
+            self.assertFalse(drill.validate_live_feed_preflight(m_url, "0.5.14", "0.5.15")["ok"], bad_url)
+        for good_url in ("https://zan.bz/r/releases/0.5.15/Zan-Setup-0.5.15-win32-x64.exe", "http://127.0.0.1:8080/setup.exe"):
+            m_url = json.loads(json.dumps(manifest))
+            m_url["platforms"]["win32-x64"]["installer"]["url"] = good_url
+            self.assertTrue(drill.validate_live_feed_preflight(m_url, "0.5.14", "0.5.15")["ok"], good_url)
+
+        self.assertFalse(drill.validate_live_feed_preflight(dict(manifest, rolloutPercent=True), "0.5.14", "0.5.15")["ok"])
+        self.assertFalse(drill.validate_live_feed_preflight(dict(manifest, rolloutPercent=101), "0.5.14", "0.5.15")["ok"])
+        self.assertFalse(drill.validate_live_feed_preflight(manifest, "0.5.15", "0.5.15")["ok"])
+        self.assertFalse(drill.validate_live_feed_preflight(manifest, "0.5.16", "0.5.15")["ok"])
+        unknown_layout = dict(manifest, winInstallLayout="machine-future-v3")
+        self.assertFalse(drill.validate_live_feed_preflight(unknown_layout, "0.5.14", "0.5.15", allow_full_fallback=True)["ok"])
+        with self.assertRaises(ValueError):
+            drill.detect_target_win_layout(unknown_layout)
+        self.assertEqual(drill.detect_target_win_layout({}), drill.WIN_LAYOUT_VERSIONED_V2)
+        self.assertEqual(drill.detect_target_win_layout({"winInstallLayout": ""}), drill.WIN_LAYOUT_VERSIONED_V2)
+
+        args = drill.parse_args([])
+        self.assertEqual((args.base_version, args.target_version), ("0.5.14", "0.5.15"))
+
 
 class TestLayoutServiceAndFallback(unittest.TestCase):
     def _write_app(self, root: Path, app_dir: str, version: str, *, chrome: bool = True, shell_dll: bool = True) -> None:
@@ -161,6 +211,153 @@ class TestLayoutServiceAndFallback(unittest.TestCase):
         self.assertEqual(ok["behavior"], "safe_downgrade_refused")
         self.assertFalse(drill.classify_downgrade_result(0, "0.5.13", "0.5.12", "app-0.5.12", "0.5.12")["ok"])
 
+        ok_adr011 = drill.classify_downgrade_result(17, "0.5.15", "0.5.15", "Application", "0.5.15", expected_app_dir="Application")
+        self.assertTrue(ok_adr011["ok"], ok_adr011)
+        self.assertFalse(drill.classify_downgrade_result(17, "0.5.15", "0.5.15", "app-0.5.14", "0.5.15", expected_app_dir="Application")["ok"])
+
+    def test_adr011_layout_retirement_integration_and_uninstall(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self._write_app(root, "Application", "0.5.15")
+            self._write_root_bins(root)
+            (root / ".zan-installed").write_text("zan=0.5.15\r\nlayout=machine-application-v1\r\n", encoding="utf-8")
+
+            # Clean idle migration (no app-0.5.14, no owned=, strict resolves to Application)
+            ok = drill.validate_adr011_layout(root, "0.5.15", "0.5.15", require_shell_dll=True)
+            self.assertTrue(ok["ok"], ok)
+            self.assertEqual(drill.resolve_expected_active_app(root, strict_current=True), "Application")
+
+            # Unexpected residual app-0.5.14 rejected unless explicitly allowed & tracked in owned=
+            self._write_app(root, "app-0.5.14", "0.5.14")
+            self.assertFalse(drill.validate_adr011_layout(root, "0.5.15", "0.5.15")["ok"])
+            self.assertFalse(drill.validate_adr011_layout(root, "0.5.15", "0.5.15", allowed_busy_legacy_apps=("app-0.5.14",))["ok"])
+            (root / ".zan-installed").write_text(
+                "zan=0.5.15\r\nlayout=machine-application-v1\r\nowned=app-0.5.14\r\n", encoding="utf-8"
+            )
+            self.assertTrue(drill.validate_adr011_layout(root, "0.5.15", "0.5.15", allowed_busy_legacy_apps=("app-0.5.14",))["ok"])
+            # Removing busy dir without clearing owned= fails stale check
+            for f in (root / "app-0.5.14").iterdir():
+                f.unlink()
+            (root / "app-0.5.14").rmdir()
+            self.assertFalse(drill.validate_adr011_layout(root, "0.5.15", "0.5.15")["ok"])
+            (root / ".zan-installed").write_text("zan=0.5.15\r\nlayout=machine-application-v1\r\n", encoding="utf-8")
+
+            # Residual Application.old*, Application.staging*, APP-* (case-insensitive), or missing zan_invar_shell.dll rejected
+            for bad_dir in ("Application.old", "Application.old1", "Application.staging.2", "APP-0.5.14"):
+                (root / bad_dir).mkdir()
+                self.assertFalse(drill.validate_adr011_layout(root, "0.5.15", "0.5.15")["ok"], bad_dir)
+                (root / bad_dir).rmdir()
+            (root / "Application" / "zan_invar_shell.dll").unlink()
+            self.assertFalse(drill.validate_adr011_layout(root, "0.5.15", "0.5.15", require_shell_dll=True)["ok"])
+
+            # ProgramData/Zan/Updater stage-*/apply-* detection preserves watermark.json
+            upd_data = root / "Updater"
+            upd_data.mkdir()
+            (upd_data / "watermark.json").write_text(json.dumps({"highWaterVersion": "0.5.15"}), encoding="utf-8")
+            self.assertEqual(drill._list_residual_updater_stages(upd_data), [])
+            (upd_data / "stage-abc").mkdir()
+            (upd_data / "apply-123").mkdir()
+            self.assertEqual(drill._list_residual_updater_stages(upd_data), ["apply-123", "stage-abc"])
+
+        # Retirement assertions (including empty-string UpdateInboxName, schtasks rc=5 / Access Denied, and updater stages)
+        self.assertTrue(drill.validate_adr011_retirement(service_query_rc=1060, task_query_rc=1, update_inbox_reg_value=None, residual_inbox_dirs=[])["ok"])
+        self.assertFalse(drill.validate_adr011_retirement(service_query_rc=0, task_query_rc=1, update_inbox_reg_value=None, residual_inbox_dirs=[])["ok"])
+        self.assertFalse(drill.validate_adr011_retirement(service_query_rc=1060, task_query_rc=0, update_inbox_reg_value=None, residual_inbox_dirs=[])["ok"])
+        self.assertFalse(drill.validate_adr011_retirement(service_query_rc=1060, task_query_rc=5, update_inbox_reg_value=None, residual_inbox_dirs=[])["ok"])
+        self.assertFalse(drill.validate_adr011_retirement(service_query_rc=1060, task_query_rc=1, task_query_stderr="ERROR: Access is denied.", update_inbox_reg_value=None, residual_inbox_dirs=[])["ok"])
+        self.assertFalse(drill.validate_adr011_retirement(service_query_rc=1060, task_query_rc=1, update_inbox_reg_value="", residual_inbox_dirs=[])["ok"])
+        self.assertFalse(drill.validate_adr011_retirement(service_query_rc=1060, task_query_rc=1, update_inbox_reg_value="ZanUpdateInbox-abc", residual_inbox_dirs=[])["ok"])
+        self.assertFalse(drill.validate_adr011_retirement(service_query_rc=1060, task_query_rc=1, update_inbox_reg_value=None, residual_inbox_dirs=["ZanUpdateInbox-abc"])["ok"])
+        self.assertFalse(drill.validate_adr011_retirement(service_query_rc=1060, task_query_rc=1, update_inbox_reg_value=None, residual_inbox_dirs=[], residual_updater_stages=["stage-abc"])["ok"])
+
+        # Windows registry & shortcut integration assertions (including empty-string UpdateInboxName rejection)
+        pf_zan = Path(r"C:\Program Files\Zan")
+        good_reg = {
+            "DisplayVersion": "0.5.15",
+            "InstallLocation": r"C:\Program Files\Zan",
+            "UpdateInboxName": None,
+            "StartMenuInternetCommand": r'"C:\Program Files\Zan\ZanLauncher.exe"',
+            "ZanHTMLCommand": r'"C:\Program Files\Zan\ZanLauncher.exe" --single-argument %1',
+            "RegisteredApplicationsZan": r"Software\Clients\StartMenuInternet\Zan\Capabilities",
+        }
+        good_lnk = {
+            "startMenuZan": r"C:\Program Files\Zan\ZanLauncher.exe",
+            "desktopZan": r"C:\Program Files\Zan\ZanLauncher.exe",
+            "startMenuUninstall": r"C:\Program Files\Zan\Uninstall.exe",
+        }
+        self.assertTrue(drill.validate_windows_integration(pf_zan, "0.5.15", good_reg, good_lnk)["ok"])
+        self.assertFalse(drill.validate_windows_integration(pf_zan, "0.5.15", {**good_reg, "UpdateInboxName": ""}, good_lnk)["ok"])
+        self.assertFalse(drill.validate_windows_integration(pf_zan, "0.5.15", {**good_reg, "UpdateInboxName": "ZanUpdateInbox-1"}, good_lnk)["ok"])
+        self.assertFalse(drill.validate_windows_integration(pf_zan, "0.5.15", good_reg, {**good_lnk, "desktopZan": r"C:\Program Files\Zan\app-0.5.14\chrome.exe"})["ok"])
+
+        # Silent uninstall zero-residue assertions
+        self.assertTrue(drill.validate_uninstall_zero_residue(
+            install_root_exists=False, service_query_rc=1060, task_query_rc=1,
+            residual_reg_keys=[], residual_shortcuts=[], residual_inbox_dirs=[], profile_intact=True,
+        )["ok"])
+        self.assertFalse(drill.validate_uninstall_zero_residue(
+            install_root_exists=True, service_query_rc=1060, task_query_rc=1,
+            residual_reg_keys=[], residual_shortcuts=[], residual_inbox_dirs=[], profile_intact=True,
+        )["ok"])
+        self.assertFalse(drill.validate_uninstall_zero_residue(
+            install_root_exists=False, service_query_rc=1060, task_query_rc=5,
+            residual_reg_keys=[], residual_shortcuts=[], residual_inbox_dirs=[], profile_intact=True,
+        )["ok"])
+        self.assertFalse(drill.validate_uninstall_zero_residue(
+            install_root_exists=False, service_query_rc=1060, task_query_rc=1,
+            residual_reg_keys=[], residual_shortcuts=[], residual_inbox_dirs=[], profile_intact=False,
+        )["ok"])
+
+    def test_wait_for_service_removal_rejects_failures_and_watermark_mismatch(self) -> None:
+        class FakeProc:
+            def __init__(self, rc: int, out: str = "", err: str = ""):
+                self.returncode, self.stdout, self.stderr = rc, out, err
+
+        stopped_ok = FakeProc(0, "STATE : 1  STOPPED\nWIN32_EXIT_CODE : 0  (0x0)\nSERVICE_EXIT_CODE : 0  (0x0)\n")
+        stopped_err = FakeProc(0, "STATE : 1  STOPPED\nWIN32_EXIT_CODE : 1066  (0x42a)\nSERVICE_EXIT_CODE : 1  (0x1)\n")
+        gone = FakeProc(1060, "", "FAILED 1060")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            inst, wm = root / "Zan", root / "watermark.json"
+            inst.mkdir()
+            wm.write_text(json.dumps({"highWaterVersion": "0.5.15"}), encoding="utf-8")
+
+            # Happy path: STOPPED (0, 0) -> 1060 with matching watermark
+            seq = iter([stopped_ok, gone])
+            res = drill._wait_for_service_removal(inst, target_version="0.5.15", watermark_path=wm, runner=lambda *a, **kw: next(seq), sleep_fn=lambda _s: None)
+            self.assertTrue(res["scmRemoved"])
+            self.assertEqual(res["watermarkVersion"], "0.5.15")
+
+            # 1. STOPPED with WIN32_EXIT_CODE=1066 / SERVICE_EXIT_CODE=1 -> 1060 must fail
+            seq = iter([stopped_err, gone])
+            with self.assertRaises(RuntimeError):
+                drill._wait_for_service_removal(inst, target_version="0.5.15", watermark_path=wm, runner=lambda *a, **kw: next(seq), sleep_fn=lambda _s: None)
+
+            # 2. Initial updater-status.json == error -> 1060 (unchanged from pre_status_raw) must fail
+            err_json = json.dumps({"state": "error", "message": "stale error"})
+            (inst / "updater-status.json").write_text(err_json, encoding="utf-8")
+            with self.assertRaises(RuntimeError):
+                drill._wait_for_service_removal(inst, target_version="0.5.15", watermark_path=wm, pre_status_raw=err_json, runner=lambda *a, **kw: gone, sleep_fn=lambda _s: None)
+
+            # 3. updater-status.json written with error between trigger and 1060 must fail
+            (inst / "updater-status.json").write_text(json.dumps({"state": "up_to_date"}), encoding="utf-8")
+            pre = (inst / "updater-status.json").read_text(encoding="utf-8")
+            def write_err_then_gone(*_a, **_kw):
+                (inst / "updater-status.json").write_text(json.dumps({"state": "error", "message": "apply failed"}), encoding="utf-8")
+                return gone
+            with self.assertRaises(RuntimeError):
+                drill._wait_for_service_removal(inst, target_version="0.5.15", watermark_path=wm, pre_status_raw=pre, runner=write_err_then_gone, sleep_fn=lambda _s: None)
+            (inst / "updater-status.json").unlink()
+
+            # 4. watermark.json missing or wrong highWaterVersion must fail
+            wm.write_text(json.dumps({"highWaterVersion": "0.5.14"}), encoding="utf-8")
+            with self.assertRaises(RuntimeError):
+                drill._wait_for_service_removal(inst, target_version="0.5.15", watermark_path=wm, runner=lambda *a, **kw: gone, sleep_fn=lambda _s: None)
+            wm.unlink()
+            with self.assertRaises(RuntimeError):
+                drill._wait_for_service_removal(inst, target_version="0.5.15", watermark_path=wm, runner=lambda *a, **kw: gone, sleep_fn=lambda _s: None)
+
 
 class TestPersistenceAndReport(unittest.TestCase):
     def test_seed_read_and_compare_persistence(self) -> None:
@@ -192,6 +389,28 @@ class TestPersistenceAndReport(unittest.TestCase):
             self.assertFalse(bad_diff["ok"])
             self.assertEqual(len(bad_diff["mismatches"]), 2)
 
+            # Login Data sentinel seeding, reading, and mismatch detection
+            login_db = profile / "Default" / "Login Data"
+            lconn = sqlite3.connect(str(login_db))
+            lconn.execute("CREATE TABLE meta (key LONGVARCHAR NOT NULL UNIQUE PRIMARY KEY, value LONGVARCHAR)")
+            lconn.execute("CREATE TABLE logins (id INTEGER PRIMARY KEY, origin_url VARCHAR NOT NULL)")
+            lconn.commit()
+            lconn.close()
+            drill.seed_login_data_sentinel(profile, "login_nonce_123")
+            disk_with_login = drill.read_disk_persistence(profile, url, name, url)
+            self.assertTrue(disk_with_login["loginDataPresent"])
+            self.assertEqual(disk_with_login["loginDataSentinel"], "login_nonce_123")
+            base_login = {"httpCookie": "h1", "jsCookie": "j1", "localStorage": "l1", "indexedDb": "i1", **disk_with_login}
+            self.assertTrue(drill.compare_persistence_snapshots(base_login, dict(base_login))["ok"])
+            self.assertFalse(drill.compare_persistence_snapshots(base_login, dict(base_login, loginDataSentinel="wrong"))["ok"])
+            self.assertFalse(drill.compare_persistence_snapshots(base_login, dict(base_login, loginDataPresent=False))["ok"])
+
+            # Profile intact check verifies real sentinel files, not just an empty directory
+            self.assertTrue(drill.is_profile_intact(profile, expected_login_sentinel="login_nonce_123"))
+            self.assertFalse(drill.is_profile_intact(profile, expected_login_sentinel="wrong"))
+            with tempfile.TemporaryDirectory() as empty_tmp:
+                self.assertFalse(drill.is_profile_intact(Path(empty_tmp)))
+
     def test_report_schema_and_ws_roundtrip(self) -> None:
         ok_path = {"passed": True, "persistencePassed": True}
         rep = drill.build_report(
@@ -201,6 +420,15 @@ class TestPersistenceAndReport(unittest.TestCase):
         self.assertTrue(rep["overallPassed"])
         self.assertEqual(rep["packageSourceUrl"], "https://zan.bz/r")
         self.assertEqual(rep["serviceFeedUrls"], list(drill.ALLOWED_FEED_BASE_URLS))
+        adr011_rep = drill.build_report(
+            legacy_version="0.5.11", base_version="0.5.14", target_version="0.5.15",
+            package_source_url="https://zan.bz/r", path1=ok_path, path2=ok_path, path3=ok_path,
+            target_layout=drill.WIN_LAYOUT_APP_V1,
+        )
+        self.assertTrue(adr011_rep["overallPassed"])
+        self.assertEqual(adr011_rep["targetLayout"], drill.WIN_LAYOUT_APP_V1)
+        self.assertIn("path2_adr011_upgrade_handoff", adr011_rep["paths"])
+        self.assertIn("path3_downgrade_refusal_and_uninstall", adr011_rep["paths"])
         for size in (12, 300, 70000):
             payload = ("x" * size).encode("utf-8")
             frame = drill.encode_ws_client_frame(payload, mask_key=b"\x12\x34\x56\x78")
@@ -229,12 +457,21 @@ class TestPersistenceAndReport(unittest.TestCase):
                 def __init__(self, rc: int):
                     self.returncode, self.stdout, self.stderr = rc, "", ""
 
-            # On Windows: clean requires sc query rc==1060 and schtasks rc!=0
+            # Residual ProgramData inbox directory also rejected
+            inbox = root / "ZanUpdateInbox-abcdef0123456789"
+            inbox.mkdir()
+            with self.assertRaises(RuntimeError):
+                drill.ensure_clean_host(inst, pd, platform="linux")
+            inbox.rmdir()
+
+            # On Windows: clean requires sc query rc==1060 and schtasks rc==1 (not 0 or 5/access denied)
             drill.ensure_clean_host(inst, pd, platform="win32", runner=lambda cmd, **kw: FakeProc(1060 if cmd[0] == "sc.exe" else 1))
             with self.assertRaises(RuntimeError):
                 drill.ensure_clean_host(inst, pd, platform="win32", runner=lambda cmd, **kw: FakeProc(0 if cmd[0] == "sc.exe" else 1))
             with self.assertRaises(RuntimeError):
                 drill.ensure_clean_host(inst, pd, platform="win32", runner=lambda cmd, **kw: FakeProc(1060 if cmd[0] == "sc.exe" else 0))
+            with self.assertRaises(RuntimeError):
+                drill.ensure_clean_host(inst, pd, platform="win32", runner=lambda cmd, **kw: FakeProc(1060 if cmd[0] == "sc.exe" else 5))
 
     def test_cmdline_flag_whole_quoted_and_sqlite_closed(self) -> None:
         # Whole-quoted arg with spaces (as produced by launcher.pion), value-quoted, and unquoted

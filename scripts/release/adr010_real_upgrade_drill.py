@@ -1,13 +1,21 @@
 #!/usr/bin/env python3
-"""ADR-010 real-package Windows in-place upgrade drill (zero GCP cost, stdlib only).
+"""Windows real-package in-place upgrade drill (ADR-011 & legacy ADR-010, zero GCP cost, stdlib only).
 
-Exercises ADR-010 on a real Windows runner using live R2 Certum-signed installers
-and Ed25519-signed release feeds:
-  Path 1a: legacy 0.5.11 ProgramData stage handoff (/S keeps v1 Application\\)
-  Path 1b: replacement updater --layout-v2 migration (v1 -> v2 app-<ver>\\ + service/task)
-  Path 2:  live side-by-side no-UAC delta update via ZanUpdateService (base -> target)
-  Path 3a: non-strict launcher fallback on corrupt current.json + strict restore
-  Path 3b: real older Setup /S downgrade refusal (rc=17) + strict launch check
+Exercises real R2 Certum-signed installers and Ed25519-signed release feeds on Windows.
+Auto-detects target layout from live latest.json (`winInstallLayout`):
+
+ADR-011 mode (`winInstallLayout == "machine-application-v1"`, e.g. 0.5.14 -> 0.5.15 or 0.5.15 -> 0.5.16):
+  Path 1: base signed install (0.5.14 v2 or 0.5.15 fixed Application\\) + full profile baseline
+          (Preferences.zan, HTTP/JS Cookies, localStorage, IndexedDB, Bookmarks, History, Login Data)
+  Path 2: real upgrade handoff to fixed Application\\chrome.exe (0.5.14 no-UAC ZanUpdateService
+          handoff or fixed-dir in-place upgrade), verifying Authenticode, service/task/inbox
+          retirement, registry/shortcuts, zero residual app-*, full profile persistence, 0 .dmp
+  Path 3: real older Setup /S downgrade refusal (rc=17) + silent Uninstall.exe /S zero-residue check
+
+Legacy ADR-010 mode (`machine-versioned-v2`, e.g. 0.5.11 -> 0.5.12 -> 0.5.13):
+  Path 1a/1b: legacy v1 -> ProgramData handoff -> --layout-v2 migration
+  Path 2:     live side-by-side no-UAC delta update via ZanUpdateService
+  Path 3a/3b: corrupt current.json fallback + older Setup /S downgrade refusal (rc=17)
 """
 from __future__ import annotations
 
@@ -31,18 +39,24 @@ except Exception:  # pragma: no cover
         except (FileNotFoundError, PermissionError):
             return None
 
-SEMVER_RE = re.compile(r"^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$")
+SEMVER_RE = re.compile(r"^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?$")
+SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 ALLOWED_FEED_BASE_URLS = ("https://zan.bz/r", "https://zan-surf.pages.dev/r")
 SERVICE_FEED_URLS = list(ALLOWED_FEED_BASE_URLS)
 DEFAULT_PUBLISHER = "Open Source Developer Peng Xiao"
-LAYOUT_V1, LAYOUT_V2 = "layout=machine-application-v1", "layout=machine-versioned-v2"
+WIN_LAYOUT_APP_V1, WIN_LAYOUT_VERSIONED_V2 = "machine-application-v1", "machine-versioned-v2"
+LAYOUT_V1, LAYOUT_V2 = f"layout={WIN_LAYOUT_APP_V1}", f"layout={WIN_LAYOUT_VERSIONED_V2}"
 UNINSTALL_REG_PATH = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\Zan"
+START_MENU_INTERNET_REG_PATH = r"SOFTWARE\Clients\StartMenuInternet\Zan"
+ZAN_HTML_REG_PATH = r"SOFTWARE\Classes\ZanHTML"
+REGISTERED_APPS_REG_PATH = r"SOFTWARE\RegisteredApplications"
 SERVICE_NAME, TASK_NAME = "ZanUpdateService", "ZanUpdateTaskMachine"
 DOWNGRADE_CONFLICT_EXIT, LAUNCHER_SPAWN_FAILED_EXIT = 17, 127
 WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 EXPECTED_IU_RIGHTS = frozenset({"CC", "LC", "LO", "RP"})
 ROOT_BINARIES = ("ZanLauncher.exe", "zan-updater.exe", "Uninstall.exe")
 BOOKMARK_GUID = "11111111-2222-4333-8444-555555555555"
+LOGIN_DATA_SENTINEL_KEY = "zan_drill_login_sentinel"
 DEFAULT_ZAN_PREFS = {"top_toolbar_visible": True, "sidebar_mode": "arc", "sidebar_side": "left", "little_zan_external_links": False}
 
 
@@ -54,6 +68,46 @@ def validate_version(version: str) -> str:
     if not SEMVER_RE.match(v := version.strip()):
         raise ValueError(f"invalid semver version: {version!r}")
     return v
+
+
+def compare_semver(a: str, b: str) -> int:
+    ma, mb = SEMVER_RE.match(validate_version(a)), SEMVER_RE.match(validate_version(b))
+    assert ma and mb
+    core_a, core_b = (int(ma.group(1)), int(ma.group(2)), int(ma.group(3))), (int(mb.group(1)), int(mb.group(2)), int(mb.group(3)))
+    if core_a != core_b:
+        return 1 if core_a > core_b else -1
+    pre_a, pre_b = ma.group(4), mb.group(4)
+    if pre_a == pre_b:
+        return 0
+    if pre_a is None:
+        return 1
+    if pre_b is None:
+        return -1
+    for pa, pb in zip(pre_a.split("."), pre_b.split(".")):
+        if pa == pb:
+            continue
+        na, nb = pa.isdigit(), pb.isdigit()
+        if na and nb:
+            return 1 if int(pa) > int(pb) else -1
+        if na != nb:
+            return -1 if na else 1
+        return 1 if pa > pb else -1
+    return 1 if len(pre_a.split(".")) > len(pre_b.split(".")) else -1
+
+
+def _is_valid_installer_url(url: str) -> bool:
+    u = url.strip()
+    if not u:
+        return False
+    if "://" in u:
+        p = urllib.parse.urlparse(u)
+        if p.query or p.fragment or not p.netloc or not p.path or p.path == "/":
+            return False
+        return p.scheme == "https" or (p.scheme == "http" and p.hostname == "127.0.0.1")
+    if u.startswith(("/", "\\")) or "\\" in u or "?" in u or "#" in u or ":" in u:
+        return False
+    segs = u.split("/")
+    return all(s and s not in (".", "..") for s in segs)
 
 def validate_feed_base_url(url: str) -> str:
     cleaned = url.strip().rstrip("/")
@@ -80,17 +134,45 @@ def parse_signed_manifest(envelope_raw: str) -> dict[str, Any]:
         raise ValueError("decoded manifest must be a JSON object")
     return manifest
 
+def detect_target_win_layout(manifest: dict[str, Any]) -> str:
+    raw = manifest.get("winInstallLayout")
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        return WIN_LAYOUT_VERSIONED_V2
+    if isinstance(raw, str) and (val := raw.strip()) in (WIN_LAYOUT_APP_V1, WIN_LAYOUT_VERSIONED_V2):
+        return val
+    raise ValueError(f"unsupported winInstallLayout: {raw!r}")
+
 def validate_live_feed_preflight(manifest: dict[str, Any], base_version: str, target_version: str, *, allow_full_fallback: bool = False) -> dict[str, Any]:
     live_ver, rollout = str(manifest.get("version", "")).strip(), manifest.get("rolloutPercent", 0)
+    errors: list[str] = []
+    try:
+        if compare_semver(target_version, base_version) <= 0:
+            errors.append(f"target_version {target_version!r} must be strictly greater than base_version {base_version!r}")
+    except ValueError as exc:
+        errors.append(str(exc))
+    try:
+        win_layout = detect_target_win_layout(manifest)
+    except ValueError as exc:
+        win_layout = ""
+        errors.append(str(exc))
     win = (manifest.get("platforms") or {}).get("win32-x64") or {}
-    deltas = [d for d in (win.get("deltas") or []) if isinstance(d, dict) and d.get("fromVersion") == base_version]
-    errors = [e for e in (
+    installer = win.get("installer") if isinstance(win, dict) and isinstance(win.get("installer"), dict) else {}
+    installer_url = str(installer.get("url", "")).strip()
+    installer_sha256 = str(installer.get("sha256", "")).strip().lower()
+    deltas = [d for d in (win.get("deltas") or []) if isinstance(d, dict) and d.get("fromVersion") == base_version] if isinstance(win, dict) else []
+    errors.extend(e for e in (
         f"live latest.json version={live_ver!r}, expected {target_version!r}" if live_ver != target_version else "",
         "live latest.json is paused" if manifest.get("paused") else "",
-        f"live latest.json rolloutPercent={rollout!r}, expected 100" if not isinstance(rollout, int) or rollout < 100 else "",
-        f"live latest.json has no win32-x64 delta from {base_version!r} to {target_version!r}" if not deltas and not allow_full_fallback else "",
-    ) if e]
-    return {"ok": not errors, "liveVersion": live_ver, "rolloutPercent": rollout, "matchingDelta": deltas[0] if deltas else None, "errors": errors}
+        f"live latest.json rolloutPercent={rollout!r}, expected 100" if not isinstance(rollout, int) or isinstance(rollout, bool) or rollout != 100 else "",
+        f"live latest.json invalid or missing win32-x64 installer.url: {installer_url!r}" if win_layout == WIN_LAYOUT_APP_V1 and not _is_valid_installer_url(installer_url) else "",
+        f"live latest.json invalid or missing win32-x64 installer.sha256: {installer_sha256!r}" if win_layout == WIN_LAYOUT_APP_V1 and not SHA256_HEX_RE.match(installer_sha256) else "",
+        f"live latest.json has no win32-x64 delta from {base_version!r} to {target_version!r}" if win_layout == WIN_LAYOUT_VERSIONED_V2 and not deltas and not allow_full_fallback else "",
+    ) if e)
+    return {
+        "ok": not errors, "liveVersion": live_ver, "rolloutPercent": rollout, "winInstallLayout": win_layout,
+        "installerUrl": installer_url, "installerSha256": installer_sha256,
+        "matchingDelta": deltas[0] if deltas else None, "errors": errors,
+    }
 
 def parse_machine_marker(raw: str) -> dict[str, Any]:
     layout = version = app = sha256 = ""
@@ -106,11 +188,12 @@ def parse_machine_marker(raw: str) -> dict[str, Any]:
             sha256 = f[7:].strip().lower()
         elif f.startswith("owned="):
             owned.extend(n for item in f[6:].split(",") if (n := item.strip()) and n not in owned)
+    legacy_owned = [n for n in owned if n != "Application"]
     if layout == LAYOUT_V1:
-        app, owned = "Application", ["Application"]
+        app, owned = "Application", ["Application", *legacy_owned]
     elif layout == LAYOUT_V2 and app and app not in owned:
         owned.append(app)
-    return {"layout": layout, "version": version, "app": app, "owned": owned, "sha256": sha256}
+    return {"layout": layout, "version": version, "app": app, "owned": owned, "legacyOwned": legacy_owned, "sha256": sha256}
 
 def parse_current_pointer(raw: str) -> dict[str, str]:
     data = json.loads(raw.lstrip("\ufeff"))
@@ -135,23 +218,26 @@ def _is_launchable_app(install_root: Path, app_name: str) -> bool:
     return bool(ver) and (app_name == "Application" or app_name == f"app-{ver}")
 
 def resolve_expected_active_app(install_root: Path, *, strict_current: bool = False) -> str | None:
-    """Mirror updater/pion/src/resolve.pion resolve_active_app_dir for machine v2 layout."""
-    mp, pp = install_root / ".zan-installed", install_root / "current.json"
+    """Mirror updater/pion/src/resolve.pion resolve_active_app_dir for machine v1 (ADR-011) and v2 (ADR-010)."""
+    mp, sp, pp = install_root / ".zan-installed", install_root / ".zan-staging", install_root / "current.json"
     marker = parse_machine_marker(mp.read_text(encoding="utf-8")) if mp.is_file() else {}
-    pointer_app = ""
-    if pp.is_file():
-        try:
-            ptr = parse_current_pointer(pp.read_text(encoding="utf-8"))
-            if ptr["appDir"] == f"app-{ptr['version']}" and (install_root / ptr["appDir"]).is_dir():
-                pointer_app = ptr["appDir"]
-        except (OSError, ValueError):
-            pass
-    for active in (pointer_app, marker.get("app", ""), "Application"):
-        if _is_launchable_app(install_root, active):
-            return active
-        if strict_current:
-            break
-    return None
+    staging = parse_machine_marker(sp.read_text(encoding="utf-8")) if sp.is_file() else {}
+    if marker.get("layout") == LAYOUT_V2 or staging.get("layout") == LAYOUT_V2:
+        pointer_app = ""
+        if pp.is_file():
+            try:
+                ptr = parse_current_pointer(pp.read_text(encoding="utf-8"))
+                if ptr["appDir"] == f"app-{ptr['version']}" and (install_root / ptr["appDir"]).is_dir():
+                    pointer_app = ptr["appDir"]
+            except (OSError, ValueError):
+                pass
+        for active in (pointer_app, marker.get("app", ""), "Application"):
+            if _is_launchable_app(install_root, active):
+                return active
+            if strict_current:
+                break
+        return None
+    return "Application" if _is_launchable_app(install_root, "Application") else None
 
 def _check_root_integrity(install_root: Path) -> list[str]:
     errs = [f"missing root binary {rb}" for rb in ROOT_BINARIES if not (install_root / rb).is_file() or (install_root / rb).is_symlink()]
@@ -201,6 +287,149 @@ def validate_v2_layout(install_root: Path, expected_version: str, display_versio
     return {"ok": not errors, "layout": marker.get("layout", ""), "current": ptr, "marker": marker, "bundleVersion": bver, "displayVersion": display_version, "residualStaging": residual, "errors": errors}
 
 
+def _norm_win_path(p: str) -> str:
+    return p.strip().replace("/", "\\").rstrip("\\").lower()
+
+
+def is_task_absent(task_query_rc: int, task_query_stderr: str = "") -> bool:
+    return task_query_rc == 1 and "access is denied" not in task_query_stderr.lower()
+
+
+def _list_residual_updater_stages(updater_data_dir: Path | None) -> list[str]:
+    if updater_data_dir is None or not updater_data_dir.is_dir():
+        return []
+    return sorted(p.name for p in updater_data_dir.iterdir() if p.name.lower().startswith(("stage-", "apply-")))
+
+
+def validate_adr011_layout(
+    install_root: Path,
+    expected_version: str,
+    display_version: str,
+    *,
+    require_shell_dll: bool = True,
+    allowed_busy_legacy_apps: tuple[str, ...] = (),
+) -> dict[str, Any]:
+    base = validate_v1_layout(install_root, expected_version, display_version, forbid_current_json=True)
+    mf = install_root / ".zan-installed"
+    marker = parse_machine_marker(mf.read_text(encoding="utf-8")) if mf.is_file() else {}
+    entries = sorted(p.name for p in install_root.iterdir()) if install_root.is_dir() else []
+    residual_temp = [n for n in entries if n.lower().startswith(("application.old", "application.staging", ".staging-", ".trash-"))]
+    legacy_dirs = [n for n in entries if n.lower().startswith("app-")]
+    allowed_lower = {a.lower() for a in allowed_busy_legacy_apps}
+    unexpected_legacy = [n for n in legacy_dirs if n.lower() not in allowed_lower]
+    tracked_legacy = list(marker.get("legacyOwned", []))
+    tracked_lower = {n.lower() for n in tracked_legacy}
+    legacy_lower = {n.lower() for n in legacy_dirs}
+    missing_tracked = [n for n in legacy_dirs if n.lower() in allowed_lower and n.lower() not in tracked_lower]
+    stale_owned = [n for n in tracked_legacy if n.lower() not in legacy_lower]
+    shell_dll = install_root / "Application" / "zan_invar_shell.dll"
+    resolved = resolve_expected_active_app(install_root, strict_current=True)
+    errors = list(base["errors"]) + [e for e in (
+        f"missing {shell_dll}" if require_shell_dll and (not shell_dll.is_file() or shell_dll.is_symlink()) else "",
+        f"residual temporary directories: {residual_temp}" if residual_temp else "",
+        f"residual legacy app-* directories: {unexpected_legacy}" if unexpected_legacy else "",
+        f"busy legacy app-* missing from .zan-installed owned=: {missing_tracked}" if missing_tracked else "",
+        f"stale .zan-installed owned= entries not on disk: {stale_owned}" if stale_owned else "",
+        f"strict launcher resolution={resolved!r}, want 'Application'" if resolved != "Application" else "",
+    ) if e]
+    return {
+        "ok": not errors, "layout": marker.get("layout", ""), "marker": marker,
+        "bundleVersion": base["bundleVersion"], "displayVersion": display_version,
+        "legacyAppDirs": legacy_dirs, "residualTempDirs": residual_temp,
+        "resolvedActiveApp": resolved, "errors": errors,
+    }
+
+
+def validate_adr011_retirement(
+    *,
+    service_query_rc: int,
+    task_query_rc: int,
+    update_inbox_reg_value: str | None,
+    residual_inbox_dirs: list[str],
+    task_query_stderr: str = "",
+    residual_updater_stages: list[str] = (),
+) -> dict[str, Any]:
+    errors = [e for e in (
+        f"{SERVICE_NAME} still registered (sc query rc={service_query_rc}, want 1060)" if service_query_rc != 1060 else "",
+        f"{TASK_NAME} still registered or query failed (schtasks rc={task_query_rc}, stderr={task_query_stderr!r})" if not is_task_absent(task_query_rc, task_query_stderr) else "",
+        f"HKLM UpdateInboxName still present: {update_inbox_reg_value!r}" if update_inbox_reg_value is not None else "",
+        f"residual legacy ProgramData inbox dirs: {residual_inbox_dirs}" if residual_inbox_dirs else "",
+        f"residual ProgramData/Zan/Updater stage/apply dirs: {list(residual_updater_stages)}" if residual_updater_stages else "",
+    ) if e]
+    return {
+        "ok": not errors, "serviceQueryRc": service_query_rc, "taskQueryRc": task_query_rc,
+        "updateInboxRegValue": update_inbox_reg_value, "residualInboxDirs": list(residual_inbox_dirs),
+        "residualUpdaterStages": list(residual_updater_stages), "errors": errors,
+    }
+
+
+def validate_windows_integration(
+    install_root: Path,
+    expected_version: str,
+    reg_state: dict[str, str | None],
+    shortcuts: dict[str, str],
+) -> dict[str, Any]:
+    root_norm = _norm_win_path(str(install_root))
+    want_launcher = f"{root_norm}\\zanlauncher.exe"
+    want_uninst = f"{root_norm}\\uninstall.exe"
+    want_smi_cmd = f'"{want_launcher}"'
+    want_html_cmd = f'"{want_launcher}" --single-argument %1'
+    want_reg_app = r"software\clients\startmenuinternet\zan\capabilities"
+    smi_cmd = str(reg_state.get("StartMenuInternetCommand") or "").strip().lower()
+    html_cmd = str(reg_state.get("ZanHTMLCommand") or "").strip().lower()
+    reg_app = str(reg_state.get("RegisteredApplicationsZan") or "").strip().lower()
+    inst_loc = _norm_win_path(str(reg_state.get("InstallLocation") or ""))
+    disp_ver = str(reg_state.get("DisplayVersion") or "").strip()
+    inbox_val = reg_state.get("UpdateInboxName")
+    sm_zan = _norm_win_path(str(shortcuts.get("startMenuZan") or ""))
+    desk_zan = _norm_win_path(str(shortcuts.get("desktopZan") or ""))
+    sm_uninst = _norm_win_path(str(shortcuts.get("startMenuUninstall") or ""))
+    errors = [e for e in (
+        f"HKLM DisplayVersion={disp_ver!r}, want {expected_version!r}" if disp_ver != expected_version else "",
+        f"HKLM InstallLocation={inst_loc!r}, want {root_norm!r}" if inst_loc != root_norm else "",
+        f"HKLM UpdateInboxName must be absent, got {inbox_val!r}" if inbox_val is not None else "",
+        f"HKLM StartMenuInternet command={smi_cmd!r}, want {want_smi_cmd!r}" if smi_cmd != want_smi_cmd else "",
+        f"HKLM ZanHTML command={html_cmd!r}, want {want_html_cmd!r}" if html_cmd != want_html_cmd else "",
+        f"HKLM RegisteredApplications\\Zan={reg_app!r}, want {want_reg_app!r}" if reg_app != want_reg_app else "",
+        f"Start Menu Zan.lnk target={sm_zan!r}, want {want_launcher!r}" if sm_zan != want_launcher else "",
+        f"Desktop Zan.lnk target={desk_zan!r}, want {want_launcher!r}" if desk_zan != want_launcher else "",
+        f"Start Menu Uninstall Zan.lnk target={sm_uninst!r}, want {want_uninst!r}" if sm_uninst != want_uninst else "",
+        "integration target references legacy app-* directory" if any("app-" in v for v in (smi_cmd, html_cmd, sm_zan, desk_zan)) else "",
+    ) if e]
+    return {"ok": not errors, "registry": reg_state, "shortcuts": shortcuts, "errors": errors}
+
+
+def validate_uninstall_zero_residue(
+    *,
+    install_root_exists: bool,
+    service_query_rc: int,
+    task_query_rc: int,
+    residual_reg_keys: list[str],
+    residual_shortcuts: list[str],
+    residual_inbox_dirs: list[str],
+    profile_intact: bool,
+    task_query_stderr: str = "",
+    residual_updater_stages: list[str] = (),
+) -> dict[str, Any]:
+    errors = [e for e in (
+        "install root directory still exists after uninstall" if install_root_exists else "",
+        f"{SERVICE_NAME} still registered after uninstall (rc={service_query_rc})" if service_query_rc != 1060 else "",
+        f"{TASK_NAME} still registered or query failed after uninstall (rc={task_query_rc}, stderr={task_query_stderr!r})" if not is_task_absent(task_query_rc, task_query_stderr) else "",
+        f"residual HKLM registry entries after uninstall: {residual_reg_keys}" if residual_reg_keys else "",
+        f"residual shortcuts after uninstall: {residual_shortcuts}" if residual_shortcuts else "",
+        f"residual ProgramData inbox dirs after uninstall: {residual_inbox_dirs}" if residual_inbox_dirs else "",
+        f"residual ProgramData/Zan/Updater stage/apply dirs after uninstall: {list(residual_updater_stages)}" if residual_updater_stages else "",
+        "user profile sentinel files were not preserved across uninstall" if not profile_intact else "",
+    ) if e]
+    return {
+        "ok": not errors, "installRootExists": install_root_exists,
+        "serviceQueryRc": service_query_rc, "taskQueryRc": task_query_rc,
+        "residualRegKeys": list(residual_reg_keys), "residualShortcuts": list(residual_shortcuts),
+        "residualInboxDirs": list(residual_inbox_dirs), "residualUpdaterStages": list(residual_updater_stages),
+        "profileIntact": profile_intact, "errors": errors,
+    }
+
+
 def validate_service_dacl(sddl: str) -> dict[str, Any]:
     """Parse D: ACEs and require IU == {CC,LC,LO,RP} with zero AU grants."""
     m = re.search(r"D:([^(]*(\([^)]+\))+)", sddl)
@@ -248,14 +477,23 @@ def evaluate_updater_status(status: dict[str, Any], base_version: str, target_ve
     ) if e]
     return {"ok": not errors, "layer": layer, "fullFallbackObserved": layer == "full", "errors": errors}
 
-def classify_downgrade_result(exit_code: int, before_version: str, after_version: str, current_app_dir: str, display_version: str) -> dict[str, Any]:
+def classify_downgrade_result(
+    exit_code: int,
+    before_version: str,
+    after_version: str,
+    current_app_dir: str,
+    display_version: str,
+    *,
+    expected_app_dir: str | None = None,
+) -> dict[str, Any]:
+    want_app = expected_app_dir if expected_app_dir is not None else f"app-{before_version}"
     errors = [e for e in (
         f"older silent Setup exited {exit_code}, want {DOWNGRADE_CONFLICT_EXIT}" if exit_code != DOWNGRADE_CONFLICT_EXIT else "",
         f"active version changed {before_version!r} -> {after_version!r}" if after_version != before_version else "",
-        f"current.json appDir={current_app_dir!r}, want {'app-' + before_version!r}" if current_app_dir != f"app-{before_version}" else "",
+        f"active appDir={current_app_dir!r}, want {want_app!r}" if current_app_dir != want_app else "",
         f"HKLM DisplayVersion={display_version!r}, want {before_version!r}" if display_version != before_version else "",
     ) if e]
-    return {"ok": not errors, "behavior": "safe_downgrade_refused" if exit_code == DOWNGRADE_CONFLICT_EXIT else "unexpected", "installerExitCode": exit_code, "expectedExitCode": DOWNGRADE_CONFLICT_EXIT, "beforeVersion": before_version, "afterVersion": after_version, "currentAppDir": current_app_dir, "displayVersion": display_version, "errors": errors}
+    return {"ok": not errors, "behavior": "safe_downgrade_refused" if exit_code == DOWNGRADE_CONFLICT_EXIT else "unexpected", "installerExitCode": exit_code, "expectedExitCode": DOWNGRADE_CONFLICT_EXIT, "beforeVersion": before_version, "afterVersion": after_version, "currentAppDir": current_app_dir, "expectedAppDir": want_app, "displayVersion": display_version, "errors": errors}
 
 def _chromium_bookmark_checksum(roots: dict[str, Any]) -> str:
     md5 = hashlib.md5()
@@ -314,34 +552,104 @@ def _query_history_url(history_path: Path, expected_url: str) -> bool:
             time.sleep(0.2)
     raise RuntimeError(f"History DB locked/unreadable after retries: {last_err}")
 
-def read_disk_persistence(profile: Path, bm_url: str, bm_name: str, hist_url: str) -> dict[str, Any]:
+def seed_login_data_sentinel(profile: Path, sentinel_value: str, sentinel_key: str = LOGIN_DATA_SENTINEL_KEY) -> None:
+    """Write a sentinel row into Chromium's Default/Login Data meta table after first launch."""
+    db_path = profile / "Default" / "Login Data"
+    _req(db_path.is_file(), f"Login Data SQLite DB not created at {db_path}")
+    last_err: Exception | None = None
+    for _ in range(5):
+        try:
+            with contextlib.closing(sqlite3.connect(str(db_path))) as conn:
+                tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+                _req("meta" in tables and "logins" in tables, f"Login Data missing expected Chromium tables: {sorted(tables)}")
+                conn.execute("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)", (sentinel_key, sentinel_value))
+                conn.commit()
+                return
+        except (PermissionError, sqlite3.OperationalError) as exc:
+            last_err = exc
+            time.sleep(0.2)
+    raise RuntimeError(f"Login Data DB locked/unwritable after retries: {last_err}")
+
+
+def _query_login_data(login_data_path: Path, sentinel_key: str = LOGIN_DATA_SENTINEL_KEY) -> tuple[bool, str]:
+    if not login_data_path.is_file():
+        return False, ""
+    last_err: Exception | None = None
+    for _ in range(5):
+        try:
+            with tempfile.TemporaryDirectory(prefix="zan-logindata-") as tmp:
+                cp = Path(tmp) / "Login Data"
+                shutil.copy2(login_data_path, cp)
+                for suf in ("-wal", "-shm"):
+                    if (sc := Path(f"{login_data_path}{suf}")).is_file():
+                        shutil.copy2(sc, Path(f"{cp}{suf}"))
+                with contextlib.closing(sqlite3.connect(str(cp))) as conn:
+                    tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+                    if "logins" not in tables:
+                        return False, ""
+                    if "meta" not in tables or not sentinel_key:
+                        return True, ""
+                    row = conn.execute("SELECT value FROM meta WHERE key = ? LIMIT 1", (sentinel_key,)).fetchone()
+                    return True, (str(row[0]) if row and row[0] is not None else "")
+        except (PermissionError, sqlite3.OperationalError) as exc:
+            last_err = exc
+            time.sleep(0.2)
+    raise RuntimeError(f"Login Data DB locked/unreadable after retries: {last_err}")
+
+
+def read_disk_persistence(profile: Path, bm_url: str, bm_name: str, hist_url: str, *, login_sentinel_key: str = LOGIN_DATA_SENTINEL_KEY) -> dict[str, Any]:
     dd = profile / "Default"
     prefs = json.loads(raw) if (raw := read_text_tolerant(dd / "Preferences")) else {}
     zan = prefs.get("zan") if isinstance(prefs.get("zan"), dict) else {}
     bm = json.loads(braw) if (braw := read_text_tolerant(dd / "Bookmarks")) else {}
+    login_present, login_sentinel = _query_login_data(dd / "Login Data", login_sentinel_key)
     return {
         "preferencesZan": zan, "preferencesZanSeed": {k: zan.get(k) for k in DEFAULT_ZAN_PREFS},
         "preferencesZanSha256": canonical_json_sha256(zan), "bookmarkPresent": _find_bookmark(bm, bm_url, bm_name),
         "historyPresent": _query_history_url(dd / "History", hist_url),
+        "loginDataPresent": login_present, "loginDataSentinel": login_sentinel,
         "crashDumps": sorted(str(p.relative_to(profile)) for p in profile.rglob("*.dmp")),
     }
 
 def compare_persistence_snapshots(baseline: dict[str, Any], actual: dict[str, Any]) -> dict[str, Any]:
     mismatches = [f"{k}: got {actual.get(k)!r}, want {baseline.get(k)!r}" for k in ("preferencesZanSeed", "httpCookie", "jsCookie", "localStorage", "indexedDb") if baseline.get(k) != actual.get(k)]
     mismatches.extend(f"{f}: expected True" for f in ("bookmarkPresent", "historyPresent") if not actual.get(f))
+    if baseline.get("loginDataSentinel"):
+        if not actual.get("loginDataPresent"):
+            mismatches.append("loginDataPresent: expected True")
+        if actual.get("loginDataSentinel") != baseline.get("loginDataSentinel"):
+            mismatches.append(f"loginDataSentinel: got {actual.get('loginDataSentinel')!r}, want {baseline.get('loginDataSentinel')!r}")
     if actual.get("crashDumps"):
         mismatches.append(f"crashDumps: {actual.get('crashDumps')!r}")
     return {"ok": not mismatches, "mismatches": mismatches, "preferencesZanSha256Matched": baseline.get("preferencesZanSha256") == actual.get("preferencesZanSha256"), "actualPreferencesZanSha256": actual.get("preferencesZanSha256", "")}
 
-def build_report(*, legacy_version: str, base_version: str, target_version: str, package_source_url: str, path1: dict[str, Any], path2: dict[str, Any], path3: dict[str, Any], preflight: dict[str, Any] | None = None, error: str = "") -> dict[str, Any]:
+def build_report(
+    *,
+    legacy_version: str,
+    base_version: str,
+    target_version: str,
+    package_source_url: str,
+    path1: dict[str, Any],
+    path2: dict[str, Any],
+    path3: dict[str, Any],
+    preflight: dict[str, Any] | None = None,
+    error: str = "",
+    target_layout: str = WIN_LAYOUT_VERSIONED_V2,
+) -> dict[str, Any]:
     paths = (path1, path2, path3)
     passed, persisted = sum(p.get("passed") is True for p in paths), sum(p.get("persistencePassed") is True for p in paths)
+    path_map = (
+        {"path1_base_install_and_baseline": path1, "path2_adr011_upgrade_handoff": path2, "path3_downgrade_refusal_and_uninstall": path3}
+        if target_layout == WIN_LAYOUT_APP_V1
+        else {"path1_v1_to_v2_handoff": path1, "path2_live_no_uac_update": path2, "path3_recovery_and_downgrade": path3}
+    )
     return {
         "schemaVersion": 1, "timestampUtc": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-        "platform": sys.platform, "versions": {"legacy": legacy_version, "base": base_version, "target": target_version},
+        "platform": sys.platform, "targetLayout": target_layout,
+        "versions": {"legacy": legacy_version, "base": base_version, "target": target_version},
         "packageSourceUrl": package_source_url, "serviceFeedUrls": SERVICE_FEED_URLS, "preflight": preflight or {},
         "overallPassed": passed == 3 and persisted == 3 and not error, "pathsPassed": f"{passed}/3", "persistenceVerified": f"{persisted}/3", "error": error,
-        "paths": {"path1_v1_to_v2_handoff": path1, "path2_live_no_uac_update": path2, "path3_recovery_and_downgrade": path3},
+        "paths": path_map,
     }
 
 def encode_ws_client_frame(payload: bytes, *, opcode: int = 0x1, mask_key: bytes | None = None) -> bytes:
@@ -539,13 +847,188 @@ def _extract_cookie(cookie_str: str, name: str) -> str:
     return ""
 
 
-def _win_display_version() -> str:
+def _win_reg_read_str(key_path: str, value_name: str = "") -> str | None:
     import winreg
     try:
-        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, UNINSTALL_REG_PATH, 0, winreg.KEY_READ | winreg.KEY_WOW64_64KEY) as key:
-            return str(winreg.QueryValueEx(key, "DisplayVersion")[0])
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, key_path, 0, winreg.KEY_READ | winreg.KEY_WOW64_64KEY) as key:
+            return str(winreg.QueryValueEx(key, value_name)[0])
     except OSError:
+        return None
+
+
+def _win_reg_key_exists(key_path: str) -> bool:
+    import winreg
+    try:
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, key_path, 0, winreg.KEY_READ | winreg.KEY_WOW64_64KEY):
+            return True
+    except OSError:
+        return False
+
+
+def _win_display_version() -> str:
+    return _win_reg_read_str(UNINSTALL_REG_PATH, "DisplayVersion") or ""
+
+
+def _win_shortcut_paths() -> dict[str, Path]:
+    prog_data = Path(os.environ.get("ProgramData", r"C:\ProgramData"))
+    public_dir = Path(os.environ.get("PUBLIC", r"C:\Users\Public"))
+    return {
+        "startMenuZan": prog_data / "Microsoft" / "Windows" / "Start Menu" / "Programs" / "Zan" / "Zan.lnk",
+        "startMenuUninstall": prog_data / "Microsoft" / "Windows" / "Start Menu" / "Programs" / "Zan" / "Uninstall Zan.lnk",
+        "desktopZan": public_dir / "Desktop" / "Zan.lnk",
+    }
+
+
+def _win_read_shortcuts() -> dict[str, str]:
+    paths = _win_shortcut_paths()
+    ps = (
+        "$ErrorActionPreference='Stop';$w=New-Object -ComObject WScript.Shell;$o=@{};"
+        "foreach($k in @('startMenuZan','startMenuUninstall','desktopZan')){"
+        "$p=[Environment]::GetEnvironmentVariable('ZAN_LNK_' + $k);"
+        "$o[$k]=if($p -and (Test-Path -LiteralPath $p)){$w.CreateShortcut($p).TargetPath}else{''}};"
+        "$o|ConvertTo-Json -Compress"
+    )
+    env = {**os.environ, **{f"ZAN_LNK_{k}": str(v) for k, v in paths.items()}}
+    res = subprocess.run(["pwsh", "-NoProfile", "-Command", ps], env=env, capture_output=True, text=True, timeout=20)
+    _req(res.returncode == 0 and bool(res.stdout.strip()), f"Shortcut query failed rc={res.returncode}: {res.stdout}{res.stderr}")
+    return json.loads(res.stdout.strip().splitlines()[-1])
+
+
+def _win_read_integration_state() -> tuple[dict[str, str | None], dict[str, str]]:
+    reg_state = {
+        "DisplayVersion": _win_reg_read_str(UNINSTALL_REG_PATH, "DisplayVersion"),
+        "InstallLocation": _win_reg_read_str(UNINSTALL_REG_PATH, "InstallLocation"),
+        "UpdateInboxName": _win_reg_read_str(UNINSTALL_REG_PATH, "UpdateInboxName"),
+        "StartMenuInternetCommand": _win_reg_read_str(rf"{START_MENU_INTERNET_REG_PATH}\shell\open\command", ""),
+        "ZanHTMLCommand": _win_reg_read_str(rf"{ZAN_HTML_REG_PATH}\shell\open\command", ""),
+        "RegisteredApplicationsZan": _win_reg_read_str(REGISTERED_APPS_REG_PATH, "Zan"),
+    }
+    return reg_state, _win_read_shortcuts()
+
+
+def _win_list_residual_inboxes(prog_data_parent: Path | None = None) -> list[str]:
+    base = prog_data_parent if prog_data_parent is not None else Path(os.environ.get("ProgramData", r"C:\ProgramData"))
+    if not base.is_dir():
+        return []
+    return sorted(p.name for p in base.glob("ZanUpdateInbox-*"))
+
+
+def is_profile_intact(profile: Path, *, expected_login_sentinel: str = "") -> bool:
+    dd = profile / "Default"
+    if not all((dd / name).is_file() for name in ("Preferences", "Bookmarks", "History", "Login Data")):
+        return False
+    if expected_login_sentinel:
+        present, val = _query_login_data(dd / "Login Data")
+        return present and val == expected_login_sentinel
+    return True
+
+
+def _read_watermark_version(watermark_path: Path) -> str:
+    raw = read_text_tolerant(watermark_path)
+    if not raw:
         return ""
+    try:
+        data = json.loads(raw.lstrip("\ufeff"))
+    except ValueError:
+        return ""
+    return str(data.get("highWaterVersion", "")).strip() if isinstance(data, dict) else ""
+
+
+def _win_check_adr011_retirement(prog_data_parent: Path) -> dict[str, Any]:
+    svc = subprocess.run(["sc.exe", "queryex", SERVICE_NAME], capture_output=True, text=True, timeout=15)
+    tsk = subprocess.run(["schtasks.exe", "/Query", "/TN", TASK_NAME], capture_output=True, text=True, timeout=15)
+    return validate_adr011_retirement(
+        service_query_rc=svc.returncode,
+        task_query_rc=tsk.returncode,
+        task_query_stderr=tsk.stderr,
+        update_inbox_reg_value=_win_reg_read_str(UNINSTALL_REG_PATH, "UpdateInboxName"),
+        residual_inbox_dirs=_win_list_residual_inboxes(prog_data_parent),
+        residual_updater_stages=_list_residual_updater_stages(prog_data_parent / "Zan" / "Updater"),
+    )
+
+
+def _win_check_uninstall_residue(install_root: Path, prog_data_parent: Path, profile: Path, *, expected_login_sentinel: str = "") -> dict[str, Any]:
+    svc = subprocess.run(["sc.exe", "queryex", SERVICE_NAME], capture_output=True, text=True, timeout=15)
+    tsk = subprocess.run(["schtasks.exe", "/Query", "/TN", TASK_NAME], capture_output=True, text=True, timeout=15)
+    residual_reg = [k for k in (UNINSTALL_REG_PATH, START_MENU_INTERNET_REG_PATH, ZAN_HTML_REG_PATH) if _win_reg_key_exists(k)]
+    if _win_reg_read_str(REGISTERED_APPS_REG_PATH, "Zan") is not None:
+        residual_reg.append(rf"{REGISTERED_APPS_REG_PATH}\Zan")
+    residual_lnks = [str(p) for p in _win_shortcut_paths().values() if p.exists()]
+    return validate_uninstall_zero_residue(
+        install_root_exists=install_root.exists(),
+        service_query_rc=svc.returncode,
+        task_query_rc=tsk.returncode,
+        task_query_stderr=tsk.stderr,
+        residual_reg_keys=residual_reg,
+        residual_shortcuts=residual_lnks,
+        residual_inbox_dirs=_win_list_residual_inboxes(prog_data_parent),
+        residual_updater_stages=_list_residual_updater_stages(prog_data_parent / "Zan" / "Updater"),
+        profile_intact=is_profile_intact(profile, expected_login_sentinel=expected_login_sentinel),
+    )
+
+
+def _wait_for_service_removal(
+    install_root: Path,
+    *,
+    target_version: str,
+    watermark_path: Path,
+    pre_status_raw: str = "",
+    timeout_s: float = 300.0,
+    runner=subprocess.run,
+    sleep_fn=time.sleep,
+) -> dict[str, Any]:
+    """Wait for legacy v0.5.14 ZanUpdateService to apply ADR-011 Setup, exit cleanly, and vanish from SCM (rc=1060)."""
+    status_path = install_root / "updater-status.json"
+    seen_states: list[str] = []
+    t0, deadline = time.monotonic(), time.monotonic() + timeout_s
+    last_query = ""
+
+    def _check_status_raw(raw: str | None, *, allow_unchanged: bool = False) -> None:
+        if not raw or (not allow_unchanged and raw == pre_status_raw):
+            return
+        try:
+            st = parse_updater_status(raw)
+        except ValueError:
+            return
+        sn = str(st.get("state", ""))
+        if sn and (not seen_states or seen_states[-1] != sn):
+            seen_states.append(sn)
+        _req(sn != "error", f"{SERVICE_NAME} reported error during ADR-011 handoff: {st}")
+
+    def _assert_stopped_exit_zero(raw_out: str) -> None:
+        q_info = parse_sc_queryex(raw_out)
+        if q_info["stateName"] == "STOPPED":
+            _req(
+                q_info["win32ExitCode"] == 0 and q_info["serviceExitCode"] == 0,
+                f"{SERVICE_NAME} stopped with non-zero exit code during ADR-011 handoff: {q_info}",
+            )
+
+    def _finalize_on_removed() -> dict[str, Any]:
+        _check_status_raw(read_text_tolerant(status_path), allow_unchanged=True)
+        wm = _read_watermark_version(watermark_path)
+        _req(wm == target_version, f"watermark.json highWaterVersion={wm!r}, want {target_version!r} ({watermark_path})")
+        return {"scmRemoved": True, "seenStates": seen_states, "watermarkVersion": wm, "elapsedSeconds": round(time.monotonic() - t0, 2)}
+
+    while time.monotonic() < deadline:
+        _check_status_raw(read_text_tolerant(status_path), allow_unchanged=False)
+        q = runner(["sc.exe", "queryex", SERVICE_NAME], capture_output=True, text=True, timeout=15)
+        last_query = f"rc={q.returncode} {q.stdout.strip()} {q.stderr.strip()}"
+        if q.returncode == 1060:
+            return _finalize_on_removed()
+        if q.returncode == 0 and "STOPPED" in q.stdout:
+            _assert_stopped_exit_zero(q.stdout)
+            for _ in range(40):
+                q2 = runner(["sc.exe", "queryex", SERVICE_NAME], capture_output=True, text=True, timeout=15)
+                last_query = f"rc={q2.returncode} {q2.stdout.strip()} {q2.stderr.strip()}"
+                if q2.returncode == 1060:
+                    return _finalize_on_removed()
+                if q2.returncode == 0 and "STOPPED" in q2.stdout:
+                    _assert_stopped_exit_zero(q2.stdout)
+                sleep_fn(0.25)
+            break
+        sleep_fn(0.5)
+    pub = read_text_tolerant(status_path) or ""
+    raise RuntimeError(f"v0.5.14 {SERVICE_NAME} did not exit and vanish from SCM within {timeout_s}s: {last_query}; seen={seen_states}; status={pub}")
 
 WAIT_OBJECT_0, WAIT_TIMEOUT, WAIT_FAILED = 0x00000000, 0x00000102, 0xFFFFFFFF
 
@@ -624,13 +1107,15 @@ def _win_ensure_admin_only_dir(path: Path, *, exist_ok: bool = True) -> bool:
 
 def ensure_clean_host(install_root: Path, prog_data: Path, *, platform: str | None = None, runner=subprocess.run) -> None:
     _req(not (install_root.exists() or prog_data.exists()), f"Host already has Zan installation ({install_root} or {prog_data}); refusing to touch existing install")
+    if (inboxes := _win_list_residual_inboxes(prog_data.parent)):
+        raise RuntimeError(f"Host not clean: residual ProgramData inbox directories present: {inboxes}")
     if (platform or sys.platform) == "win32":
         svc = runner(["sc.exe", "query", SERVICE_NAME], capture_output=True, text=True, timeout=15)
         _req(svc.returncode == 1060, f"Host not clean: {SERVICE_NAME} query rc={svc.returncode} (want 1060): {svc.stdout}{svc.stderr}")
         tsk = runner(["schtasks.exe", "/Query", "/TN", TASK_NAME], capture_output=True, text=True, timeout=15)
-        _req(tsk.returncode != 0, f"Host not clean: {TASK_NAME} already registered")
+        _req(is_task_absent(tsk.returncode, tsk.stderr), f"Host not clean: {TASK_NAME} query rc={tsk.returncode} (want 1/not-found): {tsk.stdout}{tsk.stderr}")
 
-def _cleanup_owned_install(install_root: Path, created_prog_dirs: list[Path]) -> None:
+def _cleanup_owned_install(install_root: Path, created_prog_dirs: list[Path], prog_data_parent: Path | None = None) -> None:
     if (uninst := install_root / "Uninstall.exe").is_file():
         res = subprocess.run([str(uninst), "/S"], timeout=120, capture_output=True, text=True)
         _req(res.returncode == 0, f"Uninstall.exe /S failed rc={res.returncode}: {res.stdout}{res.stderr}")
@@ -638,8 +1123,12 @@ def _cleanup_owned_install(install_root: Path, created_prog_dirs: list[Path]) ->
         while install_root.exists() and time.monotonic() < dl:
             time.sleep(0.25)
     _req(not install_root.exists(), f"Residual install directory remained after uninstall: {install_root}")
-    _req(subprocess.run(["sc.exe", "query", SERVICE_NAME], capture_output=True, timeout=15).returncode != 0, f"{SERVICE_NAME} still registered after uninstall")
-    _req(subprocess.run(["schtasks.exe", "/Query", "/TN", TASK_NAME], capture_output=True, timeout=15).returncode != 0, f"{TASK_NAME} still registered after uninstall")
+    _req(subprocess.run(["sc.exe", "query", SERVICE_NAME], capture_output=True, timeout=15).returncode == 1060, f"{SERVICE_NAME} still registered after uninstall")
+    tsk = subprocess.run(["schtasks.exe", "/Query", "/TN", TASK_NAME], capture_output=True, text=True, timeout=15)
+    _req(is_task_absent(tsk.returncode, tsk.stderr), f"{TASK_NAME} still registered or query failed after uninstall (rc={tsk.returncode}): {tsk.stderr}")
+    _req(not (inboxes := _win_list_residual_inboxes(prog_data_parent)), f"Residual ProgramData inbox directories remained after uninstall: {inboxes}")
+    if prog_data_parent is not None:
+        _req(not (stages := _list_residual_updater_stages(prog_data_parent / "Zan" / "Updater")), f"Residual ProgramData/Zan/Updater stage/apply dirs remained: {stages}")
     for d in reversed(created_prog_dirs):
         if d.exists():
             shutil.rmtree(d)
@@ -813,17 +1302,23 @@ def run_drill(args: argparse.Namespace) -> dict[str, Any]:
     with urllib.request.urlopen(urllib.request.Request(latest_feed_url(feed_base), headers={"User-Agent": "Zan-ADR010-Drill/1.0"}), timeout=30) as resp:
         preflight = validate_live_feed_preflight(parse_signed_manifest(resp.read().decode("utf-8")), base_ver, target_ver, allow_full_fallback=args.allow_full_fallback)
     _req(preflight["ok"], f"Live feed preflight failed: {preflight['errors']}")
-    work_dir = Path(tempfile.mkdtemp(prefix="zan-adr010-drill-"))
+    target_layout = preflight["winInstallLayout"]
+    work_dir = Path(tempfile.mkdtemp(prefix="zan-win-upgrade-drill-"))
     profile = work_dir / "profile"
     profile.mkdir(parents=True, exist_ok=True)
     nonce = secrets.token_hex(8)
-    bookmark_name, server = f"Zan ADR-010 {nonce}", LocalDrillServer(nonce)
+    bookmark_name, server = f"Zan Upgrade Drill {nonce}", LocalDrillServer(nonce)
     path1, path2, path3 = {"passed": False, "persistencePassed": False}, {"passed": False, "persistencePassed": False}, {"passed": False, "persistencePassed": False}
     live_session: BrowserSession | None = None
     owned_install, created_prog_dirs = False, []
 
     def _build_final(primary_err: str, cleanup_err: str) -> dict[str, Any]:
-        return build_report(legacy_version=legacy_ver, base_version=base_ver, target_version=target_ver, package_source_url=feed_base, path1=path1, path2=path2, path3=path3, preflight=preflight, error=f"{primary_err}; {cleanup_err}".strip("; "))
+        return build_report(
+            legacy_version=legacy_ver, base_version=base_ver, target_version=target_ver,
+            package_source_url=feed_base, path1=path1, path2=path2, path3=path3,
+            preflight=preflight, error=f"{primary_err}; {cleanup_err}".strip("; "),
+            target_layout=target_layout,
+        )
 
     def flush() -> dict[str, Any]:
         rep = _build_final("", "")
@@ -854,7 +1349,7 @@ def run_drill(args: argparse.Namespace) -> dict[str, Any]:
         server.close()
         if owned_install:
             try:
-                _cleanup_owned_install(install_root, created_prog_dirs)
+                _cleanup_owned_install(install_root, created_prog_dirs, prog_data.parent)
             except Exception as exc:
                 errs.append(f"install cleanup: {exc}")
         shutil.rmtree(work_dir, ignore_errors=True)
@@ -863,9 +1358,142 @@ def run_drill(args: argparse.Namespace) -> dict[str, Any]:
         if owned_install and ownership_marker is not None:
             ownership_marker.unlink(missing_ok=True)
 
+    def _body_adr011() -> None:
+        nonlocal live_session, owned_install, path1, path2, path3
+        # ---- PATH 1: Base signed install (0.5.14 v2 or 0.5.15 v1) + full profile baseline ----
+        base_exe = work_dir / f"Zan-Setup-{base_ver}-win32-x64.exe"
+        target_exe = work_dir / f"Zan-Setup-{target_ver}-win32-x64.exe"
+        base_dl = {**_download_file(setup_download_url(feed_base, base_ver), base_exe), "authenticode": _win_verify_authenticode(base_exe)}
+        target_dl = {**_download_file(setup_download_url(feed_base, target_ver), target_exe), "authenticode": _win_verify_authenticode(target_exe)}
+        _req(target_dl["sha256"] == preflight["installerSha256"], f"Path 1: target installer sha256={target_dl['sha256']!r} != latest.json {preflight['installerSha256']!r}")
+
+        owned_install = True
+        if ownership_marker is not None:
+            ownership_marker.parent.mkdir(parents=True, exist_ok=True)
+            ownership_marker.write_text(f"nonce={nonce}\n", encoding="utf-8")
+
+        _req((rc := _run_setup_silent(base_exe)) == 0, f"Path 1: base {base_ver} Setup /S failed rc={rc}")
+        base_marker = parse_machine_marker((install_root / ".zan-installed").read_text(encoding="utf-8"))
+        base_is_v2 = base_marker.get("layout") == LAYOUT_V2
+        if base_is_v2:
+            base_layout_check = validate_v2_layout(install_root, base_ver, _win_display_version(), require_shell_dll=True)
+            _req(base_layout_check["ok"], f"Path 1: base v2 layout failed: {base_layout_check['errors']}")
+            _req(subprocess.run(["sc.exe", "query", SERVICE_NAME], capture_output=True).returncode == 0 and subprocess.run(["schtasks.exe", "/Query", "/TN", TASK_NAME], capture_output=True).returncode == 0, "Path 1: base v2 ZanUpdateService or ZanUpdateTaskMachine missing")
+            base_dacl: dict[str, Any] = validate_service_dacl(subprocess.run(["sc.exe", "sdshow", SERVICE_NAME], capture_output=True, text=True, check=True).stdout)
+            _req(base_dacl["ok"], f"Path 1: base service DACL failed: {base_dacl['errors']}")
+            base_expected_rel = rf"app-{base_ver}\chrome.exe"
+        else:
+            base_layout_check = validate_adr011_layout(install_root, base_ver, _win_display_version(), require_shell_dll=True)
+            _req(base_layout_check["ok"], f"Path 1: base ADR-011 layout failed: {base_layout_check['errors']}")
+            base_dacl = {}
+            base_expected_rel = r"Application\chrome.exe"
+
+        seed_profile_files(profile, server.seed_url, bookmark_name)
+        live_session = (sess1 := _launch_via_launcher(install_root, profile, "about:blank", strict_current=True))
+        _req(Path(sess1.image).resolve() == (install_root / base_expected_rel).resolve(), f"Path 1: base image={sess1.image!r}, want {base_expected_rel!r}")
+        sess1.cdp.navigate_and_eval(server.seed_url, "window.__drillSeed()")
+        _graceful_close_browser(sess1, profile)
+        live_session = None
+
+        login_sentinel = f"login_{nonce}"
+        seed_login_data_sentinel(profile, login_sentinel)
+        live_session = (sess1b := _launch_via_launcher(install_root, profile, "about:blank", strict_current=True))
+        _req(Path(sess1b.image).resolve() == (install_root / base_expected_rel).resolve(), f"Path 1: baseline verify image={sess1b.image!r}")
+        baseline = _verify_browser_persistence(sess1b, server, profile, bookmark_name)
+        live_session = None
+        _req(
+            baseline["httpCookie"] == server.http_cookie_val and baseline["jsCookie"] == server.js_cookie_val
+            and baseline["localStorage"] == server.ls_val and baseline["indexedDb"] == server.idb_val
+            and baseline["preferencesZanSeed"] == DEFAULT_ZAN_PREFS and baseline["bookmarkPresent"]
+            and baseline["historyPresent"] and baseline["loginDataPresent"]
+            and baseline["loginDataSentinel"] == login_sentinel and not baseline["crashDumps"],
+            f"Path 1: baseline persistence failed: {baseline}",
+        )
+        path1 = {
+            "passed": True, "persistencePassed": True,
+            "baseDownload": base_dl, "targetDownload": target_dl,
+            "baseLayout": base_marker.get("layout", ""), "baseLayoutCheck": base_layout_check,
+            "baseServiceDacl": base_dacl, "baseBrowserImage": sess1b.image,
+        }
+        flush()
+
+        # ---- PATH 2: Real ADR-011 upgrade handoff to fixed Application\chrome.exe ----
+        t0 = time.monotonic()
+        if base_is_v2:
+            handoff_mode = "v0514_service_live_handoff"
+            pre_status_raw = read_text_tolerant(install_root / "updater-status.json") or ""
+            trigger_info = _trigger_service_no_uac()
+            handoff_detail = _wait_for_service_removal(
+                install_root,
+                target_version=target_ver,
+                watermark_path=prog_data / "Updater" / "watermark.json",
+                pre_status_raw=pre_status_raw,
+                timeout_s=300.0,
+            )
+        else:
+            handoff_mode = "adr011_fixed_dir_setup_upgrade"
+            trigger_info = {}
+            _req((rc := _run_setup_silent(target_exe)) == 0, f"Path 2: target {target_ver} Setup /S failed rc={rc}")
+            handoff_detail = {"setupExitCode": rc}
+
+        adr011_layout = validate_adr011_layout(install_root, target_ver, _win_display_version(), require_shell_dll=True)
+        _req(adr011_layout["ok"], f"Path 2: ADR-011 layout check failed: {adr011_layout['errors']}")
+        retirement = _win_check_adr011_retirement(prog_data.parent)
+        _req(retirement["ok"], f"Path 2: ADR-011 service/task/inbox retirement failed: {retirement['errors']}")
+        reg_state, shortcuts = _win_read_integration_state()
+        integration = validate_windows_integration(install_root, target_ver, reg_state, shortcuts)
+        _req(integration["ok"], f"Path 2: Windows registry/shortcut integration failed: {integration['errors']}")
+
+        installed_sigs = {
+            rel: _win_verify_authenticode(install_root / rel)
+            for rel in (r"Application\chrome.exe", "ZanLauncher.exe", "zan-updater.exe", "Uninstall.exe")
+        }
+        st_proc = subprocess.run([str(install_root / "zan-updater.exe"), "status", "--user-data-dir", str(profile)], capture_output=True, text=True, timeout=30)
+        _req(st_proc.returncode == 0 and bool(st_proc.stdout.strip()), f"Path 2: new zan-updater.exe status failed rc={st_proc.returncode}: {st_proc.stdout}{st_proc.stderr}")
+        updater_status = json.loads(st_proc.stdout.strip().splitlines()[-1])
+        _req(updater_status.get("state") != "staged_app", f"Path 2: new zan-updater.exe status polluted by legacy updater-status.json: {updater_status}")
+
+        img2, diff_p2 = launch_verify_close("Path 2 ADR-011", r"Application\chrome.exe", baseline, strict=True)
+        path2 = {
+            "passed": True, "persistencePassed": True,
+            "handoffMode": handoff_mode, "trigger": trigger_info, "handoffDetail": handoff_detail,
+            "upgradeElapsedSeconds": round(time.monotonic() - t0, 2),
+            "adr011Layout": adr011_layout, "retirement": retirement, "integration": integration,
+            "installedAuthenticode": installed_sigs, "updaterStatus": updater_status,
+            "postUpgradeBrowserImage": img2, "persistenceDiff": diff_p2,
+        }
+        flush()
+
+        # ---- PATH 3: (a) Older Setup /S downgrade refusal (rc=17) + (b) Silent uninstall zero-residue ----
+        rc_dg = _run_setup_silent(base_exe)
+        after_ver = _read_bundle_version(install_root / "Application" / "zan-version.json")
+        after_app = resolve_expected_active_app(install_root, strict_current=True) or ""
+        dg_chk = classify_downgrade_result(rc_dg, target_ver, after_ver, after_app, _win_display_version(), expected_app_dir="Application")
+        post_dg_layout = validate_adr011_layout(install_root, target_ver, _win_display_version(), require_shell_dll=True)
+        post_dg_retire = _win_check_adr011_retirement(prog_data.parent)
+        _req(dg_chk["ok"] and post_dg_layout["ok"] and post_dg_retire["ok"], f"Path 3a: downgrade/layout/retirement check failed: {dg_chk['errors']} {post_dg_layout['errors']} {post_dg_retire['errors']}")
+        img_dg, diff_p3 = launch_verify_close("Path 3a post-downgrade-refusal", r"Application\chrome.exe", baseline, strict=True)
+
+        uninst_res = subprocess.run([str(install_root / "Uninstall.exe"), "/S"], timeout=120, capture_output=True, text=True)
+        _req(uninst_res.returncode == 0, f"Path 3b: Uninstall.exe /S failed rc={uninst_res.returncode}: {uninst_res.stdout}{uninst_res.stderr}")
+        dl = time.monotonic() + 30.0
+        while install_root.exists() and time.monotonic() < dl:
+            time.sleep(0.25)
+        uninst_chk = _win_check_uninstall_residue(install_root, prog_data.parent, profile, expected_login_sentinel=login_sentinel)
+        _req(uninst_chk["ok"], f"Path 3b: silent uninstall residue check failed: {uninst_chk['errors']}")
+        path3 = {
+            "passed": True, "persistencePassed": True,
+            "downgradeRefusal": {**dg_chk, "postRefusalLayout": post_dg_layout, "postRefusalRetirement": post_dg_retire, "postRefusalBrowserImage": img_dg, "persistenceDiff": diff_p3},
+            "silentUninstall": uninst_chk,
+        }
+        flush()
+
     def _body() -> None:
         nonlocal live_session, owned_install, path1, path2, path3
-        # ---- PATH 1: v1 install -> 1a ProgramData compat handoff -> 1b --layout-v2 migration ----
+        if target_layout == WIN_LAYOUT_APP_V1:
+            _body_adr011()
+            return
+        # ---- Legacy ADR-010 PATH 1: v1 install -> 1a ProgramData compat handoff -> 1b --layout-v2 migration ----
         legacy_exe, base_exe = work_dir / f"Zan-Setup-{legacy_ver}-win32-x64.exe", work_dir / f"Zan-Setup-{base_ver}-win32-x64.exe"
         legacy_dl = {**_download_file(setup_download_url(feed_base, legacy_ver), legacy_exe), "authenticode": _win_verify_authenticode(legacy_exe)}
         base_dl = {**_download_file(setup_download_url(feed_base, base_ver), base_exe), "authenticode": _win_verify_authenticode(base_exe)}
@@ -1035,8 +1663,8 @@ def _extract_report_out_from_argv(argv: list[str] | None) -> Path:
     return Path("adr010-real-upgrade-report.json")
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
-    ap = argparse.ArgumentParser(description="ADR-010 real-package Windows in-place upgrade drill")
-    for name, default in (("--legacy-version", "0.5.11"), ("--base-version", "0.5.12"), ("--target-version", "0.5.13"), ("--feed-base-url", "https://zan.bz/r"), ("--report-out", "adr010-real-upgrade-report.json"), ("--ownership-marker", "")):
+    ap = argparse.ArgumentParser(description="Windows real-package in-place upgrade drill (ADR-011 / ADR-010)")
+    for name, default in (("--legacy-version", "0.5.11"), ("--base-version", "0.5.14"), ("--target-version", "0.5.15"), ("--feed-base-url", "https://zan.bz/r"), ("--report-out", "adr010-real-upgrade-report.json"), ("--ownership-marker", "")):
         ap.add_argument(name, default=default)
     ap.add_argument("--allow-full-fallback", action="store_true")
     return ap.parse_args(argv)
