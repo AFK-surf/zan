@@ -8,6 +8,7 @@ import json
 import os
 import plistlib
 import signal
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -164,34 +165,34 @@ class TestStatusPendingRelaunchAndExit(unittest.TestCase):
 
         app = Path("/tmp/Zan.app")
 
-        def run_case(pid: int, waits: list[int | Exception], *, call_exc: Exception | None = None) -> tuple[int, list[str], list]:
+        def run_case(pid: int, waits: list[int | Exception], *, call_exc: Exception | None = None) -> tuple[tuple[int, bool], list[str], list]:
             events: list[str] = []
             cdp = FakeCdp(events, call_exc=call_exc)
             proc = FakeProc(pid, waits, events)
             tracked: list = [proc]
             with mock.patch.object(drill.os, "kill", side_effect=lambda p, sig: events.append(f"kill:{p}:{signal.Signals(sig).name}")):
-                rc = drill._close_browser_clean(proc, cdp, pid, app, tracked, wait_residual=False)  # type: ignore[arg-type]
-            return rc, events, tracked
+                res = drill._close_browser_clean(proc, cdp, pid, app, tracked, wait_residual=False)  # type: ignore[arg-type]
+            return res, events, tracked
 
         # Path A: Browser.close causes clean rc=0 exit within 8s -> no SIGTERM sent.
-        rc_a, ev_a, tr_a = run_case(1234, [0])
-        self.assertEqual(rc_a, 0)
+        res_a, ev_a, tr_a = run_case(1234, [0])
+        self.assertEqual(res_a, (0, False))
         self.assertEqual(ev_a, ["call:Browser.close", "close", "wait:8.0"])
         self.assertEqual(tr_a, [])
 
         # Path B: Browser.close times out after 8s -> falls back to SIGTERM and waits 10s.
-        rc_b, ev_b, tr_b = run_case(5678, [subprocess.TimeoutExpired("Chromium", 8.0), -signal.SIGTERM])
-        self.assertEqual(rc_b, -signal.SIGTERM)
+        res_b, ev_b, tr_b = run_case(5678, [subprocess.TimeoutExpired("Chromium", 8.0), -signal.SIGTERM])
+        self.assertEqual(res_b, (-signal.SIGTERM, True))
         self.assertEqual(ev_b, ["call:Browser.close", "close", "wait:8.0", "kill:5678:SIGTERM", "wait:10.0"])
         self.assertEqual(tr_b, [])
 
         # Path C: Browser.close raises TimeoutError -> still runs close -> wait(8.0) -> SIGTERM -> wait(10.0).
-        rc_c, ev_c, tr_c = run_case(
+        res_c, ev_c, tr_c = run_case(
             9012,
             [subprocess.TimeoutExpired("Chromium", 8.0), 128 + signal.SIGTERM],
             call_exc=TimeoutError("cdp timeout"),
         )
-        self.assertEqual(rc_c, 128 + signal.SIGTERM)
+        self.assertEqual(res_c, (128 + signal.SIGTERM, True))
         self.assertEqual(ev_c, ["call:Browser.close", "close", "wait:8.0", "kill:9012:SIGTERM", "wait:10.0"])
         self.assertEqual(tr_c, [])
 
@@ -457,7 +458,7 @@ class TestAntiFalseGreenHardening(unittest.TestCase):
         }
         with (
             mock.patch.object(drill, "_launch_chromium", return_value=(mock.Mock(), mock.Mock(), 42)),
-            mock.patch.object(drill, "_close_browser_clean", return_value=0),
+            mock.patch.object(drill, "_close_browser_clean", return_value=(0, False)),
             mock.patch.object(drill, "read_disk_persistence", return_value=disk_ok),
         ):
             with mock.patch.object(drill, "_verify_web_persistence", return_value=web_ok):
@@ -485,7 +486,7 @@ class TestAntiFalseGreenHardening(unittest.TestCase):
                     mock.patch.object(drill, "seed_profile_files"),
                     mock.patch.object(drill, "_launch_chromium", return_value=(mock.Mock(), mock.Mock(), 42)),
                     mock.patch.object(drill, "_verify_web_persistence", return_value=web_ok),
-                    mock.patch.object(drill, "_close_browser_clean", return_value=0),
+                    mock.patch.object(drill, "_close_browser_clean", return_value=(0, False)),
                     mock.patch.object(drill, "read_disk_persistence", return_value=bad_disk),
                 ):
                     with self.assertRaisesRegex(RuntimeError, r"Path 2: baseline persistence failed"):
@@ -703,6 +704,7 @@ class TestAntiFalseGreenHardening(unittest.TestCase):
                     mock.patch.object(drill, "_unpack_app", side_effect=[app1, app2]),
                     mock.patch.object(drill, "read_info_plist_version", side_effect=["0.5.14", "0.5.15", "0.5.14"]),
                     mock.patch.object(drill, "_verify_codesign", return_value=cs_ok),
+                    mock.patch.object(drill, "probe_keychain_status", return_value={"supported": True, "statusRc": 0, "unlocked": True}),
                     mock.patch.object(drill, "_seed_and_capture_baseline", return_value=baseline),
                     mock.patch.object(drill, "_run_updater_check", return_value=chk_ok),
                     mock.patch.object(drill, "_verify_upgraded_persistence", return_value=({}, baseline, list(drill.PERSISTENCE_VERIFIED_FIELDS))),
@@ -738,6 +740,13 @@ class TestAntiFalseGreenHardening(unittest.TestCase):
             self.assertTrue(rep["paths"]["relaunch"]["lingeringCrashpadSimulated"])
             self.assertFalse(rep["paths"]["relaunch"]["lingeringCrashpadVerified"])
             self.assertEqual(rep["paths"]["relaunch"]["relaunchTrigger"], "cli_bundle_updater")
+            self.assertIn("keychainInfo", rep["preflight"])
+            self.assertEqual(rep["preflight"]["keychainModeRequested"], "auto")
+            self.assertEqual(rep["preflight"]["keychainModeUsed"], "real")
+            self.assertEqual(rep["preflight"]["keychainAlignment"], "real-aligned")
+            self.assertIn("afterBaseline", rep["paths"]["coldLaunch"]["cookieCheckpoints"])
+            self.assertIn("afterBaseline", rep["paths"]["relaunch"]["cookieCheckpoints"])
+            self.assertIn("beforeRelaunch", rep["paths"]["relaunch"]["cookieCheckpoints"])
 
     def test_sigstop_refused_if_pid_replaced_by_chromium_before_pause(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -810,6 +819,7 @@ class TestAntiFalseGreenHardening(unittest.TestCase):
                     mock.patch.object(drill, "_unpack_app", side_effect=[app1, app2]),
                     mock.patch.object(drill, "read_info_plist_version", side_effect=["0.5.14", "0.5.15", "0.5.14"]),
                     mock.patch.object(drill, "_verify_codesign", return_value=cs_ok),
+                    mock.patch.object(drill, "probe_keychain_status", return_value={"supported": True, "statusRc": 0, "unlocked": True}),
                     mock.patch.object(drill, "_seed_and_capture_baseline", return_value=baseline),
                     mock.patch.object(drill, "_run_updater_check", return_value=chk_ok),
                     mock.patch.object(drill, "_verify_upgraded_persistence", return_value=({}, baseline, list(drill.PERSISTENCE_VERIFIED_FIELDS))),
@@ -828,6 +838,491 @@ class TestAntiFalseGreenHardening(unittest.TestCase):
             self.assertFalse(rep["overallPassed"])
             self.assertFalse(rep["paths"]["relaunch"]["lingeringCrashpadSimulated"])
             self.assertEqual(rep["paths"]["relaunch"]["relaunchTrigger"], "")
+
+
+class TestCookieStoreDiagnosticsAndKeychainProbe(unittest.TestCase):
+    @staticmethod
+    def _create_cookie_db(db_path: Path, rows: list[tuple[str, str, bytes, str]]) -> None:
+        db_path.parent.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(str(db_path))
+        try:
+            conn.execute(
+                "CREATE TABLE cookies ("
+                "name TEXT NOT NULL, host_key TEXT NOT NULL, "
+                "encrypted_value BLOB NOT NULL, value TEXT NOT NULL)"
+            )
+            conn.executemany(
+                "INSERT INTO cookies (name, host_key, encrypted_value, value) VALUES (?, ?, ?, ?)",
+                rows,
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+    def test_inspect_cookie_store_empty_profile(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            snap = drill.inspect_cookie_store(Path(tmp))
+            for rel in ("Default/Cookies", "Default/Network/Cookies"):
+                st = snap["stores"][rel]
+                self.assertFalse(st["exists"])
+                self.assertEqual(st["sizeBytes"], 0)
+                self.assertFalse(st["walExists"])
+                self.assertFalse(st["journalExists"])
+                self.assertEqual(st["rowCount"], 0)
+                self.assertEqual(st["rows"], [])
+                self.assertNotIn("error", st)
+            self.assertEqual(snap["localState"], {"exists": False, "osCryptKeys": []})
+
+    def test_inspect_cookie_store_v10_v11_prefixes_wal_and_no_secret_leak(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            profile = Path(tmp)
+            secret_plain = "SUPER_SECRET_PLAIN_COOKIE_987654"
+            secret_cipher_tail = b"TOP_SECRET_CIPHERTEXT_PAYLOAD_XYZ"
+            secret_unknown_bytes = b"\xde\xad\xbe\xef" + secret_cipher_tail
+            secret_os_crypt_val = "BASE64_ENCRYPTED_MASTER_KEY_DO_NOT_LEAK"
+
+            legacy_db = profile / "Default" / "Cookies"
+            self._create_cookie_db(
+                legacy_db,
+                [
+                    ("legacy_v11", "127.0.0.1", b"v11" + secret_cipher_tail, ""),
+                    ("legacy_unknown", "127.0.0.1", secret_unknown_bytes, ""),
+                ],
+            )
+
+            net_db = profile / "Default" / "Network" / "Cookies"
+            self._create_cookie_db(
+                net_db,
+                [
+                    ("zan_adr010_js", "127.0.0.1", b"v10" + secret_cipher_tail, ""),
+                    ("zan_adr010_http", "127.0.0.1", b"", secret_plain),
+                ],
+            )
+            # Keep an open WAL writer connection to verify isolated snapshot works with live -wal.
+            wal_conn = sqlite3.connect(str(net_db))
+            try:
+                wal_conn.execute("PRAGMA journal_mode=WAL")
+                wal_conn.execute("PRAGMA wal_autocheckpoint=0")
+                wal_conn.execute(
+                    "INSERT INTO cookies (name, host_key, encrypted_value, value) VALUES (?, ?, ?, ?)",
+                    ("zan_wal_cookie", "127.0.0.1", b"v10" + secret_cipher_tail, ""),
+                )
+                wal_conn.commit()
+                legacy_before = sorted(p.name for p in legacy_db.parent.iterdir())
+                net_before = sorted(p.name for p in net_db.parent.iterdir())
+
+                (profile / "Local State").write_text(
+                    json.dumps({"os_crypt": {"encrypted_key": secret_os_crypt_val, "audit_enabled": True}}),
+                    encoding="utf-8",
+                )
+
+                snap = drill.inspect_cookie_store(profile)
+                # Isolated snapshot must not create any -shm/-wal/-journal files in the source profile directories.
+                self.assertEqual(sorted(p.name for p in legacy_db.parent.iterdir()), legacy_before)
+                self.assertEqual(sorted(p.name for p in net_db.parent.iterdir()), net_before)
+            finally:
+                wal_conn.close()
+
+            serialized = json.dumps(snap)
+            self.assertNotIn(secret_plain, serialized)
+            self.assertNotIn(secret_cipher_tail.decode("ascii"), serialized)
+            self.assertNotIn(secret_os_crypt_val, serialized)
+            self.assertNotIn("deadbe", serialized.lower())
+            self.assertNotIn("763130", serialized)
+            self.assertNotIn("763131", serialized)
+
+            legacy = snap["stores"]["Default/Cookies"]
+            self.assertTrue(legacy["exists"])
+            self.assertGreater(legacy["sizeBytes"], 0)
+            self.assertFalse(legacy["walExists"])
+            self.assertFalse(legacy["journalExists"])
+            self.assertNotIn("error", legacy)
+            self.assertEqual(legacy["rowCount"], 2)
+            self.assertEqual(
+                legacy["rows"],
+                [
+                    {
+                        "name": "legacy_unknown",
+                        "hostKey": "127.0.0.1",
+                        "encFormat": "unknown",
+                        "encLen": len(secret_unknown_bytes),
+                        "plainLen": 0,
+                    },
+                    {
+                        "name": "legacy_v11",
+                        "hostKey": "127.0.0.1",
+                        "encFormat": "v11",
+                        "encLen": 3 + len(secret_cipher_tail),
+                        "plainLen": 0,
+                    },
+                ],
+            )
+
+            net = snap["stores"]["Default/Network/Cookies"]
+            self.assertTrue(net["exists"])
+            self.assertGreater(net["sizeBytes"], 0)
+            self.assertTrue(net["walExists"])
+            self.assertFalse(net["journalExists"])
+            self.assertNotIn("error", net)
+            self.assertEqual(net["rowCount"], 3)
+            self.assertEqual(
+                net["rows"],
+                [
+                    {
+                        "name": "zan_adr010_http",
+                        "hostKey": "127.0.0.1",
+                        "encFormat": "empty",
+                        "encLen": 0,
+                        "plainLen": len(secret_plain),
+                    },
+                    {
+                        "name": "zan_adr010_js",
+                        "hostKey": "127.0.0.1",
+                        "encFormat": "v10",
+                        "encLen": 3 + len(secret_cipher_tail),
+                        "plainLen": 0,
+                    },
+                    {
+                        "name": "zan_wal_cookie",
+                        "hostKey": "127.0.0.1",
+                        "encFormat": "v10",
+                        "encLen": 3 + len(secret_cipher_tail),
+                        "plainLen": 0,
+                    },
+                ],
+            )
+            self.assertEqual(snap["localState"], {"exists": True, "osCryptKeys": ["audit_enabled", "encrypted_key"]})
+
+    def test_inspect_cookie_store_corrupt_and_unreadable_fallback(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            profile = Path(tmp)
+            corrupt_net = profile / "Default" / "Network" / "Cookies"
+            corrupt_net.parent.mkdir(parents=True, exist_ok=True)
+            corrupt_net.write_bytes(b"not a valid sqlite database file at all")
+            Path(f"{corrupt_net}-journal").write_bytes(b"j")
+
+            bad_schema = profile / "Default" / "Cookies"
+            conn = sqlite3.connect(str(bad_schema))
+            try:
+                conn.execute("CREATE TABLE other (id INTEGER)")
+                conn.commit()
+            finally:
+                conn.close()
+
+            (profile / "Local State").write_text("{broken json", encoding="utf-8")
+
+            with mock.patch.object(drill.time, "sleep"):
+                snap = drill.inspect_cookie_store(profile)
+
+            self.assertTrue(snap["stores"]["Default/Network/Cookies"]["exists"])
+            self.assertTrue(snap["stores"]["Default/Network/Cookies"]["journalExists"])
+            self.assertIn("error", snap["stores"]["Default/Network/Cookies"])
+            self.assertEqual(snap["stores"]["Default/Network/Cookies"]["rowCount"], 0)
+            self.assertTrue(snap["stores"]["Default/Cookies"]["exists"])
+            self.assertIn("error", snap["stores"]["Default/Cookies"])
+            self.assertTrue(snap["localState"]["exists"])
+            self.assertEqual(snap["localState"]["osCryptKeys"], [])
+            self.assertIn("error", snap["localState"])
+
+    def test_probe_keychain_status_darwin_and_non_darwin(self) -> None:
+        with mock.patch.object(drill.sys, "platform", "linux"):
+            self.assertEqual(drill.probe_keychain_status(), {"supported": False, "platform": "linux"})
+
+        def make_fake_cdll(rc: int, status_bits: int) -> object:
+            class FakeFn:
+                def __call__(self, _kc: object, out_ptr: object) -> int:
+                    out_ptr._obj.value = status_bits  # type: ignore[attr-defined]
+                    return rc
+
+            class FakeLib:
+                def __init__(self) -> None:
+                    self.SecKeychainGetStatus = FakeFn()
+
+            return FakeLib()
+
+        with (
+            mock.patch.object(drill.sys, "platform", "darwin"),
+            mock.patch.object(drill.ctypes, "CDLL", return_value=make_fake_cdll(0, 0x7)),
+        ):
+            res = drill.probe_keychain_status()
+            self.assertEqual(res, {"supported": True, "statusRc": 0, "unlocked": True})
+
+        with (
+            mock.patch.object(drill.sys, "platform", "darwin"),
+            mock.patch.object(drill.ctypes, "CDLL", return_value=make_fake_cdll(0, 0x6)),
+        ):
+            res_locked = drill.probe_keychain_status()
+            self.assertEqual(res_locked, {"supported": True, "statusRc": 0, "unlocked": False})
+
+        with (
+            mock.patch.object(drill.sys, "platform", "darwin"),
+            mock.patch.object(drill.ctypes, "CDLL", return_value=make_fake_cdll(-25294, 0x1)),
+        ):
+            res_rc = drill.probe_keychain_status()
+            self.assertEqual(res_rc, {"supported": True, "statusRc": -25294, "unlocked": False})
+
+        with (
+            mock.patch.object(drill.sys, "platform", "darwin"),
+            mock.patch.object(drill.ctypes, "CDLL", side_effect=OSError("dlopen failed")),
+        ):
+            res_err = drill.probe_keychain_status()
+            self.assertTrue(res_err["supported"])
+            self.assertIn("OSError", res_err["error"])
+
+    def test_verify_upgraded_persistence_error_includes_cookie_checkpoints_summary(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            profile = Path(tmp) / "profile"
+            self._create_cookie_db(
+                profile / "Default" / "Network" / "Cookies",
+                [("zan_adr010_http", "127.0.0.1", b"v10encrypted_bytes", "")],
+            )
+            checkpoints = {"afterBaseline": drill.inspect_cookie_store(profile)}
+
+            # Simulate cookies wiped after relaunch before afterVerify runs.
+            conn = sqlite3.connect(str(profile / "Default" / "Network" / "Cookies"))
+            try:
+                conn.execute("DELETE FROM cookies")
+                conn.commit()
+            finally:
+                conn.close()
+
+            baseline = {
+                "httpCookie": "http_abc",
+                "jsCookie": "js_abc",
+                "localStorage": "ls_abc",
+                "indexedDb": "idb_abc",
+                "bookmarkPresent": True,
+                "historyPresent": True,
+                "preferencesZanSeed": dict(drill.DEFAULT_ZAN_PREFS),
+                "preferencesZanSha256": "a" * 64,
+                "crashDumps": [],
+            }
+            disk_ok = {
+                "preferencesZanSeed": dict(drill.DEFAULT_ZAN_PREFS),
+                "preferencesZanSha256": "a" * 64,
+                "bookmarkPresent": True,
+                "historyPresent": True,
+                "crashDumps": [],
+            }
+            web_missing_cookies = {
+                "httpCookie": "",
+                "jsCookie": "",
+                "localStorage": "ls_abc",
+                "indexedDb": "idb_abc",
+            }
+            fake_server = mock.Mock(seed_url="http://127.0.0.1:9999/seed")
+            flushed: list[str] = []
+            with (
+                mock.patch.object(drill, "_launch_chromium", return_value=(mock.Mock(), mock.Mock(), 42)),
+                mock.patch.object(drill, "_verify_web_persistence", return_value=web_missing_cookies),
+                mock.patch.object(drill, "_close_browser_clean", return_value=(0, False)),
+                mock.patch.object(drill, "read_disk_persistence", return_value=disk_ok),
+            ):
+                with self.assertRaises(RuntimeError) as ctx:
+                    drill._verify_upgraded_persistence(
+                        "Path 2", Path("/tmp/Zan.app"), profile, fake_server, "bm", baseline, [],
+                        cookie_checkpoints=checkpoints,
+                        on_checkpoint=lambda: flushed.append("afterVerify" if "afterVerify" in checkpoints else "missing"),
+                    )
+            msg = str(ctx.exception)
+            self.assertEqual(flushed, ["afterVerify"])
+            self.assertIn("Path 2: persistence mismatch", msg)
+            self.assertNotIn("http_abc", msg)
+            self.assertNotIn("js_abc", msg)
+            self.assertIn("cookieCheckpoints:", msg)
+            self.assertIn("afterBaseline", msg)
+            self.assertIn("fmt=v10", msg)
+            self.assertNotIn("763130", msg)
+            self.assertIn("afterVerify", msg)
+            self.assertIn("rows:0", msg)
+            self.assertIn("afterVerify", checkpoints)
+            self.assertEqual(checkpoints["afterVerify"]["stores"]["Default/Network/Cookies"]["rowCount"], 0)
+
+    def test_initial_reports_include_cookie_checkpoints(self) -> None:
+        self.assertEqual(drill.initial_cold_launch_report()["cookieCheckpoints"], {})
+        self.assertEqual(drill.initial_relaunch_report(simulate_lingering_requested=True)["cookieCheckpoints"], {})
+
+    def test_resolve_keychain_mode_and_launch_args(self) -> None:
+        unlocked = {"supported": True, "statusRc": 0, "unlocked": True}
+        locked = {"supported": True, "statusRc": 0, "unlocked": False}
+        err_rc = {"supported": True, "statusRc": -25294, "unlocked": False}
+
+        self.assertEqual(drill.resolve_keychain_mode("auto", unlocked), "real")
+        self.assertEqual(drill.resolve_keychain_mode("auto", locked), "mock")
+        self.assertEqual(drill.resolve_keychain_mode("auto", err_rc), "mock")
+        self.assertEqual(drill.resolve_keychain_mode("auto", {}), "mock")
+        self.assertEqual(drill.resolve_keychain_mode("auto", {"supported": True, "error": "OSError"}), "mock")
+        self.assertEqual(drill.resolve_keychain_mode("auto", {"statusRc": False, "unlocked": True}), "mock")
+        self.assertEqual(drill.resolve_keychain_mode("auto", {"statusRc": 0, "unlocked": 1}), "mock")
+        self.assertEqual(drill.resolve_keychain_mode("real", locked), "real")
+        self.assertEqual(drill.resolve_keychain_mode("mock", unlocked), "mock")
+        with self.assertRaises(ValueError):
+            drill.resolve_keychain_mode("invalid", unlocked)
+
+        app, profile = Path("/tmp/Zan.app"), Path("/tmp/profile")
+        real_args = drill.build_chromium_launch_args(app, profile, use_mock_keychain=False)
+        mock_args = drill.build_chromium_launch_args(app, profile, use_mock_keychain=True)
+        self.assertNotIn("--use-mock-keychain", real_args)
+        self.assertIn("--use-mock-keychain", mock_args)
+        self.assertEqual(real_args[0], str(app / "Contents" / "MacOS" / "Chromium"))
+        self.assertIn(f"--user-data-dir={profile}", real_args)
+
+        self.assertEqual(drill.parse_args([]).keychain_mode, "auto")
+        self.assertEqual(drill.parse_args(["--keychain-mode", "real"]).keychain_mode, "real")
+        self.assertEqual(drill.parse_args(["--keychain-mode", "mock"]).keychain_mode, "mock")
+        with self.assertRaises(SystemExit):
+            drill.parse_args(["--keychain-mode", "bogus"])
+
+    def test_write_report_atomic_and_finalize_io_error_does_not_mask_primary_error(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            rep_path = tmp_path / "sub" / "report.json"
+            drill._write_report(rep_path, {"ok": True, "step": 1})
+            self.assertEqual(json.loads(rep_path.read_text(encoding="utf-8")), {"ok": True, "step": 1})
+            self.assertEqual([p.name for p in rep_path.parent.iterdir()], ["report.json"])
+
+            # Failed atomic replace must preserve previous report and clean up temp file.
+            with mock.patch.object(drill.os, "replace", side_effect=OSError("disk full")):
+                with self.assertRaises(OSError):
+                    drill._write_report(rep_path, {"ok": False, "step": 2})
+            self.assertEqual(json.loads(rep_path.read_text(encoding="utf-8")), {"ok": True, "step": 1})
+            self.assertEqual([p.name for p in rep_path.parent.iterdir()], ["report.json"])
+
+            # In run_drill, an OSError while writing the failure report must NOT mask the primary RuntimeError.
+            manifest = {
+                "version": "0.5.15",
+                "paused": False,
+                "rolloutPercent": 100,
+                "platforms": {
+                    "darwin-arm64": {
+                        "archive": {"url": "https://zan.bz/r/releases/0.5.15/Zan-0.5.15-darwin-arm64.tar.gz", "size": 100},
+                        "deltas": [{"fromVersion": "0.5.14", "size": 10}],
+                    }
+                },
+            }
+            envelope = json.dumps({"signed": base64.b64encode(json.dumps(manifest).encode("utf-8")).decode("ascii")}).encode("utf-8")
+
+            class FakeResp:
+                def __enter__(self) -> "FakeResp":
+                    return self
+
+                def __exit__(self, *_a: object) -> None:
+                    return None
+
+                def read(self) -> bytes:
+                    return envelope
+
+            work_dir = tmp_path / "work"
+            work_dir.mkdir()
+            ns = drill.parse_args(["--report-out", str(rep_path)])
+            with contextlib.ExitStack() as stack:
+                for p in (
+                    mock.patch.object(drill.sys, "platform", "darwin"),
+                    mock.patch.object(drill.urllib.request, "urlopen", return_value=FakeResp()),
+                    mock.patch.object(drill.tempfile, "mkdtemp", return_value=str(work_dir)),
+                    mock.patch.object(drill, "LocalDrillServer", return_value=mock.Mock()),
+                    mock.patch.object(drill, "probe_keychain_status", return_value={"supported": True, "statusRc": 0, "unlocked": True}),
+                    mock.patch.object(drill, "_download_file", side_effect=RuntimeError("primary boom")),
+                    mock.patch.object(drill, "_write_report", side_effect=OSError("ro fs")),
+                ):
+                    stack.enter_context(p)
+                with self.assertRaisesRegex(RuntimeError, r"primary boom") as ctx:
+                    drill.run_drill(ns)
+                self.assertTrue(getattr(ctx.exception, "_report_written", False))
+
+            # CLI main() with an unwritable report path (e.g. a directory) must still propagate the primary error.
+            dir_report_path = tmp_path / "is-a-directory"
+            dir_report_path.mkdir()
+            with mock.patch.object(drill.sys, "platform", "darwin"):
+                with self.assertRaisesRegex(RuntimeError, r"--relaunch-updater not found"):
+                    drill.main(["--relaunch-updater", "/nonexistent/zan-updater", "--report-out", str(dir_report_path)])
+
+    def test_unlocked_keychain_rejects_mock_mode_and_redacts_cookie_values_in_errors(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            manifest = {
+                "version": "0.5.15",
+                "paused": False,
+                "rolloutPercent": 100,
+                "platforms": {
+                    "darwin-arm64": {
+                        "archive": {"url": "https://zan.bz/r/releases/0.5.15/Zan-0.5.15-darwin-arm64.tar.gz", "size": 100},
+                        "deltas": [{"fromVersion": "0.5.14", "size": 10}],
+                    }
+                },
+            }
+            envelope = json.dumps({"signed": base64.b64encode(json.dumps(manifest).encode("utf-8")).decode("ascii")}).encode("utf-8")
+
+            class FakeResp:
+                def __enter__(self) -> "FakeResp":
+                    return self
+
+                def __exit__(self, *_a: object) -> None:
+                    return None
+
+                def read(self) -> bytes:
+                    return envelope
+
+            ns = drill.parse_args(["--keychain-mode", "mock", "--report-out", str(tmp_path / "rep.json")])
+            with (
+                mock.patch.object(drill.sys, "platform", "darwin"),
+                mock.patch.object(drill.urllib.request, "urlopen", return_value=FakeResp()),
+                mock.patch.object(drill, "probe_keychain_status", return_value={"supported": True, "statusRc": 0, "unlocked": True}),
+            ):
+                with self.assertRaisesRegex(RuntimeError, r"--keychain-mode=mock cannot align"):
+                    drill.run_drill(ns)
+
+            # Error redaction: mismatch and baseline failure messages must never include secret cookie values.
+            secret_http = "HTTP_SECRET_VALUE_SHOULD_NOT_APPEAR"
+            secret_js = "JS_SECRET_VALUE_SHOULD_NOT_APPEAR"
+            baseline = {
+                "httpCookie": secret_http,
+                "jsCookie": secret_js,
+                "localStorage": "ls_secret",
+                "indexedDb": "idb_secret",
+                "bookmarkPresent": True,
+                "historyPresent": True,
+                "preferencesZanSeed": dict(drill.DEFAULT_ZAN_PREFS),
+                "preferencesZanSha256": "a" * 64,
+                "crashDumps": [],
+            }
+            res = drill.compare_persistence_snapshots(baseline, {**baseline, "httpCookie": "WRONG_HTTP_VAL", "jsCookie": ""})
+            self.assertFalse(res["ok"])
+            joined = " ".join(res["mismatches"])
+            self.assertIn("httpCookie: mismatch", joined)
+            self.assertIn("jsCookie: missing", joined)
+            self.assertNotIn(secret_http, joined)
+            self.assertNotIn("WRONG_HTTP_VAL", joined)
+            self.assertNotIn(secret_js, joined)
+
+            fake_server = mock.Mock(
+                seed_url="http://127.0.0.1:9999/seed",
+                http_cookie_val=secret_http,
+                js_cookie_val=secret_js,
+                ls_val="ls_secret",
+                idb_val="idb_secret",
+            )
+            disk_ok = {
+                "preferencesZanSeed": dict(drill.DEFAULT_ZAN_PREFS),
+                "preferencesZanSha256": "a" * 64,
+                "bookmarkPresent": True,
+                "historyPresent": True,
+                "crashDumps": [],
+            }
+            with (
+                mock.patch.object(drill, "seed_profile_files"),
+                mock.patch.object(drill, "_launch_chromium", return_value=(mock.Mock(), mock.Mock(), 42)),
+                mock.patch.object(drill, "_verify_web_persistence", return_value={"httpCookie": "BAD_HTTP", "jsCookie": secret_js, "localStorage": "ls_secret", "indexedDb": "idb_secret"}),
+                mock.patch.object(drill, "_close_browser_clean", return_value=(0, False)),
+                mock.patch.object(drill, "read_disk_persistence", return_value=disk_ok),
+            ):
+                with self.assertRaises(RuntimeError) as ctx:
+                    drill._seed_and_capture_baseline("Path 2", Path("/tmp/Zan.app"), tmp_path / "p", fake_server, "bm", [])
+            err_msg = str(ctx.exception)
+            self.assertIn("httpCookie", err_msg)
+            self.assertNotIn(secret_http, err_msg)
+            self.assertNotIn(secret_js, err_msg)
+            self.assertNotIn("BAD_HTTP", err_msg)
 
 
 if __name__ == "__main__":
