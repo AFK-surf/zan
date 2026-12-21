@@ -70,6 +70,12 @@ globalThis.fetch = async (url, init) => {
   assert.ok(key);
   record(`get ${key}`);
   const base = key === "latest.json" ? "0.3.8" : /^releases\/(0\.3\.[678])\/manifest\.json$/.exec(key)?.[1];
+  if (SCENARIO === "renew-get-fail-slow-build" && key === "latest.json") {
+    return new Response("fixture: latest GET failed", { status: 503 });
+  }
+  if (SCENARIO === "renew-tool-build-fail" && key === "latest.json") {
+    await new Promise((resolve) => setTimeout(resolve, 30));
+  }
   if (base) {
     const engineVersion = ["mixed-bases", "reordered"].includes(SCENARIO) && base === "0.3.7"
       ? JSON.parse(fs.readFileSync(new URL("../../../engine-manifest.json", import.meta.url))).engineVersion
@@ -109,7 +115,17 @@ let unsigned;
 const wrangler = path.join(TMPDIR, "wrangler");
 cp.execFileSync = (cmd, args, options) => {
   const arg = (flag) => args[args.indexOf(flag) + 1];
-  if (cmd === "pionc" && args[0] === "build") return "";
+  if (cmd === "pionc" && args[0] === "build") {
+    if (SCENARIO === "tool-build-fail" || SCENARIO === "renew-tool-build-fail") {
+      throw new Error("fixture: pionc build failed");
+    }
+    if (SCENARIO === "bucket-fail-slow-build" || SCENARIO === "renew-get-fail-slow-build") {
+      const outDir = path.dirname(arg("-o"));
+      assert.ok(fs.existsSync(outDir), `workDir ${outDir} removed before pionc build finished`);
+      record("pionc finished");
+    }
+    return "";
+  }
   if (cmd === "curl") return fs.writeFileSync(arg("-o"), "fixture");
   if (cmd === "aws") {
     if (args[0] === "--version") return "";
@@ -128,7 +144,14 @@ cp.execFileSync = (cmd, args, options) => {
     return wrangler;
   }
   if (cmd === "npx" || cmd === wrangler) {
-    if (args.includes("info")) return "";
+    if (args.includes("info")) {
+      if (SCENARIO === "bucket-fail-slow-build") throw new Error("fixture: bucket missing");
+      return "";
+    }
+    if (args.includes("create")) {
+      if (SCENARIO === "bucket-fail-slow-build") throw new Error("fixture: bucket create denied");
+      return "";
+    }
     assert.ok(args.includes("put"));
     const [bucket, ...parts] = arg("put").split("/");
     assert.equal(bucket, process.env.ZAN_RELEASES_BUCKET);
@@ -197,6 +220,10 @@ cp.execFile = (cmd, args, options, done) => {
       });
       return;
     }
+  }
+  if (cmd === "pionc" && (SCENARIO === "bucket-fail-slow-build" || SCENARIO === "renew-get-fail-slow-build")) {
+    setTimeout(finish, 40);
+    return;
   }
   setImmediate(finish);
 };

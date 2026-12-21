@@ -184,7 +184,11 @@ required_snippets = [
     "Notarize Zan.app",
     "Notarize Zan.dmg",
     "Staple and verify Zan.dmg",
+    "needs: [resolve-version, test-updater, native-ui-offline, macos-arm64, windows-x64, browser-mac, browser-win]",
+    "needs.test-updater.result == 'success' && needs.native-ui-offline.result == 'success' && needs.macos-arm64.result == 'success' && needs.windows-x64.result == 'success' &&",
     "needs.browser-mac.result == 'success' && needs.browser-win.result == 'success'",
+    '"Test Pion Updater & R2 Proxy"',
+    '"Native UI Offline Tests (C++20 Sanitizers & Python)"',
     'select(.status == "completed" and .conclusion == "success") | .run_attempt',
     'python3 .github/scripts/browser_desktops.py stage "$SOURCE_RUN" "$SOURCE_ATTEMPT"',
     'WORKFLOW_REF="${GITHUB_REF}"',
@@ -203,6 +207,66 @@ if 'diff -u <(git show "${RUN_SHA}:engine-manifest.json") engine-manifest.json' 
     sys.exit("release.yml must not require HEAD engine-manifest.json to equal RUN_SHA")
 if 'if [[ "${art_digest}" == sha256:* ]]; then' in text:
     sys.exit("release.yml must not silently skip missing/non-sha256 artifact digests")
+for job in ("macos-arm64", "windows-x64"):
+    marker = f"\n  {job}:\n"
+    if marker not in text:
+        sys.exit(f"release.yml missing job {job}")
+    block = text.split(marker, 1)[1].split("\n    steps:\n", 1)[0]
+    if "\n    needs: [resolve-version]\n" not in block:
+        sys.exit(f"release.yml {job} must start directly after resolve-version (4-way parallel dry-run)")
+
+# Verify reuse_run_id REQ_JOB loop matches actual job names in release.yml verbatim and rejects bad conclusions.
+import json, os, re, subprocess, textwrap
+
+def extract_job_name(job_id):
+    marker = f"\n  {job_id}:\n"
+    if marker not in text:
+        sys.exit(f"release.yml missing job {job_id}")
+    block = text.split(marker, 1)[1].split("\n    steps:\n", 1)[0]
+    m = re.search(r"(?m)^    name: (.+)$", block)
+    if not m:
+        sys.exit(f"release.yml job {job_id} missing name")
+    return m.group(1).strip()
+
+expected_req_jobs = [
+    extract_job_name("test-updater"),
+    extract_job_name("native-ui-offline"),
+    extract_job_name("macos-arm64"),
+    extract_job_name("windows-x64"),
+]
+loop_m = re.search(r"(?ms)(          for REQ_JOB in \\\n.*?          done\n)", text)
+if not loop_m:
+    sys.exit("release.yml missing REQ_JOB loop in Verify prior release run")
+loop_block = textwrap.dedent(loop_m.group(1))
+header = loop_block.split("; do", 1)[0]
+listed_req_jobs = re.findall(r'"([^"]+)"', header)
+if listed_req_jobs != expected_req_jobs:
+    sys.exit(f"release.yml REQ_JOB list mismatch: {listed_req_jobs!r} != {expected_req_jobs!r}")
+
+def run_req_job_loop(jobs_payload):
+    script = "set -euo pipefail\n" + loop_block
+    env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "JOBS_JSON": json.dumps({"jobs": jobs_payload}), "REUSE_RUN_ID": "999", "RUN_ATTEMPT": "1"}
+    return subprocess.run(["bash", "-c", script], env=env, capture_output=True, text=True)
+
+base_jobs = [{"name": n, "conclusion": "success"} for n in expected_req_jobs]
+ok_res = run_req_job_loop(base_jobs)
+if ok_res.returncode != 0:
+    sys.exit(f"REQ_JOB loop rejected all-success jobs: {ok_res.stderr}")
+
+offline_name = expected_req_jobs[1]
+negative_cases = [
+    ("failure", [({**j, "conclusion": "failure"} if j["name"] == offline_name else j) for j in base_jobs]),
+    ("cancelled", [({**j, "conclusion": "cancelled"} if j["name"] == offline_name else j) for j in base_jobs]),
+    ("skipped", [({**j, "conclusion": "skipped"} if j["name"] == offline_name else j) for j in base_jobs]),
+    ("missing", [j for j in base_jobs if j["name"] != offline_name]),
+    ("duplicate", base_jobs + [{"name": offline_name, "conclusion": "success"}]),
+]
+for label, payload in negative_cases:
+    res = run_req_job_loop(payload)
+    if res.returncode == 0:
+        sys.exit(f"REQ_JOB loop unexpectedly accepted negative case '{label}'")
+    if offline_name not in res.stderr:
+        sys.exit(f"REQ_JOB loop negative case '{label}' missing job name in stderr: {res.stderr!r}")
 PY
 PASS_COUNT=$((PASS_COUNT + 1))
 

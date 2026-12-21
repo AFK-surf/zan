@@ -289,17 +289,26 @@ async function extractArchive(toolBin, archivePath, outDir) {
 }
 
 const workDir = fs.mkdtempSync(path.join(os.tmpdir(), "zan-r2-publish-"));
+let toolBuildPromise;
 try {
-  // 1. Build zan-release-tool
+  publish: {
+  // 1. Start building zan-release-tool asynchronously so it overlaps R2 bucket setup / metadata fetch.
   const toolBin = path.join(workDir, process.platform === "win32" ? "zan-release-tool.exe" : "zan-release-tool");
   console.log("Building zan-release-tool ...");
-  buildPionTool({ out: toolBin });
+  buildPionTool({
+    out: toolBin,
+    run: (cmd, cmdArgs) => {
+      toolBuildPromise = runAsync(cmd, cmdArgs);
+      // Prevent unhandled rejection if an earlier step throws before toolBuildPromise is awaited.
+      toolBuildPromise.catch(() => {});
+    },
+  });
 
   // P1-2 + Review P1: Renewal mode — cryptographically verifies live latest.json AND cross-checks
   // against immutable releases/<ver>/manifest.json BEFORE re-signing a fresh TTL (prevents R2 signing oracle).
   if (renewLatestOnly) {
     ensureR2Bucket();
-    const liveRes = await fetchR2JsonObject("latest.json", r2StateOpts);
+    const [liveRes] = await Promise.all([fetchR2JsonObject("latest.json", r2StateOpts), toolBuildPromise]);
     if (!liveRes.found) {
       throw new Error(`Could not fetch live latest.json from R2 bucket ${R2_BUCKET}`);
     }
@@ -349,7 +358,7 @@ try {
     run(toolBin, signArgs);
     await r2Put("latest.json", signedPath, "application/json; charset=utf-8", "no-cache");
     console.log(`Renewed latest.json TTL for Zan ${liveManifest.version} successfully.`);
-    process.exit(0);
+    break publish;
   }
 
   // 2. Locate release assets
@@ -365,6 +374,10 @@ try {
     }
   }
 
+  // Overlap R2 bucket setup (and wrangler bootstrap) with the in-flight zan-release-tool compilation.
+  ensureR2Bucket();
+  await toolBuildPromise;
+
   const prevEnvPath = path.join(workDir, "prev-latest.json");
   async function currentTree(platform, archive, dir) {
     await extractArchive(toolBin, archive, dir);
@@ -372,8 +385,7 @@ try {
   }
 
   async function loadBases() {
-    // 5. Ensure target R2 bucket exists, then fetch & cryptographically verify live latest.json directly from R2.
-    ensureR2Bucket();
+    // 5. Fetch & cryptographically verify live latest.json directly from R2.
     // Fail before the minutes of delta building if an asset needs the S3 path and it is not usable.
     if (!dryRun && [macDmg, macTar, winExe, winZip].some((f) => shouldUploadViaS3(fs.statSync(f).size))) {
       await preflightS3Upload();
@@ -614,13 +626,15 @@ try {
     toUpload.push(...immutableObjects);
   }
 
-  await mapLimited(toUpload, 3, async (obj) => {
+  await mapLimited(toUpload, 4, async (obj) => {
     await r2Put(obj.key, obj.file, obj.ct, "public, max-age=31536000, immutable");
   });
 
   // 9. P1-1: Single atomic PUT flipping live latest.json LAST after all immutable assets exist.
   await r2Put("latest.json", latestUploadPath, "application/json; charset=utf-8", "no-cache");
   console.log(`Published Zan ${version} to R2 (${R2_BUCKET}) successfully.`);
+  }
 } finally {
+  await toolBuildPromise?.catch(() => {});
   fs.rmSync(workDir, { recursive: true, force: true });
 }
