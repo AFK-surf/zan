@@ -334,7 +334,7 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: ${{ runner.temp }}/pion-cas
-          key: zan-macos-ui-pion-cas-v2-${{ env.MACOS_TC_ID }}-${{ steps.deps.outputs.pion_rev }}-${{ steps.deps.outputs.invar_rev }}-${{ hashFiles('ui/packages/**', 'updater/pion/**', 'ui/scripts/deps-icons.sh', 'ui/scripts/gen_icon_pack.py', 'ui/scripts/icon_map.txt', 'ui/scripts/icon_pack_empty/**') }}
+          key: zan-macos-ui-pion-cas-v2-${{ env.MACOS_TC_ID }}-${{ steps.deps.outputs.pion_rev }}-${{ steps.deps.outputs.invar_rev }}-${{ hashFiles('ui/packages/**', 'updater/pion/**', 'ui/scripts/deps-icons.sh', 'ui/scripts/gen_icon_pack.py', 'ui/scripts/icon_map.txt', 'ui/scripts/icon_pack_empty/**', 'ui/scripts/build-mac-gpu.sh') }}
           restore-keys: |
             zan-macos-ui-pion-cas-v2-${{ env.MACOS_TC_ID }}-${{ steps.deps.outputs.pion_rev }}-${{ steps.deps.outputs.invar_rev }}-
 
