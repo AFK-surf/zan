@@ -7,7 +7,7 @@
 //
 // For the sidebar (100 tabs), the overlay (opened) and the toast, one after the other in one process (or only the one
 // ZAN_LEAK_SURFACE names, so that each can be measured in a process of its own, side by side): attach the
-// surface, put its native view in a window, push a snapshot, let a frame run, take the view out and detach. After
+// surface, put its native view in a window, push a snapshot, wait for its GPU completion receipt, then detach. After
 // ZAN_LEAK_WARM rounds that are not measured, three stretches of ZAN_LEAK_STRETCH rounds each, the process's memory
 // (phys_footprint, what Activity Monitor shows as Memory) read at the start and at the end of each stretch.
 //
@@ -57,10 +57,11 @@
 // Usage: appkit_leak_gate <libzan_invar_shell.dylib>
 // Prints one JSON line last (with ZAN_LEAK_BOTH=1, the short form's and then the long form's), and only when every
 // surface was measured (the one named, or all three); exit 0 when each is under the limit, 80 when one is over; 2 for a wrong usage or setting, 3 when the library does not load, 4 when a
-// surface does not attach, 5 when the process's memory cannot be read.
+// surface does not attach or present a frame, 5 when the process's memory cannot be read.
 
 #include "zan_invar_abi.h"
 #import <Cocoa/Cocoa.h>
+#import <QuartzCore/QuartzCore.h>
 #import <dlfcn.h>
 #import <mach/mach.h>
 #include <errno.h>
@@ -162,9 +163,20 @@ static NSString *snapshot(int kind) {
 static zan_invar_attach_fn attach_fn;
 static zan_invar_native_view_fn view_fn;
 static zan_invar_push_snapshot_fn push_fn;
+static zan_invar_request_presented_fn request_presented_fn;
+static zan_invar_cancel_presented_fn cancel_presented_fn;
 static zan_invar_detach_fn detach_fn;
 static ZanInvarHostVtable vt;
 static void *volatile selftest_kept;
+
+// Rounds and receipt callbacks both run on the main thread.
+static int32_t presented_sid;
+static uint64_t presented_ticket;
+static BOOL presented_done;
+
+static void on_presented(int32_t sid, uint64_t ticket) {
+  if (sid == presented_sid && ticket == presented_ticket) presented_done = YES;
+}
 
 // One attach, a frame with the snapshot, detach.
 static void one_round(NSWindow *win, int kind, NSString *snap) {
@@ -177,10 +189,29 @@ static void one_round(NSWindow *win, int kind, NSString *snap) {
     [win.contentView addSubview:box];
     const char *json = snap.UTF8String;
     push_fn(sid, json, (uint32_t)strlen(json));
-    pump(0.02);
+    presented_sid = sid;
+    presented_done = NO;
+    presented_ticket = request_presented_fn(sid);
+    if (!presented_ticket) die(4, "%s could not request frame receipt", name);
+
+    // Requesting the receipt schedules the next frame. Keep the view attached
+    // until the main thread receives its matching GPU completion.
+    double deadline = CACurrentMediaTime() + 5.0;
+    while (!presented_done) {
+      if (CACurrentMediaTime() >= deadline) {
+        cancel_presented_fn(sid, presented_ticket);
+        die(4, "%s frame completion timed out", name);
+      }
+      CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.005, true);
+    }
+    presented_sid = 0;
+    presented_ticket = 0;
     [box removeFromSuperview];
     detach_fn(sid);
-    pump(0.002);
+    // Run ready cleanup work without sleeping. Bound the drain in case sources keep firing.
+    for (int i = 0; i < 16; i++) {
+      if (CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0, true) != kCFRunLoopRunHandledSource) break;
+    }
   }
   if (selftest_kb > 0 && (selftest_kind == KINDS || selftest_kind == kind)) {
     // (kept on a chain the compiler cannot see the end of, or it would drop the allocation)
@@ -279,11 +310,16 @@ int main(int argc, const char **argv) {
     attach_fn = dlsym(lib, "zan_invar_attach");
     view_fn = dlsym(lib, "zan_invar_native_view");
     push_fn = dlsym(lib, "zan_invar_push_snapshot");
+    zan_invar_set_presented_callback_fn set_presented_callback = dlsym(lib, "zan_invar_set_presented_callback");
+    request_presented_fn = dlsym(lib, "zan_invar_request_presented");
+    cancel_presented_fn = dlsym(lib, "zan_invar_cancel_presented");
     detach_fn = dlsym(lib, "zan_invar_detach");
-    if (!init || !attach_fn || !view_fn || !push_fn || !detach_fn || init(ZAN_INVAR_ABI_VERSION) != 1) {
+    if (!init || !attach_fn || !view_fn || !push_fn || !detach_fn ||
+        !set_presented_callback || !request_presented_fn || !cancel_presented_fn || init(ZAN_INVAR_ABI_VERSION) != 1) {
       fprintf(stderr, "FAIL: ABI symbol lookup or init failed\n");
       return 3;
     }
+    set_presented_callback(on_presented);
     vt = (ZanInvarHostVtable){sizeof(vt), 0, on_invoke, on_drag_rects, NULL};
 
     static const NSSize sizes[KINDS] = {{240, 200}, {320, 160}, {360, 64}};

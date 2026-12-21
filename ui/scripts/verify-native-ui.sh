@@ -449,7 +449,7 @@ PY
     -I"$ROOT/engine/overlay/chrome/browser/ui/zan" \
     "$ROOT/ui/scripts/appkit_smoke.m" -o "$TMP_BIN" &
   SMOKE_CC=$!
-  clang -fobjc-arc -O2 -framework Cocoa \
+  clang -fobjc-arc -O2 -framework Cocoa -framework QuartzCore \
     -I"$ROOT/engine/overlay/chrome/browser/ui/zan" \
     "$ROOT/ui/scripts/appkit_leak_gate.m" -o "$LEAK_BIN" &
   LEAK_CC=$!
