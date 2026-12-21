@@ -104,6 +104,8 @@
 #include "chrome/browser/ui/zan/zan_toast_widget.h"
 #include "chrome/browser/ui/zan/zan_updater_bridge.h"
 #include "chrome/browser/ui/zan/zan_window_bridge.h"
+#include "chrome/browser/lifetime/browser_shutdown.h"
+#include "chrome/browser/ui/zan/zan_window_close_policy.h"
 #include "chrome/browser/ui/zan/zan_window_group.h"
 #include "chrome/common/chrome_paths.h"
 #if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)
@@ -1155,6 +1157,7 @@ void ZanInvarSidebar::RefreshSharedStoreState() {
     cached_archived_tabs_.clear();
     cached_tab_meta_by_url_.clear();
     cached_favorites_profile_id_.clear();
+    folders_loaded_for_profile_ = false;
     return;
   }
   const std::string pid = ProfileIdFor(prof);
@@ -1269,6 +1272,8 @@ void ZanInvarSidebar::OnSharedStoreRead(uint64_t seq,
       previous_folders = std::move(cached_folders_);
     }
     cached_favorites_profile_id_ = profile_id;
+    folders_loaded_for_profile_ =
+        (profile_status == "ok" || profile_status == "not_found");
     const base::DictValue* own = state.FindDict("profile");
     cached_arc_card_dismissed_ =
         own && own->FindBool("arcImportCardDismissed").value_or(false);
@@ -1572,6 +1577,67 @@ void ZanInvarSidebar::ReconcileActiveSpaceId() {
   }
 }
 
+void ZanInvarSidebar::ReconcileImportedTabPlacement(
+    const std::string& profile_id,
+    int tab_id) {
+  auto p_it = tab_placements_by_profile_.find(profile_id);
+  if (p_it == tab_placements_by_profile_.end()) {
+    return;
+  }
+  auto t_it = p_it->second.find(tab_id);
+  if (t_it == p_it->second.end()) {
+    return;
+  }
+  std::set<std::string> valid_space_ids;
+  std::string first_profile_space;
+  for (const base::Value& sp_item : cached_spaces_) {
+    const base::DictValue* sp = sp_item.GetIfDict();
+    if (!sp || EffectiveSpaceProfileId(*sp) != profile_id) {
+      continue;
+    }
+    if (const std::string* sid = sp->FindString("id"); sid && !sid->empty()) {
+      if (first_profile_space.empty()) {
+        first_profile_space = *sid;
+      }
+      valid_space_ids.insert(*sid);
+    }
+  }
+  // Only reconcile synchronously once the profile's spaces are loaded; cold
+  // startup restores reconcile when OnSharedStoreRead delivers cached_spaces_.
+  if (valid_space_ids.empty()) {
+    return;
+  }
+  TabPlacement& pl = t_it->second;
+  if ((!pl.space_id.empty() || pl.folder_id.empty()) &&
+      !valid_space_ids.contains(pl.space_id)) {
+    pl.space_id = valid_space_ids.contains(active_space_id_)
+                      ? active_space_id_
+                      : first_profile_space;
+  }
+  if (!pl.folder_id.empty() && folders_loaded_for_profile_ &&
+      cached_favorites_profile_id_ == profile_id) {
+    bool folder_ok = false;
+    for (const base::Value& item : cached_folders_) {
+      const base::DictValue* fd = item.GetIfDict();
+      if (!fd) {
+        continue;
+      }
+      const std::string* fid = fd->FindString("id");
+      if (!fid || *fid != pl.folder_id) {
+        continue;
+      }
+      const std::string* fspace = fd->FindString("spaceId");
+      if (!fspace || fspace->empty() || *fspace == pl.space_id) {
+        folder_ok = true;
+      }
+      break;
+    }
+    if (!folder_ok) {
+      pl.folder_id.clear();
+    }
+  }
+}
+
 void ZanInvarSidebar::ApplyInitialWindowPreferences(
     BrowserWindowInterface* browser) {
   if (!browser) {
@@ -1777,6 +1843,10 @@ void ZanInvarSidebar::BindTopToolbarPreference(Profile* profile) {
         kCrashReportingEnabledPref,
         base::BindRepeating(&ZanInvarSidebar::OnCrashReportingPrefChanged,
                             weak_factory_.GetWeakPtr()));
+    local_state_pref_.Add(
+        kWindowCloseTabPolicyPref,
+        base::BindRepeating(&ZanInvarSidebar::ScheduleCoalescedSnapshot,
+                            weak_factory_.GetWeakPtr()));
     SyncCrashReportingFromLocalState();
   }
   member_toolbar_pref_.Reset();
@@ -1818,6 +1888,7 @@ void ZanInvarSidebar::OnActiveProfileChanged(BrowserWindowInterface* host,
     cached_tab_meta_by_url_.clear();
     restoring_archive_ids_.clear();
     cached_favorites_profile_id_.clear();
+    folders_loaded_for_profile_ = false;
     if (favicon_fetcher_) {
       favicon_fetcher_->Reset();
     }
@@ -1995,6 +2066,7 @@ bool ZanInvarSidebar::Init() {
                       self->cached_archived_tabs_.clear();
                       self->cached_tab_meta_by_url_.clear();
                       self->cached_favorites_profile_id_.clear();
+                      self->folders_loaded_for_profile_ = false;
                     }
                   }
                 }
@@ -3166,6 +3238,9 @@ void ZanInvarSidebar::OnTabStripModelChanged(
     if (auto* active = GetActiveBrowser()) {
       if (auto space = TakeRestoredWindowSpace(active)) {
         active_space_id_ = std::move(*space);
+        if (!cached_spaces_.empty()) {
+          ReconcileActiveSpaceId();
+        }
       }
     }
     for (const auto& inserted : change.GetInsert()->contents) {
@@ -3180,6 +3255,7 @@ void ZanInvarSidebar::OnTabStripModelChanged(
           sessions::SessionTabHelper::IdForTab(inserted.contents).id();
       ApplyTransferredPlacementOrDefault(active_pid, tid);
       ImportSessionTab(inserted.contents, active_pid);
+      ReconcileImportedTabPlacement(active_pid, tid);
       SaveSessionTab(inserted.contents);
       if (surface_id_ > 0 &&
           SyncFaviconForWebContents(
@@ -3751,6 +3827,19 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
 
   if (method == "setPref") {
     const auto* key = params.FindString("key");
+    if (key && *key == kWindowCloseTabPolicyPref) {
+      const auto* str_value = params.FindString("value");
+      PrefService* local_state =
+          g_browser_process ? g_browser_process->local_state() : nullptr;
+      if (!local_state || !str_value ||
+          !IsValidWindowCloseTabPolicyString(*str_value)) {
+        Reply(reply_surface_id, req_id, false, base::Value("invalid_pref"));
+        return;
+      }
+      local_state->SetString(kWindowCloseTabPolicyPref, *str_value);
+      Reply(reply_surface_id, req_id, true, base::Value(true));
+      return;
+    }
     const auto value = params.FindBool("value");
     if (key && *key == kCrashReportingEnabledPref && value) {
       PrefService* local_state =
@@ -6519,9 +6608,12 @@ void ZanInvarSidebar::OnUpdaterRelaunchLaunched(int32_t reply_surface_id,
     return;
   }
   Reply(reply_surface_id, req_id, true, base::Value(true));
-  if (BrowserWindowInterface* target = GetActiveBrowser()) {
-    chrome::ExecuteCommand(target, IDC_EXIT);
+  BrowserWindowInterface* target = GetActiveBrowser();
+  if (!target) {
+    return;
   }
+  zan::ArmUpdateRestartPreserve();
+  chrome::ExecuteCommand(target, IDC_EXIT);
 }
 
 void ZanInvarSidebar::HandleSetDragRects(const ZanInvarRect* rects,
@@ -7813,6 +7905,13 @@ base::DictValue ZanInvarSidebar::BuildSnapshot() const {
   snap.Set("crashReportingEnabled",
            local_state ? local_state->GetBoolean(kCrashReportingEnabledPref)
                        : true);
+  snap.Set("windowCloseTabPolicy",
+           std::string(WindowCloseTabPolicyToString(
+               (local_state &&
+                local_state->FindPreference(kWindowCloseTabPolicyPref))
+                   ? ParseWindowCloseTabPolicy(
+                         local_state->GetString(kWindowCloseTabPolicyPref))
+                   : WindowCloseTabPolicy::kKeepAll)));
   snap.Set("autoPipEnabled",
            GetAutoPipDefaultEnabled(active ? active->GetProfile() : nullptr));
   snap.Set("topToolbarRequiresOwnWindow", GetActiveBrowser() != browser_);

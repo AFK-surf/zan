@@ -15,10 +15,16 @@ key = re.search(r'constexpr char kTopToolbarVisiblePref\[\] = "[^"]+";', SRC)
 HARNESS = r"""
 #include "zan_crash_config.h"
 #include "zan_little_zan_policy.h"
+#include "zan_window_close_policy.h"
 """ + STD_INCLUDES + r"""#include <fstream>
 using std::string;
+using zan::IsValidWindowCloseTabPolicyString;
 using zan::kCrashReportingEnabledPref;
 using zan::kLittleZanExternalLinks;
+using zan::kWindowCloseTabPolicyPref;
+using zan::ParseWindowCloseTabPolicy;
+using zan::WindowCloseTabPolicy;
+using zan::WindowCloseTabPolicyToString;
 namespace base { struct Value { template<class T> explicit Value(T) {} }; }
 bool launch_hidden = true;
 bool IsTopToolbarHiddenByDefault() { return launch_hidden; }
@@ -28,16 +34,36 @@ struct PrefService {
   std::optional<bool> value;
   bool little_zan = false;
   bool crash_reporting = true;
+  string window_close_policy = "keep_all";
   std::map<void*, std::map<string, std::function<void()>>> observers;
   explicit PrefService(string path) : path(path) {
     bool saved;
     if (std::ifstream(path) >> saved) value = saved;
+  }
+  const void* FindPreference(const char* key) const {
+    if (string(key) == kWindowCloseTabPolicyPref ||
+        string(key) == kCrashReportingEnabledPref) {
+      return this;
+    }
+    return nullptr;
   }
   const bool* GetUserPrefValue(const char* key) const { assert(string(key) == "zan.top_toolbar_visible"); return value ? &*value : nullptr; }
   bool GetBoolean(const char* key) const {
     if (string(key) == kLittleZanExternalLinks) return little_zan;
     if (string(key) == "zan.crash_reporting_enabled") return crash_reporting;
     return value.value_or(false);
+  }
+  string GetString(const char* key) const {
+    if (string(key) == kWindowCloseTabPolicyPref) return window_close_policy;
+    return "";
+  }
+  void SetString(const char* key, const string& val) {
+    assert(string(key) == kWindowCloseTabPolicyPref);
+    window_close_policy = val;
+    for (auto& [id, callbacks] : observers) {
+      auto it = callbacks.find(key);
+      if (it != callbacks.end()) it->second();
+    }
   }
   void SetBoolean(const char* key, bool visible) {
     if (string(key) == kLittleZanExternalLinks) {
@@ -98,12 +124,20 @@ bool IsTopToolbarHiddenForBrowser(Browser* b) { return !b->visible; }
 void SetTopToolbarHiddenForBrowser(Browser* b, bool hidden) { b->applied.push_back(!hidden); b->visible = !hidden; }
 bool SetTopToolbarVisible(Browser* b, bool visible) { b->applied.push_back(visible); b->visible = visible; return true; }
 struct Snapshot : std::map<string, bool> {
+  std::map<string, string> str_values;
   void Set(const char* key, bool value) { (*this)[key] = value; }
+  void Set(const char* key, std::string_view value) { str_values[key] = string(value); }
+  void Set(const char* key, const string& value) { str_values[key] = value; }
 };
 struct Params {
   bool value;
   string pref_key = kLittleZanExternalLinks;
-  const string* FindString(const char*) const { return &pref_key; }
+  std::optional<string> str_value;
+  const string* FindString(const char* k) const {
+    if (string(k) == "key") return &pref_key;
+    if (string(k) == "value") return str_value ? &*str_value : nullptr;
+    return nullptr;
+  }
   std::optional<bool> FindBool(const char*) const { return value; }
 };
 template<class T> struct WeakFactory { T* self; T* GetWeakPtr() { return self; } };
@@ -152,7 +186,13 @@ class ZanInvarSidebar {
   bool TopToolbarPreferredVisible(BrowserWindowInterface*) const;
   void ApplyTopToolbarPreference();
   void Set(bool visible, string method = "setTopToolbarVisible", string pref_key = kLittleZanExternalLinks) {
-    Params params{visible, std::move(pref_key)};
+    Params params{visible, std::move(pref_key), std::nullopt};
+    int reply_surface_id = 0, req_id = 1;
+    RPC
+  }
+  void SetStringPref(string pref_key, string val) {
+    string method = "setPref";
+    Params params{false, std::move(pref_key), std::move(val)};
     int reply_surface_id = 0, req_id = 1;
     RPC
   }
@@ -290,6 +330,20 @@ int main(int argc, char** argv) {
     assert(g_browser_process->local_state()->GetBoolean(kCrashReportingEnabledPref));
     next_crash_sentinel_ok = true;
     private_sidebar.expect_reply_ok = true;
+    // Window close tab policy is a Local State string pref with strict allowlist.
+    private_sidebar.SetStringPref(kWindowCloseTabPolicyPref, "keep_pinned");
+    assert(g_browser_process->local_state()->GetString(kWindowCloseTabPolicyPref) == "keep_pinned");
+    assert(first.delivered.str_values.at("windowCloseTabPolicy") == "keep_pinned");
+    private_sidebar.SetStringPref(kWindowCloseTabPolicyPref, "clear_all");
+    assert(g_browser_process->local_state()->GetString(kWindowCloseTabPolicyPref) == "clear_all");
+    assert(first.delivered.str_values.at("windowCloseTabPolicy") == "clear_all");
+    private_sidebar.expect_reply_ok = false;
+    private_sidebar.SetStringPref(kWindowCloseTabPolicyPref, "bogus_value");
+    assert(!private_sidebar.last_reply_ok);
+    assert(g_browser_process->local_state()->GetString(kWindowCloseTabPolicyPref) == "clear_all");
+    private_sidebar.expect_reply_ok = true;
+    private_sidebar.SetStringPref(kWindowCloseTabPolicyPref, "keep_all");
+    assert(first.delivered.str_values.at("windowCloseTabPolicy") == "keep_all");
     // Shell failure uses only the existing per-window fallback.
     SetTopToolbarVisible(&other, true);
     assert(!b.pref.GetBoolean("zan.top_toolbar_visible"));
@@ -313,7 +367,7 @@ start = bind_call("bool ZanInvarSidebar::Init()", "bool ZanInvarSidebar::OnAdded
 # not deliver the new profile's fields to an already-open Settings panel.
 switch_method = method("OnActiveProfileChanged")
 switch = switch_method[switch_method.index("  BindTopToolbarPreference("):switch_method.rindex("}")]
-toolbar_fields = ("littleZanExternalLinks", "crashReportingEnabled", "topToolbarVisible", "topToolbarPreferredVisible", "topToolbarRequiresOwnWindow")
+toolbar_fields = ("littleZanExternalLinks", "crashReportingEnabled", "windowCloseTabPolicy", "topToolbarVisible", "topToolbarPreferredVisible", "topToolbarRequiresOwnWindow")
 fields = "\n".join(
     re.search(rf'^  snap\.Set\("{field}",[^;]+;', SRC, re.M).group()
     for field in toolbar_fields

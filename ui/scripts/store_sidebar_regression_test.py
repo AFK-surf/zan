@@ -210,6 +210,7 @@ struct ZanInvarSidebar {
   string active;
   string active_space_id_;
   string cached_favorites_profile_id_;
+  bool folders_loaded_for_profile_ = false;
   string cached_favorites_;
   string cached_folders_;
   string cached_archived_tabs_;

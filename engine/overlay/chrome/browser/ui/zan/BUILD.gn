@@ -27,6 +27,7 @@ source_set("crash_recovery") {
     ":zan_hooks",
     ":zan_switches",
     "//base",
+    "//chrome/browser:browser_process",
     "//chrome/browser/headless",
     "//chrome/browser/lifetime",
     "//chrome/browser/prefs:util",
@@ -60,6 +61,7 @@ source_set("zan_switches") {
     "zan_frame_spacing.h",
     "zan_fullscreen_sidebar.h",
     "zan_switches.h",
+    "zan_window_close_policy.h",
   ]
   sources = [
     "zan_switches.cc",

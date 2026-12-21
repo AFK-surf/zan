@@ -348,6 +348,7 @@ class ZanInvarSidebar : public TabStripModelObserver,
   void ReconcileActiveSpaceId();
   void ImportSessionPlacements();
   void ImportSessionTab(content::WebContents* tab, const std::string& profile_id);
+  void ReconcileImportedTabPlacement(const std::string& profile_id, int tab_id);
   void SaveSessionPlacements();
   void SaveSessionTab(content::WebContents* tab);
   void OnSessionRestored(Profile* profile, int tab_count);
@@ -710,6 +711,7 @@ class ZanInvarSidebar : public TabStripModelObserver,
   base::CallbackListSubscription session_restored_subscription_;
   std::string active_space_id_;
   std::string cached_favorites_profile_id_;
+  bool folders_loaded_for_profile_ = false;
   base::ListValue cached_spaces_;
   base::ListValue cached_favorites_;
   bool cached_arc_card_dismissed_ = false;

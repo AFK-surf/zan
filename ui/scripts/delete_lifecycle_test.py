@@ -484,6 +484,7 @@ struct SidebarHarness : public ProfileManagerObserver,
   base::ListValue cached_archived_tabs_;
   base::DictValue cached_tab_meta_by_url_;
   string cached_favorites_profile_id_;
+  bool folders_loaded_for_profile_ = false;
   struct WeakPtrHelper {
     SidebarHarness* p;
     SidebarHarness* GetWeakPtr() { return p; }

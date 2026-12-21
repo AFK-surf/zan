@@ -749,3 +749,69 @@ test("removing Crashpad PII scrubbing, unattended guard, or opt-out sentinel fai
     assert.AssertionError,
   );
 });
+
+function assertUpdateRestartPreserveCancelContract(appController, browserShutdown) {
+  const inSeq = (text, needles, label) => {
+    let pos = 0;
+    for (const needle of needles) {
+      const idx = text.indexOf(needle, pos);
+      assert.notEqual(idx, -1, `${label}: missing "${needle}" after offset ${pos}`);
+      pos = idx + needle.length;
+    }
+  };
+  inSeq(
+    appController,
+    [
+      "void CancelZanUpdateRestartPreserve()",
+      "zan::CancelUpdateRestartPreserve();",
+      "local_state->ClearPref(zan::kPreserveSessionNextRestorePref);",
+    ],
+    "app_controller_mac.mm CancelZanUpdateRestartPreserve helper",
+  );
+  inSeq(
+    appController,
+    [
+      "- (void)tryToTerminateApplication {",
+      "if ([self confirmQuitIfNeeded] == ConfirmQuitResultAborted) {",
+      "CancelZanUpdateRestartPreserve();",
+      "return;",
+      "if (![self shouldQuitWithInProgressDownloads]) {",
+      "CancelZanUpdateRestartPreserve();",
+      "return;",
+      "DownloadCoreService::CancelAllDownloads(",
+      "CancelZanUpdateRestartPreserve();",
+      "return;",
+      "- (void)stopTryingToTerminateApplication {",
+      "CancelZanUpdateRestartPreserve();",
+    ],
+    "app_controller_mac.mm early-cancel update-preserve disarmament",
+  );
+  inSeq(
+    browserShutdown,
+    [
+      "ConsumeUpdateRestartPreserveArmed()",
+      "SetBoolean(\n        zan::kPreserveSessionNextRestorePref, true);",
+      "CommitPendingWrite();",
+      "zan::CancelUpdateRestartPreserve();",
+      "pref_service->ClearPref(zan::kPreserveSessionNextRestorePref);",
+    ],
+    "browser_shutdown.cc update-preserve commit on shutdown and cancel on SetTryingToQuit(false)",
+  );
+}
+
+test("macOS tryToTerminateApplication early cancel and browser_shutdown update-preserve lifecycle", () => {
+  const appController = postImage("chrome/browser/app_controller_mac.mm");
+  const browserShutdown = postImage("chrome/browser/lifetime/browser_shutdown.cc");
+  assertUpdateRestartPreserveCancelContract(appController, browserShutdown);
+
+  // Removing disarmament from the in-progress downloads branch must fail.
+  const broken = appController.replace(
+    "if (![self shouldQuitWithInProgressDownloads]) {\n    CancelZanUpdateRestartPreserve();\n    return;",
+    "if (![self shouldQuitWithInProgressDownloads]) {\n    return;",
+  );
+  assert.notEqual(broken, appController, "mutation must change app_controller_mac section");
+  assert.throws(
+    () => assertUpdateRestartPreserveCancelContract(broken, browserShutdown),
+    assert.AssertionError,
+  );
+});
