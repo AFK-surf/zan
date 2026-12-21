@@ -183,31 +183,7 @@ jobs:
           restore-keys: |
             zan-linux-updater-pion-cas-v2-${{ env.LINUX_TC_ID }}-${{ steps.deps.outputs.pion_rev }}-
 
-      - name: Check Pion updater protocol against recorded reference results
-        env:
-          PION_CACHE_DIR: ${{ runner.temp }}/pion-cas
-        run: |
-          set -euo pipefail
-          source ui/deps.env
-          export PION_REV
-          bash .github/scripts/fetch-prebuilt-pion.sh linux-x86_64
-          export PION_SRC="$PWD/.pion" PIONC="$PWD/.pion/out/pionc2"
-          export PION_QBE="$PWD/.pion/out/qbe" PION_RT_LIB="$PWD/.pion/out/libpionrt.a"
-          # The release script tests below build the release tool and zan-updater with the same toolchain.
-          printf '%s\n' "PION_SRC=$PION_SRC" "PIONC=$PIONC" "PION_QBE=$PION_QBE" "PION_RT_LIB=$PION_RT_LIB" >> "$GITHUB_ENV"
-          "$PIONC" fmt --check updater/pion
-          "$PIONC" check --locked --json updater/pion
-          "$PIONC" check --locked --json updater/pion/launcher
-          "$PIONC" check --locked --json updater/pion/setup
-          "$PIONC" check --locked --json updater/pion/setup/machine
-          "$PIONC" check --locked --json updater/pion/updater
-          "$PIONC" check --locked --json updater/pion/updater_e2e
-          "$PIONC" test --locked --json updater/pion
-          "$PIONC" build --locked updater/pion -o "$RUNNER_TEMP/zan-updater-pion"
-          python3 -B updater/pion/test_parity_oracle.py
-          python3 updater/pion/parity_test.py --pion-bin "$RUNNER_TEMP/zan-updater-pion"
-
-      - name: Wire Parity & Script Suites (Pipelined)
+      - name: Check Pion updater protocol, wire parity and scripts
         env:
           PION_CACHE_DIR: ${{ runner.temp }}/pion-cas
         run: |
@@ -230,23 +206,69 @@ jobs:
               fi
             fi
           fi
-          log_dir="${SHM_TMP:-$RUNNER_TEMP}/updater-logs"
-          mkdir -p "$log_dir"
-          trap '[ -n "$SHM_TMP" ] && rm -rf "$SHM_TMP"' EXIT
+          work="$(mktemp -d "${SHM_TMP:-$RUNNER_TEMP}/updater-XXXXXX")"
+          trap 'rm -rf "${SHM_TMP:-$work}"' EXIT
 
-          # Track 1: the Pion updater <-> C++ policy wire parity, with a real zan-updater.
-          (
-            t0=$SECONDS
-            CXX="${CXX:-$(command -v clang++ || command -v g++ || echo c++)}" python3 ui/scripts/updater_wire_parity_test.py
-            echo "[timing] wire-parity: $((SECONDS - t0))s"
-          ) > "$log_dir/wire-parity.log" 2>&1 &
-          p_parity=$!
+          # Each group owns its children. Drain every child before reporting failure or packing the CAS.
+          start_suite() {
+            local name="$1"
+            shift
+            (
+              export TMPDIR="$work/$name"
+              mkdir -p "$TMPDIR"
+              SECONDS=0
+              "$@"
+              echo "[timing] $name: ${SECONDS}s"
+            ) > "$work/$name.log" 2>&1 &
+            names+=("$name")
+            pids+=("$!")
+          }
 
-          # Track 2 (Node, nice -n 5): parallel syntax checks then all 19 test suites (slowest first).
-          (
-            t0=$SECONDS
+          wait_suites() {
+            local i rc=0
+            for i in "${!pids[@]}"; do
+              if ! wait "${pids[i]}"; then
+                echo "::error::${names[i]} failed"
+                rc=1
+              fi
+              cat "$work/${names[i]}.log" || rc=1
+            done
+            return "$rc"
+          }
+
+          pion_tests() {
+            local -a names=() pids=()
+            source ui/deps.env
+            export PION_REV
+            bash .github/scripts/fetch-prebuilt-pion.sh linux-x86_64
+            export PION_SRC="$PWD/.pion" PIONC="$PWD/.pion/out/pionc2"
+            export PION_QBE="$PWD/.pion/out/qbe" PION_RT_LIB="$PWD/.pion/out/libpionrt.a"
+            # The release script tests below build the release tool and zan-updater with the same toolchain.
+            printf '%s\n' "PION_SRC=$PION_SRC" "PIONC=$PIONC" "PION_QBE=$PION_QBE" "PION_RT_LIB=$PION_RT_LIB" >> "$GITHUB_ENV"
+            "$PIONC" fmt --check updater/pion
+            "$PIONC" check --locked --json updater/pion
+            "$PIONC" check --locked --json updater/pion/launcher
+            "$PIONC" check --locked --json updater/pion/setup
+            "$PIONC" check --locked --json updater/pion/setup/machine
+            "$PIONC" check --locked --json updater/pion/updater
+            "$PIONC" check --locked --json updater/pion/updater_e2e
+            "$PIONC" test --locked --json updater/pion
+            "$PIONC" build --locked updater/pion -o "$RUNNER_TEMP/zan-updater-pion"
+            python3 -B updater/pion/test_parity_oracle.py
+            python3 updater/pion/parity_test.py --pion-bin "$RUNNER_TEMP/zan-updater-pion"
+
+            # Both tests build Pion binaries. Keep them behind the locked checks and protocol tests.
+            export CXX="${CXX:-$(command -v clang++ || command -v g++ || echo c++)}"
+            start_suite wire-parity python3 ui/scripts/updater_wire_parity_test.py
+            start_suite sync-engine nice -n 5 node --test engine/scripts/sync-engine.test.mjs
+            wait_suites
+          }
+
+          node_tests() {
+            local -a names=() pids=()
+            local sign_pid syntax_rc=0
             nice -n 5 node --check scripts/release/sign-win.mjs &
-            p_sign_check=$!
+            sign_pid=$!
             printf '%s\n' \
               engine/scripts/sync-engine.mjs \
               engine/scripts/build-engine-delta.mjs \
@@ -270,12 +292,14 @@ jobs:
               scripts/release/win-pion-build.mjs \
               scripts/release/check-chromium-channel.mjs \
               scripts/release/check-changelog-drift.mjs \
-              scripts/release/publish-r2-release.mjs | xargs -P 4 -n 1 nice -n 5 node --check
-            wait "$p_sign_check"
-            nice -n 5 node --test \
+              scripts/release/publish-r2-release.mjs | xargs -P 4 -n 1 nice -n 5 node --check || syntax_rc=1
+            wait "$sign_pid" || syntax_rc=1
+            if (( syntax_rc )); then return 1; fi
+            # The test runner sorts paths. Start the two longest files explicitly.
+            start_suite notary-mac nice -n 5 node --test scripts/release/notary-mac.test.mjs
+            start_suite packaging nice -n 5 node --test scripts/release/packaging.test.mjs
+            start_suite remaining-node nice -n 5 node --test --test-concurrency=2 \
               scripts/release/win-pion-build.test.mjs \
-              scripts/release/packaging.test.mjs \
-              engine/scripts/sync-engine.test.mjs \
               engine/scripts/gcp-win-release.test.mjs \
               engine/scripts/e2e-cdp-client.test.mjs \
               engine/scripts/patch-manifest.test.mjs \
@@ -289,7 +313,6 @@ jobs:
               engine/scripts/engine-gn.test.mjs \
               engine/scripts/engine-build-id.test.mjs \
               scripts/release/provision-profile-mac.test.mjs \
-              scripts/release/notary-mac.test.mjs \
               scripts/release/sign-win.test.mjs \
               scripts/release/r2-state.test.mjs \
               scripts/release/r2-s3.test.mjs \
@@ -297,36 +320,17 @@ jobs:
               scripts/release/size-gate.test.mjs \
               scripts/release/check-chromium-channel.test.mjs \
               scripts/release/check-changelog-drift.test.mjs
-            echo "[timing] node-track: $((SECONDS - t0))s"
-          ) > "$log_dir/node-scripts.log" 2>&1 &
-          p_node=$!
+            wait_suites
+          }
 
-          # Track 3 (Shell, nice -n 5): all 4 shell test suites.
-          (
-            t0=$SECONDS
-            nice -n 5 bash .github/scripts/test-verify-reuse-run-sha.sh
-            nice -n 5 sh .github/scripts/test-ensure-win-unzip.sh
-            nice -n 5 sh .github/scripts/test-ci-prune-caches.sh
-            nice -n 5 bash .github/scripts/test-classify-ci-changes.sh
-            echo "[timing] shell-track: $((SECONDS - t0))s"
-          ) > "$log_dir/shell-scripts.log" 2>&1 &
-          p_shell=$!
-
-          rc=0
-          if ! wait "$p_parity"; then
-            echo "::error::Pion <-> C++ updater wire parity test failed"
-            rc=1
-          fi
-          if ! wait "$p_node"; then
-            echo "::error::Node script checks/tests failed"
-            rc=1
-          fi
-          if ! wait "$p_shell"; then
-            echo "::error::Shell script tests failed"
-            rc=1
-          fi
-          cat "$log_dir/wire-parity.log" "$log_dir/node-scripts.log" "$log_dir/shell-scripts.log"
-          exit "$rc"
+          names=() pids=()
+          start_suite pion pion_tests
+          start_suite node-scripts node_tests
+          start_suite classify nice -n 5 bash .github/scripts/test-classify-ci-changes.sh
+          start_suite prune nice -n 5 sh .github/scripts/test-ci-prune-caches.sh
+          start_suite reuse nice -n 5 bash .github/scripts/test-verify-reuse-run-sha.sh
+          start_suite unzip nice -n 5 sh .github/scripts/test-ensure-win-unzip.sh
+          wait_suites
 
       - name: Installer UI Static Glass Gate (0 Glass::liquid)
         run: |

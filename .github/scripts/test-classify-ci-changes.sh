@@ -57,6 +57,8 @@ fail() {
 
 commit_paths() { # <path>...: print a commit on ${PARENT:-BASE_SHA} that adds a line to each path (no checkout)
   local parent="${PARENT:-${BASE_SHA}}" index rel entry mode blob tree
+  # Keep temporary indexes under WORK for bulk cleanup when all parts finish.
+  local -a updates=()
   index="${WORK}/idx.${PART}.${BASHPID:-$$}"
   if [[ "${parent}" == "${BASE_SHA}" ]]; then
     cp "${BASE_INDEX}" "${index}"
@@ -67,7 +69,7 @@ commit_paths() { # <path>...: print a commit on ${PARENT:-BASE_SHA} that adds a 
   for rel in "$@"; do
     # appended, so a file of the base commit changed here keeps what it had (verify-native-ui.sh still answers)
     if [[ "${parent}" == "${BASE_SHA}" && "${rel}" != "README.md" && "${rel}" != "ui/scripts/verify-native-ui.sh" ]]; then
-      GIT_INDEX_FILE="${index}" git -C "${REPO}" update-index --add --cacheinfo "100644,${DUMMY_BLOB},${rel}"
+      updates+=(--cacheinfo "100644,${DUMMY_BLOB},${rel}")
       continue
     fi
     entry="$(GIT_INDEX_FILE="${index}" git -C "${REPO}" ls-files -s -- ":(literal)${rel}")"
@@ -82,8 +84,10 @@ commit_paths() { # <path>...: print a commit on ${PARENT:-BASE_SHA} that adds a 
     fi
     GIT_INDEX_FILE="${index}" git -C "${REPO}" update-index --add --cacheinfo "${mode},${blob},${rel}"
   done
+  if (( ${#updates[@]} )); then
+    GIT_INDEX_FILE="${index}" git -C "${REPO}" update-index --add "${updates[@]}"
+  fi
   tree="$(GIT_INDEX_FILE="${index}" git -C "${REPO}" write-tree)"
-  rm -f "${index}"
   git -C "${REPO}" commit-tree "${tree}" -p "${parent}" -m "change fixture"
 }
 
@@ -135,14 +139,19 @@ assert_case() {
   local out_file="${WORK}/out.${PART}.txt"
   run_classifier "${event}" "${pr_base}" "${push_before}" "${head_sha}" "${out_file}"
 
-  local got want
-  if [[ "$(grep -cE '^patch_cold=(true|false)$' "${out_file}")" != 1 ]]; then
-    fail "${name}: patch_cold missing or malformed:
-$(cat "${out_file}")"
+  local got="" want line cold=0
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    case "$line" in
+      patch_cold=true|patch_cold=false) cold=$((cold + 1)) ;;
+      *) got+="$line"$'\n' ;;
+    esac
+  done < "$out_file"
+  if [[ "$cold" != 1 ]]; then
+    fail "${name}: patch_cold missing, duplicated or malformed:
+$(<"$out_file")"
   fi
-  got="$(grep -v '^patch_cold=' "${out_file}")"
-  want="$(printf 'updater=%s\nupdater_win=%s\ninstaller=%s\nui=%s\nbrowser=%s\nleak_long=%s' \
-    "${want_updater}" "${want_updater_win}" "${want_installer}" "${want_ui}" "${want_browser}" "${want_leak_long}")"
+  printf -v want 'updater=%s\nupdater_win=%s\ninstaller=%s\nui=%s\nbrowser=%s\nleak_long=%s\n' \
+    "${want_updater}" "${want_updater_win}" "${want_installer}" "${want_ui}" "${want_browser}" "${want_leak_long}"
   if [[ "${got}" != "${want}" ]]; then
     fail "${name}: got:
 ${got}
@@ -1011,7 +1020,7 @@ while IFS=$'\t' read -r HELD_KEY HELD_PATH; do
   HEAD="$(commit_paths "${HELD_PATH}")"
   HELD_OUT="$(EVENT_NAME=pull_request PR_BASE_SHA="${BASE_SHA}" PUSH_BEFORE_SHA="" HEAD_SHA="${HEAD}" REPO_DIR="${REPO}" \
     GITHUB_OUTPUT="" bash "${SCRIPT}" 2>/dev/null)"
-  if ! grep -qx "${HELD_KEY}=true" <<< "${HELD_OUT}"; then
+  if [[ $'\n'"$HELD_OUT"$'\n' != *$'\n'"${HELD_KEY}=true"$'\n'* ]]; then
     fail "${HELD_PATH} is read by what ${HELD_KEY} switches on, but a change to it alone leaves ${HELD_KEY} off:
 ${HELD_OUT}"
   fi
@@ -1250,8 +1259,10 @@ assert_cold() { # <name> <event> <base> <head> <want>
     base=""
   fi
   run_classifier "$2" "${base}" "${push_before}" "$4" "${out_file}"
-  grep -qx "patch_cold=$5" "${out_file}" || fail "$1: want patch_cold=$5, got:
-$(cat "${out_file}")"
+  local output
+  output="$(<"$out_file")"
+  [[ $'\n'"$output"$'\n' == *$'\n'"patch_cold=$5"$'\n'* ]] || fail "$1: want patch_cold=$5, got:
+$output"
   PASS_COUNT=$((PASS_COUNT + 1))
 }
 for ON in engine/scripts/verify-child-probe-binding.mjs engine/scripts/new-check.mjs \
