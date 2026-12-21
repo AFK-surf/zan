@@ -45,31 +45,6 @@ fn site_controls_toggle(store : SidebarStore, opener : signals::Ref[Option[(view
   }
 }
 
-/// Site Controls in the top row, where the address (and its own button) lives in the native toolbar.
-fn site_controls_toolbar_trigger(wrap : view::View, store : SidebarStore, opener : signals::Ref[Option[(view::NodeId, Bool)]], dark_by~ : () -> Bool) -> Unit {
-  shell_ui::shell_menu_button(
-    wrap,
-    fn() { "Site Controls" },
-    fn(button, keys) -> Unit { site_controls_toggle(store, opener, button, keys) },
-    fn(b : view::View, btn : headless::Button) -> Unit {
-      let open = fn() { store.extensions_menu_open.get() }
-      let hover_t = shell_ui::shell_fade(b, fn() { btn.hovered() || btn.pressed() })
-      let act_t = shell_ui::shell_fade(b, open)
-      let _ = b.width(32.0).height(40.0).rigid().center()
-      let _ = b.box(fn(face : view::View) -> Unit {
-        let _ = face.width(28.0).height(28.0).radius(6.0).points(false).center()
-        .ground(fn() { shell_ui::shell_state_wash(dark_by(), hover_t(), act_t()) })
-        shell_ui::shell_press(face, fn() { btn.pressed() })
-        shell_ui::shell_focus_ring(face, fn() { btn.focus_shown() }, 6.0, dark_by=dark_by)
-        let _ = shell_ui::shell_icon(face, shell_ui::ICON_DRAWER, size=shell_ui::IC_MD, color_by=fn() {
-          let d = dark_by()
-          shell_ui::shell_mix(shell_ui::shell_frame_ink_secondary(d), lg::surface_for(d).ink, act_t())
-        })
-      })
-    },
-  )
-}
-
 fn site_action_tile(
   row : view::View,
   label : () -> String,

@@ -2147,8 +2147,9 @@ fn zan_app_menu_btn_side() -> Double {
 /// Whether a sidebar `w` wide has room for the app menu button in its top row, beside the 8pt
 /// lead, the toggle (32), Back/Forward/Reload (98) and `ext` of inline extension buttons, with
 /// at least 8pt of drag strip left between them.
-fn zan_app_menu_fits(w : Double, ext : Double) -> Bool {
-  w <= 0.0 || w - (8.0 + 32.0 + 98.0 + ext) >= zan_app_menu_btn_side() + 8.0
+fn zan_app_menu_fits(w : Double, ext : Double, show_nav~ : Bool = true) -> Bool {
+  let nav = if show_nav { 98.0 } else { 0.0 }
+  w <= 0.0 || w - (8.0 + 32.0 + nav + ext) >= zan_app_menu_btn_side() + 8.0
 }
 
 /// A button of the sidebar's foot (Zen's `#zen-sidebar-foot-buttons`): a 32pt square with an 8pt corner, its 18pt
@@ -2632,12 +2633,13 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
     trailing_inset=Some(trailing),
     trailing_seam=Some(trailing_seam),
     show_address=Some(fn() { !store.top_toolbar_visible.get() }),
+    show_nav=Some(fn() { !store.top_toolbar_visible.get() }),
     // (Chromium centers the traffic lights in the top toolbar while it is shown, in its own caption otherwise)
     lights_caption=Some(fn() { if store.top_toolbar_visible.get() { shell_ui::TOP_TOOLBAR_H } else { shell_ui::SHELL_MAC_CAPTION_H } }),
     on_drag_rect=Some(store.set_drag_rect),
     body_veil=Some(dl_veil),
     top_trailing_slot=Some(fn(top : view::View) -> Unit {
-      extension_toolbar(top, store, controls_opener, dark_by=model.dark)
+      extension_toolbar(top, store, dark_by=model.dark)
     }),
     top_trailing_reserved=Some(fn() { extension_toolbar_reserved(store, store.sidebar_content_w(root)) }),
     footer_slot=Some(fn(sb : view::View) -> Unit { build_sidebar_footer(sb, store) }),
@@ -2648,8 +2650,7 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
       None
     } else {
       Some(fn(top : view::View) -> Unit {
-        // (not in a sidebar too narrow to hold it beside the toggle, the nav buttons and an extension)
-        top.show(fn() { zan_app_menu_fits(store.sidebar_content_w(root), 0.0) }, at_once=true, fn(slot : view::View) -> Unit {
+        top.show(fn() { zan_app_menu_fits(store.sidebar_content_w(root), 0.0, show_nav=!store.top_toolbar_visible.get()) }, at_once=true, fn(slot : view::View) -> Unit {
           let _ = slot.rigid()
           zan_foot_btn(slot, store, "Zan Menu", shell_ui::ICON_MORE, "app", dark_by=spaced.dark, side=zan_app_menu_btn_side(), radius=6.0, icon_size=shell_ui::IC_MD, below=true, opener=Some(menu_opener),
             toggles_by=Some(fn() { store.app_menu_toggle_seq.get() }),
@@ -2661,7 +2662,7 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
     top_leading_reserved=if proto::keys_are_macos(ui::platform()) {
       None
     } else {
-      Some(fn() { if zan_app_menu_fits(store.sidebar_content_w(root), 0.0) { zan_app_menu_btn_side() } else { 0.0 } })
+      Some(fn() { if zan_app_menu_fits(store.sidebar_content_w(root), 0.0, show_nav=!store.top_toolbar_visible.get()) { zan_app_menu_btn_side() } else { 0.0 } })
     },
     // (the Library at the foot's start, as one button: a press lays the Library over the sidebar (library_view.pion),
     // where it is the one thing of the sidebar left, Arc's arrow back out of the Library; the
