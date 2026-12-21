@@ -21,6 +21,7 @@
 #include "content/public/browser/gpu_data_manager.h"
 #include "ui/views/view.h"
 #include "ui/views/widget/widget.h"
+#include "ui/views/win/hwnd_util.h"
 
 namespace zan {
 namespace {
@@ -120,6 +121,43 @@ void SyncEntryWin(const BrowserWindowInterface* browser, BackdropEntryWin& entry
 }
 
 }  // namespace
+
+void DetachStandaloneWindowBackdropWin(HWND hwnd) {
+  const DWORD none = kDwmsbtNone;
+  DwmSetWindowAttribute(hwnd, kDwmwaSystemBackdropType, &none, sizeof(none));
+}
+
+bool SyncStandaloneWindowBackdropWin(views::Widget* widget,
+                                     const Profile* profile,
+                                     bool dark) {
+  HWND hwnd = views::HWNDForWidget(widget);
+  if (!hwnd) {
+    return false;
+  }
+  // Redirected windows would need full glass extension, exposing DWM's
+  // caption buttons underneath the bar. Keep the 1 px frame instead.
+  const bool no_redirection =
+      (::GetWindowLongPtr(hwnd, GWL_EXSTYLE) & WS_EX_NOREDIRECTIONBITMAP) != 0;
+  const bool want = ResolveWindowBackdropTranslucent({
+      .shell_enabled = IsShellEnabled(),
+      .is_normal = true,
+      .is_fullscreen = widget->IsFullscreen(),
+      .is_off_the_record =
+          !profile || profile->IsOffTheRecord() || profile->IsGuestSession(),
+      .os_supported = no_redirection &&
+                      base::win::GetVersion() >= base::win::Version::WIN11_22H2,
+      .reduce_transparency = ShouldReduceTransparencyWin(),
+      .software_renderer = IsSoftwareRendererWin(widget->GetCompositor()),
+  });
+  const DWORD type = kDwmsbtTransientWindow;
+  if (want && SUCCEEDED(DwmSetWindowAttribute(
+                  hwnd, kDwmwaSystemBackdropType, &type, sizeof(type)))) {
+    ApplyImmersiveDarkMode(hwnd, dark);
+    return true;
+  }
+  DetachStandaloneWindowBackdropWin(hwnd);
+  return false;
+}
 
 void AttachWindowBackdropWin(const BrowserWindowInterface* browser, views::Widget* widget,
                              HWND hwnd, ui::Compositor* compositor,

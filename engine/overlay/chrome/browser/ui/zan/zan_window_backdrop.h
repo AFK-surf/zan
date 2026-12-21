@@ -10,6 +10,7 @@
 
 class BrowserWindowInterface;
 #if BUILDFLAG(IS_WIN)
+class Profile;
 struct HWND__;
 namespace ui {
 class Compositor;
@@ -36,6 +37,10 @@ bool SyncStandaloneWindowBackdrop(views::Widget* widget,
                                   std::optional<bool> forced_dark);
 void DetachStandaloneWindowBackdrop(views::Widget* widget);
 #elif BUILDFLAG(IS_WIN)
+bool SyncStandaloneWindowBackdropWin(views::Widget* widget,
+                                     const Profile* profile,
+                                     bool dark);
+void DetachStandaloneWindowBackdropWin(HWND__* hwnd);
 void AttachWindowBackdropWin(const BrowserWindowInterface* browser,
                              views::Widget* widget,
                              HWND__* hwnd,
