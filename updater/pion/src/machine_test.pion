@@ -274,3 +274,123 @@ test "machine GC reverses a directory move when inventory publication fails" (w 
   debug_assert(win_regular(w, path_join(old, "chrome.exe")), "old version restored")
   must_ok(io_result(fs::remove_all(w, root)))
 }
+
+test "win_check_locations + machine_bundle_in keep running version and machine_check reports staged_app for committed newer install" (w : World) {
+  let dir = mk_tmp(w, "machine-committed-staged")
+  let root = path_join(dir, "Zan")
+  test_machine_install(w, root, "0.5.15")
+  let running_dir = path_join(root, "app-0.5.14")
+  let running_ver_file = path_join(running_dir, "zan-version.json")
+  write_fake(w, running_ver_file, "{\"version\":\"0.5.14\",\"engineVersion\":\"m160\",\"platform\":\"win32-x64\"}")
+
+  // (a) Production entry win_check_locations preserves explicit in-root --version-file (0.5.14)
+  // even when .zan-installed already committed 0.5.15; missing --version-file falls back to 0.5.15.
+  let (resolved_bundle, resolved_install, resolved_ver) = must_ok(win_check_locations(w, running_dir, root, running_ver_file))
+  debug_assert(resolved_bundle == path_join(root, "Application") && resolved_install == root && resolved_ver == running_ver_file,
+    "win_check_locations keeps explicit running --version-file")
+  let running_bundle = must_ok(machine_bundle_in(w, resolved_install, resolved_ver))
+  debug_assert(running_bundle.version == "0.5.14" && running_bundle.engine_version == "m160", "preserve running bundle version")
+  let fallback_bundle = must_ok(machine_bundle_in(w, root, path_join(root, "missing/zan-version.json")))
+  debug_assert(fallback_bundle.version == "0.5.15", "fallback to committed when version file missing")
+
+  // (b) Running 0.5.14 with complete committed 0.5.15 on disk and public release 0.5.15 across
+  // active, paused, and outsideRollout (21 >= 21): never re-downloads, always reports staged_app.
+  let base_ctx = test_update_context(dir)
+  let ctx = UpdateContext::{ ..base_ctx, install: resolved_install, bundle_dir: resolved_bundle, bundle: running_bundle }
+  let release_15 = sample_manifest_obj("0.5.15", "2026-12-07T12:00:00Z", "2027-01-06T12:00:00Z")
+  let feed = FetchedEnvelope::{ body: "{}", base_url: "" }
+  for scenario in [(false, 100L, 0L), (true, 100L, 0L), (false, 21L, 21L)] {
+    let (paused, rollout_percent, bucket) = scenario
+    let m = Manifest::{ ..release_15, paused, rollout_percent }
+    let staged = must_ok(machine_check(w, ctx, feed, m, running_bundle.version, bucket))
+    debug_assert(staged is None, "no redundant download when 0.5.15 already committed")
+    debug_assert(fs::lstat(w, mac_pending_path(ctx.user_data)).is_err(), "no pending.json written")
+    let st = test_read_update_status(w, ctx)
+    debug_assert(st.state == "staged_app", "must report staged_app when committed 0.5.15 > running 0.5.14")
+    debug_assert(st.current_version == "0.5.14" && st.bundle_version == "0.5.14", "preserve running 0.5.14")
+    debug_assert(st.available_version == "0.5.15", "surface committed 0.5.15 as availableVersion")
+    debug_assert(st.message == "Update 0.5.15 ready · Restart Zan to update", "restart prompt message")
+  }
+
+  // When already running 0.5.15, machine_check reports up_to_date.
+  let ctx_15 = UpdateContext::{ ..ctx, bundle: BundleVersion::{ ..running_bundle, version: "0.5.15" } }
+  debug_assert(must_ok(machine_check(w, ctx_15, feed, release_15, "0.5.15", 0L)) is None, "up to date")
+  let st_15 = test_read_update_status(w, ctx_15)
+  debug_assert(st_15.state == "up_to_date" && st_15.current_version == "0.5.15", "running latest is up_to_date")
+
+  // (c) Incomplete commit (.zan-staging present) or damaged tree (!state.intact) must NOT report staged_app.
+  write_fake(w, path_join(root, ".zan-staging"), "zan=0.5.15\r\nlayout=machine-application-v1\r\n")
+  let paused_15 = Manifest::{ ..release_15, paused: true }
+  debug_assert(must_ok(machine_check(w, ctx, feed, paused_15, "0.5.14", 0L)) is None, "staging in progress")
+  let st_staging = test_read_update_status(w, ctx)
+  debug_assert(st_staging.state != "staged_app", "must not report staged_app while .zan-staging exists")
+  must_ok(io_result(fs::remove_file(w, path_join(root, ".zan-staging"))))
+
+  must_ok(io_result(fs::remove_file(w, path_join(root, "Application/chrome.exe"))))
+  debug_assert(must_ok(machine_check(w, ctx, feed, paused_15, "0.5.14", 0L)) is None, "damaged tree")
+  let st_broken = test_read_update_status(w, ctx)
+  debug_assert(st_broken.state == "error", "damaged tree must report error, not staged_app")
+
+  // Invalid committed version in .zan-installed is still rejected by machine_bundle_in.
+  write_fake(w, path_join(root, ".zan-installed"), "zan=../bad\r\nlayout=machine-application-v1\r\n")
+  debug_assert(machine_bundle_in(w, root, running_ver_file).is_err(), "reject invalid committed version")
+
+  must_ok(io_result(fs::remove_all(w, dir)))
+}
+
+test "Windows machine_check stages 0.5.16 delta from committed 0.5.15 while running 0.5.14" (w : World) {
+  if !os::is_windows() { return }
+  let dir = mk_tmp(w, "machine-stage-16")
+  let root = path_join(dir, "Zan")
+  test_machine_install(w, root, "0.5.15")
+  let running_dir = path_join(root, "app-0.5.14")
+  let running_ver_file = path_join(running_dir, "zan-version.json")
+  write_fake(w, running_ver_file, "{\"version\":\"0.5.14\",\"engineVersion\":\"m160\",\"platform\":\"win32-x64\"}")
+  let (resolved_bundle, resolved_install, resolved_ver) = must_ok(win_check_locations(w, running_dir, root, running_ver_file))
+  let running_bundle = must_ok(machine_bundle_in(w, resolved_install, resolved_ver))
+  debug_assert(running_bundle.version == "0.5.14", "running version preserved")
+  let base_ctx = test_update_context(dir)
+  let ctx = UpdateContext::{
+    ..base_ctx,
+    install: resolved_install,
+    bundle_dir: resolved_bundle,
+    bundle: running_bundle,
+  }
+  let base_tree = must_ok(scan_bundle_tree(w, resolved_bundle, "win32-x64", installed=true))
+  let patch_src = path_join(dir, "delta-0.5.16-from-0.5.15.zdelta")
+  write_fake(w, patch_src, "fake-delta-0.5.15-to-0.5.16")
+  let patch_digest = must_ok(hash_bundle_file(w, patch_src))
+  let m = sample_manifest_obj("0.5.16", "2026-12-07T12:00:00Z", "2027-01-06T12:00:00Z")
+  let a = m.platforms["win32-x64"]
+  let delta = DeltaArtifact::{
+    ..a.deltas[0],
+    from_version: "0.5.15",
+    from_tree_sha256: base_tree.sha256,
+    size: patch_digest.size,
+    sha256: patch_digest.sha256,
+  }
+  let installer = FileArtifact::{ ..a.installer, size: patch_digest.size * 10L }
+  m.platforms["win32-x64"] = PlatformArtifact::{ ..a, installer, deltas: [delta] }
+  let (candidate, _) = must_ok(machine_paths(ctx.user_data, "0.5.16", from="0.5.15"))
+  must_ok(io_result(fs::create_dir_all(w, path_dir(candidate))))
+  must_ok(machine_store_setup(w, patch_src, candidate, machine_delta_payload(delta)))
+  let cached = PendingAppUpdate::{
+    ..must_ok(parse_pending_app_update("{}")),
+    version: "0.5.16",
+    from_version: "0.5.15",
+    delta_from_version: "0.5.15",
+    method: "installer",
+    installer_sha256: patch_digest.sha256,
+    staged_path: candidate,
+  }
+  must_ok(mac_write_json(mac_pending_path(ctx.user_data), marshal_pending_app_update(cached)))
+  let staged = must_ok(machine_check(w, ctx, FetchedEnvelope::{ body: "{}", base_url: "" }, m, running_bundle.version, 0L))
+  let pending = match staged { Some(p) => p, None => panic("expected 0.5.16 delta staged over committed 0.5.15") }
+  debug_assert(pending.version == "0.5.16" && pending.from_version == "0.5.15" && pending.delta_from_version == "0.5.15",
+    "pending targets 0.5.16 with delta base 0.5.15")
+  let st = test_read_update_status(w, ctx)
+  debug_assert(st.state == "staged_app" && st.layer == "delta" &&
+    st.current_version == "0.5.14" && st.bundle_version == "0.5.14" && st.available_version == "0.5.16",
+    "status keeps running 0.5.14 and offers delta 0.5.16")
+  must_ok(io_result(fs::remove_all(w, dir)))
+}

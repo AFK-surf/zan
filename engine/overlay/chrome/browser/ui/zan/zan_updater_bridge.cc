@@ -248,6 +248,18 @@ int64_t ReadInt64Field(const base::DictValue& dict, std::string_view key) {
   return 0;
 }
 
+bool IsRegularNonDirFile(const base::FilePath& path) {
+  return base::PathExists(path) && !base::DirectoryExists(path);
+}
+
+bool HasRequiredMachineFiles(const base::FilePath& install_root_path,
+                             const base::FilePath& app_exe) {
+  return IsRegularNonDirFile(app_exe) &&
+         IsRegularNonDirFile(install_root_path.AppendASCII("ZanLauncher.exe")) &&
+         IsRegularNonDirFile(install_root_path.AppendASCII("zan-updater.exe")) &&
+         IsRegularNonDirFile(install_root_path.AppendASCII("Uninstall.exe"));
+}
+
 }  // namespace
 
 base::FilePath GetZanUserDataDir() {
@@ -307,40 +319,15 @@ UpdateStatusInfo ReadUpdateStatus(const base::FilePath& user_data_dir,
           base::PathExists(base::FilePath::FromUTF8Unsafe(staged_path));
       staged.valid = !staged.version.empty() && staged_present;
     }
-  } else if (!paths.install_root.empty()) {
-    const base::FilePath install_root_path =
-        base::FilePath::FromUTF8Unsafe(paths.install_root);
-    const base::FilePath current_ptr =
-        install_root_path.AppendASCII("current.json");
-    if (auto cur = ReadJsonDictFile(current_ptr)) {
-      staged.version = ReadStringField(*cur, "version");
-      std::string app_dir = ReadStringField(*cur, "appDir");
-      if (!paths.is_machine_install && app_dir.empty() && !staged.version.empty()) {
-        app_dir = "app-" + staged.version;
-      }
-      const bool safe_dir =
-          (!paths.is_machine_install ||
-           IsNewerMachineApp(bundle_version, staged.version, app_dir)) &&
-          !app_dir.empty() && app_dir.starts_with("app-") &&
-          app_dir.find('/') == std::string::npos &&
-          app_dir.find('\\') == std::string::npos &&
-          app_dir.find("..") == std::string::npos;
-      const base::FilePath target_exe =
-          safe_dir
-              ? install_root_path.AppendASCII(app_dir).AppendASCII("chrome.exe")
-              : base::FilePath();
-      staged.valid = !staged.version.empty() && safe_dir &&
-                     base::PathExists(target_exe) &&
-                     !base::DirectoryExists(target_exe);
-    }
-  }
-  if (paths.is_machine_install && !staged.valid) {
-    staged = StagedAppTarget{};
+  } else if (paths.is_machine_install) {
+    StagedAppTarget pending_target;
     if (auto pend = ReadJsonDictFile(updates_dir.AppendASCII("pending.json"))) {
-      staged.version = ReadStringField(*pend, "version");
-      staged.method = ReadStringField(*pend, "method");
-      staged.downloaded_bytes = ReadInt64Field(*pend, "downloadedBytes");
-      staged.full_archive_bytes = ReadInt64Field(*pend, "fullArchiveBytes");
+      pending_target.version = ReadStringField(*pend, "version");
+      pending_target.method = ReadStringField(*pend, "method");
+      pending_target.downloaded_bytes =
+          ReadInt64Field(*pend, "downloadedBytes");
+      pending_target.full_archive_bytes =
+          ReadInt64Field(*pend, "fullArchiveBytes");
       const std::string staged_str = ReadStringField(*pend, "stagedPath");
       const std::string env_str = ReadStringField(*pend, "envelopePath");
       const std::string sha = ReadStringField(*pend, "installerSha256");
@@ -353,10 +340,88 @@ UpdateStatusInfo ReadUpdateStatus(const base::FilePath& user_data_dir,
                             staged_dir.IsParent(env_file) &&
                             base::PathExists(staged_file) &&
                             base::PathExists(env_file);
-      staged.valid = !staged.version.empty() && staged.method == "installer" &&
-                     staged.downloaded_bytes > 0 && IsHexSHA256(sha) &&
-                     paths_ok;
-      staged.resume = pend->FindBool("resume").value_or(false);
+      pending_target.valid = !pending_target.version.empty() &&
+                             pending_target.method == "installer" &&
+                             pending_target.downloaded_bytes > 0 &&
+                             IsHexSHA256(sha) && paths_ok;
+      pending_target.resume = pend->FindBool("resume").value_or(false);
+    }
+    if (IsApplicableMachinePendingTarget(bundle_version, pending_target)) {
+      staged = std::move(pending_target);
+    } else if (!paths.install_root.empty()) {
+      const base::FilePath install_root_path =
+          base::FilePath::FromUTF8Unsafe(paths.install_root);
+      const base::FilePath staging_marker =
+          install_root_path.AppendASCII(".zan-staging");
+      const bool staging_before = base::PathExists(staging_marker);
+      MachineInstalledMarker marker;
+      std::string app_ver;
+      bool app_complete = false;
+      std::string cur_ver;
+      std::string cur_app_dir;
+      bool cur_complete = false;
+      if (!staging_before) {
+        std::string marker_raw;
+        if (base::ReadFileToStringWithMaxSize(
+                install_root_path.AppendASCII(".zan-installed"), &marker_raw,
+                4096)) {
+          marker = ParseMachineInstalledMarker(marker_raw);
+        }
+        if (marker.layout == MachineInstallLayout::kApplicationV1) {
+          const base::FilePath app_dir_path =
+              install_root_path.AppendASCII("Application");
+          if (auto app_ver_dict = ReadJsonDictFile(
+                  app_dir_path.AppendASCII("zan-version.json"))) {
+            app_ver = ReadStringField(*app_ver_dict, "version");
+            app_complete = HasRequiredMachineFiles(
+                install_root_path, app_dir_path.AppendASCII("chrome.exe"));
+          }
+        } else {
+          if (auto cur = ReadJsonDictFile(
+                  install_root_path.AppendASCII("current.json"))) {
+            cur_ver = ReadStringField(*cur, "version");
+            cur_app_dir = ReadStringField(*cur, "appDir");
+            const bool safe_cur_dir =
+                !cur_app_dir.empty() && cur_app_dir.starts_with("app-") &&
+                cur_app_dir.find('/') == std::string::npos &&
+                cur_app_dir.find('\\') == std::string::npos &&
+                cur_app_dir.find("..") == std::string::npos;
+            if (safe_cur_dir) {
+              cur_complete = HasRequiredMachineFiles(
+                  install_root_path,
+                  install_root_path.AppendASCII(cur_app_dir)
+                      .AppendASCII("chrome.exe"));
+            }
+          }
+        }
+      }
+      const bool staging_exists =
+          staging_before || base::PathExists(staging_marker);
+      staged = SelectMachineStagedTarget(
+          bundle_version, pending_target, staging_exists, marker, app_ver,
+          app_complete, cur_ver, cur_app_dir, cur_complete);
+    }
+  } else if (!paths.install_root.empty()) {
+    const base::FilePath install_root_path =
+        base::FilePath::FromUTF8Unsafe(paths.install_root);
+    const base::FilePath current_ptr =
+        install_root_path.AppendASCII("current.json");
+    if (auto cur = ReadJsonDictFile(current_ptr)) {
+      staged.version = ReadStringField(*cur, "version");
+      std::string app_dir = ReadStringField(*cur, "appDir");
+      if (app_dir.empty() && !staged.version.empty()) {
+        app_dir = "app-" + staged.version;
+      }
+      const bool safe_dir = !app_dir.empty() && app_dir.starts_with("app-") &&
+                            app_dir.find('/') == std::string::npos &&
+                            app_dir.find('\\') == std::string::npos &&
+                            app_dir.find("..") == std::string::npos;
+      const base::FilePath target_exe =
+          safe_dir
+              ? install_root_path.AppendASCII(app_dir).AppendASCII("chrome.exe")
+              : base::FilePath();
+      staged.valid = !staged.version.empty() && safe_dir &&
+                     IsRegularNonDirFile(target_exe);
     }
   }
   int64_t status_age_seconds = -1;
@@ -381,7 +446,7 @@ UpdateStatusInfo ReadUpdateStatus(const base::FilePath& user_data_dir,
     info.message = ReadStringField(*st, "message");
   }
   UpdateStatusInfo reconciled = ReconcileUpdateStatus(
-      bundle_version, std::move(info), staged, IsMacPlatform());
+      bundle_version, std::move(info), staged, IsMacPlatform(), check_running);
   if (check_running) {
     // A running updater's progress is never aged out: a download may pause for
     // minutes and go on, an install may take long on a slow disk.

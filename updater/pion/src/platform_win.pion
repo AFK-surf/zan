@@ -12,6 +12,14 @@ fn win_absolute(path : String) -> Bool {
   n > 0 && n < path.length() && is_sep(path.code_unit_at(n), true)
 }
 
+fn win_path_within_root(root : String, target : String) -> Bool {
+  if root == "" || target == "" { return false }
+  let norm_root = clean_path(root).replace("\\", "/")
+  let norm_target = clean_path(target).replace("\\", "/")
+  let prefix = if norm_root.ends_with("/") { norm_root } else { norm_root + "/" }
+  norm_target.length() > prefix.length() && eq_ignore_ascii_case(norm_target.slice(0, prefix.length()), prefix)
+}
+
 fn win_check_locations(
   w : World, bundle : String, install : String, version : String,
 ) -> Result[(String, String, String), String] {
@@ -19,7 +27,16 @@ fn win_check_locations(
   let (app, root) = match machine_app_layout_root(w, bundle) {
     Some(root) => {
       let active = path_join(root, machine_state(w, root).app_dir)
-      return Ok((active, root, path_join(active, "zan-version.json")))
+      let fallback = path_join(active, "zan-version.json")
+      let version_file = if version != "" {
+        if win_path_within_root(root, version) && win_regular(w, version) { version } else { fallback }
+      } else if path_base(bundle).starts_with("app-") && win_path_within_root(root, bundle) {
+        let candidate = path_join(bundle, "zan-version.json")
+        if win_regular(w, candidate) { candidate } else { fallback }
+      } else {
+        fallback
+      }
+      return Ok((active, root, version_file))
     }
     None => {
       let inferred = if path_base(bundle).starts_with("app-") { path_dir(bundle) } else { bundle }
