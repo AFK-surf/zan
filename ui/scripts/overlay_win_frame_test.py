@@ -13,6 +13,9 @@ compile_and_run(r"""
 #include <cstdint>
 #include <memory>
 
+#include "chrome/browser/ui/zan/zan_overlay_floating_policy.h"
+using zan::ShouldUseFloatingWindowStyle;
+
 #define BUILDFLAG(flag) flag
 #define IS_WIN 1
 using COLORREF = uint32_t;
@@ -49,6 +52,8 @@ struct ZanOverlayWidget {
   views::Widget* GetBrowserWidget() { return &browser; }
   std::unique_ptr<views::Widget> widget_ = std::make_unique<views::Widget>();
   struct { int generation; } popup_owner_{};
+  bool floating_boost = false;
+  bool IsFloatingBoost() const { return floating_boost; }
   void ApplyWindowCorners();
 };
 """ + apply_corners + r"""
@@ -72,5 +77,10 @@ int main() {
   overlay.browser.fullscreen = true;
   check(3, DWMWCP_DONOTROUND, DWMWA_COLOR_NONE);
   check(0, DWMWCP_DONOTROUND, DWMWA_COLOR_DEFAULT);
+  overlay.browser.fullscreen = false;
+  overlay.floating_boost = true;
+  check(0, DWMWCP_DONOTROUND, DWMWA_COLOR_NONE);
+  overlay.floating_boost = false;
+  check(0, DWMWCP_ROUND, DWMWA_COLOR_DEFAULT);
 }
 """, "overlay_win_frame")

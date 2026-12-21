@@ -1578,7 +1578,9 @@ def make_overlay_focus_subclass_probe() -> str:
         r"""#include <cstdint>
 """ + stubs.STD_INCLUDES + r"""
 #include "chrome/browser/ui/zan/zan_invar_abi.h"
+#include "chrome/browser/ui/zan/zan_overlay_floating_policy.h"
 #include "chrome/browser/ui/zan/zan_win_layout_policy.h"
+using zan::ShouldAutoDismissOverlayOnFocusLoss;
 
 #define IS_WIN 1
 #define IS_MAC 0
@@ -1946,7 +1948,9 @@ class ZanOverlayWidget {
  public:
   struct MockSidebar {
     int stop_omnibox_calls = 0;
+    std::string active_profile_id = "Default";
     void StopOmniboxSession() { ++stop_omnibox_calls; }
+    std::string GetActiveProfileId() const { return active_profile_id; }
   };
   struct ZanWindowGroup {
     views::Widget* active_mw = nullptr;
@@ -1986,6 +1990,11 @@ class ZanOverlayWidget {
   base::WeakPtrFactory<ZanOverlayWidget> weak_factory_{this};
 
   bool IsShowing() const { return widget_ && widget_->IsVisible(); }
+  bool floating_boost_ = false;
+  std::string floating_boost_profile_id_;
+  struct { void clear() {} } last_overlay_request_;
+  bool IsFloatingBoost() const { return popup_owner_.generation == 0 && floating_boost_; }
+  static int FloatingBoostBoundsFor(int b) { return b; }
   views::Widget* GetBrowserWidget() const { return browser_widget_; }
   void ApplyWindowCorners() {}
   void PushInvarOverlayDeltaOnly(const base::DictValue&, bool) {}
@@ -1999,6 +2008,9 @@ class ZanOverlayWidget {
         + r"""
   }
   bool Hide() { return RunHideInternalWin(/*restore_member_focus=*/true); }
+  bool HideInternal(bool restore_member_focus, bool externally_hidden = false) {
+    return RunHideInternalWin(restore_member_focus, externally_hidden);
+  }
   bool RunHideInternalWin(bool restore_member_focus, bool externally_hidden = false) {
     const auto revision = root_revision_;
 """
@@ -2106,6 +2118,39 @@ int main() {
   DispatchWinMsg(parent_hwnd, WM_SETFOCUS);
   Check(g_focus_native_calls == 4 && g_os_focus == parent_hwnd,
         "Inactive or hidden overlay never steals focus on WM_SETFOCUS");
+
+  // 7b. Floating Boost overlay: clicking web page leaves focus on web page
+  //     (widget_->active == false), while returning focus to the Boost HWND
+  //     forwards WM_SETFOCUS back to the embedded child Invar editor.
+  ov.floating_boost_ = true;
+  ov.widget_->visible = true;
+  ov.widget_->active = false;
+  g_os_focus = parent_hwnd;
+  DispatchWinMsg(parent_hwnd, WM_SETFOCUS);
+  Check(g_focus_native_calls == 4 && g_os_focus == parent_hwnd,
+        "Floating boost leaves focus on webpage when overlay HWND is inactive");
+  ov.widget_->active = true;
+  g_os_focus = parent_hwnd;
+  DispatchWinMsg(parent_hwnd, WM_SETFOCUS);
+  Check(g_focus_native_calls == 5 && g_os_focus == g_fake_child_nv,
+        "Floating boost restores child Invar keyboard focus when Boost HWND regains WM_SETFOCUS");
+
+  // 7c. Re-entrant deactivation inside LockPaintAsActive() must NOT write back
+  //     a stale paint_as_active_lock_ (live_locks must return to 0).
+  ov.paint_as_active_lock_.reset();
+  browser_w.on_lock_paint_as_active = [&]() {
+    ov.widget_->active = false;
+    ov.OnWidgetActivationChanged(ov.widget_.get(), false);
+  };
+  ov.widget_->active = true;
+  ov.OnWidgetActivationChanged(ov.widget_.get(), true);
+  browser_w.on_lock_paint_as_active = {};
+  Check(!ov.widget_->active && !ov.paint_as_active_lock_ &&
+            browser_w.lock_live_count == 0,
+        "Re-entrant deactivation inside LockPaintAsActive drops local lock (live_locks == 0)");
+
+  ov.floating_boost_ = false;
+  g_focus_native_calls = 4;
 
   // 8. Unloaded loader / detached / invalid surface never refocuses Views or native child.
   ov.widget_->visible = true;
@@ -2943,6 +2988,8 @@ struct ZanOverlayWidget {
   ResetCounter overlay_sync_state_;
   ResetCounter overlay_snapshot_gate_;
   struct ClearCounter { void clear() {} } last_omnibox_delta_json_;
+  ClearCounter floating_boost_profile_id_;
+  ClearCounter last_overlay_request_;
   std::unique_ptr<int> paint_as_active_lock_;
   void UnregisterHiddenWarm() {}
   void UninstallParentFocusSubclass() {}

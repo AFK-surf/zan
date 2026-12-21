@@ -12,6 +12,7 @@
 #include <vector>
 #define BUILDFLAG(x) (x)
 #define IS_MAC 1
+#include "chrome/browser/ui/zan/zan_overlay_floating_policy.h"
 #include "chrome/browser/ui/zan/zan_popup.h"
 #include "chrome/browser/ui/zan/zan_tab_batch_policy.h"
 
@@ -114,7 +115,9 @@ struct Widget {
   bool focused=true;
   gfx::Rect client{100,200,1200,800};
   bool IsVisible() const { return true; }
+  bool IsActive() const { return focused; }
   bool IsDrawn() const { return true; }
+  std::unique_ptr<int> LockPaintAsActive() { return std::make_unique<int>(1); }
   Widget* GetWidget() { return this; }
   Widget* GetTopLevelWidget() { return this; }
   void Activate() { focused=true; }
@@ -200,6 +203,7 @@ struct Sidebar {
   void StopOmniboxSession() {}
   PopupOrigin origin{"one","Profile",{1,1}};
   PopupOrigin CurrentPopupOrigin() const { return origin; }
+  std::string GetActiveProfileId() const { return origin.profile; }
   TabStripModel model;
   TabStripModel* GetActiveBrowser() { return &model; }
   Widget host;
@@ -263,9 +267,21 @@ struct ZanOverlayWidget {
   PopupOwner popup_owner_;
   gfx::Rect popup_screen_bounds_, actual_bounds;
   base::DictValue last_overlay_request_;
+  std::string floating_boost_profile_id_;
+  std::unique_ptr<int> paint_as_active_lock_;
   struct { ZanOverlayWidget* self; auto GetWeakPtr() { return self; } } weak_factory_{this};
   Widget* GetBrowserWidget() { return &browser; }
   bool IsShowing() const { return visible; }
+  bool IsFloatingBoost() const {
+    if (popup_owner_.generation != 0) return false;
+    const auto* intent = last_overlay_request_.FindString("intent");
+    return intent && *intent == "boost";
+  }
+  static gfx::Rect FloatingBoostBoundsFor(const gfx::Rect& client) {
+    const FloatingOverlayRect b = ComputeFloatingBoostBounds(
+        {client.x(), client.y(), client.width(), client.height()});
+    return gfx::Rect{b.x, b.y, b.width, b.height};
+  }
   std::vector<std::string> update_trace;
   std::function<void()> on_push_delta;
   void SyncBounds() {
@@ -290,8 +306,12 @@ struct ZanOverlayWidget {
     assert(loader == OverlayLoader() && id == invar_surface_id_);
     ++parks;
   }
-  bool HideInternal(bool, bool externally_hidden) {
+  bool HideInternal(bool, bool externally_hidden = false) {
 #include "native_hide.inc"
+    paint_as_active_lock_.reset();
+    floating_boost_profile_id_.clear();
+    last_overlay_request_ = {};
+    RefreshPopupMouseAccess(false);
     assert(parks == hidden_cleanups + 1);
     ++hidden_cleanups;
     draft.clear();
@@ -591,6 +611,50 @@ void Run() {
     assert(w.HandlePopup("popupUpdate", p, {2, 1}, w.sidebar.origin,
                          display_area, sidebar_origin).value == gen);
     assert(w.actual_bounds == gfx::Rect(335, 1020, 220, 97));
+  }
+  // Floating Boost lifecycle: holds first-click mouse lease while active;
+  // external hide (IsShowing() -> false) + deactivation must release all
+  // leases, observers, and paint_as_active_lock_; profile switch while hidden
+  // must auto-close upon visibility restore.
+  {
+    ZanOverlayWidget w;
+    w.sidebar.origin.profile = "p1";
+    base::DictValue boost_req;
+    boost_req.Set("intent", "boost");
+    assert(w.Show(std::move(boost_req)));
+    w.floating_boost_profile_id_ = "p1";
+    w.paint_as_active_lock_ = w.browser.LockPaintAsActive();
+    w.RefreshPopupMouseAccess(true);
+    assert(w.IsFloatingBoost());
+    assert(!w.popup_mouse_access_.empty() && w.popup_mouse_dispatch_ != nullptr);
+    assert(w.paint_as_active_lock_ != nullptr);
+    assert(w.sidebar.model.panes[0].first_click_leases == 1);
+    assert(w.sidebar.model.panes[1].first_click_leases == 1);
+
+    // External hide (e.g. AppKit ordering out child with minimized parent):
+    // IsShowing() becomes false before OnWidgetVisibilityChanged / deactivation.
+    w.visible = false;
+    w.OnWidgetVisibilityChanged(w.widget_.get(), false);
+    assert(w.popup_mouse_access_.empty() && !w.popup_mouse_dispatch_);
+    assert(!w.paint_as_active_lock_);
+    assert(w.sidebar.model.panes[0].first_click_leases == 0);
+    assert(w.sidebar.model.panes[1].first_click_leases == 0);
+
+    // Deactivation while externally hidden keeps 0 leases and 0 observers.
+    w.widget_->focused = false;
+    w.OnWidgetActivationChanged(w.widget_.get(), false);
+    assert(w.popup_mouse_access_.empty() && !w.popup_mouse_dispatch_);
+    assert(!w.paint_as_active_lock_);
+
+    // Switch profile while externally hidden, then restore visibility:
+    // Boost must auto-close rather than appearing over Profile B.
+    w.sidebar.origin.profile = "p2";
+    w.visible = true;
+    w.OnWidgetVisibilityChanged(w.widget_.get(), true);
+    assert(!w.visible && !w.IsFloatingBoost());
+    assert(w.floating_boost_profile_id_.empty());
+    assert(w.hidden_cleanups == 1);
+    assert(w.popup_mouse_access_.empty() && !w.popup_mouse_dispatch_);
   }
 }
 }

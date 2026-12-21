@@ -258,6 +258,7 @@ class ZanInvarSidebar : public TabStripModelObserver,
                    base::DictValue event,
                    PopupFocusReturn focus);
   BrowserWindowInterface* GetActiveBrowser() const;
+  std::string GetActiveProfileId() const;
   const std::string& window_id() const { return window_id_; }
   bool IsAttached() const { return attached_to_host_view_ && surface_id_ > 0; }
   gfx::Rect PopupWorkArea() const;
@@ -340,7 +341,6 @@ class ZanInvarSidebar : public TabStripModelObserver,
   // for the kind of frame (transparent or opaque) about to be shown.
   void OnComposed(bool composed);
 
-  std::string GetActiveProfileId() const;
   void ApplyTransferredPlacementOrDefault(const std::string& profile_id,
                                           int tab_id);
   void RebindActiveTabStripObserver();

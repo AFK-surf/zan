@@ -18,6 +18,7 @@
 #include "build/build_config.h"
 #include "chrome/browser/ui/zan/zan_invar_abi.h"
 #include "chrome/browser/ui/zan/zan_omnibox_policy.h"
+#include "chrome/browser/ui/zan/zan_overlay_floating_policy.h"
 #include "chrome/browser/ui/zan/zan_popup.h"
 #include "chrome/browser/ui/zan/zan_win_layout_policy.h"
 #include "ui/views/widget/widget.h"
@@ -81,6 +82,8 @@ class ZanOverlayWidget : public views::WidgetObserver {
   void DismissPopup();
 
   bool IsShowing() const;
+  bool IsFloatingBoost() const;
+  bool BlocksContentWindowDrag() const { return IsShowing() && !IsFloatingBoost(); }
   bool CanPresentPopup() const;
   static bool ReclaimOneHiddenOverlay();
   static bool ReclaimHiddenFor(ZanInvarLoader* loader);
@@ -182,6 +185,7 @@ class ZanOverlayWidget : public views::WidgetObserver {
   bool focusing_invar_surface_ = false;
   uint64_t overlay_open_seq_ = 0;
   base::DictValue last_overlay_request_;
+  std::string floating_boost_profile_id_;
   raw_ptr<views::Widget> browser_widget_ = nullptr;
   std::unique_ptr<views::Widget::PaintAsActiveLock> paint_as_active_lock_;
 

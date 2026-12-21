@@ -56,7 +56,9 @@ void ZanOverlayWidget::ApplyMacWindowCorners(views::Widget* browser_widget) {
                     : nullptr;
   ClipOverlay(widget_->GetNativeWindow().GetNativeNSWindow(),
               browser_widget->GetNativeWindow().GetNativeNSWindow(),
-              popup_owner_.generation != 0, browser_widget->IsFullscreen(),
+              ShouldUseFloatingWindowStyle(popup_owner_.generation != 0,
+                                           IsFloatingBoost()),
+              browser_widget->IsFullscreen(),
               frame ? frame->GetRestoredWindowCornerRadius() : 0);
 }
 

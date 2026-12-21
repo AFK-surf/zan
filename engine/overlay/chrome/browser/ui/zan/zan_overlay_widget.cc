@@ -100,6 +100,12 @@ std::optional<gfx::Rect> ReadRect(const base::DictValue& d, const char* key) {
   return gfx::Rect(*x, *y, *w, *h);
 }
 
+gfx::Rect FloatingBoostBoundsFor(const gfx::Rect& client) {
+  const FloatingOverlayRect b = ComputeFloatingBoostBounds(
+      {client.x(), client.y(), client.width(), client.height()});
+  return gfx::Rect(b.x, b.y, b.width, b.height);
+}
+
 std::string RequestSignature(const base::DictValue& request) {
   const std::string* intent = request.FindString("intent");
   const std::string* scope = request.FindString("scope");
@@ -214,7 +220,7 @@ void ZanOverlayWidget::SetInvarSidebar(ZanInvarSidebar* sidebar) {
 bool ZanOverlayWidget::CanPushOmniboxDelta() const {
   ZanInvarLoader* loader = OverlayLoader();
   return invar_surface_id_ > 0 && IsShowing() && popup_owner_.generation == 0 &&
-         loader && loader->is_loaded() &&
+         !IsFloatingBoost() && loader && loader->is_loaded() &&
          overlay_sync_state_.PlanOmniboxPush(
              /*overlay_showing=*/true,
              loader->HasCapability(ZAN_INVAR_CAP_OMNIBOX_DELTA)) ==
@@ -244,6 +250,18 @@ void ZanOverlayWidget::OnSidebarSnapshotUpdated(
     OverlaySnapshotUpdateKind kind) {
   if (invar_surface_id_ <= 0) {
     return;
+  }
+  if (!popup_owner_.generation && !floating_boost_profile_id_.empty()) {
+    const auto* active = base_snapshot.FindString("activeProfileId");
+    if (!active || *active != floating_boost_profile_id_) {
+      if (kind == OverlaySnapshotUpdateKind::kBaseState) {
+        overlay_sync_state_.Reset();
+      }
+      ++root_revision_;
+      HideInternal(/*restore_member_focus=*/false,
+                   /*externally_hidden=*/!IsShowing());
+      return;
+    }
   }
   if (!overlay_sync_state_.OnSnapshotUpdated(IsShowing(), kind)) {
     return;
@@ -551,9 +569,12 @@ void ZanOverlayWidget::RefreshPopupMouseAccess(bool key_window) {
 #if BUILDFLAG(IS_MAC)
   popup_mouse_dispatch_.reset();
   popup_mouse_access_.clear();
-  if (!key_window || !IsShowing() || !popup_owner_.generation ||
+  const bool is_popup = popup_owner_.generation != 0;
+  const bool is_floating_boost = IsFloatingBoost();
+  if (!key_window || !IsShowing() || (!is_popup && !is_floating_boost) ||
       !invar_sidebar_ ||
-      popup_owner_.origin != invar_sidebar_->CurrentPopupOrigin() ||
+      (is_popup &&
+       popup_owner_.origin != invar_sidebar_->CurrentPopupOrigin()) ||
       !CanFocusPopupWindowPlatform(widget_.get()))
     return;
   // The RWHV Cocoa delegate consults this per-tab count in acceptsFirstMouse:.
@@ -725,6 +746,11 @@ bool ZanOverlayWidget::Show(base::DictValue request) {
 
   if (!lifecycle || revision != root_revision_)
     return false;
+  if (IsFloatingBoost()) {
+    floating_boost_profile_id_ = invar_sidebar_->GetActiveProfileId();
+  } else {
+    floating_boost_profile_id_.clear();
+  }
   last_show_time_ = now;
   last_show_signature_ = sig;
   show_grace_until_ = now + kShowActivationGrace;
@@ -878,6 +904,7 @@ bool ZanOverlayWidget::ShowFromHost(const std::string& intent,
   // Space menu, or by a redo with the Space as `initial_query`)
   request.Set("intent", (intent == "confirmDeleteSpace" ||
                          intent == "navigate" || intent == "newTab" ||
+                         intent == "boost" ||
                          intent == "settings" || space_theme)
                             ? intent
                             : std::string("command"));
@@ -885,7 +912,8 @@ bool ZanOverlayWidget::ShowFromHost(const std::string& intent,
   request.Set("scope", (scope == "tabs" || scope == "about" ||
                         scope == "import" || scope == "shortcuts" ||
                         scope == "spaces" || scope == "profiles" ||
-                        scope == "boosts" || scope == "general")
+                        scope == "boosts" || scope == "general" ||
+                        scope == "editor" || scope == "code")
                            ? scope
                            : std::string("all"));
   if (!initial_query.empty()) {
@@ -959,6 +987,9 @@ bool ZanOverlayWidget::HideInternal(bool restore_member_focus,
     return true;
   }
   paint_as_active_lock_.reset();
+  floating_boost_profile_id_.clear();
+  last_overlay_request_.clear();
+  RefreshPopupMouseAccess(false);
   if (restore_member_focus) {
 #if BUILDFLAG(IS_WIN)
     if (overlay_owned_focus) {
@@ -1114,6 +1145,14 @@ bool ZanOverlayWidget::IsShowing() const {
   return widget_ && widget_->IsVisible();
 }
 
+bool ZanOverlayWidget::IsFloatingBoost() const {
+  if (popup_owner_.generation != 0) {
+    return false;
+  }
+  const std::string* intent = last_overlay_request_.FindString("intent");
+  return intent && *intent == "boost";
+}
+
 void ZanOverlayWidget::EnsureWidget() {
   views::Widget* browser_widget = GetBrowserWidget();
   if (!browser_widget || !invar_sidebar_ || !IsInvarUiEnabled() ||
@@ -1219,10 +1258,12 @@ void ZanOverlayWidget::InvalidatePopupSurface() {
   ++surface_instance_;
   ++root_revision_;
   popup_owner_ = {};
-  RefreshPopupMouseAccess();
+  RefreshPopupMouseAccess(false);
 }
 
 void ZanOverlayWidget::DestroyWidget() {
+  floating_boost_profile_id_.clear();
+  last_overlay_request_.clear();
   InvalidatePopupSurface();
   release_hidden_timer_.Stop();
   UnregisterHiddenWarm();
@@ -1269,9 +1310,13 @@ void ZanOverlayWidget::SyncBounds() {
   }
   base::WeakPtr<ZanOverlayWidget> weak_self = weak_factory_.GetWeakPtr();
   views::Widget* const target_widget = widget_.get();
-  widget_->SetBounds(popup_owner_.generation
-                         ? popup_screen_bounds_
-                         : browser_widget->GetClientAreaBoundsInScreen());
+  widget_->SetBounds(
+      popup_owner_.generation
+          ? popup_screen_bounds_
+          : (IsFloatingBoost()
+                 ? FloatingBoostBoundsFor(
+                       browser_widget->GetClientAreaBoundsInScreen())
+                 : browser_widget->GetClientAreaBoundsInScreen()));
   if (!weak_self || weak_self->widget_.get() != target_widget) {
     return;
   }
@@ -1318,16 +1363,18 @@ void ZanOverlayWidget::ApplyWindowCorners() {
   if (!hwnd) {
     return;
   }
-  // A popup's HWND includes transparent shadow padding around the menu.
+  // A popup's or floating boost's HWND includes transparent shadow padding.
   // Restore the system border when the same HWND covers the browser again.
-  const bool is_popup = popup_owner_.generation != 0;
-  const bool square = is_popup || browser_widget->IsMaximized() ||
+  const bool is_floating =
+      ShouldUseFloatingWindowStyle(popup_owner_.generation != 0,
+                                   IsFloatingBoost());
+  const bool square = is_floating || browser_widget->IsMaximized() ||
                       browser_widget->IsFullscreen();
   const DWM_WINDOW_CORNER_PREFERENCE pref =
       square ? DWMWCP_DONOTROUND : DWMWCP_ROUND;
   DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &pref,
                         sizeof(pref));
-  const COLORREF border = is_popup ? DWMWA_COLOR_NONE : DWMWA_COLOR_DEFAULT;
+  const COLORREF border = is_floating ? DWMWA_COLOR_NONE : DWMWA_COLOR_DEFAULT;
   DwmSetWindowAttribute(hwnd, DWMWA_BORDER_COLOR, &border, sizeof(border));
 #elif BUILDFLAG(IS_MAC)
   if (widget_ && browser_widget_)
@@ -1462,6 +1509,10 @@ void ZanOverlayWidget::HideIfFocusMovedToBrowser(uint64_t revision) {
   if (revision != root_revision_ || !IsShowing() || widget_->IsActive()) {
     return;
   }
+  if (!ShouldAutoDismissOverlayOnFocusLoss(popup_owner_.generation != 0,
+                                           IsFloatingBoost())) {
+    return;
+  }
   const base::TimeTicks now = base::TimeTicks::Now();
   if (popup_owner_.generation) {
     ClosePopup("deactivate");
@@ -1511,8 +1562,27 @@ void ZanOverlayWidget::OnWidgetShowStateChanged(views::Widget* widget) {
 
 void ZanOverlayWidget::OnWidgetVisibilityChanged(views::Widget* widget,
                                                  bool visible) {
-  if (!visible && (widget == widget_.get() || widget == browser_widget_))
-    ClosePopup("hidden");
+  if (!visible && (widget == widget_.get() || widget == browser_widget_)) {
+    if (popup_owner_.generation != 0) {
+      ClosePopup("hidden");
+      return;
+    }
+    if (!floating_boost_profile_id_.empty() || IsFloatingBoost()) {
+      RefreshPopupMouseAccess(false);
+      paint_as_active_lock_.reset();
+    }
+    return;
+  }
+  if (visible && widget == widget_.get() &&
+      (!floating_boost_profile_id_.empty() || IsFloatingBoost())) {
+    if (!invar_sidebar_ ||
+        invar_sidebar_->GetActiveProfileId() != floating_boost_profile_id_) {
+      ++root_revision_;
+      HideInternal(/*restore_member_focus=*/false);
+      return;
+    }
+    RefreshPopupMouseAccess(widget_->IsActive());
+  }
 }
 
 void ZanOverlayWidget::OnWidgetVisibilityOnScreenChanged(views::Widget* widget,
@@ -1529,9 +1599,23 @@ void ZanOverlayWidget::OnWidgetActivationChanged(views::Widget* widget,
     return;
   }
   if (widget == widget_.get() && active) {
-    RefreshPopupMouseAccess();
     base::WeakPtr<ZanOverlayWidget> weak_self = weak_factory_.GetWeakPtr();
     views::Widget* const target_widget = widget_.get();
+    const uint64_t saved_revision = root_revision_;
+    const bool was_floating_boost = IsFloatingBoost();
+    if (!paint_as_active_lock_) {
+      if (views::Widget* browser_widget = GetBrowserWidget()) {
+        auto lock = browser_widget->LockPaintAsActive();
+        if (!weak_self || weak_self->widget_.get() != target_widget ||
+            weak_self->root_revision_ != saved_revision ||
+            !weak_self->IsShowing() || !weak_self->widget_->IsActive() ||
+            weak_self->IsFloatingBoost() != was_floating_boost) {
+          return;
+        }
+        paint_as_active_lock_ = std::move(lock);
+      }
+    }
+    RefreshPopupMouseAccess();
     if (!popup_owner_.generation || CanPresentPopup())
       FocusInvarSurface(/*request_view_focus=*/true);
     if (weak_self && weak_self->widget_.get() == target_widget) {
@@ -1551,9 +1635,16 @@ void ZanOverlayWidget::OnWidgetActivationChanged(views::Widget* widget,
                            weak_factory_.GetWeakPtr(), false)))
 #endif
       RefreshPopupMouseAccess(false);
+    if (IsFloatingBoost()) {
+      paint_as_active_lock_.reset();
+    }
   }
   const bool browser_activated = (widget == browser_widget_ && active);
   if (!overlay_deactivated && !browser_activated) {
+    return;
+  }
+  if (!ShouldAutoDismissOverlayOnFocusLoss(popup_owner_.generation != 0,
+                                           IsFloatingBoost())) {
     return;
   }
   base::SequencedTaskRunner::GetCurrentDefault()->PostDelayedTask(
@@ -1569,6 +1660,8 @@ void ZanOverlayWidget::OnWidgetDestroying(views::Widget* widget) {
     return;
   }
   if (widget == widget_.get()) {
+    floating_boost_profile_id_.clear();
+    last_overlay_request_.clear();
     InvalidatePopupSurface();
     release_hidden_timer_.Stop();
     UnregisterHiddenWarm();
