@@ -1093,3 +1093,40 @@ test "Space tips: a Profile renamed is drawn renamed in the tip that is open" {
     t.dispose()
   })
 }
+
+test "Space tips: opaque capsule ground with no Liquid Glass on translucent sidebar (light & dark)" {
+  with_zan_test_globals(fn() {
+    for dark in [false, true] {
+      for translucent in [false, true] {
+        let tag = "\{if dark { "dark" } else { "light" }}\{if translucent { " translucent" } else { "" }}"
+        let extra = if translucent { ",\"windowTranslucent\":true" } else { "" }
+        let store = SidebarStore::new(7810 + (if dark { 2 } else { 0 }) + (if translucent { 1 } else { 0 }), fn(_, _) { () }, fn(_, _, _, _) { () })
+        store.apply_snapshot(parse_snapshot_json(spi_snapshot(3, 0, dark=dark, width=280, keys="⌃", profile="Your Zan", extra=extra)))
+        let t = spi_tester(store, 280.0)
+        t.run_for(400.0)
+        let (x, y, bw, bh) = t.get(view::Role::Button, label="Space Space 1").rect
+        t.move_to(x + bw / 2.0, y + bh / 2.0)
+        t.run_for(700.0)
+        let (tx, ty, tw, th) = t.get(view::Role::Tooltip, label="Space 1").rect
+        let want = shell_ui::space_tip_ground(dark)
+        let mut found = 0
+        for d in t.drawn() {
+          if (d.x - tx).abs() < 1.0 && (d.y - ty).abs() < 1.0 && (d.w - tw).abs() < 1.0 && (d.h - th).abs() < 1.0 && d.radius == 16.0 {
+            found += 1
+            debug_assert(d.glass is None, "\{tag}: Space tip must not use Liquid Glass on transparent sidebar")
+            debug_assert(d.ground == want && d.alpha == 1.0, "\{tag}: Space tip ground must be opaque \{want} (got \{d.ground}, alpha=\{d.alpha})")
+          }
+        }
+        debug_assert(found == 1, "\{tag}: expected 1 Space tip capsule card, got \{found}")
+        // (In dark translucent mode the docked sidebar paints no ground of its own, so Tester's default white canvas
+        // shows behind sidebar rows; full-sidebar contrast is checked on the opaque sidebar pass above.)
+        if !translucent {
+          debug_assert(t.contrast_faults().length() == 0, "\{tag}: contrast faults: \{t.contrast_faults().join(" | ")}")
+        }
+        t.assert_shadow_clip(sigma=2.5, include_viewport=true, label="space tip opaque " + tag)
+        lg::assert_apple_ui(t, label="space tip opaque " + tag)
+        t.dispose()
+      }
+    }
+  })
+}

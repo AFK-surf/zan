@@ -275,11 +275,19 @@ fn space_tip_cap_side(dark : Bool) -> (Double, Double, Int64) {
   (0.1, 1.0, space_tip_cap_rim(dark).1)
 }
 
+///| Opaque ground of a Space's tip (`#F4F4F4` light / `#1F1F1F` dark), matching the sidebar's
+///| menus (`sidebar_menu_ground_for` / `little_zan_menu_bg`): the docked sidebar clears to transparent
+///| `(0,0,0,0)` over the host's vibrancy/acrylic, so Invar Liquid Glass samples nothing there and
+///| turns murky gray (#783 / #949).
+pub fn space_tip_ground(dark : Bool) -> Int64 {
+  if dark { 0x1F1F1FFFL } else { 0xF4F4F4FFL }
+}
+
 ///| A Space's tip in `b`, as Arc's Space bar draws one: the name (cut with an ellipsis where `room()` is short),
 ///| the keys that go to it, a cap each (none where `caps()` is empty), then its Profile in a quiet capsule (a
-///| person's glyph and the name; none where `profile()` is "" or `room()` is under SPACE_TIP_PROFILE_MIN_W). The
-///| window's tooltip glass, a capsule as its tips are; the Profile's capsule ends it 6pt in all round, concentric
-///| with the capsule's end, the keys' square caps clear of that end.
+///| person's glyph and the name; none where `profile()` is "" or `room()` is under SPACE_TIP_PROFILE_MIN_W). An
+///| opaque capsule (`space_tip_ground`) with the popovers' hairline edge and shadow; the Profile's capsule ends
+///| it 6pt in all round, concentric with the capsule's end, the keys' square caps clear of that end.
 fn space_tip_card(
   b : view::View,
   name : () -> String,
@@ -300,7 +308,11 @@ fn space_tip_card(
     // (the Profile's capsule ends the card 6pt in, as it stands above and below; the keys' square caps end it clear
     // of its round end, the name alone at the tooltip's 12pt)
     .padding(view::Live::By(fn() { (SP_12, SP_0, if has_profile() { SP_6 } else if has_caps() { SP_16 } else { SP_12 }, SP_0) }))
-    let _ = lg::liquid_tooltip_surface_decorate(card, radius=SP_16, shadow=fn() { shell_popover_shadow(dark(), room=SP_8) })
+    .radius(view::Live::Is(SP_16))
+    .points(view::Live::Is(false))
+    .ground(view::Live::By(fn() { space_tip_ground(dark()) }))
+    .edge(view::Live::By(fn() { (0.5, shell_popover_edge_color(dark())) }))
+    .shadow(view::Live::By(fn() { shell_popover_shadow(dark(), room=SP_8) }))
     .shadow_outside(view::Live::Is(true))
     let _ = card.box(fn(nw : view::View) -> Unit {
       let _ = nw.shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(SP_0))).clips(view::Live::Is(true)).points(view::Live::Is(false))
