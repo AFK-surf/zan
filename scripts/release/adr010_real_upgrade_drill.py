@@ -6,10 +6,13 @@ Auto-detects target layout from live latest.json (`winInstallLayout`):
 
 ADR-011 mode (`winInstallLayout == "machine-application-v1"`, e.g. 0.5.14 -> 0.5.15 or 0.5.15 -> 0.5.16):
   Path 1: base signed install (0.5.14 v2 or 0.5.15 fixed Application\\) + full profile baseline
-          (Preferences.zan, HTTP/JS Cookies, localStorage, IndexedDB, Bookmarks, History, Login Data)
-  Path 2: real upgrade handoff to fixed Application\\chrome.exe (0.5.14 no-UAC ZanUpdateService
-          handoff or fixed-dir in-place upgrade), verifying Authenticode, service/task/inbox
-          retirement, registry/shortcuts, zero residual app-*, full profile persistence, 0 .dmp
+          (Preferences.zan, HTTP/JS Cookies, localStorage, IndexedDB, Bookmarks, History, Login Data,
+          MV3 extension chrome.storage.local + real HKCU NativeMessaging echo round-trip)
+  Path 2: real upgrade to fixed Application\\chrome.exe: 0.5.14 no-UAC ZanUpdateService handoff, or for an
+          ADR-011 base the real PF64 `zan-updater.exe check` (signed zdelta) -> `machine-apply` refused with
+          rc=3 while the base browser runs -> applied after exit; verifying Authenticode, retirement,
+          registry/shortcuts, watermark, zero stage/old residue, stable chrome.exe path, extension +
+          NativeMessaging + full profile persistence, 0 .dmp
   Path 3: real older Setup /S downgrade refusal (rc=17) + silent Uninstall.exe /S zero-residue check
 
 Legacy ADR-010 mode (`machine-versioned-v2`, e.g. 0.5.11 -> 0.5.12 -> 0.5.13):
@@ -51,7 +54,7 @@ START_MENU_INTERNET_REG_PATH = r"SOFTWARE\Clients\StartMenuInternet\Zan"
 ZAN_HTML_REG_PATH = r"SOFTWARE\Classes\ZanHTML"
 REGISTERED_APPS_REG_PATH = r"SOFTWARE\RegisteredApplications"
 SERVICE_NAME, TASK_NAME = "ZanUpdateService", "ZanUpdateTaskMachine"
-DOWNGRADE_CONFLICT_EXIT, LAUNCHER_SPAWN_FAILED_EXIT = 17, 127
+DOWNGRADE_CONFLICT_EXIT, LAUNCHER_SPAWN_FAILED_EXIT, MACHINE_BUSY_EXIT = 17, 127, 3
 WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 EXPECTED_IU_RIGHTS = frozenset({"CC", "LC", "LO", "RP"})
 ROOT_BINARIES = ("ZanLauncher.exe", "zan-updater.exe", "Uninstall.exe")
@@ -142,6 +145,16 @@ def detect_target_win_layout(manifest: dict[str, Any]) -> str:
         return val
     raise ValueError(f"unsupported winInstallLayout: {raw!r}")
 
+ADR011_FIRST_VERSION = "0.5.15"
+
+
+def _is_adr011_base(version: str) -> bool:
+    try:
+        return compare_semver(version, ADR011_FIRST_VERSION) >= 0
+    except ValueError:
+        return False
+
+
 def validate_live_feed_preflight(manifest: dict[str, Any], base_version: str, target_version: str, *, allow_full_fallback: bool = False) -> dict[str, Any]:
     live_ver, rollout = str(manifest.get("version", "")).strip(), manifest.get("rolloutPercent", 0)
     errors: list[str] = []
@@ -166,11 +179,13 @@ def validate_live_feed_preflight(manifest: dict[str, Any], base_version: str, ta
         f"live latest.json rolloutPercent={rollout!r}, expected 100" if not isinstance(rollout, int) or isinstance(rollout, bool) or rollout != 100 else "",
         f"live latest.json invalid or missing win32-x64 installer.url: {installer_url!r}" if win_layout == WIN_LAYOUT_APP_V1 and not _is_valid_installer_url(installer_url) else "",
         f"live latest.json invalid or missing win32-x64 installer.sha256: {installer_sha256!r}" if win_layout == WIN_LAYOUT_APP_V1 and not SHA256_HEX_RE.match(installer_sha256) else "",
-        f"live latest.json has no win32-x64 delta from {base_version!r} to {target_version!r}" if win_layout == WIN_LAYOUT_VERSIONED_V2 and not deltas and not allow_full_fallback else "",
+        f"live latest.json has no win32-x64 delta from {base_version!r} to {target_version!r}" if (win_layout == WIN_LAYOUT_VERSIONED_V2 or (win_layout == WIN_LAYOUT_APP_V1 and _is_adr011_base(base_version))) and not deltas and not allow_full_fallback else "",
     ) if e)
     return {
         "ok": not errors, "liveVersion": live_ver, "rolloutPercent": rollout, "winInstallLayout": win_layout,
-        "installerUrl": installer_url, "installerSha256": installer_sha256,
+        "installerUrl": installer_url, "installerSha256": installer_sha256, "installerSize": installer.get("size"),
+        "treeSha256": str(win.get("treeSha256", "")).strip().lower() if isinstance(win, dict) else "",
+        "revokedKeyIds": manifest.get("revokedKeyIds") if isinstance(manifest.get("revokedKeyIds"), list) else [],
         "matchingDelta": deltas[0] if deltas else None, "errors": errors,
     }
 
@@ -430,6 +445,386 @@ def validate_uninstall_zero_residue(
     }
 
 
+ROOT_RESIDUE_RE = re.compile(r"^(?:application\.staging|\.zan-staging|.+\.new|.+\.old\d*)$", re.IGNORECASE)
+SELF_BACKUP_RE = re.compile(r"^zan-updater\.exe\.old\d*$", re.IGNORECASE)
+
+
+def classify_root_update_residue(entries: list[tuple[str, bool]]) -> dict[str, Any]:
+    """Classify `<root>` (name, is_dir) entries left by a machine delta swap.
+
+    machine-apply renames the running PF64 zan-updater.exe to `zan-updater.exe.old*` and cannot delete its own
+    mapped image; the next Setup or machine-apply removes it. Every other `.old*`/`.new`/staging entry is residue.
+    """
+    residue = sorted((n, d) for n, d in entries if ROOT_RESIDUE_RE.match(n))
+    deferred = [n for n, d in residue if not d and SELF_BACKUP_RE.match(n)]
+    unexpected = [n for n, _ in residue if n not in deferred]
+    return {"ok": not unexpected, "deferredSelfBackups": deferred, "unexpectedResidue": unexpected,
+            "errors": [f"residual update stage/old entries under install root: {unexpected}"] if unexpected else []}
+
+
+def evaluate_machine_delta_pending(
+    pending: dict[str, Any], status: dict[str, Any], base_version: str, target_version: str, *,
+    install_root: Path | str, profile: Path | str, preflight: dict[str, Any], allow_full_fallback: bool = False,
+) -> dict[str, Any]:
+    """Validate the ADR-011 machine offer staged by the real `zan-updater.exe check` (v0.5.15 semantics).
+
+    v0.5.15 `machine_stage_payload` (updater/pion/src/machine_client.pion) always records machine offers with
+    `method="installer"` (the PF64 transaction carrier); the delta layer is `deltaFromVersion == base`, a
+    `<profile>\\updates\\staged\\Zan-Delta-<target>-from-<base>-win32-x64.zdelta` payload whose `installerSha256`
+    and `downloadedBytes` are the signed delta's `sha256`/`size`, and status.json `layer="delta"`.
+    """
+    layer = str(status.get("layer", "")).strip()
+    staged, env = str(pending.get("stagedPath", "")), str(pending.get("envelopePath", ""))
+    staged_dir = _norm_win_path(str(profile)) + "\\updates\\staged"
+    delta_from = str(pending.get("deltaFromVersion", "")).strip()
+    dl, full = pending.get("downloadedBytes"), pending.get("fullArchiveBytes")
+    md = preflight.get("matchingDelta") if isinstance(preflight.get("matchingDelta"), dict) else {}
+    want_delta = f"zan-delta-{target_version}-from-{base_version}-win32-x64.zdelta"
+    want_full = f"zan-setup-{target_version}-win32-x64.exe"
+    is_delta = layer == "delta" and delta_from == base_version and _norm_win_path(staged) == f"{staged_dir}\\{want_delta}"
+    is_full = allow_full_fallback and layer == "full" and not delta_from and _norm_win_path(staged) == f"{staged_dir}\\{want_full}"
+    want_sha, want_size = (str(md.get("sha256", "")).lower(), md.get("size")) if is_delta else (preflight.get("installerSha256", ""), preflight.get("installerSize"))
+    # machine_paths(): a delta offer's envelope is Zan-Delta-<v>-latest.json, a full offer's Zan-Setup-<v>-latest.json.
+    want_env = f"{staged_dir}\\zan-{'delta' if is_delta or (layer == 'delta' and not is_full) else 'setup'}-{target_version}-latest.json"
+    errors = [e for e in (
+        f"status.state={status.get('state')!r}, want 'staged_app'" if status.get("state") != "staged_app" else "",
+        f"status.currentVersion={status.get('currentVersion')!r}, want {base_version!r}" if status.get("currentVersion") != base_version else "",
+        f"status.availableVersion={status.get('availableVersion')!r}, want {target_version!r}" if status.get("availableVersion") != target_version else "",
+        f"pending.version={pending.get('version')!r}, want {target_version!r}" if pending.get("version") != target_version else "",
+        f"pending.fromVersion={pending.get('fromVersion')!r}, want {base_version!r}" if pending.get("fromVersion") != base_version else "",
+        f"pending.method={pending.get('method')!r}, want 'installer' (machine offer carrier)" if pending.get("method") != "installer" else "",
+        f"pending.installPath={pending.get('installPath')!r}, want {str(install_root)!r}" if _norm_win_path(str(pending.get("installPath", ""))) != _norm_win_path(str(install_root)) else "",
+        "" if is_delta or is_full else f"not this profile's {base_version}->{target_version} zdelta offer: layer={layer!r} deltaFromVersion={delta_from!r} stagedPath={staged!r} (allow_full_fallback={allow_full_fallback})",
+        f"pending.envelopePath={env!r}, want {want_env!r}" if _norm_win_path(env) != want_env else "",
+        f"fullArchiveBytes={full!r}, want live latest.json installer size {preflight.get('installerSize')!r}"
+        if not isinstance(preflight.get("installerSize"), int) or full != preflight.get("installerSize") else "",
+        f"pending.installerSha256={pending.get('installerSha256')!r}, want signed {'delta' if is_delta else 'installer'} sha256 {want_sha!r}"
+        if not want_sha or str(pending.get("installerSha256", "")).lower() != want_sha else "",
+        f"pending.downloadedBytes={dl!r}, want signed size {want_size!r}" if not isinstance(want_size, int) or dl != want_size else "",
+        f"pending.treeSha256={pending.get('treeSha256')!r}, want live latest.json {preflight.get('treeSha256')!r}"
+        if not preflight.get("treeSha256") or pending.get("treeSha256") != preflight.get("treeSha256") else "",
+        f"downloadedBytes={dl!r} fullArchiveBytes={full!r}: want 0 < downloaded" + (" < full" if is_delta else "")
+        if not (isinstance(dl, int) and isinstance(full, int) and dl > 0 and (dl < full if is_delta else True)) else "",
+        f"status bytes {status.get('downloadedBytes')!r}/{status.get('fullArchiveBytes')!r} != pending {dl!r}/{full!r}"
+        if status.get("downloadedBytes") != dl or status.get("fullArchiveBytes") != full else "",
+    ) if e]
+    return {
+        "ok": not errors, "layer": "delta" if is_delta else ("full" if is_full else layer), "fullFallbackObserved": is_full,
+        "applyFlag": "--delta" if is_delta else "--installer", "downloadedBytes": dl, "fullArchiveBytes": full,
+        "installerSha256": pending.get("installerSha256", ""), "treeSha256": pending.get("treeSha256", ""),
+        "envelopePath": env, "stagedPath": staged, "errors": errors,
+    }
+
+
+def read_watermark_state(path: Path) -> dict[str, Any]:
+    """Raw watermark state: `missing` is never conflated with `{}` or a corrupt file."""
+    try:
+        raw = path.read_bytes()
+    except FileNotFoundError:
+        return {"state": "missing", "sha256": "", "parsed": None}
+    try:
+        parsed = json.loads(raw.decode("utf-8").lstrip("\ufeff"))
+        state = "valid" if isinstance(parsed, dict) else "corrupt"
+    except (UnicodeDecodeError, ValueError):
+        parsed, state = None, "corrupt"
+    return {"state": state, "sha256": hashlib.sha256(raw).hexdigest(), "parsed": parsed if state == "valid" else None}
+
+
+def _valid_key_ids(raw: Any) -> list[str] | None:
+    if raw is None:
+        return []
+    if not isinstance(raw, list) or not all(isinstance(i, str) and i and i == i.strip() for i in raw):
+        return None
+    return raw
+
+
+def watermark_revocation_only_change(before: dict[str, Any], after: dict[str, Any], allowed_ids: list[str] | tuple[str, ...] = ()) -> bool:
+    """The one watermark write v0.5.15 machine-apply may make before refusing: persisting root-authorized key
+    revocations (machine_verify_release / check_manifest_policy). High-water version/time must stay put, the list must
+    grow, and every new ID must be one the verified live manifest itself revokes."""
+    if before == after or after.get("state") != "valid" or before.get("state") not in ("missing", "valid"):
+        return False
+    b, a = before.get("parsed") or {}, after.get("parsed") or {}
+    if set(a) - {"highWaterVersion", "highWaterPublishedAt", "revokedKeyIds"}:
+        return False
+    rb, ra, allowed = _valid_key_ids(b.get("revokedKeyIds")), _valid_key_ids(a.get("revokedKeyIds")), _valid_key_ids(list(allowed_ids))
+    if rb is None or ra is None or allowed is None:
+        return False
+    return (a.get("highWaterVersion", "") == b.get("highWaterVersion", "") and a.get("highWaterPublishedAt", "") == b.get("highWaterPublishedAt", "")
+            and set(rb) < set(ra) and (set(ra) - set(rb)) <= set(allowed))
+
+
+def diff_install_trees(before: dict[str, str], after: dict[str, str]) -> list[str]:
+    return sorted(
+        [f"+{k}" for k in after.keys() - before.keys()] + [f"-{k}" for k in before.keys() - after.keys()]
+        + [f"~{k}" for k in before.keys() & after.keys() if before[k] != after[k]]
+    )
+
+
+def evaluate_busy_refusal(
+    exit_code: int, before: dict[str, Any], after: dict[str, Any], base_version: str, *, allowed_revocations: list[str] | tuple[str, ...] = (),
+) -> dict[str, Any]:
+    """machine-apply with the base browser alive must exit 3 and leave the whole machine install untouched:
+    every path/type/SHA-256 under the install root, the HKLM registration and the watermark."""
+    tree_diff = diff_install_trees(before.get("tree", {}), after.get("tree", {}))
+    reg_diff = sorted(k for k in set(before.get("registry", {})) | set(after.get("registry", {})) if before.get("registry", {}).get(k) != after.get("registry", {}).get(k))
+    wm_b, wm_a = before.get("watermark", {}), after.get("watermark", {})
+    wm_revocation = watermark_revocation_only_change(wm_b, wm_a, allowed_revocations)
+    wm_changed = wm_b != wm_a and not wm_revocation
+    errors = [e for e in (
+        f"busy machine-apply exited {exit_code}, want {MACHINE_BUSY_EXIT}" if exit_code != MACHINE_BUSY_EXIT else "",
+        "empty install tree snapshot" if not before.get("tree") else "",
+        f"install tree changed by refused apply: {tree_diff[:20]}" if tree_diff else "",
+        f"HKLM registration changed by refused apply: {reg_diff}" if reg_diff else "",
+        f"watermark changed by refused apply: {wm_b.get('state')}/{wm_b.get('sha256')} -> {wm_a.get('state')}/{wm_a.get('sha256')}" if wm_changed else "",
+        f"Application version after refusal={after.get('bundleVersion')!r}, want {base_version!r}" if after.get("bundleVersion") != base_version else "",
+        f".zan-installed version after refusal={after.get('markerVersion')!r}, want {base_version!r}" if after.get("markerVersion") != base_version else "",
+        f"HKLM DisplayVersion after refusal={after.get('registry', {}).get('DisplayVersion')!r}, want {base_version!r}" if after.get("registry", {}).get("DisplayVersion") != base_version else "",
+        f"update residue after refusal: {after.get('rootResidue')}" if after.get("rootResidue") else "",
+        f"ProgramData updater stages after refusal: {after.get('updaterStages')}" if after.get("updaterStages") else "",
+    ) if e]
+    return {
+        "ok": not errors, "busyRefusalExitCode": exit_code, "treeEntries": len(after.get("tree", {})),
+        "treeDiff": tree_diff[:50], "registryDiff": reg_diff, "watermarkBefore": {k: wm_b.get(k) for k in ("state", "sha256")},
+        "watermarkAfter": {k: wm_a.get(k) for k in ("state", "sha256")}, "watermarkRevocationOnlyChange": wm_revocation, "errors": errors,
+    }
+
+
+def snapshot_install_tree(root: Path) -> dict[str, str]:
+    """Relative path -> 'dir' | 'link' | file SHA-256 for everything under the install root."""
+    out: dict[str, str] = {}
+    for dirpath, dirnames, filenames in os.walk(root):
+        for name in dirnames + filenames:
+            p = Path(dirpath) / name
+            rel = p.relative_to(root).as_posix()
+            if p.is_symlink():
+                out[rel] = "link"
+            elif p.is_dir():
+                out[rel] = "dir"
+            else:
+                h = hashlib.sha256()
+                with p.open("rb") as f:
+                    for chunk in iter(lambda: f.read(1 << 20), b""):
+                        h.update(chunk)
+                out[rel] = h.hexdigest()
+    return out
+
+
+MACHINE_REG_VALUES = (
+    (UNINSTALL_REG_PATH, "DisplayVersion"), (UNINSTALL_REG_PATH, "EstimatedSize"), (UNINSTALL_REG_PATH, "InstallLocation"),
+    (UNINSTALL_REG_PATH, "UninstallString"), (UNINSTALL_REG_PATH, "UpdateInboxName"),
+    (rf"{START_MENU_INTERNET_REG_PATH}\shell\open\command", ""), (rf"{ZAN_HTML_REG_PATH}\shell\open\command", ""), (REGISTERED_APPS_REG_PATH, "Zan"),
+)
+
+
+def snapshot_machine_state(install_root: Path, updater_data: Path, registry: dict[str, str | None]) -> dict[str, Any]:
+    mf = install_root / ".zan-installed"
+    tree = snapshot_install_tree(install_root) if install_root.is_dir() else {}
+    return {
+        "tree": tree, "registry": dict(registry),
+        "bundleVersion": _read_bundle_version(install_root / "Application" / "zan-version.json"),
+        "markerVersion": parse_machine_marker(mf.read_text(encoding="utf-8")).get("version", "") if mf.is_file() else "",
+        "watermark": read_watermark_state(updater_data / "watermark.json"),
+        "rootResidue": sorted(r for r in tree if "/" not in r and (ROOT_RESIDUE_RE.match(r) or r.lower().startswith(".staging-"))),
+        "updaterStages": _list_residual_updater_stages(updater_data),
+    }
+
+
+# ---- MV3 extension + chrome.storage.local + NativeMessaging persistence probe ----
+# Fixed RSA-2048 SubjectPublicKeyInfo so the unpacked drill extension has a stable ID on every host and run.
+DRILL_EXTENSION_KEY = (
+    "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAwGsMxzFTnefjCmDGzHiRGnuciSkZwftZYVLxPH805lDjhrZGPkg3QNR8WWXGmkrvDiuuzNzo"
+    "ymkpU+3WOfPQ7AbW2+hId/Pm633aZI1ON40cST+M779pP6e9c1i/hS5gsFg3bC+BdmhN5tQuNY8XdASwC37yvQyiW8GcoOdDq5Y91sskF58vYlhh+Ci"
+    "k/zty2kPk6h+lijHGn0YXrcsF5eJhP/GiDHqUvcCKH/WNlPktyuijHJVoUvOmc9rGaw9775JzdvSSgwCZXITjp9dxrci4EJf4r32J1Gs9TVp0OxcWB2N"
+    "DNe7t4A1BQqOH9JhNk/BNVmJGM6i+OinHg0zFbQIDAQAB"
+)
+# Chromium (and therefore Zan) reads Windows NativeMessaging hosts from the Google Chrome registry path.
+NMH_HKCU_PARENT = r"Software\Google\Chrome\NativeMessagingHosts"
+NMH_NAME_PREFIX = "surf.afk.zan.drill_nmh_"
+NMH_NAME_RE = re.compile(r"^[a-z0-9_]+(\.[a-z0-9_]+)*$")
+
+
+def chromium_extension_id(public_key_b64: str) -> str:
+    digest = hashlib.sha256(base64.b64decode(public_key_b64)).hexdigest()[:32]
+    return "".join(chr(ord("a") + int(c, 16)) for c in digest)
+
+
+def nmh_host_name(nonce: str) -> str:
+    name = f"{NMH_NAME_PREFIX}{nonce.lower()}"
+    _req(bool(NMH_NAME_RE.match(name)), f"invalid NativeMessaging host name {name!r}")
+    return name
+
+
+def write_drill_extension(ext_dir: Path, host_name: str) -> str:
+    ext_dir.mkdir(parents=True, exist_ok=True)
+    manifest = {
+        "manifest_version": 3, "name": "Zan Upgrade Drill", "version": "1.0", "key": DRILL_EXTENSION_KEY,
+        "permissions": ["storage", "nativeMessaging"], "background": {"service_worker": "background.js"},
+    }
+    (ext_dir / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+    (ext_dir / "background.js").write_text("chrome.runtime.onInstalled.addListener(() => {});\n", encoding="utf-8")
+    (ext_dir / "drill.html").write_text('<!doctype html><html><head><title>Zan Extension Drill</title><script src="drill.js"></script></head><body></body></html>\n', encoding="utf-8")
+    (ext_dir / "drill.js").write_text(
+        f"const HOST = {json.dumps(host_name)};\n"
+        "window.__extDrill = async (mode, sentinel, ping) => {\n"
+        "  if (mode === 'write') await chrome.storage.local.set({zanDrillSentinel: sentinel});\n"
+        "  const got = await chrome.storage.local.get('zanDrillSentinel');\n"
+        "  let native = null, nativeError = '';\n"
+        "  try { native = await chrome.runtime.sendNativeMessage(HOST, {ping}); } catch (e) { nativeError = String((e && e.message) || e); }\n"
+        "  return {id: chrome.runtime.id, manifestVersion: chrome.runtime.getManifest().manifest_version,\n"
+        "          stored: got.zanDrillSentinel || '', native, nativeError: nativeError || (chrome.runtime.lastError ? chrome.runtime.lastError.message : '')};\n"
+        "};\n",
+        encoding="utf-8",
+    )
+    return chromium_extension_id(DRILL_EXTENSION_KEY)
+
+
+def write_native_host(host_dir: Path, host_name: str, ext_id: str, host_nonce: str, python_exe: str) -> Path:
+    host_dir.mkdir(parents=True, exist_ok=True)
+    script = host_dir / "nmh_echo.py"
+    script.write_text(
+        "import json, struct, sys\n"
+        f"NONCE = {json.dumps(host_nonce)}\n"
+        "hdr = sys.stdin.buffer.read(4)\n"
+        "if len(hdr) == 4:\n"
+        "    msg = json.loads(sys.stdin.buffer.read(struct.unpack('<I', hdr)[0]).decode('utf-8'))\n"
+        "    out = json.dumps({'echo': msg.get('ping', ''), 'nonce': NONCE}).encode('utf-8')\n"
+        "    sys.stdout.buffer.write(struct.pack('<I', len(out)) + out)\n"
+        "    sys.stdout.buffer.flush()\n",
+        encoding="utf-8",
+    )
+    launcher = host_dir / "nmh_echo.bat"
+    launcher.write_text(f'@echo off\r\n"{python_exe}" -I -u "{script}" %*\r\n', encoding="utf-8")
+    manifest = host_dir / f"{host_name}.json"
+    manifest.write_text(json.dumps({
+        "name": host_name, "description": "Zan upgrade drill echo host", "path": str(launcher),
+        "type": "stdio", "allowed_origins": [f"chrome-extension://{ext_id}/"],
+    }, indent=2), encoding="utf-8")
+    return manifest
+
+
+def evaluate_extension_probe(probe: Any, *, ext_id: str, sentinel: str, ping: str, host_nonce: str) -> dict[str, Any]:
+    p = probe if isinstance(probe, dict) else {}
+    native = p.get("native") if isinstance(p.get("native"), dict) else {}
+    errors = [e for e in (
+        f"unexpected extension probe result: {probe!r}" if not isinstance(probe, dict) else "",
+        f"extension id={p.get('id')!r}, want {ext_id!r}" if p.get("id") != ext_id else "",
+        f"extension manifest_version={p.get('manifestVersion')!r}, want 3" if p.get("manifestVersion") != 3 else "",
+        f"chrome.storage.local sentinel={p.get('stored')!r}, want {sentinel!r}" if p.get("stored") != sentinel else "",
+        f"NativeMessaging round-trip failed: native={p.get('native')!r} error={p.get('nativeError')!r}"
+        if native.get("echo") != ping or native.get("nonce") != host_nonce else "",
+    ) if e]
+    return {
+        "ok": not errors, "extensionId": p.get("id", ""), "extensionStorageSentinel": p.get("stored", ""),
+        "nativeMessagingEcho": f"{native.get('echo', '')}|{native.get('nonce', '')}" if native else "",
+        "nativeMessagingError": p.get("nativeError", ""), "errors": errors,
+    }
+
+
+def extension_storage_has_sentinel(profile: Path, ext_id: str, sentinel: str) -> bool:
+    """Offline check that the extension's chrome.storage.local LevelDB on disk still carries the sentinel."""
+    store = profile / "Default" / "Local Extension Settings" / ext_id
+    if not sentinel or not store.is_dir():
+        return False
+    needle = sentinel.encode("utf-8")
+    for f in store.iterdir():
+        with contextlib.suppress(OSError):
+            if f.is_file() and needle in f.read_bytes():
+                return True
+    return False
+
+
+def extension_storage_manifest(profile: Path, ext_id: str) -> dict[str, str]:
+    store = profile / "Default" / "Local Extension Settings" / ext_id
+    return snapshot_install_tree(store) if store.is_dir() else {}
+
+
+def _winreg_module(reg=None):
+    if reg is not None:
+        return reg
+    import winreg
+    return winreg
+
+
+def _win_hkcu_key_exists(key_path: str, *, reg=None) -> bool:
+    """Only FileNotFoundError means absent; access denied or any other OSError is an error, never 'deleted'."""
+    wr = _winreg_module(reg)
+    try:
+        with wr.OpenKey(wr.HKEY_CURRENT_USER, key_path, 0, wr.KEY_READ):
+            return True
+    except FileNotFoundError:
+        return False
+
+
+def _win_register_native_host(host_name: str, manifest: Path, *, on_created, reg=None) -> str:
+    """Create exactly this run's HKCU host key. Refuses an existing key, records ownership the moment the key exists
+    (on_created) and rolls the key back if writing its manifest path fails."""
+    _req(host_name.startswith(NMH_NAME_PREFIX) and bool(NMH_NAME_RE.match(host_name)), f"invalid drill host name {host_name!r}")
+    wr = _winreg_module(reg)
+    key = rf"{NMH_HKCU_PARENT}\{host_name}"
+    _req(not _win_hkcu_key_exists(key, reg=wr), f"HKCU NativeMessaging key already exists, refusing to take it over: {key}")
+    wr.CreateKeyEx(wr.HKEY_CURRENT_USER, key, 0, wr.KEY_WRITE).Close()
+    on_created(key)
+    try:
+        with wr.OpenKey(wr.HKEY_CURRENT_USER, key, 0, wr.KEY_WRITE) as k:
+            wr.SetValueEx(k, "", 0, wr.REG_SZ, str(manifest))
+    except BaseException:
+        with contextlib.suppress(FileNotFoundError):
+            wr.DeleteKey(wr.HKEY_CURRENT_USER, key)
+        raise
+    return key
+
+
+def _win_unregister_native_host(key: str, *, reg=None) -> None:
+    _req(key.startswith(NMH_HKCU_PARENT + "\\" + NMH_NAME_PREFIX) and "\\" not in key[len(NMH_HKCU_PARENT) + 1:]
+         and bool(NMH_NAME_RE.match(key[len(NMH_HKCU_PARENT) + 1:])), f"refusing to delete non-drill HKCU key {key!r}")
+    wr = _winreg_module(reg)
+    with contextlib.suppress(FileNotFoundError):
+        wr.DeleteKey(wr.HKEY_CURRENT_USER, key)
+
+
+def cleanup_native_host(key: str, *, reg=None, key_file: Path | None = None) -> dict[str, Any]:
+    """Delete the drill's exact HKCU NativeMessaging key and prove it is gone (0 registry residue).
+    The ownership file is removed only once absence is proven, so the workflow fallback keeps the exact key name."""
+    if not key:
+        return {"key": "", "removed": True}
+    _win_unregister_native_host(key, reg=reg)
+    _req(not _win_hkcu_key_exists(key, reg=reg), f"HKCU NativeMessaging drill key still present after cleanup: {key}")
+    if key_file is not None:
+        key_file.unlink(missing_ok=True)
+    return {"key": key, "removed": True}
+
+
+def read_explicit_check_offer(updater_profile: Path) -> str:
+    """The explicit check runs against its own fresh user-data dir that no launcher-started background check ever
+    sees, so the offer is read from there only: whatever a background check stages in the browser profile is ignored."""
+    raw = read_text_tolerant(updater_profile / "updates" / "pending.json") or ""
+    _req(bool(raw), f"explicit zan-updater.exe check staged no pending.json in {updater_profile} "
+                    f"(last-delta-fallback: {read_text_tolerant(updater_profile / 'updates' / 'last-delta-fallback.log')!r})")
+    return raw
+
+
+def _updater_time_secs(raw: str) -> int:
+    try:
+        return int(datetime.datetime.strptime(raw, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=datetime.timezone.utc).timestamp())
+    except ValueError:
+        return -1
+
+
+def validate_post_apply_status(status: dict[str, Any], target_version: str, *, base_is_v2: bool, status_before: dict[str, Any] | None = None) -> dict[str, Any]:
+    state = status.get("state")
+    if base_is_v2:
+        ok = state != "staged_app"
+        errors = [] if ok else [f"status polluted by legacy updater-status.json: {status}"]
+    else:
+        before = status_before or {}
+        same_offer = state == "staged_app" and status.get("availableVersion") == target_version and bool(before) and all(
+            status.get(k) == before.get(k) for k in ("currentVersion", "layer", "downloadedBytes", "fullArchiveBytes"))
+        ok = same_offer or (state == "up_to_date" and status.get("currentVersion") == target_version)
+        errors = [] if ok else [f"status={status!r}, want the applied {target_version} offer {before!r} (staged_app) or up_to_date at {target_version}"]
+    return {"ok": ok, "state": state, "errors": errors}
+
+
 def validate_service_dacl(sddl: str) -> dict[str, Any]:
     """Parse D: ACEs and require IU == {CC,LC,LO,RP} with zero AU grants."""
     m = re.search(r"D:([^(]*(\([^)]+\))+)", sddl)
@@ -619,6 +1014,13 @@ def compare_persistence_snapshots(baseline: dict[str, Any], actual: dict[str, An
             mismatches.append("loginDataPresent: expected True")
         if actual.get("loginDataSentinel") != baseline.get("loginDataSentinel"):
             mismatches.append(f"loginDataSentinel: got {actual.get('loginDataSentinel')!r}, want {baseline.get('loginDataSentinel')!r}")
+    if baseline.get("extensionId"):
+        mismatches.extend(
+            f"{k}: got {actual.get(k)!r}, want {baseline.get(k)!r}"
+            for k in ("extensionId", "extensionStorageSentinel", "nativeMessagingEcho") if not actual.get(k) or actual.get(k) != baseline.get(k)
+        )
+    if baseline.get("chromeImagePath") and _norm_win_path(str(actual.get("chromeImagePath", ""))) != _norm_win_path(str(baseline["chromeImagePath"])):
+        mismatches.append(f"chromeImagePath drifted: got {actual.get('chromeImagePath')!r}, want {baseline['chromeImagePath']!r}")
     if actual.get("crashDumps"):
         mismatches.append(f"crashDumps: {actual.get('crashDumps')!r}")
     return {"ok": not mismatches, "mismatches": mismatches, "preferencesZanSha256Matched": baseline.get("preferencesZanSha256") == actual.get("preferencesZanSha256"), "actualPreferencesZanSha256": actual.get("preferencesZanSha256", "")}
@@ -635,6 +1037,7 @@ def build_report(
     preflight: dict[str, Any] | None = None,
     error: str = "",
     target_layout: str = WIN_LAYOUT_VERSIONED_V2,
+    summary: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     paths = (path1, path2, path3)
     passed, persisted = sum(p.get("passed") is True for p in paths), sum(p.get("persistencePassed") is True for p in paths)
@@ -649,7 +1052,7 @@ def build_report(
         "versions": {"legacy": legacy_version, "base": base_version, "target": target_version},
         "packageSourceUrl": package_source_url, "serviceFeedUrls": SERVICE_FEED_URLS, "preflight": preflight or {},
         "overallPassed": passed == 3 and persisted == 3 and not error, "pathsPassed": f"{passed}/3", "persistenceVerified": f"{persisted}/3", "error": error,
-        "paths": path_map,
+        "summary": dict(summary or {}), "paths": path_map,
     }
 
 def encode_ws_client_frame(payload: bytes, *, opcode: int = 0x1, mask_key: bytes | None = None) -> bytes:
@@ -863,6 +1266,10 @@ def _win_reg_key_exists(key_path: str) -> bool:
             return True
     except OSError:
         return False
+
+
+def _win_read_machine_registry() -> dict[str, str | None]:
+    return {(name or f"{key}\\(default)") if key == UNINSTALL_REG_PATH else f"{key}\\{name or '(default)'}": _win_reg_read_str(key, name) for key, name in MACHINE_REG_VALUES}
 
 
 def _win_display_version() -> str:
@@ -1156,7 +1563,7 @@ def _run_setup_silent(installer: Path, extra_args: tuple[str, ...] = (), timeout
     return subprocess.run([str(installer), "/S", *extra_args], timeout=timeout_s, capture_output=True, text=True).returncode
 
 
-def _launch_via_launcher(install_root: Path, profile: Path, initial_url: str, *, strict_current: bool = False) -> BrowserSession:
+def _launch_via_launcher(install_root: Path, profile: Path, initial_url: str, *, strict_current: bool = False, extra_args: tuple[str, ...] = ()) -> BrowserSession:
     endpoint = profile / "DevToolsActivePort"
     endpoint.unlink(missing_ok=True)
     (profile / "Crashpad").mkdir(parents=True, exist_ok=True)
@@ -1165,7 +1572,7 @@ def _launch_via_launcher(install_root: Path, profile: Path, initial_url: str, *,
         env["ZAN_LAUNCHER_STRICT_CURRENT"] = "1"
     else:
         env.pop("ZAN_LAUNCHER_STRICT_CURRENT", None)
-    args = [str(install_root / "ZanLauncher.exe"), f"--user-data-dir={profile}", "--remote-debugging-port=0", "--lang=en-US", "--no-first-run", "--no-default-browser-check", "--window-size=1000,640", "--use-angle=d3d11-warp", "--ignore-gpu-blocklist", initial_url]
+    args = [str(install_root / "ZanLauncher.exe"), f"--user-data-dir={profile}", "--remote-debugging-port=0", "--lang=en-US", "--no-first-run", "--no-default-browser-check", "--window-size=1000,640", "--use-angle=d3d11-warp", "--ignore-gpu-blocklist", *extra_args, initial_url]
     res = subprocess.run(args, env=env, timeout=30, capture_output=True, text=True)
     if res.returncode != 0:
         raise RuntimeError(f"ZanLauncher.exe exited {res.returncode}: {res.stdout}{res.stderr}")
@@ -1228,13 +1635,40 @@ def _graceful_close_browser(session: BrowserSession, profile: Path, *, kernel32=
         raise RuntimeError(f"Crashpad database dir missing in {profile}")
 
 
-def _verify_browser_persistence(session: BrowserSession, server: LocalDrillServer, profile: Path, bookmark_name: str) -> dict[str, Any]:
+def extension_launch_args(ext: dict[str, Any] | None) -> tuple[str, ...]:
+    # Command-line extensions are uninstalled (and their storage wiped) on a launch without the switch, so every
+    # launch of a drill profile carries it (same switch ui/scripts/real_browser/profiles.py uses on real Zan).
+    return (f"--load-extension={ext['dir']}",) if ext else ()
+
+
+def _probe_extension(session: BrowserSession, ext: dict[str, Any], mode: str) -> dict[str, Any]:
+    url = f"chrome-extension://{ext['id']}/drill.html"
+    expr = f"window.__extDrill({json.dumps(mode)}, {json.dumps(ext['sentinel'])}, {json.dumps(ext['ping'])})"
+    last: Any = None
+    for _ in range(4):
+        try:
+            res = evaluate_extension_probe(session.cdp.navigate_and_eval(url, expr, timeout_s=8.0), ext_id=ext["id"], sentinel=ext["sentinel"], ping=ext["ping"], host_nonce=ext["hostNonce"])
+            if res["ok"]:
+                return res
+            last = res["errors"]
+        except Exception as exc:  # extension still registering right after startup
+            last = f"{type(exc).__name__}: {exc}"
+        time.sleep(1.0)
+    raise RuntimeError(f"Extension/NativeMessaging probe ({mode}) failed: {last}")
+
+
+def _verify_browser_persistence(session: BrowserSession, server: LocalDrillServer, profile: Path, bookmark_name: str, ext: dict[str, Any] | None = None) -> dict[str, Any]:
     rid, vurl = server.make_verify_url()
     web = session.cdp.navigate_and_eval(vurl, "window.__drillVerify()")
     if not isinstance(web, dict):
         raise RuntimeError(f"Unexpected __drillVerify result: {web!r}")
+    ext_res = _probe_extension(session, ext, "read") if ext else {}
     _graceful_close_browser(session, profile)
+    ext_fields = {k: ext_res[k] for k in ("extensionId", "extensionStorageSentinel", "nativeMessagingEcho")} if ext else {}
+    if ext:
+        ext_fields["extensionStorageOnDisk"] = extension_storage_has_sentinel(profile, ext["id"], ext["sentinel"])
     return {
+        **ext_fields, "chromeImagePath": session.image,
         "httpCookie": _extract_cookie(server.verify_cookies.get(rid, ""), "zan_adr010_http"),
         "jsCookie": _extract_cookie(str(web.get("cookie", "")), "zan_adr010_js"),
         "localStorage": str(web.get("ls", "")), "indexedDb": str(web.get("idb", "")),
@@ -1295,6 +1729,7 @@ def run_drill(args: argparse.Namespace) -> dict[str, Any]:
     legacy_ver, base_ver, target_ver = validate_version(args.legacy_version), validate_version(args.base_version), validate_version(args.target_version)
     feed_base, out_path = validate_feed_base_url(args.feed_base_url), Path(args.report_out)
     ownership_marker = Path(args.ownership_marker) if args.ownership_marker else None
+    nmh_key_file = Path(args.nmh_key_file) if args.nmh_key_file else None
     install_root = Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "Zan"
     prog_data = Path(os.environ.get("ProgramData", r"C:\ProgramData")) / "Zan"
     ensure_clean_host(install_root, prog_data)
@@ -1311,13 +1746,16 @@ def run_drill(args: argparse.Namespace) -> dict[str, Any]:
     path1, path2, path3 = {"passed": False, "persistencePassed": False}, {"passed": False, "persistencePassed": False}, {"passed": False, "persistencePassed": False}
     live_session: BrowserSession | None = None
     owned_install, created_prog_dirs = False, []
+    ext_ctx: dict[str, Any] | None = None
+    nmh_reg_key = ""
+    summary: dict[str, Any] = {}
 
     def _build_final(primary_err: str, cleanup_err: str) -> dict[str, Any]:
         return build_report(
             legacy_version=legacy_ver, base_version=base_ver, target_version=target_ver,
             package_source_url=feed_base, path1=path1, path2=path2, path3=path3,
             preflight=preflight, error=f"{primary_err}; {cleanup_err}".strip("; "),
-            target_layout=target_layout,
+            target_layout=target_layout, summary=summary,
         )
 
     def flush() -> dict[str, Any]:
@@ -1327,9 +1765,9 @@ def run_drill(args: argparse.Namespace) -> dict[str, Any]:
 
     def launch_verify_close(label: str, expected_rel: str, baseline: dict[str, Any], *, strict: bool = True) -> tuple[str, dict[str, Any]]:
         nonlocal live_session
-        live_session = (sess := _launch_via_launcher(install_root, profile, "about:blank", strict_current=strict))
+        live_session = (sess := _launch_via_launcher(install_root, profile, "about:blank", strict_current=strict, extra_args=extension_launch_args(ext_ctx)))
         _req(Path(sess.image).resolve() == (install_root / expected_rel).resolve(), f"{label}: image={sess.image!r}, expected {expected_rel!r}")
-        diff = compare_persistence_snapshots(baseline, _verify_browser_persistence(sess, server, profile, bookmark_name))
+        diff = compare_persistence_snapshots(baseline, _verify_browser_persistence(sess, server, profile, bookmark_name, ext_ctx))
         live_session = None
         _req(diff["ok"], f"{label}: persistence mismatch: {diff['mismatches']}")
         return sess.image, diff
@@ -1346,7 +1784,16 @@ def run_drill(args: argparse.Namespace) -> dict[str, Any]:
                 _win_kill_profile_browsers(profile)
         except Exception as exc:
             errs.append(f"browser cleanup: {exc}")
-        server.close()
+        try:
+            server.close()
+        except Exception as exc:
+            errs.append(f"drill server close: {exc}")
+        if nmh_reg_key:
+            try:
+                summary["nativeMessagingHostKeyRemoved"] = cleanup_native_host(nmh_reg_key, key_file=nmh_key_file)["removed"]
+            except Exception as exc:
+                summary["nativeMessagingHostKeyRemoved"] = False
+                errs.append(f"NativeMessaging HKCU cleanup: {exc}")
         if owned_install:
             try:
                 _cleanup_owned_install(install_root, created_prog_dirs, prog_data.parent)
@@ -1358,8 +1805,58 @@ def run_drill(args: argparse.Namespace) -> dict[str, Any]:
         if owned_install and ownership_marker is not None:
             ownership_marker.unlink(missing_ok=True)
 
+    def _adr011_delta_machine_apply() -> dict[str, Any]:
+        """Real v<base> PF64 updater: check -> signed zdelta staged -> busy refusal (rc=3) -> apply after browser exit."""
+        nonlocal live_session
+        updater, updater_data = install_root / "zan-updater.exe", prog_data / "Updater"
+        live_session = (sess := _launch_via_launcher(install_root, profile, "about:blank", strict_current=True, extra_args=extension_launch_args(ext_ctx)))
+        _req(Path(sess.image).resolve() == (install_root / "Application" / "chrome.exe").resolve(), f"Path 2: base image={sess.image!r}")
+        # A launcher start spawns `check --startup-delay 15s` on the browser profile and a check that loses
+        # check.lock still exits 0, so the explicit check gets its own fresh user-data dir no launcher ever saw.
+        updater_profile = work_dir / "updater-check-profile"
+        updater_profile.mkdir(exist_ok=False)
+        t_check, check_wall = time.monotonic(), int(time.time())
+        chk = subprocess.run([str(updater), "check", "--user-data-dir", str(updater_profile), "--bundle-dir", str(install_root / "Application"),
+                              "--base-url", feed_base, "--force"], capture_output=True, text=True, timeout=600)
+        _req(chk.returncode == 0, f"Path 2: zan-updater.exe check rc={chk.returncode}: {chk.stdout}{chk.stderr}")
+        check_s = round(time.monotonic() - t_check, 2)
+        pending_raw = read_explicit_check_offer(updater_profile)
+        st = subprocess.run([str(updater), "status", "--user-data-dir", str(updater_profile)], capture_output=True, text=True, timeout=30)
+        _req(st.returncode == 0 and bool(st.stdout.strip()), f"Path 2: zan-updater.exe status rc={st.returncode}: {st.stdout}{st.stderr}")
+        pending, status = json.loads(pending_raw.lstrip("\ufeff")), json.loads(st.stdout.strip().splitlines()[-1])
+        _req(_updater_time_secs(str(pending.get("readyAt", ""))) >= check_wall - 2, f"Path 2: pending.json readyAt={pending.get('readyAt')!r} predates this check")
+        offer = evaluate_machine_delta_pending(pending, status, base_ver, target_ver, install_root=install_root, profile=updater_profile,
+                                               preflight=preflight, allow_full_fallback=args.allow_full_fallback)
+        _req(offer["ok"], f"Path 2: staged machine offer invalid: {offer['errors']} pending={pending} status={status}")
+        apply_cmd = [str(updater), "machine-apply", "--envelope", offer["envelopePath"], offer["applyFlag"], offer["stagedPath"]]
+
+        before = snapshot_machine_state(install_root, updater_data, _win_read_machine_registry())
+        t_busy = time.monotonic()
+        busy = subprocess.run(apply_cmd, capture_output=True, text=True, timeout=300)
+        busy_s = round(time.monotonic() - t_busy, 2)
+        busy_chk = evaluate_busy_refusal(busy.returncode, before, snapshot_machine_state(install_root, updater_data, _win_read_machine_registry()), base_ver,
+                                         allowed_revocations=preflight.get("revokedKeyIds") or [])
+        _req(busy_chk["ok"], f"Path 2: busy machine-apply refusal failed: {busy_chk['errors']} stderr={busy.stderr.strip()!r}")
+        live_product = sess.cdp.call("Browser.getVersion").get("product", "")  # browser survived the refused apply
+        _graceful_close_browser(sess, profile)
+        live_session = None
+
+        t_apply = time.monotonic()
+        done = subprocess.run(apply_cmd, capture_output=True, text=True, timeout=600)
+        apply_s = round(time.monotonic() - t_apply, 2)
+        _req(done.returncode == 0, f"Path 2: machine-apply after browser exit rc={done.returncode}: {done.stdout}{done.stderr}")
+        residue = classify_root_update_residue([(p.name, p.is_dir()) for p in install_root.iterdir()])
+        _req(residue["ok"], f"Path 2: {residue['errors']}")
+        wm = _read_watermark_version(updater_data / "watermark.json")
+        _req(wm == target_ver, f"Path 2: watermark.json highWaterVersion={wm!r}, want {target_ver!r}")
+        return {
+            "updaterProfile": str(updater_profile), "checkExitCode": chk.returncode, "checkSeconds": check_s, "pending": pending, "statusBeforeApply": status, "offer": offer,
+            "busyRefusal": {**busy_chk, "seconds": busy_s, "stderr": busy.stderr.strip()[-400:], "liveBrowserProductAfterRefusal": live_product},
+            "applyExitCode": done.returncode, "applySeconds": apply_s, "rootResidue": residue, "watermarkVersion": wm,
+        }
+
     def _body_adr011() -> None:
-        nonlocal live_session, owned_install, path1, path2, path3
+        nonlocal live_session, owned_install, path1, path2, path3, ext_ctx, nmh_reg_key
         # ---- PATH 1: Base signed install (0.5.14 v2 or 0.5.15 v1) + full profile baseline ----
         base_exe = work_dir / f"Zan-Setup-{base_ver}-win32-x64.exe"
         target_exe = work_dir / f"Zan-Setup-{target_ver}-win32-x64.exe"
@@ -1388,19 +1885,43 @@ def run_drill(args: argparse.Namespace) -> dict[str, Any]:
             base_dacl = {}
             base_expected_rel = r"Application\chrome.exe"
 
+        # MV3 extension + fixed ID + HKCU NativeMessaging echo host (1Password/Bitwarden-style channel).
+        host_name = nmh_host_name(nonce)
+        ext_dir = work_dir / "drill-extension"
+        ext_id = write_drill_extension(ext_dir, host_name)
+        nmh_manifest = write_native_host(work_dir / "drill-nmh", host_name, ext_id, nonce, sys.executable)
+        def _own_nmh_key(key: str) -> None:
+            nonlocal nmh_reg_key
+            nmh_reg_key = key
+            if nmh_key_file is not None:  # exact key for the workflow's always() fallback, never a prefix sweep
+                nmh_key_file.parent.mkdir(parents=True, exist_ok=True)
+                nmh_key_file.write_text(key, encoding="utf-8")
+
+        _win_register_native_host(host_name, nmh_manifest, on_created=_own_nmh_key)
+        ext_ctx = {"dir": str(ext_dir), "id": ext_id, "sentinel": f"ext_{nonce}", "ping": f"ping_{nonce}", "hostNonce": nonce}
+        ext_args = extension_launch_args(ext_ctx)
+
         seed_profile_files(profile, server.seed_url, bookmark_name)
-        live_session = (sess1 := _launch_via_launcher(install_root, profile, "about:blank", strict_current=True))
+        live_session = (sess1 := _launch_via_launcher(install_root, profile, "about:blank", strict_current=True, extra_args=ext_args))
         _req(Path(sess1.image).resolve() == (install_root / base_expected_rel).resolve(), f"Path 1: base image={sess1.image!r}, want {base_expected_rel!r}")
         sess1.cdp.navigate_and_eval(server.seed_url, "window.__drillSeed()")
+        ext_write = _probe_extension(sess1, ext_ctx, "write")
         _graceful_close_browser(sess1, profile)
         live_session = None
 
         login_sentinel = f"login_{nonce}"
         seed_login_data_sentinel(profile, login_sentinel)
-        live_session = (sess1b := _launch_via_launcher(install_root, profile, "about:blank", strict_current=True))
+        live_session = (sess1b := _launch_via_launcher(install_root, profile, "about:blank", strict_current=True, extra_args=ext_args))
         _req(Path(sess1b.image).resolve() == (install_root / base_expected_rel).resolve(), f"Path 1: baseline verify image={sess1b.image!r}")
-        baseline = _verify_browser_persistence(sess1b, server, profile, bookmark_name)
+        baseline = _verify_browser_persistence(sess1b, server, profile, bookmark_name, ext_ctx)
         live_session = None
+        if base_is_v2:
+            baseline.pop("chromeImagePath", None)  # app-<base>\chrome.exe legitimately moves to Application\chrome.exe
+        _req(
+            baseline["extensionId"] == ext_id and baseline["extensionStorageSentinel"] == ext_ctx["sentinel"]
+            and baseline["nativeMessagingEcho"] == f"{ext_ctx['ping']}|{nonce}" and baseline["extensionStorageOnDisk"],
+            f"Path 1: extension/NativeMessaging baseline failed: { {k: baseline.get(k) for k in ('extensionId', 'extensionStorageSentinel', 'nativeMessagingEcho', 'extensionStorageOnDisk')} }",
+        )
         _req(
             baseline["httpCookie"] == server.http_cookie_val and baseline["jsCookie"] == server.js_cookie_val
             and baseline["localStorage"] == server.ls_val and baseline["indexedDb"] == server.idb_val
@@ -1414,7 +1935,13 @@ def run_drill(args: argparse.Namespace) -> dict[str, Any]:
             "baseDownload": base_dl, "targetDownload": target_dl,
             "baseLayout": base_marker.get("layout", ""), "baseLayoutCheck": base_layout_check,
             "baseServiceDacl": base_dacl, "baseBrowserImage": sess1b.image,
+            "extension": {
+                "extensionId": ext_id, "manifestVersion": 3, "writeProbe": ext_write,
+                "storageSentinel": baseline["extensionStorageSentinel"], "nativeMessagingEcho": baseline["nativeMessagingEcho"],
+                "nativeMessagingHost": host_name, "nativeMessagingHkcuKey": nmh_reg_key, "chromeImagePath": sess1b.image,
+            },
         }
+        summary.update(extensionId=ext_id, storageSentinel=baseline["extensionStorageSentinel"], nativeMessagingEcho=baseline["nativeMessagingEcho"])
         flush()
 
         # ---- PATH 2: Real ADR-011 upgrade handoff to fixed Application\chrome.exe ----
@@ -1431,10 +1958,11 @@ def run_drill(args: argparse.Namespace) -> dict[str, Any]:
                 timeout_s=300.0,
             )
         else:
-            handoff_mode = "adr011_fixed_dir_setup_upgrade"
+            handoff_mode = "adr011_delta_machine_apply"
             trigger_info = {}
-            _req((rc := _run_setup_silent(target_exe)) == 0, f"Path 2: target {target_ver} Setup /S failed rc={rc}")
-            handoff_detail = {"setupExitCode": rc}
+            handoff_detail = _adr011_delta_machine_apply()
+            summary.update(layer=handoff_detail["offer"]["layer"], downloadedBytes=handoff_detail["offer"]["downloadedBytes"],
+                           fullArchiveBytes=handoff_detail["offer"]["fullArchiveBytes"], busyRefusalExitCode=handoff_detail["busyRefusal"]["busyRefusalExitCode"])
 
         adr011_layout = validate_adr011_layout(install_root, target_ver, _win_display_version(), require_shell_dll=True)
         _req(adr011_layout["ok"], f"Path 2: ADR-011 layout check failed: {adr011_layout['errors']}")
@@ -1448,19 +1976,27 @@ def run_drill(args: argparse.Namespace) -> dict[str, Any]:
             rel: _win_verify_authenticode(install_root / rel)
             for rel in (r"Application\chrome.exe", "ZanLauncher.exe", "zan-updater.exe", "Uninstall.exe")
         }
-        st_proc = subprocess.run([str(install_root / "zan-updater.exe"), "status", "--user-data-dir", str(profile)], capture_output=True, text=True, timeout=30)
+        status_profile = handoff_detail.get("updaterProfile") or str(profile)  # ADR-011 delta: the explicit check's own user-data dir
+        st_proc = subprocess.run([str(install_root / "zan-updater.exe"), "status", "--user-data-dir", status_profile], capture_output=True, text=True, timeout=30)
         _req(st_proc.returncode == 0 and bool(st_proc.stdout.strip()), f"Path 2: new zan-updater.exe status failed rc={st_proc.returncode}: {st_proc.stdout}{st_proc.stderr}")
         updater_status = json.loads(st_proc.stdout.strip().splitlines()[-1])
-        _req(updater_status.get("state") != "staged_app", f"Path 2: new zan-updater.exe status polluted by legacy updater-status.json: {updater_status}")
+        # v2 handoffs must not leak the legacy machine updater-status.json into the new updater. A direct machine-apply
+        # does not settle the per-user offer (only the user-triggered `apply`/`relaunch` path runs machine_settle; the
+        # launcher only starts `check`), so the ADR-011 status may still show that same offer, or the target as current.
+        status_chk = validate_post_apply_status(updater_status, target_ver, base_is_v2=base_is_v2, status_before=handoff_detail.get("statusBeforeApply"))
+        _req(status_chk["ok"], f"Path 2: new zan-updater.exe status invalid: {status_chk['errors']}")
 
         img2, diff_p2 = launch_verify_close("Path 2 ADR-011", r"Application\chrome.exe", baseline, strict=True)
+        image_stable = None if base_is_v2 else _norm_win_path(img2) == _norm_win_path(path1["extension"]["chromeImagePath"])
+        _req(image_stable is not False, f"Path 2: chrome.exe path drifted across ADR-011 upgrade: {path1['extension']['chromeImagePath']!r} -> {img2!r}")
+        summary.update(imagePathStable=image_stable)
         path2 = {
             "passed": True, "persistencePassed": True,
             "handoffMode": handoff_mode, "trigger": trigger_info, "handoffDetail": handoff_detail,
             "upgradeElapsedSeconds": round(time.monotonic() - t0, 2),
             "adr011Layout": adr011_layout, "retirement": retirement, "integration": integration,
             "installedAuthenticode": installed_sigs, "updaterStatus": updater_status,
-            "postUpgradeBrowserImage": img2, "persistenceDiff": diff_p2,
+            "postUpgradeBrowserImage": img2, "imagePathStable": image_stable, "persistenceDiff": diff_p2,
         }
         flush()
 
@@ -1473,6 +2009,9 @@ def run_drill(args: argparse.Namespace) -> dict[str, Any]:
         post_dg_retire = _win_check_adr011_retirement(prog_data.parent)
         _req(dg_chk["ok"] and post_dg_layout["ok"] and post_dg_retire["ok"], f"Path 3a: downgrade/layout/retirement check failed: {dg_chk['errors']} {post_dg_layout['errors']} {post_dg_retire['errors']}")
         img_dg, diff_p3 = launch_verify_close("Path 3a post-downgrade-refusal", r"Application\chrome.exe", baseline, strict=True)
+        # Browser has exited: freeze the extension's chrome.storage.local files before the uninstall touches anything.
+        ext_store_before = extension_storage_manifest(profile, ext_id)
+        _req(bool(ext_store_before) and extension_storage_has_sentinel(profile, ext_id, ext_ctx["sentinel"]), f"Path 3a: extension storage empty or missing sentinel: {sorted(ext_store_before)}")
 
         uninst_res = subprocess.run([str(install_root / "Uninstall.exe"), "/S"], timeout=120, capture_output=True, text=True)
         _req(uninst_res.returncode == 0, f"Path 3b: Uninstall.exe /S failed rc={uninst_res.returncode}: {uninst_res.stdout}{uninst_res.stderr}")
@@ -1480,7 +2019,11 @@ def run_drill(args: argparse.Namespace) -> dict[str, Any]:
         while install_root.exists() and time.monotonic() < dl:
             time.sleep(0.25)
         uninst_chk = _win_check_uninstall_residue(install_root, prog_data.parent, profile, expected_login_sentinel=login_sentinel)
-        _req(uninst_chk["ok"], f"Path 3b: silent uninstall residue check failed: {uninst_chk['errors']}")
+        ext_store_after = extension_storage_manifest(profile, ext_id)
+        uninst_chk["extensionStorageFiles"] = len(ext_store_before)
+        uninst_chk["extensionStorageDiff"] = diff_install_trees(ext_store_before, ext_store_after)
+        uninst_chk["extensionStorageIntact"] = not uninst_chk["extensionStorageDiff"] and extension_storage_has_sentinel(profile, ext_id, ext_ctx["sentinel"])
+        _req(uninst_chk["ok"] and uninst_chk["extensionStorageIntact"], f"Path 3b: silent uninstall residue/profile check failed: {uninst_chk['errors']} extensionStorageIntact={uninst_chk['extensionStorageIntact']}")
         path3 = {
             "passed": True, "persistencePassed": True,
             "downgradeRefusal": {**dg_chk, "postRefusalLayout": post_dg_layout, "postRefusalRetirement": post_dg_retire, "postRefusalBrowserImage": img_dg, "persistenceDiff": diff_p3},
@@ -1511,6 +2054,7 @@ def run_drill(args: argparse.Namespace) -> dict[str, Any]:
         _req(Path(sess1.image).resolve() == (install_root / "Application" / "chrome.exe").resolve(), f"Path 1: legacy image={sess1.image!r}")
         sess1.cdp.navigate_and_eval(server.seed_url, "window.__drillSeed()")
         baseline = _verify_browser_persistence(sess1, server, profile, bookmark_name)
+        baseline.pop("chromeImagePath", None)  # legacy ADR-010 moves Application\ -> app-<ver>\ by design
         live_session = None
         _req(baseline["httpCookie"] == server.http_cookie_val and baseline["jsCookie"] == server.js_cookie_val and baseline["localStorage"] == server.ls_val
              and baseline["indexedDb"] == server.idb_val and baseline["preferencesZanSeed"] == DEFAULT_ZAN_PREFS
@@ -1664,7 +2208,7 @@ def _extract_report_out_from_argv(argv: list[str] | None) -> Path:
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap = argparse.ArgumentParser(description="Windows real-package in-place upgrade drill (ADR-011 / ADR-010)")
-    for name, default in (("--legacy-version", "0.5.11"), ("--base-version", "0.5.14"), ("--target-version", "0.5.15"), ("--feed-base-url", "https://zan.bz/r"), ("--report-out", "adr010-real-upgrade-report.json"), ("--ownership-marker", "")):
+    for name, default in (("--legacy-version", "0.5.11"), ("--base-version", "0.5.15"), ("--target-version", "0.5.16"), ("--feed-base-url", "https://zan.bz/r"), ("--report-out", "adr010-real-upgrade-report.json"), ("--ownership-marker", ""), ("--nmh-key-file", "")):
         ap.add_argument(name, default=default)
     ap.add_argument("--allow-full-fallback", action="store_true")
     return ap.parse_args(argv)

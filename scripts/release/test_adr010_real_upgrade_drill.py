@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import sqlite3
 import tempfile
@@ -93,7 +94,7 @@ class TestUrlManifestAndParams(unittest.TestCase):
         self.assertEqual(drill.detect_target_win_layout({"winInstallLayout": ""}), drill.WIN_LAYOUT_VERSIONED_V2)
 
         args = drill.parse_args([])
-        self.assertEqual((args.base_version, args.target_version), ("0.5.14", "0.5.15"))
+        self.assertEqual((args.base_version, args.target_version), ("0.5.15", "0.5.16"))
 
 
 class TestLayoutServiceAndFallback(unittest.TestCase):
@@ -617,6 +618,366 @@ class TestPersistenceAndReport(unittest.TestCase):
             self.assertFalse(bad_rep["overallPassed"])
             self.assertIn("SystemExit", bad_rep["error"])
 
+
+PROFILE = r"C:\Users\RUNNER~1\AppData\Local\Temp\zan-drill\profile"
+STAGED = PROFILE + r"\updates\staged"
+DELTA_SHA = "551bcdddd93d6b82e54b112049f09842de2b382db84a8af74a90fd7ff5acb473"
+TREE_SHA = "e6dac2a296d54ed5f3114bdd1b9eb7e3773a3bd061f83f1651d3eee298b18fe9"
+INSTALLER_SHA = "275c667f363e06c773ed78633ea5483546e3023329f39637bc6553a0a013e858"
+PREFLIGHT = {"matchingDelta": {"fromVersion": "0.5.15", "sha256": DELTA_SHA, "size": 47375433}, "treeSha256": TREE_SHA,
+             "installerSha256": INSTALLER_SHA, "installerSize": 173852400}
+
+
+def _delta_offer(**over):
+    pending = {
+        "version": "0.5.16", "fromVersion": "0.5.15", "deltaFromVersion": "0.5.15", "method": "installer",
+        "installPath": r"C:\Program Files\Zan", "treeSha256": TREE_SHA, "installerSha256": DELTA_SHA,
+        "stagedPath": STAGED + r"\Zan-Delta-0.5.16-from-0.5.15-win32-x64.zdelta",
+        "envelopePath": STAGED + r"\Zan-Delta-0.5.16-latest.json",
+        "downloadedBytes": 47375433, "fullArchiveBytes": 173852400,
+    }
+    status = {"state": "staged_app", "currentVersion": "0.5.15", "availableVersion": "0.5.16", "layer": "delta",
+              "downloadedBytes": 47375433, "fullArchiveBytes": 173852400}
+    pending.update(over.pop("pending", {}))
+    status.update(over.pop("status", {}))
+    return pending, status
+
+
+def _eval_offer(pending, status, **kw):
+    return drill.evaluate_machine_delta_pending(pending, status, "0.5.15", "0.5.16", install_root=r"C:\Program Files\Zan",
+                                                profile=PROFILE, preflight=kw.pop("preflight", PREFLIGHT), **kw)
+
+
+class FakeKey:
+    def __init__(self, reg, path):
+        self.reg, self.path = reg, path
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+    def Close(self):
+        pass
+
+
+class FakeWinreg:
+    HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_SZ = "HKCU", 1, 2, 1
+
+    def __init__(self, *, deny_open=False, fail_set=False):
+        self.keys: dict[str, str | None] = {}
+        self.deny_open, self.fail_set = deny_open, fail_set
+
+    def OpenKey(self, hive, path, _res, _access):
+        if self.deny_open:
+            raise PermissionError(5, "Access is denied")
+        if path not in self.keys:
+            raise FileNotFoundError(2, "not found")
+        return FakeKey(self, path)
+
+    def CreateKeyEx(self, hive, path, _res, _access):
+        self.keys.setdefault(path, None)
+        return FakeKey(self, path)
+
+    def SetValueEx(self, key, _name, _res, _typ, value):
+        if self.fail_set:
+            raise OSError(1, "write failed")
+        self.keys[key.path] = value
+
+    def DeleteKey(self, hive, path):
+        if path not in self.keys:
+            raise FileNotFoundError(2, "not found")
+        del self.keys[path]
+
+
+def _snap(**over):
+    snap = {
+        "tree": {"Application": "dir", "Application/chrome.exe": "a" * 64, "Application/zan-version.json": "b" * 64,
+                 "ZanLauncher.exe": "c" * 64, "zan-updater.exe": "d" * 64, "Uninstall.exe": "e" * 64, ".zan-installed": "f" * 64},
+        "registry": {"DisplayVersion": "0.5.15", "EstimatedSize": "512000", "InstallLocation": r"C:\Program Files\Zan"},
+        "bundleVersion": "0.5.15", "markerVersion": "0.5.15",
+        "watermark": {"state": "missing", "sha256": "", "parsed": None}, "rootResidue": [], "updaterStages": [],
+    }
+    for k, v in over.items():
+        snap[k] = {**snap[k], **v} if isinstance(v, dict) and k in ("tree", "registry") else v
+    return snap
+
+
+class TestAdr011DeltaAndExtension(unittest.TestCase):
+    def test_preflight_requires_delta_for_adr011_base(self) -> None:
+        win = {"installer": {"url": "releases/0.5.16/Zan-Setup-0.5.16-win32-x64.exe", "sha256": "2" * 64, "size": 173852400}, "treeSha256": TREE_SHA}
+        m = {"version": "0.5.16", "winInstallLayout": drill.WIN_LAYOUT_APP_V1, "rolloutPercent": 100, "platforms": {"win32-x64": win}}
+        self.assertFalse(drill.validate_live_feed_preflight(m, "0.5.15", "0.5.16")["ok"])
+        self.assertTrue(drill.validate_live_feed_preflight(m, "0.5.15", "0.5.16", allow_full_fallback=True)["ok"])
+        with_delta = json.loads(json.dumps(m))
+        with_delta["platforms"]["win32-x64"]["deltas"] = [{"fromVersion": "0.5.15", "size": 47375433}]
+        res = drill.validate_live_feed_preflight(with_delta, "0.5.15", "0.5.16")
+        self.assertTrue(res["ok"], res)
+        self.assertEqual((res["matchingDelta"]["fromVersion"], res["treeSha256"], res["installerSize"], res["revokedKeyIds"]), ("0.5.15", TREE_SHA, 173852400, []))
+        self.assertEqual(drill.validate_live_feed_preflight(dict(with_delta, revokedKeyIds=["k1"]), "0.5.15", "0.5.16")["revokedKeyIds"], ["k1"])
+        self.assertEqual(drill.validate_live_feed_preflight(dict(with_delta, revokedKeyIds="k1"), "0.5.15", "0.5.16")["revokedKeyIds"], [])
+
+    def test_real_machine_delta_offer_accepted(self) -> None:
+        res = _eval_offer(*_delta_offer())
+        self.assertTrue(res["ok"], res)
+        self.assertEqual((res["layer"], res["applyFlag"], res["downloadedBytes"]), ("delta", "--delta", 47375433))
+        # case/slash differences in the same paths are not a mismatch
+        self.assertTrue(_eval_offer(*_delta_offer(pending={"installPath": "c:/program files/zan/"}))["ok"])
+
+    def test_non_delta_offers_rejected(self) -> None:
+        full = {"pending": {"deltaFromVersion": "", "stagedPath": STAGED + r"\Zan-Setup-0.5.16-win32-x64.exe",
+                            "envelopePath": STAGED + r"\Zan-Setup-0.5.16-latest.json", "installerSha256": INSTALLER_SHA, "downloadedBytes": 173852400},
+                "status": {"layer": "full", "downloadedBytes": 173852400}}
+        self.assertFalse(_eval_offer(*_delta_offer(**json.loads(json.dumps(full))))["ok"])
+        fb = _eval_offer(*_delta_offer(**full), allow_full_fallback=True)
+        self.assertTrue(fb["ok"], fb)
+        self.assertEqual((fb["layer"], fb["applyFlag"], fb["fullFallbackObserved"]), ("full", "--installer", True))
+        other_profile = r"C:\Users\x\AppData\Local\Zan\User Data\updates\staged"
+        for bad in (
+            {"status": {"layer": "full"}},                                   # zdelta path but status says full
+            {"pending": {"deltaFromVersion": "0.5.14"}},                     # delta from the wrong base
+            {"pending": {"method": "delta"}},                                # not the v0.5.15 machine carrier
+            {"pending": {"version": "0.5.17"}},
+            {"pending": {"downloadedBytes": 173852400}, "status": {"downloadedBytes": 173852400}},
+            {"pending": {"downloadedBytes": 0}, "status": {"downloadedBytes": 0}},
+            {"pending": {"downloadedBytes": 47375432}, "status": {"downloadedBytes": 47375432}},  # != signed delta size
+            {"pending": {"installerSha256": "0" * 64}},                      # != signed delta sha256
+            {"pending": {"installerSha256": ""}},
+            {"pending": {"treeSha256": ""}},
+            {"pending": {"treeSha256": "1" * 64}},
+            {"pending": {"installPath": r"C:\Program Files\Other"}},
+            {"pending": {"stagedPath": other_profile + r"\Zan-Delta-0.5.16-from-0.5.15-win32-x64.zdelta"}},  # another profile's offer
+            {"pending": {"envelopePath": other_profile + r"\Zan-Delta-0.5.16-latest.json"}},
+            {"pending": {"envelopePath": ""}},
+            {"status": {"downloadedBytes": 1}},                              # status/pending cross-check
+            {"status": {"fullArchiveBytes": 1}},
+            {"status": {"state": "up_to_date"}},
+            {"status": {"currentVersion": "0.5.16"}},
+        ):
+            self.assertFalse(_eval_offer(*_delta_offer(**json.loads(json.dumps(bad))))["ok"], bad)
+        self.assertFalse(_eval_offer(*_delta_offer(), preflight=dict(PREFLIGHT, matchingDelta=None))["ok"])
+        # Envelope must match the layer: a delta offer never carries a Zan-Setup-*-latest.json and vice versa.
+        self.assertFalse(_eval_offer(*_delta_offer(pending={"envelopePath": STAGED + r"\Zan-Setup-0.5.16-latest.json"}))["ok"])
+        mixed = json.loads(json.dumps(full))
+        mixed["pending"]["envelopePath"] = STAGED + r"\Zan-Delta-0.5.16-latest.json"
+        self.assertFalse(_eval_offer(*_delta_offer(**mixed), allow_full_fallback=True)["ok"])
+        # pending and status both rewritten to a wrong full size still fail against the signed installer size.
+        self.assertFalse(_eval_offer(*_delta_offer(pending={"fullArchiveBytes": 999999999}, status={"fullArchiveBytes": 999999999}))["ok"])
+        self.assertFalse(_eval_offer(*_delta_offer(), preflight=dict(PREFLIGHT, installerSize=None))["ok"])
+        self.assertFalse(_eval_offer(*_delta_offer(), preflight=dict(PREFLIGHT, treeSha256=""))["ok"])
+
+    def test_explicit_check_offer_is_isolated_from_browser_profile(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            browser, updater = Path(tmp) / "profile", Path(tmp) / "updater-check-profile"
+            (browser / "updates" / "staged").mkdir(parents=True)
+            updater.mkdir()
+            # A launcher-started background check staged an offer in the browser profile; the explicit check did not.
+            (browser / "updates" / "pending.json").write_text(json.dumps(_delta_offer()[0]), encoding="utf-8")
+            with self.assertRaises(RuntimeError):
+                drill.read_explicit_check_offer(updater)
+            (updater / "updates").mkdir()
+            (updater / "updates" / "pending.json").write_text('{"version":"0.5.16"}', encoding="utf-8")
+            self.assertEqual(json.loads(drill.read_explicit_check_offer(updater)), {"version": "0.5.16"})
+        # Even if its content were copied, an offer staged under the browser profile is not the explicit check's.
+        browser_staged = r"C:\t\profile\updates\staged"
+        res = drill.evaluate_machine_delta_pending(*_delta_offer(pending={
+            "stagedPath": browser_staged + r"\Zan-Delta-0.5.16-from-0.5.15-win32-x64.zdelta", "envelopePath": browser_staged + r"\Zan-Delta-0.5.16-latest.json"}),
+            "0.5.15", "0.5.16", install_root=r"C:\Program Files\Zan", profile=r"C:\t\updater-check-profile", preflight=PREFLIGHT)
+        self.assertFalse(res["ok"])
+        self.assertEqual(drill._updater_time_secs("2026-12-21T20:30:00Z"), 1797885000)
+        self.assertEqual(drill._updater_time_secs("garbage"), -1)
+
+    def test_post_apply_status(self) -> None:
+        before = _delta_offer()[1]
+        same = dict(before, state="staged_app")
+        self.assertTrue(drill.validate_post_apply_status(same, "0.5.16", base_is_v2=False, status_before=before)["ok"])
+        self.assertTrue(drill.validate_post_apply_status({"state": "up_to_date", "currentVersion": "0.5.16"}, "0.5.16", base_is_v2=False, status_before=before)["ok"])
+        for bad in ({"state": "error", "message": "x"}, dict(same, availableVersion="0.5.17"), dict(same, layer="full"),
+                    dict(same, downloadedBytes=173852400), dict(same, fullArchiveBytes=1), dict(same, currentVersion="0.5.14"),
+                    {"state": "up_to_date", "currentVersion": "0.5.15"}, {"state": "idle"}):
+            self.assertFalse(drill.validate_post_apply_status(bad, "0.5.16", base_is_v2=False, status_before=before)["ok"], bad)
+        self.assertFalse(drill.validate_post_apply_status(same, "0.5.16", base_is_v2=False, status_before=None)["ok"])
+        self.assertFalse(drill.validate_post_apply_status({"state": "staged_app"}, "0.5.15", base_is_v2=True)["ok"])
+        self.assertTrue(drill.validate_post_apply_status({"state": "idle"}, "0.5.15", base_is_v2=True)["ok"])
+
+    def test_busy_refusal_must_be_rc3_and_leave_base_untouched(self) -> None:
+        snap = _snap()
+        ok = drill.evaluate_busy_refusal(3, snap, _snap(), "0.5.15")
+        self.assertTrue(ok["ok"], ok)
+        self.assertEqual((ok["busyRefusalExitCode"], ok["treeEntries"]), (3, 7))
+        self.assertFalse(drill.evaluate_busy_refusal(0, snap, _snap(), "0.5.15")["ok"])
+        self.assertFalse(drill.evaluate_busy_refusal(4, snap, _snap(), "0.5.15")["ok"])
+        self.assertFalse(drill.evaluate_busy_refusal(3, _snap(tree={}) | {"tree": {}}, _snap() | {"tree": {}}, "0.5.15")["ok"])
+        for label, after in (
+            ("same-version root exe replaced", _snap(tree={"zan-updater.exe": "9" * 64})),
+            ("Application file replaced", _snap(tree={"Application/chrome.exe": "9" * 64})),
+            (".zan-installed owned= edited", _snap(tree={".zan-installed": "8" * 64})),
+            ("new .staging-app-123", _snap(tree={".staging-app-123": "dir"})),
+            ("new Application.staging", _snap(tree={"Application.staging": "dir"})),
+            ("file removed", {**_snap(), "tree": {k: v for k, v in _snap()["tree"].items() if k != "Uninstall.exe"}}),
+            ("DisplayVersion", _snap(registry={"DisplayVersion": "0.5.16"})),
+            ("EstimatedSize", _snap(registry={"EstimatedSize": "600000"})),
+            ("missing watermark became {}", _snap(watermark={"state": "valid", "sha256": "4" * 64, "parsed": {}})),
+            ("watermark high water moved", _snap(watermark={"state": "valid", "sha256": "4" * 64, "parsed": {"highWaterVersion": "0.5.16", "revokedKeyIds": ["k1"]}})),
+            ("watermark corrupt", _snap(watermark={"state": "corrupt", "sha256": "4" * 64, "parsed": None})),
+            ("bundle version", _snap(bundleVersion="0.5.16")),
+            ("updater stage", _snap(updaterStages=["stage-abc"])),
+        ):
+            self.assertFalse(drill.evaluate_busy_refusal(3, snap, after, "0.5.15")["ok"], label)
+        # The only allowed watermark write: persisting newly root-authorized key revocations.
+        revoked = _snap(watermark={"state": "valid", "sha256": "4" * 64, "parsed": {"revokedKeyIds": ["k1"]}})
+        res = drill.evaluate_busy_refusal(3, snap, revoked, "0.5.15", allowed_revocations=["k1"])
+        self.assertTrue(res["ok"] and res["watermarkRevocationOnlyChange"], res)
+        self.assertFalse(drill.evaluate_busy_refusal(3, snap, revoked, "0.5.15")["ok"])  # manifest revokes nothing
+        for ids in ("abc", ["k1", ""], ["k1", " k2"], ["k1", 7], ["k1", "k9"]):
+            bad_wm = _snap(watermark={"state": "valid", "sha256": "5" * 64, "parsed": {"revokedKeyIds": ids}})
+            self.assertFalse(drill.watermark_revocation_only_change(snap["watermark"], bad_wm["watermark"], ["k1", "abc"]), ids)
+            self.assertFalse(drill.evaluate_busy_refusal(3, snap, bad_wm, "0.5.15", allowed_revocations=["k1", "abc"])["ok"], ids)
+        self.assertFalse(drill.watermark_revocation_only_change(snap["watermark"], revoked["watermark"], "k1"))
+        tgt = _snap(bundleVersion="0.5.16", markerVersion="0.5.16", registry={"DisplayVersion": "0.5.16"})
+        self.assertFalse(drill.evaluate_busy_refusal(3, tgt, _snap(bundleVersion="0.5.16", markerVersion="0.5.16", registry={"DisplayVersion": "0.5.16"}), "0.5.15")["ok"])
+
+    def test_watermark_state_and_tree_snapshot(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            wm = Path(tmp) / "watermark.json"
+            self.assertEqual(drill.read_watermark_state(wm)["state"], "missing")
+            wm.write_text("{}", encoding="utf-8")
+            self.assertEqual(drill.read_watermark_state(wm)["state"], "valid")
+            wm.write_text("{nope", encoding="utf-8")
+            self.assertEqual(drill.read_watermark_state(wm)["state"], "corrupt")
+            root, data = Path(tmp) / "Zan", Path(tmp) / "Updater"
+            (root / "Application").mkdir(parents=True)
+            data.mkdir()
+            (root / "Application" / "zan-version.json").write_text('{"version":"0.5.15"}', encoding="utf-8")
+            (root / ".zan-installed").write_text("layout=machine-application-v1\r\nzan=0.5.15\r\n", encoding="utf-8")
+            (root / "zan-updater.exe").write_bytes(b"MZ1")
+            (data / "watermark.json").write_text('{"highWaterVersion":"0.5.15"}', encoding="utf-8")
+            s1 = drill.snapshot_machine_state(root, data, {"DisplayVersion": "0.5.15"})
+            self.assertEqual((s1["bundleVersion"], s1["markerVersion"], s1["watermark"]["state"]), ("0.5.15", "0.5.15", "valid"))
+            self.assertEqual(s1["tree"]["Application"], "dir")
+            self.assertEqual(s1["tree"]["zan-updater.exe"], hashlib.sha256(b"MZ1").hexdigest())
+            (root / "zan-updater.exe").write_bytes(b"MZ2")
+            (root / ".staging-app-123").mkdir()
+            (data / "stage-1234").mkdir()
+            s2 = drill.snapshot_machine_state(root, data, {"DisplayVersion": "0.5.15"})
+            self.assertEqual(drill.diff_install_trees(s1["tree"], s2["tree"]), ["+.staging-app-123", "~zan-updater.exe"])
+            self.assertEqual((s2["rootResidue"], s2["updaterStages"]), ([".staging-app-123"], ["stage-1234"]))
+
+    def test_root_residue_classification(self) -> None:
+        base = [("Application", True), ("ZanLauncher.exe", False), ("zan-updater.exe", False), (".zan-installed", False)]
+        ok = drill.classify_root_update_residue(base + [("zan-updater.exe.old", False), ("zan-updater.exe.old1", False)])
+        self.assertTrue(ok["ok"], ok)
+        self.assertEqual(ok["deferredSelfBackups"], ["zan-updater.exe.old", "zan-updater.exe.old1"])
+        for bad in (("Application.old", True), ("Application.old2", True), ("Application.staging", True), ("ZanLauncher.exe.old", False),
+                    ("ZanLauncher.exe.new", False), (".zan-installed.new", False), (".zan-staging", False), ("zan-updater.exe.old", True)):
+            self.assertFalse(drill.classify_root_update_residue(base + [bad])["ok"], bad)
+
+    def test_extension_files_id_and_native_host(self) -> None:
+        self.assertEqual(drill.chromium_extension_id(drill.DRILL_EXTENSION_KEY), "abpdljomniinballoidplkffgmepkdij")
+        self.assertEqual(drill.nmh_host_name("ABCDEF0123456789"), "surf.afk.zan.drill_nmh_abcdef0123456789")
+        with self.assertRaises(RuntimeError):
+            drill.nmh_host_name("bad-nonce")
+        with tempfile.TemporaryDirectory() as tmp:
+            host = drill.nmh_host_name("0011aabb")
+            ext_id = drill.write_drill_extension(Path(tmp) / "ext", host)
+            manifest = json.loads((Path(tmp) / "ext" / "manifest.json").read_text(encoding="utf-8"))
+            self.assertEqual(manifest["manifest_version"], 3)
+            self.assertEqual(set(manifest["permissions"]), {"storage", "nativeMessaging"})
+            self.assertEqual(manifest["background"], {"service_worker": "background.js"})
+            self.assertIn(json.dumps(host), (Path(tmp) / "ext" / "drill.js").read_text(encoding="utf-8"))
+            nmh = json.loads(drill.write_native_host(Path(tmp) / "nmh", host, ext_id, "0011aabb", sys.executable).read_text(encoding="utf-8"))
+            self.assertEqual((nmh["name"], nmh["type"], nmh["allowed_origins"]), (host, "stdio", [f"chrome-extension://{ext_id}/"]))
+            # The generated host really speaks the 4-byte length-prefixed NativeMessaging protocol.
+            import struct, subprocess
+            req = json.dumps({"ping": "ping_x"}).encode()
+            out = subprocess.run([sys.executable, "-I", str(Path(tmp) / "nmh" / "nmh_echo.py")], input=struct.pack("<I", len(req)) + req, capture_output=True, timeout=30).stdout
+            self.assertEqual(json.loads(out[4 : 4 + struct.unpack("<I", out[:4])[0]]), {"echo": "ping_x", "nonce": "0011aabb"})
+
+    def test_extension_probe_and_disk_storage(self) -> None:
+        good = {"id": "abpdljomniinballoidplkffgmepkdij", "manifestVersion": 3, "stored": "ext_n", "native": {"echo": "ping_n", "nonce": "n"}, "nativeError": ""}
+        kw = {"ext_id": good["id"], "sentinel": "ext_n", "ping": "ping_n", "host_nonce": "n"}
+        res = drill.evaluate_extension_probe(good, **kw)
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(res["nativeMessagingEcho"], "ping_n|n")
+        for bad in ({"id": "x" * 32}, {"manifestVersion": 2}, {"stored": ""}, {"native": None, "nativeError": "Specified native messaging host not found."},
+                    {"native": {"echo": "ping_n", "nonce": "other"}}, {"native": {"echo": "", "nonce": "n"}}):
+            self.assertFalse(drill.evaluate_extension_probe(dict(good, **bad), **kw)["ok"], bad)
+        self.assertFalse(drill.evaluate_extension_probe(None, **kw)["ok"])
+        with tempfile.TemporaryDirectory() as tmp:
+            prof = Path(tmp)
+            self.assertFalse(drill.extension_storage_has_sentinel(prof, good["id"], "ext_n"))
+            self.assertEqual(drill.extension_storage_manifest(prof, good["id"]), {})
+            store = prof / "Default" / "Local Extension Settings" / good["id"]
+            store.mkdir(parents=True)
+            (store / "000003.log").write_bytes(b'\x00\x01zanDrillSentinel"ext_other"')
+            self.assertFalse(drill.extension_storage_has_sentinel(prof, good["id"], "ext_n"))
+            (store / "000005.log").write_bytes(b'\x00\x01zanDrillSentinel"ext_n"')
+            self.assertTrue(drill.extension_storage_has_sentinel(prof, good["id"], "ext_n"))
+            before = drill.extension_storage_manifest(prof, good["id"])
+            self.assertEqual(sorted(before), ["000003.log", "000005.log"])
+            # A surviving sentinel byte is not enough: any file dropped or rewritten is a diff.
+            (store / "000003.log").unlink()
+            self.assertEqual(drill.diff_install_trees(before, drill.extension_storage_manifest(prof, good["id"])), ["-000003.log"])
+            (store / "000003.log").write_bytes(b"rewritten")
+            self.assertEqual(drill.diff_install_trees(before, drill.extension_storage_manifest(prof, good["id"])), ["~000003.log"])
+
+    def test_compare_snapshots_flags_extension_loss_and_image_drift(self) -> None:
+        base = {"httpCookie": "h", "jsCookie": "j", "localStorage": "l", "indexedDb": "i", "bookmarkPresent": True, "historyPresent": True,
+                "extensionId": "abpdljomniinballoidplkffgmepkdij", "extensionStorageSentinel": "ext_n", "nativeMessagingEcho": "ping_n|n",
+                "chromeImagePath": r"C:\Program Files\Zan\Application\chrome.exe"}
+        self.assertTrue(drill.compare_persistence_snapshots(base, dict(base, chromeImagePath="c:/program files/zan/application/chrome.exe"))["ok"])
+        for bad in ({"extensionId": ""}, {"extensionId": "b" * 32}, {"extensionStorageSentinel": ""}, {"nativeMessagingEcho": ""},
+                    {"nativeMessagingEcho": "ping_n|other"}, {"chromeImagePath": r"C:\Program Files\Zan\app-0.5.16\chrome.exe"}, {"chromeImagePath": ""}):
+            self.assertFalse(drill.compare_persistence_snapshots(base, dict(base, **bad))["ok"], bad)
+        missing = dict(base)
+        del missing["nativeMessagingEcho"]
+        self.assertFalse(drill.compare_persistence_snapshots(base, missing)["ok"])
+        v2 = {k: v for k, v in base.items() if k != "chromeImagePath"}
+        self.assertTrue(drill.compare_persistence_snapshots(v2, dict(v2, chromeImagePath=r"C:\x\app-0.5.14\chrome.exe"))["ok"])
+
+    def test_native_host_register_exact_key_rollback_and_cleanup(self) -> None:
+        h1, h2 = drill.nmh_host_name("0011aabb"), drill.nmh_host_name("2233ccdd")
+        reg = FakeWinreg()
+        owned: list[str] = []
+        k1 = drill._win_register_native_host(h1, Path(r"C:\t\a.json"), on_created=owned.append, reg=reg)
+        k2 = drill._win_register_native_host(h2, Path(r"C:\t\b.json"), on_created=owned.append, reg=reg)
+        self.assertEqual((owned, reg.keys[k1]), ([k1, k2], r"C:\t\a.json"))
+        with self.assertRaises(RuntimeError):  # never take over an existing key
+            drill._win_register_native_host(h1, Path(r"C:\t\c.json"), on_created=owned.append, reg=reg)
+        with tempfile.TemporaryDirectory() as tmp:
+            key_file = Path(tmp) / "zan-drill-nmh-key.txt"
+            key_file.write_text(k1, encoding="utf-8")
+            self.assertEqual(drill.cleanup_native_host(k1, reg=reg, key_file=key_file), {"key": k1, "removed": True})
+            self.assertFalse(key_file.exists())
+        self.assertEqual(list(reg.keys), [k2])  # the other run's key is untouched
+        self.assertEqual(drill.cleanup_native_host("", reg=reg)["removed"], True)
+        # Value write fails right after the key exists: ownership was recorded and the key is rolled back.
+        bad = FakeWinreg(fail_set=True)
+        seen: list[str] = []
+        with self.assertRaises(OSError):
+            drill._win_register_native_host(h1, Path(r"C:\t\a.json"), on_created=seen.append, reg=bad)
+        self.assertEqual((seen, bad.keys), ([drill.NMH_HKCU_PARENT + "\\" + h1], {}))
+        # Access denied is an error, never "already deleted".
+        denied = FakeWinreg(deny_open=True)
+        with self.assertRaises(PermissionError):
+            drill._win_hkcu_key_exists(k1, reg=denied)
+        with self.assertRaises(PermissionError):
+            drill.cleanup_native_host(k1, reg=denied)
+        with self.assertRaises(PermissionError):
+            drill._win_register_native_host(h1, Path(r"C:\t\a.json"), on_created=seen.append, reg=denied)
+        for evil in (drill.NMH_HKCU_PARENT + r"\com.1password.1password", r"Software\Google\Chrome", drill.NMH_HKCU_PARENT + "\\" + drill.NMH_NAME_PREFIX + r"x\sub",
+                     drill.NMH_HKCU_PARENT + "\\" + drill.NMH_NAME_PREFIX + "Bad-Name"):
+            with self.assertRaises(RuntimeError):
+                drill._win_unregister_native_host(evil, reg=reg)
+
+    def test_report_carries_summary(self) -> None:
+        ok_path = {"passed": True, "persistencePassed": True}
+        rep = drill.build_report(legacy_version="0.5.11", base_version="0.5.15", target_version="0.5.16", package_source_url="https://zan.bz/r",
+                                 path1=ok_path, path2=ok_path, path3=ok_path, target_layout=drill.WIN_LAYOUT_APP_V1,
+                                 summary={"layer": "delta", "busyRefusalExitCode": 3})
+        self.assertEqual(rep["summary"], {"layer": "delta", "busyRefusalExitCode": 3})
+        self.assertTrue(rep["overallPassed"])
 
 if __name__ == "__main__":
     unittest.main()

@@ -8,19 +8,19 @@ on:
         type: string
         default: '0.5.11'
       base_version:
-        description: Base release version to upgrade from (e.g. 0.5.14 ADR-010 v2 or 0.5.15 ADR-011 fixed Application\)
+        description: Base release version to upgrade from (0.5.14 ADR-010 v2 handoff, or 0.5.15+ ADR-011 fixed Application\ real zdelta machine-apply)
         type: string
-        default: '0.5.14'
+        default: '0.5.15'
       target_version:
         description: Target release version served by live feed
         type: string
-        default: '0.5.15'
+        default: '0.5.16'
       feed_base_url:
         description: Official signed release feed base URL
         type: string
         default: 'https://zan.bz/r'
       allow_full_fallback:
-        description: Allow full installer fallback in legacy ADR-010 Path 2 instead of requiring delta
+        description: Accept a full installer offer instead of requiring the signed zdelta (ADR-011 base or legacy ADR-010 Path 2)
         type: boolean
         default: false
 
@@ -72,12 +72,14 @@ jobs:
           $extra = @()
           if ($env:ALLOW_FULL_FALLBACK -eq 'true') { $extra += '--allow-full-fallback' }
           $marker = Join-Path $env:RUNNER_TEMP "zan-adr010-owned.marker"
+          $nmhKeyFile = Join-Path $env:RUNNER_TEMP "zan-drill-nmh-key.txt"
           python -X utf8 scripts/release/adr010_real_upgrade_drill.py `
             --legacy-version "$env:LEGACY_VERSION" `
             --base-version "$env:BASE_VERSION" `
             --target-version "$env:TARGET_VERSION" `
             --feed-base-url "$env:FEED_BASE_URL" `
             --ownership-marker "$marker" `
+            --nmh-key-file "$nmhKeyFile" `
             --report-out adr010-real-upgrade-report.json `
             @extra
 
@@ -135,6 +137,23 @@ jobs:
             if (Test-Path -LiteralPath $lnk) { throw "Residual shortcut remained after uninstall: $lnk" }
           }
           Remove-Item -LiteralPath $marker -Force -ErrorAction SilentlyContinue
+
+      - name: Verify this run's NativeMessaging HKCU key is gone
+        if: always()
+        shell: pwsh
+        run: |
+          # The drill writes its exact key name here the moment it creates the key and deletes the file only after
+          # proving the key is gone. Only that exact key is touched: never a prefix sweep over other runs' keys.
+          $file = Join-Path $env:RUNNER_TEMP 'zan-drill-nmh-key.txt'
+          if (-not (Test-Path -LiteralPath $file)) { Write-Host 'No NativeMessaging drill key owned by this run.'; exit 0 }
+          $key = (Get-Content -LiteralPath $file -Raw).Trim()
+          if ($key -notmatch '^Software\\Google\\Chrome\\NativeMessagingHosts\\surf\.afk\.zan\.drill_nmh_[0-9a-f]+$') { throw "Unexpected drill key name in ${file}: '$key'" }
+          $path = "HKCU:\$key"
+          if (Test-Path -LiteralPath $path) {
+            Remove-Item -LiteralPath $path -Force
+            throw "Drill left its NativeMessaging HKCU key behind (now removed): $key"
+          }
+          Remove-Item -LiteralPath $file -Force
 
       - name: Check 60s duration target
         if: always()
