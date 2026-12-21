@@ -547,15 +547,15 @@ test "Drag polish: let go while the preview is still closing up, the rows carry 
       let f = i.to_double() / 6.0
       t.hold_move(sx + (gx - sx) * f, sy + (g0 + gh / 2.0 - sy) * f)
     }
-    // (armed, then let go 3 frames into the 150ms close-up)
-    t.run_for(SD_DWELL_MS + 50.0)
+    // (armed, then let go 2 frames into the 115ms close-up)
+    t.run_for(SD_DWELL_MS + 32.0)
     let mut prev_b = dw_y(t, "Beta")
     let mut prev_g = dw_mid(t, "Gamma")
     let mut prev_d = dw_y(t, "Delta")
     debug_assert(prev_d > g0 + 1.0, "still closing up as it is let go: Delta \{prev_d} vs \{g0}")
     t.release(gx, g0 + gh / 2.0)
     debug_assert(calls == ["pairSplitTabs:{\"sourceId\":1,\"targetId\":3,\"side\":\"right\"}"], calls.join(","))
-    // (the most a 60Hz frame moves on the 150ms cubic ease-out over a 40pt row: 40 * 3 / 150 * 16.7 = 13.3pt)
+    // (the most a 60Hz frame moves on the 115ms cubic ease-out over a 40pt row: 40 * 3 / 115 * 16.7 = 17.4pt)
     for i in 0..<24 {
       t.run_for(1000.0 / 60.0)
       let b = dw_y(t, "Beta")
@@ -563,7 +563,7 @@ test "Drag polish: let go while the preview is still closing up, the rows carry 
       let d = dw_y(t, "Delta")
       debug_assert(b <= prev_b + 0.05 && g <= prev_g + 0.05 && d <= prev_d + 0.05,
         "frame \{i}: rows only rise: \{prev_b}->\{b} \{prev_g}->\{g} \{prev_d}->\{d}")
-      debug_assert(prev_b - b < 13.5 && prev_g - g < 13.5 && prev_d - d < 13.5,
+      debug_assert(prev_b - b < 18.0 && prev_g - g < 18.0 && prev_d - d < 18.0,
         "frame \{i}: no jump: \{prev_b - b} \{prev_g - g} \{prev_d - d}")
       debug_assert(t.words_over_faults().length() == 0, "frame \{i}: words_over == 0")
       prev_b = b

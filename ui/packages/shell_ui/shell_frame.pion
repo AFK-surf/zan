@@ -349,18 +349,20 @@ let LIST_FADE_FRAME_MS : Double = 16.0
 
 ///| A tab opening in the sidebar (Cmd+T, a link, the host): its room opens, the row drawn whole over it fading in from
 ///| half open (Invar's list row on its way, `uncut`), as the rows under it move down, all as one, over this long: ms.
-let TAB_OPEN_MS : Double = 240.0
+let TAB_OPEN_MS : Double = 180.0
+
+///| Strong ease-out (`shell_ease_out`, cubic-bezier(0.23, 1, 0.32, 1)) for tab open: crisp initial response.
+let tab_open_ease : (Double) -> Double = shell_ease_out()
 
 ///| A tab closing (by its X, Cmd+W, the host): its row fades out as its room closes and the rows under it move up, all
-///| as one, over this long: ms. Invar fades a row drawn whole by 2 x its room shown - 1, gone at half its room: on
-///| `tab_way_ease` over 280 ms that is ~95 ms, the row seen fading for 5 frames at 60 Hz. The way's clock runs from the
-///| snapshot, not the next frame, and the host tears the tab down and shows the next one in between: a first frame
-///| drawn 66 ms on still shows the row at 0.28. (Over 100 ms it was gone in 2 frames, and not seen at all so late.)
-let TAB_CLOSE_MS : Double = 280.0
+///| as one, over this long: ms. 60ms faster than legacy 280ms (-21.4%) with 80% complete by 155ms, while keeping pure
+///| ease-out, smooth multi-close deceleration (`sizes_steady`), a full 5-frame 60Hz fade-out, and >0.25 alpha on a 50ms-late host frame.
+let TAB_CLOSE_MS : Double = 220.0
 
-///| The curve both take (CSS `ease-out`): moving from the first frame, so a tab closed while the rows of the last one
-///| are on their way carries them on rather than stopping them dead, and landing softly.
-let tab_way_ease : (Double) -> Double = motion::cubic_bezier(0.0, 0.0, 0.58, 1.0)
+///| Dedicated pure ease-out close curve calibrated so frame 1 moves fastest (`first > second - first`, zero ease-in),
+///| multi-tab closes decelerate cleanly (`sizes_steady`), 60Hz keeps 5 visible fade frames (`[0.810, 0.624, 0.441, 0.262, 0.088]`),
+///| and a 50ms-late host frame still sees `alpha = 0.262 (> 0.25)` and `moved = 0.369 (< 0.5)`.
+let tab_close_ease : (Double) -> Double = motion::cubic_bezier(0.0, 0.0, 0.78, 1.0)
 
 ///| A folder's chevron turned open: a quarter turn (radians), right to down.
 let FOLDER_CHEVRON_TURN : Double = 1.5707963267948966
@@ -503,8 +505,8 @@ struct TabDrag {
   key_hosts : Map[String, view::View]
   ///| live reorder shift callbacks `(target_dy, instant)` per list key (0 shared-signal fanout)
   shifters : Map[String, (Double, Bool) -> Unit]
-  ///| live reorder commit rebasers `(committed_dy)` per list key: absorbs committed layout shift synchronously on drop
-  shift_rebasers : Map[String, (Double) -> Unit]
+  ///| live reorder commit rebasers `(committed_dy, next_target)` per list key: absorbs committed layout shift synchronously on drop
+  shift_rebasers : Map[String, (Double, Double) -> Unit]
   ///| current animated shift getters per list key (for preserving mid-flight offset across pooled slot rebinds on commit)
   shift_getters : Map[String, () -> Double]
   ///| current animated shift getters keyed by `row_host.id().at` (for unshifted hit-testing of any row/divider/folder)
@@ -521,6 +523,20 @@ struct TabDrag {
   held_h : signals::Ref[Double]
   ///| true while awaiting an async cross-container host snapshot after release (prevents shift snap-back before commit)
   pending_commit : signals::Ref[Bool]
+  ///| generation counter dedicated to async commit timeouts (isolated from `settle_gen`)
+  commit_gen : signals::Ref[Int]
+  ///| tab id whose ghost is held awaiting an async cross-container snapshot before starting its landing flight
+  pending_land : signals::Ref[String]
+  ///| pure-data descriptor of an awaited commit `(id, target_container, before_id, is_pair)` (zero closures, zero RC cycle)
+  pending_target : signals::Ref[Option[(String, String, String, Bool)]]
+  ///| reads this sidebar's current list key topology (captures only model/folded_ref, never `dr`)
+  list_keys_now : signals::Ref[() -> Array[String]]
+  ///| checks whether a tab id still exists in this sidebar's own model (captures only model, never `dr`)
+  tab_exists : signals::Ref[(String) -> Bool]
+  ///| returns this sidebar's browser window id for multi-window isolation (captures only store/model, never `dr`)
+  window_id : signals::Ref[() -> String]
+  ///| evaluates `(dr, id, c, b, is_pair)` -> `(state, next_targets)`: 0=Pending, 1=Done, 2=SourceGone, 3=AnchorGone (captures only model, never `dr`)
+  eval_pending : signals::Ref[(TabDrag, String, String, String, Bool) -> (Int, Map[String, Double])]
   ///| how to put each row easing aside now on its place at once (a landing cut short leaves no row half way)
   settled_now : signals::Ref[Array[() -> Unit]]
   ///| the last `shell_tab_rows_settle` told: one not yet eased when the next comes is the next's to do
@@ -642,10 +658,16 @@ let tab_drags : signals::Ref[Array[TabDrag]] = signals::ref_new([])
 ///| The tab drag a drop is being told from (`tab_drag_drop`): only its sidebar's rows make way for it.
 let tab_settle_scope : signals::Ref[Option[TabDrag]] = signals::ref_new(None)
 
-///| True when a sidebar has pending live-reorder shifts awaiting an async cross-container host snapshot.
-pub fn shell_tab_rows_has_pending_shifts() -> Bool {
+fn tab_drag_matches_window(dr : TabDrag, window_id : String) -> Bool {
+  window_id == "" || (dr.window_id.v)() == window_id
+}
+
+///| True when a sidebar (optionally scoped to `window_id`) has pending live-reorder shifts awaiting an async
+///| cross-container host snapshot, or is still gliding rows home after a cancel/timeout return.
+pub fn shell_tab_rows_has_pending_shifts(window_id~ : String = "") -> Bool {
   for dr in tab_drags.v {
-    if dr.sb_box.v is Some(sb) && sb.alive() && dr.pending_commit.v && dr.shift_targets.v.length() > 0 {
+    if dr.sb_box.v is Some(sb) && sb.alive() && tab_drag_matches_window(dr, window_id) &&
+      (dr.pending_commit.v || dr.pending_land.v != "" || dr.cancel_returning.untracked()) {
       return true
     }
   }
@@ -653,14 +675,18 @@ pub fn shell_tab_rows_has_pending_shifts() -> Bool {
 }
 
 ///| Snaps any residual live-drag or post-commit shift offsets to 0 (called when the host replaces/reverts an optimistic drop snapshot).
-pub fn shell_tab_rows_snap_shifts() -> Unit {
+pub fn shell_tab_rows_snap_shifts(window_id~ : String = "") -> Unit {
   for dr in tab_drags.v {
-    if dr.sb_box.v is Some(sb) && sb.alive() {
+    if dr.sb_box.v is Some(sb) && sb.alive() && tab_drag_matches_window(dr, window_id) {
       for f in dr.settled_now.v {
         f()
       }
       dr.settled_now.v = []
       dr.settle_gen.v += 1
+      dr.commit_gen.v += 1
+      let had_pending_land = dr.pending_land.v != ""
+      dr.pending_land.v = ""
+      dr.pending_target.v = None
       dr.pending_commit.v = false
       dr.commit_rem.v = Map::new()
       for k in dr.shifters.keys() {
@@ -671,52 +697,22 @@ pub fn shell_tab_rows_snap_shifts() -> Unit {
       dr.shift_targets.v = Map::new()
       dr.shift_aim.v = ("", "")
       dr.glide_rest.v = None
+      if had_pending_land {
+        signals::start_batch()
+        dr.ghost_on.set(false)
+        dr.ghost_free.v = false
+        dr.held_keyed.set([])
+        signals::end_batch_in_turn()
+      }
     }
   }
 }
 
 ///| `f`, a change of the tab list a drop made (the tab moved, paired or split ahead of the host), with the rows it moves
 ///| easing from where they stood to their new places over MO_SETTLE_MS instead of jumping there (the dropped tab itself
-///| lands by its copy; a row made by the change is there at once). At once under reduced motion.
-pub fn shell_tab_rows_settle(f : () -> Unit) -> Unit {
-  // (the sidebar the drop was made in; told from elsewhere, every sidebar built now)
-  let drags = match tab_settle_scope.v {
-    Some(dr) => [dr]
-    None => tab_drags.v
-  }
-  if ui::reduced_motion() {
-    for dr in drags {
-      dr.clear_shifts(instant=true)
-    }
-    f()
-    return
-  }
-  let was : Array[(TabDrag, view::View, Map[String, Double], Map[String, Bool])] = []
-  for dr in drags {
-    match (dr.sb_box.v, dr.list_vp.v) {
-      (Some(sb), Some(vp)) if sb.alive() => {
-        let at : Map[String, Double] = Map::new()
-        for id in dr.rows.keys() {
-          match dr.rows.get(id) {
-            // (the tab landing comes by its copy, not by its row)
-            Some(v) if tab_view_attached_to(v, vp) && !dr.held_keyed.peek(id) => {
-              let (_, y, _, _) = v.placed_window_now()
-              at.set(id, y)
-            }
-            _ => ()
-          }
-        }
-        dr.settled_now.v = []
-        let rebased = dr.rebase_shifts_for_commit()
-        dr.settle_gen.v += 1
-        was.push((dr, sb, at, rebased))
-      }
-      _ => ()
-    }
-  }
-  f()
-  for w in was {
-    let (dr, sb, at, rebased) = w
+///| lands by its copy; a row made by the change is there at once). Unified across sync and async commits, scoped by `window_id`.
+pub fn shell_tab_rows_settle(f : () -> Unit, window_id~ : String = "") -> Unit {
+  let schedule_settle = fn(dr : TabDrag, sb : view::View, at : Map[String, Double], rebased : Map[String, Bool]) -> Unit {
     let gen = dr.settle_gen.v
     let _ = sb.at_moment(sb.cause_at() + MO_SETTLE_MS, fn() {
       if dr.settle_gen.v == gen {
@@ -760,6 +756,153 @@ pub fn shell_tab_rows_settle(f : () -> Unit) -> Unit {
       })
     })
   }
+  let measure_at = fn(dr : TabDrag, vp : view::View) -> Map[String, Double] {
+    let at : Map[String, Double] = Map::new()
+    for id in dr.rows.keys() {
+      match dr.rows.get(id) {
+        // (the tab landing comes by its copy, not by its row)
+        Some(v) if tab_view_attached_to(v, vp) && !dr.held_keyed.peek(id) => {
+          let (_, y, _, _) = v.placed_window_now()
+          at.set(id, y)
+        }
+        _ => ()
+      }
+    }
+    at
+  }
+  let consume_pending_land = fn(dr : TabDrag) -> Unit {
+    let pid = dr.pending_land.v
+    if pid != "" {
+      dr.pending_land.v = ""
+      if (dr.tab_exists.v)(pid) && dr.ghost_on.untracked() {
+        dr.landing.set(pid)
+      } else {
+        signals::start_batch()
+        dr.ghost_on.set(false)
+        dr.ghost_free.v = false
+        dr.held_keyed.set([])
+        signals::end_batch_in_turn()
+      }
+    }
+  }
+  let scoped = tab_settle_scope.v is Some(_)
+  let targets : Array[TabDrag] = match tab_settle_scope.v {
+    Some(dr) => [dr]
+    None => {
+      let out : Array[TabDrag] = []
+      for dr in tab_drags.v {
+        if tab_drag_matches_window(dr, window_id) {
+          out.push(dr)
+        }
+      }
+      out
+    }
+  }
+  if ui::reduced_motion() {
+    for dr in targets {
+      dr.commit_gen.v += 1
+      let had_pending_land = dr.pending_land.v != ""
+      dr.pending_land.v = ""
+      dr.pending_target.v = None
+      dr.commit_rem.v = Map::new()
+      dr.clear_shifts(instant=true)
+      if had_pending_land {
+        signals::start_batch()
+        dr.ghost_on.set(false)
+        dr.ghost_free.v = false
+        dr.held_keyed.set([])
+        signals::end_batch_in_turn()
+      }
+    }
+    f()
+    return
+  }
+  // Unified sync & async state machine: snapshot keys & positions before `f()`, run `f()`, then evaluate `pending_target`.
+  let snaps : Array[(TabDrag, view::View, Array[String], Map[String, Double])] = []
+  for dr in targets {
+    match (dr.sb_box.v, dr.list_vp.v) {
+      (Some(sb), Some(vp)) if sb.alive() => {
+        let keys_before = (dr.list_keys_now.v)()
+        let at = measure_at(dr, vp)
+        snaps.push((dr, sb, keys_before, at))
+      }
+      _ => ()
+    }
+  }
+  f()
+  for s in snaps {
+    let (dr, sb, keys_before, at) = s
+    let keys_after = (dr.list_keys_now.v)()
+    let keys_same = keys_before == keys_after
+    if !scoped && keys_same && !dr.pending_commit.v {
+      continue
+    }
+    if dr.pending_commit.v {
+      let (state, next_targets) = match dr.pending_target.v {
+        Some((id, c, b, is_pair)) => (dr.eval_pending.v)(dr, id, c, b, is_pair)
+        None => (1, Map::new())
+      }
+      if state == 0 {
+        if !scoped && keys_same {
+          continue
+        }
+        // Pending (intermediate multi-step snapshot, e.g. setTabPinned arrived before moveTab): partial rebase only,
+        // keep pending. Skip cross-section FLIP settle so unrelated external moves never fly across divider/New Tab.
+        let _ = dr.rebase_shifts_for_commit(next_targets, false)
+        dr.settle_gen.v += 1
+        let gen = dr.settle_gen.v
+        let _ = sb.at_moment(sb.cause_at() + MO_SETTLE_MS, fn() {
+          if dr.settle_gen.v == gen {
+            dr.commit_rem.v = Map::new()
+          }
+        })
+      } else if state == 3 {
+        // AnchorGone (anchor deleted while source stayed put): cancel-return smoothly, never treat old -40pt as committed.
+        dr.commit_gen.v += 1
+        dr.pending_target.v = None
+        let pid = dr.pending_land.v
+        dr.pending_land.v = ""
+        dr.clear_shifts(instant=false)
+        if pid != "" && dr.ghost_on.untracked() {
+          signals::start_batch()
+          dr.landing.set(pid)
+          dr.landing_armed.set(true)
+          dr.cancel_returning.set(true)
+          signals::end_batch_in_turn()
+        } else if pid != "" {
+          dr.held_keyed.set([])
+        }
+      } else if state == 2 {
+        // SourceGone: rebase layout and drop ghost immediately.
+        dr.settled_now.v = []
+        let rebased = dr.rebase_shifts_for_commit(Map::new(), true)
+        dr.settle_gen.v += 1
+        dr.pending_land.v = ""
+        signals::start_batch()
+        dr.ghost_on.set(false)
+        dr.ghost_free.v = false
+        dr.held_keyed.set([])
+        signals::end_batch_in_turn()
+        schedule_settle(dr, sb, at, rebased)
+      } else {
+        // Done: final rebase and launch ghost landing into target slot.
+        dr.settled_now.v = []
+        let rebased = dr.rebase_shifts_for_commit(Map::new(), true)
+        dr.settle_gen.v += 1
+        consume_pending_land(dr)
+        schedule_settle(dr, sb, at, rebased)
+      }
+    } else {
+      if dr.cancel_returning.untracked() {
+        dr.landed()
+      }
+      dr.settled_now.v = []
+      let rebased = dr.rebase_shifts_for_commit(Map::new(), true)
+      dr.settle_gen.v += 1
+      consume_pending_land(dr)
+      schedule_settle(dr, sb, at, rebased)
+    }
+  }
 }
 
 ///| Throttle interval (ms) for external host `tabDragUpdate("move")` calls once the pointer leaves the sidebar.
@@ -797,30 +940,30 @@ fn tab_drag_ease_out(t : Double) -> Double {
   1.0 - u * u * u
 }
 
-///| Live sidebar row displacement while a tab is held: 150ms cubic ease-out.
+///| Live sidebar row displacement while a tab is held: 115ms cubic ease-out.
 fn tab_drag_shift_spec() -> motion::Spec {
-  motion::tween_to(duration=150.0, ease=tab_drag_ease_out)
+  motion::tween_to(duration=115.0, ease=tab_drag_ease_out)
 }
 
-///| Rows easing back home when a drag is called off (Escape, let go outside): 120ms cubic ease-out.
+///| Rows easing back home when a drag is called off (Escape, let go outside): 105ms cubic ease-out.
 fn tab_drag_return_spec() -> motion::Spec {
-  motion::tween_to(duration=120.0, ease=tab_drag_ease_out)
+  motion::tween_to(duration=105.0, ease=tab_drag_ease_out)
 }
 
-///| Hover split-merge & half-swap motion duration (ms), matching Arc's ~10-frame (160ms) split-preview glide.
-let MO_SPLIT_MERGE_MS : Double = 160.0
+///| Hover split-merge & half-swap motion duration (ms): crisp 130ms strong ease-out.
+let MO_SPLIT_MERGE_MS : Double = 130.0
 
 ///| Leaving a split preview (the pointer off the row's middle): quicker than entering it.
-let MO_SPLIT_EXIT_MS : Double = 100.0
+let MO_SPLIT_EXIT_MS : Double = 90.0
 
 ///| Release tighten & shared split-card fade-in duration (ms).
-let MO_SPLIT_SETTLE_MS : Double = 160.0
+let MO_SPLIT_SETTLE_MS : Double = 125.0
 
 ///| Breathing gap (pt) between the two full-height halves during hover before release tightens them into the shared card.
 let SHELL_SPLIT_HOVER_GAP : Double = SP_2
 
 fn tab_split_motion_spec(ms : Double) -> motion::Spec {
-  motion::tween_to(duration=ms, ease=fn(t : Double) -> Double { 1.0 - (1.0 - t) * (1.0 - t) })
+  motion::tween_to(duration=ms, ease=shell_ease_out())
 }
 
 fn TabDrag::new(
@@ -858,6 +1001,13 @@ fn TabDrag::new(
     shift_aim: view::ref_new(("", "")),
     held_h: view::ref_new(SHELL_ROW_SLOT_H),
     pending_commit: view::ref_new(false),
+    commit_gen: view::ref_new(0),
+    pending_land: view::ref_new(""),
+    pending_target: view::ref_new(None),
+    list_keys_now: view::ref_new(fn() { [] }),
+    tab_exists: view::ref_new(fn(_) { false }),
+    window_id: view::ref_new(fn() { "" }),
+    eval_pending: view::ref_new(fn(_, _, _, _, _) { (1, Map::new()) }),
     settled_now: view::ref_new([]),
     settle_gen: view::ref_new(0),
     split_halves: Map::new(),
@@ -1052,9 +1202,10 @@ pub fn shell_tab_drag_active() -> Bool {
 }
 
 ///| Whether a tab let go in a sidebar is still landing on its place (its copy on the way, its row not yet drawn).
-pub fn shell_tab_landing() -> Bool {
+pub fn shell_tab_landing(window_id~ : String = "") -> Bool {
   for dr in tab_drags.v {
-    if dr.landing.untracked() != "" && (dr.sb_box.v is Some(sb) && sb.alive()) {
+    if (dr.landing.untracked() != "" || dr.pending_land.v != "") &&
+      (dr.sb_box.v is Some(sb) && sb.alive()) && tab_drag_matches_window(dr, window_id) {
       return true
     }
   }
@@ -1072,11 +1223,12 @@ pub fn shell_tab_rows_easable() -> Int {
   n
 }
 
-///| Calls off the sidebar tab drag in progress (the tab eases home, its let go does nothing); false when none.
-pub fn shell_tab_drag_cancel() -> Bool {
-  for dr in tab_drags.v {
-    dr.landed()
-  }
+///| Number of sidebar drag controllers currently registered (read-only diagnostic).
+pub fn shell_tab_drag_registry_len() -> Int {
+  tab_drags.v.length()
+}
+
+fn tab_drag_cancel_live() -> Bool {
   match tab_drag_live.v {
     Some(cancel) => {
       tab_drag_live.v = None
@@ -1085,6 +1237,14 @@ pub fn shell_tab_drag_cancel() -> Bool {
     }
     None => false
   }
+}
+
+///| Calls off the sidebar tab drag in progress (the tab eases home, its let go does nothing); false when none.
+pub fn shell_tab_drag_cancel() -> Bool {
+  for dr in tab_drags.v {
+    dr.landed()
+  }
+  tab_drag_cancel_live()
 }
 
 fn sidebar_key_has_tab(k : String, tid : String) -> Bool {
@@ -1269,17 +1429,27 @@ fn TabDrag::current_shift_of(self : TabDrag, v : view::View) -> Double {
   0.0
 }
 
-fn TabDrag::rebase_shifts_for_commit(self : TabDrag) -> Map[String, Bool] {
+fn TabDrag::rebase_shifts_for_commit(self : TabDrag, next_targets : Map[String, Double], final_commit : Bool) -> Map[String, Bool] {
   let rebased_ids : Map[String, Bool] = Map::new()
   let rems : Map[String, Double] = Map::new()
   let prev = self.shift_targets.v
+  let union : Map[String, Bool] = Map::new()
   for k in prev.keys() {
-    if prev.get(k) is Some(committed_dy) && committed_dy.abs() > 0.001 {
+    union.set(k, true)
+  }
+  for k in next_targets.keys() {
+    union.set(k, true)
+  }
+  for k in union.keys() {
+    let old_dy = prev.get(k).unwrap_or(0.0)
+    let new_dy = next_targets.get(k).unwrap_or(0.0)
+    let committed_dy = old_dy - new_dy
+    if old_dy.abs() > 0.001 || new_dy.abs() > 0.001 {
       sidebar_mark_key_tab_ids(k, rebased_ids)
-      if self.shift_getters.get(k) is Some(get_cur) {
+      if committed_dy.abs() > 0.001 && self.shift_getters.get(k) is Some(get_cur) {
         let cur = get_cur()
         let rem = cur - committed_dy
-        if rem.abs() >= 0.05 {
+        if (rem - new_dy).abs() >= 0.05 {
           rems.set(k, rem)
           // If a shifted split pair row is about to unsplit into a lone row, let its surviving tab inherit `rem`.
           if k.starts_with("sp:") || k.starts_with("fsp:") {
@@ -1294,44 +1464,48 @@ fn TabDrag::rebase_shifts_for_commit(self : TabDrag) -> Map[String, Bool] {
         }
       }
       if self.shift_rebasers.get(k) is Some(rb) {
-        rb(committed_dy)
+        rb(committed_dy, new_dy)
       }
     }
   }
-  // Snap any residual returning drag_shift on rows outside `prev` so `shell_tab_rows_settle`'s
-  // FLIP animation (`home`) owns the single unified curve from their measured visual `y0` to `y1`.
-  // A Split View pairing leaves these rows where they are laid out: one still shifted (made way for a reorder
-  // aimed before the pointer lingered into a pair) glides its shift home on the live-reorder curve instead, and
-  // the FLIP leaves it be (it never jumps to its place and back).
-  let pair = if ui::reduced_motion() { None } else { self.glide_rest.v }
-  self.glide_rest.v = None
-  for k in self.shifters.keys() {
-    if prev.get(k) is None {
-      let cur = match self.shift_getters.get(k) {
-        Some(get_cur) => get_cur()
-        None => 0.0
-      }
-      // (the pair's own rows settle by its card: `TabSplitSettle`)
-      let glide = match pair {
-        Some((a, b)) => !sidebar_key_has_tab(k, a) && !sidebar_key_has_tab(k, b)
-        None => false
-      }
-      match self.shift_rebasers.get(k) {
-        Some(rb) if glide && cur.abs() >= 0.05 => {
-          sidebar_mark_key_tab_ids(k, rebased_ids)
-          rb(0.0)
+  if final_commit {
+    // Snap any residual returning drag_shift on rows outside `union` so `shell_tab_rows_settle`'s
+    // FLIP animation (`home`) owns the single unified curve from their measured visual `y0` to `y1`.
+    // A Split View pairing leaves these rows where they are laid out: one still shifted (made way for a reorder
+    // aimed before the pointer lingered into a pair) glides its shift home on the live-reorder curve instead, and
+    // the FLIP leaves it be (it never jumps to its place and back).
+    let pair = if ui::reduced_motion() { None } else { self.glide_rest.v }
+    self.glide_rest.v = None
+    for k in self.shifters.keys() {
+      if union.get(k) is None {
+        let cur = match self.shift_getters.get(k) {
+          Some(get_cur) => get_cur()
+          None => 0.0
         }
-        _ =>
-          if self.shifters.get(k) is Some(sh) {
-            sh(0.0, true)
+        // (the pair's own rows settle by its card: `TabSplitSettle`)
+        let glide = match pair {
+          Some((a, b)) => !sidebar_key_has_tab(k, a) && !sidebar_key_has_tab(k, b)
+          None => false
+        }
+        match self.shift_rebasers.get(k) {
+          Some(rb) if glide && cur.abs() >= 0.05 => {
+            sidebar_mark_key_tab_ids(k, rebased_ids)
+            rb(0.0, 0.0)
           }
+          _ =>
+            if self.shifters.get(k) is Some(sh) {
+              sh(0.0, true)
+            }
+        }
       }
     }
+    self.shift_aim.v = ("", "")
+    self.pending_commit.v = false
+    self.pending_target.v = None
+    self.commit_gen.v += 1
   }
   self.commit_rem.v = rems
-  self.shift_targets.v = Map::new()
-  self.shift_aim.v = ("", "")
-  self.pending_commit.v = false
+  self.shift_targets.v = next_targets
   rebased_ids
 }
 
@@ -1398,12 +1572,43 @@ fn TabDrag::shift_plan(self : TabDrag, model : ShellModel, hid : String, c : Str
   (keys, src_idx, dst_idx)
 }
 
+fn TabDrag::compute_between_shifts(self : TabDrag, model : ShellModel, hid : String, c : String, b : String) -> Map[String, Double] {
+  let next : Map[String, Double] = Map::new()
+  let (keys, src_idx, dst_idx) = self.shift_plan(model, hid, c, b)
+  let h = if self.held_h.v > 0.0 { self.held_h.v } else { SHELL_ROW_SLOT_H }
+  if dst_idx >= 0 {
+    if src_idx >= 0 {
+      if dst_idx < src_idx {
+        let mut i = dst_idx
+        while i < src_idx {
+          next.set(keys[i], h)
+          i += 1
+        }
+      } else if dst_idx > src_idx + 1 {
+        let mut i = src_idx + 1
+        while i < dst_idx {
+          next.set(keys[i], -h)
+          i += 1
+        }
+      }
+    } else {
+      // Source has no vacated slot in the list (e.g. Split View half dragged out): insert a slot at `dst_idx`.
+      let mut i = dst_idx
+      while i < keys.length() {
+        next.set(keys[i], h)
+        i += 1
+      }
+    }
+  }
+  next
+}
+
 fn TabDrag::sync_live_shifts(self : TabDrag, model : ShellModel, hid : String, c : String, b : String) -> Unit {
   if hid != "" && self.shift_aim.v == (c, b) {
     return
   }
   self.shift_aim.v = (c, b)
-  let next : Map[String, Double] = Map::new()
+  let mut next : Map[String, Double] = Map::new()
   let between = hid != "" && (c == proto::TAB_DROP_PINNED || c == proto::TAB_DROP_TODAY)
   if hid != "" && (c == TAB_DROP_SPLIT_LEFT || c == TAB_DROP_SPLIT_RIGHT) {
     // A Split View preview lays the rows out as the pairing will: the held row's own place closed (the rows after it
@@ -1420,37 +1625,12 @@ fn TabDrag::sync_live_shifts(self : TabDrag, model : ShellModel, hid : String, c
       }
     }
   } else if between {
-    let (keys, src_idx, dst_idx) = self.shift_plan(model, hid, c, b)
-    let h = if self.held_h.v > 0.0 { self.held_h.v } else { SHELL_ROW_SLOT_H }
-    if dst_idx >= 0 {
-      if src_idx >= 0 {
-        if dst_idx < src_idx {
-          let mut i = dst_idx
-          while i < src_idx {
-            next.set(keys[i], h)
-            i += 1
-          }
-        } else if dst_idx > src_idx + 1 {
-          let mut i = src_idx + 1
-          while i < dst_idx {
-            next.set(keys[i], -h)
-            i += 1
-          }
-        }
-      } else {
-        // Source has no vacated slot in the list (e.g. Split View half dragged out): insert a slot at `dst_idx`.
-        let mut i = dst_idx
-        while i < keys.length() {
-          next.set(keys[i], h)
-          i += 1
-        }
-      }
-    }
+    next = self.compute_between_shifts(model, hid, c, b)
   }
   self.apply_shift_targets(next, instant=false)
 }
 
-fn TabDrag::clear(self : TabDrag, landing~ : String = "", keep_held~ : Bool = false, keep_shifts~ : Bool = false, arm_landing~ : Bool = true) -> Unit {
+fn TabDrag::clear(self : TabDrag, landing~ : String = "", keep_held~ : Bool = false, keep_shifts~ : Bool = false, keep_ghost~ : Bool = false, arm_landing~ : Bool = true) -> Unit {
   tab_drag_live.v = None
   self.split_disarm()
   self.reorder_aim.v = ("", "")
@@ -1458,8 +1638,8 @@ fn TabDrag::clear(self : TabDrag, landing~ : String = "", keep_held~ : Bool = fa
     self.clear_shifts(instant=false)
   }
   signals::start_batch()
-  // (a tab landing keeps its copy shown and its place empty till the copy is there)
-  if landing == "" {
+  // (a tab landing or awaiting an async commit keeps its copy shown and its place empty till the copy lands)
+  if landing == "" && !keep_ghost {
     self.ghost_on.set(false)
     self.ghost_free.v = false
     if !keep_held {
@@ -1480,7 +1660,7 @@ fn TabDrag::clear(self : TabDrag, landing~ : String = "", keep_held~ : Bool = fa
 
 ///| The landing copy is on its place: the tab is drawn there again.
 fn TabDrag::landed(self : TabDrag) -> Unit {
-  if self.landing.untracked() == "" {
+  if self.landing.untracked() == "" && self.pending_land.v == "" && !self.pending_commit.v {
     return
   }
   // (cut short: the rows it moved are on their places at once, and none starts easing after)
@@ -1489,6 +1669,13 @@ fn TabDrag::landed(self : TabDrag) -> Unit {
   }
   self.settled_now.v = []
   self.settle_gen.v += 1
+  self.commit_rem.v = Map::new()
+  self.commit_gen.v += 1
+  self.pending_land.v = ""
+  self.pending_target.v = None
+  if self.pending_commit.v {
+    self.clear_shifts(instant=true)
+  }
   signals::start_batch()
   self.landing.set("")
   self.landing_armed.set(false)
@@ -2587,9 +2774,6 @@ fn tab_drag_drop(dr : TabDrag, model : ShellModel, emit : (ShellIntent) -> Unit,
   let lands = id != "" && !tab_drop_on_tab(c) && dr.ghost_on.untracked() && !ui::reduced_motion()
   let will_pair = id != "" && (c == TAB_DROP_SPLIT_LEFT || c == TAB_DROP_SPLIT_RIGHT)
   let will_move = id != "" && c != "" && !tab_drop_on_tab(c) && !tab_drag_same_place(model, id, c, b)
-  // (the held tab stays held while what it was let go for is told: the rows that make way never count it, its own
-  // place is never where a row eases from)
-  dr.clear(landing=if lands { id } else { "" }, keep_held=true, keep_shifts=will_move || will_pair, arm_landing=!will_move)
   // For a split-pair commit, seed `shift_targets` with the exact committed layout delta (`-held_h`) for every
   // list row below the removed held row so `rebase_shifts_for_commit()` synchronously absorbs their Frame-0
   // shift on the exact same `tab_drag_shift_spec()` wavefront as the paired row's `row_dy` (0 jump, 0 words_over, 0 gaps_steady).
@@ -2623,8 +2807,18 @@ fn tab_drag_drop(dr : TabDrag, model : ShellModel, emit : (ShellIntent) -> Unit,
   }
   let holds_shifts = (will_move || will_pair) && !ui::reduced_motion() &&
     (dr.shift_targets.v.length() > 0 || (will_pair && had_live_shifts))
+  // (the held tab stays held while what it was let go for is told: the rows that make way never count it, its own
+  // place is never where a row eases from. When shifts are held for a commit, defer landing until the commit lands
+  // or the fail-open timeout fires so an async cross-container snapshot never snaps shifted rows back mid-flight.)
+  if holds_shifts && lands {
+    dr.pending_land.v = id
+    dr.clear(landing="", keep_held=true, keep_shifts=true, keep_ghost=true, arm_landing=false)
+  } else {
+    dr.clear(landing=if lands { id } else { "" }, keep_held=true, keep_shifts=will_move || will_pair, arm_landing=!will_move)
+  }
   if holds_shifts {
     dr.pending_commit.v = true
+    dr.pending_target.v = Some((id, c, b, will_pair))
   }
   // (a pairing leaves every row it does not move where it is laid out: one still shifted glides home)
   dr.glide_rest.v = if will_pair { Some((id, b)) } else { None }
@@ -2644,17 +2838,39 @@ fn tab_drag_drop(dr : TabDrag, model : ShellModel, emit : (ShellIntent) -> Unit,
     dr.glide_rest.v = None
   }
   if dr.shift_targets.v.length() > 0 || (holds_shifts && dr.pending_commit.v) {
-    if holds_shifts {
+    if holds_shifts && dr.pending_commit.v {
       // Cross-container move or split-pair commit awaits an async host snapshot;
-      // hold live shifts across release so rows do not snap back before the snapshot arrives, with a fail-open timeout.
-      dr.pending_commit.v = true
-      let gen = dr.settle_gen.v
+      // hold live shifts and deferred landing across release so rows do not snap back before the snapshot arrives,
+      // with a fail-open 250ms timeout that glides rows home (105ms) and flies the ghost back (135ms) with zero overlap.
+      dr.commit_gen.v += 1
+      let cgen = dr.commit_gen.v
       if dr.sb_box.v is Some(sb) && sb.alive() {
         let _ = sb.at_moment(sb.cause_at() + 250.0, fn() {
-          if dr.settle_gen.v == gen && dr.pending_commit.v {
+          if dr.commit_gen.v == cgen && dr.pending_commit.v {
+            let pid = dr.pending_land.v
+            dr.pending_land.v = ""
+            dr.pending_target.v = None
             dr.clear_shifts(instant=false)
+            if pid != "" && dr.ghost_on.untracked() {
+              signals::start_batch()
+              dr.landing.set(pid)
+              dr.landing_armed.set(true)
+              dr.cancel_returning.set(true)
+              signals::end_batch_in_turn()
+            } else if pid != "" {
+              dr.held_keyed.set([])
+            }
           }
         })
+      } else {
+        dr.pending_land.v = ""
+        dr.pending_target.v = None
+        dr.clear_shifts(instant=true)
+        signals::start_batch()
+        dr.ghost_on.set(false)
+        dr.ghost_free.v = false
+        dr.held_keyed.set([])
+        signals::end_batch_in_turn()
       }
     } else {
       dr.clear_shifts(instant=false)
@@ -3067,7 +3283,7 @@ fn build_tab_row_by(
       let (_, hy) = home_from.v
       home_from.v = (SP_0, dy + hy * home.shown(slot))
       home.put(1.0)
-      shell_go(home, slot, 0.0, MO_SETTLE_MS, ease=shell_ease())
+      shell_go(home, slot, 0.0, MO_SETTLE_MS, ease=shell_ease_out())
       dr.settled_now.v.push(fn() { home.put(0.0) })
     }
     let sync_row_id = fn(next_id : String) -> Unit {
@@ -4424,7 +4640,7 @@ fn build_split_tab_row_by(
       let settle = fn(dy : Double) -> Unit {
         settle_dy.v = dy + settle_dy.v * settle_way.shown(slot)
         settle_way.put(1.0)
-        shell_go(settle_way, slot, 0.0, MO_SETTLE_MS, ease=shell_ease())
+        shell_go(settle_way, slot, 0.0, MO_SETTLE_MS, ease=shell_ease_out())
         dr.settled_now.v.push(fn() { settle_way.put(0.0) })
       }
       if nl != "" {
@@ -4844,7 +5060,7 @@ fn build_tab_drag_ghost(sb : view::View, model : ShellModel, dr : TabDrag) -> Un
               }
             })
             land.put(0.0)
-            land.go(g, 1.0, shell_spec(MO_LAND_MS, ease=shell_ease()))
+            land.go(g, 1.0, shell_spec(MO_LAND_MS, ease=shell_ease_out()))
             let _ = g.at_moment(g.cause_at() + MO_LAND_MS, fn() {
               dr.ended_at.v = g.cause_at()
               dr.landed()
@@ -5027,12 +5243,11 @@ fn build_tab_drag_ghost(sb : view::View, model : ShellModel, dr : TabDrag) -> Un
   })
 }
 
-///| How long a tab let go between rows takes to land on its place (ms): Arc's drop, a quick ease out.
-let MO_LAND_MS : Double = 200.0
+///| How long a tab let go between rows takes to land on its place (ms): crisp strong ease-out, zero release hesitation.
+let MO_LAND_MS : Double = 135.0
 
-///| How long the rows a drop moves take to reach their places (ms): done before the landing copy gives way to its row
-///| (its last moments), so no row's words are ever seen under it.
-let MO_SETTLE_MS : Double = 200.0
+///| How long the rows a drop moves take to reach their places (ms): in crisp unison with MO_LAND_MS.
+let MO_SETTLE_MS : Double = 135.0
 
 ///| Where tab `id` lands (window terms: x, y, width, height, and the leading inset and gap of what it lands in): its
 ///| half, in the Split View card it is in, or its row's wash; None when it is not laid out in sight (a folded folder,
@@ -5457,6 +5672,7 @@ fn build_sidebar_contents(
   cover_slot~ : Option[(view::View) -> Unit] = None,
   swipe~ : Option[ShellSpaceSwipe] = None,
   body_veil~ : Option[() -> (Double, Double)] = None,
+  window_id~ : () -> String = fn() { "" },
 ) -> Unit {
   // Tab drag state shared by every row of this sidebar. `edge`: the room between the window edge and the rows
   // that still takes their presses (the docked sidebar's inset; 0 in the drawer).
@@ -5469,6 +5685,7 @@ fn build_sidebar_contents(
   )
   sidebar_rows.provide_is(sb, dr)
   dr.sb_box.v = Some(sb)
+  dr.window_id.v = window_id
   let live : Array[TabDrag] = []
   for d in tab_drags.v {
     if d.sb_box.v is Some(v) && v.alive() {
@@ -5479,7 +5696,30 @@ fn build_sidebar_contents(
   tab_drags.v = live
   let _ = sb.owns(fn() {
     tab_drag_ext_cancel(dr, emit)
+    dr.commit_gen.v += 1
+    dr.settle_gen.v += 1
+    dr.pending_commit.v = false
+    dr.pending_land.v = ""
+    dr.pending_target.v = None
+    dr.list_keys_now.v = fn() { [] }
+    dr.tab_exists.v = fn(_) { false }
+    dr.window_id.v = fn() { "" }
+    dr.eval_pending.v = fn(_, _, _, _, _) { (1, Map::new()) }
     dr.settled_now.v = []
+    dr.commit_rem.v = Map::new()
+    dr.shift_targets.v = Map::new()
+    dr.sb_box.v = None
+    dr.list_vp.v = None
+    dr.list_scroll.v = None
+    dr.favs.v = None
+    dr.divider.v = None
+    dr.shifters.clear()
+    dr.shift_rebasers.clear()
+    dr.shift_getters.clear()
+    dr.key_hosts.clear()
+    dr.rows.clear()
+    dr.washes.clear()
+    dr.settlers.clear()
     let keep : Array[TabDrag] = []
     for d in tab_drags.v {
       if !physical_equal(d, dr) {
@@ -6089,6 +6329,39 @@ fn build_sidebar_contents(
     let sidebar_list_keys = fn() -> Array[String] {
       sidebar_list_keys_of(model, pinned_folded.get(), dr.id.get() != "", active_child.get())
     }
+    // Capture `folded_ref` directly (never `dr`) so `list_keys_now`, `tab_exists`, and `eval_pending` form zero RC cycles.
+    let folded_ref = dr.folded
+    dr.list_keys_now.v = fn() -> Array[String] {
+      signals::untracked(fn() {
+        sidebar_list_keys_of(model, folded_ref.v, true, active_child.get())
+      })
+    }
+    dr.tab_exists.v = fn(tid : String) -> Bool {
+      signals::untracked(fn() { (model.tab_by_id)(tid) is Some(_) })
+    }
+    dr.eval_pending.v = fn(d : TabDrag, id : String, c : String, b : String, is_pair : Bool) -> (Int, Map[String, Double]) {
+      signals::untracked(fn() {
+        if (model.tab_by_id)(id) is None {
+          return (2, Map::new())
+        }
+        if is_pair {
+          if (model.tab_by_id)(b) is None {
+            return (3, Map::new())
+          }
+          if sidebar_split_partner(model, id) == b {
+            return (1, Map::new())
+          }
+          return (0, d.shift_targets.v)
+        }
+        if b != "" && (model.tab_by_id)(b) is None {
+          return (3, Map::new())
+        }
+        if tab_drag_same_place(model, id, c, b) {
+          return (1, Map::new())
+        }
+        (0, d.compute_between_shifts(model, id, c, b))
+      })
+    }
     scroll_host.reacts(fn() { pinned_folded.get() }, fn(f : Bool) -> Unit { dr.folded.v = f }, at_start=true)
     // The selection keeps only the tabs drawn as the list changes (`shell_selectable_order`): a tab closed, moved to
     // another Space or Profile, or folded away leaves it at once. Followed only while something is selected.
@@ -6162,7 +6435,7 @@ fn build_sidebar_contents(
       tab_drag_ext_cancel(dr, emit)
       if dr.id.untracked() != "" {
         dr.cancelled.v = true
-        let _ = shell_tab_drag_cancel()
+        let _ = tab_drag_cancel_live()
         dr.clear()
       }
     }
@@ -6268,15 +6541,17 @@ fn build_sidebar_contents(
           }
         }
       }
-      let row_rebaser = fn(committed : Double) -> Unit {
+      let row_rebaser = fn(committed : Double, next_target : Double) -> Unit {
         let at = row_host.cause_at()
         let cur = signals::untracked(fn() { row_drag_shift.shown(row_host) })
         let rem = cur - committed
-        if ui::reduced_motion() || (rem.abs() < 0.05 && !row_drag_shift.goes_at(at)) {
-          row_drag_shift.put(0.0)
+        if ui::reduced_motion() || ((rem - next_target).abs() < 0.05 && !row_drag_shift.goes_at(at)) {
+          row_drag_shift.put(next_target)
         } else {
-          row_drag_shift.put_at(row_host, rem, 0.0, tab_drag_shift_spec(), at)
-          dr.settled_now.v.push(fn() { row_drag_shift.put(0.0) })
+          row_drag_shift.put_at(row_host, rem, next_target, tab_drag_shift_spec(), at)
+          if next_target == 0.0 {
+            dr.settled_now.v.push(fn() { row_drag_shift.put(0.0) })
+          }
         }
       }
       let row_shift_get = fn() -> Double { signals::untracked(fn() { row_drag_shift.shown(row_host) }) }
@@ -6682,8 +6957,8 @@ fn build_sidebar_contents(
         // (a tab opening or closing, told as a transition (SidebarStore::apply_snapshot): its row's way the list's,
         // as Zen's, drawn whole over the room it opens or closes)
         uncut=fn(k) { let s = sidebar_row_shape(k); s == 0 || s == 6 },
-        comes_way=fn(k) { let s = sidebar_row_shape(k); if s == 0 || s == 6 { Some((TAB_OPEN_MS, tab_way_ease)) } else { None } },
-        goes_way=fn(k) { let s = sidebar_row_shape(k); if s == 0 || s == 6 { Some((TAB_CLOSE_MS, tab_way_ease)) } else { None } },
+        comes_way=fn(k) { let s = sidebar_row_shape(k); if s == 0 || s == 6 { Some((TAB_OPEN_MS, tab_open_ease)) } else { None } },
+        goes_way=fn(k) { let s = sidebar_row_shape(k); if s == 0 || s == 6 { Some((TAB_CLOSE_MS, tab_close_ease)) } else { None } },
         shape=sidebar_row_shape,
         reuses=sidebar_row_reuses,
         est=SHELL_ROW_SLOT_H,
@@ -7366,6 +7641,7 @@ pub fn build_embedded_sidebar(
   cover~ : Option[ShellCover] = None,
   on_frame_theme~ : Option[(String) -> Unit] = None,
   body_veil~ : Option[() -> (Double, Double)] = None,
+  window_id~ : () -> String = fn() { "" },
 ) -> Unit {
   // Desktop mouse drags never scroll containers (so vertical tab drags cannot hijack the sidebar list);
   // wheel/trackpad and touch finger drags continue to scroll normally.
@@ -7648,6 +7924,7 @@ pub fn build_embedded_sidebar(
           windows_flyout=windows_flyout,
           covered=covered,
           body_veil=body_veil,
+          window_id=window_id,
           // (the cover reaches out over the sidebar's own edges, from its top row down to its foot)
           cover_slot=match cover {
             Some(c) => Some(fn(outer : view::View) -> Unit {

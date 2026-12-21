@@ -396,10 +396,10 @@ fn build_peek_rail_button(
       fill_to.v = to
       fill_set.v = true
       fill_way.put(0.0)
-      fill_way.go(b, 1.0, shell_spec(120.0, ease=shell_ease()))
+      fill_way.go(b, 1.0, shell_spec(100.0, ease=shell_ease()))
     }, at_start=true)
     b.reacts(fn() { peek_rail_scale(flags()) }, fn(to : Double) -> Unit {
-      size_way.go(b, to, shell_spec(120.0, ease=shell_ease()))
+      size_way.go(b, to, shell_spec(90.0, ease=shell_ease_out()))
     }, at_start=true)
     let _ = b.scale(view::Live::By(fn() {
       if ui::reduced_motion() { 1.0 } else { size_way.shown(b) }
@@ -507,7 +507,7 @@ fn build_peek_header_button(
       fill_to.v = to
       fill_set.v = true
       fill_way.put(0.0)
-      fill_way.go(b, 1.0, shell_spec(120.0, ease=shell_ease()))
+      fill_way.go(b, 1.0, shell_spec(100.0, ease=shell_ease()))
     }, at_start=true)
     let _ = b.box(fn(g : view::View) -> Unit {
       let _ = g

@@ -58,6 +58,7 @@ let LITTLE_ZAN_BACK_FADE_MS : Double = 160.0
 ///| Beside the window's own controls (macOS's traffic lights) Back is pulled toward them: its face is empty at rest,
 ///| so its glyph would otherwise stand a face's padding further from them than the Profile capsule does.
 let LITTLE_ZAN_BACK_PULL : Double = 12.0
+// Phase-locked to Invar's View::show(along_row=true) 200ms ease transition so the Profile capsule never dips left before moving right.
 let LITTLE_ZAN_BACK_PULL_MS : Double = 200.0
 
 ///| Windows' window buttons, drawn by the bar itself where the host gives it the top of the window (`winCaptionButtons`):

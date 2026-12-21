@@ -374,7 +374,7 @@ fn rail_folder_tile(
     fn(_e) -> Unit { emit(ShellIntent::ToggleFolder(fid)) },
     fn(tile : view::View, btn : headless::Button) -> Unit {
       let hover_t = shell_fade_asym(tile, fn() { btn.hovered() || btn.pressed() })
-      let open_t = shell_fade(tile, open, duration_ms=300.0)
+      let open_t = shell_fade(tile, open, duration_ms=150.0)
       let _ = tile
       .width(view::Live::Is(Some(SHELL_RAIL_TILE_W)))
       .height(view::Live::Is(Some(SHELL_RAIL_TILE_H)))
