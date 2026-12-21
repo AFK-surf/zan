@@ -121,7 +121,11 @@ bool DismissLittleZan(views::Widget*, base::RepeatingClosure done);
 #elif BUILDFLAG(IS_WIN)
 #include <windows.h>
 
+#include "base/scoped_observation.h"
 #include "chrome/browser/ui/zan/zan_vsync_pump.h"
+#include "content/public/browser/gpu_data_manager.h"
+#include "content/public/browser/gpu_data_manager_observer.h"
+#include "ui/aura/window.h"
 #include "ui/views/widget/desktop_aura/desktop_native_widget_aura.h"
 #include "ui/views/widget/desktop_aura/desktop_window_tree_host_win.h"
 #include "ui/views/win/hwnd_util.h"
@@ -152,9 +156,43 @@ constexpr int kCommand =
 #if BUILDFLAG(IS_WIN)
 // Chromium's extended client frame with the whole top row the bar's: the bar
 // draws the window's buttons (winCaptionButtons), DWM only a 1 px top frame.
-class LittleZanFrame final : public views::DesktopWindowTreeHostWin {
+class LittleZanFrame final : public views::DesktopWindowTreeHostWin,
+                             public content::GpuDataManagerObserver {
  public:
   using DesktopWindowTreeHostWin::DesktopWindowTreeHostWin;
+
+  void WatchBackdrop(base::RepeatingClosure refresh) {
+    refresh_backdrop_ = std::move(refresh);
+    gpu_observation_.Observe(content::GpuDataManager::GetInstance());
+    RefreshBackdrop();
+  }
+  void OnGpuInfoUpdate() override { RefreshBackdrop(); }
+
+  void SetBackgroundColor(SkColor color) override {
+    // Chromium writes the system dark mode here, after the view theme change.
+    DesktopWindowTreeHostWin::SetBackgroundColor(color);
+    RefreshBackdrop();
+  }
+  void PostHandleMSG(UINT message, WPARAM w_param, LPARAM l_param) override {
+    DesktopWindowTreeHostWin::PostHandleMSG(message, w_param, l_param);
+    if (message == WM_SETTINGCHANGE || message == WM_DWMCOMPOSITIONCHANGED) {
+      RefreshBackdrop();
+    }
+  }
+  void SetFullscreen(bool fullscreen, int64_t target_display_id) override {
+    auto refresh = refresh_backdrop_;
+    DesktopWindowTreeHostWin::SetFullscreen(fullscreen, target_display_id);
+    if (refresh) {
+      refresh.Run();
+    }
+  }
+  void HandleDestroying() override {
+    gpu_observation_.Reset();
+    refresh_backdrop_.Reset();
+    DetachStandaloneWindowBackdropWin(GetHWND());
+    DesktopWindowTreeHostWin::HandleDestroying();
+  }
+
   bool GetClientAreaInsets(gfx::Insets* insets, int border) const override {
     *insets =
         gfx::Insets::TLBR(IsMaximized() ? border : 0, border, border, border);
@@ -174,6 +212,17 @@ class LittleZanFrame final : public views::DesktopWindowTreeHostWin {
                ? HTCAPTION
                : DesktopWindowTreeHostWin::GetNonClientComponent(point);
   }
+
+ private:
+  void RefreshBackdrop() {
+    if (refresh_backdrop_) {
+      refresh_backdrop_.Run();
+    }
+  }
+
+  base::RepeatingClosure refresh_backdrop_;
+  base::ScopedObservation<content::GpuDataManager, content::GpuDataManagerObserver>
+      gpu_observation_{this};
 };
 #endif
 
@@ -264,7 +313,8 @@ class LittleZan final : public views::WidgetDelegate,
 #elif BUILDFLAG(IS_WIN)
     auto* native = new views::DesktopNativeWidgetAura(widget_.get());
     params.native_widget = native;
-    params.desktop_window_tree_host = new LittleZanFrame(widget_.get(), native);
+    auto* host = new LittleZanFrame(widget_.get(), native);
+    params.desktop_window_tree_host = host;
 #endif
     widget_->Init(std::move(params));
 #if BUILDFLAG(IS_MAC)
@@ -276,6 +326,9 @@ class LittleZan final : public views::WidgetDelegate,
       }
       bar_->layer()->SetFillsBoundsOpaquely(false);
     }
+#elif BUILDFLAG(IS_WIN)
+    host->WatchBackdrop(
+        base::BindRepeating(&LittleZan::ApplyFrame, weak_.GetWeakPtr()));
 #endif
     widget_->CenterWindow(gfx::Size(1080, 760));
     contents_->SetDelegate(this);
@@ -686,7 +739,21 @@ class LittleZan final : public views::WidgetDelegate,
 
   void ApplyFrame() {
     auto* root = GetContentsView();
-    root->SetBackground(CreateZanFrameThemeBackground(frame_));
+    auto frame = frame_;
+#if BUILDFLAG(IS_WIN)
+    const bool before = window_translucent_;
+    if (widget_) {
+      window_translucent_ =
+          SyncStandaloneWindowBackdropWin(widget_.get(), profile_, frame.dark);
+      // Aura already makes the native frame and compositor transparent, but
+      // assumes the content repaints every pixel, even after fullscreen.
+      widget_->GetNativeWindow()->SetFillsBoundsCompletely(!window_translucent_);
+    }
+    frame.alpha = LittleZanFrameAlpha(window_translucent_, frame.translucent,
+                                     frame.alpha);
+    frame.translucent = window_translucent_;
+#endif
+    root->SetBackground(CreateZanFrameThemeBackground(frame));
     root->SchedulePaint();
 #if BUILDFLAG(IS_MAC)
     if (widget_) {
@@ -696,6 +763,11 @@ class LittleZan final : public views::WidgetDelegate,
 #endif
     backing_->layer()->AsSolidColor()->SetColor(SkColor4f::FromColor(
         frame_.dark ? SkColorSetRGB(0x1B, 0x1D, 0x1F) : SK_ColorWHITE));
+#if BUILDFLAG(IS_WIN)
+    if (before != window_translucent_) {
+      Push();
+    }
+#endif
   }
 
   void Push() {

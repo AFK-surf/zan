@@ -8,6 +8,11 @@
 #include "chrome/browser/ui/zan/zan_little_zan_policy.h"
 
 int main() {
+  static_assert(zan::LittleZanFrameAlpha(true, false, 1.0) == 0.0);
+  static_assert(zan::LittleZanFrameAlpha(true, true, 0.45) == 0.45);
+  static_assert(zan::LittleZanFrameAlpha(false, true, 0.45) == 1.0);
+  static_assert(zan::LittleZanFrameAlpha(false, false, 1.0) == 1.0);
+
   using zan::AllowLittleZan;
   using zan::LittleZanSource;
   using zan::LittleZanSpaceMatches;

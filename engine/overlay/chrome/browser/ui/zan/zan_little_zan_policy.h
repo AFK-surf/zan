@@ -18,6 +18,15 @@ inline constexpr int kLittleZanCommandId = 50114;
 // none of it DWM's: DWM keeps a 1 px top frame alone (Windows 11's corners,
 // shadow and top edge), never a caption to draw buttons in or hit-test them.
 inline constexpr int kLittleZanDwmTopInset = 1;
+
+// LastFrame and in-flight bar replies can describe the previous backdrop.
+// Leave Acrylic clear until the bar supplies this Space's tint alpha.
+constexpr double LittleZanFrameAlpha(bool window_translucent,
+                                     bool bar_translucent,
+                                     double bar_alpha) {
+  return !window_translucent ? 1.0 : bar_translucent ? bar_alpha : 0.0;
+}
+
 // The narrowest a Windows Little Zan may be: its three 46 DIP window buttons
 // and, beside them, the Open in capsule.
 inline constexpr int kLittleZanMinWidth = 240;
