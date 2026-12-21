@@ -53,6 +53,23 @@ fn source_icon_b64(id : String) -> String {
   }
 }
 
+///| How much of `id`'s picture its mark takes up (the wider of its width and height, of the picture's side), and how
+/// far the mark's middle sits below the picture's (of the picture's side; above: less than 0). Measured from the
+/// pictures above where they are at least half opaque; one not known is taken to fill its picture.
+pub fn source_icon_body(id : String) -> (Double, Double) {
+  match id {
+    "arc" => (0.84375, -0.015625)
+    "brave" => (0.953125, 0.0)
+    "chrome-beta" => (0.9375, 0.0)
+    "chrome" | "chrome-canary" | "chromium" | "edge" | "librewolf" | "zen" => (0.90625, 0.0)
+    "dia" | "safari" | "vivaldi" => (0.84375, 0.0)
+    "firefox" => (0.90625, -0.015625)
+    "floorp" => (0.921875, 0.0)
+    "opera" => (0.875, -0.015625)
+    _ => (1.0, 0.0)
+  }
+}
+
 pub fn source_icon_has(id : String) -> Bool {
   source_icon_b64(id) != ""
 }

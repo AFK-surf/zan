@@ -153,6 +153,14 @@ pub struct ArcImport {
   pub sources : Array[ImportSource]
   pub picked_source_id : String
   pub picked_profile_id : String
+  ///| Every source ticked on `ARC_STEP_SOURCE` (`picked_source_id` is the first of them), and those still to come
+  ///| after the one in hand: each gets its own steps, in turn.
+  pub picked_sources : Array[String]
+  pub queue : Array[String]
+  ///| The sources set out on (in turn), and of them those brought over and those passed by.
+  pub plan : Array[String]
+  pub brought : Array[String]
+  pub passed : Array[String]
 }
 
 let arc_none : ArcCounts = ArcCounts::{ spaces: 0, pinned: 0, favorites: 0, archived: 0, bookmarks: 0, settings: 0, history: 0, open_tabs: 0, passwords: 0, addresses: 0, form_history: 0, cookies: 0, local_storage_sites: 0, indexed_db_sites: 0, site_data_sites: 0, site_permissions: 0, boosts: 0, atc: 0, engines: 0 }
@@ -170,7 +178,7 @@ pub fn arc_import_idle() -> ArcImport {
     ext_data_skipped: 0, ext_data_failed: 0, ext_data_limit_reached: false,
     open_tabs_available: false, open_tabs_error: "", open_tabs_truncated: 0, made_default: 0,
     source_id: "arc", source_name: "Arc", source_family: "chromium", profile_id: "", profile_name: "", has_arc_data: true,
-    keychain_service: "Arc Safe Storage", sources: [], picked_source_id: "", picked_profile_id: "",
+    keychain_service: "Arc Safe Storage", sources: [], picked_source_id: "", picked_profile_id: "", picked_sources: [], queue: [], plan: [], brought: [], passed: [],
   }
 }
 
@@ -784,35 +792,93 @@ fn arc_put_away(store : SidebarStore) -> Unit {
   (store.invoke)("arcImportDismiss", "{}")
 }
 
+///| The sources ticked on `ARC_STEP_SOURCE`, in the order they are listed.
+fn arc_picked_sources(a : ArcImport) -> Array[String] {
+  let picked = if a.picked_sources.length() > 0 { a.picked_sources } else if a.picked_source_id != "" { [a.picked_source_id] } else { [] }
+  let out : Array[String] = []
+  for s in a.sources { if picked.contains(s.id) { out.push(s.id) } }
+  out
+}
+
+///| One source's own steps begun: what it holds is looked for (`profile`: which of its profiles; "": its first), with
+/// `queue` still to come after it.
+fn arc_begin_source(store : SidebarStore, a : ArcImport, src : ImportSource, queue : Array[String], profile~ : String = "") -> Unit {
+  let prof_id = if src.has_arc_data { "" } else if profile != "" { profile }
+    else if src.profiles.length() > 0 { src.profiles[0].id } else { "Default" }
+  let mut prof_name = prof_id
+  for p in src.profiles { if p.id == prof_id { prof_name = p.name } }
+  if src.id == a.source_id && prof_id == a.profile_id && a.phase == ARC_FOUND {
+    store.arc_import.set(ArcImport::{ ..a, step: ARC_STEP_PICK, queue, })
+  } else if src.id == a.source_id && a.fda_required {
+    store.arc_import.set(ArcImport::{ ..a, step: ARC_STEP_FDA, queue, })
+  } else {
+    store.arc_off.set(["openTabs"])
+    arc_set(store, ArcImport::{
+      ..a, phase: ARC_SCANNING, step: ARC_STEP_PICK, error: "", fda_required: false, queue, extensions: [],
+      source_id: src.id, source_name: src.name, source_family: src.family, profile_id: prof_id, profile_name: prof_name,
+      picked_profile_id: prof_id, has_arc_data: src.has_arc_data, keychain_service: src.keychain_service,
+    }, "arcImportScan", json::to_string(ArcScanParams::{ source: src.id, profile: prof_id }))
+  }
+}
+
+///| Whether the choice of browsers can be gone back to from where the import stands: at one browser's own step, with
+/// nothing of it being read or brought over just then.
+pub fn arc_can_rechoose(a : ArcImport) -> Bool {
+  (a.step == ARC_STEP_PICK || a.step == ARC_STEP_FDA) && a.phase != ARC_SCANNING && a.phase != ARC_IMPORTING && arc_has_multiple_choices(a.sources)
+}
+
+///| Back to the choice of browsers, those set out on still ticked.
+pub fn arc_rechoose(store : SidebarStore) -> Unit {
+  let a = store.arc_import.get()
+  if !arc_can_rechoose(a) { return }
+  let ticked = if a.plan.length() > 0 { a.plan } else if a.picked_sources.length() > 0 { a.picked_sources } else { [a.source_id] }
+  store.arc_import.set(ArcImport::{ ..a, step: ARC_STEP_SOURCE, picked_source_id: ticked[0], picked_profile_id: "", picked_sources: ticked, queue: [], plan: [], brought: [], passed: [] })
+}
+
+///| `xs` with `x` in it.
+fn arc_with(xs : Array[String], x : String) -> Array[String] {
+  let out : Array[String] = []
+  for o in xs { out.push(o) }
+  if !out.contains(x) { out.push(x) }
+  out
+}
+
+///| One source is done with (brought over, or `skipped`: passed by): on to the next ticked one, or the last word.
+fn arc_after_source(store : SidebarStore, a0 : ArcImport, skipped~ : Bool = false) -> Unit {
+  let a = if a0.brought.contains(a0.source_id) || a0.passed.contains(a0.source_id) { a0 }
+    else if skipped { ArcImport::{ ..a0, passed: arc_with(a0.passed, a0.source_id) } }
+    else { ArcImport::{ ..a0, brought: arc_with(a0.brought, a0.source_id) } }
+  let rest : Array[String] = []
+  for i in 1..<a.queue.length() { rest.push(a.queue[i]) }
+  if a.queue.length() > 0 {
+    match arc_find_source(a.sources, a.queue[0]) {
+      Some(src) => { arc_begin_source(store, a, src, rest); return }
+      None => { arc_after_source(store, ArcImport::{ ..a, queue: rest, source_id: a.queue[0] }, skipped=true); return }
+    }
+  }
+  store.arc_import.set(ArcImport::{ ..a, step: ARC_STEP_DONE })
+}
+
 ///| The window's main button (and Return): on to the next step.
 pub fn arc_import_next(store : SidebarStore, close : () -> Unit) -> Unit {
   let a = store.arc_import.get()
   if a.step == ARC_STEP_SOURCE {
-    match arc_find_source(a.sources, a.picked_source_id) {
-      Some(src) => {
-        let prof_id = if src.has_arc_data { "" } else if a.picked_profile_id != "" { a.picked_profile_id }
-          else if src.profiles.length() > 0 { src.profiles[0].id } else { "Default" }
-        let mut prof_name = prof_id
-        for p in src.profiles { if p.id == prof_id { prof_name = p.name } }
-        if src.id == a.source_id && prof_id == a.profile_id && a.phase == ARC_FOUND {
-          store.arc_import.set(ArcImport::{ ..a, step: ARC_STEP_PICK })
-        } else if src.id == a.source_id && a.fda_required {
-          store.arc_import.set(ArcImport::{ ..a, step: ARC_STEP_FDA })
-        } else {
-          store.arc_off.set(["openTabs"])
-          arc_set(store, ArcImport::{
-            ..a, phase: ARC_SCANNING, step: ARC_STEP_PICK, error: "", fda_required: false,
-            source_id: src.id, source_name: src.name, source_family: src.family, profile_id: prof_id, profile_name: prof_name,
-            has_arc_data: src.has_arc_data, keychain_service: src.keychain_service,
-          }, "arcImportScan", json::to_string(ArcScanParams::{ source: src.id, profile: prof_id }))
-        }
-      }
+    let picks = arc_picked_sources(a)
+    if picks.length() == 0 { return }
+    let rest : Array[String] = []
+    for i in 1..<picks.length() { rest.push(picks[i]) }
+    match arc_find_source(a.sources, picks[0]) {
+      Some(src) => arc_begin_source(store, ArcImport::{ ..a, plan: picks, brought: [], passed: [] }, src, rest)
       None => ()
     }
   } else if a.step == ARC_STEP_PICK {
     if a.phase == ARC_FOUND && arc_any_on(store, a) {
       if arc_asks_keychain(store, a) { store.arc_import.set(ArcImport::{ ..a, step: ARC_STEP_KEYCHAIN }) } else { arc_run(store, false) }
-    } else if a.phase == ARC_MISSING { arc_import_pick(store) }
+    } else if a.phase == ARC_MISSING && a.has_arc_data { arc_import_pick(store) }
+    else if a.phase == ARC_MISSING {
+      // (another browser's data not found: looked for again, where it was)
+      arc_set(store, ArcImport::{ ..a, phase: ARC_SCANNING, error: "" }, "arcImportScan", json::to_string(ArcScanParams::{ source: a.source_id, profile: a.profile_id }))
+    }
     else if a.phase == ARC_IDLE { arc_import_open(store) }
   } else if a.step == ARC_STEP_FDA {
     (store.invoke)("arcImportOpenFullDiskAccess", "{}")
@@ -821,15 +887,17 @@ pub fn arc_import_next(store : SidebarStore, close : () -> Unit) -> Unit {
   } else if a.step == ARC_STEP_IMPORT && a.phase == ARC_DONE && arc_outcome(store, a) == 2 {
     arc_run(store, false)
   } else if a.step == ARC_STEP_IMPORT && a.phase == ARC_DONE {
-    store.arc_import.set(ArcImport::{ ..a, step: if a.extensions.length() > 0 { ARC_STEP_EXTENSIONS } else { ARC_STEP_DONE } })
+    if a.extensions.length() > 0 { store.arc_import.set(ArcImport::{ ..a, step: ARC_STEP_EXTENSIONS }) } else { arc_after_source(store, a) }
   } else if a.step == ARC_STEP_EXTENSIONS {
     let ids : Array[String] = []
     for e in a.extensions { if !store.arc_ext_off.peek(e.0) && ids.length() < 50 { ids.push(e.0) } }
     if ids.length() > 0 {
-      arc_set(store, ArcImport::{ ..a, step: ARC_STEP_DONE, ext_replied: false, ext_pending_count: ids.length(),
+      arc_set(store, ArcImport::{ ..a, step: ARC_STEP_DONE, brought: arc_with(a.brought, a.source_id), ext_replied: false, ext_pending_count: ids.length(),
         ext_queued: 0, ext_data_imported: 0, ext_data_skipped_installed: 0, ext_data_skipped_existing: 0,
         ext_data_skipped: 0, ext_data_failed: 0, ext_data_limit_reached: false,
         ext_data_error: "", ext_data_idb_error: "" }, "arcImportExtensions", json::to_string(ArcExtensionParams::{ ids, }))
+      // (more sources ticked: their steps come before the last word)
+      if a.queue.length() > 0 { arc_after_source(store, store.arc_import.get()) }
     }
   } else if a.step == ARC_STEP_DONE {
     arc_put_away(store)
@@ -1072,10 +1140,10 @@ fn arc_text(p : view::View, size : Double, s : () -> String, ink : (lg::SurfaceP
   let _ = <ui::Text in={p} size={size} weight={weight} lines={lines} wrap={lines != 1} color_by=>{ink(lg::surface_in(p))} text_by=>{s()} />
 }
 
-///| A step's title, set as Dia sets one: a serif face, large, close.
+///| A step's title: large, close, in the UI's own face.
 fn arc_title(p : view::View, s : () -> String) -> Unit {
   let _ = p.box(fn(t : view::View) -> Unit {
-    let _ = t.words_runs(view::Live::By(fn() { [text::span(s(), weight=600, serif=true)] }), look=view::WordsLook::of(26.0, weight=600, wrap=true))
+    let _ = t.words_runs(view::Live::By(fn() { [text::span(s(), weight=700)] }), look=view::WordsLook::of(24.0, weight=700, wrap=true))
     let _ = t.ink(view::Live::By(fn() { lg::surface_in(t).ink }))
   })
 }
@@ -1083,23 +1151,79 @@ fn arc_title(p : view::View, s : () -> String) -> Unit {
 ///| A box on, ink filled with a tick in the ground's colour; off, an outline.
 fn arc_check(p : view::View, on : () -> Bool) -> Unit {
   let _ = p.box(fn(b : view::View) -> Unit {
-    let _ = b.width(18.0).height(18.0).radius(5.0).center().shrink(0.0).points(false)
+    // (first run: round, as the browsers' own ticks are)
+    let _ = b.width(18.0).height(18.0).radius(if arc_on_glass.v { 9.0 } else { 5.0 }).center().shrink(0.0).points(false)
     .ground(view::Live::By(fn() { if on() { lg::surface_in(b).ink } else { 0L } }))
     .edge(view::Live::By(fn() { if on() { (0.0, 0L) } else { (1.5, lg::surface_in(b).ink_tertiary) } }))
     b.show(on, at_once=true, fn(k : view::View) -> Unit {
+      // (on glass a heavier tick than the icons have: drawn)
+      if arc_on_glass.v {
+        let _ = k.over(true).points(false).lines(fn() { [paint::line([(5.0, 9.4), (7.8, 12.2), (13.0, 6.2)], width=2.2, color=lg::surface_in(k).card)] })
+        return
+      }
       let _ = shell_ui::shell_icon(k, shell_ui::ICON_CHECK, size=shell_ui::IC_SM, color_by=fn() { lg::surface_in(k).card }, weight=icons::IconWeight::Semibold)
     })
   })
 }
 
+///| Whether the import's rows and buttons are glass: only in the onboarding window, whose own ground is the host's
+///| glass (none of Invar's under them); the import dialog is a glass surface itself and keeps them flat.
+let arc_on_glass : signals::Ref[Bool] = signals::ref_new(false)
+
+pub fn arc_glass_on(on : Bool) -> Unit {
+  arc_on_glass.v = on
+}
+
+///| Room a list's viewport leaves round its rows where it runs out to the window's edge: a glass row's rim and
+///| contour are drawn just outside it, and the viewport would cut them.
+let arc_rim_room : Double = 4.0
+
+///| A pane of the window's own glass: a wash of `tint` over what the window already frosts, light caught along its top
+///| edge and a trace along its foot. Not a glass of its own: Invar's glass frosts only what Invar drew under it, which
+///| here is nothing (the desktop behind is the host's to frost), so one laid here would hide the window's glass.
+pub fn arc_pane(v : view::View, tint : () -> Int64, strength~ : () -> Double = fn() { 1.0 }) -> Unit {
+  let _ = v.ground(view::Live::By(fn() { lg::alpha(tint(), strength()) }))
+  .inset_shadows(view::Live::By(fn() {
+    let k = strength() * (if lg::is_dark_in(v) { 0.3 } else { 1.0 })
+    [
+      paint::inset_shadow(color=lg::alpha(0xFFFFFFFFL, 0.22 * k), blur=3.0, spread=0.5),
+      paint::inset_shadow(color=lg::alpha(0xFFFFFFFFL, 0.75 * k), dy=1.0, blur=0.6),
+      paint::inset_shadow(color=lg::alpha(0xFFFFFFFFL, 0.35 * k), dy=-1.0, blur=0.6),
+    ]
+  }))
+}
+
+///| The controls' glass (the capsule material), `tint` over it.
+fn arc_glass(v : view::View, tint : Int64) -> paint::Glass {
+  paint::Glass::{ ..lg::liquid_capsule_glass(dark=lg::is_dark_in(v)), tint: tint }
+}
+
 ///| A pill: rounded, a hairline round it (darker while it is the one that counts), muted while it does not.
 ///| What it holds (`body`) in the middle of it, an icon or a box beside two lines on the first.
-fn arc_pill_look(p : view::View, lit : () -> Bool, hovered : () -> Bool, h : Double, body : (view::View) -> Unit) -> Unit {
+///| Pressed, it gives: a little smaller for as long as it is held, back out on release.
+fn arc_gives(v : view::View, down : () -> Bool, by~ : Double = 0.03) -> Unit {
+  let sunk = shell_ui::sk_follow(v, fn() { if down() && !ui::reduced_motion() { 1.0 } else { 0.0 } }, ms=110.0)
+  let _ = v.scale(view::Live::By(fn() { 1.0 - by * sunk() }))
+}
+
+fn arc_pill_look(p : view::View, lit : () -> Bool, hovered : () -> Bool, h : Double, body : (view::View) -> Unit, down~ : () -> Bool = fn() { false }) -> Unit {
+  arc_gives(p, down, by=0.025)
   let _ = p.box(fn(i : view::View) -> Unit {
-    let _ = i.fill().row(true).lines_up(Some(view::Along::Middle)).lines_up_first_line(true).gap(10.0)
+    // (in first run's window its marks sit at the row's middle, a logo's tile at one end and the tick at the other; in
+    // the dialog, on its words' first line)
+    let _ = i.fill().row(true).lines_up(Some(view::Along::Middle)).lines_up_first_line(!arc_on_glass.v).gap(if arc_on_glass.v { 12.0 } else { 10.0 })
     body(i)
   })
   let _ = p.row(true).lines_up(Some(view::Along::Middle)).height(h).padding((14.0, 0.0, 14.0, 0.0)).radius(12.0)
+  if arc_on_glass.v {
+    // (the one that counts whiter, the rest clearer)
+    arc_pane(p, fn() {
+      let k = (if lg::is_dark_in(p) { if lit() { 0.2 } else { 0.07 } } else if lit() { 0.62 } else { 0.26 }) + (if hovered() { if lg::is_dark_in(p) { 0.05 } else { 0.12 } } else { 0.0 })
+      lg::alpha(0xFFFFFFFFL, k)
+    })
+    return
+  }
+  let _ = p
   .ground(view::Live::By(fn() {
     let s = lg::surface_in(p)
     let g = if lit() { s.card } else { shell_ui::shell_mix(s.card, s.card_secondary, 0.6) }
@@ -1111,8 +1235,10 @@ fn arc_pill_look(p : view::View, lit : () -> Bool, hovered : () -> Bool, h : Dou
 fn arc_two_lines(p : view::View, top : () -> String, under : () -> String, under_ink : (lg::SurfacePalette) -> Int64, dim : () -> Bool) -> Unit {
   let _ = p.box(fn(col : view::View) -> Unit {
     let _ = col.fill().gap(2.0)
-    arc_text(col, 13.0, top, fn(s) { if dim() { s.ink_tertiary } else { s.ink } }, weight=500)
-    col.show(fn() { under() != "" }, at_once=true, fn(u : view::View) -> Unit { arc_text(u, 12.0, under, under_ink) })
+    // (on glass the words are a step heavier: they have less of a ground to stand on)
+    let heavy = arc_on_glass.v
+    arc_text(col, 13.0, top, fn(s) { if dim() { s.ink_tertiary } else { s.ink } }, weight=if heavy { 600 } else { 500 })
+    col.show(fn() { under() != "" }, at_once=true, fn(u : view::View) -> Unit { arc_text(u, 12.0, under, under_ink, weight=if heavy { 500 } else { 400 }) })
   })
 }
 
@@ -1123,6 +1249,11 @@ fn arc_radio(p : view::View, on : () -> Bool) -> Unit {
     .ground(view::Live::By(fn() { if on() { lg::surface_in(b).ink } else { 0L } }))
     .edge(view::Live::By(fn() { if on() { (0.0, 0L) } else { (1.5, lg::surface_in(b).ink_tertiary) } }))
     b.show(on, at_once=true, fn(k : view::View) -> Unit {
+      // (on glass a heavier tick than the icons have: drawn)
+      if arc_on_glass.v {
+        let _ = k.over(true).points(false).lines(fn() { [paint::line([(5.0, 9.4), (7.8, 12.2), (13.0, 6.2)], width=2.2, color=lg::surface_in(k).card)] })
+        return
+      }
       let _ = shell_ui::shell_icon(k, shell_ui::ICON_CHECK, size=shell_ui::IC_SM, color_by=fn() { lg::surface_in(k).card }, weight=icons::IconWeight::Semibold)
     })
   })
@@ -1134,13 +1265,17 @@ fn arc_choice_pill(g : view::View, icon : String, label : String, under : () -> 
     let _ = p.focus_ring(view::Live::By(fn() { let t = ui::tree_theme(); Some((t.focus_w, t.focus_gap, lg::surface_in(p).accent)) }))
     arc_pill_look(p, on, fn() { tg.hovered() }, h, fn(i : view::View) -> Unit {
       if source_id != "" {
-        source_icon_view(i, fn() { source_id }, shell_ui::IC_MD)
+        // (the browser's own icon, large, at the row's left; its name in the middle; the mark at the right)
+        let _ = i.box(fn(m : view::View) -> Unit {
+          let _ = m.width(32.0).height(32.0).center().shrink(0.0).points(false)
+          source_icon_view(m, fn() { source_id }, 32.0)
+        })
       } else if icon != "" {
         let _ = shell_ui::shell_icon(i, icon, size=shell_ui::IC_MD, color_by=fn() { lg::surface_in(i).ink })
       }
       arc_two_lines(i, fn() { label }, under, fn(s) { s.ink_secondary }, fn() { false })
       arc_radio(i, on)
-    })
+    }, down=fn() { tg.pressed() })
   })
 }
 
@@ -1154,33 +1289,39 @@ fn arc_check_pill(g : view::View, icon : String, label : String, under : () -> S
       }
       arc_two_lines(i, fn() { label }, under, fn(s) { s.ink_secondary }, disabled)
       if icon != "" { arc_check(i, on) }
-    })
+    }, down=fn() { tg.pressed() && !disabled() })
   })
 }
 
-///| A ring with a dot going round it once a second (still under reduced motion).
+///| Busy: the framework's own ring, an arc of it going round (it holds still under reduced motion by itself).
 fn arc_spinner(p : view::View) -> Unit {
-  let _ = p.box(fn(ring : view::View) -> Unit {
-    let _ = ring.width(14.0).height(14.0).radius(7.0).shrink(0.0).points(false)
-    .edge(view::Live::By(fn() { (1.75, lg::alpha(lg::surface_in(ring).ink_tertiary, 0.5)) }))
-    .says(view::said(view::Role::Status, label="Importing"))
-    let _ = ring.box(fn(dot : view::View) -> Unit {
-      let _ = dot.over(true, edges=(Some(5.0), Some(5.0), None, None)).width(4.0).height(4.0).radius(2.0)
-      .ground(view::Live::By(fn() { lg::surface_in(dot).ink_secondary }))
-      .offset(view::Live::By(fn() {
-        let a = (if ui::reduced_motion() { 0.125 } else { dot.cycle(1000.0) }) * 2.0 * 3.141592653589793
-        (5.0 * dmath::sin(a), 0.0 - 5.0 * dmath::cos(a))
-      }))
-    })
-  })
+  let _ = lg::liquid_progress_ring_node(p, fn() { None }, size=16.0, stroke=2.0, tint=0x8E8E93FFL, label=fn() { "Importing" })
 }
 
 ///| The window's buttons: the main one dark and wide with Return's mark, the other quiet.
-fn arc_button(p : view::View, label : () -> String, press : () -> Unit, main~ : Bool = true, disabled~ : () -> Bool = fn() { false }, w~ : Double = 0.0, keeps~ : Option[view::View] = None) -> Unit {
+fn arc_button(p : view::View, label : () -> String, press : () -> Unit, main~ : Bool = true, disabled~ : () -> Bool = fn() { false }, w~ : Double = 0.0, keeps~ : Option[view::View] = None, h~ : Double = 42.0, radius~ : Double = 12.0) -> Unit {
   let _ = headless::button(p, label, fn(_) { if !disabled() { press() } }, disabled=disabled, fn(b : view::View, btn : headless::Button) -> Unit {
-    let _ = b.row(true).center().lines_up(Some(view::Along::Middle)).gap(8.0).height(42.0).radius(12.0).padding((18.0, 0.0, 18.0, 0.0))
+    let _ = b.row(true).center().lines_up(Some(view::Along::Middle)).gap(8.0).height(h).radius(radius).padding((18.0, 0.0, 18.0, 0.0))
     .focus_ring(view::Live::By(fn() { let t = ui::tree_theme(); Some((t.focus_w, t.focus_gap, lg::surface_in(b).accent)) }))
-    .ground(view::Live::By(fn() {
+    arc_gives(b, fn() { btn.pressed() && !disabled() }, by=if main { 0.03 } else { 0.0 })
+    let on_glass = arc_on_glass.v
+    if on_glass {
+      let _ = b.glass(view::Live::By(fn() {
+        let d = lg::is_dark_in(b)
+        let off = disabled()
+        let up = btn.hovered() && !off
+        let tint = if main {
+          // (no see-through: the glass's rim and bevel over a full ground)
+          let base = if d { 0xF5F5F7FFL } else { 0x1C1C1EFFL }
+          if off { lg::alpha(base, 0.28) } else if up { shell_ui::shell_mix(base, if d { 0x000000FFL } else { 0xFFFFFFFFL }, 0.12) } else { base }
+        } else {
+          lg::alpha(if d { 0x3A3A3CFFL } else { 0xFFFFFFFFL }, if up { 0.5 } else { 0.32 })
+        }
+        Some(arc_glass(b, tint))
+      }))
+    }
+    let _ = b.ground(view::Live::By(fn() {
+      if on_glass { return 0L }
       let d = lg::is_dark_in(b)
       let s = lg::surface_in(b)
       let base = if main { if d { 0xF5F5F7FFL } else { 0x1C1C1EFFL } } else { shell_ui::shell_mix(s.card, s.card_secondary, 0.85) }
@@ -1199,7 +1340,14 @@ fn arc_button(p : view::View, label : () -> String, press : () -> Unit, main~ : 
         if !now.0 { signals::after_flush(fn() { if b.alive() && !(match keeps { Some(k) => k.has_focus_within(); None => false }) { let _ = b.ask_focus() } }) }
       })
     }
-    if main { let _ = <ui::Text in={b} size={14.0} weight={500} color_by=>{lg::alpha(ink(lg::surface_in(b)), 0.72)} text={"↵"} /> }
+    // (Return presses it: the key as the menus draw theirs, in the button's own shade, the window's opposite)
+    if main {
+      let _ = b.box(fn(key : view::View) -> Unit {
+        lg::provide_dark_by(key, fn() { Some(!lg::is_dark_in(b)) })
+        let _ = key.points(false).alpha(view::Live::By(fn() { if disabled() { 0.4 } else { 1.0 } }))
+        shell_ui::sk_keys(key, ["↵"], compact=true)
+      })
+    }
   })
 }
 
@@ -1213,9 +1361,24 @@ fn arc_link(p : view::View, label : () -> String, press : () -> Unit) -> Unit {
 }
 
 ///| A step: its title, a line under it, what it holds (growing), its buttons along the foot.
-fn arc_page(left : view::View, when : () -> Bool, title : () -> String, line : () -> String, body : (view::View) -> Unit, foot : (view::View) -> Unit) -> Unit {
+fn arc_page(left : view::View, when : () -> Bool, title : () -> String, line : () -> String, key~ : () -> String = fn() { "" }, body : (view::View) -> Unit, foot : (view::View) -> Unit) -> Unit {
   left.show(when, at_once=true, fn(page : view::View) -> Unit {
     let _ = page.fill()
+    // Each step comes in from the right as the one before it goes (and again when what it is about, `key`, changes).
+    let come = signals::signal(0.0)
+    let turn = signals::ref_new(0)
+    let enter = fn() {
+      turn.v = turn.v + 1
+      let mine = turn.v
+      ob_run(page, page.cause_at(), 380.0, fn(u) { if turn.v == mine { come.set(ob_spring(u, k=7.0)) } }, fn() { () })
+    }
+    if ui::reduced_motion() { come.set(1.0) } else { enter(); page.reacts(key, fn(_) { enter() }) }
+    let on_glass = arc_on_glass.v
+    let _ = page.alpha(view::Live::By(fn() { ob_smooth(0.0, 0.7, come.get()) }))
+    .offset(view::Live::By(fn() {
+      let d = 1.0 - come.get()
+      if on_glass { (0.0, 12.0 * d) } else { (28.0 * d, 0.0) }
+    }))
     arc_title(page, title)
     let _ = page.box(fn(l : view::View) -> Unit {
       let _ = l.padding((0.0, 10.0, 0.0, 0.0)).row(true).gap(8.0).lines_up(Some(view::Along::Middle))
@@ -1524,6 +1687,7 @@ pub fn build_arc_import_modal(root : view::View, store : SidebarStore, open : ()
         })
         let _ = c.box(fn(left : view::View) -> Unit {
           let _ = left.width(view::Live::By(fn() { Some(lw()) })).height(view::Live::By(fn() { Some(h()) })).min_height(0.0).shrink(0.0).padding((36.0, 44.0, 36.0, 26.0))
+          arc_glass_on(false)
           arc_steps(left, store, close_now)
         })
         c.show(fn() { !busy() }, at_once=true, fn(x : view::View) -> Unit {
@@ -1537,55 +1701,44 @@ pub fn build_arc_import_modal(root : view::View, store : SidebarStore, open : ()
 }
 
 ///| The steps (each shown only when it has something to say).
-fn arc_steps(left : view::View, store : SidebarStore, close : () -> Unit) -> Unit {
+///| `edge`: how much room there is between the steps and the window's right edge; their lists run out through it, so
+/// a list's scroll bar stands at the window's edge and not in among the rows.
+fn arc_steps(left : view::View, store : SidebarStore, close : () -> Unit, edge~ : Double = 0.0) -> Unit {
   let st = fn() { store.arc_import.get() }
   let step = fn() { st().step }
   let next = fn() { arc_import_next(store, close) }
   // 0. Choose browser and profile (skipped when only one browser with one profile is detected).
   arc_page(left, fn() { step() == ARC_STEP_SOURCE }, fn() { "Import from another browser" },
-    fn() { "Choose a browser to bring your data from. Your files stay untouched." }, fn(b : view::View) -> Unit {
+    fn() { "Choose the browsers to bring your data from. Your files stay untouched." }, fn(b : view::View) -> Unit {
     let sources = signals::untracked(fn() { st().sources })
     // Isolate per-pill selection reads via Keyed so clicking a browser/profile does not fan out on `store.arc_import`.
     let picked_s : signals::Keyed[String] = signals::keyed()
-    let picked_p : signals::Keyed[String] = signals::keyed()
-    let init_s = signals::untracked(fn() { st().picked_source_id })
-    let init_p = signals::untracked(fn() { st().picked_profile_id })
-    if init_s != "" { picked_s.set([init_s]) }
-    if init_p != "" { picked_p.set([init_p]) }
-    let _ = ui::scroll_box(b, fn(sc : view::View) -> Unit {
-      let _ = sc.grid(fn() { sources.length() }, min_col_w=150.0, gap=8.0, max_cols=2, fn(cell : view::View, i : Int) -> Unit {
+    picked_s.set(signals::untracked(fn() { arc_picked_sources(st()) }))
+    let viewport_1 = ui::scroll_box(b, fn(sc : view::View) -> Unit {
+      if edge > 0.0 { let _ = sc.padding((arc_rim_room, arc_rim_room, edge, arc_rim_room)) }
+      let _ = sc.grid(fn() { sources.length() }, min_col_w=150.0, gap=8.0, max_cols=1, fn(cell : view::View, i : Int) -> Unit {
         let s = sources[i]
         let under = if s.has_arc_data { "All profiles" }
           else if s.profiles.length() > 1 { arc_plural(s.profiles.length(), "profile") }
           else if s.profiles.length() == 1 && s.profiles[0].name != "" { s.profiles[0].name }
           else { "Default" }
+        // (any number of them: each ticked one gets its own steps, in the order listed)
         arc_choice_pill(cell, "", s.name, fn() { under }, fn() { picked_s.has(s.id) }, fn() {
           let a = store.arc_import.get()
-          let def_prof = if s.has_arc_data || s.profiles.length() == 0 { "" } else { s.profiles[0].id }
-          picked_s.set([s.id])
-          picked_p.set(if def_prof == "" { [] } else { [def_prof] })
-          store.arc_import.set(ArcImport::{ ..a, picked_source_id: s.id, picked_profile_id: def_prof })
-        }, h=50.0, source_id=s.id)
+          let was = arc_picked_sources(a)
+          let now : Array[String] = []
+          for o in a.sources { if (o.id == s.id) != was.contains(o.id) { now.push(o.id) } }
+          picked_s.set(now)
+          store.arc_import.set(ArcImport::{ ..a, picked_sources: now, picked_source_id: if now.length() > 0 { now[0] } else { "" }, picked_profile_id: "" })
+        }, h=54.0, source_id=s.id)
       })
-      for s in sources {
-        if s.profiles.length() > 1 {
-          sc.show(fn() { picked_s.has(s.id) }, at_once=true, fn(sec : view::View) -> Unit {
-            let _ = sec.padding((0.0, 12.0, 0.0, 0.0)).gap(6.0)
-            arc_text(sec, 12.0, fn() { "Profile" }, fn(p) { p.ink_secondary }, weight=500)
-            let _ = sec.grid(fn() { s.profiles.length() }, min_col_w=150.0, gap=8.0, max_cols=2, fn(cell : view::View, j : Int) -> Unit {
-              let prof = s.profiles[j]
-              arc_choice_pill(cell, "", prof.name, fn() { "" }, fn() { picked_p.has(prof.id) }, fn() {
-                let a = store.arc_import.get()
-                picked_p.set([prof.id])
-                store.arc_import.set(ArcImport::{ ..a, picked_profile_id: prof.id })
-              }, h=42.0)
-            })
-          })
-        }
-      }
     })
+    if edge > 0.0 { let _ = viewport_1.margin((-arc_rim_room, -arc_rim_room, -edge, -arc_rim_room)) }
   }, fn(f : view::View) -> Unit {
-    arc_button(f, fn() { "Continue" }, next, keeps=Some(left), disabled=fn() { st().picked_source_id == "" })
+    // (first run: with none ticked there is nothing to bring, and the same button leaves without importing)
+    let skips = arc_on_glass.v
+    let none = fn() { st().picked_source_id == "" }
+    arc_button(f, fn() { if skips && none() { "Skip" } else { "Continue" } }, fn() { if skips && none() { close() } else { next() } }, keeps=Some(left), disabled=fn() { !skips && none() })
   })
   // 1. What to bring over.
   arc_page(left, fn() { step() == ARC_STEP_PICK }, fn() { "Import from " + st().source_name }, fn() {
@@ -1596,7 +1749,23 @@ fn arc_steps(left : view::View, store : SidebarStore, close : () -> Unit) -> Uni
       else { src + "’s data wasn’t found here." }
     } else if a.phase == ARC_IDLE && a.error != "" { src + "’s data could not be read (" + a.error + ")." }
     else { "Pick what to bring over. Your files in " + src + " stay untouched." }
-  }, fn(b : view::View) -> Unit {
+  }, key=fn() { st().source_id }, fn(b : view::View) -> Unit {
+    // Which of its profiles (where it has several): chosen here, in the source's own step; another is looked through anew.
+    for s in signals::untracked(fn() { st().sources }) {
+      if s.profiles.length() > 1 && !s.has_arc_data {
+        b.show(fn() { st().source_id == s.id }, at_once=true, fn(sec : view::View) -> Unit {
+          let _ = sec.padding((0.0, 0.0, 0.0, 14.0)).gap(6.0).shrink(0.0)
+          arc_text(sec, 12.0, fn() { "Profile" }, fn(p) { p.ink_secondary }, weight=500)
+          let _ = sec.grid(fn() { s.profiles.length() }, min_col_w=96.0, gap=8.0, max_cols=3, fn(cell : view::View, j : Int) -> Unit {
+            let prof = s.profiles[j]
+            arc_choice_pill(cell, "", prof.name, fn() { "" }, fn() { st().profile_id == prof.id }, fn() {
+              let a = store.arc_import.get()
+              if a.profile_id != prof.id && a.phase != ARC_IMPORTING { arc_begin_source(store, a, s, a.queue, profile=prof.id) }
+            }, h=40.0)
+          })
+        })
+      }
+    }
     b.show(fn() { st().phase == ARC_SCANNING }, at_once=true, fn(r : view::View) -> Unit {
       let _ = r.row(true).gap(8.0).lines_up(Some(view::Along::Middle))
       arc_spinner(r)
@@ -1605,8 +1774,9 @@ fn arc_steps(left : view::View, store : SidebarStore, close : () -> Unit) -> Uni
     b.show(fn() { st().phase == ARC_FOUND }, at_once=true, fn(g0 : view::View) -> Unit {
       let _ = g0.fill()
       let kinds = signals::untracked(fn() { arc_kinds_for_source(st()) })
-      let _ = shell_ui::shell_scroll_box(g0, fn(g : view::View) -> Unit {
-      let _ = g.grid(fn() { kinds.length() }, min_col_w=150.0, gap=8.0, max_cols=2, fn(cell : view::View, i : Int) -> Unit {
+      let viewport_2 = shell_ui::shell_scroll_box(g0, fn(g : view::View) -> Unit {
+      if edge > 0.0 { let _ = g.padding((arc_rim_room, arc_rim_room, edge, arc_rim_room)) }
+      let _ = g.grid(fn() { kinds.length() }, min_col_w=170.0, gap=8.0, max_cols=2, fn(cell : view::View, i : Int) -> Unit {
         let k = kinds[i]
         // (what the source holds stays as found while it shows; the pill reads its own switch alone)
         let c = signals::untracked(fn() { st().held })
@@ -1645,20 +1815,30 @@ fn arc_steps(left : view::View, store : SidebarStore, close : () -> Unit) -> Uni
           }, disabled=fn() { none }, h=50.0)
       })
       })
+      if edge > 0.0 { let _ = viewport_2.margin((-arc_rim_room, -arc_rim_room, -edge, -arc_rim_room)) }
     })
   }, fn(f : view::View) -> Unit {
     arc_button(f, fn() {
       let a = st()
-      if a.phase == ARC_MISSING { "Choose StorableSidebar.json…" } else if a.phase == ARC_IDLE { "Try Again" }
+      if a.phase == ARC_MISSING && a.has_arc_data { "Choose StorableSidebar.json…" } else if a.phase == ARC_MISSING || a.phase == ARC_IDLE { "Try Again" }
       else if a.phase == ARC_SCANNING { "Looking…" } else if arc_asks_keychain(store, a) { "Continue" } else { "Import" }
     }, next, keeps=Some(left), disabled=fn() { st().phase == ARC_SCANNING || (st().phase == ARC_FOUND && !arc_any_on(store, st())) })
   })
-  left.show(fn() { step() == ARC_STEP_PICK && st().phase == ARC_FOUND && (st().has_arc_data || arc_has_multiple_choices(st().sources)) }, at_once=true, fn(l : view::View) -> Unit {
+  // (more ticked sources wait their turn: this one can be passed by. So can the last of them where nothing was found
+  // of it: on to what the others brought, or out, where none brought anything)
+  left.show(fn() { step() == ARC_STEP_PICK && st().phase != ARC_SCANNING && (st().queue.length() > 0 || (st().phase != ARC_FOUND && st().plan.length() > 0)) }, at_once=true, fn(l : view::View) -> Unit {
+    let _ = l.row(true).padding((0.0, 8.0, 0.0, 0.0)).center()
+    arc_link(l, fn() { "Skip " + st().source_name }, fn() {
+      let a = store.arc_import.get()
+      if a.queue.length() == 0 && a.brought.length() == 0 { close() } else { arc_after_source(store, a, skipped=true) }
+    })
+  })
+  left.show(fn() { step() == ARC_STEP_PICK && st().phase == ARC_FOUND && st().queue.length() == 0 && (st().has_arc_data || arc_has_multiple_choices(st().sources)) }, at_once=true, fn(l : view::View) -> Unit {
     let _ = l.row(true).padding((0.0, 8.0, 0.0, 0.0)).center()
     arc_link(l, fn() { if arc_has_multiple_choices(st().sources) { "Choose another browser" } else { "Choose another folder…" } }, fn() {
       let a = store.arc_import.get()
       if arc_has_multiple_choices(a.sources) {
-        store.arc_import.set(ArcImport::{ ..a, step: ARC_STEP_SOURCE, picked_source_id: a.source_id, picked_profile_id: a.profile_id })
+        store.arc_import.set(ArcImport::{ ..a, step: ARC_STEP_SOURCE, picked_source_id: a.source_id, picked_profile_id: a.profile_id, picked_sources: [a.source_id], queue: [], plan: [], brought: [], passed: [] })
       } else {
         arc_import_pick(store)
       }
@@ -1694,7 +1874,7 @@ fn arc_steps(left : view::View, store : SidebarStore, close : () -> Unit) -> Uni
     let _ = l.row(true).padding((0.0, 8.0, 0.0, 0.0)).center()
     arc_link(l, fn() { "Choose another browser" }, fn() {
       let a = store.arc_import.get()
-      store.arc_import.set(ArcImport::{ ..a, step: ARC_STEP_SOURCE, picked_source_id: a.source_id, picked_profile_id: "" })
+      store.arc_import.set(ArcImport::{ ..a, step: ARC_STEP_SOURCE, picked_source_id: a.source_id, picked_profile_id: "", picked_sources: [a.source_id], queue: [], plan: [], brought: [], passed: [] })
     })
   })
   // 3. Each kind as it comes over.
@@ -1721,8 +1901,9 @@ fn arc_steps(left : view::View, store : SidebarStore, close : () -> Unit) -> Uni
     for k in signals::untracked(fn() { arc_kinds_for_source(st()) }) {
       if signals::untracked(fn() { arc_on(store, st(), k.0) }) { picked.push(k) }
     }
-    let _ = shell_ui::shell_scroll_box(b, fn(sc : view::View) -> Unit {
-    let _ = sc.grid(fn() { picked.length() }, min_col_w=150.0, gap=8.0, max_cols=2, fn(cell : view::View, i : Int) -> Unit {
+    let viewport_3 = shell_ui::shell_scroll_box(b, fn(sc : view::View) -> Unit {
+      if edge > 0.0 { let _ = sc.padding((arc_rim_room, arc_rim_room, edge, arc_rim_room)) }
+    let _ = sc.grid(fn() { picked.length() }, min_col_w=170.0, gap=8.0, max_cols=2, fn(cell : view::View, i : Int) -> Unit {
       let k = picked[i]
       let status = fn() { arc_word(store, k.0) }
       let value = fn() { arc_kind_value(st().counts, k.0) }
@@ -1813,6 +1994,7 @@ fn arc_steps(left : view::View, store : SidebarStore, close : () -> Unit) -> Uni
       })
     })
     })
+    if edge > 0.0 { let _ = viewport_3.margin((-arc_rim_room, -arc_rim_room, -edge, -arc_rim_room)) }
   }, fn(f : view::View) -> Unit {
     // (none of it: back to the pick, or again; never on to the last word, the card kept)
     f.show(fn() { ended() == 2 }, at_once=true, fn(r : view::View) -> Unit {
@@ -1839,7 +2021,8 @@ fn arc_steps(left : view::View, store : SidebarStore, close : () -> Unit) -> Uni
         store.arc_ext_off.set(off)
       })
     })
-    let _ = ui::scroll_box(b, fn(sc : view::View) -> Unit {
+    let viewport_4 = ui::scroll_box(b, fn(sc : view::View) -> Unit {
+      if edge > 0.0 { let _ = sc.padding((arc_rim_room, arc_rim_room, edge, arc_rim_room)) }
       let _ = sc.grid(fn() { exts.length() }, min_col_w=150.0, gap=8.0, max_cols=2, fn(cell : view::View, i : Int) -> Unit {
         let e = exts[i]
         arc_check_pill(cell, "", e.1, fn() { "" }, fn() { !store.arc_ext_off.has(e.0) }, fn(on : Bool) -> Unit {
@@ -1847,8 +2030,9 @@ fn arc_steps(left : view::View, store : SidebarStore, close : () -> Unit) -> Uni
         }, h=44.0)
       })
     })
+    if edge > 0.0 { let _ = viewport_4.margin((-arc_rim_room, -arc_rim_room, -edge, -arc_rim_room)) }
   }, fn(f : view::View) -> Unit {
-    arc_button(f, fn() { "Skip" }, fn() { store.arc_import.set(ArcImport::{ ..st(), step: ARC_STEP_DONE }) }, main=false, w=110.0)
+    arc_button(f, fn() { "Skip" }, fn() { arc_after_source(store, st()) }, main=false, w=110.0)
     arc_button(f, fn() { "Install extensions" }, next, keeps=Some(left), disabled=fn() { store.arc_ext_off.count() >= st().extensions.length() })
   })
   // 5. The last word.
@@ -2024,4 +2208,26 @@ pub fn build_arc_import_card(
       })
     }, radius=14.0, pad=0.0, elevated=true, label=card_title)).clips(true)
   })
+}
+
+///| A smooth step from `a` to `b` (motion the import's steps share with first run, onboarding.pion).
+fn ob_smooth(a : Double, b : Double, x : Double) -> Double {
+  let t = if x <= a { 0.0 } else if x >= b { 1.0 } else { (x - a) / (b - a) }
+  t * t * (3.0 - 2.0 * t)
+}
+
+///| A spring let go at 0 and at rest at 1 (critically damped: fast away, easing in, no overshoot); `k`: how stiff.
+fn ob_spring(x : Double, k~ : Double = 9.0) -> Double {
+  if x <= 0.0 { return 0.0 }
+  if x >= 1.0 { return 1.0 }
+  (1.0 - (1.0 + k * x) * dmath::exp(-k * x)) / (1.0 - (1.0 + k) * dmath::exp(-k))
+}
+
+///| `step` with 0..1 every frame of `ms` from `from`, then `done` (a moment asked for sooner than the next frame runs
+/// with it, so this keeps the display's own rate).
+fn ob_run(v : view::View, from : Double, ms : Double, step : (Double) -> Unit, done : () -> Unit) -> Unit {
+  let now = v.cause_at()
+  let u = dmath::max(0.0, dmath::min(1.0, (now - from) / ms))
+  step(u)
+  if u >= 1.0 { done() } else { let _ = v.at_moment(now + 4.0, fn() { ob_run(v, from, ms, step, done) }) }
 }
