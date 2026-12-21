@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
+import argparse
 import concurrent.futures
 import os
 import subprocess
@@ -117,7 +118,10 @@ def _run_lane_a(
     )
 
     # 1. shell_ui Pion tests
-    rc, out = _timed_step(timings, "shell_ui", [pionc, "test", "ui/packages/shell_ui"], env=clean_env, cwd=cwd)
+    shell_ui_cmd = [pionc, "test", "ui/packages/shell_ui"]
+    if base_env.get("ZAN_REACH_DIR"):
+        shell_ui_cmd = [python_exe, "ui/scripts/pion_reach_cache.py", pionc, "shell_ui"]
+    rc, out = _timed_step(timings, "shell_ui", shell_ui_cmd, env=clean_env, cwd=cwd)
     chunks.append(out)
     if rc != 0:
         return rc, "".join(chunks), time.monotonic() - started
@@ -139,6 +143,8 @@ def _run_lane_a(
             return 1, "".join(chunks), time.monotonic() - started
         zan_shell_env = _clean_env(clean_env, set_vars={"ZAN_RUNTIME_INVENTORY_OUT": inventory})
 
+    # invar/packages/host links WebView2LoaderStatic.lib via [link.amd64_win].objects.
+    # pionc rejects --write-reach for such inputs with link_input_incomplete.
     rc, out = _timed_step(timings, "zan_shell", [pionc, "test", "ui/packages/zan_shell"], env=zan_shell_env, cwd=cwd)
     chunks.append(out)
     if rc != 0:
@@ -274,7 +280,8 @@ def run_lane_b(
         unset_vars=("ZAN_RUNTIME_INVENTORY_OUT", "INVAR_NO_DCOMP", "INVAR_ALLOW_OPAQUE_CLEAR"),
     )
     script = base_env.get("ZAN_WIN_TESTS_SCRIPT") or "ui/scripts/run_win_tests.py"
-    rc, out = _run_step([python_exe, script], env=lane_b_env, cwd=cwd)
+    args = ["--windows-only"] if base_env.get("ZAN_WIN_ONLY") == "1" else []
+    rc, out = _run_step([python_exe, script, *args], env=lane_b_env, cwd=cwd)
     return rc, out, time.monotonic() - started
 
 
@@ -416,7 +423,10 @@ def run_win_ci(
 
 def main() -> int:
     _configure_utf8_streams()
-    return run_win_ci()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--windows-only", action="store_true")
+    args = parser.parse_args()
+    return run_win_ci(dict(os.environ, ZAN_WIN_ONLY="1" if args.windows_only else "0"))
 
 
 if __name__ == "__main__":

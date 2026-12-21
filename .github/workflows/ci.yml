@@ -1383,6 +1383,15 @@ jobs:
             ui/deps/pion
           key: ${{ steps.native-deps.outputs.cache-primary-key }}
 
+      - name: Restore macOS test reach snapshots
+        id: reach
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/zan-reach
+          key: zan-macos-reach-v1-${{ env.MACOS_TC_ID }}-${{ steps.deps.outputs.pion_rev }}-${{ steps.deps.outputs.invar_rev }}-${{ hashFiles('ui/deps.env', 'ui/packages/shell_ui/pion.lock', 'ui/packages/zan_shell/pion.lock') }}-${{ github.sha }}
+          restore-keys: |
+            zan-macos-reach-v1-${{ env.MACOS_TC_ID }}-${{ steps.deps.outputs.pion_rev }}-${{ steps.deps.outputs.invar_rev }}-${{ hashFiles('ui/deps.env', 'ui/packages/shell_ui/pion.lock', 'ui/packages/zan_shell/pion.lock') }}-
+
       # Merge groups restore only; main runs save (keeps PR runs from writing per-PR CAS snapshots).
       - name: Restore macOS Pion CAS
         id: pion-cas
@@ -1431,6 +1440,7 @@ jobs:
           PION_SRC: ${{ github.workspace }}/ui/deps/pion
           PION_CACHE_DIR: ${{ runner.temp }}/pion-cas
           ZAN_CPP_CAS_DIR: ${{ runner.temp }}/zan-cpp-cas
+          ZAN_REACH_DIR: ${{ runner.temp }}/zan-reach
           ZAN_BUILD_TRACE: ${{ needs.changes.outputs.browser == 'true' && '1' || '0' }}
           ZAN_LEAK_LONG: ${{ needs.changes.outputs.leak_long == 'true' && '1' || '0' }}
           ZAN_RUN_UPDATER_TESTS: ${{ (needs.changes.outputs.updater == 'true' || github.ref == 'refs/heads/main') && '1' || '0' }}
@@ -1497,14 +1507,22 @@ jobs:
           path: ${{ runner.temp }}/zan-cpp-cas
           key: ${{ steps.cpp-cas.outputs.cache-primary-key }}
 
+      - name: Save macOS test reach snapshots after both suites pass
+        id: reach-save
+        if: github.ref == 'refs/heads/main' && steps.reach.outputs.cache-hit != 'true' && github.event_name == 'push'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/zan-reach
+          key: ${{ steps.reach.outputs.cache-primary-key }}
+
       # main keeps the newest 2 CAS snapshots of this toolchain; it runs only after main saved a fresh snapshot.
       - name: Prune superseded macOS UI caches (main keeps 2 per prefix)
-        if: steps.native-deps-save.outcome == 'success' || steps.pion-cas-save.outcome == 'success' || steps.central-icons-save.outcome == 'success' || steps.cpp-cas-save.outcome == 'success'
+        if: steps.native-deps-save.outcome == 'success' || steps.pion-cas-save.outcome == 'success' || steps.central-icons-save.outcome == 'success' || steps.cpp-cas-save.outcome == 'success' || steps.reach-save.outcome == 'success'
         continue-on-error: true
         timeout-minutes: 1
         env:
           GH_TOKEN: ${{ github.token }}
-        run: sh .github/scripts/ci-prune-caches.sh "$(( $(date +%s) + 50 ))" 2 "zan-macos-ui-pion-cas-v2-${MACOS_TC_ID}-" "zan-native-deps-v1-${RUNNER_OS}-${RUNNER_ARCH}-" "zan-central-icons-v1-${RUNNER_OS}-" "zan-macos-cpp-cas-v1-${MACOS_TC_ID}-"
+        run: sh .github/scripts/ci-prune-caches.sh "$(( $(date +%s) + 50 ))" 2 "zan-macos-ui-pion-cas-v2-${MACOS_TC_ID}-" "zan-native-deps-v1-${RUNNER_OS}-${RUNNER_ARCH}-" "zan-central-icons-v1-${RUNNER_OS}-" "zan-macos-cpp-cas-v1-${MACOS_TC_ID}-" "zan-macos-reach-v1-${MACOS_TC_ID}-"
 
       - name: Check 60s duration target
         if: always()
@@ -1784,6 +1802,15 @@ jobs:
             ui/deps/pion
           key: ${{ steps.native-deps.outputs.cache-primary-key }}
 
+      - name: Restore Windows test reach snapshots
+        id: reach
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}\zan-reach
+          key: zan-win-reach-v1-${{ env.WIN_TC_ID }}-${{ steps.deps.outputs.pion_rev }}-${{ steps.deps.outputs.invar_rev }}-${{ hashFiles('ui/deps.env', 'ui/packages/shell_ui/pion.lock', 'ui/packages/zan_shell/pion.lock') }}-${{ github.sha }}
+          restore-keys: |
+            zan-win-reach-v1-${{ env.WIN_TC_ID }}-${{ steps.deps.outputs.pion_rev }}-${{ steps.deps.outputs.invar_rev }}-${{ hashFiles('ui/deps.env', 'ui/packages/shell_ui/pion.lock', 'ui/packages/zan_shell/pion.lock') }}-
+
       # Merge groups restore only; main runs save (PR-scoped ~100 MB CAS writes were 70% of the 10 GB quota).
       - name: Restore Windows Pion CAS
         id: pion-cas
@@ -1809,6 +1836,8 @@ jobs:
             zan-win-cpp-cas-v1-${{ env.WIN_TC_ID }}-
 
       - name: Test, build zan_invar_shell.dll, and run real Win32 child-HWND embed smoke
+        env:
+          ZAN_REACH_DIR: ${{ runner.temp }}\zan-reach
         shell: cmd
         run: |
           call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat"
@@ -1832,7 +1861,8 @@ jobs:
           set "ZAN_CPP_CAS_DIR=%RUNNER_TEMP%\zan-cpp-cas"
           if "${{ github.ref }}"=="refs/heads/main" set "ZAN_CPP_CAS_PRUNE_UNUSED=1"
           mkdir ui\out 2>nul
-          python -X utf8 ui/scripts/run_win_ci.py
+          REM native-ui-offline runs the full suite on every UI change, including pull requests.
+          python -X utf8 ui/scripts/run_win_ci.py --windows-only
           if not "%ERRORLEVEL%"=="0" exit /b %ERRORLEVEL%
 
       # The sidebar card's corner stages (before/after/docked/fallback/recovered over red and blue), as the Win32
@@ -1899,15 +1929,23 @@ jobs:
           path: ${{ runner.temp }}\zan-cpp-cas
           key: ${{ steps.cpp-cas.outputs.cache-primary-key }}
 
+      - name: Save Windows shell_ui test reach snapshot
+        id: reach-save
+        if: github.ref == 'refs/heads/main' && steps.reach.outputs.cache-hit != 'true' && github.event_name == 'push'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}\zan-reach
+          key: ${{ steps.reach.outputs.cache-primary-key }}
+
       # main keeps the newest 2 CAS snapshots of this toolchain; it runs only after main saved a fresh snapshot.
       - name: Prune superseded Windows UI caches (main keeps 2 per prefix)
-        if: steps.native-deps-save.outcome == 'success' || steps.pion-cas-save.outcome == 'success' || steps.central-icons-save.outcome == 'success' || steps.cpp-cas-save.outcome == 'success'
+        if: steps.native-deps-save.outcome == 'success' || steps.pion-cas-save.outcome == 'success' || steps.central-icons-save.outcome == 'success' || steps.cpp-cas-save.outcome == 'success' || steps.reach-save.outcome == 'success'
         continue-on-error: true
         timeout-minutes: 1
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-        run: sh .github/scripts/ci-prune-caches.sh "$(( $(date +%s) + 50 ))" 2 "zan-win-ui-pion-cas-v2-${WIN_TC_ID}-" "zan-native-deps-v2-${RUNNER_OS}-${RUNNER_ARCH}-" "zan-central-icons-v1-${RUNNER_OS}-" "zan-win-cpp-cas-v1-${WIN_TC_ID}-"
+        run: sh .github/scripts/ci-prune-caches.sh "$(( $(date +%s) + 50 ))" 2 "zan-win-ui-pion-cas-v2-${WIN_TC_ID}-" "zan-native-deps-v2-${RUNNER_OS}-${RUNNER_ARCH}-" "zan-central-icons-v1-${RUNNER_OS}-" "zan-win-cpp-cas-v1-${WIN_TC_ID}-" "zan-win-reach-v1-${WIN_TC_ID}-"
 
       - name: Check 60s duration target
         if: always()

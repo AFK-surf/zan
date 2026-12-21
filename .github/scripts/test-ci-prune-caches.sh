@@ -105,6 +105,19 @@ run "$later" 2 "$U"
 run "$later" 2 "$M"
 [ "$(deletes)" = 0 ] || fail "macOS prefix: deleted '$(deleted_ids)'"
 
+# Reach snapshots roll separately from the CAS and from other platforms.
+for prefix in "zan-win-reach-v1-$TC-" "zan-macos-reach-v1-$TC-"; do
+  reset
+  cat > "$work/caches" <<EOF
+2026-12-09T03:00:00Z 61 1 ${prefix}a
+2026-12-09T02:00:00Z 62 1 ${prefix}b
+2026-12-09T01:00:00Z 63 1 ${prefix}c
+2026-12-09T00:00:00Z 64 1 ${U}old
+EOF
+  run "$later" 2 "$prefix"
+  [ "$(deleted_ids)" = "63 " ] || fail "$prefix keep-2: $(deleted_ids)"
+done
+
 # 4. dry runs: pull request ref, --dry-run, PRUNE_DRY_RUN=1.
 for mode in pr flag env; do
   reset

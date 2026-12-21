@@ -284,12 +284,20 @@ if [ "$STEPS" = offline ]; then
 fi
 
 # Only this branch writes to the Pion cache once the production library is ready.
-run_pion_tests() {
-  (cd "$ROOT" && "$PIONC" test ui/packages/shell_ui)
-  if [ "${ZAN_BUILD_TRACE:-0}" = 1 ]; then
-    (cd "$ROOT" && ZAN_RUNTIME_INVENTORY_OUT="$SELF_DIR/inventory.tsv" "$PIONC" test ui/packages/zan_shell)
+test_ui_package() {
+  if [ -n "${ZAN_REACH_DIR:-}" ]; then
+    python3 -B ui/scripts/pion_reach_cache.py "$PIONC" "$1"
   else
-    (cd "$ROOT" && "$PIONC" test ui/packages/zan_shell)
+    "$PIONC" test "ui/packages/$1"
+  fi
+}
+
+run_pion_tests() {
+  (cd "$ROOT" && test_ui_package shell_ui)
+  if [ "${ZAN_BUILD_TRACE:-0}" = 1 ]; then
+    (cd "$ROOT" && ZAN_RUNTIME_INVENTORY_OUT="$SELF_DIR/inventory.tsv" test_ui_package zan_shell)
+  else
+    (cd "$ROOT" && test_ui_package zan_shell)
   fi
   if [ "${ZAN_BUILD_TRACE:-0}" = 1 ]; then
     (cd "$ROOT" && python3 -B ui/scripts/real_browser/build_trace.py --inventory "$SELF_DIR/inventory.tsv")

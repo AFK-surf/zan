@@ -5,9 +5,12 @@ from __future__ import annotations
 
 from collections import deque
 from collections.abc import Mapping
+import argparse
 import concurrent.futures
 import glob
 import os
+from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
@@ -182,7 +185,45 @@ def execute_tasks(
     return completed, boosted
 
 
+WINDOWS_CODE = re.compile(
+    r"_WIN32|_WIN64|WIN32|_MSC_VER|__MINGW32__|IS_WIN|OS_WIN|(?i:windows\.h)|"
+    r"HWND|HMODULE|WINAPI|dcomp|d3d11|dxgi"
+)
+WINDOWS_PYTHON = re.compile(
+    r"win32|Win32|(?:sys\.platform|os\.name|platform\.system\(\)).*(?:Windows|['\"]nt['\"])|"
+    r"ZAN_PREBUILT_UPDATER|ZAN_WIN_|run_win_ci|run_win_tests"
+)
+INCLUDE = re.compile(r'^\s*#\s*include\s*[<"]([^">]+)', re.MULTILINE)
+
+
+def needs_windows(source: str) -> bool:
+    """Follow local includes, including those in embedded C++ and linked companion sources."""
+    test = Path(source)
+    pending = [test, *map(Path, EXTRA_CC_SRCS.get(test.name, []))]
+    seen = set()
+    while pending:
+        path = pending.pop().resolve()
+        if path in seen:
+            continue
+        seen.add(path)
+        text = path.read_text(encoding="utf-8")
+        if WINDOWS_CODE.search(text):
+            return True
+        if path.suffix == ".py" and (path.name.startswith("win_") or WINDOWS_PYTHON.search(text)):
+            return True
+        for name in INCLUDE.findall(text):
+            for base in (path.parent, Path("engine/overlay"), Path("ui/scripts"), Path(".")):
+                candidate = base / name
+                if candidate.is_file():
+                    pending.append(candidate)
+                    break
+    return False
+
+
 def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--windows-only", action="store_true", help="Linux runs the full offline suite alongside this job")
+    args = parser.parse_args()
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
             stream.reconfigure(encoding="utf-8", errors="replace")
@@ -190,10 +231,10 @@ def main() -> int:
     with tempfile.TemporaryDirectory(prefix="zan_cpp_cas_stats_") as stats:
         os.environ[CAS_STATS_ENV] = stats
         os.environ.setdefault(PCH_DIR_ENV, os.path.join(stats, "pch"))
-        return _main(stats)
+        return _main(stats, args.windows_only)
 
 
-def _main(stats: str) -> int:
+def _main(stats: str, windows_only: bool = False) -> int:
     started = time.monotonic()
     try:
         workers = resolve_workers()
@@ -208,6 +249,12 @@ def _main(stats: str) -> int:
     base_cxx = [cxx, *linker_flags(cxx), "-std=c++20", "-Wall", "-Wextra", "-Werror", "-Iengine/overlay"]
     cc_tests = sorted(glob.glob(os.path.join("ui", "scripts", "*_test.cc")))
     py_tests = sorted(glob.glob(os.path.join("ui", "scripts", "*_test.py")))
+
+    if windows_only:
+        cc_tests = [src for src in cc_tests if needs_windows(src)]
+        py_tests = [src for src in py_tests if needs_windows(src)]
+        if not cc_tests or UPDATER_TEST not in map(os.path.basename, py_tests):
+            raise RuntimeError("Windows test discovery lost C++ tests or updater parity")
 
     tasks: list[tuple[str, str, list[list[str]]]] = []
     for src in cc_tests:
