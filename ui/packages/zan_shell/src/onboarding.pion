@@ -1,0 +1,835 @@
+// First run. The host opens the overlay with the intent "welcome"; on macOS over the whole display and above every
+// window (the request's anchor is that display), the browser window itself unseen. The opening plays there: the screen's
+// foot swells and a ridge runs up the desktop from it, bending what it passes over and leaving it dark (`ui::BackdropWarp`: the compositor's own
+// sample of every window, no screen recording permission), and the site's cat comes up large over the foot of the
+// screen. The scene then draws in to a small white window in the middle of the display, which the host makes the
+// overlay's own bounds (`onboardingStage` with its size). That window is all of first run: Welcome with the words on
+// the left and the cat on the right, then, in the same window, the import on the left and its art on the right as the
+// cat draws in to Zan's icon. The browser window shows when the overlay closes. No stage (Windows, a full-screen
+// window): the same window over the browser window. No warp or reduced motion: no opening.
+
+import "dmath"
+import "headless"
+import "lg"
+import "paint"
+import "shell_ui"
+import "signals"
+import "ui"
+import "view"
+
+///| The wave's grid: fine down the screen (the way it travels), coarse across.
+let ob_wave_cols : Int = 24
+let ob_wave_rows : Int = 64
+
+///| The one spring every part of the opening moves on (mass 2, damping 50, stiffness 300: its step from 0 to 1), each
+/// part with its own start (`begin`, s) and pace; `t`: seconds into the part's phase.
+fn ob_ca(t : Double, begin : Double, pace : Double) -> Double {
+  let l = dmath::max(t - begin, 0.0) * 0.7 * pace
+  dmath::max(0.0, dmath::min(1.0, 1.0 - 3.0 * dmath::exp(-10.0 * l) + 2.0 * dmath::exp(-15.0 * l)))
+}
+
+///| The same, sprung loose: it overshoots and rings before it rests.
+fn ob_ca_loose(t : Double, begin : Double, pace : Double) -> Double {
+  let l = dmath::max(t - begin, 0.0) * 0.7 * pace
+  1.0 - dmath::exp(-3.0 * l) * (dmath::cos(11.87434 * l) + 0.252646 * dmath::sin(11.87434 * l))
+}
+
+///| Where the opening is at `ms`: seconds into the hint (held at its end) and into the shock wave after it (0 before).
+fn ob_phase(ms : Double, t : ObTune) -> (Double, Double) {
+  let pace = t.of(OB_SPEED)
+  let hint = t.of(OB_HINT_MS) / 1000.0 * pace
+  let at = ms / 1000.0 * pace
+  (dmath::min(at, hint), dmath::max(at - hint, 0.0))
+}
+
+///| One moment of the opening on the desktop, `ms` from its start, `gone` (0..1) of the way through clearing. The
+/// hint: the foot of the screen swells, its lower half drawn up as if pressed from below. The shock: that lets go and
+/// a ridge bowed across the screen runs up from under its foot, bending the desktop as a lens would across its crest
+/// and pushing it out sideways, fading as it climbs; a second, slighter ridge springs up behind it and stays, ringing,
+/// until the desktop clears. The desktop goes dark with the hint, darker with the shock, then eases.
+pub fn onboarding_wave_frame(ms : Double, t : ObTune, gone~ : Double = 0.0) -> ui::WarpFrame {
+  let (ht, st) = ob_phase(ms, t)
+  let shock = if st > 0.0 { 1.0 } else { 0.0 }
+  let let_go = ob_ca(st, 0.0, 1.0) * shock
+  let lift = ob_ca(ht, 0.0, 0.10) * (1.0 - let_go) * t.of(OB_HINT_LIFT)
+  let band = 1243.55 / 2556.0
+  let ridge_at = ob_mix(-0.18, t.of(OB_RIDGE_TO), ob_ca(st, 0.105, 1.068) * shock)
+  let ridge_on = (1.0 - ob_ca(st, 0.105, 0.46) * shock) * shock
+  let ring_at = 0.12 + 0.16 * ob_ca_loose(st, 0.105, 0.70) * shock + 0.035 * ob_ca(st, 0.105, 0.30) * shock
+  let ring_on = ob_ca(st, 0.105, 3.0) * shock * (1.0 - gone)
+  let (bend, push, ring) = (t.of(OB_REFRACT), t.of(OB_MESH), t.of(OB_RECOIL))
+  let (wide, bow) = (t.of(OB_RIDGE_W), t.of(OB_CURVE))
+  let grid = ui::WarpGrid::from_displacement(ob_wave_cols, ob_wave_rows, fn(u, v) {
+    // (up the screen from its foot, and across it from its middle)
+    let y = 1.0 - v
+    let x = (u - 0.5) * 2.0
+    let depth = dmath::max(0.0, dmath::min(1.0, (band - y) / band))
+    let mut up = depth * ob_mix(0.25, 0.34, ob_smooth(0.75, 1.0, depth)) * band * lift
+    let mut across = 0.0
+    let nl = dmath::sqrt(0.0081 * x * x + 1.0)
+    let (nx, ny) = (-0.09 * x / nl, 1.0 / nl)
+    let d = y - (ridge_at + bow * x * x)
+    let q = d / wide
+    let lens = -2.0 * q * dmath::exp(-q * q)
+    let body = dmath::exp(-(d / 0.17) * (d / 0.17))
+    let by = (lens * 0.010 * bend + body * 0.0035 * push) * ridge_on
+    up = up + ny * by
+    across = across + nx * by - 0.10 * x * x.abs() * body * push * ridge_on
+    let rq = (y - (ring_at + 0.030 * x * x)) / 0.085
+    let rby = -2.0 * rq * dmath::exp(-rq * rq) * 0.0035 * ring * ring_on
+    up = up + ny * rby
+    across = across + nx * rby
+    (across, -up)
+  })
+  let dim_on = dmath::max(ob_ca(ht, 0.0, 0.40), ob_ca(st, 0.0, 1.10) * shock)
+  let dim = ob_mix(t.of(OB_DIM), t.of(OB_DIM_REST), ob_ca(st, 0.36, 0.50) * shock) * dim_on
+  let soft = dmath::max(0.5 * ob_ca(ht, 0.0, 0.64) * (1.0 - let_go), 0.875 * (1.0 - ob_ca(st, 0.13, 0.46) * shock) * shock)
+  ui::WarpFrame::new(grid, blur=t.of(OB_BLUR) * soft * (1.0 - gone), dim=dim, opacity=1.0)
+}
+
+///| The opening's whole run on the desktop at `ms` from its start: the hint and the shock, then (as the scene draws
+/// in) the desktop cleared and the warp itself gone, so nothing shows when it is released.
+pub fn onboarding_opening_frame(ms : Double, t : ObTune) -> ui::WarpFrame {
+  let lift_at = t.of(OB_SHRINK_AT)
+  if ms <= lift_at { return onboarding_wave_frame(ms, t) }
+  let s = ob_smooth(0.0, 1.0, (ms - lift_at) / t.of(OB_SHRINK_MS))
+  let f = onboarding_wave_frame(ms, t, gone=s)
+  // (the warp's dim is of what it still shows: over its own fade, the desktop's is dim * (1 - s))
+  ui::WarpFrame::new(f.grid, blur=f.blur, dim=f.dim / (1.0 + s), opacity=1.0 - s * s)
+}
+
+///| The opening over the display `wid` is on, above every window but the overlay's, in one run (a second run started
+/// over the first shows a frame of neither); None where the host cannot warp the desktop.
+pub fn onboarding_wave_play(wid : Int, t : ObTune) -> Option[ui::BackdropWarp] {
+  if !ui::backdrop_warp_supported() { return None }
+  let total = t.of(OB_SHRINK_AT) + t.of(OB_SHRINK_MS)
+  // (as many moments as the host takes, at most)
+  let n = dmath::min(560.0, dmath::max(8.0, total / 1000.0 * 72.0)).to_int()
+  let frames : Array[ui::WarpFrame] = []
+  for i in 0..<n {
+    frames.push(onboarding_opening_frame(total * i.to_double() / (n - 1).to_double(), t))
+  }
+  match ui::BackdropWarp::fullscreen(at_window=wid, cols=ob_wave_cols, rows=ob_wave_rows, sample_scale=0.5) {
+    Some(w) => if w.play(frames, total) { Some(w) } else { w.release(); None }
+    None => None
+  }
+}
+
+///| The window: Welcome's size (tall: the cat in a tinted half on top, its words under it), how tall that top half
+/// is, the import's size (its steps on the left, its art on the right), the room round it for its shadow, and how
+/// wide the import's left half is.
+///| Welcome's words coming in: how long it all takes, how long each takes, how long after the one before each starts,
+/// and how far under its place each starts (ms, ms, ms, points).
+let ob_enter_ms : Double = 960.0
+let ob_enter_each : Double = 600.0
+let ob_enter_gap : Double = 120.0
+let ob_enter_rise : Double = 24.0
+
+///| How far in from the window's sides Next sits (the import's own margin).
+let ob_next_inset : Double = 28.0
+
+///| How much white the window's ground keeps over its glass.
+let ob_glass_white : Double = 0.6
+let ob_glass_dark : Double = 0.5
+let ob_hero_w : Double = 380.0
+let ob_hero_h : Double = 520.0
+let ob_hero_top : Double = 216.0
+///| The import's window: as wide as Welcome's, taller, its banner (the same sky, lower) over the step.
+let ob_w : Double = 380.0
+let ob_h : Double = 640.0
+let ob_banner : Double = 128.0
+let ob_room : Double = 48.0
+
+///| The cat's coat, as a shade of it is seen through the Dock (0xRRGGBB).
+let ob_coat : Int = 0x2A1A20
+
+///| How far above the Dock's edge the cat's paws rest, so that only its toes come over the Dock.
+let ob_dock_lift : Double = 30.0
+
+///| How far under the top of the Dock's room its own top edge lies.
+let ob_dock_lip : Double = 2.0
+
+///| How far down the cat's room and its foot have come for how far the room has opened: the foot of the room is at the
+/// banner's edge well before the rest settles, so the cat is never left cut off in mid-air above that edge.
+fn ob_drop(f : Double) -> Double {
+  1.0 - (1.0 - f) * (1.0 - f)
+}
+
+///| What lifts the window off the desktop: its shadow (how soft, how far down, how dark), the dark hairline about it,
+/// and the light along its rim.
+let ob_lift : (Double, Double, Int64) = (36.0, 12.0, 0x00000070L)
+let ob_rim_dark : Int64 = 0x00000026L
+
+///| The import's banner: the browser brought from, the way across, and Zan (the cat, in its icon's tile). The tiles'
+/// size, the room between them, and how far down the banner they sit.
+let ob_icon : Double = 64.0
+let ob_icon_gap : Double = 56.0
+let ob_icon_top : Double = 28.0
+
+///| The row under the tiles that says how far along the browsers set out on are: how big each one's icon is, the room
+/// between them, and how far down the banner the row sits.
+///| How wide the cat is in the import's banner when it has it to itself.
+let ob_free_w : Double = 150.0
+let ob_step_icon : Double = 12.0
+let ob_step_room : Double = 7.0
+let ob_step_top : Double = 104.0
+
+///| How many of the browsers ticked the banner shows at once.
+let ob_from_most : Int = 6
+
+fn ob_mix(a : Double, b : Double, u : Double) -> Double {
+  a + (b - a) * u
+}
+
+///| `look`, thirty times a second for as long as `v` is there.
+fn ob_watch(v : view::View, look : () -> Unit) -> Unit {
+  look()
+  let _ = v.at_moment(v.cause_at() + 33.0, fn() { ob_watch(v, look) })
+}
+
+///| Whether the overlay is first run's.
+pub fn onboarding_on(store : SidebarStore) -> Bool {
+  store.overlay_open.get() && store.overlay_intent.get() == "welcome"
+}
+
+///| First run's window in the overlay `root`, and the opening before it where the host staged one.
+pub fn build_onboarding(root : view::View, store : SidebarStore) -> Unit {
+  root.show(fn() { onboarding_on(store) }, at_once=true, fn(page : view::View) -> Unit {
+    // (light or dark as the theme is: no appearance of its own)
+    let dark = fn() { lg::is_dark_in(page) }
+    let _ = page.over(true)
+    let still = ui::reduced_motion()
+    // The opening's numbers.
+    let t = ob_tune_new()
+    // Staged: the host opened the overlay over a display (the anchor) with the browser window unseen.
+    let staged = fn() { store.overlay_anchor.get().w > 0 }
+    // How far the scene has drawn in to the window; whether the cat is in; how far the words are; how far the window
+    // has gone from Welcome to the import.
+    let drawn_in = signals::signal(0.0)
+    let cat_in = signals::signal(false)
+    let words_in = signals::signal(0.0)
+    // (how far Welcome's words are through coming in, one after another: 0..1 over ob_enter_ms)
+    let enter = signals::signal(0.0)
+    // One of them, `nth` in turn: how far in it is, on the spring.
+    let entered = fn(nth : Int) -> Double {
+      ob_spring((enter.get() * ob_enter_ms - nth.to_double() * ob_enter_gap) / ob_enter_each, k=7.0)
+    }
+    let wording = signals::ref_new(false)
+    let importing = signals::signal(false)
+    let to_icon = signals::signal(0.0)
+    // How far the import's banner has gone back to the cat alone, big and alive, with no browser ticked to bring from.
+    let free = signals::signal(0.0)
+    let settled = signals::signal(false)
+    let u_in = fn() { ob_spring(drawn_in.get(), k=t.of(OB_SHRINK_SPRING)) }
+    // Where the window is in the overlay: all of it, drawing in to its own size in the middle (where the host then
+    // puts the overlay's bounds, so it stays where it is on the screen).
+    // How far the window has been dragged from the middle of the display.
+    let moved = signals::signal((0.0, 0.0))
+    let card = fn() -> (Double, Double, Double, Double) {
+      let w = page.window_w()
+      let h = page.window_h()
+      let u = u_in()
+      // (Welcome's window, widening to the import's as the cat becomes the icon)
+      let cw = ob_mix(ob_hero_w, ob_w, to_icon.get())
+      let ch = ob_mix(ob_hero_h, ob_h, to_icon.get())
+      let (mx, my) = moved.get()
+      ((((w - cw) / 2.0).floor() + mx) * u, (((h - ch) / 2.0).floor() + my) * u, ob_mix(w, cw, u), ob_mix(h, ch, u))
+    }
+    // The cat: wide over the foot of the screen, then at the foot of Welcome's sky, then Zan's icon in the middle of
+    // the import's banner: in the middle all along.
+    let cat_w = fn() {
+      let (_, _, w, h) = card()
+      let big = dmath::min(page.window_h() * t.of(OB_CAT_BIG), page.window_w() * 0.9)
+      let _ = (w, h)
+      ob_mix(ob_mix(ob_mix(big, t.of(OB_CAT_W), u_in()), ob_icon * 1.19, to_icon.get()), dmath::min(t.of(OB_CAT_W), ob_free_w), free.get())
+    }
+    // The import's banner. The browsers shown at its left: every one ticked while they are being chosen, then the one
+    // in hand.
+    let froms = fn() -> Array[String] {
+      let a = store.arc_import.get()
+      if a.step != ARC_STEP_SOURCE { return [a.source_id] }
+      let picked = arc_picked_sources(a)
+      if picked.length() > 0 { picked } else { [""] }
+    }
+    // How it is laid out: two tiles of one size either side of the way across, the row in the middle of the window
+    // (where the browsers' tile stands, where Zan's does). Several browsers share their tile, small, as in a folder.
+    let banner = fn() -> (Double, Double) {
+      let first = ((ob_w - (2.0 * ob_icon + ob_icon_gap)) / 2.0).floor()
+      (first, first + ob_icon + ob_icon_gap)
+    }
+    // (every browser there is to show, each with a place of its own to draw in so that it moves and is not swapped)
+    let from_ids = fn() -> Array[String] {
+      let a = store.arc_import.get()
+      let out : Array[String] = []
+      for src in a.sources { if out.length() < ob_from_most { out.push(src.id) } }
+      if a.source_id != "" && !out.contains(a.source_id) { out.push(a.source_id) }
+      out
+    }
+    // (the `nth` of those: how big it is drawn, where its middle is from the tile's corner, and how much it shows.
+    // One alone fills the tile's place, with no tile about it.)
+    let from_cell = fn(nth : Int) -> (Double, Double, Double, Double) {
+      let ids = from_ids()
+      let shown = froms()
+      let mut at = -1
+      if nth < ids.length() { for i in 0..<shown.length() { if shown[i] == ids[nth] && i < ob_from_most { at = i } } }
+      if at < 0 { return (8.0, ob_icon / 2.0, ob_icon / 2.0, 0.0) }
+      let n = if shown.length() < ob_from_most { shown.length() } else { ob_from_most }
+      // (an app's icon is drawn with clear room about it: bigger by that much, and moved by as much as its mark is off
+      // the middle, what is seen of it is Zan's tile's size and in its place)
+      if n <= 1 {
+        let (part, low) = source_icon_body(ids[nth])
+        let size = ob_icon / part
+        return (size, ob_icon / 2.0, ob_icon / 2.0 - low * size, 1.0)
+      }
+      let cols = if n <= 4 { 2 } else { 3 }
+      let size = if cols == 2 { 23.0 } else { 15.0 }
+      let room = if cols == 2 { 5.0 } else { 4.0 }
+      let rows = (n + cols - 1) / cols
+      let row = at / cols
+      let in_row = if row == rows - 1 { n - row * cols } else { cols }
+      let row_w = in_row.to_double() * size + (in_row - 1).to_double() * room
+      let all_h = rows.to_double() * size + (rows - 1).to_double() * room
+      (size, (ob_icon - row_w) / 2.0 + (at - row * cols).to_double() * (size + room) + size / 2.0,
+        (ob_icon - all_h) / 2.0 + row.to_double() * (size + room) + size / 2.0, 1.0)
+    }
+    // (whether the tile is there: not about one browser alone)
+    let from_tile = fn() -> Double {
+      let shown = froms()
+      if shown.length() == 1 && shown[0] != "" { 0.0 } else { 1.0 }
+    }
+    // A number that goes over to `want` as it changes, not at once.
+    let glide = fn(v : view::View, want : () -> Double) -> () -> Double {
+      let first = signals::untracked(want)
+      let from = signals::ref_new(first)
+      let goal = signals::ref_new(first)
+      let t = signals::signal(1.0)
+      let turn = signals::ref_new(0)
+      let now = fn() { let u = ob_spring(t.get(), k=7.0); ob_mix(from.v, goal.v, u) }
+      v.reacts(want, fn(x : Double) {
+        if x == goal.v { return }
+        from.v = if still { x } else { signals::untracked(now) }
+        goal.v = x
+        turn.v = turn.v + 1
+        let mine = turn.v
+        t.set(0.0)
+        if still { t.set(1.0) } else { ob_run(v, v.cause_at(), 420.0, fn(u) { if turn.v == mine { t.set(u) } }, fn() { () }) }
+      })
+      now
+    }
+    let cat_x = fn() {
+      let (_, _, w, _) = card()
+      ob_mix(ob_mix(w * 0.5, banner().1 + ob_icon / 2.0 + 8.5, to_icon.get()), w * 0.5, free.get())
+    }
+    // A Dock along the display's foot (macOS; the host says how far up its room reaches): the cat comes up behind it
+    // and rests its paws on its top edge, a little under where that room ends, its body a shade seen through the
+    // Dock. 0: none, and the cat rests on the foot of the screen.
+    let dock = fn() {
+      let a = store.overlay_anchor.get()
+      if a.w > 0 && a.y > ob_dock_lip.to_int() { a.y.to_double() - ob_dock_lip } else { 0.0 }
+    }
+    // (the paws rest 0.7955 of the picture's width down it: on the scene's foot, then the icon's)
+    let cat_foot = fn() {
+      let (_, _, _, h) = card()
+      // (on the foot of the screen, or on the Dock where one lies along it, then on the foot of Welcome's top half,
+      // then the icon's)
+      ob_mix(ob_mix(h - (ob_hero_h - ob_hero_top) * u_in() - (if dock() > 0.0 { dock() + ob_dock_lift } else { 0.0 }) * (1.0 - u_in()), ob_icon_top + ob_icon - 8.0, to_icon.get()), ob_banner, ob_drop(free.get()))
+    }
+    // How tall the sky is: all of the scene before the window has drawn in, Welcome's top, then the import's banner.
+    let sky_h = fn() {
+      let (_, _, _, h) = card()
+      ob_mix(h - (ob_hero_h - ob_hero_top) * u_in(), ob_banner, to_icon.get())
+    }
+    let cat = onboarding_cat(page, 576.0, still=still)
+    // (behind the Dock: the host lays a shade of its coat under the Dock, as wide as its body there, for as long as
+    // it rests on it)
+    let dock_shade = signals::signal(0.0)
+    // (while the opening still warps the Dock there is no edge to rest on: the coat runs on down over it, and draws
+    // up to the edge as the Dock clears)
+    // (its paws rest a little above the Dock's edge, the toes over it: under them the coat runs on down to the edge)
+    page.reacts(fn() { if dock() > 0.0 { (ob_dock_lift + 1.0 + (dock() + ob_dock_lip + 12.0) * (1.0 - dock_shade.get())) * (1.0 - ob_smooth(0.0, 0.3, u_in())) / cat_w() } else { 0.0 } }, fn(by : Double) { cat.sink_ledge(by) })
+    page.reacts(fn() { if dock() > 0.0 { dock_shade.get() * (1.0 - ob_smooth(0.0, 0.3, u_in())) } else { -1.0 } }, fn(by : Double) {
+      if by < 0.0 { return }
+      let w = signals::untracked(cat_w) * 0.86
+      (store.invoke)("onboardingDockShade", "{\"cx\":" + (page.window_w() / 2.0).round().to_int().to_string() + ",\"w\":" + w.round().to_int().to_string() + ",\"rgb\":" + ob_coat.to_string() + ",\"a\":" + (by * 100.0).round().to_int().to_string() + "}")
+    })
+    let finish = fn() { ov_close(store) }
+    let busy = fn() { importing.get() && store.arc_import.get().phase == ARC_IMPORTING }
+    let wave : signals::Ref[Option[ui::BackdropWarp]] = signals::ref_new(None)
+    // The host lets the pointer in over the window only: it is told the window's size, and how far from the middle
+    // of the display it has been dragged.
+    // The window's ground is glass where the host can frost what is behind the overlay (the staged opening, which
+    // is where the desktop shows through it): white while it draws in, thinning to the glass once it has settled.
+    let glassy = ui::backdrop_warp_supported()
+    // (its buttons and rows are glass too)
+    arc_glass_on(true)
+    page.owns(fn() { arc_glass_on(false) })
+    // How much of the window's ground is there yet, as it draws in: its veil and the glass behind it come together.
+    let ground_in = fn() { ob_smooth(t.of(OB_WHITE_FROM), dmath::max(t.of(OB_WHITE_FROM) + 0.01, t.of(OB_WHITE_BY)), drawn_in.get()) }
+    // (the host puts the glass behind the window where it is drawn now: told whenever that moves or changes size)
+    let glass_at = fn() {
+      if !glassy || !signals::untracked(staged) { return }
+      let a = (signals::untracked(ground_in) * 100.0).round().to_int()
+      if a <= 0 { return }
+      let (mx, my) = moved.untracked()
+      let (_, _, gw, gh) = signals::untracked(card)
+      (store.invoke)("onboardingGlass", "{\"w\":" + gw.round().to_int().to_string() + ",\"h\":" + gh.round().to_int().to_string() + ",\"dx\":" + mx.round().to_int().to_string() + ",\"dy\":" + my.round().to_int().to_string() + ",\"r\":" + (t.of(OB_RADIUS) * signals::untracked(u_in)).round().to_int().to_string() + ",\"a\":" + a.to_string() + ",\"dark\":" + (if signals::untracked(dark) { "true" } else { "false" }) + "}")
+    }
+    // (the glass is the theme's too)
+    page.reacts(at_start=false, dark, fn(_d : Bool) { glass_at() })
+    let stage_at = fn(w : Double, h : Double) {
+      let (mx, my) = moved.untracked()
+      (store.invoke)("onboardingStage", "{\"w\":" + w.to_int().to_string() + ",\"h\":" + h.to_int().to_string() + ",\"dx\":" + mx.round().to_int().to_string() + ",\"dy\":" + my.round().to_int().to_string() + "}")
+    }
+    // The window's ground and shadow come in over the last of the drawing in, so nothing waits for it to end. (The
+    // words wait for the window to be its size: `settle` starts them.)
+    let words = fn() {
+      if wording.v { return }
+      wording.v = true
+      ob_run(page, page.cause_at(), t.of(OB_WORDS_MS), fn(u) { words_in.set(ob_spring(u)) }, fn() { () })
+    }
+    // The opening's end: the host makes the overlay the window, the desktop clears.
+    let settle = fn() {
+      if settled.untracked() { return }
+      settled.set(true)
+      drawn_in.set(1.0)
+      cat_in.set(true)
+      // (the warp has cleared and hidden itself by now; it is let go a little later, unseen)
+      match wave.v {
+        Some(w) => { let _ = page.at_moment(page.cause_at() + 300.0, fn() { w.release() }); wave.v = None }
+        None => ()
+      }
+      // The other browsers are looked for now, so Next has them.
+      arc_import_open(store)
+      if signals::untracked(staged) {
+        stage_at(ob_hero_w, ob_hero_h)
+        glass_at()
+      }
+      words()
+      ob_run(page, page.cause_at(), ob_enter_ms, fn(u) { enter.set(u) }, fn() { () })
+    }
+    let go_import = fn() {
+      if importing.untracked() { return }
+      importing.set(true)
+      cat.rest()
+      cat.tuck_paws(true)
+      // (the window the host lets the pointer in over is the import's from here)
+      if signals::untracked(staged) {
+        stage_at(ob_w, ob_h)
+      }
+      ob_run(page, page.cause_at(), if still { 1.0 } else { t.of(OB_IMPORT_MS) }, fn(u) { to_icon.set(ob_spring(u)); glass_at() }, fn() { () })
+    }
+    // (not staged: the browser window is behind, dimmed)
+    let _ = page.box(fn(scrim : view::View) -> Unit {
+      let _ = scrim.over(true).ground(view::Live::By(fn() { if staged() { 0x00000000L } else { lg::alpha(0x00000052L, words_in.get()) } }))
+    })
+    // `clock`: ms into the opening.
+    let clock = signals::signal(-1.0)
+    let phase = fn() { let c = clock.get(); if c < 0.0 { (0.0, 0.0, 0.0) } else { let (ht, st) = ob_phase(c, t); (ht, st, if st > 0.0 { 1.0 } else { 0.0 }) } }
+    let live = fn() { if clock.get() < 0.0 { 0.0 } else { 1.0 - u_in() } }
+    // The coloured light that rides the ridge, over the whole display and under the scene.
+    let light = ob_light(page)
+    let _ = ui::shader_view(page.box(fn(c : view::View) -> Unit {
+      let _ = c.over(true, edges=(Some(0.0), Some(0.0), None, None)).points(false)
+      .width(view::Live::By(fn() { Some(page.window_w()) }))
+      .height(view::Live::By(fn() { Some(page.window_h()) }))
+    }), light.picture())
+    page.reacts(fn() {
+      let (ht, st, on) = phase()
+      (ht, st, on, live())
+    }, fn(v : (Double, Double, Double, Double)) {
+      let (ht, st, on, show) = v
+      let gl = t.of(OB_GLOW)
+      light.draw(ht, st, show, rainbow=t.of(OB_RAINBOW), fringe=t.of(OB_CHROMA) * t.of(OB_REFRACT) * 0.4,
+        ripple=t.of(OB_CHROMA) * t.of(OB_RECOIL) * 0.2, to=t.of(OB_RIDGE_TO), wide=t.of(OB_RIDGE_W), bow=t.of(OB_CURVE),
+        hint_s=t.of(OB_HINT_MS) / 1000.0 * t.of(OB_SPEED), motes=t.of(OB_MOTES), mote_size=t.of(OB_MOTE_SIZE), mote_rate=t.of(OB_MOTE_RATE),
+        aspect=page.window_w() / dmath::max(1.0, page.window_h()), arc=t.of(OB_RAINBOW_R), soft=t.of(OB_RAINBOW_SOFT),
+        // The glows (drawn by the light itself: blurring boxes this large outruns the GPU's room on a big display):
+        // one swelling at the screen's foot with the hint, a smaller one in it, and one riding up behind the ridge.
+        glow_at=(1.0 + 0.666 * ob_ca(st, 0.0, 0.30) * on, 0.99 + 0.666 * ob_ca(st, 0.0, 0.30) * on, ob_mix(1.12, 0.615, ob_ca(st, 0.105, 0.828) * on)),
+        glow_lit=(0.42 * ob_ca(ht, 0.0, 0.76) * show * gl, 0.75 * ob_ca(ht, 0.0, 0.592) * show * gl, 0.63 * (1.0 - ob_ca(st, 0.105, 0.808)) * on * show * gl))
+    }, at_start=true)
+    let body = fn(scene : view::View) -> Unit {
+      let _ = scene.over(true, edges=(Some(0.0), Some(0.0), None, None)).clip()
+      .offset(view::Live::By(fn() { let (x, y, _, _) = card(); (x, y) }))
+      .width(view::Live::By(fn() { let (_, _, w, _) = card(); Some(w) }))
+      .height(view::Live::By(fn() { let (_, _, _, h) = card(); Some(h) }))
+      .radius(view::Live::By(fn() { t.of(OB_RADIUS) * u_in() }))
+      .ground(view::Live::By(fn() { lg::alpha(if dark() { 0x1C1C1EFFL } else { 0xFFFFFFFFL }, ground_in() * (if glassy && staged() { if dark() { ob_glass_dark } else { ob_glass_white } } else { 1.0 })) }))
+      // Lifted off the desktop: a deep shadow under it, and a dark hairline about it that the bright rim inside sits against.
+      .shadow(view::Live::By(fn() { (ob_lift.0, ob_lift.1, lg::alpha(ob_lift.2, words_in.get())) }))
+      .ring(view::Live::By(fn() { (1.0, 0.0, lg::alpha(ob_rim_dark, words_in.get())) }))
+      // A press on the window itself drags it about the display (the overlay is the whole display, so the window is
+      // moved inside it); the host hears where it was let go.
+      let grip = signals::ref_new((0.0, 0.0, 0.0, 0.0))
+      let drag_window = fn(d : view::Drag) {
+        if !settled.untracked() || !signals::untracked(staged) { return }
+        match d.kind {
+          view::DragIs::Down => { let (mx, my) = moved.untracked(); grip.v = (d.wx, d.wy, mx, my) }
+          view::DragIs::Moved => {
+            let (gx, gy, mx, my) = grip.v
+            let (_, _, cw, ch) = signals::untracked(card)
+            // (never wholly off the display)
+            let rx = (page.window_w() + cw) / 2.0 - 80.0
+            let ry = (page.window_h() + ch) / 2.0 - 80.0
+            moved.set((ob_clamp(mx + d.wx - gx, -rx, rx), ob_clamp(my + d.wy - gy, -(page.window_h() - ch) / 2.0, ry)))
+            // (the glass behind it goes with it)
+            glass_at()
+          }
+          _ => { let (_, _, cw, ch) = signals::untracked(card); stage_at(cw, ch) }
+        }
+      }
+      // (the dialog keeps presses on its own ground to itself, so the window has a layer of its own under all it
+      // shows that takes them; a press is found by what is drawn, hence its faint ground)
+      let _ = scene.box(fn(g : view::View) -> Unit {
+        let _ = g.over(true).ground(0xFFFFFF01L).on_drag(drag_window)
+      })
+      // The sky the cat looks over the foot of: Welcome's top, and lower, the import's banner.
+      let top = scene.box(fn(b : view::View) -> Unit {
+        let _ = b.over(true, edges=(Some(0.0), Some(0.0), Some(0.0), None)).clip()
+        .height(view::Live::By(fn() { Some(sky_h()) }))
+        .points(view::Live::By(fn() { !importing.get() }))
+        // (on Welcome, the same see-through ground and shade rising from its foot as the import's banner has while the
+        // cat has it: the sky lies a step behind the page under it)
+        let sky = fn() { words_in.get() * (1.0 - ob_smooth(0.0, 0.6, to_icon.get())) }
+        let _ = b.ground(view::Live::By(fn() { lg::alpha(if dark() { 0xFFFFFF0BL } else { 0xFFFFFF47L }, sky()) }))
+        .inset_shadows(view::Live::By(fn() {
+          let k = sky()
+          [paint::inset_shadow(color=lg::alpha(0x000000FFL, (if dark() { 0.30 } else { 0.12 }) * k), dy=-16.0, blur=32.0, spread=-16.0),
+            paint::inset_shadow(color=lg::alpha(0x000000FFL, (if dark() { 0.16 } else { 0.06 }) * k), dy=-5.0, blur=10.0, spread=-5.0),
+            // (and a glint along the foot itself, the lip of the page under it catching the light)
+            paint::inset_shadow(color=lg::alpha(0xFFFFFFFFL, (if dark() { 0.10 } else { 0.5 }) * k), dy=-1.0, blur=0.0, spread=0.0)]
+        }))
+        // (on Welcome; and, fainter, in the import while the cat has the banner)
+        let lit = fn() { dmath::max(words_in.get() * (1.0 - ob_smooth(0.0, 0.6, to_icon.get())), 0.5 * ob_smooth(0.3, 1.0, free.get())) }
+        // No ground of its own: the window's glass, with a low warm light behind the cat.
+        for haze in [(300.0, 150.0, 0.86, 0xFF8A5CFFL, 0.30), (240.0, 90.0, 1.0, 0xFFB03CFFL, 0.42)] {
+          let (hw, hh, at, ink, strength) = haze
+          let _ = b.box(fn(g : view::View) -> Unit {
+            let _ = g.over(true, edges=(Some(0.0), Some(0.0), None, None)).points(false)
+            .width(hw).height(hh).radius(hh / 2.0)
+            .offset(view::Live::By(fn() { let (_, _, w, _) = card(); ((w - hw) / 2.0, sky_h() * at - hh / 2.0) }))
+            .ground(view::Live::By(fn() { lg::alpha(ink, strength * lit()) }))
+            .blur(36.0)
+          })
+        }
+      })
+      // The import's banner: the browser brought from, the way across, and Zan's tile, which the cat comes to sit in.
+      // The room the cat has in the import: Zan's tile, opening out into the whole banner (and a little under it, for
+      // its toes) while nothing is ticked. (x, y, wide, tall, corner)
+      // (the room under it opens only once its paws are on the edge: until then the coat is drawn on under the edge,
+      // and would show there)
+      let cat_room = fn() -> (Double, Double, Double, Double, Double) {
+        let f = free.get()
+        let y = ob_mix(ob_icon_top, 0.0, f)
+        let toes = 26.0 * ob_smooth(0.9, 1.0, f) * cat.hang_now()
+        (ob_mix(banner().1, 0.0, f), y, ob_mix(ob_icon, ob_w, f),
+          ob_mix(ob_icon_top + ob_icon, ob_banner, ob_drop(f)) - y + toes, ob_icon * 0.225 * (1.0 - f))
+      }
+      // (the tiles: in with the import, out again while the cat has the banner to itself)
+      let tiles = fn() { ob_smooth(0.45, 1.0, to_icon.get()) * (1.0 - ob_smooth(0.0, 0.5, free.get())) }
+      let _ = scene.box(fn(from : view::View) -> Unit {
+        let there = glide(from, from_tile)
+        let _ = from.over(true, edges=(Some(0.0), Some(ob_icon_top), None, None)).width(ob_icon).height(ob_icon)
+        .offset(view::Live::By(fn() { (banner().0, 0.0) }))
+        .radius(ob_icon * 0.225).points(false)
+        .shadow(view::Live::By(fn() { (14.0, 4.0, lg::alpha(0x00000014L, there() * tiles() * (if dark() { 0.0 } else { 1.0 }))) }))
+        // (a pane of the window's glass, as the rows under it are)
+        arc_pane(from, fn() { if dark() { 0xFFFFFF24L } else { 0xFFFFFF9EL } }, strength=fn() { dmath::min(1.0, there() * tiles()) })
+      })
+      for nth in 0..<(ob_from_most + 1) {
+        let _ = scene.box(fn(from : view::View) -> Unit {
+          let size = glide(from, fn() { from_cell(nth).0 })
+          let cx = glide(from, fn() { from_cell(nth).1 })
+          let cy = glide(from, fn() { from_cell(nth).2 })
+          let shows = glide(from, fn() { from_cell(nth).3 })
+          // (drawn at the tile's size and scaled about its middle to the size its place gives it)
+          let _ = from.over(true, edges=(Some(0.0), Some(ob_icon_top), None, None)).width(ob_icon).height(ob_icon).points(false).center()
+          .alpha(view::Live::By(fn() { dmath::max(0.0, dmath::min(1.0, shows())) * tiles() }))
+          .offset(view::Live::By(fn() { (banner().0 + cx() - ob_icon / 2.0, cy() - ob_icon / 2.0) }))
+          .scale(view::Live::By(fn() { dmath::max(0.05, size() / ob_icon) }))
+          source_icon_view(from, fn() { let ids = from_ids(); if nth < ids.length() { ids[nth] } else { "" } }, ob_icon, fallback_size=34.0, fallback_ink=fn(s) { s.ink_secondary })
+        })
+      }
+      let _ = scene.box(fn(way : view::View) -> Unit {
+        let _ = way.over(true, edges=(Some(0.0), Some(ob_icon_top), None, None)).width(ob_icon_gap).height(ob_icon)
+        .offset(view::Live::By(fn() { (banner().1 - ob_icon_gap, 0.0) }))
+        .row(true).center().lines_up(Some(view::Along::Middle)).gap(1.0).points(false)
+        .alpha(view::Live::By(fn() { ob_smooth(0.6, 1.0, to_icon.get()) * (1.0 - ob_smooth(0.0, 0.5, free.get())) }))
+        for strength in [0.22, 0.42, 0.7] {
+          let _ = shell_ui::shell_icon(way, shell_ui::ICON_CHEVRON_RIGHT, size=shell_ui::IC_SM, color_by=fn() { lg::alpha(lg::surface_in(way).ink, strength) }, weight=icons::IconWeight::Semibold)
+        }
+      })
+      let _ = scene.box(fn(zan : view::View) -> Unit {
+        // (Zan's tile opens out into the whole banner as the cat is given it, and closes back to the tile: the cat is
+        // cut by this same outline all the way, so it is never seen half out of a tile. Its ground stays, as the
+        // banner's; its hairline and shadow, a tile's, go)
+        let there = fn() { ob_smooth(0.45, 1.0, to_icon.get()) }
+        let tile = fn() { 1.0 - ob_smooth(0.3, 0.9, free.get()) }
+        let _ = zan.over(true, edges=(Some(0.0), Some(0.0), None, None))
+        .offset(view::Live::By(fn() { let (x, y, _, _, _) = cat_room(); (x, y) }))
+        .width(view::Live::By(fn() { let (_, _, w, _, _) = cat_room(); Some(w) }))
+        .height(view::Live::By(fn() { let (_, _, _, h, _) = cat_room(); Some(dmath::min(h, ob_mix(ob_icon_top + ob_icon, ob_banner, ob_drop(free.get())) - ob_mix(ob_icon_top, 0.0, free.get()))) }))
+        .radius(view::Live::By(fn() { let (_, _, _, _, r) = cat_room(); r })).points(false)
+        // (see-through, so that opened out over the banner it is only a little apart from the page under it)
+        .ground(view::Live::By(fn() { if dark() { 0xFFFFFF0BL } else { 0xFFFFFF47L } }))
+        // (opened out, a shade rising from its foot: the banner lies a step behind the page under it)
+        .inset_shadows(view::Live::By(fn() {
+          let k = ob_smooth(0.5, 1.0, free.get()) * there()
+          [paint::inset_shadow(color=lg::alpha(0x000000FFL, (if dark() { 0.30 } else { 0.12 }) * k), dy=-16.0, blur=32.0, spread=-16.0),
+            paint::inset_shadow(color=lg::alpha(0x000000FFL, (if dark() { 0.16 } else { 0.06 }) * k), dy=-5.0, blur=10.0, spread=-5.0),
+            // (and a glint along the foot itself, the lip of the page under it catching the light)
+            paint::inset_shadow(color=lg::alpha(0xFFFFFFFFL, (if dark() { 0.10 } else { 0.5 }) * k), dy=-1.0, blur=0.0, spread=0.0)]
+        }))
+        .edge(view::Live::By(fn() { (if tile() > 0.0 { 1.0 } else { 0.0 }, lg::alpha(if dark() { 0xFFFFFF1FL } else { 0x00000014L }, tile())) }))
+        .shadow(view::Live::By(fn() { (14.0, 4.0, lg::alpha(0x00000014L, there() * tile())) }))
+        .alpha(view::Live::By(there))
+      })
+      // How far along: each browser set out on, small, in turn. Still to come: grey and faint; passed by: grey; the
+      // one in hand: grey, a little bigger; brought over: its own colours, lit as it is done.
+      let plan = fn() -> Array[String] {
+        let a = store.arc_import.get()
+        if a.step == ARC_STEP_SOURCE || a.plan.length() < 2 { [] } else { a.plan }
+      }
+      // (0 still to come, 1 passed by, 2 brought over, 3 in hand)
+      let plan_is = fn(nth : Int) -> Int {
+        let ids = plan()
+        if nth >= ids.length() { return 0 }
+        let a = store.arc_import.get()
+        // (brought over as soon as its import ends with something come over, not only once its steps are left)
+        let here = a.source_id == ids[nth]
+        let over = here && ((a.step == ARC_STEP_IMPORT && a.phase == ARC_DONE && arc_outcome(store, a) != 2) || a.step == ARC_STEP_EXTENSIONS)
+        if a.brought.contains(ids[nth]) || over { 2 } else if a.passed.contains(ids[nth]) { 1 } else if a.source_id == ids[nth] && a.step != ARC_STEP_DONE { 3 } else { 0 }
+      }
+      let plan_x = fn(nth : Int) -> Double {
+        let n = dmath::min(plan().length().to_double(), ob_from_most.to_double())
+        ((ob_w - (n * ob_step_icon + (n - 1.0) * ob_step_room)) / 2.0).floor() + nth.to_double() * (ob_step_icon + ob_step_room)
+      }
+      for nth in 0..<ob_from_most {
+        let lit = signals::signal(0.0)
+        let shown = fn() { if nth < plan().length() { ob_smooth(0.6, 1.0, to_icon.get()) } else { 0.0 } }
+        // (the light that goes out from it as it is done)
+        let _ = scene.box(fn(glow : view::View) -> Unit {
+          let _ = glow.over(true, edges=(Some(0.0), Some(ob_step_top), None, None)).width(ob_step_icon).height(ob_step_icon)
+          .radius(ob_step_icon / 2.0).points(false)
+          .offset(view::Live::By(fn() { (plan_x(nth), 0.0) }))
+          .ground(view::Live::By(fn() { let u = lit.get(); lg::alpha(0xFFB23CFFL, if u > 0.0 && u < 1.0 { 0.55 * (1.0 - u) * shown() } else { 0.0 }) }))
+          .scale(view::Live::By(fn() { 1.0 + 1.5 * ob_spring(lit.get(), k=5.0) }))
+        })
+        let _ = scene.box(fn(one : view::View) -> Unit {
+          let _ = one.over(true, edges=(Some(0.0), Some(ob_step_top), None, None)).width(ob_step_icon).height(ob_step_icon).points(false).center()
+          .offset(view::Live::By(fn() { (plan_x(nth), 0.0) }))
+          .alpha(view::Live::By(fn() { shown() * (if plan_is(nth) == 0 { 0.45 } else { 1.0 }) }))
+          .saturation(view::Live::By(fn() { let what = plan_is(nth); if what == 2 { 1.0 } else { 0.0 } }))
+          .scale(view::Live::By(fn() { let what = plan_is(nth); if what == 2 { 1.0 + 0.4 * dmath::sin(3.141592653589793 * lit.get()) } else if what == 3 { 1.15 } else { 1.0 } }))
+          source_icon_view(one, fn() { let ids = plan(); if nth < ids.length() { ids[nth] } else { "" } }, ob_step_icon, fallback_size=10.0, fallback_ink=fn(s) { s.ink_secondary })
+          let turn = signals::ref_new(0)
+          one.reacts(fn() { plan_is(nth) == 2 }, fn(done : Bool) {
+            turn.v = turn.v + 1
+            let mine = turn.v
+            if !done { lit.set(0.0) } else if still { lit.set(1.0) } else {
+              ob_run(one, one.cause_at(), 620.0, fn(u) { if turn.v == mine { lit.set(u) } }, fn() { () })
+            }
+          })
+        })
+      }
+      // The cat, over the sky and not cut off with it: its face ends at the sky's foot (the picture itself hides
+      // what is under its ledge), and its toes hang over that edge, as on the site. In the import it stays as it is,
+      // alive, in Zan's tile: its paws let go, looking up at where the star was, blinking now and then.
+      // (what it is cut off by: nothing, wide of the whole scene, until it nears the tile, then the tile's own outline)
+      let cut = fn() {
+        let k = ob_smooth(0.55, 1.0, to_icon.get())
+        let (_, _, w, h) = card()
+        let (rx, ry, rw, rh, rr) = cat_room()
+        (ob_mix(-120.0, rx, k), ob_mix(-120.0, ry, k), ob_mix(w + 240.0, rw, k), ob_mix(h + 240.0, rh, k), rr * k)
+      }
+      // (whether it follows the pointer and is stroked: on Welcome, and in the import while it has the banner)
+      // (in the import, from the moment it is given the banner to the moment it is taken back: on its way back to the
+      // tile it follows nothing, or it would sit there turned to wherever the pointer last was)
+      let freed = signals::signal(false)
+      let alive = fn() { !importing.get() || freed.get() }
+      let none_ticked = fn() {
+        let a = store.arc_import.get()
+        importing.get() && to_icon.get() >= 0.98 && a.step == ARC_STEP_SOURCE && arc_picked_sources(a).length() == 0
+      }
+      let free_turn = signals::ref_new(0)
+      page.reacts(at_start=false, none_ticked, fn(on : Bool) {
+        free_turn.v = free_turn.v + 1
+        let mine = free_turn.v
+        let from = free.untracked()
+        let to = if on { 1.0 } else { 0.0 }
+        freed.set(on)
+        // (its paws come back as on its way in, up open from behind the banner's edge and then set down on it, once
+        // the banner is nearly its own; on the way back they let go first, and the banner closes after them)
+        if !on { cat.released(); cat.rest(); cat.tuck_paws(importing.untracked()) }
+        if still { free.set(to); cat.hold_ledge(to); if on { cat.tuck_paws(false) } } else {
+          let up = signals::ref_new(false)
+          let wait = if on { 0.0 } else { 200.0 * from }
+          ob_run(page, page.cause_at(), wait + 520.0, fn(u) {
+            if free_turn.v == mine {
+              let v = dmath::max(0.0, (u * (wait + 520.0) - wait) / 520.0)
+              let f = ob_mix(from, to, ob_spring(v, k=7.0))
+              free.set(f)
+              cat.hold_ledge(ob_smooth(0.6, 0.95, f))
+              if on && !up.v && v >= 0.4 { up.v = true; cat.raise_paws() }
+            }
+          }, fn() { if free_turn.v == mine && on && !up.v { cat.raise_paws() } })
+        }
+      })
+      let hold = scene.box(fn(c : view::View) -> Unit {
+        let _ = c.over(true, edges=(Some(0.0), Some(0.0), None, None))
+        .offset(view::Live::By(fn() { let (x, y, _, _, _) = cut(); (x, y) }))
+        .width(view::Live::By(fn() { let (_, _, w, _, _) = cut(); Some(w) }))
+        .height(view::Live::By(fn() { let (_, _, _, h, _) = cut(); Some(h) }))
+        .radius(view::Live::By(fn() { let (_, _, _, _, r) = cut(); r }))
+        .clips(true)
+      })
+      let pic = ui::shader_view(hold.box(fn(c : view::View) -> Unit {
+        let _ = c.over(true, edges=(Some(0.0), Some(0.0), None, None))
+        .offset(view::Live::By(fn() { let (x, y, _, _, _) = cut(); (cat_x() - cat_w() * 0.5 - x, cat_foot() - cat_w() * 0.7955 - y) }))
+        .width(view::Live::By(fn() { Some(cat_w()) }))
+        .height(view::Live::By(fn() { Some(cat_w() * ONBOARDING_CAT_ASPECT) }))
+        .alpha(view::Live::By(fn() { if cat_in.get() && cat.shown() { 1.0 } else { 0.0 } }))
+        .points(view::Live::By(fn() { alive() }))
+      }), cat.picture())
+      // It follows the pointer wherever it is over the window (the dialog holds the pointer, so the page behind it
+      // hears nothing of it); a press on its forehead strokes it.
+      let _ = scene.on_pointer_moved(fn() { if signals::untracked(alive) { cat.follow_pointer(pic, signals::untracked(cat_w)) } })
+      // Beside the window too: nothing there hears the pointer move (the dialog holds it), so where the tree has it
+      // is looked at as it goes.
+      let seen = signals::ref_new((-1.0, -1.0))
+      ob_watch(page, fn() {
+        if !signals::untracked(alive) || !cat_in.untracked() { return }
+        match pic.pointer_here() {
+          Some(at) => if at.0 != seen.v.0 || at.1 != seen.v.1 { seen.v = at; cat.follow_pointer(pic, signals::untracked(cat_w)) }
+          None => ()
+        }
+      })
+      let _ = pic.on_drag(fn(d : view::Drag) {
+        match d.kind {
+          view::DragIs::Down => cat.follow_pointer(pic, signals::untracked(cat_w), pressed=true)
+          view::DragIs::Moved => cat.follow_pointer(pic, signals::untracked(cat_w))
+          _ => cat.released()
+        }
+      })
+      // Welcome's words: under the cat, set from the left, Next across the foot.
+      scene.show(fn() { to_icon.get() < 0.3 }, at_once=true, fn(words : view::View) -> Unit {
+        let _ = words.over(true, edges=(Some(0.0), Some(ob_hero_top), Some(0.0), None)).height(ob_hero_h - ob_hero_top).padding((28.0, 30.0, 28.0, 28.0)).gap(10.0)
+        .lines_up(Some(view::Along::Start))
+        .alpha(view::Live::By(fn() { 1.0 - ob_smooth(0.0, 0.3, to_icon.get()) }))
+        .points(view::Live::By(fn() { enter.get() > 0.5 && !importing.get() }))
+        // (each comes up into its place and clears, one after another: the title, the line, then Next)
+        let rise = fn(v : view::View, nth : Int) {
+          let _ = v.alpha(view::Live::By(fn() { ob_smooth(0.0, 0.6, entered(nth)) }))
+          .offset(view::Live::By(fn() { (0.0, ob_enter_rise * (1.0 - entered(nth))) }))
+        }
+        let _ = words.box(fn(h : view::View) -> Unit {
+          rise(h, 0)
+          let _ = h.words_runs(view::Live::By(fn() { [text::span("Welcome to Zan", weight=700)] }), look=view::WordsLook::of(26.0, weight=700, wrap=true))
+          let _ = h.width(ob_hero_w - 56.0).words_centered(true)
+          let _ = h.ink(view::Live::By(fn() { lg::surface_in(h).ink }))
+        })
+        let _ = words.box(fn(b : view::View) -> Unit {
+          rise(b, 1)
+          let _ = b.width(ob_hero_w - 56.0).words_runs(view::Live::By(fn() { [text::span("A browser that keeps out of your way. Bring over your tabs, bookmarks and passwords, and pick up where you left off.")] }), look=view::WordsLook::of(15.0, line=22.0, wrap=true)).words_centered(true)
+          let _ = b.ink(view::Live::By(fn() { lg::surface_in(b).ink_secondary }))
+        })
+        let _ = words.box(fn(bar : view::View) -> Unit {
+          // Next across the foot, where and as wide as the import's Continue comes to be.
+          let _ = bar.over(true, edges=(Some(ob_next_inset), None, Some(ob_next_inset), Some(24.0)))
+          rise(bar, 2)
+          arc_button(bar, fn() { "Get Started" }, go_import, w=ob_hero_w - 2.0 * ob_next_inset)
+        })
+      })
+      // Back to the choice of browsers, from one browser's own step: small and quiet, in the window's other top corner.
+      scene.show(fn() { importing.get() && arc_can_rechoose(store.arc_import.get()) }, fn(corner : view::View) -> Unit {
+        let _ = corner.over(true, edges=(Some(12.0), Some(12.0), None, None))
+        let _ = headless::button(corner, fn() { "Back" }, fn(_) { arc_rechoose(store) }, fn(b : view::View, btn : headless::Button) -> Unit {
+          let _ = b.width(28.0).height(28.0).center().radius(8.0)
+          .focus_ring(view::Live::By(fn() { let th = ui::tree_theme(); Some((th.focus_w, th.focus_gap, lg::surface_in(b).accent)) }))
+          .ground(view::Live::By(fn() { if btn.hovered() { lg::alpha(lg::surface_in(b).ink, 0.06) } else { 0x00000000L } }))
+          let _ = shell_ui::shell_icon(b, shell_ui::ICON_BACK, size=shell_ui::IC_SM, color_by=fn() { lg::alpha(lg::surface_in(b).ink, if btn.hovered() { 0.7 } else { 0.45 }) }, weight=icons::IconWeight::Semibold)
+        })
+      })
+      // The import, in Welcome's place.
+      scene.show(fn() { importing.get() }, at_once=true, fn(left : view::View) -> Unit {
+        let _ = left.over(true, edges=(Some(0.0), Some(ob_banner), Some(0.0), Some(0.0))).min_height(0.0).padding((28.0, 24.0, 28.0, 24.0))
+        .alpha(view::Live::By(fn() { ob_smooth(0.3, 1.0, to_icon.get()) }))
+        // (not pressed until it is in: the press that was on Next must not land on what comes up under it)
+        .points(view::Live::By(fn() { to_icon.get() >= 0.98 }))
+        arc_steps(left, store, finish, edge=28.0)
+      })
+      // The window's rim, over all of it, as the system's glass has it: no line drawn, light and shade cast inwards
+      // from its outline. A sharp glint along the top and a fainter one along the foot, each thinning out round the
+      // corners by itself; a soft lip of light inside them that gives the pane its thickness; shade down both sides.
+      let _ = scene.box(fn(rim : view::View) -> Unit {
+        let _ = rim.over(true).points(false)
+        .radius(view::Live::By(fn() { t.of(OB_RADIUS) * u_in() }))
+        .inset_shadows(view::Live::By(fn() {
+          let k = words_in.get()
+          // (dark: glass catches little light: a fine glint along the top, a trace along the foot, no lip of light)
+          if dark() {
+            return [
+              paint::inset_shadow(color=lg::alpha(0xFFFFFFFFL, 0.05 * k), dy=4.0, blur=14.0, spread=-4.0),
+              paint::inset_shadow(color=lg::alpha(0xFFFFFFFFL, 0.22 * k), dy=1.0, blur=1.0),
+              paint::inset_shadow(color=lg::alpha(0xFFFFFFFFL, 0.07 * k), dy=-1.0, blur=1.0),
+            ]
+          }
+          [
+            paint::inset_shadow(color=lg::alpha(0x000000FFL, 0.16 * k), dx=5.0, blur=14.0, spread=-4.0),
+            paint::inset_shadow(color=lg::alpha(0x000000FFL, 0.16 * k), dx=-5.0, blur=14.0, spread=-4.0),
+            paint::inset_shadow(color=lg::alpha(0xFFFFFFFFL, 0.55 * k), dy=6.0, blur=18.0, spread=-5.0),
+            paint::inset_shadow(color=lg::alpha(0xFFFFFFFFL, 0.35 * k), dy=-5.0, blur=16.0, spread=-5.0),
+            paint::inset_shadow(color=lg::alpha(0xFFFFFFFFL, 1.0 * k), dy=1.5, blur=1.0),
+            paint::inset_shadow(color=lg::alpha(0xFFFFFFFFL, 0.7 * k), dy=-1.5, blur=1.0),
+          ]
+        }))
+      })
+    }
+    {
+      let _ = headless::dialog(page, fn() { "Welcome to Zan" }, fn() { true }, fn() { if settled.untracked() && !signals::untracked(busy) { finish() } }, fn(scene : view::View, _d : headless::Dialog) -> Unit { body(scene) })
+    }
+    // The scene draws in to the window as the desktop clears.
+    let drawing_in = signals::ref_new(false)
+    let draw_in = fn() {
+      if drawing_in.v || settled.untracked() { return }
+      drawing_in.v = true
+      if !cat_in.untracked() { cat_in.set(true) }
+      ob_run(page, page.cause_at(), t.of(OB_SHRINK_MS), fn(u) { drawn_in.set(u); glass_at(); if u >= 0.45 { words() } }, fn() { settle() })
+    }
+    let open_stage = fn() {
+      let t0 = page.cause_at()
+      wave.v = onboarding_wave_play(ui::reactive_window_id(), t)
+      cat.rise_ms = t.of(OB_CAT_RISE_MS)
+      ob_run(page, t0, t.of(OB_SHRINK_AT) + t.of(OB_SHRINK_MS), fn(u) { clock.set(u * (t.of(OB_SHRINK_AT) + t.of(OB_SHRINK_MS))) }, fn() { clock.set(-1.0) })
+      match wave.v {
+        Some(w) => { let _ = w.bind(page) }
+        None => ()
+      }
+      let _ = page.at_moment(t0 + t.of(OB_CAT_AT), fn() {
+        if cat_in.untracked() { return }
+        cat_in.set(true)
+        cat.tuck_paws(false)
+        cat.rise()
+        ob_run(page, page.cause_at(), cat.rise_ms, fn(u) { dock_shade.set(ob_smooth(0.3, 0.7, u)) }, fn() { () })
+      })
+      let _ = page.at_moment(t0 + t.of(OB_SHRINK_AT), draw_in)
+    }
+    // The host says whether it staged an opening with the request (its anchor), and the overlay covers the display a
+    // little after that: decide once both are in. No stage, no warp, or reduced motion: the window as it is.
+    let decided = signals::ref_new(false)
+    let decide = fn(last : Bool) {
+      if decided.v { return }
+      let a = store.overlay_anchor.untracked()
+      let covers = a.w > 0 && page.window_w() >= a.w.to_double() - 1.0
+      if a.w > 0 && !covers { return }
+      if a.w <= 0 && !last { return }
+      decided.v = true
+      if covers && !still && ui::backdrop_warp_supported() { open_stage() } else { settle() }
+    }
+    page.reacts(fn() {
+      let a = store.overlay_anchor.get()
+      (a.x, a.y, a.w, a.h, page.window_w())
+    }, fn(_) { decide(false) }, at_start=true)
+    signals::after_flush(fn() { if page.alive() { decide(true) } })
+  })
+}

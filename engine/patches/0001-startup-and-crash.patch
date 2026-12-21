@@ -1343,10 +1343,10 @@ index c44b3043039422be5b9138174bc2b858df7f2015..3ec9e0d715063f1d24f4dbedbfbc0ba5
    bool ReportingIsEnforcedByPolicy(bool* breakpad_enabled) override;
 
 diff --git a/chrome/browser/prefs/browser_prefs.cc b/chrome/browser/prefs/browser_prefs.cc
-index 4d70dcc51931db85172aa7c2d0f196eec5c1cec1..907965a58abfa3f6ff85fb110f9e07050e408b1c 100644
+index 4d70dcc51931db85172aa7c2d0f196eec5c1cec1..1d7fa4022494434ac99451f60e9877b394f49333 100644
 --- a/chrome/browser/prefs/browser_prefs.cc
 +++ b/chrome/browser/prefs/browser_prefs.cc
-@@ -2103,6 +2103,13 @@ void RegisterLocalState(PrefRegistrySimple* registry) {
+@@ -2103,6 +2103,14 @@ void RegisterLocalState(PrefRegistrySimple* registry) {
        policy::policy_prefs::kLocalNetworkAccessPermissionsPolicyDefaultEnabled,
        false);
  
@@ -1356,6 +1356,7 @@ index 4d70dcc51931db85172aa7c2d0f196eec5c1cec1..907965a58abfa3f6ff85fb110f9e0705
 +  // keeps tabs and pinned tabs on reopen/restart (default "keep_all").
 +  registry->RegisterStringPref("zan.window_close_tab_policy", "keep_all");
 +  registry->RegisterBooleanPref("zan.preserve_session_next_restore", false);
++  registry->RegisterBooleanPref("zan.onboarding_seen", false);
 +
    // This is intentionally last.
    RegisterLocalStatePrefsForMigration(registry);

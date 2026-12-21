@@ -303,6 +303,7 @@ source_set("zan") {
     "zan_omnibox_policy.h",
     "zan_omnibox_session.cc",
     "zan_omnibox_session.h",
+    "zan_onboarding_policy.h",
     "zan_overlay_command_policy.h",
     "zan_overlay_floating_policy.h",
     "zan_overlay_widget.cc",

@@ -2495,7 +2495,7 @@ fn ov_update_status_label(u : UpdateStatusState) -> String {
 }
 
 fn build_zan_settings_extra_about(parent : view::View, store : SidebarStore, q : () -> String) -> Unit {
-  let kw = "local diagnostics; preview export; diagnostics diagnostic export slow frames about software update updates check restart download version chromium changelog release notes what's new whats new"
+  let kw = "local diagnostics; preview export; diagnostics diagnostic export slow frames about software update updates check restart download version chromium changelog release notes what's new whats new onboarding welcome replay"
   let reason_text = fn() -> String {
     let notice = store.update_action_notice.get()
     if notice != "" {
@@ -2703,6 +2703,24 @@ fn build_zan_settings_extra_about(parent : view::View, store : SidebarStore, q :
               ov_close(store)
             },
             text_by=fn() { "What's New" },
+          )
+        },
+        group=1,
+        whole=true,
+      )
+      shell_ui::shell_settings_rule(g)
+      shell_ui::shell_settings_row(
+        g,
+        "sparkles",
+        "Onboarding",
+        fn(tr : view::View) -> Unit {
+          let _ = shell_ui::shell_settings_secondary(
+            tr,
+            fn() { "Replay" },
+            fn() {
+              (store.invoke)("openCommandOverlay", json_obj_overlay("welcome", "all"))
+            },
+            text_by=fn() { "Replay" },
           )
         },
         group=1,
@@ -3530,7 +3548,7 @@ pub fn build_overlay_view(root : view::View, store : SidebarStore) -> Unit {
     fn(triple : (Bool, Int, String)) -> Unit {
       let (open, _seq, _pid) = triple
       let intent = store.overlay_intent.untracked()
-      if !open || intent == "siteControls" || intent == "settings" || intent == "spaceTheme" || intent == "spaceThemeDraft" || intent == "boost" {
+      if !open || intent == "siteControls" || intent == "settings" || intent == "welcome" || intent == "spaceTheme" || intent == "spaceThemeDraft" || intent == "boost" {
         return
       }
       signals::untracked(fn() -> Unit {
@@ -3610,6 +3628,8 @@ pub fn build_overlay_view(root : view::View, store : SidebarStore) -> Unit {
   })
   // 9. Right-side non-modal floating Boosts 2.0 overlay (`intent == "boost"`, hostCaps.boostFloatingV1).
   build_boost_floating_overlay(root, store, model.dark, boost_escape_handler)
+  // 10. First run's welcome page, and its opening (onboarding.pion).
+  build_onboarding(root, store)
   build_popup_menu(root, store)
 }
 
