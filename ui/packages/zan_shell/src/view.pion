@@ -1789,7 +1789,7 @@ fn build_sidebar_context_menu(
             // (a staged update first, in the Space's color, only while one is ready: its rule goes with it)
             panel.show(ready, at_once=true, fn(u : view::View) -> Unit {
               let _ = u.gap(view::Live::Is(1.0))
-              sidebar_menu_item(menu, u, fn() { "Restart to Update" }, fn() { shell_ui::ICON_RELOAD }, call("restartToUpdate", "{}"),
+              sidebar_menu_item(menu, u, fn() { if store.update_restarting.get() { "Restarting…" } else { "Restart to Update" } }, fn() { shell_ui::ICON_RELOAD }, fn() { store.close_context_menu(); store.request_restart_to_update() },
                 icon_ink=Some(fn(ic) { zan_menu_mark_ink(zan_menu_hue_ctx.get(ic), lg::is_dark_in(ic)) })) |> ignore
               sidebar_ctx_divider(u)
             })
@@ -2047,16 +2047,21 @@ fn zan_active_space_tint(store : SidebarStore) -> Option[Int64] {
 }
 
 fn build_sidebar_footer(sb : view::View, store : SidebarStore) -> Unit {
+  zan_bind_update_restart_timeout(sb, store)
   // Arc-style compact Update Ready pill in the sidebar footer when a staged
   // incremental update is ready to apply on restart.
   sb.show(fn() { store.update_status.get().state == "ready" }, at_once=true, fn(wrap : view::View) -> Unit {
     let _ = wrap.padding(view::Live::Is((4.0, 2.0, 4.0, 4.0))).rigid()
     let label_by = fn() -> String {
-      let u = store.update_status.get()
-      if u.available_version != "" {
-        "Update v" + u.available_version + " · Restart"
+      if store.update_restarting.get() {
+        "Restarting…"
       } else {
-        "Restart to Update"
+        let u = store.update_status.get()
+        if u.available_version != "" {
+          "Update v" + u.available_version + " · Restart"
+        } else {
+          "Restart to Update"
+        }
       }
     }
     // Liquid Glass capsule tinted with the active Space's color: a pale color keeps its tone under a near-black
@@ -2077,7 +2082,7 @@ fn build_sidebar_footer(sb : view::View, store : SidebarStore) -> Unit {
     let _ = lg::liquid_button_node(
       wrap,
       label_by,
-      fn() { (store.invoke)("restartToUpdate", "{}") },
+      fn() { store.request_restart_to_update() },
       flat=false,
       height=28.0,
       px=10.0,
@@ -2101,13 +2106,17 @@ fn build_sidebar_footer(sb : view::View, store : SidebarStore) -> Unit {
   })
 
   // Status notice line (transient error feedback, flat text only).
-  sb.show(fn() { store.status_notice.get() != "" }, at_once=true, fn(notice : view::View) -> Unit {
+  let footer_notice = fn() -> String {
+    let u = store.update_action_notice.get()
+    if u != "" { u } else { store.status_notice.get() }
+  }
+  sb.show(fn() { footer_notice() != "" }, at_once=true, fn(notice : view::View) -> Unit {
     let _ = notice.padding(view::Live::Is((6.0, 2.0, 6.0, 2.0))).rigid()
     let _ = <ui::Text
       in={notice}
       size={11.0}
       color_by=>{lg::surface_in(notice).warning}
-      text_by=>{store.status_notice.get()}
+      text_by=>{footer_notice()}
     />.allow_ellipsis(view::Live::Is(true))
   })
 
