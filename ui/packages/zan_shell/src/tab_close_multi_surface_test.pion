@@ -107,3 +107,100 @@ test "Multi-surface sidebar: X click routes to own surface and survives second s
     t.dispose()
   })
 }
+
+test "Tab close X: idle single-frame hover, consecutive close under stationary cursor, and 0ms-dwell guard" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let store = SidebarStore::new(503, fn(m, p) { calls.push(m + ":" + p) }, fn(_, _, _, _) { () })
+    let snap_all = parse_snapshot_json(
+      "{\"windowId\":\"w-close-idle\",\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-1\",\"faviconScope\":\"p:CloseIdle\",\"darkMode\":false,\"activeTabId\":1,\"splitActive\":true,\"sidebarWidth\":240,\"profiles\":[{\"id\":\"Default\",\"name\":\"Work\",\"active\":true}],\"spaces\":[{\"id\":\"sp-1\",\"name\":\"Work\",\"profileId\":\"Default\"}],\"favorites\":[],\"folders\":[],\"tabs\":[" +
+      "{\"id\":1,\"title\":\"Alpha Active\",\"url\":\"https://alpha.example\",\"spaceId\":\"sp-1\",\"active\":true}," +
+      "{\"id\":2,\"title\":\"Beta Row\",\"url\":\"https://beta.example\",\"spaceId\":\"sp-1\",\"active\":false}," +
+      "{\"id\":3,\"title\":\"Gamma Row\",\"url\":\"https://gamma.example\",\"spaceId\":\"sp-1\",\"active\":false}," +
+      "{\"id\":4,\"title\":\"Delta Row\",\"url\":\"https://delta.example\",\"spaceId\":\"sp-1\",\"active\":false}," +
+      "{\"id\":101,\"title\":\"Split Left\",\"url\":\"https://left.example\",\"spaceId\":\"sp-1\",\"inSplit\":true,\"splitId\":\"sp-pair\"}," +
+      "{\"id\":102,\"title\":\"Split Right\",\"url\":\"https://right.example\",\"spaceId\":\"sp-1\",\"inSplit\":true,\"splitId\":\"sp-pair\"}" +
+      "]}",
+    )
+    store.apply_snapshot(snap_all)
+
+    let t = ui::Tester::tree(
+      fn(root : view::View) -> Unit { build_sidebar_view(root, store) },
+      w=240.0,
+      h=720.0,
+      platform=3,
+      keys=3,
+      theme=lg::ui_theme,
+    )
+    t.run_for(200.0)
+
+    // 1) Normal row: move_to draws the single hover frame (on-demand idle); clicking immediately
+    //    WITHOUT an extra t.frame(ms=16.0) must close Beta Row.
+    let beta = t.get(view::Role::Button, label="Beta Row").rect
+    let bx = beta.0 + beta.2 - 14.0
+    let by = beta.1 + beta.3 * 0.5
+    calls.clear()
+    t.move_to(bx, by)
+    t.tap_once(bx, by)
+    t.run_for(120.0)
+    debug_assert(calls.contains("closeTab:{\"id\":2}"), "normal row: idle 1-frame hover click must close Beta Row, got " + calls.join(","))
+
+    // 2) Consecutive close under a completely stationary cursor (zero move_to, zero extra frames):
+    //    Beta Row is removed and Gamma Row slides up into the same slot under (bx, by).
+    //    Step host frames via frame_as_host until Gamma Row's close button is first painted, then
+    //    click at the exact same (bx, by) without moving the cursor or drawing any extra frame.
+    let snap_after_beta = parse_snapshot_json(
+      "{\"windowId\":\"w-close-idle\",\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-1\",\"faviconScope\":\"p:CloseIdle\",\"darkMode\":false,\"activeTabId\":1,\"splitActive\":true,\"sidebarWidth\":240,\"profiles\":[{\"id\":\"Default\",\"name\":\"Work\",\"active\":true}],\"spaces\":[{\"id\":\"sp-1\",\"name\":\"Work\",\"profileId\":\"Default\"}],\"favorites\":[],\"folders\":[],\"tabs\":[" +
+      "{\"id\":1,\"title\":\"Alpha Active\",\"url\":\"https://alpha.example\",\"spaceId\":\"sp-1\",\"active\":true}," +
+      "{\"id\":3,\"title\":\"Gamma Row\",\"url\":\"https://gamma.example\",\"spaceId\":\"sp-1\",\"active\":false}," +
+      "{\"id\":4,\"title\":\"Delta Row\",\"url\":\"https://delta.example\",\"spaceId\":\"sp-1\",\"active\":false}," +
+      "{\"id\":101,\"title\":\"Split Left\",\"url\":\"https://left.example\",\"spaceId\":\"sp-1\",\"inSplit\":true,\"splitId\":\"sp-pair\"}," +
+      "{\"id\":102,\"title\":\"Split Right\",\"url\":\"https://right.example\",\"spaceId\":\"sp-1\",\"inSplit\":true,\"splitId\":\"sp-pair\"}" +
+      "]}",
+    )
+    store.apply_snapshot(snap_after_beta)
+    let mut painted_gamma_close = false
+    let mut step = 0
+    while step < 40 {
+      ignore(t.frame_as_host())
+      if t.query(view::Role::Button, label="Close Gamma Row") is Some(_) {
+        painted_gamma_close = true
+        break
+      }
+      step = step + 1
+    }
+    debug_assert(painted_gamma_close, "stationary cursor must reveal Close Gamma Row once Beta exits")
+    calls.clear()
+    t.tap_once(bx, by)
+    t.run_for(120.0)
+    debug_assert(calls.contains("closeTab:{\"id\":3}"), "consecutive close under stationary cursor (0 move_to, 0 extra frames) must close Gamma Row, got " + calls.join(","))
+
+    // 3) Split row: move_to draws the single hover frame; clicking immediately WITHOUT extra t.frame closes Split Left.
+    let split_l = t.get(view::Role::Button, label="Split Left").rect
+    let slx = split_l.0 + split_l.2 - 10.0
+    let sly = split_l.1 + split_l.3 * 0.5
+    calls.clear()
+    t.move_to(slx, sly)
+    t.tap_once(slx, sly)
+    t.run_for(120.0)
+    debug_assert(calls.contains("closeTab:{\"id\":101}"), "split row: idle 1-frame hover click must close Split Left, got " + calls.join(","))
+
+    // 4) 0ms-dwell guard: clicking an unhovered row's trailing edge without a prior paint frame activates instead of closing.
+    let delta = t.get(view::Role::Button, label="Delta Row").rect
+    let dx = delta.0 + delta.2 - 14.0
+    let dy = delta.1 + delta.3 * 0.5
+    calls.clear()
+    t.set_frame_times([])
+    t.frames_by_clock(true)
+    t.move_to(dx, dy)
+    t.tap_once(dx, dy)
+    t.frames_by_clock(false)
+    t.run_for(120.0)
+    debug_assert(
+      calls.contains("activateTab:{\"id\":4}") && !calls.contains("closeTab:{\"id\":4}"),
+      "0ms-dwell click on unhovered Delta Row must activate and never close, got " + calls.join(","),
+    )
+
+    t.dispose()
+  })
+}

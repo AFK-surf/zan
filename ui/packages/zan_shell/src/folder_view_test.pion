@@ -39,10 +39,10 @@ test "Folder hierarchy: the active child and three dots survive collapse with th
             debug_assert((t.query(.Button,label=name) is Some(_)) == visible, "only the selected child remains in a closed folder")
             if visible {
               guard t.find(name) is Some((_, row_y)) else { panic("visible child has no title") }
-              debug_assert((zen_tile_x(t,row_y)-31.3333).abs()<0.1, "child icon starts at Zen's 31.33 DIP")
+              debug_assert((zen_tile_x(t,row_y)-31.5).abs()<0.1, "child icon starts at 2x-aligned 31.5 DIP")
               for bounds in t.words() {
                 let (word,x,_,_,_,_) = bounds
-                if word == name { debug_assert((x-57.3333).abs()<0.1, "child title starts at Zen's 57.33 DIP") }
+                if word == name { debug_assert((x-57.5).abs()<0.1, "child title starts at 2x-aligned 57.5 DIP") }
               }
             }
           }
@@ -167,7 +167,7 @@ test "Nested folders: tree order, per-level Zen indent, collapsed ancestor activ
     }
     debug_assert(rx_left > 0.0 && bx_left > 0.0 && (bx_left - rx_left - 14.0).abs() < 0.2,
       "depth-1 subfolder indents by 14pt: dx=" + (bx_left - rx_left).to_string())
-    debug_assert((zen_tile_x(t, bty) - (31.3333 + 14.0)).abs() < 0.2, "depth-2 tab icon starts at 45.33 DIP")
+    debug_assert((zen_tile_x(t, bty) - (31.5 + 14.0)).abs() < 0.1, "depth-2 tab icon starts at 2x-aligned 45.5 DIP")
 
     // 2. Root expanded, subfolder collapsed, active tab inside subfolder:
     //    only the active tab stays visible at depth-2 indent; sibling hidden.
@@ -183,7 +183,7 @@ test "Nested folders: tree order, per-level Zen indent, collapsed ancestor activ
     debug_assert(t.query(.Button, label="Reference Repos") is None, "collapsed root hides sibling subfolders")
     debug_assert(t.query(.Button, label="Blog Post") is Some(_), "active descendant tab survives collapsed root")
     guard t.find("Blog Post") is Some((_, col_y)) else { panic("missing active descendant tab") }
-    debug_assert((zen_tile_x(t, col_y) - 31.3333).abs() < 0.2, "active tab under collapsed root indents to depth 1 (31.33 DIP)")
+    debug_assert((zen_tile_x(t, col_y) - 31.5).abs() < 0.1, "active tab under collapsed root indents to depth 1 (31.5 DIP)")
 
     // 4. Right-click folder -> New Subfolder -> submits createFolder with parentId.
     snap(1, false, false)

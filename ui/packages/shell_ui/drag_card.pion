@@ -505,7 +505,7 @@ pub fn build_drag_card(root : view::View, state : signals::Signal[DragCardState]
       .lines_up(view::Live::Is(Some(view::Along::Middle)))
       .gap(view::Live::By(fn() { if state.get().row_half { SP_6 } else { SP_10 } }))
       .padding(view::Live::By(fn() {
-        if state.get().row_half { (SP_6, SP_0, SP_6, SP_0) } else { (SP_8 + 4.0 / 3.0, SP_0, SP_8, SP_0) }
+        if state.get().row_half { (SP_6, SP_0, SP_6, SP_0) } else { (9.5, SP_0, SP_8, SP_0) }
       }))
       .points(view::Live::Is(false))
       .alpha(view::Live::By(fn() { drag_card_clamp01(1.0 - ct() * 2.0) }))

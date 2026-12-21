@@ -227,6 +227,12 @@ pub fn zan_apply_desktop_press_rules() -> Unit {
   })
 }
 
+///| Desktop surfaces disable mouse left-button drag scrolling so dragging tabs or
+///| controls never hijacks scroll containers, while preserving wheel/trackpad and touch scrolling.
+pub fn zan_configure_desktop_tree(root : view::View) -> Unit {
+  root.tree.pointer_drags_scroll(fn() { !(ui::pointing() is ui::Pointing::Mouse) })
+}
+
 fn build_host_toast(root : view::View, state : signals::Signal[ToastState], send : (String, String) -> Unit) -> Unit {
   build_toast_view(root, state, on_action=fn(kind, id) {
     send("toastAction", "{\"kind\":\"" + kind + "\",\"tabId\":" + id.to_string() + "}")
@@ -253,6 +259,7 @@ fn resolve_surface_builder(wid : Int, kind : String) -> (view::View) -> Unit {
       }
     }
     return fn(root : view::View) -> Unit {
+      zan_configure_desktop_tree(root)
       diagnostic_root(wid, root, kind)
       build_host_toast(root, toast_sig, fn(method, params) {
         invoke_host(wid, method, params)
@@ -269,6 +276,7 @@ fn resolve_surface_builder(wid : Int, kind : String) -> (view::View) -> Unit {
       }
     }
     return fn(root : view::View) -> Unit {
+      zan_configure_desktop_tree(root)
       diagnostic_root(wid, root, kind)
       shell_ui::build_peek_rail(root, rail_sig)
     }
@@ -283,6 +291,7 @@ fn resolve_surface_builder(wid : Int, kind : String) -> (view::View) -> Unit {
       }
     }
     return fn(root : view::View) -> Unit {
+      zan_configure_desktop_tree(root)
       diagnostic_root(wid, root, kind)
       shell_ui::build_drag_card(root, card_sig)
     }
@@ -297,6 +306,7 @@ fn resolve_surface_builder(wid : Int, kind : String) -> (view::View) -> Unit {
       }
     }
     return fn(root : view::View) -> Unit {
+      zan_configure_desktop_tree(root)
       diagnostic_root(wid, root, kind)
       build_host_little_zan_bar(root, lz_sig, fn(method, params) {
         invoke_host(wid, method, params)
@@ -313,6 +323,7 @@ fn resolve_surface_builder(wid : Int, kind : String) -> (view::View) -> Unit {
       }
     }
     return fn(root : view::View) -> Unit {
+      zan_configure_desktop_tree(root)
       diagnostic_root(wid, root, kind)
       build_top_toolbar_surface(
         root,
@@ -338,6 +349,7 @@ fn resolve_surface_builder(wid : Int, kind : String) -> (view::View) -> Unit {
       }
     }
     return fn(root : view::View) -> Unit {
+      zan_configure_desktop_tree(root)
       diagnostic_root(wid, root, kind)
       build_split_header_surface(root, sh_sig, fn(method : String, params : String) -> Unit {
         invoke_host(wid, method, params)
@@ -354,6 +366,7 @@ fn resolve_surface_builder(wid : Int, kind : String) -> (view::View) -> Unit {
       }
     }
     return fn(root : view::View) -> Unit {
+      zan_configure_desktop_tree(root)
       diagnostic_root(wid, root, kind)
       // The host pushes a level's first snapshot before it shows the window; a level built before that (or a model
       // rebuilt to another level) is built again for its own level.
@@ -383,12 +396,14 @@ fn resolve_surface_builder(wid : Int, kind : String) -> (view::View) -> Unit {
   }
   if kind == "overlay" {
     fn(root : view::View) -> Unit {
+      zan_configure_desktop_tree(root)
       diagnostic_root(wid, root, kind)
       watch_overlay_card(wid, root, store)
       build_overlay_view(root, store)
     }
   } else if kind == "ntp" {
     fn(root : view::View) -> Unit {
+      zan_configure_desktop_tree(root)
       diagnostic_root(wid, root, kind)
       build_ntp_view(root, store, on_drag_around=Some(fn(vw, vh, x, y, w, h, ix, iy, iw, ih) {
         c_zan_bridge_set_drag_around_rects(wid, vw, vh, x, y, w, h, ix, iy, iw, ih)
@@ -396,6 +411,7 @@ fn resolve_surface_builder(wid : Int, kind : String) -> (view::View) -> Unit {
     }
   } else {
     fn(root : view::View) -> Unit {
+      zan_configure_desktop_tree(root)
       diagnostic_root(wid, root, kind)
       build_sidebar_view(root, store)
     }

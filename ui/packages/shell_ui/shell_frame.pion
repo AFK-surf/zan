@@ -936,6 +936,80 @@ fn shell_row_press_mods(node : view::View) -> () -> Int {
   fn() { if held.v >= 0 { held.v } else { ui::mods_held() } }
 }
 
+///| Hover-painted arming latch shared by normal tab rows and split-view halves.
+///| A pointer press on the hover-revealed close button closes only after the button
+///| has actually been placed and painted in a drawn frame under the pointer (`ui::after_drawn_frame`),
+///| so on-demand idle rendering (1 painted frame) and same-frame consecutive close under a
+///| stationary cursor both work, while 0ms-dwell move+down before any frame paints still activates.
+struct CloseArmLatch {
+  gen : signals::Ref[Int]
+  pending : signals::Ref[Bool]
+  painted : signals::Ref[Bool]
+}
+
+fn CloseArmLatch::new() -> CloseArmLatch {
+  CloseArmLatch::{
+    gen: ui::ref_new(0),
+    pending: ui::ref_new(false),
+    painted: ui::ref_new(false),
+  }
+}
+
+fn CloseArmLatch::disarm(self : CloseArmLatch) -> Unit {
+  self.gen.v += 1
+  self.pending.v = false
+  self.painted.v = false
+}
+
+fn close_arm_schedule(
+  latch : CloseArmLatch,
+  host : view::View,
+  close_id : signals::Ref[Option[view::NodeId]],
+  g : Int,
+) -> Unit {
+  // Never re-enqueue inside `after_drawn_frame` itself (Invar drains `drawn_frame_afters`
+  // in a same-frame while loop). If `cb` is not mounted/placed yet on this frame, its
+  // mount callback invokes `arm_if_pending` on the frame that actually mounts and places it.
+  ui::after_drawn_frame(fn() {
+    if latch.gen.v != g || !latch.pending.v || !host.alive() {
+      return
+    }
+    let ready = match close_id.v {
+      Some(id) =>
+        match host.tree.view_of(id) {
+          Some(cb) => cb.alive() && cb.was_placed()
+          None => false
+        }
+      None => false
+    }
+    if ready {
+      latch.pending.v = false
+      latch.painted.v = true
+    }
+  })
+}
+
+fn CloseArmLatch::arm_after_paint(
+  self : CloseArmLatch,
+  host : view::View,
+  close_id : signals::Ref[Option[view::NodeId]],
+) -> Unit {
+  self.gen.v += 1
+  self.pending.v = true
+  self.painted.v = false
+  close_arm_schedule(self, host, close_id, self.gen.v)
+}
+
+fn CloseArmLatch::arm_if_pending(
+  self : CloseArmLatch,
+  host : view::View,
+  close_id : signals::Ref[Option[view::NodeId]],
+) -> Unit {
+  if self.pending.v && !self.painted.v {
+    close_arm_schedule(self, host, close_id, self.gen.v)
+  }
+}
+
 ///| Whether the row of `id_by` is in the window's selection (followed; always false without one).
 fn shell_row_in_selection(hooks : Option[ShellHostHooks], id_by : () -> String) -> () -> Bool {
   match hooks {
@@ -2888,18 +2962,6 @@ pub fn shell_audio_shown(v : view::View, state : () -> (String, Bool, Bool, Bool
   signals::computed(fn(_prev) -> Bool { heard.get() || state().2 })
 }
 
-///| Whether a pointer press on a hover-revealed tab close button should close the tab:
-///| requires at least one frame to have painted the button since the pointer entered the row,
-///| plus either a subsequent frame or one 60Hz frame period (16ms) elapsed so an idle window
-///| that stops repainting after showing `×` still closes on the first click.
-fn tab_close_armed(from_frame : Int, from_ms : Double, cb : view::View) -> Bool {
-  if from_frame < 0 {
-    return false
-  }
-  let seq = cb.tree.frame_seq()
-  seq >= from_frame + 2 || (seq >= from_frame + 1 && from_ms >= 0.0 && cb.cause_at() - from_ms >= 16.0)
-}
-
 fn build_tab_row_by(
   parent : view::View,
   item_by : () -> ShellTabItem,
@@ -2960,16 +3022,14 @@ fn build_tab_row_by(
     }
     let on_hover_change : signals::Ref[(Bool) -> Unit] = ui::ref_new(fn(_on : Bool) -> Unit { () })
     let pointed_started : signals::Ref[Bool] = ui::ref_new(false)
-    // (the tree's frame count and event time as the pointer came onto the row, -1 while it is off:
-    // a press on the close button closes once at least one frame has painted it and either another
-    // frame has begun or 16ms have elapsed, so an idle window that stops repainting after showing `×`
-    // still closes on the first click while 0ms-dwell taps still select the tab)
-    let pointed_from_frame : signals::Ref[Int] = ui::ref_new(-1)
-    let pointed_at_ms : signals::Ref[Double] = ui::ref_new(-1.0)
+    let close_arm = CloseArmLatch::new()
     slot.reacts(fn() { slot.pointed() || slot.pointed_in() }, fn(on : Bool) -> Unit {
-      pointed_from_frame.v = if on { slot.tree.frame_seq() } else { -1 }
-      pointed_at_ms.v = if on { slot.cause_at() } else { -1.0 }
       closable.set(on)
+      if on {
+        close_arm.arm_after_paint(slot, close_id)
+      } else {
+        close_arm.disarm()
+      }
       if pointed_started.v {
         (on_hover_change.v)(on)
       } else {
@@ -3031,6 +3091,11 @@ fn build_tab_row_by(
           split_t.put(0.0)
           split_right.put(0.0)
           pressed.set(false)
+          if signals::untracked(fn() { slot.pointed() || slot.pointed_in() }) {
+            close_arm.arm_after_paint(slot, close_id)
+          } else {
+            close_arm.disarm()
+          }
         }
         bound_id.v = next_id
         if next_id != "" {
@@ -3048,6 +3113,7 @@ fn build_tab_row_by(
     let close = fn() -> Unit { emit(ShellIntent::CloseTab(item_untracked().id)) }
     tab_close_rows.v.push((fn() { item_untracked().id }, slot, close))
     let _ = slot.owns(fn() {
+      close_arm.disarm()
       let cur = bound_id.v
       if cur != "" {
         match dr.rows.get(cur) {
@@ -3312,7 +3378,7 @@ fn build_tab_row_by(
         }, at_start=false)
         // The keyboard ring goes round the visible row (the slot), concentric with its SP_8 corner.
         shell_focus_ring(slot, fn() { btn.focus_shown() }, SP_8)
-        // (Zen: the icon 8pt + a third of its 10pt `--toolbarbutton-padding-inner` in from the wash, the title 10pt after it)
+        // (Zen: 9.5pt leading inset = exact 19px on 2x displays so 16pt favicons stay pixel-aligned, title 10pt after)
         let _ = btn_v
         .grow(view::Live::Is(1.0))
         .basis(view::Live::Is(Some(0.0)))
@@ -3323,7 +3389,7 @@ fn build_tab_row_by(
         .margin(view::Live::By(fn() { let (li, ri, _) = split_insets(); (li, SP_0, ri, SP_0) }))
         .padding(view::Live::By(fn() {
           let (_, _, t) = split_insets()
-          let pl = (SP_8 + 4.0 / 3.0) + (SP_6 - (SP_8 + 4.0 / 3.0)) * t
+          let pl = 9.5 + (SP_6 - 9.5) * t
           let pr = SP_8 + (SP_6 - SP_8) * t
           (lead + pl, SP_0, pr, SP_0)
         }))
@@ -3432,7 +3498,7 @@ fn build_tab_row_by(
       let tid = row_id_c.get()
       !dr.held_keyed.has(tid) && !tab_split_previewed(dr, tid)
     }, fn(au_wrap : view::View) -> Unit {
-      let audio_x = lead + SP_8 + 4.0 / 3.0 + SP_16 + SP_6
+      let audio_x = lead + 9.5 + SP_16 + SP_6
       let _ = au_wrap
       .over(view::Live::Is(true), edges=(Some(audio_x), Some((SHELL_ROW_SLOT_H - SP_24) / 2.0), None, None))
       let _ = headless::button(
@@ -3468,9 +3534,10 @@ fn build_tab_row_by(
 
     // Hover-revealed close button: mounted via `show` (NEVER `alpha=0`), overlaid on the trailing edge, whole from
     // its first frame as Zen's (`display: none` to `block` on hover). One more than Zen, on purpose: a press closes
-    // only once the button has been on screen under the pointer for a whole frame (`armed_at_down`, by the tree's
-    // frame count, never the clock): a 0ms-dwell tap on an unhovered row's trailing edge (touch, automation), or a
-    // pointer coming back onto a row whose button stayed for its keyboard focus, selects the tab instead.
+    // only once the button has actually been placed and painted in a drawn frame under the pointer (`CloseArmLatch` /
+    // `ui::after_drawn_frame`, never the clock): a 0ms-dwell tap on an unhovered row's trailing edge (touch,
+    // automation), or a pointer coming back onto a row whose button stayed for its keyboard focus, selects the tab
+    // instead.
     slot.show(fn() { show_close() && dr.id.get() == "" && !held() }, fn(close_wrap : view::View) -> Unit {
       let armed_at_down : signals::Ref[Bool] = ui::ref_new(true)
       // (a press that comes too soon to close is the row's, by the keys held with it)
@@ -3492,10 +3559,11 @@ fn build_tab_row_by(
         },
         fn(cb : view::View, btn : headless::Button) -> Unit {
           close_id.v = Some(cb.id())
+          close_arm.arm_if_pending(slot, close_id)
           close_mods.v = shell_row_press_mods(cb)
           cb.reacts(fn() { cb.pressed() }, fn(down : Bool) -> Unit {
             if down {
-              armed_at_down.v = tab_close_armed(pointed_from_frame.v, pointed_at_ms.v, cb)
+              armed_at_down.v = close_arm.painted.v
             } else {
               // Always clear any disarmed latch once the pointer press ends
               // (including cancelled drag-off presses) so subsequent keyboard
@@ -3970,6 +4038,10 @@ fn build_split_tab_half(
     let home_from = view::ref_new((0.0, 0.0))
     let pressed = signals::signal(false)
     let bound_id : signals::Ref[String] = ui::ref_new("")
+    let closable : signals::Signal[Bool] = signals::signal(false)
+    let close_id : signals::Ref[Option[view::NodeId]] = ui::ref_new(None)
+    let close_arm = CloseArmLatch::new()
+    let half_pointed = fn() -> Bool { half.pointed() || half.pointed_in() }
     let sync_half_id = fn(next_id : String) -> Unit {
       let prev_id = bound_id.v
       if prev_id == next_id { return }
@@ -3984,6 +4056,11 @@ fn build_split_tab_half(
         // (a slot taken over by another tab: none of the last one's motion or press)
         home.put(0.0)
         pressed.set(false)
+        if signals::untracked(half_pointed) {
+          close_arm.arm_after_paint(half, close_id)
+        } else {
+          close_arm.disarm()
+        }
       }
       bound_id.v = next_id
       if next_id != "" {
@@ -3996,19 +4073,18 @@ fn build_split_tab_half(
     }
     sync_half_id(item_untracked().id)
     half.reacts(fn() { id_c.get() }, sync_half_id, at_start=false)
-    let closable : signals::Signal[Bool] = signals::signal(false)
-    let close_id : signals::Ref[Option[view::NodeId]] = ui::ref_new(None)
-    let pointed_from_frame : signals::Ref[Int] = ui::ref_new(-1)
-    let pointed_at_ms : signals::Ref[Double] = ui::ref_new(-1.0)
-    let half_pointed = fn() -> Bool { half.pointed() || half.pointed_in() }
     half.reacts(half_pointed, fn(on : Bool) -> Unit {
-      pointed_from_frame.v = if on { half.tree.frame_seq() } else { -1 }
-      pointed_at_ms.v = if on { half.cause_at() } else { -1.0 }
       closable.set(on)
+      if on {
+        close_arm.arm_after_paint(half, close_id)
+      } else {
+        close_arm.disarm()
+      }
     })
     let close_half = fn() -> Unit { emit(ShellIntent::CloseTab(item_untracked().id)) }
     tab_close_rows.v.push((fn() { item_untracked().id }, half, close_half))
     let _ = half.owns(fn() {
+      close_arm.disarm()
       let cur_id = bound_id.v
       if cur_id != "" {
         match dr.split_halves.get(cur_id) {
@@ -4196,10 +4272,11 @@ fn build_split_tab_half(
         },
         fn(cb : view::View, btn : headless::Button) -> Unit {
           close_id.v = Some(cb.id())
+          close_arm.arm_if_pending(half, close_id)
           close_mods.v = shell_row_press_mods(cb)
           cb.reacts(fn() { cb.pressed() }, fn(down : Bool) -> Unit {
             if down {
-              armed_at_down.v = tab_close_armed(pointed_from_frame.v, pointed_at_ms.v, cb)
+              armed_at_down.v = close_arm.painted.v
             } else {
               armed_at_down.v = true
             }
@@ -4619,7 +4696,7 @@ fn build_tab_drag_ghost(sb : view::View, model : ShellModel, dr : TabDrag) -> Un
     let discarded = dr.ghost_discarded.v
     let is_half = dr.ghost_free.v
     // (a Split View half's copy keeps the half's insets, a row's the row's)
-    let (pad0, gap0) = if is_half { (SP_6, SP_6) } else { (SP_8 + 4.0 / 3.0, SP_10) }
+    let (pad0, gap0) = if is_half { (SP_6, SP_6) } else { (9.5, SP_10) }
     // Where it is held: following the pointer 1:1 both horizontally and vertically (Arc parity).
     let held_at = fn() -> (Double, Double) {
       let (dx, dy) = dr.moved()
@@ -4977,7 +5054,7 @@ fn tab_land_place(dr : TabDrag, id : String) -> Option[(Double, Double, Double, 
   match dr.washes.get(id) {
     Some(w) if seen(w) => {
       let (x, y, ww, hh) = w.laid_window_now()
-      Some((x, y, ww, hh, SP_8 + 4.0 / 3.0, SP_10))
+      Some((x, y, ww, hh, 9.5, SP_10))
     }
     _ => None
   }
@@ -7290,6 +7367,9 @@ pub fn build_embedded_sidebar(
   on_frame_theme~ : Option[(String) -> Unit] = None,
   body_veil~ : Option[() -> (Double, Double)] = None,
 ) -> Unit {
+  // Desktop mouse drags never scroll containers (so vertical tab drags cannot hijack the sidebar list);
+  // wheel/trackpad and touch finger drags continue to scroll normally.
+  root.tree.pointer_drags_scroll(fn() { !(ui::pointing() is ui::Pointing::Mouse) })
   let model = shell_model_with_space_mode(model)
   let covered = match cover { Some(c) => c.on, None => fn() { false } }
   let windows_flyout = fn() { ui::platform() == 3 && !(model.dock)().sidebar_open }
