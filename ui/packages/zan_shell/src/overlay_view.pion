@@ -1377,6 +1377,7 @@ let ov_kw_chrome : String = "general chrome; sidebar & toolbar; top address tool
 let ov_kw_little_zan : String = "general little zan; open external links in little zan; external links quick window"
 let ov_kw_pip : String = "general media; picture in picture pip automatic picture-in-picture video floating mini player"
 let ov_kw_crash : String = "general crash reports; send crash reports; crashes crashed crash reporting quits unexpectedly bug diagnostics privacy"
+let ov_kw_window_close : String = "general window close; closing the last window; keep tabs & pinned tabs; keep pinned tabs only; clear tabs & pinned tabs; reopen close last window"
 let ov_kw_profiles : String = "profiles profile switch rename delete add account"
 let ov_kw_spaces : String = "spaces space workspace switch create add delete"
 let ov_kw_folders : String = "general folders folder create add delete move tab"
@@ -1387,6 +1388,9 @@ let ov_kw_extensions : String = "general extensions extension add-ons addons pin
 fn ov_general_has_match(store : SidebarStore, query : String) -> Bool {
   let m = fn(kw : String) -> Bool { shell_ui::shell_settings_matches_filter(query, kw) }
   if m(ov_kw_appearance) || m(ov_kw_chrome) || m(ov_kw_little_zan) || m(ov_kw_chromium) || m(ov_kw_extensions) {
+    return true
+  }
+  if store.window_close_tab_policy.get() is Some(_) && m(ov_kw_window_close) {
     return true
   }
   if store.crash_reporting_enabled.get() is Some(_) && m(ov_kw_crash) {
@@ -2350,6 +2354,62 @@ fn build_zan_settings_general_lists(parent : view::View, store : SidebarStore, f
       page_row("Open Bookmarks", shell_ui::ICON_BOOKMARK, "Bookmarks", "openBookmarks")
       shell_ui::shell_settings_rule(g)
       page_row("Open Chromium Settings", shell_ui::ICON_SETTINGS, "Chromium Settings", "openSettings")
+    },
+  )
+
+  // 6a. Window Close policy (`zan.window_close_tab_policy`). Older hosts that do not send
+  //     `windowCloseTabPolicy` keep the whole group hidden rather than showing a no-op setting.
+  shell_ui::shell_settings_group(
+    parent,
+    "Closing the Last Window",
+    "Controls whether closing the last window keeps your open tabs and pinned tabs when you reopen Zan.",
+    fn() { store.window_close_tab_policy.get() is Some(_) && matches(ov_kw_window_close) },
+    fn(g : view::View) -> Unit {
+      let choice_row = fn(policy_key : String, title : String) -> Unit {
+        let active = fn() { store.window_close_tab_policy.get() == Some(policy_key) }
+        let _ = headless::button(
+          g,
+          fn() { if active() { title + ": Selected" } else { title } },
+          fn(_v : view::View) -> Unit {
+            (store.invoke)("setPref", json_obj_set_pref_str("zan.window_close_tab_policy", policy_key))
+          },
+          fn(b : view::View, btn : headless::Button) -> Unit {
+            let wash_t = shell_ui::sk_face(b, fn() { btn.hovered() }, fn() { btn.pressed() }, sink=0.0)
+            let _ = b
+            .row(view::Live::Is(true))
+            .lines_up(view::Live::Is(Some(view::Along::Middle)))
+            .min_height(view::Live::Is(Some(42.0)))
+            .padding(view::Live::Is((12.0, 6.0, 12.0, 6.0)))
+            .gap(view::Live::Is(12.0))
+            .ground(view::Live::By(fn() { lg::alpha(lg::surface_in(b).row_hover, wash_t()) }))
+            let _ = b.box(fn(lbl : view::View) -> Unit {
+              let _ = lbl.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_width(view::Live::Is(Some(0.0)))
+              let _ = <ui::Text
+                in={lbl}
+                size={13.0}
+                lines={1}
+                color_by=>{lg::surface_in(lbl).ink}
+                text={title}
+              />.allow_ellipsis(view::Live::Is(true))
+            })
+            b.show(active, at_once=true, fn(chk : view::View) -> Unit {
+              let _ = chk.rigid()
+              let _ = shell_ui::shell_icon(
+                chk,
+                shell_ui::ICON_CHECK,
+                size=shell_ui::IC_MD,
+                color_by=fn() { lg::surface_in(chk).accent },
+                weight=icons::IconWeight::Semibold,
+              )
+            })
+          },
+        )
+      }
+      choice_row("keep_all", "Keep tabs & pinned tabs")
+      shell_ui::shell_settings_rule(g)
+      choice_row("keep_pinned", "Keep pinned tabs only")
+      shell_ui::shell_settings_rule(g)
+      choice_row("clear_all", "Clear tabs & pinned tabs")
     },
   )
 

@@ -4,6 +4,7 @@
 #include <utility>
 
 #include "base/no_destructor.h"
+#include "chrome/browser/browser_process.h"
 #include "chrome/browser/lifetime/browser_shutdown.h"
 #include "chrome/browser/prefs/session_startup_pref.h"
 #include "chrome/browser/profiles/profile.h"
@@ -14,6 +15,8 @@
 #include "chrome/browser/ui/zan/zan_crash_recovery.h"
 #include "chrome/browser/ui/zan/zan_empty_tab_policy.h"
 #include "chrome/browser/ui/zan/zan_switches.h"
+#include "chrome/browser/ui/zan/zan_window_close_policy.h"
+#include "components/prefs/pref_service.h"
 
 namespace zan {
 namespace {
@@ -26,28 +29,78 @@ MemberRestores() {
   return *restores;
 }
 
+bool HasOpenNormalBrowser(ProfileBrowserCollection* windows) {
+  if (!windows) {
+    return false;
+  }
+  bool found = false;
+  windows->ForEach([&](BrowserWindowInterface* browser) {
+    if (browser &&
+        browser->GetType() == BrowserWindowInterface::Type::TYPE_NORMAL &&
+        !browser->IsDeleteScheduled()) {
+      found = true;
+      return false;
+    }
+    return true;
+  });
+  return found;
+}
+
 }  // namespace
 
 MemberRestorePlan PlanMemberRestore(Profile* profile) {
   MemberRestorePlan plan;
-  // Chromium restores a session only when the profile's first window opens.
-  const ProfileBrowserCollection* windows =
+  // Chromium restores a session only when the profile's first normal window
+  // opens (open PWA/App or closing windows must not block member restore).
+  ProfileBrowserCollection* windows =
       ProfileBrowserCollection::GetForProfile(profile);
   if (!IsShellEnabled() || !profile->IsRegularProfile() ||
       profile->IsOffTheRecord() || browser_shutdown::HasShutdownStarted() ||
-      SessionRestore::IsRestoring(profile) || (windows && windows->GetSize())) {
+      SessionRestore::IsRestoring(profile) || HasOpenNormalBrowser(windows)) {
     return plan;
   }
-  const bool crashed =
+  const bool raw_crashed =
       ExitTypeService::GetLastSessionExitType(profile) == ExitType::kCrashed;
+  PrefService* local_state =
+      g_browser_process ? g_browser_process->local_state() : nullptr;
+  const WindowCloseTabPolicy policy =
+      (local_state && local_state->FindPreference(kWindowCloseTabPolicyPref))
+          ? ParseWindowCloseTabPolicy(
+                local_state->GetString(kWindowCloseTabPolicyPref))
+          : WindowCloseTabPolicy::kKeepAll;
+  auto& tracker = GlobalBootSessionRestoreTracker();
+  if (local_state &&
+      local_state->FindPreference(kPreserveSessionNextRestorePref)) {
+    if (tracker.LatchBootUpdatePreserve(
+            local_state->GetBoolean(kPreserveSessionNextRestorePref))) {
+      local_state->SetBoolean(kPreserveSessionNextRestorePref, false);
+    }
+  } else {
+    tracker.LatchBootUpdatePreserve(false);
+  }
+  const std::string profile_key = profile->GetPath().AsUTF8Unsafe();
+  bool crashed = false;
+  bool preserve_once = false;
+  tracker.PeekProfileBootRestore(profile_key, raw_crashed, crashed,
+                                 preserve_once);
+  if (ShouldSuppressStartupSessionRestore(policy, crashed, preserve_once)) {
+    bool ignored_crash = false;
+    bool ignored_preserve = false;
+    tracker.ConsumeProfileBootRestore(profile_key, raw_crashed, ignored_crash,
+                                      ignored_preserve);
+    return plan;
+  }
   CrashStartup crash;
   if (crashed) {
     crash = PlanCrashStartup(profile, /*after_crash=*/true,
                              /*opening_regular_browser=*/true);
   }
-  plan.restore = ShouldRestoreMemberSession(
-      SessionStartupPref::GetStartupPref(profile).ShouldRestoreLastSession(),
-      crashed, crash.restore);
+  const bool continue_session =
+      SessionStartupPref::GetStartupPref(profile).ShouldRestoreLastSession() ||
+      ShouldBypassStartupPrefForRestore(policy, /*shell_enabled=*/true,
+                                        preserve_once);
+  plan.restore =
+      ShouldRestoreMemberSession(continue_session, crashed, crash.restore);
   if (plan.restore) {
     plan.lock = std::move(crash.lock);
   }

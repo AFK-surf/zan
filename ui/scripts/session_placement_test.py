@@ -105,7 +105,7 @@ tab_rebuild = upto(service_patch, "sessions::CreateSetTabWindowCommand(window_id
 window_rebuild = upto(service_patch, "  if (auto space = zan::SerializedWindowSpace(browser)", "  windows_to_track->insert(")
 import_placements = sidebar.split("void ZanInvarSidebar::ImportSessionPlacements()", 1)[1].split("void ZanInvarSidebar::OnSessionRestored", 1)[0]
 bind_patch = patch_source("chrome/browser/ui/browser_tabrestore.cc")
-bind = upto(bind_patch, "  if (from_session_restore && browser->GetProfile()->IsRegularProfile()) {", "  glic::RestoreGlicStateFromExtraData(")
+bind = upto(bind_patch, "  if (browser->GetProfile()->IsRegularProfile()) {", "  glic::RestoreGlicStateFromExtraData(")
 reconcile = sidebar.split("std::map<std::string, std::string> folder_spaces;",1)[1].split("for (auto& [tid, pl] : p_it->second) {", 1)[1].split("\n        }\n      }", 1)[0]
 foreign_filter = upto(restore_patch, "    auto foreign_extra = tab.extra_data;", "    WebContents* web_contents;\n")
 # Compile the selector passed to AddRestoredTab as well as the filter.
@@ -169,11 +169,13 @@ struct ZanInvarSidebar {
   string GetActiveProfileId() { return "p"; }
   std::map<string,std::map<int,SessionPlacement>> tab_placements_by_profile_;
   string active_space_id_;
+  void ReconcileImportedTabPlacement(const string&, int) {}
   void InsertRestored(content::WebContents* tab) {
     const auto active_pid = GetActiveProfileId();
+    const int tid = tab->tid.id();
     struct { content::WebContents* contents; } inserted{tab};
     // The insert callback has just assigned the active Space as default.
-    tab_placements_by_profile_[active_pid][tab->tid.id()]={active_space_id_,""};
+    tab_placements_by_profile_[active_pid][tid]={active_space_id_,""};
 ''' + insert + r'''
   }
   void ImportSessionPlacements()''' + import_placements.replace("void ZanInvarSidebar::", "void ") + r'''
@@ -245,8 +247,7 @@ int main() {
     BindBeforeInsert(&win,&session_tab,source,true);
     BindBeforeInsert(&win,&converted_recent_tab,source,false);
     assert(TakeRestoredPlacement(&session_tab)==(SessionPlacement{"Work","drafts"}));
-    assert(!TakeRestoredPlacement(&converted_recent_tab));
-    assert(SerializedTabPlacement(&converted_recent_tab).empty());
+    assert(TakeRestoredPlacement(&converted_recent_tab)==(SessionPlacement{"Work","drafts"}));
     Profile private_profile;
     private_profile.regular=false;
     BrowserWindowInterface private_window(&private_profile,44);

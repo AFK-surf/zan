@@ -307,6 +307,9 @@ pub struct SidebarSnapshot {
   ///| Settings' Send Crash Reports switch (`crashReportingEnabled`, `zan.crash_reporting_enabled`): None from a host
   ///| without crash reporting, which then shows no switch at all.
   pub crash_reporting_enabled : Option[Bool]
+  ///| Settings' Closing the Last Window policy (`windowCloseTabPolicy`, `zan.window_close_tab_policy`):
+  ///| None from an older host that does not send the field (hides the group).
+  pub window_close_tab_policy : Option[String]
   /// Settings' Automatic Picture-in-Picture switch: the active profile's default is Allow.
   pub auto_pip_enabled : Bool
   pub split_active : Bool
@@ -389,6 +392,7 @@ pub fn SidebarSnapshot::empty() -> SidebarSnapshot {
     sidebar_expand_on_hover: false,
     little_zan_external_links: false,
     crash_reporting_enabled: None,
+    window_close_tab_policy: None,
     auto_pip_enabled: true,
     split_active: false,
     sidebar_width: 240,
@@ -570,6 +574,22 @@ fn sj_read_bool_opt(j : SnapJson) -> Option[Bool] {
   if j.failed { return None }
   match j.r.read_bool() {
     Ok(b) => Some(b)
+    Err(e) => {
+      match e.kind {
+        json::DecodeErrorKind::Type => sj_skip(j)
+        _ => j.failed = true
+      }
+      None
+    }
+  }
+}
+
+///| A valid `zan.window_close_tab_policy` JSON string (`"keep_all"`, `"keep_pinned"`, `"clear_all"`),
+///| or None for anything else (older host, mistyped, or unknown value).
+fn sj_read_window_close_policy_opt(j : SnapJson) -> Option[String] {
+  if j.failed { return None }
+  match j.r.read_string() {
+    Ok(s) => if s == "keep_all" || s == "keep_pinned" || s == "clear_all" { Some(s) } else { None }
     Err(e) => {
       match e.kind {
         json::DecodeErrorKind::Type => sj_skip(j)
@@ -1223,6 +1243,7 @@ pub fn parse_snapshot_packet(raw : String) -> SnapshotPacket {
   let mut sidebar_expand_on_hover = false
   let mut little_zan_external_links = false
   let mut crash_reporting_enabled : Option[Bool] = None
+  let mut window_close_tab_policy : Option[String] = None
   let mut auto_pip_enabled = true
   let mut split_active = false
   let mut sidebar_presentation = ""
@@ -1302,6 +1323,7 @@ pub fn parse_snapshot_packet(raw : String) -> SnapshotPacket {
     else if sj_key_eq(j, "sidebarExpandOnHover") { sidebar_expand_on_hover = sj_read_bool(j, false) }
     else if sj_key_eq(j, "littleZanExternalLinks") { little_zan_external_links = sj_read_bool(j, false) }
     else if sj_key_eq(j, "crashReportingEnabled") { crash_reporting_enabled = sj_read_bool_opt(j) }
+    else if sj_key_eq(j, "windowCloseTabPolicy") { window_close_tab_policy = sj_read_window_close_policy_opt(j) }
     else if sj_key_eq(j, "autoPipEnabled") { auto_pip_enabled = sj_read_bool(j, true) }
     else if sj_key_eq(j, "splitActive") { split_active = sj_read_bool(j, false) }
     else if sj_key_eq(j, "sidebarPresentation") { sidebar_presentation = sj_read_str(j, "") }
@@ -1415,7 +1437,7 @@ pub fn parse_snapshot_packet(raw : String) -> SnapshotPacket {
     },
     boosts, boosts_known, boost_zap_active,
     active_boost_host: match active_boost_host { Some(h) => h; None => boost_host_of_url(active_url) },
-    top_toolbar_visible, sidebar_expand_on_hover, little_zan_external_links, crash_reporting_enabled, auto_pip_enabled, split_active, sidebar_width, sidebar_presentation, sidebar_docking, sidebar_mode, sidebar_side, library_section,
+    top_toolbar_visible, sidebar_expand_on_hover, little_zan_external_links, crash_reporting_enabled, window_close_tab_policy, auto_pip_enabled, split_active, sidebar_width, sidebar_presentation, sidebar_docking, sidebar_mode, sidebar_side, library_section,
     window_width, window_height, sidebar_origin_x, sidebar_origin_y,
     top_toolbar_preferred_visible: top_toolbar_preferred_visible.unwrap_or(top_toolbar_visible), top_toolbar_requires_own_window,
     top_inset, leading_inset, trailing_seam_inset, overlay, omnibox_seq, omnibox_query, omnibox_matches,
@@ -1513,6 +1535,16 @@ struct SetPrefBoolParams {
 /// Encodes `{"key": ..., "value": true|false}` for `setPref`.
 pub fn json_obj_set_pref_bool(key : String, value : Bool) -> String {
   json::to_string(SetPrefBoolParams::{ key, value })
+}
+
+#derive(Json)
+struct SetPrefStrParams {
+  key : String
+  value : String
+}
+
+pub fn json_obj_set_pref_str(key : String, value : String) -> String {
+  json::to_string(SetPrefStrParams::{ key, value })
 }
 
 /// `omniboxQuery`'s parameters.
@@ -1906,6 +1938,7 @@ pub struct SidebarStore {
   pub sidebar_expand_on_hover : signals::Signal[Bool]
   pub little_zan_external_links : signals::Signal[Bool]
   pub crash_reporting_enabled : signals::Signal[Option[Bool]]
+  pub window_close_tab_policy : signals::Signal[Option[String]]
   pub auto_pip_enabled : signals::Signal[Bool]
   pub split_active : signals::Signal[Bool]
   /// The Library over the sidebar (library_view.pion): its Downloads, Spaces, Boosts and Archived Tabs.
@@ -2315,6 +2348,7 @@ pub fn SidebarStore::new(
     sidebar_expand_on_hover: signals::signal(false),
     little_zan_external_links: signals::signal(false),
     crash_reporting_enabled: signals::signal(None),
+    window_close_tab_policy: signals::signal(None),
     auto_pip_enabled: signals::signal(true),
     split_active: signals::signal(false),
     library_open: signals::signal(false),
@@ -3997,6 +4031,7 @@ fn SidebarStore::apply_snapshot_inner(self : SidebarStore, snap : SidebarSnapsho
   self.sidebar_expand_on_hover.set(snap.sidebar_expand_on_hover)
   self.little_zan_external_links.set(snap.little_zan_external_links)
   self.crash_reporting_enabled.set(snap.crash_reporting_enabled)
+  self.window_close_tab_policy.set(snap.window_close_tab_policy)
   self.auto_pip_enabled.set(snap.auto_pip_enabled)
   self.split_active.set(snap.split_active)
   if snap.extensions != self.extensions.untracked() {

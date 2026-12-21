@@ -919,6 +919,7 @@ struct DualHostStandIn {
   base::ListValue cached_archived_tabs_;
   base::DictValue cached_tab_meta_by_url_;
   std::string cached_favorites_profile_id_;
+  bool folders_loaded_for_profile_ = false;
   std::map<std::string, std::map<int, Placement>> tab_placements_by_profile_;
   struct {
     void ClearProfile(const std::string&) {}

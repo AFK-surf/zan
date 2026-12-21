@@ -1,0 +1,136 @@
+// Settings → General → Closing the Last Window (`windowCloseTabPolicy` / `setPref` `zan.window_close_tab_policy`).
+// An older host that does not send `windowCloseTabPolicy` hides the entire group (no no-op controls).
+
+import "lg"
+import "ui"
+import "view"
+
+fn wc_wire(dark : Bool, field : String) -> String {
+  "{\"windowId\":\"w-wc\",\"darkMode\":\{dark},\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-work\",\"activeTabId\":1,\"topToolbarVisible\":false,\"sidebarExpandOnHover\":false\{field},\"profiles\":[{\"id\":\"Default\",\"name\":\"Default\",\"active\":true}],\"spaces\":[{\"id\":\"sp-work\",\"name\":\"Work\",\"profileId\":\"Default\"}],\"tabs\":[{\"id\":1,\"title\":\"Docs\",\"url\":\"https://docs.example.com\",\"spaceId\":\"sp-work\"}],\"overlay\":{\"open\":true,\"seq\":1,\"intent\":\"settings\",\"scope\":\"all\",\"initialQuery\":\"\"}}"
+}
+
+fn wc_mount(dark : Bool, field : String, calls : Array[String]) -> (ui::Tester, SidebarStore) {
+  let store = SidebarStore::new(19612, fn(m, p) { calls.push(m + ":" + p) }, fn(_, _, _, _) { () })
+  let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_overlay_view(root, store) }, w=1280.0, h=900.0, theme=lg::ui_theme)
+  t.draw()
+  store.apply_snapshot(parse_snapshot_json(wc_wire(dark, field)))
+  t.run_for(300.0)
+  t.draw()
+  (t, store)
+}
+
+fn wc_filter(t : ui::Tester, q : String) -> Unit {
+  t.act(view::Role::TextField, view::Action::SetText(q), label="Filter Settings")
+  t.run_for(250.0)
+  t.draw()
+}
+
+test "window close policy: snapshot decodes keep_all, keep_pinned, clear_all and rejects unknown/mistyped values" {
+  debug_assert(parse_snapshot_json(wc_wire(false, "")).window_close_tab_policy is None, "older host: None")
+  debug_assert(parse_snapshot_json(wc_wire(false, ",\"windowCloseTabPolicy\":\"keep_all\"")).window_close_tab_policy == Some("keep_all"), "keep_all")
+  debug_assert(parse_snapshot_json(wc_wire(false, ",\"windowCloseTabPolicy\":\"keep_pinned\"")).window_close_tab_policy == Some("keep_pinned"), "keep_pinned")
+  debug_assert(parse_snapshot_json(wc_wire(false, ",\"windowCloseTabPolicy\":\"clear_all\"")).window_close_tab_policy == Some("clear_all"), "clear_all")
+  debug_assert(SidebarSnapshot::empty().window_close_tab_policy is None, "empty snapshot: None")
+  for v in ["null", "true", "false", "0", "\"\"", "\"unknown\"", "{}", "[]"] {
+    let snap = parse_snapshot_json(wc_wire(false, ",\"windowCloseTabPolicy\":" + v))
+    debug_assert(snap.window_close_tab_policy is None, "`\{v}`: None")
+    debug_assert(snap.active_profile_id == "Default" && snap.profiles.length() == 1 && snap.tabs.length() == 1, "`\{v}`: rest decodes")
+  }
+}
+
+test "window close policy: older host without field hides group and search hits" {
+  with_zan_test_globals(fn() {
+    for dark in [false, true] {
+      let tone = if dark { "dark" } else { "light" }
+      let calls : Array[String] = []
+      let (t, store) = wc_mount(dark, "", calls)
+      debug_assert(t.find("Closing the Last Window") is None, "\{tone}: group hidden")
+      debug_assert(t.find("Keep tabs & pinned tabs") is None, "\{tone}: option hidden")
+      for q in ["window close", "closing the last window", "keep pinned"] {
+        debug_assert(!ov_general_has_match(store, q), "\{tone}: `\{q}` matches nothing")
+        wc_filter(t, q)
+        debug_assert(t.find("Closing the Last Window") is None, "\{tone}: `\{q}` shows no group")
+        debug_assert(t.find("No matching settings in this section") is Some(_), "\{tone}: `\{q}` empty state")
+      }
+      t.dispose()
+    }
+  })
+}
+
+test "window close policy: selects all 3 options with setPref, Light+Dark contrast clean" {
+  with_zan_test_globals(fn() {
+    for dark in [false, true] {
+      let tone = if dark { "dark" } else { "light" }
+      let calls : Array[String] = []
+      let (t, store) = wc_mount(dark, ",\"windowCloseTabPolicy\":\"keep_all\"", calls)
+      wc_filter(t, "window close")
+      debug_assert(t.find("Closing the Last Window") is Some(_), "\{tone}: group visible")
+      debug_assert(t.query(view::Role::Button, label="Keep tabs & pinned tabs: Selected") is Some(_), "\{tone}: keep_all selected")
+      debug_assert(t.query(view::Role::Button, label="Keep pinned tabs only") is Some(_), "\{tone}: keep_pinned unselected")
+      debug_assert(t.query(view::Role::Button, label="Clear tabs & pinned tabs") is Some(_), "\{tone}: clear_all unselected")
+      let cf0 = t.contrast_faults()
+      debug_assert(cf0.length() == 0, "\{tone} window close contrast faults: \{cf0.join("; ")}")
+      lg::assert_apple_ui(t, label="zan-settings-window-close-keep-all-" + tone)
+
+      calls.clear()
+      t.click(view::Role::Button, label="Keep pinned tabs only")
+      t.run_for(100.0)
+      debug_assert(
+        calls.contains("setPref:{\"key\":\"zan.window_close_tab_policy\",\"value\":\"keep_pinned\"}"),
+        "\{tone}: click keep_pinned dispatches setPref, got: \{calls.join(", ")}",
+      )
+
+      store.apply_snapshot(parse_snapshot_json(wc_wire(dark, ",\"windowCloseTabPolicy\":\"keep_pinned\"")))
+      t.run_for(300.0)
+      t.draw()
+      debug_assert(t.query(view::Role::Button, label="Keep pinned tabs only: Selected") is Some(_), "\{tone}: keep_pinned reflected")
+      let cf1 = t.contrast_faults()
+      debug_assert(cf1.length() == 0, "\{tone} keep_pinned contrast faults: \{cf1.join("; ")}")
+
+      calls.clear()
+      t.click(view::Role::Button, label="Clear tabs & pinned tabs")
+      t.run_for(100.0)
+      debug_assert(
+        calls.contains("setPref:{\"key\":\"zan.window_close_tab_policy\",\"value\":\"clear_all\"}"),
+        "\{tone}: click clear_all dispatches setPref, got: \{calls.join(", ")}",
+      )
+
+      store.apply_snapshot(parse_snapshot_json(wc_wire(dark, ",\"windowCloseTabPolicy\":\"clear_all\"")))
+      t.run_for(300.0)
+      t.draw()
+      debug_assert(t.query(view::Role::Button, label="Clear tabs & pinned tabs: Selected") is Some(_), "\{tone}: clear_all reflected")
+
+      calls.clear()
+      t.click(view::Role::Button, label="Keep tabs & pinned tabs")
+      t.run_for(100.0)
+      debug_assert(
+        calls.contains("setPref:{\"key\":\"zan.window_close_tab_policy\",\"value\":\"keep_all\"}"),
+        "\{tone}: click keep_all dispatches setPref, got: \{calls.join(", ")}",
+      )
+
+      // Field removed (downgraded host) hides group again.
+      store.apply_snapshot(parse_snapshot_json(wc_wire(dark, "")))
+      t.run_for(300.0)
+      t.draw()
+      debug_assert(t.find("Closing the Last Window") is None, "\{tone}: field removed hides group")
+      t.dispose()
+    }
+  })
+}
+
+test "window close policy: search keywords hit accurately without polluting other filters" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let (t, store) = wc_mount(false, ",\"windowCloseTabPolicy\":\"keep_all\"", calls)
+    for q in ["window close", "closing the last window", "keep pinned", "clear tabs", "reopen", "general"] {
+      debug_assert(ov_general_has_match(store, q), "`\{q}` matches General")
+      wc_filter(t, q)
+      debug_assert(t.find("Closing the Last Window") is Some(_), "`\{q}` finds group")
+    }
+    for q in ["theme", "Chromium", "Folders", "Spaces", "Profiles", "Little Zan", "crash"] {
+      wc_filter(t, q)
+      debug_assert(t.find("Closing the Last Window") is None, "`\{q}` excludes window close group")
+    }
+    t.dispose()
+  })
+}
