@@ -374,7 +374,7 @@ struct ChildInputConfig {
   PopupPointerFocus<bool> pointer_focus{};
   UINT32 touch_id = 0;
   int64_t last_vsync_kick_ms = -1;
-  uintptr_t popup_browser = 0;
+  base::RepeatingCallback<void*()> popup_target{};
   base::RepeatingClosure blur{};
 };
 
@@ -391,9 +391,7 @@ std::map<uintptr_t, ForwardedChildKeyTracker>& ForwardedChildKeys() {
 
 constexpr UINT_PTR kZanInvarShortcutSubclassId = 0x5A414E53;
 
-HWND ShortcutForwardTarget(HWND hwnd, HWND popup_browser) {
-  if (popup_browser)
-    return IsWindow(popup_browser) ? popup_browser : nullptr;
+HWND ShortcutForwardTarget(HWND hwnd) {
   HWND target = GetAncestor(hwnd, GA_ROOT);
   if (!target || target == hwnd) {
     target = GetParent(hwnd);
@@ -443,12 +441,12 @@ LRESULT CALLBACK ZanInvarShortcutSubclassProc(HWND hwnd,
     return res;
   }
   bool forward_shortcuts = false;
-  HWND popup_browser = nullptr;
+  base::RepeatingCallback<void*()> popup_target;
   uint64_t vsync_key_to_kick = 0;
   if (auto cfg_it = ChildInputConfigs().find(child_key);
       cfg_it != ChildInputConfigs().end()) {
-    popup_browser = reinterpret_cast<HWND>(cfg_it->second.popup_browser);
-    forward_shortcuts = cfg_it->second.forward_shortcuts || popup_browser;
+    popup_target = cfg_it->second.popup_target;
+    forward_shortcuts = cfg_it->second.forward_shortcuts || popup_target;
     if (cfg_it->second.vsync_surface_key != 0 &&
         IsVsyncKickInputMessage(static_cast<uint32_t>(msg))) {
       const int64_t now_ms =
@@ -517,13 +515,17 @@ LRESULT CALLBACK ZanInvarShortcutSubclassProc(HWND hwnd,
     const bool is_syskey = (msg == WM_SYSKEYDOWN);
     const uint32_t vk = static_cast<uint32_t>(wparam);
     if (ShouldForwardChildHwndKeyToParent(vk, ctrl, alt, shift, is_syskey)) {
-      if (HWND target = ShortcutForwardTarget(hwnd, popup_browser)) {
+      HWND target = popup_target ? static_cast<HWND>(popup_target.Run())
+                                 : ShortcutForwardTarget(hwnd);
+      if (target) {
         // The forwarded handler can synchronously transfer focus.
         ForwardedChildKeys()[child_key].RecordForwardedDown(
             vk, reinterpret_cast<uintptr_t>(target));
         SendMessageW(target, msg, wparam, lparam);
         return 0;
       }
+      if (popup_target)
+        return 0;
     }
   } else if (msg == WM_SYSCHAR) {
     const bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
@@ -788,12 +790,12 @@ void PositionChildHwnd(views::NativeViewHost* host,
 
 }  // namespace
 
-void SetInvarPopupShortcutTarget(void* native_view, void* browser_hwnd) {
+void SetInvarPopupShortcutTarget(void* native_view,
+                                 base::RepeatingCallback<void*()> target) {
   const auto key = reinterpret_cast<uintptr_t>(native_view);
   auto it = ChildInputConfigs().find(key);
-  const auto target = reinterpret_cast<uintptr_t>(browser_hwnd);
   if (it != ChildInputConfigs().end())
-    it->second.popup_browser = target;
+    it->second.popup_target = std::move(target);
 }
 
 void NotifyMemberWindowRaisedPlatform(void* host_hwnd_ptr) {

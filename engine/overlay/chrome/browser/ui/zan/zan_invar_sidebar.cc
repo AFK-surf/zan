@@ -3192,6 +3192,12 @@ void ZanInvarSidebar::MarkExplicitSidebarToggle(bool target_collapsed) {
 
 void ZanInvarSidebar::OnSidebarCollapseChanged(
     bool now_collapsed_or_collapsing) {
+  if (now_collapsed_or_collapsing && shell_view_ && shell_view_->overlay()) {
+    auto weak = weak_factory_.GetWeakPtr();
+    shell_view_->overlay()->DismissPopup();
+    if (!weak)
+      return;
+  }
   const bool is_fullscreen = shell_view_ && shell_view_->GetWidget() &&
                              shell_view_->GetWidget()->IsFullscreen();
   if (ShouldShowSidebarHiddenToast(collapse_toast_state_,

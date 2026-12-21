@@ -1335,6 +1335,7 @@ int Run() {
 
 WIN_FLYOUT_TYPES = r'''
 namespace base {
+template<class Sig> using RepeatingCallback = std::function<Sig>;
 using RepeatingClosure = std::function<void()>;
 ''' + stubs.BASE_NO_DESTRUCTOR + r'''
 namespace i18n {
@@ -2035,7 +2036,7 @@ def run_input_subclass_probe(td: pathlib.Path) -> None:
          ZanWinVsyncPump on WM_MOUSEWHEEL/WM_MOUSEMOVE throttled at 100ms
          without forwarding WM_KEYDOWN to parent;
       2) Sidebar (`forward_shortcuts=true`, `vsync_surface_key!=0`) kicks
-         ZanWinVsyncPump AND forwards Ctrl+K WM_KEYDOWN to parent;
+         ZanWinVsyncPump AND forwards Ctrl+T WM_KEYDOWN to parent;
       3) WM_MOUSEACTIVATE turns MA_ACTIVATEANDEAT -> MA_ACTIVATE and
          MA_NOACTIVATEANDEAT -> MA_NOACTIVATE while preserving MA_NOACTIVATE;
       4) WM_NCDESTROY cleans up ChildInputConfigs and removes subclass."""
@@ -2044,12 +2045,27 @@ def run_input_subclass_probe(td: pathlib.Path) -> None:
     body = win_src[win_src.index("struct ChildInputConfig"):win_src.rindex("void PositionChildHwnd(views::NativeViewHost* host,")]
     body += win_src[win_src.index("void SetInvarPopupShortcutTarget("):win_src.index("void NotifyMemberWindowRaisedPlatform(")]
     body += win_src[win_src.index("void SetInvarChildBlurCallback("):win_src.index("bool AttachInvarNativeViewPlatform(")]
+    overlay = (ROOT / "engine/overlay/chrome/browser/ui/zan/zan_overlay_widget.cc").read_text()
+    sync = overlay[overlay.index("void ZanOverlayWidget::SyncPopupShortcutTarget("):]
+    sync = sync[:sync.index("#endif")]
     probe = stubs.STD_INCLUDES + r'''
 #include "chrome/browser/ui/zan/zan_inset_corner_policy.h"
 #include "chrome/browser/ui/zan/zan_win_layout_policy.h"
 #include "chrome/browser/ui/zan/zan_popup.h"
 
 namespace base {
+template<class T> using WeakPtr = T*;
+template<class Sig> struct RepeatingCallback : std::function<Sig> {
+  using std::function<Sig>::function;
+  auto Run() const { return (*this)(); }
+};
+auto BindRepeating(auto fn, auto arg) {
+  return [=] { return fn(arg); };
+}
+struct DictValue {
+  bool popup = false;
+  bool FindDict(const char*) const { return popup; }
+};
 struct RepeatingClosure {
   std::function<void()> fn;
   explicit operator bool() const { return static_cast<bool>(fn); }
@@ -2129,12 +2145,17 @@ static HWND last_target;
 static UINT last_msg;
 static WPARAM last_vk;
 static LPARAM last_bits;
+static HWND active, browser = reinterpret_cast<HWND>(0x300);
+static int toggles;
 
 HWND GetAncestor(HWND, UINT) { return g_parent; }
 HWND GetParent(HWND) { return g_parent; }
 BOOL IsWindow(HWND h) { return h != nullptr; }
 SHORT GetKeyState(int vk) { return ((vk == VK_CONTROL && g_ctrl_down) || (vk == VK_SHIFT && g_shift_down) || (vk == VK_MENU && g_alt_down)) ? static_cast<SHORT>(0x8000) : 0; }
 LRESULT SendMessageW(HWND dest, UINT msg, WPARAM vk, LPARAM bits) {
+  if (dest == browser && active == dest && msg == WM_KEYDOWN &&
+      vk == 'S' && g_ctrl_down && g_shift_down)
+    ++toggles;
   last_target = dest; last_msg = msg; last_vk = vk; last_bits = bits; ++g_send_calls; return 0;
 }
 using SUBCLASSPROC = LRESULT (*)(HWND, UINT, WPARAM, LPARAM, UINT_PTR, DWORD_PTR);
@@ -2148,6 +2169,40 @@ namespace zan {
 bool held_sidebar_focus=false;
 bool InvarNativeViewHasFocusPlatform(void*) { return held_sidebar_focus; }
 ''' + body + focus + r'''
+struct ZanWindowGroupManager {
+  static ZanWindowGroupManager* GetInstance() {
+    static ZanWindowGroupManager mgr;
+    return &mgr;
+  }
+  auto GetGroupForHost(HWND) { return this; }
+  HWND GetActiveMemberWidget() { return reinterpret_cast<HWND>(0x302); }
+};
+bool CanFocusPopupWindowPlatform(HWND h) { return h && active == h; }
+struct ZanOverlayWidget {
+  HWND invar_surface_id_;
+  bool showing = true;
+  HWND browser_ = browser, after_hide = browser;
+  bool replaced = false;
+  uint64_t root_revision_ = 0;
+  struct Factory {
+    ZanOverlayWidget* self;
+    auto GetWeakPtr() { return self; }
+  } weak_factory_{this};
+  HWND GetBrowserWidget() { return browser; }
+  auto OverlayLoader() { return this; }
+  auto native_view() { return [](HWND h) { return h; }; }
+  void SyncPopupShortcutTarget(const base::DictValue&, bool);
+  bool ClosePopup(const char*) {
+    ++root_revision_;
+    showing = false;
+    active = after_hide;
+    if (replaced) ++root_revision_;
+    SyncPopupShortcutTarget({}, false);
+    return true;
+  }
+};
+namespace views { HWND HWNDForWidget(HWND h) { return h; } }
+''' + sync + r'''
 }  // namespace zan
 
 void CheckEscapeCharacter(bool sidebar, bool expect_page);
@@ -2249,8 +2304,48 @@ int main() {
   assert(pump->kicks.size() == 4 && pump->kicks.back() == 0xBEEF);
 
   ZanInvarShortcutSubclassProc(sidebar_hwnd, WM_KEYUP, 'T', 0, kZanInvarShortcutSubclassId, 0);
-  HWND browser = reinterpret_cast<HWND>(0x300);
-  SetInvarPopupShortcutTarget(overlay_hwnd, browser);
+  ZanOverlayWidget menu{overlay_hwnd};
+  active = overlay_hwnd;
+  menu.SyncPopupShortcutTarget({true}, true);
+  g_ctrl_down = false;
+  g_send_calls = 0;
+  auto press = [&](int key) {
+    return ZanInvarShortcutSubclassProc(overlay_hwnd, WM_KEYDOWN, key, 0, kZanInvarShortcutSubclassId, 0);
+  };
+  for (int key : {0x26, 0x28, 0x0D, 0x1B})
+    assert(press(key) == g_def_return && menu.showing);
+  g_ctrl_down = true;
+  assert(press('K') == g_def_return && menu.showing && !g_send_calls);
+  g_shift_down = true;
+  assert(press('S') == 0);
+  assert(toggles == 1 && !menu.showing && last_target == browser);
+  menu.SyncPopupShortcutTarget({}, true);
+  assert(press('S') == g_def_return && toggles == 1);
+  g_shift_down = false;
+  for (int key : {int('W'), int('T'), int('L'), 0xBC}) {
+    menu.showing = true;
+    active = overlay_hwnd;
+    menu.after_hide = ZanWindowGroupManager::GetInstance()->GetActiveMemberWidget();
+    menu.SyncPopupShortcutTarget({true}, true);
+    g_send_calls = 0;
+    assert(press(key) == 0 && !menu.showing && g_send_calls == 1);
+    assert(last_target == menu.after_hide && last_vk == unsigned(key));
+  }
+  for (bool replaced : {false, true}) {
+    menu.showing = true;
+    active = overlay_hwnd;
+    menu.replaced = replaced;
+    menu.after_hide = replaced ? browser : g_parent;
+    menu.SyncPopupShortcutTarget({true}, true);
+    g_send_calls = 0;
+    assert(press('W') == 0 && !g_send_calls);
+  }
+  auto set_target = [&](HWND h) {
+    base::RepeatingCallback<void*()> target;
+    if (h) target = [h] { return h; };
+    SetInvarPopupShortcutTarget(overlay_hwnd, target);
+  };
+  set_target(browser);
   for (int mods = 0; mods < 8; ++mods) {
     g_ctrl_down = mods & 1;
     g_shift_down = mods & 2;
@@ -2276,18 +2371,18 @@ int main() {
       }
     }
   }
-  SetInvarPopupShortcutTarget(overlay_hwnd, nullptr);
+  set_target(nullptr);
   g_ctrl_down = true; g_alt_down = false; g_shift_down = false; g_send_calls = 0;
   ZanInvarShortcutSubclassProc(overlay_hwnd, WM_KEYDOWN, 'L', 0, kZanInvarShortcutSubclassId, 0);
   assert(g_send_calls == 0);
 
   HWND second_owner = reinterpret_cast<HWND>(0x301);
   for (HWND next : {static_cast<HWND>(nullptr), second_owner}) {
-    SetInvarPopupShortcutTarget(overlay_hwnd, browser);
+    set_target(browser);
     g_send_calls=0;
     ZanInvarShortcutSubclassProc(overlay_hwnd, WM_KEYDOWN, 'L', 0x123, kZanInvarShortcutSubclassId, 0);
     assert(g_send_calls==1 && last_target==browser && last_msg==WM_KEYDOWN);
-    SetInvarPopupShortcutTarget(overlay_hwnd, next);
+    set_target(next);
     // The replacement editor's unmodified text stays in the editor.
     g_ctrl_down=false;
     for (auto msg : {WM_KEYDOWN, WM_KEYUP})
@@ -2308,11 +2403,11 @@ int main() {
                                    kZanInvarShortcutSubclassId, 0);
     };
     g_ctrl_down=true; g_send_calls=0;
-    SetInvarPopupShortcutTarget(overlay_hwnd,browser);
+    set_target(browser);
     input(WM_KEYDOWN,'L');
     assert(g_send_calls==1 && last_target==browser);
     input(WM_KILLFOCUS,reinterpret_cast<WPARAM>(route==1 ? second_owner : browser));
-    SetInvarPopupShortcutTarget(overlay_hwnd,nullptr);
+    set_target(nullptr);
     input(WM_SETFOCUS,reinterpret_cast<WPARAM>(route==2 ? second_owner : browser));
     g_ctrl_down=false;
     if (route==3) input(WM_KEYDOWN,'L');  // a fresh press in the editor
