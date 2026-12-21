@@ -36,7 +36,6 @@
 
 namespace zan {
 
-#if !BUILDFLAG(IS_WIN)
 // The empty page card's corner radius (DIP), the web card's: on macOS
 // concentric with the window frame, elsewhere the fixed inset radius. Square
 // in fullscreen, where the page has no frame round it.
@@ -54,7 +53,6 @@ int EmptyPageCardRadiusDip(const views::NativeViewHost* host) {
 #endif
   return static_cast<int>(kZanInsetCornerRadius);
 }
-#endif
 
 ZanEmptyNtpController::ZanEmptyNtpController(NtpInvoke on_invoke,
                                              MountChanged mount_changed)
@@ -185,7 +183,7 @@ bool ZanEmptyNtpController::AttachTexture() {
   texture_view_ = host_->AddChildView(
       std::make_unique<ZanInvarTextureViewWin>("ntp"));
   texture_view_->SetInteractive(true);
-  texture_view_->SetBoundsRect(host_->GetLocalBounds());
+  SyncBounds();
   texture_view_->SetInvokeJsonCallback(on_invoke_);
   texture_view_->SetDragRectsCallback(base::BindRepeating(
       [](base::WeakPtr<ZanEmptyNtpController> self, const ZanInvarRect* rects,
@@ -337,6 +335,7 @@ void ZanEmptyNtpController::SyncMount() {
       IsWinTextureEmbedEnabled(), loader->HasTextureTextInputSupport(),
       texture_fallback_, can_mount);
   if (presentation == EmptyNtpPresentation::kTexture && AttachTexture()) {
+    ObserveTopbar();
     SetEmptyNtpMountedForView(multi_contents_view_, true);
     if (mount_changed_) {
       mount_changed_.Run(/*mounted=*/true);
@@ -504,6 +503,8 @@ bool ZanEmptyNtpController::CanPushSnapshot() const {
 void ZanEmptyNtpController::SyncBounds() {
 #if BUILDFLAG(IS_WIN)
   if (texture_view_ && host_) {
+    const int radius = EmptyPageCardRadiusDip(host_.get());
+    texture_view_->SetCornerRadii(radius, radius);
     texture_view_->SetBoundsRect(host_->GetLocalBounds());
     return;
   }

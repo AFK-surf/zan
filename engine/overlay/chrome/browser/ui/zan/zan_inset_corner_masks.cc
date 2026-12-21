@@ -504,12 +504,15 @@ void ZanInsetCornerMasks::AttachToHost(views::View* host,
       kZanInsetTopRightTileViewId);
 }
 
-void ZanInsetCornerMasks::SetEmptyCanvasView(views::View* empty_canvas) {
-  if (empty_canvas_observation_.GetSource() != empty_canvas) {
-    empty_canvas_observation_.Reset();
-    if (empty_canvas) {
-      empty_canvas_observation_.Observe(empty_canvas);
-    }
+void ZanInsetCornerMasks::SetEmptyViews(views::View* empty_canvas,
+                                        views::View* empty_ntp_host) {
+  empty_canvas_observation_.Reset();
+  empty_ntp_observation_.Reset();
+  if (empty_canvas) {
+    empty_canvas_observation_.Observe(empty_canvas);
+  }
+  if (empty_ntp_host) {
+    empty_ntp_observation_.Observe(empty_ntp_host);
   }
   RefreshContentHidden();
 }
@@ -613,16 +616,20 @@ void ZanInsetCornerMasks::OnViewIsDeleting(views::View* observed_view) {
   if (empty_canvas_observation_.GetSource() == observed_view) {
     empty_canvas_observation_.Reset();
   }
+  if (empty_ntp_observation_.GetSource() == observed_view) {
+    empty_ntp_observation_.Reset();
+  }
   RefreshContentHidden();
 }
 
 void ZanInsetCornerMasks::RefreshContentHidden() {
   views::View* web_view = web_view_observation_.GetSource();
   views::View* empty_canvas = empty_canvas_observation_.GetSource();
-  const bool web_visible = !web_view || web_view->GetVisible();
-  const bool empty_visible = empty_canvas && empty_canvas->GetVisible();
-  SetContentHidden(
-      !ShouldInsetCornerMasksPaintCard(web_visible, empty_visible));
+  views::View* empty_ntp = empty_ntp_observation_.GetSource();
+  SetContentHidden(!ShouldInsetCornerMasksPaintCard(
+      !web_view || web_view->GetVisible(),
+      empty_canvas && empty_canvas->GetVisible(),
+      empty_ntp && empty_ntp->GetVisible()));
 }
 
 void ZanInsetCornerMasks::SetContentHidden(bool hidden) {
@@ -644,6 +651,7 @@ void ZanInsetCornerMasks::SetPreviewSuppressed(bool suppressed) {
 void ZanInsetCornerMasks::Detach() {
   web_view_observation_.Reset();
   empty_canvas_observation_.Reset();
+  empty_ntp_observation_.Reset();
   for (size_t i = 0; i < kPieceCount; ++i) {
     pieces_[i] = nullptr;
   }
