@@ -1,0 +1,844 @@
+// Real cross-DLL Windows WARP E2E + IV_DEVICE_LOST recovery + COM refcount
+// gate for ADR-012 Phase B1 (`zan_remote.dll` + `zan_invar_gpu.dll`).
+//
+// Loads production `zan_remote.dll` and `zan_invar_gpu.dll` strictly through
+// `LoadLibraryW` + `GetProcAddress` (zero static linking to internal symbols),
+// plus `zan_invar_gpu_test.dll` for deterministic `IV_DEVICE_LOST` injection.
+//
+// Asserts 5 non-trivial invariants on D3D11 WARP:
+//   1. Mount real `zan_shell` sidebar, push valid snapshot, tick -> non-empty
+//      IV_WIRE packet -> replay via `zan_invar_gpu.dll` into BGRA8 target ->
+//      staging readback confirms real rendered UI/text pixels (non-zero &
+//      multi-color, not a solid clear).
+//   2. Push state update (second frame, incremental damage) -> replay succeeds,
+//      pixels change relative to frame 1 while untouched pixels stay intact,
+//      and old lease retires cleanly.
+//   3. Inject `IV_DEVICE_LOST` while slot 0 lease is in flight -> GPU reports
+//      `zan_gpu_device_lost() == true` (sticky), permits `destroy` with
+//      in-flight lease, COM refcounts return to baseline -> rebuild WARP device
+//      and GPU at `epoch + 1`, call `zan_remote.dll` `restart(epoch + 1)` ->
+//      replayed frame matches a cold frame pixel-for-pixel.
+//   4. Invalid inputs / out-of-bounds packets / wrong-epoch leases are rejected
+//      without crashing, without tripping device_lost, and without leaking.
+//   5. `detach` + `unbind` + `destroy` returns COM refcounts of ID3D11Device,
+//      ID3D11DeviceContext, and ID3D11Texture2D strictly to initial baselines.
+
+#define WIN32_LEAN_AND_MEAN
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <d3d11.h>
+#include <dxgi.h>
+#include <objbase.h>
+
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include <atomic>
+#include <set>
+#include <string>
+#include <vector>
+
+#include "zan_gpu_win_api.h"
+#include "zan_remote_win_api.h"
+
+namespace {
+
+constexpr int kWidth = 260;
+constexpr int kHeight = 420;
+constexpr double kScale = 1.0;
+constexpr uint32_t kWireFullFrame = 1u << 0;
+constexpr uint32_t kWireFullResources = 1u << 1;
+constexpr int kFaultDeviceRemoved = 1;
+
+static int g_checks = 0;
+static int g_failed = 0;
+
+#define CHECK(cond)                                                          \
+  do {                                                                       \
+    g_checks++;                                                              \
+    if (!(cond)) {                                                           \
+      fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond);        \
+      g_failed++;                                                            \
+    }                                                                        \
+  } while (0)
+
+struct CapturedPacket {
+  ZanRemoteLease lease;
+  uint32_t flags;
+  std::vector<uint8_t> bytes;
+};
+
+struct RemoteSinkState {
+  std::atomic<int> wakes{0};
+  std::vector<CapturedPacket> packets;
+};
+
+void on_wake(void* ctx) {
+  auto* st = static_cast<RemoteSinkState*>(ctx);
+  if (st) st->wakes.fetch_add(1, std::memory_order_relaxed);
+}
+
+int on_packet(void* ctx,
+              ZanRemoteLease lease,
+              const uint8_t* bytes,
+              size_t length,
+              uint32_t flags) {
+  auto* st = static_cast<RemoteSinkState*>(ctx);
+  if (!st || !bytes || length == 0) return 0;
+  CapturedPacket pkt = {};
+  pkt.lease = lease;
+  pkt.flags = flags;
+  pkt.bytes.assign(bytes, bytes + length);
+  st->packets.push_back(std::move(pkt));
+  return 1;
+}
+
+void on_invoke_json(void*, uint64_t, const char*, uint32_t, const char*,
+                    uint32_t) {}
+void on_set_drag_rects(void*, const ZanInvarRect*, uint32_t) {}
+
+ZanLease to_gpu_lease(const ZanRemoteLease& l) {
+  ZanLease out = {l.epoch, l.generation, l.serial, l.surface, l.slot};
+  return out;
+}
+
+ULONG refs_of(IUnknown* obj) {
+  obj->AddRef();
+  return obj->Release();
+}
+
+struct WarpTarget {
+  ID3D11Device* dev = nullptr;
+  ID3D11DeviceContext* ctx = nullptr;
+  ID3D11Texture2D* target = nullptr;
+  ULONG dev_base = 0;
+  ULONG ctx_base = 0;
+  ULONG target_base = 0;
+};
+
+bool open_warp_target(WarpTarget& wt) {
+  D3D_FEATURE_LEVEL levels[] = {
+      D3D_FEATURE_LEVEL_11_0,
+      D3D_FEATURE_LEVEL_10_1,
+      D3D_FEATURE_LEVEL_10_0,
+  };
+  HRESULT hr = D3D11CreateDevice(
+      nullptr, D3D_DRIVER_TYPE_WARP, nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+      levels, 3, D3D11_SDK_VERSION, &wt.dev, nullptr, &wt.ctx);
+  if (FAILED(hr) || !wt.dev || !wt.ctx) {
+    fprintf(stderr, "FAIL: D3D11CreateDevice(WARP) failed hr=0x%08lx\n",
+            static_cast<unsigned long>(hr));
+    return false;
+  }
+  D3D11_TEXTURE2D_DESC td = {};
+  td.Width = kWidth;
+  td.Height = kHeight;
+  td.MipLevels = 1;
+  td.ArraySize = 1;
+  td.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+  td.SampleDesc.Count = 1;
+  td.Usage = D3D11_USAGE_DEFAULT;
+  td.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+  hr = wt.dev->CreateTexture2D(&td, nullptr, &wt.target);
+  if (FAILED(hr) || !wt.target) {
+    fprintf(stderr, "FAIL: CreateTexture2D(target) failed hr=0x%08lx\n",
+            static_cast<unsigned long>(hr));
+    return false;
+  }
+  wt.ctx->ClearState();
+  wt.ctx->Flush();
+  wt.dev_base = refs_of(wt.dev);
+  wt.ctx_base = refs_of(wt.ctx);
+  wt.target_base = refs_of(wt.target);
+  return true;
+}
+
+void close_warp_target(WarpTarget& wt) {
+  if (wt.target) {
+    wt.target->Release();
+    wt.target = nullptr;
+  }
+  if (wt.ctx) {
+    wt.ctx->Release();
+    wt.ctx = nullptr;
+  }
+  if (wt.dev) {
+    wt.dev->Release();
+    wt.dev = nullptr;
+  }
+}
+
+void check_warp_refcounts(WarpTarget& wt, const char* stage) {
+  wt.ctx->ClearState();
+  wt.ctx->Flush();
+  const ULONG dev_now = refs_of(wt.dev);
+  const ULONG ctx_now = refs_of(wt.ctx);
+  const ULONG target_now = refs_of(wt.target);
+  printf("remote_win_gpu_test: [%s] COM refs dev=%lu/%lu ctx=%lu/%lu target=%lu/%lu\n",
+         stage, static_cast<unsigned long>(dev_now),
+         static_cast<unsigned long>(wt.dev_base),
+         static_cast<unsigned long>(ctx_now),
+         static_cast<unsigned long>(wt.ctx_base),
+         static_cast<unsigned long>(target_now),
+         static_cast<unsigned long>(wt.target_base));
+  CHECK(dev_now == wt.dev_base);
+  CHECK(ctx_now == wt.ctx_base);
+  CHECK(target_now == wt.target_base);
+}
+
+bool readback_bgra(WarpTarget& wt, std::vector<uint8_t>& out) {
+  D3D11_TEXTURE2D_DESC sd = {};
+  sd.Width = kWidth;
+  sd.Height = kHeight;
+  sd.MipLevels = 1;
+  sd.ArraySize = 1;
+  sd.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+  sd.SampleDesc.Count = 1;
+  sd.Usage = D3D11_USAGE_STAGING;
+  sd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+  ID3D11Texture2D* staging = nullptr;
+  HRESULT hr = wt.dev->CreateTexture2D(&sd, nullptr, &staging);
+  if (FAILED(hr) || !staging) {
+    return false;
+  }
+  wt.ctx->CopyResource(staging, wt.target);
+  wt.ctx->Flush();
+  D3D11_MAPPED_SUBRESOURCE mapped = {};
+  hr = wt.ctx->Map(staging, 0, D3D11_MAP_READ, 0, &mapped);
+  if (FAILED(hr)) {
+    staging->Release();
+    return false;
+  }
+  out.resize(static_cast<size_t>(kWidth) * kHeight * 4);
+  const auto* src = static_cast<const uint8_t*>(mapped.pData);
+  for (int y = 0; y < kHeight; ++y) {
+    memcpy(out.data() + static_cast<size_t>(y) * kWidth * 4,
+           src + static_cast<size_t>(y) * mapped.RowPitch,
+           static_cast<size_t>(kWidth) * 4);
+  }
+  wt.ctx->Unmap(staging, 0);
+  staging->Release();
+  return true;
+}
+
+struct PixelStats {
+  size_t non_zero = 0;
+  size_t distinct_colors = 0;
+};
+
+PixelStats analyze_pixels(const std::vector<uint8_t>& bgra) {
+  PixelStats st = {};
+  std::set<uint32_t> colors;
+  const size_t n = bgra.size() / 4;
+  for (size_t i = 0; i < n; ++i) {
+    uint32_t px = 0;
+    memcpy(&px, bgra.data() + i * 4, 4);
+    if ((px & 0x00FFFFFFu) != 0u) st.non_zero++;
+    if (colors.size() < 256) colors.insert(px);
+  }
+  st.distinct_colors = colors.size();
+  return st;
+}
+
+std::wstring widen_utf8(const char* s) {
+  int n = MultiByteToWideChar(CP_UTF8, 0, s, -1, nullptr, 0);
+  std::wstring out(n > 0 ? static_cast<size_t>(n - 1) : 0, L'\0');
+  if (n > 1) {
+    MultiByteToWideChar(CP_UTF8, 0, s, -1, &out[0], n);
+  }
+  return out;
+}
+
+struct WireRect {
+  uint32_t x, y, w, h;
+};
+
+struct WireHeaderInfo {
+  uint32_t flags = 0;
+  uint64_t serial = 0;
+  uint64_t base_serial = 0;
+  std::vector<WireRect> damage;
+};
+
+uint32_t rd32(const uint8_t* p) {
+  uint32_t v = 0;
+  memcpy(&v, p, sizeof(v));
+  return v;
+}
+
+uint64_t rd64(const uint8_t* p) {
+  uint64_t v = 0;
+  memcpy(&v, p, sizeof(v));
+  return v;
+}
+
+bool parse_wire_header(const std::vector<uint8_t>& pkt, WireHeaderInfo& out) {
+  out = {};
+  if (pkt.size() < 152 || memcmp(pkt.data(), "IVFR", 4) != 0) return false;
+  const uint32_t header_bytes = rd32(pkt.data() + 4);
+  if (header_bytes < 152 || header_bytes > pkt.size()) return false;
+  out.flags = rd32(pkt.data() + 20);
+  out.serial = rd64(pkt.data() + 48);
+  out.base_serial = rd64(pkt.data() + 56);
+  const uint32_t damage_count = rd32(pkt.data() + 128);
+  if (damage_count > 64 || header_bytes + static_cast<size_t>(damage_count) * 16 > pkt.size()) {
+    return false;
+  }
+  out.damage.resize(damage_count);
+  for (uint32_t i = 0; i < damage_count; ++i) {
+    const uint8_t* rp = pkt.data() + header_bytes + static_cast<size_t>(i) * 16;
+    out.damage[i] = {rd32(rp), rd32(rp + 4), rd32(rp + 8), rd32(rp + 12)};
+  }
+  return true;
+}
+
+bool find_pixel_outside_damage(const std::vector<WireRect>& damage, uint32_t& ox, uint32_t& oy) {
+  for (uint32_t y = 0; y < static_cast<uint32_t>(kHeight); ++y) {
+    for (uint32_t x = 0; x < static_cast<uint32_t>(kWidth); ++x) {
+      bool hit = false;
+      for (const auto& r : damage) {
+        if (x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h) {
+          hit = true;
+          break;
+        }
+      }
+      if (!hit) {
+        ox = x;
+        oy = y;
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+enum class TickStatus { kPacket, kIdle, kError };
+
+TickStatus tick_once(const ZanRemoteWinApi* remote,
+                     RemoteSinkState& sink,
+                     double& now_ms,
+                     CapturedPacket& out) {
+  const size_t before = sink.packets.size();
+  now_ms += 16.0;
+  if (!remote->tick(now_ms)) return TickStatus::kError;
+  if (sink.packets.size() > before) {
+    out = sink.packets.back();
+    return TickStatus::kPacket;
+  }
+  return TickStatus::kIdle;
+}
+
+bool tick_for_packet(const ZanRemoteWinApi* remote,
+                     RemoteSinkState& sink,
+                     double& now_ms,
+                     CapturedPacket& out) {
+  for (int i = 0; i < 8; ++i) {
+    const TickStatus st = tick_once(remote, sink, now_ms, out);
+    if (st == TickStatus::kError) return false;
+    if (st == TickStatus::kPacket) return true;
+  }
+  return false;
+}
+
+struct ReuseProbeCtx {
+  const ZanRemoteWinApi* remote = nullptr;
+  bool armed = false;
+  int sid_b = -1;
+  int reused_sid = -1;
+  int invokes = 0;
+  int sync_attach_b = 0;
+  ZanInvarHostVtable vt_new = {};
+  int* ctx_b_new = nullptr;
+};
+
+void on_invoke_reuse_a(void* ctx, uint64_t, const char*, uint32_t, const char*, uint32_t) {
+  auto* p = static_cast<ReuseProbeCtx*>(ctx);
+  if (!p || !p->armed) return;
+  p->invokes++;
+  if (p->invokes == 1 && p->remote && p->sid_b > 0) {
+    p->remote->detach(p->sid_b);
+    p->reused_sid = p->remote->attach("sidebar", 7, 0, &p->vt_new, p->ctx_b_new);
+    if (p->ctx_b_new) {
+      // Any invoke fired synchronously inside attach() belongs to the new surface;
+      // reset counter so post-attach invokes strictly test g_pending misrouting.
+      p->sync_attach_b = *p->ctx_b_new;
+      *p->ctx_b_new = 0;
+    }
+  }
+}
+
+void on_invoke_count(void* ctx, uint64_t, const char*, uint32_t, const char*, uint32_t) {
+  auto* count = static_cast<int*>(ctx);
+  if (count) (*count)++;
+}
+
+static const char kSnapshot1[] =
+    "{\"activeProfileId\":\"Default\",\"activeTabId\":1,"
+    "\"tabs\":[{\"id\":1,\"title\":\"Alpha Workspace\",\"url\":\"https://alpha.test/\"}]}";
+
+static const char kSnapshot2[] =
+    "{\"activeProfileId\":\"Default\",\"activeTabId\":2,"
+    "\"tabs\":["
+    "{\"id\":1,\"title\":\"Alpha Workspace\",\"url\":\"https://alpha.test/\"},"
+    "{\"id\":2,\"title\":\"Beta Navigation\",\"url\":\"https://beta.test/\"},"
+    "{\"id\":3,\"title\":\"Gamma Inspector\",\"url\":\"https://gamma.test/\"}"
+    "]}";
+
+static const char kSnapshot3[] =
+    "{\"activeProfileId\":\"Default\",\"activeTabId\":3,"
+    "\"tabs\":["
+    "{\"id\":1,\"title\":\"Alpha Workspace\",\"url\":\"https://alpha.test/\"},"
+    "{\"id\":2,\"title\":\"Beta Navigation\",\"url\":\"https://beta.test/\"},"
+    "{\"id\":3,\"title\":\"Gamma Inspector\",\"url\":\"https://gamma.test/\"},"
+    "{\"id\":4,\"title\":\"Delta Telemetry\",\"url\":\"https://delta.test/\"}"
+    "]}";
+
+}  // namespace
+
+int main(int argc, char** argv) {
+  setvbuf(stdout, nullptr, _IONBF, 0);
+  if (argc < 4) {
+    fprintf(stderr,
+            "usage: remote_win_gpu_test <zan_remote.dll> <zan_invar_gpu.dll> <zan_invar_gpu_test.dll>\n");
+    return 2;
+  }
+  CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+
+  const std::wstring remote_path = widen_utf8(argv[1]);
+  const std::wstring gpu_path = widen_utf8(argv[2]);
+  const std::wstring gpu_test_path = widen_utf8(argv[3]);
+
+  HMODULE remote_mod = LoadLibraryW(remote_path.c_str());
+  HMODULE gpu_mod = LoadLibraryW(gpu_path.c_str());
+  HMODULE gpu_test_mod = LoadLibraryW(gpu_test_path.c_str());
+  CHECK(remote_mod != nullptr);
+  CHECK(gpu_mod != nullptr);
+  CHECK(gpu_test_mod != nullptr);
+  if (!remote_mod || !gpu_mod || !gpu_test_mod) {
+    fprintf(stderr, "FAIL: LoadLibraryW failed (err=%lu)\n",
+            static_cast<unsigned long>(GetLastError()));
+    return 1;
+  }
+
+  auto remote_v1_fn = reinterpret_cast<zan_remote_win_v1_fn>(
+      GetProcAddress(remote_mod, "zan_remote_v1"));
+  auto gpu_v1_fn = reinterpret_cast<zan_gpu_v1_fn>(
+      GetProcAddress(gpu_mod, "zan_gpu_v1"));
+  auto gpu_lost_fn = reinterpret_cast<zan_gpu_device_lost_fn>(
+      GetProcAddress(gpu_mod, "zan_gpu_device_lost"));
+  // Production zan_invar_gpu.dll MUST NOT export zan_gpu_test_fault.
+  CHECK(GetProcAddress(gpu_mod, "zan_gpu_test_fault") == nullptr);
+
+  auto gpu_test_v1_fn = reinterpret_cast<zan_gpu_v1_fn>(
+      GetProcAddress(gpu_test_mod, "zan_gpu_v1"));
+  auto gpu_test_lost_fn = reinterpret_cast<zan_gpu_device_lost_fn>(
+      GetProcAddress(gpu_test_mod, "zan_gpu_device_lost"));
+  auto gpu_test_fault_fn = reinterpret_cast<zan_gpu_test_fault_fn>(
+      GetProcAddress(gpu_test_mod, "zan_gpu_test_fault"));
+
+  CHECK(remote_v1_fn != nullptr);
+  CHECK(gpu_v1_fn != nullptr);
+  CHECK(gpu_lost_fn != nullptr);
+  CHECK(gpu_test_v1_fn != nullptr);
+  CHECK(gpu_test_lost_fn != nullptr);
+  CHECK(gpu_test_fault_fn != nullptr);
+  if (g_failed) return 1;
+
+  const ZanRemoteWinApi* remote = remote_v1_fn();
+  const ZanGpuApi* gpu_api = gpu_v1_fn();
+  const ZanGpuApi* gpu_test_api = gpu_test_v1_fn();
+  CHECK(remote != nullptr && remote->struct_size == sizeof(ZanRemoteWinApi));
+  CHECK(gpu_api != nullptr && gpu_api->create != nullptr && gpu_api->encode != nullptr);
+  CHECK(gpu_test_api != nullptr && gpu_test_api->create != nullptr);
+
+  RemoteSinkState sink = {};
+  double now_ms = 100.0;
+  constexpr uint64_t kEpoch1 = 1;
+  const int start_level = remote->start(
+      &sink, on_wake, on_packet, kEpoch1, ZAN_REMOTE_SIDEBAR | ZAN_REMOTE_OVERLAY);
+  CHECK(start_level == ZAN_REMOTE_WITH_SPLIT_HEADER);
+
+  ZanInvarHostVtable vt = {};
+  vt.struct_size = sizeof(vt);
+  vt.invoke_json = on_invoke_json;
+  vt.set_drag_rects = on_set_drag_rects;
+
+  const int sid = remote->attach("sidebar", 7, 0, &vt, nullptr);
+  CHECK(sid > 0);
+  CHECK(remote->view(sid) == nullptr);  // Windowless logical surface on Windows.
+  CHECK(remote->resize(sid, kWidth, kHeight, kScale) == 1);
+
+  // ---- 1. Cold frame render + WARP readback on production zan_invar_gpu.dll ----
+  WarpTarget wt1 = {};
+  CHECK(open_warp_target(wt1));
+  void* gpu1 = gpu_api->create(wt1.dev, wt1.ctx, kEpoch1);
+  CHECK(gpu1 != nullptr);
+  CHECK(!gpu_lost_fn(gpu1));
+
+  remote->snapshot(sid, kSnapshot1, static_cast<uint32_t>(strlen(kSnapshot1)));
+  CapturedPacket pkt1 = {};
+  CHECK(tick_for_packet(remote, sink, now_ms, pkt1));
+  CHECK(!pkt1.bytes.empty());
+  CHECK(pkt1.lease.epoch == kEpoch1);
+  CHECK(pkt1.lease.surface == static_cast<uint32_t>(sid));
+  CHECK((pkt1.flags & (kWireFullFrame | kWireFullResources)) ==
+        (kWireFullFrame | kWireFullResources));
+
+  CHECK(gpu_api->encode(gpu1, to_gpu_lease(pkt1.lease), wt1.ctx, wt1.target,
+                        pkt1.bytes.data(), pkt1.bytes.size()));
+  CHECK(!gpu_lost_fn(gpu1));
+  CHECK(refs_of(wt1.target) == wt1.target_base + 1);
+
+  std::vector<uint8_t> px1;
+  CHECK(readback_bgra(wt1, px1));
+  const PixelStats st1 = analyze_pixels(px1);
+  printf("remote_win_gpu_test: [frame1] bytes=%zu non_zero=%zu distinct_colors=%zu\n",
+         pkt1.bytes.size(), st1.non_zero, st1.distinct_colors);
+  CHECK(st1.non_zero > 5000);
+  CHECK(st1.distinct_colors > 16);
+
+  CHECK(gpu_api->retire(gpu1, to_gpu_lease(pkt1.lease)));
+  remote->retire(pkt1.lease, 0);
+  CHECK(refs_of(wt1.target) == wt1.target_base);
+
+  // Settle any initial entrance/theme transition so frame 1 is a steady baseline.
+  // Explicitly distinguish kIdle from kError (never swallow tick failures).
+  now_ms += 2000.0;
+  for (int s = 0; s < 2; ++s) {
+    CapturedPacket settle_pkt = {};
+    const TickStatus st = tick_once(remote, sink, now_ms, settle_pkt);
+    CHECK(st != TickStatus::kError);
+    if (st != TickStatus::kPacket) break;
+    CHECK(gpu_api->encode(gpu1, to_gpu_lease(settle_pkt.lease), wt1.ctx,
+                          wt1.target, settle_pkt.bytes.data(),
+                          settle_pkt.bytes.size()));
+    CHECK(!gpu_lost_fn(gpu1));
+    CHECK(readback_bgra(wt1, px1));
+    CHECK(gpu_api->retire(gpu1, to_gpu_lease(settle_pkt.lease)));
+    remote->retire(settle_pkt.lease, 0);
+    CHECK(refs_of(wt1.target) == wt1.target_base);
+    pkt1 = std::move(settle_pkt);
+  }
+
+  // ---- 2. Incremental state update -> partial damage preserves outside sentinel & retires cleanly ----
+  remote->snapshot(sid, kSnapshot2, static_cast<uint32_t>(strlen(kSnapshot2)));
+  CapturedPacket pkt2 = {};
+  CHECK(tick_for_packet(remote, sink, now_ms, pkt2));
+  CHECK(!pkt2.bytes.empty());
+  CHECK(pkt2.lease.serial > pkt1.lease.serial);
+  CHECK((pkt2.flags & kWireFullFrame) == 0u);
+  CHECK((pkt2.flags & kWireFullResources) == 0u);
+
+  WireHeaderInfo hdr2 = {};
+  CHECK(parse_wire_header(pkt2.bytes, hdr2));
+  CHECK(hdr2.serial == pkt2.lease.serial);
+  CHECK(hdr2.base_serial == pkt1.lease.serial);
+  CHECK(!hdr2.damage.empty());
+  uint32_t out_x = 0, out_y = 0;
+  CHECK(find_pixel_outside_damage(hdr2.damage, out_x, out_y));
+
+  // Paint a sentinel pixel strictly outside the partial damage rects; replay MUST preserve it.
+  const uint8_t sentinel_bgra[4] = {0xFF, 0x00, 0xFE, 0xFF};
+  const D3D11_BOX sentinel_box = {out_x, out_y, 0, out_x + 1, out_y + 1, 1};
+  wt1.ctx->UpdateSubresource(wt1.target, 0, &sentinel_box, sentinel_bgra, 4, 4);
+
+  CHECK(gpu_api->encode(gpu1, to_gpu_lease(pkt2.lease), wt1.ctx, wt1.target,
+                        pkt2.bytes.data(), pkt2.bytes.size()));
+  CHECK(!gpu_lost_fn(gpu1));
+  std::vector<uint8_t> px2;
+  CHECK(readback_bgra(wt1, px2));
+  const size_t sentinel_off = (static_cast<size_t>(out_y) * kWidth + out_x) * 4;
+  CHECK(memcmp(px2.data() + sentinel_off, sentinel_bgra, 4) == 0);
+  size_t diff_px = 0;
+  size_t same_px = 0;
+  for (size_t i = 0; i < px1.size(); i += 4) {
+    if (i == sentinel_off) continue;
+    if (memcmp(px1.data() + i, px2.data() + i, 4) == 0) same_px++;
+    else diff_px++;
+  }
+  printf("remote_win_gpu_test: [frame2] bytes=%zu flags=%u damage_rects=%zu sentinel=(%u,%u) diff_px=%zu same_px=%zu\n",
+         pkt2.bytes.size(), pkt2.flags, hdr2.damage.size(), out_x, out_y, diff_px, same_px);
+  CHECK(diff_px > 500);
+  CHECK(same_px > 5000);
+
+  CHECK(gpu_api->retire(gpu1, to_gpu_lease(pkt2.lease)));
+  remote->retire(pkt2.lease, 0);
+  CHECK(refs_of(wt1.target) == wt1.target_base);
+
+  // ---- 4. Invalid inputs / single-field lease tampering on a FRESH unconsumed packet ----
+  remote->snapshot(sid, kSnapshot3, static_cast<uint32_t>(strlen(kSnapshot3)));
+  CapturedPacket pkt3 = {};
+  CHECK(tick_for_packet(remote, sink, now_ms, pkt3));
+  CHECK(!pkt3.bytes.empty());
+  CHECK(pkt3.lease.serial > pkt2.lease.serial);
+
+  std::vector<uint8_t> px_before_invalid;
+  CHECK(readback_bgra(wt1, px_before_invalid));
+
+  // Mutate ONLY epoch (must reject before touching iv_gpu_* or wt1.target).
+  ZanLease bad_epoch = to_gpu_lease(pkt3.lease);
+  bad_epoch.epoch = kEpoch1 + 99;
+  CHECK(!gpu_api->encode(gpu1, bad_epoch, wt1.ctx, wt1.target,
+                         pkt3.bytes.data(), pkt3.bytes.size()));
+  CHECK(!gpu_api->retire(gpu1, bad_epoch));
+  CHECK(!gpu_api->unbind(gpu1, bad_epoch));
+
+  // Mutate ONLY slot.
+  ZanLease bad_slot = to_gpu_lease(pkt3.lease);
+  bad_slot.slot = 99;
+  CHECK(!gpu_api->encode(gpu1, bad_slot, wt1.ctx, wt1.target,
+                         pkt3.bytes.data(), pkt3.bytes.size()));
+  CHECK(!gpu_api->retire(gpu1, bad_slot));
+
+  // Mutate ONLY generation.
+  ZanLease bad_gen = to_gpu_lease(pkt3.lease);
+  bad_gen.generation = pkt3.lease.generation + 77;
+  CHECK(!gpu_api->encode(gpu1, bad_gen, wt1.ctx, wt1.target,
+                         pkt3.bytes.data(), pkt3.bytes.size()));
+  CHECK(!gpu_api->unbind(gpu1, bad_gen));
+
+  // Mutate ONLY serial.
+  ZanLease bad_serial = to_gpu_lease(pkt3.lease);
+  bad_serial.serial = pkt3.lease.serial + 1;
+  CHECK(!gpu_api->encode(gpu1, bad_serial, wt1.ctx, wt1.target,
+                         pkt3.bytes.data(), pkt3.bytes.size()));
+
+  // Truncated packet with valid higher-generation header & matching outer lease:
+  // iv_wire_inspect MUST reject before iv_gpu_bind so original generation binding survives.
+  CHECK(pkt3.bytes.size() > 160);
+  std::vector<uint8_t> trunc_high_gen(pkt3.bytes.begin(), pkt3.bytes.begin() + 160);
+  const uint32_t full_flags = kWireFullFrame | kWireFullResources;
+  const uint64_t next_gen = pkt3.lease.generation + 1;
+  memcpy(trunc_high_gen.data() + 20, &full_flags, sizeof(full_flags));
+  memcpy(trunc_high_gen.data() + 40, &next_gen, sizeof(next_gen));
+  ZanLease high_gen_lease = to_gpu_lease(pkt3.lease);
+  high_gen_lease.generation = next_gen;
+  CHECK(!gpu_api->encode(gpu1, high_gen_lease, wt1.ctx, wt1.target,
+                         trunc_high_gen.data(), trunc_high_gen.size()));
+
+  // Null / zero / oversized / malformed wire payloads.
+  CHECK(!gpu_api->encode(gpu1, to_gpu_lease(pkt3.lease), wt1.ctx, wt1.target,
+                         nullptr, 64));
+  CHECK(!gpu_api->encode(gpu1, to_gpu_lease(pkt3.lease), wt1.ctx, wt1.target,
+                         pkt3.bytes.data(), 0));
+  CHECK(!gpu_api->encode(gpu1, to_gpu_lease(pkt3.lease), wt1.ctx, wt1.target,
+                         pkt3.bytes.data(), ZAN_MAX_FRAME + 1));
+  const uint8_t garbage[12] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12};
+  CHECK(!gpu_api->encode(gpu1, to_gpu_lease(pkt3.lease), wt1.ctx, wt1.target,
+                         garbage, sizeof(garbage)));
+
+  // Target pixels, device_lost state, and COM refcounts MUST remain untouched.
+  std::vector<uint8_t> px_after_invalid;
+  CHECK(readback_bgra(wt1, px_after_invalid));
+  CHECK(px_after_invalid == px_before_invalid);
+  CHECK(!gpu_lost_fn(gpu1));
+  CHECK(refs_of(wt1.target) == wt1.target_base);
+
+  // Replaying the unmodified fresh packet pkt3 MUST still succeed (no state corruption).
+  CHECK(gpu_api->encode(gpu1, to_gpu_lease(pkt3.lease), wt1.ctx, wt1.target,
+                        pkt3.bytes.data(), pkt3.bytes.size()));
+  CHECK(!gpu_lost_fn(gpu1));
+  CHECK(gpu_api->retire(gpu1, to_gpu_lease(pkt3.lease)));
+  remote->retire(pkt3.lease, 0);
+  CHECK(refs_of(wt1.target) == wt1.target_base);
+
+  // ---- 5. Clean unbind + destroy on production zan_invar_gpu.dll -> 0 COM leak ----
+  CHECK(gpu_api->unbind(gpu1, to_gpu_lease(pkt3.lease)));
+  CHECK(gpu_api->destroy(gpu1));
+  gpu1 = nullptr;
+  check_warp_refcounts(wt1, "prod_destroy");
+  close_warp_target(wt1);
+
+  // ---- 3. IV_DEVICE_LOST with in-flight lease + epoch+1 restart + cold pixel parity ----
+  // Advance past tab-switch transitions and wait for either idle or 2 consecutive
+  // pixel-identical frames on epoch 2 (never swallowing tick errors) before
+  // capturing `px_cold_ref` and holding `held_pkt` in flight.
+  now_ms += 2000.0;
+  constexpr uint64_t kEpoch2 = 2;
+  constexpr uint64_t kEpoch3 = 3;
+  WarpTarget wt_lost = {};
+  CHECK(open_warp_target(wt_lost));
+  void* gpu_lost = gpu_test_api->create(wt_lost.dev, wt_lost.ctx, kEpoch2);
+  CHECK(gpu_lost != nullptr);
+  CHECK(!gpu_test_lost_fn(gpu_lost));
+  CHECK(remote->restart(kEpoch2) == 1);
+
+  CapturedPacket held_pkt = {};
+  std::vector<uint8_t> px_cold_ref;
+  bool have_held = false;
+  bool baseline_stable = false;
+  int consecutive_compares = 0;
+  for (int i = 0; i < 16; ++i) {
+    CapturedPacket cur_pkt = {};
+    const TickStatus st = tick_once(remote, sink, now_ms, cur_pkt);
+    CHECK(st != TickStatus::kError);
+    if (st == TickStatus::kError) break;
+    if (st == TickStatus::kIdle) {
+      if (have_held && consecutive_compares > 0) {
+        baseline_stable = true;
+        break;
+      }
+      continue;
+    }
+    CHECK(cur_pkt.lease.epoch == kEpoch2);
+    if (have_held) {
+      // Retire previous in-flight lease BEFORE re-encoding into the same `wt_lost.target`.
+      CHECK(gpu_test_api->retire(gpu_lost, to_gpu_lease(held_pkt.lease)));
+      remote->retire(held_pkt.lease, 0);
+      CHECK(refs_of(wt_lost.target) == wt_lost.target_base);
+    }
+    CHECK(gpu_test_api->encode(gpu_lost, to_gpu_lease(cur_pkt.lease), wt_lost.ctx,
+                               wt_lost.target, cur_pkt.bytes.data(),
+                               cur_pkt.bytes.size()));
+    std::vector<uint8_t> px_cur;
+    CHECK(readback_bgra(wt_lost, px_cur));
+    if (have_held) {
+      consecutive_compares++;
+      const bool identical = (px_cur == px_cold_ref);
+      held_pkt = std::move(cur_pkt);
+      px_cold_ref = std::move(px_cur);
+      if (identical) {
+        baseline_stable = true;
+        break;
+      }
+    } else {
+      held_pkt = std::move(cur_pkt);
+      px_cold_ref = std::move(px_cur);
+      have_held = true;
+      // Force a second consecutive frame to exercise retire-before-encode + pixel parity.
+      remote->invalidate(sid);
+    }
+  }
+  printf("remote_win_gpu_test: [baseline_stable] compares=%d\n", consecutive_compares);
+  CHECK(have_held && baseline_stable && consecutive_compares >= 1);
+
+  // Keep slot 0 lease IN-FLIGHT: non-lost destroy MUST fail.
+  CHECK(refs_of(wt_lost.target) == wt_lost.target_base + 1);
+  CHECK(!gpu_test_api->destroy(gpu_lost));
+
+  // Produce next packet on another slot and trigger IV_DEVICE_LOST.
+  remote->invalidate(sid);
+  CapturedPacket lost_pkt = {};
+  CHECK(tick_for_packet(remote, sink, now_ms, lost_pkt));
+  CHECK(lost_pkt.lease.slot != held_pkt.lease.slot);
+
+  gpu_test_fault_fn(kFaultDeviceRemoved, static_cast<long>(DXGI_ERROR_DEVICE_REMOVED));
+  CHECK(!gpu_test_api->encode(gpu_lost, to_gpu_lease(lost_pkt.lease), wt_lost.ctx,
+                              wt_lost.target, lost_pkt.bytes.data(),
+                              lost_pkt.bytes.size()));
+  gpu_test_fault_fn(0, 0);
+  CHECK(gpu_test_lost_fn(gpu_lost));
+  // Sticky device-lost state: subsequent encodes fail even after fault disarmed.
+  CHECK(!gpu_test_api->encode(gpu_lost, to_gpu_lease(lost_pkt.lease), wt_lost.ctx,
+                              wt_lost.target, lost_pkt.bytes.data(),
+                              lost_pkt.bytes.size()));
+  CHECK(gpu_test_lost_fn(gpu_lost));
+
+  // Destroy MUST succeed even while held_pkt's lease is still in flight.
+  CHECK(gpu_test_api->destroy(gpu_lost));
+  gpu_lost = nullptr;
+  remote->retire(held_pkt.lease, 1);
+  remote->retire(lost_pkt.lease, 1);
+  check_warp_refcounts(wt_lost, "device_lost_destroy");
+  close_warp_target(wt_lost);
+
+  // Rebuild fresh WARP device + production GPU at epoch + 1, restart remote host.
+  WarpTarget wt_recovered = {};
+  CHECK(open_warp_target(wt_recovered));
+  void* gpu_rec = gpu_api->create(wt_recovered.dev, wt_recovered.ctx, kEpoch3);
+  CHECK(gpu_rec != nullptr);
+  CHECK(remote->restart(kEpoch3) == 1);
+
+  CapturedPacket rec_pkt = {};
+  CHECK(tick_for_packet(remote, sink, now_ms, rec_pkt));
+  CHECK(rec_pkt.lease.epoch == kEpoch3);
+  CHECK((rec_pkt.flags & (kWireFullFrame | kWireFullResources)) ==
+        (kWireFullFrame | kWireFullResources));
+  CHECK(gpu_api->encode(gpu_rec, to_gpu_lease(rec_pkt.lease), wt_recovered.ctx,
+                        wt_recovered.target, rec_pkt.bytes.data(),
+                        rec_pkt.bytes.size()));
+  std::vector<uint8_t> px_recovered;
+  CHECK(readback_bgra(wt_recovered, px_recovered));
+  CHECK(px_recovered.size() == px_cold_ref.size());
+  CHECK(memcmp(px_recovered.data(), px_cold_ref.data(), px_cold_ref.size()) == 0);
+
+  CHECK(gpu_api->retire(gpu_rec, to_gpu_lease(rec_pkt.lease)));
+  remote->retire(rec_pkt.lease, 0);
+  remote->detach(sid);
+  CHECK(gpu_api->unbind(gpu_rec, to_gpu_lease(rec_pkt.lease)));
+  CHECK(gpu_api->destroy(gpu_rec));
+  gpu_rec = nullptr;
+  check_warp_refcounts(wt_recovered, "recovered_destroy");
+  close_warp_target(wt_recovered);
+
+  // ---- 6. Deferred invoke anti-misrouting when detach + attach reuses same sid ----
+  int old_b_invokes = 0;
+  int new_b_invokes = 0;
+  ReuseProbeCtx probe_a = {};
+  probe_a.remote = remote;
+  probe_a.vt_new.struct_size = sizeof(probe_a.vt_new);
+  probe_a.vt_new.invoke_json = on_invoke_count;
+  probe_a.vt_new.set_drag_rects = on_set_drag_rects;
+  probe_a.ctx_b_new = &new_b_invokes;
+
+  ZanInvarHostVtable vt_a = {};
+  vt_a.struct_size = sizeof(vt_a);
+  vt_a.invoke_json = on_invoke_reuse_a;
+  vt_a.set_drag_rects = on_set_drag_rects;
+
+  ZanInvarHostVtable vt_b_old = {};
+  vt_b_old.struct_size = sizeof(vt_b_old);
+  vt_b_old.invoke_json = on_invoke_count;
+  vt_b_old.set_drag_rects = on_set_drag_rects;
+
+  const int sid_a = remote->attach("sidebar", 7, 0, &vt_a, &probe_a);
+  const int sid_b = remote->attach("sidebar", 7, 0, &vt_b_old, &old_b_invokes);
+  CHECK(sid_a > 0 && sid_b > 0 && sid_a != sid_b);
+  probe_a.sid_b = sid_b;
+  CHECK(remote->resize(sid_a, kWidth, kHeight, kScale) == 1);
+  CHECK(remote->resize(sid_b, kWidth, kHeight, kScale) == 1);
+  remote->snapshot(sid_a, kSnapshot1, static_cast<uint32_t>(strlen(kSnapshot1)));
+  remote->snapshot(sid_b, kSnapshot1, static_cast<uint32_t>(strlen(kSnapshot1)));
+
+  // Arm only after both snapshots so detach+reattach fires inside tick()'s g_pending drain.
+  old_b_invokes = 0;
+  new_b_invokes = 0;
+  probe_a.invokes = 0;
+  probe_a.armed = true;
+
+  const size_t pkts_before_reuse = sink.packets.size();
+  for (int i = 0; i < 4 && probe_a.invokes == 0; ++i) {
+    now_ms += 16.0;
+    CHECK(remote->tick(now_ms) == 1);
+  }
+  for (size_t i = pkts_before_reuse; i < sink.packets.size(); ++i) {
+    remote->retire(sink.packets[i].lease, 1);
+  }
+  printf("remote_win_gpu_test: [sid_reuse] sid_b=%d reused_sid=%d a_invokes=%d old_b=%d sync_attach_b=%d post_attach_new_b=%d\n",
+         sid_b, probe_a.reused_sid, probe_a.invokes, old_b_invokes, probe_a.sync_attach_b, new_b_invokes);
+  CHECK(probe_a.invokes > 0);
+  CHECK(probe_a.reused_sid == sid_b);
+  CHECK(old_b_invokes == 0);
+  CHECK(new_b_invokes == 0);
+  remote->detach(sid_a);
+  if (probe_a.reused_sid > 0) remote->detach(probe_a.reused_sid);
+
+  FreeLibrary(gpu_test_mod);
+  FreeLibrary(gpu_mod);
+  // Keep `zan_remote.dll` resident until process exit (`frame_log` owns a
+  // process-lifetime background thread; see `zan_invar_abi.h` / `zan_remote_win_api.h`).
+  CoUninitialize();
+
+  if (g_failed) {
+    fprintf(stderr, "remote_win_gpu_test: FAILED (%d/%d checks failed)\n",
+            g_failed, g_checks);
+    return 1;
+  }
+  printf("REMOTE_WIN_GPU_E2E_OK: %d/%d checks passed (WARP cold+incremental+device_lost+invalid+0_com_leak)\n",
+         g_checks, g_checks);
+  return 0;
+}
