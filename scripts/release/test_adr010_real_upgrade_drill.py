@@ -832,11 +832,142 @@ class TestAdr011DeltaAndExtension(unittest.TestCase):
         self.assertFalse(drill.evaluate_busy_refusal(3, snap, revoked, "0.5.15")["ok"])  # manifest revokes nothing
         for ids in ("abc", ["k1", ""], ["k1", " k2"], ["k1", 7], ["k1", "k9"]):
             bad_wm = _snap(watermark={"state": "valid", "sha256": "5" * 64, "parsed": {"revokedKeyIds": ids}})
-            self.assertFalse(drill.watermark_revocation_only_change(snap["watermark"], bad_wm["watermark"], ["k1", "abc"]), ids)
+            self.assertTrue(drill.refusal_watermark_error(snap["watermark"], bad_wm["watermark"], ["k1", "abc"]), ids)
             self.assertFalse(drill.evaluate_busy_refusal(3, snap, bad_wm, "0.5.15", allowed_revocations=["k1", "abc"])["ok"], ids)
-        self.assertFalse(drill.watermark_revocation_only_change(snap["watermark"], revoked["watermark"], "k1"))
+        for bad_allowed in ("k1", ["k1", ""], ["k1", " k2"], ["k1", 7], None):
+            self.assertTrue(drill.refusal_watermark_error(snap["watermark"], revoked["watermark"], bad_allowed), bad_allowed)
+            self.assertTrue(drill.refusal_watermark_error(snap["watermark"], snap["watermark"], bad_allowed), bad_allowed)
+            self.assertFalse(drill.evaluate_busy_refusal(3, snap, revoked, "0.5.15", allowed_revocations=bad_allowed)["ok"], bad_allowed)
         tgt = _snap(bundleVersion="0.5.16", markerVersion="0.5.16", registry={"DisplayVersion": "0.5.16"})
         self.assertFalse(drill.evaluate_busy_refusal(3, tgt, _snap(bundleVersion="0.5.16", markerVersion="0.5.16", registry={"DisplayVersion": "0.5.16"}), "0.5.15")["ok"])
+
+    def test_busy_refusal_revocations_come_from_verified_state_json(self) -> None:
+        def _wm(parsed: dict | None, state: str = "valid", sha: str = "4") -> dict:
+            return _snap(watermark={"state": state, "sha256": sha * 64, "parsed": parsed})
+
+        def _verified(raw: str | None) -> list[str]:
+            with tempfile.TemporaryDirectory() as tmp:
+                prof = Path(tmp)
+                if raw is not None:
+                    (prof / "updates").mkdir()
+                    (prof / "updates" / "state.json").write_text(raw, encoding="utf-8")
+                return drill.read_verified_check_revocations(prof)
+
+        def _ids_err(res: dict) -> bool:
+            return any("watermark revokedKeyIds" in e for e in res["errors"])
+
+        hw = {"highWaterVersion": "0.5.15", "highWaterPublishedAt": "2026-12-20T00:00:00Z"}
+        missing, k0 = _snap(), _wm(dict(hw, revokedKeyIds=["k0"]), sha="3")
+        # state.json as the real updater writes it after verification; missing/null revokedKeyIds means none.
+        self.assertEqual(_verified('\ufeff{"highWaterVersion":"0.5.16","revokedKeyIds":["k1","k2"],"deviceBucket":7}'), ["k1", "k2"])
+        self.assertEqual(_verified('{"deviceBucket":7}'), [])
+        self.assertEqual(_verified('{"revokedKeyIds":null}'), [])
+        for raw in (None, "{nope", "[]", '"k1"', '{"revokedKeyIds":"k1"}', '{"revokedKeyIds":["k1",""]}', '{"revokedKeyIds":[" k1"]}', '{"revokedKeyIds":[1]}'):
+            with self.assertRaises(ValueError, msg=raw):
+                _verified(raw)
+
+        # 1. The drill's real entry point: preflight claims ["k1"], the verified state.json says ["k2"] / [].
+        preflight = {"revokedKeyIds": ["k1"]}  # never consulted by the busy-refusal check
+        k1_written, k2_written = _wm({"revokedKeyIds": ["k1"]}), _wm({"revokedKeyIds": ["k2"]})
+        with tempfile.TemporaryDirectory() as tmp:
+            prof = Path(tmp)
+            (prof / "updates").mkdir()
+            state = prof / "updates" / "state.json"
+            with self.assertRaises(ValueError):  # no verified state at all
+                drill.evaluate_busy_refusal_for_updater_profile(3, missing, k1_written, "0.5.15", prof)
+            state.write_text(json.dumps({"highWaterVersion": "0.5.16", "revokedKeyIds": ["k2"]}), encoding="utf-8")
+            res = drill.evaluate_busy_refusal_for_updater_profile(3, missing, k1_written, "0.5.15", prof)
+            self.assertFalse(res["ok"])
+            self.assertTrue(_ids_err(res), res)
+            self.assertFalse(drill.evaluate_busy_refusal_for_updater_profile(3, missing, _snap(), "0.5.15", prof)["ok"])
+            res = drill.evaluate_busy_refusal_for_updater_profile(3, missing, k2_written, "0.5.15", prof)
+            self.assertTrue(res["ok"] and res["verifiedRevocations"] == ["k2"], res)
+            state.write_text(json.dumps({"highWaterVersion": "0.5.16", "revokedKeyIds": []}), encoding="utf-8")
+            self.assertFalse(drill.evaluate_busy_refusal_for_updater_profile(3, missing, k1_written, "0.5.15", prof)["ok"])
+            self.assertTrue(drill.evaluate_busy_refusal_for_updater_profile(3, missing, _snap(), "0.5.15", prof)["ok"])
+            # Sanity: the same write would have passed had the preflight list been trusted.
+            self.assertTrue(drill.evaluate_busy_refusal(3, missing, k1_written, "0.5.15", allowed_revocations=preflight["revokedKeyIds"])["ok"])
+
+        k12 = _verified('{"revokedKeyIds":["k1","k2"]}')
+        # 2. One verified revocation left out, with nothing else wrong.
+        for base, after in ((missing, _wm({"revokedKeyIds": ["k1"]})), (k0, _wm(dict(hw, revokedKeyIds=["k0", "k1"])))):
+            res = drill.evaluate_busy_refusal(3, base, after, "0.5.15", allowed_revocations=k12)
+            self.assertFalse(res["ok"])
+            self.assertTrue(_ids_err(res), res)
+        # Unsorted or duplicated arrays are not what check_manifest_policy writes.
+        for ids in (["k2", "k1"], ["k1", "k1", "k2"]):
+            res = drill.evaluate_busy_refusal(3, missing, _wm({"revokedKeyIds": ids}), "0.5.15", allowed_revocations=k12)
+            self.assertFalse(res["ok"], ids)
+            self.assertTrue(_ids_err(res), ids)
+        for base in (missing, k0):
+            # 3. Nothing persisted at all although the verified manifest revokes new keys.
+            res = drill.evaluate_busy_refusal(3, base, _snap(watermark=base["watermark"]), "0.5.15", allowed_revocations=k12)
+            self.assertFalse(res["ok"])
+            self.assertIn("did not persist verified revocations", res["errors"][0])
+            # Undeclared extra ID, moved high water, extra key, non-valid state.
+            self.assertFalse(drill.evaluate_busy_refusal(3, base, _wm(dict(hw, revokedKeyIds=["k0", "k1", "k2", "k9"])), "0.5.15", allowed_revocations=k12)["ok"])
+            self.assertFalse(drill.evaluate_busy_refusal(3, base, _wm(dict(hw, highWaterVersion="0.5.16", revokedKeyIds=["k0", "k1", "k2"])), "0.5.15", allowed_revocations=k12)["ok"])
+            self.assertFalse(drill.evaluate_busy_refusal(3, base, _wm(dict(hw, deviceBucket=1, revokedKeyIds=["k0", "k1", "k2"])), "0.5.15", allowed_revocations=k12)["ok"])
+            self.assertFalse(drill.evaluate_busy_refusal(3, base, _wm(None, state="corrupt"), "0.5.15", allowed_revocations=k12)["ok"])
+        # 4. Exact sorted union persisted, high water untouched.
+        res = drill.evaluate_busy_refusal(3, missing, _wm({"revokedKeyIds": ["k1", "k2"]}), "0.5.15", allowed_revocations=k12)
+        self.assertTrue(res["ok"] and res["watermarkRevocationOnlyChange"] and res["verifiedRevocations"] == ["k1", "k2"], res)
+        self.assertFalse(drill.evaluate_busy_refusal(3, missing, _wm(dict(hw, revokedKeyIds=["k1", "k2"])), "0.5.15", allowed_revocations=k12)["ok"])
+        self.assertTrue(drill.evaluate_busy_refusal(3, k0, _wm(dict(hw, revokedKeyIds=["k0", "k1", "k2"])), "0.5.15", allowed_revocations=k12)["ok"])
+        self.assertFalse(drill.evaluate_busy_refusal(3, k0, _wm(dict(hw, revokedKeyIds=["k1", "k2"])), "0.5.15", allowed_revocations=k12)["ok"])
+        # Verified revocations already in the watermark: it must stay byte-identical (missing -> {} is a change).
+        self.assertTrue(drill.evaluate_busy_refusal(3, k0, _snap(watermark=k0["watermark"]), "0.5.15", allowed_revocations=["k0"])["ok"])
+        self.assertFalse(drill.evaluate_busy_refusal(3, k0, _wm(dict(hw, revokedKeyIds=["k0"]), sha="5"), "0.5.15", allowed_revocations=["k0"])["ok"])
+        self.assertFalse(drill.evaluate_busy_refusal(3, missing, _wm({}), "0.5.15", allowed_revocations=[])["ok"])
+        # An unsorted baseline is rewritten sorted by the real updater even when the set is unchanged.
+        unsorted = _wm(dict(hw, revokedKeyIds=["k1", "k0"]), sha="6")
+        self.assertFalse(drill.evaluate_busy_refusal(3, unsorted, _snap(watermark=unsorted["watermark"]), "0.5.15", allowed_revocations=["k0"])["ok"])
+        self.assertTrue(drill.evaluate_busy_refusal(3, unsorted, _wm(dict(hw, revokedKeyIds=["k0", "k1"])), "0.5.15", allowed_revocations=["k0"])["ok"])
+        only_revoked = _wm({"revokedKeyIds": ["k0"]}, sha="8")
+        self.assertTrue(drill.evaluate_busy_refusal(3, only_revoked, _snap(watermark=only_revoked["watermark"]), "0.5.15", allowed_revocations=["k0"])["ok"])
+        self.assertTrue(drill.evaluate_busy_refusal(3, only_revoked, _wm({"revokedKeyIds": ["k0", "k1"]}), "0.5.15", allowed_revocations=["k1"])["ok"])
+        # 5. Corrupt or invalid baseline left untouched still fails: no revocation exception, no silent pass.
+        # machine_state.pion rejects {} / no high water without revocations / unpaired high water / unknown keys too.
+        for bad_base in (_wm(None, state="corrupt", sha="7"), _wm({"revokedKeyIds": [7]}, sha="7"), _wm({"revokedKeyIds": "k1"}, sha="7"),
+                         _wm({}, sha="7"), _wm({"revokedKeyIds": []}, sha="7"), _wm({"highWaterVersion": "0.5.15"}, sha="7"),
+                         _wm({"highWaterPublishedAt": hw["highWaterPublishedAt"], "revokedKeyIds": ["k0"]}, sha="7"),
+                         _wm(dict(hw, deviceBucket=1), sha="7")):
+            for allowed in ([], ["k1"]):
+                res = drill.evaluate_busy_refusal(3, bad_base, _snap(watermark=bad_base["watermark"]), "0.5.15", allowed_revocations=allowed)
+                self.assertFalse(res["ok"], (bad_base, allowed))
+                self.assertTrue(any("invalid baseline watermark" in e for e in res["errors"]), res)
+
+    def test_run_busy_refusal_step_uses_verified_state_json(self) -> None:
+        import subprocess as sp
+        preflight = {"revokedKeyIds": ["k1"]}  # the step never sees it
+        cmd = ["zan-updater.exe", "machine-apply", "--envelope", "e", "--delta", "d"]
+
+        def _step(prof: Path, after_parsed: dict | None, rc: int = 3) -> tuple[dict, list]:
+            snaps, calls = iter([_snap(), _snap() if after_parsed is None else _snap(watermark={"state": "valid", "sha256": "4" * 64, "parsed": after_parsed})]), []
+
+            def run_fn(c: list[str]) -> sp.CompletedProcess:
+                calls.append(c)
+                return sp.CompletedProcess(c, rc, "", "busy\n")
+            chk, proc = drill.run_busy_refusal_step(cmd, "0.5.15", prof, snapshot_fn=lambda: next(snaps), run_fn=run_fn)
+            self.assertIs(proc.returncode, rc)
+            return chk, calls
+
+        with tempfile.TemporaryDirectory() as tmp:
+            prof = Path(tmp)
+            (prof / "updates").mkdir()
+            state = prof / "updates" / "state.json"
+            state.write_text(json.dumps({"revokedKeyIds": ["k2"]}), encoding="utf-8")
+            chk, calls = _step(prof, {"revokedKeyIds": preflight["revokedKeyIds"]})
+            self.assertEqual(calls, [cmd])
+            self.assertFalse(chk["ok"])
+            self.assertEqual(chk["stderr"], "busy")
+            self.assertTrue(_step(prof, {"revokedKeyIds": ["k2"]})[0]["ok"])
+            self.assertFalse(_step(prof, None)[0]["ok"])
+            self.assertFalse(_step(prof, {"revokedKeyIds": ["k2"]}, rc=0)[0]["ok"])
+            state.write_text(json.dumps({"revokedKeyIds": []}), encoding="utf-8")
+            self.assertFalse(_step(prof, {"revokedKeyIds": ["k1"]})[0]["ok"])
+            chk = _step(prof, None)[0]
+            self.assertTrue(chk["ok"] and chk["verifiedRevocations"] == [] and "seconds" in chk, chk)
 
     def test_watermark_state_and_tree_snapshot(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
