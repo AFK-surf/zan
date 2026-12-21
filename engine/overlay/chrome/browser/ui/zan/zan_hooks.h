@@ -78,6 +78,9 @@ void UnregisterShortcutHandler(const BrowserWindowInterface* browser,
                                uint64_t token);
 bool TryHandleBrowserShortcut(const BrowserWindowInterface* browser,
                               int command_id);
+// Dispatches Zan's new-tab / Command Bar action for Windows Jump List "New tab"
+// without `block_fallback` swallowing a missing or declining shell handler.
+bool TryHandleJumpListNewTabShortcut(const BrowserWindowInterface* browser);
 // The keys of the Nth Space (0-based) pressed in `browser`: its shell (its
 // host's, for a member) shows that Space. False where no Space answered.
 bool TryHandleSpaceShortcut(const BrowserWindowInterface* browser, int index);
