@@ -281,32 +281,39 @@ index 3d036df0cafa4939bdaa8031154ffe78e7137376..64cc3a675a3049fee0cfaf1da5134e7e
        Profile* profile_to_open = profile->IsGuestSession()
                                       ? profile->GetPrimaryOTRProfile(
 diff --git a/chrome/browser/ui/startup/startup_browser_creator_impl.cc b/chrome/browser/ui/startup/startup_browser_creator_impl.cc
-index 76fae29e58107f66ffc0539387735647c212f336..c95e94e7f9804956c537d1daf80448a5dfb7bf8f 100644
+index 76fae29e58107f66ffc0539387735647c212f336..8cf15dd445cfe5245ef9db463b3e64aa426de52d 100644
 --- a/chrome/browser/ui/startup/startup_browser_creator_impl.cc
 +++ b/chrome/browser/ui/startup/startup_browser_creator_impl.cc
-@@ -3,6 +3,9 @@
+@@ -3,6 +3,11 @@
  // found in the LICENSE file.
  
  #include "chrome/browser/ui/startup/startup_browser_creator_impl.h"
 +#include "chrome/browser/ui/zan/zan_crash_recovery.h"
 +#include "chrome/browser/ui/zan/zan_hooks.h"
++#include "chrome/browser/ui/zan/zan_win_jumplist_policy.h"
++#include "base/memory/weak_ptr.h"
 +#include "content/public/browser/web_contents.h"
  
  #include <algorithm>
  #include <memory>
-@@ -98,6 +101,11 @@
+@@ -98,6 +103,16 @@
  #include "chrome/browser/ui/webui/whats_new/whats_new_fetcher.h"
  #endif  // BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX)
  
 +namespace zan {
 +bool RouteLittleZanExternalLinks(Profile* profile, StartupTabs& tabs,
 +                                 const base::CommandLine& command);
++bool EnsureWindowGroupActiveProfile(BrowserWindowInterface* host,
++                                    Profile* profile);
++bool IsJumpListNewTabTargetReady(BrowserWindowInterface* host,
++                                 BrowserWindowInterface* target,
++                                 Profile* profile);
 +}  // namespace zan
 +
  namespace {
  
  // Utility functions ----------------------------------------------------------
-@@ -373,7 +381,16 @@ BrowserWindowInterface* StartupBrowserCreatorImpl::OpenTabsInBrowser(
+@@ -373,7 +388,16 @@ BrowserWindowInterface* StartupBrowserCreatorImpl::OpenTabsInBrowser(
    bool process_headless_commands = headless::ShouldProcessHeadlessCommands();
    custom_handlers::ProtocolHandlerRegistry* registry =
        ProtocolHandlerRegistryFactory::GetForBrowserContext(profile_);
@@ -323,7 +330,7 @@ index 76fae29e58107f66ffc0539387735647c212f336..c95e94e7f9804956c537d1daf80448a5
      // We skip URLs that we'd have to launch an external protocol handler for.
      // This avoids us getting into an infinite loop asking ourselves to open
      // a URL, should the handler be (incorrectly) configured to be us. Anyone
-@@ -473,7 +490,15 @@ BrowserWindowInterface* StartupBrowserCreatorImpl::OpenTabsInBrowser(
+@@ -473,7 +497,15 @@ BrowserWindowInterface* StartupBrowserCreatorImpl::OpenTabsInBrowser(
        !process_headless_commands) {
      // TODO(sky): this is a work around for 110909. Figure out why it's needed.
      if (!browser->GetTabStripModel()->count()) {
@@ -340,7 +347,7 @@ index 76fae29e58107f66ffc0539387735647c212f336..c95e94e7f9804956c537d1daf80448a5
      } else {
        browser->GetTabStripModel()->ActivateTabAt(0);
      }
-@@ -548,6 +573,12 @@ void StartupBrowserCreatorImpl::DetermineURLsAndLaunch(
+@@ -548,6 +580,67 @@ void StartupBrowserCreatorImpl::DetermineURLsAndLaunch(
        StartupTabProviderImpl(), process_startup, is_incognito_or_guest,
        is_post_crash_launch, promotions_enabled, whats_new_enabled);
    StartupTabs tabs = std::move(result.tabs);
@@ -350,10 +357,65 @@ index 76fae29e58107f66ffc0539387735647c212f336..c95e94e7f9804956c537d1daf80448a5
 +    return;
 +  }
 +#endif
++#if BUILDFLAG(IS_WIN)
++  // ZAN_WIN_JUMPLIST_NEW_TAB: When launched from the Windows taskbar Jump List
++  // "New tab" task while Zan is already running, focus the window, switch any
++  // Route D window group to `profile_`, re-validate WeakPtrs across Show(),
++  // and open Zan's new-tab / Command Bar flow (falling back to AddTabAt).
++  if (command_line_->HasSwitch(zan::kZanNewTabSwitch)) {
++    BrowserWindowInterface* existing_browser =
++        process_startup == chrome::startup::IsProcessStartup::kNo
++            ? GetExistingBrowserForOpenBehavior(profile_, process_startup)
++            : nullptr;
++    if (zan::PlanWinNewTabLaunch(
++            /*has_zan_new_tab_switch=*/true,
++            process_startup == chrome::startup::IsProcessStartup::kYes,
++            is_incognito_or_guest, existing_browser != nullptr,
++            result.launch_result == LaunchResult::kWithGivenUrls) ==
++        zan::WinNewTabLaunchAction::kReuseExistingWindow) {
++      base::WeakPtr<BrowserWindowInterface> target_weak =
++          existing_browser->GetWeakPtr();
++      const BrowserWindowInterface* host_const =
++          zan::GetHostForMemberBrowser(existing_browser);
++      BrowserWindowInterface* present_browser =
++          host_const ? const_cast<BrowserWindowInterface*>(host_const)
++                     : existing_browser;
++      base::WeakPtr<BrowserWindowInterface> present_weak =
++          present_browser->GetWeakPtr();
++      if (present_browser->GetWindow()) {
++        present_browser->GetWindow()->Show();
++      }
++      bool group_aligned = false;
++      if (present_weak && target_weak) {
++        group_aligned =
++            zan::EnsureWindowGroupActiveProfile(present_weak.get(), profile_);
++      }
++      const bool ready_before =
++          present_weak && target_weak && group_aligned &&
++          zan::IsJumpListNewTabTargetReady(present_weak.get(),
++                                           target_weak.get(), profile_);
++      const bool shell_handled =
++          ready_before &&
++          zan::TryHandleJumpListNewTabShortcut(target_weak.get());
++      const bool ready_after =
++          present_weak && target_weak && group_aligned &&
++          zan::IsJumpListNewTabTargetReady(present_weak.get(),
++                                           target_weak.get(), profile_);
++      const zan::WinJumpListNewTabStep step =
++          zan::ResolveWinJumpListNewTabDispatch(
++              static_cast<bool>(present_weak), static_cast<bool>(target_weak),
++              ready_after, shell_handled);
++      if (step == zan::WinJumpListNewTabStep::kFallbackAddTab) {
++        chrome::AddTabAt(target_weak.get(), GURL(), -1, true);
++      }
++      return;
++    }
++  }
++#endif
  
    // Return immediately if we start an async restore, since the remainder of
    // that process is self-contained.
-@@ -575,6 +606,23 @@ void StartupBrowserCreatorImpl::DetermineURLsAndLaunch(
+@@ -575,6 +668,23 @@ void StartupBrowserCreatorImpl::DetermineURLsAndLaunch(
        StartupBrowserCreator::GetSessionStartupPref(*command_line_, profile_),
        behavior_options);
  
@@ -377,7 +439,7 @@ index 76fae29e58107f66ffc0539387735647c212f336..c95e94e7f9804956c537d1daf80448a5
    SessionRestore::BehaviorBitmask restore_options =
        restore_tabbed_browser ? SessionRestore::RESTORE_BROWSER : 0;
    if (behavior == BrowserOpenBehavior::SYNCHRONOUS_RESTORE) {
-@@ -638,6 +686,21 @@ StartupBrowserCreatorImpl::DetermineStartupTabs(
+@@ -638,6 +748,21 @@ StartupBrowserCreatorImpl::DetermineStartupTabs(
    LaunchResult launch_result =
        tabs.empty() ? LaunchResult::kNormally : LaunchResult::kWithGivenUrls;
  
@@ -399,7 +461,7 @@ index 76fae29e58107f66ffc0539387735647c212f336..c95e94e7f9804956c537d1daf80448a5
    if (whats_new_enabled && (launch_result == LaunchResult::kWithGivenUrls ||
                              is_incognito_or_guest || is_post_crash_launch)) {
      whats_new::LogStartupType(whats_new::StartupType::kIneligible);
-@@ -651,7 +714,10 @@ StartupBrowserCreatorImpl::DetermineStartupTabs(
+@@ -651,7 +776,10 @@ StartupBrowserCreatorImpl::DetermineStartupTabs(
        return {std::move(tabs), launch_result};
      }
  
@@ -411,7 +473,7 @@ index 76fae29e58107f66ffc0539387735647c212f336..c95e94e7f9804956c537d1daf80448a5
              launch_result};
    }
  
-@@ -719,7 +785,8 @@ StartupBrowserCreatorImpl::DetermineStartupTabs(
+@@ -719,7 +847,8 @@ StartupBrowserCreatorImpl::DetermineStartupTabs(
      // Potentially add the New Tab Page.
      // Note that URLs from preferences are explicitly meant to override showing
      // the NTP.
@@ -421,7 +483,7 @@ index 76fae29e58107f66ffc0539387735647c212f336..c95e94e7f9804956c537d1daf80448a5
        AppendTabs(provider.GetNewTabPageTabs(*command_line_, profile_), &tabs);
      }
    }
-@@ -791,7 +858,10 @@ BrowserWindowInterface* StartupBrowserCreatorImpl::RestoreOrCreateBrowser(
+@@ -791,7 +920,10 @@ BrowserWindowInterface* StartupBrowserCreatorImpl::RestoreOrCreateBrowser(
    browser = OpenTabsInBrowser(
        browser, process_startup,
        (tabs.empty()
@@ -1183,3 +1245,4 @@ index 5d4a9de300a8a5d4371818be8e152c1c2a928474..9d094dd27e10792e561dcf687047e94d
    auto& backup_client_id_file_manager =
        ClientIdBackupFileManager::GetInstance();
    bool has_client_id_in_backup =
+

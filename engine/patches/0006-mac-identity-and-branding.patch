@@ -324,3 +324,698 @@ index 833293873f5e82151264c849bae2230c0b94904c..5817567d260fde82bba1fba32f7e9992
  #endif
  
    std::string brand_version =
+diff --git a/chrome/browser/win/BUILD.gn b/chrome/browser/win/BUILD.gn
+index 1cc10476e98a9363fde703bb8d1f646af40a2f6e..fd55eea7c1e7130f2d53ab37d7da1eb1d11c5d42 100644
+--- a/chrome/browser/win/BUILD.gn
++++ b/chrome/browser/win/BUILD.gn
+@@ -115,6 +115,7 @@ source_set("impl") {
+     "//chrome/browser/profiles:profile_util",
+     "//chrome/browser/sessions",
+     "//chrome/browser/themes",
++    "//chrome/browser/ui/zan:zan_win_policies",
+     "//chrome/browser/win/conflicts:module_info",
+     "//chrome/chrome_elf:constants",
+     "//chrome/chrome_elf:dll_hash",
+diff --git a/chrome/browser/win/jumplist.cc b/chrome/browser/win/jumplist.cc
+index 9fe2974cf6e9d1d5593be3a271be2bd7783a4bff..178dd24be34be4fce01b86729b576abc63eec5ab 100644
+--- a/chrome/browser/win/jumplist.cc
++++ b/chrome/browser/win/jumplist.cc
+@@ -4,6 +4,7 @@
+ 
+ #include "chrome/browser/win/jumplist.h"
+ 
++#include <atomic>
+ #include <memory>
+ #include <string_view>
+ #include <utility>
+@@ -14,6 +15,7 @@
+ #include "base/files/file_util.h"
+ #include "base/functional/bind.h"
+ #include "base/functional/callback_helpers.h"
++#include "base/no_destructor.h"
+ #include "base/path_service.h"
+ #include "base/strings/strcat.h"
+ #include "base/strings/string_util.h"
+@@ -34,11 +36,17 @@
+ #include "chrome/browser/profiles/profile_manager.h"
+ #include "chrome/browser/sessions/tab_restore_service_factory.h"
+ #include "chrome/browser/shell_integration_win.h"
++#include "chrome/browser/ui/zan/zan_win_jumplist_policy.h"
++#include "chrome/browser/win/jumplist_factory.h"
+ #include "chrome/browser/win/jumplist_file_util.h"
+ #include "chrome/browser/win/jumplist_update_util.h"
+ #include "chrome/common/channel_info.h"
+ #include "chrome/common/chrome_constants.h"
++#include <utility>
++
+ #include "chrome/common/chrome_icon_resources_win.h"
++#include "chrome/common/chrome_paths.h"
++#include "base/base_paths_win.h"
+ #include "chrome/common/chrome_switches.h"
+ #include "chrome/grit/generated_resources.h"
+ #include "chrome/install_static/install_util.h"
+@@ -63,6 +71,98 @@
+ 
+ namespace {
+ 
++// Single serial COM STA runner shared by all profiles using Zan's base AUMID
++// so ICustomDestinationList updates are strictly serialized across profiles.
++scoped_refptr<base::SingleThreadTaskRunner> GetSharedJumpListTaskRunner() {
++  static base::NoDestructor<scoped_refptr<base::SingleThreadTaskRunner>> runner(
++      base::ThreadPool::CreateCOMSTATaskRunner(
++          {base::MayBlock(), base::TaskPriority::USER_VISIBLE,
++           base::TaskShutdownBehavior::CONTINUE_ON_SHUTDOWN}));
++  return *runner;
++}
++
++std::atomic<uint64_t>& SharedJumpListGeneration() {
++  static std::atomic<uint64_t> generation{0};
++  return generation;
++}
++
++bool IsSharedJumpListAllowedForCurrentProcess() {
++  const base::CommandLine* cmd = base::CommandLine::ForCurrentProcess();
++  if (!cmd || !cmd->HasSwitch(switches::kUserDataDir)) {
++    return true;
++  }
++  base::FilePath active_dir;
++  base::FilePath local_app_data;
++  const bool has_active =
++      base::PathService::Get(chrome::DIR_USER_DATA, &active_dir);
++  const bool has_local =
++      base::PathService::Get(base::DIR_LOCAL_APP_DATA, &local_app_data);
++  const std::wstring zan_default =
++      has_local ? zan::ResolveZanDefaultUserDataDir(local_app_data.value())
++                : std::wstring();
++  return zan::IsSharedJumpListAllowedForUserDataDir(
++      true, has_active ? active_dir.value() : std::wstring_view(), zan_default);
++}
++
++void PostGenerationGuardedDeleteJumpList(
++    const scoped_refptr<base::SingleThreadTaskRunner>& runner,
++    const std::wstring& app_id,
++    uint64_t expected_gen) {
++  runner->PostTask(
++      FROM_HERE,
++      base::BindOnce(
++          [](const std::wstring& id, uint64_t gen) {
++            if (!zan::CanCommitSharedJumpListGeneration(
++                    gen, SharedJumpListGeneration().load(
++                             std::memory_order_acquire))) {
++              return;
++            }
++            JumpListUpdater::DeleteJumpList(id);
++          },
++          app_id, expected_gen));
++}
++
++zan::WinJumpListOwnerState& SharedJumpListOwnerState() {
++  static base::NoDestructor<zan::WinJumpListOwnerState> state;
++  return *state;
++}
++
++base::FilePath ResolveJumpListApplicationPath() {
++  base::FilePath exe_path;
++  if (!base::PathService::Get(base::FILE_EXE, &exe_path)) {
++    return {};
++  }
++  const zan::WinLauncherPaths candidates =
++      zan::ResolveWinLauncherPaths(exe_path.value());
++  const base::FilePath launcher_path(candidates.launcher_exe);
++  const bool launcher_exists = !launcher_path.empty() &&
++                               base::PathExists(launcher_path) &&
++                               !base::DirectoryExists(launcher_path);
++  return base::FilePath(zan::ResolveWinJumpListExecutablePath(
++      exe_path.value(), launcher_exists));
++}
++
++std::u16string LocalizedTaskTitle(zan::WinJumpListTaskKind kind) {
++  int message_id = IDS_NEW_WINDOW;
++  switch (kind) {
++    case zan::WinJumpListTaskKind::kNewTab:
++      message_id = IDS_NEW_TAB;
++      break;
++    case zan::WinJumpListTaskKind::kNewWindow:
++      message_id = IDS_NEW_WINDOW;
++      break;
++    case zan::WinJumpListTaskKind::kNewIncognitoWindow:
++      message_id = IDS_NEW_INCOGNITO_WINDOW;
++      break;
++    case zan::WinJumpListTaskKind::kNewIsolatedWindow:
++      message_id = IDS_NEW_ISOLATED_WINDOW;
++      break;
++  }
++  std::u16string title = l10n_util::GetStringUTF16(message_id);
++  base::ReplaceSubstringsAfterOffset(&title, 0, u"&", std::u16string_view());
++  return title;
++}
++
+ // The default maximum number of items to display in JumpList is 10.
+ // https://msdn.microsoft.com/library/windows/desktop/dd378398.aspx
+ // The "Most visited" and "Recently closed" category titles always take 2 slots.
+@@ -173,49 +273,55 @@ bool UpdateTaskCategory(
+   if (!base::PathService::Get(base::FILE_EXE, &chrome_path))
+     return false;
+ 
+-  int icon_index = install_static::GetAppIconResourceIndex();
++  // ZAN_WIN_JUMPLIST_TASKS: Build standard 3-item Tasks category with
++  // localized titles and verified icon resources.
++  const int app_icon_index = install_static::GetAppIconResourceIndex();
++  const zan::WinLauncherPaths launcher_paths =
++      zan::ResolveWinLauncherPaths(chrome_path.value());
++  const base::FilePath zan_ico_path(launcher_paths.icon_ico);
++  const bool zan_ico_exists = !zan_ico_path.empty() &&
++                              base::PathExists(zan_ico_path) &&
++                              !base::DirectoryExists(zan_ico_path);
++
++  const auto to_policy = [](policy::IncognitoModeAvailability availability) {
++    switch (availability) {
++      case policy::IncognitoModeAvailability::kDisabled:
++        return zan::WinJumpListIncognitoPolicy::kDisabled;
++      case policy::IncognitoModeAvailability::kForced:
++        return zan::WinJumpListIncognitoPolicy::kForced;
++      case policy::IncognitoModeAvailability::kEnabled:
++      default:
++        return zan::WinJumpListIncognitoPolicy::kEnabled;
++    }
++  };
++  const auto to_kind = [](IncognitoModePrefs::IncognitoModeType type) {
++    switch (type) {
++      case IncognitoModePrefs::IncognitoModeType::kEnterprise:
++        return zan::WinJumpListIncognitoKind::kEnterprise;
++      case IncognitoModePrefs::IncognitoModeType::kStandard:
++        return zan::WinJumpListIncognitoKind::kStandard;
++      default:
++        return zan::WinJumpListIncognitoKind::kNone;
++    }
++  };
+ 
+-  ShellLinkItemList items;
++  const std::vector<zan::WinJumpListTaskSpec> specs =
++      zan::BuildWinJumpListTasks(chrome_path.value(), zan_ico_exists,
++                                 to_policy(incognito_availability),
++                                 to_kind(incognito_type), app_icon_index,
++                                 icon_resources::kIncognitoIndex,
++                                 icon_resources::kIsolatedIndex);
+ 
+-  // Create an IShellLink object which launches Chrome, and add it to the
+-  // collection. We use our application icon as the icon for this item.
+-  // We remove '&' characters from this string so we can share it with our
+-  // system menu.
+-  if (incognito_availability != policy::IncognitoModeAvailability::kForced) {
+-    scoped_refptr<ShellLinkItem> chrome = CreateShellLink(cmd_line_profile_dir);
+-    std::u16string chrome_title = l10n_util::GetStringUTF16(IDS_NEW_WINDOW);
+-    base::ReplaceSubstringsAfterOffset(&chrome_title, 0, u"&",
+-                                       std::u16string_view());
+-    chrome->set_title(chrome_title);
+-    chrome->set_icon(chrome_path, icon_index);
+-    items.push_back(chrome);
+-  }
+-
+-  // Create an IShellLink object which launches Chrome in isolated mode or
+-  // incognito mode, and add it to the collection.
+-  if (incognito_type == IncognitoModePrefs::IncognitoModeType::kEnterprise) {
+-    scoped_refptr<ShellLinkItem> isolated =
+-        CreateShellLink(cmd_line_profile_dir);
+-    isolated->GetCommandLine()->AppendSwitch(switches::kIncognito);
+-    std::u16string isolated_title =
+-        l10n_util::GetStringUTF16(IDS_NEW_ISOLATED_WINDOW);
+-    base::ReplaceSubstringsAfterOffset(&isolated_title, 0, u"&",
+-                                       std::u16string_view());
+-    isolated->set_title(isolated_title);
+-    isolated->set_icon(chrome_path, icon_resources::kIsolatedIndex);
+-    items.push_back(isolated);
+-  } else if (incognito_type ==
+-             IncognitoModePrefs::IncognitoModeType::kStandard) {
+-    scoped_refptr<ShellLinkItem> incognito =
+-        CreateShellLink(cmd_line_profile_dir);
+-    incognito->GetCommandLine()->AppendSwitch(switches::kIncognito);
+-    std::u16string incognito_title =
+-        l10n_util::GetStringUTF16(IDS_NEW_INCOGNITO_WINDOW);
+-    base::ReplaceSubstringsAfterOffset(&incognito_title, 0, u"&",
+-                                       std::u16string_view());
+-    incognito->set_title(incognito_title);
+-    incognito->set_icon(chrome_path, icon_resources::kIncognitoIndex);
+-    items.push_back(incognito);
++  ShellLinkItemList items;
++  items.reserve(specs.size());
++  for (const auto& spec : specs) {
++    scoped_refptr<ShellLinkItem> item = CreateShellLink(cmd_line_profile_dir);
++    if (!spec.cli_switch.empty()) {
++      item->GetCommandLine()->AppendSwitch(spec.cli_switch);
++    }
++    item->set_title(LocalizedTaskTitle(spec.kind));
++    item->set_icon(base::FilePath(spec.icon.path), spec.icon.index);
++    items.push_back(std::move(item));
+   }
+ 
+   return jumplist_updater->AddTasks(items);
+@@ -239,7 +345,45 @@ JumpList::UpdateTransaction::~UpdateTransaction() = default;
+ 
+ // static
+ bool JumpList::Enabled() {
+-  return JumpListUpdater::IsEnabled();
++  return JumpListUpdater::IsEnabled() &&
++         IsSharedJumpListAllowedForCurrentProcess();
++}
++
++// static
++void JumpList::NotifyActiveProfileChanged(uintptr_t host_token,
++                                          Profile* profile,
++                                          bool is_host_activation) {
++  if (!Enabled()) {
++    return;
++  }
++  const bool has_profile_manager =
++      g_browser_process && g_browser_process->profile_manager();
++  const bool is_regular = profile && !profile->IsOffTheRecord() &&
++                          !profile->IsGuestSession() &&
++                          !profile->IsSystemProfile();
++  const std::wstring profile_path =
++      is_regular ? profile->GetPath().value() : std::wstring();
++  const zan::WinJumpListOwnerTransition transition =
++      zan::AdvanceWinJumpListOwner(SharedJumpListOwnerState(), host_token,
++                                   is_host_activation, profile_path,
++                                   has_profile_manager, is_regular);
++  if (!transition.changed) {
++    return;
++  }
++  SharedJumpListGeneration().store(transition.generation,
++                                   std::memory_order_release);
++  if (transition.should_clear_shared_jumplist ||
++      transition.should_refresh_new_owner) {
++    PostGenerationGuardedDeleteJumpList(
++        GetSharedJumpListTaskRunner(),
++        zan::ResolveWinJumpListAppId(install_static::GetBaseAppId()),
++        transition.generation);
++  }
++  if (transition.should_refresh_new_owner && profile && has_profile_manager) {
++    if (JumpList* jumplist = JumpListFactory::GetForProfile(profile)) {
++      jumplist->RefreshForActiveProfile(transition.generation);
++    }
++  }
+ }
+ 
+ void JumpList::Shutdown() {
+@@ -249,9 +393,7 @@ void JumpList::Shutdown() {
+ 
+ JumpList::JumpList(Profile* profile)
+     : profile_(profile),
+-      update_jumplist_task_runner_(base::ThreadPool::CreateCOMSTATaskRunner(
+-          {base::MayBlock(), base::TaskPriority::USER_VISIBLE,
+-           base::TaskShutdownBehavior::CONTINUE_ON_SHUTDOWN})),
++      update_jumplist_task_runner_(GetSharedJumpListTaskRunner()),
+       delete_jumplisticons_task_runner_(
+           base::ThreadPool::CreateSequencedTaskRunner(
+               {base::MayBlock(), base::TaskPriority::BEST_EFFORT,
+@@ -267,8 +409,9 @@ JumpList::JumpList(Profile* profile)
+   if (!tab_restore_service)
+     return;
+ 
+-  app_id_ =
+-      shell_integration::win::GetAppUserModelIdForBrowser(profile_->GetPath());
++  // ZAN_WIN_JUMPLIST_IDENTITY: Match normal/popup Zan windows and Zan.lnk
++  // under the unsuffixed base AppUserModelID ("AFKSurf.Zan").
++  app_id_ = zan::ResolveWinJumpListAppId(install_static::GetBaseAppId());
+ 
+   // Register as TopSitesObserver so that we can update ourselves when the
+   // TopSites changes. TopSites updates itself after a delay. This is especially
+@@ -368,7 +511,10 @@ void JumpList::InitializeTimerForUpdate() {
+ void JumpList::ProcessNotifications() {
+   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
+ 
+-  if (updates_to_skip_ > 0) {
++  const bool force_owner_refresh = zan::ShouldContinueForcedJumpListRebuild(
++      active_refresh_generation_,
++      SharedJumpListGeneration().load(std::memory_order_acquire));
++  if (updates_to_skip_ > 0 && !force_owner_refresh) {
+     --updates_to_skip_;
+     return;
+   }
+@@ -385,15 +531,16 @@ void JumpList::ProcessNotifications() {
+           TopSitesFactory::GetForProfile(profile_);
+       if (top_sites) {
+         top_sites->SyncWithHistory();
+-        return;
++        if (!force_owner_refresh) {
++          return;
++        }
+       }
+     }
+   }
+ 
+-  // If TopSites has updates, retrieve the URLs asynchronously, and on its
+-  // completion, trigger favicon loading.
+-  // Otherwise, call StartLoadingFavicon directly to start favicon loading.
+-  if (top_sites_has_pending_notification_)
++  // If TopSites has updates (or a forced owner rebuild is in flight), retrieve
++  // the URLs asynchronously and continue to favicon loading + commit.
++  if (top_sites_has_pending_notification_ || force_owner_refresh)
+     ProcessTopSitesNotification();
+   else
+     StartLoadingFavicon();
+@@ -406,7 +553,10 @@ void JumpList::ProcessTopSitesNotification() {
+   // Delay this sync till the first tab is closed to allow the "recently closed"
+   // category from last session to stay longer. All previous pending
+   // notifications from TopSites are ignored.
+-  if (!has_tab_closed_) {
++  const bool force_owner_refresh = zan::CanCommitSharedJumpListGeneration(
++      active_refresh_generation_,
++      SharedJumpListGeneration().load(std::memory_order_acquire));
++  if (!has_tab_closed_ && !force_owner_refresh) {
+     top_sites_has_pending_notification_ = false;
+     return;
+   }
+@@ -418,6 +568,8 @@ void JumpList::ProcessTopSitesNotification() {
+   if (top_sites) {
+     top_sites->GetMostVisitedURLs(base::BindOnce(
+         &JumpList::OnMostVisitedURLsAvailable, weak_ptr_factory_.GetWeakPtr()));
++  } else if (force_owner_refresh) {
++    StartLoadingFavicon();
+   }
+ }
+ 
+@@ -475,8 +627,13 @@ void JumpList::OnMostVisitedURLsAvailable(
+ 
+   // There is no need to update the JumpList if the top most visited sites in
+   // display have not changed.
+-  if (MostVisitedItemsUnchanged(most_visited_pages_, urls, kMostVisitedItems))
++  const bool force_owner_refresh = zan::CanCommitSharedJumpListGeneration(
++      active_refresh_generation_,
++      SharedJumpListGeneration().load(std::memory_order_acquire));
++  if (!force_owner_refresh &&
++      MostVisitedItemsUnchanged(most_visited_pages_, urls, kMostVisitedItems)) {
+     return;
++  }
+ 
+   most_visited_pages_.clear();
+   base::FilePath profile_dir = GetCmdLineProfileDir();
+@@ -613,14 +770,74 @@ void JumpList::OnFaviconDataAvailable(
+   StartLoadingFavicon();
+ }
+ 
++void JumpList::RefreshForActiveProfile(uint64_t expected_generation) {
++  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
++  if (!profile_ || !IsSharedJumpListAllowedForCurrentProcess()) {
++    return;
++  }
++  if (!zan::ShouldRunDeferredJumpListRefresh(
++          expected_generation,
++          SharedJumpListGeneration().load(std::memory_order_acquire),
++          SharedJumpListOwnerState(), profile_->GetPath().value())) {
++    return;
++  }
++  if (update_in_progress_) {
++    pending_refresh_generation_ = expected_generation;
++    return;
++  }
++  pending_refresh_generation_ = 0;
++  active_refresh_generation_ = expected_generation;
++  timer_.Stop();
++  CancelPendingUpdate();
++  icon_urls_.clear();
++
++  if (TabRestoreServiceFactory::GetForProfile(profile_)) {
++    ProcessTabRestoreServiceNotification();
++  } else {
++    recently_closed_pages_.clear();
++  }
++  most_visited_should_update_ = true;
++  recently_closed_should_update_ = true;
++
++  scoped_refptr<history::TopSites> top_sites =
++      TopSitesFactory::GetForProfile(profile_);
++  if (top_sites) {
++    top_sites->GetMostVisitedURLs(base::BindOnce(
++        &JumpList::OnMostVisitedURLsAvailable, weak_ptr_factory_.GetWeakPtr()));
++  } else {
++    most_visited_pages_.clear();
++    StartLoadingFavicon();
++  }
++}
++
+ void JumpList::PostRunUpdate() {
+   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
+ 
+   TRACE_EVENT0("browser", "JumpList::PostRunUpdate");
+ 
+-  update_in_progress_ = true;
+-
++  if (!IsSharedJumpListAllowedForCurrentProcess()) {
++    return;
++  }
+   base::FilePath profile_dir = profile_->GetPath();
++  auto* profile_manager =
++      g_browser_process ? g_browser_process->profile_manager() : nullptr;
++  const bool has_profile_manager = profile_manager != nullptr;
++  const base::FilePath last_used_dir =
++      has_profile_manager ? profile_manager->GetLastUsedProfileDir()
++                          : base::FilePath();
++  const bool is_regular = !profile_->IsOffTheRecord() &&
++                          !profile_->IsGuestSession() &&
++                          !profile_->IsSystemProfile();
++  const uint64_t commit_generation = zan::TryClaimSharedJumpListUpdate(
++      SharedJumpListOwnerState(), profile_dir.value(), last_used_dir.value(),
++      has_profile_manager, is_regular);
++  if (commit_generation == 0) {
++    return;
++  }
++  SharedJumpListGeneration().store(commit_generation,
++                                   std::memory_order_release);
++
++  update_in_progress_ = true;
+ 
+   // Check if incognito windows (or normal windows) are disabled by policy.
+   policy::IncognitoModeAvailability incognito_availability =
+@@ -640,8 +857,8 @@ void JumpList::PostRunUpdate() {
+   // then move it into PostTaskAndReply to ensure the pointer value is obtained
+   // before std::move() is called.
+   auto run_update = base::BindOnce(
+-      &JumpList::RunUpdateJumpList, app_id_, profile_dir, most_visited_pages_,
+-      recently_closed_pages_, GetCmdLineProfileDir(),
++      &JumpList::RunUpdateJumpList, app_id_, commit_generation, profile_dir,
++      most_visited_pages_, recently_closed_pages_, GetCmdLineProfileDir(),
+       most_visited_should_update_, recently_closed_should_update_,
+       incognito_availability, incognito_type, update_transaction.get());
+ 
+@@ -684,8 +901,20 @@ void JumpList::OnRunUpdateCompletion(
+   // Otherwise, post tasks to delete the JumpListIcons and JumpListIconsOld
+   // folders as they are no longer needed. Now we have the
+   // JumpListIcons{MostVisited, RecentClosed} folders instead.
+-  if (top_sites_has_pending_notification_ ||
+-      tab_restore_has_pending_notification_) {
++  const uint64_t current_gen =
++      SharedJumpListGeneration().load(std::memory_order_acquire);
++  if (update_transaction->update_success ||
++      !zan::CanCommitSharedJumpListGeneration(active_refresh_generation_,
++                                              current_gen)) {
++    active_refresh_generation_ = 0;
++  }
++  const uint64_t deferred_gen = std::exchange(pending_refresh_generation_, 0);
++  if (zan::ShouldRunDeferredJumpListRefresh(deferred_gen, current_gen,
++                                            SharedJumpListOwnerState(),
++                                            profile_->GetPath().value())) {
++    RefreshForActiveProfile(deferred_gen);
++  } else if (top_sites_has_pending_notification_ ||
++             tab_restore_has_pending_notification_) {
+     InitializeTimerForUpdate();
+   } else {
+     base::FilePath profile_dir = profile_->GetPath();
+@@ -738,6 +967,7 @@ void JumpList::Terminate() {
+ // static
+ void JumpList::RunUpdateJumpList(
+     const std::wstring& app_id,
++    uint64_t commit_generation,
+     const base::FilePath& profile_dir,
+     const ShellLinkItemList& most_visited_pages,
+     const ShellLinkItemList& recently_closed_pages,
+@@ -749,16 +979,23 @@ void JumpList::RunUpdateJumpList(
+     UpdateTransaction* update_transaction) {
+   CHECK(update_transaction, base::NotFatalUntil::M163);
+ 
++  if (!zan::CanCommitSharedJumpListGeneration(
++          commit_generation,
++          SharedJumpListGeneration().load(std::memory_order_acquire))) {
++    return;
++  }
++
+   base::FilePath most_visited_icon_dir = GenerateJumplistIconDirName(
+       profile_dir, FILE_PATH_LITERAL("MostVisited"));
+   base::FilePath recently_closed_icon_dir = GenerateJumplistIconDirName(
+       profile_dir, FILE_PATH_LITERAL("RecentClosed"));
+ 
+   CreateNewJumpListAndNotifyOS(
+-      app_id, most_visited_icon_dir, recently_closed_icon_dir,
+-      most_visited_pages, recently_closed_pages, cmd_line_profile_dir,
+-      most_visited_should_update, recently_closed_should_update,
+-      incognito_availability, incognito_type, update_transaction);
++      app_id, commit_generation, most_visited_icon_dir,
++      recently_closed_icon_dir, most_visited_pages, recently_closed_pages,
++      cmd_line_profile_dir, most_visited_should_update,
++      recently_closed_should_update, incognito_availability, incognito_type,
++      update_transaction);
+ 
+   // Delete any obsolete icon files.
+   if (most_visited_should_update) {
+@@ -774,6 +1011,7 @@ void JumpList::RunUpdateJumpList(
+ // static
+ void JumpList::CreateNewJumpListAndNotifyOS(
+     const std::wstring& app_id,
++    uint64_t commit_generation,
+     const base::FilePath& most_visited_icon_dir,
+     const base::FilePath& recently_closed_icon_dir,
+     const ShellLinkItemList& most_visited_pages,
+@@ -786,7 +1024,17 @@ void JumpList::CreateNewJumpListAndNotifyOS(
+     UpdateTransaction* update_transaction) {
+   CHECK(update_transaction, base::NotFatalUntil::M163);
+ 
++  if (!zan::CanCommitSharedJumpListGeneration(
++          commit_generation,
++          SharedJumpListGeneration().load(std::memory_order_acquire))) {
++    return;
++  }
++
+   JumpListUpdater jumplist_updater(app_id);
++  const base::FilePath launcher_path = ResolveJumpListApplicationPath();
++  if (!launcher_path.empty()) {
++    jumplist_updater.set_application_path(launcher_path);
++  }
+ 
+   base::ElapsedTimer begin_update_timer;
+ 
+@@ -869,6 +1117,12 @@ void JumpList::CreateNewJumpListAndNotifyOS(
+ 
+   base::ElapsedTimer commit_update_timer;
+ 
++  if (!zan::CanCommitSharedJumpListGeneration(
++          commit_generation,
++          SharedJumpListGeneration().load(std::memory_order_acquire))) {
++    return;
++  }
++
+   // Commit this transaction and send the updated JumpList to Windows.
+   bool commit_success = jumplist_updater.CommitUpdate();
+ 
+diff --git a/chrome/browser/win/jumplist.h b/chrome/browser/win/jumplist.h
+index 7742945e0a88cc454f8f9a2fbec36509c495545e..b0ef10fa31ed75806b96ececafd5b911889e948f 100644
+--- a/chrome/browser/win/jumplist.h
++++ b/chrome/browser/win/jumplist.h
+@@ -6,6 +6,7 @@
+ #define CHROME_BROWSER_WIN_JUMPLIST_H_
+ 
+ #include <stddef.h>
++#include <stdint.h>
+ 
+ #include <list>
+ #include <memory>
+@@ -97,6 +98,12 @@ class JumpList : public sessions::TabRestoreServiceObserver,
+   // Returns true if the custom JumpList is enabled.
+   static bool Enabled();
+ 
++  // Notifies the shared-AUMID JumpList coordinator when the active foreground
++  // browser or Route D profile changes.
++  static void NotifyActiveProfileChanged(uintptr_t host_token,
++                                         Profile* profile,
++                                         bool is_host_activation);
++
+   // KeyedService:
+   void Shutdown() override;
+ 
+@@ -216,6 +223,7 @@ class JumpList : public sessions::TabRestoreServiceObserver,
+   // Posts tasks to update the JumpList and delete any obsolete JumpList related
+   // folders.
+   void PostRunUpdate();
++  void RefreshForActiveProfile(uint64_t expected_generation);
+ 
+   // Handles the completion of an update by incorporating its results in
+   // |update_transaction| back into this instance. Additionally, a new update is
+@@ -238,6 +246,7 @@ class JumpList : public sessions::TabRestoreServiceObserver,
+   // JumpList being left as-is.
+   static void RunUpdateJumpList(
+       const std::wstring& app_id,
++      uint64_t commit_generation,
+       const base::FilePath& profile_dir,
+       const ShellLinkItemList& most_visited_pages,
+       const ShellLinkItemList& recently_closed_pages,
+@@ -252,6 +261,7 @@ class JumpList : public sessions::TabRestoreServiceObserver,
+   // and notifies the OS.
+   static void CreateNewJumpListAndNotifyOS(
+       const std::wstring& app_id,
++      uint64_t commit_generation,
+       const base::FilePath& most_visited_icon_dir,
+       const base::FilePath& recently_closed_icon_dir,
+       const ShellLinkItemList& most_visited_pages,
+@@ -339,6 +349,8 @@ class JumpList : public sessions::TabRestoreServiceObserver,
+   // A flag indicating if there's a JumpList update task already posted or
+   // currently running.
+   bool update_in_progress_ = false;
++  uint64_t pending_refresh_generation_ = 0;
++  uint64_t active_refresh_generation_ = 0;
+ 
+   // A flag indicating if a session has at least one tab closed.
+   bool has_tab_closed_ = false;
+diff --git a/chrome/browser/win/jumplist_updater.cc b/chrome/browser/win/jumplist_updater.cc
+index 76ef7c140cc13c16ff5f877b22a84f29dcc55326..6381d781202c9c25c40da69b763c37642a9926a6 100644
+--- a/chrome/browser/win/jumplist_updater.cc
++++ b/chrome/browser/win/jumplist_updater.cc
+@@ -164,10 +164,13 @@ bool JumpListUpdater::AddTasks(const ShellLinkItemList& link_items) {
+   if (!destination_list_.Get())
+     return false;
+ 
+-  // Retrieve the absolute path to "chrome.exe".
+-  base::FilePath application_path;
+-  if (!base::PathService::Get(base::FILE_EXE, &application_path))
++  // Use caller-supplied launcher path when set; otherwise fall back to
++  // FILE_EXE so non-browser callers (e.g. PWA shortcuts) remain unchanged.
++  base::FilePath application_path = application_path_;
++  if (application_path.empty() &&
++      !base::PathService::Get(base::FILE_EXE, &application_path)) {
+     return false;
++  }
+ 
+   // Create an EnumerableObjectCollection object to be added items of the
+   // "Task" category.
+@@ -214,10 +217,13 @@ bool JumpListUpdater::AddCustomCategory(const std::u16string& category_name,
+   if (!destination_list_.Get())
+     return false;
+ 
+-  // Retrieve the absolute path to "chrome.exe".
+-  base::FilePath application_path;
+-  if (!base::PathService::Get(base::FILE_EXE, &application_path))
++  // Use caller-supplied launcher path when set; otherwise fall back to
++  // FILE_EXE so non-browser callers (e.g. PWA shortcuts) remain unchanged.
++  base::FilePath application_path = application_path_;
++  if (application_path.empty() &&
++      !base::PathService::Get(base::FILE_EXE, &application_path)) {
+     return false;
++  }
+ 
+   // Exit this function when the given vector does not contain any items
+   // because an ICustomDestinationList::AppendCategory() call fails in this
+diff --git a/chrome/browser/win/jumplist_updater.h b/chrome/browser/win/jumplist_updater.h
+index b3e9095cbbab467055a03effd9ca721de9243215..41036f4cf3e9d2bb85e5d003f258dd192e5c9aaa 100644
+--- a/chrome/browser/win/jumplist_updater.h
++++ b/chrome/browser/win/jumplist_updater.h
+@@ -112,6 +112,12 @@ class JumpListUpdater {
+   // in JumpLists. The setting is retrieved in BeginUpdate().
+   size_t user_max_items() const { return user_max_items_; }
+ 
++  // Optional executable override (e.g. ZanLauncher.exe for browser JumpList;
++  // empty keeps default FILE_EXE so PWA shortcuts remain unaffected).
++  void set_application_path(const base::FilePath& path) {
++    application_path_ = path;
++  }
++
+   // Starts a transaction that updates the JumpList of this application.
+   // This must be called prior to updating the JumpList. If this function
+   // returns false, this instance should not be used.
+@@ -139,6 +145,9 @@ class JumpListUpdater {
+   // The app ID.
+   std::wstring app_user_model_id_;
+ 
++  // Optional override for IShellLink::SetPath; empty uses FILE_EXE.
++  base::FilePath application_path_;
++
+   // Windows API interface used to modify JumpLists.
+   Microsoft::WRL::ComPtr<ICustomDestinationList> destination_list_;
+ 

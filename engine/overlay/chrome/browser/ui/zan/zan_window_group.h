@@ -163,6 +163,7 @@ class ZanWindowGroupManager : public BrowserCollectionObserver,
                                   Profile* active_profile);
 
   // BrowserCollectionObserver:
+  void OnBrowserActivated(BrowserWindowInterface* browser) override;
   void OnBrowserClosed(BrowserWindowInterface* browser) override;
 
   // ProfileManagerObserver:
@@ -191,6 +192,15 @@ class ZanWindowGroupManager : public BrowserCollectionObserver,
                           ProfileAttributesStorage::Observer>
       profile_storage_observation_{this};
 };
+
+// Ensures that if |host| owns a Route D window group, its active visible
+// profile is switched to |profile|. Returns true when no group exists for
+// |host|, when |profile| is already active, or when ShowProfile() succeeds.
+bool EnsureWindowGroupActiveProfile(BrowserWindowInterface* host,
+                                    Profile* profile);
+bool IsJumpListNewTabTargetReady(BrowserWindowInterface* host,
+                                 BrowserWindowInterface* target,
+                                 Profile* profile);
 
 }  // namespace zan
 

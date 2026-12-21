@@ -69,6 +69,13 @@ source_set("zan_switches") {
   ]
 }
 
+source_set("zan_win_policies") {
+  public = [
+    "zan_win_identity_policy.h",
+    "zan_win_jumplist_policy.h",
+  ]
+}
+
 source_set("zan_hooks") {
   public = [
     "zan_compact_header_policy.h",
@@ -87,7 +94,6 @@ source_set("zan_hooks") {
     "zan_space_theme_policy.h",
     "zan_split_drag_policy.h",
     "zan_tab_undo_policy.h",
-    "zan_win_identity_policy.h",
     "zan_win_layout_policy.h",
     "zan_window_backdrop.h",
     "zan_window_backdrop_policy.h",
@@ -111,6 +117,7 @@ source_set("zan_hooks") {
     # browser_frame_view_win.cc reaches ZanBarCardCutout through this target.
     ":zan_inset_corners",
     ":zan_switches",
+    ":zan_win_policies",
     "//base",
     "//content/public/browser",
   ]
@@ -536,6 +543,7 @@ source_set("zan") {
       "zan_window_group_win.cc",
     ]
     deps += [
+      "//chrome/browser/win:jumplist",
       "//gpu/command_buffer/client",
       "//gpu/command_buffer/common",
       "//gpu/config",

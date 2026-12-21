@@ -38,6 +38,10 @@
 #include "ui/views/view_utils.h"
 #include "ui/views/widget/widget.h"
 
+#if BUILDFLAG(IS_WIN)
+#include "chrome/browser/win/jumplist.h"
+#endif
+
 namespace zan {
 
 namespace {
@@ -1023,6 +1027,81 @@ void ZanWindowGroupManager::NotifyActiveProfileChanged(
     BrowserWindowInterface* host,
     Profile* active_profile) {
   active_profile_changed_callbacks_.Notify(host, active_profile);
+#if BUILDFLAG(IS_WIN)
+  JumpList::NotifyActiveProfileChanged(reinterpret_cast<uintptr_t>(host),
+                                       active_profile,
+                                       /*is_host_activation=*/false);
+#endif
+}
+
+void ZanWindowGroupManager::OnBrowserActivated(
+    BrowserWindowInterface* browser) {
+#if BUILDFLAG(IS_WIN)
+  if (!browser) {
+    return;
+  }
+  const auto type = browser->GetType();
+  if (type != BrowserWindowInterface::Type::TYPE_NORMAL &&
+      type != BrowserWindowInterface::Type::TYPE_POPUP) {
+    return;
+  }
+  const BrowserWindowInterface* host_const = GetHostForMemberBrowser(browser);
+  BrowserWindowInterface* host =
+      host_const ? const_cast<BrowserWindowInterface*>(host_const) : browser;
+  Profile* effective_profile = browser->GetProfile();
+  if (ZanWindowGroup* group = GetGroupForHost(host)) {
+    if (group->active_profile()) {
+      effective_profile = group->active_profile();
+    }
+  }
+  JumpList::NotifyActiveProfileChanged(reinterpret_cast<uintptr_t>(host),
+                                       effective_profile,
+                                       /*is_host_activation=*/true);
+#else
+  (void)browser;
+#endif
+}
+
+bool EnsureWindowGroupActiveProfile(BrowserWindowInterface* host,
+                                    Profile* profile) {
+  if (!host || !profile) {
+    return false;
+  }
+  auto* mgr = ZanWindowGroupManager::GetInstance();
+  ZanWindowGroup* group = mgr ? mgr->GetGroupForHost(host) : nullptr;
+  if (!group) {
+    return true;
+  }
+  if (group->active_profile() == profile) {
+    return true;
+  }
+  return group->ShowProfile(profile, GURL());
+}
+
+bool IsJumpListNewTabTargetReady(BrowserWindowInterface* host,
+                                 BrowserWindowInterface* target,
+                                 Profile* profile) {
+  if (!host || !target || !profile || host->IsDeleteScheduled() ||
+      target->IsDeleteScheduled() || IsProfileDeletionInFlight(profile) ||
+      !host->GetWindow() || !host->GetWindow()->IsVisible()) {
+    return false;
+  }
+  auto* mgr = ZanWindowGroupManager::GetInstance();
+  ZanWindowGroup* group = mgr ? mgr->GetGroupForHost(host) : nullptr;
+  if (!group) {
+    return host == target && target->GetProfile() == profile;
+  }
+  if (group->active_profile() != profile) {
+    return false;
+  }
+  if (target == host) {
+    return host->GetProfile() == profile && !group->active_member();
+  }
+  if (group->active_member() != target) {
+    return false;
+  }
+  views::Widget* widget = group->GetActiveMemberWidget();
+  return widget && !widget->IsClosed() && widget->IsVisible();
 }
 
 void ZanWindowGroupManager::OnBrowserClosed(BrowserWindowInterface* browser) {

@@ -1064,4 +1064,20 @@ bool IsEmptyNtpMountedForView(const void* multi_contents_view_key) {
          EmptyNtpMountedViews().contains(multi_contents_view_key);
 }
 
+bool TryHandleJumpListNewTabShortcut(const BrowserWindowInterface* browser) {
+  if (!browser || !IsShellEnabled() || g_bypass_depth > 0) {
+    return false;
+  }
+  const BrowserWindowInterface* target = GetHostForMemberBrowser(browser);
+  if (!target) {
+    target = browser;
+  }
+  auto it = ShortcutHandlerMap().find(target);
+  if (it == ShortcutHandlerMap().end() || !it->second.handler) {
+    return false;
+  }
+  ShortcutHandler handler = it->second.handler;
+  return handler.Run("new_tab");
+}
+
 }  // namespace zan
