@@ -1856,7 +1856,7 @@ bool ZanInvarSidebar::Init() {
   constexpr char kKind[] = "sidebar";
   // A Windows DLL that can fall back to opaque and say so gets a transparent
   // card with antialiased corners; any other keeps the opaque one.
-  composed_ = false;
+  composed_.reset();
 #if BUILDFLAG(IS_WIN)
   composited_corners_ = loader->HasCompositedSidebarSupport();
 #else
@@ -1873,7 +1873,7 @@ bool ZanInvarSidebar::Init() {
         return id;
       }
       composited_corners_ = false;
-      composed_ = false;
+      composed_.reset();
     }
 #if BUILDFLAG(IS_MAC)
     constexpr int kSidebarClearBg = 1;
@@ -2267,7 +2267,7 @@ void ZanInvarSidebar::OnHostBoundsChanged() {
     SyncInvarNativeViewBoundsPlatform(host_view_, native_view,
                                       flyout_top_corner_radius_dip_,
                                       flyout_bottom_corner_radius_dip_,
-                                      FlyoutActive(), composed_);
+                                      FlyoutActive(), composed_.value_or(false));
 #if BUILDFLAG(IS_MAC)
     if (weak && attached_to_host_view_) {
       const int radius = FlyoutActive()
@@ -2373,7 +2373,7 @@ void ZanInvarSidebar::OnComposed(bool composed) {
     SyncInvarNativeViewBoundsPlatform(host_view_, native_view,
                                       flyout_top_corner_radius_dip_,
                                       flyout_bottom_corner_radius_dip_,
-                                      FlyoutActive(), composed_);
+                                      FlyoutActive(), composed);
     if (weak) {
       in_composed_ = prev_in_composed;
     }
@@ -7742,7 +7742,8 @@ base::DictValue ZanInvarSidebar::BuildSnapshot() const {
   snap.Set("isOffTheRecord", is_off_the_record);
 #if BUILDFLAG(IS_WIN)
   snap.Set("windowTranslucent",
-           composed_ && IsWindowBackdropTranslucent(browser_));
+           composited_corners_ && composed_.value_or(true) &&
+               IsWindowBackdropTranslucent(browser_));
 #else
   snap.Set("windowTranslucent", IsWindowBackdropTranslucent(browser_));
 #endif
@@ -8281,7 +8282,7 @@ void ZanInvarSidebar::DetachSurface() {
     surface_id_ = -1;
   }
   composited_corners_ = false;
-  composed_ = false;
+  composed_.reset();
 }
 
 void ZanInvarSidebar::SyncPinnedUrlForTab(TabStripModel* model, int index) {

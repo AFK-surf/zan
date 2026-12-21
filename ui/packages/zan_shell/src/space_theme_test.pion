@@ -481,6 +481,20 @@ test "windowTranslucent: docked sidebar/NTP/TopToolbar stay clear, flyout and Pr
       false
     }
     lg::set_dark(Some(false))
+    for initial in [true, false] {
+      let win = SidebarStore::new(7398, fn(_, _) { () }, fn(_, _, _, _) { () })
+      let first = ui::Tester::tree(fn(root) { build_sidebar_view(root, win) },
+        w=240.0, h=720.0, platform=3, theme=lg::ui_theme)
+      win.apply_snapshot(parse_snapshot_json(mk_snap(true, "pinned", false)))
+      for composed in [initial, !initial, initial] {
+        let hook = ui::on_before_frame(fn() { win.composed.set(Some(composed)) })
+        first.frame()
+        ui::remove_before_frame(hook)
+        debug_assert(has_opaque_bg(first, 240.0, 720.0) == !composed,
+          "Windows ground follows this frame's composition before another snapshot")
+      }
+      first.dispose()
+    }
     let frames : Array[String] = []
     let store = SidebarStore::new(7399, fn(m, payload) {
       if m == "setFrameColor" { frames.push(payload) }

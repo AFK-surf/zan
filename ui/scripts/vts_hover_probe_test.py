@@ -780,6 +780,21 @@ int Run() {
     return probe
 
 
+def sidebar_backdrop_probe(src: str) -> str:
+    statement = upto(src, '#if BUILDFLAG(IS_WIN)\n  snap.Set("windowTranslucent",', '#else')
+    return r'''
+  bool Translucent(bool browser_) const {
+    struct Snapshot {
+      bool value = false;
+      void Set(const char*, bool v) { value = v; }
+    } snap;
+    auto IsWindowBackdropTranslucent = [](bool enabled) { return enabled; };
+''' + statement + r'''#endif
+    return snap.value;
+  }
+'''
+
+
 def make_sidebar_attach_fallback_probe() -> str:
     """Compile production `ZanInvarSidebar::Init`'s attach step from `zan_invar_sidebar.cc` against a mock loader:
       1) a DLL with both composited exports attaches transparent once;
@@ -794,6 +809,7 @@ def make_sidebar_attach_fallback_probe() -> str:
 #include <cassert>
 #include <cstdint>
 #include <cstdio>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -844,7 +860,7 @@ struct ZanToastWidget {
 struct ZanInvarSidebar {
   int32_t surface_id_ = -1;
   bool composited_corners_ = false;
-  bool composed_ = true;
+  std::optional<bool> composed_ = true;
   static const ZanInvarHostVtable& GetHostVtable() {
     static ZanInvarHostVtable vt;
     return vt;
@@ -853,6 +869,7 @@ struct ZanInvarSidebar {
   void Attach(MockLoader* loader) {
 ''' + body + r'''
   }
+''' + sidebar_backdrop_probe(src) + r'''
 };
 
 static ZanInvarSidebar Run(MockLoader& loader) {
@@ -868,11 +885,13 @@ int Run() {
     MockLoader l{.support = true, .composited_rc = 7, .plain_rcs = {5}};
     auto s = Run(l);
     assert(s.surface_id_ == 7 && s.composited_corners_ && !s.composed_ && l.calls == V{"composited"});
+    assert(s.Translucent(true) && !s.Translucent(false));
   }
   {  // 2) transparent attach fails: opaque at once, nothing reclaimed, main's region
     MockLoader l{.support = true, .composited_rc = -1, .plain_rcs = {5}, .reclaims = 1};
     auto s = Run(l);
     assert(s.surface_id_ == 5 && !s.composited_corners_ && !s.composed_);
+    assert(!s.Translucent(true));
     assert((l.calls == V{"composited", "opaque"}));
   }
   {  // 3) both fail: reclaim, then opaque again, never transparent again
@@ -885,6 +904,7 @@ int Run() {
     MockLoader l{.support = false, .composited_rc = 7, .plain_rcs = {4}};
     auto s = Run(l);
     assert(s.surface_id_ == 4 && !s.composited_corners_ && l.calls == V{"opaque"});
+    assert(!s.Translucent(true));
   }
   std::puts("SIDEBAR_ATTACH_FALLBACK_OK");
   return 0;
@@ -3806,7 +3826,7 @@ struct ZanInvarSidebar {
   views::NativeViewHost* host_view_ = nullptr;
   int32_t surface_id_ = 1;
   bool composited_corners_ = true;
-  bool composed_ = false;
+  std::optional<bool> composed_;
   bool in_composed_ = false;
   bool attached_to_host_view_ = true;
   bool in_flyout_present_now_ = false;
@@ -3832,6 +3852,7 @@ struct ZanInvarSidebar {
   }
   void OnHostBoundsChanged();
   void OnComposed(bool composed);
+''' + sidebar_backdrop_probe(sidebar_src) + r'''
 };
 
 bool IsInvarUiEnabled() { return true; }
@@ -3913,6 +3934,17 @@ int Run() {
   auto* loader = ZanInvarLoader::Get();
   loader->view = child;
 
+  {
+    ZanInvarSidebar first;
+    assert(first.Translucent(true));
+    first.OnComposed(false);
+    assert(!first.Translucent(true));
+    first.OnComposed(true);
+    assert(first.Translucent(true) && !first.Translucent(false));
+    first.OnComposed(false);
+    assert(!first.Translucent(true));
+  }
+
   auto sidebar = std::make_unique<ZanInvarSidebar>();
   sidebar->shell_view_ = &shell;
   sidebar->host_view_ = &host;
@@ -3976,7 +4008,7 @@ int Run() {
   };
   sidebar->OnHostBoundsChanged();
   assert(loader->present_now_calls == 2);
-  assert(sidebar->composed_);
+  assert(sidebar->composed_ == true);
   assert(g_wins[child].visible);
   assert(ChildFlyoutRegions()[reinterpret_cast<uintptr_t>(child)].coverage == true);
   assert((g_events == std::vector<std::string>{"set_bounds", "present_now", "show"}));
