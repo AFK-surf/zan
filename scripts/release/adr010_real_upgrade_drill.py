@@ -27,7 +27,7 @@ import socket, sqlite3, struct, subprocess, sys, tempfile, threading, time
 import urllib.parse, urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT / "ui" / "scripts" / "real_browser") not in sys.path:
@@ -538,20 +538,50 @@ def _valid_key_ids(raw: Any) -> list[str] | None:
     return raw
 
 
-def watermark_revocation_only_change(before: dict[str, Any], after: dict[str, Any], allowed_ids: list[str] | tuple[str, ...] = ()) -> bool:
-    """The one watermark write v0.5.15 machine-apply may make before refusing: persisting root-authorized key
-    revocations (machine_verify_release / check_manifest_policy). High-water version/time must stay put, the list must
-    grow, and every new ID must be one the verified live manifest itself revokes."""
-    if before == after or after.get("state") != "valid" or before.get("state") not in ("missing", "valid"):
-        return False
-    b, a = before.get("parsed") or {}, after.get("parsed") or {}
-    if set(a) - {"highWaterVersion", "highWaterPublishedAt", "revokedKeyIds"}:
-        return False
-    rb, ra, allowed = _valid_key_ids(b.get("revokedKeyIds")), _valid_key_ids(a.get("revokedKeyIds")), _valid_key_ids(list(allowed_ids))
-    if rb is None or ra is None or allowed is None:
-        return False
-    return (a.get("highWaterVersion", "") == b.get("highWaterVersion", "") and a.get("highWaterPublishedAt", "") == b.get("highWaterPublishedAt", "")
-            and set(rb) < set(ra) and (set(ra) - set(rb)) <= set(allowed))
+def read_verified_check_revocations(updater_profile: Path) -> list[str]:
+    """Root-authorized key revocations the real updater persisted to updates/state.json after Ed25519-verifying the live
+    manifest (update_workflow.pion verified_release_for_update). Missing/null revokedKeyIds means none; anything else
+    that is not a clean list of non-empty, unpadded strings fails."""
+    path = updater_profile / "updates" / "state.json"
+    try:
+        state = json.loads(path.read_bytes().decode("utf-8").lstrip("\ufeff"))
+    except (OSError, UnicodeDecodeError, ValueError) as exc:
+        raise ValueError(f"updater state {path}: {exc}") from exc
+    if not isinstance(state, dict):
+        raise ValueError(f"updater state {path} is not a JSON object")
+    if (ids := _valid_key_ids(state.get("revokedKeyIds"))) is None:
+        raise ValueError(f"updater state {path} has invalid revokedKeyIds: {state.get('revokedKeyIds')!r}")
+    return ids
+
+
+def refusal_watermark_error(before: dict[str, Any], after: dict[str, Any], verified_ids: list[str] | tuple[str, ...]) -> str:
+    """'' when the watermark is exactly what v0.5.15 machine_verify_release leaves before machine-apply refuses: it
+    computes sorted(old ∪ verified) (manifest.pion check_manifest_policy) and rewrites the watermark iff that array
+    differs from the old one, never moving high water. A corrupt baseline or invalid baseline revokedKeyIds fails."""
+    verified = _valid_key_ids(list(verified_ids)) if isinstance(verified_ids, (list, tuple)) else None
+    if verified is None:
+        return f"invalid verified revocations: {verified_ids!r}"
+    b = before.get("parsed") or {}
+    rb = _valid_key_ids(b.get("revokedKeyIds")) if before.get("state") in ("missing", "valid") else None
+    hv, hp = b.get("highWaterVersion"), b.get("highWaterPublishedAt")
+    # machine_state.pion parse_machine_watermark: version and time come as a pair, and no high water needs revocations.
+    if rb is None or (before.get("state") == "valid" and (set(b) - {"highWaterVersion", "highWaterPublishedAt", "revokedKeyIds"}
+                                                          or bool(hv) != bool(hp) or (not hv and not rb))):
+        return f"invalid baseline watermark state={before.get('state')!r} parsed={before.get('parsed')!r}"
+    expected = sorted(set(rb) | set(verified))
+    if rb == expected:
+        return "" if before == after else "watermark changed by refused apply"
+    if before == after:
+        return f"refused apply did not persist verified revocations {expected}"
+    a = after.get("parsed") or {}
+    errs = [e for e in (
+        f"watermark state={after.get('state')!r} after revocation write" if after.get("state") != "valid" else "",
+        f"unexpected watermark keys {sorted(set(a) - {'highWaterVersion', 'highWaterPublishedAt', 'revokedKeyIds'})}"
+        if set(a) - {"highWaterVersion", "highWaterPublishedAt", "revokedKeyIds"} else "",
+        "watermark high water moved" if any(a.get(k, "") != b.get(k, "") for k in ("highWaterVersion", "highWaterPublishedAt")) else "",
+        f"watermark revokedKeyIds={a.get('revokedKeyIds')!r}, want {expected}" if a.get("revokedKeyIds") != expected else "",
+    ) if e]
+    return "; ".join(errs)
 
 
 def diff_install_trees(before: dict[str, str], after: dict[str, str]) -> list[str]:
@@ -569,14 +599,14 @@ def evaluate_busy_refusal(
     tree_diff = diff_install_trees(before.get("tree", {}), after.get("tree", {}))
     reg_diff = sorted(k for k in set(before.get("registry", {})) | set(after.get("registry", {})) if before.get("registry", {}).get(k) != after.get("registry", {}).get(k))
     wm_b, wm_a = before.get("watermark", {}), after.get("watermark", {})
-    wm_revocation = watermark_revocation_only_change(wm_b, wm_a, allowed_revocations)
-    wm_changed = wm_b != wm_a and not wm_revocation
+    wm_err = refusal_watermark_error(wm_b, wm_a, allowed_revocations)
+    wm_revocation = wm_b != wm_a and not wm_err
     errors = [e for e in (
         f"busy machine-apply exited {exit_code}, want {MACHINE_BUSY_EXIT}" if exit_code != MACHINE_BUSY_EXIT else "",
         "empty install tree snapshot" if not before.get("tree") else "",
         f"install tree changed by refused apply: {tree_diff[:20]}" if tree_diff else "",
         f"HKLM registration changed by refused apply: {reg_diff}" if reg_diff else "",
-        f"watermark changed by refused apply: {wm_b.get('state')}/{wm_b.get('sha256')} -> {wm_a.get('state')}/{wm_a.get('sha256')}" if wm_changed else "",
+        f"{wm_err}: {wm_b.get('state')}/{wm_b.get('sha256')} -> {wm_a.get('state')}/{wm_a.get('sha256')}" if wm_err else "",
         f"Application version after refusal={after.get('bundleVersion')!r}, want {base_version!r}" if after.get("bundleVersion") != base_version else "",
         f".zan-installed version after refusal={after.get('markerVersion')!r}, want {base_version!r}" if after.get("markerVersion") != base_version else "",
         f"HKLM DisplayVersion after refusal={after.get('registry', {}).get('DisplayVersion')!r}, want {base_version!r}" if after.get("registry", {}).get("DisplayVersion") != base_version else "",
@@ -586,8 +616,30 @@ def evaluate_busy_refusal(
     return {
         "ok": not errors, "busyRefusalExitCode": exit_code, "treeEntries": len(after.get("tree", {})),
         "treeDiff": tree_diff[:50], "registryDiff": reg_diff, "watermarkBefore": {k: wm_b.get(k) for k in ("state", "sha256")},
-        "watermarkAfter": {k: wm_a.get(k) for k in ("state", "sha256")}, "watermarkRevocationOnlyChange": wm_revocation, "errors": errors,
+        "watermarkAfter": {k: wm_a.get(k) for k in ("state", "sha256")}, "watermarkRevocationOnlyChange": wm_revocation,
+        "verifiedRevocations": list(allowed_revocations) if isinstance(allowed_revocations, (list, tuple)) else allowed_revocations, "errors": errors,
     }
+
+
+def evaluate_busy_refusal_for_updater_profile(
+    exit_code: int, before: dict[str, Any], after: dict[str, Any], base_version: str, updater_profile: Path,
+) -> dict[str, Any]:
+    """The drill's busy-refusal check: the revocation exception trusts only what the real updater verified and persisted
+    to the explicit check's updates/state.json, never the drill's own unverified preflight fetch of latest.json."""
+    return evaluate_busy_refusal(exit_code, before, after, base_version, allowed_revocations=read_verified_check_revocations(updater_profile))
+
+
+def run_busy_refusal_step(
+    apply_cmd: list[str], base_version: str, updater_profile: Path, *,
+    snapshot_fn: Callable[[], dict[str, Any]], run_fn: Callable[[list[str]], subprocess.CompletedProcess],
+) -> tuple[dict[str, Any], subprocess.CompletedProcess]:
+    """Snapshot -> machine-apply while the base browser is alive -> snapshot -> check against the verified state.json."""
+    before = snapshot_fn()
+    t_busy = time.monotonic()
+    busy = run_fn(apply_cmd)
+    seconds = round(time.monotonic() - t_busy, 2)
+    chk = evaluate_busy_refusal_for_updater_profile(busy.returncode, before, snapshot_fn(), base_version, updater_profile)
+    return {**chk, "seconds": seconds, "stderr": (busy.stderr or "").strip()[-400:]}, busy
 
 
 def snapshot_install_tree(root: Path) -> dict[str, str]:
@@ -1830,12 +1882,9 @@ def run_drill(args: argparse.Namespace) -> dict[str, Any]:
         _req(offer["ok"], f"Path 2: staged machine offer invalid: {offer['errors']} pending={pending} status={status}")
         apply_cmd = [str(updater), "machine-apply", "--envelope", offer["envelopePath"], offer["applyFlag"], offer["stagedPath"]]
 
-        before = snapshot_machine_state(install_root, updater_data, _win_read_machine_registry())
-        t_busy = time.monotonic()
-        busy = subprocess.run(apply_cmd, capture_output=True, text=True, timeout=300)
-        busy_s = round(time.monotonic() - t_busy, 2)
-        busy_chk = evaluate_busy_refusal(busy.returncode, before, snapshot_machine_state(install_root, updater_data, _win_read_machine_registry()), base_ver,
-                                         allowed_revocations=preflight.get("revokedKeyIds") or [])
+        busy_chk, busy = run_busy_refusal_step(
+            apply_cmd, base_ver, updater_profile, snapshot_fn=lambda: snapshot_machine_state(install_root, updater_data, _win_read_machine_registry()),
+            run_fn=lambda cmd: subprocess.run(cmd, capture_output=True, text=True, timeout=300))
         _req(busy_chk["ok"], f"Path 2: busy machine-apply refusal failed: {busy_chk['errors']} stderr={busy.stderr.strip()!r}")
         live_product = sess.cdp.call("Browser.getVersion").get("product", "")  # browser survived the refused apply
         _graceful_close_browser(sess, profile)
@@ -1851,7 +1900,7 @@ def run_drill(args: argparse.Namespace) -> dict[str, Any]:
         _req(wm == target_ver, f"Path 2: watermark.json highWaterVersion={wm!r}, want {target_ver!r}")
         return {
             "updaterProfile": str(updater_profile), "checkExitCode": chk.returncode, "checkSeconds": check_s, "pending": pending, "statusBeforeApply": status, "offer": offer,
-            "busyRefusal": {**busy_chk, "seconds": busy_s, "stderr": busy.stderr.strip()[-400:], "liveBrowserProductAfterRefusal": live_product},
+            "busyRefusal": {**busy_chk, "liveBrowserProductAfterRefusal": live_product},
             "applyExitCode": done.returncode, "applySeconds": apply_s, "rootResidue": residue, "watermarkVersion": wm,
         }
 
