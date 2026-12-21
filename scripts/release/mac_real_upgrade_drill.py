@@ -367,18 +367,28 @@ def _close_browser_clean(
     proc: subprocess.Popen[bytes], cdp: CdpClient, bpid: int, app_path: Path, tracked_procs: list[subprocess.Popen[Any]], *, wait_residual: bool = True
 ) -> int:
     try:
+        cdp.call("Browser.close")
+    except Exception:
+        pass
+    try:
         cdp.close()
     except Exception:
         pass
-    if bpid == proc.pid or _pid_in_bundle(bpid, app_path):
-        try:
-            os.kill(bpid, signal.SIGTERM)
-        except ProcessLookupError:
-            pass
-    rc = proc.wait(timeout=15.0)
+    sent_sigterm = False
+    try:
+        rc = proc.wait(timeout=8.0)
+    except subprocess.TimeoutExpired:
+        if bpid == proc.pid or _pid_in_bundle(bpid, app_path):
+            try:
+                os.kill(bpid, signal.SIGTERM)
+                sent_sigterm = True
+            except ProcessLookupError:
+                pass
+        rc = proc.wait(timeout=10.0)
     if proc in tracked_procs:
         tracked_procs.remove(proc)
-    _req(is_clean_sigterm_exit(rc), f"Chromium exited abnormally after SIGTERM: rc={rc}")
+    ok = is_clean_sigterm_exit(rc) if sent_sigterm else (rc == 0)
+    _req(ok, f"Chromium exited abnormally after Browser.close/SIGTERM (sent_sigterm={sent_sigterm}): rc={rc}")
     if wait_residual:
         _req(not (rem := _wait_no_bundle_pids(app_path, timeout_s=10.0)), f"Residual processes remained after closing browser: {rem}")
     return rc
