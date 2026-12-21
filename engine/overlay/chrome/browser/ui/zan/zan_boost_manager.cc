@@ -8,6 +8,7 @@
 #include "base/functional/bind.h"
 #include "base/functional/callback_helpers.h"
 #include "base/location.h"
+#include "base/no_destructor.h"
 #include "base/strings/string_number_conversions.h"
 #include "base/strings/string_util.h"
 #include "base/strings/utf_string_conversions.h"
@@ -28,6 +29,16 @@ namespace {
 
 constexpr base::TimeDelta kZapPollInterval = base::Milliseconds(100);
 
+ZapEpochMap& SharedZapEpochs() {
+  static base::NoDestructor<ZapEpochMap> epochs;
+  return *epochs;
+}
+
+std::vector<ZanBoostManager*>& ActiveBoostManagers() {
+  static base::NoDestructor<std::vector<ZanBoostManager*>> managers;
+  return *managers;
+}
+
 std::string HostForWebContents(content::WebContents* wc) {
   if (!wc) return {};
   content::RenderFrameHost* rfh = wc->GetPrimaryMainFrame();
@@ -47,10 +58,12 @@ std::optional<int> ReadInt(const base::DictValue& d, const char* k) {
 base::DictValue BoostConfigToDict(const BoostConfig& c, bool include_css) {
   base::DictValue d;
   d.Set("host", c.host);
+  d.Set("name", c.name);
   d.Set("enabled", c.enabled);
   d.Set("colorHex", c.color_hex);
   d.Set("colorContrast", c.color_contrast);
   d.Set("colorLightness", c.color_lightness);
+  d.Set("colorSaturation", c.color_saturation);
   d.Set("invert", c.invert);
   d.Set("fontFamily", c.font_family);
   d.Set("fontSizePct", c.font_size_pct);
@@ -67,10 +80,12 @@ BoostConfig BoostConfigFromDict(const base::DictValue& d,
                                 const BoostConfig* base = nullptr) {
   BoostConfig c = base ? *base : BoostConfig{};
   if (auto* v = d.FindString("host")) c.host = *v;
+  if (auto* v = d.FindString("name")) c.name = *v;
   if (auto v = d.FindBool("enabled")) c.enabled = *v;
   if (auto* v = d.FindString("colorHex")) c.color_hex = *v;
   if (auto v = ReadInt(d, "colorContrast")) c.color_contrast = *v;
   if (auto v = ReadInt(d, "colorLightness")) c.color_lightness = *v;
+  if (auto v = ReadInt(d, "colorSaturation")) c.color_saturation = *v;
   if (auto v = d.FindBool("invert")) c.invert = *v;
   if (auto* v = d.FindString("fontFamily")) c.font_family = *v;
   if (auto v = ReadInt(d, "fontSizePct")) c.font_size_pct = *v;
@@ -94,6 +109,25 @@ base::DictValue MakeBoostPatch(const char* op_name, base::ListValue items) {
   return patch;
 }
 
+std::vector<ZapOp> ParseZapOpsFromDict(const base::DictValue& dict) {
+  std::vector<ZapOp> out;
+  const base::ListValue* list = dict.FindList("ops");
+  if (!list) return out;
+  for (const base::Value& item : *list) {
+    const base::DictValue* d = item.GetIfDict();
+    if (!d) continue;
+    const std::string* op = d->FindString("op");
+    const std::string* sel = d->FindString("sel");
+    if (!op || !sel) continue;
+    if (*op == "add") {
+      out.push_back({ZapOp::Kind::kAdd, *sel});
+    } else if (*op == "undo") {
+      out.push_back({ZapOp::Kind::kUndo, *sel});
+    }
+  }
+  return out;
+}
+
 }  // namespace
 
 class ZanBoostManager::TabObserver : public content::WebContentsObserver {
@@ -111,12 +145,12 @@ class ZanBoostManager::TabObserver : public content::WebContentsObserver {
     if (mgr_->zap_active_ && mgr_->zap_target_wc_ == web_contents() &&
         (!h->IsSameDocument() ||
          HostForWebContents(web_contents()) != mgr_->zap_target_host_))
-      mgr_->StopZap();
+      mgr_->StopZap(/*notify=*/true, /*flush_pending=*/false);
     mgr_->ApplyBoostToWebContents(web_contents(), false);
   }
   void PrimaryMainFrameRenderProcessGone(base::TerminationStatus) override {
     if (mgr_->zap_active_ && mgr_->zap_target_wc_ == web_contents())
-      mgr_->StopZap();
+      mgr_->StopZap(/*notify=*/true, /*flush_pending=*/false);
   }
   void WebContentsDestroyed() override { mgr_->OnTabDestroyed(web_contents()); }
 
@@ -124,10 +158,34 @@ class ZanBoostManager::TabObserver : public content::WebContentsObserver {
   raw_ptr<ZanBoostManager> mgr_;
 };
 
-ZanBoostManager::ZanBoostManager(base::RepeatingClosure on_state_changed)
-    : on_state_changed_(std::move(on_state_changed)) {}
+ZanBoostManager::DeferredZapOp::DeferredZapOp() = default;
+ZanBoostManager::DeferredZapOp::DeferredZapOp(std::string host,
+                                              std::vector<ZapOp> ops,
+                                              ZapEpochToken epoch_token,
+                                              std::string expected_pid,
+                                              bool sync_overlay_if_unchanged)
+    : host(std::move(host)),
+      ops(std::move(ops)),
+      epoch_token(epoch_token),
+      expected_pid(std::move(expected_pid)),
+      sync_overlay_if_unchanged(sync_overlay_if_unchanged) {}
+ZanBoostManager::DeferredZapOp::DeferredZapOp(DeferredZapOp&&) = default;
+ZanBoostManager::DeferredZapOp& ZanBoostManager::DeferredZapOp::operator=(
+    DeferredZapOp&&) = default;
+ZanBoostManager::DeferredZapOp::~DeferredZapOp() = default;
 
-ZanBoostManager::~ZanBoostManager() { Reset(); }
+ZanBoostManager::ZanBoostManager(base::RepeatingClosure on_state_changed)
+    : on_state_changed_(std::move(on_state_changed)) {
+  ActiveBoostManagers().push_back(this);
+}
+
+ZanBoostManager::~ZanBoostManager() {
+  auto& managers = ActiveBoostManagers();
+  managers.erase(std::remove(managers.begin(), managers.end(), this),
+                 managers.end());
+  weak_factory_.InvalidateWeakPtrs();
+  Reset();
+}
 
 void ZanBoostManager::SetContext(Profile* profile, TabStripModel* model) {
   std::string next_pid;
@@ -137,7 +195,12 @@ void ZanBoostManager::SetContext(Profile* profile, TabStripModel* model) {
   }
   const bool profile_changed = (profile_ != profile) || (profile_id_ != next_pid);
   const bool model_changed = (tab_strip_model_ != model);
-  if (profile_changed || model_changed) StopZap(/*notify=*/false);
+  if (profile_changed) {
+    ++local_profile_epoch_;
+    local_host_cancel_epochs_.clear();
+  }
+  if (profile_changed || model_changed)
+    StopZap(/*notify=*/false, /*flush_pending=*/false);
 
   if (model_changed) {
     tab_observers_.clear();
@@ -155,6 +218,8 @@ void ZanBoostManager::SetContext(Profile* profile, TabStripModel* model) {
     if (profile_) profile_observation_.Observe(profile_);
     boosts_by_host_.clear();
     boost_order_.clear();
+    recovery_reload_pending_ = false;
+    deferred_zap_ops_.clear();
     ++store_read_seq_;
     if (!next_pid.empty()) {
       profile_id_ = next_pid;
@@ -171,7 +236,9 @@ void ZanBoostManager::SetContext(Profile* profile, TabStripModel* model) {
 }
 
 void ZanBoostManager::Reset() {
-  StopZap(/*notify=*/false);
+  ++local_profile_epoch_;
+  local_host_cancel_epochs_.clear();
+  StopZap(/*notify=*/false, /*flush_pending=*/false);
   tab_observers_.clear();
   if (tab_strip_model_) {
     tab_strip_model_->RemoveObserver(this);
@@ -183,6 +250,8 @@ void ZanBoostManager::Reset() {
   profile_id_.clear();
   boosts_by_host_.clear();
   boost_order_.clear();
+  recovery_reload_pending_ = false;
+  deferred_zap_ops_.clear();
   ++store_read_seq_;
 }
 
@@ -269,14 +338,27 @@ void ZanBoostManager::ToggleBoost(const base::DictValue& params, WriteDoneCallba
 void ZanBoostManager::DeleteBoost(const base::DictValue& params, WriteDoneCallback cb) {
   const std::string host = ResolveTargetHost(params);
   if (host.empty()) { std::move(cb).Run(false, "invalid_host"); return; }
-  if (zap_active_ && zap_target_host_ == host) StopZap();
+  const std::string pid = profile_id_;
+  if (!pid.empty()) {
+    BumpProfileMutationSeq(SharedZapEpochs(), pid);
+    InvalidateZapHostEpoch(SharedZapEpochs(), pid, host);
+  }
+  if (zap_active_ && zap_target_host_ == host)
+    StopZap(/*notify=*/false, /*flush_pending=*/false);
   boosts_by_host_.erase(host);
   boost_order_.erase(std::remove(boost_order_.begin(), boost_order_.end(), host), boost_order_.end());
   ApplyBoostToMatchingTabs(host, true);
-  NotifyStateChanged();
   base::ListValue removes;
   removes.Append(host);
+  const base::WeakPtr<ZanBoostManager> weak_this = weak_factory_.GetWeakPtr();
   PersistPatch(MakeBoostPatch("remove", std::move(removes)), std::move(cb));
+  const auto peer_snapshots = SnapshotPeersForProfile(this, pid);
+  if (weak_this) NotifyStateChanged();
+  for (const base::WeakPtr<ZanBoostManager>& peer_weak : peer_snapshots) {
+    ZanBoostManager* peer = peer_weak.get();
+    if (!peer || peer->profile_id_ != pid) continue;
+    peer->ApplyPeerHostMutation(host, /*is_delete=*/true);
+  }
 }
 
 bool ZanBoostManager::StartZap(std::string* error_out) {
@@ -294,9 +376,12 @@ bool ZanBoostManager::StartZap(std::string* error_out) {
   ++zap_generation_;
   zap_target_wc_ = wc;
   zap_target_host_ = host;
+  std::vector<std::string> existing_zaps;
+  if (auto it = boosts_by_host_.find(host); it != boosts_by_host_.end())
+    existing_zaps = it->second.config.zapped_selectors;
   rfh->ExecuteJavaScriptInIsolatedWorld(
-      base::UTF8ToUTF16(BuildZapStartScript()), base::NullCallback(),
-      ISOLATED_WORLD_ID_CHROME_INTERNAL);
+      base::UTF8ToUTF16(BuildZapStartScript(existing_zaps)),
+      base::NullCallback(), ISOLATED_WORLD_ID_CHROME_INTERNAL);
   zap_poll_timer_.Start(FROM_HERE, kZapPollInterval,
                         base::BindRepeating(&ZanBoostManager::PollZapQueue,
                                             weak_factory_.GetWeakPtr()));
@@ -304,22 +389,40 @@ bool ZanBoostManager::StartZap(std::string* error_out) {
   return true;
 }
 
-void ZanBoostManager::StopZap(bool notify) {
+void ZanBoostManager::StopZap(bool notify, bool flush_pending) {
   if (!zap_active_) return;
   zap_active_ = false;
   zap_drain_in_flight_ = false;
   ++zap_generation_;
   zap_poll_timer_.Stop();
-  if (zap_target_wc_) {
-    if (content::RenderFrameHost* rfh = zap_target_wc_->GetPrimaryMainFrame();
-        rfh && rfh->IsRenderFrameLive()) {
-      rfh->ExecuteJavaScriptInIsolatedWorld(
-          base::UTF8ToUTF16(BuildZapStopScript()), base::NullCallback(),
-          ISOLATED_WORLD_ID_CHROME_INTERNAL);
-    }
-  }
+  content::WebContents* wc = zap_target_wc_;
+  std::string target_host = std::move(zap_target_host_);
   zap_target_wc_ = nullptr;
   zap_target_host_.clear();
+  if (!flush_pending) {
+    InvalidateLocalZapHostEpoch(local_host_cancel_epochs_, target_host);
+  }
+  if (wc) {
+    if (content::RenderFrameHost* rfh = wc->GetPrimaryMainFrame();
+        rfh && rfh->IsRenderFrameLive()) {
+      if (flush_pending && !target_host.empty() &&
+          HostForWebContents(wc) == target_host) {
+        const ZapEpochToken token = SnapshotZapEpoch(
+            SharedZapEpochs(), local_host_cancel_epochs_, local_profile_epoch_,
+            profile_id_, target_host);
+        rfh->ExecuteJavaScriptInIsolatedWorld(
+            base::UTF8ToUTF16(BuildZapStopAndDrainScript()),
+            base::BindOnce(&ZanBoostManager::OnZapStopDrainResult,
+                           weak_factory_.GetWeakPtr(), token, profile_id_,
+                           std::move(target_host)),
+            ISOLATED_WORLD_ID_CHROME_INTERNAL);
+      } else {
+        rfh->ExecuteJavaScriptInIsolatedWorld(
+            base::UTF8ToUTF16(BuildZapStopScript()), base::NullCallback(),
+            ISOLATED_WORLD_ID_CHROME_INTERNAL);
+      }
+    }
+  }
   if (notify) NotifyStateChanged();
 }
 
@@ -341,9 +444,21 @@ void ZanBoostManager::ResetZaps(const base::DictValue& params, WriteDoneCallback
   if (host.empty()) { std::move(cb).Run(false, "invalid_host"); return; }
   auto it = boosts_by_host_.find(host);
   if (it == boosts_by_host_.end()) { std::move(cb).Run(false, "boost_not_found"); return; }
+  const std::string pid = profile_id_;
+  if (!pid.empty()) {
+    BumpProfileMutationSeq(SharedZapEpochs(), pid);
+    InvalidateZapHostEpoch(SharedZapEpochs(), pid, host);
+  }
+  const auto peer_snapshots = SnapshotPeersForProfile(this, pid);
   BoostConfig updated = it->second.config;
   updated.zapped_selectors.clear();
-  CommitBoostUpdate(updated, /*update_css=*/false, std::move(cb));
+  CommitBoostUpdate(updated, /*update_css=*/false, std::move(cb),
+                    /*clear_zap_pending=*/true);
+  for (const base::WeakPtr<ZanBoostManager>& peer_weak : peer_snapshots) {
+    ZanBoostManager* peer = peer_weak.get();
+    if (!peer || peer->profile_id_ != pid) continue;
+    peer->ApplyPeerHostMutation(host, /*is_delete=*/false);
+  }
 }
 
 void ZanBoostManager::OnTabStripModelChanged(
@@ -358,13 +473,15 @@ void ZanBoostManager::OnTabStripModelChanged(
     }
   } else if (change.type() == TabStripModelChange::kRemoved) {
     for (const auto& c : change.GetRemove()->contents) {
-      if (zap_active_ && c.contents == zap_target_wc_) StopZap();
+      if (zap_active_ && c.contents == zap_target_wc_)
+        StopZap(/*notify=*/true, /*flush_pending=*/false);
       tab_observers_.erase(c.contents);
     }
   } else if (change.type() == TabStripModelChange::kReplaced) {
     const auto* r = change.GetReplace();
     if (r->old_contents) {
-      if (zap_active_ && r->old_contents == zap_target_wc_) StopZap();
+      if (zap_active_ && r->old_contents == zap_target_wc_)
+        StopZap(/*notify=*/true, /*flush_pending=*/false);
       tab_observers_.erase(r->old_contents);
     }
     if (r->new_contents) {
@@ -374,7 +491,7 @@ void ZanBoostManager::OnTabStripModelChanged(
   }
   if (selection.active_tab_changed() && zap_active_ &&
       selection.new_contents != zap_target_wc_) {
-    StopZap();
+    StopZap(/*notify=*/true, /*flush_pending=*/false);
   }
 }
 
@@ -401,7 +518,13 @@ void ZanBoostManager::OnSharedStoreChanged(uintptr_t origin_id,
   const std::string* pid = payload.FindString("profileId");
   if (!scope || !pid || *pid != profile_id_) return;
   if (*scope == "deleteProfile") {
-    StopZap();
+    BumpProfileMutationSeq(SharedZapEpochs(), profile_id_);
+    InvalidateZapProfileEpoch(SharedZapEpochs(), profile_id_);
+    ++local_profile_epoch_;
+    local_host_cancel_epochs_.clear();
+    recovery_reload_pending_ = false;
+    deferred_zap_ops_.clear();
+    StopZap(/*notify=*/true, /*flush_pending=*/false);
     boosts_by_host_.clear();
     boost_order_.clear();
     ApplyAllTabs(true);
@@ -411,21 +534,53 @@ void ZanBoostManager::OnSharedStoreChanged(uintptr_t origin_id,
   }
 }
 
-void ZanBoostManager::ReloadFromStore() {
+bool ZanBoostManager::ReloadFromStore(bool is_recovery) {
   auto* store = ZanSharedStore::GetInstance();
-  if (!store || !ZanSharedStore::IsSafeProfileId(profile_id_)) return;
+  if (!store || !ZanSharedStore::IsSafeProfileId(profile_id_)) return false;
+  if (is_recovery) recovery_reload_pending_ = true;
   const uint64_t seq = ++store_read_seq_;
+  const uint64_t read_start_mutation_seq =
+      ReadProfileMutationSeq(SharedZapEpochs(), profile_id_);
   store->ReadState(profile_id_,
                    base::BindOnce(&ZanBoostManager::OnStoreRead,
-                                  weak_factory_.GetWeakPtr(), seq, profile_id_));
+                                  weak_factory_.GetWeakPtr(), seq,
+                                  read_start_mutation_seq, profile_id_));
+  return true;
 }
 
-void ZanBoostManager::OnStoreRead(uint64_t seq, std::string profile_id, base::DictValue state) {
+void ZanBoostManager::OnStoreRead(uint64_t seq,
+                                  uint64_t read_start_mutation_seq,
+                                  std::string profile_id,
+                                  base::DictValue state) {
   if (seq != store_read_seq_ || profile_id != profile_id_) return;
+  if (ReadProfileMutationSeq(SharedZapEpochs(), profile_id_) !=
+      read_start_mutation_seq) {
+    ReloadFromStore(/*is_recovery=*/recovery_reload_pending_);
+    return;
+  }
   const base::DictValue* prof = state.FindDict("profile");
   ApplyBoostListFromStore(prof ? prof->FindList("boosts") : nullptr);
   ApplyAllTabs(true);
+  SyncZapOverlayState();
+  CompleteRecoveryAndFlushDeferred();
+}
+
+void ZanBoostManager::CompleteRecoveryAndFlushDeferred() {
+  recovery_reload_pending_ = false;
+  std::vector<DeferredZapOp> pending = std::exchange(deferred_zap_ops_, {});
+  const base::WeakPtr<ZanBoostManager> weak_this = weak_factory_.GetWeakPtr();
   NotifyStateChanged();
+  if (!weak_this) return;
+  for (const DeferredZapOp& item : pending) {
+    if (!weak_this) return;
+    if (!CanCommitZapEpoch(SharedZapEpochs(), local_host_cancel_epochs_,
+                           local_profile_epoch_, item.epoch_token,
+                           item.expected_pid, profile_id_, item.host)) {
+      continue;
+    }
+    ApplyZapOpsToHost(item.host, item.ops, item.epoch_token, item.expected_pid,
+                      item.sync_overlay_if_unchanged);
+  }
 }
 
 void ZanBoostManager::ApplyBoostListFromStore(const base::ListValue* list) {
@@ -447,15 +602,26 @@ void ZanBoostManager::OnWriteComplete(uint64_t write_seq,
                                       WriteDoneCallback cb,
                                       bool ok, uint64_t, std::string err,
                                       base::DictValue applied_patch) {
-  if (profile_id_ == expected_pid && write_seq == store_read_seq_) {
-    if (ok) {
+  if (ok) {
+    if (profile_id_ == expected_pid && write_seq == store_read_seq_) {
       if (const base::ListValue* list = applied_patch.FindList("boosts")) {
         ApplyBoostListFromStore(list);
         ApplyAllTabs(true);
-        NotifyStateChanged();
+        SyncZapOverlayState();
+        CompleteRecoveryAndFlushDeferred();
+      } else if (recovery_reload_pending_) {
+        ReloadFromStore(/*is_recovery=*/true);
       }
-    } else {
-      ReloadFromStore();
+    }
+  } else {
+    if (profile_id_ == expected_pid && write_seq == store_read_seq_) {
+      ReloadFromStore(/*is_recovery=*/true);
+    }
+    const auto peer_snapshots = SnapshotPeersForProfile(this, expected_pid);
+    for (const base::WeakPtr<ZanBoostManager>& peer_weak : peer_snapshots) {
+      ZanBoostManager* peer = peer_weak.get();
+      if (!peer || peer->profile_id_ != expected_pid) continue;
+      peer->ReloadFromStore(/*is_recovery=*/true);
     }
   }
   if (cb) std::move(cb).Run(ok, std::move(err));
@@ -469,7 +635,7 @@ void ZanBoostManager::AttachTabObserver(content::WebContents* wc) {
 void ZanBoostManager::OnTabDestroyed(content::WebContents* wc) {
   if (zap_active_ && zap_target_wc_ == wc) {
     zap_target_wc_ = nullptr;
-    StopZap();
+    StopZap(/*notify=*/true, /*flush_pending=*/false);
   }
   tab_observers_.erase(wc);
 }
@@ -533,9 +699,13 @@ std::string ZanBoostManager::ResolveTargetHost(
 
 void ZanBoostManager::CommitBoostUpdate(const BoostConfig& cfg,
                                         bool update_css,
-                                        WriteDoneCallback cb) {
+                                        WriteDoneCallback cb,
+                                        bool clear_zap_pending) {
   UpsertLocal(cfg);
   ApplyBoostToMatchingTabs(cfg.host, true);
+  if (zap_active_ && cfg.host == zap_target_host_) {
+    SyncZapOverlayState(clear_zap_pending);
+  }
   NotifyStateChanged();
   base::ListValue upserts;
   upserts.Append(BoostConfigToDict(cfg, update_css));
@@ -550,6 +720,7 @@ void ZanBoostManager::PersistPatch(base::DictValue patch,
     return;
   }
   const uint64_t write_seq = ++store_read_seq_;
+  BumpProfileMutationSeq(SharedZapEpochs(), profile_id_);
   store->WriteProfile(
       profile_id_, std::move(patch), reinterpret_cast<uintptr_t>(this),
       base::BindOnce(&ZanBoostManager::OnWriteComplete,
@@ -557,53 +728,162 @@ void ZanBoostManager::PersistPatch(base::DictValue patch,
                      std::move(cb)));
 }
 
+std::vector<base::WeakPtr<ZanBoostManager>>
+ZanBoostManager::SnapshotPeersForProfile(const ZanBoostManager* self,
+                                         const std::string& pid) {
+  std::vector<base::WeakPtr<ZanBoostManager>> out;
+  if (pid.empty()) return out;
+  const auto& active = ActiveBoostManagers();
+  out.reserve(active.size());
+  for (ZanBoostManager* peer : active) {
+    if (peer && peer != self && peer->profile_id_ == pid) {
+      out.push_back(peer->weak_factory_.GetWeakPtr());
+    }
+  }
+  return out;
+}
+
+void ZanBoostManager::ApplyPeerHostMutation(const std::string& host,
+                                            bool is_delete) {
+  const base::WeakPtr<ZanBoostManager> weak_this = weak_factory_.GetWeakPtr();
+  ++store_read_seq_;
+  if (is_delete) {
+    bool stopped_zap = false;
+    if (zap_active_ && zap_target_host_ == host) {
+      StopZap(/*notify=*/false, /*flush_pending=*/false);
+      stopped_zap = true;
+    }
+    const bool erased = boosts_by_host_.erase(host) > 0;
+    boost_order_.erase(
+        std::remove(boost_order_.begin(), boost_order_.end(), host),
+        boost_order_.end());
+    ApplyBoostToMatchingTabs(host, true);
+    if ((erased || stopped_zap) && weak_this) NotifyStateChanged();
+    return;
+  }
+  bool changed = false;
+  if (auto it = boosts_by_host_.find(host); it != boosts_by_host_.end()) {
+    if (!it->second.config.zapped_selectors.empty()) {
+      it->second.config.zapped_selectors.clear();
+      changed = true;
+    }
+    ApplyBoostToMatchingTabs(host, true);
+  }
+  if (zap_active_ && zap_target_host_ == host) {
+    SyncZapOverlayState(/*clear_pending=*/true);
+  }
+  if (changed && weak_this) NotifyStateChanged();
+}
+
 void ZanBoostManager::PollZapQueue() {
   if (!zap_active_ || zap_drain_in_flight_) return;
   if (!tab_strip_model_ || !zap_target_wc_ ||
       tab_strip_model_->GetActiveWebContents() != zap_target_wc_) {
-    StopZap();
+    StopZap(/*notify=*/true, /*flush_pending=*/false);
     return;
   }
   content::RenderFrameHost* rfh = zap_target_wc_->GetPrimaryMainFrame();
   if (!rfh || !rfh->IsRenderFrameLive() ||
       HostForWebContents(zap_target_wc_) != zap_target_host_) {
-    StopZap();
+    StopZap(/*notify=*/true, /*flush_pending=*/false);
     return;
   }
   zap_drain_in_flight_ = true;
+  const ZapEpochToken token = SnapshotZapEpoch(
+      SharedZapEpochs(), local_host_cancel_epochs_, local_profile_epoch_,
+      profile_id_, zap_target_host_);
   rfh->ExecuteJavaScriptInIsolatedWorld(
       base::UTF8ToUTF16(BuildZapDrainScript()),
       base::BindOnce(&ZanBoostManager::OnZapDrainResult,
-                     weak_factory_.GetWeakPtr(), zap_generation_),
+                     weak_factory_.GetWeakPtr(), zap_generation_, token,
+                     profile_id_, zap_target_host_),
       ISOLATED_WORLD_ID_CHROME_INTERNAL);
 }
 
+void ZanBoostManager::SyncZapOverlayState(bool clear_pending) {
+  if (!zap_active_ || !zap_target_wc_) return;
+  content::RenderFrameHost* rfh = zap_target_wc_->GetPrimaryMainFrame();
+  if (!rfh || !rfh->IsRenderFrameLive() ||
+      HostForWebContents(zap_target_wc_) != zap_target_host_) {
+    return;
+  }
+  std::vector<std::string> zaps;
+  if (!clear_pending) {
+    if (auto it = boosts_by_host_.find(zap_target_host_);
+        it != boosts_by_host_.end()) {
+      zaps = it->second.config.zapped_selectors;
+    }
+  }
+  rfh->ExecuteJavaScriptInIsolatedWorld(
+      base::UTF8ToUTF16(BuildZapSyncStateScript(zaps, clear_pending)),
+      base::NullCallback(), ISOLATED_WORLD_ID_CHROME_INTERNAL);
+}
+
+void ZanBoostManager::ApplyZapOpsToHost(const std::string& host,
+                                        const std::vector<ZapOp>& ops,
+                                        const ZapEpochToken& epoch_token,
+                                        const std::string& expected_pid,
+                                        bool sync_overlay_if_unchanged) {
+  if (host.empty() || ops.empty()) return;
+  if (recovery_reload_pending_) {
+    deferred_zap_ops_.emplace_back(host, ops, epoch_token, expected_pid,
+                                   sync_overlay_if_unchanged);
+    return;
+  }
+  auto it = boosts_by_host_.find(host);
+  BoostConfig cfg =
+      (it != boosts_by_host_.end()) ? it->second.config : BoostConfig{};
+  cfg.host = host;
+  if (ApplyZapOps(cfg, ops)) {
+    CommitBoostUpdate(cfg, /*update_css=*/false, base::NullCallback());
+  } else if (sync_overlay_if_unchanged && zap_active_ &&
+             host == zap_target_host_) {
+    SyncZapOverlayState();
+  }
+}
+
 void ZanBoostManager::OnZapDrainResult(uint64_t generation,
+                                       ZapEpochToken epoch_token,
+                                       std::string expected_pid,
+                                       std::string target_host,
                                        base::Value result) {
-  zap_drain_in_flight_ = false;
-  if (!zap_active_ || generation != zap_generation_) return;
+  const bool current_session = (zap_active_ && generation == zap_generation_);
+  if (generation == zap_generation_) {
+    zap_drain_in_flight_ = false;
+  }
   const base::DictValue* dict = result.GetIfDict();
   if (!dict) return;
-  if (const base::ListValue* sels = dict->FindList("selectors");
-      sels && !sels->empty()) {
-    auto it = boosts_by_host_.find(zap_target_host_);
-    const bool was_enabled = (it != boosts_by_host_.end() && it->second.config.enabled);
-    BoostConfig cfg = (it != boosts_by_host_.end()) ? it->second.config : BoostConfig{};
-    cfg.host = zap_target_host_;
-    const size_t before = cfg.zapped_selectors.size();
-    bool any_valid = false;
-    for (const base::Value& item : *sels) {
-      if (const std::string* s = item.GetIfString()) {
-        if (!SanitizeBoostSelector(*s).empty()) any_valid = true;
-        cfg.zapped_selectors.push_back(*s);
-      }
-    }
-    cfg.enabled = true;
-    cfg = SanitizeBoost(cfg);
-    if (cfg.zapped_selectors.size() != before || (!was_enabled && any_valid))
-      CommitBoostUpdate(cfg, /*update_css=*/false, base::NullCallback());
+  const std::vector<ZapOp> ops = ParseZapOpsFromDict(*dict);
+  const bool cancelled = dict->FindBool("cancelled").value_or(false);
+  if (!ops.empty() &&
+      CanCommitZapEpoch(SharedZapEpochs(), local_host_cancel_epochs_,
+                        local_profile_epoch_, epoch_token, expected_pid,
+                        profile_id_, target_host)) {
+    ApplyZapOpsToHost(target_host, ops, epoch_token, expected_pid,
+                      /*sync_overlay_if_unchanged=*/current_session &&
+                          !cancelled);
   }
-  if (dict->FindBool("cancelled").value_or(false)) StopZap();
+  if (current_session && cancelled) {
+    StopZap(/*notify=*/true, /*flush_pending=*/false);
+  }
+}
+
+void ZanBoostManager::OnZapStopDrainResult(ZapEpochToken epoch_token,
+                                           std::string expected_pid,
+                                           std::string target_host,
+                                           base::Value result) {
+  if (!CanCommitZapEpoch(SharedZapEpochs(), local_host_cancel_epochs_,
+                         local_profile_epoch_, epoch_token, expected_pid,
+                         profile_id_, target_host)) {
+    return;
+  }
+  const base::DictValue* dict = result.GetIfDict();
+  if (!dict) return;
+  const std::vector<ZapOp> ops = ParseZapOpsFromDict(*dict);
+  if (!ops.empty()) {
+    ApplyZapOpsToHost(target_host, ops, epoch_token, expected_pid,
+                      /*sync_overlay_if_unchanged=*/false);
+  }
 }
 
 }  // namespace zan
