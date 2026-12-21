@@ -6,11 +6,11 @@ on:
       base_version:
         description: Base macOS release version to unpack and upgrade from
         type: string
-        default: '0.5.12'
+        default: '0.5.14'
       target_version:
         description: Target macOS release version served by live feed
         type: string
-        default: '0.5.13'
+        default: '0.5.15'
       feed_base_url:
         description: Official signed release feed base URL
         type: string
@@ -23,6 +23,10 @@ on:
         description: Build HEAD updater/pion and pass via --relaunch-updater for Path 2
         type: boolean
         default: false
+      simulate_lingering_crashpad:
+        description: Pause chrome_crashpad_handler with SIGSTOP during Path 2 relaunch (#959)
+        type: boolean
+        default: true
 
 concurrency:
   group: mac-real-upgrade-drill-${{ github.ref }}
@@ -81,6 +85,7 @@ jobs:
           FEED_BASE_URL: ${{ inputs.feed_base_url }}
           ALLOW_FULL_FALLBACK: ${{ inputs.allow_full_fallback }}
           USE_HEAD_RELAUNCH_UPDATER: ${{ inputs.use_head_relaunch_updater }}
+          SIMULATE_LINGERING_CRASHPAD: ${{ inputs.simulate_lingering_crashpad }}
         run: |
           set -euo pipefail
           cmd=(
@@ -95,6 +100,11 @@ jobs:
           fi
           if [ "$USE_HEAD_RELAUNCH_UPDATER" = "true" ]; then
             cmd+=(--relaunch-updater "$RUNNER_TEMP/zan-updater-head")
+          fi
+          if [ "$SIMULATE_LINGERING_CRASHPAD" = "false" ]; then
+            cmd+=(--no-simulate-lingering-crashpad)
+          else
+            cmd+=(--simulate-lingering-crashpad)
           fi
           "${cmd[@]}"
 
