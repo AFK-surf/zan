@@ -13,6 +13,8 @@ for src in ui/packages/zan_shell/src/*.pion; do
   ln -s "$PWD/$src" "$pkg/src/"
 done
 ln -s "$PWD/ui/native/remote_host.pion" "$pkg/src/"
+# Shader sources are embedded (`include_str`), which reads no link that leaves the package.
+cp ui/packages/zan_shell/src/*.metal "$pkg/src/"
 sed -n '/^\[package\]/,/^\[link\]/{ /^\[link\]/!p; }
   /^\[dependencies\]/,/^\[dev-dependencies\]/{
     /^\[dev-dependencies\]/!{ s/^host = .*$/host_remote = { path = "..\/..\/deps\/invar\/packages\/host_remote" }/; p; }
