@@ -10,6 +10,7 @@ import {
   classifyOpenPrs,
   discoverBaselines,
   main,
+  parseCliArgs,
   runCutHosts,
   runPlan,
   runPrepare,
@@ -284,7 +285,11 @@ describe("release-cut plan", () => {
 describe("release-cut cut-hosts", () => {
   const validEnv = { CLOUDFLARE_ACCOUNT_ID: "acct-test", ZAN_ENGINE_CF_API_TOKEN: "tok-test" };
   const plentyDisk = () => 80 * 1024 ** 3;
-  const head200 = async () => ({ status: 200, body: { cancel: async () => {} } });
+  const head200 = async () => ({
+    status: 200,
+    headers: { get: (k) => (k.toLowerCase() === "content-length" ? "123456" : null) },
+    body: { cancel: async () => {} },
+  });
   const sha256Of = (buf) => crypto.createHash("sha256").update(buf).digest("hex");
   const mockR2Fetch = (objectsByUrl) => async (url, init = {}) => {
     const entry = objectsByUrl.get(url);
@@ -794,13 +799,373 @@ describe("release-cut cut-hosts", () => {
 
       const res = await runCutHosts({ repo: fx.repo, version: "0.5.14", outDir, baselineDir }, {
         run, getFreeBytes: plentyDisk, env: validEnv, nowSec: () => 1700000123,
-        fetchImpl: async (url) => { headUrls.push(url); return { status: 200, body: { cancel: async () => {} } }; },
+        fetchImpl: async (url) => {
+          headUrls.push(url);
+          return {
+            status: 200,
+            headers: { get: (k) => (k.toLowerCase() === "content-length" ? "123456" : null) },
+            body: { cancel: async () => {} },
+          };
+        },
       });
       assert.equal(res.freezeSet, true);
       assert.equal(headUrls.length, 2);
       assert.ok(fs.existsSync(path.join(outDir, "0.5.14-darwin-arm64.manifest.json")));
       assert.ok(fs.existsSync(path.join(outDir, "0.5.14-win32-x64.manifest.json")));
       assert.equal(discoverBaselines(baselineDir)["darwin-arm64"][0].engineVersion, `0.5.13-m${CHROMIUM_VERSION}`);
+    } finally {
+      fx.cleanup();
+    }
+  });
+
+  it("falls back to wrangler for Mac upload and staged recovery backfill, enforces 300 MiB guard, and fails closed without token or wrangler", async () => {
+    const fx = createFixtureRepo({ driftMode: "both" });
+    try {
+      const outDir = path.join(fx.tmp, "out");
+      const basePath = process.env.PATH || "/usr/bin:/bin";
+      const wranglerEnv = { PATH: `/fake/bin:${basePath}` };
+      const fakeExists = (p) => p === "/fake/bin/wrangler";
+
+      // 1) Neither CF token nor wrangler -> fail closed before building.
+      const runNoCreds = makeGitRunner(fx, (cmd, args) => {
+        if (cmd === "gh" && args[1] === "graphql") return graphqlPrsResponse([]);
+        const auth = gcloudAuthHandler("operator@example.com")(cmd, args);
+        if (auth !== null) return auth;
+        throw new Error(`Should not run build/freeze: ${cmd} ${args.join(" ")}`);
+      });
+      await assert.rejects(
+        () => runCutHosts({ repo: fx.repo, version: "0.5.14", outDir }, {
+          run: runNoCreds, getFreeBytes: plentyDisk, env: { PATH: basePath }, existsSync: () => false,
+        }),
+        /Missing R2 upload credentials.*wrangler/,
+      );
+
+      // 2) wrangler with >= 300 MiB artifact -> fail closed before invoking wrangler.
+      let wranglerCalledOversize = false;
+      const runOversize = makeGitRunner(fx, (cmd, args) => {
+        if (cmd === "gh" && args[1] === "graphql") return graphqlPrsResponse([]);
+        if (cmd === "gh" && args[0] === "api" && args.includes("POST") && args.some((a) => a.includes("/actions/variables"))) return "";
+        if (cmd === "gh" && args[0] === "variable") return "";
+        const auth = gcloudAuthHandler("operator@example.com")(cmd, args);
+        if (auth !== null) return auth;
+        if (cmd === process.execPath && args[0].endsWith("build-mac-host.mjs")) {
+          const manifestOut = args[args.indexOf("--manifest-out") + 1];
+          const snip = makeSnippet(fx.repo, fx.headSha, "darwin-arm64", "0.5.14", SHA_MAC_2, TREE_MAC);
+          fs.writeFileSync(path.join(path.dirname(manifestOut), path.basename(snip.url)), "mac-bytes");
+          fs.writeFileSync(manifestOut, JSON.stringify(snip));
+          return "";
+        }
+        if (cmd === "/fake/bin/wrangler") {
+          wranglerCalledOversize = true;
+          return "";
+        }
+        throw new Error(`Unexpected: ${cmd} ${args.join(" ")}`);
+      });
+      await assert.rejects(
+        () => runCutHosts({ repo: fx.repo, version: "0.5.14", outDir }, {
+          run: runOversize,
+          getFreeBytes: plentyDisk,
+          env: wranglerEnv,
+          existsSync: fakeExists,
+          statSync: () => ({ isFile: () => true, size: 300 * 1024 * 1024 }),
+          nowSec: () => 1700000200,
+        }),
+        /300 MiB.*CLOUDFLARE_ACCOUNT_ID/,
+      );
+      assert.equal(wranglerCalledOversize, false);
+
+      // 3) Happy path with wrangler fallback: HEAD 404 before put -> wrangler put -> HEAD 200 + content-length after put.
+      const outDir2 = path.join(fx.tmp, "out-wrangler");
+      const wranglerCalls = [];
+      const r2State = new Map();
+      const macDeltaRel = `0.5.14-m${CHROMIUM_VERSION}/deltas/darwin-arm64-from-0.5.13.zdelta`;
+      const runWranglerOk = makeGitRunner(fx, (cmd, args) => {
+        if (cmd === "gh" && args[1] === "graphql") return graphqlPrsResponse([]);
+        if (cmd === "gh" && args[0] === "api" && args.includes("POST") && args.some((a) => a.includes("/actions/variables"))) return "";
+        if (cmd === "gh" && args[0] === "variable") return "";
+        const auth = gcloudAuthHandler("operator@example.com")(cmd, args);
+        if (auth !== null) return auth;
+        if (cmd === "gcloud" && args[0] === "compute" && args[2] === "list") return "";
+        if (cmd === process.execPath && args[0].endsWith("build-mac-host.mjs")) {
+          const manifestOut = args[args.indexOf("--manifest-out") + 1];
+          const stageDir = path.dirname(manifestOut);
+          const snip = makeSnippet(fx.repo, fx.headSha, "darwin-arm64", "0.5.14", SHA_MAC_2, TREE_MAC);
+          const tarBuf = Buffer.from("mac-tarball-data");
+          const deltaBuf = Buffer.from("mac-delta-data");
+          snip.size = tarBuf.length;
+          snip.deltas = [{ url: macDeltaRel, sha256: sha256Of(deltaBuf), size: deltaBuf.length }];
+          fs.writeFileSync(path.join(stageDir, path.basename(snip.url)), tarBuf);
+          fs.writeFileSync(path.join(stageDir, path.basename(macDeltaRel)), deltaBuf);
+          fs.writeFileSync(manifestOut, JSON.stringify(snip));
+          return "";
+        }
+        if (cmd === "/fake/bin/wrangler") {
+          wranglerCalls.push([cmd, ...args]);
+          const key = args[3].slice("zan-engine/".length);
+          const localFile = args[args.indexOf("--file") + 1];
+          r2State.set(`https://engine.zan.bz/${key}`, fs.statSync(localFile).size);
+          return "";
+        }
+        if (cmd === process.execPath && args[0].endsWith("gcp-win-release.mjs")) {
+          const stageDir = args[args.indexOf("--out-dir") + 1];
+          const winSnip = makeSnippet(fx.repo, fx.headSha, "win32-x64", "0.5.14", SHA_WIN_2, TREE_WIN);
+          r2State.set(`https://engine.zan.bz/${winSnip.url}`, winSnip.size);
+          fs.writeFileSync(path.join(stageDir, "win32-x64.manifest.json"), JSON.stringify(winSnip));
+          return "";
+        }
+        throw new Error(`Unexpected: ${cmd} ${args.join(" ")}`);
+      });
+
+      const statefulFetch = async (url) => {
+        if (!r2State.has(url)) return { status: 404, body: { cancel: async () => {} } };
+        return {
+          status: 200,
+          headers: { get: (k) => (k.toLowerCase() === "content-length" ? String(r2State.get(url)) : null) },
+          body: { cancel: async () => {} },
+        };
+      };
+
+      const res = await runCutHosts({ repo: fx.repo, version: "0.5.14", outDir: outDir2 }, {
+        run: runWranglerOk,
+        getFreeBytes: plentyDisk,
+        env: wranglerEnv,
+        existsSync: fakeExists,
+        nowSec: () => 1700000201,
+        fetchImpl: statefulFetch,
+      });
+      assert.equal(res.r2UploadMethod, "wrangler");
+      assert.equal(wranglerCalls.length, 2);
+      assert.ok(wranglerCalls[0].includes("--remote"));
+      assert.equal(wranglerCalls[0][wranglerCalls[0].indexOf("--content-type") + 1], "application/gzip");
+      assert.equal(wranglerCalls[0][wranglerCalls[0].indexOf("--cache-control") + 1], "public, max-age=31536000, immutable");
+      assert.ok(wranglerCalls[1].includes("--remote"));
+      assert.equal(wranglerCalls[1][wranglerCalls[1].indexOf("--content-type") + 1], "application/octet-stream");
+      assert.equal(wranglerCalls[1][wranglerCalls[1].indexOf("--cache-control") + 1], "public, max-age=31536000, immutable");
+
+      // 4) Existing immutable R2 object (HEAD 200 before wrangler put) -> fail closed with 0 wrangler calls.
+      const outDir3 = path.join(fx.tmp, "out-wrangler-exists");
+      let wranglerCalledOnExisting = false;
+      const runWranglerExisting = makeGitRunner(fx, (cmd, args) => {
+        if (cmd === "gh" && args[1] === "graphql") return graphqlPrsResponse([]);
+        if (cmd === "gh" && args[0] === "api" && args.includes("POST") && args.some((a) => a.includes("/actions/variables"))) return "";
+        if (cmd === "gh" && args[0] === "variable") return "";
+        const auth = gcloudAuthHandler("operator@example.com")(cmd, args);
+        if (auth !== null) return auth;
+        if (cmd === process.execPath && args[0].endsWith("build-mac-host.mjs")) {
+          const manifestOut = args[args.indexOf("--manifest-out") + 1];
+          const snip = makeSnippet(fx.repo, fx.headSha, "darwin-arm64", "0.5.14", SHA_MAC_2, TREE_MAC);
+          fs.writeFileSync(path.join(path.dirname(manifestOut), path.basename(snip.url)), "mac-bytes");
+          fs.writeFileSync(manifestOut, JSON.stringify(snip));
+          return "";
+        }
+        if (cmd === "/fake/bin/wrangler") {
+          wranglerCalledOnExisting = true;
+          return "";
+        }
+        throw new Error(`Unexpected: ${cmd} ${args.join(" ")}`);
+      });
+      await assert.rejects(
+        () => runCutHosts({ repo: fx.repo, version: "0.5.14", outDir: outDir3 }, {
+          run: runWranglerExisting,
+          getFreeBytes: plentyDisk,
+          env: wranglerEnv,
+          existsSync: fakeExists,
+          nowSec: () => 1700000202,
+          fetchImpl: head200,
+        }),
+        /Refusing to overwrite existing immutable R2 object/,
+      );
+      assert.equal(wranglerCalledOnExisting, false);
+    } finally {
+      fx.cleanup();
+    }
+  });
+
+  it("enforces --external-github-coordination preconditions and completes cut-hosts with zero gh calls when satisfied", async () => {
+    const fx = createFixtureRepo({ driftMode: "both" });
+    try {
+      const outDir = path.join(fx.tmp, "out-ext");
+      const failOnGh = makeGitRunner(fx, (cmd, args) => {
+        if (cmd === "gh") throw new Error(`gh must not be called: gh ${args.join(" ")}`);
+        return "";
+      });
+
+      // Missing --skip-freeze -> fail closed.
+      await assert.rejects(
+        () => runCutHosts(
+          { repo: fx.repo, version: "0.5.14", outDir, externalGithubCoordination: true, allowOpenEnginePrs: "triaged on control host" },
+          { run: failOnGh, getFreeBytes: plentyDisk, env: validEnv },
+        ),
+        /--external-github-coordination.*--skip-freeze.*--allow-open-engine-prs/,
+      );
+
+      // Missing --allow-open-engine-prs (and whitespace-only) -> fail closed.
+      for (const badReason of ["", "   "]) {
+        await assert.rejects(
+          () => runCutHosts(
+            { repo: fx.repo, version: "0.5.14", outDir, externalGithubCoordination: true, skipFreeze: true, allowOpenEnginePrs: badReason },
+            { run: failOnGh, getFreeBytes: plentyDisk, env: validEnv },
+          ),
+          /--external-github-coordination.*--skip-freeze.*--allow-open-engine-prs/,
+        );
+      }
+
+      // Both --skip-freeze and --allow-open-engine-prs present -> zero gh calls, completes full cut-hosts.
+      const wranglerEnv = { PATH: `/fake/bin:${process.env.PATH || "/usr/bin:/bin"}` };
+      const fakeExists = (p) => p === "/fake/bin/wrangler";
+      const r2StateExt = new Map();
+      let ghCalls = 0;
+      const runZeroGh = makeGitRunner(fx, (cmd, args) => {
+        if (cmd === "gh") {
+          ghCalls++;
+          throw new Error(`gh must not be called: gh ${args.join(" ")}`);
+        }
+        const auth = gcloudAuthHandler("operator@example.com")(cmd, args);
+        if (auth !== null) return auth;
+        if (cmd === "gcloud" && args[0] === "compute" && args[2] === "list") return "";
+        if (cmd === process.execPath && args[0].endsWith("build-mac-host.mjs")) {
+          const manifestOut = args[args.indexOf("--manifest-out") + 1];
+          const snip = makeSnippet(fx.repo, fx.headSha, "darwin-arm64", "0.5.14", SHA_MAC_2, TREE_MAC);
+          const buf = Buffer.from("mac-tarball");
+          snip.size = buf.length;
+          fs.writeFileSync(path.join(path.dirname(manifestOut), path.basename(snip.url)), buf);
+          fs.writeFileSync(manifestOut, JSON.stringify(snip));
+          return "";
+        }
+        if (cmd === "/fake/bin/wrangler") {
+          const key = args[3].slice("zan-engine/".length);
+          const localFile = args[args.indexOf("--file") + 1];
+          r2StateExt.set(`https://engine.zan.bz/${key}`, fs.statSync(localFile).size);
+          return "";
+        }
+        if (cmd === process.execPath && args[0].endsWith("gcp-win-release.mjs")) {
+          const stageDir = args[args.indexOf("--out-dir") + 1];
+          const winSnip = makeSnippet(fx.repo, fx.headSha, "win32-x64", "0.5.14", SHA_WIN_2, TREE_WIN);
+          r2StateExt.set(`https://engine.zan.bz/${winSnip.url}`, winSnip.size);
+          fs.writeFileSync(path.join(stageDir, "win32-x64.manifest.json"), JSON.stringify(winSnip));
+          return "";
+        }
+        throw new Error(`Unexpected: ${cmd} ${args.join(" ")}`);
+      });
+
+      const res = await runCutHosts(
+        {
+          repo: fx.repo,
+          version: "0.5.14",
+          outDir,
+          externalGithubCoordination: true,
+          skipFreeze: true,
+          allowOpenEnginePrs: "triaged & frozen on control host",
+        },
+        {
+          run: runZeroGh,
+          getFreeBytes: plentyDisk,
+          env: wranglerEnv,
+          existsSync: fakeExists,
+          nowSec: () => 1700000300,
+          fetchImpl: async (url) => {
+            if (!r2StateExt.has(url)) return { status: 404, body: { cancel: async () => {} } };
+            return {
+              status: 200,
+              headers: { get: (k) => (k.toLowerCase() === "content-length" ? String(r2StateExt.get(url)) : null) },
+              body: { cancel: async () => {} },
+            };
+          },
+        },
+      );
+      assert.equal(ghCalls, 0);
+      assert.equal(res.externalGithubCoordination, true);
+      assert.equal(res.freezeSet, false);
+      assert.equal(res.lockReleaseError, null);
+      assert.equal(res.r2UploadMethod, "wrangler");
+      assert.ok(fs.existsSync(path.join(outDir, "0.5.14-darwin-arm64.manifest.json")));
+      assert.ok(fs.existsSync(path.join(outDir, "0.5.14-win32-x64.manifest.json")));
+    } finally {
+      fx.cleanup();
+    }
+  });
+
+  it("rejects value flags swallowing subsequent --flags (e.g. --allow-open-engine-prs --dry-run)", () => {
+    assert.throws(
+      () => parseCliArgs([
+        "cut-hosts", "--version", "0.5.15", "--external-github-coordination",
+        "--skip-freeze", "--allow-open-engine-prs", "--dry-run",
+      ]),
+      /--allow-open-engine-prs requires a value/,
+    );
+    assert.throws(
+      () => parseCliArgs(["cut-hosts", "--version", "--dry-run"]),
+      /--version requires a value/,
+    );
+  });
+
+  it("fails closed when post-upload HEAD 200 has missing, empty, or non-decimal Content-Length without writing manifest or running GCP", async () => {
+    const fx = createFixtureRepo({ driftMode: "both" });
+    try {
+      const basePath = process.env.PATH || "/usr/bin:/bin";
+      const wranglerEnv = { PATH: `/fake/bin:${basePath}`, HOME: "/tmp/test-home", SENTRY_AUTH_TOKEN: "dummy-sentry-token" };
+      const fakeExists = (p) => p === "/fake/bin/wrangler";
+
+      for (const [label, badHeader] of [
+        ["missing", null],
+        ["empty", ""],
+        ["scientific", "3e0"],
+      ]) {
+        const outDir = path.join(fx.tmp, `out-bad-cl-${label}`);
+        let uploaded = false;
+        let gcpCalled = false;
+        const wranglerEnvs = [];
+        const runBadCl = makeGitRunner(fx, (cmd, args, opts) => {
+          if (cmd === "gh" && args[1] === "graphql") return graphqlPrsResponse([]);
+          if (cmd === "gh" && args[0] === "api" && args.includes("POST") && args.some((a) => a.includes("/actions/variables"))) return "";
+          if (cmd === "gh" && args[0] === "variable") return "";
+          const auth = gcloudAuthHandler("operator@example.com")(cmd, args);
+          if (auth !== null) return auth;
+          if (cmd === process.execPath && args[0].endsWith("build-mac-host.mjs")) {
+            const manifestOut = args[args.indexOf("--manifest-out") + 1];
+            const snip = makeSnippet(fx.repo, fx.headSha, "darwin-arm64", "0.5.14", SHA_MAC_2, TREE_MAC);
+            const buf = Buffer.from("abc"); // 3 bytes so "3e0" equals 3 if parsed loosely
+            snip.size = buf.length;
+            fs.writeFileSync(path.join(path.dirname(manifestOut), path.basename(snip.url)), buf);
+            fs.writeFileSync(manifestOut, JSON.stringify(snip));
+            return "";
+          }
+          if (cmd === "/fake/bin/wrangler") {
+            wranglerEnvs.push(opts?.env || {});
+            uploaded = true;
+            return "";
+          }
+          if (cmd === process.execPath && args[0].endsWith("gcp-win-release.mjs")) {
+            gcpCalled = true;
+            return "";
+          }
+          throw new Error(`Unexpected: ${cmd} ${args.join(" ")}`);
+        });
+
+        await assert.rejects(
+          () => runCutHosts({ repo: fx.repo, version: "0.5.14", outDir }, {
+            run: runBadCl,
+            getFreeBytes: plentyDisk,
+            env: wranglerEnv,
+            existsSync: fakeExists,
+            nowSec: () => 1700000400,
+            fetchImpl: async () => {
+              if (!uploaded) return { status: 404, body: { cancel: async () => {} } };
+              return {
+                status: 200,
+                headers: { get: (k) => (k.toLowerCase() === "content-length" ? badHeader : null) },
+                body: { cancel: async () => {} },
+              };
+            },
+          }),
+          /R2 HEAD content-length mismatch/,
+        );
+        assert.equal(fs.existsSync(path.join(outDir, "0.5.14-darwin-arm64.manifest.json")), false, `${label}: formal manifest must not be written`);
+        assert.equal(gcpCalled, false, `${label}: gcp-win-release.mjs must not be invoked`);
+        assert.equal(wranglerEnvs.length, 1);
+        assert.equal("SENTRY_AUTH_TOKEN" in wranglerEnvs[0], false, `${label}: SENTRY_AUTH_TOKEN must be stripped from wrangler env`);
+        assert.equal(wranglerEnvs[0].HOME, "/tmp/test-home");
+      }
     } finally {
       fx.cleanup();
     }

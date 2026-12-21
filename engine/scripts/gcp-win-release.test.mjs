@@ -1048,3 +1048,200 @@ with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as zf:
     "non-sentry child processes must never receive SENTRY_AUTH_TOKEN",
   );
 });
+
+test("finalizeWinHostArtifacts --upload-r2 supports wrangler fallback, 300 MiB guard, and fail-closed when neither token nor wrangler exists", async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "zan-win-wrangler-test-"));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+
+  const hostDir = path.join(tmp, "stage", "zan-host-win32-x64");
+  fs.mkdirSync(hostDir, { recursive: true });
+  fs.writeFileSync(path.join(hostDir, "chrome.exe"), "MZ-chrome-exe");
+  fs.writeFileSync(path.join(hostDir, "chrome.dll"), "MZ-chrome-dll");
+  fs.writeFileSync(path.join(hostDir, "chrome_elf.dll"), "MZ-chrome-elf");
+
+  const outDir = path.join(tmp, "out");
+  const zipPath = path.join(outDir, "zan-engine-0.5.14-m159.0.8154.113-win32-x64.zip");
+  const prevZip = path.join(tmp, "zan-engine-0.5.13-m159.0.8154.113-win32-x64.zip");
+  fs.mkdirSync(outDir, { recursive: true });
+  execFileSync("python3", [
+    "-c",
+    `import os, sys, zipfile
+root, out = sys.argv[1], sys.argv[2]
+with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as zf:
+  for fn in sorted(os.listdir(root)):
+    zf.write(os.path.join(root, fn), f"zan-host-win32-x64/{fn}")`,
+    hostDir,
+    zipPath,
+  ]);
+  fs.copyFileSync(zipPath, prevZip);
+  const zipSize = fs.statSync(zipPath).size;
+
+  const opts = parseReleaseArgs(
+    ["--engine-version", "0.5.14-m159.0.8154.113", "--out-dir", outDir, "--prev-zip", prevZip, "--upload-r2"],
+    { repoDir },
+  );
+  const fakeReceipt = {
+    schemaVersion: 2,
+    source: "receipt",
+    artifactSha256: "a".repeat(64),
+    zanCommit: "1".repeat(40),
+    zanTree: "2".repeat(40),
+    chromiumCommit: opts.expectedChromiumCommit,
+    overlayDigest: `git-tree:${"3".repeat(40)}`,
+    patchDigest: `sha256:${"4".repeat(64)}`,
+    gnProfile: "default",
+    gnArgsSha256: "5".repeat(64),
+    platform: "win32-x64",
+  };
+  const makeDelta = ({ deltaOut, deltaUrl }) => {
+    const buf = Buffer.from("tiny-delta");
+    fs.writeFileSync(deltaOut, buf);
+    return {
+      fromEngineVersion: "0.5.13-m159.0.8154.113",
+      fromTreeSha256: "d".repeat(64),
+      toTreeSha256: "c".repeat(64),
+      url: deltaUrl,
+      sha256: "e".repeat(64),
+      size: buf.length,
+      format: "zdelta-v1",
+    };
+  };
+
+  // 1) No CF token + wrangler in PATH -> pre-upload HEAD 404, uploads .zip and .zdelta via wrangler, then post-upload HEAD 200 + content-length.
+  const wranglerCalls = [];
+  const headCalls = [];
+  const uploadedUrls = new Map();
+  const wranglerEnv = { PATH: "/fake/bin" };
+  const fakeExists = (p) => p === "/fake/bin/wrangler";
+  const res = await finalizeWinHostArtifacts(opts, {
+    zipPath,
+    resolvedSha: "1".repeat(40),
+    log: () => {},
+    env: wranglerEnv,
+    existsSync: fakeExists,
+    run: (cmd, args, runOpts) => {
+      if (cmd === "unzip") return execFileSync(cmd, args, runOpts);
+      wranglerCalls.push([cmd, ...args]);
+      const bucketKey = args[3];
+      const key = bucketKey.slice("zan-engine/".length);
+      const localFile = args[args.indexOf("--file") + 1];
+      uploadedUrls.set(`https://engine.zan.bz/${key}`, fs.statSync(localFile).size);
+      return "";
+    },
+    fetchImpl: async (url, init = {}) => {
+      headCalls.push({ url, method: init.method });
+      if (!uploadedUrls.has(url)) {
+        return { status: 404, body: { cancel: async () => {} } };
+      }
+      return {
+        status: 200,
+        headers: { get: (k) => (k.toLowerCase() === "content-length" ? String(uploadedUrls.get(url)) : null) },
+        body: { cancel: async () => {} },
+      };
+    },
+    buildDelta: makeDelta,
+    buildRecordFn: (sha256) => ({ ...fakeReceipt, artifactSha256: sha256 }),
+    uploadFn: () => {
+      throw new Error("CF API uploadFn must not be called when using wrangler fallback");
+    },
+  });
+
+  assert.equal(wranglerCalls.length, 2);
+  assert.deepEqual(wranglerCalls[0], [
+    "/fake/bin/wrangler",
+    "r2",
+    "object",
+    "put",
+    "zan-engine/0.5.14-m159.0.8154.113/zan-engine-0.5.14-m159.0.8154.113-win32-x64.zip",
+    "--file",
+    zipPath,
+    "--remote",
+    "--content-type",
+    "application/zip",
+    "--cache-control",
+    "public, max-age=31536000, immutable",
+  ]);
+  assert.deepEqual(wranglerCalls[1], [
+    "/fake/bin/wrangler",
+    "r2",
+    "object",
+    "put",
+    "zan-engine/0.5.14-m159.0.8154.113/deltas/win32-x64-from-0.5.13-m159.0.8154.113.zdelta",
+    "--file",
+    path.join(outDir, "win32-x64-from-0.5.13-m159.0.8154.113.zdelta"),
+    "--remote",
+    "--content-type",
+    "application/octet-stream",
+    "--cache-control",
+    "public, max-age=31536000, immutable",
+  ]);
+  assert.equal(headCalls.length, 4);
+  assert.ok(headCalls.every((c) => c.method === "HEAD" && c.url.startsWith("https://engine.zan.bz/")));
+  assert.equal(res.uploadResults.length, 2);
+  assert.equal(res.uploadResults[0].method, "wrangler");
+
+  // 2) Existing immutable R2 object (pre-upload HEAD 200) -> fail closed with 0 wrangler calls.
+  let wranglerCalledOnExisting = false;
+  await assert.rejects(
+    () =>
+      finalizeWinHostArtifacts(opts, {
+        zipPath,
+        resolvedSha: "1".repeat(40),
+        log: () => {},
+        env: wranglerEnv,
+        existsSync: fakeExists,
+        run: (cmd, args, runOpts) => {
+          if (cmd === "unzip") return execFileSync(cmd, args, runOpts);
+          wranglerCalledOnExisting = true;
+          return "";
+        },
+        fetchImpl: async () => ({
+          status: 200,
+          headers: { get: (k) => (k.toLowerCase() === "content-length" ? String(zipSize) : null) },
+          body: { cancel: async () => {} },
+        }),
+        buildDelta: makeDelta,
+        buildRecordFn: (sha256) => ({ ...fakeReceipt, artifactSha256: sha256 }),
+      }),
+    /Refusing to overwrite existing immutable R2 object/,
+  );
+  assert.equal(wranglerCalledOnExisting, false);
+
+  // 3) No CF token + no wrangler -> fail closed.
+  await assert.rejects(
+    () =>
+      finalizeWinHostArtifacts(opts, {
+        zipPath,
+        resolvedSha: "1".repeat(40),
+        log: () => {},
+        env: { PATH: "/empty/bin" },
+        existsSync: () => false,
+        buildDelta: makeDelta,
+        buildRecordFn: (sha256) => ({ ...fakeReceipt, artifactSha256: sha256 }),
+      }),
+    /--upload-r2 requires CLOUDFLARE_ACCOUNT_ID.*wrangler/,
+  );
+
+  // 4) wrangler + file >= 300 MiB -> fail closed before calling wrangler.
+  let wranglerCalledOnOversize = false;
+  await assert.rejects(
+    () =>
+      finalizeWinHostArtifacts(opts, {
+        zipPath,
+        resolvedSha: "1".repeat(40),
+        log: () => {},
+        env: wranglerEnv,
+        existsSync: fakeExists,
+        statSync: () => ({ isFile: () => true, size: 300 * 1024 * 1024 }),
+        run: (cmd, args, runOpts) => {
+          if (cmd === "unzip") return execFileSync(cmd, args, runOpts);
+          wranglerCalledOnOversize = true;
+          return "";
+        },
+        buildDelta: makeDelta,
+        buildRecordFn: (sha256) => ({ ...fakeReceipt, artifactSha256: sha256 }),
+      }),
+    /300 MiB.*CLOUDFLARE_ACCOUNT_ID/,
+  );
+  assert.equal(wranglerCalledOnOversize, false);
+});

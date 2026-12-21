@@ -15,7 +15,12 @@ import { fileURLToPath } from "node:url";
 import { buildPionTool } from "../../scripts/release/win-pion-build.mjs";
 import { assertCleanZanEngineTree, readPatchSurface, shouldKeepDelta } from "./build-mac-host.mjs";
 import { GN_PROFILES, recordFor } from "./engine-build-id.mjs";
-import { hashFile, uploadEngineFiles } from "./upload-engine-r2.mjs";
+import {
+  hashFile,
+  resolveR2UploadAuth,
+  uploadEngineFiles,
+  uploadEngineFilesWithWrangler,
+} from "./upload-engine-r2.mjs";
 import { compare, inventory, markdown } from "./verify-host-artifacts.mjs";
 
 const PLATFORM = "win32-x64";
@@ -701,6 +706,8 @@ export async function finalizeWinHostArtifacts(
     buildRecordFn = (sha256) => recordFor(opts.repoDir, resolvedSha, PLATFORM, sha256, "receipt", opts.gnProfile || "default"),
     uploadFn = uploadEngineFiles,
     env = process.env,
+    existsSync = fs.existsSync,
+    statSync = fs.statSync,
   } = {},
 ) {
   const { sha256, size } = hashFile(zipPath);
@@ -798,18 +805,38 @@ export async function finalizeWinHostArtifacts(
     for (const d of deltas) {
       if (deltaOut) files.push({ localPath: deltaOut, r2Key: d.url });
     }
-    uploadResults = await uploadFn(
-      {
-        files,
-        dryRun: false,
-        allowOverwrite: false,
-        accountId: (env.CLOUDFLARE_ACCOUNT_ID || "").trim(),
-        apiToken: (env.ZAN_ENGINE_CF_API_TOKEN || env.CLOUDFLARE_API_TOKEN || "").trim(),
-        bucket: (env.ZAN_ENGINE_R2_BUCKET || DEFAULT_R2_BUCKET).trim(),
-        r2BaseUrl: (env.ZAN_ENGINE_R2_BASE_URL || opts.r2BaseUrl || DEFAULT_R2_BASE_URL).trim().replace(/\/+$/, ""),
-      },
-      { fetchImpl, log },
-    );
+    const r2BaseUrl = (env.ZAN_ENGINE_R2_BASE_URL || opts.r2BaseUrl || DEFAULT_R2_BASE_URL).trim().replace(/\/+$/, "");
+    const r2Auth = resolveR2UploadAuth({ env, existsSync });
+    if (!r2Auth) {
+      throw new Error(
+        "--upload-r2 requires CLOUDFLARE_ACCOUNT_ID and ZAN_ENGINE_CF_API_TOKEN (or CLOUDFLARE_API_TOKEN), or wrangler in PATH",
+      );
+    }
+    if (r2Auth.method === "api") {
+      uploadResults = await uploadFn(
+        {
+          files,
+          dryRun: false,
+          allowOverwrite: false,
+          accountId: r2Auth.accountId,
+          apiToken: r2Auth.apiToken,
+          bucket: r2Auth.bucket,
+          r2BaseUrl,
+        },
+        { fetchImpl, log },
+      );
+    } else {
+      uploadResults = await uploadEngineFilesWithWrangler(
+        {
+          files,
+          wranglerBin: r2Auth.wranglerBin,
+          allowOverwrite: false,
+          bucket: r2Auth.bucket,
+          r2BaseUrl,
+        },
+        { run, fetchImpl, log, env, statSync, verify: true, stdio: "inherit" },
+      );
+    }
   }
 
   log(JSON.stringify(snippet, null, 2));
@@ -818,7 +845,15 @@ export async function finalizeWinHostArtifacts(
 
 export async function runWinRelease(
   opts,
-  { run = execFileSync, log = console.log, sleep = sleepMs, fetchImpl = fetch, env = process.env } = {},
+  {
+    run = execFileSync,
+    log = console.log,
+    sleep = sleepMs,
+    fetchImpl = fetch,
+    env = process.env,
+    existsSync = fs.existsSync,
+    statSync = fs.statSync,
+  } = {},
 ) {
   const startMs = Date.now();
   const cleanEnv = stripSentryToken(env);
@@ -890,10 +925,11 @@ export async function runWinRelease(
   }
 
   if (opts.uploadR2) {
-    const accountId = (env.CLOUDFLARE_ACCOUNT_ID || "").trim();
-    const apiToken = (env.ZAN_ENGINE_CF_API_TOKEN || env.CLOUDFLARE_API_TOKEN || "").trim();
-    if (!accountId || !apiToken) {
-      throw new Error("--upload-r2 requires CLOUDFLARE_ACCOUNT_ID and ZAN_ENGINE_CF_API_TOKEN (or CLOUDFLARE_API_TOKEN)");
+    const r2Auth = resolveR2UploadAuth({ env, existsSync });
+    if (!r2Auth) {
+      throw new Error(
+        "--upload-r2 requires CLOUDFLARE_ACCOUNT_ID and ZAN_ENGINE_CF_API_TOKEN (or CLOUDFLARE_API_TOKEN), or wrangler in PATH",
+      );
     }
   }
   if (opts.uploadSymbols) {
@@ -1123,7 +1159,16 @@ export async function runWinRelease(
       }
     }
 
-    const finalized = await finalizeWinHostArtifacts(opts, { zipPath: zipFinal, resolvedSha, run, log, fetchImpl, env: cleanEnv });
+    const finalized = await finalizeWinHostArtifacts(opts, {
+      zipPath: zipFinal,
+      resolvedSha,
+      run,
+      log,
+      fetchImpl,
+      env: cleanEnv,
+      existsSync,
+      statSync,
+    });
     return { ...finalized, symbolsUploaded };
   } catch (err) {
     primaryErr = err;

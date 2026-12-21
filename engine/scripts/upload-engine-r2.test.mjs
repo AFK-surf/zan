@@ -10,6 +10,7 @@ import {
   contentTypeFor,
   parseUploadArgs,
   uploadEngineFiles,
+  uploadEngineFilesWithWrangler,
 } from "./upload-engine-r2.mjs";
 
 function fakeResponse(status, headers = {}, text = "") {
@@ -226,4 +227,42 @@ test("sets application/json Content-Type for .json and supports --no-cache / --c
   });
   assert.equal(putHeaders["Content-Type"], "application/json");
   assert.equal(putHeaders["Cache-Control"], NO_CACHE_CONTROL);
+});
+
+test("uploadEngineFilesWithWrangler strips SENTRY_AUTH_TOKEN from child env while preserving PATH and HOME", async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "zan-upload-wrangler-env-"));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const file = path.join(tmp, "host.tar.gz");
+  const payload = "wrangler-payload";
+  fs.writeFileSync(file, payload);
+
+  const receivedEnvs = [];
+  let uploaded = false;
+  await uploadEngineFilesWithWrangler(
+    {
+      files: [{ localPath: file, r2Key: "0.5.15/host.tar.gz" }],
+      wranglerBin: "/fake/bin/wrangler",
+      bucket: "zan-engine",
+      r2BaseUrl: "https://engine.zan.bz",
+    },
+    {
+      env: {
+        PATH: "/fake/bin:/usr/bin",
+        HOME: "/tmp/test-home",
+        SENTRY_AUTH_TOKEN: "dummy-sentry-token",
+      },
+      run: (_cmd, _args, opts) => {
+        receivedEnvs.push(opts.env);
+        uploaded = true;
+        return "";
+      },
+      fetchImpl: async () => (uploaded ? fakeResponse(200, { "content-length": payload.length }) : fakeResponse(404)),
+      log: () => {},
+    },
+  );
+
+  assert.equal(receivedEnvs.length, 1);
+  assert.equal("SENTRY_AUTH_TOKEN" in receivedEnvs[0], false);
+  assert.equal(receivedEnvs[0].PATH, "/fake/bin:/usr/bin");
+  assert.equal(receivedEnvs[0].HOME, "/tmp/test-home");
 });

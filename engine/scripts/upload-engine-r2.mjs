@@ -21,6 +21,115 @@ const DEFAULT_R2_BASE_URL = "https://engine.zan.bz";
 const DEFAULT_API_BASE_URL = "https://api.cloudflare.com/client/v4";
 export const DEFAULT_CACHE_CONTROL = "public, max-age=31536000, immutable";
 export const NO_CACHE_CONTROL = "no-cache, max-age=0";
+export const WRANGLER_MAX_OBJECT_BYTES = 300 * 1024 * 1024;
+
+function isExecutableFile(p, existsSync = fs.existsSync) {
+  if (!p) return false;
+  if (existsSync !== fs.existsSync) return Boolean(existsSync(p));
+  try {
+    const st = fs.statSync(p);
+    if (!st.isFile()) return false;
+    fs.accessSync(p, fs.constants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function findWranglerInPath({ env = process.env, existsSync = fs.existsSync } = {}) {
+  for (const dir of (env.PATH || "").split(path.delimiter)) {
+    if (!dir) continue;
+    const full = path.join(dir, "wrangler");
+    if (isExecutableFile(full, existsSync)) return full;
+  }
+  return "";
+}
+
+export function resolveR2UploadAuth({ env = process.env, existsSync = fs.existsSync } = {}) {
+  const accountId = (env.CLOUDFLARE_ACCOUNT_ID || "").trim();
+  const apiToken = (env.ZAN_ENGINE_CF_API_TOKEN || env.CLOUDFLARE_API_TOKEN || "").trim();
+  const bucket = (env.ZAN_ENGINE_R2_BUCKET || DEFAULT_BUCKET).trim();
+  if (accountId && apiToken) {
+    return { method: "api", accountId, apiToken, bucket };
+  }
+  const wranglerBin = findWranglerInPath({ env, existsSync });
+  if (wranglerBin) {
+    return { method: "wrangler", wranglerBin, bucket };
+  }
+  return null;
+}
+
+export function assertWranglerFileSizes(files, { statSync = fs.statSync } = {}) {
+  const sized = [];
+  for (const spec of files) {
+    const st = statSync(spec.localPath);
+    if (!st.isFile()) throw new Error(`Not a regular file: ${spec.localPath}`);
+    if (st.size <= 0) throw new Error(`Refusing to upload empty file: ${spec.localPath}`);
+    if (st.size >= WRANGLER_MAX_OBJECT_BYTES) {
+      throw new Error(
+        `File ${spec.localPath} (${st.size} bytes) meets or exceeds wrangler's 300 MiB (${WRANGLER_MAX_OBJECT_BYTES} bytes) upload limit; set CLOUDFLARE_ACCOUNT_ID and ZAN_ENGINE_CF_API_TOKEN to upload via CF API Token instead`,
+      );
+    }
+    sized.push({ ...spec, size: st.size });
+  }
+  return sized;
+}
+
+export async function uploadEngineFilesWithWrangler(
+  {
+    files,
+    wranglerBin,
+    allowOverwrite = false,
+    bucket = DEFAULT_BUCKET,
+    r2BaseUrl = DEFAULT_R2_BASE_URL,
+    cacheControl = DEFAULT_CACHE_CONTROL,
+  },
+  { run, fetchImpl = fetch, log = console.log, env = process.env, statSync = fs.statSync, verify = true, cwd, stdio } = {},
+) {
+  if (!Array.isArray(files) || files.length === 0) {
+    throw new Error("At least one file is required for wrangler R2 upload");
+  }
+  if (!bucket) throw new Error("R2 bucket name is required");
+  if (!wranglerBin) throw new Error("wrangler executable is required");
+  const sizedFiles = assertWranglerFileSizes(files, { statSync });
+  const baseUrl = r2BaseUrl.trim().replace(/\/+$/, "");
+  const childEnv = { ...env };
+  delete childEnv.SENTRY_AUTH_TOKEN;
+  const runOpts = { env: childEnv, ...(cwd ? { cwd } : {}), ...(stdio ? { stdio } : {}) };
+  const results = [];
+  for (const { localPath, r2Key, size } of sizedFiles) {
+    const publicUrl = new URL(r2Key, `${baseUrl}/`).href;
+    if (!allowOverwrite) {
+      await assertObjectAbsent(publicUrl, r2Key, fetchImpl);
+    }
+    const contentType = contentTypeFor(r2Key);
+    log(`Uploading ${localPath} (${size} bytes) via wrangler -> r2://${bucket}/${r2Key} ...`);
+    run(
+      wranglerBin,
+      [
+        "r2",
+        "object",
+        "put",
+        `${bucket}/${r2Key}`,
+        "--file",
+        localPath,
+        "--remote",
+        "--content-type",
+        contentType,
+        "--cache-control",
+        cacheControl,
+      ],
+      runOpts,
+    );
+    let verified = null;
+    if (verify) {
+      verified = await probePinUrl(publicUrl, size, r2Key, fetchImpl);
+      log(`Verified ${publicUrl} (${verified.method} HTTP ${verified.status}, ${verified.size} bytes)`);
+    }
+    results.push({ localPath, r2Key, size, publicUrl, verified, method: "wrangler", dryRun: false });
+  }
+  return results;
+}
 
 export function parseFileSpec(spec) {
   if (typeof spec !== "string" || !spec) {
