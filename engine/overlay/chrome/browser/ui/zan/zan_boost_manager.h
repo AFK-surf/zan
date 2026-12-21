@@ -47,7 +47,7 @@ class ZanBoostManager : public TabStripModelObserver,
   void ToggleBoost(const base::DictValue& params, WriteDoneCallback callback);
   void DeleteBoost(const base::DictValue& params, WriteDoneCallback callback);
   bool StartZap(std::string* error_out);
-  void StopZap(bool notify = true);
+  void StopZap(bool notify = true, bool flush_pending = true);
   void UndoZap(const base::DictValue& params, WriteDoneCallback callback);
   void ResetZaps(const base::DictValue& params, WriteDoneCallback callback);
 
@@ -66,9 +66,28 @@ class ZanBoostManager : public TabStripModelObserver,
   };
 
   void EnsureStoreSubscription();
+  struct DeferredZapOp {
+    DeferredZapOp();
+    DeferredZapOp(std::string host,
+                  std::vector<ZapOp> ops,
+                  ZapEpochToken epoch_token,
+                  std::string expected_pid,
+                  bool sync_overlay_if_unchanged);
+    DeferredZapOp(DeferredZapOp&&);
+    DeferredZapOp& operator=(DeferredZapOp&&);
+    ~DeferredZapOp();
+
+    std::string host;
+    std::vector<ZapOp> ops;
+    ZapEpochToken epoch_token;
+    std::string expected_pid;
+    bool sync_overlay_if_unchanged = false;
+  };
   void OnSharedStoreChanged(uintptr_t origin_id, const base::DictValue& payload);
-  void ReloadFromStore();
-  void OnStoreRead(uint64_t seq, std::string profile_id, base::DictValue state);
+  bool ReloadFromStore(bool is_recovery = false);
+  void OnStoreRead(uint64_t seq, uint64_t read_start_mutation_seq,
+                   std::string profile_id, base::DictValue state);
+  void CompleteRecoveryAndFlushDeferred();
   void ApplyBoostListFromStore(const base::ListValue* list);
   void OnWriteComplete(uint64_t write_seq, std::string expected_pid,
                        WriteDoneCallback cb, bool ok, uint64_t ver,
@@ -81,10 +100,29 @@ class ZanBoostManager : public TabStripModelObserver,
   void UpsertLocal(BoostConfig config, const BoostEntry* previous = nullptr);
   std::string ResolveTargetHost(const base::DictValue& params) const;
   void CommitBoostUpdate(const BoostConfig& cfg, bool update_css,
-                         WriteDoneCallback callback);
+                         WriteDoneCallback callback,
+                         bool clear_zap_pending = false);
   void PersistPatch(base::DictValue patch, WriteDoneCallback callback);
+  void ApplyPeerHostMutation(const std::string& host, bool is_delete);
+  static std::vector<base::WeakPtr<ZanBoostManager>> SnapshotPeersForProfile(
+      const ZanBoostManager* self,
+      const std::string& pid);
   void PollZapQueue();
-  void OnZapDrainResult(uint64_t generation, base::Value result);
+  void OnZapDrainResult(uint64_t generation,
+                        ZapEpochToken epoch_token,
+                        std::string expected_pid,
+                        std::string target_host,
+                        base::Value result);
+  void OnZapStopDrainResult(ZapEpochToken epoch_token,
+                            std::string expected_pid,
+                            std::string target_host,
+                            base::Value result);
+  void ApplyZapOpsToHost(const std::string& host,
+                         const std::vector<ZapOp>& ops,
+                         const ZapEpochToken& epoch_token,
+                         const std::string& expected_pid,
+                         bool sync_overlay_if_unchanged);
+  void SyncZapOverlayState(bool clear_pending = false);
   void NotifyStateChanged() { if (on_state_changed_) on_state_changed_.Run(); }
 
   base::RepeatingClosure on_state_changed_;
@@ -98,10 +136,14 @@ class ZanBoostManager : public TabStripModelObserver,
   base::CallbackListSubscription store_subscription_;
   base::ScopedObservation<Profile, ProfileObserver> profile_observation_{this};
   uint64_t store_read_seq_ = 0;
+  bool recovery_reload_pending_ = false;
+  std::vector<DeferredZapOp> deferred_zap_ops_;
 
   bool zap_active_ = false;
   bool zap_drain_in_flight_ = false;
   uint64_t zap_generation_ = 0;
+  uint64_t local_profile_epoch_ = 0;
+  ZapEpochMap local_host_cancel_epochs_;
   raw_ptr<content::WebContents> zap_target_wc_ = nullptr;
   std::string zap_target_host_;
   base::RepeatingTimer zap_poll_timer_;
