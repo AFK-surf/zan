@@ -114,14 +114,24 @@ SkBitmap ExtractBestFaviconBitmap(const gfx::Image& image) {
   if (image.IsEmpty()) return SkBitmap();
   const gfx::ImageSkia skia = image.AsImageSkia();
   if (!skia.isNull()) {
-    SkBitmap best; float best_scale = 0.0f; int64_t best_area = 0;
+    // Chromium's FaviconHandler returns a kImageRepPNG-backed gfx::Image whose
+    // ImageSkia wraps a lazy PNGImageSource with an empty image_reps() list
+    // until materialized. EnsureRepsForSupportedScales() decodes each supported
+    // scale (1x, 2x) without upscaling 1x-only PNGs.
+    skia.EnsureRepsForSupportedScales();
+    SkBitmap best;
+    float best_scale = 0.0f;
+    int64_t best_area = 0;
     for (const gfx::ImageSkiaRep& rep : skia.image_reps()) {
       if (rep.is_null()) continue;
       const SkBitmap& bmp = rep.GetBitmap();
       if (bmp.drawsNothing() || bmp.width() <= 0 || bmp.height() <= 0) continue;
       const int64_t area = int64_t{bmp.width()} * bmp.height();
-      if (best.drawsNothing() || rep.scale() > best_scale || (rep.scale() == best_scale && area > best_area)) {
-        best = bmp; best_scale = rep.scale(); best_area = area;
+      if (best.drawsNothing() || rep.scale() > best_scale ||
+          (rep.scale() == best_scale && area > best_area)) {
+        best = bmp;
+        best_scale = rep.scale();
+        best_area = area;
       }
     }
     if (!best.drawsNothing()) return best;
@@ -132,7 +142,7 @@ SkBitmap ExtractBestFaviconBitmap(const gfx::Image& image) {
 SkBitmap ResizeFaviconBitmapForPush(const SkBitmap& bitmap) {
   if (bitmap.drawsNothing()) return SkBitmap();
   const FaviconDimensions d = ComputeFaviconTargetSize(bitmap.width(), bitmap.height());
-  return !d.valid ? SkBitmap() : (d.needs_resize ? skia::ImageOperations::Resize(bitmap, skia::ImageOperations::RESIZE_BOX, d.width, d.height) : bitmap);
+  return !d.valid ? SkBitmap() : (d.needs_resize ? skia::ImageOperations::Resize(bitmap, skia::ImageOperations::RESIZE_LANCZOS3, d.width, d.height) : bitmap);
 }
 
 void RequestExtensionFaviconAsync(content::BrowserContext* ctx, const std::string& scope,
@@ -188,7 +198,7 @@ bool PushFaviconBitmapIfChanged(const std::string& scope,
   }
 
   SkBitmap src = dims.needs_resize
-                     ? skia::ImageOperations::Resize(bitmap, skia::ImageOperations::RESIZE_BOX, dims.width, dims.height)
+                     ? skia::ImageOperations::Resize(bitmap, skia::ImageOperations::RESIZE_LANCZOS3, dims.width, dims.height)
                      : bitmap;
   if (src.drawsNothing()) return false;
   std::optional<std::vector<uint8_t>> png =
