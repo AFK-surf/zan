@@ -11,6 +11,7 @@
 //       [--dry-run]
 import crypto from "node:crypto";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { Readable } from "node:stream";
 import { fileURLToPath } from "node:url";
@@ -40,7 +41,7 @@ export function findWranglerInPath({ env = process.env, existsSync = fs.existsSy
   for (const dir of (env.PATH || "").split(path.delimiter)) {
     if (!dir) continue;
     const full = path.join(dir, "wrangler");
-    if (isExecutableFile(full, existsSync)) return full;
+    if (isExecutableFile(full, existsSync)) return path.resolve(full);
   }
   return "";
 }
@@ -62,15 +63,16 @@ export function resolveR2UploadAuth({ env = process.env, existsSync = fs.existsS
 export function assertWranglerFileSizes(files, { statSync = fs.statSync } = {}) {
   const sized = [];
   for (const spec of files) {
-    const st = statSync(spec.localPath);
-    if (!st.isFile()) throw new Error(`Not a regular file: ${spec.localPath}`);
-    if (st.size <= 0) throw new Error(`Refusing to upload empty file: ${spec.localPath}`);
+    const localPath = path.resolve(spec.localPath);
+    const st = statSync(localPath);
+    if (!st.isFile()) throw new Error(`Not a regular file: ${localPath}`);
+    if (st.size <= 0) throw new Error(`Refusing to upload empty file: ${localPath}`);
     if (st.size >= WRANGLER_MAX_OBJECT_BYTES) {
       throw new Error(
-        `File ${spec.localPath} (${st.size} bytes) meets or exceeds wrangler's 300 MiB (${WRANGLER_MAX_OBJECT_BYTES} bytes) upload limit; set CLOUDFLARE_ACCOUNT_ID and ZAN_ENGINE_CF_API_TOKEN to upload via CF API Token instead`,
+        `File ${localPath} (${st.size} bytes) meets or exceeds wrangler's 300 MiB (${WRANGLER_MAX_OBJECT_BYTES} bytes) upload limit; set CLOUDFLARE_ACCOUNT_ID and ZAN_ENGINE_CF_API_TOKEN to upload via CF API Token instead`,
       );
     }
-    sized.push({ ...spec, size: st.size });
+    sized.push({ ...spec, localPath, size: st.size });
   }
   return sized;
 }
@@ -91,44 +93,53 @@ export async function uploadEngineFilesWithWrangler(
   }
   if (!bucket) throw new Error("R2 bucket name is required");
   if (!wranglerBin) throw new Error("wrangler executable is required");
+  const resolvedWranglerBin =
+    wranglerBin.includes("/") || wranglerBin.includes("\\") ? path.resolve(wranglerBin) : wranglerBin;
   const sizedFiles = assertWranglerFileSizes(files, { statSync });
   const baseUrl = r2BaseUrl.trim().replace(/\/+$/, "");
   const childEnv = { ...env };
   delete childEnv.SENTRY_AUTH_TOKEN;
-  const runOpts = { env: childEnv, ...(cwd ? { cwd } : {}), ...(stdio ? { stdio } : {}) };
+  const ownTmpCwd = cwd ? "" : fs.mkdtempSync(path.join(path.resolve(os.tmpdir()), "zan-wrangler-"));
+  const runOpts = { env: childEnv, cwd: cwd || ownTmpCwd, ...(stdio ? { stdio } : {}) };
   const results = [];
-  for (const { localPath, r2Key, size } of sizedFiles) {
-    const publicUrl = new URL(r2Key, `${baseUrl}/`).href;
-    if (!allowOverwrite) {
-      await assertObjectAbsent(publicUrl, r2Key, fetchImpl);
+  try {
+    for (const { localPath, r2Key, size } of sizedFiles) {
+      const publicUrl = new URL(r2Key, `${baseUrl}/`).href;
+      if (!allowOverwrite) {
+        await assertObjectAbsent(publicUrl, r2Key, fetchImpl);
+      }
+      const contentType = contentTypeFor(r2Key);
+      log(`Uploading ${localPath} (${size} bytes) via wrangler -> r2://${bucket}/${r2Key} ...`);
+      run(
+        resolvedWranglerBin,
+        [
+          "r2",
+          "object",
+          "put",
+          `${bucket}/${r2Key}`,
+          "--file",
+          localPath,
+          "--remote",
+          "--content-type",
+          contentType,
+          "--cache-control",
+          cacheControl,
+        ],
+        runOpts,
+      );
+      let verified = null;
+      if (verify) {
+        verified = await probePinUrl(publicUrl, size, r2Key, fetchImpl);
+        log(`Verified ${publicUrl} (${verified.method} HTTP ${verified.status}, ${verified.size} bytes)`);
+      }
+      results.push({ localPath, r2Key, size, publicUrl, verified, method: "wrangler", dryRun: false });
     }
-    const contentType = contentTypeFor(r2Key);
-    log(`Uploading ${localPath} (${size} bytes) via wrangler -> r2://${bucket}/${r2Key} ...`);
-    run(
-      wranglerBin,
-      [
-        "r2",
-        "object",
-        "put",
-        `${bucket}/${r2Key}`,
-        "--file",
-        localPath,
-        "--remote",
-        "--content-type",
-        contentType,
-        "--cache-control",
-        cacheControl,
-      ],
-      runOpts,
-    );
-    let verified = null;
-    if (verify) {
-      verified = await probePinUrl(publicUrl, size, r2Key, fetchImpl);
-      log(`Verified ${publicUrl} (${verified.method} HTTP ${verified.status}, ${verified.size} bytes)`);
+    return results;
+  } finally {
+    if (ownTmpCwd) {
+      fs.rmSync(ownTmpCwd, { recursive: true, force: true });
     }
-    results.push({ localPath, r2Key, size, publicUrl, verified, method: "wrangler", dryRun: false });
   }
-  return results;
 }
 
 export function parseFileSpec(spec) {

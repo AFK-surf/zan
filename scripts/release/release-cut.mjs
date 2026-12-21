@@ -200,8 +200,13 @@ export function discoverBaselines(baselineDir, { excludeEngineVersion = "" } = {
   const out = { "darwin-arm64": [], "win32-x64": [] };
   if (!baselineDir || !fs.existsSync(baselineDir)) return out;
   for (const ent of fs.readdirSync(baselineDir, { withFileTypes: true })) {
-    if (!ent.isFile()) continue;
+    if (!ent.isFile() && !ent.isSymbolicLink()) continue;
     const full = path.join(baselineDir, ent.name);
+    try {
+      if (!fs.statSync(full).isFile()) continue;
+    } catch {
+      continue;
+    }
     const macVer = inferPrevEngineVersion(ent.name);
     if (macVer && macVer !== excludeEngineVersion) { out["darwin-arm64"].push({ engineVersion: macVer, path: full }); continue; }
     const winVer = inferPrevWinEngineVersion(ent.name);
@@ -347,7 +352,7 @@ async function uploadReleaseArtifactsToR2({
   }
   await uploadEngineFilesWithWrangler(
     { files, wranglerBin: r2Auth.wranglerBin, allowOverwrite: false, bucket: r2Auth.bucket, r2BaseUrl },
-    { run, fetchImpl, env, statSync, verify: false, cwd: repo, log: () => {} },
+    { run, fetchImpl, env, statSync, verify: false, log: () => {} },
   );
   return "wrangler";
 }
@@ -511,13 +516,18 @@ async function tryReuseVerifiedSnippet({
       { url: snippet.url, sha256: snippet.sha256, size: snippet.size },
       ...(snippet.deltas || []).map((d) => ({ url: d.url, sha256: d.sha256, size: d.size })),
     ];
+    for (const obj of objects) {
+      if (!Number.isSafeInteger(obj.size) || obj.size <= 0) {
+        throw new Error(`Manifest snippet for ${platform} (${obj.url || filePath}) is missing positive integer size: ${JSON.stringify(obj.size)}`);
+      }
+    }
 
     if (!staged) {
       const headChecks = [];
       let allPresent = true;
       for (const obj of objects) {
         try {
-          headChecks.push(await verifyR2Head200(`${r2BaseUrl}/${obj.url}`, fetchImpl, { expectedSize: obj.size ?? null }));
+          headChecks.push(await verifyR2Head200(`${r2BaseUrl}/${obj.url}`, fetchImpl, { expectedSize: obj.size }));
         } catch (err) {
           if (err.httpStatus === 404) { allPresent = false; break; }
           throw err;
@@ -534,7 +544,7 @@ async function tryReuseVerifiedSnippet({
     for (const obj of objects) {
       const fullUrl = `${r2BaseUrl}/${obj.url}`;
       try {
-        headChecks.push(await verifyR2Head200(fullUrl, fetchImpl, { expectedSize: obj.size ?? null }));
+        headChecks.push(await verifyR2Head200(fullUrl, fetchImpl, { expectedSize: obj.size }));
         await verifyObjectSha256(fullUrl, obj.sha256, fetchImpl);
         presentCount++;
       } catch (err) {
@@ -556,13 +566,13 @@ async function tryReuseVerifiedSnippet({
         if (!fs.existsSync(localPath)) {
           throw new Error(`Partial R2 upload for ${platform}: ${obj.url} is missing on R2 and staged file ${localPath} is absent; manual recovery required`);
         }
-        await verifyLocalFileIntegrity(localPath, obj.size ?? null, obj.sha256);
+        await verifyLocalFileIntegrity(localPath, obj.size, obj.sha256);
         backfillFiles.push({ localPath, r2Key: obj.url });
       }
       await uploadReleaseArtifactsToR2({ repo, r2BaseUrl, files: backfillFiles, run, env, fetchImpl, existsSync, statSync });
       for (const obj of missing) {
         const fullUrl = `${r2BaseUrl}/${obj.url}`;
-        headChecks.push(await verifyR2Head200(fullUrl, fetchImpl, { expectedSize: obj.size ?? null }));
+        headChecks.push(await verifyR2Head200(fullUrl, fetchImpl, { expectedSize: obj.size }));
         await verifyObjectSha256(fullUrl, obj.sha256, fetchImpl);
       }
     }
