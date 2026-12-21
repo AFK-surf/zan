@@ -6,6 +6,16 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.5.15] - 2026-12-21
+
+### Added & Improved
+- **Boosts 2.0 right-side floating overlay (#989, #991, #992)**: Redesigned Boosts panel and Site Controls section as a non-modal right-side floating overlay modeled after Arc Boosts 2.0, adding custom Boost renaming, 20 font stacks, saturation and color controls, and an in-page Zap element picker.
+- **macOS last-window tab preservation & favicon startup speed (#998, #996, #997)**: Preserves tabs and pins when closing the last macOS window with a configurable window-close tab policy in Settings, adds a persistent per-profile favicon disk cache with fast startup prefetch, and persists macOS updater relaunch failures with restart UI feedback.
+- **Windows 11 polish, shortcuts & reliable exit (#1005, #1006, #1004, #1003, #1002, #1001, #1000, #999, #995, #993)**: Fixes an 8-second Windows exit hang by upgrading Invar to `2484f030`; dismisses sidebar popups cleanly before forwarding browser shortcuts (`Ctrl+Shift+S`, `Ctrl+W`, `Ctrl+T`, `Ctrl+L`, `Ctrl+,`); brings native Windows 11 Acrylic to Little Zan; returns Windows machine installs to the standard `Application\chrome.exe` layout; eliminates first-frame sidebar backdrop flash and coarse compact header grain; aligns Windows caption buttons and removes duplicate top toolbar insets and icons; adds a standard Windows taskbar Jump List; and updates the Windows app and taskbar icon to a transparent tight-cropped cat head.
+
+### Engine
+- Rebuilt both `darwin-arm64` (`161.13 MiB`, `0.5.14 → 0.5.15` `.zdelta` `90.95 MiB`, `-43.6%`, built at `d6404e38`) and `win32-x64` (`211.37 MiB`, `0.5.14 → 0.5.15` `.zdelta` `77.74 MiB`, `-63.2%`, built at `d6404e38`) `0.5.15-m159.0.8154.113` hosts on Chromium Stable `159.0.8154.113` (`d5259508`) hosted on `https://engine.zan.bz`, paired with Pion `77c3b899` and Invar `2484f030` (0 post-cut engine commits).
+
 ## [0.5.14] - 2026-12-21
 
 ### Added & Improved

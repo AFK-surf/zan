@@ -31,6 +31,21 @@
   </header>
 
   <main class="cl-list">
+    <article class="cl-entry" id="v0.5.15">
+      <div class="cl-meta">
+        <span class="cl-ver">v0.5.15</span>
+        <time class="cl-date" datetime="2026-12-21">December 21, 2026</time>
+        <span class="cl-chip">Chromium 159 Stable</span>
+      </div>
+      <h2 class="cl-summary">Boosts 2.0 right-side floating overlay, macOS last-window tab preservation &amp; favicon cache, Windows 11 polish &amp; reliable exit, rebuilt M159 hosts</h2>
+      <ul class="cl-items">
+        <li><strong>Boosts 2.0 right-side floating overlay (#989, #991, #992)</strong>: Redesigned Boosts panel and Site Controls section as a non-modal right-side floating overlay modeled after Arc Boosts 2.0, adding custom Boost renaming, 20 font stacks, saturation and color controls, and an in-page Zap element picker.</li>
+        <li><strong>macOS last-window tab preservation &amp; favicon startup speed (#998, #996, #997)</strong>: Preserves tabs and pins when closing the last macOS window with a configurable window-close tab policy in Settings, adds a persistent per-profile favicon disk cache with fast startup prefetch, and persists macOS updater relaunch failures with restart UI feedback.</li>
+        <li><strong>Windows 11 polish, shortcuts &amp; reliable exit (#1005, #1006, #1004, #1003, #1002, #1001, #1000, #999, #995, #993)</strong>: Fixes an 8-second Windows exit hang by upgrading Invar to <code>2484f030</code>; dismisses sidebar popups cleanly before forwarding browser shortcuts (<code>Ctrl+Shift+S</code>, <code>Ctrl+W</code>, <code>Ctrl+T</code>, <code>Ctrl+L</code>, <code>Ctrl+,</code>); brings native Windows 11 Acrylic to Little Zan; returns Windows machine installs to the standard <code>Application\chrome.exe</code> layout; eliminates first-frame sidebar backdrop flash and coarse compact header grain; aligns Windows caption buttons and removes duplicate top toolbar insets and icons; adds a standard Windows taskbar Jump List; and updates the Windows app and taskbar icon to a transparent tight-cropped cat head.</li>
+        <li><strong>Engine</strong>: Rebuilt both <code>darwin-arm64</code> (<code>161.13 MiB</code>, <code>0.5.14 → 0.5.15</code> <code>.zdelta</code> <code>90.95 MiB</code>, <code>-43.6%</code>, built at <code>d6404e38</code>) and <code>win32-x64</code> (<code>211.37 MiB</code>, <code>0.5.14 → 0.5.15</code> <code>.zdelta</code> <code>77.74 MiB</code>, <code>-63.2%</code>, built at <code>d6404e38</code>) <code>0.5.15-m159.0.8154.113</code> hosts on Chromium Stable <code>159.0.8154.113</code> (<code>d5259508</code>) hosted on <code>https://engine.zan.bz</code>, paired with Pion <code>77c3b899</code> and Invar <code>2484f030</code> (0 post-cut engine commits).</li>
+      </ul>
+    </article>
+
     <article class="cl-entry" id="v0.5.14">
       <div class="cl-meta">
         <span class="cl-ver">v0.5.14</span>
