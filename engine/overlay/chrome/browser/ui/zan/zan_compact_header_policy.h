@@ -58,13 +58,15 @@ inline constexpr bool ShouldRevealCompactHeaderOnMouseHover(
     int cursor_y,
     int window_top_y,
     const CompactHeaderRect& bar_rect,
-    bool has_mouse_button_down) {
+    bool has_mouse_button_down,
+    const CompactHeaderRect& empty_caption = {}) {
   if (has_mouse_button_down || bar_rect.IsEmpty()) {
     return false;
   }
   const int edge = ComputeCompactMouseRevealEdgeY(window_top_y);
   return cursor_x >= bar_rect.x && cursor_x < bar_rect.right() &&
-         cursor_y >= edge && cursor_y < edge + kPageFrameInsetDip;
+         ((cursor_y >= edge && cursor_y < edge + kPageFrameInsetDip) ||
+          empty_caption.Contains(cursor_x, cursor_y));
 }
 
 // Fast upward mouse flicks to the screen top or restored top resize border can
@@ -76,14 +78,17 @@ inline constexpr bool ShouldRevealCompactHeaderOnMouseExit(
     int window_top_y,
     const CompactHeaderRect& bar_rect,
     bool has_mouse_button_down,
-    bool window_active) {
+    bool window_active,
+    const CompactHeaderRect& empty_caption = {}) {
   if (!window_active || has_mouse_button_down || bar_rect.IsEmpty()) {
     return false;
   }
   const int edge = ComputeCompactMouseRevealEdgeY(window_top_y);
-  return cursor_x >= bar_rect.x && cursor_x < bar_rect.right() &&
-         cursor_y >= edge - kZanCompactTopExitOuterSlopDip &&
-         cursor_y < edge + kPageFrameInsetDip;
+  return ShouldRevealCompactHeaderOnMouseHover(
+             cursor_x, cursor_y, window_top_y, bar_rect, has_mouse_button_down,
+             empty_caption) ||
+         (cursor_x >= bar_rect.x && cursor_x < bar_rect.right() &&
+          cursor_y >= edge - kZanCompactTopExitOuterSlopDip && cursor_y < edge);
 }
 
 struct CompactHeaderExitInput {
@@ -117,7 +122,8 @@ inline constexpr CompactHeaderRect ComputeCompactHeaderLogicalBounds(
     const CompactHeaderRect& sidebar_visual_in_frame,
     bool has_visible_sidebar,
     bool is_rtl,
-    bool sidebar_on_right = false) {
+    bool sidebar_on_right = false,
+    const CompactHeaderRect& floating_card = {}) {
   if (frame_width <= 0 || bar_height <= 0) {
     return CompactHeaderRect{0, window_top_y, 0, bar_height > 0 ? bar_height : 0};
   }
@@ -126,9 +132,10 @@ inline constexpr CompactHeaderRect ComputeCompactHeaderLogicalBounds(
   int leading_inset = 0;
   if (has_visible_sidebar && !sidebar_on_right &&
       !sidebar_visual_in_frame.IsEmpty()) {
-    const int raw_inset = is_rtl
-                              ? (frame_width - sidebar_visual_in_frame.x)
-                              : sidebar_visual_in_frame.right();
+    // Exclude the flyout's resize strip. A docked sidebar owns its seam.
+    const auto& edge =
+        floating_card.IsEmpty() ? sidebar_visual_in_frame : floating_card;
+    const int raw_inset = is_rtl ? frame_width - edge.x : edge.right();
     leading_inset = raw_inset < 0 ? 0
                                   : (raw_inset > frame_width ? frame_width : raw_inset);
   }
@@ -199,19 +206,28 @@ inline constexpr bool ShouldKeepCompactHeaderOpen(
   return in_x && in_y;
 }
 
-// How the Windows Compact Header was revealed; ONLY `kHover` activates the
+// Only mouse hover sources activate the
 // screen-cursor exit watchdog so `Alt+Shift+Y` keyboard toggles and top-edge
 // touch reveals are never auto-dismissed by a stationary mouse cursor.
 enum class CompactRevealSource {
   kNone,
   kHover,
+  kEmptyPageCaptionHover,
   kKeyboard,
   kTouch,
 };
 
 inline constexpr bool ShouldRunCompactHoverExitWatchdog(
     CompactRevealSource source) {
-  return source == CompactRevealSource::kHover;
+  return source == CompactRevealSource::kHover ||
+         source == CompactRevealSource::kEmptyPageCaptionHover;
+}
+
+// Children can hang below the bar. Align the last visible row to the
+// same pixel grid as the inset tiles, including the restored top border.
+inline constexpr int CompactSlideTravel(int bottom, int top, int grid) {
+  const int extent = bottom + (top > 0 ? top : 0);
+  return (extent + grid - 1) / grid * grid;
 }
 
 // Vertical translation offset (DIP) for compact header slide-in/out layer
