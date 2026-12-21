@@ -282,7 +282,7 @@ jobs:
       artifact_id: ${{ steps.candidate.outputs.artifact-id }}
       digest: ${{ steps.candidate.outputs.artifact-digest }}
     name: macOS arm64 (Native GPU UI + DMG + AFK Signing)
-    needs: [resolve-version, test-updater, native-ui-offline]
+    needs: [resolve-version]
     if: ${{ needs.resolve-version.outputs.reuse_run_id == '' }}
     runs-on: macos-15
     # Every run of this workflow (a v* tag or a dispatch) signs and notarizes with the AFK Developer ID: the org CI
@@ -533,7 +533,7 @@ jobs:
       digest: ${{ steps.candidate.outputs.artifact-digest }}
       signed: ${{ steps.winsign.outputs.enabled }}
     name: Windows x64 (Native GPU UI + Installer + Portable Zip)
-    needs: [resolve-version, test-updater, native-ui-offline]
+    needs: [resolve-version]
     if: ${{ needs.resolve-version.outputs.reuse_run_id == '' }}
     runs-on: windows-2022
     timeout-minutes: 25
@@ -951,6 +951,7 @@ jobs:
           JOBS_JSON="$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${REUSE_RUN_ID}/attempts/${RUN_ATTEMPT}/jobs?per_page=100")"
           for REQ_JOB in \
             "Test Pion Updater & R2 Proxy" \
+            "Native UI Offline Tests (C++20 Sanitizers & Python)" \
             "macOS arm64 (Native GPU UI + DMG + AFK Signing)" \
             "Windows x64 (Native GPU UI + Installer + Portable Zip)"; do
             CONC="$(printf '%s' "$JOBS_JSON" | jq -r --arg n "$REQ_JOB" '[.jobs[] | select(.name == $n) | .conclusion] | if length == 1 then .[0] else "" end')"

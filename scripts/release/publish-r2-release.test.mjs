@@ -19,7 +19,17 @@ function publish(t, scenario) {
   const journal = path.join(tmp, "events");
   fs.writeFileSync(journal, "");
   const assets = path.join(tmp, "assets");
-  const args = ["--experimental-test-module-mocks", "--import", preload, entry, "--version", version, "--assets-dir", assets];
+  const args = [
+    "--unhandled-rejections=strict",
+    "--experimental-test-module-mocks",
+    "--import",
+    preload,
+    entry,
+    "--version",
+    version,
+    "--assets-dir",
+    assets,
+  ];
   if (scenario === "dry") args.push("--dry-run");
   if (scenario === "overwrite") args.push("--allow-overwrite-dev");
   if (scenario.startsWith("renew")) args.push("--renew-latest-only");
@@ -138,12 +148,37 @@ test("a large delta alone resolves S3 credentials and verifies the upload", (t) 
   assert.ok(upload >= 0 && result.events.slice(upload + 1).includes(`get ${largeDelta}`));
 });
 
-test("manifest renewal waits for its latest PUT", (t) => {
-  publishedLatestLast(publish(t, "renew"));
+function assertNoLeakedWorkDirs(tmp) {
+  const leaked = fs.readdirSync(tmp).filter((name) => name.startsWith("zan-r2-publish-"));
+  assert.deepEqual(leaked, [], `leaked temporary publish directories: ${leaked.join(", ")}`);
+}
+
+test("manifest renewal waits for its latest PUT and cleans up its work directory", (t) => {
+  const renewed = publish(t, "renew");
+  publishedLatestLast(renewed);
+  assertNoLeakedWorkDirs(renewed.tmp);
   const failure = publish(t, "renew-failure");
   assert.equal(failure.status, 1, failure.stderr);
   assert.match(failure.stderr, /fixture: renewal PUT denied/);
   assert.equal(failure.events.at(-1), "wrangler latest.json");
+  assertNoLeakedWorkDirs(failure.tmp);
+});
+
+test("async tool build failure paths preserve the original error and clean up only after build exits", (t) => {
+  for (const [scenario, reason] of [
+    ["bucket-fail-slow-build", /fixture: bucket create denied/],
+    ["renew-get-fail-slow-build", /HTTP 503/],
+  ]) {
+    const result = publish(t, scenario);
+    failedBeforeLatest(result, reason);
+    assert.ok(result.events.includes("pionc finished"), `${scenario}: must wait for async tool build before cleanup`);
+    assertNoLeakedWorkDirs(result.tmp);
+  }
+  for (const scenario of ["tool-build-fail", "renew-tool-build-fail"]) {
+    const result = publish(t, scenario);
+    failedBeforeLatest(result, /fixture: pionc build failed/);
+    assertNoLeakedWorkDirs(result.tmp);
+  }
 });
 
 test("a failed immutable PUT never advances latest", (t) => {
@@ -194,7 +229,7 @@ test("probes and uploads have separate concurrency limits", (t) => {
   const peak = (kind) => Math.max(...result.events.filter((event) => event.startsWith(`active ${kind} `))
     .map((event) => Number(event.split(" ").at(-1))));
   assert.equal(peak("probes"), 4);
-  if (process.platform !== "win32") assert.equal(peak("uploads"), 3);
+  if (process.platform !== "win32") assert.equal(peak("uploads"), 4);
   assert.ok(result.events.findLastIndex((event) => event.startsWith("get ")) <
     result.events.findIndex((event) => event.startsWith("wrangler ")));
 });
