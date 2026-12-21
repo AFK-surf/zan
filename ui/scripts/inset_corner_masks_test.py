@@ -132,10 +132,11 @@ bool NoPieceOverlaps(const zan::InsetFramePieces& p) {
 
 int Run() {
   // 1. Policy enablement matrix (single-pane non-fullscreen Aura with solid bg only)
-  check(zan::ShouldInsetCornerMasksPaintCard(true, false), "Web page paints its frame");
-  check(zan::ShouldInsetCornerMasksPaintCard(false, true), "Empty page keeps the card's frame");
-  check(zan::ShouldInsetCornerMasksPaintCard(true, true), "The frame holds during a swap");
-  check(!zan::ShouldInsetCornerMasksPaintCard(false, false), "Hidden host has no frame");
+  check(zan::ShouldInsetCornerMasksPaintCard(true, false, false), "Web page paints its frame");
+  check(zan::ShouldInsetCornerMasksPaintCard(false, true, false), "Backdrop keeps the card's frame");
+  check(zan::ShouldInsetCornerMasksPaintCard(false, false, true), "NTP alone keeps the frame");
+  check(zan::ShouldInsetCornerMasksPaintCard(true, true, true), "The frame holds during a swap");
+  check(!zan::ShouldInsetCornerMasksPaintCard(false, false, false), "Hidden host has no frame");
   check(zan::ShouldUseInsetCornerMask(true, true, false, false, true, true),
         "Aura single-pane normal non-fullscreen with solid frame color enables mask");
   check(!zan::ShouldUseInsetCornerMask(true, true, false, true, true, true),
@@ -1828,14 +1829,19 @@ void TestBarCardCutout() {
         "Both web and empty canvas hidden hides the cutout with no layout and no Sync");
   // The empty page is a card too (Arc's empty window): revealing the empty backdrop draws it under the bar.
   auto* empty_canvas = w.mcv->AddChildView(std::make_unique<zan::ZanFrameBackdropView>());
-  w.masks.SetEmptyCanvasView(empty_canvas);
+  views::View ntp_host;
+  ntp_host.SetVisible(false);
+  w.masks.SetEmptyViews(empty_canvas, &ntp_host);
   empty_canvas->SetVisible(true);
   check(left->GetVisible() && right->GetVisible() && strip->GetVisible(),
         "Empty canvas keeps both bar corners and its top shadow");
-  // - Route D hides empty canvas too -> cutout hides immediately.
+  ntp_host.SetVisible(true);
   empty_canvas->SetVisible(false);
+  check(left->GetVisible() && right->GetVisible() && strip->GetVisible(),
+        "Translucent NTP alone keeps both cutouts and the top shadow");
+  ntp_host.SetVisible(false);
   check(!left->GetVisible() && !right->GetVisible() && !strip->GetVisible(),
-        "Route D hiding empty canvas hides the cutout");
+        "Route D hiding the NTP hides the cutout without layout");
   w.web->SetVisible(true);
   check(left->GetVisible() && right->GetVisible() && strip->GetVisible(),
         "A real page brings the cutout back");
@@ -1859,7 +1865,7 @@ void TestBarCardCutout() {
   check(!left->GetVisible(), "Revealing the bar when both web and empty canvas are hidden shows no cutout");
   w.web->SetVisible(true);
   check(left->GetVisible(), "The page arriving under a revealed bar shows it");
-  w.masks.SetEmptyCanvasView(nullptr);
+  w.masks.SetEmptyViews(nullptr, nullptr);
 
   // 6c. A card whose right edge falls between pixels (999 DIP at 150%): every
   // piece clips out the card rounded outward to whole pixels, as the card's
@@ -2207,9 +2213,13 @@ void TestCardSideShadow() {
     }
     w.masks.SetColor(0xFFF1EFEC);
 
-    // Empty window: the page is hidden with no layout.
+    views::View ntp_host;
+    ntp_host.SetVisible(true);
+    w.masks.SetEmptyViews(nullptr, &ntp_host);
     w.web->SetVisible(false);
-    check(!side->GetVisible(), "Page hidden: no side shadow");
+    check(side->GetVisible(), "Translucent NTP alone keeps the side shadow");
+    ntp_host.SetVisible(false);
+    check(!side->GetVisible(), "Route D hides the side shadow");
     w.web->SetVisible(true);
     check(side->GetVisible(), "Page back: side shadow back");
 
@@ -2545,7 +2555,9 @@ int main() {
 
       zan::ZanInsetCornerMasks masks5;
       masks5.AttachToHost(&host5, /*masks_corners=*/true);
-      masks5.SetEmptyCanvasView(canvas_view);
+      views::View ntp_host;
+      ntp_host.SetVisible(false);
+      masks5.SetEmptyViews(canvas_view, &ntp_host);
       views::ProposedLayout l5;
       l5.child_layouts.emplace_back(&pane, true, pane0);
       masks5.PopulateChildLayouts(host_rect, true, 10.0f, true, pane0,
@@ -2576,10 +2588,17 @@ int main() {
       canvas_view->SetVisible(false);
       check(painted5() == 8, "A real web view alone paints all eight pieces");
       web->SetVisible(false);
-      check(painted5() == 0, "Route D hiding both views stops all eight pieces");
+      check(painted5() == 0, "Route D hiding all surfaces stops all eight pieces");
+      ntp_host.SetVisible(true);
+      masks5.SetFrameTheme(zan::MakeFrameThemeSpec(
+          236, 234, 228, true, false, 0.0, {0xECEAE4}, true, 0.45, 0.0));
+      check(painted5() == 8, "Translucent NTP restores all eight shadows without layout");
+      ntp_host.SetVisible(false);
+      check(painted5() == 0, "Route D over a translucent NTP stops all eight shadows");
       web->SetVisible(true);
       masks5.Detach();
       check(canvas_view->observers_.empty(), "Detach stops observing empty_canvas");
+      check(ntp_host.observers_.empty(), "Detach stops observing the NTP host");
     }
 
     // The observed web view going away, or Detach, must leave no observer.
@@ -3284,6 +3303,11 @@ int main() {{
                   "16-state matrix: frame_backdrop visibility matches between sync and layout");
             check(sync_empty == layout_empty,
                   "16-state matrix: empty_canvas visibility matches between sync and layout");
+            if (translucent && !split && !fullscreen) {{
+              check(!c0.cw.GetVisible() && !sync_empty && ntp_host.GetVisible() &&
+                        ShouldUseZanCardShadow(&bv, &bg, split),
+                    "Translucent placeholder leaves only the NTP visible with card shadows");
+            }}
             if (translucent) {{
               check(!sync_backdrop && !layout_backdrop &&
                         !sync_empty && !layout_empty,
@@ -3359,8 +3383,8 @@ int main() {{
   c0.cw.SetVisible(false);
   zan::g_empty_placeholder_wc = &wc;
   sync_now(false, true);
-  check(!c0.cw.GetVisible() && !empty_canvas_storage.GetVisible(),
-        "Forward order: Route D hidden Host hides both ContentsWebView and empty canvas");
+  check(!c0.cw.GetVisible() && !empty_canvas_storage.GetVisible() && !ntp_host.GetVisible(),
+        "Forward order: Route D hides web, canvas and NTP");
   zan::g_empty_placeholder_wc = nullptr;
   sync_now(false, true);
   check(!c0.cw.GetVisible() && !empty_canvas_storage.GetVisible(),

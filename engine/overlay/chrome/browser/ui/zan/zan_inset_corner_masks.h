@@ -29,9 +29,8 @@ class ZanCornerMaskView;
 // click-through, invisible to accessibility, and repaint only on resize or
 // Space/theme colour change.
 //
-// Observe both views: the pieces and the bar cutout are drawn while the web
-// page or the empty backdrop is visible, and go when both are hidden, even if
-// the layout is unchanged.
+// Observe all three card surfaces so visibility changes also update the
+// shadow and bar cutout without waiting for layout.
 class ZanInsetCornerMasks : public views::ViewObserver {
  public:
   static constexpr size_t kCornerCount = 4;
@@ -50,7 +49,7 @@ class ZanInsetCornerMasks : public views::ViewObserver {
   // card's rounded corner (Aura); otherwise every piece is shadow alone.
   void AttachToHost(views::View* host, bool masks_corners);
 
-  void SetEmptyCanvasView(views::View* empty_canvas);
+  void SetEmptyViews(views::View* empty_canvas, views::View* empty_ntp_host);
 
   // Side-effect-free layout helper for MultiContentsView::CalculateProposedLayout.
   void PopulateChildLayouts(
@@ -100,6 +99,8 @@ class ZanInsetCornerMasks : public views::ViewObserver {
       web_view_observation_{this};
   base::ScopedObservation<views::View, views::ViewObserver>
       empty_canvas_observation_{this};
+  base::ScopedObservation<views::View, views::ViewObserver>
+      empty_ntp_observation_{this};
   // Corners first (InsetCorner order), then edges (InsetEdge order).
   std::array<raw_ptr<ZanCornerMaskView>, kPieceCount> pieces_{};
 };

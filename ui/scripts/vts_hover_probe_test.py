@@ -3529,7 +3529,8 @@ def make_flyout_present_now_probe() -> str:
     ntp_src = (ROOT / "engine/overlay/chrome/browser/ui/zan/zan_empty_ntp_controller.cc").read_text(encoding="utf-8")
     sidebar_header = (ROOT / "engine/overlay/chrome/browser/ui/zan/zan_invar_sidebar.h").read_text(encoding="utf-8")
     sync_decl = upto(sidebar_header, "bool AttachInvarNativeViewPlatform(", "void DetachInvarNativeViewPlatform(")
-    ntp_methods = upto(ntp_src, "bool ZanEmptyNtpController::IsShowing()", "void ZanEmptyNtpController::PushSnapshot(")
+    ntp_methods = upto(ntp_src, "int EmptyPageCardRadiusDip(", "ZanEmptyNtpController::ZanEmptyNtpController(")
+    ntp_methods += upto(ntp_src, "bool ZanEmptyNtpController::IsShowing()", "void ZanEmptyNtpController::PushSnapshot(")
     ntp_methods += upto(ntp_src, "bool ZanEmptyNtpController::IsShowingLegacyHwnd()", "bool ZanEmptyNtpController::AttachTexture()")
     ntp_methods += upto(ntp_src, "void ZanEmptyNtpController::OnTextureHalted()", "void ZanEmptyNtpController::ObserveTopbar()")
     ntp_methods += upto(ntp_src, "void ZanEmptyNtpController::SyncMount()", "// static")
@@ -3852,6 +3853,8 @@ struct ZanEmptyNtpController {
     bool recovering = false;
     bool is_attached() const { return !recovering; }
     bool is_recovering() const { return recovering; }
+    int radius = -1;
+    void SetCornerRadii(int top, int bottom) { assert(top == bottom); radius = top; }
     void SetBoundsRect(gfx::Rect rect) { bounds = rect; }
     void PushSnapshot(const std::string& json) { snapshot = json; }
   };
@@ -3864,6 +3867,7 @@ struct ZanEmptyNtpController {
   void OnTextureFrameChanged();
   bool AttachTexture() {
     texture_view_ = std::make_unique<Texture>();
+    SyncBounds();
     return true;
   }
   void RemoveTexture(bool) { texture_view_.reset(); }
@@ -4227,10 +4231,17 @@ int Run() {
   g_events.clear();
   ntp->SyncMount();
   assert(ntp->texture_view_ && !ntp->native_view_ && ntp->OwnsView());
-  assert(ntp->texture_view_->snapshot == "{}" && !ntp->topbar_bottom_);
+  assert(ntp->texture_view_->snapshot == "{}" && ntp->topbar_bottom_ == 32);
+  assert(ntp->texture_view_->radius == 10);
   ntp->host_->bounds = gfx::Rect(8, 8, 900, 600);
   ntp->SyncBounds();
   assert(ntp->texture_view_->bounds.width() == 900 && g_events.empty());
+  w.fullscreen = true;
+  ntp->SyncBounds();
+  assert(ntp->texture_view_->radius == 0);
+  w.fullscreen = false;
+  ntp->SyncBounds();
+  assert(ntp->texture_view_->radius == 10);
   assert(!ntp->IsShowingLegacyHwnd() && ntp->FocusFromShortcut());
   assert(ntp->focus_seq_ == 1 && ntp->pending_initial_focus_);
   ntp->OnTextureFrameChanged();

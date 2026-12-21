@@ -1145,11 +1145,19 @@ void TestEmptyCanvasPolicy() {
   assert(!with([](auto& x) { x.is_normal_type = false; }));
   assert(!with([](auto& x) { x.shell_enabled = false; }));
 
-  // 8b. Corner masks & top-bar cutout active_visible synergy
-  assert(zan::ShouldInsetCornerMasksPaintCard(/*web=*/true, /*empty=*/false));
-  assert(zan::ShouldInsetCornerMasksPaintCard(/*web=*/false, /*empty=*/true));
-  assert(zan::ShouldInsetCornerMasksPaintCard(/*web=*/true, /*empty=*/true));
-  assert(!zan::ShouldInsetCornerMasksPaintCard(/*web=*/false, /*empty=*/false));
+  // A translucent empty window has no canvas. Route D hides the NTP too.
+  using zan::ShouldInsetCornerMasksPaintCard;
+  assert(ShouldInsetCornerMasksPaintCard(true, false, false));
+  assert(ShouldInsetCornerMasksPaintCard(false, true, false));
+  assert(ShouldInsetCornerMasksPaintCard(false, false,
+                                         zan::ShouldShowEmptyNtpSurface(base)));
+  assert(ShouldInsetCornerMasksPaintCard(false, true, true));
+  assert(ShouldInsetCornerMasksPaintCard(true, true, false));
+  assert(ShouldInsetCornerMasksPaintCard(true, false, true));
+  assert(ShouldInsetCornerMasksPaintCard(true, true, true));
+  base.host_hidden_by_route_d = true;
+  assert(!ShouldInsetCornerMasksPaintCard(false, zan::ShouldShowEmptyCanvasCard(base),
+                                          zan::ShouldShowEmptyNtpSurface(base)));
 
   // Unloaded-pinned-tab placeholder invariant: when any real tab remains in
   // the strip (e.g. discarded pinned tab or live tab in another Space),
