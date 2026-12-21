@@ -85,8 +85,9 @@ test("buildPionTool builds the package in place, after making room for the outpu
     assert.equal(fs.existsSync(out), false, "pionc creates the output exclusively");
     const pionDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..", "updater", "pion");
     assert.deepEqual(calls, [["pionc-x", ["build", "--locked", path.join(pionDir, "updater"), "-o", out], { stdio: "inherit" }]]);
-    buildPionTool({ out: path.join(tmp, "a", "b", "tool"), run: (cmd, args) => calls.push(args[2]) });
-    assert.equal(calls.at(-1), pionDir, "the release tool is updater/pion itself");
+    const tool = path.join(tmp, "a", "b", "tool");
+    buildPionTool({ out: tool, run: (cmd, args) => calls.push(args) });
+    assert.deepEqual(calls.at(-1), ["build", "--locked", "--release", pionDir, "-o", tool]);
     assert.ok(fs.existsSync(path.join(tmp, "a", "b")));
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
@@ -111,7 +112,7 @@ test("the CLI's --tool builds with buildPionTool, in place and without a version
     const res = spawnSync(process.execPath, [script, "--tool", ".", out], { encoding: "utf8", env: { ...process.env, PIONC: pionc } });
     assert.equal(res.status, 0, res.stderr);
     const pionDir = path.resolve(scriptDir, "..", "..", "updater", "pion");
-    assert.deepEqual(fs.readFileSync(log, "utf8").trim().split("\n"), ["build", "--locked", path.join(pionDir, "."), "-o", out]);
+    assert.deepEqual(fs.readFileSync(log, "utf8").trim().split("\n"), ["build", "--locked", "--release", path.join(pionDir, "."), "-o", out]);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

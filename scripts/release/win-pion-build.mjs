@@ -50,7 +50,9 @@ export function buildPionTool({ pkg = ".", out, pionc = process.env.PIONC || "pi
   const target = path.resolve(out);
   fs.rmSync(target, { force: true });
   fs.mkdirSync(path.dirname(target), { recursive: true });
-  run(pionc, ["build", "--locked", path.join(pionDir, pkg), "-o", target], { stdio });
+  // Optimize the compression tool only. The updater ships in the macOS bundle.
+  const profile = pkg === "." ? ["--release"] : [];
+  run(pionc, ["build", "--locked", ...profile, path.join(pionDir, pkg), "-o", target], { stdio });
   return target;
 }
 
