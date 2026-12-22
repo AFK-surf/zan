@@ -223,7 +223,13 @@ void ZanSplitDropPreviewController::AttachToHost(
   ApplyPlaceholderStyle(std::nullopt);
 }
 
+void ZanSplitDropPreviewController::SetOnTeardownCallback(
+    base::RepeatingClosure on_teardown_cb) {
+  on_teardown_cb_ = std::move(on_teardown_cb);
+}
+
 void ZanSplitDropPreviewController::Detach() {
+  on_teardown_cb_.Reset();
   ResetImmediate();
   host_observation_.Reset();
   container_observation_.Reset();
@@ -519,6 +525,7 @@ void ZanSplitDropPreviewController::TearDownLayers() {
     }
   }
 
+  const bool was_attached = layers_attached_;
   if (layers_attached_) {
     if (slide_clip_layer_) {
       slide_clip_layer_->GetAnimator()->AbortAllAnimations();
@@ -555,6 +562,9 @@ void ZanSplitDropPreviewController::TearDownLayers() {
 
   cached_geom_ = SplitDropPreviewGeometry{};
   SetCornerMasksSuppressed(false);
+  if (was_attached && on_teardown_cb_) {
+    on_teardown_cb_.Run();
+  }
 }
 
 void ZanSplitDropPreviewController::SyncPlaceholderGeometry(

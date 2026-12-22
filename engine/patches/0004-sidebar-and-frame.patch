@@ -1993,7 +1993,7 @@ index 563a91145c5feafe896c1d25a03bf5238840e3d2..e3162a852c609a80f42fabe4ba55346d
  
  #endif  // CHROME_BROWSER_UI_VIEWS_FRAME_MULTI_CONTENTS_DROP_TARGET_VIEW_H_
 diff --git a/chrome/browser/ui/views/frame/multi_contents_view.cc b/chrome/browser/ui/views/frame/multi_contents_view.cc
-index a756f076ffce50efa86bb84421b4ff8a77e8c581..a979fba3d1b3963181c27acb175785f456998a48 100644
+index a756f076ffce50efa86bb84421b4ff8a77e8c581..3ae3d941842ceaa57972ac364974c43521144ce7 100644
 --- a/chrome/browser/ui/views/frame/multi_contents_view.cc
 +++ b/chrome/browser/ui/views/frame/multi_contents_view.cc
 @@ -19,6 +19,9 @@
@@ -2006,7 +2006,7 @@ index a756f076ffce50efa86bb84421b4ff8a77e8c581..a979fba3d1b3963181c27acb175785f4
  #include "chrome/browser/ui/views/frame/contents_container_view.h"
  #include "chrome/browser/ui/views/frame/contents_separator.h"
  #include "chrome/browser/ui/views/frame/contents_web_view.h"
-@@ -43,10 +46,36 @@
+@@ -43,10 +46,37 @@
  #include "content/public/common/url_constants.h"
  #include "ui/base/metadata/metadata_impl_macros.h"
  #include "ui/base/ozone_buildflags.h"
@@ -2023,6 +2023,7 @@ index a756f076ffce50efa86bb84421b4ff8a77e8c581..a979fba3d1b3963181c27acb175785f4
 +#include "base/no_destructor.h"
 +#include "base/scoped_observation.h"
 +#include "build/build_config.h"
++#include "chrome/browser/ui/zan/zan_compact_topbar_clip.h"
 +#include "chrome/browser/ui/zan/zan_frame_drag_policy.h"
 +#include "chrome/browser/ui/zan/zan_frame_theme_view.h"
 +#include "chrome/browser/ui/zan/zan_inset_corner_masks.h"
@@ -2043,7 +2044,7 @@ index a756f076ffce50efa86bb84421b4ff8a77e8c581..a979fba3d1b3963181c27acb175785f4
  #include "ui/views/layout/flex_layout_types.h"
  #include "ui/views/layout/layout_types.h"
  #include "ui/views/layout/proposed_layout.h"
-@@ -63,6 +92,553 @@ void MultiContentsView::ContentsSeparators::Reset() {
+@@ -63,6 +93,633 @@ void MultiContentsView::ContentsSeparators::Reset() {
    corner_separator = nullptr;
  }
  
@@ -2190,6 +2191,11 @@ index a756f076ffce50efa86bb84421b4ff8a77e8c581..a979fba3d1b3963181c27acb175785f4
 +  raw_ptr<views::NativeViewHost> empty_ntp_host = nullptr;
 +  std::unique_ptr<zan::ZanInsetCornerMasks> corner_masks;
 +  std::unique_ptr<zan::ZanSplitDropPreviewController> split_drop_preview;
++#if BUILDFLAG(IS_WIN)
++  uint64_t compact_topbar_token = 0;
++  int compact_topbar_bottom = 0;
++  std::unique_ptr<zan::ZanCompactTopbarWebClip> compact_topbar_clip;
++#endif
 +  raw_ptr<zan::SidebarResizeGrip> sidebar_resize_gap = nullptr;
 +  // Arc's middle-of-the-page drop feedback: a 2 DIP accent frame around the
 +  // active page while a sidebar tab dragged over it would be activated.
@@ -2235,6 +2241,14 @@ index a756f076ffce50efa86bb84421b4ff8a77e8c581..a979fba3d1b3963181c27acb175785f4
 +    if (it->second->split_drop_preview) {
 +      it->second->split_drop_preview->Detach();
 +    }
++#if BUILDFLAG(IS_WIN)
++    if (it->second->compact_topbar_token != 0) {
++      zan::UnregisterCompactTopbarObserver(it->second->compact_topbar_token);
++    }
++    if (it->second->compact_topbar_clip) {
++      it->second->compact_topbar_clip->TearDown();
++    }
++#endif
 +    if (it->second->corner_masks) {
 +      it->second->corner_masks->Detach();
 +    }
@@ -2374,6 +2388,69 @@ index a756f076ffce50efa86bb84421b4ff8a77e8c581..a979fba3d1b3963181c27acb175785f4
 +  return active_visible && !is_translucent &&
 +         zan::ShouldShowEmptyCanvasCard(empty_input);
 +}
++
++bool IsZanContainerCornersSuppressed(const ZanMcvState* state,
++                                     const views::View* ccv,
++                                     bool is_in_split) {
++  if (!state || !ccv) {
++    return false;
++  }
++  if (!is_in_split && state->split_drop_preview &&
++      state->split_drop_preview->IsSuppressingContainerCorners(ccv)) {
++    return true;
++  }
++#if BUILDFLAG(IS_WIN)
++  if (state->compact_topbar_clip &&
++      state->compact_topbar_clip->IsSuppressingContainerCorners(ccv)) {
++    return true;
++  }
++#endif
++  return false;
++}
++
++#if BUILDFLAG(IS_WIN)
++template <typename ContainerVec>
++void SyncZanCompactTopbarClipForState(
++    ZanMcvState* state,
++    const BrowserView* browser_view,
++    const views::View* bg_view,
++    const ContainerVec& containers,
++    bool is_in_split,
++    const gfx::RoundedCornersF& split_radii,
++    const gfx::RoundedCornersF& fallback_radii,
++    const ContentsWebView* active_contents_view,
++    const std::optional<zan::FrameThemeSpec>& frame_theme) {
++  if (!state || !state->compact_topbar_clip) {
++    return;
++  }
++  const bool is_translucent =
++      frame_theme.has_value() && frame_theme->IsTranslucent();
++  const bool preview_active =
++      state->split_drop_preview && state->split_drop_preview->IsActive();
++  std::vector<zan::ZanCompactTopbarWebClip::Target> targets;
++  targets.reserve(containers.size());
++  for (const auto& ccv : containers) {
++    if (!ccv) {
++      continue;
++    }
++    const bool is_active = ccv->contents_view() == active_contents_view;
++    const gfx::RoundedCornersF restore_radii = ComputeZanClipCorners(
++        browser_view, bg_view, is_in_split, is_active, split_radii,
++        fallback_radii);
++    const gfx::RoundedCornersF visual_radii =
++        (!is_in_split && IsZanInsetActive(browser_view))
++            ? ZanInsetCardCorners(browser_view, /*use_mask=*/false)
++            : restore_radii;
++    targets.push_back(zan::ZanCompactTopbarWebClip::Target{
++        .container = ccv.get(),
++        .visual_radii = visual_radii,
++        .restore_radii = restore_radii,
++    });
++  }
++  state->compact_topbar_clip->Sync(state->compact_topbar_bottom, is_translucent,
++                                   preview_active, targets);
++}
++#endif
 +
 +template <typename ContainerVec>
 +void SyncZanInsetFrameVisuals(MultiContentsView* self,
@@ -2577,11 +2654,10 @@ index a756f076ffce50efa86bb84421b4ff8a77e8c581..a979fba3d1b3963181c27acb175785f4
 +        continue;
 +      }
 +      const bool is_active = ccv->contents_view() == active_contents_view;
-+      const bool preview_suppressed =
-+          state->split_drop_preview &&
-+          state->split_drop_preview->IsSuppressingContainerCorners(ccv);
++      const bool corners_suppressed =
++          IsZanContainerCornersSuppressed(state, ccv, is_in_split);
 +      ccv->SetRoundedCorners(
-+          preview_suppressed
++          corners_suppressed
 +              ? gfx::RoundedCornersF()
 +              : ComputeZanClipCorners(browser_view, bg_view, is_in_split,
 +                                      is_active, split_radii,
@@ -2591,13 +2667,18 @@ index a756f076ffce50efa86bb84421b4ff8a77e8c581..a979fba3d1b3963181c27acb175785f4
 +      self->InvalidateLayout();
 +    }
 +  }
++#if BUILDFLAG(IS_WIN)
++  SyncZanCompactTopbarClipForState(state, browser_view, bg_view, containers,
++                                   is_in_split, split_radii, fallback_radii,
++                                   active_contents_view, frame_theme);
++#endif
 +}
 +}  // namespace
 +
  MultiContentsView::MultiContentsView(
      BrowserView* browser_view,
      std::unique_ptr<MultiContentsViewDelegate> delegate)
-@@ -77,6 +653,207 @@ MultiContentsView::MultiContentsView(
+@@ -77,6 +734,225 @@ MultiContentsView::MultiContentsView(
  
    background_view_ =
        AddChildView(std::make_unique<MultiContentsBackgroundView>(browser_view));
@@ -2687,9 +2768,27 @@ index a756f076ffce50efa86bb84421b4ff8a77e8c581..a979fba3d1b3963181c27acb175785f4
 +                        : (*side == zan::SplitDropTargetSide::kLeft
 +                               ? zan::SplitDropPreviewTarget::kLeft
 +                               : zan::SplitDropPreviewTarget::kRight);
++#if BUILDFLAG(IS_WIN)
++                if (target != zan::SplitDropPreviewTarget::kNone &&
++                    zan_state->compact_topbar_clip) {
++                  zan_state->compact_topbar_clip->TearDown();
++                }
++#endif
 +                zan_state->split_drop_preview->SetTarget(
 +                    target, suppress_animation, active_container, active_rect,
 +                    split_gap, preview_radii, restore_radii, frame_color);
++#if BUILDFLAG(IS_WIN)
++                if (!zan_state->split_drop_preview->IsActive()) {
++                  const auto frame_theme = zan::GetFrameThemeForBrowser(
++                      self->browser_view_->browser());
++                  SyncZanCompactTopbarClipForState(
++                      zan_state, self->browser_view_, self->background_view_,
++                      self->contents_container_views_, self->IsInSplitView(),
++                      MultiContentsView::kSplitViewContentRoundedCorners,
++                      self->GetBackgroundRadii(), self->GetActiveContentsView(),
++                      frame_theme);
++                }
++#endif
 +                return;
 +              }
 +              if (!side.has_value() || center) {
@@ -2805,7 +2904,7 @@ index a756f076ffce50efa86bb84421b4ff8a77e8c581..a979fba3d1b3963181c27acb175785f4
  
    contents_container_views_.push_back(
        AddChildView(std::make_unique<ContentsContainerView>(browser_view_)));
-@@ -133,6 +910,56 @@ MultiContentsView::MultiContentsView(
+@@ -133,6 +1009,96 @@ MultiContentsView::MultiContentsView(
                                   kLensOverlayViewElementId);
    lens_overlay_view->SetVisible(false);
    lens_overlay_view->SetLayoutManager(std::make_unique<views::FillLayout>());
@@ -2835,6 +2934,46 @@ index a756f076ffce50efa86bb84421b4ff8a77e8c581..a979fba3d1b3963181c27acb175785f4
 +                ->SetRoundedCorners(radii);
 +          }
 +        }));
++#if BUILDFLAG(IS_WIN)
++    zan_state->compact_topbar_clip =
++        std::make_unique<zan::ZanCompactTopbarWebClip>();
++    zan_state->compact_topbar_clip->SetContainerCornersCallback(
++        base::BindRepeating([](views::View* container,
++                               const gfx::RoundedCornersF& radii) {
++          if (container) {
++            static_cast<ContentsContainerView*>(container)
++                ->SetRoundedCorners(radii);
++          }
++        }));
++    auto resync_compact_clip = base::BindRepeating(
++        [](MultiContentsView* self) {
++          ZanMcvState* st = GetZanMcvState(self);
++          if (!st || !self->browser_view_) {
++            return;
++          }
++          const auto frame_theme =
++              zan::GetFrameThemeForBrowser(self->browser_view_->browser());
++          SyncZanCompactTopbarClipForState(
++              st, self->browser_view_, self->background_view_,
++              self->contents_container_views_, self->IsInSplitView(),
++              MultiContentsView::kSplitViewContentRoundedCorners,
++              self->GetBackgroundRadii(), self->GetActiveContentsView(),
++              frame_theme);
++        },
++        base::Unretained(this));
++    zan_state->split_drop_preview->SetOnTeardownCallback(resync_compact_clip);
++    zan_state->compact_topbar_token = zan::RegisterCompactTopbarObserver(
++        zan_state->browser, &zan_state->compact_topbar_bottom,
++        base::BindRepeating(
++            [](MultiContentsView* self, base::RepeatingClosure resync,
++               int bottom) {
++              if (ZanMcvState* st = GetZanMcvState(self)) {
++                st->compact_topbar_bottom = bottom;
++                resync.Run();
++              }
++            },
++            base::Unretained(this), resync_compact_clip));
++#endif
 +    auto center_frame = std::make_unique<views::View>();
 +    center_frame->SetPaintToLayer(ui::LAYER_TEXTURED);
 +    center_frame->layer()->SetFillsBoundsOpaquely(false);
@@ -2862,7 +3001,7 @@ index a756f076ffce50efa86bb84421b4ff8a77e8c581..a979fba3d1b3963181c27acb175785f4
    lens_overlay_view_ = AddChildView(std::move(lens_overlay_view));
  
    for (auto& contents_container_view : contents_container_views_) {
-@@ -183,6 +1010,7 @@ MultiContentsView::MultiContentsView(
+@@ -183,6 +1149,7 @@ MultiContentsView::MultiContentsView(
  }
  
  MultiContentsView::~MultiContentsView() {
@@ -2870,7 +3009,7 @@ index a756f076ffce50efa86bb84421b4ff8a77e8c581..a979fba3d1b3963181c27acb175785f4
    // Clear the map and vectors before `RemoveAllChildViews()` to avoid having
    // dangling pointers.
    container_focusable_map_.clear();
-@@ -217,18 +1045,34 @@ ContentsContainerView* MultiContentsView::GetInactiveContentsContainerView()
+@@ -217,18 +1184,39 @@ ContentsContainerView* MultiContentsView::GetInactiveContentsContainerView()
  }
  
  const gfx::RoundedCornersF& MultiContentsView::GetBackgroundRadii() const {
@@ -2900,15 +3039,20 @@ index a756f076ffce50efa86bb84421b4ff8a77e8c581..a979fba3d1b3963181c27acb175785f4
  
    if (!IsInSplitView()) {
 -    GetActiveContentsContainerView()->SetRoundedCorners(radii);
-+    GetActiveContentsContainerView()->SetRoundedCorners(
-+        ComputeZanClipCorners(
-+            browser_view_, background_view_, /*is_in_split=*/false,
-+            /*is_active=*/true,
-+            MultiContentsView::kSplitViewContentRoundedCorners, radii));
++    ContentsContainerView* active_ccv = GetActiveContentsContainerView();
++    const bool corners_suppressed = IsZanContainerCornersSuppressed(
++        GetZanMcvState(this), active_ccv, /*is_in_split=*/false);
++    active_ccv->SetRoundedCorners(
++        corners_suppressed
++            ? gfx::RoundedCornersF()
++            : ComputeZanClipCorners(
++                  browser_view_, background_view_, /*is_in_split=*/false,
++                  /*is_active=*/true,
++                  MultiContentsView::kSplitViewContentRoundedCorners, radii));
      GetInactiveContentsContainerView()->SetRoundedCorners(
          gfx::RoundedCornersF());
    }
-@@ -438,6 +1282,13 @@ double MultiContentsView::CalculateRatioWithSnapPoints(
+@@ -438,6 +1426,13 @@ double MultiContentsView::CalculateRatioWithSnapPoints(
  
  void MultiContentsView::OnThemeChanged() {
    views::View::OnThemeChanged();
@@ -2922,7 +3066,7 @@ index a756f076ffce50efa86bb84421b4ff8a77e8c581..a979fba3d1b3963181c27acb175785f4
    UpdateContentsBorderAndOverlay();
  }
  
-@@ -507,12 +1358,30 @@ views::ProposedLayout MultiContentsView::CalculateProposedLayout(
+@@ -507,12 +1502,30 @@ views::ProposedLayout MultiContentsView::CalculateProposedLayout(
  
    gfx::Rect available_space = gfx::Rect(width, height);
  
@@ -2955,7 +3099,7 @@ index a756f076ffce50efa86bb84421b4ff8a77e8c581..a979fba3d1b3963181c27acb175785f4
      available_space =
          CalculateDropTargetLayout(available_space, layouts.child_layouts);
    }
-@@ -520,8 +1389,23 @@ views::ProposedLayout MultiContentsView::CalculateProposedLayout(
+@@ -520,8 +1533,23 @@ views::ProposedLayout MultiContentsView::CalculateProposedLayout(
    available_space =
        CalculateSeparatorLayouts(available_space, layouts.child_layouts);
  
@@ -2980,7 +3124,7 @@ index a756f076ffce50efa86bb84421b4ff8a77e8c581..a979fba3d1b3963181c27acb175785f4
    }
    ViewSizes sizes = GetViewSizes(available_space);
  
-@@ -550,6 +1434,79 @@ views::ProposedLayout MultiContentsView::CalculateProposedLayout(
+@@ -550,6 +1578,79 @@ views::ProposedLayout MultiContentsView::CalculateProposedLayout(
    layouts.child_layouts.emplace_back(contents_container_views_[1].get(),
                                       contents_container_views_[1]->GetVisible(),
                                       end_rect);
@@ -3060,7 +3204,7 @@ index a756f076ffce50efa86bb84421b4ff8a77e8c581..a979fba3d1b3963181c27acb175785f4
    layouts.child_layouts.emplace_back(lens_overlay_view_.get(),
                                       lens_overlay_view_->GetVisible(),
                                       gfx::Rect(width, height));
-@@ -559,6 +1516,47 @@ views::ProposedLayout MultiContentsView::CalculateProposedLayout(
+@@ -559,6 +1660,45 @@ views::ProposedLayout MultiContentsView::CalculateProposedLayout(
  }
  
  void MultiContentsView::BeforeApplyLayout(const views::ProposedLayout& layout) {
@@ -3076,12 +3220,10 @@ index a756f076ffce50efa86bb84421b4ff8a77e8c581..a979fba3d1b3963181c27acb175785f4
 +      const bool is_active =
 +          contents_container_view->contents_view() == GetActiveContentsView();
 +      ZanMcvState* zan_st = GetZanMcvState(this);
-+      const bool preview_suppressed =
-+          !is_in_split && zan_st && zan_st->split_drop_preview &&
-+          zan_st->split_drop_preview->IsSuppressingContainerCorners(
-+              contents_container_view);
++      const bool corners_suppressed = IsZanContainerCornersSuppressed(
++          zan_st, contents_container_view, is_in_split);
 +      contents_container_view->SetRoundedCorners(
-+          preview_suppressed
++          corners_suppressed
 +              ? gfx::RoundedCornersF()
 +              : ComputeZanClipCorners(
 +                    browser_view_, background_view_, is_in_split, is_active,
@@ -3108,7 +3250,7 @@ index a756f076ffce50efa86bb84421b4ff8a77e8c581..a979fba3d1b3963181c27acb175785f4
    if (!target_content_bounds_) {
      for (auto& contents : contents_container_views_) {
        contents->SetTargetContentBounds(std::nullopt);
-@@ -622,7 +1620,8 @@ void MultiContentsView::BeforeApplyLayout(const views::ProposedLayout& layout) {
+@@ -622,7 +1762,8 @@ void MultiContentsView::BeforeApplyLayout(const views::ProposedLayout& layout) {
  gfx::Rect MultiContentsView::CalculateDropTargetLayout(
      const gfx::Rect& available_space,
      views::ProposedLayout::ChildLayoutList& child_layouts) const {
@@ -3118,7 +3260,7 @@ index a756f076ffce50efa86bb84421b4ff8a77e8c581..a979fba3d1b3963181c27acb175785f4
    if (!drop_target_view_->GetVisible()) {
      child_layouts.emplace_back(drop_target_view_.get(), false, gfx::Rect());
      return available_space;
-@@ -651,6 +1650,21 @@ gfx::Rect MultiContentsView::CalculateDropTargetLayout(
+@@ -651,6 +1792,21 @@ gfx::Rect MultiContentsView::CalculateDropTargetLayout(
    }
    drop_target_bounds.Subtract(remaining_space);
  
@@ -3140,7 +3282,7 @@ index a756f076ffce50efa86bb84421b4ff8a77e8c581..a979fba3d1b3963181c27acb175785f4
    child_layouts.emplace_back(drop_target_view_.get(), true, drop_target_bounds);
    return remaining_space;
  }
-@@ -682,7 +1696,9 @@ gfx::Rect MultiContentsView::CalculateSeparatorLayouts(
+@@ -682,7 +1838,9 @@ gfx::Rect MultiContentsView::CalculateSeparatorLayouts(
        contents_separators_.should_show_top,
        gfx::Rect(available_space.origin(), {width, separator_height}));
  
@@ -3150,7 +3292,7 @@ index a756f076ffce50efa86bb84421b4ff8a77e8c581..a979fba3d1b3963181c27acb175785f4
        drop_target_view_->side() == MultiContentsDropTargetView::DropSide::START;
    const int leading_separator_width =
        should_show_leading
-@@ -693,6 +1709,7 @@ gfx::Rect MultiContentsView::CalculateSeparatorLayouts(
+@@ -693,6 +1851,7 @@ gfx::Rect MultiContentsView::CalculateSeparatorLayouts(
        gfx::Rect(available_space.origin(), {leading_separator_width, height}));
  
    const bool should_show_trailing =
@@ -3158,7 +3300,7 @@ index a756f076ffce50efa86bb84421b4ff8a77e8c581..a979fba3d1b3963181c27acb175785f4
        drop_target_view_->side() == MultiContentsDropTargetView::DropSide::END;
  
    const int trailing_separator_width =
-@@ -799,13 +1816,18 @@ void MultiContentsView::UpdateContentsBorderAndOverlay() {
+@@ -799,13 +1958,23 @@ void MultiContentsView::UpdateContentsBorderAndOverlay() {
    for (auto& contents_container_view : contents_container_views_) {
      const bool is_active =
          contents_container_view->contents_view() == GetActiveContentsView();
@@ -3166,10 +3308,15 @@ index a756f076ffce50efa86bb84421b4ff8a77e8c581..a979fba3d1b3963181c27acb175785f4
 -        is_in_split
 -            ? kSplitViewContentRoundedCorners
 -            : (is_active ? GetBackgroundRadii() : gfx::RoundedCornersF()));
-+    contents_container_view->SetRoundedCorners(ComputeZanClipCorners(
-+        browser_view_, background_view_, is_in_split, is_active,
-+        MultiContentsView::kSplitViewContentRoundedCorners,
-+        GetBackgroundRadii()));
++    const bool corners_suppressed = IsZanContainerCornersSuppressed(
++        GetZanMcvState(this), contents_container_view, is_in_split);
++    contents_container_view->SetRoundedCorners(
++        corners_suppressed
++            ? gfx::RoundedCornersF()
++            : ComputeZanClipCorners(
++                  browser_view_, background_view_, is_in_split, is_active,
++                  MultiContentsView::kSplitViewContentRoundedCorners,
++                  GetBackgroundRadii()));
      contents_container_view->UpdateBorderAndOverlay(
          is_in_split, is_active, is_active && active_contents_view_highlighted_);
    }
