@@ -111,6 +111,189 @@ test "mac process and code-sign identity match on full field boundaries" {
   debug_assert(!mac_has_signing_identity("Identifier=surf.afk.zan.other\nTeamIdentifier=D9AAN3VJK8\n"), "bundle identity cannot be a prefix")
 }
 
+test "mac codesign verifies Apple Developer ID requirement and rejects ad-hoc/forged anchors" (w : World) {
+  let req_argv = mac_codesign_requirement_argv("/Applications/Zan.app")
+  debug_assert(req_argv[0] == "/usr/bin/codesign" && req_argv[1] == "--verify" && req_argv[2] == "--strict" && req_argv[3] == "-R", "requirement argv flags")
+  let req = req_argv[4]
+  debug_assert(req.starts_with("="), "inline requirement prefix")
+  debug_assert(req.contains("identifier \"surf.afk.zan\""), "pins bundle identifier")
+  debug_assert(req.contains("anchor apple generic"), "pins Apple root anchor")
+  debug_assert(req.contains("certificate 1[field.1.2.840.113635.100.6.2.6]"), "pins Developer ID intermediate CA")
+  debug_assert(req.contains("certificate leaf[field.1.2.840.113635.100.6.1.13]"), "pins Developer ID Application leaf")
+  debug_assert(req.contains("certificate leaf[subject.OU] = \"D9AAN3VJK8\""), "pins team OU")
+  debug_assert(req_argv[5] == "/Applications/Zan.app", "target path")
+
+  let dvv_ok = "Identifier=surf.afk.zan\nTeamIdentifier=D9AAN3VJK8\n"
+  let seen : Array[String] = []
+  let pass = mac_verify_codesign_with(w, "/Applications/Zan.app", fn(_, argv) {
+    seen.push(argv[1])
+    if argv[1] == "-dvv" { Ok(dvv_ok) } else { Ok("") }
+  })
+  debug_assert(pass.is_ok() && seen == ["--verify", "--verify", "-dvv"], "runs deep verify, -R requirement, and -dvv")
+
+  // Simulate ad-hoc signature with forged TeamIdentifier: --verify --deep --strict and -dvv would pass,
+  // but the Apple Developer ID -R requirement rejects it.
+  let forged = mac_verify_codesign_with(w, "/Applications/Zan.app", fn(_, argv) {
+    if argv.contains("-R") {
+      Err("codesign failed: test-requirement: code failed to satisfy specified code requirement(s)")
+    } else if argv[1] == "-dvv" {
+      Ok(dvv_ok)
+    } else {
+      Ok("")
+    }
+  })
+  match forged {
+    Err(msg) => debug_assert(msg.contains("failed to satisfy"), "forged ad-hoc rejected by -R")
+    Ok(_) => panic("ad-hoc signature with forged TeamIdentifier must be rejected")
+  }
+
+  if os::os_name() == "macos" {
+    let root = mk_tmp(w, "mac-adhoc-reject")
+    let bin = path_join(root, "dummy")
+    let _ = must_ok(run_updater_tool(w, ["/bin/cp", "/usr/bin/true", bin]))
+    let _ = must_ok(run_updater_tool(w, ["/usr/bin/codesign", "--force", "--sign", "-", "--identifier", "surf.afk.zan", bin]))
+    match mac_verify_codesign(w, bin) {
+      Err(msg) => {
+        debug_assert(!msg.contains("syntax error"), "codesign -R requirement syntax must be valid: " + msg)
+        debug_assert(msg.contains("failed to satisfy"), "real macOS codesign must reject ad-hoc binary: " + msg)
+      }
+      Ok(_) => panic("real macOS codesign must reject ad-hoc signed binary")
+    }
+    let _ = fs::remove_all(w, root)
+  }
+}
+
+fn mac_info_plist(version : String) -> String {
+  "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<plist version=\"1.0\">\n<dict>\n\t<key>CFBundleShortVersionString</key>\n\t<string>" + version + "</string>\n</dict>\n</plist>\n"
+}
+
+fn mac_versioned_fixture(w : World, root : String, installed_ver : String, pending_ver : String) -> PendingAppUpdate {
+  let install = path_join(root, "Zan.app")
+  let staged = path_join(root, "updates/staged/.zan-release-test/Zan.app")
+  write_fake(w, path_join(install, "Contents/Info.plist"), mac_info_plist(installed_ver))
+  write_fake(w, path_join(install, "Contents/Versions/old"), "old bundle")
+  write_fake(w, path_join(staged, "Contents/Info.plist"), mac_info_plist(pending_ver))
+  write_fake(w, path_join(staged, "Contents/Versions/new"), "new bundle")
+  let pending = PendingAppUpdate::{
+    version: pending_ver,
+    from_version: "0.5.15",
+    delta_from_version: "",
+    engine_version: "m160",
+    tree_sha256: must_ok(scan_bundle_tree(w, staged, "darwin-arm64")).sha256,
+    staged_path: staged,
+    install_path: install,
+    running_bundle_path: "",
+    method: "full",
+    installer_sha256: "",
+    envelope_path: "",
+    downloaded_bytes: 0L,
+    full_archive_bytes: 0L,
+    ready_at: "",
+    swapped: false,
+    resume: false,
+  }
+  must_ok(mac_write_json(mac_pending_path(root), marshal_pending_app_update(pending)))
+  pending
+}
+
+test "mac apply refuses downgrade (0.5.17 installed vs 0.5.16 pending), refreshes status, and cleans stale pending" (w : World) {
+  if os::is_windows() { return }
+  let root = mk_tmp(w, "mac-downgrade")
+  let pending = mac_versioned_fixture(w, root, "0.5.17", "0.5.16")
+  // Seed a stale staged_app status to verify downgrade rejection clears it.
+  let stale_status = marshal_update_status(UpdateStatus::{
+    state: "staged_app",
+    current_version: "0.5.15",
+    bundle_version: "0.5.15",
+    available_version: "0.5.16",
+    layer: "full",
+    downloaded_bytes: 100L,
+    full_archive_bytes: 100L,
+    total_bytes: 100L,
+    checked_at: "2026-12-20T00:00:00Z",
+    message: "Update 0.5.16 ready · Quit and reopen Zan",
+  })
+  must_ok(mac_write_json(path_join(root, "updates/status.json"), stale_status))
+  match mac_apply_pending(w, root, pending.install_path, 0, "", false) {
+    Err(MacApplyError::Failed(msg)) => debug_assert(msg.starts_with("refusing to downgrade"), "downgrade error: " + msg)
+    _ => panic("must refuse downgrading 0.5.17 to 0.5.16")
+  }
+  debug_assert(mac_installed_bundle_version(w, pending.install_path) == Some("0.5.17"), "installed 0.5.17 untouched")
+  debug_assert(read_text(w, path_join(pending.install_path, "Contents/Versions/old")).unwrap_or("") == "old bundle", "installed bundle payload untouched")
+  debug_assert(fs::stat(w, mac_pending_path(root)).is_err(), "stale pending.json cleaned")
+  debug_assert(fs::stat(w, pending.staged_path).is_err(), "stale staged bundle cleaned")
+  let status = must_ok(parse_update_status(must_ok(read_text(w, path_join(root, "updates/status.json")))))
+  debug_assert(status.state == "up_to_date" && status.current_version == "0.5.17" && status.bundle_version == "0.5.17" && status.available_version == "", "status refreshed to up_to_date for 0.5.17")
+  let _ = fs::remove_all(w, root)
+}
+
+test "mac stale pending cleanup never removes staging root or unrelated directories" (w : World) {
+  if os::is_windows() { return }
+  let root = mk_tmp(w, "mac-cleanup-guard")
+  let staging_root = mac_staging_root(root)
+  let sentinel = path_join(staging_root, "keep.txt")
+  let other_dir = path_join(staging_root, "other-dir")
+  let other_file = path_join(other_dir, "keep.txt")
+  write_fake(w, sentinel, "keep")
+  write_fake(w, other_file, "keep")
+
+  // 1. staged_path == staging_root must NOT delete staging_root.
+  let p1 = mac_versioned_fixture(w, root, "0.5.17", "0.5.16")
+  let bad_root = PendingAppUpdate::{ ..p1, staged_path: staging_root }
+  must_ok(mac_write_json(mac_pending_path(root), marshal_pending_app_update(bad_root)))
+  debug_assert(mac_apply_pending(w, root, bad_root.install_path, 0, "", false) is Err(_), "downgrade rejected")
+  debug_assert(fs::stat(w, mac_pending_path(root)).is_err(), "pending.json removed")
+  debug_assert(read_text(w, sentinel).unwrap_or("") == "keep", "staging root preserved")
+
+  // 2. staged_path == updates/staged/other-dir must NOT delete other-dir.
+  let bad_other = PendingAppUpdate::{ ..p1, staged_path: other_dir }
+  must_ok(mac_write_json(mac_pending_path(root), marshal_pending_app_update(bad_other)))
+  debug_assert(mac_apply_pending(w, root, bad_other.install_path, 0, "", false) is Err(_), "downgrade rejected")
+  debug_assert(fs::stat(w, mac_pending_path(root)).is_err(), "pending.json removed")
+  debug_assert(read_text(w, other_file).unwrap_or("") == "keep", "unrelated dir preserved")
+  let _ = fs::remove_all(w, root)
+}
+
+test "mac installed bundle version falls back to zan-version.json when Info.plist version is invalid" (w : World) {
+  if os::is_windows() { return }
+  let root = mk_tmp(w, "mac-bad-plist-ver")
+  let install = path_join(root, "Zan.app")
+  write_fake(w, path_join(install, "Contents/Info.plist"), mac_info_plist("not-a-semver"))
+  write_fake(w, path_join(install, "Contents/Resources/zan-version.json"), marshal_bundle_version(BundleVersion::{
+    version: "0.5.17", engine_version: "m160", platform: "darwin-arm64",
+  }))
+  debug_assert(mac_installed_bundle_version(w, install) == Some("0.5.17"), "invalid Info.plist falls back to zan-version.json")
+  let _ = fs::remove_all(w, root)
+}
+
+test "mac apply refuses equal stale pending but allows interrupted swap recovery and upgrades" (w : World) {
+  if os::is_windows() { return }
+  // 1. Equal version with different tree (manual reinstall) -> refused and pending cleaned.
+  let eq_root = mk_tmp(w, "mac-equal-stale")
+  let eq_pending = mac_versioned_fixture(w, eq_root, "0.5.16", "0.5.16")
+  match mac_apply_pending(w, eq_root, eq_pending.install_path, 0, "", false) {
+    Err(MacApplyError::Failed(msg)) => debug_assert(msg.starts_with("refusing to downgrade"), "equal stale error: " + msg)
+    _ => panic("must refuse reapplying equal version when installed tree differs")
+  }
+  debug_assert(fs::stat(w, mac_pending_path(eq_root)).is_err(), "equal stale pending.json cleaned")
+  let _ = fs::remove_all(w, eq_root)
+
+  // 2. Equal version where exchange already happened (installed tree matches pending) -> recovers cleanly.
+  let rec_root = mk_tmp(w, "mac-equal-recover")
+  let rec_pending = mac_versioned_fixture(w, rec_root, "0.5.15", "0.5.16")
+  must_ok(io_result(fs::rename_exchange(w, rec_pending.staged_path, rec_pending.install_path)))
+  mac_fixture_apply(w, rec_root, rec_pending)
+  expect_mac_fixture_installed(w, rec_root, rec_pending)
+  let _ = fs::remove_all(w, rec_root)
+
+  // 3. Normal upgrade (0.5.16 -> 0.5.17) -> succeeds.
+  let up_root = mk_tmp(w, "mac-upgrade")
+  let up_pending = mac_versioned_fixture(w, up_root, "0.5.16", "0.5.17")
+  mac_fixture_apply(w, up_root, up_pending)
+  expect_mac_fixture_installed(w, up_root, up_pending)
+  let _ = fs::remove_all(w, up_root)
+}
+
 test "mac relaunch binds a translocated target to its original installation" (w : World) {
   if os::is_windows() { return }
   let root = mk_tmp(w, "mac-relaunch")

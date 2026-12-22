@@ -113,11 +113,19 @@ globalThis.fetch = async (url, init) => {
   return new Response(Readable.toWeb(fs.createReadStream(published.get(key), { highWaterMark: 1024 * 1024 })));
 };
 
+const PINNED_WRANGLER = "wrangler@4.176.2";
 let unsigned;
 const wrangler = path.join(TMPDIR, "wrangler");
+function assertCleanUploadEnv(cmd, options) {
+  assert.ok(options && options.env, `${cmd} must receive an explicit sanitized env`);
+  assert.equal("ZAN_UPDATE_SIGNING_KEY" in options.env, false, `${cmd} env must not contain ZAN_UPDATE_SIGNING_KEY`);
+  assert.equal("SENTRY_AUTH_TOKEN" in options.env, false, `${cmd} env must not contain SENTRY_AUTH_TOKEN`);
+  assert.equal("GH_TOKEN" in options.env, false, `${cmd} env must not contain GH_TOKEN`);
+}
 cp.execFileSync = (cmd, args, options) => {
   const arg = (flag) => args[args.indexOf(flag) + 1];
   if (cmd === "pionc" && args[0] === "build") {
+    assert.equal("ZAN_UPDATE_SIGNING_KEY" in process.env, false, "process.env must strip ZAN_UPDATE_SIGNING_KEY");
     if (SCENARIO === "tool-build-fail" || SCENARIO === "renew-tool-build-fail") {
       throw new Error("fixture: pionc build failed");
     }
@@ -128,8 +136,12 @@ cp.execFileSync = (cmd, args, options) => {
     }
     return "";
   }
-  if (cmd === "curl") return fs.writeFileSync(arg("-o"), "fixture");
+  if (cmd === "curl") {
+    assertCleanUploadEnv(cmd, options);
+    return fs.writeFileSync(arg("-o"), "fixture");
+  }
   if (cmd === "aws") {
+    assertCleanUploadEnv(cmd, options);
     if (args[0] === "--version") return "";
     if (args[1] === "rm") return published.delete(new URL(args[2]).pathname.slice(1));
     assert.deepEqual(args.slice(0, 2), ["s3", "cp"]);
@@ -141,11 +153,17 @@ cp.execFileSync = (cmd, args, options) => {
     return "";
   }
   if (cmd === "npx" && args.includes("command -v wrangler")) {
-    assert.deepEqual(args, ["--yes", "--package=wrangler@4", "-c", "command -v wrangler"]);
-    record("resolve wrangler");
+    assertCleanUploadEnv(cmd, options);
+    assert.deepEqual(args, ["--yes", `--package=${PINNED_WRANGLER}`, "-c", "command -v wrangler"]);
+    record(`resolve ${PINNED_WRANGLER}`);
     return wrangler;
   }
   if (cmd === "npx" || cmd === wrangler) {
+    assertCleanUploadEnv(cmd, options);
+    if (cmd === "npx") {
+      assert.equal(args[0], "--yes");
+      assert.equal(args[1], PINNED_WRANGLER, "npx must use pinned wrangler version");
+    }
     if (args.includes("info")) {
       if (SCENARIO === "bucket-fail-slow-build") throw new Error("fixture: bucket missing");
       return "";
@@ -176,6 +194,7 @@ cp.execFileSync = (cmd, args, options) => {
     case "tree-hash": return "tree";
     case "verify-envelope": return fs.readFileSync(arg("--in"), "utf8");
     case "build-manifest":
+      assert.equal(options?.env?.ZAN_UPDATE_SIGNING_KEY, "fixture-signing-key", "build-manifest must receive ZAN_UPDATE_SIGNING_KEY");
       unsigned = JSON.parse(fs.readFileSync(arg("--in"), "utf8"));
       fs.copyFileSync(arg("--in"), path.join(TMPDIR, "unsigned.json"));
       return fs.copyFileSync(arg("--in"), arg("--out"));

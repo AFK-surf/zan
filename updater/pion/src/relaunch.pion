@@ -196,6 +196,12 @@ fn mac_relaunch_failure_info(e : MacApplyError) -> (String, String, Bool) {
         "Zan doesn’t have permission to update its application folder. Move Zan.app to a writable Applications folder and reopen to update.",
         true,
       )
+    } else if reason.starts_with("refusing to downgrade") {
+      (
+        UpdateState::Error.wire_name(),
+        "A newer or equal version of Zan is already installed.",
+        true,
+      )
     } else if reason.starts_with("staged treeSha256 mismatch:") || reason.starts_with("codesign failed:") ||
     reason.starts_with("staged app has an unexpected TeamIdentifier") ||
     reason == "invalid staged or installed bundle path" || reason == "invalid sha256" {
