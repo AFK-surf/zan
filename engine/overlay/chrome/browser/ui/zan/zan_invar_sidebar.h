@@ -299,6 +299,12 @@ class ZanInvarSidebar : public TabStripModelObserver,
                    PopupFocusReturn focus);
   BrowserWindowInterface* GetActiveBrowser() const;
   std::string GetActiveProfileId() const;
+  void ActivateTabById(int tab_id);
+  void CollectSpaceTabEntriesForMru(
+      TabStripModel* model,
+      std::string* out_active_space_id,
+      std::vector<std::string>* out_space_storage,
+      std::vector<SpaceTabEntry>* out_entries) const;
   const std::string& window_id() const { return window_id_; }
   bool IsAttached() const { return attached_to_host_view_ && surface_id_ > 0; }
   gfx::Rect PopupWorkArea() const;
@@ -456,7 +462,6 @@ class ZanInvarSidebar : public TabStripModelObserver,
   void OnDownloadToast(const std::string& message);
   void SyncBoostManager();
   void OnBoostsChanged();
-  void ActivateTabById(int tab_id);
   void RecordTabForSpaceIfValid(const std::string& profile_id,
                                 const std::string& space_id,
                                 content::WebContents* wc);

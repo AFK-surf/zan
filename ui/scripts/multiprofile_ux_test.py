@@ -87,6 +87,8 @@ constexpr int IDC_RELOAD = 33002;
 constexpr int IDC_RELOAD_BYPASSING_CACHE = 33007;
 constexpr int IDC_STOP = 33006;
 constexpr int IDC_CLOSE_TAB = 34015;
+constexpr int IDC_CYCLE_TO_NEXT_TAB = 34062;
+constexpr int IDC_CYCLE_TO_PREV_TAB = 34063;
 constexpr int IDC_DUPLICATE_TAB = 34027;
 constexpr int IDC_WINDOW_PIN_TAB = 35013;
 constexpr int IDC_PIN_TARGET_TAB = 35051;
@@ -1855,6 +1857,7 @@ struct ZanWinVsyncPump {
 inline void PrepareRemoteLayer(auto...) {}
 inline void SyncRemoteLayer(auto...) {}
 inline void ParkRemoteLayer(auto...) {}
+inline void SetWindowGlassRegionPlatform(auto...) {}
 
 struct ZanInvarLoader {
   bool loaded = true;
@@ -2966,6 +2969,7 @@ static Sidebar* g_sidebar_for_order = nullptr;
 inline void PrepareRemoteLayer(auto...) {}
 inline void SyncRemoteLayer(auto...) {}
 inline void ParkRemoteLayer(auto...) {}
+inline void SetWindowGlassRegionPlatform(auto...) {}
 
 struct ZanInvarLoader {
   static ZanInvarLoader* Get() { static ZanInvarLoader self; return &self; }

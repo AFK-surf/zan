@@ -39,6 +39,7 @@
 #include "chrome/browser/ui/zan/zan_hooks.h"
 #include "chrome/browser/ui/zan/zan_invar_loader.h"
 #include "chrome/browser/ui/zan/zan_invar_sidebar.h"
+#include "chrome/browser/ui/zan/zan_mru_switcher.h"
 #include "chrome/browser/ui/zan/zan_omnibox_policy.h"
 #include "chrome/browser/ui/zan/zan_onboarding_policy.h"
 #include "chrome/browser/ui/zan/zan_overlay_widget.h"
@@ -114,6 +115,9 @@ ZanShellView::ZanShellView(
   peek_ = std::make_unique<ZanPeekWidget>(this, browser);
   overlay_ = std::make_unique<ZanOverlayWidget>(this, browser, peek_.get(),
                                                 window_id_);
+  mru_switcher_ =
+      std::make_unique<ZanMruSwitcher>(this, browser, overlay_.get());
+  overlay_->SetMruSwitcher(mru_switcher_.get());
   toast_ = std::make_unique<ZanToastWidget>();
 
   shortcut_token_ = RegisterShortcutHandler(
@@ -198,6 +202,9 @@ void ZanShellView::InitInvarSidebar() {
   if (overlay_) {
     overlay_->SetInvarSidebar(invar_sidebar_.get());
   }
+  if (mru_switcher_) {
+    mru_switcher_->SetInvarSidebar(invar_sidebar_.get());
+  }
   empty_ntp_ = std::make_unique<ZanEmptyNtpController>(
       base::BindRepeating(
           [](ZanShellView* self, uint64_t req_id, int32_t surface_id,
@@ -268,6 +275,10 @@ ZanShellView::~ZanShellView() {
   mac_window_buttons_.reset();
 #endif
   ResetSidebarObservation();
+  if (overlay_) {
+    overlay_->SetMruSwitcher(nullptr);
+  }
+  mru_switcher_.reset();
   empty_ntp_.reset();
   if (overlay_) {
     overlay_->SetInvarSidebar(nullptr);
@@ -990,6 +1001,9 @@ void ZanShellView::NoteFullscreenChange() {
 }
 
 void ZanShellView::OnWidgetDestroying(views::Widget*) {
+  if (mru_switcher_) {
+    mru_switcher_->Cancel();
+  }
   content_window_drag_.reset();
 #if BUILDFLAG(IS_MAC)
   // Drop frame observers before AppKit tears down the titlebar.
@@ -1048,6 +1062,9 @@ void ZanShellView::AttachSidebarToWidget() {
     if (!invar_sidebar_->OnAddedToWidget()) {
       if (overlay_) {
         overlay_->SetInvarSidebar(nullptr);
+      }
+      if (mru_switcher_) {
+        mru_switcher_->SetInvarSidebar(nullptr);
       }
       invar_sidebar_.reset();
       if (shortcut_token_ != 0 && browser_) {
@@ -1168,6 +1185,10 @@ bool ZanShellView::HandleBrowserShortcut(const std::string& action) {
   }
   if (action == "redo_tab_op") {
     return invar_sidebar_ && invar_sidebar_->HandleRedoTabOperationShortcut();
+  }
+  if (action == "mru_next_tab" || action == "mru_prev_tab") {
+    return invar_sidebar_ && mru_switcher_ &&
+           mru_switcher_->HandleShortcut(action == "mru_next_tab");
   }
   BrowserWindowInterface* active_browser = browser_;
   if (auto* mgr = ZanWindowGroupManager::GetInstance()) {

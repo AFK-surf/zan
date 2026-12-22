@@ -284,6 +284,7 @@ class ZanOverlayWidget {{
   std::unique_ptr<views::Widget> widget_ = std::make_unique<views::Widget>();
   std::unique_ptr<views::PaintAsActiveLock> paint_as_active_lock_;
   MockSidebar* invar_sidebar_ = nullptr;
+  struct MruSwitcherStub {{ void OnPreemptedByOverlay() {{}} void OnOverlayDismissed() {{}} }} *mru_switcher_ = nullptr;
   std::string window_id_ = "1";
   std::string floating_boost_profile_id_;
   PopupOwner popup_owner_;

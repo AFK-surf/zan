@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "build/build_config.h"
@@ -40,6 +41,7 @@ class HeartbeatWindow;
 class PopupMouseDispatch;
 class ZanInvarSidebar;
 class ZanInvarLoader;
+class ZanMruSwitcher;
 class ZanPeekWidget;
 
 // Window-level floating native GPU (Pion + Invar) Command Palette, Omnibox,
@@ -59,6 +61,9 @@ class ZanOverlayWidget : public views::WidgetObserver {
   bool ShowFromHost(const std::string& intent,
                     const std::string& scope,
                     const std::string& initial_query = std::string());
+  bool ShowMruSwitcher(base::DictValue mru_switcher_payload);
+  void SetMruSwitcher(ZanMruSwitcher* switcher) { mru_switcher_ = switcher; }
+  views::Widget* widget() const { return widget_.get(); }
   // First run: the welcome window. On macOS the overlay opens over the whole
   // display (the request's `anchor`), above every window, while the browser
   // window stays unseen: the opening plays there. The UI then asks for a
@@ -202,6 +207,7 @@ class ZanOverlayWidget : public views::WidgetObserver {
   std::unique_ptr<HeartbeatWindow> heartbeat_;
   raw_ptr<views::NativeViewHost> invar_host_ = nullptr;
   raw_ptr<ZanInvarSidebar> invar_sidebar_ = nullptr;
+  raw_ptr<ZanMruSwitcher> mru_switcher_ = nullptr;
   int32_t invar_surface_id_ = -1;
   bool invar_attached_ = false;
   bool visual_cleared_ = false;

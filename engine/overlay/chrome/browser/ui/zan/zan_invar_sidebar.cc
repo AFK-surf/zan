@@ -2486,6 +2486,10 @@ base::DictValue ZanInvarSidebar::BuildOverlayPayloadDict(
       anchor && open) {
     ov.Set("anchor", anchor->Clone());
   }
+  if (const auto* mru = overlay_request.FindDict("mruSwitcher");
+      mru && open) {
+    ov.Set("mruSwitcher", mru->Clone());
+  }
   ov.Set("seq", seq);
   return ov;
 }
@@ -7742,44 +7746,12 @@ void ZanInvarSidebar::ActivateTabForActiveSpace(
     return;
   }
   const std::string pid = GetActiveProfileId();
-  std::set<std::string> profile_spaces;
-  const std::string target_space = EffectiveSpaceId(&profile_spaces);
+  std::string target_space;
+  std::vector<std::string> tab_spaces;
+  std::vector<zan::SpaceTabEntry> entries;
+  CollectSpaceTabEntriesForMru(model, &target_space, &tab_spaces, &entries);
   if (pid.empty() || target_space.empty()) {
     return;
-  }
-
-  const auto pit = tab_placements_by_profile_.find(pid);
-  std::vector<std::string> tab_spaces;
-  tab_spaces.reserve(static_cast<size_t>(model->count()));
-  std::vector<zan::SpaceTabEntry> entries;
-  entries.reserve(static_cast<size_t>(model->count()));
-  for (int i = 0; i < model->count(); ++i) {
-    content::WebContents* wc = model->GetWebContentsAt(i);
-    if (!wc) {
-      continue;
-    }
-    const bool is_placeholder = IsEmptyPlaceholderTab(wc);
-    const int tid =
-        is_placeholder ? -1 : sessions::SessionTabHelper::IdForTab(wc).id();
-    std::string sp;
-    if (!is_placeholder && pit != tab_placements_by_profile_.end()) {
-      if (auto tit = pit->second.find(tid); tit != pit->second.end()) {
-        sp = tit->second.space_id;
-      }
-    }
-    tab_spaces.push_back(std::move(sp));
-    zan::SpaceTabEntry e;
-    e.index = i;
-    e.tab_id = tid;
-    e.space_id = tab_spaces.back();
-    e.is_placeholder = is_placeholder;
-    e.is_essential = !is_placeholder && IsTabBoundToEssential(pid, tid);
-    e.is_discarded = !is_placeholder && IsTabDiscarded(wc);
-    e.is_pinned = model->IsTabPinned(i);
-    e.in_valid_space =
-        profile_spaces.empty() || tab_spaces.back().empty() ||
-        profile_spaces.contains(tab_spaces.back());
-    entries.push_back(e);
   }
 
   const int remembered = space_active_tabs_.Lookup(pid, target_space);
@@ -7811,6 +7783,44 @@ void ZanInvarSidebar::ActivateTabForActiveSpace(
     MarkAsEmptyPlaceholderTab(ph.get());
     space_active_tabs_.ClearSpace(pid, target_space);
     model->AppendWebContents(std::move(ph), /*foreground=*/true);
+  }
+}
+
+void ZanInvarSidebar::CollectSpaceTabEntriesForMru(
+    TabStripModel* model,
+    std::string* out_active_space_id,
+    std::vector<std::string>* out_space_storage,
+    std::vector<SpaceTabEntry>* out_entries) const {
+  if (!model || !out_active_space_id || !out_space_storage || !out_entries) return;
+  const std::string pid = GetActiveProfileId();
+  std::set<std::string> profile_spaces;
+  *out_active_space_id = EffectiveSpaceId(&profile_spaces);
+  const auto pit = tab_placements_by_profile_.find(pid);
+  out_space_storage->clear();
+  out_space_storage->reserve(static_cast<size_t>(model->count()));
+  out_entries->clear();
+  out_entries->reserve(static_cast<size_t>(model->count()));
+  for (int i = 0; i < model->count(); ++i) {
+    content::WebContents* wc = model->GetWebContentsAt(i);
+    if (!wc) continue;
+    const bool is_ph = IsEmptyPlaceholderTab(wc);
+    const int tid = is_ph ? -1 : sessions::SessionTabHelper::IdForTab(wc).id();
+    std::string sp;
+    if (!is_ph && pit != tab_placements_by_profile_.end()) {
+      if (auto tit = pit->second.find(tid); tit != pit->second.end()) sp = tit->second.space_id;
+    }
+    out_space_storage->push_back(std::move(sp));
+    SpaceTabEntry e;
+    e.index = i;
+    e.tab_id = tid;
+    e.space_id = out_space_storage->back();
+    e.is_placeholder = is_ph;
+    e.is_essential = !is_ph && IsTabBoundToEssential(pid, tid);
+    e.is_discarded = !is_ph && IsTabDiscarded(wc);
+    e.is_pinned = model->IsTabPinned(i);
+    e.in_valid_space = profile_spaces.empty() || out_space_storage->back().empty() ||
+                       profile_spaces.contains(out_space_storage->back());
+    out_entries->push_back(e);
   }
 }
 
