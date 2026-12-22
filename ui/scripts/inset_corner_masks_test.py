@@ -151,6 +151,10 @@ int Run() {
         "Custom image theme (no solid color) disables corner mask");
   check(!zan::ShouldUseInsetCornerMask(false, true, false, false, true, true),
         "Disabled zan shell disables corner mask");
+  check(zan::ShouldUseInsetCornerMask(true, true, false, false, true, true, false),
+        "Opaque Aura single-pane enables corner mask");
+  check(!zan::ShouldUseInsetCornerMask(true, true, false, false, true, true, true),
+        "Translucent Aura frame disables corner mask so full 10 DIP clip matches shadow cutout");
   // The card shadow is the same matrix on every platform.
   check(zan::ShouldUseInsetCardShadow(true, true, false, false, true),
         "Single-pane normal non-fullscreen with solid frame color draws the card shadow (macOS too)");
@@ -1104,6 +1108,7 @@ class PaintCanvas {
     "ui/compositor/layer.h": """
 #pragma once
 #include "ui/gfx/geometry/rect.h"
+#include "ui/gfx/geometry/rounded_corners_f.h"
 #include "ui/gfx/geometry/vector2d_f.h"
 namespace ui {
 enum LayerType { LAYER_TEXTURED, LAYER_SOLID_COLOR };
@@ -1117,6 +1122,14 @@ class Layer {
   void SetOpacity(float o) { opacity_ = o; }
   gfx::Rect clip_;
   void SetClipRect(gfx::Rect r) { clip_ = r; }
+  gfx::RoundedCornersF rounded_corners_{};
+  int rounded_corner_calls_ = 0;
+  bool fast_rounded_corner_ = false;
+  void SetRoundedCornerRadius(const gfx::RoundedCornersF& r) {
+    rounded_corners_ = r;
+    ++rounded_corner_calls_;
+  }
+  void SetIsFastRoundedCorner(bool fast) { fast_rounded_corner_ = fast; }
   const Layer* parent() const { return parent_; }
   const gfx::Rect& bounds() const { return bounds_; }
   float device_scale_factor() const { return g_device_scale_factor; }
@@ -1128,6 +1141,29 @@ class Layer {
   gfx::Rect bounds_{};
   gfx::Vector2dF subpixel_{};
   bool explicit_subpixel_ = false;
+};
+}
+""",
+    "ui/gfx/geometry/rounded_corners_f.h": """
+#pragma once
+namespace gfx {
+class RoundedCornersF {
+ public:
+  constexpr RoundedCornersF() = default;
+  constexpr explicit RoundedCornersF(float all)
+      : ul_(all), ur_(all), lr_(all), ll_(all) {}
+  constexpr RoundedCornersF(float ul, float ur, float lr, float ll)
+      : ul_(ul), ur_(ur), lr_(lr), ll_(ll) {}
+  constexpr float upper_left() const { return ul_; }
+  constexpr float upper_right() const { return ur_; }
+  constexpr float lower_right() const { return lr_; }
+  constexpr float lower_left() const { return ll_; }
+  constexpr bool continuous() const { return continuous_; }
+  constexpr void set_continuous(bool c) { continuous_ = c; }
+  constexpr bool operator==(const RoundedCornersF&) const = default;
+ private:
+  float ul_ = 0.0f, ur_ = 0.0f, lr_ = 0.0f, ll_ = 0.0f;
+  bool continuous_ = false;
 };
 }
 """,
@@ -1519,6 +1555,7 @@ RUNTIME_HARNESS = r"""
 #include "base/i18n/rtl.h"
 #include "chrome/browser/ui/zan/zan_inset_corner_masks.h"
 #include "chrome/browser/ui/zan/zan_frame_theme_view.h"
+#include "ui/gfx/geometry/rounded_corners_f.h"
 
 namespace zan {
 inline int g_paint_frame_theme_calls = 0;
@@ -2643,6 +2680,21 @@ int main() {
       check(!canvas_view->GetVisible() && !canvas_view->GetCanProcessEventsWithinSubtree() &&
                 canvas_view->GetViewAccessibility().invisible_,
             "Empty backdrop starts hidden, click-through and invisible to accessibility");
+      gfx::RoundedCornersF cont_corners(12.0f);
+      cont_corners.set_continuous(true);
+      canvas_view->SetRoundedCorners(cont_corners);
+      check(canvas_view->layer()->rounded_corners_ == cont_corners &&
+                canvas_view->layer()->fast_rounded_corner_ &&
+                canvas_view->layer()->rounded_corner_calls_ == 1,
+            "ZanFrameBackdropView::SetRoundedCorners applies continuous rounded corners to layer");
+      canvas_view->SetRoundedCorners(cont_corners);
+      check(canvas_view->layer()->rounded_corner_calls_ == 1,
+            "ZanFrameBackdropView::SetRoundedCorners skips redundant layer updates");
+      canvas_view->SetRoundedCorners(gfx::RoundedCornersF());
+      check(canvas_view->layer()->rounded_corners_ == gfx::RoundedCornersF() &&
+                !canvas_view->layer()->fast_rounded_corner_ &&
+                canvas_view->layer()->rounded_corner_calls_ == 2,
+            "ZanFrameBackdropView::SetRoundedCorners clears fast rounded corners when zero");
       canvas_view->SetBoundsRect(gfx::Rect(8, 32, 999, 701));
       for (bool paper : {false, true}) {
         auto theme = zan::MakeSolidFrameTheme(paper ? 0xFFECEAE4u : 0xFF19191Cu);
@@ -2828,8 +2880,11 @@ struct Rect {{
 }};
 struct RoundedCornersF {{
   float r = 0.0f;
+  bool continuous_ = false;
   constexpr RoundedCornersF() = default;
   constexpr explicit RoundedCornersF(float v) : r(v) {{}}
+  constexpr bool continuous() const {{ return continuous_; }}
+  constexpr void set_continuous(bool c) {{ continuous_ = c; }}
   constexpr bool operator==(const RoundedCornersF&) const = default;
 }};
 }}  // namespace gfx
@@ -3064,11 +3119,13 @@ struct ZanFrameBackdropView {{
   bool visible = false;
   int paint_calls = 0;
   FrameThemeSpec theme{{}};
+  gfx::RoundedCornersF rounded_corners{{}};
   gfx::Rect bounds_rect{{}};
   void SetBoundsRect(const gfx::Rect& r) {{ bounds_rect = r; }}
   bool GetVisible() const {{ return visible; }}
   void SetVisible(bool v) {{ visible = v; }}
   void SetTheme(const FrameThemeSpec& t) {{ theme = t; }}
+  void SetRoundedCorners(const gfx::RoundedCornersF& r) {{ rounded_corners = r; }}
   void SchedulePaint() {{ ++paint_calls; }}
   void SchedulePaintIfGeometryChanged() {{ ++paint_calls; }}
 }};
@@ -3474,8 +3531,9 @@ int main() {{
   bv.normal = true;
   sync_now(false, true);
   check(empty_canvas_storage.GetVisible() && ntp_host.GetVisible() &&
-            empty_canvas_storage.bounds_rect == c0.bounds(),
-        "The normal empty window restores the backdrop under the NTP");
+            empty_canvas_storage.bounds_rect == c0.bounds() &&
+            empty_canvas_storage.rounded_corners == gfx::RoundedCornersF(),
+        "The normal empty window restores the backdrop under the NTP (Aura leaves corner clip to corner masks)");
   // Opening a real tab immediately hides empty canvas and shows ContentsWebView:
   zan::g_empty_placeholder_wc = nullptr;
   sync_now(false, true);
@@ -3601,7 +3659,316 @@ int main() {{
     )
     assert "INSET_CORNER_MASKS_POLICY_PASS assertions=" in out, out
     assert "MCV_V4_HELPER_PROBE_PASS checks=" in out, out
-    return out.strip()
+
+    mac_probe_src = f"""
+#define BUILDFLAG(flag) (BUILDFLAG_##flag)
+#define BUILDFLAG_IS_MAC 1
+{stubs.STD_INCLUDES}#include <array>
+
+#include "zan_empty_tab_policy.h"
+#include "zan_frame_theme_policy.h"
+#include "zan_inset_corner_policy.h"
+
+using SkColor = uint32_t;
+inline constexpr uint8_t SK_AlphaOPAQUE = 0xFF;
+inline constexpr SkColor SK_ColorTRANSPARENT = 0x00000000;
+inline constexpr uint8_t SkColorGetA(SkColor c) {{ return (c >> 24) & 0xFF; }}
+
+struct SkColor4f {{
+  SkColor value = 0;
+  float fA = 0.0f;
+  static SkColor4f FromColor(SkColor c) {{
+    return {{c, static_cast<float>(SkColorGetA(c)) / 255.0f}};
+  }}
+  SkColor toSkColor() const {{ return value; }}
+}};
+
+{stubs.RAW_PTR}
+
+namespace base {{
+{stubs.BASE_REPEATING_CLOSURE}
+{stubs.BASE_NO_DESTRUCTOR}
+}}  // namespace base
+
+namespace gfx {{
+struct Rect {{
+  int x_ = 0, y_ = 0, w_ = 0, h_ = 0;
+  constexpr Rect() = default;
+  constexpr Rect(int x, int y, int w, int h) : x_(x), y_(y), w_(w), h_(h) {{}}
+  constexpr bool IsEmpty() const {{ return w_ <= 0 || h_ <= 0; }}
+  constexpr bool operator==(const Rect&) const = default;
+}};
+struct RoundedCornersF {{
+  float r = 0.0f;
+  bool continuous_ = false;
+  constexpr RoundedCornersF() = default;
+  constexpr explicit RoundedCornersF(float v) : r(v) {{}}
+  constexpr bool continuous() const {{ return continuous_; }}
+  constexpr void set_continuous(bool c) {{ continuous_ = c; }}
+  constexpr bool operator==(const RoundedCornersF&) const = default;
+}};
+}}  // namespace gfx
+
+namespace content {{
+class WebContentsObserver;
+class WebContents {{
+ public:
+  void AddObserver(WebContentsObserver*) {{}}
+  void RemoveObserver(WebContentsObserver*) {{}}
+}};
+class WebContentsObserver {{
+ public:
+  virtual ~WebContentsObserver() = default;
+  void Observe(WebContents* wc) {{ wc_ = wc; }}
+  WebContents* web_contents() const {{ return wc_; }}
+  virtual void RenderViewReady() {{}}
+  virtual void WebContentsDestroyed() {{}}
+ private:
+  WebContents* wc_ = nullptr;
+}};
+}}  // namespace content
+
+namespace SkColors {{
+inline const SkColor4f kTransparent = SkColor4f::FromColor(0x00000000u);
+}}  // namespace SkColors
+
+struct SolidLayer {{
+  SkColor4f color = SkColor4f::FromColor(0xFFFFFFFFu);
+  SkColor4f background_color() const {{ return color; }}
+  void SetColor(SkColor4f c) {{ color = c; }}
+}};
+
+struct StubLayer {{
+  bool textured = false;
+  bool opaque = true;
+  SolidLayer solid;
+  SolidLayer* AsSolidColor() {{ return textured ? nullptr : &solid; }}
+  void SetFillsBoundsOpaquely(bool v) {{ opaque = v; }}
+}};
+
+namespace base {{
+template <typename Sig>
+struct RepeatingCallback;
+template <typename R>
+struct RepeatingCallback<R()> {{
+  std::function<R()> fn;
+  explicit operator bool() const {{ return static_cast<bool>(fn); }}
+  R Run() const {{ return fn(); }}
+}};
+template <typename T>
+T* Unretained(T* p) {{ return p; }}
+template <typename Fn, typename Arg>
+auto BindRepeating(Fn&& f, Arg* a) {{
+  return RepeatingCallback<decltype(f(a))()>{{[f = std::forward<Fn>(f), a]() {{ return f(a); }}}};
+}}
+{stubs.BASE_SCOPED_OBSERVATION}
+}}  // namespace base
+
+namespace views {{
+class View;
+class ViewObserver {{
+ public:
+  virtual ~ViewObserver() = default;
+  virtual void OnViewVisibilityChanged(View*, View*, bool) {{}}
+  virtual void OnViewIsDeleting(View*) {{}}
+}};
+struct Widget {{
+  void* native_window = reinterpret_cast<void*>(0x1);
+  void* GetNativeWindow() const {{ return native_window; }}
+}};
+class View {{
+ public:
+  mutable StubLayer layer_storage;
+  StubLayer* layer() const {{ return &layer_storage; }}
+  bool has_widget = true;
+  const void* GetWidget() const {{ return has_widget ? this : nullptr; }}
+  void InvalidateLayout() {{}}
+  gfx::RoundedCornersF bg_radii;
+  const gfx::RoundedCornersF& GetRoundedCorners() const {{ return bg_radii; }}
+  void SetRoundedCorners(const gfx::RoundedCornersF& r) {{ bg_radii = r; }}
+  bool visible_ = false;
+  void AddObserver(ViewObserver*) {{}}
+  void RemoveObserver(ViewObserver*) {{}}
+  bool GetVisible() const {{ return visible_; }}
+  void SetVisible(bool v) {{ visible_ = v; }}
+  void SetBoundsRect(const gfx::Rect&) {{}}
+}};
+class NativeViewHost : public View {{}};
+}}  // namespace views
+
+struct BrowserWindowInterface {{}};
+struct BrowserWidget {{
+  bool fullscreen = false;
+  bool IsFullscreen() const {{ return fullscreen; }}
+}};
+struct BrowserView {{
+  BrowserWindowInterface bwi;
+  bool normal = true;
+  BrowserWidget widget_storage;
+  BrowserWidget* widget_ptr = &widget_storage;
+  views::Widget views_widget;
+  const BrowserWindowInterface* browser() const {{ return &bwi; }}
+  BrowserWidget* browser_widget() const {{ return widget_ptr; }}
+  const views::Widget* GetWidget() const {{ return &views_widget; }}
+  bool GetIsNormalType() const {{ return normal; }}
+  bool IsFullscreen() const {{ return widget_storage.IsFullscreen(); }}
+  void InvalidateLayout() {{}}
+}};
+
+struct ContentsWebView : views::View, content::WebContentsObserver {{
+  bool visible_ = true;
+  bool GetVisible() const {{ return visible_; }}
+  void SetVisible(bool v) {{ visible_ = v; }}
+  void SetWebContents(content::WebContents* wc) {{ Observe(wc); }}
+  void SetBackgroundVisible(bool) {{}}
+}};
+
+struct ContentsContainerView {{
+  ContentsWebView cw;
+  gfx::RoundedCornersF last_corners;
+  gfx::Rect bounds_{{8, 8, 1000, 800}};
+  bool visible_ = true;
+  ContentsWebView* contents_view() {{ return &cw; }}
+  const gfx::Rect& bounds() const {{ return bounds_; }}
+  bool GetVisible() const {{ return visible_; }}
+  void SetVisible(bool v) {{ visible_ = v; }}
+  void SetRoundedCorners(const gfx::RoundedCornersF& r) {{ last_corners = r; }}
+}};
+
+struct MultiContentsBackgroundView : views::View {{
+  gfx::RoundedCornersF bg_radii;
+  const gfx::RoundedCornersF& GetRoundedCorners() const {{ return bg_radii; }}
+  void SetRoundedCorners(const gfx::RoundedCornersF& r) {{ bg_radii = r; }}
+}};
+
+struct MultiContentsView : views::View {{
+  static constexpr gfx::RoundedCornersF kSplitViewContentRoundedCorners{{6.0f}};
+}};
+
+namespace zan {{
+inline constexpr int kPageFrameInsetDip = 8;
+inline std::optional<double> g_system_window_radius = 20.0;
+inline std::optional<double> SystemWindowCornerRadius(const void*) {{
+  return g_system_window_radius;
+}}
+inline std::optional<uint32_t> g_space_color = 0xFF123456u;
+inline std::optional<FrameThemeSpec> g_space_theme = std::nullopt;
+inline const content::WebContents* g_empty_placeholder_wc = nullptr;
+bool IsShellEnabled() {{ return true; }}
+void SetDropTargetVisibleQueryForBrowser(const BrowserWindowInterface*, base::RepeatingCallback<bool()>) {{}}
+bool IsEmptyPlaceholderTab(const content::WebContents* wc) {{
+  return wc != nullptr && wc == g_empty_placeholder_wc;
+}}
+bool IsHostContentHiddenByRouteD(const BrowserWindowInterface*) {{ return false; }}
+std::optional<uint32_t> GetFrameColorForBrowser(const BrowserWindowInterface*) {{ return g_space_color; }}
+std::optional<FrameThemeSpec> GetFrameThemeForBrowser(const BrowserWindowInterface*) {{
+  return g_space_theme.has_value() ? g_space_theme : std::optional<FrameThemeSpec>(MakeSolidFrameTheme(*g_space_color));
+}}
+void UnregisterFrameColorChangedCallback(const BrowserWindowInterface*, uint64_t) {{}}
+void UnregisterSplitDropTargetHandler(const BrowserWindowInterface*, uint64_t) {{}}
+void ClearMultiContentsCaptionHitTestCallback(const void*) {{}}
+struct ZanFrameBackdropView {{
+  bool visible = false;
+  FrameThemeSpec theme{{}};
+  gfx::RoundedCornersF rounded_corners{{}};
+  gfx::Rect bounds_rect{{}};
+  void SetBoundsRect(const gfx::Rect& r) {{ bounds_rect = r; }}
+  bool GetVisible() const {{ return visible; }}
+  void SetVisible(bool v) {{ visible = v; }}
+  void SetTheme(const FrameThemeSpec& t) {{ theme = t; }}
+  void SetRoundedCorners(const gfx::RoundedCornersF& r) {{ rounded_corners = r; }}
+  void SchedulePaintIfGeometryChanged() {{}}
+}};
+class SidebarResizeGrip;
+struct ZanInsetCornerMasks {{
+  void SetColor(SkColor) {{}}
+  void SetFrameTheme(std::optional<FrameThemeSpec>) {{}}
+  void SchedulePaintIfTextured() {{}}
+  void Detach() {{}}
+  void SetPreviewSuppressed(bool) {{}}
+}};
+struct ZanSplitDropPreviewController {{
+  void SetFrameColor(std::optional<SkColor>) {{}}
+  void Detach() {{}}
+  bool IsActive() const {{ return false; }}
+  bool IsSuppressingContainerCorners(const void*) const {{ return false; }}
+  void ResetImmediate() {{}}
+}};
+}}  // namespace zan
+
+{helpers_cpp}
+
+int main() {{
+  MultiContentsView mcv;
+  MultiContentsBackgroundView bg;
+  BrowserView bv;
+  ContentsContainerView c0, c1;
+  std::array<ContentsContainerView*, 2> containers{{&c0, &c1}};
+  content::WebContents empty_wc;
+  c0.cw.SetWebContents(&empty_wc);
+  zan::g_empty_placeholder_wc = &empty_wc;
+
+  zan::ZanFrameBackdropView empty_canvas_storage;
+  views::NativeViewHost ntp_host;
+  auto state = std::make_unique<ZanMcvState>();
+  state->browser = bv.browser();
+  state->empty_canvas = &empty_canvas_storage;
+  state->empty_ntp_host = &ntp_host;
+  state->corner_masks = std::make_unique<zan::ZanInsetCornerMasks>();
+  ZanMcvStates()[&mcv] = std::move(state);
+
+  auto sync_now = [&]() {{
+    SyncZanInsetFrameVisuals(
+        &mcv, &bg, &bv, containers, /*is_in_split=*/false,
+        MultiContentsView::kSplitViewContentRoundedCorners,
+        gfx::RoundedCornersF(0.0f), c0.contents_view(), true, true);
+  }};
+
+  // macOS opaque empty tab: empty_canvas sits above corner_masks and MUST clip
+  // to the concentric continuous card radius (20 - 8 = 12 DIP) so corner shadows show.
+  sync_now();
+  if (!empty_canvas_storage.GetVisible() ||
+      empty_canvas_storage.rounded_corners.r != 12.0f ||
+      !empty_canvas_storage.rounded_corners.continuous()) {{
+    std::cerr << "FAIL: macOS opaque empty_canvas did not get 12 DIP continuous corners\\n";
+    return 1;
+  }}
+
+  // Updating the system window corner radius updates empty_canvas's clip in lockstep.
+  zan::g_system_window_radius = 16.0;
+  sync_now();
+  if (empty_canvas_storage.rounded_corners.r != 10.0f ||
+      !empty_canvas_storage.rounded_corners.continuous()) {{
+    std::cerr << "FAIL: macOS opaque empty_canvas did not track updated 10 DIP continuous corners\\n";
+    return 1;
+  }}
+
+  // Translucent macOS empty tab hides empty_canvas cleanly.
+  auto tr = zan::MakeSolidFrameTheme(0xFF123456u);
+  tr.translucent = true;
+  zan::g_space_theme = tr;
+  sync_now();
+  if (empty_canvas_storage.GetVisible()) {{
+    std::cerr << "FAIL: translucent macOS empty tab must hide empty_canvas\\n";
+    return 1;
+  }}
+
+  DestroyZanMcvState(&mcv);
+  std::printf("MCV_V4_MAC_EMPTY_CANVAS_PROBE_PASS\\n");
+  return 0;
+}}
+"""
+    mac_out = compile_and_run(
+        mac_probe_src,
+        "mcv_v4_mac_empty_canvas_probe",
+        tmp_dir=tmp_path,
+        include_overlay=False,
+        include_dirs=[ZAN_DIR],
+        capture_output=True,
+        cxx=compiler,
+    )
+    assert "MCV_V4_MAC_EMPTY_CANVAS_PROBE_PASS" in mac_out, mac_out
+    return out.strip() + "\n" + mac_out.strip()
 
 
 def main():

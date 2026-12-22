@@ -23,7 +23,8 @@ namespace zan {
 class ZanCornerMaskView;
 
 // Manages the 8 LAYER_TEXTURED pieces drawn around the single active web pane
-// of MultiContentsView (above the pane, below LensOverlay): 4 corner tiles and
+// of MultiContentsView (above the pane on Aura, below ContentsContainerView on
+// macOS so CoreAnimation clips the shadow cleanly): 4 corner tiles and
 // 4 gutter strips between them. All 8 carry the card shadow; on Aura the corner
 // tiles also paint the frame colour outside the card's rounded corner. They are
 // click-through, invisible to accessibility, and repaint only on resize or
@@ -42,9 +43,11 @@ class ZanInsetCornerMasks : public views::ViewObserver {
   ZanInsetCornerMasks& operator=(const ZanInsetCornerMasks&) = delete;
   ~ZanInsetCornerMasks() override;
 
-  // Adds the 8 child views to `host`. Must be called in
+  // Adds the 8 child views to `host`. On Aura, must be called in
   // MultiContentsView's constructor after contents_container_views_ and before
-  // lens_overlay_view_ so z-order sits above web panes and below LensOverlay.
+  // lens_overlay_view_ so corner masks sit above web panes. On macOS, call it
+  // before contents_container_views_ (after frame_backdrop) so native CALayer
+  // continuous corners clip the shadow directly.
   // `masks_corners`: the corner tiles also repaint the frame outside the
   // card's rounded corner (Aura); otherwise every piece is shadow alone.
   void AttachToHost(views::View* host, bool masks_corners);

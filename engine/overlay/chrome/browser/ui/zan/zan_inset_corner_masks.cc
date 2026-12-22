@@ -267,9 +267,18 @@ class ZanCornerMaskView : public views::View {
 #endif
 
     // Everything is drawn outside the card, so the frame fill and the shadow
-    // can never tint a web pixel. A single rounded-rect clip is evaluated in
-    // the shader on both Skia GPU backends (full coverage range); a concave
-    // path would be tessellated into 4x MSAA on Graphite, three grey levels.
+    // can never tint a web pixel. On Aura a single rounded-rect clip is
+    // evaluated in the shader on both Skia GPU backends (full coverage range).
+    // On macOS a concave clipPath(kDifference) is tessellated into 4x MSAA on
+    // Graphite Metal (three grey levels) and leaks shadow onto the card's
+    // corners; main card shadow pieces sit below ContentsContainerView so
+    // CoreAnimation's native kCACornerCurveContinuous layer clips the interior
+    // directly, while pieces above the card (ZanBarCardCutout) or behind a
+    // translucent card punch out the interior with kDstOut inside a layer.
+    const bool is_translucent = theme_.has_value() && theme_->IsTranslucent();
+#if BUILDFLAG(IS_MAC)
+    const bool punch_out_card = fills_frame_ || is_translucent;
+#endif
     gfx::ScopedCanvas scoped(canvas);
     cc::PaintCanvas* sk_canvas = canvas->sk_canvas();
     if (end_px_ > first_px_) {
@@ -282,12 +291,16 @@ class ZanCornerMaskView : public views::View {
           SkClipOp::kIntersect, /*do_anti_alias=*/false);
     }
 #if BUILDFLAG(IS_MAC)
-    sk_canvas->clipPath(card_shape, SkClipOp::kDifference,
-                        /*do_anti_alias=*/true);
+    if (punch_out_card) {
+      cc::PaintFlags layer_flags;
+      sk_canvas->saveLayer(
+          SkRect::MakeWH(static_cast<SkScalar>(w), static_cast<SkScalar>(h)),
+          layer_flags);
+    }
 #else
     sk_canvas->clipRRect(card, SkClipOp::kDifference, /*do_anti_alias=*/true);
 #endif
-    if (fills_frame_ && !(theme_.has_value() && theme_->IsTranslucent())) {
+    if (fills_frame_ && !is_translucent) {
       if (theme_.has_value() && theme_->IsTextured()) {
         gfx::Point origin;
         gfx::Size win_size;
@@ -315,6 +328,15 @@ class ZanCornerMaskView : public views::View {
     flags.setLooper(looper.Detach());
 #if BUILDFLAG(IS_MAC)
     sk_canvas->drawPath(card_shape, flags);
+    if (punch_out_card) {
+      cc::PaintFlags cut;
+      cut.setAntiAlias(true);
+      cut.setStyle(cc::PaintFlags::kFill_Style);
+      cut.setColor(SK_ColorBLACK);
+      cut.setBlendMode(SkBlendMode::kDstOut);
+      sk_canvas->drawPath(card_shape, cut);
+      sk_canvas->restore();
+    }
 #else
     sk_canvas->drawRRect(card, flags);
 #endif

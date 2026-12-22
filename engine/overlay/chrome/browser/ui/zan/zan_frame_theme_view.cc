@@ -20,6 +20,7 @@
 #include "ui/base/metadata/metadata_impl_macros.h"
 #include "ui/compositor/layer.h"
 #include "ui/gfx/canvas.h"
+#include "ui/gfx/geometry/rounded_corners_f.h"
 #include "ui/views/accessibility/view_accessibility.h"
 #include "ui/views/widget/widget.h"
 
@@ -436,6 +437,29 @@ void ZanFrameBackdropView::SetTheme(const FrameThemeSpec& spec) {
   has_painted_ = false;
   if (GetVisible()) {
     SchedulePaint();
+  }
+}
+
+void ZanFrameBackdropView::SetRoundedCorners(
+    const gfx::RoundedCornersF& corners) {
+  const float ul = corners.upper_left();
+  const float ur = corners.upper_right();
+  const float lr = corners.lower_right();
+  const float ll = corners.lower_left();
+  const bool continuous = corners.continuous();
+  if (corner_ul_ == ul && corner_ur_ == ur && corner_lr_ == lr &&
+      corner_ll_ == ll && corners_continuous_ == continuous) {
+    return;
+  }
+  corner_ul_ = ul;
+  corner_ur_ = ur;
+  corner_lr_ = lr;
+  corner_ll_ = ll;
+  corners_continuous_ = continuous;
+  if (layer()) {
+    layer()->SetRoundedCornerRadius(corners);
+    layer()->SetIsFastRoundedCorner(ul > 0.0f || ur > 0.0f || lr > 0.0f ||
+                                    ll > 0.0f);
   }
 }
 

@@ -100,17 +100,20 @@ inline constexpr bool ShouldUseInsetCardShadow(bool shell_enabled,
 }
 
 // Only Aura also repaints the frame over the card's corners (the corner mask):
-// macOS uses native CoreAnimation anti-aliased CALayer corner radii, and its
-// pieces carry the shadow alone.
+// macOS uses native CoreAnimation anti-aliased CALayer corner radii, and
+// translucent frames skip the frame fill in ZanCornerMaskView::OnPaint, so both
+// carry the shadow alone and keep the full visual radius instead of shrinking
+// the card clip by 4 DIP.
 inline constexpr bool ShouldUseInsetCornerMask(bool shell_enabled,
                                                bool is_normal_type,
                                                bool is_fullscreen,
                                                bool is_in_split,
                                                bool has_solid_frame_color,
-                                               bool is_aura_platform) {
+                                               bool is_aura_platform,
+                                               bool is_translucent = false) {
   return ShouldUseInsetCardShadow(shell_enabled, is_normal_type, is_fullscreen,
                                   is_in_split, has_solid_frame_color) &&
-         is_aura_platform;
+         is_aura_platform && !is_translucent;
 }
 
 // The card's corners are concentric with the window's: the window radius
