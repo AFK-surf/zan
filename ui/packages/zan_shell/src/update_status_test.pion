@@ -25,7 +25,7 @@ test "update status label: download percent, version, and plain fallbacks" {
   let st = fn(state : String, ver : String, done : Int64, total : Int64) -> UpdateStatusState {
     UpdateStatusState::{
       state, current_version: "0.3.7", chromium_version: "", available_version: ver, layer: "delta", downloaded_bytes: done,
-      full_archive_bytes: 0L, total_bytes: total, savings_percent: 0, checked_at: "", message: "",
+      full_archive_bytes: 0L, total_bytes: total, savings_percent: 0, checked_at: "", message: "", source: "",
     }
   }
   debug_assert(ov_update_status_label(st("checking", "", 0L, 0L)) == "Checking…", "checking")

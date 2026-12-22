@@ -47,6 +47,7 @@ static int EvalCase(const std::string& bundle_ver,
                     long long dl,
                     long long full,
                     const std::string& msg,
+                    const std::string& source,
                     bool pend_valid,
                     const std::string& pend_ver,
                     const std::string& pend_method,
@@ -61,6 +62,7 @@ static int EvalCase(const std::string& bundle_ver,
   info.downloaded_bytes = dl;
   info.full_archive_bytes = full;
   info.message = msg;
+  info.source = source;
 
   zan::StagedAppTarget staged;
   staged.valid = pend_valid;
@@ -74,13 +76,14 @@ static int EvalCase(const std::string& bundle_ver,
       bundle_ver, std::move(info), staged, is_mac);
   const int pct = zan::ComputeUpdateSavingsPercent(out.downloaded_bytes,
                                                    out.full_archive_bytes);
-  std::printf("%s|%s|%s|%s|%d|%s\n",
+  std::printf("%s|%s|%s|%s|%d|%s|%s\n",
               out.state.c_str(),
               out.current_version.c_str(),
               out.available_version.c_str(),
               out.layer.c_str(),
               pct,
-              out.message.c_str());
+              out.message.c_str(),
+              out.source.c_str());
   return 0;
 }
 
@@ -177,12 +180,23 @@ int main(int argc, char** argv) {
     assert(rec_err_16.state == "ready" && rec_err_16.available_version == "0.5.15" &&
            rec_err_16.layer.empty() && rec_err_16.downloaded_bytes == 0 &&
            rec_err_16.full_archive_bytes == 0 && rec_err_16.total_bytes == 0 &&
-           rec_err_16.message == "network error");
+           rec_err_16.message.empty() && rec_err_16.source.empty());
+    err_16.source = "relaunch";
+    auto rec_relaunch_err_16 = zan::ReconcileUpdateStatus("0.5.14", err_16, sel_15, false, true);
+    assert(rec_relaunch_err_16.state == "ready" && rec_relaunch_err_16.message == "network error" &&
+           rec_relaunch_err_16.source == "relaunch");
     auto m = zan::ResolveUpdaterPaths("C:\\Program Files\\Zan\\Application", false, "C:\\Program Files\\Zan");
     assert(m.is_machine_install);
     assert(m.updater_exe == "C:\\Program Files\\Zan\\zan-updater.exe");
     auto u = zan::ResolveUpdaterPaths("C:\\Program Files\\Zan\\Application", false, "");
     assert(!u.is_machine_install);
+    assert(zan::MacPendingMatchesInstallRoot("/Applications/Zan.app", "/Applications/Zan.app"));
+    assert(zan::MacPendingMatchesInstallRoot("/Applications/Zan.app/", "/Applications/Zan.app"));
+    assert(zan::MacPendingMatchesInstallRoot("/Applications/Zan.app", "/Applications/Zan.app/"));
+    assert(!zan::MacPendingMatchesInstallRoot("/Users/lin/Downloads/Zan.app", "/Applications/Zan.app"));
+    assert(!zan::MacPendingMatchesInstallRoot("", "/Applications/Zan.app"));
+    assert(!zan::MacPendingMatchesInstallRoot("/Applications/Zan.app", ""));
+    assert(!zan::MacPendingMatchesInstallRoot("", ""));
     return 0;
   }
   if (argc == 2 && std::string(argv[1]) == "--batch") {
@@ -192,10 +206,10 @@ int main(int argc, char** argv) {
       while (!line.empty() && (line.back() == '\n' || line.back() == '\r')) {
         line.pop_back();
       }
-      std::string f[15];
+      std::string f[16];
       size_t pos = 0;
       int n = 0;
-      while (n < 15) {
+      while (n < 16) {
         size_t tab = line.find('\t', pos);
         if (tab == std::string::npos) {
           f[n++] = line.substr(pos);
@@ -204,32 +218,32 @@ int main(int argc, char** argv) {
         f[n++] = line.substr(pos, tab - pos);
         pos = tab + 1;
       }
-      if (n != 15) {
-        std::fprintf(stderr, "batch line expected 15 fields, got %d\n", n);
+      if (n != 16) {
+        std::fprintf(stderr, "batch line expected 16 fields, got %d\n", n);
         return 2;
       }
       EvalCase(f[0], f[1] == "1", f[2], f[3], f[4], f[5],
-               std::atoll(f[6].c_str()), std::atoll(f[7].c_str()), f[8],
-               f[9] == "1", f[10], f[11],
-               std::atoll(f[12].c_str()), std::atoll(f[13].c_str()), f[14] == "1");
+               std::atoll(f[6].c_str()), std::atoll(f[7].c_str()), f[8], f[9],
+               f[10] == "1", f[11], f[12],
+               std::atoll(f[13].c_str()), std::atoll(f[14].c_str()), f[15] == "1");
       std::fflush(stdout);
     }
     return 0;
   }
-  if (argc != 16) {
-    std::fprintf(stderr, "usage: harness bundle_ver is_mac state st_cur avail layer dl full msg pend_valid pend_ver pend_method pend_dl pend_full pend_resume\n");
+  if (argc != 17) {
+    std::fprintf(stderr, "usage: harness bundle_ver is_mac state st_cur avail layer dl full msg source pend_valid pend_ver pend_method pend_dl pend_full pend_resume\n");
     return 2;
   }
   return EvalCase(argv[1], std::string(argv[2]) == "1", argv[3], argv[4], argv[5], argv[6],
-                  std::atoll(argv[7]), std::atoll(argv[8]), argv[9],
-                  std::string(argv[10]) == "1", argv[11], argv[12],
-                  std::atoll(argv[13]), std::atoll(argv[14]), std::string(argv[15]) == "1");
+                  std::atoll(argv[7]), std::atoll(argv[8]), argv[9], argv[10],
+                  std::string(argv[11]) == "1", argv[12], argv[13],
+                  std::atoll(argv[14]), std::atoll(argv[15]), std::string(argv[16]) == "1");
 }
 """
 
 
 def run_cpp(bin_path: Path | subprocess.Popen, *, bundle_ver: str, is_mac: bool,
-            status_obj: dict, staged: dict | None = None) -> tuple[str, str, str, str, int, str]:
+            status_obj: dict, staged: dict | None = None) -> tuple[str, str, str, str, int, str, str]:
     st_t = staged or {}
     fields = [
         bundle_ver,
@@ -241,6 +255,7 @@ def run_cpp(bin_path: Path | subprocess.Popen, *, bundle_ver: str, is_mac: bool,
         str(int(status_obj.get("downloadedBytes", 0) or 0)),
         str(int(status_obj.get("fullArchiveBytes", 0) or 0)),
         str(status_obj.get("message", "")),
+        str(status_obj.get("source", "")),
         "1" if st_t.get("valid") else "0",
         str(st_t.get("version", "")),
         str(st_t.get("method", "")),
@@ -257,8 +272,8 @@ def run_cpp(bin_path: Path | subprocess.Popen, *, bundle_ver: str, is_mac: bool,
             raise RuntimeError(f"harness --batch exited early (rc={bin_path.poll()})")
     else:
         out = subprocess.check_output([str(bin_path), *fields], text=True).rstrip("\r\n")
-    st, cur, avail, layer, pct, msg = out.split("|", 5)
-    return st, cur, avail, layer, int(pct), msg
+    st, cur, avail, layer, pct, msg, src = out.split("|", 6)
+    return st, cur, avail, layer, int(pct), msg, src
 
 
 def prebuilt_updater_bin(env: dict[str, str] | None = None) -> Path | None:
@@ -322,6 +337,18 @@ def main() -> None:
     assert "opts.current_directory = base::FilePath::FromUTF8Unsafe(paths.install_root);" in bridge_src, (
         "bridge must set LaunchOptions.current_directory to install_root in machine mode so helper never locks Application"
     )
+    assert "MacPendingMatchesInstallRoot(" in bridge_src, (
+        "bridge must verify macOS pending.json installPath matches running install_root"
+    )
+    assert "opts.new_process_group = true;" in bridge_src, (
+        "bridge must detach macOS zan-updater relaunch into a new process group"
+    )
+    assert 'd.Set("source", info.source);' in bridge_src, (
+        "bridge must forward UpdateStatusInfo.source in UpdateStatusToDict"
+    )
+    assert bridge_src.count("fallback.source.clear();") >= 2, (
+        "RunCheckForUpdatesBlocking must clear fallback.source when overriding fallback.message"
+    )
     overlay_src = (ROOT / "engine/overlay/chrome/browser/ui/zan/zan_overlay_widget.cc").read_text(encoding="utf-8")
     assert 'scope == "about"' in overlay_src, "ZanOverlayWidget::ShowFromHost must preserve scope=about"
 
@@ -363,7 +390,7 @@ def main() -> None:
         )
         try:
             for state in sorted(states):
-                st, _, _, _, _, _ = run_cpp(
+                st, _, _, _, _, _, _ = run_cpp(
                     batch, bundle_ver="0.3.0", is_mac=False,
                     status_obj={"state": state, "currentVersion": "0.3.0", "availableVersion": "0.3.1", "layer": "delta"},
                 )
@@ -466,24 +493,41 @@ def main() -> None:
             )
             expired_st = {"state": "manifest_expired", "currentVersion": "0.3.0", "message": "manifest expired"}
             assert run_cpp(batch, bundle_ver="0.3.0", is_mac=True, status_obj=expired_st, staged=mac_pend) == (
-                "ready", "0.3.0", "0.3.2", "delta", 93, "manifest expired"
+                "ready", "0.3.0", "0.3.2", "delta", 93, "", ""
             )
             # 3b. macOS relaunch failure: unrecoverable/readonly/permission failures drop pending.json -> error (no ready loop);
-            # retryable Busy keeps pending.json -> ready while preserving the failure message.
+            # retryable Busy keeps pending.json -> ready while preserving the failure message and source="relaunch".
             for raw_state, msg in [
                 ("error", "The downloaded update couldn't be verified. Check for updates to download it again."),
                 ("readonly_install", "Zan is running from a disk image or read-only location. Move Zan.app to Applications and reopen to update."),
-                ("permission_required", "Zan doesn't have permission to update its application folder."),
+                ("permission_required", "No permission to update Zan's folder. Move Zan.app to a writable Applications folder and reopen."),
             ]:
-                st_fail = {"state": raw_state, "currentVersion": "0.3.0", "availableVersion": "0.3.2", "layer": "delta", "message": msg}
+                st_fail = {"state": raw_state, "currentVersion": "0.3.0", "availableVersion": "0.3.2", "layer": "delta", "message": msg, "source": "relaunch"}
                 assert run_cpp(batch, bundle_ver="0.3.0", is_mac=True, status_obj=st_fail, staged=None) == (
-                    "error", "0.3.0", "0.3.2", "delta", 0, msg
+                    "error", "0.3.0", "0.3.2", "delta", 0, msg, "relaunch"
                 )
             busy_st = {"state": "error", "currentVersion": "0.3.0", "availableVersion": "0.3.2", "layer": "delta",
-                       "message": "Another Zan window is still open. Close it and click Restart to Update to try again."}
+                       "message": "Another Zan window is still open. Close it and click Restart to Update to try again.",
+                       "source": "relaunch"}
             assert run_cpp(batch, bundle_ver="0.3.0", is_mac=True, status_obj=busy_st, staged=mac_pend) == (
                 "ready", "0.3.0", "0.3.2", "delta", 93,
-                "Another Zan window is still open. Close it and click Restart to Update to try again."
+                "Another Zan window is still open. Close it and click Restart to Update to try again.",
+                "relaunch",
+            )
+            # 3c. Stale relaunch error clears to up-to-date once bundle_version >= availableVersion,
+            # while a relaunch error for a still-newer availableVersion is preserved.
+            relaunch_err_17 = {"state": "error", "currentVersion": "0.5.16", "availableVersion": "0.5.17",
+                               "layer": "full", "message": "Permission denied updating Zan.app.", "source": "relaunch"}
+            assert run_cpp(batch, bundle_ver="0.5.17", is_mac=True, status_obj=relaunch_err_17, staged=None) == (
+                "up-to-date", "0.5.17", "", "", 0, "", ""
+            )
+            assert run_cpp(batch, bundle_ver="0.5.17", is_mac=True,
+                           status_obj=dict(relaunch_err_17, availableVersion="0.5.16"), staged=None) == (
+                "up-to-date", "0.5.17", "", "", 0, "", ""
+            )
+            assert run_cpp(batch, bundle_ver="0.5.17", is_mac=True,
+                           status_obj=dict(relaunch_err_17, availableVersion="0.5.18"), staged=None) == (
+                "error", "0.5.17", "0.5.18", "full", 0, "Permission denied updating Zan.app.", "relaunch"
             )
 
             # 4. Retired WebUI Layer A shell status never promotes unbooted version above bundle_version.

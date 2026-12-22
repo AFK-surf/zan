@@ -8278,3 +8278,85 @@ test "Desktop sidebar: mouse vertical drag reorders tabs without scrolling list,
     t.dispose()
   })
 }
+
+test "sidebar footer surfaces persisted update failure message while staying clean for normal ready state" {
+  with_zan_test_globals(fn() {
+    let store = SidebarStore::new(5190, fn(_, _) { () }, fn(_, _, _, _) { () })
+    let make_snap = fn(update_json : String) -> SidebarSnapshot {
+      parse_snapshot_json(
+        "{\"windowId\":\"w-upd-notice\",\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-1\",\"darkMode\":false,\"activeTabId\":1,\"sidebarWidth\":240,\"updateStatus\":" +
+        update_json +
+        ",\"profiles\":[{\"id\":\"Default\",\"name\":\"Work\",\"active\":true}],\"spaces\":[{\"id\":\"sp-1\",\"name\":\"Work\",\"profileId\":\"Default\"}],\"favorites\":[],\"folders\":[],\"tabs\":[{\"id\":1,\"title\":\"Home\",\"url\":\"https://example.com\",\"spaceId\":\"sp-1\"}]}",
+      )
+    }
+    let t = ui::Tester::tree(
+      fn(root : view::View) -> Unit { build_sidebar_view(root, store) },
+      w=240.0,
+      h=480.0,
+      platform=0,
+      theme=lg::ui_theme,
+    )
+    let drawn_text = fn() -> String {
+      let sb = StringBuilder::new()
+      for w in t.drawn_words_found() {
+        let (_, _, _, txt, _) = w
+        sb.write_string(txt)
+        sb.write_string("\n")
+      }
+      sb.to_string()
+    }
+
+    // 1) Normal ready state with empty message: no footer error notice.
+    store.apply_snapshot(make_snap("{\"state\":\"ready\",\"currentVersion\":\"0.5.8\",\"availableVersion\":\"0.5.9\",\"message\":\"\"}"))
+    t.run_for(120.0)
+    let normal_words = drawn_text()
+    debug_assert(normal_words.contains("Update"), "ready pill visible: " + normal_words)
+    debug_assert(!normal_words.contains("still open"), "normal ready shows no failure notice")
+
+    // 2) Background check errors (source="") must NEVER stick in the sidebar footer, in either error or ready state.
+    store.apply_snapshot(make_snap("{\"state\":\"error\",\"source\":\"\",\"currentVersion\":\"0.5.8\",\"message\":\"GET latest.json: DNS lookup failed\"}"))
+    t.run_for(120.0)
+    debug_assert(!drawn_text().contains("DNS lookup failed"), "background check error (source='') must not show in sidebar footer")
+    store.apply_snapshot(make_snap("{\"state\":\"ready\",\"source\":\"\",\"currentVersion\":\"0.5.8\",\"availableVersion\":\"0.5.9\",\"message\":\"GET latest.json: DNS lookup failed\"}"))
+    t.run_for(120.0)
+    debug_assert(!drawn_text().contains("DNS lookup failed"), "ready with background check error (source='') must not show in sidebar footer")
+
+    // 3) Legacy ready banner string (source="") is suppressed, while relaunch messages starting with "Update "
+    //    (e.g. Windows exit 17 version conflict) are surfaced cleanly in the sidebar footer.
+    store.apply_snapshot(make_snap("{\"state\":\"ready\",\"source\":\"\",\"currentVersion\":\"0.5.8\",\"availableVersion\":\"0.5.9\",\"message\":\"Update 0.5.9 is ready\"}"))
+    t.run_for(120.0)
+    debug_assert(!drawn_text().contains("Update 0.5.9 is ready"), "legacy ready copy (source='') suppressed")
+    let conflict_msg = "Update conflicts with the installed version. Download the latest installer from zan.bz."
+    store.apply_snapshot(make_snap("{\"state\":\"ready\",\"source\":\"relaunch\",\"currentVersion\":\"0.5.8\",\"availableVersion\":\"0.5.9\",\"message\":\"" + conflict_msg + "\"}"))
+    t.run_for(120.0)
+    debug_assert(drawn_text().contains("Update conflicts with the installed version"), "Windows exit 17 relaunch conflict message visible in sidebar footer (ready)")
+    store.apply_snapshot(make_snap("{\"state\":\"error\",\"source\":\"relaunch\",\"currentVersion\":\"0.5.8\",\"availableVersion\":\"0.5.9\",\"message\":\"" + conflict_msg + "\"}"))
+    t.run_for(120.0)
+    debug_assert(drawn_text().contains("Update conflicts with the installed version"), "Windows exit 17 relaunch conflict message visible in sidebar footer (error)")
+
+    // 4) Ready state with persisted relaunch failure (source="relaunch") surfaces visible notice below Restart button.
+    let busy_msg = "Another Zan window is still open. Close it and click Restart to Update to try again."
+    store.apply_snapshot(make_snap("{\"state\":\"ready\",\"source\":\"relaunch\",\"currentVersion\":\"0.5.8\",\"availableVersion\":\"0.5.9\",\"message\":\"" + busy_msg + "\"}"))
+    t.run_for(120.0)
+    let busy_words = drawn_text()
+    debug_assert(busy_words.contains("Another Zan window is still open"), "persisted relaunch failure visible in sidebar footer: " + busy_words)
+    debug_assert(t.contrast_faults().length() == 0, "sidebar footer notice has zero contrast faults")
+
+    // 5) Clicking Restart immediately hides the stale relaunch failure notice.
+    store.update_restarting.set(true)
+    t.run_for(120.0)
+    debug_assert(!drawn_text().contains("Another Zan window is still open"), "clicking Restart hides stale relaunch failure notice")
+    store.update_restarting.set(false)
+
+    // 6) Host-normalized error state with source="relaunch" surfaces concise permission notice without truncation at 240pt.
+    let perm_msg = "Permission denied updating Zan.app. Enable App Management in System Settings or reinstall from zan.bz."
+    store.apply_snapshot(make_snap("{\"state\":\"error\",\"source\":\"relaunch\",\"currentVersion\":\"0.5.8\",\"availableVersion\":\"0.5.9\",\"message\":\"" + perm_msg + "\"}"))
+    t.run_for(120.0)
+    let perm_words = drawn_text()
+    debug_assert(perm_words.contains("App Management") && perm_words.contains("zan.bz."), "relaunch permission error visible and untruncated in 240pt sidebar: " + perm_words)
+    debug_assert(!perm_words.contains("…"), "permission notice must not truncate within 3 lines at 240pt: " + perm_words)
+    debug_assert(t.contrast_faults().length() == 0, "permission notice has zero contrast faults")
+
+    t.dispose()
+  })
+}

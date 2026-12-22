@@ -19,6 +19,7 @@ struct UpdateStatusInfo {
   int64_t total_bytes = 0;
   std::string checked_at;
   std::string message;
+  std::string source;
 };
 
 // On-disk verified Layer B staged target (`updates/pending.json` + staged bundle
@@ -71,6 +72,7 @@ inline void ApplyUpdateCheckLockHeld(UpdateStatusInfo& info) {
   }
   info.state = "checking";
   info.message = "An update check is already running in the background.";
+  info.source.clear();
 }
 
 // How long a status that says the updater is working may go unwritten before
@@ -104,6 +106,7 @@ inline void SettleStaleUpdateProgress(UpdateStatusInfo& info,
   }
   info.state = "error";
   info.message = "The last update did not finish. Check again.";
+  info.source.clear();
   info.downloaded_bytes = 0;
   info.total_bytes = 0;
 }
@@ -247,8 +250,9 @@ inline int CompareSemverSimple(std::string_view a, std::string_view b) {
 //  - When a verified Layer B staged target newer than `bundle_version` exists
 //    on disk (e.g., valid `pending.json` on macOS or promoted `current.json` on
 //    Windows), subsequent transient check errors (`manifest_expired`, offline)
-//    NEVER hide the `ready` Restart action (check error text is preserved in
-//    `message` so Settings surfaces both).
+//    NEVER hide the `ready` Restart action; only `source == "relaunch"` error
+//    text and source are preserved alongside `ready`, while background check
+//    errors (`source == ""`) clear `message` and `source`.
 inline UpdateStatusInfo ReconcileUpdateStatus(
     std::string_view bundle_version,
     UpdateStatusInfo info,
@@ -269,6 +273,7 @@ inline UpdateStatusInfo ReconcileUpdateStatus(
       info.downloaded_bytes = 0;
       info.full_archive_bytes = 0;
       info.message.clear();
+      info.source.clear();
     }
   }
 
@@ -285,7 +290,8 @@ inline UpdateStatusInfo ReconcileUpdateStatus(
         CompareSemverSimple(info.available_version, staged.version) > 0) {
       return info;
     }
-    const bool had_check_error = (info.state == "error");
+    const bool keep_relaunch_error =
+        (info.state == "error" && info.source == "relaunch");
     const bool version_mismatch = (info.available_version != staged.version);
     info.state = "ready";
     info.available_version = staged.version;
@@ -303,8 +309,9 @@ inline UpdateStatusInfo ReconcileUpdateStatus(
     if (staged.full_archive_bytes > 0) {
       info.full_archive_bytes = staged.full_archive_bytes;
     }
-    if (!had_check_error) {
+    if (!keep_relaunch_error) {
       info.message.clear();
+      info.source.clear();
     }
     return info;
   }
@@ -320,7 +327,18 @@ inline UpdateStatusInfo ReconcileUpdateStatus(
       info.downloaded_bytes = 0;
       info.full_archive_bytes = 0;
       info.message.clear();
+      info.source.clear();
     }
+  } else if (info.state == "error" && info.source == "relaunch" &&
+             !bundle_version.empty() && !info.available_version.empty() &&
+             CompareSemverSimple(bundle_version, info.available_version) >= 0) {
+    info.state = "up-to-date";
+    info.available_version.clear();
+    info.layer.clear();
+    info.downloaded_bytes = 0;
+    info.full_archive_bytes = 0;
+    info.message.clear();
+    info.source.clear();
   }
   return info;
 }
@@ -406,6 +424,17 @@ inline bool IsUsableMacOriginalBundle(std::string_view candidate_raw) {
     return false;
   }
   return !IsMacReadOnlyOrTranslocatedPath(path);
+}
+
+inline bool MacPendingMatchesInstallRoot(
+    std::string_view pending_install_path,
+    std::string_view running_install_root) {
+  const std::string_view pending = TrimTrailingSeparators(pending_install_path);
+  const std::string_view running = TrimTrailingSeparators(running_install_root);
+  if (pending.empty() || running.empty()) {
+    return false;
+  }
+  return pending == running;
 }
 
 inline bool EqualsIgnoreAsciiCase(std::string_view a, std::string_view b) {

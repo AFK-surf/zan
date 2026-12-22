@@ -2105,16 +2105,27 @@ fn build_sidebar_footer(sb : view::View, store : SidebarStore) -> Unit {
     )
   })
 
-  // Status notice line (transient error feedback, flat text only).
+  // Status notice line (transient error feedback or persisted relaunch failure, flat text only).
   let footer_notice = fn() -> String {
     let u = store.update_action_notice.get()
-    if u != "" { u } else { store.status_notice.get() }
+    if u != "" { return u }
+    let s = store.status_notice.get()
+    if s != "" { return s }
+    if store.update_restarting.get() { return "" }
+    let st = store.update_status.get()
+    if st.source == "relaunch" && st.message != "" {
+      st.message
+    } else {
+      ""
+    }
   }
   sb.show(fn() { footer_notice() != "" }, at_once=true, fn(notice : view::View) -> Unit {
     let _ = notice.padding(view::Live::Is((6.0, 2.0, 6.0, 2.0))).rigid()
     let _ = <ui::Text
       in={notice}
       size={11.0}
+      lines={3}
+      wrap
       color_by=>{lg::surface_in(notice).warning}
       text_by=>{footer_notice()}
     />.allow_ellipsis(view::Live::Is(true))

@@ -53,6 +53,21 @@ bool IsMacPlatform() {
 #endif
 }
 
+std::string CanonicalizeMacPath(std::string_view raw) {
+  const std::string_view trimmed = TrimTrailingSeparators(raw);
+  if (trimmed.empty()) {
+    return std::string();
+  }
+#if BUILDFLAG(IS_MAC)
+  const std::string copy(trimmed);
+  char canonical[PATH_MAX];
+  if (::realpath(copy.c_str(), canonical)) {
+    return std::string(TrimTrailingSeparators(canonical));
+  }
+#endif
+  return std::string(trimmed);
+}
+
 std::string ResolveMacOriginalAppBundle(const base::FilePath& exe_dir) {
 #if BUILDFLAG(IS_MAC)
   const std::string exe_dir_str = exe_dir.AsUTF8Unsafe();
@@ -314,10 +329,16 @@ UpdateStatusInfo ReadUpdateStatus(const base::FilePath& user_data_dir,
       staged.downloaded_bytes = ReadInt64Field(*pend, "downloadedBytes");
       staged.full_archive_bytes = ReadInt64Field(*pend, "fullArchiveBytes");
       const std::string staged_path = ReadStringField(*pend, "stagedPath");
+      const std::string pending_install_path =
+          ReadStringField(*pend, "installPath");
+      const bool install_matches = MacPendingMatchesInstallRoot(
+          CanonicalizeMacPath(pending_install_path),
+          CanonicalizeMacPath(paths.install_root));
       const bool staged_present =
           !staged_path.empty() &&
           base::PathExists(base::FilePath::FromUTF8Unsafe(staged_path));
-      staged.valid = !staged.version.empty() && staged_present;
+      staged.valid =
+          !staged.version.empty() && staged_present && install_matches;
     }
   } else if (paths.is_machine_install) {
     StagedAppTarget pending_target;
@@ -444,6 +465,7 @@ UpdateStatusInfo ReadUpdateStatus(const base::FilePath& user_data_dir,
     info.total_bytes = ReadInt64Field(*st, "totalBytes");
     info.checked_at = ReadStringField(*st, "checkedAt");
     info.message = ReadStringField(*st, "message");
+    info.source = ReadStringField(*st, "source");
   }
   UpdateStatusInfo reconciled = ReconcileUpdateStatus(
       bundle_version, std::move(info), staged, IsMacPlatform(), check_running);
@@ -484,6 +506,7 @@ UpdateStatusInfo RunCheckForUpdatesBlocking(const base::FilePath& user_data_dir,
     fallback.state = "unsupported";
     fallback.message =
         "Automatic updates are available in packaged Zan builds.";
+    fallback.source.clear();
     return fallback;
   }
 
@@ -524,6 +547,7 @@ UpdateStatusInfo RunCheckForUpdatesBlocking(const base::FilePath& user_data_dir,
       fallback.state = "error";
     }
     fallback.message = "Unable to launch zan-updater.";
+    fallback.source.clear();
     return fallback;
   }
   int exit_code = 0;
@@ -535,6 +559,7 @@ UpdateStatusInfo RunCheckForUpdatesBlocking(const base::FilePath& user_data_dir,
       timed_out.state = "error";
     }
     timed_out.message = "Update check timed out.";
+    timed_out.source.clear();
     return timed_out;
   }
 
@@ -545,6 +570,7 @@ UpdateStatusInfo RunCheckForUpdatesBlocking(const base::FilePath& user_data_dir,
     if (updated.message.empty()) {
       updated.message = "Update check failed.";
     }
+    updated.source.clear();
   }
   return updated;
 }
@@ -579,7 +605,9 @@ bool LaunchUpdaterRelaunch(const base::FilePath& user_data_dir,
   }
 
   base::LaunchOptions opts;
-#if BUILDFLAG(IS_WIN)
+#if BUILDFLAG(IS_MAC)
+  opts.new_process_group = true;
+#elif BUILDFLAG(IS_WIN)
   opts.start_hidden = true;
   if (paths.is_machine_install && !paths.install_root.empty()) {
     // Keep the low-privilege relaunch helper's CWD outside Application\ so it
@@ -610,6 +638,7 @@ base::DictValue UpdateStatusToDict(const UpdateStatusInfo& info) {
                                     info.full_archive_bytes));
   d.Set("checkedAt", info.checked_at);
   d.Set("message", info.message);
+  d.Set("source", info.source);
   return d;
 }
 

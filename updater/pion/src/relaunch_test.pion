@@ -145,7 +145,7 @@ test "record_win_relaunch_failure_status writes status.json and ignores foreign-
 
   record_win_relaunch_failure_status(w, user_data, target, pending, "machine-apply exit 15")
   let fallback_status = must_ok(parse_update_status(must_ok(read_text(w, update_status_file(user_data)))))
-  debug_assert(fallback_status.state == "error", "error state")
+  debug_assert(fallback_status.state == "error" && fallback_status.source == "relaunch", "error state and relaunch source")
   debug_assert(fallback_status.current_version == "0.5.8" && fallback_status.bundle_version == "0.5.8", "fallback from_version")
   debug_assert(fallback_status.available_version == "0.5.9" && fallback_status.layer == "delta", "delta metadata")
   debug_assert(fallback_status.full_archive_bytes == 100L, "full archive bytes kept")
@@ -162,7 +162,7 @@ test "record_win_relaunch_failure_status writes status.json and ignores foreign-
   let offer_b = PendingAppUpdate::{ ..pending, version: "0.5.10", installer_sha256: "b" }
   must_ok(mac_write_json(mac_pending_path(user_data), marshal_pending_app_update(offer_b)))
   must_ok(write_update_status(user_data, marshal_update_status(UpdateStatus::{
-    ..file_status, state: "staged_app", available_version: "0.5.10", message: "offer B ready",
+    ..file_status, state: "staged_app", available_version: "0.5.10", message: "offer B ready", source: "",
   })))
   record_win_relaunch_failure_status(w, user_data, target, pending, "machine-apply exit 15")
   let preserved = must_ok(parse_update_status(must_ok(read_text(w, update_status_file(user_data)))))
@@ -366,6 +366,22 @@ test "mac_relaunch_failure_info classifies retryable busy vs unrecoverable failu
     "parent directory is not writable by current user: /Applications",
   ))
   debug_assert(st_perm == "permission_required" && msg_perm.contains("permission") && drop_perm, "unwritable drops pending")
+  for perm_reason in [
+    "rename_exchange failed: Operation not permitted",
+    "rename_exchange failed: Permission denied",
+    "ditto failed: operation not permitted",
+    "ditto failed: permission denied",
+  ] {
+    let (st_eperm, msg_eperm, drop_eperm) = mac_relaunch_failure_info(MacApplyError::Failed(perm_reason))
+    debug_assert(
+      st_eperm == "permission_required" && msg_eperm.contains("App Management") && !drop_eperm,
+      "rename_exchange/ditto EPERM/EACCES maps to permission_required and keeps pending: " + perm_reason,
+    )
+  }
+  let (st_cs_perm, msg_cs_perm, drop_cs_perm) = mac_relaunch_failure_info(MacApplyError::Failed("codesign failed: Permission denied"))
+  debug_assert(st_cs_perm == "error" && msg_cs_perm.contains("couldn’t be verified") && drop_cs_perm, "codesign permission error stays verify failure")
+  let (st_ps_perm, msg_ps_perm, drop_ps_perm) = mac_relaunch_failure_info(MacApplyError::Failed("ps failed: Operation not permitted"))
+  debug_assert(st_ps_perm == "error" && msg_ps_perm.starts_with("Update failed:") && !drop_ps_perm, "non-swap permission error is not misclassified as App Management")
   for reason in [
     "staged treeSha256 mismatch: got a want b",
     "codesign failed: invalid signature",
@@ -437,7 +453,7 @@ test "record_mac_relaunch_failure_status persists status.json, drops unrecoverab
 
   // If pending.json was already consumed (removed) on disk, a stale failure does not overwrite completed status.json.
   must_ok(write_update_status(user_data, marshal_update_status(UpdateStatus::{
-    ..verify_st, state: "up_to_date", current_version: "0.5.9", bundle_version: "0.5.9", available_version: "", message: "Updated to Zan 0.5.9.",
+    ..verify_st, state: "up_to_date", current_version: "0.5.9", bundle_version: "0.5.9", available_version: "", message: "Updated to Zan 0.5.9.", source: "",
   })))
   record_mac_relaunch_failure_status(w, user_data, install, pending, MacApplyError::Failed("codesign failed: stale"))
   let completed = must_ok(parse_update_status(must_ok(read_text(w, update_status_file(user_data)))))
@@ -461,12 +477,24 @@ test "record_mac_relaunch_failure_status persists status.json, drops unrecoverab
   debug_assert(perm_st.state == "permission_required" && perm_st.message.contains("permission"), "permission_required status")
   debug_assert(fs::stat(w, mac_pending_path(user_data)).is_err(), "permission_required drops pending.json")
 
+  // rename_exchange EPERM/EACCES writes permission_required with source="relaunch" and preserves pending.json for retry.
+  must_ok(mac_write_json(mac_pending_path(user_data), marshal_pending_app_update(pending)))
+  record_mac_relaunch_failure_status(w, user_data, install, pending, MacApplyError::Failed(
+    "rename_exchange failed: Operation not permitted",
+  ))
+  let eperm_st = must_ok(parse_update_status(must_ok(read_text(w, update_status_file(user_data)))))
+  debug_assert(
+    eperm_st.state == "permission_required" && eperm_st.source == "relaunch" && eperm_st.message.contains("App Management"),
+    "EPERM permission_required status with relaunch source",
+  )
+  debug_assert(fs::stat(w, mac_pending_path(user_data)).is_ok(), "EPERM keeps pending.json for retry after granting permission")
+
   // Real swapped=false -> swapped=true transition on disk: caller passed pre-swap pending (swapped=false),
   // but disk pending.json already flipped to swapped=true before post-swap finish failed. Must keep pending.json!
   let disk_swapped = PendingAppUpdate::{ ..pending, swapped: true }
   must_ok(mac_write_json(mac_pending_path(user_data), marshal_pending_app_update(disk_swapped)))
   must_ok(write_update_status(user_data, marshal_update_status(UpdateStatus::{
-    ..verify_st, state: "staged_app", available_version: "0.5.9", message: "pre-swap status",
+    ..verify_st, state: "staged_app", available_version: "0.5.9", message: "pre-swap status", source: "",
   })))
   record_mac_relaunch_failure_status(w, user_data, install, pending, MacApplyError::Failed("codesign failed: post-swap"))
   debug_assert(fs::stat(w, mac_pending_path(user_data)).is_ok(), "disk swapped=true pending.json is preserved even when caller snapshot had swapped=false")
@@ -484,7 +512,7 @@ test "record_mac_relaunch_failure_status persists status.json, drops unrecoverab
   let offer_b = PendingAppUpdate::{ ..pending, version: "0.5.10", tree_sha256: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" }
   must_ok(mac_write_json(mac_pending_path(user_data), marshal_pending_app_update(offer_b)))
   must_ok(write_update_status(user_data, marshal_update_status(UpdateStatus::{
-    ..verify_st, state: "staged_app", available_version: "0.5.10", message: "offer B ready",
+    ..verify_st, state: "staged_app", available_version: "0.5.10", message: "offer B ready", source: "",
   })))
   record_mac_relaunch_failure_status(w, user_data, install, pending, MacApplyError::Failed("codesign failed: bad"))
   let preserved = must_ok(parse_update_status(must_ok(read_text(w, update_status_file(user_data)))))
@@ -542,5 +570,22 @@ test "record_mac_relaunch_failure_status persists status.json, drops unrecoverab
   proc::child_close(w, lock_holder)
   debug_assert(fs::stat(w, update_status_file(lock_data)).is_err(), "held apply.lock skips writing error status.json")
   debug_assert(fs::stat(w, mac_pending_path(lock_data)).is_ok(), "held apply.lock skips removing pending.json")
+
+  // Mismatched pending.installPath: relaunch_updater records non-empty applyError in last-relaunch.json
+  // without silently succeeding or deleting the other installation's pending.json.
+  let foreign_data = path_join(tmp, "foreign-install")
+  let foreign_install = path_join(tmp, "Other/Zan.app")
+  relaunch_ui_pending(w, foreign_data, foreign_install, path_join(tmp, "staged/Zan.app"), false, "")
+  must_ok(relaunch_updater(w, RelaunchOptions::{
+    user_data: foreign_data, wait_pid: relaunch_ui_exited_pid(w), target, running_bundle_dir: "", timeout_ms: 5000, ui_program: "",
+  }))
+  let foreign_diag = must_ok(parse_json_obj(must_ok(read_text(w, path_join(foreign_data, "updates/last-relaunch.json")))))
+  let foreign_err = must_ok(obj_str(foreign_diag, "applyError"))
+  debug_assert(
+    foreign_err.contains("pending update targets another installation") && foreign_err.contains(foreign_install) && foreign_err.contains(target),
+    "mismatched installPath writes diagnostic applyError: " + foreign_err,
+  )
+  debug_assert(fs::stat(w, mac_pending_path(foreign_data)).is_ok(), "mismatched installPath preserves foreign pending.json")
+  debug_assert(fs::stat(w, update_status_file(foreign_data)).is_err(), "mismatched installPath does not overwrite status.json")
   let _ = fs::remove_all(w, tmp)
 }

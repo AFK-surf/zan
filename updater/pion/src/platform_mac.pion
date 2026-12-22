@@ -248,6 +248,7 @@ fn mac_write_up_to_date_status(w : World, user_data : String, version : String, 
     total_bytes: 0L,
     checked_at,
     message,
+    source: "",
   })
   mac_write_json(path_join(user_data, "updates/status.json"), status)
 }

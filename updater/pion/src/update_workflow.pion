@@ -105,6 +105,7 @@ fn write_workflow_status(
     state: state.wire_name(), current_version: effective, bundle_version: ctx.bundle.version,
     available_version: version, layer, downloaded_bytes: downloaded,
     full_archive_bytes, total_bytes: total, checked_at: format_updater_time(ctx.now)?, message,
+    source: "",
   })
   write_update_status(ctx.user_data, status)
 }
