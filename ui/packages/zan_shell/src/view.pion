@@ -1763,7 +1763,7 @@ fn build_sidebar_context_menu(
       let w = store.sidebar_content_w(root)
       let h = root.window_h()
       (if w > 0.0 { w } else { 240.0 }, if h > 0.0 { h } else { 800.0 })
-    }, dismiss, keys_by=fn() { store.context_menu_kind.untracked() == "app" && menu_opener.v is Some((_, true)) }, measured=Some(fn(h) { store.measure_popup_opener(h) }), extra_rows=Some(fn(body : view::View, list_max_h : () -> Double, kind_by : () -> String, target_by : () -> String) {
+    }, dismiss, keys_by=fn() { store.context_menu_kind.untracked() == "app" && menu_opener.v is Some((_, true)) }, measured=Some(fn(h) { store.measure_popup_opener(h) }), held_by=fn() { store.popup_holds_menu() }, extra_rows=Some(fn(body : view::View, list_max_h : () -> Double, kind_by : () -> String, target_by : () -> String) {
     // 2-3. An Essential's menu and a folder's saved link's (shared with the host's popup: context_menu.pion)
     build_essential_menu_rows(body, store, kind_by, target_by, fn() { store.close_context_menu() })
 

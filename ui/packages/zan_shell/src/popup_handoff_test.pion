@@ -1,3 +1,4 @@
+import "signals"
 import "ui"
 import "view"
 import "lg"
@@ -82,3 +83,81 @@ test "R2independent focus recycled" {r2_focus_check("recycled")}
 test "R2independent focus later" {r2_focus_check("later")}
 
 test "R2independent deletion preceded the delayed Escape receipt" {r2_focus_check("removed_first")}
+
+/// The most opaque the sidebar's own menu card is drawn over `ms` of 120 Hz frames (0 when it is never drawn): its own
+/// opacity and its group's (the reveal fades the card as one layer, View::group_alpha).
+fn r2_card_alpha(t : ui::Tester, tree : Option[view::Tree], ms : Double) -> Double {
+  guard tree is Some(tree) else { return -1.0 }
+  let ground = sidebar_menu_ground_for(false)
+  let mut most = 0.0
+  let mut at = 0.0
+  while at < ms {
+    t.frame(ms=1000.0 / 120.0)
+    for d in t.drawn() {
+      if d.radius == CTX_CARD_R && d.ground == ground {
+        let seen = d.alpha * tree.group_alpha_of(d.id)
+        if seen > most { most = seen }
+      }
+    }
+    at += 1000.0 / 120.0
+  }
+  most
+}
+
+test "R2independent a menu asked of the host's popup paints no frame of the sidebar's own card on its way there" {
+  let calls : Array[(String,String)] = []
+  let st = SidebarStore::new(612,fn(m,p){calls.push((m,p))},fn(_,_,_,_){()})
+  st.apply_snapshot(parse_snapshot_json(r2_snapshot("","moved")))
+  let tree : signals::Ref[Option[view::Tree]] = signals::ref_new(None)
+  let t = ui::Tester::tree(fn(root){tree.v = Some(root.tree); build_sidebar_view(root,st)}, w=180.0,h=600.0,theme=lg::ui_theme)
+  t.run_for(150.0)
+  // The first menu: asked, placed, shown by the host.
+  let (ox,oy,ow,oh) = t.get(view::Role::Button,label="Opener").rect
+  t.right_click(ox+ow/2.0,oy+oh/2.0)
+  debug_assert(r2_card_alpha(t,tree.v,60.0) == 0.0,"first menu: unpainted while the host is asked where it may lie")
+  st.track_invoke(1L,"popupGeometry")
+  st.handle_invoke_reply(1L,true,"{\"x\":0,\"y\":0,\"w\":920,\"h\":720}")
+  debug_assert(r2_card_alpha(t,tree.v,60.0) == 0.0,"first menu: unpainted while the host opens its popup")
+  debug_assert(calls[calls.length()-1].0 == "popupOpen","the card is still measured for the popup")
+  st.track_invoke(2L,"popupOpen")
+  st.handle_invoke_reply(2L,true,"14")
+  debug_assert(r2_card_alpha(t,tree.v,120.0) == 0.0,"first menu: the host's popup alone shows it")
+  // Another row's over it: the host closes the first, is asked again, opens the second (three round trips).
+  let (x,y,w,h) = t.get(view::Role::Button,label="Another").rect
+  t.right_click(x+w/2.0,y+h/2.0)
+  debug_assert(r2_card_alpha(t,tree.v,60.0) == 0.0,"second menu: unpainted while the host closes the first")
+  st.track_invoke(3L,"popupClose")
+  st.handle_invoke_reply(3L,true,"true")
+  st.apply_snapshot(parse_snapshot_json(r2_snapshot(review_receipt("outside"),"moved")))
+  debug_assert(r2_card_alpha(t,tree.v,60.0) == 0.0,"second menu: unpainted while the host is asked where it may lie")
+  st.track_invoke(4L,"popupGeometry")
+  st.handle_invoke_reply(4L,true,"{\"x\":0,\"y\":0,\"w\":920,\"h\":720}")
+  debug_assert(r2_card_alpha(t,tree.v,60.0) == 0.0,"second menu: unpainted while the host opens its popup")
+  st.track_invoke(5L,"popupOpen")
+  st.handle_invoke_reply(5L,true,"15")
+  debug_assert(r2_card_alpha(t,tree.v,120.0) == 0.0 && st.popup.presented.untracked(),"second menu: the host's popup alone shows it")
+  t.dispose()
+}
+
+test "R2independent a host that never answers or refuses still leaves the sidebar's own menu on screen" {
+  for refused in [false,true] {
+    let calls : Array[(String,String)] = []
+    let st = SidebarStore::new(613,fn(m,p){calls.push((m,p))},fn(_,_,_,_){()})
+    st.apply_snapshot(parse_snapshot_json(review_snapshot(false,"")))
+    let tree : signals::Ref[Option[view::Tree]] = signals::ref_new(None)
+  let t = ui::Tester::tree(fn(root){tree.v = Some(root.tree); build_sidebar_view(root,st)}, w=180.0,h=600.0,theme=lg::ui_theme)
+    t.run_for(150.0)
+    let (x,y,w,h) = t.get(view::Role::Button,label="Opener").rect
+    t.right_click(x+w/2.0,y+h/2.0)
+    debug_assert(r2_card_alpha(t,tree.v,60.0) == 0.0,"unpainted while the host may yet take it")
+    if refused {
+      st.track_invoke(1L,"popupGeometry")
+      st.handle_invoke_reply(1L,false,"\"unsupported\"")
+      debug_assert(r2_card_alpha(t,tree.v,200.0) > 0.99,"refused: the sidebar's own menu shows at once")
+    } else {
+      debug_assert(r2_card_alpha(t,tree.v,POPUP_HOLD_MS + 200.0) > 0.99,"no answer: the sidebar's own menu shows after the wait")
+    }
+    debug_assert(st.context_menu_kind.untracked() == "tab","the menu stays open")
+    t.dispose()
+  }
+}
