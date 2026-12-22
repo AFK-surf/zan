@@ -3,6 +3,24 @@
 from cpp_host_harness import REPO_ROOT, ZAN_DIR, compile_and_run, extract_slice
 
 host = (ZAN_DIR / "zan_little_zan.cc").read_text()
+win_view = (ZAN_DIR / "zan_invar_view_win.cc").read_text()
+assert "SetInvarChildTopResizePassthroughDip(NativeBar(), kLittleZanTopResizeDip);" in host, \
+    "LittleZan::Init must wire SetInvarChildTopResizePassthroughDip on Windows"
+frame_hit = extract_slice(
+    host,
+    "  int GetNonClientComponent(const gfx::Point& point) const override {",
+    " private:\n  void RefreshBackdrop()",
+).replace(" override", "")
+win_subclass = extract_slice(
+    win_view,
+    "struct ChildInputConfig {",
+    "void PositionChildHwnd(views::NativeViewHost* host,",
+)
+win_passthrough = extract_slice(
+    win_view,
+    "void SetInvarChildTopResizePassthroughDip(",
+    "bool AttachInvarNativeViewPlatform(",
+)
 keyboard = extract_slice(host, "  content::KeyboardEventProcessingResult PreHandleKeyboardEvent(",
                          "  content::WebContents* OpenURLFromTab(").replace(" override", "")
 unhandled = extract_slice(host, "  void RunUnhandledKey(", "  static void Invoke(").replace("LittleZan::", "Host::").replace("static_cast<LittleZan*>", "static_cast<Host*>")
@@ -470,3 +488,268 @@ int main() {
 }
 ''', "little_zan_host")
 print("LITTLE_ZAN_HOST_PASS keyboard slot-pressure cold/warm startup window-state (Mock host)")
+
+# Production probe for Windows LittleZanFrame::GetNonClientComponent +
+# ZanInvarShortcutSubclassProc WM_NCHITTEST top-edge resize passthrough.
+compile_and_run(r'''
+#include <cassert>
+#include <cstdint>
+#include <functional>
+#include <map>
+#include <optional>
+#include <utility>
+#include <vector>
+#include "chrome/browser/ui/zan/zan_little_zan_policy.h"
+#include "chrome/browser/ui/zan/zan_popup.h"
+#include "chrome/browser/ui/zan/zan_win_layout_policy.h"
+
+namespace base {
+template <typename T>
+struct NoDestructor {
+  T val;
+  T& operator*() { return val; }
+  T* operator->() { return &val; }
+};
+template <class Sig>
+struct RepeatingCallback : std::function<Sig> {
+  using std::function<Sig>::function;
+  auto Run() const { return (*this)(); }
+};
+struct RepeatingClosure {
+  std::function<void()> fn;
+  explicit operator bool() const { return static_cast<bool>(fn); }
+  void Run() const { fn(); }
+};
+struct TimeDelta {
+  int64_t ms = 0;
+  int64_t InMilliseconds() const { return ms; }
+};
+struct TimeTicks {
+  int64_t ms = 0;
+  static TimeTicks Now() { return TimeTicks{1000}; }
+  TimeDelta operator-(const TimeTicks& o) const { return TimeDelta{ms - o.ms}; }
+};
+}  // namespace base
+
+namespace gfx {
+struct Point {
+  int px = 0, py = 0;
+  int x() const { return px; }
+  int y() const { return py; }
+};
+}  // namespace gfx
+
+using HWND = void*;
+using UINT = unsigned int;
+using UINT32 = uint32_t;
+using WPARAM = uintptr_t;
+using LPARAM = intptr_t;
+using LRESULT = intptr_t;
+using UINT_PTR = uintptr_t;
+using DWORD_PTR = uintptr_t;
+using BOOL = int;
+using SHORT = short;
+#define CALLBACK
+#define GET_POINTERID_WPARAM(w) ((w) & 0xffff)
+
+struct RECT { long left, top, right, bottom; };
+struct POINT { long x, y; };
+
+constexpr UINT WM_NCDESTROY = 0x0082;
+constexpr UINT WM_NCHITTEST = 0x0084;
+constexpr UINT WM_MOUSEACTIVATE = 0x0021;
+constexpr UINT WM_SETFOCUS = 0x0007;
+constexpr UINT WM_KILLFOCUS = 0x0008;
+constexpr UINT WM_KEYDOWN = 0x0100;
+constexpr UINT WM_KEYUP = 0x0101;
+constexpr UINT WM_SYSKEYDOWN = 0x0104;
+constexpr UINT WM_SYSKEYUP = 0x0105;
+constexpr UINT WM_SYSCHAR = 0x0106;
+constexpr UINT WM_LBUTTONDOWN = 0x0201;
+constexpr UINT WM_RBUTTONDOWN = 0x0204;
+constexpr UINT WM_MBUTTONDOWN = 0x0207;
+constexpr UINT WM_XBUTTONDOWN = 0x020B;
+constexpr UINT WM_CANCELMODE = 0x001F;
+constexpr UINT WM_POINTERDOWN = 0x0246;
+constexpr UINT WM_POINTERUP = 0x0247;
+constexpr UINT WM_POINTERCAPTURECHANGED = 0x024C;
+constexpr LRESULT MA_ACTIVATE = 1;
+constexpr LRESULT MA_ACTIVATEANDEAT = 2;
+constexpr int HTTRANSPARENT = -1;
+constexpr int HTNOWHERE = 0;
+constexpr int HTCLIENT = 1;
+constexpr int HTCAPTION = 2;
+constexpr int HTTOP = 12;
+constexpr int HTTOPLEFT = 13;
+constexpr int HTTOPRIGHT = 14;
+constexpr UINT GA_ROOT = 2;
+constexpr int GWL_STYLE = -16;
+constexpr long WS_THICKFRAME = 0x00040000L;
+constexpr int VK_CONTROL = 0x11;
+constexpr int VK_MENU = 0x12;
+constexpr int VK_SHIFT = 0x10;
+
+static HWND g_root_hwnd = reinterpret_cast<HWND>(0x1000);
+static UINT g_dpi = 96;
+static int g_client_width = 1080;
+static int g_root_origin_x = 100;
+static int g_root_origin_y = 200;
+static bool g_zoomed = false;
+static long g_style = WS_THICKFRAME;
+
+inline int GET_X_LPARAM(LPARAM lp) {
+  return static_cast<int>(static_cast<short>(lp & 0xffff));
+}
+inline int GET_Y_LPARAM(LPARAM lp) {
+  return static_cast<int>(static_cast<short>((lp >> 16) & 0xffff));
+}
+inline LPARAM MakePointLParam(int x, int y) {
+  return static_cast<LPARAM>((static_cast<uint32_t>(static_cast<uint16_t>(y)) << 16) |
+                             static_cast<uint16_t>(x));
+}
+HWND GetAncestor(HWND, UINT) { return g_root_hwnd; }
+HWND GetParent(HWND) { return g_root_hwnd; }
+BOOL IsWindow(HWND h) { return h != nullptr; }
+BOOL IsChild(HWND, HWND) { return 0; }
+BOOL ScreenToClient(HWND, POINT* pt) {
+  pt->x -= g_root_origin_x;
+  pt->y -= g_root_origin_y;
+  return 1;
+}
+BOOL GetClientRect(HWND, RECT* r) {
+  *r = {0, 0, g_client_width, 760};
+  return 1;
+}
+UINT GetDpiForWindow(HWND) { return g_dpi; }
+int MulDiv(int n, int num, int den) {
+  return (n * num + den / 2) / den;
+}
+BOOL IsZoomed(HWND) { return g_zoomed ? 1 : 0; }
+long GetWindowLongW(HWND, int) { return g_style; }
+SHORT GetKeyState(int) { return 0; }
+LRESULT SendMessageW(HWND, UINT, WPARAM, LPARAM) { return 0; }
+using SUBCLASSPROC = LRESULT (*)(HWND, UINT, WPARAM, LPARAM, UINT_PTR, DWORD_PTR);
+BOOL RemoveWindowSubclass(HWND, SUBCLASSPROC, UINT_PTR) { return 1; }
+LRESULT DefSubclassProc(HWND, UINT, WPARAM, LPARAM) { return HTCLIENT; }
+
+namespace zan {
+struct ZanWinVsyncPump {
+  static ZanWinVsyncPump* Get() {
+    static ZanWinVsyncPump p;
+    return &p;
+  }
+  void Kick(uint64_t) {}
+};
+bool InvarNativeViewHasFocusPlatform(void*) { return false; }
+
+''' + win_subclass + "\n" + win_passthrough + r'''
+
+struct DesktopWindowTreeHostWin {
+  bool maximized = false;
+  bool fullscreen = false;
+  int fallback_calls = 0;
+  HWND GetHWND() const { return g_root_hwnd; }
+  bool IsMaximized() const { return maximized; }
+  bool IsFullscreen() const { return fullscreen; }
+  int GetNonClientComponent(const gfx::Point&) const {
+    const_cast<DesktopWindowTreeHostWin*>(this)->fallback_calls++;
+    return HTCLIENT;
+  }
+};
+
+struct FrameProbe : DesktopWindowTreeHostWin {
+''' + frame_hit + r'''
+};
+}  // namespace zan
+
+int main() {
+  using namespace zan;
+  FrameProbe frame;
+  // 100% DPI (top=5, corner=16, bar=41)
+  g_dpi = 96;
+  g_client_width = 1080;
+  g_style = WS_THICKFRAME;
+  assert(frame.GetNonClientComponent({0, 0}) == HTTOPLEFT);
+  assert(frame.GetNonClientComponent({15, 4}) == HTTOPLEFT);
+  assert(frame.GetNonClientComponent({16, 4}) == HTTOP);
+  assert(frame.GetNonClientComponent({540, 0}) == HTTOP);
+  assert(frame.GetNonClientComponent({1063, 4}) == HTTOP);
+  assert(frame.GetNonClientComponent({1064, 4}) == HTTOPRIGHT);
+  assert(frame.GetNonClientComponent({1079, 0}) == HTTOPRIGHT);
+  assert(frame.GetNonClientComponent({540, 5}) == HTCAPTION);
+  assert(frame.GetNonClientComponent({540, 40}) == HTCAPTION);
+  assert(frame.GetNonClientComponent({540, 41}) == HTCLIENT && frame.fallback_calls == 1);
+
+  // 150% DPI (top=8, corner=24, bar=62)
+  g_dpi = 144;
+  g_client_width = 1620;
+  assert(frame.GetNonClientComponent({23, 7}) == HTTOPLEFT);
+  assert(frame.GetNonClientComponent({24, 7}) == HTTOP);
+  assert(frame.GetNonClientComponent({1596, 7}) == HTTOPRIGHT);
+  assert(frame.GetNonClientComponent({500, 8}) == HTCAPTION);
+  assert(frame.GetNonClientComponent({500, 62}) == HTCLIENT && frame.fallback_calls == 2);
+
+  // Maximized, fullscreen, non-resizable fall back to HTCAPTION in top band.
+  g_dpi = 96;
+  g_client_width = 1080;
+  frame.maximized = true;
+  assert(frame.GetNonClientComponent({540, 0}) == HTCAPTION);
+  frame.maximized = false;
+  frame.fullscreen = true;
+  assert(frame.GetNonClientComponent({540, 0}) == HTCAPTION);
+  frame.fullscreen = false;
+  g_style = 0;
+  assert(frame.GetNonClientComponent({540, 0}) == HTCAPTION);
+  g_style = WS_THICKFRAME;
+
+  // Child HWND WM_NCHITTEST passthrough via ZanInvarShortcutSubclassProc.
+  HWND bar_hwnd = reinterpret_cast<HWND>(0x2000);
+  HWND other_hwnd = reinterpret_cast<HWND>(0x2001);
+  // Safe no-op for unregistered / remote handles and nullptr.
+  SetInvarChildTopResizePassthroughDip(nullptr, kLittleZanTopResizeDip);
+  SetInvarChildTopResizePassthroughDip(other_hwnd, kLittleZanTopResizeDip);
+  ChildInputConfigs()[reinterpret_cast<uintptr_t>(bar_hwnd)] =
+      ChildInputConfig{.forward_shortcuts = false, .vsync_surface_key = 1};
+  ChildInputConfigs()[reinterpret_cast<uintptr_t>(other_hwnd)] =
+      ChildInputConfig{.forward_shortcuts = true, .vsync_surface_key = 2};
+  SetInvarChildTopResizePassthroughDip(bar_hwnd, kLittleZanTopResizeDip);
+
+  auto hittest = [&](HWND h, int client_x, int client_y) {
+    return ZanInvarShortcutSubclassProc(
+        h, WM_NCHITTEST, 0,
+        MakePointLParam(g_root_origin_x + client_x, g_root_origin_y + client_y),
+        kZanInvarShortcutSubclassId, 0);
+  };
+  // 100% DPI: y in [0, 5) returns HTTRANSPARENT; y=5 returns HTCLIENT.
+  g_dpi = 96;
+  g_zoomed = false;
+  g_style = WS_THICKFRAME;
+  assert(hittest(bar_hwnd, 500, 0) == HTTRANSPARENT);
+  assert(hittest(bar_hwnd, 500, 4) == HTTRANSPARENT);
+  assert(hittest(bar_hwnd, 500, 5) == HTCLIENT);
+  assert(hittest(bar_hwnd, 500, -1) == HTCLIENT);
+  // Unconfigured child (sidebar/overlay) is unaffected.
+  assert(hittest(other_hwnd, 500, 0) == HTCLIENT);
+  // 150% DPI: y in [0, 8) returns HTTRANSPARENT; y=8 returns HTCLIENT.
+  g_dpi = 144;
+  assert(hittest(bar_hwnd, 500, 7) == HTTRANSPARENT);
+  assert(hittest(bar_hwnd, 500, 8) == HTCLIENT);
+  // Negative multi-monitor coordinates sign-extend properly.
+  g_dpi = 96;
+  g_root_origin_x = -1920;
+  g_root_origin_y = -1080;
+  assert(hittest(bar_hwnd, 10, 2) == HTTRANSPARENT);
+  assert(hittest(bar_hwnd, 10, 5) == HTCLIENT);
+  // Maximized or non-resizable stops passing through.
+  g_zoomed = true;
+  assert(hittest(bar_hwnd, 10, 0) == HTCLIENT);
+  g_zoomed = false;
+  g_style = 0;
+  assert(hittest(bar_hwnd, 10, 0) == HTCLIENT);
+  g_style = WS_THICKFRAME;
+  // Clearing passthrough restores HTCLIENT.
+  SetInvarChildTopResizePassthroughDip(bar_hwnd, 0);
+  assert(hittest(bar_hwnd, 10, 0) == HTCLIENT);
+}
+''', "little_zan_win_top_resize_host")
+print("LITTLE_ZAN_WIN_TOP_RESIZE_PASS frame+subclass-passthrough (Mock host)")

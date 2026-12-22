@@ -198,18 +198,35 @@ class LittleZanFrame final : public views::DesktopWindowTreeHostWin,
         gfx::Insets::TLBR(IsMaximized() ? border : 0, border, border, border);
     return true;
   }
-  int BarPixels() const {
-    return MulDiv(kLittleZanBarHeight, GetDpiForWindow(GetHWND()), 96);
-  }
   bool GetDwmFrameInsetsInPixels(gfx::Insets* insets) const override {
     // (as tall as the bar, DWM would hit-test buttons it no longer draws there)
     *insets = gfx::Insets::TLBR(kLittleZanDwmTopInset, 0, 0, 0);
     return true;
   }
   int GetNonClientComponent(const gfx::Point& point) const override {
-    // (the bar covers its row once mounted: until then that row moves the window)
-    return point.y() >= 0 && point.y() < BarPixels()
-               ? HTCAPTION
+    HWND hwnd = GetHWND();
+    UINT dpi = GetDpiForWindow(hwnd);
+    if (dpi == 0) {
+      dpi = 96;
+    }
+    const int raw_top =
+        MulDiv(kLittleZanTopResizeDip, static_cast<int>(dpi), 96);
+    const int top_resize_px = raw_top > 1 ? raw_top : 1;
+    const int corner_px =
+        MulDiv(kLittleZanTopResizeCornerDip, static_cast<int>(dpi), 96);
+    const int bar_px = MulDiv(kLittleZanBarHeight, static_cast<int>(dpi), 96);
+    RECT client{};
+    const int width = GetClientRect(hwnd, &client)
+                          ? static_cast<int>(client.right - client.left)
+                          : 0;
+    const bool can_resize =
+        (GetWindowLongW(hwnd, GWL_STYLE) & WS_THICKFRAME) != 0;
+    const int hit = LittleZanWinNonClientHit(
+        point.x(), point.y(), width, bar_px, top_resize_px, corner_px,
+        IsMaximized(), IsFullscreen(), can_resize, HTTOP, HTTOPLEFT, HTTOPRIGHT,
+        HTCAPTION, HTNOWHERE);
+    return hit != HTNOWHERE
+               ? hit
                : DesktopWindowTreeHostWin::GetNonClientComponent(point);
   }
 
@@ -355,6 +372,7 @@ class LittleZan final : public views::WidgetDelegate,
       bar_->layer()->SetFillsBoundsOpaquely(false);
     }
 #elif BUILDFLAG(IS_WIN)
+    SetInvarChildTopResizePassthroughDip(NativeBar(), kLittleZanTopResizeDip);
     ZanWinVsyncPump::Get()->RegisterSurface(SurfaceKey(), widget_.get());
 #endif
     root->AddObserver(this);

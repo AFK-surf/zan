@@ -20,6 +20,52 @@ inline constexpr int kLittleZanCommandId = 50114;
 // shadow and top edge), never a caption to draw buttons in or hit-test them.
 inline constexpr int kLittleZanDwmTopInset = 1;
 
+// Windows top-edge resize band (aligned with Chromium's kResizeInsideBoundsSize
+// = 5 DIP and kResizeAreaCornerSize = 16 DIP).
+inline constexpr int kLittleZanTopResizeDip = 5;
+inline constexpr int kLittleZanTopResizeCornerDip = 16;
+
+constexpr int LittleZanWinNonClientHit(int x,
+                                       int y,
+                                       int width,
+                                       int bar_px,
+                                       int top_resize_px,
+                                       int corner_px,
+                                       bool maximized,
+                                       bool fullscreen,
+                                       bool can_resize,
+                                       int ht_top,
+                                       int ht_top_left,
+                                       int ht_top_right,
+                                       int ht_caption,
+                                       int ht_nowhere) {
+  if (!maximized && !fullscreen && can_resize && top_resize_px > 0 && y >= 0 &&
+      y < top_resize_px) {
+    const int eff_corner =
+        corner_px > top_resize_px ? corner_px : top_resize_px;
+    if (width > 0 && x >= 0 && x < eff_corner) {
+      return ht_top_left;
+    }
+    if (width > 0 && x >= width - eff_corner && x < width) {
+      return ht_top_right;
+    }
+    return ht_top;
+  }
+  if (y >= 0 && y < bar_px) {
+    return ht_caption;
+  }
+  return ht_nowhere;
+}
+
+constexpr bool LittleZanChildShouldPassTopResizeHitTest(int y_in_root_px,
+                                                        int top_resize_px,
+                                                        bool maximized,
+                                                        bool fullscreen,
+                                                        bool can_resize) {
+  return !maximized && !fullscreen && can_resize && top_resize_px > 0 &&
+         y_in_root_px >= 0 && y_in_root_px < top_resize_px;
+}
+
 // LastFrame and in-flight bar replies can describe the previous backdrop.
 // Leave Acrylic clear until the bar supplies this Space's tint alpha.
 constexpr double LittleZanFrameAlpha(bool window_translucent,

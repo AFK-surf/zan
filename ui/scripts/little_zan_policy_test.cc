@@ -307,5 +307,103 @@ int main() {
   static_assert(zan::kLittleZanDwmTopInset < zan::kLittleZanBarHeight);
   static_assert(zan::kLittleZanMinWidth >= 3 * 46 + 2 * 10 + 48);
 
+  // Windows top-edge resize band (5 DIP top, 16 DIP corners) & child HWND
+  // WM_NCHITTEST passthrough across 100% / 150% / 200% DPI.
+  static_assert(zan::kLittleZanTopResizeDip == 5);
+  static_assert(zan::kLittleZanTopResizeCornerDip == 16);
+  constexpr int kTop = 12;
+  constexpr int kTopLeft = 13;
+  constexpr int kTopRight = 14;
+  constexpr int kCaption = 2;
+  constexpr int kNowhere = 0;
+
+  // 100% (96 DPI): top=5, corner=16, bar=41
+  // 150% (144 DPI): top=8, corner=24, bar=62
+  // 200% (192 DPI): top=10, corner=32, bar=82
+  struct DpiCase {
+    int width;
+    int bar_px;
+    int top_px;
+    int corner_px;
+  };
+  for (const auto& c : {DpiCase{1080, 41, 5, 16}, DpiCase{1620, 62, 8, 24},
+                        DpiCase{2160, 82, 10, 32}}) {
+    const auto hit = [&](int x, int y, bool max = false, bool fs = false,
+                         bool resize = true) {
+      return zan::LittleZanWinNonClientHit(x, y, c.width, c.bar_px, c.top_px,
+                                           c.corner_px, max, fs, resize, kTop,
+                                           kTopLeft, kTopRight, kCaption,
+                                           kNowhere);
+    };
+    // Top resize band y in [0, top_px)
+    for (int y : {0, c.top_px - 1}) {
+      assert(hit(0, y) == kTopLeft);
+      assert(hit(c.corner_px - 1, y) == kTopLeft);
+      assert(hit(c.corner_px, y) == kTop);
+      assert(hit(c.width / 2, y) == kTop);
+      assert(hit(c.width - c.corner_px - 1, y) == kTop);
+      assert(hit(c.width - c.corner_px, y) == kTopRight);
+      assert(hit(c.width - 1, y) == kTopRight);
+      // Out-of-range x still falls back to HTTOP inside top band.
+      assert(hit(-1, y) == kTop);
+      assert(hit(c.width, y) == kTop);
+      // Maximized, fullscreen, or non-resizable falls back to HTCAPTION.
+      assert(hit(0, y, /*max=*/true, false, true) == kCaption);
+      assert(hit(c.width / 2, y, /*max=*/true, false, true) == kCaption);
+      assert(hit(c.width - 1, y, /*max=*/true, false, true) == kCaption);
+      assert(hit(c.width / 2, y, false, /*fs=*/true, true) == kCaption);
+      assert(hit(c.width / 2, y, false, false, /*resize=*/false) == kCaption);
+      // Child passthrough agrees with top resize band.
+      assert(zan::LittleZanChildShouldPassTopResizeHitTest(y, c.top_px, false,
+                                                           false, true));
+      assert(!zan::LittleZanChildShouldPassTopResizeHitTest(y, c.top_px, true,
+                                                            false, true));
+      assert(!zan::LittleZanChildShouldPassTopResizeHitTest(y, c.top_px, false,
+                                                            true, true));
+      assert(!zan::LittleZanChildShouldPassTopResizeHitTest(y, c.top_px, false,
+                                                            false, false));
+    }
+    // Caption region y in [top_px, bar_px)
+    for (int y : {c.top_px, c.bar_px - 1}) {
+      assert(hit(0, y) == kCaption);
+      assert(hit(c.width / 2, y) == kCaption);
+      assert(hit(c.width - 1, y) == kCaption);
+      assert(!zan::LittleZanChildShouldPassTopResizeHitTest(y, c.top_px, false,
+                                                            false, true));
+    }
+    // Outside bar: y = -1 and y = bar_px fall through to HTNOWHERE.
+    for (int y : {-1, c.bar_px, c.bar_px + 50}) {
+      assert(hit(c.width / 2, y) == kNowhere);
+      assert(hit(c.width / 2, y, true, false, true) == kNowhere);
+      assert(!zan::LittleZanChildShouldPassTopResizeHitTest(y, c.top_px, false,
+                                                            false, true));
+    }
+  }
+  // Edge cases: corner_px < top_resize_px clamps to top_resize_px;
+  // top_resize_px <= 0 disables top resize; width <= 0 avoids corner hits.
+  static_assert(zan::LittleZanWinNonClientHit(9, 0, 500, 41, 10, 4, false,
+                                              false, true, kTop, kTopLeft,
+                                              kTopRight, kCaption,
+                                              kNowhere) == kTopLeft);
+  static_assert(zan::LittleZanWinNonClientHit(10, 0, 500, 41, 10, 4, false,
+                                              false, true, kTop, kTopLeft,
+                                              kTopRight, kCaption,
+                                              kNowhere) == kTop);
+  static_assert(zan::LittleZanWinNonClientHit(490, 0, 500, 41, 10, 4, false,
+                                              false, true, kTop, kTopLeft,
+                                              kTopRight, kCaption,
+                                              kNowhere) == kTopRight);
+  static_assert(zan::LittleZanWinNonClientHit(100, 0, 500, 41, 0, 16, false,
+                                              false, true, kTop, kTopLeft,
+                                              kTopRight, kCaption,
+                                              kNowhere) == kCaption);
+  static_assert(zan::LittleZanWinNonClientHit(0, 0, 0, 41, 5, 16, false, false,
+                                              true, kTop, kTopLeft, kTopRight,
+                                              kCaption, kNowhere) == kTop);
+  static_assert(!zan::LittleZanChildShouldPassTopResizeHitTest(0, 0, false,
+                                                               false, true));
+  static_assert(!zan::LittleZanChildShouldPassTopResizeHitTest(-1, 5, false,
+                                                               false, true));
+
   std::cout << "Little Zan routing, menu and profile isolation passed\n";
 }
