@@ -6,6 +6,17 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.5.19] - 2026-12-22
+
+### Added & Improved
+- **Windows Compact Header clipping, corner rounding & side shadow (#1093)**: Fixes compact-mode webpage clipping, top-corner alignment, and side shadow clipping on Windows via native M159 `ui::Layer::SetClipRect` and shadow layer bounds.
+- **Translucent theme corners & macOS empty-canvas shadow fix (#1087)**: Eliminates translucent 10 DIP corner artifacts on Aura, smooths macOS 4× MSAA corner edges, and prevents opaque macOS blank-page backdrops from covering inset corner shadows.
+- **Arc-style `Ctrl+Tab` narrow-window overflow (#1090)**: Keeps all 5 full-size `Ctrl+Tab` cards cleanly overflowing narrow browser windows.
+- **Windows onboarding watchdog & release automation (#1095, #1094, #1089)**: Hardens Windows 3D onboarding watchdog/timer recovery (opt-in, off by default), automatically triggers non-blocking `N-1→N` macOS/Windows upgrade drills after release publish, and adds CI regression guards.
+
+### Engine
+- Rebuilt `darwin-arm64` (`161.16 MiB`, `0.5.18→0.5.19` `.zdelta` `58.01 MiB`, `-64.0%`) and `win32-x64` (`211.47 MiB`, `0.5.18→0.5.19` `.zdelta` `47.07 MiB`, `-77.7%`) hosts for `0.5.19-m159.0.8154.113` at `12db678c` (`Chromium 159.0.8154.113`, `Pion e9451f7b`, `Invar 719a3cee`).
+
 ## [0.5.18] - 2026-12-22
 
 ### Added & Improved
