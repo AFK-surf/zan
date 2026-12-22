@@ -112,3 +112,190 @@ test "Discarded pinned tab passes Apple UI, contrast, and fanout gates in Light 
     })
   }
 }
+
+fn pin_snap(url : String, title : String, edits~ : Bool = true, dark~ : Bool = false, more~ : String = "", active~ : Int = 3) -> SidebarSnapshot {
+  parse_snapshot_json(
+    "{\"windowId\":\"pin-test\",\"darkMode\":\{dark},\"pinEditCapable\":\{edits},\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-a\",\"activeTabId\":\{active}," +
+    "\"spaces\":[{\"id\":\"sp-a\",\"name\":\"Work\",\"profileId\":\"Default\"}],\"tabs\":[" +
+      "{\"id\":1,\"title\":\"Calendar\",\"url\":\"https://cal.example/\",\"pinned\":true,\"pinnedUrl\":\"https://cal.example/\",\"spaceId\":\"sp-a\"}," +
+      "{\"id\":2,\"rowKey\":2,\"title\":\"\{title}\",\"url\":\"\{url}\",\"pinned\":true,\"pinnedUrl\":\"https://mail.example/inbox\",\"spaceId\":\"sp-a\"\{more}}," +
+      "{\"id\":3,\"title\":\"Docs\",\"url\":\"https://docs.example/\",\"pinned\":false,\"spaceId\":\"sp-a\"}]}",
+  )
+}
+
+fn pin_tree(store : SidebarStore) -> ui::Tester {
+  ui::Tester::tree(fn(root : view::View) -> Unit { build_sidebar_view(root, store) }, w=260.0, h=640.0, platform=3, keys=3, theme=lg::ui_theme, fanout_limit=64)
+}
+
+fn pin_slashes(t : ui::Tester) -> Int {
+  let mut n = 0
+  for d in t.drawn() { if d.w == 4.0 && d.h == 15.0 && d.lines.length() == 1 { n += 1 } }
+  n
+}
+
+fn pin_gates(t : ui::Tester, label : String) -> Unit {
+  // (past the hover preview's wait, and the one opened)
+  t.run_for(2000.0)
+  mm_idle(t, label)
+  debug_assert(t.contrast_faults().length() == 0, "\{label}: contrast " + t.contrast_faults().join("; "))
+  debug_assert(t.fanout_faults().length() == 0, "\{label}: fanout")
+  t.assert_shadow_clip(sigma=2.5, include_viewport=true, label~)
+  lg::assert_apple_ui(t)
+}
+
+test "A wandered pin's row has Arc's slash, and its icon is the way back" {
+  for dark in [false, true] {
+    with_zan_test_globals(fn() {
+      let calls : Array[String] = []
+      let store = SidebarStore::new(if dark { 7105 } else { 7104 }, fn(m, p) { calls.push(m + ":" + p) }, fn(_, _, _, _) { () })
+      let t = pin_tree(store)
+      let away = "https://mail.example/thread/9"
+      let back = "Back to Pinned URL: Thread"
+      store.apply_snapshot(pin_snap("https://mail.example/inbox", "Thread", dark~))
+      t.run_for(300.0)
+      debug_assert(pin_slashes(t) == 0 && t.query(view::Role::Button, label=back) is None, "at home the row is a plain one")
+      let home_x = t.drawn_of("Thread").unwrap_or((0.0, 0.0)).0
+
+      store.apply_snapshot(pin_snap(away, "Thread", dark~))
+      pin_gates(t, "away")
+      let rest = t.drawn_of("Thread").unwrap_or((0.0, 0.0))
+      debug_assert(pin_slashes(t) == 1 && (rest.0 - home_x - 3.0).abs() < 0.6, "one slash, the title 3pt on: \{rest.0} from \{home_x}")
+      let icon = t.get(view::Role::Button, label=back).rect
+      debug_assert((icon.2 - 36.0).abs() < 0.6 && (icon.3 - 36.0).abs() < 0.6, "the icon's end of the row, 36pt square")
+
+      // Over the title: the row's own hover, close button and all.
+      t.move_to(icon.0 + 90.0, icon.1 + 18.0)
+      t.run_for(200.0)
+      debug_assert(t.query(view::Role::Button, label="Close Thread") is Some(_) && t.drawn_of("Back to Pinned URL") is None, "the row's hover")
+
+      // Over the icon: what a press does stands under the title; no slash, no close button.
+      t.move_to(icon.0 + 18.0, icon.1 + 18.0)
+      pin_gates(t, "way back")
+      let up = t.drawn_of("Thread").unwrap_or((0.0, 0.0))
+      debug_assert(t.drawn_of("Back to Pinned URL") is Some(_) && pin_slashes(t) == 0, "said under the title")
+      debug_assert((up.0 - rest.0).abs() < 0.6 && (rest.1 - up.1 - 7.0).abs() < 0.6, "the title rises 7pt, going nowhere else")
+      debug_assert(t.query(view::Role::Button, label="Close Thread") is None, "no close button")
+      calls.clear()
+      t.tap_once(icon.0 + 18.0, icon.1 + 18.0)
+      debug_assert(calls.contains("resetPinnedTab:{\"id\":2}") && !calls.contains("activateTab:{\"id\":2}"), "one call, which shows it too: " + calls.join(","))
+
+      store.apply_snapshot(pin_snap("https://mail.example/inbox", "Thread", dark~, active=2))
+      pin_gates(t, "home again")
+      debug_assert(pin_slashes(t) == 0 && t.query(view::Role::Button, label="Close Thread") is Some(_), "home: a plain row under the pointer")
+      // Unloaded away from home, it is told as its pin: no slash, dimmed.
+      store.apply_snapshot(pin_snap("https://mail.example/inbox", "Inbox", dark~, more=",\"discarded\":true"))
+      t.move_to(130.0, 600.0)
+      pin_gates(t, "unloaded")
+      debug_assert(pin_slashes(t) == 0, "unloaded, it stands for its pin")
+      t.dispose()
+    })
+  }
+}
+
+test "A pinned tab's menu replaces its page and names it in its row, where the host can" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let store = SidebarStore::new(7106, fn(m, p) { calls.push(m + ":" + p) }, fn(_, _, _, _) { () })
+    let t = pin_tree(store)
+    let away = "https://mail.example/thread/9"
+    let (replace, rename) = ("Replace Pinned URL", "Rename…")
+    let has = fn(label : String) -> Bool { t.query(view::Role::Button, label~) is Some(_) }
+    let open = fn(snap : SidebarSnapshot, row : String) -> Unit {
+      store.apply_snapshot(snap)
+      t.run_for(300.0)
+      calls.clear()
+      let r = t.get(view::Role::Button, label=row).rect
+      t.right_click(r.0 + r.2 * 0.6, r.1 + r.3 * 0.5)
+      t.run_for(300.0)
+    }
+    let shut = fn() { t.key(ui::key_escape); t.run_for(300.0) }
+    for c in [
+      (pin_snap(away, "Thread"), "Thread", true, true),
+      (pin_snap("https://mail.example/inbox", "Thread"), "Thread", false, true),
+      (pin_snap(away, "Thread", edits=false), "Thread", false, false),
+      (pin_snap("chrome://settings/", "Thread"), "Thread", false, true),
+      (pin_snap(away, "Thread"), "Docs", false, false),
+      // (pinned before it has a page: no record yet to name)
+      (parse_snapshot_json("{\"pinEditCapable\":true,\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-a\",\"activeTabId\":2,\"spaces\":[{\"id\":\"sp-a\",\"name\":\"Work\",\"profileId\":\"Default\"}],\"tabs\":[{\"id\":2,\"title\":\"Blank\",\"url\":\"about:blank\",\"pinned\":true,\"spaceId\":\"sp-a\"}]}"), "Blank", false, false),
+    ] {
+      open(c.0, c.1)
+      debug_assert(has(replace) == c.2 && has(rename) == c.3, "\{c.1}: replace \{has(replace)}, rename \{has(rename)}")
+      shut()
+    }
+    open(pin_snap(away, "Thread"), "Thread")
+    t.act(view::Role::Button, view::Action::Activate, label=replace)
+    debug_assert(calls.contains("replacePinnedUrl:{\"id\":2}"), calls.join(","))
+    t.run_for(300.0)
+
+    let name = fn(words : String, end : () -> Unit) -> String {
+      open(pin_snap(away, "Thread"), "Thread")
+      t.act(view::Role::Button, view::Action::Activate, label=rename)
+      t.run_for(300.0)
+      debug_assert(store.pin_rename.name.focused() && pin_slashes(t) == 0, "the field is in the row, the keys in it")
+      if words == "" { t.key(ui::key_code_backspace) } else { t.type_text(words) }
+      end()
+      t.run_for(300.0)
+      debug_assert(!store.pin_rename.at.has(2) && t.drawn_of("Thread") is Some(_), "the row again after \"\{words}\": \{store.pin_rename.at.has(2)}, " + calls.join(","))
+      let told : Array[String] = []
+      for c in calls { if c.starts_with("renamePinnedTab") { told.push(c) } }
+      told.join(",")
+    }
+    let enter = fn() { t.key(ui::key_enter) }
+    debug_assert(name("Mail", enter) == "renamePinnedTab:{\"id\":2,\"name\":\"Mail\"}", "Enter keeps it")
+    debug_assert(name("Mail", fn() { t.key(ui::key_escape) }) == "", "Escape leaves it")
+    debug_assert(name("", enter) == "renamePinnedTab:{\"id\":2,\"name\":\"\"}", "an empty one gives the title back")
+    debug_assert(name("Thread", enter) == "", "the same: nothing to say")
+    let docs = t.get(view::Role::Button, label="Docs").rect
+    debug_assert(name("Mail", fn() { t.tap(docs.0 + 80.0, docs.1 + 18.0) }) == "renamePinnedTab:{\"id\":2,\"name\":\"Mail\"}", "a click elsewhere keeps it")
+    pin_gates(t, "after rename")
+    t.dispose()
+  })
+}
+
+test "Drops at a section's end are at it with pins without a tab, and land after those in Pinned" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let held = fn(id : Int, title : String) -> String {
+      "{\"id\":\{id},\"rowKey\":\{id},\"title\":\"\{title}\",\"url\":\"https://t\{id}.example\",\"pinnedUrl\":\"https://t\{id}.example\",\"spaceId\":\"sp-work\",\"pinned\":true,\"discarded\":true}"
+    }
+    let st = sd_store(calls, [
+      sd_tab(1, "Pin", pinned=true), sd_tab(2, "Alpha"), sd_tab(3, "Beta"), sd_tab(4, "Left", split="p"), sd_tab(5, "Right", split="p"),
+      held(90, "Held one"), held(91, "Held two"),
+    ])
+    let t = sd_tree(st)
+    let drop = fn(from : String, to : (Double, Double)) -> String { calls.clear(); sd_drag(t, from, to); calls.join(",") }
+    let foot = sd_at(t, "Right", 0.4, 0.5)
+    let today = (foot.0, foot.1 + 60.0)
+    let pinned = sd_at(t, "Held two", 0.5, 0.95)
+    for c in [
+      ("Alpha", today, "moveTab:{\"id\":2,\"toIndex\":6}"),
+      ("Left", today, "unsplitTab:{\"id\":4,\"toIndex\":6,\"pinned\":false}"),
+      ("Pin", pinned, "moveTab:{\"id\":1,\"toIndex\":6,\"afterId\":91}"),
+      ("Alpha", sd_at(t, "Held two", 0.5, 0.05), "setTabPinned:{\"id\":2,\"pinned\":true},moveTab:{\"id\":2,\"beforeId\":91}"),
+    ] {
+      let said = drop(c.0, c.1)
+      debug_assert(said == c.2, "\{c.0}: \{said}")
+    }
+    let snap = st.snapshot.untracked()
+    debug_assert(zan_strip_end(snap, "sp-work", false) == (6, -1) && zan_strip_end(snap, "sp-other", true) == (6, -1), "another Space's rows are not in the way")
+    // (before a Profile has Spaces, its pins are of none)
+    let none = parse_snapshot_json("{\"tabs\":[{\"id\":1,\"pinned\":true},{\"id\":90,\"rowKey\":90,\"pinned\":true}]}")
+    debug_assert(zan_strip_end(none, zan_effective_space_id(none), true) == (1, 90), "rows of no Space are in each")
+    t.dispose()
+    // (such a row itself let go at Today's end, the host answering each call or only at last)
+    for n in 1..=3 {
+      for host_back in [false, true] {
+        for i in 0..<n {
+          calls.clear()
+          let tabs = [sd_tab(2, "Alpha"), sd_tab(3, "Beta")]
+          for k in 0..<n { tabs.push(held(90 + k, "Held \{k}")) }
+          let rows = sd_tree(sd_store(calls, tabs, active=2, host_back~))
+          let end = sd_at(rows, "Beta", 0.4, 0.5)
+          sd_drag(rows, "Held \{i}", (end.0, end.1 + 60.0))
+          debug_assert(calls.join(",") == "setTabPinned:{\"id\":\{90 + i},\"pinned\":false},moveTab:{\"id\":\{90 + i},\"toIndex\":\{n + 1}}", "\{i} of \{n}: " + calls.join(","))
+          rows.dispose()
+        }
+      }
+    }
+  })
+}

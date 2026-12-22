@@ -95,7 +95,32 @@ int main() {
          PinnedTabCloseAction::kCloseTab);
 
   assert(ResetOnPinnedWake(PinnedCloseTrigger::kSidebarRowClose, false, true));
-  assert(!ResetOnPinnedWake(PinnedCloseTrigger::kShortcut, false, true));
+  assert(ResetOnPinnedWake(PinnedCloseTrigger::kShortcut, false, true));
+  assert(!ResetOnPinnedWake(PinnedCloseTrigger::kShortcut, true, true));
+  assert(!ResetOnPinnedWake(PinnedCloseTrigger::kShortcut, false, false));
+  assert(!ResetOnPinnedWake(PinnedCloseTrigger::kBatchClose, false, true));
+
+  // A pin's Space, held by a window's tab and by the Profile's record.
+  {
+    const auto merged = [](bool synced, std::string_view base,
+                           std::string_view tab, std::string_view record) {
+      const PinPlaceMerge m = MergePinPlace(synced, base, tab, record);
+      return std::string(m.value) + (m.write ? "!" : "");
+    };
+    assert(merged(false, "", "a", "b") == "b");   // first seen: the record's
+    assert(merged(true, "a", "a", "a") == "a");
+    assert(merged(true, "a", "b", "a") == "b!");  // moved here: written
+    assert(merged(true, "a", "a", "b") == "b");   // moved elsewhere: followed
+    assert(merged(true, "a", "b", "b") == "b");
+    assert(merged(true, "a", "", "a") == "!");    // out of its folder
+  }
+
+  // What the row is called: its name, the pin at home, the page away from it.
+  assert(PinnedRowTitle("Mail", "Inbox", "Thread", false) == "Mail");
+  assert(PinnedRowTitle("Mail", "Inbox", "Inbox", true) == "Mail");
+  assert(PinnedRowTitle("", "Inbox", "(3) Inbox", true) == "Inbox");
+  assert(PinnedRowTitle("", "Inbox", "Thread", false) == "Thread");
+  assert(PinnedRowTitle("", "", "Loading", true) == "Loading");
   assert(!ResetOnPinnedWake(PinnedCloseTrigger::kSidebarRowClose, true, true));
   assert(!ResetOnPinnedWake(PinnedCloseTrigger::kSidebarRowClose, false, false));
 

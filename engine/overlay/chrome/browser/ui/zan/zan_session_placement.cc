@@ -1,5 +1,6 @@
 #include "chrome/browser/ui/zan/zan_session_placement.h"
 
+#include <array>
 #include <memory>
 #include <string_view>
 #include <utility>
@@ -15,8 +16,12 @@
 #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
 #include "chrome/browser/ui/zan/zan_essentials_policy.h"
 #include "chrome/browser/ui/zan/zan_pinned_tab_policy.h"
+#include "components/sessions/content/content_serialized_navigation_builder.h"
 #include "components/sessions/content/session_tab_helper.h"
+#include "components/sessions/core/serialized_navigation_entry.h"
+#include "content/public/browser/navigation_entry.h"
 #include "content/public/browser/web_contents.h"
+#include "url/gurl.h"
 
 namespace zan {
 namespace {
@@ -79,22 +84,33 @@ WindowState* ForWindow(BrowserWindowInterface* browser, bool create) {
 
 }  // namespace
 
-std::string SerializedTabPlacement(content::WebContents* tab) {
-  auto* state = UserData<TabState>(tab, false);
-  if (!state || state->placement == SessionPlacement{}) {
+std::string SerializePlacement(const SessionPlacement& placement) {
+  if (placement == SessionPlacement{}) {
     return {};
   }
+  // Trailing empty fields are left out, as the older readers wrote them.
+  const std::string* const all[] = {
+      &placement.space_id,     &placement.folder_id, &placement.pinned_url,
+      &placement.essential_id, &placement.pin_id,    &placement.reset_from_url};
+  size_t count = 2;
+  size_t at = 0;
+  for (const std::string* field : all) {
+    ++at;
+    count = at > count && !field->empty() ? at : count;
+  }
   base::ListValue fields;
-  fields.Append(state->placement.space_id);
-  fields.Append(state->placement.folder_id);
-  if (!state->placement.essential_id.empty()) {
-    fields.Append(state->placement.pinned_url);
-    fields.Append(state->placement.essential_id);
-  } else if (!state->placement.pinned_url.empty()) {
-    fields.Append(state->placement.pinned_url);
+  for (const std::string* field : all) {
+    if (fields.size() < count) {
+      fields.Append(*field);
+    }
   }
   auto json = base::WriteJson(fields);
   return json ? std::string(kWireVersion) + *json : std::string();
+}
+
+std::string SerializedTabPlacement(content::WebContents* tab) {
+  auto* state = UserData<TabState>(tab, false);
+  return state ? SerializePlacement(state->placement) : std::string();
 }
 
 bool IsTabInWindowSpace(content::WebContents* tab, const std::string& space) {
@@ -124,16 +140,19 @@ void RestoreTabPlacement(content::WebContents* tab,
                          const std::map<std::string, std::string>& extra) {
   auto it = extra.find(kTabPlacement);
   if (it == extra.end() || !it->second.starts_with(kWireVersion) ||
-      it->second.size() > 3 * kMaxIdBytes * 6 + kMaxPinnedUrlBytes * 6 + 32) {
+      it->second.size() >
+          4 * kMaxIdBytes * 6 + 2 * kMaxPinnedUrlBytes * 6 + 32) {
     return;
   }
   auto fields = base::JSONReader::ReadList(it->second.substr(kWireVersion.size()),
                                            base::JSON_PARSE_RFC);
-  if (!fields || fields->size() < 2 || fields->size() > 4 ||
-      !(*fields)[0].is_string() || !(*fields)[1].is_string() ||
-      (fields->size() >= 3 && !(*fields)[2].is_string()) ||
-      (fields->size() == 4 && !(*fields)[3].is_string())) {
+  if (!fields || fields->size() < 2 || fields->size() > 6) {
     return;
+  }
+  for (const base::Value& field : *fields) {
+    if (!field.is_string()) {
+      return;
+    }
   }
   const std::string& space_id = (*fields)[0].GetString();
   const std::string& folder_id = (*fields)[1].GetString();
@@ -141,19 +160,49 @@ void RestoreTabPlacement(content::WebContents* tab,
       fields->size() >= 3 ? (*fields)[2].GetString() : std::string();
   const std::string pinned_url(NormalizePinnedTabUrl(raw_pinned_url));
   const std::string essential_id =
-      fields->size() == 4 ? (*fields)[3].GetString() : std::string();
+      fields->size() >= 4 ? (*fields)[3].GetString() : std::string();
+  const std::string pin_id =
+      fields->size() >= 5 ? (*fields)[4].GetString() : std::string();
+  const std::string reset_from_url =
+      fields->size() >= 6 ? (*fields)[5].GetString() : std::string();
   if ((!raw_pinned_url.empty() && pinned_url.empty()) ||
       (!essential_id.empty() && !IsValidEssentialId(essential_id)) ||
       (space_id.empty() && folder_id.empty() && pinned_url.empty() &&
        essential_id.empty()) ||
       space_id.size() > kMaxIdBytes || folder_id.size() > kMaxIdBytes ||
       pinned_url.size() > kMaxPinnedUrlBytes ||
-      essential_id.size() > kMaxIdBytes) {
+      essential_id.size() > kMaxIdBytes || pin_id.size() > kMaxIdBytes ||
+      reset_from_url.size() > kMaxPinnedUrlBytes) {
     return;
   }
   auto* state = UserData<TabState>(tab, true);
-  state->placement = {space_id, folder_id, pinned_url, essential_id};
+  state->placement = {space_id,     folder_id, pinned_url,
+                      essential_id, pin_id,    reset_from_url};
   state->restored = true;
+}
+
+int RestoreAtPin(content::WebContents* tab,
+                 std::vector<std::unique_ptr<content::NavigationEntry>>& entries,
+                 int selected) {
+  auto* state = UserData<TabState>(tab, false);
+  if (!state || state->placement.pinned_url.empty() ||
+      !state->placement.essential_id.empty() || selected < 0 ||
+      static_cast<size_t>(selected) >= entries.size() ||
+      entries[selected]->GetVirtualURL().spec() ==
+          state->placement.pinned_url) {
+    return selected;
+  }
+  std::array<sessions::SerializedNavigationEntry, 1> pin;
+  pin[0].set_virtual_url(GURL(state->placement.pinned_url));
+  auto made = sessions::ContentSerializedNavigationBuilder::ToNavigationEntries(
+      pin, tab->GetBrowserContext());
+  if (made.empty()) {
+    return selected;
+  }
+  entries.resize(selected + 1);
+  entries.push_back(std::move(made.front()));
+  state->placement.reset_from_url.clear();
+  return selected + 1;
 }
 
 void RestoreWindowSpace(BrowserWindowInterface* browser,
@@ -196,6 +245,8 @@ void SaveTabPlacement(BrowserWindowInterface* browser, content::WebContents* tab
       (!placement.pinned_url.empty() &&
        NormalizePinnedTabUrl(placement.pinned_url).empty()) ||
       placement.essential_id.size() > kMaxIdBytes ||
+      placement.pin_id.size() > kMaxIdBytes ||
+      placement.reset_from_url.size() > kMaxPinnedUrlBytes ||
       (!placement.essential_id.empty() &&
        !IsValidEssentialId(placement.essential_id))) {
     return;

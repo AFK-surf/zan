@@ -378,6 +378,32 @@ std::string FavoriteIdForUrl(const std::string& url) {
   return "fav-" + base::ToLowerASCII(base::HexEncode(bytes));
 }
 
+// The pins closed or unpinned in this process, as they were: a window still
+// holding one lets go of it, and a tab reopened with one brings it back. Keyed
+// by (Profile id, pin id): with no Space, a page has one pin id in them all.
+using PinKey = std::pair<std::string, std::string>;
+std::map<PinKey, base::DictValue>& ForgottenPins() {
+  static base::NoDestructor<std::map<PinKey, base::DictValue>> pins;
+  return *pins;
+}
+
+// The tab id (and row key) a pin is told by while a window has no tab for it:
+// one of the ids tabs are given, so never that of a tab.
+int PinRowId(const std::string& profile_id, const std::string& pin_id) {
+  static base::NoDestructor<std::map<PinKey, int>> ids;
+  int& id = (*ids)[{profile_id, pin_id}];
+  if (!id) {
+    id = SessionID::NewUnique().id();
+  }
+  return id;
+}
+
+// Discarded, or restored and not loaded yet.
+bool IsTabAsleep(content::WebContents* wc) {
+  return IsTabDiscarded(wc) ||
+         (wc->GetController().NeedsReload() && !wc->IsCrashed());
+}
+
 // Finds any live TYPE_NORMAL browser belonging to `profile` (for safe async
 // rollback/restore even if the originating sidebar switched Profiles or closed).
 BrowserWindowInterface* FindLiveBrowserForProfile(Profile* profile) {
@@ -1158,6 +1184,7 @@ void ZanInvarSidebar::RefreshSharedStoreState() {
     cached_favorites_.clear();
     cached_folders_.clear();
     cached_archived_tabs_.clear();
+    cached_pins_.clear();
     cached_tab_meta_by_url_.clear();
     cached_favorites_profile_id_.clear();
     folders_loaded_for_profile_ = false;
@@ -1175,6 +1202,489 @@ void ZanInvarSidebar::RefreshSharedStoreState() {
   store->ReadState(
       pid, base::BindOnce(&ZanInvarSidebar::OnSharedStoreRead,
                           weak_factory_.GetWeakPtr(), seq, pid));
+}
+
+const base::DictValue* ZanInvarSidebar::FindPin(
+    const std::string& pin_id) const {
+  if (pin_id.empty() || cached_favorites_profile_id_ != GetActiveProfileId()) {
+    return nullptr;
+  }
+  for (const base::Value& item : cached_pins_) {
+    const base::DictValue* pin = item.GetIfDict();
+    const std::string* id = pin ? pin->FindString("id") : nullptr;
+    if (id && *id == pin_id) {
+      return pin;
+    }
+  }
+  return nullptr;
+}
+
+std::set<std::string> ZanInvarSidebar::HeldPins(TabStripModel* model) const {
+  std::set<std::string> held;
+  const auto profile = tab_placements_by_profile_.find(GetActiveProfileId());
+  if (profile == tab_placements_by_profile_.end()) {
+    return held;
+  }
+  for (int i = 0; i < model->count(); ++i) {
+    const auto it = profile->second.find(
+        sessions::SessionTabHelper::IdForTab(model->GetWebContentsAt(i)).id());
+    if (it != profile->second.end() && !it->second.pin_id.empty()) {
+      held.insert(it->second.pin_id);
+    }
+  }
+  return held;
+}
+
+void ZanInvarSidebar::SchedulePinSync() {
+  if (!std::exchange(pin_sync_scheduled_, true)) {
+    base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
+        FROM_HERE, base::BindOnce(&ZanInvarSidebar::SyncPins,
+                                  weak_factory_.GetWeakPtr()));
+  }
+}
+
+void ZanInvarSidebar::WritePin(const std::string& pin_id,
+                               base::DictValue fields,
+                               ZanSharedStore::WriteCallback done) {
+  if (!FindPin(pin_id)) {
+    return;
+  }
+  // (this window's own copy, ahead of the store's answer)
+  for (base::Value& item : cached_pins_) {
+    if (*item.GetDict().FindString("id") == pin_id) {
+      item.GetDict().Merge(fields.Clone());
+    }
+  }
+  ZanSharedStore::GetInstance()->WriteProfile(
+      GetActiveProfileId(),
+      MakeCollectionItemPatch("pinnedTabs", pin_id, std::move(fields)),
+      reinterpret_cast<uintptr_t>(this), std::move(done));
+}
+
+void ZanInvarSidebar::ForgetPin(const std::string& profile_id,
+                                const std::string& pin_id) {
+  if (const base::DictValue* pin = FindPin(pin_id)) {
+    ForgottenPins()[{profile_id, pin_id}] = pin->Clone();
+    cached_pins_.EraseIf([&](const base::Value& item) {
+      const base::DictValue* dict = item.GetIfDict();
+      const std::string* id = dict ? dict->FindString("id") : nullptr;
+      return id && *id == pin_id;
+    });
+    ZanSharedStore::GetInstance()->WriteProfile(
+        profile_id, MakeCollectionRemovePatch("pinnedTabs", pin_id),
+        reinterpret_cast<uintptr_t>(this), base::DoNothing());
+  }
+}
+
+void ZanInvarSidebar::RevivePin(const std::string& profile_id,
+                                const std::string& pin_id) {
+  if (cached_favorites_profile_id_ != profile_id) {
+    return;
+  }
+  auto node = ForgottenPins().extract({profile_id, pin_id});
+  if (node.empty() || FindPin(pin_id)) {
+    return;
+  }
+  cached_pins_.Append(node.mapped().Clone());
+  ZanSharedStore::GetInstance()->WriteProfile(
+      profile_id,
+      MakeCollectionUpsertPatch("pinnedTabs", std::move(node.mapped())),
+      reinterpret_cast<uintptr_t>(this), base::DoNothing());
+}
+
+// Brings this window's pinned tabs and the Profile's pins together: a pinned
+// tab without one takes the pin of the same page and Space no tab here holds,
+// or makes one, and what another window changed is taken over.
+void ZanInvarSidebar::SyncPins() {
+  pin_sync_scheduled_ = false;
+  BrowserWindowInterface* browser = GetActiveBrowser();
+  TabStripModel* model = browser ? browser->GetTabStripModel() : nullptr;
+  const std::string pid = GetActiveProfileId();
+  std::string err;
+  if (!model || cached_favorites_profile_id_ != pid ||
+      !folders_loaded_for_profile_ ||
+      !ProfileStoreWritable(browser->GetProfile(), pid, &err)) {
+    return;
+  }
+  std::set<std::string> held = HeldPins(model);
+  std::set<std::string> seen;
+  base::ListValue made;
+  std::vector<base::WeakPtr<content::WebContents>> let_go;
+  for (int i = 0; i < model->count(); ++i) {
+    content::WebContents* wc = model->GetWebContentsAt(i);
+    TabPlacement* pl = FindTabPlacement(
+        pid, sessions::SessionTabHelper::IdForTab(wc).id());
+    if (!pl || IsEmptyPlaceholderTab(wc)) {
+      continue;
+    }
+    if (!model->IsTabPinned(i) || !pl->essential_id.empty()) {
+      ForgetPin(pid, std::exchange(pl->pin_id, std::string()));
+    } else if (ForgottenPins().contains({pid, pl->pin_id})) {
+      pl->pin_id.clear();
+      let_go.push_back(wc->GetWeakPtr());
+    } else if (!pl->pinned_url.empty()) {
+      if (!pl->pin_id.empty() && !seen.insert(pl->pin_id).second) {
+        pl->pin_id.clear();
+      }
+      if (pl->pin_id.empty()) {
+        pl->pin_synced = false;
+        for (const base::Value& item : cached_pins_) {
+          const base::DictValue& pin = item.GetDict();
+          const std::string* id = pin.FindString("id");
+          const std::string* url = pin.FindString("url");
+          const std::string* space = pin.FindString("spaceId");
+          if (id && url && *url == pl->pinned_url && space &&
+              *space == pl->space_id && held.insert(*id).second) {
+            pl->pin_id = *id;
+            break;
+          }
+        }
+      }
+      const std::string title = base::UTF16ToUTF8(wc->GetTitle());
+      const bool titled = !title.empty() && !wc->ShouldShowLoadingUI() &&
+                          wc->GetLastCommittedURL().spec() == pl->pinned_url;
+      const base::DictValue* pin = FindPin(pl->pin_id);
+      if (!pin) {
+        // By page and Space, so windows opened together make one pin of it.
+        if (pl->pin_id.empty()) {
+          pl->pin_id = "pin-" + FavoriteIdForUrl(pl->space_id + " " +
+                                                 pl->pinned_url);
+          if (FindPin(pl->pin_id) ||
+              ForgottenPins().contains({pid, pl->pin_id})) {
+            pl->pin_id = base::Uuid::GenerateRandomV4().AsLowercaseString();
+          }
+        }
+        base::DictValue fresh;
+        fresh.Set("id", pl->pin_id);
+        fresh.Set("url", pl->pinned_url);
+        fresh.Set("spaceId", pl->space_id);
+        fresh.Set("folderId", pl->folder_id);
+        if (titled) {
+          fresh.Set("title", title);
+        }
+        cached_pins_.Append(fresh.Clone());
+        made.Append(std::move(fresh));
+      } else {
+        base::DictValue fields;
+        const auto merge = [&](const char* key, const std::string& agreed,
+                               std::string& own) {
+          const std::string* theirs = pin->FindString(key);
+          const PinPlaceMerge merged =
+              MergePinPlace(pl->pin_synced, agreed, own,
+                            theirs ? *theirs : std::string_view());
+          own = std::string(merged.value);
+          if (merged.write) {
+            fields.Set(key, own);
+          }
+        };
+        merge("spaceId", pl->pin_space, pl->space_id);
+        merge("folderId", pl->pin_folder, pl->folder_id);
+        if (const std::string* url = pin->FindString("url")) {
+          pl->pinned_url = *url;
+        }
+        if (titled && !pin->FindString("title")) {
+          fields.Set("title", title);
+        }
+        if (!fields.empty()) {
+          WritePin(pl->pin_id, std::move(fields), base::DoNothing());
+        }
+      }
+      seen.insert(pl->pin_id);
+      held.insert(pl->pin_id);
+      pl->AgreeWithPin();
+    }
+    SaveTabPlacement(browser, wc,
+                     {pl->space_id, pl->folder_id, pl->pinned_url,
+                      pl->essential_id, pl->pin_id, pl->reset_from_url});
+  }
+  if (!made.empty()) {
+    base::DictValue op;
+    op.Set("upsert", std::move(made));
+    base::DictValue ops;
+    ops.Set("pinnedTabs", std::move(op));
+    base::DictValue patch;
+    patch.Set("__ops", std::move(ops));
+    ZanSharedStore::GetInstance()->WriteProfile(
+        pid, std::move(patch), reinterpret_cast<uintptr_t>(this),
+        base::DoNothing());
+  }
+  // Closed or unpinned in another window: a page open here stays, unpinned.
+  auto self = weak_factory_.GetWeakPtr();
+  auto live = browser->GetWeakPtr();
+  for (const auto& wc : let_go) {
+    const int index = wc ? model->GetIndexOfWebContents(wc.get())
+                         : TabStripModel::kNoTab;
+    if (index == TabStripModel::kNoTab) {
+      continue;
+    }
+    if (IsTabAsleep(wc.get())) {
+      ++suppress_close_tab_undo_depth_;
+      model->CloseWebContentsAt(index, TabCloseTypes::CLOSE_NONE);
+      if (self) {
+        --suppress_close_tab_undo_depth_;
+      }
+    } else {
+      model->SetTabPinned(index, false);
+    }
+    if (!self || !live) {
+      return;
+    }
+  }
+  ScheduleCoalescedSnapshot();
+}
+
+void ZanInvarSidebar::KeepPinCurrent(tabs::TabInterface* tab) {
+  if (!observed_model_ || !tab->IsPinned()) {
+    return;
+  }
+  const auto* placement = FindTabPlacement(
+      GetActiveProfileId(),
+      sessions::SessionTabHelper::IdForTab(tab->GetContents()).id());
+  if (!placement || placement->pinned_url.empty()) {
+    SyncPinnedUrlForTab(observed_model_, observed_model_->GetIndexOfTab(tab));
+  } else if (const auto* pin = FindPin(placement->pin_id);
+             pin && !pin->FindString("title")) {
+    SchedulePinSync();
+  }
+}
+
+void ZanInvarSidebar::TellPinnedRow(const std::string& profile_id,
+                                    int tab_id,
+                                    content::WebContents* wc,
+                                    bool active,
+                                    base::DictValue& entry) const {
+  if (!active && IsTabAsleep(wc)) {
+    entry.Set("discarded", true);
+  }
+  const auto profile = tab_placements_by_profile_.find(profile_id);
+  if (profile == tab_placements_by_profile_.end()) {
+    return;
+  }
+  const auto it = profile->second.find(tab_id);
+  if (it == profile->second.end() || it->second.pinned_url.empty()) {
+    return;
+  }
+  const TabPlacement& placement = it->second;
+  const std::string& url = wc->GetVisibleURL().spec();
+  // (asleep and to wake at its pin, the row already is the pin's)
+  const bool to_pin = placement.reset_from_url == url;
+  if (to_pin) {
+    entry.Set("url", placement.pinned_url);
+  }
+  if (const base::DictValue* pin = FindPin(placement.pin_id)) {
+    const std::string* name = pin->FindString("name");
+    const std::string* title = pin->FindString("title");
+    const std::string page = base::UTF16ToUTF8(wc->GetTitle());
+    entry.Set("title", std::string(PinnedRowTitle(
+                           name ? *name : std::string_view(),
+                           title ? *title : std::string_view(), page,
+                           to_pin || url == placement.pinned_url)));
+    if (const int row = PinRowId(profile_id, placement.pin_id);
+        held_back_rows_.contains(row)) {
+      entry.Set("rowKey", row);
+    }
+  }
+}
+
+void ZanInvarSidebar::AppendHeldBackPins(TabStripModel* model,
+                                         base::ListValue& tabs) const {
+  const std::set<std::string> held = HeldPins(model);
+  std::set<std::string> folders;
+  for (const base::Value& item : cached_folders_) {
+    const base::DictValue* folder = item.GetIfDict();
+    if (const std::string* id = folder ? folder->FindString("id") : nullptr) {
+      folders.insert(*id);
+    }
+  }
+  for (const base::Value& item : cached_pins_) {
+    const base::DictValue* pin = item.GetIfDict();
+    const std::string* id = pin ? pin->FindString("id") : nullptr;
+    const std::string* url = pin ? pin->FindString("url") : nullptr;
+    if (!id || !url || held.contains(*id)) {
+      continue;
+    }
+    const int row = PinRowId(GetActiveProfileId(), *id);
+    held_back_rows_.insert(row);
+    const std::string* name = pin->FindString("name");
+    const std::string* title = pin->FindString("title");
+    const std::string* space = pin->FindString("spaceId");
+    const std::string* folder = pin->FindString("folderId");
+    base::DictValue entry;
+    entry.Set("id", row);
+    entry.Set("rowKey", row);
+    entry.Set("title", std::string(PinnedRowTitle(
+                           name ? *name : std::string_view(),
+                           title ? *title : std::string_view(), *url, true)));
+    entry.Set("url", *url);
+    entry.Set("pinnedUrl", *url);
+    entry.Set("pinned", true);
+    entry.Set("discarded", true);
+    entry.Set("spaceId", space ? *space : std::string());
+    if (folder && folders.contains(*folder)) {
+      entry.Set("folderId", *folder);
+    }
+    tabs.Append(std::move(entry));
+  }
+}
+
+// The tab of the pin told as `row_id`, made now, asleep, or the one it already
+// became; `row_id` itself when it is no such row. Those above it come with it,
+// so the rows keep their order.
+int ZanInvarSidebar::OpenHeldBackPin(BrowserWindowInterface* browser,
+                                     int row_id) {
+  TabStripModel* model = browser->GetTabStripModel();
+  const auto field = [](const base::Value& item, const char* key) {
+    const std::string* value = item.GetDict().FindString(key);
+    return value ? *value : std::string();
+  };
+  const std::string pid = GetActiveProfileId();
+  const std::set<std::string> held = HeldPins(model);
+  const base::ListValue pins = cached_pins_.Clone();
+  const auto target = std::ranges::find_if(pins, [&](const base::Value& pin) {
+    const std::string id = field(pin, "id");
+    return held_back_rows_.contains(row_id) && !held.contains(id) &&
+           PinRowId(pid, id) == row_id;
+  });
+  if (target == pins.end()) {
+    const auto opened = opened_pin_rows_.find(row_id);
+    return opened == opened_pin_rows_.end() ? row_id : opened->second;
+  }
+  auto self = weak_factory_.GetWeakPtr();
+  auto live = browser->GetWeakPtr();
+  const bool was_suppressed =
+      std::exchange(suppress_background_tab_toast_, true);
+  for (auto pin = pins.begin(); pin != target + 1; ++pin) {
+    if (held.contains(field(*pin, "id")) ||
+        field(*pin, "spaceId") != field(*target, "spaceId") ||
+        field(*pin, "folderId") != field(*target, "folderId")) {
+      continue;
+    }
+    const std::string title = field(*pin, "title");
+    sessions::SerializedNavigationEntry entry;
+    entry.set_index(0);
+    entry.set_virtual_url(GURL(field(*pin, "url")));
+    entry.set_title(base::UTF8ToUTF16(title));
+    entry.set_transition_type(ui::PAGE_TRANSITION_AUTO_BOOKMARK);
+    const std::array<sessions::SerializedNavigationEntry, 1> navs = {entry};
+    content::WebContents* wc = chrome::AddRestoredTab(
+        browser, navs, model->IndexOfFirstNonPinnedTab(),
+        /*selected_navigation=*/0, /*extension_app_id=*/std::string(),
+        /*group=*/std::nullopt, /*select=*/false, /*pin=*/true,
+        base::TimeTicks(), base::Time(), /*storage_namespace=*/nullptr,
+        sessions::SerializedUserAgentOverride(),
+        {{kTabPlacement, SerializePlacement(
+                             {.space_id = field(*pin, "spaceId"),
+                              .folder_id = field(*pin, "folderId"),
+                              .pinned_url = field(*pin, "url"),
+                              .pin_id = field(*pin, "id")})}},
+        /*from_session_restore=*/false, /*is_active_browser=*/false);
+    if (!self) {
+      return row_id;
+    }
+    if (!live) {
+      break;
+    }
+    if (wc) {
+      const int id = sessions::SessionTabHelper::IdForTab(wc).id();
+      opened_pin_rows_[PinRowId(pid, field(*pin, "id"))] = id;
+      // (what moves it from its record's place now is this window's, to write)
+      if (auto* placement = FindTabPlacement(pid, id)) {
+        placement->pin_synced = true;
+        placement->pin_space = field(*pin, "spaceId");
+        placement->pin_folder = field(*pin, "folderId");
+      }
+    }
+  }
+  suppress_background_tab_toast_ = was_suppressed;
+  const auto opened = opened_pin_rows_.find(row_id);
+  return opened == opened_pin_rows_.end() ? row_id : opened->second;
+}
+
+void ZanInvarSidebar::OpenHeldBackPins(BrowserWindowInterface* browser,
+                                       const std::string& method,
+                                       base::DictValue& params) {
+  // (a row being carried keeps its id, or its drag is lost: only let go)
+  const std::string* phase = params.FindString("phase");
+  if (held_back_rows_.empty() || method.starts_with("popup") ||
+      (method == "tabDragUpdate" && (!phase || *phase != "drop"))) {
+    return;
+  }
+  auto self = weak_factory_.GetWeakPtr();
+  auto live = browser->GetWeakPtr();
+  const auto open = [&](base::Value& value) {
+    if (self && live && value.is_int() &&
+        self->held_back_rows_.contains(value.GetInt())) {
+      value = base::Value(self->OpenHeldBackPin(browser, value.GetInt()));
+    }
+  };
+  // (every name a tab goes by in what the UI asks for)
+  for (const char* key : {"afterId", "beforeId", "id", "ids", "sourceId",
+                          "tabId", "targetId"}) {
+    base::Value* value = params.Find(key);
+    if (base::ListValue* list = value ? value->GetIfList() : nullptr) {
+      std::ranges::for_each(*list, open);
+    } else if (value) {
+      open(*value);
+    }
+  }
+}
+
+void ZanInvarSidebar::HandlePinEdit(TabStripModel* model,
+                                    const std::string& method,
+                                    const base::DictValue& params,
+                                    int32_t reply_surface_id,
+                                    uint64_t req_id) {
+  const auto id = params.FindInt("id");
+  const auto index = id ? FindTabIndexById(model, *id) : std::nullopt;
+  TabPlacement* placement =
+      index ? FindTabPlacement(GetActiveProfileId(), *id) : nullptr;
+  if (!placement || !model->IsTabPinned(*index) ||
+      !FindPin(placement->pin_id)) {
+    Reply(reply_surface_id, req_id, false, base::Value("tab_not_pinned"));
+    return;
+  }
+  base::DictValue fields;
+  if (method == "renamePinnedTab") {
+    // (an empty name gives the row back its page's title)
+    const std::string* name = params.FindString("name");
+    std::string kept = name ? *name : std::string();
+    base::TrimWhitespaceASCII(kept, base::TRIM_ALL, &kept);
+    if (kept.size() > 512) {
+      Reply(reply_surface_id, req_id, false, base::Value("invalid_name"));
+      return;
+    }
+    fields.Set("name", kept);
+  } else {
+    content::WebContents* wc = model->GetWebContentsAt(*index);
+    const std::string url(
+        NormalizePinnedTabUrl(wc->GetLastCommittedURL().spec()));
+    if (url.empty() || url == placement->pinned_url ||
+        !placement->reset_from_url.empty()) {
+      Reply(reply_surface_id, req_id, false, base::Value("nothing_to_replace"));
+      return;
+    }
+    placement->pinned_url = url;
+    fields.Set("url", url);
+    fields.Set("title", base::UTF16ToUTF8(wc->GetTitle()));
+    SaveSessionTab(wc);
+  }
+  WritePin(placement->pin_id, std::move(fields),
+           base::BindOnce(
+               [](base::WeakPtr<ZanInvarSidebar> self, int32_t sid,
+                  uint64_t rid, bool ok, uint64_t /*ver*/, std::string err,
+                  base::DictValue /*applied*/) {
+                 if (!self) {
+                   return;
+                 }
+                 if (!ok) {
+                   self->RefreshSharedStoreState();  // Back to what is kept.
+                 }
+                 self->Reply(sid, rid, ok,
+                             ok ? base::Value(true)
+                                : base::Value(std::move(err)));
+               },
+               weak_factory_.GetWeakPtr(), reply_surface_id, req_id));
+  PushSnapshot();
 }
 
 void ZanInvarSidebar::ImportSessionPlacements() {
@@ -1198,7 +1708,8 @@ void ZanInvarSidebar::ImportSessionTab(content::WebContents* tab,
     const int id = sessions::SessionTabHelper::IdForTab(tab).id();
     tab_placements_by_profile_[profile_id][id] = TabPlacement{
         std::move(saved->space_id), std::move(saved->folder_id),
-        std::move(saved->pinned_url), std::move(saved->essential_id)};
+        std::move(saved->pinned_url), std::move(saved->essential_id),
+        std::move(saved->reset_from_url), std::move(saved->pin_id)};
   }
 }
 
@@ -1218,7 +1729,9 @@ void ZanInvarSidebar::SaveSessionTab(content::WebContents* tab) {
   }
   SaveTabPlacement(browser, tab,
                    {placement.space_id, placement.folder_id,
-                    placement.pinned_url, placement.essential_id});
+                    placement.pinned_url, placement.essential_id,
+                    placement.pin_id, placement.reset_from_url});
+  SchedulePinSync();
 }
 
 void ZanInvarSidebar::SaveSessionPlacements() {
@@ -1296,6 +1809,17 @@ void ZanInvarSidebar::OnSharedStoreRead(uint64_t seq,
       } else {
         cached_archived_tabs_.clear();
       }
+      if (const base::ListValue* pins = prof->FindList("pinnedTabs")) {
+        // (one let go of here may still be in what was read before its write)
+        cached_pins_ = pins->Clone();
+        cached_pins_.EraseIf([&](const base::Value& item) {
+          const base::DictValue* pin = item.GetIfDict();
+          const std::string* id = pin ? pin->FindString("id") : nullptr;
+          return !id || ForgottenPins().contains({profile_id, *id});
+        });
+      } else {
+        cached_pins_.clear();
+      }
       if (const base::DictValue* meta = prof->FindDict("tabMetaByUrl")) {
         cached_tab_meta_by_url_ = meta->Clone();
       } else {
@@ -1305,6 +1829,7 @@ void ZanInvarSidebar::OnSharedStoreRead(uint64_t seq,
       cached_favorites_.clear();
       cached_folders_.clear();
       cached_archived_tabs_.clear();
+      cached_pins_.clear();
       cached_tab_meta_by_url_.clear();
     }
 
@@ -1888,6 +2413,7 @@ void ZanInvarSidebar::OnActiveProfileChanged(BrowserWindowInterface* host,
     cached_favorites_.clear();
     cached_folders_.clear();
     cached_archived_tabs_.clear();
+    cached_pins_.clear();
     cached_tab_meta_by_url_.clear();
     restoring_archive_ids_.clear();
     cached_favorites_profile_id_.clear();
@@ -2067,6 +2593,7 @@ bool ZanInvarSidebar::Init() {
                       self->cached_favorites_.clear();
                       self->cached_folders_.clear();
                       self->cached_archived_tabs_.clear();
+                      self->cached_pins_.clear();
                       self->cached_tab_meta_by_url_.clear();
                       self->cached_favorites_profile_id_.clear();
                       self->folders_loaded_for_profile_ = false;
@@ -3014,8 +3541,10 @@ void ZanInvarSidebar::PrefetchStoredFavicons(
   };
 
   std::vector<std::string_view> favorites;
-  for (const base::Value& item : cached_favorites_) {
-    favorites.push_back(read_url(item));
+  for (const base::ListValue* list : {&cached_favorites_, &cached_pins_}) {
+    for (const base::Value& item : *list) {
+      favorites.push_back(read_url(item));
+    }
   }
 
   std::set<std::string_view> previously_collapsed;
@@ -3269,6 +3798,9 @@ void ZanInvarSidebar::OnTabStripModelChanged(
       ApplyTransferredPlacementOrDefault(active_pid, tid);
       ImportSessionTab(inserted.contents, active_pid);
       ReconcileImportedTabPlacement(active_pid, tid);
+      if (const auto* placement = FindTabPlacement(active_pid, tid)) {
+        RevivePin(active_pid, placement->pin_id);
+      }
       SaveSessionTab(inserted.contents);
       if (surface_id_ > 0 &&
           SyncFaviconForWebContents(
@@ -3445,8 +3977,14 @@ void ZanInvarSidebar::OnTabStripModelChanged(
     auto* placement = FindTabPlacement(
         ProfileIdFor(Profile::FromBrowserContext(activated->GetBrowserContext())),
         sessions::SessionTabHelper::IdForTab(activated).id());
-    if (placement && ConsumePinnedWakeReset(placement->reset_from_url,
-                                            activated->GetVisibleURL().spec())) {
+    const bool asleep = placement && !placement->reset_from_url.empty();
+    const bool wake_at_pin =
+        placement && ConsumePinnedWakeReset(placement->reset_from_url,
+                                            activated->GetVisibleURL().spec());
+    if (asleep) {
+      SaveSessionTab(activated);
+    }
+    if (wake_at_pin) {
       const GURL target(placement->pinned_url);
       if (target.is_valid() && target.SchemeIsHTTPOrHTTPS() &&
           target != activated->GetVisibleURL()) {
@@ -3547,6 +4085,15 @@ void ZanInvarSidebar::OnTabStripModelChanged(
         shell_view_->DismissToastIfActionTab(tid);
       }
       if (p_it != tab_placements_by_profile_.end()) {
+        // A pin closed is gone from its Profile. One that goes with its window,
+        // to another window, or with its Space (whose undo brings it back), is
+        // not.
+        if (auto pit = p_it->second.find(tid);
+            pit != p_it->second.end() && !tab_strip_model->closing_all() &&
+            suppress_close_tab_undo_depth_ == 0 &&
+            removed.remove_reason == TabRemovedReason::kDeleted) {
+          ForgetPin(active_pid, pit->second.pin_id);
+        }
         p_it->second.erase(tid);
       }
       space_active_tabs_.OnTabRemoved(active_pid, tid);
@@ -3582,6 +4129,9 @@ void ZanInvarSidebar::OnTabChangedAt(tabs::TabInterface* tab,
 #if BUILDFLAG(IS_WIN)
     ZanWinVsyncPump::Get()->Kick(reinterpret_cast<uint64_t>(this));
 #endif
+  }
+  if (tab) {
+    KeepPinCurrent(tab);
   }
   ScheduleCoalescedSnapshot();
 }
@@ -3731,6 +4281,14 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
 
   std::optional<base::DictValue> parsed = base::JSONReader::ReadDict(
       params_json, base::JSON_PARSE_CHROMIUM_EXTENSIONS);
+  if (parsed) {
+    auto self = weak_factory_.GetWeakPtr();
+    auto live = active_browser->GetWeakPtr();
+    OpenHeldBackPins(active_browser, method, *parsed);
+    if (!self || !live) {
+      return;
+    }
+  }
   const base::DictValue empty_params;
   const base::DictValue& params = parsed ? *parsed : empty_params;
 
@@ -4176,7 +4734,7 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
       return;
     }
     base::WeakPtr<ZanInvarSidebar> self = weak_factory_.GetWeakPtr();
-    const bool ok = UnloadTabAtIndex(active_browser, model, *idx);
+    const bool ok = UnloadTabToPin(active_browser, model, *idx);
     if (self) {
       self->Reply(reply_surface_id, req_id, ok, base::Value(ok));
     }
@@ -4200,6 +4758,7 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
     if (auto* placement = FindTabPlacement(GetActiveProfileId(), tab_id)) {
       placement->reset_from_url.clear();
       recorded_url = placement->pinned_url;
+      SaveSessionTab(wc);
     }
     const std::string current_url =
         wc ? wc->GetVisibleURL().spec() : std::string();
@@ -4240,6 +4799,11 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
     }
     self->PushSnapshot();
     self->Reply(reply_surface_id, req_id, true, base::Value(true));
+    return;
+  }
+
+  if (method == "replacePinnedUrl" || method == "renamePinnedTab") {
+    HandlePinEdit(model, method, params, reply_surface_id, req_id);
     return;
   }
 
@@ -4933,12 +5497,8 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
         return;
       }
       to_index = (*idx < *before_idx) ? (*before_idx - 1) : *before_idx;
-    } else if (auto ti = params.FindInt("toIndex")) {
-      if (*ti < 0 || *ti >= model->count()) {
-        Reply(reply_surface_id, req_id, false, base::Value("invalid_move"));
-        return;
-      }
-      to_index = *ti;
+    } else if (auto ti = params.FindInt("toIndex"); ti && *ti >= 0) {
+      to_index = *ti;  // (past the end, kept to it below)
     } else {
       Reply(reply_surface_id, req_id, false, base::Value("invalid_move"));
       return;
@@ -7058,6 +7618,7 @@ zan::DeleteSpaceUndoRecord ZanInvarSidebar::CollectDeleteSpaceUndoRecord(
     if (IsTabBoundToEssential(pid, tid)) {
       continue;
     }
+    zan::DeletedSpaceTabRecord tab;
     std::string tab_space = active_space_id_;
     std::string tab_folder;
     if (p_it != tab_placements_by_profile_.end()) {
@@ -7066,6 +7627,12 @@ zan::DeleteSpaceUndoRecord ZanInvarSidebar::CollectDeleteSpaceUndoRecord(
           tab_space = pit->second.space_id;
         }
         tab_folder = pit->second.folder_id;
+        tab.pin_id = pit->second.pin_id;
+        tab.pinned_url = pit->second.pinned_url;
+        // (asleep and to wake at its pin, it is there already)
+        if (pit->second.reset_from_url == wc->GetVisibleURL().spec()) {
+          tab.url = tab.pinned_url;
+        }
       }
     }
     if (tab_space != space_id) {
@@ -7075,8 +7642,9 @@ zan::DeleteSpaceUndoRecord ZanInvarSidebar::CollectDeleteSpaceUndoRecord(
     if (!url.is_valid() || url.is_empty()) {
       continue;
     }
-    zan::DeletedSpaceTabRecord tab;
-    tab.url = url.spec();
+    if (tab.url.empty()) {
+      tab.url = url.spec();
+    }
     tab.pinned = model->IsTabPinned(i);
     tab.folder_id = std::move(tab_folder);
     tab.was_active = (i == model->active_index());
@@ -7153,6 +7721,21 @@ void ZanInvarSidebar::OnDeletedSpaceRestored(
   base::WeakPtr<ZanInvarSidebar> weak = weak_factory_.GetWeakPtr();
   // Its tabs come back only to the Profile they were in, shown in this window.
   if (prof && model && !prof->IsOffTheRecord() && ProfileIdFor(prof) == pid) {
+    // (its pins as well, before a tab of theirs asks for one)
+    const auto snapshot = base::JSONReader::ReadDict(
+        record.snapshot_json, base::JSON_PARSE_CHROMIUM_EXTENSIONS);
+    if (const base::ListValue* pins =
+            snapshot ? snapshot->FindList("pinnedTabs") : nullptr;
+        pins && cached_favorites_profile_id_ == pid) {
+      for (const base::Value& pin : *pins) {
+        const base::DictValue* dict = pin.GetIfDict();
+        const std::string* id = dict ? dict->FindString("id") : nullptr;
+        if (id && !FindPin(*id)) {
+          ForgottenPins().erase({pid, *id});
+          cached_pins_.Append(pin.Clone());
+        }
+      }
+    }
     const bool was_suppressed = suppress_background_tab_toast_;
     suppress_background_tab_toast_ = true;
     content::WebContents* to_activate = nullptr;
@@ -7183,6 +7766,11 @@ void ZanInvarSidebar::OnDeletedSpaceRestored(
       auto& placement = tab_placements_by_profile_[pid][tid];
       placement.space_id = record.space_id;
       placement.folder_id = tab.folder_id;
+      if (tab.pinned && !tab.pin_id.empty()) {
+        placement.pinned_url = tab.pinned_url;
+        placement.pin_id = tab.pin_id;
+        placement.AgreeWithPin();
+      }
       SaveSessionTab(wc);
       if (tab.was_active) {
         to_activate = wc;
@@ -8316,6 +8904,9 @@ base::DictValue ZanInvarSidebar::BuildSnapshot() const {
           entry.Set("spaceId", active_space_id_);
         }
         PopulateTabMeta(wc, entry);
+        if (model->IsTabPinned(i)) {
+          TellPinnedRow(active_profile_id, tab_id, wc, i == active_index, entry);
+        }
         if (i == active_index) {
           active_tab_id = tab_id;
           active_url = url;
@@ -8345,6 +8936,11 @@ base::DictValue ZanInvarSidebar::BuildSnapshot() const {
         ph_model ? ph_model->GetActiveWebContents() : nullptr;
     const bool placeholder = ph_model && IsEmptyPlaceholderTab(ph_wc);
     snap.Set("activeIsPlaceholder", placeholder);
+    if (ph_model && ph_browser->GetProfile()->IsRegularProfile() &&
+        cached_favorites_profile_id_ == active_profile_id) {
+      AppendHeldBackPins(ph_model, tabs);
+      snap.Set("pinEditCapable", true);
+    }
     // (ActiveZoomObserver schedules a snapshot as the level changes)
     int zoom_percent = 100;
     if (ph_wc && !placeholder) {
@@ -8512,9 +9108,13 @@ void ZanInvarSidebar::SyncPinnedUrlForTab(TabStripModel* model, int index) {
     const std::string_view existing_url =
         existing_it != placements.end() ? existing_it->second.pinned_url
                                         : std::string_view();
-    const GURL& visible = wc->GetVisibleURL();
-    const GURL& url = visible.is_valid() ? visible : wc->GetLastCommittedURL();
-    const std::string resolved(ResolvePinnedUrlOnPin(existing_url, url.spec()));
+    // The page it is on, not one still on its way, which may lead elsewhere
+    // (OnTabChangedAt asks again once that is there).
+    if (existing_url.empty() && wc->GetController().GetPendingEntry()) {
+      return;
+    }
+    const std::string resolved(ResolvePinnedUrlOnPin(
+        existing_url, wc->GetLastCommittedURL().spec()));
     if (resolved.empty() || resolved == existing_url) {
       return;
     }
@@ -8758,6 +9358,34 @@ bool ZanInvarSidebar::UnloadTabAtIndex(BrowserWindowInterface* active_browser,
   return ok;
 }
 
+bool ZanInvarSidebar::UnloadTabToPin(BrowserWindowInterface* active_browser,
+                                     TabStripModel* model,
+                                     int index) {
+  content::WebContents* wc = model->GetWebContentsAt(index);
+  const std::string pid = GetActiveProfileId();
+  const int tab_id = sessions::SessionTabHelper::IdForTab(wc).id();
+  const auto* pinned = FindTabPlacement(pid, tab_id);
+  std::string from_url = wc->GetVisibleURL().spec();
+  const bool away = pinned && model->IsTabPinned(index) &&
+                    !IsTabBoundToEssential(pid, tab_id) &&
+                    !pinned->pinned_url.empty() &&
+                    pinned->pinned_url != from_url;
+  // Discard copies the child navigation. Loading the pin now would wake it.
+  auto self = weak_factory_.GetWeakPtr();
+  auto handle = model->GetTabAtIndex(index)->GetHandle();
+  const bool ok = UnloadTabAtIndex(active_browser, model, index);
+  if (ok && away && self && handle.Get()) {
+    const int id =
+        sessions::SessionTabHelper::IdForTab(handle.Get()->GetContents()).id();
+    if (auto* placement = self->FindTabPlacement(pid, id)) {
+      placement->reset_from_url = std::move(from_url);
+      self->SaveSessionTab(handle.Get()->GetContents());
+      self->PushSnapshot();
+    }
+  }
+  return ok;
+}
+
 bool ZanInvarSidebar::HandleCloseTabWithPolicy(
     BrowserWindowInterface* active_browser,
     TabStripModel* model,
@@ -8775,36 +9403,23 @@ bool ZanInvarSidebar::HandleCloseTabWithPolicy(
   const bool is_essential = IsTabBoundToEssential(pid, tab_id);
   const bool pinned = model->IsTabPinned(index);
   bool away_from_pin = false;
-  if (pinned && trigger == PinnedCloseTrigger::kSidebarRowClose) {
+  if (pinned) {
     if (const auto* placement = FindTabPlacement(pid, tab_id)) {
       const std::string& url = placement->pinned_url;
       away_from_pin = !url.empty() && url != wc->GetVisibleURL().spec();
     }
   }
   const PinnedTabCloseAction action = DecideEssentialCloseAction(
-      is_essential, pinned, IsTabDiscarded(wc), trigger,
+      is_essential, pinned, IsTabAsleep(wc), trigger,
       index == model->active_index(), away_from_pin);
   switch (action) {
     case PinnedTabCloseAction::kCloseTab:
       CloseTabForUser(model, index);
       return true;
     case PinnedTabCloseAction::kUnloadAndSwitch: {
-      if (!ResetOnPinnedWake(trigger, is_essential, away_from_pin)) {
-        return UnloadTabAtIndex(active_browser, model, index);
-      }
-      // Discard copies the child navigation. Loading the pin now would wake it.
-      auto self = weak_factory_.GetWeakPtr();
-      auto handle = model->GetTabAtIndex(index)->GetHandle();
-      std::string from_url = wc->GetVisibleURL().spec();
-      const bool ok = UnloadTabAtIndex(active_browser, model, index);
-      if (ok && self && handle.Get()) {
-        const int id =
-            sessions::SessionTabHelper::IdForTab(handle.Get()->GetContents()).id();
-        if (auto* placement = self->FindTabPlacement(pid, id)) {
-          placement->reset_from_url = std::move(from_url);
-        }
-      }
-      return ok;
+      return ResetOnPinnedWake(trigger, is_essential, away_from_pin)
+                 ? UnloadTabToPin(active_browser, model, index)
+                 : UnloadTabAtIndex(active_browser, model, index);
     }
     case PinnedTabCloseAction::kSwitchOrNoop: {
       if (index == model->active_index()) {
@@ -10696,8 +11311,8 @@ void ZanInvarSidebar::HandleUnsplitTab(TabStripModel* model,
     has_move_target = true;
     if (to_val->is_int()) {
       const int ti = to_val->GetInt();
-      if (ti >= 0 && ti < model->count()) {
-        to_index = ti;
+      if (ti >= 0) {
+        to_index = (std::min)(ti, model->count() - 1);
         has_valid_to_index = true;
       }
     }

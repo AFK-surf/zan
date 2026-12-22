@@ -95,6 +95,7 @@ pub struct ShellHostHooks {
   pub row_session : Option[(String) -> String]
   ///| Current session id to (stable row id, pinned, away from the recorded URL).
   pub tab_row_info : Option[(String) -> (String, Bool, Bool)]
+  pub pinned_row : Option[ShellPinnedRow]
   ///| Tab id whose active card should snap to 1.0 immediately (e.g. successor after closing the active tab).
   pub active_tab_snap_id : Option[() -> String]
   ///| The window's multi-selection of tab rows (Cmd/Ctrl and Shift clicks). Without it a click with them shows the
@@ -108,6 +109,17 @@ pub struct ShellHostHooks {
   pub space_page : Option[(String) -> ShellSpacePage]
   ///| While it holds, two fingers across the sidebar sweep no Space (a menu or a panel of the host's over it).
   pub space_swipe_held : Option[() -> Bool]
+}
+
+///| What a pinned tab's row does besides a tab's, each by its session id.
+pub struct ShellPinnedRow {
+  ///| The page it is pinned at while it is on another one, else "": such a row has a slash between its site's icon
+  ///| and its title, and its icon takes it back (`go_home`).
+  pub home : (String) -> String
+  pub go_home : (String) -> Unit
+  ///| While it holds, `rename` (a field) stands in the title's place.
+  pub renaming : (String) -> Bool
+  pub rename : (view::View) -> Unit
 }
 
 pub struct ShellSidebarTakeover {
@@ -170,6 +182,7 @@ pub fn ShellHostHooks::empty() -> ShellHostHooks {
     pane_loading: None,
     row_session: None,
     tab_row_info: None,
+    pinned_row: None,
     active_tab_snap_id: None,
     tab_selection: None,
     sidebar_takeover: None,
@@ -3249,6 +3262,11 @@ fn tab_close_cross(face : view::View, item : () -> ShellTabItem, active : () -> 
   fn() { way.shown(face) }
 }
 
+///| A wandered pin's way back: how wide it is from the row's start (the icon and as much round it), and how far the
+///| title rises for the line under it.
+let SHELL_PIN_HOME_W : Double = 36.0
+let SHELL_PIN_HOME_RISE : Double = 7.0
+
 fn build_tab_row_by(
   parent : view::View,
   item_by : () -> ShellTabItem,
@@ -3288,14 +3306,26 @@ fn build_tab_row_by(
     tid != "" && dr.held_keyed.has(tid)
   }
   let in_selection = shell_row_in_selection(hooks, fn() { row_id_c.get() })
+  let pinned_row = match hooks { Some(h) => h.pinned_row; None => None }
   let _ = parent.box(fn(slot : view::View) -> Unit {
+    // (cells, as `closable`: a tab's news wakes what reads them only when they change)
+    let renaming_now = fn() -> Bool { pinned_row is Some(p) && (p.renaming)(row_id_c.get()) }
+    let renaming_c = signals::signal(signals::untracked(renaming_now))
+    slot.reacts(renaming_now, fn(on : Bool) { renaming_c.set(on) }, at_start=false)
+    // Where it is pinned, while it is on another page: the slash, and the way back under its icon.
+    let home_now = fn() -> String { if pinned_row is Some(p) && !renaming_c.get() { (p.home)(row_id_c.get()) } else { "" } }
+    let home_url_c = signals::signal(signals::untracked(home_now))
+    slot.reacts(home_now, fn(url : String) { home_url_c.set(url) }, at_start=false)
+    let icon_pointed = signals::signal(false)
+    let homing = fn() -> Bool { home_url_c.get() != "" && icon_pointed.get() }
+    let homing_t = shell_fade(slot, homing, duration_ms=MO_KEY_MS)
     let row_audio_c = shell_audio_shown(slot, fn() { let it = item_by(); (it.id, it.playing_audio, it.muted, it.discarded) })
     let bound_id : signals::Ref[String] = ui::ref_new("")
     // (the button's press, lifted to the row: the wash is the row's)
     let pressed = signals::signal(false)
     // (the hover wash on and off at once, as Zen's `.tab-background`, which has no transition)
     let hover_t = fn() -> Double {
-      if (slot.pointed() || slot.pointed_in() || pressed.get()) && dr.id.get() == "" { 1.0 } else { 0.0 }
+      if (slot.pointed() || slot.pointed_in() || pressed.get() || renaming_c.get()) && dr.id.get() == "" { 1.0 } else { 0.0 }
     }
     // (whether the close button shows, as a cell the title's room reads while it is laid out)
     let closable : signals::Signal[Bool] = signals::signal(false)
@@ -3303,6 +3333,7 @@ fn build_tab_row_by(
     // its menu is using it as the Escape destination.
     let close_id : signals::Ref[Option[view::NodeId]] = ui::ref_new(None)
     let show_close = fn() -> Bool {
+      if homing() || renaming_c.get() { return false }
       if closable.get() { return true }
       guard close_id.v is Some(id) && slot.tree.view_of(id) is Some(control) else { return false }
       control.focus_shown() || (hooks is Some(h) && h.context_holds_button is Some(holds) && holds(id))
@@ -3664,6 +3695,15 @@ fn build_tab_row_by(
       }))
       .shadow_outside(view::Live::Is(true))
     })
+    // (under the icon while it is the way back: Arc's darker square, straight where the title begins)
+    slot.show(homing, fn(square : view::View) -> Unit {
+      let _ = square
+      .over(view::Live::Is(true), edges=(Some(lead), Some(SP_2), None, Some(SP_2)))
+      .points(view::Live::Is(false))
+      .width(view::Live::Is(Some(SHELL_PIN_HOME_W)))
+      .corners(view::Live::Is(Some((SHELL_ROW_R, SP_0, SP_0, SHELL_ROW_R))))
+      .ground(view::Live::By(fn() { lg::alpha(shell_frame_ink(model.dark()), 0.10) }))
+    })
 
     let row_mods : signals::Ref[() -> Int] = ui::ref_new(fn() { ui::mods_held() })
     let tab_button = headless::button(
@@ -3750,8 +3790,9 @@ fn build_tab_row_by(
           .rigid()
           .alpha(view::Live::By(fn() { if row_discarded_c.get() { 0.55 } else { 1.0 } }))
           // (a live tab waits for its site's icon on a neutral plate: no letter tile flashing before the icon)
-          shell_tab_tile(tile_wrap, model, fn() { row_url_c.get() }, fn() { row_loading_c.get() }, awaits_icon=fn() {
-            let u = row_url_c.get()
+          let site = fn() -> String { if homing() { home_url_c.get() } else { row_url_c.get() } }
+          shell_tab_tile(tile_wrap, model, site, fn() { row_loading_c.get() }, awaits_icon=fn() {
+            let u = site()
             u.starts_with("https://") || u.starts_with("http://")
           })
         })
@@ -3766,10 +3807,38 @@ fn build_tab_row_by(
           .padding(view::Live::By(fn() {
             let close_room = if show_close() { SHELL_TAB_CLOSE_ROOM } else { SP_0 }
             // Icon-to-title spacing is 10pt normally. The audio button adds 22pt (6 + 24 + 2 - 10).
-            (if row_audio_c.get() { 22.0 } else { SP_0 }, SP_0, close_room, SP_0)
+            // (a wandered pin's slash moves both on)
+            let away = home_url_c.get() != ""
+            (if row_audio_c.get() { if away { 26.0 } else { 22.0 } } else if away { 3.0 } else { SP_0 }, SP_0, close_room, SP_0)
           }))
+          tw.show(fn() { home_url_c.get() != "" && !homing() }, fn(slash : view::View) -> Unit {
+            let _ = slash
+            .over(view::Live::Is(true), edges=(Some(-6.0), Some(4.5), None, None))
+            .width(view::Live::Is(Some(SP_4)))
+            .height(view::Live::Is(Some(15.0)))
+            .lines(view::Live::By(fn() {
+              [paint::line([(3.0, 1.0), (1.0, 14.0)], width=2.0, color=lg::alpha(shell_frame_ink(model.dark()), 0.34))]
+            }))
+          })
+          tw.show(homing, fn(back : view::View) -> Unit {
+            let _ = back
+            .over(view::Live::Is(true), edges=(Some(if signals::untracked(fn() { row_audio_c.get() }) { 26.0 } else { 3.0 }), Some(13.0), Some(SP_0), None))
+            .height(view::Live::Is(Some(14.0)))
+            .alpha(view::Live::By(homing_t))
+            // (up with the title, never under its words)
+            .offset(view::Live::By(fn() { (SP_0, SHELL_PIN_HOME_RISE * (1.0 - homing_t())) }))
+            let _ = <ui::Text
+              in={back}
+              size={TX_CAPTION}
+              lines={1}
+              color_by=>{shell_frame_ink_secondary(model.dark())}
+              text={"Back to Pinned URL"}
+            />
+          })
           let _ = tw.box(fn(fw : view::View) -> Unit {
             let _ = fw
+            .alpha(view::Live::By(fn() { if renaming_c.get() { 0.0 } else { 1.0 } }))
+            .offset(view::Live::By(fn() { (SP_0, if home_url_c.get() == "" { SP_0 } else { 0.0 - SHELL_PIN_HOME_RISE * homing_t() }) }))
             .grow(view::Live::Is(1.0))
             .basis(view::Live::Is(Some(0.0)))
             .min_width(view::Live::Is(Some(0.0)))
@@ -3783,7 +3852,7 @@ fn build_tab_row_by(
               in={fw}
               size={TX_ROW}
               weight={TX_ROW_WEIGHT}
-              color_by=>{shell_tab_title_ink(model.dark(), shell_space_uses_sidebar_paper(model), is_active(), btn.hovered() || btn.pressed(), row_unloaded_c.get() || row_discarded_c.get())}
+              color_by=>{shell_tab_title_ink(model.dark(), shell_space_uses_sidebar_paper(model), is_active(), btn.hovered() || btn.pressed() || homing(), row_unloaded_c.get() || row_discarded_c.get())}
               text_by=>{tab_title()}
             />
             shell_fade_overflow(fw, words, soft=2.0 * TX_ROW)
@@ -3810,16 +3879,41 @@ fn build_tab_row_by(
       })
     }
 
+    // Arc's way back: the icon's end of a wandered pin's row, a sibling of the tab button as the speaker is.
+    if pinned_row is Some(p) {
+      slot.show(fn() { home_url_c.get() != "" && dr.id.get() == "" && !held() }, fn(at : view::View) -> Unit {
+        let _ = at.over(view::Live::Is(true), edges=(Some(lead), Some(SP_2), None, Some(SP_2)))
+        let _ = headless::button(
+          at,
+          fn() { "Back to Pinned URL: " + tab_title() },
+          fn(_e) -> Unit {
+            preview_close()
+            (p.go_home)(item_untracked().id)
+          },
+          fn(b : view::View, btn : headless::Button) -> Unit {
+            let _ = b.width(view::Live::Is(Some(SHELL_PIN_HOME_W))).grow(view::Live::Is(1.0))
+            shell_focus_ring(b, fn() { btn.focus_shown() }, SP_8)
+            b.reacts(fn() { btn.hovered() || btn.pressed() || btn.focus_shown() }, fn(on : Bool) { icon_pointed.set(on) })
+          },
+        )
+      })
+      slot.show(fn() { renaming_c.get() && !held() }, fn(at : view::View) -> Unit {
+        let _ = at.over(view::Live::Is(true), edges=(Some(lead + 9.5 + SP_16 + SP_10), Some(SP_2), Some(SP_8), Some(SP_2))).row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle)))
+        (p.rename)(at)
+      })
+    }
+
     // A sibling of the tab button so muting never selects or starts dragging the tab.
     slot.show(fn() {
       if !row_audio_c.get() {
         return false
       }
       let tid = row_id_c.get()
-      !dr.held_keyed.has(tid) && !tab_split_previewed(dr, tid)
+      !renaming_c.get() && !dr.held_keyed.has(tid) && !tab_split_previewed(dr, tid)
     }, fn(au_wrap : view::View) -> Unit {
       let audio_x = lead + 9.5 + SP_16 + SP_6
       let _ = au_wrap
+      .offset(view::Live::By(fn() { (if home_url_c.get() != "" { SP_4 } else { SP_0 }, SP_0) }))
       .over(view::Live::Is(true), edges=(Some(audio_x), Some((SHELL_ROW_SLOT_H - SP_24) / 2.0), None, None))
       let _ = headless::button(
         au_wrap,

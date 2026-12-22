@@ -917,6 +917,7 @@ struct DualHostStandIn {
   base::ListValue cached_favorites_;
   base::ListValue cached_folders_;
   base::ListValue cached_archived_tabs_;
+  base::ListValue cached_pins_;
   base::DictValue cached_tab_meta_by_url_;
   std::string cached_favorites_profile_id_;
   bool folders_loaded_for_profile_ = false;
@@ -1159,6 +1160,8 @@ int main() {
                            {"https://new.test/", D{{"spaceId", "sp-new"}}}}},
         {"archivedTabs", L{D{{"id", "arch-old"}, {"spaceId", "sp-old"}},
                            D{{"id", "arch-new"}, {"spaceId", "sp-new"}}}},
+        {"pinnedTabs", L{D{{"id", "pin-old"}, {"url", "https://old.test/"}, {"spaceId", "sp-old"}},
+                         D{{"id", "pin-new"}, {"spaceId", "sp-new"}}}},
     };
     base::ImportantFileWriter::WriteFileAtomically(
         base::FilePath(dir / "profiles" / "Default.json"),
@@ -1178,6 +1181,9 @@ int main() {
     Expect(prof_disk.find("arch-old") == string::npos &&
                prof_disk.find("arch-new") != string::npos,
            "DeleteSpaceOnIo removes deleted Space archivedTabs on disk");
+    Expect(prof_disk.find("pin-old") == string::npos &&
+               prof_disk.find("pin-new") != string::npos,
+           "DeleteSpaceOnIo removes deleted Space pinnedTabs on disk");
     Expect(prof_disk.find("fav-1") != string::npos,
            "DeleteSpaceOnIo preserves global favorites on disk");
 
@@ -1210,6 +1216,8 @@ int main() {
                prof_back.find("arch-old") != string::npos && prof_back.find("arch-new") != string::npos &&
                prof_back.find("fav-1") != string::npos,
            "RestoreSpaceOnIo puts tabMetaByUrl and archivedTabs back on disk");
+    Expect(prof_back.find("pin-old") != string::npos && prof_back.find("pin-new") != string::npos,
+           "RestoreSpaceOnIo puts pinnedTabs back on disk");
     Expect(ReadFileText(dir / "global.json").find("sp-old") != string::npos,
            "RestoreSpaceOnIo writes global.json");
     auto twice = store.RestoreSpaceOnIo(root, removed.deleted_snapshot.Clone());

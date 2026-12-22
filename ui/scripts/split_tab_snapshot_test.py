@@ -243,6 +243,7 @@ int main() {
   std::string active_space_id_ = "sp-work";
   std::map<std::string, std::map<int, Placement>> tab_placements_by_profile_;
   std::set<std::string> live_favorite_ids;
+  const auto TellPinnedRow = [](auto&&...) {};
 
 """ + loop_snippet + r"""
 

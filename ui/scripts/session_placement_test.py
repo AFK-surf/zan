@@ -17,7 +17,9 @@ mock = r'''
 #include "chrome/browser/ui/zan/zan_essentials_policy.h"
 #include "chrome/browser/ui/zan/zan_pinned_tab_policy.h"
 #include "chrome/browser/ui/zan/zan_session_placement.h"
-''' + STD_INCLUDES + r'''#include <cctype>
+''' + STD_INCLUDES + r'''#include <array>
+#include <cctype>
+#include <span>
 #include <sstream>
 using std::string;
 ''' + values + r'''
@@ -50,7 +52,9 @@ template <typename F, typename... Args> auto BindRepeating(F f, Args... args) {
 } // namespace base
 struct Id { int value; int id() const { return value; } };
 struct Profile;
+struct GURL { string url; const string& spec() const { return url; } };
 namespace content {
+class NavigationEntry { public: GURL url; const GURL& GetVirtualURL() const { return url; } };
 class WebContents : public base::SupportsUserData {
  public:
   explicit WebContents(int id) : tid{id} {}
@@ -61,6 +65,17 @@ class WebContents : public base::SupportsUserData {
 };
 }
 namespace sessions {
+struct SerializedNavigationEntry {
+  GURL url;
+  void set_virtual_url(GURL u) { url = u; }
+};
+struct ContentSerializedNavigationBuilder {
+  static auto ToNavigationEntries(std::span<const SerializedNavigationEntry> from, Profile*) {
+    std::vector<std::unique_ptr<content::NavigationEntry>> to;
+    for (const auto& e : from) to.push_back(std::make_unique<content::NavigationEntry>(content::NavigationEntry{e.url}));
+    return to;
+  }
+};
 struct SessionTabHelper {
   static Id IdForTab(content::WebContents* tab) { return tab->tid; }
 };
@@ -170,6 +185,9 @@ struct ZanInvarSidebar {
   std::map<string,std::map<int,SessionPlacement>> tab_placements_by_profile_;
   string active_space_id_;
   void ReconcileImportedTabPlacement(const string&, int) {}
+  TabPlacement* FindTabPlacement(const string& pid, int tid) { return &tab_placements_by_profile_[pid][tid]; }
+  void RevivePin(const string&, const string&) {}
+  void SchedulePinSync() {}
   void InsertRestored(content::WebContents* tab) {
     const auto active_pid = GetActiveProfileId();
     const int tid = tab->tid.id();
@@ -401,6 +419,41 @@ int main() {
     RestoreTabPlacement(&t2, {{kTabPlacement, wire}});
     auto got = TakeRestoredPlacement(&t2);
     assert(got && *got == ess_case);
+    // The pin a tab holds, and the page it sleeps on to wake at its pin, go with it.
+    for (const SessionPlacement& pin_case : std::vector<SessionPlacement>{
+             {"Work", "", "https://mail.example.com/", "", "pin-1"},
+             {"Work", "", "https://mail.example.com/", "", "pin-1", "https://mail.example.com/thread"},
+             {"", "", "https://mail.example.com/", "", "", "https://mail.example.com/thread"}}) {
+      content::WebContents t3(704), t4(705);
+      t3.profile = &p1; t4.profile = &p2;
+      SaveTabPlacement(&w1, &t3, pin_case);
+      RestoreTabPlacement(&t4, {{kTabPlacement, SerializedTabPlacement(&t3)}});
+      assert(TakeRestoredPlacement(&t4) == pin_case);
+      assert(SerializedTabPlacement(&t3) == SerializePlacement(pin_case));
+    }
+    // A session's wandered pin comes back at its page, its way there behind it; one at home, a Favorite and a plain
+    // tab as they were.
+    const string home = "https://mail.example.com/", away = home + "thread";
+    const auto restored = [&](const SessionPlacement& placement, std::vector<string> urls, int selected) {
+      content::WebContents t(706);
+      t.profile = &p1;
+      SaveTabPlacement(&w1, &t, placement);
+      std::vector<std::unique_ptr<content::NavigationEntry>> entries;
+      for (const string& url : urls) entries.push_back(std::make_unique<content::NavigationEntry>(content::NavigationEntry{{url}}));
+      const int at = RestoreAtPin(&t, entries, selected);
+      string all = std::to_string(at);
+      for (const auto& entry : entries) all += " " + entry->GetVirtualURL().spec();
+      assert(SerializedTabPlacement(&t).find("thread") == string::npos || at == selected);
+      return all;
+    };
+    assert(restored({"Work", "", home, "", "pin-1"}, {home, away, home + "next"}, 1) ==
+           "2 " + home + " " + away + " " + home);
+    assert(restored({"Work", "", home, "", "pin-1", away}, {away}, 0) == "1 " + away + " " + home);
+    assert(restored({"Work", "", home, "", "pin-1"}, {home}, 0) == "0 " + home);
+    assert(restored({"Work", "", home, "fav-mail"}, {away}, 0) == "0 " + away);
+    assert(restored({"Work", ""}, {away}, 0) == "0 " + away);
+    // (none of it, and it is written as it always was: an older Zan reads it)
+    assert(SerializePlacement({"Work", "drafts"}) == R"(1:["Work","drafts"])");
     content::WebContents bad_t(703);
     bad_t.profile = &p2;
     RestoreTabPlacement(&bad_t, {{kTabPlacement, R"(1:["Work","","https://mail.example.com/","bad\nid"])"}});

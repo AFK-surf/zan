@@ -138,6 +138,7 @@ class ZanInvarSidebar : public TabStripModelObserver {
   using TabStripModel = MockModel;
   TabStripModel* observed_model_ = nullptr;
   void SyncPinnedUrlForTab(TabStripModel*, int) {}
+  void KeepPinCurrent(tabs::TabInterface*) {}
   void PushSnapshot();
   void ScheduleCoalescedSnapshot();
   void OnTabChangedAt(tabs::TabInterface*, TabChangeType);

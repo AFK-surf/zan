@@ -590,6 +590,37 @@ class ZanInvarSidebar : public TabStripModelObserver,
   void CloseTabForUser(TabStripModel* model, int index);
   void SyncPinnedUrlForTab(TabStripModel* model, int index);
   void SyncPinnedUrlsForActiveModel();
+  // The Profile's pins (ZanSharedStore `pinnedTabs`): each pinned tab that is
+  // no Essential holds one, shared by every window of the Profile. A pin this
+  // window has no tab for is told as an unloaded row, and gets its tab when
+  // the row is first acted on.
+  const base::DictValue* FindPin(const std::string& pin_id) const;
+  std::set<std::string> HeldPins(TabStripModel* model) const;
+  void SchedulePinSync();
+  void SyncPins();
+  void WritePin(const std::string& pin_id,
+                base::DictValue fields,
+                ZanSharedStore::WriteCallback done);
+  void ForgetPin(const std::string& profile_id, const std::string& pin_id);
+  void RevivePin(const std::string& profile_id, const std::string& pin_id);
+  int OpenHeldBackPin(BrowserWindowInterface* browser, int row_id);
+  void OpenHeldBackPins(BrowserWindowInterface* browser,
+                        const std::string& method,
+                        base::DictValue& params);
+  // A tab pinned before its page arrived takes the page it arrives at, and its
+  // pin the title it loads with.
+  void KeepPinCurrent(tabs::TabInterface* tab);
+  void TellPinnedRow(const std::string& profile_id,
+                     int tab_id,
+                     content::WebContents* wc,
+                     bool active,
+                     base::DictValue& entry) const;
+  void AppendHeldBackPins(TabStripModel* model, base::ListValue& tabs) const;
+  void HandlePinEdit(TabStripModel* model,
+                     const std::string& method,
+                     const base::DictValue& params,
+                     int32_t reply_surface_id,
+                     uint64_t req_id);
   std::optional<std::string> FindFavoriteUrlById(const std::string& id) const;
   std::optional<int> FindBoundTabIndexForEssential(
       TabStripModel* model,
@@ -611,6 +642,10 @@ class ZanInvarSidebar : public TabStripModelObserver,
   bool UnloadTabAtIndex(BrowserWindowInterface* active_browser,
                         TabStripModel* model,
                         int index);
+  // UnloadTabAtIndex, a pin away from its page to wake at that page.
+  bool UnloadTabToPin(BrowserWindowInterface* active_browser,
+                      TabStripModel* model,
+                      int index);
   bool HandleCloseTabWithPolicy(BrowserWindowInterface* active_browser,
                                 TabStripModel* model,
                                 int index,
@@ -681,6 +716,17 @@ class ZanInvarSidebar : public TabStripModelObserver,
     std::string pinned_url = {};
     std::string essential_id = {};
     std::string reset_from_url = {};
+    // The Profile's record this pin is (`pinnedTabs`), and the Space and folder
+    // the tab and that record last agreed on.
+    std::string pin_id = {};
+    bool pin_synced = false;
+    std::string pin_space = {};
+    std::string pin_folder = {};
+    void AgreeWithPin() {
+      pin_synced = true;
+      pin_space = space_id;
+      pin_folder = folder_id;
+    }
   };
   TabPlacement* FindTabPlacement(const std::string& profile_id, int tab_id);
 
@@ -765,6 +811,12 @@ class ZanInvarSidebar : public TabStripModelObserver,
   bool cached_arc_card_dismissed_ = false;
   base::ListValue cached_folders_;
   base::ListValue cached_archived_tabs_;
+  base::ListValue cached_pins_;
+  // Pins told as rows without a tab here: their row keeps its key once opened.
+  mutable std::set<int> held_back_rows_;
+  // The tab each such row became, for what is still asked of the row.
+  std::map<int, int> opened_pin_rows_;
+  bool pin_sync_scheduled_ = false;
   base::DictValue cached_tab_meta_by_url_;
   // Live session tab placements keyed by (profile_id -> (tab_id -> placement))
   // so switching Profiles in the same window never drops live tab assignments

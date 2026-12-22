@@ -1,0 +1,93 @@
+// What a pinned tab's row does besides a tab's: the way back to its page while it is on another (Arc's slash), and its
+// name, given in its row (Enter or a click elsewhere keeps it, Escape leaves it, an empty one gives the page's title
+// back). The names, and the page a pin stands for, are the Profile's: the host keeps them.
+
+import "lg"
+import "shell_ui"
+import "signals"
+import "ui"
+import "view"
+
+pub struct PinRename {
+  ///| The tab being named (a row reads its own id alone).
+  at : signals::Keyed[Int]
+  id : signals::Ref[Int]
+  was : signals::Ref[String]
+  name : ui::Field
+}
+
+pub fn PinRename::new() -> PinRename {
+  PinRename::{ at: signals::keyed(), id: signals::ref_new(-1), was: signals::ref_new(""), name: ui::Field::new() }
+}
+
+///| The page `t` is pinned at while it is on another, else "".
+pub fn tab_pin_home(t : TabItem) -> String {
+  if t.pinned && t.pinned_url != "" && t.pinned_url != t.url { t.pinned_url } else { "" }
+}
+
+pub fn pin_rename_open(store : SidebarStore, t : TabItem) -> Unit {
+  let r = store.pin_rename
+  r.id.v = t.id
+  r.was.v = tab_display_title(t)
+  r.name.set(r.was.v)
+  r.at.set([t.id])
+  r.name.focus()
+  r.name.set_selection(0, utf16_code_unit_len(r.was.v))
+}
+
+fn pin_rename_close(store : SidebarStore, keep~ : Bool) -> Bool {
+  let r = store.pin_rename
+  let id = r.id.v
+  if id < 0 { return false }
+  let name = r.name.text().trim()
+  r.id.v = -1
+  r.at.set([])
+  r.name.let_go()
+  if keep && name != r.was.v {
+    (store.invoke)("renamePinnedTab", json_obj_int_str(id, "name", name))
+  }
+  true
+}
+
+fn zan_pinned_row(store : SidebarStore) -> shell_ui::ShellPinnedRow {
+  shell_ui::ShellPinnedRow::{
+    home: fn(id) {
+      if zan_parse_int_opt(id) is Some(tid) && store.tab_signals.get(tid) is Some(sig) { tab_pin_home(sig.get()) } else { "" }
+    },
+    go_home: fn(id) {
+      if zan_parse_int_opt(id) is Some(tid) { (store.invoke)("resetPinnedTab", json_obj_int("id", tid)) }
+    },
+    renaming: fn(id) { zan_parse_int_opt(id) is Some(tid) && store.pin_rename.at.has(tid) },
+    rename: fn(at) {
+      let name = store.pin_rename.name
+      let _ = at.box(fn(fw : view::View) -> Unit {
+        let _ = fw.grow(1.0).basis(0.0).min_width(0.0).height(20.0).clips(true)
+        let f = ui::field(
+          fw,
+          name,
+          placeholder="Page title",
+          font_size=shell_ui::TX_ROW,
+          weight=shell_ui::TX_ROW_WEIGHT,
+          max_lines=1,
+          enter_sends=true,
+          label="Rename Pinned Tab",
+          colors_by=fn() {
+            let d = lg::is_dark_in(fw)
+            (shell_ui::shell_frame_ink(d), shell_ui::shell_frame_ink_secondary(d), lg::surface_in(fw).accent)
+          },
+          submitted=fn(_v : String) -> Unit { pin_rename_close(store, keep=true) |> ignore },
+        )
+        f.on_focused_key_first(fn(k : view::Key) -> Bool {
+          k.mods == 0 && k.code == ui::key_escape && pin_rename_close(store, keep=false)
+        }) |> ignore
+        // (gone from: the keys to the page, or a press elsewhere, which takes no keys in the sidebar)
+        fw.reacts(fn() { name.focused() }, fn(on : Bool) { if !on { pin_rename_close(store, keep=true) |> ignore } }, at_start=false)
+        fw.reacts(fn() { fw.window_downs() }, fn(_downs : Int) {
+          let (x, y) = fw.window_down_point()
+          let (l, t, w, h) = fw.placed_window_now()
+          if x < l || x > l + w || y < t || y > t + h { pin_rename_close(store, keep=true) |> ignore }
+        }, at_start=false)
+      })
+    },
+  }
+}

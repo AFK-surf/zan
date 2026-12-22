@@ -53,6 +53,7 @@ source_set("session_placement") {
     "//chrome/browser/ui/browser_window",
     "//components/sessions",
     "//content/public/browser",
+    "//url",
   ]
 }
 
