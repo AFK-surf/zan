@@ -528,7 +528,7 @@ def launch(exe, profile, lib, extension=None, *, search_base=None, profile_id=No
     endpoint = profile / "DevToolsActivePort"
     endpoint.unlink(missing_ok=True)
     args = [exe, "--user-data-dir=" + str(profile), "--remote-debugging-port=0",
-            "--lang=en-US", "--force-renderer-accessibility", "--no-first-run", "--no-default-browser-check",
+            "--lang=en-US", "--force-renderer-accessibility", "--no-first-run", "--zan-no-onboarding", "--no-default-browser-check",
             # Fit inside the 1024x768 macOS runner visible work area (~681-684px) so
             # AppKit does not clamp window height against Dock height fluctuations.
             "--window-size=1000,640"]

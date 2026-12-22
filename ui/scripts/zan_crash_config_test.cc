@@ -235,6 +235,7 @@ void TestPiiFiltering() {
   assert(!zan::IsSensitiveCrashSwitch("enable-features", "OverlayScrollbar"));
   assert(!zan::IsSensitiveCrashFlag("--enable-features=OverlayScrollbar"));
   assert(!zan::IsSensitiveCrashFlag("--no-first-run"));
+  assert(!zan::IsSensitiveCrashFlag("--zan-no-onboarding"));
 
   // Full flag wrapper
   assert(zan::IsSensitiveCrashFlag("https://secret.example.com/tok=123"));

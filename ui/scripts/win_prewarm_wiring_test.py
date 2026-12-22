@@ -275,6 +275,7 @@ static BrowserProcess* g_browser_process = nullptr;
 namespace base {{
 struct CommandLine {{
   bool no_first_run = false;
+  bool no_onboarding = false;
   bool force_first_run = false;
   static CommandLine* ForCurrentProcess() {{
     static CommandLine cmd;
@@ -282,6 +283,7 @@ struct CommandLine {{
   }}
   bool HasSwitch(const char* sw) const {{
     if (std::string(sw) == switches::kNoFirstRun) return no_first_run;
+    if (std::string(sw) == zan::kNoOnboardingSwitch) return no_onboarding;
     if (std::string(sw) == switches::kForceFirstRun) return force_first_run;
     return false;
   }}
@@ -548,14 +550,16 @@ int main() {{
     assert(v.refresh_toolbar_count_ == 1);
   }}
 
-  // 6. Windows deferred prewarm: activation before CompleteDeferredInvarInit()
+  // 6. Windows deferred prewarm + official launcher `--no-first-run` (without
+  //    `--zan-no-onboarding`): activation before CompleteDeferredInvarInit()
   //    must NOT prematurely lock auto_welcome_shown_; CompleteDeferredInvarInit()
   //    posts ShowWelcome asynchronously (never synchronously) once overlay_ +
   //    invar_sidebar_ are ready, then pops welcome and writes seen pref.
   {{
     BrowserProcess bp;
     g_browser_process = &bp;
-    base::CommandLine::ForCurrentProcess()->no_first_run = false;
+    base::CommandLine::ForCurrentProcess()->no_first_run = true;
+    base::CommandLine::ForCurrentProcess()->no_onboarding = false;
     base::CommandLine::ForCurrentProcess()->force_first_run = false;
     base::SequencedTaskRunner::GetCurrentDefault()->queue.clear();
     ZanShellView::auto_welcome_shown_ = false;
@@ -605,13 +609,15 @@ int main() {{
     g_browser_process = nullptr;
   }}
 
-  // 8. OTR, --no-first-run, and already-seen skip deferred auto-welcome.
+  // 8. OTR, --zan-no-onboarding, and already-seen skip deferred auto-welcome
+  //    without locking auto_welcome_shown_ or writing onboarding_seen.
   for (int mode = 0; mode < 3; ++mode) {{
     BrowserProcess bp;
     g_browser_process = &bp;
     base::SequencedTaskRunner::GetCurrentDefault()->queue.clear();
     ZanShellView::auto_welcome_shown_ = false;
-    base::CommandLine::ForCurrentProcess()->no_first_run = (mode == 1);
+    base::CommandLine::ForCurrentProcess()->no_first_run = true;
+    base::CommandLine::ForCurrentProcess()->no_onboarding = (mode == 1);
     base::CommandLine::ForCurrentProcess()->force_first_run = false;
     bp.prefs.onboarding_seen = (mode == 2);
 
@@ -625,7 +631,11 @@ int main() {{
     base::SequencedTaskRunner::GetCurrentDefault()->RunAll();
     assert(v.overlay_->show_welcome_calls == 0);
     assert(!ZanShellView::auto_welcome_shown_);
+    if (mode != 2) {{
+      assert(!bp.prefs.onboarding_seen);
+    }}
     base::CommandLine::ForCurrentProcess()->no_first_run = false;
+    base::CommandLine::ForCurrentProcess()->no_onboarding = false;
     g_browser_process = nullptr;
   }}
 

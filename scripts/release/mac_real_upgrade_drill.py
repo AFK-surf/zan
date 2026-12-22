@@ -439,6 +439,7 @@ def build_chromium_launch_args(app_path: Path, profile: Path, *, use_mock_keycha
         str(app_path / "Contents" / "MacOS" / "Chromium"),
         f"--user-data-dir={profile}",
         "--no-first-run",
+        "--zan-no-onboarding",
         "--no-default-browser-check",
     ]
     if use_mock_keychain:

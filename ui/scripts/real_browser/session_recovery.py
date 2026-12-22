@@ -222,7 +222,7 @@ def save_session(exe, profile, lib, server, until):
     # An existing user returning after a crash must skip first-run onboarding.
     (profile / "First Run").touch()
     mark_onboarding_seen(profile)
-    with native_launch(exe, profile, lib, "--no-first-run", urls[0]) as (proc, desktop):
+    with native_launch(exe, profile, lib, "--no-first-run", "--zan-no-onboarding", urls[0]) as (proc, desktop):
         until("first native fixture tab", lambda: desktop.find(TITLES["/first"]), proc, 30)
 
         def first_checkpoint():

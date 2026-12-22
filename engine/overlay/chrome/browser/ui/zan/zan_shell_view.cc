@@ -896,7 +896,7 @@ void ZanShellView::OnWidgetActivationChanged(views::Widget*, bool active) {
                         browser_->GetProfile()->IsOffTheRecord();
     if (ShouldAutoShowOnboarding(
             auto_welcome_shown_, is_otr,
-            cmd && cmd->HasSwitch(switches::kNoFirstRun),
+            cmd && cmd->HasSwitch(kNoOnboardingSwitch),
             cmd && cmd->HasSwitch(switches::kForceFirstRun), seen)) {
 #if BUILDFLAG(IS_WIN)
       if (deferred_invar_init_pending_) {
