@@ -2015,6 +2015,7 @@ class ZanOverlayWidget {
     return RunHideInternalWin(restore_member_focus, externally_hidden);
   }
   bool RunHideInternalWin(bool restore_member_focus, bool externally_hidden = false) {
+    base::WeakPtr<ZanOverlayWidget> weak_self = weak_factory_.GetWeakPtr();
     const auto revision = root_revision_;
 """
         + hide_internal_body

@@ -219,33 +219,96 @@ def build_cpp_source() -> str:
         "void ZanShellView::CompleteDeferredInvarInit() {\n",
         "#endif\n\nZanShellView::~ZanShellView()",
     )
+    welcome_and_activate = extract_slice(
+        SHELL_VIEW_CC,
+        "void ZanShellView::ShowWelcome(bool mark_seen) {\n",
+        "void ZanShellView::ResetSidebarObservation()",
+    )
     return f"""
 #include <cassert>
 #include <cstdint>
+#include <functional>
 #include <iostream>
 #include <memory>
 #include <string>
+#include <vector>
 
+#include "chrome/browser/ui/zan/zan_onboarding_policy.h"
 #include "chrome/browser/ui/zan/zan_win_prewarm_policy.h"
 
-#define BUILDFLAG(x) 1
+#define BUILDFLAG_INTERNAL_IS_WIN() (1)
+#define BUILDFLAG_INTERNAL_IS_MAC() (0)
+#define BUILDFLAG_INTERNAL_IS_ANDROID() (0)
+#define BUILDFLAG_INTERNAL_IS_CHROMEOS() (0)
+#define BUILDFLAG(x) BUILDFLAG_INTERNAL_##x()
+#define FROM_HERE 0
+
+namespace switches {{
+inline constexpr char kNoFirstRun[] = "no-first-run";
+inline constexpr char kForceFirstRun[] = "force-first-run";
+}}  // namespace switches
 
 namespace gfx {{
 struct Size {{}};
 }}  // namespace gfx
 
+struct PrefService {{
+  bool has_onboarding_pref = true;
+  bool onboarding_seen = false;
+  int set_seen_calls = 0;
+  bool FindPreference(const char* name) const {{
+    return has_onboarding_pref && std::string(name) == zan::kOnboardingSeenPref;
+  }}
+  bool GetBoolean(const char*) const {{ return onboarding_seen; }}
+  void SetBoolean(const char*, bool v) {{
+    onboarding_seen = v;
+    ++set_seen_calls;
+  }}
+}};
+
+struct BrowserProcess {{
+  PrefService prefs;
+  PrefService* local_state() {{ return &prefs; }}
+}};
+static BrowserProcess* g_browser_process = nullptr;
+
 namespace base {{
 struct CommandLine {{
+  bool no_first_run = false;
+  bool force_first_run = false;
   static CommandLine* ForCurrentProcess() {{
     static CommandLine cmd;
     return &cmd;
   }}
-  bool HasSwitch(const char*) const {{ return false; }}
+  bool HasSwitch(const char* sw) const {{
+    if (std::string(sw) == switches::kNoFirstRun) return no_first_run;
+    if (std::string(sw) == switches::kForceFirstRun) return force_first_run;
+    return false;
+  }}
 }};
 template <class Fn, class Obj>
 int BindRepeating(Fn, Obj) {{
   return 0;
 }}
+template <class Fn, class Obj, class Arg>
+std::function<void()> BindOnce(Fn fn, Obj obj, Arg arg) {{
+  return [fn, obj, arg]() {{
+    if (obj) (obj->*fn)(arg);
+  }};
+}}
+struct SequencedTaskRunner {{
+  std::vector<std::function<void()>> queue;
+  static SequencedTaskRunner* GetCurrentDefault() {{
+    static SequencedTaskRunner runner;
+    return &runner;
+  }}
+  void PostTask(int, std::function<void()> cb) {{ queue.push_back(std::move(cb)); }}
+  void RunAll() {{
+    auto tasks = std::move(queue);
+    queue.clear();
+    for (auto& task : tasks) task();
+  }}
+}};
 }}  // namespace base
 
 namespace views {{
@@ -289,7 +352,32 @@ struct MockSidebar {{
 }};
 
 struct MockOverlay {{
-  void SetInvarSidebar(MockSidebar*) {{}}
+  MockSidebar* sidebar = nullptr;
+  bool show_welcome_result = true;
+  bool showing = false;
+  int show_welcome_calls = 0;
+  void SetInvarSidebar(MockSidebar* s) {{ sidebar = s; }}
+  bool IsShowing() const {{ return showing; }}
+  bool ShowWelcome() {{
+    ++show_welcome_calls;
+    if (!sidebar) return false;
+    if (show_welcome_result) showing = true;
+    return show_welcome_result;
+  }}
+}};
+
+struct MockProfile {{
+  bool otr = false;
+  bool IsOffTheRecord() const {{ return otr; }}
+}};
+
+struct MockBrowser {{
+  MockProfile profile;
+  MockProfile* GetProfile() {{ return &profile; }}
+}};
+
+struct MockContentWindowDrag {{
+  void ResetDragState() {{}}
 }};
 
 struct MockObserver {{
@@ -301,27 +389,33 @@ struct MockTextureView {{
   void SetBlurCallback(int) {{}}
 }};
 
+struct ZanShellView;
 struct MockWeakFactory {{
-  int GetWeakPtr() {{ return 0; }}
+  ZanShellView* owner = nullptr;
+  ZanShellView* GetWeakPtr() {{ return owner; }}
 }};
 
 struct ZanWinTextureProbeHost {{
   explicit ZanWinTextureProbeHost(views::Widget*) {{}}
 }};
 
-static void UnregisterShortcutHandler(int, int) {{}}
-static void UnregisterToastHandler(int, int) {{}}
-static void SetTopToolbarVisible(int, bool) {{}}
+static void UnregisterShortcutHandler(MockBrowser*, int) {{}}
+static void UnregisterToastHandler(MockBrowser*, int) {{}}
+static void SetTopToolbarVisible(MockBrowser*, bool) {{}}
 static bool IsWinTextureProbeEnabled() {{ return false; }}
 
 struct ZanShellView : views::View {{
   bool deferred_invar_init_pending_ = false;
+  bool pending_auto_welcome_ = false;
+  bool welcome_considered_ = false;
+  inline static bool auto_welcome_shown_ = false;
   bool needs_fallback_toolbar_ = false;
-  int browser_ = 1;
+  MockBrowser browser_obj_;
+  MockBrowser* browser_ = &browser_obj_;
   int shortcut_token_ = 1;
   int toast_handler_token_ = 1;
   int multi_contents_view_ = 0;
-  int content_window_drag_ = 0;
+  std::unique_ptr<MockContentWindowDrag> content_window_drag_;
   int flyout_top_corner_radius_dip_ = 0;
   int flyout_bottom_corner_radius_dip_ = 0;
   int refresh_toolbar_count_ = 0;
@@ -329,7 +423,7 @@ struct ZanShellView : views::View {{
   gfx::Size last_root_view_size_;
   MockObserver widget_observation_;
   MockObserver root_view_observation_;
-  MockWeakFactory weak_factory_;
+  MockWeakFactory weak_factory_{{this}};
   MockTextureView* invar_texture_view_ = nullptr;
   std::unique_ptr<MockOverlay> overlay_ = std::make_unique<MockOverlay>();
   std::unique_ptr<MockSidebar> invar_sidebar_;
@@ -340,8 +434,9 @@ struct ZanShellView : views::View {{
 
   views::Widget* GetWidget() {{ return attached_widget_ ? &widget_ : nullptr; }}
   void DismissSidebarTransientPopovers() {{}}
-  int CreateContentWindowDragController(ZanShellView*, int, views::Widget*, int) {{
-    return 1;
+  std::unique_ptr<MockContentWindowDrag> CreateContentWindowDragController(
+      ZanShellView*, MockBrowser*, views::Widget*, int) {{
+    return std::make_unique<MockContentWindowDrag>();
   }}
   void InitInvarSidebar() {{
     if (invar_sidebar_) {{
@@ -350,20 +445,26 @@ struct ZanShellView : views::View {{
     init_sidebar_count_++;
     ZanInvarLoader::Get()->ready = true;
     invar_sidebar_ = std::make_unique<MockSidebar>();
+    if (overlay_) {{
+      overlay_->SetInvarSidebar(invar_sidebar_.get());
+    }}
   }}
   void SyncInsets() {{}}
   void ScheduleThemeBoundsNotification() {{}}
   void SyncWinFlyoutTextureHost() {{}}
-  void RefreshTopToolbar(int) {{ refresh_toolbar_count_++; }}
+  void RefreshTopToolbar(MockBrowser*) {{ refresh_toolbar_count_++; }}
 
   void AddedToWidget();
   void AttachSidebarToWidget();
   void CompleteDeferredInvarInit();
+  void ShowWelcome(bool mark_seen = false);
+  void OnWidgetActivationChanged(views::Widget* widget, bool active);
 }};
 
 {observe_fn}
 {added_and_attach}
 {complete_fn}
+{welcome_and_activate}
 
 }}  // namespace zan
 
@@ -445,6 +546,163 @@ int main() {{
     assert(v.invar_sidebar_->attached_count == 1);
     assert(v.heartbeat_ != nullptr);
     assert(v.refresh_toolbar_count_ == 1);
+  }}
+
+  // 6. Windows deferred prewarm: activation before CompleteDeferredInvarInit()
+  //    must NOT prematurely lock auto_welcome_shown_; CompleteDeferredInvarInit()
+  //    posts ShowWelcome asynchronously (never synchronously) once overlay_ +
+  //    invar_sidebar_ are ready, then pops welcome and writes seen pref.
+  {{
+    BrowserProcess bp;
+    g_browser_process = &bp;
+    base::CommandLine::ForCurrentProcess()->no_first_run = false;
+    base::CommandLine::ForCurrentProcess()->force_first_run = false;
+    base::SequencedTaskRunner::GetCurrentDefault()->queue.clear();
+    ZanShellView::auto_welcome_shown_ = false;
+    ZanInvarLoader::Get()->ready = false;
+
+    ZanShellView v;
+    v.deferred_invar_init_pending_ = true;
+    v.AddedToWidget();
+    v.OnWidgetActivationChanged(&v.widget_, /*active=*/true);
+    assert(v.pending_auto_welcome_);
+    assert(!ZanShellView::auto_welcome_shown_);
+    assert(!bp.prefs.onboarding_seen);
+    assert(v.overlay_->show_welcome_calls == 0);
+
+    v.CompleteDeferredInvarInit();
+    assert(!v.pending_auto_welcome_);
+    // Must be posted asynchronously so synchronous callers cannot hit UAF.
+    assert(v.overlay_->show_welcome_calls == 0);
+    assert(base::SequencedTaskRunner::GetCurrentDefault()->queue.size() == 1);
+    base::SequencedTaskRunner::GetCurrentDefault()->RunAll();
+    assert(v.overlay_->show_welcome_calls == 1);
+    assert(ZanShellView::auto_welcome_shown_);
+    assert(bp.prefs.onboarding_seen);
+    assert(bp.prefs.set_seen_calls == 1);
+    g_browser_process = nullptr;
+  }}
+
+  // 7. If overlay_->ShowWelcome() returns false, auto_welcome_shown_ and
+  //    onboarding_seen remain false (not prematurely locked).
+  {{
+    BrowserProcess bp;
+    g_browser_process = &bp;
+    base::SequencedTaskRunner::GetCurrentDefault()->queue.clear();
+    ZanShellView::auto_welcome_shown_ = false;
+    ZanInvarLoader::Get()->ready = false;
+
+    ZanShellView v;
+    v.deferred_invar_init_pending_ = true;
+    v.overlay_->show_welcome_result = false;
+    v.AddedToWidget();
+    v.OnWidgetActivationChanged(&v.widget_, /*active=*/true);
+    v.CompleteDeferredInvarInit();
+    base::SequencedTaskRunner::GetCurrentDefault()->RunAll();
+    assert(v.overlay_->show_welcome_calls == 1);
+    assert(!ZanShellView::auto_welcome_shown_);
+    assert(!bp.prefs.onboarding_seen);
+    g_browser_process = nullptr;
+  }}
+
+  // 8. OTR, --no-first-run, and already-seen skip deferred auto-welcome.
+  for (int mode = 0; mode < 3; ++mode) {{
+    BrowserProcess bp;
+    g_browser_process = &bp;
+    base::SequencedTaskRunner::GetCurrentDefault()->queue.clear();
+    ZanShellView::auto_welcome_shown_ = false;
+    base::CommandLine::ForCurrentProcess()->no_first_run = (mode == 1);
+    base::CommandLine::ForCurrentProcess()->force_first_run = false;
+    bp.prefs.onboarding_seen = (mode == 2);
+
+    ZanShellView v;
+    v.deferred_invar_init_pending_ = true;
+    v.browser_obj_.profile.otr = (mode == 0);
+    v.AddedToWidget();
+    v.OnWidgetActivationChanged(&v.widget_, /*active=*/true);
+    assert(!v.pending_auto_welcome_);
+    v.CompleteDeferredInvarInit();
+    base::SequencedTaskRunner::GetCurrentDefault()->RunAll();
+    assert(v.overlay_->show_welcome_calls == 0);
+    assert(!ZanShellView::auto_welcome_shown_);
+    base::CommandLine::ForCurrentProcess()->no_first_run = false;
+    g_browser_process = nullptr;
+  }}
+
+  // 9. Deferred window closed before CompleteDeferredInvarInit() does not show
+  //    welcome or lock auto_welcome_shown_.
+  {{
+    BrowserProcess bp;
+    g_browser_process = &bp;
+    base::SequencedTaskRunner::GetCurrentDefault()->queue.clear();
+    ZanShellView::auto_welcome_shown_ = false;
+    ZanShellView v;
+    v.deferred_invar_init_pending_ = true;
+    v.AddedToWidget();
+    v.OnWidgetActivationChanged(&v.widget_, /*active=*/true);
+    assert(v.pending_auto_welcome_);
+    v.attached_widget_ = false;
+    v.CompleteDeferredInvarInit();
+    base::SequencedTaskRunner::GetCurrentDefault()->RunAll();
+    assert(!v.pending_auto_welcome_);
+    assert(v.overlay_->show_welcome_calls == 0);
+    assert(!ZanShellView::auto_welcome_shown_);
+    assert(!bp.prefs.onboarding_seen);
+    g_browser_process = nullptr;
+  }}
+
+  // 10. Command/shortcut forcing CompleteDeferredInvarInit() early and opening
+  //     another overlay before the posted ShowWelcome runs: posted auto-welcome
+  //     yields instead of clobbering the active overlay or locking seen.
+  {{
+    BrowserProcess bp;
+    g_browser_process = &bp;
+    base::SequencedTaskRunner::GetCurrentDefault()->queue.clear();
+    ZanShellView::auto_welcome_shown_ = false;
+    ZanShellView v;
+    v.deferred_invar_init_pending_ = true;
+    v.AddedToWidget();
+    v.OnWidgetActivationChanged(&v.widget_, /*active=*/true);
+    v.CompleteDeferredInvarInit();
+    assert(v.overlay_->show_welcome_calls == 0);
+    // Caller synchronously opens e.g. Cmd+L / Settings overlay right after:
+    v.overlay_->showing = true;
+    base::SequencedTaskRunner::GetCurrentDefault()->RunAll();
+    assert(v.overlay_->show_welcome_calls == 0);
+    assert(!ZanShellView::auto_welcome_shown_);
+    assert(!bp.prefs.onboarding_seen);
+    g_browser_process = nullptr;
+  }}
+
+  // 11. Two windows activate sequentially: first window's ShowWelcome fails
+  //     without locking auto_welcome_shown_; second window succeeds and writes
+  //     onboarding_seen.
+  {{
+    BrowserProcess bp;
+    g_browser_process = &bp;
+    base::SequencedTaskRunner::GetCurrentDefault()->queue.clear();
+    ZanShellView::auto_welcome_shown_ = false;
+
+    ZanShellView w1;
+    w1.InitInvarSidebar();
+    w1.AddedToWidget();
+    w1.overlay_->show_welcome_result = false;
+    w1.OnWidgetActivationChanged(&w1.widget_, /*active=*/true);
+    base::SequencedTaskRunner::GetCurrentDefault()->RunAll();
+    assert(w1.overlay_->show_welcome_calls == 1);
+    assert(!ZanShellView::auto_welcome_shown_);
+    assert(!bp.prefs.onboarding_seen);
+
+    ZanShellView w2;
+    w2.InitInvarSidebar();
+    w2.AddedToWidget();
+    w2.OnWidgetActivationChanged(&w2.widget_, /*active=*/true);
+    base::SequencedTaskRunner::GetCurrentDefault()->RunAll();
+    assert(w2.overlay_->show_welcome_calls == 1);
+    assert(ZanShellView::auto_welcome_shown_);
+    assert(bp.prefs.onboarding_seen);
+    assert(bp.prefs.set_seen_calls == 1);
+    g_browser_process = nullptr;
   }}
 
   std::cout << "WIN_PREWARM_WIRING_TEST_OK\\n";

@@ -187,10 +187,41 @@ def address(server, route):
     return f"127.0.0.1:{server.server_address[1]}{route}"
 
 
+def mark_onboarding_seen(profile, *, retries=10, sleep=time.sleep):
+    """Seed Local State so a returning user skips first-run onboarding."""
+    path = profile / "Local State"
+    raw = None
+    for attempt in range(retries):
+        try:
+            raw = path.read_text(encoding="utf8")
+            break
+        except FileNotFoundError:
+            raw = None
+            break
+        except PermissionError as error:
+            retryable = (
+                sys.platform == "win32"
+                and getattr(error, "winerror", None) in (None, 5, 32, 33)
+            )
+            if not retryable or attempt + 1 == retries:
+                raise
+            sleep(0.05 * (attempt + 1))
+    data = json.loads(raw) if raw else {}
+    if not isinstance(data, dict):
+        data = {}
+    zan = data.get("zan")
+    if not isinstance(zan, dict):
+        zan = {}
+        data["zan"] = zan
+    zan["onboarding_seen"] = True
+    path.write_text(json.dumps(data), encoding="utf8")
+
+
 def save_session(exe, profile, lib, server, until):
     urls = ["http://" + address(server, route) for route in TITLES]
     # An existing user returning after a crash must skip first-run onboarding.
     (profile / "First Run").touch()
+    mark_onboarding_seen(profile)
     with native_launch(exe, profile, lib, "--no-first-run", urls[0]) as (proc, desktop):
         until("first native fixture tab", lambda: desktop.find(TITLES["/first"]), proc, 30)
 
@@ -302,6 +333,7 @@ def recovery_failure(profile, server, before, buttons, windows):
 
 
 def native_restart(exe, profile, lib, server, until):
+    mark_onboarding_seen(profile)
     with server.lock:
         before = server.hits.copy()
     with native_launch(exe, profile, lib) as (proc, desktop):

@@ -1026,10 +1026,25 @@ bool ZanOverlayWidget::ShowFromHost(const std::string& intent,
 }
 
 bool ZanOverlayWidget::ShowWelcome() {
+  base::WeakPtr<ZanOverlayWidget> weak_self = weak_factory_.GetWeakPtr();
   views::Widget* browser_widget = GetBrowserWidget();
   if (!browser_widget)
     return false;
+  const uint64_t pre_end_revision = root_revision_;
   EndStage();
+  if (!weak_self || root_revision_ != pre_end_revision)
+    return false;
+  if (popup_owner_.generation != 0) {
+    const uint64_t pre_popup_revision = root_revision_;
+    DismissPopup();
+    if (!weak_self || root_revision_ != pre_popup_revision + 1 ||
+        popup_owner_.generation != 0) {
+      return false;
+    }
+  }
+  browser_widget = GetBrowserWidget();
+  if (!browser_widget)
+    return false;
   base::DictValue request;
   request.Set("kind", "cmdk");
   request.Set("intent", "welcome");
@@ -1051,18 +1066,26 @@ bool ZanOverlayWidget::ShowWelcome() {
     stage_ = true;
   }
 #endif
+  const uint64_t pre_revision = root_revision_;
+  const uint64_t expected_revision = pre_revision + 1;
   if (!Show(std::move(request))) {
-    stage_ = false;
+    if (!weak_self)
+      return false;
+    if (root_revision_ == pre_revision || root_revision_ == expected_revision)
+      stage_ = false;
     return false;
   }
+  if (!weak_self || root_revision_ != expected_revision)
+    return false;
   if (stage_) {
-    SetWindowUnseenPlatform(browser_widget, true);
+    if (views::Widget* current_browser_widget = GetBrowserWidget())
+      SetWindowUnseenPlatform(current_browser_widget, true);
     // Over every other window, the menu bar and the Dock, and over the
     // desktop's warp under it.
     if (widget_)
       widget_->SetZOrderLevel(ui::ZOrderLevel::kSecuritySurface);
     stage_timer_.Start(FROM_HERE, kStageLimit, this,
-                       &ZanOverlayWidget::EndStage);
+                       &ZanOverlayWidget::OnStageTimeout);
   }
   return true;
 }
@@ -1112,6 +1135,17 @@ void ZanOverlayWidget::EndStage() {
   SyncBounds();
 }
 
+void ZanOverlayWidget::OnStageTimeout() {
+  if (!stage_)
+    return;
+  base::WeakPtr<ZanOverlayWidget> weak_self = weak_factory_.GetWeakPtr();
+  const uint64_t stage_revision = root_revision_;
+  if (HideHostIntent("welcome"))
+    return;
+  if (weak_self && stage_ && root_revision_ == stage_revision)
+    EndStage();
+}
+
 bool ZanOverlayWidget::HideHostIntent(const std::string& intent) {
   const std::string* shown = last_overlay_request_.FindString("intent");
   return IsShowing() && shown && *shown == intent && Hide();
@@ -1129,12 +1163,14 @@ bool ZanOverlayWidget::Hide() {
 
 bool ZanOverlayWidget::HideInternal(bool restore_member_focus,
                                     bool externally_hidden) {
-  EndStage();
+  base::WeakPtr<ZanOverlayWidget> weak_self = weak_factory_.GetWeakPtr();
   const auto revision = root_revision_;
+  EndStage();
+  if (!weak_self || root_revision_ != revision)
+    return false;
   const bool showing = IsShowing();
   if (!showing && (!externally_hidden || !widget_))
     return false;
-  base::WeakPtr<ZanOverlayWidget> weak_self = weak_factory_.GetWeakPtr();
 #if BUILDFLAG(IS_WIN)
   bool overlay_owned_focus = widget_->IsActive();
   HWND overlay_hwnd = views::HWNDForWidget(widget_.get());
