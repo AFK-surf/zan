@@ -40,6 +40,8 @@
 #include "chrome/browser/ui/zan/zan_remote_gpu_mac.h"
 #include "ui/compositor/layer.h"
 #elif BUILDFLAG(IS_WIN)
+#include "chrome/browser/ui/zan/zan_overlay_widget.h"
+#include "chrome/browser/ui/zan/zan_remote_gpu_win.h"
 #include "chrome/browser/ui/zan/zan_vsync_pump.h"
 #endif
 
@@ -121,7 +123,7 @@ class ZanInvarSplitHeader final : public views::View {
                                       0, 0, false, false, false, 0, kSplitHeaderHeight);
     if (!weak) return;
     SetTopCorners(top_radii_);
-#if BUILDFLAG(IS_MAC)
+#if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)
     SyncRemoteLayer(loader_, surface_, host_, 0);
 #endif
     Push();
@@ -138,7 +140,7 @@ class ZanInvarSplitHeader final : public views::View {
   uint64_t Key() const { return reinterpret_cast<uint64_t>(this); }
 
   bool Mount() {
-#if BUILDFLAG(IS_MAC)
+#if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)
     loader_ = ZanInvarLoader::ForSurface(kKind);
 #else
     loader_ = ZanInvarLoader::Get();
@@ -151,7 +153,7 @@ class ZanInvarSplitHeader final : public views::View {
       return loader_->attach_ex()(kKind, sizeof(kKind) - 1, /*clear_bg=*/1, 0, &kHost, this);
     };
     int id = attach();
-#if BUILDFLAG(IS_MAC)
+#if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)
     const bool remote = loader_ == ZanInvarLoader::RemoteIfLoaded();
     while (id <= 0 && remote && ZanOverlayWidget::ReclaimHiddenFor(loader_)) id = attach();
 #endif
@@ -180,7 +182,8 @@ class ZanInvarSplitHeader final : public views::View {
     last_.clear();
 #if BUILDFLAG(IS_WIN)
     ZanWinVsyncPump::Get()->UnregisterSurface(Key());
-#elif BUILDFLAG(IS_MAC)
+#endif
+#if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)
     SyncRemoteLayer(loader_, id, nullptr, 0);
 #endif
     auto* owner = loader_.get();

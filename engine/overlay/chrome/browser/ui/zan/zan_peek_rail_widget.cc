@@ -21,6 +21,8 @@
 #include "ui/views/widget/widget.h"
 #if BUILDFLAG(IS_MAC)
 #include "chrome/browser/ui/zan/zan_remote_gpu_mac.h"
+#elif BUILDFLAG(IS_WIN)
+#include "chrome/browser/ui/zan/zan_remote_gpu_win.h"
 #endif
 #if BUILDFLAG(IS_WIN)
 #include "chrome/browser/ui/zan/zan_vsync_pump.h"
@@ -33,7 +35,7 @@ namespace {
 constexpr char kKind[] = "peek_rail";
 
 ZanInvarLoader* RailLoader() {
-#if BUILDFLAG(IS_MAC)
+#if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)
   return ZanInvarLoader::ForSurface("peek_rail");
 #else
   return ZanInvarLoader::Get();
@@ -41,7 +43,7 @@ ZanInvarLoader* RailLoader() {
 }
 
 bool IsRemoteRail(ZanInvarLoader* loader) {
-#if BUILDFLAG(IS_MAC)
+#if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)
   return loader == ZanInvarLoader::RemoteIfLoaded();
 #else
   return false;
@@ -199,7 +201,7 @@ bool ZanPeekRailWidget::remote() const {
 }
 
 bool ZanPeekRailWidget::remote_presented() const {
-#if BUILDFLAG(IS_MAC)
+#if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)
   return watching_ && drawing() &&
          RemoteLayerPresented(RailLoader(), surface_id_);
 #else
@@ -223,7 +225,7 @@ void ZanPeekRailWidget::SetBoundsInScreen(const gfx::Rect& bounds) {
   if (!drawing()) {
     return;
   }
-#if BUILDFLAG(IS_MAC)
+#if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)
   if (remote()) {
     widget_->LayoutRootViewIfNecessary();
     SyncRemoteLayer(RailLoader(), surface_id_, host_, 0);
@@ -269,7 +271,7 @@ void ZanPeekRailWidget::Push(base::DictValue state, bool shown) {
     loader->push_snapshot()(surface_id_, payload->data(),
                             static_cast<uint32_t>(payload->size()));
   }
-#if BUILDFLAG(IS_MAC)
+#if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)
   if (IsRemoteRail(loader)) {
     if (!shown || !payload) {
       Cancel();
@@ -298,7 +300,7 @@ void ZanPeekRailWidget::Push(base::DictValue state, bool shown) {
 }
 
 void ZanPeekRailWidget::Cancel() {
-#if BUILDFLAG(IS_MAC)
+#if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)
   if (watching_) {
     watching_ = false;
     if (lease_.Owns(reinterpret_cast<uintptr_t>(ViewOfId())))
@@ -328,7 +330,7 @@ void ZanPeekRailWidget::EndLease() {
   const bool mounted = PeekRailViewMountedPlatform(host_, nv);
   switch (lease_.EndLease(reinterpret_cast<uintptr_t>(nv), mounted)) {
     case PeekRailLease::End::kDetach:
-#if BUILDFLAG(IS_MAC)
+#if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)
       SyncRemoteLayer(RailLoader(), surface_id_, nullptr, 0);
 #endif
       UnmountPeekRailViewPlatform(host_, nv);

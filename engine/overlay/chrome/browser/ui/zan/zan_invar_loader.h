@@ -27,7 +27,7 @@ namespace zan {
 class ZanInvarLoader {
  public:
   static ZanInvarLoader* Get();
-#if BUILDFLAG(IS_MAC)
+#if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)
   static ZanInvarLoader* ForSurface(std::string_view kind);
   static ZanInvarLoader* ForSidebar() { return ForSurface("sidebar"); }
   static ZanInvarLoader* RemoteIfLoaded();

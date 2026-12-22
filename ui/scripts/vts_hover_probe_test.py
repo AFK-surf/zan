@@ -1661,6 +1661,13 @@ struct Renderer {
 };
 
 namespace zan {
+inline bool IsWinRemoteNativeHandle(const void*) { return false; }
+inline int32_t WinRemoteSurfaceIdFromHandle(const void*) { return 0; }
+inline bool AttachWinRemoteSurfaceView(views::NativeViewHost*, int32_t, bool) { return false; }
+inline void SyncWinRemoteSurfaceBounds(views::NativeViewHost*, int32_t) {}
+inline void DetachWinRemoteSurfaceView(views::NativeViewHost*, int32_t) {}
+inline void SetWinRemoteBlurCallback(int32_t, base::RepeatingClosure) {}
+inline void SetWinRemotePopupShortcutTarget(int32_t, base::RepeatingCallback<void*()>) {}
 void NotifyMemberWindowRaisedPlatform(void* host_hwnd_ptr);
 namespace {
 ''' + rgn_part + '\n' + pos_part + '\n' + detach_part + r'''
@@ -2175,6 +2182,14 @@ LRESULT DefSubclassProc(HWND h, UINT msg, WPARAM, LPARAM) {
 }
 
 namespace zan {
+inline bool IsWinRemoteNativeHandle(const void*) { return false; }
+inline int32_t WinRemoteSurfaceIdFromHandle(const void*) { return 0; }
+inline void SetWinRemoteBlurCallback(int32_t, base::RepeatingClosure) {}
+inline void SetWinRemotePopupShortcutTarget(int32_t, base::RepeatingCallback<void*()>) {}
+inline bool WinRemotePointerStartedInSidebar(int32_t, bool) { return false; }
+inline void WinRemoteNotePopupPointerRequest(int32_t) {}
+inline void WinRemoteFinishPopupPointer(int32_t) {}
+inline void WinRemoteResetPopupPointer(int32_t) {}
 bool held_sidebar_focus=false;
 bool InvarNativeViewHasFocusPlatform(void*) { return held_sidebar_focus; }
 ''' + body + focus + r'''
@@ -3797,6 +3812,15 @@ BOOL SetWindowPos(HWND h, HWND after, int x, int y, int w, int ht, UINT flags) {
 }
 
 namespace zan {
+inline bool IsWinRemoteNativeHandle(const void*) { return false; }
+inline int32_t WinRemoteSurfaceIdFromHandle(const void*) { return 0; }
+inline bool AttachWinRemoteSurfaceView(views::NativeViewHost*, int32_t, bool) { return false; }
+inline void SyncWinRemoteSurfaceBounds(views::NativeViewHost*, int32_t) {}
+inline void DetachWinRemoteSurfaceView(views::NativeViewHost*, int32_t) {}
+inline void SetWinRemoteBlurCallback(int32_t, base::RepeatingClosure) {}
+inline void SetWinRemotePopupShortcutTarget(int32_t, base::RepeatingCallback<void*()>) {}
+inline bool IsWinRemoteSurfaceVisible(views::NativeViewHost*, int32_t) { return false; }
+inline void SyncRemoteLayer(auto...) {}
 struct WinFlyoutPresentProbeState {
   bool host_drawn_and_non_empty = false;
   bool parent_visible_and_not_iconic = false;
@@ -3853,6 +3877,8 @@ struct ZanInvarLoader {
   std::function<void(int32_t, int32_t, int32_t, int32_t, int32_t)> on_set_bounds;
 
   static ZanInvarLoader* ForSidebar() { return Get(); }
+  static ZanInvarLoader* ForSurface(const char*) { return Get(); }
+  static ZanInvarLoader* RemoteIfLoaded() { return nullptr; }
   static ZanInvarLoader* Get() { static ZanInvarLoader l; return &l; }
   bool is_loaded() const { return loaded; }
   bool EnsureLoaded() const { return loaded; }

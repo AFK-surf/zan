@@ -1852,6 +1852,10 @@ struct ZanWinVsyncPump {
   void UnregisterSurface(uint64_t key) { unregistered_keys.push_back(key); }
 };
 
+inline void PrepareRemoteLayer(auto...) {}
+inline void SyncRemoteLayer(auto...) {}
+inline void ParkRemoteLayer(auto...) {}
+
 struct ZanInvarLoader {
   bool loaded = true;
   bool has_tick = true;
@@ -1863,6 +1867,8 @@ struct ZanInvarLoader {
     static ZanInvarLoader l;
     return &l;
   }
+  static ZanInvarLoader* ForSurface(const char*) { return Get(); }
+  static ZanInvarLoader* RemoteIfLoaded() { return nullptr; }
   bool is_loaded() const { return loaded; }
   static void* NativeViewFn(int32_t id) { return id > 0 ? g_fake_child_nv : nullptr; }
   static void InvokeReplyFn(int32_t, uint64_t, int32_t ok, const char*, uint32_t) {
@@ -2957,6 +2963,10 @@ struct Sidebar {
 struct Timer { void Stop() {} };
 struct Observation { void RemoveObservation(views::Widget*) {} };
 static Sidebar* g_sidebar_for_order = nullptr;
+inline void PrepareRemoteLayer(auto...) {}
+inline void SyncRemoteLayer(auto...) {}
+inline void ParkRemoteLayer(auto...) {}
+
 struct ZanInvarLoader {
   static ZanInvarLoader* Get() { static ZanInvarLoader self; return &self; }
   bool is_loaded() { return true; }

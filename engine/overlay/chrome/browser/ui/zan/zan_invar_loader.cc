@@ -93,6 +93,9 @@ void ShutdownWinInvarPrewarm() {
 }
 
 void ZanInvarLoader::StartWinPrewarmIfEligible() {
+  if (IsWinRemoteGpuExplicitlyEnabled()) {
+    return;
+  }
   const base::CommandLine* cmd = base::CommandLine::ForCurrentProcess();
   if (!cmd) {
     return;

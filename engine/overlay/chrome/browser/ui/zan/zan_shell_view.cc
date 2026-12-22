@@ -112,7 +112,9 @@ ZanShellView::ZanShellView(
 
   invar_host_ = AddChildView(std::make_unique<views::NativeViewHost>());
 #if BUILDFLAG(IS_WIN)
-  if (IsWinTextureEmbedEnabled()) {
+  const bool use_remote_sidebar =
+      ZanInvarLoader::ForSidebar() == ZanInvarLoader::RemoteIfLoaded();
+  if (!use_remote_sidebar && IsWinTextureEmbedEnabled()) {
     invar_texture_view_ =
         AddChildView(std::make_unique<ZanInvarTextureViewWin>("sidebar"));
     invar_texture_view_->SetVisible(false);
@@ -512,7 +514,8 @@ bool ZanShellView::OnWinFlyoutTextureUnhandledKey(uint32_t key_code,
 }
 
 void ZanShellView::SyncWinFlyoutTextureHost(ShadowFrameView* shadow) {
-  if (!invar_texture_view_) {
+  if (!invar_texture_view_ ||
+      ZanInvarLoader::ForSidebar() == ZanInvarLoader::RemoteIfLoaded()) {
     return;
   }
   const gfx::Rect content_bounds = GetContentsBounds();

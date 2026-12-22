@@ -32,6 +32,8 @@
 #include "ui/views/widget/widget.h"
 #if BUILDFLAG(IS_MAC)
 #include "chrome/browser/ui/zan/zan_remote_gpu_mac.h"
+#elif BUILDFLAG(IS_WIN)
+#include "chrome/browser/ui/zan/zan_remote_gpu_win.h"
 #endif
 
 namespace zan {
@@ -165,7 +167,7 @@ void ZanToastWidget::DetachInvarSurface() {
     void* nv = (invar_surface_id_ > 0 && loader->is_loaded())
                    ? loader->native_view()(invar_surface_id_)
                    : nullptr;
-#if BUILDFLAG(IS_MAC)
+#if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)
     if (nv) {
       SyncRemoteLayer(loader, invar_surface_id_, nullptr, 0);
     }
@@ -250,7 +252,7 @@ bool ZanToastWidget::Show(views::Widget* anchor_widget,
   if (!IsInvarUiEnabled()) {
     return false;
   }
-#if BUILDFLAG(IS_MAC)
+#if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)
   auto* loader = ZanInvarLoader::ForSurface("toast");
 #else
   auto* loader = ZanInvarLoader::Get();
@@ -306,7 +308,7 @@ bool ZanToastWidget::Show(views::Widget* anchor_widget,
     owner_ = loader;
     constexpr char kKind[] = "toast";
     const auto& vtable = GetToastInvarVtable(&ZanToastWidget::OnInvokeJsonThunk);
-#if BUILDFLAG(IS_MAC)
+#if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)
     if (loader == ZanInvarLoader::RemoteIfLoaded()) {
       const int flags = ZAN_INVAR_EMBED_NON_ACTIVATING |
                         (want_accept_events ? 0 : ZAN_INVAR_EMBED_CLICK_THROUGH);
@@ -361,7 +363,7 @@ bool ZanToastWidget::Show(views::Widget* anchor_widget,
     void* nv = loader->native_view()(invar_surface_id_);
     if (nv) {
       SyncInvarNativeViewBoundsPlatform(invar_host_, nv);
-#if BUILDFLAG(IS_MAC)
+#if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)
       if (loader == ZanInvarLoader::RemoteIfLoaded()) {
         widget_->LayoutRootViewIfNecessary();
         SyncRemoteLayer(loader, invar_surface_id_, invar_host_, 0);
@@ -502,7 +504,7 @@ bool ZanToastWidget::Reposition() {
     return false;
   }
   widget_->SetBounds(gfx::Rect(b.widget_x, b.widget_y, b.widget_w, b.widget_h));
-#if BUILDFLAG(IS_MAC)
+#if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)
   if (widget_->IsVisible() && owner_ == ZanInvarLoader::RemoteIfLoaded()) {
     widget_->LayoutRootViewIfNecessary();
     SyncRemoteLayer(owner_, invar_surface_id_, invar_host_, 0);

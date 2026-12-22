@@ -57,7 +57,7 @@ struct FaviconPushCache {
 
 FaviconPushCache& GetFaviconPushCache() {
   static base::NoDestructor<FaviconPushCache> cache;
-#if BUILDFLAG(IS_MAC)
+#if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)
   // A cache hit is valid only for the set of shells that received the icon.
   static unsigned recipients = 0;
   unsigned current = (ZanInvarLoader::Get()->is_loaded() ? 1u : 0u) |
@@ -175,7 +175,7 @@ bool PushFaviconBitmapIfChanged(const std::string& scope,
                             : ComputeFaviconTargetSize(bitmap.width(), bitmap.height());
   if (cache_key.empty() || !dims.valid) return false;
   ZanInvarLoader* loader = ZanInvarLoader::Get();
-#if BUILDFLAG(IS_MAC)
+#if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)
   ZanInvarLoader* remote = ZanInvarLoader::RemoteIfLoaded();
 #else
   ZanInvarLoader* remote = nullptr;
@@ -257,7 +257,7 @@ bool PushPreEncodedFaviconPngIfChanged(const std::string& scope,
     return false;
   }
   ZanInvarLoader* loader = ZanInvarLoader::Get();
-#if BUILDFLAG(IS_MAC)
+#if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)
   ZanInvarLoader* remote = ZanInvarLoader::RemoteIfLoaded();
 #else
   ZanInvarLoader* remote = nullptr;
@@ -360,7 +360,7 @@ void ForgetFaviconScope(const std::string& scope) {
   cache.ext_flights.InvalidateScope(scope);
   ZanFaviconDiskCache::GetInstance()->DeleteScopeAsync(scope);
   ZanInvarLoader* loader = ZanInvarLoader::Get();
-#if BUILDFLAG(IS_MAC)
+#if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)
   ZanInvarLoader* remote = ZanInvarLoader::RemoteIfLoaded();
 #else
   ZanInvarLoader* remote = nullptr;

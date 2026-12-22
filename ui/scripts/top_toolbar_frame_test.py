@@ -216,12 +216,18 @@ struct ZanWinVsyncPump {
 };
 struct ZanInvarLoader {
   static ZanInvarLoader* Get() { static ZanInvarLoader l; return &l; }
+  static ZanInvarLoader* ForSurface(const char*) { return Get(); }
+  static ZanInvarLoader* RemoteIfLoaded() { return nullptr; }
   bool EnsureLoaded() { return true; }
   unsigned capabilities() { return ZAN_INVAR_CAP_TOP_TOOLBAR; }
   auto attach_ex() { return +[](const char*, int, int, int, const void*, void*) { return 1; }; }
   auto native_view() { return [](int) { return 0; }; }
   auto detach() { return [](int) {}; }
 };
+struct ZanOverlayWidget {
+  static bool ReclaimHiddenFor(ZanInvarLoader*) { return false; }
+};
+void SyncRemoteLayer(auto...) {}
 bool AttachInvarNativeViewPlatform(auto...) { return true; }
 void DetachInvarNativeViewPlatform(auto...) {}
 struct ZanInvarTopToolbar {
