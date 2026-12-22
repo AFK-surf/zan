@@ -33,9 +33,9 @@ fn pack_file_chunks(root : String, e : BundleEntry, write : (Bytes) -> Result[Un
 }
 
 fn pack_tar_gz(
-  root : String, wrapper : String, tree : BundleTree, sink : (Bytes) -> Result[Unit, String],
+  root : String, wrapper : String, tree : BundleTree, level : Int, sink : (Bytes) -> Result[Unit, String],
 ) -> Result[Unit, String] {
-  let gzip = archive_result(flate::GzipStreamEncoder::new(PACK_GZIP_LEVEL), flate::flate_error_message)?
+  let gzip = archive_result(flate::GzipStreamEncoder::new(level), flate::flate_error_message)?
   let writer = tar::StreamWriter::new(fn(chunk : Bytes) -> Result[Unit, String] {
     sink(archive_result(gzip.write(chunk), flate::flate_error_message)?)
   })
@@ -81,7 +81,7 @@ fn pack_zip(root : String, wrapper : String, tree : BundleTree, sink : (Bytes) -
 
 ///| Writes `root` as `<basename>/...` to a new `destination` file. A failed
 ///| write removes the partial archive.
-pub fn pack_bundle_archive(w : World, root : String, destination : String, format : BundleArchive) -> Result[Unit, String] {
+pub fn pack_bundle_archive(w : World, root : String, destination : String, format : BundleArchive, gzip_level : Int = PACK_GZIP_LEVEL) -> Result[Unit, String] {
   if destination == "" || destination.ends_with("/") || destination.ends_with("\\") {
     return Err("archive destination must name a file")
   }
@@ -102,7 +102,7 @@ pub fn pack_bundle_archive(w : World, root : String, destination : String, forma
     Ok(())
   }
   let written = match format {
-    BundleArchive::TarGz => pack_tar_gz(root, wrapper, tree, sink)
+    BundleArchive::TarGz => pack_tar_gz(root, wrapper, tree, gzip_level, sink)
     BundleArchive::Zip => pack_zip(root, wrapper, tree, sink)
   }
   let closed = fs_result(out.close())

@@ -10,7 +10,7 @@ gpu=$(iv_resolve_gpu_native_dir "$PWD/ui/deps/invar")
 objdir=$(mktemp -d)
 trap 'wait 2>/dev/null || true; rm -rf "$objdir"' EXIT
 cas_cc="ui/scripts/cpp_host_harness.py"
-cflags=(-arch arm64 -O2 -gline-tables-only -Wall -Werror -mmacosx-version-min=12.0 \
+cflags=(-arch arm64 -O2 -gline-tables-only -fdebug-compilation-dir=. "-fdebug-prefix-map=$PWD=." -Wall -Werror -mmacosx-version-min=12.0 \
   -Iengine/overlay/gpu/ipc/service/zan -I"$host/remote" -I"$host/native" -I"$host/compat" -I"$gpu")
 # Cache object compiles only (keep the dylib link uncached so link inputs are never masked).
 cc_pids=()
@@ -34,13 +34,18 @@ for cc_pid in "${cc_pids[@]}"; do
   wait "$cc_pid" || cc_rc=$?
 done
 test "$cc_rc" = 0
-clang -arch arm64 -dynamiclib -mmacosx-version-min=12.0 \
+# ld includes debug-map paths and object mtimes in the UUID, even after strip.
+# The small stub layout also fixes ObjC stub order on ld-27200.
+objdir=$(cd "$objdir" && pwd -P)
+ZERO_AR_DATE=1 clang -arch arm64 -dynamiclib -Wl,-objc_stubs_small -Xlinker -oso_prefix -Xlinker "$objdir/" -mmacosx-version-min=12.0 \
   "$objdir/zan_gpu.o" "$objdir/iv_wire.o" "$objdir/iv_metal.o" "$objdir/pion_gpu.o" "$objdir/pion_gpu_metal.o" \
   -framework Foundation -framework Metal -framework QuartzCore -framework CoreGraphics \
   -framework ImageIO -lz -Wl,-exported_symbol,_zan_gpu_v1 -Wl,-exported_symbol,_zan_gpu_v2 \
   -install_name @rpath/libzan_invar_gpu.dylib -o "$out"
 if [[ -n "${ZAN_DSYM_OUT_DIR:-}" ]]; then
   mkdir -p "$ZAN_DSYM_OUT_DIR"
-  dsymutil "$out" -o "$ZAN_DSYM_OUT_DIR/$(basename "$out").dSYM"
+  dsymutil --oso-prepend-path "$objdir" "$out" -o "$ZAN_DSYM_OUT_DIR/$(basename "$out").dSYM"
 fi
 strip -S "$out"
+codesign --remove-signature "$out"
+codesign --force --sign - --identifier libzan_invar_gpu.dylib "$out"

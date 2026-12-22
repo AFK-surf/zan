@@ -107,12 +107,15 @@ export function setMacInfoPlistString(plistPath, key, value, runFn = run) {
 export function compileMacLauncher({ launcherSrc, launcherOut, dsymDir = "", runFn = run } = {}) {
   const objDir = fs.mkdtempSync(path.join(os.tmpdir(), "zan-launcher-obj-"));
   try {
-    const objOut = path.join(objDir, "zan-launcher-mac.o");
-    runFn("clang", ["-c", "-O2", "-gline-tables-only", "-Wall", "-Wextra", "-arch", "arm64", launcherSrc, "-o", objOut]);
-    runFn("clang", ["-arch", "arm64", objOut, "-o", launcherOut]);
+    const objectRoot = fs.realpathSync(objDir);
+    const objOut = path.join(objectRoot, "zan-launcher-mac.o");
+    runFn("clang", ["-c", "-O2", "-gline-tables-only", "-fdebug-compilation-dir=.",
+      `-fdebug-prefix-map=${path.dirname(launcherSrc)}=.`, "-Wall", "-Wextra", "-arch", "arm64", launcherSrc, "-o", objOut]);
+    runFn("clang", ["-arch", "arm64", "-Xlinker", "-oso_prefix", "-Xlinker", objectRoot + "/", objOut, "-o", launcherOut],
+      { env: { ...process.env, ZERO_AR_DATE: "1" } });
     if (dsymDir) {
       fs.mkdirSync(dsymDir, { recursive: true });
-      runFn("dsymutil", [launcherOut, "-o", path.join(dsymDir, "ZanLauncher.dSYM")]);
+      runFn("dsymutil", ["--oso-prepend-path", objectRoot, launcherOut, "-o", path.join(dsymDir, "ZanLauncher.dSYM")]);
     }
     runFn("strip", ["-S", launcherOut]);
     fs.chmodSync(launcherOut, 0o755);
@@ -221,6 +224,8 @@ with open(p, "wb") as f:
 }
 
 async function main() {
+// Match the pinned Chromium bundle's LSMinimumSystemVersion across build hosts.
+process.env.MACOSX_DEPLOYMENT_TARGET ||= "13.0";
 if (process.platform !== "darwin") {
   console.error("package-mac.mjs must run on macOS.");
   process.exit(1);
@@ -809,22 +814,18 @@ function buildDmg() {
   fs.writeFileSync(path.join(outDir, `Zan-${version}-darwin-arm64.tree-sha256`), `${treeHash}\n`);
   console.log(`Tree SHA-256: ${treeHash}`);
   const tarPath = path.join(outDir, `Zan-${version}-darwin-arm64.tar.gz`);
-  const tarGzipLevel = process.env.ZAN_TAR_GZIP_LEVEL || "4";
+  fs.rmSync(tarPath, { force: true });
   tarPromise = new Promise((resolve, reject) => {
-    // macOS /usr/bin/tar is bsdtar, which ignores the GZIP env var; pass --options gzip:compression-level=<N>.
-    tarChild = spawn(
-      "tar",
-      ["-C", stageRoot, "--options", `gzip:compression-level=${tarGzipLevel}`, "-czf", tarPath, "Zan.app"],
-      {
-        stdio: "inherit",
-        env: { ...process.env, COPYFILE_DISABLE: "1" },
-      },
-    );
+    // The release tool writes the sorted bundle tree with canonical modes and timestamps.
+    tarChild = spawn(releaseToolPath, [
+      "pack-archive", "--dir", appPath, "--archive", tarPath,
+      "--gzip-level", process.env.ZAN_TAR_GZIP_LEVEL || "4",
+    ], { stdio: "inherit" });
     tarChild.on("error", reject);
     tarChild.on("close", (code, signal) => {
       if (code !== 0) {
         fs.rmSync(tarPath, { force: true });
-        reject(new Error(`tar exited with code ${code ?? "null"} (signal ${signal ?? "none"})`));
+        reject(new Error(`pack-archive exited with code ${code ?? "null"} (signal ${signal ?? "none"})`));
         return;
       }
       const tarSha = writeSha256(tarPath);

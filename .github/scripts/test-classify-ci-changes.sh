@@ -942,7 +942,9 @@ def named(path):
     body = text(path)
     # Compiler search paths do not read whole trees. Follow the native
     # includes below, including the remote entry point and the GPU shim.
-    if path in ("ui/scripts/build-mac-remote.sh", "ui/packages/zan_shell/pion.toml"):
+    if path == "ui/scripts/build-mac-remote.sh":
+        body = re.sub(r"(?<!\S)-Iengine/overlay(?:/chrome/browser/ui/zan)?(?=\s|$)", "", body)
+    if path == "ui/packages/zan_shell/pion.toml":
         body = re.sub(r'"-I\.\./\.\./\.\./engine/overlay(?:/chrome/browser/ui/zan)?"', '""', body)
     found = spelled(body)
     literals = lambda s: [m[1:-1] for m in re.findall(LITERAL, s)]

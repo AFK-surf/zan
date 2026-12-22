@@ -31,6 +31,7 @@ test "release tool declaration and required flags match the Go tool" (w : World)
     (["tree-hash", "--platform", "win32-x64"], "--dir is required"),
     (["delta", "--old-dir", "a", "--new-dir", "b"], "all flags (--old-dir, --new-dir, --platform, --from-version, --to-version, --out) are required"),
     (["apply-delta", "--old-dir", "a"], "--old-dir, --delta, and --out-dir are required"),
+    (["pack-archive", "--archive", "a.zip"], "--archive and --dir are required"),
     (["extract-archive", "--archive", "a.tar.gz"], "--archive and --out-dir are required"),
     (["extract-archive", "--archive", "a.rar", "--out-dir", "o"], "unsupported archive format: a.rar"),
     (["verify-envelope"], "--in is required"),
@@ -121,5 +122,21 @@ test "apply-delta may be unpinned" (w : World) {
   must_ok(run_release(w, ["apply-delta", "--old-dir", before, "--delta", patch, "--out-dir", path_join(root, "nested/a/b")]))
   write_fake(w, path_join(root, "full/keep"), "x")
   debug_assert(run_release(w, ["apply-delta", "--old-dir", before, "--delta", patch, "--out-dir", path_join(root, "full")]).is_err(), "a non-empty output stays")
+  let _ = fs::remove_all(w, root)
+}
+
+test "release archives ignore source location and creation order" (w : World) {
+  let root = mk_tmp(w, "release-pack")
+  let a = path_join(root, "first/Zan")
+  let b = path_join(root, "second/Zan")
+  for file in ["a", "z"] { write_fake(w, path_join(a, file), file) }
+  for file in ["z", "a"] { write_fake(w, path_join(b, file), file) }
+  for suffix in [".tar.gz", ".zip"] {
+    let left = path_join(root, "left" + suffix)
+    let right = path_join(root, "right" + suffix)
+    must_ok(run_release(w, ["pack-archive", "--dir", a, "--archive", left]))
+    must_ok(run_release(w, ["pack-archive", "--dir", b, "--archive", right]))
+    debug_assert(must_ok(read_small_file(left, "left")) == must_ok(read_small_file(right, "right")), suffix)
+  }
   let _ = fs::remove_all(w, root)
 }
