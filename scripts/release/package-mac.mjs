@@ -82,11 +82,7 @@ function run(cmd, cmdArgs, opts = {}) {
 }
 
 export function setMacInfoPlistString(plistPath, key, value, runFn = run) {
-  try {
-    runFn("/usr/libexec/PlistBuddy", ["-c", `Set :${key} "${value}"`, plistPath], { stdio: "ignore" });
-  } catch {
-    runFn("/usr/libexec/PlistBuddy", ["-c", `Add :${key} string "${value}"`, plistPath], { stdio: "ignore" });
-  }
+  runFn("/usr/bin/plutil", ["-replace", key, "-string", value, plistPath], { stdio: "ignore" });
 }
 
 // Compile ZanLauncher in two steps (compile .o in a temp dir, then link) so Apple Clang never

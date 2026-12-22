@@ -163,36 +163,41 @@ test("Stage 3C-1 release packaging scripts and release.yml have zero shell/publi
 test("macOS packaging writes the Bluetooth usage description to the app plist", () => {
   assert.ok(MAC_BLUETOOTH_USAGE_DESCRIPTION.trim());
   const source = fs.readFileSync(path.join(scriptDir, "package-mac.mjs"), "utf8");
-  const patch = source.slice(source.indexOf("// 5. Patch Info.plist"), source.indexOf("  patchInfoPlistStrings(appPath);"));
+  const start = source.indexOf("// 5. Patch Info.plist");
+  const end = source.indexOf("  patchInfoPlistStrings(appPath);");
+  assert.ok(start >= 0, "missing '// 5. Patch Info.plist' marker in package-mac.mjs");
+  assert.ok(end > start, "missing 'patchInfoPlistStrings(appPath);' marker after section 5");
+  const patch = source.slice(start, end);
   assert.ok(patch.includes('setPlist("NSBluetoothAlwaysUsageDescription", MAC_BLUETOOTH_USAGE_DESCRIPTION)'));
 });
 
-test("Bluetooth plist entry is added only when Set fails", () => {
+test("setMacInfoPlistString uses a single atomic plutil -replace call", () => {
   const key = "NSBluetoothAlwaysUsageDescription";
-  const value = MAC_BLUETOOTH_USAGE_DESCRIPTION;
   const plist = "Zan.app/Contents/Info.plist";
-  const set = ["/usr/libexec/PlistBuddy", ["-c", `Set :${key} "${value}"`, plist]];
-  const add = ["/usr/libexec/PlistBuddy", ["-c", `Add :${key} string "${value}"`, plist]];
-  for (const exists of [false, true]) {
+  const specialValue = `Zan's "Bluetooth" \\ passkey`;
+  for (const value of [MAC_BLUETOOTH_USAGE_DESCRIPTION, specialValue]) {
     const calls = [];
-    setMacInfoPlistString(plist, key, value, (cmd, args) => {
-      calls.push([cmd, args]);
-      if (!exists && calls.length === 1) throw new Error("Entry Does Not Exist");
+    setMacInfoPlistString(plist, key, value, (cmd, args, opts) => {
+      calls.push([cmd, args, opts]);
     });
-    assert.deepEqual(calls, exists ? [set] : [set, add]);
+    assert.deepEqual(calls, [["/usr/bin/plutil", ["-replace", key, "-string", value, plist], { stdio: "ignore" }]]);
   }
 });
 
-test("PlistBuddy adds and updates the Bluetooth usage description", { skip: process.platform !== "darwin" }, (t) => {
+test("plutil adds and updates the Bluetooth usage description including quotes and backslashes", { skip: process.platform !== "darwin" }, (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "zan-bluetooth-"));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const plist = path.join(dir, "Info.plist");
   const key = "NSBluetoothAlwaysUsageDescription";
+  const specialValue = `Zan's "Bluetooth" \\ passkey`;
   execFileSync("/usr/bin/plutil", ["-create", "xml1", plist]);
-  for (const value of [MAC_BLUETOOTH_USAGE_DESCRIPTION, "Old description", MAC_BLUETOOTH_USAGE_DESCRIPTION]) {
+  for (const value of [MAC_BLUETOOTH_USAGE_DESCRIPTION, specialValue, MAC_BLUETOOTH_USAGE_DESCRIPTION]) {
     setMacInfoPlistString(plist, key, value);
     execFileSync("/usr/bin/plutil", ["-lint", plist]);
-    assert.equal(execFileSync("/usr/libexec/PlistBuddy", ["-c", `Print :${key}`, plist], { encoding: "utf8" }).trim(), value);
+    const actual = execFileSync("/usr/bin/plutil", ["-extract", key, "raw", "-o", "-", plist], {
+      encoding: "utf8",
+    }).replace(/\n$/, "");
+    assert.equal(actual, value);
   }
 });
 
