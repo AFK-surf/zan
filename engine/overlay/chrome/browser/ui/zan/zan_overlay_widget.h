@@ -104,6 +104,8 @@ class ZanOverlayWidget : public views::WidgetObserver {
   bool IsShowing() const;
   bool IsActive() const { return widget_ && widget_->IsActive(); }
   bool IsFloatingBoost() const;
+  bool IsMruSwitcher() const;
+  int MruSwitcherItemCount() const;
   bool BlocksContentWindowDrag() const { return IsShowing() && !IsFloatingBoost(); }
   bool CanPresentPopup() const;
   static bool ReclaimOneHiddenOverlay();
@@ -163,6 +165,7 @@ class ZanOverlayWidget : public views::WidgetObserver {
   void HandleInvarInvoke(uint64_t req_id,
                          const std::string& method,
                          const std::string& params_json);
+  gfx::Rect MruSwitcherBoundsFor(views::Widget* browser_widget) const;
   void SyncBounds();
   void ApplyWindowCorners();
 #if BUILDFLAG(IS_MAC)

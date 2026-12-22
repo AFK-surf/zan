@@ -26,6 +26,9 @@
 #undef max
 #undef ZAN_TEST_DEFINED_MAX
 #endif
+// Also verify including zan_mru_switcher_policy.h after
+// zan_overlay_floating_policy.h has zero symbol redefinitions.
+#include "chrome/browser/ui/zan/zan_mru_switcher_policy.h"
 
 namespace {
 
@@ -356,8 +359,8 @@ void TestFloatingBoostBoundsAndPolicies() {
                                              /*is_floating_boost=*/false));
 
   // Floating window style (no DWM rounding/border on Win11, no corner mask on
-  // macOS) applies to both popups and floating boost overlays, not full-window
-  // modal overlays.
+  // macOS) applies to popups, floating boost overlays, and MRU switcher
+  // overlays, not full-window modal overlays.
   assert(!ShouldUseFloatingWindowStyle(/*is_popup=*/false,
                                        /*is_floating_boost=*/false));
   assert(ShouldUseFloatingWindowStyle(/*is_popup=*/true,
@@ -366,6 +369,74 @@ void TestFloatingBoostBoundsAndPolicies() {
                                       /*is_floating_boost=*/true));
   assert(ShouldUseFloatingWindowStyle(/*is_popup=*/true,
                                       /*is_floating_boost=*/true));
+  assert(ShouldUseFloatingWindowStyle(/*is_popup=*/false,
+                                      /*is_floating_boost=*/false,
+                                      /*is_mru_switcher=*/true));
+}
+
+void TestMruSwitcherBoundsAndPolicies() {
+  using zan::ComputeMruSwitcherBounds;
+  using zan::FloatingOverlayRect;
+
+  const FloatingOverlayRect work_area{0, 0, 1512, 945};
+
+  // Wide window (1280x800 >= 956x282): stays identical to browser client.
+  assert(ComputeMruSwitcherBounds({100, 50, 1280, 800}, work_area, 5) ==
+         (FloatingOverlayRect{100, 50, 1280, 800}));
+
+  // Centered narrow window (640x800, 5 cards -> needed_w=956): overflows
+  // equally on both sides (158 DIP each).
+  assert(ComputeMruSwitcherBounds({436, 50, 640, 800}, work_area, 5) ==
+         (FloatingOverlayRect{278, 50, 956, 800}));
+
+  // Left-docked narrow window (x=0, w=640, 5 cards): clamps to work_area.x
+  // and overflows rightward to 956 DIP.
+  assert(ComputeMruSwitcherBounds({0, 50, 640, 800}, work_area, 5) ==
+         (FloatingOverlayRect{0, 50, 956, 800}));
+
+  // Right-docked narrow window (x=872, w=640 on 1512-wide display, 5 cards):
+  // clamps to work_area.right and overflows leftward to x=556, w=956.
+  assert(ComputeMruSwitcherBounds({872, 50, 640, 800}, work_area, 5) ==
+         (FloatingOverlayRect{556, 50, 956, 800}));
+
+  // Narrow window (640x800) with 1..3 cards (needed_w = 300, 464, 628 <= 640):
+  // stays identical to browser client (centered inside narrow window).
+  for (int count = 1; count <= 3; ++count) {
+    assert(ComputeMruSwitcherBounds({0, 50, 640, 800}, work_area, count) ==
+           (FloatingOverlayRect{0, 50, 640, 800}));
+  }
+
+  // Narrow window (640x800) with 4 cards (needed_w = 792): overflows to 792.
+  assert(ComputeMruSwitcherBounds({436, 50, 640, 800}, work_area, 4) ==
+         (FloatingOverlayRect{360, 50, 792, 800}));
+
+  // Short window (640x200): expands height to needed_h=282 and clamps to
+  // work_area.y.
+  assert(ComputeMruSwitcherBounds({100, 0, 640, 200}, work_area, 3) ==
+         (FloatingOverlayRect{100, 0, 640, 282}));
+
+  // Very narrow display (work_area.w=800 < needed_w=956): clamps w to 800.
+  assert(ComputeMruSwitcherBounds({100, 50, 640, 500}, {0, 0, 800, 600}, 5) ==
+         (FloatingOverlayRect{0, 50, 800, 500}));
+
+  // Non-zero work_area origin (secondary monitor) and item_count clamping.
+  assert(ComputeMruSwitcherBounds({1920, 40, 640, 800}, {1920, 40, 1440, 860},
+                                  99) ==
+         (FloatingOverlayRect{1920, 40, 956, 800}));
+  assert(ComputeMruSwitcherBounds({1920, 40, 640, 800}, {1920, 40, 1440, 860},
+                                  0) ==
+         (FloatingOverlayRect{1920, 40, 640, 800}));
+
+  // Empty/invalid work_area: fail-open returns browser_client verbatim.
+  assert(ComputeMruSwitcherBounds({100, 50, 640, 800}, {0, 0, 0, 945}, 5) ==
+         (FloatingOverlayRect{100, 50, 640, 800}));
+  assert(ComputeMruSwitcherBounds({100, 50, 640, 800}, {0, 0, 1512, 0}, 5) ==
+         (FloatingOverlayRect{100, 50, 640, 800}));
+
+  // Extreme origin coordinates do not overflow signed int under UBSan.
+  assert(ComputeMruSwitcherBounds({INT_MIN, INT_MIN, 640, 200},
+                                  {INT_MIN, INT_MIN, 1512, 945}, 5) ==
+         (FloatingOverlayRect{INT_MIN, INT_MIN, 956, 282}));
 }
 
 }  // namespace
@@ -383,6 +454,7 @@ int main() {
   TestOmniboxDeltaDispatchCapabilityAndFallback();
   TestFindShortcutHidesVisibleOverlayAndPassesThrough();
   TestFloatingBoostBoundsAndPolicies();
+  TestMruSwitcherBoundsAndPolicies();
   std::printf("OVERLAY_SYNC_POLICY_TEST_PASS\n");
   return 0;
 }

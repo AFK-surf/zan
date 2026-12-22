@@ -26,6 +26,7 @@ SHELL_CC = (ZAN_DIR / "zan_shell_view.cc").read_text(encoding="utf-8")
 HOOKS_CC = (ZAN_DIR / "zan_hooks.cc").read_text(encoding="utf-8")
 OVERLAY_H = (ZAN_DIR / "zan_overlay_widget.h").read_text(encoding="utf-8")
 OVERLAY_CC = (ZAN_DIR / "zan_overlay_widget.cc").read_text(encoding="utf-8")
+OVERLAY_MAC_MM = (ZAN_DIR / "zan_overlay_widget_mac.mm").read_text(encoding="utf-8")
 MRU_H = (ZAN_DIR / "zan_mru_switcher.h").read_text(encoding="utf-8")
 MRU_CC = (ZAN_DIR / "zan_mru_switcher.cc").read_text(encoding="utf-8")
 MAC_MM = (ZAN_DIR / "zan_mru_switcher_mac.mm").read_text(encoding="utf-8")
@@ -47,6 +48,16 @@ SHOW_GLASS_CLEANUP_SLICE = take(
     "  if (widget_) {\n    const std::string* pi = last_overlay_request_.FindString(\"intent\");",
     "  const auto revision = ++root_revision_;",
 )
+SHOW_MRU_SLICE = take(
+    OVERLAY_CC,
+    "bool ZanOverlayWidget::ShowMruSwitcher(",
+    "bool ZanOverlayWidget::ShowWelcome(",
+)
+MRU_HELPERS_SLICE = take(
+    OVERLAY_CC,
+    "bool ZanOverlayWidget::IsMruSwitcher() const {",
+    "gfx::Rect ZanOverlayWidget::MruSwitcherBoundsFor(",
+)
 
 HARNESS = (
     stubs.STD_INCLUDES
@@ -54,6 +65,7 @@ HARNESS = (
 #include <cassert>
 #include <cstdint>
 #include <cstdlib>
+#include <functional>
 #include <iostream>
 #include <memory>
 #include <optional>
@@ -65,11 +77,24 @@ HARNESS = (
 
 #include "chrome/browser/ui/zan/zan_favicon_policy.h"
 #include "chrome/browser/ui/zan/zan_mru_switcher_policy.h"
+#include "chrome/browser/ui/zan/zan_overlay_floating_policy.h"
 
 namespace base {
 """
     + stubs.BASE_VALUES
     + r"""
+template <typename T>
+struct WeakPtr {
+  T* ptr = nullptr;
+  explicit operator bool() const { return ptr != nullptr; }
+  T* operator->() const { return ptr; }
+};
+template <typename T>
+struct WeakPtrFactory {
+  T* owner = nullptr;
+  explicit WeakPtrFactory(T* o) : owner(o) {}
+  WeakPtr<T> GetWeakPtr() { return WeakPtr<T>{owner}; }
+};
 constexpr int JSON_PARSE_RFC = 0;
 struct JSONReader {
   static std::optional<DictValue> ReadDict(const std::string& json, int) {
@@ -164,6 +189,53 @@ struct GlassOverlayHarness {
     last_overlay_request_ = {};
   }
 };
+
+struct ZanOverlayWidget {
+  struct PopupOwner { int generation = 0; } popup_owner_;
+  bool stage_ = false;
+  bool visible_ = true;
+  uint64_t root_revision_ = 1;
+  uint64_t overlay_open_seq_ = 1;
+  std::string window_id_ = "w1";
+  std::unique_ptr<views::Widget> widget_ = std::make_unique<views::Widget>();
+  base::DictValue last_overlay_request_;
+  base::WeakPtrFactory<ZanOverlayWidget> weak_factory_{this};
+
+  int sync_bounds_calls = 0;
+  int push_delta_calls = 0;
+  int show_calls = 0;
+  bool last_pushed_open = false;
+  std::function<void()> on_sync_bounds;
+
+  bool IsShowing() const { return widget_ && visible_; }
+  void EndStage() { stage_ = false; }
+  bool Show(base::DictValue req) {
+    ++show_calls;
+    ++root_revision_;
+    ++overlay_open_seq_;
+    visible_ = true;
+    last_overlay_request_ = std::move(req);
+    return true;
+  }
+  void SyncBounds() {
+    ++sync_bounds_calls;
+    if (on_sync_bounds) on_sync_bounds();
+  }
+  void PushInvarOverlayDeltaOnly(const base::DictValue&, bool open) {
+    ++push_delta_calls;
+    last_pushed_open = open;
+  }
+
+  bool IsMruSwitcher() const;
+  int MruSwitcherItemCount() const;
+  bool ShowMruSwitcher(base::DictValue mru_switcher_payload);
+};
+
+"""
+    + MRU_HELPERS_SLICE
+    + "\n"
+    + SHOW_MRU_SLICE
+    + r"""
 
 struct FakeWebContents {
   int tab_id = -1;
@@ -362,6 +434,68 @@ int main() {
   assert(host.in_flight_gen.count(10) == 0 && host.last_tab_url.count(10) == 0);
   assert(host.cache.Peek(10, "https://a.test/2") == nullptr);
 
+  // 5. R2 P1: Production ShowMruSwitcher() incremental update re-entrancy guards.
+  auto make_mru_payload = [](int count) {
+    base::ListValue lst;
+    for (int i = 0; i < count; ++i) {
+      base::DictValue item;
+      item.Set("tabId", i + 1);
+      lst.Append(std::move(item));
+    }
+    base::DictValue mru;
+    mru.Set("selectedIndex", 0);
+    mru.Set("items", std::move(lst));
+    return mru;
+  };
+  auto seed_showing_mru = [&](ZanOverlayWidget& ov, int count) {
+    base::DictValue req;
+    req.Set("intent", "mruSwitcher");
+    req.Set("mruSwitcher", make_mru_payload(count));
+    ov.last_overlay_request_ = std::move(req);
+    ov.visible_ = true;
+  };
+
+  // 5a) Normal 5 -> 5 (count unchanged): skips SyncBounds, pushes delta.
+  {
+    ZanOverlayWidget ov;
+    seed_showing_mru(ov, 5);
+    assert(ov.ShowMruSwitcher(make_mru_payload(5)));
+    assert(ov.sync_bounds_calls == 0 && ov.push_delta_calls == 1 && ov.last_pushed_open);
+  }
+  // 5b) Normal 5 -> 4 (count changed, no re-entrancy): calls SyncBounds then pushes delta.
+  {
+    ZanOverlayWidget ov;
+    seed_showing_mru(ov, 5);
+    assert(ov.ShowMruSwitcher(make_mru_payload(4)));
+    assert(ov.sync_bounds_calls == 1 && ov.push_delta_calls == 1 && ov.last_pushed_open);
+  }
+  // 5c) Re-entrant Hide() during SyncBounds() on 5 -> 4: MUST abort without pushing open=true.
+  {
+    ZanOverlayWidget ov;
+    seed_showing_mru(ov, 5);
+    ov.on_sync_bounds = [&] {
+      ov.visible_ = false;
+      ov.last_overlay_request_ = {};
+    };
+    assert(!ov.ShowMruSwitcher(make_mru_payload(4)));
+    assert(ov.sync_bounds_calls == 1 && ov.push_delta_calls == 0 && !ov.IsShowing());
+  }
+  // 5d) Re-entrant switch to "navigate" during SyncBounds() on 5 -> 4: MUST abort without
+  //     overwriting navigate state.
+  {
+    ZanOverlayWidget ov;
+    seed_showing_mru(ov, 5);
+    ov.on_sync_bounds = [&] {
+      base::DictValue nav;
+      nav.Set("intent", "navigate");
+      ov.Show(std::move(nav));
+    };
+    assert(!ov.ShowMruSwitcher(make_mru_payload(4)));
+    assert(ov.sync_bounds_calls == 1 && ov.push_delta_calls == 0);
+    const std::string* intent = ov.last_overlay_request_.FindString("intent");
+    assert(intent && *intent == "navigate");
+  }
+
   std::cout << "mru_switcher_host_test OK\n";
   return 0;
 }
@@ -410,6 +544,12 @@ def check_source_contracts() -> None:
   assert "mru_switcher_->OnOverlayDismissed();" in hide_body
   hide_internal_body = take(OVERLAY_CC, "bool ZanOverlayWidget::HideInternal(", "void ZanOverlayWidget::OnWidgetBoundsChanged(")
   assert "SetWindowGlassRegionPlatform(widget_.get(), 0, 0, 0, 0, 0, false, 0.0);" in hide_internal_body
+
+  show_mru_body = take(OVERLAY_CC, "bool ZanOverlayWidget::ShowMruSwitcher(", "bool ZanOverlayWidget::ShowWelcome(")
+  assert "MruSwitcherItemCount() != prev_count" in show_mru_body and "SyncBounds();" in show_mru_body
+  sync_bounds_body = take(OVERLAY_CC, "void ZanOverlayWidget::SyncBounds()", "void ZanOverlayWidget::KickVsyncPump()")
+  assert "IsMruSwitcher()" in sync_bounds_body and "MruSwitcherBoundsFor(browser_widget)" in sync_bounds_body
+  assert "IsMruSwitcher()" in OVERLAY_MAC_MM
 
 
 def main() -> int:

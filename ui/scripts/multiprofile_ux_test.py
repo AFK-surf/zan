@@ -2006,7 +2006,9 @@ class ZanOverlayWidget {
   std::string floating_boost_profile_id_;
   struct { void clear() {} } last_overlay_request_;
   bool IsFloatingBoost() const { return popup_owner_.generation == 0 && floating_boost_; }
+  bool IsMruSwitcher() const { return false; }
   static int FloatingBoostBoundsFor(int b) { return b; }
+  static int MruSwitcherBoundsFor(views::Widget* w) { return w->GetClientAreaBoundsInScreen(); }
   views::Widget* GetBrowserWidget() const { return browser_widget_; }
   void ApplyWindowCorners() {}
   void PushInvarOverlayDeltaOnly(const base::DictValue&, bool) {}

@@ -1134,7 +1134,20 @@ bool ZanOverlayWidget::ShowMruSwitcher(base::DictValue mru_switcher_payload) {
   const std::string* cur_intent = last_overlay_request_.FindString("intent");
   if (IsShowing() && popup_owner_.generation == 0 && cur_intent &&
       *cur_intent == "mruSwitcher") {
+    const int prev_count = MruSwitcherItemCount();
     last_overlay_request_ = std::move(request);
+    if (MruSwitcherItemCount() != prev_count) {
+      base::WeakPtr<ZanOverlayWidget> weak_self = weak_factory_.GetWeakPtr();
+      views::Widget* const expected_widget = widget_.get();
+      const uint64_t expected_rev = root_revision_;
+      const uint64_t expected_seq = overlay_open_seq_;
+      SyncBounds();
+      if (!weak_self || !IsShowing() || widget_.get() != expected_widget ||
+          root_revision_ != expected_rev || overlay_open_seq_ != expected_seq ||
+          !IsMruSwitcher()) {
+        return false;
+      }
+    }
     PushInvarOverlayDeltaOnly(last_overlay_request_, /*open=*/true);
     return true;
   }
@@ -1546,6 +1559,37 @@ bool ZanOverlayWidget::IsFloatingBoost() const {
   return intent && *intent == "boost";
 }
 
+bool ZanOverlayWidget::IsMruSwitcher() const {
+  if (popup_owner_.generation != 0 || stage_) {
+    return false;
+  }
+  const std::string* intent = last_overlay_request_.FindString("intent");
+  return intent && *intent == "mruSwitcher";
+}
+
+int ZanOverlayWidget::MruSwitcherItemCount() const {
+  const base::DictValue* mru = last_overlay_request_.FindDict("mruSwitcher");
+  const base::ListValue* items = mru ? mru->FindList("items") : nullptr;
+  const int count = items ? static_cast<int>(items->size()) : 1;
+  return (std::max)(kMruSwitcherMinItems,
+                    (std::min)(static_cast<int>(kMruSwitcherMaxItems), count));
+}
+
+gfx::Rect ZanOverlayWidget::MruSwitcherBoundsFor(
+    views::Widget* browser_widget) const {
+  const gfx::Rect client = browser_widget->GetClientAreaBoundsInScreen();
+  display::Screen* screen = display::Screen::Get();
+  const gfx::Rect work_area =
+      screen ? screen->GetDisplayNearestWindow(browser_widget->GetNativeWindow())
+                   .work_area()
+             : gfx::Rect();
+  const FloatingOverlayRect b = ComputeMruSwitcherBounds(
+      {client.x(), client.y(), client.width(), client.height()},
+      {work_area.x(), work_area.y(), work_area.width(), work_area.height()},
+      MruSwitcherItemCount());
+  return gfx::Rect(b.x, b.y, b.width, b.height);
+}
+
 void ZanOverlayWidget::EnsureWidget() {
   views::Widget* browser_widget = GetBrowserWidget();
   if (!browser_widget || !invar_sidebar_ || !IsInvarUiEnabled() ||
@@ -1713,7 +1757,9 @@ void ZanOverlayWidget::SyncBounds() {
                    : (IsFloatingBoost()
                           ? FloatingBoostBoundsFor(
                                 browser_widget->GetClientAreaBoundsInScreen())
-                          : browser_widget->GetClientAreaBoundsInScreen()));
+                          : (IsMruSwitcher()
+                                 ? MruSwitcherBoundsFor(browser_widget)
+                                 : browser_widget->GetClientAreaBoundsInScreen())));
   if (!weak_self || weak_self->widget_.get() != target_widget) {
     return;
   }
@@ -1765,7 +1811,8 @@ void ZanOverlayWidget::ApplyWindowCorners() {
   // the browser again.
   const bool is_floating =
       stage_ || ShouldUseFloatingWindowStyle(popup_owner_.generation != 0,
-                                             IsFloatingBoost());
+                                             IsFloatingBoost(),
+                                             IsMruSwitcher());
   const bool square = is_floating || browser_widget->IsMaximized() ||
                       browser_widget->IsFullscreen();
   const DWM_WINDOW_CORNER_PREFERENCE pref =

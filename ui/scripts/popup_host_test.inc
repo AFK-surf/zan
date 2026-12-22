@@ -283,10 +283,18 @@ struct ZanOverlayWidget {
     const auto* intent = last_overlay_request_.FindString("intent");
     return intent && *intent == "boost";
   }
+  bool IsMruSwitcher() const {
+    if (popup_owner_.generation != 0 || stage_) return false;
+    const auto* intent = last_overlay_request_.FindString("intent");
+    return intent && *intent == "mruSwitcher";
+  }
   static gfx::Rect FloatingBoostBoundsFor(const gfx::Rect& client) {
     const FloatingOverlayRect b = ComputeFloatingBoostBounds(
         {client.x(), client.y(), client.width(), client.height()});
     return gfx::Rect{b.x, b.y, b.width, b.height};
+  }
+  gfx::Rect MruSwitcherBoundsFor(Widget* browser_widget) const {
+    return browser_widget->GetClientAreaBoundsInScreen();
   }
   std::vector<std::string> update_trace;
   std::function<void()> on_push_delta;
