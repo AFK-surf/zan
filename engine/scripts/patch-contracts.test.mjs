@@ -450,10 +450,28 @@ test("Little Zan handles bar focus and reuses hidden Route D members", () => {
 
 test("Little Zan attaches PermissionRequestManager and delegates media permissions", () => {
   const host = squash(overlay("zan_little_zan.cc"));
+  const standalone = squash(overlay("zan_standalone_web_contents_host.cc"));
+  const peek = squash(overlay("zan_peek_widget.cc"));
   const build = overlay("BUILD.gn");
   inOrder(host, "page_->SetWebContents(contents_.get())",
+          "standalone_host_.Attach(");
+  inOrder(standalone,
+          "ExternalProtocolObserver",
+          "WebContentsModalDialogManager::CreateForWebContents(",
           "PageSpecificContentSettings::CreateForWebContents(",
           "permissions::PermissionRequestManager::CreateForWebContents(");
+  assert.ok(host.includes("standalone_host_.DetachForPromoteOrDestroy("));
+  assert.ok(peek.includes("ZanStandaloneWebContentsHost"));
+  assert.ok(peek.includes("standalone_host_->DetachForPromoteOrDestroy("));
+  assert.ok(standalone.includes("ShouldResetStandalonePermissionRequestManagerOnDetach("));
+  assert.ok(standalone.includes("ResolveStandalonePermissionManagerOwnershipOnAttach("));
+  assert.ok(standalone.includes("prm->has_pending_requests()"));
+  assert.ok(host.includes("install_static::GetBaseAppId()"));
+  assert.ok(host.includes("host->ApplyTaskbarIdentity()"));
+  assert.ok(!host.includes("host->GetHWND()"));
+  assert.ok(host.includes("ui::win::ClearWindowPropertyStore("));
+  assert.ok(standalone.includes("void ZanStandaloneWebContentsHost::WebContentsDestroyed()"));
+  assert.ok(!standalone.includes("source->GetPrimaryMainFrame()->GetLastCommittedOrigin()"));
   assert.ok(host.includes("void RequestMediaAccessPermission("));
   assert.ok(host.includes("MediaCaptureDevicesDispatcher::GetInstance()->ProcessMediaAccessRequest("));
   assert.ok(host.includes("bool CheckMediaAccessPermission("));

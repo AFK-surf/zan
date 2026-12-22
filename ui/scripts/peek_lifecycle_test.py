@@ -75,6 +75,7 @@ template <class T> struct WeakPtr {
   T* ptr = nullptr;
   std::shared_ptr<bool> alive;
   explicit operator bool() const { return ptr && alive && *alive; }
+  T* operator->() const { return ptr; }
 };
 template <class T> struct WeakPtrFactory {
   T* owner = nullptr;
@@ -92,6 +93,10 @@ std::function<void()> BindOnce(void (T::*method)(MethodArgs...),
       (self.ptr->*method)(args...);
     }
   };
+}
+template <class Fn, class... Args>
+std::function<void()> BindOnce(Fn fn, Args... args) {
+  return [fn = std::move(fn), args...]() mutable { fn(std::move(args)...); };
 }
 static std::vector<std::function<void()>> g_posted_tasks;
 static std::vector<std::function<void()>> g_delayed_tasks;
@@ -388,7 +393,7 @@ class ZanPeekWidget : public ui::AcceleratorTarget {
   content::KeyboardEventProcessingResult PreHandleKeyboardEvent(
       content::WebContents* source,
       const input::NativeWebKeyboardEvent& event);
-  std::unique_ptr<content::WebContents> TakeContents(bool detach_view = true, bool cancel_dialogs = true);
+  std::unique_ptr<content::WebContents> TakeContents(bool detach_view = true, bool cancel_dialogs = true, bool for_promote = false);
   bool beforeunload_pending_ = false;
   bool RequestClose();
   void OnEscape();
@@ -434,6 +439,8 @@ class ZanPeekWidget : public ui::AcceleratorTarget {
   int promoted_tab_calls = 0;
   int promoted_split_calls = 0;
   int dialog_cancels = 0;
+  int standalone_detaches = 0;
+  bool modal_dialog_active = false;
   std::function<void()> on_cancel_dialogs;
   std::function<void()> on_notify;
   std::function<void()> on_show;
@@ -479,6 +486,9 @@ class ZanPeekWidget : public ui::AcceleratorTarget {
       f();
     }
   }
+  void DetachStandaloneHost(bool /*for_promote*/ = false) { ++standalone_detaches; }
+  bool HasActiveStandaloneModalDialog() const { return modal_dialog_active; }
+  void OnPageDialogClosed();
 };
 """
 
@@ -1013,6 +1023,62 @@ int main() {
               content::KeyboardEventProcessingResult::HANDLED &&
           !p.IsOpen(),
           "PreHandleKeyboardEvent intercepts kKeyDown Esc and closes Peek");
+  }
+  {
+    // Stale OnPageDialogClosed task must not steal focus when another
+    // web-modal dialog B opens before the queued task runs, nor after
+    // open_generation_ advances.
+    ZanPeekWidget p;
+    ZanPeekRootView root;
+    root.name = "ModalFocus";
+    views::Widget browser;
+    browser.name = "Browser";
+    p.browser_widget_ = &browser;
+    Open(p, root, "ModalFocus", /*moves=*/false);
+    base::g_posted_tasks.clear();
+    const int before_focus = p.shown_and_focused;
+
+    // Dialog A closes -> queues delayed focus restoration.
+    p.open_page_dialogs_ = 0;
+    p.modal_dialog_active = false;
+    p.OnPageDialogClosed();
+    Check(base::g_posted_tasks.size() == 1,
+          "OnPageDialogClosed queues delayed focus task when idle");
+
+    // Modal B opens before the queued task executes -> task must be ignored.
+    p.modal_dialog_active = true;
+    auto stale_for_modal_b = std::move(base::g_posted_tasks.back());
+    base::g_posted_tasks.pop_back();
+    stale_for_modal_b();
+    Check(p.shown_and_focused == before_focus,
+          "stale OnPageDialogClosed task must not steal focus from active modal B");
+
+    // While modal B is active, OnPageDialogClosed must not even enqueue.
+    p.OnPageDialogClosed();
+    Check(base::g_posted_tasks.empty(),
+          "OnPageDialogClosed does not enqueue while standalone modal is active");
+
+    // Modal B closes -> queues task, then open_generation_ advances -> ignored.
+    p.modal_dialog_active = false;
+    p.OnPageDialogClosed();
+    Check(base::g_posted_tasks.size() == 1,
+          "OnPageDialogClosed queues task once modal B closes");
+    ++p.open_generation_;
+    auto stale_for_open_gen = std::move(base::g_posted_tasks.back());
+    base::g_posted_tasks.pop_back();
+    stale_for_open_gen();
+    Check(p.shown_and_focused == before_focus,
+          "stale OnPageDialogClosed task must not run after open_generation_ changes");
+
+    // Clean close with matching generations -> restores focus once.
+    p.OnPageDialogClosed();
+    Check(base::g_posted_tasks.size() == 1,
+          "OnPageDialogClosed queues task for current open_generation_");
+    auto fresh_task = std::move(base::g_posted_tasks.back());
+    base::g_posted_tasks.pop_back();
+    fresh_task();
+    Check(p.shown_and_focused == before_focus + 1,
+          "fresh OnPageDialogClosed task restores focus when no modal is active");
   }
   std::printf("peek_lifecycle_test (life): PASS\n");
   return 0;
@@ -1762,6 +1828,7 @@ def main() -> int:
         + take("bool ZanPeekWidget::CloseInternal(CloseKind kind) {")
         + take("void ZanPeekWidget::FinishClosing(uint64_t generation, ClosingEnd end) {")
         + take("void ZanPeekWidget::OnWidgetDestroying(views::Widget* widget) {")
+        + take("void ZanPeekWidget::OnPageDialogClosed() {")
         + LIFE_MAIN
     )
     build_and_run(life, "peek_life")
