@@ -44,6 +44,7 @@ namespace zan {
 
 class ZanPeekRootView;
 class ZanPeekTabArming;
+class ZanStandaloneWebContentsHost;
 
 // Peek: previews a link in a large rounded floating card above the current
 // page without creating a tab.
@@ -254,10 +255,15 @@ class ZanPeekWidget : public content::WebContentsDelegate,
   // opening ends before the page leaves.
   std::unique_ptr<content::WebContents> TakeContents(
       bool detach_view = true,
-      bool cancel_dialogs = true);
+      bool cancel_dialogs = true,
+      bool for_promote = false);
   // Cancels the Peek page's dialogs with reset_state=true while this is still
   // its delegate. Re-entrancy safe.
   void CancelPageDialogs();
+  void AttachStandaloneHost();
+  void DetachStandaloneHost(bool for_promote = false);
+  bool HasActiveStandaloneModalDialog() const;
+  void OnStandaloneModalBlockedChanged(bool blocked);
   void CloseIfFocusMovedToBrowser(uint64_t generation);
   // Esc: closes Peek immediately.
   void OnEscape();
@@ -276,6 +282,7 @@ class ZanPeekWidget : public content::WebContentsDelegate,
   raw_ptr<BrowserWindowInterface> browser_;
 
   std::unique_ptr<content::WebContents> contents_;
+  std::unique_ptr<ZanStandaloneWebContentsHost> standalone_host_;
   class PageObserver;
   std::unique_ptr<PageObserver> page_observer_;
   std::unique_ptr<views::Widget> widget_;

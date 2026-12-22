@@ -1,0 +1,140 @@
+#ifndef CHROME_BROWSER_UI_ZAN_ZAN_STANDALONE_WEB_CONTENTS_HOST_H_
+#define CHROME_BROWSER_UI_ZAN_ZAN_STANDALONE_WEB_CONTENTS_HOST_H_
+
+#include <memory>
+#include <optional>
+
+#include "base/functional/callback.h"
+#include "base/memory/raw_ptr.h"
+#include "base/observer_list.h"
+#include "base/scoped_observation.h"
+#include "components/web_modal/web_contents_modal_dialog_host.h"
+#include "components/web_modal/web_contents_modal_dialog_manager_delegate.h"
+#include "content/public/browser/weak_document_ptr.h"
+#include "content/public/browser/web_contents_observer.h"
+#include "ui/base/page_transition_types.h"
+#include "ui/views/widget/widget.h"
+#include "ui/views/widget/widget_observer.h"
+
+class ExternalProtocolObserver;
+class GURL;
+class Profile;
+
+namespace content {
+class WebContents;
+}  // namespace content
+
+namespace download {
+class DownloadNavigationObserver;
+}  // namespace download
+
+namespace url {
+class Origin;
+}  // namespace url
+
+namespace views {
+class View;
+}  // namespace views
+
+namespace zan {
+
+// Shared TabFeatures-aligned capability host for standalone WebContents that
+// live outside a Browser's TabStripModel (Little Zan and Peek).
+//
+// Attaches idempotent tab helpers (external protocol observer, web-modal dialog
+// manager + host, page-specific content settings, permission request manager,
+// zoom controller, download navigation observer, autofill + password manager,
+// find-in-page, favicon driver) and tears down owned observers and modal dialog
+// delegate bindings cleanly before Promote or destruction so TabFeatures::Init
+// takes over with zero DCHECKs or dangling delegates.
+class ZanStandaloneWebContentsHost final
+    : public content::WebContentsObserver,
+      public web_modal::WebContentsModalDialogManagerDelegate,
+      public web_modal::WebContentsModalDialogHost,
+      public views::WidgetObserver {
+ public:
+  ZanStandaloneWebContentsHost();
+  ZanStandaloneWebContentsHost(const ZanStandaloneWebContentsHost&) = delete;
+  ZanStandaloneWebContentsHost& operator=(const ZanStandaloneWebContentsHost&) =
+      delete;
+  ~ZanStandaloneWebContentsHost() override;
+
+  // Attaches standalone capabilities to `web_contents` hosted inside
+  // `host_widget` / `content_view`. Safe to call after a previous Attach()
+  // (detaches the prior binding first).
+  void Attach(content::WebContents* web_contents,
+              Profile* profile,
+              views::Widget* host_widget,
+              views::View* content_view,
+              base::RepeatingCallback<void(bool blocked)> on_blocked_changed =
+                  base::RepeatingCallback<void(bool)>());
+
+  // Closes active web-modal dialogs, clears the modal dialog manager delegate,
+  // notifies ModalDialogHostObservers of host destruction, and releases owned
+  // WebContentsObservers before Promote or teardown. Pass `for_promote = true`
+  // only when handing the WebContents into a Browser TabStripModel so an idle
+  // self-created PermissionRequestManager can be reset for TabInterface
+  // adoption. Idempotent.
+  void DetachForPromoteOrDestroy(bool for_promote = false);
+
+  // Returns true if a web-modal dialog is currently active on the attached
+  // WebContents.
+  bool IsModalDialogActive() const;
+
+  // Forwards a user-initiated navigation targeting an allowed external scheme
+  // (e.g. monoid://, mailto:, slack://) to Chromium's ExternalProtocolHandler.
+  // Returns true when handled as an external protocol launch.
+  static bool MaybeLaunchExternalProtocol(
+      content::WebContents* source,
+      const GURL& url,
+      ui::PageTransition transition,
+      bool user_gesture,
+      const std::optional<url::Origin>& initiating_origin,
+      content::WeakDocumentPtr initiator_document);
+
+  // content::WebContentsObserver:
+  void WebContentsDestroyed() override;
+
+  // web_modal::WebContentsModalDialogManagerDelegate:
+  void SetWebContentsBlocked(content::WebContents* web_contents,
+                             bool blocked) override;
+  web_modal::WebContentsModalDialogHost* GetWebContentsModalDialogHost(
+      content::WebContents* web_contents) override;
+  bool IsWebContentsVisible(content::WebContents* web_contents) override;
+
+  // web_modal::WebContentsModalDialogHost:
+  gfx::NativeView GetHostView() const override;
+  gfx::Point GetDialogPosition(const gfx::Size& size) override;
+  gfx::Size GetMaximumDialogSize() override;
+  void AddObserver(web_modal::ModalDialogHostObserver* observer) override;
+  void RemoveObserver(web_modal::ModalDialogHostObserver* observer) override;
+  void NotifyPositionRequiresUpdate() override;
+
+  // views::WidgetObserver:
+  void OnWidgetBoundsChanged(views::Widget* widget,
+                             const gfx::Rect& new_bounds) override;
+  void OnWidgetDestroying(views::Widget* widget) override;
+
+ private:
+  gfx::Rect GetHostBounds() const;
+  gfx::Rect GetContentBoundsInHost() const;
+
+  raw_ptr<content::WebContents> web_contents_ = nullptr;
+  raw_ptr<views::Widget> host_widget_ = nullptr;
+  raw_ptr<views::View> content_view_ = nullptr;
+  base::RepeatingCallback<void(bool)> on_blocked_changed_;
+  bool detaching_ = false;
+  bool created_permission_request_manager_ = false;
+
+  std::unique_ptr<ExternalProtocolObserver> external_protocol_observer_;
+  std::unique_ptr<download::DownloadNavigationObserver>
+      download_navigation_observer_;
+
+  base::ObserverList<web_modal::ModalDialogHostObserver> observer_list_;
+  base::ScopedObservation<views::Widget, views::WidgetObserver>
+      widget_observation_{this};
+};
+
+}  // namespace zan
+
+#endif  // CHROME_BROWSER_UI_ZAN_ZAN_STANDALONE_WEB_CONTENTS_HOST_H_

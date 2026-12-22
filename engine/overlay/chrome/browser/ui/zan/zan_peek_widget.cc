@@ -37,6 +37,7 @@
 #include "chrome/browser/ui/zan/zan_peek_motion_policy.h"
 #include "chrome/browser/ui/zan/zan_peek_rail_policy.h"
 #include "chrome/browser/ui/zan/zan_peek_rail_widget.h"
+#include "chrome/browser/ui/zan/zan_standalone_web_contents_host.h"
 #include "chrome/common/pref_names.h"
 #include "components/input/native_web_keyboard_event.h"
 #include "components/javascript_dialogs/app_modal_dialog_manager.h"
@@ -1219,6 +1220,7 @@ ZanPeekWidget::~ZanPeekWidget() {
   }
   // Widgets before WebContents: a WebView must never point at a destroyed
   // WebContents.
+  DetachStandaloneHost();
   widget_.reset();
   pending_widgets_.clear();
   if (contents_) {
@@ -1359,6 +1361,7 @@ bool ZanPeekWidget::Open(const GURL& url,
   if (!EnsureWidget()) {
     return false;
   }
+  AttachStandaloneHost();
 
   content::NavigationController::LoadURLParams load_params(url);
   load_params.transition_type = ui::PAGE_TRANSITION_LINK;
@@ -1624,7 +1627,8 @@ void ZanPeekWidget::UnregisterAcceleratorsFrom(views::Widget* target) {
 
 void ZanPeekWidget::ReassertFocusIfBrowserTookIt(uint64_t generation) {
   if (!IsOpen() || open_generation_ != generation || widget_->IsActive() ||
-      open_page_dialogs_ > 0 || beforeunload_pending_) {
+      open_page_dialogs_ > 0 || beforeunload_pending_ ||
+      HasActiveStandaloneModalDialog()) {
     return;
   }
   views::Widget* browser_widget = GetBrowserWidget();
@@ -1671,14 +1675,49 @@ void ZanPeekWidget::CancelPageDialogs() {
       contents_.get(), /*reset_state=*/true);
 }
 
+void ZanPeekWidget::AttachStandaloneHost() {
+  if (!contents_ || !widget_ || !browser_) {
+    return;
+  }
+  Profile* profile = browser_->GetProfile();
+  if (!profile) {
+    return;
+  }
+  if (!standalone_host_) {
+    standalone_host_ = std::make_unique<ZanStandaloneWebContentsHost>();
+  }
+  standalone_host_->Attach(
+      contents_.get(), profile, widget_.get(), web_view_,
+      base::BindRepeating(&ZanPeekWidget::OnStandaloneModalBlockedChanged,
+                          weak_factory_.GetWeakPtr()));
+}
+
+void ZanPeekWidget::DetachStandaloneHost(bool for_promote) {
+  if (standalone_host_) {
+    standalone_host_->DetachForPromoteOrDestroy(for_promote);
+  }
+}
+
+bool ZanPeekWidget::HasActiveStandaloneModalDialog() const {
+  return standalone_host_ && standalone_host_->IsModalDialogActive();
+}
+
+void ZanPeekWidget::OnStandaloneModalBlockedChanged(bool blocked) {
+  if (!blocked) {
+    OnPageDialogClosed();
+  }
+}
+
 std::unique_ptr<content::WebContents> ZanPeekWidget::TakeContents(
     bool detach_view,
-    bool cancel_dialogs) {
+    bool cancel_dialogs,
+    bool for_promote) {
   beforeunload_pending_ = false;
   page_observer_.reset();
   if (cancel_dialogs) {
     CancelPageDialogs();
   }
+  DetachStandaloneHost(for_promote);
   // Its input back before the page leaves (for a tab, before it is shown).
   CancelOpening();
   if (web_view_ && detach_view) {
@@ -1891,7 +1930,9 @@ bool ZanPeekWidget::PromoteToTab(bool activate) {
   const int active = model->active_index();
   const int index =
       active == TabStripModel::kNoTab ? TabStripModel::kNoTab : active + 1;
-  std::unique_ptr<content::WebContents> contents = TakeContents();
+  std::unique_ptr<content::WebContents> contents =
+      TakeContents(/*detach_view=*/true, /*cancel_dialogs=*/true,
+                   /*for_promote=*/true);
   if (!contents) {
     // A dialog callback re-entered and already discarded the page.
     Close();
@@ -1953,7 +1994,9 @@ ZanPeekWidget::PromoteResult ZanPeekWidget::PromoteToSplit() {
     // explain instead of silently replacing the existing split.
     return PromoteResult::kActiveTabAlreadySplit;
   }
-  std::unique_ptr<content::WebContents> contents = TakeContents();
+  std::unique_ptr<content::WebContents> contents =
+      TakeContents(/*detach_view=*/true, /*cancel_dialogs=*/true,
+                   /*for_promote=*/true);
   if (!contents) {
     Close();
     return PromoteResult::kNotOpen;
@@ -2024,7 +2067,8 @@ void ZanPeekWidget::UpdateControls() {
 
 void ZanPeekWidget::CloseIfFocusMovedToBrowser(uint64_t generation) {
   if (!IsOpen() || open_generation_ != generation || widget_->IsActive() ||
-      open_page_dialogs_ > 0 || beforeunload_pending_) {
+      open_page_dialogs_ > 0 || beforeunload_pending_ ||
+      HasActiveStandaloneModalDialog()) {
     return;
   }
   // Switching to another application keeps Peek; clicking back into this
@@ -2046,9 +2090,17 @@ content::WebContents* ZanPeekWidget::OpenURLFromTab(
     const content::OpenURLParams& params,
     base::OnceCallback<void(content::NavigationHandle&)>
         navigation_handle_callback) {
+  if (source != contents_.get()) {
+    return nullptr;
+  }
+  if (ZanStandaloneWebContentsHost::MaybeLaunchExternalProtocol(
+          source, params.url, params.transition, params.user_gesture,
+          params.initiator_origin, content::WeakDocumentPtr())) {
+    return nullptr;
+  }
   // Same trust boundary as Open(): a Peek page may only reach http(s), in
   // place or in any other disposition.
-  if (source != contents_.get() || !IsAllowedUrl(params.url)) {
+  if (!IsAllowedUrl(params.url)) {
     return nullptr;
   }
   if (params.disposition == WindowOpenDisposition::kCurrentTab) {
@@ -2094,6 +2146,15 @@ content::WebContents* ZanPeekWidget::AddNewContents(
     const blink::mojom::WindowFeatures& window_features,
     bool user_gesture,
     bool* was_blocked) {
+  if (source == contents_.get() &&
+      ZanStandaloneWebContentsHost::MaybeLaunchExternalProtocol(
+          source, target_url, ui::PAGE_TRANSITION_LINK, user_gesture,
+          std::nullopt, content::WeakDocumentPtr())) {
+    if (was_blocked) {
+      *was_blocked = true;
+    }
+    return nullptr;
+  }
   // Peek has no popup-blocker tab helper, so only honor user-initiated
   // window.open()/target=_blank, and hand them to the browser as real tabs.
   if (!user_gesture || !browser_) {
@@ -2142,24 +2203,28 @@ content::JavaScriptDialogManager* ZanPeekWidget::GetJavaScriptDialogManager(
 }
 
 void ZanPeekWidget::OnPageDialogClosed() {
-  if (open_page_dialogs_ > 0) {
+  if (open_page_dialogs_ > 0 || HasActiveStandaloneModalDialog()) {
     return;
   }
   // The dialog's window gives activation back to its parent (the browser
   // window) only after the callback; take it back once that settled.
-  // Bound to this page: if Peek was closed or reopened on another page in
-  // between, the focus grab is stale.
+  // Bound to this page and open generation: if Peek was closed, reopened, or
+  // another modal dialog opened in between, the focus grab is stale.
   base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
       FROM_HERE, base::BindOnce(
                      [](base::WeakPtr<ZanPeekWidget> self,
-                        uint64_t generation) {
+                        uint64_t contents_generation,
+                        uint64_t open_generation) {
                        if (self && self->IsOpen() &&
-                           self->contents_generation_ == generation &&
-                           self->open_page_dialogs_ == 0) {
+                           self->contents_generation_ == contents_generation &&
+                           self->open_generation_ == open_generation &&
+                           self->open_page_dialogs_ == 0 &&
+                           !self->HasActiveStandaloneModalDialog()) {
                          self->ShowAndFocus();
                        }
                      },
-                     weak_factory_.GetWeakPtr(), contents_generation_));
+                     weak_factory_.GetWeakPtr(), contents_generation_,
+                     open_generation_));
 }
 
 bool ZanPeekWidget::CanHandleAccelerators() const {

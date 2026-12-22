@@ -23,7 +23,6 @@
 #include "build/build_config.h"
 #include "chrome/browser/autocomplete/autocomplete_classifier_factory.h"
 #include "chrome/browser/browser_process.h"
-#include "chrome/browser/content_settings/page_specific_content_settings_delegate.h"
 #include "chrome/browser/file_select_helper.h"
 #include "chrome/browser/lifetime/application_lifetime_desktop.h"
 #include "chrome/browser/lifetime/browser_shutdown.h"
@@ -50,13 +49,13 @@
 #include "chrome/browser/ui/zan/zan_omnibox_session.h"
 #include "chrome/browser/ui/zan/zan_overlay_widget.h"
 #include "chrome/browser/ui/zan/zan_shared_store.h"
+#include "chrome/browser/ui/zan/zan_standalone_web_contents_host.h"
 #include "chrome/browser/ui/zan/zan_switches.h"
 #include "chrome/browser/ui/zan/zan_toast_widget.h"
 #include "chrome/browser/ui/zan/zan_window_backdrop.h"
 #include "chrome/browser/ui/zan/zan_window_group.h"
 #include "chrome/common/chrome_switches.h"
 #include "chrome/common/pref_names.h"
-#include "components/content_settings/browser/page_specific_content_settings.h"
 #include "components/input/native_web_keyboard_event.h"
 #include "components/javascript_dialogs/app_modal_dialog_manager.h"
 #include "components/keep_alive_registry/keep_alive_registry.h"
@@ -78,6 +77,7 @@
 #include "content/public/browser/reload_type.h"
 #include "content/public/browser/render_frame_host.h"
 #include "content/public/browser/site_instance.h"
+#include "content/public/browser/weak_document_ptr.h"
 #include "content/public/browser/web_contents.h"
 #include "content/public/browser/web_contents_delegate.h"
 #include "content/public/common/content_switches.h"
@@ -136,12 +136,16 @@ bool DismissLittleZan(views::Widget*, base::RepeatingClosure done);
 #elif BUILDFLAG(IS_WIN)
 #include <windows.h>
 
+#include "base/path_service.h"
 #include "base/scoped_observation.h"
 #include "chrome/browser/ui/zan/zan_remote_gpu_win.h"
 #include "chrome/browser/ui/zan/zan_vsync_pump.h"
+#include "chrome/browser/ui/zan/zan_win_identity_policy.h"
+#include "chrome/install_static/install_util.h"
 #include "content/public/browser/gpu_data_manager.h"
 #include "content/public/browser/gpu_data_manager_observer.h"
 #include "ui/aura/window.h"
+#include "ui/base/win/shell.h"
 #include "ui/views/widget/desktop_aura/desktop_native_widget_aura.h"
 #include "ui/views/widget/desktop_aura/desktop_window_tree_host_win.h"
 #include "ui/views/win/hwnd_util.h"
@@ -170,6 +174,39 @@ constexpr int kCommand =
     BUILDFLAG(IS_MAC) ? ui::EF_COMMAND_DOWN : ui::EF_CONTROL_DOWN;
 
 #if BUILDFLAG(IS_WIN)
+void ApplyLittleZanTaskbarIdentityWin(HWND hwnd) {
+  if (!hwnd) {
+    return;
+  }
+  const std::wstring app_id = install_static::GetBaseAppId();
+  base::FilePath exe_path;
+  if (base::PathService::Get(base::FILE_EXE, &exe_path)) {
+    const auto is_regular_file = [](const std::wstring& path) {
+      if (path.empty()) {
+        return false;
+      }
+      const DWORD attrs = ::GetFileAttributesW(path.c_str());
+      return attrs != INVALID_FILE_ATTRIBUTES &&
+             !(attrs & FILE_ATTRIBUTE_DIRECTORY);
+    };
+    const WinLauncherPaths candidates =
+        ResolveWinLauncherPaths(exe_path.value());
+    const bool launcher_exists = is_regular_file(candidates.launcher_exe);
+    const bool icon_exists =
+        launcher_exists && is_regular_file(candidates.icon_ico);
+    const WinRelaunchDetails details =
+        ResolveWinRelaunchDetails(exe_path.value(), launcher_exists,
+                                  icon_exists);
+    if (!details.command_line.empty()) {
+      ui::win::SetAppDetailsForWindow(app_id, base::FilePath(details.icon_path),
+                                      0, details.command_line,
+                                      details.pinned_name, hwnd);
+      return;
+    }
+  }
+  ui::win::SetAppIdForWindow(app_id, hwnd);
+}
+
 // Chromium's extended client frame with the whole top row the bar's: the bar
 // draws the window's buttons (winCaptionButtons), DWM only a 1 px top frame.
 class LittleZanFrame final : public views::DesktopWindowTreeHostWin,
@@ -177,6 +214,9 @@ class LittleZanFrame final : public views::DesktopWindowTreeHostWin,
  public:
   using DesktopWindowTreeHostWin::DesktopWindowTreeHostWin;
 
+  void ApplyTaskbarIdentity() {
+    ApplyLittleZanTaskbarIdentityWin(GetHWND());
+  }
   void WatchBackdrop(base::RepeatingClosure refresh) {
     refresh_backdrop_ = std::move(refresh);
     gpu_observation_.Observe(content::GpuDataManager::GetInstance());
@@ -217,6 +257,7 @@ class LittleZanFrame final : public views::DesktopWindowTreeHostWin,
     refresh_backdrop_.Reset();
     on_fullscreen_changed_.Reset();
     DetachStandaloneWindowBackdropWin(GetHWND());
+    ui::win::ClearWindowPropertyStore(GetHWND());
     DesktopWindowTreeHostWin::HandleDestroying();
   }
 
@@ -308,6 +349,7 @@ class LittleZan final : public views::WidgetDelegate,
       omnibox_session_->Reset();
     }
     DetachBar();
+    standalone_host_.DetachForPromoteOrDestroy();
     // Init may fail before the widget observer owns teardown.
     if (contents_) {
       contents_->SetDelegate(nullptr);
@@ -384,6 +426,7 @@ class LittleZan final : public views::WidgetDelegate,
       bar_->layer()->SetFillsBoundsOpaquely(false);
     }
 #elif BUILDFLAG(IS_WIN)
+    host->ApplyTaskbarIdentity();
     host->WatchBackdrop(
         base::BindRepeating(&LittleZan::ApplyFrame, weak_.GetWeakPtr()));
     host->WatchFullscreen(base::BindRepeating(
@@ -392,15 +435,7 @@ class LittleZan final : public views::WidgetDelegate,
     widget_->CenterWindow(gfx::Size(1080, 760));
     contents_->SetDelegate(this);
     page_->SetWebContents(contents_.get());
-    if (!content_settings::PageSpecificContentSettings::
-            GetDelegateForWebContents(contents_.get())) {
-      content_settings::PageSpecificContentSettings::CreateForWebContents(
-          contents_.get(),
-          std::make_unique<PageSpecificContentSettingsDelegate>(
-              contents_.get()));
-    }
-    permissions::PermissionRequestManager::CreateForWebContents(
-        contents_.get());
+    standalone_host_.Attach(contents_.get(), profile_, widget_.get(), page_);
     if (!AttachInvarNativeViewPlatform(bar_, NativeBar(), false,
                                        SurfaceKey())) {
       return false;
@@ -651,6 +686,7 @@ class LittleZan final : public views::WidgetDelegate,
       omnibox_session_->Reset();
     }
     DetachBar();
+    standalone_host_.DetachForPromoteOrDestroy();
     if (contents_) {
       page_->SetWebContents(nullptr);
       contents_.reset();
@@ -1356,6 +1392,7 @@ class LittleZan final : public views::WidgetDelegate,
       return false;
     }
     auto promoted = contents_->GetWeakPtr();
+    standalone_host_.DetachForPromoteOrDestroy(/*for_promote=*/true);
     contents_->SetDelegate(nullptr);
     weak_target->GetTabStripModel()->AppendWebContents(std::move(contents_),
                                                        true);
@@ -1512,8 +1549,15 @@ class LittleZan final : public views::WidgetDelegate,
       content::WebContents* source,
       const content::OpenURLParams& params,
       base::OnceCallback<void(content::NavigationHandle&)> callback) override {
-    if (source != contents_.get() ||
-        !AllowLittleZanOpen(params.url.scheme(), TargetOf(params.disposition),
+    if (source != contents_.get()) {
+      return nullptr;
+    }
+    if (ZanStandaloneWebContentsHost::MaybeLaunchExternalProtocol(
+            source, params.url, params.transition, params.user_gesture,
+            params.initiator_origin, content::WeakDocumentPtr())) {
+      return nullptr;
+    }
+    if (!AllowLittleZanOpen(params.url.scheme(), TargetOf(params.disposition),
                             params.user_gesture)) {
       return nullptr;
     }
@@ -1538,8 +1582,15 @@ class LittleZan final : public views::WidgetDelegate,
     if (was_blocked) {
       *was_blocked = true;
     }
-    if (source != contents_.get() ||
-        !AllowLittleZanOpen(target_url.scheme(), TargetOf(disposition),
+    if (source != contents_.get()) {
+      return nullptr;
+    }
+    if (ZanStandaloneWebContentsHost::MaybeLaunchExternalProtocol(
+            source, target_url, ui::PAGE_TRANSITION_LINK, user_gesture,
+            std::nullopt, content::WeakDocumentPtr())) {
+      return nullptr;
+    }
+    if (!AllowLittleZanOpen(target_url.scheme(), TargetOf(disposition),
                             user_gesture)) {
       return nullptr;
     }
@@ -1576,6 +1627,7 @@ class LittleZan final : public views::WidgetDelegate,
   raw_ptr<Profile> profile_;
   const std::string profile_id_;
   std::unique_ptr<content::WebContents> contents_;
+  ZanStandaloneWebContentsHost standalone_host_;
   std::unique_ptr<views::Widget> widget_;
   raw_ptr<views::WebView> page_ = nullptr;
   raw_ptr<views::NativeViewHost> bar_ = nullptr;
