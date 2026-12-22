@@ -972,10 +972,16 @@ struct EdgeProbeInvar {
   explicit EdgeProbeInvar(RemoteHost& host) : h(host) {
     h.api.on_invalidate = [this](int id) { Schedule(id); };
     h.api.on_tick = [this] { Tick(); };
+    h.api.on_unpause = [this](int id) {
+      if (pending[id])
+        Schedule(id);
+    };
   }
 
   void Schedule(int id) {
     pending[id] = true;
+    if (h.api.paused[id])
+      return;
     bool& flag = ticking ? scheduled_in_tick : scheduled_external;
     if (!flag) {
       flag = true;
@@ -988,11 +994,11 @@ struct EdgeProbeInvar {
     ticking = true;
     scheduled_in_tick = scheduled_external = false;
     for (auto& [id, want] : pending) {
-      if (!want)
+      if (!want || h.api.paused[id])
         continue;
       want = false;
       const uint64_t n = ++serial[id];
-      const Lease key{1, 1, n, unsigned(id), unsigned((n - 1) % 3)};
+      const Lease key{h.epoch_, 1, n, unsigned(id), unsigned((n - 1) % 3)};
       assert(RemoteHost::Packet(&h, key, &payload, n == 1 ? 3 : 1) == 1);
       ++frames;
     }
@@ -1150,10 +1156,12 @@ void TestPrepareShowLockSurvivesResizeUnbindAndTargetChange() {
 }
 
 void TestStalePreHideWithSidebarQueuedFreshFrame() {
+  // Legacy (< ZAN_REMOTE_WITH_PAUSED) compatibility path:
   // When sidebar keeps can_tick true during overlay Prepare(), the reopened
   // frame is queued behind an in-flight pre-hide draw. Discarding the stale
   // draw must immediately dispatch the queued fresh frame via SubmitNext().
   RemoteHost h;
+  h.paused_api_ = false;
   EdgeProbeInvar iv(h);
   views::NativeViewHost side;
   views::NativeViewHost over;
@@ -1279,4 +1287,355 @@ void TestStalePreHideSyncOnlyReopen() {
   assert(fresh.key.serial == 3);
   h.Resolve(fresh, true, false, {3});
   assert(B.layer.PrepareTransferableResource(res) && res == 3);
+}
+
+void TestBusyOverlayPausedWhileIdleSidebarTicks() {
+  // Regression test for Track 9 (Slot starvation on surface=2 Overlay):
+  // When surface 2 (Overlay) is busy drawing while surface 1 (Sidebar) is idle,
+  // repeated ticks driven by Sidebar must keep surface 2 paused so Invar never
+  // drains its remaining slots into B.flow.pending_. Once surface 2 resolves,
+  // it unpauses automatically and immediately drives its next frame.
+  RemoteHost h;
+  EdgeProbeInvar iv(h);
+  views::NativeViewHost side;
+  views::NativeViewHost over;
+  side.size_ = {240, 800};
+  over.size_ = {900, 600};
+  h.Sync(1, &side, 0);
+  h.Sync(2, &over, 0);
+  auto& A = h.surfaces_[1];
+  auto& B = h.surfaces_[2];
+  h.timer_.Fire();
+  assert(!A.NeedsBind() && !B.NeedsBind());
+
+  // Start Overlay frame 1; after Tick(), B is busy and paused while A stays unpaused.
+  iv.Schedule(2);
+  h.timer_.Fire();
+  assert(B.flow.busy() && h.api.paused[2]);
+  assert(!A.flow.busy() && !h.api.paused[1]);
+  const Reply b1 = LastSent(h, 2, Action::kDraw);
+  assert(b1.key.serial == 1);
+
+  // While Overlay frame 1 is still in flight, invalidate both surfaces repeatedly
+  // and tick Sidebar 4 times: Sidebar presents 4 frames, Overlay queues 0 extra frames.
+  int res = 0;
+  for (int i = 1; i <= 4; ++i) {
+    iv.Schedule(2);
+    iv.Schedule(1);
+    assert(h.timer_.IsRunning());
+    h.timer_.Fire();
+    assert(A.flow.busy() && h.api.paused[1]);
+    assert(B.flow.busy() && !B.flow.has_pending() && h.api.paused[2]);
+    assert(iv.serial[2] == 1 && iv.serial[1] == uint64_t(i));
+    h.Resolve(LastSent(h, 1, Action::kDraw), true, false, {100 + i});
+    assert(A.layer.PrepareTransferableResource(res) && res == 100 + i);
+    assert(!h.api.paused[1]);
+  }
+  assert(B.flow.busy() && !B.flow.has_pending() && iv.pending[2]);
+
+  // Overlay frame 1 resolves: automatically unpauses, triggers Wake -> 0ms timer,
+  // and next Tick immediately draws and presents Overlay serial 2.
+  h.Resolve(b1, true, false, {201});
+  assert(B.layer.PrepareTransferableResource(res) && res == 201);
+  assert(!h.api.paused[2]);
+  assert(h.timer_.IsRunning() && h.delay == 0);
+  h.timer_.Fire();
+  assert(B.flow.busy() && h.api.paused[2]);
+  const Reply b2 = LastSent(h, 2, Action::kDraw);
+  assert(b2.key.serial == 2);
+  h.Resolve(b2, true, false, {202});
+  assert(B.layer.PrepareTransferableResource(res) && res == 202);
+  assert(!h.api.paused[2]);
+}
+
+void TestUnpauseInResolvePreservesVsyncPacing() {
+  // Case 1: Resolve(settling=true) unpauses under pacing_settling_=true so
+  // Invar's unpause Wake() preserves VSync pacing instead of 0ms spin.
+  {
+    RemoteHost h;
+    EdgeProbeInvar iv(h);
+    views::NativeViewHost over;
+    over.size_ = {900, 600};
+    h.Sync(2, &over, 0);
+    auto& B = h.surfaces_[2];
+    h.timer_.Fire();
+
+    iv.Schedule(2);
+    h.timer_.Fire();
+    assert(B.flow.busy() && h.api.paused[2]);
+    const Reply d1 = LastSent(h, 2, Action::kDraw);
+    // Pending work arrives while paused; Resolve(settling=true) unpauses.
+    iv.Schedule(2);
+    h.Resolve(d1, true, /*settling=*/true, {301});
+    int res = 0;
+    assert(B.layer.PrepareTransferableResource(res) && res == 301);
+    assert(!h.api.paused[2]);
+    assert(!h.wake_immediate_);
+    assert(B.layer.compositor.anim_observer == &h);
+    assert(h.timer_.IsRunning() && h.delay == RemoteHost::kVsyncFallbackMs);
+
+    B.layer.compositor.Step();
+    assert(B.flow.busy() && LastSent(h, 2, Action::kDraw).key.serial == 2);
+  }
+
+  // Case 2: Continuous in-tick animation (wake_pending_ && !wake_immediate_)
+  // resolving with settling=false also preserves VSync pacing on unpause.
+  {
+    RemoteHost h;
+    views::NativeViewHost over;
+    over.size_ = {900, 600};
+    h.Sync(2, &over, 0);
+    auto& B = h.surfaces_[2];
+    h.timer_.Fire();
+
+    NSData payload{64};
+    bool pending_anim = false;
+    h.api.on_unpause = [&](int id) {
+      if (id == 2 && pending_anim)
+        RemoteHost::Wake(&h);
+    };
+    h.api.on_tick = [&] {
+      if (h.api.ticked == 2) {
+        RemoteHost::Wake(&h);
+        pending_anim = true;
+        assert(RemoteHost::Packet(&h, {1, 1, 1, 2, 0}, &payload, 3) == 1);
+      }
+    };
+    RemoteHost::Wake(&h);
+    h.timer_.Fire();
+    assert(B.flow.busy() && h.api.paused[2]);
+    assert(h.wake_pending_ && !h.wake_immediate_);
+
+    h.Resolve(LastSent(h, 2, Action::kDraw), true, /*settling=*/false, {302});
+    int res = 0;
+    assert(B.layer.PrepareTransferableResource(res) && res == 302);
+    assert(!h.api.paused[2]);
+    assert(!h.wake_immediate_);
+    assert(B.layer.compositor.anim_observer == &h);
+    assert(h.timer_.IsRunning() && h.delay == RemoteHost::kVsyncFallbackMs);
+  }
+}
+
+void TestParkAndResetGpuPauseSurfaces() {
+  RemoteHost h;
+  EdgeProbeInvar iv(h);
+  views::NativeViewHost side;
+  views::NativeViewHost over;
+  side.size_ = {240, 800};
+  over.size_ = {900, 600};
+  h.Sync(1, &side, 0);
+  h.Sync(2, &over, 0);
+  auto& A = h.surfaces_[1];
+  auto& B = h.surfaces_[2];
+  h.timer_.Fire();
+
+  iv.Schedule(1);
+  iv.Schedule(2);
+  h.timer_.Fire();
+  h.Resolve(LastSent(h, 1, Action::kDraw), true, false, {401});
+  h.Resolve(LastSent(h, 2, Action::kDraw), true, false, {402});
+  assert(!h.api.paused[1] && !h.api.paused[2]);
+
+  // Park(2) immediately pauses surface 2 while leaving surface 1 unpaused.
+  h.Park(2);
+  assert(h.api.paused[2]);
+  assert(!h.api.paused[1]);
+
+  // ResetGpu() via Lost() pauses all surfaces so starvation timers stop during backoff.
+  h.Lost();
+  assert(h.api.paused[1] && h.api.paused[2]);
+
+  // Reconnect channel and reopen; Sync + Prepare unpauses inside in_tick_
+  // without arming a spurious 0ms timer after the frame draws.
+  h.channel_ = std::make_shared<RemoteHost::Channel>();
+  h.retry_pending_ = false;
+  h.timer_.Stop();
+  iv.serial.clear();
+  iv.pending[2] = true;
+  h.Sync(1, &side, 0);
+  h.Sync(2, &over, 0);
+  h.Prepare(2, &over, 0);
+  assert(!A.NeedsBind() && !B.NeedsBind());
+  assert(!h.api.paused[1]);
+  assert(!h.timer_.IsRunning());
+  assert(B.flow.busy() && h.api.paused[2]);
+
+  // Circuit breaker trip pauses all surfaces via FinishTrip() -> ResetGpu().
+  h.TripCircuitBreaker(MacRemoteRejectReason::kChannelLostBudgetExceeded);
+  assert(h.api.paused[1] && h.api.paused[2]);
+}
+
+void TestStalePreHideWithSetPausedDefersFreshFrame() {
+  // With paused_api_=true, quick reopen while a pre-hide draw is still in flight
+  // keeps B paused during Sidebar's tick (no premature pending queue). Once the
+  // stale draw resolves and is discarded, show_lock is preserved and B unpauses
+  // immediately to draw serial 3.
+  RemoteHost h;
+  assert(h.paused_api_);
+  EdgeProbeInvar iv(h);
+  views::NativeViewHost side;
+  views::NativeViewHost over;
+  side.size_ = {240, 800};
+  over.size_ = {900, 600};
+  h.Sync(1, &side, 0);
+  h.Sync(2, &over, 0);
+  auto& B = h.surfaces_[2];
+  h.timer_.Fire();
+  iv.Schedule(1);
+  iv.Schedule(2);
+  h.timer_.Fire();
+  h.Resolve(LastSent(h, 1, Action::kDraw), true, false, {11});
+  h.Resolve(LastSent(h, 2, Action::kDraw), true, false, {21});
+  int res = 0;
+  assert(B.layer.PrepareTransferableResource(res) && res == 21);
+
+  // Overlay frame 2 is in flight when parked.
+  iv.Schedule(2);
+  h.timer_.Fire();
+  const Reply stale = LastSent(h, 2, Action::kDraw);
+  assert(stale.key.serial == 2 && B.flow.busy() && h.api.paused[2]);
+  h.Park(2);
+  over.layer_.SetVisible(false);
+  B.layer.compositor.visible = false;
+
+  // Quick reopen while Sidebar is idle: api_->tick() runs for Sidebar,
+  // but B stays paused and does NOT enqueue serial 3 behind stale serial 2.
+  h.Sync(2, &over, 0);
+  h.Prepare(2, &over, 0);
+  assert(!h.api.paused[1] && h.api.paused[2]);
+  assert(B.flow.busy() && !B.flow.has_pending() && B.preparing && B.show_lock);
+  assert(iv.serial[2] == 2 && iv.pending[2]);
+  over.layer_.SetVisible(true);
+  B.layer.compositor.Show(true);
+  h.Sync(2, &over, 0);
+
+  // Stale serial 2 resolves -> discarded, show_lock preserved, B unpauses & schedules 0ms.
+  h.Resolve(stale, true, false, {22});
+  assert(!B.layer.PrepareTransferableResource(res));
+  assert(B.preparing && B.show_lock && !B.flow.busy() && !h.api.paused[2]);
+  assert(h.timer_.IsRunning() && h.delay == 0);
+  h.Resolve(LastSent(h, 2, Action::kRelease), true, false, {220});
+
+  // Next 0ms tick immediately pulls serial 3 and presents it.
+  h.timer_.Fire();
+  const Reply fresh = LastSent(h, 2, Action::kDraw);
+  assert(fresh.key.serial == 3 && B.flow.busy() && h.api.paused[2]);
+  h.Resolve(fresh, true, false, {23});
+  assert(B.layer.PrepareTransferableResource(res) && res == 23);
+  assert(!B.preparing && !B.show_lock && B.layer.compositor.active_locks == 0);
+  assert(!h.api.paused[2]);
+}
+
+void TestWatchWaitingPausesSurface() {
+  // When s.watch->waiting() is true (awaiting Viz presentation receipt),
+  // the watched surface is paused so another surface's tick cannot drain its slots.
+  RemoteHost h;
+  EdgeProbeInvar iv(h);
+  views::NativeViewHost side;
+  views::NativeViewHost rail;
+  side.size_ = {240, 800};
+  rail.size_ = {720, 41};
+  h.Sync(1, &side, 0);
+  h.Sync(2, &rail, 0);
+  auto& A = h.surfaces_[1];
+  auto& B = h.surfaces_[2];
+  B.watch = std::make_unique<RailPresentation>();
+  h.timer_.Fire();
+  assert(!A.NeedsBind() && !B.NeedsBind());
+
+  B.watch->is_waiting = true;
+  iv.Schedule(2);
+  iv.Schedule(1);
+  h.timer_.Fire();
+  assert(A.flow.busy() && iv.serial[1] == 1);
+  assert(h.api.paused[2] && iv.serial[2] == 0 && !B.flow.busy() && !B.flow.has_pending());
+  h.Resolve(LastSent(h, 1, Action::kDraw), true, false, {501});
+
+  // Once presentation receipt finishes, surface 2 unpauses and ticks cleanly.
+  B.watch->is_waiting = false;
+  h.Schedule(0);
+  h.timer_.Fire();
+  assert(B.flow.busy() && iv.serial[2] == 1);
+  h.Resolve(LastSent(h, 2, Action::kDraw), true, false, {502});
+  int res = 0;
+  assert(B.layer.PrepareTransferableResource(res) && res == 502);
+  assert(!h.api.paused[2]);
+}
+
+void TestRemountAfterHostEraseUnpausesInvarSurface() {
+  // Regression test for P1 remount desync:
+  // Sync(2, nullptr, 0) unbinds, pauses Invar surface 2, and erases surfaces_[2]
+  // while the Invar IVSurface stays alive (paused=true). Remounting the same id
+  // must unconditionally send set_paused(2, 0) so the surface resumes rendering.
+  RemoteHost h;
+  EdgeProbeInvar iv(h);
+  views::NativeViewHost over;
+  over.size_ = {900, 600};
+  h.Sync(2, &over, 0);
+  h.timer_.Fire();
+  iv.Schedule(2);
+  h.timer_.Fire();
+  h.Resolve(LastSent(h, 2, Action::kDraw), true, false, {601});
+  int res = 0;
+  assert(h.surfaces_[2].layer.PrepareTransferableResource(res) && res == 601);
+  assert(!h.api.paused[2]);
+
+  // Unmount host layer without detaching Invar surface: kUnbind + pause + erase.
+  h.Sync(2, nullptr, 0);
+  h.timer_.Fire();
+  assert(LastSent(h, 2, Action::kUnbind).key.surface == 2);
+  assert(h.api.paused[2]);
+  h.Resolve(LastSent(h, 2, Action::kUnbind), true, false, {});
+  h.timer_.Fire();
+  assert(h.surfaces_.count(2) == 0);
+  assert(h.api.paused[2]);
+
+  // Remount same id=2: fresh host Surface must unpause Invar and render cleanly.
+  iv.serial[2] = 0;
+  iv.Schedule(2);
+  h.Sync(2, &over, 0);
+  h.timer_.Fire();
+  assert(h.surfaces_.count(2) == 1);
+  assert(!h.surfaces_[2].NeedsBind() && h.surfaces_[2].flow.busy());
+  const Reply draw = LastSent(h, 2, Action::kDraw);
+  assert(draw.key.serial == 1);
+  h.Resolve(draw, true, false, {602});
+  assert(h.surfaces_[2].layer.PrepareTransferableResource(res) && res == 602);
+  assert(!h.api.paused[2]);
+}
+
+void TestReuseSidBeforeHostErasePausesNewInvarSurface() {
+  // Regression test for P1 sid-reuse desync:
+  // If Invar detaches old surface 2 and creates a fresh IVSurface with the same
+  // id=2 (default paused=false) before RemoteHost erases its old unbinding entry,
+  // the next Tick() must still send set_paused(2, 1) so Sidebar's tick cannot
+  // encode packets for the unready reused surface.
+  RemoteHost h;
+  EdgeProbeInvar iv(h);
+  views::NativeViewHost side;
+  views::NativeViewHost over;
+  side.size_ = {240, 800};
+  over.size_ = {900, 600};
+  h.Sync(1, &side, 0);
+  h.Sync(2, &over, 0);
+  h.timer_.Fire();
+  iv.Schedule(2);
+  h.timer_.Fire();
+  h.Resolve(LastSent(h, 2, Action::kDraw), true, false, {701});
+
+  // Start unbinding surface 2; old entry remains in surfaces_ until kUnbind completes.
+  h.Sync(2, nullptr, 0);
+  h.timer_.Fire();
+  assert(h.surfaces_[2].unbinding && h.api.paused[2]);
+
+  // Invar detaches old surface 2 and reuses sid=2 with paused=false before host erase.
+  h.api.paused[2] = false;
+  iv.serial[2] = 0;
+  iv.Schedule(2);
+  iv.Schedule(1);
+  h.timer_.Fire();
+
+  assert(h.api.paused[2]);
+  assert(iv.serial[1] == 1 && h.surfaces_[1].flow.busy());
+  assert(iv.serial[2] == 0);
 }

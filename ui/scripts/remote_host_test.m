@@ -773,6 +773,39 @@ static void test_unhandled_key_consumption(void) {
   puts("REMOTE_UNHANDLED_KEY_OK consumed->YES, pass-through->NO, legacy->NO");
 }
 
+static void test_set_paused(void) {
+  many = 1;
+  counts[1] = 0;
+  counts[2] = 0;
+  assert(api->start(NULL, wake, enqueue, 10,
+                    ZAN_REMOTE_SIDEBAR | ZAN_REMOTE_OVERLAY |
+                        ZAN_REMOTE_DEVICE_REPORTS) == ZAN_REMOTE_WITH_PAUSED);
+  assert(api->set_paused != NULL);
+  ZanInvarHostVtable host = {.struct_size = sizeof(host)};
+  assert(api->attach("sidebar", 7, 0, &host, NULL) == 1);
+  assert(api->attach("overlay", 7, 1, &host, NULL) == 2);
+  assert(api->resize(1, 240, 640, 1));
+  assert(api->resize(2, 960, 720, 1));
+  api->set_paused(2, 1);
+  api->invalidate(1);
+  api->invalidate(2);
+  assert(api->tick(NSProcessInfo.processInfo.systemUptime * 1000));
+  assert(counts[1] == 1 && counts[2] == 0);
+  api->retire(seen[1][0], 0);
+  unsigned wakes_before = wakes;
+  api->set_paused(2, 0);
+  assert(wakes > wakes_before);
+  assert(api->tick(NSProcessInfo.processInfo.systemUptime * 1000));
+  assert(counts[2] == 1);
+  api->retire(seen[2][0], 0);
+  api->detach(2);
+  api->detach(1);
+  many = 0;
+  counts[1] = 0;
+  counts[2] = 0;
+  puts("REMOTE_PAUSED_OK level=8, paused surface skipped, unpause wakes and ticks");
+}
+
 int main(int argc, char **argv) {
   @autoreleasepool {
     setbuf(stdout, NULL);
@@ -794,6 +827,7 @@ int main(int argc, char **argv) {
       api->detach(1);
       test_scales();
       test_unhandled_key_consumption();
+      test_set_paused();
       test_diagnostics(@(argv[2]));
       NSView *local = [NSView new];
       ZanApplyNativeClip(local, 12);

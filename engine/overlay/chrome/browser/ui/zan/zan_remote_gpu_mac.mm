@@ -407,6 +407,7 @@ class RemoteHost final : public gpu::mojom::ZanFrameClient,
     omnibox_delta_ = level >= ZAN_REMOTE_WITH_OMNIBOX_DELTA;
     split_header_ = level >= ZAN_REMOTE_WITH_SPLIT_HEADER;
     reports_ = level >= ZAN_REMOTE_WITH_REPORTS && api->report;
+    paused_api_ = level >= ZAN_REMOTE_WITH_PAUSED && api->set_paused;
     if (receipts_)
       cc::SetZanFrameObserver(&RemoteHost::Submitted);
     api_ = api;
@@ -465,6 +466,7 @@ class RemoteHost final : public gpu::mojom::ZanFrameClient,
       s.flow.DiscardPending([this](Lease key) { api_->retire(key, 1); });
       s.dirty = true;
     }
+    SyncPause(id, true);
   }
 
   bool ConfigureSurface(Surface& s, views::NativeViewHost* host, int radius) {
@@ -564,6 +566,17 @@ class RemoteHost final : public gpu::mojom::ZanFrameClient,
   }
 
  private:
+  bool SurfaceReadyToTick(Surface& s, bool show) const {
+    return show && !s.NeedsBind() && !s.flow.busy() && !s.flow.has_pending() &&
+           !(s.watch && s.watch->waiting());
+  }
+
+  void SyncPause(int id, bool paused) {
+    if (!paused_api_ || !api_ || !api_->set_paused)
+      return;
+    api_->set_paused(id, paused ? 1 : 0);
+  }
+
   static void Submitted(const viz::LocalSurfaceId& source,
                         const viz::CompositorFrame& frame) {
     for (auto& [id, s] : Get().surfaces_) {
@@ -757,12 +770,17 @@ class RemoteHost final : public gpu::mojom::ZanFrameClient,
         SubmitNext(s);
       if (health_.is_tripped() || retry_pending_)
         return;
-      can_tick |= show && !s.NeedsBind() && !s.flow.busy();
+      const bool ready = SurfaceReadyToTick(s, show);
+      if (!ready)
+        SyncPause(id, true);
+      can_tick |= ready;
       ++it;
     }
     if (!can_tick)
       return;
     if (!channel_) {
+      for (const auto& entry : surfaces_)
+        SyncPause(entry.first, true);
       if (!connecting_) {
         connecting_ = true;
         content::GetGpuChannelEstablishFactory()->EstablishGpuChannel(
@@ -770,9 +788,13 @@ class RemoteHost final : public gpu::mojom::ZanFrameClient,
       }
       return;
     }
+    in_tick_ = true;
+    for (auto& [id, s] : surfaces_) {
+      if (SurfaceReadyToTick(s, s.CanProduceFrame()))
+        SyncPause(id, false);
+    }
     wake_pending_ = false;
     wake_immediate_ = false;
-    in_tick_ = true;
     api_->tick(NSProcessInfo.processInfo.systemUptime * 1000);
     in_tick_ = false;
     if (health_.is_tripped()) {
@@ -787,6 +809,8 @@ class RemoteHost final : public gpu::mojom::ZanFrameClient,
       if (!s.NeedsBind() && ShouldReleaseShowLockAfterPrepareTick(
                                 s.preparing, s.flow.busy(), s.unbinding))
         s.ReleaseShowLock();
+      if (!SurfaceReadyToTick(s, s.CanProduceFrame()))
+        SyncPause(id, true);
       any_busy |= s.flow.busy();
     }
     if (!any_busy)
@@ -882,6 +906,7 @@ class RemoteHost final : public gpu::mojom::ZanFrameClient,
       s.resizing = false;
       s.dirty = !health_.is_tripped();
       s.unbinding = false;
+      SyncPause(id, true);
     }
     images_.reset();
     channel_.reset();
@@ -1261,6 +1286,17 @@ class RemoteHost final : public gpu::mojom::ZanFrameClient,
         s.ReleaseShowLock();
       SubmitNext(s);
     }
+    if (SurfaceReadyToTick(s, s.CanProduceFrame())) {
+      if (settling || (wake_pending_ && !wake_immediate_)) {
+        const bool prev_settling = std::exchange(pacing_settling_, true);
+        SyncPause(key.surface, false);
+        pacing_settling_ = prev_settling;
+      } else {
+        SyncPause(key.surface, false);
+      }
+    } else {
+      SyncPause(key.surface, true);
+    }
     if (s.NeedsBind() || reschedule_now)
       Schedule(0);
     else
@@ -1304,6 +1340,7 @@ class RemoteHost final : public gpu::mojom::ZanFrameClient,
   bool omnibox_delta_ = false;
   bool split_header_ = false;
   bool reports_ = false;
+  bool paused_api_ = false;
   bool pacing_settling_ = false;
   bool in_tick_ = false;
   bool wake_pending_ = false;
