@@ -90,13 +90,13 @@ test "App menu cascading layout keeps main card at 0px drift across right expand
   debug_assert(r_flipped.bounds.x + main_in_win_x == r_closed.main_card_x, "screen x of main card is invariant")
 
   // 3. Narrow work_area where neither side fits without overlap: pick the side with smaller horizontal overlap.
-  let narrow = PopupRect::{ x: 0, y: 0, w: 450, h: 720 }
+  let narrow = PopupRect::{ x: 0, y: 0, w: 2 * APP_MENU_CARD_W + 2, h: 720 }
   let narrow_left_anchor = PopupRect::{ x: 8, y: 40, w: 0, h: 0 }
   guard app_menu_popup_layout(narrow, narrow_left_anchor, 320, true, 240, 220) is Some(nl) else { panic("narrow left") }
-  debug_assert(!nl.flipped_left && nl.main_card_x == 8 && nl.sub_card_x == 218,
-    "narrow area (main x=8): right clamped x=218 (14pt overlap) beats left x=8 (224pt overlap)")
-  let narrow_right_anchor = PopupRect::{ x: 218, y: 40, w: 0, h: 0 }
+  debug_assert(!nl.flipped_left && nl.main_card_x == 8 && nl.sub_card_x == 202,
+    "narrow area (main x=8): right clamped x=202 (14pt overlap) beats left x=8 (208pt overlap)")
+  let narrow_right_anchor = PopupRect::{ x: 202, y: 40, w: 0, h: 0 }
   guard app_menu_popup_layout(narrow, narrow_right_anchor, 320, true, 240, 220) is Some(nr) else { panic("narrow right") }
-  debug_assert(nr.flipped_left && nr.main_card_x == 218 && nr.sub_card_x == 8,
-    "narrow area (main x=218): left clamped x=8 (14pt overlap) beats right x=218 (224pt overlap)")
+  debug_assert(nr.flipped_left && nr.main_card_x == 202 && nr.sub_card_x == 8,
+    "narrow area (main x=202): left clamped x=8 (14pt overlap) beats right x=202 (208pt overlap)")
 }

@@ -64,7 +64,7 @@ fn build_space_menu_rows(
       Some(f) => f
       None => fn() { store.close_context_menu() }
     }
-    let _ = sm.gap(1.0)
+    let _ = sm.gap(CTX_ROW_GAP)
     sm.show(fn() { zan_space_can_edit(store, target_by()) }, at_once=true, fn(rw : view::View) -> Unit {
       sidebar_ctx_row(rw, fn() { "Rename…" }, fn() { "pen" }, fn() {
         let sid = target_by()
@@ -93,7 +93,7 @@ fn build_space_menu_rows(
     })
     // (the last Space is never deleted: the row and its divider are not there)
     sm.show(fn() { store.space_ids.get().length() > 1 }, at_once=true, fn(dw : view::View) -> Unit {
-      let _ = dw.gap(1.0)
+      let _ = dw.gap(CTX_ROW_GAP)
       sidebar_ctx_divider(dw)
       sidebar_ctx_row(dw, fn() { "Delete Space" }, fn() { "trash" }, fn() {
         let sid = target_by()

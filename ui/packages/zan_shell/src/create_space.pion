@@ -536,7 +536,7 @@ fn cs_profile_menu(layer : view::View, store : SidebarStore) -> Unit {
   let cs = store.create_space
   let close = fn() { cs.profiles_open.set(false); store.sidebar_new_space_field.focus() }
   cs_menu_card(layer, cs.menu_at, cs.emoji_query, fn() { cs.profiles_open.get() }, close, fn() { cs_room(layer, 180.0) }, fn(card : view::View) -> Unit {
-    let _ = card.gap(1.0).says(Some(view::said(view::Role::Menu, label="Profiles")))
+    let _ = card.gap(CTX_ROW_GAP).says(Some(view::said(view::Role::Menu, label="Profiles")))
     let arrows = sidebar_button_menu(card)
     for pid in store.profile_ids.untracked() {
       sidebar_ctx_row(card, fn() { cs_profile_name(store, pid) }, fn() {

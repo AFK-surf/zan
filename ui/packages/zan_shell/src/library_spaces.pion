@@ -1443,7 +1443,7 @@ pub fn build_zan_lib_space_cols(
 pub fn build_zan_lib_space_menu(layer : view::View, store : SidebarStore, menu : LibSpaceMenu, edit_theme : (String) -> Unit, drag : LibSpaceDrag, keys : () -> Array[String]) -> Unit {
   let close = fn() { menu.close() }
   cs_menu_card(layer, menu.at, menu.query, fn() { menu.sid.get() != "" }, close, fn() { cs_room(layer, 200.0) }, fn(card : view::View) -> Unit {
-    let _ = card.gap(1.0).says(Some(view::said(view::Role::Menu, label="Space")))
+    let _ = card.gap(CTX_ROW_GAP).says(Some(view::said(view::Role::Menu, label="Space")))
     let arrows = sidebar_button_menu(card)
     let sid = menu.sid.untracked()
     sidebar_ctx_row(card, fn() { "Rename…" }, fn() { "pen" }, fn() {
@@ -1472,7 +1472,7 @@ pub fn build_zan_lib_space_menu(layer : view::View, store : SidebarStore, menu :
       })
     })
     card.show(fn() { store.space_ids.get().length() > 1 }, at_once=true, fn(dw : view::View) -> Unit {
-      let _ = dw.gap(1.0)
+      let _ = dw.gap(CTX_ROW_GAP)
       sidebar_ctx_divider(dw)
       sidebar_ctx_row(dw, fn() { "Delete Space" }, fn() { "trash" }, fn() {
         close()

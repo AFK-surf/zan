@@ -15,6 +15,17 @@ import "view"
 /// Hover delay before `More Tools` opens on pointer rest (120-200ms desktop cascading feel).
 let APP_MENU_SUB_OPEN_MS : Double = 150.0
 
+/// Exact natural height estimate of the `More Tools` cascading submenu card before its first layout,
+/// matching the rows and dividers mounted in `More Tools` for (off_the_record, app_menu_v2, update_ready).
+fn app_menu_sub_est_h(otr : Bool, v2 : Bool, update_ready : Bool) -> Int {
+  let rows = 5 + (if !otr { 2 + (if v2 { 1 } else { 0 }) } else { 0 }) + (if v2 { 1 } else { 0 }) + (if !update_ready { 1 } else { 0 })
+  let divs = if otr { 1 } else { 2 }
+  let items = rows + divs
+  let sep_h = 2.0 * CTX_DIVIDER_SPACE + 1.0
+  let total = rows.to_double() * CTX_ROW_H + divs.to_double() * sep_h + (items - 1).to_double() * CTX_ROW_GAP + 2.0 * CTX_CARD_PAD
+  total.ceil().to_int()
+}
+
 fn build_app_menu_cards(
   layer : view::View,
   root : view::View,
@@ -206,8 +217,7 @@ fn build_app_menu_cards(
     let est_sub_h = fn() -> Int {
       let measured_h = sub_h.get()
       if measured_h > 0.0 { return measured_h.ceil().to_int() }
-      let rows = if store.is_off_the_record.get() { 6 } else { 9 }
-      rows * (CTX_ROW_H.to_int() + 1) + 20
+      app_menu_sub_est_h(store.is_off_the_record.get(), store.app_menu_v2.get(), ready())
     }
 
     let popup_layout = fn() -> Option[(PopupMenuState, AppMenuPopupLayout)] {
@@ -257,7 +267,7 @@ fn build_app_menu_cards(
       }
     }
     // Card-width-aware shortcut thresholds: each card checks its OWN width (+ 16pt margins) so shortcuts never clip
-    // labels when a 224pt card sits in a wider sidebar or a two-card cascading popup window.
+    // labels when a 208pt card sits in a wider sidebar or a two-card cascading popup window.
     let main_keys_from = fn(k : String, least : Double) -> Option[() -> String] {
       Some(fn() { if main_w_by() + 16.0 >= least { k } else { "" } })
     }
@@ -343,18 +353,18 @@ fn build_app_menu_cards(
           }, ready_by=fn() { card_h() > 0.0 })
 
           let _ = shell_ui::shell_scroll_box(sc_wrap, dark_by=fn() { lg::is_dark_in(card) }, fn(body : view::View) -> Unit {
-            let _ = body.gap(view::Live::Is(1.0))
+            let _ = body.gap(view::Live::Is(CTX_ROW_GAP))
             let _ = headless::menu(
               body,
               fn(panel : view::View, menu : headless::Menu) -> Unit {
-                let _ = panel.gap(view::Live::Is(1.0))
+                let _ = panel.gap(view::Live::Is(CTX_ROW_GAP))
                 let watch_other = fn(r : view::View) -> view::View {
                   let _ = r.on_pointer_moved(fn() { hover_other(r) })
                   r
                 }
 
                 panel.show(ready, at_once=true, fn(u : view::View) -> Unit {
-                  let _ = u.gap(view::Live::Is(1.0))
+                  let _ = u.gap(view::Live::Is(CTX_ROW_GAP))
                   watch_other(sidebar_menu_item(menu, u, fn() { if store.update_restarting.get() { "Restarting…" } else { "Restart to Update" } }, fn() { shell_ui::ICON_RELOAD }, fn() { close_action(); store.request_restart_to_update() },
                     icon_ink=Some(fn(ic) { zan_menu_mark_ink(zan_menu_hue_ctx.get(ic), lg::is_dark_in(ic)) }))) |> ignore
                   sidebar_ctx_divider(u)
@@ -374,7 +384,7 @@ fn build_app_menu_cards(
                 panel.show(fn() { store.app_menu_v2.get() }, at_once=true, fn(z : view::View) -> Unit {
                   let _ = z.on_pointer_moved(fn() { hover_other(z) })
                   zan_menu_zoom_row(menu, z, store, fn(command) { (store.invoke)("executeCommand", json_obj_str("command", command)) }, run,
-                    above=fn() { Some(reopen_id) }, below=fn() { find_id.v }, off_by=no_page)
+                    above=fn() { Some(reopen_id) }, below=fn() { find_id.v }, off_by=no_page, narrow_by=fn() { main_w_by() + 16.0 < 220.0 })
                 })
                 let find = watch_other(sidebar_menu_item(menu, panel, fn() { "Find in Page" }, fn() { shell_ui::ICON_SEARCH }, run("find"), keys_by=main_keys(proto::shortcut_mod_label(mac, "F"))))
                 find_id.v = Some(find.id())
@@ -429,7 +439,7 @@ fn build_app_menu_cards(
 
                 watch_other(sidebar_menu_item(menu, panel, fn() { "Settings" }, fn() { shell_ui::ICON_SETTINGS }, open_overlay("settings"), keys_by=main_keys(proto::shortcut_mod_label(mac, ",")))) |> ignore
                 panel.show(fn() { store.app_menu_v2.get() }, at_once=true, fn(x : view::View) -> Unit {
-                  let _ = x.gap(1.0)
+                  let _ = x.gap(CTX_ROW_GAP)
                   sidebar_ctx_divider(x)
                   watch_other(sidebar_menu_item(menu, x, fn() { "Exit Zan" }, fn() { shell_ui::ICON_DOOR }, run("exit"))) |> ignore
                 })
@@ -516,11 +526,11 @@ fn build_app_menu_cards(
           .rigid()
 
           let _ = shell_ui::shell_scroll_box(sc_wrap, dark_by=fn() { lg::is_dark_in(sub_card) }, fn(sub_body : view::View) -> Unit {
-            let _ = sub_body.gap(view::Live::Is(1.0))
+            let _ = sub_body.gap(view::Live::Is(CTX_ROW_GAP))
             let _ = headless::menu(
               sub_body,
               fn(panel : view::View, menu : headless::Menu) -> Unit {
-                let _ = panel.gap(view::Live::Is(1.0))
+                let _ = panel.gap(view::Live::Is(CTX_ROW_GAP))
                 let first = sidebar_menu_item(menu, panel,
                   fn() { if store.top_toolbar_preferred_visible.get() { "Hide Top Toolbar" } else { "Show Top Toolbar" } },
                   fn() { shell_ui::ICON_GRID }, fn() {
@@ -531,7 +541,7 @@ fn build_app_menu_cards(
                 sidebar_menu_item(menu, panel, fn() { "Save Page As…" }, fn() { shell_ui::ICON_ARROW_DOWN }, run("savePage"), keys_by=sub_keys(proto::shortcut_save_page(mac))) |> ignore
                 sidebar_ctx_divider(panel)
                 panel.show(fn() { !store.is_off_the_record.get() }, at_once=true, fn(g : view::View) -> Unit {
-                  let _ = g.gap(view::Live::Is(1.0))
+                  let _ = g.gap(view::Live::Is(CTX_ROW_GAP))
                   sidebar_menu_item(menu, g, fn() { "Bookmarks" }, fn() { shell_ui::ICON_BOOKMARK }, run("openBookmarks"), keys_by=sub_keys_from(proto::shortcut_shift_mod_label(mac, "O"), ZAN_WINDOW_KEYS_W)) |> ignore
                   sidebar_menu_item(menu, g, fn() { "Import Browser Data…" }, fn() { shell_ui::ICON_DOWNLOAD }, open_settings_at("import")) |> ignore
                   g.show(fn() { store.app_menu_v2.get() }, at_once=true, fn(d : view::View) -> Unit {

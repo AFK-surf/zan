@@ -259,7 +259,7 @@ test "menus: Move to Folder's list shows 1, 2 and 5 folders whole, and scrolls p
         }
         debug_assert(whole, "\{n} folders: row \{i} (\{ry}..\{ry + rh}) drawn whole inside the list's clip")
       }
-      debug_assert(ctx_sub_list_h(n) == (if n > 5 { 5 } else { n }).to_double() * (CTX_ROW_H + 1.0) - 1.0, "\{n}: the list is as tall as its rows, five at most")
+      debug_assert(ctx_sub_list_h(n) == (if n > 5 { 5 } else { n }).to_double() * (CTX_ROW_H + CTX_ROW_GAP) - CTX_ROW_GAP, "\{n}: the list is as tall as its rows, five at most")
       t.dispose()
     }
   })
