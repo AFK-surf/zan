@@ -73,6 +73,20 @@
 
 namespace zan {
 
+namespace {
+
+bool IsPlatformOnboardingEnabled(const base::CommandLine* cmd) {
+#if BUILDFLAG(IS_WIN)
+  return IsOnboardingEnabledForPlatform(
+      /*is_win=*/true, cmd && cmd->HasSwitch(kWinOnboardingSwitch));
+#else
+  (void)cmd;
+  return IsOnboardingEnabledForPlatform(/*is_win=*/false, false);
+#endif
+}
+
+}  // namespace
+
 bool IsHostShowingMember(BrowserWindowInterface* host) {
   if (!IsShellEnabled()) {
     return false;
@@ -418,8 +432,12 @@ bool ZanShellView::ShowCommandOverlay(const std::string& intent,
     CompleteDeferredInvarInit();
   }
 #endif
-  if (intent == "welcome")
+  if (intent == "welcome") {
+    if (!IsPlatformOnboardingEnabled(base::CommandLine::ForCurrentProcess())) {
+      return false;
+    }
     return overlay_ && overlay_->ShowWelcome();
+  }
   if (intent == "settings" || intent == "command")
     ZanInvarLoader::Get()->MarkAction(intent == "settings" ? 6 : 7);
   return overlay_ && overlay_->ShowFromHost(intent, scope, initial_query);
@@ -877,6 +895,9 @@ void ZanShellView::OnEvent(const ui::Event& event) {
 }
 
 void ZanShellView::ShowWelcome(bool mark_seen) {
+  if (!IsPlatformOnboardingEnabled(base::CommandLine::ForCurrentProcess())) {
+    return;
+  }
   if (!overlay_ || !browser_ || !browser_->GetProfile() ||
       browser_->GetProfile()->IsOffTheRecord()) {
     return;
@@ -913,7 +934,8 @@ void ZanShellView::OnWidgetActivationChanged(views::Widget*, bool active) {
     if (ShouldAutoShowOnboarding(
             auto_welcome_shown_, is_otr,
             cmd && cmd->HasSwitch(kNoOnboardingSwitch),
-            cmd && cmd->HasSwitch(switches::kForceFirstRun), seen)) {
+            cmd && cmd->HasSwitch(switches::kForceFirstRun), seen,
+            IsPlatformOnboardingEnabled(cmd))) {
 #if BUILDFLAG(IS_WIN)
       if (deferred_invar_init_pending_) {
         pending_auto_welcome_ = true;
