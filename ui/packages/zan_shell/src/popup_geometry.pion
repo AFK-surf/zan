@@ -30,6 +30,86 @@ fn popup_placement(area : PopupRect, anchor : PopupRect, card_w : Int, card_h : 
   Some(PopupRect::{ x, y, w, h })
 }
 
+let APP_MENU_CARD_W : Int = 224
+let APP_MENU_SUB_W : Int = 224
+let APP_MENU_SHADOW : Int = 8
+let APP_MENU_OVERLAP : Int = 4
+
+#derive(Eq)
+pub struct AppMenuPopupLayout {
+  bounds : PopupRect
+  main_card_x : Int
+  main_card_y : Int
+  sub_card_x : Int
+  sub_card_y : Int
+  flipped_left : Bool
+}
+
+/// Computes the union popup window bounds and both cards' absolute (sidebar-local DIP) coordinates for the cascading
+/// app menu. Expanding or collapsing the `More Tools` submenu never moves `main_card_x` / `main_card_y` (0px drift):
+/// when the right side fits inside `area`, `bounds` widens to the right; near the right edge, the submenu flips to the
+/// left of the main card and `bounds.x` shifts left while the main card's in-window x offset increases identically.
+fn app_menu_popup_layout(
+  area : PopupRect,
+  anchor : PopupRect,
+  main_h : Int,
+  sub_open : Bool,
+  sub_h : Int,
+  sub_row_y : Int,
+) -> Option[AppMenuPopupLayout] {
+  guard popup_placement(area, anchor, APP_MENU_CARD_W, main_h, APP_MENU_SHADOW) is Some(base) else { return None }
+  let shadow = APP_MENU_SHADOW
+  let main_w = base.w - 2 * shadow
+  let main_card_h = base.h - 2 * shadow
+  let main_card_x = base.x + shadow
+  let main_card_y = base.y + shadow
+  if !sub_open || sub_h <= 0 {
+    return Some(AppMenuPopupLayout::{
+      bounds: base,
+      main_card_x,
+      main_card_y,
+      sub_card_x: main_card_x,
+      sub_card_y: main_card_y,
+      flipped_left: false,
+    })
+  }
+  let max_card_w = (area.w - 2 * shadow).max(1)
+  let max_card_h = (area.h - 2 * shadow).max(1)
+  let sub_w = APP_MENU_SUB_W.min(max_card_w)
+  let eff_sub_h = sub_h.min(max_card_h)
+  let min_x = area.x + shadow
+  let max_x = (area.x + area.w - shadow - sub_w).max(min_x)
+  let right_x = main_card_x + main_w - APP_MENU_OVERLAP
+  let left_x = main_card_x - sub_w + APP_MENU_OVERLAP
+  let fits_right = right_x + sub_w + shadow <= area.x + area.w
+  let fits_left = left_x >= min_x
+  let (flipped_left, sub_card_x) = if fits_right {
+    (false, right_x)
+  } else if fits_left {
+    (true, left_x.min(max_x))
+  } else {
+    let clamped_r = right_x.min(max_x).max(min_x)
+    let clamped_l = left_x.min(max_x).max(min_x)
+    let overlap_r = ((main_card_x + main_w).min(clamped_r + sub_w) - main_card_x.max(clamped_r)).max(0)
+    let overlap_l = ((main_card_x + main_w).min(clamped_l + sub_w) - main_card_x.max(clamped_l)).max(0)
+    if overlap_l < overlap_r { (true, clamped_l) } else { (false, clamped_r) }
+  }
+  let raw_sub_y = main_card_y + sub_row_y - 4
+  let sub_card_y = raw_sub_y.min(area.y + area.h - shadow - eff_sub_h).max(area.y + shadow)
+  let win_l = (main_card_x.min(sub_card_x) - shadow).max(area.x)
+  let win_t = (main_card_y.min(sub_card_y) - shadow).max(area.y)
+  let win_r = ((main_card_x + main_w).max(sub_card_x + sub_w) + shadow).min(area.x + area.w)
+  let win_b = ((main_card_y + main_card_h).max(sub_card_y + eff_sub_h) + shadow).min(area.y + area.h)
+  Some(AppMenuPopupLayout::{
+    bounds: PopupRect::{ x: win_l, y: win_t, w: (win_r - win_l).max(1), h: (win_b - win_t).max(1) },
+    main_card_x,
+    main_card_y,
+    sub_card_x,
+    sub_card_y,
+    flipped_left,
+  })
+}
+
 fn popup_work_area(raw : String) -> Option[PopupRect] {
   let parsed : Result[PopupRect, json::DecodeError] = json::from_str(raw)
   match parsed {
@@ -127,8 +207,8 @@ fn sj_popup_menu(j : SnapJson) -> Option[PopupMenuState] {
     Ok(obj) if obj is json::JsonValue::JObj(_) => {
       let kind = jv_str(obj, "kind", "")
       let target = jv_str(obj, "target", "")
-      // (an Essential's, saved link's, and Space's menus all present in the host's popup so they clear the sidebar)
-      if (kind != "folder" && kind != "tab" && kind != "tabs" && kind != "favorite" && kind != "fitem" && kind != "space") || target == "" { return None }
+      // (an Essential's, saved link's, Space's, and App's menus all present in the host's popup so they clear the sidebar)
+      if (kind != "folder" && kind != "tab" && kind != "tabs" && kind != "favorite" && kind != "fitem" && kind != "space" && kind != "app") || target == "" { return None }
       if kind == "tabs" && parse_batch_target(target) is None { return None }
       Some(PopupMenuState::{ window_id, origin_surface, id, generation, keyboard:input_source == "keyboard", kind, target, anchor, area, bounds })
     }

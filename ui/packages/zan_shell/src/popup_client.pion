@@ -33,12 +33,14 @@ pub struct PopupClient {
   presented : signals::Signal[Bool]
   surface : signals::Signal[Option[PopupMenuState]]
   sent_bounds : signals::Ref[Option[PopupRect]]
+  app_menu_escape : signals::Ref[Option[() -> Bool]]
 }
 
 fn PopupClient::new() -> PopupClient {
   PopupClient::{epoch:signals::ref_new(0), opening:signals::ref_new(None), pending:signals::signal(false),
     closing:signals::ref_new(None), deleted_opener:signals::ref_new(None), focused:signals::ref_new(None),
-    presented:signals::signal(false), surface:signals::signal(None), sent_bounds:signals::ref_new(None)}
+    presented:signals::signal(false), surface:signals::signal(None), sent_bounds:signals::ref_new(None),
+    app_menu_escape:signals::ref_new(None)}
 }
 
 // Keep the native request observable until it closes or falls back to the sidebar.
@@ -107,11 +109,15 @@ fn SidebarStore::begin_popup(self : SidebarStore, kind : String, target : String
   let snap = self.snapshot.untracked()
   if !snap.popup_capable || popup_payload(kind, target).length() > POPUP_PAYLOAD_BYTES { return }
   let (bx, by, bw, bh) = button.placed_window_now()
-  let anchor = if keyboard {
+  let anchor = if keyboard && kind != "app" {
     PopupRect::{x:bx.to_int(), y:by.to_int(), w:bw.ceil().to_int(), h:bh.ceil().to_int()}
   } else { PopupRect::{x:x.to_int(), y:y.to_int(), w:0, h:0} }
-  // (a batch menu gives the focus back to the row it was opened from)
-  let refocus = shell_ui::sidebar_menu_refocus(button, if kind == "tabs" { "tab" } else { kind }, refocus_id)
+  // (a batch menu gives the focus back to the row it was opened from; the app menu returns to its top-row button)
+  let refocus = if kind == "app" {
+    fn() { button.alive() && button.ask_focus(visible=true) }
+  } else {
+    shell_ui::sidebar_menu_refocus(button, if kind == "tabs" { "tab" } else { kind }, refocus_id)
+  }
   self.popup.epoch.v += 1
   self.popup.set_opening(Some(PopupAttempt::{
     id:popup_id(self.popup.epoch.v), epoch:self.popup.epoch.v, root, asked_geometry:false, window:snap.window_id, profile:snap.active_profile_id,
@@ -140,9 +146,10 @@ fn SidebarStore::measure_popup_opener(self : SidebarStore, height : Int) -> Unit
 }
 
 fn SidebarStore::submit_popup_if_ready(self : SidebarStore, req : PopupAttempt) -> Unit {
+  let card_w = if req.kind == "app" { APP_MENU_CARD_W } else { 196 }
   guard !req.submitted && self.context_menu_kind.untracked() == req.kind &&
       self.context_menu_target_id.untracked() == req.target && req.area is Some(area) &&
-      popup_placement(area, req.anchor, 196, req.card_height, 8) is Some(bounds) else { return }
+      popup_placement(area, req.anchor, card_w, req.card_height, 8) is Some(bounds) else { return }
   req.submitted = true
   (self.invoke)("popupOpen", popup_open_json(req.id, req.id, req.kind, req.target,
     req.keyboard, req.anchor, bounds))
@@ -238,8 +245,8 @@ fn SidebarStore::restore_popup_focus(self : SidebarStore, req : PopupAttempt, sn
       alive = true
     } else if req.kind == "folder" {
       for folder in snap.folders { if folder.id == req.target { alive = true; break } }
-    } else if req.kind == "favorite" || req.kind == "fitem" || req.kind == "space" {
-      // (the Icon Rail's tile or Space trigger it was opened from: `refocus` finds it, or the sidebar itself takes the focus)
+    } else if req.kind == "favorite" || req.kind == "fitem" || req.kind == "space" || req.kind == "app" {
+      // (the Icon Rail's tile, Space trigger, or Zan Menu button it was opened from: `refocus` finds it, or the sidebar itself takes the focus)
       alive = true
     }
     self.popup.focused.v = match req.refocus(alive) {
@@ -256,6 +263,7 @@ fn SidebarStore::set_popup_surface(self : SidebarStore, menu : Option[PopupMenuS
     self.context_menu_folders_open.set(false)
     self.context_menu_spaces_open.set(false)
     self.popup.sent_bounds.v = None
+    self.popup.app_menu_escape.v = None
   }
   self.popup.surface.set(menu)
   if prev is Some(old) && menu is None {
@@ -269,6 +277,26 @@ fn build_popup_menu(root : view::View, store : SidebarStore) -> Unit {
   let close = fn(reason : String) {
     if store.popup.surface.untracked() is Some(menu) { (store.invoke)("popupClose", menu.message(reason, None)) }
   }
+  // Re-install the combined keymap whenever a native `app` popup opens on this reused overlay root:
+  // `shell_frame.pion` overwrites `tree.keymap` when the Omnibox mounts, so we re-apply both `PopupAppMenu`
+  // and `OmniboxField` context bindings on each `app` popup open so neither ever wipes the other.
+  let app_popup_keymap = view::Keymap::new([
+    view::Binding::{ keys: [view::Stroke::{ code: ui::key_tab, mods: 0 }], action: "popup.app.tab_dismiss", when: view::KeyWhen::In("PopupAppMenu") },
+    view::Binding::{ keys: [view::Stroke::{ code: ui::key_tab, mods: ui::mod_shift_key }], action: "popup.app.tab_dismiss", when: view::KeyWhen::In("PopupAppMenu") },
+    view::Binding::{ keys: [view::Stroke::{ code: ui::key_tab, mods: 0 }], action: "zan.omnibox.next", when: view::KeyWhen::In("OmniboxField") },
+    view::Binding::{ keys: [view::Stroke::{ code: ui::key_tab, mods: ui::mod_shift_key }], action: "zan.omnibox.prev", when: view::KeyWhen::In("OmniboxField") },
+  ])
+  let _ = root
+    .key_context("PopupAppMenu")
+    .on_action("popup.app.tab_dismiss", fn(_) {
+      close("outside")
+      true
+    }, can=fn() { match store.popup.surface.untracked() { Some(m) => m.kind == "app"; None => false } })
+  root.reacts(
+    fn() { match store.popup.surface.get() { Some(m) if m.kind == "app" => m.generation; _ => 0 } },
+    fn(gen : Int) { if gen > 0 { root.keymap(view::Live::Is(app_popup_keymap)) |> ignore } },
+    at_start=true,
+  )
   let origin_id = fn() -> Int {
     match store.popup.surface.untracked() {
       Some(m) => m.origin_surface
@@ -323,8 +351,16 @@ fn build_popup_menu(root : view::View, store : SidebarStore) -> Unit {
       }
     }),
     height_limit=Some(fn() { match current() { Some(m) => m.area.h.to_double(); None => 0.0 } }),
+    popup_state=Some(current),
+    update_popup_bounds=Some(fn(bounds : PopupRect) {
+      guard store.popup.surface.untracked() is Some(m) else { return }
+      if m.bounds != bounds && store.popup.sent_bounds.v != Some(bounds) {
+        store.popup.sent_bounds.v = Some(bounds)
+        (store.invoke)("popupUpdate", m.message("", Some(bounds)))
+      } else if m.bounds == bounds { store.popup.sent_bounds.v = None }
+    }),
     measured=Some(fn(h) {
-      guard store.popup.surface.untracked() is Some(m) &&
+      guard store.popup.surface.untracked() is Some(m) && m.kind != "app" &&
         popup_placement(m.area, m.anchor, 196, h, 8) is Some(bounds) else { return }
       if m.bounds != bounds && store.popup.sent_bounds.v != Some(bounds) {
         store.popup.sent_bounds.v = Some(bounds)
@@ -337,6 +373,12 @@ fn build_popup_menu(root : view::View, store : SidebarStore) -> Unit {
 fn SidebarStore::popup_key(self : SidebarStore, k : view::Key) -> Bool {
   guard self.popup.surface.untracked() is Some(menu) else { return false }
   if k.mods == 0 && k.code == ui::key_escape {
+    if menu.kind == "app" {
+      match self.popup.app_menu_escape.v {
+        Some(h) => if h() { return true }
+        None => ()
+      }
+    }
     context_menu_escape(self, menu.kind, menu.target, fn(_) {
       (self.invoke)("popupClose", menu.message("escape", None))
     })

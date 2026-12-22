@@ -123,7 +123,7 @@ test "app menu v2: More Tools adds Delete Browsing Data and Task Manager, never 
       t.click(view::Role::MenuItem, label="More Tools")
       t.run_for(200.0)
       debug_assert(t.query(view::Role::MenuItem, label="Chromium Settings") is None, "no Chromium Settings in More Tools")
-      am_assert_rules(t, "v2 More Tools")
+      am_assert_rules(t, "v2 More Tools", region="More Tools Menu")
       am_assert_whole(t, "v2 More Tools at 240pt")
       let y = fn(label : String) -> Double { t.get(view::Role::MenuItem, label=label).rect.1 }
       debug_assert(y("Import Browser Data…") < y("Delete Browsing Data") && y("Delete Browsing Data") < y("Developer Tools"), "Delete Browsing Data under Import")
@@ -178,7 +178,7 @@ test "app menu v2: an older host shows none of the Layer 2 rows" {
     for label in ["Delete Browsing Data", "Task Manager"] {
       debug_assert(t.query(view::Role::MenuItem, label=label) is None, "an older host: no " + label)
     }
-    am_assert_rules(t, "older host More Tools")
+    am_assert_rules(t, "older host More Tools", region="More Tools Menu")
     t.dispose()
   })
 }
@@ -314,7 +314,7 @@ test "app menu v2: a private window's More Tools keeps Task Manager and drops De
       debug_assert(t.query(view::Role::MenuItem, label=label) is None, "a private window: no " + label)
     }
     debug_assert(t.query(view::Role::MenuItem, label="Task Manager") is Some(_), "a private window keeps Task Manager")
-    am_assert_rules(t, "private v2 More Tools")
+    am_assert_rules(t, "private v2 More Tools", region="More Tools Menu")
     debug_assert(t.contrast_faults().length() == 0, "private dark contrast: " + t.contrast_faults().join("; "))
     t.dispose()
   })

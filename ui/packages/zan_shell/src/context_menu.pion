@@ -28,6 +28,8 @@ pub fn build_context_menu_surface(
   pivot_by~ : Option[() -> (Double, Double)] = None,
   own_window~ : Bool = false,
   action_store~ : () -> SidebarStore = fn() { store },
+  popup_state~ : Option[() -> Option[PopupMenuState]] = None,
+  update_popup_bounds~ : Option[(PopupRect) -> Unit] = None,
 ) -> Unit {
   let is_open = fn() -> Bool { kind_by() != "" }
   // (what the card shows and where it hangs are the menu's last one's while it leaves: it folds away whole, in place)
@@ -117,6 +119,10 @@ pub fn build_context_menu_surface(
         if hung(kind_by()) { return (hung_bottom() - 8.0 - pad_v).max(64.0) }
         let avail = if anchored() { h - 16.0 - pad_v } else { h - top_pad() - 8.0 - pad_v }
         if avail > 64.0 { avail } else { 64.0 }
+      }
+      if signals::untracked(kind_by) == "app" {
+        build_app_menu_cards(layer, root, store, kind_by, anchor_by, area_by, top_pad, list_max_h, dismiss, keys_by, measured, pivot_by, popup_state, update_popup_bounds, action_store)
+        return
       }
       let _ = layer.box(fn(pos : view::View) -> Unit {
         let _ = pos
