@@ -29,7 +29,9 @@
 #endif
 #include <windows.h>
 #include <d3d11.h>
+#include <d3d11_4.h>
 #include <dxgi.h>
+#include <dxgi1_2.h>
 #include <objbase.h>
 
 #include <stdint.h>
@@ -526,6 +528,8 @@ int main(int argc, char** argv) {
   const std::wstring remote_path = widen_utf8(argv[1]);
   const std::wstring gpu_path = widen_utf8(argv[2]);
   const std::wstring gpu_test_path = widen_utf8(argv[3]);
+  const bool use_hardware_cross_device =
+      argc >= 5 && strcmp(argv[4], "--hardware") == 0;
 
   HMODULE remote_mod = LoadLibraryW(remote_path.c_str());
   HMODULE gpu_mod = LoadLibraryW(gpu_path.c_str());
@@ -996,6 +1000,196 @@ int main(int argc, char** argv) {
   CHECK(new_b_invokes == 0);
   remote->detach(sid_a);
   if (probe_a.reused_sid > 0) remote->detach(probe_a.reused_sid);
+
+  // ---- 7. Cross-device shared-texture NT handle + ID3D11Fence E2E ----
+  // Mirrors Chromium GPU process: Device A (Chromium D3DImageBackingFactory)
+  // creates a BGRA8 shared NT-handle texture; Device B (ZanGpuService's
+  // dedicated same-adapter ID3D11Device) opens it via OpenSharedResource1,
+  // replays via production zan_invar_gpu.dll, flushes & signals a cross-device
+  // ID3D11Fence, and Device A waits on the fence and reads back pixels.
+  {
+    constexpr uint64_t kEpoch4 = 4;
+    D3D_FEATURE_LEVEL levels[] = {
+        D3D_FEATURE_LEVEL_11_1,
+        D3D_FEATURE_LEVEL_11_0,
+        D3D_FEATURE_LEVEL_10_1,
+        D3D_FEATURE_LEVEL_10_0,
+    };
+    ID3D11Device* dev_a = nullptr;
+    ID3D11DeviceContext* ctx_a = nullptr;
+    HRESULT hr = D3D11CreateDevice(
+        nullptr,
+        use_hardware_cross_device ? D3D_DRIVER_TYPE_HARDWARE : D3D_DRIVER_TYPE_WARP,
+        nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT, levels, 4, D3D11_SDK_VERSION,
+        &dev_a, nullptr, &ctx_a);
+    CHECK(SUCCEEDED(hr) && dev_a && ctx_a);
+
+    IDXGIDevice* dxgi_a = nullptr;
+    IDXGIAdapter* adapter_a = nullptr;
+    if (dev_a) {
+      hr = dev_a->QueryInterface(IID_PPV_ARGS(&dxgi_a));
+      CHECK(SUCCEEDED(hr) && dxgi_a);
+    }
+    if (dxgi_a) {
+      hr = dxgi_a->GetAdapter(&adapter_a);
+      CHECK(SUCCEEDED(hr) && adapter_a);
+    }
+    DXGI_ADAPTER_DESC adesc = {};
+    if (adapter_a) {
+      CHECK(SUCCEEDED(adapter_a->GetDesc(&adesc)));
+      printf("remote_win_gpu_test: [cross_device] mode=%s adapter_luid=%08lx:%08lx\n",
+             use_hardware_cross_device ? "HARDWARE" : "WARP",
+             static_cast<unsigned long>(adesc.AdapterLuid.HighPart),
+             static_cast<unsigned long>(adesc.AdapterLuid.LowPart));
+    }
+
+    // Create Device B on the exact same IDXGIAdapter as Device A.
+    ID3D11Device* dev_b = nullptr;
+    ID3D11DeviceContext* ctx_b = nullptr;
+    if (adapter_a) {
+      hr = D3D11CreateDevice(
+          adapter_a, D3D_DRIVER_TYPE_UNKNOWN, nullptr,
+          D3D11_CREATE_DEVICE_BGRA_SUPPORT, levels, 4, D3D11_SDK_VERSION,
+          &dev_b, nullptr, &ctx_b);
+      CHECK(SUCCEEDED(hr) && dev_b && ctx_b);
+    }
+
+    ID3D11Device5* dev_a5 = nullptr;
+    ID3D11Device5* dev_b5 = nullptr;
+    ID3D11DeviceContext4* ctx_a4 = nullptr;
+    ID3D11DeviceContext4* ctx_b4 = nullptr;
+    ID3D11Device1* dev_b1 = nullptr;
+    if (dev_a && ctx_a && dev_b && ctx_b) {
+      CHECK(SUCCEEDED(dev_a->QueryInterface(IID_PPV_ARGS(&dev_a5))));
+      CHECK(SUCCEEDED(ctx_a->QueryInterface(IID_PPV_ARGS(&ctx_a4))));
+      CHECK(SUCCEEDED(dev_b->QueryInterface(IID_PPV_ARGS(&dev_b5))));
+      CHECK(SUCCEEDED(ctx_b->QueryInterface(IID_PPV_ARGS(&ctx_b4))));
+      CHECK(SUCCEEDED(dev_b->QueryInterface(IID_PPV_ARGS(&dev_b1))));
+    }
+
+    ID3D11Texture2D* tex_a = nullptr;
+    ID3D11Texture2D* tex_b = nullptr;
+    HANDLE tex_handle = nullptr;
+    ID3D11Fence* fence_a = nullptr;
+    ID3D11Fence* fence_b = nullptr;
+    HANDLE fence_handle = nullptr;
+    if (dev_a5 && dev_b5 && dev_b1 && ctx_a4 && ctx_b4) {
+      D3D11_TEXTURE2D_DESC td = {};
+      td.Width = kWidth;
+      td.Height = kHeight;
+      td.MipLevels = 1;
+      td.ArraySize = 1;
+      td.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+      td.SampleDesc.Count = 1;
+      td.Usage = D3D11_USAGE_DEFAULT;
+      td.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+      td.MiscFlags = D3D11_RESOURCE_MISC_SHARED_NTHANDLE | D3D11_RESOURCE_MISC_SHARED;
+      CHECK(SUCCEEDED(dev_a->CreateTexture2D(&td, nullptr, &tex_a)) && tex_a);
+
+      IDXGIResource1* dxgi_res = nullptr;
+      if (tex_a) {
+        CHECK(SUCCEEDED(tex_a->QueryInterface(IID_PPV_ARGS(&dxgi_res))) && dxgi_res);
+      }
+      if (dxgi_res) {
+        CHECK(SUCCEEDED(dxgi_res->CreateSharedHandle(
+            nullptr, DXGI_SHARED_RESOURCE_READ | DXGI_SHARED_RESOURCE_WRITE,
+            nullptr, &tex_handle)) && tex_handle);
+        dxgi_res->Release();
+      }
+      if (tex_handle) {
+        CHECK(SUCCEEDED(dev_b1->OpenSharedResource1(
+            tex_handle, IID_PPV_ARGS(&tex_b))) && tex_b);
+      }
+
+      CHECK(SUCCEEDED(dev_a5->CreateFence(
+          0, D3D11_FENCE_FLAG_SHARED, IID_PPV_ARGS(&fence_a))) && fence_a);
+      if (fence_a) {
+        CHECK(SUCCEEDED(fence_a->CreateSharedHandle(
+            nullptr, GENERIC_ALL, nullptr, &fence_handle)) && fence_handle);
+      }
+      if (fence_handle) {
+        CHECK(SUCCEEDED(dev_b5->OpenSharedFence(
+            fence_handle, IID_PPV_ARGS(&fence_b))) && fence_b);
+      }
+    }
+
+    if (tex_a && tex_b && fence_a && fence_b) {
+      ctx_b->ClearState();
+      ctx_b->Flush();
+      const ULONG dev_b_base = refs_of(dev_b);
+      const ULONG ctx_b_base = refs_of(ctx_b);
+      const ULONG tex_b_base = refs_of(tex_b);
+
+      void* gpu_shared = gpu_api->create(dev_b, ctx_b, kEpoch4);
+      CHECK(gpu_shared != nullptr);
+      CHECK(remote->restart(kEpoch4) == 1);
+
+      ZanInvarHostVtable vt_x = {};
+      vt_x.struct_size = sizeof(vt_x);
+      vt_x.invoke_json = on_invoke_json;
+      vt_x.set_drag_rects = on_set_drag_rects;
+      const int sid_x = remote->attach("sidebar", 7, 0, &vt_x, nullptr);
+      CHECK(sid_x > 0);
+      CHECK(remote->resize(sid_x, kWidth, kHeight, kScale) == 1);
+      remote->snapshot(sid_x, kSnapshot1, static_cast<uint32_t>(strlen(kSnapshot1)));
+
+      CapturedPacket xpkt = {};
+      CHECK(tick_for_packet(remote, sink, now_ms, xpkt));
+      CHECK(xpkt.lease.epoch == kEpoch4);
+      CHECK(gpu_api->encode(gpu_shared, to_gpu_lease(xpkt.lease), ctx_b, tex_b,
+                            xpkt.bytes.data(), xpkt.bytes.size()));
+      ctx_b->Flush();
+      CHECK(SUCCEEDED(ctx_b4->Signal(fence_b, 1)));
+      CHECK(SUCCEEDED(ctx_a4->Wait(fence_a, 1)));
+
+      // Read back from Device A's texture to prove cross-device shared memory + fence sync.
+      WarpTarget wt_a = {dev_a, ctx_a, tex_a, 0, 0, 0};
+      std::vector<uint8_t> px_shared;
+      CHECK(readback_bgra(wt_a, px_shared));
+      const PixelStats st_x = analyze_pixels(px_shared);
+      printf("remote_win_gpu_test: [cross_device] non_zero=%zu distinct_colors=%zu\n",
+             st_x.non_zero, st_x.distinct_colors);
+      CHECK(st_x.non_zero > 1000);
+      CHECK(st_x.distinct_colors >= 8);
+
+      // Verify Device B readback matches Device A readback bit-for-bit.
+      WarpTarget wt_b = {dev_b, ctx_b, tex_b, 0, 0, 0};
+      std::vector<uint8_t> px_b;
+      CHECK(readback_bgra(wt_b, px_b));
+      CHECK(px_shared == px_b);
+
+      CHECK(gpu_api->retire(gpu_shared, to_gpu_lease(xpkt.lease)));
+      remote->retire(xpkt.lease, 0);
+      remote->detach(sid_x);
+      CHECK(gpu_api->unbind(gpu_shared, to_gpu_lease(xpkt.lease)));
+      CHECK(gpu_api->destroy(gpu_shared));
+      gpu_shared = nullptr;
+
+      ctx_b->ClearState();
+      ctx_b->Flush();
+      CHECK(refs_of(dev_b) == dev_b_base);
+      CHECK(refs_of(ctx_b) == ctx_b_base);
+      CHECK(refs_of(tex_b) == tex_b_base);
+    }
+
+    if (fence_b) fence_b->Release();
+    if (fence_a) fence_a->Release();
+    if (fence_handle) CloseHandle(fence_handle);
+    if (tex_b) tex_b->Release();
+    if (tex_a) tex_a->Release();
+    if (tex_handle) CloseHandle(tex_handle);
+    if (dev_b1) dev_b1->Release();
+    if (ctx_b4) ctx_b4->Release();
+    if (dev_b5) dev_b5->Release();
+    if (ctx_a4) ctx_a4->Release();
+    if (dev_a5) dev_a5->Release();
+    if (ctx_b) ctx_b->Release();
+    if (dev_b) dev_b->Release();
+    if (adapter_a) adapter_a->Release();
+    if (dxgi_a) dxgi_a->Release();
+    if (ctx_a) ctx_a->Release();
+    if (dev_a) dev_a->Release();
+  }
 
   FreeLibrary(gpu_test_mod);
   FreeLibrary(gpu_mod);

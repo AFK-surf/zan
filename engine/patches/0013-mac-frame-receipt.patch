@@ -1,12 +1,12 @@
 diff --git a/cc/trees/layer_tree_host_impl.cc b/cc/trees/layer_tree_host_impl.cc
-index 1b88721d6ea675528326309ed8f54795500d6dbd..2cdfaaa82a16869f429b278a862686a67de8da15 100644
+index 1b88721d6ea675528326309ed8f54795500d6dbd..b99fcc34bdcfe9ceff52cc84660daf4571bd8284 100644
 --- a/cc/trees/layer_tree_host_impl.cc
 +++ b/cc/trees/layer_tree_host_impl.cc
 @@ -163,6 +163,20 @@
  #include "ui/gfx/skia_span_util.h"
  #include "ui/latency/latency_info.h"
  
-+#if BUILDFLAG(IS_MAC)
++#if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)
 +#include "cc/trees/zan_frame_observer.h"
 +
 +namespace cc {
@@ -27,7 +27,7 @@ index 1b88721d6ea675528326309ed8f54795500d6dbd..2cdfaaa82a16869f429b278a862686a6
        compositor_frame.metadata.trees_in_viz_timing_details
            .submit_compositor_frame = submit_time;
      }
-+#if BUILDFLAG(IS_MAC)
++#if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)
 +    if (settings_.is_layer_tree_for_ui && g_zan_frame_observer)
 +      g_zan_frame_observer(active_tree()->local_surface_id_from_parent(),
 +                           compositor_frame);

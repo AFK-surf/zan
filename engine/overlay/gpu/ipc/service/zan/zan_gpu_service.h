@@ -1,6 +1,7 @@
 #ifndef GPU_IPC_SERVICE_ZAN_ZAN_GPU_SERVICE_H_
 #define GPU_IPC_SERVICE_ZAN_ZAN_GPU_SERVICE_H_
 
+#include "build/build_config.h"
 #include "gpu/ipc/common/gpu_channel.mojom.h"
 
 namespace gpu {
@@ -9,6 +10,9 @@ class SharedImageFactory;
 
 class ZanGpuService {
  public:
+#if BUILDFLAG(IS_WIN)
+  static void PreloadWindowsDll();
+#endif
   static std::unique_ptr<ZanGpuService> Create(SharedContextState* context,
                                                SharedImageFactory* factory);
   virtual ~ZanGpuService() = default;
