@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import argparse
 from collections.abc import Callable, Mapping, Sequence
 from functools import lru_cache
 import hashlib
@@ -1194,3 +1195,29 @@ def compile_and_run(
         return _run_in(Path(tmp_dir))
     with tempfile.TemporaryDirectory(prefix=prefix or f"zan_{name}_") as td:
         return _run_in(Path(td))
+
+
+def _cas_compile_cli(argv: Sequence[str]) -> int:
+    parser = argparse.ArgumentParser(description="Compile one translation unit through ZAN_CPP_CAS_DIR.")
+    parser.add_argument("-o", "--out", required=True)
+    parser.add_argument("--work")
+    parser.add_argument("cmd", nargs=argparse.REMAINDER)
+    args = parser.parse_args(argv)
+    cmd = list(args.cmd)
+    if cmd and cmd[0] == "--":
+        cmd = cmd[1:]
+    if not cmd:
+        parser.error("missing compiler command after --")
+    if "-c" not in cmd:
+        parser.error("compiler command must compile a single object (-c)")
+    out_flags = [cmd[i + 1] for i, arg in enumerate(cmd[:-1]) if arg == "-o"]
+    if out_flags != [args.out] or cmd[-1] == "-o":
+        parser.error("compiler command must pass a single -o matching --out")
+    rc, _, _ = cas_build(cmd, args.out, work=args.work)
+    return rc
+
+
+if __name__ == "__main__":
+    if len(sys.argv) > 1 and sys.argv[1] == "--cas-compile":
+        raise SystemExit(_cas_compile_cli(sys.argv[2:]))
+    raise SystemExit("usage: cpp_host_harness.py --cas-compile -o OUT [--work DIR] -- CMD...")

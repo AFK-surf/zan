@@ -1735,6 +1735,152 @@ class NativeCI(unittest.TestCase):
         gpu_test_text = (SCRIPTS / "mac_gpu_test.sh").read_text(encoding="utf-8")
         self.assertIn("ZAN_MAC_GPU_DEFER_PROBE", gpu_test_text)
 
+    def test_cas_compile_cli_hits_invalidates_and_bypasses_links(self):
+        cc = shutil.which("clang") or shutil.which("cc")
+        if not cc:
+            self.skipTest("no C compiler available")
+        harness = SCRIPTS / "cpp_host_harness.py"
+        cas = self.root / "cas"
+        stats = self.root / "stats"
+        src_dir = self.root / "cwd" / "src"
+        work_dir = self.root / "ext_gpu"
+        cwd_dir = self.root / "cwd"
+        out_dir = self.root / "out"
+        for d in (src_dir, work_dir, cwd_dir, out_dir):
+            d.mkdir(parents=True, exist_ok=True)
+        local_h = src_dir / "local.h"
+        work_h = work_dir / "work_hdr.h"
+        src_c = src_dir / "unit.c"
+        obj = out_dir / "unit.o"
+        local_h.write_text("#define LOCAL_VAL 1\n", encoding="utf-8")
+        work_h.write_text("#define WORK_VAL 10\n", encoding="utf-8")
+        src_c.write_text(
+            '#include "local.h"\n#include "work_hdr.h"\n'
+            "int val(void) { return LOCAL_VAL + WORK_VAL + FLAG_VAL; }\n",
+            encoding="utf-8",
+        )
+        env = dict(os.environ, ZAN_CPP_CAS_DIR=str(cas), ZAN_CPP_CAS_STATS=str(stats))
+
+        def compile_obj(flag_val: int, *, cwd: Path = cwd_dir, out_path: Path = obj, cli_out: Path | None = None):
+            return subprocess.run(
+                [
+                    sys.executable, "-B", str(harness), "--cas-compile",
+                    "--work", str(work_dir), "-o", str(cli_out or out_path), "--",
+                    cc, "-O2", f"-DFLAG_VAL={flag_val}", f"-I{src_dir}", f"-I{work_dir}",
+                    "-c", str(src_c), "-o", str(out_path),
+                ],
+                cwd=cwd, env=env, capture_output=True, text=True,
+            )
+
+        import cpp_host_harness
+        def counts():
+            return cpp_host_harness.cas_stats(stats)
+
+        self.assertEqual(compile_obj(100).returncode, 0)
+        self.assertEqual(counts(), {"hit": 0, "miss": 1, "bypass": 0, "fail": 0})
+        first_bytes = obj.read_bytes()
+
+        obj.unlink()
+        self.assertEqual(compile_obj(100).returncode, 0)
+        self.assertEqual(counts(), {"hit": 1, "miss": 1, "bypass": 0, "fail": 0})
+        self.assertEqual(obj.read_bytes(), first_bytes)
+
+        # Modifying a local header, a --work header, a compiler flag, or the source must miss (never serve stale .o).
+        local_h.write_text("#define LOCAL_VAL 2\n", encoding="utf-8")
+        self.assertEqual(compile_obj(100).returncode, 0)
+        self.assertEqual(counts()["miss"], 2)
+
+        work_h.write_text("#define WORK_VAL 20\n", encoding="utf-8")
+        self.assertEqual(compile_obj(100).returncode, 0)
+        self.assertEqual(counts()["miss"], 3)
+
+        self.assertEqual(compile_obj(200).returncode, 0)
+        self.assertEqual(counts()["miss"], 4)
+
+        src_c.write_text(
+            '#include "local.h"\n#include "work_hdr.h"\n'
+            "int val(void) { return LOCAL_VAL + WORK_VAL + FLAG_VAL + 3; }\n",
+            encoding="utf-8",
+        )
+        self.assertEqual(compile_obj(200).returncode, 0)
+        self.assertEqual(counts()["miss"], 5)
+
+        # Link the final cached object into a runner binary and verify updated header/flag/source values took effect.
+        main_c = src_dir / "main.c"
+        exe = out_dir / "check_val"
+        main_c.write_text("int val(void); int main(void) { return val() == 225 ? 0 : 1; }\n", encoding="utf-8")
+        self.assertEqual(subprocess.run([cc, str(main_c), str(obj), "-o", str(exe)]).returncode, 0)
+        self.assertEqual(subprocess.run([str(exe)]).returncode, 0)
+
+        # Mismatched --out vs -o and non-object invocations (missing -c) must fail closed.
+        self.assertNotEqual(compile_obj(200, cli_out=out_dir / "other.o").returncode, 0)
+        self.assertNotEqual(
+            subprocess.run(
+                [sys.executable, "-B", str(harness), "--cas-compile", "-o", str(exe), "--", cc, str(src_c), "-o", str(exe)],
+                cwd=cwd_dir, env=env, capture_output=True, text=True,
+            ).returncode,
+            0,
+        )
+
+        # Link flags and binary inputs must always bypass the cache so dynamic/object deps are never masked.
+        with mock.patch.dict(os.environ, {"ZAN_CPP_CAS_DIR": str(cas), "ZAN_CPP_CAS_STATS": str(stats)}):
+            for extra in (["-framework", "Foundation"], ["-Wl,-dead_strip"], [str(obj)]):
+                rc, _, kind = cpp_host_harness.cas_build(
+                    [cc, str(src_c), *extra, "-o", str(exe)], exe, work=work_dir, run=lambda _cmd: (0, ""),
+                )
+                self.assertEqual((rc, kind), (0, "bypass"), extra)
+
+    def test_macos_gpu_wait_decoupled_from_remote_test_and_cas_compile_only_objects(self):
+        verify_text = (SCRIPTS / "verify-native-ui.sh").read_text(encoding="utf-8")
+        remote_text = (SCRIPTS / "remote_test.sh").read_text(encoding="utf-8")
+        build_gpu_text = (SCRIPTS / "build-mac-gpu.sh").read_text(encoding="utf-8")
+        mac_gpu_text = (SCRIPTS / "mac_gpu_test.sh").read_text(encoding="utf-8")
+        smoke_text = (SCRIPTS / "appkit_smoke.m").read_text(encoding="utf-8")
+
+        remote_call = verify_text.index('ZAN_REMOTE_DEFER_GPU_DIR="$SELF_DIR/remote-gpu"')
+        gpu_wait = verify_text.index('wait "$GPU_PID"')
+        replay = verify_text.index('"$SELF_DIR/remote-gpu/host" "$ROOT/ui/out/libzan_remote.dylib" "$SELF_DIR/remote-gpu/gpu" "$GPU"')
+        self.assertLess(remote_call, gpu_wait)
+        self.assertLess(gpu_wait, replay)
+        for marker in (
+            'wait "${SELF_CHECKS[$n]}"',
+            'wait "$SMOKE_PID"',
+            r'(?m)^\s*"\$SELF_DIR/little_zan_present_test"\s*$',
+            r'(?m)^\s*"\$SELF_DIR/mac_gpu_probe"\s+"\$GPU"',
+            "run_leak_gate_parallel",
+        ):
+            pos = re.search(marker, verify_text).start() if marker.startswith("(?m)") else verify_text.index(marker)
+            self.assertLess(replay, pos, f"deferred remote GPU replay must finish before {marker}")
+
+        # remote_test.sh preserves standalone behavior when ZAN_REMOTE_DEFER_GPU_DIR is unset and handles skipped/staged when set.
+        self.assertIn('ZAN_REMOTE_DEFER_GPU_DIR/skipped', remote_text)
+        self.assertIn('cp "$tmp/host" "$ZAN_REMOTE_DEFER_GPU_DIR/host"', remote_text)
+        self.assertIn('cp "$tmp/gpu" "$ZAN_REMOTE_DEFER_GPU_DIR/gpu"', remote_text)
+        self.assertIn('"$tmp/host" "$lib" "$tmp/gpu" "$PWD/ui/out/libzan_invar_gpu.dylib"', remote_text)
+
+        # Every --cas-compile invocation compiles an object (-c) and never caches links (-framework/-dynamiclib/-Wl,).
+        for name, text in (
+            ("build-mac-gpu.sh", build_gpu_text),
+            ("mac_gpu_test.sh", mac_gpu_text),
+            ("remote_test.sh", remote_text),
+            ("verify-native-ui.sh", verify_text),
+        ):
+            invocations = re.findall(r'--cas-compile[^\n]*\\\n(?:[^\n]*\\\n)*[^\n]*', text)
+            self.assertTrue(invocations, f"{name} must use --cas-compile")
+            for inv in invocations:
+                self.assertIn(" -c ", inv, f"{name}: {inv}")
+                for forbidden in ("-framework", "-dynamiclib", "-Wl,"):
+                    self.assertNotIn(forbidden, inv, f"{name} must keep links uncached: {inv}")
+
+        # Gate 10f and 10g fail loudly instead of silently timing out in pump_until.
+        for gate, rc_text in (("Gate 10f", "return 29;"), ("Gate 10g", "return 30;")):
+            pos = smoke_text.index(f"FAIL: {gate}")
+            block = smoke_text[max(0, pos - 350):pos + 320]
+            self.assertIn("!pump_until(", block)
+            self.assertIn('isEqualToString:@"Docs1.example/"', block)
+            self.assertIn("NSMakeRange(4, 10)", block)
+            self.assertIn(rc_text, block)
+
 
 if __name__ == "__main__":
     unittest.main()

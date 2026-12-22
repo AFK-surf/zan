@@ -8,14 +8,32 @@ mkdir -p "$(dirname "$out")"
 source "$host/remote/gpu_native.sh"
 gpu=$(iv_resolve_gpu_native_dir "$PWD/ui/deps/invar")
 objdir=$(mktemp -d)
-trap 'rm -rf "$objdir"' EXIT
+trap 'wait 2>/dev/null || true; rm -rf "$objdir"' EXIT
+cas_cc="ui/scripts/cpp_host_harness.py"
 cflags=(-arch arm64 -O2 -gline-tables-only -Wall -Werror -mmacosx-version-min=12.0 \
   -Iengine/overlay/gpu/ipc/service/zan -I"$host/remote" -I"$host/native" -I"$host/compat" -I"$gpu")
-clang "${cflags[@]}" -fobjc-arc -c ui/native/zan_gpu.c -o "$objdir/zan_gpu.o"
-clang "${cflags[@]}" -c "$host/wire/iv_wire.c" -o "$objdir/iv_wire.o"
-clang "${cflags[@]}" -fobjc-arc -c "$host/remote/iv_metal.m" -o "$objdir/iv_metal.o"
-clang -arch arm64 -std=c11 -O2 -mmacosx-version-min=12.0 -I"$gpu" -c "$gpu/pion_gpu.c" -o "$objdir/pion_gpu.o"
-clang -arch arm64 -O2 -fobjc-arc -mmacosx-version-min=12.0 -I"$gpu" -c "$gpu/pion_gpu_metal.m" -o "$objdir/pion_gpu_metal.o"
+# Cache object compiles only (keep the dylib link uncached so link inputs are never masked).
+cc_pids=()
+python3 -B "$cas_cc" --cas-compile --work "$gpu" -o "$objdir/zan_gpu.o" -- \
+  clang "${cflags[@]}" -fobjc-arc -c ui/native/zan_gpu.c -o "$objdir/zan_gpu.o" &
+cc_pids+=("$!")
+python3 -B "$cas_cc" --cas-compile --work "$gpu" -o "$objdir/iv_wire.o" -- \
+  clang "${cflags[@]}" -c "$host/wire/iv_wire.c" -o "$objdir/iv_wire.o" &
+cc_pids+=("$!")
+python3 -B "$cas_cc" --cas-compile --work "$gpu" -o "$objdir/iv_metal.o" -- \
+  clang "${cflags[@]}" -fobjc-arc -c "$host/remote/iv_metal.m" -o "$objdir/iv_metal.o" &
+cc_pids+=("$!")
+python3 -B "$cas_cc" --cas-compile --work "$gpu" -o "$objdir/pion_gpu.o" -- \
+  clang -arch arm64 -std=c11 -O2 -mmacosx-version-min=12.0 -I"$gpu" -c "$gpu/pion_gpu.c" -o "$objdir/pion_gpu.o" &
+cc_pids+=("$!")
+python3 -B "$cas_cc" --cas-compile --work "$gpu" -o "$objdir/pion_gpu_metal.o" -- \
+  clang -arch arm64 -O2 -fobjc-arc -mmacosx-version-min=12.0 -I"$gpu" -c "$gpu/pion_gpu_metal.m" -o "$objdir/pion_gpu_metal.o" &
+cc_pids+=("$!")
+cc_rc=0
+for cc_pid in "${cc_pids[@]}"; do
+  wait "$cc_pid" || cc_rc=$?
+done
+test "$cc_rc" = 0
 clang -arch arm64 -dynamiclib -mmacosx-version-min=12.0 \
   "$objdir/zan_gpu.o" "$objdir/iv_wire.o" "$objdir/iv_metal.o" "$objdir/pion_gpu.o" "$objdir/pion_gpu_metal.o" \
   -framework Foundation -framework Metal -framework QuartzCore -framework CoreGraphics \
