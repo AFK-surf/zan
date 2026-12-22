@@ -85,12 +85,12 @@ sequenceDiagram
 
 ## 2. Chromium Patch Queue & Overlay Boundary
 
-Zan never commits Chromium source code to Git. All engine changes live in `engine/` and are applied mechanically onto a clean upstream checkout pinned by `engine/VERSION` (currently Chromium `160.0.8195.19`) and `engine-manifest.json` (`chromiumCommit`).
+Zan never commits Chromium source code to Git. All engine changes live in `engine/` and are applied mechanically onto a clean upstream checkout pinned by `engine/VERSION` (currently Chromium `159.0.8154.113`) and `engine-manifest.json` (`chromiumCommit`).
 
 ```mermaid
 flowchart LR
   Upstream["Upstream Chromium Checkout (pinned commit in engine-manifest.json)"]
-  Patches["engine/patches/*.patch (10 domain patches)"]
+  Patches["engine/patches/*.patch (14 domain patches)"]
   Manifest["engine/patches/manifest.json (declared write surface)"]
   Overlay["engine/overlay/ (chrome/browser/ui/zan/ + Win branding/icon)"]
   Gn["engine/gn/ (common.gn + mac.gn / win.gn + profiles/)"]
