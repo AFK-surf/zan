@@ -546,6 +546,7 @@ source_set("zan") {
       "zan_invar_view_win.cc",
       "zan_remote_api.h",
       "zan_remote_flow.h",
+      "zan_remote_gpu_win.cc",
       "zan_remote_gpu_win.h",
       "zan_remote_input_view_win.cc",
       "zan_remote_input_view_win.h",

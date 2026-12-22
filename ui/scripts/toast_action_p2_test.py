@@ -258,12 +258,20 @@ static int g_attempts = 0, g_reclaims = 0;
 static bool g_full = false, g_hidden = false;
 struct ZanInvarLoader {{
   static ZanInvarLoader* RemoteIfLoaded() {{
+#if IS_MAC
     static ZanInvarLoader remote;
     return &remote;
+#else
+    return nullptr;
+#endif
   }}
   static ZanInvarLoader* ForSurface(std::string_view name) {{
     assert(name == "toast");
+#if IS_MAC
     return RemoteIfLoaded();
+#else
+    return Get();
+#endif
   }}
   auto attach_ex() const {{
     return [](const char*, uint32_t, int32_t, int flags, const ZanInvarHostVtable*, void*) {{
@@ -298,6 +306,8 @@ static void SyncRemoteLayer(ZanInvarLoader* owner, int id, views::NativeViewHost
   assert(owner == ZanInvarLoader::RemoteIfLoaded() && id == 7);
   g_layers = host ? 1 : 0;
 }}
+#else
+static void SyncRemoteLayer(ZanInvarLoader*, int, views::NativeViewHost*, int) {{}}
 #endif
 static void DetachInvarNativeViewPlatform(void*, void*) {{}}
 static bool AttachInvarNativeViewPlatform(void*, void*, bool, uint64_t) {{ return true; }}

@@ -50,6 +50,7 @@
 
 #include <commctrl.h>
 #include <dwmapi.h>
+#include "chrome/browser/ui/zan/zan_remote_gpu_win.h"
 #include "chrome/browser/ui/zan/zan_vsync_pump.h"
 #include "ui/views/win/hwnd_util.h"
 #endif
@@ -59,7 +60,7 @@ namespace zan {
 namespace {
 
 ZanInvarLoader* OverlayLoader() {
-#if BUILDFLAG(IS_MAC)
+#if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)
   return ZanInvarLoader::ForSurface("overlay");
 #else
   return ZanInvarLoader::Get();
@@ -938,6 +939,8 @@ bool ZanOverlayWidget::Show(base::DictValue request) {
     ApplyWindowCorners();
     if (!can_continue())
       return false;
+#endif
+#if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)
     PrepareRemoteLayer(loader, invar_surface_id_, invar_host_, 0);
     if (!can_continue())
       return false;
@@ -1003,6 +1006,8 @@ bool ZanOverlayWidget::Show(base::DictValue request) {
   ApplyWindowCorners();
   if (!can_continue())
     return false;
+#endif
+#if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)
   SyncRemoteLayer(loader, invar_surface_id_, invar_host_, 0);
 #endif
   RefreshPopupMouseAccess();
@@ -1223,7 +1228,7 @@ bool ZanOverlayWidget::HideInternal(bool restore_member_focus,
     return true;
   }
   // Cocoa preserves the requested child visibility when its parent orders out.
-#if BUILDFLAG(IS_MAC)
+#if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)
   ParkRemoteLayer(OverlayLoader(), invar_surface_id_);
 #endif
   widget_->Hide();
@@ -1579,8 +1584,10 @@ void ZanOverlayWidget::DestroyWidget() {
     void* nv = (invar_surface_id_ > 0 && OverlayLoader()->is_loaded())
                    ? OverlayLoader()->native_view()(invar_surface_id_)
                    : nullptr;
-#if BUILDFLAG(IS_MAC)
+#if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)
     SyncRemoteLayer(OverlayLoader(), invar_surface_id_, nullptr, 0);
+#endif
+#if BUILDFLAG(IS_MAC)
     UnmountOverlayViewPlatform(invar_host_, nv);
 #else
     DetachInvarNativeViewPlatform(invar_host_, nv);
@@ -1637,7 +1644,7 @@ void ZanOverlayWidget::SyncBounds() {
   if (!weak_self || weak_self->widget_.get() != target_widget) {
     return;
   }
-#if BUILDFLAG(IS_MAC)
+#if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)
   if (invar_attached_)
     SyncRemoteLayer(OverlayLoader(), invar_surface_id_, invar_host_, 0);
 #endif
@@ -1985,8 +1992,10 @@ void ZanOverlayWidget::OnWidgetDestroying(views::Widget* widget) {
       void* nv = (invar_surface_id_ > 0 && OverlayLoader()->is_loaded())
                      ? OverlayLoader()->native_view()(invar_surface_id_)
                      : nullptr;
-#if BUILDFLAG(IS_MAC)
+#if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)
       SyncRemoteLayer(OverlayLoader(), invar_surface_id_, nullptr, 0);
+#endif
+#if BUILDFLAG(IS_MAC)
       UnmountOverlayViewPlatform(invar_host_, nv);
 #else
       DetachInvarNativeViewPlatform(invar_host_, nv);

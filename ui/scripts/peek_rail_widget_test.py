@@ -221,6 +221,16 @@ class Widget {
 }  // namespace views
 ''',
     "chrome/browser/ui/zan/zan_switches.h": "#pragma once\nnamespace zan { inline bool IsInvarUiEnabled() { return true; } }\n",
+    "chrome/browser/ui/zan/zan_remote_gpu_win.h": r'''#pragma once
+#include "base/functional/callback.h"
+namespace views { class NativeViewHost; }
+namespace zan {
+class ZanInvarLoader;
+inline void SyncRemoteLayer(ZanInvarLoader*, int, views::NativeViewHost*, int) {}
+inline void WatchRemotePresentation(ZanInvarLoader*, int, base::RepeatingClosure) {}
+inline bool RemoteLayerPresented(ZanInvarLoader*, int) { return false; }
+}
+''',
     "chrome/browser/ui/zan/zan_overlay_widget.h": r'''#pragma once
 namespace zan {
 class ZanInvarLoader;
@@ -245,12 +255,15 @@ void SyncInvarNativeViewBoundsPlatform(views::NativeViewHost* host, void* view, 
 }  // namespace zan
 ''',
     "chrome/browser/ui/zan/zan_invar_loader.h": r'''#pragma once
+#include <string_view>
 #include "chrome/browser/ui/zan/zan_invar_abi.h"
 namespace zan {
 struct FakeInvar;
 class ZanInvarLoader {
  public:
   static ZanInvarLoader* Get() { static ZanInvarLoader l; return &l; }
+  static ZanInvarLoader* ForSurface(std::string_view) { return Get(); }
+  static ZanInvarLoader* RemoteIfLoaded() { return nullptr; }
   bool EnsureLoaded() { return true; }
   bool is_loaded() const { return true; }
   bool HasCapability(uint32_t) const { return true; }
@@ -735,13 +748,14 @@ def run_mac() -> str:
         "  bool IsClosed()", "  void LayoutRootViewIfNecessary() {}\n"
         "  bool IsVisible() const { return shown; }\n  bool IsClosed()")
     loader = "chrome/browser/ui/zan/zan_invar_loader.h"
-    mocks[loader] = mocks[loader].replace("  bool EnsureLoaded()", """
+    mocks[loader] = mocks[loader].replace(
+        "  static ZanInvarLoader* ForSurface(std::string_view) { return Get(); }\n"
+        "  static ZanInvarLoader* RemoteIfLoaded() { return nullptr; }", """
   static inline bool all = false;
   static ZanInvarLoader* RemoteIfLoaded() { static ZanInvarLoader r; return &r; }
   static ZanInvarLoader* ForSurface(const char* kind) {
     return all && std::string(kind) == "peek_rail" ? RemoteIfLoaded() : Get();
-  }
-  bool EnsureLoaded()""")
+  }""")
     mac = MAIN[:MAIN.index("int main()")].replace(
         "#if !BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC)", "#if !BUILDFLAG(IS_MAC)")
     return compile_and_run(mac + MAC_MAIN, "peek_rail_mac_test",
@@ -755,7 +769,8 @@ def run_win() -> str:
     mocks = dict(MOCKS)
     widget = "ui/views/widget/widget.h"
     mocks[widget] = mocks[widget].replace(
-        "  bool IsClosed()", "  bool IsVisible() const { return shown; }\n  bool IsClosed()")
+        "  bool IsClosed()", "  void LayoutRootViewIfNecessary() {}\n"
+        "  bool IsVisible() const { return shown; }\n  bool IsClosed()")
     loader = "chrome/browser/ui/zan/zan_invar_loader.h"
     mocks[loader] = mocks[loader].replace(
         "  bool HasCapability(uint32_t) const { return true; }",

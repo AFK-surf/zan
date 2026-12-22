@@ -45,6 +45,16 @@ class WeakPtrFactory {
 }  // namespace base
 '''
 MOCKS["base/functional/callback_forward.h"] = '#include "base/functional/callback.h"\n'
+MOCKS["chrome/browser/ui/zan/zan_remote_gpu_win.h"] = r'''#pragma once
+#include "base/functional/callback_forward.h"
+namespace views { class NativeViewHost; }
+namespace zan {
+class ZanInvarLoader;
+inline void SyncRemoteLayer(ZanInvarLoader*, int, views::NativeViewHost*, int) {}
+inline void WatchRemotePresentation(ZanInvarLoader*, int, base::RepeatingClosure) {}
+inline bool RemoteLayerPresented(ZanInvarLoader*, int) { return false; }
+}
+'''
 MOCKS["ui/gfx/geometry/point.h"] = r'''#pragma once
 namespace gfx {
 struct Point {
@@ -82,14 +92,26 @@ MOCKS["chrome/browser/ui/zan/zan_invar_sidebar.h"] = RAIL_MOCKS["chrome/browser/
 
 loader = "chrome/browser/ui/zan/zan_invar_loader.h"
 MOCKS[loader] = MOCKS[loader].replace(
-    "  bool EnsureLoaded()", r"""
-  static ZanInvarLoader* RemoteIfLoaded() { static ZanInvarLoader remote; return &remote; }
-  static ZanInvarLoader* ForSurface(std::string_view name) {
-    return name == "drag_card" ? RemoteIfLoaded() : Get();
+    "  static ZanInvarLoader* ForSurface(std::string_view) { return Get(); }\n"
+    "  static ZanInvarLoader* RemoteIfLoaded() { return nullptr; }", r"""
+  static ZanInvarLoader* RemoteIfLoaded() {
+#if BUILDFLAG(IS_MAC)
+    static ZanInvarLoader remote;
+    return &remote;
+#else
+    return nullptr;
+#endif
   }
-  bool EnsureLoaded()""").replace("bool HasCapability(uint32_t) const { return true; }",
+  static ZanInvarLoader* ForSurface(std::string_view name) {
+#if BUILDFLAG(IS_MAC)
+    return name == "drag_card" ? RemoteIfLoaded() : Get();
+#else
+    (void)name;
+    return Get();
+#endif
+  }""").replace("bool HasCapability(uint32_t) const { return true; }",
                                "bool HasCapability(uint32_t) const { return this == Get(); }")
-MOCKS[loader] = "#include <string_view>\n" + MOCKS[loader].replace(
+MOCKS[loader] = '#include <string_view>\n#include "build/build_config.h"\n' + MOCKS[loader].replace(
     "zan_invar_cancel_presented_fn cancel_presented() const;",
     "zan_invar_cancel_presented_fn cancel_presented() const;\n  int32_t (*present_now() const)(int32_t);",
 )

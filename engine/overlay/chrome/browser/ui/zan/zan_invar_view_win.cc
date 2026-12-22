@@ -3,6 +3,7 @@
 #include "chrome/browser/ui/zan/zan_compact_header_policy.h"
 #include "chrome/browser/ui/zan/zan_inset_corner_policy.h"
 #include "chrome/browser/ui/zan/zan_invar_mount.h"
+#include "chrome/browser/ui/zan/zan_remote_gpu_win.h"
 #include "chrome/browser/ui/zan/zan_switches.h"
 #include "chrome/browser/ui/zan/zan_win_layout_policy.h"
 
@@ -822,6 +823,11 @@ void PositionChildHwnd(views::NativeViewHost* host,
 
 void SetInvarPopupShortcutTarget(void* native_view,
                                  base::RepeatingCallback<void*()> target) {
+  if (IsWinRemoteNativeHandle(native_view)) {
+    SetWinRemotePopupShortcutTarget(WinRemoteSurfaceIdFromHandle(native_view),
+                                    std::move(target));
+    return;
+  }
   const auto key = reinterpret_cast<uintptr_t>(native_view);
   auto it = ChildInputConfigs().find(key);
   if (it != ChildInputConfigs().end())
@@ -906,6 +912,11 @@ void RaiseFlyoutAboveSiblingsPlatform(views::NativeViewHost* host) {
 }
 
 void SetInvarChildBlurCallback(void* native_view, base::RepeatingClosure blur) {
+  if (IsWinRemoteNativeHandle(native_view)) {
+    SetWinRemoteBlurCallback(WinRemoteSurfaceIdFromHandle(native_view),
+                             std::move(blur));
+    return;
+  }
   auto it = ChildInputConfigs().find(reinterpret_cast<uintptr_t>(native_view));
   if (it != ChildInputConfigs().end())
     it->second.blur = std::move(blur);
@@ -927,6 +938,11 @@ bool AttachInvarNativeViewPlatform(views::NativeViewHost* host,
                                    uint64_t vsync_surface_key) {
   if (!host || !native_view) {
     return false;
+  }
+  if (IsWinRemoteNativeHandle(native_view)) {
+    return AttachWinRemoteSurfaceView(host,
+                                      WinRemoteSurfaceIdFromHandle(native_view),
+                                      forward_browser_shortcuts);
   }
   views::Widget* widget = host->GetWidget();
   HWND parent = widget ? views::HWNDForWidget(widget) : nullptr;
@@ -1013,6 +1029,10 @@ void SyncInvarNativeViewBoundsPlatform(views::NativeViewHost* host,
   if (!host || !native_view) {
     return;
   }
+  if (IsWinRemoteNativeHandle(native_view)) {
+    SyncWinRemoteSurfaceBounds(host, WinRemoteSurfaceIdFromHandle(native_view));
+    return;
+  }
   PositionChildHwnd(host, static_cast<HWND>(native_view),
                     flyout_top_radius_dip, flyout_bottom_radius_dip,
                     flyout_active, force_raise, composited_corners,
@@ -1022,6 +1042,10 @@ void SyncInvarNativeViewBoundsPlatform(views::NativeViewHost* host,
 void SyncEmptyNtpBoundsPlatform(views::NativeViewHost* host,
                                 void* native_view,
                                 int topbar_bottom_dip) {
+  if (IsWinRemoteNativeHandle(native_view)) {
+    SyncWinRemoteSurfaceBounds(host, WinRemoteSurfaceIdFromHandle(native_view));
+    return;
+  }
   views::Widget* widget = host ? host->GetWidget() : nullptr;
   const bool fullscreen = widget && widget->IsFullscreen();
   // The empty page is a card as a web page is: the same corners, square in
@@ -1037,6 +1061,17 @@ WinFlyoutPresentProbeState QueryWinFlyoutPresentStatePlatform(
     void* native_view) {
   WinFlyoutPresentProbeState state;
   if (!host || !native_view) {
+    return state;
+  }
+  if (IsWinRemoteNativeHandle(native_view)) {
+    views::Widget* widget = host->GetWidget();
+    HWND parent = widget ? views::HWNDForWidget(widget) : nullptr;
+    state.parent_visible_and_not_iconic =
+        parent && IsWindowVisible(parent) != 0 && IsIconic(parent) == 0;
+    state.host_drawn_and_non_empty =
+        host->IsDrawn() && !host->GetLocalBounds().IsEmpty();
+    state.child_currently_visible = IsWinRemoteSurfaceVisible(
+        host, WinRemoteSurfaceIdFromHandle(native_view));
     return state;
   }
   HWND child = static_cast<HWND>(native_view);
@@ -1073,7 +1108,7 @@ bool PrepareHiddenFlyoutChildHwndPlatform(
     void* native_view,
     int32_t surface_id,
     zan_invar_set_bounds_fn set_bounds_fn) {
-  if (!host || !native_view) {
+  if (!host || !native_view || IsWinRemoteNativeHandle(native_view)) {
     return false;
   }
   HWND child = static_cast<HWND>(native_view);
@@ -1161,6 +1196,9 @@ bool MountPeekRailViewPlatform(views::NativeViewHost* host, void* view) {
 }
 
 bool PeekRailViewMountedPlatform(views::NativeViewHost* host, void* view) {
+  if (IsWinRemoteNativeHandle(view)) {
+    return WinRemoteSurfaceMounted(host, WinRemoteSurfaceIdFromHandle(view));
+  }
   struct Os {
     bool Alive(HWND hwnd) const { return ::IsWindow(hwnd); }
     HWND ParentOf(HWND hwnd) const { return ::GetParent(hwnd); }
@@ -1184,9 +1222,13 @@ void UnmountPeekRailViewPlatform(views::NativeViewHost* host, void* view) {
   }
 }
 
-void DetachInvarNativeViewPlatform(views::NativeViewHost* /*host*/,
+void DetachInvarNativeViewPlatform(views::NativeViewHost* host,
                                    void* native_view) {
   if (!native_view) {
+    return;
+  }
+  if (IsWinRemoteNativeHandle(native_view)) {
+    DetachWinRemoteSurfaceView(host, WinRemoteSurfaceIdFromHandle(native_view));
     return;
   }
   HWND child = static_cast<HWND>(native_view);
@@ -1226,9 +1268,13 @@ void DetachInvarNativeViewPlatform(views::NativeViewHost* /*host*/,
   SyncFlyoutWinEventHook();
 }
 
-void FocusInvarNativeViewPlatform(views::NativeViewHost* /*host*/,
+void FocusInvarNativeViewPlatform(views::NativeViewHost* host,
                                   void* native_view) {
   if (!native_view) {
+    return;
+  }
+  if (IsWinRemoteNativeHandle(native_view)) {
+    FocusWinRemoteSurface(host, WinRemoteSurfaceIdFromHandle(native_view));
     return;
   }
   HWND child = static_cast<HWND>(native_view);
@@ -1238,12 +1284,19 @@ void FocusInvarNativeViewPlatform(views::NativeViewHost* /*host*/,
 }
 
 bool InvarNativeViewHasFocusPlatform(void* native_view) {
+  if (IsWinRemoteNativeHandle(native_view)) {
+    return WinRemoteSurfaceHasFocus(WinRemoteSurfaceIdFromHandle(native_view));
+  }
   HWND child = static_cast<HWND>(native_view);
   HWND focused = GetFocus();
   return child && focused && (focused == child || IsChild(child, focused));
 }
 
 bool PointerStartedInSidebarPlatform(void* native_view, bool keyboard) {
+  if (IsWinRemoteNativeHandle(native_view)) {
+    return WinRemotePointerStartedInSidebar(
+        WinRemoteSurfaceIdFromHandle(native_view), keyboard);
+  }
   auto it = ChildInputConfigs().find(reinterpret_cast<uintptr_t>(native_view));
   const bool current = keyboard || InvarNativeViewHasFocusPlatform(native_view);
   return it == ChildInputConfigs().end() ? current :
@@ -1251,12 +1304,20 @@ bool PointerStartedInSidebarPlatform(void* native_view, bool keyboard) {
 }
 
 void NotePopupPointerRequestPlatform(void* native_view) {
+  if (IsWinRemoteNativeHandle(native_view)) {
+    WinRemoteNotePopupPointerRequest(WinRemoteSurfaceIdFromHandle(native_view));
+    return;
+  }
   auto it = ChildInputConfigs().find(reinterpret_cast<uintptr_t>(native_view));
   if (it != ChildInputConfigs().end())
     it->second.pointer_focus.Request();
 }
 
 bool FinishPopupPointerPlatform(void* native_view, bool /*restore_previous*/) {
+  if (IsWinRemoteNativeHandle(native_view)) {
+    WinRemoteFinishPopupPointer(WinRemoteSurfaceIdFromHandle(native_view));
+    return true;
+  }
   auto it = ChildInputConfigs().find(reinterpret_cast<uintptr_t>(native_view));
   if (it != ChildInputConfigs().end())
     it->second.pointer_focus.open.reset();
@@ -1264,6 +1325,10 @@ bool FinishPopupPointerPlatform(void* native_view, bool /*restore_previous*/) {
 }
 
 void ResetPopupPointerPlatform(void* native_view) {
+  if (IsWinRemoteNativeHandle(native_view)) {
+    WinRemoteResetPopupPointer(WinRemoteSurfaceIdFromHandle(native_view));
+    return;
+  }
   auto it = ChildInputConfigs().find(reinterpret_cast<uintptr_t>(native_view));
   if (it != ChildInputConfigs().end()) {
     it->second.pointer_focus = {};

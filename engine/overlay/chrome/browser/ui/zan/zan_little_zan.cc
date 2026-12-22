@@ -122,6 +122,7 @@ bool DismissLittleZan(views::Widget*, base::RepeatingClosure done);
 #include <windows.h>
 
 #include "base/scoped_observation.h"
+#include "chrome/browser/ui/zan/zan_remote_gpu_win.h"
 #include "chrome/browser/ui/zan/zan_vsync_pump.h"
 #include "content/public/browser/gpu_data_manager.h"
 #include "content/public/browser/gpu_data_manager_observer.h"
@@ -137,7 +138,7 @@ namespace {
 constexpr char kBarKind[] = "little_zan_bar";
 
 ZanInvarLoader* LoaderFor(std::string_view kind) {
-#if BUILDFLAG(IS_MAC)
+#if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)
   return ZanInvarLoader::ForSurface(kind);
 #else
   return ZanInvarLoader::Get();
@@ -459,9 +460,10 @@ class LittleZan final : public views::WidgetDelegate,
     }
     int id = std::exchange(surface_, -1);
     if (mounted_) {
-#if BUILDFLAG(IS_MAC)
+#if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)
       SyncRemoteLayer(owner_, id, nullptr, 0);
-#elif BUILDFLAG(IS_WIN)
+#endif
+#if BUILDFLAG(IS_WIN)
       ZanWinVsyncPump::Get()->UnregisterSurface(SurfaceKey());
 #endif
       DetachInvarNativeViewPlatform(bar_, owner_->native_view()(id));
@@ -496,7 +498,7 @@ class LittleZan final : public views::WidgetDelegate,
     SyncInvarNativeViewBoundsPlatform(bar_, NativeBar(), 0, 0, overlay_open,
                                       false, /*force_raise=*/overlay_open,
                                       insets_.second, kLittleZanBarHeight);
-#if BUILDFLAG(IS_MAC)
+#if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)
     SyncRemoteLayer(owner_, surface_, bar_, 0);
 #endif
     // (the bar draws its part of a frame as tall as the window)

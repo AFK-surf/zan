@@ -87,6 +87,8 @@
 #include "chrome/browser/ui/zan/zan_empty_ntp_controller.h"
 #include "chrome/browser/ui/zan/zan_remote_gpu_mac.h"
 #include "ui/compositor/layer.h"
+#elif BUILDFLAG(IS_WIN)
+#include "chrome/browser/ui/zan/zan_remote_gpu_win.h"
 #endif
 #include "chrome/browser/ui/zan/zan_window_backdrop.h"
 #include "chrome/browser/ui/zan/zan_omnibox_policy.h"
@@ -2208,7 +2210,7 @@ void ZanInvarSidebar::OnRemovedFromWidget() {
         (surface_id_ > 0 && ZanInvarLoader::ForSidebar()->is_loaded())
             ? ZanInvarLoader::ForSidebar()->native_view()(surface_id_)
             : nullptr;
-#if BUILDFLAG(IS_MAC)
+#if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)
     SyncRemoteLayer(ZanInvarLoader::ForSidebar(), surface_id_, nullptr, 0);
 #endif
     DetachInvarNativeViewPlatform(host_view_, native_view);
@@ -2342,11 +2344,11 @@ void ZanInvarSidebar::OnHostBoundsChanged() {
                                       flyout_top_corner_radius_dip_,
                                       flyout_bottom_corner_radius_dip_,
                                       FlyoutActive(), composed_.value_or(false));
-#if BUILDFLAG(IS_MAC)
+#if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)
     if (weak && attached_to_host_view_) {
       const int radius = FlyoutActive()
-                             ? std::max(flyout_top_corner_radius_dip_,
-                                        flyout_bottom_corner_radius_dip_)
+                             ? (std::max)(flyout_top_corner_radius_dip_,
+                                          flyout_bottom_corner_radius_dip_)
                              : 0;
       SyncRemoteLayer(loader, surface_id_, host_view_, radius);
     }
@@ -8444,7 +8446,7 @@ void ZanInvarSidebar::DetachSurface() {
         (surface_id_ > 0 && ZanInvarLoader::ForSidebar()->is_loaded())
             ? ZanInvarLoader::ForSidebar()->native_view()(surface_id_)
             : nullptr;
-#if BUILDFLAG(IS_MAC)
+#if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)
     SyncRemoteLayer(ZanInvarLoader::ForSidebar(), surface_id_, nullptr, 0);
 #endif
     DetachInvarNativeViewPlatform(host_view_, native_view);

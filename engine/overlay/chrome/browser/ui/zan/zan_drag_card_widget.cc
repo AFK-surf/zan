@@ -16,6 +16,8 @@
 #include "ui/views/widget/widget.h"
 #if BUILDFLAG(IS_MAC)
 #include "chrome/browser/ui/zan/zan_remote_gpu_mac.h"
+#elif BUILDFLAG(IS_WIN)
+#include "chrome/browser/ui/zan/zan_remote_gpu_win.h"
 #endif
 #if BUILDFLAG(IS_WIN)
 #include "chrome/browser/ui/zan/zan_vsync_pump.h"
@@ -33,7 +35,7 @@ constexpr int kPopupW = static_cast<int>(kDragCardLandscapeW) + 2 * kCardRoom;
 constexpr int kPopupH = static_cast<int>(kDragCardPortraitH) + 2 * kCardRoom;
 
 ZanInvarLoader* CardLoader() {
-#if BUILDFLAG(IS_MAC)
+#if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)
   return ZanInvarLoader::ForSurface(kKind);
 #else
   return ZanInvarLoader::Get();
@@ -51,7 +53,7 @@ bool ZanDragCardWidget::IsAvailable() {
   if (!loader->EnsureLoaded() || !loader->attach_ex()) {
     return false;
   }
-#if BUILDFLAG(IS_MAC)
+#if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)
   if (loader == ZanInvarLoader::RemoteIfLoaded()) {
     return true;
   }
@@ -161,7 +163,7 @@ bool ZanDragCardWidget::IsPresented() const {
       surface_id_ <= 0 || !owner_) {
     return false;
   }
-#if BUILDFLAG(IS_MAC)
+#if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)
   if (owner_ == ZanInvarLoader::RemoteIfLoaded()) {
     return presented_ ||
            (watching_ && RemoteLayerPresented(owner_, surface_id_));
@@ -171,7 +173,7 @@ bool ZanDragCardWidget::IsPresented() const {
 }
 
 void ZanDragCardWidget::OnRemotePresented() {
-#if BUILDFLAG(IS_MAC)
+#if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)
   if (owner_ && owner_ == ZanInvarLoader::RemoteIfLoaded() &&
       surface_id_ > 0 && RemoteLayerPresented(owner_, surface_id_)) {
     presented_ = true;
@@ -217,7 +219,7 @@ bool ZanDragCardWidget::Show(const gfx::Point& cursor,
     // Only once the popup is drawn: on Windows a host not drawn hides Invar's
     // child window (and a move to another display rescales it).
     SyncInvarNativeViewBoundsPlatform(host_, ViewOfId());
-#if BUILDFLAG(IS_MAC)
+#if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)
     // The card-sized layer follows the popup. Moving it does not rebind
     // the texture. A display change wakes the host via the native view.
     if (first_show && owner_ == ZanInvarLoader::RemoteIfLoaded()) {
@@ -250,7 +252,7 @@ bool ZanDragCardWidget::Show(const gfx::Point& cursor,
 #endif
     }
   }
-#if BUILDFLAG(IS_MAC)
+#if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)
   if (owner_ == ZanInvarLoader::RemoteIfLoaded()) {
     if (!watching_) {
       WatchRemotePresentation(
@@ -284,14 +286,14 @@ void ZanDragCardWidget::End(bool popup_going) {
 #endif
     void* nv = ViewOfId();
     bool owns = Owns();
-#if BUILDFLAG(IS_MAC)
+#if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)
     // The popup can lose its native parent before its destruction callback.
     if (owner_ == ZanInvarLoader::RemoteIfLoaded()) {
       owns = nv && reinterpret_cast<uintptr_t>(nv) == view_;
     }
 #endif
     if (owns) {
-#if BUILDFLAG(IS_MAC)
+#if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)
       SyncRemoteLayer(owner_, surface_id_, nullptr, 0);
 #endif
       UnmountPeekRailViewPlatform(host_, nv);

@@ -24,6 +24,7 @@
 #include "chrome/browser/ui/zan/zan_window_corner_radius.h"
 #endif
 #if BUILDFLAG(IS_WIN)
+#include "chrome/browser/ui/zan/zan_remote_gpu_win.h"
 #include "base/compiler_specific.h"
 #include "base/containers/span.h"
 #include "base/functional/bind.h"
@@ -323,7 +324,7 @@ void ZanEmptyNtpController::SyncMount() {
   if (!IsInvarUiEnabled()) {
     return;
   }
-#if BUILDFLAG(IS_MAC)
+#if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)
   auto* loader = ZanInvarLoader::ForSurface("ntp");
   // The remote ABI gates kinds at attach. Only the legacy shell advertises
   // optional surfaces through capability bits.
@@ -336,8 +337,10 @@ void ZanEmptyNtpController::SyncMount() {
                          loader->HasCapability(ZAN_INVAR_CAP_EMPTY_NTP);
 #endif
 #if BUILDFLAG(IS_WIN)
+  const bool use_remote_ntp = loader == ZanInvarLoader::RemoteIfLoaded();
   const auto presentation = ResolveEmptyNtpPresentation(
-      IsWinTextureEmbedEnabled(), loader->HasTextureTextInputSupport(),
+      !use_remote_ntp && IsWinTextureEmbedEnabled(),
+      loader->HasTextureTextInputSupport(),
       texture_fallback_, can_mount);
   if (presentation == EmptyNtpPresentation::kTexture && AttachTexture()) {
     ObserveTopbar();
@@ -452,7 +455,7 @@ bool ZanEmptyNtpController::Unmount(bool host_is_deleting) {
     ZanWinVsyncPump::Get()->UnregisterSurface(reinterpret_cast<uint64_t>(this));
   }
 #endif
-#if BUILDFLAG(IS_MAC)
+#if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)
   if (owns) {
     SyncRemoteLayer(owner_, surface_id_, nullptr, 0);
   }
@@ -554,6 +557,13 @@ void ZanEmptyNtpController::SyncBounds() {
   }
   preparing_reveal_ = false;
   SyncEmptyNtpBoundsPlatform(host_.get(), native, topbar_bottom_);
+  if (mount && OwnsView() && owner_ == ZanInvarLoader::RemoteIfLoaded()) {
+    views::Widget* widget = host_ ? host_->GetWidget() : nullptr;
+    const int radius = (widget && widget->IsFullscreen())
+                           ? 0
+                           : static_cast<int>(kZanInsetCornerRadius);
+    SyncRemoteLayer(owner_, surface_id_, host_.get(), radius);
+  }
   if (!mount || !pending_initial_focus_) {
     return;
   }

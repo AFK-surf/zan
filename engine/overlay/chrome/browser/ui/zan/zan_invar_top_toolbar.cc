@@ -38,6 +38,8 @@
 #include "chrome/browser/ui/zan/zan_remote_gpu_mac.h"
 #include "ui/compositor/layer.h"
 #elif BUILDFLAG(IS_WIN)
+#include "chrome/browser/ui/zan/zan_overlay_widget.h"
+#include "chrome/browser/ui/zan/zan_remote_gpu_win.h"
 #include "chrome/browser/ui/zan/zan_vsync_pump.h"
 #endif
 
@@ -196,7 +198,7 @@ class ZanInvarTopToolbar final : public views::View {
         Sync();
       return true;
     }
-#if BUILDFLAG(IS_MAC)
+#if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)
     loader_ = ZanInvarLoader::ForSurface(kKind);
 #else
     loader_ = ZanInvarLoader::Get();
@@ -212,7 +214,7 @@ class ZanInvarTopToolbar final : public views::View {
                                   /*flags=*/0, &kHost, this);
     };
     int id = attach();
-#if BUILDFLAG(IS_MAC)
+#if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)
     const bool remote = loader_ == ZanInvarLoader::RemoteIfLoaded();
     while (id <= 0 && remote && ZanOverlayWidget::ReclaimHiddenFor(loader_))
       id = attach();
@@ -256,7 +258,7 @@ class ZanInvarTopToolbar final : public views::View {
         insets_.right ? insets_.right : -insets_.left, kTopToolbarHeight);
     if (!weak)
       return;
-#if BUILDFLAG(IS_MAC)
+#if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)
     SyncRemoteLayer(loader_, surface_, host_, 0);
 #endif
     Push();
@@ -328,7 +330,8 @@ class ZanInvarTopToolbar final : public views::View {
       ScheduleFrameRelayout();
 #if BUILDFLAG(IS_WIN)
     ZanWinVsyncPump::Get()->UnregisterSurface(Key());
-#elif BUILDFLAG(IS_MAC)
+#endif
+#if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)
     SyncRemoteLayer(loader_, id, nullptr, 0);
 #endif
     auto weak = weak_.GetWeakPtr();
