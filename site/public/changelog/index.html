@@ -31,6 +31,22 @@
   </header>
 
   <main class="cl-list">
+    <article class="cl-entry" id="v0.5.19">
+      <div class="cl-meta">
+        <span class="cl-ver">v0.5.19</span>
+        <time class="cl-date" datetime="2026-12-22">December 22, 2026</time>
+        <span class="cl-chip">Chromium 159 Stable</span>
+      </div>
+      <h2 class="cl-summary">Windows Compact Header clipping &amp; shadow fix, translucent theme corners &amp; macOS empty-canvas shadow fix, Arc-style Ctrl+Tab narrow-window overflow, Windows onboarding watchdog &amp; release automation, rebuilt M159 hosts</h2>
+      <ul class="cl-items">
+        <li><strong>Windows Compact Header clipping, corner rounding &amp; side shadow (#1093)</strong>: Fixes compact-mode webpage clipping, top-corner alignment, and side shadow clipping on Windows via native M159 <code>ui::Layer::SetClipRect</code> and shadow layer bounds.</li>
+        <li><strong>Translucent theme corners &amp; macOS empty-canvas shadow fix (#1087)</strong>: Eliminates translucent 10 DIP corner artifacts on Aura, smooths macOS 4× MSAA corner edges, and prevents opaque macOS blank-page backdrops from covering inset corner shadows.</li>
+        <li><strong>Arc-style <code>Ctrl+Tab</code> narrow-window overflow (#1090)</strong>: Keeps all 5 full-size <code>Ctrl+Tab</code> cards cleanly overflowing narrow browser windows.</li>
+        <li><strong>Windows onboarding watchdog &amp; release automation (#1095, #1094, #1089)</strong>: Hardens Windows 3D onboarding watchdog/timer recovery (opt-in, off by default), automatically triggers non-blocking <code>N-1→N</code> macOS/Windows upgrade drills after release publish, and adds CI regression guards.</li>
+        <li><strong>Engine</strong>: Rebuilt <code>darwin-arm64</code> (<code>161.16 MiB</code>, <code>0.5.18→0.5.19</code> <code>.zdelta</code> <code>58.01 MiB</code>, <code>-64.0%</code>) and <code>win32-x64</code> (<code>211.47 MiB</code>, <code>0.5.18→0.5.19</code> <code>.zdelta</code> <code>47.07 MiB</code>, <code>-77.7%</code>) hosts for <code>0.5.19-m159.0.8154.113</code> at <code>12db678c</code> (<code>Chromium 159.0.8154.113</code>, <code>Pion e9451f7b</code>, <code>Invar 719a3cee</code>).</li>
+      </ul>
+    </article>
+
     <article class="cl-entry" id="v0.5.18">
       <div class="cl-meta">
         <span class="cl-ver">v0.5.18</span>
