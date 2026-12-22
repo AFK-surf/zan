@@ -280,7 +280,8 @@ struct RailPresentation {
       : requested(10) {}
   uint64_t requested = 9;
   unsigned begins = 0;
-  bool waiting() { return false; }
+  bool is_waiting = false;
+  bool waiting() const { return is_waiting; }
   uint64_t ticket() { return requested; }
   void Reset() { if (!requested) requested = 11; }
   void Begin(Lease, auto&, const Image& image, gpu::SyncToken token, uint64_t ticket) {
@@ -305,12 +306,25 @@ struct RemoteHost : public ui::CompositorAnimationObserver {
   std::shared_ptr<Channel> channel_ = std::make_shared<Channel>();
   struct Api {
     int retired = 0, resized = 0, resized_regions = 0, invalidated = 0, ticked = 0, restarted = 0;
+    int set_paused_calls = 0;
     uint64_t last_restart_epoch = 0;
     ZanRemoteRegion last_region{};
     std::map<int, ZanRemoteRegion> regions;
+    std::map<int, bool> paused;
     std::vector<std::pair<Lease, int>> retire_log;
     std::function<void(int)> on_invalidate;
     std::function<void()> on_tick;
+    std::function<void(int)> on_unpause;
+    std::function<void(int, int)> set_paused = [this](int id, int p) {
+      ++set_paused_calls;
+      const bool next = p != 0;
+      const bool was = paused[id];
+      if (was == next)
+        return;
+      paused[id] = next;
+      if (was && !paused[id] && on_unpause)
+        on_unpause(id);
+    };
     void retire(Lease key, int canceled) {
       ++retired;
       retire_log.emplace_back(key, canceled);
@@ -356,6 +370,7 @@ struct RemoteHost : public ui::CompositorAnimationObserver {
   bool connecting_ = false;
   std::vector<Lease> skipped_;
   bool receipts_ = true;
+  bool paused_api_ = true;
   bool pacing_settling_ = false;
   bool in_tick_ = false;
   bool wake_pending_ = false;
@@ -537,6 +552,13 @@ int main() {
   TestStalePreHideWithSidebarQueuedFreshFrame();
   TestStalePreHideResolvesWhileParkedThenReopen();
   TestStalePreHideSyncOnlyReopen();
+  TestBusyOverlayPausedWhileIdleSidebarTicks();
+  TestUnpauseInResolvePreservesVsyncPacing();
+  TestParkAndResetGpuPauseSurfaces();
+  TestStalePreHideWithSetPausedDefersFreshFrame();
+  TestWatchWaitingPausesSurface();
+  TestRemountAfterHostEraseUnpausesInvarSurface();
+  TestReuseSidBeforeHostErasePausesNewInvarSurface();
   // Pre-show Prepare(): acquires 16ms CompositorLock, synchronously ticks &
   // dispatches GPU draw while compositor is still invisible, suppresses
   // spurious visibility dirtying on ShowInactive, avoids redundant Sync(),
@@ -694,6 +716,8 @@ if __name__ == "__main__":
                         ("struct Reply", "struct Surface"))
     structs = structs.replace(extract_braced(src, "void Shade("), "void Shade(uint8_t) {}")
     methods = "\n".join(extract_braced(src, sig) for sig in (
+        "bool SurfaceReadyToTick(",
+        "void SyncPause(",
         "static void Wake(",
         "void SchedulePendingWake(",
         "void Schedule(",

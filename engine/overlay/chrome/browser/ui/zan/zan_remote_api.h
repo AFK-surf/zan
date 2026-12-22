@@ -68,6 +68,7 @@ enum {
   ZAN_REMOTE_WITH_OMNIBOX_DELTA = 5,
   ZAN_REMOTE_WITH_SPLIT_HEADER = 6,
   ZAN_REMOTE_WITH_REPORTS = 7,
+  ZAN_REMOTE_WITH_PAUSED = 8,
 };
 
 typedef struct {
@@ -95,6 +96,9 @@ typedef struct {
   // bytes), in the order the device gave them. Main thread, never from a
   // packet callback.
   void (*report)(const uint8_t* bytes, size_t length);
+  // Only at level >= ZAN_REMOTE_WITH_PAUSED: pause/resume per-surface ticking
+  // and starvation tracking while a surface is parked, rebinding, or busy.
+  void (*set_paused)(int id, int paused);
 } ZanRemoteApi;
 
 #endif
