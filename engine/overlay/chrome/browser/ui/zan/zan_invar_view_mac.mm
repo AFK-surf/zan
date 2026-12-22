@@ -3,11 +3,14 @@
 #import <QuartzCore/QuartzCore.h>
 
 #include <algorithm>
+#include <cstdint>
+#include <map>
 #include <memory>
 #include <optional>
 #include <utility>
 
 #include "base/functional/callback.h"
+#include "base/no_destructor.h"
 #include "content/public/browser/native_event_processor_mac.h"
 #include "content/public/browser/native_event_processor_observer_mac.h"
 
@@ -275,27 +278,41 @@ void SetUnderDockShadePlatform(int x,
 }
 
 namespace {
-NSTimer* g_pointer_gate = nil;
+std::map<uintptr_t, NSTimer* __strong>& PointerGates() {
+  static base::NoDestructor<std::map<uintptr_t, NSTimer* __strong>> kMap;
+  return *kMap;
+}
 }  // namespace
 
-void SetWindowPointerGatePlatform(views::Widget* widget,
+bool SetWindowPointerGatePlatform(views::Widget* widget,
                                   void* native_view,
                                   int x,
                                   int y,
                                   int width,
                                   int height) {
-  [g_pointer_gate invalidate];
-  g_pointer_gate = nil;
   NSWindow* window =
       widget ? widget->GetNativeWindow().GetNativeNSWindow() : nil;
+  const bool clearing = width <= 0 || height <= 0;
   if (!window)
-    return;
-  if (width <= 0 || height <= 0) {
+    return clearing;
+
+  auto& gates = PointerGates();
+  const uintptr_t key = reinterpret_cast<uintptr_t>((__bridge void*)window);
+  if (auto it = gates.find(key); it != gates.end()) {
+    [it->second invalidate];
+    gates.erase(it);
+  }
+  if (clearing) {
     window.ignoresMouseEvents = NO;
-    return;
+    return true;
+  }
+  NSScreen* primary = NSScreen.screens.firstObject;
+  if (!primary) {
+    window.ignoresMouseEvents = NO;
+    return false;
   }
   // (AppKit measures up from the foot of the primary screen)
-  const CGFloat top = NSMaxY(NSScreen.screens.firstObject.frame);
+  const CGFloat top = NSMaxY(primary.frame);
   const NSRect gate = NSMakeRect(x, top - (y + height), width, height);
   __weak NSWindow* weak_window = window;
   __weak NSView* weak_view = (__bridge NSView*)native_view;
@@ -306,6 +323,9 @@ void SetWindowPointerGatePlatform(views::Widget* widget,
     NSWindow* w = weak_window;
     if (!w) {
       [timer invalidate];
+      auto& map = PointerGates();
+      if (auto it = map.find(key); it != map.end() && it->second == timer)
+        map.erase(it);
       return;
     }
     const NSPoint at = NSEvent.mouseLocation;
@@ -342,11 +362,17 @@ void SetWindowPointerGatePlatform(views::Widget* widget,
       w.ignoresMouseEvents = through;
     }
   };
-  g_pointer_gate = [NSTimer timerWithTimeInterval:1.0 / 60.0
+  NSTimer* timer = [NSTimer timerWithTimeInterval:1.0 / 60.0
                                           repeats:YES
                                             block:update];
-  [NSRunLoop.mainRunLoop addTimer:g_pointer_gate forMode:NSRunLoopCommonModes];
-  update(g_pointer_gate);
+  if (!timer) {
+    window.ignoresMouseEvents = NO;
+    return false;
+  }
+  gates[key] = timer;
+  [NSRunLoop.mainRunLoop addTimer:timer forMode:NSRunLoopCommonModes];
+  update(timer);
+  return true;
 }
 
 void SetWindowGlassRegionPlatform(views::Widget* widget,

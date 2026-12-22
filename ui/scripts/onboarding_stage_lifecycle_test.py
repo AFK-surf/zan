@@ -144,12 +144,15 @@ std::function<void()> BindOnce(Fn fn, WeakPtr<Obj> obj) {{
 
 class OneShotTimer {{
  public:
+  int start_calls = 0;
   template <typename T>
   void Start(int, int, T* obj, void (T::*fn)()) {{
+    ++start_calls;
     running_ = true;
     cb_ = [obj, fn]() {{ (obj->*fn)(); }};
   }}
   void Start(int, int, std::function<void()> cb) {{
+    ++start_calls;
     running_ = true;
     cb_ = std::move(cb);
   }}
@@ -232,6 +235,7 @@ constexpr int kHiddenOverlayReclaimDelay = 5;
 static bool g_browser_unseen = false;
 static int g_under_dock_shade_clears = 0;
 static int g_pointer_gate_calls = 0;
+static bool g_pointer_gate_result = true;
 static int g_glass_region_calls = 0;
 
 static base::DictValue RectDict(const gfx::Rect&) {{ return base::DictValue{{}}; }}
@@ -242,8 +246,11 @@ static void SetWindowUnseenPlatform(views::Widget*, bool unseen) {{
 static void SetUnderDockShadePlatform(int, int, int, int, int, double) {{
   ++g_under_dock_shade_clears;
 }}
-static void SetWindowPointerGatePlatform(views::Widget*, void*, int, int, int, int) {{
+static bool SetWindowPointerGatePlatform(views::Widget*, void*, int, int, int w, int h) {{
   ++g_pointer_gate_calls;
+  if (w <= 0 || h <= 0)
+    return true;
+  return g_pointer_gate_result;
 }}
 static void SetWindowGlassRegionPlatform(views::Widget*, int, int, int, int, int, bool, double) {{
   ++g_glass_region_calls;
@@ -566,11 +573,12 @@ int main() {{
     assert(!g_browser_unseen);
   }}
 
-  // 11. Normal StageCard() cancels stage_timer_ so timeout does not dismiss
-  //     the settled welcome card.
+  // 11. Normal StageCard() cancels stage_timer_ and lowers ZOrder when pointer
+  //     gate installation succeeds.
   {{
     views::Widget bw;
     g_browser_unseen = false;
+    g_pointer_gate_result = true;
     ZanOverlayWidget ov;
     ov.browser_widget_ = &bw;
     assert(ov.ShowWelcome());
@@ -583,6 +591,123 @@ int main() {{
     ov.stage_timer_.FireNow();
     assert(ov.widget_->hide_calls == 0);
     assert(ov.IsShowing());
+  }}
+
+  // 11b. StageCard() when SetWindowPointerGatePlatform returns false keeps
+  //      stage_timer_ armed and ZOrder elevated so OnStageTimeout() recovers
+  //      the browser window.
+  {{
+    views::Widget bw;
+    g_browser_unseen = false;
+    g_pointer_gate_result = false;
+    ZanOverlayWidget ov;
+    ov.browser_widget_ = &bw;
+    assert(ov.ShowWelcome());
+    assert(ov.stage_timer_.IsRunning());
+    assert(ov.stage_timer_.start_calls == 1);
+    assert(ov.widget_->z_order == ui::ZOrderLevel::kSecuritySurface);
+    ov.StageCard(gfx::Size(640, 480), gfx::Vector2d(0, 0));
+    assert(ov.stage_timer_.IsRunning());
+    assert(ov.stage_timer_.start_calls == 1);  // original deadline preserved
+    assert(ov.widget_->z_order == ui::ZOrderLevel::kSecuritySurface);
+    ov.stage_timer_.FireNow();
+    assert(ov.widget_->hide_calls == 1);
+    assert(!ov.IsShowing());
+    assert(!ov.stage_);
+    assert(!g_browser_unseen);
+    assert(ov.widget_->z_order == ui::ZOrderLevel::kNormal);
+    g_pointer_gate_result = true;
+  }}
+
+  // 11c. StageCard() with non-positive size does not stop stage_timer_, does
+  //      not call SetWindowPointerGatePlatform, and allows timeout recovery.
+  {{
+    views::Widget bw;
+    g_browser_unseen = false;
+    g_pointer_gate_result = true;
+    ZanOverlayWidget ov;
+    ov.browser_widget_ = &bw;
+    assert(ov.ShowWelcome());
+    const int prev_gate_calls = g_pointer_gate_calls;
+    ov.StageCard(gfx::Size(0, 480), gfx::Vector2d(0, 0));
+    ov.StageCard(gfx::Size(640, 0), gfx::Vector2d(0, 0));
+    assert(g_pointer_gate_calls == prev_gate_calls);
+    assert(ov.stage_timer_.IsRunning());
+    assert(ov.widget_->z_order == ui::ZOrderLevel::kSecuritySurface);
+    ov.stage_timer_.FireNow();
+    assert(ov.widget_->hide_calls == 1);
+    assert(!ov.stage_);
+    assert(!g_browser_unseen);
+  }}
+
+  // 11d. StageCard() with null widget_ keeps stage_timer_ armed.
+  {{
+    views::Widget bw;
+    g_browser_unseen = false;
+    ZanOverlayWidget ov;
+    ov.browser_widget_ = &bw;
+    assert(ov.ShowWelcome());
+    ov.widget_.reset();
+    ov.StageCard(gfx::Size(640, 480), gfx::Vector2d(0, 0));
+    assert(ov.stage_timer_.IsRunning());
+    assert(ov.stage_timer_.start_calls == 1);
+  }}
+
+  // 11e. After initial StageCard() succeeds and stops stage_timer_, a
+  //      subsequent drag/page update where SetWindowPointerGatePlatform
+  //      returns false re-arms stage_timer_ so OnStageTimeout() recovers the
+  //      browser window and dismisses the overlay.
+  {{
+    views::Widget bw;
+    g_browser_unseen = false;
+    g_pointer_gate_result = true;
+    ZanOverlayWidget ov;
+    ov.browser_widget_ = &bw;
+    assert(ov.ShowWelcome());
+    assert(ov.stage_timer_.IsRunning());
+    assert(ov.stage_timer_.start_calls == 1);
+    ov.StageCard(gfx::Size(640, 480), gfx::Vector2d(0, 0));
+    assert(!ov.stage_timer_.IsRunning());
+    assert(ov.stage_);
+    assert(g_browser_unseen);
+
+    g_pointer_gate_result = false;
+    ov.StageCard(gfx::Size(640, 480), gfx::Vector2d(24, 12));
+    assert(ov.stage_timer_.IsRunning());
+    assert(ov.stage_timer_.start_calls == 2);
+
+    // A second consecutive failure must keep the re-armed deadline without
+    // restarting stage_timer_ again.
+    ov.StageCard(gfx::Size(640, 480), gfx::Vector2d(36, 18));
+    assert(ov.stage_timer_.IsRunning());
+    assert(ov.stage_timer_.start_calls == 2);
+
+    ov.stage_timer_.FireNow();
+    assert(ov.widget_->hide_calls == 1);
+    assert(!ov.IsShowing());
+    assert(!ov.stage_);
+    assert(!g_browser_unseen);
+    g_pointer_gate_result = true;
+  }}
+
+  // 11f. After initial StageCard() succeeds, a subsequent invalid size
+  //      (<= 0) also re-arms stage_timer_ for timeout recovery.
+  {{
+    views::Widget bw;
+    g_browser_unseen = false;
+    g_pointer_gate_result = true;
+    ZanOverlayWidget ov;
+    ov.browser_widget_ = &bw;
+    assert(ov.ShowWelcome());
+    ov.StageCard(gfx::Size(640, 480), gfx::Vector2d(0, 0));
+    assert(!ov.stage_timer_.IsRunning());
+    ov.StageCard(gfx::Size(0, 480), gfx::Vector2d(0, 0));
+    assert(ov.stage_timer_.IsRunning());
+    assert(ov.stage_timer_.start_calls == 2);
+    ov.stage_timer_.FireNow();
+    assert(ov.widget_->hide_calls == 1);
+    assert(!ov.stage_);
+    assert(!g_browser_unseen);
   }}
 
   // 12. Teardown EndStage(true) clears stage_ and restores browser visibility
@@ -691,6 +816,325 @@ def verify_shell_view_welcome_gating() -> None:
     assert "IsPlatformOnboardingEnabled(cmd)" in activation
 
 
+def build_win_pointer_gate_cpp_source() -> str:
+    win_cc = (ZAN_DIR / "zan_invar_view_win.cc").read_text(encoding="utf-8")
+    gate_helpers = extract_slice(
+        win_cc,
+        "constexpr UINT_PTR kZanOnboardingPointerGateTimerId = ",
+        "std::map<uintptr_t, LONG_PTR>& UnseenSavedExStyles()",
+    )
+    gate_setter = extract_slice(
+        win_cc,
+        "bool SetWindowPointerGatePlatform(",
+        "void SetWindowGlassRegionPlatform(",
+    )
+
+    return f"""
+#include <cassert>
+#include <cstdint>
+#include <iostream>
+#include <map>
+
+#define CALLBACK
+using UINT = unsigned int;
+using UINT_PTR = uintptr_t;
+using DWORD = uint32_t;
+using LONG = int32_t;
+using LONG_PTR = intptr_t;
+using WPARAM = uintptr_t;
+using LPARAM = intptr_t;
+using BOOL = int;
+using BYTE = uint8_t;
+using COLORREF = uint32_t;
+using SHORT = int16_t;
+
+struct RECT {{
+  LONG left;
+  LONG top;
+  LONG right;
+  LONG bottom;
+}};
+
+struct POINT {{
+  LONG x;
+  LONG y;
+}};
+
+struct FakeHwnd {{
+  bool valid = true;
+  LONG_PTR ex_style = 0;
+  int layered_alpha = 255;
+  int layered_calls = 0;
+  bool timer_active = false;
+  UINT_PTR timer_id = 0;
+  int set_timer_calls = 0;
+  int kill_timer_calls = 0;
+  int mouse_move_msgs = 0;
+}};
+
+using HWND = FakeHwnd*;
+using TIMERPROC = void (*)(HWND, UINT, UINT_PTR, DWORD);
+
+constexpr int GWL_EXSTYLE = -20;
+constexpr LONG_PTR WS_EX_TRANSPARENT = 0x00000020L;
+constexpr LONG_PTR WS_EX_LAYERED = 0x00080000L;
+constexpr LONG_PTR WS_EX_NOREDIRECTIONBITMAP = 0x00200000L;
+constexpr DWORD LWA_ALPHA = 0x00000002u;
+constexpr UINT WM_TIMER = 0x0113u;
+constexpr UINT WM_MOUSEMOVE = 0x0200u;
+constexpr int VK_LBUTTON = 0x01;
+
+inline LPARAM MAKELPARAM(short lo, short hi) {{
+  return static_cast<LPARAM>(
+      (static_cast<uint32_t>(static_cast<uint16_t>(hi)) << 16) |
+      static_cast<uint16_t>(lo));
+}}
+
+static bool g_fail_set_timer = false;
+static bool g_screen_win_available = true;
+static POINT g_cursor{{0, 0}};
+static bool g_lbutton_down = false;
+
+static BOOL IsWindow(HWND h) {{ return h && h->valid ? 1 : 0; }}
+
+static LONG_PTR GetWindowLongPtrW(HWND h, int idx) {{
+  assert(idx == GWL_EXSTYLE && h);
+  return h->ex_style;
+}}
+
+static LONG_PTR SetWindowLongPtrW(HWND h, int idx, LONG_PTR val) {{
+  assert(idx == GWL_EXSTYLE && h);
+  LONG_PTR prev = h->ex_style;
+  h->ex_style = val;
+  return prev;
+}}
+
+static BOOL SetLayeredWindowAttributes(HWND h, COLORREF, BYTE alpha, DWORD) {{
+  assert(h);
+  h->layered_alpha = alpha;
+  ++h->layered_calls;
+  return 1;
+}}
+
+static UINT_PTR SetTimer(HWND h, UINT_PTR id, UINT, TIMERPROC) {{
+  assert(h);
+  ++h->set_timer_calls;
+  if (g_fail_set_timer)
+    return 0;
+  h->timer_active = true;
+  h->timer_id = id;
+  return id;
+}}
+
+static BOOL KillTimer(HWND h, UINT_PTR id) {{
+  if (!h)
+    return 0;
+  ++h->kill_timer_calls;
+  if (h->timer_active && h->timer_id == id) {{
+    h->timer_active = false;
+    h->timer_id = 0;
+  }}
+  return 1;
+}}
+
+static BOOL GetCursorPos(POINT* pt) {{
+  *pt = g_cursor;
+  return 1;
+}}
+
+static BOOL PtInRect(const RECT* r, POINT pt) {{
+  return (pt.x >= r->left && pt.x < r->right &&
+          pt.y >= r->top && pt.y < r->bottom)
+             ? 1
+             : 0;
+}}
+
+static SHORT GetAsyncKeyState(int vk) {{
+  if (vk == VK_LBUTTON && g_lbutton_down)
+    return static_cast<SHORT>(0x8000);
+  return 0;
+}}
+
+static BOOL ScreenToClient(HWND h, POINT*) {{ return h && h->valid ? 1 : 0; }}
+
+static BOOL PostMessageW(HWND h, UINT msg, WPARAM, LPARAM) {{
+  if (h && msg == WM_MOUSEMOVE)
+    ++h->mouse_move_msgs;
+  return 1;
+}}
+
+namespace base {{
+template <typename T>
+class NoDestructor {{
+ public:
+  T& operator*() {{ return value_; }}
+ private:
+  T value_;
+}};
+}}  // namespace base
+
+namespace gfx {{
+struct Rect {{
+  int x_ = 0, y_ = 0, w_ = 0, h_ = 0;
+  Rect(int x, int y, int w, int h) : x_(x), y_(y), w_(w), h_(h) {{}}
+  int x() const {{ return x_; }}
+  int y() const {{ return y_; }}
+  int right() const {{ return x_ + w_; }}
+  int bottom() const {{ return y_ + h_; }}
+}};
+}}  // namespace gfx
+
+namespace display::win {{
+struct ScreenWin {{
+  gfx::Rect DIPToScreenRect(HWND, const gfx::Rect& r) const {{ return r; }}
+}};
+static ScreenWin* GetScreenWin() {{
+  static ScreenWin s;
+  return g_screen_win_available ? &s : nullptr;
+}}
+}}  // namespace display::win
+
+namespace views {{
+struct Widget {{
+  HWND hwnd = nullptr;
+}};
+inline HWND HWNDForWidget(Widget* w) {{ return w ? w->hwnd : nullptr; }}
+}}  // namespace views
+
+namespace zan {{
+namespace {{
+{gate_helpers}
+}}  // namespace
+
+{gate_setter}
+}}  // namespace zan
+
+int main() {{
+  using namespace zan;
+
+  // 1. SetTimer failure returns false, leaves no click-through style and no
+  //    leaked map entry.
+  {{
+    FakeHwnd ov_a;
+    ov_a.ex_style = 0x100;
+    views::Widget w_a{{&ov_a}};
+    g_cursor = POINT{{0, 0}};  // outside gate (100..300, 100..300)
+    g_fail_set_timer = true;
+    const bool ok = SetWindowPointerGatePlatform(&w_a, nullptr, 100, 100, 200, 200);
+    assert(!ok);
+    assert(ov_a.ex_style == 0x100);
+    assert(!ov_a.timer_active);
+    assert(PointerGates().empty());
+    g_fail_set_timer = false;
+  }}
+
+  // 2. Null GetScreenWin returns false with no leaked map entry.
+  {{
+    FakeHwnd ov_a;
+    ov_a.ex_style = 0x100;
+    views::Widget w_a{{&ov_a}};
+    g_screen_win_available = false;
+    assert(!SetWindowPointerGatePlatform(&w_a, nullptr, 100, 100, 200, 200));
+    assert(ov_a.ex_style == 0x100);
+    assert(PointerGates().empty());
+    g_screen_win_available = true;
+  }}
+
+  // 3. Concurrent dual overlays (HWND A & HWND B): setting or clearing B
+  //    must never kill A's timer or alter A's GWL_EXSTYLE.
+  {{
+    FakeHwnd ov_a, ov_b;
+    ov_a.ex_style = 0x100;
+    ov_b.ex_style = 0x200;
+    views::Widget w_a{{&ov_a}};
+    views::Widget w_b{{&ov_b}};
+
+    // Cursor at (150, 150): outside A (500..700), inside B (100..300).
+    g_cursor = POINT{{150, 150}};
+    assert(SetWindowPointerGatePlatform(&w_a, nullptr, 500, 500, 200, 200));
+    assert(ov_a.timer_active);
+    assert(ov_a.ex_style == (0x100 | WS_EX_LAYERED | WS_EX_TRANSPARENT));
+    assert(PointerGates().size() == 1);
+
+    assert(SetWindowPointerGatePlatform(&w_b, nullptr, 100, 100, 200, 200));
+    assert(ov_b.timer_active);
+    assert(ov_b.ex_style == 0x200);
+    // A is untouched.
+    assert(ov_a.timer_active);
+    assert(ov_a.kill_timer_calls == 0);
+    assert(ov_a.ex_style == (0x100 | WS_EX_LAYERED | WS_EX_TRANSPARENT));
+    assert(PointerGates().size() == 2);
+
+    // Clearing B only removes B; A stays active and click-through.
+    assert(SetWindowPointerGatePlatform(&w_b, nullptr, 0, 0, 0, 0));
+    assert(!ov_b.timer_active);
+    assert(ov_b.ex_style == 0x200);
+    assert(ov_a.timer_active);
+    assert(ov_a.kill_timer_calls == 0);
+    assert(ov_a.ex_style == (0x100 | WS_EX_LAYERED | WS_EX_TRANSPARENT));
+    assert(PointerGates().size() == 1);
+
+    // Clearing A restores A's original ex_style.
+    assert(SetWindowPointerGatePlatform(&w_a, nullptr, 0, 0, 0, 0));
+    assert(!ov_a.timer_active);
+    assert(ov_a.ex_style == 0x100);
+    assert(PointerGates().empty());
+  }}
+
+  // 4. Repeated updates on the same HWND while click_through == true must
+  //    preserve initial orig_ex without polluting it with WS_EX_TRANSPARENT.
+  {{
+    FakeHwnd ov_a;
+    ov_a.ex_style = 0x100;
+    views::Widget w_a{{&ov_a}};
+    g_cursor = POINT{{10, 10}};  // outside gate
+    assert(SetWindowPointerGatePlatform(&w_a, nullptr, 100, 100, 200, 200));
+    assert(ov_a.ex_style == (0x100 | WS_EX_LAYERED | WS_EX_TRANSPARENT));
+
+    // Repeated drag-rect updates while cursor remains outside (click-through).
+    assert(SetWindowPointerGatePlatform(&w_a, nullptr, 120, 120, 200, 200));
+    assert(SetWindowPointerGatePlatform(&w_a, nullptr, 140, 140, 200, 200));
+    const uintptr_t key_a = reinterpret_cast<uintptr_t>(&ov_a);
+    assert(PointerGates().at(key_a).orig_ex == 0x100);
+    assert(ov_a.ex_style == (0x100 | WS_EX_LAYERED | WS_EX_TRANSPARENT));
+
+    // If SetTimer fails on a subsequent update, window is restored cleanly to
+    // orig_ex (non-click-through) and entry is removed.
+    g_fail_set_timer = true;
+    assert(!SetWindowPointerGatePlatform(&w_a, nullptr, 160, 160, 200, 200));
+    assert(ov_a.ex_style == 0x100);
+    assert(!ov_a.timer_active);
+    assert(PointerGates().empty());
+    g_fail_set_timer = false;
+  }}
+
+  // 5. Destroyed HWND cleans up its own entry in TimerProc without touching
+  //    sibling overlays.
+  {{
+    FakeHwnd ov_a, ov_b;
+    ov_a.ex_style = 0x100;
+    ov_b.ex_style = 0x200;
+    views::Widget w_a{{&ov_a}};
+    views::Widget w_b{{&ov_b}};
+    g_cursor = POINT{{150, 150}};
+    assert(SetWindowPointerGatePlatform(&w_a, nullptr, 500, 500, 200, 200));
+    assert(SetWindowPointerGatePlatform(&w_b, nullptr, 100, 100, 200, 200));
+    ov_a.valid = false;
+    OnboardingPointerGateTimerProc(&ov_a, WM_TIMER,
+                                   kZanOnboardingPointerGateTimerId, 0);
+    assert(!ov_a.timer_active);
+    assert(PointerGates().size() == 1);
+    assert(ov_b.timer_active);
+    assert(SetWindowPointerGatePlatform(&w_b, nullptr, 0, 0, 0, 0));
+    assert(PointerGates().empty());
+  }}
+
+  std::cout << "ONBOARDING_WIN_POINTER_GATE_TEST_OK\\n";
+  return 0;
+}}
+"""
+
+
 def main() -> None:
     verify_sidebar_welcome_host_cap()
     verify_shell_view_welcome_gating()
@@ -705,6 +1149,12 @@ def main() -> None:
         "onboarding_stage_lifecycle_test_win",
         prefix="zan-onboarding-stage-win-",
         include_overlay=True,
+    )
+    compile_and_run(
+        build_win_pointer_gate_cpp_source(),
+        "onboarding_win_pointer_gate_test",
+        prefix="zan-win-pointer-gate-",
+        include_overlay=False,
     )
 
 

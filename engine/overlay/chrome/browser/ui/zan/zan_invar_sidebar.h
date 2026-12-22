@@ -123,8 +123,9 @@ void SetUnderDockShadePlatform(int x,
 // events only while the pointer is there. An empty rect ends it and the window
 // takes them all again. While the pointer is elsewhere, `native_view` (the
 // window's Invar view) is still told where it moves, so what follows the
-// pointer keeps following it.
-void SetWindowPointerGatePlatform(views::Widget* widget,
+// pointer keeps following it. Returns true when cleared or when the gate and
+// its tracking timer are installed, and false if installation failed.
+bool SetWindowPointerGatePlatform(views::Widget* widget,
                                   void* native_view,
                                   int x,
                                   int y,

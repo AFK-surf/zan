@@ -31,12 +31,14 @@ void SetUnderDockShadePlatform(int /*x*/,
                                int /*height*/,
                                int /*rgb*/,
                                double /*alpha*/) {}
-void SetWindowPointerGatePlatform(views::Widget* /*widget*/,
+bool SetWindowPointerGatePlatform(views::Widget* /*widget*/,
                                   void* /*native_view*/,
                                   int /*x*/,
                                   int /*y*/,
-                                  int /*width*/,
-                                  int /*height*/) {}
+                                  int width,
+                                  int height) {
+  return width <= 0 || height <= 0;
+}
 
 void SetWindowGlassRegionPlatform(views::Widget* /*widget*/,
                                   int /*x*/,
