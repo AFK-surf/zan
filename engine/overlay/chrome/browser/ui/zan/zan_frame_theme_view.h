@@ -13,6 +13,7 @@
 
 namespace gfx {
 class Canvas;
+class RoundedCornersF;
 }  // namespace gfx
 
 namespace zan {
@@ -52,6 +53,7 @@ class ZanFrameBackdropView : public views::View {
   ~ZanFrameBackdropView() override = default;
 
   void SetTheme(const FrameThemeSpec& spec);
+  void SetRoundedCorners(const gfx::RoundedCornersF& corners);
   void SchedulePaintIfGeometryChanged();
   const FrameThemeSpec& theme() const { return theme_; }
 
@@ -60,6 +62,11 @@ class ZanFrameBackdropView : public views::View {
 
  private:
   FrameThemeSpec theme_{};
+  float corner_ul_ = 0.0f;
+  float corner_ur_ = 0.0f;
+  float corner_lr_ = 0.0f;
+  float corner_ll_ = 0.0f;
+  bool corners_continuous_ = false;
   gfx::Point last_paint_origin_;
   gfx::Size last_paint_window_size_;
   bool has_painted_ = false;
