@@ -511,6 +511,7 @@ source_set("zan") {
       "zan_remote_flow.h",
       "zan_remote_pool.h",
       "zan_remote_receipt.h",
+      "zan_remote_mac_policy.h",
       "zan_remote_gpu_mac.h",
       "zan_remote_gpu_mac.mm",
       "zan_mac_menu_controller.h",
@@ -527,6 +528,7 @@ source_set("zan") {
       "//components/remote_cocoa/common:mojo",
       "//gpu/command_buffer/client",
       "//gpu/command_buffer/common",
+      "//gpu/config",
       "//gpu/ipc/client",
       "//gpu/ipc/common",
     ]

@@ -20,6 +20,7 @@
 #include "cc/trees/zan_frame_observer.h"
 #include "chrome/browser/ui/zan/zan_invar_loader.h"
 #include "chrome/browser/ui/zan/zan_remote_flow.h"
+#include "chrome/browser/ui/zan/zan_remote_mac_policy.h"
 #include "chrome/browser/ui/zan/zan_remote_pool.h"
 #include "chrome/browser/ui/zan/zan_remote_receipt.h"
 #include "components/viz/common/gpu/context_lost_observer.h"
@@ -27,10 +28,12 @@
 #include "components/viz/common/quads/compositor_frame.h"
 #include "components/viz/common/resources/transferable_resource.h"
 #include "components/viz/common/surfaces/local_surface_id.h"
+#include "content/public/browser/gpu_data_manager.h"
 #include "content/public/browser/gpu_utils.h"
 #include "gpu/command_buffer/client/client_shared_image.h"
 #include "gpu/command_buffer/client/shared_image_interface.h"
 #include "gpu/command_buffer/common/mailbox.h"
+#include "gpu/config/gpu_info.h"
 #include "gpu/ipc/client/gpu_channel_host.h"
 #include "gpu/ipc/common/gpu_channel.mojom.h"
 #include "gpu/ipc/common/zan/zan_shared_image.h"
@@ -64,6 +67,19 @@ struct Reply {
   uint64_t buffer_id;
   bool retire_on_release;
 };
+
+struct GpuHardwareState {
+  bool hw_accel_enabled = true;
+  bool uses_swiftshader = false;
+};
+
+GpuHardwareState QueryGpuHardwareState() {
+  auto* gpu = content::GpuDataManager::GetInstance();
+  if (!gpu)
+    return {false, false};
+  return {gpu->HardwareAccelerationEnabled(),
+          gpu->GetGPUInfo().UsesSwiftShader()};
+}
 
 // The UI compositor is single-threaded. Record the resource in the final
 // quad list at submission, then join it to Viz feedback on that compositor.
@@ -405,6 +421,8 @@ class RemoteHost final : public gpu::mojom::ZanFrameClient,
   bool split_header() const { return split_header_; }
 
   void Watch(int id, base::RepeatingClosure changed) {
+    if (health_.is_tripped())
+      return;
     auto it = surfaces_.find(id);
     if (!receipts_ || it == surfaces_.end())
       return;
@@ -431,7 +449,7 @@ class RemoteHost final : public gpu::mojom::ZanFrameClient,
   }
 
   void Park(int id) {
-    if (!api_ || id <= 0)
+    if (health_.is_tripped() || !api_ || id <= 0)
       return;
     auto it = surfaces_.find(id);
     if (it == surfaces_.end())
@@ -483,7 +501,7 @@ class RemoteHost final : public gpu::mojom::ZanFrameClient,
   }
 
   void Prepare(int id, views::NativeViewHost* host, int radius) {
-    if (!api_ || id <= 0)
+    if (health_.is_tripped() || !api_ || id <= 0)
       return;
     auto& s = surfaces_[id];
     const bool warm_unpark = ConfigureSurface(s, host, radius);
@@ -511,7 +529,7 @@ class RemoteHost final : public gpu::mojom::ZanFrameClient,
     } else if (auto stale = std::exchange(s.parked_cancel, std::nullopt)) {
       api_->retire(*stale, 0);
     }
-    if (in_tick_) {
+    if (in_tick_ || retry_pending_) {
       s.ReleaseShowLock();
       Schedule(0);
       return;
@@ -526,7 +544,7 @@ class RemoteHost final : public gpu::mojom::ZanFrameClient,
   }
 
   void Sync(int id, views::NativeViewHost* host, int radius) {
-    if (!api_ || id <= 0)
+    if (health_.is_tripped() || !api_ || id <= 0)
       return;
     auto& s = surfaces_[id];
     const bool warm_unpark = ConfigureSurface(s, host, radius);
@@ -558,6 +576,8 @@ class RemoteHost final : public gpu::mojom::ZanFrameClient,
 
   static void Wake(void* context) {
     auto* self = static_cast<RemoteHost*>(context);
+    if (self->health_.is_tripped())
+      return;
     self->wake_pending_ = true;
     if (self->in_tick_ || self->pacing_settling_)
       return;
@@ -566,7 +586,7 @@ class RemoteHost final : public gpu::mojom::ZanFrameClient,
   }
 
   void SchedulePendingWake(Surface* preferred = nullptr) {
-    if (!wake_pending_)
+    if (health_.is_tripped() || !wake_pending_)
       return;
     if (wake_immediate_)
       Schedule(0);
@@ -575,6 +595,8 @@ class RemoteHost final : public gpu::mojom::ZanFrameClient,
   }
 
   void Schedule(int delay = 8) {
+    if (health_.is_tripped() || retry_pending_)
+      return;
     if (!delay || !timer_.IsRunning())
       timer_.Start(FROM_HERE, base::Milliseconds(delay), this, &RemoteHost::Tick);
   }
@@ -601,6 +623,8 @@ class RemoteHost final : public gpu::mojom::ZanFrameClient,
   }
 
   void ScheduleVsync(ui::Compositor* compositor) {
+    if (health_.is_tripped() || retry_pending_)
+      return;
     if (compositor && compositor->IsVisible()) {
       if (vsync_compositor_ != compositor) {
         DetachVsync();
@@ -615,15 +639,53 @@ class RemoteHost final : public gpu::mojom::ZanFrameClient,
 
   void OnAnimationStep(base::TimeTicks) override {
     DetachVsync();
-    timer_.Stop();
-    Tick();
+    if (!retry_pending_)
+      Tick();
   }
 
   void OnCompositingShuttingDown(ui::Compositor* compositor) override {
     if (compositor != vsync_compositor_)
       return;
     DetachVsync();
-    Schedule(0);
+    if (!health_.is_tripped())
+      Schedule(0);
+  }
+
+  void HandleHealthFailure(MacRemoteFailureDecision decision) {
+    if (decision.tripped) {
+      TripCircuitBreaker(decision.reason);
+      return;
+    }
+    // Replace any pending immediate wake. Only this timer may end backoff.
+    DetachVsync();
+    retry_pending_ = true;
+    retry_backoff_ms_ = decision.backoff_ms;
+    ArmRetry();
+  }
+
+  void ArmRetry() {
+    timer_.Start(FROM_HERE, base::Milliseconds(retry_backoff_ms_), this,
+                 &RemoteHost::Tick);
+  }
+
+  void TripCircuitBreaker(MacRemoteRejectReason reason) {
+    LOG(ERROR) << "RemoteHost circuit breaker tripped: reason="
+               << MacRemoteRejectReasonName(reason)
+               << " consecutive_failures=" << health_.consecutive_failures();
+    timer_.Stop();
+    DetachVsync();
+    // Clearing a watch can call into the remote runtime. Let tick unwind first.
+    if (in_tick_) {
+      deferred_trip_reset_ = true;
+      return;
+    }
+    FinishTrip();
+  }
+
+  void FinishTrip() {
+    if (receipts_)
+      cc::SetZanFrameObserver(nullptr);
+    ResetGpu();
   }
 
   void Rebind(Surface& s, int id, bool show) {
@@ -654,6 +716,10 @@ class RemoteHost final : public gpu::mojom::ZanFrameClient,
   }
 
   void Tick() {
+    if (health_.is_tripped())
+      return;
+    retry_pending_ = false;
+    retry_backoff_ms_ = 0;
     DetachVsync();
     timer_.Stop();
     if (channel_ && channel_->IsLost()) {
@@ -687,8 +753,10 @@ class RemoteHost final : public gpu::mojom::ZanFrameClient,
           continue;
         }
       }
-      if (s.watch && !s.NeedsBind() && show)
+      if (!s.NeedsBind() && show && channel_)
         SubmitNext(s);
+      if (health_.is_tripped() || retry_pending_)
+        return;
       can_tick |= show && !s.NeedsBind() && !s.flow.busy();
       ++it;
     }
@@ -707,6 +775,11 @@ class RemoteHost final : public gpu::mojom::ZanFrameClient,
     in_tick_ = true;
     api_->tick(NSProcessInfo.processInfo.systemUptime * 1000);
     in_tick_ = false;
+    if (health_.is_tripped()) {
+      if (std::exchange(deferred_trip_reset_, false))
+        FinishTrip();
+      return;
+    }
     for (auto key : std::exchange(skipped_, {}))
       api_->retire(key, 0);
     bool any_busy = false;
@@ -721,11 +794,13 @@ class RemoteHost final : public gpu::mojom::ZanFrameClient,
   }
 
   void Connected(uint64_t epoch, scoped_refptr<gpu::GpuChannelHost> channel) {
-    if (epoch != epoch_)
+    if (health_.is_tripped() || epoch != epoch_)
       return;
     connecting_ = false;
     if (!channel || !channel->AddObserverIfNotAlreadyLost(this)) {
-      Schedule(200);
+      const auto gpu_state = QueryGpuHardwareState();
+      HandleHealthFailure(health_.OnChannelConnectFailed(
+          gpu_state.hw_accel_enabled, gpu_state.uses_swiftshader));
       return;
     }
     channel_ = std::move(channel);
@@ -743,9 +818,41 @@ class RemoteHost final : public gpu::mojom::ZanFrameClient,
 
   void OnContextLost() override { Lost(); }
 
+  // All outstanding surfaces share one failure budget per retry interval.
+  // A transition to software rendering must still stop the host immediately.
+  bool AlreadyBackingOff(GpuHardwareState state) const {
+    return retry_pending_ &&
+           EvaluateMacRemoteStart(state.hw_accel_enabled, state.uses_swiftshader)
+               .allowed;
+  }
+
   void Lost() {
+    if (health_.is_tripped())
+      return;
+    const auto gpu_state = QueryGpuHardwareState();
+    if (AlreadyBackingOff(gpu_state)) {
+      RestartGpu();
+      ArmRetry();
+      return;
+    }
+    const auto decision = health_.OnChannelLost(gpu_state.hw_accel_enabled,
+                                                gpu_state.uses_swiftshader);
+    if (!decision.tripped)
+      RestartGpu();
+    HandleHealthFailure(decision);
+  }
+
+  void RestartGpu() {
+    ResetGpu();
+    CHECK(api_->restart(epoch_));
+    VLOG(1) << "RemoteHost channel lost. Replay epoch=" << epoch_;
+  }
+
+  void ResetGpu() {
     ++epoch_;
+    timer_.Stop();
     DetachVsync();
+    skipped_.clear();
     in_tick_ = false;
     pacing_settling_ = false;
     wake_pending_ = false;
@@ -761,6 +868,10 @@ class RemoteHost final : public gpu::mojom::ZanFrameClient,
     for (auto& [id, s] : surfaces_) {
       s.ReleaseShowLock();
       s.ResetWatch();
+      if (health_.is_tripped()) {
+        s.watch.reset();
+        s.visibility.Reset();
+      }
       s.Clear();
       s.binding = {};
       s.parked_serial = 0;
@@ -769,20 +880,19 @@ class RemoteHost final : public gpu::mojom::ZanFrameClient,
       s.flow = {};
       s.draw_verify = {};
       s.resizing = false;
-      s.dirty = true;
+      s.dirty = !health_.is_tripped();
       s.unbinding = false;
     }
     images_.reset();
     channel_.reset();
-    CHECK(api_->restart(epoch_));
-    VLOG(1) << "RemoteHost channel lost. Replay epoch=" << epoch_;
-    Schedule(100);
   }
 
   static int Packet(void* context, Lease key, void* data, uint32_t flags) {
     NSData* bytes = (__bridge NSData*)data;
     size_t size = bytes.length;
     auto& self = *static_cast<RemoteHost*>(context);
+    if (self.health_.is_tripped())
+      return 0;
     auto it = self.surfaces_.find(key.surface);
     if (it != self.surfaces_.end() && it->second.parked) {
       if (key.epoch != self.epoch_ || key.slot >= 3)
@@ -857,22 +967,34 @@ class RemoteHost final : public gpu::mojom::ZanFrameClient,
             gpu::SHARED_IMAGE_USAGE_SCANOUT,
         gpu::kZanUISharedImage);
     buffer.image = images_->CreateSharedImage(info, gpu::kNullSurfaceHandle);
-    if (!buffer.image) {
-      Reject(s);
+    if (!buffer.image)
       return false;
-    }
     buffer.token = buffer.image->creation_sync_token();
     return true;
   }
 
   void SubmitNext(Surface& s) {
-    if (s.parked || s.NeedsBind() || !s.flow.ready() ||
+    if (health_.is_tripped() || retry_pending_ || s.parked || s.NeedsBind() ||
+        !s.flow.ready() ||
         (s.watch && s.watch->waiting()))
       return;
-    auto* buffer = s.pool.Acquire(
-        [&](Pool::Buffer& fresh) { return CreateBuffer(s, fresh); });
-    if (!buffer)
+    bool create_failed = false;
+    auto* buffer = s.pool.Acquire([&](Pool::Buffer& fresh) {
+      if (!CreateBuffer(s, fresh)) {
+        create_failed = true;
+        return false;
+      }
+      return true;
+    });
+    if (!buffer) {
+      if (create_failed) {
+        s.dirty = true;
+        const auto gpu_state = QueryGpuHardwareState();
+        HandleHealthFailure(health_.OnCreateBufferFailed(
+            gpu_state.hw_accel_enabled, gpu_state.uses_swiftshader));
+      }
       return;
+    }
     auto& frame = s.flow.Start();
     buffer->lease = frame.key;
     s.binding = frame.key;
@@ -947,7 +1069,7 @@ class RemoteHost final : public gpu::mojom::ZanFrameClient,
   }
 
   void OnSyncTokenVerified(Reply reply, gpu::SyncToken token) {
-    if (reply.key.epoch != epoch_)
+    if (health_.is_tripped() || reply.key.epoch != epoch_)
       return;
     if (!channel_ || channel_->IsLost()) {
       if (channel_)
@@ -974,6 +1096,8 @@ class RemoteHost final : public gpu::mojom::ZanFrameClient,
   }
 
   void HandleDone(Reply reply, bool success, bool settling) {
+    if (health_.is_tripped())
+      return;
     auto key = reply.key;
     auto* surface = ForReply(reply);
     if (!surface)
@@ -1028,7 +1152,7 @@ class RemoteHost final : public gpu::mojom::ZanFrameClient,
 
   void Resolve(Reply reply, bool success, bool settling, gpu::SyncToken token) {
     auto [key, action, buffer_id, retire_on_release] = reply;
-    if (key.epoch != epoch_)
+    if (health_.is_tripped() || key.epoch != epoch_)
       return;
     if (channel_->IsLost()) {
       Lost();
@@ -1075,9 +1199,15 @@ class RemoteHost final : public gpu::mojom::ZanFrameClient,
       bool keep_show_lock = false;
       if (!success) {
         s.pool.ReleaseBuffer(buffer_id, key, token);
-        LOG(ERROR) << "RemoteHost draw rejected epoch=" << epoch_;
         s.dirty = true;
         api_->retire(key, 1);
+        s.ReleaseShowLock();
+        const auto gpu_state = QueryGpuHardwareState();
+        if (AlreadyBackingOff(gpu_state))
+          return;
+        HandleHealthFailure(health_.OnDrawRejected(
+            gpu_state.hw_accel_enabled, gpu_state.uses_swiftshader));
+        return;
       } else if (s.dirty || !s.visible || !s.CanProduceFrame() ||
                  !token.verified_flush()) {
         if (!s.parked || !token.verified_flush())
@@ -1107,6 +1237,7 @@ class RemoteHost final : public gpu::mojom::ZanFrameClient,
             res, base::BindOnce(&RemoteHost::Release, base::Unretained(this),
                                 buffer_id, key, buffer->image, watched),
             s.frame_target.size());
+        health_.OnFramePresented();
         // Metal has finished encoding. Only a presentation receipt still
         // needs the lease. Viz keeps the image until its own release callback.
         if (!watched)
@@ -1140,7 +1271,7 @@ class RemoteHost final : public gpu::mojom::ZanFrameClient,
                bool retire_on_release, const gpu::SyncToken& token, bool lost) {
     if (token.HasData())
       image->UpdateDestructionSyncToken(token);
-    if (key.epoch != epoch_)
+    if (health_.is_tripped() || key.epoch != epoch_)
       return;
     auto it = surfaces_.find(key.surface);
     if (it == surfaces_.end() || !it->second.Accepts(key))
@@ -1177,6 +1308,10 @@ class RemoteHost final : public gpu::mojom::ZanFrameClient,
   bool in_tick_ = false;
   bool wake_pending_ = false;
   bool wake_immediate_ = false;
+  bool retry_pending_ = false;
+  int retry_backoff_ms_ = 0;
+  bool deferred_trip_reset_ = false;
+  MacRemoteGpuHealthPolicy health_;
   raw_ptr<ui::Compositor> vsync_compositor_ = nullptr;
   base::OneShotTimer timer_;
 };
@@ -1199,6 +1334,15 @@ ZanInvarLoader* ZanInvarLoader::ForSurface(std::string_view kind) {
   auto* loader = Remote();
   if (!loader->attempted_) {
     loader->attempted_ = true;
+    const auto gpu_state = QueryGpuHardwareState();
+    const auto start_decision = EvaluateMacRemoteStart(
+        gpu_state.hw_accel_enabled, gpu_state.uses_swiftshader);
+    if (!start_decision.allowed) {
+      LOG(WARNING) << "RemoteHost disabled at startup: reason="
+                   << MacRemoteRejectReasonName(start_decision.reason)
+                   << " (falling back to native Chromium toolbar)";
+      return loader;
+    }
     if (auto* api = RemoteHost::Get().Start()) {
       loader->capabilities_ = ZAN_INVAR_CAP_OVERLAY_DELTA |
                               ZAN_INVAR_CAP_LITTLE_ZAN_BAR |

@@ -100,6 +100,10 @@ struct WinRemotePolicyConfig {
   uint32_t stable_presents_to_reset = 30;
   // Starting epoch (clamped to >= 1).
   uint64_t initial_epoch = 1;
+  // Minimum elapsed time (ms) since the latest recorded IV_DEVICE_LOST before
+  // stable presentations may reset the loss budget. Values <= 0 disable the
+  // duration requirement (reset by frame count alone).
+  int64_t stable_duration_ms_to_reset = 30'000;
 };
 
 class WinRemoteWinPolicy {
@@ -205,16 +209,20 @@ class WinRemoteWinPolicy {
             WinRemoteFallbackReason::kNone};
   }
 
-  // Record a verified successful presentation on the current epoch.
+  // Record a verified successful presentation on the current epoch at `now_ms`.
   // Returns true on the transition that resets a non-empty loss budget.
-  bool OnPresentSuccess() {
+  // Both `stable_presents_to_reset` and `stable_duration_ms_to_reset` (when
+  // > 0) must be satisfied so periodic GPU crashes separated by brief bursts of
+  // frames still accumulate toward `max_losses_before_fallback`.
+  bool OnPresentSuccess(int64_t now_ms) {
     if (fallen_back_ || !active_)
       return false;
     if (consecutive_presents_ < UINT32_MAX)
       ++consecutive_presents_;
     if (config_.stable_presents_to_reset > 0 &&
         consecutive_presents_ >= config_.stable_presents_to_reset &&
-        !loss_timestamps_ms_.empty()) {
+        !loss_timestamps_ms_.empty() &&
+        HasStableDurationElapsed(now_ms)) {
       loss_timestamps_ms_.clear();
       has_max_loss_ts_ = false;
       max_loss_ts_ms_ = 0;
@@ -222,6 +230,9 @@ class WinRemoteWinPolicy {
     }
     return false;
   }
+
+  // Without a clock, count frames but never infer elapsed time.
+  bool OnPresentSuccess() { return OnPresentSuccess(max_loss_ts_ms_); }
 
   WinRemoteDecision TripPermanentFailure(WinRemoteFallbackReason reason) {
     if (fallen_back_) {
@@ -262,6 +273,19 @@ class WinRemoteWinPolicy {
   void AdvanceEpochForExitLocked() {
     if (epoch_ < UINT64_MAX)
       ++epoch_;
+  }
+
+  bool HasStableDurationElapsed(int64_t now_ms) const {
+    if (config_.stable_duration_ms_to_reset <= 0 || !has_max_loss_ts_) {
+      return true;
+    }
+    if (now_ms < max_loss_ts_ms_) {
+      return false;
+    }
+    const uint64_t elapsed = static_cast<uint64_t>(now_ms) -
+                             static_cast<uint64_t>(max_loss_ts_ms_);
+    return elapsed >=
+           static_cast<uint64_t>(config_.stable_duration_ms_to_reset);
   }
 
   void PruneExpiredLosses() {

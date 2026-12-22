@@ -244,7 +244,7 @@ void TestDoneBeforeParallelVerifyAndStaleDiscard() {
   h2.pending_verifies.pop_back();
   h2.HandleDone(r4, false, false);
   assert(!s2.draw_verify.active && s2.dirty && h2.api.retired == 1);
-  assert(h2.timer_.IsRunning() && h2.delay == 0);
+  assert(h2.timer_.IsRunning() && h2.delay == 100);
   h2.OnSyncTokenVerified(r4, {92});
   assert(s2.layer.returns.empty() && h2.api.retired == 1);
 }

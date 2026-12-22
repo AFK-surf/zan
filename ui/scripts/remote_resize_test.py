@@ -5,6 +5,15 @@ from chromium_test_stubs import STD_INCLUDES
 
 MOCK = STD_INCLUDES + r"""#include <array>
 #include <optional>
+#include "chrome/browser/ui/zan/zan_remote_mac_policy.h"
+using zan::EvaluateMacRemoteStart;
+using zan::MacRemoteFailureDecision;
+using zan::MacRemoteGpuHealthPolicy;
+using zan::MacRemoteRejectReason;
+namespace cc { void SetZanFrameObserver(std::nullptr_t) {} }
+struct GpuHardwareState { bool hw_accel_enabled = true, uses_swiftshader = false; };
+GpuHardwareState hardware;
+GpuHardwareState QueryGpuHardwareState() { return hardware; }
 #include "chrome/browser/ui/zan/zan_remote_flow.h"
 #include "chrome/browser/ui/zan/zan_remote_pool.h"
 #define VLOG(x) if (false) std::clog
@@ -35,11 +44,13 @@ int Milliseconds(int t) { return t; }
 struct OneShotTimer {
   bool running = false;
   int last_delay = -1;
+  int starts = 0;
   std::function<void()> cb;
   bool IsRunning() const { return running; }
   template<class T>
   void Start(int, int ms, T* p, void (T::*fn)()) {
     running = true;
+    ++starts;
     last_delay = ms;
     cb = [p, fn] { (p->*fn)(); };
   }
@@ -338,6 +349,10 @@ struct RemoteHost : public ui::CompositorAnimationObserver {
     int resets = 0;
     void reset() { ++resets; }
   } images_;
+  bool retry_pending_ = false;
+  int retry_backoff_ms_ = 0;
+  bool deferred_trip_reset_ = false;
+  MacRemoteGpuHealthPolicy health_;
   bool connecting_ = false;
   std::vector<Lease> skipped_;
   bool receipts_ = true;
@@ -352,9 +367,11 @@ struct RemoteHost : public ui::CompositorAnimationObserver {
   bool next_draw_unverified = false;
   std::vector<Reply> sent;
   std::vector<std::pair<Reply, gpu::SyncToken>> pending_verifies;
+  bool fail_create = false;
   int created_buffers = 0;
   bool CreateBuffer(Surface&, Pool::Buffer& buffer) {
     ++created_buffers;
+    if (fail_create) return false;
     buffer.image = std::make_shared<Texture>();
     return true;
   }
@@ -375,7 +392,131 @@ struct RemoteHost : public ui::CompositorAnimationObserver {
   @METHODS@
 };
 @PEEK@
+void QueueDraw(RemoteHost& h, Lease key) {
+  auto& s = h.surfaces_[key.surface];
+  s.visible = true;
+  s.Resize({240, 840});
+  h.Rebind(s, key.surface, true);
+  assert(s.flow.Push(key, true, 1, 0, 0));
+  h.SubmitNext(s);
+  assert(h.sent.back().action == Action::kDraw);
+}
+
 int main() {
+  {
+    RemoteHost h;
+    QueueDraw(h, {1, 1, 1, 1, 0});
+    QueueDraw(h, {1, 1, 1, 2, 0});
+    QueueDraw(h, {1, 1, 1, 3, 0});
+    QueueDraw(h, {1, 1, 1, 4, 0});
+    QueueDraw(h, {1, 1, 1, 5, 0});
+    assert(h.sent.size() == 5);
+    const auto draws = h.sent;
+    for (auto reply : draws)
+      h.Resolve(reply, false, false, {});
+    assert(h.api.retired == 5 && h.timer_.starts == 1);
+    assert(h.health_.consecutive_failures() == 1 && !h.health_.is_tripped());
+    assert(h.timer_.IsRunning() && h.delay == 100);
+    h.Lost();
+    assert(!h.channel_ && h.replies_.clears == 1 && h.api.restarted == 1);
+    assert(h.health_.consecutive_failures() == 1 && !h.health_.is_tripped());
+    assert(h.timer_.IsRunning() && h.delay == 100 && h.timer_.starts == 2);
+    h.timer_.Fire();
+    assert(!h.retry_pending_ && h.retry_backoff_ms_ == 0);
+  }
+  for (bool lost : {false, true}) {
+    for (bool swiftshader : {false, true}) {
+      RemoteHost h;
+      QueueDraw(h, {1, 1, 1, 1, 0});
+      QueueDraw(h, {1, 1, 1, 2, 0});
+      h.Resolve(h.sent.front(), false, false, {});
+      assert(h.retry_pending_);
+      hardware = {swiftshader, swiftshader};
+      if (lost)
+        h.Lost();
+      else
+        h.Resolve(h.sent.back(), false, false, {});
+      assert(h.health_.is_tripped() && !h.timer_.IsRunning());
+      assert(!h.channel_ && h.api.restarted == 0);
+      hardware = {};
+    }
+  }
+  {
+    views::NativeViewHost host;
+    host.size_ = {640, 420};
+    RemoteHost h;
+    h.Sync(7, &host, 0);
+    h.fail_create = true;
+    int attempts = 0;
+    h.api.on_tick = [&] {
+      auto& s = h.surfaces_[7];
+      assert(s.flow.Push({1, 1, 1, 7, 0}, true, 1, 0, 0));
+      h.SubmitNext(s);
+      ++attempts;
+      assert(h.in_tick_ && h.channel_ && h.replies_.clears == 0);
+      assert(h.deferred_trip_reset_ == (attempts == 5));
+      assert(h.health_.is_tripped() == (attempts == 5));
+    };
+    for (int i = 0; i < 5; ++i)
+      h.timer_.Fire();
+    assert(attempts == 5 && !h.in_tick_ && !h.deferred_trip_reset_);
+    assert(!h.timer_.IsRunning() && !h.channel_ && h.replies_.clears == 1);
+  }
+  {
+    RemoteHost h;
+    h.Schedule(0);
+    h.Lost();
+    RemoteHost::Wake(&h);
+    h.ScheduleVsync(nullptr);
+    assert(h.timer_.IsRunning() && h.delay == 100);
+    h.timer_.Fire();
+    assert(!h.retry_pending_);
+    h.surfaces_[1].visible = true;
+    for (int i = 1; i <= 4; ++i) {
+      h.Lost();
+      if (i < 4) {
+        assert(h.delay == (100 << i));
+        h.timer_.Fire();
+      }
+    }
+    assert(h.health_.is_tripped() && !h.channel_ && !h.provider_);
+    assert(!h.timer_.IsRunning() && h.api.restarted == 4);
+    h.Lost();
+    RemoteHost::Wake(&h);
+    h.Schedule(0);
+    assert(!h.timer_.IsRunning() && h.api.restarted == 4);
+  }
+  {
+    views::NativeViewHost host;
+    host.size_ = {640, 420};
+    RemoteHost h;
+    h.Sync(7, &host, 0);
+    h.timer_.Fire();
+    auto& s = h.surfaces_[7];
+    h.ScheduleVsync(s.layer.GetCompositor());
+    h.fail_create = true;
+    assert(s.flow.Push({1, 1, 1, 7, 0}, true, 1, 0, 0));
+    h.SubmitNext(s);
+    assert(s.dirty && h.sent.empty() && !h.vsync_compositor_);
+    RemoteHost::Wake(&h);
+    assert(h.timer_.IsRunning() && h.delay == 100);
+    h.timer_.Fire();
+    h.fail_create = false;
+    assert(s.flow.Push({1, 2, 1, 7, 0}, true, 1, 0, 0));
+    h.SubmitNext(s);
+    assert(!h.sent.empty() && h.sent.back().action == Action::kDraw);
+    h.Resolve(h.sent.back(), false, false, {});
+    assert(h.timer_.IsRunning() && h.delay == 200 && s.dirty);
+    h.timer_.Fire();
+    assert(h.sent.back().action == Action::kUnbind);
+    h.Resolve(h.sent.back(), true, false, {});
+    h.timer_.Fire();
+    assert(h.health_.consecutive_failures() == 2);
+    assert(s.flow.Push({1, 3, 1, 7, 0}, true, 1, 0, 0));
+    h.SubmitNext(s);
+    h.Resolve(h.sent.back(), true, false, {3});
+    assert(s.layer.pending == 3 && h.health_.consecutive_failures() == 0);
+  }
   TestPeekReplacementBeforeCommit();
   TestScanoutPressure();
   TestWakeSchedulesZeroDelay();
@@ -571,6 +712,13 @@ if __name__ == "__main__":
         "void Sync(",
         "void Tick(",
         "void Lost(",
+        "void ArmRetry(",
+        "void FinishTrip(",
+        "bool AlreadyBackingOff(",
+        "void RestartGpu(",
+        "void ResetGpu(",
+        "void TripCircuitBreaker(",
+        "void HandleHealthFailure(",
         "static int Packet(",
         "int Reject(",
         "Surface* ForReply(",

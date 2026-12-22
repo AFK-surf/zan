@@ -10,6 +10,18 @@ SLOTS = (GPU / "ipc/service/zan/zan_submissions.h").read_text(encoding="utf-8")
 
 
 class MacGpuContract(unittest.TestCase):
+    def test_remote_health(self):
+        host = ROOT / "engine/overlay/chrome/browser/ui/zan"
+        src = (host / "zan_remote_gpu_mac.mm").read_text(encoding="utf-8")
+        start = src.split("ZanInvarLoader::ForSurface(", 1)[1]
+        self.assertLess(start.index("EvaluateMacRemoteStart("), start.index("RemoteHost::Get().Start()"))
+        self.assertIn("MacRemoteGpuHealthPolicy health_", src)
+        for event in ("CreateBufferFailed", "DrawRejected", "ChannelConnectFailed", "ChannelLost"):
+            self.assertIn(f"health_.On{event}(", src)
+        self.assertIn("TripCircuitBreaker(decision.reason)", src)
+        resolve = src.split("void Resolve(", 1)[1]
+        self.assertLess(resolve.index("SetTransferableResource("), resolve.index("health_.OnFramePresented()"))
+
     def test_browser_only(self):
         host = ROOT / "engine/overlay/chrome/browser/ui/zan"
         browser = (host / "zan_remote_gpu_mac.mm").read_text(encoding="utf-8")

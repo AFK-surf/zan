@@ -45,6 +45,7 @@
 #include "iv_wire.h"
 #include "zan_gpu_win_api.h"
 #include "zan_remote_win_api.h"
+#include "zan_remote_win_policy.h"
 
 namespace {
 
@@ -507,6 +508,19 @@ int main(int argc, char** argv) {
             "usage: remote_win_gpu_test <zan_remote.dll> <zan_invar_gpu.dll> <zan_invar_gpu_test.dll>\n");
     return 2;
   }
+  // Exercise the production reset threshold with synthetic timestamps.
+  zan::WinRemoteWinPolicy policy;
+  zan::WinRemoteEnvConfig env;
+  env.explicit_enable = true;
+  env.gpu_compositing_available = true;
+  CHECK(policy.EvaluateStart(env, {1u, 0}).action == zan::WinRemoteAction::kUseRemote);
+  CHECK(policy.OnDeviceLost(1000).action == zan::WinRemoteAction::kRebuildRemote);
+  for (int i = 1; i <= 60; ++i)
+    CHECK(!policy.OnPresentSuccess(1000 + i * 16));
+  CHECK(!policy.OnPresentSuccess(30'999));
+  CHECK(policy.OnPresentSuccess(31'000));
+  CHECK(policy.recent_loss_count() == 0u);
+
   CoInitializeEx(nullptr, COINIT_MULTITHREADED);
 
   const std::wstring remote_path = widen_utf8(argv[1]);
