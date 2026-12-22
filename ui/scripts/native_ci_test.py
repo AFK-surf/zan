@@ -225,6 +225,7 @@ class NativeCI(unittest.TestCase):
     def test_reach_baselines_and_publication(self):
         package = "zan_shell"
         baseline = self.root / "zan_shell.json"
+        inv = self.root / "inventory.tsv"
         entry = {"package": package, "stable_id": package, "env_fp": "a" * 64,
                  "tests": [{"name": "example", "fp": "b" * 64}]}
         snapshot = {"format": "reach-snap-v1", "hash_mode": "noline-v1", "verified": True, "packages": [entry]}
@@ -232,24 +233,65 @@ class NativeCI(unittest.TestCase):
         passed = {"ok": True, "packages": [package], "total": 1, "passed": 1, "failed": 0}
         selection = {"package": package, "selected": 0, "candidates": 1, "skipped": 1, "fallback_reason": None}
         skipped = dict(passed, total=0, passed=0, selection={"mode": "affected", "packages": [selection]})
+        affected_selected = dict(passed, selection={"mode": "affected", "packages": [
+            dict(selection, selected=1, skipped=0)]})
+        affected_fallback = dict(passed, selection={"mode": "affected", "packages": [
+            dict(selection, fallback_reason="env_changed", selected=1, skipped=0)]})
 
-        def check(source, affected, *, inventory="", report=passed, rc=0, output=good, success=True):
+        def check(source, affected, *, inventory="", report=passed, rc=0, output=good, success=True,
+                  preexist=None, main_inv=None, inv_report=passed, inv_rc=0, inv_out="ZAN_ENTRY\tok\n",
+                  inv_raw=None, inv_symlink=False, expect_calls=1, expect_rerun=False):
             baseline.unlink(missing_ok=True)
+            if os.path.lexists(inv):
+                if os.path.isdir(inv) and not os.path.islink(inv):
+                    inv.rmdir()
+                else:
+                    inv.unlink()
             if source is not None:
                 baseline.write_text(source, encoding="utf-8")
+            if preexist == "file":
+                inv.write_text("stale\n", encoding="utf-8")
+            elif preexist == "empty":
+                inv.write_text("", encoding="utf-8")
+            elif preexist == "dir":
+                inv.mkdir()
+            elif preexist == "symlink":
+                inv.symlink_to(self.root / "missing-target")
+            calls = []
 
             def compile_tests(cmd, **kwargs):
-                self.assertEqual("--affected-from" in cmd, affected)
-                if affected:
-                    self.assertEqual(cmd[cmd.index("--affected-from") + 1], str(baseline))
-                Path(cmd[cmd.index("--write-reach") + 1]).write_text(output, encoding="utf-8")
-                return subprocess.CompletedProcess(cmd, rc, json.dumps(report).encode())
+                calls.append(list(cmd))
+                if len(calls) == 1:
+                    self.assertEqual("--affected-from" in cmd, affected)
+                    if affected:
+                        self.assertEqual(cmd[cmd.index("--affected-from") + 1], str(baseline))
+                    Path(cmd[cmd.index("--write-reach") + 1]).write_text(output, encoding="utf-8")
+                    if main_inv is not None and inventory:
+                        Path(inventory).write_text(main_inv, encoding="utf-8")
+                    return subprocess.CompletedProcess(cmd, rc, json.dumps(report).encode())
+                self.assertEqual(cmd, [
+                    "pionc", "test", "--json", "--filter", pion_reach_cache.INVENTORY_TEST,
+                    "ui/packages/" + package,
+                ])
+                self.assertNotIn("--write-reach", cmd)
+                self.assertNotIn("--affected-from", cmd)
+                self.assertEqual(os.environ.get(pion_reach_cache.INVENTORY_ENV), inventory)
+                if inv_symlink:
+                    target = self.root / "inv-real.tsv"
+                    target.write_text("ZAN_ENTRY\tok\n", encoding="utf-8")
+                    Path(inventory).symlink_to(target)
+                elif inv_out is not None:
+                    Path(inventory).write_text(inv_out, encoding="utf-8")
+                payload = inv_raw if inv_raw is not None else json.dumps(inv_report).encode()
+                return subprocess.CompletedProcess(cmd, inv_rc, payload)
 
             with mock.patch.dict(os.environ, ZAN_RUNTIME_INVENTORY_OUT=inventory), \
                     mock.patch.object(subprocess, "run", side_effect=compile_tests), \
                     mock.patch("sys.stdout"), mock.patch("sys.stderr"):
                 result = pion_reach_cache.run("pionc", package, self.root)
             self.assertEqual(result == 0, success)
+            self.assertEqual(len(calls), expect_calls)
+            self.assertEqual(len(calls) == 2, expect_rerun)
             self.assertEqual(baseline.read_text(encoding="utf-8") if baseline.exists() else None,
                              good if success else source)
 
@@ -257,15 +299,55 @@ class NativeCI(unittest.TestCase):
                         json.dumps(dict(snapshot, verified=False)), json.dumps(dict(snapshot, packages=[]))):
             check(invalid, False)
         check(good, True, report=skipped)
-        check(good, False, inventory="inventory.tsv")
-        check(good, True, report=dict(passed, selection={"mode": "affected", "packages": [
-            dict(selection, fallback_reason="env_changed", selected=1, skipped=0)]}))
+        check(good, True, report=affected_fallback)
         check(None, False, rc=1, success=False)
         check(None, False, report=dict(passed, failed=1), success=False)
         check(None, False, report=dict(passed, ok=False), success=False)
         check(None, False, output="", success=False)
         check(None, False, output=good.replace(package, "other"), success=False)
         check(good, True, report=passed, success=False)
+
+        inv_str = str(inv)
+        # Positive: skipped main run triggers one exact --filter rerun without --write-reach.
+        check(good, True, inventory=inv_str, report=skipped, expect_calls=2, expect_rerun=True)
+        # Positive: main run already wrote inventory (affected selected, fallback, full suite) -> no rerun.
+        check(good, True, inventory=inv_str, report=affected_selected, main_inv="ZAN_ENTRY\tok\n")
+        check(good, True, inventory=inv_str, report=affected_fallback, main_inv="ZAN_ENTRY\tok\n")
+        check(None, False, inventory=inv_str, main_inv="ZAN_ENTRY\tok\n")
+        # Negative: pre-existing output path (non-empty, empty, directory, dangling symlink) fails closed before running.
+        check(good, True, inventory=inv_str, preexist="file", success=False, expect_calls=0)
+        check(good, True, inventory=inv_str, preexist="empty", success=False, expect_calls=0)
+        check(good, True, inventory=inv_str, preexist="dir", success=False, expect_calls=0)
+        if os.name != "nt":
+            check(good, True, inventory=inv_str, preexist="symlink", success=False, expect_calls=0)
+        # Negative: rerun report/output anomalies fail closed without updating baseline.
+        check(good, True, inventory=inv_str, report=skipped, inv_rc=1, success=False, expect_calls=2, expect_rerun=True)
+        for bad_report in (
+            dict(passed, ok=False),
+            dict(passed, packages=["other"]),
+            dict(passed, total=0, passed=0),
+            dict(passed, total=2, passed=2),
+            dict(passed, passed=0),
+            dict(passed, failed=1),
+            dict(passed, total=True),
+        ):
+            check(good, True, inventory=inv_str, report=skipped, inv_report=bad_report,
+                  success=False, expect_calls=2, expect_rerun=True)
+        check(good, True, inventory=inv_str, report=skipped, inv_raw=b"{", success=False,
+              expect_calls=2, expect_rerun=True)
+        check(good, True, inventory=inv_str, report=skipped, inv_out=None, success=False,
+              expect_calls=2, expect_rerun=True)
+        check(good, True, inventory=inv_str, report=skipped, inv_out="", success=False,
+              expect_calls=2, expect_rerun=True)
+        if os.name != "nt":
+            check(good, True, inventory=inv_str, report=skipped, inv_symlink=True, success=False,
+                  expect_calls=2, expect_rerun=True)
+        # Negative: main run leaving empty file, or missing file when all tests ran (full/fallback/affected_selected), fail closed.
+        check(good, True, inventory=inv_str, report=skipped, main_inv="", success=False)
+        check(None, False, inventory=inv_str, success=False)
+        check(None, False, inventory=inv_str, main_inv="", success=False)
+        check(good, True, inventory=inv_str, report=affected_fallback, success=False)
+        check(good, True, inventory=inv_str, report=affected_selected, success=False)
 
     def _base_win_ci_env(self, *, browser_changed: bool = True):
         inv = self.root / "inventory.tsv"
