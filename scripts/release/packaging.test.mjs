@@ -17,12 +17,14 @@ import {
   resolveHostEngineVersion,
 } from "./native-host-check.mjs";
 import {
+  EXPECTED_MAC_GPU_EXPORTS,
   MAC_APP_ICON_ASSETS_PATH,
   MAC_APP_ICON_BUNDLE_PATH,
   MAC_APP_ICON_NAME,
   MAC_APP_ICON_PATH,
   MAC_BLUETOOTH_USAGE_DESCRIPTION,
   PACKAGE_STAGES,
+  assertMacGpuExports,
   compileMacLauncher,
   installMacAppIcon,
   parseStageArgs,
@@ -2312,4 +2314,40 @@ fs.writeFileSync(out, "fake-installer");
     server.close();
     fs.rmSync(tmp, { recursive: true, force: true });
   }
+});
+
+test("package-mac.mjs GPU dylib export check matches build-mac-gpu.sh and enforces exact export set", () => {
+  const buildMacGpu = fs.readFileSync(path.join(rootDir, "ui/scripts/build-mac-gpu.sh"), "utf8");
+  const scriptExports = [...buildMacGpu.matchAll(/-Wl,-exported_symbol,([^\s"'\\]+)/g)].map((m) => m[1]).sort();
+  assert.ok(scriptExports.length > 0, "ui/scripts/build-mac-gpu.sh must declare -Wl,-exported_symbol flags");
+  assert.deepEqual(scriptExports, [...EXPECTED_MAC_GPU_EXPORTS].sort());
+
+  const pkgMac = fs.readFileSync(path.join(scriptDir, "package-mac.mjs"), "utf8");
+  assert.ok(pkgMac.includes("assertMacGpuExports(gpuExports, gpuLibPath)"), "package-mac.mjs must validate GPU exports via assertMacGpuExports");
+
+  assert.deepEqual(assertMacGpuExports("_zan_gpu_v1\n_zan_gpu_v2\n", "/tmp/libzan_invar_gpu.dylib"), [
+    "_zan_gpu_v1",
+    "_zan_gpu_v2",
+  ]);
+  assert.deepEqual(assertMacGpuExports("  _zan_gpu_v2\r\n\n_zan_gpu_v1  ", "/tmp/libzan_invar_gpu.dylib"), [
+    "_zan_gpu_v1",
+    "_zan_gpu_v2",
+  ]);
+
+  assert.throws(
+    () => assertMacGpuExports("_zan_gpu_v1\n", "/tmp/libzan_invar_gpu.dylib"),
+    /Invalid GPU library at \/tmp\/libzan_invar_gpu\.dylib:.*got \[_zan_gpu_v1\]/,
+  );
+  assert.throws(
+    () => assertMacGpuExports("_zan_gpu_v2\n", "/tmp/libzan_invar_gpu.dylib"),
+    /Invalid GPU library at \/tmp\/libzan_invar_gpu\.dylib:.*got \[_zan_gpu_v2\]/,
+  );
+  assert.throws(
+    () => assertMacGpuExports("", "/tmp/libzan_invar_gpu.dylib"),
+    /Invalid GPU library at \/tmp\/libzan_invar_gpu\.dylib:.*got \[\]/,
+  );
+  assert.throws(
+    () => assertMacGpuExports("_zan_gpu_v1\n_zan_gpu_v2\n_zan_gpu_v3\n", "/tmp/libzan_invar_gpu.dylib"),
+    /Invalid GPU library at \/tmp\/libzan_invar_gpu\.dylib:.*got \[_zan_gpu_v1, _zan_gpu_v2, _zan_gpu_v3\]/,
+  );
 });
