@@ -45,12 +45,17 @@ compile_and_run(r'''
 #include <cassert>
 #include <cstdint>
 #include <deque>
+#include <string>
 #include <string_view>
 #include <vector>
 #include <functional>
 #include <memory>
 #include <utility>
 #include "chrome/browser/ui/zan/zan_little_zan_policy.h"
+using zan::kLittleZanInvalidDisplayId;
+using zan::LittleZanEscapeAction;
+using zan::LittleZanEscapeActionFor;
+using zan::LittleZanFullscreenDisplayId;
 using zan::LittleZanUnhandledKey;
 using zan::LittleZanUnhandledKeyFor;
 #define BUILDFLAG(x) (IS_MAC_MODE)
@@ -59,6 +64,18 @@ using zan::LittleZanUnhandledKeyFor;
 #endif
 #define FROM_HERE 0
 namespace base {
+struct FilePath {
+  std::string value;
+};
+template <typename T>
+struct scoped_refptr {
+  T* ptr = nullptr;
+  scoped_refptr() = default;
+  explicit scoped_refptr(T* p) : ptr(p) {}
+  explicit operator bool() const { return ptr != nullptr; }
+  T* operator->() const { return ptr; }
+  T* get() const { return ptr; }
+};
 template <typename T>
 struct WeakPtr {
   T* ptr = nullptr;
@@ -99,14 +116,104 @@ struct SequencedTaskRunner {
 namespace gfx { struct Rect {}; }
 namespace views { struct Widget {}; }
 namespace url { struct Origin {}; }
+using base::scoped_refptr;
+namespace prefs {
+inline constexpr char kFullscreenAllowed[] = "fullscreen.allowed";
+}
+struct FakePrefs {
+  bool fullscreen_allowed = true;
+  bool GetBoolean(const char*) const { return fullscreen_allowed; }
+};
+struct Profile {
+  FakePrefs prefs;
+  FakePrefs* GetPrefs() { return &prefs; }
+};
+namespace display {
+inline constexpr int64_t kInvalidDisplayId = -1;
+struct Display {
+  int64_t display_id = 10;
+  int64_t id() const { return display_id; }
+};
+struct Screen {
+  int64_t current_display_id = 10;
+  std::vector<int64_t> online_displays{10, 42};
+  static Screen* Get() {
+    static Screen inst;
+    return &inst;
+  }
+  Display GetDisplayNearestWindow(void*) const { return Display{current_display_id}; }
+  bool GetDisplayWithDisplayId(int64_t id, Display* out) const {
+    for (int64_t d : online_displays) {
+      if (d == id) {
+        if (out) *out = Display{d};
+        return true;
+      }
+    }
+    return false;
+  }
+};
+}
+namespace blink {
+enum class PermissionType { WINDOW_MANAGEMENT };
+}
 namespace blink::mojom {
+enum class PermissionStatus { GRANTED, DENIED };
+enum class DisplayMode { kBrowser, kFullscreen };
 struct StreamDevicesSet {};
 enum class MediaStreamRequestResult { OK, INVALID_STATE };
 enum class MediaStreamType { DEVICE_AUDIO_CAPTURE, DEVICE_VIDEO_CAPTURE };
+struct FullscreenOptions {
+  int64_t display_id = -1;
+};
+struct FileChooserParams {};
 }
 namespace content {
-struct WebContents {};
-struct RenderFrameHost {};
+struct PermissionDescriptorUtil {
+  static blink::PermissionType CreatePermissionDescriptorForPermissionType(
+      blink::PermissionType t) {
+    return t;
+  }
+};
+struct RenderFrameHost;
+struct PermissionController {
+  blink::mojom::PermissionStatus window_management =
+      blink::mojom::PermissionStatus::DENIED;
+  blink::mojom::PermissionStatus GetPermissionStatusForCurrentDocument(
+      blink::PermissionType,
+      RenderFrameHost*) {
+    return window_management;
+  }
+};
+struct BrowserContext {
+  PermissionController permissions;
+  PermissionController* GetPermissionController() { return &permissions; }
+};
+struct FileSelectListener {
+  int canceled = 0;
+  void FileSelectionCanceled() { ++canceled; }
+};
+enum class PictureInPictureResult { kSuccess, kNotSupported };
+struct WebContents {
+  int exit_fullscreen_calls = 0;
+  int notify_prefs_calls = 0;
+  std::function<void()> on_exit_fullscreen;
+  void ExitFullscreen(bool) {
+    ++exit_fullscreen_calls;
+    if (on_exit_fullscreen) on_exit_fullscreen();
+  }
+  void NotifyPreferencesChanged() { ++notify_prefs_calls; }
+  static WebContents* FromRenderFrameHost(RenderFrameHost* rfh);
+};
+struct RenderFrameHost {
+  WebContents* owner = nullptr;
+  bool active = true;
+  BrowserContext* browser_context = nullptr;
+  bool IsActive() const { return active; }
+  BrowserContext* GetBrowserContext() const { return browser_context; }
+};
+WebContents* WebContents::FromRenderFrameHost(RenderFrameHost* rfh) {
+  return rfh ? rfh->owner : nullptr;
+}
 struct MediaStreamRequest {};
 struct MediaResponseCallback {
   std::function<void(blink::mojom::StreamDevicesSet,
@@ -120,6 +227,37 @@ struct MediaResponseCallback {
 };
 enum class KeyboardEventProcessingResult { NOT_HANDLED, HANDLED };
 }
+struct FileSelectHelper {
+  static inline int run_calls = 0;
+  static inline int enum_calls = 0;
+  static void RunFileChooser(content::RenderFrameHost*,
+                             scoped_refptr<content::FileSelectListener>,
+                             const blink::mojom::FileChooserParams&) {
+    ++run_calls;
+  }
+  static void EnumerateDirectory(content::WebContents*,
+                                 scoped_refptr<content::FileSelectListener>,
+                                 const base::FilePath&) {
+    ++enum_calls;
+  }
+};
+struct PictureInPictureWindowManager {
+  int enter_calls = 0;
+  int exit_calls = 0;
+  static PictureInPictureWindowManager* GetInstance() {
+    static PictureInPictureWindowManager inst;
+    return &inst;
+  }
+  content::PictureInPictureResult EnterVideoPictureInPicture(
+      content::WebContents*) {
+    ++enter_calls;
+    return content::PictureInPictureResult::kSuccess;
+  }
+  bool ExitPictureInPicture() {
+    ++exit_calls;
+    return true;
+  }
+};
 namespace permissions {
 struct PermissionRequestManager {
   int anchor_updates = 0;
@@ -185,11 +323,35 @@ struct Window {
   bool ProcessAccelerator(Event) { ++commands; return true; }
   int commands = 0;
   bool maximized = false;
+  bool minimized = false;
   bool active = true;
   bool closed = false;
+  bool fullscreen = false;
+  bool async_fullscreen = false;
+  int set_fullscreen_calls = 0;
+  int restore_calls = 0;
+  int show_calls = 0;
+  int activate_calls = 0;
+  int64_t last_display_id = -1;
   bool IsMaximized() const { return maximized; }
+  bool IsMinimized() const { return minimized; }
   bool IsActive() const { return active; }
   bool IsClosed() const { return closed; }
+  bool IsFullscreen() const { return fullscreen; }
+  void* GetNativeWindow() { return this; }
+  void Restore() { ++restore_calls; minimized = false; }
+  void Show() { ++show_calls; }
+  void Activate() { ++activate_calls; active = true; }
+  void SetFullscreen(bool fs, int64_t display_id = -1) {
+    ++set_fullscreen_calls;
+    last_display_id = display_id;
+    if (!async_fullscreen) {
+      fullscreen = fs;
+      if (fs && display_id != display::kInvalidDisplayId) {
+        display::Screen::Get()->current_display_id = display_id;
+      }
+    }
+  }
 };
 struct StubUnhandledKeyboardEventHandler {
   int calls = 0;
@@ -228,6 +390,8 @@ struct Host {
 ''' + reclaim + r'''
   Window window;
   Window* widget_ = &window;
+  Profile profile_storage_;
+  Profile* profile_ = &profile_storage_;
   StubUnhandledKeyboardEventHandler unhandled_keyboard_event_handler_;
   std::unique_ptr<content::WebContents> contents_ = std::make_unique<content::WebContents>();
   bool before_unload_ = false;
@@ -237,6 +401,8 @@ struct Host {
   int menu_close_seq_ = 0, pushes = 0, closes = 0, attempts = 0;
   int surface_ = -1, kHost = 0, succeed_on = 4;
   bool maximized_ = false, active_ = true;
+  zan::LittleZanFullscreenState fullscreen_;
+  bool in_fullscreen_sync_ = false;
   int layouts = 0, omnibox_stops = 0;
   int last_accel_code = 0, last_accel_mods = 0;
   base::WeakPtrFactory<Host> weak_{this};
@@ -491,6 +657,175 @@ int main() {
   runner->RunAll();
   assert(host.closes == base_closes + 12);
   host.window.active = true;
+
+  // HTML5 tab fullscreen: CanEnterFullscreenModeForTab gate, WINDOW_MANAGEMENT
+  // display permission & cross-display switching, Esc exits fullscreen without
+  // closing, GetDisplayMode & ActivateContents, FileChooser & PiP.
+  content::BrowserContext bc;
+  content::RenderFrameHost rfh{host.contents_.get(), true, &bc};
+  content::RenderFrameHost inactive_rfh{host.contents_.get(), false, &bc};
+  content::RenderFrameHost foreign_rfh{&other_wc, true, &bc};
+  host.contents_->on_exit_fullscreen = [&]() {
+    host.ExitFullscreenModeForTab(host.contents_.get());
+  };
+  assert(host.CanEnterFullscreenModeForTab(&rfh));
+  assert(!host.CanEnterFullscreenModeForTab(&inactive_rfh));
+  assert(!host.CanEnterFullscreenModeForTab(&foreign_rfh));
+  host.before_unload_ = true;
+  assert(!host.CanEnterFullscreenModeForTab(&rfh));
+  host.before_unload_ = false;
+  host.profile_storage_.prefs.fullscreen_allowed = false;
+  assert(!host.CanEnterFullscreenModeForTab(&rfh));
+  host.profile_storage_.prefs.fullscreen_allowed = true;
+  assert(host.GetDisplayMode(host.contents_.get()) ==
+         blink::mojom::DisplayMode::kBrowser);
+  blink::mojom::FullscreenOptions fs_opts;
+  fs_opts.display_id = 42;
+  // Foreign & inactive frames are rejected.
+  host.EnterFullscreenModeForTab(&foreign_rfh, fs_opts);
+  host.EnterFullscreenModeForTab(&inactive_rfh, fs_opts);
+  assert(!host.IsFullscreenForTabOrPending(host.contents_.get()));
+  // Without WINDOW_MANAGEMENT permission, display_id falls back to kInvalidDisplayId.
+  display::Screen::Get()->current_display_id = 10;
+  bc.permissions.window_management = blink::mojom::PermissionStatus::DENIED;
+  host.menu_open_ = true;
+  host.EnterFullscreenModeForTab(&rfh, fs_opts);
+  assert(host.IsFullscreenForTabOrPending(host.contents_.get()) &&
+         !host.menu_open_ && host.window.fullscreen &&
+         host.window.last_display_id == display::kInvalidDisplayId &&
+         host.GetDisplayMode(host.contents_.get()) ==
+             blink::mojom::DisplayMode::kFullscreen);
+  // With WINDOW_MANAGEMENT permission, switching to display 42 calls SetFullscreen(true, 42).
+  bc.permissions.window_management = blink::mojom::PermissionStatus::GRANTED;
+  int fs_calls_before_switch = host.window.set_fullscreen_calls;
+  host.EnterFullscreenModeForTab(&rfh, fs_opts);
+  assert(host.window.set_fullscreen_calls == fs_calls_before_switch + 1 &&
+         host.window.last_display_id == 42 &&
+         display::Screen::Get()->current_display_id == 42);
+  // Same display 42 again does NOT re-enter OS fullscreen.
+  host.EnterFullscreenModeForTab(&rfh, fs_opts);
+  assert(host.window.set_fullscreen_calls == fs_calls_before_switch + 1);
+  // Pressing Escape in tab fullscreen exits fullscreen and does NOT close window.
+  int closes_before_esc = host.closes;
+  assert(host.PreHandleKeyboardEvent(nullptr, escape) == K::HANDLED);
+  assert(!host.IsFullscreenForTabOrPending(host.contents_.get()) &&
+         !host.window.fullscreen && host.closes == closes_before_esc &&
+         host.GetDisplayMode(host.contents_.get()) ==
+             blink::mojom::DisplayMode::kBrowser);
+  // Already OS-fullscreen on display 10 -> granted cross-display tab fullscreen
+  // on display 42 -> repeated pending request deduplicated -> Esc restores
+  // OS fullscreen back to display 10 and GetDisplayMode stays kFullscreen.
+  host.window.fullscreen = true;
+  display::Screen::Get()->current_display_id = 10;
+  assert(host.GetDisplayMode(host.contents_.get()) ==
+         blink::mojom::DisplayMode::kFullscreen);
+  host.window.async_fullscreen = true;
+  fs_calls_before_switch = host.window.set_fullscreen_calls;
+  host.EnterFullscreenModeForTab(&rfh, fs_opts);
+  assert(host.window.set_fullscreen_calls == fs_calls_before_switch + 1 &&
+         host.window.last_display_id == 42);
+  // Still reporting display 10 while async switch is in flight: duplicate 42 is ignored.
+  host.EnterFullscreenModeForTab(&rfh, fs_opts);
+  assert(host.window.set_fullscreen_calls == fs_calls_before_switch + 1);
+  // Transition completes on display 42.
+  host.window.async_fullscreen = false;
+  display::Screen::Get()->current_display_id = 42;
+  host.OnFullscreenTransitionComplete();
+  // Esc exits tab fullscreen and restores OS fullscreen back to display 10.
+  assert(host.PreHandleKeyboardEvent(nullptr, escape) == K::HANDLED);
+  assert(!host.IsFullscreenForTabOrPending(host.contents_.get()) &&
+         host.window.fullscreen && host.window.last_display_id == 10 &&
+         display::Screen::Get()->current_display_id == 10 &&
+         host.GetDisplayMode(host.contents_.get()) ==
+             blink::mojom::DisplayMode::kFullscreen);
+  host.window.fullscreen = false;
+  assert(host.GetDisplayMode(host.contents_.get()) ==
+         blink::mojom::DisplayMode::kBrowser);
+  // Offline requested display_id falls back to kInvalidDisplayId (current display).
+  blink::mojom::FullscreenOptions offline_opts;
+  offline_opts.display_id = 999;
+  display::Screen::Get()->current_display_id = 10;
+  host.EnterFullscreenModeForTab(&rfh, offline_opts);
+  assert(host.IsFullscreenForTabOrPending(host.contents_.get()) &&
+         host.window.fullscreen &&
+         host.window.last_display_id == display::kInvalidDisplayId);
+  host.ExitFullscreenModeForTab(host.contents_.get());
+  assert(!host.window.fullscreen);
+  // OS fullscreen on display A (10) -> tab fullscreen switches to B (42) ->
+  // A is unplugged -> Esc exits tab fullscreen WITHOUT calling SetFullscreen(true, 10),
+  // staying OS-fullscreen on B with bar restored and GetDisplayMode == kFullscreen.
+  host.window.fullscreen = true;
+  display::Screen::Get()->current_display_id = 10;
+  host.EnterFullscreenModeForTab(&rfh, fs_opts);
+  assert(host.IsFullscreenForTabOrPending(host.contents_.get()) &&
+         display::Screen::Get()->current_display_id == 42);
+  display::Screen::Get()->online_displays = {42};  // display 10 unplugged
+  int fs_calls_before_unplugged_exit = host.window.set_fullscreen_calls;
+  int layouts_before_unplugged_exit = host.layouts;
+  host.ExitFullscreenModeForTab(host.contents_.get());
+  assert(!host.IsFullscreenForTabOrPending(host.contents_.get()) &&
+         host.window.fullscreen &&
+         host.window.set_fullscreen_calls == fs_calls_before_unplugged_exit &&
+         host.layouts == layouts_before_unplugged_exit + 1 &&
+         host.GetDisplayMode(host.contents_.get()) ==
+             blink::mojom::DisplayMode::kFullscreen);
+  display::Screen::Get()->online_displays = {10, 42};
+  host.window.fullscreen = false;
+  // ActivateContents restores minimized window and brings it to front (PiP back-to-tab).
+  host.window.minimized = true;
+  host.window.active = false;
+  host.ActivateContents(&other_wc);
+  assert(host.window.restore_calls == 0 && host.window.activate_calls == 0);
+  host.ActivateContents(host.contents_.get());
+  assert(host.window.restore_calls == 1 && host.window.show_calls == 1 &&
+         host.window.activate_calls == 1 && !host.window.minimized &&
+         host.window.active);
+  // Unhandled Escape from bar while tab fullscreen also exits fullscreen, never closes.
+  host.EnterFullscreenModeForTab(&rfh, fs_opts);
+  assert(host.IsFullscreenForTabOrPending(host.contents_.get()));
+  assert(run_unhandled(0x1Bu, 0u) == 1 &&
+         !host.IsFullscreenForTabOrPending(host.contents_.get()) &&
+         host.closes == closes_before_esc);
+  // Async enter transition: intermediate bounds with !IsFullscreen does not false-exit;
+  // failed transition_complete rolls back cleanly.
+  host.window.async_fullscreen = true;
+  host.EnterFullscreenModeForTab(&rfh, fs_opts);
+  assert(host.IsFullscreenForTabOrPending(host.contents_.get()) &&
+         !host.window.fullscreen);
+  host.OnWidgetBoundsChanged(nullptr, gfx::Rect{});
+  assert(host.IsFullscreenForTabOrPending(host.contents_.get()));
+  host.OnFullscreenTransitionComplete();
+  assert(!host.IsFullscreenForTabOrPending(host.contents_.get()));
+  host.window.async_fullscreen = false;
+  // FileChooser & EnumerateDirectory: valid vs foreign/before_unload.
+  content::FileSelectListener listener;
+  host.RunFileChooser(&rfh, scoped_refptr<content::FileSelectListener>(&listener),
+                      blink::mojom::FileChooserParams{});
+  assert(FileSelectHelper::run_calls == 1 && listener.canceled == 0);
+  host.RunFileChooser(&foreign_rfh,
+                      scoped_refptr<content::FileSelectListener>(&listener),
+                      blink::mojom::FileChooserParams{});
+  assert(FileSelectHelper::run_calls == 1 && listener.canceled == 1);
+  host.EnumerateDirectory(host.contents_.get(),
+                          scoped_refptr<content::FileSelectListener>(&listener),
+                          base::FilePath{"/tmp"});
+  assert(FileSelectHelper::enum_calls == 1 && listener.canceled == 1);
+  host.before_unload_ = true;
+  host.EnumerateDirectory(host.contents_.get(),
+                          scoped_refptr<content::FileSelectListener>(&listener),
+                          base::FilePath{"/tmp"});
+  assert(FileSelectHelper::enum_calls == 1 && listener.canceled == 2);
+  host.before_unload_ = false;
+  // PiP: valid vs foreign/before_unload.
+  auto* pip = PictureInPictureWindowManager::GetInstance();
+  assert(host.EnterPictureInPicture(host.contents_.get()) ==
+             content::PictureInPictureResult::kSuccess &&
+         pip->enter_calls == 1);
+  assert(host.EnterPictureInPicture(&other_wc) ==
+             content::PictureInPictureResult::kNotSupported &&
+         pip->enter_calls == 1);
+  host.ExitPictureInPicture();
+  assert(pip->exit_calls == 1);
 }
 ''', "little_zan_host")
 print("LITTLE_ZAN_HOST_PASS keyboard slot-pressure cold/warm startup window-state (Mock host)")
@@ -675,6 +1010,7 @@ bool InvarNativeViewHasFocusPlatform(void*) { return false; }
 struct DesktopWindowTreeHostWin {
   bool maximized = false;
   bool fullscreen = false;
+  bool bar_hidden_for_fullscreen_ = false;
   int fallback_calls = 0;
   HWND GetHWND() const { return g_root_hwnd; }
   bool IsMaximized() const { return maximized; }
@@ -725,6 +1061,10 @@ int main() {
   frame.maximized = false;
   frame.fullscreen = true;
   assert(frame.GetNonClientComponent({540, 0}) == HTCAPTION);
+  // When tab fullscreen hides the top bar, the top 41px must hit client content.
+  frame.bar_hidden_for_fullscreen_ = true;
+  assert(frame.GetNonClientComponent({540, 0}) == HTCLIENT);
+  frame.bar_hidden_for_fullscreen_ = false;
   frame.fullscreen = false;
   g_style = 0;
   assert(frame.GetNonClientComponent({540, 0}) == HTCAPTION);

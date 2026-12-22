@@ -90,6 +90,196 @@ int main() {
                 zan::LittleZanCard{0, 41, 1080, 19, 0.0f});
   static_assert(zan::LittleZanCardBounds(1080, 20, 8, 10.0f) ==
                 zan::LittleZanCard{0, 20, 1080, 0, 0.0f});
+  // Tab fullscreen fills the entire window with zero radius and hides the bar.
+  static_assert(zan::LittleZanCardBoundsForState(1080, 760, 8, 10.0f, false) ==
+                zan::LittleZanCard{8, 41, 1064, 711, 10.0f});
+  static_assert(zan::LittleZanCardBoundsForState(1920, 1080, 8, 10.0f, true) ==
+                zan::LittleZanCard{0, 0, 1920, 1080, 0.0f});
+  static_assert(zan::LittleZanCardBoundsForState(0, -10, 8, 10.0f, true) ==
+                zan::LittleZanCard{0, 0, 0, 0, 0.0f});
+  static_assert(zan::LittleZanBarVisible(false));
+  static_assert(!zan::LittleZanBarVisible(true));
+
+  // Windows client-area & DWM insets drop to zero in fullscreen.
+  static_assert(zan::LittleZanWinClientAreaInsets(8, false, false) ==
+                zan::LittleZanWinInsets{0, 8, 8, 8});
+  static_assert(zan::LittleZanWinClientAreaInsets(8, true, false) ==
+                zan::LittleZanWinInsets{8, 8, 8, 8});
+  static_assert(zan::LittleZanWinClientAreaInsets(8, false, true) ==
+                zan::LittleZanWinInsets{0, 0, 0, 0});
+  static_assert(zan::LittleZanWinClientAreaInsets(8, true, true) ==
+                zan::LittleZanWinInsets{0, 0, 0, 0});
+  static_assert(zan::LittleZanWinDwmTopInset(false) ==
+                zan::kLittleZanDwmTopInset);
+  static_assert(zan::LittleZanWinDwmTopInset(true) == 0);
+
+  // Escape priority: overlay > tab_fullscreen > close.
+  using zan::LittleZanEscapeAction;
+  using zan::LittleZanEscapeActionFor;
+  static_assert(LittleZanEscapeActionFor(true, true) ==
+                LittleZanEscapeAction::kCloseOverlay);
+  static_assert(LittleZanEscapeActionFor(true, false) ==
+                LittleZanEscapeAction::kCloseOverlay);
+  static_assert(LittleZanEscapeActionFor(false, true) ==
+                LittleZanEscapeAction::kExitTabFullscreen);
+  static_assert(LittleZanEscapeActionFor(false, false) ==
+                LittleZanEscapeAction::kCloseWindow);
+
+  // HTML5 tab fullscreen state machine.
+  {
+    // 1. Normal window -> enter tab fullscreen -> steady -> exit restores OS.
+    zan::LittleZanFullscreenState fs;
+    assert(!fs.IsTabFullscreen());
+    auto t = fs.EnterFromTab(/*widget_is_fullscreen=*/false);
+    assert(fs.IsTabFullscreen() && !fs.was_os_fullscreen_before_tab &&
+           fs.entering_os_fullscreen);
+    assert(t == (zan::LittleZanFullscreenTransition{
+                    .enter_os_fullscreen = true,
+                    .exit_os_fullscreen = false,
+                    .notify_web_contents_exit = false,
+                    .layout_changed = true}));
+    // Async macOS enter transition: intermediate bounds with !IsFullscreen()
+    // must NOT falsely exit tab fullscreen.
+    t = fs.OnWidgetFullscreenObserved(/*widget_is_fullscreen=*/false,
+                                      /*transition_complete=*/false);
+    assert(fs.IsTabFullscreen() && fs.entering_os_fullscreen);
+    assert(t == zan::LittleZanFullscreenTransition{});
+    // OS finishes entering fullscreen.
+    t = fs.OnWidgetFullscreenObserved(/*widget_is_fullscreen=*/true,
+                                      /*transition_complete=*/true);
+    assert(fs.IsTabFullscreen() && !fs.entering_os_fullscreen);
+    assert(t == zan::LittleZanFullscreenTransition{});
+    // Duplicate EnterFromTab while already fullscreen keeps original pre-state.
+    t = fs.EnterFromTab(/*widget_is_fullscreen=*/true);
+    assert(fs.IsTabFullscreen() && !fs.was_os_fullscreen_before_tab);
+    assert(t == zan::LittleZanFullscreenTransition{});
+    // Renderer exits tab fullscreen -> restores OS fullscreen off.
+    t = fs.ExitFromTab(/*widget_is_fullscreen=*/true);
+    assert(!fs.IsTabFullscreen() && !fs.was_os_fullscreen_before_tab);
+    assert(t == (zan::LittleZanFullscreenTransition{
+                    .enter_os_fullscreen = false,
+                    .exit_os_fullscreen = true,
+                    .notify_web_contents_exit = false,
+                    .layout_changed = true}));
+    // Idempotent second exit.
+    t = fs.ExitFromTab(/*widget_is_fullscreen=*/false);
+    assert(t == zan::LittleZanFullscreenTransition{});
+
+    // 2. Window already OS-fullscreen before tab fullscreen: exiting tab
+    // fullscreen keeps the window in OS fullscreen.
+    t = fs.EnterFromTab(/*widget_is_fullscreen=*/true);
+    assert(fs.IsTabFullscreen() && fs.was_os_fullscreen_before_tab &&
+           !fs.entering_os_fullscreen);
+    assert(t == (zan::LittleZanFullscreenTransition{
+                    .enter_os_fullscreen = false,
+                    .exit_os_fullscreen = false,
+                    .notify_web_contents_exit = false,
+                    .layout_changed = true}));
+    t = fs.ExitFromTab(/*widget_is_fullscreen=*/true);
+    assert(!fs.IsTabFullscreen() && !fs.was_os_fullscreen_before_tab);
+    assert(t == (zan::LittleZanFullscreenTransition{
+                    .enter_os_fullscreen = false,
+                    .exit_os_fullscreen = false,
+                    .notify_web_contents_exit = false,
+                    .layout_changed = true}));
+
+    // 3. External OS exit after reaching steady fullscreen notifies WebContents.
+    fs.EnterFromTab(/*widget_is_fullscreen=*/false);
+    fs.OnWidgetFullscreenObserved(/*widget_is_fullscreen=*/true, false);
+    t = fs.OnWidgetFullscreenObserved(/*widget_is_fullscreen=*/false, false);
+    assert(!fs.IsTabFullscreen());
+    assert(t == (zan::LittleZanFullscreenTransition{
+                    .enter_os_fullscreen = false,
+                    .exit_os_fullscreen = false,
+                    .notify_web_contents_exit = true,
+                    .layout_changed = true}));
+
+    // 4. Failed OS enter transition (transition_complete=true, !IsFullscreen)
+    // cleanly rolls back tab fullscreen and notifies WebContents.
+    fs.EnterFromTab(/*widget_is_fullscreen=*/false);
+    t = fs.OnWidgetFullscreenObserved(/*widget_is_fullscreen=*/false,
+                                      /*transition_complete=*/true);
+    assert(!fs.IsTabFullscreen());
+    assert(t == (zan::LittleZanFullscreenTransition{
+                    .enter_os_fullscreen = false,
+                    .exit_os_fullscreen = false,
+                    .notify_web_contents_exit = true,
+                    .layout_changed = true}));
+
+    // 5. Display permission gate & cross-display fullscreen switch.
+    static_assert(zan::LittleZanFullscreenDisplayId(42, true) == 42);
+    static_assert(zan::LittleZanFullscreenDisplayId(42, false) ==
+                  zan::kLittleZanInvalidDisplayId);
+    static_assert(zan::LittleZanFullscreenDisplayId(
+                      zan::kLittleZanInvalidDisplayId, true) ==
+                  zan::kLittleZanInvalidDisplayId);
+    // Enter on display 10, then request same display 10 -> no OS re-enter.
+    t = fs.EnterFromTab(/*widget_is_fullscreen=*/false, /*current=*/10,
+                        /*target=*/10);
+    assert(t.enter_os_fullscreen && fs.target_display_id == 10);
+    fs.OnWidgetFullscreenObserved(/*widget_is_fullscreen=*/true, true);
+    t = fs.EnterFromTab(/*widget_is_fullscreen=*/true, /*current=*/10,
+                        /*target=*/10);
+    assert(!t.enter_os_fullscreen && !t.layout_changed &&
+           fs.target_display_id == 10);
+    // Switch from display 10 to display 20 -> triggers OS fullscreen switch.
+    t = fs.EnterFromTab(/*widget_is_fullscreen=*/true, /*current=*/10,
+                        /*target=*/20);
+    assert(t.enter_os_fullscreen && t.target_display_id == 20 &&
+           fs.entering_os_fullscreen && fs.target_display_id == 20 &&
+           !fs.was_os_fullscreen_before_tab);
+    // Repeated request for same pending target 20 while macOS async switch is
+    // still in flight (window still reports display 10) is deduplicated.
+    fs.OnWidgetFullscreenObserved(/*widget_is_fullscreen=*/true,
+                                  /*transition_complete=*/false,
+                                  /*current=*/10);
+    assert(fs.entering_os_fullscreen);
+    t = fs.EnterFromTab(/*widget_is_fullscreen=*/true, /*current=*/10,
+                        /*target=*/20);
+    assert(!t.enter_os_fullscreen && !t.layout_changed &&
+           fs.entering_os_fullscreen && fs.target_display_id == 20);
+    fs.OnWidgetFullscreenObserved(/*widget_is_fullscreen=*/true,
+                                  /*transition_complete=*/true,
+                                  /*current=*/20);
+    assert(!fs.entering_os_fullscreen);
+    // No-permission / invalid target while already fullscreen is a no-op.
+    t = fs.EnterFromTab(/*widget_is_fullscreen=*/true, /*current=*/20,
+                        /*target=*/zan::kLittleZanInvalidDisplayId);
+    assert(!t.enter_os_fullscreen && !t.layout_changed);
+    // Exit restores OS fullscreen off and clears target_display_id.
+    t = fs.ExitFromTab(/*widget_is_fullscreen=*/true, /*current=*/20);
+    assert(t.exit_os_fullscreen && !t.enter_os_fullscreen &&
+           !fs.IsTabFullscreen() &&
+           fs.target_display_id == zan::kLittleZanInvalidDisplayId);
+
+    // 6. Already OS-fullscreen on display A (10) -> page enters tab fullscreen
+    // on display B (20) -> exit restores OS fullscreen back to display A (10).
+    t = fs.EnterFromTab(/*widget_is_fullscreen=*/true, /*current=*/10,
+                        /*target=*/20);
+    assert(t.enter_os_fullscreen && t.target_display_id == 20 &&
+           fs.was_os_fullscreen_before_tab &&
+           fs.display_id_prior_to_tab_fullscreen == 10 &&
+           fs.entering_os_fullscreen);
+    // Repeated target 20 while still in flight on display 10 is deduplicated.
+    t = fs.EnterFromTab(/*widget_is_fullscreen=*/true, /*current=*/10,
+                        /*target=*/20);
+    assert(!t.enter_os_fullscreen && fs.entering_os_fullscreen);
+    fs.OnWidgetFullscreenObserved(/*widget_is_fullscreen=*/true, true, 20);
+    t = fs.ExitFromTab(/*widget_is_fullscreen=*/true, /*current=*/20);
+    assert(!t.exit_os_fullscreen && t.enter_os_fullscreen &&
+           t.target_display_id == 10 && t.layout_changed &&
+           !fs.IsTabFullscreen() && !fs.was_os_fullscreen_before_tab &&
+           fs.display_id_prior_to_tab_fullscreen ==
+               zan::kLittleZanInvalidDisplayId);
+    // If display B disconnects (current_display_id becomes invalid) before exit,
+    // exit does not emit a bogus cross-display switch.
+    fs.EnterFromTab(/*widget_is_fullscreen=*/true, /*current=*/10,
+                    /*target=*/20);
+    fs.OnWidgetFullscreenObserved(/*widget_is_fullscreen=*/true, true, 20);
+    t = fs.ExitFromTab(/*widget_is_fullscreen=*/true,
+                       /*current=*/zan::kLittleZanInvalidDisplayId);
+    assert(!t.exit_os_fullscreen && !t.enter_os_fullscreen && t.layout_changed);
+  }
 
   // Opening: from the link, small and clear, to the window's own place.
   const auto near = [](double a, double b) { return std::abs(a - b) < 1e-9; };
@@ -214,7 +404,11 @@ int main() {
                 LittleZanUnhandledKey::kReloadBypassCache);
   static_assert(LittleZanUnhandledKeyFor(false, 0x1Bu, 0u, false) ==
                 LittleZanUnhandledKey::kClose);
+  static_assert(LittleZanUnhandledKeyFor(false, 0x1Bu, 0u, false, true) ==
+                LittleZanUnhandledKey::kExitFullscreen);
   static_assert(LittleZanUnhandledKeyFor(false, 0x1Bu, 0u, true) ==
+                LittleZanUnhandledKey::kNone);
+  static_assert(LittleZanUnhandledKeyFor(false, 0x1Bu, 0u, true, true) ==
                 LittleZanUnhandledKey::kNone);
   // Windows remote (1000+char / Pion Escape)
   static_assert(LittleZanUnhandledKeyFor(false, 1111u, 2u, false) ==
@@ -231,6 +425,8 @@ int main() {
                 LittleZanUnhandledKey::kReloadBypassCache);
   static_assert(LittleZanUnhandledKeyFor(false, 17u, 0u, false) ==
                 LittleZanUnhandledKey::kClose);
+  static_assert(LittleZanUnhandledKeyFor(false, 17u, 0u, false, true) ==
+                LittleZanUnhandledKey::kExitFullscreen);
   static_assert(LittleZanUnhandledKeyFor(false, 17u, 0u, true) ==
                 LittleZanUnhandledKey::kNone);
   // Windows negatives: editing shortcuts, Ctrl+Delete (0x2E==46), AltGr, Win, Shift+F5
@@ -265,6 +461,8 @@ int main() {
                 LittleZanUnhandledKey::kReloadBypassCache);
   static_assert(LittleZanUnhandledKeyFor(true, 53u, 0u, false) ==
                 LittleZanUnhandledKey::kClose);
+  static_assert(LittleZanUnhandledKeyFor(true, 53u, 0u, false, true) ==
+                LittleZanUnhandledKey::kExitFullscreen);
   static_assert(LittleZanUnhandledKeyFor(true, 53u, 0u, true) ==
                 LittleZanUnhandledKey::kNone);
   static_assert(LittleZanUnhandledKeyFor(true, 13u, 2u, false) ==

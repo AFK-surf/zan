@@ -409,7 +409,7 @@ test("Windows Little Zan draws its own window buttons: the whole top row is the 
   const policy = overlay("zan_little_zan_policy.h");
   // DWM keeps a 1 px top frame (corners, shadow, top edge), never the bar's row to draw or hit-test buttons in.
   assert.ok(policy.includes("kLittleZanDwmTopInset = 1;"));
-  assert.match(host, /GetDwmFrameInsetsInPixels\(gfx::Insets\* insets\) const override \{ .*?\*insets = gfx::Insets::TLBR\(kLittleZanDwmTopInset, 0, 0, 0\);/);
+  assert.match(host, /GetDwmFrameInsetsInPixels\(gfx::Insets\* insets\) const override \{ .*?\*insets = gfx::Insets::TLBR\(LittleZanWinDwmTopInset\(IsFullscreen\(\)\), 0, 0, 0\);/);
   // No hole for DWM's buttons: Windows keeps insets_ {0, 0}, so the bar covers its whole row (RGN_AND).
   assert.doesNotMatch(raw, /DWMWA_CAPTION_BUTTON_BOUNDS|DwmGetWindowAttribute|<dwmapi\.h>/);
   const layout = after(raw, "  void Layout() {");
@@ -441,7 +441,7 @@ test("Little Zan handles bar focus and reuses hidden Route D members", () => {
   assert.ok(host.includes('params->FindInt("height")'));
   assert.match(host, /open && widget_->IsActive\(\)\) \{ FocusInvarNativeViewPlatform/);
   assert.match(host, /widget_->IsActive\(\) && !OverlayOpen\(\) && .*?keepBarFocus.*?page_->RequestFocus/);
-  assert.equal(host.match(/\+\+menu_close_seq_/g).length, 5);
+  assert.equal(host.match(/\+\+menu_close_seq_/g).length, 6);
   const sidebar = after(overlay("zan_invar_sidebar.cc"), "BrowserWindowInterface* LittleZanHost(");
   inOrder(sidebar, "GetSurvivingMembers()", "CreateBrowserWindow(");
   inOrder(sidebar, "group->ShowProfile(profile, GURL())", "SaveWindowSpace(active, space_id)");

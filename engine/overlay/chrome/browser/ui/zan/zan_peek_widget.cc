@@ -21,6 +21,7 @@
 #include "chrome/app/vector_icons/vector_icons.h"
 #include "chrome/browser/file_select_helper.h"
 #include "chrome/browser/media/webrtc/media_capture_devices_dispatcher.h"
+#include "chrome/browser/picture_in_picture/picture_in_picture_window_manager.h"
 #include "chrome/browser/profiles/profile.h"
 #include "chrome/browser/ui/browser_tabstrip.h"
 #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
@@ -29,14 +30,17 @@
 #include "chrome/browser/ui/tabs/split_tab_metrics.h"
 #include "chrome/browser/ui/tabs/tab_enums.h"
 #include "chrome/browser/ui/tabs/tab_strip_model.h"
+#include "chrome/browser/ui/tabs/tab_strip_model_delegate.h"
 #include "chrome/browser/ui/views/frame/shadow_frame_view.h"
 #include "chrome/browser/ui/zan/zan_hooks.h"
 #include "chrome/browser/ui/zan/zan_peek_entry_points.h"
 #include "chrome/browser/ui/zan/zan_peek_motion_policy.h"
 #include "chrome/browser/ui/zan/zan_peek_rail_policy.h"
 #include "chrome/browser/ui/zan/zan_peek_rail_widget.h"
+#include "chrome/common/pref_names.h"
 #include "components/input/native_web_keyboard_event.h"
 #include "components/javascript_dialogs/app_modal_dialog_manager.h"
+#include "components/prefs/pref_service.h"
 #include "components/split_tabs/split_tab_id.h"
 #include "components/split_tabs/split_tab_visual_data.h"
 #include "components/vector_icons/vector_icons.h"
@@ -50,10 +54,12 @@
 #include "content/public/browser/page_navigator.h"
 #include "content/public/browser/render_frame_host.h"
 #include "content/public/browser/visibility.h"
+#include "content/public/browser/weak_document_ptr.h"
 #include "content/public/browser/web_contents.h"
 #include "content/public/browser/web_contents_observer.h"
 #include "content/public/common/referrer.h"
 #include "third_party/blink/public/common/input/web_input_event.h"
+#include "third_party/blink/public/mojom/frame/fullscreen.mojom.h"
 #include "third_party/blink/public/mojom/mediastream/media_stream.mojom.h"
 #include "third_party/skia/include/core/SkColor.h"
 #include "ui/accessibility/ax_action_data.h"
@@ -2293,6 +2299,116 @@ bool ZanPeekWidget::CheckMediaAccessPermission(
     blink::mojom::MediaStreamType type) {
   return MediaCaptureDevicesDispatcher::GetInstance()
       ->CheckMediaAccessPermission(render_frame_host, security_origin, type);
+}
+
+bool ZanPeekWidget::CanEnterFullscreenModeForTab(
+    content::RenderFrameHost* requesting_frame) {
+  if (beforeunload_pending_ || !contents_ || !browser_ || !requesting_frame ||
+      !requesting_frame->IsActive() ||
+      content::WebContents::FromRenderFrameHost(requesting_frame) !=
+          contents_.get()) {
+    return false;
+  }
+  TabStripModel* model = browser_->GetTabStripModel();
+  if (!model || model->closing_all() || !model->delegate() ||
+      !model->delegate()->IsTabStripEditable()) {
+    return false;
+  }
+  views::Widget* host_widget = GetBrowserWidget();
+  if (!host_widget || host_widget->IsClosed()) {
+    return false;
+  }
+#if !BUILDFLAG(IS_MAC)
+  Profile* profile =
+      Profile::FromBrowserContext(contents_->GetBrowserContext());
+  if (!profile ||
+      !profile->GetPrefs()->GetBoolean(prefs::kFullscreenAllowed)) {
+    return false;
+  }
+#endif
+  return true;
+}
+
+void ZanPeekWidget::EnterFullscreenModeForTab(
+    content::RenderFrameHost* requesting_frame,
+    const blink::mojom::FullscreenOptions& options) {
+  if (!CanEnterFullscreenModeForTab(requesting_frame)) {
+    return;
+  }
+  const content::WeakDocumentPtr weak_doc =
+      requesting_frame->GetWeakDocumentPtr();
+  base::WeakPtr<content::WebContents> wc = contents_->GetWeakPtr();
+  auto exit_soon = [](base::WeakPtr<content::WebContents> weak_wc,
+                      content::WeakDocumentPtr origin_doc) {
+    base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
+        FROM_HERE,
+        base::BindOnce(
+            [](base::WeakPtr<content::WebContents> target,
+               content::WeakDocumentPtr doc) {
+              if (!target || target->IsFullscreen()) {
+                return;
+              }
+              content::RenderFrameHost* origin_rfh =
+                  doc.AsRenderFrameHostIfValid();
+              if (!origin_rfh || !origin_rfh->IsActive() ||
+                  content::WebContents::FromRenderFrameHost(origin_rfh) !=
+                      target.get()) {
+                return;
+              }
+              target->ExitFullscreen(/*will_cause_resize=*/false);
+            },
+            std::move(weak_wc), std::move(origin_doc)));
+  };
+  // Promote the live WebContents to a real tab so the Browser delegate handles
+  // HTML5 fullscreen cleanly without Peek's floating card clipping or blurring.
+  if (!PromoteToTab(/*activate=*/true)) {
+    if (wc) {
+      exit_soon(std::move(wc), weak_doc);
+    }
+    return;
+  }
+  if (!wc) {
+    return;
+  }
+  content::RenderFrameHost* rfh = weak_doc.AsRenderFrameHostIfValid();
+  content::WebContentsDelegate* new_delegate = wc->GetDelegate();
+  if (rfh && rfh->IsActive() &&
+      content::WebContents::FromRenderFrameHost(rfh) == wc.get() &&
+      new_delegate && new_delegate != this &&
+      new_delegate->CanEnterFullscreenModeForTab(rfh)) {
+    new_delegate->EnterFullscreenModeForTab(rfh, options);
+    return;
+  }
+  exit_soon(std::move(wc), weak_doc);
+}
+
+void ZanPeekWidget::ExitFullscreenModeForTab(
+    content::WebContents* /*web_contents*/) {}
+
+bool ZanPeekWidget::IsFullscreenForTabOrPending(
+    const content::WebContents* /*web_contents*/) {
+  return false;
+}
+
+content::PictureInPictureResult ZanPeekWidget::EnterPictureInPicture(
+    content::WebContents* web_contents) {
+  if (beforeunload_pending_ || !web_contents ||
+      web_contents != contents_.get()) {
+    return content::PictureInPictureResult::kNotSupported;
+  }
+  base::WeakPtr<content::WebContents> wc = contents_->GetWeakPtr();
+  if (!PromoteToTab(/*activate=*/true) || !wc) {
+    return content::PictureInPictureResult::kNotSupported;
+  }
+  if (content::WebContentsDelegate* new_delegate = wc->GetDelegate();
+      new_delegate && new_delegate != this) {
+    return new_delegate->EnterPictureInPicture(wc.get());
+  }
+  return content::PictureInPictureResult::kNotSupported;
+}
+
+void ZanPeekWidget::ExitPictureInPicture() {
+  PictureInPictureWindowManager::GetInstance()->ExitPictureInPicture();
 }
 
 void ZanPeekWidget::OnWidgetBoundsChanged(views::Widget* widget,

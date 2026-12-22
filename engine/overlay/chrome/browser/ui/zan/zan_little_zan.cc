@@ -24,9 +24,11 @@
 #include "chrome/browser/autocomplete/autocomplete_classifier_factory.h"
 #include "chrome/browser/browser_process.h"
 #include "chrome/browser/content_settings/page_specific_content_settings_delegate.h"
+#include "chrome/browser/file_select_helper.h"
 #include "chrome/browser/lifetime/application_lifetime_desktop.h"
 #include "chrome/browser/lifetime/browser_shutdown.h"
 #include "chrome/browser/media/webrtc/media_capture_devices_dispatcher.h"
+#include "chrome/browser/picture_in_picture/picture_in_picture_window_manager.h"
 #include "chrome/browser/profiles/keep_alive/profile_keep_alive_types.h"
 #include "chrome/browser/profiles/keep_alive/scoped_profile_keep_alive.h"
 #include "chrome/browser/profiles/profile.h"
@@ -53,6 +55,7 @@
 #include "chrome/browser/ui/zan/zan_window_backdrop.h"
 #include "chrome/browser/ui/zan/zan_window_group.h"
 #include "chrome/common/chrome_switches.h"
+#include "chrome/common/pref_names.h"
 #include "components/content_settings/browser/page_specific_content_settings.h"
 #include "components/input/native_web_keyboard_event.h"
 #include "components/javascript_dialogs/app_modal_dialog_manager.h"
@@ -63,11 +66,15 @@
 #include "components/omnibox/browser/autocomplete_match.h"
 #include "components/permissions/permission_request_manager.h"
 #include "components/prefs/pref_service.h"
+#include "content/public/browser/browser_context.h"
+#include "content/public/browser/file_select_listener.h"
 #include "content/public/browser/invalidate_type.h"
 #include "content/public/browser/keyboard_event_processing_result.h"
 #include "content/public/browser/media_stream_request.h"
 #include "content/public/browser/navigation_controller.h"
 #include "content/public/browser/navigation_handle.h"
+#include "content/public/browser/permission_controller.h"
+#include "content/public/browser/permission_descriptor_util.h"
 #include "content/public/browser/reload_type.h"
 #include "content/public/browser/render_frame_host.h"
 #include "content/public/browser/site_instance.h"
@@ -76,6 +83,9 @@
 #include "content/public/common/content_switches.h"
 #include "content/public/common/referrer.h"
 #include "third_party/blink/public/common/input/web_input_event.h"
+#include "third_party/blink/public/common/permissions/permission_utils.h"
+#include "third_party/blink/public/mojom/frame/fullscreen.mojom.h"
+#include "third_party/blink/public/mojom/manifest/display_mode.mojom.h"
 #include "third_party/blink/public/mojom/mediastream/media_stream.mojom.h"
 #include "third_party/metrics_proto/omnibox_event.pb.h"
 #include "third_party/skia/include/core/SkColor.h"
@@ -89,6 +99,9 @@
 #include "ui/compositor/layer.h"
 #include "ui/compositor/layer_solid_color.h"
 #include "ui/content_accelerators/accelerator_util.h"
+#include "ui/display/display.h"
+#include "ui/display/screen.h"
+#include "ui/display/types/display_constants.h"
 #include "ui/events/event_constants.h"
 #include "ui/events/keycodes/keyboard_codes.h"
 #include "ui/gfx/color_utils.h"
@@ -111,7 +124,9 @@
 #include "chrome/browser/ui/zan/zan_remote_gpu_mac.h"
 
 namespace zan {
-views::NativeWidget* CreateLittleZanNativeWidget(views::Widget*);
+views::NativeWidget* CreateLittleZanNativeWidget(
+    views::Widget*,
+    base::RepeatingClosure on_fullscreen_complete);
 std::pair<int, int> LittleZanCaptionInsets(views::Widget*);
 void PresentLittleZan(views::Widget*, bool from_outside);
 // Shrinks the window back into the link it came from, then runs `done`; false
@@ -167,6 +182,12 @@ class LittleZanFrame final : public views::DesktopWindowTreeHostWin,
     gpu_observation_.Observe(content::GpuDataManager::GetInstance());
     RefreshBackdrop();
   }
+  void WatchFullscreen(base::RepeatingClosure on_fullscreen_changed) {
+    on_fullscreen_changed_ = std::move(on_fullscreen_changed);
+  }
+  void SetBarHiddenForFullscreen(bool hidden) {
+    bar_hidden_for_fullscreen_ = hidden;
+  }
   void OnGpuInfoUpdate() override { RefreshBackdrop(); }
 
   void SetBackgroundColor(SkColor color) override {
@@ -182,26 +203,33 @@ class LittleZanFrame final : public views::DesktopWindowTreeHostWin,
   }
   void SetFullscreen(bool fullscreen, int64_t target_display_id) override {
     auto refresh = refresh_backdrop_;
+    auto on_fs = on_fullscreen_changed_;
     DesktopWindowTreeHostWin::SetFullscreen(fullscreen, target_display_id);
     if (refresh) {
       refresh.Run();
+    }
+    if (on_fs) {
+      on_fs.Run();
     }
   }
   void HandleDestroying() override {
     gpu_observation_.Reset();
     refresh_backdrop_.Reset();
+    on_fullscreen_changed_.Reset();
     DetachStandaloneWindowBackdropWin(GetHWND());
     DesktopWindowTreeHostWin::HandleDestroying();
   }
 
   bool GetClientAreaInsets(gfx::Insets* insets, int border) const override {
-    *insets =
-        gfx::Insets::TLBR(IsMaximized() ? border : 0, border, border, border);
+    const auto ci =
+        LittleZanWinClientAreaInsets(border, IsMaximized(), IsFullscreen());
+    *insets = gfx::Insets::TLBR(ci.top, ci.left, ci.bottom, ci.right);
     return true;
   }
   bool GetDwmFrameInsetsInPixels(gfx::Insets* insets) const override {
     // (as tall as the bar, DWM would hit-test buttons it no longer draws there)
-    *insets = gfx::Insets::TLBR(kLittleZanDwmTopInset, 0, 0, 0);
+    *insets = gfx::Insets::TLBR(LittleZanWinDwmTopInset(IsFullscreen()), 0, 0,
+                                0);
     return true;
   }
   int GetNonClientComponent(const gfx::Point& point) const override {
@@ -215,7 +243,9 @@ class LittleZanFrame final : public views::DesktopWindowTreeHostWin,
     const int top_resize_px = raw_top > 1 ? raw_top : 1;
     const int corner_px =
         MulDiv(kLittleZanTopResizeCornerDip, static_cast<int>(dpi), 96);
-    const int bar_px = MulDiv(kLittleZanBarHeight, static_cast<int>(dpi), 96);
+    const int bar_px = bar_hidden_for_fullscreen_
+                           ? 0
+                           : MulDiv(kLittleZanBarHeight, static_cast<int>(dpi), 96);
     RECT client{};
     const int width = GetClientRect(hwnd, &client)
                           ? static_cast<int>(client.right - client.left)
@@ -238,7 +268,9 @@ class LittleZanFrame final : public views::DesktopWindowTreeHostWin,
     }
   }
 
+  bool bar_hidden_for_fullscreen_ = false;
   base::RepeatingClosure refresh_backdrop_;
+  base::RepeatingClosure on_fullscreen_changed_;
   base::ScopedObservation<content::GpuDataManager, content::GpuDataManagerObserver>
       gpu_observation_{this};
 };
@@ -283,6 +315,9 @@ class LittleZan final : public views::WidgetDelegate,
     page_ = nullptr;
     bar_ = nullptr;
     backing_ = nullptr;
+#if BUILDFLAG(IS_WIN)
+    win_frame_ = nullptr;
+#endif
 #if BUILDFLAG(IS_MAC)
     DetachStandaloneWindowBackdrop(widget_.get());
 #endif
@@ -327,11 +362,15 @@ class LittleZan final : public views::WidgetDelegate,
     params.name = "LittleZan";
     params.delegate = this;
 #if BUILDFLAG(IS_MAC)
-    params.native_widget = CreateLittleZanNativeWidget(widget_.get());
+    params.native_widget = CreateLittleZanNativeWidget(
+        widget_.get(),
+        base::BindRepeating(&LittleZan::OnFullscreenTransitionComplete,
+                            weak_.GetWeakPtr()));
 #elif BUILDFLAG(IS_WIN)
     auto* native = new views::DesktopNativeWidgetAura(widget_.get());
     params.native_widget = native;
     auto* host = new LittleZanFrame(widget_.get(), native);
+    win_frame_ = host;
     params.desktop_window_tree_host = host;
 #endif
     widget_->Init(std::move(params));
@@ -347,6 +386,8 @@ class LittleZan final : public views::WidgetDelegate,
 #elif BUILDFLAG(IS_WIN)
     host->WatchBackdrop(
         base::BindRepeating(&LittleZan::ApplyFrame, weak_.GetWeakPtr()));
+    host->WatchFullscreen(base::BindRepeating(
+        &LittleZan::OnFullscreenTransitionComplete, weak_.GetWeakPtr()));
 #endif
     widget_->CenterWindow(gfx::Size(1080, 760));
     contents_->SetDelegate(this);
@@ -483,9 +524,10 @@ class LittleZan final : public views::WidgetDelegate,
     // (Windows: none, {0, 0}; the bar draws the window's buttons in its row)
     auto bounds = GetContentsView()->GetLocalBounds();
     int top = std::min(kLittleZanBarHeight, bounds.height());
-    const auto card = LittleZanCardBounds(bounds.width(), bounds.height(),
-                                          kPageFrameInsetDip,
-                                          kZanInsetCornerRadius);
+    const bool tab_fullscreen = fullscreen_.IsTabFullscreen();
+    const auto card = LittleZanCardBoundsForState(
+        bounds.width(), bounds.height(), kPageFrameInsetDip,
+        kZanInsetCornerRadius, tab_fullscreen);
     const gfx::Rect page(card.x, card.y, card.w, card.h);
     const gfx::RoundedCornersF corners(card.radius);
     backing_->SetBoundsRect(page);
@@ -493,8 +535,20 @@ class LittleZan final : public views::WidgetDelegate,
     page_->SetBoundsRect(page);
     page_->layer()->SetRoundedCornerRadius(corners);
     // The overlay's transparent dismiss layer covers the page without reflow.
-    const bool overlay_open = OverlayOpen();
-    bar_->SetBounds(0, 0, bounds.width(), overlay_open ? bounds.height() : top);
+    const bool bar_visible = LittleZanBarVisible(tab_fullscreen);
+    const bool overlay_open = bar_visible && OverlayOpen();
+    bar_->SetVisible(bar_visible);
+    if (bar_visible) {
+      bar_->SetBounds(0, 0, bounds.width(),
+                      overlay_open ? bounds.height() : top);
+    } else {
+      bar_->SetBounds(0, 0, 0, 0);
+    }
+#if BUILDFLAG(IS_WIN)
+    if (win_frame_) {
+      win_frame_->SetBarHiddenForFullscreen(!bar_visible);
+    }
+#endif
     SyncInvarNativeViewBoundsPlatform(bar_, NativeBar(), 0, 0, overlay_open,
                                       false, /*force_raise=*/overlay_open,
                                       insets_.second, kLittleZanBarHeight);
@@ -563,6 +617,7 @@ class LittleZan final : public views::WidgetDelegate,
   void OnViewThemeChanged(views::View*) override { Push(); }
 
   void OnWidgetBoundsChanged(views::Widget*, const gfx::Rect&) override {
+    SyncExternalFullscreenExit(/*transition_complete=*/false);
     // (maximized or restored: the bar's middle window button says which)
     if (maximized_ != widget_->IsMaximized()) {
       Push();
@@ -603,6 +658,9 @@ class LittleZan final : public views::WidgetDelegate,
     page_ = nullptr;
     bar_ = nullptr;
     backing_ = nullptr;
+#if BUILDFLAG(IS_WIN)
+    win_frame_ = nullptr;
+#endif
     base::SequencedTaskRunner::GetCurrentDefault()->DeleteSoon(FROM_HERE, this);
   }
 
@@ -685,6 +743,229 @@ class LittleZan final : public views::WidgetDelegate,
       blink::mojom::MediaStreamType type) override {
     return MediaCaptureDevicesDispatcher::GetInstance()
         ->CheckMediaAccessPermission(render_frame_host, security_origin, type);
+  }
+
+  int64_t CurrentDisplayId() const {
+    if (!widget_ || widget_->IsClosed()) {
+      return display::kInvalidDisplayId;
+    }
+    if (auto* screen = display::Screen::Get()) {
+      return screen->GetDisplayNearestWindow(widget_->GetNativeWindow()).id();
+    }
+    return display::kInvalidDisplayId;
+  }
+
+  bool IsDisplayOnline(int64_t display_id) const {
+    if (display_id == display::kInvalidDisplayId) {
+      return false;
+    }
+    auto* screen = display::Screen::Get();
+    display::Display unused;
+    return screen && screen->GetDisplayWithDisplayId(display_id, &unused);
+  }
+
+  void OnFullscreenTransitionComplete() {
+    SyncExternalFullscreenExit(/*transition_complete=*/true);
+  }
+
+  void SyncExternalFullscreenExit(bool transition_complete) {
+    if (!widget_ || widget_->IsClosed() || in_fullscreen_sync_) {
+      return;
+    }
+    const auto tr = fullscreen_.OnWidgetFullscreenObserved(
+        widget_->IsFullscreen(), transition_complete, CurrentDisplayId());
+    if (!tr.notify_web_contents_exit && !tr.layout_changed) {
+      return;
+    }
+    in_fullscreen_sync_ = true;
+    if (tr.notify_web_contents_exit && contents_) {
+      contents_->ExitFullscreen(/*will_cause_resize=*/false);
+    }
+    in_fullscreen_sync_ = false;
+    if (tr.layout_changed) {
+      Layout();
+      Push();
+      if (contents_) {
+        contents_->NotifyPreferencesChanged();
+      }
+    }
+  }
+
+  void ExitTabFullscreenFromUser() {
+    if (!fullscreen_.IsTabFullscreen()) {
+      return;
+    }
+    if (contents_) {
+      contents_->ExitFullscreen(/*will_cause_resize=*/false);
+    }
+    if (fullscreen_.IsTabFullscreen()) {
+      ExitFullscreenModeForTab(contents_.get());
+    }
+  }
+
+  bool CanEnterFullscreenModeForTab(
+      content::RenderFrameHost* requesting_frame) override {
+    if (before_unload_ || !contents_ || !widget_ || widget_->IsClosed() ||
+        !requesting_frame || !requesting_frame->IsActive() ||
+        content::WebContents::FromRenderFrameHost(requesting_frame) !=
+            contents_.get()) {
+      return false;
+    }
+#if !BUILDFLAG(IS_MAC)
+    if (!profile_ || !profile_->GetPrefs()->GetBoolean(prefs::kFullscreenAllowed)) {
+      return false;
+    }
+#endif
+    return true;
+  }
+
+  void EnterFullscreenModeForTab(
+      content::RenderFrameHost* requesting_frame,
+      const blink::mojom::FullscreenOptions& options) override {
+    static_assert(kLittleZanInvalidDisplayId == display::kInvalidDisplayId);
+    if (!CanEnterFullscreenModeForTab(requesting_frame)) {
+      return;
+    }
+    if (OverlayOpen()) {
+      menu_open_ = url_edit_open_ = false;
+      ++menu_close_seq_;
+      StopOmnibox();
+    }
+    bool has_window_management = false;
+    if (options.display_id != display::kInvalidDisplayId) {
+      if (auto* browser_context = requesting_frame->GetBrowserContext()) {
+        if (auto* permissions = browser_context->GetPermissionController()) {
+          has_window_management =
+              permissions->GetPermissionStatusForCurrentDocument(
+                  content::PermissionDescriptorUtil::
+                      CreatePermissionDescriptorForPermissionType(
+                          blink::PermissionType::WINDOW_MANAGEMENT),
+                  requesting_frame) == blink::mojom::PermissionStatus::GRANTED;
+        }
+      }
+    }
+    int64_t target_display_id = LittleZanFullscreenDisplayId(
+        options.display_id, has_window_management);
+    if (target_display_id != display::kInvalidDisplayId &&
+        !IsDisplayOnline(target_display_id)) {
+      target_display_id = display::kInvalidDisplayId;
+    }
+    const auto tr = fullscreen_.EnterFromTab(
+        widget_->IsFullscreen(), CurrentDisplayId(), target_display_id);
+    if (tr.enter_os_fullscreen) {
+      in_fullscreen_sync_ = true;
+      widget_->SetFullscreen(true, tr.target_display_id);
+      in_fullscreen_sync_ = false;
+      if (widget_ && !widget_->IsClosed()) {
+        fullscreen_.OnWidgetFullscreenObserved(widget_->IsFullscreen(),
+                                               /*transition_complete=*/false,
+                                               CurrentDisplayId());
+      }
+    }
+    if (tr.layout_changed || tr.enter_os_fullscreen) {
+      Layout();
+      Push();
+    }
+    if (contents_) {
+      contents_->NotifyPreferencesChanged();
+    }
+  }
+
+  void ExitFullscreenModeForTab(content::WebContents* web_contents) override {
+    if (web_contents && web_contents != contents_.get()) {
+      return;
+    }
+    const bool widget_fs =
+        widget_ && !widget_->IsClosed() && widget_->IsFullscreen();
+    const auto tr = fullscreen_.ExitFromTab(widget_fs, CurrentDisplayId());
+    if (widget_ && !widget_->IsClosed()) {
+      if (tr.exit_os_fullscreen) {
+        in_fullscreen_sync_ = true;
+        widget_->SetFullscreen(false);
+        in_fullscreen_sync_ = false;
+      } else if (tr.enter_os_fullscreen &&
+                 IsDisplayOnline(tr.target_display_id)) {
+        in_fullscreen_sync_ = true;
+        widget_->SetFullscreen(true, tr.target_display_id);
+        in_fullscreen_sync_ = false;
+      }
+    }
+    if (tr.layout_changed) {
+      Layout();
+      Push();
+      if (contents_) {
+        contents_->NotifyPreferencesChanged();
+      }
+    }
+  }
+
+  bool IsFullscreenForTabOrPending(
+      const content::WebContents* web_contents) override {
+    return web_contents && web_contents == contents_.get() &&
+           fullscreen_.IsTabFullscreen();
+  }
+
+  blink::mojom::DisplayMode GetDisplayMode(
+      const content::WebContents* web_contents) override {
+    const bool widget_fs =
+        widget_ && !widget_->IsClosed() && widget_->IsFullscreen();
+    return web_contents && web_contents == contents_.get() &&
+                   (fullscreen_.IsTabFullscreen() || widget_fs)
+               ? blink::mojom::DisplayMode::kFullscreen
+               : blink::mojom::DisplayMode::kBrowser;
+  }
+
+  void ActivateContents(content::WebContents* contents) override {
+    if (!contents || contents != contents_.get() || !widget_ ||
+        widget_->IsClosed()) {
+      return;
+    }
+    if (widget_->IsMinimized()) {
+      widget_->Restore();
+    }
+    widget_->Show();
+    widget_->Activate();
+  }
+
+  void RunFileChooser(content::RenderFrameHost* render_frame_host,
+                      scoped_refptr<content::FileSelectListener> listener,
+                      const blink::mojom::FileChooserParams& params) override {
+    if (before_unload_ || !render_frame_host || !contents_ ||
+        content::WebContents::FromRenderFrameHost(render_frame_host) !=
+            contents_.get()) {
+      if (listener) {
+        listener->FileSelectionCanceled();
+      }
+      return;
+    }
+    FileSelectHelper::RunFileChooser(render_frame_host, std::move(listener),
+                                     params);
+  }
+
+  void EnumerateDirectory(content::WebContents* web_contents,
+                          scoped_refptr<content::FileSelectListener> listener,
+                          const base::FilePath& path) override {
+    if (before_unload_ || !web_contents || web_contents != contents_.get()) {
+      if (listener) {
+        listener->FileSelectionCanceled();
+      }
+      return;
+    }
+    FileSelectHelper::EnumerateDirectory(web_contents, std::move(listener),
+                                         path);
+  }
+
+  content::PictureInPictureResult EnterPictureInPicture(
+      content::WebContents* web_contents) override {
+    if (before_unload_ || !web_contents || web_contents != contents_.get()) {
+      return content::PictureInPictureResult::kNotSupported;
+    }
+    return PictureInPictureWindowManager::GetInstance()
+        ->EnterVideoPictureInPicture(web_contents);
+  }
+
+  void ExitPictureInPicture() override {
+    PictureInPictureWindowManager::GetInstance()->ExitPictureInPicture();
   }
 
   void OnStoreChanged(uintptr_t, const base::DictValue&) {
@@ -859,6 +1140,9 @@ class LittleZan final : public views::WidgetDelegate,
       case LittleZanUnhandledKey::kClose:
         AcceleratorPressed(ui::Accelerator(ui::VKEY_W, kCommand));
         return;
+      case LittleZanUnhandledKey::kExitFullscreen:
+        ExitTabFullscreenFromUser();
+        return;
       case LittleZanUnhandledKey::kPromote:
         AcceleratorPressed(ui::Accelerator(ui::VKEY_O, kCommand));
         return;
@@ -884,8 +1168,9 @@ class LittleZan final : public views::WidgetDelegate,
         !self->widget_->IsActive()) {
       return 0;
     }
-    const auto act = LittleZanUnhandledKeyFor(BUILDFLAG(IS_MAC), code, mods,
-                                              self->OverlayOpen());
+    const auto act = LittleZanUnhandledKeyFor(
+        BUILDFLAG(IS_MAC), code, mods, self->OverlayOpen(),
+        self->fullscreen_.IsTabFullscreen());
     if (act == LittleZanUnhandledKey::kNone) {
       return 0;
     }
@@ -1045,6 +1330,12 @@ class LittleZan final : public views::WidgetDelegate,
         (!id.empty() && !HasSpace(id))) {
       return false;
     }
+    if (fullscreen_.IsTabFullscreen()) {
+      ExitTabFullscreenFromUser();
+      if (!contents_ || widget_->IsClosed()) {
+        return false;
+      }
+    }
     GetJavaScriptDialogManager(contents_.get())
         ->CancelDialogs(contents_.get(), /*reset_state=*/true);
     if (!contents_ || widget_->IsClosed()) {
@@ -1161,12 +1452,22 @@ class LittleZan final : public views::WidgetDelegate,
     if (event.GetType() == blink::WebInputEvent::Type::kRawKeyDown) {
       auto key = ui::GetAcceleratorFromNativeWebKeyboardEvent(event);
       if (key.key_code() == ui::VKEY_ESCAPE) {
-        if (!OverlayOpen() || key.modifiers() != ui::EF_NONE) {
+        if (key.modifiers() != ui::EF_NONE) {
           return Result::NOT_HANDLED;
         }
-        ++menu_close_seq_;
-        Push();
-        return Result::HANDLED;
+        switch (LittleZanEscapeActionFor(OverlayOpen(),
+                                         fullscreen_.IsTabFullscreen())) {
+          case LittleZanEscapeAction::kCloseOverlay:
+            ++menu_close_seq_;
+            Push();
+            return Result::HANDLED;
+          case LittleZanEscapeAction::kExitTabFullscreen:
+            ExitTabFullscreenFromUser();
+            return Result::HANDLED;
+          case LittleZanEscapeAction::kCloseWindow:
+          case LittleZanEscapeAction::kNone:
+            return Result::NOT_HANDLED;
+        }
       }
       auto* focus = widget_->GetFocusManager();
       if (focus && focus->HasPriorityHandler(key) &&
@@ -1183,12 +1484,24 @@ class LittleZan final : public views::WidgetDelegate,
     if (!widget_) {
       return false;
     }
-    if (!OverlayOpen() &&
-        event.GetType() == blink::WebInputEvent::Type::kRawKeyDown) {
+    if (event.GetType() == blink::WebInputEvent::Type::kRawKeyDown) {
       auto key = ui::GetAcceleratorFromNativeWebKeyboardEvent(event);
       if (key.key_code() == ui::VKEY_ESCAPE &&
-          key.modifiers() == ui::EF_NONE && AcceleratorPressed(key)) {
-        return true;
+          key.modifiers() == ui::EF_NONE) {
+        switch (LittleZanEscapeActionFor(OverlayOpen(),
+                                         fullscreen_.IsTabFullscreen())) {
+          case LittleZanEscapeAction::kCloseOverlay:
+          case LittleZanEscapeAction::kNone:
+            break;
+          case LittleZanEscapeAction::kExitTabFullscreen:
+            ExitTabFullscreenFromUser();
+            return true;
+          case LittleZanEscapeAction::kCloseWindow:
+            if (AcceleratorPressed(key)) {
+              return true;
+            }
+            break;
+        }
       }
     }
     return unhandled_keyboard_event_handler_.HandleKeyboardEvent(
@@ -1267,7 +1580,12 @@ class LittleZan final : public views::WidgetDelegate,
   raw_ptr<views::WebView> page_ = nullptr;
   raw_ptr<views::NativeViewHost> bar_ = nullptr;
   raw_ptr<views::View> backing_ = nullptr;
+#if BUILDFLAG(IS_WIN)
+  raw_ptr<LittleZanFrame> win_frame_ = nullptr;
+#endif
   FrameThemeSpec frame_ = LastFrame();
+  LittleZanFullscreenState fullscreen_;
+  bool in_fullscreen_sync_ = false;
   bool window_translucent_ = false;
   // Surface IDs are unique only within the loader that attached the bar.
   raw_ptr<ZanInvarLoader> owner_ = nullptr;
