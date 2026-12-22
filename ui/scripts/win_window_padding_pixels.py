@@ -186,7 +186,7 @@ def check_straight_edge_exterior(results, output):
 
 with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as profile:
     browser = subprocess.Popen([str(args.engine.resolve()), '--user-data-dir=' + profile,
-        '--no-first-run', '--no-default-browser-check', '--disable-background-networking',
+        '--no-first-run', '--zan-no-onboarding', '--no-default-browser-check', '--disable-background-networking',
         '--window-position=28,28', '--window-size=880,620', page.as_uri()])
     try:
         top = wait(lambda: next((h for h in windows() if G.GetClassName(h) == 'Chrome_WidgetWin_1'

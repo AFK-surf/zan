@@ -1166,6 +1166,8 @@ class TestCookieStoreDiagnosticsAndKeychainProbe(unittest.TestCase):
         self.assertIn("--use-mock-keychain", mock_args)
         self.assertEqual(real_args[0], str(app / "Contents" / "MacOS" / "Chromium"))
         self.assertIn(f"--user-data-dir={profile}", real_args)
+        self.assertIn("--no-first-run", real_args)
+        self.assertIn("--zan-no-onboarding", real_args)
 
         self.assertEqual(drill.parse_args([]).keychain_mode, "auto")
         self.assertEqual(drill.parse_args(["--keychain-mode", "real"]).keychain_mode, "real")

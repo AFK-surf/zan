@@ -1624,7 +1624,7 @@ def _launch_via_launcher(install_root: Path, profile: Path, initial_url: str, *,
         env["ZAN_LAUNCHER_STRICT_CURRENT"] = "1"
     else:
         env.pop("ZAN_LAUNCHER_STRICT_CURRENT", None)
-    args = [str(install_root / "ZanLauncher.exe"), f"--user-data-dir={profile}", "--remote-debugging-port=0", "--lang=en-US", "--no-first-run", "--no-default-browser-check", "--window-size=1000,640", "--use-angle=d3d11-warp", "--ignore-gpu-blocklist", *extra_args, initial_url]
+    args = [str(install_root / "ZanLauncher.exe"), f"--user-data-dir={profile}", "--remote-debugging-port=0", "--lang=en-US", "--no-first-run", "--zan-no-onboarding", "--no-default-browser-check", "--window-size=1000,640", "--use-angle=d3d11-warp", "--ignore-gpu-blocklist", *extra_args, initial_url]
     res = subprocess.run(args, env=env, timeout=30, capture_output=True, text=True)
     if res.returncode != 0:
         raise RuntimeError(f"ZanLauncher.exe exited {res.returncode}: {res.stdout}{res.stderr}")

@@ -911,6 +911,7 @@ export function buildLaunchArgs(profileDir, cdpPort, url, { invarLib = "", platf
     `--user-data-dir=${profileDir}`,
     `--remote-debugging-port=${cdpPort}`,
     "--no-first-run",
+    "--zan-no-onboarding",
     "--no-default-browser-check",
     "--disable-default-apps",
     "--no-proxy-server",

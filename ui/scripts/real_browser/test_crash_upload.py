@@ -402,6 +402,7 @@ def _run_crash_case(
             str(binary),
             f"--user-data-dir={profile}",
             "--no-first-run",
+            "--zan-no-onboarding",
             "--no-default-browser-check",
             "--disable-background-networking",
             "--disable-zan-shell",
