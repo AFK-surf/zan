@@ -1,5 +1,5 @@
 diff --git a/gpu/command_buffer/service/BUILD.gn b/gpu/command_buffer/service/BUILD.gn
-index 914181b4660889b78807663b27e4c2a2149be393..d79fa8469a3fb8b8f95efdfd955c01476ad4ffab 100644
+index 914181b4660889b78807663b27e4c2a2149be393..a10105b7a83213ed441b99bbd118b29d11607c18 100644
 --- a/gpu/command_buffer/service/BUILD.gn
 +++ b/gpu/command_buffer/service/BUILD.gn
 @@ -537,6 +537,11 @@ target(link_target_type, "gles2_sources") {
@@ -14,46 +14,70 @@ index 914181b4660889b78807663b27e4c2a2149be393..d79fa8469a3fb8b8f95efdfd955c0147
        frameworks += [
          "Cocoa.framework",
          "OpenGL.framework",
+@@ -637,6 +642,8 @@ target(link_target_type, "gles2_sources") {
+       "shared_image/d3d_access_object.h",
+       "shared_image/d3d_image_backing.cc",
+       "shared_image/d3d_image_backing.h",
++      "shared_image/zan/zan_d3d11.cc",
++      "shared_image/zan/zan_d3d11.h",
+       "shared_image/d3d_image_backing_factory.cc",
+       "shared_image/d3d_image_backing_factory.h",
+       "shared_image/d3d_image_representation.cc",
 diff --git a/gpu/command_buffer/service/shared_image/compound_image_backing.h b/gpu/command_buffer/service/shared_image/compound_image_backing.h
-index 4e4db7c804a1b8073db99784816b645592a2326c..f266c4bc03c8adf48aad6250b1814c8204d349e2 100644
+index 4e4db7c804a1b8073db99784816b645592a2326c..35ce81b131b0c2148d68054eeb6e45949a12dbac 100644
 --- a/gpu/command_buffer/service/shared_image/compound_image_backing.h
 +++ b/gpu/command_buffer/service/shared_image/compound_image_backing.h
-@@ -302,6 +302,7 @@ class GPU_GLES2_EXPORT CompoundImageBacking
+@@ -302,6 +302,8 @@ class GPU_GLES2_EXPORT CompoundImageBacking
  #endif
  
   private:
 +  friend class ZanMetalWrite;
++  friend class ZanD3D11Write;
    friend class CompoundImageBackingTest;
    friend class D3DImageBackingFactoryTest;
    friend class gles2::GLES2DecoderPassthroughCompoundImageTest;
+diff --git a/gpu/command_buffer/service/shared_image/d3d_image_backing.h b/gpu/command_buffer/service/shared_image/d3d_image_backing.h
+index 057d433473a30b5ceae64af8452561abded82578..ca5eb20d8adb2fba93b2f0a7a2c0dbef4fcecb98 100644
+--- a/gpu/command_buffer/service/shared_image/d3d_image_backing.h
++++ b/gpu/command_buffer/service/shared_image/d3d_image_backing.h
+@@ -54,6 +54,7 @@ class GPU_GLES2_EXPORT D3DImageBacking final
+     : public ClearTrackingSharedImageBacking {
+  public:
+   friend class D3D11ImageSameAdapterCopyStrategy;
++  friend class ZanD3D11Write;
+   // Create a backing wrapping given D3D11 texture, optionally with a shared
+   // handle and keyed mutex state. Array slice is used to specify index in
+   // texture array used by video decoder.
 diff --git a/gpu/command_buffer/service/shared_image/iosurface_image_backing.h b/gpu/command_buffer/service/shared_image/iosurface_image_backing.h
 index 0af1230fbdc13f1b756f7bec6b8c44a27a44d423..a8dce430d39fa1e431eb833ccd0a47aa10f39ef3 100644
 --- a/gpu/command_buffer/service/shared_image/iosurface_image_backing.h
 +++ b/gpu/command_buffer/service/shared_image/iosurface_image_backing.h
-@@ -167,6 +167,7 @@
+@@ -167,6 +167,7 @@ class GPU_GLES2_EXPORT IOSurfaceImageBacking
    void EndAccessWebNN();
-
+ 
   private:
 +  friend class ZanMetalWrite;
    class GLTextureIRepresentation;
    class DawnRepresentation;
    class SkiaGraphiteDawnMetalRepresentation;
 diff --git a/gpu/command_buffer/service/shared_image/shared_image_factory.cc b/gpu/command_buffer/service/shared_image/shared_image_factory.cc
-index ad951aa9fb1fcdc16a873806a39127c2bc50a062..42f08d580433e16e4f57921fc7e798d783c355f2 100644
+index ad951aa9fb1fcdc16a873806a39127c2bc50a062..82d881bf60ae0fb87bb3b84b8c66360071f4b50a 100644
 --- a/gpu/command_buffer/service/shared_image/shared_image_factory.cc
 +++ b/gpu/command_buffer/service/shared_image/shared_image_factory.cc
-@@ -107,6 +107,10 @@
+@@ -107,6 +107,12 @@
  
  #include "base/feature_list.h"
  
 +#if BUILDFLAG(IS_MAC)
 +#include "gpu/command_buffer/service/shared_image/zan/zan_metal.h"
++#elif BUILDFLAG(IS_WIN)
++#include "gpu/command_buffer/service/shared_image/zan/zan_d3d11.h"
 +#endif
 +
  namespace gpu {
  
  SharedImageFactoryRef::SharedImageFactoryRef(SharedImageFactory* factory)
-@@ -1083,4 +1087,14 @@ SharedImageRepresentationFactory::ProduceVulkan(
+@@ -1083,4 +1089,22 @@ SharedImageRepresentationFactory::ProduceVulkan(
  }
  #endif
  
@@ -65,50 +89,65 @@ index ad951aa9fb1fcdc16a873806a39127c2bc50a062..42f08d580433e16e4f57921fc7e798d7
 +  return shared_image_manager_->ProduceZanMetal(mailbox,
 +                                                 memory_type_tracker_.get());
 +}
++#elif BUILDFLAG(IS_WIN)
++std::unique_ptr<ZanD3D11Write> SharedImageFactory::ProduceZanD3D11(
++    const Mailbox& mailbox) {
++  if (!HasSharedImage(mailbox))
++    return nullptr;
++  return shared_image_manager_->ProduceZanD3D11(mailbox,
++                                                 memory_type_tracker_.get());
++}
 +#endif
 +
  }  // namespace gpu
 diff --git a/gpu/command_buffer/service/shared_image/shared_image_factory.h b/gpu/command_buffer/service/shared_image/shared_image_factory.h
-index 859582f36a3f5eb1e9e43fad209ce1ecabe874f7..21044250f3deb5ddd42af062f06a5dac419ebbb3 100644
+index 859582f36a3f5eb1e9e43fad209ce1ecabe874f7..c293d35f1de0daf18cafb5d899ec556d04b7ef94 100644
 --- a/gpu/command_buffer/service/shared_image/shared_image_factory.h
 +++ b/gpu/command_buffer/service/shared_image/shared_image_factory.h
-@@ -34,6 +34,9 @@
+@@ -34,6 +34,11 @@
  #include "ui/gl/gl_bindings.h"
-
+ 
  namespace gpu {
 +#if BUILDFLAG(IS_MAC)
 +class ZanMetalWrite;
++#elif BUILDFLAG(IS_WIN)
++class ZanD3D11Write;
 +#endif
  class MemoryTracker;
  class SharedContextState;
  class SharedImageBackingFactory;
-@@ -174,6 +177,10 @@
-
+@@ -174,6 +179,13 @@ class GPU_GLES2_EXPORT SharedImageFactory {
+ 
    gpu::SharedImageCapabilities MakeCapabilities();
-
+ 
 +#if BUILDFLAG(IS_MAC)
 +  std::unique_ptr<ZanMetalWrite> ProduceZanMetal(
 +      const Mailbox& mailbox);
++#elif BUILDFLAG(IS_WIN)
++  std::unique_ptr<ZanD3D11Write> ProduceZanD3D11(
++      const Mailbox& mailbox);
 +#endif
    bool HasSharedImage(const Mailbox& mailbox) const;
-
+ 
    SharedContextState* shared_context_state() { return context_state_.get(); }
 diff --git a/gpu/command_buffer/service/shared_image/shared_image_manager.cc b/gpu/command_buffer/service/shared_image/shared_image_manager.cc
-index c0a26a4382e0381dfefc6534fcf69df41b1672b5..46542a5e07decab3ba3521f64f1f24fa15278ca4 100644
+index c0a26a4382e0381dfefc6534fcf69df41b1672b5..c9e4400b9361ed287bc0854103ae858683da8b38 100644
 --- a/gpu/command_buffer/service/shared_image/shared_image_manager.cc
 +++ b/gpu/command_buffer/service/shared_image/shared_image_manager.cc
-@@ -52,6 +52,10 @@
+@@ -52,6 +52,12 @@
  #define CALLED_ON_VALID_THREAD()
  #endif
  
 +#if BUILDFLAG(IS_MAC)
 +#include "gpu/command_buffer/service/shared_image/zan/zan_metal.h"
++#elif BUILDFLAG(IS_WIN)
++#include "gpu/command_buffer/service/shared_image/zan/zan_d3d11.h"
 +#endif
 +
  namespace gpu {
  
  namespace {
-@@ -688,4 +692,24 @@ bool SharedImageManager::SupportsP010TextureSampling() {
+@@ -688,4 +694,42 @@ bool SharedImageManager::SupportsP010TextureSampling() {
  #endif
  }
  
@@ -130,43 +169,66 @@ index c0a26a4382e0381dfefc6534fcf69df41b1672b5..46542a5e07decab3ba3521f64f1f24fa
 +  }
 +  return std::make_unique<ZanMetalWrite>(this, backing, tracker);
 +}
++#elif BUILDFLAG(IS_WIN)
++std::unique_ptr<ZanD3D11Write> SharedImageManager::ProduceZanD3D11(
++    const Mailbox& mailbox, MemoryTypeTracker* tracker) {
++  CALLED_ON_VALID_THREAD();
++  AutoLock autolock(this);
++  auto* backing = GetBacking(mailbox);
++  if (!backing || backing->array_layers() != 1 ||
++      (backing->GetType() != SharedImageBackingType::kCompound &&
++       backing->GetType() != SharedImageBackingType::kD3D) ||
++      backing->format() != viz::SinglePlaneFormat::kBGRA_8888 ||
++      backing->alpha_type() != kPremul_SkAlphaType ||
++      backing->surface_origin() != kTopLeft_GrSurfaceOrigin ||
++      backing->usage() != (SHARED_IMAGE_USAGE_DISPLAY_READ |
++                           SHARED_IMAGE_USAGE_WEBGPU_WRITE)) {
++    return nullptr;
++  }
++  return std::make_unique<ZanD3D11Write>(this, backing, tracker);
++}
 +#endif
 +
  }  // namespace gpu
 diff --git a/gpu/command_buffer/service/shared_image/shared_image_manager.h b/gpu/command_buffer/service/shared_image/shared_image_manager.h
-index 17611bd0216da18d5d962a0afab24dcf1a561d41..67dc1f7edd418bcb614b054e268a34e931ff93b3 100644
+index 17611bd0216da18d5d962a0afab24dcf1a561d41..50e75e39328f831f5e0ab1635520c226b733901c 100644
 --- a/gpu/command_buffer/service/shared_image/shared_image_manager.h
 +++ b/gpu/command_buffer/service/shared_image/shared_image_manager.h
-@@ -27,6 +27,9 @@
+@@ -27,6 +27,11 @@ class D3DSharedFence;
  #endif
-
+ 
  namespace gpu {
 +#if BUILDFLAG(IS_MAC)
 +class ZanMetalWrite;
++#elif BUILDFLAG(IS_WIN)
++class ZanD3D11Write;
 +#endif
  class DXGISharedHandleManager;
  class SharedImageRepresentationFactoryRef;
  class VulkanContextProvider;
-@@ -111,6 +114,10 @@
+@@ -111,6 +116,13 @@ class GPU_GLES2_EXPORT SharedImageManager
    std::unique_ptr<WebNNTensorRepresentation> ProduceWebNNTensor(
        const Mailbox& mailbox,
        MemoryTypeTracker* ref);
 +#if BUILDFLAG(IS_MAC)
 +  std::unique_ptr<ZanMetalWrite> ProduceZanMetal(
 +      const Mailbox& mailbox, MemoryTypeTracker* tracker);
++#elif BUILDFLAG(IS_WIN)
++  std::unique_ptr<ZanD3D11Write> ProduceZanD3D11(
++      const Mailbox& mailbox, MemoryTypeTracker* tracker);
 +#endif
    std::unique_ptr<OverlayImageRepresentation> ProduceOverlay(
        const Mailbox& mailbox,
        MemoryTypeTracker* ref);
 diff --git a/gpu/ipc/client/gpu_channel_host.cc b/gpu/ipc/client/gpu_channel_host.cc
-index d7aa39d0f378960b35ad795df960bb4a8c632939..06938ef793addcb098c7e117fffd2d4ce288f041 100644
+index d7aa39d0f378960b35ad795df960bb4a8c632939..336231f3c06cccb1556d00d57821ec1d6b8e0a55 100644
 --- a/gpu/ipc/client/gpu_channel_host.cc
 +++ b/gpu/ipc/client/gpu_channel_host.cc
-@@ -576,4 +576,13 @@
+@@ -576,4 +576,13 @@ void GpuChannelHost::RemoveObserver(GpuChannelLostObserver* obs) {
    connection_tracker_->RemoveObserver(obs);
  }
-
-+#if BUILDFLAG(IS_MAC)
+ 
++#if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)
 +SyncToken GpuChannelHost::SubmitZanFrame(
 +    mojom::ZanFramePtr frame,
 +    std::vector<SyncToken> dependencies) {
@@ -177,14 +239,14 @@ index d7aa39d0f378960b35ad795df960bb4a8c632939..06938ef793addcb098c7e117fffd2d4c
 +
  }  // namespace gpu
 diff --git a/gpu/ipc/client/gpu_channel_host.h b/gpu/ipc/client/gpu_channel_host.h
-index 765a62dafd27b26680ad2532944f73743afe94ea..c051884440e1a986f3ab6202113d04c4189b2ffa 100644
+index 765a62dafd27b26680ad2532944f73743afe94ea..b7049dbe217d6c8108783f7df9b8707e6266053e 100644
 --- a/gpu/ipc/client/gpu_channel_host.h
 +++ b/gpu/ipc/client/gpu_channel_host.h
-@@ -175,6 +175,12 @@
+@@ -175,6 +175,12 @@ class GPU_IPC_CLIENT_EXPORT GpuChannelHost
                                    std::vector<SyncToken> sync_token_fences,
                                    uint64_t release_count);
-
-+#if BUILDFLAG(IS_MAC)
+ 
++#if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)
 +  // Only a successful draw reply authorizes sampling. The token orders IPC.
 +  SyncToken SubmitZanFrame(mojom::ZanFramePtr frame,
 +                           std::vector<SyncToken> dependencies);
@@ -194,14 +256,14 @@ index 765a62dafd27b26680ad2532944f73743afe94ea..c051884440e1a986f3ab6202113d04c4
    // been flushed. Pass UINT32_MAX to force all pending deferred messages to be
    // flushed.
 diff --git a/gpu/ipc/client/shared_image_interface_proxy.cc b/gpu/ipc/client/shared_image_interface_proxy.cc
-index f5aa1222c4550706d4a1cb738784e95bce23f1f5..ba6e0bf34058fd5236abddab4e5854f388cbb9ce 100644
+index f5aa1222c4550706d4a1cb738784e95bce23f1f5..e836cd3cea3ff0dd52c62912486e4ffde38e3eac 100644
 --- a/gpu/ipc/client/shared_image_interface_proxy.cc
 +++ b/gpu/ipc/client/shared_image_interface_proxy.cc
 @@ -670,4 +670,21 @@ SharedImageInterfaceProxy::SharedImageRefData&
  SharedImageInterfaceProxy::SharedImageRefData::operator=(SharedImageRefData&&) =
      default;
  
-+#if BUILDFLAG(IS_MAC)
++#if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)
 +SyncToken SharedImageInterfaceProxy::SubmitZanFrame(
 +    mojom::ZanFramePtr frame,
 +    std::vector<SyncToken> dependencies) {
@@ -220,25 +282,25 @@ index f5aa1222c4550706d4a1cb738784e95bce23f1f5..ba6e0bf34058fd5236abddab4e5854f3
 +
  }  // namespace gpu
 diff --git a/gpu/ipc/client/shared_image_interface_proxy.h b/gpu/ipc/client/shared_image_interface_proxy.h
-index e9d2b42e5e84a920c122dd762b972c105a4faa73..3cfbf37d02698c988dc80f23ad9b1a34cf71fd85 100644
+index e9d2b42e5e84a920c122dd762b972c105a4faa73..8ee6cbd68e2e486cd1414c8843d72d8e3ad409c4 100644
 --- a/gpu/ipc/client/shared_image_interface_proxy.h
 +++ b/gpu/ipc/client/shared_image_interface_proxy.h
-@@ -19,6 +19,10 @@
- #include "gpu/ipc/common/gpu_memory_buffer_handle_info.h"
+@@ -20,6 +20,10 @@
  #include "third_party/abseil-cpp/absl/container/flat_hash_map.h"
  #include "third_party/abseil-cpp/absl/container/flat_hash_set.h"
-+
-+#if BUILDFLAG(IS_MAC)
+ 
++#if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)
 +#include "gpu/ipc/common/gpu_channel.mojom-forward.h"
 +#endif
-
++
  #if BUILDFLAG(IS_WIN)
  namespace gfx {
-@@ -106,6 +110,11 @@
+ class D3DSharedFence;
+@@ -106,6 +110,11 @@ class SharedImageInterfaceProxy {
    void SignalSyncToken(std::vector<SyncToken> sync_tokens,
                         base::OnceClosure callback);
-
-+#if BUILDFLAG(IS_MAC)
+ 
++#if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)
 +  SyncToken SubmitZanFrame(mojom::ZanFramePtr frame,
 +                           std::vector<SyncToken> dependencies);
 +#endif
@@ -247,28 +309,38 @@ index e9d2b42e5e84a920c122dd762b972c105a4faa73..3cfbf37d02698c988dc80f23ad9b1a34
    SyncToken GenUnverifiedSyncToken();
    void VerifySyncToken(SyncToken& sync_token);
 diff --git a/gpu/ipc/common/BUILD.gn b/gpu/ipc/common/BUILD.gn
-index a9652ee40a878f1dda388e112c17cd12cde6bedc..561a896edd3b750fa55986d856be88097663bfd3 100644
+index a9652ee40a878f1dda388e112c17cd12cde6bedc..e612518aa7839f3aed8d678b8d2cf8b768eafa6c 100644
 --- a/gpu/ipc/common/BUILD.gn
 +++ b/gpu/ipc/common/BUILD.gn
 @@ -54,6 +54,9 @@ source_set("ipc_common_sources") {
      "gpu_watchdog_timeout.h",
      "result_codes.h",
    ]
-+  if (is_mac) {
++  if (is_mac || is_win) {
 +    sources += [ "zan/zan_shared_image.h" ]
 +  }
  
    if (is_win) {
      sources += [
+@@ -146,6 +149,9 @@ mojom("gpu_channel_mojom") {
+   visibility = [ ":ipc_common_sources" ]
+ 
+   sources = [ "gpu_channel.mojom" ]
++  if (is_mac || is_win) {
++    enabled_features = [ "zan_remote_gpu" ]
++  }
+ 
+   public_deps = [
+     ":shared_image_pool_client_interface",
 diff --git a/gpu/ipc/common/gpu_channel.mojom b/gpu/ipc/common/gpu_channel.mojom
-index f826d21e53b54bc74e038890258b71155dd22d1c..b0a59b5a0bf358c1cb9c62ed47dbd50103370538 100644
+index f826d21e53b54bc74e038890258b71155dd22d1c..18be16bd27fa228f65e92f719311e7b897135848 100644
 --- a/gpu/ipc/common/gpu_channel.mojom
 +++ b/gpu/ipc/common/gpu_channel.mojom
-@@ -365,6 +365,32 @@
+@@ -365,6 +365,32 @@ union DeferredCommandBufferRequestParams {
    int32 destroy_transfer_buffer;
  };
-
-+[EnableIf=is_mac]
+ 
++[EnableIf=zan_remote_gpu]
 +interface ZanFrameClient {
 +  // Completion only. Never a presentation receipt. `report`: what the
 +  // device's shader, layer, mesh and 3D operations came to since the last
@@ -276,10 +348,10 @@ index f826d21e53b54bc74e038890258b71155dd22d1c..b0a59b5a0bf358c1cb9c62ed47dbd501
 +  Done(bool success, bool settling, array<uint8>? report);
 +};
 +
-+[EnableIf=is_mac]
++[EnableIf=zan_remote_gpu]
 +enum ZanFrameAction { kDraw, kRelease, kUnbind };
 +
-+[EnableIf=is_mac]
++[EnableIf=zan_remote_gpu]
 +struct ZanFrame {
 +  // Draw uses one immutable wire packet (8 MiB maximum). Release carries
 +  // the same mailbox and lease after consumer release, or for cancellation.
@@ -297,20 +369,31 @@ index f826d21e53b54bc74e038890258b71155dd22d1c..b0a59b5a0bf358c1cb9c62ed47dbd501
  // Details of a batched request pertaining to shared image management.
  union DeferredSharedImageRequest {
    // Sent by clients to record a point in the sequence of pending deferred
-@@ -412,6 +438,8 @@
-
+@@ -412,6 +438,8 @@ union DeferredSharedImageRequest {
+ 
    // See DestroySharedImagePoolParams.
    DestroySharedImagePoolParams destroy_shared_image_pool;
-+  [EnableIf=is_mac]
++  [EnableIf=zan_remote_gpu]
 +  ZanFrame zan_frame;
  };
-
+ 
  // Asynchronously synchronize the put and get offsets of both processes.
 diff --git a/gpu/ipc/service/BUILD.gn b/gpu/ipc/service/BUILD.gn
-index 86a6d2345caae8300b7494bc02e226d4bd6dbd0b..25992fb5b1597e7ab09e3d186a22ba0684bc2553 100644
+index 86a6d2345caae8300b7494bc02e226d4bd6dbd0b..280ce040d683661592f6a31214ffba0d1d222116 100644
 --- a/gpu/ipc/service/BUILD.gn
 +++ b/gpu/ipc/service/BUILD.gn
-@@ -123,7 +123,13 @@ component("service") {
+@@ -99,6 +99,10 @@ component("service") {
+       "gpu_init_win.cc",
+       "gpu_init_win.h",
+       "image_transport_surface_win.cc",
++      "zan/zan_gpu_api.h",
++      "zan/zan_gpu_service.h",
++      "zan/zan_gpu_service_win.cc",
++      "zan/zan_submissions.h",
+     ]
+     if (skia_use_dawn) {
+       sources += [
+@@ -123,7 +127,13 @@ component("service") {
      ]
      deps += [ "//ui/accelerated_widget_mac" ]
      if (is_mac) {
@@ -325,7 +408,7 @@ index 86a6d2345caae8300b7494bc02e226d4bd6dbd0b..25992fb5b1597e7ab09e3d186a22ba06
        deps += [
          "//ui/display",
          "//ui/display/types",
-@@ -132,6 +138,7 @@ component("service") {
+@@ -132,6 +142,7 @@ component("service") {
        frameworks = [
          "CoreGraphics.framework",
          "IOSurface.framework",
@@ -333,15 +416,37 @@ index 86a6d2345caae8300b7494bc02e226d4bd6dbd0b..25992fb5b1597e7ab09e3d186a22ba06
          "OpenGL.framework",
          "QuartzCore.framework",
        ]
+diff --git a/gpu/ipc/service/gpu_init.cc b/gpu/ipc/service/gpu_init.cc
+index 1c728a460bb075d2f6b76db85c208c90db5fb4a8..c5248a306392c2aa23a42e3c745ce08406ea0651 100644
+--- a/gpu/ipc/service/gpu_init.cc
++++ b/gpu/ipc/service/gpu_init.cc
+@@ -69,6 +69,7 @@
+ 
+ #if BUILDFLAG(IS_WIN)
+ #include "gpu/config/gpu_driver_bug_workarounds.h"
++#include "gpu/ipc/service/zan/zan_gpu_service.h"
+ #include "services/on_device_model/ml_internal_buildflags.h"
+ #include "ui/gl/dc_surface_solid_color_pool.h"
+ #include "ui/gl/direct_composition_support.h"
+@@ -968,6 +969,9 @@
+     watchdog_init.SetGpuWatchdogPtr(watchdog_thread_.get());
+   }
+ 
++#if BUILDFLAG(IS_WIN)
++  ZanGpuService::PreloadWindowsDll();
++#endif
+   if (!gpu_info_.sandboxed && !attempted_startsandbox) {
+     gpu_info_.sandboxed = sandbox_helper_->EnsureSandboxInitialized(
+         watchdog_thread_.get(), &gpu_info_, gpu_preferences_);
 diff --git a/gpu/ipc/service/shared_image_stub.cc b/gpu/ipc/service/shared_image_stub.cc
-index abb260f63ca9d2014e68d7c7f0354204bc435a27..2e27ed6d0258a7ed63df958ea0b2c98e14e717ad 100644
+index abb260f63ca9d2014e68d7c7f0354204bc435a27..3063a1bec237d935a701d459dca9f5f69c8391d6 100644
 --- a/gpu/ipc/service/shared_image_stub.cc
 +++ b/gpu/ipc/service/shared_image_stub.cc
 @@ -36,6 +36,13 @@
  #include "ui/gfx/win/d3d_shared_fence.h"
  #endif
  
-+#if BUILDFLAG(IS_MAC)
++#if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)
 +#include "gpu/ipc/common/zan/zan_shared_image.h"
 +#include "gpu/ipc/service/zan/zan_gpu_api.h"
 +#include "gpu/ipc/service/zan/zan_gpu_service.h"
@@ -355,7 +460,7 @@ index abb260f63ca9d2014e68d7c7f0354204bc435a27..2e27ed6d0258a7ed63df958ea0b2c98e
  }
  
  SharedImageStub::~SharedImageStub() {
-+#if BUILDFLAG(IS_MAC)
++#if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)
 +  zan_.reset();
 +#endif
    channel_->scheduler()->DestroySequence(sequence_);
@@ -365,7 +470,7 @@ index abb260f63ca9d2014e68d7c7f0354204bc435a27..2e27ed6d0258a7ed63df958ea0b2c98e
            std::move(request->get_create_shared_image_pool()));
        break;
  
-+#if BUILDFLAG(IS_MAC)
++#if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)
 +    case mojom::DeferredSharedImageRequest::Tag::kZanFrame: {
 +      if (!ZanAllowed(channel_->client_type())) {
 +        OnError();
@@ -389,7 +494,7 @@ index abb260f63ca9d2014e68d7c7f0354204bc435a27..2e27ed6d0258a7ed63df958ea0b2c98e
      OnError();
      return;
    }
-+#if BUILDFLAG(IS_MAC)
++#if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)
 +  if (params->si_info->debug_label == kZanUISharedImage && context_state_ &&
 +      ZanAllowed(channel_->client_type())) {
 +    if (!zan_)
@@ -404,7 +509,7 @@ index abb260f63ca9d2014e68d7c7f0354204bc435a27..2e27ed6d0258a7ed63df958ea0b2c98e
  }
  
  void SharedImageStub::OnDestroySharedImage(const Mailbox& mailbox) {
-+#if BUILDFLAG(IS_MAC)
++#if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)
 +  if (zan_)
 +    zan_->Forget(mailbox);
 +#endif
@@ -412,30 +517,26 @@ index abb260f63ca9d2014e68d7c7f0354204bc435a27..2e27ed6d0258a7ed63df958ea0b2c98e
    bool needs_gl =
        HasGLES2ReadOrWriteUsage(factory_->GetUsageForMailbox(mailbox));
 diff --git a/gpu/ipc/service/shared_image_stub.h b/gpu/ipc/service/shared_image_stub.h
-index 49662ddc69aa0bdff7db0f53d5759ec35b2b0cb9..5be1e42d36f51a34b7b80f2d9abbb62aa8f37bc4 100644
+index 49662ddc69aa0bdff7db0f53d5759ec35b2b0cb9..e3e98b7690be790d42f9c56c4be1c711b70d6a82 100644
 --- a/gpu/ipc/service/shared_image_stub.h
 +++ b/gpu/ipc/service/shared_image_stub.h
-@@ -29,8 +29,11 @@ class D3DSharedFence;
- struct GpuFenceHandle;
+@@ -30,6 +30,9 @@ struct GpuFenceHandle;
  }  // namespace gfx
  
  namespace gpu {
-+#if BUILDFLAG(IS_MAC)
++#if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)
 +class ZanGpuService;
 +#endif
  class SharedContextState;
  struct Mailbox;
  class GpuChannel;
- class GpuChannelSharedImageInterface;
-@@ -154,8 +157,11 @@ class GPU_IPC_SERVICE_EXPORT SharedImageStub {
-       gpu_channel_shared_image_interface_;
+@@ -155,6 +158,9 @@ class GPU_IPC_SERVICE_EXPORT SharedImageStub {
    const SequenceId sequence_;
    scoped_refptr<SharedContextState> context_state_;
    std::unique_ptr<SharedImageFactory> factory_;
-+#if BUILDFLAG(IS_MAC)
++#if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)
 +  std::unique_ptr<ZanGpuService> zan_;
 +#endif
  
    scoped_refptr<MemoryTracker> memory_tracker_;
  
-   // Holds shared memory used in initial data uploads.
