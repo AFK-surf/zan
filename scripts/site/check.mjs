@@ -5,6 +5,7 @@ import fs from "node:fs";
 import path from "node:path";
 
 import { BEGIN, END, cut, fragment } from "./render-downloads.mjs";
+import { extractChangelogReleases } from "./should-deploy.mjs";
 
 // (the pages are read as a browser's document tree: html-dom.mjs, on a pinned HTML5 parser)
 let elements, srcsetUrls;
@@ -101,7 +102,7 @@ if (errors.length === 0) {
   }
 
   // The changelog page is written by hand: it must list the releases of CHANGELOG.md, in the same order.
-  const released = [...fs.readFileSync(path.join(siteRoot, "..", "CHANGELOG.md"), "utf8").matchAll(/^## \[(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)\]/gm)].map((m) => m[1]);
+  const released = extractChangelogReleases(fs.readFileSync(path.join(siteRoot, "..", "CHANGELOG.md"), "utf8"));
   const onPage = elements(read("changelog/index.html"), "article")
     .filter((a) => (a.get("class") || "").split(/[ \t\n\f\r]+/).includes("cl-entry"))
     .map((a) => (/^v(.+)$/.exec(a.get("id") || "") || [])[1]);

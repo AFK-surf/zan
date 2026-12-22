@@ -15,6 +15,12 @@ on:
       - "scripts/site/**"
       - ".github/workflows/pages.yml"
   workflow_dispatch:
+    inputs:
+      force_deploy:
+        description: 'Emergency override: deploy even when CHANGELOG.md is ahead of site/public/downloads.json'
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -48,8 +54,8 @@ jobs:
       - name: Static checks
         run: node scripts/site/check.mjs site/public
 
-      - name: R2 proxy unit tests
-        run: node --test site/test/r2-proxy.test.mjs scripts/site/html-dom.test.mjs scripts/site/check.test.mjs
+      - name: Site & R2 proxy unit tests
+        run: node --test site/test/r2-proxy.test.mjs scripts/site/html-dom.test.mjs scripts/site/check.test.mjs scripts/site/should-deploy.test.mjs
 
       # The Cloudflare credentials are given to the three steps that deploy and to no other: the checks and tests
       # above run code of the pull request. This step is told only whether they are set.
@@ -57,17 +63,44 @@ jobs:
         id: gate
         env:
           CLOUDFLARE_SET: ${{ secrets.CLOUDFLARE_API_TOKEN != '' && secrets.CLOUDFLARE_ACCOUNT_ID != '' }}
+          FORCE_DEPLOY: ${{ github.event_name == 'workflow_dispatch' && inputs.force_deploy == true }}
+        shell: bash
         run: |
+          set -euo pipefail
+          gate_args=(--changelog CHANGELOG.md --downloads site/public/downloads.json)
+          if [[ "${FORCE_DEPLOY}" == "true" ]]; then
+            gate_args+=(--force-deploy)
+          fi
+
+          gate_out="$(mktemp)"
+          trap 'rm -f "${gate_out}"' EXIT
+          node scripts/site/should-deploy.mjs "${gate_args[@]}" --github-output "${gate_out}"
+
+          gate_deploy="$(awk -F= '$1 == "deploy" { print substr($0, index($0, "=") + 1) }' "${gate_out}")"
+          gate_reason="$(awk -F= '$1 == "reason" { print substr($0, index($0, "=") + 1) }' "${gate_out}")"
+
           if [[ "${GITHUB_EVENT_NAME}" == "pull_request" ]]; then
             echo "deploy=false" >> "$GITHUB_OUTPUT"
-            echo "Pull request: static checks only." >> "$GITHUB_STEP_SUMMARY"
-          elif [[ "${CLOUDFLARE_SET}" != "true" ]]; then
+            echo "Pull request: static checks only (${gate_reason})." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          if [[ "${gate_deploy}" != "true" ]]; then
+            echo "deploy=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::${gate_reason}"
+            echo "${gate_reason}" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          if [[ "${CLOUDFLARE_SET}" != "true" ]]; then
             echo "deploy=false" >> "$GITHUB_OUTPUT"
             echo "::notice::CLOUDFLARE_API_TOKEN / CLOUDFLARE_ACCOUNT_ID not set; skipping the Cloudflare Pages deploy."
             echo "Cloudflare secrets not configured: deploy skipped, static checks passed." >> "$GITHUB_STEP_SUMMARY"
-          else
-            echo "deploy=true" >> "$GITHUB_OUTPUT"
+            exit 0
           fi
+
+          echo "deploy=true" >> "$GITHUB_OUTPUT"
+          echo "${gate_reason}" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Ensure R2 releases bucket exists
         if: steps.gate.outputs.deploy == 'true'
