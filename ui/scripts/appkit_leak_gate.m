@@ -22,7 +22,14 @@
 //
 // One step up lifts one stretch and not the other two, so the smallest of three is untouched by it; a surface whose
 // smallest stretch is over ZAN_LEAK_LIMIT_KB is measured once more and fails only when it is over again. A failure
-// is six stretches in a row, each over the limit.
+// is six stretches in a row, each over the limit. In the default short form (no ZAN_LEAK_LONG, ZAN_LEAK_BOTH,
+// ZAN_LEAK_STRETCH or ZAN_LEAK_LIMIT_KB set), a surface that is over after those six 60-round stretches is confirmed
+// on the same warm window with one authoritative long form (400-round stretches, 3 KB/round) before failing: normal
+// short passes pay zero extra time, and a confirmation round clears only when BOTH the 3-stretch median AND the
+// 1200-round net slope are at most 3 KB/round (so a single reclamation drop in one 400-round stretch cannot hide a
+// steady leak across the other two; as with any finite-window slope gate, a leak smaller than the 3 KB/round threshold
+// or offset by larger reclamation drops across multiple stretches can still pass). Both short and `long_confirm`
+// readings (including `median_kb_per_round` and `net_kb_per_round`) are recorded in JSON.
 //
 // The limits are where the alarm is raised, not the size of leak the gate finds. A step down in one stretch hides,
 // in that stretch, a leak smaller than itself, and the smallest stretch is the one judged: a leak near the limit, or
@@ -60,6 +67,7 @@
 // surface does not attach or present a frame, 5 when the process's memory cannot be read.
 
 #include "zan_invar_abi.h"
+#include "appkit_leak_judge.h"
 #import <Cocoa/Cocoa.h>
 #import <QuartzCore/QuartzCore.h>
 #import <dlfcn.h>
@@ -70,7 +78,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-enum { SIDEBAR, OVERLAY, TOAST, KINDS, STRETCHES = 3 };
+enum { SIDEBAR, OVERLAY, TOAST, KINDS, STRETCHES = ZAN_LEAK_STRETCHES };
 static const char *const kind_names[KINDS] = {"sidebar", "overlay", "toast"};
 
 static void on_invoke(void *ctx, uint64_t req, const char *m, uint32_t n, const char *p, uint32_t l) {
@@ -102,7 +110,8 @@ static _Noreturn void die(int code, const char *fmt, ...) {
 static int selftest_kb, selftest_kind = KINDS, selftest_blind, readings;
 
 // The process's phys_footprint in KB, read before stretch 1 (`stretch` 0) or after stretch `stretch` of the first or
-// second measurement of a surface (with ZAN_LEAK_BOTH=1, the long form's are the third and fourth). A reading that fails ends the run: taken as 0 it made every slope 0, and a pass.
+// second measurement of a surface (with ZAN_LEAK_BOTH=1, or a default short-mode long confirmation, the long form's are
+// the third and fourth). A reading that fails ends the run: taken as 0 it made every slope 0, and a pass.
 static double footprint_kb(int kind, int measurement, int stretch) {
   task_vm_info_data_t info;
   mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
@@ -250,26 +259,31 @@ static double measure(NSWindow *win, int kind, NSString *snap, int stretch, int 
   return least;
 }
 
-// One form judged on a surface whose window has had its warm rounds: three stretches, three more when the smallest is
-// over `limit`; the surface's JSON member into `out` (and a FAIL line when it is over). Returns YES when it is over.
-static BOOL judge(NSWindow *win, int kind, NSString *snap, int stretch, double limit, int measurement, NSMutableString *out) {
-  double first[STRETCHES] = {0}, again[STRETCHES] = {0};
-  double least = measure(win, kind, snap, stretch, measurement, first);
-  // (over the limit: once more, and it fails only when it is over again)
-  BOOL retried = least > limit;
-  double least2 = retried ? measure(win, kind, snap, stretch, measurement + 1, again) : least;
-  BOOL over = least > limit && least2 > limit;
-  if (over) {
-    fprintf(stderr,
-            "FAIL: Leak gate: %s keeps at least %.1f KB a round once attached and detached, in every stretch "
-            "(%.1f %.1f %.1f, then %.1f %.1f %.1f; limit %.0f)\n",
-            kind_names[kind], least < least2 ? least : least2, first[0], first[1], first[2], again[0], again[1], again[2], limit);
-  }
-  [out appendFormat:@"%s\"%s\":{\"kb_per_round\":%.1f,\"stretches\":[%.1f,%.1f,%.1f]", out.length ? "," : "", kind_names[kind], least,
-                    first[0], first[1], first[2]];
-  if (retried) [out appendFormat:@",\"again\":[%.1f,%.1f,%.1f]", again[0], again[1], again[2]];
-  [out appendFormat:@",\"over\":%s}", over ? "true" : "false"];
-  return over;
+typedef struct {
+  NSWindow *__unsafe_unretained win;
+  int kind;
+  NSString *__unsafe_unretained snap;
+} MeasureCtx;
+
+static void measure_cb(void *ctx, int stretch, int measurement, double slopes[ZAN_LEAK_STRETCHES]) {
+  MeasureCtx *mc = (MeasureCtx *)ctx;
+  (void)measure(mc->win, mc->kind, mc->snap, stretch, measurement, slopes);
+}
+
+// One form judged on a surface whose window has had its warm rounds (delegates judgment, long confirmation,
+// and JSON/stderr formatting to `appkit_leak_judge.h`). Returns YES when the surface fails.
+static BOOL judge(NSWindow *win, int kind, NSString *snap, int stretch, double limit, int measurement,
+                  BOOL confirm_long, NSMutableString *out) {
+  MeasureCtx ctx = {win, kind, snap};
+  char json_storage[4096], msg_storage[4096];
+  ZanLeakStrBuf json_buf, msg_buf;
+  zan_leak_buf_init(&json_buf, json_storage, sizeof(json_storage));
+  zan_leak_buf_init(&msg_buf, msg_storage, sizeof(msg_storage));
+  bool over = zan_leak_judge_surface(measure_cb, &ctx, kind_names[kind], stretch, limit, measurement,
+                                     confirm_long ? true : false, out.length > 0, &json_buf, &msg_buf);
+  if (msg_buf.len > 0) fputs(msg_buf.data, stderr);
+  [out appendFormat:@"%s", json_buf.data];
+  return over ? YES : NO;
 }
 
 static const char *nonempty_env(const char *name) {
@@ -288,8 +302,11 @@ int main(int argc, const char **argv) {
       die(2, "ZAN_LEAK_BOTH=1 cannot be combined with ZAN_LEAK_LONG, ZAN_LEAK_STRETCH or ZAN_LEAK_LIMIT_KB");
     }
     int is_long = env_int("ZAN_LEAK_LONG", 0, 0, 1);
-    int warm = env_int("ZAN_LEAK_WARM", 100, 0, 100000), stretch = env_int("ZAN_LEAK_STRETCH", is_long ? 400 : 60, 1, 100000);
-    double limit = (double)env_int("ZAN_LEAK_LIMIT_KB", is_long ? 3 : 10, 1, 1000000);
+    BOOL confirm_long = zan_leak_should_confirm_long(is_long != 0, is_both != 0,
+                                                     nonempty_env("ZAN_LEAK_STRETCH") != NULL,
+                                                     nonempty_env("ZAN_LEAK_LIMIT_KB") != NULL) ? YES : NO;
+    int warm = env_int("ZAN_LEAK_WARM", 100, 0, 100000), stretch = env_int("ZAN_LEAK_STRETCH", is_long ? ZAN_LEAK_LONG_STRETCH : 60, 1, 100000);
+    double limit = (double)env_int("ZAN_LEAK_LIMIT_KB", is_long ? ZAN_LEAK_LONG_LIMIT_KB : 10, 1, 1000000);
     selftest_kb = env_int("ZAN_LEAK_SELFTEST_KB", 0, 0, 4096);
     selftest_blind = env_int("ZAN_LEAK_SELFTEST_BLIND", 0, 0, 1000000);
     selftest_kind = env_kind("ZAN_LEAK_SELFTEST_SURFACE");
@@ -323,8 +340,7 @@ int main(int argc, const char **argv) {
     vt = (ZanInvarHostVtable){sizeof(vt), 0, on_invoke, on_drag_rects, NULL};
 
     static const NSSize sizes[KINDS] = {{240, 200}, {320, 160}, {360, 64}};
-    // (with ZAN_LEAK_BOTH=1, `stretch` and `limit` are the short form's; the long form's are these)
-    enum { LONG_STRETCH = 400, LONG_LIMIT_KB = 3 };
+    // (with ZAN_LEAK_BOTH=1, `stretch` and `limit` are the short form's; the long form uses LONG_STRETCH / LONG_LIMIT_KB)
     NSMutableString *out = [NSMutableString string], *out_long = [NSMutableString string];
     BOOL ok = YES, ok_long = YES;
     for (int kind = 0; kind < KINDS; kind++) {
@@ -341,9 +357,9 @@ int main(int argc, const char **argv) {
       [win orderBack:nil];
       NSString *snap = snapshot(kind);
       for (int k = 0; k < warm; k++) one_round(win, kind, snap);
-      if (judge(win, kind, snap, stretch, limit, 1, out)) {
+      if (judge(win, kind, snap, stretch, limit, 1, confirm_long, out)) {
         ok = NO;
-      } else if (is_both && judge(win, kind, snap, LONG_STRETCH, LONG_LIMIT_KB, 3, out_long)) {
+      } else if (is_both && judge(win, kind, snap, ZAN_LEAK_LONG_STRETCH, ZAN_LEAK_LONG_LIMIT_KB, 3, NO, out_long)) {
         // (the long form on the same window, warm and settled: only for a surface the short form passed, so one
         // surface never has two FAIL lines)
         ok_long = NO;
@@ -353,8 +369,8 @@ int main(int argc, const char **argv) {
     printf("{\"ok\":%s,\"limit_kb_per_round\":%.0f,\"warm\":%d,\"stretch\":%d,%s}\n", ok ? "true" : "false", limit, warm, stretch,
            out.UTF8String);
     if (out_long.length) {
-      printf("{\"ok\":%s,\"limit_kb_per_round\":%d,\"warm\":%d,\"stretch\":%d,%s}\n", ok_long ? "true" : "false", LONG_LIMIT_KB,
-             warm, LONG_STRETCH, out_long.UTF8String);
+      printf("{\"ok\":%s,\"limit_kb_per_round\":%d,\"warm\":%d,\"stretch\":%d,%s}\n", ok_long ? "true" : "false", ZAN_LEAK_LONG_LIMIT_KB,
+             warm, ZAN_LEAK_LONG_STRETCH, out_long.UTF8String);
     }
     ok = ok && ok_long;
     return ok ? 0 : 80;

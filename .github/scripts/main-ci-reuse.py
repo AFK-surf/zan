@@ -22,6 +22,9 @@ GROUP_WRITERS = {
 }
 INPUTS = ("ui/deps.env", "installer/deps.env", "updater/pion/pion.toml", "updater/pion/pion.lock",
           "engine/VERSION", "engine-manifest.json", "engine/patches/manifest.json")
+GROUP_PUSH_INPUTS = {
+    "ui": ("ui/packages/shell_ui/pion.lock", "ui/packages/zan_shell/pion.lock"),
+}
 
 # Push reuse checks shared pins. Scheduled refreshes also compare each group's own
 # inputs, so unrelated commits do not invalidate every cache on main.
@@ -88,8 +91,15 @@ def reuse(head, schedule, groups, api, now):
                 continue
             if schedule:
                 covered = {g for g in covered if unchanged(base, head, GROUP_PATHS[g])}
-            elif not unchanged(base, head, INPUTS):
-                continue
+            else:
+                if not unchanged(base, head, INPUTS):
+                    continue
+                covered = {
+                    g for g in covered
+                    if g not in GROUP_PUSH_INPUTS or unchanged(base, head, GROUP_PUSH_INPUTS[g])
+                }
+                if not covered:
+                    continue
             print(f"Main cache run {run['id']} at {base} ({created}) covers {sorted(covered)}", file=sys.stderr)
             skip.update(covered)
     except (OSError, http.client.HTTPException, KeyError, TypeError, ValueError) as error:

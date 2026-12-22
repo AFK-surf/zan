@@ -449,7 +449,8 @@ assert_case "manual-full" workflow_dispatch "" "" "${HEAD}" true true true true 
 #     zan_invar_abi.h and ci.yml are in the cases above), false for their neighbours
 for LISTED in ui/packages/zan_shell/pion.toml ui/packages/zan_shell/pion.lock ui/packages/shell_ui/pion.toml \
   ui/packages/shell_ui/pion.lock ui/packages/zan_shell/src/entry.pion ui/packages/zan_shell/src/diagnostics.pion \
-  ui/packages/zan_shell/src/zan_invar_bridge.c ui/packages/frame_log/pion.toml ui/scripts/appkit_leak_gate.m; do
+  ui/packages/zan_shell/src/zan_invar_bridge.c ui/packages/frame_log/pion.toml ui/scripts/appkit_leak_gate.m \
+  ui/scripts/appkit_leak_judge.h; do
   HEAD="$(commit_paths "${LISTED}")"
   assert_case "pr-leak-long-${LISTED}" pull_request "${BASE_SHA}" "" "${HEAD}" false false true true true
   assert_case "push-main-leak-long-${LISTED}" push "" "${BASE_SHA}" "${HEAD}" false false true true true
@@ -1482,6 +1483,13 @@ if reuse["GROUP_PATHS"].keys() != reuse["GROUP_WRITERS"].keys():
     sys.exit("each cache group needs both writers and scheduled refresh inputs")
 if writers != set().union(*reuse["GROUP_WRITERS"].values()) or not text.startswith("name: " + reuse["WORKFLOW"] + "\n"):
     sys.exit("main-ci-reuse.py must track the workflow and all its cache-writing job names")
+reach_hash_calls = re.findall(r"zan-(?:macos|win)-reach-v1-[^\n]*hashFiles\(([^)]+)\)", text)
+if not reach_hash_calls:
+    sys.exit("ci.yml must define macOS/Windows reach cache hashFiles keys")
+reach_inputs = {p for call in reach_hash_calls for p in re.findall(r"'([^']+)'", call)}
+ui_push_inputs = set(reuse["INPUTS"]) | set(reuse["GROUP_PUSH_INPUTS"].get("ui", ()))
+if not reach_inputs <= ui_push_inputs:
+    sys.exit(f"main-ci-reuse.py UI push inputs missing reach cache key inputs: {sorted(reach_inputs - ui_push_inputs)}")
 for source in (text, read(".github/actions/setup-win-pion/action.yml")):
     for guard in re.findall(r"(?m)^ +if: (.+)\n +uses: actions/cache/save@", source):
         if not guard.startswith("github.ref == 'refs/heads/main' && steps."):
@@ -1974,6 +1982,10 @@ elif mode.startswith("schedule-"):
     wanted = set(filter(None, mode.split("-")[1:]))
     check(mode, wanted, event="schedule", recent=[run("push", 23)])
     check("expired " + mode, scheduled, event="schedule", recent=[run("push", 24)])
+elif mode.startswith("group-push-"):
+    group_name = mode.split(":", 1)[0][len("group-push-"):]
+    check(mode, {group_name})
+    check(mode + " without queue proof", full, mq=None, cli=True)
 else:
     check(mode, verified)
     check(mode + " without queue proof", full, mq=None, cli=True)
@@ -1999,6 +2011,9 @@ main_case "$(commit_paths ui/deps.env)" schedule-ui-installer-updater_win
 for input in ui/deps.env installer/deps.env updater/pion/pion.toml updater/pion/pion.lock engine/VERSION \
   engine-manifest.json engine/patches/manifest.json; do
   main_case "$(commit_paths .github/workflows/ci.yml "${input}")" "${input}"
+done
+for input in ui/packages/shell_ui/pion.lock ui/packages/zan_shell/pion.lock; do
+  main_case "$(commit_paths .github/workflows/ci.yml "${input}")" "group-push-ui:${input}"
 done
 # every check waited for before any failure is told (none left writing to WORK when it goes)
 MAIN_FAILED=0
