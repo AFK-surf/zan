@@ -1,0 +1,433 @@
+///| Sidebar hover tooltips (Direction C: Space-adaptive opaque cards with flat keycaps).
+///|
+///| Visual contract:
+///| - Fully opaque solid ground (never Liquid Glass, avoiding murky sampling over transparent
+///|   sidebar vibrancy/acrylic), 12pt corner radius (`SP_12`), no pointer arrow.
+///| - Color tokens derived from the active Space's accent color, solid sidebar ground, `is_paper`,
+///|   and `dark` mode, with deterministic WCAG contrast guardrails (`>= 7.0:1` title, `>= 4.5:1`
+///|   subtitle and keycap text) across all 9 monochrome presets, multi-stop gradients, and custom colors.
+///| - Flat keycaps (`min_width=18pt`, `height=18pt`, `radius=6pt`, 11pt Medium, no 3D bottom lip).
+///| - Tiered cold delays (`500ms` for action buttons / Favorites; `1500ms` for tab rows, split
+///|   halves, and folders) with `300ms` warm handoff and strict mutual exclusion with `SpaceTips`.
+
+import "dmath"
+import "headless"
+import "lg"
+import "proto"
+import "signals"
+import "ui"
+import "view"
+
+///| Cold-start hover delay (ms) for sidebar action buttons and Favorite tiles.
+pub let SIDEBAR_TIP_ACTION_DELAY_MS : Double = 500.0
+///| Cold-start hover delay (ms) for tab rows, split tab halves, and folder rows.
+pub let SIDEBAR_TIP_ROW_DELAY_MS : Double = 1500.0
+///| Warm handoff window (ms) after a tooltip closes during which moving to another trigger opens immediately.
+pub let SIDEBAR_TIP_WARM_MS : Double = 300.0
+///| Maximum tooltip card width (pt) before clamping to the sidebar's inner width (`window_w - seam - 16`).
+pub let SIDEBAR_TIP_MAX_W : Double = 264.0
+///| Flat keycap height and square minimum width (pt).
+pub let SIDEBAR_TIP_CAP_SIZE : Double = 18.0
+
+///| Resolved Direction C opaque color palette for a sidebar tooltip card.
+pub struct SidebarTipPalette {
+  pub card_bg : Int64
+  pub ink : Int64
+  pub ink2 : Int64
+  pub cap_bg : Int64
+  pub cap_ink : Int64
+  pub edge : Int64
+}
+
+///| Content specification for a single sidebar tooltip.
+pub struct SidebarTipSpec {
+  pub title : String
+  pub subtitle : String
+  pub caps : Array[String]
+}
+
+///| Ensures `fg` achieves at least `min_ratio` contrast on opaque `bg` by stepping its HSL lightness
+///| toward white (in dark mode) or black (in light mode) as a deterministic fallback guardrail.
+fn sidebar_tip_guard_contrast(fg : Int64, bg : Int64, dark : Bool, min_ratio : Double) -> Int64 {
+  let solid_fg = (fg & 0xFFFFFF00L) | 0xFFL
+  let solid_bg = (bg & 0xFFFFFF00L) | 0xFFL
+  if ui::contrast_ratio(solid_fg, solid_bg) >= min_ratio {
+    return solid_fg
+  }
+  let (h, s, l) = proto::space_theme_to_hsl(solid_fg)
+  let mut cur_l = l
+  let mut cand = solid_fg
+  let mut step = 0
+  while step < 50 && ui::contrast_ratio(cand, solid_bg) < min_ratio {
+    step += 1
+    if dark {
+      cur_l = dmath::min(1.0, cur_l + 0.02)
+    } else {
+      cur_l = dmath::max(0.0, cur_l - 0.02)
+    }
+    cand = proto::space_theme_hsl(h, s, cur_l)
+  }
+  if ui::contrast_ratio(cand, solid_bg) >= min_ratio {
+    return cand
+  }
+  if dark { 0xFFFFFFFFL } else { 0x000000FFL }
+}
+
+///| Computes the Direction C Space-adaptive opaque tooltip palette from active Space accent `accent`,
+///| solid sidebar ground `side`, `is_paper`, and `dark`, enforcing WCAG contrast guardrails
+///| (`ink >= 7.0:1`, `ink2 >= 4.5:1`, `cap_ink >= 4.5:1`).
+pub fn sidebar_tip_palette(accent : Int64, side : Int64, is_paper : Bool, dark : Bool) -> SidebarTipPalette {
+  let a = (accent & 0xFFFFFF00L) | 0xFFL
+  let s_bg = (side & 0xFFFFFF00L) | 0xFFL
+  let (h, s, _) = proto::space_theme_to_hsl(a)
+  let hue = if is_paper { if dark { 0.07 } else { 0.09 } } else { h }
+  let sat = if is_paper { 0.25 } else { s }
+  if dark {
+    let card_bg = (shell_mix(s_bg, shell_mix(0xFFFFFFFFL, a, 0.10), 0.17) & 0xFFFFFF00L) | 0xFFL
+    let ink = sidebar_tip_guard_contrast(0xFFFFFFFFL, card_bg, true, 7.0)
+    let raw_ink2 = proto::space_theme_hsl(hue, dmath::clamp(sat * 0.45, 0.0, 1.0), 0.80)
+    let ink2 = sidebar_tip_guard_contrast(raw_ink2, card_bg, true, 4.5)
+    let cap_tint = proto::space_theme_hsl(hue, dmath::clamp(sat * 0.60, 0.0, 1.0), 0.80)
+    let cap_bg = (shell_mix(card_bg, cap_tint, 0.16) & 0xFFFFFF00L) | 0xFFL
+    let raw_cap_ink = proto::space_theme_hsl(hue, dmath::clamp(sat * 0.70, 0.0, 1.0), 0.93)
+    let cap_ink = sidebar_tip_guard_contrast(raw_cap_ink, cap_bg, true, 4.5)
+    let edge = lg::alpha(cap_ink, 0.20)
+    SidebarTipPalette::{ card_bg, ink, ink2, cap_bg, cap_ink, edge }
+  } else {
+    let soft = if is_paper { a } else { proto::space_theme_hsl(h, 0.68, 0.74) }
+    let card_bg = (shell_mix(0xFFFFFFFFL, soft, if is_paper { 0.16 } else { 0.15 }) & 0xFFFFFF00L) | 0xFFL
+    let raw_ink = proto::space_theme_hsl(hue, dmath::clamp(0.35 * sat / 0.72, 0.0, 1.0), 0.11)
+    let ink = sidebar_tip_guard_contrast(raw_ink, card_bg, false, 7.0)
+    let raw_ink2 = proto::space_theme_hsl(hue, dmath::clamp(0.30 * sat / 0.72, 0.0, 1.0), 0.36)
+    let ink2 = sidebar_tip_guard_contrast(raw_ink2, card_bg, false, 4.5)
+    let cap_bg = (shell_mix(card_bg, soft, if is_paper { 0.90 } else { 0.34 }) & 0xFFFFFF00L) | 0xFFL
+    let raw_cap_ink = proto::space_theme_hsl(hue, dmath::clamp(0.55 * sat / 0.72, 0.0, 1.0), 0.24)
+    let cap_ink = sidebar_tip_guard_contrast(raw_cap_ink, cap_bg, false, 4.5)
+    let hue_rim = if is_paper {
+      proto::space_theme_hsl(hue, 0.30, 0.50)
+    } else {
+      proto::space_theme_hsl(h, 0.55, 0.55)
+    }
+    let edge = lg::alpha(hue_rim, 0.40)
+    SidebarTipPalette::{ card_bg, ink, ink2, cap_bg, cap_ink, edge }
+  }
+}
+
+///| Computes the Direction C tooltip palette for the current active Space of `model`.
+pub fn sidebar_tip_palette_for(model : ShellModel) -> SidebarTipPalette {
+  let dark = model.dark() || shell_private_on()
+  let is_paper = shell_space_uses_sidebar_paper(model)
+  let stops = shell_space_frame_stops(model)
+  let side = if stops.length() > 0 { stops[0] } else if dark { 0x1B1B1BFFL } else { 0xEBEBEBFFL }
+  let accent = shell_space_accent(model)
+  sidebar_tip_palette(accent, side, is_paper, dark)
+}
+
+///| Direction C outer drop shadow scaled cleanly to `room` so `assert_shadow_clip` stays 0 even
+///| when the tooltip hugs a narrow sidebar's left or right edge.
+///| At full room: dark `(sigma=4.5, dy=2.0, #000000 @ 42%)`, light `(sigma=4.0, dy=2.0, #0E161E @ 13%)`.
+pub fn sidebar_tip_shadow(dark : Bool, room~ : Double = 100.0) -> (Double, Double, Int64) {
+  let target_sigma = if dark { 4.5 } else { 4.0 }
+  let target_dy = 2.0
+  let t = dmath::clamp((room - 0.5) / (2.5 * target_sigma + target_dy), 0.0, 1.0)
+  let base_rgb : Int64 = if dark { 0x00000000L } else { 0x0E161E00L }
+  let base_a = if dark { 0x6B } else { 0x21 }
+  let a = if t >= 0.999 {
+    base_a
+  } else {
+    (base_a.to_double() * (0.55 + 0.45 * t) + 0.5).floor().to_int()
+  }
+  let clamped_a = if a < 0 { 0 } else if a > 255 { 255 } else { a }
+  (target_sigma * t, target_dy * t, base_rgb | clamped_a.to_int64())
+}
+
+///| Whether a keycap label is a single-glyph symbol/character (`18x18` square cap with no extra horizontal padding).
+fn sidebar_tip_cap_is_single(cap : String) -> Bool {
+  cap == "⌘" || cap == "⇧" || cap == "⌥" || cap == "⌃" || cap == "⌫" || cap == "↩" || cap == "↑" || cap == "↓" || cap == "←" || cap == "→" || cap.length() <= 1
+}
+
+///| Platform close-tab shortcut keycaps (`["⌘", "W"]` on macOS, `["Ctrl", "W"]` on Win/Linux).
+pub fn sidebar_tip_close_caps() -> Array[String] {
+  shell_shortcut_caps(proto::shortcut_mod_label(proto::keys_are_macos(ui::platform()), "W"))
+}
+
+///| Renders a Direction C opaque Space-adaptive tooltip card inside `b`.
+///| Exported so both `SidebarTips::layer` and offscreen visual verification suites render the exact same view.
+pub fn sidebar_tip_card(
+  b : view::View,
+  spec : () -> SidebarTipSpec,
+  palette : () -> SidebarTipPalette,
+  dark : () -> Bool,
+  room : () -> Double,
+) -> Unit {
+  let has_subtitle = fn() -> Bool { spec().subtitle != "" }
+  let has_caps = fn() -> Bool { spec().caps.length() > 0 && !has_subtitle() }
+  let _ = b.box(fn(card : view::View) -> Unit {
+    let _ = card
+    .row(view::Live::By(fn() { !has_subtitle() }))
+    .lines_up(view::Live::By(fn() {
+      if has_subtitle() { Some(view::Along::Start) } else { Some(view::Along::Middle) }
+    }))
+    .gap(view::Live::By(fn() {
+      if has_subtitle() { SP_2 } else if has_caps() { SP_10 } else { SP_0 }
+    }))
+    .max_width(view::Live::By(fn() { Some(room()) }))
+    .padding(view::Live::By(fn() {
+      if has_subtitle() {
+        (SP_12, SP_8, 14.0, 9.0)
+      } else if has_caps() {
+        (SP_12, SP_6, SP_12, SP_6)
+      } else {
+        (SP_12, 7.0, SP_12, 7.0)
+      }
+    }))
+    .radius(SP_12)
+    .points(false)
+    .ground(view::Live::By(fn() { palette().card_bg }))
+    .edge(view::Live::By(fn() { (0.5, palette().edge) }))
+    .shadow(view::Live::By(fn() {
+      let (x, y, w, h) = card.placed_window_now()
+      let edge_room = if w > 0.0 && h > 0.0 {
+        shell_window_room(x, y, w, h, card.window_w(), card.window_h())
+      } else {
+        SP_8
+      }
+      sidebar_tip_shadow(dark(), room=edge_room)
+    }))
+    .shadow_outside(true)
+
+    let _ = card.box(fn(tw : view::View) -> Unit {
+      let _ = tw
+      .shrink(1.0)
+      .min_width(Some(SP_0))
+      .clips(true)
+      .points(false)
+      tw.pick(has_caps, at_once=true, fn(slot : view::View, single : Bool) -> Unit {
+        if single {
+          let _ = <ui::Text
+            in={slot}
+            size={TX_FOOTNOTE}
+            weight={500}
+            line={16.0}
+            lines={1}
+            color_by=>{palette().ink}
+            text_by=>{spec().title}
+          />.allow_ellipsis(true)
+        } else {
+          let _ = <ui::Text
+            in={slot}
+            size={TX_FOOTNOTE}
+            weight={500}
+            line={16.0}
+            wrap={true}
+            lines={2}
+            color_by=>{palette().ink}
+            text_by=>{spec().title}
+          />.allow_ellipsis(true)
+        }
+      })
+    })
+
+    card.show(has_subtitle, at_once=true, fn(sw : view::View) -> Unit {
+      let _ = sw
+      .shrink(1.0)
+      .min_width(Some(SP_0))
+      .clips(true)
+      .points(false)
+      let _ = <ui::Text
+        in={sw}
+        size={TX_CAPTION}
+        weight={400}
+        line={14.0}
+        lines={1}
+        color_by=>{palette().ink2}
+        text_by=>{spec().subtitle}
+      />.allow_ellipsis(true)
+    })
+
+    card.show(has_caps, at_once=true, fn(keys : view::View) -> Unit {
+      let _ = keys
+      .row(true)
+      .lines_up(Some(view::Along::Middle))
+      .gap(SP_2)
+      .rigid()
+      .points(false)
+      keys.each(
+        fn() {
+          let out : Array[(Int, String)] = []
+          let all = spec().caps
+          for i in 0..<all.length() {
+            out.push((i, all[i]))
+          }
+          out
+        },
+        fn(c : (Int, String)) -> String { "\{c.0}" },
+        fn(slot : view::View, cap : signals::Signal[(Int, String)]) -> Unit {
+          let pad_x = fn() -> Double {
+            if sidebar_tip_cap_is_single(cap.get().1) { SP_0 } else { SP_4 }
+          }
+          let _ = slot
+          .height(Some(SIDEBAR_TIP_CAP_SIZE))
+          .min_width(Some(SIDEBAR_TIP_CAP_SIZE))
+          .padding(view::Live::By(fn() { (pad_x(), SP_0, pad_x(), SP_0) }))
+          .radius(SP_6)
+          .rigid()
+          .center()
+          .points(false)
+          .ground(view::Live::By(fn() { palette().cap_bg }))
+          let _ = <ui::Text
+            in={slot}
+            size={TX_CAPTION}
+            weight={500}
+            color_by=>{palette().cap_ink}
+            text_by=>{cap.get().1}
+          />
+        },
+      )
+    })
+  })
+}
+
+///| A registered sidebar tooltip trigger.
+struct SidebarTipEntry {
+  node : view::View
+  spec : () -> SidebarTipSpec
+  side : view::Side
+  along : view::Along
+  offset : Double
+}
+
+///| Unified hover tooltip controller for sidebar tabs, folders, Favorites, and action buttons.
+///| Uses Invar's `headless::TooltipGroup[Int]` with tiered cold delays and `300ms` warm handoff,
+///| removes every entry deterministically in `node.owns(...)` for zero leaks, and coordinates
+///| mutual exclusion with `SpaceTips`.
+pub struct SidebarTips {
+  group : headless::TooltipGroup[Int]
+  shown : signals::Signal[Option[Int]]
+  blocked : signals::Signal[Bool]
+  next_id : signals::Ref[Int]
+  entries : Map[Int, SidebarTipEntry]
+  on_open : signals::Ref[() -> Unit]
+  mut enabled : () -> Bool
+}
+
+///| Creates a new `SidebarTips` controller.
+pub fn sidebar_tips_new() -> SidebarTips {
+  let shown : signals::Signal[Option[Int]] = signals::signal(None)
+  let blocked : signals::Signal[Bool] = signals::signal(false)
+  blocked.set_broadcast(true)
+  let on_open : signals::Ref[() -> Unit] = signals::ref_new(fn() { () })
+  let group = headless::TooltipGroup::new(
+    fn() { shown.get() },
+    fn(k) {
+      if k is Some(_) {
+        (on_open.v)()
+      }
+      shown.set(k)
+    },
+    open_delay_ms=SIDEBAR_TIP_ACTION_DELAY_MS,
+    warmup_ms=SIDEBAR_TIP_WARM_MS,
+  )
+  SidebarTips::{
+    group,
+    shown,
+    blocked,
+    next_id: signals::ref_new(1),
+    entries: Map::new(),
+    on_open,
+    enabled: fn() { true },
+  }
+}
+
+///| Updates the broadcast blocked state; when `true`, cancels all pending trigger timers and dismisses any open tip.
+pub fn SidebarTips::set_blocked(self : SidebarTips, blocked : Bool) -> Unit {
+  self.blocked.set(blocked)
+  if blocked {
+    signals::untracked(fn() { self.group.dismiss() })
+  }
+}
+
+///| Immediately dismisses any shown or pending tooltip and clears warm-handoff state.
+pub fn SidebarTips::dismiss(self : SidebarTips) -> Unit {
+  signals::untracked(fn() { self.group.dismiss() })
+}
+
+///| Number of live registered trigger anchors (used by zero-leak unit tests).
+pub fn SidebarTips::anchor_count(self : SidebarTips) -> Int {
+  self.entries.length()
+}
+
+///| Registers `node` as a tooltip trigger with per-trigger cold `delay_ms` and placement.
+///| Cleans up its anchor entry deterministically when `node` unmounts (`node.owns`).
+pub fn SidebarTips::add(
+  self : SidebarTips,
+  node : view::View,
+  spec : () -> SidebarTipSpec,
+  delay_ms~ : Double = SIDEBAR_TIP_ACTION_DELAY_MS,
+  side~ : view::Side = view::Side::Bottom,
+  along~ : view::Along = view::Along::Start,
+  offset~ : Double = SP_4,
+  disabled~ : () -> Bool = fn() { false },
+) -> Unit {
+  let id = self.next_id.v
+  self.next_id.v = id + 1
+  let entries = self.entries
+  let shown = self.shown
+  let blocked = self.blocked
+  let group = self.group
+  entries.set(id, SidebarTipEntry::{ node, spec, side, along, offset })
+  let eff_disabled = fn() -> Bool { blocked.get() || disabled() || spec().title == "" }
+  // Gate hover on `!blocked.get()` so unblocking on a real pointer move (even within the same
+  // hovered target after menu/drag close) transitions `false -> true` and re-arms the delay timer.
+  let hovered_sig = fn() -> Bool { node.pointed() && !blocked.get() }
+  group.trigger(node, id, disabled=eff_disabled, open_delay_ms=delay_ms, hovered=hovered_sig)
+  let _ = node.owns(fn() {
+    entries.remove(id)
+    if shown.untracked() == Some(id) {
+      shown.set(None)
+    }
+  })
+}
+
+///| Mounts the sidebar tooltip overlay layer on `parent` (the sidebar's `outer` root, outside the
+///| scroll clip and below `build_tab_drag_ghost`, with `.over(true).points(false)`).
+pub fn SidebarTips::layer(
+  self : SidebarTips,
+  parent : view::View,
+  model : ShellModel,
+  trailing_seam~ : () -> Double = fn() { SP_0 },
+) -> Unit {
+  let _ = parent.box(fn(layer : view::View) -> Unit {
+    let _ = layer.over(true).points(false)
+    layer.switch_by(
+      fn() { if (self.enabled)() { self.shown.get() } else { None } },
+      fn(v : view::View, k : Option[Int]) -> Unit {
+        guard k is Some(id) else { return }
+        guard self.entries.get(id) is Some(entry) else { return }
+        if !entry.node.alive() {
+          return
+        }
+        let anchor = entry.node.id()
+        let label = fn() -> String {
+          let s = (entry.spec)()
+          if s.subtitle != "" { s.title + " — " + s.subtitle } else { s.title }
+        }
+        let _ = headless::tooltip_bubble(v, label, fn(b : view::View) -> Unit {
+          let _ = b
+          .beside(anchor, side=entry.side, along=entry.along, offset=entry.offset, padding=SP_8)
+          .points(false)
+          let room = fn() -> Double {
+            dmath::clamp(b.window_w() - trailing_seam() - SP_16, SP_32, SIDEBAR_TIP_MAX_W)
+          }
+          sidebar_tip_card(
+            b,
+            entry.spec,
+            fn() { sidebar_tip_palette_for(model) },
+            fn() { model.dark() || shell_private_on() },
+            room,
+          )
+        })
+      },
+    )
+  })
+}

@@ -1,0 +1,560 @@
+import "lg"
+import "proto"
+import "shell_ui"
+import "ui"
+import "view"
+
+fn tooltip_test_snapshot(
+  active_id~ : Int = 10,
+  active_space_id~ : String = "sp-1",
+  muted~ : Bool = false,
+  pinned_discarded~ : Bool = false,
+  extra_tabs~ : Int = 0,
+  omit_tab_id~ : Int = -1,
+  theme_key~ : String = "plum",
+  dark_mode~ : Bool = false,
+) -> String {
+  let presets = proto::space_theme_presets()
+  let mut theme = presets[0].theme
+  for p in presets {
+    if p.key == theme_key {
+      theme = p.theme
+    }
+  }
+  let pt = theme.points[0]
+  let mode_str = if dark_mode { "dark" } else { "light" }
+  let extra = StringBuilder::new()
+  for i in 0..<extra_tabs {
+    let tid = 100 + i
+    extra.write_string(",{\"id\":\{tid},\"title\":\"Extra Today Tab \{tid}\",\"url\":\"https://example.org/t/\{tid}\"}")
+  }
+  let long_tab = if omit_tab_id == 10 {
+    ""
+  } else {
+    "{\"id\":10,\"title\":\"Very Long Today Tab Title That Exceeds Sidebar Width And Must Wrap Cleanly In Tooltip\",\"url\":\"https://example.org/long\"},"
+  }
+  let tabs = "[" +
+    "{\"id\":1,\"title\":\"Pinned Loaded Workspace\",\"url\":\"https://example.org/pin1\",\"pinned\":true,\"discarded\":\{pinned_discarded}}," +
+    "{\"id\":2,\"title\":\"Pinned Unloaded Docs\",\"url\":\"https://example.org/pin2\",\"pinned\":true,\"discarded\":true}," +
+    "{\"id\":3,\"title\":\"Left Split Documentation\",\"url\":\"https://example.org/left\",\"inSplit\":true,\"splitId\":\"sg1\"}," +
+    "{\"id\":4,\"title\":\"Right Split Preview\",\"url\":\"https://example.org/right\",\"inSplit\":true,\"splitId\":\"sg1\"}," +
+    long_tab +
+    "{\"id\":11,\"title\":\"Podcast Audio Stream\",\"url\":\"https://example.org/audio\",\"audible\":\{!muted},\"muted\":\{muted}}" +
+    extra.to_string() +
+    "]"
+  let spaces = "[{\"id\":\"sp-1\",\"name\":\"Studio\",\"icon\":\"icon:home\",\"theme\":{\"points\":[{\"x\":\{pt.x},\"y\":\{pt.y},\"rgba\":\{pt.rgba}}],\"mode\":\"\{mode_str}\",\"grain\":0.0,\"intensity\":0.4}},{\"id\":\"sp-2\",\"name\":\"Archive\",\"icon\":\"icon:book\",\"theme\":{\"points\":[{\"x\":0.55,\"y\":0.38,\"rgba\":4284068095}],\"mode\":\"\{mode_str}\",\"grain\":0.0,\"intensity\":0.4}}]"
+  let favs = "[{\"id\":\"fav-1\",\"title\":\"Linear Issues\",\"url\":\"https://linear.app/\",\"active\":false}]"
+  let folders = "[{\"id\":\"f-1\",\"name\":\"Design References Folder\",\"collapsed\":true,\"parentId\":\"\"}]"
+  "{\"activeProfileId\":\"Default\",\"activeSpaceId\":\"\{active_space_id}\",\"activeTabId\":\{active_id},\"spaces\":\{spaces},\"favorites\":\{favs},\"folders\":\{folders},\"tabs\":\{tabs}}"
+}
+
+test "Sidebar tooltips: tiered cold delays (500ms actions vs 1500ms rows), warm handoff, no New Tab tooltip" {
+  with_zan_test_globals(fn() {
+    let st = SidebarStore::new(7101, fn(_, _) { () }, fn(_, _, _, _) { () })
+    st.apply_snapshot(parse_snapshot_json(tooltip_test_snapshot()))
+    let t = ui::Tester::tree(fn(root) { build_sidebar_view(root, st) }, w=240.0, h=840.0, theme=lg::ui_theme, fanout_limit=64)
+    t.run_for(200.0)
+    let long_title = "Very Long Today Tab Title That Exceeds Sidebar Width And Must Wrap Cleanly In Tooltip"
+    let row = t.get(view::Role::Button, label=long_title)
+    // Hover tab row: must NOT open at 500ms or 1400ms, MUST open at 1500ms.
+    t.move_to(row.rect.0 + 40.0, row.rect.1 + row.rect.3 / 2.0)
+    t.run_for(500.0)
+    debug_assert(t.query(view::Role::Tooltip) is None, "tab row tooltip must not open at 500ms")
+    t.run_for(900.0)
+    debug_assert(t.query(view::Role::Tooltip) is None, "tab row tooltip must not open at 1400ms")
+    t.run_for(150.0)
+    debug_assert(t.query(view::Role::Tooltip, label=long_title) is Some(_), "tab row tooltip opens at 1500ms")
+
+    // Warm handoff: slide directly to its close button -> opens immediately without 500ms cold wait.
+    let close_btn = t.get(view::Role::Button, label="Close " + long_title)
+    t.move_to(close_btn.rect.0 + close_btn.rect.2 / 2.0, close_btn.rect.1 + close_btn.rect.3 / 2.0)
+    t.run_for(32.0)
+    debug_assert(t.query(view::Role::Tooltip, label="Archive this tab") is Some(_), "warm handoff to Today close button shows 'Archive this tab' immediately")
+
+    // Leave to blank area and let warmup (300ms) expire.
+    t.move_to(2.0, 2.0)
+    t.run_for(400.0)
+    debug_assert(t.query(view::Role::Tooltip) is None, "tooltip closes on leave")
+
+    // Favorite tile: cold delay 500ms.
+    let fav = t.get(view::Role::Button, label="Linear Issues")
+    t.move_to(fav.rect.0 + fav.rect.2 / 2.0, fav.rect.1 + fav.rect.3 / 2.0)
+    t.run_for(300.0)
+    debug_assert(t.query(view::Role::Tooltip) is None, "favorite tooltip must not open at 300ms")
+    t.run_for(250.0)
+    debug_assert(t.query(view::Role::Tooltip, label="Linear Issues") is Some(_), "favorite tooltip opens at 500ms")
+
+    // Leave and wait past warmup.
+    t.move_to(2.0, 2.0)
+    t.run_for(400.0)
+
+    // Folder row: cold delay 1500ms.
+    let folder = t.get(view::Role::Button, label="Design References Folder")
+    t.move_to(folder.rect.0 + 40.0, folder.rect.1 + folder.rect.3 / 2.0)
+    t.run_for(600.0)
+    debug_assert(t.query(view::Role::Tooltip) is None, "folder tooltip must not open at 600ms")
+    t.run_for(1000.0)
+    debug_assert(t.query(view::Role::Tooltip, label="Design References Folder") is Some(_), "folder tooltip opens at 1500ms")
+
+    // Leave and wait past warmup.
+    t.move_to(2.0, 2.0)
+    t.run_for(400.0)
+
+    // + New Tab row must NEVER show a tooltip.
+    let new_tab = t.get(view::Role::Button, label="New Tab")
+    t.move_to(new_tab.rect.0 + 40.0, new_tab.rect.1 + new_tab.rect.3 / 2.0)
+    t.run_for(2000.0)
+    debug_assert(t.query(view::Role::Tooltip) is None, "+ New Tab row must have no tooltip")
+    t.dispose()
+  })
+}
+
+test "Sidebar tooltips: Close and Keep Pinned vs Archive this tab, direct trailing hover, audio toggle, split half, Clear, and Scroll to Bottom" {
+  with_zan_test_globals(fn() {
+    let st = SidebarStore::new(7102, fn(_, _) { () }, fn(_, _, _, _) { () })
+    // Active tab is id=1 (loaded pinned) so Close and Keep Pinned applies to tab 1, and Clear says "Clear Today tabs".
+    st.apply_snapshot(parse_snapshot_json(tooltip_test_snapshot(active_id=1, muted=false, extra_tabs=25)))
+    let t = ui::Tester::tree(fn(root) { build_sidebar_view(root, st) }, w=240.0, h=640.0, theme=lg::ui_theme, fanout_limit=64)
+    t.run_for(200.0)
+
+    // 1. Loaded Pinned tab -> direct hover on trailing close zone -> Close and Keep Pinned + keycaps.
+    let pin1 = t.get(view::Role::Button, label="Pinned Loaded Workspace")
+    t.move_to(pin1.rect.0 + pin1.rect.2 - 14.0, pin1.rect.1 + pin1.rect.3 / 2.0)
+    t.run_for(600.0)
+    debug_assert(t.query(view::Role::Tooltip, label="Close and Keep Pinned") is Some(_), "loaded pinned close button shows 'Close and Keep Pinned'")
+    let mut saw_w = false
+    for w in t.words() {
+      if w.0 == "W" { saw_w = true }
+    }
+    debug_assert(saw_w, "Close and Keep Pinned tooltip shows close-tab keycap 'W'")
+
+    // 2. Unloaded Pinned tab -> Archive this tab (no W keycap).
+    t.move_to(2.0, 2.0)
+    t.run_for(400.0)
+    let pin2 = t.get(view::Role::Button, label="Pinned Unloaded Docs")
+    t.move_to(pin2.rect.0 + pin2.rect.2 - 14.0, pin2.rect.1 + pin2.rect.3 / 2.0)
+    t.run_for(600.0)
+    debug_assert(t.query(view::Role::Tooltip, label="Archive this tab") is Some(_), "unloaded pinned close button shows 'Archive this tab'")
+
+    // 3. Split tab half & close button -> Archive this item.
+    t.move_to(2.0, 2.0)
+    t.run_for(400.0)
+    let left_half = t.get(view::Role::Button, label="Left Split Documentation")
+    t.move_to(left_half.rect.0 + 20.0, left_half.rect.1 + left_half.rect.3 / 2.0)
+    t.run_for(1550.0)
+    debug_assert(t.query(view::Role::Tooltip, label="Left Split Documentation") is Some(_), "split half shows full title at 1500ms")
+    let left_close = t.get(view::Role::Button, label="Close Left Split Documentation")
+    t.move_to(left_close.rect.0 + left_close.rect.2 / 2.0, left_close.rect.1 + left_close.rect.3 / 2.0)
+    t.run_for(32.0)
+    let got_split_tip = match t.query(view::Role::Tooltip) { Some(n) => n.label; None => "<none>" }
+    debug_assert(got_split_tip == "Archive this item", "split half close button expected 'Archive this item', got '\{got_split_tip}' close_rect=(\{left_close.rect.0},\{left_close.rect.1},\{left_close.rect.2},\{left_close.rect.3}) half_rect=(\{left_half.rect.0},\{left_half.rect.1},\{left_half.rect.2},\{left_half.rect.3})")
+
+    // 4. Audio speaker reactive toggle: Mute this tab -> Unmute this tab.
+    t.move_to(2.0, 2.0)
+    t.run_for(400.0)
+    let mute_btn = t.get(view::Role::Button, label="Mute Podcast Audio Stream")
+    t.move_to(mute_btn.rect.0 + mute_btn.rect.2 / 2.0, mute_btn.rect.1 + mute_btn.rect.3 / 2.0)
+    t.run_for(550.0)
+    debug_assert(t.query(view::Role::Tooltip, label="Mute this tab") is Some(_), "playing audio button shows 'Mute this tab'")
+    st.apply_snapshot(parse_snapshot_json(tooltip_test_snapshot(active_id=1, muted=true, extra_tabs=25)))
+    t.run_for(50.0)
+    debug_assert(t.query(view::Role::Tooltip, label="Unmute this tab") is Some(_), "muted audio button reactively updates to 'Unmute this tab'")
+
+    // 5. Clear button: active tab is pinned -> "Clear Today tabs"; switch active tab to Today (id=10) -> "Clear unselected Today tabs".
+    let clear_btn = t.get(view::Role::Button, label="Clear Today tabs")
+    t.move_to(clear_btn.rect.0 + clear_btn.rect.2 / 2.0, clear_btn.rect.1 + clear_btn.rect.3 / 2.0)
+    t.run_for(32.0)
+    debug_assert(t.query(view::Role::Tooltip, label="Clear Today tabs") is Some(_), "Clear shows 'Clear Today tabs' when active tab is pinned")
+    st.apply_snapshot(parse_snapshot_json(tooltip_test_snapshot(active_id=10, muted=true, extra_tabs=25)))
+    t.run_for(50.0)
+    debug_assert(t.query(view::Role::Tooltip, label="Clear unselected Today tabs") is Some(_), "Clear shows 'Clear unselected Today tabs' when active tab is Today")
+
+    // 6. Scroll to Bottom button (list has 25 extra tabs so it overflows 640pt height).
+    t.move_to(2.0, 2.0)
+    t.run_for(400.0)
+    let to_foot = t.get(view::Role::Button, label="Scroll to Bottom")
+    t.move_to(to_foot.rect.0 + to_foot.rect.2 / 2.0, to_foot.rect.1 + to_foot.rect.3 / 2.0)
+    t.run_for(550.0)
+    debug_assert(t.query(view::Role::Tooltip, label="Scroll to Bottom") is Some(_), "Scroll to Bottom shows tooltip at 500ms")
+
+    t.dispose()
+  })
+}
+
+test "Sidebar tooltips: immediate dismiss on Escape/press/SpaceTips mutual exclusion, plus Light/Dark audit" {
+  with_zan_test_globals(fn() {
+    for dark in [false, true] {
+      for theme_key in ["paper", "plum", "sky"] {
+        let st = SidebarStore::new(7103, fn(_, _) { () }, fn(_, _, _, _) { () })
+        st.apply_snapshot(parse_snapshot_json(tooltip_test_snapshot(theme_key=theme_key, dark_mode=dark)))
+        let t = ui::Tester::tree(fn(root) { build_sidebar_view(root, st) }, w=240.0, h=840.0, dark=dark, theme=lg::ui_theme, fanout_limit=64)
+        t.run_for(200.0)
+
+        // Open Favorite tooltip at 500ms.
+        let fav = t.get(view::Role::Button, label="Linear Issues")
+        t.move_to(fav.rect.0 + fav.rect.2 / 2.0, fav.rect.1 + fav.rect.3 / 2.0)
+        t.run_for(550.0)
+        debug_assert(t.query(view::Role::Tooltip, label="Linear Issues") is Some(_), "\{theme_key} dark=\{dark}: favorite tooltip open")
+        t.assert_shadow_clip(label="sidebar tooltip \{theme_key} dark=\{dark}")
+        debug_assert(t.contrast_faults().length() == 0, "\{theme_key} dark=\{dark}: contrast faults: " + t.contrast_faults().join("; "))
+
+        // Escape dismisses immediately.
+        t.key(ui::key_escape, mods=0)
+        t.draw()
+        debug_assert(t.query(view::Role::Tooltip) is None, "\{theme_key} dark=\{dark}: Escape dismisses tooltip")
+
+        // Mutual exclusion with SpaceTips: open favorite tooltip, then hover Space bar icon -> only Space tip shows.
+        t.move_to(2.0, 2.0)
+        t.run_for(50.0)
+        t.move_to(fav.rect.0 + fav.rect.2 / 2.0, fav.rect.1 + fav.rect.3 / 2.0)
+        t.run_for(550.0)
+        debug_assert(t.query(view::Role::Tooltip, label="Linear Issues") is Some(_), "re-opened favorite tooltip")
+        let sp2 = t.get(view::Role::Button, label="Space Archive")
+        t.move_to(sp2.rect.0 + sp2.rect.2 / 2.0, sp2.rect.1 + sp2.rect.3 / 2.0)
+        t.run_for(500.0)
+        debug_assert(t.query(view::Role::Tooltip, label="Linear Issues") is None, "SpaceTips dismisses SidebarTips")
+        debug_assert(t.query(view::Role::Tooltip, label="Archive") is Some(_), "SpaceTips shows Space tooltip")
+
+        t.dispose()
+      }
+    }
+  })
+}
+
+test "Sidebar tooltips P1-1: menu close recovers tooltip on move within same row and to another row" {
+  with_zan_test_globals(fn() {
+    let st = SidebarStore::new(7104, fn(_, _) { () }, fn(_, _, _, _) { () })
+    st.apply_snapshot(parse_snapshot_json(tooltip_test_snapshot()))
+    let t = ui::Tester::tree(fn(root) { build_sidebar_view(root, st) }, w=240.0, h=840.0, theme=lg::ui_theme, fanout_limit=64)
+    t.run_for(200.0)
+
+    // Right-click a tab row to open context menu, then close via Escape.
+    let pin1 = t.get(view::Role::Button, label="Pinned Loaded Workspace")
+    t.right_click(pin1.rect.0 + 40.0, pin1.rect.1 + pin1.rect.3 / 2.0)
+    t.draw()
+    debug_assert(st.context_menu_kind.untracked() != "", "context menu opened on right-click")
+    st.close_context_menu()
+    t.draw()
+    // Stationary pointer after menu close must NOT open tooltip (preserves 0 Hz idle).
+    t.run_for(1700.0)
+    debug_assert(t.query(view::Role::Tooltip) is None, "stationary pointer after menu close stays suppressed")
+
+    // Move slightly within the SAME tab row -> re-arms timer and opens tooltip at 1500ms.
+    t.move_to(pin1.rect.0 + 48.0, pin1.rect.1 + pin1.rect.3 / 2.0)
+    t.run_for(1550.0)
+    debug_assert(t.query(view::Role::Tooltip, label="Pinned Loaded Workspace") is Some(_), "moving within same row after menu close re-arms tooltip")
+
+    // Open context menu again, close it, then move directly to ANOTHER leaf button (Favorite tile).
+    t.right_click(pin1.rect.0 + 48.0, pin1.rect.1 + pin1.rect.3 / 2.0)
+    t.draw()
+    debug_assert(t.query(view::Role::Tooltip) is None, "opening menu dismisses active tooltip")
+    st.close_context_menu()
+    t.draw()
+    let fav = t.get(view::Role::Button, label="Linear Issues")
+    t.move_to(fav.rect.0 + fav.rect.2 / 2.0, fav.rect.1 + fav.rect.3 / 2.0)
+    t.run_for(550.0)
+    debug_assert(t.query(view::Role::Tooltip, label="Linear Issues") is Some(_), "moving to another button after menu close opens its tooltip")
+    t.dispose()
+  })
+}
+
+test "Sidebar tooltips P1-3: switching Space cancels pending (450ms) and shown (550ms) Favorite tooltip" {
+  with_zan_test_globals(fn() {
+    let st = SidebarStore::new(7105, fn(_, _) { () }, fn(_, _, _, _) { () })
+    st.apply_snapshot(parse_snapshot_json(tooltip_test_snapshot(active_space_id="sp-1")))
+    let t = ui::Tester::tree(fn(root) { build_sidebar_view(root, st) }, w=240.0, h=840.0, theme=lg::ui_theme, fanout_limit=64)
+    t.run_for(200.0)
+
+    // 1. Pending state (450ms < 500ms): switch Space -> pending timer must be cancelled.
+    let fav = t.get(view::Role::Button, label="Linear Issues")
+    t.move_to(fav.rect.0 + fav.rect.2 / 2.0, fav.rect.1 + fav.rect.3 / 2.0)
+    t.run_for(450.0)
+    debug_assert(t.query(view::Role::Tooltip) is None, "favorite tooltip pending at 450ms")
+    st.apply_snapshot(parse_snapshot_json(tooltip_test_snapshot(active_space_id="sp-2")))
+    t.run_for(200.0)
+    debug_assert(t.query(view::Role::Tooltip) is None, "switching Space cancelled 450ms pending Favorite tooltip")
+
+    // 2. Shown state (550ms): leave & re-hover to open, then switch Space -> immediately dismissed.
+    t.move_to(2.0, 2.0)
+    t.run_for(50.0)
+    let fav2 = t.get(view::Role::Button, label="Linear Issues")
+    t.move_to(fav2.rect.0 + fav2.rect.2 / 2.0, fav2.rect.1 + fav2.rect.3 / 2.0)
+    t.run_for(550.0)
+    debug_assert(t.query(view::Role::Tooltip, label="Linear Issues") is Some(_), "favorite tooltip opened at 550ms")
+    st.apply_snapshot(parse_snapshot_json(tooltip_test_snapshot(active_space_id="sp-1")))
+    t.draw()
+    debug_assert(t.query(view::Role::Tooltip) is None, "switching Space dismissed shown Favorite tooltip")
+    t.dispose()
+  })
+}
+
+test "Sidebar tooltips P2-1 & P2-4: Escape cancels pending without swallowing, focus/visibility rules, race/warmup/scroll/close/clamp/click-through" {
+  with_zan_test_globals(fn() {
+    let activated_payloads : Array[String] = []
+    let st = SidebarStore::new(7106, fn(cmd, payload) {
+      if cmd == "activateTab" {
+        activated_payloads.push(payload)
+      }
+    }, fn(_, _, _, _) { () })
+    st.apply_snapshot(parse_snapshot_json(tooltip_test_snapshot(active_id=1, extra_tabs=20)))
+    let esc_fell_through = ui::ref_new(0)
+    let t = ui::Tester::tree(fn(root) {
+      let _ = root.on_key(fn(k) {
+        if k.mods == 0 && k.code == ui::key_escape {
+          esc_fell_through.v = esc_fell_through.v + 1
+          return true
+        }
+        false
+      })
+      let _ = root.box(fn(inner) {
+        let _ = inner.fill()
+        build_sidebar_view(inner, st)
+      })
+    }, w=240.0, h=640.0, theme=lg::ui_theme, fanout_limit=64)
+    t.run_for(200.0)
+
+    let long_title = "Very Long Today Tab Title That Exceeds Sidebar Width And Must Wrap Cleanly In Tooltip"
+
+    // 1. Escape at 1400ms cancels pending 1500ms timer AND does not swallow Escape.
+    let row = t.get(view::Role::Button, label=long_title)
+    t.move_to(row.rect.0 + 40.0, row.rect.1 + row.rect.3 / 2.0)
+    t.run_for(1400.0)
+    debug_assert(t.query(view::Role::Tooltip) is None, "pending at 1400ms")
+    let before_esc = esc_fell_through.v
+    t.key(ui::key_escape, mods=0)
+    t.draw()
+    debug_assert(esc_fell_through.v == before_esc + 1, "Escape must NOT be swallowed when no tooltip is shown")
+    t.run_for(200.0)
+    debug_assert(t.query(view::Role::Tooltip) is None, "Escape cancelled pending 1400ms tooltip timer")
+
+    // 2. A -> B before old timer fires: A's timer never pops on B.
+    t.move_to(2.0, 2.0)
+    t.run_for(50.0)
+    let pin1 = t.get(view::Role::Button, label="Pinned Loaded Workspace")
+    let pin2 = t.get(view::Role::Button, label="Pinned Unloaded Docs")
+    t.move_to(pin1.rect.0 + 40.0, pin1.rect.1 + pin1.rect.3 / 2.0)
+    t.run_for(1000.0)
+    t.move_to(pin2.rect.0 + 40.0, pin2.rect.1 + pin2.rect.3 / 2.0)
+    t.run_for(600.0)
+    debug_assert(t.query(view::Role::Tooltip) is None, "A's old timer must not fire after moving to B")
+    t.run_for(1000.0)
+    debug_assert(t.query(view::Role::Tooltip, label="Pinned Unloaded Docs") is Some(_), "B opens after its own 1500ms")
+
+    // 3. Warmup boundary: 299ms warm vs 301ms cold.
+    let fav = t.get(view::Role::Button, label="Linear Issues")
+    // Leave B (now warm), wait 290ms (< 300ms), enter Favorite -> immediate open.
+    t.move_to(2.0, 2.0)
+    t.run_for(290.0)
+    t.move_to(fav.rect.0 + fav.rect.2 / 2.0, fav.rect.1 + fav.rect.3 / 2.0)
+    t.run_for(16.0)
+    debug_assert(t.query(view::Role::Tooltip, label="Linear Issues") is Some(_), "within 300ms warmup opens immediately")
+    // Leave Favorite, wait 310ms (> 300ms), enter Favorite -> must NOT open immediately.
+    t.move_to(2.0, 2.0)
+    t.run_for(310.0)
+    t.move_to(fav.rect.0 + fav.rect.2 / 2.0, fav.rect.1 + fav.rect.3 / 2.0)
+    t.run_for(50.0)
+    debug_assert(t.query(view::Role::Tooltip) is None, "past 300ms warmup requires full cold delay")
+    t.run_for(500.0)
+    debug_assert(t.query(view::Role::Tooltip, label="Linear Issues") is Some(_), "opens after cold delay")
+
+    // 4. Focus & visibility rules (P1-1):
+    // 4a. Windows embedded surface: visible=true, focused=false (web content holds focus) -> tooltips MUST open.
+    t.move_to(2.0, 2.0)
+    t.run_for(400.0)
+    t.set_window_state(0, true, false)
+    t.draw()
+    t.move_to(fav.rect.0 + fav.rect.2 / 2.0, fav.rect.1 + fav.rect.3 / 2.0)
+    t.run_for(550.0)
+    debug_assert(t.query(view::Role::Tooltip, label="Linear Issues") is Some(_), "visible=true focused=false (Windows web focus) opens Favorite tooltip at 550ms")
+    t.move_to(2.0, 2.0)
+    t.run_for(400.0)
+    t.move_to(pin1.rect.0 + 40.0, pin1.rect.1 + pin1.rect.3 / 2.0)
+    t.run_for(1550.0)
+    debug_assert(t.query(view::Role::Tooltip, label="Pinned Loaded Workspace") is Some(_), "visible=true focused=false (Windows web focus) opens Tab tooltip at 1550ms")
+
+    // 4b. Window focus-loss edge (true -> false) dismisses shown tooltip AND cancels pending timer.
+    t.set_window_state(0, true, true)
+    t.draw()
+    t.move_to(2.0, 2.0)
+    t.run_for(400.0)
+    t.move_to(fav.rect.0 + fav.rect.2 / 2.0, fav.rect.1 + fav.rect.3 / 2.0)
+    t.run_for(450.0)
+    t.set_window_state(0, true, false)
+    t.run_for(200.0)
+    debug_assert(t.query(view::Role::Tooltip) is None, "window focus-loss edge (true -> false) cancels 450ms pending tooltip")
+    t.set_window_state(0, true, true)
+    t.move_to(2.0, 2.0)
+    t.run_for(50.0)
+    t.move_to(fav.rect.0 + fav.rect.2 / 2.0, fav.rect.1 + fav.rect.3 / 2.0)
+    t.run_for(550.0)
+    debug_assert(t.query(view::Role::Tooltip, label="Linear Issues") is Some(_), "favorite tooltip open before window focus-loss edge")
+    t.set_window_state(0, true, false)
+    t.draw()
+    debug_assert(t.query(view::Role::Tooltip) is None, "window focus-loss edge (true -> false) immediately dismisses shown tooltip")
+
+    // 4c. App focus-loss edge (true -> false) immediately dismisses shown tooltip.
+    t.app_state(true, true)
+    t.move_to(2.0, 2.0)
+    t.run_for(50.0)
+    t.move_to(fav.rect.0 + fav.rect.2 / 2.0, fav.rect.1 + fav.rect.3 / 2.0)
+    t.run_for(550.0)
+    debug_assert(t.query(view::Role::Tooltip, label="Linear Issues") is Some(_), "favorite tooltip open before app focus-loss edge")
+    t.app_state(true, false)
+    debug_assert(t.query(view::Role::Tooltip) is None, "app focus-loss edge immediately dismisses shown tooltip")
+    t.app_state(true, true)
+
+    // 4d. Hidden window (visible=false, focused=false) blocks tooltips completely.
+    t.set_window_state(0, false, false)
+    t.draw()
+    t.move_to(pin1.rect.0 + pin1.rect.2 - 14.0, pin1.rect.1 + pin1.rect.3 / 2.0)
+    t.run_for(600.0)
+    debug_assert(t.query(view::Role::Tooltip) is None, "hidden window (visible=false) blocks tooltips")
+    t.set_window_state(0, true, true)
+    t.draw()
+    t.move_to(pin1.rect.0 + pin1.rect.2 - 12.0, pin1.rect.1 + pin1.rect.3 / 2.0)
+    t.run_for(600.0)
+    let tip_node = t.get(view::Role::Tooltip, label="Close and Keep Pinned")
+    // 5. Real `beside` geometry clamp: tooltip must stay within 240pt sidebar width.
+    debug_assert(tip_node.rect.0 >= 0.0 && tip_node.rect.0 + tip_node.rect.2 <= 240.0, "tooltip right edge clamped within 240pt sidebar: rect=(\{tip_node.rect.0},\{tip_node.rect.1},\{tip_node.rect.2},\{tip_node.rect.3})")
+
+    // 6. Click-through (`points(false)`): hover pin1 row so its tooltip sits below pin1 overlapping pin2,
+    //    assert the tap point lies inside the intersection of tooltip rect and pin2 rect, and activates exact tab id=2.
+    t.move_to(2.0, 2.0)
+    t.run_for(400.0)
+    t.move_to(pin1.rect.0 + 40.0, pin1.rect.1 + pin1.rect.3 / 2.0)
+    t.run_for(1550.0)
+    let row_tip = t.get(view::Role::Tooltip, label="Pinned Loaded Workspace")
+    let tr = row_tip.rect
+    let pr = pin2.rect
+    let ix0 = if tr.0 > pr.0 { tr.0 } else { pr.0 }
+    let iy0 = if tr.1 > pr.1 { tr.1 } else { pr.1 }
+    let ix1 = if tr.0 + tr.2 < pr.0 + pr.2 { tr.0 + tr.2 } else { pr.0 + pr.2 }
+    let iy1 = if tr.1 + tr.3 < pr.1 + pr.3 { tr.1 + tr.3 } else { pr.1 + pr.3 }
+    debug_assert(ix1 > ix0 && iy1 > iy0, "tooltip rect (\{tr.0},\{tr.1},\{tr.2},\{tr.3}) must overlap pin2 rect (\{pr.0},\{pr.1},\{pr.2},\{pr.3})")
+    let cx = (ix0 + ix1) / 2.0
+    let cy = (iy0 + iy1) / 2.0
+    debug_assert(cx >= tr.0 && cx <= tr.0 + tr.2 && cy >= tr.1 && cy <= tr.1 + tr.3, "click point inside tooltip rect")
+    debug_assert(cx >= pr.0 && cx <= pr.0 + pr.2 && cy >= pr.1 && cy <= pr.1 + pr.3, "click point inside pin2 rect")
+    activated_payloads.clear()
+    t.tap(cx, cy)
+    t.draw()
+    let mut hit_tab2 = false
+    for p in activated_payloads {
+      if p.contains("\"id\":2") { hit_tab2 = true }
+    }
+    debug_assert(hit_tab2, "click through tooltip must activate exact underlying tab id=2, got: " + activated_payloads.join(","))
+
+    // 7. Scroll dismisses open tooltip immediately.
+    let row2 = t.get(view::Role::Button, label=long_title)
+    t.move_to(row2.rect.0 + 40.0, row2.rect.1 + row2.rect.3 / 2.0)
+    t.run_for(1550.0)
+    debug_assert(t.query(view::Role::Tooltip, label=long_title) is Some(_), "long tab row tooltip open before scroll")
+    t.wheel(120.0, row2.rect.1 + 10.0, 40.0)
+    t.draw()
+    debug_assert(t.query(view::Role::Tooltip) is None, "scrolling sidebar list dismisses tooltip immediately")
+
+    // 8. Closing hovered tab dismisses open tooltip immediately.
+    let row3 = t.get(view::Role::Button, label=long_title)
+    t.move_to(row3.rect.0 + 40.0, row3.rect.1 + row3.rect.3 / 2.0)
+    t.run_for(1550.0)
+    debug_assert(t.query(view::Role::Tooltip, label=long_title) is Some(_), "long tab row tooltip open before close")
+    st.apply_snapshot(parse_snapshot_json(tooltip_test_snapshot(active_id=1, extra_tabs=20, omit_tab_id=10)))
+    t.draw()
+    debug_assert(t.query(view::Role::Tooltip) is None, "removing hovered tab dismisses tooltip immediately")
+
+    t.dispose()
+  })
+}
+
+test "Sidebar tooltips P1-2: tab drag Escape cancels drag with 0 moveTab calls, while non-drag Escape consumes only when tooltip is shown" {
+  with_zan_test_globals(fn() {
+    let move_tab_calls = ui::ref_new(0)
+    let st = SidebarStore::new(7108, fn(cmd, _payload) {
+      if cmd == "moveTab" {
+        move_tab_calls.v = move_tab_calls.v + 1
+      }
+    }, fn(_, _, _, _) { () })
+    let snap = "{\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-1\",\"activeTabId\":20,\"spaces\":[{\"id\":\"sp-1\",\"name\":\"Studio\",\"icon\":\"icon:home\"}],\"favorites\":[{\"id\":\"fav-1\",\"title\":\"Linear Issues\",\"url\":\"https://linear.app/\",\"active\":false}],\"folders\":[],\"tabs\":[{\"id\":20,\"title\":\"Alpha Tab\",\"url\":\"https://example.org/a\"},{\"id\":21,\"title\":\"Beta Tab\",\"url\":\"https://example.org/b\"},{\"id\":22,\"title\":\"Gamma Tab\",\"url\":\"https://example.org/g\"}]}"
+    st.apply_snapshot(parse_snapshot_json(snap))
+    let esc_fell_through = ui::ref_new(0)
+    let t = ui::Tester::tree(fn(root) {
+      let _ = root.on_key(fn(k) {
+        if k.mods == 0 && k.code == ui::key_escape {
+          esc_fell_through.v = esc_fell_through.v + 1
+          return true
+        }
+        false
+      })
+      let _ = root.box(fn(inner) {
+        let _ = inner.fill()
+        build_sidebar_view(inner, st)
+      })
+    }, w=240.0, h=640.0, theme=lg::ui_theme, fanout_limit=64)
+    t.run_for(200.0)
+
+    // 1. Drag Gamma Tab above Alpha Tab, press real Escape, then release -> drag cancelled, 0 moveTab calls.
+    let alpha = t.get(view::Role::Button, label="Alpha Tab").rect
+    let gamma = t.get(view::Role::Button, label="Gamma Tab").rect
+    let sx = gamma.0 + 48.0
+    let sy = gamma.1 + gamma.3 / 2.0
+    let ey = alpha.1 + 4.0
+    t.press_at(sx, sy)
+    t.hold_move(sx, sy - 18.0)
+    t.hold_move(sx, ey)
+    t.frame(ms=16.0)
+    t.key(ui::key_escape, mods=0)
+    t.release(sx, ey)
+    t.run_for(120.0)
+    debug_assert(move_tab_calls.v == 0, "Escape during tab drag must cancel drag with 0 moveTab calls, got \{move_tab_calls.v}")
+
+    // 2. Non-drag: open Favorite tooltip -> Escape dismisses and consumes (does not bubble to root).
+    let fav = t.get(view::Role::Button, label="Linear Issues").rect
+    t.move_to(fav.0 + fav.2 / 2.0, fav.1 + fav.3 / 2.0)
+    t.run_for(550.0)
+    debug_assert(t.query(view::Role::Tooltip, label="Linear Issues") is Some(_), "favorite tooltip opened before Escape")
+    let before_shown_esc = esc_fell_through.v
+    t.key(ui::key_escape, mods=0)
+    t.draw()
+    debug_assert(t.query(view::Role::Tooltip) is None, "non-drag Escape dismisses open tooltip")
+    debug_assert(esc_fell_through.v == before_shown_esc, "non-drag Escape consumes key when tooltip was shown")
+
+    // 3. Non-drag with no tooltip shown: Escape must NOT be swallowed.
+    let before_idle_esc = esc_fell_through.v
+    t.key(ui::key_escape, mods=0)
+    t.draw()
+    debug_assert(esc_fell_through.v == before_idle_esc + 1, "non-drag Escape bubbles when no tooltip is shown")
+    t.dispose()
+  })
+}
+
+test "Sidebar tooltips P1-2: repeated mount and unmount leaves no dangling tooltip and keeps tooltips functional" {
+  with_zan_test_globals(fn() {
+    let st = SidebarStore::new(7107, fn(_, _) { () }, fn(_, _, _, _) { () })
+    st.apply_snapshot(parse_snapshot_json(tooltip_test_snapshot()))
+    let mounted = signals::signal(false)
+    let t = ui::Tester::tree(fn(root) {
+      let _ = root.fill()
+      root.show(fn() { mounted.get() }, at_once=true, fn(slot) {
+        let _ = slot.fill()
+        build_sidebar_view(slot, st)
+      })
+    }, w=240.0, h=840.0, theme=lg::ui_theme, fanout_limit=64)
+    t.draw()
+    for _i in 0..<8 {
+      mounted.set(true)
+      t.run_for(100.0)
+      let fav = t.get(view::Role::Button, label="Linear Issues")
+      t.move_to(fav.rect.0 + fav.rect.2 / 2.0, fav.rect.1 + fav.rect.3 / 2.0)
+      t.run_for(550.0)
+      debug_assert(t.query(view::Role::Tooltip, label="Linear Issues") is Some(_), "rebuild: favorite tip opens")
+      let sp2 = t.get(view::Role::Button, label="Space Archive")
+      t.move_to(sp2.rect.0 + sp2.rect.2 / 2.0, sp2.rect.1 + sp2.rect.3 / 2.0)
+      t.run_for(500.0)
+      debug_assert(t.query(view::Role::Tooltip, label="Archive") is Some(_), "rebuild: Space tip takes over")
+      mounted.set(false)
+      t.draw()
+      debug_assert(t.query(view::Role::Tooltip) is None, "rebuild: unmount leaves no dangling tooltip")
+    }
+    t.dispose()
+  })
+}
