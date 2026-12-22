@@ -8,6 +8,7 @@
 
 #include <windows.h>
 #include <commctrl.h>
+#include <dwmapi.h>
 
 #include <algorithm>
 #include <cmath>
@@ -936,29 +937,6 @@ bool AttachInvarNativeViewPlatform(views::NativeViewHost* host,
   return true;
 }
 
-void SetWindowUnseenPlatform(views::Widget* /*widget*/, bool /*unseen*/) {}
-void SetUnderDockShadePlatform(int /*x*/,
-                               int /*y*/,
-                               int /*width*/,
-                               int /*height*/,
-                               int /*rgb*/,
-                               double /*alpha*/) {}
-void SetWindowPointerGatePlatform(views::Widget* /*widget*/,
-                                  void* /*native_view*/,
-                                  int /*x*/,
-                                  int /*y*/,
-                                  int /*width*/,
-                                  int /*height*/) {}
-
-void SetWindowGlassRegionPlatform(views::Widget* /*widget*/,
-                                  int /*x*/,
-                                  int /*y*/,
-                                  int /*width*/,
-                                  int /*height*/,
-                                  int /*radius*/,
-                                  bool /*dark*/,
-                                  double /*alpha*/) {}
-
 void SyncInvarNativeViewBoundsPlatform(views::NativeViewHost* host,
                                        void* native_view,
                                        int flyout_top_radius_dip,
@@ -1233,5 +1211,179 @@ bool CanFocusPopupWindowPlatform(views::Widget* widget) {
   HWND window = widget ? views::HWNDForWidget(widget) : nullptr;
   return window && IsWindowEnabled(window) && GetForegroundWindow() == window;
 }
+
+namespace {
+
+constexpr UINT_PTR kZanOnboardingPointerGateTimerId = 0x5A414E60u;
+
+struct WinPointerGateState {
+  HWND overlay = nullptr;
+  HWND child = nullptr;
+  RECT gate_px{0, 0, 0, 0};
+  POINT last_cursor{-1, -1};
+  LONG_PTR orig_ex = 0;
+  bool has_last = false;
+  bool click_through = false;
+  bool dragging_card = false;
+};
+
+WinPointerGateState& PointerGate() {
+  static WinPointerGateState state;
+  return state;
+}
+
+void ApplyPointerGateClickThrough(WinPointerGateState& gate, bool through) {
+  if (!gate.overlay || !IsWindow(gate.overlay)) {
+    gate.click_through = false;
+    return;
+  }
+  if (gate.click_through == through)
+    return;
+  gate.click_through = through;
+  if (through) {
+    const LONG_PTR next = gate.orig_ex | WS_EX_LAYERED | WS_EX_TRANSPARENT;
+    SetWindowLongPtrW(gate.overlay, GWL_EXSTYLE, next);
+    if ((gate.orig_ex & WS_EX_NOREDIRECTIONBITMAP) == 0 &&
+        (gate.orig_ex & WS_EX_LAYERED) == 0) {
+      SetLayeredWindowAttributes(gate.overlay, 0, 255, LWA_ALPHA);
+    }
+  } else {
+    SetWindowLongPtrW(gate.overlay, GWL_EXSTYLE, gate.orig_ex);
+  }
+}
+
+void CALLBACK OnboardingPointerGateTimerProc(HWND hwnd,
+                                             UINT /*msg*/,
+                                             UINT_PTR id,
+                                             DWORD /*time*/) {
+  auto& gate = PointerGate();
+  if (!gate.overlay || gate.overlay != hwnd || !IsWindow(hwnd)) {
+    KillTimer(hwnd, id);
+    gate = {};
+    return;
+  }
+  POINT pt{0, 0};
+  if (!GetCursorPos(&pt))
+    return;
+  const bool inside = PtInRect(&gate.gate_px, pt) != 0;
+  const bool lbtn = (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0;
+  if (lbtn && inside && !gate.dragging_card) {
+    gate.dragging_card = true;
+  } else if (!lbtn && gate.dragging_card) {
+    gate.dragging_card = false;
+  }
+  ApplyPointerGateClickThrough(gate, !inside && !gate.dragging_card);
+  if (inside || !gate.child || !IsWindow(gate.child))
+    return;
+  if (gate.has_last && pt.x == gate.last_cursor.x &&
+      pt.y == gate.last_cursor.y) {
+    return;
+  }
+  gate.last_cursor = pt;
+  gate.has_last = true;
+  POINT client = pt;
+  if (ScreenToClient(gate.child, &client)) {
+    PostMessageW(gate.child, WM_MOUSEMOVE, 0,
+                 MAKELPARAM(static_cast<short>(client.x),
+                            static_cast<short>(client.y)));
+  }
+}
+
+std::map<uintptr_t, LONG_PTR>& UnseenSavedExStyles() {
+  static base::NoDestructor<std::map<uintptr_t, LONG_PTR>> kMap;
+  return *kMap;
+}
+
+}  // namespace
+
+void SetWindowUnseenPlatform(views::Widget* widget, bool unseen) {
+  auto& saved = UnseenSavedExStyles();
+  for (auto it = saved.begin(); it != saved.end();) {
+    if (!IsWindow(reinterpret_cast<HWND>(it->first)))
+      it = saved.erase(it);
+    else
+      ++it;
+  }
+  HWND hwnd = widget ? views::HWNDForWidget(widget) : nullptr;
+  if (!hwnd || !IsWindow(hwnd))
+    return;
+  const uintptr_t key = reinterpret_cast<uintptr_t>(hwnd);
+  if (unseen) {
+    const LONG_PTR ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+    if (saved.find(key) == saved.end())
+      saved[key] = ex;
+    // Windows 11 propagates DWMWA_CLOAK from an owner HWND to its owned
+    // top-level overlay HWND, hiding the onboarding stage itself. Layering the
+    // browser HWND to alpha=0 + WS_EX_TRANSPARENT hides and passes input
+    // through it while keeping the owned overlay uncloaked and visible.
+    SetWindowLongPtrW(hwnd, GWL_EXSTYLE,
+                      ex | WS_EX_LAYERED | WS_EX_TRANSPARENT);
+    SetLayeredWindowAttributes(hwnd, 0, 0, LWA_ALPHA);
+    SetWindowPos(hwnd, nullptr, 0, 0, 0, 0,
+                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE |
+                     SWP_FRAMECHANGED);
+  } else {
+    auto it = saved.find(key);
+    if (it == saved.end())
+      return;
+    const LONG_PTR orig_ex = it->second;
+    saved.erase(it);
+    if (widget->IsClosed())
+      return;
+    SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA);
+    SetWindowLongPtrW(hwnd, GWL_EXSTYLE, orig_ex);
+    SetWindowPos(hwnd, nullptr, 0, 0, 0, 0,
+                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE |
+                     SWP_FRAMECHANGED);
+    RedrawWindow(hwnd, nullptr, nullptr,
+                 RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_ALLCHILDREN);
+  }
+}
+
+void SetUnderDockShadePlatform(int /*x*/,
+                               int /*y*/,
+                               int /*width*/,
+                               int /*height*/,
+                               int /*rgb*/,
+                               double /*alpha*/) {}
+
+void SetWindowPointerGatePlatform(views::Widget* widget,
+                                  void* native_view,
+                                  int x,
+                                  int y,
+                                  int width,
+                                  int height) {
+  auto& gate = PointerGate();
+  if (gate.overlay && IsWindow(gate.overlay)) {
+    KillTimer(gate.overlay, kZanOnboardingPointerGateTimerId);
+    ApplyPointerGateClickThrough(gate, false);
+  }
+  gate = {};
+  HWND overlay = widget ? views::HWNDForWidget(widget) : nullptr;
+  if (!overlay || !IsWindow(overlay) || width <= 0 || height <= 0)
+    return;
+  auto* screen = display::win::GetScreenWin();
+  if (!screen)
+    return;
+  const gfx::Rect px =
+      screen->DIPToScreenRect(overlay, gfx::Rect(x, y, width, height));
+  gate.overlay = overlay;
+  gate.child = static_cast<HWND>(native_view);
+  gate.gate_px = RECT{px.x(), px.y(), px.right(), px.bottom()};
+  gate.orig_ex = GetWindowLongPtrW(overlay, GWL_EXSTYLE);
+  OnboardingPointerGateTimerProc(overlay, WM_TIMER,
+                                 kZanOnboardingPointerGateTimerId, 0);
+  SetTimer(overlay, kZanOnboardingPointerGateTimerId, 16,
+           &OnboardingPointerGateTimerProc);
+}
+
+void SetWindowGlassRegionPlatform(views::Widget* /*widget*/,
+                                  int /*x*/,
+                                  int /*y*/,
+                                  int /*width*/,
+                                  int /*height*/,
+                                  int /*radius*/,
+                                  bool /*dark*/,
+                                  double /*alpha*/) {}
 
 }  // namespace zan

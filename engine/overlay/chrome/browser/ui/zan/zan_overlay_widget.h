@@ -68,7 +68,7 @@ class ZanOverlayWidget : public views::WidgetObserver {
   // kStageLimit into an opening that never asks.
   bool ShowWelcome();
   void StageCard(const gfx::Size& size, const gfx::Vector2d& moved);
-  void EndStage();
+  void EndStage(bool tearing_down = false, bool browser_destroying = false);
   bool Hide();
   // Hides the overlay only while it shows what the host asked for with
   // `intent` (the sidebar leaving Create a Space closes the theme editor on its

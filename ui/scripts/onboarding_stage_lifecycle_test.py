@@ -9,7 +9,7 @@ from cpp_host_harness import ZAN_DIR, compile_and_run, extract_slice
 OVERLAY_CC = (ZAN_DIR / "zan_overlay_widget.cc").read_text(encoding="utf-8")
 
 
-def build_cpp_source() -> str:
+def build_cpp_source(*, is_mac: bool = True, is_win: bool = False) -> str:
     stage_and_hide_block = extract_slice(
         OVERLAY_CC,
         "bool ZanOverlayWidget::ShowWelcome() {\n",
@@ -27,8 +27,8 @@ def build_cpp_source() -> str:
 #include <string>
 #include <utility>
 
-#define BUILDFLAG_INTERNAL_IS_MAC() (1)
-#define BUILDFLAG_INTERNAL_IS_WIN() (0)
+#define BUILDFLAG_INTERNAL_IS_MAC() ({1 if is_mac else 0})
+#define BUILDFLAG_INTERNAL_IS_WIN() ({1 if is_win else 0})
 #define BUILDFLAG(x) BUILDFLAG_INTERNAL_##x()
 #define FROM_HERE 0
 
@@ -189,25 +189,39 @@ struct Screen {{
 }};
 }}  // namespace display
 
+using HWND = void*;
+[[maybe_unused]] constexpr unsigned int GA_ROOT = 2;
+[[maybe_unused]] inline int IsWindow(HWND h) {{ return h != nullptr; }}
+[[maybe_unused]] inline HWND GetForegroundWindow() {{ return nullptr; }}
+[[maybe_unused]] inline HWND GetFocus() {{ return nullptr; }}
+[[maybe_unused]] inline int IsChild(HWND, HWND) {{ return 0; }}
+[[maybe_unused]] inline HWND GetAncestor(HWND h, unsigned int) {{ return h; }}
+[[maybe_unused]] inline HWND SetFocus(HWND h) {{ return h; }}
+
 namespace views {{
 struct PaintAsActiveLock {{}};
 struct Widget {{
   bool fullscreen = false;
   bool visible = false;
   bool minimized = false;
+  bool active = false;
+  bool closed = false;
   int hide_calls = 0;
   ui::ZOrderLevel z_order = ui::ZOrderLevel::kNormal;
   bool IsFullscreen() const {{ return fullscreen; }}
   bool IsVisible() const {{ return visible; }}
   bool IsMinimized() const {{ return minimized; }}
+  bool IsActive() const {{ return active; }}
+  bool IsClosed() const {{ return closed; }}
   void* GetNativeWindow() {{ return this; }}
   void SetZOrderLevel(ui::ZOrderLevel level) {{ z_order = level; }}
   void Hide() {{
     ++hide_calls;
     visible = false;
   }}
-  void Activate() {{}}
+  void Activate() {{ active = true; }}
 }};
+[[maybe_unused]] inline HWND HWNDForWidget(Widget* w) {{ return w; }}
 }}  // namespace views
 
 namespace zan {{
@@ -244,7 +258,7 @@ static ZanInvarLoader* OverlayLoader() {{
   static ZanInvarLoader loader;
   return &loader;
 }}
-static void ParkRemoteLayer(ZanInvarLoader*, int32_t) {{}}
+[[maybe_unused]] inline void ParkRemoteLayer(ZanInvarLoader*, int32_t) {{}}
 
 struct ZanWindowGroup {{
   views::Widget* GetActiveMemberWidget() const {{ return nullptr; }}
@@ -339,7 +353,7 @@ class ZanOverlayWidget {{
 
   bool ShowWelcome();
   void StageCard(const gfx::Size& size, const gfx::Vector2d& moved);
-  void EndStage();
+  void EndStage(bool tearing_down = false, bool browser_destroying = false);
   void OnStageTimeout();
   bool HideHostIntent(const std::string& intent);
   bool Hide();
@@ -570,6 +584,45 @@ int main() {{
     assert(ov.IsShowing());
   }}
 
+  // 12. Teardown EndStage(true) clears stage_ and restores browser visibility
+  //     without calling SetZOrderLevel or SyncBounds on a destroying widget.
+  {{
+    views::Widget bw;
+    g_browser_unseen = false;
+    ZanOverlayWidget ov;
+    ov.browser_widget_ = &bw;
+    assert(ov.ShowWelcome());
+    assert(ov.stage_);
+    assert(ov.widget_->z_order == ui::ZOrderLevel::kSecuritySurface);
+    assert(g_browser_unseen);
+    const int prev_sync = ov.sync_bounds_calls_;
+    ov.EndStage(/*tearing_down=*/true);
+    assert(!ov.stage_);
+    assert(!ov.stage_timer_.IsRunning());
+    assert(!g_browser_unseen);
+    assert(ov.sync_bounds_calls_ == prev_sync);
+    assert(ov.widget_->z_order == ui::ZOrderLevel::kSecuritySurface);
+  }}
+
+  // 12b. When browser_widget is already closing (e.g. Win32 destroys owned
+  //      overlay HWND before browser OnWidgetDestroying), EndStage skips
+  //      SetWindowUnseenPlatform so SetWindowPos(SWP_FRAMECHANGED) never
+  //      re-enters a closing browser HWND.
+  {{
+    views::Widget bw;
+    g_browser_unseen = false;
+    ZanOverlayWidget ov;
+    ov.browser_widget_ = &bw;
+    assert(ov.ShowWelcome());
+    assert(g_browser_unseen);
+    bw.closed = true;
+    const int prev_sync = ov.sync_bounds_calls_;
+    ov.EndStage(/*tearing_down=*/true);
+    assert(!ov.stage_);
+    assert(g_browser_unseen);
+    assert(ov.sync_bounds_calls_ == prev_sync);
+  }}
+
   std::cout << "ONBOARDING_STAGE_LIFECYCLE_TEST_OK\\n";
   return 0;
 }}
@@ -591,9 +644,15 @@ def verify_sidebar_welcome_host_cap() -> None:
 def main() -> None:
     verify_sidebar_welcome_host_cap()
     compile_and_run(
-        build_cpp_source(),
-        "onboarding_stage_lifecycle_test",
+        build_cpp_source(is_mac=True, is_win=False),
+        "onboarding_stage_lifecycle_test_mac",
         prefix="zan-onboarding-stage-",
+        include_overlay=True,
+    )
+    compile_and_run(
+        build_cpp_source(is_mac=False, is_win=True),
+        "onboarding_stage_lifecycle_test_win",
+        prefix="zan-onboarding-stage-win-",
         include_overlay=True,
     )
 

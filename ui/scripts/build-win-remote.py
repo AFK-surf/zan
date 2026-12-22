@@ -72,6 +72,8 @@ def render_remote_pion_toml(shell_toml: str) -> str:
             if re.match(r"^host\s*=", stripped):
                 lines.append('host_remote = { path = "../../deps/invar/packages/host_remote" }')
                 replaced_host = True
+            elif re.match(r"^host_gpu3d\s*=", stripped):
+                continue
             else:
                 lines.append(raw)
     if not replaced_host:
@@ -95,8 +97,9 @@ def stage_remote_package(root: Path, pkg_dir: Path) -> None:
         if pion_file.name == "local_host.pion" or pion_file.name.endswith("_test.pion"):
             continue
         shutil.copy2(pion_file, src_dir / pion_file.name)
-    for metal_file in sorted(shell_src.glob("*.metal")):
-        shutil.copy2(metal_file, src_dir / metal_file.name)
+    for shader_ext in ("*.metal", "*.hlsl"):
+        for shader_file in sorted(shell_src.glob(shader_ext)):
+            shutil.copy2(shader_file, src_dir / shader_file.name)
     shutil.copy2(root / "ui" / "native" / "remote_host.pion", src_dir / "remote_host.pion")
     (pkg_dir / "pion.toml").write_text(
         render_remote_pion_toml((shell_dir / "pion.toml").read_text(encoding="utf-8")), encoding="utf-8"

@@ -37,6 +37,13 @@ rev = "3da708fbb861c642cf05ab3abe7ec4d5dbece458"
 subdir = "packages/flate"
 
 [[package]]
+name = "gpu"
+git = "https://github.com/AFK-surf/pion-native.git"
+ref = "tag:gpu-v0.5.0"
+rev = "aad4f2dae12edb14f828edc074199b114450c67d"
+subdir = "packages/gpu"
+
+[[package]]
 name = "jpeg"
 git = "https://github.com/AFK-surf/pion-packages.git"
 ref = "tag:jpeg-v0.1.1"

@@ -9,6 +9,7 @@ import "ui"
 import "view"
 
 let ob_cat_msl : String = include_str("onboarding_cat.metal")
+let ob_cat_hlsl : String = include_str("onboarding_cat.hlsl")
 
 ///| The picture's frame in head radii, as the site has it: half its width, and the height of its top edge.
 let ob_cat_half_width : Double = 1.18
@@ -147,7 +148,10 @@ pub struct OnboardingCat {
 fn ob_cat_pipeline(part : Int, samples : Int) -> Option[ui::Gpu3dPipeline] {
   ui::Gpu3dPipeline::new(ui::Gpu3dPipelineDesc::{
     ..ui::Gpu3dPipelineDesc::default(),
-    shader: ui::Gpu3dShaderSource::per_backend(msl="#define PART \{part}\n" + ob_cat_msl),
+    shader: ui::Gpu3dShaderSource::per_backend(
+      msl="#define PART \{part}\n" + ob_cat_msl,
+      hlsl="#define PART \{part}\n" + ob_cat_hlsl,
+    ),
     uniform_blocks: [(0, "U")],
     // Nothing is read from the vertex buffer: every vertex is worked out from its index.
     vertex_layout: ui::Gpu3dVertexLayout::{ stride: 4, attrs: [] },
