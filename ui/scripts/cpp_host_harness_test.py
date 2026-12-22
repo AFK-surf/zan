@@ -415,7 +415,9 @@ def test_cas_admission() -> None:
                      (["-isystem", tmp], {}), (["-idirafter", tmp], {}), (["-iquote", tmp], {}),
                      (["-include", "x.h"], {}), (["-imacros", "x.h"], {}), ([f"-I{outside}"], {}),
                      ([], {"CPATH": outside}), ([], {"CPATH": os.pathsep.join([tmp, outside])}),
-                     ([], {"C_INCLUDE_PATH": tmp}), ([], {"CPLUS_INCLUDE_PATH": tmp}), ([], {"LDFLAGS": "-s"}),
+                     ([], {"C_INCLUDE_PATH": tmp}), ([], {"CPLUS_INCLUDE_PATH": tmp}),
+                     ([], {"OBJC_INCLUDE_PATH": tmp}), ([], {"OBJCPLUS_INCLUDE_PATH": tmp}),
+                     ([], {"LDFLAGS": "-s"}),
                      ([], {"CLANG_CONFIG_FILE": "x.cfg"})]
             for extra, env in cases:
                 cmd = ["clang++", "-std=c++20", *extra, str(Path(tmp) / "a.cc"), "-o", str(Path(tmp) / "a")]

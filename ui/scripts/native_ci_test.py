@@ -1740,12 +1740,13 @@ class NativeCI(unittest.TestCase):
         if not cc:
             self.skipTest("no C compiler available")
         harness = SCRIPTS / "cpp_host_harness.py"
-        cas = self.root / "cas"
-        stats = self.root / "stats"
-        src_dir = self.root / "cwd" / "src"
-        work_dir = self.root / "ext_gpu"
-        cwd_dir = self.root / "cwd"
-        out_dir = self.root / "out"
+        root = self.root.resolve()
+        cas = root / "cas"
+        stats = root / "stats"
+        src_dir = root / "cwd" / "src"
+        work_dir = root / "ext_gpu"
+        cwd_dir = root / "cwd"
+        out_dir = root / "out"
         for d in (src_dir, work_dir, cwd_dir, out_dir):
             d.mkdir(parents=True, exist_ok=True)
         local_h = src_dir / "local.h"
@@ -1761,7 +1762,15 @@ class NativeCI(unittest.TestCase):
         )
         env = dict(os.environ, ZAN_CPP_CAS_DIR=str(cas), ZAN_CPP_CAS_STATS=str(stats))
 
-        def compile_obj(flag_val: int, *, cwd: Path = cwd_dir, out_path: Path = obj, cli_out: Path | None = None):
+        def compile_obj(
+            flag_val: int,
+            *,
+            cwd: Path = cwd_dir,
+            out_path: Path = obj,
+            cli_out: Path | None = None,
+            extra_env: dict[str, str] | None = None,
+        ):
+            run_env = dict(env, **(extra_env or {}))
             return subprocess.run(
                 [
                     sys.executable, "-B", str(harness), "--cas-compile",
@@ -1769,7 +1778,7 @@ class NativeCI(unittest.TestCase):
                     cc, "-O2", f"-DFLAG_VAL={flag_val}", f"-I{src_dir}", f"-I{work_dir}",
                     "-c", str(src_c), "-o", str(out_path),
                 ],
-                cwd=cwd, env=env, capture_output=True, text=True,
+                cwd=cwd, env=run_env, capture_output=True, text=True,
             )
 
         import cpp_host_harness
@@ -1822,6 +1831,13 @@ class NativeCI(unittest.TestCase):
             0,
         )
 
+        # Objective-C/Objective-C++ include search env vars must bypass CAS rather than reusing a cached .o.
+        for idx, objc_var in enumerate(("OBJC_INCLUDE_PATH", "OBJCPLUS_INCLUDE_PATH"), start=1):
+            obj.unlink()
+            self.assertEqual(compile_obj(200, extra_env={objc_var: str(src_dir)}).returncode, 0, objc_var)
+            self.assertEqual(counts(), {"hit": 1, "miss": 5, "bypass": idx, "fail": 0}, objc_var)
+            self.assertTrue(obj.is_file(), objc_var)
+
         # Link flags and binary inputs must always bypass the cache so dynamic/object deps are never masked.
         with mock.patch.dict(os.environ, {"ZAN_CPP_CAS_DIR": str(cas), "ZAN_CPP_CAS_STATS": str(stats)}):
             for extra in (["-framework", "Foundation"], ["-Wl,-dead_strip"], [str(obj)]):
@@ -1872,14 +1888,62 @@ class NativeCI(unittest.TestCase):
                 for forbidden in ("-framework", "-dynamiclib", "-Wl,"):
                     self.assertNotIn(forbidden, inv, f"{name} must keep links uncached: {inv}")
 
-        # Gate 10f and 10g fail loudly instead of silently timing out in pump_until.
-        for gate, rc_text in (("Gate 10f", "return 29;"), ("Gate 10g", "return 30;")):
-            pos = smoke_text.index(f"FAIL: {gate}")
-            block = smoke_text[max(0, pos - 350):pos + 320]
-            self.assertIn("!pump_until(", block)
-            self.assertIn('isEqualToString:@"Docs1.example/"', block)
-            self.assertIn("NSMakeRange(4, 10)", block)
-            self.assertIn(rc_text, block)
+        # Gate 10f and 10g fail loudly instead of silently timing out in pump_until (both initial-query pre-wait and autocomplete).
+        for gate, pre_wait, rc_text in (
+            ("Gate 10f", 'isEqualToString:@"https://old.example"', "return 29;"),
+            ("Gate 10g", 'length] == 0', "return 30;"),
+        ):
+            pre_pos = smoke_text.index(f"FAIL: {gate} — expected")
+            pre_block = smoke_text[max(0, pre_pos - 260):pre_pos + 260]
+            self.assertIn("!pump_until(", pre_block)
+            self.assertIn(pre_wait, pre_block)
+            self.assertIn(rc_text, pre_block)
+
+            ac_pos = smoke_text.index(f"FAIL: {gate} — expected inline autocomplete")
+            ac_block = smoke_text[max(0, ac_pos - 350):ac_pos + 320]
+            self.assertIn("!pump_until(", ac_block)
+            self.assertIn('isEqualToString:@"Docs1.example/"', ac_block)
+            self.assertIn("NSMakeRange(4, 10)", ac_block)
+            self.assertIn(rc_text, ac_block)
+
+    def test_verify_native_ui_drains_gpu_pid_and_prints_log_when_remote_test_fails(self):
+        verify_text = (SCRIPTS / "verify-native-ui.sh").read_text(encoding="utf-8")
+        start = verify_text.index("REMOTE_TEST_RC=0")
+        end = verify_text.index('if [ ! -f "$SELF_DIR/remote-gpu/skipped" ]; then', start)
+        block = verify_text[start:end]
+        self.assertIn('|| REMOTE_TEST_RC=$?', block)
+        self.assertIn('wait "$GPU_PID" || GPU_RC=$?', block)
+        self.assertIn('cat "$SELF_DIR/mac-gpu.out"', block)
+        self.assertLess(block.index('|| REMOTE_TEST_RC=$?'), block.index('wait "$GPU_PID" || GPU_RC=$?'))
+        self.assertLess(block.index('cat "$SELF_DIR/mac-gpu.out"'), block.index('exit "$REMOTE_TEST_RC"'))
+        self.assertLess(block.index('cat "$SELF_DIR/mac-gpu.out"'), block.index('exit "$GPU_RC"'))
+
+        if os.name == "nt":
+            # POSIX shell execution runs in native-ui-offline; on Windows "bash" resolves to the WSL stub.
+            return
+
+        fake_root = self.root / "fake_root"
+        (fake_root / "ui" / "scripts").mkdir(parents=True, exist_ok=True)
+        (fake_root / "ui" / "scripts" / "remote_test.sh").write_text(
+            '#!/usr/bin/env bash\nexit "${FAKE_REMOTE_RC:-0}"\n',
+            encoding="utf-8",
+        )
+        for remote_rc, gpu_rc, want_rc in ((0, 0, 0), (7, 0, 7), (0, 9, 9), (7, 9, 7)):
+            self_dir = self.root / f"self_{remote_rc}_{gpu_rc}"
+            self_dir.mkdir(parents=True, exist_ok=True)
+            harness_sh = (
+                "set -euo pipefail\n"
+                f'ROOT="{fake_root}"\n'
+                f'SELF_DIR="{self_dir}"\n'
+                f'FAKE_REMOTE_RC={remote_rc}\n'
+                "export FAKE_REMOTE_RC\n"
+                f'(printf "GPU_LOG_MARKER_{remote_rc}_{gpu_rc}\\n" >"$SELF_DIR/mac-gpu.out"; exit {gpu_rc}) &\n'
+                "GPU_PID=$!\n"
+                f"{block}\n"
+            )
+            proc = subprocess.run(["bash", "-c", harness_sh], capture_output=True, text=True)
+            self.assertEqual(proc.returncode, want_rc, (remote_rc, gpu_rc, proc.stdout, proc.stderr))
+            self.assertIn(f"GPU_LOG_MARKER_{remote_rc}_{gpu_rc}", proc.stdout, (remote_rc, gpu_rc))
 
 
 if __name__ == "__main__":

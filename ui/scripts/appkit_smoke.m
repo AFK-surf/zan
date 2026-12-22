@@ -580,7 +580,11 @@ int main(int argc, const char **argv) {
         "\"overlay\":{\"open\":true,\"seq\":7,\"intent\":\"navigate\",\"scope\":\"all\",\"initialQuery\":\"https://old.example\"},"
         "\"tabs\":[{\"id\":11,\"title\":\"Docs One\",\"url\":\"https://docs1.example\"},{\"id\":42,\"title\":\"Docs Two\",\"url\":\"https://docs2.example\"}]}";
     push(sidOv, ovCmdLArrow, (uint32_t)strlen(ovCmdLArrow));
-    pump_until(^BOOL { return [[(id)vOv valueForKey:@"mirror"] isEqualToString:@"https://old.example"]; }, 5.0);
+    if (!pump_until(^BOOL { return [[(id)vOv valueForKey:@"mirror"] isEqualToString:@"https://old.example"]; }, 5.0)) {
+      fprintf(stderr, "FAIL: Gate 10f — expected initial query https://old.example before typing Docs (mirror=%s)\n",
+              [(NSString *)[(id)vOv valueForKey:@"mirror"] UTF8String] ?: "(null)");
+      return 29;
+    }
     [vOv insertText:@"Docs" replacementRange:NSMakeRange(NSNotFound, 0)];
     if (!pump_until(^BOOL {
           return [[(id)vOv valueForKey:@"mirror"] isEqualToString:@"Docs1.example/"] &&
@@ -609,7 +613,11 @@ int main(int argc, const char **argv) {
         "\"overlay\":{\"open\":true,\"seq\":8,\"intent\":\"newTab\",\"scope\":\"all\",\"initialQuery\":\"\"},"
         "\"tabs\":[{\"id\":11,\"title\":\"Docs One\",\"url\":\"https://docs1.example\"},{\"id\":42,\"title\":\"Docs Two\",\"url\":\"https://docs2.example\"}]}";
     push(sidOv, ovCmdTArrow, (uint32_t)strlen(ovCmdTArrow));
-    pump_until(^BOOL { return [[(id)vOv valueForKey:@"mirror"] length] == 0; }, 5.0);
+    if (!pump_until(^BOOL { return [[(id)vOv valueForKey:@"mirror"] length] == 0; }, 5.0)) {
+      fprintf(stderr, "FAIL: Gate 10g — expected empty initial query before typing Docs (mirror=%s)\n",
+              [(NSString *)[(id)vOv valueForKey:@"mirror"] UTF8String] ?: "(null)");
+      return 30;
+    }
     [vOv insertText:@"Docs" replacementRange:NSMakeRange(NSNotFound, 0)];
     if (!pump_until(^BOOL {
           return [[(id)vOv valueForKey:@"mirror"] isEqualToString:@"Docs1.example/"] &&
