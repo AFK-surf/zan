@@ -4,6 +4,7 @@
 // Windows's acrylic (hostapi::set_window_backdrop_rect). Where the host refuses (software rendering, transparency effects
 // off, a remote session) or does not know the message, the tray is solid.
 
+import "proto"
 import "shell_ui"
 import "signals"
 import "ui"
@@ -25,8 +26,8 @@ fn zan_mru_switcher_surface(
   if in_canvas {
     return (fn() { shell_ui::MruSwitcherMaterial::Painted }, fn(_, _) { () })
   }
-  match ui::platform() {
-    1 => (fn() { if store.mru_glass_backed.get() { shell_ui::MruSwitcherMaterial::SystemGlass } else { shell_ui::MruSwitcherMaterial::Solid } }, fn(tray, at) {
+  if proto::keys_are_macos(ui::platform()) {
+    (fn() { if store.mru_glass_backed.get() { shell_ui::MruSwitcherMaterial::SystemGlass } else { shell_ui::MruSwitcherMaterial::Solid } }, fn(tray, at) {
       // (the opening this tray last had glass laid for: what it lets go of, never what has since come up in its place)
       let laid_for = signals::ref_new(0)
       let ask = fn(seq : Int, region : String) -> Unit {
@@ -40,13 +41,13 @@ fn zan_mru_switcher_surface(
       }, at_start=true)
       tray.owns(fn() { if laid_for.v > 0 { ask(0, zan_glass_region_json(laid_for.v, (0.0, 0.0, 0.0, 0.0), false)) } }) |> ignore
     })
-    3 => {
-      let backed = signals::signal(false)
-      (fn() { if backed.get() { shell_ui::MruSwitcherMaterial::Acrylic } else { shell_ui::MruSwitcherMaterial::Solid } }, fn(tray, _) {
-        backed.set(false)
-        zan_menu_follow_backdrop(tray, backed, fn() { store.overlay_open.get() }, fn() { store.overlay_seq.get().to_string() }, radius=shell_ui::MRU_SWITCHER_RADIUS, unfolds=false)
-      })
-    }
-    _ => (fn() { shell_ui::MruSwitcherMaterial::Solid }, fn(_, _) { () })
+  } else if ui::platform() == 3 {
+    let backed = signals::signal(false)
+    (fn() { if backed.get() { shell_ui::MruSwitcherMaterial::Acrylic } else { shell_ui::MruSwitcherMaterial::Solid } }, fn(tray, _) {
+      backed.set(false)
+      zan_menu_follow_backdrop(tray, backed, fn() { store.overlay_open.get() }, fn() { store.overlay_seq.get().to_string() }, radius=shell_ui::MRU_SWITCHER_RADIUS, unfolds=false)
+    })
+  } else {
+    (fn() { shell_ui::MruSwitcherMaterial::Solid }, fn(_, _) { () })
   }
 }

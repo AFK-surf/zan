@@ -44,7 +44,9 @@ fn mrx_push(store : SidebarStore, overlay : String) -> Unit {
 
 let MRX_CLOSED : String = "\"overlay\":{\"open\":false,\"seq\":1,\"intent\":\"mruSwitcher\"}"
 
-fn mrx_shut(calls : Array[String], w~ : Double = 1280.0, h~ : Double = 800.0, dark~ : Bool = false, decodes~ : Bool = true, platform~ : Int = 0, canvas~ : Bool = false) -> (SidebarStore, ui::Tester) {
+/// `platform` as `ui::platform` numbers them: 0 macOS, 3 Windows; by default Linux, a pointer and nothing to
+/// blur the page.
+fn mrx_shut(calls : Array[String], w~ : Double = 1280.0, h~ : Double = 800.0, dark~ : Bool = false, decodes~ : Bool = true, platform~ : Int = 5, canvas~ : Bool = false) -> (SidebarStore, ui::Tester) {
   // (each call tracked as entry.pion's invoke_host does, so what the host answers goes the way it really does)
   let itself : signals::Ref[Option[SidebarStore]] = signals::ref_new(None)
   let req = signals::ref_new(0L)
@@ -65,7 +67,7 @@ fn mrx_shut(calls : Array[String], w~ : Double = 1280.0, h~ : Double = 800.0, da
   (store, t)
 }
 
-fn mrx_open(calls : Array[String], n : Int, w~ : Double = 1280.0, h~ : Double = 800.0, dark~ : Bool = false, decodes~ : Bool = true, platform~ : Int = 0, canvas~ : Bool = false) -> (SidebarStore, ui::Tester) {
+fn mrx_open(calls : Array[String], n : Int, w~ : Double = 1280.0, h~ : Double = 800.0, dark~ : Bool = false, decodes~ : Bool = true, platform~ : Int = 5, canvas~ : Bool = false) -> (SidebarStore, ui::Tester) {
   let (store, t) = mrx_shut(calls, w=w, h=h, dark=dark, decodes=decodes, platform=platform, canvas=canvas)
   mrx_push(store, mrx_overlay(mrx_items(n), selected=if n > 1 { 1 } else { 0 }))
   t.draw()
@@ -153,7 +155,7 @@ fn mrx_decoded(t : ui::Tester, ok : Bool) -> Unit {
 test "mru switcher: in the middle of the window on its first frame at 1, 3 and 5 tabs, as many whole cards of one size as fit down to 360, its shadow whole too, in every material and both appearances" {
   with_zan_test_globals(fn() {
     // (what lies under the tray: nothing that blurs the page, macOS's glass, the page itself in the same canvas)
-    for made in [(0, false, "solid"), (1, false, "system glass"), (0, true, "painted")] {
+    for made in [(5, false, "solid"), (0, false, "system glass"), (5, true, "painted")] {
       for dark in [false, true] {
         for size in [(1280.0, 800.0), (801.0, 601.0), (640.0, 500.0), (480.0, 400.0), (360.0, 400.0)] {
           let (w, h) = size
@@ -224,7 +226,7 @@ test "mru switcher on macOS: the system's glass is laid under the tray as it sta
       calls.clear()
       out.join(" ")
     }
-    let (store, t) = mrx_open(calls, 5, platform=1)
+    let (store, t) = mrx_open(calls, 5, platform=0)
     let at = region()
     debug_assert(at == "{\"seq\":1,\"x\":226,\"y\":323,\"w\":828,\"h\":154,\"r\":20,\"dark\":false,\"a\":100}", "under the tray: " + at)
     // The choice moved, a still come in: nothing new to lay.
@@ -232,6 +234,15 @@ test "mru switcher on macOS: the system's glass is laid under the tray as it sta
     t.run_for(300.0)
     let still = region()
     debug_assert(still == "", "told once: " + still)
+    // Too narrow for five, and wide again: the glass as wide as the cards there are, for the same opening.
+    t.resize(640.0, 800.0)
+    t.draw()
+    let narrow = region()
+    debug_assert(narrow == "{\"seq\":1,\"x\":70,\"y\":323,\"w\":500,\"h\":154,\"r\":20,\"dark\":false,\"a\":100}", "three fit: " + narrow)
+    t.resize(1280.0, 800.0)
+    t.draw()
+    let wide = region()
+    debug_assert(wide == at, "five again: " + wide)
     mrx_push(store, mrx_overlay(mrx_items(3)))
     t.draw()
     let three = region()
@@ -266,7 +277,7 @@ test "mru switcher on macOS: the system's glass is laid under the tray as it sta
     let other = region()
     debug_assert(other == "", "no other overlay asks for it: " + other)
     t.dispose()
-    let (_, d) = mrx_open(calls, 1, platform=1, dark=true)
+    let (_, d) = mrx_open(calls, 1, platform=0, dark=true)
     let dark = region()
     debug_assert(dark.contains("\"dark\":true,"), "dark: " + dark)
     d.dispose()
@@ -281,7 +292,7 @@ test "mru switcher on macOS: solid till the host says the glass is laid, and whe
       let solid = shell_ui::mru_switcher_wash(shell_ui::MruSwitcherMaterial::Solid, dark)
       let glass = shell_ui::mru_switcher_wash(shell_ui::MruSwitcherMaterial::SystemGlass, dark)
       let calls : Array[String] = []
-      let (store, t) = mrx_open(calls, 5, dark=dark, platform=1)
+      let (store, t) = mrx_open(calls, 5, dark=dark, platform=0)
       let open = fn(seq : Int) { mrx_push(store, mrx_overlay(mrx_items(5), seq=seq)); t.draw() }
       debug_assert(mrx_ground(t) == solid && mrx_glass_asks(store).length() == 1, "not answered yet: \{mrx_ground(t)}")
       // An older host, then one that turns it down.
@@ -316,6 +327,24 @@ test "mru switcher on macOS: solid till the host says the glass is laid, and whe
       t.draw()
       debug_assert(mrx_ground(t) == solid && store.status_notice.untracked() == "", "its own refused: \{mrx_ground(t)}")
       t.dispose()
+    }
+  })
+}
+
+test "mru switcher on neither macOS nor Windows: solid, and no glass asked for" {
+  with_zan_test_globals(fn() {
+    // (iOS, Android, a browser, Linux)
+    for platform in [1, 2, 4, 5] {
+      for dark in [false, true] {
+        let calls : Array[String] = []
+        let (store, t) = mrx_open(calls, 5, dark=dark, platform=platform)
+        // (even with a yes left from elsewhere)
+        store.mru_glass_backed.set(true)
+        t.draw()
+        debug_assert(mrx_ground(t) == shell_ui::mru_switcher_wash(shell_ui::MruSwitcherMaterial::Solid, dark), "on \{platform}: \{mrx_ground(t)}")
+        t.dispose()
+        debug_assert(!calls.join(",").contains("overlayGlassRegion"), "on \{platform}: " + calls.join(","))
+      }
     }
   })
 }
