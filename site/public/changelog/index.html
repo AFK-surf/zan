@@ -31,6 +31,24 @@
   </header>
 
   <main class="cl-list">
+    <article class="cl-entry" id="v0.5.17">
+      <div class="cl-meta">
+        <span class="cl-ver">v0.5.17</span>
+        <time class="cl-date" datetime="2026-12-22">December 22, 2026</time>
+        <span class="cl-chip">Chromium 159 Stable</span>
+      </div>
+      <h2 class="cl-summary">macOS first-run onboarding &amp; multi-browser import, Space-adaptive sidebar hover tooltips, cascading More Tools submenu, Arc tab-close focus &amp; hover sidebar persistence, Windows menu/icon/Little Zan polish, passkey &amp; updater hardening, rebuilt M159 hosts</h2>
+      <ul class="cl-items">
+        <li><strong>macOS first-run onboarding &amp; multi-browser import (#1023, #1024, #1025, #1026, #1027, #1044, #1045, #1048, #1050)</strong>: Launches first run on macOS with a fullscreen Metal 3D sunset cat and opening light animation that transitions into Welcome and sequential multi-browser import in one window, serializes multi-source extension and scan transitions with state cleanup on Space switch, decouples welcome auto-show from <code>--no-first-run</code>, and gates Replay UI and About search by host capabilities.</li>
+        <li><strong>Space-adaptive sidebar hover tooltips (#1072)</strong>: Adds Direction C hover tooltips for sidebar tabs and controls that adapt their surface and contrast to the active Space theme.</li>
+        <li><strong>App Menu cascading More Tools submenu (#1065)</strong>: Replaces the inline page swap in the App Menu popup with a native hover-activated cascading <strong>More Tools</strong> submenu.</li>
+        <li><strong>Tab close focus &amp; hover sidebar persistence (#1049, #1062)</strong>: Aligns post-close tab focus selection with Arc’s sibling-chain and spatial fallback rules, and keeps the hover-expanded sidebar open while context or transient pop-up menus are active.</li>
+        <li><strong>Windows context menus, icon &amp; Little Zan polish (#1074, #1058, #1067, #1046)</strong>: Improves visual distinction of disabled rows and keycaps in Windows page context menus, replaces the cropped Windows app icon with the full sunset cat head asset, enables resizing Little Zan from its top edge, and handles Win32 virtual-key shortcuts in Little Zan’s unhandled-key callback.</li>
+        <li><strong>Passkey &amp; updater hardening (#1055, #1064, #1047, #1037)</strong>: Declares macOS Bluetooth (<code>caBLE</code>) usage for passkeys, reuses the existing Windows machine-wide install root, stops the macOS <strong>Restart to Update</strong> loop while surfacing relaunch failure notices, enforces the Apple codesign anchor and downgrade guard on macOS updates, and takes ADR-011 busy-refusal revocations from verified updater state.</li>
+        <li><strong>Engine</strong>: Rebuilt both <code>darwin-arm64</code> (<code>161.14 MiB</code>, <code>0.5.16 → 0.5.17</code> <code>.zdelta</code> <code>69.87 MiB</code>, <code>-56.6%</code>, built at <code>7d0e8e7a</code>) and <code>win32-x64</code> (<code>211.43 MiB</code>, <code>0.5.16 → 0.5.17</code> <code>.zdelta</code> <code>122.52 MiB</code>, <code>-42.1%</code>, built at <code>7d0e8e7a</code>) <code>0.5.17-m159.0.8154.113</code> hosts on Chromium Stable <code>159.0.8154.113</code> (<code>d5259508</code>) hosted on <code>https://engine.zan.bz</code>, paired with Pion <code>e9451f7b</code> and Invar <code>2f860c18</code> (0 post-cut engine commits).</li>
+      </ul>
+    </article>
+
     <article class="cl-entry" id="v0.5.16">
       <div class="cl-meta">
         <span class="cl-ver">v0.5.16</span>

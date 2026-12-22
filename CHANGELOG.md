@@ -6,6 +6,19 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.5.17] - 2026-12-22
+
+### Added & Improved
+- **macOS first-run onboarding & multi-browser import (#1023, #1024, #1025, #1026, #1027, #1044, #1045, #1048, #1050)**: Launches first run on macOS with a fullscreen Metal 3D sunset cat and opening light animation that transitions into Welcome and sequential multi-browser import in one window, serializes multi-source extension and scan transitions with state cleanup on Space switch, decouples welcome auto-show from `--no-first-run`, and gates Replay UI and About search by host capabilities.
+- **Space-adaptive sidebar hover tooltips (#1072)**: Adds Direction C hover tooltips for sidebar tabs and controls that adapt their surface and contrast to the active Space theme.
+- **App Menu cascading More Tools submenu (#1065)**: Replaces the inline page swap in the App Menu popup with a native hover-activated cascading **More Tools** submenu.
+- **Tab close focus & hover sidebar persistence (#1049, #1062)**: Aligns post-close tab focus selection with Arc’s sibling-chain and spatial fallback rules, and keeps the hover-expanded sidebar open while context or transient pop-up menus are active.
+- **Windows context menus, icon & Little Zan polish (#1074, #1058, #1067, #1046)**: Improves visual distinction of disabled rows and keycaps in Windows page context menus, replaces the cropped Windows app icon with the full sunset cat head asset, enables resizing Little Zan from its top edge, and handles Win32 virtual-key shortcuts in Little Zan’s unhandled-key callback.
+- **Passkey & updater hardening (#1055, #1064, #1047, #1037)**: Declares macOS Bluetooth (`caBLE`) usage for passkeys, reuses the existing Windows machine-wide install root, stops the macOS **Restart to Update** loop while surfacing relaunch failure notices, enforces the Apple codesign anchor and downgrade guard on macOS updates, and takes ADR-011 busy-refusal revocations from verified updater state.
+
+### Engine
+- Rebuilt both `darwin-arm64` (`161.14 MiB`, `0.5.16 → 0.5.17` `.zdelta` `69.87 MiB`, `-56.6%`, built at `7d0e8e7a`) and `win32-x64` (`211.43 MiB`, `0.5.16 → 0.5.17` `.zdelta` `122.52 MiB`, `-42.1%`, built at `7d0e8e7a`) `0.5.17-m159.0.8154.113` hosts on Chromium Stable `159.0.8154.113` (`d5259508`) hosted on `https://engine.zan.bz`, paired with Pion `e9451f7b` and Invar `2f860c18` (0 post-cut engine commits).
+
 ## [0.5.16] - 2026-12-21
 
 ### Added & Improved
