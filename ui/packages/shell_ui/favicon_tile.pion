@@ -408,6 +408,17 @@ pub fn shell_site_icon_known_scoped(ns : String, host : String) -> Bool {
   fav_by_site.contains(sk) || fav_missed.contains(sk)
 }
 
+///| Stale-While-Revalidate (SWR) loading predicate for sidebar site tiles: show the breathing
+///| skeleton only while `loading()` is true AND no cached icon exists yet for `(scope_by(), host_by())`.
+///| Short-circuits on `!loading()` so idle rows add zero icon-cache subscriptions.
+pub fn shell_favicon_needs_skeleton(
+  loading : () -> Bool,
+  scope_by : () -> String,
+  host_by : () -> String,
+) -> Bool {
+  loading() && shell_site_icon_scoped(scope_by(), host_by()).is_none()
+}
+
 ///| Registers the icons again before a frame that finds them gone (a host or the offscreen renderer resets its
 ///| pictures after the tree is built). One hook for every tile, put anew as a tile mounts (a test that cleared the
 ///| hooks leaves a stale id; removing it is a no-op).

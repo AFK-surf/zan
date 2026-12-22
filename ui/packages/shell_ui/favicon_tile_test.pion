@@ -245,3 +245,254 @@ test "favicon host key parity, chrome-extension/chrome schemes, port isolation, 
     debug_assert(faults.length() == 0, "65 chrome-extension tiles must stay <= 64 fanout")
   })
 }
+
+fn swr_test_png(raw : Array[Int]) -> Bytes {
+  let b = Bytes::new(raw.length())
+  let mut i = 0
+  while i < raw.length() {
+    b[i] = raw[i].to_byte()
+    i += 1
+  }
+  b
+}
+
+test "favicon SWR: shell_favicon_needs_skeleton and icon_rail keep cached icons visible while reloading and swap seamlessly" {
+  with_shell_test_cache(["p:swr-rail"], fn() {
+    let png_fav = swr_test_png([137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1, 8, 2, 0, 0, 0, 144, 119, 83, 222, 0, 0, 0, 12, 73, 68, 65, 84, 120, 156, 99, 184, 163, 166, 6, 0, 3, 10, 1, 41, 224, 240, 201, 83, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130])
+    let png_pin = swr_test_png([137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1, 8, 2, 0, 0, 0, 144, 119, 83, 222, 0, 0, 0, 12, 73, 68, 65, 84, 120, 156, 99, 80, 77, 126, 13, 0, 2, 36, 1, 116, 154, 26, 65, 212, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130])
+    let png_spa = swr_test_png([137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1, 8, 2, 0, 0, 0, 144, 119, 83, 222, 0, 0, 0, 12, 73, 68, 65, 84, 120, 156, 99, 16, 91, 236, 5, 0, 1, 214, 1, 4, 158, 168, 230, 107, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130])
+    let png_spb = swr_test_png([137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1, 8, 2, 0, 0, 0, 144, 119, 83, 222, 0, 0, 0, 12, 73, 68, 65, 84, 120, 156, 99, 120, 21, 193, 3, 0, 3, 126, 1, 79, 161, 91, 242, 2, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130])
+    let png_fav2 = swr_test_png([137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1, 8, 2, 0, 0, 0, 144, 119, 83, 222, 0, 0, 0, 12, 73, 68, 65, 84, 120, 156, 99, 152, 108, 252, 10, 0, 3, 13, 1, 177, 202, 123, 101, 26, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130])
+    let png_spb2 = swr_test_png([137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1, 8, 2, 0, 0, 0, 144, 119, 83, 222, 0, 0, 0, 12, 73, 68, 65, 84, 120, 156, 99, 96, 219, 118, 5, 0, 2, 86, 1, 145, 5, 109, 90, 179, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130])
+    let png_cfav = swr_test_png([137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1, 8, 2, 0, 0, 0, 144, 119, 83, 222, 0, 0, 0, 12, 73, 68, 65, 84, 120, 156, 99, 184, 173, 94, 14, 0, 3, 90, 1, 122, 208, 102, 3, 76, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130])
+    let png_ctab = swr_test_png([137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1, 8, 2, 0, 0, 0, 144, 119, 83, 222, 0, 0, 0, 12, 73, 68, 65, 84, 120, 156, 99, 56, 213, 197, 2, 0, 3, 122, 1, 89, 201, 161, 92, 9, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130])
+    let png_navb = swr_test_png([137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1, 8, 2, 0, 0, 0, 144, 119, 83, 222, 0, 0, 0, 12, 73, 68, 65, 84, 120, 156, 99, 240, 119, 123, 10, 0, 2, 98, 1, 123, 193, 38, 127, 113, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130])
+    let h_fav = proto::favicon_hash(png_fav)
+    let h_pin = proto::favicon_hash(png_pin)
+    let h_spa = proto::favicon_hash(png_spa)
+    let h_spb = proto::favicon_hash(png_spb)
+    let h_fav2 = proto::favicon_hash(png_fav2)
+    let h_spb2 = proto::favicon_hash(png_spb2)
+    let h_cfav = proto::favicon_hash(png_cfav)
+    let h_ctab = proto::favicon_hash(png_ctab)
+    let h_navb = proto::favicon_hash(png_navb)
+
+    // 1. Direct predicate semantics + short-circuit on !loading() (zero shard registration when idle).
+    let baseline = fav_site_groups.length()
+    let stop_idle = signals::effect_scope(fn() {
+      let _ = signals::effect(fn() {
+        let _ = shell_favicon_needs_skeleton(fn() { false }, fn() { "p:swr-rail" }, fn() { "idle-only.example" })
+      })
+    })
+    debug_assert(fav_site_groups.length() == baseline, "idle !loading() must short-circuit without creating site shards")
+    stop_idle()
+    debug_assert(
+      shell_favicon_needs_skeleton(fn() { true }, fn() { "p:swr-rail" }, fn() { "https://uncached.example/" }),
+      "loading without cached icon must show skeleton",
+    )
+    shell_site_icon_put_scoped("p:swr-rail", "docs.example.com", h_fav, png_fav)
+    shell_site_icon_put_scoped("p:swr-rail", "mail.example.com", h_pin, png_pin)
+    shell_site_icon_put_scoped("p:swr-rail", "split-a.example.com", h_spa, png_spa)
+    shell_site_icon_put_scoped("p:swr-rail", "github.com", h_spb, png_spb)
+    debug_assert(
+      !shell_favicon_needs_skeleton(fn() { true }, fn() { "p:swr-rail" }, fn() { "https://github.com/AFK-surf/zan" }),
+      "loading with cached icon must NOT show skeleton",
+    )
+
+    // 2. Full Icon Rail: Favorites, Pinned, Split View, and Today tiles, each with a distinct PNG hash.
+    let cached_loading = signals::signal(true)
+    let cold_loading = signals::signal(false)
+    let split_b_url = signals::signal("https://github.com/AFK-surf/zan")
+    let field = ui::Field::new()
+    let suggest = signals::signal_by(
+      proto::OmniSuggestState::{ open: false, query: "", items: [], selected: -1, touched: false },
+      same=fn(_a, _b) { false },
+    )
+    let favs = fn() -> Array[ShellFavoriteItem] {
+      [
+        ShellFavoriteItem::{
+          id: "f1",
+          title: "Docs",
+          url: "https://docs.example.com/",
+          monogram: "D",
+          accent_rgba: 0x3B82F6FFL,
+          active: false,
+          tab_id: "t-fav1",
+          loading: cached_loading.get(),
+          audible: false,
+          muted: false,
+          discarded: false,
+        },
+        ShellFavoriteItem::{
+          id: "f2",
+          title: "Cold Fav",
+          url: "https://cold-fav.example.com/",
+          monogram: "C",
+          accent_rgba: 0x10B981FFL,
+          active: false,
+          tab_id: "t-fav2",
+          loading: cold_loading.get(),
+          audible: false,
+          muted: false,
+          discarded: false,
+        },
+      ]
+    }
+    let tabs = fn() -> Array[ShellTabItem] {
+      [
+        ShellTabItem::{
+          id: "t-pin",
+          title: "Pinned Mail",
+          url: "https://mail.example.com/",
+          folder_id: "",
+          space_id: "sp-work",
+          pinned: true,
+          favorite: false,
+          active: false,
+          playing_audio: false,
+          muted: false,
+          loading: cached_loading.get(),
+          split_id: "",
+          unloaded: false,
+          discarded: false,
+        },
+        ShellTabItem::{
+          id: "t-split-a",
+          title: "Split A",
+          url: "https://split-a.example.com/",
+          folder_id: "",
+          space_id: "sp-work",
+          pinned: false,
+          favorite: false,
+          active: false,
+          playing_audio: false,
+          muted: false,
+          loading: cached_loading.get(),
+          split_id: "s1",
+          unloaded: false,
+          discarded: false,
+        },
+        ShellTabItem::{
+          id: "t-split-b",
+          title: "Split B",
+          url: split_b_url.get(),
+          folder_id: "",
+          space_id: "sp-work",
+          pinned: false,
+          favorite: false,
+          active: true,
+          playing_audio: false,
+          muted: false,
+          loading: cached_loading.get(),
+          split_id: "s1",
+          unloaded: false,
+          discarded: false,
+        },
+        ShellTabItem::{
+          id: "t-cold",
+          title: "Cold Tab",
+          url: "https://cold-tab.example.com/",
+          folder_id: "",
+          space_id: "sp-work",
+          pinned: false,
+          favorite: false,
+          active: false,
+          playing_audio: false,
+          muted: false,
+          loading: cold_loading.get(),
+          split_id: "",
+          unloaded: false,
+          discarded: false,
+        },
+      ]
+    }
+    let model = ShellModel::{
+      ..ntp_test_model(field, suggest),
+      dark: fn() { false },
+      favicon_scope: fn() { "p:swr-rail" },
+      favorites: favs,
+      tabs: tabs,
+      pinned_tabs: fn() {
+        let out : Array[ShellTabItem] = []
+        for item in tabs() {
+          if item.pinned {
+            out.push(item)
+          }
+        }
+        out
+      },
+      today_tab_ids: fn() { ["t-split-a", "t-split-b", "t-cold"] },
+      tab_by_id: fn(id : String) -> Option[ShellTabItem] {
+        for item in tabs() {
+          if item.id == id {
+            return Some(item)
+          }
+        }
+        None
+      },
+      active_tab_id: fn() { "t-split-b" },
+    }
+    let rail = ShellRail::{
+      on: fn() { true },
+      expand: fn() { () },
+    }
+    let t = ui::Tester::tree(fn(root : view::View) -> Unit {
+      build_icon_rail(root, model, fn(_) { () }, None, rail, fn() { 0.0 }, fn() { 0.0 }, fn() { false }, None)
+    }, w=52.0, h=500.0, theme=lg::ui_theme)
+    t.run_for(200.0)
+
+    // Every cached tile class keeps its own distinct cached icon while loading=true, with 0 skeletons.
+    debug_assert(t.query(view::Role::Status, label="Loading") is None, "icon_rail: cached loading tiles must NOT render skeleton")
+    let dl1 = t.drawlist()
+    debug_assert(dl1.contains("fvicon:" + h_fav), "icon_rail: cached Favorite must keep h_fav while loading")
+    debug_assert(dl1.contains("fvicon:" + h_pin), "icon_rail: cached Pinned tab must keep h_pin while loading")
+    debug_assert(dl1.contains("fvicon:" + h_spa), "icon_rail: cached Split A must keep h_spa while loading")
+    debug_assert(dl1.contains("fvicon:" + h_spb), "icon_rail: cached Split B must keep h_spb while loading")
+    debug_assert(t.cycles().is_empty(), "icon_rail: cached reloading tiles must not start skeleton cycle")
+
+    // New icons arrive while still loading=true: seamless in-place swap for both Favorite and Tab.
+    shell_site_icon_put_scoped("p:swr-rail", "docs.example.com", h_fav2, png_fav2)
+    shell_site_icon_put_scoped("p:swr-rail", "github.com", h_spb2, png_spb2)
+    t.draw()
+    debug_assert(t.query(view::Role::Status, label="Loading") is None, "icon_rail: icon refresh mid-load must not show skeleton")
+    let dl2 = t.drawlist()
+    debug_assert(dl2.contains("fvicon:" + h_fav2) && !dl2.contains("fvicon:" + h_fav), "icon_rail: Favorite updated to h_fav2")
+    debug_assert(dl2.contains("fvicon:" + h_spb2) && !dl2.contains("fvicon:" + h_spb), "icon_rail: Split B updated to h_spb2")
+
+    // Mid-load host switch: cached host A navigates to uncached host B while loading=true -> skeleton,
+    // then host B icon arrives -> skeleton unmounts immediately and h_navb renders.
+    split_b_url.set("https://nav-b.example.com/")
+    t.draw()
+    match t.query(view::Role::Status, label="Loading") {
+      Some(n) => debug_assert(n.rect.2 == 16.0 && n.rect.3 == 16.0, "icon_rail: mid-load host switch to uncached host shows 16x16 skeleton")
+      None => debug_assert(false, "icon_rail: mid-load host switch to uncached host must show skeleton")
+    }
+    shell_site_icon_put_scoped("p:swr-rail", "nav-b.example.com", h_navb, png_navb)
+    t.draw()
+    debug_assert(t.query(view::Role::Status, label="Loading") is None, "icon_rail: host B icon arrival unmounts skeleton")
+    debug_assert(t.drawlist().contains("fvicon:" + h_navb), "icon_rail: host B icon h_navb renders")
+
+    // Cold uncached tiles entering loading=true MUST render 16x16 Loading skeleton.
+    cold_loading.set(true)
+    t.draw()
+    match t.query(view::Role::Status, label="Loading") {
+      Some(n) => debug_assert(n.rect.2 == 16.0 && n.rect.3 == 16.0, "icon_rail: cold loading skeleton must be 16x16")
+      None => debug_assert(false, "icon_rail: cold loading tile must render Loading skeleton")
+    }
+
+    // Distinct icons arriving mid-load for cold tiles clear skeletons immediately and render both hashes.
+    shell_site_icon_put_scoped("p:swr-rail", "cold-fav.example.com", h_cfav, png_cfav)
+    shell_site_icon_put_scoped("p:swr-rail", "cold-tab.example.com", h_ctab, png_ctab)
+    t.draw()
+    debug_assert(t.query(view::Role::Status, label="Loading") is None, "icon_rail: icon arrival mid-load must unmount skeleton immediately")
+    let dl_cold = t.drawlist()
+    debug_assert(dl_cold.contains("fvicon:" + h_cfav) && dl_cold.contains("fvicon:" + h_ctab), "icon_rail: both cold icons must render")
+
+    // Clearing loading settles cleanly to 0Hz.
+    cached_loading.set(false)
+    cold_loading.set(false)
+    t.run_for(200.0)
+    debug_assert(t.cycles().is_empty() && !t.wanted_after().is_finite(), "icon_rail: settles to strict 0Hz after loading ends")
+    t.dispose()
+  })
+}
