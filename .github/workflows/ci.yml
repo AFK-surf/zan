@@ -819,6 +819,7 @@ jobs:
                 $psi.RedirectStandardError = $true
                 $psi.CreateNoWindow = $true
                 $proc = [System.Diagnostics.Process]::Start($psi)
+                if ($t.Priority) { try { $proc.PriorityClass = $t.Priority } catch {} }
                 $outTask = $proc.StandardOutput.ReadToEndAsync()
                 $errTask = $proc.StandardError.ReadToEndAsync()
                 $running += [pscustomobject]@{ Task = $t; Proc = $proc; OutTask = $outTask; ErrTask = $errTask; Clock = [Diagnostics.Stopwatch]::StartNew() }
@@ -1001,11 +1002,11 @@ jobs:
           # Run the D3D11 pipe test in the same four slots as the builds. Drain it and
           # propagate failures before packing or launching any installer UI.
           Invoke-ParallelSteps (@(
-            @{ Name = "update-window"; Exe = (Get-Process -Id $PID).Path; Args = @("-NoProfile", "-File", "scripts/release/test-win-update-window.ps1"); Cwd = $repoDir; PrintOutput = $true },
-            @{ Name = "pion-launcher"; Exe = "node"; Args = @("scripts/release/win-pion-build.mjs", "launcher", "0.3.4", $realLauncher); Cwd = $repoDir; PrintOutput = $false },
-            @{ Name = "pion-release-tool"; Exe = "node"; Args = @("scripts/release/win-pion-build.mjs", "--tool", ".", $releaseTool); Cwd = $repoDir; PrintOutput = $false },
-            @{ Name = "pion-setup-034"; Exe = "node"; Args = @("scripts/release/win-pion-build.mjs", "setup", "0.3.4", $stub34); Cwd = $repoDir; PrintOutput = $false },
-            @{ Name = "pion-setup-035"; Exe = "node"; Args = @("scripts/release/win-pion-build.mjs", "setup", "0.3.5", $stub35); Cwd = $repoDir; PrintOutput = $false },
+            @{ Name = "update-window"; Exe = (Get-Process -Id $PID).Path; Args = @("-NoProfile", "-File", "scripts/release/test-win-update-window.ps1"); Cwd = $repoDir; PrintOutput = $true; Priority = "AboveNormal" },
+            @{ Name = "pion-launcher"; Exe = "node"; Args = @("scripts/release/win-pion-build.mjs", "launcher", "0.3.4", $realLauncher); Cwd = $repoDir; PrintOutput = $false; Priority = "BelowNormal" },
+            @{ Name = "pion-release-tool"; Exe = "node"; Args = @("scripts/release/win-pion-build.mjs", "--tool", ".", $releaseTool); Cwd = $repoDir; PrintOutput = $false; Priority = "BelowNormal" },
+            @{ Name = "pion-setup-034"; Exe = "node"; Args = @("scripts/release/win-pion-build.mjs", "setup", "0.3.4", $stub34); Cwd = $repoDir; PrintOutput = $false; Priority = "BelowNormal" },
+            @{ Name = "pion-setup-035"; Exe = "node"; Args = @("scripts/release/win-pion-build.mjs", "setup", "0.3.5", $stub35); Cwd = $repoDir; PrintOutput = $false; Priority = "BelowNormal" },
             @{ Name = "c-chrome-probe"; Exe = $env:CC; Args = @("-O1", "-D_CRT_SECURE_NO_WARNINGS", $probeSrc, "-o", $chromeProbe); Cwd = $work; PrintOutput = $false },
             @{ Name = "c-chrome-crash"; Exe = $env:CC; Args = @("-O1", $crashSrc, "-o", $chromeCrash); Cwd = $work; PrintOutput = $false }
           ) + $pbBuildTasks) 4
