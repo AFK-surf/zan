@@ -1339,9 +1339,9 @@ struct WinPointerGateState {
   bool dragging_card = false;
 };
 
-WinPointerGateState& PointerGate() {
-  static WinPointerGateState state;
-  return state;
+std::map<uintptr_t, WinPointerGateState>& PointerGates() {
+  static base::NoDestructor<std::map<uintptr_t, WinPointerGateState>> kMap;
+  return *kMap;
 }
 
 void ApplyPointerGateClickThrough(WinPointerGateState& gate, bool through) {
@@ -1368,12 +1368,17 @@ void CALLBACK OnboardingPointerGateTimerProc(HWND hwnd,
                                              UINT /*msg*/,
                                              UINT_PTR id,
                                              DWORD /*time*/) {
-  auto& gate = PointerGate();
-  if (!gate.overlay || gate.overlay != hwnd || !IsWindow(hwnd)) {
+  auto& gates = PointerGates();
+  const uintptr_t key = reinterpret_cast<uintptr_t>(hwnd);
+  auto it = gates.find(key);
+  if (it == gates.end() || !it->second.overlay || it->second.overlay != hwnd ||
+      !IsWindow(hwnd)) {
     KillTimer(hwnd, id);
-    gate = {};
+    if (it != gates.end())
+      gates.erase(it);
     return;
   }
+  auto& gate = it->second;
   POINT pt{0, 0};
   if (!GetCursorPos(&pt))
     return;
@@ -1459,34 +1464,76 @@ void SetUnderDockShadePlatform(int /*x*/,
                                int /*rgb*/,
                                double /*alpha*/) {}
 
-void SetWindowPointerGatePlatform(views::Widget* widget,
+bool SetWindowPointerGatePlatform(views::Widget* widget,
                                   void* native_view,
                                   int x,
                                   int y,
                                   int width,
                                   int height) {
-  auto& gate = PointerGate();
-  if (gate.overlay && IsWindow(gate.overlay)) {
-    KillTimer(gate.overlay, kZanOnboardingPointerGateTimerId);
-    ApplyPointerGateClickThrough(gate, false);
+  auto& gates = PointerGates();
+  for (auto it = gates.begin(); it != gates.end();) {
+    if (!IsWindow(reinterpret_cast<HWND>(it->first)))
+      it = gates.erase(it);
+    else
+      ++it;
   }
-  gate = {};
   HWND overlay = widget ? views::HWNDForWidget(widget) : nullptr;
-  if (!overlay || !IsWindow(overlay) || width <= 0 || height <= 0)
-    return;
+  const bool clearing = width <= 0 || height <= 0;
+  if (!overlay || !IsWindow(overlay))
+    return clearing;
+
+  const uintptr_t key = reinterpret_cast<uintptr_t>(overlay);
+  auto existing = gates.find(key);
+  if (clearing) {
+    if (existing != gates.end()) {
+      KillTimer(overlay, kZanOnboardingPointerGateTimerId);
+      ApplyPointerGateClickThrough(existing->second, false);
+      gates.erase(existing);
+    }
+    return true;
+  }
+
   auto* screen = display::win::GetScreenWin();
-  if (!screen)
-    return;
+  if (!screen) {
+    if (existing != gates.end()) {
+      KillTimer(overlay, kZanOnboardingPointerGateTimerId);
+      ApplyPointerGateClickThrough(existing->second, false);
+      gates.erase(existing);
+    }
+    return false;
+  }
+
+  LONG_PTR orig_ex = 0;
+  bool was_dragging = false;
+  if (existing != gates.end()) {
+    orig_ex = existing->second.orig_ex;
+    was_dragging = existing->second.dragging_card;
+    KillTimer(overlay, kZanOnboardingPointerGateTimerId);
+    ApplyPointerGateClickThrough(existing->second, false);
+    gates.erase(existing);
+  } else {
+    orig_ex = GetWindowLongPtrW(overlay, GWL_EXSTYLE);
+  }
+
   const gfx::Rect px =
       screen->DIPToScreenRect(overlay, gfx::Rect(x, y, width, height));
-  gate.overlay = overlay;
-  gate.child = static_cast<HWND>(native_view);
-  gate.gate_px = RECT{px.x(), px.y(), px.right(), px.bottom()};
-  gate.orig_ex = GetWindowLongPtrW(overlay, GWL_EXSTYLE);
+  WinPointerGateState next;
+  next.overlay = overlay;
+  next.child = static_cast<HWND>(native_view);
+  next.gate_px = RECT{px.x(), px.y(), px.right(), px.bottom()};
+  next.orig_ex = orig_ex;
+  next.dragging_card = was_dragging;
+  gates[key] = next;
+
+  if (SetTimer(overlay, kZanOnboardingPointerGateTimerId, 16,
+               &OnboardingPointerGateTimerProc) == 0) {
+    gates.erase(key);
+    return false;
+  }
+
   OnboardingPointerGateTimerProc(overlay, WM_TIMER,
                                  kZanOnboardingPointerGateTimerId, 0);
-  SetTimer(overlay, kZanOnboardingPointerGateTimerId, 16,
-           &OnboardingPointerGateTimerProc);
+  return true;
 }
 
 void SetWindowGlassRegionPlatform(views::Widget* /*widget*/,

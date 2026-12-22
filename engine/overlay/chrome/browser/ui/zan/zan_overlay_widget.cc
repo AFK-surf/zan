@@ -1226,26 +1226,37 @@ void ZanOverlayWidget::StageCard(const gfx::Size& size,
   views::Widget* browser_widget = GetBrowserWidget();
   if (!stage_ || !browser_widget)
     return;
-  stage_timer_.Stop();
+  auto ensure_watchdog = [&]() {
+    if (!stage_timer_.IsRunning()) {
+      stage_timer_.Start(FROM_HERE, kStageLimit, this,
+                         &ZanOverlayWidget::OnStageTimeout);
+    }
+  };
+  if (!widget_ || size.width() <= 0 || size.height() <= 0) {
+    ensure_watchdog();
+    return;
+  }
   // The overlay keeps the whole display, so the scene never changes hands
   // between two windows (a translucent window's frame and its picture are not
   // changed in step). It stops being in front of everything, and takes the
   // pointer only over the scene's own window in the middle.
-  if (widget_) {
-    widget_->SetZOrderLevel(ui::ZOrderLevel::kNormal);
-    gfx::Rect card(size);
-    card.Offset(
-        stage_screen_bounds_.x() + (stage_screen_bounds_.width() - size.width()) / 2,
-        stage_screen_bounds_.y() + (stage_screen_bounds_.height() - size.height()) / 2);
-    // (the scene's window can be dragged about the display inside the overlay)
-    card.Offset(moved);
-    void* native_view =
-        invar_surface_id_ > 0 && OverlayLoader()->is_loaded()
-            ? OverlayLoader()->native_view()(invar_surface_id_)
-            : nullptr;
-    SetWindowPointerGatePlatform(widget_.get(), native_view, card.x(), card.y(),
-                                 card.width(), card.height());
+  gfx::Rect card(size);
+  card.Offset(
+      stage_screen_bounds_.x() + (stage_screen_bounds_.width() - size.width()) / 2,
+      stage_screen_bounds_.y() + (stage_screen_bounds_.height() - size.height()) / 2);
+  // (the scene's window can be dragged about the display inside the overlay)
+  card.Offset(moved);
+  void* native_view =
+      invar_surface_id_ > 0 && OverlayLoader()->is_loaded()
+          ? OverlayLoader()->native_view()(invar_surface_id_)
+          : nullptr;
+  if (!SetWindowPointerGatePlatform(widget_.get(), native_view, card.x(),
+                                    card.y(), card.width(), card.height())) {
+    ensure_watchdog();
+    return;
   }
+  widget_->SetZOrderLevel(ui::ZOrderLevel::kNormal);
+  stage_timer_.Stop();
 }
 
 void ZanOverlayWidget::EndStage(bool tearing_down, bool browser_destroying) {
