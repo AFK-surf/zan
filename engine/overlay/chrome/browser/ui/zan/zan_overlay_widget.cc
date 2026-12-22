@@ -166,6 +166,7 @@ ZanOverlayWidget::ZanOverlayWidget(views::View* anchor_view,
       window_id_(std::move(window_id)) {}
 
 ZanOverlayWidget::~ZanOverlayWidget() {
+  EndStage(/*tearing_down=*/true, /*browser_destroying=*/true);
   DestroyWidget();
 }
 
@@ -1089,15 +1090,15 @@ bool ZanOverlayWidget::ShowWelcome() {
   request.Set("intent", "welcome");
   request.Set("scope", "all");
   request.Set("targetWindowId", window_id_);
-#if BUILDFLAG(IS_MAC)
+#if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)
   if (!browser_widget->IsFullscreen()) {
     const display::Display stage_display =
         display::Screen::Get()->GetDisplayNearestWindow(
             browser_widget->GetNativeWindow());
     stage_screen_bounds_ = stage_display.bounds();
-    // A Dock shown along the display's foot: the scene rests on it. The
-    // anchor's y says how far up from the display's foot the Dock's room
-    // reaches (0: no Dock there).
+    // A Dock/taskbar shown along the display's foot: the scene rests on it. The
+    // anchor's y says how far up from the display's foot that room reaches
+    // (0: none there).
     stage_dock_ = (std::max)(0, stage_display.bounds().bottom() -
                                   stage_display.work_area().bottom());
     request.Set("anchor", RectDict(gfx::Rect(gfx::Point(0, stage_dock_),
@@ -1156,22 +1157,26 @@ void ZanOverlayWidget::StageCard(const gfx::Size& size,
   }
 }
 
-void ZanOverlayWidget::EndStage() {
+void ZanOverlayWidget::EndStage(bool tearing_down, bool browser_destroying) {
   if (!stage_)
     return;
   stage_ = false;
   stage_timer_.Stop();
   SetUnderDockShadePlatform(0, 0, 0, 0, 0, 0.0);
-  if (widget_)
+  if (widget_ && !tearing_down)
     widget_->SetZOrderLevel(ui::ZOrderLevel::kNormal);
   if (widget_) {
     SetWindowPointerGatePlatform(widget_.get(), nullptr, 0, 0, 0, 0);
     SetWindowGlassRegionPlatform(widget_.get(), 0, 0, 0, 0, 0, false, 0.0);
   }
-  if (views::Widget* browser_widget = GetBrowserWidget()) {
-    SetWindowUnseenPlatform(browser_widget, false);
+  if (!browser_destroying) {
+    if (views::Widget* browser_widget = GetBrowserWidget();
+        browser_widget && !browser_widget->IsClosed()) {
+      SetWindowUnseenPlatform(browser_widget, false);
+    }
   }
-  SyncBounds();
+  if (!tearing_down)
+    SyncBounds();
 }
 
 void ZanOverlayWidget::OnStageTimeout() {
@@ -1566,7 +1571,7 @@ void ZanOverlayWidget::InvalidatePopupSurface() {
 void ZanOverlayWidget::DestroyWidget() {
   floating_boost_profile_id_.clear();
   last_overlay_request_.clear();
-  EndStage();
+  EndStage(/*tearing_down=*/true);
   InvalidatePopupSurface();
   release_hidden_timer_.Stop();
   UnregisterHiddenWarm();
@@ -1669,11 +1674,12 @@ void ZanOverlayWidget::ApplyWindowCorners() {
   if (!hwnd) {
     return;
   }
-  // A popup's or floating boost's HWND includes transparent shadow padding.
-  // Restore the system border when the same HWND covers the browser again.
+  // A popup's, floating boost's, or staged onboarding overlay's HWND includes
+  // transparent padding. Restore the system border when the same HWND covers
+  // the browser again.
   const bool is_floating =
-      ShouldUseFloatingWindowStyle(popup_owner_.generation != 0,
-                                   IsFloatingBoost());
+      stage_ || ShouldUseFloatingWindowStyle(popup_owner_.generation != 0,
+                                             IsFloatingBoost());
   const bool square = is_floating || browser_widget->IsMaximized() ||
                       browser_widget->IsFullscreen();
   const DWM_WINDOW_CORNER_PREFERENCE pref =
@@ -1970,13 +1976,14 @@ void ZanOverlayWidget::OnWidgetActivationChanged(views::Widget* widget,
 
 void ZanOverlayWidget::OnWidgetDestroying(views::Widget* widget) {
   if (widget == browser_widget_) {
+    EndStage(/*tearing_down=*/true, /*browser_destroying=*/true);
     DestroyWidget();
     return;
   }
   if (widget == widget_.get()) {
     floating_boost_profile_id_.clear();
     last_overlay_request_.clear();
-    EndStage();
+    EndStage(/*tearing_down=*/true);
     InvalidatePopupSurface();
     release_hidden_timer_.Stop();
     UnregisterHiddenWarm();

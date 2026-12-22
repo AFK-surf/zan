@@ -173,10 +173,11 @@ class WinRemoteGpuBuildTest(unittest.TestCase):
         (shell / "src/local_host.pion").write_text("// local\n", encoding="utf-8")
         (shell / "src/sidebar_test.pion").write_text("// test\n", encoding="utf-8")
         (shell / "src/onboarding_cat.metal").write_text("// metal\n", encoding="utf-8")
+        (shell / "src/onboarding_cat.hlsl").write_text("// hlsl\n", encoding="utf-8")
         (shell / "pion.lock").write_text("# lock\n", encoding="utf-8")
         (shell / "pion.toml").write_text(
             '[package]\nname = "zan_shell"\n\n[link]\nc_sources = ["src/zan_invar_bridge.c"]\n\n'
-            '[dependencies]\nhost = { path = "../../deps/invar/packages/host" }\nui = { path = "../../deps/invar/packages/ui" }\n\n'
+            '[dependencies]\nhost = { path = "../../deps/invar/packages/host" }\nhost_gpu3d = { path = "../../deps/invar/packages/host_gpu3d" }\nui = { path = "../../deps/invar/packages/ui" }\n\n'
             '[dev-dependencies]\ntest_state = { path = "../test_state" }\n',
             encoding="utf-8",
         )
@@ -186,13 +187,14 @@ class WinRemoteGpuBuildTest(unittest.TestCase):
         pkg = self.root / "ui/packages/.remote_win.test"
         build_win_remote.stage_remote_package(self.root, pkg)
         staged = sorted(p.name for p in (pkg / "src").iterdir())
-        self.assertEqual(staged, ["entry.pion", "onboarding_cat.metal", "remote_host.pion"])
+        self.assertEqual(staged, ["entry.pion", "onboarding_cat.hlsl", "onboarding_cat.metal", "remote_host.pion"])
         toml = (pkg / "pion.toml").read_text(encoding="utf-8")
         parsed = tomllib.loads(toml)
         self.assertEqual(parsed["package"]["name"], "zan_shell")
         self.assertIn("host_remote", parsed["dependencies"])
         self.assertEqual(parsed["dependencies"]["host_remote"]["path"], "../../deps/invar/packages/host_remote")
         self.assertNotIn("host", parsed["dependencies"])
+        self.assertNotIn("host_gpu3d", parsed["dependencies"])
         self.assertIn("ui", parsed["dependencies"])
         self.assertNotIn("dev-dependencies", parsed)
         self.assertEqual(parsed["link"]["windows"]["c_sources"], ["../../native/zan_remote_win.cpp"])
@@ -205,6 +207,7 @@ class WinRemoteGpuBuildTest(unittest.TestCase):
         expected_deps = dict(orig["dependencies"])
         self.assertIn("host", expected_deps)
         del expected_deps["host"]
+        expected_deps.pop("host_gpu3d", None)
         expected_deps["host_remote"] = {"path": "../../deps/invar/packages/host_remote"}
         self.assertEqual(rewritten["dependencies"], expected_deps)
         self.assertEqual(rewritten["package"], orig["package"])

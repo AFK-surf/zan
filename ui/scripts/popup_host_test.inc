@@ -270,7 +270,7 @@ struct ZanOverlayWidget {
   gfx::Rect popup_screen_bounds_, actual_bounds;
   gfx::Rect stage_screen_bounds_;
   bool stage_ = false;
-  void EndStage() { stage_ = false; }
+  void EndStage(bool = false, bool = false) { stage_ = false; }
   base::DictValue last_overlay_request_;
   std::string floating_boost_profile_id_;
   std::unique_ptr<int> paint_as_active_lock_;

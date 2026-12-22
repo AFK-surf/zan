@@ -10,6 +10,7 @@
 
 import "dmath"
 import "headless"
+import "hostapi"
 import "lg"
 import "paint"
 import "shell_ui"
@@ -128,9 +129,11 @@ let ob_enter_rise : Double = 24.0
 ///| How far in from the window's sides Next sits (the import's own margin).
 let ob_next_inset : Double = 28.0
 
-///| How much white the window's ground keeps over its glass.
+///| How much white the window's ground keeps over its glass (macOS NSGlassEffectView / Windows HostBackdropBrush Acrylic).
 let ob_glass_white : Double = 0.6
 let ob_glass_dark : Double = 0.5
+let ob_acrylic_white : Double = 0.78
+let ob_acrylic_dark : Double = 0.72
 let ob_hero_w : Double = 380.0
 let ob_hero_h : Double = 520.0
 let ob_hero_top : Double = 216.0
@@ -360,19 +363,52 @@ pub fn build_onboarding(root : view::View, store : SidebarStore) -> Unit {
     // The window's ground is glass where the host can frost what is behind the overlay (the staged opening, which
     // is where the desktop shows through it): white while it draws in, thinning to the glass once it has settled.
     let glassy = ui::backdrop_warp_supported()
+    let win_acrylic = ui::platform() == 3 && !glassy
+    let win_backed = signals::signal(false)
+    let win_refused = signals::ref_new(false)
+    let win_had_backdrop = signals::ref_new(false)
+    let clear_win_backdrop = fn() {
+      if win_had_backdrop.v {
+        win_had_backdrop.v = false
+        hostapi::set_window_backdrop_rect(0.0, 0.0, 0.0, 0.0, 0.0) |> ignore
+      }
+      if win_backed.untracked() { win_backed.set(false) }
+    }
     // (its buttons and rows are glass too)
     arc_glass_on(true)
-    page.owns(fn() { arc_glass_on(false) })
+    page.owns(fn() {
+      arc_glass_on(false)
+      clear_win_backdrop()
+    })
     // How much of the window's ground is there yet, as it draws in: its veil and the glass behind it come together.
     let ground_in = fn() { ob_smooth(t.of(OB_WHITE_FROM), dmath::max(t.of(OB_WHITE_FROM) + 0.01, t.of(OB_WHITE_BY)), drawn_in.get()) }
     // (the host puts the glass behind the window where it is drawn now: told whenever that moves or changes size)
     let glass_at = fn() {
-      if !glassy || !signals::untracked(staged) { return }
-      let a = (signals::untracked(ground_in) * 100.0).round().to_int()
-      if a <= 0 { return }
-      let (mx, my) = moved.untracked()
-      let (_, _, gw, gh) = signals::untracked(card)
-      (store.invoke)("onboardingGlass", "{\"w\":" + gw.round().to_int().to_string() + ",\"h\":" + gh.round().to_int().to_string() + ",\"dx\":" + mx.round().to_int().to_string() + ",\"dy\":" + my.round().to_int().to_string() + ",\"r\":" + (t.of(OB_RADIUS) * signals::untracked(u_in)).round().to_int().to_string() + ",\"a\":" + a.to_string() + ",\"dark\":" + (if signals::untracked(dark) { "true" } else { "false" }) + "}")
+      if !signals::untracked(staged) { return }
+      let g = signals::untracked(ground_in)
+      let a = (g * 100.0).round().to_int()
+      if glassy {
+        if a <= 0 { return }
+        let (mx, my) = moved.untracked()
+        let (_, _, gw, gh) = signals::untracked(card)
+        (store.invoke)("onboardingGlass", "{\"w\":" + gw.round().to_int().to_string() + ",\"h\":" + gh.round().to_int().to_string() + ",\"dx\":" + mx.round().to_int().to_string() + ",\"dy\":" + my.round().to_int().to_string() + ",\"r\":" + (t.of(OB_RADIUS) * signals::untracked(u_in)).round().to_int().to_string() + ",\"a\":" + a.to_string() + ",\"dark\":" + (if signals::untracked(dark) { "true" } else { "false" }) + "}")
+      } else if win_acrylic {
+        if g < 0.85 {
+          clear_win_backdrop()
+          return
+        }
+        if win_refused.v { return }
+        let (gx, gy, gw, gh) = signals::untracked(card)
+        let gr = t.of(OB_RADIUS) * signals::untracked(u_in)
+        let ok = hostapi::set_window_backdrop_rect(gx, gy, gw, gh, gr)
+        if ok {
+          win_had_backdrop.v = true
+        } else {
+          win_refused.v = true
+          clear_win_backdrop()
+        }
+        if win_backed.untracked() != ok { win_backed.set(ok) }
+      }
     }
     // (the glass is the theme's too)
     page.reacts(at_start=false, dark, fn(_d : Bool) { glass_at() })
@@ -439,14 +475,39 @@ pub fn build_onboarding(root : view::View, store : SidebarStore) -> Unit {
         }
       }
     })
-    // (not staged: the browser window is behind, dimmed)
-    let _ = page.box(fn(scrim : view::View) -> Unit {
-      let _ = scrim.over(true).ground(view::Live::By(fn() { if staged() { 0x00000000L } else { lg::alpha(0x00000052L, words_in.get()) } }))
-    })
     // `clock`: ms into the opening.
     let clock = signals::signal(-1.0)
     let phase = fn() { let c = clock.get(); if c < 0.0 { (0.0, 0.0, 0.0) } else { let (ht, st) = ob_phase(c, t); (ht, st, if st > 0.0 { 1.0 } else { 0.0 }) } }
     let live = fn() { if clock.get() < 0.0 { 0.0 } else { 1.0 - u_in() } }
+    // (not staged: the browser window is behind, dimmed; staged without desktop backdrop warp,
+    // such as Windows: dim the desktop along the same curve as the opening wave so the light
+    // and rising cat stand out, then clear completely as the Welcome card draws in)
+    let _ = page.box(fn(scrim : view::View) -> Unit {
+      let _ = scrim.over(true).points(false).ground(view::Live::By(fn() {
+        if !staged() {
+          return lg::alpha(0x00000052L, words_in.get())
+        }
+        if ui::backdrop_warp_supported() {
+          return 0x00000000L
+        }
+        let c = clock.get()
+        if c < 0.0 {
+          return 0x00000000L
+        }
+        let (ht, st) = ob_phase(c, t)
+        let shock = if st > 0.0 { 1.0 } else { 0.0 }
+        let dim_on = dmath::max(ob_ca(ht, 0.0, 0.40), ob_ca(st, 0.0, 1.10) * shock)
+        let dim = ob_mix(t.of(OB_DIM), t.of(OB_DIM_REST), ob_ca(st, 0.36, 0.50) * shock) * dim_on
+        let lift_at = t.of(OB_SHRINK_AT)
+        let a = if c <= lift_at {
+          dim
+        } else {
+          let s = ob_smooth(0.0, 1.0, (c - lift_at) / t.of(OB_SHRINK_MS))
+          dim * (1.0 - s * s)
+        }
+        lg::alpha(0x000000FFL, a)
+      }))
+    })
     // The coloured light that rides the ridge, over the whole display and under the scene.
     let light = ob_light(page)
     let _ = ui::shader_view(page.box(fn(c : view::View) -> Unit {
@@ -475,7 +536,20 @@ pub fn build_onboarding(root : view::View, store : SidebarStore) -> Unit {
       .width(view::Live::By(fn() { let (_, _, w, _) = card(); Some(w) }))
       .height(view::Live::By(fn() { let (_, _, _, h) = card(); Some(h) }))
       .radius(view::Live::By(fn() { t.of(OB_RADIUS) * u_in() }))
-      .ground(view::Live::By(fn() { lg::alpha(if dark() { 0x1C1C1EFFL } else { 0xFFFFFFFFL }, ground_in() * (if glassy && staged() { if dark() { ob_glass_dark } else { ob_glass_white } } else { 1.0 })) }))
+      .ground(view::Live::By(fn() {
+        let wash = if staged() {
+          if glassy {
+            if dark() { ob_glass_dark } else { ob_glass_white }
+          } else if win_backed.get() {
+            if dark() { ob_acrylic_dark } else { ob_acrylic_white }
+          } else {
+            1.0
+          }
+        } else {
+          1.0
+        }
+        lg::alpha(if dark() { 0x1C1C1EFFL } else { 0xFFFFFFFFL }, ground_in() * wash)
+      }))
       // Lifted off the desktop: a deep shadow under it, and a dark hairline about it that the bright rim inside sits against.
       .shadow(view::Live::By(fn() { (ob_lift.0, ob_lift.1, lg::alpha(ob_lift.2, words_in.get())) }))
       .ring(view::Live::By(fn() { (1.0, 0.0, lg::alpha(ob_rim_dark, words_in.get())) }))
@@ -845,7 +919,7 @@ pub fn build_onboarding(root : view::View, store : SidebarStore) -> Unit {
       if a.w > 0 && !covers { return }
       if a.w <= 0 && !last { return }
       decided.v = true
-      if covers && !still && ui::backdrop_warp_supported() { open_stage() } else { settle() }
+      if covers && !still && (ui::backdrop_warp_supported() || ui::gpu3d_supported()) { open_stage() } else { settle() }
     }
     page.reacts(fn() {
       let a = store.overlay_anchor.get()

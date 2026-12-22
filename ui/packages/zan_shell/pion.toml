@@ -16,6 +16,7 @@ collections = { path = "../../deps/invar/packages/collections" }
 headless = { path = "../../deps/invar/packages/headless" }
 headless_core = { path = "../../deps/invar/packages/headless_core" }
 host = { path = "../../deps/invar/packages/host" }
+host_gpu3d = { path = "../../deps/invar/packages/host_gpu3d" }
 hostapi = { path = "../../deps/invar/packages/hostapi" }
 icons = { path = "../../deps/invar/packages/icons" }
 signals = { path = "../../deps/invar/packages/signals" }

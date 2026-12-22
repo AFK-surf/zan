@@ -6,6 +6,7 @@ import "ui"
 import "view"
 
 let ob_light_msl : String = include_str("onboarding_light.metal")
+let ob_light_hlsl : String = include_str("onboarding_light.hlsl")
 
 pub struct ObLight {
   target : ui::ShaderTarget
@@ -58,14 +59,20 @@ fn ObLight::build(self : ObLight) -> Bool {
   self.uniforms = ui::Gpu3dBuffer::new(ui::Gpu3dBufferUsage::Uniform, self.block)
   self.pipe = ui::Gpu3dPipeline::new(ui::Gpu3dPipelineDesc::{
     ..ui::Gpu3dPipelineDesc::default(),
-    shader: ui::Gpu3dShaderSource::per_backend(msl="#define PART 0\n" + ob_light_msl),
+    shader: ui::Gpu3dShaderSource::per_backend(
+      msl="#define PART 0\n" + ob_light_msl,
+      hlsl="#define PART 0\n" + ob_light_hlsl,
+    ),
     uniform_blocks: [(0, "U")],
     // Nothing is read from the vertex buffer: the three corners come from their index.
     vertex_layout: ui::Gpu3dVertexLayout::{ stride: 4, attrs: [] },
   })
   self.motes = ui::Gpu3dPipeline::new(ui::Gpu3dPipelineDesc::{
     ..ui::Gpu3dPipelineDesc::default(),
-    shader: ui::Gpu3dShaderSource::per_backend(msl="#define PART 1\n" + ob_light_msl),
+    shader: ui::Gpu3dShaderSource::per_backend(
+      msl="#define PART 1\n" + ob_light_msl,
+      hlsl="#define PART 1\n" + ob_light_hlsl,
+    ),
     uniform_blocks: [(0, "U")],
     vertex_layout: ui::Gpu3dVertexLayout::{ stride: 4, attrs: [] },
     blend_state: ui::Gpu3dBlendState::premul_alpha(),

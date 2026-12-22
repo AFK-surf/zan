@@ -1985,7 +1985,7 @@ class ZanOverlayWidget {
   int popup_screen_bounds_ = 0;
   bool stage_ = false;
   int stage_screen_bounds_ = 0;
-  void EndStage() { stage_ = false; }
+  void EndStage(bool = false, bool = false) { stage_ = false; }
   uint64_t root_revision_ = 0;
   MockSidebar* invar_sidebar_ = nullptr;
   std::unique_ptr<views::Widget> widget_ = std::make_unique<views::Widget>();
@@ -3008,7 +3008,7 @@ struct ZanOverlayWidget {
   void UnregisterHiddenWarm() {}
   void UninstallParentFocusSubclass() {}
   void DestroyWidget() { invar_sidebar_->StopOmniboxSession(); }
-  void EndStage() {}
+  void EndStage(bool = false, bool = false) {}
   void InvalidatePopupSurface() {}
   void OnWidgetDestroying(views::Widget*);
 };

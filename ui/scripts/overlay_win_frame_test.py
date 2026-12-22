@@ -53,6 +53,7 @@ struct ZanOverlayWidget {
   std::unique_ptr<views::Widget> widget_ = std::make_unique<views::Widget>();
   struct { int generation; } popup_owner_{};
   bool floating_boost = false;
+  bool stage_ = false;
   bool IsFloatingBoost() const { return floating_boost; }
   void ApplyWindowCorners();
 };
@@ -81,6 +82,10 @@ int main() {
   overlay.floating_boost = true;
   check(0, DWMWCP_DONOTROUND, DWMWA_COLOR_NONE);
   overlay.floating_boost = false;
+  check(0, DWMWCP_ROUND, DWMWA_COLOR_DEFAULT);
+  overlay.stage_ = true;
+  check(0, DWMWCP_DONOTROUND, DWMWA_COLOR_NONE);
+  overlay.stage_ = false;
   check(0, DWMWCP_ROUND, DWMWA_COLOR_DEFAULT);
 }
 """, "overlay_win_frame")
