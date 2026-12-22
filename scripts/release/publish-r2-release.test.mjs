@@ -39,6 +39,9 @@ function publish(t, scenario) {
       CLOUDFLARE_ACCOUNT_ID: "a".repeat(32), CLOUDFLARE_API_TOKEN: "fixture-token",
       ZAN_RELEASES_BUCKET: "publisher-test-bucket",
       R2_ACCESS_KEY_ID: "fixture-id", R2_SECRET_ACCESS_KEY: "fixture-secret",
+      ZAN_UPDATE_SIGNING_KEY: "fixture-signing-key",
+      SENTRY_AUTH_TOKEN: "fixture-sentry-token",
+      GH_TOKEN: "fixture-gh-token",
     },
     encoding: "utf8", timeout: 15000,
   });
@@ -214,7 +217,7 @@ test("out-of-order workers preserve manifest bytes and resolve Wrangler once", (
   assert.ok(result.events.includes("active deltas 2"));
   assert.ok(!result.events.includes("active deltas 3"));
   if (process.platform !== "win32") {
-    assert.equal(result.events.filter((event) => event === "resolve wrangler").length, 1);
+    assert.equal(result.events.filter((event) => event === "resolve wrangler@4.176.2").length, 1);
   }
   for (const name of ["unsigned.json", "manifest.json", "latest.json"]) {
     assert.deepEqual(fs.readFileSync(path.join(result.tmp, name)), fs.readFileSync(path.join(reference.tmp, name)));
@@ -254,4 +257,19 @@ test("ADR-011: legacy base without winInstallLayout skips win32-x64 delta while 
     assert.equal(manifest.platforms["darwin-arm64"].deltas.length, 1, `${filename} darwin-arm64 delta`);
     assert.deepEqual(manifest.platforms["win32-x64"].deltas, [], `${filename} win32-x64 deltas skipped`);
   }
+});
+
+test("wrangler is pinned to an exact version and never receives ZAN_UPDATE_SIGNING_KEY", (t) => {
+  const pubSrc = fs.readFileSync(entry, "utf8");
+  assert.doesNotMatch(pubSrc, /wrangler@4(?![0-9.])/, "publish-r2-release.mjs must not use unpinned wrangler@4");
+  assert.match(pubSrc, /wrangler@4\.\d+\.\d+/, "publish-r2-release.mjs must pin an exact wrangler 4.x.y version");
+  const pagesYml = fs.readFileSync(new URL("../../.github/workflows/pages.yml", import.meta.url), "utf8");
+  assert.doesNotMatch(pagesYml, /wrangler@4(?![0-9.])/, "pages.yml must not use unpinned wrangler@4");
+  const result = publish(t, "ok");
+  publishedLatestLast(result);
+  if (process.platform !== "win32") {
+    assert.ok(result.events.includes("resolve wrangler@4.176.2"), "resolved pinned wrangler version");
+  }
+  const renew = publish(t, "renew");
+  publishedLatestLast(renew);
 });

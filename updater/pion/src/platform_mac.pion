@@ -73,6 +73,8 @@ fn mac_verify_tree(w : World, path : String, expected : String) -> Result[Unit, 
   Ok(())
 }
 
+let MAC_CODESIGN_REQUIREMENT : String = "=identifier \"surf.afk.zan\" and anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] /* exists */ and certificate leaf[field.1.2.840.113635.100.6.1.13] /* exists */ and certificate leaf[subject.OU] = \"D9AAN3VJK8\""
+
 fn mac_has_signing_identity(text : String) -> Bool {
   let mut team = false
   let mut id = false
@@ -83,13 +85,39 @@ fn mac_has_signing_identity(text : String) -> Bool {
   team && id
 }
 
-fn mac_verify_codesign(w : World, path : String) -> Result[Unit, String] {
-  let _ = run_updater_tool(w, ["/usr/bin/codesign", "--verify", "--deep", "--strict", path])?
-  let info = run_updater_tool(w, ["/usr/bin/codesign", "-dvv", path])?
-  if !mac_has_signing_identity(info.stderr.to_string() + "\n" + info.stdout.to_string()) {
+fn mac_codesign_verify_argv(path : String) -> Array[String] {
+  ["/usr/bin/codesign", "--verify", "--deep", "--strict", path]
+}
+
+fn mac_codesign_requirement_argv(path : String) -> Array[String] {
+  ["/usr/bin/codesign", "--verify", "--strict", "-R", MAC_CODESIGN_REQUIREMENT, path]
+}
+
+fn mac_codesign_info_argv(path : String) -> Array[String] {
+  ["/usr/bin/codesign", "-dvv", path]
+}
+
+fn run_updater_tool_output(w : World, argv : Array[String]) -> Result[String, String] {
+  let out = run_updater_tool(w, argv)?
+  Ok(out.stderr.to_string() + "\n" + out.stdout.to_string())
+}
+
+fn mac_verify_codesign_with(
+  w : World,
+  path : String,
+  run : (World, Array[String]) -> Result[String, String],
+) -> Result[Unit, String] {
+  let _ = run(w, mac_codesign_verify_argv(path))?
+  let _ = run(w, mac_codesign_requirement_argv(path))?
+  let info = run(w, mac_codesign_info_argv(path))?
+  if !mac_has_signing_identity(info) {
     return Err("staged app has an unexpected TeamIdentifier or Identifier")
   }
   Ok(())
+}
+
+fn mac_verify_codesign(w : World, path : String) -> Result[Unit, String] {
+  mac_verify_codesign_with(w, path, run_updater_tool_output)
 }
 
 pub fn verify_mac_staged_app(w : World, path : String, expected_sha : String) -> Result[Unit, String] {
@@ -204,25 +232,29 @@ fn mac_clear_quarantine(w : World, path : String) -> Unit {
   )
 }
 
-fn mac_finish_swap(w : World, user_data : String, pending : PendingAppUpdate) -> Result[Unit, String] {
-  mac_clear_quarantine(w, pending.install_path)
+fn mac_write_up_to_date_status(w : World, user_data : String, version : String, message : String) -> Result[Unit, String] {
   let checked_at = match time::Timestamp::from_second(clock_now_ms(w) / 1000L) {
     Ok(t) => t.to_rfc3339()
     Err(_) => return Err("invalid update status time")
   }
   let status = marshal_update_status(UpdateStatus::{
     state: "up_to_date",
-    current_version: pending.version,
-    bundle_version: pending.version,
+    current_version: version,
+    bundle_version: version,
     available_version: "",
     layer: "",
     downloaded_bytes: 0L,
     full_archive_bytes: 0L,
     total_bytes: 0L,
     checked_at,
-    message: "Updated to Zan " + pending.version + ".",
+    message,
   })
-  mac_write_json(path_join(user_data, "updates/status.json"), status)?
+  mac_write_json(path_join(user_data, "updates/status.json"), status)
+}
+
+fn mac_finish_swap(w : World, user_data : String, pending : PendingAppUpdate) -> Result[Unit, String] {
+  mac_clear_quarantine(w, pending.install_path)
+  mac_write_up_to_date_status(w, user_data, pending.version, "Updated to Zan " + pending.version + ".")?
   let _ = fs::remove_file(w, mac_pending_path(user_data))
   let staging_parent = path_dir(pending.staged_path)
   if path_base(staging_parent).starts_with(".zan-release-") &&
@@ -251,11 +283,77 @@ fn mac_require_idle(w : World, pending : PendingAppUpdate, running : String, exc
   }
 }
 
-fn mac_installed_tree_matches(w : World, pending : PendingAppUpdate) -> Bool {
-  match scan_bundle_tree(w, pending.install_path, "darwin-arm64", installed=true) {
-    Ok(tree) => tree.sha256 == pending.tree_sha256
-    Err(_) => false
+fn mac_plist_string_value(xml : String, key : String) -> Option[String] {
+  let tag = "<key>" + key + "</key>"
+  let after_key = match strs::split_once(xml, tag) {
+    Some((_, rest)) => trim_go_space(rest)
+    None => return None
   }
+  if !after_key.starts_with("<string>") { return None }
+  let body = after_key.slice(8, after_key.length())
+  match strs::split_once(body, "</string>") {
+    Some((value, _)) => {
+      let trimmed = trim_go_space(value)
+      if trimmed == "" { None } else { Some(trimmed) }
+    }
+    None => None
+  }
+}
+
+fn mac_valid_semver_version(ver : String) -> Option[String] {
+  let trimmed = trim_go_space(ver)
+  if trimmed != "" && compare_semver(trimmed, trimmed).is_ok() { Some(trimmed) } else { None }
+}
+
+fn mac_installed_bundle_version(w : World, install : String) -> Option[String] {
+  let plist_path = path_join(install, "Contents/Info.plist")
+  match fs::read_to_string(w, plist_path) {
+    Ok(raw) => {
+      if mac_plist_string_value(raw, "CFBundleShortVersionString") is Some(ver) {
+        if mac_valid_semver_version(ver) is Some(valid) { return Some(valid) }
+      }
+      if os::os_name() == "macos" && raw.starts_with("bplist") {
+        if run_updater_tool(w, ["/usr/libexec/PlistBuddy", "-c", "Print :CFBundleShortVersionString", plist_path]) is Ok(out) {
+          if mac_valid_semver_version(out.stdout.to_string()) is Some(valid) { return Some(valid) }
+        }
+      }
+    }
+    Err(_) => {
+      if os::os_name() == "macos" && fs::stat(w, plist_path).is_ok() {
+        if run_updater_tool(w, ["/usr/libexec/PlistBuddy", "-c", "Print :CFBundleShortVersionString", plist_path]) is Ok(out) {
+          if mac_valid_semver_version(out.stdout.to_string()) is Some(valid) { return Some(valid) }
+        }
+      }
+    }
+  }
+  let version_file = path_join(install, "Contents/Resources/zan-version.json")
+  if read_bundle_version_file(w, version_file) is Ok(bundle) {
+    if mac_valid_semver_version(bundle.version) is Some(valid) { return Some(valid) }
+  }
+  None
+}
+
+fn mac_cleanup_stale_pending(w : World, user_data : String, pending : PendingAppUpdate) -> Unit {
+  let _ = fs::remove_file(w, mac_pending_path(user_data))
+  if pending.staged_path == "" { return }
+  let staging_root = mac_path(w, mac_staging_root(user_data))
+  let staged_norm = mac_path(w, pending.staged_path)
+  if staged_norm == staging_root || !mac_inside_root(staged_norm, staging_root) { return }
+  if !path_base(staged_norm).ends_with(".app") { return }
+  let staging_parent = path_dir(staged_norm)
+  if !path_base(staging_parent).starts_with(".zan-release-") { return }
+  if !mac_same_path(w, path_dir(staging_parent), staging_root) { return }
+  let _ = fs::remove_all(w, staged_norm)
+  let _ = fs::remove_dir(w, staging_parent)
+}
+
+fn mac_installed_tree_matches_result(w : World, pending : PendingAppUpdate) -> Result[Bool, String] {
+  let tree = scan_bundle_tree(w, pending.install_path, "darwin-arm64", installed=true)?
+  Ok(tree.sha256 == pending.tree_sha256)
+}
+
+fn mac_installed_tree_matches(w : World, pending : PendingAppUpdate) -> Bool {
+  mac_installed_tree_matches_result(w, pending).unwrap_or(false)
 }
 
 fn mac_apply_io[T](result : Result[T, String]) -> Result[T, MacApplyError] {
@@ -284,6 +382,21 @@ fn mac_apply_locked(
   mac_apply_io(mac_check_writable(w, install))?
   let excluded = [os::pid(w), caller_pid]
   mac_require_idle(w, pending, running, excluded)?
+  if mac_installed_bundle_version(w, install) is Some(installed_version) {
+    let cmp = mac_apply_io(compare_semver(pending.version, installed_version))?
+    let reject = if cmp < 0 {
+      true
+    } else if cmp == 0 {
+      !mac_apply_io(mac_installed_tree_matches_result(w, pending))?
+    } else {
+      false
+    }
+    if reject {
+      let _ = mac_write_up_to_date_status(w, user_data, installed_version, "Zan " + installed_version + " is up to date.")
+      mac_cleanup_stale_pending(w, user_data, pending)
+      return Err(MacApplyError::Failed("refusing to downgrade installed macOS version " + installed_version + " to " + pending.version))
+    }
+  }
   // On the same volume the old bundle can still occupy staged_path if the
   // helper stopped immediately after the exchange. Its digest distinguishes
   // this state from an un-applied update without relying on a transient file.

@@ -44,7 +44,36 @@ const R2_BUCKET = process.env.ZAN_RELEASES_BUCKET || "zan-releases";
 const PUBLIC_BASE_URL = (process.env.ZAN_PUBLIC_RELEASE_BASE_URL || "https://zan.bz/r").replace(/\/$/, "");
 const CF_ACCOUNT_ID = process.env.CLOUDFLARE_ACCOUNT_ID || "";
 const CF_API_TOKEN = process.env.CLOUDFLARE_API_TOKEN || "";
+const WRANGLER_PACKAGE = "wrangler@4.176.2";
 const DELTA_FALLBACK_RATIO = 0.8;
+
+// Capture the update signing private key once and strip it from process.env so
+// third-party tools (npx/wrangler/aws/curl) can never inherit it; only
+// zan-release-tool build-manifest receives it explicitly.
+const UPDATE_SIGNING_KEY = process.env.ZAN_UPDATE_SIGNING_KEY || "";
+delete process.env.ZAN_UPDATE_SIGNING_KEY;
+
+const STRIPPED_UPLOAD_ENV_KEYS = [
+  "ZAN_UPDATE_SIGNING_KEY",
+  "SENTRY_AUTH_TOKEN",
+  "GH_TOKEN",
+  "GITHUB_TOKEN",
+];
+
+function buildUploadEnv(baseEnv = process.env) {
+  const env = { ...baseEnv };
+  for (const key of STRIPPED_UPLOAD_ENV_KEYS) delete env[key];
+  for (const key of Object.keys(env)) {
+    if (/(?:SIGNING_KEY|PRIVATE_KEY|_CERT_P12|_KEY_B64)$/i.test(key)) {
+      delete env[key];
+    }
+  }
+  return env;
+}
+
+function buildSigningEnv(baseEnv = process.env) {
+  return UPDATE_SIGNING_KEY ? { ...baseEnv, ZAN_UPDATE_SIGNING_KEY: UPDATE_SIGNING_KEY } : { ...baseEnv };
+}
 
 const args = process.argv.slice(2);
 function readFlag(name, fallback = "") {
@@ -164,7 +193,10 @@ const r2StateOpts = {
 
 function r2BucketExists(bucket) {
   try {
-    execFileSync("npx", ["--yes", "wrangler@4", "r2", "bucket", "info", bucket], { stdio: "ignore" });
+    execFileSync("npx", ["--yes", WRANGLER_PACKAGE, "r2", "bucket", "info", bucket], {
+      stdio: "ignore",
+      env: buildUploadEnv(),
+    });
     return true;
   } catch {
     return false;
@@ -175,7 +207,8 @@ function ensureR2Bucket() {
   const outcome = ensureR2BucketIdempotent(R2_BUCKET, {
     dryRun,
     bucketExists: r2BucketExists,
-    createBucket: (bucket) => run("npx", ["--yes", "wrangler@4", "r2", "bucket", "create", bucket]),
+    createBucket: (bucket) =>
+      run("npx", ["--yes", WRANGLER_PACKAGE, "r2", "bucket", "create", bucket], { env: buildUploadEnv() }),
   });
   if (outcome === "dry-run") {
     console.log(`[dry-run] ensure R2 bucket ${R2_BUCKET}`);
@@ -185,21 +218,25 @@ function ensureR2Bucket() {
 }
 
 async function downloadFile(url, dstPath, expectedSha) {
-  await runAsync("curl", [
-    "-fSL",
-    "--retry",
-    "5",
-    "--retry-delay",
-    "2",
-    "--retry-all-errors",
-    "--connect-timeout",
-    "20",
-    "--max-time",
-    "600",
-    "-o",
-    dstPath,
-    url,
-  ]);
+  await runAsync(
+    "curl",
+    [
+      "-fSL",
+      "--retry",
+      "5",
+      "--retry-delay",
+      "2",
+      "--retry-all-errors",
+      "--connect-timeout",
+      "20",
+      "--max-time",
+      "600",
+      "-o",
+      dstPath,
+      url,
+    ],
+    { env: buildUploadEnv() },
+  );
   const { sha256: got } = sha256AndSize(dstPath);
   if (expectedSha && got !== expectedSha) {
     throw new Error(`SHA-256 mismatch downloading ${url}: got ${got} want ${expectedSha}`);
@@ -213,7 +250,7 @@ function getS3Credentials() {
 }
 
 function s3Target(relKey) {
-  return { accountId: CF_ACCOUNT_ID, bucket: R2_BUCKET, relKey, ...s3Credentials, baseEnv: process.env };
+  return { accountId: CF_ACCOUNT_ID, bucket: R2_BUCKET, relKey, ...s3Credentials, baseEnv: buildUploadEnv() };
 }
 
 async function s3PutAndVerify(relKey, localPath, contentType, cacheControl, localInfo) {
@@ -238,7 +275,7 @@ async function s3PutAndVerify(relKey, localPath, contentType, cacheControl, loca
  * object written, read back through the documented GET and removed again.
  */
 async function preflightS3Upload() {
-  run("aws", ["--version"]);
+  run("aws", ["--version"], { env: buildUploadEnv() });
   s3Credentials = await getS3Credentials();
   console.log(`R2 S3 credentials: ${s3Credentials.source}`);
   const relKey = `_probe/s3-preflight-${version}-${crypto.randomBytes(6).toString("hex")}.txt`;
@@ -282,10 +319,13 @@ async function r2Put(relKey, localPath, contentType, cacheControl) {
     "--remote",
   ];
   // Never run concurrent npx installs. Resolve once on the Linux publisher after bucket setup.
-  if (process.platform === "win32") return run("npx", ["--yes", "wrangler@4", ...args]);
-  wrangler ??= runCapture("npx", ["--yes", "--package=wrangler@4", "-c", "command -v wrangler"]);
+  const uploadEnv = buildUploadEnv();
+  if (process.platform === "win32") return run("npx", ["--yes", WRANGLER_PACKAGE, ...args], { env: uploadEnv });
+  wrangler ??= runCapture("npx", ["--yes", `--package=${WRANGLER_PACKAGE}`, "-c", "command -v wrangler"], {
+    env: uploadEnv,
+  });
   if (!path.isAbsolute(wrangler)) throw new Error("Expected an absolute Wrangler executable path");
-  await runAsync(wrangler, args);
+  await runAsync(wrangler, args, { env: uploadEnv });
 }
 
 async function extractArchive(toolBin, archivePath, outDir) {
@@ -361,7 +401,7 @@ try {
       signedPath,
     ];
     if (privKeyFile) signArgs.push("--priv-key-file", privKeyFile);
-    run(toolBin, signArgs);
+    run(toolBin, signArgs, { env: buildSigningEnv() });
     await r2Put("latest.json", signedPath, "application/json; charset=utf-8", "no-cache");
     console.log(`Renewed latest.json TTL for Zan ${liveManifest.version} successfully.`);
     break publish;
@@ -588,7 +628,7 @@ try {
   if (privKeyFile) signArgs.push("--priv-key-file", privKeyFile);
   if (fs.existsSync(prevEnvPath)) signArgs.push("--prev-envelope", prevEnvPath);
   if (allowSameVersion) signArgs.push("--allow-same-version");
-  run(toolBin, signArgs);
+  run(toolBin, signArgs, { env: buildSigningEnv() });
 
   // 8. P1-2: Probe each immutable object via documented GET; skip identical bytes on retry, fail loud on mismatch.
   const immutableObjects = [
