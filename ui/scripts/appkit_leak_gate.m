@@ -22,14 +22,17 @@
 //
 // One step up lifts one stretch and not the other two, so the smallest of three is untouched by it; a surface whose
 // smallest stretch is over ZAN_LEAK_LIMIT_KB is measured once more and fails only when it is over again. A failure
-// is six stretches in a row, each over the limit. In the default short form (no ZAN_LEAK_LONG, ZAN_LEAK_BOTH,
-// ZAN_LEAK_STRETCH or ZAN_LEAK_LIMIT_KB set), a surface that is over after those six 60-round stretches is confirmed
-// on the same warm window with one authoritative long form (400-round stretches, 3 KB/round) before failing: normal
-// short passes pay zero extra time, and a confirmation round clears only when BOTH the 3-stretch median AND the
-// 1200-round net slope are at most 3 KB/round (so a single reclamation drop in one 400-round stretch cannot hide a
-// steady leak across the other two; as with any finite-window slope gate, a leak smaller than the 3 KB/round threshold
-// or offset by larger reclamation drops across multiple stretches can still pass). Both short and `long_confirm`
-// readings (including `median_kb_per_round` and `net_kb_per_round`) are recorded in JSON.
+// is six stretches in a row, each over the limit. In the default short form (no ZAN_LEAK_LONG, ZAN_LEAK_STRETCH or
+// ZAN_LEAK_LIMIT_KB set, covering both `mode 0` and `ZAN_LEAK_BOTH=1`), a surface that is over after those six
+// 60-round stretches is confirmed on the same warm window with one authoritative long form (400-round stretches,
+// 3 KB/round) using symmetric 2.0s run-loop quiescing before stretch 1 and after every stretch (never mixing 0.05s and
+// 2.0s readings in the same slope): normal passes pay zero extra time, and a confirmation round clears only when BOTH
+// the 3-stretch median AND the 1200-round net slope are at most 3 KB/round (so a single reclamation drop in one
+// 400-round stretch cannot hide a steady leak across the other two; as with any finite-window slope gate, a leak
+// smaller than the 3 KB/round threshold or offset by larger reclamation drops across multiple stretches can still pass).
+// Short readings, `long_confirm` readings (including `median_kb_per_round`, `net_kb_per_round`, and `quiesce_sec`),
+// and diagnostic `task_vm_info` / `malloc_zone_statistics` breakdowns are recorded in JSON; judgment uses only
+// `phys_footprint` against the original limits.
 //
 // The limits are where the alarm is raised, not the size of leak the gate finds. A step down in one stretch hides,
 // in that stretch, a leak smaller than itself, and the smallest stretch is the one judged: a leak near the limit, or
@@ -44,9 +47,11 @@
 //
 // ZAN_LEAK_BOTH=1 judges both forms in one process: after the warm rounds, each surface is judged in the short form
 // (with its own second measurement) and, when it passes, at once in the long form on the same window (with its own
-// second measurement), so the long form pays no second start and no second warm-up; a surface over the short limit
-// is not measured in the long form. It cannot be combined with ZAN_LEAK_LONG, ZAN_LEAK_STRETCH or ZAN_LEAK_LIMIT_KB,
-// and it prints the short form's JSON line, then the long form's when a surface was measured in it.
+// second measurement), so the long form pays no second start and no second warm-up. When a surface exceeds the short
+// limit twice in a row, it is confirmed with the stricter 400-round form (`median <= 3` and `net <= 3`, symmetric
+// 2.0s quiesce); a cleared confirmation also populates the long JSON line without re-measuring 1200 rounds. It cannot
+// be combined with ZAN_LEAK_LONG, ZAN_LEAK_STRETCH or ZAN_LEAK_LIMIT_KB, and it prints the short form's JSON line, then
+// the long form's when a surface cleared into the long form.
 //
 // Settings (environment): ZAN_LEAK_BOTH 0 or 1; ZAN_LEAK_LONG 0 or 1; ZAN_LEAK_WARM rounds before the first reading (100);
 // ZAN_LEAK_STRETCH rounds a stretch, at least 1 (60, long 400); ZAN_LEAK_LIMIT_KB at least 1 (10, long 3);
@@ -72,6 +77,7 @@
 #import <QuartzCore/QuartzCore.h>
 #import <dlfcn.h>
 #import <mach/mach.h>
+#import <malloc/malloc.h>
 #include <errno.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -109,11 +115,13 @@ static _Noreturn void die(int code, const char *fmt, ...) {
 
 static int selftest_kb, selftest_kind = KINDS, selftest_blind, readings;
 
-// The process's phys_footprint in KB, read before stretch 1 (`stretch` 0) or after stretch `stretch` of the first or
-// second measurement of a surface (with ZAN_LEAK_BOTH=1, or a default short-mode long confirmation, the long form's are
-// the third and fourth). A reading that fails ends the run: taken as 0 it made every slope 0, and a pass.
-static double footprint_kb(int kind, int measurement, int stretch) {
+// The process's memory snapshot (judgment uses only `phys_footprint`; the remaining `task_vm_info` and
+// `malloc_zone_statistics` fields are diagnostic observability), read before stretch 1 (`stretch` 0) or after stretch
+// `stretch` of the first or second measurement of a surface (with ZAN_LEAK_BOTH=1, or a short-mode long confirmation,
+// the long form's are the third and fourth). A reading that fails ends the run: taken as 0 it made every slope 0, and a pass.
+static double read_mem_kb(int kind, int measurement, int stretch, ZanLeakMemSnap *snap_out) {
   task_vm_info_data_t info;
+  memset(&info, 0, sizeof(info));
   mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
   kern_return_t kr = task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&info, &count);
   if (++readings == selftest_blind) kr = KERN_FAILURE;
@@ -121,7 +129,21 @@ static double footprint_kb(int kind, int measurement, int stretch) {
     die(5, "%s: the process's memory could not be read %s stretch %d of measurement %d (task_info returned %d)",
         kind_names[kind], stretch ? "after" : "before", stretch ? stretch : 1, measurement, kr);
   }
-  return (double)info.phys_footprint / 1024.0;
+  double phys = (double)info.phys_footprint / 1024.0;
+  if (snap_out) {
+    malloc_statistics_t ms;
+    memset(&ms, 0, sizeof(ms));
+    malloc_zone_statistics(NULL, &ms);
+    snap_out->phys_kb = phys;
+    snap_out->internal_kb = (double)info.internal / 1024.0;
+    snap_out->compressed_kb = (double)info.compressed / 1024.0;
+    snap_out->external_kb = (double)info.external / 1024.0;
+    snap_out->reusable_kb = (double)info.reusable / 1024.0;
+    snap_out->purgeable_pmap_kb = (double)info.purgeable_volatile_pmap / 1024.0;
+    snap_out->malloc_in_use_kb = (double)ms.size_in_use / 1024.0;
+    snap_out->malloc_alloc_kb = (double)ms.size_allocated / 1024.0;
+  }
+  return phys;
 }
 
 // A setting: unset or empty is `dflt`; anything but a whole number from `lo` to `hi` ends the run (atoi read "oops"
@@ -243,18 +265,28 @@ static void one_round(NSWindow *win, int kind, NSString *snap) {
   }
 }
 
-// Three stretches of `stretch` rounds: each one's KB a round into `slope`; returns the smallest of them.
-static double measure(NSWindow *win, int kind, NSString *snap, int stretch, int measurement, double slope[STRETCHES]) {
+// Three stretches of `stretch` rounds with symmetric `quiesce_sec` before stretch 1 and after every stretch:
+// each one's KB a round into `slope`; returns the smallest of them.
+static double measure(NSWindow *win, int kind, NSString *snap, int stretch, int measurement,
+                      double quiesce_sec, double slope[STRETCHES], ZanLeakMemDiag *diag_out) {
   double least = 0;
-  pump(0.05);
-  double before = footprint_kb(kind, measurement, 0);
+  ZanLeakMemSnap start_snap, end_snap;
+  memset(&start_snap, 0, sizeof(start_snap));
+  memset(&end_snap, 0, sizeof(end_snap));
+  pump(quiesce_sec);
+  double before = read_mem_kb(kind, measurement, 0, &start_snap);
   for (int s = 0; s < STRETCHES; s++) {
     for (int k = 0; k < stretch; k++) one_round(win, kind, snap);
-    pump(0.05);
-    double after = footprint_kb(kind, measurement, s + 1);
+    pump(quiesce_sec);
+    double after = read_mem_kb(kind, measurement, s + 1, s == STRETCHES - 1 ? &end_snap : NULL);
     slope[s] = (after - before) / (double)stretch;
     if (s == 0 || slope[s] < least) least = slope[s];
     before = after;
+  }
+  if (diag_out) {
+    diag_out->valid = true;
+    diag_out->start = start_snap;
+    diag_out->end = end_snap;
   }
   return least;
 }
@@ -265,24 +297,34 @@ typedef struct {
   NSString *__unsafe_unretained snap;
 } MeasureCtx;
 
-static void measure_cb(void *ctx, int stretch, int measurement, double slopes[ZAN_LEAK_STRETCHES]) {
+static void measure_cb(void *ctx, int stretch, int measurement, double quiesce_sec,
+                       double slopes[ZAN_LEAK_STRETCHES], ZanLeakMemDiag *diag_out) {
   MeasureCtx *mc = (MeasureCtx *)ctx;
-  (void)measure(mc->win, mc->kind, mc->snap, stretch, measurement, slopes);
+  (void)measure(mc->win, mc->kind, mc->snap, stretch, measurement, quiesce_sec, slopes, diag_out);
 }
 
 // One form judged on a surface whose window has had its warm rounds (delegates judgment, long confirmation,
 // and JSON/stderr formatting to `appkit_leak_judge.h`). Returns YES when the surface fails.
 static BOOL judge(NSWindow *win, int kind, NSString *snap, int stretch, double limit, int measurement,
-                  BOOL confirm_long, NSMutableString *out) {
+                  BOOL confirm_long, NSMutableString *out, NSMutableString *long_out, BOOL *ran_confirm_pass_out) {
   MeasureCtx ctx = {win, kind, snap};
-  char json_storage[4096], msg_storage[4096];
-  ZanLeakStrBuf json_buf, msg_buf;
+  char json_storage[4096], long_json_storage[4096], msg_storage[4096];
+  ZanLeakStrBuf json_buf, long_json_buf, msg_buf;
   zan_leak_buf_init(&json_buf, json_storage, sizeof(json_storage));
+  zan_leak_buf_init(&long_json_buf, long_json_storage, sizeof(long_json_storage));
   zan_leak_buf_init(&msg_buf, msg_storage, sizeof(msg_storage));
+  bool ran_confirm_pass = false;
   bool over = zan_leak_judge_surface(measure_cb, &ctx, kind_names[kind], stretch, limit, measurement,
-                                     confirm_long ? true : false, out.length > 0, &json_buf, &msg_buf);
+                                     confirm_long ? true : false, out.length > 0, &json_buf, &msg_buf,
+                                     long_out != nil && long_out.length > 0,
+                                     long_out != nil ? &long_json_buf : NULL, &ran_confirm_pass);
+  if (json_buf.truncated || long_json_buf.truncated || msg_buf.truncated) {
+    die(5, "%s: leak gate output buffer truncated", kind_names[kind]);
+  }
   if (msg_buf.len > 0) fputs(msg_buf.data, stderr);
   [out appendFormat:@"%s", json_buf.data];
+  if (long_out != nil && long_json_buf.len > 0) [long_out appendFormat:@"%s", long_json_buf.data];
+  if (ran_confirm_pass_out) *ran_confirm_pass_out = ran_confirm_pass ? YES : NO;
   return over ? YES : NO;
 }
 
@@ -357,11 +399,13 @@ int main(int argc, const char **argv) {
       [win orderBack:nil];
       NSString *snap = snapshot(kind);
       for (int k = 0; k < warm; k++) one_round(win, kind, snap);
-      if (judge(win, kind, snap, stretch, limit, 1, confirm_long, out)) {
+      BOOL ran_confirm_pass = NO;
+      if (judge(win, kind, snap, stretch, limit, 1, confirm_long, out, is_both ? out_long : nil, &ran_confirm_pass)) {
         ok = NO;
-      } else if (is_both && judge(win, kind, snap, ZAN_LEAK_LONG_STRETCH, ZAN_LEAK_LONG_LIMIT_KB, 3, NO, out_long)) {
-        // (the long form on the same window, warm and settled: only for a surface the short form passed, so one
-        // surface never has two FAIL lines)
+      } else if (is_both && !ran_confirm_pass &&
+                 judge(win, kind, snap, ZAN_LEAK_LONG_STRETCH, ZAN_LEAK_LONG_LIMIT_KB, 3, NO, out_long, nil, NULL)) {
+        // (the long form on the same window, warm and settled: only for a surface the short form passed without
+        // already clearing long confirmation, so one surface never has two FAIL lines or double-runs 1200 rounds)
         ok_long = NO;
       }
       [win close];
