@@ -313,18 +313,21 @@ fn win_legacy_backend(w : World) -> LegacyBackend {
 fn known(folder : win_ops::KnownFolder) -> String { win_ops::known_folder(folder).unwrap_or("") }
 
 // Runs for a standard user launched from a confirmed Program Files machine install.
-fn integrate_machine_launch(w : World, machine_root : String, user_data : String) -> Unit {
+fn integrate_machine_launch(w : World, install_root : String, user_data : String) -> Unit {
   if win_ops::is_admin().unwrap_or(true) { return }
-  let pf64 = known(win_ops::KnownFolder::ProgramFilesX64)
-  if pf64 == "" || !same_win_path(machine_root, path_join(pf64, "Zan")) || !plain_dir(w, machine_root) { return }
-  let state = machine_state(w, machine_root)
+  let expected = match machine_root() {
+    Ok(p) => p
+    Err(_) => return
+  }
+  if !machine_local_path(expected) || !same_win_path(install_root, expected) || !plain_dir(w, install_root) { return }
+  let state = machine_state(w, install_root)
   if !machine_complete(state, state.committed) { return }
   let local = known(win_ops::KnownFolder::LocalAppData)
   let mut changed = false
   cleanup_legacy_with(w, LegacyPaths::{
     profile: known(win_ops::KnownFolder::Profile), local_app_data: local,
     legacy: path_join(path_join(local, "Programs"), "Zan"), desktop: known(win_ops::KnownFolder::Desktop),
-    programs: known(win_ops::KnownFolder::Programs), user_data, machine_root,
+    programs: known(win_ops::KnownFolder::Programs), user_data, machine_root: install_root,
   }, LegacyBackend::{ ..win_legacy_backend(w), notify: fn() -> Unit { changed = true } })
   refresh_machine_shell(setup_registry(win_ops::RegHive::CurrentUser), state.committed, changed)
 }
