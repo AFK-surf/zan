@@ -221,6 +221,9 @@ RUN_FIRST = (
 )
 cc_tests = sorted(glob.glob(f"{root}/ui/scripts/*_test.cc"))
 py_tests = sorted(glob.glob(f"{root}/ui/scripts/*_test.py"))
+for required in ("mac_remote_policy_test.cc", "win_remote_policy_test.cc", "remote_resize_test.py", "mac_gpu_test.py"):
+    if f"{root}/ui/scripts/{required}" not in cc_tests + py_tests:
+        sys.exit(f"Missing remote GPU gate: {required}")
 
 budget_cmd = ["bash", f"{root}/ui/scripts/check-pr-budget.sh"]
 if pr_budget_base:

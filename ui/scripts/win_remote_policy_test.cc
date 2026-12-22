@@ -793,6 +793,7 @@ int TestWinRemotePolicy() {
     cfg.max_losses_before_fallback = 3;
     cfg.loss_window_ms = 60'000;
     cfg.stable_presents_to_reset = 5;
+    cfg.stable_duration_ms_to_reset = 0;
     WinRemoteWinPolicy policy(cfg);
     WinRemoteEnvConfig env;
     env.explicit_enable = true;
@@ -819,6 +820,35 @@ int TestWinRemotePolicy() {
     CHECK(policy.OnDeviceLost(4'000).action == WinRemoteAction::kRebuildRemote);
     CHECK(!policy.is_fallen_back());
     CHECK(policy.epoch() == 5u);
+  }
+
+  // Sixty good frames between crashes must not erase the prior loss.
+  {
+    WinRemoteEnvConfig env;
+    env.explicit_enable = true;
+    env.gpu_compositing_available = true;
+    WinRemoteWinPolicy burst;
+    CHECK(burst.EvaluateStart(env, {42u, 0}).action == WinRemoteAction::kUseRemote);
+    for (int loss : {1000, 3000}) {
+      CHECK(burst.OnDeviceLost(loss).action == WinRemoteAction::kRebuildRemote);
+      for (int i = 1; i <= 60; ++i)
+        CHECK(!burst.OnPresentSuccess(loss + i * 16));
+    }
+    CHECK(burst.OnDeviceLost(5000).action == WinRemoteAction::kFallbackToLegacy);
+
+    WinRemoteWinPolicy stable;
+    CHECK(stable.EvaluateStart(env, {42u, 0}).action == WinRemoteAction::kUseRemote);
+    CHECK(stable.OnDeviceLost(1000).action == WinRemoteAction::kRebuildRemote);
+    for (int i = 0; i < 30; ++i)
+      CHECK(!stable.OnPresentSuccess());
+    CHECK(!stable.OnPresentSuccess(999));
+    CHECK(!stable.OnPresentSuccess(30'999));
+    CHECK(stable.OnPresentSuccess(31'000));
+    CHECK(stable.recent_loss_count() == 0u);
+    CHECK(stable.OnDeviceLost(32'000).action == WinRemoteAction::kRebuildRemote);
+    for (int i = 0; i < 29; ++i)
+      CHECK(!stable.OnPresentSuccess(62'000 + i));
+    CHECK(stable.OnPresentSuccess(62'029));
   }
 
   // 7. Explicit permanent host failure trips fallback cleanly.
