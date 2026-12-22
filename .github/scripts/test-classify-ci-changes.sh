@@ -339,7 +339,8 @@ REPO="${FIXTURE}"
 part_paths_more() { # sections 5c-11: offline tests, fail-closed paths, renames, the bulk diff, fallbacks, leak_long
 # 5c. An offline test beside its runners (ui/scripts/*_test.{py,cc,cc.in}) -> ui without browser; anything below
 #     ui/scripts/ (real_browser/ is what the cases run), and every other script, keeps it
-for OFFLINE in ui/scripts/store_io_test.py ui/scripts/window_padding_test.cc.in \
+for OFFLINE in ui/scripts/store_io_test.py ui/scripts/mru_switcher_host_test.py \
+  ui/scripts/address_anchor_policy_test.cc ui/scripts/window_padding_test.cc.in \
   ui/scripts/real_browser_userdata_test.py "ui/scripts/侧栏_test.py" $'ui/scripts/line1\nline2_test.cc'; do
   HEAD="$(commit_paths "${OFFLINE}")"
   assert_case "pr-offline-test-${OFFLINE}" pull_request "${BASE_SHA}" "" "${HEAD}" false false true false
@@ -563,10 +564,13 @@ HEAD="$(commit_paths ui/scripts/win_notes.md ui/packages/zan_shell/src/sidebar.p
 assert_case "pr-ui-win-off-ignored-md-plus-sidebar" pull_request "${BASE_SHA}" "" "${HEAD}" false false true true false false
 # Non-Windows PRs (macOS, docs, generic Pion UI, non-Win window tests) must keep ui_win_pr=false
 for NON_WIN in ui/packages/zan_shell/src/sidebar.pion ui/scripts/appkit_smoke.m \
-  ui/native/zan_gpu.c ui/native/zan_remote.m ui/scripts/build-mac-gpu.sh; do
+  ui/native/zan_gpu.c ui/native/zan_remote.m; do
   HEAD="$(commit_paths "${NON_WIN}")"
   assert_case "pr-ui-win-off-${NON_WIN}" pull_request "${BASE_SHA}" "" "${HEAD}" false false true true false false
 done
+HEAD="$(commit_paths ui/scripts/build-mac-gpu.sh)"
+assert_case "pr-ui-build-mac-gpu" pull_request "${BASE_SHA}" "" "${HEAD}" linux false true true false false
+assert_case "push-main-ui-build-mac-gpu" push "" "${BASE_SHA}" "${HEAD}" linux false true true false false
 HEAD="$(commit_paths ui/scripts/window_close_policy_test.cc)"
 assert_case "pr-ui-win-off-window-close-policy" pull_request "${BASE_SHA}" "" "${HEAD}" false false true false false false
 HEAD="$(commit_paths engine/overlay/chrome/browser/ui/zan/zan_invar_view_mac.mm)"

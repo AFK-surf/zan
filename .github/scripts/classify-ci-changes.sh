@@ -179,8 +179,8 @@ while :; do
       ui=true
       browser=true
       ;;
-    ui/scripts/verify-native-ui.sh|ui/scripts/check-pr-budget.sh)
-      # a ui/* path, and what answers leak_long / PR red-line tests: updater runs test-classify-ci-changes.sh & packaging.test.mjs
+    ui/scripts/verify-native-ui.sh|ui/scripts/check-pr-budget.sh|ui/scripts/build-mac-gpu.sh)
+      # a ui/* path, and what answers leak_long / PR red-line / macOS GPU export tests: updater runs test-classify-ci-changes.sh & packaging.test.mjs
       updater=true
       ui=true
       browser=true
