@@ -219,6 +219,11 @@ def build_cpp_source() -> str:
         "void ZanShellView::CompleteDeferredInvarInit() {\n",
         "#endif\n\nZanShellView::~ZanShellView()",
     )
+    platform_onboarding_helper = extract_slice(
+        SHELL_VIEW_CC,
+        "bool IsPlatformOnboardingEnabled(const base::CommandLine* cmd) {\n",
+        "}  // namespace\n",
+    )
     welcome_and_activate = extract_slice(
         SHELL_VIEW_CC,
         "void ZanShellView::ShowWelcome(bool mark_seen) {\n",
@@ -277,6 +282,7 @@ struct CommandLine {{
   bool no_first_run = false;
   bool no_onboarding = false;
   bool force_first_run = false;
+  bool win_onboarding = false;
   static CommandLine* ForCurrentProcess() {{
     static CommandLine cmd;
     return &cmd;
@@ -285,6 +291,7 @@ struct CommandLine {{
     if (std::string(sw) == switches::kNoFirstRun) return no_first_run;
     if (std::string(sw) == zan::kNoOnboardingSwitch) return no_onboarding;
     if (std::string(sw) == switches::kForceFirstRun) return force_first_run;
+    if (std::string(sw) == zan::kWinOnboardingSwitch) return win_onboarding;
     return false;
   }}
 }};
@@ -464,6 +471,7 @@ struct ZanShellView : views::View {{
   void OnWidgetActivationChanged(views::Widget* widget, bool active);
 }};
 
+{platform_onboarding_helper}
 {observe_fn}
 {added_and_attach}
 {complete_fn}
@@ -551,17 +559,19 @@ int main() {{
     assert(v.refresh_toolbar_count_ == 1);
   }}
 
-  // 6. Windows deferred prewarm + official launcher `--no-first-run` (without
-  //    `--zan-no-onboarding`): activation before CompleteDeferredInvarInit()
-  //    must NOT prematurely lock auto_welcome_shown_; CompleteDeferredInvarInit()
-  //    posts ShowWelcome asynchronously (never synchronously) once overlay_ +
-  //    invar_sidebar_ are ready, then pops welcome and writes seen pref.
+  // 6. Windows deferred prewarm + official launcher `--no-first-run` with
+  //    `--zan-win-onboarding` (without `--zan-no-onboarding`): activation
+  //    before CompleteDeferredInvarInit() must NOT prematurely lock
+  //    auto_welcome_shown_; CompleteDeferredInvarInit() posts ShowWelcome
+  //    asynchronously (never synchronously) once overlay_ + invar_sidebar_ are
+  //    ready, then pops welcome and writes seen pref.
   {{
     BrowserProcess bp;
     g_browser_process = &bp;
     base::CommandLine::ForCurrentProcess()->no_first_run = true;
     base::CommandLine::ForCurrentProcess()->no_onboarding = false;
     base::CommandLine::ForCurrentProcess()->force_first_run = false;
+    base::CommandLine::ForCurrentProcess()->win_onboarding = true;
     base::SequencedTaskRunner::GetCurrentDefault()->queue.clear();
     ZanShellView::auto_welcome_shown_ = false;
     ZanInvarLoader::Get()->ready = false;
@@ -713,6 +723,37 @@ int main() {{
     assert(ZanShellView::auto_welcome_shown_);
     assert(bp.prefs.onboarding_seen);
     assert(bp.prefs.set_seen_calls == 1);
+    g_browser_process = nullptr;
+  }}
+
+  // 12. Windows without `--zan-win-onboarding`: default gated off even with
+  //     `--force-first-run`; neither auto-activation nor direct ShowWelcome
+  //     triggers overlay_->ShowWelcome() or marks zan.onboarding_seen.
+  {{
+    BrowserProcess bp;
+    g_browser_process = &bp;
+    base::CommandLine::ForCurrentProcess()->no_first_run = false;
+    base::CommandLine::ForCurrentProcess()->no_onboarding = false;
+    base::CommandLine::ForCurrentProcess()->force_first_run = true;
+    base::CommandLine::ForCurrentProcess()->win_onboarding = false;
+    base::SequencedTaskRunner::GetCurrentDefault()->queue.clear();
+    ZanShellView::auto_welcome_shown_ = false;
+    ZanInvarLoader::Get()->ready = false;
+
+    ZanShellView v;
+    v.deferred_invar_init_pending_ = true;
+    v.AddedToWidget();
+    v.OnWidgetActivationChanged(&v.widget_, /*active=*/true);
+    assert(!v.pending_auto_welcome_);
+    v.CompleteDeferredInvarInit();
+    base::SequencedTaskRunner::GetCurrentDefault()->RunAll();
+    v.ShowWelcome(/*mark_seen=*/true);
+    v.ShowWelcome(/*mark_seen=*/false);
+    assert(v.overlay_->show_welcome_calls == 0);
+    assert(!ZanShellView::auto_welcome_shown_);
+    assert(!bp.prefs.onboarding_seen);
+    assert(bp.prefs.set_seen_calls == 0);
+    base::CommandLine::ForCurrentProcess()->force_first_run = false;
     g_browser_process = nullptr;
   }}
 

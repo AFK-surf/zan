@@ -631,18 +631,68 @@ int main() {{
 
 def verify_sidebar_welcome_host_cap() -> None:
     sidebar_cc = (ZAN_DIR / "zan_invar_sidebar.cc").read_text(encoding="utf-8")
+    assert '#include "chrome/browser/ui/zan/zan_onboarding_policy.h"' in sidebar_cc, (
+        "zan_invar_sidebar.cc must include zan_onboarding_policy.h"
+    )
     caps_block = extract_slice(
         sidebar_cc,
         "  base::DictValue caps;\n",
         '  snap.Set("hostCaps", std::move(caps));',
     )
-    assert 'caps.Set("welcomeOverlayV1", true);' in caps_block, (
-        'zan_invar_sidebar.cc hostCaps block must advertise caps.Set("welcomeOverlayV1", true);'
+    assert 'caps.Set("welcomeOverlayV1", true);' not in caps_block, (
+        "zan_invar_sidebar.cc must gate welcomeOverlayV1 instead of hardcoding true"
     )
+    assert "#if BUILDFLAG(IS_WIN)" in caps_block, (
+        "zan_invar_sidebar.cc must guard welcomeOverlayV1 with BUILDFLAG(IS_WIN)"
+    )
+    assert "IsOnboardingEnabledForPlatform(" in caps_block, (
+        "zan_invar_sidebar.cc must compute welcomeOverlayV1 via IsOnboardingEnabledForPlatform"
+    )
+    assert "kWinOnboardingSwitch" in caps_block, (
+        "zan_invar_sidebar.cc must gate Windows welcomeOverlayV1 on kWinOnboardingSwitch"
+    )
+    assert 'caps.Set("welcomeOverlayV1", welcome_overlay_enabled);' in caps_block, (
+        "zan_invar_sidebar.cc must pass welcome_overlay_enabled into hostCaps.welcomeOverlayV1"
+    )
+
+
+def verify_shell_view_welcome_gating() -> None:
+    shell_cc = (ZAN_DIR / "zan_shell_view.cc").read_text(encoding="utf-8")
+    helper_block = extract_slice(
+        shell_cc,
+        "bool IsPlatformOnboardingEnabled(const base::CommandLine* cmd) {\n",
+        "}  // namespace\n",
+    )
+    assert "#if BUILDFLAG(IS_WIN)" in helper_block
+    assert "IsOnboardingEnabledForPlatform(" in helper_block
+    assert "kWinOnboardingSwitch" in helper_block
+
+    cmd_overlay = extract_slice(
+        shell_cc,
+        "bool ZanShellView::ShowCommandOverlay(",
+        "PopupSurface ZanShellView::FlyoutTextureSurface()",
+    )
+    assert 'if (intent == "welcome")' in cmd_overlay
+    assert "!IsPlatformOnboardingEnabled(base::CommandLine::ForCurrentProcess())" in cmd_overlay
+
+    show_welcome = extract_slice(
+        shell_cc,
+        "void ZanShellView::ShowWelcome(bool mark_seen) {\n",
+        "void ZanShellView::OnWidgetActivationChanged(",
+    )
+    assert "!IsPlatformOnboardingEnabled(base::CommandLine::ForCurrentProcess())" in show_welcome
+
+    activation = extract_slice(
+        shell_cc,
+        "void ZanShellView::OnWidgetActivationChanged(",
+        "void ZanShellView::ResetSidebarObservation()",
+    )
+    assert "IsPlatformOnboardingEnabled(cmd)" in activation
 
 
 def main() -> None:
     verify_sidebar_welcome_host_cap()
+    verify_shell_view_welcome_gating()
     compile_and_run(
         build_cpp_source(is_mac=True, is_win=False),
         "onboarding_stage_lifecycle_test_mac",

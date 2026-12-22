@@ -18,12 +18,17 @@ STORE_SRC = (ZAN_DIR / "zan_shared_store.cc").read_text(encoding="utf-8")
 
 HARNESS_CODE = (
     r"""
+#include "chrome/browser/ui/zan/zan_onboarding_policy.h"
 #include "chrome/browser/ui/zan/zan_profile_gate.h"
 #include "chrome/browser/ui/zan/zan_sidebar_dismiss_policy.h"
 """ + stubs.STD_INCLUDES + r"""#include <cmath>
 #include <limits>
 
+#define BUILDFLAG_INTERNAL_IS_WIN() (0)
+#define BUILDFLAG(x) BUILDFLAG_INTERNAL_##x()
+
 using std::string;
+using zan::IsOnboardingEnabledForPlatform;
 using zan::RemapLegacySpaceId;
 
 """ + stubs.EXPECT + r"""

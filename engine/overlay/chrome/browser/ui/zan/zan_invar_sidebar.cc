@@ -93,6 +93,7 @@
 #include "chrome/browser/ui/zan/zan_window_backdrop.h"
 #include "chrome/browser/ui/zan/zan_omnibox_policy.h"
 #include "chrome/browser/ui/zan/zan_omnibox_session.h"
+#include "chrome/browser/ui/zan/zan_onboarding_policy.h"
 #include "chrome/browser/ui/zan/zan_overlay_widget.h"
 #include "chrome/browser/ui/zan/zan_profile_gate.h"
 #include "chrome/browser/ui/zan/zan_session_placement.h"
@@ -7881,7 +7882,15 @@ base::DictValue ZanInvarSidebar::BuildSnapshot() const {
   // `isFullscreen`; Alt+F / F10 by `appMenuToggleSeq`)
   caps.Set("appMenuV2", true);
   caps.Set("boostFloatingV1", true);
-  caps.Set("welcomeOverlayV1", true);
+#if BUILDFLAG(IS_WIN)
+  const base::CommandLine* cmd = base::CommandLine::ForCurrentProcess();
+  const bool welcome_overlay_enabled = IsOnboardingEnabledForPlatform(
+      /*is_win=*/true, cmd && cmd->HasSwitch(kWinOnboardingSwitch));
+#else
+  const bool welcome_overlay_enabled =
+      IsOnboardingEnabledForPlatform(/*is_win=*/false, false);
+#endif
+  caps.Set("welcomeOverlayV1", welcome_overlay_enabled);
   snap.Set("hostCaps", std::move(caps));
   if (transient_dismiss_.dismiss_seq() > 0)
     snap.Set("sidebarDismissSeq", transient_dismiss_.dismiss_seq());
