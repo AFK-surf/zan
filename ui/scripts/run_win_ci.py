@@ -144,9 +144,10 @@ def _run_lane_a(
             return 1, "".join(chunks), time.monotonic() - started
         zan_shell_env = _clean_env(clean_env, set_vars={"ZAN_RUNTIME_INVENTORY_OUT": inventory})
 
-    # invar/packages/host links WebView2LoaderStatic.lib via [link.amd64_win].objects.
-    # pionc rejects --write-reach for such inputs with link_input_incomplete.
-    rc, out = _timed_step(timings, "zan_shell", [pionc, "test", "ui/packages/zan_shell"], env=zan_shell_env, cwd=cwd)
+    zan_shell_cmd = [pionc, "test", "ui/packages/zan_shell"]
+    if base_env.get("ZAN_REACH_DIR"):
+        zan_shell_cmd = [python_exe, "ui/scripts/pion_reach_cache.py", pionc, "zan_shell"]
+    rc, out = _timed_step(timings, "zan_shell", zan_shell_cmd, env=zan_shell_env, cwd=cwd)
     chunks.append(out)
     if rc != 0:
         return rc, "".join(chunks), time.monotonic() - started
