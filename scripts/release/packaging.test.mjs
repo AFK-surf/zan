@@ -21,10 +21,12 @@ import {
   MAC_APP_ICON_BUNDLE_PATH,
   MAC_APP_ICON_NAME,
   MAC_APP_ICON_PATH,
+  MAC_BLUETOOTH_USAGE_DESCRIPTION,
   PACKAGE_STAGES,
   compileMacLauncher,
   installMacAppIcon,
   parseStageArgs,
+  setMacInfoPlistString,
 } from "./package-mac.mjs";
 import { CdpClient } from "../../engine/scripts/e2e-cdp-client.mjs";
 import { ensureMacAxHelper, selectSingleNativeWindow } from "../../engine/scripts/e2e-ax-helper.mjs";
@@ -155,6 +157,42 @@ test("Stage 3C-1 release packaging scripts and release.yml have zero shell/publi
   assert.ok(!releaseYml.includes("zan-shell-public"), "release.yml must not upload/download legacy zan-shell-public");
   for (const retired of ["shell-pack", "--shell-dir", "zan-shell-"]) {
     assert.ok(!pubR2.includes(retired), `publish-r2-release.mjs must not publish a retired Layer A ${retired}`);
+  }
+});
+
+test("macOS packaging writes the Bluetooth usage description to the app plist", () => {
+  assert.ok(MAC_BLUETOOTH_USAGE_DESCRIPTION.trim());
+  const source = fs.readFileSync(path.join(scriptDir, "package-mac.mjs"), "utf8");
+  const patch = source.slice(source.indexOf("// 5. Patch Info.plist"), source.indexOf("  patchInfoPlistStrings(appPath);"));
+  assert.ok(patch.includes('setPlist("NSBluetoothAlwaysUsageDescription", MAC_BLUETOOTH_USAGE_DESCRIPTION)'));
+});
+
+test("Bluetooth plist entry is added only when Set fails", () => {
+  const key = "NSBluetoothAlwaysUsageDescription";
+  const value = MAC_BLUETOOTH_USAGE_DESCRIPTION;
+  const plist = "Zan.app/Contents/Info.plist";
+  const set = ["/usr/libexec/PlistBuddy", ["-c", `Set :${key} "${value}"`, plist]];
+  const add = ["/usr/libexec/PlistBuddy", ["-c", `Add :${key} string "${value}"`, plist]];
+  for (const exists of [false, true]) {
+    const calls = [];
+    setMacInfoPlistString(plist, key, value, (cmd, args) => {
+      calls.push([cmd, args]);
+      if (!exists && calls.length === 1) throw new Error("Entry Does Not Exist");
+    });
+    assert.deepEqual(calls, exists ? [set] : [set, add]);
+  }
+});
+
+test("PlistBuddy adds and updates the Bluetooth usage description", { skip: process.platform !== "darwin" }, (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "zan-bluetooth-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const plist = path.join(dir, "Info.plist");
+  const key = "NSBluetoothAlwaysUsageDescription";
+  execFileSync("/usr/bin/plutil", ["-create", "xml1", plist]);
+  for (const value of [MAC_BLUETOOTH_USAGE_DESCRIPTION, "Old description", MAC_BLUETOOTH_USAGE_DESCRIPTION]) {
+    setMacInfoPlistString(plist, key, value);
+    execFileSync("/usr/bin/plutil", ["-lint", plist]);
+    assert.equal(execFileSync("/usr/libexec/PlistBuddy", ["-c", `Print :${key}`, plist], { encoding: "utf8" }).trim(), value);
   }
 });
 

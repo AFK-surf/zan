@@ -50,6 +50,9 @@ export const MAC_APP_ICON_ASSETS_PATH = path.join(scriptDir, "Assets.car");
 export const MAC_APP_ICON_BUNDLE_PATH = path.join(scriptDir, "Zan.icon");
 export const MAC_APP_ICON_NAME = "Zan";
 
+export const MAC_BLUETOOTH_USAGE_DESCRIPTION =
+  "Zan uses Bluetooth to connect to passkeys and security keys on nearby devices.";
+
 export const PACKAGE_STAGES = ["all", "build-app", "build-dmg", "finalize-dmg"];
 
 // `--stage <name>` and `--stage-dir <dir>` (or `--flag=value`): every stage but `all` works in a directory that
@@ -76,6 +79,14 @@ export function parseStageArgs(args) {
 
 function run(cmd, cmdArgs, opts = {}) {
   execFileSync(cmd, cmdArgs, { stdio: "inherit", ...opts });
+}
+
+export function setMacInfoPlistString(plistPath, key, value, runFn = run) {
+  try {
+    runFn("/usr/libexec/PlistBuddy", ["-c", `Set :${key} "${value}"`, plistPath], { stdio: "ignore" });
+  } catch {
+    runFn("/usr/libexec/PlistBuddy", ["-c", `Add :${key} string "${value}"`, plistPath], { stdio: "ignore" });
+  }
 }
 
 // Compile ZanLauncher in two steps (compile .o in a temp dir, then link) so Apple Clang never
@@ -540,19 +551,14 @@ const resolvedEngineVersion = resolveHostEngineVersion(hostAppSrc, "darwin", {
   const chromiumBin = path.join(appPath, "Contents", "MacOS", "Chromium");
   const chromiumHasTrampoline = binaryHasLauncherTrampoline(chromiumBin);
   const plistPath = path.join(appPath, "Contents", "Info.plist");
-  const setPlist = (key, value) => {
-    try {
-      run("/usr/libexec/PlistBuddy", ["-c", `Set :${key} "${value}"`, plistPath], { stdio: "ignore" });
-    } catch {
-      run("/usr/libexec/PlistBuddy", ["-c", `Add :${key} string "${value}"`, plistPath], { stdio: "ignore" });
-    }
-  };
+  const setPlist = (key, value) => setMacInfoPlistString(plistPath, key, value);
   setPlist("CFBundleExecutable", chromiumHasTrampoline ? "Chromium" : "ZanLauncher");
   setPlist("CFBundleName", "Zan");
   setPlist("CFBundleDisplayName", "Zan");
   setPlist("CFBundleIdentifier", expectedBundleId);
   setPlist("CrProductDirName", "Zan");
   setPlist("CFBundleShortVersionString", version);
+  setPlist("NSBluetoothAlwaysUsageDescription", MAC_BLUETOOTH_USAGE_DESCRIPTION);
   stripUpstreamUrlSchemes(plistPath);
   patchInfoPlistStrings(appPath);
   installMacAppIcon(appPath);
