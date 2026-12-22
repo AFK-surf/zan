@@ -13,7 +13,7 @@ const largeDelta = `releases/${version}/deltas/darwin-arm64-from-0.3.8.zdelta`;
 const entry = fileURLToPath(new URL("./publish-r2-release.mjs", import.meta.url));
 const preload = new URL("./fixtures/publisher-host.mjs", import.meta.url).href;
 
-function publish(t, scenario) {
+function publish(t, scenario, extraArgs = []) {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "zan-publisher-test-"));
   t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
   const journal = path.join(tmp, "events");
@@ -33,6 +33,7 @@ function publish(t, scenario) {
   if (scenario === "dry") args.push("--dry-run");
   if (scenario === "overwrite") args.push("--allow-overwrite-dev");
   if (scenario.startsWith("renew")) args.push("--renew-latest-only");
+  args.push(...extraArgs);
   const result = spawnSync(process.execPath, args, {
     env: {
       PATH: tmp, TMPDIR: tmp, TEMP: tmp, TMP: tmp, SCENARIO: scenario,
@@ -272,4 +273,54 @@ test("wrangler is pinned to an exact version and never receives ZAN_UPDATE_SIGNI
   }
   const renew = publish(t, "renew");
   publishedLatestLast(renew);
+});
+
+test("--summary-file atomically records published version, verified previousVersion, and deltaBases", (t) => {
+  const outDir = fs.mkdtempSync(path.join(os.tmpdir(), "zan-summary-test-"));
+  t.after(() => fs.rmSync(outDir, { recursive: true, force: true }));
+
+  const withPrevPath = path.join(outDir, "with-prev.json");
+  const withPrev = publish(t, "ok", ["--summary-file", withPrevPath]);
+  publishedLatestLast(withPrev);
+  assert.deepEqual(JSON.parse(fs.readFileSync(withPrevPath, "utf8")), {
+    version,
+    previousVersion: "0.3.8",
+    deltaBases: ["0.3.8"],
+  });
+
+  const noPrevPath = path.join(outDir, "no-prev.json");
+  const noPrev = publish(t, "no-prev", ["--summary-file", noPrevPath]);
+  publishedLatestLast(noPrev);
+  assert.deepEqual(JSON.parse(fs.readFileSync(noPrevPath, "utf8")), {
+    version,
+    previousVersion: "",
+    deltaBases: [],
+  });
+
+  const samePrevPath = path.join(outDir, "same-prev.json");
+  const samePrev = publish(t, "same-prev", ["--allow-same-version", "--summary-file", samePrevPath]);
+  publishedLatestLast(samePrev);
+  assert.deepEqual(JSON.parse(fs.readFileSync(samePrevPath, "utf8")), {
+    version,
+    previousVersion: "",
+    deltaBases: [],
+  });
+
+  const drySummaryPath = path.join(outDir, "dry.json");
+  const dry = publish(t, "dry", ["--summary-file", drySummaryPath]);
+  assert.equal(dry.status, 0, dry.stderr);
+  assert.equal(fs.existsSync(drySummaryPath), false, "dry-run must not write --summary-file");
+
+  const dirTarget = path.join(outDir, "existing-dir");
+  fs.mkdirSync(dirTarget);
+  const failedSummary = publish(t, "ok", ["--summary-file", dirTarget]);
+  publishedLatestLast(failedSummary);
+  assert.match(
+    `${failedSummary.stdout}\n${failedSummary.stderr}`,
+    /::warning::Published Zan 0\.4\.0 to R2, but failed to write summary file .*:/,
+  );
+  assert.ok(fs.statSync(dirTarget).isDirectory(), "existing directory target must remain intact");
+
+  const leftovers = fs.readdirSync(outDir).filter((name) => name.includes(".tmp."));
+  assert.deepEqual(leftovers, [], `leftover temp summary files: ${leftovers.join(", ")}`);
 });

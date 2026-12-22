@@ -69,7 +69,9 @@ globalThis.fetch = async (url, init) => {
   const key = SCENARIO === "dry" ? pathname.slice("/r/".length) : pathname.split("/objects/")[1];
   assert.ok(key);
   record(`get ${key}`);
-  const base = key === "latest.json" ? "0.3.8" : /^releases\/(0\.3\.[678])\/manifest\.json$/.exec(key)?.[1];
+  const base = key === "latest.json"
+    ? (SCENARIO === "no-prev" ? null : SCENARIO === "same-prev" ? version : "0.3.8")
+    : /^releases\/(0\.3\.[678])\/manifest\.json$/.exec(key)?.[1];
   if (SCENARIO === "renew-get-fail-slow-build" && key === "latest.json") {
     return new Response("fixture: latest GET failed", { status: 503 });
   }
