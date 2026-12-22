@@ -81,7 +81,7 @@ int win_packet(void* ctx, const iv_gpu_lease* l, const uint8_t* data, size_t siz
 int win_start(void* ctx, void (*wake)(void*), ZanRemoteWinPacket send, uint64_t epoch, uint32_t kinds) {
   kinds &= ~ZAN_REMOTE_DEVICE_REPORTS;
   if (!kinds || !send) return 0;
-  iv_remote_sink sink = {sizeof(sink), IV_WIRE_V1, ctx, wake, win_packet, nullptr, IV_CAP_BACKDROP, 0, 0};
+  iv_remote_sink sink = {sizeof(sink), IV_WIRE_V1, ctx, wake, win_packet, nullptr, 0, 0, 0};
   if (iv_remote_configure(&sink, epoch) != IV_OK) return 0;
   g_submit = send;
   g_allowed = kinds;

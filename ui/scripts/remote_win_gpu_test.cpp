@@ -588,6 +588,12 @@ int main(int argc, char** argv) {
   CHECK(pkt1.lease.surface == static_cast<uint32_t>(sid));
   CHECK((pkt1.flags & (kWireFullFrame | kWireFullResources)) ==
         (kWireFullFrame | kWireFullResources));
+  iv_frame pkt1_inspected = {};
+  pkt1_inspected.struct_size = sizeof(pkt1_inspected);
+  CHECK(iv_wire_inspect(pkt1.bytes.data(), pkt1.bytes.size(), &pkt1_inspected) == IV_OK);
+  CHECK(pkt1_inspected.abi_version == IV_WIRE_V1);
+  CHECK((pkt1_inspected.capabilities & IV_CAP_BACKDROP) == 0u);
+  CHECK(pkt1_inspected.backdrop == 0u);
 
   CHECK(gpu_api->encode(gpu1, to_gpu_lease(pkt1.lease), wt1.ctx, wt1.target,
                         pkt1.bytes.data(), pkt1.bytes.size()));
@@ -752,6 +758,23 @@ int main(int argc, char** argv) {
   CHECK(!gpu_api->encode(gpu1, high_gen_v2_lease, wt1.ctx, wt1.target,
                          valid_high_gen_backdrop.data(),
                          valid_high_gen_backdrop.size()));
+
+  // Structurally valid higher-generation wire v1 packet claiming ungranted
+  // IV_CAP_BACKDROP with backdrop == 0: zan_gpu_win.cpp does not advertise
+  // IV_CAP_BACKDROP, so it MUST pre-reject by capabilities before iv_gpu_bind.
+  const std::vector<uint8_t> valid_high_gen_backdrop_cap =
+      build_valid_v1_backdrop_packet(high_gen_v2_lease, 0u);
+  iv_frame bd_cap_inspected = {};
+  bd_cap_inspected.struct_size = sizeof(bd_cap_inspected);
+  CHECK(iv_wire_inspect(valid_high_gen_backdrop_cap.data(),
+                        valid_high_gen_backdrop_cap.size(),
+                        &bd_cap_inspected) == IV_OK);
+  CHECK(bd_cap_inspected.abi_version == IV_WIRE_V1);
+  CHECK(bd_cap_inspected.capabilities == IV_CAP_BACKDROP);
+  CHECK(bd_cap_inspected.backdrop == 0u);
+  CHECK(!gpu_api->encode(gpu1, high_gen_v2_lease, wt1.ctx, wt1.target,
+                         valid_high_gen_backdrop_cap.data(),
+                         valid_high_gen_backdrop_cap.size()));
 
   // Null / zero / oversized / malformed wire payloads.
   CHECK(!gpu_api->encode(gpu1, to_gpu_lease(pkt3.lease), wt1.ctx, wt1.target,

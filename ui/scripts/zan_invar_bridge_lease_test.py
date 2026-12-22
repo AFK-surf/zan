@@ -9,7 +9,6 @@ import re
 import subprocess
 import sys
 import tempfile
-from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from cpp_host_harness import cas_check_call
@@ -118,9 +117,15 @@ def _compile_ir(probe: Path, includes: list, flags: list, td: str, tag: str):
     out = os.path.join(td, f"{tag}.ll")
     cmd = [_ir_cc(), "-std=c11", "-Wall", "-Wextra", "-Werror", "-S", "-emit-llvm", "-O0",
            *[f"-I{i}" for i in includes], *flags, str(probe), "-o", out]
-    run = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    run = subprocess.run(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        encoding="utf-8",
+        errors="replace",
+    )
     if run.returncode != 0:
-        return None, f"{tag}: {' '.join(cmd)}\n{run.stdout}"
+        return None, f"{tag} (rc={run.returncode}, hex=0x{run.returncode & 0xFFFFFFFF:08x}): {' '.join(cmd)}\n{run.stdout}"
     return Path(out).read_text(encoding="utf-8"), None
 
 
@@ -138,8 +143,11 @@ def check_bridge_extern_stub_parity(probe: Path, includes: list, td: str,
         for extra in ("", *extras):
             tag = name + (f"+{extra}" if extra else "")
             jobs.append((tag, flags + ([f"-D{extra}=1"] if extra else [])))
-    with ThreadPoolExecutor(max_workers=min(8, len(jobs))) as pool:
-        results = list(pool.map(lambda j: (j[0], *_compile_ir(probe, includes, j[1], td, j[0])), jobs))
+    # Run sequentially: CI runners (run_win_tests.py / verify-native-ui.sh) already
+    # schedule test scripts in parallel; nested ThreadPoolExecutors spawning bursts
+    # of clang subprocesses are a suspected contributor to intermittent Windows
+    # 0xC0020043 crashes, so eliminate the nested burst and emit stage/rc diagnostics.
+    results = [(tag, *_compile_ir(probe, includes, job_flags, td, tag)) for tag, job_flags in jobs]
     missing, errors, stubbed = [], [], set()
     for tag, ir, err in results:
         if err:
@@ -236,24 +244,22 @@ void zan_pion_tick(void) {}
     ]
     with tempfile.TemporaryDirectory() as td:
         Path(td, "bridge.c").write_text(bridge, encoding="utf-8")
-
-        def run(case):
-            name, probe_src, want = case
-            d = tempfile.mkdtemp(dir=td)
+        results = []
+        for idx, (name, probe_src, want) in enumerate(cases):
+            d = os.path.join(td, f"case_{idx:02d}")
+            os.makedirs(d, exist_ok=True)
             probe = Path(d, "probe.c")
             probe.write_text(probe_src, encoding="utf-8")
             missing, errors, _ = check_bridge_extern_stub_parity(
                 probe, [td, str(abi_include)], d, extras=())
-            return name, missing, errors, want
-
-        with ThreadPoolExecutor(max_workers=len(cases)) as pool:
-            results = list(pool.map(run, cases))
+            results.append((name, missing, errors, want))
     for name, missing, errors, want in results:
         if errors:
             raise SystemExit(f"parity self-test '{name}': compile failed\n" + "\n".join(errors))
         got = sorted({m.split(" ")[0] for m in missing})
         if got != want:
             raise SystemExit(f"parity self-test '{name}': got {got} {missing}, want {want}")
+    print(f"zan_invar_bridge_lease_test: parity self-test passed ({len(cases)} cases)", flush=True)
 
 
 def main() -> int:
@@ -264,17 +270,17 @@ def main() -> int:
         targets = [name for name, _ in parity_targets(td)]
     if errors:
         print("zan_invar_bridge_lease_test: probe IR compile failed:\n" + "\n".join(errors),
-              file=sys.stderr)
+              file=sys.stderr, flush=True)
         return 1
     if missing:
         for sym in missing:
             print(f"zan_invar_bridge_lease_test: {BRIDGE} calls {sym} "
-                  f"but {PROBE} has no stub for it there", file=sys.stderr)
+                  f"but {PROBE} has no stub for it there", file=sys.stderr, flush=True)
         print(f"zan_invar_bridge_lease_test: add the matching stubs to {PROBE}, "
-              "or that target's probe link fails (LNK2019 on Windows)", file=sys.stderr)
+              "or that target's probe link fails (LNK2019 on Windows)", file=sys.stderr, flush=True)
         return 1
     print(f"zan_invar_bridge_lease_test: {len(stubbed)} Invar/Pion stubs, no unresolved "
-          f"bridge call on {'/'.join(targets)} x default/{'/'.join(_EXTRA_MACROS)}")
+          f"bridge call on {'/'.join(targets)} x default/{'/'.join(_EXTRA_MACROS)}", flush=True)
     cc = os.environ.get("CC", "clang")
     probe = ROOT / PROBE
     flags = ["-std=c11", "-Wall", "-Wextra", "-Werror", f"-I{include}"]
@@ -289,12 +295,34 @@ def main() -> int:
         libs = []
     with tempfile.TemporaryDirectory() as td:
         out = os.path.join(td, "probe.exe" if sys_name == "Windows" else "probe")
-        cas_check_call([cc, *flags, str(probe), "-o", out, *libs], out, work=td)
-        run = subprocess.run([out], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-    print(run.stdout, end="")
+        compile_cmd = [cc, *flags, str(probe), "-o", out, *libs]
+        try:
+            cas_check_call(compile_cmd, out, work=td)
+        except subprocess.CalledProcessError as exc:
+            print(
+                f"zan_invar_bridge_lease_test: probe compile failed "
+                f"(rc={exc.returncode}, hex=0x{exc.returncode & 0xFFFFFFFF:08x}): {' '.join(compile_cmd)}",
+                file=sys.stderr,
+                flush=True,
+            )
+            return 1
+        run = subprocess.run(
+            [out],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            encoding="utf-8",
+            errors="replace",
+        )
+    print(run.stdout, end="", flush=True)
     if run.returncode != 0 or "ZAN_INVAR_BRIDGE_LEASE_PASS" not in run.stdout:
+        print(
+            f"zan_invar_bridge_lease_test: probe run failed "
+            f"(rc={run.returncode}, hex=0x{run.returncode & 0xFFFFFFFF:08x})",
+            file=sys.stderr,
+            flush=True,
+        )
         return 1
-    print("zan_invar_bridge_lease_test: PASS")
+    print("zan_invar_bridge_lease_test: PASS", flush=True)
     return 0
 
 

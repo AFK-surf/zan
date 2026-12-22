@@ -10,7 +10,8 @@ extern "C" {
 // Windows D3D11 remote GPU replay DLL (`zan_invar_gpu.dll`) exports:
 //   1. `zan_gpu_v1`: standard `ZanGpuApi` table where
 //      - `create(ID3D11Device*, ID3D11DeviceContext*, uint64_t epoch)` builds
-//        an `IV_GPU_D3D11` replay service with `IV_WIRE_V1` + `IV_CAP_BACKDROP`.
+//        an `IV_GPU_D3D11` replay service with `IV_WIRE_V1` (capabilities = 0;
+//        backdrop unsupported).
 //      - `encode(gpu, lease, ID3D11DeviceContext*, ID3D11Texture2D* target, bytes, length)`
 //        replays a packet into a BGRA8Unorm render-target/SRV texture.
 //      - `retire`, `unbind`, `settling`, `destroy` map 1:1 to `iv_gpu_*`.
