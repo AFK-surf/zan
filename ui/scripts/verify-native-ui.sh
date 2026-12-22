@@ -572,14 +572,24 @@ PY
   leak_gate_fails 2 'ZAN_LEAK_BOTH=1 cannot be combined with' ZAN_LEAK_BOTH=1 ZAN_LEAK_LIMIT_KB=5
 
   # remote_test.sh only needs libzan_invar_gpu.dylib for its final replay step; defer that replay until GPU_PID finishes.
-  ZAN_REMOTE_DEFER_GPU_DIR="$SELF_DIR/remote-gpu" ZAN_REMOTE_DEFER_PRESENT="$SELF_DIR/little_zan_present_test" bash "$ROOT/ui/scripts/remote_test.sh"
+  REMOTE_TEST_RC=0
+  ZAN_REMOTE_DEFER_GPU_DIR="$SELF_DIR/remote-gpu" ZAN_REMOTE_DEFER_PRESENT="$SELF_DIR/little_zan_present_test" bash "$ROOT/ui/scripts/remote_test.sh" || REMOTE_TEST_RC=$?
 
-  # Ensure libzan_invar_gpu.dylib build + export check + mac_gpu_test.sh succeeded before running the deferred remote GPU replay.
+  # Ensure libzan_invar_gpu.dylib build + export check + mac_gpu_test.sh succeeded before running the deferred remote GPU
+  # replay, and always drain GPU_PID + print mac-gpu.out even when remote_test.sh failed first.
   GPU_RC=0
   wait "$GPU_PID" || GPU_RC=$?
   cat "$SELF_DIR/mac-gpu.out" 2>/dev/null || true
+  if [ "$REMOTE_TEST_RC" != 0 ]; then
+    echo "ERROR: remote_test.sh failed (exit $REMOTE_TEST_RC)" >&2
+  fi
   if [ "$GPU_RC" != 0 ]; then
     echo "ERROR: mac GPU build/test failed (exit $GPU_RC)" >&2
+  fi
+  if [ "$REMOTE_TEST_RC" != 0 ]; then
+    exit "$REMOTE_TEST_RC"
+  fi
+  if [ "$GPU_RC" != 0 ]; then
     exit "$GPU_RC"
   fi
   if [ ! -f "$SELF_DIR/remote-gpu/skipped" ]; then

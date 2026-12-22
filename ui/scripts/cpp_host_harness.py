@@ -172,7 +172,8 @@ PCH_DIR_ENV = "ZAN_CPP_PCH_DIR"
 CAS_KINDS = ("hit", "miss", "bypass", "fail")
 # What else decides what the compiler and linker see.
 CAS_ENV_VARS = (
-    "CPATH", "C_INCLUDE_PATH", "CPLUS_INCLUDE_PATH", "INCLUDE", "LIB", "LIBPATH", "SDKROOT",
+    "CPATH", "C_INCLUDE_PATH", "CPLUS_INCLUDE_PATH", "OBJC_INCLUDE_PATH", "OBJCPLUS_INCLUDE_PATH",
+    "INCLUDE", "LIB", "LIBPATH", "SDKROOT",
     "MACOSX_DEPLOYMENT_TARGET", "CFLAGS", "CXXFLAGS", "LDFLAGS", "CLANG_CONFIG_FILE", "WIN_TC_ID",
 )
 _SOURCE_EXTS = (".c", ".cc", ".cpp", ".cxx", ".m", ".mm")
@@ -283,7 +284,10 @@ _HEX = frozenset("0123456789abcdef")
 _LINK_FLAGS = ("-L", "-l", "-Wl,", "-Xlinker", "-framework")
 _LINK_INPUTS = (".a", ".lib", ".so", ".dylib", ".dll", ".o", ".obj")
 _SEARCH_FLAGS = ("-isystem", "-idirafter", "-iquote", "-include", "-imacros")
-_UNCACHED_ENV = ("C_INCLUDE_PATH", "CPLUS_INCLUDE_PATH", "LDFLAGS", "CLANG_CONFIG_FILE")
+_UNCACHED_ENV = (
+    "C_INCLUDE_PATH", "CPLUS_INCLUDE_PATH", "OBJC_INCLUDE_PATH", "OBJCPLUS_INCLUDE_PATH",
+    "LDFLAGS", "CLANG_CONFIG_FILE",
+)
 # With a scratch directory, a file naming itself would bake that run's path into the binary another run reuses.
 _NAMES_ITSELF = (b"__FILE__", b"__BASE_FILE__", b"source_location")
 _USED_MARK_FAILED = threading.Event()  # a use this process could not note: its prune must delete nothing
