@@ -239,15 +239,26 @@ struct SpaceTips {
   group : headless::TooltipGroup[String]
   shown : signals::Signal[Option[String]]
   anchors : signals::Ref[Array[(String, view::View)]]
+  on_open : signals::Ref[() -> Unit]
   mut enabled : () -> Bool
 }
 
 fn space_tips_new() -> SpaceTips {
   let shown : signals::Signal[Option[String]] = signals::signal(None)
+  let on_open : signals::Ref[() -> Unit] = signals::ref_new(fn() { () })
   SpaceTips::{
-    group: headless::TooltipGroup::new(fn() { shown.get() }, fn(k) { shown.set(k) }),
+    group: headless::TooltipGroup::new(
+      fn() { shown.get() },
+      fn(k) {
+        if k is Some(_) {
+          (on_open.v)()
+        }
+        shown.set(k)
+      },
+    ),
     shown,
     anchors: signals::ref_new([]),
+    on_open,
     enabled: fn() { true },
   }
 }

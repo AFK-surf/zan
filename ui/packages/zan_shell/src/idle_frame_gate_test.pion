@@ -83,13 +83,14 @@ test "7-tab idle sidebar settles to strict 0 Hz, tears down loading skeletons wi
       t.draw()
       ifg_assert_strict_zero_hz(t, "7tab-after-loading-\{tone}")
 
-      // Hover overflowing long-title rows (GitHub and Tailwind CSS), then leave; must settle to 0 Hz.
+      // Hover overflowing long-title rows (GitHub and Tailwind CSS), wait past the 1500ms tab-row tooltip cold delay,
+      // then leave; both the open tooltip state and hover-exit must settle to strict 0 Hz with 0 contrast faults.
       let gh_label = "GitHub - AFK-surf/zan: Zan — Arc-inspired browser built on a prebuilt Chromium (//chrome) engine + independent UI shell · GitHub"
       let tw_label = "Tailwind CSS - Rapidly build modern websites without ever leaving your HTML."
       for row_label in [gh_label, tw_label] {
         let (rx, ry, rw, rh) = t.get(view::Role::Button, label=row_label).rect
         t.move_to(rx + rw / 2.0, ry + rh / 2.0)
-        t.run_for(500.0)
+        t.run_for(1600.0)
         ifg_assert_strict_zero_hz(t, "7tab-hover-\{tone}")
         let hover_cf = t.contrast_faults()
         debug_assert(hover_cf.length() == 0, "7tab-hover-\{tone} contrast_faults: " + hover_cf.join(" | "))
