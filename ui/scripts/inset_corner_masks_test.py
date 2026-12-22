@@ -951,6 +951,7 @@ enum class SkClipOp { kDifference, kIntersect };
 #pragma once
 #define BUILDFLAG(flag) (BUILDFLAG_##flag)
 #define BUILDFLAG_IS_MAC 0
+#define BUILDFLAG_IS_WIN 0
 """,
     "third_party/skia/include/core/SkPath.h": "#pragma once\n",
     "ui/gfx/geometry/mask_filter_info.h": "#pragma once\n",
@@ -1316,6 +1317,7 @@ class ViewObserver {
   virtual void OnViewBoundsChanged(View*) {}
   virtual void OnViewLayerBoundsSet(View*) {}
   virtual void OnViewVisibilityChanged(View*, View*, bool) {}
+  virtual void OnViewRemovedFromWidget(View*) {}
   virtual void OnViewIsDeleting(View*) {}
 };
 }
@@ -1363,6 +1365,10 @@ class View {
   }
   virtual void AddedToWidget() {}
   virtual void RemovedFromWidget() {}
+  void NotifyRemovedFromWidget() {
+    const auto observers = observers_;
+    for (ViewObserver* o : observers) o->OnViewRemovedFromWidget(this);
+  }
   template <typename K, typename V>
   void SetProperty(K /*key*/, V value) { ignored_by_layout_ = value; }
   bool ignored_by_layout_ = false;
@@ -1750,24 +1756,43 @@ void TestBarCardCutout() {
     piece->OnPaint(&canvas);
     check(canvas.ops().size() == 2 &&
               canvas.ops().back().kind == cc::RecordedOp::kDrawRRect,
-          "Empty Acrylic cutout casts only the shadow without a second tint");
+          "Translucent Acrylic cutout casts only the shadow without a solid frame fill");
   }
   auto* original = w.mcv->children_[0].get();
   check(original->layer()->clip_.y() >= original->height(),
-        "The empty card's original top shadow is outside the clip");
+        "Translucent bar clips the original card's top shadow");
   w.bar->SetVisible(false);
   check(original->layer()->clip_ == gfx::Rect(), "Hide restores the original card shadow");
   w.bar->SetVisible(true);
   acrylic.translucent = false;
   acrylic.translucent_surface_fallback = true;
   cutout->Sync(kSpaceBg, acrylic);
-  check(original->layer()->clip_ == gfx::Rect(), "Web card shadow is unchanged");
+  check(original->layer()->clip_.y() >= original->height(),
+        "Opaque bar also clips the original card shadow unconditionally");
   for (auto* piece : {left, right}) {
     gfx::Canvas canvas;
     piece->OnPaint(&canvas);
     check(canvas.ops().size() == 3 && canvas.ops()[1].kind == cc::RecordedOp::kDrawColor,
-          "Web cutout restores the opaque theme fill");
+          "Opaque cutout keeps the opaque theme fill");
   }
+  // Hiding the card resets top_shadow_clip even under an opaque bar.
+  w.web->SetVisible(false);
+  check(original->layer()->clip_ == gfx::Rect(),
+        "Hidden card resets top_shadow_clip to 0 under opaque bar");
+  w.web->SetVisible(true);
+  check(original->layer()->clip_.y() >= original->height(),
+        "Visible card re-applies top_shadow_clip under opaque bar");
+  // Removing bar or card tile from Widget resets top_shadow_clip immediately.
+  w.bar->NotifyRemovedFromWidget();
+  check(original->layer()->clip_ == gfx::Rect(),
+        "Removing bar from widget resets top_shadow_clip to 0");
+  cutout->Sync(kSpaceBg, acrylic);
+  check(original->layer()->clip_.y() >= original->height(),
+        "Re-syncing bar restores top_shadow_clip");
+  original->NotifyRemovedFromWidget();
+  check(original->layer()->clip_ == gfx::Rect(),
+        "Removing card tile from widget resets top_shadow_clip to 0");
+  cutout->Sync(kSpaceBg, acrylic);
 
   // 1b. Single-stop solid (no grain & fading initial grain) Space <-> light
   // Paper swipe on forced-opaque bar cutout: both left & right tiles must keep
@@ -2341,9 +2366,11 @@ void TestCardSideShadow() {
       check(side->bounds() == gfx::Rect(0, 0, 4, 800), "Hide restores the docked shadow");
       bar->SetVisible(true);
       cutout.Sync(acrylic.solid_argb);
-      check(side->bounds() == gfx::Rect(0, 0, 4, 800), "Web restores the docked shadow");
+      check(in_window(side) == strip_bounds,
+            "Opaque bar also clips the docked side shadow to bar.bottom()");
       cutout.Sync(acrylic.solid_argb, acrylic);
-      check(in_window(side) == strip_bounds, "Empty page restores the raised shadow");
+      check(in_window(side) == strip_bounds,
+            "Translucent bar keeps the docked side shadow clipped to bar.bottom()");
       for (int card_h : {25, 24, 784}) {
         w.LayOut(248, 0, 0xFFF1EFEC, card_h);
         const bool visible = card_h > 24;
@@ -2839,6 +2866,7 @@ def run_mcv_v4_helper_probe(compiler: str, tmp_path: pathlib.Path):
 // The helpers' macOS branches (continuous, concentric corners) need AppKit.
 #define BUILDFLAG(flag) (BUILDFLAG_##flag)
 #define BUILDFLAG_IS_MAC 0
+#define BUILDFLAG_IS_WIN 0
 {stubs.STD_INCLUDES}#include <array>
 
 #include "zan_empty_tab_policy.h"
@@ -3053,7 +3081,7 @@ struct ContentsWebView : views::View, content::WebContentsObserver {{
   }}
 }};
 
-struct ContentsContainerView {{
+struct ContentsContainerView : views::View {{
   ContentsWebView cw;
   gfx::RoundedCornersF last_corners;
   gfx::Rect bounds_{{8, 8, 1000, 800}};
@@ -3823,7 +3851,7 @@ struct ContentsWebView : views::View, content::WebContentsObserver {{
   void SetBackgroundVisible(bool) {{}}
 }};
 
-struct ContentsContainerView {{
+struct ContentsContainerView : views::View {{
   ContentsWebView cw;
   gfx::RoundedCornersF last_corners;
   gfx::Rect bounds_{{8, 8, 1000, 800}};

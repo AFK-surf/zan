@@ -65,7 +65,12 @@ def run_policy_probe(compiler: str, tmp_path: pathlib.Path) -> None:
 #include <initializer_list>
 #include <cstdio>
 #include <cstdlib>
+// Simulate Windows headers without NOMINMAX to verify zero min/max macro clashes.
+#define min(a, b) (((a) < (b)) ? (a) : (b))
+#define max(a, b) (((a) > (b)) ? (a) : (b))
 #include "zan_compact_header_policy.h"
+#undef min
+#undef max
 
 static int g_checks = 0;
 static void check(bool cond, const char* msg) {
@@ -261,6 +266,30 @@ int main() {
         "Collapsed sidebar full-bar hover reveals across top-left, top-center, and top-right");
   check(!ShouldRevealCompactHeaderOnMouseExit(600, 0, 1, CompactHeaderRect{}, false, true),
         "Empty bar_rect never reveals on exit");
+
+  // 9. Compositor-only top clip geometry for translucent Windows compact header
+  {
+    const auto g = ComputeCompactTopbarWebClip(
+        /*topbar_bottom_dip=*/33, /*card_top_in_widget_dip=*/9,
+        /*card_width=*/1024, /*card_height=*/783,
+        /*is_translucent_theme=*/true, /*split_drop_preview_active=*/false);
+    check(g.active && g.top_inset == 24, "Revealed bar clips 24 DIP from card top");
+    check(g.clip_rect.x == 0 && g.clip_rect.y == 24 &&
+              g.clip_rect.width == 1024 && g.clip_rect.height == 759,
+          "Local DIP clip_rect starts at top_inset and shrinks height by top_inset");
+    check(!ComputeCompactTopbarWebClip(0, 9, 1024, 783, true, false).active,
+          "Hidden bar (topbar_bottom=0) disables clip");
+    check(!ComputeCompactTopbarWebClip(9, 9, 1024, 783, true, false).active,
+          "Bar above or touching card top disables clip");
+    check(!ComputeCompactTopbarWebClip(33, 9, 1024, 783, false, false).active,
+          "Opaque theme disables compositor web clip");
+    check(!ComputeCompactTopbarWebClip(33, 9, 1024, 783, true, true).active,
+          "Active split drop preview disables compact topbar web clip");
+    check(!ComputeCompactTopbarWebClip(900, 9, 1024, 783, true, false).active,
+          "Inset >= card_height disables clip rather than creating empty layer");
+    check(!ComputeCompactTopbarWebClip(33, 9, 0, 783, true, false).active,
+          "Zero-width card disables clip");
+  }
 
   std::printf("COMPACT_HEADER_POLICY_PASS checks=%d\n", g_checks);
   return 0;
@@ -1765,33 +1794,42 @@ int main() {
   assert(!host.InsetsForWindow(&insets));
   gfx::Canvas canvas;
 
-  // 1. Light Paper + Win11 Acrylic (translucent=true): must force opaque for
-  //    both bar and card_cutout_, claim opaque, and paint non-translucent.
+  // 1. Light Paper + Win11 Acrylic (translucent=true): stays translucent so
+  //    BrowserView paints live Acrylic + Space tint once (0 solid fill, 0 cutout patch).
   zan::FrameThemeSpec light_paper = zan::MakeFrameThemeSpec(
       0xEC, 0xEA, 0xE4, /*paper=*/true, /*dark=*/false, 0.0, {},
       /*translucent=*/true, /*alpha=*/0.39);
   bar.UpdateAppearance(0xFFECEAE4u, light_paper);
   assert(bar.card_cutout_.sync_calls == 1);
   assert(bar.card_cutout_.last_theme.has_value());
-  assert(!bar.card_cutout_.last_theme->IsTranslucent());
-  assert(bar.layer_.fills_opaque);
+  assert(bar.card_cutout_.last_theme->IsTranslucent());
+  assert(!bar.card_cutout_.last_theme->translucent_surface_fallback);
+  assert(!bar.layer_.fills_opaque);
   zan::g_last_paint = {};
   bar.OnPaint(&canvas);
-  assert(zan::g_last_paint.called);
-  assert(!zan::g_last_paint.spec.IsTranslucent());
-  assert(zan::g_last_paint.spec.paper && !zan::g_last_paint.spec.dark);
+  assert(!zan::g_last_paint.called && canvas.fill_rect_calls == 0);
 
-  // 2. Dark Paper + Win11 Acrylic (translucent=true): also forced opaque.
+  // 2. Dark Paper + Win11 Acrylic (translucent=true): also stays translucent.
   zan::FrameThemeSpec dark_paper = zan::MakeFrameThemeSpec(
       0x19, 0x19, 0x19, /*paper=*/true, /*dark=*/true, 0.0, {},
       /*translucent=*/true, /*alpha=*/0.39);
   bar.UpdateAppearance(0xFF191919u, dark_paper);
+  assert(bar.card_cutout_.last_theme->IsTranslucent());
+  assert(!bar.layer_.fills_opaque);
+  zan::g_last_paint = {};
+  bar.OnPaint(&canvas);
+  assert(!zan::g_last_paint.called && canvas.fill_rect_calls == 0);
+
+  // 2b. Truly opaque Paper theme: claims opaque and paints via PaintZanFrameTheme.
+  zan::FrameThemeSpec opaque_paper = light_paper;
+  opaque_paper.translucent = false;
+  bar.UpdateAppearance(0xFFECEAE4u, opaque_paper);
   assert(!bar.card_cutout_.last_theme->IsTranslucent());
   assert(bar.layer_.fills_opaque);
   zan::g_last_paint = {};
   bar.OnPaint(&canvas);
   assert(zan::g_last_paint.called && !zan::g_last_paint.spec.IsTranslucent());
-  assert(zan::g_last_paint.spec.paper && zan::g_last_paint.spec.dark);
+  assert(zan::g_last_paint.spec.paper && !zan::g_last_paint.spec.dark);
 
   // 3. No theme + translucent fallback color: must NOT claim opaque.
   bar.UpdateAppearance(0x80ECEAE4u, std::nullopt);
@@ -2186,36 +2224,27 @@ int main() {
     const auto paper = zan::MakeFrameThemeSpec(235, 235, 235, true, dark, 0, {}, true);
     for (auto theme : {custom, paper}) {
       CompactTopbarE2E bar;
-      for (bool empty : {true, false, true}) {
-        bar.UpdateAppearance(theme.solid_argb, theme, empty);
-        gfx::Canvas c;
-        bar.OnPaint(&c);
-        assert(bar.layer_.fills_opaque == !empty);
-        assert(bar.card_cutout_.last_theme == bar.theme_);
-        assert(bar.theme_->IsTranslucent() == empty);
-        assert(bar.theme_->translucent_surface_fallback == !empty);
-        if (empty) {
-          assert(*bar.theme_ == theme);
-          assert(c.sk.draw_count == 0 && c.fill_rect_calls == 0);
-        } else {
-          assert(c.sk.draw_count > 0 && c.sk.draws[0].alpha == 1.0f);
-          assert(c.sk.draws[0].color == zan::ResolveForcedOpaqueBackdropBaseArgb(dark));
-        }
-      }
+      // Translucent themes stay translucent (0 bar fills; BrowserView paints backdrop).
+      bar.UpdateAppearance(theme.solid_argb, theme);
+      gfx::Canvas c;
+      bar.OnPaint(&c);
+      assert(!bar.layer_.fills_opaque);
+      assert(bar.card_cutout_.last_theme == theme);
+      assert(bar.theme_->IsTranslucent());
+      assert(!bar.theme_->translucent_surface_fallback);
+      assert(c.sk.draw_count == 0 && c.fill_rect_calls == 0);
+
+      // Opaque themes stay opaque and paint via PaintZanFrameTheme.
       theme.translucent = false;
-      bar.UpdateAppearance(theme.solid_argb, theme, true);
+      bar.UpdateAppearance(theme.solid_argb, theme);
       gfx::Canvas opaque;
       bar.OnPaint(&opaque);
       assert(bar.layer_.fills_opaque && bar.card_cutout_.last_theme == theme);
       assert(opaque.sk.draw_count > 0 && opaque.sk.draws[0].alpha == 1.0f);
     }
   }
-  struct Sample {
-    float base_alpha = 0.0f;
-    float paper_grad_alpha = 0.0f;
-    float paper_grain_alpha = 0.0f;
-  };
-  auto run_step = [&](double pa) -> Sample {
+  // Translucent swipe steps stay translucent (0 solid draws, live theme forwarded to cutout).
+  for (double pa : {0.001, 0.002, 0.500, 0.998, 0.999}) {
     const bool is_paper = pa >= 0.999;
     const double eff_pa = (pa <= 0.001 || pa >= 0.999) ? 0.0 : pa;
     const double eff_alpha = is_paper ? 0.45 : (pa <= 0.001 ? 0.45 : 0.45 * (1.0 - pa));
@@ -2224,51 +2253,16 @@ int main() {
 
     CompactTopbarE2E bar;
     bar.UpdateAppearance(0xFFEBEBEBu, incoming);
-    assert(bar.layer_.fills_opaque);
+    assert(!bar.layer_.fills_opaque);
     assert(bar.card_cutout_.last_theme.has_value());
-    assert(!bar.card_cutout_.last_theme->IsTranslucent());
-    assert(bar.card_cutout_.last_theme->translucent_surface_fallback);
+    assert(bar.card_cutout_.last_theme->IsTranslucent());
+    assert(!bar.card_cutout_.last_theme->translucent_surface_fallback);
     assert(std::fabs(bar.card_cutout_.last_theme->paper_alpha - eff_pa) < 1e-6);
 
     gfx::Canvas c;
     bar.OnPaint(&c);
-    assert(c.sk.draw_count >= 1);
-    assert(c.sk.draws[0].color == zan::ResolveForcedOpaqueBackdropBaseArgb(false));
-    Sample out{};
-    out.base_alpha = c.sk.draws[0].alpha;
-    for (int i = 0; i < c.sk.draw_count; ++i) {
-      if (c.sk.draws[i].shader.tag == 101) out.paper_grad_alpha = c.sk.draws[i].alpha;
-      if (c.sk.draws[i].shader.tag == 201) out.paper_grain_alpha = c.sk.draws[i].alpha;
-    }
-    return out;
-  };
-
-  const Sample s001 = run_step(0.001);
-  const Sample s002 = run_step(0.002);
-  const Sample s500 = run_step(0.500);
-  const Sample s998 = run_step(0.998);
-  const Sample s999 = run_step(0.999);
-
-  // Every step starts with a 100%-opaque neutral backdrop base draw (final pixel alpha == 1.0).
-  assert(s001.base_alpha == 1.0f && s002.base_alpha == 1.0f &&
-         s500.base_alpha == 1.0f && s998.base_alpha == 1.0f &&
-         s999.base_alpha == 1.0f);
-
-  // Paper gradient overlay matches the translucent sidebar (0.35 * pa) continuously
-  // across both thresholds, with zero coarse Paper grain at every step.
-  constexpr float kPaperTint = static_cast<float>(zan::kWinLightPaperTranslucentAlpha);
-  assert(s001.paper_grad_alpha == 0.0f && s001.paper_grain_alpha == 0.0f);
-  assert(std::fabs(s002.paper_grad_alpha - kPaperTint * 0.002f) < 1e-5f &&
-         s002.paper_grain_alpha == 0.0f);
-  assert(std::fabs(s500.paper_grad_alpha - kPaperTint * 0.500f) < 1e-5f &&
-         s500.paper_grain_alpha == 0.0f);
-  assert(std::fabs(s998.paper_grad_alpha - kPaperTint * 0.998f) < 1e-5f &&
-         s998.paper_grain_alpha == 0.0f);
-  assert(std::fabs(s999.paper_grad_alpha - kPaperTint) < 1e-5f &&
-         s999.paper_grain_alpha == 0.0f);
-
-  assert(std::fabs(s002.paper_grad_alpha - s001.paper_grad_alpha) <= 0.001f);
-  assert(std::fabs(s999.paper_grad_alpha - s998.paper_grad_alpha) <= 0.001f);
+    assert(c.sk.draw_count == 0 && c.fill_rect_calls == 0);
+  }
 
   // No-theme (std::nullopt) fallback path: paints FillRect with bg_color and
   // tracks opacity from bg_color alpha without touching PaintZanFrameTheme.
@@ -2309,6 +2303,695 @@ int main() {
     )
 
 
+def run_web_clip_and_observer_probes(compiler: str, tmp_path: pathlib.Path) -> None:
+    """Compile and run real `zan_compact_topbar_clip.cc` and extracted multi-observer
+    `RegisterCompactTopbarObserver` / `SetCompactTopbarBottom` from `zan_hooks.cc`."""
+    mock_headers = {
+        "base/functional/callback.h": """
+#pragma once
+#include <functional>
+namespace base {
+template <typename Sig>
+class RepeatingCallback {
+ public:
+  RepeatingCallback() = default;
+  template <typename F>
+  RepeatingCallback(F&& f) : fn_(std::forward<F>(f)) {}
+  explicit operator bool() const { return static_cast<bool>(fn_); }
+  template <typename... Args>
+  void Run(Args&&... args) const { fn_(std::forward<Args>(args)...); }
+  void Reset() { fn_ = nullptr; }
+ private:
+  std::function<Sig> fn_;
+};
+}  // namespace base
+""",
+        "base/memory/raw_ptr.h": """
+#pragma once
+template <typename T>
+class raw_ptr {
+ public:
+  raw_ptr() = default;
+  raw_ptr(T* p) : ptr_(p) {}
+  raw_ptr& operator=(T* p) { ptr_ = p; return *this; }
+  T* get() const { return ptr_; }
+  T* operator->() const { return ptr_; }
+  operator T*() const { return ptr_; }
+  explicit operator bool() const { return ptr_ != nullptr; }
+ private:
+  T* ptr_ = nullptr;
+};
+""",
+        "ui/gfx/geometry/point.h": """
+#pragma once
+namespace gfx {
+class Point {
+ public:
+  Point() = default;
+  Point(int x, int y) : x_(x), y_(y) {}
+  int x() const { return x_; }
+  int y() const { return y_; }
+  bool operator==(const Point&) const = default;
+ private:
+  int x_ = 0, y_ = 0;
+};
+}  // namespace gfx
+""",
+        "ui/gfx/geometry/size.h": """
+#pragma once
+namespace gfx {
+class Size {
+ public:
+  Size() = default;
+  Size(int w, int h) : w_(w), h_(h) {}
+  int width() const { return w_; }
+  int height() const { return h_; }
+  bool IsEmpty() const { return w_ <= 0 || h_ <= 0; }
+  bool operator==(const Size&) const = default;
+ private:
+  int w_ = 0, h_ = 0;
+};
+}  // namespace gfx
+""",
+        "ui/gfx/geometry/rect.h": """
+#pragma once
+#include "ui/gfx/geometry/point.h"
+#include "ui/gfx/geometry/size.h"
+namespace gfx {
+class Rect {
+ public:
+  Rect() = default;
+  Rect(int x, int y, int w, int h) : x_(x), y_(y), w_(w), h_(h) {}
+  Rect(const Point& p, const Size& s) : x_(p.x()), y_(p.y()), w_(s.width()), h_(s.height()) {}
+  int x() const { return x_; }
+  int y() const { return y_; }
+  int width() const { return w_; }
+  int height() const { return h_; }
+  Point origin() const { return Point(x_, y_); }
+  Size size() const { return Size(w_, h_); }
+  bool IsEmpty() const { return w_ <= 0 || h_ <= 0; }
+  bool operator==(const Rect&) const = default;
+ private:
+  int x_ = 0, y_ = 0, w_ = 0, h_ = 0;
+};
+}  // namespace gfx
+""",
+        "ui/gfx/geometry/rounded_corners_f.h": """
+#pragma once
+namespace gfx {
+class RoundedCornersF {
+ public:
+  constexpr RoundedCornersF() = default;
+  constexpr explicit RoundedCornersF(float r) : ul_(r), ur_(r), lr_(r), ll_(r) {}
+  constexpr RoundedCornersF(float ul, float ur, float lr, float ll)
+      : ul_(ul), ur_(ur), lr_(lr), ll_(ll) {}
+  float upper_left() const { return ul_; }
+  bool IsEmpty() const { return ul_ == 0.0f && ur_ == 0.0f && lr_ == 0.0f && ll_ == 0.0f; }
+  bool operator==(const RoundedCornersF&) const = default;
+ private:
+  float ul_ = 0.0f, ur_ = 0.0f, lr_ = 0.0f, ll_ = 0.0f;
+};
+}  // namespace gfx
+""",
+        "ui/gfx/geometry/transform.h": """
+#pragma once
+namespace gfx {
+class Transform {
+ public:
+  constexpr Transform() = default;
+  static constexpr Transform MakeTranslation(float tx, float ty) {
+    Transform t;
+    t.tx_ = tx;
+    t.ty_ = ty;
+    return t;
+  }
+  constexpr float tx() const { return tx_; }
+  constexpr float ty() const { return ty_; }
+  constexpr bool IsIdentity() const { return tx_ == 0.0f && ty_ == 0.0f; }
+  constexpr bool operator==(const Transform&) const = default;
+ private:
+  float tx_ = 0.0f, ty_ = 0.0f;
+};
+}  // namespace gfx
+""",
+        "ui/compositor/layer_type.h": """
+#pragma once
+namespace ui {
+enum LayerType { LAYER_NOT_DRAWN, LAYER_TEXTURED };
+}  // namespace ui
+""",
+        "ui/compositor/layer_observer.h": """
+#pragma once
+namespace ui {
+class Layer;
+class LayerObserver {
+ public:
+  virtual ~LayerObserver() = default;
+  virtual void LayerDestroyed(Layer*) {}
+};
+}  // namespace ui
+""",
+        "ui/compositor/layer.h": """
+#pragma once
+#include <algorithm>
+#include <memory>
+#include <vector>
+#include "ui/compositor/layer_observer.h"
+#include "ui/compositor/layer_type.h"
+#include "ui/gfx/geometry/rect.h"
+#include "ui/gfx/geometry/rounded_corners_f.h"
+#include "ui/gfx/geometry/transform.h"
+namespace ui {
+class Layer {
+ public:
+  explicit Layer(LayerType t = LAYER_NOT_DRAWN) : type_(t) {}
+  ~Layer() {
+    auto obs = observers_;
+    for (LayerObserver* o : obs) o->LayerDestroyed(this);
+    if (parent_) parent_->Remove(this);
+    for (Layer* c : children_) c->parent_ = nullptr;
+  }
+  static std::unique_ptr<Layer> Create(LayerType t) { return std::make_unique<Layer>(t); }
+  void AddObserver(LayerObserver* o) { observers_.push_back(o); }
+  void RemoveObserver(LayerObserver* o) {
+    observers_.erase(std::remove(observers_.begin(), observers_.end(), o), observers_.end());
+  }
+  void Add(Layer* child) {
+    if (!child) return;
+    if (child->parent_) child->parent_->Remove(child);
+    child->parent_ = this;
+    children_.push_back(child);
+  }
+  void Remove(Layer* child) {
+    auto it = std::find(children_.begin(), children_.end(), child);
+    if (it != children_.end()) {
+      (*it)->parent_ = nullptr;
+      children_.erase(it);
+    }
+  }
+  Layer* parent() const { return parent_; }
+  const std::vector<Layer*>& children() const { return children_; }
+  void SetBounds(const gfx::Rect& b) { bounds_ = b; }
+  const gfx::Rect& bounds() const { return bounds_; }
+  void SetClipRect(const gfx::Rect& r) { clip_rect_ = r; }
+  const gfx::Rect& clip_rect() const { return clip_rect_; }
+  void SetMasksToBounds(bool m) { masks_to_bounds_ = m; }
+  bool GetMasksToBounds() const { return masks_to_bounds_; }
+  void SetRoundedCornerRadius(const gfx::RoundedCornersF& r) { rounded_corners_ = r; }
+  const gfx::RoundedCornersF& rounded_corner_radii() const { return rounded_corners_; }
+  void SetIsFastRoundedCorner(bool f) { is_fast_rounded_corner_ = f; }
+  bool is_fast_rounded_corner() const { return is_fast_rounded_corner_; }
+  void SetTransform(const gfx::Transform& t) { transform_ = t; }
+  const gfx::Transform& transform() const { return transform_; }
+  LayerType type_ = LAYER_NOT_DRAWN;
+  Layer* parent_ = nullptr;
+  std::vector<Layer*> children_;
+  std::vector<LayerObserver*> observers_;
+  gfx::Rect bounds_;
+  gfx::Rect clip_rect_;
+  bool masks_to_bounds_ = false;
+  gfx::RoundedCornersF rounded_corners_;
+  bool is_fast_rounded_corner_ = false;
+  gfx::Transform transform_;
+};
+}  // namespace ui
+""",
+        "ui/views/view_observer.h": """
+#pragma once
+namespace views {
+class View;
+struct ViewHierarchyChangedDetails {};
+class ViewObserver {
+ public:
+  virtual ~ViewObserver() = default;
+  virtual void OnViewBoundsChanged(View*) {}
+  virtual void OnViewLayerBoundsSet(View*) {}
+  virtual void OnViewHierarchyChanged(View*, const ViewHierarchyChangedDetails&) {}
+  virtual void OnViewVisibilityChanged(View*, View*, bool) {}
+  virtual void OnViewIsDeleting(View*) {}
+};
+}  // namespace views
+""",
+        "ui/views/view.h": """
+#pragma once
+#include <algorithm>
+#include <memory>
+#include <vector>
+#include "ui/compositor/layer.h"
+#include "ui/gfx/geometry/point.h"
+#include "ui/gfx/geometry/rect.h"
+#include "ui/views/view_observer.h"
+namespace views {
+class View {
+ public:
+  virtual ~View() {
+    auto snap = observers_;
+    for (ViewObserver* o : snap) o->OnViewIsDeleting(this);
+  }
+  void AddObserver(ViewObserver* o) { observers_.push_back(o); }
+  void RemoveObserver(ViewObserver* o) {
+    observers_.erase(std::remove(observers_.begin(), observers_.end(), o), observers_.end());
+  }
+  void SetPaintToLayer(ui::LayerType t = ui::LAYER_NOT_DRAWN) {
+    layer_ = ui::Layer::Create(t);
+    layer_->SetBounds(gfx::Rect(layer_origin_in_parent_, bounds_.size()));
+    if (parent_layer_) parent_layer_->Add(layer_.get());
+  }
+  void DestroyLayer() { layer_.reset(); }
+  ui::Layer* layer() { return layer_.get(); }
+  const ui::Layer* layer() const { return layer_.get(); }
+  void SetVisible(bool v) {
+    if (visible_ == v) return;
+    visible_ = v;
+    auto snap = observers_;
+    for (ViewObserver* o : snap) o->OnViewVisibilityChanged(this, this, v);
+  }
+  bool GetVisible() const { return visible_; }
+  void SetBoundsRect(const gfx::Rect& r) {
+    bounds_ = r;
+    if (layer_) {
+      layer_->SetBounds(gfx::Rect(layer_origin_in_parent_, bounds_.size()));
+      auto snap = observers_;
+      for (ViewObserver* o : snap) o->OnViewLayerBoundsSet(this);
+    }
+    auto snap = observers_;
+    for (ViewObserver* o : snap) o->OnViewBoundsChanged(this);
+  }
+  void NotifyHierarchyChanged() {
+    ViewHierarchyChangedDetails details;
+    auto snap = observers_;
+    for (ViewObserver* o : snap) o->OnViewHierarchyChanged(this, details);
+  }
+  void SimulateParentLayerMove(const gfx::Point& new_layer_origin, const gfx::Point& new_widget_origin) {
+    layer_origin_in_parent_ = new_layer_origin;
+    widget_origin_ = new_widget_origin;
+    if (layer_) {
+      layer_->SetBounds(gfx::Rect(new_layer_origin, bounds_.size()));
+      auto snap = observers_;
+      for (ViewObserver* o : snap) o->OnViewLayerBoundsSet(this);
+    }
+  }
+  const gfx::Rect& bounds() const { return bounds_; }
+  static void ConvertPointToWidget(const View* v, gfx::Point* pt) {
+    if (!v || !pt) return;
+    *pt = gfx::Point(pt->x() + v->widget_origin_.x(), pt->y() + v->widget_origin_.y());
+  }
+  // Mirrors M159 ui/views/view.cc:782-793, 1393-1406: child layer transform
+  // shifts ConvertRectToWidget while parent container uses view bounds.
+  static gfx::Rect ConvertChildToWidget(const View* container,
+                                        const ui::Layer* child_layer,
+                                        const gfx::Rect& local_rect) {
+    int dx = container->widget_origin_.x();
+    int dy = container->widget_origin_.y();
+    if (child_layer) {
+      dx += static_cast<int>(child_layer->transform().tx());
+      dy += static_cast<int>(child_layer->transform().ty());
+    }
+    return gfx::Rect(local_rect.x() + dx, local_rect.y() + dy,
+                     local_rect.width(), local_rect.height());
+  }
+
+  ui::Layer* parent_layer_ = nullptr;
+  gfx::Point layer_origin_in_parent_;
+  gfx::Point widget_origin_;
+  gfx::Rect bounds_;
+  bool visible_ = true;
+  std::unique_ptr<ui::Layer> layer_;
+  std::vector<ViewObserver*> observers_;
+};
+}  // namespace views
+""",
+    }
+    clip_harness = r"""
+#define min(a, b) (((a) < (b)) ? (a) : (b))
+#define max(a, b) (((a) > (b)) ? (a) : (b))
+#include "chrome/browser/ui/zan/zan_compact_topbar_clip.h"
+#undef min
+#undef max
+#include <cassert>
+#include <cstdio>
+#include <map>
+
+int main() {
+  ui::Layer root_layer(ui::LAYER_NOT_DRAWN);
+  std::map<views::View*, gfx::RoundedCornersF> applied_corners;
+
+  zan::ZanCompactTopbarWebClip clip;
+  clip.SetContainerCornersCallback(
+      [&](views::View* v, const gfx::RoundedCornersF& r) {
+        applied_corners[v] = r;
+      });
+
+  // 1. Single-pane translucent reveal via native ui::Layer::SetClipRect:
+  //    zero layer reparenting, zero container->layer()->bounds() mutation,
+  //    zero child-layer transform mutation, zero ConvertRectToWidget shift (9->9->9),
+  //    zero View layout reflow, and preserves pre-existing child transform (3, 7).
+  auto c0 = std::make_unique<views::View>();
+  c0->parent_layer_ = &root_layer;
+  c0->layer_origin_in_parent_ = gfx::Point(248, 9);
+  c0->widget_origin_ = gfx::Point(248, 9);
+  c0->bounds_ = gfx::Rect(8, 9, 1024, 783);
+  c0->SetPaintToLayer(ui::LAYER_NOT_DRAWN);
+  const gfx::Rect kPrevClip(1, 2, 100, 200);
+  c0->layer()->SetClipRect(kPrevClip);
+  c0->layer()->SetRoundedCornerRadius(gfx::RoundedCornersF(4.0f));
+  ui::Layer web0(ui::LAYER_TEXTURED);
+  c0->layer()->Add(&web0);
+  ui::Layer transformed_child(ui::LAYER_TEXTURED);
+  const gfx::Transform kExistingTransform = gfx::Transform::MakeTranslation(3.0f, 7.0f);
+  transformed_child.SetTransform(kExistingTransform);
+  c0->layer()->Add(&transformed_child);
+
+  const gfx::RoundedCornersF kVisual(10.0f);
+  const gfx::RoundedCornersF kRestore(10.0f);
+  const gfx::Rect kLocalWeb(0, 0, 1024, 783);
+
+  // Before clip: NativeViewHost widget y == 9.
+  assert(views::View::ConvertChildToWidget(c0.get(), &web0, kLocalWeb).y() == 9);
+
+  clip.Sync(33, /*is_translucent=*/true, /*split_drop_preview=*/false,
+            {{c0.get(), kVisual, kRestore}});
+  assert(clip.IsSuppressingContainerCorners(c0.get()));
+  assert(applied_corners[c0.get()].IsEmpty());
+  assert(c0->bounds() == gfx::Rect(8, 9, 1024, 783));          // 0 reflow!
+  assert(c0->layer()->parent() == &root_layer);                // 0 reparenting!
+  assert(c0->layer()->bounds() == gfx::Rect(248, 9, 1024, 783));  // bounds untouched!
+  assert(c0->layer()->clip_rect() == gfx::Rect(0, 24, 1024, 759));
+  assert(c0->layer()->GetMasksToBounds());
+  assert(c0->layer()->rounded_corner_radii() == kVisual);
+  assert(c0->layer()->is_fast_rounded_corner());
+  // During clip: NativeViewHost widget y STILL 9 (zero -24 DIP shift)!
+  assert(views::View::ConvertChildToWidget(c0.get(), &web0, kLocalWeb).y() == 9);
+  assert(web0.transform().IsIdentity());
+  assert(transformed_child.transform() == kExistingTransform);
+
+  // 2. Sidebar drag / resize updates clip_rect live without touching layer bounds.
+  c0->SimulateParentLayerMove(gfx::Point(288, 9), gfx::Point(288, 9));
+  assert(c0->layer()->bounds() == gfx::Rect(288, 9, 1024, 783));
+  assert(c0->layer()->clip_rect() == gfx::Rect(0, 24, 1024, 759));
+  c0->SetBoundsRect(gfx::Rect(8, 9, 984, 740));
+  assert(c0->layer()->bounds() == gfx::Rect(288, 9, 984, 740));
+  assert(c0->layer()->clip_rect() == gfx::Rect(0, 24, 984, 716));
+
+  // 3. Split view (2 visible containers) + overlay: real M159 CollectChildLayers
+  //    sees parent_mismatches == 0 and collects both panes + overlay in Views Z-order!
+  auto c1 = std::make_unique<views::View>();
+  c1->parent_layer_ = &root_layer;
+  c1->layer_origin_in_parent_ = gfx::Point(780, 9);
+  c1->widget_origin_ = gfx::Point(780, 9);
+  c1->bounds_ = gfx::Rect(500, 9, 492, 740);
+  c1->SetPaintToLayer(ui::LAYER_NOT_DRAWN);
+  ui::Layer web1(ui::LAYER_TEXTURED);
+  c1->layer()->Add(&web1);
+
+  auto overlay = std::make_unique<views::View>();
+  overlay->parent_layer_ = &root_layer;
+  overlay->bounds_ = gfx::Rect(0, 0, 1280, 800);
+  overlay->SetPaintToLayer(ui::LAYER_TEXTURED);
+
+  const gfx::RoundedCornersF kSplit(6.0f);
+  clip.Sync(33, true, false,
+            {{c0.get(), kSplit, kSplit}, {c1.get(), kSplit, kSplit}});
+  assert(clip.IsSuppressingContainerCorners(c0.get()));
+  assert(clip.IsSuppressingContainerCorners(c1.get()));
+  assert(c0->layer()->parent() == &root_layer);
+  assert(c1->layer()->parent() == &root_layer);
+  assert(c1->layer()->bounds() == gfx::Rect(780, 9, 492, 740));
+  assert(c1->layer()->clip_rect() == gfx::Rect(0, 24, 492, 716));
+  assert(c1->layer()->rounded_corner_radii() == kSplit);
+  assert(web1.transform().IsIdentity());
+
+  // Real M159 View::CollectChildLayers invariant:
+  std::vector<views::View*> mcv_children = {c0.get(), c1.get(), overlay.get()};
+  std::vector<ui::Layer*> collected;
+  int parent_mismatches = 0;
+  for (views::View* child : mcv_children) {
+    if (ui::Layer* l = child->layer()) {
+      if (l->parent() != &root_layer) {
+        ++parent_mismatches;
+        continue;
+      }
+      collected.push_back(l);
+    }
+  }
+  assert(parent_mismatches == 0);
+  assert(collected.size() == 3);
+  assert(collected[0] == c0->layer() && collected[1] == c1->layer() &&
+         collected[2] == overlay->layer());
+
+  // 4. Reparenting container->layer() to a new parent layer while clipped:
+  //    stays under new_parent, keeps clip_rect & radii, and TearDown restores
+  //    exact prev_clip_rect + prev_rounded_corners without touching parent or transforms!
+  {
+    ui::Layer new_parent(ui::LAYER_NOT_DRAWN);
+    new_parent.Add(c0->layer());
+    c0->parent_layer_ = &new_parent;
+    c0->SimulateParentLayerMove(gfx::Point(120, 9), gfx::Point(120, 9));
+    assert(c0->layer()->parent() == &new_parent);
+    assert(c0->layer()->bounds() == gfx::Rect(120, 9, 984, 740));
+    assert(c0->layer()->clip_rect() == gfx::Rect(0, 24, 984, 716));
+    assert(c0->layer()->rounded_corner_radii() == kSplit);
+
+    clip.TearDown();
+    assert(c0->layer()->parent() == &new_parent);
+    assert(c0->layer()->bounds() == gfx::Rect(120, 9, 984, 740));
+    assert(c0->layer()->clip_rect() == kPrevClip);
+    assert(!c0->layer()->GetMasksToBounds());
+    assert(c0->layer()->rounded_corner_radii() == gfx::RoundedCornersF(4.0f));
+    assert(!c0->layer()->is_fast_rounded_corner());
+    assert(views::View::ConvertChildToWidget(c0.get(), &web0, kLocalWeb).y() == 9);
+    assert(web0.transform().IsIdentity());
+    assert(transformed_child.transform() == kExistingTransform);
+    assert(applied_corners[c0.get()] == kSplit);
+    assert(applied_corners[c1.get()] == kSplit);
+
+    // Move c0 back to root_layer for subsequent checks.
+    root_layer.Add(c0->layer());
+    c0->parent_layer_ = &root_layer;
+    c0->SimulateParentLayerMove(gfx::Point(288, 9), gfx::Point(288, 9));
+  }
+
+  // 5. Dynamic ui::Layer::Add(&late) without ViewObserver notification, plus
+  //    M159-order removal (notify before Remove): zero residual transform!
+  clip.Sync(33, true, false, {{c0.get(), kVisual, kRestore}});
+  {
+    ui::Layer late(ui::LAYER_TEXTURED);
+    c0->layer()->Add(&late);  // no ViewObserver fired
+    assert(late.transform().IsIdentity());
+    // M159 order: hierarchy/removed notification fires BEFORE OrphanLayers removes layer.
+    c0->NotifyHierarchyChanged();
+    c0->layer()->Remove(&late);
+    assert(late.transform().IsIdentity());
+  }
+
+  // 6. Split drop preview activation tears down clip and restores prev_clip_rect/corners.
+  clip.Sync(33, true, /*split_drop_preview=*/true,
+            {{c0.get(), kVisual, kRestore}});
+  assert(!clip.IsSuppressingContainerCorners(c0.get()));
+  assert(c0->layer()->clip_rect() == kPrevClip);
+  assert(applied_corners[c0.get()] == kRestore);
+
+  // 7. Split drop preview exit re-attaches clip; opaque theme switch tears down cleanly.
+  clip.Sync(33, true, /*split_drop_preview=*/false,
+            {{c0.get(), kVisual, kRestore}});
+  assert(clip.IsSuppressingContainerCorners(c0.get()));
+  assert(c0->layer()->clip_rect() == gfx::Rect(0, 24, 984, 716));
+  clip.Sync(33, /*is_translucent=*/false, false,
+            {{c0.get(), kVisual, kRestore}});
+  assert(!clip.IsSuppressingContainerCorners(c0.get()));
+  assert(c0->layer()->clip_rect() == kPrevClip);
+  assert(applied_corners[c0.get()] == kRestore);
+
+  // 8. Container starting without a layer (owns_container_layer=true): creates on
+  //    activate and destroys on TearDown.
+  {
+    auto c_nolayer = std::make_unique<views::View>();
+    c_nolayer->parent_layer_ = &root_layer;
+    c_nolayer->layer_origin_in_parent_ = gfx::Point(248, 9);
+    c_nolayer->widget_origin_ = gfx::Point(248, 9);
+    c_nolayer->bounds_ = gfx::Rect(8, 9, 1024, 783);
+    assert(c_nolayer->layer() == nullptr);
+    clip.Sync(33, true, false, {{c_nolayer.get(), kVisual, kRestore}});
+    assert(c_nolayer->layer() != nullptr);
+    assert(c_nolayer->layer()->parent() == &root_layer);
+    assert(c_nolayer->layer()->bounds() == gfx::Rect(248, 9, 1024, 783));
+    assert(c_nolayer->layer()->clip_rect() == gfx::Rect(0, 24, 1024, 759));
+    clip.Sync(0, true, false, {{c_nolayer.get(), kVisual, kRestore}});
+    assert(c_nolayer->layer() == nullptr);
+    assert(applied_corners[c_nolayer.get()] == kRestore);
+  }
+
+  // 9. Container destruction while attached leaves surviving child layer with
+  //    zero residual transform and zero dangling pointers (ASan).
+  clip.Sync(33, true, false, {{c0.get(), kVisual, kRestore}});
+  assert(clip.IsSuppressingContainerCorners(c0.get()));
+  c0.reset();
+  assert(web0.transform().IsIdentity());
+  assert(transformed_child.transform() == kExistingTransform);
+  clip.TearDown();
+
+  std::printf("COMPACT_TOPBAR_WEB_CLIP_RUNTIME_PASS\n");
+  return 0;
+}
+"""
+    clip_dir = tmp_path / "web_clip"
+    clip_dir.mkdir()
+    out = _compile_and_run(
+        clip_harness,
+        "compact_topbar_web_clip_test",
+        tmp_dir=clip_dir,
+        extra_sources=[ZAN_DIR / "zan_compact_topbar_clip.cc"],
+        mock_headers=mock_headers,
+        capture_output=True,
+        cxx=compiler,
+    )
+    print(out.strip())
+    assert "COMPACT_TOPBAR_WEB_CLIP_RUNTIME_PASS" in out
+
+    # Multi-observer RegisterCompactTopbarObserver / SetCompactTopbarBottom probe
+    hooks_src = (ZAN_DIR / "zan_hooks.cc").read_text(encoding="utf-8")
+    state_start = hooks_src.index("struct CompactTopbarState {")
+    state_end = hooks_src.index("using FrameColorCallbackEntry", state_start)
+    fns_start = hooks_src.index("void SetCompactTopbarBottom(")
+    fns_end = hooks_src.index("void NotifyFrameColorChanged(", fns_start)
+    hooks_probe = f"""
+#include <cassert>
+#include <cstdint>
+#include <cstdio>
+#include <functional>
+#include <map>
+#include <type_traits>
+#include <utility>
+#include <vector>
+
+struct BrowserWindowInterface {{}};
+namespace base {{
+template <typename T>
+class NoDestructor {{
+ public:
+  T& operator*() {{ return val_; }}
+ private:
+  T val_;
+}};
+template <typename Sig>
+class RepeatingCallback {{
+ public:
+  RepeatingCallback() = default;
+  RepeatingCallback(const RepeatingCallback&) = default;
+  RepeatingCallback(RepeatingCallback&&) = default;
+  RepeatingCallback& operator=(const RepeatingCallback&) = default;
+  RepeatingCallback& operator=(RepeatingCallback&&) = default;
+  template <typename F,
+            typename = std::enable_if_t<!std::is_same_v<std::decay_t<F>, RepeatingCallback>>>
+  RepeatingCallback(F&& f) : fn_(std::forward<F>(f)) {{}}
+  explicit operator bool() const {{ return static_cast<bool>(fn_); }}
+  template <typename... Args>
+  void Run(Args&&... args) const {{ fn_(std::forward<Args>(args)...); }}
+  void Reset() {{ fn_ = nullptr; }}
+ private:
+  std::function<Sig> fn_;
+}};
+}}  // namespace base
+
+namespace zan {{
+{hooks_src[state_start:state_end]}
+{hooks_src[fns_start:fns_end]}
+}}  // namespace zan
+
+int main() {{
+  BrowserWindowInterface b1;
+  int seen1 = -1, seen2 = -1, count1 = 0, count2 = 0;
+  int cur1 = -1, cur2 = -1;
+  uint64_t t1 = zan::RegisterCompactTopbarObserver(&b1, &cur1, [&](int b) {{
+    seen1 = b;
+    ++count1;
+  }});
+  assert(t1 != 0 && cur1 == 0);
+  zan::SetCompactTopbarBottom(&b1, 33);
+  assert(seen1 == 33 && count1 == 1);
+
+  // Second simultaneous observer gets current_bottom and subsequent updates.
+  uint64_t t2 = zan::RegisterCompactTopbarObserver(&b1, &cur2, [&](int b) {{
+    seen2 = b;
+    ++count2;
+  }});
+  assert(t2 != 0 && t2 != t1 && cur2 == 33);
+  zan::SetCompactTopbarBottom(&b1, 41);
+  assert(seen1 == 41 && count1 == 2 && seen2 == 41 && count2 == 1);
+
+  // Reentrant unregistration during notification must not crash or skip other observer.
+  uint64_t t3 = 0;
+  int seen3 = -1;
+  t3 = zan::RegisterCompactTopbarObserver(&b1, nullptr, [&](int b) {{
+    seen3 = b;
+    zan::UnregisterCompactTopbarObserver(t3);
+  }});
+  zan::SetCompactTopbarBottom(&b1, 0);
+  assert(seen1 == 0 && seen2 == 0 && seen3 == 0);
+
+  // t3 was removed; t1 and t2 still fire.
+  seen3 = -99;
+  zan::SetCompactTopbarBottom(&b1, 32);
+  assert(seen1 == 32 && seen2 == 32 && seen3 == -99);
+
+  zan::UnregisterCompactTopbarObserver(t1);
+  zan::SetCompactTopbarBottom(&b1, 0);
+  assert(seen1 == 32 && seen2 == 0);
+  zan::UnregisterCompactTopbarObserver(t2);
+
+  // Reentrancy regression 1: Observer A unregisters Observer B during dispatch
+  // -> B MUST NOT be called (called_after_unregister == 0).
+  {{
+    BrowserWindowInterface b2;
+    uint64_t tb = 0;
+    int called_after_unregister = 0;
+    uint64_t ta = zan::RegisterCompactTopbarObserver(&b2, nullptr, [&](int) {{
+      zan::UnregisterCompactTopbarObserver(tb);
+    }});
+    tb = zan::RegisterCompactTopbarObserver(&b2, nullptr, [&](int) {{
+      ++called_after_unregister;
+    }});
+    zan::SetCompactTopbarBottom(&b2, 33);
+    assert(called_after_unregister == 0);
+    zan::UnregisterCompactTopbarObserver(ta);
+    zan::SetCompactTopbarBottom(&b2, 0);
+  }}
+
+  // Reentrancy regression 2: Observer A reentrantly sets bottom=0 while
+  // dispatching 33 -> subsequent Observer B must see final 0, never stale 33!
+  {{
+    BrowserWindowInterface b3;
+    int last_observer_bottom = -1;
+    uint64_t ta = zan::RegisterCompactTopbarObserver(&b3, nullptr, [&](int v) {{
+      if (v == 33) zan::SetCompactTopbarBottom(&b3, 0);
+    }});
+    uint64_t tb = zan::RegisterCompactTopbarObserver(&b3, nullptr, [&](int v) {{
+      last_observer_bottom = v;
+    }});
+    zan::SetCompactTopbarBottom(&b3, 33);
+    int stored_bottom = -1;
+    uint64_t tc = zan::RegisterCompactTopbarObserver(&b3, &stored_bottom, nullptr);
+    assert(tc == 0);
+    assert(stored_bottom == 0 && last_observer_bottom == 0);
+    zan::UnregisterCompactTopbarObserver(ta);
+    zan::UnregisterCompactTopbarObserver(tb);
+  }}
+
+  std::printf("COMPACT_TOPBAR_MULTI_OBSERVER_PASS\\n");
+  return 0;
+}}
+"""
+    obs_out = _compile_and_run(
+        hooks_probe,
+        "compact_topbar_multi_observer_test",
+        tmp_dir=tmp_path,
+        capture_output=True,
+        cxx=compiler,
+    )
+    print(obs_out.strip())
+    assert "COMPACT_TOPBAR_MULTI_OBSERVER_PASS" in obs_out
+
+
 def main() -> None:
     compiler = cxx_compiler()
     with tempfile.TemporaryDirectory(prefix="zan_compact_hdr_") as td:
@@ -2318,6 +3001,7 @@ def main() -> None:
         run_caption_fill_probe(compiler, td_path)
         run_caption_contrast_probe(compiler, td_path)
         run_compact_topbar_opaque_and_acrylic_probe(compiler, td_path)
+        run_web_clip_and_observer_probes(compiler, td_path)
     print("COMPACT_HEADER_POLICY_TEST_PASS")
 
 

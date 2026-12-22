@@ -713,8 +713,8 @@ void ZanInsetCornerMasks::Detach() {
   }
 }
 
-// A transparent bar exposes the original card shadow. Its cutout owns
-// the shadow down to the bottom of the two hanging corner tiles.
+// Clip the original card shadow (and the sidebar resize strip's side shadow)
+// down to the bar's bottom edge whenever a bar covers the card's top.
 static void ClipCardShadow(views::View* tile, int covered) {
   if (!tile || !tile->parent()) {
     return;
@@ -751,9 +751,6 @@ void ZanBarCardCutout::Sync(SkColor frame_color,
                             std::optional<FrameThemeSpec> theme) {
   if (!bar_) {
     return;
-  }
-  if (theme_ && theme_->IsTranslucent() && (!theme || !theme->IsTranslucent())) {
-    ClipCardShadow(card_tiles_[0], 0);
   }
   color_ = frame_color;
   theme_ = std::move(theme);
@@ -801,6 +798,12 @@ void ZanBarCardCutout::OnPreviewSuppressedChanged(bool suppressed) {
   }
 }
 
+void ZanBarCardCutout::OnViewRemovedFromWidget(views::View* observed_view) {
+  if (observed_view == bar_ || observed_view == card_tiles_[0]) {
+    ClipCardShadow(card_tiles_[0], 0);
+  }
+}
+
 void ZanBarCardCutout::OnViewIsDeleting(views::View* observed_view) {
   if (observed_view == bar_) {
     bar_ = nullptr;
@@ -825,7 +828,7 @@ void ZanBarCardCutout::Watch(views::View* top_left, views::View* top_right) {
     }
     card_tiles_[i] = next[i];
     if (prev) {
-      if (i == 0 && theme_ && theme_->IsTranslucent()) {
+      if (i == 0) {
         ClipCardShadow(prev, 0);
       }
       prev->RemoveObserver(this);
@@ -870,10 +873,9 @@ void ZanBarCardCutout::Place() {
                                    card_tile->radius(), base::i18n::IsRTL(),
                                    /*enabled=*/true);
   }
-  if (theme_ && theme_->IsTranslucent()) {
-    const bool covered = bar_->GetVisible() && bar.Intersects(card);
-    ClipCardShadow(card_tile, covered ? bar.bottom() - card.y() : 0);
-  }
+  const bool covered =
+      card_drawn && bar_->GetVisible() && bar.Intersects(card);
+  ClipCardShadow(card_tile, covered ? bar.bottom() - card.y() : 0);
   const std::optional<FrameThemeSpec> effective_theme =
       theme_.has_value()
           ? theme_

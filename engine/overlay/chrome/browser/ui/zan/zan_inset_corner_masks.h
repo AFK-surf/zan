@@ -145,6 +145,7 @@ class ZanBarCardCutout : public views::ViewObserver {
   void OnViewVisibilityChanged(views::View* observed_view,
                                views::View* starting_view,
                                bool visible) override;
+  void OnViewRemovedFromWidget(views::View* observed_view) override;
   void OnViewIsDeleting(views::View* observed_view) override;
 
   // The card's page was hidden or shown (empty window).

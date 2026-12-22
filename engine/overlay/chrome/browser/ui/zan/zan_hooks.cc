@@ -120,12 +120,12 @@ std::map<const BrowserWindowInterface*, FrameThemeSpec>& FrameThemeMap() {
   return *map;
 }
 
-// Each browser has one empty page. Copy the callback before invoking it:
-// updating a child HWND can synchronously detach the page or close the browser.
+// Copy callbacks before invoking: updating a child HWND or view layer can
+// synchronously detach a page, unregister observers, or close the browser.
 struct CompactTopbarState {
   int bottom = 0;
-  uint64_t token = 0;
-  base::RepeatingCallback<void(int)> on_change;
+  uint64_t generation = 0;
+  std::map<uint64_t, base::RepeatingCallback<void(int)>> observers;
 };
 
 auto& CompactTopbars() {
@@ -661,9 +661,34 @@ void SetCompactTopbarBottom(const BrowserWindowInterface* browser, int bottom) {
     return;
   }
   state.bottom = bottom;
-  auto notify = state.on_change;
-  if (notify) {
-    notify.Run(bottom);
+  const uint64_t dispatch_gen = ++state.generation;
+  // Snapshot tokens only and re-check generation + membership before each call
+  // so reentrant unregistration or newer bottom updates never deliver stale
+  // notifications.
+  std::vector<uint64_t> tokens;
+  tokens.reserve(state.observers.size());
+  for (const auto& entry : state.observers) {
+    tokens.push_back(entry.first);
+  }
+  for (uint64_t token : tokens) {
+    auto state_it = states.find(browser);
+    if (state_it == states.end() ||
+        state_it->second.generation != dispatch_gen) {
+      break;
+    }
+    auto obs_it = state_it->second.observers.find(token);
+    if (obs_it == state_it->second.observers.end()) {
+      continue;
+    }
+    base::RepeatingCallback<void(int)> cb = obs_it->second;
+    if (cb) {
+      cb.Run(bottom);
+    }
+  }
+  if (auto it = states.find(browser);
+      it != states.end() && it->second.bottom == 0 &&
+      it->second.observers.empty()) {
+    states.erase(it);
   }
 }
 
@@ -679,15 +704,24 @@ uint64_t RegisterCompactTopbarObserver(
   if (current_bottom) {
     *current_bottom = state.bottom;
   }
-  state.on_change = std::move(callback);
-  state.token = ++next_token;
-  return state.token;
+  if (!callback) {
+    return 0;
+  }
+  const uint64_t token = ++next_token;
+  state.observers.emplace(token, std::move(callback));
+  return token;
 }
 
 void UnregisterCompactTopbarObserver(uint64_t token) {
-  for (auto& entry : CompactTopbars()) {
-    if (entry.second.token == token) {
-      entry.second.on_change.Reset();
+  if (token == 0) {
+    return;
+  }
+  auto& states = CompactTopbars();
+  for (auto it = states.begin(); it != states.end(); ++it) {
+    if (it->second.observers.erase(token) > 0) {
+      if (it->second.observers.empty() && it->second.bottom == 0) {
+        states.erase(it);
+      }
       return;
     }
   }

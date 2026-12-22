@@ -43,6 +43,7 @@ struct CompactHeaderRect {
   constexpr bool Contains(int px, int py) const {
     return !IsEmpty() && px >= x && px < right() && py >= y && py < bottom();
   }
+  constexpr bool operator==(const CompactHeaderRect&) const = default;
 };
 
 // Include the restored frame's 1 DIP top resize edge. For all other
@@ -253,6 +254,45 @@ inline constexpr int ComputeTopToolbarCaptionHeight(
   }
   const int bottom = top_inset + toolbar_height;
   return bottom > window_top_y ? bottom - window_top_y : 0;
+}
+
+// Compositor-only top clip geometry for a web card beneath a translucent
+// Windows compact header (zero WebContents layout reflow, zero layer
+// reparenting, zero child-layer transform mutation).
+struct CompactTopbarWebClipGeometry {
+  bool active = false;
+  int top_inset = 0;
+  // Local DIP clip rect applied directly via ui::Layer::SetClipRect on the
+  // container's layer: (0, top_inset, width, height - top_inset).
+  CompactHeaderRect clip_rect;
+
+  constexpr bool operator==(const CompactTopbarWebClipGeometry&) const = default;
+};
+
+inline constexpr CompactTopbarWebClipGeometry ComputeCompactTopbarWebClip(
+    int topbar_bottom_dip,
+    int card_top_in_widget_dip,
+    int card_width,
+    int card_height,
+    bool is_translucent_theme,
+    bool split_drop_preview_active) {
+  if (!is_translucent_theme || split_drop_preview_active ||
+      topbar_bottom_dip <= 0 || card_width <= 0 || card_height <= 0) {
+    return CompactTopbarWebClipGeometry{};
+  }
+  const int raw_inset = topbar_bottom_dip - card_top_in_widget_dip;
+  const int clamped = raw_inset < 0
+                          ? 0
+                          : (raw_inset > card_height ? card_height : raw_inset);
+  if (clamped <= 0 || clamped >= card_height) {
+    return CompactTopbarWebClipGeometry{};
+  }
+  return CompactTopbarWebClipGeometry{
+      /*active=*/true,
+      /*top_inset=*/clamped,
+      /*clip_rect=*/
+      CompactHeaderRect{0, clamped, card_width, card_height - clamped},
+  };
 }
 
 }  // namespace zan
