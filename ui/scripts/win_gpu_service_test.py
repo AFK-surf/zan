@@ -163,7 +163,11 @@ struct ID3D11Texture2D : FakeRef {
 
 struct ID3D11DeviceContext : FakeRef {
   int flush_count = 0;
-  void Flush() { ++flush_count; }
+  std::function<void()> on_flush;
+  void Flush() {
+    ++flush_count;
+    if (on_flush) on_flush();
+  }
 };
 
 struct IDXGIDevice : FakeRef {
@@ -277,11 +281,21 @@ struct DXGISharedHandleState {
   Microsoft::WRL::ComPtr<ID3D11Texture2D> texture;
   int open_count = 0;
   Microsoft::WRL::ComPtr<ID3D11Device> last_device;
+  std::vector<ID3D11Device*> registered_devices;
   Microsoft::WRL::ComPtr<ID3D11Texture2D> GetOrCreateD3D11Texture(
       Microsoft::WRL::ComPtr<ID3D11Device> dev) {
     ++open_count;
-    last_device = std::move(dev);
+    last_device = dev;
+    if (texture && dev) {
+      registered_devices.push_back(dev.Get());
+    }
     return texture;
+  }
+  bool HasDevice(ID3D11Device* dev) const {
+    for (auto* d : registered_devices) {
+      if (d == dev) return true;
+    }
+    return false;
   }
 };
 
@@ -298,6 +312,7 @@ class D3DImageBacking : public SharedImageBacking {
   int begin_count = 0;
   int end_count = 0;
   std::vector<std::string> events;
+  std::function<void()> on_end_access;
   Microsoft::WRL::ComPtr<ID3D11Device> last_begin_device;
   Microsoft::WRL::ComPtr<ID3D11Device> last_end_device;
 
@@ -305,11 +320,16 @@ class D3DImageBacking : public SharedImageBacking {
 
   bool BeginAccessD3D(const D3DAccessObject& obj, bool write_access, bool is_overlay) {
     assert(write_access && !is_overlay);
+    auto dev = std::get<Microsoft::WRL::ComPtr<ID3D11Device>>(obj);
+    // Simulate DXGISharedHandleState::AcquireKeyedMutex CHECK(found) on
+    // non-monitored-fence adapters: device MUST be registered first via
+    // GetOrCreateD3D11Texture(device).
+    assert(dxgi_shared_handle_state_ && dxgi_shared_handle_state_->HasDevice(dev.Get()));
     ++begin_count;
     events.push_back("begin_d3d");
     if (!allow_begin) return false;
     in_access = true;
-    last_begin_device = std::get<Microsoft::WRL::ComPtr<ID3D11Device>>(obj);
+    last_begin_device = std::move(dev);
     return true;
   }
   void EndAccessD3D(const D3DAccessObject& obj, bool is_overlay) {
@@ -318,6 +338,7 @@ class D3DImageBacking : public SharedImageBacking {
     in_access = false;
     last_end_device = std::get<Microsoft::WRL::ComPtr<ID3D11Device>>(obj);
     events.push_back("end_d3d");
+    if (on_end_access) on_end_access();
   }
   void SetClearedInternal() {
     cleared = true;
@@ -609,7 +630,7 @@ int main() {
     assert(encoded && inner.in_access && sh->open_count == 1);
     write.End(true);
     assert(!inner.in_access && inner.cleared);
-    assert(ctx->flush_count == 1);
+    assert(ctx->flush_count == 0);
     assert(compound.notify_begin_count == 1 && compound.notify_end_count == 1);
     // Ordering: begin_d3d -> set_cleared -> end_d3d
     assert(inner.events.size() == 3);
@@ -621,21 +642,31 @@ int main() {
     inner.events.clear();
     assert(!write.Begin(dev, [](ID3D11Texture2D*) { return false; }));
     assert(!inner.in_access && !inner.cleared);
-    assert(ctx->flush_count == 1);
+    assert(ctx->flush_count == 0);
     assert(compound.notify_begin_count == 2 && compound.notify_end_count == 2);
     assert(inner.events == (std::vector<std::string>{"begin_d3d", "clear_rect_empty", "end_d3d"}));
+
+    // GetOrCreateD3D11Texture returning null unwinds NotifyEndAccess without
+    // calling BeginAccessD3D or EndAccessD3D.
+    sh->texture.Reset();
+    const int prev_begin = inner.begin_count;
+    const int prev_end = inner.end_count;
+    assert(!write.Begin(dev, [](ID3D11Texture2D*) { return true; }));
+    assert(compound.notify_begin_count == 3 && compound.notify_end_count == 3);
+    assert(inner.begin_count == prev_begin && inner.end_count == prev_end);
+    sh->texture = tex;
 
     // Missing shared handle state rejected cleanly.
     inner.dxgi_shared_handle_state_.reset();
     assert(!write.Begin(dev, [](ID3D11Texture2D*) { return true; }));
-    assert(compound.notify_begin_count == 3 && compound.notify_end_count == 3);
+    assert(compound.notify_begin_count == 4 && compound.notify_end_count == 4);
     assert(inner.begin_count == 2);
 
     // Non-kD3D element rejected cleanly.
     inner.dxgi_shared_handle_state_ = sh;
     inner.kind = SharedImageBackingType::kOther;
     assert(!write.Begin(dev, [](ID3D11Texture2D*) { return true; }));
-    assert(compound.notify_begin_count == 3);
+    assert(compound.notify_begin_count == 4);
   }
 
   // 2. ZanGpuService (Windows) full lifecycle, LUID switch, and IV_DEVICE_LOST recovery.
@@ -683,31 +714,68 @@ int main() {
     svc->Submit(MakeFrame(mojom::ZanFrameAction::kDraw, 1, 1, 2, &client, ZAN_MAX_FRAME + 1));
     assert(log.size() == 4 && !log[3].success && g_fake.encode_calls == 1);
 
-    // Wrong epoch rejected.
-    svc->Submit(MakeFrame(mojom::ZanFrameAction::kDraw, 1, 2, 2, &client));
-    assert(log.size() == 5 && !log[4].success);
-
     // Unbind succeeds on matching epoch.
     svc->Submit(MakeFrame(mojom::ZanFrameAction::kUnbind, 1, 1, 1, &client));
-    assert(log.size() == 6 && log[5].success && g_fake.unbind_calls == 1);
+    assert(log.size() == 5 && log[4].success && g_fake.unbind_calls == 1);
 
-    // IV_DEVICE_LOST during encode tears down GPU cleanly and allows rebuild at epoch 2.
-    g_fake.trigger_loss_on_encode = true;
+    // P1-2 Case A: browser bumps epoch while GpuChannelHost stays alive.
+    // Pre-register M2 before kDraw(epoch=2, M2): epoch 1 tears down cleanly
+    // without wiping unleased M2, rebuilds epoch 2, and draws M2 successfully.
+    svc->Register(20);
+    factory.backings[20] = &compound;
+    g_fake.settling_val = false;
+    svc->Submit(MakeFrame(mojom::ZanFrameAction::kDraw, 20, 2, 1, &client));
+    assert(log.size() == 6 && log[5].success && !log[5].settling);
+    assert(g_fake.destroy_calls == 1 && g_fake.create_calls == 2 && g_fake.epoch == 2);
+
+    // P1-2 Case B: retired epoch 1 requests are permanently rejected and never revive epoch 1.
     svc->Submit(MakeFrame(mojom::ZanFrameAction::kDraw, 1, 1, 3, &client));
     assert(log.size() == 7 && !log[6].success);
-    assert(g_fake.destroy_calls == 1);
+    svc->Submit(MakeFrame(mojom::ZanFrameAction::kRelease, 1, 1, 1, &client));
+    assert(log.size() == 8 && !log[7].success);
+    svc->Submit(MakeFrame(mojom::ZanFrameAction::kUnbind, 1, 1, 1, &client));
+    assert(log.size() == 9 && !log[8].success);
+    assert(g_fake.create_calls == 2 && g_fake.destroy_calls == 1 && g_fake.epoch == 2);
 
-    // Register a fresh mailbox and rebuild at epoch 2.
+    // P1-2 Case C: future-epoch kRelease / kUnbind while epoch 2 is live return
+    // Done(false) and do NOT tear down epoch 2.
+    svc->Submit(MakeFrame(mojom::ZanFrameAction::kRelease, 20, 3, 1, &client));
+    assert(log.size() == 10 && !log[9].success);
+    svc->Submit(MakeFrame(mojom::ZanFrameAction::kUnbind, 20, 3, 1, &client));
+    assert(log.size() == 11 && !log[10].success);
+    assert(g_fake.destroy_calls == 1 && g_fake.epoch == 2);
+
+    // P2-1: device loss occurring during Flush() reports Done(false), not Done(true),
+    // and tears down gpu_.
+    svc->Submit(MakeFrame(mojom::ZanFrameAction::kRelease, 20, 2, 1, &client));
+    assert(log.size() == 12 && log[11].success);
+    ID3D11Device* dev_ep2 = g_fake.last_created_device.Get();
+    g_fake.last_created_ctx->on_flush = [dev_ep2]() {
+      dev_ep2->removed_reason = DXGI_ERROR_DEVICE_REMOVED;
+    };
+    svc->Submit(MakeFrame(mojom::ZanFrameAction::kDraw, 20, 2, 2, &client));
+    assert(log.size() == 13 && !log[12].success);
+    assert(g_fake.destroy_calls == 2);
+    assert(!inner.cleared);
+
+    // IV_DEVICE_LOST during encode at epoch 3 tears down GPU cleanly and allows rebuild at epoch 4.
     svc->Register(2);
     factory.backings[2] = &compound;
-    g_fake.settling_val = false;
-    svc->Submit(MakeFrame(mojom::ZanFrameAction::kDraw, 2, 2, 1, &client));
-    assert(log.size() == 8 && log[7].success && !log[7].settling);
-    assert(g_fake.create_calls == 2 && g_fake.epoch == 2);
+    g_fake.trigger_loss_on_encode = true;
+    svc->Submit(MakeFrame(mojom::ZanFrameAction::kDraw, 2, 3, 1, &client));
+    assert(log.size() == 14 && !log[13].success);
+    assert(g_fake.destroy_calls == 3 && g_fake.create_calls == 3);
 
-    // Adapter LUID switch on host device tears down epoch 2 and rejects draw until browser bumps epoch.
-    svc->Submit(MakeFrame(mojom::ZanFrameAction::kRelease, 2, 2, 1, &client));
-    assert(log.size() == 9 && log[8].success);
+    // Register a fresh mailbox and rebuild at epoch 4.
+    svc->Register(3);
+    factory.backings[3] = &compound;
+    svc->Submit(MakeFrame(mojom::ZanFrameAction::kDraw, 3, 4, 1, &client));
+    assert(log.size() == 15 && log[14].success);
+    assert(g_fake.create_calls == 4 && g_fake.epoch == 4);
+
+    // Adapter LUID switch on host device tears down epoch 4 and rejects draw until browser bumps epoch.
+    svc->Submit(MakeFrame(mojom::ZanFrameAction::kRelease, 3, 4, 1, &client));
+    assert(log.size() == 16 && log[15].success);
     auto adapter2 = Microsoft::WRL::MakeCom<IDXGIAdapter>();
     adapter2->luid = {0xBBBB, 2};
     auto host_dev2 = Microsoft::WRL::MakeCom<ID3D11Device>();
@@ -715,38 +783,77 @@ int main() {
     host_dev2->ctx = Microsoft::WRL::MakeCom<ID3D11DeviceContext>();
     ctx_state.host_device = host_dev2;
 
-    svc->Submit(MakeFrame(mojom::ZanFrameAction::kDraw, 2, 2, 2, &client));
-    assert(log.size() == 10 && !log[9].success);
-    assert(g_fake.destroy_calls == 2);
+    svc->Submit(MakeFrame(mojom::ZanFrameAction::kDraw, 3, 4, 2, &client));
+    assert(log.size() == 17 && !log[16].success);
+    assert(g_fake.destroy_calls == 4);
 
-    // Rebuild at epoch 3 on adapter2 succeeds.
-    svc->Register(3);
-    factory.backings[3] = &compound;
-    svc->Submit(MakeFrame(mojom::ZanFrameAction::kDraw, 3, 3, 1, &client));
-    assert(log.size() == 11 && log[10].success);
-    assert(g_fake.create_calls == 3 && g_fake.epoch == 3);
+    // Rebuild at epoch 5 on adapter2 succeeds.
+    svc->Register(4);
+    factory.backings[4] = &compound;
+    svc->Submit(MakeFrame(mojom::ZanFrameAction::kDraw, 4, 5, 1, &client));
+    assert(log.size() == 18 && log[17].success);
+    assert(g_fake.create_calls == 5 && g_fake.epoch == 5);
     assert(g_fake.last_created_device->adapter.Get() == adapter2.Get());
 
     // Direct D3D11 GetDeviceRemovedReason() != S_OK tears down before next draw.
-    svc->Submit(MakeFrame(mojom::ZanFrameAction::kRelease, 3, 3, 1, &client));
-    assert(log.size() == 12 && log[11].success);
+    svc->Submit(MakeFrame(mojom::ZanFrameAction::kRelease, 4, 5, 1, &client));
+    assert(log.size() == 19 && log[18].success);
     g_fake.last_created_device->removed_reason = DXGI_ERROR_DEVICE_REMOVED;
-    svc->Submit(MakeFrame(mojom::ZanFrameAction::kDraw, 3, 3, 2, &client));
-    assert(log.size() == 13 && !log[12].success);
-    assert(g_fake.destroy_calls == 3);
+    svc->Submit(MakeFrame(mojom::ZanFrameAction::kDraw, 4, 5, 2, &client));
+    assert(log.size() == 20 && !log[19].success);
+    assert(g_fake.destroy_calls == 5);
 
-    // Rebuild at epoch 4 and verify OnContextLost tears down cleanly.
-    svc->Register(4);
-    factory.backings[4] = &compound;
-    svc->Submit(MakeFrame(mojom::ZanFrameAction::kDraw, 4, 4, 1, &client));
-    assert(log.size() == 14 && log[13].success && g_fake.create_calls == 4);
+    // Rebuild at epoch 6 and verify OnContextLost tears down cleanly.
+    svc->Register(5);
+    factory.backings[5] = &compound;
+    svc->Submit(MakeFrame(mojom::ZanFrameAction::kDraw, 5, 6, 1, &client));
+    assert(log.size() == 21 && log[20].success && g_fake.create_calls == 6);
 
     // Context lost observer tears down cleanly.
     ctx_state.lost = true;
     ctx_state.observer->OnContextLost();
-    assert(g_fake.destroy_calls == 4);
-    svc->Submit(MakeFrame(mojom::ZanFrameAction::kDraw, 4, 4, 2, &client));
-    assert(log.size() == 15 && !log[14].success);
+    assert(g_fake.destroy_calls == 6);
+    svc->Submit(MakeFrame(mojom::ZanFrameAction::kDraw, 5, 6, 2, &client));
+    assert(log.size() == 22 && !log[21].success);
+
+    // P2-1 regression: Flush() succeeds, then EndAccessD3D triggers DEVICE_REMOVED.
+    // Must still retire lease, deliver Done(false), and tear down gpu_.
+    ctx_state.lost = false;
+    svc->Register(6);
+    factory.backings[6] = &compound;
+    svc->Submit(MakeFrame(mojom::ZanFrameAction::kDraw, 6, 7, 1, &client));
+    assert(log.size() == 23 && log[22].success && g_fake.create_calls == 7);
+    svc->Submit(MakeFrame(mojom::ZanFrameAction::kRelease, 6, 7, 1, &client));
+    assert(log.size() == 24 && log[23].success);
+    ID3D11Device* dev_ep7 = g_fake.last_created_device.Get();
+    const int retire_before = g_fake.retire_calls;
+    const int destroy_before = g_fake.destroy_calls;
+    inner.on_end_access = [dev_ep7]() {
+      dev_ep7->removed_reason = DXGI_ERROR_DEVICE_REMOVED;
+    };
+    svc->Submit(MakeFrame(mojom::ZanFrameAction::kDraw, 6, 7, 2, &client));
+    inner.on_end_access = nullptr;
+    assert(log.size() == 25 && !log[24].success);
+    assert(g_fake.retire_calls == retire_before + 1);
+    assert(g_fake.destroy_calls == destroy_before + 1);
+
+    // P2-2 regression: rebuild to epoch 8 fails in D3D11CreateDevice (gpu_ == nullptr).
+    // kRelease (same/future epoch) and kUnbind must return Done(false) while gpu_ is null;
+    // once D3D11CreateDevice recovers, retrying kDraw at epoch 8 succeeds.
+    svc->Register(7);
+    factory.backings[7] = &compound;
+    g_fake.fail_d3d_create = true;
+    svc->Submit(MakeFrame(mojom::ZanFrameAction::kDraw, 7, 8, 1, &client));
+    assert(log.size() == 26 && !log[25].success);
+    svc->Submit(MakeFrame(mojom::ZanFrameAction::kRelease, 7, 8, 1, &client));
+    assert(log.size() == 27 && !log[26].success);
+    svc->Submit(MakeFrame(mojom::ZanFrameAction::kRelease, 7, 9, 1, &client));
+    assert(log.size() == 28 && !log[27].success);
+    svc->Submit(MakeFrame(mojom::ZanFrameAction::kUnbind, 7, 8, 1, &client));
+    assert(log.size() == 29 && !log[28].success);
+    g_fake.fail_d3d_create = false;
+    svc->Submit(MakeFrame(mojom::ZanFrameAction::kDraw, 7, 8, 2, &client));
+    assert(log.size() == 30 && log[29].success && g_fake.epoch == 8);
 
     svc.reset();
     assert(ctx_state.observer == nullptr);
@@ -773,11 +880,17 @@ class WinGpuServiceContract(unittest.TestCase):
         self.assertIn("SHARED_IMAGE_USAGE_DISPLAY_READ", win_block)
         self.assertIn("SHARED_IMAGE_USAGE_WEBGPU_WRITE", win_block)
         self.assertNotIn("SHARED_IMAGE_USAGE_SCANOUT", win_block)
+        # Both legacy gpu_init.cc and M159 gpu_init_2.cc must preload zan_invar_gpu.dll before sandbox.
+        gpu_init_block = PATCH.split("diff --git a/gpu/ipc/service/gpu_init.cc", 1)[1].split("diff --git a/", 1)[0]
+        gpu_init_2_block = PATCH.split("diff --git a/gpu/ipc/service/gpu_init_2.cc", 1)[1].split("diff --git a/", 1)[0]
+        self.assertIn("ZanGpuService::PreloadWindowsDll();", gpu_init_block)
+        self.assertIn("ZanGpuService::PreloadWindowsDll();", gpu_init_2_block)
 
     def test_d3d11_write_and_service_invariants(self):
-        self.assertLess(D3D11_CC.index("NotifyBeginAccess("), D3D11_CC.index("BeginAccessD3D("))
-        self.assertLess(D3D11_CC.index("BeginAccessD3D("), D3D11_CC.index("GetOrCreateD3D11Texture("))
-        self.assertLess(D3D11_CC.index("imm_ctx->Flush()"), D3D11_CC.index("EndAccessD3D("))
+        self.assertLess(D3D11_CC.index("NotifyBeginAccess("), D3D11_CC.index("GetOrCreateD3D11Texture("))
+        self.assertLess(D3D11_CC.index("GetOrCreateD3D11Texture("), D3D11_CC.index("BeginAccessD3D("))
+        self.assertNotIn("Flush()", D3D11_CC)
+        self.assertLess(SERVICE.index("imm_ctx_->Flush()"), SERVICE.index("slots_.Finish("))
         self.assertLess(D3D11_CC.index("SetClearedInternal()"), D3D11_CC.index("EndAccessD3D("))
         self.assertLess(SERVICE.index("GetSize() > ZAN_MAX_FRAME"), SERVICE.index("packet.Map()"))
         self.assertIn("D3D11CreateDevice(", SERVICE)

@@ -1671,6 +1671,7 @@ inline bool AttachWinRemoteSurfaceView(views::NativeViewHost*, int32_t, bool) { 
 inline void SyncWinRemoteSurfaceBounds(views::NativeViewHost*, int32_t) {}
 inline void DetachWinRemoteSurfaceView(views::NativeViewHost*, int32_t) {}
 inline void SetWinRemoteBlurCallback(int32_t, base::RepeatingClosure) {}
+inline void SetWinRemoteTopResizePassthroughDip(int32_t, int) {}
 inline void SetWinRemotePopupShortcutTarget(int32_t, base::RepeatingCallback<void*()>) {}
 void NotifyMemberWindowRaisedPlatform(void* host_hwnd_ptr);
 namespace {
@@ -2203,6 +2204,7 @@ namespace zan {
 inline bool IsWinRemoteNativeHandle(const void*) { return false; }
 inline int32_t WinRemoteSurfaceIdFromHandle(const void*) { return 0; }
 inline void SetWinRemoteBlurCallback(int32_t, base::RepeatingClosure) {}
+inline void SetWinRemoteTopResizePassthroughDip(int32_t, int) {}
 inline void SetWinRemotePopupShortcutTarget(int32_t, base::RepeatingCallback<void*()>) {}
 inline bool WinRemotePointerStartedInSidebar(int32_t, bool) { return false; }
 inline void WinRemoteNotePopupPointerRequest(int32_t) {}
@@ -3854,6 +3856,7 @@ inline bool AttachWinRemoteSurfaceView(views::NativeViewHost*, int32_t, bool) { 
 inline void SyncWinRemoteSurfaceBounds(views::NativeViewHost*, int32_t) {}
 inline void DetachWinRemoteSurfaceView(views::NativeViewHost*, int32_t) {}
 inline void SetWinRemoteBlurCallback(int32_t, base::RepeatingClosure) {}
+inline void SetWinRemoteTopResizePassthroughDip(int32_t, int) {}
 inline void SetWinRemotePopupShortcutTarget(int32_t, base::RepeatingCallback<void*()>) {}
 inline bool IsWinRemoteSurfaceVisible(views::NativeViewHost*, int32_t) { return false; }
 inline void SyncRemoteLayer(auto...) {}

@@ -135,6 +135,7 @@
     "gpu/command_buffer/service/shared_image/shared_image_manager.h",
     "gpu/ipc/service/BUILD.gn",
     "gpu/ipc/service/gpu_init.cc",
+    "gpu/ipc/service/gpu_init_2.cc",
     "gpu/ipc/service/shared_image_stub.cc",
     "gpu/ipc/service/shared_image_stub.h",
     "chrome/browser/ui/views/frame/contents_container_view.cc",

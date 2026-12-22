@@ -926,6 +926,11 @@ void SetInvarChildTopResizePassthroughDip(void* native_view, int dip) {
   if (!native_view) {
     return;
   }
+  if (IsWinRemoteNativeHandle(native_view)) {
+    SetWinRemoteTopResizePassthroughDip(
+        WinRemoteSurfaceIdFromHandle(native_view), dip);
+    return;
+  }
   auto it = ChildInputConfigs().find(reinterpret_cast<uintptr_t>(native_view));
   if (it != ChildInputConfigs().end()) {
     it->second.top_resize_passthrough_dip = dip > 0 ? dip : 0;

@@ -166,6 +166,7 @@ class WinRemoteHostContract(unittest.TestCase):
         for fn in (
             "SetInvarPopupShortcutTarget(",
             "SetInvarChildBlurCallback(",
+            "SetInvarChildTopResizePassthroughDip(",
             "AttachInvarNativeViewPlatform(",
             "SyncInvarNativeViewBoundsPlatform(",
             "SyncEmptyNtpBoundsPlatform(",

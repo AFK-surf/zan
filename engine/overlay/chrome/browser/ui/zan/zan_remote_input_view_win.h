@@ -39,6 +39,9 @@ class ZanRemoteInputViewWin final : public views::View,
 
   int32_t surface_id() const { return sid_; }
   void SetCursorKind(int kind) { cursor_kind_ = kind; }
+  void SetTopResizePassthroughDip(int dip) {
+    top_resize_passthrough_dip_ = dip > 0 ? dip : 0;
+  }
   void SetImeState(bool active, double x, double y, double w, double h);
   void RequestNativeDrag();
   void SetBlurCallback(base::RepeatingClosure blur) { blur_ = std::move(blur); }
@@ -148,6 +151,7 @@ class ZanRemoteInputViewWin final : public views::View,
   gfx::Range composition_selection_;
   uint64_t input_generation_ = 0;
   int cursor_kind_ = 0;
+  int top_resize_passthrough_dip_ = 0;
   PopupPointerFocus<bool> pointer_focus_;
   base::RepeatingClosure blur_;
   base::RepeatingCallback<void*()> popup_target_;
