@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <string_view>
 #include <utility>
 
@@ -81,6 +82,9 @@ constexpr int LittleZanHistoryStep(int key_code) {
 // (or Ctrl+F5 on Windows) it bypasses the cache.
 inline constexpr int kLittleZanReloadKey = 0x52;
 inline constexpr int kLittleZanF5Key = 0x74;
+inline constexpr int kLittleZanPromoteKey = 0x4F;
+inline constexpr int kLittleZanCloseKey = 0x57;
+inline constexpr int kLittleZanEscapeKey = 0x1B;
 enum class LittleZanReload { kNone, kNormal, kBypassCache };
 constexpr LittleZanReload LittleZanReloadFor(int key_code,
                                              bool command,
@@ -93,6 +97,71 @@ constexpr LittleZanReload LittleZanReloadFor(int key_code,
     return command ? LittleZanReload::kBypassCache : LittleZanReload::kNormal;
   }
   return LittleZanReload::kNone;
+}
+
+// Actions mapped from Invar's unhandled-key callback while the top bar holds
+// native focus. macOS sends NSEvent hardware key codes (Shift=1, Ctrl=2,
+// Opt=4, Cmd=8); Windows embed (`win_app.c`) sends Win32 VK_* codes and remote
+// (`remote_win.cpp`) sends 1000+char codes (Shift=1, Ctrl=2, Alt=4, Win=8).
+enum class LittleZanUnhandledKey {
+  kNone,
+  kClose,
+  kPromote,
+  kBack,
+  kForward,
+  kReload,
+  kReloadBypassCache,
+};
+constexpr LittleZanUnhandledKey LittleZanUnhandledKeyFor(bool mac,
+                                                         uint32_t code,
+                                                         uint32_t mods,
+                                                         bool overlay_open) {
+  constexpr uint32_t kShift = 1u;
+  const uint32_t primary = mac ? 8u : 2u;
+  if (mods == primary) {
+    if (code == (mac ? 31u : static_cast<uint32_t>(kLittleZanPromoteKey)) ||
+        (!mac && code == 1111u)) {
+      return LittleZanUnhandledKey::kPromote;
+    }
+    if (code == (mac ? 13u : static_cast<uint32_t>(kLittleZanCloseKey)) ||
+        (!mac && code == 1119u)) {
+      return LittleZanUnhandledKey::kClose;
+    }
+    if (code == (mac ? 33u : static_cast<uint32_t>(kLittleZanBackKey)) ||
+        (!mac && code == 1091u)) {
+      return LittleZanUnhandledKey::kBack;
+    }
+    if (code == (mac ? 30u : static_cast<uint32_t>(kLittleZanForwardKey)) ||
+        (!mac && code == 1093u)) {
+      return LittleZanUnhandledKey::kForward;
+    }
+    if (code == (mac ? 15u : static_cast<uint32_t>(kLittleZanReloadKey)) ||
+        (!mac && code == 1114u)) {
+      return LittleZanUnhandledKey::kReload;
+    }
+    if (!mac && code == static_cast<uint32_t>(kLittleZanF5Key)) {
+      return LittleZanUnhandledKey::kReloadBypassCache;
+    }
+    return LittleZanUnhandledKey::kNone;
+  }
+  if (mods == (primary | kShift)) {
+    if (code == (mac ? 15u : static_cast<uint32_t>(kLittleZanReloadKey)) ||
+        (!mac && code == 1114u)) {
+      return LittleZanUnhandledKey::kReloadBypassCache;
+    }
+    return LittleZanUnhandledKey::kNone;
+  }
+  if (mods == 0u) {
+    if (!overlay_open &&
+        (code == (mac ? 53u : static_cast<uint32_t>(kLittleZanEscapeKey)) ||
+         (!mac && code == 17u))) {
+      return LittleZanUnhandledKey::kClose;
+    }
+    if (!mac && code == static_cast<uint32_t>(kLittleZanF5Key)) {
+      return LittleZanUnhandledKey::kReload;
+    }
+  }
+  return LittleZanUnhandledKey::kNone;
 }
 
 // In-window URL editing uses the same http/https gate as opening Little Zan.

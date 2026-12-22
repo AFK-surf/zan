@@ -363,7 +363,10 @@ class LittleZan final : public views::WidgetDelegate,
     static_assert(ui::VKEY_OEM_4 == kLittleZanBackKey &&
                   ui::VKEY_OEM_6 == kLittleZanForwardKey &&
                   ui::VKEY_R == kLittleZanReloadKey &&
-                  ui::VKEY_F5 == kLittleZanF5Key);
+                  ui::VKEY_F5 == kLittleZanF5Key &&
+                  ui::VKEY_O == kLittleZanPromoteKey &&
+                  ui::VKEY_W == kLittleZanCloseKey &&
+                  ui::VKEY_ESCAPE == kLittleZanEscapeKey);
     for (auto key : {ui::Accelerator(ui::VKEY_W, kCommand),
                      ui::Accelerator(ui::VKEY_O, kCommand),
                      ui::Accelerator(ui::VKEY_OEM_4, kCommand),
@@ -826,25 +829,51 @@ class LittleZan final : public views::WidgetDelegate,
   }
   void LoadingStateChanged(content::WebContents*, bool) override { Push(); }
 
+  void RunUnhandledKey(LittleZanUnhandledKey act) {
+    if (!widget_ || widget_->IsClosed() || !widget_->IsActive()) {
+      return;
+    }
+    switch (act) {
+      case LittleZanUnhandledKey::kNone:
+        return;
+      case LittleZanUnhandledKey::kClose:
+        AcceleratorPressed(ui::Accelerator(ui::VKEY_W, kCommand));
+        return;
+      case LittleZanUnhandledKey::kPromote:
+        AcceleratorPressed(ui::Accelerator(ui::VKEY_O, kCommand));
+        return;
+      case LittleZanUnhandledKey::kBack:
+        AcceleratorPressed(ui::Accelerator(ui::VKEY_OEM_4, kCommand));
+        return;
+      case LittleZanUnhandledKey::kForward:
+        AcceleratorPressed(ui::Accelerator(ui::VKEY_OEM_6, kCommand));
+        return;
+      case LittleZanUnhandledKey::kReload:
+        AcceleratorPressed(ui::Accelerator(ui::VKEY_R, kCommand));
+        return;
+      case LittleZanUnhandledKey::kReloadBypassCache:
+        AcceleratorPressed(
+            ui::Accelerator(ui::VKEY_R, kCommand | ui::EF_SHIFT_DOWN));
+        return;
+    }
+  }
+
   static int32_t UnhandledKey(void* ctx, uint32_t code, uint32_t mods) {
     auto* self = static_cast<LittleZan*>(ctx);
-    // Invar's macOS embed callback reports NSEvent hardware key codes.
-    constexpr bool mac = BUILDFLAG(IS_MAC);
-    bool primary = mods == (mac ? 8u : 2u);
-    bool promote = primary && code == (mac ? 31u : 1111u);
-    if (promote || (primary && code == (mac ? 13u : 1119u)) ||
-        (!mods && code == (mac ? 53u : 17u) && !self->OverlayOpen())) {
-      base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
-          FROM_HERE, base::BindOnce(
-                         [](base::WeakPtr<LittleZan> window, bool open) {
-                           if (window && window->widget_->IsActive()) {
-                             window->AcceleratorPressed(ui::Accelerator(
-                                 open ? ui::VKEY_O : ui::VKEY_W, kCommand));
-                           }
-                         },
-                         self->weak_.GetWeakPtr(), promote));
+    if (!self || !self->widget_ || self->widget_->IsClosed() ||
+        !self->widget_->IsActive()) {
+      return 0;
     }
-    return 0;
+    const auto act = LittleZanUnhandledKeyFor(BUILDFLAG(IS_MAC), code, mods,
+                                              self->OverlayOpen());
+    if (act == LittleZanUnhandledKey::kNone) {
+      return 0;
+    }
+    base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
+        FROM_HERE,
+        base::BindOnce(&LittleZan::RunUnhandledKey, self->weak_.GetWeakPtr(),
+                       act));
+    return 1;
   }
 
   static void Invoke(void* ctx,
