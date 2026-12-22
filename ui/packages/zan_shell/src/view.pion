@@ -1926,8 +1926,7 @@ fn zan_active_space_tint(store : SidebarStore) -> Option[Int64] {
         return if idx == 0 { None } else { Some(zan_space_accent_at(idx)) }
       }
       let color = sp.theme.points[0].rgba
-      let (px, py) = proto::paper_theme_spot
-      return if color == proto::space_theme_point_at(px, py).rgba { None } else { Some(color) }
+      return if proto::space_theme_is_paper_rgba(color) { None } else { Some(color) }
     }
   }
   None

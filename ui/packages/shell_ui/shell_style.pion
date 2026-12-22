@@ -129,9 +129,8 @@ pub fn shell_space_accent(model : ShellModel) -> Int64 {
 
 ///| The active Space's own color, or None on Paper (which supplies the frame's ground only and has no color of its own).
 fn shell_space_tint(model : ShellModel) -> Option[Int64] {
-  let (px, py) = proto::paper_theme_spot
   let color = shell_space_accent(model)
-  if color == proto::space_theme_point_at(px, py).rgba { None } else { Some(color) }
+  if proto::space_theme_is_paper_rgba(color) { None } else { Some(color) }
 }
 
 ///| The folders' color: the Space's own, or on Paper the browser accent, else the resolved AccentColor of the default
