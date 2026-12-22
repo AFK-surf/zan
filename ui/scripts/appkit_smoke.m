@@ -434,13 +434,16 @@ int main(int argc, const char **argv) {
         "\"overlay\":{\"open\":true,\"seq\":1,\"intent\":\"command\",\"scope\":\"all\",\"initialQuery\":\"\"},"
         "\"tabs\":[{\"id\":11,\"title\":\"WindowAlphaTab\",\"url\":\"https://alpha.test\"}]}";
     push(sidOv, ovSnap, (uint32_t)strlen(ovSnap));
-    pump(0.25);
-    NSView<NSTextInputClient> *vOv = (id)boxOv.subviews.lastObject;
+    __block NSView<NSTextInputClient> *vOv = nil;
+    pump_until(^BOOL {
+      vOv = (id)boxOv.subviews.lastObject;
+      return vOv != nil && [[(id)vOv valueForKey:@"imeActive"] boolValue];
+    }, 5.0);
     [vOv setMarkedText:@"nihao"
          selectedRange:NSMakeRange(5, 0)
       replacementRange:NSMakeRange(NSNotFound, 0)];
     [vOv insertText:@"你好Overlay" replacementRange:NSMakeRange(NSNotFound, 0)];
-    pump(0.15);
+    pump_until(^BOOL { return [[(id)vOv valueForKey:@"mirror"] isEqualToString:@"你好Overlay"]; }, 5.0);
     // Gate 4 (moved to Farview overlay): unchanged passive snapshot preserves focused IME draft!
     push(sidOv, ovSnap, (uint32_t)strlen(ovSnap));
     pump(0.12);
@@ -503,7 +506,7 @@ int main(int argc, const char **argv) {
         "\"overlay\":{\"open\":true,\"seq\":2,\"intent\":\"command\",\"scope\":\"tabs\",\"initialQuery\":\"\"},"
         "\"tabs\":[{\"id\":11,\"title\":\"WindowAlphaTab\",\"url\":\"https://alpha.test\"}]}";
     push(sidOv, ovTabs, (uint32_t)strlen(ovTabs));
-    pump(0.20);
+    pump_until(^BOOL { return [[(id)vOv valueForKey:@"mirror"] length] == 0; }, 5.0);
     [vOv insertText:@"WindowAlphaTab" replacementRange:NSMakeRange(NSNotFound, 0)];
     pump_until(^BOOL { return [[(id)vOv valueForKey:@"mirror"] isEqualToString:@"WindowAlphaTab"]; }, 5.0);
     int navBeforeTabs = g_nav_count;
@@ -930,6 +933,7 @@ int main(int argc, const char **argv) {
       else [vR4 mouseDragged:ev];
       pump(0.05);
     }
+    pump_until(^BOOL { return g_move_tab_count >= moveBefore + 1; }, 5.0);
     if (g_move_tab_count != moveBefore + 1 ||
         strcmp(g_last_move_tab, "{\"id\":3,\"beforeId\":1}") != 0) {
       fprintf(stderr, "FAIL: Gate 13 — dragging Today Tab 3 before Tab 1 expected moveTab {\"id\":3,\"beforeId\":1} (count=%d last=%s)\n",
@@ -948,13 +952,19 @@ int main(int argc, const char **argv) {
         "{\"id\":2,\"title\":\"Tab 2\",\"url\":\"https://example.test/2\",\"pinned\":true,\"folderId\":\"fld\"},"
         "{\"id\":3,\"title\":\"Tab 3\",\"url\":\"https://example.test/3\",\"pinned\":false,\"folderId\":\"fld\"}]}";
     push(sidR4, snapR4Fld, (uint32_t)strlen(snapR4Fld));
-    pump(0.25);
-    (void)[vR4 accessibilityChildren];
-    pump(0.15);
-    id ft3 = ax_find_button(vR4, @"Tab 3");
-    id ft1 = ax_find_button(vR4, @"Tab 1");
-    if (!ft3 || !ft1) {
-      fprintf(stderr, "FAIL: Gate 13 — missing Folder A Tab 3 or Tab 1\n");
+    __block id ft3 = nil;
+    __block id ft1 = nil;
+    BOOL fldReady = pump_until(^BOOL {
+      (void)[vR4 accessibilityChildren];
+      id sA = ax_find_button(vR4, @"Saved A");
+      id sB = ax_find_button(vR4, @"Saved B");
+      ft3 = ax_find_button(vR4, @"Tab 3");
+      ft1 = ax_find_button(vR4, @"Tab 1");
+      return sA != nil && sB != nil && ft3 != nil && ft1 != nil &&
+             !NSIsEmptyRect([ft3 accessibilityFrame]) && !NSIsEmptyRect([ft1 accessibilityFrame]);
+    }, 5.0);
+    if (!fldReady || !ft3 || !ft1) {
+      fprintf(stderr, "FAIL: Gate 13 — missing Folder A Saved A/Saved B/Tab 3/Tab 1\n");
       return 44;
     }
     NSRect fr3 = [ft3 accessibilityFrame], fr1 = [ft1 accessibilityFrame];
@@ -1100,12 +1110,25 @@ int main(int argc, const char **argv) {
     }
     // Positive control: releasing inside blank Today area (y=170) DOES move Tab 3 out of Folder A to Today!
     {
+      pump(0.15);
+      __block id ft3Live = nil;
+      pump_until(^BOOL {
+        (void)[vR4 accessibilityChildren];
+        ft3Live = ax_find_button(vR4, @"Tab 3");
+        return ft3Live != nil && !NSIsEmptyRect([ft3Live accessibilityFrame]);
+      }, 5.0);
+      if (!ft3Live) {
+        fprintf(stderr, "FAIL: Gate 13 — missing Folder A Tab 3 before positive Today drop\n");
+        return 52;
+      }
+      NSRect fr3Live = [ft3Live accessibilityFrame];
+      NSPoint fpStartLive = [winR4 convertPointFromScreen:NSMakePoint(NSMidX(fr3Live), NSMidY(fr3Live))];
       int f0 = g_move_tab_to_folder_count, p0 = g_set_tab_pinned_count;
-      NSPoint blankEnd = NSMakePoint(fpStart.x, 170.0);
+      NSPoint blankEnd = NSMakePoint(fpStartLive.x, 170.0);
       for (int k = 0; k <= 9; k++) {
         double t = (k / 8.0) > 1.0 ? 1.0 : (k / 8.0);
-        NSPoint pt = NSMakePoint(fpStart.x + (blankEnd.x - fpStart.x) * t,
-                                 fpStart.y + (blankEnd.y - fpStart.y) * t);
+        NSPoint pt = NSMakePoint(fpStartLive.x + (blankEnd.x - fpStartLive.x) * t,
+                                 fpStartLive.y + (blankEnd.y - fpStartLive.y) * t);
         NSEventType typ = k == 0 ? NSEventTypeLeftMouseDown
                                  : (k == 9 ? NSEventTypeLeftMouseUp : NSEventTypeLeftMouseDragged);
         NSEvent *ev = [NSEvent mouseEventWithType:typ
@@ -1122,6 +1145,9 @@ int main(int argc, const char **argv) {
         else [vR4 mouseDragged:ev];
         pump(0.04);
       }
+      pump_until(^BOOL {
+        return g_move_tab_to_folder_count >= f0 + 1 && g_set_tab_pinned_count >= p0 + 1;
+      }, 5.0);
       if (g_move_tab_to_folder_count != f0 + 1 || g_set_tab_pinned_count != p0 + 1) {
         fprintf(stderr, "FAIL: Gate 13 — valid drop on blank Today area did not move Tab 3 out of folder (folder=%d pin=%d)\n",
                 g_move_tab_to_folder_count - f0, g_set_tab_pinned_count - p0);
@@ -1210,8 +1236,11 @@ int main(int argc, const char **argv) {
           "{\"windowId\":\"ime\",\"activeProfileId\":\"A\","
           "\"overlay\":{\"open\":true,\"seq\":1,\"intent\":\"command\",\"scope\":\"all\"},\"tabs\":[]}";
       push(sidI, snapA, (uint32_t)strlen(snapA));
-      pump(0.20);
-      NSView<NSTextInputClient> *vI = (id)boxI.subviews.lastObject;
+      __block NSView<NSTextInputClient> *vI = nil;
+      pump_until(^BOOL {
+        vI = (id)boxI.subviews.lastObject;
+        return vI != nil && [[(id)vI valueForKey:@"imeActive"] boolValue];
+      }, 5.0);
       [vI setMarkedText:@"abc" selectedRange:NSMakeRange(3, 0) replacementRange:NSMakeRange(NSNotFound, 0)];
       if (![vI hasMarkedText]) {
         fprintf(stderr, "FAIL: Gate 15 — precondition setMarkedText did not arm marked text (case %d)\n", g15);
