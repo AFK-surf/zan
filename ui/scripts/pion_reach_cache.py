@@ -5,9 +5,21 @@ import json
 import os
 from pathlib import Path
 import re
+import stat
 import subprocess
 import sys
 import tempfile
+
+INVENTORY_ENV = "ZAN_RUNTIME_INVENTORY_OUT"
+INVENTORY_TEST = "runtime native host entry inventory"
+
+
+def _is_nonempty_regular_file(path: Path) -> bool:
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    return stat.S_ISREG(st.st_mode) and st.st_size > 0
 
 
 def read_snapshot(path: Path, package: str) -> int:
@@ -30,19 +42,23 @@ def read_snapshot(path: Path, package: str) -> int:
 
 
 def run(pionc: str, package: str, directory: Path) -> int:
+    raw_inv = os.environ.get(INVENTORY_ENV, "")
+    inv_path = Path(raw_inv) if (package == "zan_shell" and raw_inv) else None
+    if inv_path is not None and os.path.lexists(inv_path):
+        print(f"{package}: refusing pre-existing {INVENTORY_ENV}: {inv_path}", file=sys.stderr)
+        return 1
+
     directory.mkdir(parents=True, exist_ok=True)
     baseline = directory / (package + ".json")
     args = [pionc, "test", "--json"]
-    # Inventory is a side effect of running all zan_shell tests. Never select a subset here.
-    affected = not (package == "zan_shell" and os.environ.get("ZAN_RUNTIME_INVENTORY_OUT"))
-    if affected:
-        try:
-            read_snapshot(baseline, package)
-        except (OSError, ValueError, KeyError, TypeError, RecursionError) as error:
-            print(f"{package}: full suite ({error})", file=sys.stderr)
-            affected = False
-        else:
-            args.extend(["--affected-from", str(baseline)])
+    affected = True
+    try:
+        read_snapshot(baseline, package)
+    except (OSError, ValueError, KeyError, TypeError, RecursionError) as error:
+        print(f"{package}: full suite ({error})", file=sys.stderr)
+        affected = False
+    else:
+        args.extend(["--affected-from", str(baseline)])
 
     with tempfile.TemporaryDirectory(dir=directory) as stage:
         fresh = Path(stage) / "reach.json"
@@ -74,7 +90,43 @@ def run(pionc: str, package: str, directory: Path) -> int:
             sys.stdout.buffer.write(result.stdout)
             print(f"{package}: refusing reach snapshot ({error})", file=sys.stderr)
             return 1
-        print(f"{package}: passed {total}/{count}, skipped {count-total}, fallback={reason}")
+
+        inv_rerun = False
+        if inv_path is not None:
+            if _is_nonempty_regular_file(inv_path):
+                pass
+            elif os.path.lexists(inv_path):
+                print(f"{package}: refusing invalid {INVENTORY_ENV}: {inv_path}", file=sys.stderr)
+                return 1
+            elif affected and not reason and total < count:
+                inv_result = subprocess.run(
+                    [pionc, "test", "--json", "--filter", INVENTORY_TEST, "ui/packages/" + package],
+                    stdout=subprocess.PIPE,
+                )
+                if inv_result.returncode:
+                    sys.stdout.buffer.write(inv_result.stdout)
+                    return inv_result.returncode
+                try:
+                    inv_report = json.loads(inv_result.stdout)
+                    if (inv_report["ok"] is not True
+                            or inv_report["packages"] != [package]
+                            or type(inv_report["total"]) is not int or inv_report["total"] != 1
+                            or type(inv_report["passed"]) is not int or inv_report["passed"] != 1
+                            or type(inv_report["failed"]) is not int or inv_report["failed"] != 0):
+                        raise ValueError("invalid inventory test result")
+                    if not _is_nonempty_regular_file(inv_path):
+                        raise ValueError(f"missing or empty {INVENTORY_ENV}: {inv_path}")
+                except (OSError, ValueError, KeyError, TypeError, RecursionError) as error:
+                    sys.stdout.buffer.write(inv_result.stdout)
+                    print(f"{package}: refusing reach snapshot ({error})", file=sys.stderr)
+                    return 1
+                inv_rerun = True
+            else:
+                print(f"{package}: refusing reach snapshot (missing {INVENTORY_ENV}: {inv_path})", file=sys.stderr)
+                return 1
+
+        extra = ", inventory=rerun" if inv_rerun else ""
+        print(f"{package}: passed {total}/{count}, skipped {count-total}, fallback={reason}{extra}")
         fresh.replace(baseline)
     return 0
 

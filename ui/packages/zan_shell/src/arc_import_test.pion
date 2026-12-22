@@ -37,6 +37,8 @@ fn ai_audit(t : ui::Tester, tag : String) -> Unit {
 fn ai_modal(id : Int, dark : Bool, calls : Array[(String, String)], found~ : String = ai_found, w~ : Double = 1100.0, h~ : Double = 720.0) -> (SidebarStore, ui::Tester) {
   let store = SidebarStore::new(id, fn(m, p) { calls.push((m, p)) }, fn(_, _, _, _) { () })
   let t = ui::Tester::tree(fn(root) { build_overlay_view(root, store) }, w=w, h=h, theme=lg::ui_theme, fanout_limit=64)
+  // ob_run reschedules every 4 ms; pin 60 Hz display cadence (keeps Invar motion guards on).
+  t.set_frame_period(1000.0 / 60.0)
   t.draw()
   store.apply_snapshot(ai_snap(dark))
   t.run_for(300.0)
@@ -56,6 +58,7 @@ test "Import from Arc's window: pick, the keychain, each kind as it comes over, 
       let calls : Array[(String, String)] = []
       let store = SidebarStore::new(id, fn(m, p) { calls.push((m, p)) }, fn(_, _, _, _) { () })
       let t = ui::Tester::tree(fn(root) { build_overlay_view(root, store) }, w=1100.0, h=720.0, theme=lg::ui_theme, fanout_limit=64)
+      t.set_frame_period(1000.0 / 60.0)
       t.draw()
       ov_execute_action_id(store, "import_arc")
       debug_assert(ai_calls(calls, "openCommandOverlay") == ["{\"intent\":\"settings\",\"scope\":\"import\"}"], tag + ": the command asks for the window")
@@ -197,6 +200,7 @@ test "Import from Arc's window: skips what has nothing to say, Arc not found, re
     let c3 : Array[(String, String)] = []
     let s3 = SidebarStore::new(20812, fn(m, p) { c3.push((m, p)) }, fn(_, _, _, _) { () })
     let t3 = ui::Tester::tree(fn(root) { build_overlay_view(root, s3) }, w=940.0, h=760.0, theme=lg::ui_theme, fanout_limit=64)
+    t3.set_frame_period(1000.0 / 60.0)
     s3.apply_snapshot(ai_snap(false, sc="all"))
     t3.run_for(300.0)
     debug_assert(ai_calls(c3, "arcImportScan").length() == 0 && t3.query(.Checkbox, label="History") is None, "Settings: no look, no switches")
@@ -221,6 +225,7 @@ test "Import from Arc's window: skips what has nothing to say, Arc not found, re
     // Private windows: no row, no match, no command, no window.
     let s4 = SidebarStore::new(20813, fn(_, _) { () }, fn(_, _, _, _) { () })
     let t4 = ui::Tester::tree(fn(root) { build_overlay_view(root, s4) }, w=940.0, h=760.0, theme=lg::ui_theme)
+    t4.set_frame_period(1000.0 / 60.0)
     s4.apply_snapshot(ai_snap(false, otr=true))
     t4.run_for(300.0)
     debug_assert(t4.query(.Button, label="Import from Another Browser…") is None && t4.query(.Dialog, label="Import from Arc") is None && !arc_import_matches(s4, "arc"), "private: nothing")
@@ -234,6 +239,7 @@ test "Import from Arc's window: skips what has nothing to say, Arc not found, re
 fn ai_ntp(id : Int, dark : Bool, calls : Array[(String, String)], otr~ : Bool = false, card~ : String = ",\"arcImportCardDismissed\":false", w~ : Double = 1000.0, h~ : Double = 700.0) -> (SidebarStore, ui::Tester) {
   let store = SidebarStore::new(id, fn(m, p) { calls.push((m, p)) }, fn(_, _, _, _) { () })
   let t = ui::Tester::tree(fn(root) { build_ntp_view(root, store) }, w=w, h=h, theme=lg::ui_theme)
+  t.set_frame_period(1000.0 / 60.0)
   store.apply_snapshot(ai_ntp_snap(dark, otr=otr, card=card))
   t.run_for(300.0)
   (store, t)
@@ -501,6 +507,7 @@ test "Import from Chromium browsers: multi-source picker, single-source skip, no
     // 5. Private window never opens import or matches Chromium browser names.
     let s_otr = SidebarStore::new(20861, fn(_, _) { () }, fn(_, _, _, _) { () })
     let t_otr = ui::Tester::tree(fn(root) { build_overlay_view(root, s_otr) }, w=940.0, h=760.0, theme=lg::ui_theme)
+    t_otr.set_frame_period(1000.0 / 60.0)
     s_otr.apply_snapshot(ai_snap(false, otr=true))
     t_otr.run_for(300.0)
     debug_assert(t_otr.query(.Dialog, label="Import from another browser") is None && t_otr.query(.Dialog, label="Import from Chrome") is None && !arc_import_matches(s_otr, "chrome") && !arc_import_matches(s_otr, "cookies"), "private window hides multi-browser import")
@@ -712,6 +719,7 @@ test "Import localStorage: Site Data label, both halves counts, keychain skip/de
     // 7. Private window hides import and does not match localstorage/site data.
     let s_otr = SidebarStore::new(20930, fn(_, _) { () }, fn(_, _, _, _) { () })
     let t_otr = ui::Tester::tree(fn(root) { build_overlay_view(root, s_otr) }, w=940.0, h=760.0, theme=lg::ui_theme)
+    t_otr.set_frame_period(1000.0 / 60.0)
     s_otr.apply_snapshot(ai_snap(false, otr=true))
     t_otr.run_for(250.0)
     debug_assert(t_otr.query(.Dialog, label="Import from Chrome") is None && !arc_import_matches(s_otr, "localstorage") && !arc_import_matches(s_otr, "site data"), "private window hides localStorage import")
@@ -898,6 +906,7 @@ test "Import IndexedDB: site count union, reason codes, keychain skip still impo
     // 5. Private window hides import and does not match indexeddb.
     let s_otr = SidebarStore::new(20970, fn(_, _) { () }, fn(_, _, _, _) { () })
     let t_otr = ui::Tester::tree(fn(root) { build_overlay_view(root, s_otr) }, w=940.0, h=760.0, theme=lg::ui_theme)
+    t_otr.set_frame_period(1000.0 / 60.0)
     s_otr.apply_snapshot(ai_snap(false, otr=true))
     t_otr.run_for(250.0)
     debug_assert(t_otr.query(.Dialog, label="Import from Chrome") is None && !arc_import_matches(s_otr, "indexeddb"), "private window hides IndexedDB import")
@@ -994,6 +1003,7 @@ test "Import Firefox family: source picker, multi-profile, Bookmarks/History onl
     // 5. Private window hides Firefox/Zen import and does not match firefox/zen keywords.
     let s_otr = SidebarStore::new(20999, fn(_, _) { () }, fn(_, _, _, _) { () })
     let t_otr = ui::Tester::tree(fn(root) { build_overlay_view(root, s_otr) }, w=940.0, h=760.0, theme=lg::ui_theme)
+    t_otr.set_frame_period(1000.0 / 60.0)
     s_otr.apply_snapshot(ai_snap(false, otr=true))
     t_otr.run_for(250.0)
     debug_assert(t_otr.query(.Dialog, label="Import from Firefox") is None && !arc_import_matches(s_otr, "firefox") && !arc_import_matches(s_otr, "zen"), "private window hides Firefox/Zen import")
@@ -1148,6 +1158,7 @@ test "Import Firefox site data: Site Data checked, no keychain, container skippe
     // 4. Private window hides Firefox site-data import.
     let s_otr = SidebarStore::new(21140, fn(_, _) { () }, fn(_, _, _, _) { () })
     let t_otr = ui::Tester::tree(fn(root) { build_overlay_view(root, s_otr) }, w=940.0, h=760.0, theme=lg::ui_theme)
+    t_otr.set_frame_period(1000.0 / 60.0)
     s_otr.apply_snapshot(ai_snap(false, otr=true))
     t_otr.run_for(250.0)
     debug_assert(t_otr.query(.Dialog, label="Import from Firefox") is None && !arc_import_matches(s_otr, "cookies"), "private window hides Firefox site-data import")
@@ -1249,6 +1260,7 @@ test "Import Firefox passwords: Passwords checked, no keychain, Primary Password
     // 4. Private window hides Firefox passwords import.
     let s_otr = SidebarStore::new(21230, fn(_, _) { () }, fn(_, _, _, _) { () })
     let t_otr = ui::Tester::tree(fn(root) { build_overlay_view(root, s_otr) }, w=940.0, h=760.0, theme=lg::ui_theme)
+    t_otr.set_frame_period(1000.0 / 60.0)
     s_otr.apply_snapshot(ai_snap(false, otr=true))
     t_otr.run_for(250.0)
     debug_assert(t_otr.query(.Dialog, label="Import from Firefox") is None && !arc_import_matches(s_otr, "passwords"), "private window hides Firefox passwords import")
@@ -1354,6 +1366,7 @@ test "Import Site Permissions: Chromium only, placed after Site Data, hidden whe
     // 5. Private window hides site permissions import and search match.
     let s_otr = SidebarStore::new(21730, fn(_, _) { () }, fn(_, _, _, _) { () })
     let t_otr = ui::Tester::tree(fn(root) { build_overlay_view(root, s_otr) }, w=940.0, h=760.0, theme=lg::ui_theme)
+    t_otr.set_frame_period(1000.0 / 60.0)
     s_otr.apply_snapshot(ai_snap(false, otr=true))
     t_otr.run_for(250.0)
     debug_assert(t_otr.query(.Dialog, label="Import from Chrome") is None && !arc_import_matches(s_otr, "site permissions"), "private window hides site permissions import")
@@ -1481,6 +1494,7 @@ test "Import Zen workspaces: Spaces & Favorites checked, absent for missing/non-
     // 5. Private window hides Zen import.
     let s_otr = SidebarStore::new(21290, fn(_, _) { () }, fn(_, _, _, _) { () })
     let t_otr = ui::Tester::tree(fn(root) { build_overlay_view(root, s_otr) }, w=940.0, h=760.0, theme=lg::ui_theme)
+    t_otr.set_frame_period(1000.0 / 60.0)
     s_otr.apply_snapshot(ai_snap(false, otr=true))
     t_otr.run_for(250.0)
     debug_assert(t_otr.query(.Dialog, label="Import from Zen") is None && !arc_import_matches(s_otr, "zen"),
@@ -1603,6 +1617,7 @@ test "Import Chromium search engines and addresses: pick, run, done, reason code
     // 6. Private window hides import.
     let s_otr = SidebarStore::new(21631, fn(_, _) { () }, fn(_, _, _, _) { () })
     let t_otr = ui::Tester::tree(fn(root) { build_overlay_view(root, s_otr) }, w=940.0, h=760.0, theme=lg::ui_theme)
+    t_otr.set_frame_period(1000.0 / 60.0)
     s_otr.apply_snapshot(ai_snap(false, otr=true))
     t_otr.run_for(250.0)
     debug_assert(t_otr.query(.Dialog, label="Import from Chrome") is None && !arc_import_matches(s_otr, "addresses") && !arc_import_matches(s_otr, "search engines"), "OTR hides import")
@@ -1801,6 +1816,7 @@ test "Import from Safari: source picker with icon, Full Disk Access guidance, bo
     // 5. Private window hides Safari import and does not match "safari".
     let s_otr = SidebarStore::new(21330, fn(_, _) { () }, fn(_, _, _, _) { () })
     let t_otr = ui::Tester::tree(fn(root) { build_overlay_view(root, s_otr) }, w=940.0, h=760.0, theme=lg::ui_theme)
+    t_otr.set_frame_period(1000.0 / 60.0)
     s_otr.apply_snapshot(ai_snap(false, otr=true))
     t_otr.run_for(250.0)
     debug_assert(t_otr.query(.Dialog, label="Import from Safari") is None && !arc_import_matches(s_otr, "safari"), "private window hides Safari import")
@@ -1913,6 +1929,7 @@ test "Import from Safari: Site Data (cookies & localStorage) pick, run, reason c
     // 5. Private window hides Safari import.
     let s_otr = SidebarStore::new(21361, fn(_, _) { () }, fn(_, _, _, _) { () })
     let t_otr = ui::Tester::tree(fn(root) { build_overlay_view(root, s_otr) }, w=940.0, h=760.0, theme=lg::ui_theme)
+    t_otr.set_frame_period(1000.0 / 60.0)
     s_otr.apply_snapshot(ai_snap(false, otr=true))
     t_otr.run_for(250.0)
     debug_assert(t_otr.query(.Dialog, label="Import from Safari") is None && !arc_import_matches(s_otr, "safari"),
@@ -2032,6 +2049,7 @@ test "Import Chromium extension data: all success, partial failure, already inst
     // 4. Private window hides extension import completely.
     let s_otr = SidebarStore::new(21430, fn(_, _) { () }, fn(_, _, _, _) { () })
     let t_otr = ui::Tester::tree(fn(root) { build_overlay_view(root, s_otr) }, w=940.0, h=760.0, theme=lg::ui_theme)
+    t_otr.set_frame_period(1000.0 / 60.0)
     s_otr.apply_snapshot(ai_snap(false, otr=true))
     t_otr.run_for(250.0)
     debug_assert(t_otr.query(.Dialog, label="Import from Chrome") is None && !arc_import_matches(s_otr, "extensions"), "private window hides extension import")
@@ -2145,6 +2163,7 @@ test "Open Tabs import: default unchecked, Arc hidden, order, results, reason co
     // 5. Private window hides import modal.
     let s_otr = SidebarStore::new(21540, fn(_, _) { () }, fn(_, _, _, _) { () })
     let t_otr = ui::Tester::tree(fn(root) { build_overlay_view(root, s_otr) }, w=900.0, h=560.0, theme=lg::ui_theme)
+    t_otr.set_frame_period(1000.0 / 60.0)
     s_otr.apply_snapshot(ai_snap(false, otr=true))
     t_otr.run_for(250.0)
     debug_assert(t_otr.query(.Dialog, label="Import from Chrome") is None && !arc_import_matches(s_otr, "tabs"), "OTR hides Open Tabs import")
@@ -2257,6 +2276,7 @@ test "Import Form History: Chromium 10-category pick & Firefox pick, empty/Safar
     // 5. Private window hides import modal and keyword search.
     let s_otr = SidebarStore::new(21650, fn(_, _) { () }, fn(_, _, _, _) { () })
     let t_otr = ui::Tester::tree(fn(root) { build_overlay_view(root, s_otr) }, w=900.0, h=560.0, theme=lg::ui_theme)
+    t_otr.set_frame_period(1000.0 / 60.0)
     s_otr.apply_snapshot(ai_snap(false, otr=true))
     t_otr.run_for(250.0)
     debug_assert(t_otr.query(.Dialog, label="Import from Chrome") is None && !arc_import_matches(s_otr, "form history"), "OTR hides Form History import")
@@ -2496,6 +2516,7 @@ test "Import leaving to Settings/About ignores late arcImportExtensions reply an
     let ai_multi_with_exts = "{\"sourceId\":\"arc\",\"sourceName\":\"Arc\",\"profile\":\"\",\"profileName\":\"\",\"hasArcData\":true,\"keychainService\":\"Arc Safe Storage\",\"spaces\":4,\"pinned\":12,\"favorites\":2,\"archived\":0,\"bookmarks\":30,\"settings\":1,\"history\":50,\"passwords\":0,\"platform\":\"linux\",\"isDefaultBrowser\":false,\"extensions\":[{\"id\":\"aaaa\",\"name\":\"1Password\"},{\"id\":\"bbbb\",\"name\":\"uBlock\"}],\"sources\":[{\"id\":\"arc\",\"name\":\"Arc\",\"hasArcData\":true,\"keychainService\":\"Arc Safe Storage\",\"profiles\":[{\"id\":\"\",\"name\":\"\"}]},{\"id\":\"chrome\",\"name\":\"Chrome\",\"hasArcData\":false,\"keychainService\":\"Chrome Safe Storage\",\"profiles\":[{\"id\":\"Default\",\"name\":\"Personal\"}]}]}"
     let (store, reqs) = ai_tracked_store(21730)
     let t = ui::Tester::tree(fn(root) { build_overlay_view(root, store) }, w=1100.0, h=720.0, theme=lg::ui_theme, fanout_limit=64)
+    t.set_frame_period(1000.0 / 60.0)
     t.draw()
     store.apply_snapshot(ai_snap(false))
     t.run_for(250.0)
@@ -2549,6 +2570,7 @@ test "Import request-token isolation: stale scan success and cross-profile profi
     // 1. Same-profile Space switch invalidates in-flight scan; late Arc success reply must NOT land ARC_FOUND.
     let (store, reqs) = ai_tracked_store(21731)
     let t = ui::Tester::tree(fn(root) { build_overlay_view(root, store) }, w=1100.0, h=720.0, theme=lg::ui_theme, fanout_limit=64)
+    t.set_frame_period(1000.0 / 60.0)
     t.draw()
     store.apply_snapshot(parse_snapshot_json("{\"activeProfileId\":\"Default\",\"activeSpaceId\":\"s1\",\"isOffTheRecord\":false,\"darkMode\":false,\"spaces\":[{\"id\":\"s1\",\"name\":\"Work\",\"profileId\":\"Default\"},{\"id\":\"s1b\",\"name\":\"Side\",\"profileId\":\"Default\"}],\"overlay\":{\"open\":true,\"seq\":1,\"intent\":\"settings\",\"scope\":\"import\",\"initialQuery\":\"\"}}"))
     t.run_for(200.0)
@@ -2610,6 +2632,7 @@ test "Welcome onboarding Space switch returns to operable Welcome hero instead o
   with_zan_test_globals(fn() {
     let (store, reqs) = ai_tracked_store(21732)
     let t = ui::Tester::tree(fn(root) { build_overlay_view(root, store) }, w=1280.0, h=900.0, theme=lg::ui_theme)
+    t.set_frame_period(1000.0 / 60.0)
     t.draw()
     store.apply_snapshot(parse_snapshot_json("{\"windowId\":\"w-ob-sw\",\"darkMode\":false,\"activeProfileId\":\"A\",\"activeSpaceId\":\"sA\",\"activeTabId\":1,\"activeUrl\":\"about:blank\",\"sidebarWidth\":230,\"spaces\":[{\"id\":\"sA\",\"name\":\"Work\",\"profileId\":\"A\"},{\"id\":\"sB\",\"name\":\"Personal\",\"profileId\":\"B\"}],\"tabs\":[{\"id\":1,\"title\":\"New Tab\",\"url\":\"about:blank\",\"spaceId\":\"sA\"}],\"overlay\":{\"open\":true,\"seq\":1,\"intent\":\"welcome\",\"scope\":\"all\",\"initialQuery\":\"\"}}"))
     t.run_for(1200.0)
@@ -2642,6 +2665,7 @@ test "Import cross-profile completion exits ARC_IMPORTING cleanly and last-sourc
     //    must exit `ARC_IMPORTING` to `ARC_IDLE`, clear host busy slot, and allow Profile B to start a fresh scan.
     let (store, reqs) = ai_tracked_store(21733)
     let t = ui::Tester::tree(fn(root) { build_overlay_view(root, store) }, w=1100.0, h=720.0, theme=lg::ui_theme, fanout_limit=64)
+    t.set_frame_period(1000.0 / 60.0)
     t.draw()
     store.apply_snapshot(parse_snapshot_json("{\"activeProfileId\":\"A\",\"activeSpaceId\":\"sA\",\"isOffTheRecord\":false,\"darkMode\":false,\"spaces\":[{\"id\":\"sA\",\"name\":\"A\",\"profileId\":\"A\"},{\"id\":\"sB\",\"name\":\"B\",\"profileId\":\"B\"}],\"overlay\":{\"open\":true,\"seq\":1,\"intent\":\"settings\",\"scope\":\"import\",\"initialQuery\":\"\"}}"))
     t.run_for(200.0)
@@ -2678,6 +2702,7 @@ test "Import cross-profile completion exits ARC_IMPORTING cleanly and last-sourc
     //    once `arcImportExtensions` replies, `Set Zan as default browser` works normally.
     let (store2, reqs2) = ai_tracked_store(21734)
     let t2 = ui::Tester::tree(fn(root) { build_overlay_view(root, store2) }, w=1100.0, h=720.0, theme=lg::ui_theme, fanout_limit=64)
+    t2.set_frame_period(1000.0 / 60.0)
     t2.draw()
     store2.apply_snapshot(ai_snap(false))
     t2.run_for(200.0)
@@ -2722,6 +2747,7 @@ test "Import cross-profile completion exits ARC_IMPORTING cleanly and last-sourc
     //    slot is released and exactly 1 `arcImportScan` is dispatched for B, landing `ARC_FOUND`.
     let (store3, reqs3) = ai_tracked_store(21735)
     let t3 = ui::Tester::tree(fn(root) { build_overlay_view(root, store3) }, w=1100.0, h=720.0, theme=lg::ui_theme, fanout_limit=64)
+    t3.set_frame_period(1000.0 / 60.0)
     t3.draw()
     store3.apply_snapshot(parse_snapshot_json("{\"activeProfileId\":\"A\",\"activeSpaceId\":\"sA\",\"isOffTheRecord\":false,\"darkMode\":false,\"spaces\":[{\"id\":\"sA\",\"name\":\"A\",\"profileId\":\"A\"},{\"id\":\"sB\",\"name\":\"B\",\"profileId\":\"B\"}],\"overlay\":{\"open\":true,\"seq\":1,\"intent\":\"settings\",\"scope\":\"import\",\"initialQuery\":\"\"}}"))
     t3.run_for(200.0)
