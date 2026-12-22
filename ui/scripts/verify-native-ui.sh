@@ -468,13 +468,24 @@ PY
   GPU_PID=$!
 
   # The two harnesses build beside the cdylibs (they only link libzan_invar_shell.dylib at run time).
-  clang -fobjc-arc -O2 -framework Cocoa \
-    -I"$ROOT/engine/overlay/chrome/browser/ui/zan" \
-    "$ROOT/ui/scripts/appkit_smoke.m" -o "$TMP_BIN" &
+  # Cache object compiles only; keep links uncached.
+  (
+    set -euo pipefail
+    cd "$ROOT"
+    python3 -B ui/scripts/cpp_host_harness.py --cas-compile -o "$SELF_DIR/appkit_smoke.o" -- \
+      clang -fobjc-arc -O2 -Iengine/overlay/chrome/browser/ui/zan \
+      -c ui/scripts/appkit_smoke.m -o "$SELF_DIR/appkit_smoke.o"
+    clang -fobjc-arc -O2 "$SELF_DIR/appkit_smoke.o" -framework Cocoa -o "$TMP_BIN"
+  ) &
   SMOKE_CC=$!
-  clang -fobjc-arc -O2 -framework Cocoa -framework QuartzCore \
-    -I"$ROOT/engine/overlay/chrome/browser/ui/zan" \
-    "$ROOT/ui/scripts/appkit_leak_gate.m" -o "$LEAK_BIN" &
+  (
+    set -euo pipefail
+    cd "$ROOT"
+    python3 -B ui/scripts/cpp_host_harness.py --cas-compile -o "$SELF_DIR/appkit_leak_gate.o" -- \
+      clang -fobjc-arc -O2 -Iengine/overlay/chrome/browser/ui/zan \
+      -c ui/scripts/appkit_leak_gate.m -o "$SELF_DIR/appkit_leak_gate.o"
+    clang -fobjc-arc -O2 "$SELF_DIR/appkit_leak_gate.o" -framework Cocoa -framework QuartzCore -o "$LEAK_BIN"
+  ) &
   LEAK_CC=$!
 
   # Keep Pion builds strictly serial so PION_CACHE_DIR has a single writer.
@@ -560,7 +571,10 @@ PY
   leak_gate_fails 2 'ZAN_LEAK_BOTH=1 cannot be combined with' ZAN_LEAK_BOTH=1 ZAN_LEAK_STRETCH=10
   leak_gate_fails 2 'ZAN_LEAK_BOTH=1 cannot be combined with' ZAN_LEAK_BOTH=1 ZAN_LEAK_LIMIT_KB=5
 
-  # Ensure libzan_invar_gpu.dylib build + export check + mac_gpu_test.sh succeeded before remote_test.sh uses it.
+  # remote_test.sh only needs libzan_invar_gpu.dylib for its final replay step; defer that replay until GPU_PID finishes.
+  ZAN_REMOTE_DEFER_GPU_DIR="$SELF_DIR/remote-gpu" ZAN_REMOTE_DEFER_PRESENT="$SELF_DIR/little_zan_present_test" bash "$ROOT/ui/scripts/remote_test.sh"
+
+  # Ensure libzan_invar_gpu.dylib build + export check + mac_gpu_test.sh succeeded before running the deferred remote GPU replay.
   GPU_RC=0
   wait "$GPU_PID" || GPU_RC=$?
   cat "$SELF_DIR/mac-gpu.out" 2>/dev/null || true
@@ -568,7 +582,13 @@ PY
     echo "ERROR: mac GPU build/test failed (exit $GPU_RC)" >&2
     exit "$GPU_RC"
   fi
-  ZAN_REMOTE_DEFER_PRESENT="$SELF_DIR/little_zan_present_test" bash "$ROOT/ui/scripts/remote_test.sh"
+  if [ ! -f "$SELF_DIR/remote-gpu/skipped" ]; then
+    if [ ! -x "$SELF_DIR/remote-gpu/host" ] || [ ! -x "$SELF_DIR/remote-gpu/gpu" ]; then
+      echo "ERROR: remote_test.sh did not stage deferred remote GPU replay binaries" >&2
+      exit 1
+    fi
+    "$SELF_DIR/remote-gpu/host" "$ROOT/ui/out/libzan_remote.dylib" "$SELF_DIR/remote-gpu/gpu" "$GPU"
+  fi
 
   SELF_FAILED=0
   for n in "${!SELF_CHECKS[@]}"; do

@@ -31,31 +31,63 @@ comm -12 "$tmp/names.classes" "$tmp/local.classes" >"$tmp/conflicts"
 test ! -s "$tmp/conflicts" || { cat "$tmp/conflicts"; exit 1; }
 echo "Remote: no Metal imports, selectors or duplicate Objective-C classes"
 host=ui/deps/invar/packages/host
+cas_cc="ui/scripts/cpp_host_harness.py"
 flags=(-fobjc-arc -Wall -Werror -Iengine/overlay -Iengine/overlay/chrome/browser/ui/zan)
 
-# All 7 harnesses are independent at compile time (dlopen $lib at run time), so compile them concurrently.
-clang "${flags[@]}" -I"$host/remote" ui/scripts/remote_host_test.m "$host/wire/iv_wire.c" \
-  -framework AppKit -framework Foundation -framework QuartzCore -o "$tmp/host" &
-cc_host=$!
-clang "${flags[@]}" -Iui/deps/invar/packages/host_remote/native ui/scripts/remote_invoke_test.m \
-  -Wl,-dead_strip -framework AppKit -framework Foundation -o "$tmp/invoke" &
-cc_invoke=$!
-clang "${flags[@]}" -Iui/deps/invar/packages/host_remote/native ui/scripts/remote_card_test.m \
-  -Wl,-dead_strip -framework AppKit -framework Foundation -o "$tmp/card" &
-cc_card=$!
-clang "${flags[@]}" ui/scripts/remote_reentry_test.m -framework AppKit -framework Foundation -o "$tmp/reentry" &
-cc_reentry=$!
-clang "${flags[@]}" ui/scripts/remote_little_zan_test.m -framework AppKit -framework Foundation -o "$tmp/bar" &
-cc_bar=$!
-clang++ -std=c++20 "${flags[@]}" ui/scripts/little_zan_present_test.mm \
-  -framework AppKit -framework Foundation -framework QuartzCore -o "$tmp/present" &
-cc_present=$!
-clang "${flags[@]}" ui/scripts/remote_gpu_test.m -framework Foundation -framework Metal -o "$tmp/gpu" &
-cc_gpu=$!
-
-for cc_pid in "$cc_host" "$cc_invoke" "$cc_card" "$cc_reentry" "$cc_bar" "$cc_present" "$cc_gpu"; do
-  wait "$cc_pid"
+# All 7 harnesses are independent at compile time (dlopen $lib at run time). Cache .o compiles only and keep links uncached.
+cc_pids=()
+python3 -B "$cas_cc" --cas-compile -o "$tmp/host.o" -- \
+  clang "${flags[@]}" -I"$host/remote" -c ui/scripts/remote_host_test.m -o "$tmp/host.o" &
+cc_pids+=("$!")
+python3 -B "$cas_cc" --cas-compile -o "$tmp/wire.o" -- \
+  clang "${flags[@]}" -I"$host/remote" -c "$host/wire/iv_wire.c" -o "$tmp/wire.o" &
+cc_pids+=("$!")
+python3 -B "$cas_cc" --cas-compile -o "$tmp/invoke.o" -- \
+  clang "${flags[@]}" -Iui/deps/invar/packages/host_remote/native -c ui/scripts/remote_invoke_test.m -o "$tmp/invoke.o" &
+cc_pids+=("$!")
+python3 -B "$cas_cc" --cas-compile -o "$tmp/card.o" -- \
+  clang "${flags[@]}" -Iui/deps/invar/packages/host_remote/native -c ui/scripts/remote_card_test.m -o "$tmp/card.o" &
+cc_pids+=("$!")
+python3 -B "$cas_cc" --cas-compile -o "$tmp/reentry.o" -- \
+  clang "${flags[@]}" -c ui/scripts/remote_reentry_test.m -o "$tmp/reentry.o" &
+cc_pids+=("$!")
+python3 -B "$cas_cc" --cas-compile -o "$tmp/bar.o" -- \
+  clang "${flags[@]}" -c ui/scripts/remote_little_zan_test.m -o "$tmp/bar.o" &
+cc_pids+=("$!")
+python3 -B "$cas_cc" --cas-compile -o "$tmp/present.o" -- \
+  clang++ -std=c++20 "${flags[@]}" -c ui/scripts/little_zan_present_test.mm -o "$tmp/present.o" &
+cc_pids+=("$!")
+python3 -B "$cas_cc" --cas-compile -o "$tmp/gpu.o" -- \
+  clang "${flags[@]}" -c ui/scripts/remote_gpu_test.m -o "$tmp/gpu.o" &
+cc_pids+=("$!")
+cc_rc=0
+for cc_pid in "${cc_pids[@]}"; do
+  wait "$cc_pid" || cc_rc=$?
 done
+test "$cc_rc" = 0
+
+ld_pids=()
+clang -fobjc-arc "$tmp/host.o" "$tmp/wire.o" \
+  -framework AppKit -framework Foundation -framework QuartzCore -o "$tmp/host" &
+ld_pids+=("$!")
+clang -fobjc-arc "$tmp/invoke.o" -Wl,-dead_strip -framework AppKit -framework Foundation -o "$tmp/invoke" &
+ld_pids+=("$!")
+clang -fobjc-arc "$tmp/card.o" -Wl,-dead_strip -framework AppKit -framework Foundation -o "$tmp/card" &
+ld_pids+=("$!")
+clang -fobjc-arc "$tmp/reentry.o" -framework AppKit -framework Foundation -o "$tmp/reentry" &
+ld_pids+=("$!")
+clang -fobjc-arc "$tmp/bar.o" -framework AppKit -framework Foundation -o "$tmp/bar" &
+ld_pids+=("$!")
+clang++ -std=c++20 -fobjc-arc "$tmp/present.o" \
+  -framework AppKit -framework Foundation -framework QuartzCore -o "$tmp/present" &
+ld_pids+=("$!")
+clang -fobjc-arc "$tmp/gpu.o" -framework Foundation -framework Metal -o "$tmp/gpu" &
+ld_pids+=("$!")
+ld_rc=0
+for ld_pid in "${ld_pids[@]}"; do
+  wait "$ld_pid" || ld_rc=$?
+done
+test "$ld_rc" = 0
 
 # Run standalone non-$lib/non-Metal unit harnesses concurrently beside the first $lib host test,
 # then print their outputs in original order before the Metal/GPU replay phase.
@@ -88,8 +120,21 @@ rc=0
 "$tmp/gpu" || rc=$?
 if [[ $rc == 77 && ${GITHUB_ACTIONS:-} == true ]]; then
   echo 'No Metal device, skipped remote GPU replay'
+  if [ -n "${ZAN_REMOTE_DEFER_GPU_DIR:-}" ]; then
+    mkdir -p "$ZAN_REMOTE_DEFER_GPU_DIR"
+    rm -f "$ZAN_REMOTE_DEFER_GPU_DIR/host" "$ZAN_REMOTE_DEFER_GPU_DIR/gpu"
+    : >"$ZAN_REMOTE_DEFER_GPU_DIR/skipped"
+  fi
   exit 0
 fi
 test "$rc" == 0
 "$tmp/bar" "$lib" sidebar
-"$tmp/host" "$lib" "$tmp/gpu" "$PWD/ui/out/libzan_invar_gpu.dylib"
+if [ -n "${ZAN_REMOTE_DEFER_GPU_DIR:-}" ]; then
+  mkdir -p "$ZAN_REMOTE_DEFER_GPU_DIR"
+  rm -f "$ZAN_REMOTE_DEFER_GPU_DIR/skipped"
+  cp "$tmp/host" "$ZAN_REMOTE_DEFER_GPU_DIR/host"
+  cp "$tmp/gpu" "$ZAN_REMOTE_DEFER_GPU_DIR/gpu"
+  chmod +x "$ZAN_REMOTE_DEFER_GPU_DIR/host" "$ZAN_REMOTE_DEFER_GPU_DIR/gpu"
+else
+  "$tmp/host" "$lib" "$tmp/gpu" "$PWD/ui/out/libzan_invar_gpu.dylib"
+fi

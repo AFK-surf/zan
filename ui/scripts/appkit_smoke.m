@@ -582,7 +582,15 @@ int main(int argc, const char **argv) {
     push(sidOv, ovCmdLArrow, (uint32_t)strlen(ovCmdLArrow));
     pump_until(^BOOL { return [[(id)vOv valueForKey:@"mirror"] isEqualToString:@"https://old.example"]; }, 5.0);
     [vOv insertText:@"Docs" replacementRange:NSMakeRange(NSNotFound, 0)];
-    pump_until(^BOOL { return [[(id)vOv valueForKey:@"mirror"] isEqualToString:@"Docs"]; }, 5.0);
+    if (!pump_until(^BOOL {
+          return [[(id)vOv valueForKey:@"mirror"] isEqualToString:@"Docs1.example/"] &&
+                 NSEqualRanges([vOv selectedRange], NSMakeRange(4, 10));
+        }, 5.0)) {
+      fprintf(stderr, "FAIL: Gate 10f — expected inline autocomplete Docs1.example/ with {4, 10} (mirror=%s sel=%s)\n",
+              [(NSString *)[(id)vOv valueForKey:@"mirror"] UTF8String] ?: "(null)",
+              NSStringFromRange([vOv selectedRange]).UTF8String);
+      return 29;
+    }
     [vOv keyDown:ovDown];
     pump(0.05);
     int navBeforeLArrow = g_nav_count;
@@ -603,7 +611,15 @@ int main(int argc, const char **argv) {
     push(sidOv, ovCmdTArrow, (uint32_t)strlen(ovCmdTArrow));
     pump_until(^BOOL { return [[(id)vOv valueForKey:@"mirror"] length] == 0; }, 5.0);
     [vOv insertText:@"Docs" replacementRange:NSMakeRange(NSNotFound, 0)];
-    pump_until(^BOOL { return [[(id)vOv valueForKey:@"mirror"] isEqualToString:@"Docs"]; }, 5.0);
+    if (!pump_until(^BOOL {
+          return [[(id)vOv valueForKey:@"mirror"] isEqualToString:@"Docs1.example/"] &&
+                 NSEqualRanges([vOv selectedRange], NSMakeRange(4, 10));
+        }, 5.0)) {
+      fprintf(stderr, "FAIL: Gate 10g — expected inline autocomplete Docs1.example/ with {4, 10} (mirror=%s sel=%s)\n",
+              [(NSString *)[(id)vOv valueForKey:@"mirror"] UTF8String] ?: "(null)",
+              NSStringFromRange([vOv selectedRange]).UTF8String);
+      return 30;
+    }
     [vOv keyDown:ovDown];
     pump(0.05);
     int ctBeforeTArrow = g_create_tab_count;
