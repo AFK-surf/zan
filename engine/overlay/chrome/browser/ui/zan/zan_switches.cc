@@ -42,6 +42,17 @@ bool IsWinTextureEmbedEnabled() {
 #endif
 }
 
+bool IsWinRemoteGpuExplicitlyEnabled() {
+  const auto* cmd = base::CommandLine::ForCurrentProcess();
+  return IsInvarUiEnabled() && cmd->HasSwitch(kZanWinRemoteGpuSwitch) &&
+         !cmd->HasSwitch(kDisableZanWinRemoteGpuSwitch);
+}
+
+bool IsWinRemoteGpuExplicitlyDisabled() {
+  const auto* cmd = base::CommandLine::ForCurrentProcess();
+  return cmd->HasSwitch(kDisableZanWinRemoteGpuSwitch);
+}
+
 bool IsWinTextureProbeEnabled() {
   const auto* cmd = base::CommandLine::ForCurrentProcess();
   return IsWinTextureEmbedEnabled() &&
@@ -70,6 +81,24 @@ base::FilePath GetInvarLibraryPath() {
 #else
   return exe_dir.AppendASCII("libzan_invar_shell.so");
 #endif
+}
+#endif
+
+#if BUILDFLAG(IS_WIN)
+base::FilePath GetRemoteLibraryPath() {
+  base::FilePath exe_dir;
+  if (!base::PathService::Get(base::DIR_EXE, &exe_dir)) {
+    return base::FilePath();
+  }
+  return exe_dir.AppendASCII("zan_remote.dll");
+}
+
+base::FilePath GetGpuReplayLibraryPath() {
+  base::FilePath exe_dir;
+  if (!base::PathService::Get(base::DIR_EXE, &exe_dir)) {
+    return base::FilePath();
+  }
+  return exe_dir.AppendASCII("zan_invar_gpu.dll");
 }
 #endif
 

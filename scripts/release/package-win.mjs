@@ -54,6 +54,10 @@ const invarLibPath = path.resolve(
   rootDir,
   readFlag("--invar-lib", process.env.ZAN_INVAR_LIB || "ui/out/zan_invar_shell.dll"),
 );
+const remoteLibArg = readFlag("--remote-lib", process.env.ZAN_REMOTE_LIB || "");
+const invarGpuLibArg = readFlag("--invar-gpu-lib", process.env.ZAN_INVAR_GPU_LIB || "");
+const remoteLibPath = path.resolve(rootDir, remoteLibArg || "ui/out/zan_remote.dll");
+const invarGpuLibPath = path.resolve(rootDir, invarGpuLibArg || "ui/out/zan_invar_gpu.dll");
 const chromiumDirArg = readFlag("--chromium-dir", process.env.ZAN_CHROMIUM_DIR || "");
 const engineVersionOverride = readFlag("--engine-version", process.env.ZAN_ENGINE_VERSION || "");
 const sfxUiArg = readFlag("--sfx-ui", process.env.ZAN_SFX_UI || "");
@@ -170,8 +174,21 @@ if (!skipBuild) {
     env.PION_SRC = path.join(rootDir, "ui/deps/pion");
   }
   run(pionc, ["build", "--no-main", "--emit-cdylib", invarLibPath, "ui/packages/zan_shell"], { cwd: rootDir, env });
+  const py = process.env.PYTHON || "python";
+  console.log(`Building Windows remote UI DLL (${remoteLibPath}) ...`);
+  run(py, [path.join(rootDir, "ui/scripts/build-win-remote.py"), "--out", remoteLibPath], { cwd: rootDir, env });
+  console.log(`Building Windows D3D11 replay DLL (${invarGpuLibPath}) ...`);
+  run(py, [path.join(rootDir, "ui/scripts/build-win-gpu.py"), "--out", invarGpuLibPath], { cwd: rootDir, env });
 }
 assertNativeInvarLib(invarLibPath, "win32");
+const includeRemoteDlls =
+  !skipBuild ||
+  Boolean(remoteLibArg || invarGpuLibArg) ||
+  (fs.existsSync(remoteLibPath) && fs.existsSync(invarGpuLibPath));
+if (includeRemoteDlls) {
+  assertNativeInvarLib(remoteLibPath, "win32");
+  assertNativeInvarLib(invarGpuLibPath, "win32");
+}
 
 if (!skipInstaller) {
   if (!fs.existsSync(sfxUiPath)) {
@@ -220,6 +237,10 @@ try {
   copyTree(chromeRoot, payloadDir);
   fs.rmSync(path.join(payloadDir, "zan-shell"), { recursive: true, force: true });
   fs.copyFileSync(invarLibPath, path.join(payloadDir, "zan_invar_shell.dll"));
+  if (includeRemoteDlls) {
+    fs.copyFileSync(remoteLibPath, path.join(payloadDir, "zan_remote.dll"));
+    fs.copyFileSync(invarGpuLibPath, path.join(payloadDir, "zan_invar_gpu.dll"));
+  }
   const versionMeta = buildZanVersionMetadata({
     version,
     engineVersion: resolvedEngineVersion,
