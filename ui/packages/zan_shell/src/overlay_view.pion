@@ -2790,8 +2790,9 @@ fn ov_omni_suggest_same(a : proto::OmniSuggestState, b : proto::OmniSuggestState
 }
 
 /// Mounts Zan's transparent overlay surface directly via vendored `shell_ui`
-/// Omnibox Palette, Tab Search, and Tahoe Settings panel.
-pub fn build_overlay_view(root : view::View, store : SidebarStore) -> Unit {
+/// Omnibox Palette, Tab Search, and Tahoe Settings panel. `page_in_canvas`: the page is drawn under it in the same canvas
+/// (an offscreen picture), not in the browser's own window behind this one.
+pub fn build_overlay_view(root : view::View, store : SidebarStore, page_in_canvas~ : Bool = false) -> Unit {
   let _ = root.fill().ground(view::Live::Is(0L))
   // (its window's Create a Space draft painted behind the theme editor, as on its sidebar)
   root.reacts(fn() { store.snapshot.get().window_id }, fn(w) { shell_ui::space_theme_window.set(w) }, at_start=true)
@@ -2800,13 +2801,16 @@ pub fn build_overlay_view(root : view::View, store : SidebarStore) -> Unit {
   let ex_empty = shell_ui::ExclusiveState::empty()
   let ex_omni = ex_empty.open(shell_ui::ExclusiveKind::OmniboxSuggest, tag="shell_omnibox")
   let ex_tabs = ex_empty.open(shell_ui::ExclusiveKind::TabSearch, tag="tab_search")
+  let ex_mru = ex_empty.open(shell_ui::ExclusiveKind::MruSwitcher, tag="mru_switcher")
   let exclusive_fn = fn() -> shell_ui::ExclusiveState {
     if !store.overlay_open.get() {
       return ex_empty
     }
     let intent = store.overlay_intent.get()
     let sc = store.overlay_scope.get()
-    if sc != "tabs" && (intent == "navigate" || intent == "newTab" || (intent == "command" && !zan_space_delete_on(store))) {
+    if intent == ZAN_MRU_SWITCHER_INTENT {
+      ex_mru
+    } else if sc != "tabs" && (intent == "navigate" || intent == "newTab" || (intent == "command" && !zan_space_delete_on(store))) {
       ex_omni
     } else if sc == "tabs" && intent != "settings" {
       ex_tabs
@@ -3142,9 +3146,10 @@ pub fn build_overlay_view(root : view::View, store : SidebarStore) -> Unit {
   zan_follow_private(root, store)
   zan_track_window_omnibox_surface(root, store)
   // Publish this window's live overlay visibility so any empty NTP surface in the same window hides its
-  // floating search card while the overlay is open and clears cleanly if this overlay surface detaches.
+  // floating search card while the overlay is open and clears cleanly if this overlay surface detaches. (The
+  // recent-tabs switcher stands over the page as it is, for a moment: nothing under it changes for it.)
   root.reacts(
-    fn() { (store.overlay_open.get(), store.snapshot.get().window_id) },
+    fn() { (store.overlay_open.get() && store.overlay_intent.get() != ZAN_MRU_SWITCHER_INTENT, store.snapshot.get().window_id) },
     fn(st : (Bool, String)) -> Unit {
       zan_set_surface_overlay_open(store.surface_id, st.1, st.0)
     },
@@ -3571,7 +3576,7 @@ pub fn build_overlay_view(root : view::View, store : SidebarStore) -> Unit {
     fn(triple : (Bool, Int, String)) -> Unit {
       let (open, _seq, _pid) = triple
       let intent = store.overlay_intent.untracked()
-      if !open || intent == "siteControls" || intent == "settings" || intent == "welcome" || intent == "spaceTheme" || intent == "spaceThemeDraft" || intent == "boost" {
+      if !open || !overlay_intent_types(intent) || intent == "siteControls" || intent == "welcome" || intent == "spaceTheme" || intent == "spaceThemeDraft" || intent == "boost" {
         return
       }
       signals::untracked(fn() -> Unit {
@@ -3652,6 +3657,23 @@ pub fn build_overlay_view(root : view::View, store : SidebarStore) -> Unit {
   build_boost_floating_overlay(root, store, model.dark, boost_escape_handler)
   // 10. First run's welcome page, and its opening (onboarding.pion).
   build_onboarding(root, store)
+  // 11. The recent-tabs switcher Ctrl+Tab holds up (`intent == "mruSwitcher"`): the choice moves here at once, the host
+  // told of it.
+  let (mru_material, mru_on_panel) = zan_mru_switcher_surface(store, model.dark, page_in_canvas)
+  shell_ui::build_mru_switcher(root, shell_ui::MruSwitcherProps::{
+    model,
+    open: fn() { exclusive_fn().active is shell_ui::ExclusiveKind::MruSwitcher },
+    state: fn() { store.mru_switcher.get() },
+    icon_scope: fn() { store.favicon_scope.get() },
+    material: mru_material,
+    on_panel: mru_on_panel,
+    on_commit: fn(tab_id : Int) -> Unit { (store.invoke)("mruSwitcherCommit", json_obj_int("tabId", tab_id)) },
+    on_select: fn(index : Int) -> Unit {
+      store.mru_switcher.set(shell_ui::MruSwitcherState::{ ..store.mru_switcher.untracked(), selected: index })
+      (store.invoke)("mruSwitcherSelect", json_obj_int("index", index))
+    },
+    on_cancel: fn() -> Unit { (store.invoke)("mruSwitcherCancel", "{}") },
+  })
   build_popup_menu(root, store)
 }
 

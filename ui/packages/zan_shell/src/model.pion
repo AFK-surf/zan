@@ -178,6 +178,14 @@ pub fn OverlayState::closed() -> OverlayState {
   }
 }
 
+/// The overlay intent the recent-tabs switcher (Ctrl+Tab) is opened with: its tabs come beside it (`mruSwitcher`).
+pub let ZAN_MRU_SWITCHER_INTENT : String = "mruSwitcher"
+
+/// Whether an overlay opened with `intent` takes the keyboard into one of the palettes' fields as it opens.
+fn overlay_intent_types(intent : String) -> Bool {
+  intent != "settings" && intent != ZAN_MRU_SWITCHER_INTENT
+}
+
 #derive(Eq)
 pub struct UpdateStatusState {
   pub state : String
@@ -346,6 +354,8 @@ pub struct SidebarSnapshot {
   ///| Extra DIPs the docked sidebar surface extends past the row area into the card seam (0 on older engines or flyout).
   pub trailing_seam_inset : Int
   pub overlay : OverlayState
+  ///| The recent-tabs switcher's tabs while `overlay` is open as it (else empty).
+  pub mru_switcher : shell_ui::MruSwitcherState
   pub omnibox_seq : Int
   pub omnibox_query : String
   pub omnibox_matches : Array[OmniMatchItem]
@@ -421,6 +431,7 @@ pub fn SidebarSnapshot::empty() -> SidebarSnapshot {
     leading_inset: 0,
     trailing_seam_inset: 0,
     overlay: OverlayState::closed(),
+    mru_switcher: shell_ui::MruSwitcherState::empty(),
     omnibox_seq: 0,
     omnibox_query: "",
     omnibox_matches: [],
@@ -656,9 +667,55 @@ fn sj_read_int64(j : SnapJson, fallback : Int64) -> Int64 {
   }
 }
 
-fn sj_parse_overlay(j : SnapJson) -> (OverlayState, Option[PopupMenuState]) {
+/// The recent-tabs switcher's tabs (`overlay.mruSwitcher`): one without an id is left out, one without a title named as
+/// its row is.
+fn sj_parse_mru_switcher(j : SnapJson) -> shell_ui::MruSwitcherState {
+  let items : Array[shell_ui::MruSwitcherItem] = []
+  let mut selected = 0
+  if !sj_begin_object(j) { return shell_ui::MruSwitcherState::empty() }
+  while sj_next_key(j) {
+    if sj_key_eq(j, "selectedIndex") { selected = sj_read_int(j, 0) }
+    else if sj_key_eq(j, "items") {
+      if sj_begin_array(j) {
+        while sj_next_elem(j) {
+          // (past the most it shows nothing is read, a long still least of all)
+          if items.length() >= shell_ui::MRU_SWITCHER_MAX { sj_skip(j) }
+          else if sj_begin_object(j) {
+            let mut tab_id = -1
+            let mut title = ""
+            let mut url = ""
+            let mut favicon_key = ""
+            let mut thumbnail_url = ""
+            let mut thumbnail_w = 0
+            let mut thumbnail_h = 0
+            while sj_next_key(j) {
+              if sj_key_eq(j, "tabId") { tab_id = sj_read_int(j, -1) }
+              else if sj_key_eq(j, "title") { title = sj_read_str(j, "") }
+              else if sj_key_eq(j, "url") { url = sj_read_str(j, "") }
+              else if sj_key_eq(j, "faviconKey") { favicon_key = sj_read_str(j, "") }
+              else if sj_key_eq(j, "thumbnailDataUrl") { thumbnail_url = sj_read_str(j, "") }
+              else if sj_key_eq(j, "thumbnailWidth") { thumbnail_w = sj_read_int(j, 0) }
+              else if sj_key_eq(j, "thumbnailHeight") { thumbnail_h = sj_read_int(j, 0) }
+              else { sj_skip(j) }
+            }
+            if tab_id >= 0 {
+              items.push(shell_ui::MruSwitcherItem::{
+                tab_id, title: tab_title_words(title, url), url, favicon_key, thumbnail_url, thumbnail_w, thumbnail_h,
+              })
+            }
+          }
+        }
+      }
+    }
+    else { sj_skip(j) }
+  }
+  shell_ui::MruSwitcherState::of(selected, items)
+}
+
+fn sj_parse_overlay(j : SnapJson) -> (OverlayState, Option[PopupMenuState], shell_ui::MruSwitcherState) {
   let mut popup = None
-  if !sj_begin_object(j) { return (OverlayState::closed(), None) }
+  let mut mru = shell_ui::MruSwitcherState::empty()
+  if !sj_begin_object(j) { return (OverlayState::closed(), None, mru) }
   let mut open = false
   let mut seq = 0
   let mut intent = "command"
@@ -671,11 +728,13 @@ fn sj_parse_overlay(j : SnapJson) -> (OverlayState, Option[PopupMenuState]) {
     else if sj_key_eq(j, "intent") { intent = sj_read_str(j, "command") }
     else if sj_key_eq(j, "scope") { ov_scope = sj_read_str(j, "all") }
     else if sj_key_eq(j, "popup") { popup = sj_popup_menu(j) }
+    else if sj_key_eq(j, "mruSwitcher") { mru = sj_parse_mru_switcher(j) }
     else if sj_key_eq(j, "initialQuery") { initial_query = sj_read_str(j, "") }
     else if sj_key_eq(j, "anchor") { anchor = sj_popup_rect(j) }
     else { sj_skip(j) }
   }
-  (OverlayState::{ open, seq, intent, ov_scope, initial_query, anchor }, popup)
+  if !open || intent != ZAN_MRU_SWITCHER_INTENT { mru = shell_ui::MruSwitcherState::empty() }
+  (OverlayState::{ open, seq, intent, ov_scope, initial_query, anchor }, popup, mru)
 }
 
 fn sj_read_double(j : SnapJson, fallback : Double) -> Double {
@@ -1191,6 +1250,8 @@ fn sj_parse_update_status(j : SnapJson) -> UpdateStatusState {
 /// Decoded top-level message pushed from the C++ host.
 pub enum SnapshotPacket {
   OverlayDelta(OverlayState)
+  /// The overlay opened as, or told anew of, the recent-tabs switcher.
+  MruSwitcherDelta(OverlayState, shell_ui::MruSwitcherState)
   PopupDelta(PopupMenuState)
   OmniboxDelta(Int, String, Array[OmniMatchItem])
   FullSnapshot(SidebarSnapshot)
@@ -1279,6 +1340,7 @@ pub fn parse_snapshot_packet(raw : String) -> SnapshotPacket {
   let mut leading_inset = 0
   let mut trailing_seam_inset = 0
   let mut overlay = OverlayState::closed()
+  let mut mru_switcher = shell_ui::MruSwitcherState::empty()
   let mut omnibox_seq = 0
   let mut omnibox_query = ""
   let mut omnibox_matches : Array[OmniMatchItem] = []
@@ -1359,8 +1421,9 @@ pub fn parse_snapshot_packet(raw : String) -> SnapshotPacket {
     else if sj_key_eq(j, "leadingInset") { leading_inset = sj_read_int(j, 0) }
     else if sj_key_eq(j, proto::SNAP_KEY_TRAILING_SEAM_INSET) { trailing_seam_inset = sj_read_int(j, 0) }
     else if sj_key_eq(j, "overlay") {
-      let (ov, menu) = sj_parse_overlay(j)
+      let (ov, menu, mru) = sj_parse_overlay(j)
       overlay = ov
+      mru_switcher = mru
       popup_surface = menu
     }
     else if sj_key_eq(j, "sidebarDismissSeq") { sidebar_dismiss_seq = sj_read_int(j, 0) }
@@ -1423,7 +1486,10 @@ pub fn parse_snapshot_packet(raw : String) -> SnapshotPacket {
     if is_ov_only { return SnapshotPacket::PopupDelta(menu) }
     overlay = OverlayState::closed()
   } else { popup_surface = None }
-  if is_ov_only { return SnapshotPacket::OverlayDelta(overlay) }
+  if is_ov_only {
+    return if overlay.open && overlay.intent == ZAN_MRU_SWITCHER_INTENT { SnapshotPacket::MruSwitcherDelta(overlay, mru_switcher) }
+      else { SnapshotPacket::OverlayDelta(overlay) }
+  }
   if is_off_the_record {
     let mut i = 0
     while i < extensions.length() {
@@ -1461,7 +1527,7 @@ pub fn parse_snapshot_packet(raw : String) -> SnapshotPacket {
     top_toolbar_visible, sidebar_expand_on_hover, little_zan_external_links, crash_reporting_enabled, window_close_tab_policy, auto_pip_enabled, split_active, sidebar_width, sidebar_presentation, sidebar_docking, sidebar_mode, sidebar_side, library_section,
     window_width, window_height, sidebar_origin_x, sidebar_origin_y,
     top_toolbar_preferred_visible: top_toolbar_preferred_visible.unwrap_or(top_toolbar_visible), top_toolbar_requires_own_window,
-    top_inset, leading_inset, trailing_seam_inset, overlay, omnibox_seq, omnibox_query, omnibox_matches,
+    top_inset, leading_inset, trailing_seam_inset, overlay, mru_switcher, omnibox_seq, omnibox_query, omnibox_matches,
     extensions, update_status, downloads, profiles, spaces, favorites, folders,
     archived_total_count: if has_archived_total { archived_total } else { archived_tabs.length() },
     archived_tabs, tabs, arc_card, arc_progress, shortcuts,
@@ -1488,13 +1554,17 @@ pub fn parse_snapshot_json(raw : String) -> SidebarSnapshot {
 
 /// Formats a concise display label for a tab row.
 pub fn tab_display_title(t : TabItem) -> String {
-  if t.title != "" {
-    return t.title
+  tab_title_words(t.title, t.url)
+}
+
+fn tab_title_words(title : String, url : String) -> String {
+  if title != "" {
+    return title
   }
-  if t.url == "" || t.url == "chrome://newtab/" || t.url == "about:blank" {
+  if url == "" || url == "chrome://newtab/" || url == "about:blank" {
     return "New Tab"
   }
-  t.url
+  url
 }
 
 /// Formats a short single-line chip label for a favorite item.
@@ -2039,6 +2109,9 @@ pub struct SidebarStore {
   // What the overlay was opened with (`initialQuery`), as its session began: the Space a host-asked Delete Space dialog is about.
   pub overlay_initial_query : signals::Ref[String]
   pub overlay_anchor : signals::Signal[PopupRect]
+  /// The recent-tabs switcher's tabs and choice while the overlay is open as it (else empty): the host's latest, the
+  /// choice moved ahead of its answer by the overlay's own keys.
+  pub mru_switcher : signals::Signal[shell_ui::MruSwitcherState]
   pub overlay_scope : signals::Signal[String]
   pub overlay_selected_index : signals::Signal[Int]
   pub omnibox_result_seq : signals::Signal[Int]
@@ -2057,6 +2130,11 @@ pub struct SidebarStore {
   pub update_action_notice : signals::Signal[String]
   pub downloads : signals::Signal[DownloadsState]
   pub last_overlay_seq : signals::Ref[Int]
+  ///| Whether the host lays the system's glass under the recent-tabs switcher (macOS), by its last answer: false till it
+  ///| first says so, so one that cannot leaves the switcher solid. Kept from one opening to the next.
+  pub mru_glass_backed : signals::Signal[Bool]
+  ///| The opening the `overlayGlassRegion` being sent lays glass for (0 one that lets go of it), for `track_invoke`.
+  pub mru_glass_asking : signals::Ref[Int]
   pub overlay_profile_id : signals::Ref[String]
   pub overlay_query_field : ui::Field
   pub tab_search_field : ui::Field
@@ -2444,6 +2522,7 @@ pub fn SidebarStore::new(
     overlay_intent: signals::signal("command"),
     overlay_initial_query: signals::ref_new(""),
     overlay_anchor: signals::signal(PopupRect::empty()),
+    mru_switcher: signals::signal(shell_ui::MruSwitcherState::empty()),
     overlay_scope: signals::signal("all"),
     overlay_selected_index: signals::signal(0),
     omnibox_result_seq: signals::signal(0),
@@ -2462,6 +2541,8 @@ pub fn SidebarStore::new(
     update_action_notice: signals::signal(""),
     downloads: signals::signal(DownloadsState::empty()),
     last_overlay_seq: signals::ref_new(-1),
+    mru_glass_backed: signals::signal(false),
+    mru_glass_asking: signals::ref_new(0),
     overlay_profile_id: signals::ref_new(""),
     overlay_query_field: ui::Field::new(),
     tab_search_field: ui::Field::new(),
@@ -2704,7 +2785,7 @@ pub fn SidebarStore::folder_tabs_signal(self : SidebarStore, fid : String) -> si
 }
 
 pub fn SidebarStore::track_invoke(self : SidebarStore, req_id : Int64, method : String) -> Unit {
-  let sp_epoch = if method == "createSpace" && self.new_space_in_flight.v { self.new_space_epoch.v } else if method == "createSpace" && self.lib_space_create.busy.untracked() { 0 - self.lib_space_create.epoch.v } else if method == "updateSpace" { self.space_edit.epoch.v } else if method == "popupClose" && self.popup.closing.v is Some(old) { old.epoch } else if method.starts_with("popup") { self.popup.epoch.v } else if method == "tabDragUpdate" { self.external_drag_epoch.v } else if method == "getBoostCss" { self.boost_css_epoch.v } else if method == "searchBoostCss" { self.boost_css_search_epoch.v } else if method.starts_with("arcImport") || method == "setDefaultBrowser" { self.arc_import_req_seq.v } else if site_info_epoch_of(self, method) >= 0 { site_info_epoch_of(self, method) } else { 0 }
+  let sp_epoch = if method == "createSpace" && self.new_space_in_flight.v { self.new_space_epoch.v } else if method == "createSpace" && self.lib_space_create.busy.untracked() { 0 - self.lib_space_create.epoch.v } else if method == "updateSpace" { self.space_edit.epoch.v } else if method == "popupClose" && self.popup.closing.v is Some(old) { old.epoch } else if method.starts_with("popup") { self.popup.epoch.v } else if method == "tabDragUpdate" { self.external_drag_epoch.v } else if method == "overlayGlassRegion" { self.mru_glass_asking.v } else if method == "getBoostCss" { self.boost_css_epoch.v } else if method == "searchBoostCss" { self.boost_css_search_epoch.v } else if method.starts_with("arcImport") || method == "setDefaultBrowser" { self.arc_import_req_seq.v } else if site_info_epoch_of(self, method) >= 0 { site_info_epoch_of(self, method) } else { 0 }
   self.pending_invokes[req_id] = (method, self.active_profile_id.get(), self.last_overlay_seq.v, sp_epoch)
   if self.split_ahead_calling.v {
     self.split_ahead_req.v = req_id
@@ -2821,6 +2902,14 @@ pub fn SidebarStore::handle_invoke_reply(
   }
   if method.starts_with("popup") {
     self.popup_reply(method, origin_space_epoch, ok, payload_json)
+    return
+  }
+  if method == "overlayGlassRegion" {
+    // (only what the switcher that is up now asked for says what it stands on; a host without it answers an error,
+    // which is no news to anyone)
+    if origin_space_epoch > 0 && origin_space_epoch == self.overlay_seq.untracked() && self.overlay_open.untracked() && self.overlay_intent.untracked() == "mruSwitcher" {
+      self.mru_glass_backed.set(ok && payload_json == "true")
+    }
     return
   }
   if method == "getBoostCss" {
@@ -3224,7 +3313,11 @@ fn SidebarStore::superseded_overlay_close(self : SidebarStore, ov : OverlayState
   self.overlay_open.untracked() && ov.seq < self.last_overlay_seq.v
 }
 
-pub fn SidebarStore::apply_overlay_only(self : SidebarStore, ov : OverlayState) -> Unit {
+pub fn SidebarStore::apply_overlay_only(
+  self : SidebarStore,
+  ov : OverlayState,
+  mru~ : shell_ui::MruSwitcherState = shell_ui::MruSwitcherState::empty(),
+) -> Unit {
   if self.superseded_overlay_close(ov) { return }
   signals::batch(fn() -> Unit {
     self.set_popup_surface(None)
@@ -3235,6 +3328,8 @@ pub fn SidebarStore::apply_overlay_only(self : SidebarStore, ov : OverlayState) 
       zan_discard_surface_ime(self.surface_id)
     }
     self.overlay_open.set(ov.open)
+    // (told again within one opening too: the choice moves and stills come in under the same seq)
+    self.mru_switcher.set(mru)
     if ov.open && (!was_open || ov.seq != self.last_overlay_seq.v) {
       self.last_overlay_seq.v = ov.seq
       self.overlay_profile_id.v = active_pid
@@ -3271,7 +3366,7 @@ pub fn SidebarStore::apply_overlay_only(self : SidebarStore, ov : OverlayState) 
         self.omnibox_matches.set([])
       }
       self.overlay_seq.set(ov.seq)
-      if ov.intent != "settings" {
+      if overlay_intent_types(ov.intent) {
         let target_field = self.active_overlay_field()
         target_field.focus()
         if ov.initial_query != "" {
@@ -4157,6 +4252,7 @@ fn SidebarStore::apply_snapshot_inner(self : SidebarStore, snap : SidebarSnapsho
     zan_discard_surface_ime(self.surface_id)
   }
   self.overlay_open.set(snap.overlay.open)
+  self.mru_switcher.set(snap.mru_switcher)
   if snap.overlay.open && (!was_open || snap.overlay.seq != self.last_overlay_seq.v) {
     self.last_overlay_seq.v = snap.overlay.seq
     self.overlay_profile_id.v = snap.active_profile_id
@@ -4177,7 +4273,7 @@ fn SidebarStore::apply_snapshot_inner(self : SidebarStore, snap : SidebarSnapsho
     zan_space_edit_drop(self, "settings")
     reset_field_clean(self.rename_profile_field, "")
     self.overlay_seq.set(snap.overlay.seq)
-    if snap.overlay.intent != "settings" {
+    if overlay_intent_types(snap.overlay.intent) {
       let target_field = self.active_overlay_field()
       target_field.focus()
       if snap.overlay.initial_query != "" {

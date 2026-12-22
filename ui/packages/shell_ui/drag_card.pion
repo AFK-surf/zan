@@ -19,6 +19,7 @@
 import "codec"
 import "lg"
 import "motion"
+import "pixels"
 import "proto"
 import "signals"
 import "ui"
@@ -253,8 +254,9 @@ pub fn drag_card_target_edge(s : DragCardState) -> (Double, Int64) {
 }
 
 ///| The JPEG of a still the host sent, when it is one: a `data:image/jpeg;base64,` URL no longer than the host makes,
-///| standard base64 that decodes to a JPEG (FF D8 FF), of a size the host sends (0 < w <= 420, 0 < h <= 280). None for
-///| anything else (no still, a broken or foreign one): the card then stays icon and title.
+///| standard base64 that decodes to a JPEG (FF D8 FF), of a size the host sends (0 < w <= 420, 0 < h <= 280) that is
+///| the size its own header gives (the host says the size of the very bitmap it encoded). None for anything else (no
+///| still, a broken or foreign one): the card then stays icon and title.
 pub fn drag_card_thumbnail_bytes(url : String, w : Int, h : Int) -> Option[Bytes] {
   if w <= 0 || h <= 0 || w > DRAG_CARD_THUMB_MAX_W || h > DRAG_CARD_THUMB_MAX_H {
     return None
@@ -264,7 +266,8 @@ pub fn drag_card_thumbnail_bytes(url : String, w : Int, h : Int) -> Option[Bytes
     return None
   }
   match codec::from_base64_exact(url.slice(n, url.length())) {
-    Some(b) if b.length() >= 4 && b[0] == 0xFF.to_byte() && b[1] == 0xD8.to_byte() && b[2] == 0xFF.to_byte() => Some(b)
+    Some(b) if b.length() >= 4 && b[0] == 0xFF.to_byte() && b[1] == 0xD8.to_byte() && b[2] == 0xFF.to_byte() =>
+      if pixels::image_size(b) == Some((w, h)) { Some(b) } else { None }
     _ => None
   }
 }

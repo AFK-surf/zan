@@ -1361,8 +1361,14 @@ pub fn shell_popover_rim(
 pub fn shell_float_shadow(dark : Bool, room~ : Double = 100.0, deep~ : Bool = false) -> (Double, Double, Int64) {
   let target_sigma = if deep { SP_32 } else { SP_12 }
   let target_dy = if deep { SP_12 } else { SP_4 }
-  let t = dmath::clamp((room - 0.5) / (2.5 * target_sigma + target_dy), 0.0, 1.0)
   let base_alpha = if deep { if dark { 0x99 } else { 0x2E } } else if dark { 0x8C } else { 0x26 }
+  shell_shadow_in_room(target_sigma, target_dy, base_alpha, room)
+}
+
+///| The black shadow `(target_sigma, target_dy, base_alpha)` held to `room` points clear of every edge: whole where it
+///| fits, else its reach, its drop and its ink scaled down together.
+pub fn shell_shadow_in_room(target_sigma : Double, target_dy : Double, base_alpha : Int, room : Double) -> (Double, Double, Int64) {
+  let t = dmath::clamp((room - 0.5) / (2.5 * target_sigma + target_dy), 0.0, 1.0)
   let a = if t >= 0.999 {
     base_alpha
   } else {

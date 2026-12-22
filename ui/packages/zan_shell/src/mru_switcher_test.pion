@@ -1,0 +1,623 @@
+// The recent-tabs switcher (shell_ui's mru_switcher.pion) on the mock host: the window's overlay, opened as
+// `mruSwitcher` with up to five tabs, shows them side by side in the middle of the window; the keys, a press on a card
+// and one outside tell the host, a pointer resting on a card never moves the choice.
+
+import "lg"
+import "shell_ui"
+import "signals"
+import "ui"
+import "view"
+
+/// A 24 x 16 px JPEG.
+let MRX_JPEG : String = "/9j/4AAQSkZJRgABAgAAAQABAAD//gAPTGF2YzYzLjEuMTAyAP/bAEMACBAQExATFhYWFhYWGhgaGxsbGhoaGhsbGx0dHSIiIh0dHRsbHR0gICIiJSYlIyMiIyYmKCgoMDAuLjg4OkVFU//EAFsAAQEBAAAAAAAAAAAAAAAAAAAGBwEBAQAAAAAAAAAAAAAAAAAAAAUQAAIDAQEAAAAAAAAAAAAAAAADAhXSUpERAAEEAwEAAAAAAAAAAAAAAACiAhQEUtLRU//AABEIABAAGAMBIgACEQADEQD/2gAMAwEAAhEDEQA/ANIqkdN9jkVSOm+xyUwJ8Kvgp3SlOs+iW6kzVI6b7HIqkdN9jkpgIVfBTuidZ9Et1P/Z"
+
+let MRX_TITLES : Array[String] = ["Weekly Notes", "Design Review", "Release Checklist and Rollout Plan", "Inbox", "Travel Ideas"]
+
+let MRX_STILL : String = "data:image/jpeg;base64," + MRX_JPEG
+
+/// Another page's still, 48 x 32 px.
+let MRX_OTHER : String = "data:image/jpeg;base64,/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAA0JCgsKCA0LCgsODg0PEyAVExISEyccHhcgLikxMC4pLSwzOko+MzZGNywtQFdBRkxOUlNSMj5aYVpQYEpRUk//2wBDAQ4ODhMREyYVFSZPNS01T09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT0//wAARCAAgADADASIAAhEBAxEB/8QAFwABAQEBAAAAAAAAAAAAAAAABwAEBv/EACEQAAIBAwQDAQAAAAAAAAAAAAACAQQFFRFUk9E1c7JR/8QAFwEBAQEBAAAAAAAAAAAAAAAABAMABf/EACgRAAEEAAMGBwAAAAAAAAAAAAEAAwQRAhIUExUxYqHhISJBUVJhwf/aAAwDAQACEQMRAD8A5MiFctNm6XL5bu/WuCiwxtb8apFBCuQDffJ17JGh5uiKCFcM7t5et97/AFI2FP1WIjLVffZQfj7IA3ayCuFBrylx39VzN2afCxSstGqv8Wjvhq7HFJhBnlLjv6rmbsspcd/VczdnO3K58gk63D7JMDO7eXrfe/1JZS47+q5m7Mrszuzu0szTrLTOszP6PgwcUbESTdo774dAAC//2Q=="
+
+fn mrx_item(i : Int, thumb~ : String = MRX_STILL, tw~ : Int = 24, th~ : Int = 16) -> String {
+  "{\"tabId\":\{40 + i},\"title\":\"\{MRX_TITLES[i % 5]}\",\"url\":\"https://site\{i}.example.com/page\",\"faviconKey\":\"\{if i % 2 == 0 { "site\{i}.example.com" } else { "" }}\"," +
+  "\"thumbnailDataUrl\":\"\{thumb}\",\"thumbnailWidth\":\{tw},\"thumbnailHeight\":\{th}}"
+}
+
+fn mrx_items(n : Int) -> String {
+  let out : Array[String] = []
+  for i in 0..<n { out.push(mrx_item(i)) }
+  out.join(",")
+}
+
+fn mrx_overlay(items : String, selected~ : Int = 1, seq~ : Int = 1) -> String {
+  "\"overlay\":{\"open\":true,\"seq\":\{seq},\"intent\":\"mruSwitcher\",\"mruSwitcher\":{\"selectedIndex\":\{selected},\"items\":[" + items + "]}}"
+}
+
+/// What the host pushes, by the way entry.pion takes it.
+fn mrx_push(store : SidebarStore, overlay : String) -> Unit {
+  match parse_snapshot_packet("{\"overlayOnly\":true," + overlay + "}") {
+    SnapshotPacket::MruSwitcherDelta(ov, mru) => store.apply_overlay_only(ov, mru=mru)
+    SnapshotPacket::OverlayDelta(ov) => store.apply_overlay_only(ov)
+    _ => panic("overlay delta parse")
+  }
+}
+
+let MRX_CLOSED : String = "\"overlay\":{\"open\":false,\"seq\":1,\"intent\":\"mruSwitcher\"}"
+
+fn mrx_shut(calls : Array[String], w~ : Double = 1280.0, h~ : Double = 800.0, dark~ : Bool = false, decodes~ : Bool = true, platform~ : Int = 0, canvas~ : Bool = false) -> (SidebarStore, ui::Tester) {
+  // (each call tracked as entry.pion's invoke_host does, so what the host answers goes the way it really does)
+  let itself : signals::Ref[Option[SidebarStore]] = signals::ref_new(None)
+  let req = signals::ref_new(0L)
+  let store = SidebarStore::new(5911, fn(m : String, p : String) {
+    req.v += 1L
+    if itself.v is Some(s) { s.track_invoke(req.v, m) }
+    calls.push(m + ":" + p)
+  }, fn(_, _, _, _) { () })
+  itself.v = Some(store)
+  store.apply_snapshot(parse_snapshot_json("{\"windowId\":\"w-mru\",\"sidebarWidth\":240,\"darkMode\":\{dark},\"activeProfileId\":\"Default\",\"activeSpaceId\":\"s0\",\"spaces\":[{\"id\":\"s0\",\"name\":\"Work\",\"profileId\":\"Default\"}]}"))
+  let t = ui::Tester::tree(fn(root) {
+    build_overlay_view(root, store, page_in_canvas=canvas)
+    // (the store held by its own call no longer than the window)
+    root.owns(fn() { itself.v = None }) |> ignore
+  }, w=w, h=h, theme=lg::ui_theme, fanout_limit=64, finish=decodes, platform=platform)
+  t.draw()
+  calls.clear()
+  (store, t)
+}
+
+fn mrx_open(calls : Array[String], n : Int, w~ : Double = 1280.0, h~ : Double = 800.0, dark~ : Bool = false, decodes~ : Bool = true, platform~ : Int = 0, canvas~ : Bool = false) -> (SidebarStore, ui::Tester) {
+  let (store, t) = mrx_shut(calls, w=w, h=h, dark=dark, decodes=decodes, platform=platform, canvas=canvas)
+  mrx_push(store, mrx_overlay(mrx_items(n), selected=if n > 1 { 1 } else { 0 }))
+  t.draw()
+  (store, t)
+}
+
+/// The calls for glass the host has not answered yet, oldest first.
+fn mrx_glass_asks(store : SidebarStore) -> Array[Int64] {
+  let out : Array[Int64] = []
+  // (ids counted up from 1 by mrx_shut)
+  for i in 1..<400 {
+    let id = i.to_int64()
+    if store.pending_invokes.get(id) is Some(call) && call.0 == "overlayGlassRegion" { out.push(id) }
+  }
+  out
+}
+
+/// The host's answer to every one of them.
+fn mrx_glass_answer(store : SidebarStore, ok : Bool, payload : String) -> Unit {
+  for id in mrx_glass_asks(store) { store.handle_invoke_reply(id, ok, payload) }
+}
+
+/// The tray's own ground in the last frame, five tabs wide.
+fn mrx_ground(t : ui::Tester) -> Int64 {
+  for d in t.drawn() { if d.radius == 20.0 && d.w == 828.0 && d.ground != 0L { return d.ground } }
+  0L
+}
+
+fn mrx_card(t : ui::Tester, i : Int) -> (Double, Double, Double, Double) {
+  t.get(view::Role::Button, label=MRX_TITLES[i]).rect
+}
+
+/// The places of the cards said to be the chosen one.
+fn mrx_chosen(t : ui::Tester) -> String {
+  let out : Array[String] = []
+  for i in 0..<5 {
+    if t.query(view::Role::Button, label=MRX_TITLES[i]) is Some(c) && c.selected == Some(true) { out.push("\{i}") }
+  }
+  out.join(",")
+}
+
+/// The stills drawn in the last frame, by their image keys.
+fn mrx_stills(t : ui::Tester) -> Array[String] {
+  let out : Array[String] = []
+  for d in t.drawn() { if d.image is Some((k, _, _)) && k.starts_with("mem:mru-thumb:") { out.push(k) } }
+  out
+}
+
+/// The site's icon standing in for the `i`th card's still, by where it is drawn in the card; None where there is none.
+fn mrx_plain(t : ui::Tester, i : Int) -> Option[(Double, Double, Double, Double)] {
+  let c = mrx_card(t, i)
+  let size = shell_ui::MRU_SWITCHER_PLAIN_ICON
+  for r in t.drawn_rects() {
+    if r.2 == size && r.3 == size && r.0 >= c.0 && r.0 + r.2 <= c.0 + c.2 && r.1 >= c.1 && r.1 + r.3 <= c.1 + c.3 { return Some((r.0 - c.0, r.1 - c.1, r.2, r.3)) }
+  }
+  None
+}
+
+/// The places of the cards there are, in the order they stand in.
+fn mrx_there(t : ui::Tester) -> String {
+  let out : Array[String] = []
+  for i in 0..<5 { if t.query(view::Role::Button, label=MRX_TITLES[i]) is Some(_) { out.push("\{i}") } }
+  out.join(",")
+}
+
+fn mrx_plains(t : ui::Tester, n : Int) -> String {
+  let out : Array[String] = []
+  for i in 0..<n { if mrx_plain(t, i) is Some(_) { out.push("\{i}") } }
+  out.join(",")
+}
+
+/// Those of the cards there are whose still the site's icon stands in for.
+fn mrx_plains_there(t : ui::Tester) -> String {
+  let out : Array[String] = []
+  for i in 0..<5 { if t.query(view::Role::Button, label=MRX_TITLES[i]) is Some(_) && mrx_plain(t, i) is Some(_) { out.push("\{i}") } }
+  out.join(",")
+}
+
+/// The host's word on every decode it was asked for (`ok` false: it cannot be decoded).
+fn mrx_decoded(t : ui::Tester, ok : Bool) -> Unit {
+  for p in t.pending() { if p.0 == 1 { t.finish(1, p.1, ok=ok) } }
+  t.draw()
+}
+
+test "mru switcher: in the middle of the window on its first frame at 1, 3 and 5 tabs, as many whole cards of one size as fit down to 360, its shadow whole too, in every material and both appearances" {
+  with_zan_test_globals(fn() {
+    // (what lies under the tray: nothing that blurs the page, macOS's glass, the page itself in the same canvas)
+    for made in [(0, false, "solid"), (1, false, "system glass"), (0, true, "painted")] {
+      for dark in [false, true] {
+        for size in [(1280.0, 800.0), (801.0, 601.0), (640.0, 500.0), (480.0, 400.0), (360.0, 400.0)] {
+          let (w, h) = size
+          for n in [1, 3, 5] {
+            let label = "mru \{made.2} \{n} at \{w} dark=\{dark}"
+            let calls : Array[String] = []
+            let (store, t) = mrx_open(calls, n, w=w, h=h, dark=dark, platform=made.0, canvas=made.1)
+            mrx_glass_answer(store, true, "true")
+            let most = if w == 1280.0 { 5 } else if w == 801.0 { 4 } else if w == 640.0 { 3 } else if w == 480.0 { 2 } else { 1 }
+            let shown = if n < most { n } else { most }
+            // (the second chosen, in the middle of those there are, or the only one there)
+            let first = if shown == 1 && n > 1 { 1 } else { 0 }
+            let (dx, dy, dw, dh) = t.get(view::Role::Dialog, label="Recent Tabs").rect
+            debug_assert(shell_ui::mru_switcher_visible(n, w) == shown && (dx, dy) == shell_ui::mru_switcher_place(dw, w, h) && dx == dx.floor() && dy == dy.floor(), label + ": on whole points, \{dx},\{dy}")
+            debug_assert(dw == 8.0 + shown.to_double() * 164.0 && dh == 154.0 && (dx + dw / 2.0 - w / 2.0).abs() < 0.6 && (dy + dh / 2.0 - h / 2.0).abs() < 0.6, label + ": centered, \{dx},\{dy} \{dw}x\{dh}")
+            debug_assert(dx >= 24.0 && dx + dw <= w - 23.5, label + ": 24pt kept either side")
+            t.draw()
+            for i in 0..<n {
+              let there = i >= first && i < first + shown
+              debug_assert((t.query(view::Role::Button, label=MRX_TITLES[i]) is Some(_)) == there && (t.find(MRX_TITLES[i]) is Some(_)) == there, label + ": card \{i} there with its title, or not at all")
+              if there {
+                let c = mrx_card(t, i)
+                debug_assert(c == (dx + 8.0 + (i - first).to_double() * 164.0, dy + 8.0, 156.0, 138.0), label + ": card \{i} \{c.0},\{c.1} \{c.2}x\{c.3}")
+                let mut still = false
+                for d in t.drawn() { if d.image is Some((k, _, _)) && k.starts_with("mem:mru-thumb:") && d.x == c.0 + 4.0 && d.y == c.1 + 4.0 && d.w == 148.0 && d.h == 98.0 { still = true } }
+                debug_assert(still && mrx_plain(t, i) is None, label + ": card \{i}'s still, 148 x 98, no icon in its place")
+              }
+            }
+            debug_assert(mrx_stills(t).length() == shown, label + ": \{mrx_stills(t).length()} stills")
+            debug_assert(mrx_chosen(t) == (if n > 1 { "1" } else { "0" }), label + ": chosen " + mrx_chosen(t))
+            for d in t.drawn() { if d.words != "" { debug_assert(d.x >= dx && d.x + d.w <= dx + dw + 0.01, label + ": inside the panel: " + d.words) } }
+            debug_assert(t.contrast_faults().length() == 0, label + ": contrast " + t.contrast_faults().join("; "))
+            debug_assert(t.fanout_faults().length() == 0, label + ": " + t.fanout_faults().join("; "))
+            t.assert_shadow_clip(sigma=2.5, include_viewport=true, label=label)
+            // (one pane of glass at the most, and only where the page is under it in the canvas)
+            debug_assert(lg::count_liquid_glass(t) == (if made.1 { 1 } else { 0 }), label + ": \{lg::count_liquid_glass(t)} panes")
+            lg::assert_no_nested_glass(t, label=label)
+            lg::assert_apple_ui(t, label=label, allow_large_overlay=true)
+            t.dispose()
+          }
+        }
+      }
+    }
+  })
+}
+
+test "mru switcher: every title reads at 4.5:1 over any page, blurred or not, and the chosen card is told from the tray" {
+  for dark in [false, true] {
+    for made in [shell_ui::MruSwitcherMaterial::Solid, shell_ui::MruSwitcherMaterial::SystemGlass, shell_ui::MruSwitcherMaterial::Acrylic, shell_ui::MruSwitcherMaterial::Painted] {
+      for page in [0x000000FFL, 0xFFFFFFFFL, 0x7F7F7FFFL, 0x0A84FFFFL, 0xFF453AFFL, 0x30D158FFL, 0xFFD60AFFL] {
+        // (Liquid Glass's own half tint under the wash)
+        let under = if made == shell_ui::MruSwitcherMaterial::Painted { lg::over(page, if dark { 0x20202080L } else { 0xFDFCFD80L }) } else { page }
+        let tray = lg::over(under, shell_ui::mru_switcher_wash(made, dark))
+        let chosen = lg::over(tray, shell_ui::mru_switcher_chosen(dark))
+        let (at_rest, lit) = (ui::contrast_ratio(shell_ui::mru_switcher_ink(dark, false), tray), ui::contrast_ratio(shell_ui::mru_switcher_ink(dark, true), chosen))
+        debug_assert(at_rest >= 4.5 && lit >= 4.5, "dark=\{dark} page=\{page}: \{at_rest} at rest, \{lit} chosen")
+      }
+    }
+  }
+}
+
+test "mru switcher on macOS: the system's glass is laid under the tray as it stands, follows the window and the appearance, and is let go of with it" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let region = fn() -> String {
+      let out : Array[String] = []
+      for c in calls { if c.starts_with("overlayGlassRegion:") { out.push(c.slice(19, c.length())) } }
+      calls.clear()
+      out.join(" ")
+    }
+    let (store, t) = mrx_open(calls, 5, platform=1)
+    let at = region()
+    debug_assert(at == "{\"seq\":1,\"x\":226,\"y\":323,\"w\":828,\"h\":154,\"r\":20,\"dark\":false,\"a\":100}", "under the tray: " + at)
+    // The choice moved, a still come in: nothing new to lay.
+    mrx_push(store, mrx_overlay(mrx_items(5), selected=3))
+    t.run_for(300.0)
+    let still = region()
+    debug_assert(still == "", "told once: " + still)
+    mrx_push(store, mrx_overlay(mrx_items(3)))
+    t.draw()
+    let three = region()
+    debug_assert(three == "{\"seq\":1,\"x\":390,\"y\":323,\"w\":500,\"h\":154,\"r\":20,\"dark\":false,\"a\":100}", "three tabs: " + three)
+    t.resize(901.0, 701.0)
+    t.draw()
+    let sized = region()
+    debug_assert(sized == "{\"seq\":1,\"x\":201,\"y\":274,\"w\":500,\"h\":154,\"r\":20,\"dark\":false,\"a\":100}", "the window resized: " + sized)
+    // Opened anew while it stands: laid again for that opening, the host having let go of the one before.
+    mrx_push(store, mrx_overlay(mrx_items(3), seq=2))
+    t.draw()
+    let again = region()
+    debug_assert(again == "{\"seq\":2,\"x\":201,\"y\":274,\"w\":500,\"h\":154,\"r\":20,\"dark\":false,\"a\":100}", "opened anew: " + again)
+    // Another overlay in its place: let go of as the opening it was laid for, which the host, on the next by then, no
+    // longer takes (`seq == overlay_open_seq_`, it let go of the glass itself): never the other's own glass.
+    mrx_push(store, "\"overlay\":{\"open\":true,\"seq\":3,\"intent\":\"navigate\"}")
+    t.draw()
+    let taken = region()
+    debug_assert(taken == "{\"seq\":2,\"x\":0,\"y\":0,\"w\":0,\"h\":0,\"r\":20,\"dark\":false,\"a\":100}", "another in its place: " + taken)
+    debug_assert(!taken.contains("\"seq\":\{store.overlay_seq.untracked()},"), "not for the one in its place")
+    mrx_push(store, mrx_overlay(mrx_items(3), seq=4))
+    t.draw()
+    let back = region()
+    debug_assert(back.starts_with("{\"seq\":4,\"x\":201,"), "back: " + back)
+    mrx_push(store, "\"overlay\":{\"open\":false,\"seq\":4,\"intent\":\"mruSwitcher\"}")
+    t.draw()
+    let gone = "{\"seq\":1,\"x\":0,\"y\":0,\"w\":0,\"h\":0,\"r\":20,\"dark\":false,\"a\":100}"
+    let shut = region()
+    debug_assert(shut == gone.replace("\"seq\":1,", "\"seq\":4,"), "closed: " + shut)
+    mrx_push(store, "\"overlay\":{\"open\":true,\"seq\":5,\"intent\":\"navigate\"}")
+    t.run_for(300.0)
+    let other = region()
+    debug_assert(other == "", "no other overlay asks for it: " + other)
+    t.dispose()
+    let (_, d) = mrx_open(calls, 1, platform=1, dark=true)
+    let dark = region()
+    debug_assert(dark.contains("\"dark\":true,"), "dark: " + dark)
+    d.dispose()
+    let left = region()
+    debug_assert(left == gone, "its window gone while it is up: " + left)
+  })
+}
+
+test "mru switcher on macOS: solid till the host says the glass is laid, and where it refuses or knows of none, by the answer to its own opening only" {
+  with_zan_test_globals(fn() {
+    for dark in [false, true] {
+      let solid = shell_ui::mru_switcher_wash(shell_ui::MruSwitcherMaterial::Solid, dark)
+      let glass = shell_ui::mru_switcher_wash(shell_ui::MruSwitcherMaterial::SystemGlass, dark)
+      let calls : Array[String] = []
+      let (store, t) = mrx_open(calls, 5, dark=dark, platform=1)
+      let open = fn(seq : Int) { mrx_push(store, mrx_overlay(mrx_items(5), seq=seq)); t.draw() }
+      debug_assert(mrx_ground(t) == solid && mrx_glass_asks(store).length() == 1, "not answered yet: \{mrx_ground(t)}")
+      // An older host, then one that turns it down.
+      mrx_glass_answer(store, false, "\"unknown_method\"")
+      t.draw()
+      debug_assert(mrx_ground(t) == solid && store.status_notice.untracked() == "", "unknown: \{mrx_ground(t)} " + store.status_notice.untracked())
+      open(2)
+      mrx_glass_answer(store, true, "false")
+      t.draw()
+      debug_assert(mrx_ground(t) == solid && store.status_notice.untracked() == "" && t.contrast_faults().length() == 0, "refused: \{mrx_ground(t)}")
+      // Taken; a late answer to the opening before changes nothing.
+      open(3)
+      open(4)
+      let asks = mrx_glass_asks(store)
+      debug_assert(asks.length() == 2, "one for each opening: \{asks.length()}")
+      store.handle_invoke_reply(asks[0], true, "true")
+      t.draw()
+      debug_assert(mrx_ground(t) == solid, "a yes to the one before: \{mrx_ground(t)}")
+      store.handle_invoke_reply(asks[1], true, "true")
+      t.draw()
+      debug_assert(mrx_ground(t) == glass, "taken: \{mrx_ground(t)}")
+      // Another overlay in its place, then it again: glass at once, and the answer to what was let go of is not its own.
+      mrx_push(store, "\"overlay\":{\"open\":true,\"seq\":5,\"intent\":\"navigate\"}")
+      t.draw()
+      open(6)
+      let late = mrx_glass_asks(store)
+      debug_assert(late.length() == 2 && mrx_ground(t) == glass, "again: \{late.length()} \{mrx_ground(t)}")
+      store.handle_invoke_reply(late[0], true, "false")
+      t.draw()
+      debug_assert(mrx_ground(t) == glass, "what was let go of, refused: \{mrx_ground(t)}")
+      store.handle_invoke_reply(late[1], false, "\"unknown_method\"")
+      t.draw()
+      debug_assert(mrx_ground(t) == solid && store.status_notice.untracked() == "", "its own refused: \{mrx_ground(t)}")
+      t.dispose()
+    }
+  })
+}
+
+test "mru switcher on Windows: acrylic under the whole tray from its first frame, solid where the system refuses it, none left as it goes" {
+  with_zan_test_globals(fn() {
+    for dark in [false, true] {
+      let calls : Array[String] = []
+      let (store, t) = mrx_shut(calls, dark=dark, platform=3)
+      let asked : Array[(Double, Double, Double, Double, Double)] = []
+      let accept = signals::ref_new(true)
+      ma_host(accept, asked)
+      let ground = fn() -> Int64 { mrx_ground(t) }
+      mrx_push(store, mrx_overlay(mrx_items(5)))
+      t.draw()
+      debug_assert(asked.length() == 1 && ma_last(asked) == (226.0, 323.0, 828.0, 154.0, 20.0), "whole at once: \{asked.length()} " + ma_s(ma_last(asked)))
+      debug_assert(ground() == shell_ui::mru_switcher_wash(shell_ui::MruSwitcherMaterial::Acrylic, dark), "a wash over it: \{ground()}")
+      mrx_push(store, mrx_overlay(mrx_items(5), selected=4))
+      t.run_for(200.0)
+      debug_assert(asked.length() == 1, "asked once: \{asked.length()}")
+      mrx_push(store, MRX_CLOSED)
+      t.draw()
+      debug_assert(ma_last(asked) == (0.0, 0.0, 0.0, 0.0, 0.0), "closed: " + ma_s(ma_last(asked)))
+      // The system gives none now: solid in the very frame it says so, and asked again the next time it opens.
+      accept.v = false
+      mrx_push(store, mrx_overlay(mrx_items(5), seq=2))
+      t.draw()
+      debug_assert(ground() == shell_ui::mru_switcher_wash(shell_ui::MruSwitcherMaterial::Solid, dark), "refused: \{ground()}")
+      debug_assert(t.contrast_faults().length() == 0, t.contrast_faults().join("; "))
+      let n = asked.length()
+      t.run_for(300.0)
+      debug_assert(asked.length() == n, "not asked over and over")
+      mrx_push(store, "\"overlay\":{\"open\":false,\"seq\":2,\"intent\":\"mruSwitcher\"}")
+      t.draw()
+      accept.v = true
+      mrx_push(store, mrx_overlay(mrx_items(5), seq=3))
+      t.draw()
+      debug_assert(ground() == shell_ui::mru_switcher_wash(shell_ui::MruSwitcherMaterial::Acrylic, dark), "given again: \{ground()}")
+      // Opened anew where it stands, never closed between: refused, then asked again and given.
+      accept.v = false
+      mrx_push(store, mrx_overlay(mrx_items(5), seq=4))
+      t.draw()
+      debug_assert(ground() == shell_ui::mru_switcher_wash(shell_ui::MruSwitcherMaterial::Solid, dark), "anew, refused: \{ground()}")
+      accept.v = true
+      mrx_push(store, mrx_overlay(mrx_items(5), seq=5))
+      t.draw()
+      debug_assert(ground() == shell_ui::mru_switcher_wash(shell_ui::MruSwitcherMaterial::Acrylic, dark) && ma_last(asked) == (226.0, 323.0, 828.0, 154.0, 20.0), "anew, given: \{ground()}")
+      debug_assert(calls.join(",").contains("overlayGlassRegion") == false, "macOS's message is not sent")
+      t.dispose()
+      debug_assert(ma_last(asked) == (0.0, 0.0, 0.0, 0.0, 0.0), "gone with its window: " + ma_s(ma_last(asked)))
+    }
+  })
+}
+
+test "mru switcher: a press goes to its tab, the arrows and Ctrl+Tab move the choice at once, Return goes to it, Escape and a press outside call it off" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let (store, t) = mrx_open(calls, 5)
+    // (nothing told twice, nothing told by the pointer coming over the cards)
+    let c = mrx_card(t, 3)
+    for x in [c.0 + 20.0, c.0 + 60.0, c.0 + 120.0] { t.move_to(x, c.1 + 40.0); t.run_for(200.0) }
+    debug_assert(calls.length() == 0 && mrx_chosen(t) == "1", "resting on a card: " + mrx_chosen(t) + " " + calls.join(","))
+    t.click(view::Role::Button, label="Inbox")
+    debug_assert(calls.join(",") == "mruSwitcherCommit:{\"tabId\":43}", "press: " + calls.join(","))
+    calls.clear()
+    let steps = [
+      (ui::key_code_right, 0, 2), (ui::key_code_right, ui::mod_ctrl, 3), (ui::key_code_left, ui::mod_ctrl, 2),
+      (ui::key_tab, ui::mod_ctrl, 3), (ui::key_tab, ui::mod_ctrl, 4), (ui::key_tab, ui::mod_ctrl, 0),
+      (ui::key_tab, ui::mod_ctrl | ui::mod_shift_key, 4), (ui::key_code_left, 0, 3),
+    ]
+    for s in steps {
+      t.key(s.0, mods=s.1)
+      t.draw()
+      debug_assert(calls.join(",") == "mruSwitcherSelect:{\"index\":\{s.2}}" && mrx_chosen(t) == "\{s.2}", "to \{s.2}: " + mrx_chosen(t) + " " + calls.join(","))
+      calls.clear()
+    }
+    // (the host's answer, under the same seq, says the last word)
+    mrx_push(store, mrx_overlay(mrx_items(5), selected=2))
+    t.draw()
+    debug_assert(mrx_chosen(t) == "2", "the host's choice: " + mrx_chosen(t))
+    t.key(ui::key_enter, mods=ui::mod_ctrl)
+    debug_assert(calls.join(",") == "mruSwitcherCommit:{\"tabId\":42}", "Return: " + calls.join(","))
+    calls.clear()
+    t.key(ui::key_escape, mods=ui::mod_ctrl)
+    debug_assert(calls.join(",") == "mruSwitcherCancel:{}", "Escape: " + calls.join(","))
+    calls.clear()
+    // (the panel's own edge is not outside it)
+    let (dx, dy, _, _) = t.get(view::Role::Dialog, label="Recent Tabs").rect
+    t.tap(dx + 100.0, dy + 6.0)
+    debug_assert(calls.length() == 0, "on the panel's edge: " + calls.join(","))
+    t.tap(40.0, 40.0)
+    debug_assert(calls.join(",") == "mruSwitcherCancel:{}", "outside: " + calls.join(","))
+    calls.clear()
+    // Closed: gone within the frame, no press or key of it left.
+    mrx_push(store, MRX_CLOSED)
+    t.draw()
+    debug_assert(t.query(view::Role::Dialog, label="Recent Tabs") is None && mrx_stills(t).length() == 0, "gone at once")
+    t.tap(640.0, 400.0)
+    t.key(ui::key_enter)
+    debug_assert(calls.length() == 0, "nothing left to press: " + calls.join(","))
+    // One tab: no other to choose.
+    mrx_push(store, mrx_overlay(mrx_items(1), selected=0, seq=2))
+    t.draw()
+    t.key(ui::key_tab, mods=ui::mod_ctrl)
+    debug_assert(calls.length() == 0 && mrx_chosen(t) == "0", "one tab: " + calls.join(","))
+    t.dispose()
+  })
+}
+
+test "mru switcher: stills are kept while they stand, let go of as they are replaced or go, and a bad one leaves the site's icon" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let (store, t) = mrx_open(calls, 3)
+    let first = mrx_stills(t)
+    debug_assert(first.length() == 3, "three stills")
+    for k in first { debug_assert(ui::image_bytes_for(k) is Some(_), "held: " + k) }
+    // The choice moved: the same stills.
+    mrx_push(store, mrx_overlay(mrx_items(3), selected=2))
+    t.draw()
+    debug_assert(mrx_stills(t).join(",") == first.join(","), "the same stills: " + mrx_stills(t).join(","))
+    // None, one of another kind, one that is no base64, one past the size the host sends: the site's icon on a plain plate.
+    let mut long = MRX_STILL
+    while long.length() <= shell_ui::DRAG_CARD_THUMB_URL_MAX { long = long + "AAAA" }
+    let longest = long.slice(0, long.length() - 4)
+    for bad in [("", 0, 0), ("data:image/png;base64," + MRX_JPEG, 24, 16), ("data:image/jpeg;base64,AAAA", 24, 16), (MRX_STILL + "-_", 24, 16), (MRX_STILL, 421, 16), (MRX_STILL, 24, 0), (MRX_STILL, 314, 210), (MRX_OTHER, 24, 16), (long, 24, 16)] {
+      mrx_push(store, mrx_overlay([mrx_item(0), mrx_item(1, thumb=bad.0, tw=bad.1, th=bad.2), mrx_item(2)].join(",")))
+      t.draw()
+      let now = mrx_stills(t)
+      debug_assert(now.length() == 2 && ui::image_bytes_for(first[1]).is_none(), "one let go of (\{bad.0.length()} \{bad.1}x\{bad.2}): " + now.join(","))
+      debug_assert(mrx_plains(t, 3) == "1", "its icon stands in: " + mrx_plains(t, 3))
+      debug_assert(t.contrast_faults().length() == 0, "plain plate contrast: " + t.contrast_faults().join("; "))
+    }
+    // A late still comes in under the same seq, as long as the host's may be; then the page's next one in its place.
+    mrx_push(store, mrx_overlay([mrx_item(0), mrx_item(1, thumb=longest), mrx_item(2)].join(",")))
+    t.frames(2)
+    let before = mrx_stills(t)
+    debug_assert(before.length() == 3 && before[1] != first[1] && mrx_plains(t, 3) == "", "a late still: " + before.join(",") + " icons " + mrx_plains(t, 3))
+    mrx_push(store, mrx_overlay([mrx_item(0), mrx_item(1, thumb=MRX_OTHER, tw=48, th=32), mrx_item(2)].join(",")))
+    t.frames(2)
+    let late = mrx_stills(t)
+    debug_assert(late.length() == 3 && late[1] != before[1] && late[0] == before[0] && late[2] == before[2], "only the new one changed: " + late.join(","))
+    debug_assert(ui::image_bytes_for(before[1]).is_none() && ui::image_bytes_for(late[1]) is Some(_) && mrx_plains(t, 3) == "", "the one before let go of")
+    // Told of more tabs under the same seq: laid out anew within the frame.
+    mrx_push(store, mrx_overlay(mrx_items(5)))
+    t.draw()
+    debug_assert(t.get(view::Role::Dialog, label="Recent Tabs").rect.2 == shell_ui::mru_switcher_panel_w(5) && mrx_stills(t).length() == 5, "five now")
+    let five = mrx_stills(t)
+    mrx_push(store, mrx_overlay(mrx_items(3)))
+    t.draw()
+    let kept = mrx_stills(t)
+    debug_assert(kept.length() == 3 && five.join(",").starts_with(kept.join(",") + ","), "back to three, the same ones: " + kept.join(","))
+    for k in [five[3], five[4]] { debug_assert(ui::image_bytes_for(k).is_none(), "kept with its card gone: " + k) }
+    // Closed, and with the window gone while it is up: none kept.
+    mrx_push(store, MRX_CLOSED)
+    t.draw()
+    for k in kept { debug_assert(ui::image_bytes_for(k).is_none(), "kept past the close: " + k) }
+    mrx_push(store, mrx_overlay(mrx_items(5), seq=2))
+    t.draw()
+    let last = mrx_stills(t)
+    debug_assert(last.length() == 5, "opened again")
+    t.dispose()
+    for k in last { debug_assert(ui::image_bytes_for(k).is_none(), "kept past its window: " + k) }
+  })
+}
+
+test "mru switcher: what the host sends is read as it is meant, and a host that never sends it changes nothing" {
+  with_zan_test_globals(fn() {
+    let read = fn(raw : String) -> shell_ui::MruSwitcherState {
+      match parse_snapshot_packet(raw) {
+        SnapshotPacket::MruSwitcherDelta(_, m) => m
+        SnapshotPacket::FullSnapshot(s) => s.mru_switcher
+        _ => panic("parse: " + raw)
+      }
+    }
+    // Six tabs: five kept. The choice kept to one of them. A page without a title is named as its row is.
+    let six = [mrx_item(0), mrx_item(1), mrx_item(2), mrx_item(3), mrx_item(4), mrx_item(5)].join(",")
+    for raw in ["{\"overlayOnly\":true," + mrx_overlay(six, selected=9) + "}", "{\"windowId\":\"w-mru\"," + mrx_overlay(six, selected=9) + "}"] {
+      let m = read(raw)
+      debug_assert(m.items.length() == 5 && m.selected == 4 && m.items[0].tab_id == 40 && m.items[0].favicon_key == "site0.example.com" && m.items[1].favicon_key == "", "five of six, the last chosen")
+      debug_assert(m.items[2].thumbnail_w == 24 && m.items[2].thumbnail_h == 16 && m.items[2].thumbnail_url.length() > 100, "its still")
+    }
+    // Past the fifth nothing is read, whatever it is and however long, and what comes after the list still is.
+    let mut huge = MRX_STILL
+    while huge.length() < 1000000 { huge = huge + huge }
+    let past = mrx_items(5) + "," + mrx_item(5, thumb=huge) + ",7,[{\"tabId\":[1,{}]}],{\"tabId\":{\"a\":[\"]}\"]}}"
+    let far = read("{\"overlayOnly\":true,\"overlay\":{\"open\":true,\"mruSwitcher\":{\"items\":[" + past + "],\"selectedIndex\":3},\"intent\":\"mruSwitcher\",\"seq\":8}}")
+    debug_assert(far == shell_ui::MruSwitcherState::of(3, read("{\"overlayOnly\":true," + mrx_overlay(mrx_items(5)) + "}").items) && far.items.length() == 5, "past the fifth")
+    let m = read("{\"overlayOnly\":true," + mrx_overlay("{\"tabId\":7,\"url\":\"chrome://newtab/\",\"new\":[1]},{\"title\":\"no id\"},{\"tabId\":8,\"url\":\"https://example.com/a\"}", selected=-3) + "}")
+    debug_assert(m.items.length() == 2 && m.selected == 0 && m.items[0].title == "New Tab" && m.items[1].title == "https://example.com/a", "names")
+    // Closed, or open as something else: none of it.
+    debug_assert(read("{\"windowId\":\"w\",\"overlay\":{\"open\":false,\"seq\":3,\"intent\":\"mruSwitcher\",\"mruSwitcher\":{\"items\":[" + mrx_item(0) + "]}}}").items.length() == 0, "closed")
+    debug_assert(read("{\"windowId\":\"w\",\"overlay\":{\"open\":true,\"seq\":3,\"intent\":\"settings\",\"mruSwitcher\":{\"items\":[" + mrx_item(0) + "]}}}").items.length() == 0, "Settings")
+    // Asked for with nothing to show, and the palettes as they were: no panel, nothing told, no field given the keys.
+    let calls : Array[String] = []
+    let (store, t) = mrx_shut(calls)
+    mrx_push(store, "\"overlay\":{\"open\":true,\"seq\":1,\"intent\":\"mruSwitcher\"}")
+    t.run_for(300.0)
+    debug_assert(t.query(view::Role::Dialog, label="Recent Tabs") is None && calls.length() == 0 && !store.overlay_query_field.focused(), "nothing to show: " + calls.join(","))
+    mrx_push(store, "\"overlay\":{\"open\":true,\"seq\":2,\"intent\":\"navigate\"}")
+    t.run_for(300.0)
+    debug_assert(ov_is_omnibox(store) && store.overlay_query_field.focused() && t.query(view::Role::Dialog, label="Recent Tabs") is None, "the address palette is its own")
+    t.dispose()
+  })
+}
+
+test "mru switcher: the site's icon stands in till its still is decoded, and stays for one that cannot be" {
+  with_zan_test_globals(fn() {
+    for dark in [false, true] {
+      let calls : Array[String] = []
+      let (store, t) = mrx_open(calls, 3, dark=dark, decodes=false)
+      t.run_for(300.0)
+      debug_assert(mrx_plains(t, 3) == "0,1,2" && t.pending().length() == 3, "still coming: icons " + mrx_plains(t, 3) + ", \{t.pending().length()} asked for")
+      debug_assert(mrx_plain(t, 0) == Some((66.0, 41.0, 24.0, 24.0)), "in the middle of 148 x 98")
+      // Two come in, one cannot be decoded: it alone keeps its icon.
+      let ids = t.pending()
+      t.finish(1, ids[0].1)
+      t.finish(1, ids[1].1, ok=false)
+      t.finish(1, ids[2].1)
+      t.draw()
+      let failed = mrx_stills(t)[1]
+      debug_assert(t.image_src(ids[1].1) == failed && mrx_plains(t, 3) == "1", "one cannot be: icons " + mrx_plains(t, 3))
+      t.run_for(2000.0)
+      debug_assert(mrx_plains(t, 3) == "1" && t.contrast_faults().length() == 0, "it stays: icons " + mrx_plains(t, 3) + " " + t.contrast_faults().join("; "))
+      // The page's next still, and the icon back while it is decoded.
+      mrx_push(store, mrx_overlay([mrx_item(0), mrx_item(1, thumb=MRX_OTHER, tw=48, th=32), mrx_item(2)].join(",")))
+      t.draw()
+      debug_assert(mrx_plains(t, 3) == "1", "till the new one is in: icons " + mrx_plains(t, 3))
+      mrx_decoded(t, true)
+      debug_assert(mrx_plains(t, 3) == "", "the new one: icons " + mrx_plains(t, 3))
+      debug_assert(t.fanout_faults().length() == 0, t.fanout_faults().join("; "))
+      t.dispose()
+    }
+  })
+}
+
+test "mru switcher: a narrow window shows the cards round the chosen one, each tab reached by the keys and gone to by its own id, its still there at once" {
+  with_zan_test_globals(fn() {
+    let windows : Array[(Double, Array[String])] = [
+      (640.0, ["0,1,2", "0,1,2", "1,2,3", "2,3,4", "2,3,4"]),
+      (480.0, ["0,1", "0,1", "1,2", "2,3", "3,4"]),
+      (360.0, ["0", "1", "2", "3", "4"]),
+    ]
+    for win in windows {
+      let (w, want) = win
+      let label = "mru at \{w}"
+      let calls : Array[String] = []
+      let (store, t) = mrx_shut(calls, w=w, h=480.0)
+      mrx_push(store, mrx_overlay(mrx_items(5), selected=0))
+      t.draw()
+      let asked = signals::ref_new(calls.length())
+      // All the way round by the keys, and back over the end.
+      for step in 0..=5 {
+        let at = step % 5
+        debug_assert(mrx_there(t) == want[at] && mrx_chosen(t) == "\{at}", label + ": \{at} chosen, there " + mrx_there(t))
+        debug_assert(mrx_plains_there(t) == "", label + ": \{at}, icons where stills should be: " + mrx_plains_there(t))
+        t.assert_shadow_clip(sigma=2.5, include_viewport=true, label=label)
+        debug_assert(t.contrast_faults().length() == 0 && t.fanout_faults().length() == 0, label + ": " + t.contrast_faults().join("; ") + t.fanout_faults().join("; "))
+        lg::assert_apple_ui(t, label=label, allow_large_overlay=true)
+        if step < 5 {
+          t.key(ui::key_code_right)
+          t.draw()
+          debug_assert(calls[calls.length() - 1] == "mruSwitcherSelect:{\"index\":\{(at + 1) % 5}}", label + ": told " + calls[calls.length() - 1])
+        }
+      }
+      debug_assert(calls.length() == asked.v + 5, label + ": once a key")
+      // A press goes to the tab of the card it is on.
+      mrx_push(store, mrx_overlay(mrx_items(5), selected=4))
+      t.draw()
+      t.click(view::Role::Button, label=MRX_TITLES[4])
+      debug_assert(calls[calls.length() - 1] == "mruSwitcherCommit:{\"tabId\":44}", label + ": gone to " + calls[calls.length() - 1])
+      t.dispose()
+    }
+  })
+}
+
+test "mru switcher: a long Chinese title is cut on its one line, and words read on a card the pointer rests on" {
+  with_zan_test_globals(fn() {
+    for dark in [false, true] {
+      let calls : Array[String] = []
+      let (store, t) = mrx_shut(calls, dark=dark)
+      let long = "关于冬季湖泊观测与长期水温记录整理方法的完整说明文档以及后续计划"
+      mrx_push(store, mrx_overlay([mrx_item(0), "{\"tabId\":50,\"title\":\"" + long + "\",\"url\":\"https://site9.example.com/\"}", mrx_item(2)].join(","), selected=0))
+      t.draw()
+      let c = t.get(view::Role::Button, label=long).rect
+      let mut seen = false
+      for d in t.drawn() {
+        if d.words != "" && long.starts_with(d.words.slice(0, 1)) {
+          seen = true
+          debug_assert(d.x >= c.0 + 8.0 && d.x + d.w <= c.0 + c.2 - 8.0 + 0.01 && d.h <= 20.0, "inside its card on one line: \{d.x} \{d.w}x\{d.h}")
+        }
+      }
+      debug_assert(seen, "its title drawn")
+      let ground = fn() -> Int64 {
+        for r in t.drawn_rects() { if r.0 == c.0 && r.1 == c.1 && r.2 == c.2 && r.3 == c.3 { return r.4 } }
+        0L
+      }
+      let bare = ground()
+      t.move_to(c.0 + 60.0, c.1 + 60.0)
+      t.run_for(400.0)
+      debug_assert((ground() & 0xFFL) > (bare & 0xFFL) + 8L, "a wash under the pointer: \{bare} to \{ground()}")
+      debug_assert(t.contrast_faults().length() == 0, "words on the wash: " + t.contrast_faults().join("; "))
+      t.dispose()
+    }
+  })
+}
