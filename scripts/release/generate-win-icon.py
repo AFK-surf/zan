@@ -1,11 +1,10 @@
 #!/usr/bin/env python3
 """Deterministic generator for Zan's Windows transparent cat-head .ico assets.
 
-Reads scripts/release/Zan.icon/Assets/Cat.png (1024x1024 RGBA), tight-crops the
-transparent margin while preserving a 6px anti-aliasing cushion and keeping the
-bottom/right edges flush to maximize Windows taskbar occupancy, scales to a
-1024x1024 master, and writes a 7-size 32-bit RGBA PNG-in-ICO byte-identically
-to:
+Reads scripts/release/win-icon/CatHead.png (RGBA), tight-crops the transparent
+margin while preserving an anti-aliasing cushion centered in a square frame to
+maximize Windows taskbar occupancy, scales to a 1024x1024 master, and writes a
+7-size 32-bit RGBA PNG-in-ICO byte-identically to:
   - scripts/release/zan.ico
   - updater/pion/res/zan.ico
   - engine/overlay/chrome/app/theme/chromium/win/chromium.ico
@@ -31,7 +30,7 @@ AA_MARGIN_PX = 6
 MASTER_SIZE = 1024
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-SOURCE_PNG = REPO_ROOT / "scripts/release/Zan.icon/Assets/Cat.png"
+SOURCE_PNG = REPO_ROOT / "scripts/release/win-icon/CatHead.png"
 OUTPUT_PATHS = (
     REPO_ROOT / "scripts/release/zan.ico",
     REPO_ROOT / "updater/pion/res/zan.ico",
@@ -40,7 +39,7 @@ OUTPUT_PATHS = (
 
 
 def compute_tight_square_crop(img: Image.Image) -> tuple[int, int, int, int]:
-    """Compute a bottom-right-aligned square crop from alpha >= ALPHA_THRESHOLD + AA margin."""
+    """Compute a centered square crop from alpha >= ALPHA_THRESHOLD + AA margin."""
     rgba = img.convert("RGBA")
     width, height = rgba.size
     alpha = rgba.getchannel("A")
@@ -58,8 +57,10 @@ def compute_tight_square_crop(img: Image.Image) -> tuple[int, int, int, int]:
     if side > min(width, height):
         raise ValueError(f"Computed crop side {side} exceeds image dimensions {width}x{height}")
 
-    crop_left = max(0, right - side)
-    crop_top = max(0, bottom - side)
+    cx = (left + right) // 2
+    cy = (top + bottom) // 2
+    crop_left = max(0, min(width - side, cx - side // 2))
+    crop_top = max(0, min(height - side, cy - side // 2))
     return (crop_left, crop_top, crop_left + side, crop_top + side)
 
 
@@ -94,7 +95,7 @@ def build_ico_bytes(source_path: Path = SOURCE_PNG) -> tuple[bytes, tuple[int, i
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Generate Zan Windows .ico assets from Cat.png")
+    parser = argparse.ArgumentParser(description="Generate Zan Windows .ico assets from win-icon/CatHead.png")
     parser.add_argument(
         "--check",
         action="store_true",
