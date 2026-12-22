@@ -39,7 +39,8 @@ class RemoteReceipt {
     return true;
   }
 
-  void Finish(const ZanRemoteApi& api, bool presented, uint64_t& ticket) {
+  template <class Api>
+  void Finish(const Api& api, bool presented, uint64_t& ticket) {
     auto old = std::exchange(*this, {});
     if (!old.waiting())
       return;

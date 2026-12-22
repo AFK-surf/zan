@@ -206,6 +206,20 @@ uint64_t win_presented(ZanRemoteLease k) {
   return iv_remote_take(k.surface);
 }
 
+int win_set_input_callbacks(const ZanRemoteWinInputCallbacks* cb) {
+  if (!cb) return iv_remote_set_input_callbacks(nullptr) == IV_OK ? 1 : 0;
+  if (cb->struct_size < sizeof(ZanRemoteWinInputCallbacks) ||
+      cb->abi_version != ZAN_REMOTE_WIN_INPUT_ABI_V1) {
+    return 0;
+  }
+  iv_remote_input_v1 raw = {
+      sizeof(iv_remote_input_v1), IV_REMOTE_INPUT_ABI_V1, cb->context,
+      cb->set_cursor, cb->set_ime, cb->set_clipboard, cb->set_hit_rects,
+      cb->set_ax_tree, cb->request_drag,
+  };
+  return iv_remote_set_input_callbacks(&raw) == IV_OK ? 1 : 0;
+}
+
 }  // namespace
 
 extern "C" {
@@ -283,6 +297,7 @@ __declspec(dllexport) const ZanRemoteWinApi* zan_remote_v1(void) {
        zan_diag_action_v1, zan_diag_heartbeat_v2, zan_diag_child_v1},
       iv_remote_input_pointer, iv_remote_input_wheel, iv_remote_input_focus,
       iv_remote_input_key, iv_remote_input_text_utf16, iv_remote_hit_test,
+      win_set_input_callbacks, iv_remote_input_capture_lost,
   };
   return &api;
 }
