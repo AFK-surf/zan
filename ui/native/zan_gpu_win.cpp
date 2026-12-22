@@ -32,7 +32,7 @@ void* win_create(void* device, void* queue, uint64_t epoch) {
   iv_gpu_device d = {};
   d.struct_size = sizeof(d);
   d.abi_version = IV_WIRE_V1;
-  d.capabilities = IV_CAP_BACKDROP;
+  d.capabilities = 0;
   d.backend = IV_GPU_D3D11;
   d.epoch = epoch;
   d.native.d3d11.device = device;

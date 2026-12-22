@@ -215,8 +215,10 @@ while :; do
   esac
   case "${p}" in
     ui/scripts/run_win_*|ui/scripts/*pion_reach*|ui/scripts/win_*|ui/scripts/*_win_*|ui/scripts/*_win.*|\
+    ui/scripts/build-win-*|\
     ui/scripts/compact_header_policy_test.*|ui/scripts/context_menu_hooks_test.*|ui/scripts/little_zan_backdrop_test.*|\
     ui/scripts/real_browser/windows.py|\
+    ui/native/win_*|ui/native/*_win_*|ui/native/*_win.*|\
     ui/packages/*_win.*|ui/packages/*/win_*|ui/packages/*_win_*|\
     engine/patches/*windows*|\
     engine/overlay/*_win.*|engine/overlay/*/win_*|engine/overlay/*_win_*)

@@ -531,7 +531,9 @@ done
 
 # 11b. ui_win_pr: narrow PR trigger for native-ui-win on Windows-specific UI/reach-cache/overlay/patch paths only
 for WIN_UI in ui/scripts/run_win_ci.py ui/scripts/run_win_tests.py ui/scripts/pion_reach_cache.py \
-  ui/scripts/win_embed_smoke.c ui/scripts/check_win_sdk_headers.py ui/scripts/real_browser/windows.py; do
+  ui/scripts/win_embed_smoke.c ui/scripts/check_win_sdk_headers.py ui/scripts/real_browser/windows.py \
+  ui/native/zan_gpu_win.cpp ui/native/zan_gpu_win_api.h ui/native/zan_remote_win.cpp \
+  ui/native/zan_remote_win_api.h ui/scripts/build-win-gpu.py ui/scripts/build-win-remote.py; do
   HEAD="$(commit_paths "${WIN_UI}")"
   assert_case "pr-ui-win-narrow-${WIN_UI}" pull_request "${BASE_SHA}" "" "${HEAD}" false false true true false true
 done
@@ -559,7 +561,8 @@ assert_case "pr-ui-win-off-overlay-md" pull_request "${BASE_SHA}" "" "${HEAD}" f
 HEAD="$(commit_paths ui/scripts/win_notes.md ui/packages/zan_shell/src/sidebar.pion)"
 assert_case "pr-ui-win-off-ignored-md-plus-sidebar" pull_request "${BASE_SHA}" "" "${HEAD}" false false true true false false
 # Non-Windows PRs (macOS, docs, generic Pion UI, non-Win window tests) must keep ui_win_pr=false
-for NON_WIN in ui/packages/zan_shell/src/sidebar.pion ui/scripts/appkit_smoke.m; do
+for NON_WIN in ui/packages/zan_shell/src/sidebar.pion ui/scripts/appkit_smoke.m \
+  ui/native/zan_gpu.c ui/native/zan_remote.m ui/scripts/build-mac-gpu.sh; do
   HEAD="$(commit_paths "${NON_WIN}")"
   assert_case "pr-ui-win-off-${NON_WIN}" pull_request "${BASE_SHA}" "" "${HEAD}" false false true true false false
 done
