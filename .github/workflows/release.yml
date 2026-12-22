@@ -873,7 +873,7 @@ jobs:
     environment: release
     permissions:
       contents: write
-      actions: read
+      actions: write
       pull-requests: read
     runs-on: ubuntu-latest
     timeout-minutes: 25
@@ -1178,7 +1178,51 @@ jobs:
           node scripts/release/publish-r2-release.mjs \
             --version "${VER}" \
             --assets-dir release-assets \
-            --engine-manifest "${MANIFEST_PATH}"
+            --engine-manifest "${MANIFEST_PATH}" \
+            --summary-file "${RUNNER_TEMP}/r2-publish-summary.json"
+
+      - name: Trigger N-1 -> N dual-platform real upgrade drills
+        if: ${{ inputs.publish_release == true || startsWith(github.ref, 'refs/tags/') }}
+        continue-on-error: true
+        timeout-minutes: 2
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VER: ${{ needs.resolve-version.outputs.version }}
+          SUMMARY_FILE: ${{ runner.temp }}/r2-publish-summary.json
+        run: |
+          set -euo pipefail
+          if [[ ! -f "${SUMMARY_FILE}" ]]; then
+            echo "INFO: publish summary ${SUMMARY_FILE} not found; skipping upgrade drill dispatch."
+            exit 0
+          fi
+          PREV_VER="$(jq -r '.previousVersion // ""' "${SUMMARY_FILE}")"
+          SEMVER_RE='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(\.(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*)?$'
+          if [[ -z "${PREV_VER}" || "${PREV_VER}" == "${VER}" || ! "${PREV_VER}" =~ ${SEMVER_RE} || ! "${VER}" =~ ${SEMVER_RE} ]]; then
+            echo "INFO: skipping N-1 -> N upgrade drill dispatch (previousVersion='${PREV_VER}', version='${VER}')."
+            exit 0
+          fi
+          FAILED=0
+          echo "Dispatching macOS real upgrade drill: ${PREV_VER} -> ${VER} ..."
+          if ! timeout 45 gh workflow run mac-real-upgrade-drill.yml \
+            --ref main \
+            -f base_version="${PREV_VER}" \
+            -f target_version="${VER}" \
+            -f feed_base_url="https://zan.bz/r" \
+            -f allow_full_fallback=false; then
+            echo "::warning::failed to dispatch mac-real-upgrade-drill.yml (${PREV_VER} -> ${VER})"
+            FAILED=1
+          fi
+          echo "Dispatching Windows real upgrade drill: ${PREV_VER} -> ${VER} ..."
+          if ! timeout 45 gh workflow run win-adr010-upgrade-drill.yml \
+            --ref main \
+            -f base_version="${PREV_VER}" \
+            -f target_version="${VER}" \
+            -f feed_base_url="https://zan.bz/r" \
+            -f allow_full_fallback=false; then
+            echo "::warning::failed to dispatch win-adr010-upgrade-drill.yml (${PREV_VER} -> ${VER})"
+            FAILED=1
+          fi
+          exit "${FAILED}"
 
       - name: Upload debug symbols to Sentry
         if: ${{ (inputs.publish_release == true || startsWith(github.ref, 'refs/tags/')) && vars.SENTRY_ORG != '' && vars.SENTRY_PROJECT != '' }}

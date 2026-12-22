@@ -177,7 +177,7 @@ done
 
 # 11. Verify release.yml retains all security invariants and uses fail-closed helpers
 python3 - "${RELEASE_YML}" <<'PY'
-import sys
+import json, os, re, subprocess, sys, textwrap
 text = open(sys.argv[1], encoding="utf-8").read()
 required_snippets = [
     "Import AFK Developer ID signing keychain",
@@ -199,10 +199,55 @@ required_snippets = [
     'ARTIFACT_SHA: ${{ steps.reuse.outputs.artifact_sha || github.sha }}',
     '      publish_release:\n        description: "Publish release artifacts to R2 & create/verify Git tag v<version>"\n        type: boolean\n        default: false\n',
     'dispatch from --ref main',
+    '--summary-file "${RUNNER_TEMP}/r2-publish-summary.json"',
+    '- name: Trigger N-1 -> N dual-platform real upgrade drills',
+    'mac-real-upgrade-drill.yml',
+    'win-adr010-upgrade-drill.yml',
+    '-f allow_full_fallback=false',
 ]
 for snippet in required_snippets:
     if snippet not in text:
         sys.exit(f"release.yml missing required invariant: {snippet!r}")
+publish_marker = "\n  publish-release:\n"
+if publish_marker not in text:
+    sys.exit("release.yml missing job publish-release")
+publish_block = text.split(publish_marker, 1)[1]
+publish_header = publish_block.split("\n    steps:\n", 1)[0]
+if "\n      actions: write\n" not in publish_header:
+    sys.exit("release.yml publish-release must grant actions: write for upgrade drill dispatch")
+drill_step_marker = "\n      - name: Trigger N-1 -> N dual-platform real upgrade drills\n"
+if drill_step_marker not in publish_block:
+    sys.exit("release.yml publish-release missing Trigger N-1 -> N dual-platform real upgrade drills step")
+drill_step_block = publish_block.split(drill_step_marker, 1)[1].split("\n      - name: ", 1)[0]
+for drill_req in (
+    "continue-on-error: true",
+    "timeout-minutes: 2",
+    "timeout 45 gh workflow run mac-real-upgrade-drill.yml",
+    "timeout 45 gh workflow run win-adr010-upgrade-drill.yml",
+    "allow_full_fallback=false",
+):
+    if drill_req not in drill_step_block:
+        sys.exit(f"release.yml upgrade drill step missing {drill_req!r}")
+semver_m = re.search(r"(?m)^\s*SEMVER_RE='([^']+)'$", drill_step_block)
+if not semver_m:
+    sys.exit("release.yml upgrade drill step missing SEMVER_RE")
+semver_re = semver_m.group(1)
+for ver, want_ok in (
+    ("0.5.17", True),
+    ("0.5.18-rc.1", True),
+    ("0.5.18-0a", True),
+    ("01.2.3", False),
+    ("0.5.17-rc..1", False),
+    ("0.5.17-01", False),
+):
+    chk = subprocess.run(
+        ["bash", "-c", '[[ "$1" =~ $2 ]]', "_", ver, semver_re],
+        capture_output=True,
+        text=True,
+    )
+    got_ok = chk.returncode == 0
+    if got_ok != want_ok:
+        sys.exit(f"release.yml SEMVER_RE mismatch for {ver!r}: got {got_ok}, want {want_ok}")
 if 'diff -u <(git show "${RUN_SHA}:engine-manifest.json") engine-manifest.json' in text:
     sys.exit("release.yml must not require HEAD engine-manifest.json to equal RUN_SHA")
 if 'if [[ "${art_digest}" == sha256:* ]]; then' in text:
@@ -216,7 +261,6 @@ for job in ("macos-arm64", "windows-x64"):
         sys.exit(f"release.yml {job} must start directly after resolve-version (4-way parallel dry-run)")
 
 # Verify reuse_run_id REQ_JOB loop matches actual job names in release.yml verbatim and rejects bad conclusions.
-import json, os, re, subprocess, textwrap
 
 def extract_job_name(job_id):
     marker = f"\n  {job_id}:\n"

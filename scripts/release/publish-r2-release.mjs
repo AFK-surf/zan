@@ -19,6 +19,7 @@
  *     [--key-id zan-rel-2026-01] \
  *     [--priv-key-file /path/to/key] \
  *     [--max-delta-bases 3] \
+ *     [--summary-file /path/to/summary.json] \
  *     [--dry-run]
  */
 import crypto from "node:crypto";
@@ -96,6 +97,8 @@ const explicitMinBinaryVersion = readFlag("--min-binary-version", "").replace(/^
 const keyId = readFlag("--key-id", process.env.ZAN_UPDATE_KEY_ID || "zan-rel-2026-01");
 const privKeyFile = readFlag("--priv-key-file", "");
 const maxDeltaBases = Number(readFlag("--max-delta-bases", "3")) || 3;
+const summaryFileFlag = readFlag("--summary-file", "");
+const summaryFile = summaryFileFlag ? path.resolve(rootDir, summaryFileFlag) : "";
 const dryRun = args.includes("--dry-run");
 const allowSameVersion = args.includes("--allow-same-version");
 const allowOverwriteDev = args.includes("--allow-overwrite-dev");
@@ -461,13 +464,13 @@ try {
       }
     }
 
-    return baseVersions;
+    return { baseVersions, prevManifest };
   }
 
   // 4–5. Overlap two independent archive trees with bucket setup and verified history.
   const curMacDir = path.join(workDir, "cur-mac");
   const curWinDir = path.join(workDir, "cur-win");
-  const [curMacTree, curWinTree, baseVersions] = await mapLimited([
+  const [curMacTree, curWinTree, { baseVersions, prevManifest }] = await mapLimited([
     () => currentTree("darwin-arm64", macTar, curMacDir),
     () => currentTree("win32-x64", winZip, curWinDir),
     loadBases,
@@ -683,6 +686,38 @@ try {
 
   // 9. P1-1: Single atomic PUT flipping live latest.json LAST after all immutable assets exist.
   await r2Put("latest.json", latestUploadPath, "application/json; charset=utf-8", "no-cache");
+  if (summaryFile && !dryRun) {
+    const previousVersion =
+      prevManifest && prevManifest.version && prevManifest.version !== version ? prevManifest.version : "";
+    const deltaBases = Array.from(new Set([...macDeltas, ...winDeltas].map((d) => d.fromVersion)));
+    const summary = {
+      version,
+      previousVersion,
+      deltaBases,
+    };
+    const tmpSummary = `${summaryFile}.tmp.${process.pid}.${crypto.randomBytes(4).toString("hex")}`;
+    try {
+      fs.mkdirSync(path.dirname(summaryFile), { recursive: true });
+      fs.writeFileSync(tmpSummary, `${JSON.stringify(summary, null, 2)}\n`, "utf8");
+      fs.renameSync(tmpSummary, summaryFile);
+    } catch (err) {
+      try {
+        fs.rmSync(tmpSummary, { force: true });
+      } catch {
+        // Best-effort cleanup of temporary summary file.
+      }
+      try {
+        if (fs.lstatSync(summaryFile).isFile()) {
+          fs.rmSync(summaryFile, { force: true });
+        }
+      } catch {
+        // Best-effort removal of stale summary file (leave directories untouched).
+      }
+      console.warn(
+        `::warning::Published Zan ${version} to R2, but failed to write summary file ${summaryFile}: ${err.message}`,
+      );
+    }
+  }
   console.log(`Published Zan ${version} to R2 (${R2_BUCKET}) successfully.`);
   }
 } finally {
