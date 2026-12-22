@@ -187,6 +187,92 @@ int main() {
                 LittleZanReload::kNone);
   static_assert(LittleZanReloadFor(zan::kLittleZanF5Key, true, false, true) ==
                 LittleZanReload::kNone);
+  // Invar bar unhandled-key routing: Windows embed passes Win32 VK_* codes and
+  // Windows remote passes 1000+char codes; macOS passes NSEvent key codes.
+  using zan::LittleZanUnhandledKey;
+  using zan::LittleZanUnhandledKeyFor;
+  // Windows embed (Win32 VK_*)
+  static_assert(LittleZanUnhandledKeyFor(false, 0x4Fu, 2u, false) ==
+                LittleZanUnhandledKey::kPromote);
+  static_assert(LittleZanUnhandledKeyFor(false, 0x4Fu, 2u, true) ==
+                LittleZanUnhandledKey::kPromote);
+  static_assert(LittleZanUnhandledKeyFor(false, 0x57u, 2u, false) ==
+                LittleZanUnhandledKey::kClose);
+  static_assert(LittleZanUnhandledKeyFor(false, 0x57u, 2u, true) ==
+                LittleZanUnhandledKey::kClose);
+  static_assert(LittleZanUnhandledKeyFor(false, 0xDBu, 2u, false) ==
+                LittleZanUnhandledKey::kBack);
+  static_assert(LittleZanUnhandledKeyFor(false, 0xDDu, 2u, false) ==
+                LittleZanUnhandledKey::kForward);
+  static_assert(LittleZanUnhandledKeyFor(false, 0x52u, 2u, false) ==
+                LittleZanUnhandledKey::kReload);
+  static_assert(LittleZanUnhandledKeyFor(false, 0x52u, 3u, false) ==
+                LittleZanUnhandledKey::kReloadBypassCache);
+  static_assert(LittleZanUnhandledKeyFor(false, 0x74u, 0u, false) ==
+                LittleZanUnhandledKey::kReload);
+  static_assert(LittleZanUnhandledKeyFor(false, 0x74u, 2u, false) ==
+                LittleZanUnhandledKey::kReloadBypassCache);
+  static_assert(LittleZanUnhandledKeyFor(false, 0x1Bu, 0u, false) ==
+                LittleZanUnhandledKey::kClose);
+  static_assert(LittleZanUnhandledKeyFor(false, 0x1Bu, 0u, true) ==
+                LittleZanUnhandledKey::kNone);
+  // Windows remote (1000+char / Pion Escape)
+  static_assert(LittleZanUnhandledKeyFor(false, 1111u, 2u, false) ==
+                LittleZanUnhandledKey::kPromote);
+  static_assert(LittleZanUnhandledKeyFor(false, 1119u, 2u, false) ==
+                LittleZanUnhandledKey::kClose);
+  static_assert(LittleZanUnhandledKeyFor(false, 1091u, 2u, false) ==
+                LittleZanUnhandledKey::kBack);
+  static_assert(LittleZanUnhandledKeyFor(false, 1093u, 2u, false) ==
+                LittleZanUnhandledKey::kForward);
+  static_assert(LittleZanUnhandledKeyFor(false, 1114u, 2u, false) ==
+                LittleZanUnhandledKey::kReload);
+  static_assert(LittleZanUnhandledKeyFor(false, 1114u, 3u, false) ==
+                LittleZanUnhandledKey::kReloadBypassCache);
+  static_assert(LittleZanUnhandledKeyFor(false, 17u, 0u, false) ==
+                LittleZanUnhandledKey::kClose);
+  static_assert(LittleZanUnhandledKeyFor(false, 17u, 0u, true) ==
+                LittleZanUnhandledKey::kNone);
+  // Windows negatives: editing shortcuts, Ctrl+Delete (0x2E==46), AltGr, Win, Shift+F5
+  for (uint32_t vk : {0x41u, 0x43u, 0x56u, 0x58u, 0x5Au, 0x59u, 0x2Eu}) {
+    assert(LittleZanUnhandledKeyFor(false, vk, 2u, false) ==
+           LittleZanUnhandledKey::kNone);
+  }
+  static_assert(LittleZanUnhandledKeyFor(false, 0x57u, 6u, false) ==
+                LittleZanUnhandledKey::kNone);
+  static_assert(LittleZanUnhandledKeyFor(false, 0x57u, 8u, false) ==
+                LittleZanUnhandledKey::kNone);
+  static_assert(LittleZanUnhandledKeyFor(false, 0x57u, 3u, false) ==
+                LittleZanUnhandledKey::kNone);
+  static_assert(LittleZanUnhandledKeyFor(false, 0x4Fu, 3u, false) ==
+                LittleZanUnhandledKey::kNone);
+  static_assert(LittleZanUnhandledKeyFor(false, 0x74u, 1u, false) ==
+                LittleZanUnhandledKey::kNone);
+  static_assert(LittleZanUnhandledKeyFor(false, 0x74u, 3u, false) ==
+                LittleZanUnhandledKey::kNone);
+  // macOS (NSEvent hardware key codes)
+  static_assert(LittleZanUnhandledKeyFor(true, 31u, 8u, false) ==
+                LittleZanUnhandledKey::kPromote);
+  static_assert(LittleZanUnhandledKeyFor(true, 13u, 8u, false) ==
+                LittleZanUnhandledKey::kClose);
+  static_assert(LittleZanUnhandledKeyFor(true, 33u, 8u, false) ==
+                LittleZanUnhandledKey::kBack);
+  static_assert(LittleZanUnhandledKeyFor(true, 30u, 8u, false) ==
+                LittleZanUnhandledKey::kForward);
+  static_assert(LittleZanUnhandledKeyFor(true, 15u, 8u, false) ==
+                LittleZanUnhandledKey::kReload);
+  static_assert(LittleZanUnhandledKeyFor(true, 15u, 9u, false) ==
+                LittleZanUnhandledKey::kReloadBypassCache);
+  static_assert(LittleZanUnhandledKeyFor(true, 53u, 0u, false) ==
+                LittleZanUnhandledKey::kClose);
+  static_assert(LittleZanUnhandledKeyFor(true, 53u, 0u, true) ==
+                LittleZanUnhandledKey::kNone);
+  static_assert(LittleZanUnhandledKeyFor(true, 13u, 2u, false) ==
+                LittleZanUnhandledKey::kNone);
+  static_assert(LittleZanUnhandledKeyFor(true, 0x74u, 0u, false) ==
+                LittleZanUnhandledKey::kNone);
+  static_assert(LittleZanUnhandledKeyFor(true, 0x74u, 8u, false) ==
+                LittleZanUnhandledKey::kNone);
   static_assert(zan::AllowLittleZanNavigation("http"));
   static_assert(zan::AllowLittleZanNavigation("https"));
   for (auto scheme : {"", "file", "chrome", "data", "javascript", "mailto",

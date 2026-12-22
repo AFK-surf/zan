@@ -5,6 +5,7 @@ from cpp_host_harness import REPO_ROOT, ZAN_DIR, compile_and_run, extract_slice
 host = (ZAN_DIR / "zan_little_zan.cc").read_text()
 keyboard = extract_slice(host, "  content::KeyboardEventProcessingResult PreHandleKeyboardEvent(",
                          "  content::WebContents* OpenURLFromTab(").replace(" override", "")
+unhandled = extract_slice(host, "  void RunUnhandledKey(", "  static void Invoke(").replace("LittleZan::", "Host::").replace("static_cast<LittleZan*>", "static_cast<Host*>")
 kind = extract_slice(host, 'constexpr char kBarKind[]', 'ZanInvarLoader* LoaderFor(')
 retry = extract_slice(host, '    do {\n      surface_ = owner_->attach_ex()', '    SetTitle(')
 reclaim = extract_slice(host, '  bool ReclaimBarSlot()', '  uint64_t SurfaceKey()')
@@ -18,11 +19,59 @@ skip = extract_slice(startup, "  if (result.launch_result == LaunchResult::kWith
 
 compile_and_run(r'''
 #include <cassert>
+#include <cstdint>
+#include <deque>
 #include <string_view>
 #include <vector>
 #include <functional>
 #include <memory>
 #include <utility>
+#include "chrome/browser/ui/zan/zan_little_zan_policy.h"
+using zan::LittleZanUnhandledKey;
+using zan::LittleZanUnhandledKeyFor;
+#define BUILDFLAG(x) (IS_MAC_MODE)
+#ifndef IS_MAC_MODE
+#define IS_MAC_MODE 0
+#endif
+#define FROM_HERE 0
+namespace base {
+template <typename T>
+struct WeakPtr {
+  T* ptr = nullptr;
+  std::shared_ptr<bool> alive;
+  explicit operator bool() const { return ptr && alive && *alive; }
+  T* operator->() const { return ptr; }
+};
+template <typename T>
+struct WeakPtrFactory {
+  T* ptr;
+  std::shared_ptr<bool> alive = std::make_shared<bool>(true);
+  explicit WeakPtrFactory(T* p) : ptr(p) {}
+  WeakPtr<T> GetWeakPtr() { return {ptr, alive}; }
+  void InvalidateWeakPtrs() { *alive = false; }
+};
+template <typename MemFn, typename Weak, typename... Args>
+std::function<void()> BindOnce(MemFn fn, Weak weak, Args... args) {
+  return [fn, weak, args...]() {
+    if (weak) (weak.ptr->*fn)(args...);
+  };
+}
+struct SequencedTaskRunner {
+  std::deque<std::function<void()>> queue;
+  static SequencedTaskRunner* GetCurrentDefault() {
+    static SequencedTaskRunner inst;
+    return &inst;
+  }
+  void PostTask(int, std::function<void()> cb) { queue.push_back(std::move(cb)); }
+  void RunAll() {
+    while (!queue.empty()) {
+      auto fn = std::move(queue.front());
+      queue.pop_front();
+      fn();
+    }
+  }
+};
+}
 namespace gfx { struct Rect {}; }
 namespace views { struct Widget {}; }
 namespace url { struct Origin {}; }
@@ -95,9 +144,14 @@ struct NativeWebKeyboardEvent {
 }
 using Event = input::NativeWebKeyboardEvent;
 namespace ui {
-constexpr int VKEY_ESCAPE = 27, EF_NONE = 0;
+constexpr int VKEY_ESCAPE = 27, EF_NONE = 0, EF_SHIFT_DOWN = 1, EF_CONTROL_DOWN = 2, EF_COMMAND_DOWN = 8;
+constexpr int VKEY_O = 0x4F, VKEY_W = 0x57, VKEY_R = 0x52, VKEY_OEM_4 = 0xDB, VKEY_OEM_6 = 0xDD;
+struct Accelerator : Event {
+  Accelerator(int c, int m) : Event{c, m} {}
+};
 Event GetAcceleratorFromNativeWebKeyboardEvent(Event event) { return event; }
 }
+constexpr int kCommand = BUILDFLAG(IS_MAC) ? ui::EF_COMMAND_DOWN : ui::EF_CONTROL_DOWN;
 struct Window {
   Window* GetFocusManager() { return this; }
   bool HasPriorityHandler(Event key) {
@@ -107,7 +161,11 @@ struct Window {
   bool ProcessAccelerator(Event) { ++commands; return true; }
   int commands = 0;
   bool maximized = false;
+  bool active = true;
+  bool closed = false;
   bool IsMaximized() const { return maximized; }
+  bool IsActive() const { return active; }
+  bool IsClosed() const { return closed; }
 };
 struct StubUnhandledKeyboardEventHandler {
   int calls = 0;
@@ -156,11 +214,19 @@ struct Host {
   int surface_ = -1, kHost = 0, succeed_on = 4;
   bool maximized_ = false, active_ = true;
   int layouts = 0, omnibox_stops = 0;
+  int last_accel_code = 0, last_accel_mods = 0;
+  base::WeakPtrFactory<Host> weak_{this};
   // (as the host's Push tells the bar the window's state)
   void Push() { ++pushes; maximized_ = widget_->IsMaximized(); }
   void Layout() { ++layouts; }
   void StopOmnibox() { ++omnibox_stops; }
-  bool AcceleratorPressed(Event) { ++closes; return true; }
+  bool AcceleratorPressed(Event e) {
+    ++closes;
+    last_accel_code = e.code;
+    last_accel_mods = e.mods;
+    return true;
+  }
+''' + unhandled + r'''
   auto attach_ex() {
     return [this](const char* name, unsigned len, int clear, int flags, int*, Host* owner) {
       assert(std::string_view(name, len) == "little_zan_bar" && clear == 1);
@@ -342,6 +408,65 @@ int main() {
   assert(!host.active_ && host.pushes == pushes + 3 && host.menu_close_seq_ == 3 &&
          host.omnibox_stops == 1);
   host.menu_open_ = false;
+  // Production LittleZan::UnhandledKey + RunUnhandledKey (Windows embed Win32 VK_*
+  // and remote 1000+char codes): must consume handled shortcuts (return 1) and
+  // dispatch the exact Accelerator while leaving editing keys / inactive windows alone.
+  auto* runner = base::SequencedTaskRunner::GetCurrentDefault();
+  auto run_unhandled = [&](uint32_t code, uint32_t mods) -> int32_t {
+    int32_t consumed = Host::UnhandledKey(&host, code, mods);
+    runner->RunAll();
+    return consumed;
+  };
+  int base_closes = host.closes;
+  assert(Host::UnhandledKey(nullptr, 0x57u, 2u) == 0 && runner->queue.empty());
+  assert(run_unhandled(0x57u, 2u) == 1 && host.closes == base_closes + 1 &&
+         host.last_accel_code == ui::VKEY_W && host.last_accel_mods == kCommand);
+  assert(run_unhandled(0x4Fu, 2u) == 1 && host.closes == base_closes + 2 &&
+         host.last_accel_code == ui::VKEY_O && host.last_accel_mods == kCommand);
+  assert(run_unhandled(0xDBu, 2u) == 1 && host.closes == base_closes + 3 &&
+         host.last_accel_code == ui::VKEY_OEM_4 && host.last_accel_mods == kCommand);
+  assert(run_unhandled(0xDDu, 2u) == 1 && host.closes == base_closes + 4 &&
+         host.last_accel_code == ui::VKEY_OEM_6 && host.last_accel_mods == kCommand);
+  assert(run_unhandled(0x52u, 2u) == 1 && host.closes == base_closes + 5 &&
+         host.last_accel_code == ui::VKEY_R && host.last_accel_mods == kCommand);
+  assert(run_unhandled(0x52u, 3u) == 1 && host.closes == base_closes + 6 &&
+         host.last_accel_code == ui::VKEY_R &&
+         host.last_accel_mods == (kCommand | ui::EF_SHIFT_DOWN));
+  assert(run_unhandled(0x74u, 2u) == 1 && host.closes == base_closes + 7 &&
+         host.last_accel_code == ui::VKEY_R &&
+         host.last_accel_mods == (kCommand | ui::EF_SHIFT_DOWN));
+  assert(run_unhandled(0x74u, 0u) == 1 && host.closes == base_closes + 8 &&
+         host.last_accel_code == ui::VKEY_R && host.last_accel_mods == kCommand);
+  assert(run_unhandled(0x1Bu, 0u) == 1 && host.closes == base_closes + 9 &&
+         host.last_accel_code == ui::VKEY_W && host.last_accel_mods == kCommand);
+  // Remote 1000+char codes also dispatch cleanly.
+  assert(run_unhandled(1119u, 2u) == 1 && host.closes == base_closes + 10 &&
+         host.last_accel_code == ui::VKEY_W);
+  assert(run_unhandled(1111u, 2u) == 1 && host.closes == base_closes + 11 &&
+         host.last_accel_code == ui::VKEY_O);
+  // Editing keys & Ctrl+Delete stay unconsumed (return 0, zero posted tasks).
+  assert(run_unhandled('C', 2u) == 0 && run_unhandled('V', 2u) == 0 &&
+         run_unhandled('Z', 2u) == 0 && run_unhandled(0x2Eu, 2u) == 0 &&
+         host.closes == base_closes + 11);
+  // Escape while menu/URL overlay is open stays unconsumed so the overlay closes first;
+  // Ctrl+W / Ctrl+O still close/promote even while an overlay is open.
+  host.url_edit_open_ = true;
+  assert(run_unhandled(0x1Bu, 0u) == 0 && host.closes == base_closes + 11);
+  assert(run_unhandled(0x57u, 2u) == 1 && host.closes == base_closes + 12);
+  host.url_edit_open_ = false;
+  // Inactive or closed window never consumes or dispatches.
+  host.window.active = false;
+  assert(run_unhandled(0x57u, 2u) == 0 && host.closes == base_closes + 12);
+  host.window.active = true;
+  host.window.closed = true;
+  assert(run_unhandled(0x57u, 2u) == 0 && host.closes == base_closes + 12);
+  host.window.closed = false;
+  // Window deactivated after PostTask before RunAll must drop the queued task.
+  assert(Host::UnhandledKey(&host, 0x57u, 2u) == 1 && runner->queue.size() == 1);
+  host.window.active = false;
+  runner->RunAll();
+  assert(host.closes == base_closes + 12);
+  host.window.active = true;
 }
 ''', "little_zan_host")
 print("LITTLE_ZAN_HOST_PASS keyboard slot-pressure cold/warm startup window-state (Mock host)")
