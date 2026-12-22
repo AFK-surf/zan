@@ -277,8 +277,15 @@ pub fn shell_shortcut_caps(c : String) -> Array[String] {
 }
 
 ///| A key chord as raised 3D physical keycaps: one cap per key. `compact`: a menu row's, 17pt raised caps 3pt apart in
-///| 10.5pt words with top-lit bevel gradient, 0.5pt rim and crisp 1pt bottom keycap lip shadow; `ink_by`: their words' ink.
-pub fn sk_keys(parent : view::View, caps : Array[String], compact~ : Bool = false, ink_by~ : Option[(Bool) -> Int64] = None) -> Unit {
+///| 10.5pt words with top-lit bevel gradient, 0.5pt rim and crisp 1pt bottom keycap lip shadow; `ink_by`: their words' ink;
+///| `disabled_by`: when true, flattens the 3D bevel/shadow and dims the fill and rim so disabled menu rows read inactive.
+pub fn sk_keys(
+  parent : view::View,
+  caps : Array[String],
+  compact~ : Bool = false,
+  ink_by~ : Option[(Bool) -> Int64] = None,
+  disabled_by~ : () -> Bool = fn() { false },
+) -> Unit {
   let ink = match ink_by { Some(f) => f; None => sk_ink_soft }
   let _ = parent.box(fn(cb : view::View) -> Unit {
     let _ = cb.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(if compact { 3.0 } else { SP_4 })).shrink(view::Live::Is(0.0))
@@ -294,14 +301,19 @@ pub fn sk_keys(parent : view::View, caps : Array[String], compact~ : Bool = fals
         .center()
         .ground(view::Live::By(fn() {
           let d = lg::is_dark_in(k)
+          let off = disabled_by()
           if compact {
-            if d { 0x3A3A40D8L } else { 0xFAFAFCEDL }
+            if off {
+              if d { 0xFFFFFF0CL } else { 0x00000007L }
+            } else if d { 0x3A3A40D8L } else { 0xFAFAFCEDL }
+          } else if off {
+            lg::alpha(sk_fill(d), 0.45)
           } else {
             sk_fill(d)
           }
         }))
         .gradient(view::Live::By(fn() {
-          if !compact { return None }
+          if !compact || disabled_by() { return None }
           let d = lg::is_dark_in(k)
           Some(paint::linear_gradient(
             from=if d { 0x4A4A52E0L } else { 0xFFFFFFFFL },
@@ -311,13 +323,18 @@ pub fn sk_keys(parent : view::View, caps : Array[String], compact~ : Bool = fals
         }))
         .edge(view::Live::By(fn() {
           if compact {
-            (0.5, if lg::is_dark_in(k) { 0xFFFFFF36L } else { 0x00000024L })
+            let d = lg::is_dark_in(k)
+            if disabled_by() {
+              (0.5, if d { 0xFFFFFF16L } else { 0x00000012L })
+            } else {
+              (0.5, if d { 0xFFFFFF36L } else { 0x00000024L })
+            }
           } else {
             (0.0, 0L)
           }
         }))
         .shadow(view::Live::By(fn() {
-          if compact {
+          if compact && !disabled_by() {
             if lg::is_dark_in(k) { (0.4, 1.0, 0x00000090L) } else { (0.4, 1.0, 0x0000002CL) }
           } else {
             (0.0, 0.0, 0L)

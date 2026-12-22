@@ -1472,7 +1472,8 @@ fn sidebar_ctx_row_look(
           // (8pt row padding already clears the 8pt row corner; no extra right margin needed)
           let _ = kr.rigid().points(view::Live::Is(false))
           shell_ui::sk_keys(kr, shell_ui::shell_shortcut_caps(signals::untracked(k_fn)), compact=true,
-            ink_by=Some(fn(d) { if off_by() { zan_menu_off_ink(d) } else { zan_menu_key_ink(zan_menu_hue_ctx.get(kr), d) } }))
+            ink_by=Some(fn(d) { if off_by() { zan_menu_off_ink(d) } else { zan_menu_key_ink(zan_menu_hue_ctx.get(kr), d) } }),
+            disabled_by=off_by)
         })
       }
       None => ()
