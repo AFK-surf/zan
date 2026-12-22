@@ -131,7 +131,14 @@ def run(pionc: str, package: str, directory: Path) -> int:
     return 0
 
 
+def _configure_utf8_streams() -> None:
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="replace")
+
+
 if __name__ == "__main__":
+    _configure_utf8_streams()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("pionc")
     parser.add_argument("package", choices=("shell_ui", "zan_shell"))

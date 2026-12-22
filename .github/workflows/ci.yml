@@ -1967,7 +1967,7 @@ jobs:
           path: ${{ runner.temp }}\zan-cpp-cas
           key: ${{ steps.cpp-cas.outputs.cache-primary-key }}
 
-      - name: Save Windows shell_ui test reach snapshot
+      - name: Save Windows test reach snapshots
         id: reach-save
         if: github.ref == 'refs/heads/main' && steps.reach.outputs.cache-hit != 'true' && github.event_name == 'push'
         uses: actions/cache/save@v4

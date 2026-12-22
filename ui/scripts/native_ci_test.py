@@ -209,18 +209,75 @@ class NativeCI(unittest.TestCase):
                 self.assertEqual(step.call_args.args[0], ["python", "ui/scripts/run_win_tests.py", *args])
 
     def test_windows_reach_inventory(self):
-        for browser in (True, False):
-            env = dict(self._base_win_ci_env(browser_changed=browser), ZAN_REACH_DIR=str(self.root))
+        for reach_enabled in (True, False):
+            for browser in (True, False):
+                with self.subTest(reach_enabled=reach_enabled, browser=browser):
+                    env = self._base_win_ci_env(browser_changed=browser)
+                    if reach_enabled:
+                        env["ZAN_REACH_DIR"] = str(self.root)
+                    with mock.patch.object(run_win_ci, "_run_step", return_value=(0, "")) as step:
+                        rc, out, _ = run_win_ci.run_lane_a(env, cwd=str(self.root), python_exe="python")
+                    self.assertEqual(rc, 0, out)
+                    first, second, third = step.call_args_list[:3]
+                    if reach_enabled:
+                        self.assertEqual(first.args[0], ["python", "ui/scripts/pion_reach_cache.py", "mock-pionc", "shell_ui"])
+                        self.assertEqual(second.args[0], ["python", "ui/scripts/pion_reach_cache.py", "mock-pionc", "zan_shell"])
+                        self.assertEqual(first.kwargs["env"].get("ZAN_REACH_DIR"), str(self.root))
+                        self.assertEqual(second.kwargs["env"].get("ZAN_REACH_DIR"), str(self.root))
+                    else:
+                        self.assertEqual(first.args[0], ["mock-pionc", "test", "ui/packages/shell_ui"])
+                        self.assertEqual(second.args[0], ["mock-pionc", "test", "ui/packages/zan_shell"])
+                    self.assertNotIn("ZAN_RUNTIME_INVENTORY_OUT", first.kwargs["env"])
+                    self.assertNotIn("ZAN_RUNTIME_INVENTORY_OUT", third.kwargs["env"])
+                    if browser:
+                        self.assertEqual(second.kwargs["env"]["ZAN_RUNTIME_INVENTORY_OUT"], env["INVENTORY"])
+                    else:
+                        self.assertNotIn("ZAN_RUNTIME_INVENTORY_OUT", second.kwargs["env"])
+
+        # Pre-existing inventory fails closed before invoking zan_shell via pion_reach_cache.py.
+        env = dict(self._base_win_ci_env(browser_changed=True), ZAN_REACH_DIR=str(self.root))
+        inv_path = Path(env["INVENTORY"])
+        inv_path.write_text("stale\n", encoding="utf-8")
+        try:
             with mock.patch.object(run_win_ci, "_run_step", return_value=(0, "")) as step:
-                run_win_ci.run_lane_a(env, cwd=str(self.root), python_exe="python")
-            first, second = step.call_args_list[:2]
-            self.assertEqual(first.args[0], ["python", "ui/scripts/pion_reach_cache.py", "mock-pionc", "shell_ui"])
-            self.assertNotIn("ZAN_RUNTIME_INVENTORY_OUT", first.kwargs["env"])
-            self.assertEqual(second.args[0], ["mock-pionc", "test", "ui/packages/zan_shell"])
-            if browser:
-                self.assertEqual(second.kwargs["env"]["ZAN_RUNTIME_INVENTORY_OUT"], env["INVENTORY"])
-            else:
-                self.assertNotIn("ZAN_RUNTIME_INVENTORY_OUT", second.kwargs["env"])
+                rc, out, _ = run_win_ci.run_lane_a(env, cwd=str(self.root), python_exe="python")
+            self.assertEqual(rc, 1)
+            self.assertIn("runtime inventory path already exists", out)
+            self.assertEqual([call.args[0] for call in step.call_args_list], [
+                ["python", "ui/scripts/pion_reach_cache.py", "mock-pionc", "shell_ui"],
+            ])
+        finally:
+            inv_path.unlink(missing_ok=True)
+
+        # Windows-style backslash paths pass through run_lane_a verbatim.
+        win_reach = r"D:\a\_temp\zan-reach"
+        win_inv = r"D:\a\_temp\zan-inventory-1-1.tsv"
+        env = dict(self._base_win_ci_env(browser_changed=True), ZAN_REACH_DIR=win_reach, INVENTORY=win_inv)
+        with mock.patch.object(run_win_ci.os.path, "exists", return_value=False), \
+                mock.patch.object(run_win_ci, "_run_step", return_value=(0, "")) as step:
+            rc, out, _ = run_win_ci.run_lane_a(env, cwd=str(self.root), python_exe="python")
+        self.assertEqual(rc, 0, out)
+        second = step.call_args_list[1]
+        self.assertEqual(second.args[0], ["python", "ui/scripts/pion_reach_cache.py", "mock-pionc", "zan_shell"])
+        self.assertEqual(second.kwargs["env"]["ZAN_REACH_DIR"], win_reach)
+        self.assertEqual(second.kwargs["env"]["ZAN_RUNTIME_INVENTORY_OUT"], win_inv)
+
+        # Non-zero exit from zan_shell reach wrapper stops Lane A before dll build.
+        env = dict(self._base_win_ci_env(browser_changed=False), ZAN_REACH_DIR=str(self.root))
+        with mock.patch.object(run_win_ci, "_run_step", side_effect=[(0, "shell ok\n"), (7, "zan fail\n")]) as step:
+            rc, out, _ = run_win_ci.run_lane_a(env, cwd=str(self.root), python_exe="python")
+        self.assertEqual(rc, 7)
+        self.assertIn("zan fail", out)
+        self.assertEqual(len(step.call_args_list), 2)
+
+        # UTF-8 stream helper configures stdout/stderr with utf-8 + replace when reconfigure exists.
+        mock_out = mock.Mock()
+        mock_err = mock.Mock()
+        with mock.patch.object(pion_reach_cache.sys, "stdout", mock_out), \
+                mock.patch.object(pion_reach_cache.sys, "stderr", mock_err):
+            pion_reach_cache._configure_utf8_streams()
+        mock_out.reconfigure.assert_called_once_with(encoding="utf-8", errors="replace")
+        mock_err.reconfigure.assert_called_once_with(encoding="utf-8", errors="replace")
 
     def test_reach_baselines_and_publication(self):
         package = "zan_shell"
