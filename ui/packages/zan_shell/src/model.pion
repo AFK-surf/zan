@@ -269,6 +269,8 @@ pub struct SidebarSnapshot {
   ///| The host provides the non-modal right-side floating Boosts overlay (`openCommandOverlay` intent `"boost"`),
   ///| 20 font stacks, custom Boost names and `colorSaturation` (hostCaps.boostFloatingV1).
   pub boost_floating_v1 : Bool
+  ///| The host handles the Welcome onboarding overlay (`openCommandOverlay` intent `"welcome"`, hostCaps.welcomeOverlayV1).
+  pub welcome_overlay_v1 : Bool
   pub zoom_percent : Int
   pub is_fullscreen : Bool
   pub app_menu_toggle_seq : Int
@@ -365,7 +367,7 @@ pub fn SidebarSnapshot::empty() -> SidebarSnapshot {
     sidebar_transient_dismiss_capable:false, sidebar_dismiss_seq:0,
     popup_capable:false, tab_batch_capable:false, tab_batch_v2:false, webview_split_drag_capable:false, update_space_capable:false, sidebar_push_capable:false, sidebar_push_docked:0, reorder_spaces_capable:false, popup_surface:None, popup_closed:None,
     can_open_window: false, can_open_incognito: false,
-    app_menu_v2: false, boost_floating_v1: false, zoom_percent: 100, is_fullscreen: false, app_menu_toggle_seq: 0,
+    app_menu_v2: false, boost_floating_v1: false, welcome_overlay_v1: false, zoom_percent: 100, is_fullscreen: false, app_menu_toggle_seq: 0,
     host_ui_action_seq: 0, host_ui_action: "",
     window_id: "",
     active_profile_id: "",
@@ -1209,6 +1211,7 @@ pub fn parse_snapshot_packet(raw : String) -> SnapshotPacket {
   let mut can_open_incognito = false
   let mut app_menu_v2 = false
   let mut boost_floating_v1 = false
+  let mut welcome_overlay_v1 = false
   let mut zoom_percent = 100
   let mut is_fullscreen = false
   let mut app_menu_toggle_seq = 0
@@ -1355,9 +1358,10 @@ pub fn parse_snapshot_packet(raw : String) -> SnapshotPacket {
     else if sj_key_eq(j, "sidebarDismissSeq") { sidebar_dismiss_seq = sj_read_int(j, 0) }
     else if sj_key_eq(j, "sidebarPushDocked") { sidebar_push_docked = sj_read_int(j, 0) }
     else if sj_key_eq(j, "hostCaps") {
-      let (p, b, b2, wsd, us, si2, pw, dismiss, push, reorder, am2, bf1) = sj_host_caps(j)
+      let (p, b, b2, wsd, us, si2, pw, dismiss, push, reorder, am2, bf1, wo1) = sj_host_caps(j)
       app_menu_v2 = am2
       boost_floating_v1 = bf1
+      welcome_overlay_v1 = wo1
       sidebar_push_capable = push
       reorder_spaces_capable = reorder
       sidebar_transient_dismiss_capable = dismiss
@@ -1433,7 +1437,7 @@ pub fn parse_snapshot_packet(raw : String) -> SnapshotPacket {
     reorder_spaces_capable,
     popup_surface, popup_closed,
     can_open_window: private_window_v1 && can_open_window, can_open_incognito: private_window_v1 && can_open_incognito,
-    app_menu_v2, boost_floating_v1, zoom_percent: if app_menu_v2 && zoom_percent > 0 { zoom_percent } else { 100 },
+    app_menu_v2, boost_floating_v1, welcome_overlay_v1, zoom_percent: if app_menu_v2 && zoom_percent > 0 { zoom_percent } else { 100 },
     is_fullscreen: app_menu_v2 && is_fullscreen, app_menu_toggle_seq: if app_menu_v2 { app_menu_toggle_seq } else { 0 },
     host_ui_action_seq, host_ui_action,
     window_id, active_profile_id, active_space_id, is_off_the_record, window_translucent, favicon_scope,
@@ -1930,6 +1934,8 @@ pub struct SidebarStore {
   pub app_menu_v2 : signals::Signal[Bool]
   ///| The host supports the non-modal right-side floating Boosts overlay and full Arc Boosts 2.0 fields (hostCaps.boostFloatingV1).
   pub boost_floating_v1 : signals::Signal[Bool]
+  ///| The host handles the Welcome onboarding overlay (`openCommandOverlay` intent `"welcome"`, hostCaps.welcomeOverlayV1).
+  pub welcome_overlay_v1 : signals::Signal[Bool]
   pub zoom_percent : signals::Signal[Int]
   pub is_fullscreen : signals::Signal[Bool]
   ///| (Alt+F / F10: the times the host asked since this surface's first snapshot, each one a toggle of the Zan Menu;
@@ -2352,6 +2358,7 @@ pub fn SidebarStore::new(
     can_open_window: signals::signal(false),
     app_menu_v2: signals::signal(false),
     boost_floating_v1: signals::signal(false),
+    welcome_overlay_v1: signals::signal(false),
     zoom_percent: signals::signal(100),
     is_fullscreen: signals::signal(false),
     app_menu_toggle_seq: signals::signal(0),
@@ -4060,6 +4067,7 @@ fn SidebarStore::apply_snapshot_inner(self : SidebarStore, snap : SidebarSnapsho
   self.can_open_window.set(snap.can_open_window)
   self.app_menu_v2.set(snap.app_menu_v2)
   self.boost_floating_v1.set(snap.boost_floating_v1)
+  self.welcome_overlay_v1.set(snap.welcome_overlay_v1)
   if snap.boost_floating_v1 && self.boost_open.untracked() {
     self.boost_open.set(false)
   }

@@ -156,7 +156,13 @@ fn sp_matches_filter(query : String, haystack : String) -> Bool {
 
 ///| Whether page `tab` has anything for `q`: a page the panel is given answers by its own `check` (`given`), else by
 ///| its name.
-fn sp_tab_has_match(tab : Int, q : String, general_has_match : Option[(String) -> Bool], given : Array[(Int, String, Option[(String) -> Bool])]) -> Bool {
+fn sp_tab_has_match(
+  tab : Int,
+  q : String,
+  general_has_match : Option[(String) -> Bool],
+  about_has_match : Option[(String) -> Bool],
+  given : Array[(Int, String, Option[(String) -> Bool])],
+) -> Bool {
   for g in given {
     if g.0 == tab {
       return match g.2 {
@@ -173,7 +179,10 @@ fn sp_tab_has_match(tab : Int, q : String, general_has_match : Option[(String) -
   } else if tab == SETTINGS_TAB_SHORTCUTS {
     sp_matches_filter(q, sp_kw_shortcuts())
   } else {
-    sp_matches_filter(q, sp_kw_about)
+    match about_has_match {
+      Some(check) => check(q)
+      None => sp_matches_filter(q, sp_kw_about)
+    }
   }
 }
 
@@ -765,6 +774,10 @@ pub fn shell_settings_matches_filter(query : String, haystack : String) -> Bool 
   sp_matches_filter(query, haystack)
 }
 
+pub fn shell_settings_about_base_matches(query : String) -> Bool {
+  sp_matches_filter(query, sp_kw_about)
+}
+
 pub fn build_settings_panel(
   root : view::View,
   props : SettingsPanelProps,
@@ -777,6 +790,7 @@ pub fn build_settings_panel(
   extra_boosts~ : Option[(view::View, () -> String) -> Unit] = None,
   boosts_has_match~ : Option[(String) -> Bool] = None,
   extra_about~ : Option[(view::View, () -> String) -> Unit] = None,
+  about_has_match~ : Option[(String) -> Bool] = None,
   open_url~ : Option[(String) -> Unit] = None,
   banner~ : Option[(view::View) -> Unit] = None,
   on_escape~ : Option[() -> Bool] = None,
@@ -811,7 +825,7 @@ pub fn build_settings_panel(
     (SETTINGS_TAB_SPACES, "spaces", spaces_has_match),
     (SETTINGS_TAB_BOOSTS, "boosts", boosts_has_match),
   ]
-  let has_match = fn(tab : Int, q : String) -> Bool { sp_tab_has_match(tab, q, general_has_match, given) }
+  let has_match = fn(tab : Int, q : String) -> Bool { sp_tab_has_match(tab, q, general_has_match, about_has_match, given) }
   let filter_query = fn() -> String {
     match props.filter_field {
       Some(f) => f.text()
