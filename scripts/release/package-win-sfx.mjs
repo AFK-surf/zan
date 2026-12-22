@@ -21,7 +21,7 @@
 // builds them once: the packer is the release tool (updater/pion, buildPionTool), the stub what
 // buildWinPionExe makes of setup (or setup/machine) at this --version. Either must exist; neither skips the
 // signing or the --verify read-back below. Without them both are built here, as for a release.
-import { execFileSync } from "node:child_process";
+import { spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -30,6 +30,17 @@ import { createWinSigner, CREDENTIAL_ENV_KEYS } from "./sign-win.mjs";
 import { buildPionTool, buildWinPionExe } from "./win-pion-build.mjs";
 
 const UNSIGNED = { enabled: false, async signFiles() {} };
+
+function runAsync(cmd, args, opts = {}) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(cmd, args, { stdio: "inherit", ...opts });
+    child.on("error", reject);
+    child.on("close", (code, signal) => {
+      if (code === 0 && !signal) resolve();
+      else reject(new Error(`${cmd} ${args.join(" ")} exited with code ${code ?? "null"} (signal ${signal ?? "none"})`));
+    });
+  });
+}
 
 /**
  * Packs `src` into the installer `outPath`, which exists afterwards only if it could be read back the way
@@ -54,7 +65,10 @@ export async function packWinSfx({ src, version, outPath, uiExe = "", scope = "u
   if (exposed.length > 0) {
     throw new Error(`packWinSfx starts pionc and the packer from this environment: take ${exposed.join(", ")} out of it first.`);
   }
-  const run = { buildPionTool, buildWinPionExe, execFileSync, ...tools };
+  const run = { buildPionTool, buildWinPionExe, ...tools };
+  const runPacker = tools.execFileSync
+    ? (cmd, args, opts) => Promise.resolve(tools.execFileSync(cmd, args, opts))
+    : runAsync;
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "zan-sfx-pack-"));
   try {
     const stubExe = givenStubExe || path.join(tmpDir, "zan-setup.exe");
@@ -82,10 +96,10 @@ export async function packWinSfx({ src, version, outPath, uiExe = "", scope = "u
       if (packedUi) packArgs.push("--ui", packedUi);
       packArgs.push("--uninstaller", uninstallerExe);
     }
-    run.execFileSync(packBin, ["setup-pack", ...packArgs], { stdio: "inherit" });
+    await runPacker(packBin, ["setup-pack", ...packArgs], { stdio: "inherit" });
     await signer.signFiles([outPath]);
     // The signature sits behind the trailer the stub looks for: read the finished file back as the stub will.
-    run.execFileSync(packBin, ["setup-pack", "--verify", outPath, "--version", version, ...(signer.enabled ? ["--require-signature"] : [])], {
+    await runPacker(packBin, ["setup-pack", "--verify", outPath, "--version", version, ...(signer.enabled ? ["--require-signature"] : [])], {
       stdio: "inherit",
     });
   } catch (err) {

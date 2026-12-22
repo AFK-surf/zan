@@ -15,13 +15,14 @@ Repository-level release policy for `AFK-surf/zan`, enforced by `scripts/release
 - `release-cut.mjs plan` paginates all open PRs (fail-closed on truncation) into `blocks_freeze`, `release_critical`, and `parallel_safe`.
 - `prepare --dispatch-dry-run` verifies remote `main`'s `engine-manifest.json` matches `--version` and that no `release.yml` run is active before lifting `ZAN_ENGINE_FREEZE`.
 
-## 3. Mac-First, Then Win & Zero-Leak GCP
+## 3. Parallel Host Cuts, Platform Decoupling & Zero-Leak GCP
 
-1. **Mac first**: Build (`build-mac-host.mjs` under `zan-chromium-lock`), upload (`upload-engine-r2.mjs` via CF API Token, or `wrangler r2 object put --remote` fallback when `wrangler` is in `PATH` and every object is `< 300 MiB`), and verify `HEAD 200` + `content-length` on `https://engine.zan.bz` before promoting `<outDir>/<ver>-darwin-arm64.manifest.json`. Even on Windows-only drift, the current macOS host must verify `status=current` + `HEAD 200` first.
-2. **Two-host builder mode**: When `cut-hosts` runs on a build host without `gh` CLI (e.g. `sf-00`), handle PR triage, `ZAN_ENGINE_FREEZE`, and `ZAN_RELEASE_CUT_LOCK` from the control host and invoke `cut-hosts --external-github-coordination --skip-freeze --allow-open-engine-prs "<reason>"` (both companion flags are required; missing either fails closed).
-3. **Retry safety**: Build outputs are staged under `<outDir>/.staging/` and promoted atomically only after upload + `HEAD 200`. Retries reuse already-verified platform snippets without re-uploading immutable R2 keys.
-4. **Win GCP hygiene**: Single human `gcloud auth login` only (rejects IAM/WIF, credential override env vars, and impersonation). Full-phase `try/catch` cleanup (`--cleanup --run-id <id>`) + `0 instances / 0 disks / 0 routers` audit.
-5. **Local 2-version warm baselines**: Keep the latest 2 archives per platform in `~/.cache/zan-release-baselines` for automatic `.zdelta` generation.
+1. **Parallel `--platform all` (default)**: When both `darwin-arm64` and `win32-x64` have drift and human `gcloud auth login` is already active, `cut-hosts --version X.Y.Z` runs the macOS phase (`build-mac-host.mjs` under `zan-chromium-lock` + R2 upload + `HEAD 200` + atomic promote) and the Windows GCP phase (`gcp-win-release.mjs` + `HEAD 200` + GCP zero-resource audit + atomic promote) concurrently via `Promise.allSettled`. If one side fails, the other side's verified manifest is preserved on disk; when Windows executes a fresh build, `gcp-win-release.mjs` cleans up its VM/disk on exit and `release-cut.mjs` runs a post-build `0 instances / 0 disks / 0 routers` audit (or `--cleanup` + audit on Win failure) before reporting both sides' statuses.
+2. **Zero-wait decoupled `--platform darwin-arm64` / `win32-x64`**: While waiting for a human to complete `gcloud auth login`, start macOS immediately with `cut-hosts --version X.Y.Z --platform darwin-arm64` (skips `gcloud` auth completely; cleanly skips if Mac has 0 drift). Once `gcloud auth login` succeeds, run `cut-hosts --version X.Y.Z --platform win32-x64` — this verifies the promoted `<outDir>/<ver>-darwin-arm64.manifest.json` objects via `HEAD 200` + `content-length` + full `GET` SHA-256 (or verifies `status=current` + `HEAD 200` when Mac has 0 drift) and fails closed before touching GCP if Mac still has unbuilt drift or corrupted objects.
+3. **Two-host builder mode**: When `cut-hosts` runs on a build host without `gh` CLI (e.g. `sf-00`), handle PR triage, `ZAN_ENGINE_FREEZE`, and `ZAN_RELEASE_CUT_LOCK` from the control host and invoke `cut-hosts --external-github-coordination --skip-freeze --allow-open-engine-prs "<reason>"` (both companion flags are required; missing either fails closed).
+4. **Retry safety**: Build outputs are staged under `<outDir>/.staging/` and promoted atomically only after upload (`upload-engine-r2.mjs` via CF API Token, or `wrangler r2 object put --remote` fallback when `wrangler` is in `PATH` and every object is `< 300 MiB`) + `HEAD 200` + `content-length`. Retries reuse already-promoted platform snippets after `HEAD 200` + `GET` SHA-256 verification without creating new GCP instances or re-uploading immutable R2 keys; staged Windows recovery also enforces the `0 instances / 0 disks / 0 routers` audit before promotion and on recovery failure.
+5. **Win GCP hygiene**: Single human `gcloud auth login` only (rejects IAM/WIF, credential override env vars, and impersonation). Fresh builds run full-phase `try/catch` cleanup (`--cleanup --run-id <id>`) + `0 instances / 0 disks / 0 routers` audit; reused promoted Win manifests create no GCP instances; staged recovery failures also run the zero-resource audit.
+6. **Local 2-version warm baselines**: Keep the latest 2 archives per platform in `~/.cache/zan-release-baselines` for automatic `.zdelta` generation.
 
 ## 4. One-Run Two-Use & Human Publish Gate
 
@@ -33,6 +34,9 @@ Repository-level release policy for `AFK-surf/zan`, enforced by `scripts/release
 ```bash
 node scripts/release/release-cut.mjs plan
 node scripts/release/release-cut.mjs cut-hosts --version X.Y.Z
+# Or overlap Mac build while waiting for human gcloud auth login:
+node scripts/release/release-cut.mjs cut-hosts --version X.Y.Z --platform darwin-arm64
+node scripts/release/release-cut.mjs cut-hosts --version X.Y.Z --platform win32-x64
 node scripts/release/release-cut.mjs prepare --version X.Y.Z --update-manifest
 node scripts/release/release-cut.mjs prepare --version X.Y.Z --dispatch-dry-run
 node scripts/release/release-cut.mjs publish --run-id <RUN_ID>

@@ -3,7 +3,7 @@
 // Zero external dependencies; reuses repository SSOT modules. All external commands and HTTP
 // probes route through an injectable runner for deterministic offline testing.
 import crypto from "node:crypto";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -53,10 +53,11 @@ const FORBIDDEN_GCLOUD_ENV_VARS = [
   "CLOUDSDK_AUTH_IMPERSONATE_SERVICE_ACCOUNT",
   "CLOUDSDK_CORE_IMPERSONATE_SERVICE_ACCOUNT",
 ];
+const VALID_CUT_PLATFORMS = new Set(["all", ...PLATFORMS]);
 const ALLOWED_FLAGS = {
   plan: new Set(["--repo", "--head", "--json"]),
   "cut-hosts": new Set([
-    "--repo", "--version", "--out-dir", "--prev-mac", "--prev-win", "--baseline-dir",
+    "--repo", "--version", "--platform", "--out-dir", "--prev-mac", "--prev-win", "--baseline-dir",
     "--min-free-gib", "--allow-open-engine-prs", "--skip-freeze", "--external-github-coordination",
     "--dry-run", "--json",
   ]),
@@ -83,6 +84,133 @@ const OPEN_PRS_GRAPHQL = `query($owner: String!, $name: String!, $cursor: String
 const defaultRepoDir = () => path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
 const defaultRun = (cmd, args, opts = {}) =>
   execFileSync(cmd, args, { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], maxBuffer: 64 * 1024 * 1024, ...opts });
+
+const DEFAULT_TAIL_BUFFER_BYTES = 64 * 1024;
+const DEFAULT_KILL_GRACE_MS = 5000;
+
+function appendTailBuffer(state, chunk, limit) {
+  if (limit <= 0) return;
+  if (chunk.length >= limit) {
+    state.chunks = [chunk.subarray(chunk.length - limit)];
+    state.bytes = limit;
+    return;
+  }
+  state.chunks.push(chunk);
+  state.bytes += chunk.length;
+  while (state.bytes > limit && state.chunks.length > 0) {
+    const excess = state.bytes - limit;
+    const head = state.chunks[0];
+    if (head.length <= excess) {
+      state.chunks.shift();
+      state.bytes -= head.length;
+    } else {
+      state.chunks[0] = head.subarray(excess);
+      state.bytes -= excess;
+    }
+  }
+}
+
+export function defaultRunAsync(cmd, args, opts = {}) {
+  const {
+    maxBuffer = 64 * 1024 * 1024,
+    captureOutput = true,
+    tailBytes = DEFAULT_TAIL_BUFFER_BYTES,
+    killGraceMs = DEFAULT_KILL_GRACE_MS,
+    encoding = "utf8",
+    spawnImpl = spawn,
+    ...spawnOpts
+  } = opts;
+  return new Promise((resolve, reject) => {
+    const child = spawnImpl(cmd, args, { stdio: ["ignore", "pipe", "pipe"], ...spawnOpts });
+    const stdoutState = { chunks: [], bytes: 0 };
+    const stderrState = { chunks: [], bytes: 0 };
+    let settled = false;
+    let overflowError = null;
+    let killSignalError = null;
+    let killTimer = null;
+    const clearKillTimer = () => {
+      if (killTimer) {
+        clearTimeout(killTimer);
+        killTimer = null;
+      }
+    };
+    const finish = (fn, val) => {
+      if (settled) return;
+      settled = true;
+      clearKillTimer();
+      fn(val);
+    };
+    const triggerOverflow = (streamName) => {
+      if (overflowError) return;
+      overflowError = new Error(`${cmd} ${streamName} maxBuffer (${maxBuffer}) exceeded`);
+      try { child.kill("SIGTERM"); } catch {}
+      killTimer = setTimeout(() => {
+        try { child.kill("SIGKILL"); } catch {}
+      }, killGraceMs);
+      killTimer.unref?.();
+    };
+    const handleChunk = (state, chunk, streamName) => {
+      if (!captureOutput) {
+        appendTailBuffer(state, chunk, tailBytes);
+        return;
+      }
+      if (overflowError) return;
+      state.bytes += chunk.length;
+      if (state.bytes > maxBuffer) {
+        triggerOverflow(streamName);
+        return;
+      }
+      state.chunks.push(chunk);
+    };
+    child.stdout?.on("data", (chunk) => handleChunk(stdoutState, Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk), "stdout"));
+    child.stderr?.on("data", (chunk) => handleChunk(stderrState, Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk), "stderr"));
+    child.on("error", (err) => {
+      if (overflowError) {
+        killSignalError ||= err;
+        return;
+      }
+      finish(reject, err);
+    });
+    child.on("close", (code, signal) => {
+      const stdoutBuf = Buffer.concat(stdoutState.chunks);
+      const stderrBuf = Buffer.concat(stderrState.chunks);
+      const stdout = encoding && encoding !== "buffer" ? stdoutBuf.toString(encoding) : stdoutBuf;
+      const stderr = encoding && encoding !== "buffer" ? stderrBuf.toString(encoding) : stderrBuf;
+      if (overflowError) {
+        overflowError.status = code;
+        overflowError.signal = signal;
+        overflowError.stdout = stdout;
+        overflowError.stderr = stderr;
+        if (killSignalError) overflowError.killError = killSignalError;
+        finish(reject, overflowError);
+        return;
+      }
+      if (code === 0 && !signal) {
+        finish(resolve, stdout);
+      } else {
+        const detail = typeof stderr === "string" && stderr.trim() ? `: ${stderr.trim()}` : "";
+        const err = new Error(`Command failed: ${cmd} ${args.join(" ")} (code=${code ?? "null"}, signal=${signal ?? "none"})${detail}`);
+        err.status = code;
+        err.signal = signal;
+        err.stdout = stdout;
+        err.stderr = stderr;
+        finish(reject, err);
+      }
+    });
+  });
+}
+
+function normalizeCutPlatform(raw) {
+  if (raw === undefined) return "all";
+  if (typeof raw !== "string") {
+    throw new Error(`Invalid --platform ${JSON.stringify(raw)} (expected all | darwin-arm64 | win32-x64)`);
+  }
+  const clean = raw.trim();
+  if (!clean || !VALID_CUT_PLATFORMS.has(clean)) {
+    throw new Error(`Invalid --platform ${JSON.stringify(raw)} (expected all | darwin-arm64 | win32-x64)`);
+  }
+  return clean;
+}
 
 function defaultGetFreeBytes(targetDir) {
   let probe = path.resolve(targetDir);
@@ -336,7 +464,7 @@ async function verifyArtifactHead200(r2BaseUrl, artifact, fetchImpl) {
 }
 
 async function uploadReleaseArtifactsToR2({
-  repo, r2BaseUrl, files, run, env, fetchImpl = fetch, existsSync = fs.existsSync, statSync = fs.statSync,
+  repo, r2BaseUrl, files, run, runAsync, env, fetchImpl = fetch, existsSync = fs.existsSync, statSync = fs.statSync,
 }) {
   const r2Auth = resolveR2UploadAuth({ env, existsSync });
   if (!r2Auth) {
@@ -347,7 +475,8 @@ async function uploadReleaseArtifactsToR2({
   if (r2Auth.method === "api") {
     const uploadArgs = [path.join(repo, "engine", "scripts", "upload-engine-r2.mjs"), "--r2-base-url", r2BaseUrl];
     for (const { localPath, r2Key } of files) uploadArgs.push("--file", `${localPath}:${r2Key}`);
-    run(process.execPath, uploadArgs, { cwd: repo, env });
+    if (runAsync) await runAsync(process.execPath, uploadArgs, { cwd: repo, env, captureOutput: false });
+    else run(process.execPath, uploadArgs, { cwd: repo, env });
     return "api";
   }
   await uploadEngineFilesWithWrangler(
@@ -452,11 +581,11 @@ function checkHumanGcloudAuth(run, env = process.env) {
   return { account, gcloudEnv };
 }
 
-function auditZeroGcpResources(project, run, env) {
+async function auditZeroGcpResources(project, runAsync, env) {
   const remaining = {};
   for (const kind of ["instances", "disks", "routers"]) {
     const out = String(
-      run("gcloud", ["compute", kind, "list", `--project=${project}`, "--filter=name~^zan-", "--format=value(name)"], { env }) || "",
+      (await runAsync("gcloud", ["compute", kind, "list", `--project=${project}`, "--filter=name~^zan-", "--format=value(name)"], { env })) || "",
     ).trim();
     remaining[kind] = out ? out.split(/\r?\n/).map((s) => s.trim()).filter(Boolean) : [];
   }
@@ -498,8 +627,15 @@ function listCandidateSnippets(outDir, version, platform) {
   return candidates;
 }
 
+async function verifyRemoteObjectIntegrity(r2BaseUrl, obj, fetchImpl) {
+  const fullUrl = `${r2BaseUrl}/${obj.url}`;
+  const head = await verifyR2Head200(fullUrl, fetchImpl, { expectedSize: obj.size });
+  await verifyObjectSha256(fullUrl, obj.sha256, fetchImpl);
+  return head;
+}
+
 async function tryReuseVerifiedSnippet({
-  repo, baseManifest, platform, version, engineVersion, outDir, r2BaseUrl, fetchImpl, run, env, gcloudEnv, existsSync, statSync,
+  repo, baseManifest, platform, version, engineVersion, outDir, r2BaseUrl, fetchImpl, run, runAsync, env, gcloudEnv, existsSync, statSync,
 }) {
   const promotedPath = path.join(outDir, `${version}-${platform}.manifest.json`);
   for (const { filePath, staged } of listCandidateSnippets(outDir, version, platform)) {
@@ -527,7 +663,7 @@ async function tryReuseVerifiedSnippet({
       let allPresent = true;
       for (const obj of objects) {
         try {
-          headChecks.push(await verifyR2Head200(`${r2BaseUrl}/${obj.url}`, fetchImpl, { expectedSize: obj.size }));
+          headChecks.push(await verifyRemoteObjectIntegrity(r2BaseUrl, obj, fetchImpl));
         } catch (err) {
           if (err.httpStatus === 404) { allPresent = false; break; }
           throw err;
@@ -542,10 +678,8 @@ async function tryReuseVerifiedSnippet({
     const missing = [];
     let presentCount = 0;
     for (const obj of objects) {
-      const fullUrl = `${r2BaseUrl}/${obj.url}`;
       try {
-        headChecks.push(await verifyR2Head200(fullUrl, fetchImpl, { expectedSize: obj.size }));
-        await verifyObjectSha256(fullUrl, obj.sha256, fetchImpl);
+        headChecks.push(await verifyRemoteObjectIntegrity(r2BaseUrl, obj, fetchImpl));
         presentCount++;
       } catch (err) {
         if (err.httpStatus === 404) {
@@ -569,19 +703,19 @@ async function tryReuseVerifiedSnippet({
         await verifyLocalFileIntegrity(localPath, obj.size, obj.sha256);
         backfillFiles.push({ localPath, r2Key: obj.url });
       }
-      await uploadReleaseArtifactsToR2({ repo, r2BaseUrl, files: backfillFiles, run, env, fetchImpl, existsSync, statSync });
+      await uploadReleaseArtifactsToR2({ repo, r2BaseUrl, files: backfillFiles, run, runAsync, env, fetchImpl, existsSync, statSync });
       for (const obj of missing) {
-        const fullUrl = `${r2BaseUrl}/${obj.url}`;
-        headChecks.push(await verifyR2Head200(fullUrl, fetchImpl, { expectedSize: obj.size }));
-        await verifyObjectSha256(fullUrl, obj.sha256, fetchImpl);
+        headChecks.push(await verifyRemoteObjectIntegrity(r2BaseUrl, obj, fetchImpl));
       }
     }
 
     if (platform === "win32-x64") {
       const gcpConfig = loadReleaseConfig(repo);
-      const audit = auditZeroGcpResources(gcpConfig.project, run, gcloudEnv);
+      const audit = await auditZeroGcpResources(gcpConfig.project, runAsync || ((c, a, o) => Promise.resolve(run(c, a, o))), gcloudEnv);
       if (!audit.clean) {
-        throw new Error(`Refusing to promote staged win32-x64 snippet: leftover GCP resources ${JSON.stringify(audit.remaining)}`);
+        const err = new Error(`Refusing to promote staged win32-x64 snippet: leftover GCP resources ${JSON.stringify(audit.remaining)}`);
+        err.cleanupAudit = audit;
+        throw err;
       }
     }
     atomicWriteJson(promotedPath, snippet);
@@ -608,6 +742,11 @@ export async function runPlan(opts, deps = {}) {
         ? [`node scripts/release/release-cut.mjs prepare --version ${nextVersion} --update-manifest`]
         : [
             `node scripts/release/release-cut.mjs cut-hosts --version ${nextVersion}`,
+            ...(driftedPlatforms.includes("darwin-arm64") && driftedPlatforms.includes("win32-x64")
+              ? [
+                  `# Or overlap while awaiting human gcloud auth login: cut-hosts --version ${nextVersion} --platform darwin-arm64, then --platform win32-x64`,
+                ]
+              : []),
             `node scripts/release/release-cut.mjs prepare --version ${nextVersion} --update-manifest`,
           ];
 
@@ -620,6 +759,7 @@ export async function runPlan(opts, deps = {}) {
 
 export async function runCutHosts(opts, deps = {}) {
   const run = deps.run || defaultRun;
+  const runAsync = deps.runAsync || (deps.run ? (cmd, args, o) => Promise.resolve(run(cmd, args, o)) : defaultRunAsync);
   const fetchImpl = deps.fetchImpl || fetch;
   const getFreeBytes = deps.getFreeBytes || defaultGetFreeBytes;
   const env = deps.env || process.env;
@@ -629,6 +769,7 @@ export async function runCutHosts(opts, deps = {}) {
   const statSync = deps.statSync || fs.statSync;
 
   const version = normalizeVersion(opts.version);
+  const targetPlatform = normalizeCutPlatform(opts.platform);
   const externalGithubCoordination = Boolean(opts.externalGithubCoordination);
   if (externalGithubCoordination) {
     if (!opts.skipFreeze || !String(opts.allowOpenEnginePrs || "").trim()) {
@@ -663,13 +804,23 @@ export async function runCutHosts(opts, deps = {}) {
   if (channel === "Blocked") {
     throw new Error(`Refusing cut-hosts: engine-manifest.json has invalid/unrecorded build record(s) for ${blockedPlatforms.join(", ")}`);
   }
-  const needMac = drifts["darwin-arm64"].hasDrift;
-  const needWin = drifts["win32-x64"].hasDrift;
+  const macHasDrift = drifts["darwin-arm64"].hasDrift;
+  const winHasDrift = drifts["win32-x64"].hasDrift;
 
   if (channel === "UI-only") {
     return {
-      command: "cut-hosts", version, engineVersion, channel: "UI-only", dryRun: Boolean(opts.dryRun),
+      command: "cut-hosts", version, engineVersion, platform: targetPlatform, channel: "UI-only", dryRun: Boolean(opts.dryRun),
       skipped: true, reason: "Both platforms have 0 engine drift; use `prepare --update-manifest` directly.",
+    };
+  }
+
+  const needMac = (targetPlatform === "all" || targetPlatform === "darwin-arm64") && macHasDrift;
+  const needWin = (targetPlatform === "all" || targetPlatform === "win32-x64") && winHasDrift;
+
+  if (!needMac && !needWin) {
+    return {
+      command: "cut-hosts", version, engineVersion, platform: targetPlatform, channel: "Full-Host", dryRun: Boolean(opts.dryRun),
+      skipped: true, reason: `${targetPlatform} has 0 engine drift; nothing to cut for --platform ${targetPlatform}.`,
     };
   }
 
@@ -705,7 +856,7 @@ export async function runCutHosts(opts, deps = {}) {
 
   if (opts.dryRun) {
     return {
-      command: "cut-hosts", version, engineVersion, channel: "Full-Host", dryRun: true,
+      command: "cut-hosts", version, engineVersion, platform: targetPlatform, channel: "Full-Host", dryRun: true,
       freeGib: Number(freeGib.toFixed(1)), gcloudAccount, freezeValue: opts.skipFreeze ? null : freezeValue,
       externalGithubCoordination, r2UploadMethod: r2Auth.method,
       baselines, selectedPrev: { "darwin-arm64": prevMac || null, "win32-x64": prevWin || null },
@@ -716,6 +867,98 @@ export async function runCutHosts(opts, deps = {}) {
   const repoSlug = opts.githubRepo || detectGitHubRepoSlug(repo, env) || "AFK-surf/zan";
   let freezeSet = false;
   const outputs = {};
+
+  const runMacPhase = async () => {
+    const reused = await tryReuseVerifiedSnippet({
+      repo, baseManifest: manifest, platform: "darwin-arm64", version, engineVersion, outDir,
+      r2BaseUrl, fetchImpl, run, runAsync, env, gcloudEnv, existsSync, statSync,
+    });
+    if (reused) {
+      outputs["darwin-arm64"] = reused;
+      return reused;
+    }
+    const macStage = path.join(outDir, ".staging", `mac-${version}-${nowSec()}`);
+    fs.mkdirSync(macStage, { recursive: true });
+    const stagedMacManifest = path.join(macStage, "darwin-arm64.manifest.json");
+    await runAsync(
+      process.execPath,
+      [
+        path.join(repo, "engine", "scripts", "build-mac-host.mjs"),
+        "--engine-version", engineVersion, "--out-dir", macStage, "--manifest-out", stagedMacManifest,
+        ...(prevMac ? ["--prev-tarball", prevMac] : []),
+      ],
+      { cwd: repo, env, captureOutput: false },
+    );
+    const macSnippet = readJsonFile(stagedMacManifest);
+    const macFiles = [
+      { localPath: path.join(macStage, path.basename(macSnippet.url)), r2Key: macSnippet.url },
+      ...(macSnippet.deltas || []).map((d) => ({
+        localPath: path.join(macStage, path.basename(d.url)),
+        r2Key: d.url,
+      })),
+    ];
+    await uploadReleaseArtifactsToR2({ repo, r2BaseUrl, files: macFiles, run, runAsync, env, fetchImpl, existsSync, statSync });
+    const headChecks = await verifyArtifactHead200(r2BaseUrl, macSnippet, fetchImpl);
+    atomicWriteJson(macManifestPath, macSnippet);
+    outputs["darwin-arm64"] = { manifestPath: macManifestPath, snippet: macSnippet, headChecks, reused: false };
+    return outputs["darwin-arm64"];
+  };
+
+  const runWinPhase = async () => {
+    const gcpConfig = loadReleaseConfig(repo);
+    let reused;
+    try {
+      reused = await tryReuseVerifiedSnippet({
+        repo, baseManifest: manifest, platform: "win32-x64", version, engineVersion, outDir,
+        r2BaseUrl, fetchImpl, run, runAsync, env, gcloudEnv, existsSync, statSync,
+      });
+    } catch (err) {
+      if (!err.cleanupAudit) {
+        try { err.cleanupAudit = await auditZeroGcpResources(gcpConfig.project, runAsync, gcloudEnv); } catch (aErr) { err.cleanupAudit = { error: aErr.message, clean: false }; }
+      }
+      throw err;
+    }
+    if (reused) {
+      outputs["win32-x64"] = reused;
+      return reused;
+    }
+    const runId = `rel-${version.toLowerCase().replace(/[^a-z0-9-]+/g, "-")}-${nowSec()}`;
+    const winStage = path.join(outDir, ".staging", `win-${runId}`);
+    fs.mkdirSync(winStage, { recursive: true });
+    const winEnv = { ...gcloudEnv, ZAN_ENGINE_R2_BASE_URL: r2BaseUrl };
+    try {
+      await runAsync(
+        process.execPath,
+        [
+          path.join(repo, "engine", "scripts", "gcp-win-release.mjs"),
+          "--engine-version", engineVersion, "--run-id", runId, "--out-dir", winStage, "--upload-r2",
+          ...(prevWin ? ["--prev-zip", prevWin] : []),
+        ],
+        { cwd: repo, env: winEnv, captureOutput: false },
+      );
+      const winSnippet = readJsonFile(path.join(winStage, "win32-x64.manifest.json"));
+      const headChecks = await verifyArtifactHead200(r2BaseUrl, winSnippet, fetchImpl);
+      const audit = await auditZeroGcpResources(gcpConfig.project, runAsync, gcloudEnv);
+      if (!audit.clean) throw new Error(`Post-build GCP audit found leftover resources: ${JSON.stringify(audit.remaining)}`);
+      atomicWriteJson(winManifestPath, winSnippet);
+      outputs["win32-x64"] = { manifestPath: winManifestPath, snippet: winSnippet, headChecks, runId, audit, reused: false };
+      return outputs["win32-x64"];
+    } catch (err) {
+      let cleanupError = null, cleanupAudit;
+      try {
+        await runAsync(
+          process.execPath,
+          [path.join(repo, "engine", "scripts", "gcp-win-release.mjs"), "--cleanup", "--run-id", runId, "--out-dir", winStage],
+          { cwd: repo, env: winEnv, captureOutput: false },
+        );
+      } catch (cErr) { cleanupError = cErr.message; }
+      try { cleanupAudit = await auditZeroGcpResources(gcpConfig.project, runAsync, gcloudEnv); } catch (aErr) { cleanupAudit = { error: aErr.message, clean: false }; }
+      const wrapped = new Error(`Windows GCP phase failed (runId=${runId}); cleanup=${cleanupError ? `ERR(${cleanupError})` : "ok"}, audit=${JSON.stringify(cleanupAudit)}: ${err.message}`);
+      wrapped.cleanupError = cleanupError;
+      wrapped.cleanupAudit = cleanupAudit;
+      throw wrapped;
+    }
+  };
 
   const executeCut = async () => {
     if (!opts.skipFreeze) {
@@ -732,65 +975,68 @@ export async function runCutHosts(opts, deps = {}) {
       assertSyncedWithRemoteMain(repo, run, env);
     }
 
+    if (needMac && needWin) {
+      const [macRes, winRes] = await Promise.allSettled([runMacPhase(), runWinPhase()]);
+      if (macRes.status === "rejected" && winRes.status === "rejected") {
+        const macErr = macRes.reason instanceof Error ? macRes.reason : new Error(String(macRes.reason));
+        const winErr = winRes.reason instanceof Error ? winRes.reason : new Error(String(winRes.reason));
+        const combined = new Error(`Parallel cut-hosts failed on both platforms (darwin-arm64: ${macErr.message}; win32-x64: ${winErr.message})`);
+        combined.cleanupError = winErr.cleanupError;
+        combined.cleanupAudit = winErr.cleanupAudit;
+        combined.platformStatus = { "darwin-arm64": "failed", "win32-x64": "failed" };
+        combined.errors = { "darwin-arm64": macErr, "win32-x64": winErr };
+        throw combined;
+      }
+      if (winRes.status === "rejected") {
+        const winErr = winRes.reason instanceof Error ? winRes.reason : new Error(String(winRes.reason));
+        const wrapped = new Error(
+          `Parallel cut-hosts partially failed (darwin-arm64: succeeded and preserved at ${outputs["darwin-arm64"]?.manifestPath || macManifestPath}; win32-x64: failed): ${winErr.message}`,
+        );
+        wrapped.cleanupError = winErr.cleanupError;
+        wrapped.cleanupAudit = winErr.cleanupAudit;
+        wrapped.platformStatus = { "darwin-arm64": "succeeded", "win32-x64": "failed" };
+        wrapped.artifacts = outputs;
+        throw wrapped;
+      }
+      if (macRes.status === "rejected") {
+        const macErr = macRes.reason instanceof Error ? macRes.reason : new Error(String(macRes.reason));
+        const wrapped = new Error(
+          `Parallel cut-hosts partially failed (darwin-arm64: failed; win32-x64: succeeded and preserved at ${outputs["win32-x64"]?.manifestPath || winManifestPath}): ${macErr.message}`,
+        );
+        wrapped.platformStatus = { "darwin-arm64": "failed", "win32-x64": "succeeded" };
+        wrapped.artifacts = outputs;
+        throw wrapped;
+      }
+      return;
+    }
+
     if (needMac) {
-      const reused = await tryReuseVerifiedSnippet({ repo, baseManifest: manifest, platform: "darwin-arm64", version, engineVersion, outDir, r2BaseUrl, fetchImpl, run, env, gcloudEnv, existsSync, statSync });
-      if (reused) {
-        outputs["darwin-arm64"] = reused;
-      } else {
-        const macStage = path.join(outDir, ".staging", `mac-${version}-${nowSec()}`);
-        fs.mkdirSync(macStage, { recursive: true });
-        const stagedMacManifest = path.join(macStage, "darwin-arm64.manifest.json");
-        run(process.execPath, [path.join(repo, "engine", "scripts", "build-mac-host.mjs"), "--engine-version", engineVersion, "--out-dir", macStage, "--manifest-out", stagedMacManifest, ...(prevMac ? ["--prev-tarball", prevMac] : [])], { cwd: repo, env });
-        const macSnippet = readJsonFile(stagedMacManifest);
-        const macFiles = [
-          { localPath: path.join(macStage, path.basename(macSnippet.url)), r2Key: macSnippet.url },
-          ...(macSnippet.deltas || []).map((d) => ({
-            localPath: path.join(macStage, path.basename(d.url)),
-            r2Key: d.url,
-          })),
-        ];
-        await uploadReleaseArtifactsToR2({ repo, r2BaseUrl, files: macFiles, run, env, fetchImpl, existsSync, statSync });
-        const headChecks = await verifyArtifactHead200(r2BaseUrl, macSnippet, fetchImpl);
-        atomicWriteJson(macManifestPath, macSnippet);
-        outputs["darwin-arm64"] = { manifestPath: macManifestPath, snippet: macSnippet, headChecks, reused: false };
-      }
-    } else if (needWin) {
-      if (drifts["darwin-arm64"].status !== "current") {
-        throw new Error(`Refusing Windows-only GCP cut: darwin-arm64 status is "${drifts["darwin-arm64"].status}" (expected "current")`);
-      }
-      outputs["darwin-arm64"] = { verifiedExisting: true, headChecks: await verifyArtifactHead200(r2BaseUrl, manifest.artifacts["darwin-arm64"], fetchImpl) };
+      await runMacPhase();
+      return;
     }
 
     if (needWin) {
-      const reused = await tryReuseVerifiedSnippet({ repo, baseManifest: manifest, platform: "win32-x64", version, engineVersion, outDir, r2BaseUrl, fetchImpl, run, env, gcloudEnv, existsSync, statSync });
-      if (reused) {
-        outputs["win32-x64"] = reused;
-      } else {
-        const runId = `rel-${version.toLowerCase().replace(/[^a-z0-9-]+/g, "-")}-${nowSec()}`;
-        const winStage = path.join(outDir, ".staging", `win-${runId}`);
-        fs.mkdirSync(winStage, { recursive: true });
-        const gcpConfig = loadReleaseConfig(repo);
-        const winEnv = { ...gcloudEnv, ZAN_ENGINE_R2_BASE_URL: r2BaseUrl };
-        try {
-          run(process.execPath, [path.join(repo, "engine", "scripts", "gcp-win-release.mjs"), "--engine-version", engineVersion, "--run-id", runId, "--out-dir", winStage, "--upload-r2", ...(prevWin ? ["--prev-zip", prevWin] : [])], { cwd: repo, env: winEnv });
-          const winSnippet = readJsonFile(path.join(winStage, "win32-x64.manifest.json"));
-          const headChecks = await verifyArtifactHead200(r2BaseUrl, winSnippet, fetchImpl);
-          const audit = auditZeroGcpResources(gcpConfig.project, run, gcloudEnv);
-          if (!audit.clean) throw new Error(`Post-build GCP audit found leftover resources: ${JSON.stringify(audit.remaining)}`);
-          atomicWriteJson(winManifestPath, winSnippet);
-          outputs["win32-x64"] = { manifestPath: winManifestPath, snippet: winSnippet, headChecks, runId, audit, reused: false };
-        } catch (err) {
-          let cleanupError = null, cleanupAudit;
-          try {
-            run(process.execPath, [path.join(repo, "engine", "scripts", "gcp-win-release.mjs"), "--cleanup", "--run-id", runId, "--out-dir", winStage], { cwd: repo, env: winEnv });
-          } catch (cErr) { cleanupError = cErr.message; }
-          try { cleanupAudit = auditZeroGcpResources(gcpConfig.project, run, gcloudEnv); } catch (aErr) { cleanupAudit = { error: aErr.message, clean: false }; }
-          const wrapped = new Error(`Windows GCP phase failed (runId=${runId}); cleanup=${cleanupError ? `ERR(${cleanupError})` : "ok"}, audit=${JSON.stringify(cleanupAudit)}: ${err.message}`);
-          wrapped.cleanupError = cleanupError;
-          wrapped.cleanupAudit = cleanupAudit;
-          throw wrapped;
+      if (!macHasDrift) {
+        if (drifts["darwin-arm64"].status !== "current") {
+          throw new Error(`Refusing Windows-only GCP cut: darwin-arm64 status is "${drifts["darwin-arm64"].status}" (expected "current")`);
         }
+        outputs["darwin-arm64"] = {
+          verifiedExisting: true,
+          headChecks: await verifyArtifactHead200(r2BaseUrl, manifest.artifacts["darwin-arm64"], fetchImpl),
+        };
+      } else {
+        const reusedMac = await tryReuseVerifiedSnippet({
+          repo, baseManifest: manifest, platform: "darwin-arm64", version, engineVersion, outDir,
+          r2BaseUrl, fetchImpl, run, runAsync, env, gcloudEnv, existsSync, statSync,
+        });
+        if (!reusedMac) {
+          throw new Error(
+            `Refusing --platform win32-x64 GCP cut: darwin-arm64 has engine drift and no verified ${version}-darwin-arm64.manifest.json exists in ${outDir}. Cut darwin-arm64 first or run --platform all.`,
+          );
+        }
+        outputs["darwin-arm64"] = reusedMac;
       }
+      await runWinPhase();
     }
   };
 
@@ -798,11 +1044,11 @@ export async function runCutHosts(opts, deps = {}) {
   if (externalGithubCoordination) {
     await executeCut();
   } else {
-    ({ lockReleaseError } = await withReleaseCutLock(repo, repoSlug, run, env, `cut-hosts:${version}:${process.pid}`, executeCut));
+    ({ lockReleaseError } = await withReleaseCutLock(repo, repoSlug, run, env, `cut-hosts:${version}:${targetPlatform}:${process.pid}`, executeCut));
   }
 
   return {
-    command: "cut-hosts", version, engineVersion, channel: "Full-Host", dryRun: false,
+    command: "cut-hosts", version, engineVersion, platform: targetPlatform, channel: "Full-Host", dryRun: false,
     freeGib: Number(freeGib.toFixed(1)), gcloudAccount, freezeSet, lockReleaseError,
     externalGithubCoordination, r2UploadMethod: r2Auth.method, baselines, artifacts: outputs,
   };
@@ -1096,14 +1342,14 @@ export function parseCliArgs(argv) {
   if (!allowed) throw new Error(`Unknown subcommand: ${subcommand} (expected plan | cut-hosts | prepare | publish)`);
 
   const opts = {
-    repo: "", head: "HEAD", version: "", outDir: "", prevMac: "", prevWin: "", baselineDir: "",
+    repo: "", head: "HEAD", version: "", platform: undefined, outDir: "", prevMac: "", prevWin: "", baselineDir: "",
     minFreeGib: DEFAULT_MIN_FREE_GIB, allowOpenEnginePrs: "", skipFreeze: false,
     externalGithubCoordination: false, dryRun: false,
     manifestDir: "", updateManifest: false, dispatchDryRun: false, runId: "", allowChannelMismatch: "",
     confirmPublish: false, revokeGcloud: false, json: false,
   };
   const valueFlags = new Map([
-    ["--repo", "repo"], ["--head", "head"], ["--version", "version"], ["--out-dir", "outDir"],
+    ["--repo", "repo"], ["--head", "head"], ["--version", "version"], ["--platform", "platform"], ["--out-dir", "outDir"],
     ["--prev-mac", "prevMac"], ["--prev-win", "prevWin"], ["--baseline-dir", "baselineDir"],
     ["--min-free-gib", "minFreeGib"], ["--allow-open-engine-prs", "allowOpenEnginePrs"],
     ["--manifest-dir", "manifestDir"], ["--run-id", "runId"], ["--allow-channel-mismatch", "allowChannelMismatch"],
@@ -1128,15 +1374,18 @@ export function parseCliArgs(argv) {
       }
       const key = valueFlags.get(arg);
       const val = rest[++i];
-      opts[key] = key === "minFreeGib" ? Number(val) : val;
+      if (key === "platform") opts[key] = normalizeCutPlatform(val);
+      else opts[key] = key === "minFreeGib" ? Number(val) : val;
     } else if (eq > 0 && valueFlags.has(flagName)) {
       const key = valueFlags.get(flagName);
       const val = arg.slice(eq + 1);
-      opts[key] = key === "minFreeGib" ? Number(val) : val;
+      if (key === "platform") opts[key] = normalizeCutPlatform(val);
+      else opts[key] = key === "minFreeGib" ? Number(val) : val;
     } else {
       throw new Error(`Unknown argument: ${arg}`);
     }
   }
+  if (subcommand === "cut-hosts" && opts.platform === undefined) opts.platform = "all";
   return { subcommand, opts };
 }
 
@@ -1171,9 +1420,9 @@ export async function main(argv = process.argv.slice(2), deps = {}) {
     log(
       "Usage: node scripts/release/release-cut.mjs <plan|cut-hosts|prepare|publish> [options]\n" +
         "  plan      [--repo PATH] [--head REV] [--json]\n" +
-        "  cut-hosts --version X.Y.Z [--out-dir DIR] [--prev-mac PATH] [--prev-win PATH] [--baseline-dir DIR]\n" +
-        "            [--min-free-gib 40] [--allow-open-engine-prs REASON] [--skip-freeze] [--external-github-coordination]\n" +
-        "            [--dry-run] [--json]\n" +
+        "  cut-hosts --version X.Y.Z [--platform all|darwin-arm64|win32-x64] [--out-dir DIR] [--prev-mac PATH] [--prev-win PATH]\n" +
+        "            [--baseline-dir DIR] [--min-free-gib 40] [--allow-open-engine-prs REASON] [--skip-freeze]\n" +
+        "            [--external-github-coordination] [--dry-run] [--json]\n" +
         "  prepare   --version X.Y.Z [--manifest-dir DIR] [--update-manifest] [--dispatch-dry-run]\n" +
         "            [--allow-channel-mismatch REASON] [--dry-run] [--json]\n" +
         "  publish   --run-id ID [--allow-channel-mismatch REASON] [--confirm-publish] [--revoke-gcloud] [--json]",
