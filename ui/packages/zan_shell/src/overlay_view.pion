@@ -2515,7 +2515,7 @@ fn build_zan_settings_extra_about(parent : view::View, store : SidebarStore, q :
     let u = store.update_status.get()
     if u.state == "error" && u.message != "" {
       u.message
-    } else if u.state == "ready" && u.message != "" && (!u.message.starts_with("Update ") || u.message.starts_with("Update failed")) {
+    } else if u.state == "ready" && u.message != "" && (u.source == "relaunch" || !is_legacy_ready_update_message(u.message)) {
       u.message
     } else {
       ""

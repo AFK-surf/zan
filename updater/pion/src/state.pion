@@ -58,7 +58,7 @@ pub struct PendingAppUpdate {
 pub struct UpdateStatus {
   pub state : String; pub current_version : String; pub bundle_version : String; pub available_version : String
   pub layer : String; pub downloaded_bytes : Int64; pub full_archive_bytes : Int64; pub total_bytes : Int64
-  pub checked_at : String; pub message : String
+  pub checked_at : String; pub message : String; pub source : String
 }
 
 pub fn parse_bundle_version(raw : String) -> Result[BundleVersion, String] {
@@ -124,6 +124,7 @@ pub fn parse_update_status(raw : String) -> Result[UpdateStatus, String] {
     available_version: obj_str(fs, "availableVersion")?, layer: obj_str(fs, "layer")?,
     downloaded_bytes: obj_i64(fs, "downloadedBytes")?, full_archive_bytes: obj_i64(fs, "fullArchiveBytes")?,
     total_bytes: obj_i64(fs, "totalBytes")?, checked_at: obj_str(fs, "checkedAt")?, message: obj_str(fs, "message")?,
+    source: obj_str(fs, "source")?,
   })
 }
 
@@ -133,6 +134,7 @@ pub fn update_status_to_jv(st : UpdateStatus) -> json::JsonValue {
   jf_s_opt(fs, "availableVersion", st.available_version); jf_s_opt(fs, "layer", st.layer)
   jf_i_opt(fs, "downloadedBytes", st.downloaded_bytes); jf_i_opt(fs, "fullArchiveBytes", st.full_archive_bytes)
   jf_i_opt(fs, "totalBytes", st.total_bytes); jf_s(fs, "checkedAt", st.checked_at); jf_s_opt(fs, "message", st.message)
+  jf_s_opt(fs, "source", st.source)
   json::JsonValue::JObj(fs)
 }
 

@@ -856,14 +856,44 @@ void TestUpdaterPolicyPathResolutionAndDeltaSavings() {
   assert(mac_upgraded.state == "up-to-date" && mac_upgraded.current_version == "0.3.5");
   assert(mac_upgraded.available_version.empty() && mac_upgraded.layer.empty());
 
-  // Subsequent check error (e.g. manifest_expired) MUST NOT hide a verified staged update:
+  // Subsequent background check error (source="") MUST NOT hide a verified staged update
+  // and must NOT leak offline check error text into ready.message; only relaunch errors
+  // (source="relaunch") persist their message alongside ready.
   zan::UpdateStatusInfo check_err;
   check_err.state = "error";
   check_err.current_version = "0.3.4";
   check_err.message = "manifest expired";
   const auto mac_err_with_pending = zan::ReconcileUpdateStatus("0.3.4", check_err, mac_pending, /*is_macos=*/true);
   assert(mac_err_with_pending.state == "ready" && mac_err_with_pending.available_version == "0.3.5");
-  assert(mac_err_with_pending.message == "manifest expired");
+  assert(mac_err_with_pending.message.empty() && mac_err_with_pending.source.empty());
+
+  zan::UpdateStatusInfo relaunch_err = check_err;
+  relaunch_err.source = "relaunch";
+  relaunch_err.message = "Another Zan window is still open.";
+  const auto mac_relaunch_err_with_pending = zan::ReconcileUpdateStatus("0.3.4", relaunch_err, mac_pending, /*is_macos=*/true);
+  assert(mac_relaunch_err_with_pending.state == "ready" && mac_relaunch_err_with_pending.available_version == "0.3.5");
+  assert(mac_relaunch_err_with_pending.message == "Another Zan window is still open." && mac_relaunch_err_with_pending.source == "relaunch");
+
+  // Once the user manually reinstalls/repairs to the failed target version (or newer),
+  // stale relaunch errors for <= bundle_version clear to up-to-date; newer targets remain error.
+  zan::UpdateStatusInfo stale_relaunch_eq;
+  stale_relaunch_eq.state = "error";
+  stale_relaunch_eq.source = "relaunch";
+  stale_relaunch_eq.available_version = "0.5.17";
+  stale_relaunch_eq.message = "Permission denied updating Zan.app.";
+  const auto cleared_eq = zan::ReconcileUpdateStatus("0.5.17", stale_relaunch_eq, no_staged, /*is_macos=*/true);
+  assert(cleared_eq.state == "up-to-date" && cleared_eq.available_version.empty() &&
+         cleared_eq.message.empty() && cleared_eq.source.empty());
+  zan::UpdateStatusInfo stale_relaunch_old = stale_relaunch_eq;
+  stale_relaunch_old.available_version = "0.5.16";
+  const auto cleared_old = zan::ReconcileUpdateStatus("0.5.17", stale_relaunch_old, no_staged, /*is_macos=*/true);
+  assert(cleared_old.state == "up-to-date" && cleared_old.available_version.empty() &&
+         cleared_old.message.empty() && cleared_old.source.empty());
+  zan::UpdateStatusInfo active_relaunch_new = stale_relaunch_eq;
+  active_relaunch_new.available_version = "0.5.18";
+  const auto kept_new = zan::ReconcileUpdateStatus("0.5.17", active_relaunch_new, no_staged, /*is_macos=*/true);
+  assert(kept_new.state == "error" && kept_new.available_version == "0.5.18" &&
+         kept_new.message == "Permission denied updating Zan.app." && kept_new.source == "relaunch");
 
   // Windows installed mode requires a verified current.json + app-<ver>/chrome.exe
   // target (`win_promoted.valid == true`); missing target drops stale `ready`.
@@ -898,6 +928,14 @@ void TestUpdaterPolicyPathResolutionAndDeltaSavings() {
   assert(mac.install_root == "/Applications/Zan.app");
   assert(mac.version_file == "/Applications/Zan.app/Contents/Resources/zan-version.json");
   assert(mac.relaunch_target == "/Applications/Zan.app");
+
+  assert(zan::MacPendingMatchesInstallRoot("/Applications/Zan.app", "/Applications/Zan.app"));
+  assert(zan::MacPendingMatchesInstallRoot("/Applications/Zan.app/", "/Applications/Zan.app"));
+  assert(zan::MacPendingMatchesInstallRoot("/Applications/Zan.app", "/Applications/Zan.app///"));
+  assert(!zan::MacPendingMatchesInstallRoot("/Users/lin/Applications/Zan.app", "/Applications/Zan.app"));
+  assert(!zan::MacPendingMatchesInstallRoot("", "/Applications/Zan.app"));
+  assert(!zan::MacPendingMatchesInstallRoot("/Applications/Zan.app", ""));
+  assert(!zan::MacPendingMatchesInstallRoot("", ""));
 
   const auto win = zan::ResolveUpdaterPaths("C:\\Users\\user\\AppData\\Local\\Programs\\Zan\\app-0.3.4", false);
   assert(win.updater_exe == "C:\\Users\\user\\AppData\\Local\\Programs\\Zan\\app-0.3.4\\zan-updater.exe");
@@ -1029,7 +1067,7 @@ void TestUpdaterPolicyPathResolutionAndDeltaSavings() {
     assert(fallback_err.state == "ready" && fallback_err.available_version == "0.5.15" &&
            fallback_err.layer.empty() && fallback_err.downloaded_bytes == 0 &&
            fallback_err.full_archive_bytes == 0 && fallback_err.total_bytes == 0 &&
-           fallback_err.message == "network error");
+           fallback_err.message.empty() && fallback_err.source.empty());
   }
   // Portable directory also named "Application" outside PF64 keeps in-bundle updater:
   const auto portable_app = zan::ResolveUpdaterPaths(

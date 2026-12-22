@@ -212,6 +212,7 @@ test "mac apply refuses downgrade (0.5.17 installed vs 0.5.16 pending), refreshe
     total_bytes: 100L,
     checked_at: "2026-12-20T00:00:00Z",
     message: "Update 0.5.16 ready · Quit and reopen Zan",
+    source: "",
   })
   must_ok(mac_write_json(path_join(root, "updates/status.json"), stale_status))
   match mac_apply_pending(w, root, pending.install_path, 0, "", false) {

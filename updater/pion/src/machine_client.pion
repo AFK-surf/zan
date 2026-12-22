@@ -237,6 +237,7 @@ fn machine_settle(w : World, data : String, applied : PendingAppUpdate) -> Resul
         state: "up_to_date", current_version: version, bundle_version: version, available_version: "",
         layer: "", downloaded_bytes: 0L, full_archive_bytes: 0L, total_bytes: 0L,
         checked_at: format_updater_time(clock_now_ms(w) / 1000L)?, message: "Zan " + version + " is up to date.",
+        source: "",
       }))?
     }
     Ok(())

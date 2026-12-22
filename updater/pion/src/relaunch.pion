@@ -161,6 +161,7 @@ fn record_win_relaunch_failure_status(
       total_bytes: 0L,
       checked_at,
       message: win_relaunch_status_message(apply_error, is_delta),
+      source: "relaunch",
     }))
   }
   if pending.method == "installer" {
@@ -193,7 +194,7 @@ fn mac_relaunch_failure_info(e : MacApplyError) -> (String, String, Bool) {
     } else if reason.starts_with("parent directory is not writable by current user:") {
       (
         UpdateState::PermissionRequired.wire_name(),
-        "Zan doesn’t have permission to update its application folder. Move Zan.app to a writable Applications folder and reopen to update.",
+        "No permission to update Zan’s folder. Move Zan.app to a writable Applications folder and reopen.",
         true,
       )
     } else if reason.starts_with("refusing to downgrade") {
@@ -209,6 +210,14 @@ fn mac_relaunch_failure_info(e : MacApplyError) -> (String, String, Bool) {
         UpdateState::Error.wire_name(),
         "The downloaded update couldn’t be verified. Check for updates to download it again.",
         true,
+      )
+    } else if (reason.starts_with("rename_exchange failed:") || reason.starts_with("ditto failed:")) &&
+    (reason.contains("Operation not permitted") || reason.contains("operation not permitted") ||
+      reason.contains("Permission denied") || reason.contains("permission denied")) {
+      (
+        UpdateState::PermissionRequired.wire_name(),
+        "Permission denied updating Zan.app. Enable App Management in System Settings or reinstall from zan.bz.",
+        false,
       )
     } else {
       (UpdateState::Error.wire_name(), "Update failed: " + reason, false)
@@ -255,6 +264,7 @@ fn record_mac_relaunch_status_locked(
         total_bytes: 0L,
         checked_at,
         message: status_message,
+        source: "relaunch",
       }))?
       if drop_pending {
         if fs::remove_file(w, mac_pending_path(user_data)) is Err(err) && !ioerr::is_not_found(err) {
@@ -332,7 +342,11 @@ fn relaunch_apply(w : World, opts : RelaunchOptions, ui : RelaunchUi) -> (String
     }
     let install = match mac_relaunch_install(w, opts.target, pending) {
       Some(install) => install
-      None => return (opts.target, "")
+      None => {
+        let msg = "pending update targets another installation (" + pending.install_path + " != " + opts.target + ")"
+        let _ = os::stderr_write_str(w, "zan-updater relaunch: " + msg + "\n")
+        return (opts.target, msg)
+      }
     }
     ui.step(w, -1, "Installing update")
     match apply_mac_update(w, opts.user_data, install, ui.pid(), opts.running_bundle_dir) {
