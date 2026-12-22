@@ -1366,6 +1366,360 @@ int main() {
 """
 
 
+DELEGATE_HARNESS = STD_INCLUDES + r"""
+#include <deque>
+#define FROM_HERE 0
+#define BUILDFLAG(x) 0
+namespace prefs {
+inline constexpr char kFullscreenAllowed[] = "fullscreen.allowed";
+}
+namespace base {
+template <class T> struct WeakPtr {
+  T* ptr = nullptr;
+  std::shared_ptr<bool> alive;
+  explicit operator bool() const { return ptr && alive && *alive; }
+  T* get() const { return ptr; }
+  T* operator->() const { return ptr; }
+};
+template <class T> struct WeakPtrFactory {
+  T* owner = nullptr;
+  std::shared_ptr<bool> alive = std::make_shared<bool>(true);
+  explicit WeakPtrFactory(T* o) : owner(o) {}
+  ~WeakPtrFactory() { *alive = false; }
+  WeakPtr<T> GetWeakPtr() { return {owner, alive}; }
+};
+template <class Fn, class... Args>
+std::function<void()> BindOnce(Fn fn, Args... args) {
+  return [fn = std::move(fn), args...]() mutable { fn(std::move(args)...); };
+}
+struct SequencedTaskRunner {
+  std::deque<std::function<void()>> queue;
+  static SequencedTaskRunner* GetCurrentDefault() {
+    static SequencedTaskRunner r;
+    return &r;
+  }
+  void PostTask(int, std::function<void()> cb) { queue.push_back(std::move(cb)); }
+  void RunAll() {
+    while (!queue.empty()) {
+      auto cb = std::move(queue.front());
+      queue.pop_front();
+      cb();
+    }
+  }
+};
+}  // namespace base
+struct FakePrefs {
+  bool fullscreen_allowed = true;
+  bool GetBoolean(const char*) const { return fullscreen_allowed; }
+};
+struct Profile {
+  FakePrefs prefs;
+  FakePrefs* GetPrefs() { return &prefs; }
+  static Profile* FromBrowserContext(void* bc) { return static_cast<Profile*>(bc); }
+};
+namespace blink::mojom {
+struct FullscreenOptions { int64_t display_id = -1; };
+}
+namespace content {
+enum class PictureInPictureResult { kSuccess, kNotSupported };
+struct GlobalRenderFrameHostId { int id = 0; };
+struct RenderFrameHost;
+struct WebContents;
+struct WebContentsDelegate {
+  virtual ~WebContentsDelegate() = default;
+  virtual bool CanEnterFullscreenModeForTab(RenderFrameHost*) { return true; }
+  virtual void EnterFullscreenModeForTab(RenderFrameHost*, const blink::mojom::FullscreenOptions&) {}
+  virtual void ExitFullscreenModeForTab(WebContents*) {}
+  virtual bool IsFullscreenForTabOrPending(const WebContents*) { return false; }
+  virtual PictureInPictureResult EnterPictureInPicture(WebContents*) {
+    return PictureInPictureResult::kNotSupported;
+  }
+  virtual void ExitPictureInPicture() {}
+};
+struct WebContents {
+  Profile* profile = nullptr;
+  WebContentsDelegate* delegate = nullptr;
+  bool is_fullscreen = false;
+  int exit_fullscreen_calls = 0;
+  base::WeakPtrFactory<WebContents> weak{this};
+  void* GetBrowserContext() const { return profile; }
+  WebContentsDelegate* GetDelegate() const { return delegate; }
+  bool IsFullscreen() const { return is_fullscreen; }
+  base::WeakPtr<WebContents> GetWeakPtr() { return weak.GetWeakPtr(); }
+  void ExitFullscreen(bool) { ++exit_fullscreen_calls; }
+  static WebContents* FromRenderFrameHost(RenderFrameHost* rfh);
+};
+struct RenderFrameHost;
+struct WeakDocumentPtr {
+  RenderFrameHost* rfh = nullptr;
+  std::shared_ptr<bool> doc_alive;
+  RenderFrameHost* AsRenderFrameHostIfValid() const {
+    return (doc_alive && *doc_alive) ? rfh : nullptr;
+  }
+};
+struct RenderFrameHost {
+  GlobalRenderFrameHostId gid{1};
+  WebContents* owner = nullptr;
+  bool active = true;
+  std::shared_ptr<bool> doc_alive = std::make_shared<bool>(true);
+  GlobalRenderFrameHostId GetGlobalId() const { return gid; }
+  bool IsActive() const { return active; }
+  WeakDocumentPtr GetWeakDocumentPtr() { return WeakDocumentPtr{this, doc_alive}; }
+  void CommitNewDocument() {
+    *doc_alive = false;
+    doc_alive = std::make_shared<bool>(true);
+  }
+};
+WebContents* WebContents::FromRenderFrameHost(RenderFrameHost* rfh) {
+  return rfh ? rfh->owner : nullptr;
+}
+}  // namespace content
+struct PictureInPictureWindowManager {
+  int exit_calls = 0;
+  static PictureInPictureWindowManager* GetInstance() {
+    static PictureInPictureWindowManager inst;
+    return &inst;
+  }
+  bool ExitPictureInPicture() { ++exit_calls; return true; }
+};
+struct FakeBrowserDelegate : content::WebContentsDelegate {
+  bool allow_fullscreen = true;
+  int can_enter_calls = 0;
+  int enter_fs_calls = 0;
+  int enter_pip_calls = 0;
+  int64_t last_display_id = -1;
+  bool CanEnterFullscreenModeForTab(content::RenderFrameHost*) override {
+    ++can_enter_calls;
+    return allow_fullscreen;
+  }
+  void EnterFullscreenModeForTab(content::RenderFrameHost*,
+                                 const blink::mojom::FullscreenOptions& opts) override {
+    ++enter_fs_calls;
+    last_display_id = opts.display_id;
+  }
+  content::PictureInPictureResult EnterPictureInPicture(content::WebContents*) override {
+    ++enter_pip_calls;
+    return content::PictureInPictureResult::kSuccess;
+  }
+};
+struct TabStripModelDelegate {
+  bool editable = true;
+  bool IsTabStripEditable() const { return editable; }
+};
+struct TabStripModel {
+  bool closing = false;
+  TabStripModelDelegate* del = nullptr;
+  bool closing_all() const { return closing; }
+  TabStripModelDelegate* delegate() const { return del; }
+};
+struct BrowserWindowInterface {
+  TabStripModel* model = nullptr;
+  TabStripModel* GetTabStripModel() const { return model; }
+};
+namespace views {
+struct Widget {
+  bool closed = false;
+  bool IsClosed() const { return closed; }
+};
+}  // namespace views
+namespace zan {
+struct ZanPeekWidget : content::WebContentsDelegate {
+  BrowserWindowInterface* browser_ = nullptr;
+  views::Widget* host_widget_ = nullptr;
+  std::unique_ptr<content::WebContents> contents_;
+  bool beforeunload_pending_ = false;
+  std::function<bool(bool)> on_promote;
+  views::Widget* GetBrowserWidget() const { return host_widget_; }
+  bool PromoteToTab(bool activate) { return on_promote ? on_promote(activate) : false; }
+  bool CanEnterFullscreenModeForTab(content::RenderFrameHost* requesting_frame) override;
+  void EnterFullscreenModeForTab(content::RenderFrameHost* requesting_frame,
+                                 const blink::mojom::FullscreenOptions& options) override;
+  void ExitFullscreenModeForTab(content::WebContents* web_contents) override;
+  bool IsFullscreenForTabOrPending(const content::WebContents* web_contents) override;
+  content::PictureInPictureResult EnterPictureInPicture(content::WebContents* web_contents) override;
+  void ExitPictureInPicture() override;
+};
+@DELEGATE_METHODS@
+}  // namespace zan
+
+int main() {
+  auto* runner = base::SequencedTaskRunner::GetCurrentDefault();
+  TabStripModelDelegate tab_strip_delegate;
+  TabStripModel tab_strip_model{false, &tab_strip_delegate};
+  BrowserWindowInterface browser{&tab_strip_model};
+  views::Widget host_widget;
+  Profile profile;
+  FakeBrowserDelegate target;
+  auto make_peek = [&]() {
+    zan::ZanPeekWidget p;
+    p.browser_ = &browser;
+    p.host_widget_ = &host_widget;
+    p.contents_ = std::make_unique<content::WebContents>();
+    p.contents_->profile = &profile;
+    p.contents_->delegate = &p;
+    return p;
+  };
+  // 1. CanEnterFullscreenModeForTab gates beforeunload, inactive, foreign,
+  // missing/closing/uneditable tab strip, closed host widget, and pref.
+  {
+    auto p = make_peek();
+    content::WebContents other;
+    content::RenderFrameHost rfh{{1}, p.contents_.get(), true};
+    content::RenderFrameHost inactive{{2}, p.contents_.get(), false};
+    content::RenderFrameHost foreign{{3}, &other, true};
+    assert(p.CanEnterFullscreenModeForTab(&rfh));
+    assert(!p.CanEnterFullscreenModeForTab(&inactive));
+    assert(!p.CanEnterFullscreenModeForTab(&foreign));
+    assert(!p.IsFullscreenForTabOrPending(p.contents_.get()));
+    p.beforeunload_pending_ = true;
+    assert(!p.CanEnterFullscreenModeForTab(&rfh));
+    p.beforeunload_pending_ = false;
+    tab_strip_delegate.editable = false;
+    assert(!p.CanEnterFullscreenModeForTab(&rfh));
+    tab_strip_delegate.editable = true;
+    tab_strip_model.closing = true;
+    assert(!p.CanEnterFullscreenModeForTab(&rfh));
+    tab_strip_model.closing = false;
+    browser.model = nullptr;
+    assert(!p.CanEnterFullscreenModeForTab(&rfh));
+    browser.model = &tab_strip_model;
+    host_widget.closed = true;
+    assert(!p.CanEnterFullscreenModeForTab(&rfh));
+    host_widget.closed = false;
+    profile.prefs.fullscreen_allowed = false;
+    assert(!p.CanEnterFullscreenModeForTab(&rfh));
+    profile.prefs.fullscreen_allowed = true;
+  }
+  // 2. Promote succeeds + new_delegate allows -> forwards once.
+  {
+    auto p = make_peek();
+    target = FakeBrowserDelegate{};
+    std::unique_ptr<content::WebContents> promoted;
+    content::RenderFrameHost rfh{{10}, p.contents_.get(), true};
+    p.on_promote = [&](bool activate) {
+      assert(activate);
+      promoted = std::move(p.contents_);
+      promoted->delegate = &target;
+      return true;
+    };
+    p.EnterFullscreenModeForTab(&rfh, blink::mojom::FullscreenOptions{77});
+    runner->RunAll();
+    assert(target.can_enter_calls == 1 && target.enter_fs_calls == 1 &&
+           target.last_display_id == 77 && promoted->exit_fullscreen_calls == 0);
+  }
+  // 3. Promote fails -> async ExitFullscreen(false) for original active document.
+  {
+    auto p = make_peek();
+    content::RenderFrameHost rfh{{11}, p.contents_.get(), true};
+    p.on_promote = [&](bool) { return false; };
+    p.EnterFullscreenModeForTab(&rfh, blink::mojom::FullscreenOptions{});
+    assert(p.contents_->exit_fullscreen_calls == 0);
+    runner->RunAll();
+    assert(p.contents_->exit_fullscreen_calls == 1);
+  }
+  // 4. WebContents destroyed during promote -> safe no-op.
+  {
+    auto p = make_peek();
+    content::RenderFrameHost rfh{{12}, p.contents_.get(), true};
+    p.on_promote = [&](bool) {
+      p.contents_.reset();
+      return true;
+    };
+    p.EnterFullscreenModeForTab(&rfh, blink::mojom::FullscreenOptions{});
+    runner->RunAll();
+  }
+  // 5. Document navigated / frame inactive after promote -> no forward, late exit skipped.
+  for (bool new_doc : {true, false}) {
+    auto p = make_peek();
+    target = FakeBrowserDelegate{};
+    std::unique_ptr<content::WebContents> promoted;
+    content::RenderFrameHost rfh{{13}, p.contents_.get(), true};
+    p.on_promote = [&](bool) {
+      promoted = std::move(p.contents_);
+      promoted->delegate = &target;
+      if (new_doc) rfh.CommitNewDocument();
+      else rfh.active = false;
+      return true;
+    };
+    p.EnterFullscreenModeForTab(&rfh, blink::mojom::FullscreenOptions{});
+    runner->RunAll();
+    assert(target.enter_fs_calls == 0 && promoted->exit_fullscreen_calls == 0);
+  }
+  // 6. New delegate null, self, or refuses CanEnter -> no forward, async ExitFullscreen.
+  for (int mode : {0, 1, 2}) {
+    auto p = make_peek();
+    target = FakeBrowserDelegate{};
+    target.allow_fullscreen = (mode != 2);
+    std::unique_ptr<content::WebContents> promoted;
+    content::RenderFrameHost rfh{{14}, p.contents_.get(), true};
+    p.on_promote = [&](bool) {
+      promoted = std::move(p.contents_);
+      promoted->delegate = (mode == 0) ? nullptr : (mode == 1) ? static_cast<content::WebContentsDelegate*>(&p) : &target;
+      return true;
+    };
+    p.EnterFullscreenModeForTab(&rfh, blink::mojom::FullscreenOptions{});
+    runner->RunAll();
+    assert(target.enter_fs_calls == 0 && promoted->exit_fullscreen_calls == 1);
+  }
+  // 7. Late async exit after same-RFH new document commit OR after a newer
+  // fullscreen session started must NEVER exit the newer document/fullscreen.
+  for (int race : {0, 1}) {
+    auto p = make_peek();
+    target = FakeBrowserDelegate{};
+    target.allow_fullscreen = false;
+    std::unique_ptr<content::WebContents> promoted;
+    content::RenderFrameHost rfh{{15}, p.contents_.get(), true};
+    p.on_promote = [&](bool) {
+      promoted = std::move(p.contents_);
+      promoted->delegate = &target;
+      return true;
+    };
+    p.EnterFullscreenModeForTab(&rfh, blink::mojom::FullscreenOptions{});
+    assert(runner->queue.size() == 1);
+    if (race == 0) {
+      promoted->is_fullscreen = true;  // newer fullscreen started before task ran
+    } else {
+      rfh.CommitNewDocument();  // same RFH ID committed a new document before task ran
+    }
+    runner->RunAll();
+    assert(promoted->exit_fullscreen_calls == 0);
+  }
+  // 8. EnterPictureInPicture: promote & forward, fail/null/self -> kNotSupported.
+  {
+    auto p = make_peek();
+    target = FakeBrowserDelegate{};
+    std::unique_ptr<content::WebContents> promoted;
+    p.on_promote = [&](bool activate) {
+      assert(activate);
+      promoted = std::move(p.contents_);
+      promoted->delegate = &target;
+      return true;
+    };
+    assert(p.EnterPictureInPicture(p.contents_.get()) == content::PictureInPictureResult::kSuccess);
+    assert(target.enter_pip_calls == 1);
+  }
+  for (int mode : {0, 1, 2}) {
+    auto p = make_peek();
+    std::unique_ptr<content::WebContents> promoted;
+    p.on_promote = [&](bool) {
+      if (mode == 0) return false;
+      promoted = std::move(p.contents_);
+      promoted->delegate = (mode == 1) ? nullptr : static_cast<content::WebContentsDelegate*>(&p);
+      return true;
+    };
+    assert(p.EnterPictureInPicture(p.contents_.get()) == content::PictureInPictureResult::kNotSupported);
+  }
+  {
+    auto p = make_peek();
+    p.ExitPictureInPicture();
+    assert(PictureInPictureWindowManager::GetInstance()->exit_calls == 1);
+  }
+  std::printf("peek_lifecycle_test (delegate): PASS\n");
+  return 0;
+}
+"""
+
+
 def build_and_run(code: str, name: str, extra: tuple = ()) -> None:
     compile_and_run(
         code,
@@ -1419,6 +1773,15 @@ def main() -> int:
         + MOTION_MAIN.replace("@AFTERGLOW@", take("class ZanPeekWidget::Afterglow : public ui::CompositorAnimationObserver,", "\n};\n"))
     )
     build_and_run(motion, "peek_motion", (ZAN_DIR / "zan_peek_motion_policy.cc",))
+    delegate_methods = extract_slice(
+        SRC,
+        "bool ZanPeekWidget::CanEnterFullscreenModeForTab(",
+        "void ZanPeekWidget::OnWidgetBoundsChanged(",
+    )
+    build_and_run(
+        DELEGATE_HARNESS.replace("@DELEGATE_METHODS@", delegate_methods),
+        "peek_delegate",
+    )
     # Verify macOS command dispatcher and root view focus contracts.
     assert "SetFocusBehavior(FocusBehavior::ALWAYS)" in SRC, (
         "ZanPeekRootView must be focusable during opening animation"

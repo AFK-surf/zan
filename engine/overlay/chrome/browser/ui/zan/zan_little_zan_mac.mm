@@ -81,13 +81,25 @@ void PresentLittleZan(views::Widget* widget, bool from_outside) {
 
 class LittleZanNativeWidget final : public views::NativeWidgetMac {
  public:
-  using NativeWidgetMac::NativeWidgetMac;
+  LittleZanNativeWidget(views::Widget* widget,
+                        base::RepeatingClosure on_fullscreen_complete)
+      : NativeWidgetMac(widget),
+        on_fullscreen_complete_(std::move(on_fullscreen_complete)) {}
+
   NativeWidgetMacNSWindow* CreateNSWindow(
       const remote_cocoa::mojom::CreateWindowParams* params) override {
     auto* window = NativeWidgetMac::CreateNSWindow(params);
+    window.collectionBehavior |= NSWindowCollectionBehaviorFullScreenPrimary;
     static ZanLittleCommands* commands = [[ZanLittleCommands alloc] init];
     [window setCommandDispatcherDelegate:commands];
     return window;
+  }
+
+  void OnWindowFullscreenTransitionComplete() override {
+    NativeWidgetMac::OnWindowFullscreenTransitionComplete();
+    if (on_fullscreen_complete_) {
+      on_fullscreen_complete_.Run();
+    }
   }
 
   void PopulateCreateWindowParams(
@@ -107,10 +119,15 @@ class LittleZanNativeWidget final : public views::NativeWidgetMac {
     *override_height = true;
     *height = kLittleZanBarHeight;
   }
+
+ private:
+  base::RepeatingClosure on_fullscreen_complete_;
 };
 
-views::NativeWidget* CreateLittleZanNativeWidget(views::Widget* widget) {
-  return new LittleZanNativeWidget(widget);
+views::NativeWidget* CreateLittleZanNativeWidget(
+    views::Widget* widget,
+    base::RepeatingClosure on_fullscreen_complete) {
+  return new LittleZanNativeWidget(widget, std::move(on_fullscreen_complete));
 }
 
 std::pair<int, int> LittleZanCaptionInsets(views::Widget* widget) {

@@ -20,6 +20,29 @@ inline constexpr int kLittleZanCommandId = 50114;
 // shadow and top edge), never a caption to draw buttons in or hit-test them.
 inline constexpr int kLittleZanDwmTopInset = 1;
 
+struct LittleZanWinInsets {
+  int top = 0;
+  int left = 0;
+  int bottom = 0;
+  int right = 0;
+  constexpr bool operator==(const LittleZanWinInsets&) const = default;
+};
+
+// Windows: fullscreen windows have no non-client frame or DWM top strip;
+// maximized windows inset all four sides by `border` to stay on-monitor.
+constexpr LittleZanWinInsets LittleZanWinClientAreaInsets(int border,
+                                                          bool maximized,
+                                                          bool fullscreen) {
+  if (fullscreen) {
+    return {0, 0, 0, 0};
+  }
+  return {maximized ? border : 0, border, border, border};
+}
+
+constexpr int LittleZanWinDwmTopInset(bool fullscreen) {
+  return fullscreen ? 0 : kLittleZanDwmTopInset;
+}
+
 // Windows top-edge resize band (aligned with Chromium's kResizeInsideBoundsSize
 // = 5 DIP and kResizeAreaCornerSize = 16 DIP).
 inline constexpr int kLittleZanTopResizeDip = 5;
@@ -101,6 +124,175 @@ constexpr bool LittleZanOverlayOpen(bool menu_open, bool url_edit_open) {
   return menu_open || url_edit_open;
 }
 
+// Escape priority: dismiss an open overlay first, then exit HTML5 tab
+// fullscreen without closing the window, otherwise close Little Zan.
+enum class LittleZanEscapeAction {
+  kNone,
+  kCloseOverlay,
+  kExitTabFullscreen,
+  kCloseWindow,
+};
+constexpr LittleZanEscapeAction LittleZanEscapeActionFor(bool overlay_open,
+                                                         bool tab_fullscreen) {
+  if (overlay_open) {
+    return LittleZanEscapeAction::kCloseOverlay;
+  }
+  if (tab_fullscreen) {
+    return LittleZanEscapeAction::kExitTabFullscreen;
+  }
+  return LittleZanEscapeAction::kCloseWindow;
+}
+
+// Pure state machine for HTML5 tab fullscreen inside Little Zan.
+// Tracks whether the window was already OS-fullscreen before the page entered
+// tab fullscreen, tracks the target display for cross-display fullscreen
+// switches, and guards against false external-exit detection during
+// asynchronous OS fullscreen enter transitions (macOS).
+inline constexpr int64_t kLittleZanInvalidDisplayId = -1;
+
+constexpr int64_t LittleZanFullscreenDisplayId(
+    int64_t requested_display_id,
+    bool has_window_management_permission) {
+  return (has_window_management_permission &&
+          requested_display_id != kLittleZanInvalidDisplayId)
+             ? requested_display_id
+             : kLittleZanInvalidDisplayId;
+}
+
+struct LittleZanFullscreenTransition {
+  bool enter_os_fullscreen = false;
+  bool exit_os_fullscreen = false;
+  bool notify_web_contents_exit = false;
+  bool layout_changed = false;
+  int64_t target_display_id = kLittleZanInvalidDisplayId;
+  constexpr bool operator==(const LittleZanFullscreenTransition&) const = default;
+};
+
+struct LittleZanFullscreenState {
+  bool tab_fullscreen = false;
+  bool was_os_fullscreen_before_tab = false;
+  bool entering_os_fullscreen = false;
+  int64_t target_display_id = kLittleZanInvalidDisplayId;
+  int64_t display_id_prior_to_tab_fullscreen = kLittleZanInvalidDisplayId;
+
+  constexpr bool IsTabFullscreen() const { return tab_fullscreen; }
+
+  constexpr LittleZanFullscreenTransition EnterFromTab(
+      bool widget_is_fullscreen,
+      int64_t current_display_id = kLittleZanInvalidDisplayId,
+      int64_t requested_target_display_id = kLittleZanInvalidDisplayId) {
+    LittleZanFullscreenTransition out;
+    if (!tab_fullscreen) {
+      was_os_fullscreen_before_tab = widget_is_fullscreen;
+      display_id_prior_to_tab_fullscreen =
+          widget_is_fullscreen ? current_display_id : kLittleZanInvalidDisplayId;
+      tab_fullscreen = true;
+      out.layout_changed = true;
+    }
+    const int64_t effective_target =
+        requested_target_display_id != kLittleZanInvalidDisplayId
+            ? requested_target_display_id
+            : current_display_id;
+    const bool pending_same_target =
+        entering_os_fullscreen &&
+        ((effective_target != kLittleZanInvalidDisplayId &&
+          target_display_id == effective_target) ||
+         (requested_target_display_id == kLittleZanInvalidDisplayId &&
+          target_display_id == kLittleZanInvalidDisplayId));
+    if (pending_same_target) {
+      return out;
+    }
+    const bool switching_display =
+        widget_is_fullscreen &&
+        requested_target_display_id != kLittleZanInvalidDisplayId &&
+        current_display_id != kLittleZanInvalidDisplayId &&
+        requested_target_display_id != current_display_id;
+    if (!widget_is_fullscreen || switching_display) {
+      entering_os_fullscreen = true;
+      out.enter_os_fullscreen = true;
+      out.target_display_id = requested_target_display_id;
+    } else {
+      entering_os_fullscreen = false;
+    }
+    target_display_id = effective_target;
+    return out;
+  }
+
+  constexpr LittleZanFullscreenTransition ExitFromTab(
+      bool widget_is_fullscreen,
+      int64_t current_display_id = kLittleZanInvalidDisplayId) {
+    LittleZanFullscreenTransition out;
+    if (!tab_fullscreen) {
+      was_os_fullscreen_before_tab = false;
+      entering_os_fullscreen = false;
+      target_display_id = kLittleZanInvalidDisplayId;
+      display_id_prior_to_tab_fullscreen = kLittleZanInvalidDisplayId;
+      return out;
+    }
+    const bool restore_os = !was_os_fullscreen_before_tab;
+    const int64_t prior_display = display_id_prior_to_tab_fullscreen;
+    const int64_t active_display =
+        (entering_os_fullscreen &&
+         target_display_id != kLittleZanInvalidDisplayId)
+            ? target_display_id
+            : current_display_id;
+    tab_fullscreen = false;
+    was_os_fullscreen_before_tab = false;
+    entering_os_fullscreen = false;
+    target_display_id = kLittleZanInvalidDisplayId;
+    display_id_prior_to_tab_fullscreen = kLittleZanInvalidDisplayId;
+    out.layout_changed = true;
+    if (restore_os && widget_is_fullscreen) {
+      out.exit_os_fullscreen = true;
+    } else if (!restore_os && widget_is_fullscreen &&
+               prior_display != kLittleZanInvalidDisplayId &&
+               active_display != kLittleZanInvalidDisplayId &&
+               prior_display != active_display) {
+      out.enter_os_fullscreen = true;
+      out.target_display_id = prior_display;
+    }
+    return out;
+  }
+
+  // `transition_complete` is true when the OS reports the fullscreen transition
+  // finished (macOS OnWindowFullscreenTransitionComplete) or after a
+  // synchronous platform SetFullscreen call.
+  constexpr LittleZanFullscreenTransition OnWidgetFullscreenObserved(
+      bool widget_is_fullscreen,
+      bool transition_complete,
+      int64_t current_display_id = kLittleZanInvalidDisplayId) {
+    LittleZanFullscreenTransition out;
+    if (!tab_fullscreen) {
+      entering_os_fullscreen = false;
+      target_display_id = kLittleZanInvalidDisplayId;
+      display_id_prior_to_tab_fullscreen = kLittleZanInvalidDisplayId;
+      return out;
+    }
+    if (widget_is_fullscreen) {
+      const bool arrived_on_target =
+          transition_complete ||
+          target_display_id == kLittleZanInvalidDisplayId ||
+          current_display_id == kLittleZanInvalidDisplayId ||
+          current_display_id == target_display_id;
+      if (arrived_on_target) {
+        entering_os_fullscreen = false;
+      }
+      return out;
+    }
+    if (entering_os_fullscreen && !transition_complete) {
+      return out;
+    }
+    tab_fullscreen = false;
+    was_os_fullscreen_before_tab = false;
+    entering_os_fullscreen = false;
+    target_display_id = kLittleZanInvalidDisplayId;
+    display_id_prior_to_tab_fullscreen = kLittleZanInvalidDisplayId;
+    out.notify_web_contents_exit = true;
+    out.layout_changed = true;
+    return out;
+  }
+};
+
 // A user-selected menu action is independent of the external-link preference.
 // Launchers must not turn a shortcut, search or custom protocol into a trusted
 // HTTP navigation, even when Chromium resolves it to an HTTP URL.
@@ -152,16 +344,19 @@ constexpr LittleZanReload LittleZanReloadFor(int key_code,
 enum class LittleZanUnhandledKey {
   kNone,
   kClose,
+  kExitFullscreen,
   kPromote,
   kBack,
   kForward,
   kReload,
   kReloadBypassCache,
 };
-constexpr LittleZanUnhandledKey LittleZanUnhandledKeyFor(bool mac,
-                                                         uint32_t code,
-                                                         uint32_t mods,
-                                                         bool overlay_open) {
+constexpr LittleZanUnhandledKey LittleZanUnhandledKeyFor(
+    bool mac,
+    uint32_t code,
+    uint32_t mods,
+    bool overlay_open,
+    bool tab_fullscreen = false) {
   constexpr uint32_t kShift = 1u;
   const uint32_t primary = mac ? 8u : 2u;
   if (mods == primary) {
@@ -198,10 +393,17 @@ constexpr LittleZanUnhandledKey LittleZanUnhandledKeyFor(bool mac,
     return LittleZanUnhandledKey::kNone;
   }
   if (mods == 0u) {
-    if (!overlay_open &&
-        (code == (mac ? 53u : static_cast<uint32_t>(kLittleZanEscapeKey)) ||
-         (!mac && code == 17u))) {
-      return LittleZanUnhandledKey::kClose;
+    if (code == (mac ? 53u : static_cast<uint32_t>(kLittleZanEscapeKey)) ||
+        (!mac && code == 17u)) {
+      switch (LittleZanEscapeActionFor(overlay_open, tab_fullscreen)) {
+        case LittleZanEscapeAction::kCloseOverlay:
+        case LittleZanEscapeAction::kNone:
+          return LittleZanUnhandledKey::kNone;
+        case LittleZanEscapeAction::kExitTabFullscreen:
+          return LittleZanUnhandledKey::kExitFullscreen;
+        case LittleZanEscapeAction::kCloseWindow:
+          return LittleZanUnhandledKey::kClose;
+      }
     }
     if (!mac && code == static_cast<uint32_t>(kLittleZanF5Key)) {
       return LittleZanUnhandledKey::kReload;
@@ -254,6 +456,21 @@ constexpr LittleZanCard LittleZanCardBounds(int width,
   const int pad = framed ? inset : 0;
   return {pad, top, std::max(width, 0) - 2 * pad,
           std::max(height, 0) - top - pad, framed ? radius : 0.0f};
+}
+
+constexpr LittleZanCard LittleZanCardBoundsForState(int width,
+                                                    int height,
+                                                    int inset,
+                                                    float radius,
+                                                    bool tab_fullscreen) {
+  if (tab_fullscreen) {
+    return {0, 0, width > 0 ? width : 0, height > 0 ? height : 0, 0.0f};
+  }
+  return LittleZanCardBounds(width, height, inset, radius);
+}
+
+constexpr bool LittleZanBarVisible(bool tab_fullscreen) {
+  return !tab_fullscreen;
 }
 
 // Opening: the window grows out of the place of the link that opened it. Time
