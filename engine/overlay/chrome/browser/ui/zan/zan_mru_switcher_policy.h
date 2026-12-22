@@ -11,12 +11,12 @@
 #include <utility>
 #include <vector>
 
+#include "chrome/browser/ui/zan/zan_overlay_floating_policy.h"
 #include "chrome/browser/ui/zan/zan_space_tab_policy.h"
 #include "chrome/browser/ui/zan/zan_webview_drag_policy.h"
 
 namespace zan {
 
-inline constexpr size_t kMruSwitcherMaxItems = 5;
 inline constexpr size_t kMruThumbnailCacheMaxEntries = 8;
 inline constexpr int64_t kMruSwitcherRevealDelayMs = 120;
 inline constexpr int kMruThumbnailTargetWidth = 314;
