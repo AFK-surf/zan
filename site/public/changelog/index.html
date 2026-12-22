@@ -31,6 +31,22 @@
   </header>
 
   <main class="cl-list">
+    <article class="cl-entry" id="v0.5.18">
+      <div class="cl-meta">
+        <span class="cl-ver">v0.5.18</span>
+        <time class="cl-date" datetime="2026-12-22">December 22, 2026</time>
+        <span class="cl-chip">Chromium 159 Stable</span>
+      </div>
+      <h2 class="cl-summary">Arc-style Ctrl+Tab MRU tab switcher, Little Zan &amp; Peek media and file controls, menu rhythm &amp; sidebar handoff polish, secondary window slot leak fix, rebuilt M159 hosts</h2>
+      <ul class="cl-items">
+        <li><strong>Arc-style <code>Ctrl+Tab</code> MRU tab switcher (#1083, #1084, #1088)</strong>: Adds an Arc-style recent-tabs switcher (<code>Ctrl+Tab</code> / <code>Ctrl+Shift+Tab</code>) with quick-tap instant toggle, hold-to-browse 5-card live webpage thumbnails, keyboard/mouse selection, native macOS Liquid Glass (<code>NSGlassEffectView</code> on <code>platform=0</code>) and Windows 11 Acrylic backing, and fixed full-size Arc cards across window widths.</li>
+        <li><strong>Little Zan &amp; Peek media and file controls (#1080)</strong>: Adds HTML5 fullscreen, file chooser dialogs, and Picture-in-Picture support to Little Zan and Peek windows.</li>
+        <li><strong>Menu rhythm, Zoom row &amp; sidebar handoff polish (#1078, #1082)</strong>: Tightens menu spacing and rebuilds the Zoom row in one consistent rhythm, and prevents the sidebar card from flashing while the host popup takes over a context or app menu.</li>
+        <li><strong>Secondary window slot leak fix (#1085)</strong>: Upgrades Invar to <code>719a3cee</code> so closing secondary windows preserves active window slots cleanly without leaking.</li>
+        <li><strong>Engine</strong>: Rebuilt both <code>darwin-arm64</code> (<code>161.16 MiB</code>, <code>0.5.17 → 0.5.18</code> <code>.zdelta</code> <code>68.47 MiB</code>, <code>-57.5%</code>, built at <code>f45670c2</code>) and <code>win32-x64</code> (<code>211.45 MiB</code>, <code>0.5.17 → 0.5.18</code> <code>.zdelta</code> <code>23.81 MiB</code>, <code>-88.7%</code>, built at <code>f45670c2</code>) <code>0.5.18-m159.0.8154.113</code> hosts on Chromium Stable <code>159.0.8154.113</code> (<code>d5259508</code>) hosted on <code>https://engine.zan.bz</code>, paired with Pion <code>e9451f7b</code> and Invar <code>719a3cee</code> (0 post-cut engine commits).</li>
+      </ul>
+    </article>
+
     <article class="cl-entry" id="v0.5.17">
       <div class="cl-meta">
         <span class="cl-ver">v0.5.17</span>

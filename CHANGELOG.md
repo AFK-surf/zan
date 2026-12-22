@@ -6,6 +6,17 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.5.18] - 2026-12-22
+
+### Added & Improved
+- **Arc-style `Ctrl+Tab` MRU tab switcher (#1083, #1084, #1088)**: Adds an Arc-style recent-tabs switcher (`Ctrl+Tab` / `Ctrl+Shift+Tab`) with quick-tap instant toggle, hold-to-browse 5-card live webpage thumbnails, keyboard/mouse selection, native macOS Liquid Glass (`NSGlassEffectView` on `platform=0`) and Windows 11 Acrylic backing, and fixed full-size Arc cards across window widths.
+- **Little Zan & Peek media and file controls (#1080)**: Adds HTML5 fullscreen, file chooser dialogs, and Picture-in-Picture support to Little Zan and Peek windows.
+- **Menu rhythm, Zoom row & sidebar handoff polish (#1078, #1082)**: Tightens menu spacing and rebuilds the Zoom row in one consistent rhythm, and prevents the sidebar card from flashing while the host popup takes over a context or app menu.
+- **Secondary window slot leak fix (#1085)**: Upgrades Invar to `719a3cee` so closing secondary windows preserves active window slots cleanly without leaking.
+
+### Engine
+- Rebuilt both `darwin-arm64` (`161.16 MiB`, `0.5.17 → 0.5.18` `.zdelta` `68.47 MiB`, `-57.5%`, built at `f45670c2`) and `win32-x64` (`211.45 MiB`, `0.5.17 → 0.5.18` `.zdelta` `23.81 MiB`, `-88.7%`, built at `f45670c2`) `0.5.18-m159.0.8154.113` hosts on Chromium Stable `159.0.8154.113` (`d5259508`) hosted on `https://engine.zan.bz`, paired with Pion `e9451f7b` and Invar `719a3cee` (0 post-cut engine commits).
+
 ## [0.5.17] - 2026-12-22
 
 ### Added & Improved
