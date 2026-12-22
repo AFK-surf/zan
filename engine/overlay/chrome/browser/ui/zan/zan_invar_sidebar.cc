@@ -7865,6 +7865,7 @@ base::DictValue ZanInvarSidebar::BuildSnapshot() const {
   // `isFullscreen`; Alt+F / F10 by `appMenuToggleSeq`)
   caps.Set("appMenuV2", true);
   caps.Set("boostFloatingV1", true);
+  caps.Set("welcomeOverlayV1", true);
   snap.Set("hostCaps", std::move(caps));
   if (transient_dismiss_.dismiss_seq() > 0)
     snap.Set("sidebarDismissSeq", transient_dismiss_.dismiss_seq());

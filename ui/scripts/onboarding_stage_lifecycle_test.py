@@ -576,7 +576,20 @@ int main() {{
 """
 
 
+def verify_sidebar_welcome_host_cap() -> None:
+    sidebar_cc = (ZAN_DIR / "zan_invar_sidebar.cc").read_text(encoding="utf-8")
+    caps_block = extract_slice(
+        sidebar_cc,
+        "  base::DictValue caps;\n",
+        '  snap.Set("hostCaps", std::move(caps));',
+    )
+    assert 'caps.Set("welcomeOverlayV1", true);' in caps_block, (
+        'zan_invar_sidebar.cc hostCaps block must advertise caps.Set("welcomeOverlayV1", true);'
+    )
+
+
 def main() -> None:
+    verify_sidebar_welcome_host_cap()
     compile_and_run(
         build_cpp_source(),
         "onboarding_stage_lifecycle_test",
