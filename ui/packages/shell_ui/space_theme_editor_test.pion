@@ -7,12 +7,19 @@ import "view"
 import "test_state"
 
 fn ste_theme(n : Int) -> proto::SpaceTheme {
-  let spots = [(0.18, 0.10), (0.92, 0.30), (0.10, 0.62)]
-  let points : Array[proto::SpaceThemePoint] = []
-  for i in 0..<n {
-    points.push(proto::space_theme_point_at(spots[i].0, spots[i].1))
+  let (x0, y0) = proto::space_theme_from_polar(0.0, 0.65)
+  let mut t = proto::SpaceTheme::{
+    ..proto::space_theme_unset(),
+    points: [proto::space_theme_point_at(x0, y0)],
+    grain: 0.6,
+    intensity: 0.5,
   }
-  proto::SpaceTheme::{ ..proto::space_theme_unset(), points, grain: 0.6, intensity: 0.5 }
+  let mut k = 1
+  while k < n {
+    t = proto::space_theme_add_point(t)
+    k += 1
+  }
+  t
 }
 
 struct SteCase {
@@ -92,29 +99,34 @@ test "Space theme editor: beside the sidebar's capsule, kept inside the window" 
   debug_assert(space_theme_editor_place(560.0, 800.0, Some((10.0, 60.0, 220.0, 36.0))) == (196.0, 60.0), "held in from the right")
 }
 
-test "Space theme editor: a handle dragged previews at once and is kept once, on release" {
+test "Space theme editor: a handle dragged previews at once and is kept once, on release, linking all dots" {
   test_state::isolated(fn() {
     let c = ste_case(ste_theme(2), false)
     let t = c.t
     let canvas_x = 302.0 + 8.0
     let canvas_y = 66.0 + 8.0
-    // Handle 2 (0.92, 0.30) on the 340pt canvas, its middle 24pt in from each edge.
-    let hx = canvas_x + 24.0 + 0.92 * 292.0
-    let hy = canvas_y + 24.0 + 0.30 * 292.0
-    t.drag(hx, hy, canvas_x + 24.0 + 0.5 * 292.0, canvas_y + 24.0 + 0.75 * 292.0, steps=8)
+    let p1 = c.kept.get().points[1]
+    let (h1x, h1y) = st_handle_at(p1.x, p1.y)
+    let (target_x, target_y) = proto::space_theme_from_polar(3.141592653589793 / 2.0, 0.5)
+    let (tx, ty) = st_handle_at(target_x, target_y)
+    t.drag(canvas_x + h1x, canvas_y + h1y, canvas_x + tx, canvas_y + ty, steps=8)
     t.frames(4, ms=16.0)
     debug_assert(c.changes.length() == 1, "one change kept for the drag, got \{c.changes.length()}")
     let (sid, kept) = c.changes[0]
     debug_assert(sid == "sp-a" && kept.points.length() == 2, "the Space's two points")
-    debug_assert((kept.points[1].x - 0.5).abs() < 0.01 && (kept.points[1].y - 0.75).abs() < 0.01, "point 2 moved where it was let go")
-    debug_assert(kept.points[1].rgba == proto::space_theme_color_at(kept.points[1].x, kept.points[1].y), "its color follows the canvas")
-    debug_assert((kept.points[0].x - 0.18).abs() < 0.0005, "point 1 untouched")
+    debug_assert((kept.points[1].x - target_x).abs() < 0.015 && (kept.points[1].y - target_y).abs() < 0.015, "point 2 moved where it was let go")
+    debug_assert(kept.points[1].rgba == proto::space_theme_color_at(kept.points[1].x, kept.points[1].y), "its color follows the wheel")
+    // Primary dot 0 moved in complementary +180 harmony with dot 1 (both rotated +90 deg and scaled to r=0.5).
+    let (a0, r0) = proto::space_theme_to_polar(kept.points[0].x, kept.points[0].y)
+    let (a1, r1) = proto::space_theme_to_polar(kept.points[1].x, kept.points[1].y)
+    debug_assert((r0 - 0.5).abs() < 0.02 && (r1 - 0.5).abs() < 0.02, "both points scaled to r=0.5: r0=\{r0} r1=\{r1}")
+    debug_assert((st_wrap_pi(a1 - a0 - 3.141592653589793)).abs() < 0.03, "points stayed +180 apart")
     // The frame previews it until the app has it back, then the preview steps aside.
     debug_assert(space_theme_preview.get() is Some(p) && p.theme.same(kept) && p.space_id == "sp-a", "previewed")
     c.kept.set(kept)
     t.frames(2, ms=16.0)
     debug_assert(space_theme_preview.get() is None, "preview dropped once kept")
-    debug_assert(t.get(view::Role::Slider, label="Color 2").value == "Hue 50%, depth 75%", "the handle reads its place")
+    debug_assert(t.get(view::Role::Slider, label="Color 2").value == "Hue 25%, depth 50%", "the handle reads its polar place: " + t.get(view::Role::Slider, label="Color 2").value)
     t.dispose()
   })
 }
@@ -206,7 +218,9 @@ test "Space theme editor: another window's editor never touches this one's previ
     t.frames(30, ms=16.0)
     // Editor A moves handle 2 and keeps it; until the app has it back, A's preview stands.
     let (cx, cy) = (310.0, 74.0)
-    t.drag(cx + 24.0 + 0.92 * 292.0, cy + 24.0 + 0.30 * 292.0, cx + 24.0 + 0.4 * 292.0, cy + 24.0 + 0.8 * 292.0, steps=6)
+    let (h1x, h1y) = st_handle_at(theme.points[1].x, theme.points[1].y)
+    let (tx, ty) = st_handle_at(0.5, 0.8)
+    t.drag(cx + h1x, cy + h1y, cx + tx, cy + ty, steps=6)
     t.frames(2, ms=16.0)
     guard space_theme_preview.get() is Some(mine) else { panic("A previews") }
     // The other window's (closed) editor hears its own app's theme change, opens and closes: A's preview is not its.
@@ -394,13 +408,19 @@ test "Space theme editor: grain dial preview disc, wave containment, and dark/li
     let m = if dr > dg { dr } else { dg }
     if db > m { db } else { m }
   }
+  let preset_rgba = fn(key : String) -> Int64 {
+    for p in proto::space_theme_presets() {
+      if p.key == key { return p.theme.points[0].rgba }
+    }
+    panic("missing preset " + key)
+  }
   let samples = [
-    ("blossom", proto::space_theme_color_at(0.93, 0.34)),
-    ("plum", proto::space_theme_color_at(0.83, 0.56)),
-    ("coral", proto::space_theme_color_at(0.99, 0.44)),
-    ("sky", proto::space_theme_color_at(0.55, 0.38)),
-    ("mint", proto::space_theme_color_at(0.42, 0.40)),
-    ("dusk", proto::space_theme_color_at(0.66, 0.72)),
+    ("blossom", preset_rgba("blossom")),
+    ("plum", preset_rgba("plum")),
+    ("coral", preset_rgba("coral")),
+    ("sky", preset_rgba("sky")),
+    ("mint", preset_rgba("mint")),
+    ("dusk", preset_rgba("dusk")),
     ("amber", 0xE8A33DFFL),
   ]
   let chroma = fn(c : Int64) -> Int64 {
@@ -606,6 +626,521 @@ test "Space theme editor: trackpad scroll adjusts intensity and grain with deten
     t.frames(2, ms=16.0)
     debug_assert(!t.get(view::Role::Button, label="Previous Themes").disabled, "horizontal swipe advanced to page 2")
     debug_assert(t.haptics().length() == ph0 + 1 && t.haptics()[ph0] == ui::Haptic::TextHandleMove, "preset page flip fired one TextHandleMove haptic")
+    t.dispose()
+  })
+}
+
+fn ste_rects_overlap(a : (Double, Double, Double, Double), b : (Double, Double, Double, Double)) -> Bool {
+  a.0 < b.0 + b.2 && a.0 + a.2 > b.0 && a.1 < b.1 + b.3 && a.1 + a.3 > b.1
+}
+
+test "Space theme editor: 3-dot linked drag from any dot, zero-jump grab offset, no size swap, and primary Z-order on top" {
+  test_state::isolated(fn() {
+    let c = ste_case(ste_theme(3), false)
+    let t = c.t
+    let deg = 0.017453292519943295
+    let canvas_x = 302.0 + 8.0
+    let canvas_y = 66.0 + 8.0
+
+    // Primary dot 0 is always 44x44, secondary dots 1 & 2 are always 26x26.
+    let assert_sizes = fn(tag : String) -> Unit {
+      let r0 = t.get(view::Role::Slider, label="Color 1").rect
+      let r1 = t.get(view::Role::Slider, label="Color 2").rect
+      let r2 = t.get(view::Role::Slider, label="Color 3").rect
+      debug_assert((r0.2 - ST_HANDLE_BIG).abs() < 0.5 && (r0.3 - ST_HANDLE_BIG).abs() < 0.5, tag + ": Color 1 must stay 44pt")
+      debug_assert((r1.2 - ST_HANDLE).abs() < 0.5 && (r1.3 - ST_HANDLE).abs() < 0.5, tag + ": Color 2 must stay 26pt")
+      debug_assert((r2.2 - ST_HANDLE).abs() < 0.5 && (r2.3 - ST_HANDLE).abs() < 0.5, tag + ": Color 3 must stay 26pt")
+    }
+    assert_sizes("initial")
+
+    // Verify Z-order: primary dot 0 (44pt) is drawn AFTER secondary dots 1 & 2 (26pt).
+    let drawn = t.drawn()
+    let mut big_idx = -1
+    let mut small_max = -1
+    for i, d in drawn {
+      if (d.w - ST_HANDLE_BIG).abs() < 0.5 && (d.h - ST_HANDLE_BIG).abs() < 0.5 { big_idx = i }
+      if (d.w - ST_HANDLE).abs() < 0.5 && (d.h - ST_HANDLE).abs() < 0.5 { small_max = i }
+    }
+    debug_assert(big_idx > small_max && small_max >= 0, "primary handle must be drawn after secondary handles (big=\{big_idx} small_max=\{small_max})")
+
+    // 1. Off-center grab on primary dot 0: zero jump on Down, exact 1:1 delta on first Moved.
+    let p0_before = c.kept.get().points[0]
+    let (h0x, h0y) = st_handle_at(p0_before.x, p0_before.y)
+    let grab_x = canvas_x + h0x + 10.0
+    let grab_y = canvas_y + h0y - 8.0
+    t.press_at(grab_x, grab_y)
+    t.draw()
+    debug_assert(space_theme_preview.get() is None, "pressing inside handle must not jump on Down")
+    t.hold_move(grab_x - 16.0, grab_y + 20.0)
+    t.draw()
+    guard space_theme_preview.get() is Some(pr_first) else { panic("expected live preview on first Moved") }
+    let (h0x_after, h0y_after) = st_handle_at(pr_first.theme.points[0].x, pr_first.theme.points[0].y)
+    debug_assert((h0x_after - (h0x - 16.0)).abs() < 1.0 && (h0y_after - (h0y + 20.0)).abs() < 1.0,
+      "first Moved must follow pointer delta 1:1 with zero jump: got (\{h0x_after}, \{h0y_after}) vs expected (\{h0x - 16.0}, \{h0y + 20.0})")
+    t.release(grab_x - 16.0, grab_y + 20.0)
+    t.frames(2, ms=16.0)
+    c.kept.set(c.changes[c.changes.length() - 1].1)
+    t.frames(2, ms=16.0)
+
+    // 2. Drag each of dot 0, dot 1, dot 2 -> all 3 dots rotate/scale together, sizes never swap.
+    for drag_idx in [0, 1, 2] {
+      let before = c.kept.get()
+      let (hx, hy) = st_handle_at(before.points[drag_idx].x, before.points[drag_idx].y)
+      let (a_start, _) = proto::space_theme_to_polar(before.points[drag_idx].x, before.points[drag_idx].y)
+      let (nx, ny) = proto::space_theme_from_polar(a_start + 50.0 * deg, 0.72)
+      let (tx, ty) = st_handle_at(nx, ny)
+      t.drag(canvas_x + hx, canvas_y + hy, canvas_x + tx, canvas_y + ty, steps=6)
+      t.frames(2, ms=16.0)
+      assert_sizes("after dragging dot \{drag_idx}")
+      let after = c.changes[c.changes.length() - 1].1
+      for k in 0..<3 {
+        let moved_dist = ((after.points[k].x - before.points[k].x) * (after.points[k].x - before.points[k].x) +
+          (after.points[k].y - before.points[k].y) * (after.points[k].y - before.points[k].y)).sqrt()
+        debug_assert(moved_dist > 0.05, "dragging dot \{drag_idx} must move dot \{k} too (dist=\{moved_dist})")
+      }
+      let (a0, _) = proto::space_theme_to_polar(after.points[0].x, after.points[0].y)
+      let (a1, _) = proto::space_theme_to_polar(after.points[1].x, after.points[1].y)
+      let (a2, _) = proto::space_theme_to_polar(after.points[2].x, after.points[2].y)
+      debug_assert(st_wrap_pi(a1 - a0 - 150.0 * deg).abs() < 0.04, "dot 1 kept +150 after dragging dot \{drag_idx}")
+      debug_assert(st_wrap_pi(a2 - a0 - 210.0 * deg).abs() < 0.04, "dot 2 kept +210 after dragging dot \{drag_idx}")
+      c.kept.set(after)
+      t.frames(2, ms=16.0)
+    }
+
+    // 3. Drag primary dot 0 straight through exact center (0.5, 0.5) to opposite side -> harmony preserved!
+    let pre_cross = c.kept.get()
+    let (cx0, cy0) = st_handle_at(pre_cross.points[0].x, pre_cross.points[0].y)
+    let (a0_pre, _) = proto::space_theme_to_polar(pre_cross.points[0].x, pre_cross.points[0].y)
+    let (opp_x, opp_y) = proto::space_theme_from_polar(a0_pre + 180.0 * deg, 0.65)
+    let (ox, oy) = st_handle_at(opp_x, opp_y)
+    t.press_at(canvas_x + cx0, canvas_y + cy0)
+    t.draw()
+    t.hold_move(canvas_x + ST_WHEEL_CX, canvas_y + ST_WHEEL_CY)
+    t.draw()
+    t.hold_move(canvas_x + ox, canvas_y + oy)
+    t.draw()
+    t.release(canvas_x + ox, canvas_y + oy)
+    t.frames(2, ms=16.0)
+    let post_cross = c.changes[c.changes.length() - 1].1
+    let (ca0, cr0) = proto::space_theme_to_polar(post_cross.points[0].x, post_cross.points[0].y)
+    let (ca1, cr1) = proto::space_theme_to_polar(post_cross.points[1].x, post_cross.points[1].y)
+    let (ca2, cr2) = proto::space_theme_to_polar(post_cross.points[2].x, post_cross.points[2].y)
+    debug_assert((cr0 - 0.65).abs() < 0.03 && (cr1 - 0.65).abs() < 0.03 && (cr2 - 0.65).abs() < 0.03, "radii restored after crossing center")
+    debug_assert(st_wrap_pi(ca1 - ca0 - 150.0 * deg).abs() < 0.04, "dot 1 harmony survived center crossing")
+    debug_assert(st_wrap_pi(ca2 - ca0 - 210.0 * deg).abs() < 0.04, "dot 2 harmony survived center crossing")
+    t.dispose()
+  })
+}
+
+test "Space theme editor: 360-degree full-rim sweep and legacy out-of-disk points never overlap top/bottom buttons" {
+  test_state::isolated(fn() {
+    let deg = 0.017453292519943295
+    // Start with legacy out-of-disk coordinates that previously trapped dot 0 on the moon button!
+    let legacy = proto::SpaceTheme::{
+      ..proto::space_theme_unset(),
+      points: [
+        proto::space_theme_point_at(0.64, 0.05),
+        proto::space_theme_point_at(0.50, 0.99),
+        proto::space_theme_point_at(0.99, 0.01),
+      ],
+      grain: 0.3,
+      intensity: 0.5,
+    }
+    let c = ste_case(legacy, false)
+    let t = c.t
+    let buttons = [
+      t.get(view::Role::Radio, label="Automatic Appearance").rect,
+      t.get(view::Role::Radio, label="Light Appearance").rect,
+      t.get(view::Role::Radio, label="Dark Appearance").rect,
+      t.get(view::Role::Button, label="Remove Color").rect,
+      t.get(view::Role::Button, label="Add Color").rect,
+    ]
+    let assert_zero_overlap = fn(tag : String) -> Unit {
+      for lbl in ["Color 1", "Color 2", "Color 3"] {
+        let hr = t.get(view::Role::Slider, label=lbl).rect
+        for br in buttons {
+          debug_assert(!ste_rects_overlap(hr, br), tag + ": handle " + lbl + " overlaps button")
+        }
+      }
+    }
+    assert_zero_overlap("legacy out-of-disk")
+
+    // Sweep primary dot 0 around all 360 degrees at full radius r=1.0 (24 angles, 15 deg step).
+    for step in 0..<24 {
+      let ang = (step * 15).to_double() * deg
+      let (px, py) = proto::space_theme_from_polar(ang, 1.0)
+      let base = proto::SpaceTheme::{ ..legacy, points: [proto::space_theme_point_at(px, py)] }
+      c.kept.set(proto::space_theme_add_point(proto::space_theme_add_point(base)))
+      t.frames(1, ms=16.0)
+      assert_zero_overlap("angle=\{step * 15}deg")
+    }
+    ste_look(c, "space theme editor 360-deg safe wheel")
+    t.dispose()
+  })
+}
+
+test "Space theme editor: dragging outside panel never closes dialog, commits once, and stale snapshots never snap preview back" {
+  test_state::isolated(fn() {
+    let initial = ste_theme(3)
+    let c = ste_case(initial, false)
+    let t = c.t
+    let canvas_x = 302.0 + 8.0
+    let canvas_y = 66.0 + 8.0
+    let (h0x, h0y) = st_handle_at(initial.points[0].x, initial.points[0].y)
+
+    // 1. Drag from primary handle far outside the panel (10, 10) and release outside.
+    t.drag(canvas_x + h0x, canvas_y + h0y, 10.0, 10.0, steps=8)
+    t.frames(4, ms=16.0)
+    debug_assert(c.closes.v == 0 && c.open.get(), "dragging outside panel must NOT close dialog")
+    debug_assert(c.changes.length() == 1, "exactly one on_change on release, got \{c.changes.length()}")
+    let committed1 = c.changes[0].1
+    guard space_theme_preview.get() is Some(p1) else { panic("preview expected while waiting for host snapshot") }
+    debug_assert(p1.theme.same(committed1), "preview holds committed1")
+
+    // 2. Rapid second edit before host echoes committed1, then host delivers stale `initial` and `committed1` snapshots.
+    t.click(view::Role::Button, label="Remove Color")
+    t.frames(2, ms=16.0)
+    debug_assert(c.changes.length() == 2, "second commit recorded")
+    let committed2 = c.changes[1].1
+    debug_assert(committed2.points.length() == 2, "3 -> 2 points")
+
+    // Stale snapshot #1: earlier committed1 arrives -> preview MUST stay on committed2 (zero snap-back!).
+    c.kept.set(committed1)
+    t.frames(2, ms=16.0)
+    debug_assert(space_theme_preview.get() is Some(p2) && p2.theme.same(committed2), "stale committed1 snapshot must not snap preview back")
+
+    // Stale snapshot #2: original initial arrives -> preview STILL stays on committed2!
+    c.kept.set(initial)
+    t.frames(2, ms=16.0)
+    debug_assert(space_theme_preview.get() is Some(p3) && p3.theme.same(committed2), "stale initial snapshot must not snap preview back")
+
+    // Finally, host echoes committed2 -> preview drops cleanly.
+    c.kept.set(committed2)
+    t.frames(2, ms=16.0)
+    debug_assert(space_theme_preview.get() is None, "preview drops once committed2 arrives")
+    t.dispose()
+  })
+}
+
+test "Space theme editor: two consecutive real drags before host echo never snap back, and post-settle external revert works" {
+  test_state::isolated(fn() {
+    let initial = ste_theme(3)
+    let c = ste_case(initial, false)
+    let t = c.t
+    let canvas_x = 302.0 + 8.0
+    let canvas_y = 66.0 + 8.0
+
+    // Drag 1: A -> B (committed, host has NOT echoed B yet).
+    let (h0x, h0y) = st_handle_at_point(initial.points[0])
+    t.drag(canvas_x + h0x, canvas_y + h0y, canvas_x + ST_WHEEL_CX - 60.0, canvas_y + ST_WHEEL_CY - 40.0, steps=6)
+    t.frames(2, ms=16.0)
+    debug_assert(c.changes.length() == 1, "first drag committed B")
+    let committed_b = c.changes[0].1
+
+    // Drag 2 immediately BEFORE host echoes B: live(C) overwrites preview B, then commits C.
+    let (hbx, hby) = st_handle_at_point(committed_b.points[0])
+    t.drag(canvas_x + hbx, canvas_y + hby, canvas_x + ST_WHEEL_CX + 50.0, canvas_y + ST_WHEEL_CY + 55.0, steps=6)
+    t.frames(2, ms=16.0)
+    debug_assert(c.changes.length() == 2, "second drag committed C")
+    let committed_c = c.changes[1].1
+    debug_assert(!committed_b.same(committed_c), "B and C are distinct")
+
+    // Host echoes stale B -> preview MUST remain C (zero snap-back!).
+    c.kept.set(committed_b)
+    t.frames(2, ms=16.0)
+    debug_assert(space_theme_preview.get() is Some(p_after_b) && p_after_b.theme.same(committed_c),
+      "stale echo of first drag B must NOT drop second drag C")
+
+    // Host echoes C -> preview drops cleanly.
+    c.kept.set(committed_c)
+    t.frames(2, ms=16.0)
+    debug_assert(space_theme_preview.get() is None, "preview drops once C is acknowledged")
+
+    // After settle, an external revert back to initial A is adopted cleanly.
+    c.kept.set(initial)
+    t.frames(2, ms=16.0)
+    debug_assert(space_theme_preview.get() is None && c.kept.get().same(initial), "post-settle external revert applies")
+    t.dispose()
+  })
+}
+
+test "Space theme editor: rapid repeated-value commits (Auto -> Light -> Dark -> Light and [Light, Dark, Light, D]) consume FIFO without snap-back" {
+  // Case 1: Auto -> Light -> Dark -> Light, host echoes Light, Dark, Light in order.
+  test_state::isolated(fn() {
+    let initial = ste_theme(2)
+    let c = ste_case(initial, false)
+    let t = c.t
+    t.click(view::Role::Radio, label="Light Appearance")
+    t.click(view::Role::Radio, label="Dark Appearance")
+    t.click(view::Role::Radio, label="Light Appearance")
+    t.frames(2, ms=16.0)
+    debug_assert(c.changes.length() == 3, "three commits recorded")
+    let light_t = c.changes[0].1
+    let dark_t = c.changes[1].1
+    let light_t2 = c.changes[2].1
+    debug_assert(light_t.same(light_t2), "first and third commits are both Light")
+
+    // First Light echo must consume only index 0 (not clear queue!).
+    c.kept.set(light_t)
+    t.frames(2, ms=16.0)
+    debug_assert(space_theme_preview.get() is Some(p1) && p1.theme.same(light_t2), "after 1st Light echo, preview stays Light")
+
+    // Second Dark echo must consume index 1 and NEVER flash Dark!
+    c.kept.set(dark_t)
+    t.frames(2, ms=16.0)
+    debug_assert(space_theme_preview.get() is Some(p2) && p2.theme.same(light_t2), "after Dark echo, preview STILL stays Light (no flash to Dark!)")
+
+    // Final Light echo empties queue -> preview drops cleanly.
+    c.kept.set(light_t2)
+    t.frames(2, ms=16.0)
+    debug_assert(space_theme_preview.get() is None, "preview drops after final Light echo")
+    t.dispose()
+  })
+
+  // Case 2: [Light, Dark, Light, D] -> host echoes Light, then Dark -> preview stays D!
+  test_state::isolated(fn() {
+    let initial = ste_theme(2)
+    let c = ste_case(initial, false)
+    let t = c.t
+    t.click(view::Role::Radio, label="Light Appearance")
+    t.click(view::Role::Radio, label="Dark Appearance")
+    t.click(view::Role::Radio, label="Light Appearance")
+    t.click(view::Role::Button, label="Add Color")
+    t.frames(2, ms=16.0)
+    debug_assert(c.changes.length() == 4, "four commits recorded")
+    let light_t = c.changes[0].1
+    let dark_t = c.changes[1].1
+    let light_t2 = c.changes[2].1
+    let d_t = c.changes[3].1
+
+    c.kept.set(light_t)
+    t.frames(2, ms=16.0)
+    debug_assert(space_theme_preview.get() is Some(q1) && q1.theme.same(d_t), "1st Light echo keeps preview D")
+
+    c.kept.set(dark_t)
+    t.frames(2, ms=16.0)
+    debug_assert(space_theme_preview.get() is Some(q2) && q2.theme.same(d_t), "Dark echo keeps preview D")
+
+    c.kept.set(light_t2)
+    t.frames(2, ms=16.0)
+    debug_assert(space_theme_preview.get() is Some(q3) && q3.theme.same(d_t), "2nd Light echo keeps preview D")
+
+    c.kept.set(d_t)
+    t.frames(2, ms=16.0)
+    debug_assert(space_theme_preview.get() is None, "final D echo drops preview cleanly")
+    t.dispose()
+  })
+
+  // Case 3: Host 16ms-coalesced snapshot (Light -> Dark -> Light -> host only echoes final Light once):
+  //         after 150ms settle, preview drops cleanly to 0Hz idle and a subsequent external revert to Auto applies.
+  test_state::isolated(fn() {
+    let initial = ste_theme(2)
+    let c = ste_case(initial, false)
+    let t = c.t
+    t.click(view::Role::Radio, label="Light Appearance")
+    t.click(view::Role::Radio, label="Dark Appearance")
+    t.click(view::Role::Radio, label="Light Appearance")
+    t.frames(2, ms=16.0)
+    let final_light = c.changes[2].1
+
+    // Host coalesces intermediate Light/Dark and echoes only one final Light snapshot.
+    c.kept.set(final_light)
+    t.frames(2, ms=16.0)
+    debug_assert(space_theme_preview.get() is Some(p) && p.theme.same(final_light), "preview still holds Light immediately after 1st echo")
+
+    // Advance 150ms (> 120ms settle window) -> preview drops cleanly and reaches strict 0Hz idle.
+    t.frames(10, ms=16.0)
+    debug_assert(space_theme_preview.get() is None, "coalesced in_flight settled cleanly after 150ms")
+    debug_assert(!t.wanted_after().is_finite(), "editor is strictly 0Hz idle after settle")
+
+    // Subsequent external revert back to initial Auto applies cleanly (not swallowed as stale base).
+    c.kept.set(initial)
+    t.frames(2, ms=16.0)
+    debug_assert(space_theme_preview.get() is None && c.kept.get().same(initial), "external revert to Auto applies after coalesced settle")
+    t.dispose()
+  })
+
+  // Case 4: Host coalesces Light -> Dark -> Light into 1 Light echo, then external revert to Auto arrives at 60ms
+  //         (mid settle window): the 120ms timer must NOT be cancelled by ignored pending_base and must release preview cleanly.
+  test_state::isolated(fn() {
+    let initial = ste_theme(2)
+    let c = ste_case(initial, false)
+    let t = c.t
+    t.click(view::Role::Radio, label="Light Appearance")
+    t.click(view::Role::Radio, label="Dark Appearance")
+    t.click(view::Role::Radio, label="Light Appearance")
+    t.frames(2, ms=16.0)
+    let final_light = c.changes[2].1
+
+    // Host echoes coalesced final Light -> starts 120ms settle timer.
+    c.kept.set(final_light)
+    t.frames(4, ms=16.0)
+
+    // At ~64ms (mid settle window), external change reverts host back to initial Auto.
+    c.kept.set(initial)
+    t.frames(7, ms=16.0)
+    debug_assert(space_theme_preview.get() is None, "120ms timer survives pending_base ignore and drops preview cleanly")
+    debug_assert(c.kept.get().same(initial), "host value Auto is now active")
+    // Allow Light -> Auto radio/surface transition triggered by preview drop to settle to strict 0Hz idle.
+    t.frames(30, ms=16.0)
+    debug_assert(!t.wanted_after().is_finite(), "editor returns to strict 0Hz idle after mid-window external revert")
+    t.dispose()
+  })
+}
+
+test "Space theme editor: overlapping Peach dots obey visual Z-order (primary dot 0 wins inside its 22pt circle) and legacy Paper/Sky stay compatible" {
+  // 1. Legacy Paper #F6E4C9 preserves Paper material.
+  let legacy_paper = proto::SpaceTheme::{
+    ..proto::space_theme_unset(),
+    points: [proto::SpaceThemePoint::{ x: 0.10, y: 0.04, rgba: proto::SPACE_THEME_LEGACY_PAPER_RGBA }],
+    intensity: 0.4,
+  }
+  debug_assert(space_theme_is_paper(legacy_paper), "legacy #F6E4C9 saved theme keeps Paper material")
+  let legacy_item = ShellSpaceItem::{
+    id: "p", name: "Paper", accent_rgba: proto::SPACE_THEME_LEGACY_PAPER_RGBA,
+    theme: proto::space_theme_unset(), icon: "", profile: "", shortcut: "",
+  }
+  debug_assert(space_item_uses_paper(legacy_item), "legacy #F6E4C9 unset Space keeps Paper material")
+
+  // 2. Legacy rectangular Sky (0.55, 0.38, #76C6E9) + Add Color keeps #76C6E9 intact.
+  test_state::isolated(fn() {
+    let legacy_sky = proto::SpaceTheme::{
+      ..proto::space_theme_unset(),
+      points: [proto::SpaceThemePoint::{ x: 0.55, y: 0.38, rgba: 0x76C6E9FFL }],
+      intensity: 0.5,
+    }
+    let c = ste_case(legacy_sky, false)
+    c.t.click(view::Role::Button, label="Add Color")
+    c.t.frames(2, ms=16.0)
+    debug_assert(c.changes.length() == 1 && c.changes[0].1.points.length() == 2, "+ added second point")
+    debug_assert(c.changes[0].1.points[0].rgba == 0x76C6E9FFL, "legacy Sky primary color preserved on +")
+    c.t.dispose()
+  })
+
+  // 3. Peach preset: dot 1 center lies inside dot 0's 22pt visible circle (~19pt apart).
+  //    Pressing inside dot 0's visible circle closer to dot 1's center must grab dot 0 (drawn on top), NOT dot 1!
+  test_state::isolated(fn() {
+    let mut peach = ste_theme(2)
+    for p in proto::space_theme_presets() {
+      if p.key == "peach" { peach = p.theme }
+    }
+    let c = ste_case(peach, false)
+    let t = c.t
+    let canvas_x = 302.0 + 8.0
+    let canvas_y = 66.0 + 8.0
+    let (h0x, h0y) = st_handle_at_point(peach.points[0])
+    let (h1x, h1y) = st_handle_at_point(peach.points[1])
+    let sep = ((h1x - h0x) * (h1x - h0x) + (h1y - h0y) * (h1y - h0y)).sqrt()
+    debug_assert(sep < ST_HANDLE_BIG / 2.0, "Peach dots overlap: sep=\{sep}")
+    // Click right on dot 1's center (which is visually covered by primary dot 0's 22pt circle!) and drag +40pt in X.
+    t.drag(canvas_x + h1x, canvas_y + h1y, canvas_x + h1x + 40.0, canvas_y + h1y, steps=6)
+    t.frames(2, ms=16.0)
+    debug_assert(c.changes.length() == 1, "Peach drag committed")
+    let (h0x_after, h0y_after) = st_handle_at_point(c.changes[0].1.points[0])
+    debug_assert((h0x_after - (h0x + 40.0)).abs() < 1.5 && (h0y_after - h0y).abs() < 1.5,
+      "clicking inside primary dot 0's 22pt circle must grab dot 0, not dot 1: got (\{h0x_after}, \{h0y_after}) vs expected (\{h0x + 40.0}, \{h0y})")
+    t.dispose()
+  })
+}
+
+test "Space theme editor: alternating secondary/primary drags across center with host echoes preserve harmony and never jump" {
+  let pi = 3.141592653589793
+  let two_pi = 6.283185307179586
+  let wrap = fn(a : Double) -> Double {
+    let mut d = a
+    while d > pi { d = d - two_pi }
+    while d < -pi { d = d + two_pi }
+    d
+  }
+  // 1. Primary at (176,170) + Add -> drag dot 1 inward to (144,170) -> host echo -> drag dot 0 across center to (169,170) ->
+  //    host echo -> re-grab dot 0 and drag to (74,170): separation > 185pt and complementary error < 0.03!
+  test_state::isolated(fn() {
+    let start = proto::space_theme_add_point(proto::SpaceTheme::{
+      ..proto::space_theme_unset(),
+      points: [proto::space_theme_point_at(0.5 + 6.0 / (2.0 * ST_WHEEL_R), 0.5)],
+      intensity: 0.5,
+    })
+    let c = ste_case(start, false)
+    let t = c.t
+    let canvas_x = 302.0 + 8.0
+    let canvas_y = 66.0 + 8.0
+
+    // Drag secondary dot 1 inward to (144, 170).
+    let (h1x, h1y) = st_handle_at_point(start.points[1])
+    t.drag(canvas_x + h1x, canvas_y + h1y, canvas_x + 144.0, canvas_y + 170.0, steps=6)
+    t.frames(2, ms=16.0)
+    debug_assert(c.changes.length() == 1, "drag 1 committed")
+    let t1 = c.changes[0].1
+    c.kept.set(t1)
+    t.frames(2, ms=16.0)
+
+    // Drag primary dot 0 across center to (169, 170).
+    let (p0x, p0y) = st_handle_at_point(t1.points[0])
+    t.drag(canvas_x + p0x, canvas_y + p0y, canvas_x + 169.0, canvas_y + 170.0, steps=8)
+    t.frames(2, ms=16.0)
+    debug_assert(c.changes.length() == 2, "drag 2 committed")
+    let t2 = c.changes[1].1
+    c.kept.set(t2)
+    t.frames(2, ms=16.0)
+
+    // Re-grab primary dot 0 and drag out to left rim (74, 170).
+    let (q0x, q0y) = st_handle_at_point(t2.points[0])
+    t.drag(canvas_x + q0x, canvas_y + q0y, canvas_x + 74.0, canvas_y + 170.0, steps=10)
+    t.frames(2, ms=16.0)
+    debug_assert(c.changes.length() == 3, "drag 3 committed")
+    let t3 = c.changes[2].1
+    let (f0x, f0y) = st_handle_at_point(t3.points[0])
+    let (f1x, f1y) = st_handle_at_point(t3.points[1])
+    let sep = ((f1x - f0x) * (f1x - f0x) + (f1y - f0y) * (f1y - f0y)).sqrt()
+    let (a0, _) = proto::space_theme_to_polar(t3.points[0].x, t3.points[0].y)
+    let (a1, _) = proto::space_theme_to_polar(t3.points[1].x, t3.points[1].y)
+    debug_assert(sep > 185.0, "re-grab after alternating drag kept opposite rim separation: sep=\{sep}pt")
+    debug_assert(wrap(a1 - a0 - pi).abs() < 0.03, "complementary angle preserved after alternating drag")
+
+    // 2. Fresh editor reaching lagged state t2 -> grab secondary dot 1 (on its visible side outside dot 0's 22pt circle)
+    //    and nudge up 1pt -> primary dot 0 moves <= 3pt (no snap!).
+    c.kept.set(t3)
+    t.frames(2, ms=16.0)
+    t.dispose()
+  })
+
+  test_state::isolated(fn() {
+    let start = proto::space_theme_add_point(proto::SpaceTheme::{
+      ..proto::space_theme_unset(),
+      points: [proto::space_theme_point_at(0.5 + 6.0 / (2.0 * ST_WHEEL_R), 0.5)],
+      intensity: 0.5,
+    })
+    let c = ste_case(start, false)
+    let t = c.t
+    let canvas_x = 302.0 + 8.0
+    let canvas_y = 66.0 + 8.0
+
+    // Drag dot 1 inward to (144, 170) -> echo -> drag dot 0 across center to (169, 170) -> echo.
+    let (h1x, h1y) = st_handle_at_point(start.points[1])
+    t.drag(canvas_x + h1x, canvas_y + h1y, canvas_x + 144.0, canvas_y + 170.0, steps=6)
+    t.frames(2, ms=16.0)
+    let t1 = c.changes[0].1
+    c.kept.set(t1)
+    t.frames(2, ms=16.0)
+
+    let (p0x, p0y) = st_handle_at_point(t1.points[0])
+    t.drag(canvas_x + p0x, canvas_y + p0y, canvas_x + 169.0, canvas_y + 170.0, steps=8)
+    t.frames(2, ms=16.0)
+    let t2 = c.changes[1].1
+    c.kept.set(t2)
+    t.frames(2, ms=16.0)
+
+    // Grab secondary dot 1 on its exposed outer edge (6pt left of l1 center, outside dot 0's 22pt circle) and nudge up 1pt.
+    let (l0x, l0y) = st_handle_at_point(t2.points[0])
+    let (l1x, l1y) = st_handle_at_point(t2.points[1])
+    let grab_x = canvas_x + l1x - 6.0
+    let grab_y = canvas_y + l1y
+    t.drag(grab_x, grab_y, grab_x, grab_y - 1.0, steps=1)
+    t.frames(2, ms=16.0)
+    let t4 = c.changes[c.changes.length() - 1].1
+    let (n0x, n0y) = st_handle_at_point(t4.points[0])
+    let disp0 = ((n0x - l0x) * (n0x - l0x) + (n0y - l0y) * (n0y - l0y)).sqrt()
+    debug_assert(disp0 <= 3.0, "nudging lagged secondary 1pt moved primary by \{disp0}pt (> 3pt)")
     t.dispose()
   })
 }

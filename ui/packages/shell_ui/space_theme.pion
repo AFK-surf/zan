@@ -206,16 +206,16 @@ fn st_paper_rgba() -> Int64 {
   proto::space_theme_point_at(x, y).rgba
 }
 
-///| Whether a theme is the Paper preset as kept (its one Paper color, no grain of its own): drawn with the default
-///| sidebar material, so picking Paper again, or keeping it, never swaps the material for a flat tint.
+///| Whether a theme is the Paper preset as kept (its one Paper color, current or legacy `#F6E4C9`, no grain of its
+///| own): drawn with the default sidebar material, so picking Paper again, or keeping it, never swaps the material.
 pub fn space_theme_is_paper(t : proto::SpaceTheme) -> Bool {
-  t.points.length() == 1 && t.points[0].rgba == st_paper_rgba() && t.grain <= 0.0
+  t.points.length() == 1 && proto::space_theme_is_paper_rgba(t.points[0].rgba) && t.grain <= 0.0
 }
 
 ///| Whether a Space is drawn with the default sidebar material: an accent-only Space of the Paper color, or one
 ///| whose kept theme is the Paper preset.
 pub fn space_item_uses_paper(it : ShellSpaceItem) -> Bool {
-  if it.theme.is_unset() { it.accent_rgba == st_paper_rgba() } else { space_theme_is_paper(it.theme) }
+  if it.theme.is_unset() { proto::space_theme_is_paper_rgba(it.accent_rgba) } else { space_theme_is_paper(it.theme) }
 }
 
 pub fn shell_space_uses_sidebar_paper(model : ShellModel) -> Bool {
@@ -958,11 +958,15 @@ let ST_INSET : Double = 8.0
 let ST_CANVAS : Double = 340.0 // ST_PANEL_W - 2 * ST_INSET
 let ST_CANVAS_R : Double = 12.0
 let ST_PANEL_R : Double = 20.0 // ST_CANVAS_R + ST_INSET: concentric
-let ST_EDGE : Double = 24.0 // how far a handle's middle keeps from the canvas's edge
+let ST_WHEEL_CX : Double = 170.0 // ST_CANVAS / 2.0
+let ST_WHEEL_CY : Double = 170.0 // ST_CANVAS / 2.0
+let ST_WHEEL_R : Double = 96.0 // handle center in [74..266], 44pt handle edge in [52..288], >= 4pt clear of top/bottom buttons
 let ST_HANDLE : Double = 26.0
 let ST_HANDLE_BIG : Double = 44.0
 let ST_HIT : Double = 26.0 // how near a press takes a handle
 let ST_BTN : Double = 32.0
+let ST_MODES_W : Double = 112.0 // 3 * ST_BTN + 2 * SP_8
+let ST_PM_W : Double = 72.0 // 2 * ST_BTN + SP_8
 let ST_PER_PAGE : Int = 9
 let ST_SWATCH_SLOT : Double = 29.5
 let ST_SWATCH : Double = 24.0
@@ -1369,9 +1373,25 @@ fn st_same_points(a : Array[proto::SpaceThemePoint], b : Array[proto::SpaceTheme
   true
 }
 
-///| A handle's middle on the canvas for a point at (x, y).
+///| A handle's middle on the canvas for a point at `(x, y)` (clamped into the safe polar wheel).
 fn st_handle_at(x : Double, y : Double) -> (Double, Double) {
-  (ST_EDGE + x * (ST_CANVAS - 2.0 * ST_EDGE), ST_EDGE + y * (ST_CANVAS - 2.0 * ST_EDGE))
+  let (cx, cy) = proto::space_theme_clamp_disk(x, y)
+  (ST_WHEEL_CX + (cx - 0.5) * 2.0 * ST_WHEEL_R, ST_WHEEL_CY + (cy - 0.5) * 2.0 * ST_WHEEL_R)
+}
+
+///| A handle's middle on the canvas for `p`, projecting legacy rectangular coordinates onto the polar wheel by color.
+fn st_handle_at_point(p : proto::SpaceThemePoint) -> (Double, Double) {
+  let (wx, wy) = proto::space_theme_point_wheel_pos(p)
+  st_handle_at(wx, wy)
+}
+
+///| Converts canvas coordinates `(cx, cy)` to normalized `(x, y)` clamped inside the unit color wheel.
+fn st_canvas_to_norm(cx : Double, cy : Double) -> (Double, Double) {
+  let dx = (cx - ST_WHEEL_CX) / ST_WHEEL_R
+  let dy = (cy - ST_WHEEL_CY) / ST_WHEEL_R
+  let r = (dx * dx + dy * dy).sqrt()
+  let (nx, ny) = if r > 1.0 { (dx / r, dy / r) } else { (dx, dy) }
+  (0.5 + 0.5 * nx, 0.5 + 0.5 * ny)
 }
 
 ///| Builds the Space theme editor (a modal dialog "Space Theme"). Every change previews at once on every frame
@@ -1403,14 +1423,50 @@ pub fn build_space_theme_editor(root : view::View, props : SpaceThemeEditorProps
   }
   // Set by a live change not yet kept (a drag in progress, a slider moved).
   let dirty : signals::Ref[Bool] = ui::ref_new(false)
+  // Ordered FIFO queue of committed themes awaiting host snapshot acknowledgement, plus the pre-commit host base.
+  // Prevents stale snapshots (pre-commit base or earlier in-flight commits during rapid consecutive drags) from
+  // dropping the latest preview, while pruning acknowledged entries so external reverts after settle still apply.
+  let pending_base : signals::Ref[Option[proto::SpaceTheme]] = ui::ref_new(None)
+  let in_flight : Array[proto::SpaceTheme] = []
+  let in_flight_settle_stop : signals::Ref[() -> Unit] = ui::ref_new(fn() {})
+  let cancel_settle = fn() -> Unit {
+    (in_flight_settle_stop.v)()
+    in_flight_settle_stop.v = fn() {}
+  }
+  // Persistent per-dot harmony offsets separated from transient display angles so releasing/re-grabbing mid-lag
+  // never collapses harmony; reset only on open/close, Space switch, Preset, +/-, or genuine external theme changes.
+  let harmony_offsets : signals::Ref[Array[Double]] = ui::ref_new([])
+  let ensure_harmony = fn(t : proto::SpaceTheme) -> Array[Double] {
+    if harmony_offsets.v.length() != t.points.length() {
+      harmony_offsets.v = proto::space_theme_harmony_for(t)
+    }
+    harmony_offsets.v
+  }
+  let last_self_theme : signals::Ref[Option[proto::SpaceTheme]] = ui::ref_new(None)
+  let last_sid : signals::Ref[String] = ui::ref_new(signals::untracked(sid))
   let show = fn(t : proto::SpaceTheme) -> Unit {
     space_theme_preview.set(Some(SpaceThemePreview::{ owner: me, space_id: signals::untracked(sid), theme: t }))
   }
   let live = fn(t : proto::SpaceTheme) -> Unit {
+    cancel_settle()
     show(t)
     dirty.v = true
   }
   let commit = fn(t : proto::SpaceTheme) -> Unit {
+    cancel_settle()
+    if in_flight.length() == 0 {
+      pending_base.v = Some(signals::untracked(props.theme))
+    }
+    if in_flight.length() == 0 || !in_flight[in_flight.length() - 1].same(t) {
+      if in_flight.length() >= 32 {
+        let trimmed : Array[proto::SpaceTheme] = []
+        for i in 1..<in_flight.length() { trimmed.push(in_flight[i]) }
+        in_flight.clear()
+        for x in trimmed { in_flight.push(x) }
+      }
+      in_flight.push(t)
+    }
+    last_self_theme.v = Some(t)
     show(t)
     dirty.v = false
     (props.on_change)(signals::untracked(sid), t)
@@ -1418,18 +1474,94 @@ pub fn build_space_theme_editor(root : view::View, props : SpaceThemeEditorProps
   // (a slider let go, or stepped, keeps only what it moved)
   let commit_moved = fn(t : proto::SpaceTheme) -> Unit { if dirty.v { commit(t) } }
   let drop_mine = fn() -> Unit {
+    cancel_settle()
     if space_theme_preview.untracked() is Some(p) && mine(p) { space_theme_preview.set(None) }
     dirty.v = false
+    pending_base.v = None
+    in_flight.clear()
   }
-  // This editor's preview steps aside once the app's theme is the previewed one (or anything else while nothing is
-  // pending), and at once when the Space changes.
+  let is_last_self = fn(t : proto::SpaceTheme) -> Bool {
+    match last_self_theme.v {
+      Some(st) => st.same(t)
+      None => false
+    }
+  }
+  // This editor's preview steps aside once the host echoes back the latest committed theme, when the Space changes,
+  // or when a genuinely new external theme arrives while idle; pre-commit base and earlier in-flight commits are
+  // pruned/ignored without snapping the latest preview back. When the host coalesces rapid commits into a single
+  // snapshot matching the latest preview, a bounded 120ms settle timer cleans up remaining in-flight entries at 0Hz.
   root.reacts(fn() { (sid(), props.theme()) }, fn(pair : (String, proto::SpaceTheme)) -> Unit {
+    if pair.0 != last_sid.v {
+      last_sid.v = pair.0
+      harmony_offsets.v = []
+      last_self_theme.v = None
+    }
     match space_theme_preview.untracked() {
-      Some(p) if mine(p) && (p.space_id != pair.0 || p.theme.same(pair.1) || !dirty.v) => drop_mine()
-      _ => ()
+      Some(p) if mine(p) => {
+        if p.space_id != pair.0 {
+          harmony_offsets.v = []
+          last_self_theme.v = None
+          drop_mine()
+        } else if in_flight.length() > 0 {
+          // Strictly FIFO: match the earliest unacknowledged commit and break on first hit so repeated values
+          // (e.g. Auto -> Light -> Dark -> Light) never drop the queue on the first Light echo.
+          let mut ack_idx = -1
+          for i, c in in_flight {
+            if c.same(pair.1) {
+              ack_idx = i
+              break
+            }
+          }
+          if ack_idx >= 0 {
+            cancel_settle()
+            let rest : Array[proto::SpaceTheme] = []
+            for i in (ack_idx + 1)..<in_flight.length() { rest.push(in_flight[i]) }
+            in_flight.clear()
+            for x in rest { in_flight.push(x) }
+            if !dirty.v && in_flight.length() == 0 {
+              drop_mine()
+            } else if !dirty.v && p.theme.same(pair.1) {
+              in_flight_settle_stop.v = ui::after(root, 120.0, later=true, fn() {
+                in_flight_settle_stop.v = fn() {}
+                match space_theme_preview.untracked() {
+                  Some(cur) if mine(cur) && !dirty.v && in_flight.length() > 0 => drop_mine()
+                  _ => ()
+                }
+              })
+            }
+          } else if !dirty.v {
+            let is_base = match pending_base.v {
+              Some(b) => b.same(pair.1)
+              None => false
+            }
+            if !is_base {
+              if !is_last_self(pair.1) {
+                harmony_offsets.v = []
+                last_self_theme.v = None
+              }
+              drop_mine()
+            }
+          }
+        } else if !dirty.v {
+          if !is_last_self(pair.1) {
+            harmony_offsets.v = []
+            last_self_theme.v = None
+          }
+          drop_mine()
+        }
+      }
+      _ => {
+        if !is_last_self(pair.1) {
+          harmony_offsets.v = []
+          last_self_theme.v = None
+        }
+      }
     }
   })
   root.reacts(props.open, fn(open : Bool) -> Unit {
+    harmony_offsets.v = []
+    last_self_theme.v = None
+    last_sid.v = signals::untracked(sid)
     if !open {
       match space_theme_preview.untracked() {
         Some(p) if mine(p) => {
@@ -1442,18 +1574,14 @@ pub fn build_space_theme_editor(root : view::View, props : SpaceThemeEditorProps
   }, at_start=false)
   root.owns(fn() { drop_mine() })
   let dragging : signals::Signal[Int] = signals::signal(-1)
-  // The handle last taken (drawn large): what − removes and a press on the open canvas moves.
-  let picked : signals::Signal[Int] = signals::signal(0)
+  let grab_dx : signals::Ref[Double] = ui::ref_new(0.0)
+  let grab_dy : signals::Ref[Double] = ui::ref_new(0.0)
+  let drag_anchor : signals::Ref[Option[proto::SpaceThemeDragAnchor]] = ui::ref_new(None)
   // (a page turned redraws the whole swatch row: a broadcast)
   let page : signals::Signal[Int] = signals::signal(0)
   page.set_broadcast(true)
   let presets = proto::space_theme_presets()
   let pages = (presets.length() + ST_PER_PAGE - 1) / ST_PER_PAGE
-  let picked_now = fn() -> Int {
-    let n = cur_now().points.length()
-    let k = picked.untracked()
-    if k >= 0 && k < n { k } else { n - 1 }
-  }
   let built : signals::Ref[Bool] = ui::ref_new(false)
   root.show(props.open, leave=MO_POP_OUT_MS, fn(layer : view::View) -> Unit {
     let close_now = shell_closes(layer, props.on_close)
@@ -1482,47 +1610,78 @@ pub fn build_space_theme_editor(root : view::View, props : SpaceThemeEditorProps
         let _ = shell_dot_grid(cv, fn() { (ST_CANVAS, ST_CANVAS) }, step=6.5, dot=1.0, color_by=fn() {
           if dark() { 0xFFFFFF29L } else { 0x0000001FL }
         })
-        // The field takes every press the buttons over it do not: one near a handle takes that handle, one on the
-        // open canvas brings the picked handle there; a drag moves it, previewing at once, kept on release.
+        // The field takes every press the buttons over it do not: one near a handle takes that handle with a zero-jump
+        // grab offset; one on the open canvas brings the primary handle (0) there; dragging any dot moves all dots
+        // linked in polar harmony around the wheel center, previewing at once and kept once on release.
         let _ = cv.box(fn(field : view::View) -> Unit {
           let _ = field.over(true).presses(true).on_drag(fn(d : view::Drag) -> Unit {
-            let at = fn() -> (Double, Double) {
-              (st_clamp((d.x - ST_EDGE) / (ST_CANVAS - 2.0 * ST_EDGE), 0.0, 1.0), st_clamp((d.y - ST_EDGE) / (ST_CANVAS - 2.0 * ST_EDGE), 0.0, 1.0))
-            }
             match d.kind {
               Down => {
                 let t = cur_now()
+                // Pass 1: hit-test visible circles in strict visual Z-order (0 on top -> 1 -> 2).
                 let mut best = -1
-                let mut best_d = ST_HIT * ST_HIT
                 for i, p in t.points {
-                  let (hx, hy) = st_handle_at(p.x, p.y)
+                  let (hx, hy) = st_handle_at_point(p)
+                  let rad = if i == 0 { ST_HANDLE_BIG / 2.0 } else { ST_HANDLE / 2.0 }
                   let dd = (hx - d.x) * (hx - d.x) + (hy - d.y) * (hy - d.y)
-                  if dd <= best_d { best = i; best_d = dd }
+                  if dd <= rad * rad {
+                    best = i
+                    break
+                  }
                 }
-                let idx = if best >= 0 { best } else { picked_now() }
-                picked.set(idx)
-                dragging.set(idx)
+                // Pass 2: generous touch/click halo around handles if outside every visible circle.
                 if best < 0 {
-                  let (x, y) = at()
-                  live(proto::space_theme_move_point(t, idx, x, y))
+                  let mut best_d = ST_HIT * ST_HIT
+                  for i, p in t.points {
+                    let (hx, hy) = st_handle_at_point(p)
+                    let dd = (hx - d.x) * (hx - d.x) + (hy - d.y) * (hy - d.y)
+                    if dd < best_d { best = i; best_d = dd }
+                  }
+                }
+                if best >= 0 {
+                  let (hx, hy) = st_handle_at_point(t.points[best])
+                  grab_dx.v = hx - d.x
+                  grab_dy.v = hy - d.y
+                  drag_anchor.v = Some(proto::space_theme_drag_anchor_with(t, best, ensure_harmony(t)))
+                  dragging.set(best)
+                } else {
+                  grab_dx.v = 0.0
+                  grab_dy.v = 0.0
+                  let anchor = proto::space_theme_drag_anchor_with(t, 0, ensure_harmony(t))
+                  let (x, y) = st_canvas_to_norm(d.x, d.y)
+                  let (next_t, next_anchor) = proto::space_theme_move_linked(t, anchor, x, y)
+                  drag_anchor.v = Some(next_anchor)
+                  dragging.set(0)
+                  live(next_t)
                 }
               }
               Moved => {
                 let idx = dragging.untracked()
                 if idx >= 0 {
-                  let (x, y) = at()
-                  live(proto::space_theme_move_point(cur_now(), idx, x, y))
+                  let t = cur_now()
+                  let anchor = match drag_anchor.v {
+                    Some(a) if a.idx == idx && a.angle_offsets.length() == t.points.length() => a
+                    _ => proto::space_theme_drag_anchor_with(t, idx, ensure_harmony(t))
+                  }
+                  let (x, y) = st_canvas_to_norm(d.x + grab_dx.v, d.y + grab_dy.v)
+                  let (next_t, next_anchor) = proto::space_theme_move_linked(t, anchor, x, y)
+                  drag_anchor.v = Some(next_anchor)
+                  live(next_t)
                 }
               }
               _ => {
                 dragging.set(-1)
+                drag_anchor.v = None
+                grab_dx.v = 0.0
+                grab_dy.v = 0.0
                 if dirty.v { commit(cur_now()) }
               }
             }
           }, captures=true)
         })
         let _ = cv.box(fn(modes : view::View) -> Unit {
-          let _ = modes.over(true, edges=(Some(SP_0), Some(SP_24), Some(SP_0), None)).row(true)
+          let _ = modes.over(true, edges=(Some((ST_CANVAS - ST_MODES_W) / 2.0), Some(SP_16), None, None))
+          .width(ST_MODES_W).height(ST_BTN).rigid().row(true)
           .lies_along(view::Lies::Middle).gap(SP_8)
           .says(Some(view::said(view::Role::RadioGroup, label="Appearance")))
           let all = [proto::SpaceThemeMode::Auto, proto::SpaceThemeMode::Light, proto::SpaceThemeMode::Dark]
@@ -1550,23 +1709,29 @@ pub fn build_space_theme_editor(root : view::View, props : SpaceThemeEditorProps
           }
         })
         let _ = cv.box(fn(pm : view::View) -> Unit {
-          let _ = pm.over(true, edges=(Some(SP_0), None, Some(SP_0), Some(SP_16))).row(true).lies_along(view::Lies::Middle).gap(SP_8)
+          let _ = pm.over(true, edges=(Some((ST_CANVAS - ST_PM_W) / 2.0), None, None, Some(SP_16)))
+          .width(ST_PM_W).height(ST_BTN).rigid().row(true).lies_along(view::Lies::Middle).gap(SP_8)
           st_icon_btn(pm, "Remove Color", "minus", dark, fn() {
             let t = cur_now()
-            let k = picked_now()
-            commit(proto::space_theme_remove_point(t, k))
-            picked.set(if k > 0 { k - 1 } else { 0 })
+            if t.points.length() > 1 {
+              let nt = proto::space_theme_remove_point(t, t.points.length() - 1)
+              harmony_offsets.v = proto::space_theme_harmony_for(nt)
+              commit(nt)
+            }
           }, disabled=fn() { cur().points.length() <= 1 })
           st_icon_btn(pm, "Add Color", ICON_PLUS, dark, fn() {
-            let t = cur_now()
-            picked.set(t.points.length())
-            commit(proto::space_theme_add_point(t))
+            let nt = proto::space_theme_add_point(cur_now())
+            harmony_offsets.v = proto::space_theme_harmony_for(nt)
+            commit(nt)
           }, disabled=fn() { cur().points.length() >= proto::SPACE_THEME_MAX_POINTS })
         })
-        // Handles: one slot per possible point, shown while the theme has it; the picked one large.
+        // Handles: one slot per possible point, drawn in reverse order (2, 1, 0) so primary dot 0 (44pt) is always on
+        // top of secondary dots 1 & 2 (26pt) in Z-order and never swaps size when a secondary dot is dragged.
         let handle_views : Array[Option[view::View]] = [None, None, None]
-        for slot in 0..<proto::SPACE_THEME_MAX_POINTS {
-          let idx = slot
+        for rev in 0..<proto::SPACE_THEME_MAX_POINTS {
+          let idx = proto::SPACE_THEME_MAX_POINTS - 1 - rev
+          let is_primary = idx == 0
+          let side = if is_primary { ST_HANDLE_BIG } else { ST_HANDLE }
           cv.show(fn() { cur().points.length() > idx }, at_once=true, fn(h : view::View) -> Unit {
             handle_views[idx] = Some(h)
             h.on_leaving(fn() { handle_views[idx] = None }) |> ignore
@@ -1574,28 +1739,29 @@ pub fn build_space_theme_editor(root : view::View, props : SpaceThemeEditorProps
               let ps = cur().points
               if idx < ps.length() { ps[idx] } else { ps[ps.length() - 1] }
             }
-            let big = fn() -> Bool { picked.get() == idx || (picked.get() >= cur().points.length() && idx == cur().points.length() - 1) }
-            let side = shell_follow(h, fn() { if big() { ST_HANDLE_BIG } else { ST_HANDLE } }, instant=fn() { dragging.get() >= 0 })
             let step = fn(dx : Double, dy : Double) -> Unit {
-              let p = pt()
-              picked.set(idx)
-              commit(proto::space_theme_move_point(cur_now(), idx, p.x + dx, p.y + dy))
+              let t = cur_now()
+              let (wx, wy) = proto::space_theme_point_wheel_pos(pt())
+              let anchor = proto::space_theme_drag_anchor_with(t, idx, ensure_harmony(t))
+              commit(proto::space_theme_move_linked(t, anchor, wx + dx, wy + dy).0)
             }
             let _ = h.over(true, edges=(Some(SP_0), Some(SP_0), None, None)).points(false)
-            .width(fn() { Some(side()) }).height(fn() { Some(side()) }).radius(fn() { side() / 2.0 })
+            .width(Some(side)).height(Some(side)).radius(side / 2.0)
             .offset(fn() {
-              let p = pt()
-              let (x, y) = st_handle_at(p.x, p.y)
-              (x - side() / 2.0, y - side() / 2.0)
+              let (x, y) = st_handle_at_point(pt())
+              (x - side / 2.0, y - side / 2.0)
             })
             .ground(fn() { pt().rgba })
-            .edge(fn() { (if big() { 5.0 } else { 3.5 }, 0xFFFFFFFFL) })
+            .edge(view::Live::Is((if is_primary { 5.0 } else { 3.5 }, 0xFFFFFFFFL)))
             .shadow(view::Live::Is((SP_4, 1.0, 0x0000002EL))).shadow_outside(true)
             .focusable(true, keys=0)
             .focus_ring(fn() { Some((2.0, 2.0, lg::surface_for(dark()).accent)) })
             .says(fn() {
-              let p = pt()
-              Some(view::said(view::Role::Slider, label="Color \{idx + 1}", value="Hue \{st_pct(p.x)}, depth \{st_pct(p.y)}"))
+              let (wx, wy) = proto::space_theme_point_wheel_pos(pt())
+              let (ang, r) = proto::space_theme_to_polar(wx, wy)
+              let mut hue = ang / ST_DIAL_TWO_PI
+              if hue < 0.0 { hue = hue + 1.0 }
+              Some(view::said(view::Role::Slider, label="Color \{idx + 1}", value="Hue \{st_pct(hue)}, depth \{st_pct(r)}"))
             })
             let _ = h.on_focused_key(fn(k : view::Key) -> Bool {
               if k.mods != 0 { return false }
@@ -1603,10 +1769,11 @@ pub fn build_space_theme_editor(root : view::View, props : SpaceThemeEditorProps
               else if k.code == ui::key_code_right { step(ST_KEY_STEP, 0.0) }
               else if k.code == ui::key_code_up { step(0.0, -ST_KEY_STEP) }
               else if k.code == ui::key_code_down { step(0.0, ST_KEY_STEP) }
-              else if (k.code == ui::key_code_backspace || k.code == ui::key_code_delete) && cur_now().points.length() > 1 {
-                let to = if idx > 0 { idx - 1 } else { 0 }
-                commit(proto::space_theme_remove_point(cur_now(), idx))
-                picked.set(to)
+              else if (k.code == ui::key_code_backspace || k.code == ui::key_code_delete) && cur_now().points.length() > 1 && idx > 0 {
+                let to = idx - 1
+                let nt = proto::space_theme_remove_point(cur_now(), idx)
+                harmony_offsets.v = proto::space_theme_harmony_for(nt)
+                commit(nt)
                 // (the focus goes to the color before it, never lost with the handle that went)
                 if handle_views[to] is Some(v) { v.ask_focus(visible=true) |> ignore }
               } else { return false }
@@ -1671,7 +1838,9 @@ pub fn build_space_theme_editor(root : view::View, props : SpaceThemeEditorProps
               let _ = host.over(true)
             let _ = headless::button(host, fn() { match preset_at() { Some(p) => "Theme " + p.label; None => "" } }, fn(_e) -> Unit {
               if preset_at() is Some(p) && !st_same_points(cur_now().points, p.theme.points) {
-                commit(proto::SpaceTheme::{ ..cur_now(), points: p.theme.points })
+                let nt = proto::SpaceTheme::{ ..cur_now(), points: p.theme.points }
+                harmony_offsets.v = proto::space_theme_harmony_for(nt)
+                commit(nt)
               }
             }, fn(b : view::View, _btn : headless::Button) -> Unit {
               let chosen = fn() { match preset_at() { Some(p) => st_same_points(cur().points, p.theme.points); None => false } }

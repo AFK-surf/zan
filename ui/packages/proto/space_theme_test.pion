@@ -1,0 +1,348 @@
+import "dmath"
+
+fn st_test_angle_diff(a : Double, b : Double) -> Double {
+  let pi = 3.141592653589793
+  let two_pi = 6.283185307179586
+  let mut d = a - b
+  while d > pi { d = d - two_pi }
+  while d < -pi { d = d + two_pi }
+  d
+}
+
+test "space_theme: polar clamp keeps all coordinates inside unit disk and presets are all in-disk" {
+  let corners = [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0), (0.64, 0.05), (0.95, 0.95)]
+  for c in corners {
+    let (cx, cy) = space_theme_clamp_disk(c.0, c.1)
+    let dx = (cx - 0.5) * 2.0
+    let dy = (cy - 0.5) * 2.0
+    let r = (dx * dx + dy * dy).sqrt()
+    debug_assert(r <= 1.0001, "clamped (\{c.0}, \{c.1}) -> r=\{r}")
+  }
+  let presets = space_theme_presets()
+  debug_assert(presets.length() == 14, "expected 14 presets")
+  for p in presets {
+    debug_assert(p.theme.points.length() >= 1 && p.theme.points.length() <= 3, "preset point count for " + p.key)
+    for pt in p.theme.points {
+      let dx = (pt.x - 0.5) * 2.0
+      let dy = (pt.y - 0.5) * 2.0
+      let r = (dx * dx + dy * dy).sqrt()
+      debug_assert(r <= 1.0001, "preset " + p.key + " point outside unit disk: r=\{r}")
+    }
+  }
+}
+
+test "space_theme: add/remove points maintain complementary (+180) and split-complementary (+150/+210) harmony" {
+  let deg = 0.017453292519943295
+  let (x0, y0) = space_theme_from_polar(30.0 * deg, 0.65)
+  let t1 = SpaceTheme::{ ..space_theme_unset(), points: [space_theme_point_at(x0, y0)] }
+  let t2 = space_theme_add_point(t1)
+  debug_assert(t2.points.length() == 2, "1 -> 2 points")
+  let (a0, r0) = space_theme_to_polar(t2.points[0].x, t2.points[0].y)
+  let (a1, r1) = space_theme_to_polar(t2.points[1].x, t2.points[1].y)
+  debug_assert((st_test_angle_diff(a1 - a0, 180.0 * deg)).abs() < 0.01, "2-point complementary +180")
+  debug_assert((r1 - r0).abs() < 0.01, "2-point matching radius")
+
+  let t3 = space_theme_add_point(t2)
+  debug_assert(t3.points.length() == 3, "2 -> 3 points")
+  let (b0, br0) = space_theme_to_polar(t3.points[0].x, t3.points[0].y)
+  let (b1, br1) = space_theme_to_polar(t3.points[1].x, t3.points[1].y)
+  let (b2, br2) = space_theme_to_polar(t3.points[2].x, t3.points[2].y)
+  debug_assert((st_test_angle_diff(b1 - b0, 150.0 * deg)).abs() < 0.01, "3-point dot 1 at +150")
+  debug_assert((st_test_angle_diff(b2 - b0, 210.0 * deg)).abs() < 0.01, "3-point dot 2 at +210")
+  debug_assert((br1 - br0).abs() < 0.01 && (br2 - br0).abs() < 0.01, "3-point matching radius")
+
+  let back2 = space_theme_remove_point(t3, 2)
+  debug_assert(back2.points.length() == 2, "3 -> 2 points")
+  let (c0, _) = space_theme_to_polar(back2.points[0].x, back2.points[0].y)
+  let (c1, _) = space_theme_to_polar(back2.points[1].x, back2.points[1].y)
+  debug_assert((st_test_angle_diff(c1 - c0, 180.0 * deg)).abs() < 0.01, "3 -> 2 converges dot 1 to +180")
+
+  let back1 = space_theme_remove_point(back2, 1)
+  debug_assert(back1.points.length() == 1, "2 -> 1 point")
+  debug_assert((back1.points[0].x - x0).abs() < 0.001 && (back1.points[0].y - y0).abs() < 0.001, "primary dot 0 preserved")
+}
+
+test "space_theme: linked drag rotates/scales all 3 dots from any handle and survives crossing center (0.5, 0.5)" {
+  let deg = 0.017453292519943295
+  let (x0, y0) = space_theme_from_polar(0.0, 0.7)
+  let t3 = space_theme_add_point(space_theme_add_point(SpaceTheme::{ ..space_theme_unset(), points: [space_theme_point_at(x0, y0)] }))
+
+  // Drag dot 1 to angle 240 deg, radius 0.5 -> dot 0 rotates +90 deg and scales to 0.5, dot 2 follows.
+  let a1 = space_theme_drag_anchor(t3, 1)
+  let (tx, ty) = space_theme_from_polar(240.0 * deg, 0.5)
+  let (moved, _) = space_theme_move_linked(t3, a1, tx, ty)
+  let (m0, r0) = space_theme_to_polar(moved.points[0].x, moved.points[0].y)
+  let (m1, r1) = space_theme_to_polar(moved.points[1].x, moved.points[1].y)
+  let (m2, r2) = space_theme_to_polar(moved.points[2].x, moved.points[2].y)
+  debug_assert((st_test_angle_diff(m0, 90.0 * deg)).abs() < 0.01 && (r0 - 0.5).abs() < 0.01, "dot 0 linked to dot 1")
+  debug_assert((st_test_angle_diff(m1 - m0, 150.0 * deg)).abs() < 0.01 && (r1 - 0.5).abs() < 0.01, "dot 1 harmony kept")
+  debug_assert((st_test_angle_diff(m2 - m0, 210.0 * deg)).abs() < 0.01 && (r2 - 0.5).abs() < 0.01, "dot 2 harmony kept")
+
+  // Drag dot 0 straight through exact center (0.5, 0.5) and out the opposite side (180 deg, r=0.6).
+  let mut anchor = space_theme_drag_anchor(t3, 0)
+  let mut cur = t3
+  let path = [
+    space_theme_from_polar(0.0, 0.3),
+    (0.5, 0.5),
+    space_theme_from_polar(180.0 * deg, 0.6),
+  ]
+  for step in path {
+    let (next_t, next_a) = space_theme_move_linked(cur, anchor, step.0, step.1)
+    cur = next_t
+    anchor = next_a
+  }
+  let (e0, er0) = space_theme_to_polar(cur.points[0].x, cur.points[0].y)
+  let (e1, er1) = space_theme_to_polar(cur.points[1].x, cur.points[1].y)
+  let (e2, er2) = space_theme_to_polar(cur.points[2].x, cur.points[2].y)
+  debug_assert((st_test_angle_diff(e0, 180.0 * deg)).abs() < 0.01 && (er0 - 0.6).abs() < 0.01, "dot 0 emerged on opposite side")
+  debug_assert((st_test_angle_diff(e1 - e0, 150.0 * deg)).abs() < 0.01 && (er1 - 0.6).abs() < 0.01, "dot 1 survived center crossing")
+  debug_assert((st_test_angle_diff(e2 - e0, 210.0 * deg)).abs() < 0.01 && (er2 - 0.6).abs() < 0.01, "dot 2 survived center crossing")
+}
+
+test "space_theme: legacy rectangular point preserves color on + and legacy Paper #F6E4C9 is recognized" {
+  // Legacy Sky point saved under old rectangular canvas: (0.55, 0.38) with #76C6E9.
+  let legacy_sky = SpaceThemePoint::{ x: 0.55, y: 0.38, rgba: 0x76C6E9FFL }
+  let t1 = SpaceTheme::{ ..space_theme_unset(), points: [legacy_sky] }
+  let t2 = space_theme_add_point(t1)
+  debug_assert(t2.points.length() == 2, "1 -> 2 points")
+  debug_assert(t2.points[0].rgba == 0x76C6E9FFL, "legacy primary color must never mutate on +")
+  let (wx, wy) = space_theme_point_wheel_pos(legacy_sky)
+  debug_assert((t2.points[0].x - wx).abs() < 1.0e-6 && (t2.points[0].y - wy).abs() < 1.0e-6, "legacy point projected onto wheel by color")
+  // Legacy Paper #F6E4C9 and new polar Paper both recognized.
+  debug_assert(space_theme_is_paper_rgba(SPACE_THEME_LEGACY_PAPER_RGBA), "legacy #F6E4C9 is Paper")
+  debug_assert(space_theme_is_paper_rgba(space_theme_point_at(paper_theme_spot.0, paper_theme_spot.1).rgba), "new polar Paper is Paper")
+  debug_assert(!space_theme_is_paper_rgba(0x76C6E9FFL), "Sky is not Paper")
+}
+
+test "space_theme: center-added secondary dot never collapses on 1pt nudge and zero displacement is exact" {
+  // Primary at exact center (r=0), click + -> secondary at r=0.45.
+  let t1 = SpaceTheme::{ ..space_theme_unset(), points: [space_theme_point_at(0.5, 0.5)] }
+  let t2 = space_theme_add_point(t1)
+  let anchor0 = space_theme_drag_anchor(t2, 0)
+  // Zero displacement must be an exact identity (< 1e-6).
+  let (same_t, _) = space_theme_move_linked(t2, anchor0, t2.points[0].x, t2.points[0].y)
+  for i in 0..<2 {
+    debug_assert((same_t.points[i].x - t2.points[i].x).abs() < 1.0e-6 && (same_t.points[i].y - t2.points[i].y).abs() < 1.0e-6,
+      "zero displacement must keep point \{i} unchanged")
+  }
+  // Nudge primary dot 0 by 1pt along +x (r_new = 1 / 96 ~= 0.01042): secondary dot must stay near r=0.46, NOT collapse to 0.01!
+  let (nx, ny) = space_theme_from_polar(0.0, 1.0 / 96.0)
+  let (nudged, _) = space_theme_move_linked(t2, anchor0, nx, ny)
+  let (_, r1_after) = space_theme_to_polar(nudged.points[1].x, nudged.points[1].y)
+  debug_assert((r1_after - (0.45 + 1.0 / 96.0)).abs() < 0.01, "secondary dot shifted smoothly without collapsing: r1=\{r1_after}")
+
+  // Near-center primary (r=0.01) with secondary at r=0.45: zero displacement is still exact (< 1e-6).
+  let (px, py) = space_theme_from_polar(0.4, 0.01)
+  let t_near = SpaceTheme::{ ..t2, points: [space_theme_point_at(px, py), t2.points[1]] }
+  let anchor_near = space_theme_drag_anchor(t_near, 0)
+  let (same_near, _) = space_theme_move_linked(t_near, anchor_near, px, py)
+  for i in 0..<2 {
+    debug_assert((same_near.points[i].x - t_near.points[i].x).abs() < 1.0e-6 && (same_near.points[i].y - t_near.points[i].y).abs() < 1.0e-6,
+      "near-center zero displacement must keep point \{i} unchanged")
+  }
+
+  // Nudge center-added primary 1pt in ALL 4 directions (right, left, down, up): secondary displacement must stay <= 3.0pt (never jump 87.4pt!).
+  let wheel_r = 96.0
+  let step_r = 1.0 / wheel_r
+  let dirs = [0.0, 3.141592653589793, 1.5707963267948966, -1.5707963267948966]
+  for dir in dirs {
+    let (tx, ty) = space_theme_from_polar(dir, step_r)
+    let (moved, _) = space_theme_move_linked(t2, anchor0, tx, ty)
+    let dx_pt = (moved.points[1].x - t2.points[1].x) * 2.0 * wheel_r
+    let dy_pt = (moved.points[1].y - t2.points[1].y) * 2.0 * wheel_r
+    let disp_pt = (dx_pt * dx_pt + dy_pt * dy_pt).sqrt()
+    debug_assert(disp_pt <= 3.0, "1pt nudge at dir=\{dir} moved secondary by \{disp_pt}pt (> 3pt jump!)")
+  }
+}
+
+test "space_theme: frame-by-frame center crossing is continuous and zero displacement preserves legacy/external RGBA" {
+  let deg = 0.017453292519943295
+  let wheel_r = 96.0
+  // 1. 3-point theme dragged frame-by-frame straight through center (0.5, 0.5) from +x (r=0.6) to -x (r=0.6).
+  let (x0, y0) = space_theme_from_polar(0.0, 0.6)
+  let t3 = space_theme_add_point(space_theme_add_point(SpaceTheme::{ ..space_theme_unset(), points: [space_theme_point_at(x0, y0)] }))
+  let mut cur = t3
+  let mut anchor = space_theme_drag_anchor(t3, 0)
+  let total_steps = 48
+  let mut max_sec_step_pt = 0.0
+  for s in 1..<(total_steps + 1) {
+    let u = s.to_double() / total_steps.to_double()
+    let nx = 0.5 + (0.3 - 0.6 * u)
+    let ny = 0.5
+    let (next_t, next_a) = space_theme_move_linked(cur, anchor, nx, ny)
+    for j in 1..<3 {
+      let dx = (next_t.points[j].x - cur.points[j].x) * 2.0 * wheel_r
+      let dy = (next_t.points[j].y - cur.points[j].y) * 2.0 * wheel_r
+      let d = (dx * dx + dy * dy).sqrt()
+      if d > max_sec_step_pt { max_sec_step_pt = d }
+    }
+    cur = next_t
+    anchor = next_a
+  }
+  debug_assert(max_sec_step_pt < 22.0, "center crossing secondary step too large: \{max_sec_step_pt}pt")
+  let (e0, er0) = space_theme_to_polar(cur.points[0].x, cur.points[0].y)
+  let (e1, er1) = space_theme_to_polar(cur.points[1].x, cur.points[1].y)
+  let (e2, er2) = space_theme_to_polar(cur.points[2].x, cur.points[2].y)
+  debug_assert((er0 - 0.6).abs() < 0.01 && (er1 - 0.6).abs() < 0.01 && (er2 - 0.6).abs() < 0.01, "exact radius restored at r=0.6")
+  debug_assert((st_test_angle_diff(e1 - e0, 150.0 * deg)).abs() < 0.01, "exact +150 harmony restored at r=0.6")
+  debug_assert((st_test_angle_diff(e2 - e0, 210.0 * deg)).abs() < 0.01, "exact +210 harmony restored at r=0.6")
+
+  // 1b. Paper + Add Color dragged frame-by-frame on a straight line truly crossing (0.5, 0.5) on step 6
+  //     to center - 3 * (paper_theme_spot - center): continuous (<16pt/step) with zero snap, exact +180 at end,
+  //     and re-grabbing at ANY step s=1..24 with persistent harmony always restores ~192pt separation at outer rim.
+  let paper_t2 = space_theme_add_point(SpaceTheme::{
+    ..space_theme_unset(),
+    points: [space_theme_point_at(paper_theme_spot.0, paper_theme_spot.1)],
+  })
+  let paper_h2 = space_theme_harmony_for(paper_t2)
+  let end_px = 0.5 - 3.0 * (paper_theme_spot.0 - 0.5)
+  let end_py = 0.5 - 3.0 * (paper_theme_spot.1 - 0.5)
+  let mut pcur = paper_t2
+  let mut panchor = space_theme_drag_anchor_with(paper_t2, 0, paper_h2)
+  let mut max_paper_step_pt = 0.0
+  for s in 1..<25 {
+    let u = s.to_double() / 24.0
+    let nx = paper_theme_spot.0 + (end_px - paper_theme_spot.0) * u
+    let ny = paper_theme_spot.1 + (end_py - paper_theme_spot.1) * u
+    let (next_t, next_a) = space_theme_move_linked(pcur, panchor, nx, ny)
+    let dx = (next_t.points[1].x - pcur.points[1].x) * 2.0 * wheel_r
+    let dy = (next_t.points[1].y - pcur.points[1].y) * 2.0 * wheel_r
+    let d = (dx * dx + dy * dy).sqrt()
+    if d > max_paper_step_pt { max_paper_step_pt = d }
+    pcur = next_t
+    panchor = next_a
+    // Re-grabbing at ANY step s=1..24 and dragging to outer rim r=1.0 must ALWAYS restore exact +180 harmony (>185pt).
+    let rg = space_theme_drag_anchor_with(pcur, 0, paper_h2)
+    let (rm, _) = space_theme_move_linked(pcur, rg, 0.0, 0.5)
+    let (ma0, _) = space_theme_to_polar(rm.points[0].x, rm.points[0].y)
+    let (ma1, _) = space_theme_to_polar(rm.points[1].x, rm.points[1].y)
+    let mdx = (rm.points[1].x - rm.points[0].x) * 2.0 * wheel_r
+    let mdy = (rm.points[1].y - rm.points[0].y) * 2.0 * wheel_r
+    let msep = (mdx * mdx + mdy * mdy).sqrt()
+    debug_assert(msep > 185.0 && (st_test_angle_diff(ma1 - ma0, 180.0 * deg)).abs() < 0.01,
+      "Paper step \{s} re-grab to rim collapsed: sep=\{msep}pt")
+  }
+  debug_assert(max_paper_step_pt < 16.0, "Paper+add true center crossing secondary step too large: \{max_paper_step_pt}pt")
+  let (pa0, _) = space_theme_to_polar(pcur.points[0].x, pcur.points[0].y)
+  let (pa1, _) = space_theme_to_polar(pcur.points[1].x, pcur.points[1].y)
+  debug_assert((st_test_angle_diff(pa1 - pa0, 180.0 * deg)).abs() < 0.01, "Paper+add restored exact +180 harmony after true center crossing")
+
+  // 1b2. Astra R5 repro #1: primary at (170,170) + Add -> drag secondary inward to (144,170) (r=26/96) ->
+  //      nudge primary left 1pt to (169,170): secondary step must be <= 3.5pt (not 53pt!).
+  let center_t2 = space_theme_add_point(SpaceTheme::{ ..space_theme_unset(), points: [space_theme_point_at(0.5, 0.5)] })
+  let center_h2 = space_theme_harmony_for(center_t2)
+  let (inward_t, _) = space_theme_move_linked(center_t2, space_theme_drag_anchor_with(center_t2, 1, center_h2), 0.5 - 26.0 / (2.0 * wheel_r), 0.5)
+  let (nudge_t, _) = space_theme_move_linked(inward_t, space_theme_drag_anchor_with(inward_t, 0, center_h2), 0.5 - 1.0 / (2.0 * wheel_r), 0.5)
+  let ndx = (nudge_t.points[1].x - inward_t.points[1].x) * 2.0 * wheel_r
+  let ndy = (nudge_t.points[1].y - inward_t.points[1].y) * 2.0 * wheel_r
+  let ndisp = (ndx * ndx + ndy * ndy).sqrt()
+  debug_assert(ndisp <= 3.5, "inward secondary (26pt) + 1pt primary nudge jumped \{ndisp}pt (> 3.5pt)")
+
+  // 1b3. Astra R5 repro #2 (all-radii sweep): primary at (176,170) + Add -> secondary parked at 10..43.2pt ->
+  //      primary crosses center 1pt/step to (169,170) (<=5pt/step) -> release & re-grab to (74,170): sep > 185pt!
+  let start_176 = space_theme_add_point(SpaceTheme::{
+    ..space_theme_unset(),
+    points: [space_theme_point_at(0.5 + 6.0 / (2.0 * wheel_r), 0.5)],
+  })
+  let h176 = space_theme_harmony_for(start_176)
+  for r_pt in [10.0, 20.0, 26.0, 28.0, 29.0, 30.0, 31.0, 43.2] {
+    let mut qcur = SpaceTheme::{
+      ..start_176,
+      points: [start_176.points[0], space_theme_point_at(0.5 - r_pt / (2.0 * wheel_r), 0.5)],
+    }
+    let mut qanchor = space_theme_drag_anchor_with(qcur, 0, h176)
+    for px_off in [5.0, 4.0, 3.0, 2.0, 1.0, 0.0, -1.0] {
+      let (nt, na) = space_theme_move_linked(qcur, qanchor, 0.5 + px_off / (2.0 * wheel_r), 0.5)
+      let sdx = (nt.points[1].x - qcur.points[1].x) * 2.0 * wheel_r
+      let sdy = (nt.points[1].y - qcur.points[1].y) * 2.0 * wheel_r
+      let sdisp = (sdx * sdx + sdy * sdy).sqrt()
+      debug_assert(sdisp <= 5.0, "all-radii sweep r_pt=\{r_pt} px_off=\{px_off} jumped \{sdisp}pt")
+      qcur = nt
+      qanchor = na
+    }
+    let q_rg = space_theme_drag_anchor_with(qcur, 0, h176)
+    let (q_rim, _) = space_theme_move_linked(qcur, q_rg, 0.0, 0.5)
+    let q_dx = (q_rim.points[1].x - q_rim.points[0].x) * 2.0 * wheel_r
+    let q_dy = (q_rim.points[1].y - q_rim.points[0].y) * 2.0 * wheel_r
+    let q_sep = (q_dx * q_dx + q_dy * q_dy).sqrt()
+    debug_assert(q_sep > 185.0, "all-radii sweep r_pt=\{r_pt} re-grab to rim collapsed: sep=\{q_sep}pt")
+  }
+
+  // 1b4. Paper 3-dot theme at step 7 re-grabbed to outer rim restores exact +150 / +210 harmony.
+  let paper_t3 = space_theme_add_point(paper_t2)
+  let paper_h3 = space_theme_harmony_for(paper_t3)
+  let mut p3cur = paper_t3
+  let mut p3anc = space_theme_drag_anchor_with(paper_t3, 0, paper_h3)
+  for s in 1..<8 {
+    let u = s.to_double() / 24.0
+    let (nt, na) = space_theme_move_linked(p3cur, p3anc, paper_theme_spot.0 + (end_px - paper_theme_spot.0) * u, paper_theme_spot.1 + (end_py - paper_theme_spot.1) * u)
+    p3cur = nt
+    p3anc = na
+  }
+  let (p3_rim, _) = space_theme_move_linked(p3cur, space_theme_drag_anchor_with(p3cur, 0, paper_h3), 0.0, 0.5)
+  let (p3a0, _) = space_theme_to_polar(p3_rim.points[0].x, p3_rim.points[0].y)
+  let (p3a1, _) = space_theme_to_polar(p3_rim.points[1].x, p3_rim.points[1].y)
+  let (p3a2, _) = space_theme_to_polar(p3_rim.points[2].x, p3_rim.points[2].y)
+  debug_assert((st_test_angle_diff(p3a1 - p3a0, 150.0 * deg)).abs() < 0.01 && (st_test_angle_diff(p3a2 - p3a0, 210.0 * deg)).abs() < 0.01,
+    "Paper 3-dot step 7 re-grab restores exact +150/+210")
+
+  // 1b5. Sunset custom preset alternating dot 1 & dot 0 drags preserves its custom angles without drift.
+  let mut sunset = paper_t3
+  for p in space_theme_presets() {
+    if p.key == "sunset" { sunset = p.theme }
+  }
+  let sun_h = space_theme_harmony_for(sunset)
+  let (sa0_orig, _) = space_theme_to_polar(sunset.points[0].x, sunset.points[0].y)
+  let (sa1_orig, _) = space_theme_to_polar(sunset.points[1].x, sunset.points[1].y)
+  let (sa2_orig, _) = space_theme_to_polar(sunset.points[2].x, sunset.points[2].y)
+  let (sx_in, sy_in) = space_theme_from_polar(sa0_orig, 0.25)
+  let (sun_in, _) = space_theme_move_linked(sunset, space_theme_drag_anchor_with(sunset, 0, sun_h), sx_in, sy_in)
+  let (sx1, sy1) = space_theme_from_polar(sa1_orig + 35.0 * deg, 0.5)
+  let (sun_alt, _) = space_theme_move_linked(sun_in, space_theme_drag_anchor_with(sun_in, 1, sun_h), sx1, sy1)
+  let (sx_out, sy_out) = space_theme_from_polar(sa0_orig + 40.0 * deg, 0.6)
+  let (sun_out, _) = space_theme_move_linked(sun_alt, space_theme_drag_anchor_with(sun_alt, 0, sun_h), sx_out, sy_out)
+  let (so0, _) = space_theme_to_polar(sun_out.points[0].x, sun_out.points[0].y)
+  let (so1, _) = space_theme_to_polar(sun_out.points[1].x, sun_out.points[1].y)
+  let (so2, _) = space_theme_to_polar(sun_out.points[2].x, sun_out.points[2].y)
+  debug_assert((st_test_angle_diff((so1 - so0) - (sa1_orig - sa0_orig), 0.0)).abs() < 0.01 &&
+    (st_test_angle_diff((so2 - so0) - (sa2_orig - sa0_orig), 0.0)).abs() < 0.01,
+    "Sunset alternating dot 0/1 drags preserves custom angles")
+
+  // 1c. Proportional 2-dot theme dragged through center to 1pt past center, released, re-grabbed, and dragged to r=1.0:
+  //     must NEVER lock a collapsed angle or overlap primary dot!
+  let (rx0, ry0) = space_theme_from_polar(0.0, 0.6)
+  let prop2 = space_theme_add_point(SpaceTheme::{ ..space_theme_unset(), points: [space_theme_point_at(rx0, ry0)] })
+  let prop2_h = space_theme_harmony_for(prop2)
+  let mut rcur = prop2
+  let mut ranchor = space_theme_drag_anchor_with(prop2, 0, prop2_h)
+  let cross_pts = [(0.8, 0.5), (0.5, 0.5), (0.5 - 0.5 / wheel_r, 0.5)]
+  for pt in cross_pts {
+    let (nt, na) = space_theme_move_linked(rcur, ranchor, pt.0, pt.1)
+    rcur = nt
+    ranchor = na
+  }
+  // Simulate release and re-grab at 1pt past center with persistent harmony, then drag left to outer rim (0.0, 0.5) (r=1.0).
+  let regrab = space_theme_drag_anchor_with(rcur, 0, prop2_h)
+  let (rim_t, _) = space_theme_move_linked(rcur, regrab, 0.0, 0.5)
+  let (ra0, rr0) = space_theme_to_polar(rim_t.points[0].x, rim_t.points[0].y)
+  let (ra1, rr1) = space_theme_to_polar(rim_t.points[1].x, rim_t.points[1].y)
+  let sep_dx = (rim_t.points[1].x - rim_t.points[0].x) * 2.0 * wheel_r
+  let sep_dy = (rim_t.points[1].y - rim_t.points[0].y) * 2.0 * wheel_r
+  let sep_pt = (sep_dx * sep_dx + sep_dy * sep_dy).sqrt()
+  debug_assert((rr0 - 1.0).abs() < 0.01 && (rr1 - 1.0).abs() < 0.01, "re-grabbed dots both reach r=1.0: r0=\{rr0}, r1=\{rr1}")
+  debug_assert((st_test_angle_diff(ra1 - ra0, 180.0 * deg)).abs() < 0.01, "re-grabbed dots keep exact +180 harmony")
+  debug_assert(sep_pt > 180.0, "re-grabbed dots stay opposite across wheel (>180pt), got \{sep_pt}pt")
+
+  // 2. Zero displacement on legacy Sky (0.55, 0.38, #76C6E9) and external grey (#202020) keeps RGBA byte-identical.
+  let legacy_sky = SpaceThemePoint::{ x: 0.55, y: 0.38, rgba: 0x76C6E9FFL }
+  let t_sky = SpaceTheme::{ ..space_theme_unset(), points: [legacy_sky] }
+  let (sx, sy) = space_theme_point_wheel_pos(legacy_sky)
+  let (sky_after, _) = space_theme_move_linked(t_sky, space_theme_drag_anchor(t_sky, 0), sx, sy)
+  debug_assert(sky_after.points[0].rgba == 0x76C6E9FFL, "zero displacement preserves legacy Sky RGBA verbatim")
+
+  let ext_grey = SpaceThemePoint::{ x: 0.5, y: 0.5, rgba: 0x202020FFL }
+  let t_grey = SpaceTheme::{ ..space_theme_unset(), points: [ext_grey] }
+  let (gx, gy) = space_theme_point_wheel_pos(ext_grey)
+  let (grey_after, _) = space_theme_move_linked(t_grey, space_theme_drag_anchor(t_grey, 0), gx, gy)
+  debug_assert(grey_after.points[0].rgba == 0x202020FFL, "zero displacement preserves external grey #202020 RGBA verbatim")
+}
