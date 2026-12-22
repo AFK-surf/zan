@@ -6,11 +6,11 @@ on:
       base_version:
         description: Base macOS release version to unpack and upgrade from
         type: string
-        default: '0.5.14'
+        default: '0.5.15'
       target_version:
         description: Target macOS release version served by live feed
         type: string
-        default: '0.5.15'
+        default: '0.5.16'
       feed_base_url:
         description: Official signed release feed base URL
         type: string
