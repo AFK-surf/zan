@@ -310,9 +310,13 @@ void ZanInvarTextureViewWin::SyncTextureSize() {
 }
 void ZanInvarTextureViewWin::VisibilityChanged(views::View* starting_from,
                                                bool visible) {
+  auto weak = weak_factory_.GetWeakPtr();
   const bool drawn = visible && IsDrawn();
-  if (!drawn)
-    EndInput();
+  if (!drawn) {
+    SyncEventProcessingEnabled();
+    if (!weak)
+      return;
+  }
   const bool should_flush = visibility_gate_.OnVisibilityChanged(
       drawn, surface_id_ > 0, !last_snapshot_.empty());
   auto* l = ZanInvarLoader::Get();
@@ -321,6 +325,8 @@ void ZanInvarTextureViewWin::VisibilityChanged(views::View* starting_from,
     CancelPointerCaptureAndLeave();
     StopFirstFrameTimer();
     ClearLayerTexture();
+    if (!weak)
+      return;
     l->set_texture_visible()(surface_id_, 0);
     if (starting_from != this) {
       NotifyFrameStateChanged();
@@ -335,8 +341,7 @@ void ZanInvarTextureViewWin::VisibilityChanged(views::View* starting_from,
   SyncTextureSize();
   ZanWinVsyncPump::Get()->Kick(reinterpret_cast<uint64_t>(this));
   StartFirstFrameTimerIfNeeded();
-  auto weak = weak_factory_.GetWeakPtr();
-  BeginInput();
+  SyncEventProcessingEnabled();
   if (!weak)
     return;
   if (starting_from != this && !recovery_.has_active_layer_resource) {
@@ -355,8 +360,9 @@ bool ZanInvarTextureViewWin::IsAcceptingPointerInput() const {
          l->HasTexturePointerInputSupport();
 }
 bool ZanInvarTextureViewWin::IsAcceptingKeyboardInput() const {
-  return IsAcceptingPointerInput() && IsDrawn() &&
-         ZanInvarLoader::Get()->HasTextureTextInputSupport();
+  return ShouldTextureViewAcceptKeyboardFocus(
+      IsAcceptingPointerInput(), IsDrawn(),
+      ZanInvarLoader::Get()->HasTextureTextInputSupport());
 }
 void ZanInvarTextureViewWin::SyncEventProcessingEnabled() {
   auto weak = weak_factory_.GetWeakPtr();

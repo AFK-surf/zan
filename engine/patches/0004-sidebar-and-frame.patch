@@ -3179,7 +3179,7 @@ index 169aee34fb3855b3e85fc99725013a2259290e08..715da9b8a309313e1f62bb55ca725d1b
        PaintThemeCustomImage(canvas, view, browser_view, theme_choice);
    if (!painted) {
 diff --git a/chrome/browser/ui/views/frame/vertical_tab_strip_region_view.cc b/chrome/browser/ui/views/frame/vertical_tab_strip_region_view.cc
-index 6aab2644ff83c3301010734cc6d2797d8fbf671b..60e077beefa81247113f5d410e4fa4b363151c38 100644
+index 6aab2644ff83c3301010734cc6d2797d8fbf671b..b2ff0b706d34ed67a74a82b61c91e1e9d9ce794f 100644
 --- a/chrome/browser/ui/views/frame/vertical_tab_strip_region_view.cc
 +++ b/chrome/browser/ui/views/frame/vertical_tab_strip_region_view.cc
 @@ -37,16 +37,27 @@
@@ -4528,7 +4528,7 @@ index 6aab2644ff83c3301010734cc6d2797d8fbf671b..60e077beefa81247113f5d410e4fa4b3
    if (keep_expanded_lock_count_ > 0) {
      if (!is_expanded_on_hover_) {
        AnimateExpandOnHover(/*expand=*/true);
-@@ -1046,21 +1955,37 @@ void VerticalTabStripRegionView::UpdateExpandOnHoverState(
+@@ -1046,21 +1955,42 @@ void VerticalTabStripRegionView::UpdateExpandOnHoverState(
      if (is_expanded_on_hover_ && !paint_as_active_timer_.IsRunning()) {
        AnimateExpandOnHover(/*expand=*/false);
      } else {
@@ -4548,10 +4548,14 @@ index 6aab2644ff83c3301010734cc6d2797d8fbf671b..60e077beefa81247113f5d410e4fa4b3
 +  const views::View* focused_view =
 +      GetFocusManager() ? GetFocusManager()->GetFocusedView() : nullptr;
 +  bool focus_keeps_expanded = focused_view && Contains(focused_view);
-+  if (focus_keeps_expanded && zan::IsShellEnabled()) {
++  bool transient_keeps_expanded = false;
++  if (zan::IsShellEnabled()) {
 +    if (const auto* shell = static_cast<const zan::ZanShellView*>(
 +            GetViewByID(zan::kZanShellViewId))) {
-+      focus_keeps_expanded = shell->ShouldKeepFlyoutOpenForFocus(focused_view);
++      if (focus_keeps_expanded) {
++        focus_keeps_expanded = shell->ShouldKeepFlyoutOpenForFocus(focused_view);
++      }
++      transient_keeps_expanded = shell->HasOpenSidebarTransientPopover();
 +    }
 +  }
    const bool should_expand =
@@ -4559,7 +4563,8 @@ index 6aab2644ff83c3301010734cc6d2797d8fbf671b..60e077beefa81247113f5d410e4fa4b3
        state_controller_->IsExpandOnHoverEnabled() &&
 -      (hovered.value_or(IsMouseHovered()) ||
 -       (GetFocusManager() && Contains(GetFocusManager()->GetFocusedView())));
-+      (hovered.value_or(IsMouseHovered()) || focus_keeps_expanded);
++      (hovered.value_or(IsMouseHovered()) || focus_keeps_expanded ||
++       transient_keeps_expanded);
  
    if (!should_expand) {
      if (is_expanded_on_hover_ && keep_current_state_lock_count_ == 0) {
@@ -4568,7 +4573,7 @@ index 6aab2644ff83c3301010734cc6d2797d8fbf671b..60e077beefa81247113f5d410e4fa4b3
        ResetExpandOnHoverTimers();
      }
      return;
-@@ -1154,16 +2079,33 @@ void VerticalTabStripRegionView::ResetExpandOnHoverTimers() {
+@@ -1154,16 +2084,34 @@ void VerticalTabStripRegionView::ResetExpandOnHoverTimers() {
    time_at_expand_on_hover_timer_start_ = std::nullopt;
    point_at_expand_on_hover_timer_start_ = std::nullopt;
    expand_on_hover_heuristic_samples_ = 0;
@@ -4584,6 +4589,7 @@ index 6aab2644ff83c3301010734cc6d2797d8fbf671b..60e077beefa81247113f5d410e4fa4b3
 +        shell->CancelFlyoutPassiveFocusRelease();
 +      } else {
 +        shell->ReleaseFlyoutPassiveFocus();
++        shell->ScheduleDismissSidebarTransientPopovers();
 +      }
 +    }
 +  }
@@ -4602,7 +4608,7 @@ index 6aab2644ff83c3301010734cc6d2797d8fbf671b..60e077beefa81247113f5d410e4fa4b3
    } else {
      if (expand_on_hover_start_time_.has_value()) {
        base::UmaHistogramLongTimes(
-@@ -1246,16 +2188,17 @@ void VerticalTabStripRegionView::OnOmniboxPopupVisibilityChanged(bool is_open) {
+@@ -1246,16 +2194,17 @@ void VerticalTabStripRegionView::OnOmniboxPopupVisibilityChanged(bool is_open) {
    }
  }
  

@@ -125,12 +125,18 @@ fn SidebarStore::begin_popup(self : SidebarStore, kind : String, target : String
   self.request_popup_geometry()
 }
 
+#derive(Json)
+#json(rename_all="camelCase")
+struct PopupGeometryParams {
+  popup_id : String
+}
+
 fn SidebarStore::request_popup_geometry(self : SidebarStore) -> Unit {
   guard self.popup.closing.v is None && self.popup.opening.v is Some(req) &&
       !req.asked_geometry && req.profile == self.active_profile_id.untracked() &&
       self.context_menu_kind.untracked() == req.kind && self.context_menu_target_id.untracked() == req.target else { return }
   req.asked_geometry = true
-  (self.invoke)("popupGeometry", "{}")
+  (self.invoke)("popupGeometry", json::to_string(PopupGeometryParams::{ popup_id: req.id }))
 }
 
 fn SidebarStore::measure_popup_opener(self : SidebarStore, height : Int) -> Unit {
@@ -196,6 +202,13 @@ fn SidebarStore::popup_reply(self : SidebarStore, method : String, epoch : Int,
   } else if gen > 0 {
     req.generation = gen
     self.popup.presented.set(true)
+    return
+  }
+  if method == "popupOpen" && !ok && json::parse(raw) is Ok(json::JsonValue::JStr("dismissed")) {
+    signals::batch(fn() {
+      self.popup.set_opening(None)
+      self.close_context_menu(at_once=true)
+    })
     return
   }
   // Unsupported, clipped, or busy: keep the already-mounted local menu.

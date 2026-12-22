@@ -10,6 +10,7 @@
 #include "chrome/browser/ui/zan/zan_extensions_policy.h"
 #include "chrome/browser/ui/zan/zan_favicon_policy.h"
 #include "chrome/browser/ui/zan/zan_omnibox_policy.h"
+#include "chrome/browser/ui/zan/zan_popup.h"
 #include "chrome/browser/ui/zan/zan_toast_policy.h"
 #include "chrome/browser/ui/zan/zan_updater_policy.h"
 #include "chrome/browser/ui/zan/zan_sidebar_mode_policy.h"
@@ -1401,6 +1402,84 @@ void TestFlyoutFocusKeepOpenPolicy() {
   // Other focused child views inside region (e.g. keyboard resize handle) still
   // keep the flyout open.
   assert(ShouldKeepFlyoutOpenForFocusedView(true, false, false, false));
+
+  // Windows texture view focusability tracks drawn visibility transitions:
+  // first frame arriving before SetVisible(true) leaves focus NEVER until
+  // VisibilityChanged(drawn=true) resyncs to ALWAYS, and hiding returns NEVER.
+  using zan::ShouldTextureViewAcceptKeyboardFocus;
+  assert(!ShouldTextureViewAcceptKeyboardFocus(
+      /*pointer_input_ready=*/true, /*is_drawn=*/false,
+      /*has_text_input_support=*/true));
+  assert(ShouldTextureViewAcceptKeyboardFocus(
+      /*pointer_input_ready=*/true, /*is_drawn=*/true,
+      /*has_text_input_support=*/true));
+  assert(!ShouldTextureViewAcceptKeyboardFocus(
+      /*pointer_input_ready=*/true, /*is_drawn=*/false,
+      /*has_text_input_support=*/true));
+  assert(!ShouldTextureViewAcceptKeyboardFocus(
+      /*pointer_input_ready=*/false, /*is_drawn=*/true,
+      /*has_text_input_support=*/true));
+  assert(!ShouldTextureViewAcceptKeyboardFocus(
+      /*pointer_input_ready=*/true, /*is_drawn=*/true,
+      /*has_text_input_support=*/false));
+
+  // Sidebar-owned host popup ownership (pending, presented, A->B handoff,
+  // window/profile isolation, and non-popup overlays like Cmd+K/Settings).
+  const zan::PopupOrigin current{"win-1", "prof-1", {1, 10}, 1};
+  const zan::PopupOrigin other_win{"win-2", "prof-1", {1, 10}, 1};
+  const zan::PopupOrigin other_prof{"win-1", "prof-2", {1, 10}, 1};
+  zan::PopupOwner owner;
+  assert(!owner.HasSidebarPopupFor(current, "win-1"));
+  owner.pending_origin = current;
+  owner.pending_keep_open = true;
+  assert(owner.HasSidebarPopupFor(current, "win-1"));
+  assert(!owner.HasSidebarPopupFor(other_win, "win-1"));
+  assert(!owner.HasSidebarPopupFor(other_prof, "win-1"));
+  owner = {current, "tab-menu-a", 1};
+  assert(!owner.pending_origin.has_value() && !owner.pending_keep_open);
+  assert(owner.HasSidebarPopupFor(current, "win-1"));
+  assert(!owner.HasSidebarPopupFor(current, "win-2"));
+  // A -> B handoff: close A, arm pending B, then open B.
+  owner = {};
+  assert(!owner.HasSidebarPopupFor(current, "win-1"));
+  owner.pending_origin = current;
+  owner.pending_keep_open = true;
+  assert(owner.HasSidebarPopupFor(current, "win-1"));
+  owner = {current, "tab-menu-b", 2};
+  assert(owner.HasSidebarPopupFor(current, "win-1"));
+  owner = {};
+  assert(!owner.HasSidebarPopupFor(current, "win-1"));
+  // Pending keep-open expiry drops flyout keep-open WITHOUT marking cancelled;
+  // a subsequent CancelPending() still records cancelled_pending_id.
+  owner.pending_origin = current;
+  owner.pending_id = "menu-1";
+  owner.pending_keep_open = true;
+  owner.ExpirePendingKeepOpen();
+  assert(!owner.HasSidebarPopupFor(current, "win-1"));
+  assert(owner.HasPendingOrPresentedSidebarPopupFor(current, "win-1"));
+  assert(owner.pending_origin == current && owner.pending_id == "menu-1");
+  assert(!owner.ConsumeCancelledPending("menu-1"));
+  owner.CancelPending();
+  assert(!owner.pending_origin.has_value() && owner.pending_id.empty());
+  assert(owner.cancelled_pending_id == "menu-1");
+  assert(!owner.HasSidebarPopupFor(current, "win-1"));
+  assert(!owner.HasPendingOrPresentedSidebarPopupFor(current, "win-1"));
+  owner.pending_origin = current;
+  owner.pending_id = "menu-2";
+  owner.pending_keep_open = true;
+  assert(owner.ConsumeCancelledPending("menu-1"));
+  assert(owner.pending_origin == current && owner.pending_id == "menu-2" &&
+         owner.pending_keep_open);
+  assert(!owner.ConsumeCancelledPending("menu-2"));
+  owner.ClearPendingMatching("menu-2");
+  assert(!owner.pending_origin.has_value() && owner.pending_id.empty() &&
+         !owner.pending_keep_open);
+  owner.origin = current;
+  owner.id = "menu-2";
+  owner.generation = 2;
+  owner.cancelled_pending_id = "menu-3";
+  owner.ClearPresented();
+  assert(owner.generation == 0 && owner.id.empty() && owner.cancelled_pending_id == "menu-3");
 }
 
 }  // namespace
