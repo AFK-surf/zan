@@ -5,15 +5,34 @@
 #define ZAN_REMOTE
 #include "../packages/zan_shell/src/zan_invar_bridge.c"
 
+@interface ZanMenuBackdropFrostView : NSVisualEffectView
+@end
+@implementation ZanMenuBackdropFrostView
+- (NSView *)hitTest:(NSPoint)p {
+  (void)p;
+  return nil;
+}
+@end
+
 @interface ZanRemoteBox : NSView
 @property int surface;
 @property NSSize layout;
 @property double scale;
 @property BOOL overlay;
+@property BOOL clearBg;
+@property int backdropAppearance;
+@property(nonatomic, strong) NSView *backdropView;
 @property ZanRemoteRegion region;
 @property ZanRemoteRegion highWaterRegion;
+- (void)removeBackdropView;
 @end
 @implementation ZanRemoteBox
+- (void)removeBackdropView {
+  if (_backdropView) {
+    [_backdropView removeFromSuperview];
+    _backdropView = nil;
+  }
+}
 - (NSView *)hitTest:(NSPoint)p {
   NSView *hit = [super hitTest:p];
   return hit == self ? nil : hit;
@@ -21,6 +40,14 @@
 - (void)viewDidChangeBackingProperties {
   [super viewDidChangeBackingProperties];
   if (_surface) iv_remote_invalidate(_surface);
+}
+- (void)viewDidHide {
+  [super viewDidHide];
+  [self removeBackdropView];
+}
+- (void)viewWillMoveToWindow:(NSWindow *)newWindow {
+  if (newWindow != self.window) [self removeBackdropView];
+  [super viewWillMoveToWindow:newWindow];
 }
 - (void)viewDidUnhide {
   [super viewDidUnhide];
@@ -107,6 +134,93 @@ void zan_remote_card(int wid, double x, double y, double w, double h, int alpha,
 
 void *zan_remote_parent(void) { return (__bridge void *)parent; }
 
+static void zan_apply_backdrop_appearance(NSView *v, int mode) {
+  if (!v) return;
+  if (mode == 0) {
+    if (![v.appearance.name isEqualToString:NSAppearanceNameAqua])
+      v.appearance = [NSAppearance appearanceNamed:NSAppearanceNameAqua];
+  } else if (mode == 1) {
+    if (![v.appearance.name isEqualToString:NSAppearanceNameDarkAqua])
+      v.appearance = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
+  } else if (v.appearance != nil) {
+    v.appearance = nil;
+  }
+}
+
+int zan_remote_set_backdrop_appearance(int wid, int mode) {
+  if (wid <= 0 || wid >= ZAN_MAX_SURFACES || mode < -1 || mode > 1) return 0;
+  ZanRemoteBox *box = boxes[wid];
+  if (!box) return 0;
+  box.backdropAppearance = mode;
+  zan_apply_backdrop_appearance(box.backdropView, mode);
+  return 1;
+}
+
+int zan_remote_set_backdrop_rect(int wid, double x, double y, double w, double h, double radius) {
+  if (!isfinite(x) || !isfinite(y) || !isfinite(w) || !isfinite(h) || !isfinite(radius)) return 0;
+  if (!(w > 0.0 && h > 0.0)) {
+    if (wid > 0 && wid < ZAN_MAX_SURFACES && boxes[wid]) {
+      [boxes[wid] removeBackdropView];
+    }
+    return 1;
+  }
+  if (wid <= 0 || wid >= ZAN_MAX_SURFACES) return 0;
+  ZanRemoteBox *box = boxes[wid];
+  if (!box || !box.clearBg) return 0;
+  NSWindow *win = box.window;
+  NSView *content = win.contentView;
+  if (!win || !content || win.opaque) return 0;
+
+  Class systemGlass = NSClassFromString(@"NSGlassEffectView");
+  NSView *v = box.backdropView;
+  if (!v) {
+    if (systemGlass) {
+      v = [[systemGlass alloc] initWithFrame:NSZeroRect];
+      [v setValue:@0 forKey:@"style"];
+    } else {
+      ZanMenuBackdropFrostView *frost = [[ZanMenuBackdropFrostView alloc] initWithFrame:NSZeroRect];
+      frost.blendingMode = NSVisualEffectBlendingModeBehindWindow;
+      frost.material = NSVisualEffectMaterialMenu;
+      frost.state = NSVisualEffectStateActive;
+      v = frost;
+    }
+    v.autoresizingMask = NSViewNotSizable;
+    box.backdropView = v;
+  }
+  if (v.superview != content) {
+    [v removeFromSuperview];
+    [content addSubview:v positioned:NSWindowBelow relativeTo:nil];
+  }
+  zan_apply_backdrop_appearance(v, box.backdropAppearance);
+
+  const CGFloat r = (CGFloat)fmax(radius, 0.0);
+  NSRect boxRect = box.isFlipped
+                       ? NSMakeRect(x, y, w, h)
+                       : NSMakeRect(x, box.bounds.size.height - y - h, w, h);
+  NSRect contentRect = [box convertRect:boxRect toView:content];
+
+  if (systemGlass) {
+    [v setValue:@(r) forKey:@"cornerRadius"];
+  } else {
+    NSVisualEffectView *frost = (NSVisualEffectView *)v;
+    const CGFloat side = 2.0 * r + 1.0;
+    if (!frost.maskImage || fabs(frost.maskImage.size.width - side) > 0.25) {
+      NSImage *mask = [NSImage imageWithSize:NSMakeSize(side, side)
+                                     flipped:NO
+                              drawingHandler:^BOOL(NSRect rect) {
+                                [NSColor.blackColor set];
+                                [[NSBezierPath bezierPathWithRoundedRect:rect xRadius:r yRadius:r] fill];
+                                return YES;
+                              }];
+      mask.capInsets = NSEdgeInsetsMake(r, r, r, r);
+      mask.resizingMode = NSImageResizingModeStretch;
+      frost.maskImage = mask;
+    }
+  }
+  v.frame = contentRect;
+  return 1;
+}
+
 static int packet(void *ctx, const iv_gpu_lease *l, const uint8_t *data, size_t size) {
   ZanRemoteLease key = {l->epoch, l->generation, l->serial, l->surface, l->slot};
   if (size < 24 || size > IV_MAX_BYTES) return 0;
@@ -175,6 +289,8 @@ static int attach_ex(const char *kind, uint32_t len, int clear, int flags,
     boxes[sid] = parent;
     parent.surface = sid;
     parent.overlay = len == 7 && !memcmp(kind, "overlay", 7);
+    parent.clearBg = clear != 0;
+    parent.backdropAppearance = -1;
   }
   parent = nil;
   return sid;
@@ -191,6 +307,7 @@ static void *view(int sid) {
 
 static void detach(int sid) {
   if (!view(sid)) return;
+  [boxes[sid] removeBackdropView];
   boxes[sid].surface = 0;
   zan_invar_detach(sid);
   boxes[sid] = nil;
@@ -271,6 +388,9 @@ static int tick(double now) {
   return result == IV_OK;
 }
 static int restart(uint64_t epoch) {
+  for (int i = 1; i < ZAN_MAX_SURFACES; ++i) {
+    if (boxes[i]) [boxes[i] removeBackdropView];
+  }
   iv_result rc = iv_remote_restart(epoch);
   if (rc != IV_OK) zan_diag_remote(0, ZAN_DIAG_RESTART_FAILED, rc, 0);
   return rc == IV_OK;
