@@ -567,7 +567,14 @@ fn page_menu_dark(st : PageMenuState, surface_dark : Bool) -> Bool {
 /// `iconScope` (through `zan_pion_put_site_icon`, as the extension toolbar's icons), drawn as soon as it is
 /// there, as it is, on no plate, as Chromium draws an extension's icon. Without it (offscreen, or a
 /// bitmap the host could not encode) the row shows the item's initial in its place.
-fn page_menu_icon_cell(parent : view::View, icon : String, label : String, icon_ns : String, ink : () -> Int64) -> Unit {
+fn page_menu_icon_cell(
+  parent : view::View,
+  icon : String,
+  label : String,
+  icon_ns : String,
+  ink : () -> Int64,
+  enabled~ : Bool = true,
+) -> Unit {
   let _ = parent.box(fn(ic : view::View) -> Unit {
     let _ = ic.width(Some(15.0)).height(Some(15.0)).rigid().center().points(false)
     if icon.starts_with("img:") {
@@ -581,6 +588,7 @@ fn page_menu_icon_cell(parent : view::View, icon : String, label : String, icon_
               let _ = pic.width(Some(15.0)).height(Some(15.0)).rigid().points(false)
               .image(Some((img, "", 0)))
               .image_contains(true)
+              .alpha(if enabled { 1.0 } else { 0.38 })
             })
           }
           None => {
@@ -634,13 +642,13 @@ fn page_menu_row(
     }))
     shell_ui::shell_link_concentric(b, 12.0, PAGE_MENU_PAD)
     let role = if it.kind == Submenu { view::Role::MenuItem } else { view::Role::Button }
-    let _ = b.says(Some(view::said(role, label=it.label)))
+    let _ = b.says(Some(view::said(role, label=it.label, disabled=!it.enabled)))
     if takes {
       let _ = b.on_pointer_moved(on_moved).on_press(on_press)
     }
     let disabled_ink = fn() -> Int64 {
       let d = dark()
-      if d { 0xB5B5BAFFL } else { 0x525257FFL }
+      lg::alpha(lg::surface_for(d).ink, if d { 0.36 } else { 0.38 })
     }
     let ink = fn() -> Int64 {
       let s = lg::surface_for(dark())
@@ -652,7 +660,7 @@ fn page_menu_row(
     }
     if icons {
       let icon = if (it.kind == Check || it.kind == Radio) && it.checked { shell_ui::ICON_CHECK } else { it.icon }
-      page_menu_icon_cell(b, icon, it.label, icon_ns, ink2)
+      page_menu_icon_cell(b, icon, it.label, icon_ns, ink2, enabled=it.enabled)
     }
     let _ = b.box(fn(lbl : view::View) -> Unit {
       let _ = lbl.grow(1.0).shrink(1.0).min_width(Some(0.0)).clips(true).points(false)
@@ -661,7 +669,7 @@ fn page_menu_row(
     if it.accel != "" {
       let _ = b.box(fn(tr : view::View) -> Unit {
         let _ = tr.rigid().points(false).margin((12.0, 0.0, 0.0, 0.0))
-        shell_ui::sk_keys(tr, shell_ui::shell_shortcut_caps(it.accel), compact=true, ink_by=Some(fn(_d) { ink2() }))
+        shell_ui::sk_keys(tr, shell_ui::shell_shortcut_caps(it.accel), compact=true, ink_by=Some(fn(_d) { ink2() }), disabled_by=fn() { !it.enabled })
       })
     }
     if it.kind == Submenu {

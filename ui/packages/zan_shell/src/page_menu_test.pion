@@ -624,3 +624,88 @@ test "page menu surface: warm reopen from empty lays out full height and width o
     })
   })
 }
+
+test "page menu surface: disabled rows expose disabled semantics, dimmed text/icons, flat keycaps, inert clicks, and zero Apple UI faults in light and dark" {
+  let items = [
+    page_menu_cmd(1, "Back", accel="Alt+Left Arrow", icon="arrow-left"),
+    page_menu_cmd(2, "Forward", enabled=false, accel="Alt+Right Arrow", icon="arrow-right"),
+    page_menu_cmd(3, "Reload", enabled=false, accel="Ctrl+R", icon="refresh"),
+    page_menu_sep(),
+    PageMenuItem::{ ..page_menu_sub(4, "More", [page_menu_cmd(41, "Sub")]), enabled: false },
+    page_menu_cmd(5, "Inspect", icon="code"),
+  ]
+  for dark in [false, true] {
+    with_zan_test_signal_checks(fn() {
+      with_zan_test_globals(fn() {
+        let state = signals::signal(PageMenuState::{ ..PageMenuState::of(items, epoch=1), dark_mode: Some(dark) })
+        let calls = PmCalls::{ calls: [] }
+        let t = ui::Tester::tree(
+          fn(r : view::View) -> Unit {
+            build_page_menu_level(r, state, fn(m : String, p : String) { calls.calls.push((m, p)) })
+          },
+          w=320.0,
+          h=220.0,
+          dark=dark,
+          theme=lg::ui_theme,
+        )
+        t.draw()
+        t.run_for(400.0)
+        let tag = if dark { "dark" } else { "light" }
+        lg::assert_apple_ui(t, label="page menu disabled \{tag}")
+        t.assert_shadow_clip(sigma=2.5, include_viewport=true, label="page menu disabled \{tag}")
+
+        let back = t.get(view::Role::Button, label="Back")
+        let fwd = t.get(view::Role::Button, label="Forward")
+        let reload = t.get(view::Role::Button, label="Reload")
+        let more = t.get(view::Role::MenuItem, label="More")
+        pm_check(!back.disabled, "\{tag}: enabled Back must report disabled=false")
+        pm_check(fwd.disabled, "\{tag}: disabled Forward must report disabled=true")
+        pm_check(reload.disabled, "\{tag}: disabled Reload must report disabled=true")
+        pm_check(more.disabled, "\{tag}: disabled submenu More must report disabled=true")
+
+        let (_, by, _, bh) = back.rect
+        let (_, fy, _, fh) = fwd.rect
+        let ground = sidebar_menu_ground_for(dark)
+        let mut back_min_cr = 100.0
+        let mut back_glyphs = 0
+        let mut fwd_max_cr = 0.0
+        let mut fwd_max_alpha = 0L
+        let mut fwd_glyphs = 0
+        for g in t.drawn_glyphs() {
+          let (_, gy, col) = g
+          let cr = ui::contrast_ratio(lg::over(ground, col), ground)
+          if gy >= by && gy <= by + bh {
+            back_glyphs += 1
+            if cr < back_min_cr { back_min_cr = cr }
+          } else if gy >= fy && gy <= fy + fh {
+            fwd_glyphs += 1
+            if cr > fwd_max_cr { fwd_max_cr = cr }
+            let a = col & 0xFFL
+            if a > fwd_max_alpha { fwd_max_alpha = a }
+          }
+        }
+        pm_check(back_glyphs > 0 && fwd_glyphs > 0, "\{tag}: expected glyphs in Back (\{back_glyphs}) and Forward (\{fwd_glyphs})")
+        pm_check(back_min_cr >= 4.5, "\{tag}: enabled Back glyphs must keep >=4.5 contrast (got \{back_min_cr})")
+        pm_check(fwd_max_cr <= 3.5, "\{tag}: disabled Forward glyphs must visually recede <=3.5 contrast (got \{fwd_max_cr})")
+        pm_check(back_min_cr - fwd_max_cr >= 2.0, "\{tag}: enabled/disabled contrast gap must be clear (back=\{back_min_cr}, fwd=\{fwd_max_cr})")
+        pm_check(fwd_max_alpha > 0L && fwd_max_alpha <= 0x70L, "\{tag}: disabled glyphs must use dimmed alpha (got \{fwd_max_alpha})")
+
+        let mut back_cap_shadows = 0
+        let mut fwd_cap_shadows = 0
+        for sh in t.drawn_shadows() {
+          let (_, sy, _, sh_h, _, _, _) = sh
+          if sh_h <= 22.0 {
+            if sy >= by && sy <= by + bh { back_cap_shadows += 1 }
+            if sy >= fy && sy <= fy + fh { fwd_cap_shadows += 1 }
+          }
+        }
+        pm_check(back_cap_shadows >= 2, "\{tag}: enabled Back keycaps keep raised 3D lip shadow (got \{back_cap_shadows})")
+        pm_check(fwd_cap_shadows == 0, "\{tag}: disabled Forward keycaps drop 3D lip shadow (got \{fwd_cap_shadows})")
+
+        t.click(view::Role::Button, label="Forward")
+        pm_check(!calls.has("pageMenuActivate", "[1]"), "\{tag}: clicking disabled Forward must not activate")
+        t.dispose()
+      })
+    })
+  }
+}
