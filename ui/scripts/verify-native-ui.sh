@@ -9,7 +9,7 @@ set -euo pipefail
 # under both its names (--no-renames), so one of these moved elsewhere and changed is still one of these; and where
 # what changed cannot be told, the long form is due. (Before anything below that needs the toolchain or the pins:
 # the classifier runs this on Linux.)
-LEAK_LONG_PATHS='^(ui/deps\.env|ui/packages/(zan_shell|shell_ui)/pion\.(toml|lock)|ui/packages/zan_shell/src/(entry\.pion|diagnostics\.pion|zan_invar_bridge\.c)|ui/packages/frame_log/.*|engine/overlay/chrome/browser/ui/zan/zan_invar_abi\.h|ui/scripts/(appkit_leak_gate\.m|verify-native-ui\.sh)|\.github/workflows/ci\.yml)$'
+LEAK_LONG_PATHS='^(ui/deps\.env|ui/packages/(zan_shell|shell_ui)/pion\.(toml|lock)|ui/packages/zan_shell/src/(entry\.pion|diagnostics\.pion|zan_invar_bridge\.c)|ui/packages/frame_log/.*|engine/overlay/chrome/browser/ui/zan/zan_invar_abi\.h|ui/scripts/(appkit_leak_gate\.m|appkit_leak_judge\.h|verify-native-ui\.sh)|\.github/workflows/ci\.yml)$'
 # Internal classifier input only. Require the whole producer stream, at least
 # one path and a final empty record. A missing answer keeps the gate due.
 if [[ "${1:-}" == --leak-long-from-diff ]]; then

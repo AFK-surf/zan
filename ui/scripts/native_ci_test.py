@@ -2002,6 +2002,14 @@ class NativeCI(unittest.TestCase):
             self.assertEqual(proc.returncode, want_rc, (remote_rc, gpu_rc, proc.stdout, proc.stderr))
             self.assertIn(f"GPU_LOG_MARKER_{remote_rc}_{gpu_rc}", proc.stdout, (remote_rc, gpu_rc))
 
+    def test_appkit_leak_gate_uses_shared_judge_header(self):
+        gate_text = (SCRIPTS / "appkit_leak_gate.m").read_text(encoding="utf-8")
+        self.assertIn('#include "appkit_leak_judge.h"', gate_text)
+        self.assertIn("zan_leak_should_confirm_long(", gate_text)
+        self.assertIn("zan_leak_judge_surface(", gate_text)
+        self.assertTrue((SCRIPTS / "appkit_leak_judge.h").is_file())
+        self.assertTrue((SCRIPTS / "appkit_leak_judge_test.cc").is_file())
+
 
 if __name__ == "__main__":
     unittest.main()
