@@ -31,6 +31,7 @@ import {
 import { CdpClient } from "../../engine/scripts/e2e-cdp-client.mjs";
 import { ensureMacAxHelper, selectSingleNativeWindow } from "../../engine/scripts/e2e-ax-helper.mjs";
 import { WIN_INSTALL_LAYOUT, shouldGenerateDeltaForBase } from "./r2-state.mjs";
+import { packWinSfx } from "./package-win-sfx.mjs";
 import {
   buildZanVersionMetadata,
   validateCrashUploadUrl,
@@ -2262,4 +2263,53 @@ test("ADR-011: publish-r2-release skips win32-x64 .zdelta for legacy bases witho
   const pubSrc = fs.readFileSync(path.join(scriptDir, "publish-r2-release.mjs"), "utf8");
   assert.ok(pubSrc.includes("winInstallLayout: WIN_INSTALL_LAYOUT"), "publish-r2-release.mjs must emit winInstallLayout");
   assert.ok(pubSrc.includes("shouldGenerateDeltaForBase(baseM, platKey)"), "publish-r2-release.mjs must gate delta bases");
+});
+
+test("packWinSfx runs both setup-pack and --verify asynchronously without blocking the event loop", { skip: process.platform === "win32" }, async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "zan-sfx-async-test-"));
+  const seen = [];
+  const server = http.createServer((req, res) => {
+    seen.push(req.url);
+    res.writeHead(200, { "Content-Type": "text/plain" });
+    res.end("ok");
+  });
+  try {
+    server.listen(0, "127.0.0.1");
+    await once(server, "listening");
+    const { port } = server.address();
+    const srcDir = path.join(tmp, "payload");
+    fs.mkdirSync(srcDir, { recursive: true });
+    fs.writeFileSync(path.join(srcDir, "app.txt"), "payload");
+    const fakeStub = path.join(tmp, "zan-setup.exe");
+    fs.writeFileSync(fakeStub, "stub");
+    const fakePacker = path.join(tmp, "fake-packer.mjs");
+    // Each phase performs an HTTP handshake with this test's in-process server; if either setup-pack
+    // or --verify blocked the parent Node event loop synchronously, the handshake would time out and fail.
+    fs.writeFileSync(
+      fakePacker,
+      `#!${process.execPath}
+import fs from "node:fs";
+const args = process.argv.slice(2);
+const isVerify = args.includes("--verify");
+const phase = isVerify ? "/verify" : "/pack";
+const res = await fetch(\`http://127.0.0.1:${port}\${phase}\`, { signal: AbortSignal.timeout(1500) });
+if (!res.ok) process.exit(3);
+if (isVerify) {
+  const out = args[args.indexOf("--verify") + 1];
+  if (!fs.existsSync(out)) process.exit(2);
+  process.exit(0);
+}
+const out = args[args.indexOf("--out") + 1];
+fs.writeFileSync(out, "fake-installer");
+`,
+      { mode: 0o755 },
+    );
+    const outPath = path.join(tmp, "Zan-Setup-1.2.3-win32-x64.exe");
+    await packWinSfx({ src: srcDir, version: "1.2.3", outPath, packerExe: fakePacker, stubExe: fakeStub });
+    assert.deepEqual(seen, ["/pack", "/verify"], "parent event loop must serve handshakes during both setup-pack and --verify");
+    assert.equal(fs.readFileSync(outPath, "utf8"), "fake-installer");
+  } finally {
+    server.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
 });

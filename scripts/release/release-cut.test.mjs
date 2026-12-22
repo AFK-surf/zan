@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
 import { execFileSync } from "node:child_process";
+import { EventEmitter } from "node:events";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -8,6 +9,7 @@ import { describe, it } from "node:test";
 import { recordFor } from "../../engine/scripts/engine-build-id.mjs";
 import {
   classifyOpenPrs,
+  defaultRunAsync,
   discoverBaselines,
   main,
   parseCliArgs,
@@ -455,25 +457,524 @@ describe("release-cut cut-hosts", () => {
     }
   });
 
-  it("enforces Mac-first: Mac failure never invokes Windows GCP build", async () => {
+  it("runs darwin-arm64 and win32-x64 truly in parallel under --platform all (overlap > 0)", async () => {
     const fx = createFixtureRepo({ driftMode: "both" });
     try {
-      const calls = [];
+      const outDir = path.join(fx.tmp, "out-parallel");
+      let inFlight = 0;
+      let maxInFlight = 0;
+      let macStarted = false;
+      let winStarted = false;
+      let releaseBoth;
+      const bothStarted = new Promise((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error("Timed out waiting for concurrent Mac + Win overlap")), 2000);
+        releaseBoth = () => { clearTimeout(timer); resolve(); };
+      });
+      const maybeRelease = () => {
+        if (macStarted && winStarted) releaseBoth();
+      };
+
       const run = makeGitRunner(fx, (cmd, args) => {
-        calls.push([cmd, ...args]);
         if (cmd === "gh" && args[1] === "graphql") return graphqlPrsResponse([]);
         if (cmd === "gh" && args[0] === "api" && args.includes("POST") && args.some((a) => a.includes("/actions/variables"))) return "";
         if (cmd === "gh" && args[0] === "variable") return "";
         const auth = gcloudAuthHandler("operator@example.com")(cmd, args);
         if (auth !== null) return auth;
-        if (cmd === process.execPath && args[0].endsWith("build-mac-host.mjs")) throw new Error("mac compile error");
-        throw new Error(`Should not call: ${cmd} ${args.join(" ")}`);
+        throw new Error(`Unexpected sync run: ${cmd} ${args.join(" ")}`);
+      });
+
+      const runAsync = async (cmd, args) => {
+        if (cmd === "gcloud" && args[0] === "compute" && args[2] === "list") return "";
+        if (cmd === process.execPath && args[0].endsWith("build-mac-host.mjs")) {
+          inFlight++;
+          maxInFlight = Math.max(maxInFlight, inFlight);
+          macStarted = true;
+          maybeRelease();
+          await bothStarted;
+          inFlight--;
+          const manifestOut = args[args.indexOf("--manifest-out") + 1];
+          fs.writeFileSync(manifestOut, JSON.stringify(makeSnippet(fx.repo, fx.headSha, "darwin-arm64", "0.5.14", SHA_MAC_2, TREE_MAC)));
+          return "";
+        }
+        if (cmd === process.execPath && args[0].endsWith("upload-engine-r2.mjs")) return "[]";
+        if (cmd === process.execPath && args[0].endsWith("gcp-win-release.mjs")) {
+          inFlight++;
+          maxInFlight = Math.max(maxInFlight, inFlight);
+          winStarted = true;
+          maybeRelease();
+          await bothStarted;
+          inFlight--;
+          const stageDir = args[args.indexOf("--out-dir") + 1];
+          fs.writeFileSync(path.join(stageDir, "win32-x64.manifest.json"), JSON.stringify(makeSnippet(fx.repo, fx.headSha, "win32-x64", "0.5.14", SHA_WIN_2, TREE_WIN)));
+          return "";
+        }
+        throw new Error(`Unexpected async run: ${cmd} ${args.join(" ")}`);
+      };
+
+      const res = await runCutHosts({ repo: fx.repo, version: "0.5.14", outDir }, {
+        run, runAsync, getFreeBytes: plentyDisk, fetchImpl: head200, env: validEnv, nowSec: () => 1700000500,
+      });
+      assert.equal(res.platform, "all");
+      assert.equal(maxInFlight, 2, "build-mac-host.mjs and gcp-win-release.mjs must overlap concurrently");
+      assert.ok(fs.existsSync(path.join(outDir, "0.5.14-darwin-arm64.manifest.json")));
+      assert.ok(fs.existsSync(path.join(outDir, "0.5.14-win32-x64.manifest.json")));
+    } finally {
+      fx.cleanup();
+    }
+  });
+
+  it("supports --platform darwin-arm64 without gcloud credentials, skips when Mac has 0 drift, and rejects invalid --platform", async () => {
+    const fxBoth = createFixtureRepo({ driftMode: "both" });
+    const fxWinOnly = createFixtureRepo({ driftMode: "win-only" });
+    try {
+      const outDir = path.join(fxBoth.tmp, "out-mac-only");
+      let gcloudCalls = 0;
+      let winCalls = 0;
+      const runNoGcloud = makeGitRunner(fxBoth, (cmd, args) => {
+        if (cmd === "gcloud") {
+          gcloudCalls++;
+          throw new Error("gcloud must not be invoked for --platform darwin-arm64");
+        }
+        if (cmd === "gh" && args[1] === "graphql") return graphqlPrsResponse([]);
+        if (cmd === "gh" && args[0] === "api" && args.includes("POST") && args.some((a) => a.includes("/actions/variables"))) return "";
+        if (cmd === "gh" && args[0] === "variable") return "";
+        if (cmd === process.execPath && args[0].endsWith("build-mac-host.mjs")) {
+          const manifestOut = args[args.indexOf("--manifest-out") + 1];
+          fs.writeFileSync(manifestOut, JSON.stringify(makeSnippet(fxBoth.repo, fxBoth.headSha, "darwin-arm64", "0.5.14", SHA_MAC_2, TREE_MAC)));
+          return "";
+        }
+        if (cmd === process.execPath && args[0].endsWith("upload-engine-r2.mjs")) return "[]";
+        if (cmd === process.execPath && args[0].endsWith("gcp-win-release.mjs")) {
+          winCalls++;
+          throw new Error("gcp-win-release.mjs must not be invoked for --platform darwin-arm64");
+        }
+        throw new Error(`Unexpected: ${cmd} ${args.join(" ")}`);
+      });
+
+      const res = await runCutHosts({ repo: fxBoth.repo, version: "0.5.14", platform: "darwin-arm64", outDir }, {
+        run: runNoGcloud, getFreeBytes: plentyDisk, fetchImpl: head200, env: validEnv, nowSec: () => 1700000501,
+      });
+      assert.equal(res.platform, "darwin-arm64");
+      assert.equal(res.gcloudAccount, null);
+      assert.equal(gcloudCalls, 0);
+      assert.equal(winCalls, 0);
+      assert.ok(fs.existsSync(path.join(outDir, "0.5.14-darwin-arm64.manifest.json")));
+      assert.equal(fs.existsSync(path.join(outDir, "0.5.14-win32-x64.manifest.json")), false);
+
+      // Zero Mac drift -> cleanly skipped without calling gcloud.
+      const runWinOnly = makeGitRunner(fxWinOnly, (cmd, args) => {
+        throw new Error(`Should skip before calling external commands: ${cmd} ${args.join(" ")}`);
+      });
+      const skipRes = await runCutHosts({ repo: fxWinOnly.repo, version: "0.5.14", platform: "darwin-arm64", outDir: path.join(fxWinOnly.tmp, "out") }, {
+        run: runWinOnly, getFreeBytes: plentyDisk, env: validEnv,
+      });
+      assert.equal(skipRes.skipped, true);
+      assert.equal(skipRes.platform, "darwin-arm64");
+
+      // Invalid or explicit empty --platform -> fail closed before any external runner call.
+      let externalCalls = 0;
+      const failIfCalled = () => {
+        externalCalls++;
+        throw new Error("External runner must not be called on invalid --platform");
+      };
+      for (const badArgv of [
+        ["cut-hosts", "--version", "0.5.14", "--platform="],
+        ["cut-hosts", "--version", "0.5.14", "--platform", ""],
+        ["cut-hosts", "--version", "0.5.14", "--platform", "   "],
+        ["cut-hosts", "--version", "0.5.14", "--platform=linux-x64"],
+      ]) {
+        await assert.rejects(() => main(badArgv, { run: failIfCalled }), /Invalid --platform/);
+      }
+      for (const badPlatform of ["", "   ", null, "linux-x64"]) {
+        await assert.rejects(
+          () => runCutHosts({ repo: fxBoth.repo, version: "0.5.14", platform: badPlatform, outDir }, {
+            run: failIfCalled, getFreeBytes: plentyDisk, env: validEnv,
+          }),
+          /Invalid --platform/,
+        );
+      }
+      assert.equal(externalCalls, 0);
+    } finally {
+      fxBoth.cleanup();
+      fxWinOnly.cleanup();
+    }
+  });
+
+  it("enforces Mac-first guardrail on --platform win32-x64 (including SHA-256 verification of promoted Mac objects) and reuses verified Mac manifest once cut", async () => {
+    const fx = createFixtureRepo({ driftMode: "both" });
+    try {
+      const outDir = path.join(fx.tmp, "out-win-decoupled");
+      let gcpCalls = 0;
+      let macBuildCalls = 0;
+      const run = makeGitRunner(fx, (cmd, args) => {
+        if (cmd === "gh" && args[1] === "graphql") return graphqlPrsResponse([]);
+        if (cmd === "gh" && args[0] === "api" && args.includes("POST") && args.some((a) => a.includes("/actions/variables"))) return "";
+        if (cmd === "gh" && args[0] === "variable") return "";
+        const auth = gcloudAuthHandler("operator@example.com")(cmd, args);
+        if (auth !== null) return auth;
+        if (cmd === "gcloud" && args[0] === "compute" && args[2] === "list") return "";
+        if (cmd === process.execPath && args[0].endsWith("build-mac-host.mjs")) {
+          macBuildCalls++;
+          throw new Error("build-mac-host.mjs must not run under --platform win32-x64");
+        }
+        if (cmd === process.execPath && args[0].endsWith("gcp-win-release.mjs")) {
+          gcpCalls++;
+          const stageDir = args[args.indexOf("--out-dir") + 1];
+          const winBytes = Buffer.from("win-host-bytes");
+          const winSnip = makeSnippet(fx.repo, fx.headSha, "win32-x64", "0.5.14", sha256Of(winBytes), TREE_WIN);
+          winSnip.size = winBytes.length;
+          r2Objects.set(`https://engine.zan.bz/${winSnip.url}`, winBytes);
+          fs.writeFileSync(path.join(stageDir, "win32-x64.manifest.json"), JSON.stringify(winSnip));
+          return "";
+        }
+        throw new Error(`Unexpected: ${cmd} ${args.join(" ")}`);
+      });
+
+      const macBytes = Buffer.from("mac-host-tarball-bytes");
+      const macDeltaBytes = Buffer.from("mac-delta-bytes");
+      const macDeltaRel = `0.5.14-m${CHROMIUM_VERSION}/deltas/darwin-arm64-from-0.5.13.zdelta`;
+      const macSnip = makeSnippet(fx.repo, fx.headSha, "darwin-arm64", "0.5.14", sha256Of(macBytes), TREE_MAC);
+      macSnip.size = macBytes.length;
+      macSnip.deltas = [{ url: macDeltaRel, sha256: sha256Of(macDeltaBytes), size: macDeltaBytes.length }];
+      const r2Objects = new Map([
+        [`https://engine.zan.bz/${macSnip.url}`, macBytes],
+        [`https://engine.zan.bz/${macDeltaRel}`, macDeltaBytes],
+      ]);
+
+      // 1. No verified Mac manifest yet + Mac has drift -> fail closed with 0 GCP calls!
+      await assert.rejects(
+        () => runCutHosts({ repo: fx.repo, version: "0.5.14", platform: "win32-x64", outDir }, {
+          run, getFreeBytes: plentyDisk, fetchImpl: mockR2Fetch(r2Objects), env: validEnv, nowSec: () => 1700000502,
+        }),
+        /Refusing --platform win32-x64 GCP cut.*darwin-arm64/,
+      );
+      assert.equal(gcpCalls, 0);
+
+      // 2. Promoted Mac manifest exists, Content-Length matches, but R2 content SHA-256 is corrupted -> fail closed with 0 GCP calls!
+      fs.mkdirSync(outDir, { recursive: true });
+      fs.writeFileSync(path.join(outDir, "0.5.14-darwin-arm64.manifest.json"), JSON.stringify(macSnip, null, 2));
+      const corruptedMainR2 = new Map(r2Objects);
+      corruptedMainR2.set(`https://engine.zan.bz/${macSnip.url}`, Buffer.from("MAC-HOST-TARBALL-BYTES"));
+      await assert.rejects(
+        () => runCutHosts({ repo: fx.repo, version: "0.5.14", platform: "win32-x64", outDir }, {
+          run, getFreeBytes: plentyDisk, fetchImpl: mockR2Fetch(corruptedMainR2), env: validEnv, nowSec: () => 1700000502,
+        }),
+        /SHA-256 mismatch/,
+      );
+      assert.equal(gcpCalls, 0);
+
+      const corruptedDeltaR2 = new Map(r2Objects);
+      corruptedDeltaR2.set(`https://engine.zan.bz/${macDeltaRel}`, Buffer.from("MAC-DELTA-BYTES"));
+      await assert.rejects(
+        () => runCutHosts({ repo: fx.repo, version: "0.5.14", platform: "win32-x64", outDir }, {
+          run, getFreeBytes: plentyDisk, fetchImpl: mockR2Fetch(corruptedDeltaR2), env: validEnv, nowSec: () => 1700000502,
+        }),
+        /SHA-256 mismatch/,
+      );
+      assert.equal(gcpCalls, 0);
+
+      // 3. Once Mac manifest objects pass both HEAD content-length and GET SHA-256 -> Win cuts cleanly without rebuilding Mac.
+      const res = await runCutHosts({ repo: fx.repo, version: "0.5.14", platform: "win32-x64", outDir }, {
+        run, getFreeBytes: plentyDisk, fetchImpl: mockR2Fetch(r2Objects), env: validEnv, nowSec: () => 1700000503,
+      });
+      assert.equal(res.platform, "win32-x64");
+      assert.equal(gcpCalls, 1);
+      assert.equal(macBuildCalls, 0);
+      assert.equal(res.artifacts["darwin-arm64"].reused, true);
+      assert.ok(fs.existsSync(path.join(outDir, "0.5.14-win32-x64.manifest.json")));
+    } finally {
+      fx.cleanup();
+    }
+  });
+
+  it("defaultRunAsync waits for child close after SIGTERM on maxBuffer overflow before rejecting or running --cleanup, and streams tail in captureOutput:false", async () => {
+    const fx = createFixtureRepo({ driftMode: "win-only" });
+    try {
+      const events = [];
+      let childClosed = false;
+      const makeDelayedOverflowSpawn = () => () => {
+        const child = new EventEmitter();
+        child.stdout = new EventEmitter();
+        child.stderr = new EventEmitter();
+        child.kill = (sig) => {
+          events.push(`kill:${sig}`);
+          if (sig === "SIGTERM") {
+            setTimeout(() => {
+              childClosed = true;
+              events.push("child:close");
+              child.emit("close", null, "SIGTERM");
+            }, 60);
+          }
+        };
+        setTimeout(() => {
+          child.stdout.emit("data", Buffer.from("0123456789abcdefghijklmnopqrstuvwxyz"));
+        }, 5);
+        return child;
+      };
+
+      // 1. Direct defaultRunAsync: reject MUST happen strictly after child close.
+      await assert.rejects(
+        () => defaultRunAsync("fake-cmd", [], { maxBuffer: 16, killGraceMs: 500, spawnImpl: makeDelayedOverflowSpawn() }),
+        (err) => {
+          assert.match(err.message, /stdout maxBuffer \(16\) exceeded/);
+          assert.equal(childClosed, true, "defaultRunAsync must not reject before child emits close");
+          events.push("rejected");
+          return true;
+        },
+      );
+      assert.deepEqual(events, ["kill:SIGTERM", "child:close", "rejected"]);
+
+      // 1b. Child emits EPERM error during SIGTERM after maxBuffer overflow -> still wait for close before rejecting and attach err.killError.
+      const epermEvents = [];
+      let epermClosed = false;
+      const epermSpawn = () => {
+        const child = new EventEmitter();
+        child.stdout = new EventEmitter();
+        child.stderr = new EventEmitter();
+        child.kill = (sig) => {
+          epermEvents.push(`kill:${sig}`);
+          if (sig === "SIGTERM") {
+            const eperm = Object.assign(new Error("kill EPERM"), { code: "EPERM" });
+            epermEvents.push("child:error:EPERM");
+            child.emit("error", eperm);
+            setTimeout(() => {
+              epermClosed = true;
+              epermEvents.push("child:close");
+              child.emit("close", 1, null);
+            }, 60);
+          }
+        };
+        setTimeout(() => {
+          child.stdout.emit("data", Buffer.from("0123456789abcdefghijklmnopqrstuvwxyz"));
+        }, 5);
+        return child;
+      };
+      await assert.rejects(
+        () => defaultRunAsync("fake-cmd", [], { maxBuffer: 16, killGraceMs: 500, spawnImpl: epermSpawn }),
+        (err) => {
+          assert.match(err.message, /stdout maxBuffer \(16\) exceeded/);
+          assert.equal(epermClosed, true, "defaultRunAsync must not reject on EPERM error before child emits close");
+          assert.equal(err.killError?.code, "EPERM");
+          epermEvents.push("rejected");
+          return true;
+        },
+      );
+      assert.deepEqual(epermEvents, ["kill:SIGTERM", "child:error:EPERM", "child:close", "rejected"]);
+
+      // 2. captureOutput: false must NOT kill on large output and returns only bounded tail.
+      const tailSpawn = () => {
+        const child = new EventEmitter();
+        child.stdout = new EventEmitter();
+        child.stderr = new EventEmitter();
+        child.kill = () => { throw new Error("captureOutput:false must not kill on output volume"); };
+        setTimeout(() => {
+          child.stdout.emit("data", Buffer.from("a".repeat(120)));
+          child.stdout.emit("data", Buffer.from("TAIL-MARKER"));
+          child.emit("close", 0, null);
+        }, 5);
+        return child;
+      };
+      const tailOut = await defaultRunAsync("fake-build", [], { captureOutput: false, maxBuffer: 16, tailBytes: 16, spawnImpl: tailSpawn });
+      assert.equal(tailOut.length, 16);
+      assert.ok(tailOut.endsWith("TAIL-MARKER"));
+
+      // 3. Integrated with runCutHosts: --cleanup must not start until after gcp-win-release.mjs emits close.
+      const cutEvents = [];
+      let winChildClosed = false;
+      const run = makeGitRunner(fx, (cmd, args) => {
+        if (cmd === "gh" && args[1] === "graphql") return graphqlPrsResponse([]);
+        if (cmd === "gh" && args[0] === "api" && args.includes("POST") && args.some((a) => a.includes("/actions/variables"))) return "";
+        if (cmd === "gh" && args[0] === "variable") return "";
+        const auth = gcloudAuthHandler("operator@example.com")(cmd, args);
+        if (auth !== null) return auth;
+        throw new Error(`Unexpected sync: ${cmd} ${args.join(" ")}`);
+      });
+      const runAsync = (cmd, args, opts) => {
+        if (cmd === "gcloud" && args[0] === "compute" && args[2] === "list") return Promise.resolve("");
+        if (cmd === process.execPath && args[0].endsWith("gcp-win-release.mjs") && args.includes("--cleanup")) {
+          assert.equal(winChildClosed, true, "--cleanup must not execute before original child exited");
+          cutEvents.push("cleanup:start");
+          return Promise.resolve("");
+        }
+        if (cmd === process.execPath && args[0].endsWith("gcp-win-release.mjs")) {
+          return defaultRunAsync(cmd, args, {
+            ...opts,
+            captureOutput: true,
+            maxBuffer: 16,
+            killGraceMs: 500,
+            spawnImpl: () => {
+              const child = new EventEmitter();
+              child.stdout = new EventEmitter();
+              child.stderr = new EventEmitter();
+              child.kill = (sig) => {
+                cutEvents.push(`win:kill:${sig}`);
+                if (sig === "SIGTERM") {
+                  setTimeout(() => {
+                    winChildClosed = true;
+                    cutEvents.push("win:close");
+                    child.emit("close", null, "SIGTERM");
+                  }, 60);
+                }
+              };
+              setTimeout(() => child.stdout.emit("data", Buffer.from("0123456789abcdefghijklmnopqrstuvwxyz")), 5);
+              return child;
+            },
+          });
+        }
+        throw new Error(`Unexpected async: ${cmd} ${args.join(" ")}`);
+      };
+      const manifestMacUrl = `https://engine.zan.bz/0.5.13-m${CHROMIUM_VERSION}/zan-engine-0.5.13-m${CHROMIUM_VERSION}-darwin-arm64.tar.gz`;
+      await assert.rejects(
+        () => runCutHosts({ repo: fx.repo, version: "0.5.14", outDir: path.join(fx.tmp, "out-close-order") }, {
+          run,
+          runAsync,
+          getFreeBytes: plentyDisk,
+          env: validEnv,
+          nowSec: () => 1700000509,
+          fetchImpl: async (url) => {
+            if (url === manifestMacUrl) {
+              return { status: 200, headers: { get: (k) => (k.toLowerCase() === "content-length" ? "1000" : null) }, body: { cancel: async () => {} } };
+            }
+            return { status: 404, body: { cancel: async () => {} } };
+          },
+        }),
+        /stdout maxBuffer \(16\) exceeded/,
+      );
+      assert.deepEqual(cutEvents, ["win:kill:SIGTERM", "win:close", "cleanup:start"]);
+    } finally {
+      fx.cleanup();
+    }
+  });
+
+  it("preserves succeeded Mac or Win manifest on partial parallel failure (fresh Win build and reused promoted Win), and retains both errors when both fail", async () => {
+    const fx = createFixtureRepo({ driftMode: "both" });
+    try {
+      const outDir = path.join(fx.tmp, "out-partial");
+      let cleanupCalled = false;
+      const runPartial = makeGitRunner(fx, (cmd, args) => {
+        if (cmd === "gh" && args[1] === "graphql") return graphqlPrsResponse([]);
+        if (cmd === "gh" && args[0] === "api" && args.includes("POST") && args.some((a) => a.includes("/actions/variables"))) return "";
+        if (cmd === "gh" && args[0] === "variable") return "";
+        const auth = gcloudAuthHandler("operator@example.com")(cmd, args);
+        if (auth !== null) return auth;
+        if (cmd === "gcloud" && args[0] === "compute" && args[2] === "list") return "";
+        if (cmd === process.execPath && args[0].endsWith("build-mac-host.mjs")) {
+          const manifestOut = args[args.indexOf("--manifest-out") + 1];
+          fs.writeFileSync(manifestOut, JSON.stringify(makeSnippet(fx.repo, fx.headSha, "darwin-arm64", "0.5.14", SHA_MAC_2, TREE_MAC)));
+          return "";
+        }
+        if (cmd === process.execPath && args[0].endsWith("upload-engine-r2.mjs")) return "[]";
+        if (cmd === process.execPath && args[0].endsWith("gcp-win-release.mjs")) {
+          if (args.includes("--cleanup")) {
+            cleanupCalled = true;
+            return "";
+          }
+          throw new Error("spot vm preempted");
+        }
+        throw new Error(`Unexpected: ${cmd} ${args.join(" ")}`);
+      });
+
+      let partialErr = null;
+      try {
+        await runCutHosts({ repo: fx.repo, version: "0.5.14", outDir }, {
+          run: runPartial, getFreeBytes: plentyDisk, fetchImpl: head200, env: validEnv, nowSec: () => 1700000504,
+        });
+      } catch (err) {
+        partialErr = err;
+      }
+      assert.ok(partialErr);
+      assert.match(partialErr.message, /darwin-arm64: succeeded and preserved/);
+      assert.match(partialErr.message, /win32-x64: failed/);
+      assert.match(partialErr.message, /spot vm preempted/);
+      assert.equal(cleanupCalled, true);
+      assert.equal(partialErr.cleanupAudit.clean, true);
+      assert.ok(fs.existsSync(path.join(outDir, "0.5.14-darwin-arm64.manifest.json")), "Mac manifest must be preserved on disk");
+      assert.equal(fs.existsSync(path.join(outDir, "0.5.14-win32-x64.manifest.json")), false);
+
+      // Mac fails + fresh Win build succeeds -> Win manifest preserved & post-build GCP audit ran.
+      const outDirMacFailWinFresh = path.join(fx.tmp, "out-mac-fail-win-fresh");
+      let winAuditCalls = 0;
+      const runMacFailWinFresh = makeGitRunner(fx, (cmd, args) => {
+        if (cmd === "gh" && args[1] === "graphql") return graphqlPrsResponse([]);
+        if (cmd === "gh" && args[0] === "api" && args.includes("POST") && args.some((a) => a.includes("/actions/variables"))) return "";
+        if (cmd === "gh" && args[0] === "variable") return "";
+        const auth = gcloudAuthHandler("operator@example.com")(cmd, args);
+        if (auth !== null) return auth;
+        if (cmd === "gcloud" && args[0] === "compute" && args[2] === "list") {
+          winAuditCalls++;
+          return "";
+        }
+        if (cmd === process.execPath && args[0].endsWith("build-mac-host.mjs")) throw new Error("mac build broke");
+        if (cmd === process.execPath && args[0].endsWith("gcp-win-release.mjs")) {
+          const stageDir = args[args.indexOf("--out-dir") + 1];
+          fs.writeFileSync(path.join(stageDir, "win32-x64.manifest.json"), JSON.stringify(makeSnippet(fx.repo, fx.headSha, "win32-x64", "0.5.14", SHA_WIN_2, TREE_WIN)));
+          return "";
+        }
+        throw new Error(`Unexpected: ${cmd} ${args.join(" ")}`);
       });
       await assert.rejects(
-        () => runCutHosts({ repo: fx.repo, version: "0.5.14", outDir: path.join(fx.tmp, "out") }, { run, getFreeBytes: plentyDisk, fetchImpl: head200, env: validEnv }),
-        /mac compile error/,
+        () => runCutHosts({ repo: fx.repo, version: "0.5.14", outDir: outDirMacFailWinFresh }, {
+          run: runMacFailWinFresh, getFreeBytes: plentyDisk, fetchImpl: head200, env: validEnv, nowSec: () => 1700000506,
+        }),
+        /darwin-arm64: failed; win32-x64: succeeded and preserved[\s\S]*mac build broke/,
       );
-      assert.equal(calls.some((c) => c.some((a) => String(a).includes("gcp-win-release.mjs"))), false);
+      assert.equal(winAuditCalls, 3, "fresh Win build must run instances/disks/routers zero-resource audit");
+      assert.ok(fs.existsSync(path.join(outDirMacFailWinFresh, "0.5.14-win32-x64.manifest.json")));
+      assert.equal(fs.existsSync(path.join(outDirMacFailWinFresh, "0.5.14-darwin-arm64.manifest.json")), false);
+
+      // Mac fails + Win reuses already-promoted manifest -> 0 gcp-win-release.mjs calls, Win manifest preserved.
+      const outDirMacFailWinReuse = path.join(fx.tmp, "out-mac-fail-win-reuse");
+      fs.mkdirSync(outDirMacFailWinReuse, { recursive: true });
+      const winReuseBytes = Buffer.from("win-reused-zip-bytes");
+      const winReuseSnip = makeSnippet(fx.repo, fx.headSha, "win32-x64", "0.5.14", sha256Of(winReuseBytes), TREE_WIN);
+      winReuseSnip.size = winReuseBytes.length;
+      fs.writeFileSync(path.join(outDirMacFailWinReuse, "0.5.14-win32-x64.manifest.json"), JSON.stringify(winReuseSnip, null, 2));
+      const winReuseR2 = new Map([[`https://engine.zan.bz/${winReuseSnip.url}`, winReuseBytes]]);
+      let gcpCallsOnReuse = 0;
+      const runMacFailWinReuse = makeGitRunner(fx, (cmd, args) => {
+        if (cmd === "gh" && args[1] === "graphql") return graphqlPrsResponse([]);
+        if (cmd === "gh" && args[0] === "api" && args.includes("POST") && args.some((a) => a.includes("/actions/variables"))) return "";
+        if (cmd === "gh" && args[0] === "variable") return "";
+        const auth = gcloudAuthHandler("operator@example.com")(cmd, args);
+        if (auth !== null) return auth;
+        if (cmd === process.execPath && args[0].endsWith("build-mac-host.mjs")) throw new Error("mac compile failed");
+        if (cmd === process.execPath && args[0].endsWith("gcp-win-release.mjs")) {
+          gcpCallsOnReuse++;
+          throw new Error("should not spawn GCP when reusing promoted Win manifest");
+        }
+        throw new Error(`Unexpected: ${cmd} ${args.join(" ")}`);
+      });
+      await assert.rejects(
+        () => runCutHosts({ repo: fx.repo, version: "0.5.14", outDir: outDirMacFailWinReuse }, {
+          run: runMacFailWinReuse, getFreeBytes: plentyDisk, fetchImpl: mockR2Fetch(winReuseR2), env: validEnv, nowSec: () => 1700000507,
+        }),
+        /darwin-arm64: failed; win32-x64: succeeded and preserved[\s\S]*mac compile failed/,
+      );
+      assert.equal(gcpCallsOnReuse, 0);
+      assert.ok(fs.existsSync(path.join(outDirMacFailWinReuse, "0.5.14-win32-x64.manifest.json")));
+
+      // Dual failure preserves both Mac and Win error messages.
+      const outDirDual = path.join(fx.tmp, "out-dual-fail");
+      const runDualFail = makeGitRunner(fx, (cmd, args) => {
+        if (cmd === "gh" && args[1] === "graphql") return graphqlPrsResponse([]);
+        if (cmd === "gh" && args[0] === "api" && args.includes("POST") && args.some((a) => a.includes("/actions/variables"))) return "";
+        if (cmd === "gh" && args[0] === "variable") return "";
+        const auth = gcloudAuthHandler("operator@example.com")(cmd, args);
+        if (auth !== null) return auth;
+        if (cmd === "gcloud" && args[0] === "compute" && args[2] === "list") return "";
+        if (cmd === process.execPath && args[0].endsWith("build-mac-host.mjs")) throw new Error("mac compile error");
+        if (cmd === process.execPath && args[0].endsWith("gcp-win-release.mjs")) {
+          if (args.includes("--cleanup")) return "";
+          throw new Error("win gcp error");
+        }
+        throw new Error(`Unexpected: ${cmd} ${args.join(" ")}`);
+      });
+      await assert.rejects(
+        () => runCutHosts({ repo: fx.repo, version: "0.5.14", outDir: outDirDual }, {
+          run: runDualFail, getFreeBytes: plentyDisk, fetchImpl: head200, env: validEnv, nowSec: () => 1700000505,
+        }),
+        /mac compile error[\s\S]*win gcp error/,
+      );
     } finally {
       fx.cleanup();
     }
@@ -484,8 +985,11 @@ describe("release-cut cut-hosts", () => {
     try {
       const outDir = path.join(fx.tmp, "out");
       fs.mkdirSync(outDir, { recursive: true });
-      const macSnip = makeSnippet(fx.repo, fx.headSha, "darwin-arm64", "0.5.14", SHA_MAC_2, TREE_MAC);
+      const macBytes = Buffer.from("verified-mac-tarball");
+      const macSnip = makeSnippet(fx.repo, fx.headSha, "darwin-arm64", "0.5.14", sha256Of(macBytes), TREE_MAC);
+      macSnip.size = macBytes.length;
       fs.writeFileSync(path.join(outDir, "0.5.14-darwin-arm64.manifest.json"), JSON.stringify(macSnip, null, 2));
+      const r2Objects = new Map([[`https://engine.zan.bz/${macSnip.url}`, macBytes]]);
 
       const calls = [];
       const run = makeGitRunner(fx, (cmd, args) => {
@@ -506,7 +1010,7 @@ describe("release-cut cut-hosts", () => {
       let caught = null;
       try {
         await runCutHosts({ repo: fx.repo, version: "0.5.14", outDir }, {
-          run, getFreeBytes: plentyDisk, fetchImpl: head200, env: validEnv, nowSec: () => 1700000000,
+          run, getFreeBytes: plentyDisk, fetchImpl: mockR2Fetch(r2Objects), env: validEnv, nowSec: () => 1700000000,
         });
       } catch (err) {
         caught = err;
@@ -725,7 +1229,7 @@ describe("release-cut cut-hosts", () => {
       const badR2 = new Map(r2Objects);
       badR2.set(`https://engine.zan.bz/${macSnip.url}`, Buffer.from("MAC-HOST-TARBALL-BYTES"));
       await assert.rejects(
-        () => runCutHosts({ repo: fx.repo, version: "0.5.14", outDir }, {
+        () => runCutHosts({ repo: fx.repo, version: "0.5.14", platform: "darwin-arm64", outDir }, {
           run, getFreeBytes: plentyDisk, env: validEnv, fetchImpl: mockR2Fetch(badR2),
         }),
         /SHA-256 mismatch/,
@@ -1152,7 +1656,7 @@ describe("release-cut cut-hosts", () => {
         });
 
         await assert.rejects(
-          () => runCutHosts({ repo: fx.repo, version: "0.5.14", outDir }, {
+          () => runCutHosts({ repo: fx.repo, version: "0.5.14", platform: "darwin-arm64", outDir }, {
             run: runBadCl,
             getFreeBytes: plentyDisk,
             env: wranglerEnv,
