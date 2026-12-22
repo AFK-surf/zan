@@ -10,7 +10,8 @@ let CTX_FOOT_GAP : Double = 6.0
 /// Mount the menu in the caller's surface. The anchor is in DIP relative to
 /// the available area's origin. An empty kind hides the surface. Only Escape
 /// requests focus restoration; the caller owns the originating node or surface. `own_window`: the surface is the
-/// menu's own transparent window (the host's popup), nothing of the sidebar under the card.
+/// menu's own transparent window (the host's popup), nothing of the sidebar under the card. `held_by`: the card is
+/// laid out but not yet revealed (the host's popup may take the menu over before a frame of this one is seen).
 pub fn build_context_menu_surface(
   root : view::View,
   store : SidebarStore,
@@ -30,6 +31,7 @@ pub fn build_context_menu_surface(
   action_store~ : () -> SidebarStore = fn() { store },
   popup_state~ : Option[() -> Option[PopupMenuState]] = None,
   update_popup_bounds~ : Option[(PopupRect) -> Unit] = None,
+  held_by~ : () -> Bool = fn() { false },
 ) -> Unit {
   let is_open = fn() -> Bool { kind_by() != "" }
   // (what the card shows and where it hangs are the menu's last one's while it leaves: it folds away whole, in place)
@@ -171,7 +173,7 @@ pub fn build_context_menu_surface(
             let x = ax.min(w - menu_w - 8.0).max(8.0)
             let y = ay.min(h - card_h() - 8.0).max(8.0)
             shell_ui::shell_menu_pivot(ax, ay, x, y, menu_w, card_h())
-          }, ready_by=fn() { card_h() > 0.0 }) }
+          }, ready_by=fn() { card_h() > 0.0 && !held_by() }) }
 
           if measured is Some(report) {
             card.reacts(fn() { (kind_by(), target_id_by(), card.laid_size_told()) }, fn(state) {

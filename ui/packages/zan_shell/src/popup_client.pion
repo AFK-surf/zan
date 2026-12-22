@@ -27,6 +27,7 @@ pub struct PopupClient {
   epoch : signals::Ref[Int]
   opening : signals::Ref[Option[PopupAttempt]]
   pending : signals::Signal[Bool]
+  overdue : signals::Signal[Bool]
   closing : signals::Ref[Option[PopupAttempt]]
   deleted_opener : signals::Ref[Option[PopupAttempt]]
   focused : signals::Ref[Option[(PopupAttempt, view::NodeId)]]
@@ -37,7 +38,7 @@ pub struct PopupClient {
 }
 
 fn PopupClient::new() -> PopupClient {
-  PopupClient::{epoch:signals::ref_new(0), opening:signals::ref_new(None), pending:signals::signal(false),
+  PopupClient::{epoch:signals::ref_new(0), opening:signals::ref_new(None), pending:signals::signal(false), overdue:signals::signal(false),
     closing:signals::ref_new(None), deleted_opener:signals::ref_new(None), focused:signals::ref_new(None),
     presented:signals::signal(false), surface:signals::signal(None), sent_bounds:signals::ref_new(None),
     app_menu_escape:signals::ref_new(None)}
@@ -84,6 +85,17 @@ fn sj_host_caps(j : SnapJson) -> (Bool, Bool, Bool, Bool, Bool, Bool, Bool, Bool
   (popup, batch, batch2, webview_split_drag, update_space, site_info_v2, private_window, dismiss, push, reorder, app_menu_v2, boost_floating_v1, welcome_overlay_v1)
 }
 
+///| How long the sidebar's own card waits unpainted for the host's popup to take the menu over (a few frames when all
+///| is well) before it shows itself: a host that never answers still leaves a menu on screen.
+let POPUP_HOLD_MS : Double = 240.0
+
+///| Whether the sidebar's own card stays unpainted: the host's popup was asked for this menu and has not yet shown it,
+///| refused it, or outlived `POPUP_HOLD_MS`. The card is laid out meanwhile (the popup is sized from it) but drawn
+///| nowhere: it sits clamped inside the sidebar, the popup at the pointer, and both seen in turn read as a jump.
+fn SidebarStore::popup_holds_menu(self : SidebarStore) -> Bool {
+  self.popup.pending.get() && !self.popup.overdue.get()
+}
+
 fn popup_id(epoch : Int) -> String { "sidebar-" + epoch.to_string() }
 
 fn SidebarStore::select_context_menu(self : SidebarStore, kind : String, target : String) -> Unit {
@@ -119,6 +131,11 @@ fn SidebarStore::begin_popup(self : SidebarStore, kind : String, target : String
     shell_ui::sidebar_menu_refocus(button, if kind == "tabs" { "tab" } else { kind }, refocus_id)
   }
   self.popup.epoch.v += 1
+  let epoch = self.popup.epoch.v
+  self.popup.overdue.set(false)
+  ui::after(root, POPUP_HOLD_MS, fn() {
+    if self.popup.opening.v is Some(req) && req.epoch == epoch { self.popup.overdue.set(true) }
+  }) |> ignore
   self.popup.set_opening(Some(PopupAttempt::{
     id:popup_id(self.popup.epoch.v), epoch:self.popup.epoch.v, root, asked_geometry:false, window:snap.window_id, profile:snap.active_profile_id,
     kind, target, anchor, keyboard, area:None, card_height:0, submitted:false, generation:0,
