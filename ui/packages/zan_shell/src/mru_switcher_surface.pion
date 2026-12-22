@@ -1,0 +1,52 @@
+// What blurs the page under the recent-tabs switcher (shell_ui's mru_switcher.pion). It stands in the overlay's window,
+// whose canvas is clear, so the blur is the system's, laid by the host under the tray's own rounded rect while it is up:
+// macOS's glass, asked for by message (`overlayGlassRegion`; the host lets go of it too as it hides the overlay), and
+// Windows's acrylic (hostapi::set_window_backdrop_rect). Where the host refuses (software rendering, transparency effects
+// off, a remote session) or does not know the message, the tray is solid.
+
+import "shell_ui"
+import "signals"
+import "ui"
+import "view"
+
+/// `seq`: the overlay's opening it is for, as the host said it; the host turns down one for any other opening.
+fn zan_glass_region_json(seq : Int, at : (Double, Double, Double, Double), dark : Bool) -> String {
+  let n = fn(v : Double) -> String { v.round().to_int().to_string() }
+  "{\"seq\":\{seq},\"x\":" + n(at.0) + ",\"y\":" + n(at.1) + ",\"w\":" + n(at.2) + ",\"h\":" + n(at.3) + ",\"r\":" + n(shell_ui::MRU_SWITCHER_RADIUS) + ",\"dark\":\{dark},\"a\":100}"
+}
+
+/// The tray's material, and what to do with the tray as it is made. `in_canvas`: the page is drawn in the same canvas
+/// under it (an offscreen picture), so Liquid Glass painted there has a page to bend.
+fn zan_mru_switcher_surface(
+  store : SidebarStore,
+  dark : () -> Bool,
+  in_canvas : Bool,
+) -> (() -> shell_ui::MruSwitcherMaterial, (view::View, () -> (Double, Double, Double, Double)) -> Unit) {
+  if in_canvas {
+    return (fn() { shell_ui::MruSwitcherMaterial::Painted }, fn(_, _) { () })
+  }
+  match ui::platform() {
+    1 => (fn() { if store.mru_glass_backed.get() { shell_ui::MruSwitcherMaterial::SystemGlass } else { shell_ui::MruSwitcherMaterial::Solid } }, fn(tray, at) {
+      // (the opening this tray last had glass laid for: what it lets go of, never what has since come up in its place)
+      let laid_for = signals::ref_new(0)
+      let ask = fn(seq : Int, region : String) -> Unit {
+        store.mru_glass_asking.v = seq
+        (store.invoke)("overlayGlassRegion", region)
+        store.mru_glass_asking.v = 0
+      }
+      tray.reacts(fn() { (store.overlay_seq.get(), at(), dark()) }, fn(now : (Int, (Double, Double, Double, Double), Bool)) {
+        laid_for.v = now.0
+        ask(now.0, zan_glass_region_json(now.0, now.1, now.2))
+      }, at_start=true)
+      tray.owns(fn() { if laid_for.v > 0 { ask(0, zan_glass_region_json(laid_for.v, (0.0, 0.0, 0.0, 0.0), false)) } }) |> ignore
+    })
+    3 => {
+      let backed = signals::signal(false)
+      (fn() { if backed.get() { shell_ui::MruSwitcherMaterial::Acrylic } else { shell_ui::MruSwitcherMaterial::Solid } }, fn(tray, _) {
+        backed.set(false)
+        zan_menu_follow_backdrop(tray, backed, fn() { store.overlay_open.get() }, fn() { store.overlay_seq.get().to_string() }, radius=shell_ui::MRU_SWITCHER_RADIUS, unfolds=false)
+      })
+    }
+    _ => (fn() { shell_ui::MruSwitcherMaterial::Solid }, fn(_, _) { () })
+  }
+}

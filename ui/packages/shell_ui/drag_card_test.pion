@@ -1,3 +1,4 @@
+import "codec"
 import "lg"
 import "signals"
 import "ui"
@@ -122,12 +123,15 @@ test "Drag card: neutral ink that reads on its plate, never hint words" {
 // A 24 x 16 JPEG (an orange bar over a pale page), as the host sends a page's still.
 let STILL_JPEG_B64 : String = "/9j/4AAQSkZJRgABAgAAAQABAAD//gAPTGF2YzYzLjEuMTAyAP/bAEMACBAQExATFhYWFhYWGhgaGxsbGhoaGhsbGx0dHSIiIh0dHRsbHR0gICIiJSYlIyMiIyYmKCgoMDAuLjg4OkVFU//EAFsAAQEBAAAAAAAAAAAAAAAAAAAGBwEBAQAAAAAAAAAAAAAAAAAAAAUQAAIDAQEAAAAAAAAAAAAAAAADAhXSUpERAAEEAwEAAAAAAAAAAAAAAACiAhQEUtLRU//AABEIABAAGAMBIgACEQADEQD/2gAMAwEAAhEDEQA/ANIqkdN9jkVSOm+xyUwJ8Kvgp3SlOs+iW6kzVI6b7HIqkdN9jkpgIVfBTuidZ9Et1P/Z"
 
-fn still_url() -> String {
-  DRAG_CARD_THUMB_PREFIX + STILL_JPEG_B64
+// That JPEG with its header (the 4 bytes from 204 on, 272 characters in) saying `w` x `h`, as the still of a page that size.
+fn still_url(w : Int, h : Int) -> String {
+  let said = Bytes::new(6)
+  for i in 0..<6 { said[i] = [h >> 8, h & 0xFF, w >> 8, w & 0xFF, 3, 1][i].to_byte() }
+  DRAG_CARD_THUMB_PREFIX + STILL_JPEG_B64.slice(0, 272) + codec::base64(said) + STILL_JPEG_B64.slice(280, STILL_JPEG_B64.length())
 }
 
 fn with_still(s : DragCardState, w : Int, h : Int) -> DragCardState {
-  { ..s, thumbnail_url: still_url(), thumbnail_w: w, thumbnail_h: h }
+  { ..s, thumbnail_url: still_url(w, h), thumbnail_w: w, thumbnail_h: h }
 }
 
 // The still as drawn (x, y, w, h, fill): the matte under it, the one filled rect the plate's inset leaves.
@@ -169,11 +173,12 @@ fn still_key_ready() -> Bool {
 }
 
 test "Drag card still: only a JPEG data URL of a size the host sends is taken, anything else is no still" {
-  let url = still_url()
+  let url = still_url(420, 280)
   match drag_card_thumbnail_bytes(url, 420, 280) {
     Some(b) => if b.length() != 282 || b[0] != 0xFF.to_byte() || b[1] != 0xD8.to_byte() { panic("the JPEG's own bytes") }
     None => panic("a JPEG data URL of 420 x 280 is a still")
   }
+  if drag_card_thumbnail_bytes(DRAG_CARD_THUMB_PREFIX + STILL_JPEG_B64, 24, 16) is None { panic("a small one is a still") }
   let none = fn(u : String, w : Int, h : Int, why : String) {
     if drag_card_thumbnail_bytes(u, w, h) is Some(_) {
       panic("no still: " + why)
@@ -182,8 +187,11 @@ test "Drag card still: only a JPEG data URL of a size the host sends is taken, a
   none("", 0, 0, "none sent")
   none(url, 0, 0, "no size")
   none(url, 420, 0, "no height")
-  none(url, 421, 280, "wider than the host sends")
-  none(url, 420, 281, "taller than the host sends")
+  none(still_url(421, 280), 421, 280, "wider than the host sends")
+  none(still_url(420, 281), 420, 281, "taller than the host sends")
+  none(still_url(4096, 4096), 420, 280, "a picture far larger than it is said to be")
+  none(url, 210, 140, "a picture of another size than it is said to be")
+  none(DRAG_CARD_THUMB_PREFIX + "/9j/4AAQ", 420, 280, "a JPEG cut off before its size")
   none(url, -3, 120, "a negative size")
   none(DRAG_CARD_THUMB_PREFIX, 200, 120, "a prefix with nothing after it")
   none("data:image/png;base64," + STILL_JPEG_B64, 200, 120, "not the host's JPEG")

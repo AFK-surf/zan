@@ -1,0 +1,375 @@
+///| The recent-tabs switcher Ctrl+Tab brings up (Arc 1.170's): one tray of glass in the middle of the window with up to
+///| five of the window's tabs side by side, most recent first, each a still of its page over its icon and title, the
+///| chosen one raised in the glass. The cards are of one size in every window; a narrow one shows those round the chosen
+///| one that fit. It stands and goes within one frame, its stills there from the first: held for the
+///| time of a keystroke, anything eased would only be seen late.
+///|
+///| The host keeps the order and the choice. A press on a card, or Return, goes to that tab; the arrows and Ctrl+Tab move
+///| the choice; Escape or a press outside calls it off. The pointer resting on a card only shows a quiet wash and never
+///| moves the choice: the panel comes up under wherever the pointer happens to be, and letting go of Ctrl must go to
+///| the tab the keys chose.
+
+import "dmath"
+import "headless"
+import "lg"
+import "paint"
+import "signals"
+import "ui"
+import "view"
+
+///| The most tabs it shows; any more the host sends are left out.
+pub let MRU_SWITCHER_MAX : Int = 5
+///| A card, of one size in every window as Arc's are: its still 148 x 98 (3:2), 4pt in, the icon and title under it.
+pub let MRU_SWITCHER_CARD_W : Double = 156.0
+pub let MRU_SWITCHER_THUMB_W : Double = 148.0
+pub let MRU_SWITCHER_THUMB_H : Double = 98.0
+///| One set of corners, each concentric with the one round it: the tray's 20, the cards' 8 in from it, the stills' 4 in
+///| from theirs.
+pub let MRU_SWITCHER_RADIUS : Double = 20.0
+let MRU_SWITCHER_PAD : Double = SP_8
+pub let MRU_SWITCHER_CARD_RADIUS : Double = MRU_SWITCHER_RADIUS - MRU_SWITCHER_PAD
+let MRU_SWITCHER_INSET : Double = SP_4
+let MRU_SWITCHER_TITLE_H : Double = SP_20
+pub let MRU_SWITCHER_PANEL_H : Double = 154.0
+///| The site's icon where there is no still.
+pub let MRU_SWITCHER_PLAIN_ICON : Double = SP_24
+
+///| What the tray is made of. The overlay's window is clear, so glass painted in it has no page to blur: what blurs the
+///| page there is the system's, laid by the host under the window, the tray a wash over it.
+#derive(Eq)
+pub enum MruSwitcherMaterial {
+  ///| Nothing behind it to blur (the system gives none): a solid tray.
+  Solid
+  ///| Over the system's glass (macOS).
+  SystemGlass
+  ///| Over the system's acrylic (Windows).
+  Acrylic
+  ///| The page drawn in the same canvas under it: Liquid Glass of `lg`'s, bending that page itself.
+  Painted
+}
+
+///| The tray's wash over what blurs the page. Only as clear as keeps every word on it, on the chosen card too, at 4.5:1
+///| over any page, one not blurred at all included.
+pub fn mru_switcher_wash(material : MruSwitcherMaterial, dark : Bool) -> Int64 {
+  match material {
+    MruSwitcherMaterial::Solid => if dark { 0x242426FFL } else { 0xF2F2F5FFL }
+    MruSwitcherMaterial::SystemGlass => if dark { 0x1C1C1EC2L } else { 0xF2F2F5A8L }
+    MruSwitcherMaterial::Acrylic => if dark { 0x1C1C1EC7L } else { 0xF2F2F5C7L }
+    // (over the glass's own half tint: the two together as clear as the wash over the system's)
+    MruSwitcherMaterial::Painted => if dark { 0x1C1C1E80L } else { 0xF2F2F56BL }
+  }
+}
+
+///| The chosen card's face: the glass raised to the light, in no color.
+pub fn mru_switcher_chosen(dark : Bool) -> Int64 {
+  if dark { 0xFFFFFF2BL } else { 0xFFFFFFD9L }
+}
+
+///| A title's ink: the chosen one's the strongest there is, the others' a step quieter (the weight the same, so nothing
+///| moves as the choice does).
+pub fn mru_switcher_ink(dark : Bool, chosen : Bool) -> Int64 {
+  if dark { if chosen { 0xFFFFFFFFL } else { 0xDEDEE2FFL } }
+  else if chosen { 0x111113FFL } else { 0x323235FFL }
+}
+
+///| One tab of the switcher.
+#derive(Eq)
+pub struct MruSwitcherItem {
+  pub tab_id : Int
+  ///| What its card says (never empty: the model names a page without a title as its row does).
+  pub title : String
+  pub url : String
+  ///| The site its icon is kept under ("" the page's own, by `url`).
+  pub favicon_key : String
+  ///| The page's still (`data:image/jpeg;base64,...`, "" none) and its size in px, as `drag_card_thumbnail_bytes` takes.
+  pub thumbnail_url : String
+  pub thumbnail_w : Int
+  pub thumbnail_h : Int
+}
+
+#derive(Eq)
+pub struct MruSwitcherState {
+  pub selected : Int
+  pub items : Array[MruSwitcherItem]
+}
+
+pub fn MruSwitcherState::empty() -> MruSwitcherState {
+  MruSwitcherState::{ selected: 0, items: [] }
+}
+
+///| The state for what the host sent: no more than MRU_SWITCHER_MAX tabs, the choice one of them.
+pub fn MruSwitcherState::of(selected : Int, items : Array[MruSwitcherItem]) -> MruSwitcherState {
+  let kept : Array[MruSwitcherItem] = []
+  for t in items { if kept.length() < MRU_SWITCHER_MAX { kept.push(t) } }
+  let last = kept.length() - 1
+  MruSwitcherState::{ selected: if selected < 0 || last < 0 { 0 } else if selected > last { last } else { selected }, items: kept }
+}
+
+///| How many of `n` cards stand side by side in a window `window_w` wide, 24pt kept either side: a narrow one shows
+///| fewer, never smaller ones.
+pub fn mru_switcher_visible(n : Int, window_w : Double) -> Int {
+  if window_w <= SP_0 { return n }
+  let fit = ((window_w - 2.0 * SP_24 - 2.0 * MRU_SWITCHER_PAD + SP_8) / (MRU_SWITCHER_CARD_W + SP_8)).floor().to_int()
+  if fit < 1 { 1 } else if fit > n { n } else { fit }
+}
+
+///| The first of the `visible` cards shown of `n`: the chosen one in their middle, as near as the ends let it be.
+pub fn mru_switcher_first(n : Int, visible : Int, selected : Int) -> Int {
+  let first = selected - visible / 2
+  if visible >= n || first < 0 { 0 } else if first > n - visible { n - visible } else { first }
+}
+
+pub fn mru_switcher_panel_w(visible : Int) -> Double {
+  2.0 * MRU_SWITCHER_PAD + visible.to_double() * (MRU_SWITCHER_CARD_W + SP_8) - SP_8
+}
+
+///| Where the tray stands in the window: its middle, on whole points (what the system lays under it is told in those).
+pub fn mru_switcher_place(panel_w : Double, window_w : Double, window_h : Double) -> (Double, Double) {
+  (((window_w - panel_w) / 2.0).ceil(), ((window_h - MRU_SWITCHER_PANEL_H) / 2.0).ceil())
+}
+
+pub struct MruSwitcherProps {
+  pub model : ShellModel
+  pub open : () -> Bool
+  pub state : () -> MruSwitcherState
+  ///| The window's favicon cache scope.
+  pub icon_scope : () -> String
+  pub material : () -> MruSwitcherMaterial
+  ///| The tray as it is made, and where it stands in the window (x, y, w, h): for what lays the system's glass under it.
+  pub on_panel : (view::View, () -> (Double, Double, Double, Double)) -> Unit
+  ///| A tab gone to, by its id.
+  pub on_commit : (Int) -> Unit
+  ///| The choice moved, to a place in the state's `items`.
+  pub on_select : (Int) -> Unit
+  pub on_cancel : () -> Unit
+}
+
+///| Mounts the switcher over all of `root`'s window, there while `open` says and there is a tab to show.
+pub fn build_mru_switcher(root : view::View, props : MruSwitcherProps) -> Unit {
+  let count = fn() -> Int { (props.state)().items.length() }
+  // (gone within the frame that closes it, so nothing of it takes a press after)
+  root.show(fn() { (props.open)() && count() > 0 }, at_once=true, fn(layer : view::View) -> Unit {
+    layer.over_at((Some(SP_0), Some(SP_0), Some(SP_0), Some(SP_0))).center() |> ignore
+    lg::provide_dark_by(layer, fn() { Some((props.model.dark)()) })
+    // (a signal of its own: a choice moved or a still come in wakes nothing that lays out)
+    let shown = signals::signal(signals::untracked(count))
+    layer.reacts(count, fn(n : Int) -> Unit { shown.set(n) }, at_start=false)
+    let visible = signals::computed(fn(_prev) -> Int { mru_switcher_visible(shown.get(), layer.window_w()) })
+    let first = signals::computed(fn(_prev) -> Int { mru_switcher_first(shown.get(), visible.get(), (props.state)().selected) })
+    let panel_w = fn() -> Double { mru_switcher_panel_w(visible.get()) }
+    // (a point more on the left or at the top where the middle would fall between two: mru_switcher_place)
+    layer.padding(view::Live::By(fn() { ((layer.window_w() - panel_w()) % 2.0, (layer.window_h() - MRU_SWITCHER_PANEL_H) % 2.0, SP_0, SP_0) })) |> ignore
+    let _ = headless::dialog(layer, fn() { "Recent Tabs" }, props.open, props.on_cancel, fn(dlg : view::View, _d : headless::Dialog) -> Unit {
+      dlg.box(fn(panel : view::View) -> Unit {
+        // (the least there is between the tray and the window's edges)
+        mru_switcher_tray(panel, props, fn() { dmath::min(layer.window_w() - panel_w(), layer.window_h() - MRU_SWITCHER_PANEL_H) / 2.0 })
+        // (the panel's own: the dialog keeps the one of its node)
+        panel
+        .width(view::Live::By(fn() { Some(panel_w()) }))
+        .height(MRU_SWITCHER_PANEL_H)
+        .on_key_first(fn(k : view::Key) -> Bool { mru_switcher_key(props, k) })
+        .row(true)
+        .padding((MRU_SWITCHER_PAD, MRU_SWITCHER_PAD, MRU_SWITCHER_PAD, MRU_SWITCHER_PAD))
+        .gap(SP_8) |> ignore
+        for i in 0..<MRU_SWITCHER_MAX {
+          // (told apart per card: a choice moved touches the two cards it moves between)
+          let item = signals::computed(fn(_prev) -> Option[MruSwitcherItem] {
+            let items = (props.state)().items
+            if i < items.length() { Some(items[i]) } else { None }
+          })
+          // (the panel's, not the card's: decoded before the choice brings its card into a narrow window)
+          let key = mru_switcher_still(panel, item)
+          panel.show(fn() { i < shown.get() && i >= first.get() && i < first.get() + visible.get() }, at_once=true, contents=true, fn(slot : view::View) -> Unit { mru_switcher_card(slot, props, i, item, key) })
+        }
+        (props.on_panel)(panel, fn() { let (x, y) = mru_switcher_place(panel_w(), layer.window_w(), layer.window_h()); (x, y, panel_w(), MRU_SWITCHER_PANEL_H) })
+      }) |> ignore
+    })
+  })
+}
+
+///| The tray's glass: its wash (over `lg`'s glass where the page is under it in the canvas), a dark hairline about it, a
+///| light rim within, as light falls on a pane's edge, and a soft wide shadow that lifts it off the page, as wide as the
+///| `room` round it in the window lets it be whole.
+fn mru_switcher_tray(panel : view::View, props : MruSwitcherProps, room : () -> Double) -> Unit {
+  let dark = props.model.dark
+  let shadow = fn() -> (Double, Double, Int64) { shell_shadow_in_room(SP_24, SP_10, if dark() { 0x80 } else { 0x2E }, room()) }
+  if signals::untracked(props.material) == MruSwitcherMaterial::Painted {
+    lg::liquid_panel_surface_decorate(panel, radius=MRU_SWITCHER_RADIUS, shadow=shadow, solid=fn() { mru_switcher_wash(MruSwitcherMaterial::Solid, dark()) }) |> ignore
+    panel.box(fn(veil : view::View) -> Unit {
+      veil.over(true).points(false).radius(MRU_SWITCHER_RADIUS).ground(view::Live::By(fn() { mru_switcher_wash(MruSwitcherMaterial::Painted, dark()) })) |> ignore
+    }) |> ignore
+  } else {
+    panel
+    .radius(MRU_SWITCHER_RADIUS)
+    .clips(true)
+    .ground(view::Live::By(fn() { mru_switcher_wash((props.material)(), dark()) }))
+    .shadow(view::Live::By(shadow))
+    .shadow_outside(true) |> ignore
+  }
+  panel.ring(view::Live::By(fn() { (0.5, 0.0, if dark() { 0x00000099L } else { 0x00000026L }) })) |> ignore
+  panel.box(fn(rim : view::View) -> Unit {
+    rim
+    .over(true)
+    .points(false)
+    .radius(MRU_SWITCHER_RADIUS)
+    .inset_shadows(view::Live::By(fn() {
+      if dark() {
+        [
+          paint::inset_shadow(color=0xFFFFFF1AL, spread=0.5),
+          paint::inset_shadow(color=0xFFFFFF47L, dy=1.0, blur=1.0),
+          paint::inset_shadow(color=0xFFFFFF0FL, dy=6.0, blur=16.0, spread=-6.0),
+        ]
+      } else {
+        [
+          paint::inset_shadow(color=0xFFFFFF99L, spread=0.5),
+          paint::inset_shadow(color=0xFFFFFFFFL, dy=1.0, blur=1.0),
+          paint::inset_shadow(color=0xFFFFFF80L, dy=6.0, blur=16.0, spread=-6.0),
+        ]
+      }
+    })) |> ignore
+  }) |> ignore
+}
+
+///| What a key does while it is up. Ctrl is usually still held, so it stands for nothing here; Cmd and Alt chords are
+///| not its own.
+fn mru_switcher_key(props : MruSwitcherProps, k : view::Key) -> Bool {
+  if (k.mods & (ui::mod_cmd | ui::mod_alt)) != 0 { return false }
+  let s = (props.state)()
+  let n = s.items.length()
+  if n == 0 { return false }
+  let back = (k.mods & ui::mod_shift_key) != 0
+  let by = if k.code == ui::key_tab { if back { -1 } else { 1 } }
+    else if k.code == ui::key_code_right || k.code == ui::key_code_word_on { 1 }
+    else if k.code == ui::key_code_left || k.code == ui::key_code_word_back { -1 }
+    else { 0 }
+  if by != 0 {
+    if n > 1 { (props.on_select)((s.selected + by + n) % n) }
+    return true
+  }
+  if k.code == ui::key_enter {
+    (props.on_commit)(s.items[s.selected].tab_id)
+    return true
+  }
+  if k.code == ui::key_escape {
+    (props.on_cancel)()
+    return true
+  }
+  false
+}
+
+// Each still handed over under a key of its own, so a new one never shows the one before while it is decoded.
+let mru_thumb_seq : signals::Ref[Int] = ui::ref_new(0)
+
+///| The `i`th tab's card.
+fn mru_switcher_card(parent : view::View, props : MruSwitcherProps, i : Int, item : signals::Computed[Option[MruSwitcherItem]], key : signals::Signal[String]) -> Unit {
+  let selected = signals::computed(fn(_prev) -> Bool { (props.state)().selected == i })
+  let dark = props.model.dark
+  let title = fn() -> String { match item.get() { Some(t) => t.title; None => "" } }
+  let site = fn() -> String { match item.get() { Some(t) => if t.favicon_key != "" { t.favicon_key } else { t.url }; None => "" } }
+  let _ = headless::button(parent, title, fn(_e) -> Unit {
+    if item.get() is Some(t) { (props.on_commit)(t.tab_id) }
+  }, fn(card : view::View, btn : headless::Button) -> Unit {
+    let hover_t = shell_fade(card, fn() { btn.hovered() && !selected.get() })
+    card
+    .width(MRU_SWITCHER_CARD_W)
+    .rigid()
+    .padding((MRU_SWITCHER_INSET, MRU_SWITCHER_INSET, MRU_SWITCHER_INSET, SP_10))
+    .gap(SP_6)
+    .radius(MRU_SWITCHER_CARD_RADIUS)
+    .ground(view::Live::By(fn() {
+      if selected.get() { mru_switcher_chosen(dark()) }
+      // (never quite clear: the card is there to press, and its still's corners follow its own)
+      else if dark() { lg::over(0xFFFFFF01L, lg::alpha(0xFFFFFF12L, hover_t())) }
+      else { lg::over(0x00000001L, lg::alpha(0x0000000DL, hover_t())) }
+    }))
+    .edge(view::Live::By(fn() { if !selected.get() { (0.0, 0L) } else if dark() { (1.0, 0xFFFFFF4DL) } else { (0.5, 0x0000001FL) } }))
+    .shadow(view::Live::By(fn() { if selected.get() { (2.5, 1.0, if dark() { 0x00000040L } else { 0x00000024L }) } else { (0.0, 0.0, 0L) } }))
+    .shadow_outside(true) |> ignore
+    mru_switcher_thumb(card, props, key, site)
+    card.box(fn(line : view::View) -> Unit {
+      line
+      .row(true)
+      .lines_up(Some(view::Along::Middle))
+      .height(MRU_SWITCHER_TITLE_H)
+      .padding((SP_4, SP_0, SP_4, SP_0))
+      .gap(SP_6)
+      .points(false) |> ignore
+      let _ = shell_favicon_tile(line, site, size=SP_16, scope_by=props.icon_scope, dark_by=dark)
+      line.box(fn(words : view::View) -> Unit {
+        words.grow(1.0).basis(Some(SP_0)).min_width(Some(SP_0)).cut() |> ignore
+        let _ = <ui::Text
+          in={words}
+          size={TX_FOOTNOTE}
+          weight={TX_ROW_WEIGHT}
+          lines={1}
+          color_by=>{mru_switcher_ink(dark(), selected.get())}
+          text_by=>{title()}
+        />.allow_ellipsis(true)
+      }) |> ignore
+    }) |> ignore
+    card.says_over(fn(s : view::Said) -> view::Said { view::Said::{ ..s, selected: Some(selected.get()) } }) |> ignore
+  }, focusable=false)
+}
+
+///| The key a tab's still is kept under while the tab has one ("" none), its decode asked for at once.
+fn mru_switcher_still(panel : view::View, item : signals::Computed[Option[MruSwitcherItem]]) -> signals::Signal[String] {
+  let key : signals::Signal[String] = signals::signal("")
+  panel.reacts(fn() -> (String, Int, Int) {
+    match item.get() { Some(t) => (t.thumbnail_url, t.thumbnail_w, t.thumbnail_h); None => ("", 0, 0) }
+  }, fn(still : (String, Int, Int)) -> Unit {
+    let before = key.untracked()
+    match drag_card_thumbnail_bytes(still.0, still.1, still.2) {
+      Some(jpeg) => {
+        mru_thumb_seq.v = mru_thumb_seq.v + 1
+        // (`mem:`: a key only bytes handed over show, never looked for as a file or an address)
+        let k = "mem:mru-thumb:\{mru_thumb_seq.v}"
+        ui::add_image(k, jpeg)
+        key.set(k)
+        // (in the pixels it is drawn at, so its drawing asks for no second decode)
+        panel.image_ask(k, signals::untracked(fn() { MRU_SWITCHER_THUMB_W * panel.pixel_scale() }))
+      }
+      None => key.set("")
+    }
+    if before != "" { ui::forget_image(before) }
+  }, at_start=true)
+  let _ = panel.owns(fn() {
+    let k = key.untracked()
+    if k != "" { ui::forget_image(k) }
+  })
+  key
+}
+
+///| A card's still, covering its 3:2 box from the page's middle; till it is decoded (none taken yet, one still coming,
+///| one that cannot be decoded) a shallow well in the glass with the site's icon in its middle.
+fn mru_switcher_thumb(card : view::View, props : MruSwitcherProps, key : signals::Signal[String], site : () -> String) -> Unit {
+  let dark = props.model.dark
+  let ready = signals::computed(fn(_prev) -> Bool { let k = key.get(); k != "" && card.image_ready(k, MRU_SWITCHER_THUMB_W * card.pixel_scale()) })
+  card.box(fn(thumb : view::View) -> Unit {
+    shell_link_concentric(thumb, MRU_SWITCHER_CARD_RADIUS, MRU_SWITCHER_INSET)
+    thumb
+    .width(MRU_SWITCHER_THUMB_W)
+    .height(MRU_SWITCHER_THUMB_H)
+    .rigid()
+    .clips(true)
+    .center()
+    .points(false)
+    .ground(view::Live::By(fn() { if ready.get() { 0L } else if dark() { 0xFFFFFF12L } else { 0x0000000DL } }))
+    .image(view::Live::By(fn() -> Option[(String, String, Int)] {
+      let k = key.get()
+      if k == "" { None } else { Some((k, "", 0)) }
+    }))
+    .image_covers_at(Some((0.5, 0.5)))
+    .image_fades(false) |> ignore
+    thumb.show(fn() { !ready.get() }, at_once=true, contents=true, fn(plain : view::View) -> Unit {
+      let _ = shell_favicon_tile(plain, site, size=MRU_SWITCHER_PLAIN_ICON, scope_by=props.icon_scope, dark_by=dark)
+    })
+    // (over the still, so a page of any color keeps a fine edge on the glass and on the chosen card alike)
+    thumb.box(fn(edge : view::View) -> Unit {
+      shell_link_concentric(edge, MRU_SWITCHER_CARD_RADIUS, MRU_SWITCHER_INSET)
+      edge
+      .over_at((Some(SP_0), Some(SP_0), Some(SP_0), Some(SP_0)))
+      .points(false)
+      .edge(view::Live::By(fn() { (0.5, if dark() { 0xFFFFFF26L } else { 0x0000001FL }) })) |> ignore
+    }) |> ignore
+  }) |> ignore
+}

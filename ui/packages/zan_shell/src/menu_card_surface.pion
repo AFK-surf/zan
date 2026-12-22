@@ -115,8 +115,9 @@ fn zan_menu_backdrop_clear(wid : Int, b : ZanMenuBackdrop) -> Unit {
 /// - as it stops showing or starts to leave, at once, even with no frame to come (a hidden window draws none): cleared
 ///   where its window is the host's in place, and a refusal forgotten, so the next opening asks again.
 /// Asked at least once each time it shows, then only as the rect changes; a host that refuses is not asked again until
-/// the card has been hidden.
-fn zan_menu_follow_backdrop(card : view::View, backed : signals::Signal[Bool], shown : () -> Bool, reopen_key : () -> String) -> Unit {
+/// the card has been hidden, or opened anew where it stands (`reopen_key`).
+/// `radius`: the card's corners. `unfolds` false: it stands whole at once, so it is whole from the first asking.
+fn zan_menu_follow_backdrop(card : view::View, backed : signals::Signal[Bool], shown : () -> Bool, reopen_key : () -> String, radius~ : Double = CTX_CARD_R, unfolds~ : Bool = true) -> Unit {
   let wid = ui::current_window_id()
   let held = zan_menu_backdrop_at(wid)
   held.cards += 1
@@ -136,12 +137,12 @@ fn zan_menu_follow_backdrop(card : view::View, backed : signals::Signal[Bool], s
     told_laid.v = no_laid
   }
   let tell = fn(r : (Double, Double, Double, Double, Double)) -> Unit {
-    let (x, y, w, h, radius) = r
+    let (x, y, w, h, r_in) = r
     if refused.v || (probed.v && r == held.rect) || !(w > 0.0 && h > 0.0) { return }
     probed.v = true
     let had = held.rect != ZAN_MENU_NO_BACKDROP
     held.rect = r
-    let ok = hostapi::set_window_backdrop_rect(x, y, w, h, radius)
+    let ok = hostapi::set_window_backdrop_rect(x, y, w, h, r_in)
     if !ok {
       refused.v = true
       held.rect = ZAN_MENU_NO_BACKDROP
@@ -153,7 +154,7 @@ fn zan_menu_follow_backdrop(card : view::View, backed : signals::Signal[Bool], s
   let showing = fn() -> Bool { card.alive() && !card.leaving_now() && signals::untracked(shown) }
   let drawn = fn() -> (Double, Double, Double, Double, Double) {
     let (x, y, w, h) = card.rect()
-    (x, y, w, h, CTX_CARD_R * card.drawn_scale())
+    (x, y, w, h, radius * card.drawn_scale())
   }
   let ahead = fn() -> Unit {
     if !showing() {
@@ -165,9 +166,9 @@ fn zan_menu_follow_backdrop(card : view::View, backed : signals::Signal[Bool], s
     let (x, y, w, h) = laid
     if !(w > 0.0 && h > 0.0) { return }
     if laid != told_laid.v {
-      let opening = told_laid.v == no_laid || card.drawn_scale() < 0.9999
+      let opening = unfolds && (told_laid.v == no_laid || card.drawn_scale() < 0.9999)
       told_laid.v = laid
-      tell(if opening { (x + 0.05 * w, y + 0.05 * h, 0.9 * w, 0.9 * h, 0.9 * CTX_CARD_R) } else { (x, y, w, h, CTX_CARD_R) })
+      tell(if opening { (x + 0.05 * w, y + 0.05 * h, 0.9 * w, 0.9 * h, 0.9 * radius) } else { (x, y, w, h, radius) })
       return
     }
     tell(drawn())
@@ -188,7 +189,11 @@ fn zan_menu_follow_backdrop(card : view::View, backed : signals::Signal[Bool], s
     hide()
     if hostapi::window_current() == wid { zan_menu_backdrop_clear(wid, held) }
   }, at_start=false)
-  card.reacts(reopen_key, fn(_ : String) { told_laid.v = no_laid }, at_start=false)
+  card.reacts(reopen_key, fn(_ : String) {
+    hide()
+    // (nothing of the card need have changed for it: a frame of its own to ask in)
+    if hostapi::window_current() == wid { hostapi::request_frame_here() }
+  }, at_start=false)
   card.owns(fn() {
     ui::remove_before_frame(hook)
     held.cards -= 1
