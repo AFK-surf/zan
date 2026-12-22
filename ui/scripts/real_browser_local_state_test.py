@@ -343,6 +343,101 @@ class InitialProfileNameAndFastDeleteTest(unittest.TestCase):
         self.assertFalse(ready)
         self.assertIn("exit_type Crashed", reason)
 
+    def test_session_recovery_mark_onboarding_seen_preserves_local_state(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            profile = Path(tmp)
+            # Fresh profile with no Local State yet.
+            session_recovery.mark_onboarding_seen(profile)
+            data = json.loads((profile / "Local State").read_text(encoding="utf8"))
+            self.assertEqual(data, {"zan": {"onboarding_seen": True}})
+
+            # Existing Local State with os_crypt / profile / other zan keys preserved.
+            (profile / "Local State").write_text(
+                json.dumps({
+                    "os_crypt": {"encrypted_key": "RFBBUEk="},
+                    "profile": {"info_cache": {"Default": {"name": "Your Zan"}}},
+                    "zan": {"other_flag": 42},
+                }),
+                encoding="utf8",
+            )
+            session_recovery.mark_onboarding_seen(profile)
+            merged = json.loads((profile / "Local State").read_text(encoding="utf8"))
+            self.assertEqual(merged["os_crypt"], {"encrypted_key": "RFBBUEk="})
+            self.assertEqual(merged["profile"]["info_cache"]["Default"]["name"], "Your Zan")
+            self.assertEqual(merged["zan"], {"other_flag": 42, "onboarding_seen": True})
+
+            # native_restart writes zan.onboarding_seen before launching without extra flags.
+            (profile / "Local State").unlink()
+            seen_before_launch = []
+
+            class FakeLaunch:
+                def __init__(self, *args):
+                    self.args = args
+
+                def __enter__(self):
+                    raw = json.loads((profile / "Local State").read_text(encoding="utf8"))
+                    seen_before_launch.append((self.args, raw))
+                    raise RuntimeError("stop-after-launch-check")
+
+                def __exit__(self, *_):
+                    return False
+
+            server = mock.MagicMock()
+            server.lock = mock.MagicMock()
+            server.hits = {}
+            with mock.patch.object(session_recovery, "native_launch", FakeLaunch):
+                with self.assertRaisesRegex(RuntimeError, "stop-after-launch-check"):
+                    session_recovery.native_restart("zan.exe", profile, None, server, lambda *a: None)
+            self.assertEqual(len(seen_before_launch), 1)
+            launch_args, local_state = seen_before_launch[0]
+            self.assertEqual(launch_args, ("zan.exe", profile, None))
+            self.assertTrue(local_state["zan"]["onboarding_seen"])
+
+            # Windows PermissionError held-once retries and preserves existing keys.
+            existing = {
+                "os_crypt": {"encrypted_key": "RFBBUEk="},
+                "profile": {"info_cache": {"Default": {"name": "Your Zan"}}},
+            }
+            local_state_path = profile / "Local State"
+            local_state_path.write_text(json.dumps(existing), encoding="utf8")
+            real_read_text = Path.read_text
+            calls = []
+
+            def held_once(self_path, *a, **kw):
+                if self_path == local_state_path and not calls:
+                    calls.append(1)
+                    err = PermissionError(13, "sharing violation")
+                    err.winerror = 32
+                    raise err
+                return real_read_text(self_path, *a, **kw)
+
+            sleeps = []
+            with mock.patch.object(session_recovery.sys, "platform", "win32"), \
+                    mock.patch.object(Path, "read_text", held_once):
+                session_recovery.mark_onboarding_seen(profile, retries=3, sleep=sleeps.append)
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(len(sleeps), 1)
+            preserved = json.loads(local_state_path.read_text(encoding="utf8"))
+            self.assertEqual(preserved["os_crypt"], existing["os_crypt"])
+            self.assertEqual(preserved["profile"], existing["profile"])
+            self.assertTrue(preserved["zan"]["onboarding_seen"])
+
+            # Persistent PermissionError raises instead of wiping Local State with {}.
+            local_state_path.write_text(json.dumps(existing), encoding="utf8")
+
+            def always_held(self_path, *a, **kw):
+                if self_path == local_state_path:
+                    err = PermissionError(13, "sharing violation")
+                    err.winerror = 32
+                    raise err
+                return real_read_text(self_path, *a, **kw)
+
+            with mock.patch.object(session_recovery.sys, "platform", "win32"), \
+                    mock.patch.object(Path, "read_text", always_held):
+                with self.assertRaises(PermissionError):
+                    session_recovery.mark_onboarding_seen(profile, retries=2, sleep=lambda _: None)
+            self.assertEqual(json.loads(local_state_path.read_text(encoding="utf8")), existing)
+
 
 if __name__ == "__main__":
     unittest.main()

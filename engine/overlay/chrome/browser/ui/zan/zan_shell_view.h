@@ -245,6 +245,7 @@ class ZanShellView : public views::View,
   bool win_flyout_texture_fallback_ = false;
   bool win_flyout_texture_active_ = false;
   bool deferred_invar_init_pending_ = false;
+  bool pending_auto_welcome_ = false;
   uint64_t flyout_focus_release_gen_ = 0;
   bool sidebar_transient_open_ = false;
 #endif
@@ -252,6 +253,7 @@ class ZanShellView : public views::View,
   bool last_fullscreen_ = false;
   // Whether this window has had its one chance to open the first-run welcome.
   bool welcome_considered_ = false;
+  inline static bool auto_welcome_shown_ = false;
   void ShowWelcome(bool mark_seen = false);
   std::unique_ptr<ZanInvarSidebar> invar_sidebar_;
   std::unique_ptr<HeartbeatWindow> heartbeat_;

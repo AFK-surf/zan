@@ -1,0 +1,589 @@
+#!/usr/bin/env python3
+"""Offline C++20 (ASan+UBSan) regression test for ZanOverlayWidget onboarding
+stage lifecycle: extracts verbatim ShowWelcome, StageCard, EndStage,
+OnStageTimeout, HideHostIntent, Hide, and HideInternal from zan_overlay_widget.cc.
+"""
+
+from cpp_host_harness import ZAN_DIR, compile_and_run, extract_slice
+
+OVERLAY_CC = (ZAN_DIR / "zan_overlay_widget.cc").read_text(encoding="utf-8")
+
+
+def build_cpp_source() -> str:
+    stage_and_hide_block = extract_slice(
+        OVERLAY_CC,
+        "bool ZanOverlayWidget::ShowWelcome() {\n",
+        "// static\nbool ZanOverlayWidget::ReclaimOneHiddenOverlay()",
+    )
+
+    return f"""
+#include <algorithm>
+#include <cassert>
+#include <cstdint>
+#include <functional>
+#include <iostream>
+#include <map>
+#include <memory>
+#include <string>
+#include <utility>
+
+#define BUILDFLAG_INTERNAL_IS_MAC() (1)
+#define BUILDFLAG_INTERNAL_IS_WIN() (0)
+#define BUILDFLAG(x) BUILDFLAG_INTERNAL_##x()
+#define FROM_HERE 0
+
+namespace gfx {{
+struct Point {{
+  int x_ = 0;
+  int y_ = 0;
+  Point() = default;
+  Point(int x, int y) : x_(x), y_(y) {{}}
+  int x() const {{ return x_; }}
+  int y() const {{ return y_; }}
+}};
+struct Size {{
+  int w_ = 0;
+  int h_ = 0;
+  Size() = default;
+  Size(int w, int h) : w_(w), h_(h) {{}}
+  int width() const {{ return w_; }}
+  int height() const {{ return h_; }}
+}};
+struct Vector2d {{
+  int dx_ = 0;
+  int dy_ = 0;
+  Vector2d() = default;
+  Vector2d(int dx, int dy) : dx_(dx), dy_(dy) {{}}
+  int x() const {{ return dx_; }}
+  int y() const {{ return dy_; }}
+}};
+struct Rect {{
+  int x_ = 0;
+  int y_ = 0;
+  int w_ = 0;
+  int h_ = 0;
+  Rect() = default;
+  explicit Rect(const Size& s) : w_(s.width()), h_(s.height()) {{}}
+  Rect(const Point& p, const Size& s)
+      : x_(p.x()), y_(p.y()), w_(s.width()), h_(s.height()) {{}}
+  Rect(int x, int y, int w, int h) : x_(x), y_(y), w_(w), h_(h) {{}}
+  int x() const {{ return x_; }}
+  int y() const {{ return y_; }}
+  int width() const {{ return w_; }}
+  int height() const {{ return h_; }}
+  int bottom() const {{ return y_ + h_; }}
+  Size size() const {{ return Size(w_, h_); }}
+  void Offset(int dx, int dy) {{
+    x_ += dx;
+    y_ += dy;
+  }}
+  void Offset(const Vector2d& v) {{ Offset(v.x(), v.y()); }}
+}};
+}}  // namespace gfx
+
+namespace ui {{
+enum class ZOrderLevel {{ kNormal, kSecuritySurface }};
+}}  // namespace ui
+
+namespace base {{
+class DictValue {{
+ public:
+  void Set(const std::string& key, const std::string& value) {{
+    strings_[key] = value;
+  }}
+  void Set(const std::string& key, DictValue value) {{
+    dicts_[key] = std::move(value);
+  }}
+  const std::string* FindString(const std::string& key) const {{
+    auto it = strings_.find(key);
+    return it == strings_.end() ? nullptr : &it->second;
+  }}
+  void clear() {{
+    strings_.clear();
+    dicts_.clear();
+  }}
+
+ private:
+  std::map<std::string, std::string> strings_;
+  std::map<std::string, DictValue> dicts_;
+}};
+
+template <typename T>
+class WeakPtr {{
+ public:
+  WeakPtr() = default;
+  explicit WeakPtr(std::shared_ptr<bool> alive, T* ptr)
+      : alive_(std::move(alive)), ptr_(ptr) {{}}
+  explicit operator bool() const {{ return alive_ && *alive_; }}
+  T* operator->() const {{ return ptr_; }}
+
+ private:
+  std::shared_ptr<bool> alive_;
+  T* ptr_ = nullptr;
+}};
+
+template <typename T>
+class WeakPtrFactory {{
+ public:
+  explicit WeakPtrFactory(T* ptr)
+      : alive_(std::make_shared<bool>(true)), ptr_(ptr) {{}}
+  ~WeakPtrFactory() {{ *alive_ = false; }}
+  WeakPtr<T> GetWeakPtr() {{ return WeakPtr<T>(alive_, ptr_); }}
+
+ private:
+  std::shared_ptr<bool> alive_;
+  T* ptr_;
+}};
+
+template <typename Fn, typename Obj>
+std::function<void()> BindOnce(Fn fn, WeakPtr<Obj> obj) {{
+  return [fn, obj = std::move(obj)]() {{
+    if (obj) (obj.operator->()->*fn)();
+  }};
+}}
+
+class OneShotTimer {{
+ public:
+  template <typename T>
+  void Start(int, int, T* obj, void (T::*fn)()) {{
+    running_ = true;
+    cb_ = [obj, fn]() {{ (obj->*fn)(); }};
+  }}
+  void Start(int, int, std::function<void()> cb) {{
+    running_ = true;
+    cb_ = std::move(cb);
+  }}
+  void Stop() {{
+    running_ = false;
+    cb_ = nullptr;
+  }}
+  bool IsRunning() const {{ return running_; }}
+  void FireNow() {{
+    if (!running_) return;
+    auto fn = std::move(cb_);
+    running_ = false;
+    cb_ = nullptr;
+    if (fn) fn();
+  }}
+
+ private:
+  bool running_ = false;
+  std::function<void()> cb_;
+}};
+}}  // namespace base
+
+namespace display {{
+struct Display {{
+  gfx::Rect bounds_rect{{0, 0, 1440, 900}};
+  gfx::Rect work_area_rect{{0, 0, 1440, 840}};
+  gfx::Rect bounds() const {{ return bounds_rect; }}
+  gfx::Rect work_area() const {{ return work_area_rect; }}
+}};
+struct Screen {{
+  Display display_;
+  static Screen* Get() {{
+    static Screen s;
+    return &s;
+  }}
+  Display GetDisplayNearestWindow(void*) const {{ return display_; }}
+}};
+}}  // namespace display
+
+namespace views {{
+struct PaintAsActiveLock {{}};
+struct Widget {{
+  bool fullscreen = false;
+  bool visible = false;
+  bool minimized = false;
+  int hide_calls = 0;
+  ui::ZOrderLevel z_order = ui::ZOrderLevel::kNormal;
+  bool IsFullscreen() const {{ return fullscreen; }}
+  bool IsVisible() const {{ return visible; }}
+  bool IsMinimized() const {{ return minimized; }}
+  void* GetNativeWindow() {{ return this; }}
+  void SetZOrderLevel(ui::ZOrderLevel level) {{ z_order = level; }}
+  void Hide() {{
+    ++hide_calls;
+    visible = false;
+  }}
+  void Activate() {{}}
+}};
+}}  // namespace views
+
+namespace zan {{
+
+constexpr int kStageLimit = 12;
+constexpr int kHiddenOverlayReclaimDelay = 5;
+
+static bool g_browser_unseen = false;
+static int g_under_dock_shade_clears = 0;
+static int g_pointer_gate_calls = 0;
+static int g_glass_region_calls = 0;
+
+static base::DictValue RectDict(const gfx::Rect&) {{ return base::DictValue{{}}; }}
+
+static void SetWindowUnseenPlatform(views::Widget*, bool unseen) {{
+  g_browser_unseen = unseen;
+}}
+static void SetUnderDockShadePlatform(int, int, int, int, int, double) {{
+  ++g_under_dock_shade_clears;
+}}
+static void SetWindowPointerGatePlatform(views::Widget*, void*, int, int, int, int) {{
+  ++g_pointer_gate_calls;
+}}
+static void SetWindowGlassRegionPlatform(views::Widget*, int, int, int, int, int, bool, double) {{
+  ++g_glass_region_calls;
+}}
+
+struct ZanInvarLoader {{
+  bool is_loaded() const {{ return false; }}
+  void* (*native_view())(int32_t) {{ return nullptr; }}
+  int (*clear_visual())(int32_t) {{ return nullptr; }}
+}};
+static ZanInvarLoader* OverlayLoader() {{
+  static ZanInvarLoader loader;
+  return &loader;
+}}
+static void ParkRemoteLayer(ZanInvarLoader*, int32_t) {{}}
+
+struct ZanWindowGroup {{
+  views::Widget* GetActiveMemberWidget() const {{ return nullptr; }}
+}};
+struct ZanWindowGroupManager {{
+  static ZanWindowGroupManager* GetInstance() {{ return nullptr; }}
+  ZanWindowGroup* GetGroupForHost(void*) const {{ return nullptr; }}
+}};
+
+struct MockSidebar {{
+  int stop_omnibox_calls = 0;
+  void StopOmniboxSession() {{ ++stop_omnibox_calls; }}
+}};
+
+class ZanOverlayWidget {{
+ public:
+  struct PopupOwner {{
+    uint64_t generation = 0;
+  }};
+
+  void* browser_ = nullptr;
+  views::Widget* browser_widget_ = nullptr;
+  std::unique_ptr<views::Widget> widget_ = std::make_unique<views::Widget>();
+  std::unique_ptr<views::PaintAsActiveLock> paint_as_active_lock_;
+  MockSidebar* invar_sidebar_ = nullptr;
+  std::string window_id_ = "1";
+  std::string floating_boost_profile_id_;
+  PopupOwner popup_owner_;
+  bool stage_ = false;
+  bool visual_cleared_ = false;
+  gfx::Rect stage_screen_bounds_;
+  int stage_dock_ = 0;
+  base::OneShotTimer stage_timer_;
+  base::OneShotTimer release_hidden_timer_;
+  uint64_t root_revision_ = 0;
+  int32_t invar_surface_id_ = 1;
+  base::DictValue last_overlay_request_;
+  int sync_bounds_calls_ = 0;
+  int dismiss_popup_calls_ = 0;
+  int close_popup_calls_ = 0;
+  int push_delta_calls_ = 0;
+  std::function<bool(base::DictValue)> on_show;
+  std::function<void()> on_sync_bounds;
+  std::function<void()> on_dismiss_popup;
+
+  views::Widget* GetBrowserWidget() const {{ return browser_widget_; }}
+  bool IsShowing() const {{ return widget_ && widget_->visible; }}
+  void RefreshPopupMouseAccess(bool = true) {{}}
+  void RegisterHiddenWarm() {{}}
+  void ReleaseHiddenInvarOverlay() {{}}
+  void PushInvarOverlayDeltaOnly(const base::DictValue&, bool) {{
+    ++push_delta_calls_;
+  }}
+  void SyncBounds() {{
+    ++sync_bounds_calls_;
+    if (on_sync_bounds) {{
+      auto cb = on_sync_bounds;
+      cb();
+    }}
+  }}
+  bool ClosePopup(const std::string&) {{
+    ++close_popup_calls_;
+    if (!popup_owner_.generation) return false;
+    popup_owner_.generation = 0;
+    ++root_revision_;
+    if (on_dismiss_popup) {{
+      auto cb = std::move(on_dismiss_popup);
+      cb();
+      return true;
+    }}
+    HideInternal(/*restore_member_focus=*/false);
+    return true;
+  }}
+  void DismissPopup() {{
+    ++dismiss_popup_calls_;
+    ClosePopup("dismiss");
+  }}
+  bool Show(base::DictValue request) {{
+    if (on_show) {{
+      auto cb = on_show;
+      return cb(std::move(request));
+    }}
+    if (popup_owner_.generation != 0) {{
+      DismissPopup();
+      return false;
+    }}
+    ++root_revision_;
+    last_overlay_request_ = std::move(request);
+    widget_->visible = true;
+    return true;
+  }}
+
+  bool ShowWelcome();
+  void StageCard(const gfx::Size& size, const gfx::Vector2d& moved);
+  void EndStage();
+  void OnStageTimeout();
+  bool HideHostIntent(const std::string& intent);
+  bool Hide();
+  bool HideInternal(bool restore_member_focus, bool externally_hidden = false);
+
+  base::WeakPtrFactory<ZanOverlayWidget> weak_factory_{{this}};
+}};
+
+{stage_and_hide_block}
+
+}}  // namespace zan
+
+int main() {{
+  using namespace zan;
+
+  // 1. ShowWelcome synchronous destruction inside Show() -> 0 UAF under ASan.
+  {{
+    views::Widget bw;
+    g_browser_unseen = false;
+    auto ov = std::make_unique<ZanOverlayWidget>();
+    ov->browser_widget_ = &bw;
+    ov->on_show = [&](base::DictValue) -> bool {{
+      ++ov->root_revision_;
+      ov.reset();
+      return false;
+    }};
+    const bool ok = ov->ShowWelcome();
+    assert(!ok);
+    assert(!ov);
+    assert(!g_browser_unseen);
+  }}
+
+  // 2. ShowWelcome normal failure inside Show() resets stage_ to false.
+  {{
+    views::Widget bw;
+    g_browser_unseen = false;
+    ZanOverlayWidget ov;
+    ov.browser_widget_ = &bw;
+    ov.on_show = [&](base::DictValue) -> bool {{
+      ++ov.root_revision_;
+      return false;
+    }};
+    assert(!ov.ShowWelcome());
+    assert(!ov.stage_);
+    assert(!ov.stage_timer_.IsRunning());
+    assert(!g_browser_unseen);
+  }}
+
+  // 3. Re-entrant ShowWelcome inside Show() must not have its stage_ clobbered
+  //    by the unwinding outer ShowWelcome().
+  {{
+    views::Widget bw;
+    g_browser_unseen = false;
+    ZanOverlayWidget ov;
+    ov.browser_widget_ = &bw;
+    bool outer_ran = false;
+    ov.on_show = [&](base::DictValue) -> bool {{
+      if (!outer_ran) {{
+        outer_ran = true;
+        ++ov.root_revision_;
+        ov.on_show = nullptr;
+        assert(ov.ShowWelcome());
+        return false;
+      }}
+      return false;
+    }};
+    assert(!ov.ShowWelcome());
+    assert(ov.stage_);
+    assert(ov.stage_timer_.IsRunning());
+    assert(g_browser_unseen);
+  }}
+
+  // 4. ShowWelcome pre-EndStage() -> SyncBounds() sync destroy -> 0 UAF.
+  {{
+    views::Widget bw;
+    auto ov = std::make_unique<ZanOverlayWidget>();
+    ov->browser_widget_ = &bw;
+    ov->stage_ = true;
+    ov->on_sync_bounds = [&]() {{ ov.reset(); }};
+    assert(!ov->ShowWelcome());
+    assert(!ov);
+  }}
+
+  // 5. ShowWelcome pre-EndStage() -> SyncBounds() re-entrant new root aborts outer.
+  {{
+    views::Widget bw;
+    ZanOverlayWidget ov;
+    ov.browser_widget_ = &bw;
+    ov.stage_ = true;
+    ov.on_sync_bounds = [&]() {{
+      ov.on_sync_bounds = nullptr;
+      ++ov.root_revision_;
+      ov.last_overlay_request_.Set("intent", "settings");
+      ov.widget_->visible = true;
+    }};
+    assert(!ov.ShowWelcome());
+    assert(!ov.stage_);
+    assert(*ov.last_overlay_request_.FindString("intent") == "settings");
+  }}
+
+  // 6a. Replacing a visible popup: DismissPopup() runs BEFORE stage_=true so
+  //     ClosePopup -> HideInternal -> EndStage does not wipe stage_, and the
+  //     new welcome stage + 12s timer stay armed.
+  {{
+    views::Widget bw;
+    g_browser_unseen = false;
+    ZanOverlayWidget ov;
+    ov.browser_widget_ = &bw;
+    ov.popup_owner_.generation = 7;
+    ov.widget_->visible = true;
+    assert(ov.ShowWelcome());
+    assert(ov.dismiss_popup_calls_ == 1);
+    assert(ov.popup_owner_.generation == 0);
+    assert(ov.stage_);
+    assert(ov.stage_timer_.IsRunning());
+    assert(ov.IsShowing());
+    assert(g_browser_unseen);
+  }}
+
+  // 6b. Replacing a popup where DismissPopup() re-entrantly opens a new
+  //     welcome: outer ShowWelcome() must abort without clobbering new stage_.
+  {{
+    views::Widget bw;
+    g_browser_unseen = false;
+    ZanOverlayWidget ov;
+    ov.browser_widget_ = &bw;
+    ov.popup_owner_.generation = 9;
+    ov.widget_->visible = true;
+    ov.on_dismiss_popup = [&]() {{
+      assert(ov.ShowWelcome());
+    }};
+    assert(!ov.ShowWelcome());
+    assert(ov.stage_);
+    assert(ov.stage_timer_.IsRunning());
+    assert(ov.IsShowing());
+    assert(g_browser_unseen);
+  }}
+
+  // 7. OnStageTimeout -> real HideHostIntent -> real Hide -> real HideInternal:
+  //    closes welcome overlay, clears stage_, and un-hides browser window.
+  {{
+    views::Widget bw;
+    g_browser_unseen = false;
+    ZanOverlayWidget ov;
+    ov.browser_widget_ = &bw;
+    assert(ov.ShowWelcome());
+    assert(ov.stage_);
+    assert(ov.stage_timer_.IsRunning());
+    assert(ov.IsShowing());
+    assert(g_browser_unseen);
+    assert(ov.widget_->z_order == ui::ZOrderLevel::kSecuritySurface);
+
+    ov.stage_timer_.FireNow();
+    assert(ov.widget_->hide_calls == 1);
+    assert(!ov.IsShowing());
+    assert(!ov.stage_);
+    assert(!g_browser_unseen);
+    assert(ov.widget_->z_order == ui::ZOrderLevel::kNormal);
+  }}
+
+  // 8. OnStageTimeout -> real HideInternal -> EndStage() -> SyncBounds()
+  //    synchronously destroys `this`: 0 UAF under ASan.
+  {{
+    views::Widget bw;
+    g_browser_unseen = false;
+    auto ov = std::make_unique<ZanOverlayWidget>();
+    ov->browser_widget_ = &bw;
+    assert(ov->ShowWelcome());
+    ov->on_sync_bounds = [&]() {{ ov.reset(); }};
+    ov->stage_timer_.FireNow();
+    assert(!ov);
+    assert(!g_browser_unseen);
+  }}
+
+  // 9. OnStageTimeout -> real HideInternal -> EndStage() -> SyncBounds()
+  //    re-entrantly opens a new welcome root: HideInternal must abort without
+  //    hiding the new overlay, and OnStageTimeout must not EndStage() it.
+  {{
+    views::Widget bw;
+    g_browser_unseen = false;
+    ZanOverlayWidget ov;
+    ov.browser_widget_ = &bw;
+    assert(ov.ShowWelcome());
+    ov.on_sync_bounds = [&]() {{
+      ov.on_sync_bounds = nullptr;
+      assert(ov.ShowWelcome());
+    }};
+    ov.stage_timer_.FireNow();
+    assert(ov.widget_->hide_calls == 0);
+    assert(ov.IsShowing());
+    assert(ov.stage_);
+    assert(ov.stage_timer_.IsRunning());
+    assert(g_browser_unseen);
+  }}
+
+  // 10. OnStageTimeout when another intent is showing does NOT hide the other
+  //     intent, but still calls EndStage() to un-hide the browser window.
+  {{
+    views::Widget bw;
+    g_browser_unseen = false;
+    ZanOverlayWidget ov;
+    ov.browser_widget_ = &bw;
+    assert(ov.ShowWelcome());
+    ov.last_overlay_request_.Set("intent", "settings");
+    ov.stage_timer_.FireNow();
+    assert(ov.widget_->hide_calls == 0);
+    assert(ov.IsShowing());
+    assert(!ov.stage_);
+    assert(!g_browser_unseen);
+  }}
+
+  // 11. Normal StageCard() cancels stage_timer_ so timeout does not dismiss
+  //     the settled welcome card.
+  {{
+    views::Widget bw;
+    g_browser_unseen = false;
+    ZanOverlayWidget ov;
+    ov.browser_widget_ = &bw;
+    assert(ov.ShowWelcome());
+    assert(ov.stage_timer_.IsRunning());
+    ov.StageCard(gfx::Size(640, 480), gfx::Vector2d(0, 0));
+    assert(!ov.stage_timer_.IsRunning());
+    assert(ov.stage_);
+    assert(ov.IsShowing());
+    assert(ov.widget_->z_order == ui::ZOrderLevel::kNormal);
+    ov.stage_timer_.FireNow();
+    assert(ov.widget_->hide_calls == 0);
+    assert(ov.IsShowing());
+  }}
+
+  std::cout << "ONBOARDING_STAGE_LIFECYCLE_TEST_OK\\n";
+  return 0;
+}}
+"""
+
+
+def main() -> None:
+    compile_and_run(
+        build_cpp_source(),
+        "onboarding_stage_lifecycle_test",
+        prefix="zan-onboarding-stage-",
+        include_overlay=True,
+    )
+
+
+if __name__ == "__main__":
+    main()

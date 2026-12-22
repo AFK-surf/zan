@@ -229,6 +229,17 @@ void ZanShellView::CompleteDeferredInvarInit() {
     }
     SyncWinFlyoutTextureHost();
     RefreshTopToolbar(browser_);
+    if (pending_auto_welcome_) {
+      pending_auto_welcome_ = false;
+      if (overlay_ && invar_sidebar_) {
+        base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
+            FROM_HERE, base::BindOnce(&ZanShellView::ShowWelcome,
+                                      weak_factory_.GetWeakPtr(),
+                                      /*mark_seen=*/true));
+      }
+    }
+  } else {
+    pending_auto_welcome_ = false;
   }
 }
 #endif
@@ -854,7 +865,11 @@ void ZanShellView::ShowWelcome(bool mark_seen) {
       browser_->GetProfile()->IsOffTheRecord()) {
     return;
   }
+  if (mark_seen && (auto_welcome_shown_ || overlay_->IsShowing())) {
+    return;
+  }
   if (overlay_->ShowWelcome() && mark_seen) {
+    auto_welcome_shown_ = true;
 #if !BUILDFLAG(IS_ANDROID) && !BUILDFLAG(IS_CHROMEOS)
     if (PrefService* local_state =
             g_browser_process ? g_browser_process->local_state() : nullptr;
@@ -870,7 +885,6 @@ void ZanShellView::OnWidgetActivationChanged(views::Widget*, bool active) {
   // (`zan.onboarding_seen` is false), or on `--force-first-run`.
   if (active && !welcome_considered_) {
     welcome_considered_ = true;
-    static bool welcomed = false;
 #if !BUILDFLAG(IS_ANDROID) && !BUILDFLAG(IS_CHROMEOS)
     const base::CommandLine* cmd = base::CommandLine::ForCurrentProcess();
     const PrefService* local_state =
@@ -881,14 +895,22 @@ void ZanShellView::OnWidgetActivationChanged(views::Widget*, bool active) {
     const bool is_otr = !browser_ || !browser_->GetProfile() ||
                         browser_->GetProfile()->IsOffTheRecord();
     if (ShouldAutoShowOnboarding(
-            welcomed, is_otr,
+            auto_welcome_shown_, is_otr,
             cmd && cmd->HasSwitch(switches::kNoFirstRun),
             cmd && cmd->HasSwitch(switches::kForceFirstRun), seen)) {
-      welcomed = true;
-      base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
-          FROM_HERE, base::BindOnce(&ZanShellView::ShowWelcome,
-                                    weak_factory_.GetWeakPtr(),
-                                    /*mark_seen=*/true));
+#if BUILDFLAG(IS_WIN)
+      if (deferred_invar_init_pending_) {
+        pending_auto_welcome_ = true;
+      } else
+#endif
+      if (overlay_) {
+        base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
+            FROM_HERE, base::BindOnce(&ZanShellView::ShowWelcome,
+                                      weak_factory_.GetWeakPtr(),
+                                      /*mark_seen=*/true));
+      } else {
+        welcome_considered_ = false;
+      }
     }
 #endif
   }

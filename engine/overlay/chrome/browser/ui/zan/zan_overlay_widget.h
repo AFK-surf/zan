@@ -164,6 +164,7 @@ class ZanOverlayWidget : public views::WidgetObserver {
   void InstallParentFocusSubclass();
   void FocusInvarSurface(bool request_view_focus);
   void OnInvarHostFocused();
+  void OnStageTimeout();
   bool HideInternal(bool restore_member_focus, bool externally_hidden = false);
   void HideIfFocusMovedToBrowser(uint64_t revision);
   bool ClosePopup(const std::string& reason);
