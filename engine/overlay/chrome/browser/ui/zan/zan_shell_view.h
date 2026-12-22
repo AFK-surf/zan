@@ -49,6 +49,7 @@ class HeartbeatWindow;
 class ZanContentWindowDragController;
 class ZanEmptyNtpController;
 class ZanInvarSidebar;
+class ZanMruSwitcher;
 class ZanOverlayWidget;
 class ZanPeekWidget;
 class ZanToastWidget;
@@ -85,6 +86,7 @@ class ZanShellView : public views::View,
                           const std::string& scope,
                           const std::string& initial_query = std::string());
   ZanOverlayWidget* overlay() const { return overlay_.get(); }
+  ZanMruSwitcher* mru_switcher() const { return mru_switcher_.get(); }
   bool ShowToast(const std::string& message);
   bool ShowActionToast(const std::string& message,
                        const std::string& action_kind,
@@ -242,6 +244,7 @@ class ZanShellView : public views::View,
   // so it is torn down before `~View()` deletes children.
   std::unique_ptr<ZanPeekWidget> peek_;
   std::unique_ptr<ZanOverlayWidget> overlay_;
+  std::unique_ptr<ZanMruSwitcher> mru_switcher_;
   std::unique_ptr<ZanEmptyNtpController> empty_ntp_;
   std::unique_ptr<ZanToastWidget> toast_;
   raw_ptr<views::NativeViewHost> invar_host_ = nullptr;

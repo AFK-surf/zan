@@ -266,6 +266,7 @@ struct ZanOverlayWidget {
   std::unique_ptr<Widget> widget_=std::make_unique<Widget>();
   Sidebar sidebar;
   Sidebar* invar_sidebar_=&sidebar;
+  struct MruSwitcherStub { void OnPreemptedByOverlay() {} } *mru_switcher_ = nullptr;
   PopupOwner popup_owner_;
   gfx::Rect popup_screen_bounds_, actual_bounds;
   gfx::Rect stage_screen_bounds_;
@@ -311,6 +312,7 @@ struct ZanOverlayWidget {
     assert(loader == OverlayLoader() && id == invar_surface_id_);
     ++parks;
   }
+  void SetWindowGlassRegionPlatform(Widget*, int, int, int, int, int, bool, double) {}
   bool HideInternal(bool, bool externally_hidden = false) {
 #include "native_hide.inc"
     paint_as_active_lock_.reset();

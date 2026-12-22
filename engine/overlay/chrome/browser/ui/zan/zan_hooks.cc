@@ -202,6 +202,10 @@ const char* MapCommandIdToAction(int command_id) {
       return "forward";
     case IDC_DUPLICATE_TAB:
       return "duplicate_tab";
+    case IDC_CYCLE_TO_NEXT_TAB:
+      return "mru_next_tab";
+    case IDC_CYCLE_TO_PREV_TAB:
+      return "mru_prev_tab";
     case IDC_WINDOW_PIN_TAB:
     case IDC_PIN_TARGET_TAB:
       return "pin_tab";

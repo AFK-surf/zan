@@ -300,6 +300,9 @@ source_set("zan") {
     "zan_little_zan.cc",
     "zan_little_zan_policy.h",
     "zan_mac_menu_policy.h",
+    "zan_mru_switcher.cc",
+    "zan_mru_switcher.h",
+    "zan_mru_switcher_policy.h",
     "zan_omnibox_policy.h",
     "zan_omnibox_session.cc",
     "zan_omnibox_session.h",
@@ -517,6 +520,7 @@ source_set("zan") {
       "zan_mac_menu_controller.h",
       "zan_mac_menu_controller.mm",
       "zan_mac_sidebar_policy.h",
+      "zan_mru_switcher_mac.mm",
       "zan_shell_view_mac.mm",
       "zan_window_group_mac.mm",
     ]
@@ -544,6 +548,7 @@ source_set("zan") {
       "zan_invar_texture_view_win.cc",
       "zan_invar_texture_view_win.h",
       "zan_invar_view_win.cc",
+      "zan_mru_switcher_win.cc",
       "zan_remote_api.h",
       "zan_remote_flow.h",
       "zan_remote_gpu_win.cc",
@@ -583,6 +588,7 @@ source_set("zan") {
       "zan_arc_import_safari_stub.cc",
       "zan_content_window_drag_stub.cc",
       "zan_invar_view_stub.cc",
+      "zan_mru_switcher_stub.cc",
     ]
   }
 }

@@ -435,6 +435,7 @@ struct ZanShellView : views::View {{
   MockWeakFactory weak_factory_{{this}};
   MockTextureView* invar_texture_view_ = nullptr;
   std::unique_ptr<MockOverlay> overlay_ = std::make_unique<MockOverlay>();
+  struct MruSwitcherStub {{ void SetInvarSidebar(MockSidebar*) {{}} }} *mru_switcher_ = nullptr;
   std::unique_ptr<MockSidebar> invar_sidebar_;
   std::unique_ptr<HeartbeatWindow> heartbeat_;
   std::unique_ptr<ZanWinTextureProbeHost> win_texture_probe_;

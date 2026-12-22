@@ -23,6 +23,7 @@
 #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
 #include "chrome/browser/ui/zan/zan_invar_loader.h"
 #include "chrome/browser/ui/zan/zan_invar_sidebar.h"
+#include "chrome/browser/ui/zan/zan_mru_switcher.h"
 #include "chrome/browser/ui/zan/zan_peek_widget.h"
 #include "chrome/browser/ui/zan/zan_switches.h"
 #include "chrome/browser/ui/zan/zan_toast_widget.h"
@@ -490,6 +491,25 @@ void ZanOverlayWidget::HandleInvarInvoke(uint64_t req_id,
                                       4);
     return;
   }
+  if (method == "overlayGlassRegion") {
+    auto p = base::JSONReader::ReadDict(params_json, base::JSON_PARSE_RFC);
+    const int seq = p ? p->FindInt("seq").value_or(0) : 0;
+    const int w = p ? p->FindInt("w").value_or(0) : 0;
+    const int h = p ? p->FindInt("h").value_or(0) : 0;
+    const bool accepted = !stage_ && widget_ && !last_overlay_request_.empty() &&
+                          seq > 0 && seq == static_cast<int>(overlay_open_seq_);
+    if (accepted) {
+      const bool show = w > 0 && h > 0;
+      SetWindowGlassRegionPlatform(widget_.get(), p->FindInt("x").value_or(0),
+          p->FindInt("y").value_or(0), show ? w : 0, show ? h : 0,
+          p->FindInt("r").value_or(0), p->FindBool("dark").value_or(false),
+          p->FindInt("a").value_or(100) / 100.0);
+    }
+    if (req_id != 0 && invar_surface_id_ > 0 && OverlayLoader()->is_loaded())
+      OverlayLoader()->invoke_reply()(invar_surface_id_, req_id, true,
+                                      accepted ? "true" : "false", accepted ? 4 : 5);
+    return;
+  }
   if (method == "onboardingStage") {
     // With a size: the opening is over, and the overlay becomes a window of
     // that size in the middle of the display, `dx`, `dy` from there once it has
@@ -506,6 +526,29 @@ void ZanOverlayWidget::HandleInvarInvoke(uint64_t req_id,
     if (req_id != 0 && invar_surface_id_ > 0 && OverlayLoader()->is_loaded())
       OverlayLoader()->invoke_reply()(invar_surface_id_, req_id, true, "true",
                                       4);
+    return;
+  }
+  if (method == "mruSwitcherCommit" || method == "mruSwitcherSelect" ||
+      method == "mruSwitcherCancel") {
+    auto weak_self = weak_factory_.GetWeakPtr();
+    const auto caller = surface();
+    bool ok = false;
+    if (mru_switcher_) {
+      if (method == "mruSwitcherCancel") {
+        ok = mru_switcher_->HandleInvokeCancel();
+      } else if (auto p = base::JSONReader::ReadDict(params_json, base::JSON_PARSE_RFC)) {
+        if (method == "mruSwitcherCommit") {
+          if (auto id = p->FindInt("tabId")) ok = mru_switcher_->HandleInvokeCommit(*id);
+        } else if (auto idx = p->FindInt("index")) {
+          ok = mru_switcher_->HandleInvokeSelect(*idx);
+        }
+      }
+    }
+    if (weak_self && caller.slot > 0 && weak_self->surface() == caller &&
+        req_id != 0 && OverlayLoader()->is_loaded()) {
+      OverlayLoader()->invoke_reply()(invar_surface_id_, req_id, ok,
+                                      ok ? "true" : "false", ok ? 4 : 5);
+    }
     return;
   }
   if (method == "overlayClose") {
@@ -630,6 +673,7 @@ base::Value ZanOverlayWidget::HandlePopup(
       popup_owner_.ClearPendingMatching(*id);
       return {};
     }
+    if (mru_switcher_) mru_switcher_->OnPreemptedByOverlay();
     popup_owner_.origin = origin;
     popup_owner_.id = *id;
     popup_owner_.generation = static_cast<int>(overlay_open_seq_ + 1);
@@ -827,6 +871,19 @@ bool ZanOverlayWidget::Show(base::DictValue request) {
     DismissPopup();
   if (!lifecycle || root_revision_ != entered + (replacing_popup ? 1 : 0))
     return false;
+  const bool is_mru_request = request.FindString("intent") &&
+                              *request.FindString("intent") == "mruSwitcher";
+  if (!is_mru_request && mru_switcher_) {
+    mru_switcher_->OnPreemptedByOverlay();
+    if (!lifecycle) return false;
+  }
+  if (widget_) {
+    const std::string* pi = last_overlay_request_.FindString("intent");
+    const std::string* ni = request.FindString("intent");
+    if (stage_ || (pi ? *pi : std::string()) != (ni ? *ni : std::string()) ||
+        (last_overlay_request_.FindDict("popup") != nullptr) != (request.FindDict("popup") != nullptr))
+      SetWindowGlassRegionPlatform(widget_.get(), 0, 0, 0, 0, 0, false, 0.0);
+  }
   const auto revision = ++root_revision_;
   const base::TimeTicks now = base::TimeTicks::Now();
   const std::string sig = RequestSignature(request);
@@ -1019,6 +1076,7 @@ bool ZanOverlayWidget::Show(base::DictValue request) {
 bool ZanOverlayWidget::ShowFromHost(const std::string& intent,
                                     const std::string& scope,
                                     const std::string& initial_query) {
+  if (mru_switcher_) mru_switcher_->OnPreemptedByOverlay();
   base::DictValue request;
   request.Set("kind", "cmdk");
   // (`spaceThemeDraft`: the theme editor on the theme of a Space being
@@ -1065,7 +1123,27 @@ bool ZanOverlayWidget::ShowFromHost(const std::string& intent,
   return Show(std::move(request));
 }
 
+bool ZanOverlayWidget::ShowMruSwitcher(base::DictValue mru_switcher_payload) {
+  base::DictValue request;
+  request.Set("kind", "cmdk");
+  request.Set("intent", "mruSwitcher");
+  request.Set("scope", "all");
+  request.Set("mruSwitcher", std::move(mru_switcher_payload));
+  request.Set("targetWindowId", window_id_);
+
+  const std::string* cur_intent = last_overlay_request_.FindString("intent");
+  if (IsShowing() && popup_owner_.generation == 0 && cur_intent &&
+      *cur_intent == "mruSwitcher") {
+    last_overlay_request_ = std::move(request);
+    PushInvarOverlayDeltaOnly(last_overlay_request_, /*open=*/true);
+    return true;
+  }
+  EndStage();
+  return Show(std::move(request));
+}
+
 bool ZanOverlayWidget::ShowWelcome() {
+  if (mru_switcher_) mru_switcher_->OnPreemptedByOverlay();
   base::WeakPtr<ZanOverlayWidget> weak_self = weak_factory_.GetWeakPtr();
   views::Widget* browser_widget = GetBrowserWidget();
   if (!browser_widget)
@@ -1198,11 +1276,18 @@ bool ZanOverlayWidget::HideHostIntent(const std::string& intent) {
 bool ZanOverlayWidget::Hide() {
   if (popup_owner_.generation)
     return ClosePopup("dismiss");
+  auto weak_self = weak_factory_.GetWeakPtr();
+  const std::string* shown = last_overlay_request_.FindString("intent");
+  const bool hiding_mru = IsShowing() && shown && *shown == "mruSwitcher";
   if (invar_sidebar_) {
     invar_sidebar_->StopOmniboxSession();
   }
   ++root_revision_;
-  return HideInternal(/*restore_member_focus=*/true);
+  const bool hidden = HideInternal(/*restore_member_focus=*/true);
+  if (weak_self && hidden && hiding_mru && mru_switcher_) {
+    mru_switcher_->OnOverlayDismissed();
+  }
+  return hidden;
 }
 
 bool ZanOverlayWidget::HideInternal(bool restore_member_focus,
@@ -1236,6 +1321,7 @@ bool ZanOverlayWidget::HideInternal(bool restore_member_focus,
 #if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)
   ParkRemoteLayer(OverlayLoader(), invar_surface_id_);
 #endif
+  if (widget_) SetWindowGlassRegionPlatform(widget_.get(), 0, 0, 0, 0, 0, false, 0.0);
   widget_->Hide();
   if (!weak_self || revision != root_revision_) {
     return true;

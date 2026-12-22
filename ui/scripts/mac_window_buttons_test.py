@@ -86,6 +86,15 @@ struct ZanShellView : views::WidgetObserver {
     void reset() {}
     void Reset() {}
   } content_window_drag_, multi_contents_view_observation_;
+  struct OverlayStub {
+    void SetMruSwitcher(void*) {}
+  } *overlay_ = nullptr;
+  struct MruSwitcherStub {
+    void Cancel() {}
+    void reset() {}
+    explicit operator bool() const { return false; }
+    MruSwitcherStub* operator->() { return this; }
+  } mru_switcher_;
   void* multi_contents_view_ = nullptr;
   struct Observation {
     views::Widget* widget;

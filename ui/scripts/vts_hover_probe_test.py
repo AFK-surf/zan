@@ -5966,6 +5966,7 @@ class ZanOverlayWidget {
   views::Widget browser_widget;
   ZanInvarSidebar sidebar;
   ZanInvarSidebar* invar_sidebar_ = &sidebar;
+  struct MruSwitcherStub { void OnPreemptedByOverlay() {} } *mru_switcher_ = nullptr;
   PopupOwner popup_owner_;
   gfx::Rect popup_screen_bounds_;
   base::DictValue last_overlay_request_;
