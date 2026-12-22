@@ -30,6 +30,10 @@ fn release_tool_spec() -> argp::Spec {
   .opt("delta", "", "PATH", "Path to .zdelta file")
   .opt("out-dir", "", "DIR", "Destination reconstructed bundle directory")
   .opt("expected-tree-sha256", "", "SHA256", "Optional expected toTreeSha256")
+  .sub("pack-archive", "Pack a bundle archive")
+  .opt("dir", "", "DIR", "Bundle directory")
+  .opt("archive", "", "PATH", "New .tar.gz or .zip bundle archive")
+  .opt("gzip-level", "", "LEVEL", "Compression level for tar.gz").int()
   .sub("extract-archive", "Extract a bundle archive")
   .opt("archive", "", "PATH", "Path to .tar.gz or .zip bundle archive")
   .opt("out-dir", "", "DIR", "Destination directory")
@@ -177,12 +181,18 @@ fn release_apply_delta(w : World, args : argp::Matches) -> Result[String, String
   release_json([json::field("elapsedSec", json::JsonValue::JFloat(elapsed)), release_str("toTreeSha256", digest)])
 }
 
-fn release_extract(w : World, args : argp::Matches) -> Result[String, String] {
+fn release_archive(w : World, args : argp::Matches) -> Result[String, String] {
   let archive = release_arg(args, "archive")
-  let out = release_arg(args, "out-dir")
-  if archive == "" || out == "" { return Err("--archive and --out-dir are required") }
+  let pack = args.sub() == "pack-archive"
+  let dir_flag = if pack { "dir" } else { "out-dir" }
+  let out = release_arg(args, dir_flag)
+  if archive == "" || out == "" { return Err("--archive and --" + dir_flag + " are required") }
   let format = if archive.ends_with(".tar.gz") { BundleArchive::TarGz } else if archive.ends_with(".zip") { BundleArchive::Zip } else {
     return Err("unsupported archive format: " + archive)
+  }
+  if pack {
+    pack_bundle_archive(w, out, archive, format, gzip_level=args.int("gzip-level").unwrap_or(PACK_GZIP_LEVEL))?
+    return Ok("")
   }
   release_output_dir(w, out)?
   unpack_bundle_archive(w, archive, out, format)?
@@ -317,7 +327,8 @@ fn run_release_command(w : World, args : argp::Matches) -> Result[String, String
     }
     "delta" => release_delta(w, args)
     "apply-delta" => release_apply_delta(w, args)
-    "extract-archive" => release_extract(w, args)
+    "pack-archive" => release_archive(w, args)
+    "extract-archive" => release_archive(w, args)
     "verify-envelope" => release_verify(w, args)
     "build-manifest" => release_build_manifest(w, args)
     "setup-pack" => release_setup_pack(w, args)

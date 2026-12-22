@@ -26,7 +26,7 @@ import { execFileSync, spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { assertNativeGpuHost, assertNativeInvarLib, resolveHostEngineVersion } from "./native-host-check.mjs";
 import { packWinSfx } from "./package-win-sfx.mjs";
-import { createWinSigner, CREDENTIAL_ENV_KEYS, withoutPsModulePath } from "./sign-win.mjs";
+import { createWinSigner, CREDENTIAL_ENV_KEYS } from "./sign-win.mjs";
 import { buildPionTool, buildWinPionExe } from "./win-pion-build.mjs";
 import { buildZanVersionMetadata, validateCrashUploadUrl } from "./version-metadata.mjs";
 
@@ -309,25 +309,7 @@ try {
   const zipOut = path.join(outDir, `Zan-${version}-win32-x64.zip`);
   fs.rmSync(zipOut, { force: true });
   const zipPromise = (async () => {
-    if (process.platform === "win32") {
-      const winTar = path.join(process.env.SystemRoot || "C:\\Windows", "System32", "tar.exe");
-      if (fs.existsSync(winTar)) {
-        // Native libarchive tar.exe is 3-5x faster than PowerShell Compress-Archive.
-        await runAsync(winTar, ["-a", "-cf", zipOut, "-C", stageRoot, "Zan"]);
-      } else {
-        await runAsync(
-          "powershell",
-          [
-            "-NoProfile",
-            "-Command",
-            "Compress-Archive -Path (Join-Path $env:ZAN_ZIP_SRC '*') -DestinationPath $env:ZAN_ZIP_DST -Force",
-          ],
-          { env: { ...withoutPsModulePath(process.env), ZAN_ZIP_SRC: payloadDir, ZAN_ZIP_DST: zipOut } },
-        );
-      }
-    } else {
-      await runAsync("zip", ["-rq", zipOut, "Zan"], { cwd: stageRoot });
-    }
+    await runAsync(releaseTool, ["pack-archive", "--dir", payloadDir, "--archive", zipOut]);
     const zipSha = writeSha256(zipOut);
     console.log(`Packaged portable zip: ${zipOut}`);
     console.log(`SHA-256:               ${zipSha}`);

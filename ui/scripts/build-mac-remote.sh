@@ -19,23 +19,39 @@ sed -n '/^\[package\]/,/^\[link\]/{ /^\[link\]/!p; }
   /^\[dependencies\]/,/^\[dev-dependencies\]/{
     /^\[dev-dependencies\]/!{ /^host_gpu3d = /d; s/^host = .*$/host_remote = { path = "..\/..\/deps\/invar\/packages\/host_remote" }/; p; }
   }' ui/packages/zan_shell/pion.toml >"$pkg/pion.toml"
+# INFRA-WORKAROUND(pion): pionc 的 Mach-O 链接对 c_sources 尚不支持 -oso_prefix / ZERO_AR_DATE，暂手工预编译并通过 objects 传入且在包目录执行链接；退出条件：pionc 原生支持上述能力后，恢复 c_sources/cc_flags 并删除 cd。
+# Give the debug map a stable object name. ld hashes it into LC_UUID
+# before strip runs, and dsymutil needs the original object until then.
+export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-13.0}" ZERO_AR_DATE=1
+cflags=(-O2)
+if [[ ${2:-} == --trace ]]; then cflags+=(-DZAN_TEST_ACTION_TRACE); fi
+ui/scripts/remote-cc -arch arm64 -gline-tables-only -fdebug-compilation-dir=. \
+  -fobjc-arc -fno-autolink -Iengine/overlay -Iengine/overlay/chrome/browser/ui/zan \
+  -Iui/deps/invar/packages/host_remote/native "${cflags[@]}" -c ui/native/zan_remote.m -o "$pkg/zan_remote.o"
+# Keep checkout paths out of the generated TOML. With the package as
+# working directory, ld expands -oso_prefix . to its physical path.
 cat >>"$pkg/pion.toml" <<'TOML'
 [link.macos]
-c_sources = ["../../native/zan_remote.m"]
-cc_flags = ["-O2", "-gline-tables-only", "-fobjc-arc", "-fno-autolink", "-I../../../engine/overlay", "-I../../../engine/overlay/chrome/browser/ui/zan", "-I../../deps/invar/packages/host_remote/native"]
-flags = ["-Wl,-install_name,@rpath/libzan_remote.dylib", "-Wl,-exported_symbol,_zan_remote_v1"]
+objects = ["zan_remote.o"]
+flags = ["-Wl,-oso_prefix,.", "-Wl,-objc_stubs_small", "-Wl,-install_name,@rpath/libzan_remote.dylib", "-Wl,-exported_symbol,_zan_remote_v1"]
 TOML
 cp ui/packages/zan_shell/pion.lock "$pkg/pion.lock"
 # RTLD_LOCAL isolates C exports, but Objective-C class names are process-wide.
-# Use a fixed-path wrapper script so Pion's C-stub CAS key stays deterministic across runs.
-if [[ ${2:-} == --trace ]]; then
-  sed -i '' 's/^cc_flags = \[/cc_flags = ["-DZAN_TEST_ACTION_TRACE", /' "$pkg/pion.toml"
-fi
-CC="$PWD/ui/scripts/remote-cc" "${PIONC:-pionc}" build --jobs 2 --no-main --emit-cdylib "$out" "$pkg"
+(
+  export CC="$PWD/ui/scripts/remote-cc"
+  pionc=${PIONC:-pionc}
+  case "$pionc" in /*) ;; */*) pionc="$PWD/$pionc" ;; esac
+  case "$out" in /*) ;; *) out="$PWD/$out" ;; esac
+  # INFRA-WORKAROUND(pion): pionc 的 Mach-O 链接对 c_sources 尚不支持 -oso_prefix / ZERO_AR_DATE，暂手工预编译并通过 objects 传入且在包目录执行链接；退出条件：pionc 原生支持上述能力后，恢复 c_sources/cc_flags 并删除 cd。
+  cd "$pkg"
+  "$pionc" build --jobs 2 --no-main --emit-cdylib "$out" .
+)
 if [[ -n "${ZAN_DSYM_OUT_DIR:-}" ]]; then
   mkdir -p "$ZAN_DSYM_OUT_DIR"
-  dsymutil "$out" -o "$ZAN_DSYM_OUT_DIR/$(basename "$out").dSYM"
+  dsymutil --oso-prepend-path "$PWD/$pkg" "$out" -o "$ZAN_DSYM_OUT_DIR/$(basename "$out").dSYM"
 fi
 strip -S "$out"
+codesign --remove-signature "$out"
+codesign --force --sign - --identifier libzan_remote.dylib "$out"
 symbols=$(nm -gjU "$out")
 [[ $symbols == _zan_remote_v1 ]] || { echo "unexpected remote exports" >&2; exit 1; }

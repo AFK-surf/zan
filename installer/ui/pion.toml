@@ -19,6 +19,9 @@ paint = { path = "../deps/invar/packages/paint" }
 icon_pack = { path = "../deps/icon_pack" }
 
 [link.macos]
+# Use a stable ObjC stub layout on newer Apple linkers.
+# INFRA-WORKAROUND(pion): Apple ld-27200 默认 ObjC stub 布局存在顺序非确定性；退出条件：pionc 的 Mach-O 链接默认启用稳定 stub 布局后移除此标志。
+flags = ["-Wl,-objc_stubs_small"]
 frameworks = [
   "Foundation",
   "Cocoa",

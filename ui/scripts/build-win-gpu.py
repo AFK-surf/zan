@@ -106,7 +106,7 @@ def build_commands(root: Path, obj_dir: Path, out_path: Path, *, cc: str, cxx: s
     wire_obj = obj_dir / "iv_wire.obj"
     c_cmd = [cc, "-std=c11", "-O2", "-Wall", "-Werror", "-D_CRT_SECURE_NO_WARNINGS",
              f"-I{invar_host / 'wire'}", "-c", str(invar_host / "wire" / "iv_wire.c"), "-o", str(wire_obj)]
-    cxx_cmd = [cxx, "-std=c++20", "-O2", "-shared", "-D_CRT_SECURE_NO_WARNINGS"]
+    cxx_cmd = [cxx, "-std=c++20", "-O2", "-shared", "-Wl,/Brepro", "-D_CRT_SECURE_NO_WARNINGS"]
     if test_faults:
         cxx_cmd.append("-DIV_D3D11_TEST")
     cxx_cmd.extend([
