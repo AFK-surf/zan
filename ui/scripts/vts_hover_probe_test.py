@@ -1483,6 +1483,7 @@ def run_child_hwnd_serializer_probe(td: pathlib.Path) -> None:
     probe = stubs.STD_INCLUDES + r'''#include <cmath>
 
 #include "chrome/browser/ui/zan/zan_invar_abi.h"
+#include "chrome/browser/ui/zan/zan_overlay_floating_policy.h"
 #include "chrome/browser/ui/zan/zan_popup.h"
 using UINT32 = uint32_t;
 #include "chrome/browser/ui/zan/zan_compact_header_policy.h"
@@ -2060,6 +2061,7 @@ def run_input_subclass_probe(td: pathlib.Path) -> None:
     probe = stubs.STD_INCLUDES + r'''
 #include "chrome/browser/ui/zan/zan_inset_corner_policy.h"
 #include "chrome/browser/ui/zan/zan_win_layout_policy.h"
+#include "chrome/browser/ui/zan/zan_overlay_floating_policy.h"
 #include "chrome/browser/ui/zan/zan_popup.h"
 
 namespace base {
@@ -2847,10 +2849,25 @@ struct ZanShellView {
   void SetVisible(bool v) { visible = v; }
   void SetBoundsRect(gfx::Rect r) { rect = r; }
   bool keep_flyout_open_for_focus = true;
+  bool transient_popover_open = false;
   int cancel_focus_release_calls = 0;
   int release_focus_calls = 0;
+  int dismiss_transient_calls = 0;
   bool ShouldKeepFlyoutOpenForFocus(const views::View*) const {
     return keep_flyout_open_for_focus;
+  }
+  bool HasOpenSidebarTransientPopover() const {
+    return transient_popover_open;
+  }
+  void DismissSidebarTransientPopovers() {
+    ++dismiss_transient_calls;
+    transient_popover_open = false;
+  }
+  void ScheduleDismissSidebarTransientPopovers() {
+    if (transient_popover_open) {
+      ++dismiss_transient_calls;
+      transient_popover_open = false;
+    }
   }
   void CancelFlyoutPassiveFocusRelease() { ++cancel_focus_release_calls; }
   void ReleaseFlyoutPassiveFocus() { ++release_focus_calls; }
@@ -2927,7 +2944,8 @@ class VerticalTabStripRegionView : public views::View {
     const bool should_expand =
         !suppress_expand_on_hover_ &&
         state_controller_->IsExpandOnHoverEnabled() &&
-        (hovered.value_or(IsMouseHovered()) || focus_keeps_expanded);
+        (hovered.value_or(IsMouseHovered()) || focus_keeps_expanded ||
+         transient_keeps_expanded);
     if (!should_expand) {
       if (is_expanded_on_hover_ && keep_current_state_lock_count_ == 0) {
         AnimateExpandOnHover(/*expand=*/false);
@@ -3670,6 +3688,7 @@ def make_flyout_present_now_probe() -> str:
 #define BUILDFLAG_IS_WIN 1
 
 #include "chrome/browser/ui/zan/zan_invar_abi.h"
+#include "chrome/browser/ui/zan/zan_overlay_floating_policy.h"
 #include "chrome/browser/ui/zan/zan_popup.h"
 using UINT32 = uint32_t;
 #include "chrome/browser/ui/zan/zan_compact_header_policy.h"
@@ -4667,7 +4686,17 @@ struct ZanInvarTextureViewWin : views::View {
 
 struct ZanOverlayWidget {
   bool showing = false;
+  bool sidebar_popup = false;
+  bool active = false;
+  int dismiss_calls = 0;
   bool IsShowing() const { return showing; }
+  bool HasOpenSidebarPopup() const { return sidebar_popup; }
+  bool HasPendingOrPresentedSidebarPopup() const { return sidebar_popup; }
+  bool IsActive() const { return active; }
+  void DismissPopup() {
+    ++dismiss_calls;
+    sidebar_popup = false;
+  }
 };
 
 struct ZanWindowGroup {
@@ -4686,9 +4715,20 @@ ZanWindowGroupManager* ZanWindowGroupManager::instance = nullptr;
 class ZanShellView {
  public:
   bool ShouldKeepFlyoutOpenForFocus(const views::View* focused_view) const;
+  bool HasOpenSidebarTransientPopover() const;
+  bool HasDismissableSidebarTransientPopover() const;
   void CancelFlyoutPassiveFocusRelease();
+  void ScheduleDismissSidebarTransientPopovers();
+  void CompleteDismissSidebarTransientPopovers(uint64_t generation);
   void ReleaseFlyoutPassiveFocus();
   void CompleteReleaseFlyoutPassiveFocus(uint64_t generation);
+  void DismissSidebarTransientPopovers() {
+    ++dismiss_calls;
+    sidebar_transient_open_ = false;
+    sidebar_press_monitor_.reset();
+    if (overlay_) overlay_->DismissPopup();
+    if (on_dismiss) on_dismiss();
+  }
 
   views::Widget* GetWidget() const { return widget_; }
   views::FocusManager* GetFocusManager() const { return focus_; }
@@ -4702,6 +4742,8 @@ class ZanShellView {
   std::unique_ptr<ZanOverlayWidget> overlay_;
   bool sidebar_transient_open_ = false;
   uint64_t flyout_focus_release_gen_ = 0;
+  int dismiss_calls = 0;
+  std::function<void()> on_dismiss;
   base::WeakPtrFactory<ZanShellView> weak_factory_{this};
 };
 
@@ -4779,20 +4821,33 @@ int main() {
 
     // Inline transient menu via SetSidebarTransientOpen(true) flag.
     shell.sidebar_transient_open_ = true;
+    assert(shell.HasOpenSidebarTransientPopover());
     assert(shell.ShouldKeepFlyoutOpenForFocus(&tex));
     shell.ReleaseFlyoutPassiveFocus();
     assert(queue->tasks.empty());
     shell.sidebar_transient_open_ = false;
+    assert(!shell.HasOpenSidebarTransientPopover());
 
     // Inline transient menu via active EventMonitor.
     shell.sidebar_press_monitor_ = std::make_unique<views::EventMonitor>();
+    assert(shell.HasOpenSidebarTransientPopover());
     assert(shell.ShouldKeepFlyoutOpenForFocus(&tex));
     shell.sidebar_press_monitor_.reset();
+    assert(!shell.HasOpenSidebarTransientPopover());
 
-    // Non-activating popup menu overlay.
+    // Non-activating popup menu overlay keeps focus open, without triggering
+    // sidebar-scoped transient popover keep-open when collapsed.
     shell.overlay_->showing = true;
+    assert(!shell.HasOpenSidebarTransientPopover());
     assert(shell.ShouldKeepFlyoutOpenForFocus(&tex));
     shell.overlay_->showing = false;
+
+    // Sidebar-owned host popup DOES keep flyout open independent of focus.
+    shell.overlay_->sidebar_popup = true;
+    assert(shell.HasOpenSidebarTransientPopover());
+    assert(shell.ShouldKeepFlyoutOpenForFocus(&tex));
+    shell.overlay_->sidebar_popup = false;
+    assert(!shell.HasOpenSidebarTransientPopover());
 
     // Active text edit & IME composition.
     tex.text_input_type = ui::TEXT_INPUT_TYPE_TEXT;
@@ -4918,10 +4973,1360 @@ int main() {
     queue->RunAll();
     assert(focus.clear_calls == 1 && wc.focus_calls == 1 && !tex.focused);
   }
+
+  // 5) Scheduled transient dismiss on forced collapse:
+  //    a) Async only; CancelFlyoutPassiveFocusRelease cancels stale dismiss.
+  //    b) Synchronous destruction of ZanShellView inside dismiss -> 0 UAF.
+  {
+    views::Widget widget;
+    views::FocusManager focus;
+    StateController state;
+    BrowserWindowInterface browser;
+    content::WebContents wc;
+    browser.model.active = &wc;
+    ZanInvarTextureViewWin tex;
+    tex.focused = true;
+    focus.focused = &tex;
+
+    auto shell = std::make_unique<ZanShellView>();
+    shell->widget_ = &widget;
+    shell->focus_ = &focus;
+    shell->state_controller_ = &state;
+    shell->browser_ = &browser;
+    shell->invar_texture_view_ = &tex;
+    shell->overlay_ = std::make_unique<ZanOverlayWidget>();
+
+    // (a) Re-expand cancels stale dismiss.
+    shell->sidebar_transient_open_ = true;
+    shell->ScheduleDismissSidebarTransientPopovers();
+    assert(shell->dismiss_calls == 0 && queue->tasks.size() == 1);
+    shell->CancelFlyoutPassiveFocusRelease();
+    queue->RunAll();
+    assert(shell->dismiss_calls == 0 && shell->sidebar_transient_open_);
+
+    // (b) Dismiss synchronously destroys ZanShellView -> WeakPtr prevents UAF.
+    shell->on_dismiss = [&] { shell.reset(); };
+    shell->ScheduleDismissSidebarTransientPopovers();
+    assert(queue->tasks.size() == 1);
+    queue->RunAll();
+    assert(!shell);
+  }
   return 0;
 }
 '''
     compile_and_run(probe, "probe_flyout_passive_focus", tmp_dir=td)
+
+
+def run_flyout_transient_popover_probe(td: pathlib.Path) -> None:
+    """Compile and execute the real production `UpdateExpandOnHoverState`
+    transient-popover keep-open block and `AnimateExpandOnHover` shell block
+    from `0004-sidebar-and-frame.patch` together with real `PopupOwner`
+    (`zan_popup.h`), real `ZanShellView` transient/dismiss methods from
+    `zan_shell_view.cc`, and an exit-poll loop."""
+    patch = (ROOT / "engine" / "patches" / "0004-sidebar-and-frame.patch").read_text(
+        encoding="utf-8"
+    )
+    apply_src = "\n".join(
+        ln[1:]
+        for ln in patch.splitlines()
+        if ln.startswith(("+", " ")) and not ln.startswith("+++ ")
+    )
+    expand_decision_block = upto(
+        apply_src,
+        "  const views::View* focused_view =",
+        "\n  if (!should_expand) {",
+    )
+    animate_shell_block = upto(
+        apply_src,
+        "  if (zan::IsShellEnabled()) {\n    if (auto* shell = static_cast<zan::ZanShellView*>(",
+        "\n  if (auto it = ZanVtsHelpers().find(this);",
+    )
+    shell_src = (
+        ROOT / "engine" / "overlay" / "chrome" / "browser" / "ui" / "zan"
+        / "zan_shell_view.cc"
+    ).read_text(encoding="utf-8")
+    dismiss_methods = upto(
+        shell_src,
+        "void ZanShellView::DismissSidebarTransientPopoversInternal(",
+        "\nvoid ZanShellView::OnEvent(",
+    )
+    transient_methods = upto(
+        shell_src,
+        "bool ZanShellView::HasOpenSidebarTransientPopover() const {",
+        "\nvoid ZanShellView::ReleaseFlyoutPassiveFocus()",
+    )
+    probe = r'''
+#include <cassert>
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <optional>
+#include <string>
+#include <vector>
+
+#include "chrome/browser/ui/zan/zan_overlay_floating_policy.h"
+#include "chrome/browser/ui/zan/zan_popup.h"
+
+#define FROM_HERE 0
+
+namespace base {
+struct TaskQueue {
+  std::vector<std::function<void()>> tasks;
+  void PostTask(int, std::function<void()> cb) { tasks.push_back(std::move(cb)); }
+  void RunAll() {
+    while (!tasks.empty()) {
+      auto next = std::move(tasks);
+      tasks.clear();
+      for (auto& fn : next) fn();
+    }
+  }
+};
+struct SingleThreadTaskRunner {
+  static TaskQueue* GetCurrentDefault() {
+    static TaskQueue q;
+    return &q;
+  }
+};
+template <class T>
+struct WeakPtr {
+  std::shared_ptr<bool> alive;
+  T* ptr = nullptr;
+  explicit operator bool() const { return alive && *alive && ptr != nullptr; }
+  T* get() const { return (*this) ? ptr : nullptr; }
+};
+template <class T>
+struct WeakPtrFactory {
+  std::shared_ptr<bool> alive = std::make_shared<bool>(true);
+  T* ptr = nullptr;
+  explicit WeakPtrFactory(T* p) : ptr(p) {}
+  ~WeakPtrFactory() { *alive = false; }
+  WeakPtr<T> GetWeakPtr() const { return WeakPtr<T>{alive, ptr}; }
+};
+template <class C, class... Args>
+std::function<void()> BindOnce(void (C::*fn)(Args...), WeakPtr<C> self, Args... args) {
+  return [fn, self, args...]() {
+    if (self) (self.get()->*fn)(args...);
+  };
+}
+}  // namespace base
+
+namespace views {
+struct View {
+  virtual ~View() = default;
+};
+struct EventMonitor {};
+struct FocusManager {
+  const View* focused = nullptr;
+  const View* GetFocusedView() const { return focused; }
+};
+struct Widget {
+  bool paint_as_active = true;
+  bool ShouldPaintAsActive() const { return paint_as_active; }
+};
+}  // namespace views
+
+namespace zan {
+inline constexpr int kZanShellViewId = 42;
+inline bool IsShellEnabled() { return true; }
+
+struct ZanOverlayWidget {
+  std::string window_id = "win-1";
+  PopupOrigin current_origin{"win-1", "prof-1", {1, 1}, 1};
+  PopupOwner popup_owner_;
+  bool showing = false;
+  bool active = false;
+  int dismiss_popup_calls = 0;
+
+  bool IsShowing() const { return showing; }
+  bool IsActive() const { return active; }
+  bool HasOpenSidebarPopup() const {
+    return popup_owner_.HasSidebarPopupFor(current_origin, window_id);
+  }
+  bool HasPendingOrPresentedSidebarPopup() const {
+    return popup_owner_.HasPendingOrPresentedSidebarPopupFor(current_origin,
+                                                             window_id);
+  }
+  void BeginPendingPopup() {
+    popup_owner_.pending_origin = current_origin;
+    popup_owner_.pending_keep_open = true;
+  }
+  void OpenPopup(std::string id, int gen) {
+    popup_owner_ = {current_origin, std::move(id), gen};
+    showing = true;
+    active = true;
+  }
+  void ClosePopup() {
+    popup_owner_ = {};
+    showing = false;
+    active = false;
+  }
+  void DismissPopup() {
+    ++dismiss_popup_calls;
+    ClosePopup();
+  }
+  void OnBrowserWindowDeactivated() {
+    if (popup_owner_.generation == 0) {
+      popup_owner_.CancelPending();
+      return;
+    }
+    if (!showing || active) return;
+    ClosePopup();
+  }
+};
+
+struct ZanInvarSidebar {
+  bool open = false;
+  int dismiss_calls = 0;
+  std::function<void()> on_dismiss;
+  void DismissTransientPopovers() {
+    ++dismiss_calls;
+    open = false;
+    if (on_dismiss) on_dismiss();
+  }
+};
+
+class ZanShellView : public views::View {
+ public:
+  bool keep_focus = false;
+  bool sidebar_transient_open_ = false;
+  uint64_t flyout_focus_release_gen_ = 0;
+  std::unique_ptr<views::EventMonitor> sidebar_press_monitor_;
+  std::unique_ptr<ZanOverlayWidget> overlay_ = std::make_unique<ZanOverlayWidget>();
+  std::unique_ptr<ZanInvarSidebar> invar_sidebar_ = std::make_unique<ZanInvarSidebar>();
+  int release_focus_calls = 0;
+  base::WeakPtrFactory<ZanShellView> weak_factory_{this};
+
+  void SetSidebarTransientOpen(bool open) {
+    sidebar_transient_open_ = open;
+    if (open) {
+      invar_sidebar_->open = true;
+      sidebar_press_monitor_ = std::make_unique<views::EventMonitor>();
+    } else {
+      invar_sidebar_->open = false;
+      sidebar_press_monitor_.reset();
+    }
+  }
+  bool ShouldKeepFlyoutOpenForFocus(const views::View*) const { return keep_focus; }
+  void ReleaseFlyoutPassiveFocus() { ++release_focus_calls; }
+
+  void DismissSidebarTransientPopoversInternal(bool dismiss_active_host_popup);
+  void DismissSidebarTransientPopovers();
+  bool HasOpenSidebarTransientPopover() const;
+  bool HasDismissableSidebarTransientPopover() const;
+  void CancelFlyoutPassiveFocusRelease();
+  void ScheduleDismissSidebarTransientPopovers();
+  void CompleteDismissSidebarTransientPopovers(uint64_t generation);
+};
+
+''' + dismiss_methods + "\n" + transient_methods + r'''
+
+}  // namespace zan
+
+struct StateController {
+  bool collapsed = true;
+  bool IsCollapsed() const { return collapsed; }
+  bool IsExpandOnHoverEnabled() const { return true; }
+};
+
+struct RegionView {
+  StateController state;
+  StateController* state_controller_ = &state;
+  views::Widget widget;
+  views::FocusManager focus_mgr;
+  std::unique_ptr<zan::ZanShellView> shell = std::make_unique<zan::ZanShellView>();
+  views::View child_in_vts;
+  views::View webpage_view;
+  bool suppress_expand_on_hover_ = false;
+  bool is_expanded_on_hover_ = true;
+  bool mouse_hovered_ = false;
+  bool exit_poll_active = true;
+  int force_collapse_lock_count_ = 0;
+  int keep_current_state_lock_count_ = 0;
+  int hides = 0;
+  int reveals = 0;
+  int animations_started = 0;
+
+  views::Widget* GetWidget() { return &widget; }
+  views::FocusManager* GetFocusManager() { return &focus_mgr; }
+  bool Contains(const views::View* v) const {
+    return v == shell.get() || v == &child_in_vts;
+  }
+  views::View* GetViewByID(int id) {
+    return id == zan::kZanShellViewId ? shell.get() : nullptr;
+  }
+  const views::View* GetViewByID(int id) const {
+    return id == zan::kZanShellViewId ? shell.get() : nullptr;
+  }
+  bool IsMouseHovered() const { return mouse_hovered_; }
+  void ResetExpandOnHoverTimers() {}
+
+  void AnimateExpandOnHover(bool expand) {
+    is_expanded_on_hover_ = expand;
+    ResetExpandOnHoverTimers();
+''' + animate_shell_block + r'''
+    exit_poll_active = expand;
+    ++(expand ? reveals : hides);
+    ++animations_started;
+  }
+
+  void UpdateExpandOnHoverState(std::optional<bool> hovered = std::nullopt) {
+    if (!state_controller_->IsCollapsed()) {
+      ResetExpandOnHoverTimers();
+      is_expanded_on_hover_ = false;
+      exit_poll_active = false;
+      return;
+    }
+    if (force_collapse_lock_count_ > 0) {
+      if (is_expanded_on_hover_) {
+        AnimateExpandOnHover(/*expand=*/false);
+      }
+      return;
+    }
+    if (GetWidget() && !GetWidget()->ShouldPaintAsActive()) {
+      if (is_expanded_on_hover_) {
+        AnimateExpandOnHover(/*expand=*/false);
+      } else {
+        ResetExpandOnHoverTimers();
+      }
+      return;
+    }
+''' + expand_decision_block + r'''
+    if (!should_expand) {
+      if (is_expanded_on_hover_ && keep_current_state_lock_count_ == 0) {
+        AnimateExpandOnHover(/*expand=*/false);
+      } else {
+        ResetExpandOnHoverTimers();
+      }
+      return;
+    }
+  }
+
+  // Simulates ZanVtsHelper::CheckFlyoutExit() firing after debounce while
+  // cursor is outside the sidebar card.
+  void FireExitPollOutside() {
+    if (!exit_poll_active) return;
+    UpdateExpandOnHoverState(/*hovered=*/false);
+    if (!is_expanded_on_hover_) exit_poll_active = false;
+  }
+};
+
+int main() {
+  auto* queue = base::SingleThreadTaskRunner::GetCurrentDefault();
+
+  // 1) Inline menu: open -> pointer exits -> exit poll keeps flyout open ->
+  //    Esc closes menu -> next exit poll collapses flyout.
+  {
+    RegionView vts;
+    vts.focus_mgr.focused = &vts.webpage_view;
+    vts.shell->SetSidebarTransientOpen(true);
+    vts.FireExitPollOutside();
+    vts.FireExitPollOutside();
+    assert(vts.is_expanded_on_hover_ && vts.exit_poll_active && vts.hides == 0);
+    // Esc closes inline menu in Invar.
+    vts.shell->SetSidebarTransientOpen(false);
+    vts.FireExitPollOutside();
+    assert(!vts.is_expanded_on_hover_ && !vts.exit_poll_active && vts.hides == 1);
+    queue->RunAll();
+  }
+
+  // 2) Outside click dismisses inline menu -> next exit poll collapses flyout.
+  {
+    RegionView vts;
+    vts.focus_mgr.focused = nullptr;
+    vts.shell->SetSidebarTransientOpen(true);
+    vts.shell->invar_sidebar_->on_dismiss = [&] {
+      vts.shell->SetSidebarTransientOpen(false);
+    };
+    vts.FireExitPollOutside();
+    assert(vts.is_expanded_on_hover_ && vts.exit_poll_active);
+    vts.shell->DismissSidebarTransientPopovers();
+    assert(!vts.shell->HasOpenSidebarTransientPopover());
+    vts.FireExitPollOutside();
+    assert(!vts.is_expanded_on_hover_ && vts.hides == 1);
+    queue->RunAll();
+  }
+
+  // 3) Sidebar-owned host popup (pending -> presented -> A->B handoff -> close):
+  //    pointer leaves sidebar into host popup with webpage focus -> stays open;
+  //    non-popup Command Overlay (Cmd+K) does NOT keep collapsed flyout open.
+  {
+    RegionView vts;
+    vts.focus_mgr.focused = &vts.webpage_view;
+    // Command Overlay (Cmd+K) is NOT a sidebar popup.
+    vts.shell->overlay_->showing = true;
+    assert(!vts.shell->HasOpenSidebarTransientPopover());
+    vts.FireExitPollOutside();
+    assert(!vts.is_expanded_on_hover_ && vts.hides == 1);
+    vts.shell->overlay_->showing = false;
+
+    // Re-expand flyout, right-click tab -> pending popup -> presented popup A.
+    vts.AnimateExpandOnHover(true);
+    vts.shell->overlay_->BeginPendingPopup();
+    vts.FireExitPollOutside();
+    assert(vts.is_expanded_on_hover_ && vts.exit_poll_active);
+
+    vts.shell->overlay_->OpenPopup("tab-menu-a", 1);
+    // Browser deactivation caused by active host popup must NOT kill popup.
+    vts.shell->DismissSidebarTransientPopoversInternal(/*dismiss_active_host_popup=*/false);
+    assert(vts.shell->HasOpenSidebarTransientPopover());
+    vts.FireExitPollOutside();
+    assert(vts.is_expanded_on_hover_ && vts.exit_poll_active);
+
+    // A -> B handoff: close A, arm pending B, open B.
+    vts.shell->overlay_->ClosePopup();
+    vts.shell->overlay_->BeginPendingPopup();
+    vts.FireExitPollOutside();
+    assert(vts.is_expanded_on_hover_ && vts.exit_poll_active);
+    vts.shell->overlay_->OpenPopup("tab-menu-b", 2);
+    vts.FireExitPollOutside();
+    assert(vts.is_expanded_on_hover_ && vts.exit_poll_active);
+
+    // User closes popup B -> next exit poll collapses flyout.
+    vts.shell->overlay_->ClosePopup();
+    vts.FireExitPollOutside();
+    assert(!vts.is_expanded_on_hover_ && !vts.exit_poll_active);
+    queue->RunAll();
+  }
+
+  // 4) Window switch (browser deactivation) & pinned <-> floating mode switch.
+  {
+    RegionView vts;
+    vts.shell->overlay_->OpenPopup("space-menu", 3);
+    // Window switches to another app -> popup loses activation & browser stops painting active.
+    vts.shell->overlay_->active = false;
+    vts.widget.paint_as_active = false;
+    vts.UpdateExpandOnHoverState(/*hovered=*/true);
+    assert(!vts.is_expanded_on_hover_);
+    assert(vts.shell->overlay_->dismiss_popup_calls == 0);  // deferred, not synchronous!
+    queue->RunAll();
+    assert(vts.shell->overlay_->dismiss_popup_calls == 1);
+    assert(!vts.shell->HasOpenSidebarTransientPopover());
+
+    // Pinned <-> Floating mode switch.
+    vts.widget.paint_as_active = true;
+    vts.state.collapsed = false;
+    vts.UpdateExpandOnHoverState(/*hovered=*/false);
+    assert(!vts.is_expanded_on_hover_);
+    vts.state.collapsed = true;
+    vts.AnimateExpandOnHover(true);
+    vts.shell->SetSidebarTransientOpen(true);
+    vts.FireExitPollOutside();
+    assert(vts.is_expanded_on_hover_);
+    vts.shell->SetSidebarTransientOpen(false);
+    vts.FireExitPollOutside();
+    assert(!vts.is_expanded_on_hover_);
+    queue->RunAll();
+  }
+
+  // 5) P1 UAF regression: forced collapse schedules dismiss AFTER AnimateExpandOnHover
+  //    completes its state/animation updates; dismiss synchronously destroying
+  //    BOTH RegionView (owner) and ZanShellView must produce 0 UAF under ASan/UBSan.
+  {
+    auto vts = std::make_unique<RegionView>();
+    vts->shell->SetSidebarTransientOpen(true);
+    vts->shell->overlay_->OpenPopup("tab-menu-uaf", 4);
+    vts->shell->invar_sidebar_->on_dismiss = [&] {
+      vts.reset();  // synchronously destroys RegionView + ZanShellView!
+    };
+    vts->force_collapse_lock_count_ = 1;
+    vts->UpdateExpandOnHoverState(/*hovered=*/true);
+    // AnimateExpandOnHover finished cleanly before dismiss ran.
+    assert(vts && !vts->is_expanded_on_hover_ && vts->animations_started == 1);
+    assert(queue->tasks.size() == 1);
+    queue->RunAll();
+    assert(!vts);
+  }
+  return 0;
+}
+'''
+    compile_and_run(probe, "probe_flyout_transient_popover", tmp_dir=td)
+
+
+def run_texture_view_visibility_focus_probe(td: pathlib.Path) -> None:
+    """Compile and execute the real production `ZanInvarTextureViewWin`
+    `VisibilityChanged`, `IsAcceptingPointerInput`, `IsAcceptingKeyboardInput`,
+    and `SyncEventProcessingEnabled` directly from `zan_invar_texture_view_win.cc`."""
+    tex_src = (
+        ROOT / "engine" / "overlay" / "chrome" / "browser" / "ui" / "zan"
+        / "zan_invar_texture_view_win.cc"
+    ).read_text(encoding="utf-8")
+    vis_method = upto(
+        tex_src,
+        "void ZanInvarTextureViewWin::VisibilityChanged(",
+        "\nvoid ZanInvarTextureViewWin::RemovedFromWidget()",
+    )
+    sync_methods = upto(
+        tex_src,
+        "bool ZanInvarTextureViewWin::IsAcceptingPointerInput() const {",
+        "\nvoid ZanInvarTextureViewWin::SetBlurCallback(",
+    )
+    probe = r'''
+#include <cassert>
+#include <cstdint>
+#include <memory>
+#include <string>
+
+#include "chrome/browser/ui/zan/zan_texture_embed_policy.h"
+
+namespace views {
+struct View {
+  enum class FocusBehavior { NEVER, ALWAYS };
+  bool drawn_ = false;
+  bool can_process_events_ = false;
+  bool has_focus_ = false;
+  FocusBehavior focus_behavior_ = FocusBehavior::NEVER;
+
+  bool IsDrawn() const { return drawn_; }
+  bool HasFocus() const { return has_focus_; }
+  bool IsFocusable() const { return focus_behavior_ != FocusBehavior::NEVER; }
+  void SetCanProcessEventsWithinSubtree(bool v) { can_process_events_ = v; }
+  void SetFocusBehavior(FocusBehavior fb) { focus_behavior_ = fb; }
+};
+}  // namespace views
+
+namespace base {
+template <class T>
+struct WeakPtr {
+  std::shared_ptr<bool> alive;
+  T* ptr = nullptr;
+  explicit operator bool() const { return alive && *alive && ptr != nullptr; }
+};
+template <class T>
+struct WeakPtrFactory {
+  std::shared_ptr<bool> alive = std::make_shared<bool>(true);
+  T* ptr = nullptr;
+  explicit WeakPtrFactory(T* p) : ptr(p) {}
+  ~WeakPtrFactory() { *alive = false; }
+  WeakPtr<T> GetWeakPtr() const { return WeakPtr<T>{alive, ptr}; }
+};
+}  // namespace base
+
+namespace zan {
+struct ZanInvarLoader {
+  bool loaded = true;
+  bool ptr_support = true;
+  bool text_support = true;
+  static int last_visible;
+  static int set_visible_calls;
+  static int push_snapshot_calls;
+
+  static ZanInvarLoader* Get() {
+    static ZanInvarLoader inst;
+    return &inst;
+  }
+  bool is_loaded() const { return loaded; }
+  bool HasTexturePointerInputSupport() const { return ptr_support; }
+  bool HasTextureTextInputSupport() const { return text_support; }
+  static void SetTexVis(int32_t, int32_t v) {
+    last_visible = v;
+    ++set_visible_calls;
+  }
+  static void PushSnap(int32_t, const char*, uint32_t) {
+    ++push_snapshot_calls;
+  }
+  auto set_texture_visible() const { return &SetTexVis; }
+  auto push_snapshot() const { return &PushSnap; }
+};
+int ZanInvarLoader::last_visible = -1;
+int ZanInvarLoader::set_visible_calls = 0;
+int ZanInvarLoader::push_snapshot_calls = 0;
+
+struct ZanWinVsyncPump {
+  int kick_calls = 0;
+  static ZanWinVsyncPump* Get() {
+    static ZanWinVsyncPump inst;
+    return &inst;
+  }
+  void Kick(uint64_t) { ++kick_calls; }
+};
+
+class ZanInvarTextureViewWin : public views::View {
+ public:
+  void VisibilityChanged(views::View* starting_from, bool visible);
+  bool IsAcceptingPointerInput() const;
+  bool IsAcceptingKeyboardInput() const;
+  void SyncEventProcessingEnabled();
+
+  void CancelPointerCaptureAndLeave() { ++cancel_pointer_calls; }
+  void StopFirstFrameTimer() { ++stop_first_frame_calls; }
+  void StartFirstFrameTimerIfNeeded() { ++start_first_frame_calls; }
+  void SyncTextureSize() { ++sync_texture_size_calls; }
+  void ClearLayerTexture() {
+    ++clear_layer_calls;
+    recovery_.has_active_layer_resource = false;
+    SyncEventProcessingEnabled();
+  }
+  void NotifyFrameStateChanged() { ++notify_frame_state_calls; }
+  void BeginInput() { ++begin_input_calls; }
+  void EndInput() { ++end_input_calls; }
+
+  bool interactive_ = true;
+  int32_t surface_id_ = 1;
+  std::string last_snapshot_;
+  TextureVisibilityGate visibility_gate_;
+  TextureRecoveryState recovery_;
+  int cancel_pointer_calls = 0;
+  int stop_first_frame_calls = 0;
+  int start_first_frame_calls = 0;
+  int sync_texture_size_calls = 0;
+  int clear_layer_calls = 0;
+  int notify_frame_state_calls = 0;
+  int begin_input_calls = 0;
+  int end_input_calls = 0;
+  base::WeakPtrFactory<ZanInvarTextureViewWin> weak_factory_{this};
+};
+
+''' + vis_method + "\n" + sync_methods + r'''
+
+}  // namespace zan
+
+int main() {
+  using namespace zan;
+  ZanInvarTextureViewWin view;
+
+  // 1) First frame arrives while view is still hidden (before SetVisible(true)):
+  //    SyncEventProcessingEnabled() runs while IsDrawn()==false -> FocusBehavior::NEVER.
+  view.drawn_ = false;
+  view.recovery_.has_active_layer_resource = true;
+  view.SyncEventProcessingEnabled();
+  assert(view.can_process_events_);
+  assert(view.focus_behavior_ == views::View::FocusBehavior::NEVER);
+  assert(!view.IsFocusable());
+
+  // 2) SyncWinFlyoutTextureHost calls SetVisible(true) -> VisibilityChanged(this, true)
+  //    with IsDrawn()==true -> MUST resync FocusBehavior to ALWAYS so clicks can RequestFocus().
+  view.drawn_ = true;
+  view.VisibilityChanged(&view, true);
+  assert(view.focus_behavior_ == views::View::FocusBehavior::ALWAYS);
+  assert(view.IsFocusable());
+  assert(view.can_process_events_);
+  assert(view.begin_input_calls == 1);
+
+  // 3) Ancestor hides -> VisibilityChanged(ancestor, false) with IsDrawn()==false
+  //    MUST switch FocusBehavior back to NEVER and call EndInput().
+  views::View ancestor;
+  view.drawn_ = false;
+  const int prev_end = view.end_input_calls;
+  view.VisibilityChanged(&ancestor, false);
+  assert(view.focus_behavior_ == views::View::FocusBehavior::NEVER);
+  assert(!view.IsFocusable());
+  assert(!view.can_process_events_);
+  assert(view.end_input_calls > prev_end);
+
+  // 4) Even if surface_id_ == 0 (early-return path), hiding still clears focusability.
+  view.focus_behavior_ = views::View::FocusBehavior::ALWAYS;
+  view.surface_id_ = 0;
+  view.drawn_ = false;
+  view.VisibilityChanged(&ancestor, false);
+  assert(view.focus_behavior_ == views::View::FocusBehavior::NEVER);
+  assert(!view.IsFocusable());
+  return 0;
+}
+'''
+    compile_and_run(probe, "probe_texture_view_visibility_focus", tmp_dir=td)
+
+
+def run_popup_pending_and_handoff_probe(td: pathlib.Path) -> None:
+    """Compile and execute the real production `ZanOverlayWidget::HandlePopup`,
+    `DismissPopup`, `OnBrowserWindowDeactivated`, and `HasOpenSidebarPopup`
+    from `zan_overlay_widget.cc` together with the real `CheckFlyoutExit`
+    extracted from `0004-sidebar-and-frame.patch`."""
+    overlay_src = (
+        ROOT / "engine" / "overlay" / "chrome" / "browser" / "ui" / "zan"
+        / "zan_overlay_widget.cc"
+    ).read_text(encoding="utf-8")
+    rect_dict = upto(
+        overlay_src,
+        "base::DictValue RectDict(",
+        "\ngfx::Rect FloatingBoostBoundsFor(",
+    )
+    handle_popup = upto(
+        overlay_src,
+        "base::Value ZanOverlayWidget::HandlePopup(",
+        "\nbool ZanOverlayWidget::CanPresentPopup(",
+    )
+    dismiss_popup = upto(
+        overlay_src,
+        "void ZanOverlayWidget::DismissPopup() {",
+        "\nbool ZanOverlayWidget::ClosePopup(",
+    )
+    deactivated_and_query = upto(
+        overlay_src,
+        "bool ZanOverlayWidget::HasOpenSidebarPopup() const {",
+        "\nvoid ZanOverlayWidget::ArmPendingSidebarPopupExpiry(",
+    )
+    sidebar_src = (
+        ROOT / "engine" / "overlay" / "chrome" / "browser" / "ui" / "zan"
+        / "zan_invar_sidebar.cc"
+    ).read_text(encoding="utf-8")
+    sidebar_dispatch_body = upto(
+        sidebar_src,
+        "              auto caller_is_live = [&] {",
+        "\n            },\n            weak_factory_.GetWeakPtr(), overlay->root_revision()",
+    )
+    shell_src = (
+        ROOT / "engine" / "overlay" / "chrome" / "browser" / "ui" / "zan"
+        / "zan_shell_view.cc"
+    ).read_text(encoding="utf-8")
+    shell_dismiss_methods = upto(
+        shell_src,
+        "void ZanShellView::DismissSidebarTransientPopoversInternal(",
+        "\nvoid ZanShellView::OnEvent(",
+    )
+    shell_deactivate_block = upto(
+        shell_src,
+        "  if (!active) {\n    auto weak = weak_factory_.GetWeakPtr();",
+        "\n}\n\nvoid ZanShellView::ResetSidebarObservation()",
+    )
+    shell_transient_methods = upto(
+        shell_src,
+        "bool ZanShellView::HasOpenSidebarTransientPopover() const {",
+        "\nvoid ZanShellView::ReleaseFlyoutPassiveFocus()",
+    )
+    patch = (ROOT / "engine" / "patches" / "0004-sidebar-and-frame.patch").read_text(
+        encoding="utf-8"
+    )
+    apply_src = "\n".join(
+        ln[1:]
+        for ln in patch.splitlines()
+        if ln.startswith(("+", " ")) and not ln.startswith("+++ ")
+    )
+    check_flyout_exit = upto(
+        apply_src,
+        "  void CheckFlyoutExit() {",
+        "\n  raw_ptr<VerticalTabStripRegionView> vts_;",
+    )
+    probe = r'''
+#include <algorithm>
+#include <cassert>
+#include <cmath>
+#include <cstdint>
+#include <functional>
+#include <limits>
+#include <map>
+#include <memory>
+#include <optional>
+#include <string>
+#include <variant>
+#include <vector>
+
+#include "chrome/browser/ui/zan/zan_overlay_floating_policy.h"
+#include "chrome/browser/ui/zan/zan_popup.h"
+#include "chrome/browser/ui/zan/zan_win_layout_policy.h"
+
+#define FROM_HERE 0
+
+namespace gfx {
+struct Point {
+  int x_ = 0, y_ = 0;
+  int x() const { return x_; }
+  int y() const { return y_; }
+};
+struct Rect {
+  int x_ = 0, y_ = 0, w_ = 0, h_ = 0;
+  int x() const { return x_; }
+  int y() const { return y_; }
+  int width() const { return w_; }
+  int height() const { return h_; }
+  bool IsEmpty() const { return w_ <= 0 || h_ <= 0; }
+  void Offset(int dx, int dy) { x_ += dx; y_ += dy; }
+  void Intersect(const Rect& other) {
+    int nx = std::max(x_, other.x_);
+    int ny = std::max(y_, other.y_);
+    int nr = std::min(x_ + w_, other.x_ + other.w_);
+    int nb = std::min(y_ + h_, other.y_ + other.h_);
+    x_ = nx; y_ = ny; w_ = std::max(0, nr - nx); h_ = std::max(0, nb - ny);
+  }
+};
+}  // namespace gfx
+
+namespace base {
+struct TimeDelta {
+  int64_t ms = 0;
+  bool operator>=(const TimeDelta& o) const { return ms >= o.ms; }
+};
+inline TimeDelta Milliseconds(int64_t ms) { return {ms}; }
+struct TimeTicks {
+  int64_t ms = 0;
+  static inline int64_t now_ms = 0;
+  static TimeTicks Now() { return {now_ms}; }
+  TimeDelta operator-(const TimeTicks& o) const { return {ms - o.ms}; }
+};
+
+class Value;
+class DictValue {
+ public:
+  std::map<std::string, std::shared_ptr<Value>> entries;
+  void Set(const std::string& k, int v);
+  void Set(const std::string& k, double v);
+  void Set(const std::string& k, const std::string& v);
+  void Set(const std::string& k, DictValue v);
+  const std::string* FindString(const std::string& k) const;
+  std::optional<int> FindInt(const std::string& k) const;
+  std::optional<double> FindDouble(const std::string& k) const;
+  const DictValue* FindDict(const std::string& k) const;
+  DictValue Clone() const;
+};
+
+class Value {
+ public:
+  std::variant<std::monostate, bool, int, double, std::string, DictValue> data;
+  Value() = default;
+  explicit Value(bool b) : data(b) {}
+  explicit Value(int i) : data(i) {}
+  explicit Value(double d) : data(d) {}
+  explicit Value(std::string s) : data(std::move(s)) {}
+  explicit Value(const char* s) : data(std::string(s)) {}
+  explicit Value(DictValue d) : data(std::move(d)) {}
+  bool is_none() const { return std::holds_alternative<std::monostate>(data); }
+  bool is_int() const { return std::holds_alternative<int>(data); }
+  bool is_string() const { return std::holds_alternative<std::string>(data); }
+  int GetInt() const { return std::get<int>(data); }
+  const std::string& GetString() const { return std::get<std::string>(data); }
+};
+
+void DictValue::Set(const std::string& k, int v) { entries[k] = std::make_shared<Value>(v); }
+void DictValue::Set(const std::string& k, double v) { entries[k] = std::make_shared<Value>(v); }
+void DictValue::Set(const std::string& k, const std::string& v) { entries[k] = std::make_shared<Value>(v); }
+void DictValue::Set(const std::string& k, DictValue v) { entries[k] = std::make_shared<Value>(std::move(v)); }
+const std::string* DictValue::FindString(const std::string& k) const {
+  auto it = entries.find(k);
+  if (it == entries.end() || !std::holds_alternative<std::string>(it->second->data)) return nullptr;
+  return &std::get<std::string>(it->second->data);
+}
+std::optional<int> DictValue::FindInt(const std::string& k) const {
+  auto it = entries.find(k);
+  if (it == entries.end() || !std::holds_alternative<int>(it->second->data)) return std::nullopt;
+  return std::get<int>(it->second->data);
+}
+std::optional<double> DictValue::FindDouble(const std::string& k) const {
+  auto it = entries.find(k);
+  if (it == entries.end()) return std::nullopt;
+  if (std::holds_alternative<double>(it->second->data)) return std::get<double>(it->second->data);
+  if (std::holds_alternative<int>(it->second->data)) return static_cast<double>(std::get<int>(it->second->data));
+  return std::nullopt;
+}
+const DictValue* DictValue::FindDict(const std::string& k) const {
+  auto it = entries.find(k);
+  if (it == entries.end() || !std::holds_alternative<DictValue>(it->second->data)) return nullptr;
+  return &std::get<DictValue>(it->second->data);
+}
+DictValue DictValue::Clone() const {
+  DictValue out;
+  for (const auto& [k, v] : entries) {
+    if (std::holds_alternative<DictValue>(v->data)) {
+      out.entries[k] = std::make_shared<Value>(std::get<DictValue>(v->data).Clone());
+    } else {
+      out.entries[k] = std::make_shared<Value>(*v);
+    }
+  }
+  return out;
+}
+
+struct TaskQueue {
+  std::vector<std::function<void()>> tasks;
+  void PostTask(int, std::function<void()> cb) { tasks.push_back(std::move(cb)); }
+  void RunAll() {
+    while (!tasks.empty()) {
+      auto next = std::move(tasks);
+      tasks.clear();
+      for (auto& fn : next) fn();
+    }
+  }
+};
+struct SequencedTaskRunner {
+  static TaskQueue* GetCurrentDefault() {
+    static TaskQueue q;
+    return &q;
+  }
+};
+struct SingleThreadTaskRunner {
+  static TaskQueue* GetCurrentDefault() {
+    return SequencedTaskRunner::GetCurrentDefault();
+  }
+};
+template <class T>
+struct WeakPtr {
+  std::shared_ptr<bool> alive;
+  T* ptr = nullptr;
+  explicit operator bool() const { return alive && *alive && ptr != nullptr; }
+  T* get() const { return (*this) ? ptr : nullptr; }
+  T* operator->() const { return ptr; }
+};
+template <class T>
+struct WeakPtrFactory {
+  std::shared_ptr<bool> alive = std::make_shared<bool>(true);
+  T* ptr = nullptr;
+  explicit WeakPtrFactory(T* p) : ptr(p) {}
+  ~WeakPtrFactory() { *alive = false; }
+  WeakPtr<T> GetWeakPtr() const { return WeakPtr<T>{alive, ptr}; }
+};
+template <class C, class... Args>
+std::function<void()> BindOnce(void (C::*fn)(Args...), WeakPtr<C> self, Args... args) {
+  return [fn, self, args...]() {
+    if (self) (self.get()->*fn)(args...);
+  };
+}
+template <class Fn, class... Args>
+std::function<void()> BindOnce(Fn fn, Args... args) {
+  return [fn = std::move(fn), args...]() mutable { fn(args...); };
+}
+}  // namespace base
+
+namespace views {
+struct EventMonitor {};
+struct Widget {
+  bool active = true;
+  bool IsActive() const { return active; }
+};
+}  // namespace views
+
+namespace zan {
+namespace {
+''' + rect_dict + r'''
+}  // namespace
+
+class ZanOverlayWidget;
+class ZanShellView;
+
+struct ZanContentWindowDragController {
+  void ResetDragState() {}
+};
+
+struct ZanInvarSidebar {
+  PopupOrigin origin{"win-1", "prof-1", {1, 10}, 1};
+  ZanShellView* shell_view_ = nullptr;
+  gfx::Rect work_area{0, 0, 1280, 800};
+  gfx::Point sb_origin{0, 0};
+  int reply_count = 0;
+  bool last_reply_ok = false;
+  base::Value last_reply_val;
+  int inline_dismiss_calls = 0;
+  PopupOrigin CurrentPopupOrigin() const { return origin; }
+  bool PointerStartedInSidebar(bool kb) const { return kb; }
+  gfx::Rect PopupScreenWorkArea() const { return work_area; }
+  gfx::Point SidebarOriginInScreen() const { return sb_origin; }
+  void DismissTransientPopovers() { ++inline_dismiss_calls; }
+  void Reply(int, uint64_t, bool ok, const base::Value& v) {
+    ++reply_count;
+    last_reply_ok = ok;
+    last_reply_val = v;
+  }
+};
+
+class ZanOverlayWidget {
+ public:
+  std::string window_id_ = "win-1";
+  views::Widget browser_widget;
+  ZanInvarSidebar sidebar;
+  ZanInvarSidebar* invar_sidebar_ = &sidebar;
+  PopupOwner popup_owner_;
+  gfx::Rect popup_screen_bounds_;
+  base::DictValue last_overlay_request_;
+  int overlay_open_seq_ = 0;
+  uint64_t root_revision_ = 0;
+  bool showing_ = false;
+  bool active_ = false;
+  int close_calls = 0;
+  int arm_expiry_calls = 0;
+  std::string last_close_reason;
+  base::WeakPtrFactory<ZanOverlayWidget> weak_factory_{this};
+
+  views::Widget* GetBrowserWidget() { return &browser_widget; }
+  uint64_t root_revision() const { return root_revision_; }
+  PopupSurface surface() const { return {99, 1}; }
+  bool CanPresentPopup() const { return true; }
+  bool IsShowing() const { return showing_; }
+  bool IsActive() const { return active_; }
+  void ArmPendingSidebarPopupExpiry(const PopupOrigin&) { ++arm_expiry_calls; }
+  void SyncBounds() {}
+  void PushInvarOverlayDeltaOnly(const base::DictValue&, bool) {}
+  bool Show(base::DictValue req) {
+    ++overlay_open_seq_;
+    last_overlay_request_ = std::move(req);
+    showing_ = true;
+    // Simulate macOS ShowInactive() -> Activate(): initially not active yet.
+    active_ = false;
+    return true;
+  }
+  bool ClosePopup(const std::string& reason) {
+    if (!popup_owner_.generation) return false;
+    ++close_calls;
+    last_close_reason = reason;
+    popup_owner_.ClearPresented();
+    ++root_revision_;
+    showing_ = false;
+    active_ = false;
+    return true;
+  }
+
+  base::Value HandlePopup(const std::string& method,
+                          const base::DictValue& params,
+                          PopupSurface caller,
+                          const PopupOrigin& origin,
+                          const gfx::Rect& work_area,
+                          const gfx::Point& sidebar_origin_in_screen);
+  void DismissPopup();
+  bool HasOpenSidebarPopup() const;
+  bool HasPendingOrPresentedSidebarPopup() const;
+  bool ConsumeCancelledPendingPopup(std::string_view popup_id);
+  void OnBrowserWindowDeactivated();
+};
+
+class ZanShellView {
+ public:
+  bool sidebar_transient_open_ = false;
+  uint64_t flyout_focus_release_gen_ = 0;
+  std::unique_ptr<views::EventMonitor> sidebar_press_monitor_;
+  std::unique_ptr<ZanOverlayWidget> overlay_;
+  ZanInvarSidebar* invar_sidebar_ = nullptr;
+  std::unique_ptr<ZanContentWindowDragController> content_window_drag_;
+  int release_focus_calls = 0;
+  base::WeakPtrFactory<ZanShellView> weak_factory_{this};
+
+  ZanOverlayWidget* overlay() const { return overlay_.get(); }
+  void ReleaseFlyoutPassiveFocus() { ++release_focus_calls; }
+  void DismissSidebarTransientPopoversInternal(bool dismiss_active_host_popup);
+  void DismissSidebarTransientPopovers();
+  bool HasOpenSidebarTransientPopover() const;
+  bool HasDismissableSidebarTransientPopover() const;
+  void CancelFlyoutPassiveFocusRelease();
+  void ScheduleDismissSidebarTransientPopovers();
+  void CompleteDismissSidebarTransientPopovers(uint64_t generation);
+  void OnWidgetActivationChanged(views::Widget*, bool active) {
+''' + shell_deactivate_block + r'''
+  }
+};
+
+''' + handle_popup + "\n" + dismiss_popup + "\n" + deactivated_and_query + "\n" + shell_dismiss_methods + "\n" + shell_transient_methods + r'''
+
+// Runs the EXACT production ZanInvarSidebar::HandleInvokeJson PostTask lambda
+// body extracted from zan_invar_sidebar.cc.
+void DispatchQueuedSidebarPopup(ZanInvarSidebar* self,
+                                uint64_t revision,
+                                PopupOrigin origin,
+                                PopupCaller caller,
+                                uint64_t id,
+                                std::string method,
+                                base::DictValue params) {
+''' + sidebar_dispatch_body + r'''
+}
+
+}  // namespace zan
+
+struct StateController {};
+struct BrowserView {};
+inline bool ZanSidebarCanFloat(BrowserView*, StateController*) { return true; }
+
+struct ExitPollHarness {
+  StateController state;
+  BrowserView bv;
+  StateController* state_controller_ = &state;
+  BrowserView* browser_view_ = &bv;
+  bool in_keep_alive = false;
+  bool expanded = true;
+  bool poll_running = true;
+  std::optional<base::TimeTicks> outside_since_;
+  template <class Fn>
+  struct Callback {
+    Fn fn;
+    auto Run() const { return fn(); }
+  };
+  Callback<std::function<bool()>> is_expanded_cb_{[this] { return expanded; }};
+  Callback<std::function<void()>> try_collapse_cb_;
+  bool IsCursorInKeepAliveZone() const { return in_keep_alive; }
+  void StopFlyoutExitPoll() { poll_running = false; }
+
+''' + check_flyout_exit + r'''
+};
+
+base::DictValue MakeGeomParams(const std::string& id) {
+  base::DictValue p;
+  if (!id.empty()) p.Set("popupId", id);
+  return p;
+}
+
+base::DictValue MakePopupOpenParams(const std::string& id, const std::string& source) {
+  base::DictValue p;
+  p.Set("popupId", id);
+  p.Set("openerToken", "tok-1");
+  p.Set("inputSource", source);
+  p.Set("payload", "{}");
+  base::DictValue r;
+  r.Set("x", 10); r.Set("y", 20); r.Set("w", 160); r.Set("h", 120);
+  p.Set("boundsLocalDip", r.Clone());
+  p.Set("anchorLocalDip", std::move(r));
+  return p;
+}
+
+int main() {
+  using namespace zan;
+  auto* queue = base::SequencedTaskRunner::GetCurrentDefault();
+  const gfx::Rect work_area{0, 0, 1280, 800};
+  const gfx::Point sb_origin{0, 0};
+
+  // 1) P1-1: popupGeometry -> DismissPopup -> late popupOpen MUST return
+  //    "dismissed" across all 4 (tab/folder x pointer/keyboard) combinations;
+  //    a fresh popupGeometry -> popupOpen afterwards opens cleanly.
+  const std::pair<std::string, std::string> combos[4] = {
+      {"tab-1", "pointer"}, {"tab-2", "keyboard"},
+      {"folder-1", "pointer"}, {"folder-2", "keyboard"},
+  };
+  for (const auto& [kind, src] : combos) {
+    ZanOverlayWidget overlay;
+    const PopupOrigin origin = overlay.sidebar.origin;
+    auto geom = overlay.HandlePopup("popupGeometry", MakeGeomParams(kind),
+                                    origin.surface, origin, work_area, sb_origin);
+    assert(!geom.is_none());
+    assert(overlay.HasOpenSidebarPopup());
+    overlay.DismissPopup();
+    assert(!overlay.HasOpenSidebarPopup());
+    auto late = overlay.HandlePopup("popupOpen", MakePopupOpenParams(kind, src),
+                                    origin.surface, origin, work_area, sb_origin);
+    assert(late.is_string() && late.GetString() == "dismissed");
+    assert(overlay.popup_owner_.generation == 0 && !overlay.IsShowing());
+    assert(!overlay.HasOpenSidebarPopup());
+
+    // Subsequent fresh popupGeometry -> popupOpen succeeds cleanly.
+    const std::string fresh = kind + "-next";
+    auto geom2 = overlay.HandlePopup("popupGeometry", MakeGeomParams(fresh),
+                                     origin.surface, origin, work_area, sb_origin);
+    assert(!geom2.is_none());
+    auto ok = overlay.HandlePopup("popupOpen", MakePopupOpenParams(fresh, src),
+                                  origin.surface, origin, work_area, sb_origin);
+    assert(ok.is_int() && ok.GetInt() > 0 && overlay.IsShowing());
+    assert(overlay.HasOpenSidebarPopup());
+  }
+
+  // 2) P2 (250ms pending keep-open expiry):
+  //    a) ExpirePendingKeepOpen drops flyout keep-open WITHOUT marking cancelled:
+  //       a slow but legitimate popupOpen still opens cleanly (not "dismissed").
+  //    b) ExpirePendingKeepOpen followed by DismissPopup (e.g. flyout collapse)
+  //       STILL cancels pending_id so a late popupOpen returns "dismissed".
+  {
+    ZanOverlayWidget overlay;
+    const PopupOrigin origin = overlay.sidebar.origin;
+    auto geom = overlay.HandlePopup("popupGeometry", MakeGeomParams("slow-1"),
+                                    origin.surface, origin, work_area, sb_origin);
+    assert(!geom.is_none() && overlay.HasOpenSidebarPopup());
+    overlay.popup_owner_.ExpirePendingKeepOpen();
+    assert(!overlay.HasOpenSidebarPopup());
+    auto ok = overlay.HandlePopup("popupOpen", MakePopupOpenParams("slow-1", "pointer"),
+                                  origin.surface, origin, work_area, sb_origin);
+    assert(ok.is_int() && ok.GetInt() > 0 && overlay.IsShowing());
+    overlay.DismissPopup();
+
+    auto geom2 = overlay.HandlePopup("popupGeometry", MakeGeomParams("slow-2"),
+                                     origin.surface, origin, work_area, sb_origin);
+    assert(!geom2.is_none() && overlay.HasOpenSidebarPopup());
+    overlay.popup_owner_.ExpirePendingKeepOpen();
+    assert(!overlay.HasOpenSidebarPopup());
+    overlay.DismissPopup();
+    auto late = overlay.HandlePopup("popupOpen", MakePopupOpenParams("slow-2", "pointer"),
+                                    origin.surface, origin, work_area, sb_origin);
+    assert(late.is_string() && late.GetString() == "dismissed");
+    assert(overlay.popup_owner_.generation == 0 && !overlay.IsShowing());
+  }
+
+  // 2d) R5/R6 P1: presented A + pending B -> queued popupOpen(B) captured old
+  //     root_revision_ -> DismissPopup() closes A and bumps root_revision_ ->
+  //     PRODUCTION zan_invar_sidebar.cc dispatch lambda takes revision !=
+  //     root_revision() and MUST still return ok=false, "dismissed" (not null).
+  {
+    ZanShellView shell;
+    shell.overlay_ = std::make_unique<ZanOverlayWidget>();
+    shell.invar_sidebar_ = &shell.overlay_->sidebar;
+    shell.overlay_->sidebar.shell_view_ = &shell;
+    auto& overlay = *shell.overlay_;
+    const PopupOrigin origin = overlay.sidebar.origin;
+    const PopupCaller caller{origin.surface, /*sidebar=*/true};
+
+    DispatchQueuedSidebarPopup(&overlay.sidebar, overlay.root_revision(),
+                               origin, caller, 1, "popupGeometry",
+                               MakeGeomParams("menu-A"));
+    assert(overlay.sidebar.last_reply_ok);
+    DispatchQueuedSidebarPopup(&overlay.sidebar, overlay.root_revision(),
+                               origin, caller, 2, "popupOpen",
+                               MakePopupOpenParams("menu-A", "pointer"));
+    assert(overlay.sidebar.last_reply_ok && overlay.IsShowing());
+    DispatchQueuedSidebarPopup(&overlay.sidebar, overlay.root_revision(),
+                               origin, caller, 3, "popupGeometry",
+                               MakeGeomParams("menu-B"));
+    assert(overlay.sidebar.last_reply_ok);
+
+    const uint64_t queued_revision = overlay.root_revision();
+    overlay.DismissPopup();
+    assert(overlay.root_revision() != queued_revision);
+    assert(!overlay.IsShowing() && !overlay.HasOpenSidebarPopup());
+
+    DispatchQueuedSidebarPopup(&overlay.sidebar, queued_revision,
+                               origin, caller, 4, "popupOpen",
+                               MakePopupOpenParams("menu-B", "pointer"));
+    assert(!overlay.sidebar.last_reply_ok);
+    assert(overlay.sidebar.last_reply_val.is_string() &&
+           overlay.sidebar.last_reply_val.GetString() == "dismissed");
+  }
+
+  // 2e) R6 P1: after 250ms ExpirePendingKeepOpen(), HasOpenSidebarTransientPopover()
+  //     is false (flyout can collapse), while ALL THREE production ZanShellView
+  //     cancel entry points still cancel pending_id so late popupOpen returns
+  //     ok=false, "dismissed":
+  //     (i) explicit DismissSidebarTransientPopovers()
+  //     (ii) window deactivation OnWidgetActivationChanged(nullptr, false)
+  //     (iii) forced collapse ScheduleDismissSidebarTransientPopovers() -> Complete...
+  for (int path = 0; path < 3; ++path) {
+    ZanShellView shell;
+    shell.overlay_ = std::make_unique<ZanOverlayWidget>();
+    shell.invar_sidebar_ = &shell.overlay_->sidebar;
+    shell.overlay_->sidebar.shell_view_ = &shell;
+    auto& overlay = *shell.overlay_;
+    const PopupOrigin origin = overlay.sidebar.origin;
+    const PopupCaller caller{origin.surface, /*sidebar=*/true};
+    const std::string pid = "expired-" + std::to_string(path);
+
+    DispatchQueuedSidebarPopup(&overlay.sidebar, overlay.root_revision(),
+                               origin, caller, 10, "popupGeometry",
+                               MakeGeomParams(pid));
+    assert(overlay.sidebar.last_reply_ok);
+    assert(shell.HasOpenSidebarTransientPopover());
+    assert(shell.HasDismissableSidebarTransientPopover());
+
+    // 250ms keep-open expiry drops keep-open while preserving dismissable pending.
+    overlay.popup_owner_.ExpirePendingKeepOpen();
+    assert(!shell.HasOpenSidebarTransientPopover());
+    assert(shell.HasDismissableSidebarTransientPopover());
+
+    if (path == 0) {
+      shell.DismissSidebarTransientPopovers();
+    } else if (path == 1) {
+      shell.OnWidgetActivationChanged(nullptr, false);
+    } else {
+      shell.ScheduleDismissSidebarTransientPopovers();
+      assert(queue->tasks.size() == 1);
+      queue->RunAll();
+    }
+    assert(!shell.HasDismissableSidebarTransientPopover());
+
+    // Late popupOpen(pid) through production dispatch MUST return ok=false, "dismissed".
+    DispatchQueuedSidebarPopup(&overlay.sidebar, overlay.root_revision(),
+                               origin, caller, 11, "popupOpen",
+                               MakePopupOpenParams(pid, "pointer"));
+    assert(!overlay.sidebar.last_reply_ok);
+    assert(overlay.sidebar.last_reply_val.is_string() &&
+           overlay.sidebar.last_reply_val.GetString() == "dismissed");
+    assert(!overlay.IsShowing() && overlay.popup_owner_.generation == 0);
+  }
+
+  // 2b) Interleaved A/B: A cancelled -> B popupGeometry(B) -> late popupOpen(A)
+  //     returns "dismissed" without clearing B -> popupOpen(B) still opens!
+  {
+    ZanOverlayWidget overlay;
+    const PopupOrigin origin = overlay.sidebar.origin;
+    assert(!overlay.HandlePopup("popupGeometry", MakeGeomParams("menu-A"),
+                                origin.surface, origin, work_area, sb_origin).is_none());
+    overlay.DismissPopup();
+    assert(!overlay.HasOpenSidebarPopup());
+    assert(!overlay.HandlePopup("popupGeometry", MakeGeomParams("menu-B"),
+                                origin.surface, origin, work_area, sb_origin).is_none());
+    assert(overlay.HasOpenSidebarPopup());
+    auto late_a = overlay.HandlePopup("popupOpen", MakePopupOpenParams("menu-A", "pointer"),
+                                      origin.surface, origin, work_area, sb_origin);
+    assert(late_a.is_string() && late_a.GetString() == "dismissed");
+    assert(overlay.HasOpenSidebarPopup());  // B's pending registration survives!
+    auto ok_b = overlay.HandlePopup("popupOpen", MakePopupOpenParams("menu-B", "pointer"),
+                                    origin.surface, origin, work_area, sb_origin);
+    assert(ok_b.is_int() && ok_b.GetInt() > 0 && overlay.IsShowing());
+    assert(overlay.popup_owner_.id == "menu-B");
+  }
+
+  // 2c) Presented A + pending B -> DismissPopup() -> ClosePopup preserves
+  //     cancelled_pending_id("menu-B") -> late popupOpen(B) returns "dismissed"
+  //     and CheckFlyoutExit collapses flyout.
+  {
+    ZanOverlayWidget overlay;
+    const PopupOrigin origin = overlay.sidebar.origin;
+    assert(!overlay.HandlePopup("popupGeometry", MakeGeomParams("menu-A"),
+                                origin.surface, origin, work_area, sb_origin).is_none());
+    auto ok_a = overlay.HandlePopup("popupOpen", MakePopupOpenParams("menu-A", "pointer"),
+                                    origin.surface, origin, work_area, sb_origin);
+    assert(ok_a.is_int() && ok_a.GetInt() > 0);
+    assert(!overlay.HandlePopup("popupGeometry", MakeGeomParams("menu-B"),
+                                origin.surface, origin, work_area, sb_origin).is_none());
+    overlay.DismissPopup();
+    assert(!overlay.IsShowing() && !overlay.HasOpenSidebarPopup());
+    auto late_b = overlay.HandlePopup("popupOpen", MakePopupOpenParams("menu-B", "pointer"),
+                                      origin.surface, origin, work_area, sb_origin);
+    assert(late_b.is_string() && late_b.GetString() == "dismissed");
+    assert(!overlay.IsShowing() && !overlay.HasOpenSidebarPopup());
+
+    ExitPollHarness poll;
+    poll.try_collapse_cb_.fn = [&] {
+      if (!overlay.HasOpenSidebarPopup()) poll.expanded = false;
+    };
+    base::TimeTicks::now_ms = 0;
+    poll.CheckFlyoutExit();
+    base::TimeTicks::now_ms = 200;
+    poll.CheckFlyoutExit();
+    assert(!poll.expanded && !poll.poll_running);
+  }
+
+  // 3) P1-2 (macOS ShowInactive -> Activate handoff): browser deactivates while
+  //    overlay is not yet active -> OnBrowserWindowDeactivated defers; before
+  //    task runs, overlay becomes active -> popup stays open and CheckFlyoutExit
+  //    keeps flyout expanded.
+  {
+    ZanOverlayWidget overlay;
+    const PopupOrigin origin = overlay.sidebar.origin;
+    auto geom = overlay.HandlePopup("popupGeometry", base::DictValue(),
+                                    origin.surface, origin, work_area, sb_origin);
+    assert(!geom.is_none());
+    auto open = overlay.HandlePopup("popupOpen", MakePopupOpenParams("tab", "pointer"),
+                                    origin.surface, origin, work_area, sb_origin);
+    assert(open.is_int() && open.GetInt() > 0);
+    assert(overlay.IsShowing() && !overlay.IsActive());
+
+    overlay.browser_widget.active = false;
+    overlay.OnBrowserWindowDeactivated();
+    // Must NOT synchronously dismiss!
+    assert(overlay.IsShowing() && overlay.HasOpenSidebarPopup() && overlay.close_calls == 0);
+    assert(queue->tasks.size() == 1);
+
+    // macOS finishes handing activation to the popup window before deferred task runs.
+    overlay.active_ = true;
+    queue->RunAll();
+    assert(overlay.IsShowing() && overlay.HasOpenSidebarPopup() && overlay.close_calls == 0);
+
+    // CheckFlyoutExit keeps flyout open while popup is open.
+    ExitPollHarness poll;
+    poll.try_collapse_cb_.fn = [&] {
+      if (!overlay.HasOpenSidebarPopup()) poll.expanded = false;
+    };
+    base::TimeTicks::now_ms = 0;
+    poll.CheckFlyoutExit();
+    base::TimeTicks::now_ms = 200;
+    poll.CheckFlyoutExit();
+    assert(poll.expanded && poll.poll_running);
+
+    // 4) Switch to external app (both browser & overlay inactive) -> deferred
+    //    task closes popup("deactivate"), and next CheckFlyoutExit collapses flyout.
+    overlay.active_ = false;
+    overlay.browser_widget.active = false;
+    overlay.OnBrowserWindowDeactivated();
+    assert(queue->tasks.size() == 1);
+    queue->RunAll();
+    assert(!overlay.IsShowing() && !overlay.HasOpenSidebarPopup());
+    assert(overlay.close_calls == 1 && overlay.last_close_reason == "deactivate");
+
+    base::TimeTicks::now_ms = 300;
+    poll.CheckFlyoutExit();
+    base::TimeTicks::now_ms = 500;
+    poll.CheckFlyoutExit();
+    assert(!poll.expanded && !poll.poll_running);
+  }
+  return 0;
+}
+'''
+    compile_and_run(probe, "probe_popup_pending_and_handoff", tmp_dir=td)
 
 
 def main() -> int:
@@ -4939,6 +6344,9 @@ def main() -> int:
             ("zen_curve", run_zen_curve_continuity_probe),
             ("toggle_sidebar", lambda d: run_toggle_sidebar_probe(d, probe_code)),
             ("flyout_passive_focus", run_flyout_passive_focus_probe),
+            ("flyout_transient_popover", run_flyout_transient_popover_probe),
+            ("texture_view_visibility_focus", run_texture_view_visibility_focus_probe),
+            ("popup_pending_and_handoff", run_popup_pending_and_handoff_probe),
         ]
         workers = max(1, min(os.cpu_count() or 2, 4, len(probes)))
         with ThreadPoolExecutor(max_workers=workers) as pool:
@@ -4949,7 +6357,7 @@ def main() -> int:
                 futs.append(pool.submit(fn, sub_dir))
             for fut in futs:
                 fut.result()
-    print("VTS_HOVER_PROBE_TEST_PASS (mac_cocoa + win_aura, hover_off, drag_reject, lock_arbitration, asymmetric_flyout_rgn, sidebar_attach_fallback, post_layout_radii, child_hwnd_serializer, input_subclass, zen_curve_continuity, toggle_sidebar, flyout_present_now, flyout_passive_focus)")
+    print("VTS_HOVER_PROBE_TEST_PASS (mac_cocoa + win_aura, hover_off, drag_reject, lock_arbitration, asymmetric_flyout_rgn, sidebar_attach_fallback, post_layout_radii, child_hwnd_serializer, input_subclass, zen_curve_continuity, toggle_sidebar, flyout_present_now, flyout_passive_focus, flyout_transient_popover, texture_view_visibility_focus, popup_pending_and_handoff)")
     return 0
 
 

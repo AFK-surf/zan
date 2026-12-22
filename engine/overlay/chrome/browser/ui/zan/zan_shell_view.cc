@@ -822,9 +822,7 @@ void ZanShellView::OnBoundsChanged(const gfx::Rect& /*previous_bounds*/) {
 }
 
 void ZanShellView::SetSidebarTransientOpen(bool open) {
-#if BUILDFLAG(IS_WIN)
   sidebar_transient_open_ = open;
-#endif
   if (!open) {
     sidebar_press_monitor_.reset();
     return;
@@ -838,9 +836,24 @@ void ZanShellView::SetSidebarTransientOpen(bool open) {
   }
 }
 
-void ZanShellView::DismissSidebarTransientPopovers() {
+void ZanShellView::DismissSidebarTransientPopoversInternal(
+    bool dismiss_active_host_popup) {
+  auto weak = weak_factory_.GetWeakPtr();
+  if (overlay_ && overlay_->HasPendingOrPresentedSidebarPopup()) {
+    if (dismiss_active_host_popup) {
+      overlay_->DismissPopup();
+    } else {
+      overlay_->OnBrowserWindowDeactivated();
+    }
+    if (!weak)
+      return;
+  }
   if (invar_sidebar_)
     invar_sidebar_->DismissTransientPopovers();
+}
+
+void ZanShellView::DismissSidebarTransientPopovers() {
+  DismissSidebarTransientPopoversInternal(/*dismiss_active_host_popup=*/true);
 }
 
 void ZanShellView::OnEvent(const ui::Event& event) {
@@ -916,7 +929,10 @@ void ZanShellView::OnWidgetActivationChanged(views::Widget*, bool active) {
   }
   RefreshTopToolbar(browser_);
   if (!active) {
-    DismissSidebarTransientPopovers();
+    auto weak = weak_factory_.GetWeakPtr();
+    DismissSidebarTransientPopoversInternal(/*dismiss_active_host_popup=*/false);
+    if (!weak)
+      return;
     if (content_window_drag_) {
       content_window_drag_->ResetDragState();
     }
@@ -924,9 +940,7 @@ void ZanShellView::OnWidgetActivationChanged(views::Widget*, bool active) {
 }
 
 void ZanShellView::ResetSidebarObservation() {
-#if BUILDFLAG(IS_WIN)
   sidebar_transient_open_ = false;
-#endif
   sidebar_press_monitor_.reset();
   widget_observation_.Reset();
 #if BUILDFLAG(IS_WIN)
@@ -1285,9 +1299,8 @@ bool ZanShellView::ShouldKeepFlyoutOpenForFocus(
       is_win_invar &&
       (invar_texture_view_->GetTextInputType() != ui::TEXT_INPUT_TYPE_NONE ||
        invar_texture_view_->HasCompositionText());
-  const bool transient_open = sidebar_transient_open_ ||
-                              sidebar_press_monitor_ != nullptr ||
-                              (overlay_ && overlay_->IsShowing());
+  const bool transient_open =
+      HasOpenSidebarTransientPopover() || (overlay_ && overlay_->IsShowing());
   return ShouldKeepFlyoutOpenForFocusedView(/*region_contains_focus=*/true,
                                             is_win_invar, has_active_text,
                                             transient_open);
@@ -1297,10 +1310,42 @@ bool ZanShellView::ShouldKeepFlyoutOpenForFocus(
 #endif
 }
 
+bool ZanShellView::HasOpenSidebarTransientPopover() const {
+  return sidebar_transient_open_ || sidebar_press_monitor_ != nullptr ||
+         (overlay_ && overlay_->HasOpenSidebarPopup());
+}
+
+bool ZanShellView::HasDismissableSidebarTransientPopover() const {
+  return sidebar_transient_open_ || sidebar_press_monitor_ != nullptr ||
+         (overlay_ && overlay_->HasPendingOrPresentedSidebarPopup());
+}
+
 void ZanShellView::CancelFlyoutPassiveFocusRelease() {
-#if BUILDFLAG(IS_WIN)
   ++flyout_focus_release_gen_;
-#endif
+}
+
+void ZanShellView::ScheduleDismissSidebarTransientPopovers() {
+  if (!HasDismissableSidebarTransientPopover()) {
+    return;
+  }
+  const uint64_t generation = ++flyout_focus_release_gen_;
+  base::SingleThreadTaskRunner::GetCurrentDefault()->PostTask(
+      FROM_HERE,
+      base::BindOnce(&ZanShellView::CompleteDismissSidebarTransientPopovers,
+                     weak_factory_.GetWeakPtr(), generation));
+}
+
+void ZanShellView::CompleteDismissSidebarTransientPopovers(
+    uint64_t generation) {
+  if (generation != flyout_focus_release_gen_) {
+    return;
+  }
+  auto weak = weak_factory_.GetWeakPtr();
+  DismissSidebarTransientPopovers();
+  if (!weak) {
+    return;
+  }
+  ReleaseFlyoutPassiveFocus();
 }
 
 void ZanShellView::ReleaseFlyoutPassiveFocus() {

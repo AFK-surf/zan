@@ -87,6 +87,54 @@ struct PopupOwner {
   std::string id;
   int generation = 0;
   PopupFocusReturn focus = PopupFocusReturn::kNone;
+  std::optional<PopupOrigin> pending_origin = std::nullopt;
+  std::string pending_id = {};
+  std::string cancelled_pending_id = {};
+  bool pending_keep_open = false;
+  bool cancelled_anonymous_pending = false;
+
+  void ExpirePendingKeepOpen() { pending_keep_open = false; }
+
+  void CancelPending() {
+    if (pending_origin.has_value()) {
+      if (!pending_id.empty()) {
+        cancelled_pending_id = std::move(pending_id);
+      } else {
+        cancelled_anonymous_pending = true;
+      }
+      pending_origin.reset();
+      pending_id.clear();
+    }
+    pending_keep_open = false;
+  }
+
+  void ClearPendingMatching(std::string_view candidate_id) {
+    if (pending_origin.has_value() &&
+        (pending_id.empty() || candidate_id == pending_id)) {
+      pending_origin.reset();
+      pending_id.clear();
+      pending_keep_open = false;
+    }
+  }
+
+  bool ConsumeCancelledPending(std::string_view candidate_id) {
+    if (!candidate_id.empty() && candidate_id == cancelled_pending_id) {
+      cancelled_pending_id.clear();
+      return true;
+    }
+    if (cancelled_anonymous_pending && !pending_origin.has_value()) {
+      cancelled_anonymous_pending = false;
+      return true;
+    }
+    return false;
+  }
+
+  void ClearPresented() {
+    origin = {};
+    id.clear();
+    generation = 0;
+    focus = PopupFocusReturn::kNone;
+  }
 
   bool ShouldRestoreFocus(std::string_view reason, bool owns_focus) const {
     return generation > 0 && reason == "escape" && owns_focus;
@@ -97,6 +145,25 @@ struct PopupOwner {
                int candidate_generation) const {
     return generation > 0 && candidate == origin && candidate_id == id &&
            candidate_generation == generation;
+  }
+
+  bool HasSidebarPopupFor(const PopupOrigin& current,
+                          std::string_view window_id) const {
+    if (current.window != window_id)
+      return false;
+    if (generation > 0 && origin == current)
+      return true;
+    return pending_keep_open && pending_origin.has_value() &&
+           *pending_origin == current;
+  }
+
+  bool HasPendingOrPresentedSidebarPopupFor(const PopupOrigin& current,
+                                            std::string_view window_id) const {
+    if (current.window != window_id)
+      return false;
+    if (generation > 0 && origin == current)
+      return true;
+    return pending_origin.has_value() && *pending_origin == current;
   }
 };
 

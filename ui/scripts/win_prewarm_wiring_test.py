@@ -436,6 +436,7 @@ struct ZanShellView : views::View {{
 
   views::Widget* GetWidget() {{ return attached_widget_ ? &widget_ : nullptr; }}
   void DismissSidebarTransientPopovers() {{}}
+  void DismissSidebarTransientPopoversInternal(bool) {{}}
   std::unique_ptr<MockContentWindowDrag> CreateContentWindowDragController(
       ZanShellView*, MockBrowser*, views::Widget*, int) {{
     return std::make_unique<MockContentWindowDrag>();

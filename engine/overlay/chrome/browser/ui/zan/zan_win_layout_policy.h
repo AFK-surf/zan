@@ -270,6 +270,17 @@ inline constexpr bool ShouldKeepFlyoutOpenForFocusedView(
   return true;
 }
 
+// Windows Invar texture view focusability follows effective drawn state:
+// a first frame arriving while hidden leaves focus disabled until a later
+// VisibilityChanged(drawn=true) resyncs event processing, and hiding disables
+// focus again.
+inline constexpr bool ShouldTextureViewAcceptKeyboardFocus(
+    bool pointer_input_ready,
+    bool is_drawn,
+    bool has_text_input_support) {
+  return pointer_input_ready && is_drawn && has_text_input_support;
+}
+
 // Zen `_getCrossedEdge()` parity: when the mouse exits a windowed browser
 // across its leading edge (fast flick past Win11's invisible left resize
 // border), reveal the collapsed flyout immediately.

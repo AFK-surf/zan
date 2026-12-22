@@ -90,8 +90,14 @@ class ZanOverlayWidget : public views::WidgetObserver {
                           const gfx::Rect& work_area,
                           const gfx::Point& sidebar_origin_in_screen);
   void DismissPopup();
+  void OnBrowserWindowDeactivated();
+  void ArmPendingSidebarPopupExpiry(const PopupOrigin& origin);
+  bool HasOpenSidebarPopup() const;
+  bool HasPendingOrPresentedSidebarPopup() const;
+  bool ConsumeCancelledPendingPopup(std::string_view popup_id);
 
   bool IsShowing() const;
+  bool IsActive() const { return widget_ && widget_->IsActive(); }
   bool IsFloatingBoost() const;
   bool BlocksContentWindowDrag() const { return IsShowing() && !IsFloatingBoost(); }
   bool CanPresentPopup() const;
@@ -184,6 +190,7 @@ class ZanOverlayWidget : public views::WidgetObserver {
   // How far up from that display's foot a Dock shown along it reaches (0: none).
   int stage_dock_ = 0;
   base::OneShotTimer stage_timer_;
+  base::OneShotTimer pending_popup_timer_;
   uint64_t root_revision_ = 0;
 
   raw_ptr<views::View> anchor_view_;

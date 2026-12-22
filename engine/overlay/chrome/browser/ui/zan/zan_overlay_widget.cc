@@ -541,18 +541,38 @@ base::Value ZanOverlayWidget::HandlePopup(
   if (!browser || origin.surface.slot <= 0 || window_id_ != origin.window)
     return {};
   if (method == "popupGeometry") {
-    return caller == origin.surface && !work_area.IsEmpty()
-               ? base::Value(RectDict(work_area))
-               : base::Value();
+    if (caller == origin.surface && !work_area.IsEmpty()) {
+      const auto* pid = params.FindString("popupId");
+      popup_owner_.pending_origin = origin;
+      popup_owner_.pending_id =
+          (pid && !pid->empty() && pid->size() <= 128) ? *pid : std::string();
+      popup_owner_.pending_keep_open = true;
+      if (!popup_owner_.pending_id.empty()) {
+        if (popup_owner_.pending_id == popup_owner_.cancelled_pending_id)
+          popup_owner_.cancelled_pending_id.clear();
+      } else {
+        popup_owner_.cancelled_anonymous_pending = false;
+      }
+      return base::Value(RectDict(work_area));
+    }
+    return base::Value();
   }
   const bool opening = method == "popupOpen";
   const auto* id = params.FindString("popupId");
-  if (!id || id->empty() || id->size() > 128)
+  if (!id || id->empty() || id->size() > 128) {
+    if (opening)
+      popup_owner_.ClearPendingMatching("");
     return {};
+  }
+  if (opening && popup_owner_.ConsumeCancelledPending(*id)) {
+    return base::Value("dismissed");
+  }
   if (opening) {
     if (caller != origin.surface || !CanPresentPopup() || IsShowing() ||
-        overlay_open_seq_ >= std::numeric_limits<int>::max())
+        overlay_open_seq_ >= std::numeric_limits<int>::max()) {
+      popup_owner_.ClearPendingMatching(*id);
       return {};
+    }
   } else {
     const auto* window = params.FindString("windowId");
     if (!IsShowing() || (caller != origin.surface && caller != surface()) ||
@@ -571,22 +591,30 @@ base::Value ZanOverlayWidget::HandlePopup(
       return {};
   }
   auto placement = ReadRect(params, "boundsLocalDip");
-  if (!placement)
+  if (!placement) {
+    if (opening)
+      popup_owner_.ClearPendingMatching(*id);
     return {};
+  }
   // Only the UI chooses where to flip or inset. The host intersects its
   // proposed rectangle (including painted shadow) with the display work area.
   placement->Intersect(work_area);
   if (placement->IsEmpty()) {
     if (!opening)
       ClosePopup("outside");
+    else
+      popup_owner_.ClearPendingMatching(*id);
     return {};
   }
   const auto* anchor =
       opening ? &params : last_overlay_request_.FindDict("popup");
   const auto anchor_local =
       anchor ? ReadRect(*anchor, "anchorLocalDip") : std::nullopt;
-  if (!anchor_local)
+  if (!anchor_local) {
+    if (opening)
+      popup_owner_.ClearPendingMatching(*id);
     return {};
+  }
   gfx::Rect screen = *placement;
   screen.Offset(sidebar_origin_in_screen.x(), sidebar_origin_in_screen.y());
   base::DictValue popup;
@@ -596,12 +624,17 @@ base::Value ZanOverlayWidget::HandlePopup(
     const auto* payload = params.FindString("payload");
     if (!source || (*source != "pointer" && *source != "keyboard") || !token ||
         token->empty() || token->size() > 128 || !payload ||
-        payload->size() > kPopupPayloadBytes)
+        payload->size() > kPopupPayloadBytes) {
+      popup_owner_.ClearPendingMatching(*id);
       return {};
-    popup_owner_ = {origin, *id, static_cast<int>(overlay_open_seq_ + 1)};
+    }
+    popup_owner_.origin = origin;
+    popup_owner_.id = *id;
+    popup_owner_.generation = static_cast<int>(overlay_open_seq_ + 1);
     popup_owner_.focus = invar_sidebar_->PointerStartedInSidebar(*source == "keyboard")
                              ? PopupFocusReturn::kSidebar
                              : PopupFocusReturn::kPrevious;
+    popup_owner_.ClearPendingMatching(*id);
     popup.Set("windowId", window_id_);
     popup.Set("originSurface", origin.surface.slot);
     popup.Set("popupId", *id);
@@ -723,6 +756,7 @@ void ZanOverlayWidget::ReleasePopupKeyboard(bool to_sidebar) {
 }
 
 void ZanOverlayWidget::DismissPopup() {
+  popup_owner_.CancelPending();
   if (popup_owner_.generation)
     ClosePopup("dismiss");
 }
@@ -741,7 +775,7 @@ bool ZanOverlayWidget::ClosePopup(const std::string& reason) {
   const bool restore = popup_owner_.ShouldRestoreFocus(reason, owned_input);
   const auto focus = restore ? popup_owner_.focus : PopupFocusReturn::kNone;
   const auto origin = popup_owner_.origin;
-  popup_owner_ = {};
+  popup_owner_.ClearPresented();
   RefreshPopupMouseAccess();
   auto weak = weak_factory_.GetWeakPtr();
   const auto revision = ++root_revision_;
@@ -1349,6 +1383,59 @@ void ZanOverlayWidget::ReleaseHiddenInvarOverlay() {
   if (!IsShowing() && invar_surface_id_ > 0) {
     DestroyWidget();
   }
+}
+
+bool ZanOverlayWidget::HasOpenSidebarPopup() const {
+  return invar_sidebar_ &&
+         popup_owner_.HasSidebarPopupFor(invar_sidebar_->CurrentPopupOrigin(),
+                                         window_id_);
+}
+
+bool ZanOverlayWidget::HasPendingOrPresentedSidebarPopup() const {
+  return invar_sidebar_ &&
+         popup_owner_.HasPendingOrPresentedSidebarPopupFor(
+             invar_sidebar_->CurrentPopupOrigin(), window_id_);
+}
+
+bool ZanOverlayWidget::ConsumeCancelledPendingPopup(std::string_view popup_id) {
+  return popup_owner_.ConsumeCancelledPending(popup_id);
+}
+
+void ZanOverlayWidget::OnBrowserWindowDeactivated() {
+  if (popup_owner_.generation == 0) {
+    popup_owner_.CancelPending();
+    return;
+  }
+  if (!IsShowing() || IsActive()) {
+    return;
+  }
+  const int generation = popup_owner_.generation;
+  base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
+      FROM_HERE,
+      base::BindOnce(
+          [](base::WeakPtr<ZanOverlayWidget> self, int expected_generation) {
+            if (!self || self->popup_owner_.generation != expected_generation ||
+                !self->IsShowing() || self->IsActive()) {
+              return;
+            }
+            views::Widget* browser_widget = self->GetBrowserWidget();
+            if (browser_widget && browser_widget->IsActive()) {
+              return;
+            }
+            self->ClosePopup("deactivate");
+          },
+          weak_factory_.GetWeakPtr(), generation));
+}
+
+void ZanOverlayWidget::ArmPendingSidebarPopupExpiry(const PopupOrigin& origin) {
+  pending_popup_timer_.Start(
+      FROM_HERE, base::Milliseconds(250),
+      base::BindOnce(
+          [](ZanOverlayWidget* self, PopupOrigin expected) {
+            if (self->popup_owner_.pending_origin == expected)
+              self->popup_owner_.ExpirePendingKeepOpen();
+          },
+          base::Unretained(this), origin));
 }
 
 bool ZanOverlayWidget::IsShowing() const {

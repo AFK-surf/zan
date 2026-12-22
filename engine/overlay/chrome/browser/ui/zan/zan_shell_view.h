@@ -79,6 +79,8 @@ class ZanShellView : public views::View,
 
   using views::View::OnEvent;  // Keep normal event dispatch alongside observation.
   void SetSidebarTransientOpen(bool open);
+  void DismissSidebarTransientPopovers();
+  void ScheduleDismissSidebarTransientPopovers();
   bool ShowCommandOverlay(const std::string& intent,
                           const std::string& scope,
                           const std::string& initial_query = std::string());
@@ -115,6 +117,8 @@ class ZanShellView : public views::View,
   void SetFlyoutLayoutActive(bool active, ShadowFrameView* shadow);
   bool flyout_layout_active() const { return flyout_layout_active_; }
   bool ShouldKeepFlyoutOpenForFocus(const views::View* focused_view) const;
+  bool HasOpenSidebarTransientPopover() const;
+  bool HasDismissableSidebarTransientPopover() const;
   void ReleaseFlyoutPassiveFocus();
   void CancelFlyoutPassiveFocusRelease();
   void SetDockingFlyoutActive(bool active);
@@ -165,7 +169,6 @@ class ZanShellView : public views::View,
   void AnimationCanceled(const gfx::Animation* animation) override;
 
  private:
-  void DismissSidebarTransientPopovers();
   void InitInvarSidebar();
   void AttachSidebarToWidget();
 #if BUILDFLAG(IS_WIN)
@@ -208,6 +211,8 @@ class ZanShellView : public views::View,
   bool OnWinFlyoutTextureUnhandledKey(uint32_t key_code, uint32_t mods);
 #endif
   void CompleteReleaseFlyoutPassiveFocus(uint64_t generation);
+  void CompleteDismissSidebarTransientPopovers(uint64_t generation);
+  void DismissSidebarTransientPopoversInternal(bool dismiss_active_host_popup);
   void OnCopyCurrentUrlVerified(std::u16string expected,
                                 base::OnceCallback<void(bool)> done,
                                 std::u16string actual);
@@ -246,9 +251,9 @@ class ZanShellView : public views::View,
   bool win_flyout_texture_active_ = false;
   bool deferred_invar_init_pending_ = false;
   bool pending_auto_welcome_ = false;
+#endif
   uint64_t flyout_focus_release_gen_ = 0;
   bool sidebar_transient_open_ = false;
-#endif
   raw_ptr<views::View> extension_popup_anchor_ = nullptr;
   bool last_fullscreen_ = false;
   // Whether this window has had its one chance to open the first-run welcome.

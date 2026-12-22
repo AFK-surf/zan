@@ -3775,14 +3775,28 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
               auto* w = self->shell_view_->overlay();
               base::Value result;
               if (revision == w->root_revision() &&
-                  origin == self->CurrentPopupOrigin())
+                  origin == self->CurrentPopupOrigin()) {
                 result = w->HandlePopup(method, params, caller.surface, origin,
                                         self->PopupScreenWorkArea(),
                                         self->SidebarOriginInScreen());
+                if (method == "popupGeometry" && !result.is_none())
+                  w->ArmPendingSidebarPopupExpiry(origin);
+              } else if (method == "popupOpen" &&
+                         origin == self->CurrentPopupOrigin()) {
+                if (const auto* pid = params.FindString("popupId");
+                    pid && !pid->empty() &&
+                    w->ConsumeCancelledPendingPopup(*pid)) {
+                  result = base::Value("dismissed");
+                }
+              }
               if (caller_is_live()) {
                 if (origin != self->CurrentPopupOrigin())
                   result = base::Value();
-                self->Reply(caller.surface.slot, id, !result.is_none(), result);
+                const bool ok =
+                    !result.is_none() &&
+                    !(method == "popupOpen" && result.is_string() &&
+                      result.GetString() == "dismissed");
+                self->Reply(caller.surface.slot, id, ok, result);
               }
             },
             weak_factory_.GetWeakPtr(), overlay->root_revision(), origin,

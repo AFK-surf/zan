@@ -92,9 +92,11 @@ std::optional<std::string> WriteJson(const DictValue& d) { last_encoded=d; retur
 struct Value {
   int value=0;
   std::optional<DictValue> dict;
+  std::string str;
   Value() = default;
   explicit Value(DictValue v) : dict(std::move(v)) {}
   explicit Value(int v) : value(v) {}
+  explicit Value(std::string v) : str(std::move(v)) {}
 };
 }
 

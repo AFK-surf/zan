@@ -117,3 +117,46 @@ test "sidebar dismissal ignores native activation until popupOpen falls back" {
     }
   })
 }
+
+test "host dismissed popupOpen reply closes context menu without inline fallback" {
+  with_zan_test_globals(fn() {
+    let edges : Array[String] = []
+    let geom_params : Array[String] = []
+    let open_params : Array[String] = []
+    let store = SidebarStore::new(9204, fn(m, p) {
+      if m == "setSidebarTransientOpen" { edges.push(p) }
+      if m == "popupGeometry" { geom_params.push(p) }
+      if m == "popupOpen" { open_params.push(p) }
+    }, fn(_, _, _, _) { () })
+    let snap = parse_snapshot_json(popup_fixture("A", false,
+      ",\"hostCaps\":{\"popupV1\":true,\"sidebarTransientDismissV1\":true},\"sidebarDismissSeq\":1"))
+    store.apply_snapshot(snap)
+    let t = pw_sidebar(store)
+    t.run_for(120.0)
+    let (x, y, w, h) = t.get(view::Role::Button, label="Notes").rect
+    t.right_click(x + w - 34.0, y + h / 2.0)
+    t.run_for(100.0)
+    debug_assert(geom_params.length() == 1 && geom_params[0].contains("\"popupId\":\"sidebar-1\""),
+      "popupGeometry carries request popupId")
+    store.track_invoke(1L, "popupGeometry")
+    store.handle_invoke_reply(1L, true, "{\"x\":0,\"y\":0,\"w\":920,\"h\":720}")
+    t.run_for(100.0)
+    debug_assert(open_params.length() == 1 && open_params[0].contains("\"popupId\":\"sidebar-1\""),
+      "popupOpen carries matching popupId")
+    store.track_invoke(2L, "popupOpen")
+    // Host cancelled the pending request before popupOpen arrived and replies "dismissed".
+    store.handle_invoke_reply(2L, false, "\"dismissed\"")
+    t.draw()
+    debug_assert(store.popup.opening.v is None && store.popup.closing.v is None &&
+      !store.popup.pending.get() && !store.popup.presented.get(),
+      "dismissed reply clears opening and closing state")
+    debug_assert(store.context_menu_kind.get() == "" && edges.length() == 0,
+      "dismissed reply closes menu cleanly without inline fallback or transient arm")
+    // A subsequent right-click can immediately open a fresh popup request.
+    t.right_click(x + w - 34.0, y + h / 2.0)
+    t.run_for(100.0)
+    debug_assert(geom_params.length() == 2 && geom_params[1].contains("\"popupId\":\"sidebar-2\""),
+      "next popupGeometry fires immediately with fresh popupId")
+    t.dispose()
+  })
+}
