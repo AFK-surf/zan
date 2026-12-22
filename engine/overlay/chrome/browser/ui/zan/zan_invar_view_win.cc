@@ -7,6 +7,7 @@
 #include "chrome/browser/ui/zan/zan_win_layout_policy.h"
 
 #include <windows.h>
+#include <windowsx.h>
 #include <commctrl.h>
 
 #include <algorithm>
@@ -20,6 +21,7 @@
 #include "base/i18n/rtl.h"
 #include "base/no_destructor.h"
 #include "base/time/time.h"
+#include "chrome/browser/ui/zan/zan_little_zan_policy.h"
 #include "chrome/browser/ui/zan/zan_vsync_pump.h"
 #include "chrome/browser/ui/zan/zan_win_flyout_region.h"
 #include "ui/display/win/screen_win.h"
@@ -374,6 +376,7 @@ struct ChildInputConfig {
   int64_t last_vsync_kick_ms = -1;
   base::RepeatingCallback<void*()> popup_target{};
   base::RepeatingClosure blur{};
+  int top_resize_passthrough_dip = 0;
 };
 
 std::map<uintptr_t, ChildInputConfig>& ChildInputConfigs() {
@@ -413,6 +416,35 @@ LRESULT CALLBACK ZanInvarShortcutSubclassProc(HWND hwnd,
   const bool mouse_down = msg == WM_LBUTTONDOWN || msg == WM_RBUTTONDOWN ||
                           msg == WM_MBUTTONDOWN || msg == WM_XBUTTONDOWN;
   auto config = ChildInputConfigs().find(child_key);
+  if (msg == WM_NCHITTEST && config != ChildInputConfigs().end() &&
+      config->second.top_resize_passthrough_dip > 0) {
+    // INFRA-WORKAROUND(invar): Invar's legacy Win32 WS_CHILD embed (win_app.c)
+    // returns HTCLIENT across its full client area, preventing WM_NCHITTEST
+    // along the top resize band from reaching the parent frame. Retire with
+    // ADR-012 Phase C once windowless compositing replaces WS_CHILD embeds
+    // (LittleZanFrame::GetNonClientComponent already handles the windowless
+    // path directly).
+    HWND root = GetAncestor(hwnd, GA_ROOT);
+    if (root && root != hwnd && IsWindow(root)) {
+      POINT pt{GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)};
+      if (ScreenToClient(root, &pt)) {
+        UINT dpi = GetDpiForWindow(root);
+        if (dpi == 0) {
+          dpi = 96;
+        }
+        const int raw_band = MulDiv(config->second.top_resize_passthrough_dip,
+                                    static_cast<int>(dpi), 96);
+        const int band_px = raw_band > 1 ? raw_band : 1;
+        const bool maximized = IsZoomed(root) != 0;
+        const bool can_resize =
+            (GetWindowLongW(root, GWL_STYLE) & WS_THICKFRAME) != 0;
+        if (LittleZanChildShouldPassTopResizeHitTest(
+                pt.y, band_px, maximized, /*fullscreen=*/false, can_resize)) {
+          return HTTRANSPARENT;
+        }
+      }
+    }
+  }
   if (config != ChildInputConfigs().end() && config->second.forward_shortcuts) {
     auto& input = config->second;
     const UINT32 pointer = GET_POINTERID_WPARAM(wparam);
@@ -877,6 +909,16 @@ void SetInvarChildBlurCallback(void* native_view, base::RepeatingClosure blur) {
   auto it = ChildInputConfigs().find(reinterpret_cast<uintptr_t>(native_view));
   if (it != ChildInputConfigs().end())
     it->second.blur = std::move(blur);
+}
+
+void SetInvarChildTopResizePassthroughDip(void* native_view, int dip) {
+  if (!native_view) {
+    return;
+  }
+  auto it = ChildInputConfigs().find(reinterpret_cast<uintptr_t>(native_view));
+  if (it != ChildInputConfigs().end()) {
+    it->second.top_resize_passthrough_dip = dip > 0 ? dip : 0;
+  }
 }
 
 bool AttachInvarNativeViewPlatform(views::NativeViewHost* host,

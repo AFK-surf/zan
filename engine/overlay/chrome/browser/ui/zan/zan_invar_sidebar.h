@@ -95,6 +95,7 @@ std::unique_ptr<PopupMouseDispatch> ObservePopupMouseDispatch();
 #endif
 #if BUILDFLAG(IS_WIN)
 void SetInvarChildBlurCallback(void* native_view, base::RepeatingClosure blur);
+void SetInvarChildTopResizePassthroughDip(void* native_view, int dip);
 #endif
 bool InvarNativeViewHasFocusPlatform(void* native_view);
 void NotePopupPointerRequestPlatform(void* native_view);

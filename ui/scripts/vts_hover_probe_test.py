@@ -36,6 +36,7 @@ HARNESS = r'''
 #include <optional>
 #include "chrome/browser/ui/zan/zan_fullscreen_sidebar.h"
 #include "chrome/browser/ui/zan/zan_inset_corner_policy.h"
+#include "chrome/browser/ui/zan/zan_little_zan_policy.h"
 #include "chrome/browser/ui/zan/zan_win_layout_policy.h"
 
 #define BUILDFLAG(X) BUILDFLAG_##X
@@ -961,6 +962,7 @@ def make_post_layout_radii_timing_probe() -> str:
 #include <cmath>
 #include "chrome/browser/ui/zan/zan_sidebar_mode_policy.h"
 #include "chrome/browser/ui/zan/zan_inset_corner_policy.h"
+#include "chrome/browser/ui/zan/zan_little_zan_policy.h"
 #include "chrome/browser/ui/zan/zan_win_layout_policy.h"
 
 namespace radii {
@@ -1487,6 +1489,7 @@ def run_child_hwnd_serializer_probe(td: pathlib.Path) -> None:
 using UINT32 = uint32_t;
 #include "chrome/browser/ui/zan/zan_compact_header_policy.h"
 #include "chrome/browser/ui/zan/zan_inset_corner_policy.h"
+#include "chrome/browser/ui/zan/zan_little_zan_policy.h"
 #include "chrome/browser/ui/zan/zan_win_layout_policy.h"
 
 ''' + WIN_FLYOUT_TYPES + r'''
@@ -2059,6 +2062,7 @@ def run_input_subclass_probe(td: pathlib.Path) -> None:
     sync = sync[:sync.index("#endif")]
     probe = stubs.STD_INCLUDES + r'''
 #include "chrome/browser/ui/zan/zan_inset_corner_policy.h"
+#include "chrome/browser/ui/zan/zan_little_zan_policy.h"
 #include "chrome/browser/ui/zan/zan_win_layout_policy.h"
 #include "chrome/browser/ui/zan/zan_popup.h"
 
@@ -2118,6 +2122,7 @@ using SHORT = short;
 #define CALLBACK
 
 constexpr UINT WM_NCDESTROY = 0x0082;
+constexpr UINT WM_NCHITTEST = 0x0084;
 constexpr UINT WM_MOUSEACTIVATE = 0x0021;
 constexpr UINT WM_SETFOCUS = 0x0007;
 constexpr UINT WM_KILLFOCUS = 0x0008;
@@ -2140,7 +2145,18 @@ constexpr LRESULT MA_ACTIVATE = 1;
 constexpr LRESULT MA_ACTIVATEANDEAT = 2;
 constexpr LRESULT MA_NOACTIVATE = 3;
 constexpr LRESULT MA_NOACTIVATEANDEAT = 4;
+constexpr LRESULT HTTRANSPARENT = -1;
 constexpr UINT GA_ROOT = 2;
+constexpr int GWL_STYLE = -16;
+constexpr long WS_THICKFRAME = 0x00040000L;
+struct POINT { long x; long y; };
+inline int GET_X_LPARAM(LPARAM lp) { return static_cast<int>(static_cast<short>(lp & 0xffff)); }
+inline int GET_Y_LPARAM(LPARAM lp) { return static_cast<int>(static_cast<short>((lp >> 16) & 0xffff)); }
+inline BOOL ScreenToClient(HWND, POINT*) { return 1; }
+inline UINT GetDpiForWindow(HWND) { return 96; }
+inline int MulDiv(int n, int num, int den) { return (n * num + den / 2) / den; }
+inline BOOL IsZoomed(HWND) { return 0; }
+inline long GetWindowLongW(HWND, int) { return WS_THICKFRAME; }
 constexpr int VK_CONTROL = 0x11;
 constexpr int VK_MENU = 0x12;
 constexpr int VK_SHIFT = 0x10;
@@ -3674,6 +3690,7 @@ def make_flyout_present_now_probe() -> str:
 using UINT32 = uint32_t;
 #include "chrome/browser/ui/zan/zan_compact_header_policy.h"
 #include "chrome/browser/ui/zan/zan_inset_corner_policy.h"
+#include "chrome/browser/ui/zan/zan_little_zan_policy.h"
 #include "chrome/browser/ui/zan/zan_win_layout_policy.h"
 #include "chrome/browser/ui/zan/zan_little_zan_policy.h"
 #include "chrome/browser/ui/zan/zan_texture_embed_policy.h"
