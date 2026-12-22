@@ -35,6 +35,7 @@ class TabLifecycle {
                 const TabStripSelectionChange& selection);
   base::AutoReset<std::vector<tabs::TabHandle>> ClosingBatch(
       base::span<content::WebContents* const> contents);
+  int PreviousTabIndex(const TabStripModel& strip) const;
   std::optional<int> AfterClosing(const TabStripModel& strip, int index) const;
   // nullopt delegates to the normal Chromium command when Zan is disabled.
   static std::optional<bool> BackWithoutHistory(content::WebContents* contents,
@@ -42,9 +43,10 @@ class TabLifecycle {
 
  private:
   std::map<tabs::TabHandle, tabs::TabHandle> owner_;
+  std::map<tabs::TabHandle, tabs::TabHandle> sibling_group_;
   std::map<tabs::TabHandle, tabs::TabHandle> last_related_;
-  uint64_t visit_sequence_ = 0;
-  std::map<tabs::TabHandle, uint64_t> last_visit_;
+  std::optional<tabs::TabHandle> previous_tab_;
+  bool closing_back_without_history_ = false;
   std::vector<tabs::TabHandle> closing_;
   base::WeakPtr<content::WebContents> preview_;
   std::optional<tabs::TabHandle> preview_parent_;

@@ -179,6 +179,7 @@ class TabStripModel {
   int active = 0;
   std::optional<int> focus;
   std::vector<std::pair<tabs::TabHandle,int>> closes;
+  std::optional<int> last_close_next;
   zan::TabLifecycle lifecycle;
   int GetIndexOfWebContents(content::WebContents* wc) const {
     for (int i = 0; i < count(); ++i) if (&tabs[i]->wc == wc) return i;
@@ -199,7 +200,10 @@ class TabStripModel {
   }
   auto* delegate() const { return const_cast<BrowserWindowInterface*>(&browser); }
   void CloseTab(tabs::TabHandle h, int flags) { closes.emplace_back(h, flags); }
-  void CloseWebContentsAt(int i, int flags) { closes.emplace_back(tabs.at(i)->GetHandle(), flags); }
+  void CloseWebContentsAt(int i, int flags) {
+    last_close_next = lifecycle.AfterClosing(*this, i);
+    closes.emplace_back(tabs.at(i)->GetHandle(), flags);
+  }
   auto& zan_lifecycle() { return lifecycle; }
 };
 namespace memory_saver {
@@ -307,7 +311,7 @@ int main() {
   assert(policy.AfterClosing(a,3) == 1);  // owner outranks the newer neighbor.
   assert(!policy.AfterClosing(a,2));  // closing a background tab.
   parent.wc.placeholder = true;
-  assert(policy.AfterClosing(a,3) == 3);
+  assert(policy.AfterClosing(a,3) == 2);  // falls back spatially up to child.
   parent.wc.placeholder = false;
   later.wc.placeholder = true;
   assert(!policy.AfterClosing(a,3));
@@ -365,6 +369,155 @@ int main() {
   policy.OnChange({{{&pinned}}}, {&child,&child});  // parent moves out and back.
   assert(zan::TabLifecycle::BackWithoutHistory(&child.wc,false) == false);
   a.tabs={&child}; a.active=0; assert(!policy.AfterClosing(a,0));
+
+  // Arc 1.178.2 parity suite: sibling chains, 1-step previous tab, spatial
+  // UP->DOWN continuous close fallback, and background removal of previous tab.
+  {
+    auto close_active = [](TabStripModel& s) -> tabs::TabInterface* {
+      auto& pol = s.zan_lifecycle();
+      const int idx = s.active;
+      auto* closing_tab = s.tabs[idx];
+      auto next_opt = pol.AfterClosing(s, idx);
+      assert(next_opt.has_value());
+      s.tabs.erase(s.tabs.begin() + idx);
+      s.active = *next_opt;
+      auto* next_tab = s.tabs[s.active];
+      pol.OnChange({{{closing_tab}}}, {closing_tab, next_tab});
+      return next_tab;
+    };
+    auto activate = [](TabStripModel& s, tabs::TabInterface* target) {
+      auto* prev = s.tabs[s.active];
+      s.active = s.GetIndexOfTab(target);
+      assert(s.active >= 0);
+      s.zan_lifecycle().OnChange({}, {prev, target});
+    };
+
+    // Case 8a: T1 opens background C1, C2, C3 -> enter C2 -> close chain: C2->C3->C1->T1.
+    TabStripModel s;
+    tabs::TabInterface t1{&s.browser}, t2{&s.browser}, t3{&s.browser},
+        t4{&s.browser}, t5{&s.browser}, c1{&s.browser}, c2{&s.browser},
+        c3{&s.browser};
+    s.tabs = {&t1, &t2, &t3, &t4, &t5};
+    s.active = 0;
+    auto& pol = s.zan_lifecycle();
+    for (auto* c : {&c1, &c2, &c3}) {
+      const int pos = pol.OpenRelated(s, &t1.wc, c, false);
+      s.tabs.insert(s.tabs.begin() + pos, c);
+      pol.OnChange({}, {&t1, &t1});
+    }
+    assert(s.tabs == (std::vector<tabs::TabInterface*>{&t1, &c1, &c2, &c3, &t2, &t3, &t4, &t5}));
+    activate(s, &c2);
+    assert(close_active(s) == &c3);
+    assert(close_active(s) == &c1);
+    assert(close_active(s) == &t1);
+
+    // Case 8c: T1 -> C1 -> C2 (moving inside sibling group keeps group) -> C2->C3->C1->T1.
+    TabStripModel s8c;
+    tabs::TabInterface a1{&s8c.browser}, a2{&s8c.browser}, k1{&s8c.browser},
+        k2{&s8c.browser}, k3{&s8c.browser};
+    s8c.tabs = {&a1, &a2};
+    s8c.active = 0;
+    for (auto* c : {&k1, &k2, &k3}) {
+      const int pos = s8c.zan_lifecycle().OpenRelated(s8c, &a1.wc, c, false);
+      s8c.tabs.insert(s8c.tabs.begin() + pos, c);
+      s8c.zan_lifecycle().OnChange({}, {&a1, &a1});
+    }
+    activate(s8c, &k1);
+    activate(s8c, &k2);
+    assert(close_active(s8c) == &k3);
+    assert(close_active(s8c) == &k1);
+    assert(close_active(s8c) == &a1);
+
+    // Case 8b: leaving sibling group to T5 and returning clears group -> close C2 returns to T5.
+    TabStripModel s8b;
+    tabs::TabInterface b1{&s8b.browser}, b5{&s8b.browser}, m1{&s8b.browser},
+        m2{&s8b.browser}, m3{&s8b.browser};
+    s8b.tabs = {&b1, &b5};
+    s8b.active = 0;
+    for (auto* c : {&m1, &m2, &m3}) {
+      const int pos = s8b.zan_lifecycle().OpenRelated(s8b, &b1.wc, c, false);
+      s8b.tabs.insert(s8b.tabs.begin() + pos, c);
+      s8b.zan_lifecycle().OnChange({}, {&b1, &b1});
+    }
+    activate(s8b, &m2);
+    activate(s8b, &b5);
+    activate(s8b, &m2);
+    assert(close_active(s8b) == &b5);
+
+    // Case 10: 4->1->5->2->3 then close x4 -> 3->2->1->4->5 (1-step prev, then spatial UP->DOWN).
+    TabStripModel s10;
+    tabs::TabInterface u1{&s10.browser}, u2{&s10.browser}, u3{&s10.browser},
+        u4{&s10.browser}, u5{&s10.browser};
+    s10.tabs = {&u1, &u2, &u3, &u4, &u5};
+    s10.active = 3;  // u4
+    activate(s10, &u1);
+    activate(s10, &u5);
+    activate(s10, &u2);
+    activate(s10, &u3);
+    assert(s10.zan_lifecycle().PreviousTabIndex(s10) == 1);  // u2
+    assert(close_active(s10) == &u2);
+    assert(s10.zan_lifecycle().PreviousTabIndex(s10) == TabStripModel::kNoTab);
+    assert(close_active(s10) == &u1);
+    assert(close_active(s10) == &u4);
+    assert(close_active(s10) == &u5);
+
+    // Case 10c: 5->2->1->4->3 then close x2 -> 3->4->2 (UP neighbor 2, not deep MRU 1/5).
+    TabStripModel s10c;
+    tabs::TabInterface v1{&s10c.browser}, v2{&s10c.browser}, v3{&s10c.browser},
+        v4{&s10c.browser}, v5{&s10c.browser};
+    s10c.tabs = {&v1, &v2, &v3, &v4, &v5};
+    s10c.active = 4;  // v5
+    activate(s10c, &v2);
+    activate(s10c, &v1);
+    activate(s10c, &v4);
+    activate(s10c, &v3);
+    assert(close_active(s10c) == &v4);
+    assert(close_active(s10c) == &v2);
+
+    // Background close of previous tab: 1->5->3->2, close bg 3, close active 2 -> UP neighbor 1.
+    TabStripModel sbg;
+    tabs::TabInterface w1{&sbg.browser}, w2{&sbg.browser}, w3{&sbg.browser},
+        w4{&sbg.browser}, w5{&sbg.browser};
+    sbg.tabs = {&w1, &w2, &w3, &w4, &w5};
+    sbg.active = 0;
+    activate(sbg, &w5);
+    activate(sbg, &w3);
+    activate(sbg, &w2);
+    assert(sbg.zan_lifecycle().PreviousTabIndex(sbg) == 2);  // w3
+    sbg.tabs.erase(sbg.tabs.begin() + 2);  // remove background w3
+    sbg.zan_lifecycle().OnChange({{{&w3}}}, {&w2, &w2});
+    assert(sbg.zan_lifecycle().PreviousTabIndex(sbg) == TabStripModel::kNoTab);
+    assert(close_active(sbg) == &w1);
+
+    // BackWithoutHistory vs normal close when a child has both owner_ and sibling_group_:
+    // P opens bg C1 -> switch C1 -> back to P -> P opens bg C2 -> enter C2 ([P, C2, C1]).
+    // Normal close picks sibling C1; BackWithoutHistory returns to owner P.
+    TabStripModel sback;
+    tabs::TabInterface bp{&sback.browser}, bc1{&sback.browser},
+        bc2{&sback.browser};
+    sback.tabs = {&bp};
+    sback.active = 0;
+    auto& bpol = sback.zan_lifecycle();
+    {
+      const int pos = bpol.OpenRelated(sback, &bp.wc, &bc1, false);
+      sback.tabs.insert(sback.tabs.begin() + pos, &bc1);
+      bpol.OnChange({}, {&bp, &bp});
+    }
+    activate(sback, &bc1);
+    activate(sback, &bp);
+    {
+      const int pos = bpol.OpenRelated(sback, &bp.wc, &bc2, false);
+      sback.tabs.insert(sback.tabs.begin() + pos, &bc2);
+      bpol.OnChange({}, {&bp, &bp});
+    }
+    activate(sback, &bc2);
+    assert(sback.tabs == (std::vector<tabs::TabInterface*>{&bp, &bc2, &bc1}));
+    assert(bpol.AfterClosing(sback, 1) == 1);  // normal close -> C1 (shifted 2->1)
+    assert(zan::TabLifecycle::BackWithoutHistory(&bc2.wc, true) == true);
+    assert(sback.last_close_next == 0);        // back without history -> owner P
+    assert(bpol.AfterClosing(sback, 1) == 1);  // AutoReset restored -> normal close C1
+  }
+
   zan::shell_enabled = false;
   assert(!zan::TabLifecycle::BackWithoutHistory(&child.wc,true).has_value());
 }

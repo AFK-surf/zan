@@ -77,6 +77,9 @@ int TabLifecycle::OpenRelated(const TabStripModel& strip,
   if (foreground || !has_previous) {
     owner_.insert_or_assign(child->GetHandle(), parent);
   }
+  if (!foreground) {
+    sibling_group_.insert_or_assign(child->GetHandle(), parent);
+  }
   last_related_.insert_or_assign(parent, child->GetHandle());
   // AddTab enforces split and pinned contiguity after this index is supplied.
   return std::max(index + 1, strip.IndexOfFirstNonPinnedTab());
@@ -84,11 +87,50 @@ int TabLifecycle::OpenRelated(const TabStripModel& strip,
 
 void TabLifecycle::OnChange(const TabStripModelChange& change,
                             const TabStripSelectionChange& selection) {
+  auto is_removed = [&](tabs::TabHandle handle) {
+    if (change.type() != TabStripModelChange::kRemoved) {
+      return false;
+    }
+    for (const auto& removed : change.GetRemove()->contents) {
+      if (removed.tab->GetHandle() == handle) {
+        return true;
+      }
+    }
+    return false;
+  };
   if (selection.old_tab && selection.old_tab != selection.new_tab) {
-    auto old = selection.old_tab->GetHandle();
-    // Every previously active candidate has left the foreground. A background
-    // insertion also has a creation timestamp but does not count as a visit.
-    last_visit_.insert_or_assign(old, ++visit_sequence_);
+    const auto old = selection.old_tab->GetHandle();
+    const std::optional<tabs::TabHandle> next =
+        selection.new_tab ? std::make_optional(selection.new_tab->GetHandle())
+                          : std::nullopt;
+    auto group_of = [&](tabs::TabHandle h) -> std::optional<tabs::TabHandle> {
+      const auto it = sibling_group_.find(h);
+      return it != sibling_group_.end() ? std::make_optional(it->second)
+                                        : std::nullopt;
+    };
+    auto stays_in_group = [&](tabs::TabHandle parent) {
+      return next.has_value() && (*next == parent || group_of(*next) == parent);
+    };
+    if (const auto old_parent = group_of(old);
+        old_parent && !stays_in_group(*old_parent)) {
+      std::erase_if(sibling_group_, [&](const auto& pair) {
+        return pair.second == *old_parent;
+      });
+    }
+    if (!stays_in_group(old)) {
+      std::erase_if(sibling_group_,
+                    [&](const auto& pair) { return pair.second == old; });
+    }
+    if (is_removed(old)) {
+      previous_tab_.reset();
+    } else {
+      const auto* old_wc = selection.old_tab->GetContents();
+      if (old_wc && !IsEmptyPlaceholderTab(old_wc)) {
+        previous_tab_ = old;
+      } else {
+        previous_tab_.reset();
+      }
+    }
     owner_.erase(old);
     auto it = last_related_.find(old);
     if (it != last_related_.end() && it->second.Get() != selection.new_tab) {
@@ -99,7 +141,9 @@ void TabLifecycle::OnChange(const TabStripModelChange& change,
   if (change.type() == TabStripModelChange::kRemoved) {
     for (const auto& removed : change.GetRemove()->contents) {
       const auto handle = removed.tab->GetHandle();
-      last_visit_.erase(handle);
+      if (previous_tab_ == handle) {
+        previous_tab_.reset();
+      }
       if (preview_parent_ == handle) {
         preview_parent_.reset();
       }
@@ -107,6 +151,7 @@ void TabLifecycle::OnChange(const TabStripModelChange& change,
         return pair.first == handle || pair.second == handle;
       };
       std::erase_if(owner_, involves_tab);
+      std::erase_if(sibling_group_, involves_tab);
       std::erase_if(last_related_, involves_tab);
     }
   }
@@ -123,6 +168,13 @@ base::AutoReset<std::vector<tabs::TabHandle>> TabLifecycle::ClosingBatch(
   return {&closing_, std::move(handles)};
 }
 
+int TabLifecycle::PreviousTabIndex(const TabStripModel& strip) const {
+  if (!IsShellEnabled() || !previous_tab_) {
+    return TabStripModel::kNoTab;
+  }
+  return IndexOfTabHandle(strip, *previous_tab_);
+}
+
 std::optional<int> TabLifecycle::AfterClosing(const TabStripModel& strip,
                                               int index) const {
   if (!IsShellEnabled() || strip.count() < 2 || index != strip.active_index()) {
@@ -134,44 +186,90 @@ std::optional<int> TabLifecycle::AfterClosing(const TabStripModel& strip,
       IsEmptyPlaceholderTab(closing->GetContents())) {
     return std::nullopt;
   }
-  auto owner = owner_.find(closing->GetHandle());
+  const auto closing_handle = closing->GetHandle();
   const auto focus = strip.GetFocusedGroup();
   const auto space = WindowSpace(browser);
-  auto recency = [this](const tabs::TabInterface* tab) {
-    const auto it = last_visit_.find(tab->GetHandle());
-    // Chromium's time breaks ties among tabs with no visit in this window,
-    // including tabs restored from a previous session.
-    return std::pair(it == last_visit_.end() ? uint64_t{0} : it->second,
-                     tab->GetLastActiveTime());
-  };
-  int best = TabStripModel::kNoTab;
-  bool best_discarded = false;
-  for (int i = 0; i < strip.count(); ++i) {
+  auto is_eligible = [&](int i, bool allow_external_discarded) {
+    if (!strip.ContainsIndex(i) || i == index) {
+      return false;
+    }
     auto* tab = strip.GetTabAtIndex(i);
     auto* wc = tab->GetContents();
-    if (i == index || IsEmptyPlaceholderTab(wc) || strip.IsTabCollapsed(i) ||
+    if (IsEmptyPlaceholderTab(wc) || strip.IsTabCollapsed(i) ||
         std::ranges::find(closing_, tab->GetHandle()) != closing_.end() ||
         (focus && !tabs::TabStripModelSelectionState::IsTabValidInFocusedGroup(
                       tab, focus)) ||
         wc->IsBeingDestroyed() ||
         (tab->IsPinned() && wc->GetController().NeedsReload()) ||
         !IsTabInWindowSpace(wc, space)) {
-      continue;
+      return false;
     }
-    if (owner != owner_.end() && owner->second == tab->GetHandle()) {
-      best = i;
-      break;
-    }
-    const bool discarded =
-        wc->WasDiscarded() &&
+    if (!allow_external_discarded && wc->WasDiscarded() &&
         memory_saver::GetDiscardReason(wc) ==
-            mojom::LifecycleUnitDiscardReason::EXTERNAL;
-    if (best == TabStripModel::kNoTab || (best_discarded && !discarded) ||
-        (best_discarded == discarded &&
-         recency(tab) > recency(strip.GetTabAtIndex(best)))) {
-      best = i;
-      best_discarded = discarded;
+            mojom::LifecycleUnitDiscardReason::EXTERNAL) {
+      return false;
     }
+    return true;
+  };
+  auto select_candidate = [&](bool allow_external_discarded) -> int {
+    if (!closing_back_without_history_) {
+      if (const auto sib = sibling_group_.find(closing_handle);
+          sib != sibling_group_.end()) {
+        const auto parent = sib->second;
+        for (int i = index + 1; i < strip.count(); ++i) {
+          if (!is_eligible(i, allow_external_discarded)) {
+            continue;
+          }
+          const auto it =
+              sibling_group_.find(strip.GetTabAtIndex(i)->GetHandle());
+          if (it != sibling_group_.end() && it->second == parent) {
+            return i;
+          }
+        }
+        for (int i = index - 1; i >= 0; --i) {
+          if (!is_eligible(i, allow_external_discarded)) {
+            continue;
+          }
+          const auto it =
+              sibling_group_.find(strip.GetTabAtIndex(i)->GetHandle());
+          if (it != sibling_group_.end() && it->second == parent) {
+            return i;
+          }
+        }
+        const int parent_idx = IndexOfTabHandle(strip, parent);
+        if (is_eligible(parent_idx, allow_external_discarded)) {
+          return parent_idx;
+        }
+      }
+    }
+    if (const auto owner = owner_.find(closing_handle);
+        owner != owner_.end()) {
+      const int owner_idx = IndexOfTabHandle(strip, owner->second);
+      if (is_eligible(owner_idx, allow_external_discarded)) {
+        return owner_idx;
+      }
+    }
+    if (previous_tab_) {
+      const int prev_idx = IndexOfTabHandle(strip, *previous_tab_);
+      if (is_eligible(prev_idx, allow_external_discarded)) {
+        return prev_idx;
+      }
+    }
+    for (int i = index - 1; i >= 0; --i) {
+      if (is_eligible(i, allow_external_discarded)) {
+        return i;
+      }
+    }
+    for (int i = index + 1; i < strip.count(); ++i) {
+      if (is_eligible(i, allow_external_discarded)) {
+        return i;
+      }
+    }
+    return TabStripModel::kNoTab;
+  };
+  int best = select_candidate(/*allow_external_discarded=*/false);
+  if (best == TabStripModel::kNoTab) {
+    best = select_candidate(/*allow_external_discarded=*/true);
   }
   if (best == TabStripModel::kNoTab) {
     return std::nullopt;
@@ -204,6 +302,8 @@ std::optional<bool> TabLifecycle::BackWithoutHistory(content::WebContents* conte
   if (close) {
     const int tab_index = strip->GetIndexOfTab(tab);
     if (tab_index != TabStripModel::kNoTab) {
+      base::AutoReset<bool> closing_back(
+          &strip->zan_lifecycle().closing_back_without_history_, true);
       strip->CloseWebContentsAt(tab_index,
                                 TabCloseTypes::CLOSE_USER_GESTURE |
                                     TabCloseTypes::CLOSE_CREATE_HISTORICAL_TAB);
