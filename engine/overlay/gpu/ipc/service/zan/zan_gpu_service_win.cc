@@ -118,7 +118,9 @@ class Service final : public ZanGpuService,
     OnContextLost();
   }
 
-  void OnContextLost() override { TearDownGpu(); }
+  void OnContextLost() override {
+    TearDownGpu(/*keep_unleased_mailboxes=*/false);
+  }
 
   void Register(const Mailbox& box) override { slots_.Register(box); }
 
@@ -127,16 +129,29 @@ class Service final : public ZanGpuService,
   void Submit(mojom::ZanFramePtr f) override {
     Client client(std::move(f->client));
     ZanLease key{f->epoch, f->generation, f->serial, f->surface, f->slot};
-    if (context_->context_lost() || !key.epoch || (gpu_ && key.epoch != epoch_)) {
+    if (context_->context_lost() || !key.epoch || key.epoch <= retired_epoch_) {
       client->Done(false, false, std::nullopt);
       return;
+    }
+    if (gpu_ && key.epoch < epoch_) {
+      client->Done(false, false, std::nullopt);
+      return;
+    }
+    if (gpu_ && key.epoch > epoch_) {
+      if (f->action != mojom::ZanFrameAction::kDraw) {
+        client->Done(false, false, std::nullopt);
+        return;
+      }
+      TearDownGpu(/*keep_unleased_mailboxes=*/true);
     }
     switch (f->action) {
       case mojom::ZanFrameAction::kUnbind:
         client->Done(gpu_ && api_->unbind(gpu_, key), false, std::nullopt);
         return;
       case mojom::ZanFrameAction::kRelease:
-        client->Done(slots_.Release(f->mailbox, key), false, std::nullopt);
+        client->Done(
+            gpu_ && key.epoch == epoch_ && slots_.Release(f->mailbox, key),
+            false, std::nullopt);
         return;
       case mojom::ZanFrameAction::kDraw:
         if (!Draw(*f, key, client)) {
@@ -157,11 +172,16 @@ class Service final : public ZanGpuService,
     return device_->GetDeviceRemovedReason() != S_OK;
   }
 
-  void TearDownGpu() {
-    const bool drained = slots_.Drain(Retire());
+  void TearDownGpu(bool keep_unleased_mailboxes) {
+    const bool drained = keep_unleased_mailboxes
+                             ? slots_.DrainActiveEpoch(Retire())
+                             : slots_.Drain(Retire());
     if (!drained) {
       LOG(WARNING) << "[zan-gpu-win] Drain failed while tearing down epoch="
                    << epoch_;
+    }
+    if (epoch_ > retired_epoch_) {
+      retired_epoch_ = epoch_;
     }
     if (gpu_) {
       if (!api_->destroy(gpu_.ExtractAsDangling())) {
@@ -183,13 +203,13 @@ class Service final : public ZanGpuService,
     LUID host_luid = {};
     if (!QueryDeviceAdapter(host_device.Get(), adapter, &host_luid)) {
       if (gpu_) {
-        TearDownGpu();
+        TearDownGpu(/*keep_unleased_mailboxes=*/true);
       }
       return false;
     }
     if (gpu_) {
       if (IsGpuLost() || !SameLuid(luid_, host_luid)) {
-        TearDownGpu();
+        TearDownGpu(/*keep_unleased_mailboxes=*/true);
         return false;
       }
       return true;
@@ -259,19 +279,25 @@ class Service final : public ZanGpuService,
         })) {
       Forget(box);
       if (IsGpuLost()) {
-        TearDownGpu();
+        TearDownGpu(/*keep_unleased_mailboxes=*/true);
       }
       return false;
     }
+    imm_ctx_->Flush();
+    const bool completed = !IsGpuLost();
     slots_.Add(box, Slot{key, std::move(write), std::move(client)});
     // D3D11 immediate-context replay + Flush() + EndAccessD3D fence signal
     // complete synchronously on the GPU sequence.
     const bool retired = slots_.Finish(
-        box, /*completed=*/true, Retire(),
+        box, completed,
+        [this](ZanLease k) {
+          const bool ok = api_ && gpu_ && api_->retire(gpu_, k);
+          return ok && !IsGpuLost();
+        },
         [this](uint32_t surface) { return api_->settling(gpu_, surface); },
         []() -> std::optional<std::vector<uint8_t>> { return std::nullopt; });
-    if (!retired || IsGpuLost()) {
-      TearDownGpu();
+    if (!completed || !retired || IsGpuLost()) {
+      TearDownGpu(/*keep_unleased_mailboxes=*/true);
     }
     return true;
   }
@@ -280,6 +306,7 @@ class Service final : public ZanGpuService,
   const raw_ptr<SharedImageFactory> factory_;
   ZanSubmissions<Mailbox, Slot> slots_;
   uint64_t epoch_ = 0;
+  uint64_t retired_epoch_ = 0;
   LUID luid_ = {};
   raw_ptr<const ZanGpuApi> api_ = nullptr;
   ZanGpuDeviceLostFn device_lost_fn_ = nullptr;

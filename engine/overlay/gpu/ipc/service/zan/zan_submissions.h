@@ -105,6 +105,23 @@ class ZanSubmissions {
     return Drain(std::move(retire), [](Slot&) {});
   }
 
+  bool DrainActiveEpoch(auto retire) {
+    bool ok = true;
+    for (auto& [box, slot] : slots_) {
+      slot.write->End(false);
+      if (!retire(slot.key))
+        ok = false;
+    }
+    slots_.clear();
+    for (auto it = owned_.begin(); it != owned_.end();) {
+      if (it->second.serial != 0)
+        it = owned_.erase(it);
+      else
+        ++it;
+    }
+    return ok;
+  }
+
  private:
   std::map<Box, ZanLease> owned_;
   std::map<Box, Slot> slots_;

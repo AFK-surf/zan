@@ -4,8 +4,14 @@ from cpp_host_harness import REPO_ROOT, ZAN_DIR, compile_and_run, extract_slice
 
 host = (ZAN_DIR / "zan_little_zan.cc").read_text()
 win_view = (ZAN_DIR / "zan_invar_view_win.cc").read_text()
+remote_input_cc = (ZAN_DIR / "zan_remote_input_view_win.cc").read_text()
 assert "SetInvarChildTopResizePassthroughDip(NativeBar(), kLittleZanTopResizeDip);" in host, \
     "LittleZan::Init must wire SetInvarChildTopResizePassthroughDip on Windows"
+remote_does_intersect = extract_slice(
+    remote_input_cc,
+    "bool ZanRemoteInputViewWin::DoesIntersectRect(",
+    "bool ZanRemoteInputViewWin::OnMousePressed(",
+)
 frame_hit = extract_slice(
     host,
     "  int GetNonClientComponent(const gfx::Point& point) const override {",
@@ -633,6 +639,28 @@ BOOL RemoveWindowSubclass(HWND, SUBCLASSPROC, UINT_PTR) { return 1; }
 LRESULT DefSubclassProc(HWND, UINT, WPARAM, LPARAM) { return HTCLIENT; }
 
 namespace zan {
+inline constexpr uintptr_t kWinRemoteHandleMask = uintptr_t{0x5A414E52u} << 32;
+inline void* MakeWinRemoteNativeHandle(int32_t sid) {
+  return sid > 0 ? reinterpret_cast<void*>(kWinRemoteHandleMask |
+                                           static_cast<uintptr_t>(static_cast<uint32_t>(sid)))
+                 : nullptr;
+}
+inline bool IsWinRemoteNativeHandle(const void* handle) {
+  const uintptr_t bits = reinterpret_cast<uintptr_t>(handle);
+  return (bits & (uintptr_t{0xFFFFFFFFu} << 32)) == kWinRemoteHandleMask &&
+         (bits & 0xFFFFFFFFu) != 0u;
+}
+inline int32_t WinRemoteSurfaceIdFromHandle(const void* handle) {
+  return IsWinRemoteNativeHandle(handle)
+             ? static_cast<int32_t>(reinterpret_cast<uintptr_t>(handle) & 0xFFFFFFFFu)
+             : 0;
+}
+static int32_t g_last_remote_sid = 0;
+static int g_last_remote_dip = -1;
+void SetWinRemoteTopResizePassthroughDip(int32_t sid, int dip) {
+  g_last_remote_sid = sid;
+  g_last_remote_dip = dip;
+}
 struct ZanWinVsyncPump {
   static ZanWinVsyncPump* Get() {
     static ZanWinVsyncPump p;
@@ -750,6 +778,127 @@ int main() {
   // Clearing passthrough restores HTCLIENT.
   SetInvarChildTopResizePassthroughDip(bar_hwnd, 0);
   assert(hittest(bar_hwnd, 10, 0) == HTCLIENT);
+  // Remote handle dispatches to SetWinRemoteTopResizePassthroughDip.
+  void* remote_bar = MakeWinRemoteNativeHandle(7);
+  SetInvarChildTopResizePassthroughDip(remote_bar, kLittleZanTopResizeDip);
+  assert(g_last_remote_sid == 7 && g_last_remote_dip == kLittleZanTopResizeDip);
+  SetInvarChildTopResizePassthroughDip(remote_bar, 0);
+  assert(g_last_remote_sid == 7 && g_last_remote_dip == 0);
 }
 ''', "little_zan_win_top_resize_host")
 print("LITTLE_ZAN_WIN_TOP_RESIZE_PASS frame+subclass-passthrough (Mock host)")
+
+# Production probe for windowless Windows remote ZanRemoteInputViewWin::DoesIntersectRect
+# top-edge resize passthrough.
+compile_and_run(r'''
+#include <cassert>
+#include <cstdint>
+
+namespace gfx {
+struct Point {
+  int px = 0, py = 0;
+  int x() const { return px; }
+  int y() const { return py; }
+};
+struct Rect {
+  int x = 0, y = 0, w = 1, h = 1;
+  Point CenterPoint() const { return {x + w / 2, y + h / 2}; }
+};
+}  // namespace gfx
+
+namespace views {
+struct View {};
+struct ViewTargeterDelegate {
+  static bool DoesIntersectRect(const View*, const gfx::Rect& r) {
+    return r.x + r.w > 0 && r.y + r.h > 0 && r.x < 1080 && r.y < 41;
+  }
+};
+struct WidgetDelegate {
+  bool can_resize = true;
+  bool CanResize() const { return can_resize; }
+};
+struct Widget {
+  bool maximized = false;
+  bool fullscreen = false;
+  WidgetDelegate delegate;
+  bool IsMaximized() const { return maximized; }
+  bool IsFullscreen() const { return fullscreen; }
+  const WidgetDelegate* widget_delegate() const { return &delegate; }
+};
+}  // namespace views
+
+struct ZanRemoteWinApi {
+  int (*hit_test)(int32_t sid, double x, double y) = nullptr;
+};
+
+namespace zan {
+class ZanRemoteInputViewWin {
+ public:
+  int32_t sid_ = 7;
+  const ZanRemoteWinApi* api_ = nullptr;
+  int top_resize_passthrough_dip_ = 0;
+  const views::Widget* widget_ = nullptr;
+  const views::Widget* GetWidget() const { return widget_; }
+  void SetTopResizePassthroughDip(int dip) {
+    top_resize_passthrough_dip_ = dip > 0 ? dip : 0;
+  }
+  bool DoesIntersectRect(const views::View* target, const gfx::Rect& rect) const;
+};
+
+''' + remote_does_intersect + r'''
+}  // namespace zan
+
+static int g_hit_calls = 0;
+static int g_hit_return = 1;
+static int FakeHitTest(int32_t, double, double) {
+  ++g_hit_calls;
+  return g_hit_return;
+}
+
+int main() {
+  ZanRemoteWinApi api{&FakeHitTest};
+  views::Widget widget;
+  zan::ZanRemoteInputViewWin view;
+  view.api_ = &api;
+  view.widget_ = &widget;
+  view.SetTopResizePassthroughDip(5);
+
+  // 1. Normal resizable window: y in [0, 5) passes through without calling hit_test;
+  //    straddling rect with CenterPoint().y() < 0 does NOT pass through; y >= 5 delegates to hit_test.
+  assert(!view.DoesIntersectRect(nullptr, {500, 0, 1, 1}));
+  assert(!view.DoesIntersectRect(nullptr, {500, 4, 1, 1}));
+  assert(g_hit_calls == 0);
+  g_hit_return = 1;
+  assert(view.DoesIntersectRect(nullptr, {500, -4, 1, 6}));
+  assert(g_hit_calls == 1);
+  assert(view.DoesIntersectRect(nullptr, {500, 5, 1, 1}));
+  assert(g_hit_calls == 2);
+  g_hit_return = 0;
+  assert(!view.DoesIntersectRect(nullptr, {500, 10, 1, 1}));
+  assert(g_hit_calls == 3);
+
+  // 2. Maximized, fullscreen, or non-resizable window: y < 5 does NOT pass through.
+  g_hit_return = 1;
+  widget.maximized = true;
+  assert(view.DoesIntersectRect(nullptr, {500, 2, 1, 1}));
+  assert(g_hit_calls == 4);
+  widget.maximized = false;
+
+  widget.fullscreen = true;
+  assert(view.DoesIntersectRect(nullptr, {500, 2, 1, 1}));
+  assert(g_hit_calls == 5);
+  widget.fullscreen = false;
+
+  widget.delegate.can_resize = false;
+  assert(view.DoesIntersectRect(nullptr, {500, 2, 1, 1}));
+  assert(g_hit_calls == 6);
+  widget.delegate.can_resize = true;
+
+  // 3. Clearing passthrough restores normal hit_test at y < 5.
+  view.SetTopResizePassthroughDip(0);
+  assert(view.DoesIntersectRect(nullptr, {500, 2, 1, 1}));
+  assert(g_hit_calls == 7);
+  return 0;
+}
+''', "little_zan_win_remote_top_resize_host")
+print("LITTLE_ZAN_WIN_REMOTE_TOP_RESIZE_PASS remote-input-passthrough (Mock host)")

@@ -62,10 +62,19 @@ bool ZanD3D11Write::Begin(Microsoft::WRL::ComPtr<ID3D11Device> device,
     }
     return false;
   }
+  auto target = shared_handle_state->GetOrCreateD3D11Texture(device);
+  if (!target) {
+    LOG(WARNING) << "[zan-d3d11] GetOrCreateD3D11Texture failed";
+    if (compound) {
+      compound->NotifyEndAccess(inner, AccessMode::kWrite);
+    }
+    return false;
+  }
   if (!inner->BeginAccessD3D(D3DAccessObject(device),
                              /*write_access=*/true,
                              /*is_overlay_access=*/false)) {
     LOG(WARNING) << "[zan-d3d11] BeginAccessD3D failed";
+    target.Reset();
     if (compound) {
       compound->NotifyEndAccess(inner, AccessMode::kWrite);
     }
@@ -74,9 +83,9 @@ bool ZanD3D11Write::Begin(Microsoft::WRL::ComPtr<ID3D11Device> device,
 
   d3d_backing_ = inner;
   access_device_ = std::move(device);
-  target_ = shared_handle_state->GetOrCreateD3D11Texture(access_device_);
-  if (!target_ || !encode(target_.Get())) {
-    LOG(WARNING) << "[zan-d3d11] target/encode failed target=" << !!target_;
+  target_ = std::move(target);
+  if (!encode(target_.Get())) {
+    LOG(WARNING) << "[zan-d3d11] encode failed";
     End(false);
     return false;
   }
@@ -88,13 +97,6 @@ void ZanD3D11Write::End(bool completed) {
   auto device = std::move(access_device_);
   target_.Reset();
 
-  if (completed && device) {
-    Microsoft::WRL::ComPtr<ID3D11DeviceContext> imm_ctx;
-    device->GetImmediateContext(&imm_ctx);
-    if (imm_ctx) {
-      imm_ctx->Flush();
-    }
-  }
   {
     D3DImageBacking::AutoLock lock(inner);
     if (completed) {

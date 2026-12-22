@@ -206,10 +206,20 @@ class RemoteHostWin final : public gpu::mojom::ZanFrameClient,
     if (!host || sid <= 0 || !api_ || policy_.is_fallen_back()) return false;
     if (!host->layer()) host->SetPaintToLayer();
     host->layer()->SetFillsBoundsOpaquely(false);
+    const int passthrough_dip = [&]() {
+      auto it = top_resize_passthrough_dip_.find(sid);
+      return it != top_resize_passthrough_dip_.end() ? it->second : 0;
+    }();
     DetachView(sid);
+    if (passthrough_dip > 0) {
+      top_resize_passthrough_dip_[sid] = passthrough_dip;
+    }
     auto view = std::make_unique<ZanRemoteInputViewWin>(
         sid, api_.get(), forward_shortcuts,
         base::BindRepeating(&RemoteHostWin::Schedule, base::Unretained(this), 0));
+    if (passthrough_dip > 0) {
+      view->SetTopResizePassthroughDip(passthrough_dip);
+    }
     view->SetBoundsRect(host->GetLocalBounds());
     input_views_[sid] = host->AddChildView(std::move(view));
     input_hosts_[sid] = host;
@@ -226,6 +236,17 @@ class RemoteHostWin final : public gpu::mojom::ZanFrameClient,
       if (v && v->parent()) v->parent()->RemoveChildViewT(v);
     }
     input_hosts_.erase(sid);
+    top_resize_passthrough_dip_.erase(sid);
+  }
+  void SetTopResizePassthroughDip(int32_t sid, int dip) {
+    if (sid <= 0) return;
+    const int clamped = dip > 0 ? dip : 0;
+    if (clamped > 0)
+      top_resize_passthrough_dip_[sid] = clamped;
+    else
+      top_resize_passthrough_dip_.erase(sid);
+    if (auto* v = FindInputView(sid))
+      v->SetTopResizePassthroughDip(clamped);
   }
   ZanRemoteInputViewWin* FindInputView(int32_t sid) const {
     auto it = input_views_.find(sid);
@@ -519,6 +540,7 @@ class RemoteHostWin final : public gpu::mojom::ZanFrameClient,
       if (s.NeedsBind()) {
         Rebind(s, id, show);
         if (!s.layer.parent() && !s.binding.serial) {
+          top_resize_passthrough_dip_.erase(id);
           it = surfaces_.erase(it);
           continue;
         }
@@ -915,6 +937,7 @@ class RemoteHostWin final : public gpu::mojom::ZanFrameClient,
   std::map<int, SurfaceWin> surfaces_;
   std::map<int32_t, raw_ptr<ZanRemoteInputViewWin>> input_views_;
   std::map<int32_t, raw_ptr<views::NativeViewHost>> input_hosts_;
+  std::map<int32_t, int> top_resize_passthrough_dip_;
   std::vector<Lease> skipped_;
   WinRemoteWinPolicy policy_;
   bool connecting_ = false, receipts_ = false, lazy_boost_css_ = false, omnibox_delta_ = false,
@@ -1002,6 +1025,9 @@ bool WinRemoteSurfaceMounted(views::NativeViewHost* host, int32_t sid) {
 }
 void SetWinRemoteBlurCallback(int32_t sid, base::RepeatingClosure blur) {
   if (auto* v = RemoteHostWin::Get().FindInputView(sid)) v->SetBlurCallback(std::move(blur));
+}
+void SetWinRemoteTopResizePassthroughDip(int32_t sid, int dip) {
+  RemoteHostWin::Get().SetTopResizePassthroughDip(sid, dip);
 }
 void SetWinRemotePopupShortcutTarget(int32_t sid, base::RepeatingCallback<void*()> target) {
   if (auto* v = RemoteHostWin::Get().FindInputView(sid)) v->SetPopupShortcutTarget(std::move(target));

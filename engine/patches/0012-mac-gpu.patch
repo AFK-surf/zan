@@ -438,6 +438,28 @@ index 1c728a460bb075d2f6b76db85c208c90db5fb4a8..c5248a306392c2aa23a42e3c745ce084
    if (!gpu_info_.sandboxed && !attempted_startsandbox) {
      gpu_info_.sandboxed = sandbox_helper_->EnsureSandboxInitialized(
          watchdog_thread_.get(), &gpu_info_, gpu_preferences_);
+diff --git a/gpu/ipc/service/gpu_init_2.cc b/gpu/ipc/service/gpu_init_2.cc
+index d03146cd17d17d5feed452d530b6733fc7e6dd0e..4f0aa40dc0e16da327e08cbc47c50b667f37d318 100644
+--- a/gpu/ipc/service/gpu_init_2.cc
++++ b/gpu/ipc/service/gpu_init_2.cc
+@@ -50,6 +50,7 @@
+ 
+ #if BUILDFLAG(IS_WIN)
+ #include "gpu/ipc/service/gpu_init_win.h"
++#include "gpu/ipc/service/zan/zan_gpu_service.h"
+ #include "ui/gl/direct_composition_support.h"
+ #endif
+ 
+@@ -551,6 +552,9 @@ void GpuInit2::RunPreSandboxStartup(InitState& state) {
+ }
+ 
+ void GpuInit2::StartSandbox(InitState& state) {
++#if BUILDFLAG(IS_WIN)
++  ZanGpuService::PreloadWindowsDll();
++#endif
+   gpu_info_.sandboxed = sandbox_helper_->EnsureSandboxInitialized(
+       state.watchdog.get(), &gpu_info_, gpu_preferences_);
+   state.sandbox_start_attempted = true;
 diff --git a/gpu/ipc/service/shared_image_stub.cc b/gpu/ipc/service/shared_image_stub.cc
 index abb260f63ca9d2014e68d7c7f0354204bc435a27..3063a1bec237d935a701d459dca9f5f69c8391d6 100644
 --- a/gpu/ipc/service/shared_image_stub.cc

@@ -22,6 +22,7 @@
 #include "ui/events/event_constants.h"
 #include "ui/views/view_targeter.h"
 #include "ui/views/widget/widget.h"
+#include "ui/views/widget/widget_delegate.h"
 #include "ui/views/win/hwnd_util.h"
 
 namespace zan {
@@ -113,9 +114,17 @@ bool ZanRemoteInputViewWin::DoesIntersectRect(const views::View* target,
                                               const gfx::Rect& rect) const {
   if (!views::ViewTargeterDelegate::DoesIntersectRect(target, rect))
     return false;
+  const gfx::Point c = rect.CenterPoint();
+  if (top_resize_passthrough_dip_ > 0 && c.y() >= 0 &&
+      c.y() < top_resize_passthrough_dip_) {
+    if (const views::Widget* widget = GetWidget();
+        widget && !widget->IsMaximized() && !widget->IsFullscreen() &&
+        widget->widget_delegate() && widget->widget_delegate()->CanResize()) {
+      return false;
+    }
+  }
   if (!api_ || !api_->hit_test)
     return true;
-  const gfx::Point c = rect.CenterPoint();
   return api_->hit_test(sid_, c.x(), c.y()) != 0;
 }
 
