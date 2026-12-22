@@ -161,6 +161,20 @@ pub struct ArcImport {
   pub plan : Array[String]
   pub brought : Array[String]
   pub passed : Array[String]
+  ///| True while `arcImportExtensions` is in flight and must reply before advancing `queue`.
+  pub ext_advancing : Bool
+  ///| Monotonic request token of the active in-flight host request owned by this session (0 when none).
+  pub active_req_tok : Int
+  ///| Active Profile that initiated the in-flight `arcImportRun` ("" when none).
+  pub run_owner_profile : String
+  ///| The `(source, profile)` of the currently in-flight `arcImportScan` ("" when unfiltered or idle).
+  pub scan_req_source : String
+  pub scan_req_profile : String
+  ///| Queued scan to dispatch once the in-flight host request replies (avoids host `busy`).
+  pub pending_scan_queued : Bool
+  pub pending_scan_source : String
+  pub pending_scan_profile : String
+  pub pending_scan_quiet : Bool
 }
 
 let arc_none : ArcCounts = ArcCounts::{ spaces: 0, pinned: 0, favorites: 0, archived: 0, bookmarks: 0, settings: 0, history: 0, open_tabs: 0, passwords: 0, addresses: 0, form_history: 0, cookies: 0, local_storage_sites: 0, indexed_db_sites: 0, site_data_sites: 0, site_permissions: 0, boosts: 0, atc: 0, engines: 0 }
@@ -179,6 +193,7 @@ pub fn arc_import_idle() -> ArcImport {
     open_tabs_available: false, open_tabs_error: "", open_tabs_truncated: 0, made_default: 0,
     source_id: "arc", source_name: "Arc", source_family: "chromium", profile_id: "", profile_name: "", has_arc_data: true,
     keychain_service: "Arc Safe Storage", sources: [], picked_source_id: "", picked_profile_id: "", picked_sources: [], queue: [], plan: [], brought: [], passed: [],
+    ext_advancing: false, active_req_tok: 0, run_owner_profile: "", scan_req_source: "", scan_req_profile: "", pending_scan_queued: false, pending_scan_source: "", pending_scan_profile: "", pending_scan_quiet: false,
   }
 }
 
@@ -711,26 +726,58 @@ fn arc_count(v : json::JsonValue, key : String) -> Int {
 }
 
 fn arc_set(store : SidebarStore, a : ArcImport, method : String, params : String) -> Unit {
-  store.arc_import.set(a)
+  store.arc_import_req_seq.v = store.arc_import_req_seq.v + 1
+  let tok = store.arc_import_req_seq.v
+  if method != "arcImportDismiss" && method != "arcImportOpenFullDiskAccess" {
+    store.arc_host_busy_req.v = tok
+  }
+  store.arc_import.set(ArcImport::{ ..a, active_req_tok: tok })
   (store.invoke)(method, params)
 }
 
-///| The window's way in: a fresh look at Arc's data (or the import still under way).
+///| The window's way in: a fresh look at Arc's data (or the import still under way for this Profile).
 pub fn arc_import_open(store : SidebarStore) -> Unit {
   let a = store.arc_import.get()
-  if a.phase == ARC_IMPORTING {
+  let same_run_profile = a.run_owner_profile == "" || a.run_owner_profile == store.active_profile_id.untracked()
+  if a.phase == ARC_IMPORTING && same_run_profile {
     store.arc_import.set(ArcImport::{ ..a, step: ARC_STEP_IMPORT })
   } else {
     store.arc_off.set(["openTabs"])
-    arc_set(store, ArcImport::{ ..arc_import_idle(), step: ARC_STEP_PICK, phase: ARC_SCANNING }, "arcImportScan", "{}")
+    store.arc_ext_off.set([])
+    if store.arc_host_busy_req.v != 0 {
+      // Previous session's request is still in flight on the host: wait for its reply before scanning.
+      store.arc_import.set(ArcImport::{
+        ..arc_import_idle(), step: ARC_STEP_PICK, phase: ARC_SCANNING,
+        pending_scan_queued: true, pending_scan_source: "", pending_scan_profile: "", pending_scan_quiet: false,
+      })
+    } else {
+      arc_set(store, ArcImport::{ ..arc_import_idle(), step: ARC_STEP_PICK, phase: ARC_SCANNING }, "arcImportScan", "{}")
+    }
   }
 }
 
 ///| Arc's data from another folder (its StorableSidebar.json asked for).
 pub fn arc_import_pick(store : SidebarStore) -> Unit {
   let a = store.arc_import.get()
-  if a.phase != ARC_SCANNING && a.phase != ARC_IMPORTING {
-    arc_set(store, ArcImport::{ ..a, phase: ARC_SCANNING, error: "" }, "arcImportPick", "{}")
+  if a.phase != ARC_SCANNING && a.phase != ARC_IMPORTING && store.arc_host_busy_req.v == 0 {
+    arc_set(store, ArcImport::{ ..a, phase: ARC_SCANNING, error: "", scan_req_source: "", scan_req_profile: "", pending_scan_queued: false, pending_scan_source: "", pending_scan_profile: "", pending_scan_quiet: false }, "arcImportPick", "{}")
+  }
+}
+
+///| Invalidate any non-running import state when the active Profile or Space changes so
+///| previously selected sources/categories can never be silently submitted to another Profile.
+pub fn arc_import_invalidate(store : SidebarStore) -> Unit {
+  let a = store.arc_import.untracked()
+  if a.phase == ARC_IMPORTING {
+    if a.step != 0 {
+      store.arc_import.set(ArcImport::{ ..a, step: 0 })
+    }
+    return
+  }
+  if a.step != 0 || a.phase != ARC_IDLE {
+    store.arc_off.set(["openTabs"])
+    store.arc_ext_off.set([])
+    store.arc_import.set(arc_import_idle())
   }
 }
 
@@ -775,7 +822,7 @@ fn arc_run(store : SidebarStore, skip_keychain : Bool) -> Unit {
       search_engines: on("extras") && a.held.engines > 0,
     })
   }
-  arc_set(store, ArcImport::{ ..a, phase: ARC_IMPORTING, step: ARC_STEP_IMPORT, error: "", denied: false, pw_skipped: 0,
+  arc_set(store, ArcImport::{ ..a, phase: ARC_IMPORTING, step: ARC_STEP_IMPORT, run_owner_profile: store.active_profile_id.untracked(), error: "", denied: false, pw_skipped: 0,
     pw_primary_password: false, pw_legacy: false, pw_error: "",
     cookies_denied: false, cookies_skipped_keychain: ck_skipped_kc, cookies_skipped: 0, cookies_skipped_app_bound: 0,
     cookies_skipped_container: 0, cookies_error: "", local_storage_entries: 0, local_storage_skipped: 0, local_storage_error: "",
@@ -808,17 +855,59 @@ fn arc_begin_source(store : SidebarStore, a : ArcImport, src : ImportSource, que
   let mut prof_name = prof_id
   for p in src.profiles { if p.id == prof_id { prof_name = p.name } }
   if src.id == a.source_id && prof_id == a.profile_id && a.phase == ARC_FOUND {
-    store.arc_import.set(ArcImport::{ ..a, step: ARC_STEP_PICK, queue, })
+    store.arc_import.set(ArcImport::{ ..a, step: ARC_STEP_PICK, queue, pending_scan_queued: false, pending_scan_source: "", pending_scan_profile: "", pending_scan_quiet: false })
   } else if src.id == a.source_id && a.fda_required {
-    store.arc_import.set(ArcImport::{ ..a, step: ARC_STEP_FDA, queue, })
+    store.arc_import.set(ArcImport::{ ..a, step: ARC_STEP_FDA, queue, pending_scan_queued: false, pending_scan_source: "", pending_scan_profile: "", pending_scan_quiet: false })
+  } else if a.phase == ARC_SCANNING || store.arc_host_busy_req.v != 0 {
+    // Another request is already in flight on the host: record the latest target and fire it
+    // once the in-flight request replies so we never collide with the host's single-flight `busy`.
+    let same_in_flight = a.phase == ARC_SCANNING && a.active_req_tok != 0 && a.scan_req_source == src.id && a.scan_req_profile == prof_id
+    store.arc_off.set(["openTabs"])
+    store.arc_import.set(ArcImport::{
+      ..a, phase: ARC_SCANNING, step: ARC_STEP_PICK, error: "", fda_required: false, queue, extensions: [],
+      source_id: src.id, source_name: src.name, source_family: src.family, profile_id: prof_id, profile_name: prof_name,
+      picked_profile_id: prof_id, has_arc_data: src.has_arc_data, keychain_service: src.keychain_service,
+      pending_scan_queued: !same_in_flight,
+      pending_scan_source: if same_in_flight { "" } else { src.id },
+      pending_scan_profile: if same_in_flight { "" } else { prof_id },
+      pending_scan_quiet: false,
+    })
   } else {
     store.arc_off.set(["openTabs"])
     arc_set(store, ArcImport::{
       ..a, phase: ARC_SCANNING, step: ARC_STEP_PICK, error: "", fda_required: false, queue, extensions: [],
       source_id: src.id, source_name: src.name, source_family: src.family, profile_id: prof_id, profile_name: prof_name,
       picked_profile_id: prof_id, has_arc_data: src.has_arc_data, keychain_service: src.keychain_service,
+      scan_req_source: src.id, scan_req_profile: prof_id,
+      pending_scan_queued: false, pending_scan_source: "", pending_scan_profile: "", pending_scan_quiet: false,
     }, "arcImportScan", json::to_string(ArcScanParams::{ source: src.id, profile: prof_id }))
   }
+}
+
+fn arc_flush_pending_scan(store : SidebarStore, cur : ArcImport, sources : Array[ImportSource]) -> Bool {
+  if !cur.pending_scan_queued { return false }
+  let target_src = cur.pending_scan_source
+  let target_prof = cur.pending_scan_profile
+  let quiet = cur.pending_scan_quiet
+  let cleared = ArcImport::{
+    ..cur, phase: ARC_IDLE, sources,
+    active_req_tok: 0,
+    scan_req_source: "", scan_req_profile: "",
+    pending_scan_queued: false, pending_scan_source: "", pending_scan_profile: "", pending_scan_quiet: false,
+  }
+  if target_src == "" {
+    arc_set(store, ArcImport::{ ..cleared, phase: ARC_SCANNING }, "arcImportScan", if quiet { "{\"quiet\":true}" } else { "{}" })
+    return true
+  }
+  match arc_find_source(sources, target_src) {
+    Some(src) => arc_begin_source(store, cleared, src, cur.queue, profile=target_prof)
+    None => arc_set(store, ArcImport::{
+      ..cleared, phase: ARC_SCANNING, step: ARC_STEP_PICK, error: "",
+      source_id: target_src, profile_id: target_prof, picked_profile_id: target_prof,
+      scan_req_source: target_src, scan_req_profile: target_prof,
+    }, "arcImportScan", json::to_string(ArcScanParams::{ source: target_src, profile: target_prof }))
+  }
+  true
 }
 
 ///| Whether the choice of browsers can be gone back to from where the import stands: at one browser's own step, with
@@ -877,9 +966,15 @@ pub fn arc_import_next(store : SidebarStore, close : () -> Unit) -> Unit {
     } else if a.phase == ARC_MISSING && a.has_arc_data { arc_import_pick(store) }
     else if a.phase == ARC_MISSING {
       // (another browser's data not found: looked for again, where it was)
-      arc_set(store, ArcImport::{ ..a, phase: ARC_SCANNING, error: "" }, "arcImportScan", json::to_string(ArcScanParams::{ source: a.source_id, profile: a.profile_id }))
+      arc_set(store, ArcImport::{ ..a, phase: ARC_SCANNING, error: "", scan_req_source: a.source_id, scan_req_profile: a.profile_id, pending_scan_queued: false, pending_scan_source: "", pending_scan_profile: "", pending_scan_quiet: false }, "arcImportScan", json::to_string(ArcScanParams::{ source: a.source_id, profile: a.profile_id }))
     }
-    else if a.phase == ARC_IDLE { arc_import_open(store) }
+    else if a.phase == ARC_IDLE {
+      if a.queue.length() > 0 || a.plan.length() > 0 {
+        arc_set(store, ArcImport::{ ..a, phase: ARC_SCANNING, error: "", scan_req_source: a.source_id, scan_req_profile: a.profile_id, pending_scan_queued: false, pending_scan_source: "", pending_scan_profile: "", pending_scan_quiet: false }, "arcImportScan", json::to_string(ArcScanParams::{ source: a.source_id, profile: a.profile_id }))
+      } else {
+        arc_import_open(store)
+      }
+    }
   } else if a.step == ARC_STEP_FDA {
     (store.invoke)("arcImportOpenFullDiskAccess", "{}")
   } else if a.step == ARC_STEP_KEYCHAIN {
@@ -889,15 +984,20 @@ pub fn arc_import_next(store : SidebarStore, close : () -> Unit) -> Unit {
   } else if a.step == ARC_STEP_IMPORT && a.phase == ARC_DONE {
     if a.extensions.length() > 0 { store.arc_import.set(ArcImport::{ ..a, step: ARC_STEP_EXTENSIONS }) } else { arc_after_source(store, a) }
   } else if a.step == ARC_STEP_EXTENSIONS {
+    if a.ext_advancing { return }
     let ids : Array[String] = []
     for e in a.extensions { if !store.arc_ext_off.peek(e.0) && ids.length() < 50 { ids.push(e.0) } }
     if ids.length() > 0 {
-      arc_set(store, ArcImport::{ ..a, step: ARC_STEP_DONE, brought: arc_with(a.brought, a.source_id), ext_replied: false, ext_pending_count: ids.length(),
+      // (more sources ticked: wait for `arcImportExtensions` to reply before scanning the next source so we never collide with host `busy`)
+      let has_more = a.queue.length() > 0
+      arc_set(store, ArcImport::{
+        ..a, step: if has_more { ARC_STEP_EXTENSIONS } else { ARC_STEP_DONE },
+        brought: arc_with(a.brought, a.source_id), ext_replied: false, ext_pending_count: ids.length(),
+        ext_advancing: has_more,
         ext_queued: 0, ext_data_imported: 0, ext_data_skipped_installed: 0, ext_data_skipped_existing: 0,
         ext_data_skipped: 0, ext_data_failed: 0, ext_data_limit_reached: false,
-        ext_data_error: "", ext_data_idb_error: "" }, "arcImportExtensions", json::to_string(ArcExtensionParams::{ ids, }))
-      // (more sources ticked: their steps come before the last word)
-      if a.queue.length() > 0 { arc_after_source(store, store.arc_import.get()) }
+        ext_data_error: "", ext_data_idb_error: "",
+      }, "arcImportExtensions", json::to_string(ArcExtensionParams::{ ids, }))
     }
   } else if a.step == ARC_STEP_DONE {
     arc_put_away(store)
@@ -905,10 +1005,37 @@ pub fn arc_import_next(store : SidebarStore, close : () -> Unit) -> Unit {
   }
 }
 
-///| The host's answer to `arcImportScan` / `arcImportPick` / `arcImportRun` / `setDefaultBrowser`.
-pub fn arc_import_reply(store : SidebarStore, method : String, ok : Bool, payload : String) -> Unit {
+///| The host's answer to `arcImportScan` / `arcImportPick` / `arcImportRun` / `arcImportExtensions` / `setDefaultBrowser`.
+pub fn arc_import_reply(store : SidebarStore, method : String, origin_profile : String, origin_req_tok : Int, ok : Bool, payload : String) -> Unit {
   let cur = store.arc_import.get()
+  let is_single_flight = method != "arcImportDismiss" && method != "arcImportOpenFullDiskAccess"
+  let releases_host = is_single_flight && store.arc_host_busy_req.v != 0 &&
+    (origin_req_tok == 0 || origin_req_tok == store.arc_host_busy_req.v)
+  if releases_host {
+    store.arc_host_busy_req.v = 0
+  }
   if method == "arcImportDismiss" || method == "arcImportOpenFullDiskAccess" || cur.phase == ARC_HIDDEN {
+    return
+  }
+  let stale_profile = origin_profile != "" && origin_profile != store.active_profile_id.untracked()
+  let stale_req = origin_req_tok != 0 && origin_req_tok != cur.active_req_tok
+  if stale_profile || stale_req {
+    // If the currently tracked in-flight `arcImportRun` finishes after a Profile switch,
+    // exit `ARC_IMPORTING` cleanly so the new Profile is never stuck in importing state.
+    if stale_profile && !stale_req && method == "arcImportRun" && cur.phase == ARC_IMPORTING {
+      store.arc_off.set(["openTabs"])
+      store.arc_ext_off.set([])
+      store.arc_import.set(arc_import_idle())
+      if releases_host && cur.pending_scan_queued {
+        let _ = arc_flush_pending_scan(store, ArcImport::{ ..cur, phase: ARC_IDLE, active_req_tok: 0 }, cur.sources)
+      }
+      return
+    }
+    // Late or cross-profile reply from an invalidated/superseded request: never overwrite or
+    // clear the current session; only release the host slot and dispatch any queued scan.
+    if releases_host && cur.pending_scan_queued {
+      let _ = arc_flush_pending_scan(store, cur, cur.sources)
+    }
     return
   }
   if method == "arcImportExtensions" {
@@ -919,10 +1046,12 @@ pub fn arc_import_reply(store : SidebarStore, method : String, ok : Bool, payloa
       if code != "" { code } else if said("extensionDataError") != "" { said("extensionDataError") } else { "extension_data_copy_failed" }
     } else { said("extensionDataError") }
     let limit = json::as_bool(json::obj_get(v, "extensionDataLimitReached").unwrap_or(json::JsonValue::JNull)).unwrap_or(false)
-    store.arc_import.set(ArcImport::{
+    let updated = ArcImport::{
       ..cur,
+      active_req_tok: 0,
       ext_replied: true,
       ext_pending_count: 0,
+      ext_advancing: false,
       ext_queued: if ok { arc_count(v, "queued") } else { 0 },
       ext_data_imported: if ok { arc_count(v, "extensionDataImported") } else { 0 },
       ext_data_skipped_installed: if ok { arc_count(v, "extensionDataSkippedInstalled") } else { 0 },
@@ -932,12 +1061,17 @@ pub fn arc_import_reply(store : SidebarStore, method : String, ok : Bool, payloa
       ext_data_limit_reached: ok && limit,
       ext_data_error: ext_err,
       ext_data_idb_error: if ok { said("extensionDataIdbError") } else { "" },
-    })
+    }
+    if cur.ext_advancing && cur.step == ARC_STEP_EXTENSIONS && cur.queue.length() > 0 {
+      arc_after_source(store, updated)
+    } else {
+      store.arc_import.set(updated)
+    }
     return
   }
   if method == "setDefaultBrowser" {
     let set = json::as_bool(json::obj_get(json::parse(payload).unwrap_or(json::JsonValue::JNull), "isDefault").unwrap_or(json::JsonValue::JNull)).unwrap_or(ok)
-    store.arc_import.set(ArcImport::{ ..cur, made_default: if !ok { 0 } else if set { 2 } else if cur.platform == "windows" { 3 } else { 4 } })
+    store.arc_import.set(ArcImport::{ ..cur, active_req_tok: 0, made_default: if !ok { 0 } else if set { 2 } else if cur.platform == "windows" { 3 } else { 4 } })
     return
   }
   let v = json::parse(payload).unwrap_or(json::JsonValue::JNull)
@@ -1017,7 +1151,7 @@ pub fn arc_import_reply(store : SidebarStore, method : String, ok : Bool, payloa
       }
     }
     store.arc_import.set(ArcImport::{
-      ..cur, phase: ARC_DONE, counts, error, denied, pw_skipped: arc_count(v, "passwordsSkipped"),
+      ..cur, active_req_tok: 0, run_owner_profile: "", phase: ARC_DONE, counts, error, denied, pw_skipped: arc_count(v, "passwordsSkipped"),
       pw_primary_password, pw_legacy, pw_error,
       cookies_denied, cookies_skipped: arc_count(v, "cookiesSkipped"),
       cookies_skipped_app_bound: arc_count(v, "cookiesSkippedAppBound"), cookies_skipped_container: ck_container, cookies_error,
@@ -1032,10 +1166,12 @@ pub fn arc_import_reply(store : SidebarStore, method : String, ok : Bool, payloa
       open_tabs_error: ot_error, open_tabs_truncated: ot_truncated,
     })
   } else if !ok && code == "pick_cancelled" {
-    store.arc_import.set(ArcImport::{ ..cur, phase: if arc_summary(cur.held) != "" { ARC_FOUND } else { ARC_MISSING } })
+    if arc_flush_pending_scan(store, cur, cur.sources) { return }
+    store.arc_import.set(ArcImport::{ ..cur, active_req_tok: 0, phase: if arc_summary(cur.held) != "" { ARC_FOUND } else { ARC_MISSING }, scan_req_source: "", scan_req_profile: "" })
   } else if !ok && code != "arc_not_found" {
     // (the picker already open, the Profile not ready: nothing held, the press can be made again)
-    store.arc_import.set(ArcImport::{ ..cur, phase: ARC_IDLE, error: if code == "busy" { "" } else { code } })
+    if arc_flush_pending_scan(store, cur, cur.sources) { return }
+    store.arc_import.set(ArcImport::{ ..cur, active_req_tok: 0, phase: ARC_IDLE, error: if code == "busy" { "" } else { code }, scan_req_source: "", scan_req_profile: "" })
   } else {
     let exts : Array[(String, String)] = []
     for e in json::as_arr(json::obj_get(v, "extensions").unwrap_or(json::JsonValue::JNull)).unwrap_or([]) {
@@ -1061,12 +1197,31 @@ pub fn arc_import_reply(store : SidebarStore, method : String, ok : Bool, payloa
       }
     }
     let sources = if parsed_sources.length() > 0 { parsed_sources } else { cur.sources }
-    let source_id = if said("sourceId") != "" { said("sourceId") } else { cur.source_id }
+    if arc_flush_pending_scan(store, cur, sources) { return }
+    let resp_src = said("sourceId")
+    let resp_prof_opt = match json::obj_get(v, "profile") {
+      Some(json::JsonValue::JStr(p)) => Some(p)
+      _ => None
+    }
+    let expected_src = if cur.scan_req_source != "" { cur.scan_req_source }
+      else if cur.phase != ARC_SCANNING { cur.source_id } else { "" }
+    let expected_prof = if cur.scan_req_source != "" { cur.scan_req_profile }
+      else if cur.phase != ARC_SCANNING { cur.profile_id } else { "" }
+    if expected_src != "" && resp_src != "" && resp_src != expected_src {
+      return
+    }
+    if expected_prof != "" {
+      match resp_prof_opt {
+        Some(p) => if p != expected_prof { return }
+        None => ()
+      }
+    }
+    let source_id = if resp_src != "" { resp_src } else { cur.source_id }
     let source_name = if said("sourceName") != "" { said("sourceName") } else { cur.source_name }
     let source_family = if said("family") != "" { said("family") } else { cur.source_family }
-    let profile_id = match json::obj_get(v, "profile") {
-      Some(json::JsonValue::JStr(p)) => p
-      _ => cur.profile_id
+    let profile_id = match resp_prof_opt {
+      Some(p) => p
+      None => cur.profile_id
     }
     let profile_name = match json::obj_get(v, "profileName") {
       Some(json::JsonValue::JStr(p)) => p
@@ -1112,6 +1267,7 @@ pub fn arc_import_reply(store : SidebarStore, method : String, ok : Bool, payloa
       ext_data_skipped_existing: 0, ext_data_skipped: 0, ext_data_failed: 0, ext_data_limit_reached: false,
       open_tabs_available: ot_available, open_tabs_error: said("openTabsError"), open_tabs_truncated: 0,
       sources, picked_source_id, picked_profile_id,
+      active_req_tok: 0, scan_req_source: "", scan_req_profile: "", pending_scan_queued: false, pending_scan_source: "", pending_scan_profile: "", pending_scan_quiet: false,
     })
   }
 }
@@ -1864,7 +2020,7 @@ fn arc_steps(left : view::View, store : SidebarStore, close : () -> Unit, edge~ 
     arc_button(f, fn() { if st().phase == ARC_SCANNING { "Checking…" } else { "Check Again" } }, fn() {
       let a = store.arc_import.get()
       if a.phase != ARC_SCANNING {
-        arc_set(store, ArcImport::{ ..a, phase: ARC_SCANNING, error: "" }, "arcImportScan",
+        arc_set(store, ArcImport::{ ..a, phase: ARC_SCANNING, error: "", scan_req_source: a.source_id, scan_req_profile: "", pending_scan_queued: false, pending_scan_source: "", pending_scan_profile: "", pending_scan_quiet: false }, "arcImportScan",
           json::to_string(ArcScanParams::{ source: a.source_id, profile: "" }))
       }
     }, main=false, w=130.0, disabled=fn() { st().phase == ARC_SCANNING })
@@ -2016,6 +2172,7 @@ fn arc_steps(left : view::View, store : SidebarStore, close : () -> Unit, edge~ 
       let _ = top.row(true).padding((0.0, 0.0, 0.0, 6.0))
       let _ = top.box(fn(sp : view::View) -> Unit { let _ = sp.fill() })
       arc_link(top, fn() { if all_on() { "Clear" } else { "Select all" } }, fn() {
+        if st().ext_advancing { return }
         let off : Array[String] = []
         if all_on() { for e in exts { off.push(e.0) } }
         store.arc_ext_off.set(off)
@@ -2026,14 +2183,15 @@ fn arc_steps(left : view::View, store : SidebarStore, close : () -> Unit, edge~ 
       let _ = sc.grid(fn() { exts.length() }, min_col_w=150.0, gap=8.0, max_cols=2, fn(cell : view::View, i : Int) -> Unit {
         let e = exts[i]
         arc_check_pill(cell, "", e.1, fn() { "" }, fn() { !store.arc_ext_off.has(e.0) }, fn(on : Bool) -> Unit {
+          if st().ext_advancing { return }
           if on { store.arc_ext_off.remove(e.0) } else { store.arc_ext_off.add(e.0) }
-        }, h=44.0)
+        }, disabled=fn() { st().ext_advancing }, h=44.0)
       })
     })
     if edge > 0.0 { let _ = viewport_4.margin((-arc_rim_room, -arc_rim_room, -edge, -arc_rim_room)) }
   }, fn(f : view::View) -> Unit {
-    arc_button(f, fn() { "Skip" }, fn() { arc_after_source(store, st()) }, main=false, w=110.0)
-    arc_button(f, fn() { "Install extensions" }, next, keeps=Some(left), disabled=fn() { store.arc_ext_off.count() >= st().extensions.length() })
+    arc_button(f, fn() { "Skip" }, fn() { let a = st(); if !a.ext_advancing { arc_after_source(store, a) } }, main=false, w=110.0, disabled=fn() { st().ext_advancing })
+    arc_button(f, fn() { "Install extensions" }, next, keeps=Some(left), disabled=fn() { st().ext_advancing || store.arc_ext_off.count() >= st().extensions.length() })
   })
   // 5. The last word.
   arc_page(left, fn() { step() == ARC_STEP_DONE }, fn() { "You’re all set" }, fn() {
@@ -2110,14 +2268,18 @@ fn arc_steps(left : view::View, store : SidebarStore, close : () -> Unit, edge~ 
   }, fn(b : view::View) -> Unit {
     b.show(fn() { !st().is_default }, at_once=true, fn(r : view::View) -> Unit {
       let set = fn() { st().made_default == 2 }
+      let ext_busy = fn() {
+        let a = st()
+        (a.ext_pending_count > 0 && !a.ext_replied) || store.arc_host_busy_req.v != 0
+      }
       let _ = headless::button(r, fn() { if set() { "Zan is your default browser" } else { "Set Zan as default browser" } }, fn(_) {
-        if st().made_default == 0 || st().made_default == 4 {
-          store.arc_import.set(ArcImport::{ ..st(), made_default: 1 })
-          (store.invoke)("setDefaultBrowser", "{}")
+        let a = st()
+        if (a.made_default == 0 || a.made_default == 4) && !(a.ext_pending_count > 0 && !a.ext_replied) && store.arc_host_busy_req.v == 0 {
+          arc_set(store, ArcImport::{ ..a, made_default: 1 }, "setDefaultBrowser", "{}")
         }
-      }, disabled=fn() { st().made_default != 0 && st().made_default != 4 }, fn(p : view::View, btn : headless::Button) -> Unit {
+      }, disabled=fn() { (st().made_default != 0 && st().made_default != 4) || ext_busy() }, fn(p : view::View, btn : headless::Button) -> Unit {
         let _ = p.focus_ring(view::Live::By(fn() { let t = ui::tree_theme(); Some((t.focus_w, t.focus_gap, lg::surface_in(p).accent)) }))
-        let free = fn() { st().made_default == 0 || st().made_default == 4 }
+        let free = fn() { (st().made_default == 0 || st().made_default == 4) && !ext_busy() }
         arc_pill_look(p, free, fn() { btn.hovered() && free() }, 60.0, fn(p : view::View) -> Unit {
         let _ = shell_ui::shell_icon(p, shell_ui::ICON_GLOBE, size=shell_ui::IC_MD, color_by=fn() { if st().made_default == 3 { lg::surface_in(p).ink_tertiary } else { lg::surface_in(p).ink } })
         arc_two_lines(p, fn() { if set() { "Zan is your default browser" } else { "Set Zan as default browser" } },
@@ -2165,7 +2327,13 @@ pub fn build_arc_import_card(
       profile.v = now.0
       store.arc_import.set(arc_import_idle())
     }
-    if now.1 && store.arc_import.get().phase == ARC_IDLE { arc_set(store, ArcImport::{ ..arc_import_idle(), phase: ARC_SCANNING }, "arcImportScan", "{\"quiet\":true}") }
+    if now.1 && store.arc_import.get().phase == ARC_IDLE {
+      if store.arc_host_busy_req.v != 0 {
+        store.arc_import.set(ArcImport::{ ..arc_import_idle(), phase: ARC_SCANNING, pending_scan_queued: true, pending_scan_quiet: true })
+      } else {
+        arc_set(store, ArcImport::{ ..arc_import_idle(), phase: ARC_SCANNING }, "arcImportScan", "{\"quiet\":true}")
+      }
+    }
   })
   let clear = fn() {
     root.window_w() >= arc_card_w + 48.0 && root.window_h() >= arc_card_h + 48.0

@@ -105,6 +105,8 @@ test "Import from Arc's window: pick, the keychain, each kind as it comes over, 
       // 5. The last word: what came over, Zan as the default browser, Get started puts it all away.
       debug_assert(t.find_last("You’re all set") is Some(_) && t.find_last("Imported 4 Spaces · 37 tabs · 8 Favorites · 1,240 history items · 20 archived tabs and more. Passwords skipped (Keychain denied).") is Some(_), tag + ": the last word")
       ai_audit(t, tag + "-done")
+      ai_answer(store, "arcImportExtensions", true, "{\"queued\":2}")
+      t.run_for(150.0)
       t.click(.Button, label="Set Zan as default browser")
       debug_assert(ai_calls(calls, "setDefaultBrowser") == ["{}"], tag + ": asks to be the default")
       ai_answer(store, "setDefaultBrowser", true, "{\"ok\":true,\"isDefault\":true}")
@@ -445,7 +447,10 @@ test "Import from Chromium browsers: multi-source picker, single-source skip, no
       ai_audit(t, "import-sources-profiles-" + tone)
       t.click(.Button, label="Work")
       t.run_for(150.0)
-      debug_assert(ai_calls(calls, "arcImportScan").length() == 3 && ai_calls(calls, "arcImportScan")[2] == "{\"source\":\"chrome\",\"profile\":\"Profile 1\"}", tone + ": scans selected browser+profile")
+      debug_assert(ai_calls(calls, "arcImportScan").length() == 2, tone + ": defers Work scan while Default scan is in flight")
+      ai_answer(store, "arcImportScan", true, "{\"sourceId\":\"chrome\",\"sourceName\":\"Chrome\",\"profile\":\"Default\",\"profileName\":\"Personal\",\"hasArcData\":false,\"bookmarks\":12,\"platform\":\"macos\"}")
+      t.run_for(150.0)
+      debug_assert(ai_calls(calls, "arcImportScan").length() == 3 && ai_calls(calls, "arcImportScan")[2] == "{\"source\":\"chrome\",\"profile\":\"Profile 1\"}", tone + ": scans selected browser+profile once in-flight scan replies")
       ai_answer(store, "arcImportScan", true, ai_chrome_found)
       t.run_for(300.0)
       // 2. Non-Arc category page: title updates, Arc-proprietary categories are hidden.
@@ -925,6 +930,9 @@ test "Import Firefox family: source picker, multi-profile, Bookmarks/History onl
       t.click(.Button, label="Personal")
       t.run_for(200.0)
       debug_assert(store.arc_import.get().picked_profile_id == "Profile0", tone + ": switched Firefox profile")
+      debug_assert(ai_calls(calls, "arcImportScan").length() == 2, tone + ": defers Profile0 scan until Profile1 scan replies")
+      ai_answer(store, "arcImportScan", true, "{\"sourceId\":\"firefox\",\"sourceName\":\"Firefox\",\"family\":\"firefox\",\"profile\":\"Profile1\",\"profileName\":\"Work\",\"hasArcData\":false,\"bookmarks\":5,\"platform\":\"macos\"}")
+      t.run_for(200.0)
       debug_assert(ai_calls(calls, "arcImportScan").length() == 3 && ai_calls(calls, "arcImportScan")[2] == "{\"source\":\"firefox\",\"profile\":\"Profile0\"}",
         tone + ": scanned chosen Firefox profile: " + ai_calls(calls, "arcImportScan").join(" | "))
       ai_answer(store, "arcImportScan", true, ai_firefox_found)
@@ -2298,5 +2306,451 @@ test "Quiet NTP existence-only probe shows card without counts and Safari FDA co
     let (_, t_otr) = ai_ntp(21690, false, c_otr, otr=true)
     debug_assert(ai_calls(c_otr, "arcImportScan").length() == 0 && t_otr.query(.Group, label="Import from Chrome") is None, "OTR skips quiet NTP scan")
     t_otr.dispose()
+  })
+}
+
+test "Import multi-source extensions: serializes arcImportExtensions reply before next source scan and keeps queue on retry" {
+  with_zan_test_globals(fn() {
+    let ai_multi_with_exts = "{\"sourceId\":\"arc\",\"sourceName\":\"Arc\",\"profile\":\"\",\"profileName\":\"\",\"hasArcData\":true,\"keychainService\":\"Arc Safe Storage\",\"spaces\":4,\"pinned\":12,\"favorites\":2,\"archived\":0,\"bookmarks\":30,\"settings\":1,\"history\":50,\"passwords\":0,\"platform\":\"linux\",\"isDefaultBrowser\":false,\"extensions\":[{\"id\":\"aaaa\",\"name\":\"1Password\"},{\"id\":\"bbbb\",\"name\":\"uBlock\"}],\"sources\":[{\"id\":\"arc\",\"name\":\"Arc\",\"hasArcData\":true,\"keychainService\":\"Arc Safe Storage\",\"profiles\":[{\"id\":\"\",\"name\":\"\"}]},{\"id\":\"chrome\",\"name\":\"Chrome\",\"hasArcData\":false,\"keychainService\":\"Chrome Safe Storage\",\"profiles\":[{\"id\":\"Default\",\"name\":\"Personal\"}]},{\"id\":\"brave\",\"name\":\"Brave\",\"hasArcData\":false,\"keychainService\":\"Brave Safe Storage\",\"profiles\":[{\"id\":\"Default\",\"name\":\"Default\"}]}]}"
+    let calls : Array[(String, String)] = []
+    let (store, t) = ai_modal(21700, false, calls, found=ai_multi_with_exts)
+    debug_assert(store.arc_import.get().step == ARC_STEP_SOURCE, "opens on browser picker")
+    // Arc is pre-ticked; also tick Chrome and Brave -> 3-source queue.
+    t.click(.Button, label="Chrome")
+    t.click(.Button, label="Brave")
+    t.run_for(150.0)
+    debug_assert(store.arc_import.get().picked_sources == ["arc", "chrome", "brave"], "all 3 sources ticked")
+    t.click(.Button, label="Continue")
+    t.run_for(200.0)
+    debug_assert(store.arc_import.get().step == ARC_STEP_PICK && store.arc_import.get().queue == ["chrome", "brave"], "Arc pick with Chrome+Brave queued")
+    t.click(.Button, label="Import")
+    t.run_for(150.0)
+    ai_answer(store, "arcImportRun", true, "{\"spaces\":4,\"pinned\":12,\"favorites\":2,\"bookmarks\":30,\"history\":50}")
+    t.run_for(200.0)
+    t.click(.Button, label="Continue")
+    t.run_for(200.0)
+    debug_assert(store.arc_import.get().step == ARC_STEP_EXTENSIONS, "entered Arc extensions step")
+
+    // Clicking Install extensions sends arcImportExtensions but MUST NOT send Chrome's arcImportScan before reply.
+    let scans_before = ai_calls(calls, "arcImportScan").length()
+    t.click(.Button, label="Install extensions")
+    t.run_for(150.0)
+    debug_assert(ai_calls(calls, "arcImportExtensions").length() == 1, "arcImportExtensions sent once")
+    debug_assert(ai_calls(calls, "arcImportScan").length() == scans_before, "next source scan deferred until arcImportExtensions replies")
+    debug_assert(store.arc_import.get().ext_advancing && store.arc_import.get().queue == ["chrome", "brave"], "waiting on extensions reply with queue intact")
+    // Extra clicks/Enter while waiting must not send duplicate extension installs or premature scans.
+    t.enter()
+    t.run_for(100.0)
+    debug_assert(ai_calls(calls, "arcImportExtensions").length() == 1 && ai_calls(calls, "arcImportScan").length() == scans_before, "duplicate next ignored while ext_advancing")
+
+    // Delayed arcImportExtensions reply advances to Chrome and preserves Brave in queue.
+    ai_answer(store, "arcImportExtensions", true, "{\"queued\":2,\"extensionDataImported\":2}")
+    t.run_for(200.0)
+    debug_assert(!store.arc_import.get().ext_advancing, "ext_advancing cleared")
+    debug_assert(ai_calls(calls, "arcImportScan").length() == scans_before + 1, "Chrome scan sent after extensions reply")
+    debug_assert(ai_calls(calls, "arcImportScan")[scans_before] == "{\"source\":\"chrome\",\"profile\":\"Default\"}", "Chrome scan payload")
+    debug_assert(store.arc_import.get().source_id == "chrome" && store.arc_import.get().queue == ["brave"], "Chrome active with Brave still queued")
+
+    // If Chrome's scan fails with an error (ARC_IDLE), Try Again retries Chrome without clearing Brave from queue.
+    ai_answer(store, "arcImportScan", false, "\"busy\"")
+    t.run_for(150.0)
+    debug_assert(store.arc_import.get().phase == ARC_IDLE && store.arc_import.get().queue == ["brave"], "busy keeps queue")
+    t.click(.Button, label="Try Again")
+    t.run_for(150.0)
+    debug_assert(ai_calls(calls, "arcImportScan").length() == scans_before + 2 && ai_calls(calls, "arcImportScan")[scans_before + 1] == "{\"source\":\"chrome\",\"profile\":\"Default\"}", "Try Again retries Chrome scan")
+    debug_assert(store.arc_import.get().queue == ["brave"], "Try Again preserves remaining queue")
+
+    // Chrome finishes with extensions; even a failed arcImportExtensions reply advances cleanly to Brave.
+    ai_answer(store, "arcImportScan", true, "{\"sourceId\":\"chrome\",\"sourceName\":\"Chrome\",\"profile\":\"Default\",\"profileName\":\"Personal\",\"hasArcData\":false,\"bookmarks\":10,\"platform\":\"linux\",\"extensions\":[{\"id\":\"dddd\",\"name\":\"Dark Reader\"}]}")
+    t.run_for(200.0)
+    t.click(.Button, label="Import")
+    t.run_for(150.0)
+    ai_answer(store, "arcImportRun", true, "{\"bookmarks\":10}")
+    t.run_for(200.0)
+    t.click(.Button, label="Continue")
+    t.run_for(200.0)
+    debug_assert(store.arc_import.get().step == ARC_STEP_EXTENSIONS, "entered Chrome extensions step")
+    let scans_before_brave = ai_calls(calls, "arcImportScan").length()
+    t.click(.Button, label="Install extensions")
+    t.run_for(150.0)
+    debug_assert(ai_calls(calls, "arcImportScan").length() == scans_before_brave, "Brave scan deferred until Chrome extensions reply")
+    ai_answer(store, "arcImportExtensions", false, "\"extension_data_copy_failed\"")
+    t.run_for(200.0)
+    debug_assert(ai_calls(calls, "arcImportScan").length() == scans_before_brave + 1 && ai_calls(calls, "arcImportScan")[scans_before_brave] == "{\"source\":\"brave\",\"profile\":\"Default\"}", "failed extensions reply still advances to Brave")
+    debug_assert(store.arc_import.get().source_id == "brave" && store.arc_import.get().queue.length() == 0, "Brave active, queue drained")
+    t.dispose()
+  })
+}
+
+test "Import profile switch during scan: defers second scan, rejects stale reply, and auto-advances target profile" {
+  with_zan_test_globals(fn() {
+    let calls : Array[(String, String)] = []
+    let (store, t) = ai_modal(21710, false, calls, found=ai_multi_sources)
+    t.click(.Button, label="Arc")
+    t.click(.Button, label="Chrome")
+    t.run_for(150.0)
+    t.click(.Button, label="Continue")
+    t.run_for(150.0)
+    debug_assert(ai_calls(calls, "arcImportScan").length() == 2 && ai_calls(calls, "arcImportScan")[1] == "{\"source\":\"chrome\",\"profile\":\"Default\"}", "Profile-1 scan in flight")
+
+    // Switch to Profile 1 (Work) while Default (Personal) is still scanning: must NOT fire concurrent scan.
+    t.click(.Button, label="Work")
+    t.run_for(150.0)
+    debug_assert(ai_calls(calls, "arcImportScan").length() == 2, "no concurrent arcImportScan while first scan in flight")
+    debug_assert(store.arc_import.get().profile_id == "Profile 1" && store.arc_import.get().pending_scan_profile == "Profile 1", "Profile 1 queued as pending scan")
+
+    // Late Profile-1 (Default) reply must NOT overwrite Profile 1 state and must trigger Profile 1 scan.
+    ai_answer(store, "arcImportScan", true, "{\"sourceId\":\"chrome\",\"sourceName\":\"Chrome\",\"profile\":\"Default\",\"profileName\":\"Personal\",\"hasArcData\":false,\"bookmarks\":999,\"history\":999,\"platform\":\"macos\"}")
+    t.run_for(150.0)
+    debug_assert(store.arc_import.get().profile_id == "Profile 1" && store.arc_import.get().phase == ARC_SCANNING, "late Default reply did not overwrite Profile 1")
+    debug_assert(store.arc_import.get().held.bookmarks != 999, "stale Default counts not landed")
+    debug_assert(ai_calls(calls, "arcImportScan").length() == 3 && ai_calls(calls, "arcImportScan")[2] == "{\"source\":\"chrome\",\"profile\":\"Profile 1\"}", "Profile 1 scan auto-dispatched")
+
+    // Stray mismatched reply for Default while awaiting Profile 1 must be dropped without overwriting.
+    ai_answer(store, "arcImportScan", true, "{\"sourceId\":\"chrome\",\"sourceName\":\"Chrome\",\"profile\":\"Default\",\"profileName\":\"Personal\",\"hasArcData\":false,\"bookmarks\":777,\"platform\":\"macos\"}")
+    t.run_for(150.0)
+    debug_assert(store.arc_import.get().phase == ARC_SCANNING && store.arc_import.get().profile_id == "Profile 1" && store.arc_import.get().held.bookmarks != 777, "mismatched scan reply dropped")
+
+    // Matching Profile 1 reply lands cleanly.
+    ai_answer(store, "arcImportScan", true, ai_chrome_found)
+    t.run_for(200.0)
+    debug_assert(store.arc_import.get().phase == ARC_FOUND && store.arc_import.get().profile_id == "Profile 1" && store.arc_import.get().held.bookmarks == 85, "Profile 1 reply landed")
+    t.dispose()
+  })
+}
+
+test "Import invalidated on Space switch across Profiles and within Profile without clobbering running import" {
+  with_zan_test_globals(fn() {
+    let calls : Array[(String, String)] = []
+    let (store, t) = ai_modal(21720, false, calls, found=ai_found)
+    // User unchecks Bookmarks in Profile Default, Space s1.
+    store.apply_snapshot(parse_snapshot_json("{\"activeProfileId\":\"Default\",\"activeSpaceId\":\"s1\",\"isOffTheRecord\":false,\"darkMode\":false,\"spaces\":[{\"id\":\"s1\",\"name\":\"Work\",\"profileId\":\"Default\"},{\"id\":\"s2\",\"name\":\"Personal\",\"profileId\":\"Profile 2\"}],\"overlay\":{\"open\":true,\"seq\":1,\"intent\":\"settings\",\"scope\":\"import\",\"initialQuery\":\"\"}}"))
+    t.run_for(200.0)
+    t.click(.Checkbox, label="Bookmarks")
+    t.run_for(100.0)
+    debug_assert(store.arc_import.get().step == ARC_STEP_PICK && store.arc_import.get().phase == ARC_FOUND && store.arc_off.has("bookmarks"), "Arc pick ready in Profile Default")
+    let scans_before_switch = ai_calls(calls, "arcImportScan").length()
+
+    // Switch to Space s2 belonging to Profile 2: old import selection MUST be invalidated/reset.
+    store.apply_snapshot(parse_snapshot_json("{\"activeProfileId\":\"Profile 2\",\"activeSpaceId\":\"s2\",\"isOffTheRecord\":false,\"darkMode\":false,\"spaces\":[{\"id\":\"s1\",\"name\":\"Work\",\"profileId\":\"Default\"},{\"id\":\"s2\",\"name\":\"Personal\",\"profileId\":\"Profile 2\"}],\"overlay\":{\"open\":true,\"seq\":1,\"intent\":\"settings\",\"scope\":\"import\",\"initialQuery\":\"\"}}"))
+    t.run_for(250.0)
+    debug_assert(store.arc_import.get().step == 0 && store.arc_import.get().phase == ARC_IDLE, "cross-profile Space switch resets open import modal")
+    debug_assert(store.arc_import.get().held.bookmarks == 0 && !store.arc_off.has("bookmarks"), "old import counts and category selections cleared")
+    debug_assert(ai_calls(calls, "arcImportRun").length() == 0 && ai_calls(calls, "arcImportScan").length() == scans_before_switch, "no silent import or surprise scan on profile switch")
+    t.dispose()
+
+    // Same-profile Space switch while open and not importing also invalidates selection.
+    let calls2 : Array[(String, String)] = []
+    let (store2, t2) = ai_modal(21721, false, calls2, found=ai_found)
+    store2.apply_snapshot(parse_snapshot_json("{\"activeProfileId\":\"Default\",\"activeSpaceId\":\"s1\",\"isOffTheRecord\":false,\"darkMode\":false,\"spaces\":[{\"id\":\"s1\",\"name\":\"Work\",\"profileId\":\"Default\"},{\"id\":\"s1b\",\"name\":\"Side\",\"profileId\":\"Default\"}],\"overlay\":{\"open\":true,\"seq\":1,\"intent\":\"settings\",\"scope\":\"import\",\"initialQuery\":\"\"}}"))
+    t2.run_for(150.0)
+    debug_assert(store2.arc_import.get().step == ARC_STEP_PICK && store2.arc_import.get().phase == ARC_FOUND, "open in s1")
+    store2.apply_snapshot(parse_snapshot_json("{\"activeProfileId\":\"Default\",\"activeSpaceId\":\"s1b\",\"isOffTheRecord\":false,\"darkMode\":false,\"spaces\":[{\"id\":\"s1\",\"name\":\"Work\",\"profileId\":\"Default\"},{\"id\":\"s1b\",\"name\":\"Side\",\"profileId\":\"Default\"}],\"overlay\":{\"open\":true,\"seq\":1,\"intent\":\"settings\",\"scope\":\"import\",\"initialQuery\":\"\"}}"))
+    t2.run_for(200.0)
+    debug_assert(store2.arc_import.get().step == 0 && store2.arc_import.get().phase == ARC_IDLE, "same-profile Space switch invalidates open import selection")
+    t2.dispose()
+
+    // Running import (ARC_IMPORTING) is NOT clobbered by a Space/Profile switch (only modal step closes).
+    let calls3 : Array[(String, String)] = []
+    let (store3, t3) = ai_modal(21722, false, calls3, found=ai_found)
+    store3.apply_snapshot(parse_snapshot_json("{\"activeProfileId\":\"Default\",\"activeSpaceId\":\"s1\",\"isOffTheRecord\":false,\"darkMode\":false,\"spaces\":[{\"id\":\"s1\",\"name\":\"Work\",\"profileId\":\"Default\"},{\"id\":\"s2\",\"name\":\"Personal\",\"profileId\":\"Profile 2\"}],\"overlay\":{\"open\":true,\"seq\":1,\"intent\":\"settings\",\"scope\":\"import\",\"initialQuery\":\"\"}}"))
+    t3.run_for(150.0)
+    t3.click(.Button, label="Continue")
+    t3.run_for(150.0)
+    t3.enter()
+    t3.run_for(150.0)
+    debug_assert(store3.arc_import.get().phase == ARC_IMPORTING, "import running")
+    store3.apply_snapshot(parse_snapshot_json("{\"activeProfileId\":\"Profile 2\",\"activeSpaceId\":\"s2\",\"isOffTheRecord\":false,\"darkMode\":false,\"spaces\":[{\"id\":\"s1\",\"name\":\"Work\",\"profileId\":\"Default\"},{\"id\":\"s2\",\"name\":\"Personal\",\"profileId\":\"Profile 2\"}],\"overlay\":{\"open\":true,\"seq\":1,\"intent\":\"settings\",\"scope\":\"import\",\"initialQuery\":\"\"}}"))
+    t3.run_for(150.0)
+    debug_assert(store3.arc_import.get().phase == ARC_IMPORTING && store3.arc_import.get().step == 0, "in-flight import preserved, modal step closed")
+    t3.dispose()
+  })
+}
+
+///| Helper that registers a distinct request ID with `store.track_invoke` at send time (matching `entry.pion:invoke_host`).
+fn ai_tracked_store(id : Int) -> (SidebarStore, Array[(Int64, String, String)]) {
+  let reqs : Array[(Int64, String, String)] = []
+  let next_id : signals::Ref[Int64] = signals::ref_new(100L)
+  let store_ref : signals::Ref[Option[SidebarStore]] = signals::ref_new(None)
+  let store = SidebarStore::new(id, fn(m, p) {
+    let rid = next_id.v
+    next_id.v = rid + 1L
+    match store_ref.v {
+      Some(s) => s.track_invoke(rid, m)
+      None => ()
+    }
+    reqs.push((rid, m, p))
+  }, fn(_, _, _, _) { () })
+  store_ref.v = Some(store)
+  (store, reqs)
+}
+
+fn ai_tracked_reqs(reqs : Array[(Int64, String, String)], method : String) -> Array[(Int64, String)] {
+  let out : Array[(Int64, String)] = []
+  for r in reqs { if r.1 == method { out.push((r.0, r.2)) } }
+  out
+}
+
+test "Import leaving to Settings/About ignores late arcImportExtensions reply and freezes extension controls while advancing" {
+  with_zan_test_globals(fn() {
+    let ai_multi_with_exts = "{\"sourceId\":\"arc\",\"sourceName\":\"Arc\",\"profile\":\"\",\"profileName\":\"\",\"hasArcData\":true,\"keychainService\":\"Arc Safe Storage\",\"spaces\":4,\"pinned\":12,\"favorites\":2,\"archived\":0,\"bookmarks\":30,\"settings\":1,\"history\":50,\"passwords\":0,\"platform\":\"linux\",\"isDefaultBrowser\":false,\"extensions\":[{\"id\":\"aaaa\",\"name\":\"1Password\"},{\"id\":\"bbbb\",\"name\":\"uBlock\"}],\"sources\":[{\"id\":\"arc\",\"name\":\"Arc\",\"hasArcData\":true,\"keychainService\":\"Arc Safe Storage\",\"profiles\":[{\"id\":\"\",\"name\":\"\"}]},{\"id\":\"chrome\",\"name\":\"Chrome\",\"hasArcData\":false,\"keychainService\":\"Chrome Safe Storage\",\"profiles\":[{\"id\":\"Default\",\"name\":\"Personal\"}]}]}"
+    let (store, reqs) = ai_tracked_store(21730)
+    let t = ui::Tester::tree(fn(root) { build_overlay_view(root, store) }, w=1100.0, h=720.0, theme=lg::ui_theme, fanout_limit=64)
+    t.draw()
+    store.apply_snapshot(ai_snap(false))
+    t.run_for(250.0)
+    let scan1 = ai_tracked_reqs(reqs, "arcImportScan")
+    debug_assert(scan1.length() == 1, "initial scan sent")
+    store.handle_invoke_reply(scan1[0].0, true, ai_multi_with_exts)
+    t.run_for(250.0)
+    // Tick Chrome alongside Arc and advance to Arc's extensions step.
+    t.click(.Button, label="Chrome")
+    t.click(.Button, label="Continue")
+    t.run_for(200.0)
+    t.click(.Button, label="Import")
+    t.run_for(150.0)
+    let run1 = ai_tracked_reqs(reqs, "arcImportRun")
+    debug_assert(run1.length() == 1, "Arc run sent")
+    store.handle_invoke_reply(run1[0].0, true, "{\"spaces\":4,\"pinned\":12,\"favorites\":2,\"bookmarks\":30,\"history\":50}")
+    t.run_for(200.0)
+    t.click(.Button, label="Continue")
+    t.run_for(200.0)
+    debug_assert(store.arc_import.get().step == ARC_STEP_EXTENSIONS, "on extensions step")
+
+    // Click Install extensions -> ext_advancing=true freezes Clear, checkboxes, and Skip.
+    t.click(.Button, label="Install extensions")
+    t.run_for(150.0)
+    let ext_reqs = ai_tracked_reqs(reqs, "arcImportExtensions")
+    debug_assert(ext_reqs.length() == 1 && store.arc_import.get().ext_advancing, "arcImportExtensions in flight")
+    let scans_before = ai_tracked_reqs(reqs, "arcImportScan").length()
+    t.click(.Button, label="Clear")
+    t.click(.Checkbox, label="1Password")
+    t.click(.Button, label="Skip")
+    t.run_for(100.0)
+    debug_assert(store.arc_ext_off.count() == 0 && !store.arc_ext_off.has("aaaa"), "Clear and extension checkbox frozen while ext_advancing")
+    debug_assert(ai_tracked_reqs(reqs, "arcImportScan").length() == scans_before, "Skip ignored while ext_advancing")
+
+    // Navigate to Settings > About -> closes import step and cancels multi-source queue/ext_advancing.
+    store.apply_snapshot(parse_snapshot_json("{\"activeProfileId\":\"Default\",\"isOffTheRecord\":false,\"darkMode\":false,\"spaces\":[{\"id\":\"w\",\"name\":\"Work\",\"profileId\":\"Default\"}],\"overlay\":{\"open\":true,\"seq\":2,\"intent\":\"settings\",\"scope\":\"about\",\"initialQuery\":\"\"}}"))
+    t.run_for(200.0)
+    debug_assert(store.arc_import.get().step == 0 && !store.arc_import.get().ext_advancing && store.arc_import.get().queue.length() == 0, "Settings/About clears import step, ext_advancing, and queue")
+
+    // Late arcImportExtensions reply must NOT pop the import modal back open or scan Chrome.
+    store.handle_invoke_reply(ext_reqs[0].0, true, "{\"queued\":2,\"extensionDataImported\":2}")
+    t.run_for(200.0)
+    debug_assert(store.arc_import.get().step == 0 && ai_tracked_reqs(reqs, "arcImportScan").length() == scans_before, "late extensions reply does not reopen modal or scan next source")
+    debug_assert(store.arc_host_busy_req.v == 0, "host busy slot released on late reply")
+    t.dispose()
+  })
+}
+
+test "Import request-token isolation: stale scan success and cross-profile profile_not_ready never pollute new session" {
+  with_zan_test_globals(fn() {
+    // 1. Same-profile Space switch invalidates in-flight scan; late Arc success reply must NOT land ARC_FOUND.
+    let (store, reqs) = ai_tracked_store(21731)
+    let t = ui::Tester::tree(fn(root) { build_overlay_view(root, store) }, w=1100.0, h=720.0, theme=lg::ui_theme, fanout_limit=64)
+    t.draw()
+    store.apply_snapshot(parse_snapshot_json("{\"activeProfileId\":\"Default\",\"activeSpaceId\":\"s1\",\"isOffTheRecord\":false,\"darkMode\":false,\"spaces\":[{\"id\":\"s1\",\"name\":\"Work\",\"profileId\":\"Default\"},{\"id\":\"s1b\",\"name\":\"Side\",\"profileId\":\"Default\"}],\"overlay\":{\"open\":true,\"seq\":1,\"intent\":\"settings\",\"scope\":\"import\",\"initialQuery\":\"\"}}"))
+    t.run_for(200.0)
+    let scans1 = ai_tracked_reqs(reqs, "arcImportScan")
+    debug_assert(scans1.length() == 1, "first scan in flight")
+    store.apply_snapshot(parse_snapshot_json("{\"activeProfileId\":\"Default\",\"activeSpaceId\":\"s1b\",\"isOffTheRecord\":false,\"darkMode\":false,\"spaces\":[{\"id\":\"s1\",\"name\":\"Work\",\"profileId\":\"Default\"},{\"id\":\"s1b\",\"name\":\"Side\",\"profileId\":\"Default\"}],\"overlay\":{\"open\":true,\"seq\":1,\"intent\":\"settings\",\"scope\":\"import\",\"initialQuery\":\"\"}}"))
+    t.run_for(150.0)
+    debug_assert(store.arc_import.get().step == 0 && store.arc_import.get().phase == ARC_IDLE, "invalidated on Space switch")
+    // Deliver late Arc scan success reply from invalidated request.
+    store.handle_invoke_reply(scans1[0].0, true, ai_found)
+    t.run_for(150.0)
+    debug_assert(store.arc_import.get().step == 0 && store.arc_import.get().phase == ARC_IDLE && store.arc_import.get().held.bookmarks == 0, "stale Arc scan success ignored after invalidation")
+    debug_assert(store.arc_host_busy_req.v == 0, "host slot released")
+
+    // 2. Close & immediate reopen while scan is in flight: defers new scan until old replies (no host busy), ignores stale data.
+    store.apply_snapshot(parse_snapshot_json("{\"activeProfileId\":\"Default\",\"activeSpaceId\":\"s1b\",\"isOffTheRecord\":false,\"darkMode\":false,\"spaces\":[{\"id\":\"s1\",\"name\":\"Work\",\"profileId\":\"Default\"},{\"id\":\"s1b\",\"name\":\"Side\",\"profileId\":\"Default\"}],\"overlay\":{\"open\":true,\"seq\":2,\"intent\":\"settings\",\"scope\":\"import\",\"initialQuery\":\"\"}}"))
+    t.run_for(200.0)
+    let scans2 = ai_tracked_reqs(reqs, "arcImportScan")
+    debug_assert(scans2.length() == 2, "second scan sent")
+    store.apply_snapshot(parse_snapshot_json("{\"activeProfileId\":\"Default\",\"activeSpaceId\":\"s1b\",\"isOffTheRecord\":false,\"darkMode\":false,\"spaces\":[{\"id\":\"s1\",\"name\":\"Work\",\"profileId\":\"Default\"},{\"id\":\"s1b\",\"name\":\"Side\",\"profileId\":\"Default\"}],\"overlay\":{\"open\":false,\"seq\":2}}"))
+    t.run_for(100.0)
+    store.apply_snapshot(parse_snapshot_json("{\"activeProfileId\":\"Default\",\"activeSpaceId\":\"s1b\",\"isOffTheRecord\":false,\"darkMode\":false,\"spaces\":[{\"id\":\"s1\",\"name\":\"Work\",\"profileId\":\"Default\"},{\"id\":\"s1b\",\"name\":\"Side\",\"profileId\":\"Default\"}],\"overlay\":{\"open\":true,\"seq\":3,\"intent\":\"settings\",\"scope\":\"import\",\"initialQuery\":\"\"}}"))
+    t.run_for(150.0)
+    debug_assert(ai_tracked_reqs(reqs, "arcImportScan").length() == 2, "reopen defers scan while previous request still in flight on host")
+    debug_assert(store.arc_import.get().pending_scan_queued && store.arc_import.get().step == ARC_STEP_PICK, "reopen queued pending scan")
+    // Old scan replies with stale bookmarks=888 -> discarded and triggers fresh scan for new session.
+    store.handle_invoke_reply(scans2[1].0, true, "{\"sourceId\":\"arc\",\"sourceName\":\"Arc\",\"hasArcData\":true,\"bookmarks\":888,\"platform\":\"linux\"}")
+    t.run_for(150.0)
+    let scans3 = ai_tracked_reqs(reqs, "arcImportScan")
+    debug_assert(scans3.length() == 3 && store.arc_import.get().held.bookmarks != 888, "stale reopen reply discarded and fresh scan dispatched")
+    store.handle_invoke_reply(scans3[2].0, true, "{\"sourceId\":\"arc\",\"sourceName\":\"Arc\",\"hasArcData\":true,\"bookmarks\":42,\"platform\":\"linux\"}")
+    t.run_for(150.0)
+    debug_assert(store.arc_import.get().phase == ARC_FOUND && store.arc_import.get().held.bookmarks == 42, "fresh session scan landed")
+
+    // 3. Cross-profile switch A -> B and reopen in B: late A `profile_not_ready` must NOT clear B's import panel.
+    store.apply_snapshot(parse_snapshot_json("{\"activeProfileId\":\"A\",\"activeSpaceId\":\"sA\",\"isOffTheRecord\":false,\"darkMode\":false,\"spaces\":[{\"id\":\"sA\",\"name\":\"A\",\"profileId\":\"A\"},{\"id\":\"sB\",\"name\":\"B\",\"profileId\":\"B\"}],\"overlay\":{\"open\":true,\"seq\":4,\"intent\":\"settings\",\"scope\":\"import\",\"initialQuery\":\"\"}}"))
+    t.run_for(200.0)
+    let scans_a = ai_tracked_reqs(reqs, "arcImportScan")
+    let req_a = scans_a[scans_a.length() - 1].0
+    // Switch to Profile B and reopen import (seq 5) while Profile A's scan is still in flight.
+    store.apply_snapshot(parse_snapshot_json("{\"activeProfileId\":\"B\",\"activeSpaceId\":\"sB\",\"isOffTheRecord\":false,\"darkMode\":false,\"spaces\":[{\"id\":\"sA\",\"name\":\"A\",\"profileId\":\"A\"},{\"id\":\"sB\",\"name\":\"B\",\"profileId\":\"B\"}],\"overlay\":{\"open\":true,\"seq\":5,\"intent\":\"settings\",\"scope\":\"import\",\"initialQuery\":\"\"}}"))
+    t.run_for(200.0)
+    debug_assert(store.arc_import.get().step == ARC_STEP_PICK && store.arc_import.get().pending_scan_queued, "Profile B import panel waiting on host slot")
+    let count_before_a_err = ai_tracked_reqs(reqs, "arcImportScan").length()
+    // Late Profile A error `profile_not_ready` arrives -> must NOT reset Profile B's panel, and must dispatch B's scan.
+    store.handle_invoke_reply(req_a, false, "\"profile_not_ready\"")
+    t.run_for(200.0)
+    let scans_b = ai_tracked_reqs(reqs, "arcImportScan")
+    debug_assert(store.arc_import.get().step == ARC_STEP_PICK && store.arc_import.get().phase == ARC_SCANNING, "Profile B panel intact after late Profile A error")
+    debug_assert(scans_b.length() == count_before_a_err + 1, "Profile B scan dispatched once Profile A released host")
+    store.handle_invoke_reply(scans_b[scans_b.length() - 1].0, true, "{\"sourceId\":\"arc\",\"sourceName\":\"Arc\",\"hasArcData\":true,\"bookmarks\":7,\"platform\":\"linux\"}")
+    t.run_for(150.0)
+    debug_assert(store.arc_import.get().phase == ARC_FOUND && store.arc_import.get().held.bookmarks == 7, "Profile B scan succeeded")
+    t.dispose()
+  })
+}
+
+test "Welcome onboarding Space switch returns to operable Welcome hero instead of blank step=0 shell" {
+  with_zan_test_globals(fn() {
+    let (store, reqs) = ai_tracked_store(21732)
+    let t = ui::Tester::tree(fn(root) { build_overlay_view(root, store) }, w=1280.0, h=900.0, theme=lg::ui_theme)
+    t.draw()
+    store.apply_snapshot(parse_snapshot_json("{\"windowId\":\"w-ob-sw\",\"darkMode\":false,\"activeProfileId\":\"A\",\"activeSpaceId\":\"sA\",\"activeTabId\":1,\"activeUrl\":\"about:blank\",\"sidebarWidth\":230,\"spaces\":[{\"id\":\"sA\",\"name\":\"Work\",\"profileId\":\"A\"},{\"id\":\"sB\",\"name\":\"Personal\",\"profileId\":\"B\"}],\"tabs\":[{\"id\":1,\"title\":\"New Tab\",\"url\":\"about:blank\",\"spaceId\":\"sA\"}],\"overlay\":{\"open\":true,\"seq\":1,\"intent\":\"welcome\",\"scope\":\"all\",\"initialQuery\":\"\"}}"))
+    t.run_for(1200.0)
+    let scans1 = ai_tracked_reqs(reqs, "arcImportScan")
+    debug_assert(scans1.length() == 1, "Welcome settle triggered scan")
+    store.handle_invoke_reply(scans1[0].0, true, ai_found)
+    t.run_for(200.0)
+    t.click(.Button, label="Get Started")
+    t.run_for(600.0)
+    debug_assert(store.arc_import.get().step == ARC_STEP_PICK && t.query(.Button, label="Continue") is Some(_), "Welcome entered import pick step")
+
+    // Switch Space to Profile B while Welcome is showing import steps: must NOT get stuck in blank step==0 state.
+    store.apply_snapshot(parse_snapshot_json("{\"windowId\":\"w-ob-sw\",\"darkMode\":false,\"activeProfileId\":\"B\",\"activeSpaceId\":\"sB\",\"activeTabId\":1,\"activeUrl\":\"about:blank\",\"sidebarWidth\":230,\"spaces\":[{\"id\":\"sA\",\"name\":\"Work\",\"profileId\":\"A\"},{\"id\":\"sB\",\"name\":\"Personal\",\"profileId\":\"B\"}],\"tabs\":[{\"id\":1,\"title\":\"New Tab\",\"url\":\"about:blank\",\"spaceId\":\"sB\"}],\"overlay\":{\"open\":true,\"seq\":1,\"intent\":\"welcome\",\"scope\":\"all\",\"initialQuery\":\"\"}}"))
+    t.run_for(300.0)
+    debug_assert(store.arc_import.get().step == 0 && store.arc_import.get().phase == ARC_IDLE, "old import selection invalidated")
+    debug_assert(t.find("Welcome to Zan") is Some(_) && t.query(.Button, label="Get Started") is Some(_), "Welcome safely returned to operable hero")
+
+    // Clicking Get Started again cleanly restarts scan for Profile B.
+    t.click(.Button, label="Get Started")
+    t.run_for(600.0)
+    let scans2 = ai_tracked_reqs(reqs, "arcImportScan")
+    debug_assert(scans2.length() == 2 && store.arc_import.get().step == ARC_STEP_PICK && store.arc_import.get().phase == ARC_SCANNING, "Get Started restarts fresh import scan for Profile B")
+    t.dispose()
+  })
+}
+
+test "Import cross-profile completion exits ARC_IMPORTING cleanly and last-source done guards setDefaultBrowser during arcImportExtensions" {
+  with_zan_test_globals(fn() {
+    // 1. Profile A running `arcImportRun` -> switch to Profile B -> Profile A's `arcImportRun` finishes:
+    //    must exit `ARC_IMPORTING` to `ARC_IDLE`, clear host busy slot, and allow Profile B to start a fresh scan.
+    let (store, reqs) = ai_tracked_store(21733)
+    let t = ui::Tester::tree(fn(root) { build_overlay_view(root, store) }, w=1100.0, h=720.0, theme=lg::ui_theme, fanout_limit=64)
+    t.draw()
+    store.apply_snapshot(parse_snapshot_json("{\"activeProfileId\":\"A\",\"activeSpaceId\":\"sA\",\"isOffTheRecord\":false,\"darkMode\":false,\"spaces\":[{\"id\":\"sA\",\"name\":\"A\",\"profileId\":\"A\"},{\"id\":\"sB\",\"name\":\"B\",\"profileId\":\"B\"}],\"overlay\":{\"open\":true,\"seq\":1,\"intent\":\"settings\",\"scope\":\"import\",\"initialQuery\":\"\"}}"))
+    t.run_for(200.0)
+    let scans1 = ai_tracked_reqs(reqs, "arcImportScan")
+    store.handle_invoke_reply(scans1[0].0, true, ai_found)
+    t.run_for(200.0)
+    t.click(.Button, label="Continue")
+    t.run_for(150.0)
+    t.enter()
+    t.run_for(150.0)
+    let runs = ai_tracked_reqs(reqs, "arcImportRun")
+    debug_assert(runs.length() == 1 && store.arc_import.get().phase == ARC_IMPORTING, "Profile A import running")
+
+    // Switch to Profile B while Profile A's `arcImportRun` is in flight.
+    store.apply_snapshot(parse_snapshot_json("{\"activeProfileId\":\"B\",\"activeSpaceId\":\"sB\",\"isOffTheRecord\":false,\"darkMode\":false,\"spaces\":[{\"id\":\"sA\",\"name\":\"A\",\"profileId\":\"A\"},{\"id\":\"sB\",\"name\":\"B\",\"profileId\":\"B\"}],\"overlay\":{\"open\":true,\"seq\":1,\"intent\":\"settings\",\"scope\":\"import\",\"initialQuery\":\"\"}}"))
+    t.run_for(150.0)
+    debug_assert(store.arc_import.get().phase == ARC_IMPORTING && store.arc_import.get().step == 0, "in-flight import preserved across switch")
+
+    // Profile A's `arcImportRun` finishes -> exits ARC_IMPORTING cleanly instead of getting stuck.
+    store.handle_invoke_reply(runs[0].0, true, ai_receipt)
+    t.run_for(150.0)
+    debug_assert(store.arc_import.get().phase == ARC_IDLE && store.arc_import.get().step == 0, "cross-profile run reply exits ARC_IMPORTING to ARC_IDLE")
+    debug_assert(store.arc_host_busy_req.v == 0, "host busy slot cleared after cross-profile run reply")
+
+    // Reopening import in Profile B starts a fresh scan cleanly.
+    store.apply_snapshot(parse_snapshot_json("{\"activeProfileId\":\"B\",\"activeSpaceId\":\"sB\",\"isOffTheRecord\":false,\"darkMode\":false,\"spaces\":[{\"id\":\"sA\",\"name\":\"A\",\"profileId\":\"A\"},{\"id\":\"sB\",\"name\":\"B\",\"profileId\":\"B\"}],\"overlay\":{\"open\":true,\"seq\":2,\"intent\":\"settings\",\"scope\":\"import\",\"initialQuery\":\"\"}}"))
+    t.run_for(200.0)
+    let scans2 = ai_tracked_reqs(reqs, "arcImportScan")
+    debug_assert(scans2.length() == 2 && store.arc_import.get().step == ARC_STEP_PICK && store.arc_import.get().phase == ARC_SCANNING, "Profile B can start a fresh scan after Profile A run completes")
+    t.dispose()
+
+    // 2. Last-source ARC_STEP_DONE: while `arcImportExtensions` is in flight, `Set Zan as default browser`
+    //    is disabled/guarded so it cannot overwrite `active_req_tok`/`arc_host_busy_req` or swallow the reply;
+    //    once `arcImportExtensions` replies, `Set Zan as default browser` works normally.
+    let (store2, reqs2) = ai_tracked_store(21734)
+    let t2 = ui::Tester::tree(fn(root) { build_overlay_view(root, store2) }, w=1100.0, h=720.0, theme=lg::ui_theme, fanout_limit=64)
+    t2.draw()
+    store2.apply_snapshot(ai_snap(false))
+    t2.run_for(200.0)
+    let s2_scans = ai_tracked_reqs(reqs2, "arcImportScan")
+    store2.handle_invoke_reply(s2_scans[0].0, true, ai_found)
+    t2.run_for(200.0)
+    t2.click(.Button, label="Continue")
+    t2.run_for(150.0)
+    t2.enter()
+    t2.run_for(150.0)
+    let s2_runs = ai_tracked_reqs(reqs2, "arcImportRun")
+    store2.handle_invoke_reply(s2_runs[0].0, true, ai_receipt)
+    t2.run_for(200.0)
+    t2.click(.Button, label="Continue")
+    t2.run_for(200.0)
+    t2.click(.Button, label="Install extensions")
+    t2.run_for(200.0)
+    let s2_exts = ai_tracked_reqs(reqs2, "arcImportExtensions")
+    debug_assert(s2_exts.length() == 1 && store2.arc_import.get().step == ARC_STEP_DONE && !store2.arc_import.get().ext_replied, "on DONE with arcImportExtensions in flight")
+    debug_assert(t2.get(.Button, label="Set Zan as default browser").disabled, "Set Zan as default browser disabled while arcImportExtensions in flight")
+    t2.click(.Button, label="Set Zan as default browser")
+    t2.run_for(100.0)
+    debug_assert(ai_tracked_reqs(reqs2, "setDefaultBrowser").length() == 0, "setDefaultBrowser blocked while extensions in flight")
+
+    // Now `arcImportExtensions` replies -> not swallowed, and `Set Zan as default browser` becomes enabled and succeeds.
+    store2.handle_invoke_reply(s2_exts[0].0, true, "{\"queued\":3,\"extensionDataImported\":3}")
+    t2.run_for(150.0)
+    debug_assert(store2.arc_import.get().ext_replied && store2.arc_import.get().ext_queued == 3 && store2.arc_host_busy_req.v == 0, "arcImportExtensions reply landed cleanly")
+    debug_assert(!t2.get(.Button, label="Set Zan as default browser").disabled, "Set Zan as default browser re-enabled after extensions reply")
+    t2.click(.Button, label="Set Zan as default browser")
+    t2.run_for(100.0)
+    let def_reqs = ai_tracked_reqs(reqs2, "setDefaultBrowser")
+    debug_assert(def_reqs.length() == 1, "setDefaultBrowser sent after extensions reply")
+    store2.handle_invoke_reply(def_reqs[0].0, true, "{\"ok\":true,\"isDefault\":true}")
+    t2.run_for(150.0)
+    debug_assert(store2.arc_import.get().made_default == 2 && t2.query(.Button, label="Zan is your default browser") is Some(_), "setDefaultBrowser succeeded")
+    t2.dispose()
+
+    // 3. Profile A is in `ARC_IMPORTING` -> switch to Profile B -> immediately open Import in Profile B
+    //    BEFORE Profile A's `arcImportRun` replies: B must NOT show A's `ARC_STEP_IMPORT` and must NOT
+    //    fire a concurrent scan; once A's `arcImportRun` replies `(false, "profile_not_ready")`, host
+    //    slot is released and exactly 1 `arcImportScan` is dispatched for B, landing `ARC_FOUND`.
+    let (store3, reqs3) = ai_tracked_store(21735)
+    let t3 = ui::Tester::tree(fn(root) { build_overlay_view(root, store3) }, w=1100.0, h=720.0, theme=lg::ui_theme, fanout_limit=64)
+    t3.draw()
+    store3.apply_snapshot(parse_snapshot_json("{\"activeProfileId\":\"A\",\"activeSpaceId\":\"sA\",\"isOffTheRecord\":false,\"darkMode\":false,\"spaces\":[{\"id\":\"sA\",\"name\":\"A\",\"profileId\":\"A\"},{\"id\":\"sB\",\"name\":\"B\",\"profileId\":\"B\"}],\"overlay\":{\"open\":true,\"seq\":1,\"intent\":\"settings\",\"scope\":\"import\",\"initialQuery\":\"\"}}"))
+    t3.run_for(200.0)
+    let s3_scans1 = ai_tracked_reqs(reqs3, "arcImportScan")
+    store3.handle_invoke_reply(s3_scans1[0].0, true, ai_found)
+    t3.run_for(200.0)
+    t3.click(.Button, label="Continue")
+    t3.run_for(150.0)
+    t3.enter()
+    t3.run_for(150.0)
+    let s3_runs = ai_tracked_reqs(reqs3, "arcImportRun")
+    debug_assert(s3_runs.length() == 1 && store3.arc_import.get().phase == ARC_IMPORTING && store3.arc_import.get().run_owner_profile == "A", "Profile A import running with owner=A")
+
+    // Switch to Profile B and immediately reopen import (seq=2) while Profile A's run is still in flight.
+    store3.apply_snapshot(parse_snapshot_json("{\"activeProfileId\":\"B\",\"activeSpaceId\":\"sB\",\"isOffTheRecord\":false,\"darkMode\":false,\"spaces\":[{\"id\":\"sA\",\"name\":\"A\",\"profileId\":\"A\"},{\"id\":\"sB\",\"name\":\"B\",\"profileId\":\"B\"}],\"overlay\":{\"open\":true,\"seq\":2,\"intent\":\"settings\",\"scope\":\"import\",\"initialQuery\":\"\"}}"))
+    t3.run_for(200.0)
+    debug_assert(store3.arc_import.get().step == ARC_STEP_PICK && store3.arc_import.get().phase == ARC_SCANNING && store3.arc_import.get().pending_scan_queued, "Profile B opens in clean waiting scan state instead of Profile A's ARC_STEP_IMPORT")
+    debug_assert(ai_tracked_reqs(reqs3, "arcImportScan").length() == 1, "no concurrent scan sent while Profile A run holds host slot")
+
+    // Profile A's `arcImportRun` fails with `profile_not_ready` -> releases host slot and dispatches exactly 1 scan for Profile B.
+    store3.handle_invoke_reply(s3_runs[0].0, false, "\"profile_not_ready\"")
+    t3.run_for(200.0)
+    let s3_scans2 = ai_tracked_reqs(reqs3, "arcImportScan")
+    debug_assert(s3_scans2.length() == 2 && store3.arc_import.get().step == ARC_STEP_PICK && store3.arc_import.get().phase == ARC_SCANNING && !store3.arc_import.get().pending_scan_queued, "exactly 1 scan dispatched for Profile B after A's run reply")
+
+    // Profile B's scan succeeds -> lands ARC_FOUND cleanly.
+    store3.handle_invoke_reply(s3_scans2[1].0, true, "{\"sourceId\":\"arc\",\"sourceName\":\"Arc\",\"hasArcData\":true,\"bookmarks\":19,\"platform\":\"linux\"}")
+    t3.run_for(150.0)
+    debug_assert(store3.arc_import.get().phase == ARC_FOUND && store3.arc_import.get().held.bookmarks == 19, "Profile B scan landed ARC_FOUND")
+    t3.dispose()
   })
 }

@@ -3353,18 +3353,19 @@ pub fn build_overlay_view(root : view::View, store : SidebarStore) -> Unit {
   // (an ask taken at once by an open Settings, under the Profile it was taken in, and its page: the host's own open for
   // that same ask, coming a tick later as a new seq, keeps that page rather than going back to General)
   let page_ask_echo : signals::Ref[(String, Int)] = signals::ref_new(("", -1))
+  let last_import_open_seq : signals::Ref[Int] = signals::ref_new(-1)
   root.reacts(
     fn() { (store.overlay_open.get(), store.overlay_seq.get(), store.active_profile_id.get()) },
     fn(triple : (Bool, Int, String)) -> Unit {
-      let (open, _seq, pid) = triple
+      let (open, seq, pid) = triple
       if !open {
         signals::untracked(fn() -> Unit {
           page_ask_echo.v = ("", -1)
+          last_import_open_seq.v = -1
           reset_field_clean(settings_filter, "")
           boosts_reset(store)
           // (Import from Arc's window goes with it; an import under way goes on, found again on the way back in)
-          let a = store.arc_import.untracked()
-          if a.step != 0 { store.arc_import.set(if a.phase == ARC_IMPORTING { ArcImport::{ ..a, step: 0 } } else { arc_import_idle() }) }
+          if store.arc_import.untracked().step != 0 { arc_import_invalidate(store) }
         })
         return
       }
@@ -3372,8 +3373,12 @@ pub fn build_overlay_view(root : view::View, store : SidebarStore) -> Unit {
         signals::untracked(fn() -> Unit {
           // (scope "import": the empty tab's card or the Command Bar's "Import from Arc…" asks for Import from Arc's window)
           reset_field_clean(settings_filter, "")
-          if store.overlay_scope.untracked() == "import" && !store.is_off_the_record.untracked() { arc_import_open(store) }
-          else if store.arc_import.untracked().step != 0 { store.arc_import.set(ArcImport::{ ..store.arc_import.untracked(), step: 0 }) }
+          if store.overlay_scope.untracked() == "import" && !store.is_off_the_record.untracked() {
+            if seq != last_import_open_seq.v {
+              last_import_open_seq.v = seq
+              arc_import_open(store)
+            }
+          } else if store.arc_import.untracked().step != 0 { arc_import_invalidate(store) }
           let asked = settings_page_ask_take(store)
           let (echo_pid, echo_page) = page_ask_echo.v
           let scoped = ov_settings_scope_tab(store.overlay_scope.untracked(), store.is_off_the_record.untracked())
@@ -3622,9 +3627,8 @@ pub fn build_overlay_view(root : view::View, store : SidebarStore) -> Unit {
   // 8. Import from Arc's window, in Settings' place (over it, its keys first).
   // (asked for by itself, scope "import", it closes the overlay; opened from Settings, it goes back there)
   build_arc_import_modal(root, store, fn() { ov_is_settings(store) && store.arc_import.get().step != 0 }, model.dark, fn() {
-    let a = store.arc_import.untracked()
     if store.overlay_scope.untracked() == "import" { ov_close(store) }
-    else { store.arc_import.set(if a.phase == ARC_IMPORTING { ArcImport::{ ..a, step: 0 } } else { arc_import_idle() }) }
+    else { arc_import_invalidate(store) }
   })
   // 9. Right-side non-modal floating Boosts 2.0 overlay (`intent == "boost"`, hostCaps.boostFloatingV1).
   build_boost_floating_overlay(root, store, model.dark, boost_escape_handler)

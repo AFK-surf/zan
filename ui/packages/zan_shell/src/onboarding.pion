@@ -407,8 +407,12 @@ pub fn build_onboarding(root : view::View, store : SidebarStore) -> Unit {
       words()
       ob_run(page, page.cause_at(), ob_enter_ms, fn(u) { enter.set(u) }, fn() { () })
     }
+    let import_turn = signals::ref_new(0)
     let go_import = fn() {
       if importing.untracked() { return }
+      if store.arc_import.untracked().step == 0 {
+        arc_import_open(store)
+      }
       importing.set(true)
       cat.rest()
       cat.tuck_paws(true)
@@ -416,8 +420,25 @@ pub fn build_onboarding(root : view::View, store : SidebarStore) -> Unit {
       if signals::untracked(staged) {
         stage_at(ob_w, ob_h)
       }
-      ob_run(page, page.cause_at(), if still { 1.0 } else { t.of(OB_IMPORT_MS) }, fn(u) { to_icon.set(ob_spring(u)); glass_at() }, fn() { () })
+      import_turn.v = import_turn.v + 1
+      let mine = import_turn.v
+      ob_run(page, page.cause_at(), if still { 1.0 } else { t.of(OB_IMPORT_MS) }, fn(u) { if import_turn.v == mine { to_icon.set(ob_spring(u)); glass_at() } }, fn() { () })
     }
+    // If Space/Profile switching invalidates the open import flow (`step == 0`) while Welcome
+    // is on the import side, return cleanly to the operable Welcome hero instead of leaving a
+    // blank `importing=true && step==0` shell (preserving any running `ARC_IMPORTING`).
+    page.reacts(fn() { (importing.get(), store.arc_import.get().step) }, fn(pair : (Bool, Int)) {
+      if pair.0 && pair.1 == 0 {
+        import_turn.v = import_turn.v + 1
+        importing.set(false)
+        to_icon.set(0.0)
+        cat.tuck_paws(false)
+        if signals::untracked(staged) {
+          stage_at(ob_hero_w, ob_hero_h)
+          glass_at()
+        }
+      }
+    })
     // (not staged: the browser window is behind, dimmed)
     let _ = page.box(fn(scrim : view::View) -> Unit {
       let _ = scrim.over(true).ground(view::Live::By(fn() { if staged() { 0x00000000L } else { lg::alpha(0x00000052L, words_in.get()) } }))

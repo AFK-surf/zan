@@ -1998,6 +1998,8 @@ pub struct SidebarStore {
   pub context_menu_spaces_open : signals::Signal[Bool]
   pub status_notice : signals::Signal[String]
   pub arc_import : signals::Signal[ArcImport]
+  pub arc_import_req_seq : signals::Ref[Int]
+  pub arc_host_busy_req : signals::Ref[Int]
   ///| Import from Arc's switches: the kinds and the extensions switched off (each pill reads its own key alone), and
   ///| each kind's word as it comes over.
   pub arc_off : signals::Keyed[String]
@@ -2404,6 +2406,8 @@ pub fn SidebarStore::new(
     context_menu_spaces_open: signals::signal(false),
     status_notice: signals::signal(""),
     arc_import,
+    arc_import_req_seq: signals::ref_new(0),
+    arc_host_busy_req: signals::ref_new(0),
     arc_off: signals::keyed(),
     arc_ext_off: signals::keyed(),
     arc_words: arc_words_new(),
@@ -2685,7 +2689,7 @@ pub fn SidebarStore::folder_tabs_signal(self : SidebarStore, fid : String) -> si
 }
 
 pub fn SidebarStore::track_invoke(self : SidebarStore, req_id : Int64, method : String) -> Unit {
-  let sp_epoch = if method == "createSpace" && self.new_space_in_flight.v { self.new_space_epoch.v } else if method == "createSpace" && self.lib_space_create.busy.untracked() { 0 - self.lib_space_create.epoch.v } else if method == "updateSpace" { self.space_edit.epoch.v } else if method == "popupClose" && self.popup.closing.v is Some(old) { old.epoch } else if method.starts_with("popup") { self.popup.epoch.v } else if method == "tabDragUpdate" { self.external_drag_epoch.v } else if method == "getBoostCss" { self.boost_css_epoch.v } else if method == "searchBoostCss" { self.boost_css_search_epoch.v } else if site_info_epoch_of(self, method) >= 0 { site_info_epoch_of(self, method) } else { 0 }
+  let sp_epoch = if method == "createSpace" && self.new_space_in_flight.v { self.new_space_epoch.v } else if method == "createSpace" && self.lib_space_create.busy.untracked() { 0 - self.lib_space_create.epoch.v } else if method == "updateSpace" { self.space_edit.epoch.v } else if method == "popupClose" && self.popup.closing.v is Some(old) { old.epoch } else if method.starts_with("popup") { self.popup.epoch.v } else if method == "tabDragUpdate" { self.external_drag_epoch.v } else if method == "getBoostCss" { self.boost_css_epoch.v } else if method == "searchBoostCss" { self.boost_css_search_epoch.v } else if method.starts_with("arcImport") || method == "setDefaultBrowser" { self.arc_import_req_seq.v } else if site_info_epoch_of(self, method) >= 0 { site_info_epoch_of(self, method) } else { 0 }
   self.pending_invokes[req_id] = (method, self.active_profile_id.get(), self.last_overlay_seq.v, sp_epoch)
   if self.split_ahead_calling.v {
     self.split_ahead_req.v = req_id
@@ -2820,9 +2824,7 @@ pub fn SidebarStore::handle_invoke_reply(
     return
   }
   if method.starts_with("arcImport") || method == "setDefaultBrowser" {
-    // (an answer from before a Profile switch is not this Profile's)
-    if origin_profile == "" || origin_profile == self.active_profile_id.untracked() { arc_import_reply(self, method, ok, payload_json) }
-    else { self.arc_import.set(arc_import_idle()) }
+    arc_import_reply(self, method, origin_profile, origin_space_epoch, ok, payload_json)
     return
   }
   // (the capsule told as the sidebar lays out: no notice of its own, cleared or set, nor one from a host before it)
@@ -4038,13 +4040,17 @@ fn SidebarStore::apply_snapshot_inner(self : SidebarStore, snap : SidebarSnapsho
     // (an older host never says a Zap ended with the page it was on)
     if !snap.boosts_known { self.boost_zap_active.set(false) }
   }
+  let prev_space_id = self.active_space_id.untracked()
   // (a Boost is the Profile's: another one puts the panel away, and an older host's Boosts kept here go with it)
   if snap.active_profile_id != prev_profile_id && prev_profile_id != "" {
     boost_close(self)
+    arc_import_invalidate(self)
     if self.overlay_open.untracked() && self.overlay_intent.untracked() == "boost" {
       ov_close(self)
     }
     if !snap.boosts_known { self.boosts.set([]); self.boost_zap_active.set(false) }
+  } else if snap.active_space_id != prev_space_id && prev_space_id != "" && self.arc_import.untracked().step != 0 {
+    arc_import_invalidate(self)
   }
   self.active_space_id.set(snap.active_space_id)
   self.is_off_the_record.set(snap.is_off_the_record)
@@ -4177,6 +4183,7 @@ fn SidebarStore::apply_snapshot_inner(self : SidebarStore, snap : SidebarSnapsho
     self.confirm_delete_space_id.set("")
     self.rename_profile_id.set("")
     zan_space_edit_drop(self, "settings")
+    arc_import_invalidate(self)
     reset_field_clean(self.rename_profile_field, "")
     self.overlay_selected_index.set(
       default_overlay_selected_index(self.overlay_intent.untracked(), self.overlay_scope.untracked()),
