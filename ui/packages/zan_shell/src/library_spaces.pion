@@ -398,21 +398,13 @@ fn LibTabDrag::commit(self : LibTabDrag, store : SidebarStore) -> Unit {
   }
   if before_tid > 0 && before_tid != tid {
     (store.invoke)("moveTab", json_obj_move_tab_before(tid, before_tid))
-  } else if !need_space_or_unfolder && to_pinned == from_pinned {
-    // Reorder to the end of its own section if not already at the end.
-    let mut pinned_cnt = 0
-    for t in snap.tabs {
-      if t.pinned { pinned_cnt += 1 }
-    }
-    let end_idx = if !to_pinned {
-      snap.tabs.length() - 1
-    } else if pinned_cnt > 0 {
-      pinned_cnt - 1
-    } else {
-      0
-    }
-    if end_idx >= 0 && end_idx < snap.tabs.length() && snap.tabs[end_idx].id != tid {
-      (store.invoke)("moveTab", json_obj_move_tab_index(tid, end_idx))
+  } else {
+    // To the end of the section, if not there already: from another place it is sent, whatever the strip says.
+    let (end, after) = zan_strip_end(snap, target_space, to_pinned)
+    let mut last = -1
+    for t in snap.tabs { if t.pinned == to_pinned { last = t.id } }
+    if after >= 0 || need_space_or_unfolder || last != tid {
+      (store.invoke)("moveTab", json_obj_move_tab_index(tid, end, after~))
     }
   }
 }

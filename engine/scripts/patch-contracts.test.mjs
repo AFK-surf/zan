@@ -834,3 +834,9 @@ test("macOS tryToTerminateApplication early cancel and browser_shutdown update-p
     assert.AssertionError,
   );
 });
+
+test("a wandered pin of a restored session comes back at its page", () => {
+  const restore = postImage("chrome/browser/ui/browser_tabrestore.cc");
+  inOrder(restore, "zan::RestoreTabPlacement(web_contents.get(), extra_data);", "zan::RestoreAtPin(web_contents.get(), entries,");
+  assert.ok(restore.includes("  if (from_session_restore) {  // ZAN_RESTORE_AT_PIN\n"));
+});

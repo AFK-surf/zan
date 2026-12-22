@@ -149,12 +149,19 @@ struct Value;
 struct ListValue : std::vector<Value> {
   using std::vector<Value>::vector;
   void Append(Value v);
+  ListValue Clone() const;
+  template <class F>
+  void EraseIf(F f) { std::erase_if(*this, f); }
   const std::vector<Value>& vec() const { return *this; }
 };
 
 struct DictValue {
   std::map<std::string, std::shared_ptr<Value>> m;
   const Value* Find(const std::string& k) const {
+    auto it = m.find(k);
+    return it == m.end() ? nullptr : it->second.get();
+  }
+  Value* Find(const std::string& k) {
     auto it = m.find(k);
     return it == m.end() ? nullptr : it->second.get();
   }
@@ -167,6 +174,7 @@ struct DictValue {
   bool empty() const { return m.empty(); }
   DictValue Clone() const { return *this; }
   void Set(const std::string& k, Value v);
+  void Merge(DictValue o) { for (auto& [k, v] : o.m) m[k] = v; }
 };
 
 struct Value {
@@ -190,9 +198,14 @@ struct Value {
   const std::string* GetIfString() const { return std::get_if<std::string>(&v); }
   const DictValue* GetIfDict() const { return std::get_if<DictValue>(&v); }
   const ListValue* GetIfList() const { return std::get_if<ListValue>(&v); }
+  ListValue* GetIfList() { return std::get_if<ListValue>(&v); }
+  const DictValue& GetDict() const { return std::get<DictValue>(v); }
+  DictValue& GetDict() { return std::get<DictValue>(v); }
+  Value Clone() const { return *this; }
 };
 
 void ListValue::Append(Value v) { push_back(std::move(v)); }
+ListValue ListValue::Clone() const { return *this; }
 
 const std::string* DictValue::FindString(const std::string& k) const {
   auto* x = Find(k);

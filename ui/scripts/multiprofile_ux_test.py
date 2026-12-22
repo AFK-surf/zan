@@ -1203,9 +1203,13 @@ int main() {
     p.Set("id", 3);
     p.Set("toIndex", 99);
     mv.InvokeMoveTab(p);
+    Expect(mv.last_ok && tsm.Ids() == std::vector<int>({10, 11, 2, 1, 3}),
+           "5h: a toIndex past the end is the end");
+    p.Set("toIndex", -1);
+    mv.InvokeMoveTab(p);
     Expect(!mv.last_ok && mv.last_err == "invalid_move" &&
-               tsm.Ids() == std::vector<int>({10, 11, 3, 2, 1}),
-           "5h: out-of-range toIndex rejected without mutating TabStripModel");
+               tsm.Ids() == std::vector<int>({10, 11, 2, 1, 3}),
+           "5i: negative toIndex rejected without mutating TabStripModel");
   }
 
   // =========================================================================

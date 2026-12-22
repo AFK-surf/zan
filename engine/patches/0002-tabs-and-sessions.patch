@@ -582,7 +582,7 @@ index 99a8ccd83b4f7da993daafa2d8776d6dc91e122a..9e33e309794d92c98f2baa5a032fa403
    back_to_opener::BackToOpenerController::GoBackToOpener(web_contents);
  }
 diff --git a/chrome/browser/ui/browser_tabrestore.cc b/chrome/browser/ui/browser_tabrestore.cc
-index f2a9542aea8d31977a7918886c41d5d9a49617af..a4d728f5931e4f8d89804ac019c2767afd1cd6ce 100644
+index f2a9542aea8d31977a7918886c41d5d9a49617af..24019c559189f8853c1023604148ee0372da6d50 100644
 --- a/chrome/browser/ui/browser_tabrestore.cc
 +++ b/chrome/browser/ui/browser_tabrestore.cc
 @@ -3,6 +3,7 @@
@@ -603,6 +603,17 @@ index f2a9542aea8d31977a7918886c41d5d9a49617af..a4d728f5931e4f8d89804ac019c2767a
    glic::RestoreGlicStateFromExtraData(web_contents.get(), extra_data);
    contextual_tasks::ContextualTasksTabRestoreData::RestoreFromExtraData(
        web_contents.get(), extra_data);
+@@ -92,6 +96,10 @@ std::unique_ptr<WebContents> CreateRestoredTab(
+   std::vector<std::unique_ptr<NavigationEntry>> entries =
+       ContentSerializedNavigationBuilder::ToNavigationEntries(
+           navigations, browser->GetProfile());
++  if (from_session_restore) {  // ZAN_RESTORE_AT_PIN
++    selected_navigation = zan::RestoreAtPin(web_contents.get(), entries,
++                                            selected_navigation);
++  }
+ 
+   blink::UserAgentOverride ua_override;
+   ua_override.ua_string_override = user_agent_override.ua_string_override;
 diff --git a/chrome/browser/ui/navigator/browser_navigator.cc b/chrome/browser/ui/navigator/browser_navigator.cc
 index 3dd21b8a25d8f5153d21d6cfe3bfbb9968b258f5..46e5133af2d68ca4c30dddae0f98d14c0d14777e 100644
 --- a/chrome/browser/ui/navigator/browser_navigator.cc

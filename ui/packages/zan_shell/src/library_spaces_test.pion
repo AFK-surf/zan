@@ -477,6 +477,19 @@ test "Library Spaces columns: tab drag-and-drop supports intra-Space reorder, dr
     t.drag(ix + iw * 0.5, iy + ih * 0.5, ax + aw * 0.5, ay + 4.0, steps=12)
     t.run_for(200.0)
     debug_assert(calls.contains("moveTabToFolder:{\"id\":21,\"folderId\":\"\",\"spaceId\":\"sp-a\"}") && calls.contains("setTabPinned:{\"id\":21,\"pinned\":false}") && calls.contains("moveTab:{\"id\":21,\"beforeId\":12}"), "cross-Space pinned->today drag moves Space, unpins, and positions: " + calls.join(","))
+    // To the end of Today: pinned Dashboard from its own Space, Inbox and Docs from another.
+    let (hx, hy, hw, hh) = home.rect
+    for c in [
+      ("Dashboard", home, "setTabPinned:{\"id\":11,\"pinned\":false},moveTab:{\"id\":11,\"toIndex\":8}"),
+      ("Inbox", work, "moveTabToFolder:{\"id\":21,\"folderId\":\"\",\"spaceId\":\"sp-a\"},setTabPinned:{\"id\":21,\"pinned\":false},moveTab:{\"id\":21,\"toIndex\":8}"),
+      ("Docs", work, "moveTabToFolder:{\"id\":22,\"folderId\":\"\",\"spaceId\":\"sp-a\"},moveTab:{\"id\":22,\"toIndex\":8}"),
+    ] {
+      let (x, y, w, h) = t.get(view::Role::Button, label=c.0, within=c.1).rect
+      calls.clear()
+      t.drag(x + w * 0.5, y + h * 0.5, hx + hw * 0.5, hy + hh - 60.0, steps=12)
+      t.run_for(200.0)
+      debug_assert(calls.join(",") == c.2, "\{c.0} to the end of Today: " + calls.join(","))
+    }
     // 4. Dragging onto another Profile's Space (Reading) is a no-op.
     let (rx, ry, rw, rh) = reading.rect
     calls.clear()

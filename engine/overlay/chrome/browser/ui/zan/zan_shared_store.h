@@ -18,7 +18,7 @@ namespace zan {
 
 // Process-wide single-writer store for Zan shell state split by ownership:
 //   <User Data>/Zan/global.json         (Spaces w/ profileId, ATC rules, global prefs)
-//   <User Data>/Zan/profiles/<id>.json  (per-Profile Arc Favorites, Folders, Archived, Boosts, tabMetaByUrl)
+//   <User Data>/Zan/profiles/<id>.json  (per-Profile Arc Favorites, Folders, pinnedTabs, Archived, Boosts, tabMetaByUrl)
 // All file reads, patch merges, 8 MiB size checks, and atomic writes run in strict
 // FIFO order on a single BLOCK_SHUTDOWN sequenced task runner so concurrent windows
 // editing disjoint keys (or migrating concurrently) never clobber each other on disk,
@@ -60,7 +60,7 @@ class ZanSharedStore {
                                  WriteCallback callback);
   // Atomically deletes a Space on the FIFO io_runner_: refuses deleting a
   // Profile's last Space even across concurrent windows, and removes folders
-  // (including nested subfolders), tabMetaByUrl entries, and archivedTabs
+  // (including nested subfolders), tabMetaByUrl entries, pinnedTabs and archivedTabs
   // belonging to that Space in its ACTUAL owner Profile before updating
   // global.json. Global Favorites are untouched.
   void DeleteSpace(const std::string& space_id,
@@ -69,7 +69,7 @@ class ZanSharedStore {
 
   // Puts back what a DeleteSpace removed, from the `deletedSnapshot` its
   // callback was given, on the FIFO io_runner_: the Space at its old place,
-  // its folders, tabMetaByUrl entries, archivedTabs and ATC rules, each only
+  // its folders, tabMetaByUrl entries, pinnedTabs, archivedTabs and ATC rules, each only
   // where nothing with that id (or key) has taken its place since. Fails with
   // `space_exists` when the Space is already there.
   void RestoreSpace(base::DictValue snapshot,

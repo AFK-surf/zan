@@ -219,6 +219,7 @@ struct ZanInvarSidebar {
   string cached_favorites_;
   string cached_folders_;
   string cached_archived_tabs_;
+  string cached_pins_;
   string cached_tab_meta_by_url_;
   string restoring_archive_ids_;
   struct MockFaviconFetcher {
@@ -272,7 +273,7 @@ struct ZanInvarSidebar {
     + take(SIDEBAR_SRC, "void ZanInvarSidebar::OnActiveProfileChanged(", "bool ZanInvarSidebar::Init()")
     + "\nbool RunDeleteSpaceProfileCleanup(D& prof_candidate, const string& space_id) {\n"
     # (what DeleteSpaceOnIo keeps of it for RestoreSpace: store_io_test.py checks the round trip)
-    + "  base::ListValue snap_folders;\n  base::DictValue snap_tab_meta;\n  base::ListValue snap_archived;\n"
+    + "  base::DictValue snapshot;\n  base::ListValue snap_folders;\n  base::DictValue snap_tab_meta;\n"
     + take(STORE_SRC, "      bool prof_changed = false;", "      if (prof_changed)")
     + "  return prof_changed;\n}\n"
     + r"""

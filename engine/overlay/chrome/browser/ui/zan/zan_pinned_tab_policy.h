@@ -153,11 +153,40 @@ constexpr PinnedTabCloseAction DecidePinnedTabClose(
                       : PinnedTabCloseAction::kUnloadAndSwitch;
 }
 
+// Closing a wandered pin (its row's minus, or Ctrl/Cmd+W) wakes it at its pin.
 constexpr bool ResetOnPinnedWake(PinnedCloseTrigger trigger,
                                  bool essential,
                                  bool away_from_pin) noexcept {
-  return trigger == PinnedCloseTrigger::kSidebarRowClose && !essential &&
-         away_from_pin;
+  return (trigger == PinnedCloseTrigger::kSidebarRowClose ||
+          trigger == PinnedCloseTrigger::kShortcut) &&
+         !essential && away_from_pin;
+}
+
+// A pin's Space or folder, held by a window's tab and by the Profile's record.
+// `base` is what the two last agreed on (empty: this window has not seen the
+// record yet). A move made here is written; one made elsewhere is taken over.
+struct PinPlaceMerge {
+  std::string_view value;
+  bool write = false;
+};
+constexpr PinPlaceMerge MergePinPlace(bool synced,
+                                      std::string_view base,
+                                      std::string_view tab,
+                                      std::string_view record) noexcept {
+  return synced && tab != base ? PinPlaceMerge{tab, tab != record}
+                               : PinPlaceMerge{record, false};
+}
+
+// What a pinned row is called: the name given it, else the pinned page's title
+// while the row stands for that page, else the title of the page it is on.
+constexpr std::string_view PinnedRowTitle(std::string_view name,
+                                          std::string_view pinned_title,
+                                          std::string_view page_title,
+                                          bool stands_for_pin) noexcept {
+  if (!name.empty()) {
+    return name;
+  }
+  return stands_for_pin && !pinned_title.empty() ? pinned_title : page_title;
 }
 
 // A background wake may already have navigated elsewhere. Never retry a stale reset.

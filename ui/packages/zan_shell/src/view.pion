@@ -796,7 +796,7 @@ fn handle_sidebar_intent(store : SidebarStore, intent : shell_ui::ShellIntent) -
             let to_folder = container.starts_with(proto::TAB_DROP_FOLDER) && container.length() > proto::TAB_DROP_FOLDER.length()
             if container == proto::TAB_DROP_PINNED || container == proto::TAB_DROP_TODAY || to_folder {
               store.draw_ahead(zan_tabs_moved(snap.tabs, tid, container, before_tid, unsplit=true))
-              store.call_ahead("unsplitTab", zan_unsplit_args(snap, tid, container, before_tid, in_folder, was_pinned, eff_sp))
+              store.call_ahead("unsplitTab", zan_unsplit_args(snap, tid, container, before_tid, in_folder, eff_sp))
             }
           } else if container == proto::TAB_DROP_PINNED || container == proto::TAB_DROP_TODAY {
             let to_pinned = container == proto::TAB_DROP_PINNED
@@ -804,20 +804,8 @@ fn handle_sidebar_intent(store : SidebarStore, intent : shell_ui::ShellIntent) -
             let place = match before_tid {
               Some(bid) if bid != tid => Some(json_obj_move_tab_before(tid, bid))
               _ => {
-                let mut pinned_cnt = 0
-                for t in snap.tabs {
-                  if t.pinned {
-                    pinned_cnt = pinned_cnt + 1
-                  }
-                }
-                let end_idx = if !to_pinned {
-                  snap.tabs.length() - 1
-                } else if was_pinned {
-                  if pinned_cnt > 0 { pinned_cnt - 1 } else { 0 }
-                } else {
-                  pinned_cnt
-                }
-                if end_idx >= 0 && end_idx < snap.tabs.length() { Some(json_obj_move_tab_index(tid, end_idx)) } else { None }
+                let (end, after) = zan_strip_end(snap, eff_sp, to_pinned)
+                if end >= 0 { Some(json_obj_move_tab_index(tid, end, after~)) } else { None }
               }
             }
             // A move within its own list is one call, drawn ahead of the host; one across lists (out of a folder, into
@@ -1033,7 +1021,7 @@ fn zan_tabs_moved(tabs : Array[TabItem], tid : Int, container : String, before_t
 ///| `unsplitTab`'s arguments for a Split View half dropped in `container` (before `before_tid`, else at its end): what
 ///| `MoveTab` does for a lone tab, said to the host as one call so the pair is split and the tab moved together.
 fn zan_unsplit_args(snap : SidebarSnapshot, tid : Int, container : String, before_tid : Option[Int], in_folder : Bool,
-    was_pinned : Bool, eff_sp : String) -> String {
+    eff_sp : String) -> String {
   if container.starts_with(proto::TAB_DROP_FOLDER) {
     let fid = container.slice(proto::TAB_DROP_FOLDER.length(), container.length())
     return json_obj_unsplit_tab(tid, -1, -1, None, Some(fid), eff_sp)
@@ -1044,12 +1032,8 @@ fn zan_unsplit_args(snap : SidebarSnapshot, tid : Int, container : String, befor
     Some(bid) if bid != tid => return json_obj_unsplit_tab(tid, bid, -1, Some(pinned), folder, eff_sp)
     _ => ()
   }
-  let mut pinned_cnt = 0
-  for t in snap.tabs {
-    if t.pinned { pinned_cnt += 1 }
-  }
-  let end_idx = if !pinned { snap.tabs.length() - 1 } else if was_pinned && pinned_cnt > 0 { pinned_cnt - 1 } else { pinned_cnt }
-  json_obj_unsplit_tab(tid, -1, if end_idx >= 0 { end_idx } else { 0 }, Some(pinned), folder, eff_sp)
+  let (end, after) = zan_strip_end(snap, eff_sp, pinned)
+  json_obj_unsplit_tab(tid, -1, if end >= 0 { end } else { 0 }, Some(pinned), folder, eff_sp, after~)
 }
 
 /// Flat non-glass pill button for the sidebar footer (strictly `shell_wash` / `shell_wash_hover`).
@@ -2299,10 +2283,11 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
     tab_row_info: Some(fn(id) {
       if zan_parse_int_opt(id) is Some(tid) && store.tab_signals.get(tid) is Some(sig) {
         let t = sig.get()
-        return (t.row_id().to_string(), t.pinned, t.pinned_url != "" && t.pinned_url != t.url)
+        return (t.row_id().to_string(), t.pinned, tab_pin_home(t) != "")
       }
       (id, false, false)
     }),
+    pinned_row: Some(zan_pinned_row(store)),
     active_tab_snap_id: Some(fn() {
       let id = store.snap_active_tab_id.v
       if id >= 0 { id.to_string() } else { "" }

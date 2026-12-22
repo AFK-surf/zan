@@ -396,7 +396,10 @@ struct ZanInvarSidebar {
   struct TabPlacement {
     string space_id;
     string folder_id;
+    string pin_id = {};
   };
+  void ForgetPin(const string&, const string&) {}
+  int suppress_close_tab_undo_depth_ = 0;
   static bool IsProfileDirectoryMarkedForDeletion(const base::FilePath&) {
     return false;
   }
@@ -465,6 +468,9 @@ struct ZanInvarSidebar {
       content::WebContents* contents;
       TabRemovedReason remove_reason;
     } removed{wc, reason};
+    struct {
+      bool closing_all() const { return false; }
+    } model, *tab_strip_model = &model;
     auto p_it = tab_placements_by_profile_.find(active_pid);
     const int tid = sessions::SessionTabHelper::IdForTab(removed.contents).id();
 """

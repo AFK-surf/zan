@@ -55,6 +55,9 @@ struct DeletedSpaceTabRecord {
   bool pinned = false;
   std::string folder_id;
   bool was_active = false;
+  // The pin it was (its record in the Profile, and that one's page).
+  std::string pin_id = {};
+  std::string pinned_url = {};
 };
 
 struct DeleteSpaceUndoRecord {

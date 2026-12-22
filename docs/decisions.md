@@ -23,6 +23,7 @@ Accepted architecture (ADR) and product (PDR) decisions. Read this before changi
 | PDR-004 | Product | Reference-first UX parity + permanent exclusions | Accepted | 2026-12-18 | `AGENTS.md` |
 | PDR-005 | Product | Keep `chrome://settings` as an explicit fallback entry | Accepted | 2026-12-18 | `overlay_view.pion` |
 | PDR-006 | Product | First run: an opening over the desktop, then Welcome and import in one window | Proposed | 2026-12-21 | `ui/packages/zan_shell/src/onboarding.pion`, `ZanOverlayWidget::ShowWelcome` |
+| PDR-007 | Product | A pinned tab stands for its page, and belongs to its Profile | Proposed | 2026-12-22 | `pinned_row.pion`, `ZanInvarSidebar::SyncPins` |
 
 Rules:
 - Add an entry in the same PR that lands a new architecture, packaging/release, or product-shape decision; never renumber IDs.
@@ -179,3 +180,10 @@ Rules:
 - **Decision**: On cold start, when onboarding has not yet been seen (`zan.onboarding_seen` local-state pref is false, unless `--zan-no-onboarding` is set; or when `--force-first-run` is passed), the first non-OTR window opens the overlay as Welcome while the browser window itself stays unseen, then records `zan.onboarding_seen = true`. Users can also replay onboarding anytime from Settings → About → Onboarding → Replay. On macOS the overlay first covers the display: the desktop behind it warps and dims, and the site's cat (`site/public/cat.js`, ported to a native shader) rises from the display's foot and follows the pointer. With a Dock shown along the foot the overlay sits just under the Dock instead, and the cat comes up behind it and rests its paws on it. The scene then draws in to one centred glass window, which stays the only window of first run: Welcome, then the import flow in the same window (several sources ticked at once and taken in turn; none ticked: the button skips). It follows the theme's light or dark.
 - **Why**: Owner's design. No WebUI and no second window: the scene never changes hands, so the draw-in cannot flicker.
 - **Consequences**: Reduced motion and a host that cannot warp the desktop get the window with no opening; Windows and a full-screen window get it over the browser window. Under the Dock, the Dock and the menu bar are not dimmed. Focus going elsewhere does not close it. An opening that never asks for its window ends by itself.
+
+## PDR-007 — A pinned tab stands for its page, and belongs to its Profile
+
+- **Status**: Proposed · **Date**: 2026-12-22 · **Ref**: `ZanInvarSidebar::SyncPins`, `ui/packages/zan_shell/src/pinned_row.pion`, `pinnedTabs` in `profiles/<id>.json`
+- **Decision**: As in Arc, a pinned tab keeps the URL it was pinned at. On another page its row shows a slash after that page's icon, and the icon's end of the row is the way back ("Back to Pinned URL"). Unloaded or restarted, it is its pinned page again, the page it was on behind it. Its menu replaces the pinned URL with the current one, and names it; a name stays wherever the tab goes. Pins are kept with the Profile, so each of its windows lists them all, those it has no tab for as unloaded rows.
+- **Why**: The session alone lost pins with their window, and brought back whatever page they had wandered to.
+- **Consequences**: Closing a window leaves its pins; closing or unpinning one takes it from the Profile, and another window's tab of it stays open unpinned. A wandered row says the page it is on, not its pin's title.

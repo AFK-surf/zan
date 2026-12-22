@@ -530,52 +530,28 @@ fn build_tab_folder_menu_body(
         },
       )
     })
-    tm.show(
-      fn() {
-        match get_tab() {
-          Some(t) => t.pinned && t.pinned_url != "" && t.url != t.pinned_url
-          None => false
-        }
-      },
-      at_once=true,
-      fn(rp_w : view::View) -> Unit {
-        sidebar_ctx_row(
-          rp_w,
-          fn() { "Reset Pinned Tab" },
-          fn() { shell_ui::ICON_UNDO },
-          fn() {
-            match parse_tab_id_str(signals::untracked(target_id_by)) {
-              Some(tid) => (store.invoke)("resetPinnedTab", json_obj_int("id", tid))
-              None => ()
-            }
-            close()
-          },
-        )
-      },
+    let pin_row = fn(shown : (TabItem) -> Bool, label : String, icon : String, run : (TabItem) -> Unit) -> Unit {
+      tm.show(fn() { get_tab() is Some(t) && t.pinned && shown(t) }, at_once=true, fn(w : view::View) -> Unit {
+        sidebar_ctx_row(w, fn() { label }, fn() { icon }, fn() {
+          let tab = signals::untracked(get_tab)
+          close()
+          if tab is Some(t) { run(t) }
+        })
+      })
+    }
+    let edits = fn(t : TabItem) -> Bool { store.snapshot.get().pin_edit_capable && t.essential_id == "" }
+    pin_row(fn(t) { tab_pin_home(t) != "" }, "Reset Pinned Tab", shell_ui::ICON_UNDO, fn(t) { (store.invoke)("resetPinnedTab", json_obj_int("id", t.id)) })
+    // (a pin stands for a page of the web alone)
+    pin_row(
+      fn(t) { edits(t) && tab_pin_home(t) != "" && (t.url.starts_with("https://") || t.url.starts_with("http://")) },
+      "Replace Pinned URL", shell_ui::ICON_LINK, fn(t) { (store.invoke)("replacePinnedUrl", json_obj_int("id", t.id)) },
     )
-    tm.show(
-      fn() {
-        match get_tab() {
-          Some(t) => t.pinned && !t.discarded
-          None => false
-        }
-      },
-      at_once=true,
-      fn(ul_w : view::View) -> Unit {
-        sidebar_ctx_row(
-          ul_w,
-          fn() { "Unload Tab" },
-          fn() { shell_ui::ICON_CLOCK },
-          fn() {
-            match parse_tab_id_str(signals::untracked(target_id_by)) {
-              Some(tid) => (store.invoke)("unloadTab", json_obj_int("id", tid))
-              None => ()
-            }
-            close()
-          },
-        )
-      },
+    // (a pin with no page yet has no record to name; its field is the row's: a split's half and the Icon Rail have none)
+    pin_row(
+      fn(t) { edits(t) && t.pinned_url != "" && !t.in_split && action_store().sidebar_mode.get() != SIDEBAR_MODE_ICON_RAIL },
+      "Rename…", "pen", fn(t) { pin_rename_open(action_store(), t) },
     )
+    pin_row(fn(t) { !t.discarded }, "Unload Tab", shell_ui::ICON_CLOCK, fn(t) { (store.invoke)("unloadTab", json_obj_int("id", t.id)) })
     sidebar_ctx_row(
       tm,
       fn() { "Duplicate Tab" },

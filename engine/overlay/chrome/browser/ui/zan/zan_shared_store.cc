@@ -128,7 +128,7 @@ base::ListValue UnionSpacesById(const base::ListValue& existing,
 
 const char* CollectionKeyField(const std::string& field) {
   if (field == "favorites" || field == "folders" || field == "archivedTabs" ||
-      field == "spaces" || field == "atcRules") {
+      field == "pinnedTabs" || field == "spaces" || field == "atcRules") {
     return "id";
   }
   if (field == "boosts") {
@@ -1147,7 +1147,6 @@ ZanSharedStore::IoWriteResult ZanSharedStore::DeleteSpaceOnIo(
   base::DictValue snapshot;
   base::ListValue snap_folders;
   base::DictValue snap_tab_meta;
-  base::ListValue snap_archived;
   base::ListValue snap_atc_rules;
   for (const auto& item : *spaces) {
     const auto* dict = item.GetIfDict();
@@ -1288,20 +1287,22 @@ ZanSharedStore::IoWriteResult ZanSharedStore::DeleteSpaceOnIo(
           prof_changed = true;
         }
       }
-      if (base::ListValue* archived = prof_candidate.FindList("archivedTabs")) {
-        base::ListValue keep_archived;
-        for (const base::Value& aitem : *archived) {
-          const base::DictValue* ad = aitem.GetIfDict();
-          const std::string* asp = ad ? ad->FindString("spaceId") : nullptr;
-          if (asp && *asp == space_id) {
-            prof_changed = true;
-            snap_archived.Append(aitem.Clone());
-          } else {
-            keep_archived.Append(aitem.Clone());
-          }
+      for (const char* field : {"archivedTabs", "pinnedTabs"}) {
+        const base::ListValue* items = prof_candidate.FindList(field);
+        if (!items) {
+          continue;
         }
-        if (keep_archived.size() != archived->size()) {
-          prof_candidate.Set("archivedTabs", std::move(keep_archived));
+        base::ListValue keep;
+        base::ListValue gone;
+        for (const base::Value& item : *items) {
+          const base::DictValue* dict = item.GetIfDict();
+          const std::string* sp = dict ? dict->FindString("spaceId") : nullptr;
+          (sp && *sp == space_id ? gone : keep).Append(item.Clone());
+        }
+        if (!gone.empty()) {
+          prof_changed = true;
+          prof_candidate.Set(field, std::move(keep));
+          snapshot.Set(field, std::move(gone));
         }
       }
       if (prof_changed) {
@@ -1362,7 +1363,6 @@ ZanSharedStore::IoWriteResult ZanSharedStore::DeleteSpaceOnIo(
   snapshot.Set("ownerProfileId", target_owner_pid);
   snapshot.Set("folders", std::move(snap_folders));
   snapshot.Set("tabMetaByUrl", std::move(snap_tab_meta));
-  snapshot.Set("archivedTabs", std::move(snap_archived));
   snapshot.Set("atcRules", std::move(snap_atc_rules));
   out.deleted_snapshot = std::move(snapshot);
   return out;
@@ -1457,16 +1457,30 @@ ZanSharedStore::IoWriteResult ZanSharedStore::RestoreSpaceOnIo(
     }
     prof_patch.Set("tabMetaByUrl", std::move(meta));
   }
-  if (const base::ListValue* gone = snapshot.FindList("archivedTabs");
-      gone && !gone->empty()) {
-    base::ListValue archived;
-    if (const base::ListValue* live = prof_candidate.FindList("archivedTabs")) {
-      archived = live->Clone();
+  for (const char* field : {"archivedTabs", "pinnedTabs"}) {
+    const base::ListValue* gone = snapshot.FindList(field);
+    if (!gone || gone->empty()) {
+      continue;
     }
-    for (const base::Value& aitem : *gone) {
-      archived.Append(aitem.Clone());
+    base::ListValue items;
+    std::set<std::string> have;
+    if (const base::ListValue* live = prof_candidate.FindList(field)) {
+      items = live->Clone();
     }
-    prof_patch.Set("archivedTabs", std::move(archived));
+    for (const base::Value& item : items) {
+      const base::DictValue* dict = item.GetIfDict();
+      if (const std::string* id = dict ? dict->FindString("id") : nullptr) {
+        have.insert(*id);
+      }
+    }
+    for (const base::Value& item : *gone) {
+      const base::DictValue* dict = item.GetIfDict();
+      const std::string* id = dict ? dict->FindString("id") : nullptr;
+      if (!id || have.insert(*id).second) {
+        items.Append(item.Clone());
+      }
+    }
+    prof_patch.Set(field, std::move(items));
   }
   std::optional<base::DictValue> prev_profile_backup;
   base::FilePath owner_profile_path;
