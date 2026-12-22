@@ -165,7 +165,7 @@ fn build_batch_menu_body(
   target_id_by : () -> String, close : () -> Unit, keys_by : () -> Bool,
 ) -> Unit {
   let arrows = sidebar_button_menu(bm)
-  let _ = bm.gap(view::Live::Is(1.0))
+  let _ = bm.gap(view::Live::Is(CTX_ROW_GAP))
   // (what the rows say: derived once per target and snapshot for every row, followed; a row's press checks again)
   let tabs_c = signals::computed(fn(_prev) -> Array[TabItem] {
     batch_verify(store, store.snapshot.get(), target_id_by()).unwrap_or([])
@@ -229,7 +229,7 @@ fn build_batch_menu_body(
 
   // Group 1: where they are kept
   bm.show(fn() { batch_can_file(store, tabs()) }, at_once=true, fn(fw : view::View) -> Unit {
-    let _ = fw.gap(view::Live::Is(1.0))
+    let _ = fw.gap(view::Live::Is(CTX_ROW_GAP))
     sidebar_ctx_row(
       fw,
       fn() { "Move to Folder" },
@@ -242,7 +242,7 @@ fn build_batch_menu_body(
     )
     fw.show(fn() { store.context_menu_folders_open.get() }, at_once=true, fn(sub : view::View) -> Unit {
       let _ = sub
-      .gap(view::Live::Is(1.0))
+      .gap(view::Live::Is(CTX_ROW_GAP))
       .padding(view::Live::Is((12.0, 2.0, 0.0, 2.0)))
       let fileable = fn(t : TabItem) { sidebar_url_is_copyable(t.url) }
       build_folder_pick_list(sub, store, fn(fid) {
@@ -350,7 +350,7 @@ fn build_batch_menu_body(
   bm.show(fn() {
     store.snapshot.get().tab_batch_v2 && !store.is_off_the_record.get() && other_spaces().length() > 0 && splits_whole()
   }, at_once=true, fn(mw : view::View) -> Unit {
-    let _ = mw.gap(view::Live::Is(1.0))
+    let _ = mw.gap(view::Live::Is(CTX_ROW_GAP))
     sidebar_ctx_row(
       mw,
       fn() { "Move to Space" },
@@ -363,7 +363,7 @@ fn build_batch_menu_body(
     )
     mw.show(fn() { store.context_menu_spaces_open.get() }, at_once=true, fn(sub : view::View) -> Unit {
       let _ = sub
-      .gap(view::Live::Is(1.0))
+      .gap(view::Live::Is(CTX_ROW_GAP))
       .padding(view::Live::Is((12.0, 2.0, 0.0, 2.0)))
       build_space_pick_list(sub, other_spaces, fn(sid) { send_v2("space", Some(sid)) })
     })
@@ -482,7 +482,7 @@ fn build_space_pick_list(sub : view::View, spaces_by : () -> Array[(String, Stri
           )
         },
         est=CTX_ROW_H,
-        gap=1.0,
+        gap=CTX_ROW_GAP,
         slop=ui::touch_slop(),
       )
       .fill()

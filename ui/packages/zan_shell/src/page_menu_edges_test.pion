@@ -190,7 +190,8 @@ test "page menu edge: stale rebuild row" {
     state.set(PageMenuState::of([page_menu_sep(),page_menu_sub(2,"sub",[page_menu_cmd(3,"leaf")])],epoch=2,path=[1]))
     t.draw()
     let (_,y) = pm_at(t,"sub")
-    pm_check(calls.has("pageMenuRow","[12,12,"),"report y=\{y} \{pm_edge_report(calls)}")
+    let inset = (PAGE_MENU_SHADOW_PAD + PAGE_MENU_PAD).to_int()
+    pm_check(calls.has("pageMenuRow","[\{inset},\{inset},"),"report y=\{y} \{pm_edge_report(calls)}")
   })
 }
 

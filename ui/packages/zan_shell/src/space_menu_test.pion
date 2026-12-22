@@ -59,7 +59,7 @@ test "space menu: a secondary press on the list's empty end opens the Space's me
       let manage_r = t.get(view::Role::Button, label="Manage Spaces…").rect
       let delete_r = t.get(view::Role::Button, label="Delete Space").rect
       let mut rules = 0
-      let inset = CTX_CARD_PAD + 8.0
+      let inset = CTX_CARD_PAD + CTX_ROW_PAD_X
       for d in t.drawn() {
         if d.h == 1.0 && d.y > py && d.y < py + ph && d.w > pw / 2.0 {
           rules += 1

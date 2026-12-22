@@ -100,7 +100,7 @@ pub fn build_context_menu_surface(
         let kind = kind_by()
         // (a foot menu's box runs from the window's top margin down to its card's foot: the card lies at its end)
         if hung(kind) { return 8.0 }
-        let est_h = if kind == "tab" || kind == "tabs" { 400.0 } else if kind == "app" { 372.0 } else { 124.0 }
+        let est_h = if kind == "tab" || kind == "tabs" { 416.0 } else if kind == "app" { 388.0 } else { 128.0 }
         let raw_y = anchor_by().1
         // (the app menu hangs under its button and scrolls in a short window: moved up it would
         // lie over the button, a second click on which must close it, not run its first row)
@@ -188,7 +188,7 @@ pub fn build_context_menu_surface(
             .rigid()
             reveal(sc_wrap)
             let _ = shell_ui::shell_scroll_box(sc_wrap, dark_by=fn() { lg::is_dark_in(card) }, fn(body : view::View) -> Unit {
-              let _ = body.gap(view::Live::Is(1.0))
+              let _ = body.gap(view::Live::Is(CTX_ROW_GAP))
 
               build_tab_folder_menu_body(body, root, store, kind_by, target_id_by, fn() { dismiss(false) }, keys_by, action_store~)
               match extra_rows { Some(add_rows) => add_rows(body, list_max_h, kind_by, target_id_by), None => () }
@@ -236,7 +236,7 @@ fn build_tab_folder_menu_body(
   // 1. Live Tab Context Menu (Zen-style 4 semantic groups)
   body.show(fn() { kind_by() == "tab" }, at_once=true, fn(tm : view::View) -> Unit {
     let arrows = sidebar_button_menu(tm)
-    let _ = tm.gap(view::Live::Is(1.0))
+    let _ = tm.gap(view::Live::Is(CTX_ROW_GAP))
     let get_tab = fn() -> Option[TabItem] {
       match parse_tab_id_str(target_id_by()) {
         Some(tid) =>
@@ -332,7 +332,7 @@ fn build_tab_folder_menu_body(
       },
       at_once=true,
       fn(fw : view::View) -> Unit {
-        let _ = fw.gap(view::Live::Is(1.0))
+        let _ = fw.gap(view::Live::Is(CTX_ROW_GAP))
         sidebar_ctx_row(
           fw,
           fn() { "Move to Folder" },
@@ -342,7 +342,7 @@ fn build_tab_folder_menu_body(
         )
         fw.show(fn() { store.context_menu_folders_open.get() }, at_once=true, fn(sub : view::View) -> Unit {
           let _ = sub
-          .gap(view::Live::Is(1.0))
+          .gap(view::Live::Is(CTX_ROW_GAP))
           .padding(view::Live::Is((12.0, 2.0, 0.0, 2.0)))
           build_folder_pick_list(sub, store, fn(fid) { target_folder_keyed.has(fid) }, fn(fid) {
             match parse_tab_id_str(signals::untracked(target_id_by)) {
@@ -694,7 +694,7 @@ fn build_tab_folder_menu_body(
     let removal_verb = fn() -> String {
       if folder_needs_confirm(target_id_by()) { "Remove" } else { "Unpack" }
     }
-    let _ = fm.gap(view::Live::Is(1.0))
+    let _ = fm.gap(view::Live::Is(CTX_ROW_GAP))
     let can_add_active = fn() -> Bool {
       let tid = store.active_tab_id.get()
       tid > 0 && store.live_tab_ids.has(tid) && sidebar_url_is_copyable(store.tab_signal(tid).get().url)
@@ -833,7 +833,7 @@ fn build_folder_pick_list(
           )
         },
         est=CTX_ROW_H,
-        gap=1.0,
+        gap=CTX_ROW_GAP,
         slop=ui::touch_slop(),
       )
       .fill()
@@ -848,7 +848,7 @@ fn build_essential_menu_rows(
 ) -> Unit {
   // 2. Essential Tile Context Menu
   body.show(fn() { kind_by() == "favorite" }, at_once=true, fn(fm : view::View) -> Unit {
-    let _ = fm.gap(view::Live::Is(1.0))
+    let _ = fm.gap(view::Live::Is(CTX_ROW_GAP))
     let get_fav = fn() -> FavoriteItem {
       store.favorite_signal(target_id_by()).get()
     }
@@ -937,7 +937,7 @@ fn build_essential_menu_rows(
 
   // 3. Unloaded Saved Folder Bookmark Context Menu
   body.show(fn() { kind_by() == "fitem" }, at_once=true, fn(im : view::View) -> Unit {
-    let _ = im.gap(view::Live::Is(1.0))
+    let _ = im.gap(view::Live::Is(CTX_ROW_GAP))
     let get_url = fn() -> String {
       match sidebar_find_fitem(store, target_id_by()) {
         Some((_, u)) => u

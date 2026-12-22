@@ -1,0 +1,323 @@
+// One rhythm for every menu (the sidebar's, the Zan Menu with More Tools, a web page's): 24pt rows 2pt apart, 4pt from a
+// row to the card's edge and to a divider's line, 8pt corners concentric with the 12pt card; and the Zoom row standing in
+// the same columns as the rows round it.
+
+import "lg"
+import "shell_ui"
+import "signals"
+import "ui"
+import "view"
+
+/// A drawn row's columns: where its glyph starts and how wide it is, and where its words start and how they are set.
+fn msp_lead(t : ui::Tester, words : String, y : Double, h : Double) -> (Double, Double, Double, Double, Int) {
+  let mut wx = -1.0
+  let mut size = 0.0
+  let mut weight = 0
+  for w in t.drawn_words_found() {
+    let (d, _, _, txt, _) = w
+    if txt == words && d.y >= y && d.y + d.h <= y + h {
+      wx = d.x
+      size = d.words_look.size
+      weight = d.words_look.weight
+    }
+  }
+  let mut ix = -1.0
+  let mut iw = 0.0
+  for d in t.drawn() {
+    if d.y >= y && d.y + d.h <= y + h && d.x < wx && d.w == d.h && d.w == 13.0 { ix = d.x; iw = d.w }
+  }
+  (ix, iw, wx, size, weight)
+}
+
+/// The right end of the last keycap of the row at `y`.
+fn msp_caps_end(t : ui::Tester, y : Double, h : Double) -> Double {
+  let mut end = -1.0
+  for d in t.drawn() {
+    if d.y >= y && d.y + d.h <= y + h && d.h == 17.0 && d.ground != 0L { end = end.max(d.x + d.w) }
+  }
+  end
+}
+
+/// The left end of the first keycap of the row at `y`: -1 with none.
+fn msp_caps_start(t : ui::Tester, y : Double, h : Double) -> Double {
+  let mut start = -1.0
+  for d in t.drawn() {
+    if d.y >= y && d.y + d.h <= y + h && d.h == 17.0 && d.ground != 0L && (start < 0.0 || d.x < start) { start = d.x }
+  }
+  start
+}
+
+/// The Zoom row's wells as drawn, each where it starts and how wide it is.
+fn msp_wells(t : ui::Tester, y : Double) -> Array[(Double, Double)] {
+  let wells : Array[(Double, Double)] = []
+  for d in t.drawn() {
+    if d.y >= y && d.y + d.h <= y + CTX_ROW_H && d.h == ZAN_ZOOM_WELL_H && d.radius == ZAN_ZOOM_WELL_R && d.ground != 0L { wells.push((d.x, d.w)) }
+  }
+  wells
+}
+
+/// How strong the lit face inside the cell `r` is (its ground's alpha): 0 with none.
+fn msp_face(t : ui::Tester, r : (Double, Double, Double, Double)) -> Int64 {
+  let (x, y, w, h) = r
+  for d in t.drawn() {
+    if d.x == x + 2.0 && d.y == y + 2.0 && d.w == w - 4.0 && d.h == h - 4.0 && d.radius == ZAN_ZOOM_WELL_R - 2.0 { return d.ground & 0xFFL }
+  }
+  0L
+}
+
+/// `txt` stands once in what is drawn, whole inside the cell `r`, in digits all one width.
+fn msp_percent(t : ui::Tester, txt : String, r : (Double, Double, Double, Double)) -> Unit {
+  let (x, y, w, h) = r
+  let mut n = 0
+  for it in t.drawn_words_found() {
+    let (d, _, _, s, _) = it
+    if s == txt {
+      n += 1
+      let (ink_w, _) = ui::host_words_measure(txt, d.words_look, -1.0, 1.0)
+      debug_assert(d.x >= x && d.x + d.w <= x + w && d.y >= y && d.y + d.h <= y + h, txt + " inside its cell: \{d.x} \{d.w} of \{x} \{w}")
+      debug_assert(d.w >= ink_w && ink_w <= w && d.words_look.tabular == Some(true), txt + " whole (\{ink_w} of \{w}) in even digits")
+    }
+  }
+  debug_assert(n == 1, txt + " drawn \{n} times")
+}
+
+let msp_zoom_cells : Array[String] = ["Zoom Out", "Reset Zoom to 100%", "Zoom In", "Enter Full Screen"]
+
+/// Where the Zoom row's buttons stand, in order: − % + and Full Screen.
+fn msp_cells(t : ui::Tester, menu : ui::SemNode) -> Array[(Double, Double, Double, Double)] {
+  let cells : Array[(Double, Double, Double, Double)] = []
+  for label in msp_zoom_cells { cells.push(t.get(view::Role::MenuItem, label=label, within=menu).rect) }
+  cells
+}
+
+/// The rows of a menu of buttons: all in one column, `CTX_ROW_GAP` apart, or a divider with `CTX_CARD_PAD` either side
+/// of its line before one of `after_rule`.
+pub fn msp_assert_rows(t : ui::Tester, menu : String, after_rule : Array[String]) -> Unit {
+  let list = t.get(view::Role::Menu, label=menu)
+  let rows = t.all(view::Role::Button, within=list)
+  debug_assert(rows.length() >= 2, menu + " lists \{rows.length()} rows")
+  let mut rules = 0
+  for i in 0..<rows.length() {
+    let (x, y, w, h) = rows[i].rect
+    debug_assert(x == list.rect.0 && w == list.rect.2 && h == CTX_ROW_H, menu + ": '" + rows[i].label + "' in the list's column")
+    if i > 0 {
+      let (_, py, _, ph) = rows[i - 1].rect
+      let ruled = after_rule.contains(rows[i].label)
+      if ruled { rules += 1 }
+      let want = if ruled { 2.0 * CTX_CARD_PAD + 1.0 } else { CTX_ROW_GAP }
+      debug_assert(y - py - ph == want, menu + ": '" + rows[i].label + "' \{y - py - ph}pt under the row before it, not \{want}")
+    }
+  }
+  debug_assert(rules == after_rule.length(), menu + " has its dividers")
+}
+
+test "menu spacing: the page's menu keeps the sidebar's menus' rhythm, on the 2 / 4 / 6 / 8 steps" {
+  debug_assert(PAGE_MENU_ROW_H == CTX_ROW_H && PAGE_MENU_GAP == CTX_ROW_GAP && PAGE_MENU_PAD == CTX_CARD_PAD, "one row height, gap and card inset")
+  debug_assert(PAGE_MENU_SEP_H == 2.0 * CTX_DIVIDER_SPACE + 1.0, "one divider")
+  debug_assert(CTX_DIVIDER_SPACE + CTX_ROW_GAP == CTX_CARD_PAD, "a row keeps from a divider what it keeps from the card's edge")
+  debug_assert(CTX_ROW_R == CTX_CARD_R - CTX_CARD_PAD, "row corners concentric with the card")
+  debug_assert(ZAN_ZOOM_WELL_R == CTX_ROW_R - (CTX_ROW_H - ZAN_ZOOM_WELL_H) / 2.0, "the Zoom row's wells concentric with a row")
+  debug_assert(ctx_sub_list_h(1) == CTX_ROW_H && ctx_sub_list_h(7) == 5.0 * (CTX_ROW_H + CTX_ROW_GAP) - CTX_ROW_GAP, "a short list shows one to five rows")
+}
+
+test "menu spacing: the Zoom row's glyph, name and controls stand in the columns of the rows round it" {
+  // (Windows and Linux: `Ctrl` `P`; macOS: `⌘` `P`)
+  for sys in [3, 0] { with_zan_test_globals(fn() { msp_zoom_columns(sys) }) }
+}
+
+fn msp_zoom_columns(sys : Int) -> Unit {
+    let store = SidebarStore::new(5901, fn(_, _) { () }, fn(_, _, _, _) { () })
+    let area = PopupRect::{ x: 0, y: 0, w: 960, h: 720 }
+    let anchor = PopupRect::{ x: 8, y: 40, w: 0, h: 0 }
+    let init_bounds = PopupRect::{ x: 0, y: 32, w: APP_MENU_CARD_W + 2 * APP_MENU_SHADOW, h: 520 }
+    let raw = popup_open_json("app-sp", "app-sp", "app", "app", true, anchor, init_bounds)
+    let packet = raw.slice(0, raw.length() - 1) + ",\"windowId\":\"A\",\"generation\":1,\"workAreaLocalDip\":{\"x\":0,\"y\":0,\"w\":960,\"h\":720}}"
+    let overlay = "\"overlay\":{\"intent\":\"popup\",\"open\":true,\"seq\":1,\"popup\":" + packet + "}"
+    let snap_at = fn(percent : Int) { parse_snapshot_json(
+      "{\"windowId\":\"A\",\"darkMode\":false,\"hostCaps\":{\"popupV1\":true,\"appMenuV2\":true,\"privateWindowV1\":true},\"canOpenWindow\":true,\"canOpenIncognito\":true,\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-1\",\"activeTabId\":1,\"spaces\":[{\"id\":\"sp-1\",\"name\":\"Work\",\"profileId\":\"Default\"}],\"zoomPercent\":\{percent},\"tabs\":[{\"id\":1,\"title\":\"Alpha\",\"url\":\"https://alpha.test/\",\"active\":true,\"spaceId\":\"sp-1\"}]," + overlay + "}",
+    ) }
+    let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_overlay_view(root, store) }, w=init_bounds.w.to_double(), h=init_bounds.h.to_double(), platform=sys, keys=sys, theme=lg::ui_theme)
+    store.apply_snapshot(snap_at(500))
+    t.run_for(250.0)
+
+    let reg = t.get(view::Role::Region, label="Sidebar Context Menu")
+    let (cx, cy, cw, ch) = reg.rect
+    let row = fn(label : String) { t.get(view::Role::MenuItem, label=label, within=reg).rect }
+    let (fx, fy, fw, fh) = row("Open a New Tab")
+    let (_, ny, _, _) = row("New Window")
+    let (_, ly, _, lh) = row("Exit Zan")
+    debug_assert(cw == APP_MENU_CARD_W.to_double() && fh == CTX_ROW_H, "card \{cw} wide, rows \{fh}")
+    debug_assert(fx - cx == CTX_CARD_PAD && fw == cw - 2.0 * CTX_CARD_PAD && fy - cy == CTX_CARD_PAD && cy + ch - ly - lh == CTX_CARD_PAD, "the card's inset on all four sides")
+    debug_assert(ny - fy - fh == CTX_ROW_GAP, "rows \{ny - fy - fh} apart")
+
+    // The lead: glyph and words where the next row has them, set the same.
+    let (_, find_y, _, find_h) = row("Find in Page")
+    let zoom_y = find_y - CTX_ROW_GAP - CTX_ROW_H
+    let zoom = msp_lead(t, "Zoom", zoom_y, CTX_ROW_H)
+    let find = msp_lead(t, "Find in Page", find_y, find_h)
+    debug_assert(zoom.0 > 0.0 && zoom == find, "Zoom's glyph and name line up with Find in Page's: \{zoom.0} \{zoom.1} \{zoom.2} \{zoom.3} \{zoom.4} vs \{find.0} \{find.1} \{find.2} \{find.3} \{find.4}")
+
+    // The controls: square ends, one well after the other, ending where the keycaps end.
+    let (ox, oy, ow, oh) = row("Zoom Out")
+    let (px, _, pw, _) = row("Reset Zoom to 100%")
+    let (ix, _, iw, _) = row("Zoom In")
+    let (sx, _, sw, sh) = row("Enter Full Screen")
+    debug_assert(ow == ZAN_ZOOM_WELL_H && iw == ow && sw == sh && oh == ZAN_ZOOM_WELL_H && oy - zoom_y == (CTX_ROW_H - oh) / 2.0, "square cells in the middle of the row")
+    debug_assert(ox + ow == px && px + pw == ix && ix + iw + 4.0 == sx, "− % + together, Full Screen 4pt off")
+    let caps_end = msp_caps_end(t, find_y, find_h)
+    let (_, print_y, _, print_h) = row("Print")
+    let print_end = msp_caps_end(t, print_y, print_h)
+    debug_assert(sx + sw == caps_end && print_end == caps_end && caps_end == cx + cw - CTX_CARD_PAD - CTX_ROW_PAD_X, "Full Screen ends at \{sx + sw}, Find in Page's keycaps at \{caps_end}, Print's at \{print_end}")
+    let print = msp_lead(t, "Print…", print_y, print_h)
+    let print_from = msp_caps_start(t, print_y, print_h)
+    debug_assert(print.0 == zoom.0 && print.2 == zoom.2 && print_from > print.2 && print_from < print_end, "Print's name in the column, its keycaps after it from \{print_from}")
+    // The percent whole in its cell, and nothing moving as it changes.
+    msp_percent(t, "500%", row("Reset Zoom to 100%"))
+    let wells = msp_wells(t, zoom_y)
+    debug_assert(wells == [(ox, ow + pw + iw), (sx, sw)], "two wells, each as wide as its cells")
+    let cells = msp_cells(t, reg)
+    for percent in [25, 100, 500] {
+      store.apply_snapshot(snap_at(percent))
+      t.run_for(100.0)
+      msp_percent(t, "\{percent}%", row("Reset Zoom to 100%"))
+      debug_assert(msp_cells(t, reg) == cells && msp_wells(t, zoom_y) == wells, "the wells and buttons stay where they were at \{percent}%")
+    }
+    // Room between the name and the controls, as between any row's words and its keycaps.
+    let (name_w, _) = ui::host_words_measure("Zoom", view::WordsLook::{ ..view::words_plain, size: shell_ui::TX_FOOTNOTE }, -1.0, 1.0)
+    debug_assert(zoom.2 + name_w + CTX_ROW_ICON_GAP + CTX_ROW_TRAILING_GAP <= ox, "Zoom's name clears its controls")
+
+    // Under the pointer a face 2pt inside the cell lights, held it deepens, let go it is as it was; the well never changes.
+    for label in msp_zoom_cells {
+      let r = row(label)
+      let (mx, my) = (r.0 + r.2 / 2.0, r.1 + r.3 / 2.0)
+      t.move_to(mx, my)
+      t.run_for(300.0)
+      let hovered = msp_face(t, r)
+      debug_assert(hovered > 0L, label + " lights a face inside its well")
+      for other in msp_zoom_cells { debug_assert(other == label || msp_face(t, row(other)) == 0L, other + " stays unlit beside " + label) }
+      // (let go off the cell: nothing is pressed, so Full Screen keeps the menu open)
+      t.press_at(mx, my)
+      t.run_for(300.0)
+      let held = msp_face(t, r)
+      debug_assert(held > hovered && msp_wells(t, zoom_y) == wells, label + " deepens while held")
+      t.move_to(fx + fw / 2.0, fy + fh / 2.0)
+      t.release(fx + fw / 2.0, fy + fh / 2.0)
+      t.run_for(300.0)
+      debug_assert(msp_face(t, row(label)) == 0L, label + " goes out once let go")
+    }
+
+    t.assert_shadow_clip(sigma=2.5, include_viewport=true, label="app menu spacing")
+    lg::assert_apple_ui(t, label="app menu spacing")
+    debug_assert(t.contrast_faults().length() == 0, "app menu contrast: " + t.contrast_faults().join("; "))
+    t.dispose()
+}
+
+test "menu spacing: drawn inside a sidebar as narrow as 180pt (no popup to hold it), the Zoom row names itself whole and its controls keep apart" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let store = SidebarStore::new(5902, fn(m : String, p : String) { if m == "executeCommand" { calls.push(p) } }, fn(_, _, _, _) { () })
+    let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_sidebar_view(root, store) }, w=180.0, h=720.0, platform=3, keys=3, theme=lg::ui_theme)
+    store.apply_snapshot(amv2_snapshot("\"zoomPercent\":500,"))
+    t.draw()
+    t.click(view::Role::Button, label="Zan Menu")
+    t.run_for(300.0)
+    // (219pt is the last without keycaps, 220pt the first with them)
+    for w in [180.0, 200.0, 219.0, 220.0, 240.0] {
+      t.resize(w, 720.0)
+      t.run_for(300.0)
+      let at = "\{w}pt: "
+      let reg = t.get(view::Role::Region, label="Sidebar Context Menu")
+      let row = fn(label : String) { t.get(view::Role::MenuItem, label=label, within=reg).rect }
+      let (cx, _, cw, _) = reg.rect
+      debug_assert(cw == w - 16.0, at + "the card is \{cw} wide")
+      let (_, find_y, _, find_h) = row("Find in Page")
+      let zoom_y = find_y - CTX_ROW_GAP - CTX_ROW_H
+      let zoom = msp_lead(t, "Zoom", zoom_y, CTX_ROW_H)
+      debug_assert(zoom.0 > 0.0 && zoom == msp_lead(t, "Find in Page", find_y, find_h), at + "Zoom's glyph and name line up with Find in Page's")
+      // (the Tester's letters are 6pt each; in SF 12pt "Zoom" is 32.4pt and "500%" 33.8pt: room for those)
+      let cells = msp_cells(t, reg)
+      debug_assert(cells[0].0 - CTX_ROW_ICON_GAP - zoom.2 >= 33.0, at + "\{cells[0].0 - CTX_ROW_ICON_GAP - zoom.2}pt for Zoom")
+      for it in t.drawn_words_found() {
+        let (d, _, _, txt, _) = it
+        if txt == "Zoom" { debug_assert(d.w >= ui::host_words_measure(txt, d.words_look, -1.0, 1.0).0 && d.x + d.w <= cells[0].0, at + "Zoom is whole and clear of −") }
+      }
+      debug_assert(cells[1].2 >= 34.0, at + "\{cells[1].2}pt for the percent")
+      msp_percent(t, "500%", cells[1])
+      let keycaps = msp_caps_end(t, find_y, find_h) > 0.0
+      debug_assert(keycaps == (w >= 220.0), at + "keycaps from 220pt")
+      let end = cx + cw - CTX_CARD_PAD - (if keycaps { CTX_ROW_PAD_X } else { 2.0 })
+      debug_assert(cells[3].0 + cells[3].2 == end, at + "the controls end at \{cells[3].0 + cells[3].2}, not \{end}")
+      for i in 0..<cells.length() {
+        let (x, y, cell_w, h) = cells[i]
+        debug_assert(cell_w >= 16.0 && h == ZAN_ZOOM_WELL_H && y == zoom_y + 2.0, at + msp_zoom_cells[i] + " \{cell_w} by \{h}")
+        if i > 0 { debug_assert(x >= cells[i - 1].0 + cells[i - 1].2, at + msp_zoom_cells[i] + " overlaps the one before it") }
+      }
+      // (pressed a point in from either end, each is itself)
+      if w == 180.0 {
+        for i, command in ["zoomOut", "zoomReset", "zoomIn"] {
+          let (x, y, cell_w, _) = cells[i]
+          for px in [x + 1.0, x + cell_w - 1.0] {
+            calls.clear()
+            t.press_at(px, y + 10.0)
+            t.release(px, y + 10.0)
+            debug_assert(calls == [json_obj_str("command", command)], at + msp_zoom_cells[i] + " at \{px} told: " + calls.join(","))
+          }
+        }
+        lg::assert_apple_ui(t, label="narrow app menu")
+        am_assert_whole(t, "the menu at 180pt")
+      }
+    }
+    t.resize(180.0, 720.0)
+    t.run_for(300.0)
+    let (sx, sy, sw, _) = t.get(view::Role::MenuItem, label="Enter Full Screen").rect
+    calls.clear()
+    t.press_at(sx + sw - 1.0, sy + 10.0)
+    t.release(sx + sw - 1.0, sy + 10.0)
+    debug_assert(calls == [json_obj_str("command", "fullscreen")], "Full Screen told: " + calls.join(","))
+    t.dispose()
+  })
+}
+
+test "menu spacing: the page's menu measures its whole card and keeps a cut-short name clear of its keycaps and chevron" {
+  with_zan_test_globals(fn() {
+    let long_cmd = "A Very Long Page Context Menu Command Label That Must Ellipsize Before Shortcut"
+    let long_sub = "A Very Long Page Context Menu Submenu Label That Must Ellipsize Before Chevron"
+    let items = [
+      page_menu_cmd(1, "Back", accel="Cmd+[", icon=shell_ui::ICON_BACK),
+      page_menu_sep(),
+      page_menu_cmd(2, long_cmd, accel="Cmd+Shift+I", icon=shell_ui::ICON_ZAP),
+      page_menu_sub(3, long_sub, [page_menu_cmd(4, "Leaf")], icon=shell_ui::ICON_MORE),
+    ]
+    let state = signals::signal(PageMenuState::of(items, path=[0], epoch=1))
+    let calls = PmCalls::{ calls: [] }
+    let want_h = page_menu_natural_card_height(items) + 2.0 * PAGE_MENU_SHADOW_PAD
+    let t = ui::Tester::tree(fn(r : view::View) -> Unit { build_page_menu_level(r, state, fn(m : String, p : String) { calls.calls.push((m, p)) }) },
+      w=PAGE_MENU_MAX_W + 2.0 * PAGE_MENU_SHADOW_PAD, h=want_h, theme=lg::ui_theme)
+    t.run_for(300.0)
+    let m = pm_measured_calls(calls)
+    debug_assert(m.length() >= 1 && pm_parse_double_field(m[m.length() - 1], "h") == want_h, "the window is asked at the card's full height")
+    let (_, by, _, bh) = t.get(view::Role::Button, label="Back").rect
+    let (cx, cy, cw, ch) = t.get(view::Role::Button, label=long_cmd).rect
+    let (_, sy, _, sh) = t.get(view::Role::MenuItem, label=long_sub).rect
+    debug_assert(bh == CTX_ROW_H && cy - by - bh == 2.0 * CTX_CARD_PAD + 1.0, "4pt either side of the divider (\{cy - by - bh})")
+    debug_assert(msp_caps_end(t, cy, ch) == cx + cw - CTX_ROW_PAD_X, "keycaps end at the row's inset")
+    // (what ends each row is found by itself, wherever it stands: missing or under the words, it fails)
+    let mut chevron = -1.0
+    for d in t.drawn() {
+      if d.y >= sy && d.y + d.h <= sy + sh && d.w == shell_ui::IC_SM && d.h == shell_ui::IC_SM { chevron = d.x }
+    }
+    debug_assert(chevron == cx + cw - CTX_ROW_PAD_X - 2.0 - shell_ui::IC_SM, "the chevron at the row's end (\{chevron})")
+    for row in [(long_cmd, cy, ch, msp_caps_start(t, cy, ch)), (long_sub, sy, sh, chevron)] {
+      let mut words_end = -1.0
+      for w in t.drawn_words_found() {
+        let (d, _, _, _, _) = w
+        if d.y >= row.1 && d.y + d.h <= row.1 + row.2 && d.w > 200.0 { words_end = d.x + d.w }
+      }
+      debug_assert(row.3 > 0.0 && words_end > 0.0, "the words of " + row.0 + " and what ends its row are drawn")
+      debug_assert(row.3 - words_end >= CTX_ROW_ICON_GAP + CTX_ROW_TRAILING_GAP, "\{row.3 - words_end}pt after " + row.0)
+    }
+    t.assert_shadow_clip(sigma=2.5, include_viewport=true, label="page menu spacing")
+    debug_assert(t.contrast_faults().length() == 0, "page menu contrast: " + t.contrast_faults().join("; "))
+    t.dispose()
+  })
+}

@@ -137,6 +137,7 @@ test "Library Spaces columns: … and a secondary press open the Space's menu; i
       debug_assert(t.query(view::Role::Button, label=lbl, within=menu) is Some(_), "'\{lbl}' in the menu")
     }
     fd_audit(t, "library spaces column menu")
+    msp_assert_rows(t, "Space", ["Delete Space"])
     t.click(view::Role::Button, label="Edit Theme Color…")
     t.run_for(300.0)
     debug_assert(calls == ["openCommandOverlay:" + json_obj_overlay("spaceTheme", "all")] && t.query(view::Role::Menu, label="Space") is None, "the shown Space's theme, the menu closed: " + calls.join(","))

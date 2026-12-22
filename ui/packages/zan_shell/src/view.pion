@@ -1274,17 +1274,30 @@ fn sidebar_find_fitem(store : SidebarStore, raw_id : String) -> Option[(String, 
   }
 }
 
-/// The sidebar's menus' row: compact system-style density (24pt tall, 8pt concentric corner inside the 12pt glass card).
+/// One rhythm for every menu (sidebar, Zan Menu, page): 24pt rows 2pt apart in a card 4pt round them, so what lies between
+/// two rows, a row and a divider, and a row and the card's edge comes from the same 2 / 4 steps.
 let CTX_ROW_H : Double = 24.0
 
-/// The height of a menu's short list of rows 1pt apart (Move to Folder, Move to Space): every row while there are five
-/// or fewer, else five and it scrolls; never less than one row.
+/// The space between a menu's rows (and between a row and a divider, on top of the divider's own).
+let CTX_ROW_GAP : Double = 2.0
+
+/// A row's inset, left and right (a divider's too, so its ends stand over the glyphs and the last keycap).
+let CTX_ROW_PAD_X : Double = 8.0
+
+/// From a row's glyph to its words.
+let CTX_ROW_ICON_GAP : Double = 6.0
+
+/// What a row's shortcut, chevron or controls keep from its words on top of `CTX_ROW_ICON_GAP` (12pt in all).
+let CTX_ROW_TRAILING_GAP : Double = 6.0
+
+/// The height of a menu's short list of rows `CTX_ROW_GAP` apart (Move to Folder, Move to Space): every row while there
+/// are five or fewer, else five and it scrolls; never less than one row.
 fn ctx_sub_list_h(n : Int) -> Double {
-  (n.to_double() * (CTX_ROW_H + 1.0) - 1.0).min(5.0 * (CTX_ROW_H + 1.0) - 1.0).max(CTX_ROW_H)
+  (n.to_double() * (CTX_ROW_H + CTX_ROW_GAP) - CTX_ROW_GAP).min(5.0 * (CTX_ROW_H + CTX_ROW_GAP) - CTX_ROW_GAP).max(CTX_ROW_H)
 }
 
-/// The space above and below a menu's dividers.
-let CTX_DIVIDER_SPACE : Double = 2.5
+/// The space above and below a menu's dividers: with `CTX_ROW_GAP`, 4pt from the line to the row, as the card keeps.
+let CTX_DIVIDER_SPACE : Double = 2.0
 
 /// The menu card's inset round its rows (compact macOS NSMenu padding; 12 - 4 = 8 concentric with row corners).
 let CTX_CARD_PAD : Double = 4.0
@@ -1380,7 +1393,7 @@ fn sidebar_ctx_divider(parent : view::View) -> Unit {
     .height(view::Live::Is(Some(1.0)))
     .rigid()
     // (inset horizontally like system NSMenu dividers so the glass rim stays unbroken)
-    .margin(view::Live::Is((8.0, CTX_DIVIDER_SPACE, 8.0, CTX_DIVIDER_SPACE)))
+    .margin(view::Live::Is((CTX_ROW_PAD_X, CTX_DIVIDER_SPACE, CTX_ROW_PAD_X, CTX_DIVIDER_SPACE)))
     .ground(view::Live::By(fn() { zan_menu_divider(lg::is_dark_in(sep)) }))
   })
 }
@@ -1404,6 +1417,32 @@ fn zan_menu_danger_ink(dark : Bool) -> Int64 {
   if dark { 0xFF9A92FFL } else { 0xB91C1CFFL }
 }
 
+/// The start of every row, the Zoom row's too: its glyph in a 15pt cell and its words after it, which take what is left
+/// and are cut short. The one place they are set, so all rows' glyphs and words stand in one column.
+fn zan_menu_row_lead(
+  b : view::View,
+  icon_by : () -> String,
+  label_by : () -> String,
+  icon_ink : (view::View) -> Int64,
+  words_ink : (view::View) -> Int64,
+) -> Unit {
+  let _ = b.box(fn(ic : view::View) -> Unit {
+    let _ = ic.width(view::Live::Is(Some(15.0))).height(view::Live::Is(Some(15.0))).rigid().center().points(view::Live::Is(false))
+    let _ = shell_ui::shell_icon_by(ic, icon_by, size=13.0, color_by=fn() { icon_ink(ic) })
+  })
+  let _ = b.box(fn(lbl : view::View) -> Unit {
+    let _ = lbl.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_width(view::Live::Is(Some(0.0))).clips(view::Live::Is(true)).points(view::Live::Is(false))
+    let _ = <ui::Text
+      in={lbl}
+      size={shell_ui::TX_FOOTNOTE}
+      weight={400}
+      lines={1}
+      color_by=>{words_ink(lbl)}
+      text_by=>{label_by()}
+    />.allow_ellipsis(view::Live::Is(true))
+  })
+}
+
 fn sidebar_ctx_row_look(
   b : view::View,
   lit : () -> Bool,
@@ -1423,36 +1462,24 @@ fn sidebar_ctx_row_look(
     .row(view::Live::Is(true))
     .lines_up(view::Live::Is(Some(view::Along::Middle)))
     .height(view::Live::Is(Some(CTX_ROW_H)))
-    .padding(view::Live::Is((8.0, 0.0, 8.0, 0.0)))
-    .gap(view::Live::Is(6.0))
+    .padding(view::Live::Is((CTX_ROW_PAD_X, 0.0, CTX_ROW_PAD_X, 0.0)))
+    .gap(view::Live::Is(CTX_ROW_ICON_GAP))
     .rigid()
     .ground(view::Live::By(fn() { zan_menu_row_ground(zan_menu_hue_ctx.get(b), lg::is_dark_in(b), hover_t()) }))
     // The scroller clips at the row edges. Paint keyboard focus inside the row's own rounded face.
     .focus_ring(view::Live::By(fn() { Some((2.0, 0.0, lg::surface_in(b).accent)) }))
     .ring_inset(true)
     shell_ui::shell_link_concentric(b, CTX_CARD_R, CTX_CARD_PAD)
-    let _ = b.box(fn(ic : view::View) -> Unit {
-      let _ = ic.width(view::Live::Is(Some(15.0))).height(view::Live::Is(Some(15.0))).rigid().center().points(view::Live::Is(false))
-      let _ = shell_ui::shell_icon_by(ic, icon_by, size=13.0, color_by=fn() {
-        if off_by() { return zan_menu_off_ink(lg::is_dark_in(ic)) }
-        match icon_ink { Some(f) => f(ic), None => own_ink(ic) }
-      })
-    })
-    let _ = b.box(fn(lbl : view::View) -> Unit {
-      let _ = lbl.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_width(view::Live::Is(Some(0.0))).clips(view::Live::Is(true)).points(view::Live::Is(false))
-      let _ = <ui::Text
-        in={lbl}
-        size={shell_ui::TX_FOOTNOTE}
-        weight={400}
-        lines={1}
-        color_by=>{if off_by() { zan_menu_off_ink(lg::is_dark_in(lbl)) } else { own_ink(lbl) }}
-        text_by=>{label_by()}
-      />.allow_ellipsis(view::Live::Is(true))
-    })
+    zan_menu_row_lead(b, icon_by, label_by,
+      fn(v) {
+        if off_by() { return zan_menu_off_ink(lg::is_dark_in(v)) }
+        match icon_ink { Some(f) => f(v), None => own_ink(v) }
+      },
+      fn(v) { if off_by() { zan_menu_off_ink(lg::is_dark_in(v)) } else { own_ink(v) } })
     match trailing_by {
       Some(tr_fn) => {
         b.show(fn() { tr_fn() != "" }, at_once=true, fn(tr : view::View) -> Unit {
-          let _ = tr.rigid().points(view::Live::Is(false))
+          let _ = tr.rigid().points(view::Live::Is(false)).margin(view::Live::Is((CTX_ROW_TRAILING_GAP, 0.0, 0.0, 0.0)))
           let _ = <ui::Text
             in={tr}
             size={11.0}
@@ -1469,8 +1496,7 @@ fn sidebar_ctx_row_look(
     match keys_by {
       Some(k_fn) => {
         b.show(fn() { k_fn() != "" }, at_once=true, fn(kr : view::View) -> Unit {
-          // (8pt row padding already clears the 8pt row corner; no extra right margin needed)
-          let _ = kr.rigid().points(view::Live::Is(false))
+          let _ = kr.rigid().points(view::Live::Is(false)).margin(view::Live::Is((CTX_ROW_TRAILING_GAP, 0.0, 0.0, 0.0)))
           shell_ui::sk_keys(kr, shell_ui::shell_shortcut_caps(signals::untracked(k_fn)), compact=true,
             ink_by=Some(fn(d) { if off_by() { zan_menu_off_ink(d) } else { zan_menu_key_ink(zan_menu_hue_ctx.get(kr), d) } }),
             disabled_by=off_by)
@@ -1482,7 +1508,7 @@ fn sidebar_ctx_row_look(
     if opens {
       let _ = b.box(fn(ch : view::View) -> Unit {
         let _ = ch.width(view::Live::Is(Some(12.0))).height(view::Live::Is(Some(12.0))).rigid().center().points(view::Live::Is(false))
-          .margin(view::Live::Is((0.0, 0.0, 2.0, 0.0)))
+          .margin(view::Live::Is((CTX_ROW_TRAILING_GAP, 0.0, 2.0, 0.0)))
         let _ = shell_ui::shell_icon(ch, shell_ui::ICON_CHEVRON_RIGHT, size=shell_ui::IC_SM, color_by=fn() { zan_menu_key_ink(zan_menu_hue_ctx.get(ch), lg::is_dark_in(ch)) })
       })
     }
@@ -1551,12 +1577,18 @@ fn sidebar_ctx_row(
   if sidebar_menu_arrows.try_untracked(parent) is Some(arrows) { arrows.add(row) }
 }
 
+/// The Zoom row's wells: 20pt in a 24pt row, 8 - 2 = 6pt round, concentric with the row's own corner.
+let ZAN_ZOOM_WELL_H : Double = 20.0
+let ZAN_ZOOM_WELL_R : Double = 6.0
+
 /// The Zan Menu's Zoom row (Zen's and Chrome's own): the page's zoom with − and + either side of its percent (pressed: back
 /// to 100%), and at its end Full Screen in or out. − % + leave the menu open, the percent following the page as each
 /// one lands (`zoomPercent`); Full Screen closes it. Each of the four is an item of the menu: ↓ comes onto the first
 /// that takes the keys, ← and → move along the row (no wrap), and ↑ / ↓ from any of them leave it for the rows
 /// `above` and `below`, never stepping through the rest of the row. `off_by`: no page to zoom (the empty tab): − % +
-/// take no press and read as such, Full Screen still does.
+/// take no press and read as such, Full Screen still does. `narrow_by`: the card is one too narrow for keycaps (the menu
+/// drawn inside a narrow sidebar): with none to end under, the wells close up and end 2pt from the row's end, as they
+/// stand from its top, which leaves the name 35pt in a 180pt sidebar.
 fn zan_menu_zoom_row(
   menu : headless::Menu,
   parent : view::View,
@@ -1566,7 +1598,9 @@ fn zan_menu_zoom_row(
   above~ : () -> Option[view::NodeId],
   below~ : () -> Option[view::NodeId],
   off_by~ : () -> Bool,
+  narrow_by~ : () -> Bool,
 ) -> Unit {
+  let fit = fn(wide : Double, narrow : Double) -> () -> Double { fn() { if narrow_by() { narrow } else { wide } } }
   // (the row's cells, in order, each with when it takes no keys)
   let cells : Array[(view::NodeId, () -> Bool)] = []
   let full = fn() { store.is_fullscreen.get() }
@@ -1586,18 +1620,27 @@ fn zan_menu_zoom_row(
     // (at the row's end: the focus stays)
     true
   }
-  let cell = fn(row : view::View, label_by : () -> String, w : Double, off : () -> Bool, act : () -> Unit, draw : (view::View) -> Unit) -> Unit {
-    let v = menu.item(row, label_by, fn(_v) { act() }, fn(b : view::View, it : headless::MenuItem) -> Unit {
-      let hover_t = shell_ui::shell_fade(b, fn() { (it.hovered() || it.pressed() || it.focus_shown()) && !off() })
+  // (a cell is pressed over its whole width; what lights is a face 2pt inside the well, 6 - 2 = 4pt round, so it never
+  // touches the well's edge or its neighbour, and it deepens while held)
+  let cell = fn(well : view::View, label_by : () -> String, w_by : () -> Double, off : () -> Bool, act : () -> Unit, draw : (view::View) -> Unit) -> Unit {
+    let v = menu.item(well, label_by, fn(_v) { act() }, fn(b : view::View, it : headless::MenuItem) -> Unit {
+      let lit_t = shell_ui::shell_fade(b, fn() { (it.hovered() || it.pressed() || it.focus_shown()) && !off() })
+      let held_t = shell_ui::shell_fade(b, fn() { it.pressed() && !off() })
       let _ = b
-      .width(view::Live::Is(Some(w)))
-      .height(view::Live::Is(Some(20.0)))
-      .radius(view::Live::Is(6.0))
+      .width(view::Live::By(fn() { Some(w_by()) }))
+      .height(view::Live::Is(Some(ZAN_ZOOM_WELL_H)))
+      .radius(view::Live::Is(ZAN_ZOOM_WELL_R))
       .rigid()
       .center()
-      .ground(view::Live::By(fn() { zan_menu_row_ground(zan_menu_hue_ctx.get(b), lg::is_dark_in(b), hover_t()) }))
       .focus_ring(view::Live::By(fn() { Some((2.0, 0.0, lg::surface_in(b).accent)) }))
       .ring_inset(true)
+      let _ = b.box(fn(face : view::View) -> Unit {
+        let _ = face
+        .over(view::Live::Is(true), edges=(Some(2.0), Some(2.0), Some(2.0), Some(2.0)))
+        .points(view::Live::Is(false))
+        .ground(view::Live::By(fn() { zan_menu_row_ground(zan_menu_hue_ctx.get(face), lg::is_dark_in(face), lit_t() + 0.6 * held_t()) }))
+        shell_ui::shell_link_concentric(face, ZAN_ZOOM_WELL_R, 2.0)
+      })
       draw(b)
     }, disabled=off)
     cells.push((v.id(), off))
@@ -1616,54 +1659,59 @@ fn zan_menu_zoom_row(
   let glyph = fn(name_by : () -> String, off : () -> Bool) -> (view::View) -> Unit {
     fn(b : view::View) { shell_ui::shell_icon_by(b, name_by, size=shell_ui::IC_SM, color_by=fn() { ink_of(b, off) }) |> ignore }
   }
+  // (a recessed track, one step off the card's ground; with nothing in it to press it is hardly there, as an off keycap)
+  let well = fn(parent : view::View, off : () -> Bool, fill : (view::View) -> Unit) -> Unit {
+    let _ = parent.box(fn(w : view::View) -> Unit {
+      let _ = w
+      .row(view::Live::Is(true))
+      .height(view::Live::Is(Some(ZAN_ZOOM_WELL_H)))
+      .radius(view::Live::Is(ZAN_ZOOM_WELL_R))
+      .rigid()
+      .points(view::Live::Is(false))
+      .ground(view::Live::By(fn() {
+        let c = shell_ui::sk_fill(lg::is_dark_in(w))
+        if off() { lg::alpha(c, 0.5) } else { c }
+      }))
+      fill(w)
+    })
+  }
   let _ = parent.box(fn(row : view::View) -> Unit {
-    // (the row's own icon and name line up with every other row's; its cells reach to 4pt from its end)
     let _ = row
     .row(view::Live::Is(true))
     .lines_up(view::Live::Is(Some(view::Along::Middle)))
     .height(view::Live::Is(Some(CTX_ROW_H)))
-    .padding(view::Live::Is((10.0, 0.0, 4.0, 0.0)))
+    .padding(view::Live::By(fn() { (CTX_ROW_PAD_X, 0.0, if narrow_by() { (CTX_ROW_H - ZAN_ZOOM_WELL_H) / 2.0 } else { CTX_ROW_PAD_X }, 0.0) }))
+    .gap(view::Live::Is(CTX_ROW_ICON_GAP))
     .rigid()
     .points(view::Live::Is(false))
-    let _ = row.box(fn(ic : view::View) -> Unit {
-      let _ = ic.width(view::Live::Is(Some(18.0))).height(view::Live::Is(Some(18.0))).rigid().center().points(view::Live::Is(false))
-      let _ = shell_ui::shell_icon(ic, shell_ui::ICON_ZOOM, size=shell_ui::IC_MD, color_by=fn() { ink_of(ic, off_by) })
+    let ink = fn(v : view::View) -> Int64 { ink_of(v, off_by) }
+    zan_menu_row_lead(row, fn() { shell_ui::ICON_ZOOM }, fn() { "Zoom" }, ink, ink)
+    // (two wells: the page's zoom, and the window's full screen, whose end is where the keycaps of the rows below end)
+    let _ = row.box(fn(ends : view::View) -> Unit {
+      let _ = ends.row(view::Live::Is(true)).gap(view::Live::By(fit(4.0, 2.0))).rigid().points(view::Live::Is(false))
+        .margin(view::Live::By(fn() { (if narrow_by() { 0.0 } else { CTX_ROW_TRAILING_GAP }, 0.0, 0.0, 0.0) }))
+      // (the percent's cell holds "500%" in digits all one width, so nothing moves as it changes)
+      well(ends, off_by, fn(w) {
+        cell(w, fn() { "Zoom Out" }, fit(20.0, 16.0), off_by, fn() { stay("zoomOut") }, glyph(fn() { shell_ui::ICON_MINUS }, off_by))
+        cell(w, fn() { "Reset Zoom to 100%" }, fit(40.0, 34.0), off_by, fn() { stay("zoomReset") }, fn(b) {
+          let _ = <ui::Text
+            in={b}
+            size={shell_ui::TX_FOOTNOTE}
+            weight={400}
+            tabular={true}
+            lines={1}
+            color_by=>{ink_of(b, off_by)}
+            text_by=>{store.zoom_percent.get().to_string() + "%"}
+          />
+        })
+        cell(w, fn() { "Zoom In" }, fit(20.0, 16.0), off_by, fn() { stay("zoomIn") }, glyph(fn() { shell_ui::ICON_PLUS }, off_by))
+      })
+      let on = fn() { false }
+      well(ends, on, fn(w) {
+        cell(w, fn() { if full() { "Exit Full Screen" } else { "Enter Full Screen" } }, fit(20.0, 16.0), on, close("fullscreen"),
+          glyph(fn() { if full() { shell_ui::ICON_FULLSCREEN_EXIT } else { shell_ui::ICON_FULLSCREEN } }, on))
+      })
     })
-    let _ = row.box(fn(lbl : view::View) -> Unit {
-      let _ = lbl.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_width(view::Live::Is(Some(0.0))).clips(view::Live::Is(true)).points(view::Live::Is(false))
-        .margin(view::Live::Is((10.0, 0.0, 2.0, 0.0)))
-      let _ = <ui::Text
-        in={lbl}
-        size={13.0}
-        weight={500}
-        lines={1}
-        color_by=>{ink_of(lbl, off_by)}
-        text_by=>{"Zoom"}
-      />.allow_ellipsis(view::Live::Is(true))
-    })
-    // (− and + 24pt, the percent 40: "100%" and "500%" alike, so the row never moves as it changes; at 240pt the
-    // name keeps its whole word beside them)
-    cell(row, fn() { "Zoom Out" }, 24.0, off_by, fn() { stay("zoomOut") }, glyph(fn() { shell_ui::ICON_MINUS }, off_by))
-    cell(row, fn() { "Reset Zoom to 100%" }, 40.0, off_by, fn() { stay("zoomReset") }, fn(b) {
-      let _ = <ui::Text
-        in={b}
-        size={12.0}
-        weight={500}
-        lines={1}
-        color_by=>{ink_of(b, off_by)}
-        text_by=>{store.zoom_percent.get().to_string() + "%"}
-      />
-    })
-    cell(row, fn() { "Zoom In" }, 24.0, off_by, fn() { stay("zoomIn") }, glyph(fn() { shell_ui::ICON_PLUS }, off_by))
-    // (a quiet rule between the page's zoom and the window's full screen)
-    let _ = row.box(fn(sep : view::View) -> Unit {
-      let _ = sep.width(view::Live::Is(Some(1.0))).height(view::Live::Is(Some(16.0))).rigid().points(view::Live::Is(false))
-        .margin(view::Live::Is((2.0, 0.0, 2.0, 0.0)))
-        .ground(view::Live::By(fn() { zan_menu_divider(lg::is_dark_in(sep)) }))
-    })
-    let on = fn() { false }
-    cell(row, fn() { if full() { "Exit Full Screen" } else { "Enter Full Screen" } }, 26.0, on, close("fullscreen"),
-      glyph(fn() { if full() { shell_ui::ICON_FULLSCREEN_EXIT } else { shell_ui::ICON_FULLSCREEN } }, on))
   })
 }
 
@@ -1721,7 +1769,7 @@ fn build_sidebar_context_menu(
 
     // 5. The foot's `+` (Zen's `zenCreateNewPopup`): New Space, New Folder, then New Tab.
     body.show(fn() { kind_by() == "create" }, at_once=true, fn(cm : view::View) -> Unit {
-      let _ = cm.gap(view::Live::Is(1.0))
+      let _ = cm.gap(view::Live::Is(CTX_ROW_GAP))
       cm.show(fn() { !store.is_off_the_record.get() }, at_once=true, fn(sw : view::View) -> Unit {
         sidebar_ctx_row(sw, fn() { "New Space" }, fn() { shell_ui::ICON_LAYERS }, fn() {
           store.close_context_menu(); store.library_open.set(false); zan_close_inline_creators(store)
@@ -1770,8 +1818,8 @@ fn build_sidebar_context_menu(
       })
       let sp_list_h = fn() -> Double {
         let n = store.space_ids.get().length()
-        // (rows 1pt apart: no gap after the last)
-        let raw = n.to_double() * (CTX_ROW_H + 1.0) - 1.0
+        // (rows `CTX_ROW_GAP` apart: no gap after the last)
+        let raw = n.to_double() * (CTX_ROW_H + CTX_ROW_GAP) - CTX_ROW_GAP
         let cap = list_max_h()
         if raw > cap { cap } else if raw < CTX_ROW_H { CTX_ROW_H } else { raw }
       }
@@ -1780,7 +1828,7 @@ fn build_sidebar_context_menu(
       let focus_space = fn(index : Int) -> Bool {
         let ids = store.space_ids.untracked()
         if index < 0 || index >= ids.length() { return false }
-        let y = index.to_double() * (CTX_ROW_H + 1.0)
+        let y = index.to_double() * (CTX_ROW_H + CTX_ROW_GAP)
         let top = sp_scroll.drawn_now()
         let height = sp_list_h()
         if y < top {
@@ -1849,7 +1897,7 @@ fn build_sidebar_context_menu(
             }) |> ignore
           },
           est=CTX_ROW_H,
-          gap=1.0,
+          gap=CTX_ROW_GAP,
           slop=ui::touch_slop(),
         )
         .fill()

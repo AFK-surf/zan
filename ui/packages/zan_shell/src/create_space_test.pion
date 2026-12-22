@@ -87,6 +87,7 @@ test "Create a Space takes the sidebar over, picks an icon, a Profile and a them
     t.click(view::Role::Button, label="Profile: Personal")
     t.run_for(200.0)
     debug_assert(t.focused() is Some(f) && f.label == "Personal", "the keys go to the first Profile")
+    msp_assert_rows(t, "Profiles", [])
     t.key(ui::key_code_down)
     debug_assert(t.focused() is Some(f) && f.label == "Work", "Down moves to the next")
     t.key(ui::key_enter)

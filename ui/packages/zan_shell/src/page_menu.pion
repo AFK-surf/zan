@@ -97,10 +97,11 @@ pub fn PageMenuState::of(items : Array[PageMenuItem], path~ : Array[Int] = [], l
   PageMenuState::{ epoch, level, items, path, sub_rect: (0.0, 0.0, 0.0, 0.0), icon_scope: "", dark_mode: None, pivot_x: 0.0, pivot_y: 0.0 }
 }
 
-pub let PAGE_MENU_PAD : Double = 4.0
-pub let PAGE_MENU_ROW_H : Double = 24.0
-pub let PAGE_MENU_SEP_H : Double = 6.0
-pub let PAGE_MENU_GAP : Double = 1.0
+// (the sidebar's menus' own rhythm: view.pion)
+pub let PAGE_MENU_PAD : Double = CTX_CARD_PAD
+pub let PAGE_MENU_ROW_H : Double = CTX_ROW_H
+pub let PAGE_MENU_SEP_H : Double = 2.0 * CTX_DIVIDER_SPACE + 1.0
+pub let PAGE_MENU_GAP : Double = CTX_ROW_GAP
 pub let PAGE_MENU_MIN_W : Double = 196.0
 pub let PAGE_MENU_MAX_W : Double = 380.0
 /// The room round the card its window leaves for the shadow (2.5 sigma + offset of `sidebar_menu`'s 2.8/1).
@@ -620,8 +621,8 @@ fn page_menu_row(
       let _ = sep
       .height(Some(1.0))
       .rigid()
-      .margin((8.0, 2.5, 8.0, 2.5))
-      .ground(view::Live::By(fn() { shell_ui::shell_divider_color_for(dark()) }))
+      .margin((CTX_ROW_PAD_X, CTX_DIVIDER_SPACE, CTX_ROW_PAD_X, CTX_DIVIDER_SPACE))
+      .ground(view::Live::By(fn() { zan_menu_divider(dark()) }))
     })
   }
   let takes = page_menu_selectable(it)
@@ -631,8 +632,8 @@ fn page_menu_row(
     .row(true)
     .lines_up(Some(view::Along::Middle))
     .height(Some(PAGE_MENU_ROW_H))
-    .padding((8.0, 0.0, 8.0, 0.0))
-    .gap(6.0)
+    .padding((CTX_ROW_PAD_X, 0.0, CTX_ROW_PAD_X, 0.0))
+    .gap(CTX_ROW_ICON_GAP)
     .rigid()
     .ground(view::Live::By(fn() {
       let t = hover_t()
@@ -640,7 +641,7 @@ fn page_menu_row(
       let d = dark()
       lg::alpha(lg::surface_for(d).ink, (if d { 0.12 } else { 0.09 }) * t)
     }))
-    shell_ui::shell_link_concentric(b, 12.0, PAGE_MENU_PAD)
+    shell_ui::shell_link_concentric(b, CTX_CARD_R, PAGE_MENU_PAD)
     let role = if it.kind == Submenu { view::Role::MenuItem } else { view::Role::Button }
     let _ = b.says(Some(view::said(role, label=it.label, disabled=!it.enabled)))
     if takes {
@@ -668,12 +669,15 @@ fn page_menu_row(
     })
     if it.accel != "" {
       let _ = b.box(fn(tr : view::View) -> Unit {
-        let _ = tr.rigid().points(false).margin((12.0, 0.0, 0.0, 0.0))
+        let _ = tr.rigid().points(false).margin((CTX_ROW_TRAILING_GAP, 0.0, 0.0, 0.0))
         shell_ui::sk_keys(tr, shell_ui::shell_shortcut_caps(it.accel), compact=true, ink_by=Some(fn(_d) { ink2() }), disabled_by=fn() { !it.enabled })
       })
     }
     if it.kind == Submenu {
-      let _ = shell_ui::shell_icon_by(b, fn() { shell_ui::ICON_CHEVRON_RIGHT }, size=shell_ui::IC_SM, color_by=ink2)
+      let _ = b.box(fn(ch : view::View) -> Unit {
+        let _ = ch.width(Some(12.0)).height(Some(12.0)).rigid().center().points(false).margin((CTX_ROW_TRAILING_GAP, 0.0, 2.0, 0.0))
+        let _ = shell_ui::shell_icon_by(ch, fn() { shell_ui::ICON_CHEVRON_RIGHT }, size=shell_ui::IC_SM, color_by=ink2)
+      })
     }
   })
 }

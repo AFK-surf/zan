@@ -383,12 +383,12 @@ test "app menu: rows keep their inset, group rules run edge to edge, and keyboar
       let (_, above, _, height) = item(pair.0)
       let (_, below, _, _) = item(pair.1)
       let mut rules = 0
-      let inset = CTX_CARD_PAD + 8.0
+      let inset = CTX_CARD_PAD + CTX_ROW_PAD_X
       for d in t.drawn() {
         if d.y >= above + height && d.y + d.h <= below && d.h == 1.0 && d.ground == zan_menu_divider(false) {
           rules += 1
           debug_assert(d.x == cx + inset && d.w == cw - 2.0 * inset, "divider inset symmetrically across the card above " + pair.1 + ": \{d.x} \{d.w} vs \{cx} \{cw}")
-          debug_assert(d.y - above - height == CTX_DIVIDER_SPACE + 1.0 && below - d.y - d.h == CTX_DIVIDER_SPACE + 1.0, "divider has equal breathing room above " + pair.1)
+          debug_assert(d.y - above - height == CTX_DIVIDER_SPACE + CTX_ROW_GAP && below - d.y - d.h == CTX_DIVIDER_SPACE + CTX_ROW_GAP, "divider has equal breathing room above " + pair.1)
         }
       }
       debug_assert(rules == 1, "one divider above " + pair.1)
@@ -670,7 +670,7 @@ fn am_rules_sequence(t : ui::Tester, region~ : String = "Sidebar Context Menu") 
   for n in t.all(view::Role::MenuItem, within=reg) {
     if n.rect.1 >= cy && n.rect.1 + n.rect.3 <= cy + ch { marks.push((n.rect.1, n.label)) }
   }
-  let inset = CTX_CARD_PAD + 8.0
+  let inset = CTX_CARD_PAD + CTX_ROW_PAD_X
   // Separate this card's own painted dividers from any overlapping sibling card in narrow fallback widths.
   let mut in_card = false
   for d in t.drawn() {
@@ -942,7 +942,7 @@ test "app menu: cascading popup hover, aim triangle, adjacent-row close, right-e
     let store = SidebarStore::new(5131, fn(m : String, p : String) { calls.push((m, p)) }, fn(_, _, _, _) { () })
     let area = PopupRect::{ x: 0, y: 0, w: 920, h: 720 }
     let anchor = PopupRect::{ x: 8, y: 40, w: 0, h: 0 }
-    let init_bounds = PopupRect::{ x: 0, y: 32, w: 240, h: 360 }
+    let init_bounds = PopupRect::{ x: 0, y: 32, w: APP_MENU_CARD_W + 2 * APP_MENU_SHADOW, h: 480 }
     let make_snap = fn(bounds : PopupRect, dark : Bool) -> SidebarSnapshot {
       let raw = popup_open_json("app-1", "app-1", "app", "app", false, anchor, bounds)
       let packet = raw.slice(0, raw.length() - 1) + ",\"windowId\":\"A\",\"generation\":7,\"workAreaLocalDip\":{\"x\":\{area.x},\"y\":\{area.y},\"w\":\{area.w},\"h\":\{area.h}}}"
@@ -1115,7 +1115,7 @@ test "app menu native popup: Escape closes submenu first, Tab/Shift+Tab dismiss,
     let store = SidebarStore::new(5134, fn(m : String, p : String) { calls.push((m, p)) }, fn(_, _, _, _) { () })
     let area = PopupRect::{ x: 0, y: 0, w: 920, h: 720 }
     let anchor = PopupRect::{ x: 8, y: 40, w: 0, h: 0 }
-    let init_bounds = PopupRect::{ x: 0, y: 32, w: 240, h: 360 }
+    let init_bounds = PopupRect::{ x: 0, y: 32, w: APP_MENU_CARD_W + 2 * APP_MENU_SHADOW, h: 480 }
     let make_snap = fn(bounds : PopupRect) -> SidebarSnapshot {
       let raw = popup_open_json("app-k", "app-k", "app", "app", true, anchor, bounds)
       let packet = raw.slice(0, raw.length() - 1) + ",\"windowId\":\"A\",\"generation\":11,\"workAreaLocalDip\":{\"x\":\{area.x},\"y\":\{area.y},\"w\":\{area.w},\"h\":\{area.h}}}"
@@ -1168,10 +1168,35 @@ test "app menu native popup: Escape closes submenu first, Tab/Shift+Tab dismiss,
 
     // 2. P2-1: Hover opens More Tools, then moving keyboard focus onto More Tools and pressing Right (and Enter)
     // immediately focuses first submenu item ("Show Top Toolbar"), and Down moves to "Save Page As…".
+    // Also verify P2-2: the very first popupUpdate on submenu open (using est_sub_h before sync_host) already
+    // covers the full natural More Tools card height without clipping.
+    let first_update_bounds = fn() -> Option[PopupRect] {
+      for c in calls {
+        if c.0 == "popupUpdate" {
+          let j = SnapJson::new(c.1)
+          if sj_begin_object(j) {
+            while sj_next_key(j) {
+              if sj_key_eq(j, "boundsLocalDip") { return Some(sj_popup_rect(j)) }
+              else { sj_skip(j) }
+            }
+          }
+        }
+      }
+      None
+    }
+    calls.clear()
     t.move_to(mx + mw * 0.5, my + mh * 0.5)
     t.run_for(200.0)
+    guard first_update_bounds() is Some(first_sub_bounds) else { panic("expected first popupUpdate on More Tools open") }
     sync_host()
     debug_assert(t.query(view::Role::Region, label="More Tools Menu") is Some(_), "hover opened More Tools")
+    let (_, sub_y, _, sub_h) = t.get(view::Role::Region, label="More Tools Menu").rect
+    let (_, about_y, _, about_h) = t.get(view::Role::MenuItem, label="About Zan", within=t.get(view::Role::Region, label="More Tools Menu")).rect
+    let est_h = app_menu_sub_est_h(false, true, false)
+    debug_assert(sub_h.ceil().to_int() == est_h, "More Tools v2 natural height matches its estimate (got \{sub_h}, est=\{est_h})")
+    let sub_bottom_screen = cur_bounds.v.y.to_double() + sub_y + sub_h + APP_MENU_SHADOW.to_double()
+    debug_assert((first_sub_bounds.y + first_sub_bounds.h).to_double() >= sub_bottom_screen - 0.5, "first-open popupUpdate bottom \{first_sub_bounds.y + first_sub_bounds.h} covers More Tools screen bottom + shadow (\{sub_bottom_screen})")
+    debug_assert(about_y + about_h <= sub_y + sub_h - CTX_CARD_PAD + 0.5, "About Zan fits unclipped inside More Tools card")
     // Move keyboard focus in main menu to More Tools.
     for _ in 0..<20 {
       if t.get(view::Role::MenuItem, label="More Tools").focused { break }

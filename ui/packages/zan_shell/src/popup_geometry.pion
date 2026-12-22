@@ -30,8 +30,8 @@ fn popup_placement(area : PopupRect, anchor : PopupRect, card_w : Int, card_h : 
   Some(PopupRect::{ x, y, w, h })
 }
 
-let APP_MENU_CARD_W : Int = 224
-let APP_MENU_SUB_W : Int = 224
+let APP_MENU_CARD_W : Int = 208
+let APP_MENU_SUB_W : Int = 208
 let APP_MENU_SHADOW : Int = 8
 let APP_MENU_OVERLAP : Int = 4
 
@@ -94,7 +94,7 @@ fn app_menu_popup_layout(
     let overlap_l = ((main_card_x + main_w).min(clamped_l + sub_w) - main_card_x.max(clamped_l)).max(0)
     if overlap_l < overlap_r { (true, clamped_l) } else { (false, clamped_r) }
   }
-  let raw_sub_y = main_card_y + sub_row_y - 4
+  let raw_sub_y = main_card_y + sub_row_y - CTX_CARD_PAD.to_int()
   let sub_card_y = raw_sub_y.min(area.y + area.h - shadow - eff_sub_h).max(area.y + shadow)
   let win_l = (main_card_x.min(sub_card_x) - shadow).max(area.x)
   let win_t = (main_card_y.min(sub_card_y) - shadow).max(area.y)
