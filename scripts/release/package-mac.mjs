@@ -54,6 +54,22 @@ export const MAC_BLUETOOTH_USAGE_DESCRIPTION =
   "Zan uses Bluetooth to connect to passkeys and security keys on nearby devices.";
 
 export const PACKAGE_STAGES = ["all", "build-app", "build-dmg", "finalize-dmg"];
+export const EXPECTED_MAC_GPU_EXPORTS = Object.freeze(["_zan_gpu_v1", "_zan_gpu_v2"]);
+
+export function parseMacDylibExports(rawExports) {
+  return [...new Set(String(rawExports ?? "").trim().split(/\s+/).filter(Boolean))].sort();
+}
+
+export function assertMacGpuExports(rawExports, gpuLibPath = "<gpu-dylib>") {
+  const actual = parseMacDylibExports(rawExports);
+  const expected = [...EXPECTED_MAC_GPU_EXPORTS].sort();
+  if (actual.length !== expected.length || actual.some((sym, i) => sym !== expected[i])) {
+    throw new Error(
+      `Invalid GPU library at ${gpuLibPath}: expected exports [${expected.join(", ")}], got [${actual.join(", ")}] (raw: ${JSON.stringify(String(rawExports ?? "").trim())})`,
+    );
+  }
+  return actual;
+}
 
 // `--stage <name>` and `--stage-dir <dir>` (or `--flag=value`): every stage but `all` works in a directory that
 // outlives the run, so it must be named.
@@ -458,7 +474,7 @@ if (legacyPin) {
   const remoteExports = execFileSync("nm", ["-gjU", remoteLibPath], { encoding: "utf8" }).trim();
   if (remoteExports !== "_zan_remote_v1") throw new Error(`Invalid remote library at ${remoteLibPath}`);
   const gpuExports = execFileSync("nm", ["-gjU", gpuLibPath], { encoding: "utf8" }).trim();
-  if (gpuExports !== "_zan_gpu_v1") throw new Error(`Invalid GPU library at ${gpuLibPath}`);
+  assertMacGpuExports(gpuExports, gpuLibPath);
   if (fs.readFileSync(remoteLibPath).includes("ZAN_TEST_ACTION_TRACE_FILE")) {
     throw new Error("Refusing to package a trace library");
   }
