@@ -277,6 +277,11 @@ void zan_remote_card(int wid, double x, double y, double w, double h, int alpha,
   box.region = r;
 }
 
+// The behind-window menu backdrop is macOS's (zan_remote.m). Here the host lays none, so the menu card stays solid,
+// as it did before remote_host.pion asked.
+int zan_remote_set_backdrop_rect(int, double, double, double, double, double) { return 0; }
+int zan_remote_set_backdrop_appearance(int, int) { return 0; }
+
 void* mb_embed_view(int32_t sid) { return iv_remote_view(sid); }
 
 extern void zan_diag_setup_v1(const char*, uint32_t);

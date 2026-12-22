@@ -1,7 +1,9 @@
-// Windows menus in a window of their own (the page's context menu, the host's popup of the sidebar's row menus) are the
-// system's acrylic, not Liquid Glass (menu_card_surface.pion): the host is asked for it under the card's own rounded
-// rect only, as the card is drawn (its unfolding too), told nothing once it is hidden; a host that refuses it gets a
-// solid card. The sidebar's own menus, and every menu on macOS, paint opaque and never ask. Mock host, ui::Tester.
+// Windows and macOS menus in a window of their own (the page's context menu on Windows, and the host's popup of the
+// sidebar's row / Space / folder menus on both platforms) use the system's behind-window backdrop
+// (menu_card_surface.pion): the host is asked for it under the card's own rounded rect only, as the card is drawn (its
+// unfolding too), told nothing once it is hidden; macOS also syncs light/dark appearance; a host that refuses it gets a
+// solid card. Inline sidebar menus (`own_window=false`) and non-desktop platforms paint opaque and never ask. Mock
+// host, ui::Tester.
 
 import "hostapi"
 import "lg"
@@ -229,34 +231,87 @@ test "Windows host popup: the sidebar's row menu is acrylic in its own window an
   })
 }
 
-test "menus that paint opaque never ask for acrylic: the sidebar's own on Windows, the page menu on macOS" {
+test "menus that paint opaque never ask for backdrop: inline sidebar menus and non-desktop platforms" {
   with_zan_test_globals(fn() {
-    // The sidebar's own menu (Create New), drawn over the sidebar in its surface.
-    let store = SidebarStore::new(7603, fn(_, _) { () }, fn(_, _, _, _) { () })
-    let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_sidebar_view(root, store) }, w=240.0, h=720.0, platform=3, keys=3, theme=lg::ui_theme)
-    let asked : Array[(Double, Double, Double, Double, Double)] = []
-    ma_host(signals::ref_new(true), asked)
-    store.apply_snapshot(fm_snapshot())
-    t.run_for(300.0)
-    t.click(view::Role::Button, label="Create New")
-    t.run_for(300.0)
-    debug_assert(t.query(view::Role::Region, label="Sidebar Context Menu") is Some(_), "Create New opens in the sidebar")
-    debug_assert(asked.length() == 0 && !ma_has_veil(t, false) && ma_card_ground(t) == sidebar_menu_ground_for(false), "the sidebar's own menu: opaque, \{asked.length()} asks")
-    t.dispose()
+    // The sidebar's own menu (Create New), drawn over the sidebar in its surface on both Windows and macOS.
+    for plat in [3, 0] {
+      let store = SidebarStore::new(7603, fn(_, _) { () }, fn(_, _, _, _) { () })
+      let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_sidebar_view(root, store) }, w=240.0, h=720.0, platform=plat, keys=plat, theme=lg::ui_theme)
+      let asked : Array[(Double, Double, Double, Double, Double)] = []
+      ma_host(signals::ref_new(true), asked)
+      store.apply_snapshot(fm_snapshot())
+      t.run_for(300.0)
+      t.click(view::Role::Button, label="Create New")
+      t.run_for(300.0)
+      debug_assert(t.query(view::Role::Region, label="Sidebar Context Menu") is Some(_), "Create New opens in the sidebar (platform=\{plat})")
+      debug_assert(asked.length() == 0 && !ma_has_veil(t, false) && ma_card_ground(t) == sidebar_menu_ground_for(false), "the sidebar's own menu (platform=\{plat}): opaque, \{asked.length()} asks")
+      t.dispose()
+    }
 
-    // The page menu on macOS: opaque solid ground, nothing asked.
+    // Non-desktop platforms (e.g. iOS, platform=1): opaque solid ground, nothing asked.
     let state = signals::signal(PageMenuState::empty())
     let m = ui::Tester::tree(fn(r : view::View) -> Unit {
       build_page_menu_level(r, state, fn(_, _) { () })
     }, w=300.0, h=320.0, platform=1, keys=1, theme=lg::ui_theme)
-    let mac_asked : Array[(Double, Double, Double, Double, Double)] = []
-    ma_host(signals::ref_new(true), mac_asked)
+    let ios_asked : Array[(Double, Double, Double, Double, Double)] = []
+    ma_host(signals::ref_new(true), ios_asked)
     for dark in [false, true] {
       state.set(ma_page_state(dark, epoch=if dark { 2 } else { 1 }))
       m.run_for(300.0)
-      debug_assert(mac_asked.length() == 0 && !ma_has_veil(m, dark) && ma_card_ground(m) == sidebar_menu_ground_for(dark), "macOS dark=\{dark}: opaque, \{mac_asked.length()} asks")
+      debug_assert(ios_asked.length() == 0 && !ma_has_veil(m, dark) && ma_card_ground(m) == sidebar_menu_ground_for(dark), "platform=1 dark=\{dark}: opaque, \{ios_asked.length()} asks")
     }
     m.dispose()
+  })
+}
+
+test "macOS own-window menu: backdrop rect, appearance sync, solid fallback on refusal, and contrast_faults == 0" {
+  with_zan_test_globals(fn() {
+    for dark in [false, true] {
+      let state = signals::signal(PageMenuState::empty())
+      let t = ui::Tester::tree(fn(r : view::View) -> Unit {
+        build_page_menu_level(r, state, fn(_, _) { () })
+      }, w=300.0, h=320.0, platform=0, keys=0, theme=lg::ui_theme)
+      let accept = signals::ref_new(true)
+      let asked : Array[(Double, Double, Double, Double, Double)] = []
+      let appearances : Array[Int] = []
+      let h = hostapi::host()
+      h.set_window_backdrop_rect = Some(fn(x, y, w, hh, r) {
+        asked.push((x, y, w, hh, r))
+        !(w > 0.0 && hh > 0.0) || accept.v
+      })
+      h.set_window_backdrop_appearance = Some(fn(code) {
+        appearances.push(code)
+        true
+      })
+      hostapi::set_host(h)
+
+      // 1. Accepted: appearance matches dark (0 light / 1 dark), card uses macOS backdrop tint, contrast_faults == 0.
+      state.set(ma_page_state(dark, epoch=1))
+      t.run_for(300.0)
+      let expected_code = if dark { 1 } else { 0 }
+      debug_assert(ma_solid_asks(asked) >= 1, "macOS dark=\{dark}: asked for backdrop rect")
+      debug_assert(appearances.length() >= 1 && appearances[appearances.length() - 1] == expected_code, "macOS dark=\{dark}: appearance code=\{expected_code}")
+      debug_assert(ma_card_ground(t) == zan_menu_mac_backdrop_tint(dark), "macOS dark=\{dark}: backed card uses macOS tint")
+      debug_assert(t.contrast_faults().length() == 0, "macOS dark=\{dark}: contrast faults: " + t.contrast_faults().join("; "))
+
+      // 2. Reactive dark flip while open updates appearance immediately.
+      state.set(ma_page_state(!dark, epoch=1))
+      t.run_for(50.0)
+      let flipped_code = if !dark { 1 } else { 0 }
+      debug_assert(appearances[appearances.length() - 1] == flipped_code, "macOS dark flip updates appearance to \{flipped_code}")
+
+      // 3. Hide clears backdrop rect.
+      state.set(PageMenuState::empty())
+      t.run_for(100.0)
+      debug_assert(ma_last(asked) == ZAN_MENU_NO_BACKDROP, "macOS dark=\{dark}: hide clears backdrop rect")
+
+      // 4. Host refuses: card falls back to opaque solid ground.
+      accept.v = false
+      state.set(ma_page_state(dark, epoch=2))
+      t.run_for(300.0)
+      debug_assert(ma_card_ground(t) == sidebar_menu_ground_for(dark), "macOS dark=\{dark}: refused falls back to solid")
+      t.dispose()
+    }
   })
 }
 

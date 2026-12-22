@@ -1,13 +1,14 @@
-// What a menu card is made of. On Windows a card alone in a transparent window of its own (the page's context menu,
-// each of its submenus, and the host's popup that holds the sidebar's row menus) uses the system's acrylic: the host
-// lays it under the card's own rounded rect only (hostapi::set_window_backdrop_rect, so the shadow round the card stays
-// the card's own, crisp) and the card tints it; where the host gives none (software rendering, transparency effects
-// off, battery saver, a remote session) the card is solid, its words as they read on the menus' solid ground.
-// Elsewhere (macOS everywhere, where both sidebar and floating popup surfaces clear to transparent (0,0,0,0) so Invar
-// Liquid Glass blurs nothing and turns flat #DADADA gray (#783), and non-own-window sidebar menus) the card paints the
-// opaque menu ground directly.
+// What a menu card is made of. On Windows and macOS a card alone in a transparent window of its own (the page's context
+// menu and its submenus on Windows, and the host's popup that holds the sidebar's row / Space / folder menus) uses the
+// system's behind-window backdrop: the host lays it under the card's own rounded rect only
+// (hostapi::set_window_backdrop_rect, so the shadow round the card stays the card's own, crisp; macOS aligns light/dark
+// via hostapi::set_window_backdrop_appearance), and the card tints it (acrylic wash on Windows; system glass on macOS).
+// Where the host gives none (software rendering, transparency effects off, battery saver, a remote session, or an
+// opaque window) the card is solid, its words as they read on the menus' solid ground. Elsewhere (inline sidebar menus
+// and two-card cascading popups with `own_window=false`) the card paints the opaque menu ground directly.
 
 import "hostapi"
+import "proto"
 import "shell_ui"
 import "signals"
 import "ui"
@@ -18,6 +19,17 @@ import "view"
 /// danger red, lit or at rest) at 4.5:1 whatever the page under it is: over black (light) or white (dark).
 fn zan_menu_acrylic_tint(dark : Bool) -> Int64 {
   if dark { 0x1F1F1FE6L } else { 0xF9F9F9EDL }
+}
+
+/// The tint over the system glass under a macOS menu card. Light mode uses zero tint (matching system NSMenu's
+/// NSGlassEffectView); dark mode uses the minimum #1C1C1E wash (alpha 0xA2, 63.5%) so light inks meet 4.5:1 / 3:1
+/// contrast over bright/white webpages and pass `contrast_faults == 0` without disabling contrast checks.
+fn zan_menu_mac_backdrop_tint(dark : Bool) -> Int64 {
+  if dark { 0x1C1C1EA2L } else { 0x00000000L }
+}
+
+fn zan_menu_backdrop_tint(dark : Bool) -> Int64 {
+  if proto::keys_are_macos(ui::platform()) { zan_menu_mac_backdrop_tint(dark) } else { zan_menu_acrylic_tint(dark) }
 }
 
 /// The rect the host lays acrylic under: none.
@@ -33,7 +45,7 @@ fn zan_menu_card_surface(
   shown~ : () -> Bool = fn() { true },
   reopen_key~ : () -> String = fn() { "" },
 ) -> Unit {
-  if !own_window || ui::platform() != 3 {
+  if !own_window || (ui::platform() != 3 && !proto::keys_are_macos(ui::platform())) {
     card
     .radius(view::Live::Is(CTX_CARD_R))
     .clips(view::Live::Is(true))
@@ -48,11 +60,11 @@ fn zan_menu_card_surface(
   card
   .radius(view::Live::Is(CTX_CARD_R))
   .clips(view::Live::Is(true))
-  .ground(view::Live::By(fn() { if backed.get() { zan_menu_acrylic_tint(dark()) } else { sidebar_menu_ground_for(dark()) } }))
+  .ground(view::Live::By(fn() { if backed.get() { zan_menu_backdrop_tint(dark()) } else { sidebar_menu_ground_for(dark()) } }))
   .edge(view::Live::By(fn() { (0.5, shell_ui::shell_popover_edge_color(dark())) }))
   .shadow(view::Live::By(fn() { shell_ui::shell_popover_shadow(dark(), room=8.0) }))
   .shadow_outside(view::Live::Is(true)) |> ignore
-  zan_menu_follow_backdrop(card, backed, shown, reopen_key)
+  zan_menu_follow_backdrop(card, backed, dark, shown, reopen_key)
 }
 
 /// What the host holds under a window's menu card, by window (the host's rect is the window's, not a card's), while
@@ -117,7 +129,7 @@ fn zan_menu_backdrop_clear(wid : Int, b : ZanMenuBackdrop) -> Unit {
 /// Asked at least once each time it shows, then only as the rect changes; a host that refuses is not asked again until
 /// the card has been hidden, or opened anew where it stands (`reopen_key`).
 /// `radius`: the card's corners. `unfolds` false: it stands whole at once, so it is whole from the first asking.
-fn zan_menu_follow_backdrop(card : view::View, backed : signals::Signal[Bool], shown : () -> Bool, reopen_key : () -> String, radius~ : Double = CTX_CARD_R, unfolds~ : Bool = true) -> Unit {
+fn zan_menu_follow_backdrop(card : view::View, backed : signals::Signal[Bool], dark : () -> Bool, shown : () -> Bool, reopen_key : () -> String, radius~ : Double = CTX_CARD_R, unfolds~ : Bool = true) -> Unit {
   let wid = ui::current_window_id()
   let held = zan_menu_backdrop_at(wid)
   held.cards += 1
@@ -136,12 +148,22 @@ fn zan_menu_follow_backdrop(card : view::View, backed : signals::Signal[Bool], s
     probed.v = false
     told_laid.v = no_laid
   }
+  let sync_appearance = fn() -> Unit {
+    hostapi::set_window_backdrop_appearance(
+      if signals::untracked(dark) {
+        hostapi::WindowBackdropAppearance::Dark
+      } else {
+        hostapi::WindowBackdropAppearance::Light
+      },
+    ) |> ignore
+  }
   let tell = fn(r : (Double, Double, Double, Double, Double)) -> Unit {
     let (x, y, w, h, r_in) = r
     if refused.v || (probed.v && r == held.rect) || !(w > 0.0 && h > 0.0) { return }
     probed.v = true
     let had = held.rect != ZAN_MENU_NO_BACKDROP
     held.rect = r
+    sync_appearance()
     let ok = hostapi::set_window_backdrop_rect(x, y, w, h, r_in)
     if !ok {
       refused.v = true
@@ -193,6 +215,17 @@ fn zan_menu_follow_backdrop(card : view::View, backed : signals::Signal[Bool], s
     hide()
     // (nothing of the card need have changed for it: a frame of its own to ask in)
     if hostapi::window_current() == wid { hostapi::request_frame_here() }
+  }, at_start=false)
+  card.reacts(dark, fn(is_dark : Bool) {
+    if showing() && backed.untracked() && hostapi::window_current() == wid {
+      hostapi::set_window_backdrop_appearance(
+        if is_dark {
+          hostapi::WindowBackdropAppearance::Dark
+        } else {
+          hostapi::WindowBackdropAppearance::Light
+        },
+      ) |> ignore
+    }
   }, at_start=false)
   card.owns(fn() {
     ui::remove_before_frame(hook)
