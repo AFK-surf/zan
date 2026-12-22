@@ -3064,26 +3064,39 @@ fn shell_fade_overflow(box : view::View, words : view::View, soft~ : Double = SP
   }))
 }
 
-///| A tab's site tile, or its skeleton in its place while the page loads (same 16pt box, so the row never reflows; a
-///| still plate under reduced motion).
+///| A tab's site tile, or its skeleton while loading with no cached icon yet (SWR: keeps an existing
+///| cached icon visible through reloads and swaps in place when a new icon arrives; same 16pt box, so
+///| the row never reflows; a still plate under reduced motion).
 fn shell_tab_tile(
   parent : view::View,
   model : ShellModel,
   host_by : () -> String,
   loading : () -> Bool,
   awaits_icon~ : () -> Bool = fn() { false },
+  scope_by? : () -> String,
 ) -> Unit {
+  let eff_scope = match scope_by {
+    Some(f) => f
+    None => model.favicon_scope
+  }
+  let show_skeleton = fn() -> Bool {
+    shell_favicon_needs_skeleton(loading, eff_scope, host_by)
+  }
   let _ = parent.box(fn(slot : view::View) -> Unit {
     let _ = slot.width(view::Live::Is(Some(SP_16))).height(view::Live::Is(Some(SP_16))).rigid().center()
-    // (each laid over the 16pt slot: a mark hung in a row's end, its own corner, not the row's)
-    slot.show(fn() { !loading() }, fn(tile : view::View) -> Unit {
-      let _ = tile.over(view::Live::Is(true))
-      let _ = shell_favicon_tile(tile, host_by, size=SP_16, awaits_icon~, scope_by=model.favicon_scope, alone=false, dark_by=model.dark)
-    })
-    slot.show(loading, fn(sk : view::View) -> Unit {
-      let _ = sk.over(view::Live::Is(true))
-      shell_favicon_skeleton(sk, model, SP_16)
-    })
+    slot.pick(
+      show_skeleton,
+      fn(box : view::View, is_skeleton : Bool) -> Unit {
+        // (laid over the 16pt slot: a mark hung in a row's end, its own corner, not the row's)
+        let _ = box.over(view::Live::Is(true))
+        if is_skeleton {
+          shell_favicon_skeleton(box, model, SP_16)
+        } else {
+          let _ = shell_favicon_tile(box, host_by, size=SP_16, awaits_icon~, scope_by=eff_scope, alone=false, dark_by=model.dark)
+        }
+      },
+      at_once=true,
+    )
   })
 }
 
@@ -6026,7 +6039,11 @@ fn build_sidebar_contents(
     }))
     .radius(view::Live::Is(SP_8 + SP_4))
     .ground(view::Live::By(fn() { lg::alpha(shell_wash_hover(model.dark()), drop_t()) }))
-    fav_grid.each(
+    // (the profile's favicons: read once here, the grid made anew when it changes, so no tile reads it)
+    fav_grid.pick(model.favicon_scope, at_once=true, contents=true, fn(fav_list : view::View, ns : String) -> Unit {
+      let fav_scope_by = fn() -> String { ns }
+      let fav_model = ShellModel::{ ..model, favicon_scope: fav_scope_by }
+      fav_list.each(
       model.favorites,
       fn(f : ShellFavoriteItem) -> String { f.id },
       fn(row : view::View, fav_sig : signals::Signal[ShellFavoriteItem]) -> Unit {
@@ -6065,7 +6082,7 @@ fn build_sidebar_contents(
                 if a <= 0.0 {
                   rest
                 } else {
-                  let glow = shell_essential_glow(model, fav_sig.get())
+                  let glow = shell_essential_glow(fav_model, fav_sig.get())
                   let sel_base = if d {
                     shell_mix(0xFFFFFFFFL, glow, 0.14)
                   } else {
@@ -6081,7 +6098,7 @@ fn build_sidebar_contents(
                   (0.0, 0x00000000L)
                 } else {
                   let d = model.dark()
-                  let glow = shell_essential_glow(model, fav_sig.get())
+                  let glow = shell_essential_glow(fav_model, fav_sig.get())
                   (1.0, lg::alpha(glow, (if d { 0.34 } else { 0.22 }) * a))
                 }
               }))
@@ -6147,7 +6164,13 @@ fn build_sidebar_contents(
               .center()
               .alpha(view::Live::By(fn() { if fav_sig.get().discarded { 0.55 } else { 1.0 } }))
               icon_wrap.pick(
-                fn() { fav_sig.get().loading },
+                fn() {
+                  shell_favicon_needs_skeleton(
+                    fn() { fav_sig.get().loading },
+                    fav_scope_by,
+                    fn() { fav_sig.get().url },
+                  )
+                },
                 fn(slot : view::View, is_loading : Bool) -> Unit {
                   if is_loading {
                     shell_favicon_skeleton(slot, model, SP_16)
@@ -6158,11 +6181,12 @@ fn build_sidebar_contents(
                       size=SP_16,
                       letter_by=fn() { fav_sig.get().monogram },
                       ground_by=fn() { lg::prominent_accent_fill(fav_sig.get().accent_rgba, high_contrast=true, dark=false) },
-                      scope_by=model.favicon_scope,
+                      scope_by=fav_scope_by,
                       dark_by=model.dark,
                     )
                   }
                 },
+                at_once=true,
               )
             })
             // Compact bottom-right audio/muted badge for live Essentials tabs, kept through a pause as a row's speaker.
@@ -6200,6 +6224,7 @@ fn build_sidebar_contents(
       },
       at_once=true,
     )
+    })
   })
 
   // 2b. The Space's name over its pinned tabs (Zen's `.zen-current-workspace-indicator`, Arc's Space title): 44pt, 17pt
@@ -6773,7 +6798,8 @@ fn build_sidebar_contents(
       a.id == b.id && a.name == b.name && a.collapsed == b.collapsed && a.parent_id == b.parent_id
     }
     let blank_menu = match hooks { Some(h) => h.on_list_blank_menu, None => None }
-    let make_sidebar_row = fn(row_host : view::View, stable_by : () -> String) -> Unit {
+    let make_sidebar_row_for = fn(row_model : ShellModel) -> (view::View, () -> String) -> Unit {
+      fn(row_host : view::View, stable_by : () -> String) -> Unit {
       let current_key = signals::computed(fn(_prev) -> String {
         let k = stable_by()
         translate_key(k, session_id)
@@ -6944,7 +6970,7 @@ fn build_sidebar_contents(
             (tab_indent_way.shown(row_host), SP_0, SP_2 + scroll_extra(), SP_0)
           }))
         }
-        build_tab_row_by(row_host, item_by, model, emit, hooks, dr, indent=SP_0, list_scroll=in_sight, active_keyed=active_keyed_opt, tips=Some(sidebar_tips))
+        build_tab_row_by(row_host, item_by, row_model, emit, hooks, dr, indent=SP_0, list_scroll=in_sight, active_keyed=active_keyed_opt, tips=Some(sidebar_tips))
       } else if shape == 6 || shape == 7 {
         let prefix_len = if shape == 6 { 3 } else { 4 }
         let empty_tab = fn(raw_id : String) -> ShellTabItem {
@@ -7025,7 +7051,7 @@ fn build_sidebar_contents(
           row_host,
           fn() { left_memo.get() },
           fn() { right_memo.get() },
-          model,
+          row_model,
           emit,
           hooks,
           dr,
@@ -7228,13 +7254,18 @@ fn build_sidebar_contents(
           sinks=true,
         )
       }
+      }
     }
-    let _ = scroll_host.box(fn(vp : view::View) -> Unit {
-      let _ = vp
-      .scrolls_reused(
-        list_scroll,
-        fn() { rows.get().keys },
-        make_sidebar_row,
+    // (the profile's favicons: read once here, the list made anew when it changes, so no row reads it)
+    scroll_host.pick(model.favicon_scope, at_once=true, contents=true, fn(list_scope : view::View, ns : String) -> Unit {
+      let row_model = ShellModel::{ ..model, favicon_scope: fn() { ns } }
+      let make_sidebar_row = make_sidebar_row_for(row_model)
+      let _ = list_scope.box(fn(vp : view::View) -> Unit {
+        let _ = vp
+        .scrolls_reused(
+          list_scroll,
+          fn() { rows.get().keys },
+          make_sidebar_row,
         // (a tab opening or closing, told as a transition (SidebarStore::apply_snapshot): its row's way the list's,
         // as Zen's, drawn whole over the room it opens or closes)
         uncut=fn(k) { let s = sidebar_row_shape(k); s == 0 || s == 6 },
@@ -7264,6 +7295,7 @@ fn build_sidebar_contents(
         end_room=fn() { SP_6 },
       )
       .fill()
+      })
     })
     outer.reacts(fn() { list_scroll.drawn(outer.tree) }, fn(_ : Double) -> Unit {
       sidebar_tips.dismiss()

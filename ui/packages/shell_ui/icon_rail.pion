@@ -284,22 +284,26 @@ fn rail_tile(
         .height(view::Live::Is(Some(SP_16)))
         .center()
         .alpha(view::Live::By(fn() { if dimmed() { 0.55 } else { 1.0 } }))
-        icon.pick(loading, fn(slot : view::View, is_loading : Bool) -> Unit {
-          if is_loading {
-            shell_favicon_skeleton(slot, model, SP_16)
-          } else {
-            let _ = shell_favicon_tile(
-              slot,
-              url,
-              size=SP_16,
-              letter_by?=letter_by,
-              ground_by?=ground_by,
-              scope_by=fn() { ns },
-              alone=false,
-              dark_by=model.dark,
-            )
-          }
-        }, at_once=true)
+        icon.pick(
+          fn() { shell_favicon_needs_skeleton(loading, fn() { ns }, url) },
+          fn(slot : view::View, is_loading : Bool) -> Unit {
+            if is_loading {
+              shell_favicon_skeleton(slot, model, SP_16)
+            } else {
+              let _ = shell_favicon_tile(
+                slot,
+                url,
+                size=SP_16,
+                letter_by?=letter_by,
+                ground_by?=ground_by,
+                scope_by=fn() { ns },
+                alone=false,
+                dark_by=model.dark,
+              )
+            }
+          },
+          at_once=true,
+        )
       })
       // (a playing or muted tab's speaker: a 14pt badge on the icon's corner, held through a pause as a row's is)
       let audio_c = shell_audio_shown(tile, audio)

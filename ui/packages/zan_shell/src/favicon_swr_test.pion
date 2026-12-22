@@ -1,0 +1,204 @@
+// Regression tests for Stale-While-Revalidate (SWR) sidebar favicons across
+// Normal (Today), Pinned, Folder, Split View, and Favorites (Essentials) tiles,
+// mid-load host navigation, and favicon_scope switch fanout bounds.
+
+import "lg"
+import "proto"
+import "shell_ui"
+import "ui"
+import "view"
+
+fn fswr_png(raw : Array[Int]) -> Bytes {
+  let b = Bytes::new(raw.length())
+  let mut i = 0
+  while i < raw.length() {
+    b[i] = raw[i].to_byte()
+    i += 1
+  }
+  b
+}
+
+fn fswr_snapshot(
+  dark : Bool,
+  cached_loading : Bool,
+  cold_tab_loading : Bool,
+  cold_fav_loading : Bool,
+  normal_url~ : String = "https://github.com/AFK-surf/zan",
+) -> String {
+  "{\"windowId\":\"w-fswr\",\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-work\",\"activeTabId\":201,\"activeUrl\":\"\{normal_url}\",\"darkMode\":\{dark},\"faviconScope\":\"p:swr-sb\",\"leadingInset\":74,\"topInset\":0,\"sidebarExpandOnHover\":true,\"sidebarMode\":\"arc\",\"sidebarPresentation\":\"pinned\",\"sidebarSide\":\"left\",\"sidebarWidth\":240,\"splitActive\":true,\"topToolbarPreferredVisible\":false,\"topToolbarRequiresOwnWindow\":false,\"topToolbarVisible\":false,\"profiles\":[{\"active\":true,\"id\":\"Default\",\"name\":\"Work\"}],\"spaces\":[{\"id\":\"sp-work\",\"name\":\"Work\",\"profileId\":\"Default\"}],\"favorites\":[" +
+  "{\"id\":\"f1\",\"title\":\"Docs\",\"url\":\"https://docs.example.com/\",\"loading\":\{cached_loading},\"active\":false}," +
+  "{\"id\":\"f2\",\"title\":\"Cold Fav\",\"url\":\"https://cold-fav.example.com/\",\"loading\":\{cold_fav_loading},\"active\":false}" +
+  "],\"folders\":[{\"id\":\"fl1\",\"name\":\"Specs\",\"spaceId\":\"sp-work\",\"collapsed\":false}],\"archivedTabs\":[],\"archivedTotalCount\":0,\"extensions\":[],\"boosts\":[],\"boostZapActive\":false,\"downloads\":{\"activeCount\":0,\"aggregatePercent\":-1,\"items\":[]},\"tabs\":[" +
+  "{\"id\":101,\"title\":\"Pinned Mail\",\"url\":\"https://mail.example.com/\",\"spaceId\":\"sp-work\",\"pinned\":true,\"loading\":\{cached_loading},\"audible\":false,\"muted\":false,\"discarded\":false,\"inSplit\":false}," +
+  "{\"id\":102,\"title\":\"Folder Spec\",\"url\":\"https://spec.example.com/\",\"spaceId\":\"sp-work\",\"pinned\":true,\"folderId\":\"fl1\",\"loading\":\{cached_loading},\"audible\":false,\"muted\":false,\"discarded\":false,\"inSplit\":false}," +
+  "{\"id\":201,\"title\":\"GitHub\",\"url\":\"\{normal_url}\",\"spaceId\":\"sp-work\",\"pinned\":false,\"loading\":\{cached_loading},\"audible\":false,\"muted\":false,\"discarded\":false,\"inSplit\":false}," +
+  "{\"id\":202,\"title\":\"Split A\",\"url\":\"https://split-a.example.com/\",\"spaceId\":\"sp-work\",\"pinned\":false,\"loading\":\{cached_loading},\"audible\":false,\"muted\":false,\"discarded\":false,\"splitId\":\"s1\",\"inSplit\":true}," +
+  "{\"id\":203,\"title\":\"Split B\",\"url\":\"https://split-b.example.com/\",\"spaceId\":\"sp-work\",\"pinned\":false,\"loading\":false,\"audible\":false,\"muted\":false,\"discarded\":false,\"splitId\":\"s1\",\"inSplit\":true}," +
+  "{\"id\":204,\"title\":\"Cold Load\",\"url\":\"https://cold-load.example.com/\",\"spaceId\":\"sp-work\",\"pinned\":false,\"loading\":\{cold_tab_loading},\"audible\":false,\"muted\":false,\"discarded\":false,\"inSplit\":false}" +
+  "]}"
+}
+
+test "sidebar favicon SWR keeps distinct cached icons per tile class while reloading, handles mid-load host switch, and preserves cold-load skeleton" {
+  with_zan_test_globals(fn() {
+    let png_fav = fswr_png([137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1, 8, 2, 0, 0, 0, 144, 119, 83, 222, 0, 0, 0, 12, 73, 68, 65, 84, 120, 156, 99, 184, 163, 166, 6, 0, 3, 10, 1, 41, 224, 240, 201, 83, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130])
+    let png_pin = fswr_png([137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1, 8, 2, 0, 0, 0, 144, 119, 83, 222, 0, 0, 0, 12, 73, 68, 65, 84, 120, 156, 99, 80, 77, 126, 13, 0, 2, 36, 1, 116, 154, 26, 65, 212, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130])
+    let png_fld = fswr_png([137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1, 8, 2, 0, 0, 0, 144, 119, 83, 222, 0, 0, 0, 12, 73, 68, 65, 84, 120, 156, 99, 16, 91, 236, 5, 0, 1, 214, 1, 4, 158, 168, 230, 107, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130])
+    let png_norm = fswr_png([137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1, 8, 2, 0, 0, 0, 144, 119, 83, 222, 0, 0, 0, 12, 73, 68, 65, 84, 120, 156, 99, 120, 21, 193, 3, 0, 3, 126, 1, 79, 161, 91, 242, 2, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130])
+    let png_spa = fswr_png([137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1, 8, 2, 0, 0, 0, 144, 119, 83, 222, 0, 0, 0, 12, 73, 68, 65, 84, 120, 156, 99, 152, 108, 252, 10, 0, 3, 13, 1, 177, 202, 123, 101, 26, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130])
+    let png_spb = fswr_png([137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1, 8, 2, 0, 0, 0, 144, 119, 83, 222, 0, 0, 0, 12, 73, 68, 65, 84, 120, 156, 99, 96, 219, 118, 5, 0, 2, 86, 1, 145, 5, 109, 90, 179, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130])
+    let png_fav2 = fswr_png([137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1, 8, 2, 0, 0, 0, 144, 119, 83, 222, 0, 0, 0, 12, 73, 68, 65, 84, 120, 156, 99, 184, 173, 94, 14, 0, 3, 90, 1, 122, 208, 102, 3, 76, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130])
+    let png_norm2 = fswr_png([137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1, 8, 2, 0, 0, 0, 144, 119, 83, 222, 0, 0, 0, 12, 73, 68, 65, 84, 120, 156, 99, 56, 213, 197, 2, 0, 3, 122, 1, 89, 201, 161, 92, 9, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130])
+    let png_ctab = fswr_png([137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1, 8, 2, 0, 0, 0, 144, 119, 83, 222, 0, 0, 0, 12, 73, 68, 65, 84, 120, 156, 99, 240, 119, 123, 10, 0, 2, 98, 1, 123, 193, 38, 127, 113, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130])
+    let png_navb = fswr_png([137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1, 8, 2, 0, 0, 0, 144, 119, 83, 222, 0, 0, 0, 12, 73, 68, 65, 84, 120, 156, 99, 224, 157, 210, 1, 0, 1, 219, 1, 42, 3, 84, 105, 196, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130])
+
+    let h_fav = proto::favicon_hash(png_fav)
+    let h_pin = proto::favicon_hash(png_pin)
+    let h_fld = proto::favicon_hash(png_fld)
+    let h_norm = proto::favicon_hash(png_norm)
+    let h_spa = proto::favicon_hash(png_spa)
+    let h_spb = proto::favicon_hash(png_spb)
+    let h_fav2 = proto::favicon_hash(png_fav2)
+    let h_norm2 = proto::favicon_hash(png_norm2)
+    let h_ctab = proto::favicon_hash(png_ctab)
+    let h_navb = proto::favicon_hash(png_navb)
+
+    for dark in [false, true] {
+      let tone = if dark { "dark" } else { "light" }
+      shell_ui::shell_site_icons_clear_scope("p:swr-sb")
+      shell_ui::shell_site_icon_put_scoped("p:swr-sb", "docs.example.com", h_fav, png_fav)
+      shell_ui::shell_site_icon_put_scoped("p:swr-sb", "mail.example.com", h_pin, png_pin)
+      shell_ui::shell_site_icon_put_scoped("p:swr-sb", "spec.example.com", h_fld, png_fld)
+      shell_ui::shell_site_icon_put_scoped("p:swr-sb", "github.com", h_norm, png_norm)
+      shell_ui::shell_site_icon_put_scoped("p:swr-sb", "split-a.example.com", h_spa, png_spa)
+      shell_ui::shell_site_icon_put_scoped("p:swr-sb", "split-b.example.com", h_spb, png_spb)
+
+      let st = SidebarStore::new(if dark { 9812 } else { 9811 }, fn(_, _) { () }, fn(_, _, _, _) { () })
+      st.apply_snapshot(parse_snapshot_json(fswr_snapshot(dark, false, false, false)))
+      let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_sidebar_view(root, st) }, w=240.0, h=640.0, theme=lg::ui_theme)
+      t.run_for(3000.0)
+      ifg_assert_strict_zero_hz(t, "swr-idle-\{tone}")
+
+      // 1. All cached tabs (Favorite, Pinned, Folder, Normal, Split A) enter loading=true:
+      //    Every tile class MUST keep its own distinct cached icon, mount ZERO skeletons, and stay at strict 0 Hz.
+      st.apply_snapshot(parse_snapshot_json(fswr_snapshot(dark, true, false, false)))
+      t.draw()
+      debug_assert(
+        t.query(view::Role::Status, label="Loading") is None,
+        "swr-cached-loading-\{tone}: cached reloading tabs/favorites must NOT show grey skeleton",
+      )
+      let dl_reload = t.drawlist()
+      debug_assert(dl_reload.contains("fvicon:" + h_fav), "swr-cached-loading-\{tone}: Favorite h_fav missing")
+      debug_assert(dl_reload.contains("fvicon:" + h_pin), "swr-cached-loading-\{tone}: Pinned h_pin missing")
+      debug_assert(dl_reload.contains("fvicon:" + h_fld), "swr-cached-loading-\{tone}: Folder h_fld missing")
+      debug_assert(dl_reload.contains("fvicon:" + h_norm), "swr-cached-loading-\{tone}: Normal h_norm missing")
+      debug_assert(dl_reload.contains("fvicon:" + h_spa), "swr-cached-loading-\{tone}: Split A h_spa missing")
+      debug_assert(dl_reload.contains("fvicon:" + h_spb), "swr-cached-loading-\{tone}: Split B h_spb missing")
+      ifg_assert_strict_zero_hz(t, "swr-cached-loading-\{tone}")
+
+      // 2. Updated favicons arrive while still loading=true: seamless in-place swap per tile class.
+      shell_ui::shell_site_icon_put_scoped("p:swr-sb", "docs.example.com", h_fav2, png_fav2)
+      shell_ui::shell_site_icon_put_scoped("p:swr-sb", "github.com", h_norm2, png_norm2)
+      t.draw()
+      debug_assert(
+        t.query(view::Role::Status, label="Loading") is None,
+        "swr-refresh-\{tone}: icon refresh while loading must not mount skeleton",
+      )
+      let dl_ref = t.drawlist()
+      debug_assert(dl_ref.contains("fvicon:" + h_fav2) && !dl_ref.contains("fvicon:" + h_fav), "swr-refresh-\{tone}: Favorite must swap to h_fav2")
+      debug_assert(dl_ref.contains("fvicon:" + h_norm2) && !dl_ref.contains("fvicon:" + h_norm), "swr-refresh-\{tone}: Normal tab must swap to h_norm2")
+
+      // 3. Mid-load host switch: cached github.com navigates to uncached nav-host-b.example.com while loading=true
+      //    -> 16x16 Loading skeleton mounts immediately -> host B icon arrives -> skeleton unmounts & h_navb renders.
+      st.apply_snapshot(parse_snapshot_json(fswr_snapshot(dark, true, false, false, normal_url="https://nav-host-b.example.com/")))
+      t.draw()
+      match t.query(view::Role::Status, label="Loading") {
+        Some(n) => debug_assert(n.rect.2 == 16.0 && n.rect.3 == 16.0, "swr-host-switch-\{tone}: skeleton must be 16x16")
+        None => debug_assert(false, "swr-host-switch-\{tone}: mid-load switch to uncached host must show Loading skeleton")
+      }
+      shell_ui::shell_site_icon_put_scoped("p:swr-sb", "nav-host-b.example.com", h_navb, png_navb)
+      t.draw()
+      debug_assert(
+        t.query(view::Role::Status, label="Loading") is None,
+        "swr-host-switch-arrived-\{tone}: host B icon arrival must unmount skeleton immediately",
+      )
+      debug_assert(t.drawlist().contains("fvicon:" + h_navb), "swr-host-switch-arrived-\{tone}: host B icon h_navb must render")
+
+      // 4. Cold uncached tab enters loading=true: MUST show 16x16 Loading skeleton, then replace on arrival.
+      st.apply_snapshot(parse_snapshot_json(fswr_snapshot(dark, true, true, false)))
+      t.draw()
+      match t.query(view::Role::Status, label="Loading") {
+        Some(n) => debug_assert(n.rect.2 == 16.0 && n.rect.3 == 16.0, "swr-cold-tab-\{tone}: skeleton must be 16x16")
+        None => debug_assert(false, "swr-cold-tab-\{tone}: uncached loading tab must show Loading skeleton")
+      }
+      shell_ui::shell_site_icon_put_scoped("p:swr-sb", "cold-load.example.com", h_ctab, png_ctab)
+      t.draw()
+      debug_assert(
+        t.query(view::Role::Status, label="Loading") is None,
+        "swr-cold-tab-arrived-\{tone}: icon arrival mid-load must unmount skeleton immediately",
+      )
+      debug_assert(t.drawlist().contains("fvicon:" + h_ctab), "swr-cold-tab-arrived-\{tone}: arrived icon h_ctab must render")
+
+      // 5. Cold uncached Favorite enters loading=true: MUST show 16x16 Loading skeleton.
+      st.apply_snapshot(parse_snapshot_json(fswr_snapshot(dark, false, false, true)))
+      t.draw()
+      match t.query(view::Role::Status, label="Loading") {
+        Some(n) => debug_assert(n.rect.2 == 16.0 && n.rect.3 == 16.0, "swr-cold-fav-\{tone}: favorite skeleton must be 16x16")
+        None => debug_assert(false, "swr-cold-fav-\{tone}: uncached loading favorite must show Loading skeleton")
+      }
+
+      // 6. All loading ends: strict 0 Hz idle + Apple UI + 0 contrast faults.
+      st.apply_snapshot(parse_snapshot_json(fswr_snapshot(dark, false, false, false)))
+      t.draw()
+      ifg_assert_strict_zero_hz(t, "swr-after-loading-\{tone}")
+      lg::assert_apple_ui(t, label="swr-after-loading-\{tone}")
+      let cf = t.contrast_faults()
+      debug_assert(cf.length() == 0, "swr-after-loading-\{tone} contrast_faults: " + cf.join(" | "))
+      t.dispose()
+    }
+  }, favicon_scopes=["p:swr-sb"])
+}
+
+test "sidebar favicon SWR: 25 loading rows switching favicon_scope stays <= 64 fanout and swaps icons immediately" {
+  with_zan_test_globals(fn() {
+    let png_scope_a = fswr_png([137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1, 8, 2, 0, 0, 0, 144, 119, 83, 222, 0, 0, 0, 12, 73, 68, 65, 84, 120, 156, 99, 184, 163, 166, 6, 0, 3, 10, 1, 41, 224, 240, 201, 83, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130])
+    let png_scope_b = fswr_png([137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1, 8, 2, 0, 0, 0, 144, 119, 83, 222, 0, 0, 0, 12, 73, 68, 65, 84, 120, 156, 99, 80, 77, 126, 13, 0, 2, 36, 1, 116, 154, 26, 65, 212, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130])
+    let h_a = proto::favicon_hash(png_scope_a)
+    let h_b = proto::favicon_hash(png_scope_b)
+    shell_ui::shell_site_icon_put_scoped("p:swr-a", "same.example.com", h_a, png_scope_a)
+    shell_ui::shell_site_icon_put_scoped("p:swr-b", "same.example.com", h_b, png_scope_b)
+
+    let tabs : Array[String] = []
+    for i in 0..<25 {
+      let id = 500 + i
+      tabs.push("{\"id\":\{id},\"title\":\"Tab \{i}\",\"url\":\"https://same.example.com/p/\{i}\",\"spaceId\":\"sp-work\",\"pinned\":false,\"loading\":true,\"audible\":false,\"muted\":false,\"discarded\":false,\"inSplit\":false}")
+    }
+    let snap = "{\"windowId\":\"w-fswr-fanout\",\"activeProfileId\":\"A\",\"activeSpaceId\":\"sp-work\",\"activeTabId\":500,\"activeUrl\":\"https://same.example.com/p/0\",\"darkMode\":false,\"faviconScope\":\"p:swr-a\",\"leadingInset\":74,\"topInset\":0,\"sidebarExpandOnHover\":true,\"sidebarMode\":\"arc\",\"sidebarPresentation\":\"pinned\",\"sidebarSide\":\"left\",\"sidebarWidth\":240,\"splitActive\":false,\"topToolbarPreferredVisible\":false,\"topToolbarRequiresOwnWindow\":false,\"topToolbarVisible\":false,\"profiles\":[{\"active\":true,\"id\":\"A\",\"name\":\"A\"}],\"spaces\":[{\"id\":\"sp-work\",\"name\":\"Work\",\"profileId\":\"A\"}],\"favorites\":[{\"id\":\"f1\",\"title\":\"Fav A\",\"url\":\"https://same.example.com/\",\"loading\":true,\"active\":false}],\"folders\":[],\"archivedTabs\":[],\"archivedTotalCount\":0,\"extensions\":[],\"boosts\":[],\"boostZapActive\":false,\"downloads\":{\"activeCount\":0,\"aggregatePercent\":-1,\"items\":[]},\"tabs\":[" + tabs.join(",") + "]}"
+
+    let st = SidebarStore::new(9820, fn(_, _) { () }, fn(_, _, _, _) { () })
+    st.apply_snapshot(parse_snapshot_json(snap))
+    let t = ui::Tester::tree(
+      fn(root : view::View) -> Unit { build_sidebar_view(root, st) },
+      w=240.0,
+      h=1200.0,
+      theme=lg::ui_theme,
+      fanout_limit=64,
+    )
+    t.draw()
+    let dl_a = t.drawlist()
+    debug_assert(dl_a.contains("fvicon:" + h_a) && !dl_a.contains("fvicon:" + h_b), "scope A must render h_a only")
+    debug_assert(t.query(view::Role::Status, label="Loading") is None, "25 loading cached rows must show 0 skeletons in scope A")
+
+    // Switch favicon_scope directly from p:swr-a to p:swr-b across 25 loading rows + 1 loading Favorite.
+    st.favicon_scope.set("p:swr-b")
+    t.draw()
+    debug_assert(
+      t.fanout_faults().length() == 0,
+      "25 loading rows switching favicon_scope exceeded fanout budget: " + t.fanout_faults().join(" | "),
+    )
+    let dl_b = t.drawlist()
+    debug_assert(dl_b.contains("fvicon:" + h_b), "scope B must render h_b after scope switch")
+    debug_assert(!dl_b.contains("fvicon:" + h_a), "scope A icon h_a must not linger after scope switch")
+    debug_assert(t.query(view::Role::Status, label="Loading") is None, "25 loading cached rows must show 0 skeletons in scope B")
+    t.dispose()
+  }, favicon_scopes=["p:swr-a", "p:swr-b"])
+}
