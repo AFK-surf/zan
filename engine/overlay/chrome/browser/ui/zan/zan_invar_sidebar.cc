@@ -8605,6 +8605,7 @@ std::vector<PinnedUnloadCandidate> ZanInvarSidebar::BuildUnloadCandidates(
       (target_index >= 0 && target_index < model->count())
           ? model->GetSplitForTab(target_index)
           : std::nullopt;
+  const auto focus = model->GetFocusedGroup();
   std::vector<PinnedUnloadCandidate> candidates;
   candidates.reserve(static_cast<size_t>(model->count()));
   for (int i = 0; i < model->count(); ++i) {
@@ -8612,6 +8613,7 @@ std::vector<PinnedUnloadCandidate> ZanInvarSidebar::BuildUnloadCandidates(
     if (!cand_wc) {
       continue;
     }
+    tabs::TabInterface* cand_tab = model->GetTabAtIndex(i);
     const int cid = sessions::SessionTabHelper::IdForTab(cand_wc).id();
     std::string tab_space;
     if (p_it != tab_placements_by_profile_.end()) {
@@ -8624,6 +8626,11 @@ std::vector<PinnedUnloadCandidate> ZanInvarSidebar::BuildUnloadCandidates(
                           tab_space.empty() || tab_space == active_space;
     const bool same_split =
         target_split.has_value() && model->GetSplitForTab(i) == target_split;
+    const bool outside_focused_group =
+        focus &&
+        (!cand_tab ||
+         !tabs::TabStripModelSelectionState::IsTabValidInFocusedGroup(cand_tab,
+                                                                      focus));
     candidates.push_back(PinnedUnloadCandidate{
         .index = i,
         .is_placeholder = IsEmptyPlaceholderTab(cand_wc),
@@ -8632,6 +8639,8 @@ std::vector<PinnedUnloadCandidate> ZanInvarSidebar::BuildUnloadCandidates(
         .is_pinned = model->IsTabPinned(i),
         .is_discarded = IsTabDiscarded(cand_wc),
         .same_split_as_target = same_split,
+        .is_collapsed = model->IsTabCollapsed(i),
+        .outside_focused_group = outside_focused_group,
     });
   }
   return candidates;
@@ -8662,7 +8671,8 @@ bool ZanInvarSidebar::UnloadTabAtIndex(BrowserWindowInterface* active_browser,
   base::WeakPtr<content::WebContents> inserted_placeholder;
   if (was_active) {
     const auto candidates = BuildUnloadCandidates(model, index);
-    const int next_idx = SelectNextTabAfterPinnedUnload(candidates, index);
+    const int next_idx = SelectNextTabAfterPinnedUnload(
+        candidates, index, model->zan_lifecycle().PreviousTabIndex(*model));
     if (next_idx >= 0) {
       model->ActivateTabAt(next_idx);
       if (!alive()) {
@@ -8763,7 +8773,8 @@ bool ZanInvarSidebar::HandleCloseTabWithPolicy(
     case PinnedTabCloseAction::kSwitchOrNoop: {
       if (index == model->active_index()) {
         const auto candidates = BuildUnloadCandidates(model, index);
-        const int next_idx = SelectNextTabAfterPinnedUnload(candidates, index);
+        const int next_idx = SelectNextTabAfterPinnedUnload(
+            candidates, index, model->zan_lifecycle().PreviousTabIndex(*model));
         if (next_idx >= 0) {
           model->ActivateTabAt(next_idx);
         }

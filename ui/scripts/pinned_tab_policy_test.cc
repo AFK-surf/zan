@@ -169,6 +169,42 @@ int main() {
     // Must fall back to -1 (empty placeholder) rather than focusing same-split partner.
     assert(SelectNextTabAfterPinnedUnload(tabs, 0) == -1);
   }
+  {
+    // Arc Case 5a/5b/9a: unloading active pinned tab prefers the 1-step previous
+    // live tab (even if non-adjacent or pinned), while skipping discarded/split/other-space.
+    const std::vector<PinnedUnloadCandidate> tabs = {
+        {0, false, false, true, true, false, false},   // P1 (target)
+        {1, false, false, true, true, true, false},    // P2 (discarded)
+        {2, false, false, true, false, false, false},  // T1 (live unpinned)
+        {3, false, false, true, false, false, false},  // T2 (previous live unpinned)
+        {4, false, false, false, false, false, false}, // T3 (other space)
+    };
+    assert(SelectNextTabAfterPinnedUnload(tabs, 0, 3) == 3);
+    assert(SelectNextTabAfterPinnedUnload(tabs, 0, 1) == 2);  // discarded -> fallback
+    assert(SelectNextTabAfterPinnedUnload(tabs, 0, 4) == 2);  // other space -> fallback
+    assert(SelectNextTabAfterPinnedUnload(tabs, 0, 0) == 2);  // self -> fallback
+  }
+  {
+    // Collapsed or outside-focused-group tabs must be skipped both as
+    // preferred_index and during fallback selection.
+    const std::vector<PinnedUnloadCandidate> tabs = {
+        {0, false, false, true, true, false, false, false, false},  // P1 (target)
+        {1, false, false, true, false, false, false, true, false},  // collapsed T1
+        {2, false, false, true, false, false, false, false, true},  // unfocused T2
+        {3, false, false, true, false, false, false, false, false}, // live visible T3
+    };
+    assert(SelectNextTabAfterPinnedUnload(tabs, 0, 1) == 3);
+    assert(SelectNextTabAfterPinnedUnload(tabs, 0, 2) == 3);
+    assert(SelectNextTabAfterPinnedUnload(tabs, 0) == 3);
+
+    const std::vector<PinnedUnloadCandidate> only_hidden = {
+        {0, false, false, true, true, false, false, false, false},
+        {1, false, false, true, false, false, false, true, false},
+        {2, false, false, true, false, false, false, false, true},
+    };
+    assert(SelectNextTabAfterPinnedUnload(only_hidden, 0, 1) == -1);
+    assert(SelectNextTabAfterPinnedUnload(only_hidden, 0, 2) == -1);
+  }
 
   std::printf("PINNED_TAB_POLICY_TEST_OK\n");
   return 0;

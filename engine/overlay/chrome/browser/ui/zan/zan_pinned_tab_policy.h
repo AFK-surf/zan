@@ -176,28 +176,44 @@ struct PinnedUnloadCandidate {
   bool is_pinned = false;
   bool is_discarded = false;
   bool same_split_as_target = false;
+  bool is_collapsed = false;
+  bool outside_focused_group = false;
 };
 
 // Picks the next tab to activate before discarding `target_index` (or when
 // blurring away from an already-unloaded pinned tab).
 // Priority:
-//   1. Non-discarded unpinned tab in the active Space (nearest after target,
+//   1. `preferred_index` (the 1-step previous tab) when it is live and valid in
+//      the active Space, matching Arc's return-to-previous behavior on unload.
+//   2. Non-discarded unpinned tab in the active Space (nearest after target,
 //      else nearest before target), excluding same-split partners.
-//   2. Non-discarded pinned tab (other than target) in the active Space
+//   3. Non-discarded pinned tab (other than target) in the active Space
 //      (nearest after target, else nearest before target), excluding same-split partners.
-//   3. -1 if no live non-discarded tab exists in the active Space.
+//   4. -1 if no live non-discarded tab exists in the active Space.
 constexpr int SelectNextTabAfterPinnedUnload(
     std::span<const PinnedUnloadCandidate> candidates,
-    int target_index) noexcept {
+    int target_index,
+    int preferred_index = -1) noexcept {
+  auto is_valid = [&](const PinnedUnloadCandidate& c) {
+    return c.index >= 0 && c.index != target_index && !c.is_placeholder &&
+           !c.is_being_destroyed && c.in_active_space && !c.is_discarded &&
+           !c.same_split_as_target && !c.is_collapsed &&
+           !c.outside_focused_group;
+  };
+  if (preferred_index >= 0 && preferred_index != target_index) {
+    for (const PinnedUnloadCandidate& c : candidates) {
+      if (c.index == preferred_index && is_valid(c)) {
+        return c.index;
+      }
+    }
+  }
   auto pick = [&](bool want_pinned) -> int {
     int best_after = -1;
     int best_after_dist = std::numeric_limits<int>::max();
     int best_before = -1;
     int best_before_dist = std::numeric_limits<int>::max();
     for (const PinnedUnloadCandidate& c : candidates) {
-      if (c.index < 0 || c.index == target_index || c.is_placeholder ||
-          c.is_being_destroyed || !c.in_active_space || c.is_discarded ||
-          c.same_split_as_target || c.is_pinned != want_pinned) {
+      if (!is_valid(c) || c.is_pinned != want_pinned) {
         continue;
       }
       if (c.index > target_index) {
