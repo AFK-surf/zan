@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // Manual Windows Chromium engine host release driver on company GCP (afk-internal).
-// Uses ambient gcloud / WIF authentication (zero hardcoded personal accounts), builds
+// Uses local human gcloud auth login (no WIF / zero hardcoded personal accounts), builds
 // incrementally on a throwaway Spot VM from the warm Linux-cross-Win snapshot, verifies
 // the artifact, optionally builds a gated .zdelta and uploads to R2, and destroys all
 // temporary GCP resources with a post-cleanup audit.

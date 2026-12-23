@@ -18,7 +18,7 @@ Because the host and UI shell communicate across a versioned C ABI (`ZAN_INVAR_A
 | Windows default and fallback | `zan_invar_shell.dll` | Local D3D11 rendering |
 | Windows opt-in | `zan_remote.dll` | `zan_invar_gpu.dll` (D3D11) |
 
-The split paths encode UI frames in the browser and replay them in Chromium's GPU process. Windows split replay requires `--zan-win-remote-gpu`, both DLLs and a usable adapter. With device reports, v2 supports shaders and layers. Keep the Windows view fallback until the [ADR-012](decisions.md#adr-012--windows-split-remote-ui-host--d3d11-gpu-replay) exit criteria and owner review are complete.
+The split paths encode UI frames in the browser and replay them in Chromium's GPU process. Windows split replay requires `--zan-win-remote-gpu`, both DLLs and a usable adapter. With device reports, v2 negotiates shaders, layers, mesh, and 3D pipelines (still off by default). Keep the Windows view fallback until the [ADR-012](decisions.md#adr-012--windows-split-remote-ui-host--d3d11-gpu-replay) exit criteria and owner review are complete.
 
 ```mermaid
 flowchart LR

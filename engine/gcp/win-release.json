@@ -1,5 +1,5 @@
 {
-  "_doc": "Company GCP (afk-internal) Linux-cross-Win warm snapshot config for manual Windows engine host releases (engine-release-win.yml).",
+  "_doc": "Company GCP (afk-internal) Linux-cross-Win warm snapshot config for manual Windows engine host releases (engine/scripts/gcp-win-release.mjs via scripts/release/release-cut.mjs).",
   "project": "afk-internal",
   "region": "us-central1",
   "zone": "us-central1-c",

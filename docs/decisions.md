@@ -15,7 +15,7 @@ Accepted architecture (ADR) and product (PDR) decisions. Read this before changi
 | ADR-009 | Arch | Release safety gates: Chromium Stable promotion, changelog drift & ZAN_ENGINE_FREEZE | Accepted | 2026-12-20 | #906, #907 |
 | ADR-010 | Arch | Side-by-side Windows machine updates | Superseded by ADR-011 | 2026-12-20 | `updater/pion/src/machine_layout.pion` |
 | ADR-011 | Arch | Fixed `Application\chrome.exe` path for Windows machine installs | Accepted | 2026-12-21 | `updater/pion/src/setup_engine.pion`, `updater/pion/src/machine_layout.pion` |
-| ADR-012 | Arch | Windows split remote UI host + D3D11 GPU replay (`zan_remote.dll` + `zan_invar_gpu.dll`) | Proposed | 2026-12-21 | #1030, #1035, #1036, #1051, #1056, #1059, #1060, #1097, #1111 |
+| ADR-012 | Arch | Windows split remote UI host + D3D11 GPU replay (`zan_remote.dll` + `zan_invar_gpu.dll`) | Proposed | 2026-12-21 | #1030, #1035, #1036, #1051, #1056, #1059, #1060, #1097, #1111, #1130 |
 | ADR-013 | Arch | macOS GPU replay reports back to the UI host, and grants 3D pipelines | Proposed | 2026-12-20 | `engine/overlay/gpu/ipc/service/zan/zan_gpu_api.h`, `engine/patches/0012-mac-gpu.patch` |
 | PDR-001 | Product | Headerless Arc-style Peek card + floating right 3-disc rail | Accepted | 2026-12-16 | #620 |
 | PDR-002 | Product | Sidebar: Expanded/Hidden only; no icon rail, no right Web App sidebar | Superseded in part by PDR-008 | 2026-12-16 | #580, #576 |
@@ -124,9 +124,9 @@ Rules:
 
 ## ADR-012 — Windows split remote UI host + D3D11 GPU replay
 
-- **Status**: Proposed · **Date**: 2026-12-21 · **Ref**: #1030, #1035, #1036, #1051, #1056, #1059, #1060, #1097, #1111, `AFK-surf/invar#2276`
+- **Status**: Proposed · **Date**: 2026-12-21 · **Ref**: #1030, #1035, #1036, #1051, #1056, #1059, #1060, #1097, #1111, #1130, `AFK-surf/invar#2276`
 - **Decision**: Extend ADR-002 to Windows in phases. Phase A pinned Invar. B1 built the split DLLs and B2a added shared wire checks, submission tracking and Windows recovery policy.
-- **Phase B2b merged** (#1056, #1059, #1060). The GPU service replays D3D11 frames from `zan_invar_gpu.dll`. The browser runs `zan_remote.dll` through `RemoteHostWin`, with windowless input and shared textures. The 0.5.19 host update (#1097) pinned both platforms. The subsequent Windows v2 change (#1111) negotiates `IV_CAP_SHADER | IV_CAP_LAYER` with device reports and retains v1 compatibility. Check the host receipt before assuming a release includes that change.
+- **Phase B2b merged** (#1056, #1059, #1060). The GPU service replays D3D11 frames from `zan_invar_gpu.dll`. The browser runs `zan_remote.dll` through `RemoteHostWin`, with windowless input and shared textures. The 0.5.19 host update (#1097) pinned both platforms. The subsequent Windows v2 change (#1111) negotiated `IV_CAP_SHADER | IV_CAP_LAYER` with device reports and retained v1 compatibility; #1130 is UI-DLL only (no host rebuild) and extended `--zan-win-remote-gpu` negotiation to `IV_CAP_SHADER | IV_CAP_LAYER | IV_CAP_MESH | IV_CAP_GPU3D` (still off by default), taking effect on any host whose receipt includes #1111.
 - **Rollout**: Windows requires `--zan-win-remote-gpu`, both DLLs and a compatible GPU. The default remains `zan_invar_shell.dll`. The host uses `WinRemoteWinPolicy` for adapter checks and device recovery. Three losses in 60 seconds trip fallback. Resetting the loss budget requires 30 consecutive successful presentations and 30 seconds since the last loss.
 - **Verification**: `ui/scripts/remote_win_gpu_test.cpp` covers WARP replay, device loss, COM lifetimes and cross-device shared textures (optional hardware mode). The DLL test alone cannot establish real Chromium coverage.
 - **Phase C awaits owner approval**. Keep ADR-007 and `zan_invar_view_win.cc` for software rendering and fallback. Retirement requires 10/10 real-host runs each on hardware, WARP and adapter LUID mismatch, and a decision superseding ADR-007.
@@ -136,7 +136,7 @@ Rules:
 - **Status**: Proposed · **Date**: 2026-12-20 · **Ref**: `engine/overlay/gpu/ipc/service/zan/zan_gpu_api.h` (`ZanGpuApi2`), `engine/overlay/chrome/browser/ui/zan/zan_remote_api.h` (`ZAN_REMOTE_DEVICE_REPORTS`), `engine/patches/0012-mac-gpu.patch`
 - **Decision**: The GPU-process replay library exports `zan_gpu_v2`: Invar wire v2 with shader, layer, mesh and 3D capabilities (pion-native `gpu` as the 3D backend), plus `take_report`. Each submission's `Done` carries that device report back over Mojo to `libzan_remote.dylib` (`report`), which is how the UI learns what the device supports and that a 3D resource failed. A host that does not pass `ZAN_REMOTE_DEVICE_REPORTS` gets the old wire and capabilities; `zan_gpu_v1` stays.
 - **Why**: Invar's remote host only turns 3D on after the device says it can; without the report channel `ui/gpu3d` never works in the split host (ADR-002).
-- **Consequences**: Shader sources are compiled at run time in the GPU process: MSL must pass `newLibraryWithSource`, which is stricter than offline `xcrun metal`. Windows has an HLSL onboarding shader (`ui/packages/zan_shell/src/onboarding_cat.hlsl`). Its split replay path currently grants only shader and layer support under ADR-012.
+- **Consequences**: Shader sources are compiled at run time in the GPU process: MSL must pass `newLibraryWithSource`, which is stricter than offline `xcrun metal`. Windows has an HLSL onboarding shader (`ui/packages/zan_shell/src/onboarding_cat.hlsl`). Under ADR-012 (#1130), its split replay path now negotiates shader, layer, mesh, and 3D capabilities (off by default behind `--zan-win-remote-gpu`; needs a host receipt that includes #1111).
 
 ## PDR-001 — Headerless Arc-style Peek card + floating right 3-disc rail
 
