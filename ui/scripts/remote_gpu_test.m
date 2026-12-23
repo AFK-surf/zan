@@ -43,6 +43,15 @@ int main(int argc, char **argv) {
     ZanLease previous = {};
     ZanLease k;
     while (fread(&k, sizeof(k), 1, stdin)) @autoreleasepool {
+      if (gpu && previous.epoch != k.epoch) {
+        if (target && !api->unbind(gpu, previous))
+          fail_frame("unbind failed", device, previous, 0, 0, 0, nil);
+        target = nil;
+        if (!api->destroy(gpu))
+          fail_frame("destroy failed", device, previous, 0, 0, 0, nil);
+        gpu = NULL;
+        previous = (ZanLease){};
+      }
       if (!gpu) {
         gpu = api->create((__bridge void *)device, (__bridge void *)queue, k.epoch);
         if (!gpu) fail_frame("create failed", device, k, 0, 0, 0, nil);
@@ -50,7 +59,7 @@ int main(int argc, char **argv) {
       uint32_t w, h, n;
       assert(fread(&w, sizeof(w), 1, stdin) && fread(&h, sizeof(h), 1, stdin));
       assert(w && h && w <= 4096 && h <= 4096);
-      if (previous.generation != k.generation) {
+      if (!target || previous.generation != k.generation) {
         if (target && !api->unbind(gpu, previous))
           fail_frame("unbind failed", device, previous, w, h, 0, nil);
         MTLTextureDescriptor *desc = [MTLTextureDescriptor
