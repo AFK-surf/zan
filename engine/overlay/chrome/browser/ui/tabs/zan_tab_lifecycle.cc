@@ -249,12 +249,6 @@ std::optional<int> TabLifecycle::AfterClosing(const TabStripModel& strip,
         return owner_idx;
       }
     }
-    if (previous_tab_) {
-      const int prev_idx = IndexOfTabHandle(strip, *previous_tab_);
-      if (is_eligible(prev_idx, allow_external_discarded)) {
-        return prev_idx;
-      }
-    }
     for (int i = index - 1; i >= 0; --i) {
       if (is_eligible(i, allow_external_discarded)) {
         return i;

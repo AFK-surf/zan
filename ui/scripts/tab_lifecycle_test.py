@@ -277,13 +277,17 @@ void CheckBackgroundCreationDoesNotCountAsAVisit() {
   strip.active = 2;
   c.last = 30;
   policy.OnChange({}, {&a, &c});
-  assert(policy.AfterClosing(strip, 2) == 0);
+  // PreviousTabIndex (used by pinned unload fallback) ignores background creation.
+  assert(policy.PreviousTabIndex(strip) == 0);
+  // Closing an unrelated active tab picks the adjacent UP neighbor (b), not a.
+  assert(policy.AfterClosing(strip, 2) == 1);
 
-  // B can become most recent, but only after it actually gets the foreground.
+  // B becomes PreviousTabIndex only after it actually gets the foreground.
   strip.active = 1;
   policy.OnChange({}, {&c, &b});
   strip.active = 2;
   policy.OnChange({}, {&b, &c});
+  assert(policy.PreviousTabIndex(strip) == 1);
   assert(policy.AfterClosing(strip, 2) == 1);
 }
 
@@ -360,32 +364,33 @@ int main() {
   a.active = 2;
   policy.OnChange({}, {&other, &child});
   assert(zan::TabLifecycle::BackWithoutHistory(&child.wc,false) == false);
-  assert(policy.AfterClosing(a,2) == 3);  // MRU on the right shifts down.
+  assert(policy.AfterClosing(a,2) == 1);  // adjacent UP (parent), not previous tab (other).
   other.wc.space = "Home";
-  // Establish the visit order used below through actual selection changes.
-  a.active = 1; policy.OnChange({}, {&child, &parent});
-  a.active = 0; policy.OnChange({}, {&parent, &pinned});
-  a.active = 2; policy.OnChange({}, {&pinned, &child});
-  assert(policy.AfterClosing(a,2) == 0);
+  // Establish visit history for PreviousTabIndex while verifying spatial UP/DOWN eligibility.
+  a.active = 0; policy.OnChange({}, {&child, &pinned});
+  a.active = 1; policy.OnChange({}, {&pinned, &parent});
+  assert(policy.PreviousTabIndex(a) == 0);
+  assert(policy.AfterClosing(a,1) == 0);  // adjacent UP (pinned).
   pinned.wc.nav.pending = true;
-  assert(policy.AfterClosing(a,2) == 1);
+  assert(policy.AfterClosing(a,1) == 1);  // skips unloaded pinned -> DOWN to child (2->1).
   pinned.wc.nav.pending = false;
   pinned.wc.discarded = true;
   pinned.wc.reason = mojom::LifecycleUnitDiscardReason::EXTERNAL;
-  assert(policy.AfterClosing(a,2) == 1);
+  assert(policy.AfterClosing(a,1) == 1);  // skips externally discarded pinned -> DOWN to child.
   pinned.wc.reason = mojom::LifecycleUnitDiscardReason::PROACTIVE;
-  assert(policy.AfterClosing(a,2) == 0);
-  content::WebContents* batch[] = {&pinned.wc, &child.wc};
+  assert(policy.AfterClosing(a,1) == 0);  // proactively discarded pinned stays eligible.
+  content::WebContents* batch[] = {&pinned.wc, &parent.wc};
   {
     auto exclude = policy.ClosingBatch(batch);
-    assert(policy.AfterClosing(a,2) == 1);
+    assert(policy.AfterClosing(a,1) == 1);
   }
-  assert(policy.AfterClosing(a,2) == 0);
-  // Moving a tab out and back loses its visit history in this strip.
-  a.tabs.erase(a.tabs.begin()); a.active = 1;
-  policy.OnChange({{{&pinned}}}, {&child, &child});
+  assert(policy.AfterClosing(a,1) == 0);
+  // Moving a tab out and back loses its PreviousTabIndex in this strip.
+  a.tabs.erase(a.tabs.begin()); a.active = 0;
+  policy.OnChange({{{&pinned}}}, {&parent, &parent});
+  assert(policy.PreviousTabIndex(a) == TabStripModel::kNoTab);
   a.tabs.insert(a.tabs.begin(), &pinned); a.active = 2;
-  policy.OnChange({}, {&child, &child});
+  policy.OnChange({}, {&parent, &child});
   pinned.last = 1000;
   assert(policy.AfterClosing(a,2) == 1);
   parent.collapsed = true; pinned.wc.destroyed = true;
@@ -397,8 +402,9 @@ int main() {
   assert(zan::TabLifecycle::BackWithoutHistory(&child.wc,false) == false);
   a.tabs={&child}; a.active=0; assert(!policy.AfterClosing(a,0));
 
-  // Arc 1.178.2 parity suite: sibling chains, 1-step previous tab, spatial
-  // UP->DOWN continuous close fallback, and background removal of previous tab.
+  // Tab close parity suite: sibling chains, parent owner, adjacent UP->DOWN
+  // close fallback (no multi-row jump to previous_tab_), and PreviousTabIndex
+  // retention for pinned unload fallback.
   {
     auto close_active = [](TabStripModel& s) -> tabs::TabInterface* {
       auto& pol = s.zan_lifecycle();
@@ -455,7 +461,8 @@ int main() {
     assert(close_active(s8c) == &k1);
     assert(close_active(s8c) == &a1);
 
-    // Case 8b: leaving sibling group to T5 and returning clears group -> close C2 returns to T5.
+    // Case 8b: leaving sibling group to T5 and returning clears group -> close C2
+    // falls back spatially UP to C1 (not sibling C3, and not jumping back to T5).
     TabStripModel s8b;
     tabs::TabInterface b1{&s8b.browser}, b5{&s8b.browser}, m1{&s8b.browser},
         m2{&s8b.browser}, m3{&s8b.browser};
@@ -469,9 +476,9 @@ int main() {
     activate(s8b, &m2);
     activate(s8b, &b5);
     activate(s8b, &m2);
-    assert(close_active(s8b) == &b5);
+    assert(close_active(s8b) == &m1);
 
-    // Case 10: 4->1->5->2->3 then close x4 -> 3->2->1->4->5 (1-step prev, then spatial UP->DOWN).
+    // Case 10: 4->1->5->2->3 then close x4 -> 3->2->1->4->5 (spatial UP->DOWN).
     TabStripModel s10;
     tabs::TabInterface u1{&s10.browser}, u2{&s10.browser}, u3{&s10.browser},
         u4{&s10.browser}, u5{&s10.browser};
@@ -488,7 +495,7 @@ int main() {
     assert(close_active(s10) == &u4);
     assert(close_active(s10) == &u5);
 
-    // Case 10c: 5->2->1->4->3 then close x2 -> 3->4->2 (UP neighbor 2, not deep MRU 1/5).
+    // Case 10c: 5->2->1->4->3 then close x4 -> 3->2->1->4->5 (adjacent UP, not prev 4).
     TabStripModel s10c;
     tabs::TabInterface v1{&s10c.browser}, v2{&s10c.browser}, v3{&s10c.browser},
         v4{&s10c.browser}, v5{&s10c.browser};
@@ -498,8 +505,45 @@ int main() {
     activate(s10c, &v1);
     activate(s10c, &v4);
     activate(s10c, &v3);
-    assert(close_active(s10c) == &v4);
+    assert(s10c.zan_lifecycle().PreviousTabIndex(s10c) == 3);  // v4
     assert(close_active(s10c) == &v2);
+    assert(close_active(s10c) == &v1);
+    assert(close_active(s10c) == &v4);
+    assert(close_active(s10c) == &v5);
+
+    // Regression: 8 Today tabs, jump 1 -> 8 and close 8 -> lands on adjacent UP (7),
+    // continuous close walks up (7 -> 6 -> 5), and closing top row (1) lands on 2.
+    TabStripModel s8;
+    tabs::TabInterface r1{&s8.browser}, r2{&s8.browser}, r3{&s8.browser},
+        r4{&s8.browser}, r5{&s8.browser}, r6{&s8.browser}, r7{&s8.browser},
+        r8{&s8.browser};
+    s8.tabs = {&r1, &r2, &r3, &r4, &r5, &r6, &r7, &r8};
+    s8.active = 0;  // r1
+    activate(s8, &r8);
+    assert(s8.zan_lifecycle().PreviousTabIndex(s8) == 0);  // r1 still tracked for pinned unload
+    assert(close_active(s8) == &r7);
+    assert(close_active(s8) == &r6);
+    assert(close_active(s8) == &r5);
+    activate(s8, &r1);
+    assert(close_active(s8) == &r2);
+
+    // Regression: foreground child opened from parent without switching away still
+    // returns to parent (owner_) even when another tab sits immediately above it.
+    TabStripModel sowner;
+    tabs::TabInterface op{&sowner.browser}, op2{&sowner.browser},
+        o1{&sowner.browser}, o2{&sowner.browser}, oc{&sowner.browser};
+    op.pinned = true;
+    op2.pinned = true;
+    sowner.tabs = {&op, &op2, &o1, &o2};
+    sowner.active = 0;
+    {
+      const int pos = sowner.zan_lifecycle().OpenRelated(sowner, &op.wc, &oc, true);
+      assert(pos == 2);  // first non-pinned slot, separated from op by op2
+      sowner.tabs.insert(sowner.tabs.begin() + pos, &oc);
+      sowner.active = pos;
+      sowner.zan_lifecycle().OnChange({}, {&op, &oc});
+    }
+    assert(close_active(sowner) == &op);
 
     // Background close of previous tab: 1->5->3->2, close bg 3, close active 2 -> UP neighbor 1.
     TabStripModel sbg;
