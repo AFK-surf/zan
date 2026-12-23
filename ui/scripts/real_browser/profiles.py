@@ -595,7 +595,11 @@ def launch(exe, profile, lib, extension=None, *, search_base=None, profile_id=No
             if sys.platform == "darwin":
                 desktop = DesktopInput(proc.pid)
             else:
-                desktop = DesktopInput(proc.pid, allow_remote=_WIN_REMOTE_MODE != "disable")
+                desktop = DesktopInput(
+                    proc.pid,
+                    allow_remote=_WIN_REMOTE_MODE != "disable",
+                    require_remote=_WIN_REMOTE_MODE == "enable",
+                )
             t_desktop = time.monotonic()
             browser = Browser(proc, profile, ws, desktop, title)
             browser.cdp("Target.setDiscoverTargets", discover=True)
@@ -606,7 +610,21 @@ def launch(exe, profile, lib, extension=None, *, search_base=None, profile_id=No
             t_ver = time.monotonic()
             # A saved top toolbar replaces the sidebar address button.
             startup_control = "Create New" if profile_id else "Address Bar"
-            browser.control(startup_control, control_type="Button")
+            try:
+                browser.control(startup_control, control_type="Button")
+            except RuntimeError as exc:
+                if (sys.platform == "win32" and _WIN_REMOTE_MODE == "enable"
+                        and not browser.desktop.has_remote_root()
+                        and "Timed out waiting for" in str(exc)):
+                    raise RuntimeError(
+                        "Remote GPU UI host did not expose any ZanRemoteInputViewWin UIA root "
+                        f"under --win-remote-mode enable ({exc})"
+                    ) from exc
+                raise
+            if sys.platform == "win32" and _WIN_REMOTE_MODE == "enable" and not browser.desktop.has_remote_root():
+                raise RuntimeError(
+                    "Remote GPU UI host did not expose any ZanRemoteInputViewWin UIA root under --win-remote-mode enable"
+                )
             t_ctrl = time.monotonic()
             # Ensure the newly launched window owns foreground focus before
             # foreground-scoped sidebar interactions (AXFrontmost / GetForegroundWindow).
@@ -1250,6 +1268,20 @@ def run_ci_suites(browser, override, trace_lib=None):
         print(f"[timing] suites_total ms={(time.monotonic() - t_total) * 1000:.0f}", flush=True)
 
 
+_WIN_REMOTE_DLLS = ("zan_invar_shell.dll", "zan_remote.dll", "zan_invar_gpu.dll")
+
+
+def verify_win_remote_dlls(exe):
+    missing = [name for name in _WIN_REMOTE_DLLS if not exe.with_name(name).is_file()]
+    if missing:
+        raise RuntimeError(
+            f"Missing required Windows remote GPU UI DLL(s) beside {exe}: {', '.join(missing)}"
+        )
+    digests = {name: hashlib.sha256(exe.with_name(name).read_bytes()).hexdigest() for name in _WIN_REMOTE_DLLS}
+    print("Windows Remote GPU DLLs", " ".join(f"{name}={digests[name]}" for name in _WIN_REMOTE_DLLS), flush=True)
+    return digests
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=not TRACE.enabled)
     parser.add_argument("--suite", choices=("profiles", "sidebar", "layout", "ci"),
@@ -1298,6 +1330,8 @@ def main():
     print("Real Chromium", manifest["chromiumVersion"], version, exe,
           "UI SHA256", hashlib.sha256(binary).hexdigest(),
           flush=True)
+    if sys.platform == "win32" and _WIN_REMOTE_MODE == "enable":
+        verify_win_remote_dlls(exe)
     t_stage = time.monotonic()
     with mac_candidate.candidate(exe, lib) as (browser, override):
         print(f"[timing] stage_candidate ms={(time.monotonic() - t_stage) * 1000:.0f}", flush=True)

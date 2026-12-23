@@ -99,15 +99,31 @@ def _wrap_hwnd(h):
 
 REMOTE_SURFACE_CLASS = "ZanRemoteInputViewWin"
 REMOTE_MISS_BACKOFF_S = 0.5
+GW_OWNER = 4
+
+
+def _has_window_owner(hwnd):
+    get_window = getattr(win32gui, "GetWindow", None)
+    if get_window is None:
+        return False
+    try:
+        return bool(get_window(hwnd, GW_OWNER))
+    except Exception as error:
+        if _is_invalid_window_handle(error):
+            return True
+        raise
 
 
 class DesktopInput:
-    def __init__(self, pid, *, allow_remote=True, clock=time.monotonic):
+    def __init__(self, pid, *, allow_remote=True, require_remote=False, clock=time.monotonic):
+        if require_remote and not allow_remote:
+            raise ValueError("require_remote cannot be combined with allow_remote=False")
         self.pid = pid
         self.desktop = Desktop(backend="uia")
         self._user32 = windll.user32
         self._last_click = None
         self._allow_remote = allow_remote
+        self._require_remote = require_remote
         self._clock = clock
         self._remote_seen = set()
         self._remote_miss_until = {}
@@ -164,6 +180,11 @@ class DesktopInput:
                 if not _is_invalid_window_handle(error):
                     raise
             if handles:
+                if getattr(self, "_require_remote", False) and not _has_window_owner(top_hwnd):
+                    raise RuntimeError(
+                        f"Silent fallback to legacy local Invar host detected "
+                        f"(top_hwnd={top_hwnd:#x}, child_hwnd={handles[0]:#x}) under --win-remote-mode enable"
+                    )
                 miss_until.pop(top_hwnd, None)
                 remote_seen.discard(top_hwnd)
                 for handle in handles:
@@ -202,6 +223,9 @@ class DesktopInput:
             for surface in surfaces:
                 entries.append((top_hwnd, surface))
         return entries
+
+    def has_remote_root(self) -> bool:
+        return bool(getattr(self, "_remote_seen", None))
 
     def roots(self):
         return [root for _, root in self._root_entries()]

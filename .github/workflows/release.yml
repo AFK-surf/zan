@@ -26,6 +26,10 @@ on:
         description: "Require Authenticode-signed Windows artifacts even when not publishing (a publishing run always requires them)"
         type: boolean
         default: false
+      win_remote_enable:
+        description: "Explicitly verify Windows Remote GPU UI opt-in lane (--win-remote-mode enable) on the candidate host"
+        type: boolean
+        default: false
       allow_size_growth:
         description: 'Let named artifacts exceed the size gate: "<platform>/<role>[,...]: <reason>" (e.g. "win32-x64/installer: Chromium 161 adds X")'
         type: string
@@ -866,6 +870,7 @@ jobs:
       digest: ${{ needs.windows-x64.outputs.digest }}
       version: ${{ needs.resolve-version.outputs.version }}
       signed_windows: ${{ needs.windows-x64.outputs.signed == '1' }}
+      win_remote_enable: ${{ inputs.win_remote_enable == true }}
 
   publish-release:
     name: Tag & Publish R2 Incremental Feed
