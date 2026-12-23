@@ -591,17 +591,53 @@ void TestCloseTabUndoAndRedo() {
         "new Push clears redo stack");
 
   // Recording guard checks.
-  Check(zan::ShouldRecordClosedTabUndo(false, true, false, false, false),
+  Check(zan::ShouldRecordClosedTabUndo({
+            .is_placeholder = false,
+            .is_deleted_reason = true,
+            .is_closing_all = false,
+            .is_suppressed = false,
+            .is_pending_archive = false,
+        }),
         "normal user tab close is recorded");
-  Check(!zan::ShouldRecordClosedTabUndo(true, true, false, false, false),
+  Check(!zan::ShouldRecordClosedTabUndo({
+            .is_placeholder = true,
+            .is_deleted_reason = true,
+            .is_closing_all = false,
+            .is_suppressed = false,
+            .is_pending_archive = false,
+        }),
         "placeholder tab is not recorded");
-  Check(!zan::ShouldRecordClosedTabUndo(false, false, false, false, false),
+  Check(!zan::ShouldRecordClosedTabUndo({
+            .is_placeholder = false,
+            .is_deleted_reason = false,
+            .is_closing_all = false,
+            .is_suppressed = false,
+            .is_pending_archive = false,
+        }),
         "non-deleted removal (tear-off/move) is not recorded");
-  Check(!zan::ShouldRecordClosedTabUndo(false, true, true, false, false),
+  Check(!zan::ShouldRecordClosedTabUndo({
+            .is_placeholder = false,
+            .is_deleted_reason = true,
+            .is_closing_all = true,
+            .is_suppressed = false,
+            .is_pending_archive = false,
+        }),
         "closing_all window close is not recorded");
-  Check(!zan::ShouldRecordClosedTabUndo(false, true, false, true, false),
+  Check(!zan::ShouldRecordClosedTabUndo({
+            .is_placeholder = false,
+            .is_deleted_reason = true,
+            .is_closing_all = false,
+            .is_suppressed = true,
+            .is_pending_archive = false,
+        }),
         "suppressed close (e.g. Delete Space) is not recorded");
-  Check(!zan::ShouldRecordClosedTabUndo(false, true, false, false, true),
+  Check(!zan::ShouldRecordClosedTabUndo({
+            .is_placeholder = false,
+            .is_deleted_reason = true,
+            .is_closing_all = false,
+            .is_suppressed = false,
+            .is_pending_archive = true,
+        }),
         "pending archive / clearToday is not recorded");
 
   // Batch close reverse-order anchor restoration: [A(1), B(2), C(3), D(4)]

@@ -8197,9 +8197,13 @@ void ZanInvarSidebar::RecordRemovedTabsForUndo(
     zan::ClosedTabRecord rec = std::move(snap_it->second);
     pending_close_undo_by_tid_.erase(snap_it);
     const bool is_deleted = removed.remove_reason == TabRemovedReason::kDeleted;
-    if (!zan::ShouldRecordClosedTabUndo(
-            is_deleted, closing_all, IsEmptyPlaceholderTab(removed.contents),
-            suppress_close_tab_undo_depth_ > 0, was_pending_archive)) {
+    if (!zan::ShouldRecordClosedTabUndo({
+            .is_placeholder = IsEmptyPlaceholderTab(removed.contents),
+            .is_deleted_reason = is_deleted,
+            .is_closing_all = closing_all,
+            .is_suppressed = suppress_close_tab_undo_depth_ > 0,
+            .is_pending_archive = was_pending_archive,
+        })) {
       continue;
     }
     if (removed.session_id.has_value() && removed.session_id->is_valid()) {
