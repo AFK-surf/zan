@@ -1947,6 +1947,16 @@ struct ZanInvarLoader {
         + cloak_cls_block
         + r"""
 static int g_sync_native_bounds_calls = 0;
+struct WinNativeSurfaceHandle {
+  uintptr_t bits = 0;
+  static WinNativeSurfaceHandle FromRaw(void* raw) {
+    return {reinterpret_cast<uintptr_t>(raw)};
+  }
+  bool is_remote() const {
+    return (bits & (uintptr_t{0xFFFFFFFFu} << 32)) == (uintptr_t{0x5A414E52u} << 32) &&
+           (bits & 0xFFFFFFFFu) != 0u;
+  }
+};
 void FocusInvarNativeViewPlatform(views::NativeViewHost*, void* nv) {
   ++g_focus_native_calls;
   g_last_focused_nv = nv;

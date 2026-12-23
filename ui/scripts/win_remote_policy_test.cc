@@ -963,6 +963,38 @@ int TestWinRemotePrewarmAndLocalLibOverrideMatrix() {
   return 0;
 }
 
+int TestWinRemoteEncodeRetryState() {
+  using namespace zan;
+  WinRemoteEncodeRetryState retry;
+  CHECK(retry.consecutive_failures == 0);
+  CHECK(retry.DelayRemainingMs(1000) == 0);
+
+  const int expected_delays[] = {16, 32, 64, 128, 200, 200, 200};
+  int64_t now = 1000;
+  for (int i = 0; i < 7; ++i) {
+    const int d = retry.RecordFailure(now);
+    CHECK(d == expected_delays[i]);
+    CHECK(retry.consecutive_failures == static_cast<uint32_t>(i + 1));
+    CHECK(retry.DelayRemainingMs(now) == d);
+    CHECK(retry.DelayRemainingMs(now + d - 1) == 1);
+    CHECK(retry.DelayRemainingMs(now + d) == 0);
+    now += d;
+  }
+
+  // 8th consecutive preserved-device failure trips the circuit breaker (returns 0).
+  CHECK(retry.RecordFailure(now) == 0);
+  CHECK(retry.consecutive_failures ==
+        WinRemoteEncodeRetryState::kMaxConsecutiveFailures);
+  CHECK(retry.DelayRemainingMs(now) == 0);
+
+  // Successful present resets the full retry budget.
+  retry.Reset();
+  CHECK(retry.consecutive_failures == 0);
+  CHECK(retry.DelayRemainingMs(now) == 0);
+  CHECK(retry.RecordFailure(now) == WinRemoteEncodeRetryState::kInitialDelayMs);
+  return 0;
+}
+
 }  // namespace
 
 int main() {
@@ -973,6 +1005,8 @@ int main() {
   if (TestWinRemotePolicy() != 0)
     return 1;
   if (TestWinRemotePrewarmAndLocalLibOverrideMatrix() != 0)
+    return 1;
+  if (TestWinRemoteEncodeRetryState() != 0)
     return 1;
   std::printf("win_remote_policy_test: OK (%d checks passed)\n", g_checks);
   return 0;
