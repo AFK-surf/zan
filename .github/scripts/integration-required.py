@@ -13,7 +13,7 @@ import json
 import os
 import sys
 
-OUTPUTS = ("updater", "updater_win", "updater_win_sfx", "installer", "ui", "ui_win_pr", "browser", "leak_long", "patch_cold")
+OUTPUTS = ("updater", "updater_win", "updater_win_sfx", "installer", "ui_mac", "ui_offline", "ui_win", "ui_win_pr", "browser", "leak_long", "patch_cold")
 
 # One definition for both --spec and the gate. Ready and draft PRs use the same updater checks.
 def job(name, output, *excluded, pr_output=None, only_aliases=()):
@@ -46,9 +46,9 @@ JOBS = {
     "updater-win": job("updater-win", "updater_win"),
     "updater-win-sfx": job("updater-win-sfx", "updater_win_sfx", "pull_request", "schedule"),
     "win-installer-smoke": job("win-installer-smoke", "installer", "pull_request"),
-    "native-ui": job("native-ui", "ui", "pull_request", only_aliases=("browser-mac",)),
-    "native-ui-offline": job("native-ui-offline", "ui"),
-    "native-ui-win": job("native-ui-win", "ui", pr_output="ui_win_pr", only_aliases=("browser-win",)),
+    "native-ui": job("native-ui", "ui_mac", "pull_request", only_aliases=("browser-mac",)),
+    "native-ui-offline": job("native-ui-offline", "ui_offline"),
+    "native-ui-win": job("native-ui-win", "ui_win", pr_output="ui_win_pr", only_aliases=("browser-win",)),
     "browser-mac": job("browser-mac", "browser", "pull_request", "schedule"),
     "browser-win": job("browser-win", "browser", "pull_request", "schedule"),
     "patch-cold-check": job("patch-cold-check", "patch_cold"),
@@ -91,8 +91,8 @@ def judge(needs, event):
         bad(f"workflow_dispatch unknown only_job={only_job!r}")
     if event == "schedule" and any(outputs[k] for k in ("updater", "updater_win_sfx", "browser", "leak_long", "ui_win_pr")):
         bad("schedule may only select cache jobs")
-    if outputs.get("ui_win_pr") and not outputs.get("ui"):
-        bad("changes: ui_win_pr=true requires ui=true")
+    if outputs.get("ui_win_pr") and not outputs.get("ui_win"):
+        bad("changes: ui_win_pr=true requires ui_win=true")
     if event == "workflow_dispatch" and not all(outputs.values()):
         bad("workflow_dispatch must select the full matrix")
     if not ok:
