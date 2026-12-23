@@ -37,6 +37,7 @@ inline constexpr int kZanCardShadowAlphaOnDark = 102;  // 0.40
 // slides over the card's top edge finds them by ID to learn where the card is.
 inline constexpr int kZanInsetTopLeftTileViewId = 0x5A414E4C;   // 'ZANL'
 inline constexpr int kZanInsetTopRightTileViewId = 0x5A414E52;  // 'ZANR'
+inline constexpr int kZanCardSideShadowViewId = 0x5A414E57;     // 'ZANW'
 // View ID of the empty-window backdrop inside MultiContentsView so
 // Route D (`ZanWindowGroup::SetHostContentVisible(false)`) can hide it
 // synchronously without depending on MultiContentsView headers.

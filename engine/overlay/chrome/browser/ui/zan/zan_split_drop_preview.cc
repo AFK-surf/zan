@@ -233,6 +233,7 @@ void ZanSplitDropPreviewController::Detach() {
   placeholder_clip_view_ = nullptr;
   corner_masks_ = nullptr;
   set_container_corners_cb_.Reset();
+  active_changed_cb_.Reset();
   host_ = nullptr;
 }
 
@@ -341,7 +342,7 @@ void ZanSplitDropPreviewController::SetTarget(
       return;
     }
     const bool freshly_attached = !layers_attached_;
-    EnsureLayersAttached();
+    if (!EnsureLayersAttached()) return;
     if (outer_clip_layer_) {
       outer_clip_layer_->SetRoundedCornerRadius(page_radii_);
     }
@@ -355,7 +356,7 @@ void ZanSplitDropPreviewController::SetTarget(
   }
 
   const bool freshly_attached = !layers_attached_;
-  EnsureLayersAttached();
+  if (!EnsureLayersAttached()) return;
   if (freshly_attached || geom_changed || cached_geom_ != geom) {
     if (outer_clip_layer_) {
       outer_clip_layer_->SetRoundedCornerRadius(page_radii_);
@@ -435,7 +436,10 @@ void ZanSplitDropPreviewController::OnViewIsDeleting(
     owns_container_layer_ = false;
     pending_teardown_ = false;
     current_target_ = SplitDropPreviewTarget::kNone;
+    cached_geom_ = SplitDropPreviewGeometry{};
+    HidePlaceholders();
     SetCornerMasksSuppressed(false);
+    NotifyActiveChanged(false);
     return;
   }
   if (observed_view == host_) {
@@ -443,19 +447,47 @@ void ZanSplitDropPreviewController::OnViewIsDeleting(
   }
 }
 
-void ZanSplitDropPreviewController::EnsureLayersAttached() {
-  if (layers_attached_ || !active_container_) {
-    return;
+void ZanSplitDropPreviewController::HidePlaceholders() {
+  if (!placeholder_clip_view_) return;
+  for (views::View* v : {left_placeholder_.get(), right_placeholder_.get()}) {
+    if (v && v->layer()) {
+      v->layer()->GetAnimator()->AbortAllAnimations();
+      v->layer()->SetOpacity(0.0f);
+    }
   }
+  if (placeholder_clip_view_->GetVisible()) placeholder_clip_view_->SetVisible(false);
+}
+
+void ZanSplitDropPreviewController::NotifyActiveChanged(bool active) {
+  if (notified_active_ == active) return;
+  notified_active_ = active;
+  if (active_changed_cb_) active_changed_cb_.Run(active);
+}
+
+bool ZanSplitDropPreviewController::EnsureLayersAttached() {
+  if (layers_attached_) return true;
+  auto fail = [&]() {
+    if (owns_container_layer_ && active_container_) {
+      active_container_->DestroyLayer();
+      owns_container_layer_ = false;
+    }
+    current_target_ = SplitDropPreviewTarget::kNone;
+    cached_geom_ = SplitDropPreviewGeometry{};
+    HidePlaceholders();
+    SetCornerMasksSuppressed(false);
+    NotifyActiveChanged(false);
+    return false;
+  };
+  if (!active_container_) return fail();
+  NotifyActiveChanged(true);
+  if (!active_container_) return fail();
   if (!active_container_->layer()) {
     active_container_->SetPaintToLayer(ui::LAYER_NOT_DRAWN);
     owns_container_layer_ = true;
   }
   ui::Layer* container_layer = active_container_->layer();
   ui::Layer* parent_layer = container_layer ? container_layer->parent() : nullptr;
-  if (!container_layer || !parent_layer) {
-    return;
-  }
+  if (!container_layer || !parent_layer) return fail();
 
   original_parent_layer_ = parent_layer;
   base_layer_origin_ = container_layer->bounds().origin();
@@ -498,28 +530,15 @@ void ZanSplitDropPreviewController::EnsureLayersAttached() {
     set_container_corners_cb_.Run(active_container_, gfx::RoundedCornersF());
   }
   SetCornerMasksSuppressed(true);
+  return true;
 }
 
 void ZanSplitDropPreviewController::TearDownLayers() {
   StopObserving();
   pending_teardown_ = false;
   weak_factory_.InvalidateWeakPtrs();
+  HidePlaceholders();
 
-  if (placeholder_clip_view_) {
-    if (left_placeholder_ && left_placeholder_->layer()) {
-      left_placeholder_->layer()->GetAnimator()->AbortAllAnimations();
-      left_placeholder_->layer()->SetOpacity(0.0f);
-    }
-    if (right_placeholder_ && right_placeholder_->layer()) {
-      right_placeholder_->layer()->GetAnimator()->AbortAllAnimations();
-      right_placeholder_->layer()->SetOpacity(0.0f);
-    }
-    if (placeholder_clip_view_->GetVisible()) {
-      placeholder_clip_view_->SetVisible(false);
-    }
-  }
-
-  const bool was_attached = layers_attached_;
   if (layers_attached_) {
     if (slide_clip_layer_) {
       slide_clip_layer_->GetAnimator()->AbortAllAnimations();
@@ -556,6 +575,7 @@ void ZanSplitDropPreviewController::TearDownLayers() {
 
   cached_geom_ = SplitDropPreviewGeometry{};
   SetCornerMasksSuppressed(false);
+  NotifyActiveChanged(false);
 }
 
 void ZanSplitDropPreviewController::SyncPlaceholderGeometry(

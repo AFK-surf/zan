@@ -81,7 +81,6 @@ source_set("zan_win_policies") {
 
 source_set("zan_hooks") {
   public = [
-    "zan_compact_header_policy.h",
     "zan_content_window_drag_policy.h",
     "zan_delete_space_policy.h",
     "zan_empty_tab_policy.h",
@@ -172,6 +171,7 @@ source_set("zan_sidebar_resize") {
 
 source_set("zan_inset_corners") {
   public = [
+    "zan_compact_header_policy.h",
     "zan_frame_theme_policy.h",
     "zan_frame_theme_view.h",
     "zan_inset_corner_masks.h",
@@ -185,6 +185,10 @@ source_set("zan_inset_corners") {
     "zan_inset_corner_masks.cc",
     "zan_split_drop_preview.cc",
   ]
+  if (is_win) {
+    public += [ "zan_compact_curtain.h" ]
+    sources += [ "zan_compact_curtain.cc" ]
+  }
   if (is_mac) {
     sources += [ "zan_window_corner_radius_mac.mm" ]
     frameworks = [ "AppKit.framework" ]
@@ -193,6 +197,7 @@ source_set("zan_inset_corners") {
   }
   public_deps = [
     ":zan_sidebar_resize",
+    ":zan_switches",
     "//base",
     "//skia",
     "//ui/compositor",

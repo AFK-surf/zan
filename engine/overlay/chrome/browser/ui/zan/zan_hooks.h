@@ -8,6 +8,7 @@
 
 #include "base/functional/callback.h"
 #include "base/memory/stack_allocated.h"
+#include "chrome/browser/ui/zan/zan_compact_header_policy.h"
 #include "chrome/browser/ui/zan/zan_empty_tab_policy.h"
 #include "chrome/browser/ui/zan/zan_frame_drag_policy.h"
 #include "chrome/browser/ui/zan/zan_frame_theme_policy.h"
@@ -163,6 +164,14 @@ void SetWinChildHwndTopObstruction(const BrowserWindowInterface* browser,
                                    const void* source_key,
                                    bool active);
 bool HasWinChildHwndTopObstruction(const BrowserWindowInterface* browser);
+void SetWinStaticControlsStripActiveForBrowser(const BrowserWindowInterface* browser, bool active);
+bool IsWinStaticControlsStripActiveForBrowser(const BrowserWindowInterface* browser);
+using CompactCurtainCallback = base::RepeatingCallback<void(bool, int, double)>;
+uint64_t RegisterCompactCurtainHandler(const BrowserWindowInterface* browser, CompactCurtainCallback callback);
+void UnregisterCompactCurtainHandler(const BrowserWindowInterface* browser, uint64_t token);
+void UpdateCompactCurtainForBrowser(const BrowserWindowInterface* browser, bool compact_active, int edge_y_in_frame, double progress);
+void SetCompactInterceptRectForBrowser(const BrowserWindowInterface* browser, const CompactHeaderRect& rect_in_frame);
+bool IsPointInCompactInterceptRectForBrowser(const BrowserWindowInterface* browser, int x_in_frame, int y_in_frame);
 
 // Native MultiContentsView::drop_target_view_ driver for Zen-parity sidebar
 // drag-to-split preview (replaces ZanDragOverlayWidget). kCenter: no split

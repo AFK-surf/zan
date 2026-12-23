@@ -53,6 +53,7 @@ SHELL_VIEW_SRC = (ZAN_DIR / "zan_shell_view.cc").read_text(encoding="utf-8")
 
 HARNESS_CODE = (
     stubs.STD_INCLUDES + r"""
+#include "chrome/browser/ui/zan/zan_compact_header_policy.h"
 #include "chrome/browser/ui/zan/zan_frame_drag_policy.h"
 #include "chrome/browser/ui/zan/zan_frame_theme_policy.h"
 #include "chrome/browser/ui/zan/zan_overlay_command_policy.h"
@@ -433,6 +434,7 @@ using ShortcutHandler = base::RepeatingCallback<bool(const std::string& action)>
 using ToastHandler = base::RepeatingCallback<bool(const std::string& message)>;
 enum class SplitDropTargetSide { kLeft, kRight };
 using SplitDropTargetCallback = base::RepeatingCallback<void(std::optional<SplitDropTargetSide>, bool)>;
+using CompactCurtainCallback = base::RepeatingCallback<void(bool, int, double)>;
 
 class ScopedBypassShortcutIntercept {
  public:

@@ -120,12 +120,17 @@ class ZanCornerMaskView : public views::View {
       return;
     }
     preview_suppressed_ = suppressed;
-    if (layer()) {
-      layer()->SetOpacity(suppressed ? 0.0f : 1.0f);
-    }
+    SyncLayerOpacity();
     if (on_preview_suppressed_changed_) {
       on_preview_suppressed_changed_.Run();
     }
+  }
+  void SetCurtainSuppressed(bool suppressed) {
+    if (curtain_suppressed_ == suppressed) {
+      return;
+    }
+    curtain_suppressed_ = suppressed;
+    SyncLayerOpacity();
   }
   bool preview_suppressed() const { return preview_suppressed_; }
   void set_on_preview_suppressed_changed(base::RepeatingClosure cb) {
@@ -299,6 +304,13 @@ class ZanCornerMaskView : public views::View {
   }
 
  private:
+  void SyncLayerOpacity() {
+    if (layer()) {
+      layer()->SetOpacity((preview_suppressed_ || curtain_suppressed_) ? 0.0f
+                                                                       : 1.0f);
+    }
+  }
+
   void NotifyCardChanged() {
     if (on_card_changed_) {
       on_card_changed_.Run();
@@ -309,6 +321,7 @@ class ZanCornerMaskView : public views::View {
   const bool fades_out_;
   bool content_hidden_ = false;
   bool preview_suppressed_ = false;
+  bool curtain_suppressed_ = false;
   base::RepeatingClosure on_card_changed_;
   base::RepeatingClosure on_preview_suppressed_changed_;
   SkColor color_ = SK_ColorTRANSPARENT;
@@ -336,6 +349,7 @@ class ZanCardSideShadowView : public ZanCornerMaskView,
  public:
   ZanCardSideShadowView()
       : ZanCornerMaskView(/*fills_frame=*/false, /*fades_out=*/true) {
+    SetID(kZanCardSideShadowViewId);
     SetProperty(views::kViewIgnoredByLayoutKey, true);
   }
   ZanCardSideShadowView(const ZanCardSideShadowView&) = delete;
@@ -616,6 +630,14 @@ void ZanInsetCornerMasks::SetPreviewSuppressed(bool suppressed) {
   for (ZanCornerMaskView* piece : pieces_) {
     if (piece) {
       piece->SetPreviewSuppressed(suppressed);
+    }
+  }
+}
+
+void ZanInsetCornerMasks::SetCurtainSuppressed(bool suppressed) {
+  for (ZanCornerMaskView* piece : pieces_) {
+    if (piece) {
+      piece->SetCurtainSuppressed(suppressed);
     }
   }
 }
