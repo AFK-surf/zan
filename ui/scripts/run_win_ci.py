@@ -189,6 +189,21 @@ def _run_lane_a(
     if rc != 0:
         return rc, "".join(chunks), time.monotonic() - started
 
+    # 4c. Resolve pion-native gpu/native once via `pionc fetch --locked --json` before releasing PION_CACHE_DIR.
+    rc, out = _timed_step(
+        timings, "gpu_native_fetch",
+        [python_exe, "-B", "ui/scripts/build-win-gpu.py", "--resolve-gpu-native-dir"],
+        env=clean_env,
+        cwd=cwd,
+    )
+    chunks.append(out)
+    if rc != 0:
+        return rc, "".join(chunks), time.monotonic() - started
+    gpu_native_dir = next((ln.strip() for ln in reversed(out.splitlines()) if ln.strip()), "")
+    if not gpu_native_dir:
+        chunks.append("gpu_native_fetch returned empty path\n")
+        return 1, "".join(chunks), time.monotonic() - started
+
     # All PION_CACHE_DIR writers in Lane A are now done; release prebuild_updater to overlap with win_embed_smoke.
     if on_pion_done is not None:
         on_pion_done()
@@ -275,7 +290,7 @@ def _run_lane_a(
     def build_gpu(chunks: list[str], timings: list[str]) -> int:
         rc, out = _timed_step(
             timings, "gpu_dll",
-            [python_exe, "-B", "ui/scripts/build-win-gpu.py", "--out", gpu_dll_rel],
+            [python_exe, "-B", "ui/scripts/build-win-gpu.py", "--gpu-native-dir", gpu_native_dir, "--out", gpu_dll_rel],
             env=clean_env,
             cwd=cwd,
         )
@@ -285,7 +300,7 @@ def _run_lane_a(
 
         rc, out = _timed_step(
             timings, "gpu_test_dll",
-            [python_exe, "-B", "ui/scripts/build-win-gpu.py", "--test-faults", "--out", gpu_test_dll_rel],
+            [python_exe, "-B", "ui/scripts/build-win-gpu.py", "--test-faults", "--gpu-native-dir", gpu_native_dir, "--out", gpu_test_dll_rel],
             env=clean_env,
             cwd=cwd,
         )

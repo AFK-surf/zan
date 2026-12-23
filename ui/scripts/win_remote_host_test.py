@@ -165,7 +165,7 @@ class WinRemoteHostContract(unittest.TestCase):
         self.assertIn("ZAN_REMOTE_WITH_REPORTS", REMOTE_WIN_CC)
         self.assertIn("api_->report(", REMOTE_WIN_CC)
         self.assertIn("iv_remote_ops_report(", REMOTE_WIN_DLL_CPP)
-        self.assertIn("IV_CAP_SHADER | IV_CAP_LAYER", REMOTE_WIN_DLL_CPP)
+        self.assertIn("IV_CAP_SHADER | IV_CAP_LAYER | IV_CAP_MESH | IV_CAP_GPU3D", REMOTE_WIN_DLL_CPP)
 
     def test_view_win_guards_all_hwnd_entries(self):
         for fn in (

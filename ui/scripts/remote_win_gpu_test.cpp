@@ -572,20 +572,32 @@ int run_v2_report_probe(const char* remote_dll_utf8, const char* gpu_dll_utf8) {
   void* gpu_v2 = gpu_api2->calls.create(wt.dev, wt.ctx, kEpochV2);
   CHECK(gpu_v2 != nullptr && !gpu_lost_fn(gpu_v2));
 
-  // Real sidebar frame emitted by level-7 producer MUST be IV_WIRE_V2 with SHADER|LAYER.
+  // Real sidebar frame emitted by level-7 producer MUST be IV_WIRE_V2 with
+  // SHADER | LAYER | MESH | GPU3D (4/5 parity with macOS).
+  constexpr uint32_t kGrantedV2Caps =
+      IV_CAP_SHADER | IV_CAP_LAYER | IV_CAP_MESH | IV_CAP_GPU3D;
   remote->snapshot(sid, kSnapshot1, static_cast<uint32_t>(strlen(kSnapshot1)));
   CapturedPacket pkt = {};
   CHECK(tick_for_packet(remote, sink, now_ms, pkt));
   CHECK(pkt.bytes.size() >= IV_WIRE_V2_HEADER_BYTES);
   CHECK(rd32(pkt.bytes.data() + 8) == IV_WIRE_V2);
-  CHECK((rd32(pkt.bytes.data() + 12) & (IV_CAP_SHADER | IV_CAP_LAYER)) ==
-        (IV_CAP_SHADER | IV_CAP_LAYER));
+  CHECK((rd32(pkt.bytes.data() + 12) & kGrantedV2Caps) == kGrantedV2Caps);
   CHECK(gpu_api2->calls.encode(gpu_v2, to_gpu_lease(pkt.lease), wt.ctx, wt.target,
                                pkt.bytes.data(), pkt.bytes.size()));
+  // With IV_CAP_GPU3D granted, iv_gpu_create flags report_dirty so the first
+  // take_report delivers a 56B IV_REPORT_V3 carrying runtime gpu3d_caps.
   uint8_t rep_buf[ZAN_MAX_REPORT] = {};
-  CHECK(gpu_api2->take_report(gpu_v2, rep_buf, sizeof(rep_buf)) == 0);
+  const size_t init_rlen = gpu_api2->take_report(gpu_v2, rep_buf, sizeof(rep_buf));
+  CHECK(init_rlen == IV_REPORT_HEADER_BYTES);
+  CHECK(rd32(rep_buf + 0) == IV_REPORT_V3 && rd32(rep_buf + 4) == 0u);
+  const uint32_t dev_g3d_caps = rd32(rep_buf + 12);
+  CHECK((dev_g3d_caps & IV_G3D_CAP_SUPPORTED) != 0u);
+  CHECK(rd64(rep_buf + 16) == kEpochV2 && rd64(rep_buf + 32) == 0u && rd64(rep_buf + 48) == 0u);
   CHECK(gpu_api2->calls.retire(gpu_v2, to_gpu_lease(pkt.lease)));
   CHECK(gpu_api2->take_report(gpu_v2, rep_buf, sizeof(rep_buf)) == 0);
+  // Deliver the initial 56B IV_REPORT_V3 carrying runtime gpu3d_caps to the
+  // real production zan_remote.dll producer as well.
+  remote->report(rep_buf, init_rlen);
   std::vector<uint8_t> px_v2;
   CHECK(readback_bgra(wt, px_v2));
   const PixelStats st_v2 = analyze_pixels(px_v2);
@@ -593,21 +605,148 @@ int run_v2_report_probe(const char* remote_dll_utf8, const char* gpu_dll_utf8) {
   remote->retire(pkt.lease, 0);
 
   // Normal-ack round-trip: real Invar `remote_ops.c` producer queue <-> real
-  // `zan_invar_gpu.dll` (`zan_gpu_v2` D3D11) asserting pending ops drain to 0
-  // with 0 stream resets (`stream_gen` unchanged, 0 event-22 outside calls).
+  // `zan_invar_gpu.dll` (`zan_gpu_v2` D3D11) exercising SHADER + LAYER + MESH +
+  // GPU3D. Mirror production (`zan_remote_win.cpp:92-94`) by starting with
+  // gpu3d_caps == 0 and verifying the first IV_REPORT_V3 promotes caps
+  // 0 -> dev_g3d_caps with exactly one event-22 notification, while a duplicate
+  // unchanged report emits zero additional notifications.
   g_ivo_epoch = kEpochV2;
   g_ivo_now_ms = 100.0;
   g_ivo_outside_reset_calls = 0;
-  ivo_configure(IV_WIRE_V2, IV_SHADER_LANG_HLSL, IV_CAP_SHADER | IV_CAP_LAYER,
-                0, IV_GPU_LIVE_BYTES, true);
+  ivo_configure(IV_WIRE_V2, IV_SHADER_LANG_HLSL, kGrantedV2Caps,
+                0u, IV_GPU_LIVE_BYTES, true);
+  CHECK(ivo_gpu3d_caps() == 0);
+  CHECK(g_ivo_outside_reset_calls == 0);
+  ivo_report(rep_buf, init_rlen);
+  CHECK(ivo_gpu3d_caps() == static_cast<int>(dev_g3d_caps));
+  CHECK(g_ivo_outside_reset_calls == 1);
+  ivo_report(rep_buf, init_rlen);
+  CHECK(ivo_gpu3d_caps() == static_cast<int>(dev_g3d_caps));
+  CHECK(g_ivo_outside_reset_calls == 1);
   const uint64_t gen_before = ivo_g.stream_gen;
+  const int notify_after_init = g_ivo_outside_reset_calls;
 
   const char* kTestHlsl =
       "float4 invar_frag(float2 uv) { return float4(0.0, 1.0, 0.0, 1.0); }";
   CHECK(ivo_shader_create(1, 10, kTestHlsl, static_cast<int>(strlen(kTestHlsl))) == 1);
   CHECK(ivo_shader_run(1, 10, 1, 16, 16, nullptr, 0, nullptr, 0, 0) == 1);
   CHECK(ivo_layer_render_commit(1, 2, 16, 16, 1.0, 1, 0, nullptr) == 1);
-  CHECK(ivo_g.next_op_seq == 3u && ivo_g.unacked_ops.count == 3u && ivo_g.acked_op_seq == 0u);
+  const float mesh_verts[16] = {
+      0.0f, 0.0f, 0.0f, 0.0f,
+      16.0f, 0.0f, 1.0f, 0.0f,
+      16.0f, 16.0f, 1.0f, 1.0f,
+      0.0f, 16.0f, 0.0f, 1.0f,
+  };
+  const int32_t mesh_indices[6] = {0, 1, 2, 0, 2, 3};
+  float mesh_cmd[IV_MESH_CMD_FLOATS] = {};
+  mesh_cmd[1] = 6.0f;
+  mesh_cmd[7] = 1.0f;
+  mesh_cmd[8] = 8.0f;
+  mesh_cmd[9] = 8.0f;
+  mesh_cmd[10] = 1.0f / 8.0f;
+  mesh_cmd[11] = 1.0f / 8.0f;
+  mesh_cmd[20] = 0.2f;
+  mesh_cmd[21] = 0.8f;
+  mesh_cmd[22] = 0.4f;
+  CHECK(ivo_mesh_draw_batch(1, 3, 16, 16, 1, mesh_verts, 4, mesh_indices, 6, mesh_cmd, 1) == 1);
+
+  auto put_i32 = [](std::vector<uint8_t>& b, int32_t v) {
+    uint8_t tmp[4];
+    memcpy(tmp, &v, 4);
+    b.insert(b.end(), tmp, tmp + 4);
+  };
+  auto put_f32 = [](std::vector<uint8_t>& b, float v) {
+    uint8_t tmp[4];
+    memcpy(tmp, &v, 4);
+    b.insert(b.end(), tmp, tmp + 4);
+  };
+  auto put_str = [&](std::vector<uint8_t>& b, const char* s) {
+    const int32_t len = static_cast<int32_t>(strlen(s));
+    put_i32(b, len);
+    b.insert(b.end(), reinterpret_cast<const uint8_t*>(s),
+             reinterpret_cast<const uint8_t*>(s) + len);
+  };
+
+  const float tri_verts[6] = {-0.75f, -0.75f, 0.75f, -0.75f, 0.0f, 0.75f};
+  const float u_color[4] = {0.2f, 0.6f, 0.95f, 1.0f};
+  const char* kG3dHlsl =
+      "cbuffer U : register(b0) { float4 u_col; };\n"
+      "float4 vs_main(float2 pos : ATTR0) : SV_Position { return float4(pos, 0.5, 1.0); }\n"
+      "float4 ps_main() : SV_Target { return u_col; }\n";
+  std::vector<uint8_t> g3d_pipe;
+  for (int i = 0; i < 5; ++i) put_str(g3d_pipe, "");
+  put_i32(g3d_pipe, 1);
+  put_i32(g3d_pipe, 0);
+  put_str(g3d_pipe, "U");
+  put_i32(g3d_pipe, 0);
+  put_i32(g3d_pipe, 8);
+  put_i32(g3d_pipe, 1);
+  put_i32(g3d_pipe, 0);
+  put_i32(g3d_pipe, 1);  // PION_GPU_VF_FLOAT32X2
+  put_i32(g3d_pipe, 0);
+  put_i32(g3d_pipe, 7);  // PION_GPU_FMT_BGRA8_UNORM
+  put_i32(g3d_pipe, 0);  // has_depth
+  put_i32(g3d_pipe, 1);  // samples
+  put_i32(g3d_pipe, 0);  // PION_GPU_TOPO_TRIANGLES
+  put_i32(g3d_pipe, 0);  // PION_GPU_CULL_NONE
+  put_i32(g3d_pipe, 0);  // PION_GPU_FRONT_CCW
+  put_i32(g3d_pipe, 0);  // depth_test
+  put_i32(g3d_pipe, 0);  // depth_write
+  put_i32(g3d_pipe, 8);  // PION_GPU_CMP_ALWAYS
+  put_i32(g3d_pipe, 0);  // blend_enabled
+  put_i32(g3d_pipe, 1);  // PION_GPU_BLEND_ONE
+  put_i32(g3d_pipe, 0);  // PION_GPU_BLEND_ZERO
+  put_i32(g3d_pipe, 0);  // PION_GPU_OP_ADD
+  put_i32(g3d_pipe, 1);  // PION_GPU_BLEND_ONE
+  put_i32(g3d_pipe, 0);  // PION_GPU_BLEND_ZERO
+  put_i32(g3d_pipe, 0);  // PION_GPU_OP_ADD
+  put_i32(g3d_pipe, 0);  // polygon_offset
+  put_f32(g3d_pipe, 0.0f);
+  put_f32(g3d_pipe, 0.0f);
+  put_i32(g3d_pipe, 1);  // n_streams
+  put_i32(g3d_pipe, 8);  // stream 0 stride
+  put_i32(g3d_pipe, 0);  // PION_GPU_STEP_VERTEX
+  put_i32(g3d_pipe, 0);  // attr 0 stream
+  put_str(g3d_pipe, kG3dHlsl);
+  put_str(g3d_pipe, "vs_main");
+  put_str(g3d_pipe, "ps_main");
+
+  std::vector<uint8_t> g3d_pass;
+  put_i32(g3d_pass, 1);  // has_clear_color
+  put_f32(g3d_pass, 0.1f);
+  put_f32(g3d_pass, 0.15f);
+  put_f32(g3d_pass, 0.25f);
+  put_f32(g3d_pass, 1.0f);
+  put_i32(g3d_pass, 0);  // has_clear_depth
+  put_f32(g3d_pass, 1.0f);
+  put_i32(g3d_pass, 0);
+  put_i32(g3d_pass, 0);
+  put_i32(g3d_pass, 16);
+  put_i32(g3d_pass, 16);
+  put_i32(g3d_pass, 1);  // n_draws
+  put_i32(g3d_pass, 1);  // pipeline id
+  put_i32(g3d_pass, 1);  // n_vb
+  put_i32(g3d_pass, 1);  // vb id
+  put_i32(g3d_pass, 0);  // index buffer
+  put_i32(g3d_pass, 0);  // index_is_u32
+  put_i32(g3d_pass, 3);  // vertex count
+  put_i32(g3d_pass, 0);  // first
+  put_i32(g3d_pass, 1);  // instance_count
+  put_i32(g3d_pass, 1);  // n_uniforms
+  put_i32(g3d_pass, 0);  // slot 0
+  put_i32(g3d_pass, 2);  // ub id
+  put_i32(g3d_pass, 0);  // n_textures
+  for (int i = 0; i < 5; ++i) put_i32(g3d_pass, 0);  // scissor
+
+  CHECK(ivo_gpu3d_buffer_create(1, 1, 0, reinterpret_cast<const uint8_t*>(tri_verts),
+                                static_cast<int>(sizeof(tri_verts))) == 1);
+  CHECK(ivo_gpu3d_buffer_create(1, 2, 3, reinterpret_cast<const uint8_t*>(u_color),
+                                static_cast<int>(sizeof(u_color))) == 1);
+  CHECK(ivo_gpu3d_pipeline_create(1, 1, g3d_pipe.data(), static_cast<int>(g3d_pipe.size())) == 1);
+  CHECK(ivo_gpu3d_pass_run(1, 4, 16, 16, 0, g3d_pass.data(),
+                           static_cast<int>(g3d_pass.size())) == 1);
+  const uint64_t expected_batch1_ops = ivo_g.next_op_seq;
+  CHECK(expected_batch1_ops == 8u && ivo_g.unacked_ops.count == 8u && ivo_g.acked_op_seq == 0u);
 
   auto encode_v2_ops = [&](const ZanLease& lease, uint64_t first_seq,
                            const iv_op* op_list, uint32_t op_count,
@@ -615,7 +754,7 @@ int run_v2_report_probe(const char* remote_dll_utf8, const char* gpu_dll_utf8) {
     iv_frame f = {};
     f.struct_size = sizeof(f);
     f.abi_version = IV_WIRE_V2;
-    f.capabilities = IV_CAP_SHADER | IV_CAP_LAYER;
+    f.capabilities = kGrantedV2Caps;
     f.flags = IV_FULL_FRAME | IV_FULL_RESOURCES;
     f.epoch = lease.epoch;
     f.generation = lease.generation;
@@ -643,13 +782,13 @@ int run_v2_report_probe(const char* remote_dll_utf8, const char* gpu_dll_utf8) {
 
   ivo_present_batch batch1 = {};
   ivo_fill(&batch1);
-  CHECK(batch1.ops_first_seq == 1u && batch1.op_count == 3u);
+  CHECK(batch1.ops_first_seq == 1u && batch1.op_count == 8u);
   const ZanLease v2_op1 = {kEpochV2, 1, 1, 99, 0};
   std::vector<uint8_t> op_pkt1;
   CHECK(encode_v2_ops(v2_op1, batch1.ops_first_seq, batch1.ops, batch1.op_count, op_pkt1));
   ivo_sent(&batch1, batch1.op_count, 1);
   ivo_fill_end(&batch1);
-  CHECK(ivo_g.unacked_ops.count == 3u && ivo_g.sent_op_seq == 3u);
+  CHECK(ivo_g.unacked_ops.count == 8u && ivo_g.sent_op_seq == 8u);
 
   CHECK(gpu_api2->calls.encode(gpu_v2, v2_op1, wt.ctx, wt.target,
                                op_pkt1.data(), op_pkt1.size()));
@@ -657,25 +796,27 @@ int run_v2_report_probe(const char* remote_dll_utf8, const char* gpu_dll_utf8) {
   const size_t rlen1 = gpu_api2->take_report(gpu_v2, rep_buf, sizeof(rep_buf));
   CHECK(rlen1 == IV_REPORT_HEADER_BYTES);
   CHECK(rd32(rep_buf + 0) == IV_REPORT_V3 && rd32(rep_buf + 4) == 0u);
-  CHECK(rd64(rep_buf + 16) == kEpochV2 && rd64(rep_buf + 32) == 3u && rd64(rep_buf + 48) == 0u);
+  CHECK(rd32(rep_buf + 12) == dev_g3d_caps);
+  CHECK(rd64(rep_buf + 16) == kEpochV2 && rd64(rep_buf + 32) == 8u && rd64(rep_buf + 48) == 0u);
   CHECK(gpu_api2->calls.retire(gpu_v2, v2_op1));
   uint8_t retire_rep_buf[ZAN_MAX_REPORT] = {};
   CHECK(gpu_api2->take_report(gpu_v2, retire_rep_buf, sizeof(retire_rep_buf)) == 0);
   // Feed report 1 into producer op-queue: normal ack drains unacked_ops to 0 with 0 resets.
   ivo_report(rep_buf, rlen1);
   CHECK(ivo_g.unacked_ops.count == 0u);
-  CHECK(ivo_g.acked_op_seq == 3u);
+  CHECK(ivo_g.acked_op_seq == 8u);
+  CHECK(ivo_g.dev_fail_total == 0u);
   CHECK(ivo_g.stream_gen == gen_before);
-  CHECK(g_ivo_outside_reset_calls == 0);
+  CHECK(g_ivo_outside_reset_calls == notify_after_init);
 
   // Batch 2: real compile-failure IV_OP_PROGRAM queued by producer -> 72B IV_REPORT_V3
   // (IV_OP_FAIL_COMPILE for program 11) -> normal failure ack with 0 stream resets.
   const char* kBadHlsl = "not valid hlsl syntax {{{";
   CHECK(ivo_shader_create(1, 11, kBadHlsl, static_cast<int>(strlen(kBadHlsl))) == 1);
-  CHECK(ivo_g.next_op_seq == 4u && ivo_g.unacked_ops.count == 1u);
+  CHECK(ivo_g.next_op_seq == 9u && ivo_g.unacked_ops.count == 1u);
   ivo_present_batch batch2 = {};
   ivo_fill(&batch2);
-  CHECK(batch2.ops_first_seq == 4u && batch2.op_count == 1u);
+  CHECK(batch2.ops_first_seq == 9u && batch2.op_count == 1u);
   const ZanLease v2_op2 = {kEpochV2, 1, 2, 99, 0};
   std::vector<uint8_t> op_pkt2;
   CHECK(encode_v2_ops(v2_op2, batch2.ops_first_seq, batch2.ops, batch2.op_count, op_pkt2));
@@ -687,21 +828,21 @@ int run_v2_report_probe(const char* remote_dll_utf8, const char* gpu_dll_utf8) {
   const size_t rlen2 = gpu_api2->take_report(gpu_v2, rep_buf, sizeof(rep_buf));
   CHECK(rlen2 == IV_REPORT_HEADER_BYTES + IV_REPORT_RECORD_BYTES);
   CHECK(rd32(rep_buf + 0) == IV_REPORT_V3 && rd32(rep_buf + 4) == 1u);
-  CHECK(rd64(rep_buf + 32) == 4u && rd64(rep_buf + 48) == 1u);
+  CHECK(rd64(rep_buf + 32) == 9u && rd64(rep_buf + 48) == 1u);
   CHECK(rd32(rep_buf + IV_REPORT_HEADER_BYTES + 0) == IV_OP_FAIL_COMPILE);
   CHECK(rd32(rep_buf + IV_REPORT_HEADER_BYTES + 12) == 11u);
   CHECK(gpu_api2->calls.retire(gpu_v2, v2_op2));
   CHECK(gpu_api2->take_report(gpu_v2, retire_rep_buf, sizeof(retire_rep_buf)) == 0);
   ivo_report(rep_buf, rlen2);
   CHECK(ivo_g.unacked_ops.count == 0u);
-  CHECK(ivo_g.acked_op_seq == 4u);
+  CHECK(ivo_g.acked_op_seq == 9u);
   CHECK(ivo_g.dev_fail_total == 1u);
   CHECK(ivo_u32_set_has(&ivo_g.failed_programs, 11u));
   CHECK(ivo_g.stream_gen == gen_before);
-  CHECK(g_ivo_outside_reset_calls == 0);
+  CHECK(g_ivo_outside_reset_calls == notify_after_init);
 
   // Reset-recovery check on live level-7 `zan_remote.dll`: sidebar has queued 0 ops
-  // (`next_op_seq == 0`), so feeding `ops=4` exercises `iv_remote_ops_report` past the
+  // (`next_op_seq == 0`), so feeding `ops=9` exercises `iv_remote_ops_report` past the
   // v1 guard (`handle_device_restart`), and a subsequent snapshot still emits IV_WIRE_V2.
   remote->report(rep_buf, rlen2);
 
@@ -715,12 +856,11 @@ int run_v2_report_probe(const char* remote_dll_utf8, const char* gpu_dll_utf8) {
   CHECK(gpu_api2->calls.retire(gpu_v2, to_gpu_lease(pkt2.lease)));
   remote->retire(pkt2.lease, 0);
 
-  // Ungranted MESH / GPU3D / IMPORT MUST be rejected pre-bind without device loss.
+  // Ungranted IMPORT MUST still be rejected pre-bind without device loss.
   const ZanLease v2_bad = {kEpochV2, 2, 1, 99, 0};
-  for (uint32_t ungranted : {uint32_t{IV_CAP_MESH}, uint32_t{IV_CAP_GPU3D},
-                             uint32_t{IV_CAP_IMPORT}}) {
+  {
     std::vector<uint8_t> bad_pkt = build_valid_v2_packet(v2_bad);
-    wr32(bad_pkt.data() + 12, IV_CAP_SHADER | ungranted);
+    wr32(bad_pkt.data() + 12, IV_CAP_SHADER | IV_CAP_IMPORT);
     CHECK(!gpu_api2->calls.encode(gpu_v2, v2_bad, wt.ctx, wt.target,
                                   bad_pkt.data(), bad_pkt.size()));
   }

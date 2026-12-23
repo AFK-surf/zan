@@ -16,8 +16,9 @@ extern "C" {
 //        replays a packet into a BGRA8Unorm render-target/SRV texture.
 //      - `retire`, `unbind`, `settling`, `destroy` map 1:1 to `iv_gpu_*`.
 //   2. `zan_gpu_v2`: `ZanGpuApi2` table whose `create` builds an `IV_GPU_D3D11`
-//      replay service with `IV_WIRE_V2` (`IV_CAP_SHADER | IV_CAP_LAYER`) and
-//      whose `take_report` drains the pending ops report (`iv_gpu_take_report`).
+//      replay service with `IV_WIRE_V2` (`IV_CAP_SHADER | IV_CAP_LAYER |
+//      IV_CAP_MESH | IV_CAP_GPU3D`) and whose `take_report` drains the pending
+//      ops report (`iv_gpu_take_report`).
 //   3. `zan_gpu_device_lost`: returns true once `encode` observes `IV_DEVICE_LOST`
 //      (sticky until `destroy`), distinguishing device removal/reset from ordinary
 //      packet/resource errors so the B2 GPU service can tear down with in-flight

@@ -3,15 +3,23 @@
 
 from __future__ import annotations
 
-import argparse, hashlib, os, re, shutil, subprocess, sys, tempfile
+import argparse, hashlib, json, os, re, shutil, subprocess, sys, tempfile
+from collections.abc import Mapping
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-CAS_SCHEMA = "zan-win-gpu-cas-2"
+CAS_SCHEMA = "zan-win-gpu-cas-3"
 DEFAULT_PROD_OUT = "ui/out/zan_invar_gpu.dll"
 DEFAULT_TEST_OUT = "ui/out/zan_invar_gpu_test.dll"
 PROD_EXPORTS = frozenset({"zan_gpu_v1", "zan_gpu_v2", "zan_gpu_device_lost"})
 TEST_EXPORTS = frozenset({"zan_gpu_v1", "zan_gpu_v2", "zan_gpu_device_lost", "zan_gpu_test_fault"})
+GPU_NATIVE_FILES = (
+    "pion_gpu.c",
+    "pion_gpu_d3d11.c",
+    "pion_gpu.h",
+    "pion_gpu_host.h",
+    "pion_gpu_backend.h",
+)
 _EXPORT_HEADER_RE = re.compile(r"^\s*ordinal\s+hint\s+RVA\s+name\b", re.IGNORECASE)
 _EXPORT_ROW_RE = re.compile(r"^\s*\d+\s+[0-9A-Fa-f]+\s+[0-9A-Fa-f]+\s+([^\s(=]+)")
 
@@ -52,9 +60,71 @@ def verify_exports(dll_path: Path, *, dumpbin: str, test_faults: bool, run=subpr
     return actual
 
 
-def collect_hash_inputs(root: Path) -> list[Path]:
+def _has_gpu_native_files(candidate: Path) -> bool:
+    return all((candidate / name).is_file() for name in GPU_NATIVE_FILES)
+
+
+def _validate_gpu_native_dir(candidate: Path, *, origin: str) -> Path:
+    if not _has_gpu_native_files(candidate):
+        missing = [n for n in GPU_NATIVE_FILES if not (candidate / n).is_file()]
+        raise RuntimeError(f"Missing pion-native gpu files {missing} in {candidate} ({origin})")
+    return candidate
+
+
+def resolve_gpu_native_dir(root: Path, *, env: Mapping[str, str],
+                           base_cwd: Path | None = None,
+                           gpu_native_dir: Path | str | None = None,
+                           offline: bool = False,
+                           run=subprocess.run) -> Path:
+    cwd_anchor = Path.cwd() if base_cwd is None else base_cwd
+    override = gpu_native_dir if gpu_native_dir is not None else env.get("ZAN_GPU_NATIVE_DIR", "").strip()
+    if override:
+        p = Path(override)
+        if not p.is_absolute():
+            p = (cwd_anchor / p).resolve()
+        return _validate_gpu_native_dir(p, origin="ZAN_GPU_NATIVE_DIR/--gpu-native-dir")
+
+    invar_root = root / "ui" / "deps" / "invar"
+    child_env = dict(env)
+    if not child_env.get("PION_SRC") and (root / "ui" / "deps" / "pion" / "std" / "os" / "pion.toml").is_file():
+        child_env["PION_SRC"] = str(root / "ui" / "deps" / "pion")
+    pionc = child_env.get("PIONC") or "pionc"
+    if any(sep in pionc for sep in ("/", "\\")) and not Path(pionc).is_absolute():
+        pionc = str((cwd_anchor / pionc).resolve())
+
+    use_offline = offline or child_env.get("PION_OFFLINE", "").strip().lower() in ("1", "true", "yes")
+    cmd = [pionc, "fetch", "--locked", "--json"]
+    if use_offline:
+        cmd.append("--offline")
+    cmd.append("packages/host_gpu3d")
+    proc = run(cmd, cwd=str(invar_root), env=child_env,
+               stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace")
+    if proc.returncode != 0:
+        raise RuntimeError(f"{' '.join(cmd)} failed (rc={proc.returncode}):\n{proc.stdout}")
+    try:
+        payload = json.loads((proc.stdout or "").strip())
+    except json.JSONDecodeError as exc:
+        raise RuntimeError(f"Invalid JSON from {' '.join(cmd)}: {exc}\n{proc.stdout}") from exc
+    if not isinstance(payload, dict) or not payload.get("ok"):
+        raise RuntimeError(f"pionc fetch returned error payload: {payload!r}")
+
+    matches = [
+        pkg for pkg in payload.get("packages", [])
+        if isinstance(pkg, dict) and pkg.get("name") == "gpu" and pkg.get("source") == "git" and pkg.get("dir")
+    ]
+    if len(matches) != 1:
+        raise RuntimeError(
+            f"Expected unique git-sourced 'gpu' package in pionc fetch output, found {len(matches)}: {matches!r}"
+        )
+    pkg_dir = Path(str(matches[0]["dir"]))
+    if not pkg_dir.is_absolute():
+        pkg_dir = (invar_root / pkg_dir).resolve()
+    return _validate_gpu_native_dir(pkg_dir / "native", origin="pionc fetch --locked --json")
+
+
+def collect_hash_inputs(root: Path, *, gpu_native_dir: Path) -> list[tuple[str, Path]]:
     invar_host = root / "ui" / "deps" / "invar" / "packages" / "host"
-    inputs = [
+    repo_files = [
         root / "ui" / "native" / "zan_gpu_win.cpp",
         root / "ui" / "native" / "zan_gpu_win_api.h",
         root / "engine" / "overlay" / "gpu" / "ipc" / "service" / "zan" / "zan_gpu_api.h",
@@ -65,7 +135,10 @@ def collect_hash_inputs(root: Path) -> list[Path]:
     ]
     native_dir = invar_host / "native"
     if native_dir.is_dir():
-        inputs.extend(sorted(native_dir.glob("*.h")))
+        repo_files.extend(sorted(native_dir.glob("*.h")))
+    inputs = [(p.relative_to(root).as_posix(), p) for p in repo_files]
+    for name in GPU_NATIVE_FILES:
+        inputs.append((f"<gpu_native>/{name}", gpu_native_dir / name))
     return inputs
 
 
@@ -73,51 +146,72 @@ def default_out_path(*, test_faults: bool) -> str:
     return DEFAULT_TEST_OUT if test_faults else DEFAULT_PROD_OUT
 
 
-def _normalized_commands(root: Path, *, cc: str, cxx: str, test_faults: bool,
-                         extra_linker_flags: list[str]) -> tuple[list[str], list[str]]:
-    c_cmd, cxx_cmd = build_commands(root, Path("<obj>"), Path("<out>"), cc=cc, cxx=cxx, test_faults=test_faults)
-    if extra_linker_flags:
-        cxx_cmd = [cxx_cmd[0], *extra_linker_flags, *cxx_cmd[1:]]
+def _normalized_commands(root: Path, *, gpu_native_dir: Path, cc: str, cxx: str, test_faults: bool,
+                         extra_linker_flags: list[str]) -> list[list[str]]:
+    steps = build_commands(root, Path("<obj>"), Path("<out>"),
+                           gpu_native_dir=gpu_native_dir, cc=cc, cxx=cxx, test_faults=test_faults)
     root_str = str(root)
-    norm = lambda cmd: [arg.replace(root_str, "<root>").replace("\\", "/") for arg in cmd]
-    return norm(c_cmd), norm(cxx_cmd)
+    gpu_str = str(gpu_native_dir)
+    out: list[list[str]] = []
+    for label, cmd in steps:
+        if label == "zan_invar_gpu.dll" and extra_linker_flags:
+            cmd = [cmd[0], *extra_linker_flags, *cmd[1:]]
+        out.append([
+            arg.replace(gpu_str, "<gpu_native>").replace(root_str, "<root>").replace("\\", "/")
+            for arg in cmd
+        ])
+    return out
 
 
-def compute_cache_key(root: Path, *, toolchain_id: str, test_faults: bool,
+def compute_cache_key(root: Path, *, gpu_native_dir: Path, toolchain_id: str, test_faults: bool,
                       cc: str = "clang.exe", cxx: str = "clang++.exe",
                       linker_flags: list[str] | None = None) -> str:
     h = hashlib.sha256()
-    c_norm, cxx_norm = _normalized_commands(
-        root, cc=cc, cxx=cxx, test_faults=test_faults,
+    norm_cmds = _normalized_commands(
+        root, gpu_native_dir=gpu_native_dir, cc=cc, cxx=cxx, test_faults=test_faults,
         extra_linker_flags=_linker_flags(cxx) if linker_flags is None else linker_flags,
     )
-    for token in (CAS_SCHEMA, toolchain_id, "test" if test_faults else "prod",
-                  "\x1f".join(c_norm), "\x1f".join(cxx_norm)):
+    tokens = [CAS_SCHEMA, toolchain_id, "test" if test_faults else "prod"]
+    tokens.extend("\x1f".join(cmd) for cmd in norm_cmds)
+    for token in tokens:
         h.update(token.encode("utf-8") + b"\0")
     h.update(b"<build-win-gpu.py>\0" + Path(__file__).read_bytes() + b"\0")
-    for path in collect_hash_inputs(root):
-        h.update(path.relative_to(root).as_posix().encode("utf-8") + b"\0" + path.read_bytes() + b"\0")
+    for label, path in collect_hash_inputs(root, gpu_native_dir=gpu_native_dir):
+        h.update(label.encode("utf-8") + b"\0" + path.read_bytes() + b"\0")
     return h.hexdigest()
 
 
-def build_commands(root: Path, obj_dir: Path, out_path: Path, *, cc: str, cxx: str,
-                   test_faults: bool) -> tuple[list[str], list[str]]:
+def build_commands(root: Path, obj_dir: Path, out_path: Path, *, gpu_native_dir: Path,
+                   cc: str, cxx: str, test_faults: bool) -> list[tuple[str, list[str]]]:
     invar_host = root / "ui" / "deps" / "invar" / "packages" / "host"
     wire_obj = obj_dir / "iv_wire.obj"
-    c_cmd = [cc, "-std=c11", "-O2", "-Wall", "-Werror", "-D_CRT_SECURE_NO_WARNINGS",
-             f"-I{invar_host / 'wire'}", "-c", str(invar_host / "wire" / "iv_wire.c"), "-o", str(wire_obj)]
+    pion_gpu_obj = obj_dir / "pion_gpu.obj"
+    pion_gpu_d3d11_obj = obj_dir / "pion_gpu_d3d11.obj"
+    wire_cmd = [
+        cc, "-std=c11", "-O2", "-Wall", "-Werror", "-D_CRT_SECURE_NO_WARNINGS",
+        f"-I{invar_host / 'wire'}", "-c", str(invar_host / "wire" / "iv_wire.c"), "-o", str(wire_obj),
+    ]
+    gpu_c_base = [cc, "-std=c11", "-O2", "-D_CRT_SECURE_NO_WARNINGS", "-DPION_GPU_HOST_ONLY", f"-I{gpu_native_dir}"]
+    pion_gpu_cmd = [*gpu_c_base, "-c", str(gpu_native_dir / "pion_gpu.c"), "-o", str(pion_gpu_obj)]
+    pion_gpu_d3d11_cmd = [*gpu_c_base, "-c", str(gpu_native_dir / "pion_gpu_d3d11.c"), "-o", str(pion_gpu_d3d11_obj)]
     cxx_cmd = [cxx, "-std=c++20", "-O2", "-shared", "-Wl,/Brepro", "-D_CRT_SECURE_NO_WARNINGS"]
     if test_faults:
         cxx_cmd.append("-DIV_D3D11_TEST")
     cxx_cmd.extend([
         f"-I{root / 'engine' / 'overlay' / 'gpu' / 'ipc' / 'service' / 'zan'}",
         f"-I{root / 'ui' / 'native'}", f"-I{invar_host / 'remote'}",
-        f"-I{invar_host / 'native'}", f"-I{invar_host / 'wire'}",
+        f"-I{invar_host / 'native'}", f"-I{invar_host / 'wire'}", f"-I{gpu_native_dir}",
         str(root / "ui" / "native" / "zan_gpu_win.cpp"),
-        str(invar_host / "remote" / "iv_d3d11.cpp"), str(wire_obj),
+        str(invar_host / "remote" / "iv_d3d11.cpp"),
+        str(wire_obj), str(pion_gpu_obj), str(pion_gpu_d3d11_obj),
         "-ld3d11", "-ld3dcompiler", "-o", str(out_path),
     ])
-    return c_cmd, cxx_cmd
+    return [
+        ("iv_wire.c", wire_cmd),
+        ("pion_gpu.c", pion_gpu_cmd),
+        ("pion_gpu_d3d11.c", pion_gpu_d3d11_cmd),
+        ("zan_invar_gpu.dll", cxx_cmd),
+    ]
 
 
 def _linker_flags(cxx: str) -> list[str]:
@@ -130,21 +224,26 @@ def _linker_flags(cxx: str) -> list[str]:
 
 
 def build_win_gpu(root: Path, out_path: Path, *, test_faults: bool = False,
-                  env: dict[str, str] | None = None, run=subprocess.run) -> Path:
+                  env: dict[str, str] | None = None, base_cwd: Path | None = None,
+                  gpu_native_dir: Path | str | None = None, offline: bool = False,
+                  run=subprocess.run) -> Path:
     env_map = dict(os.environ if env is None else env)
     cc = env_map.get("CC") or "clang.exe"
     cxx = env_map.get("CXX") or "clang++.exe"
     dumpbin = env_map.get("ZAN_WIN_DUMPBIN") or "dumpbin"
     out_abs = out_path if out_path.is_absolute() else (root / out_path)
     out_abs.parent.mkdir(parents=True, exist_ok=True)
+    resolved_gpu_dir = resolve_gpu_native_dir(
+        root, env=env_map, base_cwd=base_cwd, gpu_native_dir=gpu_native_dir, offline=offline, run=run
+    )
 
     cas_dir_str = env_map.get("ZAN_CPP_CAS_DIR", "").strip()
     lld = _linker_flags(cxx)
     cache_file: Path | None = None
     if cas_dir_str:
         tc_id = env_map.get("WIN_TC_ID") or f"{cc}:{cxx}"
-        key = compute_cache_key(root, toolchain_id=tc_id, test_faults=test_faults,
-                                cc=cc, cxx=cxx, linker_flags=lld)
+        key = compute_cache_key(root, gpu_native_dir=resolved_gpu_dir, toolchain_id=tc_id,
+                                test_faults=test_faults, cc=cc, cxx=cxx, linker_flags=lld)
         cache_file = Path(cas_dir_str) / "win_gpu" / f"zan_invar_gpu_{'test' if test_faults else 'prod'}_{key}.dll"
         if cache_file.is_file():
             shutil.copy2(cache_file, out_abs)
@@ -153,10 +252,11 @@ def build_win_gpu(root: Path, out_path: Path, *, test_faults: bool = False,
             return out_abs
 
     with tempfile.TemporaryDirectory(prefix="zan_win_gpu_") as tmp:
-        c_cmd, cxx_cmd = build_commands(root, Path(tmp), out_abs, cc=cc, cxx=cxx, test_faults=test_faults)
-        if lld:
-            cxx_cmd = [cxx_cmd[0], *lld, *cxx_cmd[1:]]
-        for label, cmd in (("iv_wire.c", c_cmd), ("zan_invar_gpu.dll", cxx_cmd)):
+        steps = build_commands(root, Path(tmp), out_abs, gpu_native_dir=resolved_gpu_dir,
+                               cc=cc, cxx=cxx, test_faults=test_faults)
+        for label, cmd in steps:
+            if label == "zan_invar_gpu.dll" and lld:
+                cmd = [cmd[0], *lld, *cmd[1:]]
             proc = run(cmd, cwd=str(root), env=env_map, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                        text=True, encoding="utf-8", errors="replace")
             if proc.stdout:
@@ -179,9 +279,20 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--out", default=None, help="Output DLL path (defaults by --test-faults)")
     parser.add_argument("--test-faults", action="store_true",
                         help="Enable IV_D3D11_TEST and export zan_gpu_test_fault (test builds only)")
+    parser.add_argument("--gpu-native-dir", default=None,
+                        help="Pre-resolved pion-native gpu/native directory (skips pionc fetch)")
+    parser.add_argument("--offline", action="store_true",
+                        help="Pass --offline to pionc fetch --locked --json")
+    parser.add_argument("--resolve-gpu-native-dir", action="store_true",
+                        help="Resolve pion-native gpu/native via pionc fetch --locked --json and print it")
     args = parser.parse_args(argv)
+    if args.resolve_gpu_native_dir:
+        print(resolve_gpu_native_dir(REPO_ROOT, env=os.environ,
+                                     gpu_native_dir=args.gpu_native_dir, offline=args.offline))
+        return 0
     out = args.out or default_out_path(test_faults=args.test_faults)
-    build_win_gpu(REPO_ROOT, Path(out), test_faults=args.test_faults)
+    build_win_gpu(REPO_ROOT, Path(out), test_faults=args.test_faults,
+                  gpu_native_dir=args.gpu_native_dir, offline=args.offline)
     return 0
 
 

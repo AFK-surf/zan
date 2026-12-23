@@ -215,7 +215,7 @@ class NativeCI(unittest.TestCase):
                     env = self._base_win_ci_env(browser_changed=browser)
                     if reach_enabled:
                         env["ZAN_REACH_DIR"] = str(self.root)
-                    with mock.patch.object(run_win_ci, "_run_step", return_value=(0, "")) as step:
+                    with mock.patch.object(run_win_ci, "_run_step", return_value=(0, "/mock/gpu/native\n")) as step:
                         rc, out, _ = run_win_ci.run_lane_a(env, cwd=str(self.root), python_exe="python")
                     self.assertEqual(rc, 0, out)
                     first, second, third = step.call_args_list[:3]
@@ -254,7 +254,7 @@ class NativeCI(unittest.TestCase):
         win_inv = r"D:\a\_temp\zan-inventory-1-1.tsv"
         env = dict(self._base_win_ci_env(browser_changed=True), ZAN_REACH_DIR=win_reach, INVENTORY=win_inv)
         with mock.patch.object(run_win_ci.os.path, "exists", return_value=False), \
-                mock.patch.object(run_win_ci, "_run_step", return_value=(0, "")) as step:
+                mock.patch.object(run_win_ci, "_run_step", return_value=(0, "/mock/gpu/native\n")) as step:
             rc, out, _ = run_win_ci.run_lane_a(env, cwd=str(self.root), python_exe="python")
         self.assertEqual(rc, 0, out)
         second = step.call_args_list[1]
@@ -436,10 +436,10 @@ class NativeCI(unittest.TestCase):
         def fake_run(cmd, *, env: dict[str, str], cwd=None):
             cmd_list = list(cmd)
             if cmd_list[:4] == ["mock-pionc", "build", "--locked", "updater/pion/updater"]:
-                # Runs only after all Lane A Pion steps (shell_ui, zan_shell, dll, build_trace, remote_dll) finished:
+                # Runs only after all Lane A Pion steps (shell_ui, zan_shell, dll, build_trace, remote_dll, gpu_native_fetch) finished:
                 # strictly one pionc writes PION_CACHE_DIR at a time.
                 with lock:
-                    self.assertGreaterEqual(len(lane_a_steps), 5)
+                    self.assertGreaterEqual(len(lane_a_steps), 6)
                     prebuild_steps.append((cmd_list, dict(env)))
                 return 0, "updater built\n"
             if len(cmd_list) >= 2 and cmd_list[1] == "ui/scripts/run_win_tests.py":
@@ -457,7 +457,7 @@ class NativeCI(unittest.TestCase):
                 lane_a_steps.append((cmd_list, dict(env)))
             if "--expect-clear-fail" in cmd_list or cmd_list[-1] == os.path.join("ui", "out", "zan_invar_gpu.dll"):
                 overlap.wait()
-            if ("ui/scripts/build-win-gpu.py" in cmd_list or
+            if (("--out" in cmd_list and "ui/scripts/build-win-gpu.py" in cmd_list) or
                 "ui/deps/invar/packages/host/wire/iv_wire.c" in cmd_list or
                 "ui/deps/invar/packages/host_remote/native/remote_ops.c" in cmd_list or
                 "ui/scripts/remote_win_gpu_test.cpp" in cmd_list):
@@ -465,6 +465,8 @@ class NativeCI(unittest.TestCase):
             if cmd_list[0].endswith("remote_win_gpu_test.exe"):
                 self.assertEqual(len(gpu_threads), 5)
                 self.assertFalse(gpu_threads[0].is_alive())
+            if "--resolve-gpu-native-dir" in cmd_list:
+                return 0, "/mock/gpu/native\n"
             if cmd_list[0] == "mock-dumpbin":
                 return 0, "  1000 entry point\n  2 subsystem\n  2022 characteristics\n  ignored line\n"
             return 0, f"ok {' '.join(cmd_list)}\n"
@@ -493,18 +495,18 @@ class NativeCI(unittest.TestCase):
         self.assertNotIn("INVAR_NO_DCOMP", lane_b_steps[0][1])
         self.assertNotIn("INVAR_ALLOW_OPAQUE_CLEAR", lane_b_steps[0][1])
 
-        # Only steps 7..14 may interleave. Check each stream in actual invocation order.
-        self.assertEqual(len(lane_a_steps), 16)
+        # Only steps 8..15 may interleave. Check each stream in actual invocation order.
+        self.assertEqual(len(lane_a_steps), 17)
         self.assertEqual(len(set(gpu_threads)), 1)
-        parallel = lane_a_steps[7:15]
+        parallel = lane_a_steps[8:16]
         smoke = [step for step in parallel if step[0][0] == smoke_exec]
         gpu = [step for step in parallel if step[0][0] != smoke_exec]
         self.assertEqual((len(smoke), len(gpu)), (3, 5))
-        lane_a_steps[7:15] = smoke + gpu
+        lane_a_steps[8:16] = smoke + gpu
         cmds = [c for c, _ in lane_a_steps]
         envs = [e for _, e in lane_a_steps]
         remote_test_exec = str(self.root / "ui" / "out" / "remote_win_gpu_test.exe")
-        self.assertEqual(len(cmds), 16)
+        self.assertEqual(len(cmds), 17)
         self.assertEqual(cmds[0], ["mock-pionc", "test", "ui/packages/shell_ui"])
         self.assertNotIn("ZAN_RUNTIME_INVENTORY_OUT", envs[0])
         self.assertEqual(cmds[1], ["mock-pionc", "test", "ui/packages/zan_shell"])
@@ -513,27 +515,28 @@ class NativeCI(unittest.TestCase):
         self.assertNotIn("ZAN_RUNTIME_INVENTORY_OUT", envs[2])
         self.assertEqual(cmds[3], ["mock-py", "-B", "ui/scripts/real_browser/build_trace.py", "--inventory", env["INVENTORY"]])
         self.assertEqual(cmds[4], ["mock-py", "-B", "ui/scripts/build-win-remote.py", "--out", os.path.join("ui", "out", "zan_remote.dll")])
-        self.assertEqual(cmds[5][0], "mock-clang")
-        self.assertIn("-Wl,/STACK:16777216", cmds[5])
-        self.assertEqual(cmds[6][0], "mock-dumpbin")
-        self.assertEqual(cmds[7], [smoke_exec, os.path.join("ui", "out", "zan_invar_shell.dll"), "--expect-clear-fail"])
-        self.assertEqual(envs[7].get("INVAR_NO_DCOMP"), "1")
-        self.assertNotIn("INVAR_ALLOW_OPAQUE_CLEAR", envs[7])
-        self.assertEqual(cmds[8], [smoke_exec, os.path.join("ui", "out", "zan_invar_shell.dll"), "--sidebar-corners", os.path.join("ui", "out", "corners")])
-        self.assertNotIn("INVAR_NO_DCOMP", envs[8])
+        self.assertEqual(cmds[5], ["mock-py", "-B", "ui/scripts/build-win-gpu.py", "--resolve-gpu-native-dir"])
+        self.assertEqual(cmds[6][0], "mock-clang")
+        self.assertIn("-Wl,/STACK:16777216", cmds[6])
+        self.assertEqual(cmds[7][0], "mock-dumpbin")
+        self.assertEqual(cmds[8], [smoke_exec, os.path.join("ui", "out", "zan_invar_shell.dll"), "--expect-clear-fail"])
+        self.assertEqual(envs[8].get("INVAR_NO_DCOMP"), "1")
         self.assertNotIn("INVAR_ALLOW_OPAQUE_CLEAR", envs[8])
-        self.assertEqual(cmds[9], [smoke_exec, os.path.join("ui", "out", "zan_invar_shell.dll")])
+        self.assertEqual(cmds[9], [smoke_exec, os.path.join("ui", "out", "zan_invar_shell.dll"), "--sidebar-corners", os.path.join("ui", "out", "corners")])
         self.assertNotIn("INVAR_NO_DCOMP", envs[9])
-        self.assertEqual(envs[9].get("INVAR_ALLOW_OPAQUE_CLEAR"), "1")
-        self.assertEqual(cmds[10], ["mock-py", "-B", "ui/scripts/build-win-gpu.py", "--out", os.path.join("ui", "out", "zan_invar_gpu.dll")])
-        self.assertEqual(cmds[11], ["mock-py", "-B", "ui/scripts/build-win-gpu.py", "--test-faults", "--out", os.path.join("ui", "out", "zan_invar_gpu_test.dll")])
+        self.assertNotIn("INVAR_ALLOW_OPAQUE_CLEAR", envs[9])
+        self.assertEqual(cmds[10], [smoke_exec, os.path.join("ui", "out", "zan_invar_shell.dll")])
+        self.assertNotIn("INVAR_NO_DCOMP", envs[10])
+        self.assertEqual(envs[10].get("INVAR_ALLOW_OPAQUE_CLEAR"), "1")
+        self.assertEqual(cmds[11], ["mock-py", "-B", "ui/scripts/build-win-gpu.py", "--gpu-native-dir", "/mock/gpu/native", "--out", os.path.join("ui", "out", "zan_invar_gpu.dll")])
+        self.assertEqual(cmds[12], ["mock-py", "-B", "ui/scripts/build-win-gpu.py", "--test-faults", "--gpu-native-dir", "/mock/gpu/native", "--out", os.path.join("ui", "out", "zan_invar_gpu_test.dll")])
         iv_wire_obj_rel = os.path.join("ui", "out", "remote_win_gpu_iv_wire.o")
-        self.assertEqual(cmds[12], [
+        self.assertEqual(cmds[13], [
             "mock-clang", "-O2", "-c", "-Iui/deps/invar/packages/host/wire",
             "ui/deps/invar/packages/host/wire/iv_wire.c", "-o", iv_wire_obj_rel,
         ])
         remote_ops_obj_rel = os.path.join("ui", "out", "remote_win_gpu_remote_ops.o")
-        self.assertEqual(cmds[13], [
+        self.assertEqual(cmds[14], [
             "mock-clang", "-O2", "-c",
             "-Iui/deps/invar/packages/host/wire",
             "-Iui/deps/invar/packages/host/remote",
@@ -541,7 +544,7 @@ class NativeCI(unittest.TestCase):
             "ui/deps/invar/packages/host_remote/native/remote_ops.c",
             "-o", remote_ops_obj_rel,
         ])
-        self.assertEqual(cmds[14], [
+        self.assertEqual(cmds[15], [
             "mock-clang", "-std=c++20", "-O2", "-Wall", "-Wextra", "-Werror",
             "-Iengine/overlay/gpu/ipc/service/zan", "-Iengine/overlay/chrome/browser/ui/zan",
             "-Iui/native", "-Iui/deps/invar/packages/host/wire",
@@ -550,8 +553,8 @@ class NativeCI(unittest.TestCase):
             "-ld3d11", "-ldxgi", "-lole32",
             "-o", os.path.join("ui", "out", "remote_win_gpu_test.exe"),
         ])
-        self.assertEqual(envs[10:16], [envs[8]] * 6)
-        self.assertEqual(cmds[15], [
+        self.assertEqual(envs[11:17], [envs[9]] * 6)
+        self.assertEqual(cmds[16], [
             remote_test_exec,
             os.path.join("ui", "out", "zan_remote.dll"),
             os.path.join("ui", "out", "zan_invar_gpu.dll"),
@@ -564,7 +567,7 @@ class NativeCI(unittest.TestCase):
         self.assertIn("WIN_CI_LANES:", out)
         # Timing output is deterministic regardless of thread scheduling.
         self.assertRegex(out, r"LANE_A_STEPS: shell_ui [0-9.]+s, zan_shell [0-9.]+s, dll [0-9.]+s, build_trace [0-9.]+s, "
-                              r"remote_dll [0-9.]+s, win_embed_smoke\.c [0-9.]+s, dumpbin [0-9.]+s, smoke_r1 [0-9.]+s, "
+                              r"remote_dll [0-9.]+s, gpu_native_fetch [0-9.]+s, win_embed_smoke\.c [0-9.]+s, dumpbin [0-9.]+s, smoke_r1 [0-9.]+s, "
                               r"smoke_r2 [0-9.]+s, smoke_r3 [0-9.]+s, gpu_dll [0-9.]+s, gpu_test_dll [0-9.]+s, "
                               r"iv_wire\.c [0-9.]+s, remote_ops\.c [0-9.]+s, remote_win_gpu_test\.cpp [0-9.]+s, smoke [0-9.]+s, gpu_build [0-9.]+s, "
                               r"parallel_wall [0-9.]+s, remote_win_gpu_test [0-9.]+s\n")
@@ -581,13 +584,15 @@ class NativeCI(unittest.TestCase):
                     if cmd[0].endswith("win_embed_smoke.exe"):
                         smoke.append(threading.current_thread())
                         steps, code, name = smoke, smoke_rc, "smoke"
-                    elif ("ui/scripts/build-win-gpu.py" in cmd or
+                    elif (("--out" in cmd and "ui/scripts/build-win-gpu.py" in cmd) or
                           "ui/deps/invar/packages/host/wire/iv_wire.c" in cmd or
                           "ui/deps/invar/packages/host_remote/native/remote_ops.c" in cmd or
                           "ui/scripts/remote_win_gpu_test.cpp" in cmd):
                         gpu.append(threading.current_thread())
                         steps, code, name = gpu, gpu_rc, "gpu"
                     else:
+                        if "--resolve-gpu-native-dir" in cmd:
+                            return 0, "/mock/gpu/native\n"
                         if cmd[0].endswith("remote_win_gpu_test.exe"):
                             warp.append(cmd)
                         return 0, ""
@@ -668,7 +673,7 @@ class NativeCI(unittest.TestCase):
 
         def fake_run(cmd, *, env: dict[str, str], cwd=None):
             seen.append((list(cmd), dict(env)))
-            return 0, ""
+            return 0, "/mock/gpu/native\n" if "--resolve-gpu-native-dir" in cmd else ""
 
         with mock.patch.object(run_win_ci, "_run_step", side_effect=fake_run), \
                 mock.patch("sys.stdout", io.StringIO()):
@@ -712,7 +717,7 @@ class NativeCI(unittest.TestCase):
                 return 1, "WIN_OFFLINE_TESTS_FAILED: updater_wire_parity_test.py\n"
             if cmd_list[:4] == ["mock-pionc", "build", "--locked", "updater/pion/updater"]:
                 return 0xC0000005, "pionc crashed\n"
-            return 0, ""
+            return 0, "/mock/gpu/native\n" if "--resolve-gpu-native-dir" in cmd_list else ""
 
         buf = io.StringIO()
         with mock.patch.object(run_win_ci, "_run_step", side_effect=fake_run), \
@@ -737,9 +742,9 @@ class NativeCI(unittest.TestCase):
 
         def fake_run(cmd, *, env: dict[str, str], cwd=None):
             cmd_list = list(cmd)
-            if len(cmd_list) >= 3 and cmd_list[2] == "ui/scripts/build-win-remote.py":
+            if "--resolve-gpu-native-dir" in cmd_list:
                 pion_steps_done.set()
-                return 0, ""
+                return 0, "/mock/gpu/native\n"
             if cmd_list[0] == "mock-clang":
                 smoke_started.set()
                 # Win32 embed smoke overlaps concurrently with prebuild_updater.
@@ -1019,7 +1024,7 @@ class NativeCI(unittest.TestCase):
         def fake_run(cmd, *, env: dict[str, str], cwd=None):
             if len(cmd) >= 2 and cmd[1] == "ui/scripts/run_win_tests.py":
                 return 7, "lane b boom\n"
-            return 0, ""
+            return 0, "/mock/gpu/native\n" if "--resolve-gpu-native-dir" in cmd else ""
 
         with mock.patch.object(run_win_ci, "_run_step", side_effect=fake_run), \
                 mock.patch("sys.stdout", io.StringIO()):
@@ -1038,7 +1043,7 @@ class NativeCI(unittest.TestCase):
             if cmd_list[0] == env["ZAN_WIN_CDB_PATH"]:
                 cdb_calls.append(cmd_list)
                 return 0, "CDB_STACK_TRACE\n"
-            return 0, ""
+            return 0, "/mock/gpu/native\n" if "--resolve-gpu-native-dir" in cmd_list else ""
 
         buf = io.StringIO()
         with mock.patch.object(run_win_ci, "_run_step", side_effect=fake_run), \
@@ -1091,7 +1096,7 @@ class NativeCI(unittest.TestCase):
             def fake_run(cmd, *, env: dict[str, str], cwd=None, code=raw_rc):
                 if len(cmd) >= 2 and cmd[1] == "ui/scripts/run_win_tests.py":
                     return code, "crash\n"
-                return 0, ""
+                return 0, "/mock/gpu/native\n" if "--resolve-gpu-native-dir" in cmd else ""
 
             buf = io.StringIO()
             with mock.patch.object(run_win_ci, "_run_step", side_effect=fake_run), \
@@ -1179,7 +1184,7 @@ class NativeCI(unittest.TestCase):
                     threading.Event().wait(0.01)
                 observed["exists_after"] = os.path.exists(boost_path) if boost_path else None
                 return 0, "WIN_OFFLINE_TESTS_OK\n"
-            return 0, ""
+            return 0, "/mock/gpu/native\n" if "--resolve-gpu-native-dir" in cmd_list else ""
 
         orig_lane_a = run_win_ci.run_lane_a
 
