@@ -12,9 +12,11 @@
 #   GITHUB_OUTPUT    if set, outputs are appended here; otherwise printed to stdout
 #   GH_TOKEN         read-only Actions token for main pushes and scheduled runs
 #
-# Outputs: updater, updater_win, updater_win_sfx, installer, ui_mac, ui_offline, ui_win, ui_win_pr, browser, patch_cold (which jobs and steps run) and leak_long (see the
+# Outputs: updater, updater_win, updater_win_sfx, updater_mac, installer, ui_mac, ui_offline, ui_win, ui_win_pr, browser, patch_cold (which jobs and steps run) and leak_long (see the
 # end of this script). updater is the Linux job (Pion updater tests, Node script checks, test-classify-ci-changes.sh); updater_win
 # runs Windows updater tests. updater_win_sfx follows it except for scheduled or queue-verified cache refreshes.
+# updater_mac runs updater/pion's tests inside native-ui on macOS (for updater/pion/**, ui/deps.env, unknown paths,
+# push, workflow_dispatch, or empty diffs).
 # ui_win_pr narrows pull_request runs of native-ui-win to Windows-specific UI/reach-cache/overlay/CI paths.
 # browser is the real browser cases on two desktops after each native UI job. patch_cold runs patch-manifest.mjs cold-check
 # on the pinned Chromium commit for what the patch applier reads.
@@ -32,10 +34,10 @@ CHANGED_RAW="$(mktemp)"
 trap 'rm -f "${CHANGED_RAW}"' EXIT
 
 emit_outputs() {
-  local updater="$1" updater_win="$2" installer="$3" ui_mac="$4" ui_offline="$5" ui_win="$6" ui_win_pr="$7" browser="$8" leak_long="$9" patch_cold="${10}" updater_win_sfx="${11}"
+  local updater="$1" updater_win="$2" installer="$3" ui_mac="$4" ui_offline="$5" ui_win="$6" ui_win_pr="$7" browser="$8" leak_long="$9" patch_cold="${10}" updater_win_sfx="${11}" updater_mac="${12}"
   local lines
-  lines="$(printf 'updater=%s\nupdater_win=%s\nupdater_win_sfx=%s\ninstaller=%s\nui_mac=%s\nui_offline=%s\nui_win=%s\nui_win_pr=%s\nbrowser=%s\nleak_long=%s\npatch_cold=%s' \
-    "${updater}" "${updater_win}" "${updater_win_sfx}" "${installer}" "${ui_mac}" "${ui_offline}" "${ui_win}" "${ui_win_pr}" "${browser}" "${leak_long}" "${patch_cold}")"
+  lines="$(printf 'updater=%s\nupdater_win=%s\nupdater_win_sfx=%s\nupdater_mac=%s\ninstaller=%s\nui_mac=%s\nui_offline=%s\nui_win=%s\nui_win_pr=%s\nbrowser=%s\nleak_long=%s\npatch_cold=%s' \
+    "${updater}" "${updater_win}" "${updater_win_sfx}" "${updater_mac}" "${installer}" "${ui_mac}" "${ui_offline}" "${ui_win}" "${ui_win_pr}" "${browser}" "${leak_long}" "${patch_cold}")"
   if [[ -n "${GITHUB_OUTPUT:-}" ]]; then
     printf '%s\n' "${lines}" >> "${GITHUB_OUTPUT}"
   else
@@ -45,7 +47,7 @@ emit_outputs() {
 
 fallback_all_true() {
   echo "Fallback to full CI matrix: $1" >&2
-  emit_outputs true true true true true true true true true true true
+  emit_outputs true true true true true true true true true true true true
   exit 0
 }
 
@@ -63,11 +65,11 @@ emit_main_plan() {
     helper="$(cd "$(dirname "$0")" && pwd)/main-ci-reuse.py"
     skip="$(cd "${REPO_DIR}" && python3 -I -B "${helper}" "${args[@]}" "${groups[@]}")" || skip=run
     echo "Main CI reuse for ${HEAD_SHA}: ${skip}" >&2
-    for key in updater updater_win updater_win_sfx installer ui_mac ui_offline ui_win ui_win_pr browser leak_long patch_cold; do
+    for key in updater updater_win updater_win_sfx updater_mac installer ui_mac ui_offline ui_win ui_win_pr browser leak_long patch_cold; do
       if [[ " ${skip} " == *" ${key} "* ]]; then printf -v "${key}" false; fi
     done
   fi
-  emit_outputs "${updater}" "${updater_win}" "${installer}" "${ui_mac}" "${ui_offline}" "${ui_win}" "${ui_win_pr}" "${browser}" "${leak_long}" "${patch_cold}" "${updater_win_sfx}"
+  emit_outputs "${updater}" "${updater_win}" "${installer}" "${ui_mac}" "${ui_offline}" "${ui_win}" "${ui_win_pr}" "${browser}" "${leak_long}" "${patch_cold}" "${updater_win_sfx}" "${updater_mac}"
 }
 
 case "${EVENT_NAME}" in
@@ -75,11 +77,11 @@ case "${EVENT_NAME}" in
   push) BASE_SHA="${PUSH_BEFORE_SHA}" ;;
   merge_group) BASE_SHA="${MERGE_GROUP_BASE_SHA}" ;;
   schedule)
-    updater=false updater_win=true updater_win_sfx=false installer=true ui_mac=true ui_offline=true ui_win=true ui_win_pr=false browser=false leak_long=false patch_cold=true
+    updater=false updater_win=true updater_win_sfx=false updater_mac=false installer=true ui_mac=true ui_offline=true ui_win=true ui_win_pr=false browser=false leak_long=false patch_cold=true
     emit_main_plan --schedule
     exit 0
     ;;
-  workflow_dispatch) emit_outputs true true true true true true true true true true true; exit 0 ;;
+  workflow_dispatch) emit_outputs true true true true true true true true true true true true; exit 0 ;;
   *) fallback_all_true "event '${EVENT_NAME}' has no diff base" ;;
 esac
 
@@ -106,6 +108,7 @@ chmod 400 "${CHANGED_RAW}"
 
 updater=false
 updater_win=false
+updater_mac=false
 installer=false
 ui=false
 ui_win_pr=false
@@ -133,7 +136,7 @@ while :; do
       ;;
     ui/deps.env|installer/deps.env)
       # Both updater parity steps also read the Pion pin from ui/deps.env.
-      if [[ "${p}" == ui/deps.env ]]; then updater=true; updater_win=true; fi
+      if [[ "${p}" == ui/deps.env ]]; then updater=true; updater_win=true; updater_mac=true; fi
       installer=true
       ui=true
       browser=true
@@ -163,8 +166,17 @@ while :; do
       # that branches on macOS to this arm.
       updater=true
       updater_win=true
+      updater_mac=true
       installer=true
       ui=true
+      ;;
+    updater/pion/*)
+      # Keep ui=false so standalone non-macOS-branch updater PRs do not occupy macos-15, while still setting
+      # updater_mac=true so any mixed updater/pion + UI PR runs the full updater/pion suite on macOS.
+      updater=true
+      updater_win=true
+      updater_mac=true
+      installer=true
       ;;
     updater/*|installer/*|scripts/release/*)
       updater=true
@@ -206,6 +218,7 @@ while :; do
       # Fail-closed: any unknown path, ci.yml, release.yml, .github/actions/*, other .github/scripts/*, etc.
       updater=true
       updater_win=true
+      updater_mac=true
       installer=true
       ui=true
       ui_win_pr=true
@@ -231,6 +244,7 @@ done < "${CHANGED_RAW}"
 
 if [[ "${seen}" -eq 0 ]]; then
   echo "(none)" >&2
+  updater_mac=true
 fi
 
 # leak_long: whether the native UI job runs the long form of its leak gate too. ui/scripts/verify-native-ui.sh holds
@@ -249,7 +263,8 @@ ui_mac=$ui
 ui_offline=$ui
 ui_win=$ui
 if [[ "${EVENT_NAME}" == push ]]; then
+  updater_mac=true
   emit_main_plan
 else
-  emit_outputs "${updater}" "${updater_win}" "${installer}" "${ui_mac}" "${ui_offline}" "${ui_win}" "${ui_win_pr}" "${browser}" "${leak_long}" "${patch_cold}" "${updater_win_sfx}"
+  emit_outputs "${updater}" "${updater_win}" "${installer}" "${ui_mac}" "${ui_offline}" "${ui_win}" "${ui_win_pr}" "${browser}" "${leak_long}" "${patch_cold}" "${updater_win_sfx}" "${updater_mac}"
 fi

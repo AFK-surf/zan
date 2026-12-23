@@ -332,18 +332,29 @@ test_ui_package() {
   fi
 }
 
+t_ms() { perl -MTime::HiRes=time -e 'printf "%d\n", time()*1000' 2>/dev/null || echo $(( SECONDS * 1000 )); }
+
 run_pion_tests() {
+  local _t
+  _t="$(t_ms)"
   (cd "$ROOT" && test_ui_package shell_ui)
+  echo "[timing] pion_test_shell_ui: $(( $(t_ms) - _t ))ms"
+  _t="$(t_ms)"
   if [ "${ZAN_BUILD_TRACE:-0}" = 1 ]; then
     (cd "$ROOT" && ZAN_RUNTIME_INVENTORY_OUT="$SELF_DIR/inventory.tsv" test_ui_package zan_shell)
   else
     (cd "$ROOT" && test_ui_package zan_shell)
   fi
+  echo "[timing] pion_test_zan_shell: $(( $(t_ms) - _t ))ms"
   if [ "${ZAN_BUILD_TRACE:-0}" = 1 ]; then
+    _t="$(t_ms)"
     (cd "$ROOT" && python3 -B ui/scripts/real_browser/build_trace.py --inventory "$SELF_DIR/inventory.tsv")
+    echo "[timing] pion_test_build_trace: $(( $(t_ms) - _t ))ms"
   fi
   if [ "${ZAN_RUN_UPDATER_TESTS:-0}" = 1 ]; then
+    _t="$(t_ms)"
     (cd "$ROOT" && "$PIONC" test --locked --json updater/pion)
+    echo "[timing] pion_test_updater_pion: $(( $(t_ms) - _t ))ms"
   fi
 }
 
@@ -356,7 +367,6 @@ else
   TMP_BIN="$(mktemp -t zan_appkit_smoke.XXXXXX)"
   LEAK_BIN="$(mktemp -t zan_appkit_leak_gate.XXXXXX)"
   SELF_DIR="$(mktemp -d -t zan_leak_self_check.XXXXXX)"
-  t_ms() { perl -MTime::HiRes=time -e 'printf "%d\n", time()*1000' 2>/dev/null || echo $(( SECONDS * 1000 )); }
   # Drain all background jobs before removing scratch dirs, even on early failure.
   trap 'wait 2>/dev/null || true; rm -rf "$GATE_DIR" "$TMP_BIN" "$LEAK_BIN" "$SELF_DIR"' EXIT
 

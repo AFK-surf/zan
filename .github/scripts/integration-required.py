@@ -13,7 +13,7 @@ import json
 import os
 import sys
 
-OUTPUTS = ("updater", "updater_win", "updater_win_sfx", "installer", "ui_mac", "ui_offline", "ui_win", "ui_win_pr", "browser", "leak_long", "patch_cold")
+OUTPUTS = ("updater", "updater_win", "updater_win_sfx", "updater_mac", "installer", "ui_mac", "ui_offline", "ui_win", "ui_win_pr", "browser", "leak_long", "patch_cold")
 
 # One definition for both --spec and the gate. Ready and draft PRs use the same updater checks.
 def job(name, output, *excluded, pr_output=None, only_aliases=()):
@@ -89,7 +89,7 @@ def judge(needs, event):
         bad(f"{event} must not set only_job={only_job!r}")
     if event == "workflow_dispatch" and only_job and only_job not in JOBS:
         bad(f"workflow_dispatch unknown only_job={only_job!r}")
-    if event == "schedule" and any(outputs[k] for k in ("updater", "updater_win_sfx", "browser", "leak_long", "ui_win_pr")):
+    if event == "schedule" and any(outputs[k] for k in ("updater", "updater_win_sfx", "updater_mac", "browser", "leak_long", "ui_win_pr")):
         bad("schedule may only select cache jobs")
     if outputs.get("ui_win_pr") and not outputs.get("ui_win"):
         bad("changes: ui_win_pr=true requires ui_win=true")
