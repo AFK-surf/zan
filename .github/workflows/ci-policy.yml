@@ -29,8 +29,5 @@ jobs:
       # The one job that waits on Apple may run to 45 (release.yml says why); every step of it that is not the
       # notarization keeps an explicit limit of its own.
       allow-notarize-timeouts: release.yml:macos-arm64
-      # The release's desktop checks run their two suites (profiles, layout) as two jobs on one runner label, each
-      # under its 5-minute limit; folding them into one job is a change of its own.
-      allow-legacy-shards: browser-desktops.yml:desktop=2
       require-timing: true
       forbid-pr-cache-save: true

@@ -36,14 +36,10 @@ permissions:
 
 jobs:
   desktop:
-    name: ${{ matrix.suite }}
+    name: desktop
     if: inputs.repeats == '1' && inputs.suites == 'all'
-    strategy:
-      fail-fast: false
-      matrix:
-        suite: [profiles, layout]
     runs-on: ${{ inputs.platform == 'win32-x64' && 'windows-2022' || 'macos-15' }}
-    timeout-minutes: 5
+    timeout-minutes: 8
     env:
       ZAN_VERSION: ${{ inputs.version }}
       ZAN_CAPTURE_CRASHPAD: ${{ inputs.platform == 'win32-x64' }}
@@ -68,26 +64,62 @@ jobs:
           $sw = [Diagnostics.Stopwatch]::StartNew()
           # Registered before checkout and artifact download create them, so no existence check.
           # Only CI DLL runs turn Defender off; release installer runs keep the runner default.
-          $paths = @($env:GITHUB_WORKSPACE, $env:RUNNER_TEMP, $env:RUNNER_TOOL_CACHE, (Join-Path $env:USERPROFILE ".cache"), $env:LOCALAPPDATA) |
-            Where-Object { $_ }
-          $ps = [powershell]::Create()
-          [void]$ps.AddScript({
-            param($paths)
-            try { Set-MpPreference -DisableRealtimeMonitoring $true -ErrorAction Stop } catch { $err = " ($($_.Exception.Message))" }
-            try { Add-MpPreference -ExclusionPath $paths -ErrorAction Stop; $ex = "excluded $($paths.Count) dirs" }
-            catch { $ex = "exclusions skipped: $($_.Exception.Message)" }
-            try { $rtp = if ((Get-MpComputerStatus).RealTimeProtectionEnabled) { "enabled$err" } else { "disabled" } }
-            catch { $rtp = "unknown: $($_.Exception.Message)" }
-            "Defender rtp=$rtp; $ex"
-          }).AddArgument($paths)
-          $run = $ps.BeginInvoke()
-          if ($run.AsyncWaitHandle.WaitOne(12000)) {
-            Write-Host "$($ps.EndInvoke($run)); configured in $($sw.ElapsedMilliseconds) ms"
+          $paths = [string[]]@(@($env:GITHUB_WORKSPACE, $env:RUNNER_TEMP, $env:RUNNER_TOOL_CACHE, (Join-Path $env:USERPROFILE ".cache"), $env:LOCALAPPDATA) |
+            Where-Object { $_ })
+          # Call native CimCmdlets directly (~0.2-0.5 s) to avoid loading the slow Defender CDXML/WinCompat module on pwsh;
+          # fall back to the CDXML cmdlets inside a 12 s bounded runspace only if CIM fails.
+          $ns = 'root/Microsoft/Windows/Defender'
+          $setVia = 'cim'
+          $needFallback = $false
+          try {
+            $r = Invoke-CimMethod -Namespace $ns -ClassName MSFT_MpPreference -MethodName Set -Arguments @{ DisableRealtimeMonitoring = $true } -ErrorAction Stop
+            if ($null -ne $r -and $null -ne $r.ReturnValue -and $r.ReturnValue -ne 0) { throw "ReturnValue=$($r.ReturnValue)" }
+          } catch {
+            $setVia = 'cim-err'
+            $needFallback = $true
+          }
+          $statVia = 'cim'
+          $rtp = try {
+            $st = Get-CimInstance -Namespace $ns -ClassName MSFT_MpComputerStatus -ErrorAction Stop
+            if ($null -eq $st -or $null -eq $st.RealTimeProtectionEnabled) { throw 'missing RealTimeProtectionEnabled' }
+            if ($st.RealTimeProtectionEnabled) { 'enabled' } else { 'disabled' }
+          } catch {
+            $statVia = 'cim-err'
+            $needFallback = $true
+            'unknown'
+          }
+          $ex = 'skipped (rtp=disabled)'
+          if ($rtp -ne 'disabled' -and -not $needFallback) {
+            try {
+              $r = Invoke-CimMethod -Namespace $ns -ClassName MSFT_MpPreference -MethodName Add -Arguments @{ ExclusionPath = $paths } -ErrorAction Stop
+              if ($null -ne $r -and $null -ne $r.ReturnValue -and $r.ReturnValue -ne 0) { throw "ReturnValue=$($r.ReturnValue)" }
+              $ex = "excluded $($paths.Count) dirs (cim)"
+            } catch {
+              $needFallback = $true
+            }
+          }
+          if ($needFallback) {
+            $ps = [powershell]::Create()
+            [void]$ps.AddScript({
+              param($paths)
+              try { Set-MpPreference -DisableRealtimeMonitoring $true -ErrorAction Stop } catch { $err = " ($($_.Exception.Message))" }
+              try { Add-MpPreference -ExclusionPath $paths -ErrorAction Stop; $ex = "excluded $($paths.Count) dirs" }
+              catch { $ex = "exclusions skipped: $($_.Exception.Message)" }
+              try { $rtp = if ((Get-MpComputerStatus).RealTimeProtectionEnabled) { "enabled$err" } else { "disabled" } }
+              catch { $rtp = "unknown: $($_.Exception.Message)" }
+              "Defender rtp=$rtp; $ex (cmdlet fallback)"
+            }).AddArgument($paths)
+            $run = $ps.BeginInvoke()
+            if ($run.AsyncWaitHandle.WaitOne(12000)) {
+              Write-Host "$($ps.EndInvoke($run)); configured in $($sw.ElapsedMilliseconds) ms (set=$setVia status=$statVia)"
+            } else {
+              [void]$ps.BeginStop($null, $null)
+              Write-Host "::warning title=Defender::not configured after $($sw.ElapsedMilliseconds) ms; continuing with the runner default"
+              [Console]::Out.Flush()
+              [Environment]::Exit(0)
+            }
           } else {
-            [void]$ps.BeginStop($null, $null)
-            Write-Host "::warning title=Defender::not configured after $($sw.ElapsedMilliseconds) ms; continuing with the runner default"
-            [Console]::Out.Flush()
-            [Environment]::Exit(0)
+            Write-Host "Defender rtp=$rtp; $ex; configured in $($sw.ElapsedMilliseconds) ms (set=$setVia status=$statVia)"
           }
 
       - uses: actions/checkout@v4
@@ -100,7 +132,6 @@ jobs:
         id: verify_artifact
         shell: bash
         env:
-          SUITE: ${{ matrix.suite }}
           GH_TOKEN: ${{ github.token }}
           PLATFORM: ${{ inputs.platform }}
           ART_ID: ${{ inputs.artifact_id }}
@@ -109,7 +140,7 @@ jobs:
           if [[ "$RUNNER_OS" == Windows ]]; then
             ZAN_GIT_BASH="$(cygpath -w "${BASH%.[eE][xX][eE]}.exe")"
             export ZAN_GIT_BASH
-            if [[ -z "$ZAN_VERSION" && "$SUITE" == layout ]]; then
+            if [[ -z "$ZAN_VERSION" ]]; then
               printf 'ZAN_GIT_BASH=%s\n' "$ZAN_GIT_BASH" >> "$GITHUB_OUTPUT"
             fi
           fi
@@ -146,18 +177,15 @@ jobs:
           platform: ${{ inputs.platform }}
           version: ${{ inputs.version }}
 
-      - name: Run ${{ matrix.suite }}
+      - name: Run profiles
         id: suite
-        timeout-minutes: ${{ matrix.suite == 'profiles' && 3 || 2 }}
+        timeout-minutes: 3
         shell: bash
-        env:
-          SUITE: ${{ matrix.suite }}
-        run: python ui/scripts/real_browser/profiles.py --suite "$SUITE" "$CANDIDATE_FLAG" "$CANDIDATE"
+        run: python ui/scripts/real_browser/profiles.py --suite profiles "$CANDIDATE_FLAG" "$CANDIDATE"
 
-      # Use the time left on desktop A, including shutdown and cleanup.
       - name: Run multiselect
         id: multiselect
-        if: success() && matrix.suite == 'profiles' && inputs.version == ''
+        if: success() && inputs.version == ''
         shell: bash
         env:
           ENGINE_EXE: ${{ steps.suite.outputs.engine_exe }}
@@ -167,7 +195,7 @@ jobs:
           python ui/scripts/real_browser/multiselect.py --exe "${ENGINE_EXE:?}" --ui "${CANDIDATE:?}"
 
       - name: Run sidebar
-        if: success() && matrix.suite == 'profiles' && steps.suite.outcome == 'success' && (inputs.version != '' || steps.multiselect.outcome == 'success')
+        if: success() && steps.suite.outcome == 'success' && (inputs.version != '' || steps.multiselect.outcome == 'success')
         timeout-minutes: 2
         shell: bash
         env:
@@ -182,8 +210,14 @@ jobs:
             python ui/scripts/real_browser/profiles.py --suite sidebar --exe "${ENGINE_EXE:?}" --ui "${CANDIDATE:?}"
           fi
 
+      - name: Run layout
+        if: success()
+        timeout-minutes: 2
+        shell: bash
+        run: python ui/scripts/real_browser/profiles.py --suite layout "$CANDIDATE_FLAG" "$CANDIDATE"
+
       - name: Verify trace ${{ inputs.trace_id }} sha256:${{ inputs.trace_digest }}
-        if: inputs.version == '' && matrix.suite == 'layout' && inputs.trace_id != ''
+        if: inputs.version == '' && inputs.trace_id != ''
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
@@ -194,7 +228,7 @@ jobs:
         run: python .github/scripts/browser_desktops.py trace "$PLATFORM" "$TRACE_ID" "$TRACE_DIGEST"
 
       - name: Run trace
-        if: inputs.version == '' && matrix.suite == 'layout' && inputs.trace_id != ''
+        if: inputs.version == '' && inputs.trace_id != ''
         timeout-minutes: 2
         shell: bash
         env:
@@ -204,14 +238,14 @@ jobs:
       - name: Summarize Windows browser crashes
         if: failure() && runner.os == 'Windows'
         env:
-          SUITE: ${{ matrix.suite }}
+          SUITE: desktop
         run: python ui/scripts/real_browser/crash_artifacts.py
 
       - name: Upload Windows browser crashes
         if: failure() && runner.os == 'Windows'
         uses: actions/upload-artifact@v4
         with:
-          name: browser-crashes-win32-x64-${{ matrix.suite }}-${{ github.run_attempt }}
+          name: browser-crashes-win32-x64-desktop-${{ github.run_attempt }}
           path: |
             ${{ runner.temp }}/zan-crashes/**/*.dmp
             ${{ runner.temp }}/zan-crashes/**/*.json
@@ -264,26 +298,62 @@ jobs:
         shell: pwsh
         run: |
           $sw = [Diagnostics.Stopwatch]::StartNew()
-          $paths = @($env:GITHUB_WORKSPACE, $env:RUNNER_TEMP, $env:RUNNER_TOOL_CACHE, (Join-Path $env:USERPROFILE ".cache"), $env:LOCALAPPDATA) |
-            Where-Object { $_ }
-          $ps = [powershell]::Create()
-          [void]$ps.AddScript({
-            param($paths)
-            try { Set-MpPreference -DisableRealtimeMonitoring $true -ErrorAction Stop } catch { $err = " ($($_.Exception.Message))" }
-            try { Add-MpPreference -ExclusionPath $paths -ErrorAction Stop; $ex = "excluded $($paths.Count) dirs" }
-            catch { $ex = "exclusions skipped: $($_.Exception.Message)" }
-            try { $rtp = if ((Get-MpComputerStatus).RealTimeProtectionEnabled) { "enabled$err" } else { "disabled" } }
-            catch { $rtp = "unknown: $($_.Exception.Message)" }
-            "Defender rtp=$rtp; $ex"
-          }).AddArgument($paths)
-          $run = $ps.BeginInvoke()
-          if ($run.AsyncWaitHandle.WaitOne(12000)) {
-            Write-Host "$($ps.EndInvoke($run)); configured in $($sw.ElapsedMilliseconds) ms"
+          $paths = [string[]]@(@($env:GITHUB_WORKSPACE, $env:RUNNER_TEMP, $env:RUNNER_TOOL_CACHE, (Join-Path $env:USERPROFILE ".cache"), $env:LOCALAPPDATA) |
+            Where-Object { $_ })
+          # Call native CimCmdlets directly (~0.2-0.5 s) to avoid loading the slow Defender CDXML/WinCompat module on pwsh;
+          # fall back to the CDXML cmdlets inside a 12 s bounded runspace only if CIM fails.
+          $ns = 'root/Microsoft/Windows/Defender'
+          $setVia = 'cim'
+          $needFallback = $false
+          try {
+            $r = Invoke-CimMethod -Namespace $ns -ClassName MSFT_MpPreference -MethodName Set -Arguments @{ DisableRealtimeMonitoring = $true } -ErrorAction Stop
+            if ($null -ne $r -and $null -ne $r.ReturnValue -and $r.ReturnValue -ne 0) { throw "ReturnValue=$($r.ReturnValue)" }
+          } catch {
+            $setVia = 'cim-err'
+            $needFallback = $true
+          }
+          $statVia = 'cim'
+          $rtp = try {
+            $st = Get-CimInstance -Namespace $ns -ClassName MSFT_MpComputerStatus -ErrorAction Stop
+            if ($null -eq $st -or $null -eq $st.RealTimeProtectionEnabled) { throw 'missing RealTimeProtectionEnabled' }
+            if ($st.RealTimeProtectionEnabled) { 'enabled' } else { 'disabled' }
+          } catch {
+            $statVia = 'cim-err'
+            $needFallback = $true
+            'unknown'
+          }
+          $ex = 'skipped (rtp=disabled)'
+          if ($rtp -ne 'disabled' -and -not $needFallback) {
+            try {
+              $r = Invoke-CimMethod -Namespace $ns -ClassName MSFT_MpPreference -MethodName Add -Arguments @{ ExclusionPath = $paths } -ErrorAction Stop
+              if ($null -ne $r -and $null -ne $r.ReturnValue -and $r.ReturnValue -ne 0) { throw "ReturnValue=$($r.ReturnValue)" }
+              $ex = "excluded $($paths.Count) dirs (cim)"
+            } catch {
+              $needFallback = $true
+            }
+          }
+          if ($needFallback) {
+            $ps = [powershell]::Create()
+            [void]$ps.AddScript({
+              param($paths)
+              try { Set-MpPreference -DisableRealtimeMonitoring $true -ErrorAction Stop } catch { $err = " ($($_.Exception.Message))" }
+              try { Add-MpPreference -ExclusionPath $paths -ErrorAction Stop; $ex = "excluded $($paths.Count) dirs" }
+              catch { $ex = "exclusions skipped: $($_.Exception.Message)" }
+              try { $rtp = if ((Get-MpComputerStatus).RealTimeProtectionEnabled) { "enabled$err" } else { "disabled" } }
+              catch { $rtp = "unknown: $($_.Exception.Message)" }
+              "Defender rtp=$rtp; $ex (cmdlet fallback)"
+            }).AddArgument($paths)
+            $run = $ps.BeginInvoke()
+            if ($run.AsyncWaitHandle.WaitOne(12000)) {
+              Write-Host "$($ps.EndInvoke($run)); configured in $($sw.ElapsedMilliseconds) ms (set=$setVia status=$statVia)"
+            } else {
+              [void]$ps.BeginStop($null, $null)
+              Write-Host "::warning title=Defender::not configured after $($sw.ElapsedMilliseconds) ms; continuing with the runner default"
+              [Console]::Out.Flush()
+              [Environment]::Exit(0)
+            }
           } else {
-            [void]$ps.BeginStop($null, $null)
-            Write-Host "::warning title=Defender::not configured after $($sw.ElapsedMilliseconds) ms; continuing with the runner default"
-            [Console]::Out.Flush()
-            [Environment]::Exit(0)
+            Write-Host "Defender rtp=$rtp; $ex; configured in $($sw.ElapsedMilliseconds) ms (set=$setVia status=$statVia)"
           }
 
       - uses: actions/checkout@v4
