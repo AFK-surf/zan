@@ -8,11 +8,14 @@
 #include "base/files/file_util.h"
 #include "base/json/json_reader.h"
 #include "base/logging.h"
+#include "base/no_destructor.h"
 #include "base/path_service.h"
+#include "base/process/kill.h"
 #include "base/process/launch.h"
 #include "base/process/process.h"
 #include "base/process/process_handle.h"
 #include "base/strings/string_number_conversions.h"
+#include "base/synchronization/lock.h"
 #include "base/time/time.h"
 #include "build/build_config.h"
 #if defined(_WIN32)
@@ -30,7 +33,9 @@
 #include <CoreFoundation/CoreFoundation.h>
 #include <climits>
 #include <cstdlib>
+#include <dispatch/dispatch.h>
 #include <dlfcn.h>
+#include <sys/wait.h>
 #endif
 #endif
 #include "chrome/common/chrome_paths.h"
@@ -275,6 +280,59 @@ bool HasRequiredMachineFiles(const base::FilePath& install_root_path,
          IsRegularNonDirFile(install_root_path.AppendASCII("Uninstall.exe"));
 }
 
+#if BUILDFLAG(IS_MAC)
+void OnMacChildProcessExited(void* context) {
+  auto* source = static_cast<dispatch_source_t>(context);
+  const pid_t pid = static_cast<pid_t>(dispatch_source_get_handle(source));
+  int status = 0;
+  // XNU posts NOTE_EXIT before transitioning the child to SZOMB, so a
+  // non-blocking waitpid can transiently return 0. Block on the utility queue
+  // until the exiting child is actually reaped (or ECHILD).
+  while (::waitpid(pid, &status, 0) < 0 && errno == EINTR) {
+  }
+  dispatch_source_cancel(source);
+}
+
+void OnMacChildProcessReaperCancelled(void* context) {
+  dispatch_release(static_cast<dispatch_source_t>(context));
+}
+
+void ReapMacChildProcessBlocking(void* context) {
+  const pid_t pid = static_cast<pid_t>(reinterpret_cast<intptr_t>(context));
+  int status = 0;
+  while (::waitpid(pid, &status, 0) < 0 && errno == EINTR) {
+  }
+}
+#endif
+
+void ReapChildProcessAsync(base::Process proc) {
+#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS)
+  base::EnsureProcessGetsReaped(std::move(proc));
+#elif BUILDFLAG(IS_MAC)
+  const pid_t pid = proc.Pid();
+  if (pid <= 0) {
+    return;
+  }
+  dispatch_queue_t queue = dispatch_get_global_queue(QOS_CLASS_UTILITY, 0);
+  dispatch_source_t source = dispatch_source_create(
+      DISPATCH_SOURCE_TYPE_PROC, static_cast<uintptr_t>(pid),
+      DISPATCH_PROC_EXIT, queue);
+  if (!source) {
+    dispatch_async_f(queue,
+                     reinterpret_cast<void*>(static_cast<intptr_t>(pid)),
+                     &ReapMacChildProcessBlocking);
+    return;
+  }
+  dispatch_set_context(source, source);
+  dispatch_source_set_event_handler_f(source, &OnMacChildProcessExited);
+  dispatch_source_set_cancel_handler_f(source,
+                                       &OnMacChildProcessReaperCancelled);
+  dispatch_resume(source);
+#else
+  (void)proc;
+#endif
+}
+
 }  // namespace
 
 base::FilePath GetZanUserDataDir() {
@@ -295,10 +353,18 @@ base::FilePath GetZanExecutableDir() {
 
 namespace {
 
-UpdateStatusInfo ReadUpdateStatus(const base::FilePath& user_data_dir,
-                                  const base::FilePath& exe_dir,
-                                  bool updater_known_running) {
+struct ReadUpdateStatusResult {
   UpdateStatusInfo info;
+  bool check_lock_held = false;
+  int64_t status_age_seconds = -1;
+};
+
+ReadUpdateStatusResult ReadUpdateStatusWithMeta(
+    const base::FilePath& user_data_dir,
+    const base::FilePath& exe_dir,
+    bool updater_known_running) {
+  ReadUpdateStatusResult result;
+  UpdateStatusInfo& info = result.info;
   const ResolvedUpdaterPaths paths = ResolveUpdaterPaths(
       exe_dir.AsUTF8Unsafe(), IsMacPlatform(), ConfirmedWindowsMachineRoot(),
       ResolveMacOriginalAppBundle(exe_dir));
@@ -314,13 +380,14 @@ UpdateStatusInfo ReadUpdateStatus(const base::FilePath& user_data_dir,
   }
 
   if (user_data_dir.empty()) {
-    return info;
+    return result;
   }
   const base::FilePath updates_dir = user_data_dir.AppendASCII("updates");
   const base::FilePath status_path = updates_dir.AppendASCII("status.json");
   const bool check_running =
       updater_known_running ||
       IsCheckLockHeld(updates_dir.AppendASCII("check.lock"));
+  result.check_lock_held = check_running;
   StagedAppTarget staged;
   if (IsMacPlatform()) {
     if (auto pend = ReadJsonDictFile(updates_dir.AppendASCII("pending.json"))) {
@@ -467,6 +534,7 @@ UpdateStatusInfo ReadUpdateStatus(const base::FilePath& user_data_dir,
     info.message = ReadStringField(*st, "message");
     info.source = ReadStringField(*st, "source");
   }
+  result.status_age_seconds = status_age_seconds;
   UpdateStatusInfo reconciled = ReconcileUpdateStatus(
       bundle_version, std::move(info), staged, IsMacPlatform(), check_running);
   if (check_running) {
@@ -476,7 +544,15 @@ UpdateStatusInfo ReadUpdateStatus(const base::FilePath& user_data_dir,
   } else {
     SettleStaleUpdateProgress(reconciled, status_age_seconds);
   }
-  return reconciled;
+  result.info = std::move(reconciled);
+  return result;
+}
+
+UpdateStatusInfo ReadUpdateStatus(const base::FilePath& user_data_dir,
+                                  const base::FilePath& exe_dir,
+                                  bool updater_known_running) {
+  return ReadUpdateStatusWithMeta(user_data_dir, exe_dir, updater_known_running)
+      .info;
 }
 
 }  // namespace
@@ -575,6 +651,90 @@ UpdateStatusInfo RunCheckForUpdatesBlocking(const base::FilePath& user_data_dir,
   return updated;
 }
 
+bool LaunchBackgroundUpdateCheckIfDue(const base::FilePath& user_data_dir,
+                                      const base::FilePath& exe_dir) {
+  if (user_data_dir.empty()) {
+    return false;
+  }
+  const ResolvedUpdaterPaths paths = ResolveUpdaterPaths(
+      exe_dir.AsUTF8Unsafe(), IsMacPlatform(), ConfirmedWindowsMachineRoot(),
+      ResolveMacOriginalAppBundle(exe_dir));
+  const base::FilePath updater_path =
+      base::FilePath::FromUTF8Unsafe(paths.updater_exe);
+  if (paths.updater_exe.empty() || !base::PathExists(updater_path)) {
+    return false;
+  }
+
+  const ReadUpdateStatusResult meta = ReadUpdateStatusWithMeta(
+      user_data_dir, exe_dir, /*updater_known_running=*/false);
+  const int64_t now_epoch_sec =
+      (base::Time::Now() - base::Time::UnixEpoch()).InSeconds();
+
+  {
+    static base::NoDestructor<base::Lock> g_bg_check_lock;
+    static int64_t g_last_spawn_mono_sec = -1;
+    static int g_consecutive_error_spawns = 0;
+    base::AutoLock lock(*g_bg_check_lock);
+    g_consecutive_error_spawns = NextBackgroundErrorSpawns(
+        meta.info.state, g_consecutive_error_spawns, /*spawned=*/false);
+    const int64_t now_mono_sec =
+        (base::TimeTicks::Now() - base::TimeTicks()).InSeconds();
+    if (!ShouldTriggerBackgroundUpdateCheck(
+            meta.info, meta.check_lock_held, now_epoch_sec,
+            meta.status_age_seconds, g_last_spawn_mono_sec, now_mono_sec,
+            g_consecutive_error_spawns)) {
+      return false;
+    }
+    g_last_spawn_mono_sec = now_mono_sec;
+    g_consecutive_error_spawns = NextBackgroundErrorSpawns(
+        meta.info.state, g_consecutive_error_spawns, /*spawned=*/true);
+  }
+
+  base::CommandLine cmd(updater_path);
+  cmd.AppendArg("check");
+  cmd.AppendArg("--min-interval");
+  cmd.AppendArg("4h");
+  cmd.AppendArg("--user-data-dir");
+  cmd.AppendArgPath(user_data_dir);
+  if (!paths.bundle_dir.empty()) {
+    cmd.AppendArg("--bundle-dir");
+    cmd.AppendArgPath(base::FilePath::FromUTF8Unsafe(paths.bundle_dir));
+  }
+  if (!paths.install_root.empty()) {
+    cmd.AppendArg("--install-root");
+    cmd.AppendArgPath(base::FilePath::FromUTF8Unsafe(paths.install_root));
+  }
+  if (!paths.running_bundle_dir.empty()) {
+    cmd.AppendArg("--running-bundle-dir");
+    cmd.AppendArgPath(base::FilePath::FromUTF8Unsafe(paths.running_bundle_dir));
+  }
+  if (!paths.version_file.empty()) {
+    cmd.AppendArg("--version-file");
+    cmd.AppendArgPath(base::FilePath::FromUTF8Unsafe(paths.version_file));
+  }
+#if BUILDFLAG(IS_MAC)
+  cmd.AppendArg("--watch-pid");
+  cmd.AppendArg(base::NumberToString(base::GetCurrentProcId()));
+#endif
+
+  base::LaunchOptions opts;
+#if BUILDFLAG(IS_MAC)
+  opts.new_process_group = true;
+#elif BUILDFLAG(IS_WIN)
+  opts.start_hidden = true;
+  if (paths.is_machine_install && !paths.install_root.empty()) {
+    opts.current_directory = base::FilePath::FromUTF8Unsafe(paths.install_root);
+  }
+#endif
+  base::Process proc = base::LaunchProcess(cmd, opts);
+  if (!proc.IsValid()) {
+    LOG(WARNING) << "[zan-updater] failed to spawn background update check";
+    return false;
+  }
+  ReapChildProcessAsync(std::move(proc));
+  return true;
+}
+
 bool LaunchUpdaterRelaunch(const base::FilePath& user_data_dir,
                            const base::FilePath& exe_dir) {
   const ResolvedUpdaterPaths paths = ResolveUpdaterPaths(
@@ -620,6 +780,7 @@ bool LaunchUpdaterRelaunch(const base::FilePath& user_data_dir,
     LOG(WARNING) << "[zan-updater] failed to spawn relaunch helper";
     return false;
   }
+  ReapChildProcessAsync(std::move(proc));
   return true;
 }
 

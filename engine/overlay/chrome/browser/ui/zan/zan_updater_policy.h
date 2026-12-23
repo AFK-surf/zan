@@ -3,6 +3,8 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <limits>
+#include <optional>
 #include <string>
 #include <string_view>
 
@@ -82,6 +84,207 @@ inline void ApplyUpdateCheckLockHeld(UpdateStatusInfo& info) {
 inline constexpr int64_t kUpdateCheckingStaleSeconds = 120;
 inline constexpr int64_t kUpdateDownloadingStaleSeconds = 120;
 inline constexpr int64_t kUpdateInstallingStaleSeconds = 900;
+
+inline constexpr int64_t kBackgroundCheckIntervalSec = 4 * 3600;
+inline constexpr int64_t kBackgroundSpawnCooldownSec = 15 * 60;
+
+// Parses an RFC 3339 UTC/offset timestamp (e.g. "2026-12-23T02:05:29Z",
+// "2026-12-23T02:05:29.123456Z", "2026-12-23T10:05:29+08:00") into seconds
+// since the Unix epoch (1970-01-01T00:00:00Z). Pure C++20, no platform deps.
+inline std::optional<int64_t> ParseRfc3339UtcEpochSeconds(
+    std::string_view raw) {
+  if (raw.size() < 20) {
+    return std::nullopt;
+  }
+  auto parse_digits = [&](size_t pos, size_t count, int& out) -> bool {
+    if (pos + count > raw.size()) {
+      return false;
+    }
+    int val = 0;
+    for (size_t i = 0; i < count; ++i) {
+      const char ch = raw[pos + i];
+      if (ch < '0' || ch > '9') {
+        return false;
+      }
+      val = val * 10 + (ch - '0');
+    }
+    out = val;
+    return true;
+  };
+  int year = 0;
+  int month = 0;
+  int day = 0;
+  int hour = 0;
+  int minute = 0;
+  int second = 0;
+  if (!parse_digits(0, 4, year) || raw[4] != '-' ||
+      !parse_digits(5, 2, month) || raw[7] != '-' ||
+      !parse_digits(8, 2, day) || (raw[10] != 'T' && raw[10] != 't') ||
+      !parse_digits(11, 2, hour) || raw[13] != ':' ||
+      !parse_digits(14, 2, minute) || raw[16] != ':' ||
+      !parse_digits(17, 2, second)) {
+    return std::nullopt;
+  }
+  if (month < 1 || month > 12 || hour < 0 || hour > 23 || minute < 0 ||
+      minute > 59 || second < 0 || second > 59) {
+    return std::nullopt;
+  }
+  const bool is_leap = (year % 4 == 0 && (year % 100 != 0 || year % 400 == 0));
+  int max_day = 31;
+  switch (month) {
+    case 2:
+      max_day = is_leap ? 29 : 28;
+      break;
+    case 4:
+    case 6:
+    case 9:
+    case 11:
+      max_day = 30;
+      break;
+    default:
+      max_day = 31;
+      break;
+  }
+  if (day < 1 || day > max_day) {
+    return std::nullopt;
+  }
+  size_t idx = 19;
+  if (idx < raw.size() && raw[idx] == '.') {
+    ++idx;
+    const size_t frac_start = idx;
+    while (idx < raw.size() && raw[idx] >= '0' && raw[idx] <= '9') {
+      ++idx;
+    }
+    if (idx == frac_start) {
+      return std::nullopt;
+    }
+  }
+  if (idx >= raw.size()) {
+    return std::nullopt;
+  }
+  int64_t tz_offset_sec = 0;
+  if (raw[idx] == 'Z' || raw[idx] == 'z') {
+    ++idx;
+  } else if (raw[idx] == '+' || raw[idx] == '-') {
+    const int64_t sign = (raw[idx] == '+') ? 1 : -1;
+    ++idx;
+    int tz_hour = 0;
+    int tz_min = 0;
+    if (idx + 5 != raw.size() || raw[idx + 2] != ':' ||
+        !parse_digits(idx, 2, tz_hour) || !parse_digits(idx + 3, 2, tz_min) ||
+        tz_hour > 23 || tz_min > 59) {
+      return std::nullopt;
+    }
+    tz_offset_sec = sign * (static_cast<int64_t>(tz_hour) * 3600 +
+                            static_cast<int64_t>(tz_min) * 60);
+    idx += 5;
+  } else {
+    return std::nullopt;
+  }
+  if (idx != raw.size()) {
+    return std::nullopt;
+  }
+
+  // Howard Hinnant's civil-from-days inverse (Gregorian calendar).
+  const int64_t y = static_cast<int64_t>(year) - (month <= 2 ? 1 : 0);
+  const int64_t era = (y >= 0 ? y : y - 399) / 400;
+  const uint32_t yoe = static_cast<uint32_t>(y - era * 400);
+  const uint32_t m_adj = static_cast<uint32_t>(month + (month > 2 ? -3 : 9));
+  const uint32_t doy = (153 * m_adj + 2) / 5 + static_cast<uint32_t>(day) - 1;
+  const uint32_t doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+  const int64_t days = era * 146097 + static_cast<int64_t>(doe) - 719468;
+  const int64_t local_sec =
+      days * 86400 + static_cast<int64_t>(hour) * 3600 +
+      static_cast<int64_t>(minute) * 60 + static_cast<int64_t>(second);
+  return local_sec - tz_offset_sec;
+}
+
+// Exponential backoff for persistent `error` states: 15m -> 30m -> 60m ->
+// 120m -> 240m (capped at `kBackgroundCheckIntervalSec`).
+inline int64_t BackgroundErrorRetryCooldownSeconds(
+    int consecutive_error_spawns) {
+  if (consecutive_error_spawns <= 1) {
+    return kBackgroundSpawnCooldownSec;
+  }
+  const int shift = (consecutive_error_spawns - 1) > 4
+                        ? 4
+                        : (consecutive_error_spawns - 1);
+  const int64_t cooldown = kBackgroundSpawnCooldownSec << shift;
+  return cooldown > kBackgroundCheckIntervalSec ? kBackgroundCheckIntervalSec
+                                                : cooldown;
+}
+
+// Updates the consecutive `error`-retry counter. Resets to 0 only on explicit
+// success (`ready` or `up-to-date`) so in-progress states (`checking`,
+// `downloading`, `installing`) observed by interleaved ticks or other windows
+// during a slow retry never wipe the backoff counter.
+inline int NextBackgroundErrorSpawns(std::string_view state,
+                                     int current_error_spawns,
+                                     bool spawned) {
+  if (state == "ready" || state == "up-to-date") {
+    return 0;
+  }
+  const int clamped =
+      current_error_spawns < 0
+          ? 0
+          : (current_error_spawns > 8 ? 8 : current_error_spawns);
+  if (spawned && state == "error") {
+    return clamped < 8 ? clamped + 1 : 8;
+  }
+  return clamped;
+}
+
+// Decides whether the long-running browser should spawn a detached background
+// `zan-updater check --min-interval 4h`. Guards against spawning while an
+// update is staged/in-progress/unsupported, enforces an in-process cooldown
+// (with exponential backoff up to 4h for persistent `error` states), and skips
+// forking while `status.checked_at` (or `status.json` mtime fallback for
+// `up-to-date`) is within `kBackgroundCheckIntervalSec`.
+inline bool ShouldTriggerBackgroundUpdateCheck(
+    const UpdateStatusInfo& status,
+    bool check_lock_held,
+    int64_t now_epoch_sec,
+    int64_t status_file_age_sec,
+    int64_t last_spawn_mono_sec,
+    int64_t now_mono_sec,
+    int consecutive_error_spawns = 0) {
+  if (check_lock_held || status.state == "ready" ||
+      status.state == "unsupported" || IsUpdateInProgressState(status.state)) {
+    return false;
+  }
+  const int64_t effective_cooldown_sec =
+      (status.state == "error")
+          ? BackgroundErrorRetryCooldownSeconds(consecutive_error_spawns)
+          : kBackgroundSpawnCooldownSec;
+  if (last_spawn_mono_sec >= 0 && now_mono_sec >= last_spawn_mono_sec &&
+      (last_spawn_mono_sec >
+           (std::numeric_limits<int64_t>::max)() - effective_cooldown_sec ||
+       now_mono_sec < last_spawn_mono_sec + effective_cooldown_sec)) {
+    return false;
+  }
+  // `zan-updater` does not advance `state.json`'s `lastCheckAt` on failure, so
+  // the host applies exponential backoff (15m -> 30m -> 60m -> 120m -> 4h cap)
+  // for persistent `error` states instead of repeatedly retrying every 15m.
+  if (status.state == "error") {
+    return true;
+  }
+  if (const std::optional<int64_t> checked_epoch =
+          ParseRfc3339UtcEpochSeconds(status.checked_at)) {
+    const int64_t checked = *checked_epoch;
+    if (now_epoch_sec >= checked &&
+        (checked > (std::numeric_limits<int64_t>::max)() -
+                       kBackgroundCheckIntervalSec ||
+         now_epoch_sec < checked + kBackgroundCheckIntervalSec)) {
+      return false;
+    }
+    return true;
+  }
+  if (status.state == "up-to-date" && status_file_age_sec >= 0 &&
+      status_file_age_sec < kBackgroundCheckIntervalSec) {
+    return false;
+  }
+  return true;
+}
 
 // For a status read while no updater was seen running (`check.lock` free): one
 // still saying the updater is working, last written `seconds_since_written`

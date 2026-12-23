@@ -197,6 +197,181 @@ int main(int argc, char** argv) {
     assert(!zan::MacPendingMatchesInstallRoot("", "/Applications/Zan.app"));
     assert(!zan::MacPendingMatchesInstallRoot("/Applications/Zan.app", ""));
     assert(!zan::MacPendingMatchesInstallRoot("", ""));
+
+    // RFC 3339 parser: epoch, fractional seconds, offsets, leap years, invalid inputs.
+    assert(zan::ParseRfc3339UtcEpochSeconds("1970-01-01T00:00:00Z") == 0);
+    assert(zan::ParseRfc3339UtcEpochSeconds("2026-12-23T02:05:29Z") == 1797991529);
+    assert(zan::ParseRfc3339UtcEpochSeconds("2026-12-23t02:05:29.987654z") == 1797991529);
+    assert(zan::ParseRfc3339UtcEpochSeconds("2026-12-23T10:05:29+08:00") == 1797991529);
+    assert(zan::ParseRfc3339UtcEpochSeconds("2026-12-22T18:05:29-08:00") == 1797991529);
+    assert(zan::ParseRfc3339UtcEpochSeconds("2026-12-23T07:35:29+05:30") == 1797991529);
+    assert(zan::ParseRfc3339UtcEpochSeconds("2024-02-29T00:00:00Z") == 1709164800);
+    assert(zan::ParseRfc3339UtcEpochSeconds("2024-03-01T00:00:00Z") == 1709251200);
+    assert(zan::ParseRfc3339UtcEpochSeconds("2000-02-29T00:00:00Z") == 951782400);
+    assert(!zan::ParseRfc3339UtcEpochSeconds("2023-02-29T00:00:00Z").has_value());
+    assert(!zan::ParseRfc3339UtcEpochSeconds("2100-02-29T00:00:00Z").has_value());
+    assert(!zan::ParseRfc3339UtcEpochSeconds("2026-04-31T00:00:00Z").has_value());
+    assert(!zan::ParseRfc3339UtcEpochSeconds("").has_value());
+    assert(!zan::ParseRfc3339UtcEpochSeconds("not-a-timestamp").has_value());
+    assert(!zan::ParseRfc3339UtcEpochSeconds("2026-12-23T02:05:29").has_value());
+    assert(!zan::ParseRfc3339UtcEpochSeconds("2026-12-23T02:05:29.Z").has_value());
+    assert(!zan::ParseRfc3339UtcEpochSeconds("2026-12-23T24:00:00Z").has_value());
+    assert(!zan::ParseRfc3339UtcEpochSeconds("2026-12-23T02:05:29+24:00").has_value());
+    assert(!zan::ParseRfc3339UtcEpochSeconds("2026-12-23T02:05:29Zextra").has_value());
+
+    // Periodic background update check policy.
+    constexpr int64_t kBaseEpoch = 1797991529;  // 2026-12-23T02:05:29Z
+    {
+      // Never checked -> trigger.
+      zan::UpdateStatusInfo st;
+      st.state = "idle";
+      assert(zan::ShouldTriggerBackgroundUpdateCheck(st, false, kBaseEpoch, -1, -1, 100));
+    }
+    {
+      // up-to-date: <4h skips, ==4h and >4h trigger.
+      zan::UpdateStatusInfo st;
+      st.state = "up-to-date";
+      st.checked_at = "2026-12-23T02:05:29Z";
+      assert(!zan::ShouldTriggerBackgroundUpdateCheck(
+          st, false, kBaseEpoch + zan::kBackgroundCheckIntervalSec - 1, 100, -1, 5000));
+      assert(zan::ShouldTriggerBackgroundUpdateCheck(
+          st, false, kBaseEpoch + zan::kBackgroundCheckIntervalSec, 100, -1, 5000));
+      assert(zan::ShouldTriggerBackgroundUpdateCheck(
+          st, false, kBaseEpoch + zan::kBackgroundCheckIntervalSec + 3600, 100, -1, 5000));
+      // Clock rollback (checked_at in the future) -> falls through to true (updater gates).
+      assert(zan::ShouldTriggerBackgroundUpdateCheck(
+          st, false, kBaseEpoch - 3600, 100, -1, 5000));
+      // Extreme epoch bounds (INT64_MAX vs pre-1970 negative epoch) must not overflow under UBSan.
+      zan::UpdateStatusInfo old_st;
+      old_st.state = "up-to-date";
+      old_st.checked_at = "1969-12-31T23:59:59Z";
+      assert(zan::ParseRfc3339UtcEpochSeconds(old_st.checked_at) == -1);
+      assert(zan::ShouldTriggerBackgroundUpdateCheck(
+          old_st, false, (std::numeric_limits<int64_t>::max)(), 100, -1, 5000));
+    }
+    {
+      // Terminal / in-progress / locked states never trigger.
+      for (const char* blocked : {"ready", "checking", "downloading", "installing", "unsupported"}) {
+        zan::UpdateStatusInfo st;
+        st.state = blocked;
+        st.checked_at = "2026-12-20T00:00:00Z";
+        assert(!zan::ShouldTriggerBackgroundUpdateCheck(
+            st, false, kBaseEpoch + 86400, 86400, -1, 5000));
+      }
+      zan::UpdateStatusInfo st;
+      st.state = "up-to-date";
+      st.checked_at = "2026-12-20T00:00:00Z";
+      assert(!zan::ShouldTriggerBackgroundUpdateCheck(
+          st, true, kBaseEpoch + 86400, 86400, -1, 5000));
+    }
+    {
+      // 15-minute in-process cooldown suppresses repeated forks across ticks/windows.
+      zan::UpdateStatusInfo st;
+      st.state = "idle";
+      assert(!zan::ShouldTriggerBackgroundUpdateCheck(
+          st, false, kBaseEpoch, -1, 1000, 1000 + zan::kBackgroundSpawnCooldownSec - 1));
+      assert(zan::ShouldTriggerBackgroundUpdateCheck(
+          st, false, kBaseEpoch, -1, 1000, 1000 + zan::kBackgroundSpawnCooldownSec));
+    }
+    {
+      // Error state retries with exponential backoff (15m -> 30m -> 60m -> 120m -> 240m cap).
+      assert(zan::BackgroundErrorRetryCooldownSeconds(-1) == 15 * 60);
+      assert(zan::BackgroundErrorRetryCooldownSeconds(0) == 15 * 60);
+      assert(zan::BackgroundErrorRetryCooldownSeconds(1) == 15 * 60);
+      assert(zan::BackgroundErrorRetryCooldownSeconds(2) == 30 * 60);
+      assert(zan::BackgroundErrorRetryCooldownSeconds(3) == 60 * 60);
+      assert(zan::BackgroundErrorRetryCooldownSeconds(4) == 120 * 60);
+      assert(zan::BackgroundErrorRetryCooldownSeconds(5) == 240 * 60);
+      assert(zan::BackgroundErrorRetryCooldownSeconds(6) == 240 * 60);
+      assert(zan::BackgroundErrorRetryCooldownSeconds(100) == 240 * 60);
+
+      zan::UpdateStatusInfo st;
+      st.state = "error";
+      st.checked_at = "2026-12-23T02:05:29Z";
+      assert(!zan::ShouldTriggerBackgroundUpdateCheck(
+          st, false, kBaseEpoch + 1200, 1200, 1000, 1000 + zan::kBackgroundSpawnCooldownSec - 1, 1));
+      assert(zan::ShouldTriggerBackgroundUpdateCheck(
+          st, false, kBaseEpoch + 1200, 1200, 1000, 1000 + zan::kBackgroundSpawnCooldownSec, 1));
+      assert(!zan::ShouldTriggerBackgroundUpdateCheck(
+          st, false, kBaseEpoch + 3600, 3600, 1000, 1000 + 30 * 60 - 1, 2));
+      assert(zan::ShouldTriggerBackgroundUpdateCheck(
+          st, false, kBaseEpoch + 3600, 3600, 1000, 1000 + 30 * 60, 2));
+      assert(!zan::ShouldTriggerBackgroundUpdateCheck(
+          st, false, kBaseEpoch + 86400, 86400, 1000, 1000 + 240 * 60 - 1, 5));
+      assert(zan::ShouldTriggerBackgroundUpdateCheck(
+          st, false, kBaseEpoch + 86400, 86400, 1000, 1000 + 240 * 60, 5));
+      assert(zan::ShouldTriggerBackgroundUpdateCheck(
+          st, false, kBaseEpoch + 1200, 1200, -1, 2000, 0));
+      // UBSan extreme monotonic upper-bound check under max backoff.
+      assert(!zan::ShouldTriggerBackgroundUpdateCheck(
+          st, false, kBaseEpoch + 1200, 1200,
+          (std::numeric_limits<int64_t>::max)() - 100,
+          (std::numeric_limits<int64_t>::max)(), 5));
+      // Non-error state keeps base 15m cooldown even if a stale error count is passed.
+      zan::UpdateStatusInfo idle_st;
+      idle_st.state = "idle";
+      assert(zan::ShouldTriggerBackgroundUpdateCheck(
+          idle_st, false, kBaseEpoch, -1, 1000, 1000 + 15 * 60, 5));
+      // NextBackgroundErrorSpawns: in-progress states preserve counter; only
+      // explicit success ("up-to-date" / "ready") resets it to 0.
+      for (const char* mid : {"checking", "downloading", "installing", "idle", "unsupported"}) {
+        assert(zan::NextBackgroundErrorSpawns(mid, 3, false) == 3);
+        assert(zan::NextBackgroundErrorSpawns(mid, 3, true) == 3);
+      }
+      assert(zan::NextBackgroundErrorSpawns("error", 3, false) == 3);
+      assert(zan::NextBackgroundErrorSpawns("error", 3, true) == 4);
+      assert(zan::NextBackgroundErrorSpawns("error", 8, true) == 8);
+      assert(zan::NextBackgroundErrorSpawns("up-to-date", 5, false) == 0);
+      assert(zan::NextBackgroundErrorSpawns("ready", 5, false) == 0);
+
+      // 24h simulation with 5-minute ticks under persistent error, with
+      // interleaved multi-window ticks observing checking/downloading/installing
+      // during each retry before it fails back to error: still exactly 10 spawns.
+      int64_t last_mono = -1;
+      int err_spawns = 0;
+      int total_spawns = 0;
+      for (int64_t t = 5 * 60; t <= 24 * 3600; t += 5 * 60) {
+        // Simulate another window ticking mid-download (must not wipe backoff).
+        if (last_mono >= 0 && (t - last_mono) <= 10 * 60) {
+          const char* in_prog = ((t - last_mono) <= 5 * 60) ? "downloading" : "installing";
+          zan::UpdateStatusInfo mid_st;
+          mid_st.state = in_prog;
+          err_spawns = zan::NextBackgroundErrorSpawns(mid_st.state, err_spawns, false);
+          assert(!zan::ShouldTriggerBackgroundUpdateCheck(
+              mid_st, true, kBaseEpoch + t, 0, last_mono, t, err_spawns));
+          continue;
+        }
+        err_spawns = zan::NextBackgroundErrorSpawns(st.state, err_spawns, false);
+        if (zan::ShouldTriggerBackgroundUpdateCheck(
+                st, false, kBaseEpoch + t, 0, last_mono, t, err_spawns)) {
+          last_mono = t;
+          err_spawns = zan::NextBackgroundErrorSpawns(st.state, err_spawns, true);
+          ++total_spawns;
+        }
+      }
+      assert(total_spawns == 10);
+      assert(err_spawns == 8);
+      // Once a retry succeeds ("up-to-date" or "ready"), backoff resets to 15m.
+      err_spawns = zan::NextBackgroundErrorSpawns("up-to-date", err_spawns, false);
+      assert(err_spawns == 0);
+      assert(zan::BackgroundErrorRetryCooldownSeconds(err_spawns) == 15 * 60);
+    }
+    {
+      // Missing or unparseable checkedAt falls back to status.json mtime for up-to-date.
+      zan::UpdateStatusInfo st;
+      st.state = "up-to-date";
+      st.checked_at = "not-rfc3339";
+      assert(!zan::ShouldTriggerBackgroundUpdateCheck(
+          st, false, kBaseEpoch, zan::kBackgroundCheckIntervalSec - 1, -1, 5000));
+      assert(zan::ShouldTriggerBackgroundUpdateCheck(
+          st, false, kBaseEpoch, zan::kBackgroundCheckIntervalSec, -1, 5000));
+      assert(zan::ShouldTriggerBackgroundUpdateCheck(
+          st, false, kBaseEpoch, -1, -1, 5000));
+      st.state = "idle";
+      st.checked_at = "";
+      assert(zan::ShouldTriggerBackgroundUpdateCheck(
+          st, false, kBaseEpoch, 60, -1, 5000));
+    }
     return 0;
   }
   if (argc == 2 && std::string(argv[1]) == "--batch") {
@@ -306,7 +481,68 @@ def main() -> None:
     assert "base::BindOnce(&LaunchUpdaterRelaunch, user_data_dir, exe_dir)" in sidebar_src, (
         "restartToUpdate must run LaunchUpdaterRelaunch on ThreadPool (MayBlock), never on UI thread"
     )
+    assert "startup_update_refresh_timer_.Start(" in sidebar_src and "base::Seconds(25)" in sidebar_src, (
+        "Attach must schedule a 25s startup refresh to pick up launcher's 15s cold-start check"
+    )
+    assert "base::BindRepeating(&ZanInvarSidebar::OnUpdateStatusPollTick" in sidebar_src, (
+        "5m update_status_poll_timer_ must dispatch OnUpdateStatusPollTick"
+    )
+    assert "base::BindOnce(&LaunchBackgroundUpdateCheckIfDue, user_data_dir," in sidebar_src, (
+        "OnUpdateStatusPollTick must dispatch LaunchBackgroundUpdateCheckIfDue on ThreadPool"
+    )
+    assert "base::BindOnce(&ZanInvarSidebar::OnBackgroundUpdateCheckSpawned" in sidebar_src, (
+        "OnUpdateStatusPollTick must wire OnBackgroundUpdateCheckSpawned reply"
+    )
+    assert "startup_update_refresh_timer_.Stop();" in sidebar_src, (
+        "Detach must stop startup_update_refresh_timer_"
+    )
     bridge_src = (ROOT / "engine/overlay/chrome/browser/ui/zan/zan_updater_bridge.cc").read_text(encoding="utf-8")
+    bg_start = bridge_src.index("bool LaunchBackgroundUpdateCheckIfDue(")
+    bg_end = bridge_src.index("bool LaunchUpdaterRelaunch(", bg_start)
+    bg_body = bridge_src[bg_start:bg_end]
+    assert "ShouldTriggerBackgroundUpdateCheck(" in bg_body, (
+        "LaunchBackgroundUpdateCheckIfDue must gate spawns with ShouldTriggerBackgroundUpdateCheck"
+    )
+    assert 'cmd.AppendArg("--min-interval");' in bg_body and 'cmd.AppendArg("4h");' in bg_body, (
+        "LaunchBackgroundUpdateCheckIfDue must pass --min-interval 4h"
+    )
+    assert "--force" not in bg_body and "--startup-delay" not in bg_body, (
+        "LaunchBackgroundUpdateCheckIfDue must not pass --force or --startup-delay"
+    )
+    assert 'cmd.AppendArg("--watch-pid");' in bg_body, (
+        "LaunchBackgroundUpdateCheckIfDue must pass --watch-pid on macOS"
+    )
+    assert "ReapChildProcessAsync(std::move(proc));" in bg_body, (
+        "LaunchBackgroundUpdateCheckIfDue must reap child process asynchronously on POSIX/macOS"
+    )
+    reap_start = bridge_src.index("void OnMacChildProcessExited(")
+    reap_end = bridge_src.index("}  // namespace", reap_start)
+    reap_body = bridge_src[reap_start:reap_end]
+    assert "DISPATCH_SOURCE_TYPE_PROC" in reap_body and "base::EnsureProcessGetsReaped(std::move(proc));" in reap_body, (
+        "ReapChildProcessAsync must reap via kqueue/libdispatch on macOS and EnsureProcessGetsReaped on Linux"
+    )
+    assert "::waitpid(pid, &status, 0)" in reap_body and "WNOHANG" not in reap_body, (
+        "macOS reaper must use blocking waitpid(0) on utility queue so NOTE_EXIT before SZOMB cannot leak zombies"
+    )
+    assert "dispatch_async_f(" in reap_body and "ReapMacChildProcessBlocking" in reap_body, (
+        "macOS reaper must fall back to async blocking waitpid if dispatch_source_create returns null"
+    )
+    lock_idx = bg_body.index("base::AutoLock lock(*g_bg_check_lock);")
+    mono_idx = bg_body.index("const int64_t now_mono_sec =")
+    assert lock_idx < mono_idx, (
+        "now_mono_sec must be sampled inside g_bg_check_lock so concurrent windows cannot bypass cooldown"
+    )
+    assert 'meta.info.state != "error"' not in bg_body, (
+        "must not reset g_consecutive_error_spawns on non-error (in-progress checking/downloading would wipe backoff)"
+    )
+    pre_idx = bg_body.index("NextBackgroundErrorSpawns(", lock_idx)
+    post_idx = bg_body.index("NextBackgroundErrorSpawns(", pre_idx + 1)
+    assert lock_idx < pre_idx < mono_idx < post_idx, (
+        "g_consecutive_error_spawns must transition via NextBackgroundErrorSpawns before and after ShouldTriggerBackgroundUpdateCheck inside g_bg_check_lock"
+    )
+    assert "WaitForExit" not in bg_body, (
+        "LaunchBackgroundUpdateCheckIfDue must never block waiting for child exit"
+    )
     assert "IsCheckLockHeld(" in bridge_src, "bridge must probe check.lock contention cleanly"
     assert 'updates_dir.AppendASCII("pending.json")' in bridge_src, "bridge must parse pending.json"
     assert "paths.is_machine_install" in bridge_src and 'pending_target.method == "installer"' in bridge_src, (

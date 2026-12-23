@@ -409,6 +409,8 @@ class ZanInvarSidebar : public TabStripModelObserver,
                          std::string profile_id,
                          base::DictValue state);
   void RefreshUpdateStatusAsync();
+  void OnUpdateStatusPollTick();
+  void OnBackgroundUpdateCheckSpawned(bool spawned);
   void OnUpdateStatusLoaded(uint64_t seq, UpdateStatusInfo info);
   // While `checkForUpdates` waits for zan-updater to exit, reads what it has
   // written of its download so far and passes it on to the UI.
@@ -880,6 +882,7 @@ class ZanInvarSidebar : public TabStripModelObserver,
   base::CallbackListSubscription window_group_subscription_;
   base::CallbackListSubscription collapse_subscription_;
   base::OneShotTimer snapshot_coalesce_timer_;
+  base::OneShotTimer startup_update_refresh_timer_;
   base::RepeatingTimer update_status_poll_timer_;
   ZanSnapshotGate snapshot_gate_;
   zan::SnapshotBatch snapshot_batch_;
