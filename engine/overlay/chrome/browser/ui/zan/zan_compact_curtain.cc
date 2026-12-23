@@ -33,10 +33,10 @@ constexpr int kSplitHeaderViewId = 0x5A414E53;
 constexpr int kNinePatchApertureDip = 2;
 
 struct ScopedFlag {
-  bool& flag;
+  raw_ptr<bool> flag;
   bool prev;
-  explicit ScopedFlag(bool& f) : flag(f), prev(f) { flag = true; }
-  ~ScopedFlag() { flag = prev; }
+  explicit ScopedFlag(bool& f) : flag(&f), prev(f) { *flag.get() = true; }
+  ~ScopedFlag() { *flag.get() = prev; }
 };
 
 class CardShadowNinePatchSource : public gfx::CanvasImageSource {
