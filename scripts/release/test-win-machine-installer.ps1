@@ -266,7 +266,7 @@ int wmain(int argc, wchar_t **argv) {
   # tool as buildPionTool does (in place: it links no resources), which every package-win-sfx.mjs below packs with.
   $pionBuild = Join-Path $repoRoot "scripts\release\win-pion-build.mjs"
   $releaseTool = Join-Path $toolsBinDir "zan-release-tool.exe"
-  # Separate paths keep the short-wait E2E stubs out of production and signed bundles.
+  # Separate paths keep the short-wait E2E stubs out of production and T14 signed bundles.
   function Get-MachineStub([string]$ver, [string]$suffix = "") {
     Join-Path $work "zan-setup-machine-$ver$suffix.exe"
   }
@@ -1079,13 +1079,13 @@ Set-Content -Path '$t13Out' -Value 'PASS_T13_ALL' -Encoding UTF8
     & $signtool.FullName sign /fd SHA256 /sha1 $signCert.Thumbprint $file | Out-Host
     Assert-Eq $LASTEXITCODE 0 "T14: signtool sign $file"
   }
-  function Build-SignedSfxSetup([string]$ver) {
+  function Build-SignedSfxSetup([string]$ver, [string]$Stub = $machineStub) {
     $stage = New-Stage $ver "" "" "-signed"
     $uninst = Join-Path $work "Uninstall-$ver.exe"
-    Copy-Item $machineStub $uninst
+    Copy-Item $Stub $uninst
     Invoke-SignTool $uninst
     $outExe = Join-Path $work "Zan-Setup-$ver-signed-win32-x64.exe"
-    & $releaseTool setup-pack --stub $machineStub --src $stage --version $ver --out $outExe --uninstaller $uninst | Out-Host
+    & $releaseTool setup-pack --stub $Stub --src $stage --version $ver --out $outExe --uninstaller $uninst | Out-Host
     Assert-Eq $LASTEXITCODE 0 "T14: pack signed $ver"
     Invoke-SignTool $outExe
     & $releaseTool setup-pack --verify $outExe --version $ver --require-signature | Out-Host
@@ -1108,7 +1108,9 @@ Set-Content -Path '$t13Out' -Value 'PASS_T13_ALL' -Encoding UTF8
   # plus P2-4 locked legacy inbox uninstall retry (preserves UpdateInboxName until unlocked).
   $v0514UpdaterBin = Join-Path $work "zan-updater-v0514-e2e.exe"
   Invoke-SignTool $v0514UpdaterBin
-  $signed0515 = Build-SignedSfxSetup "0.5.15"
+  # T15a(running) only checks rc=3 while app-0.5.14\chrome.exe is locked; use the 450 ms E2E stub
+  # (still signed and verified via --require-signature) instead of waiting the 15 s production idle timeout.
+  $signed0515 = Build-SignedSfxSetup "0.5.15" -Stub (Get-MachineStub "0.4.8" "-e2e")
   $quotedUninst = '"' + (Join-Path $installDir "Uninstall.exe") + '"'
 
   function Seed-RealV0514([string]$inboxHex) {
