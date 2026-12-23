@@ -923,20 +923,34 @@ pub fn build_onboarding(root : view::View, store : SidebarStore) -> Unit {
       let _ = page.at_moment(t0 + t.of(OB_SHRINK_AT), draw_in)
     }
     // The host says whether it staged an opening with the request (its anchor), and the overlay covers the display a
-    // little after that: decide once both are in. No stage, no warp, or reduced motion: the window as it is.
+    // little after that: decide once both are in. On a remote GPU, the first device report carrying `gpu3d_supported()`
+    // arrives asynchronously (bumping `gpu_surface_epoch()`), so wait briefly for it before falling back to `settle()`.
     let decided = signals::ref_new(false)
+    let waiting_gpu = signals::ref_new(false)
     let decide = fn(last : Bool) {
       if decided.v { return }
       let a = store.overlay_anchor.untracked()
       let covers = a.w > 0 && page.window_w() >= a.w.to_double() - 1.0
       if a.w > 0 && !covers { return }
       if a.w <= 0 && !last { return }
+      let can_open = covers && !still && (ui::backdrop_warp_supported() || ui::gpu3d_supported())
+      if covers && !still && !can_open && ui::gpu_surface_epoch() == 0 {
+        if !waiting_gpu.v {
+          waiting_gpu.v = true
+          let _ = page.at_moment(page.cause_at() + 400.0, fn() {
+            if !page.alive() || decided.v { return }
+            decided.v = true
+            if ui::backdrop_warp_supported() || ui::gpu3d_supported() { open_stage() } else { settle() }
+          })
+        }
+        return
+      }
       decided.v = true
-      if covers && !still && (ui::backdrop_warp_supported() || ui::gpu3d_supported()) { open_stage() } else { settle() }
+      if can_open { open_stage() } else { settle() }
     }
     page.reacts(fn() {
       let a = store.overlay_anchor.get()
-      (a.x, a.y, a.w, a.h, page.window_w())
+      (a.x, a.y, a.w, a.h, page.window_w(), ui::gpu_surface_epoch())
     }, fn(_) { decide(false) }, at_start=true)
     signals::after_flush(fn() { if page.alive() { decide(true) } })
   })
