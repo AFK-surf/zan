@@ -106,6 +106,7 @@ export function buildLockedReenterArgs(
     ...(opts.prevTarball ? ["--prev-tarball", opts.prevTarball] : []),
     ...(opts.prevEngineVersion ? ["--prev-engine-version", opts.prevEngineVersion] : []),
     ...(opts.expectedChromiumCommit ? ["--allow-chromium-commit", opts.expectedChromiumCommit] : []),
+    ...(opts.expectCommit ? ["--expect-commit", opts.expectCommit] : []),
     ...(opts.manifestOut ? ["--manifest-out", opts.manifestOut] : []),
     ...(opts.allowArgsChange ? ["--allow-args-change"] : []),
     ...(opts.skipCompile ? ["--skip-compile"] : []),
@@ -152,6 +153,7 @@ export function parseBuildArgs(
     prevTarball: "",
     prevEngineVersion: "",
     allowChromiumCommit: "",
+    expectCommit: null,
     gnProfile: "default",
     manifestOut: "",
     allowArgsChange: false,
@@ -171,6 +173,7 @@ export function parseBuildArgs(
     ["--prev-tarball", "prevTarball"],
     ["--prev-engine-version", "prevEngineVersion"],
     ["--allow-chromium-commit", "allowChromiumCommit"],
+    ["--expect-commit", "expectCommit"],
     ["--gn-profile", "gnProfile"],
     ["--manifest-out", "manifestOut"],
   ]);
@@ -210,6 +213,9 @@ export function parseBuildArgs(
   if (flags.allowChromiumCommit && !/^[0-9a-f]{40}$/i.test(flags.allowChromiumCommit)) {
     throw new Error(`Invalid --allow-chromium-commit: ${flags.allowChromiumCommit}`);
   }
+  if (flags.expectCommit !== null && !/^[0-9a-f]{40}$/i.test(flags.expectCommit)) {
+    throw new Error(`Invalid --expect-commit: ${JSON.stringify(flags.expectCommit)}`);
+  }
 
   const chromiumSrc = path.resolve(
     expandHome(flags.chromiumSrc || env.ZAN_CHROMIUM_SRC || path.join(homeDir, "zan-chromium", "src"), homeDir),
@@ -234,6 +240,7 @@ export function parseBuildArgs(
     engineVersion,
     chromiumVersion,
     expectedChromiumCommit: (flags.allowChromiumCommit || manifest.chromiumCommit || "").toLowerCase(),
+    expectCommit: flags.expectCommit ? flags.expectCommit.toLowerCase() : "",
     outDir,
     jobs,
     prevTarball,
@@ -353,6 +360,27 @@ export function assertCleanZanEngineTree(repoDir, run = execFileSync, env = unde
   }
 }
 
+export function assertExpectedZanCommit(repoDir, expectCommit, run = execFileSync, env = undefined, phase = "build") {
+  if (!expectCommit) return;
+  const expected = String(expectCommit).trim().toLowerCase();
+  if (!/^[0-9a-f]{40}$/.test(expected)) {
+    throw new Error(`Invalid --expect-commit: ${expectCommit}`);
+  }
+  const actual = String(
+    run("git", ["-C", repoDir, "rev-parse", "HEAD"], {
+      encoding: "utf8",
+      ...(env ? { env } : {}),
+    }),
+  )
+    .trim()
+    .toLowerCase();
+  if (actual !== expected) {
+    throw new Error(
+      `Zan repository HEAD (${actual || "unknown"}) does not match --expect-commit (${expected}) (${phase}); refusing to continue`,
+    );
+  }
+}
+
 export function collectPatchPaths(repoDir, chromiumSrc, run = execFileSync, env = undefined) {
   const surface = readPatchSurface(repoDir);
   const modified = run("git", ["-C", chromiumSrc, "diff", "--name-only"], {
@@ -417,6 +445,7 @@ export function runMacHostBuild(
     engineVersion: opts.engineVersion,
     chromiumVersion: opts.chromiumVersion,
     expectedChromiumCommit: opts.expectedChromiumCommit,
+    expectCommit: opts.expectCommit || null,
     gnProfile: opts.gnProfile,
     jobs: opts.jobs,
     manifestOut: opts.manifestOut || null,
@@ -485,6 +514,7 @@ export function runMacHostBuild(
   };
 
   assertCleanZanEngineTree(opts.repoDir, run, cleanEnv);
+  assertExpectedZanCommit(opts.repoDir, opts.expectCommit, run, cleanEnv, "before build");
 
   const head = run("git", ["-C", opts.chromiumSrc, "rev-parse", "HEAD"], { encoding: "utf8", env: cleanEnv }).trim().toLowerCase();
   if (head !== opts.expectedChromiumCommit) {
@@ -538,6 +568,7 @@ export function runMacHostBuild(
       stdio: "inherit",
       env: buildEnv,
     });
+    assertExpectedZanCommit(opts.repoDir, opts.expectCommit, run, cleanEnv, "before packaging");
   }
 
   const appSrc = path.join(opts.chromiumSrc, "out", "Release", "Chromium.app");
@@ -662,6 +693,7 @@ export function runMacHostBuild(
     }
   }
 
+  assertExpectedZanCommit(opts.repoDir, opts.expectCommit, run, cleanEnv, "before receipt");
   let buildRecord;
   if (opts.skipCompile) {
     log("--skip-compile: omitting build receipt (local packaging only)");

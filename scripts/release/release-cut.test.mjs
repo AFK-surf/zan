@@ -17,6 +17,7 @@ import {
   runPlan,
   runPrepare,
   runPublish,
+  verifyRemoteObjectIntegrity,
 } from "./release-cut.mjs";
 
 const CHROMIUM_COMMIT = "d5259508ce2741a8a95a777bc5322901f84ffbf2";
@@ -710,10 +711,10 @@ describe("release-cut cut-hosts", () => {
         [`https://engine.zan.bz/${macDeltaRel}`, macDeltaBytes],
       ]);
 
-      // 1. No verified Mac manifest yet + Mac has drift -> fail closed with 0 GCP calls!
+      // 1. No verified Mac manifest yet + Mac has drift (and R2 empty) -> fail closed with 0 GCP calls!
       await assert.rejects(
         () => runCutHosts({ repo: fx.repo, version: "0.5.14", platform: "win32-x64", outDir }, {
-          run, getFreeBytes: plentyDisk, fetchImpl: mockR2Fetch(r2Objects), env: validEnv, nowSec: () => 1700000502,
+          run, getFreeBytes: plentyDisk, fetchImpl: head404, env: validEnv, nowSec: () => 1700000502,
         }),
         /Refusing --platform win32-x64 GCP cut.*darwin-arm64/,
       );
@@ -920,6 +921,7 @@ describe("release-cut cut-hosts", () => {
     try {
       const outDir = path.join(fx.tmp, "out-partial");
       const uploadedPartial = new Map();
+      let macUploadCalls = 0;
       let cleanupCalled = false;
       const runPartial = makeGitRunner(fx, (cmd, args) => {
         if (cmd === "gh" && args[1] === "graphql") return graphqlPrsResponse([]);
@@ -934,6 +936,7 @@ describe("release-cut cut-hosts", () => {
           return "";
         }
         if (cmd === process.execPath && args[0].endsWith("upload-engine-r2.mjs")) {
+          macUploadCalls++;
           for (let i = 0; i < args.length; i++) {
             if (args[i] === "--file" && args[i + 1]) {
               const r2Key = args[i + 1].slice(args[i + 1].lastIndexOf(":") + 1);
@@ -961,12 +964,16 @@ describe("release-cut cut-hosts", () => {
         partialErr = err;
       }
       assert.ok(partialErr);
-      assert.match(partialErr.message, /darwin-arm64: succeeded and preserved/);
+      assert.match(partialErr.message, /darwin-arm64: built and staged locally.*R2 upload skipped/);
       assert.match(partialErr.message, /win32-x64: failed/);
       assert.match(partialErr.message, /spot vm preempted/);
+      assert.equal(macUploadCalls, 0, "Mac R2 upload must not run when Win fails under --platform all");
+      assert.equal(uploadedPartial.size, 0, "Zero immutable R2 keys must be written when Win fails");
       assert.equal(cleanupCalled, true);
       assert.equal(partialErr.cleanupAudit.clean, true);
-      assert.ok(fs.existsSync(path.join(outDir, "0.5.14-darwin-arm64.manifest.json")), "Mac manifest must be preserved on disk");
+      assert.equal(partialErr.platformStatus["darwin-arm64"], "staged");
+      assert.ok(partialErr.stagedMacManifest && fs.existsSync(partialErr.stagedMacManifest), "Staged Mac manifest must be preserved on disk");
+      assert.equal(fs.existsSync(path.join(outDir, "0.5.14-darwin-arm64.manifest.json")), false, "Promoted Mac manifest must not be written without R2 upload");
       assert.equal(fs.existsSync(path.join(outDir, "0.5.14-win32-x64.manifest.json")), false);
 
       // Mac fails + fresh Win build succeeds -> Win manifest preserved & post-build GCP audit ran.
@@ -1459,7 +1466,7 @@ describe("release-cut cut-hosts", () => {
         throw new Error(`Unexpected: ${cmd} ${args.join(" ")}`);
       });
       await assert.rejects(
-        () => runCutHosts({ repo: fx.repo, version: "0.5.14", outDir }, {
+        () => runCutHosts({ repo: fx.repo, version: "0.5.14", platform: "darwin-arm64", outDir }, {
           run: runOversize,
           getFreeBytes: plentyDisk,
           fetchImpl: head404,
@@ -1574,7 +1581,7 @@ describe("release-cut cut-hosts", () => {
         throw new Error(`Unexpected: ${cmd} ${args.join(" ")}`);
       });
       await assert.rejects(
-        () => runCutHosts({ repo: fx.repo, version: "0.5.14", outDir: outDir3 }, {
+        () => runCutHosts({ repo: fx.repo, version: "0.5.14", platform: "darwin-arm64", outDir: outDir3 }, {
           run: runWranglerExisting,
           getFreeBytes: plentyDisk,
           env: wranglerEnv,
@@ -2019,6 +2026,7 @@ describe("release-cut cut-hosts", () => {
         },
       });
       assert.equal(dryClean.dryRun, true);
+      assert.equal(dryClean.sha256Verified, false);
       assert.equal(dryClean.wouldConflict, false);
       assert.deepEqual(dryClean.existingRemoteKeys, []);
       assert.deepEqual(dryClean.conflictingRemoteKeys, []);
@@ -2114,6 +2122,450 @@ describe("release-cut cut-hosts", () => {
       assert.equal(resResume.artifacts["darwin-arm64"].reused, true);
       assert.equal(resResume.artifacts["win32-x64"].reused, false);
       assert.equal(getCounts.get(`https://engine.zan.bz/${macSnip.url}`), 1, "verified SHA-256 cache must avoid duplicate GET downloads");
+    } finally {
+      fx.cleanup();
+    }
+  });
+
+  it("defers Mac R2 upload until Win succeeds under --platform all, allows same-version retry after Win failure, and preserves Win if Mac upload fails", async () => {
+    const fx = createFixtureRepo({ driftMode: "both" });
+    try {
+      const outDir = path.join(fx.tmp, "out-atomic");
+      const order = [];
+      const uploaded = new Map();
+      let winShouldFail = true;
+
+      const makeRunner = ({ failMacUpload = false, uploadedMap = uploaded } = {}) =>
+        makeGitRunner(fx, (cmd, args) => {
+          if (cmd === "gh" && args[1] === "graphql") return graphqlPrsResponse([]);
+          if (cmd === "gh" && args[0] === "api" && args.includes("POST") && args.some((a) => a.includes("/actions/variables"))) return "";
+          if (cmd === "gh" && args[0] === "variable") return "";
+          const auth = gcloudAuthHandler("operator@example.com")(cmd, args);
+          if (auth !== null) return auth;
+          if (cmd === "gcloud" && args[0] === "compute" && args[2] === "list") return "";
+          if (cmd === process.execPath && args[0].endsWith("build-mac-host.mjs")) {
+            order.push("mac-build");
+            const manifestOut = args[args.indexOf("--manifest-out") + 1];
+            fs.writeFileSync(manifestOut, JSON.stringify(makeSnippet(fx.repo, fx.headSha, "darwin-arm64", "0.5.14", SHA_MAC_2, TREE_MAC)));
+            return "";
+          }
+          if (cmd === process.execPath && args[0].endsWith("upload-engine-r2.mjs")) {
+            order.push("mac-upload");
+            if (failMacUpload) throw new Error("r2 upload 500");
+            for (let i = 0; i < args.length; i++) {
+              if (args[i] === "--file" && args[i + 1]) {
+                const r2Key = args[i + 1].slice(args[i + 1].lastIndexOf(":") + 1);
+                uploadedMap.set(`https://engine.zan.bz/${r2Key}`, 123456);
+              }
+            }
+            return "[]";
+          }
+          if (cmd === process.execPath && args[0].endsWith("gcp-win-release.mjs")) {
+            if (args.includes("--cleanup")) return "";
+            order.push("win-build");
+            if (winShouldFail) throw new Error("win build failed");
+            const stageDir = args[args.indexOf("--out-dir") + 1];
+            const snip = makeSnippet(fx.repo, fx.headSha, "win32-x64", "0.5.14", SHA_WIN_2, TREE_WIN);
+            uploadedMap.set(`https://engine.zan.bz/${snip.url}`, snip.size);
+            fs.writeFileSync(path.join(stageDir, "win32-x64.manifest.json"), JSON.stringify(snip));
+            return "";
+          }
+          throw new Error(`Unexpected: ${cmd} ${args.join(" ")}`);
+        });
+
+      // 1) First attempt: Win fails -> Mac built & staged locally, 0 R2 writes.
+      await assert.rejects(
+        () => runCutHosts({ repo: fx.repo, version: "0.5.14", outDir }, {
+          run: makeRunner(), getFreeBytes: plentyDisk, fetchImpl: makeStatefulHead(uploaded), env: validEnv, nowSec: () => 1700000700,
+        }),
+        /darwin-arm64: built and staged locally.*R2 upload skipped/,
+      );
+      assert.equal(uploaded.size, 0);
+      assert.equal(order.includes("mac-upload"), false);
+
+      // 2) Retry SAME version 0.5.14: no R2 conflict; Mac upload happens strictly AFTER Win build succeeds.
+      order.length = 0;
+      winShouldFail = false;
+      const res = await runCutHosts({ repo: fx.repo, version: "0.5.14", outDir }, {
+        run: makeRunner(), getFreeBytes: plentyDisk, fetchImpl: makeStatefulHead(uploaded), env: validEnv, nowSec: () => 1700000701,
+      });
+      assert.ok(order.indexOf("mac-upload") > order.indexOf("win-build"), `expected mac-upload after win-build, got ${order.join(" -> ")}`);
+      assert.ok(fs.existsSync(path.join(outDir, "0.5.14-darwin-arm64.manifest.json")));
+      assert.ok(fs.existsSync(path.join(outDir, "0.5.14-win32-x64.manifest.json")));
+      assert.equal(res.artifacts["darwin-arm64"].reused, false);
+
+      // 3) If deferred Mac upload fails after Win succeeds, Win promoted manifest is preserved.
+      const outDirUploadFail = path.join(fx.tmp, "out-atomic-mac-upload-fail");
+      const uploaded2 = new Map();
+      await assert.rejects(
+        () => runCutHosts({ repo: fx.repo, version: "0.5.14", outDir: outDirUploadFail }, {
+          run: makeRunner({ failMacUpload: true, uploadedMap: uploaded2 }), getFreeBytes: plentyDisk, fetchImpl: makeStatefulHead(uploaded2), env: validEnv, nowSec: () => 1700000702,
+        }),
+        /darwin-arm64: upload failed after build; win32-x64: succeeded and preserved[\s\S]*r2 upload 500/,
+      );
+      assert.ok(fs.existsSync(path.join(outDirUploadFail, "0.5.14-win32-x64.manifest.json")));
+      assert.equal(fs.existsSync(path.join(outDirUploadFail, "0.5.14-darwin-arm64.manifest.json")), false);
+    } finally {
+      fx.cleanup();
+    }
+  });
+
+  it("passes --expect-commit to build-mac-host and rejects mismatched build.zanCommit on Mac or Win snippets before R2 upload/promote", async () => {
+    const fx = createFixtureRepo({ driftMode: "both" });
+    try {
+      const staleCommit = git(fx.repo, ["rev-parse", "HEAD~1"]);
+
+      // 1) Mac snippet has stale zanCommit -> --expect-commit was passed, and release-cut refuses R2 upload & manifest promote.
+      const macArgsSeen = [];
+      let macUploadCalls = 0;
+      const outDirMacBad = path.join(fx.tmp, "out-mac-bad-commit");
+      const runMacBad = makeGitRunner(fx, (cmd, args) => {
+        if (cmd === "gh" && args[1] === "graphql") return graphqlPrsResponse([]);
+        if (cmd === "gh" && args[0] === "api" && args.includes("POST") && args.some((a) => a.includes("/actions/variables"))) return "";
+        if (cmd === "gh" && args[0] === "variable") return "";
+        if (cmd === process.execPath && args[0].endsWith("build-mac-host.mjs")) {
+          macArgsSeen.push(args);
+          const manifestOut = args[args.indexOf("--manifest-out") + 1];
+          fs.writeFileSync(manifestOut, JSON.stringify(makeSnippet(fx.repo, staleCommit, "darwin-arm64", "0.5.14", SHA_MAC_2, TREE_MAC)));
+          return "";
+        }
+        if (cmd === process.execPath && args[0].endsWith("upload-engine-r2.mjs")) {
+          macUploadCalls++;
+          return "[]";
+        }
+        throw new Error(`Unexpected: ${cmd} ${args.join(" ")}`);
+      });
+      await assert.rejects(
+        () => runCutHosts({ repo: fx.repo, version: "0.5.14", platform: "darwin-arm64", outDir: outDirMacBad }, {
+          run: runMacBad, getFreeBytes: plentyDisk, fetchImpl: head404, env: validEnv, nowSec: () => 1700000800,
+        }),
+        /Refusing darwin-arm64 R2 upload\/promote: manifest snippet build\.zanCommit/,
+      );
+      assert.equal(macArgsSeen.length, 1);
+      const ecIdx = macArgsSeen[0].indexOf("--expect-commit");
+      assert.ok(ecIdx >= 0 && macArgsSeen[0][ecIdx + 1] === fx.headSha, "cut-hosts must pass --expect-commit <headSha>");
+      assert.equal(macUploadCalls, 0);
+      assert.equal(fs.existsSync(path.join(outDirMacBad, "0.5.14-darwin-arm64.manifest.json")), false);
+
+      // 2) Win snippet has stale zanCommit under --platform all -> --ref <headSha> was passed, refuses Win promote, runs cleanup, and skips Mac R2 upload.
+      let winCleanupCalls = 0;
+      let macUploadOnWinBad = 0;
+      const winArgsSeen = [];
+      const outDirWinBad = path.join(fx.tmp, "out-win-bad-commit");
+      const runWinBad = makeGitRunner(fx, (cmd, args) => {
+        if (cmd === "gh" && args[1] === "graphql") return graphqlPrsResponse([]);
+        if (cmd === "gh" && args[0] === "api" && args.includes("POST") && args.some((a) => a.includes("/actions/variables"))) return "";
+        if (cmd === "gh" && args[0] === "variable") return "";
+        const auth = gcloudAuthHandler("operator@example.com")(cmd, args);
+        if (auth !== null) return auth;
+        if (cmd === "gcloud" && args[0] === "compute" && args[2] === "list") return "";
+        if (cmd === process.execPath && args[0].endsWith("build-mac-host.mjs")) {
+          const manifestOut = args[args.indexOf("--manifest-out") + 1];
+          fs.writeFileSync(manifestOut, JSON.stringify(makeSnippet(fx.repo, fx.headSha, "darwin-arm64", "0.5.14", SHA_MAC_2, TREE_MAC)));
+          return "";
+        }
+        if (cmd === process.execPath && args[0].endsWith("upload-engine-r2.mjs")) {
+          macUploadOnWinBad++;
+          return "[]";
+        }
+        if (cmd === process.execPath && args[0].endsWith("gcp-win-release.mjs")) {
+          if (args.includes("--cleanup")) {
+            winCleanupCalls++;
+            return "";
+          }
+          winArgsSeen.push(args);
+          const stageDir = args[args.indexOf("--out-dir") + 1];
+          fs.writeFileSync(path.join(stageDir, "win32-x64.manifest.json"), JSON.stringify(makeSnippet(fx.repo, staleCommit, "win32-x64", "0.5.14", SHA_WIN_2, TREE_WIN)));
+          return "";
+        }
+        throw new Error(`Unexpected: ${cmd} ${args.join(" ")}`);
+      });
+      await assert.rejects(
+        () => runCutHosts({ repo: fx.repo, version: "0.5.14", outDir: outDirWinBad }, {
+          run: runWinBad, getFreeBytes: plentyDisk, fetchImpl: head404, env: validEnv, nowSec: () => 1700000801,
+        }),
+        /Refusing win32-x64 R2 upload\/promote: manifest snippet build\.zanCommit/,
+      );
+      assert.equal(winArgsSeen.length, 1);
+      const refIdx = winArgsSeen[0].indexOf("--ref");
+      assert.ok(refIdx >= 0 && winArgsSeen[0][refIdx + 1] === fx.headSha, "cut-hosts must pass --ref <headSha> to gcp-win-release.mjs");
+      assert.equal(winCleanupCalls, 1);
+      assert.equal(macUploadOnWinBad, 0);
+      assert.equal(fs.existsSync(path.join(outDirWinBad, "0.5.14-win32-x64.manifest.json")), false);
+      assert.equal(fs.existsSync(path.join(outDirWinBad, "0.5.14-darwin-arm64.manifest.json")), false);
+    } finally {
+      fx.cleanup();
+    }
+  });
+
+  it("enforces #1155 preflight follow-ups: staged order alignment (P2-a), cross-platform drift probe (P2-b), mutation guards (P3-c), and network error key + dry-run sha256Verified (P3-d)", async () => {
+    const fx = createFixtureRepo({ driftMode: "both" });
+    try {
+      const macKey = `0.5.14-m${CHROMIUM_VERSION}/zan-engine-0.5.14-m${CHROMIUM_VERSION}-darwin-arm64.tar.gz`;
+      const winKey = `0.5.14-m${CHROMIUM_VERSION}/zan-engine-0.5.14-m${CHROMIUM_VERSION}-win32-x64.zip`;
+      const macDeltaKey = `0.5.14-m${CHROMIUM_VERSION}/deltas/darwin-arm64-from-0.5.13-m${CHROMIUM_VERSION}.zdelta`;
+
+      const runNoBuilds = makeGitRunner(fx, (cmd, args) => {
+        if (cmd === "gh" && args[1] === "graphql") return graphqlPrsResponse([]);
+        const auth = gcloudAuthHandler("operator@example.com")(cmd, args);
+        if (auth !== null) return auth;
+        throw new Error(`Must fail before lock/freeze/build: ${cmd} ${args.join(" ")}`);
+      });
+
+      // P2-a: Newer staged manifest has mismatched size while older staged manifest matches R2 -> dry-run and real run both report conflict (aligned with tryReuseVerifiedSnippet).
+      const outDirOrder = path.join(fx.tmp, "out-staged-order");
+      const oldStage = path.join(outDirOrder, ".staging", "mac-0.5.14-100");
+      const newStage = path.join(outDirOrder, ".staging", "mac-0.5.14-200");
+      fs.mkdirSync(oldStage, { recursive: true });
+      fs.mkdirSync(newStage, { recursive: true });
+      const r2MacBytes = Buffer.from("older-matching-mac-bytes");
+      const oldSnip = makeSnippet(fx.repo, fx.headSha, "darwin-arm64", "0.5.14", sha256Of(r2MacBytes), TREE_MAC);
+      oldSnip.size = r2MacBytes.length;
+      const newSnip = makeSnippet(fx.repo, fx.headSha, "darwin-arm64", "0.5.14", sha256Of(r2MacBytes), TREE_MAC);
+      newSnip.size = r2MacBytes.length + 10;
+      const oldPath = path.join(oldStage, "darwin-arm64.manifest.json");
+      const newPath = path.join(newStage, "darwin-arm64.manifest.json");
+      fs.writeFileSync(oldPath, JSON.stringify(oldSnip));
+      fs.writeFileSync(newPath, JSON.stringify(newSnip));
+      fs.utimesSync(oldPath, 1700000100, 1700000100);
+      fs.utimesSync(newPath, 1700000200, 1700000200);
+      const orderR2 = new Map([[`https://engine.zan.bz/${macKey}`, r2MacBytes]]);
+
+      const dryOrder = await runCutHosts({ repo: fx.repo, version: "0.5.14", platform: "darwin-arm64", outDir: outDirOrder, dryRun: true }, {
+        run: runNoBuilds, getFreeBytes: plentyDisk, env: validEnv, fetchImpl: mockR2Fetch(orderR2),
+      });
+      assert.equal(dryOrder.wouldConflict, true);
+      assert.equal(dryOrder.sha256Verified, false);
+      assert.deepEqual(dryOrder.conflictingRemoteKeys, [macKey]);
+      await assert.rejects(
+        () => runCutHosts({ repo: fx.repo, version: "0.5.14", platform: "darwin-arm64", outDir: outDirOrder }, {
+          run: runNoBuilds, getFreeBytes: plentyDisk, env: validEnv, fetchImpl: mockR2Fetch(orderR2),
+        }),
+        /Refusing cut-hosts for 0\.5\.14/,
+      );
+
+      // P2-b: --platform darwin-arm64 also probes win32-x64 when Win has drift -> blocks before Mac build if Win R2 key conflicts.
+      const winConflictFetch = async (url) => (
+        url === `https://engine.zan.bz/${winKey}`
+          ? { status: 200, headers: { get: (k) => (k.toLowerCase() === "content-length" ? "4096" : null) }, body: { cancel: async () => {} } }
+          : { status: 404, body: { cancel: async () => {} } }
+      );
+      const dryCross = await runCutHosts({ repo: fx.repo, version: "0.5.14", platform: "darwin-arm64", outDir: path.join(fx.tmp, "out-p2b"), dryRun: true }, {
+        run: runNoBuilds, getFreeBytes: plentyDisk, env: validEnv, fetchImpl: winConflictFetch,
+      });
+      assert.equal(dryCross.wouldConflict, true);
+      assert.deepEqual(dryCross.conflictingRemoteKeys, [winKey]);
+      await assert.rejects(
+        () => runCutHosts({ repo: fx.repo, version: "0.5.14", platform: "darwin-arm64", outDir: path.join(fx.tmp, "out-p2b") }, {
+          run: runNoBuilds, getFreeBytes: plentyDisk, env: validEnv, fetchImpl: winConflictFetch,
+        }),
+        (err) => {
+          assert.match(err.message, /Refusing cut-hosts for 0\.5\.14/);
+          assert.ok(err.message.includes(winKey));
+          return true;
+        },
+      );
+
+      // P3-c(1): Non-200/404 status (500 / 403) is treated as an error, never as absent.
+      for (const status of [500, 403]) {
+        await assert.rejects(
+          () => runCutHosts({ repo: fx.repo, version: "0.5.14", platform: "darwin-arm64", outDir: path.join(fx.tmp, `out-http-${status}`) }, {
+            run: runNoBuilds, getFreeBytes: plentyDisk, env: validEnv,
+            fetchImpl: async () => ({ status, body: { cancel: async () => {} } }),
+          }),
+          new RegExp(`unexpected HTTP ${status}`),
+        );
+      }
+
+      // P3-c(2): Promoted manifest with partial R2 presence (main 200, delta 404) is NOT resumable.
+      const outDirPartialPromoted = path.join(fx.tmp, "out-partial-promoted");
+      fs.mkdirSync(outDirPartialPromoted, { recursive: true });
+      const partialSnip = makeSnippet(fx.repo, fx.headSha, "darwin-arm64", "0.5.14", sha256Of(r2MacBytes), TREE_MAC);
+      partialSnip.size = r2MacBytes.length;
+      partialSnip.deltas = [{ url: macDeltaKey, sha256: SHA_MAC_1, size: 128 }];
+      fs.writeFileSync(path.join(outDirPartialPromoted, "0.5.14-darwin-arm64.manifest.json"), JSON.stringify(partialSnip));
+      const partialR2 = new Map([[`https://engine.zan.bz/${macKey}`, r2MacBytes]]);
+      const dryPartialPromoted = await runCutHosts({ repo: fx.repo, version: "0.5.14", platform: "darwin-arm64", outDir: outDirPartialPromoted, dryRun: true }, {
+        run: runNoBuilds, getFreeBytes: plentyDisk, env: validEnv, fetchImpl: mockR2Fetch(partialR2),
+      });
+      assert.equal(dryPartialPromoted.wouldConflict, true);
+      assert.deepEqual(dryPartialPromoted.conflictingRemoteKeys, [macKey]);
+
+      // P3-c(3): Existing R2 key not in local promoted manifest (orphan delta on R2) -> conflict.
+      const baselineDir = path.join(fx.tmp, "baselines-orphan");
+      fs.mkdirSync(baselineDir, { recursive: true });
+      fs.writeFileSync(path.join(baselineDir, `zan-engine-0.5.13-m${CHROMIUM_VERSION}-darwin-arm64.tar.gz`), "prev");
+      const outDirOrphan = path.join(fx.tmp, "out-orphan-r2-key");
+      fs.mkdirSync(outDirOrphan, { recursive: true });
+      const noDeltaSnip = makeSnippet(fx.repo, fx.headSha, "darwin-arm64", "0.5.14", sha256Of(r2MacBytes), TREE_MAC);
+      noDeltaSnip.size = r2MacBytes.length;
+      fs.writeFileSync(path.join(outDirOrphan, "0.5.14-darwin-arm64.manifest.json"), JSON.stringify(noDeltaSnip));
+      const orphanR2 = new Map([
+        [`https://engine.zan.bz/${macKey}`, r2MacBytes],
+        [`https://engine.zan.bz/${macDeltaKey}`, Buffer.from("orphan-delta")],
+      ]);
+      const dryOrphan = await runCutHosts({ repo: fx.repo, version: "0.5.14", platform: "darwin-arm64", outDir: outDirOrphan, baselineDir, dryRun: true }, {
+        run: runNoBuilds, getFreeBytes: plentyDisk, env: validEnv, fetchImpl: mockR2Fetch(orphanR2),
+      });
+      assert.equal(dryOrphan.wouldConflict, true);
+      assert.ok(dryOrphan.conflictingRemoteKeys.includes(macDeltaKey));
+
+      // P3-c(4): verifiedSha256Cache checks SHA match rather than mere key presence.
+      const objBytes = Buffer.from("cache-guard-bytes");
+      const objSha = sha256Of(objBytes);
+      const objUrl = "0.5.14-m159/test.tar.gz";
+      const fullObjUrl = `https://engine.zan.bz/${objUrl}`;
+      const cacheR2 = new Map([[fullObjUrl, objBytes]]);
+      let getCalls = 0;
+      const cacheFetch = async (url, init = {}) => {
+        if ((init.method || "GET") === "GET") getCalls++;
+        return mockR2Fetch(cacheR2)(url, init);
+      };
+      const cache = new Map([[fullObjUrl, "0".repeat(64)]]);
+      await verifyRemoteObjectIntegrity("https://engine.zan.bz", { url: objUrl, size: objBytes.length, sha256: objSha }, cacheFetch, cache);
+      assert.equal(getCalls, 1, "mismatched cached sha256 must force a real GET verification");
+      assert.equal(cache.get(fullObjUrl), objSha);
+      await verifyRemoteObjectIntegrity("https://engine.zan.bz", { url: objUrl, size: objBytes.length, sha256: objSha }, cacheFetch, cache);
+      assert.equal(getCalls, 1, "matching cached sha256 should skip duplicate GET");
+
+      // P3-d: Network error during pre-build R2 HEAD probe includes the specific R2 key.
+      await assert.rejects(
+        () => runCutHosts({ repo: fx.repo, version: "0.5.14", platform: "darwin-arm64", outDir: path.join(fx.tmp, "out-net-err") }, {
+          run: runNoBuilds, getFreeBytes: plentyDisk, env: validEnv,
+          fetchImpl: async () => { throw new TypeError("fetch failed: ECONNRESET"); },
+        }),
+        (err) => {
+          assert.ok(err.message.includes(macKey), `expected R2 key in network error: ${err.message}`);
+          assert.match(err.message, /ECONNRESET/);
+          return true;
+        },
+      );
+    } finally {
+      fx.cleanup();
+    }
+  });
+
+  it("defers partial Mac staged backfill until Win succeeds under --platform all (main-only and delta-only staged cases) and aligns promoted+staged selection", async () => {
+    const fx = createFixtureRepo({ driftMode: "both" });
+    try {
+      const macDeltaRel = `0.5.14-m${CHROMIUM_VERSION}/deltas/darwin-arm64-from-0.5.13-m${CHROMIUM_VERSION}.zdelta`;
+      const macBytes = Buffer.from("mac-staged-main-bytes");
+      const deltaBytes = Buffer.from("mac-staged-delta-bytes");
+
+      // 1) P1-2: Partial Mac staged backfill (both main-only-on-R2 and delta-only-on-R2) must NOT PUT or promote when Win fails, and succeeds on same-version retry.
+      for (const presentPart of ["main", "delta"]) {
+        const outDir = path.join(fx.tmp, `out-staged-backfill-${presentPart}`);
+        const macStage = path.join(outDir, ".staging", `mac-0.5.14-100`);
+        fs.mkdirSync(macStage, { recursive: true });
+        const macSnip = makeSnippet(fx.repo, fx.headSha, "darwin-arm64", "0.5.14", sha256Of(macBytes), TREE_MAC);
+        macSnip.size = macBytes.length;
+        macSnip.deltas = [{ url: macDeltaRel, sha256: sha256Of(deltaBytes), size: deltaBytes.length }];
+        fs.writeFileSync(path.join(macStage, "darwin-arm64.manifest.json"), JSON.stringify(macSnip));
+        fs.writeFileSync(path.join(macStage, path.basename(macSnip.url)), macBytes);
+        fs.writeFileSync(path.join(macStage, path.basename(macDeltaRel)), deltaBytes);
+
+        const r2Objects = new Map(
+          presentPart === "main"
+            ? [[`https://engine.zan.bz/${macSnip.url}`, macBytes]]
+            : [[`https://engine.zan.bz/${macDeltaRel}`, deltaBytes]],
+        );
+        const order = [];
+        let uploadCalls = 0;
+        let winShouldFail = true;
+        const runBackfill = makeGitRunner(fx, (cmd, args) => {
+          if (cmd === "gh" && args[1] === "graphql") return graphqlPrsResponse([]);
+          if (cmd === "gh" && args[0] === "api" && args.includes("POST") && args.some((a) => a.includes("/actions/variables"))) return "";
+          if (cmd === "gh" && args[0] === "variable") return "";
+          const auth = gcloudAuthHandler("operator@example.com")(cmd, args);
+          if (auth !== null) return auth;
+          if (cmd === "gcloud" && args[0] === "compute" && args[2] === "list") return "";
+          if (cmd === process.execPath && args[0].endsWith("build-mac-host.mjs")) {
+            throw new Error("Must recover staged Mac, not rebuild");
+          }
+          if (cmd === process.execPath && args[0].endsWith("upload-engine-r2.mjs")) {
+            uploadCalls++;
+            order.push("mac-backfill-put");
+            for (let i = 0; i < args.length; i++) {
+              if (args[i] === "--file" && args[i + 1]) {
+                const sep = args[i + 1].lastIndexOf(":");
+                const localFile = args[i + 1].slice(0, sep);
+                const r2Key = args[i + 1].slice(sep + 1);
+                r2Objects.set(`https://engine.zan.bz/${r2Key}`, fs.readFileSync(localFile));
+              }
+            }
+            return "[]";
+          }
+          if (cmd === process.execPath && args[0].endsWith("gcp-win-release.mjs")) {
+            if (args.includes("--cleanup")) return "";
+            order.push("win-build");
+            if (winShouldFail) throw new Error("win gcp failed");
+            const stageDir = args[args.indexOf("--out-dir") + 1];
+            const winBytes = Buffer.from("win-fresh-bytes");
+            const winSnip = makeSnippet(fx.repo, fx.headSha, "win32-x64", "0.5.14", sha256Of(winBytes), TREE_WIN);
+            winSnip.size = winBytes.length;
+            r2Objects.set(`https://engine.zan.bz/${winSnip.url}`, winBytes);
+            fs.writeFileSync(path.join(stageDir, "win32-x64.manifest.json"), JSON.stringify(winSnip));
+            return "";
+          }
+          throw new Error(`Unexpected: ${cmd} ${args.join(" ")}`);
+        });
+
+        await assert.rejects(
+          () => runCutHosts({ repo: fx.repo, version: "0.5.14", outDir }, {
+            run: runBackfill, getFreeBytes: plentyDisk, fetchImpl: mockR2Fetch(r2Objects), env: validEnv, nowSec: () => 1700000900,
+          }),
+          /darwin-arm64: built and staged locally.*R2 upload skipped/,
+          `${presentPart}: must defer backfill when Win fails`,
+        );
+        assert.equal(uploadCalls, 0, `${presentPart}: 0 Mac PUT calls when Win fails`);
+        assert.equal(fs.existsSync(path.join(outDir, "0.5.14-darwin-arm64.manifest.json")), false, `${presentPart}: must not promote Mac manifest when Win fails`);
+
+        // Retry same version once Win succeeds -> Mac backfill runs strictly AFTER Win build and promotes both.
+        order.length = 0;
+        winShouldFail = false;
+        const res = await runCutHosts({ repo: fx.repo, version: "0.5.14", outDir }, {
+          run: runBackfill, getFreeBytes: plentyDisk, fetchImpl: mockR2Fetch(r2Objects), env: validEnv, nowSec: () => 1700000901,
+        });
+        assert.equal(uploadCalls, 1);
+        assert.ok(order.indexOf("mac-backfill-put") > order.indexOf("win-build"), `${presentPart}: backfill must run after Win succeeds`);
+        assert.equal(res.artifacts["darwin-arm64"].recoveredFromStaging, true);
+        assert.deepEqual(res.artifacts["darwin-arm64"].backfilled, [presentPart === "main" ? macDeltaRel : macSnip.url]);
+        assert.ok(fs.existsSync(path.join(outDir, "0.5.14-darwin-arm64.manifest.json")));
+        assert.ok(fs.existsSync(path.join(outDir, "0.5.14-win32-x64.manifest.json")));
+      }
+
+      // 2) P2: Stale promoted manifest (wrong main size + missing delta) coexisting with valid staged manifest -> preflight and execution both select staged manifest consistently.
+      const outDirCoexist = path.join(fx.tmp, "out-promoted-staged-coexist");
+      const stagedDir = path.join(outDirCoexist, ".staging", "mac-0.5.14-200");
+      fs.mkdirSync(stagedDir, { recursive: true });
+      const liveBytes = Buffer.from("abcd"); // 4 bytes
+      const badPromoted = makeSnippet(fx.repo, fx.headSha, "darwin-arm64", "0.5.14", sha256Of(liveBytes), TREE_MAC);
+      badPromoted.size = 999; // wrong size
+      badPromoted.deltas = [{ url: macDeltaRel, sha256: SHA_MAC_1, size: 50 }]; // 404 on R2
+      const goodStaged = makeSnippet(fx.repo, fx.headSha, "darwin-arm64", "0.5.14", sha256Of(liveBytes), TREE_MAC);
+      goodStaged.size = liveBytes.length; // 4 bytes, matches R2
+      fs.writeFileSync(path.join(outDirCoexist, "0.5.14-darwin-arm64.manifest.json"), JSON.stringify(badPromoted));
+      fs.writeFileSync(path.join(stagedDir, "darwin-arm64.manifest.json"), JSON.stringify(goodStaged));
+      const coexistR2 = new Map([[`https://engine.zan.bz/${goodStaged.url}`, liveBytes]]);
+
+      const runCoexist = makeGitRunner(fx, (cmd, args) => {
+        if (cmd === "gh" && args[1] === "graphql") return graphqlPrsResponse([]);
+        if (cmd === "gh" && args[0] === "api" && args.includes("POST") && args.some((a) => a.includes("/actions/variables"))) return "";
+        if (cmd === "gh" && args[0] === "variable") return "";
+        throw new Error(`Must reuse valid staged candidate without rebuilding: ${cmd} ${args.join(" ")}`);
+      });
+
+      const dryCoexist = await runCutHosts({ repo: fx.repo, version: "0.5.14", platform: "darwin-arm64", outDir: outDirCoexist, dryRun: true }, {
+        run: runCoexist, getFreeBytes: plentyDisk, fetchImpl: mockR2Fetch(coexistR2), env: validEnv,
+      });
+      assert.equal(dryCoexist.wouldConflict, false);
+
+      const resCoexist = await runCutHosts({ repo: fx.repo, version: "0.5.14", platform: "darwin-arm64", outDir: outDirCoexist }, {
+        run: runCoexist, getFreeBytes: plentyDisk, fetchImpl: mockR2Fetch(coexistR2), env: validEnv,
+      });
+      assert.equal(resCoexist.artifacts["darwin-arm64"].reused, true);
+      assert.equal(resCoexist.artifacts["darwin-arm64"].recoveredFromStaging, true);
+      assert.equal(JSON.parse(fs.readFileSync(path.join(outDirCoexist, "0.5.14-darwin-arm64.manifest.json"), "utf8")).size, 4);
     } finally {
       fx.cleanup();
     }
