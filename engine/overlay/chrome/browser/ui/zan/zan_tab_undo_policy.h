@@ -157,14 +157,19 @@ inline bool IsValidTabRedoEntry(const TabRedoEntry& entry) {
   return false;
 }
 
-// Guard for recording tab removals onto the per-window close-tab undo stack.
-inline bool ShouldRecordClosedTabUndo(bool is_placeholder,
-                                      bool is_deleted_reason,
-                                      bool is_closing_all,
-                                      bool is_suppressed,
-                                      bool is_pending_archive) {
-  return !is_placeholder && is_deleted_reason && !is_closing_all &&
-         !is_suppressed && !is_pending_archive;
+// Guard input for recording tab removals onto the per-window close-tab undo
+// stack. Named struct avoids positional boolean transposition at call sites.
+struct CloseTabUndoGuardInput {
+  bool is_placeholder = false;
+  bool is_deleted_reason = false;
+  bool is_closing_all = false;
+  bool is_suppressed = false;
+  bool is_pending_archive = false;
+};
+
+inline bool ShouldRecordClosedTabUndo(const CloseTabUndoGuardInput& in) {
+  return !in.is_placeholder && in.is_deleted_reason && !in.is_closing_all &&
+         !in.is_suppressed && !in.is_pending_archive;
 }
 
 class TabUndoStack {
