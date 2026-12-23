@@ -148,7 +148,7 @@ test "space menu: never over the Library, Create a Space, the Icon Rail or in a 
       t.dispose()
     }
     let store = smx_store([])
-    store.sidebar_mode.set(SIDEBAR_MODE_ICON_RAIL)
+    store.sidebar_rail_active.set(true)
     debug_assert(!zan_open_space_menu(store, 40.0, 600.0), "icon rail: refused")
   })
 }

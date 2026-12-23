@@ -2433,7 +2433,7 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
       // (on the Icon Rail an Essential's and a saved link's menus go to the host's popup too: the rail is too narrow
       // to hold them)
       let row_menu = next_kind == "tab" || next_kind == "tabs" ||
-        (store.sidebar_mode.untracked() == SIDEBAR_MODE_ICON_RAIL && (next_kind == "favorite" || next_kind == "fitem"))
+        (store.sidebar_rail_active.untracked() && (next_kind == "favorite" || next_kind == "fitem"))
       if row_menu { menu_opener.v = Some((button.id(), by_keys)) }
       let (_, row_y, _, _) = button.placed_window_now()
       store.context_menu_anchor_x.set(m.wx)
@@ -2584,7 +2584,7 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
   // the Space's own appearance, as the foot it lies over)
   // (the sidebar's place in the window and the window's size, while it is pinned: its ground runs on across the window)
   let sidebar_frame = fn() -> (Double, Double, Double, Double) {
-    if !store.sidebar_pinned.get() {
+    if !store.sidebar_pinned.get() && !store.sidebar_rail_active.get() {
       return (0.0, 0.0, 0.0, 0.0)
     }
     let ww = store.window_width.get()
@@ -2727,8 +2727,18 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
       },
     }),
     rail=Some(shell_ui::ShellRail::{
-      on: fn() { COLLAPSED_SIDEBAR_ENABLED && store.sidebar_mode.get() == SIDEBAR_MODE_ICON_RAIL },
-      expand: fn() { (store.invoke)("setSidebarMode", json_obj_str("mode", SIDEBAR_MODE_ARC)) },
+      on: fn() { store.sidebar_rail_active.get() },
+      expand: fn() { (store.invoke)("toggleSidebar", "{}") },
+      app_menu: if proto::keys_are_macos(ui::platform()) {
+        None
+      } else {
+        Some(fn(slot : view::View) -> Unit {
+          zan_foot_btn(slot, store, "Zan Menu", shell_ui::ICON_MORE, "app", dark_by=spaced.dark, side=zan_app_menu_btn_side(), radius=6.0, icon_size=shell_ui::IC_MD, below=true, opener=Some(menu_opener),
+            toggles_by=Some(fn() { store.app_menu_toggle_seq.get() }),
+            popup_root=Some(root),
+            adorn=Some(fn(b) { zan_update_dot(b, store, spaced.dark) }))
+        })
+      },
     }),
     window_frame=Some(sidebar_frame),
     on_frame_theme=Some(fn(payload : String) -> Unit {
@@ -2745,7 +2755,7 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
   root.reacts(fn() { store.top_toolbar_visible.get() }, fn(_) { store.extensions_menu_open.set(false) }, at_start=false)
   // (the Arc sidebar's panels, menus, selection and a drag in hand belong to the sidebar that goes: none crosses
   // between it and the Icon Rail)
-  root.reacts(fn() { store.sidebar_mode.get() }, fn(_) {
+  root.reacts(fn() { store.sidebar_rail_active.get() }, fn(_) {
     store.extensions_menu_open.set(false)
     store.library_open.set(false)
     zan_close_inline_creators(store)
@@ -2838,7 +2848,7 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
   // Draw above the rows without changing their clipping or hit targets. On
   // macOS the host rounds its own layer and sends no radii to the sidebar.
   let rim_radii = fn() -> (Double, Double) {
-    if store.sidebar_pinned.get() { (0.0, 0.0) }
+    if store.sidebar_pinned.get() || store.sidebar_rail_active.get() { (0.0, 0.0) }
     else if store.composed.get().unwrap_or(false) { store.flyout_radii.get() }
     else { (ZAN_FLYOUT_CARD_R, ZAN_FLYOUT_CARD_R) }
   }

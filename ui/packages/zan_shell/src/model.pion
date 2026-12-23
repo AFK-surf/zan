@@ -342,12 +342,10 @@ pub struct SidebarSnapshot {
   pub sidebar_width : Int
   pub sidebar_presentation : String
   pub sidebar_docking : Bool
-  ///| The sidebar's style (`zan.sidebar_mode`): `"arc"` (the wide sidebar, and what an older host that says nothing
-  ///| means) or `"icon_rail"` (Zen's collapsed rail of icons).
-  pub sidebar_mode : String
-  ///| The side chosen for the Icon Rail (`zan.sidebar_side`): `"left"` (and what an older host that says nothing
-  ///| means) or `"right"`; kept while the Arc sidebar shows, which is always on the left.
-  pub sidebar_side : String
+  ///| PDR-008 collapsed 52 DIP icon rail host capability, user preference, and effective width (0 when inactive).
+  pub collapsed_icon_rail_capable : Bool
+  pub collapsed_icon_rail_pref : Bool
+  pub collapsed_icon_rail_width : Int
   ///| The Library section last shown in this Profile (`zan.library_section`): `"downloads"`, `"spaces"`, `"boosts"`
   ///| or `"archive"`; `""` from a private window or an older host that says nothing (the section shown stays).
   pub library_section : String
@@ -426,8 +424,9 @@ pub fn SidebarSnapshot::empty() -> SidebarSnapshot {
     sidebar_width: 240,
     sidebar_presentation: "",
     sidebar_docking: false,
-    sidebar_mode: SIDEBAR_MODE_ARC,
-    sidebar_side: SIDEBAR_SIDE_LEFT,
+    collapsed_icon_rail_capable: false,
+    collapsed_icon_rail_pref: false,
+    collapsed_icon_rail_width: 0,
     library_section: "",
     window_width: 0,
     window_height: 0,
@@ -1338,8 +1337,9 @@ pub fn parse_snapshot_packet(raw : String) -> SnapshotPacket {
   let mut sidebar_presentation = ""
   let mut sidebar_docking = false
   let mut sidebar_width = 240
-  let mut sidebar_mode = SIDEBAR_MODE_ARC
-  let mut sidebar_side = SIDEBAR_SIDE_LEFT
+  let mut collapsed_icon_rail_capable = false
+  let mut collapsed_icon_rail_pref = false
+  let mut collapsed_icon_rail_width = 0
   let mut library_section = ""
   let mut window_width = 0
   let mut window_height = 0
@@ -1419,8 +1419,8 @@ pub fn parse_snapshot_packet(raw : String) -> SnapshotPacket {
     else if sj_key_eq(j, "sidebarPresentation") { sidebar_presentation = sj_read_str(j, "") }
     else if sj_key_eq(j, "sidebarDocking") { sidebar_docking = sj_read_bool(j, false) }
     else if sj_key_eq(j, "sidebarWidth") { sidebar_width = sj_read_int(j, 240) }
-    else if sj_key_eq(j, "sidebarMode") { sidebar_mode = sidebar_mode_of(sj_read_str(j, "")) }
-    else if sj_key_eq(j, "sidebarSide") { sidebar_side = sidebar_side_of(sj_read_str(j, "")) }
+    else if sj_key_eq(j, "collapsedIconRailPref") { collapsed_icon_rail_pref = sj_read_bool(j, false) }
+    else if sj_key_eq(j, "collapsedIconRailWidth") { collapsed_icon_rail_width = sj_read_int(j, 0) }
     else if sj_key_eq(j, "librarySection") { library_section = library_section_of(sj_read_str(j, "")) }
     else if sj_key_eq(j, "windowWidth") { window_width = sj_read_int(j, 0) }
     else if sj_key_eq(j, "windowHeight") { window_height = sj_read_int(j, 0) }
@@ -1439,22 +1439,23 @@ pub fn parse_snapshot_packet(raw : String) -> SnapshotPacket {
     else if sj_key_eq(j, "pinEditCapable") { pin_edit_capable = sj_read_bool(j, false) }
     else if sj_key_eq(j, "sidebarPushDocked") { sidebar_push_docked = sj_read_int(j, 0) }
     else if sj_key_eq(j, "hostCaps") {
-      let (p, b, b2, wsd, us, si2, pw, dismiss, push, reorder, am2, bf1, wo1, fd1, stp1) = sj_host_caps(j)
-      space_tip_popup_capable = stp1
-      favorites_drag_capable = fd1
-      app_menu_v2 = am2
-      boost_floating_v1 = bf1
-      welcome_overlay_v1 = wo1
-      sidebar_push_capable = push
-      reorder_spaces_capable = reorder
-      sidebar_transient_dismiss_capable = dismiss
-      popup_capable = p
-      tab_batch_capable = b
-      tab_batch_v2 = b2
-      webview_split_drag_capable = wsd
-      update_space_capable = us
-      site_info_v2 = si2
-      private_window_v1 = pw
+      let hc = sj_host_caps(j)
+      collapsed_icon_rail_capable = hc.collapsed_icon_rail
+      space_tip_popup_capable = hc.space_tip_popup
+      favorites_drag_capable = hc.favorites_drag
+      app_menu_v2 = hc.app_menu_v2
+      boost_floating_v1 = hc.boost_floating_v1
+      welcome_overlay_v1 = hc.welcome_overlay_v1
+      sidebar_push_capable = hc.push
+      reorder_spaces_capable = hc.reorder
+      sidebar_transient_dismiss_capable = hc.dismiss
+      popup_capable = hc.popup
+      tab_batch_capable = hc.batch
+      tab_batch_v2 = hc.batch2
+      webview_split_drag_capable = hc.webview_split_drag
+      update_space_capable = hc.update_space
+      site_info_v2 = hc.site_info_v2
+      private_window_v1 = hc.private_window
     }
     else if sj_key_eq(j, "popupClosed") { popup_closed = sj_popup_close(j) }
     else if sj_key_eq(j, "omnibox") {
@@ -1536,7 +1537,7 @@ pub fn parse_snapshot_packet(raw : String) -> SnapshotPacket {
     },
     boosts, boosts_known, boost_zap_active,
     active_boost_host: match active_boost_host { Some(h) => h; None => boost_host_of_url(active_url) },
-    top_toolbar_visible, sidebar_expand_on_hover, little_zan_external_links, crash_reporting_enabled, window_close_tab_policy, auto_pip_enabled, split_active, sidebar_width, sidebar_presentation, sidebar_docking, sidebar_mode, sidebar_side, library_section,
+    top_toolbar_visible, sidebar_expand_on_hover, little_zan_external_links, crash_reporting_enabled, window_close_tab_policy, auto_pip_enabled, split_active, sidebar_width, sidebar_presentation, sidebar_docking, collapsed_icon_rail_capable, collapsed_icon_rail_pref, collapsed_icon_rail_width, library_section,
     window_width, window_height, sidebar_origin_x, sidebar_origin_y,
     top_toolbar_preferred_visible: top_toolbar_preferred_visible.unwrap_or(top_toolbar_visible), top_toolbar_requires_own_window,
     top_inset, leading_inset, trailing_seam_inset, overlay, mru_switcher, omnibox_seq, omnibox_query, omnibox_matches,
@@ -2213,8 +2214,9 @@ pub struct SidebarStore {
   pub confirm_delete_space_id : signals::Signal[String]
   pub rename_profile_id : signals::Signal[String]
   pub sidebar_width : signals::Signal[Int]
-  pub sidebar_mode : signals::Signal[String]
-  pub sidebar_side : signals::Signal[String]
+  pub sidebar_rail_active : signals::Signal[Bool]
+  pub collapsed_icon_rail_pref : signals::Signal[Bool]
+  pub collapsed_icon_rail_width : signals::Signal[Int]
   pub window_width : signals::Signal[Int]
   pub window_height : signals::Signal[Int]
   pub sidebar_origin_x : signals::Signal[Int]
@@ -2332,33 +2334,9 @@ pub struct SidebarStore {
   pub set_drag_rect : (Double, Double, Double, Double) -> Unit
 }
 
-///| The two sidebar styles a snapshot's `sidebarMode` names (`zan_sidebar_mode_policy.h`).
-pub let SIDEBAR_MODE_ARC : String = "arc"
-pub let SIDEBAR_MODE_ICON_RAIL : String = "icon_rail"
-pub let COLLAPSED_SIDEBAR_ENABLED : Bool = false
-
-///| A `sidebarMode` as the sidebar draws it: collapsed rail is currently disabled, so every value falls back to Arc.
-pub fn sidebar_mode_of(name : String) -> String {
-  if COLLAPSED_SIDEBAR_ENABLED && name == SIDEBAR_MODE_ICON_RAIL { SIDEBAR_MODE_ICON_RAIL } else { SIDEBAR_MODE_ARC }
-}
-
-///| The two window edges a snapshot's `sidebarSide` names for the Icon Rail (`zan_sidebar_mode_policy.h`).
-pub let SIDEBAR_SIDE_LEFT : String = "left"
-pub let SIDEBAR_SIDE_RIGHT : String = "right"
-
-///| A `sidebarSide` as the host lays it out: anything but right is the left default.
-pub fn sidebar_side_of(name : String) -> String {
-  if name == SIDEBAR_SIDE_RIGHT { SIDEBAR_SIDE_RIGHT } else { SIDEBAR_SIDE_LEFT }
-}
-
 ///| A snapshot's `librarySection` as a section the Library shows (`IsLibrarySectionName`), `""` for any other.
 pub fn library_section_of(name : String) -> String {
   if name == "downloads" || name == "spaces" || name == "boosts" || name == "archive" { name } else { "" }
-}
-
-///| Whether the sidebar is on the window's right now: only the Icon Rail moves there (`EffectiveSidebarSide`).
-pub fn SidebarStore::sidebar_on_right(self : SidebarStore) -> Bool {
-  COLLAPSED_SIDEBAR_ENABLED && self.sidebar_mode.get() == SIDEBAR_MODE_ICON_RAIL && self.sidebar_side.get() == SIDEBAR_SIDE_RIGHT
 }
 
 ///| Surfaces currently displaying a modal overlay (`newTab` / `navigate` / `command` / `settings` / `spaceTheme`),
@@ -2630,8 +2608,9 @@ pub fn SidebarStore::new(
     confirm_delete_space_id: signals::signal(""),
     rename_profile_id: signals::signal(""),
     sidebar_width: signals::signal(240),
-    sidebar_mode: signals::signal(SIDEBAR_MODE_ARC),
-    sidebar_side: signals::signal(SIDEBAR_SIDE_LEFT),
+    sidebar_rail_active: signals::signal(false),
+    collapsed_icon_rail_pref: signals::signal(false),
+    collapsed_icon_rail_width: signals::signal(0),
     window_width: signals::signal(0),
     window_height: signals::signal(0),
     sidebar_origin_x: signals::signal(0),
@@ -4371,15 +4350,16 @@ fn SidebarStore::apply_snapshot_inner(self : SidebarStore, snap : SidebarSnapsho
   if self.downloads.untracked() != snap.downloads {
     self.downloads.set(snap.downloads)
   }
+  let is_rail = snap.sidebar_presentation == "rail"
+  self.sidebar_rail_active.set(is_rail)
+  self.collapsed_icon_rail_pref.set(snap.collapsed_icon_rail_pref)
+  self.collapsed_icon_rail_width.set(if snap.collapsed_icon_rail_width > 0 { snap.collapsed_icon_rail_width } else { 0 })
   match snap.sidebar_presentation {
     "pinned" => self.sidebar_pinned.set(true)
-    "floating" => self.sidebar_pinned.set(false)
+    "floating" | "rail" => self.sidebar_pinned.set(false)
     _ => if snap.sidebar_width >= 0 { self.sidebar_pinned.set(snap.sidebar_width > 0) }
   }
   self.sidebar_docking.set(snap.sidebar_docking)
-  let effective_sidebar_mode = sidebar_mode_of(snap.sidebar_mode)
-  self.sidebar_mode.set(effective_sidebar_mode)
-  self.sidebar_side.set(snap.sidebar_side)
   // (the section the Profile last showed, taken while the Library is shut: the one it shows is never changed under it)
   if snap.library_section != "" && !self.library_open.untracked() && self.library_section.untracked() != snap.library_section {
     self.library_section.set(snap.library_section)
@@ -4390,8 +4370,8 @@ fn SidebarStore::apply_snapshot_inner(self : SidebarStore, snap : SidebarSnapsho
     self.sidebar_origin_x.set(snap.sidebar_origin_x)
     self.sidebar_origin_y.set(snap.sidebar_origin_y)
   }
-  // (the rail's one width too: it is narrower than any width the Arc sidebar takes)
-  if snap.sidebar_width == 0 || snap.sidebar_width >= 160 || (effective_sidebar_mode == SIDEBAR_MODE_ICON_RAIL && snap.sidebar_width > 0) {
+  // (the collapsed 52 DIP rail is narrower than any wide Arc sidebar width)
+  if snap.sidebar_width == 0 || snap.sidebar_width >= 160 || (is_rail && snap.sidebar_width > 0) {
     self.sidebar_width.set(snap.sidebar_width)
   }
   let was_open = self.overlay_open.untracked()

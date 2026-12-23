@@ -14,23 +14,24 @@
 ///| - the foot's buttons stacked in one column (`#zen-sidebar-foot-buttons` `flex-direction: column`): New Tab, then
 ///|   the Spaces.
 
-///| A tile's face: Zen's collapsed tab background, 40pt across the 48pt tab and `--tab-min-height` 36pt tall.
-pub let SHELL_RAIL_TILE_W : Double = 40.0
+///| A tile's face: 36pt square centred in the 52pt collapsed icon rail (8pt side margins).
+pub let SHELL_RAIL_TILE_W : Double = 36.0
 pub let SHELL_RAIL_TILE_H : Double = 36.0
 
-///| A Split View's card on the rail: its two tiles 4pt apart inside a 2pt rim, so it is 44pt across and its 10pt corner
-///| is concentric with theirs (Zen 1.26b's collapsed `split-view-group`, measured 44 x 80 on the 60pt rail).
+///| A Split View's card on the rail: its two 36x36 tiles 4pt apart inside a 2pt rim (40 x 80 on the 52pt rail).
 pub let SHELL_RAIL_SPLIT_PAD : Double = 2.0
 pub let SHELL_RAIL_SPLIT_R : Double = 10.0
 
 ///| What an Essential's id is told to `ShellHostHooks::on_tab_context` with from the rail.
 pub let SHELL_RAIL_FAVORITE_PREFIX : String = "fav:"
 
-///| What the host gives the sidebar for its Icon Rail style: whether it shows now, and the way back to the Arc
-///| sidebar (the rail's top button).
+///| What the host gives the sidebar for its collapsed 52 DIP icon rail (PDR-008): whether it is active now,
+///| the action for its fixed top Expand button (`toggleSidebar`), and an optional fixed `...` app menu button
+///| immediately below Expand on Windows/Linux (matching engine `CollapsedRailTopExclusionDip`: 44 DIP macOS / 80 DIP Win).
 pub struct ShellRail {
   pub on : () -> Bool
   pub expand : () -> Unit
+  pub app_menu : Option[(view::View) -> Unit]
 }
 
 ///| A run of the rail's tabs drawn as one: a folder's tile (`folder` its id), a tab alone, or the two tabs of a Split
@@ -491,10 +492,9 @@ fn rail_separator(parent : view::View, model : ShellModel, shown : () -> Bool) -
   })
 }
 
-///| The Icon Rail sidebar in `root`: its top button back to the Arc sidebar, Essentials, folders, Pinned and Today tabs
-///| as icons centred on the rail, and the foot's New Tab and Spaces. `top` is the room the window keeps above it; the
-///| band under it is where the window moves from (`report_drag`): the macOS traffic lights' own row (`traffic_row`),
-///| else a 12pt strip.
+///| The collapsed 52 DIP Icon Rail in `root` (PDR-008): sits below the full-width native Top Address Toolbar,
+///| with a fixed non-scrolling top button group (44 DIP on macOS: Expand; 80 DIP on Windows: Expand + `...` menu),
+///| scrollable site-icon tiles (Favorites, folders, Pinned, Split pairs, Today), and New Tab + Spaces at the foot.
 pub fn build_icon_rail(
   root : view::View,
   model : ShellModel,
@@ -502,11 +502,9 @@ pub fn build_icon_rail(
   hooks : Option[ShellHostHooks],
   rail : ShellRail,
   top : () -> Double,
-  traffic_row : () -> Double,
   sidebar_paper : () -> Bool,
   report_drag : Option[(Double, Double, Double, Double) -> Unit],
 ) -> Unit {
-  let band = fn() { let h = traffic_row(); if h > 0.0 { h } else { SP_12 } }
   let _ = root.box(fn(rb : view::View) -> Unit {
     // (no side padding: every part spans the rail and centres what it holds, so the column sits on its middle and
     // a selected tile's lift is never cut by a narrower scroller)
@@ -516,19 +514,25 @@ pub fn build_icon_rail(
     .gap(view::Live::Is(SP_0))
     .min_height(view::Live::Is(Some(0.0)))
     .says(view::Live::Is(Some(view::said(view::Role::Navigation, label="Sidebar"))))
-    let _ = rb.box(fn(drag : view::View) -> Unit {
-      let _ = drag.height(view::Live::By(fn() { Some(band()) })).rigid().moves_window(view::Live::Is(true))
-    })
     match report_drag {
-      Some(report) => rb.reacts(fn() { (root.window_w(), top(), band()) }, fn(s : (Double, Double, Double)) -> Unit {
-        let (w, y, h) = s
-        report(SP_0, y, w, h)
+      // Clear any previous Arc top-row drag strip: the full-width Top Address Toolbar owns window dragging above the rail.
+      Some(report) => rb.reacts(fn() { (root.window_w(), top()) }, fn(_s : (Double, Double)) -> Unit {
+        report(SP_0, SP_0, SP_0, SP_0)
       })
       None => ()
     }
     let _ = rb.box(fn(head : view::View) -> Unit {
-      let _ = head.rigid().center()
+      let _ = head.rigid().gap(view::Live::Is(SP_0)).lines_up(view::Live::Is(Some(view::Along::Middle))).padding(view::Live::Is((SP_0, SP_2, SP_0, SP_2)))
       let _ = shell_frame_icon_btn(head, model, "Expand Sidebar", ICON_SIDEBAR, fn() { (rail.expand)() })
+      match rail.app_menu {
+        Some(build_menu) => {
+          let _ = head.box(fn(slot : view::View) -> Unit {
+            let _ = slot.width(view::Live::Is(Some(SP_32))).height(view::Live::Is(Some(SHELL_RAIL_TILE_H))).rigid().center()
+            build_menu(slot)
+          })
+        }
+        None => ()
+      }
     })
     let _ = shell_scroll_box(rb, fn(col : view::View) -> Unit {
       let _ = col.lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(SP_4)).padding(view::Live::Is((SP_0, SP_4, SP_0, SP_4)))

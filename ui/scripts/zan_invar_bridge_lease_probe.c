@@ -571,6 +571,8 @@ int main(void) {
 
   Check((zan_invar_capabilities() & ZAN_INVAR_CAP_LITTLE_ZAN_BAR) != 0,
         "little_zan_bar capability advertised");
+  Check((zan_invar_capabilities() & ZAN_INVAR_CAP_COLLAPSED_ICON_RAIL) != 0,
+        "collapsed_icon_rail capability advertised");
 #if defined(__APPLE__) || defined(_WIN32)
 #if defined(_WIN32)
   Check(g_unhandled_key_fn == 0,

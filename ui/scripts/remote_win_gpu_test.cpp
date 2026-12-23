@@ -548,7 +548,9 @@ int run_v2_report_probe(const char* remote_dll_utf8, const char* gpu_dll_utf8) {
 
   const ZanRemoteWinApi* remote = remote_v1_fn();
   const ZanGpuApi2* gpu_api2 = gpu_v2_fn();
-  CHECK(remote && remote->struct_size == sizeof(ZanRemoteWinApi) && remote->report);
+  CHECK(remote && remote->struct_size == sizeof(ZanRemoteWinApi) && remote->report &&
+        remote->capabilities &&
+        (remote->capabilities() & ZAN_INVAR_CAP_COLLAPSED_ICON_RAIL) != 0u);
   CHECK(gpu_api2 && gpu_api2->struct_size == sizeof(ZanGpuApi2) && gpu_api2->take_report);
 
   // Start producer with ZAN_REMOTE_DEVICE_REPORTS -> MUST negotiate level 7 (IV_WIRE_V2).
@@ -822,7 +824,8 @@ int main(int argc, char** argv) {
   const ZanGpuApi2* gpu_api2 = gpu_v2_fn();
   const ZanGpuApi* gpu_test_api = gpu_test_v1_fn();
   CHECK(remote != nullptr && remote->struct_size == sizeof(ZanRemoteWinApi));
-  CHECK(remote->report != nullptr);
+  CHECK(remote->report != nullptr && remote->capabilities != nullptr &&
+        (remote->capabilities() & ZAN_INVAR_CAP_COLLAPSED_ICON_RAIL) != 0u);
   CHECK(gpu_api != nullptr && gpu_api->create != nullptr && gpu_api->encode != nullptr);
   CHECK(gpu_api2 != nullptr && gpu_api2->struct_size == sizeof(ZanGpuApi2) &&
         gpu_api2->calls.create != nullptr && gpu_api2->take_report != nullptr);

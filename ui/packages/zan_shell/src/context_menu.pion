@@ -548,7 +548,7 @@ fn build_tab_folder_menu_body(
     )
     // (a pin with no page yet has no record to name; its field is the row's: a split's half and the Icon Rail have none)
     pin_row(
-      fn(t) { edits(t) && t.pinned_url != "" && !t.in_split && action_store().sidebar_mode.get() != SIDEBAR_MODE_ICON_RAIL },
+      fn(t) { edits(t) && t.pinned_url != "" && !t.in_split && !action_store().sidebar_rail_active.get() },
       "Rename…", "pen", fn(t) { pin_rename_open(action_store(), t) },
     )
     pin_row(fn(t) { !t.discarded }, "Unload Tab", shell_ui::ICON_CLOCK, fn(t) { (store.invoke)("unloadTab", json_obj_int("id", t.id)) })

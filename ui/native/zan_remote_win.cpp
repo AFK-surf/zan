@@ -321,6 +321,7 @@ __declspec(dllexport) const ZanRemoteWinApi* zan_remote_v1(void) {
       iv_remote_input_pointer, iv_remote_input_wheel, iv_remote_input_focus,
       iv_remote_input_key, iv_remote_input_text_utf16, iv_remote_hit_test,
       win_set_input_callbacks, iv_remote_input_capture_lost, win_report,
+      zan_invar_capabilities,
   };
   return &api;
 }

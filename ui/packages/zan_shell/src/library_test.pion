@@ -300,7 +300,7 @@ test "Library: the Icon Rail has no room for it; switching to the rail closes it
     let t = lib_tester(store, 280.0)
     t.draw()
     lib_open(t)
-    store.sidebar_mode.set(SIDEBAR_MODE_ICON_RAIL)
+    store.sidebar_rail_active.set(true)
     t.run_for(400.0)
     debug_assert(!store.library_open.get() && t.query(view::Role::Group, label="Library") is None, "the Icon Rail: closed")
     t.dispose()

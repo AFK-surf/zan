@@ -14,7 +14,7 @@ import "view"
 pub fn zan_open_space_menu(store : SidebarStore, x : Double, y : Double) -> Bool {
   let sid = zan_effective_space_id(store.snapshot.untracked())
   if sid == "" || store.is_off_the_record.untracked() || store.library_open.untracked() ||
-      store.sidebar_mode.untracked() == SIDEBAR_MODE_ICON_RAIL || signals::untracked(fn() { zan_create_space_on(store) }) {
+      store.sidebar_rail_active.untracked() || signals::untracked(fn() { zan_create_space_on(store) }) {
     return false
   }
   store.extensions_menu_open.set(false)

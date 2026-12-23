@@ -1,14 +1,17 @@
-// Collapsed Icon Rail (`zan.sidebar_mode` = "icon_rail") is currently disabled:
-// the Arc wide sidebar is always drawn, snapshots carrying `"icon_rail"` fall
-// back silently to `"arc"` without overwriting Arc width or firing reentrant RPCs,
-// and Settings hides Sidebar Style / Sidebar Position controls and search terms.
+// PDR-008 collapsed 52 DIP icon rail (Model Y + 2B fixed header):
+// - Legacy `sidebarMode: "icon_rail"` without `sidebarPresentation: "rail"` falls back to wide Arc.
+// - `sidebarPresentation: "rail"` renders the 52 DIP rail beneath the full-width native Top Address Toolbar,
+//   with a 44 DIP Expand header on macOS and an 80 DIP Expand + `...` Zan Menu header on Windows,
+//   clears the window drag strip, invokes `toggleSidebar` on Expand, supports `Alt+F`/`F10` + `Escape`,
+//   and transitions cleanly across `pinned` <-> `rail` <-> `floating` without leaking panels or fields.
+// - Settings keeps Sidebar Style / Sidebar Position hidden until real-window PDR-008 go/no-go passes.
 
 import "lg"
 import "shell_ui"
 import "ui"
 import "view"
 
-/// A window of `n` Today tabs beside two Essentials, a folder of one tab and
+/// A window of `n` Today tabs beside two Favorites, a folder of one tab and
 /// two Pinned tabs, with `mode` (`""` omits `sidebarMode`) and `extra` fields.
 fn rail_snapshot(mode : String, width : Int, n~ : Int = 4, dark~ : Bool = false, split~ : Bool = true, folded~ : Bool = false, active~ : Int = 100, extra~ : String = "") -> String {
   let tabs : Array[String] = [
@@ -18,9 +21,9 @@ fn rail_snapshot(mode : String, width : Int, n~ : Int = 4, dark~ : Bool = false,
   ]
   for i in 0..<n {
     let id = 100 + i
-    let split = if split && (i == 1 || i == 2) { ",\"splitId\":\"s1\"" } else { "" }
+    let split_json = if split && (i == 1 || i == 2) { ",\"splitId\":\"s1\"" } else { "" }
     let audio = if i == 0 { ",\"audible\":true" } else { "" }
-    tabs.push("{\"id\":\{id},\"title\":\"Today \{i}\",\"url\":\"https://site\{i}.example.com\",\"spaceId\":\"sp-work\"\{split}\{audio}}")
+    tabs.push("{\"id\":\{id},\"title\":\"Today \{i}\",\"url\":\"https://site\{i}.example.com\",\"spaceId\":\"sp-work\"\{split_json}\{audio}}")
   }
   let mode_json = if mode == "" { "" } else { ",\"sidebarMode\":\"\{mode}\"" }
   "{\"windowId\":\"w-rail\",\"darkMode\":\{dark},\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-work\",\"activeTabId\":\{active},\"activeUrl\":\"https://site0.example.com\",\"sidebarWidth\":\{width}\{mode_json}\{extra},\"folders\":[{\"id\":\"fl\",\"name\":\"Design Docs\",\"spaceId\":\"sp-work\",\"collapsed\":\{folded}}],\"spaces\":[{\"id\":\"sp-work\",\"name\":\"Work\",\"profileId\":\"Default\"},{\"id\":\"sp-read\",\"name\":\"Reading\",\"profileId\":\"Default\"}],\"favorites\":[{\"id\":\"f1\",\"title\":\"Docs\",\"url\":\"https://docs.example.com\"},{\"id\":\"f2\",\"title\":\"Calendar\",\"url\":\"https://calendar.example.com\"}],\"tabs\":[" +
@@ -28,29 +31,46 @@ fn rail_snapshot(mode : String, width : Int, n~ : Int = 4, dark~ : Bool = false,
   "]}"
 }
 
-fn rail_tester(store : SidebarStore, w : Double, h~ : Double = 720.0) -> ui::Tester {
+fn pdr008_rail_snapshot(
+  presentation : String,
+  width : Int,
+  dark~ : Bool = false,
+  app_menu_toggle_seq~ : Int = 0,
+  extra~ : String = "",
+) -> String {
+  let seq_json = if app_menu_toggle_seq > 0 { ",\"appMenuToggleSeq\":\{app_menu_toggle_seq}" } else { "" }
+  rail_snapshot(
+    "",
+    width,
+    dark=dark,
+    extra=",\"topToolbarVisible\":true,\"sidebarPresentation\":\"\{presentation}\",\"collapsedIconRailPref\":true,\"collapsedIconRailWidth\":52,\"hostCaps\":{\"collapsedIconRailV1\":true,\"appMenuV2\":true}\{seq_json}\{extra}",
+  )
+}
+
+fn rail_tester(store : SidebarStore, w : Double, h~ : Double = 720.0, platform~ : Int = 0, keys~ : Int = 0) -> ui::Tester {
   ui::Tester::tree(
     fn(root : view::View) -> Unit { build_sidebar_view(root, store) },
     w=w,
     h=h,
+    platform=platform,
+    keys=keys,
     theme=lg::ui_theme,
     scroll_each_limit=200,
     fanout_limit=64,
   )
 }
 
-test "Icon Rail disabled: all sidebarMode values including icon_rail fall back to the Arc wide sidebar with zero RPCs" {
+test "Legacy sidebarMode icon_rail without sidebarPresentation=rail falls back to Arc with zero RPCs" {
   with_zan_test_globals(fn() {
-    debug_assert(!COLLAPSED_SIDEBAR_ENABLED, "collapsed sidebar is disabled")
     let calls : Array[String] = []
     let store = SidebarStore::new(4301, fn(m, p) { calls.push("\{m}:\{p}") }, fn(_, _, _, _) { () })
-    for mode in ["", "arc", "Icon_Rail", "compact", SIDEBAR_MODE_ICON_RAIL] {
+    for mode in ["", "arc", "Icon_Rail", "compact", "icon_rail"] {
       store.apply_snapshot(parse_snapshot_json(rail_snapshot(mode, 240)))
-      debug_assert(store.sidebar_mode.get() == SIDEBAR_MODE_ARC, "sidebarMode \"\{mode}\" resolves to Arc")
+      debug_assert(!store.sidebar_rail_active.get(), "sidebarMode \"\{mode}\" stays Arc")
     }
-    store.apply_snapshot(parse_snapshot_json(rail_snapshot(SIDEBAR_MODE_ICON_RAIL, 60)))
-    debug_assert(store.sidebar_mode.get() == SIDEBAR_MODE_ARC, "icon_rail resolves to Arc")
-    debug_assert(store.sidebar_width.get() == 240, "narrow 60pt rail width does not overwrite Arc width")
+    store.apply_snapshot(parse_snapshot_json(rail_snapshot("icon_rail", 60)))
+    debug_assert(!store.sidebar_rail_active.get(), "legacy icon_rail without rail presentation stays Arc")
+    debug_assert(store.sidebar_width.get() == 240, "narrow legacy 60pt width does not overwrite Arc width")
     debug_assert(calls.length() == 0, "apply_snapshot emits zero RPCs: \{calls.join(" | ")}")
     let t = rail_tester(store, 240.0)
     t.run_for(250.0)
@@ -61,7 +81,116 @@ test "Icon Rail disabled: all sidebarMode values including icon_rail fall back t
   })
 }
 
-test "Settings: Sidebar Style and Sidebar Position are hidden and excluded from search" {
+test "PDR-008 macOS 52 DIP rail: 44 DIP Expand header, 36x36 tiles, zero drag strip, toggleSidebar RPC" {
+  with_zan_test_globals(fn() {
+    for dark in [false, true] {
+      let calls : Array[String] = []
+      let drags : Array[(Double, Double, Double, Double)] = []
+      let store = SidebarStore::new(if dark { 4312 } else { 4311 }, fn(m, p) { calls.push("\{m}:\{p}") }, fn(x, y, w, h) { drags.push((x, y, w, h)) })
+      store.apply_snapshot(parse_snapshot_json(pdr008_rail_snapshot("rail", 52, dark=dark)))
+      debug_assert(store.sidebar_rail_active.get(), "rail active")
+      debug_assert(!store.sidebar_pinned.get(), "rail is not pinned-wide")
+      debug_assert(store.sidebar_width.get() == 52, "rail accepts 52 DIP width")
+      debug_assert(store.collapsed_icon_rail_pref.get() && store.collapsed_icon_rail_width.get() == 52, "rail metadata parsed")
+      let t = rail_tester(store, 52.0, platform=0, keys=0)
+      t.run_for(250.0)
+      let exp = t.get(view::Role::Button, label="Expand Sidebar").rect
+      debug_assert(exp.1 >= 0.0 && exp.1 + exp.3 <= 44.1, "macOS Expand fits in 44 DIP top exclusion: y=\{exp.1} h=\{exp.3}")
+      debug_assert(t.query(view::Role::Button, label="Zan Menu") is None, "macOS rail has no Zan Menu button")
+      let fav = t.get(view::Role::Button, label="Docs").rect
+      debug_assert(fav.1 >= 44.0, "macOS first tile starts at or below 44 DIP exclusion: y=\{fav.1}")
+      debug_assert((fav.0 - 8.0).abs() < 0.2 && (fav.2 - 36.0).abs() < 0.2 && (fav.3 - 36.0).abs() < 0.2, "36x36 tile centered in 52 DIP rail: (\{fav.0}, \{fav.1}, \{fav.2}, \{fav.3})")
+      debug_assert(t.query(view::Role::Group, label="Split View") is Some(_), "Split View stacked card renders")
+      debug_assert(t.query(view::Role::Button, label="New Tab") is Some(_), "foot New Tab renders")
+      debug_assert(drags.length() > 0, "drag rect cleared")
+      let (_, _, dw, dh) = drags[drags.length() - 1]
+      debug_assert(dw == 0.0 && dh == 0.0, "rail clears window drag rect so Expand is never HTCAPTION (\{dw}x\{dh})")
+      t.click(view::Role::Button, label="Expand Sidebar")
+      t.run_for(50.0)
+      debug_assert(calls.contains("toggleSidebar:{}"), "Expand invokes toggleSidebar: \{calls.join(" | ")}")
+      let tag = if dark { "rail-mac-52-dark" } else { "rail-mac-52-light" }
+      debug_assert(t.contrast_faults().length() == 0, "\{tag} contrast faults: \{t.contrast_faults().join(" | ")}")
+      t.dispose()
+    }
+  })
+}
+
+test "PDR-008 Windows 52 DIP rail: 80 DIP Expand + Zan Menu header, Alt+F/F10 toggle, Escape restores focus" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let store = SidebarStore::new(4313, fn(m, p) { calls.push("\{m}:\{p}") }, fn(_, _, _, _) { () })
+    store.apply_snapshot(parse_snapshot_json(pdr008_rail_snapshot("rail", 52, dark=false)))
+    let t = rail_tester(store, 52.0, platform=3, keys=3)
+    t.run_for(250.0)
+    let exp = t.get(view::Role::Button, label="Expand Sidebar").rect
+    let menu = t.get(view::Role::Button, label="Zan Menu").rect
+    let fav = t.get(view::Role::Button, label="Docs").rect
+    debug_assert(exp.1 >= 0.0 && exp.1 + exp.3 <= menu.1 + 0.1, "Expand sits above Zan Menu")
+    debug_assert(menu.1 + menu.3 <= 80.1, "Windows Zan Menu fits inside 80 DIP top exclusion: y=\{menu.1} h=\{menu.3}")
+    debug_assert(fav.1 >= 80.0, "Windows first tile starts at or below 80 DIP exclusion: y=\{fav.1}")
+
+    // Alt+F / F10 increments appMenuToggleSeq -> opens Zan Menu anchored below the button.
+    store.apply_snapshot(parse_snapshot_json(pdr008_rail_snapshot("rail", 52, dark=false, app_menu_toggle_seq=1)))
+    t.run_for(200.0)
+    debug_assert(store.context_menu_kind.get() == "app", "appMenuToggleSeq opens Zan Menu on Windows rail")
+    debug_assert(store.context_menu_anchor_y.get() >= menu.1 + menu.3, "Zan Menu anchors below its button")
+
+    // Pressing Escape dismisses Zan Menu and returns keyboard focus to Zan Menu button.
+    t.key(ui::key_escape)
+    t.run_for(200.0)
+    debug_assert(store.context_menu_kind.get() == "", "Escape closes Zan Menu")
+    let focused_lbl = match t.focused() { Some(n) => n.label; None => "" }
+    debug_assert(focused_lbl == "Zan Menu", "Escape restores focus to Zan Menu button: got '\{focused_lbl}'")
+
+    // Clicking Expand invokes toggleSidebar.
+    t.click(view::Role::Button, label="Expand Sidebar")
+    t.run_for(50.0)
+    debug_assert(calls.contains("toggleSidebar:{}"), "Windows Expand invokes toggleSidebar")
+    t.dispose()
+  })
+}
+
+test "PDR-008 Model Y transitions: pinned -> rail -> floating -> pinned -> rail cleanly swaps without stale state" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let store = SidebarStore::new(4314, fn(m, p) { calls.push("\{m}:\{p}") }, fn(_, _, _, _) { () })
+    store.apply_snapshot(parse_snapshot_json(pdr008_rail_snapshot("pinned", 240)))
+    let t = rail_tester(store, 240.0)
+    t.run_for(200.0)
+    debug_assert(t.query(view::Role::Button, label="Toggle Sidebar") is Some(_) && t.find("Today 3") is Some(_), "starts pinned wide Arc")
+
+    // Collapse to 52 DIP rail.
+    store.library_open.set(true)
+    store.apply_snapshot(parse_snapshot_json(pdr008_rail_snapshot("rail", 52)))
+    t.resize(52.0, 720.0)
+    t.run_for(200.0)
+    debug_assert(store.sidebar_rail_active.get() && !store.library_open.get(), "rail closes Library")
+    debug_assert(t.query(view::Role::Button, label="Expand Sidebar") is Some(_), "rail shows Expand")
+
+    // Hover reveal -> floating wide Arc card (250 DIP).
+    store.apply_snapshot(parse_snapshot_json(pdr008_rail_snapshot("floating", 250)))
+    t.resize(250.0, 720.0)
+    t.run_for(200.0)
+    debug_assert(!store.sidebar_rail_active.get() && !store.sidebar_pinned.get(), "floating wide Arc active")
+    debug_assert(t.query(view::Role::Button, label="Toggle Sidebar") is Some(_) && t.find("Today 3") is Some(_), "floating restores full Arc rows")
+
+    // Pin handoff -> pinned wide Arc (240 DIP).
+    store.apply_snapshot(parse_snapshot_json(pdr008_rail_snapshot("pinned", 240)))
+    t.resize(240.0, 720.0)
+    t.run_for(200.0)
+    debug_assert(!store.sidebar_rail_active.get() && store.sidebar_pinned.get(), "pinned handoff active")
+    debug_assert(t.find("Today 3") is Some(_), "pinned keeps Arc rows")
+
+    // Collapse back to 52 DIP rail.
+    store.apply_snapshot(parse_snapshot_json(pdr008_rail_snapshot("rail", 52)))
+    t.resize(52.0, 720.0)
+    t.run_for(200.0)
+    debug_assert(store.sidebar_rail_active.get() && t.query(view::Role::Button, label="Expand Sidebar") is Some(_), "back to 52 DIP rail")
+    t.dispose()
+  })
+}
+
+test "Settings: Sidebar Style and Sidebar Position stay hidden until PDR-008 real-window gate passes" {
   with_zan_test_globals(fn() {
     for dark in [false, true] {
       let calls : Array[String] = []
@@ -70,7 +199,7 @@ test "Settings: Sidebar Style and Sidebar Position are hidden and excluded from 
         lg::set_dark(Some(true))
         t.draw()
       }
-      debug_assert(store.sidebar_mode.get() == SIDEBAR_MODE_ARC, "Arc by default")
+      debug_assert(!store.sidebar_rail_active.get(), "Arc by default")
       debug_assert(t.find("Sidebar Style") is None, "Sidebar Style row is hidden")
       debug_assert(t.query(view::Role::Button, label="Sidebar Style: Expanded") is None, "Expanded button is hidden")
       debug_assert(t.query(view::Role::Button, label="Sidebar Style: Collapsed") is None, "Collapsed button is hidden")

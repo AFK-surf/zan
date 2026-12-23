@@ -54,7 +54,7 @@ pub fn zan_lib_rail_w(sidebar_w : Double) -> Double {
 /// far as the window leaves ZAN_LIB_PAGE_PEEK of the page in it. None where the host cannot move the page aside, for
 /// a floating sidebar (it lies over the page already) or the Icon Rail.
 pub fn zan_lib_push_want(store : SidebarStore, root : view::View, sec~ : String = "") -> Int {
-  if !store.sidebar_push_capable.get() || !store.sidebar_pinned.get() || store.sidebar_mode.get() == SIDEBAR_MODE_ICON_RAIL { return 0 }
+  if !store.sidebar_push_capable.get() || !store.sidebar_pinned.get() || store.sidebar_rail_active.get() { return 0 }
   let base = store.sidebar_content_w(root)
   if base <= 0.0 { return 0 }
   // (the Spaces: a column each, whole, where the window has room for them)

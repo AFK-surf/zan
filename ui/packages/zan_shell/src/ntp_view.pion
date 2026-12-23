@@ -63,18 +63,16 @@ fn ntp_target_is_blank(tab_id : Int, url : String, is_placeholder~ : Bool = fals
 /// after a sidebar pinned on the left and the window taken to end 8pt past it.
 fn ntp_canvas_frame(store : SidebarStore, w : Double, h : Double) -> (Double, Double, Double, Double) {
   let sw = store.sidebar_width.get().to_double()
-  let pinned = sw > 0.0 && store.sidebar_pinned.get()
-  let on_right = store.sidebar_on_right()
+  let occupied = sw > 0.0 && (store.sidebar_pinned.get() || store.sidebar_rail_active.get())
   let ww = store.window_width.get().to_double()
   let wh = store.window_height.get().to_double()
   if ww > 0.0 && wh > 0.0 {
-    let ox = if on_right { 8.0 } else { ww - 8.0 - w }
+    let ox = ww - 8.0 - w
     let oy = wh - 8.0 - h
     (if ox > 0.0 { ox } else { 0.0 }, if oy > 0.0 { oy } else { 0.0 }, ww, wh)
   } else {
-    let ox = if pinned && !on_right { sw + 8.0 } else { 8.0 }
-    let trailing = if pinned && on_right { sw } else { 0.0 }
-    (ox, 8.0, ox + w + 8.0 + trailing, h + 16.0)
+    let ox = if occupied { sw + 8.0 } else { 8.0 }
+    (ox, 8.0, ox + w + 8.0, h + 16.0)
   }
 }
 

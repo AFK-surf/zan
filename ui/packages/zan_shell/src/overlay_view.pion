@@ -3132,7 +3132,7 @@ pub fn build_overlay_view(root : view::View, store : SidebarStore, page_in_canva
     let sw = store.sidebar_width.get().to_double()
     if w > sw + 540.0 { sw } else { 0.0 }
   }
-  let col_left = fn() -> Double { if store.sidebar_on_right() { 0.0 } else { col_side() } }
+  let col_left = fn() -> Double { col_side() }
   let col_w = fn() -> Double {
     let w = root.window_w()
     let eff_w = if w > 0.0 { w } else { 960.0 }
