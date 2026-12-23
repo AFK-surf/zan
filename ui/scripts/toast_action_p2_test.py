@@ -90,6 +90,7 @@ def make_harness(mac: bool) -> str:
 static int g_widget_creations = 0;
 static long g_hwnd_exstyle = 0;
 #if IS_WIN
+struct HWND__;
 using HWND = void*;
 using LONG_PTR = long;
 constexpr long WS_EX_TRANSPARENT = 0x20;

@@ -974,8 +974,32 @@ using SUBCLASSPROC = LRESULT (*)(HWND, UINT, WPARAM, LPARAM, UINT_PTR, DWORD_PTR
 BOOL RemoveWindowSubclass(HWND, SUBCLASSPROC, UINT_PTR) { return 1; }
 LRESULT DefSubclassProc(HWND, UINT, WPARAM, LPARAM) { return HTCLIENT; }
 
+struct HWND__;
+
 namespace zan {
 inline constexpr uintptr_t kWinRemoteHandleMask = uintptr_t{0x5A414E52u} << 32;
+class WinNativeSurfaceHandle {
+ public:
+  static WinNativeSurfaceHandle FromRaw(void* raw) {
+    return WinNativeSurfaceHandle(raw);
+  }
+  bool is_null() const { return raw_ == nullptr; }
+  bool is_remote() const {
+    const uintptr_t bits = reinterpret_cast<uintptr_t>(raw_);
+    return (bits & (uintptr_t{0xFFFFFFFFu} << 32)) == kWinRemoteHandleMask &&
+           (bits & 0xFFFFFFFFu) != 0u;
+  }
+  int32_t remote_surface_id() const {
+    return is_remote()
+               ? static_cast<int32_t>(reinterpret_cast<uintptr_t>(raw_) & 0xFFFFFFFFu)
+               : 0;
+  }
+  void* local_raw_handle() const { return (is_null() || is_remote()) ? nullptr : raw_; }
+  ::HWND__* local_hwnd() const { return static_cast<::HWND__*>(local_raw_handle()); }
+ private:
+  explicit WinNativeSurfaceHandle(void* raw) : raw_(raw) {}
+  void* raw_ = nullptr;
+};
 inline void* MakeWinRemoteNativeHandle(int32_t sid) {
   return sid > 0 ? reinterpret_cast<void*>(kWinRemoteHandleMask |
                                            static_cast<uintptr_t>(static_cast<uint32_t>(sid)))
