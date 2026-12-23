@@ -373,14 +373,18 @@ let TAB_OPEN_MS : Double = 180.0
 let tab_open_ease : (Double) -> Double = shell_ease_out()
 
 ///| A tab closing (by its X, Cmd+W, the host): its row fades out as its room closes and the rows under it move up, all
-///| as one, over this long: ms. 60ms faster than legacy 280ms (-21.4%) with 80% complete by 155ms, while keeping pure
-///| ease-out, smooth multi-close deceleration (`sizes_steady`), a full 5-frame 60Hz fade-out, and >0.25 alpha on a 50ms-late host frame.
-let TAB_CLOSE_MS : Double = 220.0
+///| as one, over this long: ms. Shorter than TAB_OPEN_MS, as every way out in the shell is shorter than its way in
+///| (MO_POP_OUT_MS, MO_DIALOG_OUT_MS, MO_MENU_OUT_MS): four fifths of the way by 74ms and there in 8 frames at 60Hz
+///| (14 over the 220ms this was), for the next row to be under a pointer left on the X.
+let TAB_CLOSE_MS : Double = 120.0
 
-///| Dedicated pure ease-out close curve calibrated so frame 1 moves fastest (`first > second - first`, zero ease-in),
-///| multi-tab closes decelerate cleanly (`sizes_steady`), 60Hz keeps 5 visible fade frames (`[0.810, 0.624, 0.441, 0.262, 0.088]`),
-///| and a 50ms-late host frame still sees `alpha = 0.262 (> 0.25)` and `moved = 0.369 (< 0.5)`.
-let tab_close_ease : (Double) -> Double = motion::cubic_bezier(0.0, 0.0, 0.78, 1.0)
+///| The close curve, CSS `ease-out` (as this way had at 100ms, Zen's as measured, and at 280ms): frame 1 moves fastest
+///| (`first > second - first`, zero ease-in), and the rows come to rest slowing steadily whatever frame their rest
+///| falls on (`sizes_steady`: over TAB_CLOSE_MS a row's pitch is under 3pt a frame by its last frames at 60Hz and
+///| 120Hz; the 0.78 the 220ms had is still at 3.3pt a frame there, then still: stopped dead). Invar fades a row drawn
+///| whole by 2 x its room shown - 1, gone at half its room: the closed row is seen going for 2 frames at 60Hz
+///| (`[0.56, 0.17]`), 4 at 120Hz.
+let tab_close_ease : (Double) -> Double = motion::cubic_bezier(0.0, 0.0, 0.58, 1.0)
 
 ///| A folder's chevron turned open: a quarter turn (radians), right to down.
 let FOLDER_CHEVRON_TURN : Double = 1.5707963267948966
