@@ -411,6 +411,8 @@ jobs:
           fi
 
   updater-win:
+    outputs:
+      prune_prefixes: ${{ steps.prune-out.outputs.prefixes }}
     name: Pion Updater Tests (Windows)
     needs: changes
     if: needs.changes.outputs.updater_win == 'true' && (github.event_name != 'workflow_dispatch' || needs.changes.outputs.only_job == '' || needs.changes.outputs.only_job == 'updater-win')
@@ -418,34 +420,69 @@ jobs:
     timeout-minutes: 10
     permissions:
       contents: read
-      actions: write # ci-prune-caches.sh removes superseded main Pion CAS caches
     steps:
       - name: Record job start & turn off Defender real-time scan
         shell: pwsh
         run: |
           "JOB_START_EPOCH=$([DateTimeOffset]::UtcNow.ToUnixTimeSeconds())" >> $env:GITHUB_ENV
           $sw = [Diagnostics.Stopwatch]::StartNew()
-          $paths = @($env:GITHUB_WORKSPACE, $env:RUNNER_TEMP, $env:RUNNER_TOOL_CACHE, (Join-Path $env:USERPROFILE ".cache"), $env:LOCALAPPDATA,
+          $paths = [string[]]@(@($env:GITHUB_WORKSPACE, $env:RUNNER_TEMP, $env:RUNNER_TOOL_CACHE, (Join-Path $env:USERPROFILE ".cache"), $env:LOCALAPPDATA,
             "C:\Program Files\LLVM", "C:\Program Files\Microsoft Visual Studio", "C:\Program Files (x86)\Windows Kits") |
-            Where-Object { $_ }
-          $ps = [powershell]::Create()
-          [void]$ps.AddScript({
-            param($paths)
-            try { Set-MpPreference -DisableRealtimeMonitoring $true -ErrorAction Stop } catch { $err = " ($($_.Exception.Message))" }
-            try { Add-MpPreference -ExclusionPath $paths -ErrorAction Stop; $ex = "excluded $($paths.Count) dirs" }
-            catch { $ex = "exclusions skipped: $($_.Exception.Message)" }
-            try { $rtp = if ((Get-MpComputerStatus).RealTimeProtectionEnabled) { "enabled$err" } else { "disabled" } }
-            catch { $rtp = "unknown: $($_.Exception.Message)" }
-            "Defender rtp=$rtp; $ex"
-          }).AddArgument($paths)
-          $run = $ps.BeginInvoke()
-          if ($run.AsyncWaitHandle.WaitOne(12000)) {
-            Write-Host "$($ps.EndInvoke($run)); configured in $($sw.ElapsedMilliseconds) ms"
+            Where-Object { $_ })
+          # Call native CimCmdlets directly (~0.2-0.5 s) to avoid loading the slow Defender CDXML/WinCompat module on pwsh;
+          # fall back to the CDXML cmdlets inside a 12 s bounded runspace only if CIM fails.
+          $ns = 'root/Microsoft/Windows/Defender'
+          $setVia = 'cim'
+          $needFallback = $false
+          try {
+            $r = Invoke-CimMethod -Namespace $ns -ClassName MSFT_MpPreference -MethodName Set -Arguments @{ DisableRealtimeMonitoring = $true } -ErrorAction Stop
+            if ($null -ne $r -and $null -ne $r.ReturnValue -and $r.ReturnValue -ne 0) { throw "ReturnValue=$($r.ReturnValue)" }
+          } catch {
+            $setVia = 'cim-err'
+            $needFallback = $true
+          }
+          $statVia = 'cim'
+          $rtp = try {
+            $st = Get-CimInstance -Namespace $ns -ClassName MSFT_MpComputerStatus -ErrorAction Stop
+            if ($null -eq $st -or $null -eq $st.RealTimeProtectionEnabled) { throw 'missing RealTimeProtectionEnabled' }
+            if ($st.RealTimeProtectionEnabled) { 'enabled' } else { 'disabled' }
+          } catch {
+            $statVia = 'cim-err'
+            $needFallback = $true
+            'unknown'
+          }
+          $ex = 'skipped (rtp=disabled)'
+          if ($rtp -ne 'disabled' -and -not $needFallback) {
+            try {
+              $r = Invoke-CimMethod -Namespace $ns -ClassName MSFT_MpPreference -MethodName Add -Arguments @{ ExclusionPath = $paths } -ErrorAction Stop
+              if ($null -ne $r -and $null -ne $r.ReturnValue -and $r.ReturnValue -ne 0) { throw "ReturnValue=$($r.ReturnValue)" }
+              $ex = "excluded $($paths.Count) dirs (cim)"
+            } catch {
+              $needFallback = $true
+            }
+          }
+          if ($needFallback) {
+            $ps = [powershell]::Create()
+            [void]$ps.AddScript({
+              param($paths)
+              try { Set-MpPreference -DisableRealtimeMonitoring $true -ErrorAction Stop } catch { $err = " ($($_.Exception.Message))" }
+              try { Add-MpPreference -ExclusionPath $paths -ErrorAction Stop; $ex = "excluded $($paths.Count) dirs" }
+              catch { $ex = "exclusions skipped: $($_.Exception.Message)" }
+              try { $rtp = if ((Get-MpComputerStatus).RealTimeProtectionEnabled) { "enabled$err" } else { "disabled" } }
+              catch { $rtp = "unknown: $($_.Exception.Message)" }
+              "Defender rtp=$rtp; $ex (cmdlet fallback)"
+            }).AddArgument($paths)
+            $run = $ps.BeginInvoke()
+            if ($run.AsyncWaitHandle.WaitOne(12000)) {
+              Write-Host "$($ps.EndInvoke($run)); configured in $($sw.ElapsedMilliseconds) ms (set=$setVia status=$statVia)"
+            } else {
+              [void]$ps.BeginStop($null, $null)
+              Write-Host "::warning title=Defender::not configured after $($sw.ElapsedMilliseconds) ms; continuing with the runner default"
+              [Console]::Out.Flush()
+              [Environment]::Exit(0)
+            }
           } else {
-            [void]$ps.BeginStop($null, $null)
-            Write-Host "::warning title=Defender::not configured after $($sw.ElapsedMilliseconds) ms; continuing with the runner default"
-            [Console]::Out.Flush()
-            [Environment]::Exit(0)
+            Write-Host "Defender rtp=$rtp; $ex; configured in $($sw.ElapsedMilliseconds) ms (set=$setVia status=$statVia)"
           }
 
       - uses: actions/checkout@v4
@@ -536,14 +573,11 @@ jobs:
           path: ${{ runner.temp }}\pion-cas
           key: ${{ steps.pion-cas.outputs.cache-primary-key }}
 
-      - name: Prune superseded updater Pion CAS caches (main keeps 2)
+      - name: Record updater cache prefixes for Linux prune job
+        id: prune-out
         if: steps.pion-cas-save.outcome == 'success'
-        continue-on-error: true
-        timeout-minutes: 1
         shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: sh .github/scripts/ci-prune-caches.sh "$(( $(date +%s) + 50 ))" 2 "zan-win-updater-pion-cas-v2-${WIN_TC_ID}-"
+        run: echo "prefixes=zan-win-updater-pion-cas-v2-${WIN_TC_ID}-" >> "$GITHUB_OUTPUT"
 
       - name: Check 60s duration target
         if: always()
@@ -614,6 +648,8 @@ jobs:
           fi
 
   win-installer-smoke:
+    outputs:
+      prune_prefixes: ${{ steps.prune-out.outputs.prefixes }}
     name: Windows Single-File Pion+Invar SFX E2E Smoke
     needs: changes
     if: needs.changes.outputs.installer == 'true' && github.event_name != 'pull_request' && (github.event_name != 'workflow_dispatch' || needs.changes.outputs.only_job == '' || needs.changes.outputs.only_job == 'win-installer-smoke')
@@ -621,7 +657,6 @@ jobs:
     timeout-minutes: 20
     permissions:
       contents: read
-      actions: write # ci-prune-caches.sh deletes superseded main CAS caches
     steps:
       - name: Record job start
         shell: pwsh
@@ -1264,15 +1299,19 @@ jobs:
           path: ${{ runner.temp }}\pion-cas
           key: ${{ steps.pion-cas.outputs.cache-primary-key }}
 
-      # main keeps the newest 2 CAS snapshots of this toolchain; it runs only after main saved a fresh snapshot.
-      - name: Prune superseded Windows installer Pion CAS (main keeps 2)
+      # main keeps the newest 2 CAS snapshots of this toolchain; hand saved prefixes off to the 1x Linux prune job.
+      - name: Record installer cache prefixes for Linux prune job
+        id: prune-out
         if: steps.pion-cas-save.outcome == 'success' || steps.central-icons-save.outcome == 'success'
-        continue-on-error: true
-        timeout-minutes: 1
         shell: bash
         env:
-          GH_TOKEN: ${{ github.token }}
-        run: sh .github/scripts/ci-prune-caches.sh "$(( $(date +%s) + 50 ))" 2 "zan-win-pion-cas-v2-${WIN_TC_ID}-" "zan-central-icons-v1-${RUNNER_OS}-"
+          PION_SAVED: ${{ steps.pion-cas-save.outcome }}
+          ICONS_SAVED: ${{ steps.central-icons-save.outcome }}
+        run: |
+          prefixes=()
+          [ "$PION_SAVED" = success ] && prefixes+=("zan-win-pion-cas-v2-${WIN_TC_ID}-")
+          [ "$ICONS_SAVED" = success ] && prefixes+=("zan-central-icons-v1-${RUNNER_OS}-")
+          echo "prefixes=${prefixes[*]}" >> "$GITHUB_OUTPUT"
 
       - name: Check 60s duration target
         if: always()
@@ -1292,6 +1331,7 @@ jobs:
       digest: ${{ steps.candidate.outputs.artifact-digest }}
       trace_id: ${{ steps.trace.outputs.artifact-id }}
       trace_digest: ${{ steps.trace.outputs.artifact-digest }}
+      prune_prefixes: ${{ steps.prune-out.outputs.prefixes }}
     name: Native GPU UI (Pion+Invar macOS Tests & AppKit Smoke)
     needs: changes
     if: needs.changes.outputs.ui == 'true' && github.event_name != 'pull_request' && (github.event_name != 'workflow_dispatch' || needs.changes.outputs.only_job == '' || needs.changes.outputs.only_job == 'native-ui' || needs.changes.outputs.only_job == 'browser-mac')
@@ -1300,7 +1340,6 @@ jobs:
     timeout-minutes: 15
     permissions:
       contents: read
-      actions: write # ci-prune-caches.sh deletes superseded main CAS caches
     steps:
       - name: Record job start & disable Spotlight
         shell: bash
@@ -1394,7 +1433,7 @@ jobs:
       - name: Checkout pinned Invar
         run: |
           set -euo pipefail
-          if [ -e ui/deps/invar/.git ] && [ -n "$(git -C ui/deps/invar status --porcelain 2>/dev/null || true)" ]; then
+          if [ "${{ steps.native-deps.outputs.cache-hit }}" != "true" ] && [ -e ui/deps/invar/.git ] && [ -n "$(git -C ui/deps/invar status --porcelain 2>/dev/null || true)" ]; then
             echo "Cached ui/deps/invar working tree was dirty; resetting to clean state" >&2
             git -C ui/deps/invar reset --hard -q
             git -C ui/deps/invar clean -fdq
@@ -1453,9 +1492,19 @@ jobs:
           restore-keys: |
             zan-macos-cpp-cas-v1-${{ env.MACOS_TC_ID }}-
 
+      # Cache the compiled update window by exact toolchain, dependency pins, installer/ui sources, and icon pack inputs
+      # (no restore-keys so a stale binary can never be reused).
+      - name: Restore update window binary (macOS)
+        id: setup-ui-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/zan-setup-ui
+          key: zan-macos-setup-ui-v1-${{ env.MACOS_TC_ID }}-${{ steps.deps.outputs.pion_rev }}-${{ steps.deps.outputs.invar_rev }}-${{ hashFiles('installer/ui/**', 'ui/scripts/deps-icons.sh', 'ui/scripts/gen_icon_pack.py', 'ui/scripts/icon_map.txt', 'ui/scripts/icon_pack_empty/**') }}
+
       # Build the update window zan-updater relaunch starts (keeps PION_CACHE_DIR single-writer). Its bundle smoke
       # (which lingers ~8s on ERROR) overlaps with verify-native-ui.sh's build/test phase and drains before leak gate.
       - name: Build update window (macOS)
+        if: steps.setup-ui-cache.outputs.cache-hit != 'true'
         env:
           PIONC: ${{ github.workspace }}/.pion/out/pionc2
           PION_QBE: ${{ github.workspace }}/.pion/out/qbe
@@ -1485,7 +1534,7 @@ jobs:
           ZAN_RUN_UPDATER_TESTS: ${{ (needs.changes.outputs.updater == 'true' || github.ref == 'refs/heads/main') && '1' || '0' }}
           ZAN_UPDATE_WINDOW_SMOKE_BIN: ${{ runner.temp }}/zan-setup-ui
         run: |
-          chmod +x "$PIONC" "$PION_QBE"
+          chmod +x "$PIONC" "$PION_QBE" "$ZAN_UPDATE_WINDOW_SMOKE_BIN"
           bash ui/scripts/verify-native-ui.sh --macos-only
           if [[ "$ZAN_BUILD_TRACE" == 1 ]]; then
             python3 ui/scripts/real_browser/mac_candidate.py --stage
@@ -1554,14 +1603,35 @@ jobs:
           path: ${{ runner.temp }}/zan-reach
           key: ${{ steps.reach.outputs.cache-primary-key }}
 
-      # main keeps the newest 2 CAS snapshots of this toolchain; it runs only after main saved a fresh snapshot.
-      - name: Prune superseded macOS UI caches (main keeps 2 per prefix)
-        if: steps.native-deps-save.outcome == 'success' || steps.pion-cas-save.outcome == 'success' || steps.central-icons-save.outcome == 'success' || steps.cpp-cas-save.outcome == 'success' || steps.reach-save.outcome == 'success'
-        continue-on-error: true
-        timeout-minutes: 1
+      - name: Save update window binary (macOS, main only)
+        id: setup-ui-save
+        if: github.ref == 'refs/heads/main' && steps.setup-ui-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/zan-setup-ui
+          key: ${{ steps.setup-ui-cache.outputs.cache-primary-key }}
+
+      # main keeps the newest 2 CAS snapshots of this toolchain; hand saved prefixes off to the 1x Linux prune job.
+      - name: Record macOS UI cache prefixes for Linux prune job
+        id: prune-out
+        if: steps.native-deps-save.outcome == 'success' || steps.pion-cas-save.outcome == 'success' || steps.central-icons-save.outcome == 'success' || steps.cpp-cas-save.outcome == 'success' || steps.reach-save.outcome == 'success' || steps.setup-ui-save.outcome == 'success'
+        shell: bash
         env:
-          GH_TOKEN: ${{ github.token }}
-        run: sh .github/scripts/ci-prune-caches.sh "$(( $(date +%s) + 50 ))" 2 "zan-macos-ui-pion-cas-v2-${MACOS_TC_ID}-" "zan-native-deps-v1-${RUNNER_OS}-${RUNNER_ARCH}-" "zan-central-icons-v1-${RUNNER_OS}-" "zan-macos-cpp-cas-v1-${MACOS_TC_ID}-" "zan-macos-reach-v1-${MACOS_TC_ID}-"
+          DEPS_SAVED: ${{ steps.native-deps-save.outcome }}
+          PION_SAVED: ${{ steps.pion-cas-save.outcome }}
+          ICONS_SAVED: ${{ steps.central-icons-save.outcome }}
+          CPP_SAVED: ${{ steps.cpp-cas-save.outcome }}
+          REACH_SAVED: ${{ steps.reach-save.outcome }}
+          SETUP_UI_SAVED: ${{ steps.setup-ui-save.outcome }}
+        run: |
+          prefixes=()
+          [ "$PION_SAVED" = success ] && prefixes+=("zan-macos-ui-pion-cas-v2-${MACOS_TC_ID}-")
+          [ "$DEPS_SAVED" = success ] && prefixes+=("zan-native-deps-v1-${RUNNER_OS}-${RUNNER_ARCH}-")
+          [ "$ICONS_SAVED" = success ] && prefixes+=("zan-central-icons-v1-${RUNNER_OS}-")
+          [ "$CPP_SAVED" = success ] && prefixes+=("zan-macos-cpp-cas-v1-${MACOS_TC_ID}-")
+          [ "$REACH_SAVED" = success ] && prefixes+=("zan-macos-reach-v1-${MACOS_TC_ID}-")
+          [ "$SETUP_UI_SAVED" = success ] && prefixes+=("zan-macos-setup-ui-v1-${MACOS_TC_ID}-")
+          echo "prefixes=${prefixes[*]}" >> "$GITHUB_OUTPUT"
 
       - name: Check 60s duration target
         if: always()
@@ -1625,7 +1695,7 @@ jobs:
           ZAN_ICONS: invar # no Pion build here: the empty icon pack, no npm
         run: |
           set -euo pipefail
-          if [ -e ui/deps/invar/.git ] && [ -n "$(git -C ui/deps/invar status --porcelain 2>/dev/null || true)" ]; then
+          if [ "${{ steps.native-deps.outputs.cache-hit }}" != "true" ] && [ -e ui/deps/invar/.git ] && [ -n "$(git -C ui/deps/invar status --porcelain 2>/dev/null || true)" ]; then
             echo "Cached ui/deps/invar working tree was dirty; resetting to clean state" >&2
             git -C ui/deps/invar reset --hard -q
             git -C ui/deps/invar clean -fdq
@@ -1713,6 +1783,7 @@ jobs:
       digest: ${{ steps.candidate.outputs.artifact-digest }}
       trace_id: ${{ steps.trace.outputs.artifact-id }}
       trace_digest: ${{ steps.trace.outputs.artifact-digest }}
+      prune_prefixes: ${{ steps.prune-out.outputs.prefixes }}
     name: Native GPU UI (Pion+Invar Windows DLL & Win32 Embed Smoke)
     needs: changes
     if: needs.changes.outputs.ui == 'true' && (github.event_name != 'pull_request' || needs.changes.outputs.ui_win_pr == 'true') && (github.event_name != 'workflow_dispatch' || needs.changes.outputs.only_job == '' || needs.changes.outputs.only_job == 'native-ui-win' || needs.changes.outputs.only_job == 'browser-win')
@@ -1720,7 +1791,6 @@ jobs:
     timeout-minutes: 15
     permissions:
       contents: read
-      actions: write # ci-prune-caches.sh deletes superseded main CAS caches
     steps:
       # pwsh, not bash: a cold Git Bash start is slow, and Defender scans every file the build writes until it is off.
       # Only this build-and-unit-test job turns it off: the jobs that run real installers keep the runner default.
@@ -1728,41 +1798,71 @@ jobs:
         shell: pwsh
         run: |
           "JOB_START_EPOCH=$([DateTimeOffset]::UtcNow.ToUnixTimeSeconds())" >> $env:GITHUB_ENV
+          git config --global core.autocrlf false
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          git config --global core.eol lf
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $sw = [Diagnostics.Stopwatch]::StartNew()
           # Registered before checkout and cache restore create them, so no existence check.
-          $paths = @($env:GITHUB_WORKSPACE, $env:RUNNER_TEMP, $env:RUNNER_TOOL_CACHE, (Join-Path $env:USERPROFILE ".cache"), $env:LOCALAPPDATA,
+          $paths = [string[]]@(@($env:GITHUB_WORKSPACE, $env:RUNNER_TEMP, $env:RUNNER_TOOL_CACHE, (Join-Path $env:USERPROFILE ".cache"), $env:LOCALAPPDATA,
             "C:\Program Files\LLVM", "C:\Program Files\Microsoft Visual Studio", "C:\Program Files (x86)\Windows Kits") |
-            Where-Object { $_ }
-          # The Defender cmdlets go through WMI, which has taken 25-48 s on some runners: they run in their own
-          # runspace and the job waits at most 12 s for them (a scan left on only slows the build, it fails nothing).
-          # Each cmdlet on its own: a runner whose Defender service is stopped (0x800106ba) or locks one setting still
-          # gets the other.
-          $ps = [powershell]::Create()
-          [void]$ps.AddScript({
-            param($paths)
-            try { Set-MpPreference -DisableRealtimeMonitoring $true -ErrorAction Stop } catch { $err = " ($($_.Exception.Message))" }
-            try { Add-MpPreference -ExclusionPath $paths -ErrorAction Stop; $ex = "excluded $($paths.Count) dirs" }
-            catch { $ex = "exclusions skipped: $($_.Exception.Message)" }
-            try { $rtp = if ((Get-MpComputerStatus).RealTimeProtectionEnabled) { "enabled$err" } else { "disabled" } }
-            catch { $rtp = "unknown: $($_.Exception.Message)" }
-            "Defender rtp=$rtp; $ex"
-          }).AddArgument($paths)
-          $run = $ps.BeginInvoke()
-          if ($run.AsyncWaitHandle.WaitOne(12000)) {
-            Write-Host "$($ps.EndInvoke($run)); configured in $($sw.ElapsedMilliseconds) ms"
-          } else {
-            # Disposing a runspace waits for its pipeline: stop it without waiting and leave the process directly.
-            [void]$ps.BeginStop($null, $null)
-            Write-Host "::warning title=Defender::not configured after $($sw.ElapsedMilliseconds) ms; continuing with the runner default"
-            [Console]::Out.Flush()
-            [Environment]::Exit(0)
+            Where-Object { $_ })
+          # Call native CimCmdlets directly (~0.2-0.5 s) to avoid loading the slow Defender CDXML/WinCompat module on pwsh;
+          # fall back to the CDXML cmdlets inside a 12 s bounded runspace only if CIM fails (e.g. stopped service 0x800106ba).
+          $ns = 'root/Microsoft/Windows/Defender'
+          $setVia = 'cim'
+          $needFallback = $false
+          try {
+            $r = Invoke-CimMethod -Namespace $ns -ClassName MSFT_MpPreference -MethodName Set -Arguments @{ DisableRealtimeMonitoring = $true } -ErrorAction Stop
+            if ($null -ne $r -and $null -ne $r.ReturnValue -and $r.ReturnValue -ne 0) { throw "ReturnValue=$($r.ReturnValue)" }
+          } catch {
+            $setVia = 'cim-err'
+            $needFallback = $true
           }
-
-      - name: Configure Git LF
-        shell: bash
-        run: |
-          git config --global core.autocrlf false
-          git config --global core.eol lf
+          $statVia = 'cim'
+          $rtp = try {
+            $st = Get-CimInstance -Namespace $ns -ClassName MSFT_MpComputerStatus -ErrorAction Stop
+            if ($null -eq $st -or $null -eq $st.RealTimeProtectionEnabled) { throw 'missing RealTimeProtectionEnabled' }
+            if ($st.RealTimeProtectionEnabled) { 'enabled' } else { 'disabled' }
+          } catch {
+            $statVia = 'cim-err'
+            $needFallback = $true
+            'unknown'
+          }
+          $ex = 'skipped (rtp=disabled)'
+          if ($rtp -ne 'disabled' -and -not $needFallback) {
+            try {
+              $r = Invoke-CimMethod -Namespace $ns -ClassName MSFT_MpPreference -MethodName Add -Arguments @{ ExclusionPath = $paths } -ErrorAction Stop
+              if ($null -ne $r -and $null -ne $r.ReturnValue -and $r.ReturnValue -ne 0) { throw "ReturnValue=$($r.ReturnValue)" }
+              $ex = "excluded $($paths.Count) dirs (cim)"
+            } catch {
+              $needFallback = $true
+            }
+          }
+          if ($needFallback) {
+            $ps = [powershell]::Create()
+            [void]$ps.AddScript({
+              param($paths)
+              try { Set-MpPreference -DisableRealtimeMonitoring $true -ErrorAction Stop } catch { $err = " ($($_.Exception.Message))" }
+              try { Add-MpPreference -ExclusionPath $paths -ErrorAction Stop; $ex = "excluded $($paths.Count) dirs" }
+              catch { $ex = "exclusions skipped: $($_.Exception.Message)" }
+              try { $rtp = if ((Get-MpComputerStatus).RealTimeProtectionEnabled) { "enabled$err" } else { "disabled" } }
+              catch { $rtp = "unknown: $($_.Exception.Message)" }
+              "Defender rtp=$rtp; $ex (cmdlet fallback)"
+            }).AddArgument($paths)
+            $run = $ps.BeginInvoke()
+            if ($run.AsyncWaitHandle.WaitOne(12000)) {
+              Write-Host "$($ps.EndInvoke($run)); configured in $($sw.ElapsedMilliseconds) ms (set=$setVia status=$statVia)"
+            } else {
+              # Disposing a runspace waits for its pipeline: stop it without waiting and leave the process directly.
+              [void]$ps.BeginStop($null, $null)
+              Write-Host "::warning title=Defender::not configured after $($sw.ElapsedMilliseconds) ms; continuing with the runner default"
+              [Console]::Out.Flush()
+              [Environment]::Exit(0)
+            }
+          } else {
+            Write-Host "Defender rtp=$rtp; $ex; configured in $($sw.ElapsedMilliseconds) ms (set=$setVia status=$statVia)"
+          }
 
       - uses: actions/checkout@v4
 
@@ -1976,15 +2076,25 @@ jobs:
           path: ${{ runner.temp }}\zan-reach
           key: ${{ steps.reach.outputs.cache-primary-key }}
 
-      # main keeps the newest 2 CAS snapshots of this toolchain; it runs only after main saved a fresh snapshot.
-      - name: Prune superseded Windows UI caches (main keeps 2 per prefix)
+      # main keeps the newest 2 CAS snapshots of this toolchain; hand saved prefixes off to the 1x Linux prune job.
+      - name: Record Windows UI cache prefixes for Linux prune job
+        id: prune-out
         if: steps.native-deps-save.outcome == 'success' || steps.pion-cas-save.outcome == 'success' || steps.central-icons-save.outcome == 'success' || steps.cpp-cas-save.outcome == 'success' || steps.reach-save.outcome == 'success'
-        continue-on-error: true
-        timeout-minutes: 1
         shell: bash
         env:
-          GH_TOKEN: ${{ github.token }}
-        run: sh .github/scripts/ci-prune-caches.sh "$(( $(date +%s) + 50 ))" 2 "zan-win-ui-pion-cas-v2-${WIN_TC_ID}-" "zan-native-deps-v2-${RUNNER_OS}-${RUNNER_ARCH}-" "zan-central-icons-v1-${RUNNER_OS}-" "zan-win-cpp-cas-v1-${WIN_TC_ID}-" "zan-win-reach-v1-${WIN_TC_ID}-"
+          DEPS_SAVED: ${{ steps.native-deps-save.outcome }}
+          PION_SAVED: ${{ steps.pion-cas-save.outcome }}
+          ICONS_SAVED: ${{ steps.central-icons-save.outcome }}
+          CPP_SAVED: ${{ steps.cpp-cas-save.outcome }}
+          REACH_SAVED: ${{ steps.reach-save.outcome }}
+        run: |
+          prefixes=()
+          [ "$PION_SAVED" = success ] && prefixes+=("zan-win-ui-pion-cas-v2-${WIN_TC_ID}-")
+          [ "$DEPS_SAVED" = success ] && prefixes+=("zan-native-deps-v2-${RUNNER_OS}-${RUNNER_ARCH}-")
+          [ "$ICONS_SAVED" = success ] && prefixes+=("zan-central-icons-v1-${RUNNER_OS}-")
+          [ "$CPP_SAVED" = success ] && prefixes+=("zan-win-cpp-cas-v1-${WIN_TC_ID}-")
+          [ "$REACH_SAVED" = success ] && prefixes+=("zan-win-reach-v1-${WIN_TC_ID}-")
+          echo "prefixes=${prefixes[*]}" >> "$GITHUB_OUTPUT"
 
       - name: Check 60s duration target
         if: always()
@@ -2033,6 +2143,8 @@ jobs:
       suites: ${{ needs.changes.outputs.browser_suites }}
 
   patch-cold-check:
+    outputs:
+      prune_prefixes: ${{ steps.upstream-save.outcome == 'success' && 'zan-upstream-' || '' }}
     # Cold-apply the patches to the pinned Chromium commit and hold the full write set and overlay claims to
     # engine/patches/manifest.json.
     name: Patch Manifest Cold Check
@@ -2068,6 +2180,7 @@ jobs:
         run: node engine/scripts/patch-manifest.mjs cold-check
 
       - name: Save pinned Chromium sources (main only)
+        id: upstream-save
         if: github.ref == 'refs/heads/main' && steps.upstream-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
@@ -2120,5 +2233,58 @@ jobs:
             echo "integration-required took ${ELAPSED}s"
             if [ "$ELAPSED" -gt 60 ]; then
               echo "::warning title=CI duration > 60s::integration-required took ${ELAPSED}s (target <= 60s)"
+            fi
+          fi
+
+  prune-caches:
+    # Prune superseded main-branch caches written by macOS (10x), Windows (2x), and patch-cold-check on one 1x Linux job
+    # so expensive desktop runners do not wait on GitHub Actions cache DELETE API calls.
+    name: Prune Superseded Main Caches
+    needs: [updater-win, win-installer-smoke, native-ui, native-ui-win, patch-cold-check]
+    if: always() && github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && (needs.updater-win.outputs.prune_prefixes != '' || needs.win-installer-smoke.outputs.prune_prefixes != '' || needs.native-ui.outputs.prune_prefixes != '' || needs.native-ui-win.outputs.prune_prefixes != '' || needs.patch-cold-check.outputs.prune_prefixes != '')
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    permissions:
+      contents: read
+      actions: write
+    steps:
+      - name: Record job start
+        shell: bash
+        run: echo "JOB_START_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
+
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: .github/scripts
+
+      - name: Prune superseded main caches (keeps 2 per prefix)
+        continue-on-error: true
+        timeout-minutes: 1
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PRUNE_PREFIXES: >-
+            ${{ needs.updater-win.outputs.prune_prefixes }}
+            ${{ needs.win-installer-smoke.outputs.prune_prefixes }}
+            ${{ needs.native-ui.outputs.prune_prefixes }}
+            ${{ needs.native-ui-win.outputs.prune_prefixes }}
+            ${{ needs.patch-cold-check.outputs.prune_prefixes }}
+        run: |
+          set -euo pipefail
+          read -r -a prefixes <<< "${PRUNE_PREFIXES:-}"
+          if [ "${#prefixes[@]}" -eq 0 ]; then
+            echo "No saved cache prefixes to prune"
+            exit 0
+          fi
+          sh .github/scripts/ci-prune-caches.sh "$(( $(date +%s) + 50 ))" 2 "${prefixes[@]}"
+
+      - name: Check 60s duration target
+        if: always()
+        shell: bash
+        run: |
+          if [[ "${JOB_START_EPOCH:-}" =~ ^[0-9]+$ ]]; then
+            ELAPSED=$(( $(date +%s) - JOB_START_EPOCH ))
+            echo "prune-caches took ${ELAPSED}s"
+            if [ "$ELAPSED" -gt 60 ]; then
+              echo "::warning title=CI duration > 60s::prune-caches took ${ELAPSED}s (target <= 60s)"
             fi
           fi

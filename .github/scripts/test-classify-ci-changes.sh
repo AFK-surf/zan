@@ -821,11 +821,19 @@ for job, m_job, slot, tc, sep, pionc in (
             or "        uses: actions/cache/save@v4\n" not in save[0]
             or "          key: ${{ steps.pion-cas.outputs.cache-primary-key }}\n" not in save[0]):
         sys.exit(f"ci.yml {job} must save its packed Pion CAS on main only, under the key it restored")
-    prune = [s for s in steps if "sh .github/scripts/ci-prune-caches.sh" in s]
-    if (len(prune) != 1 or f' 2 "{prefix}${{{tc}}}-"\n' not in prune[0]
-            or "        if: steps.pion-cas-save.outcome == 'success'\n" not in prune[0]
-            or "github.event_name" in prune[0] or "PRUNE_DRY_RUN" in prune[0]):
-        sys.exit(f"ci.yml {job} must prune its Pion CAS slot to main's newest 2 only after main saved it")
+    if job == "updater":
+        prune = [s for s in steps if "sh .github/scripts/ci-prune-caches.sh" in s]
+        if (len(prune) != 1 or f' 2 "{prefix}${{{tc}}}-"\n' not in prune[0]
+                or "        if: steps.pion-cas-save.outcome == 'success'\n" not in prune[0]
+                or "github.event_name" in prune[0] or "PRUNE_DRY_RUN" in prune[0]):
+            sys.exit(f"ci.yml {job} must prune its Pion CAS slot to main's newest 2 only after main saved it")
+    else:
+        prune_out = [s for s in steps if "id: prune-out\n" in s]
+        if (len(prune_out) != 1 or f"{prefix}${{{tc}}}-" not in prune_out[0]
+                or "        if: steps.pion-cas-save.outcome == 'success'\n" not in prune_out[0]
+                or "sh .github/scripts/ci-prune-caches.sh" in body
+                or "actions: write" in body):
+            sys.exit(f"ci.yml {job} must hand its saved Pion CAS prefix off to prune-caches without actions: write")
 
 # every Pion CAS save in ci.yml is main's alone: a pull request or a merge group never writes a CAS snapshot
 for m_save in re.finditer(r"(?m)^      - name: .*\n(?:        .*\n)*?        uses: actions/cache/save@v4\n(?:          .*\n)*", text):
@@ -1515,6 +1523,17 @@ for line in ("    if: needs.changes.outputs.patch_cold == 'true' && (github.even
 if "continue-on-error" in cold:
     sys.exit("ci.yml patch-cold-check must stop on a failure")
 
+prune_job = jobs.get("prune-caches", "")
+if (not prune_job
+        or "    runs-on: ubuntu-latest\n" not in prune_job
+        or "    if: always() && github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')" not in prune_job
+        or "sh .github/scripts/ci-prune-caches.sh" not in prune_job):
+    sys.exit("ci.yml prune-caches must run on ubuntu-latest for refs/heads/main non-PR/non-MQ events only")
+for desktop_job in ("updater-win", "win-installer-smoke", "native-ui", "native-ui-win"):
+    if "actions: write" in jobs[desktop_job] or "sh .github/scripts/ci-prune-caches.sh" in jobs[desktop_job]:
+        sys.exit(f"ci.yml {desktop_job} must delegate cache pruning to prune-caches")
+if "zan-upstream-" not in jobs["patch-cold-check"] or "actions: write" in jobs["patch-cold-check"]:
+    sys.exit("ci.yml patch-cold-check must delegate zan-upstream- pruning without actions: write")
 ir = jobs["integration-required"]
 if "    name: Integration Required\n" not in ir or "    if: always()\n" not in ir:
     sys.exit("ci.yml integration-required must be named Integration Required and run if: always()")
@@ -1526,7 +1545,7 @@ for line in ("          NEEDS_JSON: ${{ toJSON(needs) }}\n", "          EVENT_NA
         sys.exit(f"ci.yml integration-required must pass {line.strip()!r}")
 m_needs = re.search(r"(?m)^    needs: \[([^\]]*)\]$", ir)
 needs = {n.strip() for n in m_needs.group(1).split(",")} if m_needs else set()
-others = set(jobs) - {"integration-required"}
+others = set(jobs) - {"integration-required", "prune-caches"}
 if needs != others:
     sys.exit(f"ci.yml integration-required needs {sorted(needs)} but the other jobs are {sorted(others)}")
 spec = json.loads(subprocess.check_output([sys.executable, judge, "--spec"], text=True))
