@@ -1,0 +1,95 @@
+// A download's menu: a secondary press on (or the Menu key at) a row of downloads, in the Library button's preview
+// (downloads_view.pion) and in the Library's Downloads (library_view.pion) alike, opens it at the pointer, in the host's
+// popup as a tab's is (the sidebar's own card on a host without one). It offers only what the host does with a download
+// in that state, then every download:
+//   finished: Open (while its file can be), Reveal in Finder / Show in File Explorer
+//   running: Pause or Resume, Cancel; interrupted: Resume; cancelled: neither
+//   Show All Downloads
+
+import "proto"
+import "shell_ui"
+import "signals"
+import "ui"
+import "view"
+
+///| The menu as the sidebar's rows of downloads have it: `on()`, the id of the download it is open for ("" for none; its
+///| row stays lit), and `ask`, which opens it for a download from its row's button. Its last argument gives that row the
+///| keys again as Escape closes the menu, wherever it was drawn: the host's popup, or the sidebar's own card (`back`).
+///| None: they stay the sidebar's.
+struct DownloadMenu {
+  on : () -> String
+  ask : (String, view::View, view::Menu, Bool, Option[() -> Bool]) -> Unit
+  back : () -> Bool
+}
+
+fn zan_download_menu(root : view::View, store : SidebarStore, opener : signals::Ref[Option[(view::NodeId, Bool)]]) -> DownloadMenu {
+  // (one reader of the open menu for every row)
+  let on = signals::computed(fn(_) -> String { if store.context_menu_kind.get() == "download" { store.context_menu_target_id.get() } else { "" } })
+  // (let go of as it is asked and with the sidebar: it holds the row)
+  let back_to : signals::Ref[Option[() -> Bool]] = signals::ref_new(None)
+  root.owns(fn() { back_to.v = None }) |> ignore
+  DownloadMenu::{
+    on: fn() { on.get() },
+    back: fn() {
+      let f = back_to.v
+      back_to.v = None
+      match f { Some(go) => go(); None => false }
+    },
+    ask: fn(id, button, m, by_keys, back) {
+      if zan_lib_download(store, id).id <= 0L { return }
+      if zan_menu_toggles(store, "download", id, by_keys) {
+        store.close_context_menu()
+        return
+      }
+      store.extensions_menu_open.set(false)
+      zan_close_inline_creators(store)
+      opener.v = if back is Some(_) { Some((button.id(), by_keys)) } else { None }
+      back_to.v = back
+      store.context_menu_anchor_x.set(m.wx)
+      store.context_menu_anchor_y.set(m.wy)
+      store.select_context_menu("download", id)
+      store.begin_popup("download", id, button, root, m.wx, m.wy, by_keys, back=Some(back.unwrap_or(fn() { false })))
+    },
+  }
+}
+
+///| What the system calls showing a file where it lies.
+pub fn zan_dl_reveal_label() -> String {
+  if proto::keys_are_macos(ui::platform()) { "Reveal in Finder" } else { "Show in File Explorer" }
+}
+
+///| The menu's rows (kind "download", `target_by` the download's id): those of its state as the menu opened, which never
+///| change under the pointer (a press the download has since outrun is the host's to refuse). A row that leads away from
+///| the sidebar puts the preview it was opened from away with it.
+fn build_download_menu_rows(
+  body : view::View, root : view::View, store : SidebarStore,
+  kind_by : () -> String, target_by : () -> String, keys_by : () -> Bool, close : () -> Unit,
+  action_store~ : () -> SidebarStore = fn() { store },
+) -> Unit {
+  body.show(fn() { kind_by() == "download" }, at_once=true, fn(dm : view::View) -> Unit {
+    let arrows = sidebar_button_menu(dm)
+    let _ = dm.gap(CTX_ROW_GAP)
+    let it = signals::untracked(fn() { zan_lib_download(store, target_by()) })
+    let row = fn(label : String, icon : String, method : String, leads_away : Bool) {
+      sidebar_ctx_row(dm, fn() { label }, fn() { icon }, fn() {
+        close()
+        if leads_away { let sb = action_store(); sb.downloads_left.set(sb.downloads_left.untracked() + 1) }
+        if method == "openDownloads" {
+          (store.invoke)("executeCommand", json_obj_str("command", method))
+        } else {
+          (store.invoke)(method, "{\"id\":\{it.id}}")
+        }
+      })
+    }
+    let running = it.state == "in_progress"
+    let complete = it.state == "complete"
+    if complete && it.can_open { row("Open", shell_ui::ICON_EXTERNAL, "openDownloadItem", true) }
+    if complete { row(zan_dl_reveal_label(), shell_ui::ICON_FOLDER, "showDownloadInFolder", true) }
+    if running && !it.is_paused { row("Pause Download", shell_ui::ICON_PAUSE, "pauseDownload", false) }
+    if running && it.is_paused || it.state == "interrupted" { row("Resume Download", shell_ui::ICON_PLAY, "resumeDownload", false) }
+    if running { row("Cancel Download", shell_ui::ICON_CLOSE, "cancelDownload", false) }
+    if complete || running || it.state == "interrupted" { sidebar_ctx_divider(dm) }
+    row("Show All Downloads", shell_ui::ICON_DOWNLOAD, "openDownloads", true)
+    sidebar_enter_menu(dm, root, store, keys_by(), fn() { arrows.focus_first(visible=true) })
+  })
+}

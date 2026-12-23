@@ -2243,6 +2243,8 @@ pub struct SidebarStore {
   pub update_restarting_epoch : signals::Signal[Int]
   pub update_action_notice : signals::Signal[String]
   pub downloads : signals::Signal[DownloadsState]
+  ///| How many times a download's menu led away from the sidebar (downloads_menu.pion): the preview goes as it does.
+  pub downloads_left : signals::Signal[Int]
   pub last_overlay_seq : signals::Ref[Int]
   ///| Whether the host lays the system's glass under the recent-tabs switcher (macOS), by its last answer: false till it
   ///| first says so, so one that cannot leaves the switcher solid. Kept from one opening to the next.
@@ -2655,6 +2657,7 @@ pub fn SidebarStore::new(
     update_restarting_epoch: signals::signal(0),
     update_action_notice: signals::signal(""),
     downloads: signals::signal(DownloadsState::empty()),
+    downloads_left: signals::signal(0),
     last_overlay_seq: signals::ref_new(-1),
     mru_glass_backed: signals::signal(false),
     mru_glass_asking: signals::ref_new(0),
@@ -4188,6 +4191,10 @@ fn SidebarStore::apply_snapshot_inner(self : SidebarStore, snap : SidebarSnapsho
       has_str_id(cur_favs, ctx_id)
     } else if ctx_kind == "fitem" && ctx_id.starts_with("fitem:") {
       self.folder_item_signals.contains(ctx_id)
+    } else if ctx_kind == "download" {
+      let mut listed = false
+      for it in snap.downloads.items { if it.id.to_string() == ctx_id { listed = true; break } }
+      listed
     } else {
       // (the sidebar's own menus are for no one row: the foot's Create New, the More Spaces picker and the app menu stay
       // open through every snapshot of the same Profile and Space: focus, a title, a favicon, a download's progress; a

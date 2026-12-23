@@ -64,7 +64,7 @@ pub fn build_context_menu_surface(
         Some(area_by().1)
       }))
       .on_key(fn(k) {
-        if k.mods != 0 || k.code != ui::key_escape || (kind_by() != "folder" && kind_by() != "tab" && kind_by() != "tabs" && kind_by() != "space") { return false }
+        if k.mods != 0 || k.code != ui::key_escape || (kind_by() != "folder" && kind_by() != "tab" && kind_by() != "tabs" && kind_by() != "space" && kind_by() != "download") { return false }
         context_menu_escape(store, kind_by(), target_id_by(), dismiss)
         true
       })
@@ -90,7 +90,7 @@ pub fn build_context_menu_surface(
       let anchored = fn() -> Bool {
         let kind = kind_by()
         // (the host's popup hangs every menu it shows on its anchor: an Essential's or a saved link's too)
-        anchors_all || kind == "tab" || kind == "tabs" || kind == "folder" || kind == "space"
+        anchors_all || kind == "tab" || kind == "tabs" || kind == "folder" || kind == "space" || kind == "download"
       }
       // The menus of the sidebar's foot (Create New, More Spaces) hang from their button: the card ends `CTX_FOOT_GAP`
       // above the button's top, which the anchor holds as its distance up from the window's foot, so the card follows
@@ -178,7 +178,7 @@ pub fn build_context_menu_surface(
           if measured is Some(report) {
             card.reacts(fn() { (kind_by(), target_id_by(), card.laid_size_told()) }, fn(state) {
               let (kind, _, size) = state
-              if (kind == "folder" || kind == "tab" || kind == "tabs" || kind == "favorite" || kind == "fitem" || kind == "space") && size is Some((_, h)) && h > 0.0 {
+              if (kind == "folder" || kind == "tab" || kind == "tabs" || kind == "favorite" || kind == "fitem" || kind == "space" || kind == "download") && size is Some((_, h)) && h > 0.0 {
                 report(h.ceil().to_int())
               }
             }, at_start=true)

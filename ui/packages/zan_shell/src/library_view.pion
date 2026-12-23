@@ -231,7 +231,8 @@ fn zan_lib_rail_item(rail : view::View, root : view::View, store : SidebarStore,
 
 /// A row of a list, `h` tall: its tile, its name over its second line (`extra` under them: a running download's progress
 /// line), what can be done with it over its end (`acts`, `acts_w` wide; `by_name`: beside the name alone), lit while the
-/// pointer is on it, it is pressed or the arrows are on it (`lit`).
+/// pointer is on it, it is pressed, the arrows are on it (`lit`) or its menu is open (`held`; `menu`: what a secondary
+/// press on it, or the Menu key at it or its buttons, opens).
 fn zan_lib_row(
   parent : view::View,
   store : SidebarStore,
@@ -248,13 +249,15 @@ fn zan_lib_row(
   acts? : (view::View) -> Unit,
   extra? : (view::View) -> Unit,
   lead? : (view::View) -> Unit,
+  held~ : () -> Bool = fn() { false },
+  menu? : (view::View, view::Menu, Bool) -> Unit,
 ) -> Unit {
   // (the room the buttons take at the end of the row, or of its name: its words end 6pt clear of them)
   let room = fn() { let w = acts_w(); if w > 0.0 { w + 12.0 } else { 10.0 } }
   let _ = parent.box(fn(slot : view::View) -> Unit {
     let _ = slot.height(view::Live::Is(Some(h))).rigid()
-    let _ = headless::button(slot, label, fn(_v) { press() }, fn(b : view::View, btn : headless::Button) -> Unit {
-      let hover_t = shell_ui::shell_fade(b, fn() { btn.hovered() || btn.pressed() || lit.has(key_by()) })
+    let button = headless::button(slot, label, fn(_v) { press() }, fn(b : view::View, btn : headless::Button) -> Unit {
+      let hover_t = shell_ui::shell_fade(b, fn() { btn.hovered() || btn.pressed() || lit.has(key_by()) || held() })
       let _ = b
       .fill()
       .row(view::Live::Is(true))
@@ -300,6 +303,10 @@ fn zan_lib_row(
           f(a)
         })
       }
+      None => ()
+    }
+    match menu {
+      Some(f) => shell_ui::shell_context_trigger(slot, button, f)
       None => ()
     }
   })
@@ -391,7 +398,7 @@ fn zan_lib_space_editor(host : view::View, layer : view::View, store : SidebarSt
 }
 
 /// The row of section `sec` for the key `key_by` names (a reused row: the key changes under it).
-fn zan_lib_row_for(host : view::View, layer : view::View, store : SidebarStore, sec : String, key_by : () -> String, lit : signals::Keyed[String]) -> Unit {
+fn zan_lib_row_for(host : view::View, layer : view::View, store : SidebarStore, sec : String, key_by : () -> String, lit : signals::Keyed[String], dl_menu : DownloadMenu) -> Unit {
   let act = fn() { zan_lib_act(store, sec, signals::untracked(key_by)) }
   if sec == "downloads" {
     // (one reader of the downloads per row: what the row draws reads its own download)
@@ -420,6 +427,12 @@ fn zan_lib_row_for(host : view::View, layer : view::View, store : SidebarStore, 
           let _ = bar.margin(view::Live::Is((0.0, 2.0, 0.0, 0.0))).rigid()
           zan_dl_line(bar, fn() { it().percent }, fn() { let s = lg::surface_in(bar); if it().is_paused { lg::alpha(s.ink, 0.4) } else { s.accent } })
         })
+      },
+      held=fn() { (dl_menu.on)() == key_by() },
+      menu=fn(control, m, by_keys) {
+        let id = key_by()
+        // (the list may have moved on under the menu: the keys go back only to that download's own row)
+        (dl_menu.ask)(id, control, m, by_keys, Some(fn() { control.alive() && signals::untracked(key_by) == id && control.ask_focus(visible=by_keys) }))
       },
     )
   } else if sec == "spaces" {
@@ -534,6 +547,7 @@ pub fn build_zan_library(
   trailing : () -> Double,
   window_frame : () -> (Double, Double, Double, Double),
   opener : signals::Ref[Option[(view::NodeId, Bool)]],
+  dl_menu : DownloadMenu,
 ) -> Unit {
   // (the section last shown, kept in the Profile (`zan_library_show`); each opening and each section starts its search empty)
   let shown = store.library_section
@@ -770,7 +784,7 @@ pub fn build_zan_library(
               list_now.v = Some((sc, vp))
               vp.owns(fn() { if list_now.v is Some((_, v)) && v.id() == vp.id() { list_now.v = None } }) |> ignore
               let _ = vp.scrolls_reused(sc, fn() { keys.get() }, fn(row_host : view::View, key_by : () -> String) -> Unit {
-                zan_lib_row_for(row_host, lv, store, sec, key_by, lit)
+                zan_lib_row_for(row_host, lv, store, sec, key_by, lit, dl_menu)
               }, est=zan_lib_row_h(sec), gap=ZAN_LIB_GAP, slop=ui::touch_slop(), bar=ui::tree_scroll_bar()).fill()
             })
           })

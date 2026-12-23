@@ -1,0 +1,466 @@
+// A download's menu (downloads_menu.pion) on the mock host, as macOS (platform 0) and Windows (3) have it: opened by a
+// secondary press or the Menu key from the Library button's preview and from the Library's Downloads; its rows are those
+// of the download's state; the preview stays under it, its row lit, and is never left behind on the sidebar.
+
+import "lg"
+import "signals"
+import "ui"
+import "view"
+
+let DM_NAMES : Array[String] = ["Open", "Reveal in Finder", "Show in File Explorer", "Pause Download", "Resume Download", "Cancel Download", "Show All Downloads"]
+
+fn dm_list(items : Array[String]) -> String { "{\"activeCount\":0,\"aggregatePercent\":-1,\"items\":[" + items.join(",") + "]}" }
+
+fn dm_item(state : String, can_open~ : Bool = false, paused~ : Bool = false) -> String {
+  fd_item(3000000007L, "report.pdf", state, 68000000L, 164887776L, 41, can_open~, paused~)
+}
+
+fn dm_store(id : Int, calls : Array[String], downloads : String, dark~ : Bool = false) -> SidebarStore {
+  let store = SidebarStore::new(id, fn(m : String, p : String) { if m != "setFrameColor" && m != "setAddressAnchor" { calls.push(m + ":" + p) } }, fn(_, _, _, _) { () })
+  store.has_host_dark_mode.set(true)
+  store.dark_mode.set(dark)
+  store.apply_snapshot(fd_snapshot(downloads~))
+  store
+}
+
+fn dm_tester(store : SidebarStore, platform : Int, w~ : Double = 260.0, h~ : Double = 720.0) -> ui::Tester {
+  let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_sidebar_view(root, store) }, w~, h~, platform~, keys=platform, theme=lg::ui_theme, fanout_limit=64)
+  t.draw()
+  t.run_for(200.0)
+  t
+}
+
+///| The preview lifted, the pointer on its row `has`, its menu asked for there.
+fn dm_open(t : ui::Tester, has : String) -> (Double, Double) {
+  dp_rest_on(t, "Library")
+  t.run_for(500.0)
+  dm_right(t, has)
+}
+
+fn dm_right(t : ui::Tester, has : String) -> (Double, Double) {
+  let (x, y, w, h) = t.get(view::Role::Button, has~).rect
+  let at = (x + w * 0.4, y + h / 2.0)
+  t.move_to(at.0, at.1)
+  t.right_click(at.0, at.1)
+  t.run_for(250.0)
+  at
+}
+
+fn dm_rows(t : ui::Tester) -> String {
+  let out : Array[(Double, String)] = []
+  for n in DM_NAMES { if t.query(view::Role::Button, label=n) is Some(node) { out.push((node.rect.1, n)) } }
+  let said : Array[String] = []
+  while out.length() > 0 {
+    let mut k = 0
+    for i, r in out { if r.0 < out[k].0 { k = i } }
+    said.push(out[k].1)
+    out.remove(k) |> ignore
+  }
+  said.join(" | ")
+}
+
+fn dm_menu(t : ui::Tester) -> Bool { t.query(view::Role::Region, label="Sidebar Context Menu") is Some(_) }
+
+fn dm_peek(t : ui::Tester) -> Bool { t.query(view::Role::Group, label="Recent Downloads") is Some(_) }
+
+///| The wash drawn under the preview's (or the Library's) row `has`, 0 for none.
+fn dm_wash(t : ui::Tester, has : String) -> Int64 {
+  let (x, y, w, h) = t.get(view::Role::Button, has~).rect
+  for d in t.drawn() {
+    if (d.x - x).abs() < 0.6 && (d.y - y).abs() < 0.6 && (d.w - w).abs() < 0.6 && (d.h - h).abs() < 0.6 && (d.ground & 0xFFL) != 0L { return d.ground }
+  }
+  0L
+}
+
+fn dm_audit(t : ui::Tester, label : String) -> Unit {
+  debug_assert(t.contrast_faults().length() == 0, label + " contrast: " + t.contrast_faults().join("; "))
+  t.assert_shadow_clip(sigma=2.5, include_viewport=true, label~)
+  lg::assert_no_nested_glass(t, label~)
+  debug_assert(t.words_over_faults().length() == 0, label + " words: " + t.words_over_faults().join("; "))
+  debug_assert(t.fanout_faults().length() == 0, label + " fan-out: " + t.fanout_faults().join("; "))
+}
+
+test "downloads menu: each state offers what the host does with it, named as the system names it, on macOS and Windows, light and dark" {
+  with_zan_test_globals(fn() {
+    let show = "Show All Downloads"
+    for platform in [0, 3] {
+      let reveal = if platform == 0 { "Reveal in Finder" } else { "Show in File Explorer" }
+      for dark in [false, true] {
+        for c in [
+          ("finished", dm_item("complete", can_open=true), "Open | " + reveal + " | " + show),
+          ("finished, its file gone or not to be opened", dm_item("complete"), reveal + " | " + show),
+          ("running", dm_item("in_progress"), "Pause Download | Cancel Download | " + show),
+          ("paused", dm_item("in_progress", paused=true), "Resume Download | Cancel Download | " + show),
+          ("interrupted", dm_item("interrupted"), "Resume Download | " + show),
+          ("cancelled", dm_item("cancelled"), show),
+        ] {
+          let (state, item, want) = c
+          let label = "platform \{platform} dark=\{dark} \{state}"
+          let calls : Array[String] = []
+          // (no hostCaps, as an old host: the sidebar's own card, and only calls every host knows)
+          let store = dm_store(5401, calls, dm_list([item]), dark~)
+          let t = dm_tester(store, platform)
+          calls.clear()
+          for name in want.split(" | ") {
+            let (x, y) = dm_open(t, "report.pdf")
+            debug_assert(store.context_menu_kind.get() == "download" && store.context_menu_target_id.get() == "3000000007", label + ": opens for its row")
+            debug_assert(dm_rows(t) == want, label + ": " + dm_rows(t))
+            let (mx, my, mw, mh) = t.get(view::Role::Region, label="Sidebar Context Menu").rect
+            debug_assert(mx == x.min(260.0 - mw - 8.0) && my == y.min(720.0 - mh - 8.0), label + ": at the pointer")
+            let mut rules = 0
+            for d in t.drawn() { if d.h == 1.0 && d.y > my && d.y < my + mh && d.w > mw / 2.0 { rules += 1 } }
+            debug_assert(rules == (if state == "cancelled" { 0 } else { 1 }), label + ": one divider before Show All Downloads, never the first thing: \{rules}")
+            if name == show { dm_audit(t, label) }
+            calls.clear()
+            t.click(view::Role::Button, label=name.to_string())
+            let id = "{\"id\":3000000007}"
+            let call = match name.to_string() {
+              "Open" => "openDownloadItem:" + id
+              "Pause Download" => "pauseDownload:" + id
+              "Resume Download" => "resumeDownload:" + id
+              "Cancel Download" => "cancelDownload:" + id
+              "Show All Downloads" => "executeCommand:{\"command\":\"openDownloads\"}"
+              _ => "showDownloadInFolder:" + id
+            }
+            debug_assert(calls.join(",") == call, label + ", " + name.to_string() + ": " + calls.join(","))
+            t.move_to(130.0, 60.0)
+            t.run_for(700.0)
+            debug_assert(!dm_menu(t) && !dm_peek(t) && store.context_menu_kind.get() == "", label + ": nothing left on the sidebar")
+          }
+          t.dispose()
+        }
+      }
+    }
+  })
+}
+
+test "downloads menu: the preview stays under its menu wherever the pointer goes, its row lit, and is the pointer's again as the menu closes" {
+  with_zan_test_globals(fn() {
+    for platform in [0, 3] {
+      let calls : Array[String] = []
+      let store = dm_store(5402, calls, dp_downloads(running=true))
+      let t = dm_tester(store, platform)
+      let row = "sky-preview.mp4"
+      dm_open(t, row) |> ignore
+      t.move_to(130.0, 40.0)
+      t.run_for(3000.0)
+      debug_assert(dm_menu(t) && dm_peek(t), "\{platform}: three seconds away: both still there")
+      debug_assert(dm_wash(t, row) != 0L && dm_wash(t, "Zan-0.3.5") == 0L, "\{platform}: its row alone lit")
+      ifg_assert_strict_zero_hz(t, "menu over the preview, at rest")
+      // Escape, the pointer away: the menu, then the preview after its grace.
+      t.key(ui::key_escape)
+      t.run_for(120.0)
+      debug_assert(!dm_menu(t) && dm_peek(t), "\{platform}: Escape closes the menu alone")
+      t.run_for(600.0)
+      debug_assert(!dm_peek(t), "\{platform}: the pointer away, the preview goes")
+      ifg_assert_strict_zero_hz(t, "after both")
+
+      // The pointer over its rows as the menu closes: it stays, till the pointer leaves it.
+      let (x, y) = dm_open(t, row)
+      t.key(ui::key_escape)
+      t.move_to(x, y)
+      t.run_for(800.0)
+      debug_assert(!dm_menu(t) && dm_peek(t), "\{platform}: the pointer on it, the preview stays")
+      t.move_to(130.0, 60.0)
+      t.run_for(600.0)
+      debug_assert(!dm_peek(t), "\{platform}: and goes with it")
+
+      // A press beside the menu closes it alone; a secondary press on another row (above it, clear of the menu) is that row's menu.
+      dm_open(t, row) |> ignore
+      dm_right(t, "通话录音") |> ignore
+      debug_assert(store.context_menu_target_id.get() == "56" && dm_menu(t) && dm_peek(t), "\{platform}: another row's menu, the preview still under it")
+      t.tap(130.0, 60.0)
+      t.move_to(130.0, 60.0)
+      t.run_for(700.0)
+      debug_assert(!dm_menu(t) && !dm_peek(t), "\{platform}: a press elsewhere, both gone")
+
+      // Pausing leaves the preview to the pointer: on it, it stays and says so; showing the file takes it away at once.
+      let (px, py) = dm_open(t, "Zan-0.5.2")
+      t.click(view::Role::Button, label="Pause Download")
+      t.move_to(px, py)
+      t.run_for(600.0)
+      debug_assert(dm_peek(t), "\{platform}: Pause keeps the preview under the pointer")
+      dm_right(t, row) |> ignore
+      let (rx, ry, rw, rh) = t.get(view::Role::Button, label=zan_dl_reveal_label()).rect
+      t.tap(rx + rw / 2.0, ry + rh / 2.0)
+      t.run_for(300.0)
+      debug_assert(!dm_peek(t), "\{platform}: showing the file puts the preview away, the pointer over it or not")
+      t.dispose()
+    }
+  })
+}
+
+test "downloads menu: a download gone closes it, another menu puts the preview away, and progress leaves the rows still" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let store = dm_store(5403, calls, dm_list([dm_item("in_progress"), dp_item(57, "sky-preview.mp4", "complete", 1L, 100, 0.0)]))
+    let t = dm_tester(store, 3)
+    dm_open(t, "report.pdf") |> ignore
+    let was = dm_rows(t)
+    store.apply_snapshot(fd_snapshot(downloads=dm_list([dm_item("complete", can_open=true), dp_item(57, "sky-preview.mp4", "complete", 1L, 100, 0.0)])))
+    t.run_for(200.0)
+    debug_assert(dm_menu(t) && dm_rows(t) == was, "finished under the open menu: no row changes under the pointer: " + dm_rows(t))
+    store.apply_snapshot(fd_snapshot(downloads=dm_list([dp_item(57, "sky-preview.mp4", "complete", 1L, 100, 0.0)])))
+    t.run_for(200.0)
+    debug_assert(!dm_menu(t) && store.context_menu_kind.get() == "", "gone from the list: its menu closes")
+    dm_right(t, "sky-preview.mp4") |> ignore
+    debug_assert(dm_menu(t) && dm_peek(t), "the one left has its own")
+    store.apply_snapshot(fd_snapshot(downloads=dm_list([])))
+    t.run_for(500.0)
+    debug_assert(!dm_menu(t) && !dm_peek(t), "none left: neither")
+    store.apply_snapshot(fd_snapshot(downloads=dp_downloads()))
+    t.move_to(130.0, 60.0)
+    t.run_for(400.0)
+    dm_open(t, "sky-preview.mp4") |> ignore
+    store.select_context_menu("create", "")
+    t.run_for(400.0)
+    debug_assert(!dm_peek(t), "another menu: the preview goes")
+    t.dispose()
+  })
+}
+
+test "downloads menu: the Menu key opens it on its first row; Escape gives the row its keys again, a second closes the preview" {
+  with_zan_test_globals(fn() {
+    let store = dm_store(5404, [], dp_downloads())
+    let t = dm_tester(store, 3)
+    dp_rest_on(t, "Library")
+    t.run_for(500.0)
+    let row = "sky-preview.mp4, 4 days ago"
+    t.act(view::Role::Button, view::Action::Focus, label=row)
+    debug_assert(t.get(view::Role::Button, label=row).focused, "on the row")
+    t.move_to(130.0, 40.0)
+    t.key(ui::key_code_f10, mods=ui::mod_shift_key)
+    t.run_for(400.0)
+    debug_assert(dm_menu(t) && t.get(view::Role::Button, label="Open").focused, "the menu, on Open: " + t.focus_said())
+    t.key(ui::key_escape)
+    t.run_for(900.0)
+    debug_assert(!dm_menu(t) && dm_peek(t) && t.get(view::Role::Button, label=row).focused, "back on the row: " + t.focus_said())
+    t.key(ui::key_escape)
+    t.run_for(500.0)
+    debug_assert(!dm_peek(t), "Escape again closes the preview")
+    t.dispose()
+  })
+}
+
+test "downloads menu: the Library's rows have the same one, the Library staying open under it, light and dark" {
+  with_zan_test_globals(fn() {
+    for platform in [0, 3] {
+      for dark in [false, true] {
+        let calls : Array[String] = []
+        let store = dm_store(5405, calls, fd_four(), dark~)
+        let t = dm_tester(store, platform, w=320.0)
+        fd_open(t)
+        let label = "platform \{platform} dark=\{dark}"
+        for c in [("Quarterly Report.pdf, 2.5", 3), ("dataset-2026-q4.parquet, ", 3), ("broken-link.dmg", 2), ("photos-archive.zip", 1)] {
+          let (row, n) = c
+          dm_right(t, row) |> ignore
+          t.move_to(160.0, 20.0)
+          t.run_for(300.0)
+          debug_assert(dm_menu(t) && store.library_open.get() && dm_rows(t).split(" | ").length() == n, label + " " + row + ": " + dm_rows(t))
+          debug_assert(dm_wash(t, row) != 0L, label + ": its row lit")
+          dm_audit(t, label + " library")
+          t.key(ui::key_escape)
+          t.run_for(250.0)
+          debug_assert(!dm_menu(t) && store.library_open.get(), label + ": Escape closes the menu alone")
+        }
+        // (over a button of the row too, and from it by the keys)
+        dm_right(t, "Pause Zan-Setup") |> ignore
+        debug_assert(store.context_menu_target_id.get() == "42", label + ": the row's menu over its Pause")
+        calls.clear()
+        t.click(view::Role::Button, label="Cancel Download")
+        debug_assert(calls.join(",") == "cancelDownload:{\"id\":42}" && store.library_open.get(), label + ": " + calls.join(","))
+        t.run_for(300.0)
+        t.act(view::Role::Button, view::Action::Focus, label="Quarterly Report.pdf, 2.5 MB")
+        t.key(ui::key_code_f10, mods=ui::mod_shift_key)
+        t.run_for(250.0)
+        debug_assert(t.get(view::Role::Button, label="Open").focused, label + ": by the keys, on its first row")
+        t.key(ui::key_escape)
+        t.run_for(250.0)
+        debug_assert(t.get(view::Role::Button, label="Quarterly Report.pdf, 2.5 MB").focused, label + ": and back")
+        t.dispose()
+      }
+    }
+  })
+}
+
+test "downloads menu: a second secondary press on the same row opens it anew at the pointer; in the sidebar's card and the host's popup" {
+  with_zan_test_globals(fn() {
+    for platform in [0, 3] {
+      let calls : Array[String] = []
+      let store = dm_store(5408, calls, dp_downloads())
+      let t = dm_tester(store, platform)
+      let row = "Q4 Planning.pdf"
+      dm_open(t, row) |> ignore
+      let (x, y, _, h) = t.get(view::Role::Button, has=row).rect
+      // (each clear of the card before, which hangs down and right of its point)
+      for at in [(x + 20.0, y + 6.0), (x + 8.0, y + 2.0)] {
+        t.right_click(at.0, at.1)
+        t.run_for(250.0)
+        let (mx, my, _, _) = t.get(view::Role::Region, label="Sidebar Context Menu").rect
+        debug_assert(store.context_menu_kind.get() == "download" && store.context_menu_target_id.get() == "55", "\{platform}: still its menu")
+        debug_assert((mx, my) == at && at.1 < y + h, "\{platform}: where it was asked again: \{mx},\{my}")
+        debug_assert(dm_peek(t) && dm_wash(t, row) != 0L, "\{platform}: the preview under it, the row lit")
+      }
+      t.dispose()
+
+      // (a host with a popup is asked for another, the one before let go)
+      let asks : Array[String] = []
+      let sb = SidebarStore::new(5409, fn(m, p) { if m == "popupGeometry" { asks.push(p) } }, fn(_, _, _, _) { () })
+      sb.apply_snapshot(parse_snapshot_json("{\"windowId\":\"A\",\"activeProfileId\":\"Default\",\"activeSpaceId\":\"w\",\"activeTabId\":1,\"spaces\":[{\"id\":\"w\",\"name\":\"Work\",\"profileId\":\"Default\"}]," +
+        "\"tabs\":[{\"id\":1,\"title\":\"Notes\",\"url\":\"https://example.org\",\"spaceId\":\"w\"}],\"hostCaps\":{\"popupV1\":true},\"downloads\":" + dp_downloads() + "}"))
+      let t = dm_tester(sb, platform)
+      dm_open(t, row) |> ignore
+      let first = sb.popup.opening.v
+      t.right_click(x + 20.0, y + 6.0)
+      t.run_for(50.0)
+      debug_assert(asks.length() == 2 && first is Some(a) && sb.popup.opening.v is Some(b) && a.id != b.id, "\{platform}: asked of the host anew: \{asks.length()}")
+      debug_assert(sb.context_menu_target_id.get() == "55" && sb.context_menu_anchor_x.get() == x + 20.0 && sb.context_menu_anchor_y.get() == y + 6.0, "\{platform}: at the new point")
+      t.dispose()
+    }
+  })
+}
+
+test "downloads menu: a Library row gone over to another download under the menu does not take the keys at Escape, as the sidebar's card or as the host's popup fails" {
+  with_zan_test_globals(fn() {
+    // (12 listed at most, in a window with room for a few: a running one stays first, and new ones come in under it,
+    // which push the menu's own out of sight and take its row)
+    let list = fn(fresh : Int) {
+      let items : Array[String] = [dp_item(400, "running.iso", "in_progress", 68000000L, 41, 0.0, can_open=false)]
+      for i in 0..<fresh { items.push(dp_item(300 - i, "fresh-\{i}.zip", "complete", 1L, 100, 0.0)) }
+      for i in 0..<(11 - fresh) { items.push(dp_item(200 - i, "old-\{i}.zip", "complete", 1L, 100, 0.0)) }
+      dm_list(items)
+    }
+    for caps in ["", ",\"hostCaps\":{\"popupV1\":true}"] {
+      for by_keys in [false, true] {
+        let snap = fn(fresh : Int) {
+          parse_snapshot_json("{\"windowId\":\"A\",\"activeProfileId\":\"Default\",\"activeSpaceId\":\"w\",\"activeTabId\":1,\"spaces\":[{\"id\":\"w\",\"name\":\"Work\",\"profileId\":\"Default\"}]," +
+            "\"tabs\":[{\"id\":1,\"title\":\"Notes\",\"url\":\"https://example.org\",\"spaceId\":\"w\"}]\{caps},\"downloads\":" + list(fresh) + "}")
+        }
+        for moved in [false, true] {
+          let label = "caps=\{caps != ""} keys=\{by_keys} moved=\{moved}"
+          let sb = SidebarStore::new(5410, fn(_, _) { () }, fn(_, _, _, _) { () })
+          sb.apply_snapshot(snap(0))
+          let t = dm_tester(sb, 3, w=320.0, h=400.0)
+          fd_open(t)
+          let row = "old-2.zip, "
+          if by_keys {
+            t.act(view::Role::Button, view::Action::Focus, label=t.get(view::Role::Button, has=row).label)
+            t.key(ui::key_code_f10, mods=ui::mod_shift_key)
+          } else {
+            dm_right(t, row) |> ignore
+          }
+          if caps != "" {
+            sb.track_invoke(1L, "popupGeometry")
+            sb.handle_invoke_reply(1L, false, "refused")
+          }
+          t.run_for(1500.0)
+          debug_assert(dm_menu(t) && sb.context_menu_target_id.get() == "198", label + ": the sidebar's own card")
+          if moved { sb.apply_snapshot(snap(8)) }
+          t.run_for(600.0)
+          debug_assert(!moved || t.query(view::Role::Button, has=row) is None, label + ": its row another's now")
+          debug_assert(dm_menu(t), label + ": still listed, its menu stays")
+          t.key(ui::key_escape)
+          t.run_for(300.0)
+          debug_assert(!dm_menu(t) && sb.library_open.get(), label + ": Escape closes it alone")
+          let mut on = ""
+          for n in t.all(view::Role::Button) { if n.focused { on = n.label } }
+          debug_assert(if moved { !on.contains(".") } else { on.contains(row) }, label + ": the keys on `" + on + "`")
+          t.dispose()
+        }
+      }
+    }
+  })
+}
+
+test "downloads menu: the host's popup shows it past the sidebar's edge, the preview held till it closes; its rows act and put the preview away" {
+  with_zan_test_globals(fn() {
+    let area = "{\"x\":0,\"y\":0,\"w\":920,\"h\":720}"
+    for platform in [0, 3] {
+      for dark in [false, true] {
+        let label = "platform \{platform} dark=\{dark}"
+        let snap = fn(extra : String) {
+          let raw = "{\"windowId\":\"A\",\"activeProfileId\":\"Default\",\"activeSpaceId\":\"w\",\"activeTabId\":1,\"darkMode\":\{dark},\"spaces\":[{\"id\":\"w\",\"name\":\"Work\",\"profileId\":\"Default\"}]," +
+          "\"tabs\":[{\"id\":1,\"title\":\"Notes\",\"url\":\"https://example.org\",\"spaceId\":\"w\"}],\"hostCaps\":{\"popupV1\":true},\"downloads\":" + dp_downloads() + extra + "}"
+          parse_snapshot_json(raw)
+        }
+        let calls : Array[(String, String)] = []
+        let sb = SidebarStore::new(5406, fn(m, p) { calls.push((m, p)) }, fn(_, _, _, _) { () })
+        sb.apply_snapshot(snap(""))
+        let t = dm_tester(sb, platform)
+        let mut packet = ""
+        let mut by_pointer = ""
+        // (what the host is asked, then its answer, then how it closes)
+        let present = fn(req : Int64, by_keys : Bool) {
+          let (m0, _) = calls[calls.length() - 1]
+          debug_assert(m0 == "popupGeometry", label + ": asks where it may lie: " + m0)
+          sb.track_invoke(req, "popupGeometry")
+          sb.handle_invoke_reply(req, true, area)
+          t.run_for(100.0)
+          let (m, raw) = calls[calls.length() - 1]
+          debug_assert(m == "popupOpen", label + ": opens the host's popup: " + m)
+          packet = raw.slice(0, raw.length() - 1) + ",\"windowId\":\"A\",\"originSurface\":5406,\"generation\":14,\"workAreaLocalDip\":" + area + "}"
+          guard sj_popup_menu(SnapJson::new(packet)) is Some(menu) else { panic("invalid download popup packet") }
+          debug_assert(menu.kind == "download" && menu.target == "57" && menu.keyboard == by_keys && menu.bounds.x + menu.bounds.w > 260, label + ": the download's, past the sidebar's edge")
+          sb.track_invoke(req + 1L, "popupOpen")
+          sb.handle_invoke_reply(req + 1L, true, "14")
+          t.move_to(130.0, 40.0)
+          t.run_for(2000.0)
+          debug_assert(sb.popup.presented.get() && !dm_menu(t) && dm_peek(t) && dm_wash(t, "sky-preview.mp4") != 0L, label + ": the preview held under the host's popup, its row lit")
+          menu
+        }
+        let closed = fn(id : String, reason : String) {
+          sb.apply_snapshot(snap(",\"popupClosed\":{\"popupId\":\"\{id}\",\"openerToken\":\"\{id}\",\"generation\":14,\"reason\":\"\{reason}\",\"restoreFocus\":\{reason == "escape"}}"))
+          t.run_for(900.0)
+        }
+        for reason in ["outside", "escape", "deactivate", "failed"] {
+          dm_open(t, "sky-preview.mp4") |> ignore
+          let menu = present(1L, false)
+          by_pointer = packet
+          closed(menu.id, reason)
+          if reason == "failed" {
+            debug_assert(dm_menu(t) && dm_peek(t), label + ": the host's popup failed: the sidebar's own card, the preview still under it")
+            sb.close_context_menu()
+            t.run_for(900.0)
+          }
+          debug_assert(!dm_peek(t) && sb.context_menu_kind.get() == "", label + " " + reason + ": the preview goes with it, the pointer away")
+        }
+        // By the keys: Escape gives the row its keys back, the preview there for them.
+        dp_rest_on(t, "Library")
+        t.run_for(500.0)
+        t.act(view::Role::Button, view::Action::Focus, label="sky-preview.mp4, 4 days ago")
+        t.key(ui::key_code_f10, mods=ui::mod_shift_key)
+        t.run_for(100.0)
+        let menu = present(3L, true)
+        closed(menu.id, "escape")
+        debug_assert(dm_peek(t) && t.get(view::Role::Button, label="sky-preview.mp4, 4 days ago").focused, label + ": by the keys, back on the row: " + t.focus_said())
+        t.key(ui::key_escape)
+        t.run_for(400.0)
+        t.dispose()
+
+        // The popup itself: the system's backdrop under its card, its rows, and what each asks of the host and the sidebar.
+        stores_by_wid[5406] = sb
+        for c in [("Open", "openDownloadItem", 1), (if platform == 0 { "Reveal in Finder" } else { "Show in File Explorer" }, "showDownloadInFolder", 1), ("Show All Downloads", "executeCommand", 1)] {
+          let (name, method, away) = c
+          let ov_calls : Array[(String, String)] = []
+          let ov = SidebarStore::new(5407, fn(m, p) { ov_calls.push((m, p)) }, fn(_, _, _, _) { () })
+          let o = ui::Tester::tree(fn(root) { build_overlay_view(root, ov) }, w=menu.bounds.w.to_double(), h=menu.bounds.h.to_double(), platform~, keys=platform, theme=lg::ui_theme)
+          let asked : Array[(Double, Double, Double, Double, Double)] = []
+          ma_host(signals::ref_new(true), asked)
+          ov.apply_snapshot(snap(",\"overlay\":{\"intent\":\"popup\",\"open\":true,\"seq\":14,\"popup\":" + by_pointer + "}"))
+          o.run_for(300.0)
+          let (x, y, w, h) = o.get(view::Role::Region, label="Sidebar Context Menu").rect
+          debug_assert(ma_close(ma_last(asked), (x, y, w, h, CTX_CARD_R)) && ma_card_ground(o) == zan_menu_backdrop_tint(dark), label + ": the system's backdrop under the card")
+          debug_assert(o.contrast_faults().length() == 0, label + " popup contrast: " + o.contrast_faults().join("; "))
+          o.assert_shadow_clip(sigma=2.5, include_viewport=true, label=label + " popup")
+          let left = sb.downloads_left.untracked()
+          ov_calls.clear()
+          o.click(view::Role::Button, label=name)
+          debug_assert(ov_calls.length() == 2 && ov_calls[0].0 == "popupClose" && ov_calls[1].0 == method, label + ": " + name + " acts and closes")
+          debug_assert(sb.downloads_left.untracked() - left == away, label + ": " + name + " puts the sidebar's preview away")
+          o.dispose()
+        }
+        stores_by_wid.remove(5406)
+      }
+    }
+  })
+}

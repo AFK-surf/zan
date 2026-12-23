@@ -243,8 +243,9 @@ fn zan_dl_tile(parent : view::View, item : () -> DownloadItem, size~ : Double = 
 
 /// One row of the preview: its tile, its name over its second line (a running one's progress line under them), lit as
 /// the pointer is on it. A press opens a finished file (shows one that cannot be opened in its folder), or All Downloads
-/// for any other. `nth()`: how far up from the button it is (the newest 0), which sets when it comes up.
-fn zan_dlp_row(parent : view::View, store : SidebarStore, item : signals::Signal[DownloadItem], nth : () -> Int, rows_a : () -> Double, close : () -> Unit) -> Unit {
+/// for any other; a secondary press, its menu (`menu`), the row lit while that is open (from the keys, the preview
+/// `hold`s for them to come back to). `nth()`: how far up from the button it is (the newest 0), which sets when it comes up.
+fn zan_dlp_row(parent : view::View, store : SidebarStore, item : signals::Signal[DownloadItem], nth : () -> Int, rows_a : () -> Double, menu : DownloadMenu, hold : () -> Unit, close : () -> Unit) -> Unit {
   let _ = parent.box(fn(slot : view::View) -> Unit {
     // (it rises 16pt into place as it fades in, just after the wash starts up behind it, each row 10ms after the one
     // below it: the list comes up near as one, most of the way in a tenth of a second, on a curve that slows into place)
@@ -257,7 +258,7 @@ fn zan_dlp_row(parent : view::View, store : SidebarStore, item : signals::Signal
     .offset(view::Live::By(fn() { (0.0, if ui::reduced_motion() { 0.0 } else { 16.0 * (1.0 - way.shown(slot)) }) }))
     way.go(slot, 1.0, shell_ui::shell_spec(220.0, ease=shell_ui::shell_ease_emil()).delayed(100.0 + signals::untracked(nth).to_double() * 10.0), reduced_fade_ms=shell_ui::MO_REDUCED_MS)
     let line = fn() { zan_dl_peek_line(item.get(), ui::wall_ms()) }
-    let _ = headless::button(slot, fn() { item.get().filename + ", " + line() }, fn(_v) {
+    let button = headless::button(slot, fn() { item.get().filename + ", " + line() }, fn(_v) {
       let it = item.get()
       if it.id <= 0L { return }
       close()
@@ -267,7 +268,7 @@ fn zan_dlp_row(parent : view::View, store : SidebarStore, item : signals::Signal
         (store.invoke)("executeCommand", json_obj_str("command", "openDownloads"))
       }
     }, fn(b : view::View, btn : headless::Button) -> Unit {
-      let hover_t = shell_ui::shell_fade(b, fn() { btn.hovered() || btn.pressed() })
+      let hover_t = shell_ui::shell_fade(b, fn() { btn.hovered() || btn.pressed() || (menu.on)() == item.get().id.to_string() })
       let _ = b
       .fill()
       .row(view::Live::Is(true))
@@ -301,6 +302,11 @@ fn zan_dlp_row(parent : view::View, store : SidebarStore, item : signals::Signal
         })
       })
     })
+    shell_ui::shell_context_trigger(slot, button, fn(control, m, by_keys) {
+      if by_keys { hold() }
+      // (opened by the pointer the row takes no keys: the focus in the preview would keep it open, the pointer gone)
+      (menu.ask)(item.get().id.to_string(), control, m, by_keys, if by_keys { Some(fn() { control.alive() && control.ask_focus(visible=true) }) } else { None })
+    })
   })
 }
 
@@ -327,11 +333,12 @@ fn zan_sidebar_ground(parent : view::View, root : view::View, model : shell_ui::
 /// The downloads' hover preview of the Library button, mounted over `root` (the sidebar's surface): the first of what
 /// it gives back is hung on the button (its `adorn`), the trigger. The preview opens 150ms after the pointer comes onto
 /// the button and closes 240ms after it has left both the button and the rows (`headless::HoverCard`), never while a
-/// menu is open or with nothing downloaded. Its rows end just above the button, on the sidebar's own ground: nothing is
-/// drawn under them, the sidebar gives way instead (the second of what it gives back, `build_embedded_sidebar`'s
+/// menu is open or with nothing downloaded, but for a download's own (`menu`), opened from its rows: the preview stays
+/// under that one, wherever the pointer goes, and is the pointer's again as it closes. Its rows end just above the
+/// button, on the sidebar's own ground: nothing is drawn under them, the sidebar gives way instead (the second of what it gives back, `build_embedded_sidebar`'s
 /// `body_veil`: how far up from the window's foot the sidebar is gone, and the ramp it fades out over above that), so
 /// the rows lie on the ground as it is there, the host's tint over the system's backdrop in a translucent window too.
-pub fn zan_dl_peek(root : view::View, store : SidebarStore) -> ((view::View) -> Unit, () -> (Double, Double)) {
+fn zan_dl_peek(root : view::View, store : SidebarStore, menu : DownloadMenu) -> ((view::View) -> Unit, () -> (Double, Double)) {
   let veil : signals::Signal[(Double, Double)] = signals::signal((0.0, 0.0))
   let open = signals::signal(false)
   // (the button's top up from the window's foot, as it opened: the rows end above it, whatever the window's height)
@@ -347,7 +354,7 @@ pub fn zan_dl_peek(root : view::View, store : SidebarStore) -> ((view::View) -> 
       foot.set((b.window_h() - y).max(0.0))
     }
     view::transition(fn() { open.set(on) }, within=root)
-  }, open_delay_ms=150.0, close_delay_ms=240.0)
+  }, open_delay_ms=150.0, close_delay_ms=240.0, held=fn() { (menu.on)() != "" })
   // How many rows: the newest, as many as fit under the window's top with the wash's fade over them, at most 5.
   let rows_n = fn() -> Int {
     let n = store.downloads.get().items.length()
@@ -417,7 +424,7 @@ pub fn zan_dl_peek(root : view::View, store : SidebarStore) -> ((view::View) -> 
             let mut k = 0
             while k < s.length() && s[s.length() - 1 - k].id != id { k += 1 }
             k
-          }, fn() { rows_a.shown(lv) }, fn() { hc.close() })
+          }, fn() { rows_a.shown(lv) }, menu, fn() { hc.hold() }, fn() { hc.close() })
         }, at_once=true)
       })
     })
@@ -429,15 +436,17 @@ pub fn zan_dl_peek(root : view::View, store : SidebarStore) -> ((view::View) -> 
     trigger.v = Some(b)
     b.owns(fn() { trigger.v = None }) |> ignore
     let near = fn() { b.pointer_within() || b.focused() }
-    // (a menu, or the Library the button opens, over the sidebar)
-    let held = fn() { store.context_menu_kind.get() != "" || store.library_open.get() }
+    // (a menu but a download's own, or the Library the button opens, over the sidebar)
+    let other_menu = fn() { store.context_menu_kind.get() != "" && (menu.on)() == "" }
+    let held = fn() { other_menu() || store.library_open.get() }
     b.reacts(held, at_start=false, fn(_) { quiet.v = near() })
     b.reacts(fn() { b.pointer_within() }, at_start=false, fn(within) { if within && !held() { quiet.v = false } })
     b.reacts(fn() { b.focused() }, at_start=false, fn(on) { if !on && !held() { quiet.v = false } })
     // (never over a menu, the Library, Site Controls or a Boost: what the pointer or the keys opened over the sidebar)
     hc.trigger(b, disabled=fn() {
-      store.downloads.get().items.length() == 0 || store.context_menu_kind.get() != "" || store.library_open.get() ||
+      store.downloads.get().items.length() == 0 || other_menu() || store.library_open.get() ||
       store.extensions_menu_open.get() || store.boost_open.get()
     })
+    b.reacts(fn() { store.downloads_left.get() }, at_start=false, fn(_) { hc.close() })
   }, fn() { veil.get() })
 }

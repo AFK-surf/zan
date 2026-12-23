@@ -118,7 +118,7 @@ fn zan_menu_toggles(store : SidebarStore, kind : String, target : String, by_key
 }
 
 fn SidebarStore::begin_popup(self : SidebarStore, kind : String, target : String,
-    button : view::View, root : view::View, x : Double, y : Double, keyboard : Bool, refocus_id~ : String = target) -> Unit {
+    button : view::View, root : view::View, x : Double, y : Double, keyboard : Bool, refocus_id~ : String = target, back~ : Option[() -> Bool] = None) -> Unit {
   self.cancel_popup_request()
   let snap = self.snapshot.untracked()
   if !snap.popup_capable || popup_payload(kind, target).length() > POPUP_PAYLOAD_BYTES { return }
@@ -129,6 +129,8 @@ fn SidebarStore::begin_popup(self : SidebarStore, kind : String, target : String
   // (a batch menu gives the focus back to the row it was opened from; the app menu returns to its top-row button)
   let refocus = if kind == "app" {
     fn() { button.alive() && button.ask_focus(visible=true) }
+  } else if back is Some(f) {
+    f
   } else {
     shell_ui::sidebar_menu_refocus(button, if kind == "tabs" { "tab" } else { kind }, refocus_id)
   }
@@ -277,8 +279,8 @@ fn SidebarStore::restore_popup_focus(self : SidebarStore, req : PopupAttempt, sn
       alive = true
     } else if req.kind == "folder" {
       for folder in snap.folders { if folder.id == req.target { alive = true; break } }
-    } else if req.kind == "favorite" || req.kind == "fitem" || req.kind == "space" || req.kind == "app" {
-      // (the Icon Rail's tile, Space trigger, or Zan Menu button it was opened from: `refocus` finds it, or the sidebar itself takes the focus)
+    } else if req.kind == "favorite" || req.kind == "fitem" || req.kind == "space" || req.kind == "app" || req.kind == "download" {
+      // (the Icon Rail's tile, Space trigger, Zan Menu button or download it was opened from: `refocus` finds it, or the sidebar itself takes the focus)
       alive = true
     }
     self.popup.focused.v = match req.refocus(alive) {
@@ -366,6 +368,8 @@ fn build_popup_menu(root : view::View, store : SidebarStore) -> Unit {
         close_menu=Some(fn() { close("action") }),
         action_store~,
       )
+      build_download_menu_rows(body, root, store, kind_by, target_by,
+        fn() { match current() { Some(m) => m.keyboard; None => false } }, fn() { close("action") }, action_store~)
     }),
     anchors_all=true,
     own_window=true,
