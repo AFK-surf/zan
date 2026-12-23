@@ -1498,7 +1498,7 @@ if "      actions: read\n" not in changes or "GH_TOKEN:" not in changes:
     sys.exit("changes needs Actions read access to verify a main push")
 import runpy
 reuse = runpy.run_path(f"{root}/.github/scripts/main-ci-reuse.py")
-writers = {re.search(r"(?m)^    name: (.+)$", body)[1] for body in jobs.values() if "actions/cache/save@" in body}
+writers = {re.search(r"(?m)^    name: (.+)$", body)[1] for j, body in jobs.items() if j != "seed-browser-pip-win" and "actions/cache/save@" in body}
 if reuse["GROUP_PATHS"].keys() != reuse["GROUP_WRITERS"].keys():
     sys.exit("each cache group needs both writers and scheduled refresh inputs")
 if writers != set().union(*reuse["GROUP_WRITERS"].values()) or not text.startswith("name: " + reuse["WORKFLOW"] + "\n"):
@@ -1559,7 +1559,7 @@ for line in ("          NEEDS_JSON: ${{ toJSON(needs) }}\n", "          EVENT_NA
         sys.exit(f"ci.yml integration-required must pass {line.strip()!r}")
 m_needs = re.search(r"(?m)^    needs: \[([^\]]*)\]$", ir)
 needs = {n.strip() for n in m_needs.group(1).split(",")} if m_needs else set()
-others = set(jobs) - {"integration-required", "prune-caches"}
+others = set(jobs) - {"integration-required", "prune-caches", "seed-browser-pip-win"}
 if needs != others:
     sys.exit(f"ci.yml integration-required needs {sorted(needs)} but the other jobs are {sorted(others)}")
 spec = json.loads(subprocess.check_output([sys.executable, judge, "--spec"], text=True))
@@ -1578,7 +1578,56 @@ judged = set(json.loads(subprocess.check_output([sys.executable, "-c",
     "s.loader.exec_module(m);print(json.dumps(m.OUTPUTS))", judge], text=True)))
 if outputs != judged:
     sys.exit(f"changes outputs {sorted(outputs)} differ from the outputs integration-required.py checks {sorted(judged)}")
+seed_out = "      seed_browser_pip_win: ${{ steps.browser_pip_seed.outputs.seed_browser_pip_win }}\n"
+if seed_out not in changes:
+    sys.exit("ci.yml changes job must output seed_browser_pip_win")
+seed_job = jobs.get("seed-browser-pip-win", "")
+if (not seed_job
+        or "    runs-on: windows-2022\n" not in seed_job
+        or "    timeout-minutes: 3\n" not in seed_job
+        or "    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.changes.outputs.seed_browser_pip_win == 'true'\n" not in seed_job
+        or "key: zan-browser-pip-v1-${{ runner.os }}-${{ runner.arch }}-py312-${{ hashFiles('ui/scripts/real_browser/requirements.txt') }}" not in seed_job):
+    sys.exit("ci.yml seed-browser-pip-win must be push-main cache-miss gated on windows-2022 with exact browser-desktops key")
 PY
+PASS_COUNT=$((PASS_COUNT + 1))
+
+# Verify the Windows browser pip cache check step in ci.yml (non-push/main, hit, miss, fail-open).
+python3 - "${CI_YML}" > "${WORK}/pip-seed-check.sh" <<'PY'
+import re, sys
+text = open(sys.argv[1], encoding="utf-8").read()
+m = re.search(r"(?m)^      - name: Check Windows browser pip wheelhouse cache\n(?:        (?!run:).*\n)*        run: \|\n(?P<body>(?:          .*\n|\n)+)", text)
+if not m:
+    sys.exit("ci.yml: Check Windows browser pip wheelhouse cache step run block not found")
+print("".join(line[10:] if line.strip() else "\n" for line in m.group("body").splitlines(True)), end="")
+PY
+pip_seed_case() {
+  local label="$1" ev="$2" ref="$3" tok="$4" mode="$5" want="$6" out="${WORK}/pip-seed.out" got
+  : > "${out}"
+  gh() {
+    case "${mode}" in
+      zero) echo 0 ;;
+      one) echo 1 ;;
+      fail) return 1 ;;
+      bad) echo nope ;;
+      never) echo "unexpected gh call" >&2; return 99 ;;
+    esac
+  }
+  export -f gh
+  EVENT_NAME="${ev}" REF_NAME="${ref}" GH_TOKEN="${tok}" REQ_HASH="abc123" \
+    GITHUB_REPOSITORY="AFK-surf/zan" GITHUB_OUTPUT="${out}" mode="${mode}" \
+    bash "${WORK}/pip-seed-check.sh" >/dev/null 2>&1 || fail "pip seed check (${label}) exited non-zero"
+  got="$(cat "${out}")"
+  [[ "${got}" == "seed_browser_pip_win=${want}" ]] || fail "pip seed check (${label}): got '${got}', want 'seed_browser_pip_win=${want}'"
+}
+pip_seed_case "pr-skip" pull_request refs/pull/1/merge tok never false
+pip_seed_case "mg-skip" merge_group refs/heads/gh-readonly-queue/main/pr-1 tok never false
+pip_seed_case "branch-skip" push refs/heads/feat tok never false
+pip_seed_case "empty-token" push refs/heads/main "" never false
+pip_seed_case "cache-hit" push refs/heads/main tok one false
+pip_seed_case "cache-miss" push refs/heads/main tok zero true
+pip_seed_case "api-fail-open" push refs/heads/main tok fail false
+pip_seed_case "api-bad-open" push refs/heads/main tok bad false
+unset -f gh
 PASS_COUNT=$((PASS_COUNT + 1))
 
 # ci.yml workflow_dispatch only_job input resolution: empty/'all' -> '', valid job id -> itself, invalid -> error,

@@ -212,16 +212,28 @@ class CrashArtifactsTest(unittest.TestCase):
         browser = object.__new__(profiles.Browser)
         browser.proc = mock.Mock()
         browser.desktop = mock.Mock()
-        browser.desktop.find.return_value = ["menu_item"]
         with mock.patch.object(profiles, "until", lambda _desc, fn, _proc: fn()):
-            got = browser.control("Settings", control_type="MenuItem")
-            self.assertEqual(got, "menu_item")
-            browser.desktop.find.assert_called_once_with("Settings", control_type="MenuItem")
+            with mock.patch.object(profiles.sys, "platform", "win32"):
+                browser.desktop.find.return_value = ["menu_item"]
+                got = browser.control("Settings", control_type="MenuItem")
+                self.assertEqual(got, "menu_item")
+                browser.desktop.find.assert_called_once_with("Settings", control_type="MenuItem")
+                browser.desktop.find.reset_mock()
+                browser.desktop.find.return_value = ["btn"]
+                got2 = browser.control("Create New")
+                self.assertEqual(got2, "btn")
+                browser.desktop.find.assert_called_once_with("Create New")
             browser.desktop.find.reset_mock()
-            browser.desktop.find.return_value = ["btn"]
-            got2 = browser.control("Create New")
-            self.assertEqual(got2, "btn")
-            browser.desktop.find.assert_called_once_with("Create New")
+            with mock.patch.object(profiles.sys, "platform", "darwin"):
+                browser.desktop.find.return_value = ["ax_menu_item"]
+                got = browser.control("Settings", control_type="MenuItem")
+                self.assertEqual(got, "ax_menu_item")
+                browser.desktop.find.assert_called_once_with("Settings", role="AXMenuItem")
+                browser.desktop.find.reset_mock()
+                browser.desktop.find.return_value = ["ax_btn"]
+                got2 = browser.control("Create New")
+                self.assertEqual(got2, "ax_btn")
+                browser.desktop.find.assert_called_once_with("Create New")
 
 
 if __name__ == "__main__":

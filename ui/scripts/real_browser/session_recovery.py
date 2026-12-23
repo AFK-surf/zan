@@ -1,6 +1,6 @@
 """Check real session recovery on a cold native launch without DevTools."""
 from collections import Counter
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from http.server import BaseHTTPRequestHandler
 import json
 from socketserver import ThreadingTCPServer
@@ -250,9 +250,69 @@ def _start_save_session(exe, profile, lib, server, until):
     return launch_ctx, proc, urls, first, nav_ready_at
 
 
+def _wait_roles_stop_aware(proc, stop_event, timeout=15.0):
+    """Wait for initial GPU and renderer children while honoring stop_event."""
+    end = time.monotonic() + timeout
+    step = 0.025
+    while True:
+        if stop_event.is_set():
+            return None
+        if proc.poll() is not None:
+            raise RuntimeError(f"Browser exited ({proc.returncode}) waiting for initial renderer and GPU")
+        found = roles(proc.pid)
+        if found:
+            return found
+        remaining = end - time.monotonic()
+        if remaining <= 0:
+            raise RuntimeError("Timed out waiting for initial renderer and GPU")
+        if stop_event.wait(min(step, remaining)):
+            return None
+        step = min(step * 1.5, 0.1)
+
+
+def _kill_and_verify_saved(
+    proc, profile, urls, first, reason, deltas, stop_event, kill_lock, state, nav_ready_at,
+):
+    if stop_event.is_set():
+        return False
+    if _wait_roles_stop_aware(proc, stop_event) is None:
+        return False
+    if stop_event.is_set():
+        return False
+    no_dumps(profile)
+    old = psutil.Process(proc.pid).children(recursive=True)
+    print(
+        "Session checkpoints:",
+        first,
+        fixture_state(profile, urls),
+        f"delta={deltas}",
+        f"reason={reason}",
+        flush=True,
+    )
+    lock_ctx = kill_lock if kill_lock is not None else nullcontext()
+    with lock_ctx:
+        if stop_event.is_set():
+            return False
+        proc.kill()
+        if proc.wait(timeout=12) == 0:
+            raise RuntimeError("Expected abrupt exit")
+        _, alive = psutil.wait_procs(old, timeout=10)
+        if alive:
+            raise RuntimeError(f"Previous browser still has live helper PIDs: {[p.pid for p in alive]}")
+        killed_at_ms = (time.monotonic() - nav_ready_at) * 1000
+        flush_ms = state.get("flush_ms") or 0.0
+        state["killed"] = True
+        state["killed_at_ms"] = killed_at_ms
+        print(
+            f"[timing] unclean killed_at_ms={killed_at_ms:.0f} post_flush_kill_ms={killed_at_ms - flush_ms:.0f}",
+            flush=True,
+        )
+    return True
+
+
 def _poll_session_flush(
     proc, profile, urls, first, server, nav_ready_at, stop_event, state, *,
-    poll_interval=0.2, timeout=45.0,
+    poll_interval=0.2, timeout=45.0, kill_lock=None, kill_early=False,
 ):
     high_water = {}
     last_growth_at = nav_ready_at
@@ -291,8 +351,13 @@ def _poll_session_flush(
             if ready:
                 flush_ms = (now - nav_ready_at) * 1000
                 state["flush_ms"] = flush_ms
-                state["done"] = True
                 print(f"[timing] unclean flush_ms={flush_ms:.0f} reason={reason}", flush=True)
+                if kill_early:
+                    if not _kill_and_verify_saved(
+                        proc, profile, urls, first, reason, deltas, stop_event, kill_lock, state, nav_ready_at,
+                    ):
+                        return
+                state["done"] = True
                 return
             if now - nav_ready_at >= timeout:
                 state["fixture_snapshot"] = (
@@ -310,7 +375,7 @@ def _poll_session_flush(
         state["error"] = exc
 
 
-def _finish_save_session(proc, profile, urls, first, state, poller, until):
+def _finish_save_session(proc, profile, urls, first, state, poller, until, *, kill_lock=None):
     t_join = time.monotonic()
     poller.join()
     join_wait_ms = (time.monotonic() - t_join) * 1000
@@ -323,6 +388,8 @@ def _finish_save_session(proc, profile, urls, first, state, poller, until):
         raise state["error"]
     if not state.get("done"):
         raise RuntimeError("Recovery flush waiter exited without completing")
+    if state.get("killed"):
+        return
     until("initial renderer and GPU", lambda: roles(proc.pid), proc)
     no_dumps(profile)
     old = psutil.Process(proc.pid).children(recursive=True)
@@ -335,32 +402,46 @@ def _finish_save_session(proc, profile, urls, first, state, poller, until):
         f"reason={reason}",
         flush=True,
     )
-    proc.kill()
-    if proc.wait(timeout=12) == 0:
-        raise RuntimeError("Expected abrupt exit")
-    _, alive = psutil.wait_procs(old, timeout=10)
-    if alive:
-        raise RuntimeError(f"Previous browser still has live helper PIDs: {[p.pid for p in alive]}")
+    lock_ctx = kill_lock if kill_lock is not None else nullcontext()
+    with lock_ctx:
+        proc.kill()
+        if proc.wait(timeout=12) == 0:
+            raise RuntimeError("Expected abrupt exit")
+        _, alive = psutil.wait_procs(old, timeout=10)
+        if alive:
+            raise RuntimeError(f"Previous browser still has live helper PIDs: {[p.pid for p in alive]}")
+        state["killed"] = True
 
 
 def save_session(exe, profile, lib, server, until):
     launch_ctx, proc, urls, first, nav_ready_at = _start_save_session(exe, profile, lib, server, until)
     stop_event = threading.Event()
-    state = {"done": False, "error": None, "last_status": ("not evaluated", {}), "flush_ms": None}
+    kill_lock = threading.Lock()
+    state = {
+        "done": False,
+        "killed": False,
+        "error": None,
+        "last_status": ("not evaluated", {}),
+        "flush_ms": None,
+        "killed_at_ms": None,
+    }
     poller = threading.Thread(
         target=_poll_session_flush,
         args=(proc, profile, urls, first, server, nav_ready_at, stop_event, state),
+        kwargs={"kill_lock": kill_lock, "kill_early": True},
         daemon=True,
     )
     poller.start()
     try:
-        _finish_save_session(proc, profile, urls, first, state, poller, until)
+        _finish_save_session(proc, profile, urls, first, state, poller, until, kill_lock=kill_lock)
     except BaseException:
         stop_event.set()
-        poller.join(timeout=5)
-        launch_ctx.__exit__(*sys.exc_info())
+        poller.join(timeout=15)
+        with kill_lock:
+            launch_ctx.__exit__(*sys.exc_info())
         raise
-    launch_ctx.__exit__(None, None, None)
+    with kill_lock:
+        launch_ctx.__exit__(None, None, None)
 
 
 def recovery_failure(profile, server, before, buttons, windows):
@@ -476,10 +557,19 @@ def recovery_session(exe, lib, until):
                     exe, profile, lib, server, until
                 )
                 stop_event = threading.Event()
-                state = {"done": False, "error": None, "last_status": ("not evaluated", {}), "flush_ms": None}
+                kill_lock = threading.Lock()
+                state = {
+                    "done": False,
+                    "killed": False,
+                    "error": None,
+                    "last_status": ("not evaluated", {}),
+                    "flush_ms": None,
+                    "killed_at_ms": None,
+                }
                 poller = threading.Thread(
                     target=_poll_session_flush,
                     args=(proc, profile, urls, first, server, nav_ready_at, stop_event, state),
+                    kwargs={"kill_lock": kill_lock, "kill_early": True},
                     daemon=True,
                 )
                 poller.start()
@@ -488,16 +578,17 @@ def recovery_session(exe, lib, until):
 
                 def close_first(exc_type=None, exc=None, tb=None):
                     nonlocal first_closed
-                    if first_closed:
-                        return
-                    first_closed = True
-                    launch_ctx.__exit__(exc_type, exc, tb)
+                    with kill_lock:
+                        if first_closed:
+                            return
+                        first_closed = True
+                        launch_ctx.__exit__(exc_type, exc, tb)
 
                 def finish():
                     nonlocal finished
                     if finished:
                         return
-                    _finish_save_session(proc, profile, urls, first, state, poller, until)
+                    _finish_save_session(proc, profile, urls, first, state, poller, until, kill_lock=kill_lock)
                     close_first(None, None, None)
                     t_restart = time.monotonic()
                     native_restart(exe, profile, lib, server, until)
@@ -512,13 +603,13 @@ def recovery_session(exe, lib, until):
                     yield finish
                 except BaseException as exc:
                     stop_event.set()
-                    poller.join(timeout=5)
+                    poller.join(timeout=15)
                     close_first(type(exc), exc, exc.__traceback__)
                     raise
                 else:
                     if not finished:
                         stop_event.set()
-                        poller.join(timeout=5)
+                        poller.join(timeout=15)
                         close_first(RuntimeError, RuntimeError("recovery_session exited before finish()"), None)
         finally:
             server.shutdown()

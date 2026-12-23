@@ -75,6 +75,7 @@ async function fetchWith404Retry(url) {
 }
 
 async function downloadAndVerify(url, dstPath, expectedSha) {
+  const t0 = performance.now();
   const res = await fetchWith404Retry(url);
   const hash = crypto.createHash("sha256");
   const out = fs.createWriteStream(dstPath);
@@ -90,9 +91,11 @@ async function downloadAndVerify(url, dstPath, expectedSha) {
   if (actualSha !== expectedSha) {
     throw new Error(`SHA-256 mismatch: expected ${expectedSha}, got ${actualSha}`);
   }
+  return Math.round(performance.now() - t0);
 }
 
 async function downloadAndUnpackTarGz(url, expectedSha, extractDir) {
+  const t0 = performance.now();
   const res = await fetchWith404Retry(url);
   const hash = crypto.createHash("sha256");
   const readable = Readable.fromWeb(res.body);
@@ -119,6 +122,7 @@ async function downloadAndUnpackTarGz(url, expectedSha, extractDir) {
     if (actualSha !== expectedSha) {
       throw new Error(`SHA-256 mismatch: expected ${expectedSha}, got ${actualSha}`);
     }
+    return Math.round(performance.now() - t0);
   } catch (err) {
     readable.destroy();
     if (tar.exitCode === null && tar.signalCode === null) {
@@ -131,6 +135,7 @@ async function downloadAndUnpackTarGz(url, expectedSha, extractDir) {
 }
 
 function unpackArchive(archivePath, ext, extractDir) {
+  const t0 = performance.now();
   if (ext === ".zip") {
     if (process.platform === "win32") {
       // Git Bash puts GNU tar before System32; GNU tar treats "D:\..." as a remote host and cannot unzip .zip.
@@ -146,9 +151,11 @@ function unpackArchive(archivePath, ext, extractDir) {
   } else {
     execFileSync("tar", ["--zstd", "-xf", archivePath, "-C", extractDir], { stdio: "inherit" });
   }
+  return Math.round(performance.now() - t0);
 }
 
 function swapIntoCache(extractDir, cacheDir) {
+  const t0 = performance.now();
   const oldDir = `${cacheDir}.old-${process.pid}`;
   if (fs.existsSync(cacheDir)) {
     fs.renameSync(cacheDir, oldDir);
@@ -162,7 +169,10 @@ function swapIntoCache(extractDir, cacheDir) {
     throw err;
   }
   fs.rmSync(oldDir, { recursive: true, force: true });
+  const swapMs = Math.round(performance.now() - t0);
+  let icaclsMs = 0;
   if (process.platform === "win32") {
+    const tIcacls = performance.now();
     try {
       execFileSync(
         "icacls",
@@ -172,7 +182,9 @@ function swapIntoCache(extractDir, cacheDir) {
     } catch {
       console.warn("Warning: failed to grant AppContainer RX ACL on Windows host cache.");
     }
+    icaclsMs = Math.round(performance.now() - tIcacls);
   }
+  return { swapMs, icaclsMs };
 }
 
 function archiveExtForUrl(url) {
@@ -345,7 +357,7 @@ function ensureReleaseTool() {
 
 async function tryIncrementalDeltaSync(stageDir, extractDir) {
   if (skipDelta || !Array.isArray(entry.deltas) || entry.deltas.length === 0) {
-    return false;
+    return null;
   }
   for (const d of entry.deltas) {
     if (!d?.fromEngineVersion || !d?.url || !d?.sha256) continue;
@@ -356,7 +368,7 @@ async function tryIncrementalDeltaSync(stageDir, extractDir) {
     const toolBin = ensureReleaseTool();
     if (!toolBin) {
       console.log("Skipping incremental engine delta (pionc unavailable); falling back to full download.");
-      return false;
+      return null;
     }
 
     if (entry.treeSha256 && d.toTreeSha256 && d.toTreeSha256 !== entry.treeSha256) {
@@ -373,14 +385,15 @@ async function tryIncrementalDeltaSync(stageDir, extractDir) {
       `Applying incremental engine delta ${d.fromEngineVersion} -> ${manifest.engineVersion}${sizeNote} from ${deltaUrl} ...`,
     );
     try {
-      await downloadAndVerify(deltaUrl, deltaPath, d.sha256);
+      const downloadMs = await downloadAndVerify(deltaUrl, deltaPath, d.sha256);
+      const tUnpack = performance.now();
       const applyArgs = ["apply-delta", "--old-dir", baseDir, "--delta", deltaPath, "--out-dir", extractDir];
       const expectedTree = entry.treeSha256 || d.toTreeSha256 || "";
       if (expectedTree) {
         applyArgs.push("--expected-tree-sha256", expectedTree);
       }
       execFileSync(toolBin, applyArgs, { stdio: "inherit" });
-      return true;
+      return { mode: "delta", downloadMs, unpackMs: Math.round(performance.now() - tUnpack) };
     } catch (err) {
       console.warn(
         `Incremental engine delta from ${d.fromEngineVersion} failed (${err instanceof Error ? err.message : String(err)}); falling back to full download.`,
@@ -389,9 +402,10 @@ async function tryIncrementalDeltaSync(stageDir, extractDir) {
       fs.mkdirSync(extractDir, { recursive: true });
     }
   }
-  return false;
+  return null;
 }
 
+const syncStart = performance.now();
 fs.mkdirSync(engineRoot, { recursive: true });
 const stageDir = fs.mkdtempSync(path.join(engineRoot, `.stage-${platformKey}-`));
 const archiveUrl = resolveArtifactUrl(entry.url, manifest.r2BaseUrl);
@@ -401,14 +415,17 @@ const extractDir = path.join(stageDir, "unpacked");
 fs.mkdirSync(extractDir, { recursive: true });
 
 try {
-  const syncedByDelta = await tryIncrementalDeltaSync(stageDir, extractDir);
+  let timing = await tryIncrementalDeltaSync(stageDir, extractDir);
+  const syncedByDelta = timing !== null;
   if (!syncedByDelta) {
     console.log(`Downloading ${archiveUrl} ...`);
     if (ext === ".tar.gz" && process.platform !== "win32") {
-      await downloadAndUnpackTarGz(archiveUrl, entry.sha256, extractDir);
+      const streamMs = await downloadAndUnpackTarGz(archiveUrl, entry.sha256, extractDir);
+      timing = { mode: "stream", downloadUnpackMs: streamMs };
     } else {
-      await downloadAndVerify(archiveUrl, archivePath, entry.sha256);
-      unpackArchive(archivePath, ext, extractDir);
+      const downloadMs = await downloadAndVerify(archiveUrl, archivePath, entry.sha256);
+      const unpackMs = unpackArchive(archivePath, ext, extractDir);
+      timing = { mode: "full", downloadMs, unpackMs };
     }
   }
 
@@ -417,7 +434,15 @@ try {
     fs.writeFileSync(path.join(extractDir, ".tree-sha256"), `${entry.treeSha256}\n`);
   }
 
-  swapIntoCache(extractDir, cacheDir);
+  const { swapMs, icaclsMs } = swapIntoCache(extractDir, cacheDir);
+  const totalMs = Math.round(performance.now() - syncStart);
+  const transferTiming =
+    timing.mode === "stream"
+      ? `download_unpack_ms=${timing.downloadUnpackMs}`
+      : `download_ms=${timing.downloadMs} unpack_ms=${timing.unpackMs}`;
+  console.log(
+    `[timing] sync-engine platform=${platformKey} mode=${timing.mode} ${transferTiming} swap_ms=${swapMs} icacls_ms=${icaclsMs} total_ms=${totalMs}`,
+  );
   console.log(
     `Synced Zan host ${manifest.engineVersion} (${platformKey}) via ${syncedByDelta ? "incremental delta" : "full archive"} to ${cacheDir}`,
   );

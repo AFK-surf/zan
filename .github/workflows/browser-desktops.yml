@@ -122,9 +122,88 @@ jobs:
             Write-Host "Defender rtp=$rtp; $ex; configured in $($sw.ElapsedMilliseconds) ms (set=$setVia status=$statVia)"
           }
 
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
+      - name: Checkout repository
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ZAN_CO_EVENT: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          ws="$GITHUB_WORKSPACE"
+          sha="$(printf '%s' "$GITHUB_SHA" | tr 'A-F' 'a-f')"
+          ref="${GITHUB_REF:-}"
+          event="${ZAN_CO_EVENT:-}"
+          url="https://github.com/${GITHUB_REPOSITORY}.git"
+          now_ms() { perl -MTime::HiRes=time -e 'printf "%d\n", time()*1000' 2>/dev/null || echo $(( $(date +%s) * 1000 )); }
+          if [[ ! "$sha" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Invalid GITHUB_SHA: $sha" >&2
+            exit 1
+          fi
+          auth="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')"
+          unset GH_TOKEN
+          t0="$(now_ms)"
+          git init -q "$ws"
+          git -C "$ws" config --local gc.auto 0
+          if git -C "$ws" remote | grep -qx origin; then
+            git -C "$ws" remote set-url origin "$url"
+          else
+            git -C "$ws" remote add origin "$url"
+          fi
+          t_fetch="$(now_ms)"
+          targets=()
+          # On pull_request and merge_group, GITHUB_SHA is usually a synthetic merge commit; fetch $ref first.
+          case "$event" in
+            pull_request|merge_group)
+              [ -z "$ref" ] || targets+=("+${ref}:refs/remotes/origin/ci-head")
+              targets+=("$sha")
+              ;;
+            *)
+              targets+=("$sha")
+              [ -z "$ref" ] || targets+=("+${ref}:refs/remotes/origin/ci-head")
+              ;;
+          esac
+          fetched=""
+          last_err=""
+          for attempt in 1 2 3; do
+            for tgt in "${targets[@]}"; do
+              if GIT_CONFIG_COUNT=1 \
+                 GIT_CONFIG_KEY_0="http.https://github.com/.extraheader" \
+                 GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${auth}" \
+                 GIT_TERMINAL_PROMPT=0 \
+                 GCM_INTERACTIVE=never \
+                 git -c protocol.version=2 -C "$ws" fetch --no-tags --no-recurse-submodules --depth=1 origin "$tgt"; then
+                cand="$(git -C "$ws" rev-parse FETCH_HEAD | tr 'A-F' 'a-f')"
+                if [ "$cand" = "$sha" ]; then
+                  fetched="$cand"
+                  break
+                fi
+                last_err="FETCH_HEAD $cand != GITHUB_SHA $sha ($tgt)"
+              else
+                last_err="git fetch $tgt failed ($?)"
+              fi
+            done
+            if [ "$fetched" = "$sha" ]; then
+              break
+            fi
+            if [ "$attempt" -lt 3 ]; then
+              echo "checkout retry ${attempt}/3 after: $last_err"
+              sleep 2
+            fi
+          done
+          unset auth
+          if [ "$fetched" != "$sha" ]; then
+            echo "::error::Checkout failed after 3 attempts: $last_err" >&2
+            exit 1
+          fi
+          t_co="$(now_ms)"
+          git -C "$ws" checkout --force FETCH_HEAD
+          head="$(git -C "$ws" rev-parse HEAD | tr 'A-F' 'a-f')"
+          if [ "$head" != "$sha" ]; then
+            echo "::error::Checkout HEAD $head != GITHUB_SHA $sha" >&2
+            exit 1
+          fi
+          t_end="$(now_ms)"
+          echo "[timing] checkout init=$((t_fetch - t0))ms fetch=$((t_co - t_fetch))ms co=$((t_end - t_co))ms total=$((t_end - t0))ms head=$head"
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'

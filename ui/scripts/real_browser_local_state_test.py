@@ -922,33 +922,129 @@ class RecoveryOverlapAndMacAxTest(unittest.TestCase):
         return fake_start, fake_scratch, fake_flush_status, exit_args, poll_count
 
     def test_recovery_session_overlaps_flush_and_cleans_up(self):
+        import io
         import threading
         events = []
         gate = threading.Event()
+        killed = threading.Event()
         fake_start, fake_scratch, fake_flush_status, exit_args, _ = self._fake_recovery_env(
             events, ready_on_poll=1, wait_for_gate=gate
         )
+        orig_start = fake_start
+
+        def tracking_start(exe, profile, lib, server, until):
+            ctx, proc, urls, first, nav_ready_at = orig_start(exe, profile, lib, server, until)
+            orig_kill = proc.kill
+
+            def kill_and_signal():
+                orig_kill()
+                killed.set()
+
+            proc.kill = kill_and_signal
+            return ctx, proc, urls, first, nav_ready_at
+
         fake_psutil = mock.MagicMock()
         fake_psutil.Process.return_value.children.return_value = []
         fake_psutil.wait_procs.return_value = ([], [])
-        with mock.patch.object(session_recovery, "_start_save_session", fake_start), \
+        buf = io.StringIO()
+        with mock.patch.object(session_recovery, "_start_save_session", tracking_start), \
                 mock.patch.object(session_recovery, "scratch", fake_scratch), \
                 mock.patch.object(session_recovery, "fixture_state", lambda *a: ("Crashed", {}, {"Session_1": 300})), \
                 mock.patch.object(session_recovery, "session_flush_status", fake_flush_status), \
                 mock.patch.object(session_recovery, "roles", lambda pid: {"--type=gpu-process": {1}, "--type=renderer": {2}}), \
                 mock.patch.object(session_recovery, "no_dumps", lambda p: events.append("no_dumps")), \
                 mock.patch.object(session_recovery, "psutil", fake_psutil), \
-                mock.patch.object(session_recovery, "native_restart", lambda *a: events.append("native_restart")):
+                mock.patch.object(session_recovery, "native_restart", lambda *a: events.append("native_restart")), \
+                mock.patch.object(sys, "stdout", buf):
             with session_recovery.recovery_session("zan", None, lambda label, fn, *a: fn()) as finish:
                 events.append("caller_launch1")
                 gate.set()
+                self.assertTrue(killed.wait(timeout=5), "poller must kill unclean browser right after flush")
+                events.append("caller_after_early_kill")
                 finish()
+        out = buf.getvalue()
+        self.assertIn("[timing] unclean killed_at_ms=", out)
+        self.assertIn("post_flush_kill_ms=", out)
+        self.assertEqual(events.count("kill"), 1)
         self.assertEqual(exit_args[0][0], None)
         self.assertLess(events.index("phase1_done"), events.index("caller_launch1"))
         self.assertLess(events.index("flush_ready"), events.index("kill"))
-        self.assertLess(events.index("kill"), events.index(("launch_exit", None)))
+        self.assertLess(events.index("kill"), events.index("caller_after_early_kill"))
+        self.assertLess(events.index("caller_after_early_kill"), events.index(("launch_exit", None)))
         self.assertLess(events.index(("launch_exit", None)), events.index("native_restart"))
         self.assertEqual(events[-1], "scratch_exit")
+
+    def test_poller_respects_stop_event_before_early_kill(self):
+        import threading
+        import time
+        events = []
+        stop_event = threading.Event()
+        state = {"done": False, "killed": False, "error": None, "last_status": ("not evaluated", {}), "flush_ms": None}
+        proc = mock.MagicMock()
+        proc.pid = 4242
+        proc.poll.return_value = None
+        proc.kill.side_effect = lambda: events.append("kill")
+        server = mock.MagicMock()
+        server.lock = threading.Lock()
+        server.hits = {"/first": 1, "/second": 1}
+
+        def stop_during_flush(*a, **k):
+            stop_event.set()
+            return True, "ok", {"Session_1": 200}
+
+        with mock.patch.object(session_recovery, "fixture_state", lambda *a: ("Crashed", {}, {"Session_1": 300})), \
+                mock.patch.object(session_recovery, "session_flush_status", stop_during_flush), \
+                mock.patch.object(session_recovery, "roles", lambda pid: {"--type=gpu-process": {1}, "--type=renderer": {2}}), \
+                mock.patch.object(session_recovery, "no_dumps", lambda p: events.append("no_dumps")):
+            session_recovery._poll_session_flush(
+                proc, Path("/tmp/unused"), ["http://127.0.0.1:1/first", "http://127.0.0.1:1/second"],
+                {"encrypted": {"Session_1": 100}}, server, time.monotonic(), stop_event, state,
+                kill_lock=threading.Lock(), kill_early=True,
+            )
+        self.assertEqual(events, [])
+        self.assertFalse(state["killed"])
+        self.assertFalse(state["done"])
+        self.assertIsNone(state["error"])
+
+    def test_save_session_early_kill_runs_once(self):
+        events = []
+        fake_start, fake_scratch, fake_flush_status, exit_args, _ = self._fake_recovery_env(
+            events, ready_on_poll=1
+        )
+        fake_psutil = mock.MagicMock()
+        fake_psutil.Process.return_value.children.return_value = []
+        fake_psutil.wait_procs.return_value = ([], [])
+        with mock.patch.object(session_recovery, "_start_save_session", fake_start), \
+                mock.patch.object(session_recovery, "fixture_state", lambda *a: ("Crashed", {}, {"Session_1": 300})), \
+                mock.patch.object(session_recovery, "session_flush_status", fake_flush_status), \
+                mock.patch.object(session_recovery, "roles", lambda pid: {"--type=gpu-process": {1}, "--type=renderer": {2}}), \
+                mock.patch.object(session_recovery, "no_dumps", lambda p: events.append("no_dumps")), \
+                mock.patch.object(session_recovery, "psutil", fake_psutil):
+            session_recovery.save_session("zan", Path("/tmp/unused"), None, mock.MagicMock(lock=mock.MagicMock(), hits={"/first": 1, "/second": 1}), lambda *a: None)
+        self.assertEqual(events.count("kill"), 1)
+        self.assertEqual(exit_args[0][0], None)
+
+    def test_finish_save_session_fallback_kills_when_not_killed_early(self):
+        import threading
+        events = []
+        proc = mock.MagicMock()
+        proc.pid = 4242
+        proc.kill.side_effect = lambda: events.append("kill")
+        proc.wait.return_value = -9
+        poller = threading.Thread(target=lambda: None)
+        poller.start()
+        state = {"done": True, "killed": False, "error": None, "last_status": ("ok", {"Session_1": 200})}
+        fake_psutil = mock.MagicMock()
+        fake_psutil.Process.return_value.children.return_value = []
+        fake_psutil.wait_procs.return_value = ([], [])
+        with mock.patch.object(session_recovery, "fixture_state", lambda *a: ("Crashed", {}, {"Session_1": 300})), \
+                mock.patch.object(session_recovery, "no_dumps", lambda p: events.append("no_dumps")), \
+                mock.patch.object(session_recovery, "psutil", fake_psutil):
+            session_recovery._finish_save_session(
+                proc, Path("/tmp/unused"), [], {"encrypted": {}}, state, poller, lambda label, fn, *a: fn()
+            )
+        self.assertEqual(events.count("kill"), 1)
+        self.assertTrue(state["killed"])
 
     def test_recovery_session_caller_exception_stops_poller_and_closes_launch(self):
         events = []

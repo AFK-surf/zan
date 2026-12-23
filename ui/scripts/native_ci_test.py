@@ -1672,7 +1672,8 @@ class NativeCI(unittest.TestCase):
             self.assertTrue(block, f"missing job {job_id} in {wf_name}")
             self.assertIn("(sudo mdutil -a -i off >/dev/null 2>&1 || true) </dev/null >/dev/null 2>&1 &\n", block, f"{wf_name}:{job_id}")
             self.assertIn('touch "$RUNNER_TEMP/.metadata_never_index" 2>/dev/null || true', block, f"{wf_name}:{job_id}")
-            self.assertLess(block.index("mdutil -a -i off"), block.index("actions/checkout@v4"), f"{wf_name}:{job_id}")
+            co_marker = "Checkout repository" if (wf_name, job_id) == ("browser-desktops.yml", "desktop") else "actions/checkout@v4"
+            self.assertLess(block.index("mdutil -a -i off"), block.index(co_marker), f"{wf_name}:{job_id}")
 
         # Build/unit-test Windows CI jobs disable Defender RTP with a bounded wait; real installer jobs keep runner default.
         win_jobs = (
@@ -1686,9 +1687,20 @@ class NativeCI(unittest.TestCase):
             self.assertIn("Set-MpPreference -DisableRealtimeMonitoring $true", block, f"{wf_name}:{job_id}")
             self.assertIn("Add-MpPreference -ExclusionPath $paths", block, f"{wf_name}:{job_id}")
             self.assertIn("WaitOne(12000)", block, f"{wf_name}:{job_id}")
-            self.assertLess(block.index("DisableRealtimeMonitoring"), block.index("actions/checkout@v4"), f"{wf_name}:{job_id}")
+            co_marker = "Checkout repository" if (wf_name, job_id) == ("browser-desktops.yml", "desktop") else "actions/checkout@v4"
+            self.assertLess(block.index("DisableRealtimeMonitoring"), block.index(co_marker), f"{wf_name}:{job_id}")
 
         desktop_block = self._extract_job_block((workflows / "browser-desktops.yml").read_text(encoding="utf-8"), "desktop")
+        self.assertNotIn("actions/checkout@v4", desktop_block)
+        for guard in (
+            "GIT_CONFIG_COUNT=1",
+            'GIT_CONFIG_KEY_0="http.https://github.com/.extraheader"',
+            "GIT_TERMINAL_PROMPT=0",
+            "unset GH_TOKEN",
+            "unset auth",
+            "git -C \"$ws\" checkout --force FETCH_HEAD",
+        ):
+            self.assertIn(guard, desktop_block)
         self.assertIn("if: runner.os == 'Windows' && inputs.version == ''", desktop_block)
         first_step = desktop_block.split("steps:\n", 1)[1].split("\n      - ", 1)[0]
         self.assertIn("JOB_START_EPOCH=", first_step)
