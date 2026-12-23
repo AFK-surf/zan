@@ -4,7 +4,8 @@
 //   with a 44 DIP Expand header on macOS and an 80 DIP Expand + `...` Zan Menu header on Windows,
 //   clears the window drag strip, invokes `toggleSidebar` on Expand, supports `Alt+F`/`F10` + `Escape`,
 //   and transitions cleanly across `pinned` <-> `rail` <-> `floating` without leaking panels or fields.
-// - Settings keeps Sidebar Style / Sidebar Position hidden until real-window PDR-008 go/no-go passes.
+// - Settings exposes "Keep Tab Icons When Collapsed" (default off) only under Top Address Toolbar when
+//   hostCaps.collapsedIconRailV1 is true, while Sidebar Style / Sidebar Position remain hidden.
 
 import "lg"
 import "shell_ui"
@@ -190,7 +191,7 @@ test "PDR-008 Model Y transitions: pinned -> rail -> floating -> pinned -> rail 
   })
 }
 
-test "Settings: Sidebar Style and Sidebar Position stay hidden until PDR-008 real-window gate passes" {
+test "Settings: Sidebar Style and Sidebar Position stay hidden and default Arc hides Keep Tab Icons When Collapsed" {
   with_zan_test_globals(fn() {
     for dark in [false, true] {
       let calls : Array[String] = []
@@ -206,6 +207,7 @@ test "Settings: Sidebar Style and Sidebar Position stay hidden until PDR-008 rea
       debug_assert(t.find("Sidebar Position") is None, "Sidebar Position row is hidden")
       debug_assert(t.query(view::Role::Button, label="Sidebar Position: Left") is None, "Left button is hidden")
       debug_assert(t.query(view::Role::Button, label="Sidebar Position: Right") is None, "Right button is hidden")
+      debug_assert(t.find("Keep Tab Icons When Collapsed") is None, "Keep Tab Icons When Collapsed is hidden while Top Address Toolbar is off")
       debug_assert(t.find("Top Address Toolbar") is Some(_), "Top Address Toolbar remains visible")
       debug_assert(t.find("Expand Sidebar on Hover") is Some(_), "Expand Sidebar on Hover remains visible")
       let tag = if dark { "settings-no-collapsed-dark" } else { "settings-no-collapsed-light" }
@@ -218,6 +220,99 @@ test "Settings: Sidebar Style and Sidebar Position stay hidden until PDR-008 rea
     }
     for word in ["collapsed", "sidebar style", "sidebar position", "icon rail", "expanded", "left", "position"] {
       debug_assert(!shell_ui::shell_settings_matches_filter(word, ov_kw_chrome), "\"\{word}\" must not match Sidebar & Toolbar")
+    }
+  })
+}
+
+test "Settings: Keep Tab Icons When Collapsed appears only with hostCaps.collapsedIconRailV1 and Top Address Toolbar on (Light+Dark)" {
+  with_zan_test_globals(fn() {
+    for dark in [false, true] {
+      let calls : Array[String] = []
+      let (t, store) = rows_open(if dark { 4316 } else { 4315 }, "all", calls=calls)
+      if dark {
+        lg::set_dark(Some(true))
+        t.draw()
+      }
+      let base = look_snapshot(dark, "up-to-date", "all")
+
+      // 1. Capable host but Top Address Toolbar off -> row hidden and rail keywords do not match.
+      let snap_off = base.replace(
+        "\"topToolbarVisible\":false",
+        "\"topToolbarVisible\":false,\"collapsedIconRailPref\":false,\"hostCaps\":{\"collapsedIconRailV1\":true}",
+      )
+      store.apply_snapshot(parse_snapshot_json(snap_off))
+      t.run_for(300.0)
+      t.draw()
+      debug_assert(store.collapsed_icon_rail_capable.get(), "capability flag tracked")
+      debug_assert(t.find("Keep Tab Icons When Collapsed") is None, "hidden when Top Address Toolbar is off")
+      debug_assert(!ov_chrome_matches(store, "keep tab icons") && !ov_chrome_matches(store, "icon rail"), "hidden row not searchable while toolbar off")
+
+      // 2. Top Address Toolbar on but older host without capability -> row stays hidden.
+      let snap_old_host = base.replace(
+        "\"topToolbarVisible\":false",
+        "\"topToolbarVisible\":true,\"collapsedIconRailPref\":false,\"hostCaps\":{\"collapsedIconRailV1\":false}",
+      )
+      store.apply_snapshot(parse_snapshot_json(snap_old_host))
+      t.run_for(300.0)
+      t.draw()
+      debug_assert(!store.collapsed_icon_rail_capable.get(), "older host capability is false")
+      debug_assert(t.find("Keep Tab Icons When Collapsed") is None, "hidden when host lacks collapsedIconRailV1")
+
+      // 3. Capable host + Top Address Toolbar on + pref off -> row appears, defaults Off, click enables.
+      let snap_ready_off = base.replace(
+        "\"topToolbarVisible\":false",
+        "\"topToolbarVisible\":true,\"collapsedIconRailPref\":false,\"hostCaps\":{\"collapsedIconRailV1\":true}",
+      )
+      store.apply_snapshot(parse_snapshot_json(snap_ready_off))
+      t.run_for(300.0)
+      t.draw()
+      debug_assert(t.find("Keep Tab Icons When Collapsed") is Some(_), "shown under Top Address Toolbar when capable")
+      debug_assert(t.query(view::Role::Switch, label="Keep Tab Icons When Collapsed: Off") is Some(_), "switch defaults Off")
+      debug_assert(t.find("Sidebar Style") is None && t.find("Sidebar Position") is None, "legacy style/position stay hidden")
+      for word in ["keep tab icons", "tab icons", "collapsed", "icon rail"] {
+        debug_assert(ov_chrome_matches(store, word), "\"\{word}\" finds Sidebar & Toolbar when rail toggle is visible")
+      }
+      for banned in ["sidebar style", "sidebar position", "left", "position", "expanded"] {
+        debug_assert(!ov_chrome_matches(store, banned), "banned \"\{banned}\" never matches Sidebar & Toolbar")
+      }
+      let tag_off = if dark { "settings-rail-toggle-off-dark" } else { "settings-rail-toggle-off-light" }
+      lg::assert_apple_ui(t, label=tag_off)
+      debug_assert(t.contrast_faults().length() == 0, "\{tag_off} contrast faults: \{t.contrast_faults().join(" | ")}")
+      calls.clear()
+      t.click(view::Role::Switch, label="Keep Tab Icons When Collapsed: Off")
+      debug_assert(calls.contains("setCollapsedIconRail:{\"enabled\":true}"), "enabling switch sends setCollapsedIconRail true: " + calls.join(" | "))
+
+      // 4. Host confirms pref on -> switch flips On, click disables.
+      let snap_ready_on = base.replace(
+        "\"topToolbarVisible\":false",
+        "\"topToolbarVisible\":true,\"collapsedIconRailPref\":true,\"hostCaps\":{\"collapsedIconRailV1\":true}",
+      )
+      store.apply_snapshot(parse_snapshot_json(snap_ready_on))
+      t.run_for(300.0)
+      t.draw()
+      debug_assert(t.query(view::Role::Switch, label="Keep Tab Icons When Collapsed: On") is Some(_), "switch reflects On state")
+      let tag_on = if dark { "settings-rail-toggle-on-dark" } else { "settings-rail-toggle-on-light" }
+      lg::assert_apple_ui(t, label=tag_on)
+      debug_assert(t.contrast_faults().length() == 0, "\{tag_on} contrast faults: \{t.contrast_faults().join(" | ")}")
+      calls.clear()
+      t.click(view::Role::Switch, label="Keep Tab Icons When Collapsed: On")
+      debug_assert(calls.contains("setCollapsedIconRail:{\"enabled\":false}"), "disabling switch sends setCollapsedIconRail false: " + calls.join(" | "))
+
+      // 5. Turning Top Address Toolbar back off hides the toggle while preserving saved pref.
+      let snap_toolbar_off_keep_pref = base.replace(
+        "\"topToolbarVisible\":false",
+        "\"topToolbarVisible\":false,\"collapsedIconRailPref\":true,\"hostCaps\":{\"collapsedIconRailV1\":true}",
+      )
+      store.apply_snapshot(parse_snapshot_json(snap_toolbar_off_keep_pref))
+      t.run_for(300.0)
+      t.draw()
+      debug_assert(store.collapsed_icon_rail_pref.get(), "saved collapsedIconRailPref is preserved")
+      debug_assert(t.find("Keep Tab Icons When Collapsed") is None, "hides again when Top Address Toolbar turns off")
+      debug_assert(!ov_chrome_matches(store, "keep tab icons"), "search stops matching once toggle hides")
+      t.dispose()
+      if dark {
+        lg::set_dark(None)
+      }
     }
   })
 }
