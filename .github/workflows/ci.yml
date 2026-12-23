@@ -2614,7 +2614,7 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: ${{ runner.temp }}/zan-upstream
-          key: zan-upstream-${{ hashFiles('engine/VERSION', 'engine-manifest.json', 'engine/patches/manifest.json') }}
+          key: zan-upstream-${{ hashFiles('engine/VERSION', 'engine-manifest.json', 'engine/patches/manifest.json', 'engine/scripts/verify-m159-headers.mjs') }}
           restore-keys: zan-upstream-
 
       - uses: actions/setup-node@v4

@@ -138,6 +138,37 @@ function saveCache(cacheFile, commit, verifiedSet) {
   fs.renameSync(tmp, cacheFile);
 }
 
+function formatFetchError(err) {
+  const msg = err?.message || String(err);
+  const cause = err?.cause?.code || err?.cause?.message;
+  if (cause && !msg.includes(cause)) return `${msg} (${cause})`;
+  return msg;
+}
+
+function checkMirrorHasCommit(commit, state, { fetchImpl, githubRawBase, timeoutMs }) {
+  if (!state.mirrorCommitCheckPromise) {
+    state.mirrorCommitCheckPromise = (async () => {
+      try {
+        const res = await fetchImpl(`${githubRawBase}/${commit}/DEPS`, {
+          method: "HEAD",
+          signal: AbortSignal.timeout(timeoutMs),
+        });
+        if (res.status === 200) return { ok: true, detail: "" };
+        return {
+          ok: false,
+          detail: `mirror missing commit ${commit.slice(0, 12)} (DEPS HTTP ${res.status})`,
+        };
+      } catch (err) {
+        return {
+          ok: false,
+          detail: `mirror DEPS ${formatFetchError(err)}`,
+        };
+      }
+    })();
+  }
+  return state.mirrorCommitCheckPromise;
+}
+
 async function probeRemoteHeader(header, commit, state, { fetchImpl, gitilesBase, githubRawBase, timeoutMs }) {
   let lastDetail = "";
   if (!state.gitilesRateLimited) {
@@ -151,11 +182,16 @@ async function probeRemoteHeader(header, commit, state, { fetchImpl, gitilesBase
       if (res.status === 429) state.gitilesRateLimited = true;
       lastDetail = `gitiles HTTP ${res.status}`;
     } catch (err) {
-      lastDetail = `gitiles ${err?.message || String(err)}`;
+      lastDetail = `gitiles ${formatFetchError(err)}`;
     }
   }
   if (!githubRawBase) return { status: "error", detail: lastDetail || "gitiles failed" };
+  const mirrorCommit = await checkMirrorHasCommit(commit, state, { fetchImpl, githubRawBase, timeoutMs });
+  if (!mirrorCommit.ok) {
+    return { status: "error", detail: `${lastDetail ? `${lastDetail}; ` : ""}${mirrorCommit.detail}` };
+  }
   for (let attempt = 0; attempt < 2; attempt++) {
+    if (attempt > 0 && state.aborted) break;
     try {
       const res = await fetchImpl(`${githubRawBase}/${commit}/${header}`, {
         method: "HEAD",
@@ -165,7 +201,7 @@ async function probeRemoteHeader(header, commit, state, { fetchImpl, gitilesBase
       if (res.status === 404) return { status: "missing" };
       lastDetail = `${lastDetail ? `${lastDetail}; ` : ""}mirror HTTP ${res.status}`;
     } catch (err) {
-      lastDetail = `${lastDetail ? `${lastDetail}; ` : ""}mirror ${err?.message || String(err)}`;
+      lastDetail = `${lastDetail ? `${lastDetail}; ` : ""}mirror ${formatFetchError(err)}`;
     }
   }
   return { status: "error", detail: lastDetail };
@@ -182,6 +218,7 @@ export async function verifyUpstreamHeaders({
   gitilesBase = (process.env.ZAN_GITILES_BASE || DEFAULT_GITILES).replace(/\/+$/, ""),
   githubRawBase = (process.env.ZAN_GITHUB_RAW_BASE ?? DEFAULT_GITHUB_RAW).replace(/\/+$/, ""),
   timeoutMs = 15000,
+  maxConsecutiveErrors = 8,
 } = {}) {
   const t0 = Date.now();
   const commit = resolveCommit(repoDir, explicitCommit);
@@ -211,21 +248,37 @@ export async function verifyUpstreamHeaders({
   const initialSize = verified.size;
   const headers = [...buckets.upstream.keys()].sort();
   const pending = headers.filter((h) => (verified.has(h) ? (cachedCount++, false) : true));
-  const state = { gitilesRateLimited: false };
+  const state = {
+    gitilesRateLimited: false,
+    mirrorCommitCheckPromise: null,
+    consecutiveErrors: 0,
+    aborted: false,
+  };
   let cursor = 0;
   await Promise.all(Array.from({ length: Math.max(1, Math.min(concurrency, pending.length || 1)) }, async () => {
-    while (cursor < pending.length) {
+    while (!state.aborted && cursor < pending.length) {
       const header = pending[cursor++];
       fetchedCount++;
       const res = await probeRemoteHeader(header, commit, state, { fetchImpl, gitilesBase, githubRawBase, timeoutMs });
-      if (res.status === "ok") verified.add(header);
-      else if (res.status === "missing") {
+      if (res.status === "ok") {
+        state.consecutiveErrors = 0;
+        verified.add(header);
+      } else if (res.status === "missing") {
+        state.consecutiveErrors = 0;
         for (const ref of buckets.upstream.get(header)) missing.push(`${ref} -> missing upstream header ${header} at ${commit}`);
       } else {
         for (const ref of buckets.upstream.get(header)) errors.push(`${ref} -> failed to verify upstream header ${header} at ${commit} (${res.detail})`);
+        if (maxConsecutiveErrors > 0) {
+          state.consecutiveErrors++;
+          if (state.consecutiveErrors >= maxConsecutiveErrors) state.aborted = true;
+        }
       }
     }
   }));
+
+  if (state.aborted && cursor < pending.length) {
+    errors.push(`aborted remaining ${pending.length - cursor} headers after consecutive transport errors`);
+  }
 
   if (useCache && verified.size > initialSize) saveCache(cacheFile, commit, verified);
   missing.sort();

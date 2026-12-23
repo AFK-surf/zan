@@ -258,10 +258,14 @@ test("supports --chromium-src local tree verification with zero network calls", 
   }
 });
 
-test("falls back to GitHub mirror on gitiles 429 rate limit", async () => {
+test("falls back to GitHub mirror on gitiles 429 rate limit and probes DEPS once", async () => {
   const repoDir = makeFixtureRepo({
     overlay: {
-      "chrome/browser/ui/zan/rate_limit.cc": '#include "base/logging.h"\n',
+      "chrome/browser/ui/zan/rate_limit.cc": [
+        '#include "base/logging.h"',
+        '#include "base/check.h"',
+        '#include "base/strings/string_util.h"',
+      ].join("\n"),
     },
   });
   try {
@@ -272,9 +276,127 @@ test("falls back to GitHub mirror on gitiles 429 rate limit", async () => {
       if (url.includes("raw.githubusercontent.com")) return { status: 200 };
       return { status: 500 };
     };
-    const res = await verifyUpstreamHeaders({ repoDir, useCache: false, fetchImpl });
+    const res = await verifyUpstreamHeaders({ repoDir, useCache: false, concurrency: 3, fetchImpl });
     assert.equal(res.ok, true);
-    assert.equal(calls.length, 2);
+    const depsCalls = calls.filter((u) => u.endsWith(`/${COMMIT}/DEPS`));
+    assert.equal(depsCalls.length, 1);
+  } finally {
+    fs.rmSync(repoDir, { recursive: true, force: true });
+  }
+});
+
+test("mirror DEPS 200 + header 404 reports authoritative missing", async () => {
+  const repoDir = makeFixtureRepo({
+    overlay: {
+      "chrome/browser/ui/zan/mirror_missing.cc": '#include "ui/gfx/native_widget_types.h"\n',
+    },
+  });
+  try {
+    const fetchImpl = async (url) => {
+      if (url.includes("chromium.googlesource.com")) return { status: 429 };
+      if (url.endsWith(`/${COMMIT}/DEPS`)) return { status: 200 };
+      return { status: 404 };
+    };
+    const res = await verifyUpstreamHeaders({ repoDir, useCache: false, fetchImpl });
+    assert.equal(res.ok, false);
+    assert.equal(res.errors.length, 0);
+    assert.deepEqual(res.missing, [
+      `engine/overlay/chrome/browser/ui/zan/mirror_missing.cc:1 -> missing upstream header ui/gfx/native_widget_types.h at ${COMMIT}`,
+    ]);
+  } finally {
+    fs.rmSync(repoDir, { recursive: true, force: true });
+  }
+});
+
+test("mirror DEPS 404 (lagging mirror) + header 404 reports error, never missing", async () => {
+  const repoDir = makeFixtureRepo({
+    overlay: {
+      "chrome/browser/ui/zan/mirror_lag.cc": '#include "ui/gfx/native_widget_types.h"\n',
+    },
+  });
+  try {
+    const calls = [];
+    const fetchImpl = async (url) => {
+      calls.push(url);
+      if (url.includes("chromium.googlesource.com")) return { status: 429 };
+      return { status: 404 };
+    };
+    const res = await verifyUpstreamHeaders({ repoDir, useCache: false, fetchImpl });
+    assert.equal(res.ok, false);
+    assert.equal(res.missing.length, 0);
+    assert.equal(res.errors.length, 1);
+    assert.match(res.errors[0], new RegExp(`mirror missing commit ${COMMIT.slice(0, 12)}`));
+    assert.equal(calls.filter((u) => u.endsWith(`/${COMMIT}/DEPS`)).length, 1);
+    assert.equal(calls.filter((u) => u.endsWith(`/${COMMIT}/ui/gfx/native_widget_types.h`)).length, 0);
+  } finally {
+    fs.rmSync(repoDir, { recursive: true, force: true });
+  }
+});
+
+test("gitiles 500 falls back to mirror: 200 passes and DEPS 200 + 404 reports missing", async () => {
+  const repoDir = makeFixtureRepo({
+    overlay: {
+      "chrome/browser/ui/zan/gitiles_500.cc": [
+        '#include "base/logging.h"',
+        '#include "ui/gfx/deleted_header.h"',
+      ].join("\n"),
+    },
+  });
+  try {
+    const fetchImpl = async (url) => {
+      if (url.includes("chromium.googlesource.com")) return { status: 500 };
+      if (url.endsWith(`/${COMMIT}/DEPS`)) return { status: 200 };
+      if (url.endsWith(`/${COMMIT}/base/logging.h`)) return { status: 200 };
+      if (url.endsWith(`/${COMMIT}/ui/gfx/deleted_header.h`)) return { status: 404 };
+      return { status: 500 };
+    };
+    const res = await verifyUpstreamHeaders({ repoDir, useCache: false, fetchImpl });
+    assert.equal(res.ok, false);
+    assert.equal(res.errors.length, 0);
+    assert.deepEqual(res.missing, [
+      `engine/overlay/chrome/browser/ui/zan/gitiles_500.cc:2 -> missing upstream header ui/gfx/deleted_header.h at ${COMMIT}`,
+    ]);
+
+    const okRepo = makeFixtureRepo({
+      overlay: { "chrome/browser/ui/zan/gitiles_500_ok.cc": '#include "base/logging.h"\n' },
+    });
+    try {
+      const okRes = await verifyUpstreamHeaders({ repoDir: okRepo, useCache: false, fetchImpl });
+      assert.equal(okRes.ok, true);
+      assert.equal(okRes.missing.length, 0);
+      assert.equal(okRes.errors.length, 0);
+    } finally {
+      fs.rmSync(okRepo, { recursive: true, force: true });
+    }
+  } finally {
+    fs.rmSync(repoDir, { recursive: true, force: true });
+  }
+});
+
+test("aborts remaining headers on consecutive transport errors and preserves err.cause", async () => {
+  const includes = Array.from({ length: 40 }, (_, i) => `#include "base/h_${String(i).padStart(2, "0")}.h"`).join("\n");
+  const repoDir = makeFixtureRepo({
+    overlay: { "chrome/browser/ui/zan/offline.cc": `${includes}\n` },
+  });
+  try {
+    let calls = 0;
+    const fetchImpl = async () => {
+      calls++;
+      const err = new TypeError("fetch failed", {
+        cause: Object.assign(new Error("getaddrinfo ENOTFOUND"), { code: "ENOTFOUND" }),
+      });
+      throw err;
+    };
+    const res = await verifyUpstreamHeaders({ repoDir, useCache: false, concurrency: 4, fetchImpl });
+    assert.equal(res.ok, false);
+    assert.equal(res.missing.length, 0);
+    assert.ok(res.fetchedCount < 20, `expected early abort, fetched ${res.fetchedCount} of 40`);
+    assert.ok(calls < 30, `expected far fewer fetch calls, got ${calls}`);
+    assert.ok(res.errors.some((e) => e.includes("ENOTFOUND")), `expected err.cause in errors: ${res.errors[0]}`);
+    assert.ok(
+      res.errors.some((e) => /aborted remaining \d+ headers after consecutive transport errors/.test(e)),
+      `expected abort summary in errors: ${res.errors.join("\n")}`,
+    );
   } finally {
     fs.rmSync(repoDir, { recursive: true, force: true });
   }
