@@ -47,8 +47,8 @@ inline constexpr double kWinLightPaperTranslucentAlpha = 0.35;
 inline constexpr uint32_t kDarkPaperTranslucentScrimArgb = 0x66000000u;
 
 // Neutral opaque backdrop base colors used when a translucent Acrylic surface
-// is forced opaque (e.g. ZanCompactTopbarView / ZanBarCardCutout floating over
-// web ContentsWebView without reflowing the page). Because the bar must stay
+// is forced opaque (e.g. ZanCompactTopbarView floating over web
+// ContentsWebView without reflowing the page). Because the bar must stay
 // strictly opaque (alpha == 1.0) and cannot pass through live desktop DWM
 // Acrylic directly, it lays down a neutral Win11 frosted base and composites
 // the same 35% light Paper tint / 40% dark scrim as the sidebar for a smooth
@@ -185,7 +185,7 @@ inline constexpr bool ShouldPaintPaperGrain(const FrameThemeSpec& spec) noexcept
 }
 
 // Opacity of the Windows light-mode Paper gradient tint overlaid on a
-// forced-opaque fallback surface (e.g. ZanCompactTopbarView / ZanBarCardCutout)
+// forced-opaque fallback surface (e.g. ZanCompactTopbarView)
 // converted from translucent Acrylic: matches ResolveTranslucentPaperOverlayAlpha
 // (0.35 on pure Paper, 0.35 * paper_alpha during Space<->Paper crossfades) so
 // the compact bar avoids 100%-saturated Paper tint and keeps Space<->Paper

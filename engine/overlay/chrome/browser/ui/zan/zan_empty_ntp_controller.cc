@@ -35,6 +35,7 @@
 #include "chrome/browser/ui/zan/zan_texture_embed_policy.h"
 #include "chrome/browser/ui/zan/zan_vsync_pump.h"
 #include "ui/gfx/geometry/rounded_corners_f.h"
+#include "ui/views/window/non_client_view.h"
 #endif
 
 namespace zan {
@@ -179,7 +180,8 @@ bool ZanEmptyNtpController::UnbindHost(bool host_is_deleting) {
 
 #if BUILDFLAG(IS_WIN)
 bool ZanEmptyNtpController::IsShowingLegacyHwnd() const {
-  return native_view_ && !texture_view_ && IsShowing();
+  return native_view_ && !texture_view_ &&
+         owner_ != ZanInvarLoader::RemoteIfLoaded() && IsShowing();
 }
 
 bool ZanEmptyNtpController::AttachTexture() {
@@ -265,22 +267,42 @@ void ZanEmptyNtpController::OnTextureFrameChanged() {
   }
 }
 
-void ZanEmptyNtpController::ObserveTopbar() {
-  auto* view = BrowserView::GetBrowserViewForNativeWindow(
-      host_->GetWidget()->GetNativeWindow());
-  if (view && view->browser()) {
-    const uint64_t token = RegisterCompactTopbarObserver(
-        view->browser(), &topbar_bottom_,
-        base::BindRepeating(
-            [](base::WeakPtr<ZanEmptyNtpController> self, int bottom) {
-              if (self) {
-                self->topbar_bottom_ = bottom;
-                self->SyncBounds();
-              }
-            },
-            weak_factory_.GetWeakPtr()));
-    topbar_observation_ = base::ScopedClosureRunner(
-        base::BindOnce(&UnregisterCompactTopbarObserver, token));
+void ZanEmptyNtpController::SyncLegacyHwndObstruction(bool active) {
+  BrowserView* bv =
+      (host_ && host_->GetWidget())
+          ? BrowserView::GetBrowserViewForNativeWindow(
+                host_->GetWidget()->GetNativeWindow())
+          : nullptr;
+  if (active) {
+    const BrowserWindowInterface* bwi = bv ? bv->browser() : nullptr;
+    const uintptr_t key = reinterpret_cast<uintptr_t>(bwi);
+    if (!key) {
+      return;
+    }
+    if (legacy_obstruction_browser_key_ &&
+        legacy_obstruction_browser_key_ != key) {
+      SetWinChildHwndTopObstruction(
+          reinterpret_cast<const BrowserWindowInterface*>(
+              legacy_obstruction_browser_key_),
+          this, false);
+    }
+    legacy_obstruction_browser_key_ = key;
+    SetWinChildHwndTopObstruction(bwi, this, true);
+  } else {
+    if (!legacy_obstruction_browser_key_) {
+      return;
+    }
+    SetWinChildHwndTopObstruction(
+        reinterpret_cast<const BrowserWindowInterface*>(
+            legacy_obstruction_browser_key_),
+        this, false);
+    legacy_obstruction_browser_key_ = 0;
+  }
+  if (bv) {
+    bv->InvalidateLayout();
+    if (views::Widget* w = bv->GetWidget(); w && w->non_client_view()) {
+      w->non_client_view()->InvalidateLayout();
+    }
   }
 }
 #endif
@@ -343,7 +365,7 @@ void ZanEmptyNtpController::SyncMount() {
       loader->HasTextureTextInputSupport(),
       texture_fallback_, can_mount);
   if (presentation == EmptyNtpPresentation::kTexture && AttachTexture()) {
-    ObserveTopbar();
+    SyncLegacyHwndObstruction(false);
     SyncBounds();
     SetEmptyNtpMountedForView(multi_contents_view_, true);
     if (mount_changed_) {
@@ -405,7 +427,7 @@ void ZanEmptyNtpController::SyncMount() {
     SetEmptyNtpMountedForView(multi_contents_view_, true);
   }
 #if BUILDFLAG(IS_WIN)
-  ObserveTopbar();
+  SyncLegacyHwndObstruction(owner_ != ZanInvarLoader::RemoteIfLoaded());
   // Either the snapshot or the first non-empty layout can arrive last.
   pending_initial_focus_ = host_->GetWidget()->IsActive();
   ZanWinVsyncPump::Get()->RegisterSurface(reinterpret_cast<uint64_t>(this),
@@ -436,8 +458,7 @@ bool ZanEmptyNtpController::Unmount(bool host_is_deleting) {
   reply_id_ = -1;
 #endif
 #if BUILDFLAG(IS_WIN)
-  topbar_observation_.RunAndReset();
-  topbar_bottom_ = 0;
+  SyncLegacyHwndObstruction(false);
   pending_initial_focus_ = false;
   preparing_reveal_ = false;
   const bool notify_shell =
@@ -513,20 +534,14 @@ void ZanEmptyNtpController::SyncBounds() {
 #if BUILDFLAG(IS_WIN)
   if (texture_view_ && host_) {
     const int radius = EmptyPageCardRadiusDip(host_.get());
-    const gfx::Rect bounds = host_->GetLocalBounds();
-    const int top = host_->ConvertRectToWidget(bounds).y();
-    const int inset = radius > 0 && topbar_bottom_ > 0
-                          ? std::clamp(topbar_bottom_ - top, 0, bounds.height())
-                          : 0;
+    const gfx::Rect local = host_->GetLocalBounds();
+    const gfx::Rect bounds(0, 0, local.width(), local.height());
     auto* clip = texture_view_->parent();
-    clip->SetBoundsRect(
-        gfx::Rect(0, inset, bounds.width(), bounds.height() - inset));
+    clip->SetBoundsRect(bounds);
     clip->layer()->SetRoundedCornerRadius(gfx::RoundedCornersF(radius));
     clip->layer()->SetIsFastRoundedCorner(radius > 0);
-    // Keep the texture's backing size and window origin fixed across reveals.
-    texture_view_->SetBoundsRect(
-        gfx::Rect(0, -inset, bounds.width(), bounds.height()));
-    clip->SetVisible(inset < bounds.height());
+    texture_view_->SetBoundsRect(bounds);
+    clip->SetVisible(!bounds.IsEmpty());
     return;
   }
 #endif
@@ -556,7 +571,7 @@ void ZanEmptyNtpController::SyncBounds() {
     return;
   }
   preparing_reveal_ = false;
-  SyncEmptyNtpBoundsPlatform(host_.get(), native, topbar_bottom_);
+  SyncEmptyNtpBoundsPlatform(host_.get(), native);
   if (mount && OwnsView() && owner_ == ZanInvarLoader::RemoteIfLoaded()) {
     views::Widget* widget = host_ ? host_->GetWidget() : nullptr;
     const int radius = (widget && widget->IsFullscreen())

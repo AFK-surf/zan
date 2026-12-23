@@ -41,6 +41,7 @@
 
 #if BUILDFLAG(IS_WIN)
 #include "chrome/browser/win/jumplist.h"
+#include "ui/views/window/non_client_view.h"
 #endif
 
 namespace zan {
@@ -318,6 +319,12 @@ void ZanWindowGroup::SetHostContentVisible(bool visible) {
   if (!bv) {
     return;
   }
+#if BUILDFLAG(IS_WIN)
+  bv->InvalidateLayout();
+  if (views::Widget* hw = bv->GetWidget(); hw && hw->non_client_view()) {
+    hw->non_client_view()->InvalidateLayout();
+  }
+#endif
   // Hide/show ALL visible ContentsWebViews (including both Split View panes),
   // leaving contents_container() visible and laid out for bounds tracking.
   if (!visible) {

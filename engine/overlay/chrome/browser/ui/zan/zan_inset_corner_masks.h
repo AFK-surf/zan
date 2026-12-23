@@ -31,7 +31,7 @@ class ZanCornerMaskView;
 // Space/theme colour change.
 //
 // Observe all three card surfaces so visibility changes also update the
-// shadow and bar cutout without waiting for layout.
+// shadow without waiting for layout.
 class ZanInsetCornerMasks : public views::ViewObserver {
  public:
   static constexpr size_t kCornerCount = 4;
@@ -80,9 +80,9 @@ class ZanInsetCornerMasks : public views::ViewObserver {
   void SetFrameTheme(std::optional<FrameThemeSpec> theme);
   void SchedulePaintIfTextured();
 
-  // Temporarily hides corner/shadow layers (including side shadow &
-  // bar cutout) during compositor-driven split drop preview without
-  // triggering layout or repaint.
+  // Temporarily hides corner/shadow layers (including side shadow)
+  // during compositor-driven split drop preview without triggering
+  // layout or repaint.
   void SetPreviewSuppressed(bool suppressed);
 
   // Clears raw child pointers before MultiContentsView destruction.
@@ -114,57 +114,6 @@ class ZanInsetCornerMasks : public views::ViewObserver {
 // `strip`, is left out of its layout, and shows only while the card is drawn
 // and touches the strip.
 views::View* AddCardSideShadow(views::View* strip);
-
-// Redraws the web card's top edge under a bar that slides over it, so the card
-// keeps its rounded corners and its shadow where it now meets the bar: two
-// corner tiles and the top shadow strip between them. They are children of the
-// bar, the tiles hanging below its bottom edge outside its bounds: they move
-// with the bar's layer transform, and the bar's bounds and hit-testing are
-// unchanged. Where the
-// card is, and whether it has corner tiles at all, is read from the card's own
-// top corner tiles.
-class ZanBarCardCutout : public views::ViewObserver {
- public:
-  static constexpr size_t kPieceCount = 3;
-  static constexpr size_t kCardTileCount = 2;
-
-  ZanBarCardCutout();
-  ZanBarCardCutout(const ZanBarCardCutout&) = delete;
-  ZanBarCardCutout& operator=(const ZanBarCardCutout&) = delete;
-  ~ZanBarCardCutout() override;
-
-  void AttachToBar(views::View* bar);
-
-  // Call after the bar's bounds or colour change. Card changes are observed.
-  void Sync(SkColor frame_color,
-            std::optional<FrameThemeSpec> theme = std::nullopt);
-
-  // views::ViewObserver:
-  void OnViewBoundsChanged(views::View* observed_view) override;
-  void OnViewLayerBoundsSet(views::View* observed_view) override;
-  void OnViewVisibilityChanged(views::View* observed_view,
-                               views::View* starting_view,
-                               bool visible) override;
-  void OnViewRemovedFromWidget(views::View* observed_view) override;
-  void OnViewIsDeleting(views::View* observed_view) override;
-
-  // The card's page was hidden or shown (empty window).
-  void OnCardContentChanged();
-
-  // Temporarily hides bar cutout layers during split drop preview.
-  void OnPreviewSuppressedChanged(bool suppressed);
-
- private:
-  void Watch(views::View* top_left, views::View* top_right);
-  void Place();
-
-  raw_ptr<views::View> bar_ = nullptr;
-  // Left tile, right tile, top strip.
-  std::array<raw_ptr<ZanCornerMaskView>, kPieceCount> pieces_{};
-  std::array<raw_ptr<views::View>, kCardTileCount> card_tiles_{};
-  SkColor color_ = SK_ColorTRANSPARENT;
-  std::optional<FrameThemeSpec> theme_;
-};
 
 }  // namespace zan
 

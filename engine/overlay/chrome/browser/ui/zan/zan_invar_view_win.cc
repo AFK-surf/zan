@@ -73,7 +73,6 @@ struct FlyoutRgnState {
   int bottom_radius_px = 0;
   bool is_rtl = false;
   bool coverage = false;
-  int clip_top_px = 0;
   int caption_width = 0;
   int caption_height = 0;
   bool operator==(const FlyoutRgnState&) const = default;
@@ -91,18 +90,15 @@ void SyncChildFlyoutRegion(HWND child,
                            int bottom_radius_px,
                            bool is_rtl,
                            bool coverage,
-                           int clip_top_px = 0,
                            int caption_width = 0,
                            int caption_height = 0) {
-  clip_top_px = std::clamp(clip_top_px, 0, px_h);
-  const int mid_y = clip_top_px + (px_h - clip_top_px) / 2;
-  const int tr = std::clamp(top_radius_px, 0,
-                            (std::min)(px_w / 2, mid_y - clip_top_px));
+  const int mid_y = px_h / 2;
+  const int tr = std::clamp(top_radius_px, 0, (std::min)(px_w / 2, mid_y));
   const int br = std::clamp(bottom_radius_px, 0, std::min(px_w / 2, px_h - mid_y));
   const uintptr_t key = reinterpret_cast<uintptr_t>(child);
   auto& regions = ChildFlyoutRegions();
 
-  if (tr <= 0 && br <= 0 && !clip_top_px && !caption_width) {
+  if (tr <= 0 && br <= 0 && !caption_width) {
     if (regions.contains(key)) {
       if (SetWindowRgn(child, nullptr, TRUE) != 0) {
         regions.erase(key);
@@ -112,7 +108,7 @@ void SyncChildFlyoutRegion(HWND child,
   }
 
   const FlyoutRgnState next{px_w, px_h, tr, br, is_rtl, coverage,
-                            clip_top_px, caption_width, caption_height};
+                            caption_width, caption_height};
   if (auto it = regions.find(key); it != regions.end() && it->second == next) {
     return;
   }
@@ -121,7 +117,7 @@ void SyncChildFlyoutRegion(HWND child,
   // top/bottom radii while remaining symmetric across LTR and RTL). A child
   // drawn transparent antialiases its own corners: its region only keeps the
   // pixels they touch (zan_win_flyout_region.h).
-  HRGN top_half = ZanFlyoutRegionHalf(px_w, clip_top_px, mid_y, tr,
+  HRGN top_half = ZanFlyoutRegionHalf(px_w, 0, mid_y, tr,
                                        /*is_top=*/1, coverage);
   HRGN bot_half =
       ZanFlyoutRegionHalf(px_w, mid_y, px_h, br, /*is_top=*/0, coverage);
@@ -191,7 +187,6 @@ struct DesiredChildPlacement {
   bool force_raise = false;
   bool coverage = false;
   bool empty_page = false;
-  int clip_top_px = 0;
   int caption_width = 0;
   int caption_height = 0;
 };
@@ -662,11 +657,6 @@ void PositionChildHwnd(views::NativeViewHost* host,
       }
       desired.top_r_px = radius_px(flyout_top_radius_dip);
       desired.bottom_r_px = radius_px(flyout_bottom_radius_dip);
-      if (desired.empty_page && topbar_bottom_dip > 0) {
-        desired.clip_top_px = ComputeEmptyNtpTopClipPx(
-            dip_bounds.y(), topbar_bottom_dip,
-            display::win::GetScreenWin()->GetScaleFactorForHWND(parent), px.h);
-      }
     }
   }
 
@@ -737,8 +727,8 @@ void PositionChildHwnd(views::NativeViewHost* host,
     if (req.placement.visible) {
       SyncChildFlyoutRegion(child, req.placement.w, req.placement.h,
                             req.top_r_px, req.bottom_r_px, req.is_rtl,
-                            req.coverage, req.clip_top_px,
-                            req.caption_width, req.caption_height);
+                            req.coverage, req.caption_width,
+                            req.caption_height);
       it = states.find(key);
       if (it == states.end() || it->second.parent_key != parent_key ||
           !IsWindow(child) || GetParent(child) != parent) {
@@ -1023,8 +1013,7 @@ void SyncInvarNativeViewBoundsPlatform(views::NativeViewHost* host,
 }
 
 void SyncEmptyNtpBoundsPlatform(views::NativeViewHost* host,
-                                void* native_view,
-                                int topbar_bottom_dip) {
+                                void* native_view) {
   if (IsWinRemoteNativeHandle(native_view)) {
     SyncWinRemoteSurfaceBounds(host, WinRemoteSurfaceIdFromHandle(native_view));
     return;
@@ -1036,7 +1025,7 @@ void SyncEmptyNtpBoundsPlatform(views::NativeViewHost* host,
   const int radius = fullscreen ? 0 : static_cast<int>(kZanInsetCornerRadius);
   PositionChildHwnd(host, static_cast<HWND>(native_view), radius, radius,
                     /*flyout_active=*/!fullscreen, /*force_raise=*/false,
-                    /*coverage=*/false, fullscreen ? 0 : topbar_bottom_dip);
+                    /*coverage=*/false, /*topbar_bottom_dip=*/0);
 }
 
 WinFlyoutPresentProbeState QueryWinFlyoutPresentStatePlatform(
