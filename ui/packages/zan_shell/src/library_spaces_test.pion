@@ -160,7 +160,7 @@ test "Library Spaces columns: … and a secondary press open the Space's menu; i
     t.click(view::Role::Button, label="Delete Space")
     t.run_for(300.0)
     debug_assert(calls == ["openCommandOverlay:" + json_obj_overlay(ZAN_SPACE_DELETE_INTENT, "all")], "the dialog asked for: " + calls.join(","))
-    debug_assert(t.query(view::Role::Menu, label="Space") is None && zan_space_delete_ask.get().2 == "sp-a", "the menu closed, the ask waiting on the Space")
+    debug_assert(t.query(view::Role::Menu, label="Space") is None && zan_delete_asked(store) == Some(ZanDeleteAsk::Space("sp-a")), "the menu closed, the ask waiting on the Space")
     t.dispose()
   })
 }
@@ -432,6 +432,25 @@ test "Library Spaces columns: right-click context menus on tabs, folders, and sa
     t.key(ui::key_escape)
     t.run_for(150.0)
     debug_assert(store.library_open.get() && store.context_menu_kind.get() == "", "first Escape closes context menu without closing Library")
+    // The same menu removes the folder it opened on, in a Space the window is not showing too. Design, holding only an
+    // open tab, goes at once, by its own id; Projects, holding a saved link and a subfolder, is asked about again in
+    // the window's dialog (delete_dialog.pion), and the menu deletes nothing itself. The Library stays open through both.
+    t.right_click(fx + fw * 0.5, fy + fh * 0.5)
+    t.run_for(200.0)
+    calls.clear()
+    t.click(view::Role::Button, label="Unpack Design")
+    t.run_for(150.0)
+    debug_assert(calls == ["deleteFolder:{\"id\":\"f-design\"}"] && store.library_open.get() && store.context_menu_kind.get() == "", "Unpack in Work's column deletes Design: " + calls.join(","))
+    let (px, py, pw, ph) = t.get(view::Role::Button, label="Projects", within=home).rect
+    t.right_click(px + pw * 0.5, py + ph * 0.5)
+    t.run_for(200.0)
+    calls.clear()
+    t.click(view::Role::Button, label="Remove Projects")
+    t.run_for(150.0)
+    debug_assert(calls == ["openCommandOverlay:" + json_obj_overlay(ZAN_FOLDER_DELETE_INTENT, "all")] && zan_delete_asked(store) == Some(ZanDeleteAsk::Folder("f-proj")), "Remove asks the window's dialog about Projects: " + calls.join(","))
+    debug_assert(store.library_open.get() && store.context_menu_kind.get() == "", "the menu closed, the Library still open")
+    // (no overlay opens for it here: called off)
+    zan_delete_ask_drop(store)
     // 3. Right-click a saved folder link in Home: opens fitem context menu.
     let (sx, sy, sw, sh) = t.get(view::Role::Button, label="Saved Ref", within=home).rect
     t.right_click(sx + sw * 0.5, sy + sh * 0.5)

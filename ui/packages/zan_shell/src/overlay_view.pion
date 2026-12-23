@@ -254,7 +254,7 @@ fn ov_is_omnibox(store : SidebarStore) -> Bool {
   if sc == "tabs" {
     return false
   }
-  intent == "navigate" || intent == "newTab" || (intent == "command" && !zan_space_delete_on(store))
+  intent == "navigate" || intent == "newTab" || (intent == "command" && !zan_delete_on(store))
 }
 
 fn ov_is_tab_search(store : SidebarStore) -> Bool {
@@ -2773,7 +2773,7 @@ pub fn build_overlay_view(root : view::View, store : SidebarStore, page_in_canva
     let sc = store.overlay_scope.get()
     if intent == ZAN_MRU_SWITCHER_INTENT {
       ex_mru
-    } else if sc != "tabs" && (intent == "navigate" || intent == "newTab" || (intent == "command" && !zan_space_delete_on(store))) {
+    } else if sc != "tabs" && (intent == "navigate" || intent == "newTab" || (intent == "command" && !zan_delete_on(store))) {
       ex_omni
     } else if sc == "tabs" && intent != "settings" {
       ex_tabs
@@ -3608,8 +3608,8 @@ pub fn build_overlay_view(root : view::View, store : SidebarStore, page_in_canva
     },
     on_close: fn() -> Unit { ov_close(store) },
   })
-  // 7. Delete Space asked again (space_delete.pion), where the Command Bar would be.
-  build_zan_space_delete_dialog(root, store, model.dark)
+  // 7. A Space's or a folder's deletion asked again (delete_dialog.pion), where the Command Bar would be.
+  build_zan_delete_dialog(root, store, model.dark)
   // 8. Import from Arc's window, in Settings' place (over it, its keys first).
   // (asked for by itself, scope "import", it closes the overlay; opened from Settings, it goes back there)
   build_arc_import_modal(root, store, fn() { ov_is_settings(store) && store.arc_import.get().step != 0 }, model.dark, fn() {

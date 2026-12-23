@@ -25,7 +25,7 @@ from runtime_inventory import ActionTrace
 from window_actions import exercise as check_windows
 from userdata import read, scratch, settle
 from sidebar_navigation import exercise as check_navigation, only_page
-from tabs import check_tabs
+from tabs import check_tabs, choose
 
 TRACE = ActionTrace()
 
@@ -729,6 +729,97 @@ def case_delete_space_menu(browser, name, space_id):
     browser.check("delete space from its menu")
 
 
+MENU_FOLDER, MENU_SUBFOLDER = "MenuFolder", "MenuSubfolder"
+
+
+def case_menu_folder(browser):
+    # In Settings' Folders, as case_folders makes its two: the folder case_delete_folder_menu deletes from its own
+    # menu, in the Space the sidebar shows.
+    browser.fill("New Folder Name", MENU_FOLDER)
+    browser.submit("New Folder Name")
+    browser.control("Delete Folder " + MENU_FOLDER)
+    return until("saved folder " + MENU_FOLDER, lambda: folders(browser).get(MENU_FOLDER, {}).get("id"), browser.proc)
+
+
+def case_delete_folder_menu(browser, folder_id, kept_id):
+    # A folder's own menu, in the sidebar. New Subfolder there gives it something to lose, and from then on its
+    # Remove asks again in the window's dialog, drawn by the overlay the host opens for it (as the Command Bar's on a
+    # host that does not know the ask): Cancel keeps the folder, and only the dialog's Delete removes it, its
+    # subfolder with it. Every reading of the folders on disk is a whole one: FolderToKeep is in it by `kept_id`, so a
+    # file that could not be read, or one emptied of all its folders, never stands for a folder kept or removed.
+    confirm, cancel = "Confirm Delete Folder " + MENU_FOLDER, "Cancel Delete Folder"
+    find = browser.desktop.find
+    last = {}
+
+    def saved():
+        rows = folders(browser)
+        last["folders"] = {key: (item.get("id"), item.get("parentId")) for key, item in rows.items()}
+        return rows if rows.get("FolderToKeep", {}).get("id") == kept_id else None
+
+    def row():
+        # The folder's one row among the sidebar's buttons (a tip may name the folder beside it), where it has come to
+        # rest: the rows move as a creator above them closes.
+        previous = None
+
+        def settled():
+            nonlocal previous
+            sidebars = find("Sidebar")
+            rows = []
+            if len(sidebars) == 1:
+                rows = find(MENU_FOLDER, **(dict(roots=sidebars, role="AXButton") if sys.platform == "darwin"
+                                            else dict(within=sidebars[0], buttons_only=True)))
+            point = browser.desktop.row_point(rows[0]) if len(rows) == 1 else None
+            stable = point is not None and point == previous
+            previous = point
+            return rows[0] if stable else None
+        return until(MENU_FOLDER + " row at rest", settled, browser.proc)
+
+    def menu(action):
+        browser.desktop.context_menu(row())
+        choose(browser, until, action + " " + MENU_FOLDER)
+
+    def pair(rows, subfolder_id):
+        # Whether the folder and its subfolder are both there as they were made.
+        child = rows.get(MENU_SUBFOLDER, {})
+        return (rows.get(MENU_FOLDER, {}).get("id") == folder_id and child.get("id") == subfolder_id
+                and child.get("parentId") == folder_id)
+
+    def answered(kept, subfolder_id):
+        def settled():
+            rows = saved()
+            last["after"] = {label: len(find(label)) for label in (confirm, cancel, "Omnibox Suggestions")}
+            if rows is None or any(last["after"].values()):
+                return False
+            if kept:
+                return pair(rows, subfolder_id)
+            return (MENU_FOLDER not in rows and MENU_SUBFOLDER not in rows
+                    and not {folder_id, subfolder_id} & {item.get("id") for item in rows.values()})
+        return settled
+
+    try:
+        menu("New Subfolder in")
+        browser.fill("New Folder Name", MENU_SUBFOLDER)
+        browser.click("Create Subfolder")
+
+        def subfolder():
+            child = (saved() or {}).get(MENU_SUBFOLDER, {})
+            return child.get("parentId") == folder_id and not find("Create Subfolder") and child.get("id")
+        subfolder_id = until("subfolder saved in " + MENU_FOLDER + " and its creator closed", subfolder, browser.proc)
+        menu("Remove")
+        browser.control(confirm)
+        if not pair(until("folders on disk under the dialog", saved, browser.proc), subfolder_id):
+            raise AssertionError("The menu's Remove deleted without its dialog")
+        browser.desktop.click(browser.control(cancel))
+        until("folder kept by its dialog's Cancel", answered(True, subfolder_id), browser.proc)
+        browser.check("keep folder from its menu")
+        menu("Remove")
+        browser.desktop.click(browser.control(confirm))
+        until("folder and subfolder removed by its dialog", answered(False, subfolder_id), browser.proc)
+    finally:
+        print("Folder menu deletion", MENU_FOLDER, last, flush=True)
+    browser.check("delete folder from its menu")
+
+
 def check_sidebar_actions(exe, lib):
     # Profile path verification leaves member windows alive. Keep this single-window
     # fixture independent of both that session and the loopback search provider.
@@ -755,9 +846,11 @@ def check_sidebar_actions(exe, lib):
             case_delete_space_menu(browser, "EveningSpace", spaces["EveningSpace"])
             browser.settings()
             case_delete_folder(browser, retained)
+            menu_folder = case_menu_folder(browser)
             browser.click("Close Settings")
             until("folder Settings closed", lambda: not browser.desktop.find("Filter Settings")
                   and not browser.desktop.find("Close Settings"), browser.proc)
+            case_delete_folder_menu(browser, menu_folder, retained["FolderToKeep"])
             extensions.verify_and_unpin(browser, pinned, until)
             favorites.reopen_and_remove(browser, favorite, until)
         remaining = favorites.records(profile)

@@ -243,7 +243,7 @@ test "space menu: Delete Space is red and asks again in the window's dialog, and
       t.click(view::Role::Button, label="Delete Space")
       t.run_for(250.0)
       debug_assert(calls == ["openCommandOverlay:" + json_obj_overlay(ZAN_SPACE_DELETE_INTENT, "all")], "the dialog asked for, nothing deleted: " + calls.join(","))
-      debug_assert(store.context_menu_kind.get() == "" && zan_space_delete_ask.get().2 == "s0", "the menu closed, the ask waiting on the Space")
+      debug_assert(store.context_menu_kind.get() == "" && zan_delete_asked(store) == Some(ZanDeleteAsk::Space("s0")), "the menu closed, the ask waiting on the Space")
       t.dispose()
     }
     // One Space: neither Delete Space nor any divider among the three regular rows.

@@ -651,8 +651,6 @@ fn build_tab_folder_menu_body(
 
   body.show(fn() { kind_by() == "folder" }, at_once=true, fn(fm : view::View) -> Unit {
     let arrows = sidebar_button_menu(fm)
-    let confirm_id = signals::signal("")
-    let confirming = fn() { confirm_id.get() != "" && confirm_id.get() == target_id_by() }
     let name = fn() { store.folder_signal(target_id_by()).get().name }
     let folder_needs_confirm = fn(fid : String) -> Bool {
       if fid == "" {
@@ -677,16 +675,14 @@ fn build_tab_folder_menu_body(
       let tid = store.active_tab_id.get()
       tid > 0 && store.live_tab_ids.has(tid) && sidebar_url_is_copyable(store.tab_signal(tid).get().url)
     }
-    fm.show(fn() { !confirming() }, at_once=true, fn(sub_wrap : view::View) {
-      sidebar_ctx_row(sub_wrap, fn() { "New Subfolder" }, fn() { shell_ui::ICON_FOLDER }, fn() {
-        let fid = signals::untracked(target_id_by)
-        close()
-        if fid != "" {
-          zan_open_new_subfolder(action_store(), fid)
-        }
-      }, a11y_by=Some(fn() { "New Subfolder in " + name() }))
-    })
-    fm.show(fn() { !confirming() && can_add_active() }, at_once=true, fn(add : view::View) {
+    sidebar_ctx_row(fm, fn() { "New Subfolder" }, fn() { shell_ui::ICON_FOLDER }, fn() {
+      let fid = signals::untracked(target_id_by)
+      close()
+      if fid != "" {
+        zan_open_new_subfolder(action_store(), fid)
+      }
+    }, a11y_by=Some(fn() { "New Subfolder in " + name() }))
+    fm.show(can_add_active, at_once=true, fn(add : view::View) {
       sidebar_ctx_row(add, fn() { "Add Active Tab" }, fn() { shell_ui::ICON_PLUS }, fn() {
         let tid = store.active_tab_id.untracked()
         let fid = signals::untracked(target_id_by)
@@ -698,30 +694,22 @@ fn build_tab_folder_menu_body(
         close()
       }, a11y_by=Some(fn() { "Add Tab to " + name() }))
     })
-    fm.show(confirming, at_once=true, fn(warning : view::View) {
-      let _ = <ui::Text in={warning} size={13.0} lines={4} color_by=>{lg::surface_in(warning).ink}
-        text={"Open tabs stay open. Saved links and subfolders in this folder will be deleted."} />
-    })
-    sidebar_ctx_row(fm, fn() { if confirming() { "Cancel" } else { removal_verb() + " Folder" } }, fn() { shell_ui::ICON_CLOSE }, fn() {
+    // (a group of its own in the danger ink, as the Space menu's Delete Space. A folder that holds saved links or
+    // subfolders is asked about again in the window's dialog, delete_dialog.pion: the menu closes and deletes nothing
+    // itself; an empty one goes at once)
+    sidebar_ctx_divider(fm)
+    sidebar_ctx_row(fm, fn() { removal_verb() + " Folder" }, fn() { shell_ui::ICON_CLOSE }, fn() {
       let fid = signals::untracked(target_id_by)
-      if fid != "" && confirm_id.untracked() != fid {
-        if signals::untracked(fn() { folder_needs_confirm(fid) }) {
-          confirm_id.set(fid)
-          return
-        }
+      if fid != "" && signals::untracked(fn() { folder_needs_confirm(fid) }) {
+        close()
+        zan_ask_delete_folder(store, fid)
+        return
+      }
+      if fid != "" {
         (store.invoke)("deleteFolder", json_obj_str("id", fid))
       }
       close()
-    }, a11y_by=Some(fn() { if confirming() { "Cancel" } else { removal_verb() + " " + name() } }))
-    fm.show(confirming, at_once=true, fn(confirm : view::View) {
-      sidebar_ctx_row(confirm, fn() { "Delete Folder" }, fn() { shell_ui::ICON_CLOSE }, fn() {
-        let fid = signals::untracked(target_id_by)
-        if fid != "" && confirm_id.untracked() == fid {
-          (store.invoke)("deleteFolder", json_obj_str("id", fid))
-        }
-        close()
-      })
-    })
+    }, a11y_by=Some(fn() { removal_verb() + " " + name() }), danger=true)
     sidebar_enter_menu(fm, root, store, keys_by(), fn() { arrows.focus_first(visible=true) })
   })
 

@@ -1,7 +1,7 @@
 // The Space's menu: a secondary press on the sidebar's empty end, under its last tab (shell_ui's `on_list_blank_menu`),
 // opens it where it was pressed. It holds what the Space already has, in two clean groups:
 // Edit Theme Color…, New Folder, Manage Spaces… | Delete Space (red, while another Space is left to go to; asked
-// again in a dialog over the window before it goes, space_delete.pion).
+// again in a dialog over the window before it goes, delete_dialog.pion).
 
 import "lg"
 import "shell_ui"
