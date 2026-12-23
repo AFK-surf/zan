@@ -130,4 +130,10 @@ def scratch(prefix):
         if failed and root:
             from crash_artifacts import collect
             settle(True, lambda: collect(directory, root / "zan-crashes"))
-        settle(failed, lambda: remove(directory))
+        def timed_remove():
+            t0 = time.monotonic()
+            try:
+                remove(directory)
+            finally:
+                print(f"[timing] rmtree {directory.name} ms={(time.monotonic() - t0) * 1000:.0f}", flush=True)
+        settle(failed, timed_remove)

@@ -101,7 +101,10 @@ def direct_methods(rows, surface):
 
 class ActionTrace:
     def __init__(self):
-        self.enabled = os.environ.get("ZAN_REQUIRE_ACTION_TRACE") == "1"
+        self.configure(os.environ.get("ZAN_REQUIRE_ACTION_TRACE") == "1")
+
+    def configure(self, enabled):
+        self.enabled = bool(enabled)
         self.reviewed = table(TABLE.read_text(encoding="utf8").splitlines()) if self.enabled else {}
         self.observed = set()
         self.pending = None

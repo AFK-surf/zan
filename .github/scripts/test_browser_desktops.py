@@ -55,14 +55,11 @@ def ci_fixture(platform, skew=0):
     trace = dict(id=32, digest="sha256:" + "a"*64)
     d = jobs[0]
     d["steps"] = [
-        *d["steps"][:3],
-        step("Run multiselect", 180, 200),
-        step("Run sidebar", 200, 256),
-        step("Run layout", 256, 350),
-        step(f"Verify trace 32 {trace['digest']}", 350, 360),
-        step("Run trace", 360, 460),
+        *d["steps"][:2],
+        step(f"Verify trace 32 {trace['digest']}", 20, 21),
+        step("Run browser suites", 21, 320),
     ]
-    d["completed_at"] = stamp(470)
+    d["completed_at"] = stamp(330)
     return row, jobs, trace
 
 
@@ -87,27 +84,44 @@ class DesktopTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "481s"):
                 self.check(platform, change=lambda js: js[0].update(completed_at=stamp(481)))
 
-    def test_multiselect_only_after_ci_profiles_within_wall(self):
+    def test_ci_single_process_suites_within_wall(self):
         for platform in ("darwin-arm64", "win32-x64"):
             row, jobs, trace = ci_fixture(platform)
             steps = jobs[0]["steps"]
-            probe = steps.pop(3)
-            with redirect_stdout(io.StringIO()):
-                for extra in ([], [probe, probe], [dict(probe, conclusion="skipped")],
-                              [dict(probe, conclusion="failure")], [dict(probe, started_at=stamp(179))]):
-                    with self.assertRaises(ValueError):
-                        changed = dict(jobs[0], steps=steps[:3] + extra + steps[3:])
-                        gates.check([changed, jobs[1]], 42, 2, platform, row, False, trace=trace)
-                steps.insert(3, probe)
+            with redirect_stdout(io.StringIO()) as out:
                 gates.check(jobs, 42, 2, platform, row, False, trace=trace)
-                with self.assertRaisesRegex(ValueError, "Invalid sidebar timings"):
-                    with patch.dict(steps[4], started_at=stamp(199)):
-                        gates.check(jobs, 42, 2, platform, row, False, trace=trace)
-                with self.assertRaisesRegex(ValueError, "Unexpected multiselect"):
-                    self.check(platform, change=lambda js: js[0]["steps"].insert(3, probe))
-                jobs[0]["completed_at"] = stamp(481)
-                with self.assertRaisesRegex(ValueError, "481s"):
-                    gates.check(jobs, 42, 2, platform, row, False, trace=trace)
+            self.assertIn("prepare 21s, suites 299s, wall 330s", out.getvalue())
+
+            # Exceeding 300s suites cap fails.
+            with redirect_stdout(io.StringIO()), self.assertRaisesRegex(ValueError, "browser suites exceeded 300s"):
+                gates.check([dict(jobs[0], steps=[*steps[:3], step("Run browser suites", 21, 322)]), jobs[1]],
+                            42, 2, platform, row, False, trace=trace)
+
+            # Missing/duplicated/failed/misordered suites or trace fails.
+            for bad_steps in (
+                steps[:3],
+                [*steps, steps[3]],
+                [*steps[:3], dict(steps[3], conclusion="skipped")],
+                [*steps[:3], dict(steps[3], conclusion="failure")],
+                [*steps[:2], steps[3], steps[2]],
+                [steps[0], steps[1], step("Verify trace 32 " + trace["digest"], 20, 22), steps[3]],
+                [*steps, step("Run profiles")],
+                [*steps, step("Run multiselect")],
+            ):
+                with redirect_stdout(io.StringIO()), self.assertRaises(ValueError):
+                    gates.check([dict(jobs[0], steps=bad_steps), jobs[1]],
+                                42, 2, platform, row, False, trace=trace)
+
+            # Release rejects CI-only steps.
+            with self.assertRaisesRegex(ValueError, "Unexpected CI-only step"):
+                self.check(platform, change=lambda js: js[0]["steps"].insert(3, step("Run browser suites")))
+            with self.assertRaisesRegex(ValueError, "Unexpected CI-only step"):
+                self.check(platform, change=lambda js: js[0]["steps"].insert(3, step("Run multiselect")))
+
+            # Wall cap remains 480s.
+            jobs[0]["completed_at"] = stamp(481)
+            with redirect_stdout(io.StringIO()), self.assertRaisesRegex(ValueError, "481s"):
+                gates.check(jobs, 42, 2, platform, row, False, trace=trace)
 
     def test_sidebar_and_layout_required_for_new_and_reused_releases(self):
         for platform in ("win32-x64", "darwin-arm64"):
@@ -174,10 +188,10 @@ class DesktopTest(unittest.TestCase):
             self.check("darwin-arm64", change=mac_over)
         for platform in ("darwin-arm64", "win32-x64"):
             row, jobs, trace = ci_fixture(platform)
-            jobs[0]["steps"][2] = step("Run profiles", 20, 181)
-            jobs[0]["steps"][3] = step("Run multiselect", 181, 200)
+            jobs[0]["steps"][2] = step("Verify trace 32 " + trace["digest"], 180, 181)
+            jobs[0]["steps"][3] = step("Run browser suites", 181, 320)
             with self.subTest(platform=platform), redirect_stdout(io.StringIO()), \
-                    self.assertRaisesRegex(ValueError, "Profiles including preparation exceeded 180s"):
+                    self.assertRaisesRegex(ValueError, "browser preparation exceeded 180s"):
                 gates.check(jobs, 42, 2, platform, row, False, trace=trace)
 
     def test_incomplete_wrong_attempt_and_unsuccessful_jobs(self):
@@ -337,39 +351,27 @@ class DesktopTest(unittest.TestCase):
             self.assertIn("attempt 2/3 failed (exit 1): read tcp 10.0.0.1:443: operation timed out; retrying in 5s", log)
             self.assertIn("attempt 3/3 failed (exit 1): read tcp 10.0.0.1:443: operation timed out", log)
 
-    def test_ci_trace_follows_layout_and_counts_toward_wall_clock(self):
+    def test_ci_trace_precedes_suites_and_counts_toward_wall_clock(self):
         def check(change=lambda d: None):
             row, jobs, trace = ci_fixture("win32-x64")
             change(jobs[0])
             with redirect_stdout(io.StringIO()):
                 gates.check(jobs, 42, 2, "win32-x64", row, False, trace=trace)
         check()
-        with self.assertRaisesRegex(ValueError, "Run sidebar"):
-            check(lambda d: d["steps"].pop(4))
-        with self.assertRaisesRegex(ValueError, "Invalid sidebar timings"):
-            check(lambda d: d["steps"][4].update(started_at=stamp(199)))
         for bad in ("skipped", "failure", "cancelled"):
             for index in (-2, -1):
                 with self.assertRaisesRegex(ValueError, bad):
                     check(lambda d: d["steps"][index].update(conclusion=bad))
-        for index in (-1, -2, 5):
-            for action in (lambda d: d["steps"].pop(index),
-                           lambda d: d["steps"].append(d["steps"][index]),
-                           lambda d: d["steps"][index].update(conclusion="skipped")):
-                with self.assertRaises(ValueError):
-                    check(action)
-        # Prefetched trace download overlapping earlier steps is allowed, as long as layout finishes
-        # and trace verification finishes before Run trace starts.
-        check(lambda d: d["steps"][-2].update(started_at=stamp(10), completed_at=stamp(20)))
-        for action in (lambda d: d["steps"][-2].update(completed_at=stamp(361)),
-                       lambda d: d["steps"][-1].update(started_at=stamp(349)),
-                       lambda d: d["steps"].insert(5, d["steps"].pop()),
+        for action in (lambda d: d["steps"].pop(-2),
+                       lambda d: d["steps"].append(d["steps"][-2]),
+                       lambda d: d["steps"][-2].update(conclusion="skipped"),
+                       lambda d: d["steps"][-2].update(completed_at=stamp(22)),
                        lambda d: d["steps"][-2].update(name="Verify trace 31 sha256:" + "b"*64),
                        lambda d: d["steps"].append(step("Verify trace 33 sha256:" + "b"*64))):
             with self.assertRaises(ValueError):
                 check(action)
-        with self.assertRaisesRegex(ValueError, "Trace exceeded"):
-            check(lambda d: (d["steps"][-1].update(completed_at=stamp(481)), d.update(completed_at=stamp(481))))
+        # Prefetched trace verification overlapping earlier steps is allowed before Run browser suites.
+        check(lambda d: d["steps"][-2].update(started_at=stamp(10), completed_at=stamp(15)))
         check(lambda d: d.update(completed_at=stamp(480)))
         with self.assertRaisesRegex(ValueError, "481s"):
             check(lambda d: d.update(completed_at=stamp(481)))
@@ -505,25 +507,35 @@ class DesktopTest(unittest.TestCase):
         self.assertIn("timeout-minutes: 8\n", desktop)
         self.assertNotIn("strategy:", desktop)
         self.assertNotIn("matrix:", desktop)
+        self.assertIn('profiles.py --suite ci --ui "${CANDIDATE:?}" "${trace_args[@]}"', desktop)
         self.assertIn('profiles.py --suite profiles "$CANDIDATE_FLAG" "$CANDIDATE"', desktop)
         self.assertIn('profiles.py --suite layout "$CANDIDATE_FLAG" "$CANDIDATE"', desktop)
-        sidebar = desktop.split("- name: Run multiselect", 1)[1].split("- name: Run sidebar", 1)[1]
-        sidebar = sidebar.split("- name: Run layout", 1)[0]
-        self.assertIn("if: success() && steps.suite.outcome == 'success' && (inputs.version != '' || steps.multiselect.outcome == 'success')", sidebar)
+        self.assertIn("Clean staged browser app", desktop)
+        self.assertIn("if: always() && inputs.version == '' && runner.os == 'macOS'", desktop)
+        sidebar = desktop.split("- name: Run sidebar", 1)[1].split("- name: Run layout", 1)[0]
+        self.assertIn("if: success() && inputs.version != '' && steps.suite.outcome == 'success'", sidebar)
         self.assertIn("timeout-minutes: 2", sidebar)
         self.assertIn('profiles.py --suite sidebar --exe "${CANDIDATE:?}"', sidebar)
-        self.assertIn('profiles.py --suite sidebar --exe "${ENGINE_EXE:?}" --ui "${CANDIDATE:?}"', sidebar)
         self.assertEqual(desktop.count("uses: ./.github/actions/real-browser"), 1)
         gate = "if: inputs.version == '' && inputs.trace_id != ''"
-        self.assertEqual(desktop.count(gate), 2)
-        self.assertIn("Run trace\n        " + gate + "\n        timeout-minutes: 2", desktop)
-        self.assertLess(desktop.index("Run profiles"), desktop.index("Run multiselect"))
-        self.assertLess(desktop.index("Run multiselect"), desktop.index("Run sidebar"))
+        self.assertEqual(desktop.count(gate), 1)
+        self.assertIn("Run browser suites\n        id: suites\n        if: inputs.version == ''\n        timeout-minutes: 5", desktop)
+        self.assertLess(desktop.index("Prepare browser"), desktop.index("Verify trace "))
+        self.assertLess(desktop.index("Verify trace "), desktop.index("Run browser suites"))
+        self.assertLess(desktop.index("Run browser suites"), desktop.index("Clean staged browser app"))
+        self.assertLess(desktop.index("Run profiles"), desktop.index("Run sidebar"))
         self.assertLess(desktop.index("Run sidebar"), desktop.index("Run layout"))
-        self.assertLess(desktop.index("Run layout"), desktop.index("Verify trace "))
-        self.assertLess(desktop.index("Verify trace "), desktop.index("Run trace"))
-        self.assertEqual(desktop.count("ZAN_REQUIRE_ACTION_TRACE: '1'"), 1)
-        self.assertIn('profiles.py --suite profiles --ui "ui/out/trace/${CANDIDATE##*/}"', desktop)
+        self.assertNotIn("ZAN_REQUIRE_ACTION_TRACE: '1'", desktop)
+        # Never use actions/cache@v4 (which saves on PRs/merge_group); restore always, save on main only.
+        for body_name, body in (("desktop", desktop), ("soak", soak)):
+            self.assertNotIn("actions/cache@v", body, body_name)
+            self.assertEqual(body.count("uses: actions/cache/restore@v4"), 1, body_name)
+            self.assertEqual(body.count("uses: actions/cache/save@v4"), 1, body_name)
+            save_block = body.split("- name: Save pip wheelhouse (main only)", 1)[1].split("\n      - ", 1)[0]
+            self.assertIn("github.ref == 'refs/heads/main'", save_block)
+            self.assertIn("steps.pip_cache.outputs.cache-hit != 'true'", save_block)
+            self.assertIn("steps.verify_artifact.outputs.save_pip_wheels == '1'", save_block)
+            self.assertIn("key: zan-browser-pip-v1-${{ runner.os }}-${{ runner.arch }}-py312-${{ hashFiles('ui/scripts/real_browser/requirements.txt') }}", body)
         # Soak job uses a dedicated non-matrix job with its own real-browser preparation and trace gate.
         self.assertNotIn("strategy:", soak)
         self.assertEqual(soak.count("uses: ./.github/actions/real-browser"), 1)
@@ -804,11 +816,82 @@ class DesktopTest(unittest.TestCase):
         desktop = full.split("\n  desktop:\n", 1)[1].split("\n  soak:\n", 1)[0]
         soak = full.split("\n  soak:\n", 1)[1].split("\n  budget:\n", 1)[0]
         for body in (desktop, soak):
-            self.assertIn('mkdir -p ui/out ui/out/trace "$RUNNER_TEMP/zan-prep-logs"', body)
-            self.assertIn('echo "ZAN_PREFETCHED=1" >> "$GITHUB_ENV"', body)
-            self.assertIn('printf \'%s sha256:%s\\n\' "$TRACE_ID" "$TRACE_DIGEST" > "$RUNNER_TEMP/zan-verified-trace"', body)
+            self.assertIn('browser_desktops.py prefetch "$PLATFORM" "$ART_ID" "$DIGEST" "${trace_args[@]}"', body)
+            self.assertIn("PIP_CACHE_HIT: ${{ steps.pip_cache.outputs.cache-hit }}", body)
+            self.assertIn("PIP_WHEEL_DIR: ${{ runner.temp }}/zan-pip-wheels", body)
         self.assertIn("TRACE_ID: ${{ inputs.version == '' && inputs.trace_id || '' }}", desktop)
         self.assertIn("TRACE_ID: ${{ inputs.suites == 'all' && inputs.trace_id || '' }}", soak)
+
+        # Exercise browser_desktops.prefetch() timing, trace receipt, and pip wheelhouse modes.
+        with tempfile.TemporaryDirectory() as tmp:
+            gh_env = Path(tmp, "gh.env")
+            gh_out = Path(tmp, "gh.out")
+            wheel_dir = Path(tmp, "wheels")
+            called = []
+
+            def fake_run(cmd, stdout=None, stderr=None):
+                called.append(cmd)
+                if "download" in cmd and "pip" in cmd:
+                    wheel_dir.mkdir(parents=True, exist_ok=True)
+                    (wheel_dir / "demo.whl").write_bytes(b"whl")
+                if stdout is not None:
+                    stdout.write(f"ran {cmd}\n")
+                return subprocess.CompletedProcess(cmd, 0)
+
+            buf = io.StringIO()
+            with patch.dict("os.environ", {
+                "RUNNER_TEMP": tmp, "GITHUB_ENV": str(gh_env), "GITHUB_OUTPUT": str(gh_out),
+                "GITHUB_REF": "refs/heads/main", "PIP_WHEEL_DIR": str(wheel_dir), "PIP_CACHE_HIT": "false",
+            }), patch.object(gates.subprocess, "run", side_effect=fake_run), redirect_stdout(buf):
+                gates.prefetch("darwin-arm64", "31", "b" * 64, "32", "a" * 64)
+            text = buf.getvalue()
+            for name in ("artifact", "pip", "sync", "trace"):
+                self.assertIn(f"::group::prefetch {name} (exit 0, start=+", text)
+                self.assertIn(f"{name}=", text)
+            self.assertIn("[timing] prefetch total=", text)
+            self.assertEqual((Path(tmp) / "zan-verified-trace").read_text(), f"32 sha256:{'a' * 64}\n")
+            self.assertEqual(gh_env.read_text(), "ZAN_PREFETCHED=1\n")
+            self.assertEqual(gh_out.read_text(), "save_pip_wheels=1\n")
+            self.assertTrue(any("download" in c and "--dest" in c for c in called))
+            self.assertTrue(any("--no-index" in c and "--find-links" in c for c in called))
+
+            # Cache hit uses --no-index --find-links and never sets save_pip_wheels.
+            called.clear()
+            gh_env.write_text("")
+            gh_out.write_text("")
+            with patch.dict("os.environ", {
+                "RUNNER_TEMP": tmp, "GITHUB_ENV": str(gh_env), "GITHUB_OUTPUT": str(gh_out),
+                "GITHUB_REF": "refs/heads/main", "PIP_WHEEL_DIR": str(wheel_dir), "PIP_CACHE_HIT": "true",
+            }), patch.object(gates.subprocess, "run", side_effect=fake_run), redirect_stdout(io.StringIO()):
+                gates.prefetch("darwin-arm64", "31", "b" * 64)
+            self.assertEqual(gh_out.read_text(), "")
+            self.assertFalse(any("--dest" in c for c in called))
+            self.assertTrue(any("--no-index" in c and "--find-links" in c for c in called))
+
+            # Non-main cache miss installs online directly without building a wheelhouse.
+            called.clear()
+            gh_out.write_text("")
+            with patch.dict("os.environ", {
+                "RUNNER_TEMP": tmp, "GITHUB_ENV": str(gh_env), "GITHUB_OUTPUT": str(gh_out),
+                "GITHUB_REF": "refs/heads/gh-readonly-queue/main/pr-1",
+                "PIP_WHEEL_DIR": str(wheel_dir), "PIP_CACHE_HIT": "false",
+            }), patch.object(gates.subprocess, "run", side_effect=fake_run), redirect_stdout(io.StringIO()):
+                gates.prefetch("win32-x64", "31", "b" * 64)
+            self.assertEqual(gh_out.read_text(), "")
+            self.assertFalse(any("--dest" in c or "--no-index" in c for c in called))
+
+            # Cache hit failure falls back to online pip install cleanly.
+            called.clear()
+            def fail_noindex_once(cmd, stdout=None, stderr=None):
+                called.append(cmd)
+                return subprocess.CompletedProcess(cmd, 1 if "--no-index" in cmd else 0)
+            with patch.dict("os.environ", {
+                "RUNNER_TEMP": tmp, "GITHUB_ENV": str(gh_env), "GITHUB_OUTPUT": str(gh_out),
+                "GITHUB_REF": "refs/heads/main", "PIP_WHEEL_DIR": str(wheel_dir), "PIP_CACHE_HIT": "true",
+            }), patch.object(gates.subprocess, "run", side_effect=fail_noindex_once), redirect_stdout(io.StringIO()):
+                gates.prefetch("win32-x64", "31", "b" * 64)
+            self.assertEqual(sum("pip" in c for c in called), 2)
+            self.assertEqual(gh_out.read_text(), "")
 
         verify_step = desktop.split("- name: Verify trace ", 1)[1].split("\n      - name:", 1)[0]
         verify_script = verify_step.split("run: |\n", 1)[1]
@@ -905,6 +988,52 @@ class DesktopTest(unittest.TestCase):
                 mac.copy_app(src, dst)
                 run.assert_not_called()
                 copytree.assert_called_once_with(src, dst, symlinks=True)
+
+    def test_mac_candidate_swap_libraries_replaces_staged_bundle_only(self):
+        mac = gates.mac_candidate
+        with tempfile.TemporaryDirectory() as tmp:
+            stage_root = Path(tmp, "stage")
+            staged = stage_root / "zan-engine-abc" / "Chromium.app"
+            exe = staged / "Contents/MacOS/Chromium"
+            fw = staged / "Contents/Frameworks"
+            exe.parent.mkdir(parents=True)
+            fw.mkdir(parents=True)
+            exe.write_bytes(b"exe")
+            (fw / mac.REMOTE).write_bytes(b"old-remote")
+            (fw / mac.GPU).write_bytes(b"old-gpu")
+            src_dir = Path(tmp, "trace")
+            src_dir.mkdir()
+            (src_dir / mac.REMOTE).write_bytes(b"new-remote")
+            (src_dir / mac.GPU).write_bytes(b"new-gpu")
+            old_inode = (fw / mac.REMOTE).stat().st_ino
+            with patch.object(mac.sys, "platform", "darwin"), \
+                    patch.object(mac, "libraries", return_value=(mac.REMOTE, mac.GPU)), \
+                    patch.dict("os.environ", {"ZAN_ENGINE_STAGE_ROOT": str(stage_root)}):
+                self.assertIsNone(mac.swap_libraries(exe, src_dir / mac.REMOTE))
+            self.assertEqual((fw / mac.REMOTE).read_bytes(), b"new-remote")
+            self.assertEqual((fw / mac.GPU).read_bytes(), b"new-gpu")
+            # Atomic replace avoids overwriting an executed Mach-O inode in place.
+            self.assertNotEqual((fw / mac.REMOTE).stat().st_ino, old_inode)
+
+            # Reject paths outside zan-engine-* staging or inside .engine cache.
+            engine_app = Path(tmp, ".engine", "zan-engine-x", "Chromium.app")
+            engine_exe = engine_app / "Contents/MacOS/Chromium"
+            (engine_app / "Contents/Frameworks").mkdir(parents=True)
+            engine_exe.parent.mkdir(parents=True)
+            engine_exe.write_bytes(b"exe")
+            with patch.object(mac.sys, "platform", "darwin"), \
+                    patch.object(mac, "libraries", return_value=(mac.REMOTE, mac.GPU)):
+                with self.assertRaisesRegex(RuntimeError, "staged macOS browser bundle"):
+                    mac.swap_libraries(engine_exe, src_dir / mac.REMOTE)
+
+            # Symlink destination is refused.
+            (fw / mac.REMOTE).unlink()
+            (fw / mac.REMOTE).symlink_to(src_dir / mac.REMOTE)
+            with patch.object(mac.sys, "platform", "darwin"), \
+                    patch.object(mac, "libraries", return_value=(mac.REMOTE, mac.GPU)), \
+                    patch.dict("os.environ", {"ZAN_ENGINE_STAGE_ROOT": str(stage_root)}):
+                with self.assertRaisesRegex(RuntimeError, "Invalid candidate destination"):
+                    mac.swap_libraries(exe, src_dir / mac.REMOTE)
 
 
 if __name__ == "__main__":
