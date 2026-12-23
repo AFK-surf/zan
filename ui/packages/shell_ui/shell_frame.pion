@@ -8460,17 +8460,6 @@ pub struct ShellCover {
   pub gone : (view::View) -> Double
 }
 
-///| Whether the ground under what a surface draws is the host's, none of the surface's own: a translucent window's one
-///| tint over the system's backdrop, which the docked sidebar draws nothing over (`build_embedded_sidebar`). Said by the
-///| surface for all it holds; false where none says (a ground of its own).
-let shell_host_ground : ui::Context[Bool] = ui::Context::new(fn() { false }, same=fn(a : Bool, b : Bool) { a == b })
-
-///| Whether `v` lies on the host's ground (`shell_host_ground`), followed. Glass there has nothing of its surface's
-///| under it to frost and comes out a flat grey: what floats over such a ground is drawn as its own ground alone.
-pub fn shell_on_host_ground(v : view::View) -> Bool {
-  shell_host_ground.get(v)
-}
-
 ///| building a page column. Reuses the exact Space-tinted frame ground,
 ///| traffic-light inset, flat navigation buttons, non-glass `build_address_capsule`,
 ///| Favorites grid, Folders, Today divider, tab rows, and Space carousel bar.
@@ -8571,7 +8560,6 @@ pub fn build_embedded_sidebar(
     let d = (model.dock)()
     (model.window_translucent)() && (d.sidebar_open || rail_active()) && !d.sidebar_docking
   }
-  shell_host_ground.provide_by(root, surface_translucent)
   let _ = root.ground(view::Live::By(fn() {
     if surface_translucent() { 0x00000000L } else { frame_stops()[0] }
   })).fill()

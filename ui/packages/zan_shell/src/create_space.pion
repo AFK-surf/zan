@@ -7,7 +7,6 @@
 import "headless"
 import "lg"
 import "motion"
-import "paint"
 import "proto"
 import "shell_ui"
 import "signals"
@@ -269,12 +268,9 @@ fn cs_room(layer : view::View, want : Double) -> Double {
 ///| A menu's card at `menu_at`, `w` wide, inside the view: a modal layer (Tab and the keys stay in it) over a scrim that
 ///| closes it, coming and going as every menu of the shell does (`shell_menu_show` / `shell_menu_reveal`).
 ///| When `arrow` is true, renders as a single-layer Liquid Glass system popover with an integrated rounded-triangle
-///| arrow pointing at the anchor's horizontal center. Over the host's ground (a translucent window's:
-///| `shell_ui::shell_on_host_ground`) glass has nothing of this surface's under it to frost, and the card is its ground
-///| alone there, in the same shape, as the sidebar's own menus are; it is made anew where the ground under it changes
-///| hands as it stands open.
+///| arrow pointing at the anchor's horizontal center. It is glass on the sidebar's ground and on the host's alike (a
+///| translucent window's, let through it where nothing of this surface's lies under the card).
 fn cs_menu_card(layer : view::View, at : signals::Signal[(Double, Double, Bool, Double)], query : ui::Field, on : () -> Bool, close : () -> Unit, w : () -> Double, body : (view::View) -> Unit, pad~ : Double = CTX_CARD_PAD, arrow~ : Bool = false, on_escape~ : Option[() -> Unit] = None) -> Unit {
-  let bare = fn() { shell_ui::shell_on_host_ground(layer) }
   shell_ui::shell_menu_show(layer, on, fn(m : view::View) -> Unit {
     // (the modal layer takes the keys: Escape closes it, or ends the search's preedit where one reaches it)
     let _ = m.over(true).modal(on).on_key(fn(k : view::Key) -> Bool {
@@ -330,19 +326,7 @@ fn cs_menu_card(layer : view::View, at : signals::Signal[(Double, Double, Bool, 
       let ground = fn() { sidebar_menu_ground_for(lg::is_dark_in(card)) }
       let shadow = fn() { shell_ui::shell_popover_shadow(lg::is_dark_in(card), room=card_room()) }
       let edge = fn() { (0.5, shell_ui::shell_popover_edge_color(lg::is_dark_in(card))) }
-      if signals::untracked(bare) {
-        let _ = card.radius(view::Live::Is(CTX_CARD_R)).clips(view::Live::Is(true))
-        .edge(view::Live::By(edge)).shadow(view::Live::By(shadow)).shadow_outside(view::Live::Is(true))
-        if arrow {
-          // (the popover's own shape, its arrow with it, drawn as glass made solid is: paint's Glass::ground)
-          let _ = card.glass(view::Live::By(fn() {
-            let (x, _, up, ax) = place()
-            Some(paint::Glass::ground(solid=ground()).with_arrow(if up { 2 } else { 1 }, offset=ax - x))
-          }))
-        } else {
-          let _ = card.ground(view::Live::By(ground))
-        }
-      } else if arrow {
+      if arrow {
         let _ = lg::liquid_popover_surface_decorate(
           card,
           radius=CTX_CARD_R,
@@ -375,7 +359,7 @@ fn cs_menu_card(layer : view::View, at : signals::Signal[(Double, Double, Bool, 
         (px, if up { 1.0 } else { 0.0 })
       }, body=inner)
     })
-  }, key_by=fn() { if bare() { "ground" } else { "" } })
+  })
 }
 
 ///| The face of a Space's icon `icon_by` gives, `size` big: its glyph or emoji, or for none ("") a ring, struck through
