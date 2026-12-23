@@ -1508,7 +1508,9 @@ bool SetWindowPointerGatePlatform(views::Widget* widget,
       screen->DIPToScreenRect(overlay, gfx::Rect(x, y, width, height));
   WinPointerGateState next;
   next.overlay = overlay;
-  next.child = static_cast<HWND>(native_view);
+  next.child = IsWinRemoteNativeHandle(native_view)
+                   ? nullptr
+                   : static_cast<HWND>(native_view);
   next.gate_px = RECT{px.x(), px.y(), px.right(), px.bottom()};
   next.orig_ex = orig_ex;
   next.dragging_card = was_dragging;

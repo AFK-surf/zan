@@ -835,6 +835,8 @@ def build_win_pointer_gate_cpp_source() -> str:
 #include <iostream>
 #include <map>
 
+#include "chrome/browser/ui/zan/zan_remote_gpu_win.h"
+
 #define CALLBACK
 using UINT = unsigned int;
 using UINT_PTR = uintptr_t;
@@ -1154,7 +1156,15 @@ def main() -> None:
         build_win_pointer_gate_cpp_source(),
         "onboarding_win_pointer_gate_test",
         prefix="zan-win-pointer-gate-",
-        include_overlay=False,
+        include_overlay=True,
+        mock_headers={
+            "base/functional/callback_forward.h": (
+                "namespace base {\n"
+                "class RepeatingClosure {};\n"
+                "template <class T> class RepeatingCallback {};\n"
+                "}  // namespace base\n"
+            ),
+        },
     )
 
 
