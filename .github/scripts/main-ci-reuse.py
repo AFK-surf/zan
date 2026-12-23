@@ -15,22 +15,78 @@ GROUP_WRITERS = {
     "updater": {"Pion Updater Tests"},
     "updater_win": {"Pion Updater Tests (Windows)"},
     "installer": {"Windows Single-File Pion+Invar SFX E2E Smoke"},
-    "ui": {"Native GPU UI (Pion+Invar macOS Tests & AppKit Smoke)",
-           "Native UI Offline Tests (C++20 Sanitizers & Python)",
-           "Native GPU UI (Pion+Invar Windows DLL & Win32 Embed Smoke)"},
+    "ui_mac": {"Native GPU UI (Pion+Invar macOS Tests & AppKit Smoke)"},
+    "ui_offline": {"Native UI Offline Tests (C++20 Sanitizers & Python)"},
+    "ui_win": {"Native GPU UI (Pion+Invar Windows DLL & Win32 Embed Smoke)"},
     "patch_cold": {"Patch Manifest Cold Check"},
 }
 INPUTS = ("ui/deps.env", "installer/deps.env", "updater/pion/pion.toml", "updater/pion/pion.lock")
+REACH_INPUTS = ("ui/packages/shell_ui/pion.lock", "ui/packages/zan_shell/pion.lock")
 GROUP_PUSH_INPUTS = {
-    "ui": ("ui/packages/shell_ui/pion.lock", "ui/packages/zan_shell/pion.lock"),
+    "ui_mac": REACH_INPUTS,
+    "ui_win": REACH_INPUTS,
     "patch_cold": ("engine/VERSION", "engine-manifest.json", "engine/patches/manifest.json"),
 }
+# Active main pushes refresh drifted UI caches on a per-OS cooldown (idle periods cost 0).
+# Pin changes in INPUTS and GROUP_PUSH_INPUTS always bypass cooldowns and refresh immediately.
+GROUP_COOLDOWNS = {
+    "ui_offline": timedelta(minutes=60),
+    "ui_win": timedelta(minutes=60),
+    "ui_mac": timedelta(minutes=120),
+}
 
-# Push reuse checks shared pins. Scheduled refreshes also compare each group's own
-# inputs, so unrelated commits do not invalidate every cache on main.
+# Push reuse checks shared pins and per-OS path drift + cooldowns. Scheduled refreshes compare
+# each group's own inputs, so unrelated or other-OS commits do not invalidate every cache on main.
 UPDATER_PATHS = ("updater/",)
 ICON_PACK_PATHS = ("ui/scripts/deps-icons.sh", "ui/scripts/gen_icon_pack.py", "ui/scripts/icon_map.txt",
                    "ui/scripts/icon_pack_empty/")
+UI_BASE_PATHS = ("ui/deps.env", "ui/packages/", "ui/native/", "ui/scripts/", "engine/overlay/",
+                 "installer/deps.env", "updater/pion/pion.toml", "updater/pion/pion.lock")
+WIN_ONLY_EXCLUDES = (
+    ":(exclude,glob)ui/native/*_win.*",
+    ":(exclude,glob)ui/native/*_win_*",
+    ":(exclude,glob)ui/native/win_*",
+    ":(exclude,glob)ui/scripts/run_win_*",
+    ":(exclude,glob)ui/scripts/build-win-*",
+    ":(exclude,glob)ui/scripts/win_*",
+    ":(exclude,glob)ui/scripts/*_win_*",
+    ":(exclude,glob)ui/scripts/*_win.*",
+    ":(exclude,glob)ui/scripts/compact_header_policy_test.*",
+    ":(exclude,glob)ui/scripts/context_menu_hooks_test.*",
+    ":(exclude,glob)ui/scripts/little_zan_backdrop_test.*",
+    ":(exclude,glob)ui/scripts/real_browser/windows.py",
+    ":(exclude,glob)ui/packages/frame_log/desktop_win.cpp",
+    ":(exclude,glob)engine/overlay/**/*_win.*",
+    ":(exclude,glob)engine/overlay/**/*_win_*",
+    ":(exclude,glob)engine/overlay/**/win_*",
+    ":(exclude,glob)engine/overlay/**/*_d3d11.*",
+)
+MAC_ONLY_EXCLUDES = (
+    ":(exclude,glob)ui/native/zan_gpu.c",
+    ":(exclude,glob)ui/native/zan_remote.m",
+    ":(exclude,glob)ui/native/*_mac.*",
+    ":(exclude,glob)ui/native/*_mac_*",
+    ":(exclude,glob)ui/native/mac_*",
+    ":(exclude,glob)ui/scripts/build-mac-*",
+    ":(exclude,glob)ui/scripts/mac_*",
+    ":(exclude,glob)ui/scripts/*_mac_*",
+    ":(exclude,glob)ui/scripts/*_mac.*",
+    ":(exclude,glob)ui/scripts/appkit_*",
+    ":(exclude,glob)ui/scripts/remote_*.m",
+    ":(exclude,glob)ui/scripts/remote_test.sh",
+    ":(exclude,glob)ui/scripts/little_zan_present_test.mm",
+    ":(exclude,glob)ui/scripts/check_macos_platform*",
+    ":(exclude,glob)ui/scripts/real_browser/mac*.py",
+    ":(exclude,glob)ui/packages/frame_log/desktop_mac.mm",
+    ":(exclude,glob)engine/overlay/**/*.mm",
+    ":(exclude,glob)engine/overlay/**/*_mac.*",
+    ":(exclude,glob)engine/overlay/**/*_mac_*",
+    ":(exclude,glob)engine/overlay/**/mac_*",
+    ":(exclude,glob)engine/overlay/**/*_metal.*",
+)
+LINUX_ONLY_EXCLUDES = (
+    ":(exclude,glob)ui/packages/frame_log/desktop_linux.cpp",
+)
 GROUP_PATHS = {
     "updater": UPDATER_PATHS,
     "updater_win": (*UPDATER_PATHS, "ui/deps.env"),
@@ -38,8 +94,9 @@ GROUP_PATHS = {
     # installer/ui with the Invar revision in ui/deps.env and the icon pack deps-icons.sh
     # writes, independently of ui/packages.
     "installer": (*UPDATER_PATHS, "ui/deps.env", "installer/", "scripts/release/", *ICON_PACK_PATHS),
-    "ui": ("ui/deps.env", "ui/packages/", "ui/native/", "ui/scripts/", "engine/overlay/",
-           "installer/deps.env", "updater/pion/pion.toml", "updater/pion/pion.lock"),
+    "ui_offline": UI_BASE_PATHS,
+    "ui_win": (*UI_BASE_PATHS, *MAC_ONLY_EXCLUDES, *LINUX_ONLY_EXCLUDES),
+    "ui_mac": (*UI_BASE_PATHS, *WIN_ONLY_EXCLUDES, *LINUX_ONLY_EXCLUDES),
     "patch_cold": ("engine/VERSION", "engine-manifest.json", "engine/patches/manifest.json"),
 }
 MAX_RUNS = 30
@@ -64,11 +121,14 @@ def reuse(head, schedule, groups, api, now):
                 return skip
             skip.update(("browser", "leak_long", "updater_win_sfx", "ui_win_pr"))
 
-        # Walk newest first. Each job list answers all outstanding groups. Both UI
-        # writers must have succeeded together, and no-op runs never extend a group's window.
+        # Walk newest first. Each job list answers all outstanding groups independently,
+        # and no-op runs never extend a group's window.
+        def group_window(g):
+            return timedelta(hours=24 if schedule or g in GROUP_COOLDOWNS else 4)
+
         pending = set(groups) & GROUP_WRITERS.keys()
-        window = timedelta(hours=24 if schedule else 4)
-        since = (now - window).strftime("%Y-%m-%dT%H:%M:%SZ")
+        fetch_window = max((group_window(g) for g in pending), default=timedelta(hours=4))
+        since = (now - fetch_window).strftime("%Y-%m-%dT%H:%M:%SZ")
         recent = runs(f"branch=main&created=%3E{since}")
         for run in sorted(recent, key=lambda r: r["created_at"], reverse=True)[:MAX_RUNS]:
             if not pending:
@@ -76,8 +136,12 @@ def reuse(head, schedule, groups, api, now):
             if run["head_branch"] != "main" or run["event"] not in ("push", "schedule", "workflow_dispatch"):
                 continue
             created = datetime.strptime(run["created_at"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
-            if not timedelta() <= now - created < window:
+            age = now - created
+            if not timedelta() <= age < fetch_window:
                 continue
+            pending = {g for g in pending if age < group_window(g)}
+            if not pending:
+                break
             jobs = api(f"runs/{run['id']}/jobs?per_page=100")["jobs"]
             succeeded = {j["name"] for j in jobs if j["conclusion"] == "success"}
             covered = {group for group in pending if GROUP_WRITERS[group] <= succeeded}
@@ -97,6 +161,14 @@ def reuse(head, schedule, groups, api, now):
                 covered = {
                     g for g in covered
                     if g not in GROUP_PUSH_INPUTS or unchanged(base, head, GROUP_PUSH_INPUTS[g])
+                }
+                if not covered:
+                    continue
+                covered = {
+                    g for g in covered
+                    if g not in GROUP_COOLDOWNS
+                    or unchanged(base, head, GROUP_PATHS[g])
+                    or age < GROUP_COOLDOWNS[g]
                 }
                 if not covered:
                     continue

@@ -153,8 +153,8 @@ $(<"$out_file")"
   fi
   local want_sfx=$want_updater_win
   if [[ "$event" == schedule ]]; then want_sfx=false; fi
-  printf -v want 'updater=%s\nupdater_win=%s\nupdater_win_sfx=%s\ninstaller=%s\nui=%s\nui_win_pr=%s\nbrowser=%s\nleak_long=%s\n' \
-    "${want_updater}" "${want_updater_win}" "$want_sfx" "${want_installer}" "${want_ui}" "${want_ui_win_pr}" "${want_browser}" "${want_leak_long}"
+  printf -v want 'updater=%s\nupdater_win=%s\nupdater_win_sfx=%s\ninstaller=%s\nui_mac=%s\nui_offline=%s\nui_win=%s\nui_win_pr=%s\nbrowser=%s\nleak_long=%s\n' \
+    "${want_updater}" "${want_updater_win}" "$want_sfx" "${want_installer}" "${want_ui}" "${want_ui}" "${want_ui}" "${want_ui_win_pr}" "${want_browser}" "${want_leak_long}"
   if [[ "${got}" != "${want}" ]]; then
     fail "${name}: got:
 ${got}
@@ -618,7 +618,7 @@ expr = m_if.group(1).strip()
 
 def eval_gh_if(expr_str, ui, event_name, draft, ui_win_pr=False, only_job=""):
     py = expr_str
-    py = py.replace("needs.changes.outputs.ui == 'true'", str(ui))
+    py = re.sub(r"needs\.changes\.outputs\.ui(?:_(?:mac|offline|win))? == 'true'", str(ui), py)
     py = py.replace("needs.changes.outputs.ui_win_pr == 'true'", str(ui_win_pr))
     py = py.replace("github.event_name != 'pull_request'", str(event_name != "pull_request"))
     py = py.replace("github.event_name != 'workflow_dispatch'", str(event_name != "workflow_dispatch"))
@@ -657,15 +657,15 @@ if "          bash ui/scripts/verify-native-ui.sh --macos-only\n" not in m_mac.g
 # ...and on pull requests too, where native-ui does not: the offline half is one cheap Linux runner
 m_off_if = re.search(r"(?m)^    if:\s*(.+)$", m_off.group("body"))
 off_expr = m_off_if and m_off_if.group(1).strip()
-if off_expr != "needs.changes.outputs.ui == 'true' && (github.event_name != 'workflow_dispatch' || needs.changes.outputs.only_job == '' || needs.changes.outputs.only_job == 'native-ui-offline')":
-    sys.exit(f"ci.yml native-ui-offline must run whenever ui changed, pull requests included: {off_expr!r}")
+if off_expr != "needs.changes.outputs.ui_offline == 'true' && (github.event_name != 'workflow_dispatch' || needs.changes.outputs.only_job == '' || needs.changes.outputs.only_job == 'native-ui-offline')":
+    sys.exit(f"ci.yml native-ui-offline must run whenever ui_offline changed, pull requests included: {off_expr!r}")
 for label, ui, ev, draft, want in cases:
     if want and not eval_gh_if(off_expr, ui, ev, draft):
         sys.exit(f"ci.yml native-ui-offline must run whenever native-ui does ({label})")
 
 m_win = re.search(r"(?m)^  native-ui-win:\n(?P<body>(?:(?:    .*|)\n)+?)(?=^  [a-zA-Z0-9_-]+:|\Z)", text)
-if not m_win or "if: needs.changes.outputs.ui == 'true'" not in m_win.group("body"):
-    sys.exit("ci.yml native-ui-win must keep if: needs.changes.outputs.ui == 'true'")
+if not m_win or "if: needs.changes.outputs.ui_win == 'true'" not in m_win.group("body"):
+    sys.exit("ci.yml native-ui-win must keep if: needs.changes.outputs.ui_win == 'true'")
 
 m_win_if = re.search(r"(?m)^    if:\s*(.+)$", m_win.group("body"))
 win_expr = m_win_if and m_win_if.group(1).strip()
@@ -1389,7 +1389,7 @@ OUT_FILE="${WORK}/out.${PART}.txt"
 : > "${OUT_FILE}"
 EVENT_NAME=merge_group PR_BASE_SHA="${BASE_SHA}" PUSH_BEFORE_SHA="${BASE_SHA}" MERGE_GROUP_BASE_SHA="" HEAD_SHA="${HEAD}" \
   REPO_DIR="${REPO}" GITHUB_OUTPUT="${OUT_FILE}" bash "${SCRIPT}" 2>/dev/null
-grep -qx 'ui=true' "${OUT_FILE}" || fail "merge_group read a base other than MERGE_GROUP_BASE_SHA: $(cat "${OUT_FILE}")"
+grep -qx 'ui_mac=true' "${OUT_FILE}" && grep -qx 'ui_offline=true' "${OUT_FILE}" && grep -qx 'ui_win=true' "${OUT_FILE}" || fail "merge_group read a base other than MERGE_GROUP_BASE_SHA: $(cat "${OUT_FILE}")"
 PASS_COUNT=$((PASS_COUNT + 1))
 
 # 16. patch_cold: what patch-manifest.mjs cold-check reads switches it on; the rest of the repository does not, and
@@ -1509,14 +1509,20 @@ if len(reach_hash_calls) != 1:
 if len(re.findall(r"zan-(?:macos|win)-reach-v1-[^\n]*\$\{\{ needs\.changes\.outputs\.reach_hash \}\}", text)) < 4:
     sys.exit("ci.yml must use needs.changes.outputs.reach_hash for macOS/Windows reach cache keys and restore-keys")
 reach_inputs = {p for call in reach_hash_calls for p in re.findall(r"'([^']+)'", call)}
-ui_push_inputs = set(reuse["INPUTS"]) | set(reuse["GROUP_PUSH_INPUTS"].get("ui", ()))
-if not reach_inputs <= ui_push_inputs:
-    sys.exit(f"main-ci-reuse.py UI push inputs missing reach cache key inputs: {sorted(reach_inputs - ui_push_inputs)}")
+for ui_group in ("ui_mac", "ui_win"):
+    ui_push_inputs = set(reuse["INPUTS"]) | set(reuse["GROUP_PUSH_INPUTS"].get(ui_group, ()))
+    if not reach_inputs <= ui_push_inputs:
+        sys.exit(f"main-ci-reuse.py {ui_group} push inputs missing reach cache key inputs: {sorted(reach_inputs - ui_push_inputs)}")
+if set(reuse["GROUP_COOLDOWNS"]) != {"ui_offline", "ui_win", "ui_mac"}:
+    sys.exit(f"main-ci-reuse.py unexpected GROUP_COOLDOWNS keys: {sorted(reuse['GROUP_COOLDOWNS'])}")
 for source in (text, read(".github/actions/setup-win-pion/action.yml")):
     for guard in re.findall(r"(?m)^ +if: (.+)\n +uses: actions/cache/save@", source):
         if not guard.startswith("github.ref == 'refs/heads/main' && steps."):
             sys.exit(f"main cache saves must include scheduled and manual main runs: {guard}")
-for line in ("      ui_win_pr: ${{ steps.filter.outputs.ui_win_pr }}\n",
+for line in ("      ui_mac: ${{ steps.filter.outputs.ui_mac }}\n",
+             "      ui_offline: ${{ steps.filter.outputs.ui_offline }}\n",
+             "      ui_win: ${{ steps.filter.outputs.ui_win }}\n",
+             "      ui_win_pr: ${{ steps.filter.outputs.ui_win_pr }}\n",
              "      only_job: ${{ steps.only_job.outputs.only_job }}\n",
              "      patch_cold: ${{ steps.filter.outputs.patch_cold }}\n",
              "          MERGE_GROUP_BASE_SHA: ${{ github.event.merge_group.base_sha }}\n",
@@ -1722,10 +1728,10 @@ python3 -I -B - "${JUDGE}" <<'PY'
 import contextlib, io, json, os, runpy, subprocess, sys
 judge = sys.argv[1]
 JOBS = ("updater", "updater-win", "updater-win-sfx", "win-installer-smoke", "native-ui", "native-ui-offline", "native-ui-win", "browser-mac", "browser-win", "patch-cold-check")
-FALSE = dict(updater="false", updater_win="false", updater_win_sfx="false", installer="false", ui="false", ui_win_pr="false", browser="false", leak_long="false",
+FALSE = dict(updater="false", updater_win="false", updater_win_sfx="false", installer="false", ui_mac="false", ui_offline="false", ui_win="false", ui_win_pr="false", browser="false", leak_long="false",
              patch_cold="false")
-DUE = {"updater": "updater", "updater-win": "updater_win", "updater-win-sfx": "updater_win_sfx", "win-installer-smoke": "installer", "native-ui": "ui",
-       "native-ui-offline": "ui", "native-ui-win": "ui", "browser-mac": "browser", "browser-win": "browser", "patch-cold-check": "patch_cold"}
+DUE = {"updater": "updater", "updater-win": "updater_win", "updater-win-sfx": "updater_win_sfx", "win-installer-smoke": "installer", "native-ui": "ui_mac",
+       "native-ui-offline": "ui_offline", "native-ui-win": "ui_win", "browser-mac": "browser", "browser-win": "browser", "patch-cold-check": "patch_cold"}
 
 def needs(outputs=None, changes="success", only_job="", **results):
     outputs = {**FALSE, **(outputs or {})}
@@ -1757,7 +1763,7 @@ ALL = {k: "true" for k in FALSE}
 cases = [
     ("everything due and green", needs(ALL), {}, 0),
     ("docs only: every job skipped as planned", needs(), {}, 0),
-    ("ui and browser: both platforms and their browser gates pass", needs({"ui": "true", "browser": "true"}), {}, 0),
+    ("ui and browser: both platforms and their browser gates pass", needs({"ui_mac": "true", "ui_offline": "true", "ui_win": "true", "browser": "true"}), {}, 0),
     ("merge group: everything due and green", needs(ALL), {"event": "merge_group", "draft": ""}, 0),
     ("push: everything due and green", needs(ALL), {"event": "push", "draft": ""}, 0),
     ("Mac desktop skipped", needs(ALL, browser_mac="skipped"), {}, 1),
@@ -1767,13 +1773,14 @@ cases = [
     ("classification skipped", needs(changes="skipped"), {}, 1),
     ("classification cancelled after writing its outputs", {**needs(), "changes": {"result": "cancelled", "outputs": FALSE}}, {}, 1),
     ("classification output missing", {**needs(), "changes": {"result": "success", "outputs": {k: v for k, v in FALSE.items() if k != "patch_cold"}}}, {}, 1),
-    ("classification output malformed", needs({"ui": ""}), {}, 1),
+    ("classification output malformed", needs({"ui_mac": ""}), {}, 1),
     ("due job failed", needs(ALL, updater="failure"), {}, 1),
     ("due job cancelled", needs(ALL, native_ui_win="cancelled"), {}, 1),
     ("due job skipped", needs({"patch_cold": "true"}, patch_cold_check="skipped"), {}, 1),
-    ("merge group: native-ui skipped although due", needs({"ui": "true"}, native_ui="skipped"), {"event": "merge_group", "draft": ""}, 1),
-    ("merge group: native-ui-offline failed", needs({"ui": "true"}, native_ui_offline="failure"), {"event": "merge_group", "draft": ""}, 1),
-    ("merge group: ui on both halves of the native UI gate", needs({"ui": "true"}), {"event": "merge_group", "draft": ""}, 0),
+    ("merge group: native-ui skipped although due", needs({"ui_mac": "true", "ui_offline": "true", "ui_win": "true"}, native_ui="skipped"), {"event": "merge_group", "draft": ""}, 1),
+    ("merge group: native-ui-offline failed", needs({"ui_mac": "true", "ui_offline": "true", "ui_win": "true"}, native_ui_offline="failure"), {"event": "merge_group", "draft": ""}, 1),
+    ("merge group: ui on all halves of the native UI gate", needs({"ui_mac": "true", "ui_offline": "true", "ui_win": "true"}), {"event": "merge_group", "draft": ""}, 0),
+    ("push: independent ui_offline + ui_win refresh while ui_mac skipped", needs({"ui_offline": "true", "ui_win": "true"}), {"event": "push", "draft": ""}, 0),
     ("job not due ran anyway", needs(win_installer_smoke="success"), {}, 1),
     ("job not due failed", needs(updater_win="failure"), {}, 1),
     ("ZANSFX02 acceptance failed", needs({"updater_win": "true", "updater_win_sfx": "true"}, updater_win_sfx="failure"), {}, 1),
@@ -1792,14 +1799,15 @@ for label, event, draft, outputs, only_job, due in (
     ("ready PR (all + win narrow)", "pull_request", "false", ALL, "", PR_JOBS_WIN),
     ("draft PR (all + win narrow)", "pull_request", "true", ALL, "", PR_JOBS_WIN),
     ("ready PR (non-win)", "pull_request", "false", {**ALL, "ui_win_pr": "false"}, "", PR_JOBS),
-    ("UI-only non-Win PR", "pull_request", "false", {"ui": "true", "browser": "true"}, "", {"native-ui-offline"}),
-    ("UI-only Win PR", "pull_request", "false", {"ui": "true", "ui_win_pr": "true", "browser": "true"}, "", {"native-ui-offline", "native-ui-win"}),
+    ("UI-only non-Win PR", "pull_request", "false", {"ui_mac": "true", "ui_offline": "true", "ui_win": "true", "browser": "true"}, "", {"native-ui-offline"}),
+    ("UI-only Win PR", "pull_request", "false", {"ui_mac": "true", "ui_offline": "true", "ui_win": "true", "ui_win_pr": "true", "browser": "true"}, "", {"native-ui-offline", "native-ui-win"}),
     ("queued group", "merge_group", "", ALL, "", set(JOBS)),
     ("push without proof", "push", "", ALL, "", set(JOBS)),
     ("verified push with cold caches", "push", "", {**ALL, "browser": "false", "leak_long": "false", "updater_win_sfx": "false", "ui_win_pr": "false"}, "", set(JOBS) - {"browser-mac", "browser-win", "updater-win-sfx"}),
     ("verified warm push", "push", "", FALSE, "", set()),
     ("scheduled warm", "schedule", "", {DUE[j]: "true" for j in WARM}, "", WARM),
-    ("scheduled UI only", "schedule", "", {"ui": "true"}, "", {"native-ui", "native-ui-offline", "native-ui-win"}),
+    ("scheduled UI only", "schedule", "", {"ui_mac": "true", "ui_offline": "true", "ui_win": "true"}, "", {"native-ui", "native-ui-offline", "native-ui-win"}),
+    ("scheduled Win+Offline UI only", "schedule", "", {"ui_offline": "true", "ui_win": "true"}, "", {"native-ui-offline", "native-ui-win"}),
     ("idle schedule", "schedule", "", FALSE, "", set()),
     ("manual full", "workflow_dispatch", "", ALL, "", set(JOBS)),
     ("manual only updater-win-sfx", "workflow_dispatch", "", ALL, "updater-win-sfx", {"updater-win-sfx"}),
@@ -1822,8 +1830,8 @@ cases.extend([
     ("schedule with browser", needs({"browser": "true"}, browser_mac="skipped", browser_win="skipped"), {"event": "schedule"}, 1),
     ("schedule with leak gate", needs({"leak_long": "true"}), {"event": "schedule"}, 1),
     ("schedule with ui_win_pr", needs({"ui_win_pr": "true"}), {"event": "schedule"}, 1),
-    ("PR ui_win_pr without ui", needs({"ui_win_pr": "true"}), {"event": "pull_request"}, 1),
-    ("merge_group ui_win_pr without ui", needs({"ui_win_pr": "true"}), {"event": "merge_group"}, 1),
+    ("PR ui_win_pr without ui_win", needs({"ui_win_pr": "true"}), {"event": "pull_request"}, 1),
+    ("merge_group ui_win_pr without ui_win", needs({"ui_win_pr": "true"}), {"event": "merge_group"}, 1),
     ("empty dispatch", needs(), {"event": "workflow_dispatch"}, 1),
     ("dispatch unknown only_job", needs(ALL, only_job="nonexistent"), {"event": "workflow_dispatch"}, 1),
     ("pull_request with only_job", needs(ALL, only_job="native-ui-win"), {"event": "pull_request"}, 1),
@@ -1913,7 +1921,7 @@ win = "Native GPU UI (Pion+Invar Windows DLL & Win32 Embed Smoke)"
 linux = "Pion Updater Tests"
 writers = [mac, offline, win, linux, "Pion Updater Tests (Windows)", "Windows Single-File Pion+Invar SFX E2E Smoke",
            "Patch Manifest Cold Check"]
-verified = {"updater", "updater_win", "installer", "ui", "patch_cold"}
+verified = {"updater", "updater_win", "installer", "ui_mac", "ui_offline", "ui_win", "patch_cold"}
 full = verified | {"browser", "leak_long", "updater_win_sfx", "ui_win_pr"}
 scheduled = verified - {"updater"}
 
@@ -1971,14 +1979,17 @@ elif mode == "window":
     check("only no-op runs", verified, recent=[run("push", id=2)])
     check("skipped writers", verified, succeeded=[])
     check("wrong branch", verified, recent=[run("push", head_branch="topic")])
-    check("expired", verified, recent=[run("schedule", 4)])
+    check("expired", verified - {"ui_mac", "ui_offline", "ui_win"}, recent=[run("schedule", 4)])
+    check("expired 24h", verified, recent=[run("schedule", 24)])
     check("unavailable commit", verified, recent=[run("push", head_sha="0" * 40)])
     check("Linux only", verified - {"updater"}, succeeded=[linux])
-    check("macOS only", verified, succeeded=[mac])
-    check("both desktops", verified - {"ui"}, succeeded=[mac, offline, win])
+    check("macOS only", verified - {"ui_mac"}, succeeded=[mac])
+    check("offline only", verified - {"ui_offline"}, succeeded=[offline])
+    check("win only", verified - {"ui_win"}, succeeded=[win])
+    check("all three UI writers", verified - {"ui_mac", "ui_offline", "ui_win"}, succeeded=[mac, offline, win])
     history = [run("push", 2, id=3), warm]
-    check("separate UI runs", verified, recent=history, succeeded=[mac], older=[offline, win])
-    check("independent windows", verified - {"ui", "updater"}, recent=history, succeeded=[linux], older=[mac, offline, win])
+    check("separate UI runs", verified - {"ui_mac", "ui_offline", "ui_win"}, recent=history, succeeded=[mac], older=[offline, win])
+    check("independent windows", verified - {"ui_mac", "ui_offline", "ui_win", "updater"}, recent=history, succeeded=[linux], older=[mac, offline, win])
     check("newest writer wins", verified, recent=[*history[:1], run("push", head_sha="0"*40)], older=writers)
 
     check("main list unavailable", verified, recent=None)
@@ -2005,19 +2016,144 @@ elif mode == "window":
 elif mode == "scheduled":
     same = [run("schedule", 23, head_sha=head)]
     check("same SHA", set(), event="schedule", recent=same, cli=True)
-    check("partial", scheduled - {"ui"}, event="schedule", recent=same, succeeded=[mac, offline, win], cli=True)
-    check("partial UI", scheduled, event="schedule", recent=same, succeeded=[mac])
+    check("partial", scheduled - {"ui_mac", "ui_offline", "ui_win"}, event="schedule", recent=same, succeeded=[mac, offline, win], cli=True)
+    check("partial UI", scheduled - {"ui_mac"}, event="schedule", recent=same, succeeded=[mac])
     check("unavailable base", scheduled, event="schedule", recent=[run("push", head_sha="0" * 40)])
     check("expired", scheduled, event="schedule", recent=[run("push", 24, head_sha=head)])
     check("API failure", scheduled, event="schedule", recent=None)
     check("missing token", scheduled, event="schedule", recent=same, token="", cli=True)
+elif mode.startswith("cooldown-"):
+    # Explicit fixed clock for exact minute-boundary assertions on push: main.
+    # mode = cooldown-<minutes>:<kind> where kind in {shared, win, mac, linux, nodrift}
+    spec, _ = mode[len("cooldown-"):].split(":", 1)
+    mins = int(spec)
+    now = datetime(2026, 12, 23, 12, 0, 0, tzinfo=timezone.utc)
+    def mk_api(age_mins, writer_list=writers, newer=None):
+        rows = []
+        if newer is not None:
+            rows.append(newer)
+        created_ts = (now - timedelta(minutes=age_mins)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        rows.append(dict(name="CI (Native UI & Updater)", event="push", head_sha=base,
+                         head_branch="main", status="completed", conclusion="success", id=10,
+                         created_at=created_ts))
+        def api(path):
+            if "event=merge_group" in path:
+                return {"workflow_runs": [group]}
+            if "branch=main" in path:
+                return {"workflow_runs": rows}
+            if path == "runs/10/jobs?per_page=100":
+                return jobs(writer_list)
+            if newer is not None and path == f"runs/{newer['id']}/jobs?per_page=100":
+                return jobs(newer["_writers"])
+            raise KeyError(path)
+        return api
+    reuse_fn = entry["reuse"]
+    def active_at(age_mins, newer=None):
+        skipped = reuse_fn(head, False, verified, mk_api(age_mins, newer=newer), now)
+        return verified - skipped
+    kind = mode.split(":", 2)[1]
+    if kind == "shared":
+        if mins == 59:
+            want = set()
+        elif mins in (60, 119):
+            want = {"ui_offline", "ui_win"}
+        elif mins == 120:
+            want = {"ui_offline", "ui_win", "ui_mac"}
+        else:
+            sys.exit(f"unexpected cooldown-shared minute {mins}")
+    elif kind == "win":
+        want = {"ui_offline", "ui_win"} if mins >= 60 else set()
+    elif kind == "mac":
+        want = {"ui_offline", "ui_mac"} if mins >= 120 else ({"ui_offline"} if mins >= 60 else set())
+    elif kind == "linux":
+        want = {"ui_offline"} if mins >= 60 else set()
+    elif kind == "nodrift":
+        want = set()
+    else:
+        sys.exit(f"unexpected cooldown kind {kind}")
+    if mins >= 240:
+        want |= {"updater", "updater_win", "installer", "patch_cold"}
+    got = active_at(mins)
+    if got != want:
+        sys.exit(f"cooldown {mode}: got {got}, want {want}")
+    if mins == 300 and kind == "nodrift":
+        # Non-cooldown groups alone must not fetch job lists for runs past their 4h window.
+        job_calls = []
+        def no_job_api(path):
+            if "event=merge_group" in path:
+                return {"workflow_runs": [group]}
+            if "branch=main" in path:
+                return {"workflow_runs": [dict(
+                    name="CI (Native UI & Updater)", event="push", head_sha=base,
+                    head_branch="main", status="completed", conclusion="success", id=13,
+                    created_at=(now - timedelta(minutes=300)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                )]}
+            job_calls.append(path)
+            return jobs(writers)
+        got_nc = {"updater", "installer"} - reuse_fn(head, False, {"updater", "installer"}, no_job_api, now)
+        if got_nc != {"updater", "installer"} or job_calls:
+            sys.exit(f"5h non-cooldown push check: got={got_nc} job_calls={job_calls}")
+        # Mixed pending: prune expired non-cooldown groups before fetching jobs, keep ui_mac.
+        mixed_calls = []
+        def mixed_api(path):
+            if "event=merge_group" in path:
+                return {"workflow_runs": [group]}
+            if "branch=main" in path:
+                return {"workflow_runs": [dict(
+                    name="CI (Native UI & Updater)", event="push", head_sha=base,
+                    head_branch="main", status="completed", conclusion="success", id=14,
+                    created_at=(now - timedelta(minutes=300)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                )]}
+            mixed_calls.append(path)
+            return jobs([mac, "Windows Single-File Pion+Invar SFX E2E Smoke"])
+        got_mixed = {"ui_mac", "installer"} - reuse_fn(head, False, {"ui_mac", "installer"}, mixed_api, now)
+        if got_mixed != {"installer"} or mixed_calls != ["runs/14/jobs?per_page=100"]:
+            sys.exit(f"5h mixed push check: got={got_mixed} calls={mixed_calls}")
+    if kind == "shared" and mins == 119:
+        # Separate OS writer histories: mac refreshed 10m ago, offline+win refreshed 70m ago.
+        ts10 = (now - timedelta(minutes=10)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        ts70 = (now - timedelta(minutes=70)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        def sep_api(path):
+            if "event=merge_group" in path:
+                return {"workflow_runs": [group]}
+            if "branch=main" in path:
+                return {"workflow_runs": [
+                    dict(name="CI (Native UI & Updater)", event="push", head_sha=base,
+                         head_branch="main", status="completed", conclusion="success", id=11, created_at=ts10),
+                    dict(name="CI (Native UI & Updater)", event="push", head_sha=base,
+                         head_branch="main", status="completed", conclusion="success", id=12, created_at=ts70),
+                ]}
+            if path == "runs/11/jobs?per_page=100":
+                return jobs([mac])
+            if path == "runs/12/jobs?per_page=100":
+                return jobs([offline, win, linux, "Pion Updater Tests (Windows)",
+                             "Windows Single-File Pion+Invar SFX E2E Smoke", "Patch Manifest Cold Check"])
+            raise KeyError(path)
+        got_sep = verified - reuse_fn(head, False, verified, sep_api, now)
+        if got_sep != {"ui_offline", "ui_win"}:
+            sys.exit(f"separate OS cooldown histories: got {got_sep}, want {{'ui_offline', 'ui_win'}}")
 elif mode.startswith("schedule-"):
     wanted = set(filter(None, mode.split("-")[1:]))
     check(mode, wanted, event="schedule", recent=[run("push", 23)])
     check("expired " + mode, scheduled, event="schedule", recent=[run("push", 24)])
 elif mode.startswith("group-push-"):
-    group_name = mode.split(":", 1)[0][len("group-push-"):]
-    check(mode, {group_name})
+    group_list = set(mode.split(":", 1)[0][len("group-push-"):].split("+"))
+    if "ui_mac" in group_list or "ui_win" in group_list:
+        now = datetime(2026, 12, 23, 12, 0, 0, tzinfo=timezone.utc)
+        ts10 = (now - timedelta(minutes=10)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        recent10 = [dict(name="CI (Native UI & Updater)", event="push", head_sha=base,
+                         head_branch="main", status="completed", conclusion="success", id=1, created_at=ts10)]
+        server.mq = {"workflow_runs": [group]}
+        server.main = {"workflow_runs": recent10}
+        server.jobs = {"runs/1/jobs": jobs(writers)}
+        got10 = verified - entry["reuse"](head, False, verified, lambda p: (
+            server.mq if "event=merge_group" in p else server.main if "branch=main" in p else server.jobs[p.split("?")[0]]
+        ), now)
+        if got10 != group_list:
+            sys.exit(f"main push {mode} at 10m: {got10}, want {group_list}")
+        check(mode + " at 60m", group_list | {"ui_offline"})
+    else:
+        check(mode, group_list)
     check(mode + " without queue proof", full, mq=None, cli=True)
 else:
     check(mode, verified)
@@ -2036,11 +2172,41 @@ for MODE in queue window scheduled; do
   main_case "${CI_HEAD}" "${MODE}"
 done
 main_case "$(commit_paths docs/guide.md)" schedule-
-main_case "$(commit_paths ui/packages/zan_shell/src/sidebar.pion)" schedule-ui
+main_case "$(commit_paths ui/packages/zan_shell/src/sidebar.pion)" schedule-ui_mac-ui_offline-ui_win
+main_case "$(commit_paths engine/overlay/chrome/browser/ui/zan/zan_window_backdrop_stub.cc)" schedule-ui_mac-ui_offline-ui_win
+main_case "$(commit_paths ui/native/zan_remote_win.cpp)" schedule-ui_offline-ui_win
+main_case "$(commit_paths ui/scripts/run_win_ci.py)" schedule-ui_offline-ui_win
+main_case "$(commit_paths engine/overlay/chrome/browser/ui/zan/zan_win_flyout_region.h)" schedule-ui_offline-ui_win
+main_case "$(commit_paths ui/native/zan_remote.m)" schedule-ui_mac-ui_offline
+main_case "$(commit_paths ui/scripts/build-mac-gpu.sh)" schedule-ui_mac-ui_offline
+main_case "$(commit_paths engine/overlay/chrome/browser/ui/zan/zan_invar_view_mac.mm)" schedule-ui_mac-ui_offline
+main_case "$(commit_paths ui/packages/frame_log/desktop_linux.cpp)" schedule-ui_offline
 main_case "$(commit_paths installer/ui/src/main.pion)" schedule-installer
 main_case "$(commit_paths updater/pion/src/launcher.pion)" schedule-updater_win-installer
 main_case "$(commit_paths engine/VERSION)" schedule-patch_cold
-main_case "$(commit_paths ui/deps.env)" schedule-ui-installer-updater_win
+main_case "$(commit_paths ui/deps.env)" schedule-ui_mac-ui_offline-ui_win-installer-updater_win
+SIDEBAR_HEAD="$(commit_paths .github/workflows/ci.yml ui/packages/zan_shell/src/sidebar.pion)"
+for MINS in 59 60 119 120; do
+  main_case "${SIDEBAR_HEAD}" "cooldown-${MINS}:shared"
+done
+for WIN_ONLY in ui/native/zan_remote_win.cpp ui/scripts/run_win_ci.py ui/scripts/build-win-gpu.py \
+  ui/scripts/remote_win_gpu_test.cpp ui/scripts/real_browser/windows.py ui/packages/frame_log/desktop_win.cpp \
+  engine/overlay/chrome/browser/ui/zan/zan_invar_view_win.cc engine/overlay/chrome/browser/ui/zan/zan_win_flyout_region.h \
+  engine/overlay/gpu/command_buffer/service/shared_image/zan/zan_d3d11.cc; do
+  main_case "$(commit_paths .github/workflows/ci.yml "${WIN_ONLY}")" "cooldown-150:win:${WIN_ONLY}"
+done
+for MAC_ONLY in ui/native/zan_remote.m ui/scripts/build-mac-gpu.sh ui/scripts/appkit_smoke.m \
+  ui/scripts/remote_test.sh ui/scripts/little_zan_present_test.mm ui/scripts/real_browser/mac.py \
+  ui/packages/frame_log/desktop_mac.mm engine/overlay/chrome/browser/ui/zan/zan_invar_view_mac.mm \
+  engine/overlay/chrome/browser/ui/zan/zan_mac_menu_policy.h \
+  engine/overlay/gpu/command_buffer/service/shared_image/zan/zan_metal.mm; do
+  main_case "$(commit_paths .github/workflows/ci.yml "${MAC_ONLY}")" "cooldown-150:mac:${MAC_ONLY}"
+done
+main_case "$(commit_paths .github/workflows/ci.yml ui/packages/frame_log/desktop_linux.cpp)" "cooldown-150:linux:desktop_linux"
+main_case "${CI_HEAD}" "cooldown-150:nodrift"
+main_case "$(commit_paths .github/workflows/ci.yml ui/native/zan_remote_win.cpp)" "cooldown-300:win:5h-win-only"
+main_case "$(commit_paths .github/workflows/ci.yml ui/native/zan_remote.m)" "cooldown-300:mac:5h-mac-drift"
+main_case "${CI_HEAD}" "cooldown-300:nodrift"
 for input in ui/deps.env installer/deps.env updater/pion/pion.toml updater/pion/pion.lock; do
   main_case "$(commit_paths .github/workflows/ci.yml "${input}")" "${input}"
 done
@@ -2048,7 +2214,7 @@ for input in engine/VERSION engine-manifest.json engine/patches/manifest.json; d
   main_case "$(commit_paths .github/workflows/ci.yml "${input}")" "group-push-patch_cold:${input}"
 done
 for input in ui/packages/shell_ui/pion.lock ui/packages/zan_shell/pion.lock; do
-  main_case "$(commit_paths .github/workflows/ci.yml "${input}")" "group-push-ui:${input}"
+  main_case "$(commit_paths .github/workflows/ci.yml "${input}")" "group-push-ui_mac+ui_win:${input}"
 done
 # every check waited for before any failure is told (none left writing to WORK when it goes)
 MAIN_FAILED=0

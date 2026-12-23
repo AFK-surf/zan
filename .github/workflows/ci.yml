@@ -60,7 +60,9 @@ jobs:
       updater_win: ${{ steps.filter.outputs.updater_win }}
       updater_win_sfx: ${{ steps.filter.outputs.updater_win_sfx }}
       installer: ${{ steps.filter.outputs.installer }}
-      ui: ${{ steps.filter.outputs.ui }}
+      ui_mac: ${{ steps.filter.outputs.ui_mac }}
+      ui_offline: ${{ steps.filter.outputs.ui_offline }}
+      ui_win: ${{ steps.filter.outputs.ui_win }}
       ui_win_pr: ${{ steps.filter.outputs.ui_win_pr }}
       browser: ${{ steps.filter.outputs.browser }}
       leak_long: ${{ steps.filter.outputs.leak_long }}
@@ -1359,7 +1361,7 @@ jobs:
       prune_prefixes: ${{ steps.prune-out.outputs.prefixes }}
     name: Native GPU UI (Pion+Invar macOS Tests & AppKit Smoke)
     needs: changes
-    if: needs.changes.outputs.ui == 'true' && github.event_name != 'pull_request' && (github.event_name != 'workflow_dispatch' || needs.changes.outputs.only_job == '' || needs.changes.outputs.only_job == 'native-ui' || needs.changes.outputs.only_job == 'browser-mac')
+    if: needs.changes.outputs.ui_mac == 'true' && github.event_name != 'pull_request' && (github.event_name != 'workflow_dispatch' || needs.changes.outputs.only_job == '' || needs.changes.outputs.only_job == 'native-ui' || needs.changes.outputs.only_job == 'browser-mac')
     runs-on: macos-15
     # 8m20s has been seen with the long leak gate and the real browser cases both due: 15 leaves a slow runner room.
     timeout-minutes: 15
@@ -1834,7 +1836,7 @@ jobs:
     # main it saves the Linux pinned Invar + Pion std cache so pull requests and merge groups skip cloning them.
     name: Native UI Offline Tests (C++20 Sanitizers & Python)
     needs: changes
-    if: needs.changes.outputs.ui == 'true' && (github.event_name != 'workflow_dispatch' || needs.changes.outputs.only_job == '' || needs.changes.outputs.only_job == 'native-ui-offline')
+    if: needs.changes.outputs.ui_offline == 'true' && (github.event_name != 'workflow_dispatch' || needs.changes.outputs.only_job == '' || needs.changes.outputs.only_job == 'native-ui-offline')
     runs-on: ubuntu-latest
     timeout-minutes: 8
     permissions:
@@ -2060,7 +2062,7 @@ jobs:
       prune_prefixes: ${{ steps.prune-out.outputs.prefixes }}
     name: Native GPU UI (Pion+Invar Windows DLL & Win32 Embed Smoke)
     needs: changes
-    if: needs.changes.outputs.ui == 'true' && (github.event_name != 'pull_request' || needs.changes.outputs.ui_win_pr == 'true') && (github.event_name != 'workflow_dispatch' || needs.changes.outputs.only_job == '' || needs.changes.outputs.only_job == 'native-ui-win' || needs.changes.outputs.only_job == 'browser-win')
+    if: needs.changes.outputs.ui_win == 'true' && (github.event_name != 'pull_request' || needs.changes.outputs.ui_win_pr == 'true') && (github.event_name != 'workflow_dispatch' || needs.changes.outputs.only_job == '' || needs.changes.outputs.only_job == 'native-ui-win' || needs.changes.outputs.only_job == 'browser-win')
     runs-on: windows-2022
     timeout-minutes: 15
     permissions:
