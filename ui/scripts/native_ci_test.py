@@ -1814,7 +1814,7 @@ class NativeCI(unittest.TestCase):
         repo_root = SCRIPTS.parents[1]
         ci_text = (repo_root / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
         native_ui = self._extract_job_block(ci_text, "native-ui")
-        self.assertIn("ZAN_RUN_UPDATER_TESTS: ${{ (needs.changes.outputs.updater == 'true' || github.ref == 'refs/heads/main') && '1' || '0' }}", native_ui)
+        self.assertIn("ZAN_RUN_UPDATER_TESTS: ${{ needs.changes.outputs.updater_mac == 'true' && '1' || '0' }}", native_ui)
         self.assertNotIn("name: Test Pion updater on macOS", native_ui)
 
         verify_text = (SCRIPTS / "verify-native-ui.sh").read_text(encoding="utf-8")
