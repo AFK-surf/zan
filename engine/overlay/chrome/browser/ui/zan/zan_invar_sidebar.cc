@@ -7964,7 +7964,7 @@ void ZanInvarSidebar::OnFolderDeletedByUser(const std::string& pid,
     }
   }
   // (the redo of this very deletion, when that is what it was, is used up)
-  tab_undo_stack_.PushFolderDeletion(pid, std::move(entry));
+  tab_undo_stack_.PushDeletion(pid, std::move(entry));
   // (said while the window still shows that Profile: the undo it names is of
   // the Profile's history shown)
   if (GetActiveProfileId() == pid) {
@@ -8133,9 +8133,10 @@ void ZanInvarSidebar::OnSpaceDeletedByUser(const std::string& pid,
   zan::TabUndoEntry entry;
   entry.kind = zan::TabUndoOpKind::kDeleteSpace;
   entry.delete_space = std::move(record);
-  // (a new operation: Push also clears what could be redone, this Space's own
-  // redo included when it is that redo confirmed)
-  tab_undo_stack_.Push(pid, std::move(entry));
+  // (this Space's own redo, when it is the next, is used up and the others
+  // stay, whether its dialog or a menu deleted it; any other Space deleted is
+  // a new operation)
+  tab_undo_stack_.PushDeletion(pid, std::move(entry));
   ShowToastIfActive(zan::FormatSpaceDeletedToast(BUILDFLAG(IS_MAC)));
 }
 
@@ -8706,7 +8707,7 @@ bool ZanInvarSidebar::HandleRedoTabOperationShortcut() {
       continue;
     }
     // Asked again in the window's dialog: `deleteSpace` from it is what
-    // deletes (and records the new undo, clearing this redo). Called off, the
+    // deletes (and records the new undo, using this redo up). Called off, the
     // redo stays.
     shell_view_->ShowCommandOverlay("confirmDeleteSpace", "all",
                                     redo->space_id);

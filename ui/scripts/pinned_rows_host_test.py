@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Production C++20 host test of the Profile's pins in a window: rows with no tab opened by what is asked of them,
 moves past the strip's end, unloading a wandered pin, a refused write, a deleted Space brought back, a deleted folder
-brought back and deleted again, and two Profiles with the same pages pinned.
+brought back and deleted again, a Space's deletion redone over other redos, and two Profiles with the same pages pinned.
 
 Compiles the real methods of `zan_invar_sidebar.cc`. Evidence tier: Mock host (no Chromium).
 """
@@ -18,7 +18,7 @@ PINS = extract_slice(CC, "const base::DictValue* ZanInvarSidebar::FindPin(", "vo
 PINS += extract_slice(CC, "void ZanInvarSidebar::AppendHeldBackPins(", "void ZanInvarSidebar::ImportSessionPlacements(")
 PINS += extract_braced(CC, "bool ZanInvarSidebar::UnloadTabToPin(")
 PINS += extract_slice(CC, "zan::DeleteSpaceUndoRecord ZanInvarSidebar::CollectDeleteSpaceUndoRecord(",
-                      "void ZanInvarSidebar::OnSpaceDeletedByUser(")
+                      "bool ZanInvarSidebar::UndoDeleteSpace(")
 PINS += extract_slice(CC, "void ZanInvarSidebar::OnDeletedSpaceRestored(", "void ZanInvarSidebar::OnTabWillBeRemoved(")
 # (a folder's deletion recorded, undone and redone)
 PINS += extract_slice(CC, "bool ZanInvarSidebar::FindFolder(", "// Delete Space recorded, undone and redone")
@@ -386,6 +386,7 @@ struct ZanInvarSidebar {
   int next_tab = 100;
   std::string rehome;  // The Space a tab of none is put in.
   int pushes = 0, saves = 0, tab_redos = 0;
+  std::vector<int> tab_redo_ids;
   std::string reply;
   std::vector<std::string> toasts;
   std::string active_space_id_ = "s1";
@@ -425,7 +426,11 @@ struct ZanInvarSidebar {
     for (int i = 0; i < browser->model->count(); ++i) SaveSessionTab(browser->model->GetWebContentsAt(i));
   }
   void ShowToastIfActive(const std::string& message) { toasts.push_back(message); }
-  bool RedoCloseTab(const std::string&, CloseTabRedoRecord) { ++tab_redos; return true; }
+  bool RedoCloseTab(const std::string&, CloseTabRedoRecord record) {
+    ++tab_redos;
+    tab_redo_ids = std::move(record.tab_ids);
+    return true;
+  }
   void SaveTabPlacement(BrowserWindowInterface*, content::WebContents*, SessionPlacement) {}
   void ReadPins(const std::string& profile_id, const base::DictValue* prof);
   void RefreshSharedStoreState() {
@@ -460,6 +465,7 @@ struct ZanInvarSidebar {
   void AppendHeldBackPins(TabStripModel* model, base::ListValue& tabs) const;
   bool UnloadTabToPin(BrowserWindowInterface*, TabStripModel*, int);
   DeleteSpaceUndoRecord CollectDeleteSpaceUndoRecord(const std::string&) const;
+  void OnSpaceDeletedByUser(const std::string&, DeleteSpaceUndoRecord, const base::DictValue&);
   void OnDeletedSpaceRestored(const std::string&, DeleteSpaceUndoRecord, const base::DictValue&);
   bool FindFolder(const std::string&, const std::string&, bool*) const;
   void TakeFolderWrite(const std::string&, const base::DictValue&);
@@ -917,6 +923,65 @@ int main() {
           "confirmed: deleted again and recorded for undo, its redo used up and the other left");
     Check(w.bar.HandleRedoTabOperationShortcut() && w.bar.tab_redos == 1 && w.bar.shell_view_->asked.size() == 1,
           "the redo under it is the next");
+  }
+  {  // A Space's deletion redone, asked again and confirmed, uses up its own redo alone: what was undone before it is
+     // still there to redo, a folder's deletion the next. Another Space deleted is a new operation.
+    World w;
+    w.bar.shell_view_ = std::make_unique<zan::ShellView>();
+    const D empty = Params({{"id", "e"}, {"spaceId", "s1"}});
+    w.store.folders.Append(empty);
+    w.bar.cached_folders_.Append(empty);
+    Drain();
+    zan::TabRedoEntry closed;
+    closed.kind = zan::TabUndoOpKind::kCloseTab;
+    closed.close_tab.tab_ids = {7};
+    zan::TabRedoEntry folder;
+    folder.kind = zan::TabUndoOpKind::kDeleteFolder;
+    folder.folder_id = "e";
+    const zan::TabRedoEntry space{zan::TabUndoOpKind::kDeleteSpace, "s2", {}};
+    for (const zan::TabRedoEntry& undone : {closed, folder, space}) w.bar.tab_undo_stack_.PushRedo("Default", undone);
+    Check(w.bar.HandleRedoTabOperationShortcut() &&
+              w.bar.shell_view_->asked == std::vector<std::string>{"confirmDeleteSpace all s2"} &&
+              w.bar.tab_undo_stack_.RedoSize("Default") == 3 && w.bar.tab_undo_stack_.Empty("Default"),
+          "the Space's deletion is asked about again, and no redo is used up until that is confirmed");
+    // (confirmed: the dialog's `deleteSpace` deletes, and what the store answers is recorded)
+    const auto deleted = [&](const char* space_id) {
+      zan::DeleteSpaceUndoRecord record;
+      record.space_id = space_id;
+      record.was_active_space = true;
+      record.tabs.emplace_back().url = "https://a.example/";
+      D applied;
+      applied.Set("deletedSnapshot", Params({{"id", space_id}}));
+      w.bar.OnSpaceDeletedByUser("Default", record, applied);
+    };
+    deleted("s2");
+    Check(w.bar.tab_undo_stack_.Size("Default") == 1 && w.bar.tab_undo_stack_.RedoSize("Default") == 2 &&
+              w.bar.tab_undo_stack_.PeekRedo("Default")->folder_id == "e" &&
+              w.bar.toasts == std::vector<std::string>{"Space deleted! Use \xE2\x8C\x98Z to undo."},
+          "confirmed: recorded for undo and said, its own redo used up and the others left");
+    Check(w.bar.HandleRedoTabOperationShortcut(), "the folder's redo is the next");
+    Drain();
+    Check(w.store.folders.empty() && w.bar.tab_undo_stack_.Size("Default") == 2 &&
+              w.bar.tab_undo_stack_.RedoSize("Default") == 1, "and deletes the folder again, the tab closure's left");
+    Check(w.bar.HandleRedoTabOperationShortcut() && w.bar.tab_redos == 1 &&
+              w.bar.tab_redo_ids == std::vector<int>{7} && w.bar.tab_undo_stack_.RedoSize("Default") == 0,
+          "which is the last, and closes the tab it closed");
+    // (what the two deletions left to undo: the folder's, then the Space's as the store answered it)
+    const auto last = w.bar.tab_undo_stack_.Pop("Default");
+    const auto first = w.bar.tab_undo_stack_.Pop("Default");
+    const auto taken = first ? base::JSONReader::ReadDict(first->delete_space.snapshot_json, 0) : std::nullopt;
+    Check(last && last->kind == zan::TabUndoOpKind::kDeleteFolder && last->delete_folder.folder_id == "e" && first &&
+              first->kind == zan::TabUndoOpKind::kDeleteSpace && first->delete_space.space_id == "s2" && taken &&
+              taken->FindString("id") && *taken->FindString("id") == "s2" &&
+              first->delete_space.was_active_space && first->delete_space.tabs.size() == 1 &&
+              first->delete_space.tabs[0].url == "https://a.example/" && w.bar.tab_undo_stack_.Empty("Default"),
+          "both are there to undo, the Space's with its tabs and what the store took out");
+    // (another Space than the one next to be redone, deleted from its menu)
+    w.bar.tab_undo_stack_.PushRedo("Default", folder);
+    w.bar.tab_undo_stack_.PushRedo("Default", space);
+    deleted("s1");
+    Check(w.bar.tab_undo_stack_.Size("Default") == 1 && w.bar.tab_undo_stack_.RedoSize("Default") == 0,
+          "another Space deleted is a new operation: nothing is left to redo");
   }
   {  // An empty folder's deletion redone goes at once, as its menu's Unpack does; a folder gone since, or one to ask
      // about with no window to ask in, has nothing to redo.

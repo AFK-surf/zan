@@ -505,6 +505,89 @@ void TestDeleteSpaceUndoAndRedo() {
 
 }  // namespace
 
+// What was undone is redone in turn, whatever its kinds: a deletion done again
+// uses up its own redo alone.
+void TestDeletionsRedoneInTurn() {
+  auto space = [](const std::string& sid) {
+    TabUndoEntry e;
+    e.kind = zan::TabUndoOpKind::kDeleteSpace;
+    e.delete_space.space_id = sid;
+    e.delete_space.snapshot_json = "{}";
+    return e;
+  };
+  auto folder = [](const std::string& fid) {
+    TabUndoEntry e;
+    e.kind = zan::TabUndoOpKind::kDeleteFolder;
+    e.delete_folder.folder_id = fid;
+    e.delete_folder.snapshot_json = "{}";
+    return e;
+  };
+  auto redo_of_folder = [](const std::string& fid) {
+    zan::TabRedoEntry r;
+    r.kind = zan::TabUndoOpKind::kDeleteFolder;
+    r.folder_id = fid;
+    return r;
+  };
+  zan::TabRedoEntry closed;
+  closed.kind = zan::TabUndoOpKind::kCloseTab;
+  closed.close_tab.tab_ids = {101};
+
+  // A tab closure, a folder's deletion and a Space's undone, the Space's last:
+  // it is the next to redo.
+  zan::TabUndoStack stack(8);
+  stack.PushRedo("p", closed);
+  stack.PushRedo("p", redo_of_folder("f1"));
+  stack.PushRedo("p", {zan::TabUndoOpKind::kDeleteSpace, "s1", {}});
+  // Deleted again (asked again and confirmed): the others stay, the folder's
+  // the next.
+  stack.PushDeletion("p", space("s1"));
+  Check(stack.Size("p") == 1 && stack.RedoSize("p") == 2 &&
+            stack.PeekRedo("p")->kind == zan::TabUndoOpKind::kDeleteFolder &&
+            stack.PeekRedo("p")->folder_id == "f1",
+        "a Space's deletion redone uses its redo up and leaves the others");
+  stack.PushDeletion("p", folder("f1"));
+  Check(stack.Size("p") == 2 && stack.RedoSize("p") == 1 &&
+            stack.PeekRedo("p")->kind == zan::TabUndoOpKind::kCloseTab,
+        "and so does the folder's after it");
+
+  // The other way round: the folder's is redone first, then the Space's.
+  zan::TabUndoStack other(8);
+  other.PushRedo("p", {zan::TabUndoOpKind::kDeleteSpace, "s1", {}});
+  other.PushRedo("p", redo_of_folder("f1"));
+  other.PushDeletion("p", folder("f1"));
+  Check(other.RedoSize("p") == 1 && other.PeekRedo("p")->space_id == "s1",
+        "a folder's deletion redone leaves the Space's under it");
+  other.PushDeletion("p", space("s1"));
+  Check(other.Size("p") == 2 && other.RedoSize("p") == 0,
+        "which is redone after it");
+
+  // A Space deletion that cannot be recorded leaves undo and redo as they were.
+  zan::TabUndoStack kept(8);
+  kept.PushRedo("p", redo_of_folder("f1"));
+  kept.PushRedo("p", {zan::TabUndoOpKind::kDeleteSpace, "s1", {}});
+  TabUndoEntry unrecorded = space("s1");
+  unrecorded.delete_space.snapshot_json.clear();
+  kept.PushDeletion("p", unrecorded);
+  Check(kept.Empty("p") && kept.RedoSize("p") == 2,
+        "a Space deletion that is not recorded takes no redo with it");
+  // Another Profile's deletion of a Space so named is its own.
+  kept.PushDeletion("q", space("s1"));
+  Check(kept.Size("q") == 1 && kept.RedoSize("p") == 2,
+        "a Space deletion is recorded per Profile");
+  // Any other Space deleted is a new operation: nothing is left to redo.
+  kept.PushDeletion("p", space("s9"));
+  Check(kept.Size("p") == 1 && kept.RedoSize("p") == 0,
+        "another Space deleted clears what could be redone");
+  // A folder's redo on top is not a Space's, whatever it names.
+  zan::TabRedoEntry named = redo_of_folder("s3");
+  named.space_id = "s3";
+  kept.PushRedo("p", closed);
+  kept.PushRedo("p", named);
+  kept.PushDeletion("p", space("s3"));
+  Check(kept.Size("p") == 2 && kept.RedoSize("p") == 0,
+        "a folder's redo is not used up by a Space's deletion");
+}
+
 void TestCloseTabUndoAndRedo() {
   zan::TabUndoStack stack(4);
   auto closed_tab = [](int entry_id, const std::string& url, int prev_idx,
@@ -703,27 +786,27 @@ void TestDeleteFolderUndoAndRedo() {
   stack.PushRedo("p", redo_of("f2"));
   // f2 deleted again (asked again and confirmed, or an empty one at once): its
   // redo is used up and the others stay.
-  stack.PushFolderDeletion("p", deleted("f2"));
+  stack.PushDeletion("p", deleted("f2"));
   Check(stack.Size("p") == 1 && stack.RedoSize("p") == 2 &&
             stack.PeekRedo("p")->folder_id == "f1",
         "the deletion next to be redone uses its redo up and leaves the others");
   // A deletion that cannot be recorded leaves undo and redo as they were.
   TabUndoEntry unrecorded = deleted("f1");
   unrecorded.delete_folder.snapshot_json.clear();
-  stack.PushFolderDeletion("p", unrecorded);
+  stack.PushDeletion("p", unrecorded);
   Check(stack.Size("p") == 1 && stack.RedoSize("p") == 2,
         "a folder deletion that is not recorded takes no redo with it");
   // Another Profile's deletion of a folder so named is its own.
-  stack.PushFolderDeletion("q", deleted("f1"));
+  stack.PushDeletion("q", deleted("f1"));
   Check(stack.Size("q") == 1 && stack.RedoSize("p") == 2,
         "a folder deletion is recorded per Profile");
   // Any other folder deleted is a new operation: nothing is left to redo.
-  stack.PushFolderDeletion("p", deleted("f9"));
+  stack.PushDeletion("p", deleted("f9"));
   Check(stack.Size("p") == 2 && stack.RedoSize("p") == 0,
         "another folder deleted clears what could be redone");
   // A Space deletion's redo on top is not a folder's, whatever it names.
-  stack.PushRedo("p", {zan::TabUndoOpKind::kDeleteSpace, "f3", {}});
-  stack.PushFolderDeletion("p", deleted("f3"));
+  stack.PushRedo("p", {zan::TabUndoOpKind::kDeleteSpace, "f3", {}, "f3"});
+  stack.PushDeletion("p", deleted("f3"));
   Check(stack.Size("p") == 3 && stack.RedoSize("p") == 0,
         "a Space's redo is not used up by a folder's deletion");
 
@@ -758,6 +841,7 @@ void TestDeleteFolderUndoAndRedo() {
 int main() {
   TestDeleteSpaceUndoAndRedo();
   TestDeleteFolderUndoAndRedo();
+  TestDeletionsRedoneInTurn();
   TestCloseTabUndoAndRedo();
   TestRoundTripSamePartition();
   TestRoundTripCrossPinFolderSpace();

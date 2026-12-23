@@ -22,7 +22,7 @@ namespace zan {
 // asks again before it deletes, and so does a folder's when the folder holds
 // saved links or subfolders; a tab closure closes the restored tab(s) again and
 // pushes back to the undo stack without clearing remaining redo entries, as a
-// folder's deletion redone does).
+// Space's or a folder's deletion redone does).
 
 inline constexpr size_t kDefaultMaxTabUndoEntriesPerProfile = 32;
 
@@ -212,15 +212,18 @@ class TabUndoStack {
     PushUndoPreservingRedo(profile_id, std::move(entry));
   }
 
-  // A folder's deletion, recorded. The one next to be redone (asked again and
-  // confirmed, or an empty folder's redone at once) uses that redo up and
-  // leaves the others; any other is a new operation (Push).
-  void PushFolderDeletion(const std::string& profile_id, TabUndoEntry entry) {
+  // A Space's or a folder's deletion, recorded. That of the one next to be
+  // redone uses that redo up and leaves the others, whether the redo deleted
+  // it (asked again and confirmed, or an empty folder's at once) or a menu
+  // did: it is told by what was deleted, not by how. Any other is a new
+  // operation (Push).
+  void PushDeletion(const std::string& profile_id, TabUndoEntry entry) {
     const std::optional<TabRedoEntry> next = PeekRedo(profile_id);
-    if (next && next->kind == TabUndoOpKind::kDeleteFolder &&
-        entry.kind == TabUndoOpKind::kDeleteFolder &&
-        IsValidTabUndoEntry(entry) &&
-        next->folder_id == entry.delete_folder.folder_id) {
+    if (next && next->kind == entry.kind && IsValidTabUndoEntry(entry) &&
+        ((entry.kind == TabUndoOpKind::kDeleteSpace &&
+          next->space_id == entry.delete_space.space_id) ||
+         (entry.kind == TabUndoOpKind::kDeleteFolder &&
+          next->folder_id == entry.delete_folder.folder_id))) {
       DropRedo(profile_id);
       PushUndoPreservingRedo(profile_id, std::move(entry));
       return;
@@ -290,8 +293,7 @@ class TabUndoStack {
   }
 
   // The next to redo, left on the stack: a redo that asks first is taken off
-  // only once it is done (Push, PushFolderDeletion) or can no longer be
-  // (DropRedo).
+  // only once it is done (PushDeletion) or can no longer be (DropRedo).
   std::optional<TabRedoEntry> PeekRedo(const std::string& profile_id) const {
     auto it = redo_by_profile_.find(profile_id);
     if (it == redo_by_profile_.end() || it->second.empty()) {
