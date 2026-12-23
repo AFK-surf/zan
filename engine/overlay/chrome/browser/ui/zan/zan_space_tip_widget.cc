@@ -1,10 +1,13 @@
 #include "chrome/browser/ui/zan/zan_space_tip_widget.h"
 
 #include <algorithm>
+#include <utility>
 #include <vector>
 
 #include "base/json/json_writer.h"
+#include "base/location.h"
 #include "base/no_destructor.h"
+#include "base/task/sequenced_task_runner.h"
 #include "base/values.h"
 #include "build/build_config.h"
 #include "chrome/browser/ui/zan/zan_hooks.h"
@@ -12,6 +15,7 @@
 #include "chrome/browser/ui/zan/zan_invar_loader.h"
 #include "chrome/browser/ui/zan/zan_invar_sidebar.h"
 #include "chrome/browser/ui/zan/zan_overlay_widget.h"
+#include "chrome/browser/ui/zan/zan_switches.h"
 #if BUILDFLAG(IS_MAC)
 #include "chrome/browser/ui/zan/zan_remote_gpu_mac.h"
 #elif BUILDFLAG(IS_WIN)
@@ -34,25 +38,15 @@ std::vector<ZanSpaceTipWidget*>& ActiveSpaceTips() {
 
 void OnSpaceTipInvokeNoop(void*, uint64_t, const char*, uint32_t, const char*,
                           uint32_t) {}
-void OnSpaceTipRegionNoop(void*, const ZanInvarRect*, uint32_t) {}
-void OnSpaceTipWakeNoop(void*) {}
-void OnSpaceTipCursorNoop(void*, int32_t) {}
-int32_t OnSpaceTipUnhandledKeyNoop(void*, uint32_t, uint32_t, int32_t) {
-  return 0;
-}
 
 const ZanInvarHostVtable& GetSpaceTipVtable() {
-  static const ZanInvarHostVtable kVtable = []() {
-    ZanInvarHostVtable v = {};
-    v.struct_size = sizeof(ZanInvarHostVtable);
-    v.host_flags = ZAN_INVAR_HOST_FLAG_UNHANDLED_KEY_CONSUMES;
-    v.invoke_json = &OnSpaceTipInvokeNoop;
-    v.set_draggable_regions = &OnSpaceTipRegionNoop;
-    v.request_frame = &OnSpaceTipWakeNoop;
-    v.set_cursor = &OnSpaceTipCursorNoop;
-    v.on_unhandled_key = &OnSpaceTipUnhandledKeyNoop;
-    return v;
-  }();
+  static const ZanInvarHostVtable kVtable = {
+      sizeof(ZanInvarHostVtable),
+      0u,
+      &OnSpaceTipInvokeNoop,
+      /*set_drag_rects=*/nullptr,
+      /*on_unhandled_key=*/nullptr,
+  };
   return kVtable;
 }
 
@@ -110,13 +104,22 @@ void ZanSpaceTipWidget::UnregisterInstance() {
 }
 
 void ZanSpaceTipWidget::DetachInvarSurface() {
+  ZanInvarLoader* loader = owner_;
   if (invar_attached_ && invar_host_) {
-    invar_host_->Detach();
+    void* nv = (invar_surface_id_ > 0 && loader && loader->is_loaded())
+                   ? loader->native_view()(invar_surface_id_)
+                   : nullptr;
+#if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)
+    if (nv) {
+      SyncRemoteLayer(loader, invar_surface_id_, nullptr, 0);
+    }
+#endif
+    DetachInvarNativeViewPlatform(invar_host_, nv);
     invar_attached_ = false;
   }
   if (invar_surface_id_ > 0) {
-    if (owner_ && owner_->is_loaded()) {
-      owner_->detach()(invar_surface_id_);
+    if (loader && loader->is_loaded()) {
+      loader->detach()(invar_surface_id_);
     }
     invar_surface_id_ = -1;
   }
@@ -239,12 +242,14 @@ bool ZanSpaceTipWidget::Show(views::Widget* anchor_widget,
     }
     invar_attached_ = true;
 #if BUILDFLAG(IS_WIN)
-    HWND child = static_cast<HWND>(nv);
-    if (child && ::IsWindow(child)) {
-      const LONG_PTR ex = ::GetWindowLongPtrW(child, GWL_EXSTYLE);
-      ::SetWindowLongPtrW(child, GWL_EXSTYLE,
-                          ex | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE);
-      ::EnableWindow(child, FALSE);
+    if (!IsWinRemoteNativeHandle(nv)) {
+      HWND child = static_cast<HWND>(nv);
+      if (child && ::IsWindow(child)) {
+        const LONG_PTR ex = ::GetWindowLongPtrW(child, GWL_EXSTYLE);
+        ::SetWindowLongPtrW(child, GWL_EXSTYLE,
+                            ex | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE);
+        ::EnableWindow(child, FALSE);
+      }
     }
 #endif
   }
@@ -333,8 +338,26 @@ void ZanSpaceTipWidget::Destroy() {
 }
 
 void ZanSpaceTipWidget::OnWidgetDestroying(views::Widget* widget) {
-  if (widget == anchor_widget_ || widget == widget_.get()) {
+  if (widget == anchor_widget_) {
     Destroy();
+    return;
+  }
+  if (widget == widget_.get()) {
+    // Never synchronously CloseNow()/reset() widget_ while inside its own
+    // HandleWidgetDestroying() observer notification stack (matches
+    // ZanToastWidget::OnWidgetDestroying).
+    visible_ = false;
+    UnregisterInstance();
+    if (anchor_widget_) {
+      anchor_widget_->RemoveObserver(this);
+      anchor_widget_ = nullptr;
+    }
+    widget->RemoveObserver(this);
+    DetachInvarSurface();
+    invar_host_ = nullptr;
+    last_bounds_ = gfx::Rect();
+    base::SequencedTaskRunner::GetCurrentDefault()->DeleteSoon(
+        FROM_HERE, std::move(widget_));
   }
 }
 
