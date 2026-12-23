@@ -19,7 +19,9 @@ sed -n '/^\[package\]/,/^\[link\]/{ /^\[link\]/!p; }
   /^\[dependencies\]/,/^\[dev-dependencies\]/{
     /^\[dev-dependencies\]/!{ /^host_gpu3d = /d; s/^host = .*$/host_remote = { path = "..\/..\/deps\/invar\/packages\/host_remote" }/; p; }
   }' ui/packages/zan_shell/pion.toml >"$pkg/pion.toml"
-# INFRA-WORKAROUND(pion): pionc 的 Mach-O 链接对 c_sources 尚不支持 -oso_prefix / ZERO_AR_DATE，暂手工预编译并通过 objects 传入且在包目录执行链接；退出条件：pionc 原生支持上述能力后，恢复 c_sources/cc_flags 并删除 cd。
+# Precompile zan_remote.o locally with -gline-tables-only and pass it via
+# objects + -Wl,-oso_prefix,. so ZAN_DSYM_OUT_DIR can produce a matching-UUID
+# .dSYM (pionc's c_sources cache objects are not exposed to dsymutil).
 # Give the debug map a stable object name. ld hashes it into LC_UUID
 # before strip runs, and dsymutil needs the original object until then.
 export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-13.0}" ZERO_AR_DATE=1
@@ -33,7 +35,7 @@ ui/scripts/remote-cc -arch arm64 -gline-tables-only -fdebug-compilation-dir=. \
 cat >>"$pkg/pion.toml" <<'TOML'
 [link.macos]
 objects = ["zan_remote.o"]
-flags = ["-Wl,-oso_prefix,.", "-Wl,-objc_stubs_small", "-Wl,-install_name,@rpath/libzan_remote.dylib", "-Wl,-exported_symbol,_zan_remote_v1"]
+flags = ["-Wl,-oso_prefix,.", "-Wl,-install_name,@rpath/libzan_remote.dylib", "-Wl,-exported_symbol,_zan_remote_v1"]
 TOML
 cp ui/packages/zan_shell/pion.lock "$pkg/pion.lock"
 # RTLD_LOCAL isolates C exports, but Objective-C class names are process-wide.
@@ -42,7 +44,7 @@ cp ui/packages/zan_shell/pion.lock "$pkg/pion.lock"
   pionc=${PIONC:-pionc}
   case "$pionc" in /*) ;; */*) pionc="$PWD/$pionc" ;; esac
   case "$out" in /*) ;; *) out="$PWD/$out" ;; esac
-  # INFRA-WORKAROUND(pion): pionc 的 Mach-O 链接对 c_sources 尚不支持 -oso_prefix / ZERO_AR_DATE，暂手工预编译并通过 objects 传入且在包目录执行链接；退出条件：pionc 原生支持上述能力后，恢复 c_sources/cc_flags 并删除 cd。
+  # Link from "$pkg" so -Wl,-oso_prefix,. expands to the physical package directory for dsymutil --oso-prepend-path.
   cd "$pkg"
   "$pionc" build --jobs 2 --no-main --emit-cdylib "$out" .
 )
