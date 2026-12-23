@@ -22,10 +22,18 @@ GROUP_WRITERS = {
 }
 INPUTS = ("ui/deps.env", "installer/deps.env", "updater/pion/pion.toml", "updater/pion/pion.lock")
 REACH_INPUTS = ("ui/packages/shell_ui/pion.lock", "ui/packages/zan_shell/pion.lock")
+PATCH_COLD_INPUTS = (
+    "engine/VERSION",
+    "engine-manifest.json",
+    "engine/patches/manifest.json",
+    "engine/scripts/verify-m159-headers.mjs",
+    "engine/overlay/",
+    "engine/patches/",
+)
 GROUP_PUSH_INPUTS = {
     "ui_mac": REACH_INPUTS,
     "ui_win": REACH_INPUTS,
-    "patch_cold": ("engine/VERSION", "engine-manifest.json", "engine/patches/manifest.json"),
+    "patch_cold": PATCH_COLD_INPUTS,
 }
 # Active main pushes refresh drifted UI caches on a per-OS cooldown (idle periods cost 0).
 # Pin changes in INPUTS and GROUP_PUSH_INPUTS always bypass cooldowns and refresh immediately.
@@ -97,7 +105,7 @@ GROUP_PATHS = {
     "ui_offline": UI_BASE_PATHS,
     "ui_win": (*UI_BASE_PATHS, *MAC_ONLY_EXCLUDES, *LINUX_ONLY_EXCLUDES),
     "ui_mac": (*UI_BASE_PATHS, *WIN_ONLY_EXCLUDES, *LINUX_ONLY_EXCLUDES),
-    "patch_cold": ("engine/VERSION", "engine-manifest.json", "engine/patches/manifest.json"),
+    "patch_cold": PATCH_COLD_INPUTS,
 }
 MAX_RUNS = 30
 

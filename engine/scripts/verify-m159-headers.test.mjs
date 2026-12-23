@@ -401,3 +401,85 @@ test("aborts remaining headers on consecutive transport errors and preserves err
     fs.rmSync(repoDir, { recursive: true, force: true });
   }
 });
+
+test("mirror DEPS probe retries once on transient failure and passes when second attempt returns 200", async () => {
+  const repoDir = makeFixtureRepo({
+    overlay: {
+      "chrome/browser/ui/zan/mirror_deps_retry_ok.cc": '#include "base/logging.h"\n',
+    },
+  });
+  const cacheDir = fs.mkdtempSync(path.join(os.tmpdir(), "zan-hdr-cache-"));
+  try {
+    let depsAttempts = 0;
+    const fetchImpl = async (url) => {
+      if (url.includes("chromium.googlesource.com")) return { status: 429 };
+      if (url.endsWith(`/${COMMIT}/DEPS`)) {
+        depsAttempts++;
+        if (depsAttempts === 1) return { status: 502 };
+        return { status: 200 };
+      }
+      if (url.endsWith(`/${COMMIT}/base/logging.h`)) return { status: 200 };
+      return { status: 404 };
+    };
+    const res = await verifyUpstreamHeaders({ repoDir, cacheDir, fetchImpl });
+    assert.equal(res.ok, true);
+    assert.equal(res.missing.length, 0);
+    assert.equal(res.errors.length, 0);
+    assert.equal(depsAttempts, 2);
+
+    // Network exception on first DEPS attempt, 200 on second attempt
+    let netDepsAttempts = 0;
+    const netFetchImpl = async (url) => {
+      if (url.includes("chromium.googlesource.com")) return { status: 429 };
+      if (url.endsWith(`/${COMMIT}/DEPS`)) {
+        netDepsAttempts++;
+        if (netDepsAttempts === 1) throw new Error("ECONNRESET");
+        return { status: 200 };
+      }
+      if (url.endsWith(`/${COMMIT}/base/logging.h`)) return { status: 200 };
+      return { status: 404 };
+    };
+    const netRes = await verifyUpstreamHeaders({ repoDir, useCache: false, fetchImpl: netFetchImpl });
+    assert.equal(netRes.ok, true);
+    assert.equal(netDepsAttempts, 2);
+  } finally {
+    fs.rmSync(repoDir, { recursive: true, force: true });
+    fs.rmSync(cacheDir, { recursive: true, force: true });
+  }
+});
+
+test("mirror DEPS probe stays fail-closed when both attempts fail transiently and writes no cache", async () => {
+  const repoDir = makeFixtureRepo({
+    overlay: {
+      "chrome/browser/ui/zan/mirror_deps_retry_fail.cc": '#include "base/logging.h"\n',
+    },
+  });
+  const cacheDir = fs.mkdtempSync(path.join(os.tmpdir(), "zan-hdr-cache-"));
+  try {
+    let depsAttempts = 0;
+    let headerMirrorAttempts = 0;
+    const fetchImpl = async (url) => {
+      if (url.includes("chromium.googlesource.com")) return { status: 429 };
+      if (url.endsWith(`/${COMMIT}/DEPS`)) {
+        depsAttempts++;
+        return { status: 503 };
+      }
+      if (url.endsWith(`/${COMMIT}/base/logging.h`)) {
+        headerMirrorAttempts++;
+        return { status: 200 };
+      }
+      return { status: 404 };
+    };
+    const res = await verifyUpstreamHeaders({ repoDir, cacheDir, fetchImpl });
+    assert.equal(res.ok, false);
+    assert.equal(res.missing.length, 0);
+    assert.equal(res.errors.length, 1);
+    assert.match(res.errors[0], /DEPS HTTP 503/);
+    assert.equal(depsAttempts, 2);
+    assert.equal(headerMirrorAttempts, 0);
+    assert.equal(fs.existsSync(path.join(cacheDir, `${COMMIT}.json`)), false);
+  } finally {
+    fs.rmSync(repoDir, { recursive: true, force: true });
+    fs.rmSync(cacheDir, { recursive: true, force: true });
+  }
+});
