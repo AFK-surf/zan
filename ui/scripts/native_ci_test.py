@@ -1721,10 +1721,19 @@ class NativeCI(unittest.TestCase):
         self.assertLess(script.index('Wait-Builds @($e2ePipeline)'), script.index('$machineStub = Get-MachineStub "0.4.8"'))
         self.assertEqual(re.findall(r'\$machineStub = (.+)', script), ['Get-MachineStub "0.4.8"'])
         signed = script.split('function Build-SignedSfxSetup', 1)[1].split('\n  }', 1)[0]
-        self.assertIn('Copy-Item $machineStub $uninst', signed)
-        self.assertIn('setup-pack --stub $machineStub --src', signed)
+        self.assertTrue(signed.startswith('([string]$ver, [string]$Stub = $machineStub) {'))
+        self.assertIn('Copy-Item $Stub $uninst', signed)
+        self.assertIn('setup-pack --stub $Stub --src', signed)
         self.assertNotIn('-e2e', signed)
-        self.assertEqual(re.findall(r'Build-SignedSfxSetup "([^"]+)"', script), ["0.4.7", "0.4.8", "0.5.15"])
+        signed_calls = re.findall(r'Build-SignedSfxSetup "([^"]+)"([^\r\n]*)', script)
+        self.assertEqual(
+            signed_calls,
+            [
+                ("0.4.7", ""),
+                ("0.4.8", ""),
+                ("0.5.15", ' -Stub (Get-MachineStub "0.4.8" "-e2e")'),
+            ],
+        )
 
     def test_windows_update_window_joins_builds_before_packing(self):
         root = SCRIPTS.parents[1]
