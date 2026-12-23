@@ -87,7 +87,9 @@ struct IDXGIAdapter1 { const struct IDXGIAdapter1Vtbl* lpVtbl; };
 BOOL WINAPI DisableThreadLibraryCalls(HINSTANCE); HWND WINAPI GetFocus(void);
 HIMC WINAPI ImmGetContext(HWND); BOOL WINAPI ImmReleaseContext(HWND, HIMC);
 BOOL WINAPI ImmNotifyIME(HIMC, DWORD, DWORD, DWORD);
+void WINAPI OutputDebugStringA(const char*);
 """,
+    "intrin.h": "#pragma once\nvoid __debugbreak(void);\n",
     "d3d11.h": "#include <windows.h>\n",
     "dxgi.h": "#include <windows.h>\n",
     "imm.h": "#include <windows.h>\n",
