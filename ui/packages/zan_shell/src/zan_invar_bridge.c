@@ -24,6 +24,10 @@
 #define ZAN_INVAR_CAP_SPACE_TIP (1u << 18)
 #endif
 
+#ifndef ZAN_INVAR_CAP_COLLAPSED_ICON_RAIL
+#define ZAN_INVAR_CAP_COLLAPSED_ICON_RAIL (1u << 19)
+#endif
+
 #ifdef ZAN_TEST_ACTION_TRACE
 #include <stdio.h>
 #endif
@@ -765,6 +769,8 @@ ZAN_INVAR_EXPORT int32_t zan_invar_needs_frame(void) {
 }
 #endif
 
+#endif
+
 ZAN_INVAR_EXPORT uint32_t zan_invar_capabilities(void) {
   return ZAN_INVAR_CAP_OVERLAY_DELTA | ZAN_INVAR_CAP_HOST_PUMP |
          ZAN_INVAR_CAP_SITE_ICON | ZAN_INVAR_CAP_PEEK_RAIL |
@@ -773,7 +779,7 @@ ZAN_INVAR_EXPORT uint32_t zan_invar_capabilities(void) {
          ZAN_INVAR_CAP_DRAG_CARD | ZAN_INVAR_CAP_EMPTY_NTP |
          ZAN_INVAR_CAP_LITTLE_ZAN_BAR | ZAN_INVAR_CAP_TOP_TOOLBAR |
          ZAN_INVAR_CAP_LAZY_BOOST_CSS | ZAN_INVAR_CAP_SPLIT_HEADER |
-         ZAN_INVAR_CAP_SPACE_TIP
+         ZAN_INVAR_CAP_SPACE_TIP | ZAN_INVAR_CAP_COLLAPSED_ICON_RAIL
 #if defined(ZAN_HAS_PRESENTED)
          | ZAN_INVAR_CAP_PRESENTED | ZAN_INVAR_CAP_PRESENT_NOW
 #endif
@@ -783,8 +789,6 @@ ZAN_INVAR_EXPORT uint32_t zan_invar_capabilities(void) {
 #endif
       ;
 }
-
-#endif
 
 ZAN_INVAR_EXPORT void zan_invar_put_site_icon(const char* key_utf8,
                                               uint32_t key_len,

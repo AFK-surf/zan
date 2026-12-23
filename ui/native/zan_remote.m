@@ -254,7 +254,7 @@ static int start(void *ctx, void (*wake)(void *), ZanRemotePacket send, uint64_t
   if (zan_invar_init(ZAN_INVAR_ABI_VERSION) <= 0) return 0;
   // Process-wide like the recorder. No borrowed surface or host context.
   iv_remote_set_diagnostic(diagnostic, NULL);
-  return reports ? ZAN_REMOTE_WITH_SPACE_TIP : ZAN_REMOTE_WITH_SPLIT_HEADER;
+  return reports ? ZAN_REMOTE_WITH_CAPABILITIES : ZAN_REMOTE_WITH_SPLIT_HEADER;
 }
 
 static void report(const uint8_t *bytes, size_t length) {
@@ -430,7 +430,8 @@ __attribute__((visibility("default"))) const ZanRemoteApi *zan_remote_v1(void) {
     {zan_diag_setup_v1, zan_diag_event_v1, zan_diag_mark_v1, zan_diag_action_v1,
      zan_diag_heartbeat_v2, zan_diag_child_v1},
     report,
-    iv_remote_set_paused
+    iv_remote_set_paused,
+    zan_invar_capabilities
   };
   return &api;
 }

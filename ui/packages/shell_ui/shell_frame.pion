@@ -8408,7 +8408,11 @@ pub fn build_embedded_sidebar(
   root.tree.pointer_drags_scroll(fn() { !(ui::pointing() is ui::Pointing::Mouse) })
   let model = shell_model_with_space_mode(model)
   let covered = match cover { Some(c) => c.on, None => fn() { false } }
-  let windows_flyout = fn() { ui::platform() == 3 && !(model.dock)().sidebar_open }
+  let rail_active = match rail {
+    Some(r) => r.on
+    None => fn() { false }
+  }
+  let windows_flyout = fn() { ui::platform() == 3 && !(model.dock)().sidebar_open && !rail_active() }
   let toolbar_height = fn() { if windows_flyout() { 36.0 } else { SHELL_TOP_ROW_H } }
   let frame_built : signals::Ref[Bool] = ui::ref_new(false)
   let eff_leading_inset = fn() -> Double {
@@ -8462,7 +8466,7 @@ pub fn build_embedded_sidebar(
   // page underneath never bleeds through.
   let surface_translucent = fn() -> Bool {
     let d = (model.dock)()
-    (model.window_translucent)() && d.sidebar_open && !d.sidebar_docking
+    (model.window_translucent)() && (d.sidebar_open || rail_active()) && !d.sidebar_docking
   }
   let _ = root.ground(view::Live::By(fn() {
     if surface_translucent() { 0x00000000L } else { frame_stops()[0] }
@@ -8730,7 +8734,6 @@ pub fn build_embedded_sidebar(
           hooks,
           r,
           eff_top_inset,
-          fn() { if eff_leading_inset() > 0.0 { toolbar_height() } else { SP_0 } },
           sidebar_paper,
           on_drag_rect,
         )

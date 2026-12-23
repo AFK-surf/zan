@@ -565,32 +565,30 @@ test "Space icons: 8 Spaces at 240pt use Arc compact dot-icon bar (no scroll, ho
     let b14 = tl.get(view::Role::Button, label="Space Space 14").rect
     debug_assert(b14.0 >= llx + llw - 0.5 && b14.0 + b14.2 <= lrx + 0.5, "initial mount with Space 14 active places it in view (\{b14.0}..\{b14.0 + b14.2} in \{llx + llw}..\{lrx})")
     tl.dispose()
-    // 5) Icon Rail with 15 Spaces caps height at 140pt (5 * 28), uses 12pt compact scroll, and keeps active icon in view
-    if COLLAPSED_SIDEBAR_ENABLED {
-      let rail_store = SidebarStore::new(7892, fn(_, _) { () }, fn(_, _, _, _) { () })
-      let rail_snap = fn(active : Int) -> String {
-        let sps : Array[String] = []
-        for k in 0..<15 {
-          sps.push("{\"id\":\"s\{k}\",\"name\":\"Space \{k}\",\"profileId\":\"Default\",\"icon\":\"\{spi_icon(k)}\"}")
-        }
-        "{\"windowId\":\"w-rail\",\"darkMode\":false,\"activeProfileId\":\"Default\",\"activeSpaceId\":\"s\{active}\",\"activeTabId\":1,\"sidebarMode\":\{SIDEBAR_MODE_ICON_RAIL},\"sidebarWidth\":60,\"profiles\":[{\"id\":\"Default\",\"name\":\"Default\",\"active\":true}],\"spaces\":[" +
-        sps.join(",") +
-        "],\"tabs\":[{\"id\":1,\"title\":\"Tab 1\",\"url\":\"https://t1.example\",\"spaceId\":\"s\{active}\"}]}"
+    // 5) Collapsed 52 DIP Icon Rail with 15 Spaces caps height at 140pt (5 * 28), uses 12pt compact scroll, and keeps active icon in view
+    let rail_store = SidebarStore::new(7892, fn(_, _) { () }, fn(_, _, _, _) { () })
+    let rail_snap = fn(active : Int) -> String {
+      let sps : Array[String] = []
+      for k in 0..<15 {
+        sps.push("{\"id\":\"s\{k}\",\"name\":\"Space \{k}\",\"profileId\":\"Default\",\"icon\":\"\{spi_icon(k)}\"}")
       }
-      rail_store.apply_snapshot(parse_snapshot_json(rail_snap(0)))
-      let tr = spi_tester(rail_store, 60.0)
-      tr.run_for(400.0)
-      let (_, nty, _, nth) = tr.get(view::Role::Button, label="New Tab").rect
-      let r0 = tr.get(view::Role::Button, label="Space Space 0").rect
-      debug_assert(r0.2 == 32.0 && (r0.3 - (shell_ui::SPACE_ICON_COMPACT_ICON + shell_ui::SPACE_ICON_COMPACT_GAP_MIN)).abs() < 0.1, "rail 15 Spaces: active compact button (\{r0.2}x\{r0.3})")
-      debug_assert(r0.1 >= nty + nth - 0.5, "rail: Space 0 below New Tab")
-      debug_assert(tr.scroll_faults().length() == 0, "rail: 0 scroll faults")
-      rail_store.apply_snapshot(parse_snapshot_json(rail_snap(14)))
-      tr.run_for(600.0)
-      let r14 = tr.get(view::Role::Button, label="Space Space 14").rect
-      debug_assert(r14.1 >= nty + nth - 0.5 && r14.1 + r14.3 <= 720.0 + 0.5, "rail: Space 14 scrolled into view")
-      tr.dispose()
+      "{\"windowId\":\"w-rail\",\"darkMode\":false,\"activeProfileId\":\"Default\",\"activeSpaceId\":\"s\{active}\",\"activeTabId\":1,\"topToolbarVisible\":true,\"sidebarPresentation\":\"rail\",\"sidebarWidth\":52,\"collapsedIconRailPref\":true,\"collapsedIconRailWidth\":52,\"hostCaps\":{\"collapsedIconRailV1\":true},\"profiles\":[{\"id\":\"Default\",\"name\":\"Default\",\"active\":true}],\"spaces\":[" +
+      sps.join(",") +
+      "],\"tabs\":[{\"id\":1,\"title\":\"Tab 1\",\"url\":\"https://t1.example\",\"spaceId\":\"s\{active}\"}]}"
     }
+    rail_store.apply_snapshot(parse_snapshot_json(rail_snap(0)))
+    let tr = spi_tester(rail_store, 52.0)
+    tr.run_for(400.0)
+    let (_, nty, _, nth) = tr.get(view::Role::Button, label="New Tab").rect
+    let r0 = tr.get(view::Role::Button, label="Space Space 0").rect
+    debug_assert(r0.2 == 32.0 && (r0.3 - (shell_ui::SPACE_ICON_COMPACT_ICON + shell_ui::SPACE_ICON_COMPACT_GAP_MIN)).abs() < 0.1, "rail 15 Spaces: active compact button (\{r0.2}x\{r0.3})")
+    debug_assert(r0.1 >= nty + nth - 0.5, "rail: Space 0 below New Tab")
+    debug_assert(tr.scroll_faults().length() == 0, "rail: 0 scroll faults")
+    rail_store.apply_snapshot(parse_snapshot_json(rail_snap(14)))
+    tr.run_for(600.0)
+    let r14 = tr.get(view::Role::Button, label="Space Space 14").rect
+    debug_assert(r14.1 >= nty + nth - 0.5 && r14.1 + r14.3 <= 720.0 + 0.5, "rail: Space 14 scrolled into view")
+    tr.dispose()
   })
 }
 
