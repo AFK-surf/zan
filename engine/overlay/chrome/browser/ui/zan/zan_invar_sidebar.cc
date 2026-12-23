@@ -2808,9 +2808,13 @@ bool ZanInvarSidebar::Init() {
   SyncDownloadObserver();
   SyncBoostManager();
   RefreshUpdateStatusAsync();
+  startup_update_refresh_timer_.Start(
+      FROM_HERE, base::Seconds(25),
+      base::BindOnce(&ZanInvarSidebar::RefreshUpdateStatusAsync,
+                     weak_factory_.GetWeakPtr()));
   update_status_poll_timer_.Start(
       FROM_HERE, base::Minutes(5),
-      base::BindRepeating(&ZanInvarSidebar::RefreshUpdateStatusAsync,
+      base::BindRepeating(&ZanInvarSidebar::OnUpdateStatusPollTick,
                           weak_factory_.GetWeakPtr()));
   PushSnapshot();
   return true;
@@ -7278,6 +7282,34 @@ void ZanInvarSidebar::RefreshUpdateStatusAsync() {
                      weak_factory_.GetWeakPtr(), seq));
 }
 
+void ZanInvarSidebar::OnUpdateStatusPollTick() {
+  RefreshUpdateStatusAsync();
+  if (update_check_in_flight_) {
+    return;
+  }
+  const base::FilePath user_data_dir = GetZanUserDataDir();
+  const base::FilePath exe_dir = GetZanExecutableDir();
+  base::ThreadPool::PostTaskAndReplyWithResult(
+      FROM_HERE,
+      {base::MayBlock(), base::TaskPriority::BEST_EFFORT,
+       base::TaskShutdownBehavior::CONTINUE_ON_SHUTDOWN},
+      base::BindOnce(&LaunchBackgroundUpdateCheckIfDue, user_data_dir,
+                     exe_dir),
+      base::BindOnce(&ZanInvarSidebar::OnBackgroundUpdateCheckSpawned,
+                     weak_factory_.GetWeakPtr()));
+}
+
+void ZanInvarSidebar::OnBackgroundUpdateCheckSpawned(bool spawned) {
+  if (!spawned || update_check_in_flight_) {
+    return;
+  }
+  base::SequencedTaskRunner::GetCurrentDefault()->PostDelayedTask(
+      FROM_HERE,
+      base::BindOnce(&ZanInvarSidebar::RefreshUpdateStatusAsync,
+                     weak_factory_.GetWeakPtr()),
+      base::Seconds(3));
+}
+
 void ZanInvarSidebar::OnUpdateStatusLoaded(uint64_t seq,
                                            UpdateStatusInfo info) {
   if (seq != update_status_seq_ || update_check_in_flight_) {
@@ -9235,6 +9267,7 @@ void ZanInvarSidebar::DetachSurface() {
   cached_omnibox_query_.clear();
   cached_omnibox_matches_.clear();
   snapshot_coalesce_timer_.Stop();
+  startup_update_refresh_timer_.Stop();
   update_status_poll_timer_.Stop();
   snapshot_gate_.Reset();
   if (attached_to_host_view_ && host_view_) {

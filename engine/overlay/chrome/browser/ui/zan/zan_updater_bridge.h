@@ -31,6 +31,13 @@ UpdateStatusInfo ReadInFlightUpdateStatusBlocking(
 UpdateStatusInfo RunCheckForUpdatesBlocking(const base::FilePath& user_data_dir,
                                             const base::FilePath& exe_dir);
 
+// Blocking helper (call on ThreadPool with MayBlock + BEST_EFFORT): checks
+// whether a periodic background update check is due and, if so, spawns a
+// detached `zan-updater check --min-interval 4h ...` without waiting for exit.
+// Returns true iff a new background updater process was spawned.
+bool LaunchBackgroundUpdateCheckIfDue(const base::FilePath& user_data_dir,
+                                      const base::FilePath& exe_dir);
+
 // Spawns detached `zan-updater relaunch --wait-pid <pid> ...` to apply any
 // pending update after browser exit and relaunch `ZanLauncher.exe` (Windows)
 // or `Zan.app` (macOS). Returns true if the helper was launched cleanly.
