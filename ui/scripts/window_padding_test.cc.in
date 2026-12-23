@@ -112,7 +112,9 @@ struct Harness {
   Widget widget;
   views::View browser{}, region{}, bookmarks{};
   bool toolbar = false, has_bookmarks = false;
-  // (the window controls' strip above a left icon rail with no toolbar)
+  // (the window controls' strip above a left icon rail with no toolbar, or
+  // across the top on Windows when a static controls strip is reserved)
+  bool zan_win_static_controls_strip = false;
   int zan_controls_strip = 0;
   Contents contents;
   Views refs{&browser, &region, &bookmarks, &contents};
@@ -308,6 +310,20 @@ int main(int argc, char** argv) {
     const auto region = h.layout.children[&h.region].bounds;
     // (the client is the window in the browser view: 2 above its top)
     assert(region.t == -2 + (on_right ? 0 : strip) && region.t + region.h == 808);
+    ++count;
+  }
+  // Windows static controls strip reserves the top strip for a right rail too.
+  for (int strip : {0, 32}) {
+    Harness h;
+    h.widget.root.rect = {0,0,1000,810};
+    h.browser = {{0,2,1000,808},nullptr,&h.widget,false,true,false};
+    h.region = {{0,5,60,790},&h.browser,&h.widget,true,true,false,/*on_right=*/true};
+    h.zan_win_static_controls_strip = strip > 0;
+    h.zan_controls_strip = strip;
+    h.layout.children[&h.region] = {h.region.rect};
+    h.Apply(gfx::Rect{0,0,1000,38});
+    const auto region = h.layout.children[&h.region].bounds;
+    assert(region.t == -2 + strip && region.t + region.h == 808);
     ++count;
   }
   const int dom = zan::FlyoutWindowInset(true,true);

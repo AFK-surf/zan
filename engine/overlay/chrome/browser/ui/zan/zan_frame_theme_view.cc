@@ -262,8 +262,8 @@ void PaintZanFrameTheme(gfx::Canvas* canvas,
   }
 
   // Forced-opaque fallback for surfaces converted from translucent Acrylic
-  // (e.g. ZanCompactTopbarView and ZanBarCardCutout floating over web
-  // ContentsWebView without reflow): because the bar must stay strictly opaque
+  // (e.g. ZanCompactTopbarView floating over web ContentsWebView without
+  // reflow): because the bar must stay strictly opaque
   // (alpha == 1.0) and cannot pass through live desktop DWM Acrylic directly,
   // lay down a neutral Win11 frosted backdrop base first, then apply the same
   // 0.35 light Paper tint / 40% dark scrim as the sidebar with no coarse

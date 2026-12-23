@@ -62,8 +62,6 @@
     "chrome/browser/ui/tabs/BUILD.gn",
     "chrome/browser/ui/tabs/tab_strip_model.cc",
     "chrome/browser/ui/browser_command_controller.cc",
-    "chrome/browser/ui/views/frame/browser_caption_button_container_win.h",
-    "chrome/browser/ui/views/frame/browser_caption_button_container_win.cc",
     "chrome/browser/ui/views/frame/browser_frame_view_win.h",
     "chrome/browser/ui/views/frame/browser_frame_view_win.cc",
     "chrome/browser/ui/views/frame/windows_caption_button.cc",
@@ -190,6 +188,8 @@
     ]
   },
   "retiredZanOverlayFiles": [
+    "zan_compact_topbar_clip.cc",
+    "zan_compact_topbar_clip.h",
     "zan_sidebar_api.h",
     "zan_sidebar_gpu_mac.h",
     "zan_sidebar_gpu_mac.mm",

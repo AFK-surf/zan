@@ -165,15 +165,14 @@ uint64_t RegisterFrameColorChangedCallback(const BrowserWindowInterface* browser
 void UnregisterFrameColorChangedCallback(const BrowserWindowInterface* browser,
                                          uint64_t token);
 
-// Bottom edge in widget DIPs while the compact bar is visible, including
-// slide-out. A newly mounted empty page also needs the current edge.
-void SetCompactTopbarBottom(const BrowserWindowInterface* browser, int bottom);
-uint64_t RegisterCompactTopbarObserver(
-    const BrowserWindowInterface* browser,
-    int* current_bottom,
-    base::RepeatingCallback<void(int)> callback);
-
-void UnregisterCompactTopbarObserver(uint64_t token);
+// Tracks native Win32 child HWNDs occupying the top-trailing content region
+// (Legacy HWND Empty NTP, Legacy HWND Split Header) so Windows compact mode
+// reserves a static 32 DIP controls strip instead of floating a Views layer
+// behind a child HWND.
+void SetWinChildHwndTopObstruction(const BrowserWindowInterface* browser,
+                                   const void* source_key,
+                                   bool active);
+bool HasWinChildHwndTopObstruction(const BrowserWindowInterface* browser);
 
 // Native MultiContentsView::drop_target_view_ driver for Zen-parity sidebar
 // drag-to-split preview (replaces ZanDragOverlayWidget). kCenter: no split

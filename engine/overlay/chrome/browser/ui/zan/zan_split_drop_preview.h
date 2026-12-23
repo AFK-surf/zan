@@ -52,7 +52,6 @@ class ZanSplitDropPreviewController : public ui::LayerAnimationObserver,
   void AttachToHost(views::View* host,
                     ZanInsetCornerMasks* corner_masks,
                     SetContainerCornersCallback set_container_corners_cb = {});
-  void SetOnTeardownCallback(base::RepeatingClosure on_teardown_cb);
   void Detach();
 
   void SetTarget(SplitDropPreviewTarget target,
@@ -112,7 +111,6 @@ class ZanSplitDropPreviewController : public ui::LayerAnimationObserver,
   raw_ptr<ZanInsetCornerMasks> corner_masks_ = nullptr;
   raw_ptr<views::View> active_container_ = nullptr;
   SetContainerCornersCallback set_container_corners_cb_;
-  base::RepeatingClosure on_teardown_cb_;
 
   std::unique_ptr<ui::Layer> outer_clip_layer_;
   std::unique_ptr<ui::Layer> render_surface_sentinel_;

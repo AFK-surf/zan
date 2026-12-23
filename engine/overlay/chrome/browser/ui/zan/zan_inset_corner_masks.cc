@@ -71,19 +71,6 @@ views::View* FindContentsWebView(const views::View* container) {
   return nullptr;
 }
 
-// The device pixel column a layer's origin lands on: ui::Layer rounds each
-// layer's offset from its parent on its own (no pixel canvas on Windows), so
-// it is the sum of the rounded offsets up the chain. Transforms are left out:
-// the bar's slide is a whole pixel count at both ends.
-int LayerOriginXPx(const ui::Layer* layer) {
-  int px = 0;
-  for (; layer && layer->parent(); layer = layer->parent()) {
-    px += static_cast<int>(
-        std::lround(layer->bounds().x() * layer->device_scale_factor()));
-  }
-  return px;
-}
-
 }  // namespace
 
 class ZanCornerMaskView : public views::View {
@@ -112,15 +99,10 @@ class ZanCornerMaskView : public views::View {
         radius_ == radius) {
       return;
     }
-    const bool height_changed = container_in_tile_.h != container_in_tile.h;
     color_ = color;
     container_in_tile_ = container_in_tile;
     radius_ = radius;
-    ApplyTopShadowClip();
     SchedulePaint();
-    if (height_changed && cutout_) {
-      cutout_->OnCardContentChanged();
-    }
     NotifyCardChanged();
   }
 
@@ -130,32 +112,6 @@ class ZanCornerMaskView : public views::View {
     }
     content_hidden_ = hidden;
     SchedulePaint();
-    if (cutout_) {
-      cutout_->OnCardContentChanged();
-    }
-    NotifyCardChanged();
-  }
-
-  // Columns of this piece, in device pixels from its origin, that may be
-  // painted. A bar piece that starts on a cut outside the bar is held to the
-  // bar's own pixel edge with it.
-  void SetPaintedColumnsPx(int first, int end) {
-    if (first_px_ == first && end_px_ == end) {
-      return;
-    }
-    first_px_ = first;
-    end_px_ = end;
-    SchedulePaint();
-  }
-
-  int top_shadow_clip() const { return top_shadow_clip_; }
-
-  void SetTopShadowClip(int covered) {
-    if (top_shadow_clip_ == covered) {
-      return;
-    }
-    top_shadow_clip_ = covered;
-    ApplyTopShadowClip();
     NotifyCardChanged();
   }
 
@@ -167,9 +123,6 @@ class ZanCornerMaskView : public views::View {
     if (layer()) {
       layer()->SetOpacity(suppressed ? 0.0f : 1.0f);
     }
-    if (cutout_) {
-      cutout_->OnPreviewSuppressedChanged(suppressed);
-    }
     if (on_preview_suppressed_changed_) {
       on_preview_suppressed_changed_.Run();
     }
@@ -180,9 +133,6 @@ class ZanCornerMaskView : public views::View {
   }
 
   bool content_hidden() const { return content_hidden_; }
-  // The bar cutout that copies this tile, told when the page is hidden or
-  // shown: neither moves the tile nor changes its visibility.
-  void set_cutout(ZanBarCardCutout* cutout) { cutout_ = cutout; }
   // Run when the card this tile draws moves, changes colour, or is hidden or
   // shown, none of which need move the tile itself.
   void set_on_card_changed(base::RepeatingClosure on_card_changed) {
@@ -213,9 +163,6 @@ class ZanCornerMaskView : public views::View {
     if (GetVisible()) {
       SchedulePaint();
     }
-    if (cutout_) {
-      cutout_->OnCardContentChanged();
-    }
   }
 
   const std::optional<FrameThemeSpec>& theme() const { return theme_; }
@@ -234,7 +181,6 @@ class ZanCornerMaskView : public views::View {
   }
 
   void OnBoundsChanged(const gfx::Rect& /*previous_bounds*/) override {
-    ApplyTopShadowClip();
     SchedulePaintIfTextured();
   }
 
@@ -273,23 +219,14 @@ class ZanCornerMaskView : public views::View {
     // Graphite Metal (three grey levels) and leaks shadow onto the card's
     // corners; main card shadow pieces sit below ContentsContainerView so
     // CoreAnimation's native kCACornerCurveContinuous layer clips the interior
-    // directly, while pieces above the card (ZanBarCardCutout) or behind a
-    // translucent card punch out the interior with kDstOut inside a layer.
+    // directly, while pieces behind a translucent card punch out the interior
+    // with kDstOut inside a layer.
     const bool is_translucent = theme_.has_value() && theme_->IsTranslucent();
 #if BUILDFLAG(IS_MAC)
     const bool punch_out_card = fills_frame_ || is_translucent;
 #endif
     gfx::ScopedCanvas scoped(canvas);
     cc::PaintCanvas* sk_canvas = canvas->sk_canvas();
-    if (end_px_ > first_px_) {
-      const float scale = canvas->image_scale() > 0.0f ? canvas->image_scale()
-                                                       : 1.0f;
-      sk_canvas->clipRect(
-          SkRect::MakeLTRB(static_cast<SkScalar>(first_px_) / scale, 0.0f,
-                           static_cast<SkScalar>(end_px_) / scale,
-                           static_cast<SkScalar>(h)),
-          SkClipOp::kIntersect, /*do_anti_alias=*/false);
-    }
 #if BUILDFLAG(IS_MAC)
     if (punch_out_card) {
       cc::PaintFlags layer_flags;
@@ -362,19 +299,6 @@ class ZanCornerMaskView : public views::View {
   }
 
  private:
-  void ApplyTopShadowClip() {
-    if (!layer()) {
-      return;
-    }
-    const int top = container_in_tile_.y + top_shadow_clip_ + kZanBarCutoutDrop;
-    gfx::Rect clip;
-    if (top_shadow_clip_ > 0 && top > 0) {
-      clip = gfx::Rect(0, top, (std::max)(1, width()),
-                       (std::max)(1, height() - top));
-    }
-    layer()->SetClipRect(clip);
-  }
-
   void NotifyCardChanged() {
     if (on_card_changed_) {
       on_card_changed_.Run();
@@ -385,11 +309,6 @@ class ZanCornerMaskView : public views::View {
   const bool fades_out_;
   bool content_hidden_ = false;
   bool preview_suppressed_ = false;
-  int top_shadow_clip_ = 0;
-  // No limit while empty.
-  int first_px_ = 0;
-  int end_px_ = 0;
-  raw_ptr<ZanBarCardCutout> cutout_ = nullptr;
   base::RepeatingClosure on_card_changed_;
   base::RepeatingClosure on_preview_suppressed_changed_;
   SkColor color_ = SK_ColorTRANSPARENT;
@@ -501,11 +420,8 @@ class ZanCardSideShadowView : public ZanCornerMaskView,
           host->GetMirroredRect(gfx::Rect(card_tile_->x() + in_tile.x,
                                           card_tile_->y() + in_tile.y,
                                           in_tile.w, in_tile.h)));
-      InsetRect visible_card = ToInsetRect(card);
-      visible_card.y += card_tile_->top_shadow_clip();
-      visible_card.h -= card_tile_->top_shadow_clip();
       const CornerMaskTileSpec spec = ComputeCardSideShadowPiece(
-          InsetRect{0, 0, strip->width(), strip->height()}, visible_card,
+          InsetRect{0, 0, strip->width(), strip->height()}, ToInsetRect(card),
           card_tile_->radius(), base::i18n::IsRTL());
       if (spec.visible) {
         bounds = ToGfxRect(spec.bounds_in_host);
@@ -710,226 +626,6 @@ void ZanInsetCornerMasks::Detach() {
   empty_ntp_observation_.Reset();
   for (size_t i = 0; i < kPieceCount; ++i) {
     pieces_[i] = nullptr;
-  }
-}
-
-// Clip the original card shadow (and the sidebar resize strip's side shadow)
-// down to the bar's bottom edge whenever a bar covers the card's top.
-static void ClipCardShadow(views::View* tile, int covered) {
-  if (!tile || !tile->parent()) {
-    return;
-  }
-  for (views::View* sibling : tile->parent()->children()) {
-    if (auto* piece = views::AsViewClass<ZanCornerMaskView>(sibling)) {
-      piece->SetTopShadowClip(covered);
-    }
-  }
-}
-
-ZanBarCardCutout::ZanBarCardCutout() = default;
-
-ZanBarCardCutout::~ZanBarCardCutout() {
-  if (bar_) {
-    bar_->RemoveObserver(this);
-  }
-  Watch(nullptr, nullptr);
-}
-
-void ZanBarCardCutout::AttachToBar(views::View* bar) {
-  if (!bar || bar_) {
-    return;
-  }
-  bar_ = bar;
-  bar_->AddObserver(this);
-  for (size_t i = 0; i < kPieceCount; ++i) {
-    pieces_[i] = bar->AddChildView(
-        std::make_unique<ZanCornerMaskView>(/*fills_frame=*/i < 2));
-  }
-}
-
-void ZanBarCardCutout::Sync(SkColor frame_color,
-                            std::optional<FrameThemeSpec> theme) {
-  if (!bar_) {
-    return;
-  }
-  color_ = frame_color;
-  theme_ = std::move(theme);
-  views::Widget* widget = bar_->GetWidget();
-  views::View* root = widget ? widget->GetRootView() : nullptr;
-  Watch(root ? root->GetViewByID(kZanInsetTopLeftTileViewId) : nullptr,
-        root ? root->GetViewByID(kZanInsetTopRightTileViewId) : nullptr);
-  Place();
-}
-
-void ZanBarCardCutout::OnViewBoundsChanged(
-    views::View* /*observed_view*/) {
-  if (bar_ && bar_->GetVisible()) {
-    Place();
-  }
-}
-
-void ZanBarCardCutout::OnViewVisibilityChanged(
-    views::View* observed_view,
-    views::View* /*starting_view*/,
-    bool /*visible*/) {
-  if (bar_ && (observed_view == bar_ || bar_->GetVisible())) {
-    Place();
-  }
-}
-
-void ZanBarCardCutout::OnViewLayerBoundsSet(views::View* /*observed_view*/) {
-  if (bar_ && bar_->GetVisible()) {
-    Place();
-  }
-}
-
-void ZanBarCardCutout::OnCardContentChanged() {
-  if (bar_ && bar_->GetVisible()) {
-    Place();
-  }
-}
-
-void ZanBarCardCutout::OnPreviewSuppressedChanged(bool suppressed) {
-  const float opacity = suppressed ? 0.0f : 1.0f;
-  for (ZanCornerMaskView* piece : pieces_) {
-    if (piece && piece->layer()) {
-      piece->layer()->SetOpacity(opacity);
-    }
-  }
-}
-
-void ZanBarCardCutout::OnViewRemovedFromWidget(views::View* observed_view) {
-  if (observed_view == bar_ || observed_view == card_tiles_[0]) {
-    ClipCardShadow(card_tiles_[0], 0);
-  }
-}
-
-void ZanBarCardCutout::OnViewIsDeleting(views::View* observed_view) {
-  if (observed_view == bar_) {
-    bar_ = nullptr;
-    Watch(nullptr, nullptr);
-    return;
-  }
-  for (auto& card_tile : card_tiles_) {
-    if (card_tile == observed_view) {
-      card_tile = nullptr;
-      observed_view->RemoveObserver(this);
-    }
-  }
-  Place();
-}
-
-void ZanBarCardCutout::Watch(views::View* top_left, views::View* top_right) {
-  const std::array<views::View*, kCardTileCount> next{top_left, top_right};
-  for (size_t i = 0; i < kCardTileCount; ++i) {
-    views::View* const prev = card_tiles_[i];
-    if (prev == next[i]) {
-      continue;
-    }
-    card_tiles_[i] = next[i];
-    if (prev) {
-      if (i == 0) {
-        ClipCardShadow(prev, 0);
-      }
-      prev->RemoveObserver(this);
-      if (auto* tile = views::AsViewClass<ZanCornerMaskView>(prev)) {
-        tile->set_cutout(nullptr);
-      }
-    }
-    if (next[i]) {
-      next[i]->AddObserver(this);
-      if (auto* tile = views::AsViewClass<ZanCornerMaskView>(next[i])) {
-        tile->set_cutout(this);
-      }
-    }
-  }
-}
-
-void ZanBarCardCutout::Place() {
-  if (!bar_) {
-    return;
-  }
-  std::array<CornerMaskTileSpec, kPieceCount> specs{};
-  // The top-left tile alone gives the whole card rect; the top-right one is
-  // watched because it is the one that moves when only the card's width does.
-  ZanCornerMaskView* card_tile =
-      views::AsViewClass<ZanCornerMaskView>(card_tiles_[0].get());
-  const bool card_drawn = card_tile && card_tile->GetVisible() &&
-                          !card_tile->content_hidden() &&
-                          card_tile->parent() && bar_->parent();
-  gfx::Rect bar;
-  gfx::Rect card;
-  int card_left_in_tile = 0;
-  if (card_drawn) {
-    const views::View* host = card_tile->parent();
-    const InsetRect& in_tile = card_tile->container_in_tile();
-    const gfx::Rect card_in_host = host->GetMirroredRect(
-        gfx::Rect(card_tile->x() + in_tile.x, card_tile->y() + in_tile.y,
-                  in_tile.w, in_tile.h));
-    card_left_in_tile = card_in_host.x() - card_tile->GetMirroredBounds().x();
-    card = views::View::ConvertRectToTarget(host, bar_->parent(), card_in_host);
-    bar = bar_->GetMirroredBounds();
-    specs = ComputeBarCutoutPieces(ToInsetRect(bar), ToInsetRect(card),
-                                   card_tile->radius(), base::i18n::IsRTL(),
-                                   /*enabled=*/true);
-  }
-  const bool covered =
-      card_drawn && bar_->GetVisible() && bar.Intersects(card);
-  ClipCardShadow(card_tile, covered ? bar.bottom() - card.y() : 0);
-  const std::optional<FrameThemeSpec> effective_theme =
-      theme_.has_value()
-          ? theme_
-          : (card_tile ? card_tile->theme() : std::nullopt);
-  for (size_t i = 0; i < kPieceCount; ++i) {
-    ZanCornerMaskView* piece = pieces_[i];
-    piece->SetBoundsRect(ToGfxRect(specs[i].bounds_in_host));
-    piece->UpdatePaintState(color_, specs[i].container_in_tile,
-                            specs[i].radius);
-    piece->SetFrameTheme(effective_theme);
-    piece->SetVisible(specs[i].visible);
-    if (piece->layer()) {
-      piece->layer()->SetOpacity(
-          (card_tile && card_tile->preview_suppressed()) ? 0.0f : 1.0f);
-    }
-    piece->SchedulePaintIfTextured();
-  }
-
-  // Pin every piece to the card's pixel frame (see BarPieceOriginPx).
-  const ui::Layer* bar_layer = bar_->layer();
-  const ui::Layer* card_layer = card_drawn ? card_tile->layer() : nullptr;
-  if (!bar_layer || !card_layer) {
-    return;
-  }
-  const float scale = bar_layer->device_scale_factor();
-  if (scale <= 0.0f) {
-    return;
-  }
-  const int card_left_px =
-      LayerOriginXPx(card_layer) +
-      static_cast<int>(std::lround(card_left_in_tile * scale));
-  const int bar_px = LayerOriginXPx(bar_layer);
-  const int card_x_in_bar = card.x() - bar.x();
-  const int bar_width_px = static_cast<int>(std::lround(bar.width() * scale));
-  for (ZanCornerMaskView* piece : pieces_) {
-    if (!piece->GetVisible() || !piece->layer()) {
-      continue;
-    }
-    const int x = piece->GetMirroredBounds().x();
-    const int y = piece->y();
-    const int origin_px =
-        BarPieceOriginPx(card_left_px, bar_px, x - card_x_in_bar, scale);
-    piece->layer()->SetSubpixelPositionOffset(gfx::Vector2dF(
-        SubpixelOffsetForPx(x, origin_px, scale),
-        SubpixelOffsetForPx(y, static_cast<int>(std::lround(y * scale)),
-                            scale)));
-    // A piece that starts or ends on a cut outside the bar (floating sidebar
-    // over the card) paints only the bar's own pixel columns.
-    if (x < 0 || x + piece->width() > bar.width()) {
-      piece->SetPaintedColumnsPx(std::max(0, -origin_px),
-                                 bar_width_px - origin_px);
-    } else {
-      piece->SetPaintedColumnsPx(0, 0);
-    }
   }
 }
 

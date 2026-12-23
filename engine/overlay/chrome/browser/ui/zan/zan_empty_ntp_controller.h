@@ -103,15 +103,14 @@ class ZanEmptyNtpController : public views::ViewObserver {
   std::optional<base::DictValue> cached_snapshot_;
   std::string last_pushed_;
 #if BUILDFLAG(IS_WIN)
-  void ObserveTopbar();
+  void SyncLegacyHwndObstruction(bool active);
   bool AttachTexture();
   void RemoveTexture(bool host_is_deleting);
   void OnTextureHalted();
   void OnTextureFrameChanged();
   raw_ptr<ZanInvarTextureViewWin> texture_view_ = nullptr;
   bool texture_fallback_ = false;
-  base::ScopedClosureRunner topbar_observation_;
-  int topbar_bottom_ = 0;
+  uintptr_t legacy_obstruction_browser_key_ = 0;
   bool pending_initial_focus_ = false;
   bool preparing_reveal_ = false;
 #endif

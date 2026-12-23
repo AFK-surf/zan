@@ -633,7 +633,7 @@ BOOL DeleteObject(HRGN g) {
 int CombineRgn(HRGN dst, HRGN s1, HRGN s2, int mode) {
   assert(dst && s1 && s2 && !dst->deleted && !s1->deleted && !s2->deleted);
   if (mode == RGN_AND) {
-    if (g_fail_intersection && s2->t == 24) return ERROR;
+    if (g_fail_intersection) return ERROR;
     dst->t = std::max(s1->t, s2->t);
     dst->b = std::min(s1->b, s2->b);
   } else {
@@ -735,46 +735,36 @@ int Run() {
 
   // Round the visible empty page, including failure/retry and resize.
   const int before = g_set_rgn_calls;
-  auto page = [&](int w, int h, int clip, int radius = 12) {
-    SyncChildFlyoutRegion(child, w, h, radius, radius, false, false, clip);
+  auto page = [&](int w, int h, int radius = 12) {
+    SyncChildFlyoutRegion(child, w, h, radius, radius, false, false);
   };
-  page(900, 600, 0);
+  page(900, 600);
   g_fail_intersection = true;
-  page(900, 600, 24);
+  page(900, 610);
   g_fail_intersection = false;
-  assert(g_set_rgn_calls == before + 1 && g_window_rgn->t == 0);
+  assert(g_set_rgn_calls == before + 1 && g_window_rgn->b == 600);
   g_fail_next_set = true;
-  page(900, 600, 24);
-  assert(g_set_rgn_calls == before + 2 && g_window_rgn->t == 0);
-  page(900, 600, 24);
-  page(900, 600, 24);
-  assert(g_set_rgn_calls == before + 3 && g_window_rgn->t == 24);
-  assert(g_round_tops.size() >= 2 && g_round_tops[g_round_tops.size() - 2] == 24);
+  page(900, 610);
+  assert(g_set_rgn_calls == before + 2 && g_window_rgn->b == 600);
+  page(900, 610);
+  page(900, 610);
+  assert(g_set_rgn_calls == before + 3 && g_window_rgn->b == 610);
+  assert(g_round_tops.size() >= 2 && g_round_tops[g_round_tops.size() - 2] == 0);
   assert(g_round_radii[g_round_radii.size() - 2].first == 12);
-  page(920, 600, 24);
-  page(920, 610, 24);
-  assert(g_set_rgn_calls == before + 5 && g_window_rgn->b == 610);
+  page(920, 610);
+  assert(g_set_rgn_calls == before + 4 && g_window_rgn->b == 610);
   assert(g_rects.back().r == 920 && g_round_radii.back().first == 12);
   page(920, 610, 0);
-  assert(g_set_rgn_calls == before + 6 && g_window_rgn->t == 0);
-  assert(g_window_rgn->kind == 2 && g_window_rgn->b == 610);
-  page(920, 610, 24, 0);
-  page(920, 610, 0, 0);
-  page(920, 610, 0, 0);
-  assert(g_set_rgn_calls == before + 8 && !g_window_rgn);
-
-  page(900, 10, 24);
-  assert(g_window_rgn && g_window_rgn->t == 10 && g_window_rgn->b == 10);
-  page(900, 10, -3);
-  assert(g_window_rgn && g_window_rgn->t == 0 && g_window_rgn->b == 10);
+  page(920, 610, 0);
+  assert(g_set_rgn_calls == before + 5 && !g_window_rgn);
 
   // Little Zan's native controls stay clickable at both host heights.
   for (int height : {41, 640}) {
-    SyncChildFlyoutRegion(child, 960, height, 0, 0, false, false, 0, 138, 41);
+    SyncChildFlyoutRegion(child, 960, height, 0, 0, false, false, 138, 41);
     assert(g_window_rgn && g_rects.back().l == 822 && g_rects.back().r == 960);
     assert(g_rects.back().t == 0 && g_rects.back().b == 41);
   }
-  page(960, 640, 0, 0);
+  page(960, 640, 0);
   assert(!g_window_rgn);
 
   // Every allocated HRGN must be cleanly deleted (zero GDI leaks).
@@ -3707,7 +3697,7 @@ def make_flyout_present_now_probe() -> str:
     ntp_methods = upto(ntp_src, "int EmptyPageCardRadiusDip(", "ZanEmptyNtpController::ZanEmptyNtpController(")
     ntp_methods += upto(ntp_src, "bool ZanEmptyNtpController::IsShowing()", "void ZanEmptyNtpController::PushSnapshot(")
     ntp_methods += upto(ntp_src, "bool ZanEmptyNtpController::IsShowingLegacyHwnd()", "bool ZanEmptyNtpController::AttachTexture()")
-    ntp_methods += upto(ntp_src, "void ZanEmptyNtpController::OnTextureHalted()", "void ZanEmptyNtpController::ObserveTopbar()")
+    ntp_methods += upto(ntp_src, "void ZanEmptyNtpController::OnTextureHalted()", "void ZanEmptyNtpController::SyncLegacyHwndObstruction(")
     ntp_methods += upto(ntp_src, "void ZanEmptyNtpController::SyncMount()", "// static")
     shell_src = (ROOT / "engine/overlay/chrome/browser/ui/zan/zan_shell_view.cc").read_text(encoding="utf-8")
     mount_callback = upto(shell_src, "[](base::WeakPtr<ZanShellView> self, bool mounted)", ",\n          weak_factory_.GetWeakPtr()")
@@ -4078,9 +4068,8 @@ struct ZanEmptyNtpController {
     return true;
   }
   void RemoveTexture(bool) { texture_view_.reset(); }
-  int topbar_bottom_ = 0;
-  struct Observation { void RunAndReset() {} } topbar_observation_;
-  void ObserveTopbar() { topbar_bottom_ = 32; }
+  bool legacy_obstruction_active_ = false;
+  void SyncLegacyHwndObstruction(bool active) { legacy_obstruction_active_ = active; }
   std::unique_ptr<views::NativeViewHost> host_;
   uintptr_t native_view_ = 0;
   int surface_id_ = -1;
@@ -4449,30 +4438,25 @@ int Run() {
   g_events.clear();
   ntp->SyncMount();
   assert(ntp->texture_view_ && !ntp->native_view_ && ntp->OwnsView());
-  assert(ntp->texture_view_->snapshot == "{}" && ntp->topbar_bottom_ == 32);
+  assert(ntp->texture_view_->snapshot == "{}" && !ntp->legacy_obstruction_active_);
   auto* texture = ntp->texture_view_.get();
   auto* clip = texture->parent();
-  auto check_clip = [&](int h, int inset, int radius) {
+  auto check_clip = [&](int h, int radius) {
     ntp->host_->bounds = gfx::Rect(8, 8, 900, h);
     ntp->SyncBounds();
     assert(texture == ntp->texture_view_.get() && g_events.empty());
-    assert(clip->bounds.y() == inset && clip->bounds.height() == h - inset);
-    assert(clip->bounds.width() == 900 && clip->visible == (inset < h));
+    assert(clip->bounds.y() == 0 && clip->bounds.height() == h);
+    assert(clip->bounds.width() == 900 && clip->visible == (h > 0));
     assert(clip->radius == radius && clip->fast == (radius > 0));
     assert(texture->bounds.width() == 900 && texture->bounds.height() == h);
-    assert(texture->bounds.y() == -inset && texture->bounds.x() == 0);
+    assert(texture->bounds.y() == 0 && texture->bounds.x() == 0);
   };
-  check_clip(600, 24, 10);
-  ntp->topbar_bottom_ = 0;
-  check_clip(600, 0, 10);
-  ntp->topbar_bottom_ = 32;
-  check_clip(24, 24, 10);
-  check_clip(10, 10, 10);
-  check_clip(600, 24, 10);
+  check_clip(600, 10);
+  check_clip(24, 10);
   w.fullscreen = true;
-  check_clip(600, 0, 0);
+  check_clip(600, 0);
   w.fullscreen = false;
-  check_clip(600, 24, 10);
+  check_clip(600, 10);
   assert(!ntp->IsShowingLegacyHwnd() && ntp->FocusFromShortcut());
   assert(ntp->focus_seq_ == 1 && ntp->pending_initial_focus_);
   ntp->OnTextureFrameChanged();
@@ -4487,11 +4471,12 @@ int Run() {
   ntp->PushCachedSnapshotLocked(true);
   assert(!ntp->OwnsView() && ntp->texture_view_->snapshot == "{}");
   ntp->OnTextureHalted();
-  assert(!ntp->texture_view_ && ntp->texture_fallback_ && ntp->IsShowingLegacyHwnd());
+  assert(!ntp->texture_view_ && ntp->texture_fallback_ &&
+         ntp->IsShowingLegacyHwnd() && ntp->legacy_obstruction_active_);
   assert((mounts == std::vector<bool>{true, false, true}));
   ntp->OnTextureFrameChanged();
   ntp->Unmount();
-  assert(!ntp->IsShowingLegacyHwnd());
+  assert(!ntp->IsShowingLegacyHwnd() && !ntp->legacy_obstruction_active_);
   mounts.clear();
   g_events.clear();
   ntp->texture_fallback_ = false;
@@ -4521,7 +4506,6 @@ int Run() {
   ntp->SyncBounds();
   assert(g_events.empty());
   const auto page_key = reinterpret_cast<uintptr_t>(page);
-  assert(ChildFlyoutRegions().at(page_key).clip_top_px == 24);
   // The empty page is a card: its windowed child is cut to the card's corners.
   assert(ChildFlyoutRegions().at(page_key).top_radius_px > 0);
   assert(ChildFlyoutRegions().at(page_key).bottom_radius_px ==
@@ -4531,10 +4515,6 @@ int Run() {
   assert(!g_wins[page].has_rgn && !ChildFlyoutRegions().contains(page_key));
   w.fullscreen = false;
   ntp->SyncBounds();
-  assert(ChildFlyoutRegions().at(page_key).clip_top_px == 24);
-  ntp->topbar_bottom_ = 0;
-  ntp->SyncBounds();
-  assert(ChildFlyoutRegions().at(page_key).clip_top_px == 0);
   assert(g_wins[page].has_rgn && g_wins[page].y == 8 && g_wins[page].h == 600);
   ntp->host_->drawn = false;
   ntp->SyncMount();  // Unmount must synchronously notify the shell after clearing IDs.

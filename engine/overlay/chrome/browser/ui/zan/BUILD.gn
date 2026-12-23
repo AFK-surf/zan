@@ -82,7 +82,6 @@ source_set("zan_win_policies") {
 source_set("zan_hooks") {
   public = [
     "zan_compact_header_policy.h",
-    "zan_compact_topbar_clip.h",
     "zan_content_window_drag_policy.h",
     "zan_delete_space_policy.h",
     "zan_empty_tab_policy.h",
@@ -103,7 +102,6 @@ source_set("zan_hooks") {
     "zan_window_backdrop_policy.h",
   ]
   sources = [
-    "zan_compact_topbar_clip.cc",
     "zan_hooks.cc",
   ]
   if (is_mac) {
@@ -119,7 +117,6 @@ source_set("zan_hooks") {
     sources += [ "zan_window_backdrop_stub.cc" ]
   }
   public_deps = [
-    # browser_frame_view_win.cc reaches ZanBarCardCutout through this target.
     ":zan_inset_corners",
     ":zan_switches",
     ":zan_win_policies",

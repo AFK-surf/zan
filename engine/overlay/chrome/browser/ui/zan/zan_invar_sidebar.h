@@ -170,8 +170,7 @@ void FocusInvarNativeViewPlatform(views::NativeViewHost* host,
                                   void* native_view);
 #if BUILDFLAG(IS_WIN)
 void SyncEmptyNtpBoundsPlatform(views::NativeViewHost* host,
-                                void* native_view,
-                                int topbar_bottom_dip);
+                                void* native_view);
 struct WinFlyoutPresentProbeState {
   bool host_drawn_and_non_empty = false;
   bool parent_visible_and_not_iconic = false;

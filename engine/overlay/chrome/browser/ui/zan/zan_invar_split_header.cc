@@ -40,9 +40,11 @@
 #include "chrome/browser/ui/zan/zan_remote_gpu_mac.h"
 #include "ui/compositor/layer.h"
 #elif BUILDFLAG(IS_WIN)
+#include "chrome/browser/ui/views/frame/browser_view.h"
 #include "chrome/browser/ui/zan/zan_overlay_widget.h"
 #include "chrome/browser/ui/zan/zan_remote_gpu_win.h"
 #include "chrome/browser/ui/zan/zan_vsync_pump.h"
+#include "ui/views/window/non_client_view.h"
 #endif
 
 namespace zan {
@@ -170,6 +172,20 @@ class ZanInvarSplitHeader final : public views::View {
     }
 #elif BUILDFLAG(IS_WIN)
     ZanWinVsyncPump::Get()->RegisterSurface(Key(), GetWidget());
+    if (!remote && browser_) {
+      const BrowserWindowInterface* bwi = browser_.get();
+      obstruction_browser_key_ = reinterpret_cast<uintptr_t>(bwi);
+      SetWinChildHwndTopObstruction(bwi, this, true);
+      if (views::Widget* w = GetWidget()) {
+        if (BrowserView* bv = BrowserView::GetBrowserViewForNativeWindow(
+                w->GetNativeWindow())) {
+          bv->InvalidateLayout();
+        }
+        if (w->non_client_view()) {
+          w->non_client_view()->InvalidateLayout();
+        }
+      }
+    }
 #endif
     SetTopCorners(top_radii_);
     return true;
@@ -181,6 +197,22 @@ class ZanInvarSplitHeader final : public views::View {
     weak_.InvalidateWeakPtrs();
     last_.clear();
 #if BUILDFLAG(IS_WIN)
+    if (obstruction_browser_key_) {
+      SetWinChildHwndTopObstruction(
+          reinterpret_cast<const BrowserWindowInterface*>(
+              obstruction_browser_key_),
+          this, false);
+      obstruction_browser_key_ = 0;
+      if (views::Widget* w = GetWidget()) {
+        if (BrowserView* bv = BrowserView::GetBrowserViewForNativeWindow(
+                w->GetNativeWindow())) {
+          bv->InvalidateLayout();
+        }
+        if (w->non_client_view()) {
+          w->non_client_view()->InvalidateLayout();
+        }
+      }
+    }
     ZanWinVsyncPump::Get()->UnregisterSurface(Key());
 #endif
 #if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)
@@ -302,6 +334,9 @@ class ZanInvarSplitHeader final : public views::View {
   raw_ptr<views::NativeViewHost> host_;
   raw_ptr<views::View> anchor_;
   raw_ptr<ZanInvarLoader> loader_ = nullptr;
+#if BUILDFLAG(IS_WIN)
+  uintptr_t obstruction_browser_key_ = 0;
+#endif
   int surface_ = -1;
   bool is_active_ = true, dark_mode_ = false, is_private_ = false;
   gfx::RoundedCornersF top_radii_;
