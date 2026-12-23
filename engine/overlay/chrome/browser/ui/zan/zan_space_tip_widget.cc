@@ -256,14 +256,12 @@ bool ZanSpaceTipWidget::Show(views::Widget* anchor_widget,
     }
     invar_attached_ = true;
 #if BUILDFLAG(IS_WIN)
-    if (!IsWinRemoteNativeHandle(nv)) {
-      HWND child = static_cast<HWND>(nv);
-      if (child && ::IsWindow(child)) {
-        const LONG_PTR ex = ::GetWindowLongPtrW(child, GWL_EXSTYLE);
-        ::SetWindowLongPtrW(child, GWL_EXSTYLE,
-                            ex | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE);
-        ::EnableWindow(child, FALSE);
-      }
+    const auto handle = WinNativeSurfaceHandle::FromRaw(nv);
+    if (HWND child = handle.local_hwnd(); child && ::IsWindow(child)) {
+      const LONG_PTR ex = ::GetWindowLongPtrW(child, GWL_EXSTYLE);
+      ::SetWindowLongPtrW(child, GWL_EXSTYLE,
+                          ex | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE);
+      ::EnableWindow(child, FALSE);
     }
 #endif
   }

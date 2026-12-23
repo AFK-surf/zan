@@ -863,7 +863,7 @@ struct POINT {{
   LONG y;
 }};
 
-struct FakeHwnd {{
+struct HWND__ {{
   bool valid = true;
   LONG_PTR ex_style = 0;
   int layered_alpha = 255;
@@ -875,7 +875,8 @@ struct FakeHwnd {{
   int mouse_move_msgs = 0;
 }};
 
-using HWND = FakeHwnd*;
+using FakeHwnd = HWND__;
+using HWND = HWND__*;
 using TIMERPROC = void (*)(HWND, UINT, UINT_PTR, DWORD);
 
 constexpr int GWL_EXSTYLE = -20;

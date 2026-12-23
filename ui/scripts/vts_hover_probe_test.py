@@ -1695,6 +1695,18 @@ struct Renderer {
 };
 
 namespace zan {
+class WinNativeSurfaceHandle {
+ public:
+  static WinNativeSurfaceHandle FromRaw(void* raw) { return WinNativeSurfaceHandle(raw); }
+  bool is_null() const { return raw_ == nullptr; }
+  bool is_remote() const { return false; }
+  int32_t remote_surface_id() const { return 0; }
+  void* local_raw_handle() const { return raw_; }
+  HWND local_hwnd() const { return static_cast<HWND>(raw_); }
+ private:
+  explicit WinNativeSurfaceHandle(void* raw) : raw_(raw) {}
+  void* raw_ = nullptr;
+};
 inline bool IsWinRemoteNativeHandle(const void*) { return false; }
 inline int32_t WinRemoteSurfaceIdFromHandle(const void*) { return 0; }
 inline bool AttachWinRemoteSurfaceView(views::NativeViewHost*, int32_t, bool) { return false; }
@@ -2231,6 +2243,18 @@ LRESULT DefSubclassProc(HWND h, UINT msg, WPARAM, LPARAM) {
 }
 
 namespace zan {
+class WinNativeSurfaceHandle {
+ public:
+  static WinNativeSurfaceHandle FromRaw(void* raw) { return WinNativeSurfaceHandle(raw); }
+  bool is_null() const { return raw_ == nullptr; }
+  bool is_remote() const { return false; }
+  int32_t remote_surface_id() const { return 0; }
+  void* local_raw_handle() const { return raw_; }
+  HWND local_hwnd() const { return static_cast<HWND>(raw_); }
+ private:
+  explicit WinNativeSurfaceHandle(void* raw) : raw_(raw) {}
+  void* raw_ = nullptr;
+};
 inline bool IsWinRemoteNativeHandle(const void*) { return false; }
 inline int32_t WinRemoteSurfaceIdFromHandle(const void*) { return 0; }
 inline void SetWinRemoteBlurCallback(int32_t, base::RepeatingClosure) {}
@@ -3936,6 +3960,18 @@ BOOL SetWindowPos(HWND h, HWND after, int x, int y, int w, int ht, UINT flags) {
 }
 
 namespace zan {
+class WinNativeSurfaceHandle {
+ public:
+  static WinNativeSurfaceHandle FromRaw(void* raw) { return WinNativeSurfaceHandle(raw); }
+  bool is_null() const { return raw_ == nullptr; }
+  bool is_remote() const { return false; }
+  int32_t remote_surface_id() const { return 0; }
+  void* local_raw_handle() const { return raw_; }
+  HWND local_hwnd() const { return static_cast<HWND>(raw_); }
+ private:
+  explicit WinNativeSurfaceHandle(void* raw) : raw_(raw) {}
+  void* raw_ = nullptr;
+};
 inline bool IsWinRemoteNativeHandle(const void*) { return false; }
 inline int32_t WinRemoteSurfaceIdFromHandle(const void*) { return 0; }
 inline bool AttachWinRemoteSurfaceView(views::NativeViewHost*, int32_t, bool) { return false; }

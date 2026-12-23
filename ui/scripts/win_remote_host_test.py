@@ -168,7 +168,7 @@ class WinRemoteHostContract(unittest.TestCase):
         self.assertIn("IV_CAP_SHADER | IV_CAP_LAYER | IV_CAP_MESH | IV_CAP_GPU3D", REMOTE_WIN_DLL_CPP)
 
     def test_view_win_guards_all_hwnd_entries(self):
-        for fn in (
+        remote_branch_entries = (
             "SetInvarPopupShortcutTarget(",
             "SetInvarChildBlurCallback(",
             "SetInvarChildTopResizePassthroughDip(",
@@ -185,14 +185,220 @@ class WinRemoteHostContract(unittest.TestCase):
             "NotePopupPointerRequestPlatform(",
             "FinishPopupPointerPlatform(",
             "ResetPopupPointerPlatform(",
-            "SetWindowPointerGatePlatform(",
-        ):
+        )
+        for fn in remote_branch_entries + ("SetWindowPointerGatePlatform(",):
             m = re.search(rf"^\w+\s+{re.escape(fn)}", VIEW_WIN_CC, re.M)
             self.assertIsNotNone(m, f"definition of {fn} not found")
             body = VIEW_WIN_CC.index("{", m.end())
             end = VIEW_WIN_CC.index("\n}\n", body)
             snippet = VIEW_WIN_CC[body:end]
-            self.assertIn("IsWinRemoteNativeHandle", snippet, f"{fn} must guard remote handles")
+            self.assertIn(
+                "WinNativeSurfaceHandle::FromRaw(",
+                snippet,
+                f"{fn} must decode surface handle via WinNativeSurfaceHandle",
+            )
+            if fn == "SetWindowPointerGatePlatform(":
+                self.assertIn(
+                    ".local_hwnd()",
+                    snippet,
+                    f"{fn} must extract local_hwnd() to prevent remote handle leakage",
+                )
+            else:
+                self.assertIn(
+                    "handle.is_remote()",
+                    snippet,
+                    f"{fn} must explicitly guard handle.is_remote()",
+                )
+
+    def test_remote_gpu_win_header_no_raw_ptr_fields(self):
+        # Guard against [chromium-rawptr] regressions in zan_remote_gpu_win.h:
+        # Chromium's raw-ptr-plugin rejects raw pointer member fields unless
+        # explicitly annotated with RAW_PTR_EXCLUSION.
+        stripped = re.sub(r"/\*.*?\*/", "", REMOTE_WIN_H, flags=re.S)
+        stripped = re.sub(r"//[^\n]*", "", stripped)
+        raw_ptr_field_re = re.compile(
+            r"(?:\*|\bHWND\s)\s*(?:const\s+)?[A-Za-z_][A-Za-z0-9_]*\s*;"
+        )
+        for m in re.finditer(r"\b(?:class|struct)\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?::[^{;]+)?\{", stripped):
+            cls_name = m.group(1)
+            i = m.end()
+            depth = 1
+            top_level_chars: list[str] = []
+            while i < len(stripped) and depth > 0:
+                ch = stripped[i]
+                if ch == "{":
+                    depth += 1
+                elif ch == "}":
+                    depth -= 1
+                    if depth == 1:
+                        # An inline body or brace initializer ends its declaration.
+                        top_level_chars.append(";")
+                elif depth == 1:
+                    top_level_chars.append(ch)
+                i += 1
+            top_level = "".join(top_level_chars)
+            for stmt in top_level.split(";"):
+                # Judge the declarator alone: an initializer may call a function.
+                s = " ".join(stmt.split("=", 1)[0].split())
+                if not s or "(" in s or "operator" in s:
+                    continue
+                if re.match(r"^(?:public:|private:|protected:)\s*", s):
+                    s = re.sub(r"^(?:public:|private:|protected:)\s*", "", s)
+                if not s or s.startswith(("using ", "typedef ", "friend ", "static ")):
+                    continue
+                if "RAW_PTR_EXCLUSION" in s:
+                    continue
+                self.assertIsNone(
+                    raw_ptr_field_re.search(s + ";"),
+                    f"zan_remote_gpu_win.h {cls_name} must not store raw pointer field: {s!r}",
+                )
+
+    def test_win_native_surface_handle_source_contract(self):
+        self.assertIn("class WinNativeSurfaceHandle", REMOTE_WIN_H)
+        self.assertIn("WinNativeSurfaceHandle::FromRaw(", VIEW_WIN_CC)
+        raw_hwnd_cast_re = re.compile(
+            r"(?:static_cast|reinterpret_cast)\s*<\s*HWND\s*>\s*\(\s*(?:native_view|view|nv)\s*\)"
+        )
+        for name in (
+            "zan_invar_view_win.cc",
+            "zan_space_tip_widget.cc",
+            "zan_toast_widget.cc",
+        ):
+            src = (ZAN / name).read_text(encoding="utf-8")
+            self.assertIsNone(
+                raw_hwnd_cast_re.search(src),
+                f"{name} must not cast surface native handle directly to HWND",
+            )
+            self.assertNotIn(
+                "IsWinRemoteNativeHandle(",
+                src,
+                f"{name} must use WinNativeSurfaceHandle instead of IsWinRemoteNativeHandle",
+            )
+            self.assertNotIn(
+                "WinRemoteSurfaceIdFromHandle(",
+                src,
+                f"{name} must use WinNativeSurfaceHandle instead of WinRemoteSurfaceIdFromHandle",
+            )
+        for name in ("zan_space_tip_widget.cc", "zan_toast_widget.cc"):
+            src = (ZAN / name).read_text(encoding="utf-8")
+            self.assertIn("WinNativeSurfaceHandle::FromRaw(nv)", src, f"{name} must wrap nv")
+            self.assertIn(".local_hwnd()", src, f"{name} must extract local_hwnd()")
+
+    def test_cpp20_win_native_surface_handle_runtime(self):
+        harness = r"""
+#include <cassert>
+#include <climits>
+#include <cstdint>
+#include <initializer_list>
+
+#include "chrome/browser/ui/zan/zan_remote_gpu_win.h"
+
+int main() {
+  using zan::WinNativeSurfaceHandle;
+  using zan::kWinRemoteHandleMask;
+  using zan::MakeWinRemoteNativeHandle;
+  using zan::IsWinRemoteNativeHandle;
+  using zan::WinRemoteSurfaceIdFromHandle;
+
+  // 1. Default-constructed and nullptr handles.
+  const WinNativeSurfaceHandle empty_default;
+  assert(empty_default.is_null());
+  assert(!empty_default.is_remote());
+  assert(empty_default.remote_surface_id() == 0);
+  assert(empty_default.local_raw_handle() == nullptr);
+  assert(empty_default.local_hwnd() == nullptr);
+
+  const auto null_h = WinNativeSurfaceHandle::FromRaw(nullptr);
+  assert(null_h.is_null());
+  assert(!null_h.is_remote());
+  assert(null_h.remote_surface_id() == 0);
+  assert(null_h.local_raw_handle() == nullptr);
+  assert(null_h.local_hwnd() == nullptr);
+  assert(!IsWinRemoteNativeHandle(nullptr));
+  assert(WinRemoteSurfaceIdFromHandle(nullptr) == 0);
+
+  // 2. Ordinary local pseudo-HWND handle.
+  void* local_raw = reinterpret_cast<void*>(uintptr_t{0x123456u});
+  const auto local_h = WinNativeSurfaceHandle::FromRaw(local_raw);
+  assert(!local_h.is_null());
+  assert(!local_h.is_remote());
+  assert(local_h.remote_surface_id() == 0);
+  assert(local_h.local_raw_handle() == local_raw);
+  assert(local_h.local_hwnd() == static_cast<::HWND__*>(local_raw));
+  assert(!IsWinRemoteNativeHandle(local_raw));
+  assert(WinRemoteSurfaceIdFromHandle(local_raw) == 0);
+
+  // 3. Valid remote handles (1, 42, INT32_MAX): strict mutual exclusion.
+  for (int32_t sid : {int32_t{1}, int32_t{42}, INT32_MAX}) {
+    void* raw = MakeWinRemoteNativeHandle(sid);
+    assert(raw != nullptr);
+    assert(IsWinRemoteNativeHandle(raw));
+    assert(WinRemoteSurfaceIdFromHandle(raw) == sid);
+
+    const auto h = WinNativeSurfaceHandle::FromRaw(raw);
+    assert(!h.is_null());
+    assert(h.is_remote());
+    assert(h.remote_surface_id() == sid);
+    assert(h.local_raw_handle() == nullptr);
+    assert(h.local_hwnd() == nullptr);
+  }
+
+  // 4. Invalid remote surface IDs (0, -1) produce nullptr.
+  for (int32_t bad_sid : {int32_t{0}, int32_t{-1}}) {
+    void* raw = MakeWinRemoteNativeHandle(bad_sid);
+    assert(raw == nullptr);
+    const auto h = WinNativeSurfaceHandle::FromRaw(raw);
+    assert(h.is_null());
+    assert(!h.is_remote());
+    assert(h.remote_surface_id() == 0);
+    assert(h.local_raw_handle() == nullptr);
+    assert(h.local_hwnd() == nullptr);
+  }
+
+  // 5. Forged mask with zero surface id (kWinRemoteHandleMask | 0) is NOT remote.
+  void* forged_zero = reinterpret_cast<void*>(kWinRemoteHandleMask | uintptr_t{0u});
+  const auto forged_h = WinNativeSurfaceHandle::FromRaw(forged_zero);
+  assert(!forged_h.is_null());
+  assert(!forged_h.is_remote());
+  assert(forged_h.remote_surface_id() == 0);
+  assert(forged_h.local_raw_handle() == forged_zero);
+  assert(!IsWinRemoteNativeHandle(forged_zero));
+  assert(WinRemoteSurfaceIdFromHandle(forged_zero) == 0);
+
+  // 6. High-bits non-'ZANR' pointer is treated as local, never remote.
+  void* other_hi = reinterpret_cast<void*>((uintptr_t{0x5A414E53u} << 32) | 42u);
+  const auto other_h = WinNativeSurfaceHandle::FromRaw(other_hi);
+  assert(!other_h.is_null());
+  assert(!other_h.is_remote());
+  assert(other_h.remote_surface_id() == 0);
+  assert(other_h.local_raw_handle() == other_hi);
+  assert(other_h.local_hwnd() == static_cast<::HWND__*>(other_hi));
+  assert(!IsWinRemoteNativeHandle(other_hi));
+  assert(WinRemoteSurfaceIdFromHandle(other_hi) == 0);
+
+  return 0;
+}
+"""
+        mock_headers = {
+            "base/callback_list.h": (
+                "namespace base {\n"
+                "class CallbackListSubscription {};\n"
+                "}  // namespace base\n"
+            ),
+            "base/functional/callback_forward.h": (
+                "namespace base {\n"
+                "class RepeatingClosure {};\n"
+                "template <class T> class RepeatingCallback {};\n"
+                "}  // namespace base\n"
+            ),
+        }
+        compile_and_run(
+            harness,
+            "win_native_surface_handle_runtime",
+            include_overlay=True,
+            mock_headers=mock_headers,
+            sanitize=True,
+        )
 
     def test_all_nine_widgets_shell_view_tab_meta_build_and_packaging(self):
         for name in NINE_WIDGETS:
