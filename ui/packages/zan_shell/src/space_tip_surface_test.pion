@@ -1,0 +1,167 @@
+// Space switcher tooltip own-window glass surface & mixed-version sidebar tests.
+
+import "hostapi"
+import "lg"
+import "shell_ui"
+import "signals"
+import "ui"
+import "view"
+
+fn st_tip_json(
+  visible~ : Bool = true,
+  name~ : String = "Work",
+  profile~ : String = "Studio",
+  caps~ : String = "[\"⌘\",\"2\"]",
+  dark~ : Bool = false,
+  anchor_x~ : Int = 140,
+  anchor_w~ : Int = 24,
+  place_above~ : Bool = true,
+  key~ : String = "sp-2",
+) -> String {
+  if !visible {
+    return "{\"spaceTip\":{\"visible\":false}}"
+  }
+  "{\"spaceTip\":{\"visible\":true,\"name\":\"\{name}\",\"profile\":\"\{profile}\",\"caps\":\{caps},\"dark\":\{dark},\"pad\":12,\"maxCardW\":280,\"anchorX\":\{anchor_x},\"anchorW\":\{anchor_w},\"placeAbove\":\{place_above},\"key\":\"\{key}\"}}"
+}
+
+fn st_parse(raw : String) -> SpaceTipState {
+  match parse_space_tip_json(raw) {
+    Some(s) => s
+    None => panic("invalid space_tip test json")
+  }
+}
+
+fn st_card_ground(t : ui::Tester) -> Int64 {
+  for d in t.drawn() {
+    if d.radius == shell_ui::SP_16 && d.h == shell_ui::SP_32 {
+      return d.ground
+    }
+  }
+  -1L
+}
+
+test "space_tip surface: macOS NSGlassEffectView light/dark tint, tight capsule rect, zero idle churn, hide clears backdrop" {
+  with_zan_test_globals(fn() {
+    let rects : Array[(Double, Double, Double, Double, Double)] = []
+    let apps : Array[Int] = []
+    let sig = signals::signal(SpaceTipState::empty())
+    let t = ui::Tester::tree(fn(root) {
+      build_space_tip_surface(root, sig)
+    }, w=304.0, h=56.0, platform=0, keys=0, theme=lg::ui_theme)
+    let h = hostapi::host()
+    h.set_window_backdrop_rect = Some(fn(x, y, w, hh, r) {
+      rects.push((x, y, w, hh, r))
+      true
+    })
+    h.set_window_backdrop_appearance = Some(fn(mode) {
+      apps.push(mode)
+      true
+    })
+    hostapi::set_host(h)
+    t.draw()
+    debug_assert(rects.length() == 0, "hidden space_tip emits 0 backdrop calls")
+
+    // 1. Show light tooltip -> pure NSGlassEffectView (0x00000000L), Light appearance, tight 32pt capsule with 16pt radius.
+    sig.set(st_parse(st_tip_json(dark=false)))
+    t.run_for(50.0)
+    debug_assert(rects.length() == 1, "initial show emits exactly 1 backdrop rect, got \{rects.length()}")
+    let r1 = rects[0]
+    debug_assert(r1.2 > 40.0 && r1.2 <= 280.0 && r1.3 == 32.0 && r1.4 == 16.0, "tight 32pt capsule backdrop rect: w=\{r1.2} h=\{r1.3} r=\{r1.4}")
+    debug_assert(st_card_ground(t) == 0x00000000L, "macOS light glass tint is 0x00000000L, got \{st_card_ground(t)}")
+    debug_assert(apps.length() >= 1 && apps[apps.length() - 1] == 0, "macOS Light appearance applied")
+    t.assert_shadow_clip(label="space_tip macOS light")
+
+    // 2. Steady-state frames: zero extra backdrop calls (zero idle churn).
+    let calls_before = rects.length()
+    t.frame(ms=16.0)
+    t.frame(ms=16.0)
+    t.frame(ms=16.0)
+    debug_assert(rects.length() == calls_before, "steady frames emit 0 extra backdrop calls")
+
+    // 3. Switch to dark mode -> #1C1C1E 63.5% wash + Dark appearance.
+    sig.set(st_parse(st_tip_json(dark=true, key="sp-2-dark")))
+    t.run_for(50.0)
+    debug_assert(st_card_ground(t) == 0x1C1C1EA2L, "macOS dark glass wash is 0x1C1C1EA2L, got \{st_card_ground(t)}")
+    debug_assert(apps[apps.length() - 1] == 1, "macOS Dark appearance applied")
+    t.assert_shadow_clip(label="space_tip macOS dark")
+
+    // 4. Hide -> immediately clears backdrop rect to (0,0,0,0,0).
+    sig.set(st_parse(st_tip_json(visible=false)))
+    t.run_for(32.0)
+    let cleared = rects[rects.length() - 1]
+    debug_assert(cleared == (0.0, 0.0, 0.0, 0.0, 0.0), "hide clears backdrop rect, got w=\{cleared.2} h=\{cleared.3}")
+
+    t.dispose()
+  })
+}
+
+test "space_tip surface: Windows Acrylic tint and opaque fallback when host refuses backdrop" {
+  with_zan_test_globals(fn() {
+    let allow = signals::ref_new(true)
+    let sig = signals::signal(SpaceTipState::empty())
+    let t = ui::Tester::tree(fn(root) {
+      build_space_tip_surface(root, sig)
+    }, w=304.0, h=56.0, platform=3, keys=3, theme=lg::ui_theme)
+    let h = hostapi::host()
+    h.set_window_backdrop_rect = Some(fn(_, _, _, _, _) { allow.v })
+    hostapi::set_host(h)
+
+    sig.set(st_parse(st_tip_json(dark=false)))
+    t.run_for(50.0)
+    debug_assert(st_card_ground(t) == 0xF9F9F9EDL, "Windows light acrylic tint, got \{st_card_ground(t)}")
+
+    sig.set(st_parse(st_tip_json(dark=true, key="sp-win-dark")))
+    t.run_for(50.0)
+    debug_assert(st_card_ground(t) == 0x1F1F1FE6L, "Windows dark acrylic tint, got \{st_card_ground(t)}")
+
+    // Host refuses backdrop -> falls back to opaque space_tip_ground.
+    allow.v = false
+    sig.set(st_parse(st_tip_json(dark=false, key="sp-win-refused")))
+    t.run_for(50.0)
+    debug_assert(st_card_ground(t) == shell_ui::space_tip_ground(false), "refused backdrop falls back to opaque light ground")
+
+    t.dispose()
+  })
+}
+
+test "sidebar space_tip mixed-version: old host paints inline with 0 IPC; new host emits spaceTipShow/Hide without duplicate inline card" {
+  with_zan_test_globals(fn() {
+    let mk_snap = fn(cap : Bool) -> String {
+      let caps = if cap { ",\"hostCaps\":{\"spaceTipPopupV1\":true}" } else { "" }
+      "{\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-1\",\"activeTabId\":10,\"spaces\":[{\"id\":\"sp-1\",\"name\":\"Studio\",\"icon\":\"icon:home\"},{\"id\":\"sp-2\",\"name\":\"Work\",\"icon\":\"icon:book\",\"profile\":\"Team\",\"shortcut\":\"2\"}],\"favorites\":[],\"folders\":[],\"tabs\":[{\"id\":10,\"title\":\"Home\",\"url\":\"https://example.org\"}]\{caps}}"
+    }
+
+    // 1. Old host (no spaceTipPopupV1): inline tooltip renders, 0 spaceTipShow/Hide IPC.
+    let old_calls : Array[(String, String)] = []
+    let st_old = SidebarStore::new(9101, fn(m, p) {
+      if m == "spaceTipShow" || m == "spaceTipHide" { old_calls.push((m, p)) }
+    }, fn(_, _, _, _) { () })
+    st_old.apply_snapshot(parse_snapshot_json(mk_snap(false)))
+    let t_old = ui::Tester::tree(fn(root) { build_sidebar_view(root, st_old) }, w=240.0, h=640.0, theme=lg::ui_theme)
+    t_old.run_for(120.0)
+    let sp2_old = t_old.get(view::Role::Button, label="Space Work")
+    t_old.move_to(sp2_old.rect.0 + sp2_old.rect.2 / 2.0, sp2_old.rect.1 + sp2_old.rect.3 / 2.0)
+    t_old.run_for(600.0)
+    debug_assert(t_old.query(view::Role::Tooltip, label="Work") is Some(_), "old host renders inline Space tooltip")
+    debug_assert(old_calls.length() == 0, "old host emits 0 spaceTip IPC calls, got \{old_calls.length()}")
+    t_old.dispose()
+
+    // 2. New host (spaceTipPopupV1=true): emits spaceTipShow on hover, no duplicate inline card, spaceTipHide on leave.
+    let new_calls : Array[(String, String)] = []
+    let st_new = SidebarStore::new(9102, fn(m, p) {
+      if m == "spaceTipShow" || m == "spaceTipHide" { new_calls.push((m, p)) }
+    }, fn(_, _, _, _) { () })
+    st_new.apply_snapshot(parse_snapshot_json(mk_snap(true)))
+    let t_new = ui::Tester::tree(fn(root) { build_sidebar_view(root, st_new) }, w=240.0, h=640.0, theme=lg::ui_theme)
+    t_new.run_for(120.0)
+    let sp2_new = t_new.get(view::Role::Button, label="Space Work")
+    t_new.move_to(sp2_new.rect.0 + sp2_new.rect.2 / 2.0, sp2_new.rect.1 + sp2_new.rect.3 / 2.0)
+    t_new.run_for(600.0)
+    debug_assert(t_new.query(view::Role::Tooltip, label="Work") is None, "new host delegates tooltip to popup without duplicate inline card")
+    debug_assert(new_calls.length() == 1 && new_calls[0].0 == "spaceTipShow" && new_calls[0].1.contains("\"name\":\"Work\""), "new host emitted spaceTipShow, count=\{new_calls.length()}")
+    t_new.move_to(10.0, 10.0)
+    t_new.run_for(600.0)
+    debug_assert(new_calls.length() == 2 && new_calls[1].0 == "spaceTipHide", "leaving Space icon emits spaceTipHide, count=\{new_calls.length()}")
+    t_new.dispose()
+  })
+}

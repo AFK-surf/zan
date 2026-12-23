@@ -1,0 +1,181 @@
+// Own-window Space switcher tooltip surface (`kind = "space_tip"`).
+// Hosted in a lightweight, lazy-created, non-activating, click-through `TYPE_POPUP`
+// (`ZanSpaceTipWidget`), so macOS (`NSGlassEffectView`) and Windows 11
+// (`HostBackdropBrush` Acrylic) blur both the sidebar rows and OS vibrancy behind
+// the 32pt capsule via `hostapi::set_window_backdrop_rect`. Falls back cleanly to
+// the solid opaque `shell_ui::space_tip_ground` whenever the host refuses backdrop.
+
+import "dmath"
+import "headless"
+import "json"
+import "proto"
+import "shell_ui"
+import "signals"
+import "ui"
+import "view"
+
+#derive(Eq)
+pub struct SpaceTipState {
+  pub visible : Bool
+  pub name : String
+  pub profile : String
+  pub caps : Array[String]
+  pub dark : Bool
+  pub pad : Double
+  pub max_card_w : Double
+  pub anchor_x : Double
+  pub anchor_w : Double
+  pub place_above : Bool
+  pub key : String
+}
+
+pub fn SpaceTipState::empty() -> SpaceTipState {
+  SpaceTipState::{
+    visible: false,
+    name: "",
+    profile: "",
+    caps: [],
+    dark: false,
+    pad: 12.0,
+    max_card_w: shell_ui::SPACE_TIP_MAX_W,
+    anchor_x: 0.0,
+    anchor_w: 24.0,
+    place_above: true,
+    key: "",
+  }
+}
+
+pub fn parse_space_tip_json(raw : String) -> Option[SpaceTipState] {
+  match json::parse(raw) {
+    Ok(root) if root is json::JsonValue::JObj(_) =>
+      match json::obj_get(root, "spaceTip") {
+        Some(tip_v) if tip_v is json::JsonValue::JObj(_) => {
+          let visible = jv_bool(tip_v, "visible", false)
+          let name = jv_str(tip_v, "name", "")
+          let profile = jv_str(tip_v, "profile", "")
+          let dark = jv_bool(tip_v, "dark", false)
+          let pad = dmath::max(0.0, jv_int(tip_v, "pad", 12).to_double())
+          let max_card_w = dmath::clamp(
+            jv_int(tip_v, "maxCardW", shell_ui::SPACE_TIP_MAX_W.to_int()).to_double(),
+            shell_ui::SP_32,
+            320.0,
+          )
+          let anchor_x = jv_int(tip_v, "anchorX", 0).to_double()
+          let anchor_w = dmath::max(1.0, jv_int(tip_v, "anchorW", 24).to_double())
+          let place_above = jv_bool(tip_v, "placeAbove", true)
+          let key = jv_str(tip_v, "key", name)
+          let caps : Array[String] = []
+          match json::obj_get(tip_v, "caps") {
+            Some(json::JsonValue::JArr(items)) => {
+              for it in items {
+                match it {
+                  json::JsonValue::JStr(s) =>
+                    if s != "" {
+                      caps.push(s)
+                    }
+                  _ => ()
+                }
+              }
+            }
+            _ => ()
+          }
+          Some(SpaceTipState::{
+            visible,
+            name,
+            profile,
+            caps,
+            dark,
+            pad,
+            max_card_w,
+            anchor_x,
+            anchor_w,
+            place_above,
+            key,
+          })
+        }
+        _ => None
+      }
+    _ => None
+  }
+}
+
+///| Ground fill for the own-window Space tooltip: native behind-window glass tint
+///| when the host granted `set_window_backdrop_rect`, or the opaque fallback ground
+///| when backdrop is unavailable/refused.
+pub fn space_tip_surface_ground(backed : Bool, dark : Bool) -> Int64 {
+  if backed && (ui::platform() == 3 || proto::keys_are_macos(ui::platform())) {
+    zan_menu_backdrop_tint(dark)
+  } else {
+    shell_ui::space_tip_ground(dark)
+  }
+}
+
+pub fn build_space_tip_surface(
+  root : view::View,
+  state : signals::Signal[SpaceTipState],
+) -> Unit {
+  let _ = root.fill().ground(view::Live::Is(0x00000000L)).points(view::Live::Is(false))
+  let shown = fn() -> Bool {
+    let s = state.get()
+    s.visible && s.name != ""
+  }
+  let dark = fn() -> Bool { state.get().dark }
+  let name = fn() -> String { state.get().name }
+  let profile = fn() -> String { state.get().profile }
+  let caps = fn() -> Array[String] { state.get().caps }
+  let room = fn() -> Double { state.get().max_card_w }
+  let reopen_key = fn() -> String {
+    let s = state.get()
+    "\{s.key}:\{s.place_above}"
+  }
+
+  root.show(shown, at_once=true, fn(host : view::View) -> Unit {
+    let _ = host.fill().points(view::Live::Is(false))
+    host.switch_by(fn() { state.get().place_above }, fn(slot : view::View, above : Bool) -> Unit {
+      let _ = slot.fill().points(view::Live::Is(false))
+      let anchor_box = slot.box(fn(_ : view::View) -> Unit { () })
+      let _ = anchor_box
+      .over(view::Live::Is(true))
+      .points(view::Live::Is(false))
+      .margin(view::Live::By(fn() {
+        let s = state.get()
+        let ay = if above { s.pad + shell_ui::SP_32 } else { dmath::max(0.0, s.pad - 1.0) }
+        (s.anchor_x, ay, 0.0, 0.0)
+      }))
+      .width(view::Live::By(fn() { Some(state.get().anchor_w) }))
+      .height(view::Live::Is(Some(1.0)))
+      let anchor_id = anchor_box.id()
+      let side = if above { view::Side::Top } else { view::Side::Bottom }
+      let pad = state.untracked().pad
+      let _ = headless::tooltip_bubble(slot, name, fn(b : view::View) -> Unit {
+        let _ = b
+        .beside(anchor_id, side=side, along=view::Along::Middle, offset=0.0, padding=pad)
+        .points(view::Live::Is(false))
+        let backed = signals::signal(false)
+        let uses_native_backdrop = ui::platform() == 3 || proto::keys_are_macos(ui::platform())
+        shell_ui::space_tip_card(
+          b,
+          name,
+          profile,
+          caps,
+          room,
+          dark,
+          ground_by=Some(fn() { space_tip_surface_ground(backed.get(), dark()) }),
+          on_card=Some(fn(card : view::View) -> Unit {
+            if uses_native_backdrop {
+              zan_menu_follow_backdrop(
+                card,
+                backed,
+                dark,
+                shown,
+                reopen_key,
+                radius=shell_ui::SP_16,
+                unfolds=false,
+              )
+            }
+          }),
+        )
+      })
+    })
+  })
+}

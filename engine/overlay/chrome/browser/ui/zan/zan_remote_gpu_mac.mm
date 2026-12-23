@@ -54,7 +54,8 @@ namespace {
 constexpr uint32_t kRemoteSurfaces =
     ZAN_REMOTE_SIDEBAR | ZAN_REMOTE_OVERLAY | ZAN_REMOTE_LITTLE_ZAN |
     ZAN_REMOTE_NTP | ZAN_REMOTE_PEEK_RAIL | ZAN_REMOTE_TOAST |
-    ZAN_REMOTE_DRAG_CARD | ZAN_REMOTE_TOP_TOOLBAR | ZAN_REMOTE_SPLIT_HEADER;
+    ZAN_REMOTE_DRAG_CARD | ZAN_REMOTE_TOP_TOOLBAR | ZAN_REMOTE_SPLIT_HEADER |
+    ZAN_REMOTE_SPACE_TIP;
 
 using Action = gpu::mojom::ZanFrameAction;
 using Lease = ZanRemoteLease;
@@ -408,6 +409,7 @@ class RemoteHost final : public gpu::mojom::ZanFrameClient,
     split_header_ = level >= ZAN_REMOTE_WITH_SPLIT_HEADER;
     reports_ = level >= ZAN_REMOTE_WITH_REPORTS && api->report;
     paused_api_ = level >= ZAN_REMOTE_WITH_PAUSED && api->set_paused;
+    space_tip_ = level >= ZAN_REMOTE_WITH_SPACE_TIP;
     if (receipts_)
       cc::SetZanFrameObserver(&RemoteHost::Submitted);
     api_ = api;
@@ -420,6 +422,7 @@ class RemoteHost final : public gpu::mojom::ZanFrameClient,
   bool lazy_boost_css() const { return lazy_boost_css_; }
   bool omnibox_delta() const { return omnibox_delta_; }
   bool split_header() const { return split_header_; }
+  bool space_tip() const { return space_tip_; }
 
   void Watch(int id, base::RepeatingClosure changed) {
     if (health_.is_tripped())
@@ -1341,6 +1344,7 @@ class RemoteHost final : public gpu::mojom::ZanFrameClient,
   bool split_header_ = false;
   bool reports_ = false;
   bool paused_api_ = false;
+  bool space_tip_ = false;
   bool pacing_settling_ = false;
   bool in_tick_ = false;
   bool wake_pending_ = false;
@@ -1401,6 +1405,8 @@ ZanInvarLoader* ZanInvarLoader::ForSurface(std::string_view kind) {
         loader->capabilities_ |= ZAN_INVAR_CAP_OMNIBOX_DELTA;
       if (RemoteHost::Get().split_header())
         loader->capabilities_ |= ZAN_INVAR_CAP_SPLIT_HEADER;
+      if (RemoteHost::Get().space_tip())
+        loader->capabilities_ |= ZAN_INVAR_CAP_SPACE_TIP;
       loader->loaded_ = true;
     }
   }

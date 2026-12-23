@@ -291,21 +291,38 @@ pub fn space_tip_ground(dark : Bool) -> Int64 {
   if dark { 0x1F1F1FFFL } else { 0xF4F4F4FFL }
 }
 
+///| Optional host-backed floating popup hook for Space tooltips (`spaceTipPopupV1`).
+///| When `enabled()` is true, `SpaceTips::layer` forwards the active Space tooltip
+///| to the host's non-activating click-through glass popup (`kind = "space_tip"`)
+///| instead of painting the in-sidebar opaque fallback.
+pub struct SpaceTipExternal {
+  pub enabled : () -> Bool
+  pub on_show : (String, String, Array[String], (Double, Double, Double, Double), Bool, String) -> Unit
+  pub on_hide : () -> Unit
+}
+
 ///| A Space's tip in `b`, as Arc's Space bar draws one: the name (cut with an ellipsis where `room()` is short),
 ///| the keys that go to it, a cap each (none where `caps()` is empty), then its Profile in a quiet capsule (a
 ///| person's glyph and the name; none where `profile()` is "" or `room()` is under SPACE_TIP_PROFILE_MIN_W). An
-///| opaque capsule (`space_tip_ground`) with the popovers' hairline edge and shadow; the Profile's capsule ends
-///| it 6pt in all round, concentric with the capsule's end, the keys' square caps clear of that end.
-fn space_tip_card(
+///| opaque capsule (`space_tip_ground`) by default, or tinted over native behind-window glass when `ground_by`
+///| and `on_card` are supplied by `space_tip_surface.pion`; the Profile's capsule ends it 6pt in all round,
+///| concentric with the capsule's end, the keys' square caps clear of that end.
+pub fn space_tip_card(
   b : view::View,
   name : () -> String,
   profile : () -> String,
   caps : () -> Array[String],
   room : () -> Double,
   dark : () -> Bool,
+  ground_by~ : Option[() -> Int64] = None,
+  on_card~ : Option[(view::View) -> Unit] = None,
 ) -> Unit {
   let has_caps = fn() -> Bool { caps().length() > 0 }
   let has_profile = fn() -> Bool { profile() != "" && room() >= SPACE_TIP_PROFILE_MIN_W }
+  let card_ground = match ground_by {
+    Some(g) => g
+    None => fn() { space_tip_ground(dark()) }
+  }
   let _ = b.box(fn(card : view::View) -> Unit {
     let _ = card
     .row(view::Live::Is(true))
@@ -318,10 +335,14 @@ fn space_tip_card(
     .padding(view::Live::By(fn() { (SP_12, SP_0, if has_profile() { SP_6 } else if has_caps() { SP_16 } else { SP_12 }, SP_0) }))
     .radius(view::Live::Is(SP_16))
     .points(view::Live::Is(false))
-    .ground(view::Live::By(fn() { space_tip_ground(dark()) }))
+    .ground(view::Live::By(card_ground))
     .edge(view::Live::By(fn() { (0.5, shell_popover_edge_color(dark())) }))
     .shadow(view::Live::By(fn() { shell_popover_shadow(dark(), room=SP_8) }))
     .shadow_outside(view::Live::Is(true))
+    match on_card {
+      Some(f) => f(card)
+      None => ()
+    }
     let _ = card.box(fn(nw : view::View) -> Unit {
       let _ = nw.shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(SP_0))).clips(view::Live::Is(true)).points(view::Live::Is(false))
       let _ = <ui::Text in={nw} size={TX_BODY} weight={500} lines={1} color_by=>{lg::surface_for(dark()).ink} text_by=>{name()} />.allow_ellipsis(true)
@@ -399,10 +420,81 @@ fn SpaceTips::add(self : SpaceTips, node : view::View, id : String) -> Unit {
 }
 
 ///| The layer the tip shows in (`parent` all over, drawn over what comes before it), on `side` of its icon.
-fn SpaceTips::layer(self : SpaceTips, parent : view::View, model : ShellModel, side : view::Side, trailing_seam~ : () -> Double = fn() { SP_0 }) -> Unit {
+fn SpaceTips::layer(
+  self : SpaceTips,
+  parent : view::View,
+  model : ShellModel,
+  side : view::Side,
+  trailing_seam~ : () -> Double = fn() { SP_0 },
+  external_tip~ : Option[SpaceTipExternal] = None,
+) -> Unit {
   let _ = parent.box(fn(layer : view::View) -> Unit {
     let _ = layer.over(view::Live::Is(true)).points(view::Live::Is(false))
-    layer.switch_by(fn() { if (self.enabled)() { self.shown.get() } else { None } }, fn(v : view::View, k : Option[String]) -> Unit {
+    let ext_on = fn() -> Bool {
+      match external_tip {
+        Some(ext) => (ext.enabled)()
+        None => false
+      }
+    }
+    match external_tip {
+      Some(ext) => {
+        let ext_active = signals::ref_new(false)
+        layer.reacts(
+          fn() {
+            let active_id = if (ext.enabled)() && (self.enabled)() { self.shown.get() } else { None }
+            (active_id, model.dark())
+          },
+          fn(st : (Option[String], Bool)) -> Unit {
+            let (active_id, dark) = st
+            match active_id {
+              Some(id) => {
+                for a in self.anchors.v {
+                  if a.0 == id && a.1.alive() {
+                    let mut found : Option[ShellSpaceItem] = None
+                    for s in model.spaces() {
+                      if s.id == id {
+                        found = Some(s)
+                        break
+                      }
+                    }
+                    match found {
+                      Some(s) => {
+                        let rect = a.1.rect()
+                        if rect.2 > 0.0 && rect.3 > 0.0 {
+                          ext_active.v = true
+                          (ext.on_show)(s.name, s.profile.trim(), shell_shortcut_caps(s.shortcut), rect, dark, id)
+                          return
+                        }
+                      }
+                      None => ()
+                    }
+                  }
+                }
+                if ext_active.v {
+                  ext_active.v = false
+                  (ext.on_hide)()
+                }
+              }
+              None => {
+                if ext_active.v {
+                  ext_active.v = false
+                  (ext.on_hide)()
+                }
+              }
+            }
+          },
+          at_start=false,
+        )
+        let _ = layer.owns(fn() {
+          if ext_active.v {
+            ext_active.v = false
+            (ext.on_hide)()
+          }
+        })
+      }
+      None => ()
+    }
+    layer.switch_by(fn() { if (self.enabled)() && !ext_on() { self.shown.get() } else { None } }, fn(v : view::View, k : Option[String]) -> Unit {
       guard k is Some(id) else { return }
       for a in self.anchors.v {
         if a.0 == id && a.1.alive() {

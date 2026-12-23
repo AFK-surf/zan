@@ -6120,6 +6120,7 @@ fn build_sidebar_contents(
   external_tab_drag_commits~ : () -> Bool = fn() { false },
   external_card_shown~ : () -> Bool = fn() { false },
   favorites_drag~ : () -> Bool = fn() { false },
+  space_tip_external~ : Option[SpaceTipExternal] = None,
   covered~ : () -> Bool = fn() { false },
   cover_slot~ : Option[(view::View) -> Unit] = None,
   swipe~ : Option[ShellSpaceSwipe] = None,
@@ -7728,7 +7729,7 @@ fn build_sidebar_contents(
 
   // 5. Space bar: optional host leading pill(s), the Spaces' icons in the center (the active one in its color), and
   //    trailing search/action icon(s) on the right — one clean 40pt row.
-  build_space_carousel_bar(outer, model, emit, leading_slot=bar_leading_slot, trailing_slot=bar_trailing_slot, trailing_seam=trailing_seam, swipe~, covered~, space_tips=Some(space_tips))
+  build_space_carousel_bar(outer, model, emit, leading_slot=bar_leading_slot, trailing_slot=bar_trailing_slot, trailing_seam=trailing_seam, swipe~, covered~, space_tips=Some(space_tips), space_tip_external=space_tip_external)
 
   // 5b. Sidebar hover tooltips (Direction C, opaque Space-adaptive cards), outside scroll clip and below drag ghost.
   sidebar_tips.layer(outer, model, trailing_seam=trailing_seam)
@@ -7911,6 +7912,7 @@ fn build_space_carousel_bar(
   swipe~ : Option[ShellSpaceSwipe] = None,
   covered~ : () -> Bool = fn() { false },
   space_tips~ : Option[SpaceTips] = None,
+  space_tip_external~ : Option[SpaceTipExternal] = None,
 ) -> Unit {
   let tips = match space_tips { Some(t) => t; None => space_tips_new() }
   // (under a cover only the leading button stays: the Spaces and the trailing buttons go with the sidebar)
@@ -7957,7 +7959,7 @@ fn build_space_carousel_bar(
       }
     })
   })
-  tips.layer(sb, model, view::Side::Top, trailing_seam=trailing_seam)
+  tips.layer(sb, model, view::Side::Top, trailing_seam=trailing_seam, external_tip=space_tip_external)
 }
 
 ///| Whether a palette row names a site (an open tab, a history entry, a bookmark, or a typed address whose site
@@ -8389,6 +8391,7 @@ pub fn build_embedded_sidebar(
   external_tab_drag_commits~ : () -> Bool = fn() { false },
   external_card_shown~ : () -> Bool = fn() { false },
   favorites_drag~ : () -> Bool = fn() { false },
+  space_tip_external~ : Option[SpaceTipExternal] = None,
   rail~ : Option[ShellRail] = None,
   window_frame~ : Option[() -> (Double, Double, Double, Double)] = None,
   cover~ : Option[ShellCover] = None,
@@ -8698,6 +8701,7 @@ pub fn build_embedded_sidebar(
           external_tab_drag_commits=external_tab_drag_commits,
           external_card_shown=external_card_shown,
           favorites_drag=favorites_drag,
+          space_tip_external=space_tip_external,
           swipe=Some(swipe),
           address=Some(fn(p : view::View) -> Unit {
             p.show(addr_visible, at_once=true, fn(row : view::View) -> Unit {

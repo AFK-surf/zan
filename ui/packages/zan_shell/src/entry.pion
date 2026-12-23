@@ -79,6 +79,7 @@ let drag_cards_by_wid : Map[Int, signals::Signal[shell_ui::DragCardState]] = Map
 let little_zan_bars_by_wid : Map[Int, signals::Signal[shell_ui::LittleZanState]] = Map::new()
 let top_toolbars_by_wid : Map[Int, signals::Signal[shell_ui::TopToolbarState]] = Map::new()
 let split_headers_by_wid : Map[Int, signals::Signal[shell_ui::SplitHeaderState]] = Map::new()
+let space_tips_by_wid : Map[Int, signals::Signal[SpaceTipState]] = Map::new()
 let composed_hooks_by_wid : Map[Int, Int] = Map::new()
 // A Peek rail's lease, per id: its host's token (1 to 2147483647), bound as it is attached (every push must carry
 // it). Its first frame its host learns from Invar itself (zan_invar_request_presented).
@@ -103,6 +104,7 @@ fn forget_surface(wid : Int) -> Unit {
   little_zan_bars_by_wid.remove(wid)
   top_toolbars_by_wid.remove(wid)
   split_headers_by_wid.remove(wid)
+  space_tips_by_wid.remove(wid)
   rail_leases_by_wid.remove(wid)
   forget_menu_backdrop(wid)
 }
@@ -264,6 +266,21 @@ fn resolve_surface_builder(wid : Int, kind : String) -> (view::View) -> Unit {
       build_host_toast(root, toast_sig, fn(method, params) {
         invoke_host(wid, method, params)
       })
+    }
+  }
+  if kind == "space_tip" {
+    let tip_sig = match space_tips_by_wid.get(wid) {
+      Some(existing) => existing
+      None => {
+        let created = signals::signal(SpaceTipState::empty())
+        space_tips_by_wid[wid] = created
+        created
+      }
+    }
+    return fn(root : view::View) -> Unit {
+      zan_configure_desktop_tree(root)
+      diagnostic_root(wid, root, kind)
+      build_space_tip_surface(root, tip_sig)
     }
   }
   if kind == "peek_rail" {
@@ -468,6 +485,12 @@ fn register_attached_surface(wid : Int, kind : String, lease~ : Int = 0) -> Unit
     }
     return
   }
+  if kind == "space_tip" {
+    if !space_tips_by_wid.contains(wid) {
+      space_tips_by_wid[wid] = signals::signal(SpaceTipState::empty())
+    }
+    return
+  }
   if kind == "little_zan_bar" {
     if !little_zan_bars_by_wid.contains(wid) {
       little_zan_bars_by_wid[wid] = signals::signal(shell_ui::LittleZanState::empty())
@@ -603,6 +626,19 @@ fn route_snapshot(surface_id : Int, raw : String) -> Unit {
         Some(ts) =>
           ui::in_window(surface_id, fn() -> Unit {
             toast_sig.set(ts)
+          })
+        None => ()
+      }
+      return
+    }
+    None => ()
+  }
+  match space_tips_by_wid.get(surface_id) {
+    Some(tip_sig) => {
+      match parse_space_tip_json(raw) {
+        Some(ts) =>
+          ui::in_window(surface_id, fn() -> Unit {
+            tip_sig.set(ts)
           })
         None => ()
       }

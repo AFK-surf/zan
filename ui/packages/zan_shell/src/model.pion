@@ -265,6 +265,8 @@ pub struct SidebarSnapshot {
   pub webview_split_drag_capable : Bool
   ///| Favorites are dragged: reordered, let go among the tabs, a tab let go between them (`favoritesDragV1`).
   pub favorites_drag_capable : Bool
+  ///| Host provides lightweight click-through glass popup for Space tooltips (`spaceTipPopupV1`).
+  pub space_tip_popup_capable : Bool
   ///| The host changes a Space's name and icon (`updateSpace`, hostCaps.updateSpaceV1): what their editor waits for.
   pub update_space_capable : Bool
   ///| The host keeps this window's pins with the Profile, and changes one's page or name (top-level `pinEditCapable`).
@@ -385,7 +387,7 @@ pub struct SidebarSnapshot {
 pub fn SidebarSnapshot::empty() -> SidebarSnapshot {
   SidebarSnapshot::{
     sidebar_transient_dismiss_capable:false, sidebar_dismiss_seq:0,
-    popup_capable:false, tab_batch_capable:false, tab_batch_v2:false, webview_split_drag_capable:false, favorites_drag_capable:false, update_space_capable:false, pin_edit_capable:false, sidebar_push_capable:false, sidebar_push_docked:0, reorder_spaces_capable:false, popup_surface:None, popup_closed:None,
+    popup_capable:false, tab_batch_capable:false, tab_batch_v2:false, webview_split_drag_capable:false, favorites_drag_capable:false, space_tip_popup_capable:false, update_space_capable:false, pin_edit_capable:false, sidebar_push_capable:false, sidebar_push_docked:0, reorder_spaces_capable:false, popup_surface:None, popup_closed:None,
     can_open_window: false, can_open_incognito: false,
     app_menu_v2: false, boost_floating_v1: false, welcome_overlay_v1: false, zoom_percent: 100, is_fullscreen: false, app_menu_toggle_seq: 0,
     host_ui_action_seq: 0, host_ui_action: "",
@@ -1276,6 +1278,7 @@ pub fn parse_snapshot_packet(raw : String) -> SnapshotPacket {
   let mut tab_batch_v2 = false
   let mut webview_split_drag_capable = false
   let mut favorites_drag_capable = false
+  let mut space_tip_popup_capable = false
   let mut update_space_capable = false
   let mut pin_edit_capable = false
   let mut sidebar_push_capable = false
@@ -1436,7 +1439,8 @@ pub fn parse_snapshot_packet(raw : String) -> SnapshotPacket {
     else if sj_key_eq(j, "pinEditCapable") { pin_edit_capable = sj_read_bool(j, false) }
     else if sj_key_eq(j, "sidebarPushDocked") { sidebar_push_docked = sj_read_int(j, 0) }
     else if sj_key_eq(j, "hostCaps") {
-      let (p, b, b2, wsd, us, si2, pw, dismiss, push, reorder, am2, bf1, wo1, fd1) = sj_host_caps(j)
+      let (p, b, b2, wsd, us, si2, pw, dismiss, push, reorder, am2, bf1, wo1, fd1, stp1) = sj_host_caps(j)
+      space_tip_popup_capable = stp1
       favorites_drag_capable = fd1
       app_menu_v2 = am2
       boost_floating_v1 = bf1
@@ -1514,7 +1518,7 @@ pub fn parse_snapshot_packet(raw : String) -> SnapshotPacket {
   }
   SnapshotPacket::FullSnapshot(SidebarSnapshot::{
     sidebar_transient_dismiss_capable, sidebar_dismiss_seq,
-    popup_capable, tab_batch_capable, tab_batch_v2, webview_split_drag_capable, favorites_drag_capable, update_space_capable, pin_edit_capable,
+    popup_capable, tab_batch_capable, tab_batch_v2, webview_split_drag_capable, favorites_drag_capable, space_tip_popup_capable, update_space_capable, pin_edit_capable,
     sidebar_push_capable, sidebar_push_docked: if sidebar_push_capable && sidebar_push_docked > 0 { sidebar_push_docked } else { 0 },
     reorder_spaces_capable,
     popup_surface, popup_closed,

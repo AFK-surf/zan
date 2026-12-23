@@ -70,6 +70,7 @@
 #include "chrome/browser/ui/zan/zan_crash_config.h"
 #include "chrome/browser/ui/zan/zan_download_observer.h"
 #include "chrome/browser/ui/zan/zan_drag_card_widget.h"
+#include "chrome/browser/ui/zan/zan_space_tip_widget.h"
 #include "chrome/browser/ui/zan/zan_frame_theme_policy.h"
 #include "chrome/browser/ui/zan/zan_frame_theme_view.h"
 #include "chrome/browser/ui/zan/zan_hooks.h"
@@ -4504,6 +4505,102 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
     if (shell_view_)
       shell_view_->SetSidebarTransientOpen(open);
     Reply(reply_surface_id, req_id, true, base::Value());
+    return;
+  }
+
+  if (method == "spaceTipHide") {
+    const uint64_t seq = ++space_tip_post_seq_;
+    base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
+        FROM_HERE,
+        base::BindOnce(
+            [](base::WeakPtr<ZanInvarSidebar> self, uint64_t expected_seq) {
+              if (!self || self->space_tip_post_seq_ != expected_seq)
+                return;
+              if (self->space_tip_)
+                self->space_tip_->Hide();
+            },
+            weak_factory_.GetWeakPtr(), seq));
+    Reply(reply_surface_id, req_id, true, base::Value());
+    return;
+  }
+
+  if (method == "spaceTipShow") {
+    const std::string* name = params.FindString("name");
+    const std::optional<double> ax = params.FindDouble("x");
+    const std::optional<double> ay = params.FindDouble("y");
+    const std::optional<double> aw = params.FindDouble("w");
+    const std::optional<double> ah = params.FindDouble("h");
+    if (!name || name->empty() || !ax || !ay || !aw || !ah ||
+        *aw <= 0.0 || *ah <= 0.0) {
+      Reply(reply_surface_id, req_id, false, base::Value(false));
+      return;
+    }
+    const std::string tip_name = *name;
+    const std::string tip_profile =
+        params.FindString("profile") ? *params.FindString("profile") : std::string();
+    const std::string tip_key =
+        params.FindString("key") ? *params.FindString("key") : tip_name;
+    const bool dark = params.FindBool("dark").value_or(false);
+    const bool prefer_top = params.FindBool("preferTop").value_or(true);
+    const int max_card_w = params.FindInt("maxCardW").value_or(kSpaceTipMaxCardWidthDip);
+    std::vector<std::string> caps;
+    if (const base::ListValue* list = params.FindList("caps")) {
+      for (const base::Value& item : *list) {
+        if (item.is_string() && !item.GetString().empty()) {
+          caps.push_back(item.GetString());
+        }
+      }
+    }
+    const int anchor_w = static_cast<int>(std::lround(*aw));
+    const int anchor_h = static_cast<int>(std::lround(*ah));
+    const gfx::Rect anchor_local(static_cast<int>(std::lround(*ax)),
+                                 static_cast<int>(std::lround(*ay)),
+                                 anchor_w > 1 ? anchor_w : 1,
+                                 anchor_h > 1 ? anchor_h : 1);
+    const uint64_t seq = ++space_tip_post_seq_;
+    base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
+        FROM_HERE,
+        base::BindOnce(
+            [](base::WeakPtr<ZanInvarSidebar> self, uint64_t expected_seq,
+               gfx::Rect anchor_local, std::string name, std::string profile,
+               std::vector<std::string> caps, bool dark, int max_card_w,
+               bool prefer_top, std::string tip_key) {
+              if (!self || self->space_tip_post_seq_ != expected_seq)
+                return;
+              if (!self->host_view_ || !self->host_view_->GetWidget() ||
+                  !self->host_view_->IsDrawn()) {
+                if (self->space_tip_)
+                  self->space_tip_->Hide();
+                return;
+              }
+              views::Widget* browser_widget =
+                  self->host_view_->GetWidget()->GetTopLevelWidget();
+              if (!browser_widget || browser_widget->IsClosed()) {
+                if (self->space_tip_)
+                  self->space_tip_->Hide();
+                return;
+              }
+              const gfx::Point origin = self->SidebarOriginInScreen();
+              gfx::Rect work_area = self->PopupScreenWorkArea();
+              if (work_area.IsEmpty()) {
+                if (self->space_tip_)
+                  self->space_tip_->Hide();
+                return;
+              }
+              work_area.Offset(origin.x(), origin.y());
+              gfx::Rect anchor_screen = anchor_local;
+              anchor_screen.Offset(origin.x(), origin.y());
+              if (!self->space_tip_) {
+                self->space_tip_ = std::make_unique<ZanSpaceTipWidget>();
+              }
+              self->space_tip_->Show(browser_widget, anchor_screen, work_area,
+                                     name, profile, caps, dark, max_card_w,
+                                     prefer_top, tip_key);
+            },
+            weak_factory_.GetWeakPtr(), seq, anchor_local, tip_name,
+            tip_profile, std::move(caps), dark, max_card_w, prefer_top,
+            tip_key));
+    Reply(reply_surface_id, req_id, true, base::Value(true));
     return;
   }
 
@@ -9058,6 +9155,7 @@ base::DictValue ZanInvarSidebar::BuildSnapshot() const {
   // `isFullscreen`; Alt+F / F10 by `appMenuToggleSeq`)
   caps.Set("appMenuV2", true);
   caps.Set("boostFloatingV1", true);
+  caps.Set("spaceTipPopupV1", ZanSpaceTipWidget::IsAvailable());
 #if BUILDFLAG(IS_WIN)
   const base::CommandLine* cmd = base::CommandLine::ForCurrentProcess();
   const bool welcome_overlay_enabled = IsOnboardingEnabledForPlatform(
