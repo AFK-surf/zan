@@ -627,17 +627,30 @@ function listCandidateSnippets(outDir, version, platform) {
   return candidates;
 }
 
-async function verifyRemoteObjectIntegrity(r2BaseUrl, obj, fetchImpl) {
-  const fullUrl = `${r2BaseUrl}/${obj.url}`;
-  const head = await verifyR2Head200(fullUrl, fetchImpl, { expectedSize: obj.size });
-  await verifyObjectSha256(fullUrl, obj.sha256, fetchImpl);
-  return head;
+function computeTargetR2Keys({ engineVersion, platform, prevArtifactPath = "" }) {
+  const ext = platform === "darwin-arm64" ? "tar.gz" : "zip";
+  const keys = [`${engineVersion}/zan-engine-${engineVersion}-${platform}.${ext}`];
+  const prevEngineVersion =
+    platform === "darwin-arm64"
+      ? inferPrevEngineVersion(prevArtifactPath)
+      : inferPrevWinEngineVersion(prevArtifactPath);
+  if (prevEngineVersion) {
+    keys.push(`${engineVersion}/deltas/${platform}-from-${prevEngineVersion}.zdelta`);
+  }
+  return keys;
 }
 
-async function tryReuseVerifiedSnippet({
-  repo, baseManifest, platform, version, engineVersion, outDir, r2BaseUrl, fetchImpl, run, runAsync, env, gcloudEnv, existsSync, statSync,
-}) {
-  const promotedPath = path.join(outDir, `${version}-${platform}.manifest.json`);
+function computeNextVersionSuggestion(requestedVersion, manifestAppVersion) {
+  const fromRequested = bumpPatchVersion(requestedVersion);
+  const fromManifest =
+    manifestAppVersion && SEMVER_RE.test(String(manifestAppVersion).trim())
+      ? bumpPatchVersion(manifestAppVersion)
+      : fromRequested;
+  return compareSemverDesc(fromRequested, fromManifest) <= 0 ? fromRequested : fromManifest;
+}
+
+function findEligibleCandidateSnippets(repo, baseManifest, outDir, version, engineVersion, platform) {
+  const eligible = [];
   for (const { filePath, staged } of listCandidateSnippets(outDir, version, platform)) {
     let snippet;
     try { snippet = readJsonFile(filePath); } catch { continue; }
@@ -657,13 +670,170 @@ async function tryReuseVerifiedSnippet({
         throw new Error(`Manifest snippet for ${platform} (${obj.url || filePath}) is missing positive integer size: ${JSON.stringify(obj.size)}`);
       }
     }
+    eligible.push({ filePath, staged, snippet, objects });
+  }
+  return eligible;
+}
+
+async function probeR2KeyHead(r2BaseUrl, r2Key, fetchImpl = fetch) {
+  const url = `${r2BaseUrl}/${r2Key}`;
+  const res = await fetchImpl(url, { method: "HEAD", headers: { "Cache-Control": "no-cache" } });
+  await res.body?.cancel?.().catch(() => {});
+  if (res.status === 404) {
+    return { r2Key, url, exists: false, status: 404, contentLength: null };
+  }
+  if (res.status === 200) {
+    const rawLen = res.headers?.get?.("content-length");
+    const trimmed = rawLen === null || rawLen === undefined ? "" : String(rawLen).trim();
+    const contentLength = /^\d+$/.test(trimmed) ? Number(trimmed) : null;
+    return { r2Key, url, exists: true, status: 200, contentLength };
+  }
+  const err = new Error(`Pre-build R2 HEAD probe for ${r2Key} (${url}) returned unexpected HTTP ${res.status}`);
+  err.httpStatus = res.status;
+  throw err;
+}
+
+async function checkPreBuildR2Conflicts({
+  repo, manifest, version, engineVersion, outDir, r2BaseUrl, platformsToCut, prevPaths, dryRun, fetchImpl, verifiedSha256Cache,
+}) {
+  const plannedRemoteKeys = [];
+  const existingRemoteKeys = [];
+  const conflictingRemoteKeys = [];
+  const resumablePlatforms = [];
+
+  for (const platform of platformsToCut) {
+    const plannedKeys = computeTargetR2Keys({
+      engineVersion,
+      platform,
+      prevArtifactPath: prevPaths[platform] || "",
+    });
+    for (const key of plannedKeys) {
+      if (!plannedRemoteKeys.includes(key)) plannedRemoteKeys.push(key);
+    }
+
+    const candidates = findEligibleCandidateSnippets(repo, manifest, outDir, version, engineVersion, platform);
+    const keysToProbe = [...plannedKeys];
+    for (const cand of candidates) {
+      for (const obj of cand.objects) {
+        if (!keysToProbe.includes(obj.url)) keysToProbe.push(obj.url);
+      }
+    }
+
+    const probesByKey = new Map();
+    for (const r2Key of keysToProbe) {
+      let probe;
+      try {
+        probe = await probeR2KeyHead(r2BaseUrl, r2Key, fetchImpl);
+      } catch (err) {
+        const isStagedKey = candidates.some((c) => c.staged && c.objects.some((o) => o.url === r2Key));
+        if (isStagedKey) {
+          throw new Error(
+            `Staging verification incomplete for ${platform} (${r2Key}): R2 HEAD liveness check failed for ${r2BaseUrl}/${r2Key}: HTTP ${err.httpStatus ?? "unknown"}; retry verification instead of rebuilding`,
+          );
+        }
+        throw err;
+      }
+      probesByKey.set(r2Key, probe);
+    }
+
+    const platformExisting = keysToProbe.filter((k) => probesByKey.get(k)?.exists);
+    for (const key of platformExisting) {
+      if (!existingRemoteKeys.includes(key)) existingRemoteKeys.push(key);
+    }
+    if (platformExisting.length === 0) continue;
+
+    let matchedCandidate = false;
+    for (const cand of candidates) {
+      const objByKey = new Map(cand.objects.map((o) => [o.url, o]));
+      if (!platformExisting.every((k) => objByKey.has(k))) continue;
+
+      if (!cand.staged) {
+        const allPresent = cand.objects.every((o) => probesByKey.get(o.url)?.exists);
+        if (!allPresent) continue;
+        let sizeMismatch = false;
+        for (const obj of cand.objects) {
+          if (probesByKey.get(obj.url).contentLength !== obj.size) {
+            sizeMismatch = true;
+            break;
+          }
+        }
+        if (sizeMismatch) continue;
+        if (!dryRun) {
+          for (const obj of cand.objects) {
+            const fullUrl = `${r2BaseUrl}/${obj.url}`;
+            const actual = await verifyObjectSha256(fullUrl, obj.sha256, fetchImpl);
+            verifiedSha256Cache?.set(fullUrl, actual);
+          }
+        }
+        matchedCandidate = true;
+        break;
+      }
+
+      const presentObjects = cand.objects.filter((o) => probesByKey.get(o.url)?.exists);
+      if (presentObjects.length === 0) continue;
+      let sizeMismatch = false;
+      for (const obj of presentObjects) {
+        if (probesByKey.get(obj.url).contentLength !== obj.size) {
+          sizeMismatch = true;
+          break;
+        }
+      }
+      if (sizeMismatch) continue;
+      if (!dryRun) {
+        for (const obj of presentObjects) {
+          const fullUrl = `${r2BaseUrl}/${obj.url}`;
+          const actual = await verifyObjectSha256(fullUrl, obj.sha256, fetchImpl);
+          verifiedSha256Cache?.set(fullUrl, actual);
+        }
+      }
+      matchedCandidate = true;
+      break;
+    }
+
+    if (matchedCandidate) {
+      resumablePlatforms.push(platform);
+    } else {
+      for (const key of platformExisting) {
+        if (!conflictingRemoteKeys.includes(key)) conflictingRemoteKeys.push(key);
+      }
+    }
+  }
+
+  const wouldConflict = conflictingRemoteKeys.length > 0;
+  const recommendedNextVersion = wouldConflict ? computeNextVersionSuggestion(version, manifest.appVersion) : null;
+  return {
+    plannedRemoteKeys,
+    existingRemoteKeys,
+    conflictingRemoteKeys,
+    resumablePlatforms,
+    wouldConflict,
+    recommendedNextVersion,
+  };
+}
+
+async function verifyRemoteObjectIntegrity(r2BaseUrl, obj, fetchImpl, verifiedSha256Cache = null) {
+  const fullUrl = `${r2BaseUrl}/${obj.url}`;
+  const head = await verifyR2Head200(fullUrl, fetchImpl, { expectedSize: obj.size });
+  const cached = verifiedSha256Cache?.get(fullUrl);
+  if (cached !== obj.sha256) {
+    const actual = await verifyObjectSha256(fullUrl, obj.sha256, fetchImpl);
+    verifiedSha256Cache?.set(fullUrl, actual);
+  }
+  return head;
+}
+
+async function tryReuseVerifiedSnippet({
+  repo, baseManifest, platform, version, engineVersion, outDir, r2BaseUrl, fetchImpl, run, runAsync, env, gcloudEnv, existsSync, statSync, verifiedSha256Cache = null,
+}) {
+  const promotedPath = path.join(outDir, `${version}-${platform}.manifest.json`);
+  for (const { filePath, staged, snippet, objects } of findEligibleCandidateSnippets(repo, baseManifest, outDir, version, engineVersion, platform)) {
 
     if (!staged) {
       const headChecks = [];
       let allPresent = true;
       for (const obj of objects) {
         try {
-          headChecks.push(await verifyRemoteObjectIntegrity(r2BaseUrl, obj, fetchImpl));
+          headChecks.push(await verifyRemoteObjectIntegrity(r2BaseUrl, obj, fetchImpl, verifiedSha256Cache));
         } catch (err) {
           if (err.httpStatus === 404) { allPresent = false; break; }
           throw err;
@@ -679,7 +849,7 @@ async function tryReuseVerifiedSnippet({
     let presentCount = 0;
     for (const obj of objects) {
       try {
-        headChecks.push(await verifyRemoteObjectIntegrity(r2BaseUrl, obj, fetchImpl));
+        headChecks.push(await verifyRemoteObjectIntegrity(r2BaseUrl, obj, fetchImpl, verifiedSha256Cache));
         presentCount++;
       } catch (err) {
         if (err.httpStatus === 404) {
@@ -705,7 +875,7 @@ async function tryReuseVerifiedSnippet({
       }
       await uploadReleaseArtifactsToR2({ repo, r2BaseUrl, files: backfillFiles, run, runAsync, env, fetchImpl, existsSync, statSync });
       for (const obj of missing) {
-        headChecks.push(await verifyRemoteObjectIntegrity(r2BaseUrl, obj, fetchImpl));
+        headChecks.push(await verifyRemoteObjectIntegrity(r2BaseUrl, obj, fetchImpl, verifiedSha256Cache));
       }
     }
 
@@ -854,13 +1024,48 @@ export async function runCutHosts(opts, deps = {}) {
   const macManifestPath = path.join(outDir, `${version}-darwin-arm64.manifest.json`);
   const winManifestPath = path.join(outDir, `${version}-win32-x64.manifest.json`);
 
+  const platformsToCut = [
+    ...(needMac ? ["darwin-arm64"] : []),
+    ...(needWin ? ["win32-x64"] : []),
+  ];
+  const verifiedSha256Cache = new Map();
+  const preflight = await checkPreBuildR2Conflicts({
+    repo,
+    manifest,
+    version,
+    engineVersion,
+    outDir,
+    r2BaseUrl,
+    platformsToCut,
+    prevPaths: { "darwin-arm64": prevMac, "win32-x64": prevWin },
+    dryRun: Boolean(opts.dryRun),
+    fetchImpl,
+    verifiedSha256Cache,
+  });
+
   if (opts.dryRun) {
     return {
       command: "cut-hosts", version, engineVersion, platform: targetPlatform, channel: "Full-Host", dryRun: true,
       freeGib: Number(freeGib.toFixed(1)), gcloudAccount, freezeValue: opts.skipFreeze ? null : freezeValue,
       externalGithubCoordination, r2UploadMethod: r2Auth.method,
       baselines, selectedPrev: { "darwin-arm64": prevMac || null, "win32-x64": prevWin || null },
+      plannedRemoteKeys: preflight.plannedRemoteKeys,
+      existingRemoteKeys: preflight.existingRemoteKeys,
+      conflictingRemoteKeys: preflight.conflictingRemoteKeys,
+      wouldConflict: preflight.wouldConflict,
+      recommendedNextVersion: preflight.recommendedNextVersion,
     };
+  }
+
+  if (preflight.wouldConflict) {
+    const prevHints = [
+      ...(needMac ? [`--prev-mac ${prevMac || "<path-to-prev-mac-tarball>"}`] : []),
+      ...(needWin ? [`--prev-win ${prevWin || "<path-to-prev-win-zip>"}`] : []),
+    ].join(" ");
+    throw new Error(
+      `Refusing cut-hosts for ${version} (${engineVersion}): target immutable R2 object(s) already exist on ${r2BaseUrl} with no matching local manifest to resume: ${preflight.conflictingRemoteKeys.join(", ")}. ` +
+        `Use the next version instead (e.g. \`node scripts/release/release-cut.mjs cut-hosts --version ${preflight.recommendedNextVersion}${prevHints ? ` ${prevHints}` : ""}\`).`,
+    );
   }
 
   fs.mkdirSync(outDir, { recursive: true });
@@ -871,7 +1076,7 @@ export async function runCutHosts(opts, deps = {}) {
   const runMacPhase = async () => {
     const reused = await tryReuseVerifiedSnippet({
       repo, baseManifest: manifest, platform: "darwin-arm64", version, engineVersion, outDir,
-      r2BaseUrl, fetchImpl, run, runAsync, env, gcloudEnv, existsSync, statSync,
+      r2BaseUrl, fetchImpl, run, runAsync, env, gcloudEnv, existsSync, statSync, verifiedSha256Cache,
     });
     if (reused) {
       outputs["darwin-arm64"] = reused;
@@ -911,7 +1116,7 @@ export async function runCutHosts(opts, deps = {}) {
     try {
       reused = await tryReuseVerifiedSnippet({
         repo, baseManifest: manifest, platform: "win32-x64", version, engineVersion, outDir,
-        r2BaseUrl, fetchImpl, run, runAsync, env, gcloudEnv, existsSync, statSync,
+        r2BaseUrl, fetchImpl, run, runAsync, env, gcloudEnv, existsSync, statSync, verifiedSha256Cache,
       });
     } catch (err) {
       if (!err.cleanupAudit) {
