@@ -529,6 +529,22 @@ def check_source_contracts() -> None:
   assert "for (views::Widget* w : session_widgets)" in WIN_CC
   assert "event->is_repeat()" in WIN_CC and "!IsWinControlKeyDown()" in WIN_CC
   assert "AddPreTargetHandler" in WIN_CC and "RemovePreTargetHandler" in WIN_CC and "NOMINMAX" in WIN_CC
+  assert "SetWindowsHookExW(" in WIN_CC and "WH_GETMESSAGE" in WIN_CC
+  assert "UnhookWindowsHookEx(" in WIN_CC and "CallNextHookEx(" in WIN_CC
+  assert "WM_NULL" in WIN_CC and "views::HWNDForWidget(" in WIN_CC
+  assert "GetAncestor(" in WIN_CC and "GA_ROOT" in WIN_CC
+  assert "ClassifyWinMruKeyMessage(" in WIN_CC and "ShouldConsumeWinMruKeyAction(" in WIN_CC
+  # Re-entrancy safety: save HHOOK before dispatching and clear msg->message before callbacks.
+  get_msg_body = take(WIN_CC, "static LRESULT CALLBACK GetMsgProc(", "void HandleQueuedMessage(")
+  assert get_msg_body.index("HHOOK hook") < get_msg_body.index("HandleQueuedMessage(")
+  queued_body = take(WIN_CC, "void HandleQueuedMessage(", "void AttachWidget(")
+  assert queued_body.index("msg->message = WM_NULL;") < queued_body.index("switch (action)")
+
+  # ZanOverlayWidget must leave on_unhandled_key unset so Invar Win32 does not swallow Ctrl+* keys.
+  assert "OnInvarUnhandledKeyThunk" not in OVERLAY_H and "OnInvarUnhandledKeyThunk" not in OVERLAY_CC
+  vtable_body = take(OVERLAY_CC, "const ZanInvarHostVtable& ZanOverlayWidget::GetInvarVtable() {",
+                     "void ZanOverlayWidget::OnInvarInvokeJsonThunk(")
+  assert "/*on_unhandled_key=*/nullptr" in vtable_body
 
   hs_body = take(MRU_CC, "bool ZanMruSwitcher::HandleShortcut(", "bool ZanMruSwitcher::HandleInvokeCommit(")
   assert "if (mru_ids.size() < 2) return true;" in hs_body

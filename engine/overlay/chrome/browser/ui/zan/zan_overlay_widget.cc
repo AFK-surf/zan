@@ -183,7 +183,7 @@ const ZanInvarHostVtable& ZanOverlayWidget::GetInvarVtable() {
       ZAN_INVAR_HOST_FLAG_UNHANDLED_KEY_CONSUMES,
       &ZanOverlayWidget::OnInvarInvokeJsonThunk,
       &ZanOverlayWidget::OnInvarSetDragRectsThunk,
-      &ZanOverlayWidget::OnInvarUnhandledKeyThunk,
+      /*on_unhandled_key=*/nullptr,
   };
   return kVtable;
 }
@@ -210,13 +210,6 @@ void ZanOverlayWidget::OnInvarInvokeJsonThunk(void* host_ctx,
 void ZanOverlayWidget::OnInvarSetDragRectsThunk(void* /*host_ctx*/,
                                                 const ZanInvarRect* /*rects*/,
                                                 uint32_t /*count*/) {}
-
-// static
-int32_t ZanOverlayWidget::OnInvarUnhandledKeyThunk(void* /*host_ctx*/,
-                                                   uint32_t /*key_code*/,
-                                                   uint32_t /*mods*/) {
-  return 0;
-}
 
 void ZanOverlayWidget::SetInvarSidebar(ZanInvarSidebar* sidebar) {
   if (!sidebar && invar_surface_id_ > 0) {
