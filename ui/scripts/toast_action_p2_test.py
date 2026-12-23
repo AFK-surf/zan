@@ -17,6 +17,7 @@ from cpp_host_harness import ZAN_DIR, compile_and_run, extract_slice as take
 from chromium_test_stubs import STD_INCLUDES
 
 TOAST_CC = (ZAN_DIR / "zan_toast_widget.cc").read_text(encoding="utf-8")
+REMOTE_WIN_H = (ZAN_DIR / "zan_remote_gpu_win.h").read_text(encoding="utf-8")
 LOADER_CC = (ZAN_DIR / "zan_invar_loader.cc").read_text(encoding="utf-8")
 SIDEBAR_CC = (ZAN_DIR / "zan_invar_sidebar.cc").read_text(encoding="utf-8")
 
@@ -27,8 +28,18 @@ def verify_source_invariants() -> None:
     idx_tex_if = LOADER_CC.index("if (IsWinTextureEmbedEnabled()) {", LOADER_CC.index("zan_invar_put_site_icon"))
     assert idx_inject < idx_tex_if, "zan_invar_inject_pointer must be resolved unconditionally outside IsWinTextureEmbedEnabled()"
 
+    # Windows remote handle guard header must be included in zan_toast_widget.cc.
+    assert '#include "chrome/browser/ui/zan/zan_remote_gpu_win.h"' in TOAST_CC
+
     # P2 #3: OnActiveProfileChanged, showProfileInWindow Space switch, and deleteSpace all call DismissActionToast().
     assert SIDEBAR_CC.count("DismissActionToast()") >= 3, "expected >= 3 DismissActionToast() call sites in zan_invar_sidebar.cc"
+
+
+REMOTE_WIN_HELPERS = take(
+    REMOTE_WIN_H,
+    "inline constexpr uintptr_t kWinRemoteHandleMask",
+    "\nvoid PrepareRemoteLayer(",
+)
 
 
 RELAY_CLASS = take(
@@ -88,10 +99,31 @@ constexpr int FALSE = 0;
 
 static int g_hwnd_enabled = 1;
 static int g_set_focus_calls = 0;
-static bool IsWindow(HWND h) {{ return h != nullptr; }}
-static LONG_PTR GetWindowLongPtrW(HWND, int) {{ return g_hwnd_exstyle; }}
-static void SetWindowLongPtrW(HWND, int, LONG_PTR s) {{ g_hwnd_exstyle = s; }}
-static void EnableWindow(HWND, int e) {{ g_hwnd_enabled = e; }}
+static int g_is_window_calls = 0;
+static int g_get_window_long_calls = 0;
+static int g_set_window_long_calls = 0;
+static int g_enable_window_calls = 0;
+static bool g_win_remote_handle = false;
+static bool IsWindow(HWND h) {{
+  ++g_is_window_calls;
+  return h != nullptr;
+}}
+static LONG_PTR GetWindowLongPtrW(HWND, int) {{
+  ++g_get_window_long_calls;
+  return g_hwnd_exstyle;
+}}
+static void SetWindowLongPtrW(HWND, int, LONG_PTR s) {{
+  ++g_set_window_long_calls;
+  g_hwnd_exstyle = s;
+}}
+static void EnableWindow(HWND, int e) {{
+  ++g_enable_window_calls;
+  g_hwnd_enabled = e;
+}}
+
+namespace zan {{
+{REMOTE_WIN_HELPERS}
+}}  // namespace zan
 
 #endif
 struct InjectedEvent {{
@@ -262,6 +294,10 @@ struct ZanInvarLoader {{
     static ZanInvarLoader remote;
     return &remote;
 #else
+    if (g_win_remote_handle) {{
+      static ZanInvarLoader remote;
+      return &remote;
+    }}
     return nullptr;
 #endif
   }}
@@ -270,7 +306,7 @@ struct ZanInvarLoader {{
 #if IS_MAC
     return RemoteIfLoaded();
 #else
-    return Get();
+    return g_win_remote_handle ? RemoteIfLoaded() : Get();
 #endif
   }}
   auto attach_ex() const {{
@@ -288,7 +324,18 @@ struct ZanInvarLoader {{
   bool is_loaded() const {{ return true; }}
   bool EnsureLoaded() {{ return true; }}
   auto attach() const {{ return [](const char*, uint32_t, int32_t, const ZanInvarHostVtable*, void*) -> int32_t {{ return 7; }}; }}
-  auto native_view() const {{ return [](int32_t) -> void* {{ return &g_hwnd_exstyle; }}; }}
+  auto native_view() const {{
+    return [](int32_t sid) -> void* {{
+#if IS_WIN
+      if (g_win_remote_handle) {{
+        return zan::MakeWinRemoteNativeHandle(sid);
+      }}
+#else
+      (void)sid;
+#endif
+      return &g_hwnd_exstyle;
+    }};
+  }}
   zan_invar_inject_pointer_fn inject_pointer() const {{ return &FakeInjectPointer; }}
 }};
 struct ZanOverlayWidget {{
@@ -307,7 +354,12 @@ static void SyncRemoteLayer(ZanInvarLoader* owner, int id, views::NativeViewHost
   g_layers = host ? 1 : 0;
 }}
 #else
-static void SyncRemoteLayer(ZanInvarLoader*, int, views::NativeViewHost*, int) {{}}
+static void SyncRemoteLayer(ZanInvarLoader* owner, int id, views::NativeViewHost* host, int) {{
+  if (g_win_remote_handle) {{
+    assert(owner == ZanInvarLoader::RemoteIfLoaded() && id == 7);
+    g_layers = host ? 1 : 0;
+  }}
+}}
 #endif
 static void DetachInvarNativeViewPlatform(void*, void*) {{}}
 static bool AttachInvarNativeViewPlatform(void*, void*, bool, uint64_t) {{ return true; }}
@@ -463,11 +515,20 @@ int main() {{
   // --- P2 #1: Win32 zero-SetFocus pointer relay ---
   {{
     ZanToastWidget t;
+    g_win_remote_handle = false;
     g_hwnd_exstyle = 0;
     g_hwnd_enabled = 1;
+    g_is_window_calls = 0;
+    g_get_window_long_calls = 0;
+    g_set_window_long_calls = 0;
+    g_enable_window_calls = 0;
     g_injected.clear();
     t.Show(&anchor, "New background tab opened!", std::nullopt, 0, "switch_tab", 42, {{[]() {{}}}});
     assert(t.widget_->events);
+    assert(g_is_window_calls == 1);
+    assert(g_get_window_long_calls == 1);
+    assert(g_set_window_long_calls == 1);
+    assert(g_enable_window_calls == 1);
     assert((g_hwnd_exstyle & WS_EX_TRANSPARENT) != 0);
     assert((g_hwnd_exstyle & WS_EX_NOACTIVATE) != 0);
     assert(g_hwnd_enabled == FALSE);
@@ -492,6 +553,9 @@ int main() {{
     g_injected.clear();
     t.Show(&anchor, "Copied current URL!", std::nullopt, 0);
     assert(!t.widget_->events);
+    assert(g_is_window_calls == 2);
+    assert(g_set_window_long_calls == 2);
+    assert(g_enable_window_calls == 2);
     assert((g_hwnd_exstyle & WS_EX_TRANSPARENT) != 0);
     assert(g_hwnd_enabled == FALSE);
     assert(!t.invar_host_->OnMousePressed({{264.0, 42.0, true}}));
@@ -512,6 +576,45 @@ int main() {{
     surviving_host->OnMouseReleased({{264.0, 42.0, true}});
     surviving_host->OnMouseCaptureLost();
     assert(g_injected.empty());
+  }}
+
+  // --- Windows remote 'ZANR' handle must NEVER invoke Win32 HWND APIs ---
+  {{
+    assert(IsWinRemoteNativeHandle(MakeWinRemoteNativeHandle(7)));
+    assert(!IsWinRemoteNativeHandle(&g_hwnd_exstyle));
+    ZanToastWidget t;
+    g_win_remote_handle = true;
+    g_layers = 0;
+    g_hwnd_exstyle = 0;
+    g_hwnd_enabled = 1;
+    g_is_window_calls = 0;
+    g_get_window_long_calls = 0;
+    g_set_window_long_calls = 0;
+    g_enable_window_calls = 0;
+
+    assert(t.Show(&anchor, "Copied current URL!", std::nullopt, 0));
+    assert(t.widget_ && !t.widget_->events && t.invar_attached_ && g_layers == 1);
+    assert(g_is_window_calls == 0);
+    assert(g_get_window_long_calls == 0);
+    assert(g_set_window_long_calls == 0);
+    assert(g_enable_window_calls == 0);
+    assert(g_hwnd_exstyle == 0 && g_hwnd_enabled == 1);
+
+    assert(t.Show(&anchor, "New background tab opened!", std::nullopt, 0, "switch_tab", 42, {{[]() {{}}}}));
+    assert(t.widget_ && t.widget_->events && t.invar_attached_ && g_layers == 1);
+    assert(g_is_window_calls == 0);
+    assert(g_get_window_long_calls == 0);
+    assert(g_set_window_long_calls == 0);
+    assert(g_enable_window_calls == 0);
+    assert(g_hwnd_exstyle == 0 && g_hwnd_enabled == 1);
+
+    t.Dismiss();
+    assert(!t.widget_ && g_layers == 0);
+    assert(g_is_window_calls == 0);
+    assert(g_get_window_long_calls == 0);
+    assert(g_set_window_long_calls == 0);
+    assert(g_enable_window_calls == 0);
+    g_win_remote_handle = false;
   }}
 
 #endif
@@ -578,15 +681,17 @@ int main() {{
 
 def main() -> int:
     verify_source_invariants()
+    sanitize = "--no-sanitize" not in sys.argv[1:]
     for mac in (False, True):
         out = compile_and_run(
             make_harness(mac),
             "toast_action_p2",
             prefix="zan_toast_p2_",
+            sanitize=sanitize,
             capture_output=True,
         )
         assert "TOAST_ACTION_P2_PASS" in out, out
-        print(out.strip(), "mac" if mac else "win")
+        print(out.strip(), "mac" if mac else "win", "asan" if sanitize else "no-asan")
     return 0
 
 
