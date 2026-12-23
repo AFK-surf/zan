@@ -9,6 +9,7 @@
 
 namespace {
 
+using zan::ClassifyWinMruKeyMessage;
 using zan::MruSessionAction;
 using zan::MruStepDirection;
 using zan::MruSwitcherSession;
@@ -20,7 +21,10 @@ using zan::MruThumbnailPlan;
 using zan::PlanMruThumbnailCrop;
 using zan::PlanMruThumbnailSize;
 using zan::ShouldCaptureMruThumbnailUrl;
+using zan::ShouldConsumeWinMruKeyAction;
 using zan::SpaceTabEntry;
+using zan::WinMruKeyAction;
+using zan::WinMruKeyMessage;
 
 SpaceTabEntry MakeTab(int index,
                       int tab_id,
@@ -264,6 +268,219 @@ void TestThumbnailCacheLruAndSizing() {
   assert(!ShouldCaptureMruThumbnailUrl("chrome-extension://abc/popup.html"));
 }
 
+void TestWinMruKeyClassificationMatrix() {
+  constexpr uint32_t kWmKeyDown = 0x0100;
+  constexpr uint32_t kWmKeyUp = 0x0101;
+  constexpr uint32_t kWmSysKeyDown = 0x0104;
+  constexpr uint32_t kWmSysKeyUp = 0x0105;
+  constexpr uint32_t kWmChar = 0x0102;
+  constexpr uint32_t kVkTab = 0x09;
+  constexpr uint32_t kVkReturn = 0x0D;
+  constexpr uint32_t kVkControl = 0x11;
+  constexpr uint32_t kVkEscape = 0x1B;
+  constexpr uint32_t kVkLControl = 0xA2;
+  constexpr uint32_t kVkRControl = 0xA3;
+  constexpr int64_t kFreshPressLParam = 0x000F0001;  // bit 30 == 0
+  constexpr int64_t kRepeatLParam =
+      static_cast<int64_t>(uint64_t{1} << 30) | 0x000F0001;
+
+  auto make_msg = [](uint32_t message, uint32_t vk, int64_t lparam,
+                     bool ctrl_down, bool shift_down,
+                     bool hwnd_in_session) -> WinMruKeyMessage {
+    WinMruKeyMessage m;
+    m.message = message;
+    m.vk = vk;
+    m.lparam = lparam;
+    m.ctrl_down = ctrl_down;
+    m.shift_down = shift_down;
+    m.hwnd_in_session = hwnd_in_session;
+    return m;
+  };
+
+  // 5 consecutive fresh Ctrl+Tab presses -> all kStepForward + consumed.
+  for (int i = 0; i < 5; ++i) {
+    const WinMruKeyAction act = ClassifyWinMruKeyMessage(
+        make_msg(kWmKeyDown, kVkTab, kFreshPressLParam, true, false, true));
+    assert(act == WinMruKeyAction::kStepForward);
+    assert(ShouldConsumeWinMruKeyAction(act));
+  }
+
+  // Consecutive fresh Ctrl+Shift+Tab presses -> all kStepBackward + consumed.
+  for (int i = 0; i < 3; ++i) {
+    const WinMruKeyAction act = ClassifyWinMruKeyMessage(
+        make_msg(kWmKeyDown, kVkTab, kFreshPressLParam, true, true, true));
+    assert(act == WinMruKeyAction::kStepBackward);
+    assert(ShouldConsumeWinMruKeyAction(act));
+  }
+
+  // WM_SYSKEYDOWN behaves identically for Tab and Escape.
+  assert(ClassifyWinMruKeyMessage(make_msg(
+             kWmSysKeyDown, kVkTab, kFreshPressLParam, true, false, true)) ==
+         WinMruKeyAction::kStepForward);
+  assert(ClassifyWinMruKeyMessage(make_msg(
+             kWmSysKeyDown, kVkTab, kFreshPressLParam, true, true, true)) ==
+         WinMruKeyAction::kStepBackward);
+  assert(ClassifyWinMruKeyMessage(make_msg(
+             kWmSysKeyDown, kVkEscape, kFreshPressLParam, true, false, true)) ==
+         WinMruKeyAction::kCancel);
+
+  // Hardware auto-repeat (bit 30 == 1) on Tab -> kConsumeNoop + consumed.
+  const WinMruKeyAction rep_fwd = ClassifyWinMruKeyMessage(
+      make_msg(kWmKeyDown, kVkTab, kRepeatLParam, true, false, true));
+  assert(rep_fwd == WinMruKeyAction::kConsumeNoop);
+  assert(ShouldConsumeWinMruKeyAction(rep_fwd));
+
+  const WinMruKeyAction rep_bwd = ClassifyWinMruKeyMessage(
+      make_msg(kWmKeyDown, kVkTab, kRepeatLParam, true, true, true));
+  assert(rep_bwd == WinMruKeyAction::kConsumeNoop);
+  assert(ShouldConsumeWinMruKeyAction(rep_bwd));
+
+  // Escape cancels and consumes.
+  const WinMruKeyAction esc = ClassifyWinMruKeyMessage(
+      make_msg(kWmKeyDown, kVkEscape, kFreshPressLParam, true, false, true));
+  assert(esc == WinMruKeyAction::kCancel);
+  assert(ShouldConsumeWinMruKeyAction(esc));
+
+  // Ctrl keyup commits when !ctrl_down and does NOT consume; ignored if another
+  // Ctrl key is still held (ctrl_down == true).
+  for (uint32_t vk : {kVkControl, kVkLControl, kVkRControl}) {
+    for (uint32_t msg_id : {kWmKeyUp, kWmSysKeyUp}) {
+      const WinMruKeyAction rel = ClassifyWinMruKeyMessage(
+          make_msg(msg_id, vk, kFreshPressLParam, false, false, true));
+      assert(rel == WinMruKeyAction::kCommitModifierReleased);
+      assert(!ShouldConsumeWinMruKeyAction(rel));
+
+      const WinMruKeyAction still_held = ClassifyWinMruKeyMessage(
+          make_msg(msg_id, vk, kFreshPressLParam, true, false, true));
+      assert(still_held == WinMruKeyAction::kIgnore);
+      assert(!ShouldConsumeWinMruKeyAction(still_held));
+    }
+  }
+
+  // Tab pressed after Ctrl already released -> commit modifier released, not
+  // consumed.
+  const WinMruKeyAction tab_no_ctrl = ClassifyWinMruKeyMessage(
+      make_msg(kWmKeyDown, kVkTab, kFreshPressLParam, false, false, true));
+  assert(tab_no_ctrl == WinMruKeyAction::kCommitModifierReleased);
+  assert(!ShouldConsumeWinMruKeyAction(tab_no_ctrl));
+
+  // Non-session HWND: every key event is ignored and not consumed.
+  assert(ClassifyWinMruKeyMessage(make_msg(
+             kWmKeyDown, kVkTab, kFreshPressLParam, true, false, false)) ==
+         WinMruKeyAction::kIgnore);
+  assert(ClassifyWinMruKeyMessage(make_msg(
+             kWmKeyDown, kVkTab, kFreshPressLParam, true, true, false)) ==
+         WinMruKeyAction::kIgnore);
+  assert(ClassifyWinMruKeyMessage(make_msg(
+             kWmKeyDown, kVkEscape, kFreshPressLParam, true, false, false)) ==
+         WinMruKeyAction::kIgnore);
+  assert(ClassifyWinMruKeyMessage(make_msg(
+             kWmKeyUp, kVkControl, kFreshPressLParam, false, false, false)) ==
+         WinMruKeyAction::kIgnore);
+
+  // Unrelated keys / messages are ignored.
+  assert(ClassifyWinMruKeyMessage(make_msg(
+             kWmKeyDown, kVkReturn, kFreshPressLParam, true, false, true)) ==
+         WinMruKeyAction::kIgnore);
+  assert(ClassifyWinMruKeyMessage(make_msg(
+             kWmChar, kVkTab, kFreshPressLParam, true, false, true)) ==
+         WinMruKeyAction::kIgnore);
+}
+
+void TestWinMruKeyClassificationEndToEndSession() {
+  constexpr uint32_t kWmKeyDown = 0x0100;
+  constexpr uint32_t kWmKeyUp = 0x0101;
+  constexpr uint32_t kVkTab = 0x09;
+  constexpr uint32_t kVkControl = 0x11;
+  constexpr uint32_t kVkEscape = 0x1B;
+  constexpr int64_t kFresh = 0x000F0001;
+  constexpr int64_t kRepeat =
+      static_cast<int64_t>(uint64_t{1} << 30) | 0x000F0001;
+
+  MruSwitcherSession session;
+  const std::vector<int> tabs = {10, 20, 30, 40, 50};
+  int64_t now_ms = 1000;
+
+  auto dispatch = [&](uint32_t message, uint32_t vk, int64_t lparam,
+                      bool ctrl_down, bool shift_down,
+                      bool in_session) -> MruSessionAction {
+    WinMruKeyMessage m;
+    m.message = message;
+    m.vk = vk;
+    m.lparam = lparam;
+    m.ctrl_down = ctrl_down;
+    m.shift_down = shift_down;
+    m.hwnd_in_session = in_session;
+    const WinMruKeyAction act = ClassifyWinMruKeyMessage(m);
+    now_ms += 40;
+    switch (act) {
+      case WinMruKeyAction::kStepForward:
+        return session.OnStep(MruStepDirection::kForward, tabs, now_ms);
+      case WinMruKeyAction::kStepBackward:
+        return session.OnStep(MruStepDirection::kBackward, tabs, now_ms);
+      case WinMruKeyAction::kCancel:
+        return session.OnCancel();
+      case WinMruKeyAction::kCommitModifierReleased:
+        return session.OnModifierReleased();
+      case WinMruKeyAction::kIgnore:
+      case WinMruKeyAction::kConsumeNoop:
+        return {};
+    }
+    return {};
+  };
+
+  // Initial Ctrl+Tab arms session at index 1 (tab 20).
+  const MruSessionAction s0 = session.OnStep(MruStepDirection::kForward, tabs, now_ms);
+  assert(s0.install_monitor && session.selected_index() == 1);
+
+  // 4 more fresh Ctrl+Tab presses: 1 -> 2 -> 3 -> 4 -> 0 (wrap).
+  const int expected_fwd[] = {2, 3, 4, 0};
+  for (int idx : expected_fwd) {
+    const MruSessionAction a =
+        dispatch(kWmKeyDown, kVkTab, kFresh, true, false, true);
+    assert(a.show_or_update_hud);
+    assert(session.state() == MruSwitcherState::kVisible);
+    assert(session.selected_index() == idx);
+  }
+
+  // Hardware repeat while holding Tab: consumed as noop, selection stays at 0.
+  const MruSessionAction rep =
+      dispatch(kWmKeyDown, kVkTab, kRepeat, true, false, true);
+  assert(rep == MruSessionAction{});
+  assert(session.selected_index() == 0);
+
+  // 2 fresh Ctrl+Shift+Tab presses: 0 -> 4 -> 3.
+  assert(dispatch(kWmKeyDown, kVkTab, kFresh, true, true, true).show_or_update_hud);
+  assert(session.selected_index() == 4);
+  assert(dispatch(kWmKeyDown, kVkTab, kFresh, true, true, true).show_or_update_hud);
+  assert(session.selected_index() == 3);
+
+  // Alternating forward then backward: 3 -> 4 -> 3.
+  assert(dispatch(kWmKeyDown, kVkTab, kFresh, true, false, true).show_or_update_hud);
+  assert(session.selected_index() == 4);
+  assert(dispatch(kWmKeyDown, kVkTab, kFresh, true, true, true).show_or_update_hud);
+  assert(session.selected_index() == 3);
+
+  // Event targeting another window is ignored without disturbing session.
+  assert(dispatch(kWmKeyDown, kVkTab, kFresh, true, false, false) ==
+         MruSessionAction{});
+  assert(session.selected_index() == 3);
+
+  // Release Ctrl commits tab 40 (index 3) and hides HUD.
+  const MruSessionAction commit =
+      dispatch(kWmKeyUp, kVkControl, kFresh, false, false, true);
+  assert(session.state() == MruSwitcherState::kIdle);
+  assert(commit.hide_hud && commit.remove_monitor && commit.commit_tab_id == 40);
+
+  // Second session cancelled via Escape.
+  session.OnStep(MruStepDirection::kForward, tabs, now_ms);
+  assert(dispatch(kWmKeyDown, kVkTab, kFresh, true, false, true).show_or_update_hud);
+  const MruSessionAction cancel =
+      dispatch(kWmKeyDown, kVkEscape, kFresh, true, false, true);
+  assert(session.state() == MruSwitcherState::kIdle);
+  assert(cancel.hide_hud && cancel.remove_monitor && cancel.commit_tab_id == -1);
+}
+
 }  // namespace
 
 int main() {
@@ -273,6 +490,8 @@ int main() {
   TestHoldRevealCancelAndUiInteractions();
   TestLiveTabRemovalMidSession();
   TestThumbnailCacheLruAndSizing();
+  TestWinMruKeyClassificationMatrix();
+  TestWinMruKeyClassificationEndToEndSession();
   std::cout << "mru_switcher_policy_test OK\n";
   return 0;
 }

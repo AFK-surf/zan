@@ -269,6 +269,75 @@ class MruThumbnailCache {
   std::deque<MruThumbnailEntry> entries_;
 };
 
+// SDK-free classification of Win32 WH_GETMESSAGE keyboard events while an MRU
+// switcher session is active. Shared across production Windows code and
+// cross-platform offline C++20 unit tests.
+enum class WinMruKeyAction {
+  kIgnore,
+  kConsumeNoop,
+  kStepForward,
+  kStepBackward,
+  kCancel,
+  kCommitModifierReleased,
+};
+
+struct WinMruKeyMessage {
+  uint32_t message = 0;
+  uint32_t vk = 0;
+  int64_t lparam = 0;
+  bool ctrl_down = false;
+  bool shift_down = false;
+  bool hwnd_in_session = false;
+};
+
+inline constexpr bool ShouldConsumeWinMruKeyAction(
+    WinMruKeyAction action) noexcept {
+  return action == WinMruKeyAction::kConsumeNoop ||
+         action == WinMruKeyAction::kStepForward ||
+         action == WinMruKeyAction::kStepBackward ||
+         action == WinMruKeyAction::kCancel;
+}
+
+inline constexpr WinMruKeyAction ClassifyWinMruKeyMessage(
+    const WinMruKeyMessage& msg) noexcept {
+  constexpr uint32_t kWmKeyDown = 0x0100;
+  constexpr uint32_t kWmKeyUp = 0x0101;
+  constexpr uint32_t kWmSysKeyDown = 0x0104;
+  constexpr uint32_t kWmSysKeyUp = 0x0105;
+  constexpr uint32_t kVkTab = 0x09;
+  constexpr uint32_t kVkControl = 0x11;
+  constexpr uint32_t kVkEscape = 0x1B;
+  constexpr uint32_t kVkLControl = 0xA2;
+  constexpr uint32_t kVkRControl = 0xA3;
+  constexpr uint64_t kWinKeyRepeatBit = uint64_t{1} << 30;
+
+  if (!msg.hwnd_in_session) return WinMruKeyAction::kIgnore;
+
+  if (msg.message == kWmKeyUp || msg.message == kWmSysKeyUp) {
+    if ((msg.vk == kVkControl || msg.vk == kVkLControl ||
+         msg.vk == kVkRControl) &&
+        !msg.ctrl_down) {
+      return WinMruKeyAction::kCommitModifierReleased;
+    }
+    return WinMruKeyAction::kIgnore;
+  }
+
+  if (msg.message != kWmKeyDown && msg.message != kWmSysKeyDown) {
+    return WinMruKeyAction::kIgnore;
+  }
+
+  if (msg.vk == kVkEscape) return WinMruKeyAction::kCancel;
+  if (msg.vk == kVkTab) {
+    if (!msg.ctrl_down) return WinMruKeyAction::kCommitModifierReleased;
+    if ((static_cast<uint64_t>(msg.lparam) & kWinKeyRepeatBit) != 0) {
+      return WinMruKeyAction::kConsumeNoop;
+    }
+    return msg.shift_down ? WinMruKeyAction::kStepBackward
+                          : WinMruKeyAction::kStepForward;
+  }
+  return WinMruKeyAction::kIgnore;
+}
+
 }  // namespace zan
 
 #endif  // CHROME_BROWSER_UI_ZAN_ZAN_MRU_SWITCHER_POLICY_H_
