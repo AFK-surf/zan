@@ -1437,7 +1437,7 @@ pub fn build_zan_lib_space_cols(
 }
 
 /// A column's menu, hung where it was asked for: Rename…, Edit Theme Color… | Delete Space (red; asked again in a
-/// dialog over the window, space_delete.pion; never the last Space). `edit_theme` opens the theme editor on the Space.
+/// dialog over the window, delete_dialog.pion; never the last Space). `edit_theme` opens the theme editor on the Space.
 pub fn build_zan_lib_space_menu(layer : view::View, store : SidebarStore, menu : LibSpaceMenu, edit_theme : (String) -> Unit, drag : LibSpaceDrag, keys : () -> Array[String]) -> Unit {
   let close = fn() { menu.close() }
   cs_menu_card(layer, menu.at, menu.query, fn() { menu.sid.get() != "" }, close, fn() { cs_room(layer, 200.0) }, fn(card : view::View) -> Unit {

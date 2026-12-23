@@ -32,8 +32,10 @@ duplicate sidebar controls.
 On the first launch, the sidebar suite opens the Windows menu pages, pins an
 extension, saves a Favorite, exercises folder disclosure and switches Spaces.
 After restart it verifies the saved IDs, deletes one Space in Settings and the
-other from its sidebar menu through the window's confirmation dialog, deletes one folder,
-opens the pinned popup and unpins it, then reopens and removes the Favorite.
+other from its sidebar menu through the window's confirmation dialog, deletes one folder
+in Settings and another, given a subfolder, from its sidebar menu through the same dialog
+(cancelled once, then confirmed), opens the pinned popup and unpins it, then reopens and
+removes the Favorite.
 A final disk read verifies removal after shutdown.
 
 Run from the repository root with the dependencies in `requirements.txt`.

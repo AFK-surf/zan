@@ -2529,7 +2529,7 @@ pub fn SidebarStore::new(
   zan_boost_ask.set_broadcast(true)
   zan_boost_floating_windows.set_broadcast(true)
   zan_settings_page_ask.set_broadcast(true)
-  zan_space_delete_ask.set_broadcast(true)
+  zan_delete_ask.set_broadcast(true)
   zan_open_overlay_windows.set_broadcast(true)
   zan_window_popup_stop.set_broadcast(true)
   // (the theme editor, in the overlay, previews on every window's frame and sidebar as it is dragged)

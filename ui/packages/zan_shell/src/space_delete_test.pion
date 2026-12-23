@@ -1,4 +1,4 @@
-// Delete Space asked again (space_delete.pion) on the mock host: the window's overlay, opened for a Space this window
+// Delete Space asked again (delete_dialog.pion) on the mock host: the window's overlay, opened for a Space this window
 // asked about, shows the dialog in the middle of the window in place of the Command Bar; Cancel, Escape and a press
 // outside send nothing but the overlay's close, Delete (and Return) sends `deleteSpace` once.
 
@@ -7,11 +7,13 @@ import "shell_ui"
 import "ui"
 import "view"
 
-fn sdx_snapshot(spaces~ : Int = 2, name~ : String = "Work") -> SidebarSnapshot {
+/// `shown`: the host's snapshot while its overlay is open for the dialog (seq 1), as it tells every one of them.
+fn sdx_snapshot(spaces~ : Int = 2, name~ : String = "Work", shown~ : Bool = false) -> SidebarSnapshot {
   let sp : Array[String] = []
   for i in 0..<spaces { sp.push("{\"id\":\"s\{i}\",\"name\":\"\{if i == 0 { name } else { "Home \{i}" }}\",\"profileId\":\"Default\"}") }
   parse_snapshot_json("{\"windowId\":\"w-del\",\"sidebarWidth\":240,\"activeProfileId\":\"Default\",\"activeSpaceId\":\"s0\",\"spaces\":[" + sp.join(",") + "]," +
-    "\"profiles\":[{\"id\":\"Default\",\"name\":\"Personal\",\"active\":true}]}")
+    "\"profiles\":[{\"id\":\"Default\",\"name\":\"Personal\",\"active\":true}]" +
+    (if shown { ",\"overlay\":{\"open\":true,\"seq\":1,\"intent\":\"command\",\"scope\":\"all\"}" } else { "" }) + "}")
 }
 
 /// The overlay of window `w-del` as the host opens it for the ask (`intent`: what the host made of it), `sid` asked about.
@@ -33,7 +35,7 @@ test "delete space dialog: in the middle of the window in place of the Command B
       for w in [1280.0, 360.0] {
         let calls : Array[String] = []
         let (store, t) = sdx_open(calls, w=w, intent=intent)
-        debug_assert(zan_space_delete_on(store) && !ov_is_omnibox(store), "the dialog's, not the unified palette's")
+        debug_assert(zan_delete_on(store) && !ov_is_omnibox(store), "the dialog's, not the unified palette's")
         debug_assert(t.query(view::Role::TextField, label="Search or Enter URL") is None, "no unified palette under it")
         let (dx, dy, dw, dh) = t.get(view::Role::AlertDialog, label="Delete “Work” Space?").rect
         let want_w = shell_ui::SHELL_CONFIRM_W.min(w - 32.0)
@@ -71,7 +73,7 @@ test "delete space dialog: Cancel, Escape and a press outside close it with noth
       t.run_for(50.0)
       let expected = if action == "Delete" || action == "Return" { "deleteSpace:{\"id\":\"s0\"},overlayClose:{}" } else { "overlayClose:{}" }
       debug_assert(calls.join(",") == expected, action + ": " + calls.join(","))
-      debug_assert(zan_space_delete_ask.get().2 == "" && !zan_space_delete_on(store), action + ": the ask answered")
+      debug_assert(zan_delete_ask.get().length() == 0 && !zan_delete_on(store), action + ": the ask answered")
       // (it takes no press on its way out, and is gone once the host closes the overlay)
       t.run_for(400.0)
       debug_assert(t.query(view::Role::AlertDialog, label="Delete “Work” Space?") is None, action + ": gone")
@@ -93,26 +95,45 @@ test "delete space dialog: an ask goes with the overlay it was shown in, with it
     let (store, t) = sdx_open(calls)
     store.apply_overlay_only(OverlayState::closed())
     t.run_for(300.0)
-    debug_assert(zan_space_delete_ask.get().2 == "" && calls.length() == 0, "closed under it: dropped, nothing sent: " + calls.join(","))
+    debug_assert(zan_delete_ask.get().length() == 0 && calls.length() == 0, "closed under it: dropped, nothing sent: " + calls.join(","))
     t.dispose()
     // Opened anew for something else (a new seq): the unified palette, not the dialog.
     let (store, t) = sdx_open(calls)
     store.apply_overlay_only(OverlayState::{ open: true, seq: 2, intent: "command", ov_scope: "all", initial_query: "", anchor: PopupRect::empty() })
     t.run_for(300.0)
-    debug_assert(zan_space_delete_ask.get().2 == "" && ov_is_omnibox(store) && calls.length() == 0, "opened anew: the unified palette: " + calls.join(","))
+    debug_assert(zan_delete_ask.get().length() == 0 && ov_is_omnibox(store) && calls.length() == 0, "opened anew: the unified palette: " + calls.join(","))
     t.dispose()
-    // Its Space deleted elsewhere, or the last one left: dropped.
+    // Its Space deleted elsewhere, or the last one left, under the dialog: dropped, and its overlay closed (no Command
+    // Bar in its place).
     let (store, t) = sdx_open(calls)
-    store.apply_snapshot(sdx_snapshot(spaces=1))
+    store.apply_snapshot(sdx_snapshot(spaces=1, shown=true))
     t.run_for(300.0)
-    debug_assert(zan_space_delete_ask.get().2 == "" && !zan_space_delete_on(store), "the last Space is never asked about")
+    debug_assert(zan_delete_ask.get().length() == 0 && !zan_delete_on(store), "the last Space is never asked about")
+    debug_assert(calls.join(",") == "overlayClose:{}", "its overlay closed with it, nothing deleted: " + calls.join(","))
     t.dispose()
-    // Another window's ask: this window's unified palette is untouched.
+    // Another window's ask is not this window's (its `command` overlay is the unified palette's), and no end to this
+    // window's own: its dialog stays up, on its own Space, whatever the other window asks and answers meanwhile.
+    calls.clear()
+    let store = SidebarStore::new(5703, fn(m : String, p : String) { calls.push(m + ":" + p) }, fn(_, _, _, _) { () })
+    store.apply_snapshot(sdx_snapshot())
+    let t = ui::Tester::tree(fn(root) { build_overlay_view(root, store) }, w=1280.0, h=800.0, theme=lg::ui_theme)
+    t.draw()
+    zan_delete_ask_put("w-other", Some(ZanDeleteAsk::Space("s0")))
+    store.apply_overlay_only(OverlayState::{ open: true, seq: 1, intent: "command", ov_scope: "all", initial_query: "", anchor: PopupRect::empty() })
+    t.run_for(300.0)
+    debug_assert(!zan_delete_on(store) && ov_is_omnibox(store) && t.query(view::Role::AlertDialog, label="Delete “Work” Space?") is None, "another window's ask is not this one's")
+    debug_assert(!calls.join(",").contains("deleteSpace") && !calls.join(",").contains("overlayClose"), "nothing deleted, nothing closed: " + calls.join(","))
+    t.dispose()
     let (store, t) = sdx_open(calls)
-    zan_space_delete_ask.set(("w-other", 9, "s0"))
+    zan_delete_ask_put("w-other", Some(ZanDeleteAsk::Space("s1")))
     t.run_for(300.0)
-    debug_assert(!zan_space_delete_on(store) && ov_is_omnibox(store), "another window's ask is not this one's")
+    debug_assert(zan_delete_on(store) && t.query(view::Role::AlertDialog, label="Delete “Work” Space?") is Some(_) && calls.length() == 0, "this window's dialog through another window's ask: " + calls.join(","))
+    zan_delete_ask_put("w-other", None)
+    t.run_for(300.0)
+    debug_assert(zan_delete_on(store) && t.query(view::Role::AlertDialog, label="Delete “Work” Space?") is Some(_) && calls.length() == 0, "and through its answer: " + calls.join(","))
+    // (taken down with its dialog up, as its window closes: its ask goes with it)
     t.dispose()
+    debug_assert(zan_delete_ask.get().length() == 0, "no ask left behind a window that is gone")
     // A long name: the title wraps inside the card, the buttons stay at its foot.
     let (_, t) = sdx_open(calls, name="Quarterly Planning and Research Notes for the Whole Design Team 2027")
     let (dx, _, dw, _) = t.get(view::Role::AlertDialog, label="Delete “Quarterly Planning and Research Notes for the Whole Design Team 2027” Space?").rect
@@ -131,13 +152,13 @@ test "delete space dialog: the host's own ask (a redo) opens it on the Space it 
     t.draw()
     store.apply_overlay_only(OverlayState::{ open: true, seq: 1, intent: ZAN_SPACE_DELETE_INTENT, ov_scope: "all", initial_query: "s0", anchor: PopupRect::empty() })
     t.run_for(400.0)
-    debug_assert(zan_space_delete_on(store) && t.query(view::Role::AlertDialog, label="Delete “Work” Space?") is Some(_) && calls.length() == 0, "asked by the host: the dialog, nothing sent: " + calls.join(","))
+    debug_assert(zan_delete_on(store) && t.query(view::Role::AlertDialog, label="Delete “Work” Space?") is Some(_) && calls.length() == 0, "asked by the host: the dialog, nothing sent: " + calls.join(","))
     // Called off: closed, nothing deleted, and not asked again for the same opening.
     t.key(ui::key_escape)
     t.run_for(50.0)
-    debug_assert(calls.join(",") == "overlayClose:{}" && zan_space_delete_ask.get().2 == "", "Escape: " + calls.join(","))
+    debug_assert(calls.join(",") == "overlayClose:{}" && zan_delete_ask.get().length() == 0, "Escape: " + calls.join(","))
     t.run_for(400.0)
-    debug_assert(!zan_space_delete_on(store), "not asked again while that overlay is still open")
+    debug_assert(!zan_delete_on(store), "not asked again while that overlay is still open")
     store.apply_overlay_only(OverlayState::closed())
     t.run_for(100.0)
     // Asked again (the redo pressed again) and confirmed: deleted once.
@@ -153,7 +174,7 @@ test "delete space dialog: the host's own ask (a redo) opens it on the Space it 
     calls.clear()
     store.apply_overlay_only(OverlayState::{ open: true, seq: 3, intent: ZAN_SPACE_DELETE_INTENT, ov_scope: "all", initial_query: "gone", anchor: PopupRect::empty() })
     t.run_for(400.0)
-    debug_assert(calls.join(",") == "overlayClose:{}" && !zan_space_delete_on(store), "a Space gone since: " + calls.join(","))
+    debug_assert(calls.join(",") == "overlayClose:{}" && !zan_delete_on(store), "a Space gone since: " + calls.join(","))
     t.dispose()
   })
 }
