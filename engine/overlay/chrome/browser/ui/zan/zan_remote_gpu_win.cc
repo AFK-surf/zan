@@ -32,6 +32,7 @@
 #include "base/timer/timer.h"
 #include "cc/trees/zan_frame_observer.h"
 #include "chrome/browser/ui/zan/zan_invar_loader.h"
+#include "chrome/browser/ui/zan/zan_remote_ax_tree.h"
 #include "chrome/browser/ui/zan/zan_remote_input_view_win.h"
 #include "chrome/browser/ui/zan/zan_remote_surface_win.h"
 #include "chrome/browser/ui/zan/zan_remote_win_api.h"
@@ -193,7 +194,8 @@ class RemoteHostWin final : public gpu::mojom::ZanFrameClient,
     static const ZanRemoteWinInputCallbacks kInputCallbacks = {
         sizeof(ZanRemoteWinInputCallbacks), ZAN_REMOTE_WIN_INPUT_ABI_V1, this,
         &RemoteHostWin::OnSetCursor, &RemoteHostWin::OnSetIme,
-        &RemoteHostWin::OnSetClipboard, nullptr, nullptr, &RemoteHostWin::OnRequestDrag};
+        &RemoteHostWin::OnSetClipboard, nullptr, &RemoteHostWin::OnSetAxTree,
+        &RemoteHostWin::OnRequestDrag};
     if (api->set_input_callbacks) api->set_input_callbacks(&kInputCallbacks);
     ZanInvarLoader::Get()->BindDiagnostics(api->diagnostics);
     receipts_ = lazy_boost_css_ = omnibox_delta_ = split_header_ = true;
@@ -241,6 +243,9 @@ class RemoteHostWin final : public gpu::mojom::ZanFrameClient,
     view->SetBoundsRect(host->GetLocalBounds());
     input_views_[sid] = host->AddChildView(std::move(view));
     input_hosts_[sid] = host;
+    if (auto it = ax_trees_.find(sid); it != ax_trees_.end() && !it->second.empty()) {
+      input_views_[sid]->SyncAxTree(it->second);
+    }
     return true;
   }
   void SyncViewBounds(views::NativeViewHost* host, int32_t sid) {
@@ -255,6 +260,11 @@ class RemoteHostWin final : public gpu::mojom::ZanFrameClient,
     }
     input_hosts_.erase(sid);
     top_resize_passthrough_dip_.erase(sid);
+  }
+  void OnSurfaceDetached(int32_t sid) {
+    DetachView(sid);
+    ax_trees_.erase(sid);
+    if (api_ && api_->detach) api_->detach(sid);
   }
   void SetTopResizePassthroughDip(int32_t sid, int dip) {
     if (sid <= 0) return;
@@ -380,6 +390,17 @@ class RemoteHostWin final : public gpu::mojom::ZanFrameClient,
     writer.WriteText(base::UTF8ToUTF16(std::string_view(utf8 ? utf8 : "", utf8_len)));
     return 1;
   }
+  static void OnSetAxTree(void* ctx, int id, const uint8_t* bytes, size_t len) {
+    if (id <= 0 || (!bytes && len > 0)) return;
+    auto* self = static_cast<RemoteHostWin*>(ctx);
+    auto& tree = self->ax_trees_[id];
+    if (!tree.ApplyWireUpdate(std::string_view(
+            reinterpret_cast<const char*>(bytes ? bytes : reinterpret_cast<const uint8_t*>("")),
+            len))) {
+      return;
+    }
+    if (auto* v = self->FindInputView(id)) v->SyncAxTree(tree);
+  }
   static void OnRequestDrag(void* ctx, int id) {
     if (auto* v = static_cast<RemoteHostWin*>(ctx)->FindInputView(id)) v->RequestNativeDrag();
   }
@@ -501,6 +522,7 @@ class RemoteHostWin final : public gpu::mojom::ZanFrameClient,
   }
   void FinishTrip() {
     if (receipts_) cc::SetZanFrameObserver(nullptr);
+    ax_trees_.clear();
     ResetGpu();
   }
   void Rebind(SurfaceWin& s, int id, bool show) {
@@ -999,6 +1021,7 @@ class RemoteHostWin final : public gpu::mojom::ZanFrameClient,
   std::map<int32_t, raw_ptr<ZanRemoteInputViewWin>> input_views_;
   std::map<int32_t, raw_ptr<views::NativeViewHost>> input_hosts_;
   std::map<int32_t, int> top_resize_passthrough_dip_;
+  std::map<int32_t, RemoteAxTree> ax_trees_;
   std::vector<Lease> skipped_;
   WinRemoteWinPolicy policy_;
   bool connecting_ = false, receipts_ = false, lazy_boost_css_ = false, omnibox_delta_ = false,
@@ -1009,6 +1032,10 @@ class RemoteHostWin final : public gpu::mojom::ZanFrameClient,
   raw_ptr<ui::Compositor> vsync_compositor_ = nullptr;
   base::OneShotTimer timer_;
 };
+
+void DetachWinRemoteSurfaceThunk(int32_t sid) {
+  RemoteHostWin::Get().OnSurfaceDetached(sid);
+}
 
 }  // namespace
 
@@ -1040,7 +1067,7 @@ ZanInvarLoader* ZanInvarLoader::ForSurface(std::string_view kind) {
       loader->invoke_reply_ = api->reply;
       loader->set_insets_ = api->insets;
       loader->put_site_icon_ = api->icon;
-      loader->detach_ = api->detach;
+      loader->detach_ = &DetachWinRemoteSurfaceThunk;
       if (RemoteHostWin::Get().receipts())
         loader->capabilities_ |= ZAN_INVAR_CAP_PEEK_RAIL | ZAN_INVAR_CAP_PEEK_HEADER;
       if (RemoteHostWin::Get().lazy_boost_css()) loader->capabilities_ |= ZAN_INVAR_CAP_LAZY_BOOST_CSS;

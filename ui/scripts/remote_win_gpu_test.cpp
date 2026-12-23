@@ -47,6 +47,7 @@
 #include "iv_wire.h"
 #include "remote_ops.h"
 #include "zan_gpu_win_api.h"
+#include "zan_remote_ax_tree.h"
 #include "zan_remote_win_api.h"
 #include "zan_remote_win_policy.h"
 
@@ -884,6 +885,21 @@ int run_v2_report_probe(const char* remote_dll_utf8, const char* gpu_dll_utf8) {
   return 0;
 }
 
+struct LiveAxCapture {
+  int calls = 0;
+  int last_sid = 0;
+  zan::RemoteAxTree tree;
+};
+
+static void on_set_ax_tree(void* ctx, int sid, const uint8_t* bytes, size_t len) {
+  auto* cap = static_cast<LiveAxCapture*>(ctx);
+  if (!cap || !bytes || len == 0) return;
+  if (cap->tree.ApplyWireUpdate(std::string_view(reinterpret_cast<const char*>(bytes), len))) {
+    cap->calls++;
+    cap->last_sid = sid;
+  }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -965,6 +981,7 @@ int main(int argc, char** argv) {
   const ZanGpuApi* gpu_test_api = gpu_test_v1_fn();
   CHECK(remote != nullptr && remote->struct_size == sizeof(ZanRemoteWinApi));
   CHECK(remote->report != nullptr && remote->capabilities != nullptr &&
+        remote->input_ax_action != nullptr &&
         (remote->capabilities() & ZAN_INVAR_CAP_COLLAPSED_ICON_RAIL) != 0u);
   CHECK(gpu_api != nullptr && gpu_api->create != nullptr && gpu_api->encode != nullptr);
   CHECK(gpu_api2 != nullptr && gpu_api2->struct_size == sizeof(ZanGpuApi2) &&
@@ -977,6 +994,14 @@ int main(int argc, char** argv) {
   const int start_level = remote->start(
       &sink, on_wake, on_packet, kEpoch1, ZAN_REMOTE_SIDEBAR | ZAN_REMOTE_OVERLAY);
   CHECK(start_level == ZAN_REMOTE_WITH_SPLIT_HEADER);
+
+  LiveAxCapture ax_cap = {};
+  ZanRemoteWinInputCallbacks input_cb = {};
+  input_cb.struct_size = sizeof(input_cb);
+  input_cb.abi_version = ZAN_REMOTE_WIN_INPUT_ABI_V1;
+  input_cb.context = &ax_cap;
+  input_cb.set_ax_tree = on_set_ax_tree;
+  CHECK(remote->set_input_callbacks(&input_cb) == 1);
 
   ZanInvarHostVtable vt = {};
   vt.struct_size = sizeof(vt);
@@ -1008,6 +1033,34 @@ int main(int argc, char** argv) {
   CHECK(iv_wire_inspect(pkt1.bytes.data(), pkt1.bytes.size(), &pkt1_inspected) == IV_OK);
   CHECK(pkt1_inspected.abi_version == IV_WIRE_V1);
   CHECK((pkt1_inspected.capabilities & IV_CAP_BACKDROP) == 0u);
+
+  // Verify live zan_remote.dll emits a parseable UIA accessibility tree via set_ax_tree
+  // containing the Sidebar landmark and invocable controls, and accepts input_ax_action.
+  CHECK(ax_cap.calls >= 1 && ax_cap.last_sid == sid && !ax_cap.tree.empty());
+  bool saw_sidebar_nav = false;
+  bool saw_address_bar = false;
+  bool saw_create_new = false;
+  int32_t invocable_widget = 0;
+  std::vector<int32_t> ax_stack = ax_cap.tree.ShownChildren(0);
+  while (!ax_stack.empty()) {
+    const int32_t nid = ax_stack.back();
+    ax_stack.pop_back();
+    if (const auto* n = ax_cap.tree.Find(nid)) {
+      if (n->label == "Sidebar" && (n->role == "Navigation" || n->role == "Group")) {
+        const auto rb = ax_cap.tree.ResolveBounds(nid);
+        if (!rb.offscreen && rb.w > 0.0 && rb.h > 0.0) saw_sidebar_nav = true;
+      }
+      if (n->label == "Address Bar") saw_address_bar = true;
+      if (n->label == "Create New" && n->role == "Button") saw_create_new = true;
+      if (invocable_widget == 0 && n->widget != 0 && n->HasAction('a')) invocable_widget = n->widget;
+      for (int32_t child : ax_cap.tree.ShownChildren(nid)) ax_stack.push_back(child);
+    }
+  }
+  CHECK(saw_sidebar_nav);
+  CHECK(saw_address_bar);
+  CHECK(saw_create_new);
+  CHECK(invocable_widget != 0);
+  CHECK(remote->set_input_callbacks(nullptr) == 1);
   CHECK(pkt1_inspected.backdrop == 0u);
 
   CHECK(gpu_api->encode(gpu1, to_gpu_lease(pkt1.lease), wt1.ctx, wt1.target,
@@ -1090,6 +1143,13 @@ int main(int argc, char** argv) {
   CHECK(gpu_api->retire(gpu1, to_gpu_lease(pkt2.lease)));
   remote->retire(pkt2.lease, 0);
   CHECK(refs_of(wt1.target) == wt1.target_base);
+
+  // Dispatch a real accessibility activate action into live zan_remote.dll after frame2
+  // so frame2's incremental-damage baseline stays untouched.
+  const std::string ax_act =
+      zan::RemoteAxTree::FormatActionJson(sid, invocable_widget, "activate");
+  CHECK(!ax_act.empty());
+  remote->input_ax_action(sid, ax_act.data(), ax_act.size());
 
   // ---- 4. Invalid inputs / single-field lease tampering on a FRESH unconsumed packet ----
   remote->snapshot(sid, kSnapshot3, static_cast<uint32_t>(strlen(kSnapshot3)));

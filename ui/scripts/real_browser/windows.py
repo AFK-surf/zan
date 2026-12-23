@@ -97,6 +97,9 @@ def _wrap_hwnd(h):
         return None
 
 
+REMOTE_SURFACE_CLASS = "ZanRemoteInputViewWin"
+
+
 class DesktopInput:
     def __init__(self, pid):
         self.pid = pid
@@ -104,34 +107,74 @@ class DesktopInput:
         self._user32 = windll.user32
         self._last_click = None
 
-    def roots(self):
-        handles = []
-
-        def collect(hwnd, _):
-            try:
-                if (win32gui.IsWindowVisible(hwnd)
-                        and win32process.GetWindowThreadProcessId(hwnd)[1] == self.pid):
-                    if win32gui.GetClassName(hwnd) == "mbui":
-                        handles.append(hwnd)
-            except Exception as error:
-                if not _is_invalid_window_handle(error):
-                    raise
+    def _root_entries(self):
+        local_entries = []
+        top_windows = []
 
         def top(hwnd, _):
             try:
                 if (win32gui.IsWindowVisible(hwnd)
                         and win32process.GetWindowThreadProcessId(hwnd)[1] == self.pid):
-                    collect(hwnd, None)
-                    win32gui.EnumChildWindows(hwnd, collect, None)
+                    top_windows.append(hwnd)
             except Exception as error:
                 if not _is_invalid_window_handle(error):
                     raise
+
         win32gui.EnumWindows(top, None)
-        return [root for root in map(_wrap_hwnd, handles) if root is not None]
+        for top_hwnd in top_windows:
+            handles = []
+
+            def collect(hwnd, _):
+                try:
+                    if (win32gui.IsWindowVisible(hwnd)
+                            and win32process.GetWindowThreadProcessId(hwnd)[1] == self.pid):
+                        if win32gui.GetClassName(hwnd) == "mbui":
+                            handles.append(hwnd)
+                except Exception as error:
+                    if not _is_invalid_window_handle(error):
+                        raise
+
+            try:
+                collect(top_hwnd, None)
+                win32gui.EnumChildWindows(top_hwnd, collect, None)
+            except Exception as error:
+                if not _is_invalid_window_handle(error):
+                    raise
+            for handle in handles:
+                root = _wrap_hwnd(handle)
+                if root is not None:
+                    local_entries.append((top_hwnd, root))
+
+        if local_entries:
+            return local_entries
+
+        remote_entries = []
+        for top_hwnd in top_windows:
+            try:
+                if win32gui.GetClassName(top_hwnd) != "Chrome_WidgetWin_1":
+                    continue
+            except Exception as error:
+                if _is_invalid_window_handle(error):
+                    continue
+                raise
+            wrapper = _wrap_hwnd(top_hwnd)
+            if wrapper is None:
+                continue
+            try:
+                surfaces = wrapper.descendants(class_name=REMOTE_SURFACE_CLASS)
+            except (COMError, KeyError, ElementNotFoundError):
+                continue
+            for surface in surfaces:
+                remote_entries.append((top_hwnd, surface))
+        return remote_entries
+
+    def roots(self):
+        return [root for _, root in self._root_entries()]
 
     def foreground_roots(self, window):
-        return [root for root in self.roots()
-                if window and (window == root.handle or win32gui.IsChild(window, root.handle))]
+        if not window:
+            return []
+        return [root for top_hwnd, root in self._root_entries() if top_hwnd == window]
 
     def focus(self):
         fg = win32gui.GetForegroundWindow()

@@ -273,7 +273,9 @@ jobs:
         run: |
           node scripts/release/sign-win.mjs --verify "dist/win32-x64/Zan-Setup-${ZAN_VERSION}-win32-x64.exe" \
             "C:/Program Files/Zan" "C:/Program Files/Zan/Application/chrome.exe" \
-            "C:/Program Files/Zan/Application/zan_invar_shell.dll"
+            "C:/Program Files/Zan/Application/zan_invar_shell.dll" \
+            "C:/Program Files/Zan/Application/zan_remote.dll" \
+            "C:/Program Files/Zan/Application/zan_invar_gpu.dll"
 
       - name: Prepare browser
         timeout-minutes: 3
@@ -346,6 +348,12 @@ jobs:
         timeout-minutes: 2
         shell: bash
         run: python ui/scripts/real_browser/profiles.py --suite layout "$CANDIDATE_FLAG" "$CANDIDATE"
+
+      - name: Run layout (legacy fallback)
+        if: success() && inputs.version != '' && runner.os == 'Windows'
+        timeout-minutes: 2
+        shell: bash
+        run: python ui/scripts/real_browser/profiles.py --suite layout --win-remote-mode disable "$CANDIDATE_FLAG" "$CANDIDATE"
 
       - name: Summarize Windows browser crashes
         if: failure() && runner.os == 'Windows'

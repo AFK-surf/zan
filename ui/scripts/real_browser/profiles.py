@@ -32,6 +32,7 @@ from tabs import check_tabs, choose
 TRACE = ActionTrace()
 
 _last_launch_closed_at = None
+_WIN_REMOTE_MODE = "default"
 
 NAME = "BrowserProfile"
 RENAMED = "RenamedProfile"
@@ -552,6 +553,10 @@ def launch(exe, profile, lib, extension=None, *, search_base=None, profile_id=No
             "--window-size=1000,640"]
     if sys.platform == "win32":
         args.extend(["--use-angle=d3d11-warp", "--ignore-gpu-blocklist"])
+        if _WIN_REMOTE_MODE == "enable":
+            args.append("--zan-win-remote-gpu")
+        elif _WIN_REMOTE_MODE == "disable":
+            args.append("--disable-zan-win-remote-gpu")
     else:
         args.append("--use-mock-keychain")
     if extension:
@@ -1251,7 +1256,12 @@ def main():
     parser.add_argument("--trace-ui", type=Path,
                         help="Action-trace UI library for the final phase of --suite ci.")
     parser.add_argument("--manifest", type=Path, default=Path("engine-manifest.json"))
+    parser.add_argument("--win-remote-mode", choices=("default", "enable", "disable"),
+                        default="default",
+                        help="Windows remote GPU UI switch mode (default passes no remote switch).")
     args = parser.parse_args()
+    global _WIN_REMOTE_MODE
+    _WIN_REMOTE_MODE = args.win_remote_mode
     manifest = json.loads(args.manifest.read_text())
     version = manifest["engineVersion"]
     if tuple(map(int, version.split("-")[0].split("."))) < (0, 4, 5):
