@@ -602,7 +602,7 @@ std::optional<int> ZanShellView::ResizeSidebarToWidth(int width) {
   if (!set_user_width_ || !state_controller_ || !parent() || parent()->width() <= 0) {
     return std::nullopt;
   }
-  const int target = std::clamp(width, tabs::kVerticalTabStripUncollapsedMinWidth,
+  const int target = std::clamp(width, zan::kZanSidebarUncollapsedMinWidthDip,
                                 tabs::kVerticalTabStripUncollapsedMaxWidth);
   ZanInvarLoader::Get()->MarkAction(4);
   set_user_width_.Run(target);
