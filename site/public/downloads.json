@@ -1,12 +1,12 @@
 {
-  "version": "0.5.19",
+  "version": "0.5.22",
   "macos": {
-    "url": "/r/releases/0.5.19/Zan-0.5.19-darwin-arm64.dmg",
+    "url": "/r/releases/0.5.22/Zan-0.5.22-darwin-arm64.dmg",
     "label": "Apple Silicon, DMG"
   },
   "windows": {
-    "url": "/r/releases/0.5.19/Zan-Setup-0.5.19-win32-x64.exe",
+    "url": "/r/releases/0.5.22/Zan-Setup-0.5.22-win32-x64.exe",
     "label": "x64, Installer"
   },
-  "checksums": "/r/releases/0.5.19/SHA256SUMS.txt"
+  "checksums": "/r/releases/0.5.22/SHA256SUMS.txt"
 }
