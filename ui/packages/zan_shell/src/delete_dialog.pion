@@ -107,69 +107,91 @@ fn zan_delete_ask_drop(store : SidebarStore) -> Unit {
   zan_delete_ask_put(store.snapshot.untracked().window_id, None)
 }
 
-/// Whether the overlay, as it is open, is the dialog's to show in.
-fn zan_delete_intent_on(intent : String) -> Bool {
-  intent == ZAN_SPACE_DELETE_INTENT || intent == ZAN_FOLDER_DELETE_INTENT || intent == "command"
+/// Whether an overlay opened as `intent` in scope `sc`, naming `named`, is opened for the ask about `what`: as the
+/// dialog's intent for a Space or for a folder, whichever `what` is, naming none or that one (a host's own ask names
+/// what it asks about); or, by a host that does not know that intent, as the Command Bar with no words of its own.
+fn zan_delete_opened_for(what : ZanDeleteAsk, intent : String, sc : String, named : String) -> Bool {
+  let (own, id) = match what {
+    ZanDeleteAsk::Space(sid) => (ZAN_SPACE_DELETE_INTENT, sid)
+    ZanDeleteAsk::Folder(fid) => (ZAN_FOLDER_DELETE_INTENT, fid)
+  }
+  if intent == own { named == "" || named == id } else { intent == "command" && sc == "all" && named == "" }
+}
+
+/// Whether this window's overlay, as it is, is open for its ask about `what`. What shows the dialog and what drops
+/// its ask both go by this.
+fn zan_delete_for(store : SidebarStore, what : ZanDeleteAsk) -> Bool {
+  // (the seq read too: what an opening names is told with it, and it alone changes with every opening)
+  let _ = store.overlay_seq.get()
+  store.overlay_open.get() &&
+    zan_delete_opened_for(what, store.overlay_intent.get(), store.overlay_scope.get(), store.overlay_initial_query.v)
 }
 
 /// Whether this window's overlay is showing the dialog (so its Command Bar is not).
 fn zan_delete_on(store : SidebarStore) -> Bool {
-  store.overlay_open.get() && zan_delete_intent_on(store.overlay_intent.get()) && zan_delete_asked(store) is Some(_)
+  match zan_delete_asked(store) {
+    Some(what) => zan_delete_for(store, what)
+    None => false
+  }
 }
 
 /// The dialog in the overlay `root`: there while the overlay is open for it on what this window asked about, that
 /// still there to delete. Cancel, Escape and a press outside close the overlay with nothing sent; Delete sends
-/// `deleteSpace` or `deleteFolder`, once. An ask goes with the overlay it was shown in: closed, or opened anew for
-/// something else, and with the window, as its overlay is taken down. What it asks about gone under it (or the last
-/// Space left), it closes that overlay, which has nothing else to show. A host that opens the overlay for the dialog
-/// itself names the Space or the folder (`initialQuery`: the redo of a deletion).
+/// `deleteSpace` or `deleteFolder`, once. An ask waits for the overlay opened next: opened for it, it is shown there;
+/// opened for something else (Tab Search, the address bar, the Command Bar with words, another deletion), it is
+/// dropped, asked nowhere. One opened for something else that was already up when it was asked (the Boost editor,
+/// which stays while the sidebar is used) is not the overlay opened next: the ask waits under it. Shown, an ask goes
+/// with its overlay: closed, or opened anew, and with the window, as its overlay is taken down. What it asks about gone
+/// under it (or the last Space left), it closes that overlay, which has nothing else to show. A host that opens the
+/// overlay for the dialog itself names the Space or the folder (`initialQuery`: the redo of a deletion), whatever this
+/// window was left asking; an overlay opened for the dialog with nothing to show in it is closed.
 fn build_zan_delete_dialog(root : view::View, store : SidebarStore, dark_by : () -> Bool) -> Unit {
   let shown_seq : signals::Ref[Option[Int]] = ui::ref_new(None)
-  let host_seq : signals::Ref[Int] = ui::ref_new(-1)
+  // (the opening already dealt with: seen with nothing asked, or the one an ask was shown in)
+  let seen_seq : signals::Ref[Int] = ui::ref_new(-1)
   let close = fn() -> Unit { (store.invoke)("overlayClose", "{}") }
   root.reacts(
     fn() {
       let what = zan_delete_asked(store)
-      let there = match what {
-        Some(w) => zan_delete_named(store, w) is Some(_)
-        None => false
+      let (for_it, there) = match what {
+        Some(w) => (zan_delete_for(store, w), zan_delete_named(store, w) is Some(_))
+        None => (false, false)
       }
-      (store.overlay_open.get(), store.overlay_seq.get(), store.overlay_intent.get(), what, there)
+      (store.overlay_open.get(), store.overlay_seq.get(), store.overlay_intent.get(), what, for_it, there)
     },
-    fn(now : (Bool, Int, String, Option[ZanDeleteAsk], Bool)) -> Unit {
-      let (open, seq, intent, what, there) = now
+    fn(now : (Bool, Int, String, Option[ZanDeleteAsk], Bool, Bool)) -> Unit {
+      let (open, seq, intent, what, for_it, there) = now
       if what is None {
         shown_seq.v = None
-        // The host's own ask (the redo of a deletion): its overlay opened for the dialog on the Space or the folder it
-        // names, once for that opening.
-        let named = store.overlay_initial_query.v
-        let by_host : Option[ZanDeleteAsk] = if named == "" {
-          None
-        } else if intent == ZAN_SPACE_DELETE_INTENT {
-          Some(ZanDeleteAsk::Space(named))
-        } else if intent == ZAN_FOLDER_DELETE_INTENT {
-          Some(ZanDeleteAsk::Folder(named))
-        } else {
-          None
-        }
-        if open && host_seq.v != seq && by_host is Some(asked) {
-          host_seq.v = seq
-          if signals::untracked(fn() { zan_delete_named(store, asked) is Some(_) }) {
-            zan_delete_ask_put(store.snapshot.untracked().window_id, Some(asked))
-          } else {
-            close()
+        if open && seen_seq.v != seq {
+          seen_seq.v = seq
+          // Opened for the dialog with nothing of this window's asked: the host's own ask (the redo of a deletion), on
+          // the Space or the folder it names. Naming none, or one that is gone, it has nothing to show.
+          if intent == ZAN_SPACE_DELETE_INTENT || intent == ZAN_FOLDER_DELETE_INTENT {
+            let named = store.overlay_initial_query.v
+            let asked = if intent == ZAN_SPACE_DELETE_INTENT { ZanDeleteAsk::Space(named) } else { ZanDeleteAsk::Folder(named) }
+            if named != "" && signals::untracked(fn() { zan_delete_named(store, asked) is Some(_) }) {
+              zan_delete_ask_put(store.snapshot.untracked().window_id, Some(asked))
+            } else {
+              close()
+            }
           }
         }
         return
       }
-      let for_it = open && zan_delete_intent_on(intent)
       match shown_seq.v {
-        // (waiting: shown in the overlay that opens for it)
-        None => if for_it && there {
-          shown_seq.v = Some(seq)
-        } else if for_it {
+        // (waiting: shown in an overlay that is for it; dropped by one opened for something else, unless that one was
+        // already up when it was asked)
+        None => if for_it {
+          seen_seq.v = seq
+          if there {
+            shown_seq.v = Some(seq)
+          } else {
+            zan_delete_ask_drop(store)
+            close()
+          }
+        } else if open && seen_seq.v != seq {
           zan_delete_ask_drop(store)
-          close()
         }
         // (shown: it goes as its overlay closes or turns to something else, or with what it asks about)
         Some(s) => if !for_it || seq != s || !there {

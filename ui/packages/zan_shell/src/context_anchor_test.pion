@@ -71,6 +71,23 @@ test "Folder and tab menus follow the target and restore focus on Escape" {
       }
       (reds, others)
     }
+    // (the lines drawn between a row and the one above it inside the menu's card: the menu's divider, 1pt in its ink,
+    // inset as far on both sides and as far from both rows)
+    let rules_above = fn(row : String, above : String, dark : Bool) -> Int {
+      let (cx, _, cw, _) = t.get(view::Role::Region, label="Sidebar Context Menu").rect
+      let (_, ry, _, _) = t.get(view::Role::Button, label=row).rect
+      let (_, ay, _, ah) = t.get(view::Role::Button, label=above).rect
+      let inset = CTX_CARD_PAD + CTX_ROW_PAD_X
+      let mut rules = 0
+      for d in t.drawn() {
+        if d.h == 1.0 && d.ground == zan_menu_divider(dark) && d.y >= ay + ah && d.y + d.h <= ry && d.x >= cx && d.x + d.w <= cx + cw {
+          rules += 1
+          debug_assert((d.x - cx - inset).abs() < 0.01 && (d.w - (cw - 2.0 * inset)).abs() < 0.01, "the divider above " + row + " inset alike on both sides: \{d.x} \{d.w} in \{cx} \{cw}")
+          debug_assert((d.y - ay - ah - CTX_DIVIDER_SPACE - CTX_ROW_GAP).abs() < 0.01 && (ry - d.y - d.h - CTX_DIVIDER_SPACE - CTX_ROW_GAP).abs() < 0.01, "the divider above " + row + " as far from both rows: \{d.y} between \{ay + ah} and \{ry}")
+        }
+      }
+      rules
+    }
     let own_group = 2.0 * CTX_ROW_GAP + 2.0 * CTX_DIVIDER_SPACE + 1.0
     let rows_gap = gap_above("Add Tab to Reading", "New Subfolder in Reading")
     let remove_gap = gap_above("Remove Reading", "Add Tab to Reading")
@@ -83,6 +100,7 @@ test "Folder and tab menus follow the target and restore focus on Escape" {
       debug_assert(reds >= 1 && others == 0, "Remove Folder in the danger ink (dark \{dark}): \{reds}, \{others}")
       let (reds, others) = words_in("New Subfolder", dark)
       debug_assert(reds == 0 && others >= 1, "New Subfolder keeps the menu's ink (dark \{dark}): \{reds}, \{others}")
+      debug_assert(rules_above("Remove Reading", "Add Tab to Reading", dark) == 1 && rules_above("Add Tab to Reading", "New Subfolder in Reading", dark) == 0, "one divider, above Remove Folder alone (dark \{dark})")
       debug_assert(t.contrast_faults().length() == 0, "folder menu contrast (dark \{dark}): " + t.contrast_faults().join("; "))
     }
     lg::set_dark(Some(false))
@@ -96,6 +114,7 @@ test "Folder and tab menus follow the target and restore focus on Escape" {
       t.draw()
       let (reds, others) = words_in("Unpack Folder", dark)
       debug_assert(reds >= 1 && others == 0, "Unpack Folder in the danger ink (dark \{dark}): \{reds}, \{others}")
+      debug_assert(rules_above("Unpack Reading", "Add Tab to Reading", dark) == 1, "one divider above Unpack Folder (dark \{dark})")
       debug_assert(t.contrast_faults().length() == 0, "empty folder menu contrast (dark \{dark}): " + t.contrast_faults().join("; "))
     }
     lg::set_dark(Some(false))
