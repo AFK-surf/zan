@@ -67,6 +67,7 @@ export function parseEnsureArgs(
     nonblock: false,
     uploadR2: false,
     updateMainPointer: false,
+    allowArgsChange: false,
     gnProfile: "default",
     jobs: "",
     resultOut: "",
@@ -93,6 +94,7 @@ export function parseEnsureArgs(
     else if (a === "--nonblock") flags.nonblock = true;
     else if (a === "--upload-r2") flags.uploadR2 = true;
     else if (a === "--update-main-pointer") flags.updateMainPointer = true;
+    else if (a === "--allow-args-change") flags.allowArgsChange = true;
     else if (a === "--dry-run") flags.dryRun = true;
     else if (valueFlags.has(a)) {
       if (i + 1 >= argv.length) throw new Error(`${a} requires a value`);
@@ -146,6 +148,7 @@ export function parseEnsureArgs(
     nonblock: flags.nonblock,
     uploadR2: flags.uploadR2 || flags.updateMainPointer,
     updateMainPointer: flags.updateMainPointer,
+    allowArgsChange: flags.allowArgsChange,
     gnProfile: flags.gnProfile,
     jobs: flags.jobs ? Number(flags.jobs) : null,
     resultOut: flags.resultOut ? path.resolve(expandHome(flags.resultOut, homeDir)) : "",
@@ -510,6 +513,7 @@ export function buildLockedReenterArgs(opts, engineKey, resultOutPath, zanCommit
     ...(opts.jobs ? ["--jobs", String(opts.jobs)] : []),
     ...(opts.uploadR2 ? ["--upload-r2"] : []),
     ...(opts.updateMainPointer ? ["--update-main-pointer"] : []),
+    ...(opts.allowArgsChange ? ["--allow-args-change"] : []),
     "--result-out",
     resultOutPath,
   ];
@@ -559,6 +563,7 @@ export async function ensureMacHost(
       nonblock: opts.nonblock,
       uploadR2: opts.uploadR2,
       updateMainPointer: opts.updateMainPointer,
+      allowArgsChange: Boolean(opts.allowArgsChange),
       maxLocalHosts: opts.maxLocalHosts,
     };
     log(JSON.stringify(plan, null, 2));
@@ -676,6 +681,7 @@ export async function ensureMacHost(
       buildOutDir,
       "--manifest-out",
       manifestOutPath,
+      ...(opts.allowArgsChange ? ["--allow-args-change"] : []),
       ...(opts.jobs ? ["--jobs", String(opts.jobs)] : []),
     ];
     run(process.execPath, buildArgs, { stdio: "inherit", env });

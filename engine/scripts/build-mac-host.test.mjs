@@ -755,3 +755,55 @@ test("build-mac-host --upload-symbols parses, forwards through lock re-entry, va
   assert.ok(failLogs.some((l) => l.includes("WARNING: sentry-cli debug-files upload failed") && l.includes("***")));
   assert.equal(failLogs.some((l) => l.includes(secretTok)), false, "token must never appear in logs");
 });
+
+test("build-mac-host --allow-args-change defaults false and forwards --force to gen-args.mjs when set", (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "zan-mac-allow-args-"));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+
+  const defaultOpts = parseBuildArgs(["--dry-run"], { repoDir, env: {}, homeDir: tmp, cpuCount: 4, existsSync: () => false });
+  assert.equal(defaultOpts.allowArgsChange, false);
+  assert.equal(buildLockedReenterArgs(defaultOpts).includes("--allow-args-change"), false);
+  const dryDefault = runMacHostBuild(defaultOpts, { run: () => { throw new Error("dry-run must not run"); }, log: () => {}, env: {} });
+  assert.equal(dryDefault.plan.allowArgsChange, false);
+  assert.ok(dryDefault.plan.steps.includes("gen-args.mjs mac --profile default"));
+
+  const forceOpts = parseBuildArgs(["--allow-args-change", "--dry-run"], { repoDir, env: {}, homeDir: tmp, cpuCount: 4, existsSync: () => false });
+  assert.equal(forceOpts.allowArgsChange, true);
+  assert.ok(buildLockedReenterArgs(forceOpts).includes("--allow-args-change"));
+  const dryForce = runMacHostBuild(forceOpts, { run: () => { throw new Error("dry-run must not run"); }, log: () => {}, env: {} });
+  assert.equal(dryForce.plan.allowArgsChange, true);
+  assert.ok(dryForce.plan.steps.includes("gen-args.mjs mac --profile default --force"));
+
+  // Verify live compile invocation omits --force by default and passes --force with --allow-args-change.
+  for (const allowArgsChange of [false, true]) {
+    const chromiumSrc = path.join(tmp, `chromium-${allowArgsChange ? "force" : "default"}`, "src");
+    fs.mkdirSync(chromiumSrc, { recursive: true });
+    const genArgsCalls = [];
+    const opts = parseBuildArgs(
+      ["--no-lock", "--chromium-src", chromiumSrc, "--out-dir", path.join(tmp, "out"), ...(allowArgsChange ? ["--allow-args-change"] : [])],
+      { repoDir, env: {}, homeDir: tmp, cpuCount: 4, existsSync: () => false },
+    );
+    assert.throws(
+      () =>
+        runMacHostBuild(opts, {
+          run: (cmd, args) => {
+            if (cmd === "git" && args.includes("--porcelain")) return "";
+            if (cmd === "git" && args.includes("rev-parse")) return `${opts.expectedChromiumCommit}\n`;
+            if (cmd === "git" && args.includes("diff")) return "";
+            if (cmd === "git" && args.includes("checkout")) return "";
+            if (cmd === process.execPath && args[0].endsWith("patch-manifest.mjs")) return "";
+            if (cmd === process.execPath && args[0].endsWith("gen-args.mjs")) {
+              genArgsCalls.push(args);
+              throw new Error("STOP_AFTER_GEN_ARGS");
+            }
+            return "";
+          },
+          log: () => {},
+          env: {},
+        }),
+      /STOP_AFTER_GEN_ARGS/,
+    );
+    assert.equal(genArgsCalls.length, 1);
+    assert.equal(genArgsCalls[0].includes("--force"), allowArgsChange);
+  }
+});
