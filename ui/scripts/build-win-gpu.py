@@ -10,8 +10,8 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 CAS_SCHEMA = "zan-win-gpu-cas-2"
 DEFAULT_PROD_OUT = "ui/out/zan_invar_gpu.dll"
 DEFAULT_TEST_OUT = "ui/out/zan_invar_gpu_test.dll"
-PROD_EXPORTS = frozenset({"zan_gpu_v1", "zan_gpu_device_lost"})
-TEST_EXPORTS = frozenset({"zan_gpu_v1", "zan_gpu_device_lost", "zan_gpu_test_fault"})
+PROD_EXPORTS = frozenset({"zan_gpu_v1", "zan_gpu_v2", "zan_gpu_device_lost"})
+TEST_EXPORTS = frozenset({"zan_gpu_v1", "zan_gpu_v2", "zan_gpu_device_lost", "zan_gpu_test_fault"})
 _EXPORT_HEADER_RE = re.compile(r"^\s*ordinal\s+hint\s+RVA\s+name\b", re.IGNORECASE)
 _EXPORT_ROW_RE = re.compile(r"^\s*\d+\s+[0-9A-Fa-f]+\s+[0-9A-Fa-f]+\s+([^\s(=]+)")
 

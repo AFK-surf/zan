@@ -308,6 +308,23 @@ def _run_lane_a(
         if rc != 0:
             return rc
 
+        remote_ops_obj_rel = os.path.join("ui", "out", "remote_win_gpu_remote_ops.o")
+        remote_ops_cmd = [
+            cc,
+            "-O2",
+            "-c",
+            "-Iui/deps/invar/packages/host/wire",
+            "-Iui/deps/invar/packages/host/remote",
+            "-Iui/deps/invar/packages/host_remote/native",
+            "ui/deps/invar/packages/host_remote/native/remote_ops.c",
+            "-o",
+            remote_ops_obj_rel,
+        ]
+        rc, out = _timed_step(timings, "remote_ops.c", remote_ops_cmd, env=clean_env, cwd=cwd)
+        chunks.append(out)
+        if rc != 0:
+            return rc
+
         cxx = base_env.get("CXX") or cc
         remote_test_cmd = [
             cxx,
@@ -320,8 +337,11 @@ def _run_lane_a(
             "-Iengine/overlay/chrome/browser/ui/zan",
             "-Iui/native",
             "-Iui/deps/invar/packages/host/wire",
+            "-Iui/deps/invar/packages/host/remote",
+            "-Iui/deps/invar/packages/host_remote/native",
             "ui/scripts/remote_win_gpu_test.cpp",
             iv_wire_obj_rel,
+            remote_ops_obj_rel,
             "-ld3d11",
             "-ldxgi",
             "-lole32",

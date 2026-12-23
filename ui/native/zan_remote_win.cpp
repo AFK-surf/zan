@@ -79,13 +79,31 @@ int win_packet(void* ctx, const iv_gpu_lease* l, const uint8_t* data, size_t siz
 }
 
 int win_start(void* ctx, void (*wake)(void*), ZanRemoteWinPacket send, uint64_t epoch, uint32_t kinds) {
+  const bool reports = (kinds & ZAN_REMOTE_DEVICE_REPORTS) != 0;
   kinds &= ~ZAN_REMOTE_DEVICE_REPORTS;
   if (!kinds || !send) return 0;
-  iv_remote_sink sink = {sizeof(sink), IV_WIRE_V1, ctx, wake, win_packet, nullptr, 0, 0, 0};
+  iv_remote_sink sink = {
+      sizeof(sink),
+      reports ? static_cast<uint32_t>(IV_WIRE_V2) : static_cast<uint32_t>(IV_WIRE_V1),
+      ctx,
+      wake,
+      win_packet,
+      nullptr,
+      reports ? static_cast<uint32_t>(IV_CAP_SHADER | IV_CAP_LAYER) : 0u,
+      0,
+      0,
+  };
   if (iv_remote_configure(&sink, epoch) != IV_OK) return 0;
   g_submit = send;
   g_allowed = kinds;
-  return zan_invar_init(ZAN_INVAR_ABI_VERSION) > 0 ? ZAN_REMOTE_WITH_SPLIT_HEADER : 0;
+  if (zan_invar_init(ZAN_INVAR_ABI_VERSION) <= 0) return 0;
+  return reports ? ZAN_REMOTE_WITH_REPORTS : ZAN_REMOTE_WITH_SPLIT_HEADER;
+}
+
+void win_report(const uint8_t* bytes, size_t length) {
+  if (bytes && length && length <= IV_REPORT_MAX) {
+    iv_remote_ops_report(bytes, length);
+  }
 }
 
 int permits(const char* kind, uint32_t len) {
@@ -302,7 +320,7 @@ __declspec(dllexport) const ZanRemoteWinApi* zan_remote_v1(void) {
        zan_diag_action_v1, zan_diag_heartbeat_v2, zan_diag_child_v1},
       iv_remote_input_pointer, iv_remote_input_wheel, iv_remote_input_focus,
       iv_remote_input_key, iv_remote_input_text_utf16, iv_remote_hit_test,
-      win_set_input_callbacks, iv_remote_input_capture_lost,
+      win_set_input_callbacks, iv_remote_input_capture_lost, win_report,
   };
   return &api;
 }

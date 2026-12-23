@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cstddef>
 #include <cstring>
 #include <map>
 #include <memory>
@@ -176,8 +177,16 @@ class RemoteHostWin final : public gpu::mojom::ZanFrameClient,
     }
     auto get = reinterpret_cast<zan_remote_win_v1_fn>(::GetProcAddress(mod, "zan_remote_v1"));
     const ZanRemoteWinApi* api = get ? get() : nullptr;
-    if (!api || api->struct_size < sizeof(ZanRemoteWinApi) || !api->start ||
-        api->start(this, Wake, Packet, policy_.epoch(), kWinRemoteSurfaces) <= 0) {
+    const bool has_report_slot =
+        api && api->struct_size >= offsetof(ZanRemoteWinApi, report) + sizeof(api->report) &&
+        api->report != nullptr;
+    const uint32_t start_kinds =
+        kWinRemoteSurfaces | (has_report_slot ? ZAN_REMOTE_DEVICE_REPORTS : 0u);
+    const int level =
+        (api && api->struct_size >= offsetof(ZanRemoteWinApi, report) && api->start)
+            ? api->start(this, Wake, Packet, policy_.epoch(), start_kinds)
+            : 0;
+    if (level <= 0) {
       policy_.TripPermanentFailure(WinRemoteFallbackReason::kPermanentHostFailure);
       return nullptr;
     }
@@ -188,10 +197,12 @@ class RemoteHostWin final : public gpu::mojom::ZanFrameClient,
     if (api->set_input_callbacks) api->set_input_callbacks(&kInputCallbacks);
     ZanInvarLoader::Get()->BindDiagnostics(api->diagnostics);
     receipts_ = lazy_boost_css_ = omnibox_delta_ = split_header_ = true;
+    reports_ = level >= ZAN_REMOTE_WITH_REPORTS && has_report_slot;
     cc::SetZanFrameObserver(&RemoteHostWin::Submitted);
     api_ = api;
     replies_.set_disconnect_handler(base::BindRepeating(&RemoteHostWin::Lost, base::Unretained(this)));
     LOG(INFO) << "[zan-remote-win] started: epoch=" << policy_.epoch()
+              << " reports=" << reports_
               << " luid=" << gpu_state.luid.high << ":" << gpu_state.luid.low;
     return api;
   }
@@ -788,12 +799,51 @@ class RemoteHostWin final : public gpu::mojom::ZanFrameClient,
     surface->draw_verify = {};
     Resolve(reply, success, settling, token);
   }
-  void Done(bool success, bool settling, const std::optional<std::vector<uint8_t>>&) override {
+  void DeliverReport(const std::optional<std::vector<uint8_t>>& report) {
+    if (!reports_ || !report || report->empty()) return;
+    const uint8_t* data = report->data();
+    const size_t total = report->size();
+    constexpr size_t kReportV3Header = 56;
+    constexpr size_t kReportV3Record = 16;
+    size_t offset = 0;
+    while (total - offset >= kReportV3Header) {
+      uint32_t ver = 0;
+      uint32_t count = 0;
+      std::memcpy(&ver, data + offset, sizeof(ver));
+      std::memcpy(&count, data + offset + 4, sizeof(count));
+      if (ver != 3u) break;
+      const uint64_t pkt_len =
+          kReportV3Header + uint64_t{count} * kReportV3Record;
+      if (pkt_len > total - offset) break;
+      api_->report(data + offset, static_cast<size_t>(pkt_len));
+      offset += static_cast<size_t>(pkt_len);
+    }
+    if (offset == 0) {
+      api_->report(data, total);
+    }
+  }
+  void Done(bool success, bool settling, const std::optional<std::vector<uint8_t>>& report) override {
     Reply reply = replies_.current_context();
     replies_.Remove(replies_.current_receiver());
-    if (policy_.is_fallen_back()) return;
+    if (policy_.is_fallen_back() || reply.key.epoch != policy_.epoch()) return;
     auto key = reply.key;
     auto* surface = ForReply(reply);
+    if (reply.action == Action::kDraw && !success) {
+      if (!surface) {
+        DeliverReport(report);
+        return;
+      }
+      auto* buffer = surface->pool.FindInUse(reply.buffer_id, key);
+      if (!buffer) {
+        DeliverReport(report);
+        return;
+      }
+      gpu::SyncToken token = buffer->token;
+      surface->draw_verify = {};
+      Resolve(reply, false, settling, token, report);
+      return;
+    }
+    DeliverReport(report);
     if (!surface) return;
     gpu::SyncToken token;
     if (reply.action != Action::kUnbind) {
@@ -802,11 +852,6 @@ class RemoteHostWin final : public gpu::mojom::ZanFrameClient,
       token = buffer->token;
     }
     if (reply.action == Action::kDraw) {
-      if (!success) {
-        surface->draw_verify = {};
-        Resolve(reply, false, settling, token);
-        return;
-      }
       if (surface->draw_verify.Matches(key, reply.buffer_id)) {
         if (surface->draw_verify.verified) {
           token = surface->draw_verify.token;
@@ -827,7 +872,8 @@ class RemoteHostWin final : public gpu::mojom::ZanFrameClient,
     }
     Resolve(reply, success, settling, token);
   }
-  void Resolve(Reply reply, bool success, bool settling, gpu::SyncToken token) {
+  void Resolve(Reply reply, bool success, bool settling, gpu::SyncToken token,
+               const std::optional<std::vector<uint8_t>>& failed_report = std::nullopt) {
     auto [key, action, buffer_id, retire_on_release] = reply;
     if (policy_.is_fallen_back() || key.epoch != policy_.epoch()) return;
     if (channel_->IsLost()) {
@@ -855,22 +901,30 @@ class RemoteHostWin final : public gpu::mojom::ZanFrameClient,
     } else {
       auto* buffer = s.pool.FindInUse(buffer_id, key);
       if (!buffer) {
+        if (!success) DeliverReport(failed_report);
         if (!s.flow.busy() && !s.unbinding) s.ReleaseShowLock();
         return;
       }
       auto frame = s.flow.Finish(key);
       if (!frame) {
+        if (!success) DeliverReport(failed_report);
         if (!s.flow.busy() && !s.unbinding) s.ReleaseShowLock();
         return;
       }
       buffer->token = token;
       bool keep_show_lock = false;
       if (!success) {
+        const bool device_preserved = failed_report.has_value();
         s.pool.ReleaseBuffer(buffer_id, key, token);
         s.dirty = true;
         api_->retire(key, 1);
+        DeliverReport(failed_report);
         s.ReleaseShowLock();
-        ApplyDecision(policy_.OnDeviceLost(NowMsInt()));
+        if (!device_preserved) {
+          ApplyDecision(policy_.OnDeviceLost(NowMsInt()));
+          return;
+        }
+        Schedule(0);
         return;
       } else if (s.dirty || !s.visible || !s.CanProduceFrame() || !token.verified_flush()) {
         if (!s.parked || !token.verified_flush()) s.dirty = true;
@@ -941,8 +995,9 @@ class RemoteHostWin final : public gpu::mojom::ZanFrameClient,
   std::vector<Lease> skipped_;
   WinRemoteWinPolicy policy_;
   bool connecting_ = false, receipts_ = false, lazy_boost_css_ = false, omnibox_delta_ = false,
-       split_header_ = false, pacing_settling_ = false, in_tick_ = false, wake_pending_ = false,
-       wake_immediate_ = false, retry_pending_ = false, deferred_trip_reset_ = false;
+       split_header_ = false, reports_ = false, pacing_settling_ = false, in_tick_ = false,
+       wake_pending_ = false, wake_immediate_ = false, retry_pending_ = false,
+       deferred_trip_reset_ = false;
   raw_ptr<ui::Compositor> vsync_compositor_ = nullptr;
   base::OneShotTimer timer_;
 };

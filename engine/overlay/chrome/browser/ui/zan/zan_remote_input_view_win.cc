@@ -9,6 +9,7 @@
 #include <windows.h>
 
 #include <climits>
+#include <cstddef>
 #include <utility>
 
 #include "base/functional/bind.h"
@@ -177,7 +178,10 @@ void ZanRemoteInputViewWin::OnMouseExited(const ui::MouseEvent& event) {
 
 void ZanRemoteInputViewWin::OnMouseCaptureLost() {
   pointer_focus_.pressed.reset();
-  if (api_ && api_->struct_size >= sizeof(ZanRemoteWinApi) &&
+  if (api_ &&
+      api_->struct_size >=
+          offsetof(ZanRemoteWinApi, input_capture_lost) +
+              sizeof(api_->input_capture_lost) &&
       api_->input_capture_lost) {
     api_->input_capture_lost(sid_);
     wake_.Run();

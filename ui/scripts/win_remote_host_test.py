@@ -161,6 +161,11 @@ class WinRemoteHostContract(unittest.TestCase):
         self.assertIn("BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)", LOADER_H)
         self.assertIn("win_set_input_callbacks", REMOTE_WIN_DLL_CPP)
         self.assertIn("iv_remote_input_capture_lost", REMOTE_WIN_DLL_CPP)
+        self.assertIn("ZAN_REMOTE_DEVICE_REPORTS", REMOTE_WIN_CC)
+        self.assertIn("ZAN_REMOTE_WITH_REPORTS", REMOTE_WIN_CC)
+        self.assertIn("api_->report(", REMOTE_WIN_CC)
+        self.assertIn("iv_remote_ops_report(", REMOTE_WIN_DLL_CPP)
+        self.assertIn("IV_CAP_SHADER | IV_CAP_LAYER", REMOTE_WIN_DLL_CPP)
 
     def test_view_win_guards_all_hwnd_entries(self):
         for fn in (
@@ -207,6 +212,318 @@ class WinRemoteHostContract(unittest.TestCase):
 
     def test_cpp20_handle_receipt_and_policy_runtime(self):
         compile_and_run(CPP_TEST, "win_remote_host_runtime", include_overlay=True)
+
+    def test_production_done_resolve_encode_failure_contract(self):
+        start = REMOTE_WIN_CC.index("  void DeliverReport(")
+        end = REMOTE_WIN_CC.index("  void Release(uint64_t buffer_id", start)
+        extracted = REMOTE_WIN_CC[start:end].replace(" override {", " {")
+        harness = (
+            r"""
+#include <cassert>
+#include <cstdint>
+#include <cstring>
+#include <functional>
+#include <map>
+#include <memory>
+#include <optional>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace base {
+class RepeatingClosure {};
+template <class T> class RepeatingCallback {};
+template <class T> T* Unretained(T* p) { return p; }
+template <class Fn, class... Args>
+auto BindOnce(Fn, Args...) {
+  return [](auto&&...) {};
+}
+}  // namespace base
+
+namespace gfx {
+struct Size { int w = 10, h = 10; };
+struct Rect {
+  int x = 0, y = 0, w = 10, h = 10;
+  Size size() const { return {w, h}; }
+  Rect() = default;
+  explicit Rect(Size s) : w(s.w), h(s.h) {}
+};
+}  // namespace gfx
+
+namespace gpu {
+struct SyncToken {
+  bool verified = true;
+  bool verified_flush() const { return verified; }
+};
+namespace mojom {
+enum class ZanFrameAction { kDraw, kRelease, kUnbind };
+}
+}  // namespace gpu
+
+namespace viz {
+struct TransferableResource {
+  enum class ResourceSource { kUI };
+  enum class SynchronizationType { kGpuCommandsCompleted };
+  SynchronizationType synchronization_type = SynchronizationType::kGpuCommandsCompleted;
+  static TransferableResource Make(int, ResourceSource, gpu::SyncToken) { return {}; }
+};
+}  // namespace viz
+
+#include "chrome/browser/ui/zan/zan_remote_win_api.h"
+#include "chrome/browser/ui/zan/zan_remote_win_policy.h"
+
+namespace zan {
+namespace {
+
+using Action = gpu::mojom::ZanFrameAction;
+using Lease = ZanRemoteLease;
+
+struct Reply {
+  Lease key = {};
+  Action action = Action::kDraw;
+  uint64_t buffer_id = 0;
+  bool retire_on_release = false;
+};
+
+struct DrawVerify {
+  Lease key = {};
+  uint64_t buffer_id = 0;
+  gpu::SyncToken token = {};
+  bool active = false, verified = false, done = false, success = false, settling = false;
+  bool Matches(Lease k, uint64_t b) const {
+    return active && b == buffer_id && key.epoch == k.epoch && key.serial == k.serial;
+  }
+};
+
+struct FakeBuffer {
+  uint64_t id = 1;
+  int image = 1;
+  gpu::SyncToken token = {true};
+  bool in_use = true;
+};
+
+struct FakePool {
+  FakeBuffer buf;
+  int release_calls = 0;
+  FakeBuffer* FindInUse(uint64_t id, Lease) { return (buf.in_use && buf.id == id) ? &buf : nullptr; }
+  bool ReleaseBuffer(uint64_t id, Lease, gpu::SyncToken) {
+    if (!buf.in_use || buf.id != id) return false;
+    buf.in_use = false;
+    ++release_calls;
+    return true;
+  }
+  void Clear() { buf.in_use = false; }
+};
+
+struct FakeFrame {
+  uint64_t ticket = 0;
+  uint8_t shade = 0;
+};
+
+struct FakeFlow {
+  bool active = false;
+  FakeFrame current;
+  bool busy() const { return active; }
+  std::optional<FakeFrame> Finish(Lease) {
+    if (!active) return std::nullopt;
+    active = false;
+    return current;
+  }
+};
+
+struct FakeWatch {
+  uint64_t ticket() const { return 0; }
+  bool DeferRelease(Lease) { return false; }
+  void Begin(Lease, auto&, int, gpu::SyncToken, uint64_t) {}
+};
+
+struct FakeLayer {
+  void SetBounds(gfx::Rect) {}
+  void SetTransferableResource(viz::TransferableResource, auto, gfx::Size) {}
+  void SchedulePaint(gfx::Rect) {}
+};
+
+struct SurfaceWin {
+  Lease binding = {};
+  uint64_t parked_serial = 0;
+  std::optional<Lease> parked_cancel;
+  FakePool pool;
+  FakeFlow flow;
+  DrawVerify draw_verify;
+  std::unique_ptr<FakeWatch> watch;
+  FakeLayer layer;
+  gfx::Rect frame_target;
+  bool dirty = false, visible = true, parked = false, preparing = false, unbinding = false;
+  int show_lock_releases = 0;
+  bool CanProduceFrame() const { return visible && !parked; }
+  bool NeedsBind() const { return dirty; }
+  void ReleaseShowLock() { ++show_lock_releases; }
+  void ResetWatch() {}
+  void Shade(uint8_t) {}
+};
+
+struct FakeChannel {
+  bool lost = false;
+  bool IsLost() const { return lost; }
+};
+
+struct FakeReplies {
+  Reply ctx;
+  Reply current_context() const { return ctx; }
+  int current_receiver() const { return 1; }
+  void Remove(int) {}
+};
+
+bool ShouldReleaseShowLockOnUnbindDone(bool, bool) { return true; }
+
+static std::vector<std::string> g_events;
+static std::vector<std::vector<uint8_t>> g_reports;
+
+static void HookRetire(ZanRemoteLease k, int canceled) {
+  g_events.push_back(std::string("retire:") + std::to_string(k.serial) + ":" + std::to_string(canceled));
+}
+static void HookReport(const uint8_t* bytes, size_t len) {
+  g_events.push_back("report:" + std::to_string(len));
+  g_reports.emplace_back(bytes, bytes + len);
+}
+static void HookInvalidate(int) { g_events.push_back("invalidate"); }
+
+class RemoteHostWin {
+ public:
+  FakeReplies replies_;
+  WinRemoteWinPolicy policy_;
+  const ZanRemoteWinApi* api_ = nullptr;
+  FakeChannel chan_;
+  FakeChannel* channel_ = &chan_;
+  SurfaceWin surface_;
+  bool reports_ = true;
+  bool pacing_settling_ = false;
+  int64_t now_ms_ = 1000;
+  int schedule_calls_ = 0;
+  int device_lost_decisions_ = 0;
+
+  SurfaceWin* ForReply(Reply r) {
+    return (r.key.epoch == policy_.epoch() && r.key.surface == 1) ? &surface_ : nullptr;
+  }
+  void Lost() { g_events.push_back("lost"); }
+  void StartVerify(Reply, gpu::SyncToken) {}
+  void Send(Action, Lease, FakeBuffer*, int, bool = false) {}
+  void SubmitNext(SurfaceWin&) { g_events.push_back("submit_next"); }
+  void Schedule(int) {
+    ++schedule_calls_;
+    g_events.push_back("schedule");
+  }
+  void SchedulePendingWake(SurfaceWin*) { g_events.push_back("schedule_wake"); }
+  void* FindVisibleCompositor(SurfaceWin*) { return nullptr; }
+  void ScheduleVsync(void*) {}
+  void Release(uint64_t, Lease, int, bool, const gpu::SyncToken&, bool) {}
+  int64_t NowMsInt() { now_ms_ += 100; return now_ms_; }
+  void ApplyDecision(WinRemoteDecision d) {
+    ++device_lost_decisions_;
+    g_events.push_back(std::string("decision:") +
+                       (d.action == WinRemoteAction::kRebuildRemote ? "rebuild" : "fallback"));
+  }
+"""
+            + extracted
+            + r"""
+};
+
+}  // namespace
+}  // namespace zan
+
+int main() {
+  using namespace zan;
+  ZanRemoteWinApi api = {};
+  api.struct_size = sizeof(api);
+  api.retire = HookRetire;
+  api.report = HookReport;
+  api.invalidate = HookInvalidate;
+
+  RemoteHostWin host;
+  host.api_ = &api;
+  WinRemoteEnvConfig env{};
+  env.explicit_enable = true;
+  env.gpu_compositing_available = true;
+  env.dlls_available = true;
+  assert(host.policy_.EvaluateStart(env, {1, 0}).action == WinRemoteAction::kUseRemote);
+  assert(host.policy_.epoch() == 1);
+
+  auto arm_draw = [&](uint64_t epoch, uint64_t serial) {
+    host.surface_.dirty = false;
+    host.surface_.pool.buf.in_use = true;
+    host.surface_.flow.active = true;
+    host.replies_.ctx = {{epoch, 1, serial, 1, 0}, Action::kDraw, 1, false};
+  };
+
+  // 1. Ordinary encode failure with non-empty report:
+  //    MUST deliver retire(IV_CANCELED) FIRST, then report SECOND (no intervening tick),
+  //    and MUST NOT consume OnDeviceLost budget.
+  g_events.clear();
+  g_reports.clear();
+  arm_draw(1, 10);
+  host.Done(false, false, std::vector<uint8_t>{0x52, 0x50, 0x54});
+  assert(g_events == (std::vector<std::string>{"retire:10:1", "report:3", "schedule"}));
+  assert(g_reports.size() == 1 && g_reports[0] == (std::vector<uint8_t>{0x52, 0x50, 0x54}));
+  assert(host.surface_.dirty);
+  assert(host.device_lost_decisions_ == 0);
+  assert(host.policy_.recent_loss_count() == 0);
+  assert(host.policy_.epoch() == 1 && !host.policy_.is_fallen_back());
+
+  // 2. Four consecutive ordinary encode failures (non-empty + empty engaged reports)
+  //    NEVER trigger device loss, restart, or fallback.
+  for (uint64_t s = 11; s <= 14; ++s) {
+    g_events.clear();
+    arm_draw(1, s);
+    std::vector<uint8_t> rep = (s % 2 == 0) ? std::vector<uint8_t>{} : std::vector<uint8_t>{0xAB};
+    host.Done(false, false, rep);
+    if (rep.empty()) {
+      assert(g_events == (std::vector<std::string>{"retire:" + std::to_string(s) + ":1", "schedule"}));
+    } else {
+      assert(g_events == (std::vector<std::string>{"retire:" + std::to_string(s) + ":1", "report:1", "schedule"}));
+    }
+  }
+  assert(host.device_lost_decisions_ == 0 && host.policy_.recent_loss_count() == 0);
+  assert(host.policy_.epoch() == 1 && !host.policy_.is_fallen_back());
+
+  // 3. Stale-epoch Done MUST NOT forward reports or cancel leases.
+  g_events.clear();
+  arm_draw(99, 20);
+  host.Done(true, false, std::vector<uint8_t>{0x99});
+  host.Done(false, false, std::vector<uint8_t>{0x88});
+  assert(g_events.empty());
+
+  // 4. Normal draw success delivers two-phase IV_REPORT_V3 packets in take order BEFORE retire(0).
+  g_events.clear();
+  g_reports.clear();
+  arm_draw(1, 21);
+  auto make_v3_report = [](uint32_t count, uint8_t tag) {
+    std::vector<uint8_t> pkt(56 + static_cast<size_t>(count) * 16, 0);
+    uint32_t ver = 3;
+    std::memcpy(pkt.data(), &ver, 4);
+    std::memcpy(pkt.data() + 4, &count, 4);
+    pkt[16] = tag;
+    return pkt;
+  };
+  auto rep_enc = make_v3_report(0, 0xA1);
+  auto rep_ret = make_v3_report(1, 0xB2);
+  std::vector<uint8_t> combined = rep_enc;
+  combined.insert(combined.end(), rep_ret.begin(), rep_ret.end());
+  host.Done(true, false, combined);
+  assert(g_events.size() >= 3 && g_events[0] == "report:56" &&
+         g_events[1] == "report:72" && g_events[2] == "retire:21:0");
+  assert(g_reports.size() == 2 && g_reports[0] == rep_enc && g_reports[1] == rep_ret);
+
+  // 5. Device loss (std::nullopt) DOES cancel lease without report and calls OnDeviceLost.
+  g_events.clear();
+  arm_draw(1, 22);
+  host.Done(false, false, std::nullopt);
+  assert(g_events == (std::vector<std::string>{"retire:22:1", "decision:rebuild"}));
+  assert(host.device_lost_decisions_ == 1 && host.policy_.epoch() == 2);
+  return 0;
+}
+"""
+        )
+        compile_and_run(harness, "win_remote_host_done_resolve", include_overlay=True)
 
 
 if __name__ == "__main__":

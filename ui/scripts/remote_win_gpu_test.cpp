@@ -45,9 +45,38 @@
 #include <vector>
 
 #include "iv_wire.h"
+#include "remote_ops.h"
 #include "zan_gpu_win_api.h"
 #include "zan_remote_win_api.h"
 #include "zan_remote_win_policy.h"
+
+namespace {
+
+static uint64_t g_ivo_epoch = 1;
+static double g_ivo_now_ms = 100.0;
+static int g_ivo_outside_reset_calls = 0;
+
+double ivo_test_now_ms() { return g_ivo_now_ms; }
+uint64_t ivo_test_epoch() { return g_ivo_epoch; }
+int ivo_test_surface_state(int wid) { return wid == 1 ? IVO_SURFACE_ACTIVE : IVO_SURFACE_NONE; }
+void ivo_test_arm_timer(int, double, uint64_t) {}
+void ivo_test_schedule_any(int) {}
+void ivo_test_schedule_surface(int) {}
+void ivo_test_outside(int kind, int, int) {
+  if (kind == 22) ++g_ivo_outside_reset_calls;
+}
+
+}  // namespace
+
+extern "C" const ivo_host_fns ivo_host = {
+    ivo_test_now_ms,
+    ivo_test_epoch,
+    ivo_test_surface_state,
+    ivo_test_arm_timer,
+    ivo_test_schedule_any,
+    ivo_test_schedule_surface,
+    ivo_test_outside,
+};
 
 namespace {
 
@@ -501,10 +530,225 @@ static const char kSnapshot3[] =
     "{\"id\":4,\"title\":\"Delta Telemetry\",\"url\":\"https://delta.test/\"}"
     "]}";
 
+int run_v2_report_probe(const char* remote_dll_utf8, const char* gpu_dll_utf8) {
+  CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+  HMODULE remote_mod = LoadLibraryW(widen_utf8(remote_dll_utf8).c_str());
+  HMODULE gpu_mod = LoadLibraryW(widen_utf8(gpu_dll_utf8).c_str());
+  CHECK(remote_mod != nullptr && gpu_mod != nullptr);
+  if (!remote_mod || !gpu_mod) return 1;
+
+  auto remote_v1_fn = reinterpret_cast<zan_remote_win_v1_fn>(
+      GetProcAddress(remote_mod, "zan_remote_v1"));
+  auto gpu_v2_fn = reinterpret_cast<zan_gpu_v2_fn>(
+      GetProcAddress(gpu_mod, "zan_gpu_v2"));
+  auto gpu_lost_fn = reinterpret_cast<zan_gpu_device_lost_fn>(
+      GetProcAddress(gpu_mod, "zan_gpu_device_lost"));
+  CHECK(remote_v1_fn != nullptr && gpu_v2_fn != nullptr && gpu_lost_fn != nullptr);
+  if (g_failed) return 1;
+
+  const ZanRemoteWinApi* remote = remote_v1_fn();
+  const ZanGpuApi2* gpu_api2 = gpu_v2_fn();
+  CHECK(remote && remote->struct_size == sizeof(ZanRemoteWinApi) && remote->report);
+  CHECK(gpu_api2 && gpu_api2->struct_size == sizeof(ZanGpuApi2) && gpu_api2->take_report);
+
+  // Start producer with ZAN_REMOTE_DEVICE_REPORTS -> MUST negotiate level 7 (IV_WIRE_V2).
+  RemoteSinkState sink = {};
+  double now_ms = 100.0;
+  constexpr uint64_t kEpochV2 = 1;
+  const int level = remote->start(
+      &sink, on_wake, on_packet, kEpochV2,
+      ZAN_REMOTE_SIDEBAR | ZAN_REMOTE_OVERLAY | ZAN_REMOTE_DEVICE_REPORTS);
+  CHECK(level == ZAN_REMOTE_WITH_REPORTS);
+
+  ZanInvarHostVtable vt = {};
+  vt.struct_size = sizeof(vt);
+  vt.invoke_json = on_invoke_json;
+  vt.set_drag_rects = on_set_drag_rects;
+  const int sid = remote->attach("sidebar", 7, 0, &vt, nullptr);
+  CHECK(sid > 0 && remote->resize(sid, kWidth, kHeight, kScale) == 1);
+
+  WarpTarget wt = {};
+  CHECK(open_warp_target(wt));
+  void* gpu_v2 = gpu_api2->calls.create(wt.dev, wt.ctx, kEpochV2);
+  CHECK(gpu_v2 != nullptr && !gpu_lost_fn(gpu_v2));
+
+  // Real sidebar frame emitted by level-7 producer MUST be IV_WIRE_V2 with SHADER|LAYER.
+  remote->snapshot(sid, kSnapshot1, static_cast<uint32_t>(strlen(kSnapshot1)));
+  CapturedPacket pkt = {};
+  CHECK(tick_for_packet(remote, sink, now_ms, pkt));
+  CHECK(pkt.bytes.size() >= IV_WIRE_V2_HEADER_BYTES);
+  CHECK(rd32(pkt.bytes.data() + 8) == IV_WIRE_V2);
+  CHECK((rd32(pkt.bytes.data() + 12) & (IV_CAP_SHADER | IV_CAP_LAYER)) ==
+        (IV_CAP_SHADER | IV_CAP_LAYER));
+  CHECK(gpu_api2->calls.encode(gpu_v2, to_gpu_lease(pkt.lease), wt.ctx, wt.target,
+                               pkt.bytes.data(), pkt.bytes.size()));
+  uint8_t rep_buf[ZAN_MAX_REPORT] = {};
+  CHECK(gpu_api2->take_report(gpu_v2, rep_buf, sizeof(rep_buf)) == 0);
+  CHECK(gpu_api2->calls.retire(gpu_v2, to_gpu_lease(pkt.lease)));
+  CHECK(gpu_api2->take_report(gpu_v2, rep_buf, sizeof(rep_buf)) == 0);
+  std::vector<uint8_t> px_v2;
+  CHECK(readback_bgra(wt, px_v2));
+  const PixelStats st_v2 = analyze_pixels(px_v2);
+  CHECK(st_v2.non_zero > 1000 && st_v2.distinct_colors >= 8);
+  remote->retire(pkt.lease, 0);
+
+  // Normal-ack round-trip: real Invar `remote_ops.c` producer queue <-> real
+  // `zan_invar_gpu.dll` (`zan_gpu_v2` D3D11) asserting pending ops drain to 0
+  // with 0 stream resets (`stream_gen` unchanged, 0 event-22 outside calls).
+  g_ivo_epoch = kEpochV2;
+  g_ivo_now_ms = 100.0;
+  g_ivo_outside_reset_calls = 0;
+  ivo_configure(IV_WIRE_V2, IV_SHADER_LANG_HLSL, IV_CAP_SHADER | IV_CAP_LAYER,
+                0, IV_GPU_LIVE_BYTES, true);
+  const uint64_t gen_before = ivo_g.stream_gen;
+
+  const char* kTestHlsl =
+      "float4 invar_frag(float2 uv) { return float4(0.0, 1.0, 0.0, 1.0); }";
+  CHECK(ivo_shader_create(1, 10, kTestHlsl, static_cast<int>(strlen(kTestHlsl))) == 1);
+  CHECK(ivo_shader_run(1, 10, 1, 16, 16, nullptr, 0, nullptr, 0, 0) == 1);
+  CHECK(ivo_layer_render_commit(1, 2, 16, 16, 1.0, 1, 0, nullptr) == 1);
+  CHECK(ivo_g.next_op_seq == 3u && ivo_g.unacked_ops.count == 3u && ivo_g.acked_op_seq == 0u);
+
+  auto encode_v2_ops = [&](const ZanLease& lease, uint64_t first_seq,
+                           const iv_op* op_list, uint32_t op_count,
+                           std::vector<uint8_t>& out_pkt) -> bool {
+    iv_frame f = {};
+    f.struct_size = sizeof(f);
+    f.abi_version = IV_WIRE_V2;
+    f.capabilities = IV_CAP_SHADER | IV_CAP_LAYER;
+    f.flags = IV_FULL_FRAME | IV_FULL_RESOURCES;
+    f.epoch = lease.epoch;
+    f.generation = lease.generation;
+    f.serial = lease.serial;
+    f.surface = lease.surface;
+    f.slot = lease.slot;
+    f.atlas_generation = 1;
+    f.width = static_cast<uint32_t>(kWidth);
+    f.height = static_cast<uint32_t>(kHeight);
+    f.scale = static_cast<float>(kScale);
+    f.logical_width = static_cast<float>(kWidth);
+    f.logical_height = static_cast<float>(kHeight);
+    f.clear[3] = 1.0f;
+    f.ops_first_seq = first_seq;
+    f.op_count = op_count;
+    f.ops = op_list;
+    out_pkt.resize(65536);
+    size_t written = 0;
+    if (iv_wire_encode(&f, nullptr, 0, out_pkt.data(), out_pkt.size(), &written) != IV_OK) {
+      return false;
+    }
+    out_pkt.resize(written);
+    return true;
+  };
+
+  ivo_present_batch batch1 = {};
+  ivo_fill(&batch1);
+  CHECK(batch1.ops_first_seq == 1u && batch1.op_count == 3u);
+  const ZanLease v2_op1 = {kEpochV2, 1, 1, 99, 0};
+  std::vector<uint8_t> op_pkt1;
+  CHECK(encode_v2_ops(v2_op1, batch1.ops_first_seq, batch1.ops, batch1.op_count, op_pkt1));
+  ivo_sent(&batch1, batch1.op_count, 1);
+  ivo_fill_end(&batch1);
+  CHECK(ivo_g.unacked_ops.count == 3u && ivo_g.sent_op_seq == 3u);
+
+  CHECK(gpu_api2->calls.encode(gpu_v2, v2_op1, wt.ctx, wt.target,
+                               op_pkt1.data(), op_pkt1.size()));
+  // Two-phase take_report: post-encode gets the 56B ok report, post-retire is empty.
+  const size_t rlen1 = gpu_api2->take_report(gpu_v2, rep_buf, sizeof(rep_buf));
+  CHECK(rlen1 == IV_REPORT_HEADER_BYTES);
+  CHECK(rd32(rep_buf + 0) == IV_REPORT_V3 && rd32(rep_buf + 4) == 0u);
+  CHECK(rd64(rep_buf + 16) == kEpochV2 && rd64(rep_buf + 32) == 3u && rd64(rep_buf + 48) == 0u);
+  CHECK(gpu_api2->calls.retire(gpu_v2, v2_op1));
+  uint8_t retire_rep_buf[ZAN_MAX_REPORT] = {};
+  CHECK(gpu_api2->take_report(gpu_v2, retire_rep_buf, sizeof(retire_rep_buf)) == 0);
+  // Feed report 1 into producer op-queue: normal ack drains unacked_ops to 0 with 0 resets.
+  ivo_report(rep_buf, rlen1);
+  CHECK(ivo_g.unacked_ops.count == 0u);
+  CHECK(ivo_g.acked_op_seq == 3u);
+  CHECK(ivo_g.stream_gen == gen_before);
+  CHECK(g_ivo_outside_reset_calls == 0);
+
+  // Batch 2: real compile-failure IV_OP_PROGRAM queued by producer -> 72B IV_REPORT_V3
+  // (IV_OP_FAIL_COMPILE for program 11) -> normal failure ack with 0 stream resets.
+  const char* kBadHlsl = "not valid hlsl syntax {{{";
+  CHECK(ivo_shader_create(1, 11, kBadHlsl, static_cast<int>(strlen(kBadHlsl))) == 1);
+  CHECK(ivo_g.next_op_seq == 4u && ivo_g.unacked_ops.count == 1u);
+  ivo_present_batch batch2 = {};
+  ivo_fill(&batch2);
+  CHECK(batch2.ops_first_seq == 4u && batch2.op_count == 1u);
+  const ZanLease v2_op2 = {kEpochV2, 1, 2, 99, 0};
+  std::vector<uint8_t> op_pkt2;
+  CHECK(encode_v2_ops(v2_op2, batch2.ops_first_seq, batch2.ops, batch2.op_count, op_pkt2));
+  ivo_sent(&batch2, batch2.op_count, 1);
+  ivo_fill_end(&batch2);
+
+  CHECK(gpu_api2->calls.encode(gpu_v2, v2_op2, wt.ctx, wt.target,
+                               op_pkt2.data(), op_pkt2.size()));
+  const size_t rlen2 = gpu_api2->take_report(gpu_v2, rep_buf, sizeof(rep_buf));
+  CHECK(rlen2 == IV_REPORT_HEADER_BYTES + IV_REPORT_RECORD_BYTES);
+  CHECK(rd32(rep_buf + 0) == IV_REPORT_V3 && rd32(rep_buf + 4) == 1u);
+  CHECK(rd64(rep_buf + 32) == 4u && rd64(rep_buf + 48) == 1u);
+  CHECK(rd32(rep_buf + IV_REPORT_HEADER_BYTES + 0) == IV_OP_FAIL_COMPILE);
+  CHECK(rd32(rep_buf + IV_REPORT_HEADER_BYTES + 12) == 11u);
+  CHECK(gpu_api2->calls.retire(gpu_v2, v2_op2));
+  CHECK(gpu_api2->take_report(gpu_v2, retire_rep_buf, sizeof(retire_rep_buf)) == 0);
+  ivo_report(rep_buf, rlen2);
+  CHECK(ivo_g.unacked_ops.count == 0u);
+  CHECK(ivo_g.acked_op_seq == 4u);
+  CHECK(ivo_g.dev_fail_total == 1u);
+  CHECK(ivo_u32_set_has(&ivo_g.failed_programs, 11u));
+  CHECK(ivo_g.stream_gen == gen_before);
+  CHECK(g_ivo_outside_reset_calls == 0);
+
+  // Reset-recovery check on live level-7 `zan_remote.dll`: sidebar has queued 0 ops
+  // (`next_op_seq == 0`), so feeding `ops=4` exercises `iv_remote_ops_report` past the
+  // v1 guard (`handle_device_restart`), and a subsequent snapshot still emits IV_WIRE_V2.
+  remote->report(rep_buf, rlen2);
+
+  // Verify level-7 producer continues ticking cleanly after reset-recovery.
+  remote->snapshot(sid, kSnapshot2, static_cast<uint32_t>(strlen(kSnapshot2)));
+  CapturedPacket pkt2 = {};
+  CHECK(tick_for_packet(remote, sink, now_ms, pkt2));
+  CHECK(rd32(pkt2.bytes.data() + 8) == IV_WIRE_V2);
+  CHECK(gpu_api2->calls.encode(gpu_v2, to_gpu_lease(pkt2.lease), wt.ctx, wt.target,
+                               pkt2.bytes.data(), pkt2.bytes.size()));
+  CHECK(gpu_api2->calls.retire(gpu_v2, to_gpu_lease(pkt2.lease)));
+  remote->retire(pkt2.lease, 0);
+
+  // Ungranted MESH / GPU3D / IMPORT MUST be rejected pre-bind without device loss.
+  const ZanLease v2_bad = {kEpochV2, 2, 1, 99, 0};
+  for (uint32_t ungranted : {uint32_t{IV_CAP_MESH}, uint32_t{IV_CAP_GPU3D},
+                             uint32_t{IV_CAP_IMPORT}}) {
+    std::vector<uint8_t> bad_pkt = build_valid_v2_packet(v2_bad);
+    wr32(bad_pkt.data() + 12, IV_CAP_SHADER | ungranted);
+    CHECK(!gpu_api2->calls.encode(gpu_v2, v2_bad, wt.ctx, wt.target,
+                                  bad_pkt.data(), bad_pkt.size()));
+  }
+  CHECK(!gpu_lost_fn(gpu_v2));
+  remote->detach(sid);
+  CHECK(gpu_api2->calls.unbind(gpu_v2, to_gpu_lease(pkt2.lease)));
+  CHECK(gpu_api2->calls.unbind(gpu_v2, v2_op1));
+  CHECK(gpu_api2->calls.destroy(gpu_v2));
+  check_warp_refcounts(wt, "v2_probe_destroy");
+  close_warp_target(wt);
+  FreeLibrary(gpu_mod);
+  CoUninitialize();
+  if (g_failed) {
+    fprintf(stderr, "remote_win_gpu_test --v2-probe: FAILED (%d/%d)\n", g_failed, g_checks);
+    return 1;
+  }
+  printf("REMOTE_WIN_GPU_V2_PROBE_OK: %d/%d checks passed (level=7 IV_WIRE_V2 SHADER|LAYER + normal-ack 0-reset + reset-recovery)\n",
+         g_checks, g_checks);
+  return 0;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
   setvbuf(stdout, nullptr, _IONBF, 0);
+  if (argc >= 4 && strcmp(argv[1], "--v2-probe") == 0) {
+    return run_v2_report_probe(argv[2], argv[3]);
+  }
   if (argc < 4) {
     fprintf(stderr,
             "usage: remote_win_gpu_test <zan_remote.dll> <zan_invar_gpu.dll> <zan_invar_gpu_test.dll>\n");
@@ -547,6 +791,8 @@ int main(int argc, char** argv) {
       GetProcAddress(remote_mod, "zan_remote_v1"));
   auto gpu_v1_fn = reinterpret_cast<zan_gpu_v1_fn>(
       GetProcAddress(gpu_mod, "zan_gpu_v1"));
+  auto gpu_v2_fn = reinterpret_cast<zan_gpu_v2_fn>(
+      GetProcAddress(gpu_mod, "zan_gpu_v2"));
   auto gpu_lost_fn = reinterpret_cast<zan_gpu_device_lost_fn>(
       GetProcAddress(gpu_mod, "zan_gpu_device_lost"));
   // Production zan_invar_gpu.dll MUST NOT export zan_gpu_test_fault.
@@ -554,6 +800,8 @@ int main(int argc, char** argv) {
 
   auto gpu_test_v1_fn = reinterpret_cast<zan_gpu_v1_fn>(
       GetProcAddress(gpu_test_mod, "zan_gpu_v1"));
+  auto gpu_test_v2_fn = reinterpret_cast<zan_gpu_v2_fn>(
+      GetProcAddress(gpu_test_mod, "zan_gpu_v2"));
   auto gpu_test_lost_fn = reinterpret_cast<zan_gpu_device_lost_fn>(
       GetProcAddress(gpu_test_mod, "zan_gpu_device_lost"));
   auto gpu_test_fault_fn = reinterpret_cast<zan_gpu_test_fault_fn>(
@@ -561,17 +809,23 @@ int main(int argc, char** argv) {
 
   CHECK(remote_v1_fn != nullptr);
   CHECK(gpu_v1_fn != nullptr);
+  CHECK(gpu_v2_fn != nullptr);
   CHECK(gpu_lost_fn != nullptr);
   CHECK(gpu_test_v1_fn != nullptr);
+  CHECK(gpu_test_v2_fn != nullptr);
   CHECK(gpu_test_lost_fn != nullptr);
   CHECK(gpu_test_fault_fn != nullptr);
   if (g_failed) return 1;
 
   const ZanRemoteWinApi* remote = remote_v1_fn();
   const ZanGpuApi* gpu_api = gpu_v1_fn();
+  const ZanGpuApi2* gpu_api2 = gpu_v2_fn();
   const ZanGpuApi* gpu_test_api = gpu_test_v1_fn();
   CHECK(remote != nullptr && remote->struct_size == sizeof(ZanRemoteWinApi));
+  CHECK(remote->report != nullptr);
   CHECK(gpu_api != nullptr && gpu_api->create != nullptr && gpu_api->encode != nullptr);
+  CHECK(gpu_api2 != nullptr && gpu_api2->struct_size == sizeof(ZanGpuApi2) &&
+        gpu_api2->calls.create != nullptr && gpu_api2->take_report != nullptr);
   CHECK(gpu_test_api != nullptr && gpu_test_api->create != nullptr);
 
   RemoteSinkState sink = {};
@@ -1189,6 +1443,32 @@ int main(int argc, char** argv) {
     if (dxgi_a) dxgi_a->Release();
     if (ctx_a) ctx_a->Release();
     if (dev_a) dev_a->Release();
+  }
+
+  // ---- 8. Wire v2 (`zan_gpu_v2` + level-7 `ZAN_REMOTE_WITH_REPORTS`) in fresh child process ----
+  {
+    wchar_t exe_path[MAX_PATH] = {};
+    const DWORD exe_len = GetModuleFileNameW(nullptr, exe_path, MAX_PATH);
+    CHECK(exe_len > 0 && exe_len < MAX_PATH);
+    std::wstring cmd = L"\"";
+    cmd += exe_path;
+    cmd += L"\" --v2-probe \"";
+    cmd += remote_path;
+    cmd += L"\" \"";
+    cmd += gpu_path;
+    cmd += L"\"";
+    STARTUPINFOW si = {};
+    si.cb = sizeof(si);
+    PROCESS_INFORMATION pi = {};
+    CHECK(CreateProcessW(exe_path, cmd.data(), nullptr, nullptr, TRUE, 0,
+                         nullptr, nullptr, &si, &pi) != 0);
+    if (pi.hProcess) {
+      CHECK(WaitForSingleObject(pi.hProcess, 60000) == WAIT_OBJECT_0);
+      DWORD child_rc = 1;
+      CHECK(GetExitCodeProcess(pi.hProcess, &child_rc) && child_rc == 0);
+      CloseHandle(pi.hThread);
+      CloseHandle(pi.hProcess);
+    }
   }
 
   FreeLibrary(gpu_test_mod);
