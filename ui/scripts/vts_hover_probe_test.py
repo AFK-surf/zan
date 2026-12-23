@@ -176,8 +176,6 @@ struct Vts {
   Widget w;
   ShellCardView card;
   bool has_card = true;
-  bool on_right = false;
-  bool ZanSidebarOnRight() const { return on_right; }
   Widget* GetWidget() { return &w; }
   gfx::Rect GetBoundsInScreen() const { return gfx::Rect{100, 0, 240, 800}; }
   const ShellCardView* GetViewByID(int id) const {
@@ -950,7 +948,6 @@ def make_post_layout_radii_timing_probe() -> str:
     dirty_replay = bounds_changed[dirty_start:bounds_changed.index(" else {", dirty_start)]
     probe = stubs.STD_INCLUDES + r'''#include <array>
 #include <cmath>
-#include "chrome/browser/ui/zan/zan_sidebar_mode_policy.h"
 #include "chrome/browser/ui/zan/zan_inset_corner_policy.h"
 #include "chrome/browser/ui/zan/zan_little_zan_policy.h"
 #include "chrome/browser/ui/zan/zan_win_layout_policy.h"
@@ -1003,12 +1000,6 @@ namespace zan {
 inline constexpr int kZanShellViewId = 42;
 bool IsShellEnabled() { return true; }
 bool IsMemberBrowser(const void*) { return false; }
-// (Zan's right icon rail: the card's inner corners are then its left ones)
-static bool g_on_right = false;
-SidebarSide SidebarSideForBrowser(const void*) {
-  return g_on_right ? SidebarSide::kRight : SidebarSide::kLeft;
-}
-bool PhysicalRight() { return SidebarAtPhysicalRight(base::i18n::g_rtl, SidebarSideForBrowser(nullptr)); }
 
 struct MockSidebar {
   int top = 0, bottom = 0, pushes = 0;
@@ -1068,10 +1059,10 @@ struct Corners {
   int top = 0;
   int bottom = 0;
   // (the rounded corners are the ones away from the window edge the sidebar is on)
-  double upper_left() const { return zan::PhysicalRight() ? top : 0.0; }
-  double upper_right() const { return zan::PhysicalRight() ? 0.0 : top; }
-  double lower_left() const { return zan::PhysicalRight() ? bottom : 0.0; }
-  double lower_right() const { return zan::PhysicalRight() ? 0.0 : bottom; }
+  double upper_left() const { return base::i18n::g_rtl ? top : 0.0; }
+  double upper_right() const { return base::i18n::g_rtl ? 0.0 : top; }
+  double lower_left() const { return base::i18n::g_rtl ? bottom : 0.0; }
+  double lower_right() const { return base::i18n::g_rtl ? 0.0 : bottom; }
 };
 
 struct CustomCornersBackground {
@@ -1102,8 +1093,6 @@ struct FloatingCornerView {
 };
 
 struct VtsView {
-  bool on_right = false;
-  bool ZanSidebarOnRight() const { return on_right; }
   CustomCornersBackground bg;
   ShadowFrameView shadow;
   ShadowFrameView* shadow_frame() { return &shadow; }
@@ -1190,11 +1179,6 @@ struct TabbedLayoutHarness {
     const bool no_rail = horizontal_layout.vertical_tab_strip_width == 0 &&
         views().vertical_tab_strip_region_view->GetViewByID(zan::kZanShellViewId);
     params.InsetHorizontal(no_rail ? 0 : inset_amount, true);
-    // (the left sidebar: Zan's right icon rail is replayed by window_padding_test)
-    const bool zan_on_right = false;
-    const bool zan_rail_below_toolbar = false;
-    int zan_deferred_content_inset = 0;
-    (void)zan_deferred_content_inset;
 ''' + tabbed_layout_snippet + r'''
     // Exact M159 SidePanel + shadow_box layout (lines 1152-1177):
     const bool side_panel_is_animating = (panel_mode != 0 && reveal > 0.0 && reveal < 1.0);
@@ -1226,12 +1210,9 @@ struct TabbedLayoutHarness {
 };
 
 int Run() {
-  // 1) BrowserView post-layout floating-corner opacity + flyout radii (LTR & RTL,
-  //    left sidebar and Zan's right icon rail):
-  for (bool on_right : {false, true})
+  // 1) BrowserView post-layout floating-corner opacity + flyout radii (LTR & RTL):
   for (bool rtl : {false, true}) {
     base::i18n::g_rtl = rtl;
-    zan::g_on_right = on_right;
     BrowserViewHarness bv;
     bv.fullscreen = true;
     bv.FullscreenStateChanged();
@@ -1285,8 +1266,6 @@ int Run() {
     bv.RunFrame({12, 12}, false);
     assert(bv.vts.shell.sidebar.top == 0 && bv.vts.shell.sidebar.bottom == 0);
   }
-
-  zan::g_on_right = false;
 
   // 2) Full 256+ case BrowserViewTabbedLayoutImpl pre-intersection matrix:
   //    Win 150% DPI (overlap=1) + Win 100% DPI (overlap=0) + macOS (kRelayoutEveryFrame)
@@ -3071,9 +3050,6 @@ class VerticalTabStripRegionView : public views::View {
   int resize_area_width_ = 5;
   int zan_claimed_gap_dip_ = 0;
   int zan_sidebar_push_dip_ = 0;
-  int ZanDockedHandleWidth() const { return resize_area_width_; }
-  bool zan_on_right = false;
-  bool ZanSidebarOnRight() const { return zan_on_right; }
   StateController state;
   StateController* state_controller_ = &state;
   bool ShouldShowResizeArea() const { return true; }

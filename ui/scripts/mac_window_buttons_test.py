@@ -121,8 +121,6 @@ struct ZanShellView : views::WidgetObserver {
   int y() { return 0; }
 };
 bool IsTopToolbarHiddenForBrowser(int) { return true; }
-SidebarMode SidebarModeForBrowser(int) { return SidebarMode::kArc; }
-bool IsSidebarOnRightForBrowser(int) { return false; }
 DESTRUCTOR
 DESTROYING
 REMOVAL

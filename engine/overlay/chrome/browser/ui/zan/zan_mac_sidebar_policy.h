@@ -1,17 +1,12 @@
 #ifndef CHROME_BROWSER_UI_ZAN_ZAN_MAC_SIDEBAR_POLICY_H_
 #define CHROME_BROWSER_UI_ZAN_ZAN_MAC_SIDEBAR_POLICY_H_
 
-#include "chrome/browser/ui/zan/zan_sidebar_mode_policy.h"
-
 namespace zan {
 
 constexpr bool MacWindowButtonsFollowSidebar(bool normal_host,
                                             bool fullscreen,
-                                            bool top_toolbar_hidden,
-                                            SidebarMode mode,
-                                            bool sidebar_on_right) {
-  return normal_host && !fullscreen && top_toolbar_hidden &&
-         mode == SidebarMode::kArc && !sidebar_on_right;
+                                            bool top_toolbar_hidden) {
+  return normal_host && !fullscreen && top_toolbar_hidden;
 }
 
 struct MacWindowButtonsState {

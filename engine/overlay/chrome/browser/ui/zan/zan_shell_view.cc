@@ -595,8 +595,7 @@ void ZanShellView::SetToolbarHeightInset(int toolbar_height) {
 }
 
 int ZanShellView::reserved_top_caption_height() const {
-  return SidebarCaptionHeight(SidebarModeForBrowser(browser_),
-                              adjacent_toolbar_height_, leading_caption_inset_);
+  return 0;
 }
 
 std::optional<int> ZanShellView::ResizeSidebarToWidth(int width) {
@@ -719,8 +718,7 @@ void ZanShellView::UpdateFlyoutShadowClip(ShadowFrameView* shadow) const {
       const gfx::Rect card = shadow->layer()->bounds();
       clip = decoration->bounds();
       // (the page side is the left one when the sidebar is at the right)
-      const bool at_right = SidebarAtPhysicalRight(
-          base::i18n::IsRTL(), SidebarSideForBrowser(browser_));
+      const bool at_right = base::i18n::IsRTL();
       const int left = at_right ? clip.x() : card.x() - inset;
       const int right = at_right ? card.right() + inset : clip.right();
       clip.Intersect(gfx::Rect(left, card.y() - inset, right - left,

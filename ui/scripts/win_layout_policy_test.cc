@@ -13,7 +13,6 @@
 #include "chrome/browser/ui/zan/zan_popup.h"
 #include "chrome/browser/ui/zan/zan_toast_policy.h"
 #include "chrome/browser/ui/zan/zan_updater_policy.h"
-#include "chrome/browser/ui/zan/zan_sidebar_mode_policy.h"
 #include "chrome/browser/ui/zan/zan_win_layout_policy.h"
 
 namespace {
@@ -88,22 +87,20 @@ void TestSidebarThreeStateAndOccupiedWidth() {
   //     strictly left of the 4 DIP Views resize strip ([0, 244) shell, [244, 248)
   //     resize_area_, card_left = 248, trailingSeamInset = 9) for both web pages
   //     and the empty placeholder card. Saved uncollapsed_width stays 240.
-  assert(zan::ComputeDockedSidebarClaimedGapDip(true, false, true, false, true, false, false, false) ==
+  assert(zan::ComputeDockedSidebarClaimedGapDip(true, false, true, false, false, false) ==
          zan::kPageFrameInsetDip);
   assert(zan::ComputeDockedSidebarHandleWidthDip(5, zan::kPageFrameInsetDip) == 4);
   assert(zan::ComputeDockedSidebarHandleWidthDip(5, 0) == 5);
   assert(zan::ComputeDockedSidebarHandleWidthDip(0, zan::kPageFrameInsetDip) == 0);
   assert(zan::ComputeDockedSidebarTrailingSeamDip(5, zan::kPageFrameInsetDip) == 9);
   assert(zan::ComputeDockedSidebarTrailingSeamDip(5, 0) == 0);
-  // Every non-docked-left-single-Arc state keeps 0 claimed gap:
-  assert(zan::ComputeDockedSidebarClaimedGapDip(false, false, true, false, true, false, false, false) == 0);  // fullscreen / non-inset
-  assert(zan::ComputeDockedSidebarClaimedGapDip(true, true, true, false, true, false, false, false) == 0);   // member browser
-  assert(zan::ComputeDockedSidebarClaimedGapDip(true, false, false, false, true, false, false, false) == 0); // collapsed / flyout / animating
-  assert(zan::ComputeDockedSidebarClaimedGapDip(true, false, true, true, true, false, false, false) == 0);   // right sidebar
-  assert(zan::ComputeDockedSidebarClaimedGapDip(true, false, true, false, false, false, false, false) == 0); // icon rail (non-resizable)
-  assert(zan::ComputeDockedSidebarClaimedGapDip(true, false, true, false, true, true, false, false) == 0);   // split view
-  assert(zan::ComputeDockedSidebarClaimedGapDip(true, false, true, false, true, false, true, false) == 0);   // side panel between
-  assert(zan::ComputeDockedSidebarClaimedGapDip(true, false, true, false, true, false, false, true) == 0);   // drop target visible
+  // Every non-docked-single-Arc state keeps 0 claimed gap:
+  assert(zan::ComputeDockedSidebarClaimedGapDip(false, false, true, false, false, false) == 0);  // fullscreen / non-inset
+  assert(zan::ComputeDockedSidebarClaimedGapDip(true, true, true, false, false, false) == 0);    // member browser
+  assert(zan::ComputeDockedSidebarClaimedGapDip(true, false, false, false, false, false) == 0);  // collapsed / flyout / animating
+  assert(zan::ComputeDockedSidebarClaimedGapDip(true, false, true, true, false, false) == 0);    // split view
+  assert(zan::ComputeDockedSidebarClaimedGapDip(true, false, true, false, true, false) == 0);    // side panel between
+  assert(zan::ComputeDockedSidebarClaimedGapDip(true, false, true, false, false, true) == 0);    // drop target visible
   // With claimed gap (240 + 8 = 248) and 4 DIP handle, shell is [0, 244) and resize_area_ is [244, 248) (disjoint & adjacent):
   const auto claimed_settled = zan::ComputeSidebarShellLayout(248, 760, 0, 4, 248, 6, false, false, false, false, 0, 0);
   assert(claimed_settled.visible && claimed_settled.x == 0 && claimed_settled.w == 244 && claimed_settled.h == 760);
@@ -127,7 +124,7 @@ void TestSidebarThreeStateAndOccupiedWidth() {
     };
     const auto run_single_layout = [&]() {
       const int claimed = zan::ComputeDockedSidebarClaimedGapDip(
-          true, false, true, false, true, false, false, drop_target_visible);
+          true, false, true, false, false, drop_target_visible);
       const int region_w = kUserW + claimed;
       const int handle_w = zan::ComputeDockedSidebarHandleWidthDip(kResizeW, claimed);
       const int mcv_left_inset = claimed > 0 ? 0 : zan::kPageFrameInsetDip;
@@ -170,44 +167,6 @@ void TestSidebarThreeStateAndOccupiedWidth() {
          mid_collapse.x == 38 - 238 && mid_collapse.x + mid_collapse.w == 38 &&
          mid_collapse.flyout_top_corner_radius_dip == 0 &&
          mid_collapse.flyout_bottom_corner_radius_dip == 0);
-
-  // 3b) Zan's right icon rail mirrors each of these inside its region: the
-  //     handle on the leading side, the card overhanging the trailing edge.
-  const auto docked_right = zan::ComputeSidebarShellLayout(
-      60, 800, 0, 0, 60, 6, false, false, false, false, 12, 6,
-      zan::kFlyoutWindowInsetDip, /*on_right=*/true);
-  assert(docked_right.visible && docked_right.x == 0 && docked_right.w == 60 &&
-         docked_right.h == 800);
-  const auto handle_right = zan::ComputeSidebarShellLayout(
-      320, 800, 32, 5, 320, 6, false, false, false, false, 12, 6,
-      zan::kFlyoutWindowInsetDip, /*on_right=*/true);
-  assert(handle_right.x == 5 && handle_right.w == 315 && handle_right.y == 32);
-  const auto collapse_right = zan::ComputeSidebarShellLayout(
-      40, 800, 0, 2, 240, 6, false, false, true, false, 12, 6,
-      zan::kFlyoutWindowInsetDip, /*on_right=*/true);
-  assert(collapse_right.visible && collapse_right.w == mid_collapse.w &&
-         collapse_right.x == 2 && collapse_right.x + collapse_right.w > 40);
-  for (const int region : {30, 60, 75, 400}) {
-    const auto left = zan::ComputeSidebarShellLayout(
-        region, 800, 0, 5, 60, 6, false, true, true, false, 18, 6);
-    const auto right = zan::ComputeSidebarShellLayout(
-        region, 800, 0, 5, 60, 6, false, true, true, false, 18, 6,
-        zan::kFlyoutWindowInsetDip, /*on_right=*/true);
-    assert(right.visible == left.visible && right.w == left.w &&
-           right.y == left.y && right.h == left.h &&
-           right.flyout_top_corner_radius_dip == left.flyout_top_corner_radius_dip);
-    assert(right.x == region - (left.x + left.w));
-  }
-  // The edge helpers take the right rail as RTL does its sidebar.
-  assert(zan::SidebarAtPhysicalRight(false, zan::SidebarSide::kRight));
-  assert(!zan::SidebarAtPhysicalRight(false, zan::SidebarSide::kLeft));
-  assert(!zan::SidebarAtPhysicalRight(true, zan::SidebarSide::kRight));
-  assert(zan::IsPointInLeadingEdgeTrigger(
-      1279, 400, 1280, 800, false,
-      zan::SidebarAtPhysicalRight(false, zan::SidebarSide::kRight)));
-  assert(!zan::IsPointInLeadingEdgeTrigger(
-      0, 400, 1280, 800, false,
-      zan::SidebarAtPhysicalRight(false, zan::SidebarSide::kRight)));
 
   for (const int user_width : {160, 200, 240, 320, 400}) {
     const int margin = zan::kFlyoutWindowInsetDip;

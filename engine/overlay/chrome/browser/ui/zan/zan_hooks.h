@@ -44,21 +44,6 @@ bool IsNativeTopToolbarActiveForBrowser(const BrowserWindowInterface* browser);
 bool IsViewsToolbarHiddenForBrowser(const BrowserWindowInterface* browser);
 void ClearTopToolbarStateForBrowser(const BrowserWindowInterface* browser);
 
-// The sidebar style the host window lays its sidebar out in (`zan.sidebar_mode`,
-// applied by ZanInvarSidebar); Arc until set, and for every other window.
-void SetSidebarModeForBrowser(const BrowserWindowInterface* browser,
-                              SidebarMode mode);
-SidebarMode SidebarModeForBrowser(const BrowserWindowInterface* browser);
-
-// The edge the host window lays its sidebar out on: the rail's chosen side
-// (`zan.sidebar_side`), left for the Arc sidebar and every other window.
-void SetSidebarSideForBrowser(const BrowserWindowInterface* browser,
-                              SidebarSide side);
-// The side chosen for the rail, kept while the Arc sidebar shows.
-SidebarSide ChosenSidebarSideForBrowser(const BrowserWindowInterface* browser);
-SidebarSide SidebarSideForBrowser(const BrowserWindowInterface* browser);
-bool IsSidebarOnRightForBrowser(const BrowserWindowInterface* browser);
-
 // Frame gap (DIP) transferred from MultiContentsView's leading inset to
 // VerticalTabStripRegionView while the docked left Arc sidebar owns the seam.
 void SetDockedSidebarClaimedGapForBrowser(const BrowserWindowInterface* browser,

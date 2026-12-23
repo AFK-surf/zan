@@ -1,5 +1,5 @@
 diff --git a/chrome/browser/ui/views/frame/browser_frame_view_win.cc b/chrome/browser/ui/views/frame/browser_frame_view_win.cc
-index 8bcc77c6b9a6e0926fa220831cd32773f010d0ae..0753c489bfb2734575ce7a7cd4d7309ed5d1a3b4 100644
+index 8bcc77c6b9a6e0926fa220831cd32773f010d0ae..02155f13e535c48cb9ca3144cd850fb42ceb1d29 100644
 --- a/chrome/browser/ui/views/frame/browser_frame_view_win.cc
 +++ b/chrome/browser/ui/views/frame/browser_frame_view_win.cc
 @@ -23,7 +23,41 @@
@@ -68,9 +68,9 @@ index 8bcc77c6b9a6e0926fa220831cd32773f010d0ae..0753c489bfb2734575ce7a7cd4d7309e
 +    subs.erase(it);
 +  }
 +}
-+
-+}  // namespace
-+
+ 
+ }  // namespace
+ 
 +// ZAN_COMPACT_CONTROLS_WIN_V10
 +// Lightweight floating top-trailing window-controls capsule ([drag | - [] X])
 +// shown on top-edge hover, touch gesture, or Alt+Shift+Y when Zan hides the
@@ -84,9 +84,9 @@ index 8bcc77c6b9a6e0926fa220831cd32773f010d0ae..0753c489bfb2734575ce7a7cd4d7309e
 +zan::CompactHeaderRect ToCompactRect(const gfx::Rect& r) {
 +  return zan::CompactHeaderRect{r.x(), r.y(), r.width(), r.height()};
 +}
- 
- }  // namespace
- 
++
++}  // namespace
++
 +class BrowserFrameViewWin::ZanCompactTopbarView
 +    : public views::View,
 +      public ui::LayerAnimationObserver {
@@ -857,7 +857,7 @@ index 8bcc77c6b9a6e0926fa220831cd32773f010d0ae..0753c489bfb2734575ce7a7cd4d7309e
  }
  
  gfx::RoundedCornersF BrowserFrameViewWin::GetWindowRoundedCorners() const {
-@@ -462,6 +1206,201 @@ bool BrowserFrameViewWin::IsMaximized() const {
+@@ -462,6 +1206,198 @@ bool BrowserFrameViewWin::IsMaximized() const {
  ///////////////////////////////////////////////////////////////////////////////
  // BrowserFrameViewWin, views::View overrides:
  
@@ -905,8 +905,7 @@ index 8bcc77c6b9a6e0926fa220831cd32773f010d0ae..0753c489bfb2734575ce7a7cd4d7309e
 +      GetBrowserView()->IsWindowControlsOverlayEnabled(),
 +      zan::IsMemberBrowser(browser),
 +      zan::HasWinChildHwndTopObstruction(browser),
-+      zan::IsHostContentHiddenByRouteD(browser),
-+      zan::IsSidebarOnRightForBrowser(browser));
++      zan::IsHostContentHiddenByRouteD(browser));
 +}
 +
 +bool BrowserFrameViewWin::IsZanCompactTopbarMode() const {
@@ -993,9 +992,7 @@ index 8bcc77c6b9a6e0926fa220831cd32773f010d0ae..0753c489bfb2734575ce7a7cd4d7309e
 +      zan::ComputeCompactControlsLogicalBounds(
 +          width(), WindowTopY(), zan::kZanCompactTopbarHeight, cap_w,
 +          zan::kZanCompactControlsDragWidthDip, sidebar_visual,
-+          has_visible_sidebar, base::i18n::IsRTL(),
-+          zan::IsSidebarOnRightForBrowser(GetBrowserView()->browser()),
-+          floating_card);
++          has_visible_sidebar, base::i18n::IsRTL(), floating_card);
 +  return gfx::Rect(logical.x, logical.y, logical.width, logical.height);
 +}
 +
@@ -1059,7 +1056,7 @@ index 8bcc77c6b9a6e0926fa220831cd32773f010d0ae..0753c489bfb2734575ce7a7cd4d7309e
  void BrowserFrameViewWin::OnPaint(gfx::Canvas* canvas) {
    TRACE_EVENT0("views.frame", "BrowserFrameViewWin::OnPaint");
    PaintTitlebar(canvas);
-@@ -606,12 +1545,29 @@ bool BrowserFrameViewWin::ShouldShowWindowTitle(TitlebarType type) const {
+@@ -606,12 +1542,29 @@ bool BrowserFrameViewWin::ShouldShowWindowTitle(TitlebarType type) const {
    return GetBrowserView()->ShouldShowWindowTitle();
  }
  
@@ -1089,7 +1086,7 @@ index 8bcc77c6b9a6e0926fa220831cd32773f010d0ae..0753c489bfb2734575ce7a7cd4d7309e
  
    // This is the pixel-accurate version of WindowTopY(). Scaling the DIP values
    // here compounds precision error, which exposes unpainted client area. When
-@@ -727,17 +1683,79 @@ void BrowserFrameViewWin::LayoutTitleBar() {
+@@ -727,17 +1680,79 @@ void BrowserFrameViewWin::LayoutTitleBar() {
  void BrowserFrameViewWin::LayoutCaptionButtons() {
    TRACE_EVENT0("views.frame", "BrowserFrameViewWin::LayoutCaptionButtons");
  
@@ -1173,7 +1170,7 @@ index 8bcc77c6b9a6e0926fa220831cd32773f010d0ae..0753c489bfb2734575ce7a7cd4d7309e
  
    caption_button_container_->SetBounds(width() - preferred_size.width(),
                                         WindowTopY(), preferred_size.width(),
-@@ -746,6 +1764,9 @@ void BrowserFrameViewWin::LayoutCaptionButtons() {
+@@ -746,6 +1761,9 @@ void BrowserFrameViewWin::LayoutCaptionButtons() {
  
  void BrowserFrameViewWin::LayoutClientView() {
    client_view_bounds_ = GetLocalBounds();

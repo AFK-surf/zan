@@ -2381,10 +2381,6 @@ void ZanInvarSidebar::ApplyInitialWindowPreferences(
                                    ? prefs->GetBoolean(kTopToolbarVisiblePref)
                                    : !IsTopToolbarHiddenByDefault();
   SetTopToolbarHiddenForBrowser(browser, !toolbar_visible);
-  SetSidebarModeForBrowser(browser,
-                           ParseSidebarMode(prefs->GetString(kSidebarModePref)));
-  SetSidebarSideForBrowser(browser,
-                           ParseSidebarSide(prefs->GetString(kSidebarSidePref)));
 }
 
 bool ZanInvarSidebar::TopToolbarPreferredVisible(
@@ -2484,64 +2480,6 @@ void ZanInvarSidebar::SyncCrashReportingFromLocalState() {
 
 void ZanInvarSidebar::OnCrashReportingPrefChanged() {
   SyncCrashReportingFromLocalState();
-  PushSnapshot();
-}
-
-// The host window's sidebar style follows its own Profile's choice (a private
-// window keeps what `setSidebarMode` set for its lifetime).
-void ZanInvarSidebar::ApplySidebarModePreference() {
-  const PrefService* prefs = TopToolbarPrefsFor(browser_->GetProfile());
-  if (!prefs) {
-    return;
-  }
-  const SidebarMode mode =
-      ParseSidebarMode(prefs->GetString(kSidebarModePref));
-  if (mode == SidebarModeForBrowser(browser_)) {
-    return;
-  }
-  // A tab dragged in the sidebar that goes is let go before the other comes.
-  CancelActiveTabDrag(/*immediate=*/true);
-  SetSidebarModeForBrowser(browser_, mode);
-  RelayoutForSidebarMode();
-}
-
-// The rail's side follows the Profile's choice as its style does; the Arc
-// sidebar stays on the left and keeps the choice for when the rail returns.
-void ZanInvarSidebar::ApplySidebarSidePreference() {
-  const PrefService* prefs = TopToolbarPrefsFor(browser_->GetProfile());
-  if (!prefs) {
-    return;
-  }
-  ApplySidebarSide(ParseSidebarSide(prefs->GetString(kSidebarSidePref)));
-}
-
-void ZanInvarSidebar::ApplySidebarSide(SidebarSide side) {
-  if (side == ChosenSidebarSideForBrowser(browser_)) {
-    return;
-  }
-  const bool moves =
-      EffectiveSidebarSide(SidebarModeForBrowser(browser_), side) !=
-      SidebarSideForBrowser(browser_);
-  if (moves) {
-    CancelActiveTabDrag(/*immediate=*/true);
-  }
-  SetSidebarSideForBrowser(browser_, side);
-  if (moves) {
-    RelayoutForSidebarMode();
-  } else {
-    PushSnapshot();
-  }
-}
-
-// The sidebar laid out at its new width before the snapshot says it, so
-// overlays centre on the page as it now is.
-void ZanInvarSidebar::RelayoutForSidebarMode() {
-  if (shell_view_ && shell_view_->parent()) {
-    shell_view_->parent()->InvalidateLayout();
-    if (views::Widget* widget = shell_view_->GetWidget()) {
-      widget->LayoutRootViewIfNecessary();
-    }
-  }
   PushSnapshot();
 }
 
@@ -2707,19 +2645,6 @@ bool ZanInvarSidebar::Init() {
     session_restored_subscription_ = SessionRestore::RegisterOnSessionRestoredCallback(
         base::BindRepeating(&ZanInvarSidebar::OnSessionRestored, weak_factory_.GetWeakPtr()));
     BindTopToolbarPreference(GetActiveBrowser()->GetProfile());
-    if (PrefService* host_prefs = TopToolbarPrefsFor(browser_->GetProfile())) {
-      sidebar_mode_pref_.Init(host_prefs);
-      sidebar_mode_pref_.Add(
-          kSidebarModePref,
-          base::BindRepeating(&ZanInvarSidebar::ApplySidebarModePreference,
-                              weak_factory_.GetWeakPtr()));
-      sidebar_mode_pref_.Add(
-          kSidebarSidePref,
-          base::BindRepeating(&ZanInvarSidebar::ApplySidebarSidePreference,
-                              weak_factory_.GetWeakPtr()));
-      ApplySidebarSidePreference();
-      ApplySidebarModePreference();
-    }
     RebindActiveTabStripObserver();
     ImportSessionPlacements();
     if (auto* mgr = ZanWindowGroupManager::GetInstance()) {
@@ -4696,10 +4621,6 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
   }
 
   if (method == "setSidebarWidth") {
-    if (!SidebarResizable(SidebarModeForBrowser(browser_))) {
-      Reply(reply_surface_id, req_id, false, base::Value("icon_rail"));
-      return;
-    }
     auto width = params.FindInt("width");
     const bool flying = shell_view_ && shell_view_->flyout_layout_active();
     if (!width || (flying ? *width <= 0 : (*width < 160 || *width > 520))) {
@@ -4738,25 +4659,6 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
     const SidebarMode mode = ParseSidebarMode(*name);
     if (PrefService* prefs = TopToolbarPrefsFor(browser_->GetProfile())) {
       prefs->SetString(kSidebarModePref, SidebarModeName(mode));
-    } else if (mode != SidebarModeForBrowser(browser_)) {
-      CancelActiveTabDrag(/*immediate=*/true);
-      SetSidebarModeForBrowser(browser_, mode);
-      RelayoutForSidebarMode();
-    }
-    Reply(reply_surface_id, req_id, true, base::Value(true));
-    return;
-  }
-
-  if (method == "setSidebarSide") {
-    const std::string* name = params.FindString("side");
-    if (!name || !IsSidebarSideName(*name)) {
-      Reply(reply_surface_id, req_id, false, base::Value("invalid_side"));
-      return;
-    }
-    if (PrefService* prefs = TopToolbarPrefsFor(browser_->GetProfile())) {
-      prefs->SetString(kSidebarSidePref, *name);
-    } else {
-      ApplySidebarSide(ParseSidebarSide(*name));
     }
     Reply(reply_surface_id, req_id, true, base::Value(true));
     return;
@@ -9153,12 +9055,7 @@ base::DictValue ZanInvarSidebar::BuildSnapshot() const {
       snap.Set("sidebarOriginY", sidebar_origin.y());
     }
   }
-  const SidebarMode sidebar_mode = SidebarModeForBrowser(browser_);
-  snap.Set("sidebarMode", std::string(SidebarModeName(sidebar_mode)));
-  // The side chosen for the rail (kept while the Arc sidebar shows); the
-  // sidebar is on the right only when the rail is.
-  snap.Set("sidebarSide",
-           std::string(SidebarSideName(ChosenSidebarSideForBrowser(browser_))));
+  snap.Set("sidebarMode", std::string(kSidebarModeArc));
   // The Library section last shown in this Profile (`zan.library_section`).
   if (const PrefService* library_prefs =
           TopToolbarPrefsFor(browser_->GetProfile())) {
@@ -9166,17 +9063,8 @@ base::DictValue ZanInvarSidebar::BuildSnapshot() const {
              std::string(LibrarySectionOrDefault(
                  library_prefs->GetString(kLibrarySectionPref))));
   }
-  // The rail is as wide as it is laid out once it is (macOS widens it to the
-  // window controls it holds); its own width before that.
-  int sidebar_layout_width =
-      state_controller_ ? SidebarLayoutWidthDip(
-                              sidebar_mode, state_controller_->GetUncollapsedWidth())
-                        : 240;
-  if (sidebar_mode == SidebarMode::kIconRail && shell_view_ &&
-      !shell_view_->flyout_layout_active() && shell_view_->parent() &&
-      shell_view_->parent()->width() > 0) {
-    sidebar_layout_width = shell_view_->parent()->width();
-  }
+  const int sidebar_layout_width =
+      state_controller_ ? state_controller_->GetUncollapsedWidth() : 240;
   snap.Set("sidebarWidth",
            state_controller_
                ? OccupiedSidebarWidthDip(state_controller_->IsCollapsed(),
