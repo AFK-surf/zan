@@ -37,6 +37,17 @@ def attrs(node, names):
     return tuple(_clean_ax_value(value) for value in values)
 
 
+def _has_ancestor(node, ancestor):
+    seen = set()
+    parent = attr(node, "AXParent")
+    while parent and parent not in seen:
+        if parent == ancestor:
+            return True
+        seen.add(parent)
+        parent = attr(parent, "AXParent")
+    return False
+
+
 class DesktopInput:
     def __init__(self, pid):
         if not AX.AXIsProcessTrusted():
@@ -459,11 +470,11 @@ class DesktopInput:
                 return
             sidebars = self.find("Sidebar")
             counts = last["candidates"] = {"Sidebar": len(sidebars)}
-            if len(sidebars) != 1 or self.find("Sidebar", roots=[window]) != sidebars:
+            if len(sidebars) != 1 or attr(sidebars[0], "AXWindow") != window:
                 return
-            addresses = self.find("Address Bar", roots=sidebars, role="AXButton")
+            addresses = self.find("Address Bar", roots=[window], role="AXButton")
             counts["Address Bar"] = len(addresses)
-            if len(addresses) != 1 or self.find("Address Bar", roots=[window], role="AXButton") != addresses:
+            if len(addresses) != 1 or not _has_ancestor(addresses[0], sidebars[0]):
                 return
             address, = addresses
             if entered is not None and address != entered:

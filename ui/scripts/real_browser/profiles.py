@@ -22,7 +22,7 @@ import layout
 import mac_candidate
 from address_search import check_search, search_provider
 from crashpad import environment, no_dumps, verify_handler, wind_down
-from session_recovery import verify_recovery
+from session_recovery import recovery_session
 from runtime_inventory import ActionTrace
 from window_actions import exercise as check_windows
 from userdata import read, scratch, settle
@@ -1060,10 +1060,8 @@ def restore_control_page(browser, target_id, title="Profile smoke"):
 
 def check_profiles(exe, lib, *, include_multiselect=False, include_e2e=False):
     start = time.monotonic()
-    if not TRACE.enabled:
-        if include_e2e:
-            e2e_checks.verify_host_binary(exe, lib)
-        verify_recovery(exe, lib, until)
+    if not TRACE.enabled and include_e2e:
+        e2e_checks.verify_host_binary(exe, lib)
     with scratch("zan-profiles-") as profile:
         title = "Row 1" if TRACE.enabled else "Profile smoke"
         if TRACE.enabled:
@@ -1072,43 +1070,47 @@ def check_profiles(exe, lib, *, include_multiselect=False, include_e2e=False):
             dict(dedicated_pgid=True, verify_residuals=True)
             if (include_e2e and not TRACE.enabled) else {}
         )
-        with (nullcontext(None) if TRACE.enabled else search_provider()) as provider:
-            with launch(exe, profile, lib, search_base=None if TRACE.enabled else provider[0],
-                        title=title, **launch_extra) as browser:
-                # Schedule the secondary Profile Local State write before the single-window
-                # checks so Chromium's 10s JsonPrefStore commit timer elapses in the background
-                # instead of stalling profile_id() / case_delete() later.
-                browser.settings()
-                original = until("original profile name", lambda: initial_profile_name(browser), browser.proc)
-                created = case_create(browser, persisted=False)
-                if TRACE.enabled:
-                    case_rename(browser, created)
-                    close_settings(browser, "Settings closed before trace cases")
-                    case_drag_before(browser)
-                    check_navigation(browser, until, before_input=TRACE.finish)
-                    app_menu.check_pages(browser, until, settings=True)
-                    case_compact_spaces(browser)
+        # Overlap unclean-recovery's idle exit_type=Crashed disk flush timer with launch #1.
+        with (nullcontext(None) if TRACE.enabled else recovery_session(exe, lib, until)) as finish_recovery:
+            with (nullcontext(None) if TRACE.enabled else search_provider()) as provider:
+                with launch(exe, profile, lib, search_base=None if TRACE.enabled else provider[0],
+                            title=title, **launch_extra) as browser:
+                    # Schedule the secondary Profile Local State write before the single-window
+                    # checks so Chromium's 10s JsonPrefStore commit timer elapses in the background
+                    # instead of stalling profile_id() / case_delete() later.
                     browser.settings()
-                    case_switch(browser, original, {RENAMED: created, original: "Default"})
-                    case_delete(browser, wait_disk=False)
-                else:
-                    close_settings(browser, "Settings closed before search and tab checks")
-                    original_id = only_page(browser)["targetId"]
-                    if include_e2e:
-                        e2e_checks.verify_in_launch(
-                            browser, until, original_id,
-                            restore=lambda: restore_control_page(browser, original_id, title=title),
-                        )
-                    check_search(browser, until, provider)
-                    check_windows(browser, until)
-                    check_navigation(browser, until, before_input=TRACE.finish, original_id=original_id)
-                    restore_control_page(browser, original_id, title=title)
-                    check_tabs(browser, until)
-                    browser.settings()
-                    created = browser.profile_id(NAME)
-                    original = switch_rename_editor(browser, original)
-                    case_rename(browser, created)
-                    case_switch(browser, original, {RENAMED: created, original: "Default"})
+                    original = until("original profile name", lambda: initial_profile_name(browser), browser.proc)
+                    created = case_create(browser, persisted=False)
+                    if TRACE.enabled:
+                        case_rename(browser, created)
+                        close_settings(browser, "Settings closed before trace cases")
+                        case_drag_before(browser)
+                        check_navigation(browser, until, before_input=TRACE.finish)
+                        app_menu.check_pages(browser, until, settings=True)
+                        case_compact_spaces(browser)
+                        browser.settings()
+                        case_switch(browser, original, {RENAMED: created, original: "Default"})
+                        case_delete(browser, wait_disk=False)
+                    else:
+                        close_settings(browser, "Settings closed before search and tab checks")
+                        original_id = only_page(browser)["targetId"]
+                        if include_e2e:
+                            e2e_checks.verify_in_launch(
+                                browser, until, original_id,
+                                restore=lambda: restore_control_page(browser, original_id, title=title),
+                            )
+                        check_search(browser, until, provider)
+                        check_windows(browser, until)
+                        check_navigation(browser, until, before_input=TRACE.finish, original_id=original_id)
+                        restore_control_page(browser, original_id, title=title)
+                        check_tabs(browser, until)
+                        browser.settings()
+                        created = browser.profile_id(NAME)
+                        original = switch_rename_editor(browser, original)
+                        case_rename(browser, created)
+                        case_switch(browser, original, {RENAMED: created, original: "Default"})
+            if finish_recovery is not None:
+                finish_recovery()
         if TRACE.enabled:
             final = names_on_disk(profile)
             if set(final.keys()) != {"Default"}:

@@ -217,12 +217,15 @@ def mark_onboarding_seen(profile, *, retries=10, sleep=time.sleep):
     path.write_text(json.dumps(data), encoding="utf8")
 
 
-def save_session(exe, profile, lib, server, until):
+def _start_save_session(exe, profile, lib, server, until):
     urls = ["http://" + address(server, route) for route in TITLES]
     # An existing user returning after a crash must skip first-run onboarding.
     (profile / "First Run").touch()
     mark_onboarding_seen(profile)
-    with native_launch(exe, profile, lib, "--no-first-run", "--zan-no-onboarding", urls[0]) as (proc, desktop):
+    launch_ctx = native_launch(exe, profile, lib, "--no-first-run", "--zan-no-onboarding", urls[0])
+    proc, desktop = launch_ctx.__enter__()
+    try:
+        t_phase1 = time.monotonic()
         until("first native fixture tab", lambda: desktop.find(TITLES["/first"]), proc, 30)
 
         def first_checkpoint():
@@ -239,14 +242,28 @@ def save_session(exe, profile, lib, server, until):
         else:
             desktop.key(36)
         until("second native fixture tab", lambda: desktop.find(TITLES["/second"]), proc)
-
         nav_ready_at = time.monotonic()
-        high_water = {}
-        last_growth_at = nav_ready_at
-        last_status = ("not evaluated", {})
+        print(f"[timing] unclean phase1_ms={(nav_ready_at - t_phase1) * 1000:.0f}", flush=True)
+    except BaseException:
+        launch_ctx.__exit__(*sys.exc_info())
+        raise
+    return launch_ctx, proc, urls, first, nav_ready_at
 
-        def fixture_ready():
-            nonlocal last_growth_at, last_status
+
+def _poll_session_flush(
+    proc, profile, urls, first, server, nav_ready_at, stop_event, state, *,
+    poll_interval=0.2, timeout=45.0,
+):
+    high_water = {}
+    last_growth_at = nav_ready_at
+    last_status = ("not evaluated", {})
+    try:
+        while not stop_event.is_set():
+            if proc.poll() is not None:
+                state["error"] = RuntimeError(
+                    f"Browser exited prematurely (rc={proc.returncode}) while waiting for second navigation save"
+                )
+                return
             now = time.monotonic()
             marker, sessions, encrypted = fixture_state(profile, urls)
             for name, size in encrypted.items():
@@ -270,39 +287,80 @@ def save_session(exe, profile, lib, server, until):
                 last_growth_at=last_growth_at,
             )
             last_status = (reason, deltas)
-            return ready
+            state["last_status"] = last_status
+            if ready:
+                flush_ms = (now - nav_ready_at) * 1000
+                state["flush_ms"] = flush_ms
+                state["done"] = True
+                print(f"[timing] unclean flush_ms={flush_ms:.0f} reason={reason}", flush=True)
+                return
+            if now - nav_ready_at >= timeout:
+                state["fixture_snapshot"] = (
+                    fixture_state(profile, urls),
+                    dict(server.hits),
+                    deltas,
+                    reason,
+                )
+                state["error"] = RuntimeError(
+                    "Timed out waiting for second navigation saved with exit_type Crashed"
+                )
+                return
+            stop_event.wait(poll_interval)
+    except BaseException as exc:
+        state["error"] = exc
 
-        try:
-            until("second navigation saved with exit_type Crashed", fixture_ready, proc, 45)
-        except RuntimeError:
-            reason, deltas = last_status
-            print(
-                "Fixture state:",
-                fixture_state(profile, urls),
-                dict(server.hits),
-                f"delta={deltas}",
-                f"reason={reason}",
-                flush=True,
-            )
-            raise
-        until("initial renderer and GPU", lambda: roles(proc.pid), proc)
-        no_dumps(profile)
-        old = psutil.Process(proc.pid).children(recursive=True)
-        reason, deltas = last_status
-        print(
-            "Session checkpoints:",
-            first,
-            fixture_state(profile, urls),
-            f"delta={deltas}",
-            f"reason={reason}",
-            flush=True,
-        )
-        proc.kill()
-        if proc.wait(timeout=12) == 0:
-            raise RuntimeError("Expected abrupt exit")
-        _, alive = psutil.wait_procs(old, timeout=10)
-        if alive:
-            raise RuntimeError(f"Previous browser still has live helper PIDs: {[p.pid for p in alive]}")
+
+def _finish_save_session(proc, profile, urls, first, state, poller, until):
+    t_join = time.monotonic()
+    poller.join()
+    join_wait_ms = (time.monotonic() - t_join) * 1000
+    print(f"[timing] unclean phase2_join_wait_ms={join_wait_ms:.0f}", flush=True)
+    if state.get("error") is not None:
+        snapshot = state.get("fixture_snapshot")
+        if snapshot is not None:
+            fixture, hits, deltas, reason = snapshot
+            print("Fixture state:", fixture, hits, f"delta={deltas}", f"reason={reason}", flush=True)
+        raise state["error"]
+    if not state.get("done"):
+        raise RuntimeError("Recovery flush waiter exited without completing")
+    until("initial renderer and GPU", lambda: roles(proc.pid), proc)
+    no_dumps(profile)
+    old = psutil.Process(proc.pid).children(recursive=True)
+    reason, deltas = state["last_status"]
+    print(
+        "Session checkpoints:",
+        first,
+        fixture_state(profile, urls),
+        f"delta={deltas}",
+        f"reason={reason}",
+        flush=True,
+    )
+    proc.kill()
+    if proc.wait(timeout=12) == 0:
+        raise RuntimeError("Expected abrupt exit")
+    _, alive = psutil.wait_procs(old, timeout=10)
+    if alive:
+        raise RuntimeError(f"Previous browser still has live helper PIDs: {[p.pid for p in alive]}")
+
+
+def save_session(exe, profile, lib, server, until):
+    launch_ctx, proc, urls, first, nav_ready_at = _start_save_session(exe, profile, lib, server, until)
+    stop_event = threading.Event()
+    state = {"done": False, "error": None, "last_status": ("not evaluated", {}), "flush_ms": None}
+    poller = threading.Thread(
+        target=_poll_session_flush,
+        args=(proc, profile, urls, first, server, nav_ready_at, stop_event, state),
+        daemon=True,
+    )
+    poller.start()
+    try:
+        _finish_save_session(proc, profile, urls, first, state, poller, until)
+    except BaseException:
+        stop_event.set()
+        poller.join(timeout=5)
+        launch_ctx.__exit__(*sys.exc_info())
+        raise
+    launch_ctx.__exit__(None, None, None)
 
 
 def recovery_failure(profile, server, before, buttons, windows):
@@ -401,7 +459,11 @@ def native_restart(exe, profile, lib, server, until):
             raise RuntimeError("Native browser exited uncleanly after verification")
 
 
-def verify_recovery(exe, lib, until):
+@contextmanager
+def recovery_session(exe, lib, until):
+    """Run unclean-recovery Phase 1 up front, poll disk flush in a daemon thread,
+    and yield a finish() callable that runs Phase 2 (kill, wind_down, restart).
+    All resources are always cleaned up on exit, even if the caller raises."""
     # HTTPServer would block on reverse DNS for the unused loopback hostname.
     with ThreadingTCPServer(("127.0.0.1", 0), Page) as server:
         server.daemon_threads = True
@@ -410,9 +472,59 @@ def verify_recovery(exe, lib, until):
         serving.start()
         try:
             with scratch("zan-unclean-") as profile:
-                save_session(exe, profile, lib, server, until)
-                native_restart(exe, profile, lib, server, until)
+                launch_ctx, proc, urls, first, nav_ready_at = _start_save_session(
+                    exe, profile, lib, server, until
+                )
+                stop_event = threading.Event()
+                state = {"done": False, "error": None, "last_status": ("not evaluated", {}), "flush_ms": None}
+                poller = threading.Thread(
+                    target=_poll_session_flush,
+                    args=(proc, profile, urls, first, server, nav_ready_at, stop_event, state),
+                    daemon=True,
+                )
+                poller.start()
+                first_closed = False
+                finished = False
+
+                def close_first(exc_type=None, exc=None, tb=None):
+                    nonlocal first_closed
+                    if first_closed:
+                        return
+                    first_closed = True
+                    launch_ctx.__exit__(exc_type, exc, tb)
+
+                def finish():
+                    nonlocal finished
+                    if finished:
+                        return
+                    _finish_save_session(proc, profile, urls, first, state, poller, until)
+                    close_first(None, None, None)
+                    t_restart = time.monotonic()
+                    native_restart(exe, profile, lib, server, until)
+                    print(
+                        f"[timing] unclean phase2_restart_ms={(time.monotonic() - t_restart) * 1000:.0f}",
+                        flush=True,
+                    )
+                    print("PASS both native rows and both fresh loopback requests after abrupt exit", flush=True)
+                    finished = True
+
+                try:
+                    yield finish
+                except BaseException as exc:
+                    stop_event.set()
+                    poller.join(timeout=5)
+                    close_first(type(exc), exc, exc.__traceback__)
+                    raise
+                else:
+                    if not finished:
+                        stop_event.set()
+                        poller.join(timeout=5)
+                        close_first(RuntimeError, RuntimeError("recovery_session exited before finish()"), None)
         finally:
             server.shutdown()
             serving.join()
-    print("PASS both native rows and both fresh loopback requests after abrupt exit", flush=True)
+
+
+def verify_recovery(exe, lib, until):
+    with recovery_session(exe, lib, until) as finish:
+        finish()
