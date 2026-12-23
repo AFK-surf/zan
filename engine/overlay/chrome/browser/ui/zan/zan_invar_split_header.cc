@@ -172,7 +172,11 @@ class ZanInvarSplitHeader final : public views::View {
     }
 #elif BUILDFLAG(IS_WIN)
     ZanWinVsyncPump::Get()->RegisterSurface(Key(), GetWidget());
-    if (!remote && browser_) {
+    if (remote) {
+      remote_fallback_sub_ = RegisterWinRemoteFallbackCallback(
+          base::BindRepeating(&ZanInvarSplitHeader::OnWinRemoteFallback,
+                              weak_.GetWeakPtr()));
+    } else if (browser_) {
       const BrowserWindowInterface* bwi = browser_.get();
       obstruction_browser_key_ = reinterpret_cast<uintptr_t>(bwi);
       SetWinChildHwndTopObstruction(bwi, this, true);
@@ -197,6 +201,7 @@ class ZanInvarSplitHeader final : public views::View {
     weak_.InvalidateWeakPtrs();
     last_.clear();
 #if BUILDFLAG(IS_WIN)
+    remote_fallback_sub_ = {};
     if (obstruction_browser_key_) {
       SetWinChildHwndTopObstruction(
           reinterpret_cast<const BrowserWindowInterface*>(
@@ -218,10 +223,26 @@ class ZanInvarSplitHeader final : public views::View {
 #if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)
     SyncRemoteLayer(loader_, id, nullptr, 0);
 #endif
-    auto* owner = loader_.get();
+    ZanInvarLoader* owner = loader_.get();
+    loader_ = nullptr;
     DetachInvarNativeViewPlatform(host_, owner->native_view()(id));
     owner->detach()(id);
   }
+
+#if BUILDFLAG(IS_WIN)
+  void OnWinRemoteFallback() {
+    remote_fallback_sub_ = {};
+    if (!mounted() || !loader_ || loader_ == ZanInvarLoader::Get()) return;
+    const bool was_visible = GetVisible();
+    Release();
+    if (was_visible && Mount()) {
+      Sync();
+      Push();
+    } else {
+      SetVisible(false);
+    }
+  }
+#endif
 
   void Push() {
     if (!mounted() || !browser_ || !GetWidget()) return;
@@ -335,6 +356,7 @@ class ZanInvarSplitHeader final : public views::View {
   raw_ptr<views::View> anchor_;
   raw_ptr<ZanInvarLoader> loader_ = nullptr;
 #if BUILDFLAG(IS_WIN)
+  base::CallbackListSubscription remote_fallback_sub_;
   uintptr_t obstruction_browser_key_ = 0;
 #endif
   int surface_ = -1;

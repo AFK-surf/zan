@@ -231,7 +231,9 @@ bool ZanEmptyNtpController::AttachTexture() {
     RemoveTexture(false);
     return false;
   }
-  pending_initial_focus_ = host_->GetWidget()->IsActive();
+  pending_initial_focus_ = remounting_after_fallback_
+                               ? (fallback_had_focus_ && host_->GetWidget()->IsActive())
+                               : host_->GetWidget()->IsActive();
   return true;
 }
 
@@ -427,9 +429,16 @@ void ZanEmptyNtpController::SyncMount() {
     SetEmptyNtpMountedForView(multi_contents_view_, true);
   }
 #if BUILDFLAG(IS_WIN)
+  if (use_remote_ntp) {
+    remote_fallback_sub_ = RegisterWinRemoteFallbackCallback(
+        base::BindRepeating(&ZanEmptyNtpController::OnWinRemoteFallback,
+                            alive_weak_.GetWeakPtr()));
+  }
   SyncLegacyHwndObstruction(owner_ != ZanInvarLoader::RemoteIfLoaded());
   // Either the snapshot or the first non-empty layout can arrive last.
-  pending_initial_focus_ = host_->GetWidget()->IsActive();
+  pending_initial_focus_ = remounting_after_fallback_
+                               ? (fallback_had_focus_ && host_->GetWidget()->IsActive())
+                               : host_->GetWidget()->IsActive();
   ZanWinVsyncPump::Get()->RegisterSurface(reinterpret_cast<uint64_t>(this),
                                           host_->GetWidget());
   ZanWinVsyncPump::Get()->Kick(reinterpret_cast<uint64_t>(this));
@@ -458,6 +467,7 @@ bool ZanEmptyNtpController::Unmount(bool host_is_deleting) {
   reply_id_ = -1;
 #endif
 #if BUILDFLAG(IS_WIN)
+  remote_fallback_sub_ = {};
   SyncLegacyHwndObstruction(false);
   pending_initial_focus_ = false;
   preparing_reveal_ = false;
@@ -508,6 +518,38 @@ bool ZanEmptyNtpController::Unmount(bool host_is_deleting) {
 #endif
   return true;
 }
+
+#if BUILDFLAG(IS_WIN)
+void ZanEmptyNtpController::OnWinRemoteFallback() {
+  remote_fallback_sub_ = {};
+  if (surface_id_ <= 0 || !owner_ || owner_ == ZanInvarLoader::Get()) {
+    return;
+  }
+  const bool had_focus =
+      native_view_ != 0 &&
+      InvarNativeViewHasFocusPlatform(reinterpret_cast<void*>(native_view_));
+  std::optional<base::DictValue> saved_snapshot;
+  if (cached_snapshot_) {
+    saved_snapshot = cached_snapshot_->Clone();
+  }
+  if (!Unmount()) {
+    return;
+  }
+  auto alive = alive_weak_.GetWeakPtr();
+  remounting_after_fallback_ = true;
+  fallback_had_focus_ = had_focus;
+  SyncMount();
+  if (!alive) {
+    return;
+  }
+  remounting_after_fallback_ = false;
+  fallback_had_focus_ = false;
+  if (saved_snapshot && !cached_snapshot_) {
+    cached_snapshot_ = std::move(saved_snapshot);
+    PushCachedSnapshotLocked(/*force_push=*/true);
+  }
+}
+#endif
 
 bool ZanEmptyNtpController::OwnsView() const {
 #if BUILDFLAG(IS_WIN)

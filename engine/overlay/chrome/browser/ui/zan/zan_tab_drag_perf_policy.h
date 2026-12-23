@@ -107,6 +107,7 @@ inline int64_t ClampDragFrameIntervalUs(double refresh_hz) {
 struct PendingDragMoveRequest {
   int tab_id = -1;
   int32_t reply_surface_id = 0;
+  uint64_t mount_gen = 0;
   uint64_t req_id = 0;
 };
 

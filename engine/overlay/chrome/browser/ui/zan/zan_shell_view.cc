@@ -54,6 +54,7 @@
 #include "chrome/browser/ui/zan/zan_window_group.h"
 #if BUILDFLAG(IS_WIN)
 #include "chrome/browser/ui/zan/zan_invar_texture_view_win.h"
+#include "chrome/browser/ui/zan/zan_remote_gpu_win.h"
 #include "ui/views/win/hwnd_util.h"
 #endif
 #include "components/sessions/core/session_id.h"
@@ -130,30 +131,15 @@ ZanShellView::ZanShellView(
 
   invar_host_ = AddChildView(std::make_unique<views::NativeViewHost>());
 #if BUILDFLAG(IS_WIN)
+  auto* sidebar_loader = ZanInvarLoader::ForSidebar();
   const bool use_remote_sidebar =
-      ZanInvarLoader::ForSidebar() == ZanInvarLoader::RemoteIfLoaded();
-  if (!use_remote_sidebar && IsWinTextureEmbedEnabled()) {
-    invar_texture_view_ =
-        AddChildView(std::make_unique<ZanInvarTextureViewWin>("sidebar"));
-    invar_texture_view_->SetVisible(false);
-    invar_texture_view_->SetInteractive(true);
-    invar_texture_view_->SetInvokeJsonCallback(base::BindRepeating(
-        &ZanShellView::OnWinFlyoutTextureInvokeJson,
-        weak_factory_.GetWeakPtr()));
-    invar_texture_view_->SetDragRectsCallback(base::BindRepeating(
-        &ZanShellView::OnWinFlyoutTextureDragRects,
-        weak_factory_.GetWeakPtr()));
-    invar_texture_view_->SetUnhandledKeyCallback(base::BindRepeating(
-        [](base::WeakPtr<ZanShellView> self, uint32_t key,
-           uint32_t mods) -> bool {
-          return self ? self->OnWinFlyoutTextureUnhandledKey(key, mods) : false;
-        },
-        weak_factory_.GetWeakPtr()));
-    invar_texture_view_->SetHaltedCallback(base::BindRepeating(
-        &ZanShellView::OnWinFlyoutTextureHalted, weak_factory_.GetWeakPtr()));
-    invar_texture_view_->SetFrameStateCallback(base::BindRepeating(
-        &ZanShellView::OnWinFlyoutTextureFrameStateChanged,
-        weak_factory_.GetWeakPtr()));
+      sidebar_loader == ZanInvarLoader::RemoteIfLoaded();
+  if (use_remote_sidebar) {
+    win_remote_fallback_sub_ = RegisterWinRemoteFallbackCallback(
+        base::BindRepeating(&ZanShellView::OnWinRemoteFallback,
+                            weak_factory_.GetWeakPtr()));
+  } else {
+    EnsureWinTextureView();
   }
 #endif
   auto anchor = std::make_unique<views::View>();
@@ -498,6 +484,73 @@ void ZanShellView::NotifyOverlaySnapshotUpdated(
 }
 
 #if BUILDFLAG(IS_WIN)
+void ZanShellView::EnsureWinTextureView() {
+  if (invar_texture_view_ || !IsWinTextureEmbedEnabled()) {
+    return;
+  }
+  invar_texture_view_ =
+      AddChildView(std::make_unique<ZanInvarTextureViewWin>("sidebar"));
+  invar_texture_view_->SetVisible(false);
+  invar_texture_view_->SetInteractive(true);
+  invar_texture_view_->SetInvokeJsonCallback(base::BindRepeating(
+      &ZanShellView::OnWinFlyoutTextureInvokeJson, weak_factory_.GetWeakPtr()));
+  invar_texture_view_->SetDragRectsCallback(base::BindRepeating(
+      &ZanShellView::OnWinFlyoutTextureDragRects, weak_factory_.GetWeakPtr()));
+  invar_texture_view_->SetUnhandledKeyCallback(base::BindRepeating(
+      [](base::WeakPtr<ZanShellView> self, uint32_t key,
+         uint32_t mods) -> bool {
+        return self ? self->OnWinFlyoutTextureUnhandledKey(key, mods) : false;
+      },
+      weak_factory_.GetWeakPtr()));
+  invar_texture_view_->SetHaltedCallback(base::BindRepeating(
+      &ZanShellView::OnWinFlyoutTextureHalted, weak_factory_.GetWeakPtr()));
+  invar_texture_view_->SetFrameStateCallback(base::BindRepeating(
+      &ZanShellView::OnWinFlyoutTextureFrameStateChanged,
+      weak_factory_.GetWeakPtr()));
+}
+
+void ZanShellView::OnWinRemoteFallback() {
+  win_remote_fallback_sub_ = {};
+  if (IsWinTextureEmbedEnabled()) {
+    EnsureWinTextureView();
+    if (invar_texture_view_) {
+      invar_texture_view_->SetBoundsRect(GetContentsBounds());
+      if (GetWidget()) {
+        invar_texture_view_->SetBlurCallback(base::BindRepeating(
+            &ZanShellView::DismissSidebarTransientPopovers,
+            weak_factory_.GetWeakPtr()));
+      }
+    }
+  }
+  if (invar_sidebar_) {
+    if (!invar_sidebar_->ReattachLocalAfterRemoteFallback()) {
+      if (overlay_) {
+        overlay_->SetInvarSidebar(nullptr);
+      }
+      if (mru_switcher_) {
+        mru_switcher_->SetInvarSidebar(nullptr);
+      }
+      invar_sidebar_.reset();
+      if (shortcut_token_ != 0 && browser_) {
+        UnregisterShortcutHandler(browser_, shortcut_token_);
+        shortcut_token_ = 0;
+      }
+      if (toast_handler_token_ != 0 && browser_) {
+        UnregisterToastHandler(browser_, toast_handler_token_);
+        toast_handler_token_ = 0;
+      }
+      needs_fallback_toolbar_ = true;
+      SetTopToolbarVisible(browser_, true);
+      return;
+    }
+    SyncInsets();
+    SyncWinFlyoutTextureHost();
+    invar_sidebar_->OnHostBoundsChanged();
+    invar_sidebar_->PushSnapshot();
+  }
+  RefreshTopToolbar(browser_);
+}
+
 bool ZanShellView::IsEmptyNtpShowingLegacyHwnd() const {
   return empty_ntp_ && empty_ntp_->IsShowingLegacyHwnd();
 }

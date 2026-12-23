@@ -105,9 +105,15 @@ class ZanInvarSidebar {
   std::vector<Reply> replies;
   WeakFactory weak_factory_{this};
 
+  uint64_t mount_gen_ = 0;
   std::string GetActiveProfileId() const { return active_pid; }
   void Reply(int32_t sid, uint64_t rid, bool ok, base::Value value) {
     replies.push_back({sid, rid, ok, std::move(value)});
+  }
+  void ReplyForMount(int32_t sid, uint64_t gen, uint64_t rid, bool ok,
+                     base::Value value) {
+    if (gen != mount_gen_) return;
+    Reply(sid, rid, ok, std::move(value));
   }
   void Invoke(const std::string& method, const base::DictValue& params, int32_t reply_surface_id, uint64_t req_id) {
 BRANCH_SLOT

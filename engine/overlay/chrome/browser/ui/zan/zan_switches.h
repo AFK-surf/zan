@@ -19,6 +19,9 @@ inline constexpr char kDisableZanWinTextureEmbedSwitch[] =
 inline constexpr char kZanWinRemoteGpuSwitch[] = "zan-win-remote-gpu";
 inline constexpr char kDisableZanWinRemoteGpuSwitch[] =
     "disable-zan-win-remote-gpu";
+#if BUILDFLAG(IS_WIN)
+inline constexpr char kZanRemoteLibSwitch[] = "zan-remote-lib";
+#endif
 inline constexpr char kZanWinTextureProbeSwitch[] = "zan-win-texture-probe";
 inline constexpr char kDisableZanBackdropSwitch[] = "disable-zan-backdrop";
 inline constexpr int kZanShellViewId = 0x5A414E01;
@@ -39,6 +42,8 @@ std::string GetWinTextureProbeMode();
 base::FilePath GetInvarLibraryPath();
 #endif
 #if BUILDFLAG(IS_WIN)
+bool HasExplicitInvarLibSwitch();
+bool HasExplicitRemoteLibSwitch();
 base::FilePath GetRemoteLibraryPath();
 base::FilePath GetGpuReplayLibraryPath();
 #endif

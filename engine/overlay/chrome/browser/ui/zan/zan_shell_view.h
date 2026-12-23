@@ -6,6 +6,7 @@
 #include <optional>
 #include <string>
 
+#include "base/callback_list.h"
 #include "base/functional/callback.h"
 #include "base/memory/raw_ptr.h"
 #include "base/memory/weak_ptr.h"
@@ -205,6 +206,8 @@ class ZanShellView : public views::View,
   void ScheduleThemeBoundsNotification();
   bool theme_notification_pending_ = false;
 #if BUILDFLAG(IS_WIN)
+  void EnsureWinTextureView();
+  void OnWinRemoteFallback();
   void SyncWinFlyoutTextureHost(ShadowFrameView* shadow = nullptr);
   void OnWinFlyoutTextureHalted();
   void OnWinFlyoutTextureFrameStateChanged();
@@ -254,6 +257,7 @@ class ZanShellView : public views::View,
   raw_ptr<views::NativeViewHost> invar_host_ = nullptr;
 #if BUILDFLAG(IS_WIN)
   raw_ptr<ZanInvarTextureViewWin> invar_texture_view_ = nullptr;
+  base::CallbackListSubscription win_remote_fallback_sub_;
   bool win_flyout_texture_fallback_ = false;
   bool win_flyout_texture_active_ = false;
   bool deferred_invar_init_pending_ = false;

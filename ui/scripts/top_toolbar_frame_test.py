@@ -41,6 +41,9 @@ template<class T> struct WeakFactory {
 auto BindOnce(auto method, auto weak, auto... args) {
   return [=] { if (weak) (weak.ptr->*method)(args...); };
 }
+auto BindRepeating(auto method, auto weak, auto... args) {
+  return [=] { if (weak) (weak.ptr->*method)(args...); };
+}
 }
 
 namespace views { class View {}; }
@@ -84,6 +87,7 @@ void DetachInvarNativeViewPlatform(auto...) {}
 void SyncRemoteLayer(auto...) {}
 struct ZanInvarTopToolbar {
   base::WeakFactory<ZanInvarTopToolbar> weak_{this};
+  base::WeakFactory<ZanInvarTopToolbar> alive_weak_{this};
   std::shared_ptr<BrowserView> browser_ = std::make_shared<BrowserView>();
   ZanInvarTopToolbar *sidebar_ = this, *host_ = this;
   struct Loader {
@@ -96,6 +100,8 @@ struct ZanInvarTopToolbar {
   ToolbarInsets insets_;
   ToolbarDragRects drag_;
   std::string last_;
+  int remote_fallback_sub_ = 0;
+  void OnWinRemoteFallback() {}
   int surface_ = -1, state_ = 0, anchor_ = 0, snapshot_syncs = 0;
   auto* GetWidget() { return browser_.get(); }
   bool IsAttached() const { return true; }
@@ -193,6 +199,9 @@ template<class T> struct WeakFactory {
 auto BindOnce(auto method, auto weak, auto... args) {
   return [=] { if (weak) (weak.ptr->*method)(args...); };
 }
+auto BindRepeating(auto method, auto weak, auto... args) {
+  return [=] { if (weak) (weak.ptr->*method)(args...); };
+}
 }
 
 namespace views { class View {}; }
@@ -231,8 +240,10 @@ struct ZanOverlayWidget {
 void SyncRemoteLayer(auto...) {}
 bool AttachInvarNativeViewPlatform(auto...) { return true; }
 void DetachInvarNativeViewPlatform(auto...) {}
+int RegisterWinRemoteFallbackCallback(auto) { return 0; }
 struct ZanInvarTopToolbar {
   base::WeakFactory<ZanInvarTopToolbar> weak_{this};
+  base::WeakFactory<ZanInvarTopToolbar> alive_weak_{this};
   std::shared_ptr<WinFrame> browser_ = std::make_shared<WinFrame>();
   ZanInvarTopToolbar *sidebar_ = this, *host_ = this;
   struct Loader {
@@ -245,6 +256,8 @@ struct ZanInvarTopToolbar {
   ToolbarInsets insets_;
   ToolbarDragRects drag_;
   std::string last_;
+  int remote_fallback_sub_ = 0;
+  void OnWinRemoteFallback() {}
   int surface_ = -1, state_ = 0, anchor_ = 0, snapshot_syncs = 0;
   auto* GetWidget() { return browser_.get(); }
   bool IsAttached() const { return true; }

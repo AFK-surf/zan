@@ -6,9 +6,11 @@
 #include <optional>
 #include <string>
 
+#include "base/callback_list.h"
 #include "base/memory/raw_ptr.h"
 #include "base/memory/weak_ptr.h"
 #include "base/values.h"
+#include "build/build_config.h"
 #include "chrome/browser/ui/zan/zan_webview_drag_policy.h"
 #include "ui/gfx/geometry/point.h"
 #include "ui/gfx/native_ui_types.h"
@@ -68,10 +70,16 @@ class ZanDragCardWidget : public views::WidgetObserver {
   void* ViewOfId() const;
   bool Owns() const;
   void OnRemotePresented();
+#if BUILDFLAG(IS_WIN)
+  void OnWinRemoteFallback();
+#endif
 
   raw_ptr<views::Widget> parent_;
   std::unique_ptr<views::Widget> widget_;
   raw_ptr<ZanInvarLoader> owner_ = nullptr;
+#if BUILDFLAG(IS_WIN)
+  base::CallbackListSubscription remote_fallback_sub_;
+#endif
   raw_ptr<views::NativeViewHost> host_ = nullptr;
   int32_t surface_id_ = -1;
   uintptr_t view_ = 0;

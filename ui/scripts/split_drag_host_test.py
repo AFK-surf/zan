@@ -442,10 +442,16 @@ class ZanInvarSidebar {
     ++pushes;
     if (auto cb = on_push) cb();
   }
+  uint64_t mount_gen_ = 0;
   void Reply(int32_t, uint64_t, bool ok, const base::Value& v) {
     replied = true;
     last_ok = ok;
     last_val = v.is_string() ? v.GetString() : (ok ? "true" : "false");
+  }
+  void ReplyForMount(int32_t sid, uint64_t gen, uint64_t rid, bool ok,
+                     const base::Value& v) {
+    if (gen != mount_gen_) return;
+    Reply(sid, rid, ok, v);
   }
 
   zan::SplitDragTabState ReadSplitDragTabState(TabStripModel* model,

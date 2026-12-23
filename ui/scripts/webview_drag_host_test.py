@@ -643,9 +643,17 @@ class ZanInvarSidebar {{
     last_detach_drop_x = params.FindInt("dropX").value_or(-1);
     Reply(s, r, true, base::Value(true));
   }}
+  uint64_t mount_gen_ = 0;
+  int reply_count = 0;
   void Reply(int32_t, uint64_t, bool ok, const base::Value& value) {{
+    ++reply_count;
     last_reply_ok = ok;
     last_reply_val = value;
+  }}
+  void ReplyForMount(int32_t sid, uint64_t gen, uint64_t rid, bool ok,
+                     const base::Value& value) {{
+    if (gen != mount_gen_) return;
+    Reply(sid, rid, ok, value);
   }}
 }};
 
@@ -1141,6 +1149,19 @@ int main() {{
   Check(sb.last_reply_val.GetIfDict() &&
             sb.last_reply_val.GetIfDict()->FindBool("cardShown") == true,
         "frame-boundary flush reports live cardShown=true once presented");
+
+  // Stale mount_gen after fallback: superseded move reply and deferred frame flush are dropped.
+  sb.HandleTabDragUpdate(&model, move_p, 1, 306);  // deferred at current mount_gen_
+  ++sb.mount_gen_;
+  const int replies_before_stale_supersede = sb.reply_count;
+  sb.HandleTabDragUpdate(&model, move_p, 1, 307);  // supersedes stale 306; FlushSupersededDragMoveReply must drop 306
+  Check(sb.reply_count == replies_before_stale_supersede,
+        "superseded move reply from stale mount_gen is dropped");
+  ++sb.mount_gen_;
+  const int replies_before_stale_flush = sb.reply_count;
+  sb.OnDragMoveFrameFlush();  // pending 307 has old mount_gen; must be skipped
+  Check(sb.reply_count == replies_before_stale_flush,
+        "OnDragMoveFrameFlush skips pending drag move from stale mount_gen");
   base::TimeTicks::auto_step_us = 20000;
 
   // Legacy kSidebar move without row geometry still hides an active drag card:

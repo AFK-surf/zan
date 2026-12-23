@@ -199,6 +199,7 @@ struct TabStripModelChange {};
 struct TabStripSelectionChange {};
 struct SplitTabChange {};
 struct Sidebar {
+  static ZanInvarLoader* SurfaceLoader() { return ZanInvarLoader::ForSidebar(); }
   void OnTabStripModelChanged(TabStripModel*, const TabStripModelChange&, const TabStripSelectionChange&);
   void OnSplitTabChanged(const SplitTabChange&);
   void PushSnapshot() {}
@@ -316,6 +317,13 @@ struct ZanOverlayWidget {
   }
   int hidden_cleanups=0;
   int parks=0;
+  struct RawLoaderPtr {
+    ZanInvarLoader* p = nullptr;
+    ZanInvarLoader* get() const { return p; }
+    explicit operator bool() const { return p != nullptr; }
+  };
+  RawLoaderPtr owner_;
+  ZanInvarLoader* SurfaceLoader() const;
   void ParkRemoteLayer(ZanInvarLoader* loader, int id) {
     assert(loader == OverlayLoader() && id == invar_surface_id_);
     ++parks;

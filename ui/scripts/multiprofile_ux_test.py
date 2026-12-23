@@ -1961,6 +1961,7 @@ void SyncInvarNativeViewBoundsPlatform(views::NativeViewHost*, void*) {
         + r"""
 class ZanOverlayWidget {
  public:
+  ZanInvarLoader* SurfaceLoader() const { return OverlayLoader(); }
   struct MockSidebar {
     int stop_omnibox_calls = 0;
     std::string active_profile_id = "Default";
@@ -2998,6 +2999,8 @@ namespace base { struct SequencedTaskRunner {
 }; }
 void DetachInvarNativeViewPlatform(void*, void*) {}
 struct ZanOverlayWidget {
+  ZanInvarLoader* owner_ = nullptr;
+  ZanInvarLoader* SurfaceLoader() const { return OverlayLoader(); }
   Sidebar sidebar;
   Sidebar* invar_sidebar_ = &sidebar;
   views::Widget* browser_widget_ = nullptr;

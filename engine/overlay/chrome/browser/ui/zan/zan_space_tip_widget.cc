@@ -4,6 +4,7 @@
 #include <utility>
 #include <vector>
 
+#include "base/functional/bind.h"
 #include "base/json/json_writer.h"
 #include "base/location.h"
 #include "base/no_destructor.h"
@@ -104,6 +105,9 @@ void ZanSpaceTipWidget::UnregisterInstance() {
 }
 
 void ZanSpaceTipWidget::DetachInvarSurface() {
+#if BUILDFLAG(IS_WIN)
+  remote_fallback_sub_ = {};
+#endif
   ZanInvarLoader* loader = owner_;
   if (invar_attached_ && invar_host_) {
     void* nv = (invar_surface_id_ > 0 && loader && loader->is_loaded())
@@ -199,6 +203,9 @@ bool ZanSpaceTipWidget::Show(views::Widget* anchor_widget,
         widget_->SetContentsView(std::make_unique<views::NativeViewHost>());
   }
 
+  if (invar_surface_id_ > 0 && owner_ != loader) {
+    DetachInvarSurface();
+  }
   if (invar_surface_id_ <= 0) {
     owner_ = loader;
     const auto& vtable = GetSpaceTipVtable();
@@ -229,6 +236,13 @@ bool ZanSpaceTipWidget::Show(views::Widget* anchor_widget,
       return false;
     }
     RegisterInstance();
+#if BUILDFLAG(IS_WIN)
+    if (owner_ == ZanInvarLoader::RemoteIfLoaded()) {
+      remote_fallback_sub_ = RegisterWinRemoteFallbackCallback(
+          base::BindRepeating(&ZanSpaceTipWidget::OnWinRemoteFallback,
+                              weak_factory_.GetWeakPtr()));
+    }
+#endif
   }
 
   if (!invar_attached_ && invar_host_) {
@@ -286,21 +300,30 @@ bool ZanSpaceTipWidget::Show(views::Widget* anchor_widget,
 
   visible_ = true;
   widget_->ShowInactive();
-  if (invar_attached_ && invar_host_ && invar_surface_id_ > 0 &&
-      loader->is_loaded()) {
-    void* nv = loader->native_view()(invar_surface_id_);
+  if (invar_attached_ && invar_host_ && invar_surface_id_ > 0 && owner_ &&
+      owner_->is_loaded()) {
+    void* nv = owner_->native_view()(invar_surface_id_);
     if (nv) {
       SyncInvarNativeViewBoundsPlatform(invar_host_, nv);
 #if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)
-      if (loader == ZanInvarLoader::RemoteIfLoaded()) {
+      if (owner_ == ZanInvarLoader::RemoteIfLoaded()) {
         widget_->LayoutRootViewIfNecessary();
-        SyncRemoteLayer(loader, invar_surface_id_, invar_host_, 0);
+        SyncRemoteLayer(owner_, invar_surface_id_, invar_host_, 0);
       }
 #endif
     }
   }
   return true;
 }
+
+#if BUILDFLAG(IS_WIN)
+void ZanSpaceTipWidget::OnWinRemoteFallback() {
+  remote_fallback_sub_ = {};
+  if (invar_surface_id_ > 0 && owner_ && owner_ != ZanInvarLoader::Get()) {
+    Destroy();
+  }
+}
+#endif
 
 void ZanSpaceTipWidget::Hide() {
   if (!visible_) {

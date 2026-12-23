@@ -437,8 +437,14 @@ struct ZanInvarSidebar {
       SchedulePinSync();
     });
   }
+  uint64_t mount_gen_ = 0;
   void Reply(int, uint64_t, bool ok, base::Value value) {
     reply = ok ? "ok" : value.GetString();
+  }
+  void ReplyForMount(int sid, uint64_t gen, uint64_t rid, bool ok,
+                     base::Value value) {
+    if (gen != mount_gen_) return;
+    Reply(sid, rid, ok, std::move(value));
   }
   bool UnloadTabAtIndex(BrowserWindowInterface*, TabStripModel* model, int i) {
     model->GetWebContentsAt(i)->asleep = true;

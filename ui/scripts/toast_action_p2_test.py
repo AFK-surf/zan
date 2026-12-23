@@ -252,6 +252,9 @@ template <class F, class T>
 OnceClosure BindOnce(F f, T* p) {{
   return {{[f, p]() {{ (p->*f)(); }}}};
 }}
+struct CallbackListSubscription {{}};
+template <class F, class... A>
+OnceClosure BindRepeating(F, A...) {{ return {{}}; }}
 template <class F, class T>
 OnceClosure BindOnce(F f, WeakPtr<T> p, uint64_t g, OnceClosure c) {{
   auto sp = std::make_shared<OnceClosure>(std::move(c));
@@ -364,6 +367,7 @@ static void SyncRemoteLayer(ZanInvarLoader* owner, int id, views::NativeViewHost
 static void DetachInvarNativeViewPlatform(void*, void*) {{}}
 static bool AttachInvarNativeViewPlatform(void*, void*, bool, uint64_t) {{ return true; }}
 static void SyncInvarNativeViewBoundsPlatform(void*, void*) {{}}
+[[maybe_unused]] static base::CallbackListSubscription RegisterWinRemoteFallbackCallback(base::OnceClosure) {{ return {{}}; }}
 
 namespace zan {{
 
@@ -387,7 +391,9 @@ class ZanToastWidget {{
   base::OnceClosure on_action_;
   uint64_t show_generation_ = 0;
   OneShotTimer dismiss_timer_;
+  base::CallbackListSubscription remote_fallback_sub_;
   base::WeakPtrFactory<ZanToastWidget> weak_factory_{{this}};
+  void OnWinRemoteFallback();
 
   void RegisterActiveToast() {{}}
   void UnregisterActiveToast() {{}}

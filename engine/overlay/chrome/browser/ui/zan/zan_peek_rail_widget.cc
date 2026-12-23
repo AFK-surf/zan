@@ -159,6 +159,7 @@ bool ZanPeekRailWidget::Attach() {
     surface_id_ = loader->attach_ex()(kKind, kind_len, /*clear_bg=*/1,
                                       embed_flags, &vtable, host_ctx);
   }
+  owner_ = loader;
   void* nv = ViewOfId();
   if (!nv || !MountPeekRailViewPlatform(host_, nv)) {
     // Never mounted: the id is still this attach's, detached as its own.
@@ -166,6 +167,7 @@ bool ZanPeekRailWidget::Attach() {
       loader->detach()(surface_id_);
     }
     surface_id_ = -1;
+    owner_ = nullptr;
     return false;
   }
   lease_.Begin(token, reinterpret_cast<uintptr_t>(nv));
@@ -177,6 +179,11 @@ bool ZanPeekRailWidget::Attach() {
 #if BUILDFLAG(IS_WIN)
   ZanWinVsyncPump::Get()->RegisterSurface(reinterpret_cast<uint64_t>(this),
                                           widget_.get());
+  if (IsRemoteRail(owner_)) {
+    remote_fallback_sub_ = RegisterWinRemoteFallbackCallback(
+        base::BindRepeating(&ZanPeekRailWidget::OnWinRemoteFallback,
+                            weak_factory_.GetWeakPtr()));
+  }
 #endif
   widget_->SetOpacity(0);
   widget_->ShowInactive();
@@ -184,9 +191,8 @@ bool ZanPeekRailWidget::Attach() {
 }
 
 void* ZanPeekRailWidget::ViewOfId() const {
-  ZanInvarLoader* loader = RailLoader();
-  return surface_id_ > 0 && loader->is_loaded()
-             ? loader->native_view()(surface_id_)
+  return surface_id_ > 0 && owner_ && owner_->is_loaded()
+             ? owner_->native_view()(surface_id_)
              : nullptr;
 }
 
@@ -197,13 +203,14 @@ bool ZanPeekRailWidget::drawing() const {
 }
 
 bool ZanPeekRailWidget::remote() const {
-  return IsRemoteRail(RailLoader());
+  ZanInvarLoader* loader = owner_;
+  return IsRemoteRail(loader ? loader : RailLoader());
 }
 
 bool ZanPeekRailWidget::remote_presented() const {
 #if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)
   return watching_ && drawing() &&
-         RemoteLayerPresented(RailLoader(), surface_id_);
+         RemoteLayerPresented(owner_, surface_id_);
 #else
   return false;
 #endif
@@ -228,7 +235,7 @@ void ZanPeekRailWidget::SetBoundsInScreen(const gfx::Rect& bounds) {
 #if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)
   if (remote()) {
     widget_->LayoutRootViewIfNecessary();
-    SyncRemoteLayer(RailLoader(), surface_id_, host_, 0);
+    SyncRemoteLayer(owner_, surface_id_, host_, 0);
   }
 #endif
   SyncInvarNativeViewBoundsPlatform(host_, ViewOfId());
@@ -264,7 +271,10 @@ void ZanPeekRailWidget::Push(base::DictValue state, bool shown) {
   root.Set("peekRailOnly", true);
   root.Set("peekRail", std::move(state));
   std::optional<std::string> payload = base::WriteJson(root);
-  ZanInvarLoader* loader = RailLoader();
+  ZanInvarLoader* loader = owner_;
+  if (!loader || !loader->is_loaded()) {
+    return;
+  }
   const bool changed = payload && *payload != last_payload_;
   if (changed) {
     last_payload_ = *payload;
@@ -304,20 +314,21 @@ void ZanPeekRailWidget::Cancel() {
   if (watching_) {
     watching_ = false;
     if (lease_.Owns(reinterpret_cast<uintptr_t>(ViewOfId())))
-      SyncRemoteLayer(RailLoader(), surface_id_, nullptr, 0);
+      SyncRemoteLayer(owner_, surface_id_, nullptr, 0);
   }
 #endif
   if (const uint64_t ticket = lease_.ticket()) {
     Receipts().erase(ticket);
     lease_.Asked(0);
-    if (surface_id_ > 0) {
-      RailLoader()->cancel_presented()(surface_id_, ticket);
+    if (surface_id_ > 0 && owner_ && owner_->cancel_presented()) {
+      owner_->cancel_presented()(surface_id_, ticket);
     }
   }
 }
 
 void ZanPeekRailWidget::EndLease() {
 #if BUILDFLAG(IS_WIN)
+  remote_fallback_sub_ = {};
   if (surface_id_ > 0) {
     ZanWinVsyncPump::Get()->UnregisterSurface(reinterpret_cast<uint64_t>(this));
   }
@@ -331,10 +342,12 @@ void ZanPeekRailWidget::EndLease() {
   switch (lease_.EndLease(reinterpret_cast<uintptr_t>(nv), mounted)) {
     case PeekRailLease::End::kDetach:
 #if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)
-      SyncRemoteLayer(RailLoader(), surface_id_, nullptr, 0);
+      SyncRemoteLayer(owner_, surface_id_, nullptr, 0);
 #endif
       UnmountPeekRailViewPlatform(host_, nv);
-      RailLoader()->detach()(surface_id_);
+      if (owner_ && owner_->is_loaded()) {
+        owner_->detach()(surface_id_);
+      }
       break;
     case PeekRailLease::End::kHostOnly:
       UnmountPeekRailViewPlatform(host_, nullptr);
@@ -342,9 +355,22 @@ void ZanPeekRailWidget::EndLease() {
     case PeekRailLease::End::kNone:
       break;
   }
+  owner_ = nullptr;
   surface_id_ = -1;
   last_payload_.clear();
 }
+
+#if BUILDFLAG(IS_WIN)
+void ZanPeekRailWidget::OnWinRemoteFallback() {
+  remote_fallback_sub_ = {};
+  if (surface_id_ <= 0 || !owner_ || owner_ == ZanInvarLoader::Get()) {
+    return;
+  }
+  Hide();
+  EndLease();
+  PostLost();
+}
+#endif
 
 void ZanPeekRailWidget::OnWidgetDestroying(views::Widget* widget) {
   if (widget == parent_) {

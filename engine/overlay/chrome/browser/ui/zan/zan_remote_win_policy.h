@@ -47,6 +47,7 @@ struct WinRemoteEnvConfig {
   bool explicit_enable = false;
   bool explicit_disable = false;
   bool default_enabled = false;
+  bool local_lib_override = false;
   bool gpu_compositing_available = false;
   bool dlls_available = true;
 };
@@ -56,6 +57,8 @@ inline constexpr WinRemoteFallbackReason EvaluateWinRemoteGate(
     const WinRemoteEnvConfig& env) {
   if (!env.shell_enabled || env.explicit_disable)
     return WinRemoteFallbackReason::kDisabledBySwitch;
+  if (env.local_lib_override && !env.explicit_enable)
+    return WinRemoteFallbackReason::kDisabledBySwitch;
   if (!env.explicit_enable && !env.default_enabled)
     return WinRemoteFallbackReason::kDisabledBySwitch;
   if (!env.gpu_compositing_available)
@@ -63,6 +66,25 @@ inline constexpr WinRemoteFallbackReason EvaluateWinRemoteGate(
   if (!env.dlls_available)
     return WinRemoteFallbackReason::kMissingDlls;
   return WinRemoteFallbackReason::kNone;
+}
+
+// Single source of truth for whether early Windows startup should skip
+// prewarming the legacy `zan_invar_shell.dll`. Because prewarm runs before GPU
+// compositing availability is known, evaluate the same switch + DLL gate with
+// `gpu_compositing_available = true`.
+inline constexpr bool ShouldSkipLegacyWinPrewarm(
+    const WinRemoteEnvConfig& env) {
+  WinRemoteEnvConfig prewarm_env = env;
+  prewarm_env.gpu_compositing_available = true;
+  return EvaluateWinRemoteGate(prewarm_env) == WinRemoteFallbackReason::kNone;
+}
+
+// Log startup fallback only when shell is enabled and remote was requested
+// (explicitly or by default) without an explicit disable switch.
+inline constexpr bool ShouldLogWinRemoteStartupDisabled(
+    const WinRemoteEnvConfig& env) {
+  return env.shell_enabled && (env.explicit_enable || env.default_enabled) &&
+         !env.explicit_disable;
 }
 
 struct WinAdapterLuid {

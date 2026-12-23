@@ -25,6 +25,7 @@ struct ZanWinVsyncPump {
 """,
     "build/build_config.h": "#pragma once\n#define BUILDFLAG(x) BUILDFLAG_##x\n#define BUILDFLAG_IS_WIN 1\n",
     "base/location.h": "#pragma once\n#define FROM_HERE 0\n",
+    "base/callback_list.h": "#pragma once\nnamespace base { struct CallbackListSubscription {}; }\n",
     "base/memory/raw_ptr.h": "#pragma once\ntemplate <class T> using raw_ptr = T*;\n",
     "base/functional/callback.h": r'''#pragma once
 #include <functional>
@@ -74,6 +75,10 @@ namespace base {
 template <class C, class... A, class... B>
 OnceClosure BindOnce(void (C::*m)(A...), WeakPtr<C> w, B... b) {
   return OnceClosure([m, w, b...] { if (C* c = w.get()) (c->*m)(b...); });
+}
+template <class C, class... A, class... B>
+RepeatingClosure BindRepeating(void (C::*m)(A...), WeakPtr<C> w, B... b) {
+  return RepeatingClosure{[m, w, b...] { if (C* c = w.get()) (c->*m)(b...); }};
 }
 }  // namespace base
 ''',
@@ -222,6 +227,7 @@ class Widget {
 ''',
     "chrome/browser/ui/zan/zan_switches.h": "#pragma once\nnamespace zan { inline bool IsInvarUiEnabled() { return true; } }\n",
     "chrome/browser/ui/zan/zan_remote_gpu_win.h": r'''#pragma once
+#include "base/callback_list.h"
 #include "base/functional/callback.h"
 namespace views { class NativeViewHost; }
 namespace zan {
@@ -229,6 +235,7 @@ class ZanInvarLoader;
 inline void SyncRemoteLayer(ZanInvarLoader*, int, views::NativeViewHost*, int) {}
 inline void WatchRemotePresentation(ZanInvarLoader*, int, base::RepeatingClosure) {}
 inline bool RemoteLayerPresented(ZanInvarLoader*, int) { return false; }
+inline base::CallbackListSubscription RegisterWinRemoteFallbackCallback(base::RepeatingClosure) { return {}; }
 }
 ''',
     "chrome/browser/ui/zan/zan_overlay_widget.h": r'''#pragma once

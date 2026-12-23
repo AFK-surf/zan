@@ -5,10 +5,12 @@
 #include <memory>
 #include <string>
 
+#include "base/callback_list.h"
 #include "base/functional/callback.h"
 #include "base/memory/raw_ptr.h"
 #include "base/memory/weak_ptr.h"
 #include "base/values.h"
+#include "build/build_config.h"
 #include "chrome/browser/ui/zan/zan_peek_rail_lease.h"
 #include "ui/gfx/geometry/rect.h"
 #include "ui/views/widget/widget_observer.h"
@@ -19,6 +21,8 @@ class Widget;
 }  // namespace views
 
 namespace zan {
+
+class ZanInvarLoader;
 
 // Peek's header as drawn by Pion + Invar (`kind = "peek_rail"`): a
 // click-through, non-activating popup over the Peek widget that only shows
@@ -81,6 +85,9 @@ class ZanPeekRailWidget : public views::WidgetObserver {
   void RunLost();
   // The view the loader names for the surface's id now.
   void* ViewOfId() const;
+#if BUILDFLAG(IS_WIN)
+  void OnWinRemoteFallback();
+#endif
 
   raw_ptr<views::Widget> parent_;
   base::OnceClosure lost_;
@@ -89,6 +96,10 @@ class ZanPeekRailWidget : public views::WidgetObserver {
   bool observing_parent_ = false;
   std::unique_ptr<views::Widget> widget_;
   raw_ptr<views::NativeViewHost> host_ = nullptr;
+  raw_ptr<ZanInvarLoader> owner_ = nullptr;
+#if BUILDFLAG(IS_WIN)
+  base::CallbackListSubscription remote_fallback_sub_;
+#endif
   int32_t surface_id_ = -1;
   PeekRailLease lease_;
   std::string last_payload_;

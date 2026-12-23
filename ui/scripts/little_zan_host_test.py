@@ -424,6 +424,7 @@ struct Host {
       return ++attempts == succeed_on ? 10 : -1;
     };
   }
+  uint64_t mount_gen_ = 0;
   bool Mount() {
 ''' + retry + r'''
     return true;

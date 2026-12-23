@@ -6,7 +6,10 @@
 #include <string>
 #include <vector>
 
+#include "base/callback_list.h"
 #include "base/memory/raw_ptr.h"
+#include "base/memory/weak_ptr.h"
+#include "build/build_config.h"
 #include "chrome/browser/ui/zan/zan_space_tip_policy.h"
 #include "ui/gfx/geometry/rect.h"
 #include "ui/views/widget/widget_observer.h"
@@ -65,17 +68,24 @@ class ZanSpaceTipWidget : public views::WidgetObserver {
   void RegisterInstance();
   void UnregisterInstance();
   void DetachInvarSurface();
+#if BUILDFLAG(IS_WIN)
+  void OnWinRemoteFallback();
+#endif
   bool PushSnapshotJson(const std::string& json);
 
   raw_ptr<views::Widget> anchor_widget_ = nullptr;
   std::unique_ptr<views::Widget> widget_;
   raw_ptr<views::NativeViewHost> invar_host_ = nullptr;
   raw_ptr<ZanInvarLoader> owner_ = nullptr;
+#if BUILDFLAG(IS_WIN)
+  base::CallbackListSubscription remote_fallback_sub_;
+#endif
   int32_t invar_surface_id_ = -1;
   bool invar_attached_ = false;
   bool visible_ = false;
   gfx::Rect last_bounds_;
   std::string last_snapshot_json_;
+  base::WeakPtrFactory<ZanSpaceTipWidget> weak_factory_{this};
 };
 
 }  // namespace zan

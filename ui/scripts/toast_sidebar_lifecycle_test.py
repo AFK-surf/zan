@@ -450,6 +450,7 @@ struct ZanInvarSidebar : public TabStripModelObserver {
     string title;
     string space_id;
     int32_t reply_surface_id = -1;
+    uint64_t mount_gen = 0;
     uint64_t req_id = 0;
     uint64_t clear_today_batch_id = 0;
     raw_ptr<TabStripModel> source_model = nullptr;
@@ -493,12 +494,18 @@ struct ZanInvarSidebar : public TabStripModelObserver {
   SidebarCollapseToastState collapse_toast_state_;
   bool IsActiveHostWindow() const { return active; }
 
+  uint64_t mount_gen_ = 0;
   bool last_reply_ok = true;
   string last_reply_err;
   void Reply(int32_t sid, uint64_t rid, bool ok, const base::Value& v) {
     if (rid == 0 || sid <= 0) return;
     last_reply_ok = ok;
     last_reply_err = v.is_str ? v.s : (ok ? "ok" : "err");
+  }
+  void ReplyForMount(int32_t sid, uint64_t gen, uint64_t rid, bool ok,
+                     const base::Value& v) {
+    if (gen != mount_gen_) return;
+    Reply(sid, rid, ok, v);
   }
   void ScheduleCoalescedSnapshot() {}
   void PushSnapshot() {}

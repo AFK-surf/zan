@@ -160,12 +160,15 @@ class RemoteHostWin final : public gpu::mojom::ZanFrameClient,
     env.explicit_enable = IsWinRemoteGpuExplicitlyEnabled();
     env.explicit_disable = IsWinRemoteGpuExplicitlyDisabled();
     env.default_enabled = false;
+    env.local_lib_override = HasExplicitInvarLibSwitch() &&
+                             !env.explicit_enable &&
+                             !HasExplicitRemoteLibSwitch();
     env.gpu_compositing_available = gpu_state.compositing_available;
     env.dlls_available = !remote_dll.empty() && !gpu_dll.empty() &&
                          base::PathExists(remote_dll) && base::PathExists(gpu_dll);
     const WinRemoteDecision decision = policy_.EvaluateStart(env, gpu_state.luid);
     if (decision.action != WinRemoteAction::kUseRemote) {
-      if (env.explicit_enable && !env.explicit_disable) {
+      if (ShouldLogWinRemoteStartupDisabled(env)) {
         LOG(WARNING) << "[zan-remote-win] disabled at startup: reason="
                      << WinRemoteFallbackReasonName(decision.reason);
       }
@@ -216,6 +219,10 @@ class RemoteHostWin final : public gpu::mojom::ZanFrameClient,
   }
 
   bool is_fallen_back() const { return policy_.is_fallen_back(); }
+  base::CallbackListSubscription AddFallbackCallback(base::RepeatingClosure cb) {
+    if (policy_.is_fallen_back() || !cb) return {};
+    return fallback_callbacks_.Add(std::move(cb));
+  }
   bool receipts() const { return receipts_; }
   bool lazy_boost_css() const { return lazy_boost_css_; }
   bool omnibox_delta() const { return omnibox_delta_; }
@@ -393,6 +400,7 @@ class RemoteHostWin final : public gpu::mojom::ZanFrameClient,
   static void OnSetAxTree(void* ctx, int id, const uint8_t* bytes, size_t len) {
     if (id <= 0 || (!bytes && len > 0)) return;
     auto* self = static_cast<RemoteHostWin*>(ctx);
+    if (self->is_fallen_back()) return;
     auto& tree = self->ax_trees_[id];
     if (!tree.ApplyWireUpdate(std::string_view(
             reinterpret_cast<const char*>(bytes ? bytes : reinterpret_cast<const uint8_t*>("")),
@@ -521,9 +529,15 @@ class RemoteHostWin final : public gpu::mojom::ZanFrameClient,
     FinishTrip();
   }
   void FinishTrip() {
+    if (trip_notified_) return;
+    trip_notified_ = true;
     if (receipts_) cc::SetZanFrameObserver(nullptr);
     ax_trees_.clear();
     ResetGpu();
+    fallback_callbacks_.Notify();
+    while (!input_views_.empty()) {
+      DetachView(input_views_.begin()->first);
+    }
   }
   void Rebind(SurfaceWin& s, int id, bool show) {
     s.ResetWatch();
@@ -654,6 +668,7 @@ class RemoteHostWin final : public gpu::mojom::ZanFrameClient,
       if (policy_.is_fallen_back()) {
         s.watch.reset();
         s.visibility.Reset();
+        if (auto* parent = s.layer.parent()) parent->Remove(&s.layer);
       }
       s.Clear();
       s.binding = {};
@@ -664,6 +679,10 @@ class RemoteHostWin final : public gpu::mojom::ZanFrameClient,
       s.draw_verify = {};
       s.resizing = s.unbinding = false;
       s.dirty = !policy_.is_fallen_back();
+    }
+    if (policy_.is_fallen_back()) {
+      surfaces_.clear();
+      top_resize_passthrough_dip_.clear();
     }
     images_.reset();
     channel_.reset();
@@ -990,8 +1009,11 @@ class RemoteHostWin final : public gpu::mojom::ZanFrameClient,
       if (!keep_show_lock) s.ReleaseShowLock();
       SubmitNext(s);
     }
-    if (s.NeedsBind() || reschedule_now) Schedule(0);
-    else SchedulePendingWake(&s);
+    if (policy_.is_fallen_back()) return;
+    auto sit = surfaces_.find(key.surface);
+    if (sit == surfaces_.end()) return;
+    if (sit->second.NeedsBind() || reschedule_now) Schedule(0);
+    else SchedulePendingWake(&sit->second);
   }
   void Release(uint64_t buffer_id, Lease key, Image image, bool retire_on_release,
                const gpu::SyncToken& token, bool lost) {
@@ -1027,8 +1049,9 @@ class RemoteHostWin final : public gpu::mojom::ZanFrameClient,
   bool connecting_ = false, receipts_ = false, lazy_boost_css_ = false, omnibox_delta_ = false,
        split_header_ = false, reports_ = false, pacing_settling_ = false, in_tick_ = false,
        wake_pending_ = false, wake_immediate_ = false, retry_pending_ = false,
-       deferred_trip_reset_ = false;
+       deferred_trip_reset_ = false, trip_notified_ = false;
   uint32_t ui_capabilities_ = 0;
+  base::RepeatingClosureList fallback_callbacks_;
   raw_ptr<ui::Compositor> vsync_compositor_ = nullptr;
   base::OneShotTimer timer_;
 };
@@ -1141,6 +1164,11 @@ void WinRemoteResetPopupPointer(int32_t sid) {
 bool IsWinRemoteSurfaceVisible(views::NativeViewHost* host, int32_t sid) {
   auto* v = RemoteHostWin::Get().FindInputView(sid);
   return v && host && v->parent() == host && host->IsDrawn() && !host->size().IsEmpty();
+}
+
+base::CallbackListSubscription RegisterWinRemoteFallbackCallback(
+    base::RepeatingClosure callback) {
+  return RemoteHostWin::Get().AddFallbackCallback(std::move(callback));
 }
 
 }  // namespace zan

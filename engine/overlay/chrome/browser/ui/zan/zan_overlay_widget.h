@@ -9,6 +9,7 @@
 
 #include "build/build_config.h"
 
+#include "base/callback_list.h"
 #include "base/functional/callback_helpers.h"
 #include "base/memory/raw_ptr.h"
 #include "base/memory/weak_ptr.h"
@@ -149,6 +150,10 @@ class ZanOverlayWidget : public views::WidgetObserver {
   views::Widget* GetBrowserWidget() const;
   void EnsureWidget();
   void DestroyWidget();
+  ZanInvarLoader* SurfaceLoader() const;
+#if BUILDFLAG(IS_WIN)
+  void OnWinRemoteFallback();
+#endif
   void ReleaseHiddenInvarOverlay();
   void RegisterHiddenWarm();
   void UnregisterHiddenWarm();
@@ -208,6 +213,10 @@ class ZanOverlayWidget : public views::WidgetObserver {
   raw_ptr<views::NativeViewHost> invar_host_ = nullptr;
   raw_ptr<ZanInvarSidebar> invar_sidebar_ = nullptr;
   raw_ptr<ZanMruSwitcher> mru_switcher_ = nullptr;
+  raw_ptr<ZanInvarLoader> owner_ = nullptr;
+#if BUILDFLAG(IS_WIN)
+  base::CallbackListSubscription remote_fallback_sub_;
+#endif
   int32_t invar_surface_id_ = -1;
   bool invar_attached_ = false;
   bool visual_cleared_ = false;

@@ -3,6 +3,7 @@
 
 #include <cstdint>
 
+#include "base/callback_list.h"
 #include "base/functional/callback_forward.h"
 
 namespace views {
@@ -68,6 +69,12 @@ void WinRemoteNotePopupPointerRequest(int32_t sid);
 void WinRemoteFinishPopupPointer(int32_t sid);
 void WinRemoteResetPopupPointer(int32_t sid);
 bool IsWinRemoteSurfaceVisible(views::NativeViewHost* host, int32_t sid);
+
+// Subscribes to runtime circuit-breaker fallback notifications when the remote
+// host transitions to the legacy local DLL (`FinishTrip`). Safe to unregister
+// or destroy other subscribers from inside the callback.
+base::CallbackListSubscription RegisterWinRemoteFallbackCallback(
+    base::RepeatingClosure callback);
 
 }  // namespace zan
 

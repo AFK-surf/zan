@@ -6,6 +6,7 @@
 #include <optional>
 #include <string>
 
+#include "base/callback_list.h"
 #include "base/functional/callback.h"
 #include "base/memory/raw_ptr.h"
 #include "base/memory/weak_ptr.h"
@@ -73,12 +74,18 @@ class ZanToastWidget : public views::WidgetObserver {
   void RegisterActiveToast();
   void UnregisterActiveToast();
   void DetachInvarSurface();
+#if BUILDFLAG(IS_WIN)
+  void OnWinRemoteFallback();
+#endif
   void PushToastSnapshot(int pad_dip);
   bool Reposition();
 
   raw_ptr<views::Widget> anchor_widget_ = nullptr;
   std::unique_ptr<views::Widget> widget_;
   raw_ptr<ZanInvarLoader> owner_ = nullptr;
+#if BUILDFLAG(IS_WIN)
+  base::CallbackListSubscription remote_fallback_sub_;
+#endif
   raw_ptr<views::NativeViewHost> invar_host_ = nullptr;
   int32_t invar_surface_id_ = -1;
   bool invar_attached_ = false;

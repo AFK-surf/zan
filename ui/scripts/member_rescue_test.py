@@ -414,6 +414,7 @@ struct ZanInvarSidebar {
     base::FilePath profile_path = {};
     uint64_t clear_today_batch_id = 0;
     TabStripModel* source_model = nullptr;
+    uint64_t mount_gen = 0;
   };
   BrowserWindowInterface* browser_ = nullptr;
   string active_profile_override_;
@@ -429,8 +430,14 @@ struct ZanInvarSidebar {
   void OnClearTodayTabSettled(uint64_t, bool) {}
   void PrunePendingModelObserver(TabStripModel*) {}
 
+  uint64_t mount_gen_ = 0;
   void Reply(int32_t, uint64_t, bool, const base::Value& v) {
     if (const string* s = v.GetIfString()) last_reply_err = *s;
+  }
+  void ReplyForMount(int32_t sid, uint64_t gen, uint64_t rid, bool ok,
+                     const base::Value& v) {
+    if (gen != mount_gen_) return;
+    Reply(sid, rid, ok, v);
   }
 
   string GetActiveProfileId() const {

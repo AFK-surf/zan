@@ -85,7 +85,21 @@ base::FilePath GetInvarLibraryPath() {
 #endif
 
 #if BUILDFLAG(IS_WIN)
+bool HasExplicitInvarLibSwitch() {
+  const auto* cmd = base::CommandLine::ForCurrentProcess();
+  return cmd && cmd->HasSwitch(kZanInvarLibSwitch);
+}
+
+bool HasExplicitRemoteLibSwitch() {
+  const auto* cmd = base::CommandLine::ForCurrentProcess();
+  return cmd && cmd->HasSwitch(kZanRemoteLibSwitch);
+}
+
 base::FilePath GetRemoteLibraryPath() {
+  const auto* cmd = base::CommandLine::ForCurrentProcess();
+  if (cmd && cmd->HasSwitch(kZanRemoteLibSwitch)) {
+    return cmd->GetSwitchValuePath(kZanRemoteLibSwitch);
+  }
   base::FilePath exe_dir;
   if (!base::PathService::Get(base::DIR_EXE, &exe_dir)) {
     return base::FilePath();

@@ -115,6 +115,7 @@ class ZanInvarSidebar : public TabStripModelObserver {
     return rows;
   }
   int surface_id_ = 1;
+  ZanInvarLoader* SurfaceLoader() const { return ZanInvarLoader::ForSidebar(); }
   bool initial_snapshot_pushed_ = false;
   zan::ZanSnapshotGate snapshot_gate_;
   zan::SnapshotBatch snapshot_batch_;
