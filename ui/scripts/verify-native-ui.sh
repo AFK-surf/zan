@@ -346,6 +346,7 @@ else
   TMP_BIN="$(mktemp -t zan_appkit_smoke.XXXXXX)"
   LEAK_BIN="$(mktemp -t zan_appkit_leak_gate.XXXXXX)"
   SELF_DIR="$(mktemp -d -t zan_leak_self_check.XXXXXX)"
+  t_ms() { perl -MTime::HiRes=time -e 'printf "%d\n", time()*1000' 2>/dev/null || echo $(( SECONDS * 1000 )); }
   # Drain all background jobs before removing scratch dirs, even on early failure.
   trap 'wait 2>/dev/null || true; rm -rf "$GATE_DIR" "$TMP_BIN" "$LEAK_BIN" "$SELF_DIR"' EXIT
 
@@ -452,10 +453,12 @@ PY
   fi
 
   # A cold GPU checkout runs pionc check. Finish that cache write before the remote build starts.
+  T_GPU_RESOLVE_MS="$(t_ms)"
   (
     source "$ROOT/ui/deps/invar/packages/host/remote/gpu_native.sh"
     PIONC="$PIONC" iv_resolve_gpu_native_dir "$ROOT/ui/deps/invar" >/dev/null
   )
+  echo "[timing] gpu_native_resolve: $(( $(t_ms) - T_GPU_RESOLVE_MS ))ms"
 
   # Build and verify libzan_invar_gpu.dylib alongside the independent remote/shell cdylibs and AppKit harnesses.
   (
@@ -489,16 +492,22 @@ PY
   LEAK_CC=$!
 
   # Keep Pion builds strictly serial so PION_CACHE_DIR has a single writer.
+  T_REMOTE_BUILD_MS="$(t_ms)"
   REMOTE_RC=0
   PIONC="$PIONC" bash "$ROOT/ui/scripts/build-mac-remote.sh" || REMOTE_RC=$?
+  T_CDYLIB_MS="$(t_ms)"
+  echo "[timing] build_mac_remote: $(( T_CDYLIB_MS - T_REMOTE_BUILD_MS ))ms (rc=$REMOTE_RC)"
   CDYLIB_RC=0
   if [ "$REMOTE_RC" = 0 ]; then
     (cd "$ROOT" && "$PIONC" build --no-main --emit-cdylib "$DYLIB" ui/packages/zan_shell) || CDYLIB_RC=$?
   fi
+  T_CC_WAIT_MS="$(t_ms)"
+  echo "[timing] emit_cdylib: $(( T_CC_WAIT_MS - T_CDYLIB_MS ))ms (rc=$CDYLIB_RC)"
   SMOKE_CC_RC=0
   wait "$SMOKE_CC" || SMOKE_CC_RC=$?
   LEAK_CC_RC=0
   wait "$LEAK_CC" || LEAK_CC_RC=$?
+  echo "[timing] harness_cc_tail: $(( $(t_ms) - T_CC_WAIT_MS ))ms"
   if [ "$REMOTE_RC" != 0 ] || [ "$CDYLIB_RC" != 0 ] || [ "$SMOKE_CC_RC" != 0 ] || [ "$LEAK_CC_RC" != 0 ]; then
     echo "ERROR: build failed (remote exit $REMOTE_RC, cdylib exit $CDYLIB_RC, appkit_smoke.m exit $SMOKE_CC_RC, appkit_leak_gate.m exit $LEAK_CC_RC)" >&2
     exit 1
@@ -572,13 +581,17 @@ PY
   leak_gate_fails 2 'ZAN_LEAK_BOTH=1 cannot be combined with' ZAN_LEAK_BOTH=1 ZAN_LEAK_LIMIT_KB=5
 
   # remote_test.sh only needs libzan_invar_gpu.dylib for its final replay step; defer that replay until GPU_PID finishes.
+  T_RT_MS="$(t_ms)"
   REMOTE_TEST_RC=0
   ZAN_REMOTE_DEFER_GPU_DIR="$SELF_DIR/remote-gpu" ZAN_REMOTE_DEFER_PRESENT="$SELF_DIR/little_zan_present_test" bash "$ROOT/ui/scripts/remote_test.sh" || REMOTE_TEST_RC=$?
+  [ -z "${T_RT_MS:-}" ] || echo "[timing] remote_test: $(( $(t_ms) - T_RT_MS ))ms (rc=$REMOTE_TEST_RC)"
 
   # Ensure libzan_invar_gpu.dylib build + export check + mac_gpu_test.sh succeeded before running the deferred remote GPU
   # replay, and always drain GPU_PID + print mac-gpu.out even when remote_test.sh failed first.
+  [ -z "${T_RT_MS:-}" ] || T_GPU_TAIL_MS="$(t_ms)"
   GPU_RC=0
   wait "$GPU_PID" || GPU_RC=$?
+  [ -z "${T_GPU_TAIL_MS:-}" ] || echo "[timing] mac_gpu_tail: $(( $(t_ms) - T_GPU_TAIL_MS ))ms (rc=$GPU_RC)"
   cat "$SELF_DIR/mac-gpu.out" 2>/dev/null || true
   if [ "$REMOTE_TEST_RC" != 0 ]; then
     echo "ERROR: remote_test.sh failed (exit $REMOTE_TEST_RC)" >&2
@@ -597,9 +610,12 @@ PY
       echo "ERROR: remote_test.sh did not stage deferred remote GPU replay binaries" >&2
       exit 1
     fi
+    T_REPLAY_MS="$(t_ms)"
     "$SELF_DIR/remote-gpu/host" "$ROOT/ui/out/libzan_remote.dylib" "$SELF_DIR/remote-gpu/gpu" "$GPU"
+    echo "[timing] remote_gpu_replay: $(( $(t_ms) - T_REPLAY_MS ))ms"
   fi
 
+  T_SC_MS="$(t_ms)"
   SELF_FAILED=0
   for n in "${!SELF_CHECKS[@]}"; do
     [ -z "${SELF_CHECKS[$n]}" ] || wait "${SELF_CHECKS[$n]}" || true
@@ -620,26 +636,33 @@ PY
     exit 1
   fi
   echo "LEAK_GATE_SELF_CHECK_OK: 14/14 failed as they must"
+  echo "[timing] leak_self_check_tail: $(( $(t_ms) - T_SC_MS ))ms"
 
   # Drain appkit_smoke, Pion tests and the arc_import tests completely before formal leak measurements (0 background
   # jobs allowed).
+  T_SMOKE_MS="$(t_ms)"
   SMOKE_RC=0
   wait "$SMOKE_PID" || SMOKE_RC=$?
+  echo "[timing] appkit_smoke_tail: $(( $(t_ms) - T_SMOKE_MS ))ms (rc=$SMOKE_RC)"
   cat "$SELF_DIR/appkit-smoke.out" 2>/dev/null || true
   if [ "$SMOKE_RC" != 0 ]; then
     echo "ERROR: appkit_smoke failed (exit $SMOKE_RC)" >&2
     exit "$SMOKE_RC"
   fi
+  T_PION_MS="$(t_ms)"
   PION_TEST_RC=0
   wait "$PION_TEST_PID" || PION_TEST_RC=$?
+  echo "[timing] pion_tests_tail: $(( $(t_ms) - T_PION_MS ))ms (rc=$PION_TEST_RC)"
   cat "$SELF_DIR/pion-tests.out" 2>/dev/null || true
   if [ "$PION_TEST_RC" != 0 ]; then
     echo "ERROR: Pion tests failed (exit $PION_TEST_RC)" >&2
     exit "$PION_TEST_RC"
   fi
   if [ -n "$ARC_IMPORT_PID" ]; then
+    T_ARC_MS="$(t_ms)"
     ARC_IMPORT_RC=0
     wait "$ARC_IMPORT_PID" || ARC_IMPORT_RC=$?
+    echo "[timing] arc_import_tail: $(( $(t_ms) - T_ARC_MS ))ms (rc=$ARC_IMPORT_RC)"
     cat "$SELF_DIR/arc-import.out" 2>/dev/null || true
     if [ "$ARC_IMPORT_RC" != 0 ]; then
       echo "ERROR: macOS offline tests failed (exit $ARC_IMPORT_RC)" >&2
@@ -647,8 +670,10 @@ PY
     fi
   fi
   if [ -n "$UPDATE_WINDOW_PID" ]; then
+    T_UW_MS="$(t_ms)"
     UPDATE_WINDOW_RC=0
     wait "$UPDATE_WINDOW_PID" || UPDATE_WINDOW_RC=$?
+    echo "[timing] update_window_tail: $(( $(t_ms) - T_UW_MS ))ms (rc=$UPDATE_WINDOW_RC)"
     cat "$SELF_DIR/update-window-smoke.out" 2>/dev/null || true
     if [ "$UPDATE_WINDOW_RC" != 0 ]; then
       echo "ERROR: update window bundle smoke failed (exit $UPDATE_WINDOW_RC)" >&2
@@ -657,12 +682,16 @@ PY
   fi
   # little_zan_present_test asserts global WindowServer key-window focus and cross-process Z-order
   # (CGWindowListCopyWindowInfo / PutOthersBack), so run it solo once every concurrent AppKit test has drained.
+  T_PRESENT_MS="$(t_ms)"
   "$SELF_DIR/little_zan_present_test"
+  echo "[timing] little_zan_present_test: $(( $(t_ms) - T_PRESENT_MS ))ms"
   # mac_gpu_test.mm commits an MTLSharedEvent-gated command buffer that can trip Apple Paravirtual's
   # GPU watchdog (kIOGPUCommandBufferCallbackErrorHang, exit 134) if run concurrently with AppKit/Metal
   # smoke and leak-gate processes on a 3-core runner. Run the precompiled probe solo once they drain.
+  T_PROBE_MS="$(t_ms)"
   MAC_GPU_PROBE_RC=0
   "$SELF_DIR/mac_gpu_probe" "$GPU" || MAC_GPU_PROBE_RC=$?
+  echo "[timing] mac_gpu_probe: $(( $(t_ms) - T_PROBE_MS ))ms (rc=$MAC_GPU_PROBE_RC)"
   if [[ "$MAC_GPU_PROBE_RC" == 77 && "${GITHUB_ACTIONS:-}" == true ]]; then
     MAC_GPU_PROBE_RC=0
   fi
@@ -711,9 +740,11 @@ PY
       exit "$measure_rc"
     fi
   }
+  T_LEAK_MS="$(t_ms)"
   if [ "$LEAK_LONG" = "1" ]; then
     run_leak_gate_parallel both
   else
     run_leak_gate_parallel 0
   fi
+  echo "[timing] leak_gate_parallel(long=$LEAK_LONG): $(( $(t_ms) - T_LEAK_MS ))ms"
 fi
