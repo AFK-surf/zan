@@ -315,6 +315,78 @@ class WinRemoteGpuBuildTest(unittest.TestCase):
         self.assertEqual(seen, [["mock-dumpbin", "/exports", str(out)]])
         self.assertEqual(out.read_bytes(), b"MZ-built")
 
+    def test_gpu_build_pair_shares_c_objects_and_handles_partial_hit(self):
+        gpu_dir = self._populate_gpu_tree()
+        cas = self.root / "cas"
+        prod_out = self.root / "ui/out/zan_invar_gpu.dll"
+        test_out = self.root / "ui/out/zan_invar_gpu_test.dll"
+        seen: list[list[str]] = []
+
+        def fake_run(cmd, **_):
+            seen.append(list(cmd))
+            if cmd[0] == "mock-dumpbin":
+                target = Path(cmd[2])
+                exports = SAMPLE_GPU_EXPORTS_TEST if target.name.endswith("_test.dll") else SAMPLE_GPU_EXPORTS_PROD
+                return subprocess.CompletedProcess(cmd, 0, stdout=exports)
+            if "-o" in cmd:
+                target = Path(cmd[cmd.index("-o") + 1])
+                target.parent.mkdir(parents=True, exist_ok=True)
+                tag = b"MZ-test" if "-DIV_D3D11_TEST" in cmd else b"MZ-prod"
+                target.write_bytes(tag)
+            return subprocess.CompletedProcess(cmd, 0, stdout="")
+
+        env = {
+            "CC": "mock-cc", "CXX": "mock-cxx", "ZAN_WIN_DUMPBIN": "mock-dumpbin",
+            "ZAN_CPP_CAS_DIR": str(cas), "WIN_TC_ID": "clang-test",
+            "ZAN_GPU_NATIVE_DIR": str(gpu_dir),
+        }
+        # 1. Both miss: 3 shared C compiles (once each!) + 2 C++ DLL builds + 2 dumpbin checks = 7 calls.
+        build_win_gpu.build_win_gpu_pair(self.root, prod_out, test_out, env=env, base_cwd=self.root, run=fake_run)
+        c_cmds = [c for c in seen if "-c" in c]
+        cxx_cmds = [c for c in seen if "-shared" in c]
+        dump_cmds = [c for c in seen if c[0] == "mock-dumpbin"]
+        self.assertEqual(len(c_cmds), 3)
+        self.assertEqual(len(cxx_cmds), 2)
+        self.assertEqual(len(dump_cmds), 2)
+        self.assertEqual(sum(1 for c in cxx_cmds if "-DIV_D3D11_TEST" in c), 1)
+        self.assertTrue(all("-DIV_D3D11_TEST" not in c for c in c_cmds))
+        self.assertEqual(prod_out.read_bytes(), b"MZ-prod")
+        self.assertEqual(test_out.read_bytes(), b"MZ-test")
+
+        # 2. Both hit: 0 compiles, still runs dumpbin /exports on both.
+        seen.clear()
+        prod_out.unlink()
+        test_out.unlink()
+        build_win_gpu.build_win_gpu_pair(self.root, prod_out, test_out, env=env, base_cwd=self.root, run=fake_run)
+        self.assertEqual(len(seen), 2)
+        self.assertTrue(all(c[0] == "mock-dumpbin" for c in seen))
+        self.assertEqual(prod_out.read_bytes(), b"MZ-prod")
+        self.assertEqual(test_out.read_bytes(), b"MZ-test")
+
+        # 3. Partial hit (remove only test CAS entry): 3 C compiles + 1 test C++ build + 2 dumpbin checks.
+        for f in (cas / "win_gpu").glob("zan_invar_gpu_test_*.dll"):
+            f.unlink()
+        seen.clear()
+        prod_out.unlink()
+        test_out.unlink()
+        build_win_gpu.build_win_gpu_pair(self.root, prod_out, test_out, env=env, base_cwd=self.root, run=fake_run)
+        self.assertEqual(len([c for c in seen if "-c" in c]), 3)
+        cxx_partial = [c for c in seen if "-shared" in c]
+        self.assertEqual(len(cxx_partial), 1)
+        self.assertIn("-DIV_D3D11_TEST", cxx_partial[0])
+        self.assertEqual(len([c for c in seen if c[0] == "mock-dumpbin"]), 2)
+
+        # 4. CLI rejects invalid flag combinations.
+        for bad_args in (
+            ["--prod-out", "a.dll"],
+            ["--prod-out", "a.dll", "--test-out", "b.dll", "--out", "c.dll"],
+            ["--prod-out", "a.dll", "--test-out", "b.dll", "--test-faults"],
+            ["--resolve-gpu-native-dir", "--prod-out", "a.dll"],
+        ):
+            with self.assertRaises(SystemExit) as ctx:
+                build_win_gpu.main(bad_args)
+            self.assertEqual(ctx.exception.code, 2)
+
     def test_remote_staging_and_toml_rewrite(self):
         shell = self.root / "ui/packages/zan_shell"
         (shell / "src").mkdir(parents=True)

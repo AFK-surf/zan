@@ -234,7 +234,10 @@ class NativeCI(unittest.TestCase):
                         self.assertEqual(first.args[0], ["mock-pionc", "test", "ui/packages/shell_ui"])
                         self.assertEqual(second.args[0], ["mock-pionc", "test", "ui/packages/zan_shell"])
                     self.assertNotIn("ZAN_RUNTIME_INVENTORY_OUT", first.kwargs["env"])
+                    self.assertNotIn("PION_CAS_TRACE", first.kwargs["env"])
+                    self.assertEqual(second.kwargs["env"].get("PION_CAS_TRACE"), "1")
                     self.assertNotIn("ZAN_RUNTIME_INVENTORY_OUT", third.kwargs["env"])
+                    self.assertNotIn("PION_CAS_TRACE", third.kwargs["env"])
                     if browser:
                         self.assertEqual(second.kwargs["env"]["ZAN_RUNTIME_INVENTORY_OUT"], env["INVENTORY"])
                     else:
@@ -461,12 +464,13 @@ class NativeCI(unittest.TestCase):
                 dll.write_bytes(b"MZ" + b"\x00" * 100)
             with lock:
                 lane_a_steps.append((cmd_list, dict(env)))
-            if "--expect-clear-fail" in cmd_list or cmd_list[-1] == os.path.join("ui", "out", "zan_invar_gpu.dll"):
+            if "--expect-clear-fail" in cmd_list or "--prod-out" in cmd_list:
                 overlap.wait()
-            if (("--out" in cmd_list and "ui/scripts/build-win-gpu.py" in cmd_list) or
+            if (("--prod-out" in cmd_list and "ui/scripts/build-win-gpu.py" in cmd_list) or
                 "ui/deps/invar/packages/host/wire/iv_wire.c" in cmd_list or
                 "ui/deps/invar/packages/host_remote/native/remote_ops.c" in cmd_list or
-                "ui/scripts/remote_win_gpu_test.cpp" in cmd_list):
+                "ui/scripts/remote_win_gpu_test.cpp" in cmd_list or
+                os.path.join("ui", "out", "remote_win_gpu_test.o") in cmd_list):
                 gpu_threads.append(threading.current_thread())
             if cmd_list[0].endswith("remote_win_gpu_test.exe"):
                 self.assertEqual(len(gpu_threads), 5)
@@ -534,15 +538,19 @@ class NativeCI(unittest.TestCase):
         self.assertEqual(cmds[10], [smoke_exec, os.path.join("ui", "out", "zan_invar_shell.dll")])
         self.assertNotIn("INVAR_NO_DCOMP", envs[10])
         self.assertEqual(envs[10].get("INVAR_ALLOW_OPAQUE_CLEAR"), "1")
-        self.assertEqual(cmds[11], ["mock-py", "-B", "ui/scripts/build-win-gpu.py", "--gpu-native-dir", "/mock/gpu/native", "--out", os.path.join("ui", "out", "zan_invar_gpu.dll")])
-        self.assertEqual(cmds[12], ["mock-py", "-B", "ui/scripts/build-win-gpu.py", "--test-faults", "--gpu-native-dir", "/mock/gpu/native", "--out", os.path.join("ui", "out", "zan_invar_gpu_test.dll")])
+        self.assertEqual(cmds[11], [
+            "mock-py", "-B", "ui/scripts/build-win-gpu.py",
+            "--gpu-native-dir", "/mock/gpu/native",
+            "--prod-out", os.path.join("ui", "out", "zan_invar_gpu.dll"),
+            "--test-out", os.path.join("ui", "out", "zan_invar_gpu_test.dll"),
+        ])
         iv_wire_obj_rel = os.path.join("ui", "out", "remote_win_gpu_iv_wire.o")
-        self.assertEqual(cmds[13], [
+        self.assertEqual(cmds[12], [
             "mock-clang", "-O2", "-c", "-Iui/deps/invar/packages/host/wire",
             "ui/deps/invar/packages/host/wire/iv_wire.c", "-o", iv_wire_obj_rel,
         ])
         remote_ops_obj_rel = os.path.join("ui", "out", "remote_win_gpu_remote_ops.o")
-        self.assertEqual(cmds[14], [
+        self.assertEqual(cmds[13], [
             "mock-clang", "-O2", "-c",
             "-Iui/deps/invar/packages/host/wire",
             "-Iui/deps/invar/packages/host/remote",
@@ -550,12 +558,17 @@ class NativeCI(unittest.TestCase):
             "ui/deps/invar/packages/host_remote/native/remote_ops.c",
             "-o", remote_ops_obj_rel,
         ])
-        self.assertEqual(cmds[15], [
+        remote_test_obj_rel = os.path.join("ui", "out", "remote_win_gpu_test.o")
+        self.assertEqual(cmds[14], [
             "mock-clang", "-std=c++20", "-O2", "-Wall", "-Wextra", "-Werror",
             "-Iengine/overlay/gpu/ipc/service/zan", "-Iengine/overlay/chrome/browser/ui/zan",
             "-Iui/native", "-Iui/deps/invar/packages/host/wire",
             "-Iui/deps/invar/packages/host/remote", "-Iui/deps/invar/packages/host_remote/native",
-            "ui/scripts/remote_win_gpu_test.cpp", iv_wire_obj_rel, remote_ops_obj_rel,
+            "-c", "ui/scripts/remote_win_gpu_test.cpp",
+            "-o", remote_test_obj_rel,
+        ])
+        self.assertEqual(cmds[15], [
+            "mock-clang", remote_test_obj_rel, iv_wire_obj_rel, remote_ops_obj_rel,
             "-ld3d11", "-ldxgi", "-lole32",
             "-o", os.path.join("ui", "out", "remote_win_gpu_test.exe"),
         ])
@@ -574,9 +587,9 @@ class NativeCI(unittest.TestCase):
         # Timing output is deterministic regardless of thread scheduling.
         self.assertRegex(out, r"LANE_A_STEPS: shell_ui [0-9.]+s, zan_shell [0-9.]+s, dll [0-9.]+s, build_trace [0-9.]+s, "
                               r"remote_dll [0-9.]+s, gpu_native_fetch [0-9.]+s, win_embed_smoke\.c [0-9.]+s, dumpbin [0-9.]+s, smoke_r1 [0-9.]+s, "
-                              r"smoke_r2 [0-9.]+s, smoke_r3 [0-9.]+s, gpu_dll [0-9.]+s, gpu_test_dll [0-9.]+s, "
-                              r"iv_wire\.c [0-9.]+s, remote_ops\.c [0-9.]+s, remote_win_gpu_test\.cpp [0-9.]+s, smoke [0-9.]+s, gpu_build [0-9.]+s, "
-                              r"parallel_wall [0-9.]+s, remote_win_gpu_test [0-9.]+s\n")
+                              r"smoke_r2 [0-9.]+s, smoke_r3 [0-9.]+s, gpu_dlls [0-9.]+s, "
+                              r"iv_wire\.c [0-9.]+s, remote_ops\.c [0-9.]+s, remote_win_gpu_test\.cpp [0-9.]+s, remote_win_gpu_test\.link [0-9.]+s, "
+                              r"smoke [0-9.]+s, gpu_build [0-9.]+s, parallel_wall [0-9.]+s, remote_win_gpu_test [0-9.]+s\n")
 
     def test_parallel_tail_failures_drain_both_sides_before_return(self):
         base = self._base_win_ci_env(browser_changed=False)
@@ -590,10 +603,11 @@ class NativeCI(unittest.TestCase):
                     if cmd[0].endswith("win_embed_smoke.exe"):
                         smoke.append(threading.current_thread())
                         steps, code, name = smoke, smoke_rc, "smoke"
-                    elif (("--out" in cmd and "ui/scripts/build-win-gpu.py" in cmd) or
+                    elif (("--prod-out" in cmd and "ui/scripts/build-win-gpu.py" in cmd) or
                           "ui/deps/invar/packages/host/wire/iv_wire.c" in cmd or
                           "ui/deps/invar/packages/host_remote/native/remote_ops.c" in cmd or
-                          "ui/scripts/remote_win_gpu_test.cpp" in cmd):
+                          "ui/scripts/remote_win_gpu_test.cpp" in cmd or
+                          os.path.join("ui", "out", "remote_win_gpu_test.o") in cmd):
                         gpu.append(threading.current_thread())
                         steps, code, name = gpu, gpu_rc, "gpu"
                     else:
@@ -1554,6 +1568,27 @@ class NativeCI(unittest.TestCase):
         self.assertIn("needs.resolve-version.outputs.reuse_run_id != ''", publish)
         self.assertIn("needs.native-ui-offline.result == 'success'", publish)
         self.assertIn('"Native UI Offline Tests (C++20 Sanitizers & Python)"', publish)
+
+    def test_ci_native_ui_offline_budget_skip_and_clang_rt_bg(self):
+        workflow = (SCRIPTS.parents[1] / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+        offline = self._extract_job_block(workflow, "native-ui-offline")
+        self.assertIn("uses: actions/setup-node@v4", offline)
+        self.assertIn("run: bash ui/scripts/verify-native-ui.sh --offline-only", offline)
+        self.assertIn(
+            "ZAN_SKIP_PR_BUDGET: ${{ (github.event_name == 'pull_request' || github.event_name == 'merge_group' || "
+            "(github.event_name == 'push' && github.ref == 'refs/heads/main')) && '1' || '' }}",
+            offline,
+        )
+        self.assertIn("id: clang-rt-bg", offline)
+        self.assertIn("if: always() && steps.clang-rt-bg.outcome == 'success'", offline)
+        self.assertLess(offline.index("id: clang-rt-bg"), offline.index("uses: actions/cache/restore@v4"))
+        self.assertLess(
+            offline.index("Join background clang sanitizer runtime check"),
+            offline.index("run: bash ui/scripts/verify-native-ui.sh --offline-only"),
+        )
+        verify = (SCRIPTS / "verify-native-ui.sh").read_text(encoding="utf-8")
+        self.assertIn('skip_pr_budget = os.environ.get("ZAN_SKIP_PR_BUDGET") == "1" and not pr_budget_base', verify)
+        self.assertIn("; slowest: {slowest}", verify)
 
     def test_windows_pion_toolchain_cache_includes_std(self):
         action = SCRIPTS.parents[1] / ".github/actions/setup-win-pion/action.yml"

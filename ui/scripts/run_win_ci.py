@@ -135,9 +135,9 @@ def _run_lane_a(
     if rc != 0:
         return rc, "".join(chunks), time.monotonic() - started
 
-    # 2. zan_shell Pion tests (with runtime inventory capture when browser cases are due)
+    # 2. zan_shell Pion tests (with PION_CAS_TRACE=1 to stderr, plus runtime inventory when browser cases are due)
     inventory = base_env.get("INVENTORY", "")
-    zan_shell_env = clean_env
+    zan_shell_set = {"PION_CAS_TRACE": "1"}
     if browser_changed:
         if not inventory:
             runner_temp = base_env.get("RUNNER_TEMP", "")
@@ -150,7 +150,8 @@ def _run_lane_a(
         if os.path.exists(inventory):
             chunks.append(f"ERROR: runtime inventory path already exists: {inventory}\n")
             return 1, "".join(chunks), time.monotonic() - started
-        zan_shell_env = _clean_env(clean_env, set_vars={"ZAN_RUNTIME_INVENTORY_OUT": inventory})
+        zan_shell_set["ZAN_RUNTIME_INVENTORY_OUT"] = inventory
+    zan_shell_env = _clean_env(clean_env, set_vars=zan_shell_set)
 
     zan_shell_cmd = [pionc, "test", "ui/packages/zan_shell"]
     if base_env.get("ZAN_REACH_DIR"):
@@ -297,18 +298,13 @@ def _run_lane_a(
 
     def build_gpu(chunks: list[str], timings: list[str]) -> int:
         rc, out = _timed_step(
-            timings, "gpu_dll",
-            [python_exe, "-B", "ui/scripts/build-win-gpu.py", "--gpu-native-dir", gpu_native_dir, "--out", gpu_dll_rel],
-            env=clean_env,
-            cwd=cwd,
-        )
-        chunks.append(out)
-        if rc != 0:
-            return rc
-
-        rc, out = _timed_step(
-            timings, "gpu_test_dll",
-            [python_exe, "-B", "ui/scripts/build-win-gpu.py", "--test-faults", "--gpu-native-dir", gpu_native_dir, "--out", gpu_test_dll_rel],
+            timings, "gpu_dlls",
+            [
+                python_exe, "-B", "ui/scripts/build-win-gpu.py",
+                "--gpu-native-dir", gpu_native_dir,
+                "--prod-out", gpu_dll_rel,
+                "--test-out", gpu_test_dll_rel,
+            ],
             env=clean_env,
             cwd=cwd,
         )
@@ -348,8 +344,10 @@ def _run_lane_a(
         if rc != 0:
             return rc
 
+        # Split compile (-c) from link so cpp_host_harness.cas_build caches the TU instead of bypassing on .o inputs.
         cxx = base_env.get("CXX") or cc
-        remote_test_cmd = [
+        remote_test_obj_rel = os.path.join("ui", "out", "remote_win_gpu_test.o")
+        remote_test_compile_cmd = [
             cxx,
             "-std=c++20",
             "-O2",
@@ -362,7 +360,30 @@ def _run_lane_a(
             "-Iui/deps/invar/packages/host/wire",
             "-Iui/deps/invar/packages/host/remote",
             "-Iui/deps/invar/packages/host_remote/native",
+            "-c",
             "ui/scripts/remote_win_gpu_test.cpp",
+            "-o",
+            remote_test_obj_rel,
+        ]
+        if base_env.get(CAS_DIR_ENV) and os.environ.get(CAS_DIR_ENV) == base_env.get(CAS_DIR_ENV):
+            rt_started = time.monotonic()
+            rc, out, kind = cas_build(
+                remote_test_compile_cmd,
+                os.path.join(work_root, remote_test_obj_rel),
+                work=cwd,
+                run=lambda cmd: _run_step(cmd, env=clean_env, cwd=cwd),
+            )
+            chunks.append(f"remote_win_gpu_test.cpp cas={kind}\n")
+            timings.append(f"remote_win_gpu_test.cpp {time.monotonic() - rt_started:.1f}s")
+        else:
+            rc, out = _timed_step(timings, "remote_win_gpu_test.cpp", remote_test_compile_cmd, env=clean_env, cwd=cwd)
+        chunks.append(out)
+        if rc != 0:
+            return rc
+
+        remote_test_link_cmd = [
+            cxx,
+            remote_test_obj_rel,
             iv_wire_obj_rel,
             remote_ops_obj_rel,
             "-ld3d11",
@@ -371,18 +392,7 @@ def _run_lane_a(
             "-o",
             remote_test_rel,
         ]
-        if base_env.get(CAS_DIR_ENV) and os.environ.get(CAS_DIR_ENV) == base_env.get(CAS_DIR_ENV):
-            rt_started = time.monotonic()
-            rc, out, kind = cas_build(
-                remote_test_cmd,
-                os.path.join(work_root, remote_test_rel),
-                work=cwd,
-                run=lambda cmd: _run_step(cmd, env=clean_env, cwd=cwd),
-            )
-            chunks.append(f"remote_win_gpu_test.cpp cas={kind}\n")
-            timings.append(f"remote_win_gpu_test.cpp {time.monotonic() - rt_started:.1f}s")
-        else:
-            rc, out = _timed_step(timings, "remote_win_gpu_test.cpp", remote_test_cmd, env=clean_env, cwd=cwd)
+        rc, out = _timed_step(timings, "remote_win_gpu_test.link", remote_test_link_cmd, env=clean_env, cwd=cwd)
         chunks.append(out)
         return rc
 

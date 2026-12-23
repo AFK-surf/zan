@@ -1847,6 +1847,50 @@ jobs:
 
       - uses: actions/checkout@v4
 
+      # Overlap libclang-rt installation with setup-node, cache restores, and Clang ID.
+      # Joined fail-closed before verify-native-ui.sh --offline-only runs.
+      - name: Start background clang sanitizer runtime check
+        id: clang-rt-bg
+        shell: bash
+        run: |
+          set -euo pipefail
+          t="$RUNNER_TEMP"
+          bg="$t/clang-rt-bg.sh"
+          log="$t/clang-rt.log"
+          rc_file="$t/clang-rt.rc"
+          rc_tmp="$t/clang-rt.rc.tmp"
+          pid_file="$t/clang-rt.pid"
+          rm -f -- "$rc_file" "$rc_tmp" "$pid_file" "$log"
+          cat > "$bg" <<'EOF'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          t="$RUNNER_TEMP"
+          rc_file="$t/clang-rt.rc"
+          rc_tmp="$t/clang-rt.rc.tmp"
+          rc=1
+          write_rc() {
+            printf '%s\n' "$rc" > "$rc_tmp"
+            mv -f -- "$rc_tmp" "$rc_file"
+          }
+          trap write_rc EXIT
+          probe="$(mktemp -d)"
+          trap 'rm -rf -- "$probe"; write_rc' EXIT
+          printf 'int main() { return 0; }\n' > "$probe/probe.cc"
+          if ! clang++ -std=c++20 -fsanitize=address,undefined "$probe/probe.cc" -o "$probe/probe" 2>/dev/null; then
+            major="$(clang++ -dumpversion | cut -d. -f1)"
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq --no-install-recommends "libclang-rt-${major}-dev"
+            clang++ -std=c++20 -fsanitize=address,undefined "$probe/probe.cc" -o "$probe/probe"
+          fi
+          "$probe/probe"
+          rc=0
+          EOF
+          chmod +x "$bg"
+          nohup env RUNNER_TRACKING_ID= bash "$bg" </dev/null >"$log" 2>&1 &
+          pid=$!
+          disown "$pid" 2>/dev/null || true
+          printf '%s' "$pid" > "$pid_file"
+
       - name: Load pinned Pion & Invar revisions
         id: deps
         run: |
@@ -1855,6 +1899,7 @@ jobs:
           echo "pion_rev=${PION_REV}" >> "$GITHUB_OUTPUT"
           echo "invar_rev=${INVAR_REV}" >> "$GITHUB_OUTPUT"
 
+      # Kept even when ZAN_SKIP_PR_BUDGET=1 because check_pr_budget_test.py invokes check-pr-budget.sh (node).
       - uses: actions/setup-node@v4
         with:
           node-version: 24
@@ -1893,22 +1938,6 @@ jobs:
             ui/deps/pion
           key: ${{ steps.native-deps.outputs.cache-primary-key }}
 
-      # The tests build under -fsanitize=address,undefined with clang and clang++: when the image's clang++ links no
-      # sanitized program, install its version's runtime (the tests themselves never skip on a missing compiler).
-      - name: Ensure the clang sanitizer runtime
-        run: |
-          set -euo pipefail
-          probe="$(mktemp -d)"
-          trap 'rm -rf "$probe"' EXIT
-          printf 'int main() { return 0; }\n' > "$probe/probe.cc"
-          if ! clang++ -std=c++20 -fsanitize=address,undefined "$probe/probe.cc" -o "$probe/probe" 2>/dev/null; then
-            major="$(clang++ -dumpversion | cut -d. -f1)"
-            sudo apt-get update -qq
-            sudo apt-get install -y -qq --no-install-recommends "libclang-rt-${major}-dev"
-            clang++ -std=c++20 -fsanitize=address,undefined "$probe/probe.cc" -o "$probe/probe"
-          fi
-          "$probe/probe"
-
       # The host tests' compiled binaries (cpp_host_harness.py; every binary still runs), per clang: pull requests and
       # merge groups restore only, main saves what its run used when these inputs changed.
       - name: Identify clang for the C++ test CAS
@@ -1923,10 +1952,74 @@ jobs:
           restore-keys: |
             zan-linux-cpp-cas-v1-${{ runner.arch }}-${{ env.CLANG_ID }}-
 
+      - name: Join background clang sanitizer runtime check
+        if: always() && steps.clang-rt-bg.outcome == 'success'
+        shell: bash
+        env:
+          JOB_STATUS: ${{ job.status }}
+        run: |
+          set -euo pipefail
+          t="$RUNNER_TEMP"
+          rc_file="$t/clang-rt.rc"
+          rc_tmp="$t/clang-rt.rc.tmp"
+          pid_file="$t/clang-rt.pid"
+          log="$t/clang-rt.log"
+          bg="$t/clang-rt-bg.sh"
+          pid="$(cat "$pid_file" 2>/dev/null || echo "")"
+          if ! [[ "$pid" =~ ^[1-9][0-9]*$ ]]; then
+            pid=""
+          fi
+          if [ "$JOB_STATUS" != "success" ]; then
+            if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+              kill -TERM "$pid" 2>/dev/null || true
+              sleep 1
+              kill -KILL "$pid" 2>/dev/null || true
+            fi
+            rm -f -- "$rc_file" "$rc_tmp" "$pid_file" "$log" "$bg"
+            exit 0
+          fi
+          waited=0
+          t0="$(perl -MTime::HiRes=time -e 'printf "%d\n", time()*1000' 2>/dev/null || echo $(( $(date +%s) * 1000 )))"
+          while [ ! -f "$rc_file" ]; do
+            if [ "$waited" -ge 1200 ]; then
+              [ -z "$pid" ] || kill -TERM "$pid" 2>/dev/null || true
+              sleep 1
+              [ -z "$pid" ] || kill -KILL "$pid" 2>/dev/null || true
+              [ ! -f "$log" ] || cat "$log"
+              rm -f -- "$rc_file" "$rc_tmp" "$pid_file" "$log" "$bg"
+              echo "::error title=clang sanitizer runtime::timed out after 120s"
+              exit 1
+            fi
+            if [ -n "$pid" ] && ! kill -0 "$pid" 2>/dev/null; then
+              sleep 0.1
+              if [ ! -f "$rc_file" ]; then
+                [ ! -f "$log" ] || cat "$log"
+                rm -f -- "$rc_file" "$rc_tmp" "$pid_file" "$log" "$bg"
+                echo "::error title=clang sanitizer runtime::exited without writing clang-rt.rc"
+                exit 1
+              fi
+              break
+            fi
+            sleep 0.1
+            waited=$((waited + 1))
+          done
+          t1="$(perl -MTime::HiRes=time -e 'printf "%d\n", time()*1000' 2>/dev/null || echo $(( $(date +%s) * 1000 )))"
+          [ ! -f "$log" ] || cat "$log"
+          rc="$(cat "$rc_file" | tr -d '[:space:]')"
+          rm -f -- "$rc_file" "$rc_tmp" "$pid_file" "$log" "$bg"
+          if [ "$rc" != "0" ]; then
+            echo "::error title=clang sanitizer runtime::failed with exit code ${rc:-missing}"
+            exit 1
+          fi
+          echo "Join clang sanitizer runtime ok in $((t1 - t0))ms"
+
       - name: Run the offline native UI gates (verify-native-ui.sh --offline-only)
         env:
           ZAN_CPP_CAS_DIR: ${{ runner.temp }}/zan-cpp-cas
           ZAN_CPP_CAS_PRUNE_UNUSED: ${{ github.ref == 'refs/heads/main' && '1' || '' }}
+          # pr-redlines.yml already runs check-pr-budget.sh on pull_request, merge_group, and main pushes.
+          # Keep it enabled here on schedule, workflow_dispatch, and non-main pushes.
+          ZAN_SKIP_PR_BUDGET: ${{ (github.event_name == 'pull_request' || github.event_name == 'merge_group' || (github.event_name == 'push' && github.ref == 'refs/heads/main')) && '1' || '' }}
         run: bash ui/scripts/verify-native-ui.sh --offline-only
 
       - name: Save Linux C++ test CAS (main only)
