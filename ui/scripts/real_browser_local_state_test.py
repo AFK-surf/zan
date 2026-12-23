@@ -180,8 +180,13 @@ class LocalStateOverlapOrderTest(unittest.TestCase):
             {"Default": "HandoffHome", "Profile 1": profiles.RENAMED},
             {"Default": "HandoffHome"},
         ])
+        @contextmanager
+        def recovery_ctx(*a, **k):
+            events.append("recovery_phase1")
+            yield lambda: events.append("recovery_finish")
+
         with mock.patch.object(profiles.TRACE, "enabled", False), \
-                mock.patch.object(profiles, "verify_recovery", lambda *a: events.append("recovery")), \
+                mock.patch.object(profiles, "recovery_session", recovery_ctx), \
                 mock.patch.object(profiles, "search_provider", provider_ctx), \
                 mock.patch.object(profiles, "only_page", lambda _b: {"targetId": "t1"}), \
                 mock.patch.object(profiles, "check_search", lambda *a: events.append("search")), \
@@ -203,12 +208,15 @@ class LocalStateOverlapOrderTest(unittest.TestCase):
             browser.desktop.rename_profile_names.return_value = ["Your Zan"]
             profiles.check_profiles(Path("/bin/true"), Path("/tmp/lib"))
 
+        self.assertLess(events.index("recovery_phase1"), events.index("create:False"))
         self.assertLess(events.index("create:False"), events.index("search"))
         self.assertLess(events.index("search"), events.index("windows"))
         self.assertLess(events.index("windows"), events.index("nav"))
         self.assertLess(events.index("nav"), events.index("restore"))
         self.assertLess(events.index("restore"), events.index("check_tabs"))
         self.assertLess(events.index("check_tabs"), events.index(f"profile_id:{profiles.NAME}"))
+        self.assertLess(events.index("switch"), events.index("recovery_finish"))
+        self.assertLess(events.index("recovery_finish"), events.index("delete:Profile 1:False"))
         self.assertIn("rename:Profile 1", events)
         self.assertIn("delete:Profile 1:False", events)
 
@@ -395,6 +403,11 @@ class Stage1BehaviorContractsTest(unittest.TestCase):
             {"Default": "HandoffHome", "Profile 1": profiles.RENAMED},
             {"Default": "HandoffHome"},
         ])
+        @contextmanager
+        def recovery_ctx(*a, **k):
+            events.append("recovery_phase1")
+            yield lambda: events.append("recovery_finish")
+
         from contextlib import ExitStack
         with ExitStack() as stack:
             for target, attr, repl in (
@@ -402,7 +415,7 @@ class Stage1BehaviorContractsTest(unittest.TestCase):
                 (profiles.e2e_checks, "verify_host_binary", lambda exe, lib: events.append(("host_check", exe, lib))),
                 (profiles.e2e_checks, "verify_in_launch",
                  lambda _b, _u, tid, restore: (events.append(("e2e_inline", tid)), restore())),
-                (profiles, "verify_recovery", lambda *a: events.append("recovery")),
+                (profiles, "recovery_session", recovery_ctx),
                 (profiles, "search_provider", provider_ctx),
                 (profiles, "only_page", lambda _b: {"targetId": "t1"}),
                 (profiles, "check_search", lambda *a: events.append("search")),
@@ -847,6 +860,229 @@ class InitialProfileNameAndFastDeleteTest(unittest.TestCase):
                 with self.assertRaises(PermissionError):
                     session_recovery.mark_onboarding_seen(profile, retries=2, sleep=lambda _: None)
             self.assertEqual(json.loads(local_state_path.read_text(encoding="utf8")), existing)
+
+
+class RecoveryOverlapAndMacAxTest(unittest.TestCase):
+    def _fake_recovery_env(self, events, *, ready_on_poll=1, wait_for_gate=None):
+        import threading
+        import time
+        from contextlib import contextmanager
+
+        poll_count = [0]
+        exit_args = []
+
+        class FakeProc:
+            pid = 4242
+            returncode = -9
+
+            def poll(self):
+                return None
+
+            def kill(self):
+                events.append("kill")
+
+            def wait(self, timeout=None):
+                events.append("wait")
+                return -9
+
+        class FakeLaunchCtx:
+            def __enter__(self):
+                events.append("launch_enter")
+                return FakeProc(), mock.MagicMock()
+
+            def __exit__(self, exc_type, exc, tb):
+                events.append(("launch_exit", exc_type.__name__ if exc_type else None))
+                exit_args.append((exc_type, exc, tb))
+                return False
+
+        @contextmanager
+        def fake_scratch(prefix):
+            with tempfile.TemporaryDirectory(prefix=prefix) as d:
+                events.append("scratch_enter")
+                try:
+                    yield Path(d)
+                finally:
+                    events.append("scratch_exit")
+
+        def fake_start(exe, profile, lib, server, until):
+            ctx = FakeLaunchCtx()
+            proc, _desktop = ctx.__enter__()
+            events.append("phase1_done")
+            return ctx, proc, ["http://127.0.0.1:1/first", "http://127.0.0.1:1/second"], {"encrypted": {"Session_1": 100}}, time.monotonic()
+
+        def fake_flush_status(*a, **k):
+            poll_count[0] += 1
+            if wait_for_gate is not None:
+                wait_for_gate.wait(timeout=2)
+            if poll_count[0] >= ready_on_poll:
+                events.append("flush_ready")
+                return True, "ok", {"Session_1": 200}
+            return False, "waiting", {"Session_1": 0}
+
+        return fake_start, fake_scratch, fake_flush_status, exit_args, poll_count
+
+    def test_recovery_session_overlaps_flush_and_cleans_up(self):
+        import threading
+        events = []
+        gate = threading.Event()
+        fake_start, fake_scratch, fake_flush_status, exit_args, _ = self._fake_recovery_env(
+            events, ready_on_poll=1, wait_for_gate=gate
+        )
+        fake_psutil = mock.MagicMock()
+        fake_psutil.Process.return_value.children.return_value = []
+        fake_psutil.wait_procs.return_value = ([], [])
+        with mock.patch.object(session_recovery, "_start_save_session", fake_start), \
+                mock.patch.object(session_recovery, "scratch", fake_scratch), \
+                mock.patch.object(session_recovery, "fixture_state", lambda *a: ("Crashed", {}, {"Session_1": 300})), \
+                mock.patch.object(session_recovery, "session_flush_status", fake_flush_status), \
+                mock.patch.object(session_recovery, "roles", lambda pid: {"--type=gpu-process": {1}, "--type=renderer": {2}}), \
+                mock.patch.object(session_recovery, "no_dumps", lambda p: events.append("no_dumps")), \
+                mock.patch.object(session_recovery, "psutil", fake_psutil), \
+                mock.patch.object(session_recovery, "native_restart", lambda *a: events.append("native_restart")):
+            with session_recovery.recovery_session("zan", None, lambda label, fn, *a: fn()) as finish:
+                events.append("caller_launch1")
+                gate.set()
+                finish()
+        self.assertEqual(exit_args[0][0], None)
+        self.assertLess(events.index("phase1_done"), events.index("caller_launch1"))
+        self.assertLess(events.index("flush_ready"), events.index("kill"))
+        self.assertLess(events.index("kill"), events.index(("launch_exit", None)))
+        self.assertLess(events.index(("launch_exit", None)), events.index("native_restart"))
+        self.assertEqual(events[-1], "scratch_exit")
+
+    def test_recovery_session_caller_exception_stops_poller_and_closes_launch(self):
+        events = []
+        fake_start, fake_scratch, fake_flush_status, exit_args, _ = self._fake_recovery_env(
+            events, ready_on_poll=999
+        )
+        with mock.patch.object(session_recovery, "_start_save_session", fake_start), \
+                mock.patch.object(session_recovery, "scratch", fake_scratch), \
+                mock.patch.object(session_recovery, "fixture_state", lambda *a: ("Normal", {}, {"Session_1": 100})), \
+                mock.patch.object(session_recovery, "session_flush_status", fake_flush_status), \
+                mock.patch.object(session_recovery, "native_restart", lambda *a: events.append("native_restart")):
+            with self.assertRaisesRegex(RuntimeError, "boom"):
+                with session_recovery.recovery_session("zan", None, lambda label, fn, *a: fn()):
+                    raise RuntimeError("boom")
+        self.assertIs(exit_args[0][0], RuntimeError)
+        self.assertNotIn("native_restart", events)
+        self.assertEqual(events[-1], "scratch_exit")
+
+    def test_recovery_session_exit_without_finish_cleans_up(self):
+        events = []
+        fake_start, fake_scratch, fake_flush_status, exit_args, _ = self._fake_recovery_env(
+            events, ready_on_poll=999
+        )
+        with mock.patch.object(session_recovery, "_start_save_session", fake_start), \
+                mock.patch.object(session_recovery, "scratch", fake_scratch), \
+                mock.patch.object(session_recovery, "fixture_state", lambda *a: ("Normal", {}, {"Session_1": 100})), \
+                mock.patch.object(session_recovery, "session_flush_status", fake_flush_status):
+            with session_recovery.recovery_session("zan", None, lambda label, fn, *a: fn()):
+                pass
+        self.assertIs(exit_args[0][0], RuntimeError)
+        self.assertEqual(events[-1], "scratch_exit")
+
+    def test_verify_recovery_calls_recovery_session_and_finish(self):
+        called = []
+        from contextlib import contextmanager
+
+        @contextmanager
+        def fake_session(exe, lib, until):
+            called.append(("enter", exe, lib))
+            yield lambda: called.append("finish")
+
+        with mock.patch.object(session_recovery, "recovery_session", fake_session):
+            session_recovery.verify_recovery("zan", "lib", lambda *a: None)
+        self.assertEqual(called, [("enter", "zan", "lib"), "finish"])
+
+    def test_mac_open_site_controls_dedupes_ax_walks_and_preserves_invariants(self):
+        import types
+
+        class FakeNode:
+            def __init__(self, name, attrs_map):
+                self.name = name
+                self.attrs = attrs_map
+
+            def __repr__(self):
+                return f"FakeNode({self.name})"
+
+        fake_ax = types.SimpleNamespace(
+            AXUIElementCopyAttributeValue=lambda node, attr_name, _out: (
+                (0, node.attrs[attr_name]) if attr_name in node.attrs else (-25212, None)
+            ),
+            AXUIElementGetPid=lambda node, _out: (0, node.attrs.get("_pid", 123)),
+            AXUIElementPerformAction=lambda node, action: 0,
+            AXUIElementCreateSystemWide=lambda: "sys",
+            AXUIElementCopyElementAtPosition=lambda *a: (0, a[0]),
+        )
+        fake_q = types.SimpleNamespace(
+            CGEventCreate=lambda _src: "evt",
+            CGEventGetLocation=lambda _evt: types.SimpleNamespace(x=10.0, y=10.0),
+            CGEventCreateMouseEvent=lambda *a: ("mouse", a),
+            CGEventPost=lambda *a: None,
+            kCGHIDEventTap=0,
+            kCGEventMouseMoved=5,
+            kCGMouseButtonLeft=0,
+        )
+        with mock.patch.dict(sys.modules, {"ApplicationServices": fake_ax, "Quartz": fake_q}):
+            sys.modules.pop("mac", None)
+            import mac
+
+            def run_tick(sidebar_node, addr_node, window_node, other_window_node=None):
+                desktop = mac.DesktopInput.__new__(mac.DesktopInput)
+                desktop.pid = 123
+                desktop.app = FakeNode("app", {"AXFocusedWindow": window_node, "AXMainWindow": window_node, "AXFrontmost": True})
+                calls = []
+                bounds_calls = []
+
+                def fake_find(label, *, roots=None, role=None):
+                    calls.append((label, roots, role))
+                    if label == "Sidebar":
+                        return [sidebar_node] if sidebar_node is not None else []
+                    if label == "Address Bar":
+                        return [addr_node] if addr_node is not None else []
+                    return []
+
+                desktop.find = fake_find
+                desktop.bounds = lambda n: (bounds_calls.append(n.name), (0, 0, 200, 100))[1]
+                desktop.require_own_point = lambda pos, last=None: window_node
+
+                def run_until(_label, fn, _proc):
+                    fn()
+
+                desktop.open_site_controls(run_until, None)
+                return calls, bounds_calls
+
+            win = FakeNode("win", {"AXRole": "AXWindow", "_pid": 123})
+            other_win = FakeNode("other", {"AXRole": "AXWindow", "_pid": 123})
+            sidebar = FakeNode("sidebar", {"AXWindow": win, "AXParent": win})
+            container = FakeNode("container", {"AXParent": sidebar})
+            addr = FakeNode("addr", {"AXParent": container, "AXWindow": win})
+
+            # Valid hierarchy: strictly 2 find() walks (Sidebar global + Address Bar in [window]).
+            calls, bounds_calls = run_tick(sidebar, addr, win)
+            self.assertEqual(calls, [("Sidebar", None, None), ("Address Bar", [win], "AXButton")])
+            self.assertIn("sidebar", bounds_calls)
+            self.assertIn("addr", bounds_calls)
+
+            # Sidebar owned by another window: rejected without querying Address Bar or bounds.
+            bad_sidebar = FakeNode("bad_sidebar", {"AXWindow": other_win, "AXParent": other_win})
+            calls, bounds_calls = run_tick(bad_sidebar, addr, win)
+            self.assertEqual(calls, [("Sidebar", None, None)])
+            self.assertEqual(bounds_calls, [])
+
+            # Address Bar in window but outside sidebar: rejected before bounds.
+            orphan_addr = FakeNode("orphan_addr", {"AXParent": win, "AXWindow": win})
+            calls, bounds_calls = run_tick(sidebar, orphan_addr, win)
+            self.assertEqual(calls, [("Sidebar", None, None), ("Address Bar", [win], "AXButton")])
+            self.assertEqual(bounds_calls, [])
+
+            # Cycle in AXParent terminates cleanly and returns False.
+            cyc_a = FakeNode("cyc_a", {})
+            cyc_b = FakeNode("cyc_b", {"AXParent": cyc_a})
+            cyc_a.attrs["AXParent"] = cyc_b
+            self.assertFalse(mac._has_ancestor(cyc_a, sidebar))
+            self.assertTrue(mac._has_ancestor(addr, sidebar))
+            self.assertFalse(mac._has_ancestor(sidebar, sidebar))
 
 
 if __name__ == "__main__":
