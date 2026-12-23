@@ -354,6 +354,7 @@ jobs:
               engine/scripts/build-engine-delta.mjs \
               engine/scripts/patch-manifest.mjs \
               engine/scripts/roll-chromium.mjs \
+              engine/scripts/verify-m159-headers.mjs \
               engine/scripts/verify-m159-patches.mjs \
               engine/scripts/e2e-cdp-client.mjs \
               engine/scripts/e2e-ax-helper.mjs \
@@ -384,6 +385,7 @@ jobs:
               engine/scripts/gcp-win-release.test.mjs \
               engine/scripts/e2e-cdp-client.test.mjs \
               engine/scripts/patch-manifest.test.mjs \
+              engine/scripts/verify-m159-headers.test.mjs \
               engine/scripts/verify-host-artifacts.test.mjs \
               engine/scripts/verify-host-pins.test.mjs \
               engine/scripts/build-mac-host.test.mjs \
@@ -2621,6 +2623,9 @@ jobs:
 
       - name: Hold the cold-apply write set and overlay claims to the manifest on the pinned Chromium commit
         run: node engine/scripts/patch-manifest.mjs cold-check
+
+      - name: Verify upstream Chromium headers in overlay and patches
+        run: node engine/scripts/verify-m159-headers.mjs
 
       - name: Save pinned Chromium sources (main only)
         id: upstream-save

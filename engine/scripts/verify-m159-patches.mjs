@@ -7,6 +7,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { applyToTree, checkManifest, chromiumPin, coldApply, readManifest, surfaceTrend, upstreamSource } from "./patch-manifest.mjs";
+import { verifyUpstreamHeaders } from "./verify-m159-headers.mjs";
 
 const scriptDir = path.dirname(fileURLToPath(import.meta.url));
 const defaultRepoDir = path.resolve(scriptDir, "..", "..");
@@ -128,3 +129,15 @@ if (missingIdcs.length > 0) {
   process.exit(1);
 }
 console.log(`OK: all IDC_* references verified against pinned ${tag} ${cmdIdsRel}.`);
+
+const headerResult = await verifyUpstreamHeaders({ repoDir, commit: pin.commit });
+if (!headerResult.ok) {
+  for (const line of [...headerResult.missing, ...headerResult.errors]) {
+    console.error(`ERROR: ${line}`);
+  }
+  process.exit(1);
+}
+console.log(
+  `OK: verified ${headerResult.checkedCount} upstream Chromium headers at ${pin.commit.slice(0, 12)} ` +
+    `(${headerResult.cachedCount} cached, ${headerResult.fetchedCount} checked; skipped ${headerResult.skippedGenerated.length} generated, ${headerResult.skippedDeps.length} DEPS).`,
+);
