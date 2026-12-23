@@ -2121,6 +2121,9 @@ elif mode.startswith("cooldown-"):
         want = set()
     else:
         sys.exit(f"unexpected cooldown kind {kind}")
+    mode_parts = mode.split(":", 2)
+    if len(mode_parts) == 3 and mode_parts[2].startswith(("engine/overlay/", "engine/patches/", "engine/scripts/verify-m159-headers.mjs")):
+        want.add("patch_cold")
     if mins >= 240:
         want |= {"updater", "updater_win", "installer", "patch_cold"}
     got = active_at(mins)
@@ -2223,17 +2226,19 @@ for MODE in queue window scheduled; do
 done
 main_case "$(commit_paths docs/guide.md)" schedule-
 main_case "$(commit_paths ui/packages/zan_shell/src/sidebar.pion)" schedule-ui_mac-ui_offline-ui_win
-main_case "$(commit_paths engine/overlay/chrome/browser/ui/zan/zan_window_backdrop_stub.cc)" schedule-ui_mac-ui_offline-ui_win
+main_case "$(commit_paths engine/overlay/chrome/browser/ui/zan/zan_window_backdrop_stub.cc)" schedule-ui_mac-ui_offline-ui_win-patch_cold
 main_case "$(commit_paths ui/native/zan_remote_win.cpp)" schedule-ui_offline-ui_win
 main_case "$(commit_paths ui/scripts/run_win_ci.py)" schedule-ui_offline-ui_win
-main_case "$(commit_paths engine/overlay/chrome/browser/ui/zan/zan_win_flyout_region.h)" schedule-ui_offline-ui_win
+main_case "$(commit_paths engine/overlay/chrome/browser/ui/zan/zan_win_flyout_region.h)" schedule-ui_offline-ui_win-patch_cold
 main_case "$(commit_paths ui/native/zan_remote.m)" schedule-ui_mac-ui_offline
 main_case "$(commit_paths ui/scripts/build-mac-gpu.sh)" schedule-ui_mac-ui_offline
-main_case "$(commit_paths engine/overlay/chrome/browser/ui/zan/zan_invar_view_mac.mm)" schedule-ui_mac-ui_offline
+main_case "$(commit_paths engine/overlay/chrome/browser/ui/zan/zan_invar_view_mac.mm)" schedule-ui_mac-ui_offline-patch_cold
 main_case "$(commit_paths ui/packages/frame_log/desktop_linux.cpp)" schedule-ui_offline
 main_case "$(commit_paths installer/ui/src/main.pion)" schedule-installer
 main_case "$(commit_paths updater/pion/src/launcher.pion)" schedule-updater_win-installer
 main_case "$(commit_paths engine/VERSION)" schedule-patch_cold
+main_case "$(commit_paths engine/scripts/verify-m159-headers.mjs)" schedule-patch_cold
+main_case "$(commit_paths engine/patches/0001-startup-and-crash.patch)" schedule-patch_cold
 main_case "$(commit_paths ui/deps.env)" schedule-ui_mac-ui_offline-ui_win-installer-updater_win
 SIDEBAR_HEAD="$(commit_paths .github/workflows/ci.yml ui/packages/zan_shell/src/sidebar.pion)"
 for MINS in 59 60 119 120; do
@@ -2260,9 +2265,12 @@ main_case "${CI_HEAD}" "cooldown-300:nodrift"
 for input in ui/deps.env installer/deps.env updater/pion/pion.toml updater/pion/pion.lock; do
   main_case "$(commit_paths .github/workflows/ci.yml "${input}")" "${input}"
 done
-for input in engine/VERSION engine-manifest.json engine/patches/manifest.json; do
+for input in engine/VERSION engine-manifest.json engine/patches/manifest.json \
+  engine/scripts/verify-m159-headers.mjs engine/patches/0001-startup-and-crash.patch; do
   main_case "$(commit_paths .github/workflows/ci.yml "${input}")" "group-push-patch_cold:${input}"
 done
+main_case "$(commit_paths .github/workflows/ci.yml engine/overlay/chrome/browser/ui/zan/zan_window_backdrop_stub.cc)" \
+  "cooldown-10:nodrift:engine/overlay/chrome/browser/ui/zan/zan_window_backdrop_stub.cc"
 for input in ui/packages/shell_ui/pion.lock ui/packages/zan_shell/pion.lock; do
   main_case "$(commit_paths .github/workflows/ci.yml "${input}")" "group-push-ui_mac+ui_win:${input}"
 done

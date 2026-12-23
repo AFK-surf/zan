@@ -691,3 +691,162 @@ test("10. partial PR mapping leaving sensitive file uncovered fails closed", asy
     "engine/overlay/chrome/browser/ui/zan/unmapped.cc",
   ]);
 });
+
+test("11. out-of-order comments and reviews decide verdict strictly by created_at/submitted_at timestamps", async () => {
+  const api = "https://api.github.com/repos/AFK-surf/zan";
+
+  // 1) Later REQUEST_CHANGES returned BEFORE earlier APPROVE -> vetoed
+  {
+    const { fetchImpl } = createRouterFetch({
+      [`${api}/commits/${COMMIT_1}/pulls?per_page=100`]: [{ number: 1101, state: "open" }],
+      [`${api}/pulls/1101`]: { number: 1101, head: { sha: PR_HEAD_A }, changed_files: 1 },
+      [`${api}/pulls/1101/files?per_page=100`]: [{ filename: "ui/deps.env" }],
+      [`${api}/issues/1101/comments?per_page=100`]: [
+        { id: 2, user: { login: "r2" }, created_at: "2026-12-23T10:05:00Z", body: `REQUEST_CHANGES ${PR_HEAD_A}` },
+        { id: 1, user: { login: "r1" }, created_at: "2026-12-23T10:00:00Z", body: `APPROVE ${PR_HEAD_A}` },
+      ],
+      [`${api}/pulls/1101/reviews?per_page=100`]: [],
+    });
+
+    const result = await verifyEnginePrApproval({
+      repo: "/fake/repo",
+      base: BASE_SHA,
+      head: HEAD_SHA,
+      ref: "refs/heads/gh-readonly-queue/main/pr-1101-deadbeef",
+      githubRepo: "AFK-surf/zan",
+      token: "test-token",
+      gitImpl: createFakeGit({ diffFiles: ["ui/deps.env"], commits: [COMMIT_1] }),
+      fetchImpl,
+      sleepImpl: NOOP_SLEEP,
+    });
+
+    assert.equal(result.ok, false);
+    assert.equal(result.failures[0].vetoedBy?.source, "issue_comment");
+    assert.equal(result.failures[0].vetoedBy?.user, "r2");
+  }
+
+  // 2) Cross-source out-of-order: earlier comment APPROVE + later native CHANGES_REQUESTED -> vetoed
+  {
+    const { fetchImpl } = createRouterFetch({
+      [`${api}/commits/${COMMIT_1}/pulls?per_page=100`]: [{ number: 1102, state: "open" }],
+      [`${api}/pulls/1102`]: { number: 1102, head: { sha: PR_HEAD_A }, changed_files: 1 },
+      [`${api}/pulls/1102/files?per_page=100`]: [{ filename: "ui/deps.env" }],
+      [`${api}/issues/1102/comments?per_page=100`]: [
+        { id: 10, user: { login: "r1" }, created_at: "2026-12-23T10:00:00Z", body: `APPROVE ${PR_HEAD_A}` },
+      ],
+      [`${api}/pulls/1102/reviews?per_page=100`]: [
+        { id: 20, user: { login: "m1" }, state: "CHANGES_REQUESTED", commit_id: PR_HEAD_A, submitted_at: "2026-12-23T10:02:00Z", body: "Hold" },
+      ],
+    });
+
+    const result = await verifyEnginePrApproval({
+      repo: "/fake/repo",
+      base: BASE_SHA,
+      head: HEAD_SHA,
+      ref: "refs/heads/gh-readonly-queue/main/pr-1102-deadbeef",
+      githubRepo: "AFK-surf/zan",
+      token: "test-token",
+      gitImpl: createFakeGit({ diffFiles: ["ui/deps.env"], commits: [COMMIT_1] }),
+      fetchImpl,
+      sleepImpl: NOOP_SLEEP,
+    });
+
+    assert.equal(result.ok, false);
+    assert.equal(result.failures[0].vetoedBy?.source, "github_review_changes_requested");
+    assert.equal(result.failures[0].vetoedBy?.user, "m1");
+  }
+
+  // 3) Later APPROVE returned BEFORE earlier REQUEST_CHANGES -> passes
+  {
+    const { fetchImpl } = createRouterFetch({
+      [`${api}/commits/${COMMIT_1}/pulls?per_page=100`]: [{ number: 1103, state: "open" }],
+      [`${api}/pulls/1103`]: { number: 1103, head: { sha: PR_HEAD_A }, changed_files: 1 },
+      [`${api}/pulls/1103/files?per_page=100`]: [{ filename: "ui/deps.env" }],
+      [`${api}/issues/1103/comments?per_page=100`]: [
+        { id: 30, user: { login: "r2" }, created_at: "2026-12-23T10:10:00Z", body: `APPROVE ${PR_HEAD_A}` },
+      ],
+      [`${api}/pulls/1103/reviews?per_page=100`]: [
+        { id: 29, user: { login: "m1" }, state: "CHANGES_REQUESTED", commit_id: PR_HEAD_A, submitted_at: "2026-12-23T10:00:00Z", body: "Earlier block" },
+      ],
+    });
+
+    const result = await verifyEnginePrApproval({
+      repo: "/fake/repo",
+      base: BASE_SHA,
+      head: HEAD_SHA,
+      ref: "refs/heads/gh-readonly-queue/main/pr-1103-deadbeef",
+      githubRepo: "AFK-surf/zan",
+      token: "test-token",
+      gitImpl: createFakeGit({ diffFiles: ["ui/deps.env"], commits: [COMMIT_1] }),
+      fetchImpl,
+      sleepImpl: NOOP_SLEEP,
+    });
+
+    assert.equal(result.ok, true);
+    assert.equal(result.checkedPrs[0].match.source, "issue_comment");
+    assert.equal(result.checkedPrs[0].match.id, 30);
+  }
+});
+
+test("12. identical-timestamp APPROVE and REQUEST_CHANGES/CHANGES_REQUESTED tie fails closed regardless of order", async () => {
+  const api = "https://api.github.com/repos/AFK-surf/zan";
+  const sameTs = "2026-12-23T10:00:00Z";
+
+  const cases = [
+    [
+      "comment APPROVE before comment REQUEST_CHANGES",
+      [
+        { id: 1, user: { login: "r1" }, created_at: sameTs, body: `APPROVE ${PR_HEAD_A}` },
+        { id: 2, user: { login: "r2" }, created_at: sameTs, body: `REQUEST_CHANGES ${PR_HEAD_A}` },
+      ],
+      [],
+      "issue_comment",
+    ],
+    [
+      "comment REQUEST_CHANGES before comment APPROVE",
+      [
+        { id: 1, user: { login: "r2" }, created_at: sameTs, body: `REQUEST_CHANGES ${PR_HEAD_A}` },
+        { id: 2, user: { login: "r1" }, created_at: sameTs, body: `APPROVE ${PR_HEAD_A}` },
+      ],
+      [],
+      "issue_comment",
+    ],
+    [
+      "comment APPROVE vs native CHANGES_REQUESTED at identical timestamp",
+      [{ id: 1, user: { login: "r1" }, created_at: sameTs, body: `APPROVE ${PR_HEAD_A}` }],
+      [{ id: 2, user: { login: "m1" }, state: "CHANGES_REQUESTED", commit_id: PR_HEAD_A, submitted_at: sameTs, body: "" }],
+      "github_review_changes_requested",
+    ],
+    [
+      "native APPROVED vs comment REQUEST_CHANGES at identical timestamp",
+      [{ id: 1, user: { login: "r2" }, created_at: sameTs, body: `REQUEST_CHANGES ${PR_HEAD_A}` }],
+      [{ id: 2, user: { login: "m1" }, state: "APPROVED", commit_id: PR_HEAD_A, submitted_at: sameTs, body: "" }],
+      "issue_comment",
+    ],
+  ];
+
+  for (const [label, comments, reviews, expectedSource] of cases) {
+    const { fetchImpl } = createRouterFetch({
+      [`${api}/commits/${COMMIT_1}/pulls?per_page=100`]: [{ number: 1201, state: "open" }],
+      [`${api}/pulls/1201`]: { number: 1201, head: { sha: PR_HEAD_A }, changed_files: 1 },
+      [`${api}/pulls/1201/files?per_page=100`]: [{ filename: "ui/deps.env" }],
+      [`${api}/issues/1201/comments?per_page=100`]: comments,
+      [`${api}/pulls/1201/reviews?per_page=100`]: reviews,
+    });
+
+    const result = await verifyEnginePrApproval({
+      repo: "/fake/repo",
+      base: BASE_SHA,
+      head: HEAD_SHA,
+      ref: "refs/heads/gh-readonly-queue/main/pr-1201-deadbeef",
+      githubRepo: "AFK-surf/zan",
+      token: "test-token",
+      gitImpl: createFakeGit({ diffFiles: ["ui/deps.env"], commits: [COMMIT_1] }),
+      fetchImpl,
+      sleepImpl: NOOP_SLEEP,
+    });
+
+    assert.equal(result.ok, false, label);
+    assert.equal(result.failures[0].vetoedBy?.source, expectedSource, label);
+  }
+});

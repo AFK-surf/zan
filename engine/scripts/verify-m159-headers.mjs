@@ -148,22 +148,30 @@ function formatFetchError(err) {
 function checkMirrorHasCommit(commit, state, { fetchImpl, githubRawBase, timeoutMs }) {
   if (!state.mirrorCommitCheckPromise) {
     state.mirrorCommitCheckPromise = (async () => {
-      try {
-        const res = await fetchImpl(`${githubRawBase}/${commit}/DEPS`, {
-          method: "HEAD",
-          signal: AbortSignal.timeout(timeoutMs),
-        });
-        if (res.status === 200) return { ok: true, detail: "" };
-        return {
-          ok: false,
-          detail: `mirror missing commit ${commit.slice(0, 12)} (DEPS HTTP ${res.status})`,
-        };
-      } catch (err) {
-        return {
-          ok: false,
-          detail: `mirror DEPS ${formatFetchError(err)}`,
-        };
+      let lastDetail = "";
+      for (let attempt = 0; attempt < 2; attempt++) {
+        if (attempt > 0 && state.aborted) break;
+        try {
+          const res = await fetchImpl(`${githubRawBase}/${commit}/DEPS`, {
+            method: "HEAD",
+            signal: AbortSignal.timeout(timeoutMs),
+          });
+          if (res.status === 200) return { ok: true, detail: "" };
+          if (res.status === 404) {
+            return {
+              ok: false,
+              detail: `mirror missing commit ${commit.slice(0, 12)} (DEPS HTTP 404)`,
+            };
+          }
+          lastDetail = `mirror missing commit ${commit.slice(0, 12)} (DEPS HTTP ${res.status})`;
+        } catch (err) {
+          lastDetail = `mirror DEPS ${formatFetchError(err)}`;
+        }
       }
+      return {
+        ok: false,
+        detail: lastDetail || `mirror missing commit ${commit.slice(0, 12)} (DEPS failed)`,
+      };
     })();
   }
   return state.mirrorCommitCheckPromise;
