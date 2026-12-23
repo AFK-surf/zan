@@ -15,6 +15,8 @@ on:
 
 permissions:
   contents: read
+  pull-requests: read
+  issues: read
 
 concurrency:
   group: pr-redlines-${{ github.ref }}
@@ -37,6 +39,12 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 24
+
+      - name: Self-test engine PR approval gate
+        shell: bash
+        run: |
+          node --check engine/scripts/verify-engine-pr-approval.mjs
+          node --test engine/scripts/verify-engine-pr-approval.test.mjs
 
       # Keep syntax manifests separate from the native test binaries. Each input still
       # goes through cas_syntax_check, which validates its command, headers and search paths.
@@ -114,6 +122,20 @@ jobs:
           if [ "$BUDGET_RC" -ne 0 ] || [ "$PION_TEST_RC" -ne 0 ]; then
             exit 1
           fi
+
+      - name: Enforce APPROVE <sha> on engine and deps PRs
+        if: github.event_name == 'merge_group'
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          MERGE_GROUP_BASE_SHA: ${{ github.event.merge_group.base_sha }}
+          MERGE_GROUP_HEAD_SHA: ${{ github.event.merge_group.head_sha }}
+        run: |
+          node engine/scripts/verify-engine-pr-approval.mjs \
+            --repo . \
+            --base "${MERGE_GROUP_BASE_SHA}" \
+            --head "${MERGE_GROUP_HEAD_SHA}" \
+            --ref "${GITHUB_REF}" \
+            --github-repo "${GITHUB_REPOSITORY}"
 
       - name: Save unsafe-buffer syntax checks on main
         if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.syntax.outputs.cache-hit != 'true'
