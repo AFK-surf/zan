@@ -592,7 +592,10 @@ def launch(exe, profile, lib, extension=None, *, search_base=None, profile_id=No
             t_ws = time.monotonic()
             handler = verify_handler(proc.pid, profile)
             t_handler = time.monotonic()
-            desktop = DesktopInput(proc.pid)
+            if sys.platform == "darwin":
+                desktop = DesktopInput(proc.pid)
+            else:
+                desktop = DesktopInput(proc.pid, allow_remote=_WIN_REMOTE_MODE != "disable")
             t_desktop = time.monotonic()
             browser = Browser(proc, profile, ws, desktop, title)
             browser.cdp("Target.setDiscoverTargets", discover=True)
