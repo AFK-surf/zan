@@ -36,6 +36,14 @@ pub let SPACE_WHEEL_COOLDOWN_MS : Double = 220.0
 ///| The page's way after the fingers: on to the Space beside, or back (critically damped: never past where it goes).
 let space_swipe_spring : motion::Spec = motion::spring(ratio=1.0, stiffness=520.0)
 
+///| Duration (ms) of a programmatic Space switch slide (dot click, shortcut, or host switch).
+pub let SPACE_SWITCH_SLIDE_MS : Double = 220.0
+
+///| Smooth ease-out curve for programmatic Space switches (fast response, crisp settle, zero overshoot).
+fn space_switch_slide_spec(ms : Double) -> motion::Spec {
+  motion::tween_to(duration=ms, ease=motion::cubic_bezier(0.22, 1.0, 0.36, 1.0))
+}
+
 ///| What a Space's page holds, as the sidebar draws it: its folders (each with the tabs it holds, drawn while it is
 ///| open), its Pinned tabs and its Today tabs, in order.
 pub struct ShellSpacePage {
@@ -47,17 +55,22 @@ pub struct ShellSpacePage {
 ///| A sidebar's sweep between Spaces: where its page is, which Space it began on, which comes in beside it.
 pub struct ShellSpaceSwipe {
   priv model : ShellModel
-  // (how far the page is moved: points, below 0 to the left, toward the next Space)
+  // (how far the page is moved by a gesture/wheel: points, below 0 to the left, toward the next Space)
   priv way : motion::NodeWay
+  // (dedicated NodeWay for programmatic Space switches so Space icons/frame theme never wake on click/key slides)
+  priv slide_way : motion::NodeWay
+  priv sliding : signals::Signal[Bool]
   priv from : signals::Signal[String]
-  // (the Space coming in and the side it comes from: 1 the next, on the right; -1 the one before; "" none that way)
+  // (the Space coming in — or leaving, when `sliding` — and the side it sits on: 1 right, -1 left; "" none)
   priv peek : signals::Signal[(String, Int)]
   // (the Space let go onto, till it is shown and the page back at rest; and when)
   priv landed : signals::Signal[String]
   priv mut landed_at : Double
   // (the Space whose colors the frame takes at once as it comes: the one let go onto, kept till another is shown)
   priv mut snap_to : String
-  // (calls off what waits on the Space let go onto: its way's end, the host's answer)
+  // (the last active Space id seen by `pager`, to detect programmatic Space switches and their direction)
+  priv mut last_space : String
+  // (calls off what waits on the Space let go onto or programmatic slide: its way's end, the host's answer)
   priv mut wait_cancel : () -> Unit
   // (how far the fingers went across, the wheel's own way: above 0 toward the next Space)
   priv mut raw : Double
@@ -74,11 +87,14 @@ pub fn ShellSpaceSwipe::new(model : ShellModel) -> ShellSpaceSwipe {
   ShellSpaceSwipe::{
     model,
     way: motion::NodeWay::new(0.0),
+    slide_way: motion::NodeWay::new(0.0),
+    sliding: signals::signal(false),
     from: signals::signal(""),
     peek: signals::signal(("", 0)),
     landed: signals::signal(""),
     landed_at: 0.0,
     snap_to: "",
+    last_space: "",
     wait_cancel: space_swipe_never,
     raw: 0.0,
     width: 0.0,
@@ -137,11 +153,17 @@ fn ShellSpaceSwipe::arrived(self : ShellSpaceSwipe) -> Bool {
   l != "" && self.model.active_space_id() == l
 }
 
-///| How far the page is moved as `n` draws it: none once the Space let go onto is shown and the page there (the page
-///| is that Space's then).
+///| How far the page is moved by a gesture/wheel as `n` draws it: none once the Space let go onto is shown and the
+///| page there (the page is that Space's then).
 pub fn ShellSpaceSwipe::shift(self : ShellSpaceSwipe, n : view::View) -> Double {
   let x = self.way.shown(n)
   if x != 0.0 && self.arrived() && !self.way.goes(n) { 0.0 } else { x }
+}
+
+///| How far the pager's page is moved as `n` draws it, covering both gesture sweeps (`way`) and programmatic
+///| Space-switch slides (`slide_way`, isolated from Space icons/frame theme to keep fan-out O(1)).
+fn ShellSpaceSwipe::page_shift(self : ShellSpaceSwipe, n : view::View) -> Double {
+  if self.sliding.get() { self.slide_way.shown(n) } else { self.shift(n) }
 }
 
 ///| How far over to the Space beside the page is as `n` draws it, 0 to 1.
@@ -216,6 +238,8 @@ fn ShellSpaceSwipe::rest(self : ShellSpaceSwipe) -> Unit {
   (self.wait_cancel)()
   self.wait_cancel = space_swipe_never
   self.way.put(0.0)
+  self.slide_way.put(0.0)
+  self.sliding.set(false)
   self.raw = 0.0
   self.landed.set("")
   self.peek.set(("", 0))
@@ -232,6 +256,8 @@ fn ShellSpaceSwipe::commit(
   emit : (ShellIntent) -> Unit,
 ) -> Unit {
   (self.wait_cancel)()
+  self.slide_way.put(0.0)
+  self.sliding.set(false)
   self.landed.set(pid)
   self.snap_to = pid
   self.landed_at = pager.cause_at()
@@ -270,17 +296,22 @@ fn ShellSpaceSwipe::attach(
   allowed : () -> Bool,
   edge : Double,
   page_of : Option[(String) -> ShellSpacePage],
+  slide_allowed~ : Option[() -> Bool] = None,
 ) -> Unit {
   let model = self.model
+  let can_slide = match slide_allowed { Some(f) => f; None => allowed }
+  self.last_space = signals::untracked(model.active_space_id)
   // (the page gone (the Icon Rail, the sidebar rebuilt): nothing of it left moved, waited on, or painting the frame)
   let _ = pager.owns(fn() {
     self.rest()
     self.snap_to = ""
+    self.last_space = ""
   })
-  // (the Space shown changing: the one let go onto there once its way has ended; another (a dot, a key, a Space
-  // deleted, or back to the one it began on) shown while one was let go onto: back at rest at once, the page that
-  // Space's)
+  // (the Space shown changing: a swipe/wheel landing lets its spring finish; any other switch — dot click, shortcut,
+  // or host-driven change — slides the leaving Space out and the new Space in, reversing seamlessly if interrupted)
   pager.reacts(model.active_space_id, fn(now : String) -> Unit {
+    let prev = self.last_space
+    self.last_space = now
     if self.snap_to != "" && now != self.snap_to {
       self.snap_to = ""
     } else if self.snap_to != "" {
@@ -289,30 +320,72 @@ fn ShellSpaceSwipe::attach(
       let _ = pager.at_moment(pager.cause_at(), fn() { if self.snap_to == now { self.snap_to = "" } })
     }
     let l = self.landed.get()
-    if l == "" {
-      return
-    }
-    if now != l || !self.way.goes(pager) {
+    if l != "" {
+      if now == l {
+        if !self.way.goes(pager) {
+          self.rest()
+        }
+        return
+      }
       self.rest()
     }
+    if prev == "" || now == "" || prev == now || ui::reduced_motion() || !can_slide() {
+      if self.sliding.untracked() { self.rest() }
+      return
+    }
+    let (_, _, pw, _) = pager.laid_window_now()
+    let i_from = space_swipe_index(model, prev)
+    let i_to = space_swipe_index(model, now)
+    if pw <= 0.0 || i_from < 0 || i_to < 0 || i_from == i_to {
+      if self.sliding.untracked() { self.rest() }
+      return
+    }
+    let dir = if i_to > i_from { 1 } else { -1 }
+    let leaving_side = 0 - dir
+    let was_sliding = self.sliding.untracked()
+    let start_x = if was_sliding && self.slide_way.goes(pager) {
+      let cur = self.slide_way.value_at(pager.cause_at())
+      dmath::clamp(cur + dir.to_double() * pw, 0.0 - 2.0 * pw, 2.0 * pw)
+    } else {
+      dir.to_double() * pw
+    }
+    let ms = dmath::max(120.0, SPACE_SWITCH_SLIDE_MS * dmath::min(start_x.abs() / pw, 1.0))
+    (self.wait_cancel)()
+    self.wait_cancel = space_swipe_never
+    self.width = pw
+    self.sliding.set(true)
+    self.from.set(prev)
+    self.peek.set((prev, leaving_side))
+    self.raw = 0.0
+    self.slide_way.go_from(pager, start_x, 0.0, space_switch_slide_spec(ms))
+    if !self.slide_way.goes(pager) {
+      self.rest()
+      return
+    }
+    let done = pager.at_moment(self.slide_way.end(), fn() {
+      if self.sliding.untracked() && !self.slide_way.goes(pager) {
+        self.rest()
+      }
+    })
+    self.wait_cancel = done
   }, at_start=false)
   // (the page cut at the sidebar's edges while it is moved, the Space beside drawn only then)
-  let _ = pager.clips(view::Live::By(fn() { self.shift(pager) != 0.0 }))
+  let _ = pager.clips(view::Live::By(fn() { self.page_shift(pager) != 0.0 }))
   let _ = page
-  .offset(view::Live::By(fn() { (self.shift(page), 0.0) }))
+  .offset(view::Live::By(fn() { (self.page_shift(page), 0.0) }))
   .alpha(view::Live::By(fn() {
     // (the Space let go onto shown while the page still goes: the page is that Space's now, the one coming in
     // drawn for it till it is there)
     if self.way.shown(page) != 0.0 && self.arrived() && self.way.goes(page) { 0.0 } else { 1.0 }
   }))
   pager.switch_by(
-    fn() -> String { if self.shift(pager) == 0.0 { "" } else { self.peek.get().0 } },
+    fn() -> String { if self.page_shift(pager) == 0.0 { "" } else { self.peek.get().0 } },
     fn(slot : view::View, sid : String) -> Unit {
       if sid == "" { return }
       let _ = slot
       .over(true, edges=(Some(SP_0), Some(SP_0), Some(SP_0), Some(SP_0)))
       .points(false)
-      .offset(view::Live::By(fn() { (self.shift(slot) + self.peek.get().1.to_double() * self.width, 0.0) }))
+      .offset(view::Live::By(fn() { (self.page_shift(slot) + self.peek.get().1.to_double() * self.width, 0.0) }))
       let name = signals::untracked(fn() {
         let all = model.spaces()
         let mut s = ""
@@ -340,6 +413,9 @@ fn ShellSpaceSwipe::attach(
     guard w.dx != 0.0 && w.dx.abs() > w.dy.abs() else { return false }
     if w.at - self.wheel_at < SPACE_WHEEL_COOLDOWN_MS {
       return true
+    }
+    if self.sliding.untracked() {
+      self.rest()
     }
     if self.landed.get() != "" {
       if !self.arrived() && w.at - self.landed_at < SPACE_SWIPE_WAIT_MS {
@@ -369,6 +445,9 @@ fn ShellSpaceSwipe::attach(
     across=true,
     slop=SPACE_SWIPE_SLOP,
     fn(_d : Double) -> Bool {
+      if self.sliding.untracked() {
+        self.rest()
+      }
       if self.landed.get() != "" {
         // (still on its way to the Space let go onto: not swept again till it is there, or the host never shows it)
         if !self.arrived() && pager.cause_at() - self.landed_at < SPACE_SWIPE_WAIT_MS { return false }

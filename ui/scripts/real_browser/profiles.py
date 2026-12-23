@@ -771,8 +771,22 @@ def case_delete_space_menu(browser, name, space_id):
     # The Space's own menu, on the empty end of its tab list: Delete Space there asks again in the window's
     # dialog, drawn by the overlay the host opens for it, and only that dialog's Delete removes the Space.
     browser.desktop.click(browser.control("Space " + name, sidebar=True))
-    lists = until("one tab list", lambda: (found := browser.desktop.find("Tabs")) and len(found) == 1 and found,
-                  browser.proc)
+    settled = {"pt": None, "at": 0.0}
+
+    def settled_tab_list():
+        found = browser.desktop.find("Tabs")
+        if len(found) != 1:
+            settled["pt"] = None
+            return None
+        pt = browser.desktop.row_point(found[0], .85)
+        now = time.monotonic()
+        if settled["pt"] != pt:
+            settled["pt"] = pt
+            settled["at"] = now
+            return None
+        return found if now - settled["at"] >= .08 else None
+
+    lists = until("one settled tab list", settled_tab_list, browser.proc)
     confirm = "Confirm Delete Space " + name
     last = {}
 
