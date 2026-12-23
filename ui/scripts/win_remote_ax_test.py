@@ -3,10 +3,15 @@
 
 from __future__ import annotations
 
+import contextlib
 import ctypes
+import hashlib
 import importlib.util
+import io
 import pathlib
+import re
 import sys
+import tempfile
 import types
 import unittest
 
@@ -21,8 +26,10 @@ GPU_WIN_CC = (ZAN / "zan_remote_gpu_win.cc").read_text(encoding="utf-8")
 BUILD_GN = (ZAN / "BUILD.gn").read_text(encoding="utf-8")
 REMOTE_WIN_CPP = (ROOT / "ui/native/zan_remote_win.cpp").read_text(encoding="utf-8")
 WINDOWS_PY = ROOT / "ui/scripts/real_browser/windows.py"
-PROFILES_PY = (ROOT / "ui/scripts/real_browser/profiles.py").read_text(encoding="utf-8")
+PROFILES_PY_PATH = ROOT / "ui/scripts/real_browser/profiles.py"
+PROFILES_PY = PROFILES_PY_PATH.read_text(encoding="utf-8")
 BROWSER_DESKTOPS_YML = (ROOT / ".github/workflows/browser-desktops.yml").read_text(encoding="utf-8")
+RELEASE_YML = (ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
 
 CPP_AX_TREE_TEST = r"""
 #include <cassert>
@@ -520,7 +527,7 @@ int main() {
     )
 
 
-def load_windows_module_with_stubs(top_windows, child_map, class_map, uia_surfaces, pid=4242):
+def load_windows_module_with_stubs(top_windows, child_map, class_map, uia_surfaces, pid=4242, owner_map=None):
     import _ctypes
 
     real_com_error = getattr(_ctypes, "COMError", None)
@@ -564,6 +571,7 @@ def load_windows_module_with_stubs(top_windows, child_map, class_map, uia_surfac
     win32gui.EnumWindows = lambda cb, arg: [cb(h, arg) for h in top_windows]
     win32gui.EnumChildWindows = lambda h, cb, arg: [cb(c, arg) for c in child_map.get(h, [])]
     win32gui.IsChild = lambda parent, child: child in child_map.get(parent, [])
+    win32gui.GetWindow = lambda h, cmd: (owner_map or {}).get(h, 0) if cmd == 4 else 0
 
     win32process = types.ModuleType("win32process")
     win32process.GetWindowThreadProcessId = lambda h: (1, pid)
@@ -674,9 +682,44 @@ class WinRemoteAxTest(unittest.TestCase):
         self.assertIn("//ui/accessibility", win_gn)
         self.assertIn("--win-remote-mode", PROFILES_PY)
         self.assertIn("--disable-zan-win-remote-gpu", PROFILES_PY)
+        self.assertIn('require_remote=_WIN_REMOTE_MODE == "enable"', PROFILES_PY)
+        self.assertIn("browser.desktop.has_remote_root()", PROFILES_PY)
+        profiles_main = PROFILES_PY.split("def main():", 1)[1]
+        self.assertIn(
+            '    if sys.platform == "win32" and _WIN_REMOTE_MODE == "enable":\n'
+            "        verify_win_remote_dlls(exe)",
+            profiles_main,
+        )
         self.assertIn("zan_remote.dll", BROWSER_DESKTOPS_YML)
         self.assertIn("zan_invar_gpu.dll", BROWSER_DESKTOPS_YML)
         self.assertIn("--win-remote-mode disable", BROWSER_DESKTOPS_YML)
+        bd_win_remote_input = re.split(
+            r"\n      (?=\S)",
+            BROWSER_DESKTOPS_YML.split("      win_remote_enable:\n", 1)[1],
+            maxsplit=1,
+        )[0]
+        self.assertIn("        type: boolean", bd_win_remote_input)
+        self.assertIn("        default: false", bd_win_remote_input)
+        self.assertIn("Run layout (remote GPU opt-in)", BROWSER_DESKTOPS_YML)
+        self.assertIn(
+            "if: success() && inputs.version != '' && runner.os == 'Windows' && inputs.win_remote_enable",
+            BROWSER_DESKTOPS_YML,
+        )
+        self.assertIn(
+            'python ui/scripts/real_browser/profiles.py --suite layout --win-remote-mode enable "$CANDIDATE_FLAG" "$CANDIDATE"',
+            BROWSER_DESKTOPS_YML,
+        )
+        rel_win_remote_input = re.split(
+            r"\n      (?=\S)",
+            RELEASE_YML.split("      win_remote_enable:\n", 1)[1],
+            maxsplit=1,
+        )[0]
+        self.assertIn("        type: boolean", rel_win_remote_input)
+        self.assertIn("        default: false", rel_win_remote_input)
+        browser_mac_job = RELEASE_YML.split("\n  browser-mac:\n", 1)[1].split("\n  browser-win:\n", 1)[0]
+        browser_win_job = RELEASE_YML.split("\n  browser-win:\n", 1)[1].split("\n  publish-release:\n", 1)[0]
+        self.assertNotIn("win_remote_enable:", browser_mac_job)
+        self.assertIn("win_remote_enable: ${{ inputs.win_remote_enable == true }}", browser_win_job)
 
     def test_windows_py_local_remote_and_mixed_root_discovery(self):
         local_cls = "mb" + "ui"
@@ -793,6 +836,124 @@ class WinRemoteAxTest(unittest.TestCase):
         d = mod.DesktopInput(4242)
         self.assertEqual(d.roots(), [s1_remote])
         self.assertEqual(d.foreground_roots(100), [s1_remote])
+
+    def test_windows_py_require_remote_anti_fallback_and_has_remote_root(self):
+        local_cls = "mb" + "ui"
+
+        # 1. require_remote=True + unowned main window with local child HWND raises RuntimeError (anti-silent-fallback).
+        mod, _, _, _ = load_windows_module_with_stubs(
+            top_windows=[100],
+            child_map={100: [101]},
+            class_map={100: "Chrome_WidgetWin_1", 101: local_cls},
+            uia_surfaces={},
+        )
+        d = mod.DesktopInput(4242, require_remote=True)
+        with self.assertRaisesRegex(
+            RuntimeError,
+            r"Silent fallback to legacy local Invar host detected \(top_hwnd=0x64, child_hwnd=0x65\) under --win-remote-mode enable",
+        ):
+            d.roots()
+
+        # 1b. require_remote=True + remote main window (no owner) + owned local popup (GW_OWNER != 0) succeeds.
+        s1_sidebar = types.SimpleNamespace(name="remote-sidebar-owned", handle=0)
+        s1_overlay = types.SimpleNamespace(name="remote-overlay-owned", handle=0)
+        mod, _, _, _ = load_windows_module_with_stubs(
+            top_windows=[100, 200],
+            child_map={100: [], 200: [201]},
+            class_map={100: "Chrome_WidgetWin_1", 200: "Chrome_WidgetWin_1", 201: local_cls},
+            uia_surfaces={100: [s1_sidebar, s1_overlay]},
+            owner_map={200: 100},
+        )
+        d = mod.DesktopInput(4242, require_remote=True)
+        roots = d.roots()
+        self.assertEqual(len(roots), 3)
+        self.assertIs(roots[0], s1_sidebar)
+        self.assertIs(roots[1], s1_overlay)
+        self.assertEqual(roots[2].handle, 201)
+        self.assertTrue(d.has_remote_root())
+        self.assertEqual(d.foreground_roots(100), [s1_sidebar, s1_overlay])
+        self.assertEqual([r.handle for r in d.foreground_roots(200)], [201])
+
+        # 2. require_remote=True + only ZanRemoteInputViewWin succeeds and sets has_remote_root() == True.
+        s1_remote = types.SimpleNamespace(name="remote-sidebar", handle=0)
+        mod, _, _, _ = load_windows_module_with_stubs(
+            top_windows=[100],
+            child_map={100: []},
+            class_map={100: "Chrome_WidgetWin_1"},
+            uia_surfaces={100: [s1_remote]},
+        )
+        d = mod.DesktopInput(4242, require_remote=True)
+        self.assertFalse(d.has_remote_root())
+        self.assertEqual(d.roots(), [s1_remote])
+        self.assertTrue(d.has_remote_root())
+
+        # 3. require_remote=True + neither local child HWND nor ZanRemoteInputViewWin keeps has_remote_root() == False.
+        mod, _, _, _ = load_windows_module_with_stubs(
+            top_windows=[100],
+            child_map={100: []},
+            class_map={100: "Chrome_WidgetWin_1"},
+            uia_surfaces={100: []},
+        )
+        d = mod.DesktopInput(4242, require_remote=True)
+        self.assertEqual(d.roots(), [])
+        self.assertFalse(d.has_remote_root())
+
+        # 4. require_remote=True combined with allow_remote=False raises ValueError immediately.
+        with self.assertRaisesRegex(ValueError, "require_remote cannot be combined with allow_remote=False"):
+            mod.DesktopInput(4242, allow_remote=False, require_remote=True)
+
+    def test_profiles_win_remote_dll_verification(self):
+        real_browser_dir = str(PROFILES_PY_PATH.parent)
+        optional_stubs = ("websocket", "psutil")
+        saved_mods = {name: sys.modules.get(name) for name in optional_stubs}
+        added_path = real_browser_dir not in sys.path
+        if added_path:
+            sys.path.insert(0, real_browser_dir)
+        for name, existing in saved_mods.items():
+            if existing is None:
+                sys.modules[name] = types.ModuleType(name)
+        try:
+            spec = importlib.util.spec_from_file_location("zan_profiles_under_test", PROFILES_PY_PATH)
+            profiles_mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(profiles_mod)
+        finally:
+            if added_path:
+                sys.path.remove(real_browser_dir)
+            for name, existing in saved_mods.items():
+                if existing is None:
+                    sys.modules.pop(name, None)
+                else:
+                    sys.modules[name] = existing
+
+        with tempfile.TemporaryDirectory() as tmp:
+            app_dir = pathlib.Path(tmp)
+            exe = app_dir / "chrome.exe"
+            exe.write_bytes(b"fake-exe")
+            payloads = {
+                "zan_invar_shell.dll": b"shell-dll-bytes",
+                "zan_remote.dll": b"remote-dll-bytes",
+                "zan_invar_gpu.dll": b"gpu-dll-bytes",
+            }
+            for name, data in payloads.items():
+                (app_dir / name).write_bytes(data)
+
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                digests = profiles_mod.verify_win_remote_dlls(exe)
+            for name, data in payloads.items():
+                want = hashlib.sha256(data).hexdigest()
+                self.assertEqual(digests[name], want)
+                self.assertIn(f"{name}={want}", out.getvalue())
+
+            for missing_name in ("zan_remote.dll", "zan_invar_gpu.dll", "zan_invar_shell.dll"):
+                target = app_dir / missing_name
+                saved_bytes = target.read_bytes()
+                target.unlink()
+                try:
+                    with self.assertRaisesRegex(RuntimeError, missing_name):
+                        profiles_mod.verify_win_remote_dlls(exe)
+                finally:
+                    target.write_bytes(saved_bytes)
 
 
 if __name__ == "__main__":

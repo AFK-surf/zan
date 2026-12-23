@@ -23,6 +23,9 @@ on:
       signed_windows:
         type: boolean
         default: false
+      win_remote_enable:
+        type: boolean
+        default: false
       repeats:
         type: string
         default: '1'
@@ -354,6 +357,12 @@ jobs:
         timeout-minutes: 2
         shell: bash
         run: python ui/scripts/real_browser/profiles.py --suite layout --win-remote-mode disable "$CANDIDATE_FLAG" "$CANDIDATE"
+
+      - name: Run layout (remote GPU opt-in)
+        if: success() && inputs.version != '' && runner.os == 'Windows' && inputs.win_remote_enable
+        timeout-minutes: 2
+        shell: bash
+        run: python ui/scripts/real_browser/profiles.py --suite layout --win-remote-mode enable "$CANDIDATE_FLAG" "$CANDIDATE"
 
       - name: Summarize Windows browser crashes
         if: failure() && runner.os == 'Windows'
