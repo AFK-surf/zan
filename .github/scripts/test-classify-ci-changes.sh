@@ -2234,7 +2234,8 @@ elif mode.startswith("group-push-"):
         ), now)
         if got10 != group_list:
             sys.exit(f"main push {mode} at 10m: {got10}, want {group_list}")
-        check(mode + " at 60m", group_list | {"ui_offline"})
+        want60 = group_list if mode.split(":", 1)[1].startswith("installer/ui/") else group_list | {"ui_offline"}
+        check(mode + " at 60m", want60)
     else:
         check(mode, group_list)
     check(mode + " without queue proof", full, mq=None, cli=True)
@@ -2304,6 +2305,10 @@ main_case "$(commit_paths .github/workflows/ci.yml engine/overlay/chrome/browser
 for input in ui/packages/shell_ui/pion.lock ui/packages/zan_shell/pion.lock; do
   main_case "$(commit_paths .github/workflows/ci.yml "${input}")" "group-push-ui_mac+ui_win:${input}"
 done
+for input in ui/scripts/deps-icons.sh ui/scripts/icon_map.txt; do
+  main_case "$(commit_paths .github/workflows/ci.yml "${input}")" "group-push-ui_mac+ui_win+ui_offline:${input}"
+done
+main_case "$(commit_paths .github/workflows/ci.yml installer/ui/src/main.pion)" "group-push-ui_mac:installer/ui/src/main.pion"
 # every check waited for before any failure is told (none left writing to WORK when it goes)
 MAIN_FAILED=0
 for MAIN_RUN in "${MAIN_RUNS[@]}"; do

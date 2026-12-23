@@ -30,9 +30,12 @@ PATCH_COLD_INPUTS = (
     "engine/overlay/",
     "engine/patches/",
 )
+ICON_PACK_PATHS = ("ui/scripts/deps-icons.sh", "ui/scripts/gen_icon_pack.py", "ui/scripts/icon_map.txt",
+                   "ui/scripts/icon_pack_empty/", "ui/scripts/icon_pack_invar_icons/")
 GROUP_PUSH_INPUTS = {
-    "ui_mac": REACH_INPUTS,
-    "ui_win": REACH_INPUTS,
+    "ui_offline": ICON_PACK_PATHS,
+    "ui_mac": (*REACH_INPUTS, *ICON_PACK_PATHS, "installer/ui/"),
+    "ui_win": (*REACH_INPUTS, *ICON_PACK_PATHS),
     "patch_cold": PATCH_COLD_INPUTS,
 }
 # Active main pushes refresh drifted UI caches on a per-OS cooldown (idle periods cost 0).
@@ -46,8 +49,6 @@ GROUP_COOLDOWNS = {
 # Push reuse checks shared pins and per-OS path drift + cooldowns. Scheduled refreshes compare
 # each group's own inputs, so unrelated or other-OS commits do not invalidate every cache on main.
 UPDATER_PATHS = ("updater/",)
-ICON_PACK_PATHS = ("ui/scripts/deps-icons.sh", "ui/scripts/gen_icon_pack.py", "ui/scripts/icon_map.txt",
-                   "ui/scripts/icon_pack_empty/", "ui/scripts/icon_pack_invar_icons/")
 UI_BASE_PATHS = ("ui/deps.env", "ui/packages/", "ui/native/", "ui/scripts/", "engine/overlay/",
                  "installer/deps.env", "updater/pion/pion.toml", "updater/pion/pion.lock")
 WIN_ONLY_EXCLUDES = (

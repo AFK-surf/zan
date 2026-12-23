@@ -1738,6 +1738,7 @@ jobs:
           PION_CACHE_DIR: ${{ runner.temp }}/pion-cas
           ZAN_CPP_CAS_DIR: ${{ runner.temp }}/zan-cpp-cas
           ZAN_REACH_DIR: ${{ runner.temp }}/zan-reach
+          ZAN_REACH_SEED_INVENTORY: ${{ (github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'schedule')) && '1' || '0' }}
           ZAN_BUILD_TRACE: ${{ needs.changes.outputs.browser == 'true' && '1' || '0' }}
           ZAN_LEAK_LONG: ${{ needs.changes.outputs.leak_long == 'true' && '1' || '0' }}
           ZAN_RUN_UPDATER_TESTS: ${{ needs.changes.outputs.updater_mac == 'true' && '1' || '0' }}
@@ -2423,6 +2424,7 @@ jobs:
       - name: Test, build zan_invar_shell.dll, and run real Win32 child-HWND embed smoke
         env:
           ZAN_REACH_DIR: ${{ runner.temp }}\zan-reach
+          ZAN_REACH_SEED_INVENTORY: ${{ (github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'schedule')) && '1' || '0' }}
         shell: cmd
         run: |
           call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat"
