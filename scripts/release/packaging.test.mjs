@@ -2173,6 +2173,9 @@ test("release.yml wires Sentry crash config via env (reuse_run_id & tag safe), s
     assert.ok(script.includes("ZAN_DSYM_OUT_DIR") && script.includes("dsymutil"), `${rel} must conditionally run dsymutil`);
     assert.ok(script.includes('strip -S "$out"'), `${rel} must strip debug info from runtime dylib`);
   }
+  const remoteScript = fs.readFileSync(path.join(rootDir, "ui/scripts/build-mac-remote.sh"), "utf8");
+  assert.ok(remoteScript.includes('pkg="ui/packages/.remote"'), "build-mac-remote.sh must use deterministic ui/packages/.remote directory");
+  assert.equal(remoteScript.includes("PION_NO_PROVENANCE"), false, "build-mac-remote.sh must preserve __PIONPROV provenance");
 });
 
 test("macOS two-step compile produces matching-UUID non-empty DWARF line-table dSYMs with zero stray .dSYM next to binaries", () => {
@@ -2226,6 +2229,306 @@ test("macOS two-step compile produces matching-UUID non-empty DWARF line-table d
       });
       assert.ok(gpuLines.includes("zan_gpu.c"), "libzan_invar_gpu.dylib.dSYM must contain line table for zan_gpu.c");
       assert.ok(gpuLines.includes("iv_metal.m"), "libzan_invar_gpu.dylib.dSYM must contain line table for iv_metal.m");
+    }
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("macOS build-mac-remote.sh produces reproducible dylibs with matching-UUID dSYMs and __PIONPROV", (t) => {
+  if (process.platform !== "darwin") {
+    t.skip("macOS-only test");
+    return;
+  }
+  if (!fs.existsSync(path.join(rootDir, "ui/deps/invar/packages/host_remote/native")) ||
+      !fs.existsSync(path.join(rootDir, "ui/deps/icon_pack/pion.toml"))) {
+    t.skip("ui/deps/invar/packages/host_remote/native or ui/deps/icon_pack not checked out");
+    return;
+  }
+  const pionc = process.env.PIONC || "pionc";
+  const hasPionc = spawnSync("sh", ["-c", 'command -v "$1" >/dev/null 2>&1', "_", pionc], {
+    stdio: "ignore",
+  }).status === 0;
+  if (!hasPionc) {
+    t.skip(`pionc not available (${pionc})`);
+    return;
+  }
+
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "zan-remote-repro-"));
+  try {
+    const parseUuid = (targetPath) => {
+      const out = execFileSync("dwarfdump", ["--uuid", targetPath], { encoding: "utf8" });
+      const m = out.match(/UUID:\s+([0-9A-F-]+)\s+\(arm64\)/i);
+      assert.ok(m, `Expected arm64 UUID from dwarfdump for ${targetPath}, got:\n${out}`);
+      return m[1].toUpperCase();
+    };
+    const sha256File = (filePath) => crypto.createHash("sha256").update(fs.readFileSync(filePath)).digest("hex");
+
+    const runs = [];
+    for (const label of ["run1", "run2"]) {
+      const binDir = path.join(tmp, `${label}-bin`);
+      const dsymDir = path.join(tmp, `${label}-dsym`);
+      const dylibPath = path.join(binDir, "libzan_remote.dylib");
+      execFileSync("bash", [path.join(rootDir, "ui/scripts/build-mac-remote.sh"), dylibPath], {
+        cwd: rootDir,
+        env: { ...process.env, PIONC: pionc, ZAN_DSYM_OUT_DIR: dsymDir },
+        stdio: "pipe",
+      });
+      assert.deepEqual(fs.readdirSync(binDir), ["libzan_remote.dylib"], `${label}: must not leave stray .dSYM next to libzan_remote.dylib`);
+      const dsymPath = path.join(dsymDir, "libzan_remote.dylib.dSYM");
+      assert.equal(fs.existsSync(dsymPath), true, `${label}: expected ${dsymPath}`);
+      const dylibUuid = parseUuid(dylibPath);
+      const dsymUuid = parseUuid(dsymPath);
+      assert.equal(dylibUuid, dsymUuid, `${label}: libzan_remote.dylib UUID must match its .dSYM`);
+      const debugLine = execFileSync("dwarfdump", ["--debug-line", dsymPath], {
+        encoding: "utf8",
+        maxBuffer: 16 * 1024 * 1024,
+      });
+      assert.ok(debugLine.includes("zan_remote.m"), `${label}: libzan_remote.dylib.dSYM must contain line table for zan_remote.m`);
+      const loadCmds = execFileSync("otool", ["-l", dylibPath], {
+        encoding: "utf8",
+        maxBuffer: 16 * 1024 * 1024,
+      });
+      assert.ok(loadCmds.includes("__PIONPROV"), `${label}: libzan_remote.dylib must retain __PIONPROV segment`);
+      runs.push({ uuid: dylibUuid, sha256: sha256File(dylibPath) });
+    }
+
+    assert.equal(runs[0].uuid, runs[1].uuid, "consecutive libzan_remote.dylib builds must produce identical LC_UUID");
+    assert.equal(runs[0].sha256, runs[1].sha256, "consecutive libzan_remote.dylib builds must be byte-for-byte identical (SHA-256)");
+    assert.equal(fs.existsSync(path.join(rootDir, "ui/packages/.remote")), false, "ui/packages/.remote must be cleaned up");
+    assert.equal(fs.statSync(path.join(rootDir, "ui/packages/.remote.lock")).isFile(), true, "ui/packages/.remote.lock must remain a stable flock file");
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("build-mac-remote.sh kernel flock serializes concurrent callers, preserves live locks on timeout, and stays held across parent SIGKILL while child lives", { skip: process.platform === "win32" }, async () => {
+  const scriptPath = path.join(rootDir, "ui/scripts/build-mac-remote.sh");
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "zan-remote-lock-test-"));
+  const lockFile = path.join(tmp, "ui/packages/.remote.lock");
+  const pkgDir = path.join(tmp, "ui/packages/.remote");
+
+  const waitForStdoutToken = (child, childExit, token) => new Promise((resolve, reject) => {
+    let out = "";
+    let err = "";
+    const onData = (d) => {
+      out += d;
+      if (out.includes(token)) {
+        cleanup();
+        resolve(out);
+      }
+    };
+    const onErr = (d) => { err += d; };
+    const cleanup = () => {
+      child.stdout.off("data", onData);
+      child.stderr.off("data", onErr);
+    };
+    child.stdout.on("data", onData);
+    child.stderr.on("data", onErr);
+    childExit.then(([code, signal]) => {
+      cleanup();
+      reject(new Error(`child exited before ${token} (code=${code}, signal=${signal}): ${err}`));
+    }, (e) => {
+      cleanup();
+      reject(e);
+    });
+  });
+
+  try {
+    // 1. Deterministic barrier: worker B must block while worker A holds the kernel flock, then enter only after A exits
+    const traceFile = path.join(tmp, "trace.log");
+    const workerA = spawn(
+      "bash",
+      [
+        "-c",
+        'set -euo pipefail; source "$1"; run_with_remote_lock "$2" bash -c \'set -euo pipefail; trap "rm -rf \\"$1\\"" EXIT; mkdir -p "$1"; printf "enter A\\n" >>"$2"; echo A_LOCKED; cat >/dev/null; printf "exit A\\n" >>"$2"\' _ "$3" "$4"',
+        "_",
+        scriptPath,
+        lockFile,
+        pkgDir,
+        traceFile,
+      ],
+      { stdio: ["pipe", "pipe", "pipe"] },
+    );
+    const workerAExit = once(workerA, "exit");
+    let workerB;
+    let workerBExit;
+    try {
+      await waitForStdoutToken(workerA, workerAExit, "A_LOCKED");
+
+      workerB = spawn(
+        "bash",
+        [
+          "-c",
+          'set -euo pipefail; source "$1"; run_with_remote_lock "$2" bash -c \'set -euo pipefail; trap "rm -rf \\"$1\\"" EXIT; mkdir -p "$1"; printf "enter B\\n" >>"$2"; printf "exit B\\n" >>"$2"\' _ "$3" "$4"',
+          "_",
+          scriptPath,
+          lockFile,
+          pkgDir,
+          traceFile,
+        ],
+        {
+          stdio: ["ignore", "pipe", "pipe"],
+          env: { ...process.env, ZAN_REMOTE_LOCK_TIMEOUT_SECS: "10", ZAN_REMOTE_LOCK_POLL_SECS: "0.02" },
+        },
+      );
+      workerBExit = once(workerB, "exit");
+
+      // While A holds the lock, B must remain blocked and not write to traceFile.
+      await new Promise((r) => setTimeout(r, 150));
+      assert.deepEqual(fs.readFileSync(traceFile, "utf8").trim().split("\n"), ["enter A"]);
+
+      workerA.stdin.end();
+      const [codeA] = await workerAExit;
+      const [codeB] = await workerBExit;
+      assert.equal(codeA, 0);
+      assert.equal(codeB, 0);
+    } finally {
+      if (workerA.exitCode === null && workerA.signalCode === null) {
+        workerA.stdin.end();
+        await workerAExit;
+      }
+      if (workerB && workerB.exitCode === null && workerB.signalCode === null) {
+        await workerBExit;
+      }
+    }
+    assert.deepEqual(fs.readFileSync(traceFile, "utf8").trim().split("\n"), ["enter A", "exit A", "enter B", "exit B"]);
+    assert.equal(fs.existsSync(pkgDir), false, "pkg dir must be removed after concurrent callers finish");
+    assert.equal(fs.statSync(lockFile).isFile(), true, "lock file must stay on disk as a stable flock inode");
+
+    // 2. Timeout against a live holder exits non-zero without touching the holder's pkg dir
+    const holder = spawn(
+      "bash",
+      [
+        "-c",
+        'set -euo pipefail; source "$1"; run_with_remote_lock "$2" bash -c \'set -euo pipefail; trap "rm -rf \\"$1\\"" EXIT; mkdir -p "$1"; printf "keep" >"$1/keep.txt"; echo READY; cat >/dev/null\' _ "$3"',
+        "_",
+        scriptPath,
+        lockFile,
+        pkgDir,
+      ],
+      { stdio: ["pipe", "pipe", "pipe"] },
+    );
+    const holderExit = once(holder, "exit");
+    try {
+      await waitForStdoutToken(holder, holderExit, "READY");
+
+      const waiterRes = spawnSync(
+        "bash",
+        [
+          "-c",
+          'set -euo pipefail; source "$1"; run_with_remote_lock "$2" bash -c \'rm -rf "$1"\' _ "$3"',
+          "_",
+          scriptPath,
+          lockFile,
+          pkgDir,
+        ],
+        { encoding: "utf8", env: { ...process.env, ZAN_REMOTE_LOCK_TIMEOUT_SECS: "0.4", ZAN_REMOTE_LOCK_POLL_SECS: "0.02" } },
+      );
+      assert.notEqual(waiterRes.status, 0, "waiter must fail on lock timeout");
+      assert.match(waiterRes.stderr, /timed out/i);
+      assert.equal(fs.readFileSync(path.join(pkgDir, "keep.txt"), "utf8"), "keep", "holder pkg dir must remain intact");
+    } finally {
+      if (holder.exitCode === null && holder.signalCode === null) {
+        holder.stdin.end();
+      }
+      await holderExit;
+    }
+    assert.equal(fs.existsSync(pkgDir), false, "holder must clean up pkg dir on exit");
+
+    // 3. Parent SIGKILL while child lives: kernel flock stays held and protects .remote until child exits
+    const stopFlag = path.join(tmp, "stop-child");
+    const childScript = path.join(tmp, "orphan-child.sh");
+    const parentScript = path.join(tmp, "locked-parent.sh");
+    fs.writeFileSync(
+      childScript,
+      '#!/usr/bin/env bash\nset -euo pipefail\nwhile [ ! -f "$1" ]; do sleep 0.05; done\n',
+      { mode: 0o755 },
+    );
+    fs.writeFileSync(
+      parentScript,
+      '#!/usr/bin/env bash\nset -euo pipefail\nmkdir -p "$1"\nprintf "alive" >"$1/from-parent.txt"\n"$2" "$3" </dev/null >/dev/null 2>&1 &\nchild_pid=$!\nprintf "CHILD_PID=%s\\n" "$child_pid"\nwait "$child_pid"\n',
+      { mode: 0o755 },
+    );
+    const parent = spawn(
+      "bash",
+      [
+        "-c",
+        'set -euo pipefail; source "$1"; run_with_remote_lock "$2" "$3" "$4" "$5" "$6"',
+        "_",
+        scriptPath,
+        lockFile,
+        parentScript,
+        pkgDir,
+        childScript,
+        stopFlag,
+      ],
+      { stdio: ["ignore", "pipe", "pipe"] },
+    );
+    const parentExit = once(parent, "exit");
+    let childPid = 0;
+    try {
+      const out = await waitForStdoutToken(parent, parentExit, "CHILD_PID=");
+      const m = out.match(/CHILD_PID=(\d+)/);
+      assert.ok(m, `expected CHILD_PID in stdout, got: ${out}`);
+      childPid = Number(m[1]);
+      assert.ok(parent.pid > 0 && childPid > 0, "parent and child PIDs must be positive");
+
+      // Kill ONLY the lock-holding parent bash process; the child inherited the flock FD.
+      process.kill(parent.pid, "SIGKILL");
+      const [, parentSignal] = await parentExit;
+      assert.equal(parentSignal, "SIGKILL");
+
+      // While the child is still alive, a new caller must still be blocked and must not touch .remote.
+      const blockedRes = spawnSync(
+        "bash",
+        [
+          "-c",
+          'set -euo pipefail; source "$1"; run_with_remote_lock "$2" bash -c \'rm -rf "$1"\' _ "$3"',
+          "_",
+          scriptPath,
+          lockFile,
+          pkgDir,
+        ],
+        { encoding: "utf8", env: { ...process.env, ZAN_REMOTE_LOCK_TIMEOUT_SECS: "0.4", ZAN_REMOTE_LOCK_POLL_SECS: "0.02" } },
+      );
+      assert.notEqual(blockedRes.status, 0, "new caller must remain blocked while child still holds inherited flock FD");
+      assert.match(blockedRes.stderr, /timed out/i);
+      assert.equal(fs.readFileSync(path.join(pkgDir, "from-parent.txt"), "utf8"), "alive", "blocked caller must not delete .remote");
+
+      // Let the child exit cleanly; kernel must automatically release flock so next caller acquires immediately.
+      fs.writeFileSync(stopFlag, "stop");
+      const acquiredRes = spawnSync(
+        "bash",
+        [
+          "-c",
+          'set -euo pipefail; source "$1"; run_with_remote_lock "$2" bash -c \'rm -rf "$1"\' _ "$3"',
+          "_",
+          scriptPath,
+          lockFile,
+          pkgDir,
+        ],
+        { encoding: "utf8", env: { ...process.env, ZAN_REMOTE_LOCK_TIMEOUT_SECS: "5", ZAN_REMOTE_LOCK_POLL_SECS: "0.02" } },
+      );
+      assert.equal(acquiredRes.status, 0, `expected lock acquisition after child exit: ${acquiredRes.stderr}`);
+      assert.equal(fs.existsSync(pkgDir), false, "new caller must clean up stale .remote after acquiring lock");
+    } finally {
+      fs.writeFileSync(stopFlag, "stop");
+      if (parent.exitCode === null && parent.signalCode === null && parent.pid > 0) {
+        process.kill(parent.pid, "SIGKILL");
+        await parentExit;
+      }
+      if (childPid > 0) {
+        const deadline = Date.now() + 2000;
+        while (Date.now() < deadline) {
+          try {
+            process.kill(childPid, 0);
+            await new Promise((r) => setTimeout(r, 30));
+          } catch {
+            break;
+          }
+        }
+      }
     }
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
