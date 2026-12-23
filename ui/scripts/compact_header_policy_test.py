@@ -2888,7 +2888,25 @@ int main() {{
     assert "HOOKS_MANIFEST_PROBE_PASS" in out, out
 
 
+def check_m159_overlay_headers() -> None:
+    """Verify no overlay source includes the removed M159 native_widget_types.h header."""
+    overlay_root = REPO_ROOT / "engine/overlay"
+    bad_hits: list[str] = []
+    for suffix in (".h", ".cc", ".mm"):
+        for path in sorted(overlay_root.rglob(f"*{suffix}")):
+            if not path.is_file():
+                continue
+            for lineno, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+                if '#include "ui/gfx/native_widget_types.h"' in line:
+                    bad_hits.append(f"{path.relative_to(REPO_ROOT)}:{lineno}")
+    assert not bad_hits, (
+        "Chromium M159 removed ui/gfx/native_widget_types.h; "
+        "use ui/gfx/native_ui_types.h instead: " + ", ".join(bad_hits)
+    )
+
+
 def main() -> None:
+    check_m159_overlay_headers()
     compiler = cxx_compiler()
     probes = (
         run_policy_probe,
