@@ -22,85 +22,76 @@ def step(name, start=0, end=1):
     return dict(name=name, conclusion="success", started_at=stamp(start), completed_at=stamp(end))
 
 
-def fixture(platform, skew=150):
+def fixture(platform, skew=0):
     row = dict(id=31, digest="sha256:" + "b"*64, name=f"zan-release-{platform}-attempt-2",
                workflow_run={"id": 42}, expired=False)
-    jobs = []
-    for name, start, duration in (("profiles", 0, 160), ("layout", skew, 120), ("Wall clock", 301, 1)):
-        items = [step(f"Verify artifact 31 {row['digest']}", start, start+4),
-                 step("Prepare browser", start+5, start+20), step(f"Run {name}", start+20, start+20+duration)]
-        end = start + duration + 30
-        if name == "profiles":
-            items.append(step("Run sidebar", 180, 236))
-            end += 56
-        if platform == "win32-x64":
-            items.extend([step("Install candidate Setup"), step("Verify installed signatures"),
-                          step("Uninstall candidate", end-5, end)])
-        else:
-            items.append(step("Unpack candidate app"))
-        jobs.append(dict(name=f"Browser {platform} / {name}", status="completed", conclusion="success",
-                         run_id=42, run_attempt=2, created_at=stamp(0), started_at=stamp(start),
-                         completed_at=stamp(end),
-                         steps=items if name != "Wall clock" else [step("Check both desktops")]))
+    items = [
+        step(f"Verify artifact 31 {row['digest']}", 0, 4),
+        step("Prepare browser", 5, 20),
+        step("Run profiles", 20, 180),
+        step("Run sidebar", 180, 236),
+        step("Run layout", 236, 356),
+    ]
+    end = 366
+    if platform == "win32-x64":
+        items.extend([step("Install candidate Setup"), step("Verify installed signatures"),
+                      step("Uninstall candidate", end - 5, end)])
+    else:
+        items.append(step("Unpack candidate app"))
+    jobs = [
+        dict(name=f"Browser {platform} / desktop", status="completed", conclusion="success",
+             run_id=42, run_attempt=2, created_at=stamp(0), started_at=stamp(0),
+             completed_at=stamp(end), steps=items),
+        dict(name=f"Browser {platform} / Wall clock", status="completed", conclusion="success",
+             run_id=42, run_attempt=2, created_at=stamp(0), started_at=stamp(end + 1),
+             completed_at=stamp(end + 2), steps=[step("Check both desktops")]),
+    ]
     return row, jobs
 
 
-def ci_fixture(platform, skew):
+def ci_fixture(platform, skew=0):
     row, jobs = fixture(platform, skew)
     row["name"] = f"zan-browser-{platform}-attempt-2"
-    a, b = jobs[:2]
-    a["steps"] = a["steps"][:3] + [step("Run multiselect", 180, 200), step("Run sidebar", 200, 256)]
-    a["completed_at"] = stamp(266)
     trace = dict(id=32, digest="sha256:" + "a"*64)
-    finish = skew + 140
-    b["steps"] = b["steps"][:3] + [step(f"Verify trace 32 {trace['digest']}", finish, finish+10),
-                                  step("Run trace", finish+10, finish+130)]
-    b["completed_at"] = stamp(finish+140)
+    d = jobs[0]
+    d["steps"] = [
+        *d["steps"][:3],
+        step("Run multiselect", 180, 200),
+        step("Run sidebar", 200, 256),
+        step("Run layout", 256, 350),
+        step(f"Verify trace 32 {trace['digest']}", 350, 360),
+        step("Run trace", 360, 460),
+    ]
+    d["completed_at"] = stamp(470)
     return row, jobs, trace
 
 
 class DesktopTest(unittest.TestCase):
-    def check(self, platform="win32-x64", skew=150, change=lambda jobs: None):
+    def check(self, platform="win32-x64", skew=0, change=lambda jobs: None):
         row, jobs = fixture(platform, skew)
         change(jobs)
         with redirect_stdout(io.StringIO()) as out:
             gates.check(jobs, 42, 2, platform, row, True, publish=True)
         return out.getvalue()
 
-    def test_wall_clock_measures_each_job_not_runner_start_skew(self):
+    def test_wall_clock_measures_folded_desktop_job(self):
         for platform in ("darwin-arm64", "win32-x64"):
-            self.assertIn("start skew 150s, max job 246s, wall 300s", self.check(platform))
+            self.assertIn("prepare 20s, profiles 160s, layout 120s, wall 366s", self.check(platform))
 
-            def skewed_healthy_jobs(jobs):
-                jobs[0]["steps"][1] = step("Prepare browser", 5, 15)
-                jobs[0]["steps"][2] = step("Run profiles", 15, 139)
-                jobs[0]["steps"][3] = step("Run sidebar", 139, 175)
+            def healthy_at_cap(jobs):
+                jobs[0]["completed_at"] = stamp(480)
                 if platform == "win32-x64":
-                    jobs[0]["steps"][-1] = step("Uninstall candidate", 178, 183)
-                jobs[0]["completed_at"] = stamp(183)
-                jobs[1]["steps"][0]["started_at"] = stamp(182)
-                jobs[1]["steps"][0]["completed_at"] = stamp(186)
-                jobs[1]["steps"][1] = step("Prepare browser", 187, 197)
-                jobs[1]["steps"][2] = step("Run layout", 197, 274)
-                if platform == "win32-x64":
-                    jobs[1]["steps"][-1] = step("Uninstall candidate", 321, 326)
-                jobs[1]["completed_at"] = stamp(326)
+                    jobs[0]["steps"][-1] = step("Uninstall candidate", 475, 480)
 
-            out = self.check(platform, skew=182, change=skewed_healthy_jobs)
-            self.assertIn("start skew 182s, max job 183s, wall 326s", out)
-
-            with self.assertRaisesRegex(ValueError, "301s"):
-                self.check(platform, change=lambda js: js[0].update(completed_at=stamp(301)))
-            with self.assertRaisesRegex(ValueError, "301s"):
-                self.check(platform, change=lambda js: js[1].update(completed_at=stamp(451)))
+            self.assertIn("wall 480s", self.check(platform, change=healthy_at_cap))
+            with self.assertRaisesRegex(ValueError, "481s"):
+                self.check(platform, change=lambda js: js[0].update(completed_at=stamp(481)))
 
     def test_multiselect_only_after_ci_profiles_within_wall(self):
         for platform in ("darwin-arm64", "win32-x64"):
-            row, jobs, trace = ci_fixture(platform, skew=0)
+            row, jobs, trace = ci_fixture(platform)
             steps = jobs[0]["steps"]
             probe = steps.pop(3)
-            steps[3] = step("Run sidebar", 200, 299)
-            jobs[0]["completed_at"] = stamp(300)
             with redirect_stdout(io.StringIO()):
                 for extra in ([], [probe, probe], [dict(probe, conclusion="skipped")],
                               [dict(probe, conclusion="failure")], [dict(probe, started_at=stamp(179))]):
@@ -114,11 +105,11 @@ class DesktopTest(unittest.TestCase):
                         gates.check(jobs, 42, 2, platform, row, False, trace=trace)
                 with self.assertRaisesRegex(ValueError, "Unexpected multiselect"):
                     self.check(platform, change=lambda js: js[0]["steps"].insert(3, probe))
-                jobs[0]["completed_at"] = stamp(301)
-                with self.assertRaisesRegex(ValueError, "301s"):
+                jobs[0]["completed_at"] = stamp(481)
+                with self.assertRaisesRegex(ValueError, "481s"):
                     gates.check(jobs, 42, 2, platform, row, False, trace=trace)
 
-    def test_sidebar_required_for_new_and_reused_releases(self):
+    def test_sidebar_and_layout_required_for_new_and_reused_releases(self):
         for platform in ("win32-x64", "darwin-arm64"):
             row, jobs = fixture(platform)
             steps = jobs[0]["steps"]
@@ -128,34 +119,36 @@ class DesktopTest(unittest.TestCase):
                               [dict(sidebar, conclusion="failure")], [dict(sidebar, started_at=stamp(179))]):
                     with self.subTest(platform=platform, publish=publish, extra=extra), \
                             redirect_stdout(io.StringIO()), self.assertRaises(ValueError):
-                        gates.check([dict(jobs[0], steps=steps + extra), *jobs[1:]], 42, 2, platform, row,
+                        gates.check([dict(jobs[0], steps=steps[:3] + extra + steps[3:]), *jobs[1:]], 42, 2, platform, row,
                                     True, publish=publish)
             steps.insert(3, sidebar)
             with redirect_stdout(io.StringIO()):
-                with patch.dict(jobs[1], steps=jobs[1]["steps"] + [sidebar]), self.assertRaisesRegex(
-                        ValueError, "Unexpected sidebar"):
-                    gates.check(jobs, 42, 2, platform, row, True)
                 if platform == "win32-x64":
-                    with patch.dict(steps[-1], started_at=stamp(235)), self.assertRaisesRegex(
+                    with patch.dict(steps[-1], started_at=stamp(355)), self.assertRaisesRegex(
                             ValueError, "before uninstall"):
                         gates.check(jobs, 42, 2, platform, row, True)
+                with patch.dict(steps[4], started_at=stamp(235)), self.assertRaisesRegex(
+                        ValueError, "Invalid layout timings"):
+                    gates.check(jobs, 42, 2, platform, row, True)
 
     def test_sidebar_limit_inside_platform_wall(self):
-        row, jobs = fixture("darwin-arm64", skew=0)
+        row, jobs = fixture("darwin-arm64")
         jobs[0]["steps"][2] = step("Run profiles", 20, 170)
         jobs[0]["steps"][3] = step("Run sidebar", 170, 290)
-        jobs[0]["completed_at"] = stamp(295)
+        jobs[0]["steps"][4] = step("Run layout", 290, 410)
+        jobs[0]["completed_at"] = stamp(420)
         with redirect_stdout(io.StringIO()):
             gates.check(jobs, 42, 2, "darwin-arm64", row, True, publish=True)
             jobs[0]["steps"][3]["completed_at"] = stamp(291)
+            jobs[0]["steps"][4]["started_at"] = stamp(291)
             with self.assertRaisesRegex(ValueError, "Sidebar exceeded 120s"):
                 gates.check(jobs, 42, 2, "darwin-arm64", row, True, publish=True)
 
     def test_suite_budgets(self):
-        for platform, index, end in (("darwin-arm64", 0, 181), ("darwin-arm64", 1, 291), ("win32-x64", 1, 291)):
+        for platform, index, end in (("darwin-arm64", 2, 181), ("darwin-arm64", 4, 357), ("win32-x64", 4, 357)):
             with self.subTest(platform=platform, index=index, end=end), \
                     self.assertRaisesRegex(ValueError, "exceeded"):
-                self.check(platform, change=lambda js: js[index]["steps"][2].update(completed_at=stamp(end)))
+                self.check(platform, change=lambda js: js[0]["steps"][index].update(completed_at=stamp(end)))
 
     def test_release_windows_profiles_budget_allows_install_and_signing(self):
         def set_win_profiles(jobs, prepare, tests):
@@ -163,11 +156,12 @@ class DesktopTest(unittest.TestCase):
             jobs[0]["steps"][1] = step("Prepare browser", 40, prepare)
             jobs[0]["steps"][2] = step("Run profiles", prepare, finish)
             jobs[0]["steps"][3] = step("Run sidebar", finish, finish + 10)
-            jobs[0]["steps"][-1] = step("Uninstall candidate", finish + 15, finish + 20)
-            jobs[0]["completed_at"] = stamp(finish + 20)
+            jobs[0]["steps"][4] = step("Run layout", finish + 10, finish + 60)
+            jobs[0]["steps"][-1] = step("Uninstall candidate", finish + 65, finish + 70)
+            jobs[0]["completed_at"] = stamp(finish + 70)
 
         out = self.check("win32-x64", change=lambda js: set_win_profiles(js, 52, 131))
-        self.assertIn("win32-x64 profiles: queued 0s, prepare 52s, tests 131s", out)
+        self.assertIn("prepare 52s, profiles 131s, layout 50s", out)
         with self.assertRaisesRegex(ValueError, "profiles exceeded 180s"):
             self.check("win32-x64", change=lambda js: set_win_profiles(js, 52, 189))
         with self.assertRaisesRegex(ValueError, "Profiles including preparation exceeded 240s"):
@@ -176,9 +170,10 @@ class DesktopTest(unittest.TestCase):
             def mac_over(jobs):
                 jobs[0]["steps"][2] = step("Run profiles", 20, 181)
                 jobs[0]["steps"][3] = step("Run sidebar", 181, 236)
+                jobs[0]["steps"][4] = step("Run layout", 236, 356)
             self.check("darwin-arm64", change=mac_over)
         for platform in ("darwin-arm64", "win32-x64"):
-            row, jobs, trace = ci_fixture(platform, skew=0)
+            row, jobs, trace = ci_fixture(platform)
             jobs[0]["steps"][2] = step("Run profiles", 20, 181)
             jobs[0]["steps"][3] = step("Run multiselect", 181, 200)
             with self.subTest(platform=platform), redirect_stdout(io.StringIO()), \
@@ -186,7 +181,7 @@ class DesktopTest(unittest.TestCase):
                 gates.check(jobs, 42, 2, platform, row, False, trace=trace)
 
     def test_incomplete_wrong_attempt_and_unsuccessful_jobs(self):
-        for index in range(3):
+        for index in range(2):
             for bad in (dict(run_attempt=1), dict(run_id=41), dict(status="in_progress"),
                         dict(conclusion="skipped"), dict(conclusion="failure"), dict(conclusion="cancelled")):
                 with self.assertRaises(ValueError):
@@ -204,15 +199,14 @@ class DesktopTest(unittest.TestCase):
                         self.check(platform, change=lambda js: js[index]["steps"][i].update(conclusion="skipped"))
 
     def test_duplicate_step_and_mixed_artifacts(self):
-        for i in (0, 1):
+        with self.assertRaises(ValueError):
+            self.check(change=lambda js: js[0]["steps"].append(js[0]["steps"][2]))
+        for part, other in (("31", "32"), ("b"*64, "a"*64)):
+            def swap(jobs):
+                s = jobs[0]["steps"][0]
+                s["name"] = s["name"].replace(part, other)
             with self.assertRaises(ValueError):
-                self.check(change=lambda js: js[i]["steps"].append(js[i]["steps"][2]))
-            for part, other in (("31", "32"), ("b"*64, "a"*64)):
-                def swap(jobs):
-                    s = jobs[i]["steps"][0]
-                    s["name"] = s["name"].replace(part, other)
-                with self.assertRaises(ValueError):
-                    self.check(change=swap)
+                self.check(change=swap)
 
     def test_attempt_bound_artifact(self):
         platform = "darwin-arm64"
@@ -344,46 +338,40 @@ class DesktopTest(unittest.TestCase):
             self.assertIn("attempt 3/3 failed (exit 1): read tcp 10.0.0.1:443: operation timed out", log)
 
     def test_ci_trace_follows_layout_and_counts_toward_wall_clock(self):
-        def check(change=lambda a, b: None):
-            row, jobs, trace = ci_fixture("win32-x64", 20)
-            a, b = jobs[:2]
-            change(a, b)
+        def check(change=lambda d: None):
+            row, jobs, trace = ci_fixture("win32-x64")
+            change(jobs[0])
             with redirect_stdout(io.StringIO()):
                 gates.check(jobs, 42, 2, "win32-x64", row, False, trace=trace)
         check()
         with self.assertRaisesRegex(ValueError, "Run sidebar"):
-            check(lambda a, b: a["steps"].pop(4))
+            check(lambda d: d["steps"].pop(4))
         with self.assertRaisesRegex(ValueError, "Invalid sidebar timings"):
-            check(lambda a, b: a.update(completed_at=stamp(255)))
+            check(lambda d: d["steps"][4].update(started_at=stamp(199)))
         for bad in ("skipped", "failure", "cancelled"):
             for index in (-2, -1):
                 with self.assertRaisesRegex(ValueError, bad):
-                    check(lambda a, b: b["steps"][index].update(conclusion=bad))
-        for index in (-1, -2, 2):
-            for action in (lambda a, b: b["steps"].pop(index),
-                           lambda a, b: b["steps"].append(b["steps"][index]),
-                           lambda a, b: b["steps"][index].update(conclusion="skipped")):
+                    check(lambda d: d["steps"][index].update(conclusion=bad))
+        for index in (-1, -2, 5):
+            for action in (lambda d: d["steps"].pop(index),
+                           lambda d: d["steps"].append(d["steps"][index]),
+                           lambda d: d["steps"][index].update(conclusion="skipped")):
                 with self.assertRaises(ValueError):
                     check(action)
-        for action in (lambda a, b: b["steps"][-2].update(started_at=stamp(159)),
-                       lambda a, b: b["steps"][-2].update(completed_at=stamp(171)),
-                       lambda a, b: b["steps"].insert(2, b["steps"].pop()),
-                       lambda a, b: b["steps"][-2].update(name="Verify trace 31 sha256:" + "b"*64),
-                       lambda a, b: b["steps"].append(step("Verify trace 33 sha256:" + "b"*64)),
-                       lambda a, b: b["steps"].append(a["steps"][3]),
-                       lambda a, b: b["steps"].append(a["steps"][4]),
-                       lambda a, b: a["steps"].append(b["steps"][-2]),
-                       lambda a, b: a["steps"].append(b["steps"][-1])):
+        for action in (lambda d: d["steps"][-2].update(started_at=stamp(349)),
+                       lambda d: d["steps"][-2].update(completed_at=stamp(361)),
+                       lambda d: d["steps"].insert(5, d["steps"].pop()),
+                       lambda d: d["steps"][-2].update(name="Verify trace 31 sha256:" + "b"*64),
+                       lambda d: d["steps"].append(step("Verify trace 33 sha256:" + "b"*64))):
             with self.assertRaises(ValueError):
                 check(action)
         with self.assertRaisesRegex(ValueError, "Trace exceeded"):
-            check(lambda a, b: b["steps"][-1].update(completed_at=stamp(291)))
-        check(lambda a, b: b.update(completed_at=stamp(320)))
-        with self.assertRaisesRegex(ValueError, "301s"):
-            check(lambda a, b: b.update(completed_at=stamp(321)))
-        for i in (0, 1):
-            with self.assertRaisesRegex(ValueError, "Unexpected trace"):
-                self.check(change=lambda jobs: jobs[i]["steps"].append(step("Run trace")))
+            check(lambda d: (d["steps"][-1].update(completed_at=stamp(481)), d.update(completed_at=stamp(481))))
+        check(lambda d: d.update(completed_at=stamp(480)))
+        with self.assertRaisesRegex(ValueError, "481s"):
+            check(lambda d: d.update(completed_at=stamp(481)))
+        with self.assertRaisesRegex(ValueError, "Unexpected trace"):
+            self.check(change=lambda jobs: jobs[0]["steps"].append(step("Run trace")))
 
     def test_mac_remote_artifacts_require_pair_and_only_ui_can_trace(self):
         row, _ = fixture("darwin-arm64")
@@ -442,6 +430,8 @@ class DesktopTest(unittest.TestCase):
                 printf 'C:%s\n' "$2"
             }
             RUNNER_OS=Windows
+            ZAN_VERSION=""
+            GITHUB_OUTPUT=/dev/null
             BASH="$1"
         '''
         path = "/Program Files/Git/usr/bin/bash"
@@ -509,22 +499,25 @@ class DesktopTest(unittest.TestCase):
         self.assertIn('printf \'ZAN_GIT_BASH=%s\\n\' "$ZAN_GIT_BASH" >> "$GITHUB_OUTPUT"', desktop)
         self.assertIn('ZAN_GIT_BASH: ${{ steps.verify_artifact.outputs.ZAN_GIT_BASH }}', desktop)
         self.assertIn("if: inputs.repeats == '1' && inputs.suites == 'all'\n", desktop)
-        self.assertIn("timeout-minutes: 5\n", desktop)
-        self.assertIn("suite: [profiles, layout]", desktop)
-        self.assertIn("timeout-minutes: ${{ matrix.suite == 'profiles' && 3 || 2 }}", desktop)
-        self.assertIn('profiles.py --suite "$SUITE" "$CANDIDATE_FLAG" "$CANDIDATE"', desktop)
+        self.assertIn("timeout-minutes: 8\n", desktop)
+        self.assertNotIn("strategy:", desktop)
+        self.assertNotIn("matrix:", desktop)
+        self.assertIn('profiles.py --suite profiles "$CANDIDATE_FLAG" "$CANDIDATE"', desktop)
+        self.assertIn('profiles.py --suite layout "$CANDIDATE_FLAG" "$CANDIDATE"', desktop)
         sidebar = desktop.split("- name: Run multiselect", 1)[1].split("- name: Run sidebar", 1)[1]
-        sidebar = sidebar.split("- name: Verify trace ", 1)[0]
-        self.assertIn("if: success() && matrix.suite == 'profiles'", sidebar)
-        self.assertIn("inputs.version != '' || steps.multiselect.outcome == 'success'", sidebar)
+        sidebar = sidebar.split("- name: Run layout", 1)[0]
+        self.assertIn("if: success() && steps.suite.outcome == 'success' && (inputs.version != '' || steps.multiselect.outcome == 'success')", sidebar)
         self.assertIn("timeout-minutes: 2", sidebar)
         self.assertIn('profiles.py --suite sidebar --exe "${CANDIDATE:?}"', sidebar)
         self.assertIn('profiles.py --suite sidebar --exe "${ENGINE_EXE:?}" --ui "${CANDIDATE:?}"', sidebar)
         self.assertEqual(desktop.count("uses: ./.github/actions/real-browser"), 1)
-        gate = "if: inputs.version == '' && matrix.suite == 'layout' && inputs.trace_id != ''"
+        gate = "if: inputs.version == '' && inputs.trace_id != ''"
         self.assertEqual(desktop.count(gate), 2)
         self.assertIn("Run trace\n        " + gate + "\n        timeout-minutes: 2", desktop)
-        self.assertLess(desktop.index("Run ${{ matrix.suite }}"), desktop.index("Verify trace "))
+        self.assertLess(desktop.index("Run profiles"), desktop.index("Run multiselect"))
+        self.assertLess(desktop.index("Run multiselect"), desktop.index("Run sidebar"))
+        self.assertLess(desktop.index("Run sidebar"), desktop.index("Run layout"))
+        self.assertLess(desktop.index("Run layout"), desktop.index("Verify trace "))
         self.assertLess(desktop.index("Verify trace "), desktop.index("Run trace"))
         self.assertEqual(desktop.count("ZAN_REQUIRE_ACTION_TRACE: '1'"), 1)
         self.assertIn('profiles.py --suite profiles --ui "ui/out/trace/${CANDIDATE##*/}"', desktop)
@@ -554,10 +547,9 @@ class DesktopTest(unittest.TestCase):
     def test_soak_job_budgets_alignment_and_validation(self):
         def soak_fixture(platform, *, suites="profiles", prepare=20, profiles_dur=1200,
                          multiselect_dur=20, sidebar_dur=56, layout_dur=120, trace_dur=60, tail=10):
-            row, jobs, trace = ci_fixture(platform, skew=0)
+            row, jobs, trace = ci_fixture(platform)
             skipped_desktops = [
                 dict(jobs[0], status="completed", conclusion="skipped", steps=[]),
-                dict(jobs[1], status="completed", conclusion="skipped", steps=[]),
             ]
             t = prepare
             items = [
@@ -632,7 +624,7 @@ class DesktopTest(unittest.TestCase):
             # If a desktop job was not skipped during soak mode, fail.
             row_d, jobs_d, _ = soak_fixture(platform, suites="profiles", prepare=20, profiles_dur=100)
             jobs_d[0]["conclusion"] = "success"
-            with redirect_stdout(io.StringIO()), self.assertRaisesRegex(ValueError, "Expected profiles desktop job to be skipped"):
+            with redirect_stdout(io.StringIO()), self.assertRaisesRegex(ValueError, "Expected desktop job to be skipped"):
                 gates.check(jobs_d, 42, 2, platform, row_d, False, repeats=8, suites="profiles")
 
             # Release checks can never run soak mode.
@@ -679,7 +671,7 @@ class DesktopTest(unittest.TestCase):
         self.assertEqual(ci.count("repeats: ${{ needs.changes.outputs.browser_repeats }}"), 2)
         self.assertEqual(ci.count("suites: ${{ needs.changes.outputs.browser_suites }}"), 2)
 
-        # browser-desktops.yml keeps desktop 100% original (5m timeout) and isolates soak in its own 25m job.
+        # browser-desktops.yml folds desktop into a single 8m job and isolates soak in its own 25m job.
         for snippet in (
             "      repeats:\n        type: string\n        default: '1'\n",
             "      suites:\n        type: string\n        default: 'all'\n",
@@ -687,9 +679,9 @@ class DesktopTest(unittest.TestCase):
             self.assertIn(snippet, full_bd)
         self.assertIn("    if: inputs.repeats == '1' && inputs.suites == 'all'\n", desktop)
         self.assertIn("    runs-on: ${{ inputs.platform == 'win32-x64' && 'windows-2022' || 'macos-15' }}\n", desktop)
-        self.assertIn("    timeout-minutes: 5\n", desktop)
+        self.assertIn("    timeout-minutes: 8\n", desktop)
         self.assertIn('      ZAN_DISABLE_CRASH_UPLOAD: "1"\n', desktop)
-        self.assertIn("          name: browser-crashes-win32-x64-${{ matrix.suite }}-${{ github.run_attempt }}\n", desktop)
+        self.assertIn("          name: browser-crashes-win32-x64-desktop-${{ github.run_attempt }}\n", desktop)
 
         self.assertIn("    if: inputs.version == '' && (inputs.repeats != '1' || inputs.suites != 'all')\n", soak)
         self.assertIn("    runs-on: ${{ inputs.platform == 'win32-x64' && 'windows-2022' || 'macos-15' }}\n", soak)
