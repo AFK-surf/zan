@@ -2215,6 +2215,7 @@ pub struct SidebarStore {
   pub rename_profile_id : signals::Signal[String]
   pub sidebar_width : signals::Signal[Int]
   pub sidebar_rail_active : signals::Signal[Bool]
+  pub collapsed_icon_rail_capable : signals::Signal[Bool]
   pub collapsed_icon_rail_pref : signals::Signal[Bool]
   pub collapsed_icon_rail_width : signals::Signal[Int]
   pub window_width : signals::Signal[Int]
@@ -2609,6 +2610,7 @@ pub fn SidebarStore::new(
     rename_profile_id: signals::signal(""),
     sidebar_width: signals::signal(240),
     sidebar_rail_active: signals::signal(false),
+    collapsed_icon_rail_capable: signals::signal(false),
     collapsed_icon_rail_pref: signals::signal(false),
     collapsed_icon_rail_width: signals::signal(0),
     window_width: signals::signal(0),
@@ -4352,6 +4354,7 @@ fn SidebarStore::apply_snapshot_inner(self : SidebarStore, snap : SidebarSnapsho
   }
   let is_rail = snap.sidebar_presentation == "rail"
   self.sidebar_rail_active.set(is_rail)
+  self.collapsed_icon_rail_capable.set(snap.collapsed_icon_rail_capable)
   self.collapsed_icon_rail_pref.set(snap.collapsed_icon_rail_pref)
   self.collapsed_icon_rail_width.set(if snap.collapsed_icon_rail_width > 0 { snap.collapsed_icon_rail_width } else { 0 })
   match snap.sidebar_presentation {

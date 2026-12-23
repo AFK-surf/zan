@@ -54,8 +54,12 @@ test "Settings: Sidebar Position stays hidden even when legacy snapshot sends ic
 
 test "Settings: search does not expose Sidebar Style or Sidebar Position keywords" {
   with_zan_test_globals(fn() {
-    for word in ["left", "position", "expanded", "collapsed", "sidebar style", "sidebar position", "icon rail"] {
+    for word in ["left", "position", "expanded", "sidebar style", "sidebar position"] {
       debug_assert(!shell_ui::shell_settings_matches_filter(word, ov_kw_chrome), "\"\{word}\" must not match Sidebar & Toolbar")
+      debug_assert(!shell_ui::shell_settings_matches_filter(word, ov_kw_chrome_rail), "\"\{word}\" must not match rail keywords")
+    }
+    for word in ["collapsed", "icon rail"] {
+      debug_assert(!shell_ui::shell_settings_matches_filter(word, ov_kw_chrome), "\"\{word}\" must not match base Sidebar & Toolbar")
     }
     for word in ["top address toolbar", "expand sidebar on hover"] {
       debug_assert(shell_ui::shell_settings_matches_filter(word, ov_kw_chrome), "\"\{word}\" still finds Sidebar & Toolbar")
