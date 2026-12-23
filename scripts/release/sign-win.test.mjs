@@ -859,7 +859,7 @@ test("release.yml signs on the Windows job from the release environment's secret
   assert.ok(winJob.includes(`\n    name: ${WINDOWS_JOB}\n`), "win-signing-gate.mjs looks the Windows job up by this name");
   assert.ok(winJob.includes(`\n      - name: ${SIGNATURE_CHECK_STEP}\n        if: steps.winsign.outputs.enabled == '1'\n`));
   assert.ok(winJob.includes("node scripts/release/sign-win.mjs --verify"), "the installed files are checked with the packaging script's own policy");
-  for (const rel of ["Uninstall.exe", "ZanLauncher.exe", "zan-updater.exe", "Application/chrome.exe", "Application/zan_invar_shell.dll", "Application/zan-updater.exe"]) {
+  for (const rel of ["Uninstall.exe", "ZanLauncher.exe", "zan-updater.exe", "Application/chrome.exe", "Application/zan_invar_shell.dll", "Application/zan_remote.dll", "Application/zan_invar_gpu.dll", "Application/zan-updater.exe"]) {
     assert.ok(winJob.includes(`"\${INSTALL_DIR}/${rel}"`), `${rel} must be there to be verified`);
   }
   // Machine installs use the fixed Application\ path (ADR-011); nothing may still look for the retired app-<version>\ tree.

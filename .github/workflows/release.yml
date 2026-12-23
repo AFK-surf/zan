@@ -639,6 +639,12 @@ jobs:
           "%PIONC%" build --no-main --emit-cdylib ui\out\zan_invar_shell.dll ui/packages/zan_shell
           if errorlevel 1 exit /b 1
           dir ui\out\zan_invar_shell.dll
+          python -B -X utf8 ui/scripts/build-win-remote.py --out ui\out\zan_remote.dll
+          if errorlevel 1 exit /b 1
+          dir ui\out\zan_remote.dll
+          python -B -X utf8 ui/scripts/build-win-gpu.py --out ui\out\zan_invar_gpu.dll
+          if errorlevel 1 exit /b 1
+          dir ui\out\zan_invar_gpu.dll
           rem The Setup's own native GPU interface (installer/ui), on the same pinned Invar as the shell
           rem (installer/deps.env and ui/deps.env name one revision, held together by verify-native-ui.sh).
           if not exist installer\deps mkdir installer\deps
@@ -703,6 +709,8 @@ jobs:
             --version $env:ZAN_VERSION `
             --out-dir dist/win32-x64 `
             --invar-lib ui/out/zan_invar_shell.dll `
+            --remote-lib ui/out/zan_remote.dll `
+            --invar-gpu-lib ui/out/zan_invar_gpu.dll `
             --sfx-ui ui/out/zan-setup-ui.exe `
             --skip-build `
             $signing
@@ -722,7 +730,7 @@ jobs:
           $p = Start-Process -FilePath $setup -ArgumentList "/S" -Wait -PassThru -NoNewWindow
           if ($p.ExitCode -ne 0) { throw "Setup.exe failed with exit code $($p.ExitCode)" }
           # Machine installs use the fixed Application\ path (ADR-011); current.json is absent.
-          foreach ($rel in @("Application\chrome.exe", "Application\zan_invar_shell.dll", "Application\zan-version.json", "Application\zan-updater.exe", "ZanLauncher.exe", "zan-updater.exe", ".zan-installed", "Uninstall.exe")) {
+          foreach ($rel in @("Application\chrome.exe", "Application\zan_invar_shell.dll", "Application\zan_remote.dll", "Application\zan_invar_gpu.dll", "Application\zan-version.json", "Application\zan-updater.exe", "ZanLauncher.exe", "zan-updater.exe", ".zan-installed", "Uninstall.exe")) {
             $full = Join-Path $installDir $rel
             if (-not (Test-Path $full)) { throw "Missing expected installed file: $full" }
           }
@@ -756,6 +764,8 @@ jobs:
             "${INSTALL_DIR}/Application/chrome.exe" \
             "${INSTALL_DIR}/Application/chrome.dll" \
             "${INSTALL_DIR}/Application/zan_invar_shell.dll" \
+            "${INSTALL_DIR}/Application/zan_remote.dll" \
+            "${INSTALL_DIR}/Application/zan_invar_gpu.dll" \
             "${INSTALL_DIR}/Application/zan-updater.exe"
 
       - name: Verify silent PF64 uninstall
