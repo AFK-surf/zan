@@ -1,7 +1,6 @@
 #include <cassert>
 #include <cstdio>
 
-#include "chrome/browser/ui/zan/zan_sidebar_mode_policy.h"
 #include "chrome/browser/ui/zan/zan_top_toolbar_policy.h"
 #include "chrome/browser/ui/zan/zan_win_layout_policy.h"
 
@@ -44,18 +43,13 @@ int main() {
   space.stops = {space.solid_argb, 0xFF558695u, 0xFFFFEBC1u};
   space.stop_count = 3;
   space.grain = 1.0;
-  for (int leading : {78, 0}) {  // macOS traffic lights, Windows trailing buttons.
-    for (int height : {0, 46, 48, 56}) {
-      const int y = SidebarCaptionHeight(SidebarMode::kArc, height, leading);
-      const auto shell = ComputeSidebarShellLayout(
-          260, 800, y, 6, 260, 6, false, false, false, false, 0, 0);
-      assert(shell.visible && shell.y == 0 && shell.h == 800);
-      assert(SidebarCaptionHeight(SidebarMode::kIconRail, height, leading) ==
-             (leading ? height : 0));
-      assert(UseToolbarFrame(true, height > 0, false) == (height > 0));
-      assert(!UseToolbarFrame(false, height > 0, false));
-      assert(!UseToolbarFrame(true, height > 0, true));
-    }
+  for (int height : {0, 46, 48, 56}) {
+    const auto shell = ComputeSidebarShellLayout(
+        260, 800, 0, 6, 260, 6, false, false, false, false, 0, 0);
+    assert(shell.visible && shell.y == 0 && shell.h == 800);
+    assert(UseToolbarFrame(true, height > 0, false) == (height > 0));
+    assert(!UseToolbarFrame(false, height > 0, false));
+    assert(!UseToolbarFrame(true, height > 0, true));
   }
   constexpr uint32_t kDarkIcon = 0xFF444746u;
   constexpr uint32_t kLightIcon = 0xFFE3E3E3u;

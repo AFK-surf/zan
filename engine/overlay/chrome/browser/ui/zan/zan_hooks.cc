@@ -44,18 +44,6 @@ std::map<const BrowserWindowInterface*, bool>& ToolbarHiddenMap() {
   return *map;
 }
 
-std::map<const BrowserWindowInterface*, SidebarMode>& SidebarModeMap() {
-  static base::NoDestructor<std::map<const BrowserWindowInterface*, SidebarMode>>
-      map;
-  return *map;
-}
-
-std::map<const BrowserWindowInterface*, SidebarSide>& SidebarSideMap() {
-  static base::NoDestructor<std::map<const BrowserWindowInterface*, SidebarSide>>
-      map;
-  return *map;
-}
-
 std::map<const BrowserWindowInterface*, int>& DockedSidebarClaimedGapMap() {
   static base::NoDestructor<std::map<const BrowserWindowInterface*, int>> map;
   return *map;
@@ -276,48 +264,6 @@ bool IsViewsToolbarHiddenForBrowser(const BrowserWindowInterface* browser) {
          IsNativeTopToolbarActiveForBrowser(browser);
 }
 
-void SetSidebarModeForBrowser(const BrowserWindowInterface* browser,
-                              SidebarMode mode) {
-  if (!browser || browser->GetType() != BrowserWindowInterface::TYPE_NORMAL) {
-    return;
-  }
-  SidebarModeMap()[browser] = ResolveSidebarMode(mode);
-}
-
-SidebarMode SidebarModeForBrowser(const BrowserWindowInterface* browser) {
-  if (!browser || !IsShellEnabled()) {
-    return SidebarMode::kArc;
-  }
-  auto it = SidebarModeMap().find(browser);
-  return it != SidebarModeMap().end() ? ResolveSidebarMode(it->second)
-                                      : SidebarMode::kArc;
-}
-
-void SetSidebarSideForBrowser(const BrowserWindowInterface* browser,
-                              SidebarSide side) {
-  if (!browser || browser->GetType() != BrowserWindowInterface::TYPE_NORMAL) {
-    return;
-  }
-  SidebarSideMap()[browser] = side;
-}
-
-SidebarSide ChosenSidebarSideForBrowser(const BrowserWindowInterface* browser) {
-  if (!browser || !IsShellEnabled()) {
-    return SidebarSide::kLeft;
-  }
-  auto it = SidebarSideMap().find(browser);
-  return it != SidebarSideMap().end() ? it->second : SidebarSide::kLeft;
-}
-
-SidebarSide SidebarSideForBrowser(const BrowserWindowInterface* browser) {
-  return EffectiveSidebarSide(SidebarModeForBrowser(browser),
-                              ChosenSidebarSideForBrowser(browser));
-}
-
-bool IsSidebarOnRightForBrowser(const BrowserWindowInterface* browser) {
-  return SidebarSideForBrowser(browser) == SidebarSide::kRight;
-}
-
 void SetDockedSidebarClaimedGapForBrowser(const BrowserWindowInterface* browser,
                                           int gap_dip) {
   if (!browser) {
@@ -367,8 +313,6 @@ void ClearTopToolbarStateForBrowser(const BrowserWindowInterface* browser) {
   }
   NativeTopToolbars().erase(browser);
   ToolbarHiddenMap().erase(browser);
-  SidebarModeMap().erase(browser);
-  SidebarSideMap().erase(browser);
   DockedSidebarClaimedGapMap().erase(browser);
   DropTargetVisibleQueryMap().erase(browser);
   MemberHostMap().erase(browser);

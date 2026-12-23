@@ -8,7 +8,7 @@ ROOT = Path(__file__).resolve().parents[2]
 ZAN = ROOT / "engine/overlay/chrome/browser/ui/zan"
 
 layout = patch_source("chrome/browser/ui/views/frame/layout/browser_view_tabbed_layout_impl.cc")
-push = extract_slice(layout, "zan_sidebar_push =\n", "unclipped_contents_region.Offset(dx, 0);\n      }", include_end=True)
+push = extract_slice(layout, "zan_sidebar_push =\n", "unclipped_contents_region.Offset(zan_sidebar_push, 0);\n      }", include_end=True)
 # (after the strip took its own width from the client area, before the strip and anything beside it are placed)
 assert layout.index("params.InsetHorizontal(zan_rail_inset") < layout.index(push)
 assert layout.index(push) < layout.index("layout.AddChild(views().vertical_tab_strip_region_view")
@@ -42,12 +42,12 @@ Region region;
 Views views() { return {&region}; }
 
 struct Laid { gfx::Rect strip, page; int push; };
-Laid Lay(int client_w, int strip_w, int asked, bool zan_on_right, bool zan_expanded_settled, bool zan_rail_below_toolbar) {
+Laid Lay(int client_w, int strip_w, int asked, bool zan_expanded_settled) {
   region.asked = asked;
   const Params browser_params{{0, 0, client_w, 800}};
   // (as the layout leaves them: the strip at its side, the rest of the client area beside it)
-  gfx::Rect vertical_tab_strip_bounds{zan_on_right ? client_w - strip_w : 0, 0, strip_w, 800};
-  Params params{{zan_on_right ? 0 : strip_w, 0, client_w - strip_w, 800}};
+  gfx::Rect vertical_tab_strip_bounds{0, 0, strip_w, 800};
+  Params params{{strip_w, 0, client_w - strip_w, 800}};
   gfx::Rect unclipped_contents_region = params.visual_client_area;
   int zan_sidebar_push = 0;
   """ + push + r"""
@@ -56,28 +56,21 @@ Laid Lay(int client_w, int strip_w, int asked, bool zan_on_right, bool zan_expan
 }
 
 int main() {
-  for (bool right : {false, true}) {
-    // Nothing asked, or a sidebar not docked at rest: the layout is Chromium's own.
-    struct Case { int asked; bool settled, below; };
-    for (const Case c : {Case{0, true, false}, Case{176, false, false}, Case{176, true, true}}) {
-      const Laid l = Lay(1440, 240, c.asked, right, c.settled, c.below);
-      assert(l.push == 0 && l.strip.width() == 240 && l.page.width() == 1200);
-      assert(l.strip.x() == (right ? 1200 : 0) && l.page.x() == (right ? 0 : 240));
-    }
-    // Asked: the strip is that much wider, the page as wide as it was and moved by as much, its far side past the
-    // window's edge; the two still meet.
-    for (int asked : {1, 176, 900, 5000}) {
-      const Laid l = Lay(1440, 240, asked, right, true, false);
-      assert(l.push == (asked < 1152 ? asked : 1152));
-      assert(l.strip.width() == 240 + l.push && l.page.width() == 1200);
-      if (right) {
-        assert(l.strip.right() == 1440 && l.page.right() == l.strip.x() && l.page.x() == -l.push);
-        assert(l.page.right() >= zan::kSidebarPushMinPageVisibleDip);
-      } else {
-        assert(l.strip.x() == 0 && l.page.x() == l.strip.right() && l.page.right() == 1440 + l.push);
-        assert(1440 - l.page.x() >= zan::kSidebarPushMinPageVisibleDip);
-      }
-    }
+  // Nothing asked, or a sidebar not docked at rest: the layout is Chromium's own.
+  struct Case { int asked; bool settled; };
+  for (const Case c : {Case{0, true}, Case{176, false}}) {
+    const Laid l = Lay(1440, 240, c.asked, c.settled);
+    assert(l.push == 0 && l.strip.width() == 240 && l.page.width() == 1200);
+    assert(l.strip.x() == 0 && l.page.x() == 240);
+  }
+  // Asked: the strip is that much wider, the page as wide as it was and moved by as much, its far side past the
+  // window's edge; the two still meet.
+  for (int asked : {1, 176, 900, 5000}) {
+    const Laid l = Lay(1440, 240, asked, true);
+    assert(l.push == (asked < 1152 ? asked : 1152));
+    assert(l.strip.width() == 240 + l.push && l.page.width() == 1200);
+    assert(l.strip.x() == 0 && l.page.x() == l.strip.right() && l.page.right() == 1440 + l.push);
+    assert(1440 - l.page.x() >= zan::kSidebarPushMinPageVisibleDip);
   }
 }
 """, "sidebar_push")

@@ -94,8 +94,8 @@ inline constexpr CompactControlsState CompleteCompactControlsAnimation(
 
 // Reserves a static top strip (instead of floating the capsule over content)
 // when a native Win32 child HWND occupies the top-trailing content region
-// (Legacy HWND Empty NTP, Legacy HWND Split Header, Route D Member WS_CHILD
-// window, or a trailing-edge sidebar rail).
+// (Legacy HWND Empty NTP, Legacy HWND Split Header, or Route D Member WS_CHILD
+// window).
 inline constexpr bool ShouldReserveStaticWinControlsStrip(
     bool shell_enabled,
     bool vertical_tab_strip,
@@ -104,14 +104,12 @@ inline constexpr bool ShouldReserveStaticWinControlsStrip(
     bool wco_enabled,
     bool member_browser,
     bool has_child_hwnd_obstruction,
-    bool route_d_content_hidden,
-    bool sidebar_on_right) {
+    bool route_d_content_hidden) {
   if (!shell_enabled || !vertical_tab_strip || toolbar_visible || fullscreen ||
       wco_enabled || member_browser) {
     return false;
   }
-  return has_child_hwnd_obstruction || route_d_content_hidden ||
-         sidebar_on_right;
+  return has_child_hwnd_obstruction || route_d_content_hidden;
 }
 
 // Include the restored frame's 1 DIP top resize edge. For all other frames,
@@ -214,15 +212,13 @@ inline constexpr CompactHeaderRect ComputeCompactControlsLogicalBounds(
     const CompactHeaderRect& sidebar_visual_in_frame,
     bool has_visible_sidebar,
     bool is_rtl,
-    bool sidebar_on_right = false,
     const CompactHeaderRect& floating_card = {}) {
   if (frame_width <= 0 || bar_height <= 0) {
     return CompactHeaderRect{0, window_top_y, 0,
                              bar_height > 0 ? bar_height : 0};
   }
   int leading_inset = 0;
-  if (has_visible_sidebar && !sidebar_on_right &&
-      !sidebar_visual_in_frame.IsEmpty()) {
+  if (has_visible_sidebar && !sidebar_visual_in_frame.IsEmpty()) {
     const auto& edge =
         floating_card.IsEmpty() ? sidebar_visual_in_frame : floating_card;
     const int raw_inset = is_rtl ? frame_width - edge.x : edge.right();

@@ -187,8 +187,7 @@ void ZanShellView::SyncMacWindowButtons(bool normal_host, bool fullscreen) {
   // BrowserView calls this after LayoutZanSidebar has set both the bounds
   // and visibility, including the frame that first reveals a hover flyout.
   const bool follow = MacWindowButtonsFollowSidebar(
-      normal_host, fullscreen, IsTopToolbarHiddenForBrowser(browser_),
-      SidebarModeForBrowser(browser_), IsSidebarOnRightForBrowser(browser_));
+      normal_host, fullscreen, IsTopToolbarHiddenForBrowser(browser_));
   const bool visible =
       GetVisible() && parent() && parent()->GetVisible() && !bounds().IsEmpty();
   if (!follow || (visible && bounds().origin().IsOrigin())) {

@@ -450,10 +450,6 @@ class ZanInvarSidebar : public TabStripModelObserver,
   void OnTopToolbarPreferenceChanged();
   void SyncCrashReportingFromLocalState();
   void OnCrashReportingPrefChanged();
-  void ApplySidebarModePreference();
-  void ApplySidebarSidePreference();
-  void ApplySidebarSide(SidebarSide side);
-  void RelayoutForSidebarMode();
   void BindTopToolbarPreference(Profile* profile);
   void OnActiveProfileChanged(BrowserWindowInterface* host,
                               Profile* active_profile);
@@ -902,7 +898,6 @@ class ZanInvarSidebar : public TabStripModelObserver,
 
   PrefChangeRegistrar toolbar_pref_;
   PrefChangeRegistrar member_toolbar_pref_;
-  PrefChangeRegistrar sidebar_mode_pref_;
   PrefChangeRegistrar local_state_pref_;
   uint64_t backdrop_callback_token_ = 0;
   base::CallbackListSubscription shared_store_subscription_;

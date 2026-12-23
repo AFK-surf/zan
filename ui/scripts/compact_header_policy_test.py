@@ -141,36 +141,33 @@ int main() {
             CompactControlsState::kHidden,
         "Completing settled states is idempotent");
 
-  // 2. Static Windows controls strip reservation for native child HWNDs / right rail.
+  // 2. Static Windows controls strip reservation for native child HWNDs / Route D.
   check(!ShouldReserveStaticWinControlsStrip(true, true, false, false, false, false,
-                                             false, false, false),
+                                             false, false),
         "Normal web page uses floating capsule, not static strip");
   check(ShouldReserveStaticWinControlsStrip(true, true, false, false, false, false,
-                                            true, false, false),
+                                            true, false),
         "Legacy child HWND obstruction reserves static strip");
   check(ShouldReserveStaticWinControlsStrip(true, true, false, false, false, false,
-                                            false, true, false),
+                                            false, true),
         "Route D member HWND reserves static strip");
-  check(ShouldReserveStaticWinControlsStrip(true, true, false, false, false, false,
-                                            false, false, true),
-        "Right-side sidebar reserves static strip");
   check(!ShouldReserveStaticWinControlsStrip(false, true, false, false, false, false,
-                                             true, true, true),
+                                             true, true),
         "Shell disabled never reserves static strip");
   check(!ShouldReserveStaticWinControlsStrip(true, false, false, false, false, false,
-                                             true, true, true),
+                                             true, true),
         "Horizontal tab strip never reserves static strip");
   check(!ShouldReserveStaticWinControlsStrip(true, true, true, false, false, false,
-                                             true, true, true),
+                                             true, true),
         "Visible top toolbar never reserves static strip");
   check(!ShouldReserveStaticWinControlsStrip(true, true, false, true, false, false,
-                                             true, true, true),
+                                             true, true),
         "Fullscreen never reserves static strip");
   check(!ShouldReserveStaticWinControlsStrip(true, true, false, false, true, false,
-                                             true, true, true),
+                                             true, true),
         "WCO never reserves static strip");
   check(!ShouldReserveStaticWinControlsStrip(true, true, false, false, false, true,
-                                             true, true, true),
+                                             true, true),
         "Route D member browser itself never reserves static strip");
 
   // 3. Mirrored LTR & RTL floating capsule bounds (1280 DIP window, 138 cap + 36 drag = 174 DIP).
@@ -199,7 +196,7 @@ int main() {
   const CompactHeaderRect flyout_card{4, 4, 232, 792};
   const CompactHeaderRect narrow_flyout = ComputeCompactControlsLogicalBounds(
       340, 1, 32, 138, kZanCompactControlsDragWidthDip, ltr_sidebar, true, false,
-      false, flyout_card);
+      flyout_card);
   check(narrow_flyout == (CompactHeaderRect{236, 1, 104, 32}),
         "Floating sidebar uses flyout card edge when clamping narrow capsule");
   check(ComputeCompactControlsLogicalBounds(0, 1, 32, 138, 36, {}, false, false).IsEmpty(),
@@ -1002,26 +999,24 @@ int main() {{
     }}
 
     // 9. Static 32 DIP controls strip hit-testing (real extracted NonClientHitTest):
-    //    covers all 3 triggers (right sidebar, Route D member active, legacy HWND
-    //    obstruction) x (normal, maximized) x (LTR, RTL).
+    //    covers both triggers (Route D member active, legacy HWND obstruction)
+    //    x (normal, maximized) x (LTR, RTL).
     {{
       struct StaticCase {{
         const char* name;
         bool legacy_hwnd;
         bool route_d;
-        bool right_sidebar;
       }};
       const StaticCase cases[] = {{
-          {{"right_sidebar", false, false, true}},
-          {{"route_d_member_active", false, true, false}},
-          {{"legacy_hwnd_obstruction", true, false, false}},
+          {{"route_d_member_active", false, true}},
+          {{"legacy_hwnd_obstruction", true, false}},
       }};
       for (const auto& tc : cases) {{
         const bool reserved = zan::ShouldReserveStaticWinControlsStrip(
             /*shell_enabled=*/true, /*vertical_tab_strip=*/true,
             /*toolbar_visible=*/false, /*is_fullscreen=*/false,
             /*wco_enabled=*/false, /*is_member_browser=*/false,
-            tc.legacy_hwnd, tc.route_d, tc.right_sidebar);
+            tc.legacy_hwnd, tc.route_d);
         check(reserved, tc.name);
         for (bool maximized : {{false, true}}) {{
           for (bool rtl : {{false, true}}) {{

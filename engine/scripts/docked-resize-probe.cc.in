@@ -5,8 +5,6 @@
 #include <cstdio>
 #include <optional>
 
-#include "chrome/browser/ui/zan/zan_sidebar_mode_policy.h"
-
 #define CHECK assert
 namespace base {
 struct UserMetricsAction { explicit UserMetricsAction(const char*) {} };
@@ -82,10 +80,6 @@ struct BrowserView {
   BrowserWindowInterface* browser() { return &window; }
   BrowserWindowInterface window;
 };
-namespace zan {
-// The resize traces exercise the wide sidebar, not the fixed-width icon rail.
-SidebarMode SidebarModeForBrowser(const BrowserWindowInterface*) { return SidebarMode::kArc; }
-}
 struct VerticalTabStripRegionView {
   BrowserView view;
   BrowserView* browser_view() { return &view; }

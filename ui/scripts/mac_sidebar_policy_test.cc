@@ -8,28 +8,22 @@ namespace {
 
 using zan::ComputeMacWindowButtonsState;
 using zan::MacWindowButtonsFollowSidebar;
-using zan::SidebarMode;
 
 void CheckOwnership() {
   for (bool normal : {false, true}) {
     for (bool fullscreen : {false, true}) {
       for (bool toolbar_hidden : {false, true}) {
-        for (bool right : {false, true}) {
-          for (auto mode : {SidebarMode::kArc, SidebarMode::kIconRail}) {
-            const bool follow = MacWindowButtonsFollowSidebar(
-                normal, fullscreen, toolbar_hidden, mode, right);
-            assert(follow == (normal && !fullscreen && toolbar_hidden &&
-                              !right && mode == SidebarMode::kArc));
-            for (bool rtl : {false, true}) {
-              for (bool visible : {false, true}) {
-                const auto state = ComputeMacWindowButtonsState(
-                    follow, visible, -20, 4, rtl, 70);
-                assert(state.hidden == (follow && !visible));
-                assert(state.offset_x_dip ==
-                       (follow && visible ? (rtl ? 20 : -20) : 0));
-                assert(state.offset_y_dip == (follow && visible ? 1 : 0));
-              }
-            }
+        const bool follow = MacWindowButtonsFollowSidebar(
+            normal, fullscreen, toolbar_hidden);
+        assert(follow == (normal && !fullscreen && toolbar_hidden));
+        for (bool rtl : {false, true}) {
+          for (bool visible : {false, true}) {
+            const auto state = ComputeMacWindowButtonsState(
+                follow, visible, -20, 4, rtl, 70);
+            assert(state.hidden == (follow && !visible));
+            assert(state.offset_x_dip ==
+                   (follow && visible ? (rtl ? 20 : -20) : 0));
+            assert(state.offset_y_dip == (follow && visible ? 1 : 0));
           }
         }
       }

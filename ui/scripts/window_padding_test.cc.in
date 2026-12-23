@@ -28,9 +28,8 @@ struct View {
   gfx::Rect rect;
   View* owner = nullptr;
   Widget* widget = nullptr;
-  bool zan_shell = false, hover = true, rtl = false, on_right = false;
+  bool zan_shell = false, hover = true, rtl = false;
   View* parent() const { return owner; }
-  bool ZanSidebarOnRight() const { return on_right; }
   View* GetViewByID(int) { return zan_shell ? this : nullptr; }
   Widget* GetWidget() const { return widget; }
   bool is_expanded_on_hover() const { return hover; }
@@ -112,9 +111,8 @@ struct Harness {
   Widget widget;
   views::View browser{}, region{}, bookmarks{};
   bool toolbar = false, has_bookmarks = false;
-  // (the window controls' strip above a left icon rail with no toolbar, or
-  // across the top on Windows when a static controls strip is reserved)
-  bool zan_win_static_controls_strip = false;
+  // (the window controls' strip across the top on Windows when a static
+  // controls strip is reserved)
   int zan_controls_strip = 0;
   Contents contents;
   Views refs{&browser, &region, &bookmarks, &contents};
@@ -275,54 +273,17 @@ int main(int argc, char** argv) {
     assert(2+region.t+card.y+card.h == 810-inset);
     ++count;
   }
-  // Zan's right icon rail: the region hugs the window's trailing edge and the
-  // card, mirrored inside it, slides in from there with the same padding.
-  for (bool rtl : {false,true}) for (int origin : {0,7}) for (bool fs : {false,true})
-  for (int width : {30,60,330}) {
-    Harness h;
-    h.widget.root.rect = {0,0,1000,810};
-    h.widget.fullscreen = fs;
-    h.browser = {{origin,2,1000-2*origin,808},nullptr,&h.widget,false,true,rtl};
-    h.region = {{0,5,width,790},&h.browser,&h.widget,true,true,false,true};
-    h.layout.children[&h.region] = {h.region.rect};
-    h.Apply(gfx::Rect{0,0,1000,38});
-    const auto region = h.layout.children[&h.region].bounds;
-    assert(origin+region.l+region.w == 1000);
-    const int inset = zan::FlyoutWindowInset(fs,false);
-    const auto card = zan::ComputeSidebarShellLayout(width,region.h,0,5,320,6,
-        false,true,false,false,12,12,inset,/*on_right=*/true);
-    assert(card.visible && card.w == 321 && card.x == 5);
-    assert(origin+region.l+card.x == 1000-width+5);
-    assert(1000-(origin+region.l+card.x+card.w) == width-326);
-    (void)inset;
-    ++count;
-  }
-  // Zan's left icon rail under the window controls' strip (no toolbar): its
-  // flyout keeps below the strip, the right rail's beside it keeps the top.
-  for (bool on_right : {false,true}) for (int origin : {0,7}) for (int strip : {0,28}) {
+  // Windows static controls strip reserves the top strip above the flyout.
+  for (int origin : {0, 7}) for (int strip : {0, 32}) {
     Harness h;
     h.widget.root.rect = {0,0,1000,810};
     h.browser = {{origin,2,1000-2*origin,808},nullptr,&h.widget,false,true,false};
-    h.region = {{0,5,60,790},&h.browser,&h.widget,true,true,false,on_right};
+    h.region = {{0,5,240,790},&h.browser,&h.widget,true,true,false};
     h.zan_controls_strip = strip;
     h.layout.children[&h.region] = {h.region.rect};
     h.Apply(gfx::Rect{0,0,1000,38});
     const auto region = h.layout.children[&h.region].bounds;
     // (the client is the window in the browser view: 2 above its top)
-    assert(region.t == -2 + (on_right ? 0 : strip) && region.t + region.h == 808);
-    ++count;
-  }
-  // Windows static controls strip reserves the top strip for a right rail too.
-  for (int strip : {0, 32}) {
-    Harness h;
-    h.widget.root.rect = {0,0,1000,810};
-    h.browser = {{0,2,1000,808},nullptr,&h.widget,false,true,false};
-    h.region = {{0,5,60,790},&h.browser,&h.widget,true,true,false,/*on_right=*/true};
-    h.zan_win_static_controls_strip = strip > 0;
-    h.zan_controls_strip = strip;
-    h.layout.children[&h.region] = {h.region.rect};
-    h.Apply(gfx::Rect{0,0,1000,38});
-    const auto region = h.layout.children[&h.region].bounds;
     assert(region.t == -2 + strip && region.t + region.h == 808);
     ++count;
   }
