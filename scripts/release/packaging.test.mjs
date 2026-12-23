@@ -157,6 +157,12 @@ test("Stage 3C-1 release packaging scripts and release.yml have zero shell/publi
   assert.ok(!releaseYml.includes("libzan_invar_shell.dylib"));
   assert.equal(releaseYml.split("--remote-lib ui/out/libzan_remote.dylib").length, 2);
   assert.ok(releaseYml.includes("zan_invar_shell.dll"), "release.yml must package zan_invar_shell.dll");
+  assert.ok(releaseYml.includes("ui/scripts/build-win-remote.py --out ui\\out\\zan_remote.dll"), "release.yml must build zan_remote.dll");
+  assert.ok(releaseYml.includes("ui/scripts/build-win-gpu.py --out ui\\out\\zan_invar_gpu.dll"), "release.yml must build zan_invar_gpu.dll");
+  assert.ok(releaseYml.includes("--remote-lib ui/out/zan_remote.dll"), "release.yml must pass --remote-lib to package-win.mjs");
+  assert.ok(releaseYml.includes("--invar-gpu-lib ui/out/zan_invar_gpu.dll"), "release.yml must pass --invar-gpu-lib to package-win.mjs");
+  assert.ok(releaseYml.includes("Application\\zan_remote.dll"), "release.yml PF64 smoke must verify zan_remote.dll");
+  assert.ok(releaseYml.includes("Application\\zan_invar_gpu.dll"), "release.yml PF64 smoke must verify zan_invar_gpu.dll");
   assert.ok(!releaseYml.includes("zan-shell-public"), "release.yml must not upload/download legacy zan-shell-public");
   for (const retired of ["shell-pack", "--shell-dir", "zan-shell-"]) {
     assert.ok(!pubR2.includes(retired), `publish-r2-release.mjs must not publish a retired Layer A ${retired}`);
