@@ -1,13 +1,12 @@
 diff --git a/chrome/browser/ui/views/frame/browser_frame_view_win.cc b/chrome/browser/ui/views/frame/browser_frame_view_win.cc
-index 8bcc77c6b9a6e0926fa220831cd32773f010d0ae..02155f13e535c48cb9ca3144cd850fb42ceb1d29 100644
+index 8bcc77c6b9a6e0926fa220831cd32773f010d0ae..69a175a46544657479d15b0b2b81e66fba0a98cf 100644
 --- a/chrome/browser/ui/views/frame/browser_frame_view_win.cc
 +++ b/chrome/browser/ui/views/frame/browser_frame_view_win.cc
-@@ -23,7 +23,41 @@
+@@ -23,7 +23,23 @@
  #include "chrome/browser/ui/ui_features.h"
  #include "chrome/browser/ui/view_ids.h"
  #include "chrome/browser/ui/views/frame/browser_caption_button_container_win.h"
 +#include "base/functional/bind.h"
-+#include "base/timer/timer.h"
  #include "chrome/browser/ui/views/frame/browser_view.h"
 +#include "chrome/browser/ui/zan/zan_hooks.h"
 +#include "chrome/browser/ui/zan/zan_window_backdrop.h"
@@ -18,39 +17,19 @@ index 8bcc77c6b9a6e0926fa220831cd32773f010d0ae..02155f13e535c48cb9ca3144cd850fb4
 +#include "chrome/browser/ui/zan/zan_shell_view.h"
 +#include <optional>
 +#include "base/i18n/rtl.h"
-+#include "base/task/sequenced_task_runner.h"
-+#include "cc/paint/paint_flags.h"
 +#include "chrome/browser/ui/zan/zan_compact_header_policy.h"
++#include "chrome/browser/ui/zan/zan_compact_topbar_controller.h"
 +#include "chrome/browser/ui/zan/zan_frame_drag_policy.h"
 +#include "chrome/browser/ui/zan/zan_frame_theme_view.h"
 +#include "chrome/browser/ui/zan/zan_win_layout_policy.h"
-+#include "third_party/skia/include/core/SkRRect.h"
 +#include "ui/compositor/layer.h"
-+#include "ui/compositor/layer_animation_observer.h"
-+#include "ui/compositor/scoped_layer_animation_settings.h"
-+#include "ui/display/screen.h"
-+#include "ui/gfx/animation/animation.h"
-+#include "ui/gfx/animation/tween.h"
-+#include "ui/gfx/geometry/rect_f.h"
-+#include "ui/views/win/hwnd_util.h"
-+#include "ui/events/event.h"
-+#include "ui/events/event_constants.h"
-+#include "ui/events/event_observer.h"
-+#include "ui/events/keycodes/keyboard_codes.h"
-+#include "ui/views/background.h"
-+#include "ui/views/border.h"
-+#include "ui/views/controls/label.h"
-+#include "ui/views/event_monitor.h"
  #include "chrome/browser/ui/views/frame/minimize_button_metrics_win.h"
  #include "chrome/browser/ui/views/frame/safe_invoke/safe_invoke.h"
  #include "chrome/browser/ui/views/frame/tab_strip_region_view.h"
-@@ -76,9 +110,590 @@ constexpr int kMinimumTitleLeftBorderMargin = 11;
- constexpr int kMaximizedLeftMargin = 2;
+@@ -77,8 +93,124 @@ constexpr int kMaximizedLeftMargin = 2;
  
  constexpr int kIconTitleSpacing = 5;
-+constexpr base::TimeDelta kZanCompactHideDelay =
-+    base::Milliseconds(zan::kZanCompactHideDelayMs);
-+
+
 +std::map<BrowserFrameViewWin*,
 +         std::pair<const BrowserWindowInterface*, uint64_t>>&
 +ZanWinFrameColorSubs() {
@@ -68,579 +47,116 @@ index 8bcc77c6b9a6e0926fa220831cd32773f010d0ae..02155f13e535c48cb9ca3144cd850fb4
 +    subs.erase(it);
 +  }
 +}
- 
- }  // namespace
- 
-+// ZAN_COMPACT_CONTROLS_WIN_V10
-+// Lightweight floating top-trailing window-controls capsule ([drag | - [] X])
-+// shown on top-edge hover, touch gesture, or Alt+Shift+Y when Zan hides the
-+// permanent top toolbar on Windows. Owns a single compositor layer hosting
-+// BrowserCaptionButtonContainer directly with fixed button positions, crisp
-+// opacity fade driven by ui::LayerAnimationObserver, 0ms instant dismiss into
-+// web content, native HTCAPTION/HTMAXBUTTON Win11 Snap Layouts routing, and
-+// zero web-card clipping or corner-cutout mutation.
-+namespace {
 +
 +zan::CompactHeaderRect ToCompactRect(const gfx::Rect& r) {
 +  return zan::CompactHeaderRect{r.x(), r.y(), r.width(), r.height()};
 +}
 +
-+}  // namespace
-+
-+class BrowserFrameViewWin::ZanCompactTopbarView
-+    : public views::View,
-+      public ui::LayerAnimationObserver {
-+  METADATA_HEADER(ZanCompactTopbarView, views::View)
+ }  // namespace
+
++// ZAN_COMPACT_CONTROLS_WIN_V11
++// Transparent native caption host for Zen-style Windows Compact Topbar.
++// Draws zero background pixels so clipping the web card via ZanCompactCurtain
++// directly exposes the live DWM Acrylic/Mica or Space gradient backdrop.
++class BrowserFrameViewWin::ZanCompactCaptionHost : public views::View {
++  METADATA_HEADER(ZanCompactCaptionHost, views::View)
 +
 + public:
-+  ZanCompactTopbarView() {
++  ZanCompactCaptionHost() {
 +    SetID(zan::kZanCompactHeaderViewId);
 +    SetPaintToLayer(ui::LAYER_TEXTURED);
 +    layer()->SetFillsBoundsOpaquely(false);
++    layer()->SetMasksToBounds(true);
 +    layer()->SetOpacity(0.0f);
-+    layer()->GetAnimator()->AddObserver(this);
 +    SetCanProcessEventsWithinSubtree(false);
 +    SetVisible(false);
 +  }
-+  ZanCompactTopbarView(const ZanCompactTopbarView&) = delete;
-+  ZanCompactTopbarView& operator=(const ZanCompactTopbarView&) = delete;
-+  ~ZanCompactTopbarView() override {
-+    weak_factory_.InvalidateWeakPtrs();
-+    if (layer()) {
-+      layer()->GetAnimator()->RemoveObserver(this);
-+    }
-+  }
++  ZanCompactCaptionHost(const ZanCompactCaptionHost&) = delete;
++  ZanCompactCaptionHost& operator=(const ZanCompactCaptionHost&) = delete;
++  ~ZanCompactCaptionHost() override = default;
 +
-+  zan::CompactControlsState state() const { return state_; }
-+
-+  void SetTargetRevealed(bool revealed, bool immediate) {
-+    const bool instant =
-+        immediate || !gfx::Animation::ShouldRenderRichAnimation() ||
-+        (!revealed && !GetVisible());
-+    const zan::CompactControlsState next =
-+        zan::TransitionCompactControlsState(state_, revealed, instant);
-+    const bool state_changed = next != state_;
-+    state_ = next;
-+    SetCanProcessEventsWithinSubtree(zan::IsCompactControlsInteractive(state_));
-+    if (!layer()) {
-+      SetVisible(zan::IsCompactControlsVisible(state_));
-+      return;
-+    }
-+    if (instant) {
-+      layer()->GetAnimator()->StopAnimating();
-+      const bool vis = zan::IsCompactControlsVisible(state_);
-+      layer()->SetOpacity(vis ? 1.0f : 0.0f);
-+      SetVisible(vis);
-+      return;
-+    }
-+    if (!state_changed && layer()->GetAnimator()->is_animating()) {
-+      return;
-+    }
-+    SetVisible(true);
-+    ui::ScopedLayerAnimationSettings settings(layer()->GetAnimator());
-+    settings.SetPreemptionStrategy(
-+        ui::LayerAnimator::IMMEDIATELY_ANIMATE_TO_NEW_TARGET);
-+    settings.SetTransitionDuration(base::Milliseconds(
-+        revealed ? zan::kZanCompactRevealAnimMs : zan::kZanCompactHideAnimMs));
-+    settings.SetTweenType(gfx::Tween::FAST_OUT_SLOW_IN);
-+    layer()->SetOpacity(revealed ? 1.0f : 0.0f);
-+  }
-+
-+  void UpdateAppearance(SkColor bg_color,
-+                        std::optional<zan::FrameThemeSpec> theme) {
-+    bg_color_ = bg_color;
-+    if (theme && theme->IsTranslucent()) {
-+      theme->translucent_surface_fallback = true;
-+      theme->translucent = false;
-+    }
-+    theme_ = std::move(theme);
-+    if (layer()) {
-+      const float r =
-+          static_cast<float>(zan::kZanCompactControlsCornerRadiusDip);
-+      const bool rtl = base::i18n::IsRTL();
-+      layer()->SetRoundedCornerRadius(
-+          gfx::RoundedCornersF(0.0f, 0.0f, rtl ? r : 0.0f, rtl ? 0.0f : r));
-+      layer()->SetIsFastRoundedCorner(true);
-+    }
-+    SchedulePaint();
-+  }
-+
-+  void OnPaint(gfx::Canvas* canvas) override {
-+    const gfx::Rect bounds = GetLocalBounds();
-+    if (bounds.IsEmpty()) {
-+      return;
-+    }
-+    uint32_t ref_argb = static_cast<uint32_t>(bg_color_);
-+    if (theme_) {
-+      gfx::Point origin;
-+      gfx::Size win_size;
-+      zan::GetViewWindowCoordinates(this, &origin, &win_size);
-+      zan::PaintZanFrameTheme(canvas, *theme_, origin, win_size, bounds);
-+      if (!win_size.IsEmpty()) {
-+        ref_argb = zan::EvaluateForcedOpaqueCompactBackdropArgb(
-+            *theme_, (origin.x() + bounds.width() * 0.5) / win_size.width(),
-+            (origin.y() + bounds.height() * 0.5) / win_size.height(),
-+            /*is_windows=*/true);
-+      }
-+    } else {
-+      canvas->FillRect(bounds, bg_color_);
-+    }
-+
-+    // Subtle drag grip pill in the leading handle area (when space allows).
-+    const int grip_area_w =
-+        bounds.width() > zan::kZanCompactControlsDragWidthDip
-+            ? zan::kZanCompactControlsDragWidthDip
-+            : 0;
-+    if (grip_area_w >= 24) {
-+      const SkColor fg =
-+          static_cast<SkColor>(zan::PickCompactHeaderForegroundArgb(ref_argb));
-+      cc::PaintFlags pill;
-+      pill.setAntiAlias(true);
-+      pill.setStyle(cc::PaintFlags::kFill_Style);
-+      pill.setColor(SkColorSetA(fg, 0x38));
-+      constexpr int kPillW = 18;
-+      constexpr int kPillH = 3;
-+      const gfx::Rect pill_logical(
-+          (grip_area_w - kPillW) / 2, (bounds.height() - kPillH) / 2,
-+          kPillW, kPillH);
-+      canvas->DrawRoundRect(gfx::RectF(GetMirroredRect(pill_logical)), 1.5f,
-+                            pill);
-+    }
-+
-+    // Crisp hairline along the exposed bottom and leading edges.
-+    const SkColor border =
-+        static_cast<SkColor>(zan::PickCompactHeaderBorderArgb(ref_argb));
-+    cc::PaintFlags stroke;
-+    stroke.setAntiAlias(true);
-+    stroke.setStyle(cc::PaintFlags::kStroke_Style);
-+    stroke.setStrokeWidth(1.0f);
-+    stroke.setColor(border);
-+    const float r =
-+        static_cast<float>(zan::kZanCompactControlsCornerRadiusDip);
-+    const bool rtl = base::i18n::IsRTL();
-+    const SkVector radii[4] = {
-+        {0.0f, 0.0f},
-+        {0.0f, 0.0f},
-+        {rtl ? r : 0.0f, rtl ? r : 0.0f},
-+        {rtl ? 0.0f : r, rtl ? 0.0f : r},
-+    };
-+    SkRRect rrect;
-+    rrect.setRectRadii(
-+        SkRect::MakeLTRB(rtl ? -1.0f : 0.5f, -1.0f,
-+                         static_cast<float>(bounds.width()) +
-+                             (rtl ? -0.5f : 1.0f),
-+                         static_cast<float>(bounds.height()) - 0.5f),
-+        radii);
-+    canvas->sk_canvas()->drawRRect(rrect, stroke);
-+  }
-+
-+  // ui::LayerAnimationObserver:
-+  void OnLayerAnimationEnded(ui::LayerAnimationSequence*) override {
-+    ScheduleAnimationCompletion();
-+  }
-+  void OnLayerAnimationAborted(ui::LayerAnimationSequence*) override {
-+    ScheduleAnimationCompletion();
-+  }
-+  void OnLayerAnimationScheduled(ui::LayerAnimationSequence*) override {}
-+
-+ private:
-+  void ScheduleAnimationCompletion() {
-+    base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
-+        FROM_HERE,
-+        base::BindOnce(&ZanCompactTopbarView::FinishAnimation,
-+                       weak_factory_.GetWeakPtr()));
-+  }
-+
-+  void FinishAnimation() {
-+    if (layer() && layer()->GetAnimator()->is_animating()) {
-+      return;
-+    }
-+    state_ = zan::CompleteCompactControlsAnimation(state_);
-+    if (!zan::IsCompactControlsVisible(state_)) {
-+      SetCanProcessEventsWithinSubtree(false);
-+      SetVisible(false);
-+      if (layer()) {
-+        layer()->SetOpacity(0.0f);
++  void ApplyGeometry(const zan::CompactFrameGeometry& geom) {
++    SetVisible(geom.bar_visible);
++    SetCanProcessEventsWithinSubtree(geom.buttons_interactive);
++    if (ui::Layer* l = layer()) {
++      l->SetOpacity(geom.caption_opacity);
++      l->SetMasksToBounds(true);
++      if (!geom.caption_clip_local.IsEmpty()) {
++        l->SetClipRect(gfx::Rect(geom.caption_clip_local.x,
++                                 geom.caption_clip_local.y,
++                                 geom.caption_clip_local.width,
++                                 geom.caption_clip_local.height));
++      } else {
++        l->SetClipRect(gfx::Rect());
 +      }
 +    }
 +  }
-+
-+  zan::CompactControlsState state_ = zan::CompactControlsState::kHidden;
-+  SkColor bg_color_ = SK_ColorTRANSPARENT;
-+  std::optional<zan::FrameThemeSpec> theme_;
-+  base::WeakPtrFactory<ZanCompactTopbarView> weak_factory_{this};
 +};
 +
-+BEGIN_METADATA(BrowserFrameViewWin, ZanCompactTopbarView)
++BEGIN_METADATA(BrowserFrameViewWin, ZanCompactCaptionHost)
 +END_METADATA
 +
-+class BrowserFrameViewWin::ZanCompactHoverMonitor : public ui::EventObserver {
++class BrowserFrameViewWin::ZanCompactDelegate final
++    : public zan::ZanCompactTopbarController::Delegate {
 + public:
-+  explicit ZanCompactHoverMonitor(BrowserFrameViewWin* frame_view)
-+      : frame_view_(frame_view) {}
-+  ZanCompactHoverMonitor(const ZanCompactHoverMonitor&) = delete;
-+  ZanCompactHoverMonitor& operator=(const ZanCompactHoverMonitor&) = delete;
-+  ~ZanCompactHoverMonitor() override { Stop(); }
++  explicit ZanCompactDelegate(BrowserFrameViewWin* frame) : frame_(frame) {}
++  ~ZanCompactDelegate() override = default;
 +
-+  void Start(gfx::NativeWindow native_window) {
-+    Stop();
-+    if (!native_window) {
-+      return;
-+    }
-+    monitor_ = views::EventMonitor::CreateWindowMonitor(
-+        this, native_window,
-+        {ui::EventType::kMouseEntered, ui::EventType::kMouseMoved,
-+         ui::EventType::kMousePressed, ui::EventType::kMouseExited,
-+         ui::EventType::kTouchPressed, ui::EventType::kTouchMoved,
-+         ui::EventType::kKeyPressed});
++  views::View* GetFrameView() override { return frame_; }
++  views::Widget* GetFrameWidget() override { return frame_->GetWidget(); }
++  bool IsCompactTopbarMode() const override {
++    return frame_->IsZanCompactTopbarMode();
 +  }
-+
-+  void Stop() {
-+    hide_timer_.Stop();
-+    StopExitPoll();
-+    monitor_.reset();
++  bool IsFrameMaximized() const override { return frame_->IsMaximized(); }
++  int GetFrameWindowTopY() const override { return frame_->WindowTopY(); }
++  zan::CompactHeaderRect GetCompactBarVisualRect() const override {
++    return ToCompactRect(
++        frame_->GetMirroredRect(frame_->GetZanCompactTopbarBounds()));
 +  }
-+
-+  void CancelHideTimer() { hide_timer_.Stop(); }
-+
-+  void StartExitPoll() {
-+    if (!zan::ShouldRunCompactHoverExitWatchdog(reveal_source_)) {
-+      exit_poll_timer_.Stop();
-+      return;
-+    }
-+    if (!exit_poll_timer_.IsRunning()) {
-+      exit_poll_timer_.Start(
-+          FROM_HERE, base::Milliseconds(50),
-+          base::BindRepeating(&ZanCompactHoverMonitor::CheckCompactExit,
-+                              base::Unretained(this)));
-+    }
-+  }
-+
-+  void StopExitPoll() {
-+    exit_poll_timer_.Stop();
-+    last_hovered_max_button_ = false;
-+    reveal_source_ = zan::CompactRevealSource::kNone;
-+  }
-+
-+  void DismissStaleCaptionHover() {
-+    if (frame_view_->zan_compact_revealed_ &&
-+        reveal_source_ == zan::CompactRevealSource::kEmptyPageCaptionHover &&
-+        !frame_view_->IsZanEmptyPage()) {
-+      frame_view_->SetZanCompactTopbarRevealed(false, /*immediate=*/true);
-+    }
-+  }
-+
-+  void OnEvent(const ui::Event& event) override {
-+    if (!frame_view_->IsZanCompactTopbarMode()) {
-+      hide_timer_.Stop();
-+      StopExitPoll();
-+      return;
-+    }
-+    DismissStaleCaptionHover();
-+    if (event.type() == ui::EventType::kKeyPressed) {
-+      const ui::KeyEvent* key = event.AsKeyEvent();
-+      if (key->is_repeat()) {
-+        return;
-+      }
-+      if (key->key_code() == ui::VKEY_Y && key->IsAltDown() &&
-+          key->IsShiftDown() && !key->IsControlDown()) {
-+        hide_timer_.Stop();
-+        const bool next = !frame_view_->zan_compact_revealed_;
-+        reveal_source_ = next ? zan::CompactRevealSource::kKeyboard
-+                              : zan::CompactRevealSource::kNone;
-+        frame_view_->SetZanCompactTopbarRevealed(next);
-+      } else if (key->key_code() == ui::VKEY_ESCAPE &&
-+                 frame_view_->zan_compact_revealed_) {
-+        hide_timer_.Stop();
-+        reveal_source_ = zan::CompactRevealSource::kNone;
-+        frame_view_->SetZanCompactTopbarRevealed(false);
-+      }
-+      return;
-+    }
-+    if (event.type() == ui::EventType::kMouseExited) {
-+      if (!frame_view_->zan_compact_revealed_) {
-+        auto* widget = frame_view_->GetWidget();
-+        const bool btn_down =
-+            (event.flags() & (ui::EF_LEFT_MOUSE_BUTTON |
-+                              ui::EF_RIGHT_MOUSE_BUTTON |
-+                              ui::EF_MIDDLE_MOUSE_BUTTON)) != 0 ||
-+            (widget && widget->IsMouseButtonDown());
-+        const bool active = widget && widget->IsActive();
-+        const gfx::Point cursor = GetLiveCursorInFrame();
-+        const gfx::Rect bar_visual = frame_view_->GetMirroredRect(
-+            frame_view_->GetZanCompactTopbarBounds());
-+        const auto caption = EmptyPageCaption(cursor);
-+        if (zan::ShouldRevealCompactHeaderOnMouseExit(
-+                cursor.x(), cursor.y(), frame_view_->WindowTopY(),
-+                ToCompactRect(bar_visual), frame_view_->width(),
-+                base::i18n::IsRTL(), btn_down, active, caption)) {
-+          RevealOnHover(cursor, caption);
-+        }
-+        return;
-+      }
-+      CheckCompactExit();
-+      return;
-+    }
-+    if (!event.IsLocatedEvent()) {
-+      return;
-+    }
-+    gfx::Point pt = event.AsLocatedEvent()->root_location();
-+    views::View::ConvertPointFromScreen(frame_view_, &pt);
-+    const gfx::Rect bar_visual =
-+        frame_view_->GetMirroredRect(frame_view_->GetZanCompactTopbarBounds());
-+    const zan::CompactHeaderRect bar_rect = ToCompactRect(bar_visual);
-+
-+    if (event.type() == ui::EventType::kTouchPressed ||
-+        event.type() == ui::EventType::kTouchMoved) {
-+      const bool in_x =
-+          pt.x() >= bar_visual.x() && pt.x() < bar_visual.right();
-+      constexpr int kTouchRevealEdgeHeight = 16;
-+      if (!frame_view_->zan_compact_revealed_) {
-+        if (in_x && pt.y() >= frame_view_->WindowTopY() &&
-+            pt.y() <= frame_view_->WindowTopY() + kTouchRevealEdgeHeight) {
-+          hide_timer_.Stop();
-+          reveal_source_ = zan::CompactRevealSource::kTouch;
-+          frame_view_->SetZanCompactTopbarRevealed(true);
-+        }
-+      } else if (event.type() == ui::EventType::kTouchPressed &&
-+                 !bar_visual.Contains(pt)) {
-+        hide_timer_.Stop();
-+        reveal_source_ = zan::CompactRevealSource::kNone;
-+        frame_view_->SetZanCompactTopbarRevealed(false);
-+      }
-+      return;
-+    }
-+
-+    if (event.type() == ui::EventType::kMousePressed) {
-+      if (frame_view_->zan_compact_revealed_ && !bar_visual.Contains(pt)) {
-+        hide_timer_.Stop();
-+        reveal_source_ = zan::CompactRevealSource::kNone;
-+        frame_view_->SetZanCompactTopbarRevealed(false);
-+      }
-+      return;
-+    }
-+
-+    if (event.type() == ui::EventType::kMouseEntered ||
-+        event.type() == ui::EventType::kMouseMoved) {
-+      if (!frame_view_->zan_compact_revealed_) {
-+        auto* widget = frame_view_->GetWidget();
-+        const bool btn_down =
-+            (event.flags() & (ui::EF_LEFT_MOUSE_BUTTON |
-+                              ui::EF_RIGHT_MOUSE_BUTTON |
-+                              ui::EF_MIDDLE_MOUSE_BUTTON)) != 0 ||
-+            (widget && widget->IsMouseButtonDown());
-+        const bool active = widget && widget->IsActive();
-+        const auto caption = EmptyPageCaption(pt);
-+        if (active && zan::ShouldRevealCompactHeaderOnMouseHover(
-+                          pt.x(), pt.y(), frame_view_->WindowTopY(), bar_rect,
-+                          frame_view_->width(), base::i18n::IsRTL(), btn_down,
-+                          caption)) {
-+          RevealOnHover(pt, caption);
-+        }
-+      } else if (zan::ShouldRunCompactHoverExitWatchdog(reveal_source_)) {
-+        UpdateMaxButtonHoverState(pt);
-+        const auto trigger = zan::ComputeCompactRevealTriggerRect(
-+            bar_rect, frame_view_->WindowTopY(), frame_view_->width(),
-+            base::i18n::IsRTL());
-+        if (bar_visual.Contains(pt) || trigger.Contains(pt.x(), pt.y())) {
-+          hide_timer_.Stop();
-+        } else if (!last_hovered_max_button_ &&
-+                   zan::ShouldHideCompactControlsImmediately(
-+                       pt.y(), bar_rect, zan::kZanCompactHideHysteresisDip,
-+                       /*in_snap_layouts_zone=*/false) &&
-+                   !EvaluateLiveCursorShouldKeepOpen()) {
-+          hide_timer_.Stop();
-+          frame_view_->SetZanCompactTopbarRevealed(false);
-+        } else {
-+          ArmHideTimer();
-+        }
-+      }
-+    }
-+  }
-+
-+ private:
-+  zan::CompactHeaderRect EmptyPageCaption(const gfx::Point& pt) const {
-+    const auto caption = GetCaptionButtonsVisualRect();
-+    return caption.Contains(pt.x(), pt.y()) && frame_view_->IsZanEmptyPage()
-+               ? caption
-+               : zan::CompactHeaderRect{};
-+  }
-+
-+  void RevealOnHover(const gfx::Point& pt,
-+                     const zan::CompactHeaderRect& caption) {
-+    hide_timer_.Stop();
-+    const int edge = MouseRevealEdge();
-+    const bool on_bezel =
-+        pt.y() >= edge && pt.y() < edge + zan::kPageFrameInsetDip;
-+    reveal_source_ = !caption.IsEmpty() && !on_bezel
-+                         ? zan::CompactRevealSource::kEmptyPageCaptionHover
-+                         : zan::CompactRevealSource::kHover;
-+    const bool immediate = !caption.IsEmpty();
-+    frame_view_->SetZanCompactTopbarRevealed(true, immediate);
-+    if (immediate) {
-+      UpdateMaxButtonHoverState(pt);
-+      frame_view_->GetWidget()->SynthesizeMouseMoveEvent();
-+    }
-+  }
-+
-+  int MouseRevealEdge() const {
-+    return zan::ComputeCompactMouseRevealEdgeY(frame_view_->WindowTopY());
-+  }
-+
-+  zan::CompactHeaderRect GetCaptionButtonsVisualRect() const {
-+    if (!frame_view_->caption_button_container_) {
++  zan::CompactHeaderRect GetCaptionButtonsVisualRect() const override {
++    if (!frame_->caption_button_container_) {
 +      return zan::CompactHeaderRect{};
 +    }
++    const gfx::Rect bar = frame_->GetZanCompactTopbarBounds();
 +    const gfx::Size pref =
-+        frame_view_->caption_button_container_->GetPreferredSize();
++        frame_->caption_button_container_->GetPreferredSize();
 +    const int cap_w =
 +        pref.width() > 0 ? pref.width()
-+                         : frame_view_->caption_button_container_->width();
-+    return ToCompactRect(frame_view_->GetMirroredRect(
-+        gfx::Rect(frame_view_->width() - cap_w, frame_view_->WindowTopY(),
-+                  cap_w, zan::kZanCompactTopbarHeight)));
++                         : frame_->caption_button_container_->width();
++    const int clamped_w = cap_w < bar.width() ? cap_w : bar.width();
++    return ToCompactRect(frame_->GetMirroredRect(
++        gfx::Rect(bar.right() - clamped_w, bar.y(), clamped_w, bar.height())));
 +  }
-+
-+  void UpdateMaxButtonHoverState(const gfx::Point& pt_in_frame) {
-+    if (!frame_view_->caption_button_container_ ||
-+        !frame_view_->caption_button_container_->GetVisible()) {
-+      last_hovered_max_button_ = false;
-+      return;
++  bool IsPointOnMaximizeButton(const gfx::Point& pt_in_frame) const override {
++    if (!frame_->caption_button_container_ ||
++        !frame_->caption_button_container_->GetVisible()) {
++      return false;
 +    }
 +    gfx::Point local = pt_in_frame;
 +    views::View::ConvertPointToTarget(
-+        frame_view_, frame_view_->caption_button_container_, &local);
-+    if (frame_view_->caption_button_container_->HitTestPoint(local)) {
-+      last_hovered_max_button_ =
-+          frame_view_->caption_button_container_->NonClientHitTest(local) ==
-+          HTMAXBUTTON;
-+    } else if (pt_in_frame.y() < frame_view_->WindowTopY() ||
-+               pt_in_frame.y() <
-+                   frame_view_->GetZanCompactTopbarBounds().bottom()) {
-+      last_hovered_max_button_ = false;
-+    }
++        frame_, frame_->caption_button_container_, &local);
++    return frame_->caption_button_container_->HitTestPoint(local) &&
++           frame_->caption_button_container_->NonClientHitTest(local) ==
++               HTMAXBUTTON;
++  }
++  void OnCompactGeometryUpdated(
++      const zan::CompactFrameGeometry& geom) override {
++    frame_->ApplyZanCompactGeometry(geom);
 +  }
 +
-+  // Convert the physical cursor directly into this HWND's own client DIP
-+  // space so mixed-DPI multi-monitor exits never mix two monitors' scales.
-+  gfx::Point GetLiveCursorInFrame(POINT* out_screen_px = nullptr,
-+                                  bool* has_screen_px = nullptr) const {
-+    POINT screen_px{};
-+    if (::GetCursorPos(&screen_px)) {
-+      if (out_screen_px) {
-+        *out_screen_px = screen_px;
-+      }
-+      if (has_screen_px) {
-+        *has_screen_px = true;
-+      }
-+      HWND self_hwnd = frame_view_->GetWidget()
-+                           ? views::HWNDForWidget(frame_view_->GetWidget())
-+                           : nullptr;
-+      if (self_hwnd) {
-+        POINT client_px = screen_px;
-+        if (::ScreenToClient(self_hwnd, &client_px)) {
-+          gfx::Point pt = display::win::GetScreenWin()->ClientToDIPPoint(
-+              self_hwnd, gfx::Point(client_px.x, client_px.y));
-+          views::View::ConvertPointFromWidget(frame_view_, &pt);
-+          return pt;
-+        }
-+      }
-+    }
-+    gfx::Point cursor = display::Screen::Get()->GetCursorScreenPoint();
-+    views::View::ConvertPointFromScreen(frame_view_, &cursor);
-+    return cursor;
-+  }
-+
-+  bool EvaluateLiveCursorShouldKeepOpen() const {
-+    POINT screen_px{};
-+    bool has_screen_px = false;
-+    const gfx::Point cursor = GetLiveCursorInFrame(&screen_px, &has_screen_px);
-+    const gfx::Rect bar_visual =
-+        frame_view_->GetMirroredRect(frame_view_->GetZanCompactTopbarBounds());
-+    const zan::CompactHeaderRect bar_rect = ToCompactRect(bar_visual);
-+    const zan::CompactHeaderRect cap_rect = GetCaptionButtonsVisualRect();
-+    const zan::CompactHeaderRect trigger = zan::ComputeCompactRevealTriggerRect(
-+        bar_rect, frame_view_->WindowTopY(), frame_view_->width(),
-+        base::i18n::IsRTL());
-+
-+    if (trigger.Contains(cursor.x(), cursor.y()) ||
-+        (cursor.y() >= MouseRevealEdge() && cursor.y() < bar_visual.y() &&
-+         cursor.x() >= trigger.x && cursor.x() < trigger.right())) {
-+      return true;
-+    }
-+
-+    bool cursor_on_external_window = false;
-+    if (has_screen_px) {
-+      HWND over = ::WindowFromPoint(screen_px);
-+      HWND over_root = over ? ::GetAncestor(over, GA_ROOT) : nullptr;
-+      HWND self_hwnd = frame_view_->GetWidget()
-+                           ? views::HWNDForWidget(frame_view_->GetWidget())
-+                           : nullptr;
-+      cursor_on_external_window =
-+          (over_root != nullptr && over_root != self_hwnd);
-+    }
-+
-+    const bool in_snap_zone = zan::IsInWin11SnapLayoutsZone(
-+        last_hovered_max_button_, cursor_on_external_window, cap_rect,
-+        bar_visual.bottom(), cursor.x(), cursor.y(), base::i18n::IsRTL());
-+    return zan::ShouldKeepCompactHeaderOpen(
-+        {cursor.x(), cursor.y(), frame_view_->WindowTopY(), bar_rect,
-+         zan::kZanCompactHideHysteresisDip, in_snap_zone});
-+  }
-+
-+  void ArmHideTimer() {
-+    if (!hide_timer_.IsRunning()) {
-+      hide_timer_.Start(
-+          FROM_HERE, kZanCompactHideDelay,
-+          base::BindOnce(&ZanCompactHoverMonitor::OnHideTimerFired,
-+                         base::Unretained(this)));
-+    }
-+  }
-+
-+  void OnHideTimerFired() {
-+    if (frame_view_->IsZanCompactTopbarMode() &&
-+        frame_view_->zan_compact_revealed_ &&
-+        zan::ShouldRunCompactHoverExitWatchdog(reveal_source_) &&
-+        !EvaluateLiveCursorShouldKeepOpen()) {
-+      frame_view_->SetZanCompactTopbarRevealed(false);
-+    }
-+  }
-+
-+  void CheckCompactExit() {
-+    DismissStaleCaptionHover();
-+    if (!frame_view_->IsZanCompactTopbarMode() ||
-+        !frame_view_->zan_compact_revealed_) {
-+      StopExitPoll();
-+      return;
-+    }
-+    if (!zan::ShouldRunCompactHoverExitWatchdog(reveal_source_)) {
-+      exit_poll_timer_.Stop();
-+      return;
-+    }
-+    if (EvaluateLiveCursorShouldKeepOpen()) {
-+      hide_timer_.Stop();
-+    } else {
-+      ArmHideTimer();
-+    }
-+  }
-+
-+  raw_ptr<BrowserFrameViewWin> frame_view_;
-+  std::unique_ptr<views::EventMonitor> monitor_;
-+  base::OneShotTimer hide_timer_;
-+  base::RepeatingTimer exit_poll_timer_;
-+  bool last_hovered_max_button_ = false;
-+  zan::CompactRevealSource reveal_source_ = zan::CompactRevealSource::kNone;
++ private:
++  raw_ptr<BrowserFrameViewWin> frame_;
 +};
 +
  
  
  ///////////////////////////////////////////////////////////////////////////////
-@@ -124,11 +739,18 @@ BrowserFrameViewWin::BrowserFrameViewWin(BrowserWidget* widget,
+@@ -124,11 +256,18 @@ BrowserFrameViewWin::BrowserFrameViewWin(BrowserWidget* widget,
      AddChildViewRaw(window_title_.get());
    }
  
 +  zan_compact_topbar_ =
-+      AddChildView(std::make_unique<ZanCompactTopbarView>());
++      AddChildView(std::make_unique<ZanCompactCaptionHost>());
 +
    caption_button_container_ =
        AddChildView(std::make_unique<BrowserCaptionButtonContainer>(this));
@@ -650,12 +166,12 @@ index 8bcc77c6b9a6e0926fa220831cd32773f010d0ae..02155f13e535c48cb9ca3144cd850fb4
 +BrowserFrameViewWin::~BrowserFrameViewWin() {
 +  zan_frame_weak_factory_.InvalidateWeakPtrs();
 +  UnregisterZanWinFrameColorSub(this);
-+  zan_compact_hover_monitor_.reset();
++  TeardownZanCompactController();
 +}
  
  ///////////////////////////////////////////////////////////////////////////////
  // BrowserFrameViewWin, BrowserFrameView implementation:
-@@ -137,7 +759,24 @@ BrowserLayoutParams BrowserFrameViewWin::GetBrowserLayoutParams() const {
+@@ -137,7 +276,26 @@ BrowserLayoutParams BrowserFrameViewWin::GetBrowserLayoutParams() const {
    BrowserLayoutParams params;
    params.visual_client_area = client_view_bounds_;
    const int top = params.visual_client_area.y();
@@ -664,7 +180,9 @@ index 8bcc77c6b9a6e0926fa220831cd32773f010d0ae..02155f13e535c48cb9ca3144cd850fb4
 +    return params;
 +  }
 +  if (IsZanStaticControlsStripMode()) {
-+    const int strip_bottom = WindowTopY() + zan::kZanCompactTopbarHeight;
++    const int visible_top =
++        zan::ComputeCompactVisibleTopY(WindowTopY(), IsMaximized());
++    const int strip_bottom = visible_top + zan::kZanCompactTopbarHeight;
 +    if (top < strip_bottom) {
 +      const int cap_w = caption_button_container_->GetPreferredSize().width();
 +      params.trailing_exclusion.content =
@@ -681,7 +199,7 @@ index 8bcc77c6b9a6e0926fa220831cd32773f010d0ae..02155f13e535c48cb9ca3144cd850fb4
    // In some cases, the top of the client area is moved down, but slightly
    // overlaps the bottom of the caption container. In that case, don't count
    // the caption buttons in the exclusion area.
-@@ -234,7 +873,13 @@ void BrowserFrameViewWin::LayoutWebAppWindowTitle(
+@@ -234,7 +392,13 @@ void BrowserFrameViewWin::LayoutWebAppWindowTitle(
  
  BrowserFrameViewWin::BoundsAndMargins
  BrowserFrameViewWin::GetCaptionButtonBounds() const {
@@ -696,106 +214,92 @@ index 8bcc77c6b9a6e0926fa220831cd32773f010d0ae..02155f13e535c48cb9ca3144cd850fb4
  }
  
  void BrowserFrameViewWin::PaintAsActiveChanged() {
-@@ -244,6 +889,13 @@ void BrowserFrameViewWin::PaintAsActiveChanged() {
+@@ -244,6 +408,9 @@ void BrowserFrameViewWin::PaintAsActiveChanged() {
    // painted to a layer and is not repainted by
    // BrowserFrameView::PaintAsActiveChanged. Schedule a re-paint here
    // to update the caption button colors.
-+  if (IsZanCompactTopbarMode()) {
-+    if (!ShouldPaintAsActive() && zan_compact_revealed_) {
-+      SetZanCompactTopbarRevealed(false);
-+    } else {
-+      UpdateZanCompactTopbarAppearance();
-+    }
++  if (IsZanCompactTopbarMode() && zan_compact_controller_) {
++    zan_compact_controller_->OnWindowActivationChanged(ShouldPaintAsActive());
 +  }
    if (caption_button_container_->layer()) {
      caption_button_container_->SchedulePaint();
    }
-@@ -277,11 +929,93 @@ gfx::Rect BrowserFrameViewWin::GetWindowBoundsForClientBounds(
+@@ -277,11 +444,83 @@ gfx::Rect BrowserFrameViewWin::GetWindowBoundsForClientBounds(
  }
  
  int BrowserFrameViewWin::NonClientHitTest(const gfx::Point& point) {
 +  if (GetBrowserView() && zan::IsMemberBrowser(GetBrowserView()->browser())) {
 +    return HTCLIENT;
 +  }
-+  if (zan_compact_hover_monitor_) {
-+    zan_compact_hover_monitor_->DismissStaleCaptionHover();
-+  }
    int super_component = BrowserFrameView::NonClientHitTest(point);
    if (super_component != HTNOWHERE) {
      return super_component;
    }
  
-+  if (IsZanCompactTopbarMode() && zan_compact_revealed_ &&
-+      zan_compact_topbar_ && zan_compact_topbar_->GetVisible()) {
-+    const gfx::Point topbar_point =
-+        ConvertPointToTarget(parent(), zan_compact_topbar_, point);
-+    if (zan_compact_topbar_->GetLocalBounds().Contains(topbar_point)) {
-+      // Allow caption buttons (- [] X, including Win11 Snap Layouts via
-+      // HTMAXBUTTON) to win everywhere except the outermost 1 DIP resize edge.
-+      if (caption_button_container_->GetVisible() &&
-+          (IsMaximized() || point.y() >= WindowTopY() + 1)) {
-+        const gfx::Point local_point =
-+            ConvertPointToTarget(parent(), caption_button_container_, point);
-+        if (caption_button_container_->HitTestPoint(local_point)) {
-+          const int hit_test_result =
-+              caption_button_container_->NonClientHitTest(local_point);
-+          if (hit_test_result != HTNOWHERE) {
-+            return hit_test_result;
-+          }
-+        }
-+      }
-+      if (!IsMaximized()) {
-+        constexpr int kCompactResizeCornerWidth = 16;
-+        const int compact_top_border =
-+            std::max(1, GetLayoutConstant(LayoutConstant::kTabStripPadding));
-+        const int resize_component = GetHTComponentForFrame(
-+            point, gfx::Insets::TLBR(compact_top_border, 0, 0, 0),
-+            compact_top_border,
-+            kCompactResizeCornerWidth - FrameBorderThickness(),
-+            browser_widget()->widget_delegate()->CanResize());
-+        if (resize_component == HTTOP || resize_component == HTTOPLEFT ||
-+            resize_component == HTTOPRIGHT) {
-+          return resize_component;
-+        }
-+      }
-+      return HTCAPTION;
++  auto hit_test_caption_buttons = [&](const gfx::Point& pt) -> int {
++    if (!caption_button_container_ || !caption_button_container_->GetVisible()) {
++      return HTNOWHERE;
 +    }
++    const gfx::Point btn_point(
++        pt.x(),
++        IsMaximized() && pt.y() < WindowTopY() ? WindowTopY() : pt.y());
++    const gfx::Point local_point =
++        ConvertPointToTarget(parent(), caption_button_container_, btn_point);
++    if (!caption_button_container_->HitTestPoint(local_point)) {
++      return HTNOWHERE;
++    }
++    return caption_button_container_->NonClientHitTest(local_point);
++  };
++  auto hit_test_top_resize = [&](const gfx::Point& pt) -> int {
++    if (IsMaximized()) {
++      return HTNOWHERE;
++    }
++    constexpr int kCompactResizeCornerWidth = 16;
++    const int compact_top_border =
++        (std::max)(1, GetLayoutConstant(LayoutConstant::kTabStripPadding));
++    const int resize_component = GetHTComponentForFrame(
++        pt, gfx::Insets::TLBR(compact_top_border, 0, 0, 0), compact_top_border,
++        kCompactResizeCornerWidth - FrameBorderThickness(),
++        browser_widget()->widget_delegate()->CanResize());
++    if (resize_component == HTTOP || resize_component == HTTOPLEFT ||
++        resize_component == HTTOPRIGHT) {
++      return resize_component;
++    }
++    return HTNOWHERE;
++  };
++
++  if (IsZanCompactTopbarMode() && zan_compact_geometry_.bar_visible &&
++      zan_compact_geometry_.revealed_bar_visual.Contains(point.x(),
++                                                         point.y())) {
++    if (zan_compact_geometry_.buttons_interactive &&
++        (IsMaximized() || point.y() >= WindowTopY() + 1)) {
++      const int hit = hit_test_caption_buttons(point);
++      if (hit != HTNOWHERE) {
++        return hit;
++      }
++    }
++    const int resize_hit = hit_test_top_resize(point);
++    if (resize_hit != HTNOWHERE) {
++      return resize_hit;
++    }
++    return HTCAPTION;
 +  }
 +
 +  if (IsZanStaticControlsStripMode()) {
-+    const int strip_bottom = WindowTopY() + zan::kZanCompactTopbarHeight;
++    const int visible_top =
++        zan::ComputeCompactVisibleTopY(WindowTopY(), IsMaximized());
++    const int strip_bottom = visible_top + zan::kZanCompactTopbarHeight;
 +    if (point.x() >= 0 && point.x() < width() &&
 +        point.y() >= 0 && point.y() < strip_bottom) {
-+      if (caption_button_container_ &&
-+          caption_button_container_->GetVisible() &&
-+          (IsMaximized() || point.y() >= WindowTopY() + 1)) {
-+        const gfx::Point btn_point(
-+            point.x(),
-+            IsMaximized() && point.y() < WindowTopY() ? WindowTopY()
-+                                                      : point.y());
-+        const gfx::Point local_point =
-+            ConvertPointToTarget(parent(), caption_button_container_, btn_point);
-+        if (caption_button_container_->HitTestPoint(local_point)) {
-+          const int hit_test_result =
-+              caption_button_container_->NonClientHitTest(local_point);
-+          if (hit_test_result != HTNOWHERE) {
-+            return hit_test_result;
-+          }
++      if (IsMaximized() || point.y() >= WindowTopY() + 1) {
++        const int hit = hit_test_caption_buttons(point);
++        if (hit != HTNOWHERE) {
++          return hit;
 +        }
 +      }
-+      if (!IsMaximized()) {
-+        constexpr int kCompactResizeCornerWidth = 16;
-+        const int compact_top_border =
-+            std::max(1, GetLayoutConstant(LayoutConstant::kTabStripPadding));
-+        const int resize_component = GetHTComponentForFrame(
-+            point, gfx::Insets::TLBR(compact_top_border, 0, 0, 0),
-+            compact_top_border,
-+            kCompactResizeCornerWidth - FrameBorderThickness(),
-+            browser_widget()->widget_delegate()->CanResize());
-+        if (resize_component == HTTOP || resize_component == HTTOPLEFT ||
-+            resize_component == HTTOPRIGHT) {
-+          return resize_component;
-+        }
++      const int resize_hit = hit_test_top_resize(point);
++      if (resize_hit != HTNOWHERE) {
++        return resize_hit;
 +      }
 +      return HTCAPTION;
 +    }
@@ -804,7 +308,7 @@ index 8bcc77c6b9a6e0926fa220831cd32773f010d0ae..02155f13e535c48cb9ca3144cd850fb4
    // If the point isn't within our bounds, then it's in the native portion of
    // the frame so again Windows can figure it out.
    if (!bounds().Contains(point)) {
-@@ -333,20 +1067,24 @@ int BrowserFrameViewWin::NonClientHitTest(const gfx::Point& point) {
+@@ -333,20 +572,24 @@ int BrowserFrameViewWin::NonClientHitTest(const gfx::Point& point) {
      // that the hit target should be top resize since the tabstrip region paints
      // to the top of the frame. If the frame registered a hit for the Top
      // resize, override the client frame target.
@@ -825,7 +329,7 @@ index 8bcc77c6b9a6e0926fa220831cd32773f010d0ae..02155f13e535c48cb9ca3144cd850fb4
 -        caption_button_container_->NonClientHitTest(local_point);
 -    if (hit_test_result != HTNOWHERE) {
 -      return hit_test_result;
-+  if (!IsZanCompactTopbarMode() || zan_compact_revealed_) {
++  if (!IsZanCompactTopbarMode() || zan_compact_geometry_.buttons_interactive) {
 +    const gfx::Point local_point =
 +        ConvertPointToTarget(parent(), caption_button_container_, point);
 +    if (caption_button_container_->HitTestPoint(local_point)) {
@@ -837,27 +341,18 @@ index 8bcc77c6b9a6e0926fa220831cd32773f010d0ae..02155f13e535c48cb9ca3144cd850fb4
      }
    }
  
-@@ -405,6 +1143,9 @@ void BrowserFrameViewWin::UpdateWindowTitle() {
-   if (window_title_ && window_title_->GetVisible()) {
-     window_title_->SchedulePaint();
-   }
-+  if (IsZanCompactTopbarMode() && zan_compact_topbar_) {
-+    UpdateZanCompactTopbarAppearance();
-+  }
- }
- 
- void BrowserFrameViewWin::ResetWindowControls() {
-@@ -414,6 +1155,9 @@ void BrowserFrameViewWin::ResetWindowControls() {
+@@ -414,6 +657,10 @@ void BrowserFrameViewWin::ResetWindowControls() {
  
  void BrowserFrameViewWin::OnThemeChanged() {
    BrowserFrameView::OnThemeChanged();
-+  if (IsZanCompactTopbarMode() && zan_compact_topbar_) {
-+    UpdateZanCompactTopbarAppearance();
++  if (caption_button_container_ &&
++      (IsZanCompactTopbarMode() || IsZanStaticControlsStripMode())) {
++    caption_button_container_->SchedulePaint();
 +  }
  }
  
  gfx::RoundedCornersF BrowserFrameViewWin::GetWindowRoundedCorners() const {
-@@ -462,6 +1206,198 @@ bool BrowserFrameViewWin::IsMaximized() const {
+@@ -462,6 +709,163 @@ bool BrowserFrameViewWin::IsMaximized() const {
  ///////////////////////////////////////////////////////////////////////////////
  // BrowserFrameViewWin, views::View overrides:
  
@@ -865,8 +360,10 @@ index 8bcc77c6b9a6e0926fa220831cd32773f010d0ae..02155f13e535c48cb9ca3144cd850fb4
 +  BrowserFrameView::AddedToWidget();
 +  if (zan::IsShellEnabled() && GetWidget() &&
 +      (!GetBrowserView() || !zan::IsMemberBrowser(GetBrowserView()->browser()))) {
-+    zan_compact_hover_monitor_ = std::make_unique<ZanCompactHoverMonitor>(this);
-+    zan_compact_hover_monitor_->Start(GetWidget()->GetNativeWindow());
++    zan_compact_delegate_ = std::make_unique<ZanCompactDelegate>(this);
++    zan_compact_controller_ = std::make_unique<zan::ZanCompactTopbarController>(
++        zan_compact_delegate_.get());
++    zan_compact_controller_->Start(GetWidget()->GetNativeWindow());
 +    if (GetBrowserView()) {
 +      UnregisterZanWinFrameColorSub(this);
 +      const BrowserWindowInterface* b = GetBrowserView()->browser();
@@ -876,8 +373,10 @@ index 8bcc77c6b9a6e0926fa220831cd32773f010d0ae..02155f13e535c48cb9ca3144cd850fb4
 +                   if (!self) {
 +                     return;
 +                   }
-+                   if (self->IsZanCompactTopbarMode()) {
-+                     self->UpdateZanCompactTopbarAppearance();
++                   if (self->caption_button_container_ &&
++                       (self->IsZanCompactTopbarMode() ||
++                        self->IsZanStaticControlsStripMode())) {
++                     self->caption_button_container_->SchedulePaint();
 +                   }
 +                   self->SchedulePaint();
 +                 },
@@ -890,8 +389,23 @@ index 8bcc77c6b9a6e0926fa220831cd32773f010d0ae..02155f13e535c48cb9ca3144cd850fb4
 +void BrowserFrameViewWin::RemovedFromWidget() {
 +  zan_frame_weak_factory_.InvalidateWeakPtrs();
 +  UnregisterZanWinFrameColorSub(this);
-+  zan_compact_hover_monitor_.reset();
++  TeardownZanCompactController();
 +  BrowserFrameView::RemovedFromWidget();
++}
++
++void BrowserFrameViewWin::TeardownZanCompactController() {
++  if (zan_compact_controller_) {
++    zan_compact_controller_->Stop();
++    zan_compact_controller_.reset();
++  }
++  zan_compact_delegate_.reset();
++  zan_compact_geometry_ = zan::CompactFrameGeometry{};
++  if (GetBrowserView() && GetBrowserView()->browser()) {
++    const BrowserWindowInterface* b = GetBrowserView()->browser();
++    zan::SetCompactInterceptRectForBrowser(b, zan::CompactHeaderRect{});
++    zan::UpdateCompactCurtainForBrowser(b, false, 0, 0.0);
++    zan::SetWinStaticControlsStripActiveForBrowser(b, false);
++  }
 +}
 +
 +bool BrowserFrameViewWin::IsZanStaticControlsStripMode() const {
@@ -918,13 +432,13 @@ index 8bcc77c6b9a6e0926fa220831cd32773f010d0ae..02155f13e535c48cb9ca3144cd850fb4
 +         !IsZanStaticControlsStripMode();
 +}
 +
-+void BrowserFrameViewWin::EnsureCaptionButtonsParent(bool in_compact_capsule) {
++void BrowserFrameViewWin::EnsureCaptionButtonsParent(bool in_compact_host) {
 +  if (!caption_button_container_ || !zan_compact_topbar_) {
 +    return;
 +  }
 +  views::View* desired_parent =
-+      in_compact_capsule ? static_cast<views::View*>(zan_compact_topbar_.get())
-+                         : static_cast<views::View*>(this);
++      in_compact_host ? static_cast<views::View*>(zan_compact_topbar_.get())
++                      : static_cast<views::View*>(this);
 +  if (caption_button_container_->parent() == desired_parent) {
 +    return;
 +  }
@@ -956,16 +470,6 @@ index 8bcc77c6b9a6e0926fa220831cd32773f010d0ae..02155f13e535c48cb9ca3144cd850fb4
 +      /*is_windows=*/true);
 +}
 +
-+bool BrowserFrameViewWin::IsZanEmptyPage() const {
-+  auto* browser_view = GetBrowserView();
-+  if (!browser_view->browser() ||
-+      !zan::IsEmptyPlaceholderTab(browser_view->GetActiveWebContents())) {
-+    return false;
-+  }
-+  auto* host = browser_view->GetViewByID(zan::kZanEmptyNtpHostViewId);
-+  return host && host->IsDrawn();
-+}
-+
 +gfx::Rect BrowserFrameViewWin::GetZanCompactTopbarBounds() const {
 +  zan::CompactHeaderRect sidebar_visual;
 +  zan::CompactHeaderRect floating_card;
@@ -985,78 +489,34 @@ index 8bcc77c6b9a6e0926fa220831cd32773f010d0ae..02155f13e535c48cb9ca3144cd850fb4
 +      has_visible_sidebar = true;
 +    }
 +  }
-+  const int cap_w = caption_button_container_
-+                        ? caption_button_container_->GetPreferredSize().width()
-+                        : 0;
++  const int visible_top =
++      zan::ComputeCompactVisibleTopY(WindowTopY(), IsMaximized());
 +  const zan::CompactHeaderRect logical =
-+      zan::ComputeCompactControlsLogicalBounds(
-+          width(), WindowTopY(), zan::kZanCompactTopbarHeight, cap_w,
-+          zan::kZanCompactControlsDragWidthDip, sidebar_visual,
-+          has_visible_sidebar, base::i18n::IsRTL(), floating_card);
++      zan::ComputeCompactTopbarLogicalBounds(
++          width(), visible_top, sidebar_visual, has_visible_sidebar,
++          base::i18n::IsRTL(), floating_card);
 +  return gfx::Rect(logical.x, logical.y, logical.width, logical.height);
 +}
 +
-+void BrowserFrameViewWin::SetZanCompactTopbarRevealed(bool revealed,
-+                                                      bool immediate) {
-+  const bool compact_mode = IsZanCompactTopbarMode();
-+  if (!compact_mode) {
-+    revealed = false;
++void BrowserFrameViewWin::ApplyZanCompactGeometry(
++    const zan::CompactFrameGeometry& geom) {
++  zan_compact_geometry_ = geom;
++  const bool compact = IsZanCompactTopbarMode();
++  if (zan_compact_topbar_) {
++    zan_compact_topbar_->ApplyGeometry(geom);
 +  }
-+  if (zan_compact_revealed_ == revealed && !immediate) {
-+    return;
-+  }
-+  zan_compact_revealed_ = revealed;
-+  if (revealed) {
-+    if (zan_compact_hover_monitor_) {
-+      zan_compact_hover_monitor_->CancelHideTimer();
-+      zan_compact_hover_monitor_->StartExitPoll();
-+    }
-+    EnsureCaptionButtonsParent(/*in_compact_capsule=*/true);
-+    const gfx::Rect bar_bounds = GetZanCompactTopbarBounds();
-+    if (zan_compact_topbar_) {
-+      zan_compact_topbar_->SetBoundsRect(bar_bounds);
-+      if (caption_button_container_) {
-+        const gfx::Size pref = caption_button_container_->GetPreferredSize();
-+        const int cap_w = std::min(pref.width(), bar_bounds.width());
-+        caption_button_container_->SetBounds(
-+            bar_bounds.width() - cap_w, 0, cap_w, bar_bounds.height());
-+        caption_button_container_->SetCanProcessEventsWithinSubtree(true);
-+        caption_button_container_->SetVisible(true);
-+      }
-+      UpdateZanCompactTopbarAppearance();
-+      zan_compact_topbar_->SetTargetRevealed(true, immediate);
-+    }
-+  } else {
-+    if (zan_compact_hover_monitor_) {
-+      zan_compact_hover_monitor_->CancelHideTimer();
-+      zan_compact_hover_monitor_->StopExitPoll();
-+    }
-+    if (zan_compact_topbar_) {
-+      zan_compact_topbar_->SetTargetRevealed(false, !compact_mode || immediate);
-+    }
-+  }
-+  SchedulePaint();
-+}
-+
-+void BrowserFrameViewWin::UpdateZanCompactTopbarAppearance() {
-+  if (!zan_compact_topbar_ || !GetBrowserView() || !GetColorProvider()) {
-+    return;
-+  }
-+  if (zan_compact_hover_monitor_) {
-+    zan_compact_hover_monitor_->DismissStaleCaptionHover();
-+  }
-+  zan_compact_topbar_->UpdateAppearance(
-+      GetTitlebarColor(),
-+      zan::GetFrameThemeForBrowser(GetBrowserView()->browser()));
-+  if (caption_button_container_) {
-+    caption_button_container_->SchedulePaint();
++  if (GetBrowserView() && GetBrowserView()->browser()) {
++    const BrowserWindowInterface* b = GetBrowserView()->browser();
++    zan::SetCompactInterceptRectForBrowser(
++        b, compact ? geom.web_intercept_visual : zan::CompactHeaderRect{});
++    zan::UpdateCompactCurtainForBrowser(b, compact, geom.edge_y, geom.progress);
 +  }
 +}
 +
  void BrowserFrameViewWin::OnPaint(gfx::Canvas* canvas) {
    TRACE_EVENT0("views.frame", "BrowserFrameViewWin::OnPaint");
    PaintTitlebar(canvas);
-@@ -606,12 +1542,29 @@ bool BrowserFrameViewWin::ShouldShowWindowTitle(TitlebarType type) const {
+@@ -606,12 +1010,29 @@ bool BrowserFrameViewWin::ShouldShowWindowTitle(TitlebarType type) const {
    return GetBrowserView()->ShouldShowWindowTitle();
  }
  
@@ -1086,24 +546,24 @@ index 8bcc77c6b9a6e0926fa220831cd32773f010d0ae..02155f13e535c48cb9ca3144cd850fb4
  
    // This is the pixel-accurate version of WindowTopY(). Scaling the DIP values
    // here compounds precision error, which exposes unpainted client area. When
-@@ -727,17 +1680,79 @@ void BrowserFrameViewWin::LayoutTitleBar() {
+@@ -727,17 +1148,89 @@ void BrowserFrameViewWin::LayoutTitleBar() {
  void BrowserFrameViewWin::LayoutCaptionButtons() {
    TRACE_EVENT0("views.frame", "BrowserFrameViewWin::LayoutCaptionButtons");
  
 -  caption_button_container_->SetVisible(
 -      !browser_widget()->IsFullscreen() ||
 -      GetBrowserView()->IsWindowControlsOverlayEnabled());
++  const bool static_strip = IsZanStaticControlsStripMode();
++  if (GetBrowserView() && GetBrowserView()->browser()) {
++    zan::SetWinStaticControlsStripActiveForBrowser(GetBrowserView()->browser(),
++                                                   static_strip);
++  }
 +  if (GetBrowserView() && zan::IsMemberBrowser(GetBrowserView()->browser())) {
-+    zan_compact_revealed_ = false;
-+    if (zan_compact_hover_monitor_) {
-+      zan_compact_hover_monitor_->CancelHideTimer();
-+      zan_compact_hover_monitor_->StopExitPoll();
++    if (zan_compact_controller_) {
++      zan_compact_controller_->ResetImmediate();
 +    }
-+    EnsureCaptionButtonsParent(/*in_compact_capsule=*/false);
++    EnsureCaptionButtonsParent(/*in_compact_host=*/false);
 +    caption_button_container_->SetVisible(false);
-+    if (zan_compact_topbar_) {
-+      zan_compact_topbar_->SetTargetRevealed(false, /*immediate=*/true);
-+    }
 +    return;
 +  }
  
@@ -1111,41 +571,51 @@ index 8bcc77c6b9a6e0926fa220831cd32773f010d0ae..02155f13e535c48cb9ca3144cd850fb4
        caption_button_container_->GetPreferredSize();
  
 +  if (IsZanCompactTopbarMode()) {
-+    if (zan_compact_hover_monitor_) {
-+      zan_compact_hover_monitor_->DismissStaleCaptionHover();
-+    }
-+    EnsureCaptionButtonsParent(/*in_compact_capsule=*/true);
++    EnsureCaptionButtonsParent(/*in_compact_host=*/true);
 +    const gfx::Rect bar_bounds = GetZanCompactTopbarBounds();
 +    if (zan_compact_topbar_) {
 +      zan_compact_topbar_->SetBoundsRect(bar_bounds);
-+      const int cap_w = std::min(preferred_size.width(), bar_bounds.width());
++      const int cap_w = preferred_size.width() < bar_bounds.width()
++                            ? preferred_size.width()
++                            : bar_bounds.width();
++      const int btn_y = IsMaximized() ? 0 : WindowTopY() - bar_bounds.y();
++      const int clamped_y = btn_y > 0 ? btn_y : 0;
++      const int btn_h = bar_bounds.height() - clamped_y;
 +      caption_button_container_->SetBounds(
-+          bar_bounds.width() - cap_w, 0, cap_w, bar_bounds.height());
++          bar_bounds.width() - cap_w, clamped_y, cap_w,
++          btn_h > 0 ? btn_h : bar_bounds.height());
 +      caption_button_container_->SetCanProcessEventsWithinSubtree(true);
 +      caption_button_container_->SetVisible(true);
-+      UpdateZanCompactTopbarAppearance();
-+      zan_compact_topbar_->SetVisible(
-+          zan::IsCompactControlsVisible(zan_compact_topbar_->state()));
++    }
++    if (zan_compact_controller_) {
++      zan_compact_controller_->SyncModeAndLayout();
++    } else if (GetBrowserView() && GetBrowserView()->browser()) {
++      const int visible_top =
++          zan::ComputeCompactVisibleTopY(WindowTopY(), IsMaximized());
++      ApplyZanCompactGeometry(zan::ComputeCompactFrameGeometry(
++          visible_top, ToCompactRect(GetMirroredRect(bar_bounds)), 0.0,
++          zan::CompactTopbarState::kHidden));
 +    }
 +    return;
 +  }
 +
-+  zan_compact_revealed_ = false;
-+  if (zan_compact_hover_monitor_) {
-+    zan_compact_hover_monitor_->CancelHideTimer();
-+    zan_compact_hover_monitor_->StopExitPoll();
++  if (zan_compact_controller_) {
++    zan_compact_controller_->ResetImmediate();
++  } else {
++    ApplyZanCompactGeometry(zan::CompactFrameGeometry{});
 +  }
-+  EnsureCaptionButtonsParent(/*in_compact_capsule=*/false);
++  EnsureCaptionButtonsParent(/*in_compact_host=*/false);
 +  caption_button_container_->SetCanProcessEventsWithinSubtree(true);
-+  if (zan_compact_topbar_) {
-+    zan_compact_topbar_->SetTargetRevealed(false, /*immediate=*/true);
-+  }
 +
-+  if (IsZanStaticControlsStripMode()) {
++  if (static_strip) {
++    const int visible_top =
++        zan::ComputeCompactVisibleTopY(WindowTopY(), IsMaximized());
++    const int btn_y = WindowTopY();
++    const int btn_h = visible_top + zan::kZanCompactTopbarHeight - btn_y;
 +    caption_button_container_->SetVisible(true);
 +    caption_button_container_->SetBounds(
-+        width() - preferred_size.width(), WindowTopY(), preferred_size.width(),
-+        zan::kZanCompactTopbarHeight);
++        width() - preferred_size.width(), btn_y, preferred_size.width(),
++        btn_h > 0 ? btn_h : zan::kZanCompactTopbarHeight);
 +    return;
 +  }
 +
@@ -1170,7 +640,7 @@ index 8bcc77c6b9a6e0926fa220831cd32773f010d0ae..02155f13e535c48cb9ca3144cd850fb4
  
    caption_button_container_->SetBounds(width() - preferred_size.width(),
                                         WindowTopY(), preferred_size.width(),
-@@ -746,6 +1761,9 @@ void BrowserFrameViewWin::LayoutCaptionButtons() {
+@@ -746,6 +1239,9 @@ void BrowserFrameViewWin::LayoutCaptionButtons() {
  
  void BrowserFrameViewWin::LayoutClientView() {
    client_view_bounds_ = GetLocalBounds();
@@ -1181,21 +651,25 @@ index 8bcc77c6b9a6e0926fa220831cd32773f010d0ae..02155f13e535c48cb9ca3144cd850fb4
    if (GetBrowserView()->IsWindowControlsOverlayEnabled() ||
        !GetBrowserView()->GetWebAppFrameToolbarPreferredSize().IsEmpty()) {
 diff --git a/chrome/browser/ui/views/frame/browser_frame_view_win.h b/chrome/browser/ui/views/frame/browser_frame_view_win.h
-index e731b2c4c161f1fae16606e07892bc7adf2771cc..df1128a43002470d2b41d3d221224a37cda947c8 100644
+index e731b2c4c161f1fae16606e07892bc7adf2771cc..4f9fa43c5f7dd9ef31ed95fd1c2569547bfe0273 100644
 --- a/chrome/browser/ui/views/frame/browser_frame_view_win.h
 +++ b/chrome/browser/ui/views/frame/browser_frame_view_win.h
-@@ -6,6 +6,10 @@
+@@ -6,6 +6,14 @@
  #define CHROME_BROWSER_UI_VIEWS_FRAME_BROWSER_FRAME_VIEW_WIN_H_
  
  #include <array>
 +#include <memory>
 +#include <optional>
 +#include "base/memory/weak_ptr.h"
-+#include "base/timer/timer.h"
++#include "chrome/browser/ui/zan/zan_compact_header_policy.h"
++
++namespace zan {
++class ZanCompactTopbarController;
++}  // namespace zan
  
  #include "base/memory/raw_ptr.h"
  #include "base/win/scoped_gdi_object.h"
-@@ -70,7 +74,10 @@ class BrowserFrameViewWin : public BrowserFrameView, public TabIconViewModel {
+@@ -70,7 +78,10 @@ class BrowserFrameViewWin : public BrowserFrameView, public TabIconViewModel {
    // the area above the top of the screen).
    int TitlebarMaximizedVisualHeight() const;
  
@@ -1206,7 +680,7 @@ index e731b2c4c161f1fae16606e07892bc7adf2771cc..df1128a43002470d2b41d3d221224a37
  
    // Returns the height of everything above the tabstrip's hit-test region,
    // including both the window border (i.e. FrameTopBorderThickness()) and any
-@@ -92,6 +99,8 @@ class BrowserFrameViewWin : public BrowserFrameView, public TabIconViewModel {
+@@ -92,6 +103,8 @@ class BrowserFrameViewWin : public BrowserFrameView, public TabIconViewModel {
    void PaintAsActiveChanged() override;
  
    // views::View:
@@ -1215,30 +689,30 @@ index e731b2c4c161f1fae16606e07892bc7adf2771cc..df1128a43002470d2b41d3d221224a37
    void OnPaint(gfx::Canvas* canvas) override;
    void Layout(PassKey) override;
  
-@@ -173,6 +182,22 @@ class BrowserFrameViewWin : public BrowserFrameView, public TabIconViewModel {
+@@ -173,6 +186,22 @@ class BrowserFrameViewWin : public BrowserFrameView, public TabIconViewModel {
    raw_ptr<TabIconView> window_icon_ = nullptr;
    raw_ptr<views::Label> window_title_ = nullptr;
  
-+  // ZAN_COMPACT_CONTROLS_WIN_H_V4
-+  class ZanCompactTopbarView;
-+  class ZanCompactHoverMonitor;
++  // ZAN_COMPACT_CONTROLS_WIN_H_V5
++  class ZanCompactCaptionHost;
++  class ZanCompactDelegate;
 +
 +  bool IsZanStaticControlsStripMode() const;
 +  bool IsZanCompactTopbarMode() const;
-+  void EnsureCaptionButtonsParent(bool in_compact_capsule);
++  void EnsureCaptionButtonsParent(bool in_compact_host);
 +  gfx::Rect GetZanCompactTopbarBounds() const;
-+  bool IsZanEmptyPage() const;
-+  void SetZanCompactTopbarRevealed(bool revealed, bool immediate = false);
-+  void UpdateZanCompactTopbarAppearance();
++  void ApplyZanCompactGeometry(const zan::CompactFrameGeometry& geom);
++  void TeardownZanCompactController();
 +
-+  raw_ptr<ZanCompactTopbarView> zan_compact_topbar_ = nullptr;
-+  std::unique_ptr<ZanCompactHoverMonitor> zan_compact_hover_monitor_;
-+  bool zan_compact_revealed_ = false;
++  raw_ptr<ZanCompactCaptionHost> zan_compact_topbar_ = nullptr;
++  std::unique_ptr<ZanCompactDelegate> zan_compact_delegate_;
++  std::unique_ptr<zan::ZanCompactTopbarController> zan_compact_controller_;
++  zan::CompactFrameGeometry zan_compact_geometry_;
 +
    // The container holding the caption buttons (minimize, maximize, close, etc.)
    raw_ptr<BrowserCaptionButtonContainer> caption_button_container_;
  
-@@ -185,6 +210,8 @@ class BrowserFrameViewWin : public BrowserFrameView, public TabIconViewModel {
+@@ -185,6 +214,8 @@ class BrowserFrameViewWin : public BrowserFrameView, public TabIconViewModel {
    static const int kThrobberIconCount = 24;
    static std::array<HICON, kThrobberIconCount> throbber_icons_;
    static void InitThrobberIcons();

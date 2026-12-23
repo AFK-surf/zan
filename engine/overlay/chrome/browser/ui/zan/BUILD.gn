@@ -110,7 +110,11 @@ source_set("zan_hooks") {
       "Cocoa.framework",
     ]
   } else if (is_win) {
-    sources += [ "zan_window_backdrop_win.cc" ]
+    public += [ "zan_compact_topbar_controller.h" ]
+    sources += [
+      "zan_compact_topbar_controller.cc",
+      "zan_window_backdrop_win.cc",
+    ]
     libs = [ "dwmapi.lib" ]
   } else {
     sources += [ "zan_window_backdrop_stub.cc" ]
@@ -137,7 +141,11 @@ source_set("zan_hooks") {
     "//url",
   ]
   if (is_win) {
-    deps += [ "//ui/aura" ]
+    deps += [
+      "//ui/aura",
+      "//ui/display",
+      "//ui/events",
+    ]
   }
 }
 
