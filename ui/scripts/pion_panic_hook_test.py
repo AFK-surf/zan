@@ -240,16 +240,27 @@ def _build_and_run(cc: str, mode: str, extra_flags: list[str], libs: list[str], 
     if not src.exists():
         src.write_text(PROBE_SRC, encoding="utf-8")
     ext = ".exe" if platform.system() == "Windows" else ""
+    obj = td / f"probe_{mode}.o"
     out = td / f"probe_{mode}{ext}"
-    cmd = [
+    compile_cmd = [
         cc, "-std=c11", "-Wall", "-Wextra", "-Werror",
         f"-I{ABI}", f"-I{BRIDGE.parent}",
-        *extra_flags, str(src), "-o", str(out), *libs,
+        *extra_flags, "-c", str(src), "-o", str(obj),
     ]
+    link_flags = [f for f in extra_flags if f.startswith("-fsanitize=") or f == "-fno-omit-frame-pointer"]
+    link_cmd = [cc, *link_flags, str(obj), "-o", str(out), *libs]
     try:
-        cas_check_call(cmd, str(out), work=str(td))
+        cas_check_call(compile_cmd, str(obj), work=str(td))
     except subprocess.CalledProcessError as exc:
         print(f"pion_panic_hook_test ({mode}): compile failed (rc={exc.returncode})", file=sys.stderr, flush=True)
+        return 1
+    link = run_capture(link_cmd, prefix=f"zan_panic_hook_link_{mode}_")
+    if link.returncode != 0:
+        print(
+            f"pion_panic_hook_test ({mode}): link failed (rc={link.returncode})\n{link.stdout}",
+            file=sys.stderr,
+            flush=True,
+        )
         return 1
 
     run = run_capture([str(out)], prefix=f"zan_panic_hook_{mode}_")
