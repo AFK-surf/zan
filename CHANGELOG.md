@@ -6,6 +6,25 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.5.20] - 2026-12-23
+
+### Added & Improved
+- **Drag Favorites anywhere (#1114)**: Sorts Favorites by dragging within the grid, moves them out to Pinned, folders, or Today, and drops them at either edge of the page for Split View or outside the window to open a new one; tabs dragged into the grid now land in the slot where they are released.
+- **Arc-style pinned tabs that keep their page and Profile (#1102)**: Pinned tabs show when they have navigated away and return with one click on **Back to Pinned URL**, add **Replace Pinned URL** and inline **Rename…**, reopen on their pinned page after unload or restart, and are saved with the Profile instead of the window.
+- **Open saved folder items in place & download ID guard (#1108)**: Opens a saved folder item as a pinned tab inside its own folder without duplicating the row, and prevents download commands from being mistaken for pinned rows with the same ID.
+- **Windows Compact Header floating controls capsule (#1110)**: Replaces the full-width sliding header bar with a lightweight floating capsule in the top corner holding a drag grip and window controls, leaving normal web pages unclipped and unshifted.
+- **Little Zan & Peek shared page host (#1099)**: Gives Little Zan and Peek one shared standalone host aligned with Chromium `TabFeatures`, enabling external app links, web-modal dialogs, zoom, downloads, password autofill, and find in page, and groups Little Zan with the main Zan icon on the Windows taskbar (`AFKSurf.Zan` AUMID).
+- **macOS system glass for pop-up menus (#1096)**: Restores behind-window system glass (`NSGlassEffectView`, with an `NSVisualEffectView` fallback before macOS 26) under sidebar row, Space, and folder menus that open in their own window.
+- **Space theme color wheel & canvas drag (#1098)**: Links the Space theme dots around a color wheel so they rotate and scale together, keeps them clear of the top and bottom buttons, and fixes first-frame jumps and snap-back while dragging.
+- **Background update checks while Zan stays open (#1107)**: Checks for updates periodically in the background during long-running sessions, with retry backoff on errors, so the sidebar restart button appears without a manual check.
+- **Steady sidebar favicons while reloading (#1101)**: Keeps cached favicons visible until the new icon arrives (stale-while-revalidate) instead of flashing a loading skeleton.
+- **Faster onboarding 3D rendering (#1112)**: Eliminates per-frame catch-up draw storms and optimizes the sunset cat and opening light shaders, cutting the macOS startup wave build from 78.6 ms to 12.0 ms.
+- **Windows Remote Host v2 rendering (#1111)**: Wires Invar wire v2 `SHADER|LAYER` capabilities and device reports into the Windows Remote Host, with fallback to v1 for older libraries (Remote Host stays off by default).
+- **Reproducible macOS builds & toolchain upgrades (#1103, #1113, #1105, #1106, #1109, #1096)**: Makes macOS UI builds, bundle archives, and `libzan_remote.dylib` reproducible, and upgrades Pion to `9ca6e447` and Invar to `d319ffc5`.
+
+### Engine
+- Rebuilt both `darwin-arm64` (`161.19 MiB`, `0.5.19 → 0.5.20` `.zdelta` `81.50 MiB`, `-49.4%`, built at `46c92454`) and `win32-x64` (`211.52 MiB`, `0.5.19 → 0.5.20` `.zdelta` `60.85 MiB`, `-71.2%`, built at `52f9c04e`) `0.5.20-m159.0.8154.113` hosts on Chromium Stable `159.0.8154.113` (`d5259508`) hosted on `https://engine.zan.bz`, paired with Pion `9ca6e447` and Invar `d319ffc5` (0 post-cut engine commits).
+
 ## [0.5.19] - 2026-12-22
 
 ### Added & Improved
