@@ -223,7 +223,7 @@ test "Library Spaces columns: a Space is put in a new place among the Profile in
   })
 }
 
-test "Library Spaces columns: trailing + appends inline placeholder without closing Library, hides + until saved/cancelled, and is hidden in private windows" {
+test "Library Spaces columns: trailing glass + appends inline placeholder without closing Library, hides + until saved/cancelled, and is hidden in private windows" {
   with_zan_test_globals(fn() {
     for dark in [false, true] {
       let calls : Array[String] = []
@@ -320,16 +320,19 @@ fn lib_card_drawn(t : ui::Tester, inner : (Double, Double, Double, Double)) -> O
   best
 }
 
-/// Whether `d` is drawn as the ground `want` alone, whole: a ground of its own, or glass's shape drawn as its ground
-/// (paint's Glass::ground: a popover's, its arrow with it), nothing under it frosted either way.
-fn lib_ground_alone(d : view::Drawn, want : Int64) -> Bool {
-  d.alpha > 0.99 && (match d.glass {
-    Some(g) => g.ground_only && g.solid == want
-    None => d.ground == want
-  })
+/// How many of `glass` (Tester::drawn_glass) are liquid (kind 6) and lie over the middle of `rect`: a control's own
+/// glass, or the card's round a menu or a picker.
+fn lib_liquid_over(glass : Array[(Double, Double, Double, Double, Int, Int)], rect : (Double, Double, Double, Double)) -> Int {
+  let (cx, cy) = (rect.0 + rect.2 / 2.0, rect.1 + rect.3 / 2.0)
+  let mut n = 0
+  for g in glass {
+    let (x, y, w, h, kind, _) = g
+    if kind == 6 && x <= cx && cx <= x + w && y <= cy && cy <= y + h { n += 1 }
+  }
+  n
 }
 
-test "Library Spaces columns: over the host's ground (a translucent window) nothing of it is glass: the + a flat plate, a column's menu and a new Space's icon picker their ground alone, made so anew as the ground changes hands; over the sidebar's own ground the cards keep their glass; on macOS and on Windows, light and dark" {
+test "Library Spaces columns: the + is Liquid Glass and a column's menu and a new Space's icon picker are glass cards, over the sidebar's own ground and over the host's (a translucent window) alike, kept as the ground changes hands; on macOS and on Windows, light and dark" {
   with_zan_test_globals(fn() {
     let mut id = 5830
     for c in [(false, false), (true, false), (false, true), (true, true)] {
@@ -348,56 +351,53 @@ test "Library Spaces columns: over the host's ground (a translucent window) noth
         }
         t.draw()
         lib_cols_open(t)
-        let want = sidebar_menu_ground_for(dark)
         debug_assert((lib_slabs(t, 1200.0) == 0) == translucent, "\{tag}: the ground under the Library is the host's only where the window is translucent (\{lib_slabs(t, 1200.0)})")
 
-        // The + after the last column: a flat plate on either ground, 36pt round, the selected tab's.
+        // The + after the last column: the Library's one glass at rest, a 36pt round of liquid glass on either ground.
         let add = t.get(view::Role::Button, label="New Space").rect
-        let mut plates = 0
+        let rest = t.drawn_glass()
+        debug_assert(rest.length() == 1 && lib_liquid_over(rest, add) == 1, "\{tag}: the + is the Library's one glass at rest, liquid (\{rest.length()}, \{lib_liquid_over(rest, add)})")
+        let mut lenses = 0
         for d in t.drawn() {
-          if d.w == ZAN_LIB_ADD_W && d.h == ZAN_LIB_ADD_W && d.radius == ZAN_LIB_ADD_W / 2.0 && d.x >= add.0 - 0.5 && d.x + d.w <= add.0 + add.2 + 0.5 {
-            debug_assert(d.glass is None, "\{tag}: nothing of the + is glass")
-            if (d.ground & 0xFFL) >= 0x40L && d.edge.0 > 0.0 { plates += 1 }
+          if d.w == ZAN_LIB_ADD_W && d.h == ZAN_LIB_ADD_W && d.x >= add.0 - 0.5 && d.x + d.w <= add.0 + add.2 + 0.5 {
+            if d.glass is Some(g) && g.liquid && !g.ground_only { lenses += 1 }
           }
         }
-        debug_assert(plates == 1 && t.drawn_glass().length() == 0, "\{tag}: the + one plate with a hairline (\{plates}), no glass in the Library at rest (\{t.drawn_glass().length()})")
+        debug_assert(lenses == 1, "\{tag}: the + is drawn as liquid glass, never as a ground of its own (\{lenses})")
 
-        // A column's menu.
+        // A column's menu: a glass card on either ground.
         t.click(view::Role::Button, label="More for Space Home")
         t.run_for(300.0)
         let menu = t.get(view::Role::Menu, label="Space").rect
-        let glass = t.drawn_glass().length()
-        debug_assert(glass == (if translucent { 0 } else { 1 }), "\{tag}: the menu's card is glass only over the sidebar's own ground (\{glass})")
-        if translucent {
-          debug_assert(lib_card_drawn(t, menu) is Some(d) && lib_ground_alone(d, want) && d.glass is None && d.edge.0 > 0.0, "\{tag}: the menu's card its ground alone, a hairline round it")
-        }
+        let open = t.drawn_glass()
+        debug_assert(open.length() == 2 && lib_liquid_over(open, menu) == 1, "\{tag}: the menu's card is liquid glass beside the + (\{open.length()}, \{lib_liquid_over(open, menu)})")
+        debug_assert(lib_card_drawn(t, menu) is Some(d) && d.glass is Some(g) && g.liquid && !g.ground_only, "\{tag}: the menu's card is glass, not its ground alone")
         t.assert_shadow_clip(sigma=2.5, include_viewport=true, label="library space menu " + tag)
         lg::assert_no_nested_glass(t, label="library space menu " + tag)
 
-        // The ground changing hands under the open menu (the window made translucent, or no longer): the card made
-        // anew for it, still open.
+        // The ground changing hands under the open menu (the window made translucent, or no longer): the card stays
+        // as it is, glass, still open.
         store.apply_snapshot(SidebarSnapshot::{ ..snap, window_translucent: !translucent })
         t.run_for(300.0)
-        let turned = t.drawn_glass().length()
-        debug_assert(t.query(view::Role::Menu, label="Space") is Some(_) && turned == (if translucent { 1 } else { 0 }), "\{tag}: the ground changed hands under the open menu, its card made anew for it (\{turned})")
+        let turned = t.drawn_glass()
+        debug_assert(t.query(view::Role::Menu, label="Space") is Some(_) && turned.length() == 2 && lib_liquid_over(turned, menu) == 1, "\{tag}: the ground changed hands under the open menu, its card glass still (\{turned.length()})")
         store.apply_snapshot(snap)
         t.run_for(300.0)
-        debug_assert(t.query(view::Role::Menu, label="Space") is Some(_) && t.drawn_glass().length() == glass, "\{tag}: and back (\{t.drawn_glass().length()})")
+        debug_assert(t.query(view::Role::Menu, label="Space") is Some(_) && t.drawn_glass().length() == 2, "\{tag}: and back (\{t.drawn_glass().length()})")
         t.key(ui::key_escape)
         t.run_for(300.0)
         debug_assert(t.query(view::Role::Menu, label="Space") is None, "\{tag}: Escape closes the menu")
 
-        // A new Space's icon picker, hung from its column's icon: the popover's shape, its arrow with it.
+        // A new Space's icon picker, hung from its column's icon: the popover's glass, its arrow with it.
         t.click(view::Role::Button, label="New Space")
         t.run_for(300.0)
+        let before = t.drawn_glass().length()
         t.click(view::Role::Button, label="New Space Icon")
         t.run_for(300.0)
         let picker = t.get(view::Role::Dialog, label="Space Icon").rect
-        let pg = t.drawn_glass().length()
-        debug_assert(pg == (if translucent { 0 } else { 1 }), "\{tag}: the picker's card is glass only over the sidebar's own ground (\{pg})")
-        if translucent {
-          debug_assert(lib_card_drawn(t, picker) is Some(d) && lib_ground_alone(d, want) && d.edge.0 > 0.0 && (d.glass is Some(g) && g.arrow_side() != 0), "\{tag}: the picker's card its ground alone in the popover's shape, its arrow kept")
-        }
+        let picked = t.drawn_glass()
+        debug_assert(picked.length() == before + 1 && lib_liquid_over(picked, picker) >= 1, "\{tag}: the picker's card is liquid glass (\{before} then \{picked.length()}, \{lib_liquid_over(picked, picker)})")
+        debug_assert(lib_card_drawn(t, picker) is Some(d) && (d.glass is Some(g) && g.liquid && !g.ground_only && g.arrow_side() != 0), "\{tag}: the picker's card is glass in the popover's shape, its arrow kept")
         t.assert_shadow_clip(sigma=2.5, include_viewport=true, label="library space picker " + tag)
         lg::assert_no_nested_glass(t, label="library space picker " + tag)
         t.dispose()

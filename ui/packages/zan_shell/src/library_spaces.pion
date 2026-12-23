@@ -1401,10 +1401,9 @@ fn zan_lib_space_placeholder_col(c : view::View, layer : view::View, store : Sid
   })
 }
 
-/// The `+` button after the last Space column: a flat round plate, the selected tab's (no glass: the Library stands on
-/// the sidebar's ground, the host's in a translucent window, with nothing of this surface's under the button to
-/// frost); appends an inline placeholder column.
-fn zan_lib_space_add_btn(parent : view::View, store : SidebarStore, model : shell_ui::ShellModel, menu : LibSpaceMenu) -> Unit {
+/// The `+` button after the last Space column: a Liquid Glass circle on the sidebar's ground, the host's too (a
+/// translucent window's, let through it); appends an inline placeholder column.
+fn zan_lib_space_add_btn(parent : view::View, store : SidebarStore, menu : LibSpaceMenu) -> Unit {
   let _ = parent.rigid().center()
   let _ = lg::liquid_icon_button_node(
     parent,
@@ -1417,8 +1416,6 @@ fn zan_lib_space_add_btn(parent : view::View, store : SidebarStore, model : shel
       zan_lib_space_create_open(store)
     },
     side=ZAN_LIB_ADD_W,
-    flat=true,
-    surface_by=fn() { shell_ui::shell_tab_selected(model) },
     ink_by=fn() { shell_ui::shell_frame_ink(lg::is_dark_in(parent)) },
   )
 }
@@ -1506,7 +1503,7 @@ pub fn build_zan_lib_space_cols(
         zan_lib_space_placeholder_col(ph, layer, store, model)
       })
       strip.show(fn() { !store.is_off_the_record.get() && !store.lib_space_create.open.get() }, at_once=true, fn(add : view::View) -> Unit {
-        zan_lib_space_add_btn(add, store, model, menu)
+        zan_lib_space_add_btn(add, store, menu)
       })
     }, slop=ui::touch_slop(), fill=true)
   })

@@ -291,7 +291,7 @@ test "Create a Space fits a narrow sidebar: the pickers stay inside it, their sh
   })
 }
 
-test "Create a Space: over the host's ground (a translucent window) its icon picker and its Profile menu are their ground alone, never glass with nothing under it to frost; over the sidebar's own ground they keep their glass" {
+test "Create a Space: its icon picker and its Profile menu are glass cards over the sidebar's own ground and over the host's (a translucent window) alike" {
   with_zan_test_globals(fn() {
     for translucent in [false, true] {
       for dark in [false, true] {
@@ -304,16 +304,13 @@ test "Create a Space: over the host's ground (a translucent window) its icon pic
         zan_open_create_space(store)
         t.run_for(300.0)
         debug_assert(t.drawn_glass().length() == 0, "\{tag}: no glass in the view itself (\{t.drawn_glass().length()})")
-        let want = sidebar_menu_ground_for(dark)
         for which in ["Space Icon", "Profile: Personal"] {
           t.click(view::Role::Button, label=which)
           t.run_for(300.0)
           let inner = t.get(if which == "Space Icon" { view::Role::Dialog } else { view::Role::Menu }, label=if which == "Space Icon" { "Space Icon" } else { "Profiles" }).rect
-          let glass = t.drawn_glass().length()
-          debug_assert(glass == (if translucent { 0 } else { 1 }), "\{tag}, \{which}: its card is glass only over the sidebar's own ground (\{glass})")
-          if translucent {
-            debug_assert(lib_card_drawn(t, inner) is Some(d) && lib_ground_alone(d, want) && d.edge.0 > 0.0, "\{tag}, \{which}: its card its ground alone, a hairline round it")
-          }
+          let glass = t.drawn_glass()
+          debug_assert(glass.length() == 1 && lib_liquid_over(glass, inner) == 1, "\{tag}, \{which}: its card is liquid glass on either ground (\{glass.length()}, \{lib_liquid_over(glass, inner)})")
+          debug_assert(lib_card_drawn(t, inner) is Some(d) && d.glass is Some(g) && g.liquid && !g.ground_only, "\{tag}, \{which}: its card is glass, not its ground alone")
           t.assert_shadow_clip(sigma=2.5, include_viewport=true, label="create-space-\{which}-\{tag}")
           lg::assert_no_nested_glass(t, label="create-space-\{which}-\{tag}")
           t.key(ui::key_escape)
