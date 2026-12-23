@@ -23,11 +23,15 @@ import {
   MAC_APP_ICON_NAME,
   MAC_APP_ICON_PATH,
   MAC_BLUETOOTH_USAGE_DESCRIPTION,
+  MAC_HELPER_ENTITLEMENTS_PATH,
+  MAC_HELPER_UTILITY_ENTITLEMENTS_PATH,
   PACKAGE_STAGES,
   assertMacGpuExports,
+  assertSignedMacHelperEntitlements,
   compileMacLauncher,
   installMacAppIcon,
   parseStageArgs,
+  resolveMacHelperEntitlements,
   setMacInfoPlistString,
 } from "./package-mac.mjs";
 import { CdpClient } from "../../engine/scripts/e2e-cdp-client.mjs";
@@ -2662,5 +2666,146 @@ test("package-mac.mjs GPU dylib export check matches build-mac-gpu.sh and enforc
   assert.throws(
     () => assertMacGpuExports("_zan_gpu_v1\n_zan_gpu_v2\n_zan_gpu_v3\n", "/tmp/libzan_invar_gpu.dylib"),
     /Invalid GPU library at \/tmp\/libzan_invar_gpu\.dylib:.*got \[_zan_gpu_v1, _zan_gpu_v2, _zan_gpu_v3\]/,
+  );
+});
+
+test("entitlements-mac-helper-utility.plist grants only disable-library-validation", () => {
+  assert.equal(MAC_HELPER_ENTITLEMENTS_PATH, path.join(scriptDir, "entitlements-mac.plist"));
+  assert.equal(
+    MAC_HELPER_UTILITY_ENTITLEMENTS_PATH,
+    path.join(scriptDir, "entitlements-mac-helper-utility.plist"),
+  );
+  assert.equal(fs.existsSync(MAC_HELPER_UTILITY_ENTITLEMENTS_PATH), true);
+
+  const rawXml = fs.readFileSync(MAC_HELPER_UTILITY_ENTITLEMENTS_PATH, "utf8");
+  const parsed = JSON.parse(
+    execFileSync(
+      "python3",
+      ["-c", 'import json, plistlib, sys; print(json.dumps(plistlib.load(open(sys.argv[1], "rb"))))', MAC_HELPER_UTILITY_ENTITLEMENTS_PATH],
+      { encoding: "utf8" },
+    ),
+  );
+  assert.deepEqual(parsed, { "com.apple.security.cs.disable-library-validation": true });
+  assert.ok(!rawXml.includes("com.apple.security.cs.allow-jit"));
+  assert.ok(!rawXml.includes("com.apple.security.cs.allow-unsigned-executable-memory"));
+  assert.ok(!/com\.apple\.security\.(device|personal-information)\./.test(rawXml));
+});
+
+test("resolveMacHelperEntitlements maps M159 helper bundles with least privilege and fails closed", () => {
+  for (const utilityApp of ["Chromium Helper.app", "Chromium Helper (Aperitif).app"]) {
+    assert.equal(resolveMacHelperEntitlements(utilityApp), MAC_HELPER_UTILITY_ENTITLEMENTS_PATH);
+  }
+  for (const jitApp of [
+    "Chromium Helper (Renderer).app",
+    "Chromium Helper (GPU).app",
+    "Chromium Helper (Aperitif Renderer).app",
+    "Chromium Helper (Aperitif GPU).app",
+  ]) {
+    assert.equal(resolveMacHelperEntitlements(jitApp), MAC_HELPER_ENTITLEMENTS_PATH);
+  }
+  for (const unprivileged of [
+    "Chromium Helper (Alerts).app",
+    "Chromium Helper (Aperitif Alerts).app",
+    "Chromium Helper (Plugin).app",
+    "Chromium Helper (Unknown).app",
+    "chrome_crashpad_handler",
+    "app_mode_loader",
+    "web_app_shortcut_copier",
+    "",
+    null,
+    undefined,
+  ]) {
+    assert.equal(resolveMacHelperEntitlements(unprivileged), "");
+  }
+});
+
+test("assertSignedMacHelperEntitlements enforces role-scoped entitlements for Utility, Renderer/GPU, and Alerts helpers", () => {
+  const jitXml = fs.readFileSync(MAC_HELPER_ENTITLEMENTS_PATH, "utf8");
+  const utilityXml = fs.readFileSync(MAC_HELPER_UTILITY_ENTITLEMENTS_PATH, "utf8");
+
+  for (const utilityApp of ["Chromium Helper.app", "Chromium Helper (Aperitif).app"]) {
+    assert.doesNotThrow(() => assertSignedMacHelperEntitlements(utilityApp, utilityXml));
+    assert.throws(
+      () => assertSignedMacHelperEntitlements(utilityApp, ""),
+      /missing required entitlement com\.apple\.security\.cs\.disable-library-validation/,
+    );
+    assert.throws(
+      () =>
+        assertSignedMacHelperEntitlements(
+          utilityApp,
+          "<dict><key>com.apple.security.cs.disable-library-validation</key><true/><key>com.apple.security.cs.allow-jit</key><true/></dict>",
+        ),
+      /forbidden entitlement com\.apple\.security\.cs\.allow-jit/,
+    );
+    assert.throws(
+      () =>
+        assertSignedMacHelperEntitlements(
+          utilityApp,
+          "<dict><key>com.apple.security.cs.disable-library-validation</key><true/><key>com.apple.security.cs.allow-unsigned-executable-memory</key><true/></dict>",
+        ),
+      /forbidden entitlement com\.apple\.security\.cs\.allow-unsigned-executable-memory/,
+    );
+  }
+
+  for (const jitApp of [
+    "Chromium Helper (Renderer).app",
+    "Chromium Helper (GPU).app",
+    "Chromium Helper (Aperitif Renderer).app",
+    "Chromium Helper (Aperitif GPU).app",
+  ]) {
+    assert.doesNotThrow(() => assertSignedMacHelperEntitlements(jitApp, jitXml));
+    assert.throws(
+      () => assertSignedMacHelperEntitlements(jitApp, utilityXml),
+      /missing required entitlement com\.apple\.security\.cs\.allow-jit/,
+    );
+    assert.throws(
+      () =>
+        assertSignedMacHelperEntitlements(
+          jitApp,
+          "<dict><key>com.apple.security.cs.allow-jit</key><true/></dict>",
+        ),
+      /missing required entitlement com\.apple\.security\.cs\.disable-library-validation/,
+    );
+  }
+
+  for (const noEntApp of [
+    "Chromium Helper (Alerts).app",
+    "Chromium Helper (Aperitif Alerts).app",
+    "Chromium Helper (Unknown).app",
+  ]) {
+    assert.doesNotThrow(() => assertSignedMacHelperEntitlements(noEntApp, ""));
+    assert.doesNotThrow(() => assertSignedMacHelperEntitlements(noEntApp, "   \n"));
+    assert.throws(() => assertSignedMacHelperEntitlements(noEntApp, utilityXml), /Unexpected entitlements/);
+  }
+
+  assert.throws(() => assertSignedMacHelperEntitlements("chrome_crashpad_handler", ""), /Expected macOS helper \.app name/);
+});
+
+test("package-mac.mjs wires resolveMacHelperEntitlements into Helpers signing and post-sign verification", () => {
+  const pkgMac = fs.readFileSync(path.join(scriptDir, "package-mac.mjs"), "utf8");
+  const helpersStart = pkgMac.indexOf('const helpersDir = path.join(versionDir, "Helpers");');
+  const xpcStart = pkgMac.indexOf('const xpcDir = path.join(versionDir, "XPCServices");');
+  assert.ok(helpersStart > 0 && xpcStart > helpersStart, "missing Helpers signing block in package-mac.mjs");
+  const helpersBlock = pkgMac.slice(helpersStart, xpcStart);
+  assert.ok(
+    helpersBlock.includes("codesignTarget(full, { entitlements: resolveMacHelperEntitlements(entry) });"),
+    "Helpers signing loop must pass resolveMacHelperEntitlements(entry) to codesignTarget",
+  );
+  assert.ok(
+    helpersBlock.includes("codesignTarget(full, { withJitEntitlements: false });"),
+    "Standalone helper executables must remain without entitlements",
+  );
+
+  const verifyStart = pkgMac.indexOf("if (signedHelpersDir && fs.existsSync(signedHelpersDir))");
+  const verifyEnd = pkgMac.indexOf('console.log("Verified Zan.app signature (--deep --strict).");');
+  assert.ok(verifyStart > 0 && verifyEnd > verifyStart, "missing signedHelpersDir verification block in package-mac.mjs");
+  const verifyBlock = pkgMac.slice(verifyStart, verifyEnd);
+  assert.ok(
+    verifyBlock.includes("assertSignedMacHelperEntitlements(entry, ent)"),
+    "Developer ID verification must call assertSignedMacHelperEntitlements(",
+  );
+  assert.ok(
+    verifyBlock.includes("checkedUtilityHelpers < 1"),
+    "Developer ID verification must require at least one utility helper .app",
   );
 });

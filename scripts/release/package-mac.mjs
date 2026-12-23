@@ -49,6 +49,62 @@ export const MAC_APP_ICON_PATH = path.join(scriptDir, "zan.icns");
 export const MAC_APP_ICON_ASSETS_PATH = path.join(scriptDir, "Assets.car");
 export const MAC_APP_ICON_BUNDLE_PATH = path.join(scriptDir, "Zan.icon");
 export const MAC_APP_ICON_NAME = "Zan";
+export const MAC_HELPER_ENTITLEMENTS_PATH = path.join(scriptDir, "entitlements-mac.plist");
+export const MAC_HELPER_UTILITY_ENTITLEMENTS_PATH = path.join(scriptDir, "entitlements-mac-helper-utility.plist");
+
+const MAC_UTILITY_HELPER_APP_RE = /^.+ Helper(?: \(Aperitif\))?\.app$/;
+
+// Utility helpers host third-party dynamically loaded CDM modules signed by a different Apple Team ID
+// under Hardened Runtime, so they receive only disable-library-validation (never JIT or TCC).
+export function resolveMacHelperEntitlements(
+  entryName,
+  {
+    jitEntitlementsPath = MAC_HELPER_ENTITLEMENTS_PATH,
+    utilityEntitlementsPath = MAC_HELPER_UTILITY_ENTITLEMENTS_PATH,
+  } = {},
+) {
+  if (typeof entryName !== "string" || !entryName.endsWith(".app")) return "";
+  if (entryName.includes("Renderer") || entryName.includes("GPU")) return jitEntitlementsPath;
+  if (MAC_UTILITY_HELPER_APP_RE.test(entryName)) return utilityEntitlementsPath;
+  return "";
+}
+
+export function assertSignedMacHelperEntitlements(entryName, entXml) {
+  if (typeof entryName !== "string" || !entryName.endsWith(".app")) {
+    throw new Error(`Expected macOS helper .app name, got ${JSON.stringify(entryName)}`);
+  }
+  const xml = String(entXml ?? "");
+  if (entryName.includes("Renderer") || entryName.includes("GPU")) {
+    for (const reqKey of [
+      "com.apple.security.cs.allow-jit",
+      "com.apple.security.cs.disable-library-validation",
+    ]) {
+      if (!xml.includes(reqKey)) {
+        throw new Error(`Signed ${entryName} is missing required entitlement ${reqKey}`);
+      }
+    }
+    return;
+  }
+  if (MAC_UTILITY_HELPER_APP_RE.test(entryName)) {
+    if (!xml.includes("com.apple.security.cs.disable-library-validation")) {
+      throw new Error(
+        `Signed ${entryName} is missing required entitlement com.apple.security.cs.disable-library-validation`,
+      );
+    }
+    for (const forbiddenKey of [
+      "com.apple.security.cs.allow-jit",
+      "com.apple.security.cs.allow-unsigned-executable-memory",
+    ]) {
+      if (xml.includes(forbiddenKey)) {
+        throw new Error(`Signed ${entryName} has forbidden entitlement ${forbiddenKey}`);
+      }
+    }
+    return;
+  }
+  if (xml.trim()) {
+    throw new Error(`Unexpected entitlements on ${entryName}`);
+  }
+}
 
 export const MAC_BLUETOOTH_USAGE_DESCRIPTION =
   "Zan uses Bluetooth to connect to passkeys and security keys on nearby devices.";
@@ -304,7 +360,7 @@ try {
   process.exit(1);
 }
 const isDeveloperId = signIdentity !== "-";
-const helperEntitlementsPath = path.join(scriptDir, "entitlements-mac.plist");
+const helperEntitlementsPath = MAC_HELPER_ENTITLEMENTS_PATH;
 const browserEntitlementsPath = path.join(scriptDir, "entitlements-mac-browser.plist");
 const launcherEntitlementsPath = path.join(scriptDir, "entitlements-mac-launcher.plist");
 
@@ -642,6 +698,7 @@ const resolvedEngineVersion = resolveHostEngineVersion(hostAppSrc, "darwin", {
     .readdirSync(fwContainer)
     .map((n) => path.join(fwContainer, n))
     .find((p) => p.endsWith(".framework"));
+  let signedHelpersDir = "";
 
   if (fwBundle) {
     const versionDir = fs.existsSync(path.join(fwBundle, "Versions", manifest.chromiumVersion))
@@ -661,12 +718,12 @@ const resolvedEngineVersion = resolveHostEngineVersion(hostAppSrc, "darwin", {
 
     const helpersDir = path.join(versionDir, "Helpers");
     if (fs.existsSync(helpersDir)) {
+      signedHelpersDir = helpersDir;
       for (const entry of fs.readdirSync(helpersDir)) {
         const full = path.join(helpersDir, entry);
         const st = fs.lstatSync(full);
-        const needsJit = entry.includes("Renderer") || entry.includes("GPU");
         if (st.isDirectory() && entry.endsWith(".app")) {
-          codesignTarget(full, { withJitEntitlements: needsJit });
+          codesignTarget(full, { entitlements: resolveMacHelperEntitlements(entry) });
         } else if (st.isFile() && (st.mode & 0o111) !== 0) {
           codesignTarget(full, { withJitEntitlements: false });
         }
@@ -781,6 +838,27 @@ const resolvedEngineVersion = resolveHostEngineVersion(hostAppSrc, "darwin", {
       if (!appTeam || team(file) !== appTeam) throw new Error(`Signing team mismatch: ${file}`);
       const ent = execFileSync("codesign", ["-d", "--entitlements", "-", "--xml", file], { encoding: "utf8" });
       if (ent.trim()) throw new Error(`Unexpected entitlements: ${file}`);
+    }
+    if (signedHelpersDir && fs.existsSync(signedHelpersDir)) {
+      let checkedUtilityHelpers = 0;
+      for (const entry of fs.readdirSync(signedHelpersDir)) {
+        const helperFull = path.join(signedHelpersDir, entry);
+        if (!entry.endsWith(".app") || !fs.lstatSync(helperFull).isDirectory()) continue;
+        if (!appTeam || team(helperFull) !== appTeam) {
+          throw new Error(`Signing team mismatch: ${helperFull}`);
+        }
+        const ent = execFileSync("codesign", ["-d", "--entitlements", "-", "--xml", helperFull], {
+          encoding: "utf8",
+          stdio: ["ignore", "pipe", "pipe"],
+        });
+        assertSignedMacHelperEntitlements(entry, ent);
+        if (resolveMacHelperEntitlements(entry) === MAC_HELPER_UTILITY_ENTITLEMENTS_PATH) {
+          checkedUtilityHelpers += 1;
+        }
+      }
+      if (checkedUtilityHelpers < 1) {
+        throw new Error(`Expected at least one utility helper .app in ${signedHelpersDir}`);
+      }
     }
   }
   console.log("Verified Zan.app signature (--deep --strict).");
