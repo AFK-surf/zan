@@ -347,6 +347,7 @@ def _run_lane_a(
         # Split compile (-c) from link so cpp_host_harness.cas_build caches the TU instead of bypassing on .o inputs.
         cxx = base_env.get("CXX") or cc
         remote_test_obj_rel = os.path.join("ui", "out", "remote_win_gpu_test.o")
+        remote_test_obj_abs = os.path.join(work_root, remote_test_obj_rel)
         remote_test_compile_cmd = [
             cxx,
             "-std=c++20",
@@ -363,13 +364,13 @@ def _run_lane_a(
             "-c",
             "ui/scripts/remote_win_gpu_test.cpp",
             "-o",
-            remote_test_obj_rel,
+            remote_test_obj_abs,
         ]
         if base_env.get(CAS_DIR_ENV) and os.environ.get(CAS_DIR_ENV) == base_env.get(CAS_DIR_ENV):
             rt_started = time.monotonic()
             rc, out, kind = cas_build(
                 remote_test_compile_cmd,
-                os.path.join(work_root, remote_test_obj_rel),
+                remote_test_obj_abs,
                 work=cwd,
                 run=lambda cmd: _run_step(cmd, env=clean_env, cwd=cwd),
             )

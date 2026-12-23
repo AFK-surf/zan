@@ -734,6 +734,7 @@ printf '%s\\n' "$*" >> "$CXX_CALLS"
     fs.mkdirSync(path.join(tmpRepo, "ui/scripts"), { recursive: true });
     fs.mkdirSync(path.join(tmpRepo, "engine/scripts"), { recursive: true });
     fs.copyFileSync(path.join(rootDir, "ui/scripts/check-pr-budget.sh"), path.join(tmpRepo, "ui/scripts/check-pr-budget.sh"));
+    fs.copyFileSync(path.join(rootDir, "ui/scripts/check_drm_boundary.py"), path.join(tmpRepo, "ui/scripts/check_drm_boundary.py"));
     fs.copyFileSync(path.join(rootDir, "ui/scripts/check_win_sdk_headers.py"), path.join(tmpRepo, "ui/scripts/check_win_sdk_headers.py"));
     fs.copyFileSync(path.join(rootDir, "ui/scripts/check_retired_name.py"), path.join(tmpRepo, "ui/scripts/check_retired_name.py"));
     fs.copyFileSync(path.join(rootDir, "ui/scripts/check_contrast_workarounds.py"), path.join(tmpRepo, "ui/scripts/check_contrast_workarounds.py"));
@@ -1914,6 +1915,7 @@ test("pr-redlines.yml wires ZAN_ENGINE_FREEZE and check-pr-budget.sh enforces EN
     fs.mkdirSync(path.join(tmpRepo, "engine/scripts"), { recursive: true });
     for (const rel of [
       "ui/scripts/check-pr-budget.sh",
+      "ui/scripts/check_drm_boundary.py",
       "ui/scripts/check_win_sdk_headers.py",
       "ui/scripts/check_retired_name.py",
       "ui/scripts/check_contrast_workarounds.py",

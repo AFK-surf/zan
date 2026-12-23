@@ -559,14 +559,17 @@ class NativeCI(unittest.TestCase):
             "-o", remote_ops_obj_rel,
         ])
         remote_test_obj_rel = os.path.join("ui", "out", "remote_win_gpu_test.o")
+        remote_test_obj_abs = os.path.join(str(self.root), remote_test_obj_rel)
         self.assertEqual(cmds[14], [
             "mock-clang", "-std=c++20", "-O2", "-Wall", "-Wextra", "-Werror",
             "-Iengine/overlay/gpu/ipc/service/zan", "-Iengine/overlay/chrome/browser/ui/zan",
             "-Iui/native", "-Iui/deps/invar/packages/host/wire",
             "-Iui/deps/invar/packages/host/remote", "-Iui/deps/invar/packages/host_remote/native",
             "-c", "ui/scripts/remote_win_gpu_test.cpp",
-            "-o", remote_test_obj_rel,
+            "-o", remote_test_obj_abs,
         ])
+        import cpp_host_harness
+        self.assertTrue(cpp_host_harness._Build(cmds[14], remote_test_obj_abs, str(self.root)).eligible())
         self.assertEqual(cmds[15], [
             "mock-clang", remote_test_obj_rel, iv_wire_obj_rel, remote_ops_obj_rel,
             "-ld3d11", "-ldxgi", "-lole32",
