@@ -927,11 +927,14 @@ fn build_essential_menu_rows(
       fn() { "Open Tab" },
       fn() { shell_ui::ICON_EXTERNAL },
       fn() {
+        let raw_id = signals::untracked(target_id_by)
         let u = signals::untracked(get_url)
         close()
-        if u != "" {
-          (store.invoke)("createTab", json_obj_str("url", u))
+        let fid = match zan_parse_folder_item_id(raw_id) {
+          Some((f, _)) => f
+          None => ""
         }
+        zan_invoke_open_folder_item(store, fid, u, "")
       },
     )
     im.show(fn() { sidebar_url_is_copyable(get_url()) }, at_once=true, fn(cp_w : view::View) -> Unit {

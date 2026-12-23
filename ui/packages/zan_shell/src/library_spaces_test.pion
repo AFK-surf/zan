@@ -388,7 +388,7 @@ test "Library Spaces columns: real Space ground (gradient+grain), interactive fo
     calls2.clear()
     t2.click(view::Role::Button, label="Saved Ref")
     t2.run_for(200.0)
-    debug_assert(!store2.library_open.get() && calls2.contains("createTab:{\"url\":\"https://ref.example.com/\"}"), "saved folder link opens URL: " + calls2.join(","))
+    debug_assert(!store2.library_open.get() && calls2.contains("createTab:{\"url\":\"https://ref.example.com/\",\"pinned\":true,\"folderId\":\"f-proj\",\"spaceId\":\"sp-a\"}"), "saved folder link opens in-place pinned tab: " + calls2.join(","))
     lib_cols_open(t2)
     calls2.clear()
     t2.click(view::Role::Button, label="New Tab in Work")
@@ -496,6 +496,45 @@ test "Library Spaces columns: tab drag-and-drop supports intra-Space reorder, dr
     t.drag(dx + dw * 0.5, dy + dh * 0.5, rx + rw * 0.5, ry + rh * 0.5, steps=10)
     t.run_for(200.0)
     debug_assert(calls.length() == 0, "dragging onto another Profile's Space does nothing: " + calls.join(","))
+    t.dispose()
+  })
+}
+
+test "Library Spaces columns: cross-Space fitem opens in place with target folderId/spaceId and dedups by pinnedUrl" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let store = SidebarStore::new(5829, fn(m : String, p : String) { if m != "setFrameColor" { calls.push(m + ":" + p) } }, fn(_, _, _, _) { () })
+    let snap = parse_snapshot_json(
+      "{\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-a\",\"activeTabId\":12," +
+      "\"spaces\":[" +
+        "{\"id\":\"sp-a\",\"name\":\"Home\",\"profileId\":\"Default\"}," +
+        "{\"id\":\"sp-b\",\"name\":\"Work\",\"profileId\":\"Default\"}" +
+      "]," +
+      "\"folders\":[" +
+        "{\"id\":\"f-proj\",\"name\":\"Projects\",\"spaceId\":\"sp-a\",\"collapsed\":false,\"items\":[{\"id\":\"fi-1\",\"title\":\"Saved Ref\",\"url\":\"https://ref.example.com/\"}]}," +
+        "{\"id\":\"f-design\",\"name\":\"Design\",\"spaceId\":\"sp-b\",\"collapsed\":false,\"items\":[{\"id\":\"fi-2\",\"title\":\"Work Spec\",\"url\":\"https://work.example.com/spec\"}]}" +
+      "]," +
+      "\"tabs\":[" +
+        "{\"id\":10,\"title\":\"Ref Subpage\",\"url\":\"https://ref.example.com/sub\",\"pinnedUrl\":\"https://ref.example.com/\",\"pinned\":true,\"spaceId\":\"sp-a\",\"folderId\":\"f-proj\"}," +
+        "{\"id\":12,\"title\":\"Alpha\",\"url\":\"https://alpha.example.com/\",\"pinned\":false,\"spaceId\":\"sp-a\"}" +
+      "]}"
+    )
+    store.apply_snapshot(snap)
+    let t = lib_tester(store, 960.0)
+    t.draw()
+    lib_cols_open(t)
+    let home = t.get(view::Role::Group, label="Space Home Column")
+    let work = t.get(view::Role::Group, label="Space Work Column")
+    // 1. In Home column, live tab navigated away from pinnedUrl deduplicates Saved Ref.
+    debug_assert(t.query(view::Role::Button, label="Ref Subpage", within=home) is Some(_), "navigated live folder tab shown in Library")
+    debug_assert(t.query(view::Role::Button, label="Saved Ref", within=home) is None, "Library deduplicates saved folder item by pinnedUrl")
+    // 2. Clicking Work Spec in non-active Space Work switches Space and opens pinned in f-design / sp-b.
+    calls.clear()
+    t.click(view::Role::Button, label="Work Spec", within=work)
+    t.run_for(200.0)
+    debug_assert(!store.library_open.get(), "clicking cross-Space fitem closes Library")
+    debug_assert(calls.contains("showProfileInWindow:" + json_obj_space_switch("Default", "sp-b")), "cross-Space fitem switches Space: " + calls.join(","))
+    debug_assert(calls.contains("createTab:{\"url\":\"https://work.example.com/spec\",\"pinned\":true,\"folderId\":\"f-design\",\"spaceId\":\"sp-b\"}"), "cross-Space fitem dispatches in-place pinned createTab: " + calls.join(","))
     t.dispose()
   })
 }

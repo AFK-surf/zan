@@ -468,9 +468,15 @@ fn zan_lib_activate_tab(store : SidebarStore, sid : String, t : shell_ui::ShellT
     if sid != "" && store.active_space_id.untracked() != sid {
       handle_sidebar_intent(store, shell_ui::ShellIntent::SelectSpace(sid))
     }
-    if t.url != "" {
-      (store.invoke)("createTab", json_obj_str("url", t.url))
+    let fid = if t.folder_id != "" {
+      t.folder_id
+    } else {
+      match zan_parse_folder_item_id(t.id) {
+        Some((f, _)) => f
+        None => ""
+      }
     }
+    zan_invoke_open_folder_item(store, fid, t.url, sid)
   } else {
     match zan_parse_int_opt(t.id) {
       Some(tid) => (store.invoke)("activateTab", json_obj_int("id", tid))

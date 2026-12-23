@@ -5,18 +5,22 @@ from chromium_test_stubs import STD_INCLUDES
 
 SIDEBAR = ZAN_DIR / "zan_invar_sidebar.cc"
 source = SIDEBAR.read_text()
-dispatch = extract_slice(source, '  if (method == "createTab") {', '    Reply(')
+dispatch = extract_slice(source, '  if (method == "createTab") {', '    if (self) {')
 program = r"""
 #include <cassert>
+#include <cstdint>
+#include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 struct GURL {
-  std::string spec;
+  std::string s;
   GURL() = default;
-  GURL(std::string s) : spec(std::move(s)) {}
-  bool is_valid() const { return !spec.empty(); }
-  bool empty() const { return spec.empty(); }
-  bool operator==(const char* rhs) const { return spec == rhs; }
+  GURL(std::string v) : s(std::move(v)) {}
+  const std::string& spec() const { return s; }
+  bool is_valid() const { return !s.empty(); }
+  bool empty() const { return s.empty(); }
+  bool operator==(const char* rhs) const { return s == rhs; }
 };
 struct Strip {
   int pinned;
@@ -29,7 +33,29 @@ struct Browser {
 };
 struct Params {
   std::string value;
-  const std::string* FindString(const char*) { return &value; }
+  const std::string* FindString(const char* key) {
+    return std::string_view(key) == "url" ? &value : nullptr;
+  }
+  std::optional<bool> FindBool(const char*) { return std::nullopt; }
+};
+enum class OpenPinnedResult { kOpened, kFailed, kDetached };
+OpenPinnedResult OpenPinnedTabInPlace(Browser*, Strip*, const std::string&, const Params&) {
+  return OpenPinnedResult::kOpened;
+}
+struct BaseValue { BaseValue(const char*) {} BaseValue(bool) {} };
+namespace base { using Value = BaseValue; }
+int reply_surface_id = 0;
+uint64_t req_id = 0;
+struct SelfStub {
+  void Reply(int, uint64_t, bool, base::Value) {}
+};
+struct WeakSelf {
+  SelfStub stub;
+  explicit operator bool() const { return true; }
+  SelfStub* operator->() { return &stub; }
+};
+struct WeakFactory2 {
+  WeakSelf GetWeakPtr() { return {}; }
 };
 struct Navigation { GURL url; };
 Navigation ResolveNavUrl(int, const std::string& value) { return {GURL(value)}; }
@@ -50,6 +76,7 @@ void ExecuteCommand(Browser* window, int) { AddTabAt(window, {}, -1, true); }
 struct ScopedBypassShortcutIntercept { ScopedBypassShortcutIntercept() {} };
 constexpr int IDC_NEW_TAB = 1;
 void Invoke(Browser* active_browser, Params params) {
+  WeakFactory2 weak_factory_;
   auto* model = active_browser->GetTabStripModel();
   (void)model;
   std::string method = "createTab";

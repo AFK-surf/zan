@@ -429,7 +429,7 @@ test "Stage 3A parity: folders, favorites star/remove, mute, archive drawer rest
 
     // Folder toggle & folder item open
     t.tap_text("Paper PDF")
-    debug_assert(calls.contains("createTab:{\"url\":\"https://paper.example.com\"}"), "folder item opens tab")
+    debug_assert(calls.contains("createTab:{\"url\":\"https://paper.example.com\",\"pinned\":true,\"folderId\":\"fld-1\",\"spaceId\":\"sp-work\"}"), "folder item opens in-place pinned tab")
     t.tap_text("Research")
     debug_assert(
       calls.contains("toggleFolderCollapsed:{\"id\":\"fld-1\",\"collapsed\":true}"),
@@ -4402,7 +4402,7 @@ test "Zen sidebar right-click context menu (Tab, Favorite, Folder item) passes A
     t.draw()
     debug_assert(store.context_menu_kind.get() == "fitem", "saved folder bookmark opens fitem context menu")
     t.act(view::Role::Button, view::Action::Activate, label="Open Tab")
-    debug_assert(calls.contains("createTab:{\"url\":\"https://docs.example.com/guide\"}"), "fitem Open Tab dispatches createTab: " + calls.join(","))
+    debug_assert(calls.contains("createTab:{\"url\":\"https://docs.example.com/guide\",\"pinned\":true,\"folderId\":\"fld-1\",\"spaceId\":\"sp-a\"}"), "fitem Open Tab dispatches in-place pinned createTab: " + calls.join(","))
 
     // 6. Zombie guards & short 240x320 viewport clamp:
     t.resize(240.0, 320.0)
@@ -6918,7 +6918,7 @@ test "Sidebar Pinned & Folder virtualization: 80 folders + 80 folder tabs + 80 p
     pfx_calls.clear()
     t_pfx.click(view::Role::Button, label="SecondSaved")
     t_pfx.draw()
-    debug_assert(pfx_calls.contains("createTab:{\"url\":\"https://second.example/\"}"), "clicking SecondSaved opens second.example/: " + pfx_calls.join(","))
+    debug_assert(pfx_calls.contains("createTab:{\"url\":\"https://second.example/\",\"pinned\":true,\"folderId\":\"a:b\",\"spaceId\":\"sp-a\"}"), "clicking SecondSaved opens second.example/ in place: " + pfx_calls.join(","))
     t_pfx.dispose()
   })
 }
@@ -8357,6 +8357,98 @@ test "sidebar footer surfaces persisted update failure message while staying cle
     debug_assert(!perm_words.contains("…"), "permission notice must not truncate within 3 lines at 240pt: " + perm_words)
     debug_assert(t.contrast_faults().length() == 0, "permission notice has zero contrast faults")
 
+    t.dispose()
+  })
+}
+
+test "Saved folder item opens in place as pinned tab and dedups after navigating away from pinnedUrl" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let store = SidebarStore::new(409, fn(m, p) { calls.push("\{m}:\{p}") }, fn(_, _, _, _) { () })
+    let snap_unopened = parse_snapshot_json(
+      "{\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-a\",\"activeTabId\":1," +
+      "\"spaces\":[{\"id\":\"sp-a\",\"name\":\"Personal\",\"profileId\":\"Default\"}]," +
+      "\"folders\":[{\"id\":\"fld-1\",\"name\":\"Docs\",\"spaceId\":\"sp-a\",\"collapsed\":false,\"items\":[{\"id\":\"ci-1\",\"title\":\"Saved Guide\",\"url\":\"https://docs.example.com/guide\"}]}]," +
+      "\"tabs\":[{\"id\":1,\"title\":\"Home\",\"url\":\"https://home.example.com\",\"spaceId\":\"sp-a\"}]}"
+    )
+    store.apply_snapshot(snap_unopened)
+    let t = ui::Tester::tree(
+      fn(root : view::View) -> Unit { build_sidebar_view(root, store) },
+      w=240.0,
+      h=640.0,
+      theme=lg::ui_theme,
+    )
+    t.draw()
+
+    // 1. Left-click on unloaded fitem sends createTab with pinned:true, folderId, spaceId.
+    calls.clear()
+    t.click(view::Role::Button, label="Saved Guide")
+    t.draw()
+    let expected = "createTab:{\"url\":\"https://docs.example.com/guide\",\"pinned\":true,\"folderId\":\"fld-1\",\"spaceId\":\"sp-a\"}"
+    debug_assert(calls.contains(expected), "left-clicking fitem dispatches in-place pinned createTab: " + calls.join(","))
+
+    // 2. Once opened in folder and navigated away from pinnedUrl, fitem row is NOT duplicated.
+    let snap_navigated = parse_snapshot_json(
+      "{\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-a\",\"activeTabId\":2," +
+      "\"spaces\":[{\"id\":\"sp-a\",\"name\":\"Personal\",\"profileId\":\"Default\"}]," +
+      "\"folders\":[{\"id\":\"fld-1\",\"name\":\"Docs\",\"spaceId\":\"sp-a\",\"collapsed\":false,\"items\":[{\"id\":\"ci-1\",\"title\":\"Saved Guide\",\"url\":\"https://docs.example.com/guide\"}]}]," +
+      "\"tabs\":[{\"id\":1,\"title\":\"Home\",\"url\":\"https://home.example.com\",\"spaceId\":\"sp-a\"}," +
+      "{\"id\":2,\"title\":\"Deep Page\",\"url\":\"https://docs.example.com/guide/subpage\",\"pinnedUrl\":\"https://docs.example.com/guide\",\"pinned\":true,\"spaceId\":\"sp-a\",\"folderId\":\"fld-1\"}]}"
+    )
+    store.apply_snapshot(snap_navigated)
+    t.draw()
+    debug_assert(t.query(view::Role::Button, label="Deep Page") is Some(_), "live navigated folder tab is visible")
+    debug_assert(t.query(view::Role::Button, label="Saved Guide") is None, "saved fitem is deduplicated by pinnedUrl after navigating away")
+    let model = zan_store_to_shell_model(
+      store,
+      fn() { false },
+      fn() { shell_ui::ExclusiveState::empty() },
+      store.url_field,
+      fn() { proto::OmniSuggestState::empty() },
+    )
+    let ftabs = (model.folder_tabs)("fld-1")
+    debug_assert(ftabs.length() == 1 && ftabs[0].id == "2", "folder_tabs_fn deduplicates navigated fitem by pinned_url")
+    let all_tabs = (model.tabs)()
+    let mut fitem_count = 0
+    for item in all_tabs {
+      if item.id.starts_with("fitem:") {
+        fitem_count = fitem_count + 1
+      }
+    }
+    debug_assert(fitem_count == 0, "tabs_fn deduplicates navigated fitem by pinned_url")
+
+    // 3. Trailing-slash-less root URL ("https://h.test") deduplicates against pinnedUrl "https://h.test/"
+    //    after navigating to /sub across all 3 paths (zan_space_page, folder_tabs_fn, tabs_fn),
+    //    while distinct non-root paths ("/docs" vs "/docs/") are NOT merged.
+    debug_assert(zan_norm_url_for_dedup("https://H.Test") == "https://h.test/", "root URL adds trailing slash and lowercases host")
+    debug_assert(zan_norm_url_for_dedup("https://h.test/docs") != zan_norm_url_for_dedup("https://h.test/docs/"), "non-root /docs vs /docs/ stay distinct")
+    let snap_norm = parse_snapshot_json(
+      "{\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-a\",\"activeTabId\":3," +
+      "\"spaces\":[{\"id\":\"sp-a\",\"name\":\"Personal\",\"profileId\":\"Default\"}]," +
+      "\"folders\":[{\"id\":\"fld-1\",\"name\":\"Docs\",\"spaceId\":\"sp-a\",\"collapsed\":false,\"items\":[" +
+        "{\"id\":\"ci-root\",\"title\":\"Root Site\",\"url\":\"https://h.test\"}," +
+        "{\"id\":\"ci-docs-slash\",\"title\":\"Docs Slash\",\"url\":\"https://h.test/docs/\"}" +
+      "]}]," +
+      "\"tabs\":[" +
+        "{\"id\":3,\"title\":\"Root Sub\",\"url\":\"https://h.test/sub\",\"pinnedUrl\":\"https://h.test/\",\"pinned\":true,\"spaceId\":\"sp-a\",\"folderId\":\"fld-1\"}," +
+        "{\"id\":4,\"title\":\"Docs NoSlash\",\"url\":\"https://h.test/docs\",\"pinnedUrl\":\"https://h.test/docs\",\"pinned\":true,\"spaceId\":\"sp-a\",\"folderId\":\"fld-1\"}" +
+      "]}"
+    )
+    store.apply_snapshot(snap_norm)
+    t.draw()
+    let ftabs_norm = (model.folder_tabs)("fld-1")
+    debug_assert(ftabs_norm.length() == 3, "folder_tabs_fn dedups root https://h.test but keeps distinct /docs/ fitem: len=" + ftabs_norm.length().to_string())
+    debug_assert(t.query(view::Role::Button, label="Root Site") is None, "slash-less root fitem deduplicated against https://h.test/")
+    debug_assert(t.query(view::Role::Button, label="Docs Slash") is Some(_), "distinct /docs/ fitem is not merged with /docs")
+    let all_norm = (model.tabs)()
+    let mut norm_fitems = 0
+    for item in all_norm {
+      if item.id.starts_with("fitem:") { norm_fitems = norm_fitems + 1 }
+    }
+    debug_assert(norm_fitems == 1, "tabs_fn keeps exactly 1 fitem (/docs/) and dedups root https://h.test")
+    let lib_page = zan_space_page(store, "sp-a")
+    debug_assert(lib_page.folders.length() == 1 && lib_page.folders[0].1.length() == 3,
+      "zan_space_page dedups slash-less root fitem and keeps distinct /docs/ fitem")
     t.dispose()
   })
 }

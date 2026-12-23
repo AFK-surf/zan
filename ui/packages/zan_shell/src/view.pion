@@ -169,20 +169,37 @@ pub fn zan_space_page(store : SidebarStore, sid : String) -> shell_ui::ShellSpac
   }
   let pinned : Array[shell_ui::ShellTabItem] = []
   let today : Array[shell_ui::ShellTabItem] = []
+  let held_open_urls : Map[String, Map[String, Bool]] = Map::new()
   for t in snap.tabs {
     if t.essential_id != "" || !mine(t.space_id) { continue }
     match held.get(t.folder_id) {
-      Some(tabs) if t.folder_id != "" => tabs.push(item(t, t.folder_id))
+      Some(tabs) if t.folder_id != "" => {
+        tabs.push(item(t, t.folder_id))
+        let urls = match held_open_urls.get(t.folder_id) {
+          Some(m) => m
+          None => {
+            let m : Map[String, Bool] = Map::new()
+            held_open_urls[t.folder_id] = m
+            m
+          }
+        }
+        urls[zan_norm_url_for_dedup(t.url)] = true
+        if t.pinned_url != "" {
+          urls[zan_norm_url_for_dedup(t.pinned_url)] = true
+        }
+      }
       _ => if t.pinned { pinned.push(item(t, "")) } else { today.push(item(t, "")) }
     }
   }
   // (a folder's saved links not open after its open tabs, as the sidebar lists them)
   for fl in snap.folders {
     if held.get(fl.id) is Some(tabs) {
-      let open : Map[String, Bool] = Map::new()
-      for t in tabs { open[t.url] = true }
+      let open = match held_open_urls.get(fl.id) {
+        Some(m) => m
+        None => Map::new()
+      }
       for ci in fl.items {
-        if !open.contains(ci.url) {
+        if !open.contains(zan_norm_url_for_dedup(ci.url)) {
           tabs.push(shell_ui::ShellTabItem::{
             id: zan_folder_item_id(fl.id, ci.id), title: if ci.title != "" { ci.title } else { ci.url }, url: ci.url,
             folder_id: fl.id, space_id: sid, pinned: true, favorite: false, active: false, playing_audio: false,
@@ -392,7 +409,10 @@ pub fn zan_store_to_shell_model(
     let open_urls : Map[String, Bool] = Map::new()
     for tid in store.folder_tabs_signal(fid).get() {
       let t = store.tab_signal(tid).get()
-      open_urls[t.url] = true
+      open_urls[zan_norm_url_for_dedup(t.url)] = true
+      if t.pinned_url != "" {
+        open_urls[zan_norm_url_for_dedup(t.pinned_url)] = true
+      }
       out.push(shell_ui::ShellTabItem::{
         id: t.id.to_string(),
         title: tab_display_title(t),
@@ -411,7 +431,7 @@ pub fn zan_store_to_shell_model(
       })
     }
     for ci in fl.items {
-      if !open_urls.contains(ci.url) {
+      if !open_urls.contains(zan_norm_url_for_dedup(ci.url)) {
         out.push(shell_ui::ShellTabItem::{
           id: zan_folder_item_id(fid, ci.id),
           title: if ci.title != "" { ci.title } else { ci.url },
@@ -532,7 +552,10 @@ pub fn zan_store_to_shell_model(
       let open_urls : Map[String, Bool] = Map::new()
       for tid in store.folder_tabs_signal(fid).get() {
         let t = store.tab_signal(tid).get()
-        open_urls[t.url] = true
+        open_urls[zan_norm_url_for_dedup(t.url)] = true
+        if t.pinned_url != "" {
+          open_urls[zan_norm_url_for_dedup(t.pinned_url)] = true
+        }
         out.push(shell_ui::ShellTabItem::{
           id: t.id.to_string(),
           title: tab_display_title(t),
@@ -551,7 +574,7 @@ pub fn zan_store_to_shell_model(
         })
       }
       for ci in fl.items {
-        if !open_urls.contains(ci.url) {
+        if !open_urls.contains(zan_norm_url_for_dedup(ci.url)) {
           out.push(shell_ui::ShellTabItem::{
             id: zan_folder_item_id(fid, ci.id),
             title: if ci.title != "" { ci.title } else { ci.url },
@@ -662,6 +685,28 @@ fn find_folder_item_url(store : SidebarStore, composite_id : String) -> String {
   }
 }
 
+fn zan_invoke_open_folder_item(
+  store : SidebarStore,
+  fid : String,
+  url : String,
+  space_id : String,
+) -> Unit {
+  if url == "" {
+    return
+  }
+  let mut sp = space_id
+  if sp == "" && fid != "" {
+    match store.folder_signals.get(fid) {
+      Some(sig) => sp = sig.untracked().space_id
+      None => ()
+    }
+  }
+  if sp == "" {
+    sp = zan_effective_space_id(store.snapshot.untracked())
+  }
+  (store.invoke)("createTab", json_obj_create_pinned_tab(url, fid, sp))
+}
+
 ///| The address capsule `cap` told to the host as each frame leaves it (x, y, w, h in the sidebar; 0 wide once it is
 ///| let go or not wholly seen, as while the sidebar slides), told again only as that changes: Cmd+L and the capsule's
 ///| press open the address popover from it.
@@ -712,9 +757,11 @@ fn handle_sidebar_intent(store : SidebarStore, intent : shell_ui::ShellIntent) -
     shell_ui::ShellIntent::SelectTab(id_str) => {
       if id_str.starts_with("fitem:") {
         let u = find_folder_item_url(store, id_str)
-        if u != "" {
-          (store.invoke)("createTab", json_obj_str("url", u))
+        let fid = match zan_parse_folder_item_id(id_str) {
+          Some((f, _)) => f
+          None => ""
         }
+        zan_invoke_open_folder_item(store, fid, u, "")
       } else {
         match zan_parse_int_opt(id_str) {
           Some(tid) => (store.invoke)("activateTab", json_obj_int("id", tid))

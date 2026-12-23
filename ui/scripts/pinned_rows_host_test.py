@@ -20,7 +20,7 @@ PINS += extract_braced(CC, "bool ZanInvarSidebar::UnloadTabToPin(")
 PINS += extract_slice(CC, "zan::DeleteSpaceUndoRecord ZanInvarSidebar::CollectDeleteSpaceUndoRecord(",
                       "void ZanInvarSidebar::OnSpaceDeletedByUser(")
 PINS += extract_slice(CC, "void ZanInvarSidebar::OnDeletedSpaceRestored(", "void ZanInvarSidebar::OnTabWillBeRemoved(")
-RPCS = "".join(extract_braced(CC, f'if (method == "{m}")') for m in ("moveTab", "setTabPinned", "unloadTab"))
+RPCS = "".join(extract_braced(CC, f'if (method == "{m}")') for m in ("createTab", "moveTab", "setTabPinned", "unloadTab"))
 # (what a tab gone from the strip does to its pin)
 REMOVED = extract_slice(CC, "if (p_it != tab_placements_by_profile_.end()) {\n        // A pin closed",
                         "p_it->second.erase(tid);\n", include_end=True) + "}"
@@ -93,7 +93,36 @@ struct JSONReader {
 struct GURL {
   std::string s;
   GURL() = default;
-  explicit GURL(std::string v) : s(std::move(v)) {}
+  explicit GURL(std::string_view v) : s(Canon(v)) {}
+  static std::string Canon(std::string_view v) {
+    auto lower_ascii = [](char c) {
+      return (c >= 'A' && c <= 'Z') ? static_cast<char>(c + 32) : c;
+    };
+    auto prefix_ci = [&](std::string_view p) {
+      if (v.size() < p.size()) return false;
+      for (size_t i = 0; i < p.size(); ++i) {
+        if (lower_ascii(v[i]) != p[i]) return false;
+      }
+      return true;
+    };
+    size_t auth_start = 0;
+    if (prefix_ci("http://")) auth_start = 7;
+    else if (prefix_ci("https://")) auth_start = 8;
+    else return std::string(v);
+    size_t auth_end = auth_start;
+    while (auth_end < v.size() && v[auth_end] != '/' && v[auth_end] != '?' && v[auth_end] != '#') {
+      ++auth_end;
+    }
+    if (auth_end == auth_start) return std::string(v);
+    std::string out;
+    out.reserve(v.size() + 1);
+    for (size_t i = 0; i < auth_end; ++i) out.push_back(lower_ascii(v[i]));
+    if (auth_end == v.size() || v[auth_end] == '?' || v[auth_end] == '#') {
+      out.push_back('/');
+    }
+    out.append(v.substr(auth_end));
+    return out;
+  }
   const std::string& spec() const { return s; }
   bool is_valid() const { return !s.empty(); }
   bool is_empty() const { return s.empty(); }
@@ -261,8 +290,18 @@ struct ZanSharedStore {
   }
 };
 
-struct ShellView { void DismissActionToast() {} };
+struct ShellView {
+  void DismissActionToast() {}
+  void HandleBrowserShortcut(const char*) {}
+};
+struct NavResolution { GURL url; };
+NavResolution ResolveNavUrl(Profile*, const std::string& raw) { return {GURL(raw)}; }
 void SaveWindowSpace(BrowserWindowInterface*, const std::string&) {}
+}  // namespace zan
+namespace chrome {
+void AddTabAt(BrowserWindowInterface*, const GURL&, int, bool);
+}  // namespace chrome
+namespace zan {
 
 struct ZanInvarSidebar {
 """ + extract_braced(HEADER, "  struct TabPlacement") + r""";
@@ -288,6 +327,7 @@ struct ZanInvarSidebar {
   explicit ZanInvarSidebar(BrowserWindowInterface* b) : browser(b) {}
   BrowserWindowInterface* GetActiveBrowser() const { return browser; }
   std::string GetActiveProfileId() const { return profile_id_; }
+  std::string EffectiveSpaceId(const base::ListValue*) const { return active_space_id_; }
   bool IsTabBoundToEssential(const std::string& pid, int id) const {
     const auto& at = tab_placements_by_profile_.at(pid);
     return at.contains(id) && !at.at(id).essential_id.empty();
@@ -326,6 +366,9 @@ struct ZanInvarSidebar {
   void RevivePin(const std::string& profile_id, const std::string& pin_id);
   int OpenHeldBackPin(BrowserWindowInterface* browser, int row_id);
   void OpenHeldBackPins(BrowserWindowInterface* browser, const std::string& method, base::DictValue& params);
+  enum class OpenPinnedResult { kOpened, kFailed, kDetached };
+  OpenPinnedResult OpenPinnedTabInPlace(BrowserWindowInterface* active_browser, TabStripModel* model,
+                                        const std::string& target_spec, const base::DictValue& params);
   void HandlePinEdit(TabStripModel*, const std::string&, const base::DictValue&, int32_t, uint64_t);
   void AppendHeldBackPins(TabStripModel* model, base::ListValue& tabs) const;
   bool UnloadTabToPin(BrowserWindowInterface*, TabStripModel*, int);
@@ -372,6 +415,7 @@ struct ZanInvarSidebar {
 
 namespace chrome {
 zan::ZanInvarSidebar* g_sidebar = nullptr;
+bool g_fail_next_add = false;
 content::WebContents* AddRestoredTab(BrowserWindowInterface*,
                                      const std::array<sessions::SerializedNavigationEntry, 1>& navs, int index, int,
                                      std::string, std::nullopt_t, bool, bool pin, base::TimeTicks, base::Time,
@@ -382,8 +426,19 @@ content::WebContents* AddRestoredTab(BrowserWindowInterface*,
   wc->asleep = true;
   return wc;
 }
-content::WebContents* AddAndReturnTabAt(BrowserWindowInterface*, const GURL& url, int index, bool) {
-  return g_sidebar->Insert(index, false, url.spec(), {g_sidebar->active_space_id_, ""});
+content::WebContents* AddAndReturnTabAt(BrowserWindowInterface* browser, const GURL& url, int index, bool foreground) {
+  if (g_fail_next_add) {
+    g_fail_next_add = false;
+    return nullptr;
+  }
+  auto* wc = g_sidebar->Insert(index, false, url.spec(), {g_sidebar->active_space_id_, ""});
+  if (foreground && browser && browser->model) {
+    browser->model->active = browser->model->GetIndexOfWebContents(wc);
+  }
+  return wc;
+}
+void AddTabAt(BrowserWindowInterface* browser, const GURL& url, int index, bool foreground) {
+  (void)AddAndReturnTabAt(browser, url, index, foreground);
 }
 }  // namespace chrome
 
@@ -682,6 +737,113 @@ int main() {
     w.model.CloseWebContentsAt(0, CLOSE_NONE);
     Drain();
     Check(zan::ForgottenPins().contains({"Default", "a"}) && w.store.pins.size() == 1, "a pin closed is gone");
+  }
+  {  // Download commands carry download IDs, not tab IDs: OpenHeldBackPins must leave `id` intact and open 0 tabs.
+    World w;
+    w.Hold({Pin("a")});
+    const int colliding_id = w.row["a"];
+    for (const char* method : {"openDownloadItem", "showDownloadInFolder", "cancelDownload",
+                               "pauseDownload", "resumeDownload"}) {
+      D params = Params({{"id", colliding_id}});
+      w.bar.OpenHeldBackPins(&w.browser, method, params);
+      Check(*params.FindInt("id") == colliding_id && w.model.count() == 0,
+            "download command keeps download id and opens 0 tabs");
+    }
+  }
+  {  // createTab with pinned:true + folderId opens in-place pinned in folder, reuses live tab or held-back pin,
+     // and plain createTab stays unpinned in Today.
+    World w;
+    w.bar.cached_folders_.Append(Params({{"id", "f1"}, {"name", "Docs"}, {"spaceId", "s2"}}));
+    w.Tab("https://today.test/");
+    // 1. Open saved folder item in place (inherits folder's spaceId "s2" when omitted).
+    w.bar.Dispatch("createTab", Params({{"url", "https://guide.test/"}, {"pinned", true}, {"folderId", "f1"}}));
+    Drain();
+    Check(w.bar.reply == "ok" && w.model.count() == 2 && w.model.IsTabPinned(0), "opened in place as pinned tab");
+    Check(w.model.active == 0 && w.At(0).space_id == "s2" && w.At(0).folder_id == "f1" &&
+              w.At(0).pinned_url == "https://guide.test/", "placement set to folder f1 in space s2");
+    Check(w.store.pins.size() == 1 && w.store.Said(w.At(0).pin_id, "folderId") == "f1" &&
+              w.store.Said(w.At(0).pin_id, "spaceId") == "s2", "persisted as one pin in folder");
+    // 2. Navigate away from pinned_url, activate Today tab, click same folder item again -> reuses live tab.
+    w.model.GetWebContentsAt(0)->url = GURL("https://guide.test/subpage");
+    w.model.ActivateTabAt(1);
+    w.bar.Dispatch("createTab", Params({{"url", "https://guide.test/"}, {"pinned", true}, {"folderId", "f1"}}));
+    Check(w.bar.reply == "ok" && w.model.count() == 2 && w.model.active == 0,
+          "reuses existing live pinned tab without opening a second");
+    // 3. Matching a held-back virtual pin row opens and activates that virtual row without creating a duplicate pin.
+    w.Hold({Pin("h", "s2", "f1")});
+    w.model.ActivateTabAt(1);
+    w.bar.Dispatch("createTab",
+                   Params({{"url", "https://h.test/"}, {"pinned", true}, {"folderId", "f1"}, {"spaceId", "s2"}}));
+    Drain();
+    Check(w.bar.reply == "ok" && w.model.count() == 3 && w.model.IsTabPinned(w.model.active) &&
+              w.At(w.model.active).pin_id == "h" && w.store.pins.size() == 2,
+          "reuses held-back pin without creating duplicate pin record");
+    // 4. Plain createTab (no pinned, no folderId) still opens unpinned in Today.
+    w.bar.Dispatch("createTab", Params({{"url", "https://plain.test/"}}));
+    Check(w.bar.reply == "ok" && w.model.count() == 4 && !w.model.IsTabPinned(w.model.active) &&
+              w.model.GetWebContentsAt(w.model.active)->url.spec() == "https://plain.test/",
+          "plain createTab stays unpinned in Today");
+  }
+  {  // P1/P2 review regressions: trailing-slash-less URL normalization, folder spaceId override,
+     // deterministic concurrent pin ID across two windows, and open_failed when AddAndReturnTabAt returns nullptr.
+    World w;
+    w.bar.cached_folders_.Append(Params({{"id", "f1"}, {"name", "Docs"}, {"spaceId", "s2"}}));
+    w.Tab("https://today.test/");
+    // 1. Legacy cached pin without trailing slash ("https://h.test") is reused by "https://h.test/".
+    D legacy_pin = Params({{"id", "legacy-h"}, {"url", "https://h.test"}, {"spaceId", "s2"},
+                           {"folderId", "f1"}, {"title", "H"}});
+    w.Hold({legacy_pin});
+    w.bar.Dispatch("createTab",
+                   Params({{"url", "https://h.test/"}, {"pinned", true}, {"folderId", "f1"}, {"spaceId", "s1"}}));
+    Drain();
+    Check(w.bar.reply == "ok" && w.model.count() == 2 && w.At(0).pin_id == "legacy-h" &&
+              w.At(0).space_id == "s2" && w.store.pins.size() == 1,
+          "trailing-slash-less held-back pin reused even when request sends stale spaceId s1");
+    // 2. Navigated live tab whose legacy pinned_url lacks trailing slash is reused by "https://h.test/".
+    w.At(0).pinned_url = "https://h.test";
+    w.model.GetWebContentsAt(0)->url = GURL("https://h.test/subpage");
+    w.model.ActivateTabAt(1);
+    w.bar.Dispatch("createTab",
+                   Params({{"url", "https://h.test/"}, {"pinned", true}, {"folderId", "f1"}, {"spaceId", "s1"}}));
+    Check(w.bar.reply == "ok" && w.model.count() == 2 && w.model.active == 0,
+          "navigated live tab with legacy slash-less pinned_url is reused");
+    // 3. Stale spaceId "s1" is overridden by valid folder f1's authoritative spaceId "s2" on fresh open.
+    w.bar.Dispatch("createTab",
+                   Params({{"url", "https://fresh.test"}, {"pinned", true}, {"folderId", "f1"}, {"spaceId", "s1"}}));
+    Drain();
+    Check(w.bar.reply == "ok" && w.model.count() == 3 && w.At(w.model.active).space_id == "s2" &&
+              w.At(w.model.active).folder_id == "f1" && w.At(w.model.active).pinned_url == "https://fresh.test/",
+          "folder spaceId s2 overrides stale request spaceId s1");
+    // 4. AddAndReturnTabAt returning nullptr replies open_failed and creates 0 new pins.
+    const size_t pins_before = w.store.pins.size();
+    chrome::g_fail_next_add = true;
+    w.bar.Dispatch("createTab",
+                   Params({{"url", "https://fail.test/"}, {"pinned", true}, {"folderId", "f1"}, {"spaceId", "s2"}}));
+    Drain();
+    Check(w.bar.reply == "open_failed" && w.store.pins.size() == pins_before,
+          "null AddAndReturnTabAt returns open_failed with 0 new pins");
+  }
+  {  // Concurrent creation in two windows of the same Profile produces one deterministic pin ID.
+    World a;
+    TabStripModel model_b;
+    BrowserWindowInterface browser_b;
+    browser_b.model = &model_b;
+    zan::ZanInvarSidebar bar_b{&browser_b};
+    bar_b.next_tab = 300;
+    D fld = Params({{"id", "f1"}, {"name", "Docs"}, {"spaceId", "s2"}});
+    a.bar.cached_folders_.Append(fld.Clone());
+    bar_b.cached_folders_.Append(std::move(fld));
+    chrome::g_sidebar = &a.bar;
+    a.bar.Dispatch("createTab",
+                   Params({{"url", "https://shared.test"}, {"pinned", true}, {"folderId", "f1"}, {"spaceId", "s2"}}));
+    chrome::g_sidebar = &bar_b;
+    bar_b.Dispatch("createTab",
+                   Params({{"url", "https://shared.test/"}, {"pinned", true}, {"folderId", "f1"}, {"spaceId", "s2"}}));
+    Drain();
+    const std::string pid_a = a.At(0).pin_id;
+    const std::string pid_b = bar_b.FindTabPlacement("Default", model_b.GetWebContentsAt(0)->id)->pin_id;
+    Check(!pid_a.empty() && pid_a == pid_b && a.store.pins.size() == 1,
+          "two windows concurrently opening same s2/f1 URL converge on one deterministic pin ID");
   }
   std::printf("PINNED_ROWS_PASS %d\n", g_checks);
 }
