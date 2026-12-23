@@ -4,7 +4,7 @@ Repository-level release policy for `AFK-surf/zan`, enforced by `scripts/release
 
 ## 1. Decoupled Parallel Release Model
 
-- **UI-only**: Both `darwin-arm64` and `win32-x64` have `0` `ENGINE_INPUTS` drift relative to `engine-manifest.json`. Bump `appVersion` + changelogs and run `release.yml` directly (~20–28 min).
+- **UI-only**: Both `darwin-arm64` and `win32-x64` have `0` `ENGINE_INPUTS` drift relative to `engine-manifest.json`. Skip `cut-hosts`. Prepare the version and changelogs, then follow the same signed dry-run and publish gates.
 - **Full-Host**: At least one platform has `ENGINE_INPUTS` drift. Cut hosts via `release-cut.mjs cut-hosts`, then prepare the release PR via `release-cut.mjs prepare --update-manifest`.
 - **Blocked**: Invalid or unrecorded build provenance in `engine-manifest.json` blocks both channels until fixed.
 
@@ -13,7 +13,7 @@ Repository-level release policy for `AFK-surf/zan`, enforced by `scripts/release
 - Set `ZAN_ENGINE_FREEZE="Cutting Zan <ver> hosts"` during host cuts. `ui/scripts/check-pr-budget.sh` blocks non-`push` PRs touching `ENGINE_INPUTS` while allowing UI, docs, and release-prep PRs to flow in parallel.
 - In-flight `cut-hosts` and `prepare --dispatch-dry-run` serialize via an independent atomic repo variable `ZAN_RELEASE_CUT_LOCK` (create-if-absent `POST`, 409 fail-closed, deleted on exit), keeping `ZAN_ENGINE_FREEZE` persistent across retries without concurrent overlap.
 - `release-cut.mjs plan` paginates all open PRs (fail-closed on truncation) into `blocks_freeze`, `release_critical`, and `parallel_safe`.
-- `prepare --dispatch-dry-run` verifies remote `main`'s `engine-manifest.json` matches `--version` and that no `release.yml` run is active before lifting `ZAN_ENGINE_FREEZE`.
+- `prepare --dispatch-dry-run` verifies remote `main`'s `engine-manifest.json` matches `--version` and that no `release.yml` run is active before clearing the matching `Cutting Zan <ver> hosts` freeze. A different freeze is preserved.
 
 ## 3. Parallel Host Cuts, Platform Decoupling & Zero-Leak GCP
 
@@ -34,11 +34,14 @@ Repository-level release policy for `AFK-surf/zan`, enforced by `scripts/release
 ```bash
 node scripts/release/release-cut.mjs plan
 node scripts/release/release-cut.mjs cut-hosts --version X.Y.Z
-# Or overlap Mac build while waiting for human gcloud auth login:
+# Alternatively, use the two platform commands below in place of the joint cut.
+# Start macOS while waiting for human gcloud auth login.
 node scripts/release/release-cut.mjs cut-hosts --version X.Y.Z --platform darwin-arm64
 node scripts/release/release-cut.mjs cut-hosts --version X.Y.Z --platform win32-x64
 node scripts/release/release-cut.mjs prepare --version X.Y.Z --update-manifest
+# Merge the release PR with the version and changelogs before dispatch.
 node scripts/release/release-cut.mjs prepare --version X.Y.Z --dispatch-dry-run
 node scripts/release/release-cut.mjs publish --run-id <RUN_ID>
+# Only after owner approval of the signed dry run
 node scripts/release/release-cut.mjs publish --run-id <RUN_ID> --confirm-publish --revoke-gcloud
 ```

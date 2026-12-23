@@ -9,7 +9,7 @@ on:
   workflow_dispatch:
     inputs:
       engine_version:
-        description: "Target engine version (e.g. 0.5.9-m160.0.8195.45)"
+        description: "Target engine version (format: <appVersion>-m<Chromium version>)"
         required: true
         type: string
       upload_r2:

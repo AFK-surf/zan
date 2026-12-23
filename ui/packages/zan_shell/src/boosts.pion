@@ -336,15 +336,6 @@ fn boost_command(store : SidebarStore, what : String) -> Bool {
   false
 }
 
-/// The five typefaces supported by the current host (`""`/`sans`/`serif`/`mono`/`rounded`).
-let boost_live_font_faces : Array[(String, String, Int, Bool, Bool, Double)] = [
-  ("", "Original", 400, false, false, 13.5),
-  ("sans", "Sans", 600, false, false, 13.5),
-  ("serif", "Serif", 400, true, false, 14.0),
-  ("mono", "Mono", 400, false, true, 13.0),
-  ("rounded", "Rounded", 500, false, false, 13.5),
-]
-
 /// Curated harmonious shuffle presets: (color_hex, contrast, lightness, font_family).
 /// Restricted to the 5 host-supported font families so older/current hosts never clear the user's typeface.
 let boost_shuffle_presets : Array[(String, Int, Int, String)] = [

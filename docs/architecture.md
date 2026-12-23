@@ -3,52 +3,30 @@
 Zan separates the **browser engine** from the **browser interface**:
 
 - **Chromium Host (`engine/`)** — a prebuilt upstream `//chrome` binary with a small, manifest-checked patch queue and C++ overlay. It owns web rendering, V8, multi-process sandboxing, Chrome Web Store MV3 extensions, Passkeys, Autofill, and DevTools.
-- **Native GPU UI Shell (`ui/`)** — native UI written in [Pion](https://github.com/AFK-surf/pion) and [Invar](https://github.com/AFK-surf/invar). On macOS the browser loads `libzan_remote.dylib` for input and frame encoding. Only the GPU process loads `libzan_invar_gpu.dylib` for Metal replay. Windows uses `zan_invar_shell.dll`. The UI renders Zan's vertical sidebar, compact top bar, Command Bar, Settings, Empty NTP, Peek rail/header, toasts, context menus, and drag cards directly on Metal / D3D11 with zero WebUI or React overhead.
+- **Native GPU UI Shell (`ui/`)** — native UI written in [Pion](https://github.com/AFK-surf/pion) and [Invar](https://github.com/AFK-surf/invar). The shell draws the sidebar, toolbar, command palette, Settings, NTP, Peek, menus and drag cards. In compact mode on Windows, window controls float in a capsule (#1110).
 - **Updater & Packaging (`updater/`, `installer/`, `scripts/release/`)** — combines the pinned prebuilt Chromium host from `.engine/` with a freshly built UI library and the Pion updater/installer into signed macOS and Windows distributions.
 
-Because the host and UI shell communicate across a versioned C ABI (`ZAN_INVAR_ABI_VERSION = 1`), UI and updater PRs iterate in minutes without ever compiling Chromium. Chromium host builds only run when `engine/` patches, overlays, GN args, or `engine/VERSION` change.
+Because the host and UI shell communicate across a versioned C ABI (`ZAN_INVAR_ABI_VERSION = 1`), UI and updater PRs iterate in minutes without ever compiling Chromium. See [release policy](release-policy.md) for how host input drift determines which platforms need rebuilding.
 
 ---
 
 ## 1. Runtime Architecture (Host + Native GPU Shell)
 
+| Path | Browser process | GPU replay |
+|---|---|---|
+| macOS | `libzan_remote.dylib` | `libzan_invar_gpu.dylib` (Metal) |
+| Windows default and fallback | `zan_invar_shell.dll` | Local D3D11 rendering |
+| Windows opt-in | `zan_remote.dll` | `zan_invar_gpu.dll` (D3D11) |
+
+The split paths encode UI frames in the browser and replay them in Chromium's GPU process. Windows split replay requires `--zan-win-remote-gpu`, both DLLs and a usable adapter. With device reports, v2 supports shaders and layers. Keep the Windows view fallback until the [ADR-012](decisions.md#adr-012--windows-split-remote-ui-host--d3d11-gpu-replay) exit criteria and owner review are complete.
+
 ```mermaid
-flowchart TB
-  subgraph Host["Prebuilt Chromium Host (//chrome)"]
-    Launcher["Native Launcher (ZanLauncher / zan.cmd)"]
-    BrowserMain["Browser Process (BrowserView + MultiContentsView)"]
-    WebPanes["WebContents Panes (Tabs, Split View, Peek WebView)"]
-    Bridge["Zan C++ Overlay (zan_window_bridge, zan_shared_store, zan_hooks)"]
-    Loader["ZanInvarLoader (dlopen / LoadLibrary, never unloaded)"]
-    PlatformMount["Platform Native View Mount (zan_invar_view_mac.mm / zan_invar_view_win.cc / zan_invar_texture_view_win.cc)"]
-    SubProcs["Chromium Subprocesses (Renderer, GPU, Network, Utility)"]
-  end
-
-  subgraph ABI["Versioned C ABI Boundary (zan_invar_abi.h · v1)"]
-    Cap["zan_invar_capabilities() Bitmask"]
-    VTable["ZanInvarHostVtable (invoke_json, state & lifecycle callbacks)"]
-    SurfaceOps["Surface Attach / Detach / Snapshot / Present Calls"]
-  end
-
-  subgraph Shell["Native GPU UI Shell (macOS remote host + GPU / zan_invar_shell.dll)"]
-    PionRuntime["Pion + Invar Reactive UI Runtime (zan_shell + shell_ui)"]
-    Surfaces["7 Native GPU Surfaces (sidebar, overlay, ntp, toast, context_menu, peek_rail, drag_card)"]
-    GpuRender["Native GPU Renderer (Metal on macOS / D3D11 on Windows)"]
-  end
-
-  Launcher --> BrowserMain
-  BrowserMain --> WebPanes
-  BrowserMain --> SubProcs
-  BrowserMain <--> Bridge
-  Bridge --> Loader
-  Loader --> Cap
-  Bridge <--> VTable
-  PlatformMount <--> SurfaceOps
-  Cap --> PionRuntime
-  VTable <--> PionRuntime
-  SurfaceOps <--> PionRuntime
-  PionRuntime --> Surfaces
-  Surfaces --> GpuRender
+flowchart LR
+  Browser["BrowserView + MultiContentsView"] <--> Bridge["Zan C++ overlay"]
+  Bridge <-->|"C ABI"| Shell["Pion + Invar"]
+  Shell -->|"Encoded frames"| GPU["GPU process replay"]
+  GPU -->|"Device reports"| Shell
+  Shell -->|"Windows default"| Local["Local D3D11"]
 ```
 
 ### Runtime Invariants (`engine/overlay/chrome/browser/ui/zan/zan_invar_abi.h`)
@@ -70,12 +48,12 @@ sequenceDiagram
 
   L->>C: Launch with dedicated Zan user-data-dir
   C->>B: Initialize BrowserView & MultiContentsView
-  B->>S: dlopen/LoadLibrary + zan_invar_capabilities()
+  B->>S: Load UI library and negotiate capabilities
   B->>S: Register ZanInvarHostVtable (invoke_json, callbacks)
   B->>S: Attach native surfaces (sidebar, overlay, ntp, ...)
   loop State updates & user interaction
     B->>S: Push tab/space/theme/download snapshots
-    S->>S: Reactive layout & Metal/D3D11 frame render
+    S->>S: Reactive layout and frame encoding or local rendering
     S->>B: invoke_json(req_id, method, payload)
     B->>C: Execute tab/space/command/navigation action
   end
@@ -85,12 +63,12 @@ sequenceDiagram
 
 ## 2. Chromium Patch Queue & Overlay Boundary
 
-Zan never commits Chromium source code to Git. All engine changes live in `engine/` and are applied mechanically onto a clean upstream checkout pinned by `engine/VERSION` (currently Chromium `159.0.8154.113`) and `engine-manifest.json` (`chromiumCommit`).
+Zan never commits Chromium source code to Git. All engine changes live in `engine/` and are applied mechanically onto a clean upstream checkout pinned by `engine/VERSION` (Chromium Stable) and `engine-manifest.json` (`chromiumCommit`).
 
 ```mermaid
 flowchart LR
   Upstream["Upstream Chromium Checkout (pinned commit in engine-manifest.json)"]
-  Patches["engine/patches/*.patch (14 domain patches)"]
+  Patches["engine/patches/*.patch"]
   Manifest["engine/patches/manifest.json (declared write surface)"]
   Overlay["engine/overlay/ (chrome/browser/ui/zan/ + Win branding/icon)"]
   Gn["engine/gn/ (common.gn + mac.gn / win.gn + profiles/)"]
@@ -217,7 +195,7 @@ flowchart TD
   Sync["node engine/scripts/sync-engine.mjs"]
   Cache[".engine/<engineVersion>/<platform>/ (verified local host cache)"]
 
-  UI["ui/ (Pion + Invar -> macOS remote host + GPU / zan_invar_shell.dll)"]
+  UI["ui/ (Pion + Invar -> native UI and replay libraries)"]
   Updater["updater/ & installer/ (Pion zan-updater, zan-setup, ZanLauncher)"]
 
   PackMac["scripts/release/package-mac.mjs"]
@@ -248,14 +226,14 @@ flowchart TD
 | Stage | Command / Entry Point | What Happens |
 |---|---|---|
 | **Fetch / upgrade host cache** | `node engine/scripts/sync-engine.mjs --platform <darwin-arm64\|win32-x64>` | Checks `.engine/`; if an earlier `fromTreeSha256` matches a `.zdelta`, downloads only the small delta (~10–20 MB) instead of the ~170–220 MB full archive, verifies SHA-256 + `treeSha256`, and atomically activates `.engine/`. |
-| **Build native GPU UI** | `bash ui/scripts/verify-native-ui.sh` | Compiles `zan_shell` + `shell_ui` with pinned Pion & Invar (`ui/deps.env`), runs unit/snapshot/leak tests, and outputs `ui/out/libzan_remote.dylib` and `ui/out/libzan_invar_gpu.dylib` or `ui/out/zan_invar_shell.dll`. |
+| **Build native GPU UI** | `bash ui/scripts/verify-native-ui.sh` | Runs offline and Pion tests. On macOS it also builds and checks the UI and Metal libraries. Windows uses the Pion DLL build and `ui/scripts/build-win-{remote,gpu}.py` for the split pair. |
 | **Test local UI against pinned host** | `python3 ui/scripts/real_browser/profiles.py --ui ui/out/$(python3 ui/scripts/real_browser/mac_candidate.py)` on macOS | Remote macOS engines run a disposable copy with candidate `libzan_remote.dylib` and `libzan_invar_gpu.dylib` in `Frameworks/`. Windows uses `--zan-invar-lib=<path-to-dll>`. |
 | **Package macOS app** | `node scripts/release/package-mac.mjs` | Combines `.engine/` host + `Contents/Frameworks/libzan_remote.dylib` + `Contents/Frameworks/libzan_invar_gpu.dylib` + native arm64 `ZanLauncher` + `zan-version.json` (`engineBuild` receipt), signs inside-out with scoped entitlements, optionally notarizes & staples DMG. |
-| **Package Windows app** | `node scripts/release/package-win.mjs` | Combines `.engine/` host + `zan_invar_shell.dll` alongside `chrome.exe` + Pion updater/installer (`zan-setup` ZANSFX02) + `zan-version.json`, Authenticode-signs payload & installer when configured. |
-| **Test an unpublished host locally** | Pass `--chromium-dir <path>` to `package-mac.mjs` / `package-win.mjs` | Packages directly from a local `out/Release` build without needing R2 upload first (`engineBuild` is marked `null` for override hosts). |
+| **Package Windows app** | `node scripts/release/package-win.mjs` | Builds the shell and split DLLs beside `chrome.exe` and packages the updater and ZANSFX02 installer. With `--skip-build`, the shell is required. The split pair is included if requested via library arguments or environment, or if both DLLs exist in `ui/out/`. |
+| **Test an unpublished host locally** | `package-mac.mjs --chromium-app <bundle>` or `package-win.mjs --chromium-dir <dir>` | Packages a local build before upload. Override hosts record `engineBuild` as `null`. |
 | **End-user auto-update** | `updater/` (`zan-updater`) + `scripts/release/publish-r2-release.mjs` | Verifies Ed25519 signature on `latest.json`, checks SHA-256 & byte size, applies `.zdelta` binary patches or full archives cleanly across releases. |
 
 ### Further Reading
 
 - [`engine/README.md`](../engine/README.md) — Detailed patch-manifest workflow, `engine-drift.mjs`, and build provenance schema rules.
-- [`engine/gcp/README.md`](../engine/gcp/README.md) — Ephemeral cloud VM compile gate architecture and security boundary.
+- [Release policy](release-policy.md) — Parallel host cuts, freeze ownership, signed dry runs and publication.

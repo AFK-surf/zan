@@ -5,6 +5,7 @@ Run before every PR:
 - `bash ui/scripts/verify-native-ui.sh`
 
 Irreducible rules (not mechanically checkable locally):
+- **macOS and Windows are equal first-class platforms.** Plan and deliver features, interactions and user experience together. Match functionality, test coverage and acceptance criteria on both. Never settle for a reduced Windows version or defer it indefinitely after shipping on macOS. Follow each platform’s native interaction and material conventions, including Liquid Glass on macOS and native Windows 11 Acrylic on Windows.
 - **Decisions**: Read `docs/decisions.md` before changing architecture, packaging/release, or product interaction shape; never revert an `Accepted` decision without explicit owner approval and a superseding entry.
 - **Git**: One commit per PR; merge via GitHub Merge Queue (`enqueuePullRequest`; never `--squash`, never `HEAD:`, never force-push `main` or move `v*` tags).
 - **Clean-room & releases**: Never copy code from Kaze or restrictive browsers. Batch C++ changes into one GCP Windows build (destroy VM + disk after); never publish live releases or R2 `latest.json` without explicit owner approval. Follow `docs/release-policy.md` and `scripts/release/release-cut.mjs` for host cuts, `ZAN_ENGINE_FREEZE`, dry runs, and publishing.

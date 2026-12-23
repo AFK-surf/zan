@@ -17,7 +17,6 @@ let site_panel_r : Double = 8.0
 let site_gap : Double = 8.0
 let site_pad : Double = 9.0
 let site_columns : Int = 4
-let site_title_h : Double = 19.0
 // What of the window the panel's own chrome takes, besides what scrolls in it: where it hangs under its button, its
 // actions and its foot, and the window's edge below it.
 let site_panel_chrome_h : Double = 200.0

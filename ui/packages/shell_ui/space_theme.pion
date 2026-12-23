@@ -201,11 +201,6 @@ fn st_theme_of_item(it : ShellSpaceItem) -> proto::SpaceTheme {
   }
 }
 
-fn st_paper_rgba() -> Int64 {
-  let (x, y) = proto::paper_theme_spot
-  proto::space_theme_point_at(x, y).rgba
-}
-
 ///| Whether a theme is the Paper preset as kept (its one Paper color, current or legacy `#F6E4C9`, no grain of its
 ///| own): drawn with the default sidebar material, so picking Paper again, or keeping it, never swaps the material.
 pub fn space_theme_is_paper(t : proto::SpaceTheme) -> Bool {

@@ -2,9 +2,9 @@
 /**
  * Package standalone Windows x64 portable zip + one-click installer (Zan-Setup-<ver>-win32-x64.exe).
  *
- * Downloads the pinned win32-x64 Chromium M159 host from engine-manifest.json (SHA-256 verified,
+ * Downloads the pinned win32-x64 Chromium host from engine-manifest.json (SHA-256 verified,
  * staged on the same volume as .engine/ to avoid cross-drive renameSync failures on Windows),
- * embeds `zan_invar_shell.dll` (Pion + Invar native GPU UI) alongside `chrome.exe`, writes
+ * places `zan_invar_shell.dll` and, when included, the remote UI and GPU replay DLLs beside `chrome.exe`, writes
  * windowless Launch Zan.vbs & zan.cmd launchers with dedicated `%LOCALAPPDATA%\Zan\User Data`,
  * produces `Zan-<version>-win32-x64.zip`, and builds `Zan-Setup-<version>-win32-x64.exe`
  * (the per-machine ZANSFX02 native GPU installer).
@@ -14,8 +14,9 @@
  * the package is unsigned.
  *
  * Usage:
- *   node scripts/release/package-win.mjs [--version 0.3.3] [--out-dir dist/win32-x64]
+ *   node scripts/release/package-win.mjs [--version X.Y.Z] [--out-dir dist/win32-x64]
  *     [--invar-lib ui/out/zan_invar_shell.dll] [--sfx-ui <exe>]
+ *     [--remote-lib <path>] [--invar-gpu-lib <path>]
  *     [--skip-build] [--skip-installer] [--require-signing | --skip-signing]
  */
 import crypto from "node:crypto";
