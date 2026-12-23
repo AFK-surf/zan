@@ -1,15 +1,20 @@
 #ifndef CHROME_BROWSER_UI_ZAN_ZAN_STANDALONE_WEB_CONTENTS_HOST_H_
 #define CHROME_BROWSER_UI_ZAN_ZAN_STANDALONE_WEB_CONTENTS_HOST_H_
 
+#include <cstdint>
 #include <memory>
 #include <optional>
 
 #include "base/functional/callback.h"
 #include "base/memory/raw_ptr.h"
+#include "base/memory/weak_ptr.h"
 #include "base/observer_list.h"
+#include "base/scoped_multi_source_observation.h"
 #include "base/scoped_observation.h"
+#include "components/download/public/common/download_item.h"
 #include "components/web_modal/web_contents_modal_dialog_host.h"
 #include "components/web_modal/web_contents_modal_dialog_manager_delegate.h"
+#include "content/public/browser/download_manager.h"
 #include "content/public/browser/weak_document_ptr.h"
 #include "content/public/browser/web_contents_observer.h"
 #include "ui/base/page_transition_types.h"
@@ -21,6 +26,7 @@ class GURL;
 class Profile;
 
 namespace content {
+class NavigationHandle;
 class WebContents;
 }  // namespace content
 
@@ -49,6 +55,8 @@ namespace zan {
 // takes over with zero DCHECKs or dangling delegates.
 class ZanStandaloneWebContentsHost final
     : public content::WebContentsObserver,
+      public content::DownloadManager::Observer,
+      public download::DownloadItem::Observer,
       public web_modal::WebContentsModalDialogManagerDelegate,
       public web_modal::WebContentsModalDialogHost,
       public views::WidgetObserver {
@@ -93,7 +101,21 @@ class ZanStandaloneWebContentsHost final
       content::WeakDocumentPtr initiator_document);
 
   // content::WebContentsObserver:
+  void DidStartNavigation(
+      content::NavigationHandle* navigation_handle) override;
+  void DidFinishNavigation(
+      content::NavigationHandle* navigation_handle) override;
   void WebContentsDestroyed() override;
+
+  // content::DownloadManager::Observer:
+  void OnDownloadCreated(content::DownloadManager* manager,
+                         download::DownloadItem* item) override;
+  void ManagerGoingDown(content::DownloadManager* manager) override;
+
+  // download::DownloadItem::Observer:
+  void OnDownloadUpdated(download::DownloadItem* item) override;
+  void OnDownloadRemoved(download::DownloadItem* item) override;
+  void OnDownloadDestroyed(download::DownloadItem* item) override;
 
   // web_modal::WebContentsModalDialogManagerDelegate:
   void SetWebContentsBlocked(content::WebContents* web_contents,
@@ -116,6 +138,9 @@ class ZanStandaloneWebContentsHost final
   void OnWidgetDestroying(views::Widget* widget) override;
 
  private:
+  void InvalidatePendingDownloadAutoClose();
+  void MaybeAutoCloseForDownload(download::DownloadItem* item);
+  void CloseIfStillEmptyForDownload(uint64_t expected_generation);
   gfx::Rect GetHostBounds() const;
   gfx::Rect GetContentBoundsInHost() const;
 
@@ -125,6 +150,10 @@ class ZanStandaloneWebContentsHost final
   base::RepeatingCallback<void(bool)> on_blocked_changed_;
   bool detaching_ = false;
   bool created_permission_request_manager_ = false;
+  bool download_close_scheduled_ = false;
+  bool download_auto_close_armed_ = false;
+  std::optional<int64_t> active_primary_main_frame_nav_id_;
+  uint64_t main_frame_nav_generation_ = 0;
 
   std::unique_ptr<ExternalProtocolObserver> external_protocol_observer_;
   std::unique_ptr<download::DownloadNavigationObserver>
@@ -133,6 +162,13 @@ class ZanStandaloneWebContentsHost final
   base::ObserverList<web_modal::ModalDialogHostObserver> observer_list_;
   base::ScopedObservation<views::Widget, views::WidgetObserver>
       widget_observation_{this};
+  base::ScopedObservation<content::DownloadManager,
+                          content::DownloadManager::Observer>
+      download_manager_observation_{this};
+  base::ScopedMultiSourceObservation<download::DownloadItem,
+                                     download::DownloadItem::Observer>
+      download_item_observations_{this};
+  base::WeakPtrFactory<ZanStandaloneWebContentsHost> weak_ptr_factory_{this};
 };
 
 }  // namespace zan

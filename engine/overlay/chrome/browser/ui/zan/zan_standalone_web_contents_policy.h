@@ -2,6 +2,7 @@
 #define CHROME_BROWSER_UI_ZAN_ZAN_STANDALONE_WEB_CONTENTS_POLICY_H_
 
 #include <cstddef>
+#include <cstdint>
 #include <string_view>
 
 namespace zan {
@@ -200,6 +201,83 @@ constexpr bool ResolveStandalonePermissionManagerOwnershipOnAttach(
     return true;
   }
   return !manager_already_exists;
+}
+
+// Whether a standalone host should observe a DownloadItem created on its
+// Profile's DownloadManager. Only tracks non-transient, non-SavePackage
+// downloads belonging to this host's attached WebContents while auto-close is
+// armed by an active primary main-frame download navigation.
+constexpr bool ShouldObserveStandaloneDownloadItem(
+    bool download_auto_close_armed,
+    bool web_contents_matches,
+    bool is_transient,
+    bool is_save_package_download) noexcept {
+  return download_auto_close_armed && web_contents_matches && !is_transient &&
+         !is_save_package_download;
+}
+
+// Whether a newly started navigation invalidates any pending direct-download
+// auto-close observations or queued close tasks. Only a new primary main-frame
+// cross-document navigation invalidates pending auto-close (HTTP redirects
+// stay within the same NavigationHandle via DidRedirectNavigation, and
+// subframe/same-document navigations do not replace the top-level document).
+constexpr bool ShouldInvalidateStandaloneDownloadAutoCloseOnNavigation(
+    bool is_in_primary_main_frame,
+    bool is_same_document) noexcept {
+  return is_in_primary_main_frame && !is_same_document;
+}
+
+// Whether finishing a navigation arms direct-download auto-close for the
+// subsequent cross-thread OnDownloadCreated callback. Only the currently active
+// primary main-frame cross-document navigation finishing as a download without
+// committing a document may arm auto-close; late finishes from superseded
+// navigations or non-download navigations must not arm it.
+constexpr bool ShouldArmStandaloneDownloadAutoCloseOnNavigationFinish(
+    bool is_in_primary_main_frame,
+    bool is_same_document,
+    bool navigation_id_matches,
+    bool is_download,
+    bool has_committed) noexcept {
+  return is_in_primary_main_frame && !is_same_document &&
+         navigation_id_matches && is_download && !has_committed;
+}
+
+struct StandaloneDownloadAutoCloseState {
+  bool download_auto_close_armed = false;
+  bool web_contents_matches = false;
+  bool detaching = false;
+  bool close_scheduled = false;
+  bool is_initial_navigation = false;
+  bool is_save_package_download = false;
+  bool is_transient = false;
+  bool is_modal_dialog_active = false;
+  bool target_path_determined = false;
+  bool is_cancelled = false;
+  bool is_blocked_with_notification = false;
+  uint64_t expected_navigation_generation = 0;
+  uint64_t current_navigation_generation = 0;
+};
+
+// Mirrors Chromium's DownloadUIController::OnDownloadUpdated auto-close rule
+// for standalone WebContents hosts (Little Zan and Peek) that live outside
+// any Browser/TabStripModel: once a direct-download navigation reaches its
+// decision point (target path determined, cancelled, or non-silently blocked)
+// while auto-close is armed for the current primary main-frame navigation,
+// the window is still on its initial blank navigation, belongs to the current
+// primary main-frame navigation generation, and has no active web-modal dialog,
+// schedule an async close so the empty window does not stay stranded on screen.
+constexpr bool ShouldAutoCloseStandaloneOnDownload(
+    const StandaloneDownloadAutoCloseState& state) noexcept {
+  if (!state.download_auto_close_armed || !state.web_contents_matches ||
+      state.detaching || state.close_scheduled ||
+      !state.is_initial_navigation || state.is_save_package_download ||
+      state.is_transient || state.is_modal_dialog_active ||
+      state.expected_navigation_generation !=
+          state.current_navigation_generation) {
+    return false;
+  }
+  return state.target_path_determined || state.is_cancelled ||
+         state.is_blocked_with_notification;
 }
 
 }  // namespace zan

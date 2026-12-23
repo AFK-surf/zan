@@ -480,6 +480,154 @@ test("Little Zan attaches PermissionRequestManager and delegates media permissio
   assert.ok(build.includes('"//components/permissions"'));
 });
 
+test("standalone WebContents host auto-closes empty Little Zan and Peek windows on initial direct download", () => {
+  const header = squash(overlay("zan_standalone_web_contents_host.h"));
+  const standalone = squash(overlay("zan_standalone_web_contents_host.cc"));
+  const littleZan = squash(overlay("zan_little_zan.cc"));
+  const peek = squash(overlay("zan_peek_widget.cc"));
+
+  // Header declares both DownloadManager::Observer and DownloadItem::Observer
+  // plus scoped observations and WeakPtrFactory for async close.
+  assert.ok(header.includes("public content::DownloadManager::Observer"));
+  assert.ok(header.includes("public download::DownloadItem::Observer"));
+  assert.ok(header.includes("download_manager_observation_{this}"));
+  assert.ok(header.includes("download_item_observations_{this}"));
+  assert.ok(header.includes("base::WeakPtrFactory<ZanStandaloneWebContentsHost> weak_ptr_factory_{this}"));
+
+  // Attach observes Profile's DownloadManager; same-WebContents Attach fast
+  // path, DidStartNavigation (primary main-frame cross-document),
+  // DidFinishNavigation (arms only when active nav finishes as uncommitted
+  // download), DetachForPromoteOrDestroy, and ManagerGoingDown keep
+  // active_primary_main_frame_nav_id_, download_auto_close_armed_, and
+  // main_frame_nav_generation_ synchronized.
+  assert.ok(header.includes("void DidStartNavigation( content::NavigationHandle* navigation_handle) override;"));
+  assert.ok(header.includes("void DidFinishNavigation( content::NavigationHandle* navigation_handle) override;"));
+  assert.ok(header.includes("bool download_auto_close_armed_ = false;"));
+  assert.ok(header.includes("std::optional<int64_t> active_primary_main_frame_nav_id_;"));
+  assert.ok(header.includes("uint64_t main_frame_nav_generation_ = 0;"));
+  assert.ok(standalone.includes("download_manager_observation_.Observe(download_manager)"));
+
+  const attachFastPath = after(standalone, "void ZanStandaloneWebContentsHost::Attach(").split("const bool same_wc =")[0];
+  inOrder(
+    attachFastPath,
+    "active_primary_main_frame_nav_id_.reset();",
+    "download_auto_close_armed_ = false;",
+  );
+  inOrder(
+    attachFastPath,
+    "++main_frame_nav_generation_;",
+    "InvalidatePendingDownloadAutoClose();",
+  );
+
+  const didStartNav = after(standalone, "void ZanStandaloneWebContentsHost::DidStartNavigation(");
+  assert.ok(didStartNav.includes("ShouldInvalidateStandaloneDownloadAutoCloseOnNavigation("));
+  assert.ok(didStartNav.includes("navigation_handle->IsInPrimaryMainFrame()"));
+  assert.ok(didStartNav.includes("navigation_handle->IsSameDocument()"));
+  inOrder(
+    didStartNav,
+    "active_primary_main_frame_nav_id_ = navigation_handle->GetNavigationId();",
+    "download_auto_close_armed_ = false;",
+  );
+  inOrder(
+    didStartNav,
+    "++main_frame_nav_generation_;",
+    "InvalidatePendingDownloadAutoClose();",
+  );
+
+  const didFinishNav = after(standalone, "void ZanStandaloneWebContentsHost::DidFinishNavigation(");
+  assert.ok(didFinishNav.includes("navigation_handle->GetNavigationId()"));
+  assert.ok(didFinishNav.includes("navigation_handle->IsDownload()"));
+  assert.ok(didFinishNav.includes("navigation_handle->HasCommitted()"));
+  assert.ok(didFinishNav.includes("ShouldArmStandaloneDownloadAutoCloseOnNavigationFinish("));
+  inOrder(
+    didFinishNav,
+    "active_primary_main_frame_nav_id_.has_value()",
+    "download_auto_close_armed_ =",
+  );
+
+  const invalidate = after(standalone, "void ZanStandaloneWebContentsHost::InvalidatePendingDownloadAutoClose()");
+  inOrder(
+    invalidate,
+    "weak_ptr_factory_.InvalidateWeakPtrs();",
+    "download_close_scheduled_ = false;",
+  );
+  inOrder(
+    invalidate,
+    "download_close_scheduled_ = false;",
+    "download_item_observations_.RemoveAllObservations();",
+  );
+
+  const detach = after(standalone, "void ZanStandaloneWebContentsHost::DetachForPromoteOrDestroy(");
+  inOrder(
+    detach,
+    "active_primary_main_frame_nav_id_.reset();",
+    "download_auto_close_armed_ = false;",
+  );
+  inOrder(
+    detach,
+    "++main_frame_nav_generation_;",
+    "InvalidatePendingDownloadAutoClose();",
+  );
+  inOrder(
+    detach,
+    "InvalidatePendingDownloadAutoClose();",
+    "download_manager_observation_.Reset();",
+  );
+  const goingDown = after(standalone, "void ZanStandaloneWebContentsHost::ManagerGoingDown(");
+  inOrder(
+    goingDown,
+    "active_primary_main_frame_nav_id_.reset();",
+    "download_auto_close_armed_ = false;",
+  );
+  inOrder(
+    goingDown,
+    "++main_frame_nav_generation_;",
+    "InvalidatePendingDownloadAutoClose();",
+  );
+  inOrder(
+    goingDown,
+    "InvalidatePendingDownloadAutoClose();",
+    "download_manager_observation_.Reset();",
+  );
+
+  // Download attribution, Chromium DownloadUIController decision parity, and
+  // async PostTask -> CloseIfStillEmptyForDownload(expected_generation) -> web_contents_->Close().
+  assert.ok(standalone.includes("content::DownloadItemUtils::GetWebContents(item) == web_contents_.get()"));
+  assert.ok(standalone.includes("ShouldObserveStandaloneDownloadItem("));
+  assert.ok(standalone.includes("ShouldAutoCloseStandaloneOnDownload("));
+  assert.ok(standalone.includes("download::DOWNLOAD_INTERRUPT_REASON_FILE_BLOCKED"));
+  assert.ok(standalone.includes("download::DownloadItem::InsecureDownloadStatus::SILENT_BLOCK"));
+  assert.ok(standalone.includes("web_contents_->GetController().IsInitialNavigation()"));
+  const maybeClose = after(standalone, "void ZanStandaloneWebContentsHost::MaybeAutoCloseForDownload(");
+  inOrder(
+    maybeClose,
+    "download_close_scheduled_ = true;",
+    "base::SequencedTaskRunner::GetCurrentDefault()->PostTask(",
+  );
+  assert.ok(maybeClose.includes("&ZanStandaloneWebContentsHost::CloseIfStillEmptyForDownload"));
+  assert.ok(maybeClose.includes("weak_ptr_factory_.GetWeakPtr(), expected_generation"));
+  const asyncClose = after(standalone, "void ZanStandaloneWebContentsHost::CloseIfStillEmptyForDownload(");
+  inOrder(
+    asyncClose,
+    "!download_auto_close_armed_",
+    "web_contents_->Close();",
+  );
+  inOrder(
+    asyncClose,
+    "expected_generation != main_frame_nav_generation_",
+    "web_contents_->Close();",
+  );
+  inOrder(
+    asyncClose,
+    "web_contents_->GetController().IsInitialNavigation()",
+    "web_contents_->Close();",
+  );
+
+  // Both Little Zan and Peek route WebContents::Close() to closing their widget.
+  assert.ok(littleZan.includes("void CloseContents(content::WebContents*) override { widget_->Close(); }"));
+  assert.ok(peek.includes("void ZanPeekWidget::CloseContents(content::WebContents* source) { if (source == contents_.get()) { Close(); } }"));
+});
+
 test("sidebar overlay declares its Chromium header dependencies", () => {
   const h = overlay("zan_invar_sidebar.h");
   for (const include of ["base/memory/raw_ptr_exclusion.h", "chrome/browser/ui/zan/zan_hooks.h"]) {
