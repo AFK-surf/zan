@@ -4863,7 +4863,7 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
   if (method == "setSidebarWidth") {
     auto width = params.FindInt("width");
     const bool flying = shell_view_ && shell_view_->flyout_layout_active();
-    if (!width || (flying ? *width <= 0 : (*width < 160 || *width > 520))) {
+    if (!width || (flying ? *width <= 0 : (*width < zan::kZanSidebarUncollapsedMinWidthDip || *width > 520))) {
       Reply(reply_surface_id, req_id, false, base::Value("invalid_width"));
       return;
     }

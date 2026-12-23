@@ -42,6 +42,7 @@ template<class T> class AutoReset {
   T saved_;
 };
 }
+#include "chrome/browser/ui/zan/zan_frame_spacing.h"
 namespace zan { inline bool IsShellEnabled() { return true; } constexpr int kZanShellViewId=1; }
 namespace ui {
 enum class EventType { kGestureTapDown, kGestureScrollBegin, kGestureScrollUpdate, kGestureEnd };
@@ -195,6 +196,27 @@ int main() {
     assert(ZanInvarLoader::Get()->last_action == 4);  // still marked as a resize
     assert(target.controller.saved == 320 && target.controller.writes == 1);
     assert(target.target_collapse_state_.collapsed && target.controller.pins == 0);
+    // Narrow 1-column traffic-lights-only floor (80 DIP).
+    assert(rpc.ResizeSidebarToWidth(80) == 80);
+    assert(rpc.ResizeSidebarToWidth(60) == 80);
+  }
+  {
+    // Docked resize reaches 80 DIP uncollapsed and only collapses at <= 56 DIP.
+    VerticalTabStripRegionView slim(160, 400);
+    ZanSidebarResizeArea slim_handle(&slim);
+    slim.resize_area_.ptr = &slim_handle;
+    assert(slim_handle.OnMousePressed({}));
+    slim.OnResize(-80, false);
+    assert(!slim.target_collapse_state_.collapsed && slim.uncollapsed_width() == 80);
+    slim.OnResize(-80, true);
+    assert(!slim.target_collapse_state_.collapsed && slim.controller.saved == 80);
+    // Dragging to 64 DIP stays uncollapsed and clamps to 80 DIP.
+    assert(slim_handle.OnMousePressed({}));
+    slim.OnResize(-16, false);
+    assert(!slim.target_collapse_state_.collapsed && slim.uncollapsed_width() == 80);
+    // Dragging to 56 DIP snaps to collapsed.
+    slim.OnResize(-24, true);
+    assert(slim.target_collapse_state_.collapsed && slim.controller.collapse_requests == 1);
   }
   for (auto [saved, available] : {std::pair{300, 300}, std::pair{400, 260}}) {
     const int move = saved == 400 ? -36 : 36;
