@@ -7,6 +7,7 @@
 #include <stdlib.h>
 
 #include "iv_gpu.h"
+#include "pion_gpu_host.h"
 #include "zan_gpu_win_api.h"
 
 static_assert(static_cast<size_t>(ZAN_MAX_FRAME) == static_cast<size_t>(IV_MAX_BYTES),
@@ -32,7 +33,8 @@ void* win_create_device(void* device,
                         void* queue,
                         uint64_t epoch,
                         uint32_t max_abi,
-                        uint32_t caps) {
+                        uint32_t caps,
+                        const void* gpu3d_api) {
   if (!device || !queue) {
     return nullptr;
   }
@@ -44,7 +46,7 @@ void* win_create_device(void* device,
   d.epoch = epoch;
   d.native.d3d11.device = device;
   d.native.d3d11.context = queue;
-  d.gpu3d_api = nullptr;
+  d.gpu3d_api = gpu3d_api;
   d.live_bytes = 0;
 
   iv_gpu* gpu = nullptr;
@@ -65,12 +67,14 @@ void* win_create_device(void* device,
 }
 
 void* win_create(void* device, void* queue, uint64_t epoch) {
-  return win_create_device(device, queue, epoch, IV_WIRE_V1, 0);
+  return win_create_device(device, queue, epoch, IV_WIRE_V1, 0, nullptr);
 }
 
 void* win_create2(void* device, void* queue, uint64_t epoch) {
-  return win_create_device(device, queue, epoch, IV_WIRE_V2,
-                           IV_CAP_SHADER | IV_CAP_LAYER);
+  return win_create_device(
+      device, queue, epoch, IV_WIRE_V2,
+      IV_CAP_SHADER | IV_CAP_LAYER | IV_CAP_MESH | IV_CAP_GPU3D,
+      pion_gpu_host_api_v1());
 }
 
 size_t win_take_report(void* handle, uint8_t* dst, size_t capacity) {

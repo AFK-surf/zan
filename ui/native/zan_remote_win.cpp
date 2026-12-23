@@ -89,7 +89,7 @@ int win_start(void* ctx, void (*wake)(void*), ZanRemoteWinPacket send, uint64_t 
       wake,
       win_packet,
       nullptr,
-      reports ? static_cast<uint32_t>(IV_CAP_SHADER | IV_CAP_LAYER) : 0u,
+      reports ? static_cast<uint32_t>(IV_CAP_SHADER | IV_CAP_LAYER | IV_CAP_MESH | IV_CAP_GPU3D) : 0u,
       0,
       0,
   };

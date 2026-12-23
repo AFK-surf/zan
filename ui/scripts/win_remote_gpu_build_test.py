@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib.util
+import json
 from pathlib import Path
 import subprocess
 import tempfile
@@ -10,6 +11,7 @@ import tomllib
 import unittest
 
 SCRIPTS = Path(__file__).resolve().parent
+SAMPLE_GPU_REV = "aad4f2dae12edb14f828edc074199b114450c67d"
 
 
 def _load_module(name: str, filename: str):
@@ -76,11 +78,17 @@ class WinRemoteGpuBuildTest(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
 
-    def _populate_gpu_tree(self):
+    def _populate_gpu_tree(self) -> Path:
         files = {
             "ui/native/zan_gpu_win.cpp": "// gpu win\n",
             "ui/native/zan_gpu_win_api.h": "// gpu win api\n",
             "engine/overlay/gpu/ipc/service/zan/zan_gpu_api.h": "// gpu api\n",
+            "ui/deps/invar/pion.lock": (
+                "version = 1\n\n[[package]]\nname = \"gpu\"\n"
+                "git = \"https://github.com/AFK-surf/pion-native.git\"\n"
+                f"rev = \"{SAMPLE_GPU_REV}\"\n"
+                "subdir = \"packages/gpu\"\n"
+            ),
             "ui/deps/invar/packages/host/wire/iv_wire.c": "// wire c\n",
             "ui/deps/invar/packages/host/wire/iv_wire.h": "// wire h\n",
             "ui/deps/invar/packages/host/remote/iv_gpu.h": "// iv gpu h\n",
@@ -91,6 +99,15 @@ class WinRemoteGpuBuildTest(unittest.TestCase):
             p = self.root / rel
             p.parent.mkdir(parents=True, exist_ok=True)
             p.write_text(content, encoding="utf-8")
+        return self._populate_gpu_native_dir(
+            self.root / "pion_cache" / "git" / "checkouts" / SAMPLE_GPU_REV / "packages" / "gpu" / "native"
+        )
+
+    def _populate_gpu_native_dir(self, gpu_dir: Path) -> Path:
+        gpu_dir.mkdir(parents=True, exist_ok=True)
+        for name in build_win_gpu.GPU_NATIVE_FILES:
+            (gpu_dir / name).write_text(f"// {name}\n", encoding="utf-8")
+        return gpu_dir
 
     def test_gpu_exports_parser_and_anti_fake_green_gate(self):
         self.assertEqual(
@@ -127,22 +144,122 @@ class WinRemoteGpuBuildTest(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "Unparseable dumpbin /exports row"):
             build_win_gpu.parse_dumpbin_exports(fwd)
 
-    def test_gpu_cache_key_changes_with_source_flags_and_default_out(self):
-        self._populate_gpu_tree()
+    def _fake_fetch_payload(self, gpu_pkg_dir: Path, *, ok: bool = True, source: str = "git", extra_gpu: bool = False) -> str:
+        pkgs = [
+            {"name": "host_gpu3d", "canon_id": "host_gpu3d", "dir": str(self.root / "ui/deps/invar/packages/host_gpu3d"), "source": "path"},
+            {"name": "gpu", "canon_id": "gpu", "dir": str(gpu_pkg_dir), "source": source},
+        ]
+        if extra_gpu:
+            pkgs.append({"name": "gpu", "canon_id": "gpu2", "dir": str(gpu_pkg_dir), "source": source})
+        return json.dumps({"ok": ok, "packages": pkgs})
+
+    def test_resolve_gpu_native_uses_pionc_fetch_json_and_override(self):
+        gpu_dir = self._populate_gpu_tree()
+        gpu_pkg_dir = gpu_dir.parent
+
+        # 1. Explicit --gpu-native-dir or ZAN_GPU_NATIVE_DIR skips pionc completely.
+        got_arg = build_win_gpu.resolve_gpu_native_dir(
+            self.root,
+            env={},
+            base_cwd=self.root,
+            gpu_native_dir=gpu_dir,
+            run=lambda *a, **k: self.fail("should not invoke pionc when gpu_native_dir is passed"),
+        )
+        self.assertEqual(got_arg, gpu_dir)
+        got_env = build_win_gpu.resolve_gpu_native_dir(
+            self.root,
+            env={"ZAN_GPU_NATIVE_DIR": str(gpu_dir.relative_to(self.root))},
+            base_cwd=self.root,
+            run=lambda *a, **k: self.fail("should not invoke pionc when ZAN_GPU_NATIVE_DIR is set"),
+        )
+        self.assertEqual(got_env, gpu_dir.resolve())
+
+        # 2. Default resolves via `pionc fetch --locked --json packages/host_gpu3d` (respects --offline / PION_OFFLINE).
+        caller_cwd = self.root / "caller"
+        caller_cwd.mkdir(parents=True, exist_ok=True)
+        seen_calls: list[tuple[list[str], str]] = []
+
+        def fake_fetch(cmd, *, cwd, env, **_):
+            seen_calls.append((list(cmd), cwd))
+            return subprocess.CompletedProcess(cmd, 0, stdout=self._fake_fetch_payload(gpu_pkg_dir))
+
+        got = build_win_gpu.resolve_gpu_native_dir(
+            self.root,
+            env={"PIONC": "mock-pionc"},
+            base_cwd=caller_cwd,
+            run=fake_fetch,
+        )
+        self.assertEqual(got, gpu_dir)
+        self.assertEqual(seen_calls[-1][0], ["mock-pionc", "fetch", "--locked", "--json", "packages/host_gpu3d"])
+        self.assertEqual(Path(seen_calls[-1][1]), self.root / "ui" / "deps" / "invar")
+
+        got_off = build_win_gpu.resolve_gpu_native_dir(
+            self.root,
+            env={"PIONC": "mock-pionc", "PION_OFFLINE": "1"},
+            base_cwd=caller_cwd,
+            run=fake_fetch,
+        )
+        self.assertEqual(got_off, gpu_dir)
+        self.assertEqual(
+            seen_calls[-1][0],
+            ["mock-pionc", "fetch", "--locked", "--json", "--offline", "packages/host_gpu3d"],
+        )
+
+        # 3. Rejects non-git gpu package, duplicate git gpu packages, error payloads, or missing files.
+        with self.assertRaisesRegex(RuntimeError, "unique git-sourced 'gpu' package"):
+            build_win_gpu.resolve_gpu_native_dir(
+                self.root, env={}, base_cwd=self.root,
+                run=lambda cmd, **_: subprocess.CompletedProcess(cmd, 0, stdout=self._fake_fetch_payload(gpu_pkg_dir, source="path")),
+            )
+        with self.assertRaisesRegex(RuntimeError, "unique git-sourced 'gpu' package"):
+            build_win_gpu.resolve_gpu_native_dir(
+                self.root, env={}, base_cwd=self.root,
+                run=lambda cmd, **_: subprocess.CompletedProcess(cmd, 0, stdout=self._fake_fetch_payload(gpu_pkg_dir, extra_gpu=True)),
+            )
+        with self.assertRaisesRegex(RuntimeError, "returned error payload"):
+            build_win_gpu.resolve_gpu_native_dir(
+                self.root, env={}, base_cwd=self.root,
+                run=lambda cmd, **_: subprocess.CompletedProcess(cmd, 0, stdout=self._fake_fetch_payload(gpu_pkg_dir, ok=False)),
+            )
+        (gpu_dir / "pion_gpu_d3d11.c").unlink()
+        with self.assertRaisesRegex(RuntimeError, "Missing pion-native gpu files"):
+            build_win_gpu.resolve_gpu_native_dir(
+                self.root, env={}, base_cwd=self.root, gpu_native_dir=gpu_dir,
+            )
+
+    def test_gpu_cache_key_changes_with_source_flags_and_gpu_native(self):
+        gpu_dir = self._populate_gpu_tree()
         self.assertEqual(build_win_gpu.default_out_path(test_faults=False), "ui/out/zan_invar_gpu.dll")
         self.assertEqual(build_win_gpu.default_out_path(test_faults=True), "ui/out/zan_invar_gpu_test.dll")
-        k_prod = build_win_gpu.compute_cache_key(self.root, toolchain_id="tc1", test_faults=False, linker_flags=[])
-        k_test = build_win_gpu.compute_cache_key(self.root, toolchain_id="tc1", test_faults=True, linker_flags=[])
-        k_lld = build_win_gpu.compute_cache_key(self.root, toolchain_id="tc1", test_faults=False, linker_flags=["-fuse-ld=lld"])
-        k_tc2 = build_win_gpu.compute_cache_key(self.root, toolchain_id="tc2", test_faults=False, linker_flags=[])
-        k_cc2 = build_win_gpu.compute_cache_key(self.root, toolchain_id="tc1", test_faults=False, cc="other-cc", linker_flags=[])
+        k_prod = build_win_gpu.compute_cache_key(
+            self.root, gpu_native_dir=gpu_dir, toolchain_id="tc1", test_faults=False, linker_flags=[]
+        )
+        k_test = build_win_gpu.compute_cache_key(
+            self.root, gpu_native_dir=gpu_dir, toolchain_id="tc1", test_faults=True, linker_flags=[]
+        )
+        k_lld = build_win_gpu.compute_cache_key(
+            self.root, gpu_native_dir=gpu_dir, toolchain_id="tc1", test_faults=False, linker_flags=["-fuse-ld=lld"]
+        )
+        k_tc2 = build_win_gpu.compute_cache_key(
+            self.root, gpu_native_dir=gpu_dir, toolchain_id="tc2", test_faults=False, linker_flags=[]
+        )
+        k_cc2 = build_win_gpu.compute_cache_key(
+            self.root, gpu_native_dir=gpu_dir, toolchain_id="tc1", test_faults=False, cc="other-cc", linker_flags=[]
+        )
         self.assertEqual(len({k_prod, k_test, k_lld, k_tc2, k_cc2}), 5)
         (self.root / "ui/deps/invar/packages/host/native/win_d3d_core.h").write_text("// changed\n", encoding="utf-8")
-        k_prod_2 = build_win_gpu.compute_cache_key(self.root, toolchain_id="tc1", test_faults=False, linker_flags=[])
+        k_prod_2 = build_win_gpu.compute_cache_key(
+            self.root, gpu_native_dir=gpu_dir, toolchain_id="tc1", test_faults=False, linker_flags=[]
+        )
         self.assertNotEqual(k_prod, k_prod_2)
+        (gpu_dir / "pion_gpu_d3d11.c").write_text("// changed d3d11\n", encoding="utf-8")
+        k_prod_3 = build_win_gpu.compute_cache_key(
+            self.root, gpu_native_dir=gpu_dir, toolchain_id="tc1", test_faults=False, linker_flags=[]
+        )
+        self.assertNotEqual(k_prod_2, k_prod_3)
 
     def test_gpu_build_uses_cas_hit_and_verifies_exports(self):
-        self._populate_gpu_tree()
+        gpu_dir = self._populate_gpu_tree()
         cas = self.root / "cas"
         out = self.root / "ui/out/zan_invar_gpu.dll"
         seen: list[list[str]] = []
@@ -157,13 +274,19 @@ class WinRemoteGpuBuildTest(unittest.TestCase):
                 target.write_bytes(b"MZ-built")
             return subprocess.CompletedProcess(cmd, 0, stdout="")
 
-        env = {"CC": "mock-cc", "CXX": "mock-cxx", "ZAN_WIN_DUMPBIN": "mock-dumpbin",
-               "ZAN_CPP_CAS_DIR": str(cas), "WIN_TC_ID": "clang-test"}
-        build_win_gpu.build_win_gpu(self.root, out, test_faults=False, env=env, run=fake_run)
-        self.assertEqual(len(seen), 3)  # iv_wire.c, zan_invar_gpu.dll, dumpbin /exports
+        env = {
+            "CC": "mock-cc", "CXX": "mock-cxx", "ZAN_WIN_DUMPBIN": "mock-dumpbin",
+            "ZAN_CPP_CAS_DIR": str(cas), "WIN_TC_ID": "clang-test",
+            "ZAN_GPU_NATIVE_DIR": str(gpu_dir),
+        }
+        build_win_gpu.build_win_gpu(self.root, out, test_faults=False, env=env, base_cwd=self.root, run=fake_run)
+        # iv_wire.c, pion_gpu.c, pion_gpu_d3d11.c, zan_invar_gpu.dll, dumpbin /exports
+        self.assertEqual(len(seen), 5)
+        self.assertIn("-DPION_GPU_HOST_ONLY", seen[1])
+        self.assertIn("-DPION_GPU_HOST_ONLY", seen[2])
         seen.clear()
         out.unlink()
-        build_win_gpu.build_win_gpu(self.root, out, test_faults=False, env=env, run=fake_run)
+        build_win_gpu.build_win_gpu(self.root, out, test_faults=False, env=env, base_cwd=self.root, run=fake_run)
         # Cache hit skips compilation but still runs dumpbin /exports.
         self.assertEqual(seen, [["mock-dumpbin", "/exports", str(out)]])
         self.assertEqual(out.read_bytes(), b"MZ-built")
