@@ -928,7 +928,7 @@ pub fn build_settings_panel(
       } else {
         was_closed_for_slide.v = true
         tips.group.dismiss()
-        if view::transition_now() {
+        if view::transition_now() && !shell_instant_close.untracked(dlg_wrap) {
           let close_ms = if ui::reduced_motion() && SK_CLOSE_MS > MO_REDUCED_MS { MO_REDUCED_MS } else { SK_CLOSE_MS }
           shell_go(way, dlg_wrap, 0.0, SK_CLOSE_MS)
           shell_go(fade, dlg_wrap, 0.0, SK_CLOSE_MS)

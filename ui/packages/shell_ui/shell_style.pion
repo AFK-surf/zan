@@ -929,11 +929,23 @@ pub fn shell_reveal(
   ShellReveal::{ way, fade, node: v, from_scale, enter_ms, fade_ms: f_ms, spring }
 }
 
+///| Provided as `true` by a host-owned transient overlay window that hides and parks immediately on close.
+///| Inside such a surface, `shell_closes` and keep-alive panels settle immediately instead of starting an unseen
+///| exit animation that would stay frozen while parked and flash over the next overlay (e.g. `Cmd+T`).
+pub let shell_instant_close : ui::Context[Bool] =
+  ui::Context::new(fn() -> Bool { false })
+
 ///| `close` told as a person's act within `v` (`view::transition`): the app's views move only for a cause, so a
 ///| `show(..., leave=)` plays its way out only when what closes it is told inside one. Wrap the closes a person
 ///| makes from inside a surface (Cancel, the scrim, Escape) so the exit plays; closes from elsewhere stay instant.
 pub fn shell_closes(v : view::View, close : () -> Unit) -> () -> Unit {
-  fn() { view::transition(close, within=v) }
+  fn() {
+    if shell_instant_close.untracked(v) {
+      close()
+    } else {
+      view::transition(close, within=v)
+    }
+  }
 }
 
 ///| Opacity 0 -> 1 as drawn on `n` (front-loaded when the reveal has a `fade_ms`).

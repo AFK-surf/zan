@@ -97,7 +97,7 @@ test "Settings opens rising and fading in, frame by frame, with no jump, and res
   })
 }
 
-test "Settings closing lets go of presses on its first frame" {
+test "Settings closing in transient overlay settles dormant immediately and never ghosts over next Cmd+T" {
   with_zan_test_globals(fn() {
     let (t, store) = mo_open(19502)
     store.apply_snapshot(parse_snapshot_json(mo_snapshot(true, "about", 2)))
@@ -106,16 +106,18 @@ test "Settings closing lets go of presses on its first frame" {
     let (gx, gy, gw, gh) = t.get(view::Role::Button, label="General").rect
     let (cx, cy) = (gx + gw / 2.0, gy + gh / 2.0)
     debug_assert(t.press_lands_at(cx, cy) == "pressed", "open: a press on General is the button's")
-    // (Escape: a person's close, played out)
+    // Escape invokes overlayClose, which immediately hides and parks ZanOverlayWidget.
+    // Settings must settle dormant immediately rather than leaving a 120ms close animation frozen.
     t.key(ui::key_escape)
-    t.frame(ms=16.0)
-    let (_, a) = mo_words(t, "Zan Browser")
-    debug_assert(a > 0.0, "the first frame of closing still draws Settings going (alpha \{a})")
-    debug_assert(t.press_lands_at(cx, cy) != "pressed", "the first frame of closing: a press there no longer lands on Settings")
-    t.run_for(300.0)
-    t.draw()
-    let (gone, _) = mo_words(t, "Zan Browser")
-    debug_assert(gone < 0.0, "closed and gone after its 120ms")
+    t.frame(ms=5.0)
+    debug_assert(t.query(view::Role::Dialog, label="Settings") is None, "Settings must be dormant immediately on overlayClose")
+    debug_assert(t.press_lands_at(cx, cy) != "pressed", "closed Settings must not intercept presses")
+    // Simulate immediate Cmd+T reopen (10ms after Escape, well inside SK_CLOSE_MS = 120ms).
+    store.apply_overlay_only(OverlayState::{ open: true, seq: 3, intent: "newTab", ov_scope: "all", initial_query: "", anchor: PopupRect::empty() })
+    t.frame(ms=5.0)
+    let (gone, a) = mo_words(t, "Zan Browser")
+    debug_assert(gone < 0.0 && a == 0.0, "opening Cmd+T right after closing Settings must never draw Settings (y=\{gone}, alpha=\{a})")
+    debug_assert(t.query(view::Role::Dialog, label="Settings") is None, "Settings must stay dormant when Cmd+T opens")
     t.dispose()
   })
 }
