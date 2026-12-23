@@ -223,6 +223,27 @@ def needs_windows(source: str) -> bool:
     return False
 
 
+# Pure-Python/POSIX-gated suites fully covered by Linux native-ui-offline whose synthetic
+# fixtures contain Win32 literals (e.g. "#include <windows.h>") that match needs_windows().
+LINUX_COVERED_TESTS = frozenset({
+    "check_pr_budget_test.py",  # cases 1-11 test check_win_sdk_headers.py text/git logic; case 12 is POSIX-only
+})
+
+
+def discover_tests(*, windows_only: bool = False) -> tuple[list[str], list[str]]:
+    cc_tests = sorted(glob.glob(os.path.join("ui", "scripts", "*_test.cc")))
+    py_tests = sorted(glob.glob(os.path.join("ui", "scripts", "*_test.py")))
+    if windows_only:
+        cc_tests = [src for src in cc_tests if needs_windows(src)]
+        py_tests = [
+            src for src in py_tests
+            if os.path.basename(src) not in LINUX_COVERED_TESTS and needs_windows(src)
+        ]
+        if not cc_tests or UPDATER_TEST not in map(os.path.basename, py_tests):
+            raise RuntimeError("Windows test discovery lost C++ tests or updater parity")
+    return cc_tests, py_tests
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--windows-only", action="store_true", help="Linux runs the full offline suite alongside this job")
@@ -250,14 +271,7 @@ def _main(stats: str, windows_only: bool = False) -> int:
     cxx = os.environ["CXX"]
     os.makedirs(os.path.join("ui", "out"), exist_ok=True)
     base_cxx = [cxx, *linker_flags(cxx), "-std=c++20", "-Wall", "-Wextra", "-Werror", "-Iengine/overlay"]
-    cc_tests = sorted(glob.glob(os.path.join("ui", "scripts", "*_test.cc")))
-    py_tests = sorted(glob.glob(os.path.join("ui", "scripts", "*_test.py")))
-
-    if windows_only:
-        cc_tests = [src for src in cc_tests if needs_windows(src)]
-        py_tests = [src for src in py_tests if needs_windows(src)]
-        if not cc_tests or UPDATER_TEST not in map(os.path.basename, py_tests):
-            raise RuntimeError("Windows test discovery lost C++ tests or updater parity")
+    cc_tests, py_tests = discover_tests(windows_only=windows_only)
 
     tasks: list[tuple[str, str, list[list[str]]]] = []
     for src in cc_tests:

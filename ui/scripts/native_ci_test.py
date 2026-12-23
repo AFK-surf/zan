@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -2118,6 +2119,158 @@ class NativeCI(unittest.TestCase):
             proc = subprocess.run(["bash", "-c", harness_sh], capture_output=True, text=True)
             self.assertEqual(proc.returncode, want_rc, (remote_rc, gpu_rc, proc.stdout, proc.stderr))
             self.assertIn(f"GPU_LOG_MARKER_{remote_rc}_{gpu_rc}", proc.stdout, (remote_rc, gpu_rc))
+
+    def test_macos_leak_self_check_pairs_overlap_remote_test_bounded(self):
+        verify_text = (SCRIPTS / "verify-native-ui.sh").read_text(encoding="utf-8")
+        launch_start = verify_text.index("  SELF_CHECKS=()\n")
+        remote_marker = '  ZAN_REMOTE_DEFER_GPU_DIR="$SELF_DIR/remote-gpu"'
+        launch_end = verify_text.index(remote_marker, launch_start)
+        launch_block = verify_text[launch_start:launch_end]
+        drain_start = verify_text.index("  T_SC_MS=", launch_end)
+        drain_marker = '  echo "[timing] leak_self_check_tail:'
+        drain_end = verify_text.index("\n", verify_text.index(drain_marker, drain_start)) + 1
+        drain_block = verify_text[drain_start:drain_end]
+
+        self.assertNotIn('wait "${SELF_CHECKS[', launch_block, "no self-check barrier may precede remote_test.sh")
+        self.assertIn('wait "${SELF_CHECKS[$n]}"', drain_block)
+        self.assertIn("LEAK_GATE_SELF_CHECK_OK: 14/14 failed as they must", drain_block)
+
+        if os.name == "nt":
+            # POSIX shell execution runs in native-ui-offline; on Windows "bash" resolves to the WSL stub.
+            return
+
+        stub_leak_py = self.root / "stub_leak.py"
+        stub_leak_py.write_text(
+            "import fcntl, os, sys, time\n"
+            "from pathlib import Path\n"
+            "def fail(code, msg):\n"
+            '    print(f"FAIL: Leak gate: {msg}", flush=True)\n'
+            "    raise SystemExit(code)\n"
+            'env = os.environ\n'
+            'if env.get("ZAN_LEAK_STRETCH") == "oops": fail(2, "ZAN_LEAK_STRETCH=oops is not")\n'
+            'if env.get("ZAN_LEAK_STRETCH") == "0": fail(2, "ZAN_LEAK_STRETCH=0 is not")\n'
+            'if env.get("ZAN_LEAK_LIMIT_KB") == "0": fail(2, "ZAN_LEAK_LIMIT_KB=0 is not")\n'
+            'if env.get("ZAN_LEAK_LONG") == "yes": fail(2, "ZAN_LEAK_LONG=yes is not")\n'
+            'if env.get("ZAN_LEAK_SURFACE") == "bogus": fail(2, "ZAN_LEAK_SURFACE=bogus is not")\n'
+            'if env.get("ZAN_LEAK_SURFACE") == "toast" and env.get("ZAN_LEAK_SELFTEST_SURFACE") == "overlay":\n'
+            '    fail(2, "ZAN_LEAK_SELFTEST_SURFACE=overlay is not measured with ZAN_LEAK_SURFACE=toast")\n'
+            'if env.get("ZAN_LEAK_BOTH") == "yes": fail(2, "ZAN_LEAK_BOTH=yes is not")\n'
+            'if env.get("ZAN_LEAK_BOTH") == "1" and env.get("ZAN_LEAK_LONG") == "1":\n'
+            '    fail(2, "ZAN_LEAK_BOTH=1 cannot be combined with")\n'
+            'if env.get("ZAN_LEAK_BOTH") == "1" and env.get("ZAN_LEAK_STRETCH") == "10":\n'
+            '    fail(2, "ZAN_LEAK_BOTH=1 cannot be combined with")\n'
+            'if env.get("ZAN_LEAK_BOTH") == "1" and env.get("ZAN_LEAK_LIMIT_KB") == "5":\n'
+            '    fail(2, "ZAN_LEAK_BOTH=1 cannot be combined with")\n'
+            'if env.get("ZAN_LEAK_SELFTEST_BLIND") == "7": cid = "6"\n'
+            'elif env.get("ZAN_LEAK_SELFTEST_SURFACE") == "sidebar": cid = "7"\n'
+            'elif env.get("ZAN_LEAK_SELFTEST_SURFACE") == "overlay": cid = "8"\n'
+            'elif env.get("ZAN_LEAK_SELFTEST_SURFACE") == "toast": cid = "9"\n'
+            'else: fail(99, "unexpected stub invocation")\n'
+            'trace = Path(env["STUB_TRACE_DIR"])\n'
+            'lock_path = trace / "lock"\n'
+            'active_path = trace / "active"\n'
+            'max_path = trace / "max_active"\n'
+            "def update_active(delta):\n"
+            '    with open(lock_path, "a+", encoding="utf-8") as lf:\n'
+            "        fcntl.flock(lf.fileno(), fcntl.LOCK_EX)\n"
+            '        cur = int(active_path.read_text(encoding="utf-8").strip()) if active_path.exists() else 0\n'
+            '        cur += delta\n'
+            '        active_path.write_text(f"{cur}\\n", encoding="utf-8")\n'
+            "        if delta > 0:\n"
+            '            mx = int(max_path.read_text(encoding="utf-8").strip()) if max_path.exists() else 0\n'
+            "            if cur > mx:\n"
+            '                max_path.write_text(f"{cur}\\n", encoding="utf-8")\n'
+            "update_active(1)\n"
+            "try:\n"
+            '    (trace / f"{cid}.started").touch()\n'
+            '    if cid in ("8", "9") and (not (trace / "6.done").exists() or not (trace / "7.done").exists()):\n'
+            '        with open(trace / "order_errors", "a", encoding="utf-8") as ef:\n'
+            '            ef.write("pair2_before_pair1_done\\n")\n'
+            '    if cid == "6":\n'
+            "        deadline = time.monotonic() + 5.0\n"
+            '        while not (trace / "remote.seen").exists():\n'
+            "            if time.monotonic() >= deadline:\n"
+            '                with open(trace / "order_errors", "a", encoding="utf-8") as ef:\n'
+            '                    ef.write("remote_timeout\\n")\n'
+            "                raise SystemExit(98)\n"
+            "            time.sleep(0.01)\n"
+            '        fail(5, "overlay: the process\'s memory could not be read after stretch 2 of measurement 1")\n'
+            '    if cid == "7":\n'
+            "        time.sleep(0.05)\n"
+            '        fail(80, "sidebar keeps at least 4096 KB")\n'
+            '    if cid == "8":\n'
+            "        time.sleep(0.05)\n"
+            '        if env.get("STUB_FAIL_OVERLAY") == "1":\n'
+            '            fail(80, "wrong overlay message")\n'
+            '        fail(80, "overlay keeps at least 4096 KB")\n'
+            "    time.sleep(0.05)\n"
+            '    fail(80, "toast keeps at least 4096 KB")\n'
+            "finally:\n"
+            "    update_active(-1)\n"
+            '    (trace / f"{cid}.done").touch()\n',
+            encoding="utf-8",
+        )
+        stub_leak = self.root / "stub_leak.sh"
+        stub_leak.write_text(
+            f"#!/usr/bin/env bash\nexec {shlex.quote(sys.executable)} {shlex.quote(str(stub_leak_py))} \"$@\"\n",
+            encoding="utf-8",
+        )
+        stub_leak.chmod(0o755)
+
+        for fail_overlay, want_rc in ((0, 0), (1, 1)):
+            trace = self.root / f"sc_trace_{fail_overlay}"
+            self_dir = self.root / f"sc_self_{fail_overlay}"
+            trace.mkdir(parents=True, exist_ok=True)
+            self_dir.mkdir(parents=True, exist_ok=True)
+            remote_sh = (
+                f'deadline=$((SECONDS + 5))\n'
+                f'while [ ! -f "{trace}/6.started" ]; do\n'
+                f'  if [ "$SECONDS" -ge "$deadline" ]; then echo "check6_not_started" >>"{trace}/order_errors"; exit 1; fi\n'
+                f"  sleep 0.01\n"
+                f"done\n"
+                f'if [ -f "{trace}/6.done" ]; then echo "check6_finished_before_remote" >>"{trace}/order_errors"; fi\n'
+                f'touch "{trace}/remote.seen"\n'
+            )
+            harness_sh = (
+                "set -euo pipefail\n"
+                "t_ms() { echo 0; }\n"
+                f'SELF_DIR="{self_dir}"\n'
+                f'LEAK_BIN="{stub_leak}"\n'
+                'DYLIB="dummy.dylib"\n'
+                f'STUB_TRACE_DIR="{trace}"\n'
+                f"STUB_FAIL_OVERLAY={fail_overlay}\n"
+                "export STUB_TRACE_DIR STUB_FAIL_OVERLAY\n"
+                f"{launch_block}\n"
+                f"{remote_sh}\n"
+                f"{drain_block}\n"
+            )
+            proc = subprocess.run(["bash", "-c", harness_sh], capture_output=True, text=True)
+            self.assertEqual(proc.returncode, want_rc, (fail_overlay, proc.stdout, proc.stderr))
+            self.assertFalse((trace / "order_errors").exists(), (trace / "order_errors").read_text(encoding="utf-8") if (trace / "order_errors").exists() else "")
+            self.assertLessEqual(int((trace / "max_active").read_text(encoding="utf-8").strip()), 2)
+            self.assertTrue((trace / "remote.seen").exists())
+            if fail_overlay == 0:
+                self.assertIn("LEAK_GATE_SELF_CHECK_OK: 14/14 failed as they must", proc.stdout)
+            else:
+                self.assertIn("overlay keeps at least", proc.stderr)
+                self.assertIn("wrong overlay message", proc.stderr)
+
+    def test_run_win_tests_excludes_linux_covered_budget_suite_only_on_windows_only(self):
+        old_cwd = os.getcwd()
+        try:
+            os.chdir(SCRIPTS.parent.parent)
+            cc_all, py_all = run_win_tests.discover_tests(windows_only=False)
+            cc_win, py_win = run_win_tests.discover_tests(windows_only=True)
+            all_names = {os.path.basename(p) for p in py_all}
+            win_names = {os.path.basename(p) for p in py_win}
+            self.assertTrue(cc_all)
+            self.assertTrue(cc_win)
+            self.assertIn("check_pr_budget_test.py", all_names)
+            self.assertNotIn("check_pr_budget_test.py", win_names)
+            self.assertIn(run_win_tests.UPDATER_TEST, win_names)
+            self.assertTrue(run_win_tests.needs_windows("ui/scripts/check_pr_budget_test.py"))
+        finally:
+            os.chdir(old_cwd)
 
     def test_appkit_leak_gate_uses_shared_judge_header(self):
         gate_text = (SCRIPTS / "appkit_leak_gate.m").read_text(encoding="utf-8")
