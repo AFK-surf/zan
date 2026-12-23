@@ -522,14 +522,16 @@ inline constexpr int ComputeDockedSidebarTrailingSeamDip(
 }
 
 // Occupied docked width reported to overlay surfaces (Command Bar / Omnibox /
-// Tab Search) for centering. Collapsed or flyout states occupy 0 DIP of the
-// page, so overlays center on the full page rather than shifting right by
-// half the uncollapsed width.
-inline int OccupiedSidebarWidthDip(bool is_collapsed, int uncollapsed_width_dip) {
-  if (is_collapsed || uncollapsed_width_dip <= 0) {
-    return 0;
+// Tab Search) and the Top Address Toolbar. Collapsed 0-DIP hidden states occupy
+// 0 DIP, whereas an active 52-DIP collapsed icon rail occupies its real width
+// so overlays center over the web page and the top toolbar omits its fold icon.
+inline int OccupiedSidebarWidthDip(bool is_collapsed,
+                                   int uncollapsed_width_dip,
+                                   int collapsed_width_dip = 0) {
+  if (is_collapsed) {
+    return collapsed_width_dip > 0 ? collapsed_width_dip : 0;
   }
-  return uncollapsed_width_dip;
+  return uncollapsed_width_dip > 0 ? uncollapsed_width_dip : 0;
 }
 
 inline bool IsPointInLeadingEdgeTrigger(int x_dip,

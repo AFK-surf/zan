@@ -61,6 +61,9 @@ extern "C" {
 #define ZAN_INVAR_CAP_SPLIT_HEADER (1u << 17)
 // The library builds `kind = "space_tip"` surfaces (lightweight click-through glass Space tooltips).
 #define ZAN_INVAR_CAP_SPACE_TIP (1u << 18)
+// The UI renders a 52 DIP collapsed icon rail when enabled by the host
+// (PDR-008, subordinate to an effective native Top Address Toolbar).
+#define ZAN_INVAR_CAP_COLLAPSED_ICON_RAIL (1u << 19)
 
 typedef struct ZanInvarRect {
   float x;

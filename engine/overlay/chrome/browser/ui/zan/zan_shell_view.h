@@ -125,6 +125,9 @@ class ZanShellView : public views::View,
   void CancelFlyoutPassiveFocusRelease();
   void SetDockingFlyoutActive(bool active);
   bool docking_flyout_active() const { return docking_flyout_active_; }
+  void SetCollapsedRailActive(bool active);
+  bool collapsed_rail_active() const { return collapsed_rail_active_; }
+  int CollapsedRailWidthDip() const;
   int GetFlyoutWindowInset() const;
   void UpdateFlyoutShadowClip(ShadowFrameView* shadow) const;
   void SetFlyoutCornerRadii(int top_radius_dip,
@@ -232,6 +235,7 @@ class ZanShellView : public views::View,
   int sidebar_push_docked_width_dip_ = 0;
   bool flyout_layout_active_ = false;
   bool docking_flyout_active_ = false;
+  bool collapsed_rail_active_ = false;
   int flyout_top_corner_radius_dip_ = 0;
   int flyout_bottom_corner_radius_dip_ = 0;
   const std::string window_id_;

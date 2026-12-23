@@ -18,6 +18,9 @@ void InstallTopToolbar(views::View* container, BrowserWindowInterface* browser);
 views::View* PrepareTopToolbar(views::View* container, bool vertical,
                                bool visible, bool fullscreen,
                                int leading, int trailing);
+views::View* AdjustTopToolbarForCollapsedLeading(views::View* container,
+                                                 int browser_leading,
+                                                 int browser_trailing);
 int TopToolbarHeight(views::View* container, int fallback);
 enum class ToolbarHit { kClient, kCaption, kPassThrough };
 // No result outside the mounted surface. Chromium retains normal hit testing.

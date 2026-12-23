@@ -449,6 +449,10 @@ class ZanInvarSidebar : public TabStripModelObserver,
   bool TopToolbarPreferredVisible(BrowserWindowInterface* browser) const;
   void ApplyTopToolbarPreference();
   void OnTopToolbarPreferenceChanged();
+  void BindCollapsedIconRailPreference();
+  void ApplyCollapsedIconRailPreference();
+  void OnCollapsedIconRailPreferenceChanged();
+  void RelayoutForCollapsedRail();
   void SyncCrashReportingFromLocalState();
   void OnCrashReportingPrefChanged();
   void BindTopToolbarPreference(Profile* profile);
@@ -901,6 +905,7 @@ class ZanInvarSidebar : public TabStripModelObserver,
 
   PrefChangeRegistrar toolbar_pref_;
   PrefChangeRegistrar member_toolbar_pref_;
+  PrefChangeRegistrar collapsed_rail_pref_;
   PrefChangeRegistrar local_state_pref_;
   uint64_t backdrop_callback_token_ = 0;
   base::CallbackListSubscription shared_store_subscription_;

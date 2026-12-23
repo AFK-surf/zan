@@ -42,6 +42,11 @@ bool IsTopToolbarHiddenForBrowser(const BrowserWindowInterface* browser);
 void SetNativeTopToolbar(const BrowserWindowInterface* browser, bool active);
 bool IsNativeTopToolbarActiveForBrowser(const BrowserWindowInterface* browser);
 bool IsViewsToolbarHiddenForBrowser(const BrowserWindowInterface* browser);
+void SetCollapsedIconRailPreferredForBrowser(
+    const BrowserWindowInterface* browser,
+    bool enabled);
+bool IsCollapsedIconRailPreferredForBrowser(
+    const BrowserWindowInterface* browser);
 void ClearTopToolbarStateForBrowser(const BrowserWindowInterface* browser);
 
 // Frame gap (DIP) transferred from MultiContentsView's leading inset to

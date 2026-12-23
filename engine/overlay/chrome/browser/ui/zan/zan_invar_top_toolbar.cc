@@ -229,6 +229,8 @@ class ZanInvarTopToolbar final : public views::View {
     }
     surface_ = id;
     SetNativeTopToolbar(browser_.get(), true);
+    if (sidebar_)
+      sidebar_->ScheduleCoalescedSnapshot();
 #if BUILDFLAG(IS_MAC)
     if (remote) {
       if (!host_->layer())
@@ -243,6 +245,15 @@ class ZanInvarTopToolbar final : public views::View {
     state_ = ToolbarSnapshot(sidebar_->InitialToolbarSnapshot());
     Push();
     return weak && mounted();
+  }
+
+  void UpdateInsets(ToolbarInsets insets) {
+    if (!mounted())
+      return;
+    if (insets_.left != insets.left || insets_.right != insets.right) {
+      insets_ = insets;
+      Sync();
+    }
   }
 
   void Sync() {
@@ -340,8 +351,10 @@ class ZanInvarTopToolbar final : public views::View {
     owner->detach()(id);
     if (weak)
       SetVisible(false);
-    if (weak && sidebar_)
+    if (weak && sidebar_) {
+      sidebar_->ScheduleCoalescedSnapshot();
       sidebar_->CloseTopToolbarPopups(anchor_);
+    }
   }
 
   void Push() {
@@ -497,6 +510,17 @@ views::View* PrepareTopToolbar(views::View* container,
                    TopToolbarInsets(leading, trailing, base::i18n::IsRTL())))
     return bar;
   return nullptr;
+}
+
+views::View* AdjustTopToolbarForCollapsedLeading(views::View* container,
+                                                 int browser_leading,
+                                                 int browser_trailing) {
+  auto* bar = Find(container);
+  if (!bar || !bar->mounted())
+    return nullptr;
+  bar->UpdateInsets(
+      TopToolbarInsets(browser_leading, browser_trailing, base::i18n::IsRTL()));
+  return bar;
 }
 
 int TopToolbarHeight(views::View* container, int fallback) {

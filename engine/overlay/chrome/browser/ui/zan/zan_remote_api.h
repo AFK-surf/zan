@@ -72,6 +72,7 @@ enum {
   ZAN_REMOTE_WITH_REPORTS = 7,
   ZAN_REMOTE_WITH_PAUSED = 8,
   ZAN_REMOTE_WITH_SPACE_TIP = 9,
+  ZAN_REMOTE_WITH_CAPABILITIES = 10,
 };
 
 typedef struct {
@@ -102,6 +103,8 @@ typedef struct {
   // Only at level >= ZAN_REMOTE_WITH_PAUSED: pause/resume per-surface ticking
   // and starvation tracking while a surface is parked, rebinding, or busy.
   void (*set_paused)(int id, int paused);
+  // Only at level >= ZAN_REMOTE_WITH_CAPABILITIES: forward UI `ZAN_INVAR_CAP_*`.
+  zan_invar_capabilities_fn capabilities;
 } ZanRemoteApi;
 
 #endif

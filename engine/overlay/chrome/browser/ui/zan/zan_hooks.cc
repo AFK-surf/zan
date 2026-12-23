@@ -231,6 +231,10 @@ auto& NativeTopToolbars() {
   static base::NoDestructor<std::set<const BrowserWindowInterface*>> active;
   return *active;
 }
+auto& CollapsedIconRailPreferred() {
+  static base::NoDestructor<std::set<const BrowserWindowInterface*>> enabled;
+  return *enabled;
+}
 }  // namespace
 
 void SetNativeTopToolbar(const BrowserWindowInterface* browser, bool active) {
@@ -262,6 +266,24 @@ bool IsNativeTopToolbarActiveForBrowser(const BrowserWindowInterface* browser) {
 bool IsViewsToolbarHiddenForBrowser(const BrowserWindowInterface* browser) {
   return IsTopToolbarHiddenForBrowser(browser) ||
          IsNativeTopToolbarActiveForBrowser(browser);
+}
+
+void SetCollapsedIconRailPreferredForBrowser(
+    const BrowserWindowInterface* browser,
+    bool enabled) {
+  if (!browser || browser->GetType() != BrowserWindowInterface::TYPE_NORMAL) {
+    return;
+  }
+  if (enabled) {
+    CollapsedIconRailPreferred().insert(browser);
+  } else {
+    CollapsedIconRailPreferred().erase(browser);
+  }
+}
+
+bool IsCollapsedIconRailPreferredForBrowser(
+    const BrowserWindowInterface* browser) {
+  return browser && CollapsedIconRailPreferred().contains(browser);
 }
 
 void SetDockedSidebarClaimedGapForBrowser(const BrowserWindowInterface* browser,
@@ -312,6 +334,7 @@ void ClearTopToolbarStateForBrowser(const BrowserWindowInterface* browser) {
     return;
   }
   NativeTopToolbars().erase(browser);
+  CollapsedIconRailPreferred().erase(browser);
   ToolbarHiddenMap().erase(browser);
   DockedSidebarClaimedGapMap().erase(browser);
   DropTargetVisibleQueryMap().erase(browser);

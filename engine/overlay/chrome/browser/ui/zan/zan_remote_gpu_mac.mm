@@ -410,6 +410,10 @@ class RemoteHost final : public gpu::mojom::ZanFrameClient,
     reports_ = level >= ZAN_REMOTE_WITH_REPORTS && api->report;
     paused_api_ = level >= ZAN_REMOTE_WITH_PAUSED && api->set_paused;
     space_tip_ = level >= ZAN_REMOTE_WITH_SPACE_TIP;
+    ui_capabilities_ =
+        (level >= ZAN_REMOTE_WITH_CAPABILITIES && api->capabilities)
+            ? api->capabilities()
+            : 0u;
     if (receipts_)
       cc::SetZanFrameObserver(&RemoteHost::Submitted);
     api_ = api;
@@ -423,6 +427,7 @@ class RemoteHost final : public gpu::mojom::ZanFrameClient,
   bool omnibox_delta() const { return omnibox_delta_; }
   bool split_header() const { return split_header_; }
   bool space_tip() const { return space_tip_; }
+  uint32_t ui_capabilities() const { return ui_capabilities_; }
 
   void Watch(int id, base::RepeatingClosure changed) {
     if (health_.is_tripped())
@@ -1345,6 +1350,7 @@ class RemoteHost final : public gpu::mojom::ZanFrameClient,
   bool reports_ = false;
   bool paused_api_ = false;
   bool space_tip_ = false;
+  uint32_t ui_capabilities_ = 0;
   bool pacing_settling_ = false;
   bool in_tick_ = false;
   bool wake_pending_ = false;
@@ -1407,6 +1413,8 @@ ZanInvarLoader* ZanInvarLoader::ForSurface(std::string_view kind) {
         loader->capabilities_ |= ZAN_INVAR_CAP_SPLIT_HEADER;
       if (RemoteHost::Get().space_tip())
         loader->capabilities_ |= ZAN_INVAR_CAP_SPACE_TIP;
+      loader->capabilities_ |= RemoteHost::Get().ui_capabilities() &
+                               ZAN_INVAR_CAP_COLLAPSED_ICON_RAIL;
       loader->loaded_ = true;
     }
   }

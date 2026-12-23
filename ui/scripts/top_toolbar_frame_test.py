@@ -96,12 +96,13 @@ struct ZanInvarTopToolbar {
   ToolbarInsets insets_;
   ToolbarDragRects drag_;
   std::string last_;
-  int surface_ = -1, state_ = 0, anchor_ = 0;
+  int surface_ = -1, state_ = 0, anchor_ = 0, snapshot_syncs = 0;
   auto* GetWidget() { return browser_.get(); }
   bool IsAttached() const { return true; }
   void Sync() {}
   void Push() {}
   void SetVisible(bool) {}
+  void ScheduleCoalescedSnapshot() { ++snapshot_syncs; }
   void CloseTopToolbarPopups(int) {}
   int InitialToolbarSnapshot() { return 0; }
   int ToolbarSnapshot(int) { return 0; }
@@ -244,12 +245,13 @@ struct ZanInvarTopToolbar {
   ToolbarInsets insets_;
   ToolbarDragRects drag_;
   std::string last_;
-  int surface_ = -1, state_ = 0, anchor_ = 0;
+  int surface_ = -1, state_ = 0, anchor_ = 0, snapshot_syncs = 0;
   auto* GetWidget() { return browser_.get(); }
   bool IsAttached() const { return true; }
   void Sync() {}
   void Push() {}
   void SetVisible(bool) {}
+  void ScheduleCoalescedSnapshot() { ++snapshot_syncs; }
   void CloseTopToolbarPopups(int) {}
   int InitialToolbarSnapshot() { return 0; }
   int ToolbarSnapshot(int) { return 0; }
@@ -265,9 +267,9 @@ int main() {
   auto* queue = base::SequencedTaskRunner::GetCurrentDefault();
   assert(bar.Prepare(true, true, false, {}));
   queue->Drain();
-  assert(frame.nc_invalidates == 1 && frame.frame_invalidates == 1);
+  assert(frame.nc_invalidates == 1 && frame.frame_invalidates == 1 && bar.snapshot_syncs == 1);
   assert(!bar.Prepare(true, false, false, {}));
   queue->Drain();
-  assert(frame.nc_invalidates == 2 && frame.frame_invalidates == 2);
+  assert(frame.nc_invalidates == 2 && frame.frame_invalidates == 2 && bar.snapshot_syncs == 2);
 }
 """, "top_toolbar_frame_win")
