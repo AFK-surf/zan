@@ -198,6 +198,12 @@ class RemoteHostWin final : public gpu::mojom::ZanFrameClient,
     ZanInvarLoader::Get()->BindDiagnostics(api->diagnostics);
     receipts_ = lazy_boost_css_ = omnibox_delta_ = split_header_ = true;
     reports_ = level >= ZAN_REMOTE_WITH_REPORTS && has_report_slot;
+    const bool has_capabilities_slot =
+        api &&
+        api->struct_size >=
+            offsetof(ZanRemoteWinApi, capabilities) + sizeof(api->capabilities) &&
+        api->capabilities != nullptr;
+    ui_capabilities_ = has_capabilities_slot ? api->capabilities() : 0u;
     cc::SetZanFrameObserver(&RemoteHostWin::Submitted);
     api_ = api;
     replies_.set_disconnect_handler(base::BindRepeating(&RemoteHostWin::Lost, base::Unretained(this)));
@@ -212,6 +218,7 @@ class RemoteHostWin final : public gpu::mojom::ZanFrameClient,
   bool lazy_boost_css() const { return lazy_boost_css_; }
   bool omnibox_delta() const { return omnibox_delta_; }
   bool split_header() const { return split_header_; }
+  uint32_t ui_capabilities() const { return ui_capabilities_; }
 
   bool AttachView(views::NativeViewHost* host, int32_t sid, bool forward_shortcuts) {
     if (!host || sid <= 0 || !api_ || policy_.is_fallen_back()) return false;
@@ -998,6 +1005,7 @@ class RemoteHostWin final : public gpu::mojom::ZanFrameClient,
        split_header_ = false, reports_ = false, pacing_settling_ = false, in_tick_ = false,
        wake_pending_ = false, wake_immediate_ = false, retry_pending_ = false,
        deferred_trip_reset_ = false;
+  uint32_t ui_capabilities_ = 0;
   raw_ptr<ui::Compositor> vsync_compositor_ = nullptr;
   base::OneShotTimer timer_;
 };
@@ -1038,6 +1046,8 @@ ZanInvarLoader* ZanInvarLoader::ForSurface(std::string_view kind) {
       if (RemoteHostWin::Get().lazy_boost_css()) loader->capabilities_ |= ZAN_INVAR_CAP_LAZY_BOOST_CSS;
       if (RemoteHostWin::Get().omnibox_delta()) loader->capabilities_ |= ZAN_INVAR_CAP_OMNIBOX_DELTA;
       if (RemoteHostWin::Get().split_header()) loader->capabilities_ |= ZAN_INVAR_CAP_SPLIT_HEADER;
+      loader->capabilities_ |=
+          RemoteHostWin::Get().ui_capabilities() & ZAN_INVAR_CAP_COLLAPSED_ICON_RAIL;
       loader->loaded_ = true;
     }
   }

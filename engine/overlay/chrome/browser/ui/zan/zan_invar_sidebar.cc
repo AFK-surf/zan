@@ -2412,6 +2412,45 @@ void ZanInvarSidebar::OnTopToolbarPreferenceChanged() {
   PushSnapshot();
 }
 
+void ZanInvarSidebar::BindCollapsedIconRailPreference() {
+  PrefService* host_prefs = TopToolbarPrefsFor(browser_->GetProfile());
+  if (host_prefs && !collapsed_rail_pref_.prefs()) {
+    collapsed_rail_pref_.Init(host_prefs);
+    collapsed_rail_pref_.Add(
+        kCollapsedIconRailPref,
+        base::BindRepeating(
+            &ZanInvarSidebar::OnCollapsedIconRailPreferenceChanged,
+            weak_factory_.GetWeakPtr()));
+  }
+  ApplyCollapsedIconRailPreference();
+}
+
+void ZanInvarSidebar::ApplyCollapsedIconRailPreference() {
+  PrefService* host_prefs = TopToolbarPrefsFor(browser_->GetProfile());
+  const bool enabled =
+      host_prefs && host_prefs->FindPreference(kCollapsedIconRailPref)
+          ? host_prefs->GetBoolean(kCollapsedIconRailPref)
+          : false;
+  SetCollapsedIconRailPreferredForBrowser(browser_, enabled);
+}
+
+void ZanInvarSidebar::RelayoutForCollapsedRail() {
+  if (shell_view_) {
+    if (views::View* parent = shell_view_->parent()) {
+      parent->InvalidateLayout();
+    }
+  }
+  if (auto* bv = BrowserView::GetBrowserViewForBrowser(browser_)) {
+    bv->InvalidateLayout();
+  }
+}
+
+void ZanInvarSidebar::OnCollapsedIconRailPreferenceChanged() {
+  ApplyCollapsedIconRailPreference();
+  RelayoutForCollapsedRail();
+  PushSnapshot();
+}
+
 namespace {
 
 bool IsCrashUploadDisabledInBrowserProcess() {
@@ -2646,6 +2685,7 @@ bool ZanInvarSidebar::Init() {
     session_restored_subscription_ = SessionRestore::RegisterOnSessionRestoredCallback(
         base::BindRepeating(&ZanInvarSidebar::OnSessionRestored, weak_factory_.GetWeakPtr()));
     BindTopToolbarPreference(GetActiveBrowser()->GetProfile());
+    BindCollapsedIconRailPreference();
     RebindActiveTabStripObserver();
     ImportSessionPlacements();
     if (auto* mgr = ZanWindowGroupManager::GetInstance()) {
@@ -3075,10 +3115,12 @@ void ZanInvarSidebar::SetFlyoutCornerRadii(int top_radius_dip,
 }
 
 bool ZanInvarSidebar::FlyoutActive() const {
-  return (shell_view_ && shell_view_->flyout_layout_active()) ||
-         (state_controller_ && state_controller_->IsCollapsed()) ||
-         flyout_top_corner_radius_dip_ > 0 ||
-         flyout_bottom_corner_radius_dip_ > 0;
+  const int collapsed_w =
+      shell_view_ ? shell_view_->CollapsedRailWidthDip() : 0;
+  return IsSidebarFlyoutActive(
+      shell_view_ && shell_view_->flyout_layout_active(),
+      state_controller_ && state_controller_->IsCollapsed(), collapsed_w,
+      flyout_top_corner_radius_dip_, flyout_bottom_corner_radius_dip_);
 }
 
 void ZanInvarSidebar::OnComposed(bool composed) {
@@ -4774,6 +4816,23 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
     }
     const bool kept = prefs != nullptr;
     Reply(reply_surface_id, req_id, kept, base::Value(kept));
+    return;
+  }
+
+  if (method == "setCollapsedIconRail") {
+    auto enabled = params.FindBool("enabled");
+    if (!enabled) {
+      Reply(reply_surface_id, req_id, false, base::Value("missing_enabled"));
+      return;
+    }
+    if (PrefService* prefs = TopToolbarPrefsFor(browser_->GetProfile())) {
+      prefs->SetBoolean(kCollapsedIconRailPref, *enabled);
+    } else {
+      SetCollapsedIconRailPreferredForBrowser(browser_, *enabled);
+      RelayoutForCollapsedRail();
+      PushSnapshot();
+    }
+    Reply(reply_surface_id, req_id, true, base::Value(true));
     return;
   }
 
@@ -9058,6 +9117,7 @@ base::DictValue ZanInvarSidebar::BuildSnapshot() const {
   caps.Set("appMenuV2", true);
   caps.Set("boostFloatingV1", true);
   caps.Set("spaceTipPopupV1", ZanSpaceTipWidget::IsAvailable());
+  caps.Set("collapsedIconRailV1", true);
 #if BUILDFLAG(IS_WIN)
   const base::CommandLine* cmd = base::CommandLine::ForCurrentProcess();
   const bool welcome_overlay_enabled = IsOnboardingEnabledForPlatform(
@@ -9138,8 +9198,11 @@ base::DictValue ZanInvarSidebar::BuildSnapshot() const {
            GetAutoPipDefaultEnabled(active ? active->GetProfile() : nullptr));
   snap.Set("topToolbarRequiresOwnWindow", GetActiveBrowser() != browser_);
   if (shell_view_) {
-    snap.Set("sidebarPresentation",
-             shell_view_->flyout_layout_active() ? "floating" : "pinned");
+    const char* presentation =
+        shell_view_->flyout_layout_active()
+            ? "floating"
+            : (shell_view_->collapsed_rail_active() ? "rail" : "pinned");
+    snap.Set("sidebarPresentation", presentation);
     if (shell_view_->docking_flyout_active()) {
       snap.Set("sidebarDocking", true);
     }
@@ -9154,6 +9217,11 @@ base::DictValue ZanInvarSidebar::BuildSnapshot() const {
     }
   }
   snap.Set("sidebarMode", std::string(kSidebarModeArc));
+  const int collapsed_rail_width =
+      shell_view_ ? shell_view_->CollapsedRailWidthDip() : 0;
+  snap.Set("collapsedIconRailPref",
+           IsCollapsedIconRailPreferredForBrowser(browser_));
+  snap.Set("collapsedIconRailWidth", collapsed_rail_width);
   // The Library section last shown in this Profile (`zan.library_section`).
   if (const PrefService* library_prefs =
           TopToolbarPrefsFor(browser_->GetProfile())) {
@@ -9166,7 +9234,8 @@ base::DictValue ZanInvarSidebar::BuildSnapshot() const {
   snap.Set("sidebarWidth",
            state_controller_
                ? OccupiedSidebarWidthDip(state_controller_->IsCollapsed(),
-                                         sidebar_layout_width)
+                                         sidebar_layout_width,
+                                         collapsed_rail_width)
                : 240);
   snap.Set("sidebarExpandOnHover",
            state_controller_ ? state_controller_->IsExpandOnHoverEnabled()

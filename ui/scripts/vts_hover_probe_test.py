@@ -27,7 +27,12 @@ def extract_helper_methods() -> str:
     patch = patch_source(VTS)
     start = patch.index("  void ResetHoverTimers(", patch.index("class ZanVtsHelper"))
     end = patch.index("  raw_ptr<VerticalTabStripRegionView>", start)
-    return patch[start:end].replace(" override", "").replace(" private:", " public:")
+    return (
+        patch[start:end]
+        .replace(" override", "")
+        .replace(" private:", " public:")
+        .replace("const zan::ZanShellView*", "const ShellCardView*")
+    )
 
 
 HARNESS = r'''
@@ -37,6 +42,7 @@ HARNESS = r'''
 #include "chrome/browser/ui/zan/zan_fullscreen_sidebar.h"
 #include "chrome/browser/ui/zan/zan_inset_corner_policy.h"
 #include "chrome/browser/ui/zan/zan_little_zan_policy.h"
+#include "chrome/browser/ui/zan/zan_sidebar_mode_policy.h"
 #include "chrome/browser/ui/zan/zan_win_layout_policy.h"
 
 #define BUILDFLAG(X) BUILDFLAG_##X
@@ -167,8 +173,10 @@ struct Widget {
 
 struct ShellCardView {
   bool visible = true;
+  bool transient_popover = false;
   gfx::Rect bounds{100, 8, 240, 784};
   bool GetVisible() const { return visible; }
+  bool HasOpenSidebarTransientPopover() const { return transient_popover; }
   gfx::Rect GetBoundsInScreen() const { return bounds; }
 };
 
@@ -176,7 +184,13 @@ struct Vts {
   Widget w;
   ShellCardView card;
   bool has_card = true;
+  int collapsed_w = 0;
+  int y_pos = 40;
+  int h_pos = 760;
   Widget* GetWidget() { return &w; }
+  int ZanCollapsedWidthDip() const { return collapsed_w; }
+  int y() const { return y_pos; }
+  int height() const { return h_pos; }
   gfx::Rect GetBoundsInScreen() const { return gfx::Rect{100, 0, 240, 800}; }
   const ShellCardView* GetViewByID(int id) const {
     return (has_card && id == zan::kZanShellViewId) ? &card : nullptr;
@@ -255,6 +269,7 @@ struct Harness {
   Timer edge_hover_timer_;
   Timer flyout_exit_timer_;
   std::optional<base::TimeTicks> outside_since_;
+  bool suppress_rail_hover_until_exit_ = false;
   void StopFlyoutExitPoll() {
     flyout_exit_timer_.Stop();
     poll_stopped = true;
@@ -547,6 +562,52 @@ int main() {
 #endif
   assert(h.expand_calls == before_rtl + 2 && h.expanded);
   base::i18n::g_is_rtl = false;
+
+  // 7. PDR-008 collapsed 52 DIP rail hover trigger (Cocoa & Aura):
+  //    - Top exclusion (macOS 44 DIP / Windows 80 DIP below toolbar y=40) never arms dwell.
+  //    - Hovering tab list [0, 52) arms 120ms dwell without instant 0ms jump.
+  //    - Mouse-down cancels pending dwell immediately (quick click works cleanly).
+  //    - Open transient popover (`...` menu) blocks arming and firing.
+  //    - ResetHoverTimers(true) suppresses bounce-back until cursor leaves the rail.
+  h.expanded = false;
+  h.v.collapsed_w = zan::kCollapsedIconRailWidthDip;
+  h.v.y_pos = 40;
+  h.v.h_pos = 760;
+  h.edge_hover_timer_.Stop();
+  h.suppress_rail_hover_until_exit_ = false;
+  const int before_rail = h.expand_calls;
+  const int top_excl = zan::CollapsedRailTopExclusionDip(BUILDFLAG(IS_MAC));
+  const int ox = BUILDFLAG(IS_MAC) ? 0 : 100;
+  // On top toolbar & fixed top buttons -> never arms.
+  h.OnEvent({{ox + 26, 20}, 0});
+  assert(!h.edge_hover_timer_.IsRunning() && !h.expanded);
+  h.OnEvent({{ox + 26, 40 + top_excl - 1}, 0});
+  assert(!h.edge_hover_timer_.IsRunning() && !h.expanded);
+  // Enter rail tab list -> arms 120ms dwell, no instant jump.
+  h.OnEvent({{ox + 26, 40 + top_excl}, 0});
+  assert(h.edge_hover_timer_.IsRunning() && h.expand_calls == before_rail && !h.expanded);
+  // Mouse-down immediately cancels pending dwell.
+  h.OnEvent({{ox + 26, 40 + top_excl}, ui::EF_LEFT_MOUSE_BUTTON, ui::EventType::kMousePressed});
+  assert(!h.edge_hover_timer_.IsRunning() && h.expand_calls == before_rail);
+  // Open transient menu blocks arming & firing.
+  h.v.card.transient_popover = true;
+  h.OnEvent({{ox + 26, 40 + top_excl + 20}, 0});
+  assert(!h.edge_hover_timer_.IsRunning());
+  display::Screen::Get()->p = {100 + 26, 40 + top_excl + 20};
+  h.TriggerFlyoutIfStillInEdge();
+  assert(h.expand_calls == before_rail && !h.expanded);
+  h.v.card.transient_popover = false;
+  // Collapse bounce suppression holds until cursor leaves rail.
+  h.ResetHoverTimers(/*suppress_rail_hover=*/true);
+  h.OnEvent({{ox + 26, 40 + top_excl + 20}, 0});
+  assert(!h.edge_hover_timer_.IsRunning());
+  h.OnEvent({{ox + 80, 40 + top_excl + 20}, 0});  // leave rail -> clears latch
+  h.OnEvent({{ox + 26, 40 + top_excl + 20}, 0});  // re-enter -> arms dwell
+  assert(h.edge_hover_timer_.IsRunning());
+  h.TriggerFlyoutIfStillInEdge();
+  assert(h.expand_calls == before_rail + 1 && h.expanded);
+  h.expanded = false;
+  h.v.collapsed_w = 0;
 
   return 0;
 }
@@ -2610,7 +2671,7 @@ def run_toggle_sidebar_probe(td: pathlib.Path, hover: str) -> None:
     layout_block = upto(apply_src, "void VerticalTabStripRegionView::LayoutZanSidebar(int allocated_width) {\n",
                         "\n}\n\ngfx::Size VerticalTabStripRegionView::GetMinimumSize() const {", False)
 
-    layout_block = layout_block.replace("    if (flying_out || state_controller_->IsCollapsed()) {\n      shadow_frame_->SetBoundsRect(zan_shell->bounds());\n      zan_shell->UpdateFlyoutShadowClip(shadow_frame());\n    }", "")
+    layout_block = layout_block.replace("    if (flying_out || (state_controller_->IsCollapsed() && collapsed_w == 0)) {\n      shadow_frame_->SetBoundsRect(zan_shell->bounds());\n      zan_shell->UpdateFlyoutShadowClip(shadow_frame());\n    }", "")
     s1 = apply_src.index("struct ZanFlyoutCurveState")
     curve_state = apply_src[s1:apply_src.index("DEFINE_UI_CLASS_PROPERTY_TYPE", s1)]
     s2 = apply_src.index("double InvertZanShortExpandTween")
@@ -2810,6 +2871,7 @@ struct ZanShellView {
   bool visible = false;
   bool flyout_active = false;
   bool docking_flyout = false;
+  bool collapsed_rail_active_ = false;
   bool saw_translucent_while_docking = false;
   gfx::Rect rect{0, 0, 0, 0};
   bool dom_fullscreen = false;
@@ -2817,6 +2879,8 @@ struct ZanShellView {
   int reserved_top_caption_height() const { return 0; }
   bool flyout_layout_active() const { return flyout_active; }
   bool docking_flyout_active() const { return docking_flyout; }
+  bool collapsed_rail_active() const { return collapsed_rail_active_; }
+  void SetCollapsedRailActive(bool a) { collapsed_rail_active_ = a; }
   bool GetVisible() const { return visible; }
   void RecordSnapshotCheck() {
     // Mirrors shell_frame.pion: surface_translucent = window_translucent && !flyout_active && !docking_flyout.
@@ -2994,15 +3058,16 @@ class VerticalTabStripRegionView : public views::View {
       OnCollapseStateChanged();
     }
   }
-  // CalculatePreferredSize() as patched for the Zan shell (0 DIP collapsed),
+  // CalculatePreferredSize() as patched for the Zan shell (0 or 52 DIP collapsed),
   // then CalculateHorizontalLayout()'s cap by the window's remaining width.
   int DockedWidth() const {
     const auto& controller = BrowserAnimationController::Get();
-    const double w = docked_w * controller.width;
+    const double w = collapsed_w + std::max(0, docked_w - collapsed_w) * controller.width;
     const int preferred = static_cast<int>(
         controller.motion == TabStripAnimations::kExpand ? std::floor(w) : std::ceil(w));
     return std::min(preferred, browser.window_cap);
   }
+  int ZanCollapsedWidthDip() const { return collapsed_w; }
 
   void* shadow_frame() { return nullptr; }
   bool tab_strip_view() const { return true; }
@@ -3034,7 +3099,7 @@ class VerticalTabStripRegionView : public views::View {
     return id == zan::kZanShellViewId ? &shell : nullptr;
   }
   gfx::Rect bounds() const { return gfx::Rect{0, 0, region_w, 800}; }
-  gfx::Size GetMinimumSize() const { return gfx::Size{0, 0}; }
+  gfx::Size GetMinimumSize() const { return gfx::Size{collapsed_w, 0}; }
   int uncollapsed_width() const { return docked_w; }
   ZanFlyoutCurveState* GetProperty(int) { return curve.get(); }
   ZanFlyoutCurveState* SetProperty(int, std::unique_ptr<ZanFlyoutCurveState> v) {
@@ -3070,6 +3135,7 @@ class VerticalTabStripRegionView : public views::View {
   int hides = 0;
   int region_w = 0;
   int docked_w = 240;
+  int collapsed_w = 0;
   int& window_cap = browser.window_cap;
 };
 
@@ -3626,6 +3692,57 @@ int main() {
     // Re-expanding cancels any pending async focus release.
     r.AnimateExpandOnHover(/*expand=*/true);
     assert(r.is_expanded_on_hover_ && r.shell.cancel_focus_release_calls == 2);
+  }
+  // 6) PDR-008 Model Y: resting 52 DIP rail -> hover flyout (250 DIP) ->
+  //    pin handoff (250 -> 240 DIP, zero row jump) -> collapse back to 52 DIP ->
+  //    hover reveal & retract (hands back 52 DIP rail only at retraction end).
+  {
+    Scene scene(240);
+    auto& r = scene.r;
+    r.collapsed_w = zan::kCollapsedIconRailWidthDip;
+    // Collapse from 240 -> 52 DIP:
+    scene.ToggleSidebar(/*collapse=*/true);
+    scene.Play(60.0, -1.0, [&] {
+      if (BrowserAnimationController::Get().motion != 0) {
+        assert(!r.shell.collapsed_rail_active_);
+      }
+    });
+    assert(r.state.collapsed && r.region_w == 52);
+    assert(r.shell.visible && r.shell.collapsed_rail_active_ && !r.shell.flyout_active);
+    assert(r.shell.rect.x() == 0 && r.shell.rect.width() == 52);
+    // Hover reveal from 52 -> 250 DIP:
+    kLeadingEdgeReveal(&r);
+    scene.Play(60.0, -1.0, [&] {
+      assert(!r.shell.collapsed_rail_active_);
+    });
+    assert(r.is_expanded_on_hover_ && r.region_w == 250 && r.shell.flyout_active);
+    assert(!r.shell.collapsed_rail_active_ && r.shell.rect.width() == 241);
+    const int flyout_row_w = r.shell.rect.width() - 8 - 8;
+    // Pin handoff from 250 -> 240 DIP keeps row width stationary:
+    scene.ToggleSidebar(/*collapse=*/false);
+    scene.Play(60.0, -1.0, [&] {
+      if (BrowserAnimationController::Get().motion != 0 && r.shell.docking_flyout) {
+        assert(r.shell.rect.width() - 8 - 2 == flyout_row_w);
+      }
+    });
+    assert(!r.state.collapsed && r.region_w == 240);
+    assert(!r.shell.flyout_active && !r.shell.collapsed_rail_active_);
+    // Collapse back to 52 DIP, hover reveal, then retract to 52 DIP:
+    scene.ToggleSidebar(/*collapse=*/true);
+    scene.Play(60.0);
+    assert(r.region_w == 52 && r.shell.collapsed_rail_active_);
+    kLeadingEdgeReveal(&r);
+    scene.Play(60.0);
+    assert(r.region_w == 250 && r.shell.flyout_active && !r.shell.collapsed_rail_active_);
+    r.AnimateExpandOnHover(/*expand=*/false);
+    scene.Play(60.0, -1.0, [&] {
+      if (BrowserAnimationController::Get().motion != 0) {
+        assert(!r.shell.collapsed_rail_active_ && r.shell.flyout_active);
+      }
+    });
+    assert(r.region_w == 52 && r.shell.visible &&
+           r.shell.collapsed_rail_active_ && !r.shell.flyout_active &&
+           r.shell.rect.x() == 0 && r.shell.rect.width() == 52);
   }
   return 0;
 }

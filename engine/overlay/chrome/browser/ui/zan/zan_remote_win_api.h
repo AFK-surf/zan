@@ -120,6 +120,8 @@ typedef struct {
   void (*input_capture_lost)(int sid);
   // Appended for Windows wire v2 device reports (guarded via `struct_size`):
   void (*report)(const uint8_t* bytes, size_t length);
+  // Appended for direct UI capability query (guarded via `struct_size`):
+  zan_invar_capabilities_fn capabilities;
 } ZanRemoteWinApi;
 
 typedef const ZanRemoteWinApi* (*zan_remote_win_v1_fn)(void);

@@ -168,6 +168,20 @@ void TestSidebarThreeStateAndOccupiedWidth() {
          mid_collapse.flyout_top_corner_radius_dip == 0 &&
          mid_collapse.flyout_bottom_corner_radius_dip == 0);
 
+  // 3b) PDR-008 resting 52 DIP collapsed icon rail: handle_width=0 gives full
+  //     [0, 52) square surface with zero negative-x overhang; OccupiedSidebarWidthDip
+  //     reports 52 while collapsed so overlays center on the web page and the
+  //     top toolbar suppresses its fold icon (2B).
+  const auto resting_rail = zan::ComputeSidebarShellLayout(
+      52, 760, 0, 0, 240, 6, false, false, false, false, 0, 0, 0);
+  assert(resting_rail.visible && resting_rail.x == 0 && resting_rail.y == 0 &&
+         resting_rail.w == 52 && resting_rail.h == 760 &&
+         resting_rail.flyout_top_corner_radius_dip == 0 &&
+         resting_rail.flyout_bottom_corner_radius_dip == 0);
+  assert(zan::OccupiedSidebarWidthDip(true, 240, 52) == 52);
+  assert(zan::OccupiedSidebarWidthDip(true, 240, 0) == 0);
+  assert(zan::OccupiedSidebarWidthDip(false, 240, 52) == 240);
+
   for (const int user_width : {160, 200, 240, 320, 400}) {
     const int margin = zan::kFlyoutWindowInsetDip;
     const int outer = user_width + margin + 6;

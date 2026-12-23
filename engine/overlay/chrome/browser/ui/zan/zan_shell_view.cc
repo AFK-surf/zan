@@ -698,6 +698,28 @@ void ZanShellView::SetDockingFlyoutActive(bool active) {
   }
 }
 
+void ZanShellView::SetCollapsedRailActive(bool active) {
+  if (collapsed_rail_active_ != active) {
+    collapsed_rail_active_ = active;
+    if (invar_sidebar_) {
+      invar_sidebar_->PushSnapshot();
+    }
+  }
+}
+
+int ZanShellView::CollapsedRailWidthDip() const {
+  const auto* loader = ZanInvarLoader::ForSidebar();
+  return CollapsedSidebarWidthDip(
+      IsShellEnabled(),
+      browser_ && browser_->GetType() == BrowserWindowInterface::TYPE_NORMAL,
+      browser_ && IsMemberBrowser(browser_),
+      GetWidget() && GetWidget()->IsFullscreen(),
+      browser_ && IsNativeTopToolbarActiveForBrowser(browser_),
+      browser_ && IsCollapsedIconRailPreferredForBrowser(browser_),
+      loader && loader->is_loaded() &&
+          loader->HasCapability(ZAN_INVAR_CAP_COLLAPSED_ICON_RAIL));
+}
+
 int ZanShellView::GetFlyoutWindowInset() const {
   auto* contents = browser_->GetTabStripModel()->GetActiveWebContents();
   return FlyoutWindowInset(GetWidget() && GetWidget()->IsFullscreen(),
@@ -1256,8 +1278,10 @@ bool ZanShellView::HandleBrowserShortcut(const std::string& action) {
   // the keys are still taken, so Chromium's never shows either.
   if (action == "show_app_menu") {
     const bool collapsed = state_controller_ && state_controller_->IsCollapsed();
-    if (invar_sidebar_ && IsDrawn() && width() > 0 &&
-        (!collapsed || flyout_layout_active_)) {
+    if (invar_sidebar_ &&
+        CanShowSidebarAppMenuShortcut(IsDrawn(), width(), collapsed,
+                                      flyout_layout_active_,
+                                      collapsed_rail_active_)) {
       // (a Command Bar or Settings over the window would hide the menu
       // behind it: put away first, as Find in Page does)
       if (overlay_ && overlay_->IsShowing()) {
