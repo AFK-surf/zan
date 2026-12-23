@@ -747,7 +747,7 @@ printf '%s\\n' "$*" >> "$CXX_CALLS"
     fs.copyFileSync(path.join(rootDir, "ui/scripts/check_macos_platform.py"), path.join(tmpRepo, "ui/scripts/check_macos_platform.py"));
     fs.copyFileSync(path.join(rootDir, "ui/scripts/fetch-deps.sh"), path.join(tmpRepo, "ui/scripts/fetch-deps.sh"));
     // fetch-deps.sh ends with deps-icons.sh: the offline empty pack here (ZAN_ICONS=invar), Central needs npm.
-    for (const rel of ["ui/scripts/deps-icons.sh", "ui/scripts/gen_icon_pack.py", "ui/scripts/icon_map.txt", "ui/scripts/icon_pack_empty"]) {
+    for (const rel of ["ui/scripts/deps-icons.sh", "ui/scripts/gen_icon_pack.py", "ui/scripts/icon_map.txt", "ui/scripts/icon_pack_empty", "ui/scripts/icon_pack_invar_icons"]) {
       fs.cpSync(path.join(rootDir, rel), path.join(tmpRepo, rel), { recursive: true });
     }
     for (const rel of ["engine/scripts/patch-manifest.mjs", "engine/scripts/patch-manifest.test.mjs",
@@ -899,7 +899,7 @@ printf '%s\\n' "$*" >> "$CXX_CALLS"
       env: { ...fetchEnv, ZAN_ICONS: "nope" },
     });
     assert.notEqual(badIcons.status, 0);
-    assert.match(`${badIcons.stdout}\n${badIcons.stderr}`, /ZAN_ICONS must be central or invar/);
+    assert.match(`${badIcons.stdout}\n${badIcons.stderr}`, /ZAN_ICONS must be invar-icons, central, or invar/);
 
     // Clean fresh clone with rev == remote HEAD (invarShaV2 = v2) -> succeeds with v2 files checked out
     fs.rmSync(invarDir, { recursive: true, force: true });

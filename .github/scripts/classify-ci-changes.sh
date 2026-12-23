@@ -171,7 +171,7 @@ while :; do
       updater_win=true
       installer=true
       ;;
-    ui/scripts/deps-icons.sh|ui/scripts/gen_icon_pack.py|ui/scripts/icon_map.txt|ui/scripts/icon_pack_empty/*)
+    ui/scripts/deps-icons.sh|ui/scripts/gen_icon_pack.py|ui/scripts/icon_map.txt|ui/scripts/icon_pack_empty/*|ui/scripts/icon_pack_invar_icons/*)
       # the icon pack both native interfaces draw (the shell's and the Setup's); the Linux updater job's
       # packaging.test.mjs runs deps-icons.sh through fetch-deps.sh
       updater=true

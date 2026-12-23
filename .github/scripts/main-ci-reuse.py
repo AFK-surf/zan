@@ -39,7 +39,7 @@ GROUP_COOLDOWNS = {
 # each group's own inputs, so unrelated or other-OS commits do not invalidate every cache on main.
 UPDATER_PATHS = ("updater/",)
 ICON_PACK_PATHS = ("ui/scripts/deps-icons.sh", "ui/scripts/gen_icon_pack.py", "ui/scripts/icon_map.txt",
-                   "ui/scripts/icon_pack_empty/")
+                   "ui/scripts/icon_pack_empty/", "ui/scripts/icon_pack_invar_icons/")
 UI_BASE_PATHS = ("ui/deps.env", "ui/packages/", "ui/native/", "ui/scripts/", "engine/overlay/",
                  "installer/deps.env", "updater/pion/pion.toml", "updater/pion/pion.lock")
 WIN_ONLY_EXCLUDES = (

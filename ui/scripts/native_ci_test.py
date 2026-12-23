@@ -170,6 +170,39 @@ class NativeCI(unittest.TestCase):
             self.assertEqual((self.root / "ui/deps/icon_pack" / path).read_bytes(),
                              (self.root / "installer/deps/icon_pack" / path).read_bytes())
 
+    @unittest.skipIf(os.name == "nt", "POSIX shell integration runs in native-ui-offline")
+    def test_invar_icons_default_fetch_and_cache(self):
+        scripts = self.root / "ui/scripts"
+        scripts.mkdir(parents=True)
+        shutil.copytree(SCRIPTS / "icon_pack_invar_icons", scripts / "icon_pack_invar_icons")
+        origin = self.root / "invar-component-origin"
+        src_dir = origin / "packages/invar_icons/src"
+        src_dir.mkdir(parents=True)
+        for name in ("data.pion", "draw.pion", "list.pion"):
+            (src_dir / name).write_text(f"// stub {name}\n")
+        subprocess.run(["git", "init", "-q"], cwd=origin, check=True)
+        subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=origin, check=True)
+        subprocess.run(["git", "config", "user.name", "Test"], cwd=origin, check=True)
+        subprocess.run(["git", "add", "."], cwd=origin, check=True)
+        subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=origin, check=True)
+        rev = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=origin, text=True).strip()
+        script = (SCRIPTS / "deps-icons.sh").read_text()
+        script = re.sub(r"(?m)^INVAR_ICONS_REV=[0-9a-f]+$", f"INVAR_ICONS_REV={rev}", script)
+        (scripts / "deps-icons.sh").write_text(script)
+
+        env = dict(os.environ, INVAR_ICONS_REPO_URL=f"file://{origin}")
+        env.pop("ZAN_ICONS", None)
+        res = subprocess.run(["bash", str(scripts / "deps-icons.sh")], capture_output=True, text=True, env=env)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("(invar-icons)", res.stdout)
+        for rel in ("pion.toml", "src/pack.pion", "src/data.pion", "src/draw.pion", "src/list.pion"):
+            self.assertEqual((self.root / "ui/deps/icon_pack" / rel).read_bytes(),
+                             (self.root / "installer/deps/icon_pack" / rel).read_bytes())
+        # Second run reuses the cache offline without touching the origin repo.
+        shutil.rmtree(origin)
+        res2 = subprocess.run(["bash", str(scripts / "deps-icons.sh")], capture_output=True, text=True, env=env)
+        self.assertEqual(res2.returncode, 0, res2.stderr)
+
     def test_win_test_workers_validation(self):
         self.assertEqual(resolve_workers({}), run_win_tests.WORKERS)
         self.assertEqual(resolve_workers({"ZAN_WIN_TEST_WORKERS": ""}), run_win_tests.WORKERS)

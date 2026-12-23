@@ -2,8 +2,9 @@
 # Writes the icon pack ui/packages/shell_ui and installer/ui draw their icons from: ui/deps/icon_pack and
 # installer/deps/icon_pack (both gitignored; fetch-deps.sh runs this).
 #
-#   bash ui/scripts/deps-icons.sh                  # default: Central Icons by Iconists (Zan's own builds)
-#   ZAN_ICONS=invar bash ui/scripts/deps-icons.sh  # the empty pack: invar's own MIT icons by the same names, no network
+#   bash ui/scripts/deps-icons.sh                  # default: invar-icons from AFK-surf/invar-component (MIT)
+#   ZAN_ICONS=central bash ui/scripts/deps-icons.sh # Central Icons by Iconists (opt-in)
+#   ZAN_ICONS=invar bash ui/scripts/deps-icons.sh   # the empty pack: invar's own MIT icons by the same names, no network
 #
 # Central Icons are licensed to AFK for its products (https://iconists.co/license): they may be drawn in Zan's own
 # builds, but the icons themselves must not be handed on. So they are never committed here: this script fetches the
@@ -15,7 +16,9 @@ ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 VER=1.2.31
 OUTLINED_SHA256=689659109abf03f0de5fd9dbc4bf8ad20403780229737a02f9305455e8257618
 FILLED_SHA256=e3f4b3ea0abb099b86474af691f6f0ba242d461b1c3c7303bcfc106407b0b84d
-MODE="${ZAN_ICONS:-central}"
+INVAR_ICONS_REV=ab2c5eb45924e330d59e2814db7eeef931dcf039
+INVAR_ICONS_REPO_URL="${INVAR_ICONS_REPO_URL:-https://github.com/AFK-surf/invar-component.git}"
+MODE="${ZAN_ICONS:-invar-icons}"
 
 PY=""
 for c in python3 python; do
@@ -43,6 +46,33 @@ STAGE="$(mktemp -d "$ROOT/ui/deps/.icon_pack.XXXXXX")"
 trap 'rm -rf "$STAGE"' EXIT INT TERM
 
 case "$MODE" in
+  invar-icons)
+    CACHE="$ROOT/ui/deps/icon_pack_src/invar-icons-$INVAR_ICONS_REV"
+    if [ ! -f "$CACHE/data.pion" ] || [ ! -f "$CACHE/draw.pion" ] || [ ! -f "$CACHE/list.pion" ]; then
+      git init -q "$STAGE/invar-component"
+      git -C "$STAGE/invar-component" remote add origin "$INVAR_ICONS_REPO_URL"
+      git -C "$STAGE/invar-component" sparse-checkout set packages/invar_icons/src
+      git -C "$STAGE/invar-component" fetch --depth=1 --no-tags --filter=blob:none origin "$INVAR_ICONS_REV"
+      git -C "$STAGE/invar-component" checkout --detach --no-overwrite-ignore "$INVAR_ICONS_REV"
+      SRC_DIR="$STAGE/invar-component/packages/invar_icons/src"
+      for f in data.pion draw.pion list.pion; do
+        [ -f "$SRC_DIR/$f" ] || { echo "deps-icons: missing packages/invar_icons/src/$f at $INVAR_ICONS_REV" >&2; exit 1; }
+      done
+      mkdir -p "$ROOT/ui/deps/icon_pack_src"
+      TMP_CACHE="$(mktemp -d "$ROOT/ui/deps/icon_pack_src/.invar-icons.XXXXXX")"
+      cp "$SRC_DIR/data.pion" "$SRC_DIR/draw.pion" "$SRC_DIR/list.pion" "$TMP_CACHE/"
+      if ! rename_dir "$TMP_CACHE" "$CACHE"; then
+        rm -rf "$TMP_CACHE"
+        for f in data.pion draw.pion list.pion; do
+          [ -f "$CACHE/$f" ] || { echo "deps-icons: failed to cache invar-icons at $CACHE" >&2; exit 1; }
+        done
+      fi
+    fi
+    mkdir -p "$STAGE/pack/src"
+    cp "$ROOT/ui/scripts/icon_pack_invar_icons/pion.toml.in" "$STAGE/pack/pion.toml"
+    cp "$ROOT/ui/scripts/icon_pack_invar_icons/pack.pion.in" "$STAGE/pack/src/pack.pion"
+    cp "$CACHE/data.pion" "$CACHE/draw.pion" "$CACHE/list.pion" "$STAGE/pack/src/"
+    ;;
   invar)
     mkdir -p "$STAGE/pack/src"
     cp "$ROOT/ui/scripts/icon_pack_empty/pion.toml.in" "$STAGE/pack/pion.toml"
@@ -89,7 +119,7 @@ case "$MODE" in
     "$PY" -I "$ROOT/ui/scripts/gen_icon_pack.py" "$STAGE/pack" "$CACHE/outlined/package" "$CACHE/filled/package"
     ;;
   *)
-    echo "deps-icons: ZAN_ICONS must be central or invar, got $MODE" >&2
+    echo "deps-icons: ZAN_ICONS must be invar-icons, central, or invar, got $MODE" >&2
     exit 1
     ;;
 esac
