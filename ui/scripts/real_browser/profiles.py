@@ -29,6 +29,8 @@ from tabs import check_tabs, choose
 
 TRACE = ActionTrace()
 
+_last_launch_closed_at = None
+
 NAME = "BrowserProfile"
 RENAMED = "RenamedProfile"
 
@@ -521,6 +523,9 @@ def case_delete_space(browser, new_spaces):
 
 @contextmanager
 def launch(exe, profile, lib, extension=None, *, search_base=None, profile_id=None, title="Profile smoke"):
+    global _last_launch_closed_at
+    t_enter = time.monotonic()
+    gap_ms = None if _last_launch_closed_at is None else (t_enter - _last_launch_closed_at) * 1000
     if sys.platform == "darwin":
         from mac import DesktopInput
     else:
@@ -548,39 +553,78 @@ def launch(exe, profile, lib, extension=None, *, search_base=None, profile_id=No
     env = environment(profile)
     if TRACE.enabled:
         env["ZAN_TEST_ACTION_TRACE_FILE"] = str(profile / "native-actions.tsv")
+    t_popen = time.monotonic()
     with subprocess.Popen([*args, layout.probe_url(title)], env=env) as proc:
         ws = None
         browser = None
         handler = None
         failed = True
+        t_ready = None
         try:
             def address():
                 lines = (read(endpoint) or "").splitlines()
                 return lines[:2] if len(lines) >= 2 else None
             port, route = until("DevToolsActivePort", address, proc)
+            t_devtools = time.monotonic()
             ws = websocket.create_connection(f"ws://127.0.0.1:{port}{route}",
                                              timeout=8, suppress_origin=True)
+            t_ws = time.monotonic()
             handler = verify_handler(proc.pid, profile)
-            browser = Browser(proc, profile, ws, DesktopInput(proc.pid), title)
+            t_handler = time.monotonic()
+            desktop = DesktopInput(proc.pid)
+            t_desktop = time.monotonic()
+            browser = Browser(proc, profile, ws, desktop, title)
             browser.cdp("Target.setDiscoverTargets", discover=True)
             version = browser.cdp("Browser.getVersion")["product"].split("/")[-1]
             if version != Path("engine/VERSION").read_text().strip():
                 raise RuntimeError(f"Unexpected Chromium version: {version}")
+            t_ver = time.monotonic()
             # A saved top toolbar replaces the sidebar address button.
             startup_control = "Create New" if profile_id else "Address Bar"
             browser.control(startup_control)
+            t_ctrl = time.monotonic()
             # Ensure the newly launched window owns foreground focus before
             # foreground-scoped sidebar interactions (AXFrontmost / GetForegroundWindow).
             until("foreground " + startup_control,
                   lambda: (browser.desktop.focus() or True) and browser.desktop.sidebar_buttons(startup_control),
                   proc)
+            t_fg = time.monotonic()
             browser.check("startup")
+            t_ready = time.monotonic()
+            gap_str = "none" if gap_ms is None else f"{gap_ms:.0f}ms"
+            print(
+                f"[timing] launch {profile.parent.name if profile.name == 'user-data' else profile.name} "
+                f"title={title!r} gap={gap_str} prep={(t_popen - t_enter) * 1000:.0f}ms "
+                f"devtools={(t_devtools - t_popen) * 1000:.0f}ms ws={(t_ws - t_devtools) * 1000:.0f}ms "
+                f"handler={(t_handler - t_ws) * 1000:.0f}ms desktop={(t_desktop - t_handler) * 1000:.0f}ms "
+                f"cdp_ver={(t_ver - t_desktop) * 1000:.0f}ms ctrl={(t_ctrl - t_ver) * 1000:.0f}ms "
+                f"fg={(t_fg - t_ctrl) * 1000:.0f}ms check={(t_ready - t_fg) * 1000:.0f}ms "
+                f"total_ready={(t_ready - t_enter) * 1000:.0f}ms",
+                flush=True,
+            )
             yield browser
+            t_close_start = time.monotonic()
             browser.cdp("Browser.close")
             if proc.wait(timeout=12) != 0:
                 raise RuntimeError("Unclean shutdown")
+            t_proc_done = time.monotonic()
             failed = False
         finally:
+            t_fin = time.monotonic()
+            close_ms = {}
+            if t_ready is not None and not failed:
+                close_ms["live"] = (t_close_start - t_ready) * 1000
+                close_ms["browser_close"] = (t_proc_done - t_close_start) * 1000
+
+            def timed(label, fn):
+                def run():
+                    t0 = time.monotonic()
+                    try:
+                        fn()
+                    finally:
+                        close_ms[label] = (time.monotonic() - t0) * 1000
+                return run
+
             def fixture():
                 if failed:
                     print("Persisted fixture profiles at failure:",
@@ -605,8 +649,19 @@ def launch(exe, profile, lib, extension=None, *, search_base=None, profile_id=No
                                           require_drag=TRACE.enabled and not failed)
 
             # One closing sequence for every exit, with the dump check last.
-            settle(failed, fixture, controls, lambda: ws and ws.close(), end,
-                   lambda: wind_down(handler, profile), dumps)
+            try:
+                settle(failed, fixture, controls, timed("ws_close", lambda: ws and ws.close()),
+                       timed("end", end), timed("wind_down", lambda: wind_down(handler, profile)),
+                       timed("dumps", dumps))
+            finally:
+                t_closed = time.monotonic()
+                _last_launch_closed_at = t_closed
+                parts = " ".join(f"{k}={v:.0f}ms" for k, v in close_ms.items())
+                print(
+                    f"[timing] close {profile.parent.name if profile.name == 'user-data' else profile.name} "
+                    f"title={title!r} {parts} settle={(t_closed - t_fin) * 1000:.0f}ms",
+                    flush=True,
+                )
 
 
 def mac_executable(app):
@@ -921,7 +976,7 @@ def case_drag_before(browser):
     with TRACE.input(browser, "case_drag_before", "virtual-top", "Button", "Row 2", until,
                      action="drag-before:Row 1"):
         if sys.platform == "darwin":
-            began = browser.desktop.drag(start, end, steps=48)
+            began = browser.desktop.drag(start, end, steps=20)
         else:
             browser.desktop.drag(start, end)
     until("Row 2 moved before Row 1", lambda: row("Row 2")[1] < row("Row 1")[1], browser.proc)
@@ -961,45 +1016,58 @@ def close_settings(browser, description="Settings closed"):
           and not browser.desktop.find("Close Settings"), browser.proc)
 
 
+def restore_control_page(browser, target_id, title="Profile smoke"):
+    url = layout.probe_url(title)
+    session = browser.cdp("Target.attachToTarget", targetId=target_id, flatten=True)["sessionId"]
+    try:
+        browser.cdp("Page.navigate", session=session, url=url)
+    finally:
+        browser.cdp("Target.detachFromTarget", sessionId=session)
+    until(f"control tab restored to {title}",
+          lambda: (page := only_page(browser)) and page["targetId"] == target_id
+          and page["title"] == title and page["url"] == url,
+          browser.proc)
+
+
 def check_profiles(exe, lib):
     start = time.monotonic()
     if not TRACE.enabled:
         verify_recovery(exe, lib, until)
-        with scratch("zan-search-") as profile, search_provider() as provider:
-            with launch(exe, profile, lib, search_base=provider[0]) as browser:
-                original_id = only_page(browser)["targetId"]
-                check_search(browser, until, provider)
-                check_windows(browser, until)
-                check_navigation(browser, until, before_input=TRACE.finish, original_id=original_id)
     with scratch("zan-profiles-") as profile:
         title = "Row 1" if TRACE.enabled else "Profile smoke"
         if TRACE.enabled:
             seed_compact_spaces(profile)
-        with launch(exe, profile, lib, title=title) as browser:
-            # Schedule the secondary Profile Local State write before the ~13–15s of
-            # single-window checks so Chromium's 10s JsonPrefStore commit timer elapses
-            # in the background instead of stalling profile_id() / case_delete() later.
-            browser.settings()
-            original = until("original profile name", lambda: initial_profile_name(browser), browser.proc)
-            created = case_create(browser, persisted=False)
-            if TRACE.enabled:
-                case_rename(browser, created)
-                close_settings(browser, "Settings closed before trace cases")
-                case_drag_before(browser)
-                check_navigation(browser, until, before_input=TRACE.finish)
-                app_menu.check_pages(browser, until, settings=True)
-                case_compact_spaces(browser)
+        with (nullcontext(None) if TRACE.enabled else search_provider()) as provider:
+            with launch(exe, profile, lib, search_base=None if TRACE.enabled else provider[0], title=title) as browser:
+                # Schedule the secondary Profile Local State write before the single-window
+                # checks so Chromium's 10s JsonPrefStore commit timer elapses in the background
+                # instead of stalling profile_id() / case_delete() later.
                 browser.settings()
-                case_switch(browser, original, {RENAMED: created, original: "Default"})
-                case_delete(browser, wait_disk=False)
-            else:
-                close_settings(browser, "Settings closed before tab checks")
-                check_tabs(browser, until)
-                browser.settings()
-                created = browser.profile_id(NAME)
-                original = switch_rename_editor(browser, original)
-                case_rename(browser, created)
-                case_switch(browser, original, {RENAMED: created, original: "Default"})
+                original = until("original profile name", lambda: initial_profile_name(browser), browser.proc)
+                created = case_create(browser, persisted=False)
+                if TRACE.enabled:
+                    case_rename(browser, created)
+                    close_settings(browser, "Settings closed before trace cases")
+                    case_drag_before(browser)
+                    check_navigation(browser, until, before_input=TRACE.finish)
+                    app_menu.check_pages(browser, until, settings=True)
+                    case_compact_spaces(browser)
+                    browser.settings()
+                    case_switch(browser, original, {RENAMED: created, original: "Default"})
+                    case_delete(browser, wait_disk=False)
+                else:
+                    close_settings(browser, "Settings closed before search and tab checks")
+                    original_id = only_page(browser)["targetId"]
+                    check_search(browser, until, provider)
+                    check_windows(browser, until)
+                    check_navigation(browser, until, before_input=TRACE.finish, original_id=original_id)
+                    restore_control_page(browser, original_id, title=title)
+                    check_tabs(browser, until)
+                    browser.settings()
+                    created = browser.profile_id(NAME)
+                    original = switch_rename_editor(browser, original)
+                    case_rename(browser, created)
+                    case_switch(browser, original, {RENAMED: created, original: "Default"})
         if TRACE.enabled:
             final = names_on_disk(profile)
             if set(final.keys()) != {"Default"}:
@@ -1027,18 +1095,63 @@ def check_profiles(exe, lib):
             browser.check("post-delete restart and surviving Profile")
     # Run the original shell mount, scoped New Tab and web navigation checks
     # against the very same binary and UI library used by the profile cases.
+    e2e_start = time.monotonic()
     subprocess.run(["node", "engine/scripts/e2e-real-engine.mjs", "--chromium-bin", str(exe),
                     "--address-panel", "--input-python", sys.executable,
                     *(["--invar-lib", str(lib)] if lib else [])], check=True)
+    print(f"[timing] e2e-real-engine ms={(time.monotonic() - e2e_start) * 1000:.0f}", flush=True)
     print(f"Real profile gate passed in {time.monotonic() - start:.1f}s")
+
+
+def run_ci_phase(label, fn):
+    t0 = time.monotonic()
+    print(f"::group::{label}", flush=True)
+    try:
+        fn()
+    finally:
+        print(f"[timing] phase={label} ms={(time.monotonic() - t0) * 1000:.0f}", flush=True)
+        print("::endgroup::", flush=True)
+
+
+def verify_trace_library(trace_lib):
+    binary = trace_lib.read_bytes()
+    if b"ZAN_TEST_ACTION_TRACE_FILE" not in binary:
+        raise RuntimeError("Expected action-trace instrumentation in --trace-ui library")
+    if sys.platform == "darwin" and trace_lib.name == mac_candidate.REMOTE:
+        gpu = trace_lib.with_name(mac_candidate.GPU)
+        if not gpu.is_file() or b"ZAN_TEST_ACTION_TRACE_FILE" in gpu.read_bytes():
+            raise RuntimeError("Expected uninstrumented GPU library beside --trace-ui library")
+
+
+def run_ci_suites(browser, override, trace_lib=None):
+    import multiselect
+    t_total = time.monotonic()
+    try:
+        run_ci_phase("Run profiles", lambda: check_profiles(browser, override))
+        run_ci_phase("Run multiselect", lambda: multiselect.run(browser, override))
+        run_ci_phase("Run sidebar", lambda: check_sidebar_actions(browser, override))
+        run_ci_phase("Run layout", lambda: layout_cases(browser, override))
+        if trace_lib is not None:
+            t_swap = time.monotonic()
+            trace_override = mac_candidate.swap_libraries(browser, trace_lib)
+            print(f"[timing] swap_trace_ui ms={(time.monotonic() - t_swap) * 1000:.0f}", flush=True)
+            TRACE.configure(True)
+            try:
+                run_ci_phase("Run trace", lambda: check_profiles(browser, trace_override))
+            finally:
+                TRACE.configure(False)
+    finally:
+        print(f"[timing] suites_total ms={(time.monotonic() - t_total) * 1000:.0f}", flush=True)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=not TRACE.enabled)
-    parser.add_argument("--suite", choices=("profiles", "sidebar", "layout"),
-                        help="Run a single suite. By default run profiles then sidebar.")
+    parser.add_argument("--suite", choices=("profiles", "sidebar", "layout", "ci"),
+                        help="Run a single suite (or ci for all CI suites on one staged browser).")
     parser.add_argument("--exe", type=Path)
     parser.add_argument("--ui", type=Path)
+    parser.add_argument("--trace-ui", type=Path,
+                        help="Action-trace UI library for the final phase of --suite ci.")
     parser.add_argument("--manifest", type=Path, default=Path("engine-manifest.json"))
     args = parser.parse_args()
     manifest = json.loads(args.manifest.read_text())
@@ -1056,6 +1169,14 @@ def main():
         exe = mac_executable(exe)
     exe = exe.resolve(strict=True)
     lib = args.ui.resolve(strict=True) if args.ui else None
+    trace_lib = args.trace_ui.resolve(strict=True) if args.trace_ui else None
+    if args.suite == "ci":
+        if TRACE.enabled or not lib:
+            raise RuntimeError("--suite ci requires --ui without ZAN_REQUIRE_ACTION_TRACE")
+        if trace_lib is not None:
+            verify_trace_library(trace_lib)
+    elif trace_lib is not None:
+        raise RuntimeError("--trace-ui requires --suite ci")
     packaged_lib = (mac_candidate.packaged(exe) if sys.platform == "darwin" and not lib
                     else exe.with_name("zan_invar_shell.dll"))
     binary = (lib or packaged_lib).read_bytes()
@@ -1066,16 +1187,21 @@ def main():
     print("Real Chromium", manifest["chromiumVersion"], version, exe,
           "UI SHA256", hashlib.sha256(binary).hexdigest(),
           flush=True)
+    t_stage = time.monotonic()
     with mac_candidate.candidate(exe, lib) as (browser, override):
-        if args.suite == "layout":
+        print(f"[timing] stage_candidate ms={(time.monotonic() - t_stage) * 1000:.0f}", flush=True)
+        if args.suite == "ci":
+            run_ci_suites(browser, override, trace_lib)
+        elif args.suite == "layout":
             start = time.monotonic()
             layout_cases(browser, override)
             print(f"Real layout gate passed in {time.monotonic() - start:.1f}s")
             return
-        if args.suite in (None, "profiles"):
-            check_profiles(browser, override)
-        if args.suite in (None, "sidebar"):
-            check_sidebar_actions(browser, override)
+        else:
+            if args.suite in (None, "profiles"):
+                check_profiles(browser, override)
+            if args.suite in (None, "sidebar"):
+                check_sidebar_actions(browser, override)
     if lib and (output := os.getenv("GITHUB_OUTPUT")):
         with open(output, "a", encoding="utf-8") as stream:
             print(f"engine_exe={exe.as_posix()}", file=stream)

@@ -287,6 +287,15 @@ def check(browser, driver, until, probe_url):
         browser.cdp("Target.detachFromTarget", sessionId=session)
 
 
+def run(exe, lib):
+    from profiles import launch, scratch, until
+    from layout import probe_url
+    with scratch("zan-multiselect-") as profile:
+        with launch(exe.resolve(strict=True), profile, lib, title=TITLES[0]) as browser:
+            driver = (Mac if sys.platform == "darwin" else Windows)(browser.desktop)
+            check(browser, driver, until, probe_url)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--exe", type=Path, required=True, help="Zan.app or the browser executable")
@@ -294,15 +303,12 @@ def main():
     args = parser.parse_args()
     if sys.platform not in ("darwin", "win32"):
         parser.error("Requires a macOS or Windows interactive desktop")
-    from profiles import launch, mac_executable, scratch, until
-    from layout import probe_url
+    from profiles import mac_executable
     exe = mac_executable(args.exe) if args.exe.suffix == ".app" else args.exe
     lib = args.ui.resolve(strict=True) if args.ui else None
     import mac_candidate
-    with mac_candidate.candidate(exe.resolve(strict=True), lib) as (exe, lib), scratch("zan-multiselect-") as profile:
-        with launch(exe.resolve(strict=True), profile, lib, title=TITLES[0]) as browser:
-            driver = (Mac if sys.platform == "darwin" else Windows)(browser.desktop)
-            check(browser, driver, until, probe_url)
+    with mac_candidate.candidate(exe.resolve(strict=True), lib) as (exe, lib):
+        run(exe, lib)
 
 
 if __name__ == "__main__":

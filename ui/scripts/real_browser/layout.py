@@ -145,7 +145,7 @@ def toolbar(browser, until, shown):
     switch_value(browser, until, TOOLBAR, "Shown", "Hidden", shown)
 
 
-def wait_stable(browser, until, description, observe):
+def wait_stable(browser, until, description, observe, *, settle=.5):
     # Ignore the brief loss of controls and intermediate bounds during a window transition.
     previous, since = None, None
 
@@ -156,7 +156,7 @@ def wait_stable(browser, until, description, observe):
         if value is None or value != previous:
             previous, since = value, now
             return False
-        return now - since >= .5
+        return now - since >= settle
 
     until(description, settled, browser.proc)
     return previous
@@ -173,7 +173,7 @@ def native_toolbar(browser, until, shown):
             return None
         return True if browser.desktop.native_address_visible() == shown else None
 
-    wait_stable(browser, until, f"native top address toolbar visible={shown}", visible)
+    wait_stable(browser, until, f"native top address toolbar visible={shown}", visible, settle=.25)
 
 
 def set_toolbar(browser, until, shown):

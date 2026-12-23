@@ -1,6 +1,7 @@
 """Select the macOS browser-test ABI and stage each candidate in its own bundle."""
 from contextlib import contextmanager
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -47,6 +48,46 @@ def copy_app(src, dst):
     shutil.copytree(src, dst, symlinks=True)
 
 
+def install_libraries(copy, lib):
+    frameworks = copy / "Contents/Frameworks"
+    copy_root = copy.resolve()
+    for src in (lib, lib.with_name(GPU)):
+        dst = frameworks / src.name
+        if dst.is_symlink() or not dst.resolve().is_relative_to(copy_root):
+            raise RuntimeError("Invalid candidate destination")
+        # Replace via a sibling temp file so macOS code-signature/vnode caches
+        # never observe an executed Mach-O inode being overwritten in place.
+        fd, tmp_name = tempfile.mkstemp(prefix=f".{src.name}.", dir=frameworks)
+        os.close(fd)
+        tmp_path = Path(tmp_name)
+        try:
+            shutil.copy2(src, tmp_path)
+            os.replace(tmp_path, dst)
+        except BaseException:
+            tmp_path.unlink(missing_ok=True)
+            raise
+
+
+def swap_libraries(browser_exe, lib):
+    if sys.platform != "darwin" or lib is None:
+        return lib
+    if lib.name == LOCAL and libraries() == (LOCAL,):
+        return lib
+    if lib.name != REMOTE:
+        raise RuntimeError("Expected a remote macOS UI candidate")
+    app = browser_exe.parents[2]
+    resolved_app = app.resolve()
+    if (app.suffix != ".app" or browser_exe.parent != app / "Contents/MacOS"
+            or ".engine" in resolved_app.parts or not app.parent.name.startswith("zan-engine-")):
+        raise RuntimeError("Expected a staged macOS browser bundle")
+    stage_root = os.environ.get("ZAN_ENGINE_STAGE_ROOT")
+    if stage_root and not resolved_app.is_relative_to(Path(stage_root).resolve()):
+        raise RuntimeError("Expected staged macOS browser bundle inside ZAN_ENGINE_STAGE_ROOT")
+    install_libraries(app, lib)
+    packaged(browser_exe)
+    return None
+
+
 @contextmanager
 def candidate(exe, lib):
     if sys.platform != "darwin" or lib is None:
@@ -61,15 +102,13 @@ def candidate(exe, lib):
     app = exe.parents[2]
     if app.suffix != ".app" or exe.parent != app / "Contents/MacOS":
         raise RuntimeError("Expected a macOS browser bundle")
-    with tempfile.TemporaryDirectory(prefix="zan-engine-") as tmp:
+    stage_root = os.environ.get("ZAN_ENGINE_STAGE_ROOT")
+    if stage_root:
+        Path(stage_root).mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="zan-engine-", dir=stage_root or None) as tmp:
         copy = Path(tmp) / app.name
         copy_app(app, copy)
-        frameworks = copy / "Contents/Frameworks"
-        for src in (lib, lib.with_name(GPU)):
-            dst = frameworks / src.name
-            if dst.is_symlink() or not dst.resolve().is_relative_to(copy.resolve()):
-                raise RuntimeError("Invalid candidate destination")
-            shutil.copy2(src, dst)
+        install_libraries(copy, lib)
         browser = copy / exe.relative_to(app)
         packaged(browser)
         yield browser, None

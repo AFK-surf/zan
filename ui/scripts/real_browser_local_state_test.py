@@ -187,6 +187,7 @@ class LocalStateOverlapOrderTest(unittest.TestCase):
                 mock.patch.object(profiles, "check_search", lambda *a: events.append("search")), \
                 mock.patch.object(profiles, "check_windows", lambda *a: events.append("windows")), \
                 mock.patch.object(profiles, "check_navigation", lambda *a, **k: events.append("nav")), \
+                mock.patch.object(profiles, "restore_control_page", lambda *a, **k: events.append("restore")), \
                 mock.patch.object(profiles, "scratch", tmp_ctx), \
                 mock.patch.object(profiles, "launch", ctx), \
                 mock.patch.object(profiles, "catalog", lambda _p: {}), \
@@ -202,10 +203,163 @@ class LocalStateOverlapOrderTest(unittest.TestCase):
             browser.desktop.rename_profile_names.return_value = ["Your Zan"]
             profiles.check_profiles(Path("/bin/true"), Path("/tmp/lib"))
 
-        self.assertLess(events.index("create:False"), events.index("check_tabs"))
+        self.assertLess(events.index("create:False"), events.index("search"))
+        self.assertLess(events.index("search"), events.index("windows"))
+        self.assertLess(events.index("windows"), events.index("nav"))
+        self.assertLess(events.index("nav"), events.index("restore"))
+        self.assertLess(events.index("restore"), events.index("check_tabs"))
         self.assertLess(events.index("check_tabs"), events.index(f"profile_id:{profiles.NAME}"))
         self.assertIn("rename:Profile 1", events)
         self.assertIn("delete:Profile 1:False", events)
+
+
+class Stage1BehaviorContractsTest(unittest.TestCase):
+    """Contracts for A1b single-process CI orchestration, A2 control restore, A4 settle, and A5 drag steps."""
+
+    def test_mac_drag_uses_20_steps_above_freeze_threshold(self):
+        from contextlib import nullcontext
+        browser = mock.MagicMock()
+        browser.proc.poll.return_value = None
+        moved = [False]
+        row_nodes = {"Row 1": object(), "Row 2": object()}
+        browser.desktop.sidebar_buttons.side_effect = lambda label: [row_nodes[label]]
+        browser.control.side_effect = lambda label, sidebar=False: row_nodes[label]
+
+        def row_point(node, fraction=0.5):
+            if node is row_nodes["Row 2"]:
+                return (10, 80 if moved[0] else 200)
+            return (10, 100 if fraction == 0.15 else 150)
+
+        def fake_drag(_start, _end, **_k):
+            moved[0] = True
+            return 123
+
+        browser.desktop.row_point.side_effect = row_point
+        browser.desktop.find.return_value = []
+        browser.desktop.drag.side_effect = fake_drag
+        browser.cdp.side_effect = lambda method, **_k: (
+            {"targetId": "t2"} if method == "Target.createTarget"
+            else {"sessionId": "s1"} if method == "Target.attachToTarget"
+            else {"targetInfos": [{"type": "page", "targetId": "t2", "title": "Row 2",
+                                   "url": profiles.layout.probe_url("Row 2")}]} if method == "Target.getTargets"
+            else {"result": {"value": False}}
+        )
+
+        def fake_until(desc, fn, *_a, **_k):
+            for _ in range(5):
+                val = fn()
+                if val:
+                    return val
+            raise AssertionError(f"never settled: {desc}")
+
+        with mock.patch.object(profiles.sys, "platform", "darwin"), \
+                mock.patch.object(profiles.TRACE, "enabled", True), \
+                mock.patch.object(profiles.TRACE, "input", return_value=nullcontext()), \
+                mock.patch.object(profiles.TRACE, "finish"), \
+                mock.patch.object(profiles, "only_page", lambda _b: {"targetId": "t1"}), \
+                mock.patch.object(profiles.frame_intervals, "boundary", return_value=456), \
+                mock.patch.object(profiles, "until", side_effect=fake_until):
+            profiles.case_drag_before(browser)
+        browser.desktop.drag.assert_called_once_with((10, 200), (10, 100), steps=20)
+
+    def test_native_toolbar_uses_250ms_settle_while_default_stays_500ms(self):
+        observed = []
+        polls = []
+        browser = mock.MagicMock()
+        browser.desktop.find.side_effect = lambda label: [object()] if label == "Address Bar Host" else []
+        browser.desktop.native_address_visible.return_value = False
+        orig_wait_stable = profiles.layout.wait_stable
+
+        def spy(b, until, desc, obs, *, settle=0.5):
+            observed.append((desc, settle))
+            return orig_wait_stable(b, until, desc, obs, settle=settle)
+
+        clock = [0.0]
+
+        def fake_monotonic():
+            t = clock[0]
+            clock[0] += 0.3
+            return t
+
+        def fake_until(desc, fn, *_a, **_k):
+            for step in range(1, 10):
+                if fn():
+                    polls.append((desc, step))
+                    return True
+            raise AssertionError(f"wait_stable did not settle: {desc}")
+
+        with mock.patch.object(profiles.layout, "wait_stable", side_effect=spy), \
+                mock.patch.object(profiles.layout.time, "monotonic", fake_monotonic):
+            profiles.layout.native_toolbar(browser, fake_until, False)
+            profiles.layout.wait_stable(browser, fake_until, "fullscreen", lambda: "fullscreen")
+        self.assertEqual(observed, [
+            ("native top address toolbar visible=False", 0.25),
+            ("fullscreen", 0.5),
+        ])
+        self.assertEqual(polls, [
+            ("native top address toolbar visible=False", 2),
+            ("fullscreen", 3),
+        ])
+
+    def test_run_ci_suites_swaps_trace_library_once_and_restores_trace_state(self):
+        import multiselect
+        events = []
+
+        def fake_check_profiles(b, lib):
+            events.append(("profiles", profiles.TRACE.enabled, b, lib))
+
+        def fake_multiselect(b, lib):
+            events.append(("multiselect", profiles.TRACE.enabled, b, lib))
+
+        def fake_sidebar(b, lib):
+            events.append(("sidebar", profiles.TRACE.enabled, b, lib))
+
+        def fake_layout(b, lib):
+            events.append(("layout", profiles.TRACE.enabled, b, lib))
+
+        def fake_swap(b, tlib):
+            events.append(("swap", profiles.TRACE.enabled, b, tlib))
+            return Path("/tmp/swapped")
+
+        with mock.patch.object(profiles, "check_profiles", fake_check_profiles), \
+                mock.patch.object(multiselect, "run", fake_multiselect), \
+                mock.patch.object(profiles, "check_sidebar_actions", fake_sidebar), \
+                mock.patch.object(profiles, "layout_cases", fake_layout), \
+                mock.patch.object(profiles.mac_candidate, "swap_libraries", fake_swap), \
+                mock.patch.object(profiles.TRACE, "configure",
+                                  side_effect=lambda on: setattr(profiles.TRACE, "enabled", bool(on))):
+            profiles.TRACE.enabled = False
+            profiles.run_ci_suites(Path("/tmp/app"), Path("/tmp/ui"), Path("/tmp/trace"))
+            self.assertFalse(profiles.TRACE.enabled)
+        self.assertEqual(events, [
+            ("profiles", False, Path("/tmp/app"), Path("/tmp/ui")),
+            ("multiselect", False, Path("/tmp/app"), Path("/tmp/ui")),
+            ("sidebar", False, Path("/tmp/app"), Path("/tmp/ui")),
+            ("layout", False, Path("/tmp/app"), Path("/tmp/ui")),
+            ("swap", False, Path("/tmp/app"), Path("/tmp/trace")),
+            ("profiles", True, Path("/tmp/app"), Path("/tmp/swapped")),
+        ])
+
+    def test_restore_control_page_navigates_and_waits_for_title(self):
+        browser = mock.MagicMock()
+        browser.proc.poll.return_value = None
+        calls = []
+
+        def fake_cdp(method, **params):
+            calls.append((method, params))
+            if method == "Target.attachToTarget":
+                return {"sessionId": "s1"}
+            if method == "Target.getTargets":
+                return {"targetInfos": [{
+                    "type": "page", "targetId": "t1", "title": "Profile smoke",
+                    "url": profiles.layout.probe_url("Profile smoke"),
+                }]}
+            return {}
+
+        browser.cdp.side_effect = fake_cdp
+        profiles.restore_control_page(browser, "t1", title="Profile smoke")
+        self.assertIn(("Page.navigate", {"session": "s1", "url": profiles.layout.probe_url("Profile smoke")}), calls)
+        self.assertIn(("Target.detachFromTarget", {"sessionId": "s1"}), calls)
 
 
 class BoundedPollBackoffTest(unittest.TestCase):
