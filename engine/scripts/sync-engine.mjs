@@ -3,9 +3,9 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { Readable } from "node:stream";
+import { Readable, Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
 const scriptDir = path.dirname(fileURLToPath(import.meta.url));
@@ -60,7 +60,7 @@ function hasCacheBustParam(url) {
   }
 }
 
-async function downloadAndVerify(url, dstPath, expectedSha) {
+async function fetchWith404Retry(url) {
   let fetchUrl = url;
   let res = await fetch(fetchUrl, { headers });
   if (res.status === 404 && !hasCacheBustParam(fetchUrl)) {
@@ -71,14 +71,62 @@ async function downloadAndVerify(url, dstPath, expectedSha) {
   if (!res.ok || !res.body) {
     throw new Error(`Download failed: HTTP ${res.status} ${res.statusText}`);
   }
+  return res;
+}
+
+async function downloadAndVerify(url, dstPath, expectedSha) {
+  const res = await fetchWith404Retry(url);
   const hash = crypto.createHash("sha256");
   const out = fs.createWriteStream(dstPath);
   const readable = Readable.fromWeb(res.body);
-  readable.on("data", (chunk) => hash.update(chunk));
-  await pipeline(readable, out);
+  const hasher = new Transform({
+    transform(chunk, _enc, cb) {
+      hash.update(chunk);
+      cb(null, chunk);
+    },
+  });
+  await pipeline(readable, hasher, out);
   const actualSha = hash.digest("hex");
   if (actualSha !== expectedSha) {
     throw new Error(`SHA-256 mismatch: expected ${expectedSha}, got ${actualSha}`);
+  }
+}
+
+async function downloadAndUnpackTarGz(url, expectedSha, extractDir) {
+  const res = await fetchWith404Retry(url);
+  const hash = crypto.createHash("sha256");
+  const readable = Readable.fromWeb(res.body);
+  const hasher = new Transform({
+    transform(chunk, _enc, cb) {
+      hash.update(chunk);
+      cb(null, chunk);
+    },
+  });
+  const tar = spawn("tar", ["-xzf", "-", "-C", extractDir], {
+    stdio: ["pipe", "inherit", "inherit"],
+  });
+  const tarExit = new Promise((resolve, reject) => {
+    tar.once("error", reject);
+    tar.once("close", (code, signal) => {
+      if (code === 0) resolve();
+      else reject(new Error(`tar exited with code ${code ?? "null"}${signal ? ` (signal ${signal})` : ""}`));
+    });
+  });
+  tarExit.catch(() => {});
+  try {
+    await Promise.all([pipeline(readable, hasher, tar.stdin), tarExit]);
+    const actualSha = hash.digest("hex");
+    if (actualSha !== expectedSha) {
+      throw new Error(`SHA-256 mismatch: expected ${expectedSha}, got ${actualSha}`);
+    }
+  } catch (err) {
+    readable.destroy();
+    if (tar.exitCode === null && tar.signalCode === null) {
+      tar.kill("SIGKILL");
+    }
+    await tarExit.catch(() => {});
+    fs.rmSync(extractDir, { recursive: true, force: true });
+    throw err;
   }
 }
 
@@ -217,8 +265,12 @@ async function runDevSync() {
     const ext = archiveExtForUrl(archiveUrl);
     const archivePath = path.join(stageDir, `host${ext}`);
     console.log(`Downloading ${archiveUrl} ...`);
-    await downloadAndVerify(archiveUrl, archivePath, buildJson.sha256);
-    unpackArchive(archivePath, ext, extractDir);
+    if (ext === ".tar.gz" && process.platform !== "win32") {
+      await downloadAndUnpackTarGz(archiveUrl, buildJson.sha256, extractDir);
+    } else {
+      await downloadAndVerify(archiveUrl, archivePath, buildJson.sha256);
+      unpackArchive(archivePath, ext, extractDir);
+    }
     fs.writeFileSync(path.join(extractDir, "build.json"), `${JSON.stringify(buildJson, null, 2)}\n`);
     fs.writeFileSync(path.join(extractDir, ".sha256"), `${buildJson.sha256}\n`);
     swapIntoCache(extractDir, cacheDir);
@@ -352,8 +404,12 @@ try {
   const syncedByDelta = await tryIncrementalDeltaSync(stageDir, extractDir);
   if (!syncedByDelta) {
     console.log(`Downloading ${archiveUrl} ...`);
-    await downloadAndVerify(archiveUrl, archivePath, entry.sha256);
-    unpackArchive(archivePath, ext, extractDir);
+    if (ext === ".tar.gz" && process.platform !== "win32") {
+      await downloadAndUnpackTarGz(archiveUrl, entry.sha256, extractDir);
+    } else {
+      await downloadAndVerify(archiveUrl, archivePath, entry.sha256);
+      unpackArchive(archivePath, ext, extractDir);
+    }
   }
 
   fs.writeFileSync(path.join(extractDir, ".sha256"), `${entry.sha256}\n`);

@@ -6,6 +6,7 @@ import json
 import os
 import plistlib
 from pathlib import Path
+import signal
 import subprocess
 import sys
 import time
@@ -13,6 +14,7 @@ import time
 import websocket
 
 import app_menu
+import e2e_checks
 import extensions
 import favorites
 import frame_intervals
@@ -97,6 +99,8 @@ class Browser:
         self.seq = 0
         self.gpu_pid = None
         self.drag_interval = None
+        self.event_handlers = []
+        self.discover_targets = False
 
     def cdp(self, method, *, session=None, **params):
         self.seq += 1
@@ -108,6 +112,9 @@ class Browser:
             response = json.loads(self.ws.recv())
             if response.get("method") == "Target.targetCrashed":
                 raise RuntimeError(f"Chromium target crashed: {response}")
+            if "id" not in response and self.event_handlers:
+                for handler in list(self.event_handlers):
+                    handler(response)
             if response.get("id") == self.seq:
                 return response["result"]
 
@@ -123,12 +130,17 @@ class Browser:
         no_dumps(self.profile)
         print(stage, roles, flush=True)
 
+    _MAC_ROLES = {"Button": "AXButton", "Edit": "AXTextField", "MenuItem": "AXMenuItem", "Group": "AXGroup"}
+
     def control(self, label, *, sidebar=False, control_type=None):
         def unique():
             if sidebar:
                 matches = self.desktop.sidebar_buttons(label)
             elif control_type is not None:
-                matches = self.desktop.find(label, control_type=control_type)
+                if sys.platform == "darwin":
+                    matches = self.desktop.find(label, role=self._MAC_ROLES[control_type])
+                else:
+                    matches = self.desktop.find(label, control_type=control_type)
             else:
                 matches = self.desktop.find(label)
             if len(matches) > 1:
@@ -522,7 +534,8 @@ def case_delete_space(browser, new_spaces):
 
 
 @contextmanager
-def launch(exe, profile, lib, extension=None, *, search_base=None, profile_id=None, title="Profile smoke"):
+def launch(exe, profile, lib, extension=None, *, search_base=None, profile_id=None, title="Profile smoke",
+           dedicated_pgid=False, verify_residuals=False):
     global _last_launch_closed_at
     t_enter = time.monotonic()
     gap_ms = None if _last_launch_closed_at is None else (t_enter - _last_launch_closed_at) * 1000
@@ -550,16 +563,19 @@ def launch(exe, profile, lib, extension=None, *, search_base=None, profile_id=No
         args.append("--zan-invar-lib=" + str(lib))
     if profile_id is not None:
         args.append("--profile-directory=" + profile_id)
+    e2e_checks.assert_zero_zan_ui_switches(args)
     env = environment(profile)
     if TRACE.enabled:
         env["ZAN_TEST_ACTION_TRACE_FILE"] = str(profile / "native-actions.tsv")
+    use_new_session = bool(dedicated_pgid and sys.platform != "win32")
     t_popen = time.monotonic()
-    with subprocess.Popen([*args, layout.probe_url(title)], env=env) as proc:
+    with subprocess.Popen([*args, layout.probe_url(title)], env=env, start_new_session=use_new_session) as proc:
         ws = None
         browser = None
         handler = None
         failed = True
         t_ready = None
+        before_members = None
         try:
             def address():
                 lines = (read(endpoint) or "").splitlines()
@@ -575,13 +591,14 @@ def launch(exe, profile, lib, extension=None, *, search_base=None, profile_id=No
             t_desktop = time.monotonic()
             browser = Browser(proc, profile, ws, desktop, title)
             browser.cdp("Target.setDiscoverTargets", discover=True)
+            browser.discover_targets = True
             version = browser.cdp("Browser.getVersion")["product"].split("/")[-1]
             if version != Path("engine/VERSION").read_text().strip():
                 raise RuntimeError(f"Unexpected Chromium version: {version}")
             t_ver = time.monotonic()
             # A saved top toolbar replaces the sidebar address button.
             startup_control = "Create New" if profile_id else "Address Bar"
-            browser.control(startup_control)
+            browser.control(startup_control, control_type="Button")
             t_ctrl = time.monotonic()
             # Ensure the newly launched window owns foreground focus before
             # foreground-scoped sidebar interactions (AXFrontmost / GetForegroundWindow).
@@ -603,6 +620,8 @@ def launch(exe, profile, lib, extension=None, *, search_base=None, profile_id=No
                 flush=True,
             )
             yield browser
+            if verify_residuals:
+                before_members = e2e_checks.capture_process_tree(proc.pid, dedicated_pgid=use_new_session)
             t_close_start = time.monotonic()
             browser.cdp("Browser.close")
             if proc.wait(timeout=12) != 0:
@@ -639,8 +658,18 @@ def launch(exe, profile, lib, extension=None, *, search_base=None, profile_id=No
 
             def end():
                 if proc.poll() is None:
-                    proc.kill()
+                    if use_new_session and proc.pid > 0 and proc.pid != os.getpgrp():
+                        try:
+                            os.killpg(proc.pid, signal.SIGKILL)
+                        except ProcessLookupError:
+                            pass
+                    else:
+                        proc.kill()
                     proc.wait(timeout=5)
+
+            def residuals():
+                if not failed and before_members is not None:
+                    e2e_checks.wait_no_residuals(before_members, profile)
 
             def dumps():
                 no_dumps(profile)
@@ -652,7 +681,7 @@ def launch(exe, profile, lib, extension=None, *, search_base=None, profile_id=No
             try:
                 settle(failed, fixture, controls, timed("ws_close", lambda: ws and ws.close()),
                        timed("end", end), timed("wind_down", lambda: wind_down(handler, profile)),
-                       timed("dumps", dumps))
+                       timed("residuals", residuals), timed("dumps", dumps))
             finally:
                 t_closed = time.monotonic()
                 _last_launch_closed_at = t_closed
@@ -1029,16 +1058,23 @@ def restore_control_page(browser, target_id, title="Profile smoke"):
           browser.proc)
 
 
-def check_profiles(exe, lib):
+def check_profiles(exe, lib, *, include_multiselect=False, include_e2e=False):
     start = time.monotonic()
     if not TRACE.enabled:
+        if include_e2e:
+            e2e_checks.verify_host_binary(exe, lib)
         verify_recovery(exe, lib, until)
     with scratch("zan-profiles-") as profile:
         title = "Row 1" if TRACE.enabled else "Profile smoke"
         if TRACE.enabled:
             seed_compact_spaces(profile)
+        launch_extra = (
+            dict(dedicated_pgid=True, verify_residuals=True)
+            if (include_e2e and not TRACE.enabled) else {}
+        )
         with (nullcontext(None) if TRACE.enabled else search_provider()) as provider:
-            with launch(exe, profile, lib, search_base=None if TRACE.enabled else provider[0], title=title) as browser:
+            with launch(exe, profile, lib, search_base=None if TRACE.enabled else provider[0],
+                        title=title, **launch_extra) as browser:
                 # Schedule the secondary Profile Local State write before the single-window
                 # checks so Chromium's 10s JsonPrefStore commit timer elapses in the background
                 # instead of stalling profile_id() / case_delete() later.
@@ -1058,6 +1094,11 @@ def check_profiles(exe, lib):
                 else:
                     close_settings(browser, "Settings closed before search and tab checks")
                     original_id = only_page(browser)["targetId"]
+                    if include_e2e:
+                        e2e_checks.verify_in_launch(
+                            browser, until, original_id,
+                            restore=lambda: restore_control_page(browser, original_id, title=title),
+                        )
                     check_search(browser, until, provider)
                     check_windows(browser, until)
                     check_navigation(browser, until, before_input=TRACE.finish, original_id=original_id)
@@ -1091,15 +1132,55 @@ def check_profiles(exe, lib):
             browser.control("Rename Profile " + original)
             if browser.desktop.find("Rename Profile " + RENAMED):
                 raise RuntimeError("Deleted Profile returned in Settings after restart")
-            check_active_profile_path(browser, "Default")
+            version_target = check_active_profile_path(browser, "Default")
             browser.check("post-delete restart and surviving Profile")
-    # Run the original shell mount, scoped New Tab and web navigation checks
-    # against the very same binary and UI library used by the profile cases.
-    e2e_start = time.monotonic()
-    subprocess.run(["node", "engine/scripts/e2e-real-engine.mjs", "--chromium-bin", str(exe),
-                    "--address-panel", "--input-python", sys.executable,
-                    *(["--invar-lib", str(lib)] if lib else [])], check=True)
-    print(f"[timing] e2e-real-engine ms={(time.monotonic() - e2e_start) * 1000:.0f}", flush=True)
+            if include_multiselect:
+                import multiselect
+                ms_start = time.monotonic()
+                close_settings(browser, "Settings closed before multiselect")
+                # Earlier launches on this profile (e.g. case_switch's chrome://version/
+                # check and prior Profile smoke launches) can restore extra tabs alongside
+                # version_target. Keep one probe tab and close every other page target.
+                page_targets = [
+                    t for t in browser.cdp("Target.getTargets")["targetInfos"]
+                    if t["type"] == "page"
+                ]
+                if not any(t["targetId"] == version_target for t in page_targets):
+                    raise RuntimeError(f"Expected version target {version_target} in {page_targets!r}")
+                probe = layout.probe_url("Profile smoke")
+                candidates = [t for t in page_targets if t["targetId"] != version_target]
+                if not candidates:
+                    raise RuntimeError(f"No surviving tab besides {version_target} in {page_targets!r}")
+                host_id = next(
+                    (t["targetId"] for t in candidates if t.get("url") == probe),
+                    candidates[0]["targetId"],
+                )
+                extras = [t["targetId"] for t in page_targets if t["targetId"] != host_id]
+                print(
+                    "[multiselect] resetting tabs keep="
+                    f"{host_id} close={extras} "
+                    f"before={[(t['targetId'], t.get('title'), t.get('url')) for t in page_targets]}",
+                    flush=True,
+                )
+                for tid in extras:
+                    closed = browser.cdp("Target.closeTarget", targetId=tid)
+                    if not closed.get("success"):
+                        raise RuntimeError(f"Target.closeTarget({tid}) returned {closed!r}")
+                until("single surviving tab before multiselect",
+                      lambda: [t["targetId"] for t in browser.cdp("Target.getTargets")["targetInfos"]
+                               if t["type"] == "page"] == [host_id],
+                      browser.proc)
+                restore_control_page(browser, host_id, title=multiselect.TITLES[0])
+                driver = (multiselect.Mac if sys.platform == "darwin" else multiselect.Windows)(browser.desktop)
+                multiselect.check(browser, driver, until, layout.probe_url)
+                print(f"[timing] multiselect ms={(time.monotonic() - ms_start) * 1000:.0f}", flush=True)
+    if not include_e2e:
+        # Standalone profiles runs keep invoking e2e-real-engine.mjs directly.
+        e2e_start = time.monotonic()
+        subprocess.run(["node", "engine/scripts/e2e-real-engine.mjs", "--chromium-bin", str(exe),
+                        "--address-panel", "--input-python", sys.executable,
+                        *(["--invar-lib", str(lib)] if lib else [])], check=True)
+        print(f"[timing] e2e-real-engine ms={(time.monotonic() - e2e_start) * 1000:.0f}", flush=True)
     print(f"Real profile gate passed in {time.monotonic() - start:.1f}s")
 
 
@@ -1124,11 +1205,12 @@ def verify_trace_library(trace_lib):
 
 
 def run_ci_suites(browser, override, trace_lib=None):
-    import multiselect
     t_total = time.monotonic()
     try:
-        run_ci_phase("Run profiles", lambda: check_profiles(browser, override))
-        run_ci_phase("Run multiselect", lambda: multiselect.run(browser, override))
+        run_ci_phase(
+            "Run profiles",
+            lambda: check_profiles(browser, override, include_multiselect=True, include_e2e=sys.platform == "darwin"),
+        )
         run_ci_phase("Run sidebar", lambda: check_sidebar_actions(browser, override))
         run_ci_phase("Run layout", lambda: layout_cases(browser, override))
         if trace_lib is not None:

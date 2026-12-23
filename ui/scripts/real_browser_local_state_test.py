@@ -305,8 +305,8 @@ class Stage1BehaviorContractsTest(unittest.TestCase):
         import multiselect
         events = []
 
-        def fake_check_profiles(b, lib):
-            events.append(("profiles", profiles.TRACE.enabled, b, lib))
+        def fake_check_profiles(b, lib, *, include_multiselect=False, include_e2e=False):
+            events.append(("profiles", profiles.TRACE.enabled, include_multiselect, include_e2e, b, lib))
 
         def fake_multiselect(b, lib):
             events.append(("multiselect", profiles.TRACE.enabled, b, lib))
@@ -321,24 +321,280 @@ class Stage1BehaviorContractsTest(unittest.TestCase):
             events.append(("swap", profiles.TRACE.enabled, b, tlib))
             return Path("/tmp/swapped")
 
-        with mock.patch.object(profiles, "check_profiles", fake_check_profiles), \
-                mock.patch.object(multiselect, "run", fake_multiselect), \
-                mock.patch.object(profiles, "check_sidebar_actions", fake_sidebar), \
-                mock.patch.object(profiles, "layout_cases", fake_layout), \
-                mock.patch.object(profiles.mac_candidate, "swap_libraries", fake_swap), \
-                mock.patch.object(profiles.TRACE, "configure",
-                                  side_effect=lambda on: setattr(profiles.TRACE, "enabled", bool(on))):
-            profiles.TRACE.enabled = False
-            profiles.run_ci_suites(Path("/tmp/app"), Path("/tmp/ui"), Path("/tmp/trace"))
-            self.assertFalse(profiles.TRACE.enabled)
-        self.assertEqual(events, [
-            ("profiles", False, Path("/tmp/app"), Path("/tmp/ui")),
-            ("multiselect", False, Path("/tmp/app"), Path("/tmp/ui")),
-            ("sidebar", False, Path("/tmp/app"), Path("/tmp/ui")),
-            ("layout", False, Path("/tmp/app"), Path("/tmp/ui")),
-            ("swap", False, Path("/tmp/app"), Path("/tmp/trace")),
-            ("profiles", True, Path("/tmp/app"), Path("/tmp/swapped")),
+        for plat, expect_e2e in (("darwin", True), ("win32", False)):
+            events.clear()
+            with mock.patch.object(profiles.sys, "platform", plat), \
+                    mock.patch.object(profiles, "check_profiles", fake_check_profiles), \
+                    mock.patch.object(multiselect, "run", fake_multiselect), \
+                    mock.patch.object(profiles, "check_sidebar_actions", fake_sidebar), \
+                    mock.patch.object(profiles, "layout_cases", fake_layout), \
+                    mock.patch.object(profiles.mac_candidate, "swap_libraries", fake_swap), \
+                    mock.patch.object(profiles.TRACE, "configure",
+                                      side_effect=lambda on: setattr(profiles.TRACE, "enabled", bool(on))):
+                profiles.TRACE.enabled = False
+                profiles.run_ci_suites(Path("/tmp/app"), Path("/tmp/ui"), Path("/tmp/trace"))
+                self.assertFalse(profiles.TRACE.enabled)
+            self.assertEqual(events, [
+                ("profiles", False, True, expect_e2e, Path("/tmp/app"), Path("/tmp/ui")),
+                ("sidebar", False, Path("/tmp/app"), Path("/tmp/ui")),
+                ("layout", False, Path("/tmp/app"), Path("/tmp/ui")),
+                ("swap", False, Path("/tmp/app"), Path("/tmp/trace")),
+                ("profiles", True, False, False, Path("/tmp/app"), Path("/tmp/swapped")),
+            ])
+
+    def test_profiles_folds_multiselect_and_e2e_when_requested(self):
+        import multiselect
+        events = []
+        browser = mock.MagicMock()
+        browser.proc.poll.return_value = None
+        browser.desktop.find.return_value = []
+        browser.settings.side_effect = lambda *a, **k: events.append("settings")
+        browser.click.side_effect = lambda label, **k: events.append(f"click:{label}")
+        browser.profile_id.side_effect = lambda name: (
+            events.append(f"profile_id:{name}"),
+            "Profile 1" if name == profiles.NAME else "Default",
+        )[1]
+        probe_url = profiles.layout.probe_url("Profile smoke")
+        page_lists = iter([
+            [
+                {"type": "page", "targetId": "restored-smoke", "title": "Profile smoke", "url": probe_url},
+                {"type": "page", "targetId": "restored-ver", "title": "About Version", "url": "chrome://version/"},
+                {"type": "page", "targetId": "host-1", "title": "Profile smoke", "url": probe_url},
+                {"type": "page", "targetId": "ver-1", "title": "About Version", "url": "chrome://version/"},
+            ],
+            [{"type": "page", "targetId": "restored-smoke", "title": "Profile smoke", "url": probe_url}],
         ])
+
+        def fake_cdp(method, **params):
+            events.append((method, params))
+            if method == "Target.getTargets":
+                return {"targetInfos": next(page_lists)}
+            if method == "Target.closeTarget":
+                return {"success": True}
+            return {}
+
+        browser.cdp.side_effect = fake_cdp
+
+        from contextlib import contextmanager
+
+        @contextmanager
+        def ctx(*a, **k):
+            events.append(("launch", k.get("dedicated_pgid"), k.get("verify_residuals")))
+            yield browser
+
+        @contextmanager
+        def tmp_ctx(prefix):
+            with tempfile.TemporaryDirectory(prefix=prefix) as d:
+                yield Path(d)
+
+        @contextmanager
+        def provider_ctx():
+            yield ("http://127.0.0.1:0", None)
+
+        disk_snapshots = iter([
+            {"Default": "HandoffHome", "Profile 1": profiles.RENAMED},
+            {"Default": "HandoffHome"},
+        ])
+        from contextlib import ExitStack
+        with ExitStack() as stack:
+            for target, attr, repl in (
+                (profiles.TRACE, "enabled", False),
+                (profiles.e2e_checks, "verify_host_binary", lambda exe, lib: events.append(("host_check", exe, lib))),
+                (profiles.e2e_checks, "verify_in_launch",
+                 lambda _b, _u, tid, restore: (events.append(("e2e_inline", tid)), restore())),
+                (profiles, "verify_recovery", lambda *a: events.append("recovery")),
+                (profiles, "search_provider", provider_ctx),
+                (profiles, "only_page", lambda _b: {"targetId": "t1"}),
+                (profiles, "check_search", lambda *a: events.append("search")),
+                (profiles, "check_windows", lambda *a: events.append("windows")),
+                (profiles, "check_navigation", lambda *a, **k: events.append("nav")),
+                (profiles, "restore_control_page",
+                 lambda _b, tid, title="Profile smoke": events.append(("restore", tid, title))),
+                (profiles, "scratch", tmp_ctx),
+                (profiles, "launch", ctx),
+                (profiles, "catalog", lambda _p: {}),
+                (profiles, "case_create", lambda _b, persisted=True: events.append(f"create:{persisted}")),
+                (profiles, "check_tabs", lambda _b, _u: events.append("check_tabs")),
+                (profiles, "switch_rename_editor", lambda _b, orig: "HandoffHome"),
+                (profiles, "case_rename", lambda _b, cid: events.append(f"rename:{cid}")),
+                (profiles, "case_switch", lambda _b, _o, _m: events.append("switch")),
+                (profiles, "names_on_disk", lambda _p: next(disk_snapshots)),
+                (profiles, "case_delete", lambda _b, cid=None, wait_disk=True: events.append("delete")),
+                (profiles, "check_active_profile_path", lambda _b, pid: (events.append(f"path:{pid}"), "ver-1")[1]),
+                (multiselect, "Mac", lambda _d: "mac-driver"),
+                (multiselect, "Windows", lambda _d: "win-driver"),
+                (multiselect, "check", lambda _b, drv, _u, _p: events.append(("multiselect_check", drv))),
+                (profiles.subprocess, "run", lambda *a, **k: events.append("e2e_subprocess")),
+            ):
+                stack.enter_context(mock.patch.object(target, attr, repl))
+            browser.desktop.rename_profile_names.return_value = ["Your Zan"]
+            profiles.check_profiles(Path("/bin/true"), Path("/tmp/lib"), include_multiselect=True, include_e2e=True)
+
+        self.assertIn(("host_check", Path("/bin/true"), Path("/tmp/lib")), events)
+        self.assertIn(("launch", True, True), events)
+        self.assertIn(("e2e_inline", "t1"), events)
+        self.assertNotIn("e2e_subprocess", events)
+        self.assertIn(("Target.closeTarget", {"targetId": "restored-ver"}), events)
+        self.assertIn(("Target.closeTarget", {"targetId": "host-1"}), events)
+        self.assertIn(("Target.closeTarget", {"targetId": "ver-1"}), events)
+        self.assertNotIn(("Target.closeTarget", {"targetId": "restored-smoke"}), events)
+        self.assertIn(("restore", "restored-smoke", multiselect.TITLES[0]), events)
+        self.assertIn(("multiselect_check", "mac-driver" if sys.platform == "darwin" else "win-driver"), events)
+        self.assertLess(events.index("path:Default"), events.index(("Target.closeTarget", {"targetId": "ver-1"})))
+        self.assertLess(events.index(("restore", "restored-smoke", multiselect.TITLES[0])),
+                        events.index(("multiselect_check", "mac-driver" if sys.platform == "darwin" else "win-driver")))
+
+    def test_browser_control_maps_control_type_on_macos(self):
+        browser = profiles.Browser(mock.MagicMock(), Path("/tmp/p"), mock.MagicMock(), mock.MagicMock(), "t")
+        browser.proc.poll.return_value = None
+        browser.desktop.find.return_value = ["btn"]
+        with mock.patch.object(profiles.sys, "platform", "darwin"):
+            self.assertEqual(browser.control("Address Bar", control_type="Button"), "btn")
+        browser.desktop.find.assert_called_with("Address Bar", role="AXButton")
+
+    def test_extensions_narrows_sidebar_and_button_queries(self):
+        import extensions
+        from types import SimpleNamespace
+        desktop = mock.MagicMock()
+        desktop.find.side_effect = lambda label, **kw: [label]
+        desktop.bounds.side_effect = lambda label: (0, 0, 200, 400) if label == "Sidebar" else (
+            (10, 10, 30, 20) if label == "Reload" else (60, 10, 20, 20)
+        )
+        browser = mock.MagicMock(desktop=desktop)
+        browser.proc.poll.return_value = None
+        fake_mac = SimpleNamespace(attr=lambda _n, _a: "AXGroup")
+        with mock.patch.dict(sys.modules, {"mac": fake_mac}), \
+                mock.patch.object(extensions.sys, "platform", "darwin"):
+            extensions.check_sidebar(browser, lambda _d, fn, _p: fn())
+            self.assertEqual(extensions.button(browser, "Action", lambda _d, fn, _p: fn()), "Action")
+        calls = desktop.find.call_args_list
+        self.assertEqual(calls[0], mock.call("Sidebar", role="AXGroup"))
+        self.assertEqual(calls[1], mock.call("Reload", roots=["Sidebar"], role="AXButton"))
+        self.assertEqual(calls[2], mock.call(extensions.ACTION, roots=["Sidebar"], role="AXButton"))
+        self.assertEqual(calls[3], mock.call("Action", role="AXButton"))
+
+    def test_mac_attrs_batches_and_filters_ax_error_sentinels(self):
+        import importlib
+        err_sentinel = object()
+        fake_ax = mock.MagicMock()
+        fake_ax.AXValueGetTypeID.return_value = 99
+        fake_ax.kAXValueTypeAXError = 5
+        fake_ax.kAXValueCGPointType = 1
+        fake_ax.kAXValueCGSizeType = 2
+        fake_ax.AXValueGetType.side_effect = lambda v: 5 if v is err_sentinel else 1
+        fake_ax.AXUIElementCopyMultipleAttributeValues.side_effect = [
+            (0, ("AXButton", [], "Save", err_sentinel)),
+            (0, (False, 0, "", None)),
+            (-25202, None),
+        ]
+        fake_cf = mock.MagicMock()
+        fake_cf.CFGetTypeID.side_effect = lambda v: 99 if v is err_sentinel else 1
+        with mock.patch.dict(sys.modules, {
+            "ApplicationServices": fake_ax,
+            "CoreFoundation": fake_cf,
+            "Quartz": mock.MagicMock(),
+        }):
+            sys.modules.pop("mac", None)
+            mac = importlib.import_module("mac")
+            try:
+                self.assertEqual(mac.attrs("n1", ("AXRole", "AXChildren", "AXTitle", "AXDescription")),
+                                 ("AXButton", [], "Save", None))
+                self.assertEqual(mac.attrs("n2", ("AXHidden", "AXValue", "AXTitle", "AXHelp")),
+                                 (False, 0, "", None))
+                self.assertEqual(mac.attrs("n3", ("AXRole", "AXChildren")), (None, None))
+                fake_ax.AXUIElementCopyMultipleAttributeValues.reset_mock()
+                fake_ax.AXUIElementCopyMultipleAttributeValues.side_effect = [
+                    (0, ("AXGroup", ["child"], "Root", "Desc")),
+                    (0, ("AXButton", [], "Save", "Save btn")),
+                ]
+                desktop = object.__new__(mac.DesktopInput)
+                desktop.app = "app"
+                self.assertEqual(desktop.find("Save", roots=["root"], role="AXButton"), ["child"])
+                self.assertEqual(fake_ax.AXUIElementCopyMultipleAttributeValues.call_count, 2)
+                fake_ax.AXUIElementCopyAttributeValue.assert_not_called()
+            finally:
+                sys.modules.pop("mac", None)
+
+    def test_e2e_checks_timeline_switches_and_zan_shell_guards(self):
+        e2e_checks = profiles.e2e_checks
+        with self.assertRaisesRegex(RuntimeError, "FORBIDDEN_ZAN_UI_SWITCH"):
+            e2e_checks.assert_zero_zan_ui_switches(["--zan-invar-ui"])
+        with self.assertRaisesRegex(RuntimeError, "FORBIDDEN_ZAN_UI_SWITCH"):
+            e2e_checks.assert_zero_zan_ui_switches(["--zan-shell-dir=/tmp/x"])
+        e2e_checks.assert_zero_zan_ui_switches(["--zan-invar-lib=/tmp/lib.dylib", "--no-first-run"])
+
+        with self.assertRaisesRegex(RuntimeError, "zan-shell"):
+            e2e_checks.assert_no_zan_shell_targets([{"url": "chrome://zan-shell.top-chrome/"}], "before")
+        e2e_checks.assert_no_zan_shell_targets([{"url": "http://127.0.0.1:1/"}], "before")
+
+        before = [{"type": "page", "targetId": "t1"}]
+        after = [{"type": "page", "targetId": "t1"}, {"type": "page", "targetId": "t2"}]
+        res = e2e_checks.assert_exact_new_tab_timeline(before, [after], ["t2"], [], 7, {"t2": 7})
+        self.assertEqual(res, {"before": 1, "after": 2, "delta": 1, "addedTargetId": "t2", "windowId": 7})
+        with self.assertRaisesRegex(RuntimeError, "expected 7"):
+            e2e_checks.assert_exact_new_tab_timeline(before, [after], ["t2"], [], 7, {"t2": 8})
+        with self.assertRaisesRegex(RuntimeError, "strictly 1"):
+            e2e_checks.assert_exact_new_tab_timeline(before, [after], ["t2", "t3"], [], 7, {"t2": 7, "t3": 7})
+        self.assertTrue(e2e_checks._is_ignorable_helper("crashpad_handler", ["/app/crashpad_handler"]))
+        self.assertFalse(e2e_checks._is_ignorable_helper("chrome", ["/app/chrome", "--type=renderer"]))
+        self.assertTrue(e2e_checks._matches_profile(["/app/chrome", "--user-data-dir=/tmp/p1/"], "/tmp/p1"))
+
+    def test_e2e_verify_in_launch_pairs_set_discover_targets(self):
+        e2e_checks = profiles.e2e_checks
+        for was_discovering in (False, True):
+            with self.subTest(was_discovering=was_discovering):
+                discover_calls = []
+                browser = mock.MagicMock()
+                browser.event_handlers = []
+                browser.discover_targets = was_discovering
+                browser.proc.poll.return_value = None
+                browser.desktop.find.return_value = [object()]
+                state = {"page": "home", "added": False, "closed": False}
+
+                def fake_cdp(method, **params):
+                    if method == "Target.setDiscoverTargets":
+                        discover_calls.append(params["discover"])
+                        return {}
+                    if method == "Browser.getWindowForTarget":
+                        return {"windowId": 7}
+                    if method == "Target.attachToTarget":
+                        return {"sessionId": "s1"}
+                    if method == "Page.navigate":
+                        state["page"] = "docs" if "docs" in params["url"] else "home"
+                        return {}
+                    if method == "Runtime.evaluate":
+                        return {"result": {"value": state["page"]}}
+                    if method == "Target.getTargets":
+                        infos = [{"type": "page", "targetId": "t1", "url": "http://127.0.0.1:1/"}]
+                        if state["added"] and not state["closed"]:
+                            infos.append({"type": "page", "targetId": "t2", "url": "http://127.0.0.1:1/?page=home"})
+                        return {"targetInfos": infos}
+                    if method == "Target.closeTarget":
+                        state["closed"] = True
+                        return {}
+                    return {}
+
+                def trigger():
+                    state["added"] = True
+                    for h in list(browser.event_handlers):
+                        h({"method": "Target.targetCreated", "params": {"targetInfo": {"type": "page", "targetId": "t2"}}})
+
+                class FakeServer:
+                    server_address = ("127.0.0.1", 1)
+                    def shutdown(self): pass
+
+                class FakeThread:
+                    def join(self): pass
+
+                browser.cdp.side_effect = fake_cdp
+                with mock.patch.object(e2e_checks, "_start_fixture_server", return_value=(FakeServer(), FakeThread(), 1)), \
+                        mock.patch.object(e2e_checks.time, "sleep"):
+                    e2e_checks.verify_in_launch(
+                        browser, lambda _d, fn, _p, seconds=15: fn(), "t1",
+                        restore=lambda: None, invoke_new_tab=trigger,
+                    )
+                self.assertEqual(discover_calls, [True] if was_discovering else [True, False])
+                self.assertEqual(browser.event_handlers, [])
 
     def test_restore_control_page_navigates_and_waits_for_title(self):
         browser = mock.MagicMock()
