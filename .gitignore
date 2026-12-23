@@ -17,6 +17,8 @@ node_modules/
 .env.*
 ui/deps/
 ui/out/
+ui/packages/.remote/
+ui/packages/.remote.lock
 installer/deps/
 pion.lock
 !/installer/ui/pion.lock
