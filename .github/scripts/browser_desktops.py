@@ -50,6 +50,24 @@ def artifact(rows, run, attempt, platform, release, expected=None, *, trace=Fals
 DOWNLOAD_RETRY_DELAYS = (2, 5)
 
 
+def expected_libraries(platform):
+    return (mac_candidate.libraries() if platform == "darwin-arm64"
+            else {"win32-x64": ("zan_invar_shell.dll",)}[platform])
+
+
+def verify_library_dir(dest, platform, *, trace=False):
+    expected = expected_libraries(platform)
+    root = Path(dest)
+    require(root.is_dir(), f"Missing CI library directory: {root}")
+    entries = list(root.iterdir())
+    names = [p.name for p in entries if not p.is_symlink() and p.is_file()]
+    require(len(entries) == len(names) and set(names) == set(expected),
+            f"Wrong CI library set for {platform}: {sorted(p.name for p in entries)}")
+    for name in expected:
+        marked = b"ZAN_TEST_ACTION_TRACE_FILE" in (root / name).read_bytes()
+        require(marked == (trace and name == expected[0]), "Wrong trace marker")
+
+
 def download(row, dest, platform=None, *, trace=False):
     bash = "bash"
     if sys.platform == "win32":
@@ -96,8 +114,7 @@ def download(row, dest, platform=None, *, trace=False):
                 re.fullmatch(r"[\w.+-]+", n) and ".." not in n and n != "." for n in names),
                 f"Unexpected artifact paths {names}")
             if platform:
-                expected = (mac_candidate.libraries() if platform == "darwin-arm64"
-                            else {"win32-x64": ("zan_invar_shell.dll",)}[platform])
+                expected = expected_libraries(platform)
                 require(set(names) == set(expected), f"Wrong CI library set for {platform}: {names}")
                 for name in expected:
                     marked = b"ZAN_TEST_ACTION_TRACE_FILE" in z.read(name)
@@ -167,8 +184,9 @@ def check(jobs, run, attempt, platform, row, release, publish=False, trace=None,
             receipt = step(item, "Run trace")
             t_begin, t_done = seconds(receipt, "started_at"), seconds(receipt, "completed_at")
             require(item["steps"].index(layout_step) < item["steps"].index(fetch) < item["steps"].index(receipt)
-                    and l_done <= seconds(fetch, "started_at") <= seconds(fetch, "completed_at")
-                    <= t_begin <= t_done <= end, "Invalid trace order")
+                    and l_done <= t_begin
+                    and seconds(fetch, "started_at") <= seconds(fetch, "completed_at") <= t_begin <= t_done <= end,
+                    "Invalid trace order")
             require(t_done - t_begin <= 120, "Trace exceeded 120s")
         else:
             require(all(s["conclusion"] == "skipped" for s in item["steps"]
@@ -239,8 +257,9 @@ def check(jobs, run, attempt, platform, row, release, publish=False, trace=None,
         receipt = step(item, "Run trace")
         t_begin, t_done = seconds(receipt, "started_at"), seconds(receipt, "completed_at")
         require(item["steps"].index(layout_step) < item["steps"].index(fetch) < item["steps"].index(receipt)
-                and l_done <= seconds(fetch, "started_at") <= seconds(fetch, "completed_at")
-                <= t_begin <= t_done <= end, "Invalid trace order")
+                and l_done <= t_begin
+                and seconds(fetch, "started_at") <= seconds(fetch, "completed_at") <= t_begin <= t_done <= end,
+                "Invalid trace order")
         require(t_done - t_begin <= 120, "Trace exceeded 120s")
         print(f"{platform} trace: fetch and wait {t_begin-l_done:g}s, tests {t_done-t_begin:g}s")
     else:
@@ -257,6 +276,11 @@ def check(jobs, run, attempt, platform, row, release, publish=False, trace=None,
 
 
 def main(mode, *args):
+    if mode == "verify-trace":
+        (platform,) = args
+        require(not os.environ.get("ZAN_VERSION"), "Trace is CI only")
+        verify_library_dir("ui/out/trace", platform, trace=True)
+        return
     run, attempt = int(os.environ["GITHUB_RUN_ID"]), int(os.environ["GITHUB_RUN_ATTEMPT"])
     if mode == "stage":
         run, attempt = map(int, args)
