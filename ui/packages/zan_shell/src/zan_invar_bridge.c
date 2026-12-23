@@ -41,6 +41,7 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#include <intrin.h>
 #ifndef ZAN_REMOTE
 #include <d3d11.h>
 #include <dxgi.h>
@@ -191,6 +192,115 @@ extern void zan_pion_put_site_icon(const char* key_cstr,
                                    const uint8_t* png_bytes,
                                    int32_t png_len);
 
+typedef void (*ZanPionPanicHook)(const char* msg,
+                                 const char* file,
+                                 int32_t line);
+#ifdef __cplusplus
+extern "C" void pion_set_panic_hook(ZanPionPanicHook hook);
+#else
+extern void pion_set_panic_hook(ZanPionPanicHook hook);
+#endif
+
+// Kept in module static memory (NUL-terminated, volatile so the store is never
+// elided) alongside the crash-thread stack buffer for minidump inspection.
+static volatile char g_zan_pion_panic[256];
+
+static const char* zan_panic_basename(const char* file) {
+  if (!file || file[0] == '\0') {
+    return "<unknown>";
+  }
+  const char* base = file;
+  for (const char* p = file; *p != '\0'; ++p) {
+    if (*p == '/' || *p == '\\') {
+      base = p + 1;
+    }
+  }
+  return base[0] != '\0' ? base : "<unknown>";
+}
+
+static void zan_panic_append_str(char* dst,
+                                 size_t cap,
+                                 size_t* pos,
+                                 const char* src) {
+  if (!src || cap == 0u) {
+    return;
+  }
+  while (*src != '\0' && *pos + 1u < cap) {
+    dst[(*pos)++] = *src++;
+  }
+}
+
+static void zan_panic_append_i32(char* dst,
+                                 size_t cap,
+                                 size_t* pos,
+                                 int32_t value) {
+  if (cap == 0u) {
+    return;
+  }
+  uint32_t mag;
+  if (value < 0) {
+    if (*pos + 1u < cap) {
+      dst[(*pos)++] = '-';
+    }
+    mag = (uint32_t)(-(value + 1)) + 1u;
+  } else {
+    mag = (uint32_t)value;
+  }
+  char digits[12];
+  size_t n = 0;
+  do {
+    digits[n++] = (char)('0' + (mag % 10u));
+    mag /= 10u;
+  } while (mag > 0u);
+  while (n > 0u && *pos + 1u < cap) {
+    dst[(*pos)++] = digits[--n];
+  }
+}
+
+static size_t zan_bridge_format_pion_panic(char* dst,
+                                           size_t cap,
+                                           const char* msg,
+                                           const char* file,
+                                           int32_t line) {
+  if (!dst || cap == 0u) {
+    return 0u;
+  }
+  size_t pos = 0;
+  zan_panic_append_str(dst, cap, &pos, zan_panic_basename(file));
+  zan_panic_append_str(dst, cap, &pos, ":");
+  zan_panic_append_i32(dst, cap, &pos, line);
+  zan_panic_append_str(dst, cap, &pos, ": ");
+  zan_panic_append_str(dst, cap, &pos, msg ? msg : "<null>");
+  dst[pos] = '\0';
+  return pos;
+}
+
+static void zan_bridge_on_pion_panic(const char* msg,
+                                     const char* file,
+                                     int32_t line) {
+  char stack_panic[256];
+  const size_t len = zan_bridge_format_pion_panic(
+      stack_panic, sizeof(stack_panic), msg, file, line);
+  for (size_t i = 0; i <= len; ++i) {
+    g_zan_pion_panic[i] = stack_panic[i];
+  }
+#if defined(_WIN32)
+  OutputDebugStringA(stack_panic);
+  // Match Chromium `base/immediate_crash.h`: raise EXCEPTION_BREAKPOINT
+  // (0x80000003) so Crashpad's SetUnhandledExceptionFilter captures a minidump
+  // instead of MSVC UCRT abort()'s int 0x29 (__fastfail), which bypasses
+  // Crashpad and triggers a multi-minute WER freeze.
+  __debugbreak();
+#if defined(__clang__) || defined(__GNUC__)
+  __builtin_trap();
+#else
+  for (;;) {
+    __debugbreak();
+  }
+#endif
+#endif
+}
+
 static char* copy_n_cstr(const char* ptr, uint32_t len) {
   char* buf = (char*)malloc((size_t)len + 1u);
   if (!buf) {
@@ -268,6 +378,7 @@ ZAN_INVAR_EXPORT int32_t zan_invar_init(uint32_t abi_version) {
 #if defined(_WIN32) && !defined(ZAN_REMOTE)
   g_unhandled_key_handler_registered = 0;
 #endif
+  pion_set_panic_hook(zan_bridge_on_pion_panic);
   int32_t ok = zan_pion_init();
 #if defined(__APPLE__) && !defined(ZAN_REMOTE)
   if (ok > 0) {

@@ -25,7 +25,18 @@ int32_t zan_pion_attach(const char* k, int32_t c, int32_t lease) {
   g_pion_lease = lease;
   return g_next_attach_sid;
 }
-int32_t zan_pion_init(void) { return 1; }
+typedef void (*probe_pion_panic_hook_fn)(const char* msg,
+                                         const char* file,
+                                         int32_t line);
+static probe_pion_panic_hook_fn g_pion_panic_hook = 0;
+static int g_pion_panic_hook_before_init = 0;
+void pion_set_panic_hook(probe_pion_panic_hook_fn hook) {
+  g_pion_panic_hook = hook;
+}
+int32_t zan_pion_init(void) {
+  g_pion_panic_hook_before_init = (g_pion_panic_hook != 0);
+  return 1;
+}
 int32_t zan_pion_attach_texture(const char* k, int32_t pw, int32_t ph, double s, int32_t c) {
   (void)k; (void)pw; (void)ph; (void)s; (void)c;
   return -1;
@@ -373,6 +384,8 @@ int main(void) {
   // The frozen 3b's display-only vtable: no invoke_json.
   const ZanInvarHostVtable display_only = {sizeof(ZanInvarHostVtable), 0, 0, 0, 0};
   zan_invar_init(ZAN_INVAR_ABI_VERSION);
+  Check(g_pion_panic_hook != 0 && g_pion_panic_hook_before_init == 1,
+        "zan_invar_init registers Pion panic hook before zan_pion_init");
   TestDragRects();
 
   // Site icon payload cap (<= 256 KiB accepted, > 256 KiB rejected):
