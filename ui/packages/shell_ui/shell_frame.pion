@@ -1910,7 +1910,7 @@ pub fn shell_url_copyable(url : String) -> Bool {
 // Invar supplies the same Menu payload for a secondary press and Shift+F10.
 // Use its normal focused-node dispatch for keyboard anchors and remember the
 // source only for that synchronous callback.
-fn shell_context_trigger(host : view::View, button : view::View, open : (view::View, view::Menu, Bool) -> Unit) -> Unit {
+pub fn shell_context_trigger(host : view::View, button : view::View, open : (view::View, view::Menu, Bool) -> Unit) -> Unit {
   let key_opener : signals::Ref[Option[view::View]] = ui::ref_new(None)
   host.on_menu(fn(m) {
     match key_opener.v {

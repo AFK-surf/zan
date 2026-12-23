@@ -1871,6 +1871,9 @@ fn build_sidebar_context_menu(
       zan_library_open(store)
     }, open_space_icon_picker)
 
+    // 5c. A download's menu, from its row in the foot's preview or the Library (downloads_menu.pion).
+    build_download_menu_rows(body, root, store, kind_by, target_by, fn() { menu_opener.v is Some((_, true)) }, fn() { store.close_context_menu() })
+
     // 5b. App menu (`kind == "app"`) is mounted by `build_app_menu_cards` in `app_menu.pion`
     // (both in the host's floating popup and in the sidebar fallback).
 
@@ -2597,7 +2600,8 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
   let dl_body = root.box(fn(b : view::View) -> Unit {
     let _ = b.over_at(view::Live::By(fn() { (Some(0.0), Some(0.0), Some(trailing_seam()), Some(0.0)) })).points(view::Live::Is(false)).stacked(view::Live::Is(48))
   })
-  let (dl_peek, dl_veil) = zan_dl_peek(dl_body, store)
+  let dl_menu = zan_download_menu(root, store, menu_opener)
+  let (dl_peek, dl_veil) = zan_dl_peek(dl_body, store, dl_menu)
   // (the Library laid over the sidebar by its button, the button kept to take the focus back: library_view.pion)
   let library_opener : signals::Ref[Option[(view::NodeId, Bool)]] = ui::ref_new(None)
   let trailing = fn() {
@@ -2705,7 +2709,7 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
     }),
     cover=Some(shell_ui::ShellCover::{
       on: fn() { store.library_open.get() },
-      build: fn(slot, top, top_row) { build_zan_library(slot, root, store, spaced, top, top_row, trailing, sidebar_frame, library_opener) },
+      build: fn(slot, top, top_row) { build_zan_library(slot, root, store, spaced, top, top_row, trailing, sidebar_frame, library_opener, dl_menu) },
     }),
   )
   build_site_controls_panel(root, store, controls_opener, dark_by=model.dark)
@@ -2736,6 +2740,8 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
         menu_opener.v is Some((id, visible)) && root.tree.view_of(id) is Some(button) {
       button.ask_focus(visible=visible) |> ignore
     }
+    // (a download's row may have moved on to another under its menu: only its own takes the keys back)
+    if escape && kind == "download" { (dl_menu.back)() |> ignore }
   }
   // Sidebar Space icon picker popover (opened from Space menu "Change Icon…"), anchored below the Space header icon.
   let icon_picker_layer = root.box(fn(b : view::View) -> Unit {
