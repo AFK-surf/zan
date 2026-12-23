@@ -94,10 +94,10 @@ test "settings add bars line up with their rows and give up by Enter" {
       t.tap(fav.rect.0 + fav.rect.2 - 12.0, fav.rect.1 + fav.rect.3 / 2.0)
       t.draw()
       debug_assert(calls == ["addFavorite:{}"], "\{tag}: a press at the bar's right end adds the tab: \{calls.join(",")} at \{fav.rect.0},\{fav.rect.1},\{fav.rect.2},\{fav.rect.3}")
-      // (the pointer over it is the hand)
+      // (native desktop control cursor is the arrow since invar@15c627e5)
       t.move_to(fav.rect.0 + fav.rect.2 / 2.0, fav.rect.1 + fav.rect.3 / 2.0)
       t.frame(ms=16.0)
-      debug_assert(t.cursor() == view::Cursor::Hand, "\{tag}: the pointer over the bar is the hand")
+      debug_assert(t.cursor() == view::Cursor::Arrow, "\{tag}: the pointer over the bar is the arrow")
       for k in [ui::key_enter, ui::key_space] {
         calls.clear()
         t.act(view::Role::Button, view::Action::Focus, label="Favorite Current Tab")

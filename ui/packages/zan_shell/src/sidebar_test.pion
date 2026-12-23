@@ -344,6 +344,7 @@ test "native GPU overlay Command Palette & Settings pass Apple UI Light/Dark, ta
     store.overlay_intent.set("settings")
     store.apply_snapshot(parse_snapshot_json("{\"windowId\":\"win-1\",\"activeProfileId\":\"Profile 1\",\"activeTabId\":201,\"activeUrl\":\"https://work.example\",\"topToolbarVisible\":true,\"sidebarWidth\":240,\"overlay\":{\"open\":true,\"seq\":5,\"intent\":\"command\",\"scope\":\"all\",\"initialQuery\":\"\"},\"tabs\":[]}"))
     debug_assert(store.overlay_intent.get() == "settings", "same-seq live snapshot preserves local Settings view")
+    t.run_for(200.0)
     t.draw()
     lg::assert_apple_ui(t, label="zan-overlay-settings-light", allow_large_overlay=true)
     debug_assert(t.query(view::Role::Button, label="Close Settings") is Some(_), "Settings Close Settings AXButton exposed")
@@ -484,6 +485,7 @@ test "Stage 3A parity: folders, favorites star/remove, mute, archive drawer rest
     ov_store.apply_snapshot(parse_snapshot_json(
       "{\"windowId\":\"win-3a\",\"activeProfileId\":\"Default\",\"activeTabId\":102,\"splitActive\":false,\"sidebarExpandOnHover\":false,\"profiles\":[{\"id\":\"Default\",\"name\":\"Work\",\"active\":true},{\"id\":\"Profile 1\",\"name\":\"Personal\",\"active\":false}],\"overlay\":{\"open\":true,\"seq\":2,\"intent\":\"settings\",\"scope\":\"all\",\"initialQuery\":\"\"},\"tabs\":[]}",
     ))
+    tov.run_for(200.0)
     tov.draw()
     lg::assert_apple_ui(tov, label="zan-settings-3a-light", allow_large_overlay=true)
     tov.click(view::Role::Switch, label="Expand Sidebar on Hover: Off")

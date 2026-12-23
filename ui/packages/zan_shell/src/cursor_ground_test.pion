@@ -1,14 +1,14 @@
-// Regression tests: container/backdrop grounds in Settings, Site Controls, and Sidebar Context Menu
-// keep Cursor::Arrow (while buttons show Cursor::Hand and text inputs show Cursor::IBeam),
-// clicking inside a container never dismisses the overlay, outside scrim clicks dismiss transient
-// overlays (Site Controls, Context Menu), while Settings stays open on outside scrim clicks and
-// closes via Escape or the Close Settings button.
+// Regression tests: container/backdrop grounds, buttons, and menu items in Settings, Site Controls,
+// and Sidebar Context Menu keep native desktop Cursor::Arrow (per invar@15c627e5, only links show
+// Cursor::Hand by default while text inputs show Cursor::IBeam), clicking inside a container never
+// dismisses the overlay, outside scrim clicks dismiss transient overlays (Site Controls, Context Menu),
+// while Settings stays open on outside scrim clicks and closes via Escape or the Close Settings button.
 
 import "lg"
 import "ui"
 import "view"
 
-test "Settings cursor: arrow on panel ground, text, and scrim; hand on buttons; I-beam on filter input" {
+test "Settings cursor: arrow on panel ground, text, buttons, and scrim; I-beam on filter input" {
   with_zan_test_globals(fn() {
     let calls : Array[String] = []
     let store = SidebarStore::new(19401, fn(m, p) { calls.push(m + ":" + p) }, fn(_, _, _, _) { () })
@@ -34,10 +34,10 @@ test "Settings cursor: arrow on panel ground, text, and scrim; hand on buttons; 
     t.move_to(hx, hy)
     debug_assert(t.cursor() == view::Cursor::Arrow, "Settings non-interactive heading cursor must be Arrow, got " + t.cursor().to_string())
 
-    // 3. Navigation button -> Hand.
+    // 3. Navigation button -> Arrow (native desktop control default since invar@15c627e5).
     let (nx, ny, nw, nh) = t.get(view::Role::Button, label="Shortcuts").rect
     t.move_to(nx + nw / 2.0, ny + nh / 2.0)
-    debug_assert(t.cursor() == view::Cursor::Hand, "Settings nav button cursor must be Hand, got " + t.cursor().to_string())
+    debug_assert(t.cursor() == view::Cursor::Arrow, "Settings nav button cursor must be Arrow, got " + t.cursor().to_string())
 
     // 4. Filter text field -> IBeam.
     let (fx, fy, fw, fh) = t.get(view::Role::TextField, label="Filter Settings").rect
@@ -57,11 +57,11 @@ test "Settings cursor: arrow on panel ground, text, and scrim; hand on buttons; 
     t.run_for(200.0)
     debug_assert(calls.contains("overlayClose:{}"), "Pressing Escape must dismiss Settings, got: " + calls.join(","))
 
-    // 7. Close Settings button shows Hand cursor and dismisses Settings (emits overlayClose).
+    // 7. Close Settings button shows Arrow cursor and dismisses Settings (emits overlayClose).
     calls.clear()
     let (cx, cy, cw, ch) = t.get(view::Role::Button, label="Close Settings").rect
     t.move_to(cx + cw / 2.0, cy + ch / 2.0)
-    debug_assert(t.cursor() == view::Cursor::Hand, "Close Settings button cursor must be Hand, got " + t.cursor().to_string())
+    debug_assert(t.cursor() == view::Cursor::Arrow, "Close Settings button cursor must be Arrow, got " + t.cursor().to_string())
     t.tap(cx + cw / 2.0, cy + ch / 2.0)
     t.run_for(200.0)
     debug_assert(calls.contains("overlayClose:{}"), "Clicking Close Settings button must dismiss Settings, got: " + calls.join(","))
@@ -69,7 +69,7 @@ test "Settings cursor: arrow on panel ground, text, and scrim; hand on buttons; 
   })
 }
 
-test "Site Controls cursor: arrow on card ground and outside scrim; hand on buttons; inside click stays open" {
+test "Site Controls cursor: arrow on card ground, buttons, and outside scrim; inside click stays open" {
   with_zan_test_globals(fn() {
     let store = SidebarStore::new(19402, fn(_, _) { () }, fn(_, _, _, _) { () })
     let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_sidebar_view(root, store) }, w=260.0, h=580.0, platform=0, keys=0, theme=lg::ui_theme)
@@ -87,10 +87,10 @@ test "Site Controls cursor: arrow on card ground and outside scrim; hand on butt
     t.run_for(200.0)
     debug_assert(store.extensions_menu_open.get() && t.query(view::Role::Dialog, label="Site Controls") is Some(_), "Clicking Site Controls card ground must not dismiss panel")
 
-    // 2. Action button inside Site Controls -> Hand.
+    // 2. Action button inside Site Controls -> Arrow (native desktop control default since invar@15c627e5).
     let (bx, by, bw, bh) = t.get(view::Role::Button, label="Add Favorite", within=panel).rect
     t.move_to(bx + bw / 2.0, by + bh / 2.0)
-    debug_assert(t.cursor() == view::Cursor::Hand, "Site Controls button cursor must be Hand, got " + t.cursor().to_string())
+    debug_assert(t.cursor() == view::Cursor::Arrow, "Site Controls button cursor must be Arrow, got " + t.cursor().to_string())
 
     // 3. Outside dismiss scrim -> Arrow, and clicking dismisses Site Controls.
     t.move_to(10.0, 560.0)
@@ -102,7 +102,7 @@ test "Site Controls cursor: arrow on card ground and outside scrim; hand on butt
   })
 }
 
-test "Sidebar Context Menu cursor: arrow on card padding and outside scrim; hand on menu items" {
+test "Sidebar Context Menu cursor: arrow on card padding, menu items, and outside scrim" {
   with_zan_test_globals(fn() {
     let store = SidebarStore::new(19403, fn(_, _) { () }, fn(_, _, _, _) { () })
     store.apply_snapshot(parse_snapshot_json("{\"activeTabId\":1,\"activeProfileId\":\"Default\",\"activeSpaceId\":\"w\",\"spaces\":[{\"id\":\"w\",\"name\":\"Work\",\"profileId\":\"Default\"}],\"tabs\":[{\"id\":1,\"title\":\"Notes\",\"url\":\"https://example.org\",\"spaceId\":\"w\"}]}"))
@@ -121,10 +121,10 @@ test "Sidebar Context Menu cursor: arrow on card padding and outside scrim; hand
     t.run_for(200.0)
     debug_assert(t.query(view::Role::Region, label="Sidebar Context Menu") is Some(_), "Clicking context menu card padding must not dismiss menu")
 
-    // 2. Clickable menu item -> Hand.
+    // 2. Clickable menu item -> Arrow (native desktop control default since invar@15c627e5).
     let (mx, my, mw, mh) = t.get(view::Role::Button, label="Mute Tab").rect
     t.move_to(mx + mw / 2.0, my + mh / 2.0)
-    debug_assert(t.cursor() == view::Cursor::Hand, "Context menu item cursor must be Hand, got " + t.cursor().to_string())
+    debug_assert(t.cursor() == view::Cursor::Arrow, "Context menu item cursor must be Arrow, got " + t.cursor().to_string())
 
     // 3. Outside dismiss scrim -> Arrow, and clicking dismisses menu.
     t.move_to(10.0, 820.0)
