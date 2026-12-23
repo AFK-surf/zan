@@ -2554,6 +2554,392 @@ int main() {
             sanitize=True,
         )
 
+    def test_production_tick_backoff_gate_and_reset_gpu(self):
+        sched_start = REMOTE_WIN_CC.index("  void Schedule(int delay = 8) {")
+        sched_end = REMOTE_WIN_CC.index("  ui::Compositor* FindVisibleCompositor(", sched_start)
+        sched_src = REMOTE_WIN_CC[sched_start:sched_end]
+
+        tick_start = REMOTE_WIN_CC.index("  void Tick() {")
+        tick_end = REMOTE_WIN_CC.index("  void Connected(", tick_start)
+        tick_src = REMOTE_WIN_CC[tick_start:tick_end]
+
+        reset_start = REMOTE_WIN_CC.index("  void ResetGpu() {")
+        reset_end = REMOTE_WIN_CC.index("  static int Packet(", reset_start)
+        reset_src = REMOTE_WIN_CC[reset_start:reset_end]
+
+        harness = (
+            r"""
+#include <cassert>
+#include <cstdint>
+#include <map>
+#include <memory>
+#include <optional>
+#include <utility>
+#include <vector>
+
+#include "chrome/browser/ui/zan/zan_remote_flow.h"
+#include "chrome/browser/ui/zan/zan_remote_win_policy.h"
+
+#define FROM_HERE 0
+
+namespace base {
+static int Milliseconds(int ms) { return ms; }
+template <class... A>
+int BindOnce(A&&...) { return 0; }
+template <class T>
+T* Unretained(T* p) { return p; }
+}  // namespace base
+
+namespace content {
+struct GpuChannelFactory {
+  void EstablishGpuChannel(int) {}
+};
+static GpuChannelFactory* GetGpuChannelEstablishFactory() {
+  static GpuChannelFactory f;
+  return &f;
+}
+}  // namespace content
+
+namespace zan {
+namespace {
+
+static int64_t g_now = 1000;
+static int64_t NowMsInt() { return g_now; }
+static double NowMs() { return static_cast<double>(g_now); }
+
+struct GpuState {
+  WinAdapterLuid luid{1, 0};
+};
+struct Channel {
+  bool IsLost() const { return false; }
+  template <class T>
+  void RemoveObserver(T*) {}
+};
+struct ChannelPtr {
+  Channel c;
+  bool on = true;
+  explicit operator bool() const { return on; }
+  Channel* operator->() { return &c; }
+  Channel* get() { return &c; }
+  void reset() { on = false; }
+};
+static GpuState QueryWinGpuState(Channel*) { return {}; }
+
+struct Provider {
+  template <class T>
+  void AddObserver(T*) {}
+  template <class T>
+  void RemoveObserver(T*) {}
+};
+struct ProviderPtr {
+  Provider p;
+  bool on = true;
+  explicit operator bool() const { return on; }
+  Provider* operator->() { return &p; }
+  void reset() { on = false; }
+};
+struct ImagesPtr {
+  void reset() {}
+};
+struct Replies {
+  void Clear() {}
+};
+struct Factory {
+  ProviderPtr SharedMainThreadRasterContextProvider() { return {}; }
+};
+struct Compositor {
+  Factory f;
+  Factory* context_factory() { return &f; }
+};
+struct Lease {
+  uint64_t serial = 0;
+};
+struct Api {
+  int ticks = 0;
+  void (*on_tick)() = nullptr;
+  int tick(double) {
+    ++ticks;
+    if (on_tick) on_tick();
+    return 1;
+  }
+  void retire(Lease, int) {}
+};
+struct Layer;
+struct LayerParent {
+  int removes = 0;
+  void Remove(Layer*) { ++removes; }
+};
+struct Layer {
+  Compositor comp;
+  LayerParent parent_obj;
+  bool has_parent = true;
+  double dsf = 1.0;
+  Compositor* GetCompositor() { return &comp; }
+  LayerParent* parent() { return has_parent ? &parent_obj : nullptr; }
+  double device_scale_factor() const { return dsf; }
+};
+struct Layout {
+  bool empty = false;
+  bool IsEmpty() const { return empty; }
+};
+struct Flow {
+  bool b = false;
+  bool busy() const { return b; }
+};
+struct Pool {
+  void Clear() {}
+};
+struct Visibility {
+  void Reset() {}
+};
+struct DrawVerify {};
+
+struct SurfaceWin {
+  Layer layer;
+  Layout layout;
+  Flow flow;
+  Pool pool;
+  Visibility visibility;
+  DrawVerify draw_verify;
+  std::unique_ptr<int> watch;
+  Lease binding{1};
+  uint64_t parked_serial = 0;
+  std::optional<Lease> parked_cancel;
+  WinRemoteEncodeRetryState encode_retry;
+  bool can_show = true, visible = true, parked = false, dirty = false,
+       resizing = false, preparing = false, unbinding = false;
+  double scale = 1.0;
+  void ObserveVisibility() {}
+  bool CanProduceFrame() { return can_show; }
+  bool NeedsBind() const { return dirty || resizing; }
+  void ReleaseShowLock() {}
+  void ResetWatch() {}
+  void Clear() {}
+};
+
+struct Timer {
+  bool running = false;
+  int64_t fire_at = 0;
+  int starts = 0;
+  int last_delay = -1;
+  bool IsRunning() const { return running; }
+  void Stop() { running = false; }
+  template <class... A>
+  void Start(int, int delay, A&&...) {
+    running = true;
+    fire_at = g_now + delay;
+    last_delay = delay;
+    ++starts;
+  }
+};
+
+class RemoteHostWin {
+ public:
+  WinRemoteWinPolicy policy_;
+  ChannelPtr channel_;
+  ProviderPtr provider_;
+  ImagesPtr images_;
+  Replies replies_;
+  Api api_s;
+  Api* api_ = &api_s;
+  Timer timer_;
+  std::map<int, SurfaceWin> surfaces_;
+  std::map<int32_t, int> top_resize_passthrough_dip_;
+  std::vector<Lease> skipped_;
+  bool retry_pending_ = false, connecting_ = false, wake_pending_ = false,
+       wake_immediate_ = false, in_tick_ = false, pacing_settling_ = false,
+       deferred_trip_reset_ = false;
+  std::map<int, int> rebinds_;
+  int tick_calls = 0;
+
+  void DetachVsync() {}
+  void Lost() { assert(false); }
+  void ApplyDecision(WinRemoteDecision) { assert(false); }
+  void FinishTrip() {}
+  void Connected(uint64_t, int) {}
+  void Rebind(SurfaceWin& s, int id, bool show) {
+    ++rebinds_[id];
+    if (show) s.dirty = false;
+  }
+  void SubmitNext(SurfaceWin&) {}
+  void SchedulePendingWake(SurfaceWin* = nullptr) {
+    if (policy_.is_fallen_back() || !wake_pending_) return;
+    Schedule(wake_immediate_ ? 0 : 16);
+  }
+"""
+            + sched_src
+            + tick_src.replace("  void Tick() {", "  void Tick() {\n    ++tick_calls;", 1)
+            + reset_src
+            + r"""
+};
+
+static RemoteHostWin* g_host = nullptr;
+
+static int RunUntil(RemoteHostWin& h, int64_t until) {
+  int fires = 0;
+  while (h.timer_.running && h.timer_.fire_at <= until) {
+    g_now = h.timer_.fire_at;
+    h.timer_.running = false;
+    h.Tick();
+    ++fires;
+    assert(fires < 100000 && "0ms spin");
+  }
+  g_now = until;
+  return fires;
+}
+
+static void Arm(RemoteHostWin& h) {
+  WinRemoteEnvConfig env{};
+  env.explicit_enable = true;
+  env.gpu_compositing_available = true;
+  env.dlls_available = true;
+  assert(h.policy_.EvaluateStart(env, {1, 0}).action == WinRemoteAction::kUseRemote);
+}
+
+}  // namespace
+}  // namespace zan
+
+int main() {
+  using namespace zan;
+
+  // S1: Lone failing surface; external Schedule(0) preempts the shared timer
+  //     before Schedule(d). Tick() must NOT retry early, and must re-arm via
+  //     the early (!can_tick) path for the remaining backoff delay.
+  {
+    g_now = 1000;
+    RemoteHostWin h;
+    Arm(h);
+    auto& a = h.surfaces_[1];
+    a.dirty = true;
+    const int d = a.encode_retry.RecordFailure(g_now);
+    assert(d == 16);
+    h.Schedule(0);
+    h.Schedule(d);
+    assert(h.timer_.fire_at == 1000);
+    assert(RunUntil(h, 1000) == 1);
+    assert(h.rebinds_[1] == 0 && h.api_s.ticks == 0);
+    assert(h.timer_.running && h.timer_.fire_at == 1016);
+    assert(RunUntil(h, 1015) == 0 && h.rebinds_[1] == 0);
+    RunUntil(h, 1016);
+    assert(h.rebinds_[1] == 1);
+  }
+
+  // S2a: Failing surface at 200ms backoff while a healthy sibling refreshes at
+  //      ~60fps: failing surface is never retried during the window, and retries
+  //      once on schedule after expiry.
+  {
+    g_now = 5000;
+    RemoteHostWin h;
+    Arm(h);
+    g_host = &h;
+    auto& a = h.surfaces_[1];
+    h.surfaces_[2];
+    for (int i = 0; i < 5; ++i) a.encode_retry.RecordFailure(g_now);
+    a.dirty = true;
+    assert(a.encode_retry.DelayRemainingMs(g_now) == 200);
+    h.api_s.on_tick = [] { g_host->wake_pending_ = true; };
+    h.Schedule(0);
+    const int fires = RunUntil(h, 5199);
+    assert(h.rebinds_[1] == 0);
+    assert(h.api_s.ticks == fires && fires >= 12 && fires <= 14);
+    RunUntil(h, 5216);
+    assert(h.rebinds_[1] == 1);
+    g_host = nullptr;
+  }
+
+  // S2b: Failing surface in backoff + healthy sibling that ticks once and goes
+  //      idle (wake_pending_ == false): bypasses (!can_tick) and relies strictly
+  //      on the end-of-Tick() re-arm to schedule the failing surface's retry.
+  {
+    g_now = 7000;
+    RemoteHostWin h;
+    Arm(h);
+    auto& a = h.surfaces_[1];
+    h.surfaces_[2];
+    for (int i = 0; i < 5; ++i) a.encode_retry.RecordFailure(g_now);
+    a.dirty = true;
+    assert(a.encode_retry.DelayRemainingMs(g_now) == 200);
+    h.Schedule(0);
+    assert(RunUntil(h, 7000) == 1);
+    assert(h.api_s.ticks == 1);
+    assert(h.rebinds_[1] == 0);
+    assert(h.timer_.running && h.timer_.fire_at == 7200);
+    assert(RunUntil(h, 7199) == 0 && h.rebinds_[1] == 0);
+    RunUntil(h, 7200);
+    assert(h.rebinds_[1] == 1);
+  }
+
+  // S3: Hidden failing surface bypasses backoff gate so unbind runs promptly.
+  {
+    g_now = 9000;
+    RemoteHostWin h;
+    Arm(h);
+    auto& a = h.surfaces_[1];
+    a.dirty = true;
+    a.can_show = false;
+    a.visible = false;
+    a.encode_retry.RecordFailure(g_now);
+    h.Schedule(0);
+    RunUntil(h, 9000);
+    assert(h.rebinds_[1] == 1 && !h.timer_.running);
+  }
+
+  // S4: Full 8-failure ladder driven by virtual timer: bounded total delay and
+  //     exactly one retry per backoff window before breaker trips.
+  {
+    g_now = 20000;
+    RemoteHostWin h;
+    Arm(h);
+    auto& a = h.surfaces_[1];
+    const int64_t t0 = g_now;
+    int retries = 0;
+    for (;;) {
+      a.dirty = true;
+      const int d = a.encode_retry.RecordFailure(g_now);
+      if (d == 0) break;
+      h.Schedule(0);
+      h.Schedule(d);
+      const int before = h.rebinds_[1];
+      RunUntil(h, g_now + d);
+      assert(h.rebinds_[1] == before + 1);
+      ++retries;
+    }
+    assert(retries == 7 && g_now - t0 == 16 + 32 + 64 + 128 + 200 * 3);
+  }
+
+  // S5: ResetGpu() clears encode_retry so a GPU rebuild does not inherit stale
+  //     backoff or failure count from the previous device.
+  {
+    g_now = 30000;
+    RemoteHostWin h;
+    Arm(h);
+    auto& a = h.surfaces_[1];
+    for (int i = 0; i < 5; ++i) a.encode_retry.RecordFailure(g_now);
+    assert(a.encode_retry.consecutive_failures == 5);
+    assert(a.encode_retry.DelayRemainingMs(g_now) == 200);
+    h.ResetGpu();
+    assert(a.encode_retry.consecutive_failures == 0);
+    assert(a.encode_retry.retry_after_ms == 0);
+    assert(a.encode_retry.DelayRemainingMs(g_now) == 0);
+    assert(a.dirty);
+    h.channel_.on = true;
+    h.Schedule(0);
+    assert(RunUntil(h, 30000) == 1);
+    assert(h.rebinds_[1] == 1);
+    assert(a.encode_retry.RecordFailure(g_now) == 16);
+  }
+
+  return 0;
+}
+"""
+        )
+        compile_and_run(
+            harness,
+            "win_remote_tick_backoff_gate_reset_gpu_asan",
+            include_overlay=True,
+            sanitize=True,
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
