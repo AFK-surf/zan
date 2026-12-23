@@ -10,7 +10,7 @@
 #include "ui/compositor/compositor_animation_observer.h"
 #include "ui/events/event_observer.h"
 #include "ui/gfx/geometry/point.h"
-#include "ui/gfx/native_widget_types.h"
+#include "ui/gfx/native_ui_types.h"
 
 namespace ui { class Compositor; }
 namespace views { class EventMonitor; class View; class Widget; }
