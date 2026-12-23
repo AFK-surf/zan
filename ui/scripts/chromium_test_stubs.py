@@ -168,6 +168,8 @@ struct DictValue {
   const std::string* FindString(const std::string& k) const;
   const DictValue* FindDict(const std::string& k) const;
   const ListValue* FindList(const std::string& k) const;
+  DictValue* FindDict(const std::string& k);
+  ListValue* FindList(const std::string& k);
   std::optional<bool> FindBool(const std::string& k) const;
   std::optional<int> FindInt(const std::string& k) const;
   std::optional<double> FindDouble(const std::string& k) const;
@@ -197,6 +199,7 @@ struct Value {
   const std::string& GetString() const { return std::get<std::string>(v); }
   const std::string* GetIfString() const { return std::get_if<std::string>(&v); }
   const DictValue* GetIfDict() const { return std::get_if<DictValue>(&v); }
+  DictValue* GetIfDict() { return std::get_if<DictValue>(&v); }
   const ListValue* GetIfList() const { return std::get_if<ListValue>(&v); }
   ListValue* GetIfList() { return std::get_if<ListValue>(&v); }
   const DictValue& GetDict() const { return std::get<DictValue>(v); }
@@ -216,6 +219,14 @@ const DictValue* DictValue::FindDict(const std::string& k) const {
   return x ? x->GetIfDict() : nullptr;
 }
 const ListValue* DictValue::FindList(const std::string& k) const {
+  auto* x = Find(k);
+  return x ? x->GetIfList() : nullptr;
+}
+DictValue* DictValue::FindDict(const std::string& k) {
+  auto* x = Find(k);
+  return x ? x->GetIfDict() : nullptr;
+}
+ListValue* DictValue::FindList(const std::string& k) {
   auto* x = Find(k);
   return x ? x->GetIfList() : nullptr;
 }

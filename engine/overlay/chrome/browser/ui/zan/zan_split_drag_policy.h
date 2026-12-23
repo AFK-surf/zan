@@ -2,6 +2,7 @@
 #define CHROME_BROWSER_UI_ZAN_ZAN_SPLIT_DRAG_POLICY_H_
 
 #include <algorithm>
+#include <limits>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -17,6 +18,9 @@ enum class SplitDragSide {
   kLeft,
   kRight,
 };
+
+// The tab id a dragged Favorite with no tab open yet goes by: none a tab gets.
+inline constexpr int kUnopenedFavoriteTabId = std::numeric_limits<int>::max();
 
 inline std::optional<SplitDragSide> ParseSplitDragSide(std::string_view raw) {
   if (raw == "left") {
@@ -116,20 +120,15 @@ inline SplitDragPairPlan PlanSplitDragPair(const SplitDragTabState& source,
     return plan;
   }
 
-  // Case C: both tabs are unsplit and eligible to pair.
-  // Essential tabs must stay pinned and outside folders.
-  if (source.is_essential && (!target.pinned || !target.folder_id.empty())) {
-    plan.action = SplitDragPairAction::kReject;
-    plan.error = "cannot_split";
-    return plan;
-  }
-
+  // Case C: both tabs are unsplit and eligible to pair. A Favorite's tab pairs
+  // with any and stays that Favorite's: no Space or folder of the target's.
   plan.action = SplitDragPairAction::kPair;
   plan.align_pinned = (source.pinned != target.pinned);
   plan.target_pinned = target.pinned;
   plan.align_placement =
+      !source.is_essential &&
       (source.folder_id != target.folder_id || source.space_id != target.space_id);
-  plan.target_folder_id = target.folder_id;
+  plan.target_folder_id = source.is_essential ? "" : target.folder_id;
   plan.target_space_id = target.space_id;
   return plan;
 }

@@ -28,6 +28,11 @@ GUARD_IMPL = take(
     "// Whether the strip a batch runs on still stands",
     "zan::SplitDragTabState ZanInvarSidebar::ReadSplitDragTabState",
 )
+HANDOFF_IMPL = take(
+    SIDEBAR_CC,
+    "void ZanInvarSidebar::HandOffPlacement(",
+    "void ZanInvarSidebar::ApplyTransferredPlacementOrDefault(",
+)
 TEAROFF_IMPL = take(
     SIDEBAR_CC,
     "// Tab Tear-off (`detachTabToNewWindow`",
@@ -413,6 +418,20 @@ class ZanInvarSidebar {
     last_val = v;
   }
 
+  const TabPlacement* FindTabPlacement(const std::string& pid, int id) const {
+    const auto p = tab_placements_by_profile_.find(pid);
+    if (p == tab_placements_by_profile_.end()) return nullptr;
+    const auto t = p->second.find(id);
+    return t == p->second.end() ? nullptr : &t->second;
+  }
+  bool IsTabBoundToEssential(const std::string& pid, int id) const {
+    const TabPlacement* pl = FindTabPlacement(pid, id);
+    return pl && !pl->essential_id.empty();
+  }
+  void HandOffPlacement(const std::string& profile_id,
+                        int tab_id,
+                        const std::string& space_id);
+  bool TakeHandedPlacement(const std::string& profile_id, int tab_id);
   base::ListValue BuildOtherWindowsList() const;
   void HandleDetachTabToNewWindow(TabStripModel* model,
                                   const base::DictValue& params,
@@ -461,6 +480,7 @@ ZanInvarSidebar* FindSidebarForBrowser(BrowserWindowInterface* browser) {
 """
     + GUARD_IMPL
     + "\n"
+    + HANDOFF_IMPL
     + TEAROFF_IMPL
     + r"""
 
@@ -822,6 +842,45 @@ int main() {
     Check(zan::GlobalTabPlacementHandoff().Take("Default", 100, &hs, &hf) &&
               hs == "dst-space" && hf.empty(),
           "moved tab adopts destination active space with empty folder_id");
+
+    // A Favorite's tab is still that Favorite's in the window it moves to,
+    // unless that window has one: then it is a pinned tab of its own.
+    auto& landed = dst_host.sidebar->tab_placements_by_profile_["Default"];
+    for (int id : {102, 103}) {
+      src.AddTab(id, u"Fav", false, true, "", "s1", "", "fav-1");
+      src.sidebar->tab_placements_by_profile_["Default"][id].pinned_url =
+          "https://example.com/";
+      base::DictValue move_fav;
+      move_fav.Set("id", id);
+      move_fav.Set("targetWindowId", "w-dst");
+      src.sidebar->Dispatch(src.model.get(), "moveTabToWindow", move_fav);
+      Check(src.sidebar->last_ok &&
+                dst_host.sidebar->TakeHandedPlacement("Default", id) &&
+                landed[id].space_id == "dst-space" &&
+                landed[id].pinned_url == "https://example.com/" &&
+                landed[id].essential_id == (id == 102 ? "fav-1" : ""),
+            "a moved Favorite's tab is that Favorite's, one a window");
+    }
+    Check(!dst_host.sidebar->TakeHandedPlacement("Default", 102),
+          "a placement is handed over once");
+    // The same in a Profile with no Spaces of its own, whose one has no id.
+    src.sidebar->active_space_id_.clear();
+    dst_host.sidebar->active_space_id_.clear();
+    landed.clear();
+    src.AddTab(104, u"Fav", false, true, "", "", "", "fav-1");
+    src.AddTab(105, u"Plain", false, false, "", "", "", "");
+    for (int id : {104, 105}) {
+      base::DictValue move_plain;
+      move_plain.Set("id", id);
+      move_plain.Set("targetWindowId", "w-dst");
+      src.sidebar->Dispatch(src.model.get(), "moveTabToWindow", move_plain);
+      Check(src.sidebar->last_ok &&
+                dst_host.sidebar->TakeHandedPlacement("Default", id) ==
+                    (id == 104),
+            "with no Space only a Favorite's tab has anything to hand over");
+    }
+    Check(landed[104].essential_id == "fav-1",
+          "a Favorite's tab moves as that Favorite's with no Space");
 
     // Moving the last remaining real tab (101) to existing window is allowed!
     base::DictValue move_last;

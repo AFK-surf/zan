@@ -70,6 +70,9 @@ class TabPlacementHandoff {
   struct Entry {
     std::string space_id;
     std::string folder_id;
+    // The Favorite a tab is, and the page it is pinned to.
+    std::string essential_id;
+    std::string pinned_url;
   };
 
   TabPlacementHandoff();
@@ -78,11 +81,15 @@ class TabPlacementHandoff {
   void Stash(const std::string& profile_id,
              int tab_id,
              std::string space_id,
-             std::string folder_id);
+             std::string folder_id,
+             std::string essential_id = std::string(),
+             std::string pinned_url = std::string());
   bool Take(const std::string& profile_id,
             int tab_id,
             std::string* space_id_out,
-            std::string* folder_id_out);
+            std::string* folder_id_out,
+            std::string* essential_id_out = nullptr,
+            std::string* pinned_url_out = nullptr);
   void ClearProfile(const std::string& profile_id);
   void ClearAll();
   size_t size() const { return entries_.size(); }

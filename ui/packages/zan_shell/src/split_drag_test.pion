@@ -24,8 +24,8 @@ fn sd_store(calls : Array[String], tabs : Array[String], dark~ : Bool = false, w
   st
 }
 
-fn sd_tree(st : SidebarStore, w~ : Double = 260.0) -> ui::Tester {
-  let t = ui::Tester::tree(fn(root) { build_sidebar_view(root, st) }, w=w, h=640.0, theme=lg::ui_theme, fanout_limit=64)
+fn sd_tree(st : SidebarStore, w~ : Double = 260.0, corners~ : Bool = true) -> ui::Tester {
+  let t = ui::Tester::tree(fn(root) { build_sidebar_view(root, st) }, w=w, h=640.0, theme=lg::ui_theme, fanout_limit=64, corners_held=corners)
   t.run_for(200.0)
   t
 }

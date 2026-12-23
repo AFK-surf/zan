@@ -201,8 +201,8 @@ void TestWebViewBlockedAndSplitPolicyIntegration() {
 
   zan::SplitDragTabState essential_src = make_tab(12, 0, true, true);
   Check(zan::PlanSplitDragPair(essential_src, active, zan::SplitDragSide::kRight)
-                .action != zan::SplitDragPairAction::kPair,
-        "essential onto unpinned active cannot pair");
+                .action == zan::SplitDragPairAction::kPair,
+        "a Favorite's tab onto an unpinned page pairs");
 
   zan::SplitDragTabState valid_src = make_tab(13, 2);
   Check(zan::PlanSplitDragPair(valid_src, active, zan::SplitDragSide::kRight)

@@ -387,6 +387,11 @@ class ZanInvarSidebar : public TabStripModelObserver,
   // for the kind of frame (transparent or opaque) about to be shown.
   void OnComposed(bool composed);
 
+  // A tab on its way to another window, and one arriving from another.
+  void HandOffPlacement(const std::string& profile_id,
+                        int tab_id,
+                        const std::string& space_id);
+  bool TakeHandedPlacement(const std::string& profile_id, int tab_id);
   void ApplyTransferredPlacementOrDefault(const std::string& profile_id,
                                           int tab_id);
   void RebindActiveTabStripObserver();
@@ -510,6 +515,27 @@ class ZanInvarSidebar : public TabStripModelObserver,
                         const std::string& method,
                         const std::string& params_json);
   void HandleSetDragRects(const ZanInvarRect* rects, uint32_t count);
+  const base::DictValue* FindFavorite(const std::string& id) const;
+  void TakeFavorites(const std::string& profile_id, base::DictValue& applied);
+  std::optional<int> OpenFavoriteInBackground(BrowserWindowInterface* browser,
+                                              const std::string& id);
+  void HandleReorderFavorites(const base::DictValue& params,
+                              int32_t reply_surface_id,
+                              uint64_t req_id);
+  void HandleReleaseFavorite(const base::DictValue& params,
+                             int32_t reply_surface_id,
+                             uint64_t req_id);
+  std::string PlaceReleasedFavorite(int32_t reply_surface_id,
+                                    uint64_t req_id,
+                                    const std::string& profile_id,
+                                    const base::DictValue& favorite,
+                                    const base::DictValue& params,
+                                    base::DictValue& applied);
+  std::string WhyFavoriteStays(const std::string& profile_id,
+                               const std::string& id,
+                               const base::DictValue& params) const;
+  std::string ResolveTabPlace(const std::optional<std::string>& folder_id,
+                              std::optional<std::string>& space_id) const;
   void Reply(int32_t target_surface_id,
              uint64_t req_id,
              bool ok,
@@ -765,6 +791,8 @@ class ZanInvarSidebar : public TabStripModelObserver,
   struct ActiveWebViewDragState {
     bool active = false;
     int tab_id = -1;
+    // The Favorite carried when `tab_id` is kUnopenedFavoriteTabId.
+    std::string favorite_id;
     zan::WebViewDragZone last_zone = zan::WebViewDragZone::kSidebar;
     std::string target_window_id;
     std::string target_window_title;

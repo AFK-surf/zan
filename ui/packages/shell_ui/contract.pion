@@ -539,7 +539,8 @@ pub enum ShellIntent {
   SelectTab(String)
   CloseTab(String)
   ///| A tab dragged in the sidebar: (tab id, where it goes, the tab it lands before; "" is the end of that list).
-  ///| Where: `TAB_DROP_TODAY`, `TAB_DROP_PINNED`, `TAB_DROP_FAVORITES`, or `TAB_DROP_FOLDER` + the folder id.
+  ///| Where: `TAB_DROP_TODAY`, `TAB_DROP_PINNED`, `TAB_DROP_FAVORITES`, or `TAB_DROP_FOLDER` + the folder id. A
+  ///| Favorite held is "fav:" + its id, and what it lands before among the Favorites a Favorite's id (`favorites_drag`).
   MoveTab(String, String, String)
   ///| A tab dropped on the middle of a row not in a Split View: (tab id, the row's tab id, the side it takes: "left" or
   ///| "right"). The two open side by side.

@@ -828,6 +828,8 @@ fn handle_sidebar_intent(store : SidebarStore, intent : shell_ui::ShellIntent) -
         (store.invoke)("clearToday", "{\"ids\":[" + id_parts.join(",") + "]}")
       }
     }
+    shell_ui::ShellIntent::MoveTab(id_str, container, before) if id_str.starts_with("fav:") =>
+      zan_move_favorite(store, id_str.slice(4, id_str.length()), container, before)
     shell_ui::ShellIntent::MoveTab(id_str, container, before) => {
       match zan_parse_int_opt(id_str) {
         Some(tid) => {
@@ -876,7 +878,7 @@ fn handle_sidebar_intent(store : SidebarStore, intent : shell_ui::ShellIntent) -
           } else if container == proto::TAB_DROP_FAVORITES {
             match store.tab_by_id(tid) {
               Some(t) if t.url != "" =>
-                (store.invoke)("addFavorite", json_obj_add_favorite(t.url, tab_display_title(t), t.id))
+                (store.invoke)("addFavorite", json_obj_add_favorite(t.url, tab_display_title(t), t.id, before~))
               _ => ()
             }
           } else if container.starts_with(proto::TAB_DROP_FOLDER) {
@@ -936,7 +938,16 @@ fn handle_sidebar_intent(store : SidebarStore, intent : shell_ui::ShellIntent) -
             }
             phase
           }
-          match zan_parse_int_opt(id_str) {
+          let fav = if id_str.starts_with("fav:") { store.favorite_by_id(id_str.slice(4, id_str.length())) } else { None }
+          // (a Favorite goes as its tab, open here; else by its own id)
+          let drag_tid = match fav {
+            Some(f) => if f.tab_id >= 0 { Some(f.tab_id) } else { None }
+            None => zan_parse_int_opt(id_str)
+          }
+          if fav is Some(f) && drag_tid is None {
+            (store.invoke)("tabDragUpdate", json_obj_tab_drag_favorite(wire_phase, f.id, geom))
+          }
+          match drag_tid {
             Some(tid) => {
               let payload = if (wire_phase == "prepare" || wire_phase == "move") && geom.row_w > 0.0 && geom.row_h > 0.0 {
                 json_obj_tab_drag_geometry(wire_phase, tid, geom)
@@ -951,6 +962,33 @@ fn handle_sidebar_intent(store : SidebarStore, intent : shell_ui::ShellIntent) -
       }
     _ => ()
   }
+}
+
+///| Favorite `id` let go in the sidebar: before Favorite `before` in the grid ("" its end), drawn ahead of the host; or
+///| before tab `before` in `container`, which it leaves the Favorites for, its tab the host's to tell.
+fn zan_move_favorite(store : SidebarStore, id : String, container : String, before : String) -> Unit {
+  let snap = store.snapshot.untracked()
+  if container == proto::TAB_DROP_FAVORITES {
+    guard store.favorite_by_id(id) is Some(held) else { return }
+    let favorites : Array[FavoriteItem] = []
+    for f in snap.favorites {
+      if f.id == before { favorites.push(held) }
+      if f.id != id { favorites.push(f) }
+    }
+    if before == "" { favorites.push(held) }
+    if favorites == snap.favorites || favorites.length() != snap.favorites.length() { return }
+    let ids : Array[String] = []
+    for f in favorites { ids.push(f.id) }
+    store.draw_snapshot_ahead(SidebarSnapshot::{ ..snap, favorites })
+    store.call_ahead("reorderFavorites", json_obj_reorder_spaces(ids))
+    return
+  }
+  let folder = if container.starts_with(proto::TAB_DROP_FOLDER) { container.slice(proto::TAB_DROP_FOLDER.length(), container.length()) } else { "" }
+  let pinned = folder != "" || container == proto::TAB_DROP_PINNED
+  let space = zan_effective_space_id(snap)
+  let before_id = zan_parse_int_opt(before).unwrap_or(-1)
+  let after = if before_id < 0 && folder == "" { zan_strip_end(snap, space, pinned).1 } else { -1 }
+  (store.invoke)("releaseFavorite", json_obj_release_favorite(id, pinned, folder, space, before_id, after))
 }
 
 ///| Whether tab `tid` is one of a Split View pair (another tab shares its split id).
@@ -2656,6 +2694,7 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
       z == "webview_left" || z == "webview_right" || z == "webview_center" || z == "other_window" || z == "detach_new_window"
     },
     external_card_shown=fn() { store.external_card_shown.get() },
+    favorites_drag=fn() { store.snapshot.get().favorites_drag_capable },
     rail=Some(shell_ui::ShellRail::{
       on: fn() { COLLAPSED_SIDEBAR_ENABLED && store.sidebar_mode.get() == SIDEBAR_MODE_ICON_RAIL },
       expand: fn() { (store.invoke)("setSidebarMode", json_obj_str("mode", SIDEBAR_MODE_ARC)) },
