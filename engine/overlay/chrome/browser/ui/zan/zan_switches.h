@@ -23,7 +23,7 @@ inline constexpr char kZanWinTextureProbeSwitch[] = "zan-win-texture-probe";
 inline constexpr char kDisableZanBackdropSwitch[] = "disable-zan-backdrop";
 inline constexpr int kZanShellViewId = 0x5A414E01;
 inline constexpr int kZanEmptyNtpHostViewId = 0x5A414E07;
-inline constexpr int kZanCompactTopbarHeight = 32;
+inline constexpr int kZanCompactTopbarHeight = 34;
 
 extern const char kZanDefaultNativeGpuMarker[];
 

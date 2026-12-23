@@ -86,7 +86,7 @@ struct Layout {
   }
 };
 struct BrowserWindowInterface {
-  bool hidden, native;
+  bool hidden, native, static_strip = false;
   const BrowserWindowInterface* browser() const { return this; }
 };
 namespace zan {
@@ -98,6 +98,7 @@ int TopToolbarHeight(views::View* active, int fallback) {
 }
 bool IsTopToolbarHiddenForBrowser(const BrowserWindowInterface* b) { return b->hidden; }
 bool IsNativeTopToolbarActiveForBrowser(const BrowserWindowInterface* b) { return b->native; }
+bool IsWinStaticControlsStripActiveForBrowser(const BrowserWindowInterface* b) { return b->static_strip; }
 /* VIEWS_HIDDEN */
 }  // namespace zan
 enum class TabStripAnimations { kCollapseOnHover };
@@ -127,8 +128,8 @@ struct Harness {
     struct { bool multi_contents_separator; } separator_info{upstream};
 /* SEPARATOR_LAYOUT */
   }
-  int PageInset(bool zan_inset) {
-    BrowserWindowInterface state{!toolbar, refs.top_container != nullptr};
+  int PageInset(bool zan_inset, bool static_strip = false) {
+    BrowserWindowInterface state{!toolbar, refs.top_container != nullptr, static_strip};
     auto* browser_view_ = &state;
 /* PAGE_INSET */
     return zan_top_inset;
@@ -273,8 +274,9 @@ int main(int argc, char** argv) {
     assert(2+region.t+card.y+card.h == 810-inset);
     ++count;
   }
-  // Windows static controls strip reserves the top strip above the flyout.
-  for (int origin : {0, 7}) for (int strip : {0, 32}) {
+  // Windows static controls strip reserves the 34 DIP top strip without adding
+  // a redundant 8 DIP MultiContentsView top inset on top of it.
+  for (int origin : {0, 7}) for (int strip : {0, 34}) {
     Harness h;
     h.widget.root.rect = {0,0,1000,810};
     h.browser = {{origin,2,1000-2*origin,808},nullptr,&h.widget,false,true,false};
@@ -285,6 +287,7 @@ int main(int argc, char** argv) {
     const auto region = h.layout.children[&h.region].bounds;
     // (the client is the window in the browser view: 2 above its top)
     assert(region.t == -2 + strip && region.t + region.h == 808);
+    assert(h.PageInset(true, strip > 0) == (strip > 0 ? 0 : 8));
     ++count;
   }
   const int dom = zan::FlyoutWindowInset(true,true);
