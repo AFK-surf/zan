@@ -160,9 +160,12 @@ int win_resize_region(int sid, double w, double h, double scale, ZanRemoteRegion
   if (sid <= 0 || sid >= ZAN_MAX_SURFACES || !g_surfaces[sid].active ||
       !(scale > 0.0 && scale <= 16.0) || !isfinite(scale)) return 0;
   ZanRemoteSurface& box = g_surfaces[sid];
-  iv_bounds target = {static_cast<float>(r.x), static_cast<float>(r.y),
-                      static_cast<float>(r.width), static_cast<float>(r.height),
-                      static_cast<float>(scale)};
+  iv_bounds target = {};
+  target.x = static_cast<float>(r.x);
+  target.y = static_cast<float>(r.y);
+  target.width = static_cast<float>(r.width);
+  target.height = static_cast<float>(r.height);
+  target.scale = static_cast<float>(scale);
   if (!r.width && box.overlay) {
     target.width = static_cast<float>(w);
     target.height = static_cast<float>(h);
