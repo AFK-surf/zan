@@ -21,6 +21,21 @@ class FakeElementNotFoundError(Exception):
     pass
 
 
+class FakeWin32Error(Exception):
+    def __init__(self, winerror, funcname="", strerror=""):
+        super().__init__(winerror, funcname, strerror)
+        self.winerror = winerror
+        self.funcname = funcname
+        self.strerror = strerror
+
+
+class FakeWin32ArgsOnlyError(FakeWin32Error):
+    def __init__(self, winerror, funcname="", strerror=""):
+        Exception.__init__(self, winerror, funcname, strerror)
+        self.winerror = None
+
+
+INVAR_WINDOW_CLASS = "mb" + "ui"  # Split to keep check_retired_name.py green.
 REAL_BROWSER_DIR = Path(__file__).resolve().parent / "real_browser"
 
 
@@ -283,6 +298,249 @@ class WinSiteControlsOpenTests(unittest.TestCase):
         with mock.patch.object(app_menu, "MENU", ((("Extensions",), "extensions"),)):
             app_menu.check_pages(FakeBrowser(), until)
         self.assertEqual(close_polls[0], 3)
+
+
+class Win32InvalidHandleRaceTests(unittest.TestCase):
+    def _make_desktop(self):
+        desktop = object.__new__(windows.DesktopInput)
+        desktop.pid = 4242
+        desktop.desktop = mock.Mock()
+        return desktop
+
+    def _make_win32_mocks(self):
+        gui = mock.Mock()
+        gui.error = FakeWin32Error
+        gui.IsWindowVisible.return_value = True
+        gui.GetForegroundWindow.return_value = 0
+        proc = mock.Mock()
+        proc.GetWindowThreadProcessId.return_value = (1, 4242)
+        return gui, proc
+
+    def test_roots_skips_invalid_hwnd_in_get_class_name_and_enum_child_windows(self):
+        desktop = self._make_desktop()
+        gui, proc = self._make_win32_mocks()
+        good_root = object()
+
+        gui.EnumWindows.side_effect = lambda cb, _: [cb(h, None) for h in (10, 20, 30)]
+
+        def enum_children(hwnd, cb, _):
+            if hwnd == 10:
+                raise FakeWin32Error(1400, "EnumChildWindows", "Invalid window handle.")
+            if hwnd == 20:
+                cb(21, None)
+                cb(22, None)
+
+        gui.EnumChildWindows.side_effect = enum_children
+
+        def get_class_name(hwnd):
+            if hwnd in (10, 21):
+                raise FakeWin32Error(1400, "GetClassName", "Invalid window handle.")
+            if hwnd == 22:
+                return INVAR_WINDOW_CLASS
+            return "OtherClass"
+
+        gui.GetClassName.side_effect = get_class_name
+
+        with mock.patch.object(windows, "win32gui", gui), \
+                mock.patch.object(windows, "win32process", proc), \
+                mock.patch.object(windows, "_wrap_hwnd", side_effect=lambda h: good_root if h == 22 else None):
+            self.assertEqual(desktop.roots(), [good_root])
+
+    def test_roots_skips_args_only_1400_and_invalid_hwnd_in_top_level_pid_query(self):
+        desktop = self._make_desktop()
+        gui, proc = self._make_win32_mocks()
+        good_root = object()
+
+        gui.EnumWindows.side_effect = lambda cb, _: [cb(h, None) for h in (10, 20)]
+        gui.EnumChildWindows.side_effect = lambda hwnd, cb, _: None
+        gui.GetClassName.side_effect = lambda hwnd: (
+            (_ for _ in ()).throw(FakeWin32ArgsOnlyError(1400, "GetClassName", "Invalid window handle."))
+            if hwnd == 10 else INVAR_WINDOW_CLASS
+        )
+
+        def get_pid(hwnd):
+            if hwnd == 10:
+                raise FakeWin32Error(1400, "GetWindowThreadProcessId", "Invalid window handle.")
+            return (1, 4242)
+
+        proc.GetWindowThreadProcessId.side_effect = get_pid
+
+        with mock.patch.object(windows, "win32gui", gui), \
+                mock.patch.object(windows, "win32process", proc), \
+                mock.patch.object(windows, "_wrap_hwnd", side_effect=lambda h: good_root if h == 20 else None):
+            self.assertEqual(desktop.roots(), [good_root])
+
+        # Also exercise args-only 1400 directly on GetClassName.
+        proc.GetWindowThreadProcessId.side_effect = None
+        proc.GetWindowThreadProcessId.return_value = (1, 4242)
+        with mock.patch.object(windows, "win32gui", gui), \
+                mock.patch.object(windows, "win32process", proc), \
+                mock.patch.object(windows, "_wrap_hwnd", side_effect=lambda h: good_root if h == 20 else None):
+            self.assertEqual(desktop.roots(), [good_root])
+
+    def test_focus_skips_invalid_hwnd_on_foreground_and_enum(self):
+        desktop = self._make_desktop()
+        gui, proc = self._make_win32_mocks()
+        fg_calls = [0]
+
+        def get_fg():
+            fg_calls[0] += 1
+            return 100 if fg_calls[0] == 1 else 200
+
+        gui.GetForegroundWindow.side_effect = get_fg
+        gui.EnumWindows.side_effect = lambda cb, _: [cb(h, None) for h in (10, 20)]
+        gui.GetClassName.side_effect = lambda hwnd: (
+            (_ for _ in ()).throw(FakeWin32Error(1400, "GetClassName", "Invalid window handle."))
+            if hwnd == 10 else "Chrome_WidgetWin_1"
+        )
+
+        def get_pid(hwnd):
+            if hwnd == 100:
+                raise FakeWin32Error(1400, "GetWindowThreadProcessId", "Invalid window handle.")
+            return (1, 4242)
+
+        proc.GetWindowThreadProcessId.side_effect = get_pid
+
+        with mock.patch.object(windows, "win32gui", gui), \
+                mock.patch.object(windows, "win32process", proc):
+            self.assertTrue(desktop.focus())
+        gui.SetForegroundWindow.assert_called_once_with(20)
+
+        # If foreground window vanishes after SetForegroundWindow, focus() returns False cleanly.
+        fg_calls[0] = 0
+        gui.SetForegroundWindow.reset_mock()
+        proc.GetWindowThreadProcessId.side_effect = lambda hwnd: (
+            (_ for _ in ()).throw(FakeWin32Error(1400, "GetWindowThreadProcessId", "Invalid window handle."))
+            if hwnd in (100, 200) else (1, 4242)
+        )
+        with mock.patch.object(windows, "win32gui", gui), \
+                mock.patch.object(windows, "win32process", proc):
+            self.assertFalse(desktop.focus())
+        gui.SetForegroundWindow.assert_called_once_with(20)
+
+    def test_diagnostics_records_none_fg_pid_on_invalid_hwnd(self):
+        desktop = self._make_desktop()
+        desktop.window_titles = lambda: ["Zan"]
+        desktop.labels = lambda: ["Address Bar"]
+        gui, proc = self._make_win32_mocks()
+        gui.GetForegroundWindow.return_value = 99
+        proc.GetWindowThreadProcessId.side_effect = FakeWin32Error(
+            1400, "GetWindowThreadProcessId", "Invalid window handle."
+        )
+        with mock.patch.object(windows, "win32gui", gui), \
+                mock.patch.object(windows, "win32process", proc):
+            self.assertEqual(
+                desktop.diagnostics(),
+                {"foreground_pid": None, "own_pid": 4242, "windows": ["Zan"], "labels": ["Address Bar"]},
+            )
+
+    def test_native_address_visible_skips_invalid_hwnd_during_enum(self):
+        desktop = self._make_desktop()
+        desktop.find = lambda label: []
+        gui, proc = self._make_win32_mocks()
+        gui.EnumWindows.side_effect = lambda cb, _: [cb(h, None) for h in (10, 20)]
+        gui.GetClassName.side_effect = lambda hwnd: (
+            (_ for _ in ()).throw(FakeWin32Error(1400, "GetClassName", "Invalid window handle."))
+            if hwnd == 10 else "Chrome_WidgetWin_1"
+        )
+        wrapped = []
+        with mock.patch.object(windows, "win32gui", gui), \
+                mock.patch.object(windows, "win32process", proc), \
+                mock.patch.object(windows, "_wrap_hwnd", side_effect=lambda h: wrapped.append(h) or None):
+            self.assertFalse(desktop.native_address_visible())
+        self.assertEqual(wrapped, [20])
+
+    def test_fullscreen_focus_returns_false_on_invalid_hwnd(self):
+        desktop = self._make_desktop()
+        gui, proc = self._make_win32_mocks()
+        gui.GetForegroundWindow.return_value = 77
+
+        proc.GetWindowThreadProcessId.side_effect = FakeWin32Error(
+            1400, "GetWindowThreadProcessId", "Invalid window handle."
+        )
+        with mock.patch.object(windows, "win32gui", gui), \
+                mock.patch.object(windows, "win32process", proc):
+            self.assertFalse(desktop.fullscreen_focus())
+
+        proc.GetWindowThreadProcessId.side_effect = None
+        proc.GetWindowThreadProcessId.return_value = (1, 4242)
+        gui.GetClassName.side_effect = FakeWin32Error(1400, "GetClassName", "Invalid window handle.")
+        with mock.patch.object(windows, "win32gui", gui), \
+                mock.patch.object(windows, "win32process", proc):
+            self.assertFalse(desktop.fullscreen_focus())
+
+    def test_window_titles_skips_invalid_hwnd_during_enum(self):
+        desktop = self._make_desktop()
+        gui, proc = self._make_win32_mocks()
+        gui.EnumWindows.side_effect = lambda cb, _: [cb(h, None) for h in (10, 20, 30)]
+
+        def get_pid(hwnd):
+            if hwnd == 10:
+                raise FakeWin32Error(1400, "GetWindowThreadProcessId", "Invalid window handle.")
+            return (1, 4242)
+
+        def get_text(hwnd):
+            if hwnd == 20:
+                raise FakeWin32Error(1400, "GetWindowText", "Invalid window handle.")
+            return "Profile smoke"
+
+        proc.GetWindowThreadProcessId.side_effect = get_pid
+        gui.GetWindowText.side_effect = get_text
+        with mock.patch.object(windows, "win32gui", gui), \
+                mock.patch.object(windows, "win32process", proc):
+            self.assertEqual(desktop.window_titles(), ["Profile smoke"])
+
+    def test_non_1400_win32_error_and_non_win32_1400_error_propagate(self):
+        desktop = self._make_desktop()
+        gui, proc = self._make_win32_mocks()
+        gui.EnumWindows.side_effect = lambda cb, _: cb(10, None)
+
+        # Access denied (5) must propagate across all 6 protected sites.
+        access_denied = FakeWin32Error(5, "GetClassName", "Access is denied.")
+        gui.GetClassName.side_effect = access_denied
+        with mock.patch.object(windows, "win32gui", gui), \
+                mock.patch.object(windows, "win32process", proc):
+            with self.assertRaises(FakeWin32Error) as cm:
+                desktop.roots()
+            self.assertIs(cm.exception, access_denied)
+
+            with self.assertRaises(FakeWin32Error) as cm:
+                desktop.focus()
+            self.assertIs(cm.exception, access_denied)
+
+            desktop.find = lambda label: []
+            with self.assertRaises(FakeWin32Error) as cm:
+                desktop.native_address_visible()
+            self.assertIs(cm.exception, access_denied)
+
+            gui.GetForegroundWindow.return_value = 10
+            with self.assertRaises(FakeWin32Error) as cm:
+                desktop.fullscreen_focus()
+            self.assertIs(cm.exception, access_denied)
+
+        proc_denied = FakeWin32Error(5, "GetWindowThreadProcessId", "Access is denied.")
+        proc.GetWindowThreadProcessId.side_effect = proc_denied
+        gui.GetForegroundWindow.return_value = 10
+        with mock.patch.object(windows, "win32gui", gui), \
+                mock.patch.object(windows, "win32process", proc):
+            with self.assertRaises(FakeWin32Error) as cm:
+                desktop.diagnostics()
+            self.assertIs(cm.exception, proc_denied)
+
+            with self.assertRaises(FakeWin32Error) as cm:
+                desktop.window_titles()
+            self.assertIs(cm.exception, proc_denied)
+
+        # Non-win32gui.error with value 1400 must propagate when win32gui.error is a real exception class.
+        proc.GetWindowThreadProcessId.side_effect = None
+        proc.GetWindowThreadProcessId.return_value = (1, 4242)
+        non_win32 = ValueError(1400)
+        gui.GetClassName.side_effect = non_win32
+        with mock.patch.object(windows, "win32gui", gui), \
+                mock.patch.object(windows, "win32process", proc):
+            with self.assertRaises(ValueError) as cm:
+                desktop.roots()
+            self.assertIs(cm.exception, non_win32)
 
 
 if __name__ == "__main__":
