@@ -690,23 +690,26 @@ for slot, native in (("win", m_win), ("macos", m_mac)):
     body = native["body"]
     tc = slot.upper() + "_TC_ID"
     prefix = ("zan-" + slot + "-reach-v1-${{ env." + tc + " }}-"
-              "${{ steps.deps.outputs.pion_rev }}-${{ steps.deps.outputs.invar_rev }}-"
-              "${{ hashFiles('ui/deps.env', 'ui/packages/shell_ui/pion.lock', 'ui/packages/zan_shell/pion.lock') }}-")
+              "${{ needs.changes.outputs.pion_rev }}-${{ needs.changes.outputs.invar_rev }}-"
+              "${{ needs.changes.outputs.reach_hash }}-")
     steps = body.split("\n      - name: ")
     restore, = [step for step in steps if "id: reach\n" in step]
     save, = [step for step in steps if "id: reach-save\n" in step]
+    overlap_ids = ("id: reach\n", "id: pion-cas\n", "id: cpp-cas\n") if slot == "win" else ("id: reach\n", "id: cpp-cas\n")
     if ("uses: actions/cache/restore@v4" not in restore
             or re.findall(r"(?m)^          key: (.+)$", restore) != [prefix + "${{ github.sha }}"]
             or re.findall(r"(?m)^          restore-keys: (.+)$", restore) != ["|"]
             or re.findall(r"(?m)^          restore-keys: \|\n((?:           .*(?:\n|$))+)", restore)
             != ["            " + prefix + "\n"]
-            or not body.index(tc + "=") < body.index("id: reach\n") < body.index("ZAN_REACH_DIR:") < body.index("id: reach-save")
-            or "if: github.ref == 'refs/heads/main' && steps.reach.outputs.cache-hit != 'true' && github.event_name == 'push'\n" not in save
+            or not body.index(tc + "=") < body.index("id: checkout-bg\n") < min(body.index(x) for x in overlap_ids)
+            or not max(body.index(x) for x in overlap_ids) < body.index("id: checkout-join\n") < body.index("id: native-deps\n") < body.index("ZAN_REACH_DIR:") < body.index("id: reach-save")
+            or "if: github.ref == 'refs/heads/main' && steps.reach.outputs.cache-hit != 'true'\n" not in save
+            or "github.event_name == 'push'" in save
             or "uses: actions/cache/save@v4" not in save
             or "key: ${{ steps.reach.outputs.cache-primary-key }}" not in save
             or "steps.reach-save.outcome == 'success'" not in body
             or '"zan-' + slot + '-reach-v1-${' + tc + '}-"' not in body):
-        sys.exit(f"{slot}: reach snapshots must stay within one toolchain and lock set, saved only on main pushes")
+        sys.exit(f"{slot}: reach snapshots must stay within one toolchain and lock set, overlap checkout safely, and save on main runs")
 
 if "      leak_long: ${{ steps.filter.outputs.leak_long }}\n" not in text:
     sys.exit("ci.yml changes job must output leak_long from the classifier step")
@@ -1497,9 +1500,11 @@ if reuse["GROUP_PATHS"].keys() != reuse["GROUP_WRITERS"].keys():
     sys.exit("each cache group needs both writers and scheduled refresh inputs")
 if writers != set().union(*reuse["GROUP_WRITERS"].values()) or not text.startswith("name: " + reuse["WORKFLOW"] + "\n"):
     sys.exit("main-ci-reuse.py must track the workflow and all its cache-writing job names")
-reach_hash_calls = re.findall(r"zan-(?:macos|win)-reach-v1-[^\n]*hashFiles\(([^)]+)\)", text)
-if not reach_hash_calls:
-    sys.exit("ci.yml must define macOS/Windows reach cache hashFiles keys")
+reach_hash_calls = re.findall(r"REACH_HASH: \$\{\{ hashFiles\(([^)]+)\) \}\}", changes)
+if len(reach_hash_calls) != 1:
+    sys.exit("ci.yml changes job must define REACH_HASH via hashFiles")
+if len(re.findall(r"zan-(?:macos|win)-reach-v1-[^\n]*\$\{\{ needs\.changes\.outputs\.reach_hash \}\}", text)) < 4:
+    sys.exit("ci.yml must use needs.changes.outputs.reach_hash for macOS/Windows reach cache keys and restore-keys")
 reach_inputs = {p for call in reach_hash_calls for p in re.findall(r"'([^']+)'", call)}
 ui_push_inputs = set(reuse["INPUTS"]) | set(reuse["GROUP_PUSH_INPUTS"].get("ui", ()))
 if not reach_inputs <= ui_push_inputs:

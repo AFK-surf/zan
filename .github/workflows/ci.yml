@@ -68,6 +68,11 @@ jobs:
       browser_repeats: ${{ steps.soak.outputs.repeats }}
       browser_suites: ${{ steps.soak.outputs.suites }}
       only_job: ${{ steps.only_job.outputs.only_job }}
+      pion_rev: ${{ steps.cache_keys.outputs.pion_rev }}
+      invar_rev: ${{ steps.cache_keys.outputs.invar_rev }}
+      reach_hash: ${{ steps.cache_keys.outputs.reach_hash }}
+      win_pion_cas_hash: ${{ steps.cache_keys.outputs.win_pion_cas_hash }}
+      cpp_cas_hash: ${{ steps.cache_keys.outputs.cpp_cas_hash }}
     steps:
       - name: Record job start
         shell: bash
@@ -76,6 +81,26 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+      # Compute deterministic inputs before any script runs so native-ui and native-ui-win can overlap
+      # $RUNNER_TEMP cache restores with background git checkout without reading an in-flight workspace.
+      - name: Compute deterministic cache key inputs
+        id: cache_keys
+        env:
+          REACH_HASH: ${{ hashFiles('ui/deps.env', 'ui/packages/shell_ui/pion.lock', 'ui/packages/zan_shell/pion.lock') }}
+          WIN_PION_CAS_HASH: ${{ hashFiles('ui/packages/**', 'updater/pion/**', 'ui/scripts/deps-icons.sh', 'ui/scripts/gen_icon_pack.py', 'ui/scripts/icon_map.txt', 'ui/scripts/icon_pack_empty/**') }}
+          CPP_CAS_HASH: ${{ hashFiles('ui/scripts/**', 'engine/**', 'ui/packages/**', 'ui/deps.env') }}
+        run: |
+          set -euo pipefail
+          source ui/deps.env
+          test -n "${PION_REV}" && test -n "${INVAR_REV}"
+          test -n "${REACH_HASH}" && test -n "${WIN_PION_CAS_HASH}" && test -n "${CPP_CAS_HASH}"
+          {
+            echo "pion_rev=${PION_REV}"
+            echo "invar_rev=${INVAR_REV}"
+            echo "reach_hash=${REACH_HASH}"
+            echo "win_pion_cas_hash=${WIN_PION_CAS_HASH}"
+            echo "cpp_cas_hash=${CPP_CAS_HASH}"
+          } >> "$GITHUB_OUTPUT"
       - name: Check reviewed native action gaps and exemptions
         env:
           BASE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.event.before }}
@@ -1348,8 +1373,186 @@ jobs:
           # mdutil can block for tens of seconds. Let it finish during checkout.
           (sudo mdutil -a -i off >/dev/null 2>&1 || true) </dev/null >/dev/null 2>&1 &
           touch "$RUNNER_TEMP/.metadata_never_index" 2>/dev/null || true
+          CLANG_ID="$(clang --version | head -n 1 | tr -cs 'A-Za-z0-9._-' '-' | sed 's/-$//')"
+          SDK_ID="$(xcrun --show-sdk-version 2>/dev/null || echo unknown)"
+          echo "MACOS_TC_ID=${CLANG_ID}-sdk${SDK_ID}" >> "$GITHUB_ENV"
 
-      - uses: actions/checkout@v4
+      # AFK-surf/zan is public: replaces actions/checkout@v4 so $RUNNER_TEMP cache restores overlap
+      # fetch/checkout. Joined fail-closed (exit code + HEAD == GITHUB_SHA) before workspace steps run.
+      - name: Start background checkout
+        id: checkout-bg
+        shell: bash
+        env:
+          ZAN_BG_EVENT: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          bg="$RUNNER_TEMP/checkout-bg.sh"
+          log="$RUNNER_TEMP/checkout.log"
+          rc_file="$RUNNER_TEMP/checkout.rc"
+          rc_tmp="$RUNNER_TEMP/checkout.rc.tmp"
+          pid_file="$RUNNER_TEMP/checkout.pid"
+          rm -f -- "$rc_file" "$rc_tmp" "$log" "$pid_file"
+          cat > "$bg" <<'EOF'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          export GIT_TERMINAL_PROMPT=0
+          export GCM_INTERACTIVE=never
+          t="$RUNNER_TEMP"
+          ws="$GITHUB_WORKSPACE"
+          sha="$(printf '%s' "$GITHUB_SHA" | tr 'A-F' 'a-f')"
+          ref="${GITHUB_REF:-}"
+          event="${ZAN_BG_EVENT:-}"
+          url="https://github.com/${GITHUB_REPOSITORY}.git"
+          rc_tmp="$t/checkout.rc.tmp"
+          rc_file="$t/checkout.rc"
+          rc=1
+          now_ms() { perl -MTime::HiRes=time -e 'printf "%d\n", time()*1000' 2>/dev/null || echo $(( $(date +%s) * 1000 )); }
+          t0="$(now_ms)"
+          write_rc() {
+            printf '%s' "$rc" > "$rc_tmp"
+            mv -f "$rc_tmp" "$rc_file"
+          }
+          trap write_rc EXIT
+          if [[ ! "$sha" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "checkout-bg FAILED: invalid GITHUB_SHA: $sha"
+            exit 1
+          fi
+          git init -q "$ws"
+          git -C "$ws" config --local gc.auto 0
+          if git -C "$ws" remote | grep -qx origin; then
+            git -C "$ws" remote set-url origin "$url"
+          else
+            git -C "$ws" remote add origin "$url"
+          fi
+          t_fetch="$(now_ms)"
+          targets=()
+          # On pull_request and merge_group, GITHUB_SHA is usually a synthetic merge commit; fetch $ref first.
+          case "$event" in
+            pull_request|merge_group)
+              [ -z "$ref" ] || targets+=("+${ref}:refs/remotes/origin/ci-head")
+              targets+=("$sha")
+              ;;
+            *)
+              targets+=("$sha")
+              [ -z "$ref" ] || targets+=("+${ref}:refs/remotes/origin/ci-head")
+              ;;
+          esac
+          fetched=""
+          last_err=""
+          for attempt in 1 2 3; do
+            for tgt in "${targets[@]}"; do
+              if git -c protocol.version=2 -C "$ws" fetch --no-tags --prune --no-recurse-submodules --depth=1 origin "$tgt"; then
+                cand="$(git -C "$ws" rev-parse FETCH_HEAD | tr 'A-F' 'a-f')"
+                if [ "$cand" = "$sha" ]; then
+                  fetched="$cand"
+                  break
+                fi
+                last_err="FETCH_HEAD $cand != GITHUB_SHA $sha ($tgt)"
+              else
+                last_err="git fetch $tgt failed ($?)"
+              fi
+            done
+            if [ "$fetched" = "$sha" ]; then
+              break
+            fi
+            if [ "$attempt" -lt 3 ]; then
+              echo "checkout-bg retry ${attempt}/3 after: $last_err"
+              sleep 2
+            fi
+          done
+          if [ "$fetched" != "$sha" ]; then
+            echo "checkout-bg FAILED after 3 attempts: $last_err"
+            exit 1
+          fi
+          t_co="$(now_ms)"
+          git -C "$ws" checkout --detach --force "$sha"
+          head="$(git -C "$ws" rev-parse HEAD | tr 'A-F' 'a-f')"
+          if [ "$head" != "$sha" ]; then
+            echo "checkout-bg FAILED: HEAD $head != GITHUB_SHA $sha"
+            exit 1
+          fi
+          t_end="$(now_ms)"
+          echo "checkout-bg ok: head=$head init=$((t_fetch - t0))ms fetch=$((t_co - t_fetch))ms co=$((t_end - t_co))ms total=$((t_end - t0))ms"
+          rc=0
+          EOF
+          chmod +x "$bg"
+          nohup env RUNNER_TRACKING_ID= bash "$bg" </dev/null >"$log" 2>&1 &
+          pid=$!
+          disown "$pid" 2>/dev/null || true
+          printf '%s' "$pid" > "$pid_file"
+          echo "checkout started in the background (PID $pid)"
+
+      # These two caches unpack strictly under $RUNNER_TEMP using digests precomputed by changes.
+      - name: Restore macOS test reach snapshots
+        id: reach
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/zan-reach
+          key: zan-macos-reach-v1-${{ env.MACOS_TC_ID }}-${{ needs.changes.outputs.pion_rev }}-${{ needs.changes.outputs.invar_rev }}-${{ needs.changes.outputs.reach_hash }}-${{ github.sha }}
+          restore-keys: |
+            zan-macos-reach-v1-${{ env.MACOS_TC_ID }}-${{ needs.changes.outputs.pion_rev }}-${{ needs.changes.outputs.invar_rev }}-${{ needs.changes.outputs.reach_hash }}-
+
+      # Compiled binaries for the auto-discovered macOS arc_import_*_test.cc and Darwin *_test.py harnesses, content-addressed by
+      # cpp_host_harness.py (every binary still runs; a build is reused only when all its inputs are unchanged).
+      - name: Restore macOS C++ test CAS
+        id: cpp-cas
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/zan-cpp-cas
+          key: zan-macos-cpp-cas-v1-${{ env.MACOS_TC_ID }}-${{ needs.changes.outputs.cpp_cas_hash }}
+          restore-keys: |
+            zan-macos-cpp-cas-v1-${{ env.MACOS_TC_ID }}-
+
+      - name: Join background checkout
+        id: checkout-join
+        shell: bash
+        run: |
+          set -euo pipefail
+          t="$RUNNER_TEMP"
+          rc_file="$t/checkout.rc"
+          rc_tmp="$t/checkout.rc.tmp"
+          pid_file="$t/checkout.pid"
+          log="$t/checkout.log"
+          bg="$t/checkout-bg.sh"
+          pid="$(cat "$pid_file" 2>/dev/null || echo "")"
+          waited=0
+          t0="$(perl -MTime::HiRes=time -e 'printf "%d\n", time()*1000' 2>/dev/null || echo $(( $(date +%s) * 1000 )))"
+          while [ ! -f "$rc_file" ]; do
+            if [ "$waited" -ge 1200 ]; then
+              [ -z "$pid" ] || kill -TERM "$pid" 2>/dev/null || true
+              sleep 1
+              [ -z "$pid" ] || kill -KILL "$pid" 2>/dev/null || true
+              [ ! -f "$log" ] || cat "$log"
+              echo "::error title=background checkout::timed out after 120s"
+              exit 1
+            fi
+            if [ -n "$pid" ] && ! kill -0 "$pid" 2>/dev/null; then
+              sleep 0.1
+              if [ ! -f "$rc_file" ]; then
+                [ ! -f "$log" ] || cat "$log"
+                echo "::error title=background checkout::exited without writing checkout.rc"
+                exit 1
+              fi
+              break
+            fi
+            sleep 0.1
+            waited=$((waited + 1))
+          done
+          t1="$(perl -MTime::HiRes=time -e 'printf "%d\n", time()*1000' 2>/dev/null || echo $(( $(date +%s) * 1000 )))"
+          [ ! -f "$log" ] || cat "$log"
+          rc="$(cat "$rc_file" | tr -d '[:space:]')"
+          rm -f -- "$rc_file" "$rc_tmp" "$pid_file" "$log" "$bg"
+          if [ "$rc" != "0" ]; then
+            echo "::error title=background checkout::failed with exit code ${rc:-missing}"
+            exit 1
+          fi
+          want="$(printf '%s' "$GITHUB_SHA" | tr 'A-F' 'a-f')"
+          head="$(git -C "$GITHUB_WORKSPACE" rev-parse HEAD | tr 'A-F' 'a-f')"
+          if [ "$head" != "$want" ]; then
+            echo "::error title=background checkout::HEAD $head != GITHUB_SHA $want"
+            exit 1
+          fi
+          echo "Join background checkout ok in $((t1 - t0))ms (head=$head)"
 
       - name: Load pinned Pion & Invar revisions
         id: deps
@@ -1439,9 +1642,6 @@ jobs:
             git -C ui/deps/invar clean -fdq
           fi
           bash ui/scripts/fetch-deps.sh
-          CLANG_ID="$(clang --version | head -n 1 | tr -cs 'A-Za-z0-9._-' '-' | sed 's/-$//')"
-          SDK_ID="$(xcrun --show-sdk-version 2>/dev/null || echo unknown)"
-          echo "MACOS_TC_ID=${CLANG_ID}-sdk${SDK_ID}" >> "$GITHUB_ENV"
 
       - name: Save Central Icons archives (main only)
         id: central-icons-save
@@ -1461,16 +1661,8 @@ jobs:
             ui/deps/pion
           key: ${{ steps.native-deps.outputs.cache-primary-key }}
 
-      - name: Restore macOS test reach snapshots
-        id: reach
-        uses: actions/cache/restore@v4
-        with:
-          path: ${{ runner.temp }}/zan-reach
-          key: zan-macos-reach-v1-${{ env.MACOS_TC_ID }}-${{ steps.deps.outputs.pion_rev }}-${{ steps.deps.outputs.invar_rev }}-${{ hashFiles('ui/deps.env', 'ui/packages/shell_ui/pion.lock', 'ui/packages/zan_shell/pion.lock') }}-${{ github.sha }}
-          restore-keys: |
-            zan-macos-reach-v1-${{ env.MACOS_TC_ID }}-${{ steps.deps.outputs.pion_rev }}-${{ steps.deps.outputs.invar_rev }}-${{ hashFiles('ui/deps.env', 'ui/packages/shell_ui/pion.lock', 'ui/packages/zan_shell/pion.lock') }}-
-
       # Merge groups restore only; main runs save (keeps PR runs from writing per-PR CAS snapshots).
+      # Kept after Join checkout with the exact hashFiles key shared with release.yml (native_ci_test.py).
       - name: Restore macOS Pion CAS
         id: pion-cas
         uses: actions/cache/restore@v4
@@ -1480,17 +1672,6 @@ jobs:
           restore-keys: |
             zan-macos-ui-pion-cas-v2-${{ env.MACOS_TC_ID }}-${{ steps.deps.outputs.pion_rev }}-${{ steps.deps.outputs.invar_rev }}-
             zan-macos-ui-pion-cas-v2-${{ env.MACOS_TC_ID }}-${{ steps.deps.outputs.pion_rev }}-
-
-      # Compiled binaries for the auto-discovered macOS arc_import_*_test.cc and Darwin *_test.py harnesses, content-addressed by
-      # cpp_host_harness.py (every binary still runs; a build is reused only when all its inputs are unchanged).
-      - name: Restore macOS C++ test CAS
-        id: cpp-cas
-        uses: actions/cache/restore@v4
-        with:
-          path: ${{ runner.temp }}/zan-cpp-cas
-          key: zan-macos-cpp-cas-v1-${{ env.MACOS_TC_ID }}-${{ hashFiles('ui/scripts/**', 'engine/**', 'ui/packages/**', 'ui/deps.env') }}
-          restore-keys: |
-            zan-macos-cpp-cas-v1-${{ env.MACOS_TC_ID }}-
 
       # Cache the compiled update window by exact toolchain, dependency pins, installer/ui sources, and icon pack inputs
       # (no restore-keys so a stale binary can never be reused).
@@ -1597,7 +1778,7 @@ jobs:
 
       - name: Save macOS test reach snapshots after both suites pass
         id: reach-save
-        if: github.ref == 'refs/heads/main' && steps.reach.outputs.cache-hit != 'true' && github.event_name == 'push'
+        if: github.ref == 'refs/heads/main' && steps.reach.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
           path: ${{ runner.temp }}/zan-reach
@@ -1798,10 +1979,26 @@ jobs:
         shell: pwsh
         run: |
           "JOB_START_EPOCH=$([DateTimeOffset]::UtcNow.ToUnixTimeSeconds())" >> $env:GITHUB_ENV
+          # pwsh equivalent of PION_CAS_SINCE=$(date +%s) (avoids cold bash start before Restore Windows Pion CAS).
+          "PION_CAS_SINCE=$([DateTimeOffset]::UtcNow.ToUnixTimeSeconds())" >> $env:GITHUB_ENV
           git config --global core.autocrlf false
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           git config --global core.eol lf
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          # Compute WIN_TC_ID before Defender fallback so even a 12s timeout exit leaves it exported.
+          $clangLine = (& 'C:\Program Files\LLVM\bin\clang.exe' --version | Select-Object -First 1)
+          if ($LASTEXITCODE -ne 0 -or -not $clangLine) { throw "clang.exe --version failed ($LASTEXITCODE)" }
+          $clangId = ([regex]::Replace("$clangLine`n", '[^A-Za-z0-9._-]+', '-')) -replace '-$', ''
+          function Get-LatestVerDir([string]$dir) {
+            if (-not (Test-Path $dir)) { return '' }
+            Get-ChildItem -Directory -LiteralPath $dir -ErrorAction SilentlyContinue |
+              Where-Object { $_.Name -match '^[0-9][0-9.]*$' } |
+              Sort-Object { ($_.Name.Split('.') | ForEach-Object { $_.PadLeft(10, '0') }) -join '.' } |
+              Select-Object -Last 1 -ExpandProperty Name
+          }
+          $msvcId = Get-LatestVerDir 'C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Tools\MSVC'
+          $sdkId = Get-LatestVerDir 'C:\Program Files (x86)\Windows Kits\10\Include'
+          "WIN_TC_ID=$clangId-msvc$(if ($msvcId) { $msvcId } else { 'unknown' })-sdk$(if ($sdkId) { $sdkId } else { 'unknown' })" >> $env:GITHUB_ENV
           $sw = [Diagnostics.Stopwatch]::StartNew()
           # Registered before checkout and cache restore create them, so no existence check.
           $paths = [string[]]@(@($env:GITHUB_WORKSPACE, $env:RUNNER_TEMP, $env:RUNNER_TOOL_CACHE, (Join-Path $env:USERPROFILE ".cache"), $env:LOCALAPPDATA,
@@ -1864,7 +2061,175 @@ jobs:
             Write-Host "Defender rtp=$rtp; $ex; configured in $($sw.ElapsedMilliseconds) ms (set=$setVia status=$statVia)"
           }
 
-      - uses: actions/checkout@v4
+      # AFK-surf/zan is public: replaces actions/checkout@v4 so $RUNNER_TEMP cache restores overlap
+      # fetch/checkout. Joined fail-closed (exit code + HEAD == GITHUB_SHA) before workspace steps run.
+      - name: Start background checkout
+        id: checkout-bg
+        shell: pwsh
+        env:
+          ZAN_BG_EVENT: ${{ github.event_name }}
+        run: |
+          $t = $env:RUNNER_TEMP
+          $ps1 = Join-Path $t 'checkout-bg.ps1'
+          $code = @'
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $false
+          $env:GIT_TERMINAL_PROMPT = '0'
+          $env:GCM_INTERACTIVE = 'never'
+          $t = $env:RUNNER_TEMP
+          $ws = $env:GITHUB_WORKSPACE
+          $sha = ($env:GITHUB_SHA).Trim().ToLowerInvariant()
+          $ref = ($env:GITHUB_REF).Trim()
+          $eventName = "$($env:ZAN_BG_EVENT)".Trim()
+          $url = "https://github.com/$($env:GITHUB_REPOSITORY).git"
+          $git = 'C:\Program Files\Git\bin\git.exe'
+          if (-not (Test-Path $git)) { $git = (Get-Command git.exe -ErrorAction Stop).Source }
+          $rc = 0
+          $sw = [Diagnostics.Stopwatch]::StartNew()
+          try {
+            if ($sha -notmatch '^[0-9a-f]{40}$') { throw "invalid GITHUB_SHA: $sha" }
+            & $git init -q $ws
+            if ($LASTEXITCODE -ne 0) { throw "git init failed ($LASTEXITCODE)" }
+            & $git -C $ws config --local gc.auto 0
+            $remotes = @(& $git -C $ws remote)
+            if ($remotes -contains 'origin') {
+              & $git -C $ws remote set-url origin $url
+            } else {
+              & $git -C $ws remote add origin $url
+            }
+            if ($LASTEXITCODE -ne 0) { throw "git remote failed ($LASTEXITCODE)" }
+            $tFetch = $sw.ElapsedMilliseconds
+            $targets = @()
+            # On pull_request and merge_group, GITHUB_SHA is usually a synthetic merge commit; fetch $ref first.
+            if ($eventName -eq 'pull_request' -or $eventName -eq 'merge_group') {
+              if ($ref) { $targets += "+${ref}:refs/remotes/origin/ci-head" }
+              $targets += $sha
+            } else {
+              $targets += $sha
+              if ($ref) { $targets += "+${ref}:refs/remotes/origin/ci-head" }
+            }
+            $fetched = ''
+            $lastErr = ''
+            for ($attempt = 1; $attempt -le 3; $attempt++) {
+              foreach ($tgt in $targets) {
+                & $git -c protocol.version=2 -C $ws fetch --no-tags --prune --no-recurse-submodules --depth=1 origin $tgt
+                if ($LASTEXITCODE -eq 0) {
+                  $cand = (& $git -C $ws rev-parse FETCH_HEAD).Trim().ToLowerInvariant()
+                  if ($LASTEXITCODE -eq 0 -and $cand -eq $sha) {
+                    $fetched = $cand
+                    break
+                  }
+                  $lastErr = "FETCH_HEAD $cand != GITHUB_SHA $sha ($tgt)"
+                } else {
+                  $lastErr = "git fetch $tgt failed ($LASTEXITCODE)"
+                }
+              }
+              if ($fetched -eq $sha) { break }
+              if ($attempt -lt 3) {
+                Write-Output "checkout-bg retry $attempt/3 after: $lastErr"
+                Start-Sleep -Seconds 2
+              }
+            }
+            if ($fetched -ne $sha) { throw "git fetch failed after 3 attempts: $lastErr" }
+            $tCo = $sw.ElapsedMilliseconds
+            & $git -C $ws checkout --detach --force $sha
+            if ($LASTEXITCODE -ne 0) { throw "git checkout failed ($LASTEXITCODE)" }
+            $head = (& $git -C $ws rev-parse HEAD).Trim().ToLowerInvariant()
+            if ($head -ne $sha) { throw "HEAD $head != GITHUB_SHA $sha" }
+            Write-Output "checkout-bg ok: head=$head init=$($tFetch)ms fetch=$($tCo - $tFetch)ms co=$($sw.ElapsedMilliseconds - $tCo)ms total=$($sw.ElapsedMilliseconds)ms"
+          } catch {
+            Write-Output "checkout-bg FAILED after $($sw.ElapsedMilliseconds)ms: $($_.Exception.Message)"
+            $rc = 1
+          } finally {
+            $rcTmp = Join-Path $t 'checkout.rc.tmp'
+            [IO.File]::WriteAllText($rcTmp, "$rc")
+            [IO.File]::Move($rcTmp, (Join-Path $t 'checkout.rc'), $true)
+          }
+          '@
+          [IO.File]::WriteAllText($ps1, ($code -replace "`r", '') + "`n")
+          $pwsh = (Get-Command pwsh.exe -ErrorAction Stop).Source
+          $log = Join-Path $t 'checkout.log'
+          Remove-Item -Force -ErrorAction SilentlyContinue (Join-Path $t 'checkout.rc'), (Join-Path $t 'checkout.rc.tmp'), (Join-Path $t 'checkout.pid'), $log
+          $env:RUNNER_TRACKING_ID = ''
+          # Launch via cmd.exe /d /c redirection: PowerShell's -RedirectStandardOutput holds inherited
+          # runner pipes and can hit the 5s step-exit kill.
+          $p = Start-Process -FilePath $env:ComSpec -WindowStyle Hidden -PassThru `
+            -ArgumentList '/d', '/c', "`"`"$pwsh`" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File `"$ps1`" > `"$log`" 2>&1`""
+          "$($p.Id)" | Set-Content -NoNewline -Encoding ascii (Join-Path $t 'checkout.pid')
+          "checkout started in the background (Windows PID $($p.Id))"
+
+      # All three caches unpack strictly under $RUNNER_TEMP using digests precomputed by changes.
+      - name: Restore Windows test reach snapshots
+        id: reach
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}\zan-reach
+          key: zan-win-reach-v1-${{ env.WIN_TC_ID }}-${{ needs.changes.outputs.pion_rev }}-${{ needs.changes.outputs.invar_rev }}-${{ needs.changes.outputs.reach_hash }}-${{ github.sha }}
+          restore-keys: |
+            zan-win-reach-v1-${{ env.WIN_TC_ID }}-${{ needs.changes.outputs.pion_rev }}-${{ needs.changes.outputs.invar_rev }}-${{ needs.changes.outputs.reach_hash }}-
+
+      # Merge groups restore only; main runs save (PR-scoped ~100 MB CAS writes were 70% of the 10 GB quota).
+      - name: Restore Windows Pion CAS
+        id: pion-cas
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}\pion-cas
+          key: zan-win-ui-pion-cas-v2-${{ env.WIN_TC_ID }}-${{ needs.changes.outputs.pion_rev }}-${{ needs.changes.outputs.invar_rev }}-${{ needs.changes.outputs.win_pion_cas_hash }}
+          restore-keys: |
+            zan-win-ui-pion-cas-v2-${{ env.WIN_TC_ID }}-${{ needs.changes.outputs.pion_rev }}-${{ needs.changes.outputs.invar_rev }}-
+            zan-win-ui-pion-cas-v2-${{ env.WIN_TC_ID }}-${{ needs.changes.outputs.pion_rev }}-
+            zan-win-pion-cas-v2-${{ env.WIN_TC_ID }}-${{ needs.changes.outputs.pion_rev }}-
+
+      # The ui/scripts host tests' compiled binaries, content-addressed by cpp_host_harness.py (every binary still
+      # runs; a build is reused only when all it read is unchanged). Merge groups restore only; main saves what its
+      # run used (ZAN_CPP_CAS_PRUNE_UNUSED drops the rest) when these inputs changed.
+      - name: Restore Windows C++ test CAS
+        id: cpp-cas
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}\zan-cpp-cas
+          key: zan-win-cpp-cas-v1-${{ env.WIN_TC_ID }}-${{ needs.changes.outputs.cpp_cas_hash }}
+          restore-keys: |
+            zan-win-cpp-cas-v1-${{ env.WIN_TC_ID }}-
+
+      - name: Join background checkout
+        id: checkout-join
+        shell: pwsh
+        run: |
+          $t = $env:RUNNER_TEMP
+          $rcFile = Join-Path $t 'checkout.rc'
+          $rcTmp = Join-Path $t 'checkout.rc.tmp'
+          $pidFile = Join-Path $t 'checkout.pid'
+          $log = Join-Path $t 'checkout.log'
+          $ps1 = Join-Path $t 'checkout-bg.ps1'
+          $sw = [Diagnostics.Stopwatch]::StartNew()
+          $procId = if (Test-Path $pidFile) { [int](Get-Content -Raw $pidFile).Trim() } else { 0 }
+          while (-not (Test-Path $rcFile)) {
+            if ($sw.Elapsed.TotalSeconds -ge 120) {
+              if ($procId -gt 0) { Stop-Process -Id $procId -Force -ErrorAction SilentlyContinue }
+              if (Test-Path $log) { Get-Content $log }
+              throw "background checkout timed out after 120s"
+            }
+            if ($procId -gt 0 -and -not (Get-Process -Id $procId -ErrorAction SilentlyContinue)) {
+              Start-Sleep -Milliseconds 100
+              if (-not (Test-Path $rcFile)) {
+                if (Test-Path $log) { Get-Content $log }
+                throw "background checkout exited without writing checkout.rc"
+              }
+              break
+            }
+            Start-Sleep -Milliseconds 100
+          }
+          if (Test-Path $log) { Get-Content $log }
+          $rc = (Get-Content -Raw $rcFile).Trim()
+          Remove-Item -Force -ErrorAction SilentlyContinue $rcFile, $rcTmp, $pidFile, $log, $ps1
+          if ($rc -ne '0') { throw "background checkout failed with exit code $rc" }
+          $git = 'C:\Program Files\Git\bin\git.exe'
+          if (-not (Test-Path $git)) { $git = (Get-Command git.exe -ErrorAction Stop).Source }
+          $want = ($env:GITHUB_SHA).Trim().ToLowerInvariant()
+          $head = (& $git -C $env:GITHUB_WORKSPACE rev-parse HEAD).Trim().ToLowerInvariant()
+          if ($LASTEXITCODE -ne 0 -or $head -ne $want) { throw "HEAD $head != GITHUB_SHA $want" }
+          "Join background checkout ok in $($sw.ElapsedMilliseconds)ms (head=$head)"
 
       - name: Load pinned Pion & Invar revisions
         id: deps
@@ -1874,7 +2239,6 @@ jobs:
           source ui/deps.env
           echo "pion_rev=${PION_REV}" >> "$GITHUB_OUTPUT"
           echo "invar_rev=${INVAR_REV}" >> "$GITHUB_OUTPUT"
-          echo "PION_CAS_SINCE=$(date +%s)" >> "$GITHUB_ENV"
 
       - name: Setup Windows pionc toolchain
         uses: ./.github/actions/setup-win-pion
@@ -1918,18 +2282,12 @@ jobs:
           path: ui/deps/icon_pack_src
           key: ${{ steps.central-icons.outputs.cache-primary-key }}
 
-      - name: Fetch WebView2 and identify the Windows toolchain
+      - name: Fetch WebView2
         shell: bash
         run: |
           set -euo pipefail
           . .github/scripts/ensure-win-unzip.sh
           (cd ui/deps/invar && sh packages/host/tools/fetch-webview2.sh)
-          # Stable Windows toolchain ABI id (clang + MSVC + Windows SDK) instead of the runner ImageVersion,
-          # which rotates weekly and forced cold CAS writes on every image roll.
-          CLANG_ID="$("/c/Program Files/LLVM/bin/clang.exe" --version | head -n 1 | tr -cs 'A-Za-z0-9._-' '-' | sed 's/-$//')"
-          MSVC_ID="$(ls "/c/Program Files/Microsoft Visual Studio/2022/Enterprise/VC/Tools/MSVC" 2>/dev/null | grep -E '^[0-9][0-9.]*$' | sort -V | tail -n 1 || true)"
-          WINSDK_ID="$(ls "/c/Program Files (x86)/Windows Kits/10/Include" 2>/dev/null | grep -E '^[0-9][0-9.]*$' | sort -V | tail -n 1 || true)"
-          echo "WIN_TC_ID=${CLANG_ID}-msvc${MSVC_ID:-unknown}-sdk${WINSDK_ID:-unknown}" >> "$GITHUB_ENV"
 
       - name: Save pinned Invar and Pion std (main only)
         id: native-deps-save
@@ -1940,39 +2298,6 @@ jobs:
             ui/deps/invar
             ui/deps/pion
           key: ${{ steps.native-deps.outputs.cache-primary-key }}
-
-      - name: Restore Windows test reach snapshots
-        id: reach
-        uses: actions/cache/restore@v4
-        with:
-          path: ${{ runner.temp }}\zan-reach
-          key: zan-win-reach-v1-${{ env.WIN_TC_ID }}-${{ steps.deps.outputs.pion_rev }}-${{ steps.deps.outputs.invar_rev }}-${{ hashFiles('ui/deps.env', 'ui/packages/shell_ui/pion.lock', 'ui/packages/zan_shell/pion.lock') }}-${{ github.sha }}
-          restore-keys: |
-            zan-win-reach-v1-${{ env.WIN_TC_ID }}-${{ steps.deps.outputs.pion_rev }}-${{ steps.deps.outputs.invar_rev }}-${{ hashFiles('ui/deps.env', 'ui/packages/shell_ui/pion.lock', 'ui/packages/zan_shell/pion.lock') }}-
-
-      # Merge groups restore only; main runs save (PR-scoped ~100 MB CAS writes were 70% of the 10 GB quota).
-      - name: Restore Windows Pion CAS
-        id: pion-cas
-        uses: actions/cache/restore@v4
-        with:
-          path: ${{ runner.temp }}\pion-cas
-          key: zan-win-ui-pion-cas-v2-${{ env.WIN_TC_ID }}-${{ steps.deps.outputs.pion_rev }}-${{ steps.deps.outputs.invar_rev }}-${{ hashFiles('ui/packages/**', 'updater/pion/**', 'ui/scripts/deps-icons.sh', 'ui/scripts/gen_icon_pack.py', 'ui/scripts/icon_map.txt', 'ui/scripts/icon_pack_empty/**') }}
-          restore-keys: |
-            zan-win-ui-pion-cas-v2-${{ env.WIN_TC_ID }}-${{ steps.deps.outputs.pion_rev }}-${{ steps.deps.outputs.invar_rev }}-
-            zan-win-ui-pion-cas-v2-${{ env.WIN_TC_ID }}-${{ steps.deps.outputs.pion_rev }}-
-            zan-win-pion-cas-v2-${{ env.WIN_TC_ID }}-${{ steps.deps.outputs.pion_rev }}-
-
-      # The ui/scripts host tests' compiled binaries, content-addressed by cpp_host_harness.py (every binary still
-      # runs; a build is reused only when all it read is unchanged). Merge groups restore only; main saves what its
-      # run used (ZAN_CPP_CAS_PRUNE_UNUSED drops the rest) when these inputs changed.
-      - name: Restore Windows C++ test CAS
-        id: cpp-cas
-        uses: actions/cache/restore@v4
-        with:
-          path: ${{ runner.temp }}\zan-cpp-cas
-          key: zan-win-cpp-cas-v1-${{ env.WIN_TC_ID }}-${{ hashFiles('ui/scripts/**', 'engine/**', 'ui/packages/**', 'ui/deps.env') }}
-          restore-keys: |
-            zan-win-cpp-cas-v1-${{ env.WIN_TC_ID }}-
 
       - name: Test, build zan_invar_shell.dll, and run real Win32 child-HWND embed smoke
         env:
@@ -2070,7 +2395,7 @@ jobs:
 
       - name: Save Windows test reach snapshots
         id: reach-save
-        if: github.ref == 'refs/heads/main' && steps.reach.outputs.cache-hit != 'true' && github.event_name == 'push'
+        if: github.ref == 'refs/heads/main' && steps.reach.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
           path: ${{ runner.temp }}\zan-reach
