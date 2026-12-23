@@ -3,6 +3,7 @@ from contextlib import contextmanager
 import json
 from pathlib import Path
 import shutil
+import subprocess
 import sys
 import tempfile
 
@@ -29,6 +30,23 @@ def packaged(exe):
     return remote
 
 
+def copy_app(src, dst):
+    # APFS clonefile (cp -cR) avoids byte-copying the full Chromium.app across all 5 macOS suites
+    # while keeping each suite's bundle isolated; fall back cleanly on cross-volume or non-APFS copies.
+    if sys.platform == "darwin":
+        try:
+            res = subprocess.run(["cp", "-cR", str(src), str(dst)], capture_output=True)
+        except OSError:
+            res = None
+        if res is not None and res.returncode == 0:
+            return
+        if dst.is_symlink() or dst.is_file():
+            dst.unlink()
+        elif dst.exists():
+            shutil.rmtree(dst)
+    shutil.copytree(src, dst, symlinks=True)
+
+
 @contextmanager
 def candidate(exe, lib):
     if sys.platform != "darwin" or lib is None:
@@ -45,7 +63,7 @@ def candidate(exe, lib):
         raise RuntimeError("Expected a macOS browser bundle")
     with tempfile.TemporaryDirectory(prefix="zan-engine-") as tmp:
         copy = Path(tmp) / app.name
-        shutil.copytree(app, copy, symlinks=True)
+        copy_app(app, copy)
         frameworks = copy / "Contents/Frameworks"
         for src in (lib, lib.with_name(GPU)):
             dst = frameworks / src.name

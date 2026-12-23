@@ -136,6 +136,8 @@ jobs:
           PLATFORM: ${{ inputs.platform }}
           ART_ID: ${{ inputs.artifact_id }}
           DIGEST: ${{ inputs.digest }}
+          TRACE_ID: ${{ inputs.version == '' && inputs.trace_id || '' }}
+          TRACE_DIGEST: ${{ inputs.trace_digest }}
         run: |
           if [[ "$RUNNER_OS" == Windows ]]; then
             ZAN_GIT_BASH="$(cygpath -w "${BASH%.[eE][xX][eE]}.exe")"
@@ -144,7 +146,36 @@ jobs:
               printf 'ZAN_GIT_BASH=%s\n' "$ZAN_GIT_BASH" >> "$GITHUB_OUTPUT"
             fi
           fi
-          python .github/scripts/browser_desktops.py download "$PLATFORM" "$ART_ID" "$DIGEST"
+          if [[ -n "$ZAN_VERSION" ]]; then
+            python .github/scripts/browser_desktops.py download "$PLATFORM" "$ART_ID" "$DIGEST"
+          else
+            set -euo pipefail
+            mkdir -p ui/out ui/out/trace "$RUNNER_TEMP/zan-prep-logs"
+            log_dir="$RUNNER_TEMP/zan-prep-logs"
+            names=(artifact pip sync)
+            pids=()
+            python .github/scripts/browser_desktops.py download "$PLATFORM" "$ART_ID" "$DIGEST" >"$log_dir/artifact.log" 2>&1 & pids+=("$!")
+            python -m pip install --disable-pip-version-check --no-compile --no-warn-script-location -r ui/scripts/real_browser/requirements.txt >"$log_dir/pip.log" 2>&1 & pids+=("$!")
+            node engine/scripts/sync-engine.mjs --platform "$PLATFORM" --no-delta >"$log_dir/sync.log" 2>&1 & pids+=("$!")
+            if [[ -n "$TRACE_ID" ]]; then
+              names+=(trace)
+              (
+                python .github/scripts/browser_desktops.py trace "$PLATFORM" "$TRACE_ID" "$TRACE_DIGEST" &&
+                  printf '%s sha256:%s\n' "$TRACE_ID" "$TRACE_DIGEST" > "$RUNNER_TEMP/zan-verified-trace"
+              ) >"$log_dir/trace.log" 2>&1 & pids+=("$!")
+            fi
+            status=0
+            for i in "${!pids[@]}"; do
+              rc=0
+              wait "${pids[$i]}" || rc=$?
+              echo "::group::prefetch ${names[$i]} (exit ${rc})"
+              cat "$log_dir/${names[$i]}.log" || true
+              echo "::endgroup::"
+              if (( rc != 0 && status == 0 )); then status="$rc"; fi
+            done
+            if (( status != 0 )); then exit "$status"; fi
+            echo "ZAN_PREFETCHED=1" >> "$GITHUB_ENV"
+          fi
 
       - name: Unpack candidate app
         if: inputs.version != '' && runner.os == 'macOS'
@@ -225,7 +256,18 @@ jobs:
           ZAN_GIT_BASH: ${{ steps.verify_artifact.outputs.ZAN_GIT_BASH }}
           TRACE_ID: ${{ inputs.trace_id }}
           TRACE_DIGEST: ${{ inputs.trace_digest }}
-        run: python .github/scripts/browser_desktops.py trace "$PLATFORM" "$TRACE_ID" "$TRACE_DIGEST"
+        run: |
+          set -euo pipefail
+          expected="${TRACE_ID} sha256:${TRACE_DIGEST}"
+          receipt="$RUNNER_TEMP/zan-verified-trace"
+          if [[ -f "$receipt" ]] && [[ "$(cat "$receipt")" == "$expected" ]]; then
+            python .github/scripts/browser_desktops.py verify-trace "$PLATFORM"
+          elif [[ "${ZAN_PREFETCHED:-}" == "1" ]]; then
+            echo "ERROR: trace artifact was not prefetched and verified for ${expected}" >&2
+            exit 1
+          else
+            python .github/scripts/browser_desktops.py trace "$PLATFORM" "$TRACE_ID" "$TRACE_DIGEST"
+          fi
 
       - name: Run trace
         if: inputs.version == '' && inputs.trace_id != ''
@@ -371,6 +413,8 @@ jobs:
           PLATFORM: ${{ inputs.platform }}
           ART_ID: ${{ inputs.artifact_id }}
           DIGEST: ${{ inputs.digest }}
+          TRACE_ID: ${{ inputs.suites == 'all' && inputs.trace_id || '' }}
+          TRACE_DIGEST: ${{ inputs.trace_digest }}
         run: |
           if [[ "$RUNNER_OS" == Windows ]]; then
             ZAN_GIT_BASH="$(cygpath -w "${BASH%.[eE][xX][eE]}.exe")"
@@ -379,7 +423,32 @@ jobs:
               printf 'ZAN_GIT_BASH=%s\n' "$ZAN_GIT_BASH" >> "$GITHUB_OUTPUT"
             fi
           fi
-          python .github/scripts/browser_desktops.py download "$PLATFORM" "$ART_ID" "$DIGEST"
+          set -euo pipefail
+          mkdir -p ui/out ui/out/trace "$RUNNER_TEMP/zan-prep-logs"
+          log_dir="$RUNNER_TEMP/zan-prep-logs"
+          names=(artifact pip sync)
+          pids=()
+          python .github/scripts/browser_desktops.py download "$PLATFORM" "$ART_ID" "$DIGEST" >"$log_dir/artifact.log" 2>&1 & pids+=("$!")
+          python -m pip install --disable-pip-version-check --no-compile --no-warn-script-location -r ui/scripts/real_browser/requirements.txt >"$log_dir/pip.log" 2>&1 & pids+=("$!")
+          node engine/scripts/sync-engine.mjs --platform "$PLATFORM" --no-delta >"$log_dir/sync.log" 2>&1 & pids+=("$!")
+          if [[ -n "$TRACE_ID" ]]; then
+            names+=(trace)
+            (
+              python .github/scripts/browser_desktops.py trace "$PLATFORM" "$TRACE_ID" "$TRACE_DIGEST" &&
+                printf '%s sha256:%s\n' "$TRACE_ID" "$TRACE_DIGEST" > "$RUNNER_TEMP/zan-verified-trace"
+            ) >"$log_dir/trace.log" 2>&1 & pids+=("$!")
+          fi
+          status=0
+          for i in "${!pids[@]}"; do
+            rc=0
+            wait "${pids[$i]}" || rc=$?
+            echo "::group::prefetch ${names[$i]} (exit ${rc})"
+            cat "$log_dir/${names[$i]}.log" || true
+            echo "::endgroup::"
+            if (( rc != 0 && status == 0 )); then status="$rc"; fi
+          done
+          if (( status != 0 )); then exit "$status"; fi
+          echo "ZAN_PREFETCHED=1" >> "$GITHUB_ENV"
 
       - name: Prepare browser
         timeout-minutes: 3
@@ -458,7 +527,18 @@ jobs:
           ZAN_GIT_BASH: ${{ steps.verify_artifact.outputs.ZAN_GIT_BASH }}
           TRACE_ID: ${{ inputs.trace_id }}
           TRACE_DIGEST: ${{ inputs.trace_digest }}
-        run: python .github/scripts/browser_desktops.py trace "$PLATFORM" "$TRACE_ID" "$TRACE_DIGEST"
+        run: |
+          set -euo pipefail
+          expected="${TRACE_ID} sha256:${TRACE_DIGEST}"
+          receipt="$RUNNER_TEMP/zan-verified-trace"
+          if [[ -f "$receipt" ]] && [[ "$(cat "$receipt")" == "$expected" ]]; then
+            python .github/scripts/browser_desktops.py verify-trace "$PLATFORM"
+          elif [[ "${ZAN_PREFETCHED:-}" == "1" ]]; then
+            echo "ERROR: trace artifact was not prefetched and verified for ${expected}" >&2
+            exit 1
+          else
+            python .github/scripts/browser_desktops.py trace "$PLATFORM" "$TRACE_ID" "$TRACE_DIGEST"
+          fi
 
       - name: Run trace
         if: inputs.suites == 'all' && inputs.trace_id != ''

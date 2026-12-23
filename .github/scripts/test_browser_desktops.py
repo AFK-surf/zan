@@ -358,8 +358,11 @@ class DesktopTest(unittest.TestCase):
                            lambda d: d["steps"][index].update(conclusion="skipped")):
                 with self.assertRaises(ValueError):
                     check(action)
-        for action in (lambda d: d["steps"][-2].update(started_at=stamp(349)),
-                       lambda d: d["steps"][-2].update(completed_at=stamp(361)),
+        # Prefetched trace download overlapping earlier steps is allowed, as long as layout finishes
+        # and trace verification finishes before Run trace starts.
+        check(lambda d: d["steps"][-2].update(started_at=stamp(10), completed_at=stamp(20)))
+        for action in (lambda d: d["steps"][-2].update(completed_at=stamp(361)),
+                       lambda d: d["steps"][-1].update(started_at=stamp(349)),
                        lambda d: d["steps"].insert(5, d["steps"].pop()),
                        lambda d: d["steps"][-2].update(name="Verify trace 31 sha256:" + "b"*64),
                        lambda d: d["steps"].append(step("Verify trace 33 sha256:" + "b"*64))):
@@ -422,7 +425,7 @@ class DesktopTest(unittest.TestCase):
     def test_windows_verify_step_exports_the_current_git_bash(self):
         desktop = (Path(__file__).resolve().parents[1] / "workflows/browser-desktops.yml").read_text()
         step = desktop.split("- name: Verify artifact ", 1)[1].split("\n      - name:", 1)[0]
-        setup, _ = step.split("python .github/scripts/browser_desktops.py download", 1)
+        setup, _ = step.split('\n          if [[ -n "$ZAN_VERSION" ]]; then', 1)
         script = setup.split("run: |\n", 1)[1]
         mock = r'''
             cygpath() {
@@ -778,6 +781,130 @@ class DesktopTest(unittest.TestCase):
                     capture_output=True, text=True,
                 )
                 self.assertNotEqual(bad_res.returncode, 0)
+
+    def test_ci_prefetch_receipt_and_action_fast_path(self):
+        workflows = Path(__file__).resolve().parents[1] / "workflows"
+        action = (Path(__file__).resolve().parents[1] / "actions/real-browser/action.yml").read_text()
+        self.assertNotIn("ensure-win-unzip.sh", action)
+        action_script = action.split("run: |\n", 1)[1]
+        with tempfile.TemporaryDirectory() as tmp:
+            env = Path(tmp, "env")
+            res = subprocess.run(
+                ["bash", "-ec",
+                 "python() { [[ \"$1\" == ui/scripts/real_browser/mac_candidate.py ]] || return 97; echo libzan_remote.dylib; }\n"
+                 "node() { return 98; }\n" + action_script],
+                env={"PATH": "/usr/bin:/bin", "RUNNER_OS": "macOS", "PLATFORM": "darwin-arm64",
+                     "VERSION": "", "ZAN_PREFETCHED": "1", "RUNNER_TEMP": tmp, "GITHUB_ENV": str(env)},
+                capture_output=True, text=True,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertEqual(env.read_text(), "CANDIDATE_FLAG=--ui\nCANDIDATE=ui/out/libzan_remote.dylib\n")
+
+        full = (workflows / "browser-desktops.yml").read_text()
+        desktop = full.split("\n  desktop:\n", 1)[1].split("\n  soak:\n", 1)[0]
+        soak = full.split("\n  soak:\n", 1)[1].split("\n  budget:\n", 1)[0]
+        for body in (desktop, soak):
+            self.assertIn('mkdir -p ui/out ui/out/trace "$RUNNER_TEMP/zan-prep-logs"', body)
+            self.assertIn('echo "ZAN_PREFETCHED=1" >> "$GITHUB_ENV"', body)
+            self.assertIn('printf \'%s sha256:%s\\n\' "$TRACE_ID" "$TRACE_DIGEST" > "$RUNNER_TEMP/zan-verified-trace"', body)
+        self.assertIn("TRACE_ID: ${{ inputs.version == '' && inputs.trace_id || '' }}", desktop)
+        self.assertIn("TRACE_ID: ${{ inputs.suites == 'all' && inputs.trace_id || '' }}", soak)
+
+        verify_step = desktop.split("- name: Verify trace ", 1)[1].split("\n      - name:", 1)[0]
+        verify_script = verify_step.split("run: |\n", 1)[1]
+        stub = 'python() { echo "$*" >> "$CALLS"; }\n'
+        with tempfile.TemporaryDirectory() as tmp:
+            calls = Path(tmp, "calls")
+            receipt = Path(tmp, "zan-verified-trace")
+            base_env = {"PATH": "/usr/bin:/bin", "RUNNER_TEMP": tmp, "PLATFORM": "win32-x64",
+                        "TRACE_ID": "32", "TRACE_DIGEST": "a" * 64, "CALLS": str(calls)}
+            receipt.write_text("32 sha256:" + "a" * 64 + "\n")
+            res = subprocess.run(["bash", "-ec", stub + verify_script],
+                                 env={**base_env, "ZAN_PREFETCHED": "1"}, capture_output=True, text=True)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertEqual(calls.read_text().strip(), ".github/scripts/browser_desktops.py verify-trace win32-x64")
+
+            calls.write_text("")
+            receipt.write_text("99 sha256:" + "b" * 64 + "\n")
+            res = subprocess.run(["bash", "-ec", stub + verify_script],
+                                 env={**base_env, "ZAN_PREFETCHED": "1"}, capture_output=True, text=True)
+            self.assertNotEqual(res.returncode, 0)
+            self.assertEqual(calls.read_text(), "")
+
+            receipt.unlink()
+            res = subprocess.run(["bash", "-ec", stub + verify_script],
+                                 env={**base_env, "ZAN_PREFETCHED": "1"}, capture_output=True, text=True)
+            self.assertNotEqual(res.returncode, 0)
+            self.assertEqual(calls.read_text(), "")
+
+            res = subprocess.run(["bash", "-ec", stub + verify_script], env=base_env, capture_output=True, text=True)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertEqual(calls.read_text().strip(),
+                             ".github/scripts/browser_desktops.py trace win32-x64 32 " + "a" * 64)
+
+    def test_verify_library_dir_checks_exact_set_and_marker(self):
+        mac = gates.mac_candidate
+        marker = b"ZAN_TEST_ACTION_TRACE_FILE"
+        with tempfile.TemporaryDirectory() as tmp:
+            win = Path(tmp, "win")
+            win.mkdir()
+            (win / "zan_invar_shell.dll").write_bytes(marker)
+            gates.verify_library_dir(win, "win32-x64", trace=True)
+            with self.assertRaisesRegex(ValueError, "marker"):
+                gates.verify_library_dir(win, "win32-x64", trace=False)
+            (win / "extra.dll").write_bytes(b"extra")
+            with self.assertRaisesRegex(ValueError, "Wrong CI library"):
+                gates.verify_library_dir(win, "win32-x64", trace=True)
+
+            mac_dir = Path(tmp, "mac")
+            mac_dir.mkdir()
+            with patch.object(mac, "libraries", return_value=(mac.REMOTE, mac.GPU)):
+                (mac_dir / mac.REMOTE).write_bytes(marker)
+                (mac_dir / mac.GPU).write_bytes(b"gpu")
+                gates.verify_library_dir(mac_dir, "darwin-arm64", trace=True)
+                (mac_dir / mac.GPU).write_bytes(marker)
+                with self.assertRaisesRegex(ValueError, "marker"):
+                    gates.verify_library_dir(mac_dir, "darwin-arm64", trace=True)
+
+    def test_mac_candidate_prefers_apfs_clone_and_falls_back(self):
+        mac = gates.mac_candidate
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp, "Chromium.app")
+            src.mkdir()
+            dst = Path(tmp, "copy.app")
+
+            with patch.object(mac.sys, "platform", "darwin"), \
+                    patch.object(mac.subprocess, "run", return_value=subprocess.CompletedProcess([], 0)) as run, \
+                    patch.object(mac.shutil, "copytree") as copytree:
+                mac.copy_app(src, dst)
+                run.assert_called_once_with(["cp", "-cR", str(src), str(dst)], capture_output=True)
+                copytree.assert_not_called()
+
+            def partial_fail(*_args, **_kwargs):
+                dst.mkdir()
+                (dst / "partial").write_text("x")
+                return subprocess.CompletedProcess([], 1)
+
+            with patch.object(mac.sys, "platform", "darwin"), \
+                    patch.object(mac.subprocess, "run", side_effect=partial_fail) as run, \
+                    patch.object(mac.shutil, "copytree") as copytree:
+                mac.copy_app(src, dst)
+                run.assert_called_once()
+                self.assertFalse(dst.exists())
+                copytree.assert_called_once_with(src, dst, symlinks=True)
+
+            with patch.object(mac.sys, "platform", "darwin"), \
+                    patch.object(mac.subprocess, "run", side_effect=OSError("missing cp")), \
+                    patch.object(mac.shutil, "copytree") as copytree:
+                mac.copy_app(src, dst)
+                copytree.assert_called_once_with(src, dst, symlinks=True)
+
+            with patch.object(mac.sys, "platform", "linux"), \
+                    patch.object(mac.subprocess, "run") as run, \
+                    patch.object(mac.shutil, "copytree") as copytree:
+                mac.copy_app(src, dst)
+                run.assert_not_called()
+                copytree.assert_called_once_with(src, dst, symlinks=True)
 
 
 if __name__ == "__main__":

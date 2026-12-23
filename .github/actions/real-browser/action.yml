@@ -28,19 +28,16 @@ runs:
             candidate="$RUNNER_TEMP/Zan.app"
           fi
         else
-          install_requirements & pip_pid=$!
-          (
-            if [[ "$RUNNER_OS" == Windows ]]; then
-              . .github/scripts/ensure-win-unzip.sh
-            fi
-            node engine/scripts/sync-engine.mjs --platform "$PLATFORM" --no-delta
-          ) & sync_pid=$!
+          if [[ "${ZAN_PREFETCHED:-}" != "1" ]]; then
+            install_requirements & pip_pid=$!
+            node engine/scripts/sync-engine.mjs --platform "$PLATFORM" --no-delta & sync_pid=$!
 
-          # Reap both children even if one fails under errexit.
-          status=0
-          wait "$pip_pid" || status=$?
-          wait "$sync_pid" || status=$?
-          if (( status )); then exit "$status"; fi
+            # Reap both children even if one fails under errexit.
+            status=0
+            wait "$pip_pid" || status=$?
+            wait "$sync_pid" || status=$?
+            if (( status )); then exit "$status"; fi
+          fi
 
           flag=--ui
           if [[ "$RUNNER_OS" == Windows ]]; then
