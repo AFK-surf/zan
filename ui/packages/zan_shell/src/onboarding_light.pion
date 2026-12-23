@@ -19,7 +19,7 @@ pub struct ObLight {
 
 ///| The light for `host`'s page. Nothing shows until `draw`.
 pub fn ob_light(host : view::View) -> ObLight {
-  let target = ui::ShaderTarget::new(2048, 1280)
+  let target = ui::ShaderTarget::new(768, 480)
   target.bind(host)
   let light = ObLight::{ target, block: Bytes::new(112), pipe: None, motes: None, verts: None, uniforms: None }
   host.owns(fn() { light.drop() })
