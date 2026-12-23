@@ -1603,9 +1603,13 @@ int ZanInvarSidebar::OpenHeldBackPin(BrowserWindowInterface* browser,
 void ZanInvarSidebar::OpenHeldBackPins(BrowserWindowInterface* browser,
                                        const std::string& method,
                                        base::DictValue& params) {
-  // (a row being carried keeps its id, or its drag is lost: only let go)
+  // (a row being carried keeps its id, or its drag is lost: only let go;
+  // download commands carry download item IDs, not tab IDs)
   const std::string* phase = params.FindString("phase");
   if (held_back_rows_.empty() || method.starts_with("popup") ||
+      method == "openDownloadItem" || method == "showDownloadInFolder" ||
+      method == "cancelDownload" || method == "pauseDownload" ||
+      method == "resumeDownload" ||
       (method == "tabDragUpdate" && (!phase || *phase != "drop"))) {
     return;
   }
@@ -1627,6 +1631,166 @@ void ZanInvarSidebar::OpenHeldBackPins(BrowserWindowInterface* browser,
       open(*value);
     }
   }
+}
+
+std::string NormalizePinComparableUrl(std::string_view raw) {
+  if (raw.empty()) {
+    return std::string();
+  }
+  const GURL parsed(raw);
+  return parsed.is_valid() ? parsed.spec() : std::string(raw);
+}
+
+ZanInvarSidebar::OpenPinnedResult ZanInvarSidebar::OpenPinnedTabInPlace(
+    BrowserWindowInterface* active_browser,
+    TabStripModel* model,
+    const std::string& target_spec,
+    const base::DictValue& params) {
+  auto self = weak_factory_.GetWeakPtr();
+  auto live = active_browser->GetWeakPtr();
+
+  const std::string* req_folder_ptr = params.FindString("folderId");
+  const std::string req_folder =
+      req_folder_ptr ? *req_folder_ptr : std::string();
+  const std::string* req_space_ptr = params.FindString("spaceId");
+  std::string space_id = req_space_ptr ? *req_space_ptr : std::string();
+  std::string folder_id;
+  if (!req_folder.empty()) {
+    for (const base::Value& item : cached_folders_) {
+      const base::DictValue* fl = item.GetIfDict();
+      const std::string* fid = fl ? fl->FindString("id") : nullptr;
+      if (fid && *fid == req_folder) {
+        folder_id = *fid;
+        if (const std::string* fspace = fl->FindString("spaceId");
+            fspace && !fspace->empty()) {
+          space_id = *fspace;
+        }
+        break;
+      }
+    }
+    if (folder_id.empty()) {
+      space_id = EffectiveSpaceId(nullptr);
+    }
+  }
+  if (space_id.empty()) {
+    space_id = EffectiveSpaceId(nullptr);
+  }
+
+  const std::string pid = GetActiveProfileId();
+  const std::string target_norm = NormalizePinComparableUrl(target_spec);
+  for (int i = 0; i < model->count(); ++i) {
+    if (!model->IsTabPinned(i)) {
+      continue;
+    }
+    content::WebContents* wc = model->GetWebContentsAt(i);
+    if (!wc || IsEmptyPlaceholderTab(wc)) {
+      continue;
+    }
+    const int tid = sessions::SessionTabHelper::IdForTab(wc).id();
+    const TabPlacement* pl = FindTabPlacement(pid, tid);
+    if (!pl || !pl->essential_id.empty()) {
+      continue;
+    }
+    if (pl->space_id == space_id && pl->folder_id == folder_id &&
+        (NormalizePinComparableUrl(pl->pinned_url) == target_norm ||
+         NormalizePinComparableUrl(wc->GetVisibleURL().spec()) ==
+             target_norm)) {
+      model->ActivateTabAt(i);
+      if (!self) {
+        return OpenPinnedResult::kDetached;
+      }
+      self->PushSnapshot();
+      if (!self) {
+        return OpenPinnedResult::kDetached;
+      }
+      return OpenPinnedResult::kOpened;
+    }
+  }
+
+  const std::set<std::string> held = HeldPins(model);
+  for (const base::Value& item : cached_pins_) {
+    const base::DictValue* pin = item.GetIfDict();
+    const std::string* pin_id = pin ? pin->FindString("id") : nullptr;
+    const std::string* pin_url = pin ? pin->FindString("url") : nullptr;
+    if (!pin_id || !pin_url || held.contains(*pin_id) ||
+        NormalizePinComparableUrl(*pin_url) != target_norm) {
+      continue;
+    }
+    const std::string* pspace = pin->FindString("spaceId");
+    const std::string* pfolder = pin->FindString("folderId");
+    const std::string pin_space = pspace ? *pspace : std::string();
+    const std::string pin_folder = pfolder ? *pfolder : std::string();
+    if (pin_space == space_id && pin_folder == folder_id) {
+      const int row_id = PinRowId(pid, *pin_id);
+      if (held_back_rows_.contains(row_id)) {
+        const int opened_tid = OpenHeldBackPin(active_browser, row_id);
+        if (!self) {
+          return OpenPinnedResult::kDetached;
+        }
+        if (!live) {
+          return OpenPinnedResult::kFailed;
+        }
+        auto idx = FindTabIndexById(model, opened_tid);
+        if (!idx) {
+          return OpenPinnedResult::kFailed;
+        }
+        model->ActivateTabAt(*idx);
+        if (!self) {
+          return OpenPinnedResult::kDetached;
+        }
+        self->PushSnapshot();
+        if (!self) {
+          return OpenPinnedResult::kDetached;
+        }
+        return OpenPinnedResult::kOpened;
+      }
+    }
+  }
+
+  content::WebContents* wc = chrome::AddAndReturnTabAt(
+      active_browser, GURL(target_spec), model->IndexOfFirstNonPinnedTab(),
+      /*foreground=*/true);
+  if (!self) {
+    return OpenPinnedResult::kDetached;
+  }
+  if (!live || !wc) {
+    return OpenPinnedResult::kFailed;
+  }
+  auto wc_weak = wc->GetWeakPtr();
+  const int tid = sessions::SessionTabHelper::IdForTab(wc).id();
+  const int new_idx = model->GetIndexOfWebContents(wc);
+  if (tid <= 0 || new_idx == TabStripModel::kNoTab) {
+    return OpenPinnedResult::kFailed;
+  }
+  TabPlacement& pl = tab_placements_by_profile_[pid][tid];
+  pl.space_id = space_id;
+  pl.folder_id = folder_id;
+  pl.pinned_url = target_norm;
+  pl.reset_from_url.clear();
+  if (pl.pin_id.empty()) {
+    const std::string key =
+        folder_id.empty()
+            ? (space_id + " " + target_norm)
+            : (space_id + " " + folder_id + " " + target_norm);
+    pl.pin_id = "pin-" + FavoriteIdForUrl(key);
+    if (FindPin(pl.pin_id) || ForgottenPins().contains({pid, pl.pin_id})) {
+      pl.pin_id = base::Uuid::GenerateRandomV4().AsLowercaseString();
+    }
+  }
+  pl.AgreeWithPin();
+  model->SetTabPinned(new_idx, true);
+  if (!self) {
+    return OpenPinnedResult::kDetached;
+  }
+  if (!live || !wc_weak) {
+    return OpenPinnedResult::kFailed;
+  }
+  self->SaveSessionTab(wc_weak.get());
+  self->PushSnapshot();
+  if (!self) {
+    return OpenPinnedResult::kDetached;
+  }
+  return OpenPinnedResult::kOpened;
 }
 
 void ZanInvarSidebar::HandlePinEdit(TabStripModel* model,
@@ -4692,17 +4856,34 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
   }
 
   if (method == "createTab") {
+    auto self = weak_factory_.GetWeakPtr();
     const std::string* url = params.FindString("url");
     const GURL target = url && !url->empty()
                             ? ResolveNavUrl(active_browser->GetProfile(), *url).url
                             : GURL();
-    if (target.is_valid()) {
+    const std::string* folder_id = params.FindString("folderId");
+    const bool want_pinned = params.FindBool("pinned").value_or(false) ||
+                             (folder_id && !folder_id->empty());
+    if (target.is_valid() && want_pinned) {
+      const OpenPinnedResult res =
+          OpenPinnedTabInPlace(active_browser, model, target.spec(), params);
+      if (!self || res == OpenPinnedResult::kDetached) {
+        return;
+      }
+      if (res == OpenPinnedResult::kFailed) {
+        self->Reply(reply_surface_id, req_id, false,
+                    base::Value("open_failed"));
+        return;
+      }
+    } else if (target.is_valid()) {
       chrome::AddTabAt(active_browser, target,
                        model->IndexOfFirstNonPinnedTab(), true);
     } else if (shell_view_) {
       shell_view_->HandleBrowserShortcut("new_tab");
     }
-    Reply(reply_surface_id, req_id, true, base::Value(true));
+    if (self) {
+      self->Reply(reply_surface_id, req_id, true, base::Value(true));
+    }
     return;
   }
 

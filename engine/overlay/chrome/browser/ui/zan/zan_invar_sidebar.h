@@ -607,6 +607,11 @@ class ZanInvarSidebar : public TabStripModelObserver,
   void OpenHeldBackPins(BrowserWindowInterface* browser,
                         const std::string& method,
                         base::DictValue& params);
+  enum class OpenPinnedResult { kOpened, kFailed, kDetached };
+  OpenPinnedResult OpenPinnedTabInPlace(BrowserWindowInterface* active_browser,
+                                        TabStripModel* model,
+                                        const std::string& target_spec,
+                                        const base::DictValue& params);
   // A tab pinned before its page arrived takes the page it arrives at, and its
   // pin the title it loads with.
   void KeepPinCurrent(tabs::TabInterface* tab);

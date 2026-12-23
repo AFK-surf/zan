@@ -1863,6 +1863,73 @@ pub fn json_obj_move_tab_to_folder(tab_id : Int, folder_id : String, space_id : 
   jw_end(sb)
 }
 
+/// Encodes `{"url": "<url>", "pinned": true, "folderId": "<folder_id>", "spaceId": "<space_id>"}`
+/// for `createTab` (`folderId` left out when empty; `spaceId` left out for "" and "default").
+pub fn json_obj_create_pinned_tab(url : String, folder_id : String, space_id : String) -> String {
+  let sb = StringBuilder()
+  jw_field(sb, "url", url)
+  jw_field(sb, "pinned", true)
+  if folder_id != "" {
+    jw_field(sb, "folderId", folder_id)
+  }
+  if space_id != "" && space_id != "default" {
+    jw_field(sb, "spaceId", space_id)
+  }
+  jw_end(sb)
+}
+
+/// Normalizes HTTP(S) URLs for folder-item deduplication following GURL root-path rules:
+/// lowercases scheme + authority, and appends `/` when an HTTP(S) authority has no path
+/// (empty path, or `?`/`#` directly after authority). Non-root paths (`/docs` vs `/docs/`)
+/// are kept strictly distinct.
+pub fn zan_norm_url_for_dedup(raw : String) -> String {
+  let s = raw.trim()
+  let n = s.length()
+  let lower_byte = fn(b : Int) -> Int {
+    if b >= 65 && b <= 90 { b + 32 } else { b }
+  }
+  let mut auth_start = 0
+  if n >= 7 &&
+    lower_byte(s[0]) == 104 && lower_byte(s[1]) == 116 && lower_byte(s[2]) == 116 &&
+    lower_byte(s[3]) == 112 && s[4] == 58 && s[5] == 47 && s[6] == 47 {
+    auth_start = 7
+  } else if n >= 8 &&
+    lower_byte(s[0]) == 104 && lower_byte(s[1]) == 116 && lower_byte(s[2]) == 116 &&
+    lower_byte(s[3]) == 112 && lower_byte(s[4]) == 115 && s[5] == 58 && s[6] == 47 && s[7] == 47 {
+    auth_start = 8
+  } else {
+    return s
+  }
+  let mut auth_end = auth_start
+  while auth_end < n {
+    let c = s[auth_end]
+    if c == 47 || c == 63 || c == 35 {
+      break
+    }
+    auth_end = auth_end + 1
+  }
+  if auth_end == auth_start {
+    return s
+  }
+  let sb = StringBuilder()
+  let mut i = 0
+  while i < auth_end {
+    let b = lower_byte(s[i])
+    sb.write_byte(b.to_byte())
+    i = i + 1
+  }
+  if auth_end == n {
+    sb.write_char('/')
+  } else {
+    let sep = s[auth_end]
+    if sep == 63 || sep == 35 {
+      sb.write_char('/')
+    }
+    sb.write_string(s.slice(auth_end, n))
+  }
+  sb.to_string()
+}
+
 /// `moveTab`'s parameters to land before a tab.
 #derive(Json)
 #json(rename_all = "camelCase")
