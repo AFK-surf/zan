@@ -152,3 +152,33 @@ test "Welcome onboarding overlay renders Welcome to Zan, transitions to import o
     t.dispose()
   })
 }
+
+test "Staged Welcome onboarding waits briefly for remote GPU epoch 0 before falling back to settle" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let store = SidebarStore::new(19906, fn(m, p) { calls.push(m + ":" + p) }, fn(_, _, _, _) { () })
+    let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_overlay_view(root, store) }, w=1280.0, h=900.0, theme=lg::ui_theme)
+    t.draw()
+    let staged_snap = onboarding_snapshot(
+      false,
+      "welcome",
+      extra="",
+    ).replace("\"initialQuery\":\"\"", "\"initialQuery\":\"\",\"anchor\":{\"x\":0,\"y\":48,\"w\":1280,\"h\":900}")
+    store.apply_snapshot(parse_snapshot_json(staged_snap))
+    t.run_for(100.0)
+    t.draw()
+    let has_stage = fn() {
+      for c in calls {
+        if c.starts_with("onboardingStage:") { return true }
+      }
+      false
+    }
+    debug_assert(!has_stage(), "staged cold start must wait for async remote GPU report before settling: " + calls.join(", "))
+    t.run_for(400.0)
+    t.draw()
+    debug_assert(has_stage(), "staged cold start must fall back to settle after 400ms GPU report timeout: " + calls.join(", "))
+    debug_assert(t.find("Welcome to Zan") is Some(_), "Welcome title must render after timeout settle")
+    debug_assert(t.query(view::Role::Button, label="Get Started") is Some(_), "Get Started must render after timeout settle")
+    t.dispose()
+  })
+}
