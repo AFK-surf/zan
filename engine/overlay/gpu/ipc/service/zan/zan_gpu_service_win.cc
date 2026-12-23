@@ -9,6 +9,7 @@
 #include <dxgi.h>
 #include <wrl/client.h>
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <optional>
@@ -39,6 +40,7 @@ std::atomic_flag active;
 
 struct Api {
   raw_ptr<const ZanGpuApi> calls = nullptr;
+  size_t (*take_report)(void* gpu, uint8_t* dst, size_t capacity) = nullptr;
   ZanGpuDeviceLostFn device_lost = nullptr;
 };
 
@@ -57,11 +59,18 @@ Api LoadApi() {
                    << ::GetLastError();
       return {};
     }
-    auto get_v1 = reinterpret_cast<const ZanGpuApi* (*)()>(
-        ::GetProcAddress(mod, "zan_gpu_v1"));
     auto lost_fn = reinterpret_cast<ZanGpuDeviceLostFn>(
         ::GetProcAddress(mod, "zan_gpu_device_lost"));
-    return {get_v1 ? get_v1() : nullptr, lost_fn};
+    if (auto get_v2 = reinterpret_cast<const ZanGpuApi2* (*)()>(
+            ::GetProcAddress(mod, "zan_gpu_v2"))) {
+      const ZanGpuApi2* v2 = get_v2();
+      if (v2 && v2->struct_size >= sizeof(ZanGpuApi2) && v2->take_report) {
+        return {&v2->calls, v2->take_report, lost_fn};
+      }
+    }
+    auto get_v1 = reinterpret_cast<const ZanGpuApi* (*)()>(
+        ::GetProcAddress(mod, "zan_gpu_v1"));
+    return {get_v1 ? get_v1() : nullptr, nullptr, lost_fn};
   }();
   return api;
 }
@@ -217,6 +226,7 @@ class Service final : public ZanGpuService,
 
     const Api api = LoadApi();
     api_ = api.calls;
+    take_report_ = api.take_report;
     device_lost_fn_ = api.device_lost;
     if (!api_ || active.test_and_set()) {
       return false;
@@ -273,33 +283,78 @@ class Service final : public ZanGpuService,
                    << " epoch=" << key.epoch;
       return false;
     }
+    bool encode_called = false;
     if (!write->Begin(device_, [&](ID3D11Texture2D* target) {
+          encode_called = true;
           return api_->encode(gpu_, key, imm_ctx_.Get(), target,
                               bytes.GetMemoryAs<uint8_t>(), bytes.size());
         })) {
-      Forget(box);
-      if (IsGpuLost()) {
-        TearDownGpu(/*keep_unleased_mailboxes=*/true);
+      const bool lost = IsGpuLost();
+      if (lost || !encode_called) {
+        Forget(box);
+        if (lost) {
+          TearDownGpu(/*keep_unleased_mailboxes=*/true);
+        }
+        client->Done(false, false, std::nullopt);
+        return true;
       }
-      return false;
+      // Ordinary encode failure (IV_LIMIT / IV_NO_SPACE / IV_NEED_FULL): keep
+      // the D3D11 device and mailbox slot alive, and send an engaged optional
+      // (possibly empty) so the browser distinguishes device-preserving failure
+      // from device/backing loss (`std::nullopt`).
+      client->Done(false, false,
+                   TakeReport().value_or(std::vector<uint8_t>{}));
+      return true;
     }
     imm_ctx_->Flush();
     const bool completed = !IsGpuLost();
+    // D3D11 wire v2 host contract (iv_gpu.h:69-79): take pending reports after
+    // iv_gpu_encode AND again after iv_gpu_retire, preserving take order.
+    std::optional<std::vector<uint8_t>> encode_report =
+        completed ? TakeReport() : std::nullopt;
     slots_.Add(box, Slot{key, std::move(write), std::move(client)});
     // D3D11 immediate-context replay + Flush() + EndAccessD3D fence signal
     // complete synchronously on the GPU sequence.
+    bool retired_ok = false;
     const bool retired = slots_.Finish(
         box, completed,
-        [this](ZanLease k) {
+        [this, &retired_ok](ZanLease k) {
           const bool ok = api_ && gpu_ && api_->retire(gpu_, k);
-          return ok && !IsGpuLost();
+          retired_ok = ok && !IsGpuLost();
+          return retired_ok;
         },
         [this](uint32_t surface) { return api_->settling(gpu_, surface); },
-        []() -> std::optional<std::vector<uint8_t>> { return std::nullopt; });
+        [this, completed, &retired_ok,
+         &encode_report]() -> std::optional<std::vector<uint8_t>> {
+          if (!completed || !retired_ok || IsGpuLost()) {
+            return std::nullopt;
+          }
+          std::optional<std::vector<uint8_t>> retire_report = TakeReport();
+          if (encode_report && retire_report) {
+            encode_report->insert(encode_report->end(), retire_report->begin(),
+                                  retire_report->end());
+            return std::move(encode_report);
+          }
+          return retire_report ? std::move(retire_report)
+                               : std::move(encode_report);
+        });
     if (!completed || !retired || IsGpuLost()) {
       TearDownGpu(/*keep_unleased_mailboxes=*/true);
     }
     return true;
+  }
+
+  std::optional<std::vector<uint8_t>> TakeReport() {
+    if (!take_report_ || !gpu_ || IsGpuLost()) {
+      return std::nullopt;
+    }
+    std::vector<uint8_t> bytes(ZAN_MAX_REPORT);
+    const size_t n = take_report_(gpu_, bytes.data(), bytes.size());
+    bytes.resize(std::min(n, bytes.size()));
+    if (bytes.empty()) {
+      return std::nullopt;
+    }
+    return bytes;
   }
 
   const raw_ptr<SharedContextState> context_;
@@ -309,6 +364,7 @@ class Service final : public ZanGpuService,
   uint64_t retired_epoch_ = 0;
   LUID luid_ = {};
   raw_ptr<const ZanGpuApi> api_ = nullptr;
+  size_t (*take_report_)(void*, uint8_t*, size_t) = nullptr;
   ZanGpuDeviceLostFn device_lost_fn_ = nullptr;
   raw_ptr<void> gpu_ = nullptr;
   Microsoft::WRL::ComPtr<ID3D11Device> device_;

@@ -34,6 +34,7 @@ File Type: DLL
 
           1    0 000010A0 zan_gpu_device_lost
           2    1 00001080 zan_gpu_v1
+          3    2 00001090 zan_gpu_v2
 
   Summary
 """
@@ -43,6 +44,7 @@ SAMPLE_GPU_EXPORTS_TEST = """\
         1    0 000010A0 zan_gpu_device_lost
         2    1 000010C0 zan_gpu_test_fault
         3    2 00001080 zan_gpu_v1
+        4    3 00001090 zan_gpu_v2
   Summary
 """
 
@@ -93,11 +95,11 @@ class WinRemoteGpuBuildTest(unittest.TestCase):
     def test_gpu_exports_parser_and_anti_fake_green_gate(self):
         self.assertEqual(
             build_win_gpu.parse_dumpbin_exports(SAMPLE_GPU_EXPORTS_PROD),
-            {"zan_gpu_v1", "zan_gpu_device_lost"},
+            {"zan_gpu_v1", "zan_gpu_v2", "zan_gpu_device_lost"},
         )
         self.assertEqual(
             build_win_gpu.parse_dumpbin_exports(SAMPLE_GPU_EXPORTS_TEST),
-            {"zan_gpu_v1", "zan_gpu_device_lost", "zan_gpu_test_fault"},
+            {"zan_gpu_v1", "zan_gpu_v2", "zan_gpu_device_lost", "zan_gpu_test_fault"},
         )
         self.assertEqual(build_win_gpu.parse_dumpbin_exports("no table here\n"), set())
 
@@ -112,7 +114,7 @@ class WinRemoteGpuBuildTest(unittest.TestCase):
 
         self.assertEqual(
             build_win_gpu.verify_exports(dll, dumpbin="dumpbin", test_faults=False, run=ok_prod),
-            {"zan_gpu_v1", "zan_gpu_device_lost"},
+            {"zan_gpu_v1", "zan_gpu_v2", "zan_gpu_device_lost"},
         )
         # Production build MUST reject test-fault export symbol.
         with self.assertRaisesRegex(RuntimeError, "Unexpected exports"):

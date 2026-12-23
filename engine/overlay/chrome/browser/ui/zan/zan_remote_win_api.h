@@ -118,6 +118,8 @@ typedef struct {
   // Appended in Phase B2b-2 (guarded via `struct_size` by callers):
   int (*set_input_callbacks)(const ZanRemoteWinInputCallbacks* callbacks);
   void (*input_capture_lost)(int sid);
+  // Appended for Windows wire v2 device reports (guarded via `struct_size`):
+  void (*report)(const uint8_t* bytes, size_t length);
 } ZanRemoteWinApi;
 
 typedef const ZanRemoteWinApi* (*zan_remote_win_v1_fn)(void);

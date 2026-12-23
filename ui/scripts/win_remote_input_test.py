@@ -120,6 +120,81 @@ class WinRemoteInputContract(unittest.TestCase):
     def test_cpp20_handle_receipt_and_policy_runtime(self):
         compile_and_run(CPP_TEST, "win_remote_input_runtime", include_overlay=True)
 
+    def test_production_capture_lost_mixed_version_dll(self):
+        start = INPUT_VIEW_CC.index("void ZanRemoteInputViewWin::OnMouseCaptureLost()")
+        end = INPUT_VIEW_CC.index("\n}\n", start) + 3
+        extracted = INPUT_VIEW_CC[start:end]
+        harness = (
+            r"""
+#include <cassert>
+#include <cstddef>
+#include <cstdint>
+#include <optional>
+
+namespace base {
+struct RepeatingClosure {
+  int* calls = nullptr;
+  void Run() { if (calls) ++(*calls); }
+};
+template <class T> class RepeatingCallback {};
+}  // namespace base
+
+#include "chrome/browser/ui/zan/zan_remote_win_api.h"
+
+static int g_capture_lost_sid = 0;
+static int g_capture_lost_calls = 0;
+static void FakeCaptureLost(int sid) {
+  ++g_capture_lost_calls;
+  g_capture_lost_sid = sid;
+}
+
+class ZanRemoteInputViewWin {
+ public:
+  struct PointerFocus { std::optional<int> pressed; } pointer_focus_;
+  int32_t sid_ = 7;
+  const ZanRemoteWinApi* api_ = nullptr;
+  base::RepeatingClosure wake_;
+  void OnMouseCaptureLost();
+};
+"""
+            + extracted
+            + r"""
+int main() {
+  static_assert(offsetof(ZanRemoteWinApi, report) >
+                offsetof(ZanRemoteWinApi, input_capture_lost));
+  int wakes = 0;
+  ZanRemoteWinApi old_dll = {};
+  // Pre-report DLL (272 bytes on x64): struct_size stops before `report`.
+  old_dll.struct_size = offsetof(ZanRemoteWinApi, report);
+  old_dll.input_capture_lost = FakeCaptureLost;
+
+  ZanRemoteInputViewWin view;
+  view.api_ = &old_dll;
+  view.wake_.calls = &wakes;
+  view.pointer_focus_.pressed = 1;
+  view.OnMouseCaptureLost();
+  assert(!view.pointer_focus_.pressed.has_value());
+  assert(g_capture_lost_calls == 1 && g_capture_lost_sid == 7 && wakes == 1);
+
+  // Full new DLL (sizeof(ZanRemoteWinApi)).
+  ZanRemoteWinApi new_dll = old_dll;
+  new_dll.struct_size = sizeof(ZanRemoteWinApi);
+  view.api_ = &new_dll;
+  view.OnMouseCaptureLost();
+  assert(g_capture_lost_calls == 2 && wakes == 2);
+
+  // Truncated table before input_capture_lost must NOT invoke callback.
+  ZanRemoteWinApi short_dll = old_dll;
+  short_dll.struct_size = offsetof(ZanRemoteWinApi, input_capture_lost);
+  view.api_ = &short_dll;
+  view.OnMouseCaptureLost();
+  assert(g_capture_lost_calls == 2 && wakes == 2);
+  return 0;
+}
+"""
+        )
+        compile_and_run(harness, "win_remote_input_capture_lost_mixed", include_overlay=True)
+
 
 if __name__ == "__main__":
     unittest.main()

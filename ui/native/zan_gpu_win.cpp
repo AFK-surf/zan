@@ -11,6 +11,8 @@
 
 static_assert(static_cast<size_t>(ZAN_MAX_FRAME) == static_cast<size_t>(IV_MAX_BYTES),
               "wire limits must match");
+static_assert(static_cast<size_t>(ZAN_MAX_REPORT) == static_cast<size_t>(IV_REPORT_MAX),
+              "report limits must match");
 
 #ifdef IV_D3D11_TEST
 extern "C" void iv_d3d11_test_fault(int at, long hr);
@@ -21,18 +23,23 @@ namespace {
 struct ZanWinGpu {
   iv_gpu* gpu;
   uint64_t epoch;
+  uint32_t max_abi;
   uint32_t capabilities;
   bool device_lost;
 };
 
-void* win_create(void* device, void* queue, uint64_t epoch) {
+void* win_create_device(void* device,
+                        void* queue,
+                        uint64_t epoch,
+                        uint32_t max_abi,
+                        uint32_t caps) {
   if (!device || !queue) {
     return nullptr;
   }
   iv_gpu_device d = {};
   d.struct_size = sizeof(d);
-  d.abi_version = IV_WIRE_V1;
-  d.capabilities = 0;
+  d.abi_version = max_abi;
+  d.capabilities = caps;
   d.backend = IV_GPU_D3D11;
   d.epoch = epoch;
   d.native.d3d11.device = device;
@@ -51,9 +58,27 @@ void* win_create(void* device, void* queue, uint64_t epoch) {
   }
   handle->gpu = gpu;
   handle->epoch = epoch;
-  handle->capabilities = d.capabilities;
+  handle->max_abi = max_abi;
+  handle->capabilities = caps;
   handle->device_lost = false;
   return handle;
+}
+
+void* win_create(void* device, void* queue, uint64_t epoch) {
+  return win_create_device(device, queue, epoch, IV_WIRE_V1, 0);
+}
+
+void* win_create2(void* device, void* queue, uint64_t epoch) {
+  return win_create_device(device, queue, epoch, IV_WIRE_V2,
+                           IV_CAP_SHADER | IV_CAP_LAYER);
+}
+
+size_t win_take_report(void* handle, uint8_t* dst, size_t capacity) {
+  auto* w = static_cast<ZanWinGpu*>(handle);
+  if (!w || !w->gpu || w->device_lost) {
+    return 0;
+  }
+  return iv_gpu_take_report(w->gpu, dst, capacity);
 }
 
 bool win_encode(void* handle,
@@ -73,7 +98,7 @@ bool win_encode(void* handle,
   iv_frame inspected = {};
   inspected.struct_size = sizeof(inspected);
   if (iv_wire_inspect(bytes, length, &inspected) != IV_OK ||
-      inspected.abi_version != IV_WIRE_V1 ||
+      inspected.abi_version < IV_WIRE_V1 || inspected.abi_version > w->max_abi ||
       (inspected.capabilities & ~w->capabilities) != 0 ||
       inspected.backdrop != 0 ||
       inspected.epoch != key.epoch || inspected.surface != key.surface ||
@@ -176,6 +201,15 @@ BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID reserved) {
 __declspec(dllexport) const ZanGpuApi* zan_gpu_v1(void) {
   static const ZanGpuApi api = {
       win_create, win_encode, win_retire, win_unbind, win_settling, win_destroy,
+  };
+  return &api;
+}
+
+__declspec(dllexport) const ZanGpuApi2* zan_gpu_v2(void) {
+  static const ZanGpuApi2 api = {
+      sizeof(ZanGpuApi2),
+      {win_create2, win_encode, win_retire, win_unbind, win_settling, win_destroy},
+      win_take_report,
   };
   return &api;
 }

@@ -395,6 +395,7 @@ struct DoneRecord {
   bool success = false;
   bool settling = false;
   bool has_report = false;
+  std::vector<uint8_t> report;
 };
 
 namespace mojom {
@@ -402,7 +403,10 @@ enum class ZanFrameAction { kDraw, kRelease, kUnbind };
 struct ZanFrameClient {
   std::vector<DoneRecord>* log = nullptr;
   void Done(bool success, bool settling, std::optional<std::vector<uint8_t>> report) {
-    if (log) log->push_back({success, settling, report.has_value()});
+    if (log) {
+      log->push_back({success, settling, report.has_value(),
+                      report ? *report : std::vector<uint8_t>{}});
+    }
   }
 };
 struct ZanFrame {
@@ -472,17 +476,25 @@ struct FakeGpuState {
   int retire_calls = 0;
   int unbind_calls = 0;
   int destroy_calls = 0;
+  int take_report_calls = 0;
   int d3d_create_calls = 0;
   bool fail_d3d_create = false;
+  std::vector<uint8_t> next_report;
+  std::vector<uint8_t> next_retire_report;
+  std::vector<std::string> call_order;
   Microsoft::WRL::ComPtr<ID3D11Device> last_created_device;
   Microsoft::WRL::ComPtr<ID3D11DeviceContext> last_created_ctx;
 } g_fake;
 
 static const ZanGpuApi* FakeGetV1();
+static const ZanGpuApi2* FakeGetV2();
 static bool FakeDeviceLost(void* handle);
 
 HMODULE LoadLibraryW(const wchar_t*) { return reinterpret_cast<HMODULE>(0x1); }
 void* GetProcAddress(HMODULE, const char* name) {
+#ifndef FAKE_DISABLE_V2
+  if (std::strcmp(name, "zan_gpu_v2") == 0) return reinterpret_cast<void*>(&FakeGetV2);
+#endif
   if (std::strcmp(name, "zan_gpu_v1") == 0) return reinterpret_cast<void*>(&FakeGetV1);
   if (std::strcmp(name, "zan_gpu_device_lost") == 0) return reinterpret_cast<void*>(&FakeDeviceLost);
   return nullptr;
@@ -526,6 +538,7 @@ static void* FakeCreate(void* dev, void* ctx, uint64_t epoch) {
 static bool FakeEncode(void* h, ZanLease, void* ctx, void* target, const uint8_t* bytes, size_t len) {
   auto* s = static_cast<FakeGpuState*>(h);
   ++s->encode_calls;
+  s->call_order.push_back("encode");
   assert(ctx == s->ctx);
   assert(target != nullptr);
   assert(bytes != nullptr && len > 0);
@@ -541,7 +554,13 @@ static bool FakeEncode(void* h, ZanLease, void* ctx, void* target, const uint8_t
   return true;
 }
 static bool FakeRetire(void* h, ZanLease) {
-  ++static_cast<FakeGpuState*>(h)->retire_calls;
+  auto* s = static_cast<FakeGpuState*>(h);
+  ++s->retire_calls;
+  s->call_order.push_back("retire");
+  if (!s->next_retire_report.empty()) {
+    s->next_report = std::move(s->next_retire_report);
+    s->next_retire_report.clear();
+  }
   return true;
 }
 static bool FakeUnbind(void* h, ZanLease) {
@@ -557,9 +576,27 @@ static bool FakeDestroy(void* h) {
   static_cast<FakeGpuState*>(h)->ctx = nullptr;
   return true;
 }
+static size_t FakeTakeReport(void* h, uint8_t* dst, size_t cap) {
+  auto* s = static_cast<FakeGpuState*>(h);
+  ++s->take_report_calls;
+  s->call_order.push_back("take_report");
+  if (s->next_report.empty() || !dst || !cap) return 0;
+  const size_t n = std::min(s->next_report.size(), cap);
+  std::memcpy(dst, s->next_report.data(), n);
+  s->next_report.clear();
+  return n;
+}
 static const ZanGpuApi* FakeGetV1() {
   static const ZanGpuApi api = {
       FakeCreate, FakeEncode, FakeRetire, FakeUnbind, FakeSettling, FakeDestroy,
+  };
+  return &api;
+}
+static const ZanGpuApi2* FakeGetV2() {
+  static const ZanGpuApi2 api = {
+      sizeof(ZanGpuApi2),
+      {FakeCreate, FakeEncode, FakeRetire, FakeUnbind, FakeSettling, FakeDestroy},
+      FakeTakeReport,
   };
   return &api;
 }
@@ -855,6 +892,80 @@ int main() {
     svc->Submit(MakeFrame(mojom::ZanFrameAction::kDraw, 7, 8, 2, &client));
     assert(log.size() == 30 && log[29].success && g_fake.epoch == 8);
 
+#ifndef FAKE_DISABLE_V2
+    // Wire v2 report delivery: two-phase encode -> take_report -> retire -> take_report
+    // on normal draw, single take_report on non-lost encode failure (preserving device
+    // and mailbox slot), and omitted on backing or device loss.
+    svc->Submit(MakeFrame(mojom::ZanFrameAction::kRelease, 7, 8, 2, &client));
+    assert(log.size() == 31 && log[30].success);
+    g_fake.call_order.clear();
+    g_fake.next_report = {0x52, 0x50, 0x54, 0x01};
+    g_fake.next_retire_report = {0x52, 0x50, 0x54, 0x02};
+    svc->Submit(MakeFrame(mojom::ZanFrameAction::kDraw, 7, 8, 3, &client));
+    assert(log.size() == 32 && log[31].success && log[31].has_report);
+    assert(g_fake.call_order ==
+           (std::vector<std::string>{"encode", "take_report", "retire", "take_report"}));
+    assert(log[31].report ==
+           (std::vector<uint8_t>{0x52, 0x50, 0x54, 0x01, 0x52, 0x50, 0x54, 0x02}));
+    svc->Submit(MakeFrame(mojom::ZanFrameAction::kRelease, 7, 8, 3, &client));
+    assert(log.size() == 33 && log[32].success);
+
+    // Ordinary encode failure WITH non-empty report: keeps device AND mailbox 7 alive.
+    const int destroys_before_ord = g_fake.destroy_calls;
+    g_fake.fail_next_encode = true;
+    g_fake.next_report = {0xFA, 0x11};
+    svc->Submit(MakeFrame(mojom::ZanFrameAction::kDraw, 7, 8, 4, &client));
+    assert(log.size() == 34 && !log[33].success && log[33].has_report);
+    assert(log[33].report == (std::vector<uint8_t>{0xFA, 0x11}));
+    assert(g_fake.destroy_calls == destroys_before_ord && g_fake.epoch == 8);
+
+    // Retry on the SAME mailbox 7 at the SAME epoch 8 succeeds immediately.
+    svc->Submit(MakeFrame(mojom::ZanFrameAction::kDraw, 7, 8, 5, &client));
+    assert(log.size() == 35 && log[34].success && !log[34].has_report);
+    svc->Submit(MakeFrame(mojom::ZanFrameAction::kRelease, 7, 8, 5, &client));
+    assert(log.size() == 36 && log[35].success);
+
+    // Ordinary encode failure WITH 0-byte report still sends an engaged empty optional
+    // so browser distinguishes it from device/backing loss, and keeps mailbox 7 alive.
+    g_fake.fail_next_encode = true;
+    g_fake.next_report.clear();
+    svc->Submit(MakeFrame(mojom::ZanFrameAction::kDraw, 7, 8, 6, &client));
+    assert(log.size() == 37 && !log[36].success && log[36].has_report && log[36].report.empty());
+    assert(g_fake.destroy_calls == destroys_before_ord && g_fake.epoch == 8);
+    svc->Submit(MakeFrame(mojom::ZanFrameAction::kDraw, 7, 8, 7, &client));
+    assert(log.size() == 38 && log[37].success);
+    svc->Submit(MakeFrame(mojom::ZanFrameAction::kRelease, 7, 8, 7, &client));
+    assert(log.size() == 39 && log[38].success);
+
+    // BeginAccessD3D failure BEFORE encode sends std::nullopt (backing failure).
+    inner.allow_begin = false;
+    svc->Submit(MakeFrame(mojom::ZanFrameAction::kDraw, 7, 8, 8, &client));
+    inner.allow_begin = true;
+    assert(log.size() == 40 && !log[39].success && !log[39].has_report);
+
+    // Device lost on encode must NOT deliver a stale report and must tear down.
+    svc->Register(8);
+    factory.backings[8] = &compound;
+    g_fake.trigger_loss_on_encode = true;
+    g_fake.next_report = {0xDE, 0xAD};
+    svc->Submit(MakeFrame(mojom::ZanFrameAction::kDraw, 8, 8, 9, &client));
+    assert(log.size() == 41 && !log[40].success && !log[40].has_report);
+    assert(g_fake.destroy_calls == destroys_before_ord + 1);
+    g_fake.next_report.clear();
+#else
+    assert(g_fake.take_report_calls == 0);
+    // Legacy v1 DLL: ordinary encode failure sends engaged empty optional and keeps mailbox alive.
+    svc->Submit(MakeFrame(mojom::ZanFrameAction::kRelease, 7, 8, 2, &client));
+    assert(log.size() == 31 && log[30].success);
+    const int destroys_before_v1_ord = g_fake.destroy_calls;
+    g_fake.fail_next_encode = true;
+    svc->Submit(MakeFrame(mojom::ZanFrameAction::kDraw, 7, 8, 3, &client));
+    assert(log.size() == 32 && !log[31].success && log[31].has_report && log[31].report.empty());
+    assert(g_fake.destroy_calls == destroys_before_v1_ord);
+    svc->Submit(MakeFrame(mojom::ZanFrameAction::kDraw, 7, 8, 4, &client));
+    assert(log.size() == 33 && log[32].success);
+#endif
+
     svc.reset();
     assert(ctx_state.observer == nullptr);
     g_fake.last_created_device.Reset();
@@ -912,9 +1023,15 @@ class WinGpuServiceContract(unittest.TestCase):
         )
         compile_and_run(
             program,
-            "win_gpu_service",
+            "win_gpu_service_v2",
             include_overlay=False,
             extra_flags=["-Wno-unused-function"],
+        )
+        compile_and_run(
+            program,
+            "win_gpu_service_v1_fallback",
+            include_overlay=False,
+            extra_flags=["-Wno-unused-function", "-DFAKE_DISABLE_V2"],
         )
 
 

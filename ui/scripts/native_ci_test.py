@@ -459,10 +459,11 @@ class NativeCI(unittest.TestCase):
                 overlap.wait()
             if ("ui/scripts/build-win-gpu.py" in cmd_list or
                 "ui/deps/invar/packages/host/wire/iv_wire.c" in cmd_list or
+                "ui/deps/invar/packages/host_remote/native/remote_ops.c" in cmd_list or
                 "ui/scripts/remote_win_gpu_test.cpp" in cmd_list):
                 gpu_threads.append(threading.current_thread())
             if cmd_list[0].endswith("remote_win_gpu_test.exe"):
-                self.assertEqual(len(gpu_threads), 4)
+                self.assertEqual(len(gpu_threads), 5)
                 self.assertFalse(gpu_threads[0].is_alive())
             if cmd_list[0] == "mock-dumpbin":
                 return 0, "  1000 entry point\n  2 subsystem\n  2022 characteristics\n  ignored line\n"
@@ -492,18 +493,18 @@ class NativeCI(unittest.TestCase):
         self.assertNotIn("INVAR_NO_DCOMP", lane_b_steps[0][1])
         self.assertNotIn("INVAR_ALLOW_OPAQUE_CLEAR", lane_b_steps[0][1])
 
-        # Only steps 7..13 may interleave. Check each stream in actual invocation order.
-        self.assertEqual(len(lane_a_steps), 15)
+        # Only steps 7..14 may interleave. Check each stream in actual invocation order.
+        self.assertEqual(len(lane_a_steps), 16)
         self.assertEqual(len(set(gpu_threads)), 1)
-        parallel = lane_a_steps[7:14]
+        parallel = lane_a_steps[7:15]
         smoke = [step for step in parallel if step[0][0] == smoke_exec]
         gpu = [step for step in parallel if step[0][0] != smoke_exec]
-        self.assertEqual((len(smoke), len(gpu)), (3, 4))
-        lane_a_steps[7:14] = smoke + gpu
+        self.assertEqual((len(smoke), len(gpu)), (3, 5))
+        lane_a_steps[7:15] = smoke + gpu
         cmds = [c for c, _ in lane_a_steps]
         envs = [e for _, e in lane_a_steps]
         remote_test_exec = str(self.root / "ui" / "out" / "remote_win_gpu_test.exe")
-        self.assertEqual(len(cmds), 15)
+        self.assertEqual(len(cmds), 16)
         self.assertEqual(cmds[0], ["mock-pionc", "test", "ui/packages/shell_ui"])
         self.assertNotIn("ZAN_RUNTIME_INVENTORY_OUT", envs[0])
         self.assertEqual(cmds[1], ["mock-pionc", "test", "ui/packages/zan_shell"])
@@ -531,15 +532,26 @@ class NativeCI(unittest.TestCase):
             "mock-clang", "-O2", "-c", "-Iui/deps/invar/packages/host/wire",
             "ui/deps/invar/packages/host/wire/iv_wire.c", "-o", iv_wire_obj_rel,
         ])
+        remote_ops_obj_rel = os.path.join("ui", "out", "remote_win_gpu_remote_ops.o")
         self.assertEqual(cmds[13], [
+            "mock-clang", "-O2", "-c",
+            "-Iui/deps/invar/packages/host/wire",
+            "-Iui/deps/invar/packages/host/remote",
+            "-Iui/deps/invar/packages/host_remote/native",
+            "ui/deps/invar/packages/host_remote/native/remote_ops.c",
+            "-o", remote_ops_obj_rel,
+        ])
+        self.assertEqual(cmds[14], [
             "mock-clang", "-std=c++20", "-O2", "-Wall", "-Wextra", "-Werror",
             "-Iengine/overlay/gpu/ipc/service/zan", "-Iengine/overlay/chrome/browser/ui/zan",
             "-Iui/native", "-Iui/deps/invar/packages/host/wire",
-            "ui/scripts/remote_win_gpu_test.cpp", iv_wire_obj_rel, "-ld3d11", "-ldxgi", "-lole32",
+            "-Iui/deps/invar/packages/host/remote", "-Iui/deps/invar/packages/host_remote/native",
+            "ui/scripts/remote_win_gpu_test.cpp", iv_wire_obj_rel, remote_ops_obj_rel,
+            "-ld3d11", "-ldxgi", "-lole32",
             "-o", os.path.join("ui", "out", "remote_win_gpu_test.exe"),
         ])
-        self.assertEqual(envs[10:15], [envs[8]] * 5)
-        self.assertEqual(cmds[14], [
+        self.assertEqual(envs[10:16], [envs[8]] * 6)
+        self.assertEqual(cmds[15], [
             remote_test_exec,
             os.path.join("ui", "out", "zan_remote.dll"),
             os.path.join("ui", "out", "zan_invar_gpu.dll"),
@@ -554,7 +566,7 @@ class NativeCI(unittest.TestCase):
         self.assertRegex(out, r"LANE_A_STEPS: shell_ui [0-9.]+s, zan_shell [0-9.]+s, dll [0-9.]+s, build_trace [0-9.]+s, "
                               r"remote_dll [0-9.]+s, win_embed_smoke\.c [0-9.]+s, dumpbin [0-9.]+s, smoke_r1 [0-9.]+s, "
                               r"smoke_r2 [0-9.]+s, smoke_r3 [0-9.]+s, gpu_dll [0-9.]+s, gpu_test_dll [0-9.]+s, "
-                              r"iv_wire\.c [0-9.]+s, remote_win_gpu_test\.cpp [0-9.]+s, smoke [0-9.]+s, gpu_build [0-9.]+s, "
+                              r"iv_wire\.c [0-9.]+s, remote_ops\.c [0-9.]+s, remote_win_gpu_test\.cpp [0-9.]+s, smoke [0-9.]+s, gpu_build [0-9.]+s, "
                               r"parallel_wall [0-9.]+s, remote_win_gpu_test [0-9.]+s\n")
 
     def test_parallel_tail_failures_drain_both_sides_before_return(self):
@@ -571,6 +583,7 @@ class NativeCI(unittest.TestCase):
                         steps, code, name = smoke, smoke_rc, "smoke"
                     elif ("ui/scripts/build-win-gpu.py" in cmd or
                           "ui/deps/invar/packages/host/wire/iv_wire.c" in cmd or
+                          "ui/deps/invar/packages/host_remote/native/remote_ops.c" in cmd or
                           "ui/scripts/remote_win_gpu_test.cpp" in cmd):
                         gpu.append(threading.current_thread())
                         steps, code, name = gpu, gpu_rc, "gpu"
@@ -590,7 +603,7 @@ class NativeCI(unittest.TestCase):
                     rc, out, _ = run_win_ci.run_lane_a(base, cwd=str(self.root))
                 self.assertEqual(warp, [])
                 self.assertEqual(smoke, [parent] * (3 if smoke_rc == 0 else 2))
-                self.assertEqual(len(gpu), 4 if gpu_rc == 0 else 2)
+                self.assertEqual(len(gpu), 5 if gpu_rc == 0 else 2)
                 self.assertNotIn(parent, gpu)
                 self.assertFalse(any(thread.is_alive() for thread in gpu))
                 for name, code in (("smoke", smoke_rc), ("gpu", gpu_rc)):
@@ -600,6 +613,7 @@ class NativeCI(unittest.TestCase):
                         self.assertIn(name + "3\n", out)
                         if name == "gpu":
                             self.assertIn("gpu4\n", out)
+                            self.assertIn("gpu5\n", out)
                 expected_smoke = 1 if smoke_rc is None else smoke_rc
                 expected_gpu = 1 if gpu_rc is None else gpu_rc
                 self.assertEqual(rc, expected_smoke or expected_gpu)
