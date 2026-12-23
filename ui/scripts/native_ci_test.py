@@ -449,6 +449,238 @@ class NativeCI(unittest.TestCase):
         check(good, True, inventory=inv_str, report=affected_fallback, success=False)
         check(good, True, inventory=inv_str, report=affected_selected, success=False)
 
+    def test_reach_inventory_sidecar(self):
+        package = "zan_shell"
+        inv_name = pion_reach_cache.INVENTORY_TEST
+        env_fp = "1" * 64
+        inv_fp = "2" * 64
+        other_fp = "3" * 64
+        new_inv_fp = "4" * 64
+        new_env_fp = "5" * 64
+        other_fp_2 = "6" * 64
+        inv_data = b"ZAN_ENTRY\tok\n"
+        new_inv_data = b"ZAN_ENTRY\tupdated\n"
+        baseline = self.root / f"{package}.json"
+        tsv_sidecar = self.root / f"{package}.inventory.tsv"
+        meta_sidecar = self.root / f"{package}.inventory.json"
+        inv = self.root / "inventory.tsv"
+
+        def make_snap(efp, tests):
+            return json.dumps({
+                "format": "reach-snap-v1",
+                "hash_mode": "noline-v1",
+                "verified": True,
+                "packages": [{
+                    "package": package,
+                    "stable_id": package,
+                    "env_fp": efp,
+                    "tests": [{"name": name, "fp": fp} for name, fp in tests],
+                }],
+            })
+
+        base_snap = make_snap(env_fp, [(inv_name, inv_fp), ("other", other_fp)])
+        skipped = {
+            "ok": True, "packages": [package], "total": 0, "passed": 0, "failed": 0,
+            "selection": {"mode": "affected", "packages": [
+                {"package": package, "selected": 0, "candidates": 2, "skipped": 2, "fallback_reason": None},
+            ]},
+        }
+        one_selected = {
+            "ok": True, "packages": [package], "total": 1, "passed": 1, "failed": 0,
+            "selection": {"mode": "affected", "packages": [
+                {"package": package, "selected": 1, "candidates": 2, "skipped": 1, "fallback_reason": None},
+            ]},
+        }
+        full_passed = {"ok": True, "packages": [package], "total": 2, "passed": 2, "failed": 0}
+        inv_passed = {"ok": True, "packages": [package], "total": 1, "passed": 1, "failed": 0}
+
+        def reset_files():
+            for p in (baseline, tsv_sidecar, meta_sidecar, inv):
+                if os.path.lexists(p):
+                    p.unlink()
+
+        def run_case(*, base_text, fresh_text, report, inventory="", seed="", main_inv=None,
+                     inv_rc=0, inv_out=new_inv_data, inv_report=inv_passed, expect_rc=0,
+                     expect_calls=1, expect_tag="", expect_seed_env=False):
+            calls = []
+
+            def fake_run(cmd, **kwargs):
+                calls.append((list(cmd), kwargs.get("env")))
+                if len(calls) == 1:
+                    Path(cmd[cmd.index("--write-reach") + 1]).write_text(fresh_text, encoding="utf-8")
+                    if main_inv is not None and inventory:
+                        Path(inventory).write_bytes(main_inv)
+                    return subprocess.CompletedProcess(cmd, 0, json.dumps(report).encode())
+                self.assertEqual(cmd, [
+                    "pionc", "test", "--json", "--filter", inv_name, "ui/packages/" + package,
+                ])
+                env_used = kwargs.get("env")
+                if expect_seed_env:
+                    self.assertIsNotNone(env_used)
+                    out_target = Path(env_used[pion_reach_cache.INVENTORY_ENV])
+                    self.assertNotEqual(out_target, inv)
+                else:
+                    out_target = Path(inventory)
+                if inv_out is not None:
+                    out_target.write_bytes(inv_out)
+                return subprocess.CompletedProcess(cmd, inv_rc, json.dumps(inv_report).encode())
+
+            if base_text is not None:
+                baseline.write_text(base_text, encoding="utf-8")
+            env_patch = {
+                pion_reach_cache.INVENTORY_ENV: inventory,
+                pion_reach_cache.SEED_INVENTORY_ENV: seed,
+            }
+            out = io.StringIO()
+            out.buffer = io.BytesIO()
+            with mock.patch.dict(os.environ, env_patch), \
+                    mock.patch.object(subprocess, "run", side_effect=fake_run), \
+                    mock.patch("sys.stdout", out), mock.patch("sys.stderr"):
+                rc = pion_reach_cache.run("pionc", package, self.root)
+            self.assertEqual(rc, expect_rc)
+            self.assertEqual(len(calls), expect_calls)
+            if expect_tag:
+                self.assertIn(expect_tag, out.getvalue())
+            return out.getvalue()
+
+        # 1. Sidecar hit (exact match & unrelated test fp changed) avoids --filter rerun.
+        reset_files()
+        pion_reach_cache.publish_inventory_sidecar(self.root, package, env_fp, inv_fp, inv_data)
+        run_case(base_text=base_snap, fresh_text=base_snap, report=skipped, inventory=str(inv),
+                 expect_calls=1, expect_tag="inventory=cached")
+        self.assertEqual(inv.read_bytes(), inv_data)
+        self.assertEqual(baseline.read_text(encoding="utf-8"), base_snap)
+
+        inv.unlink()
+        unrelated_snap = make_snap(env_fp, [(inv_name, inv_fp), ("other", other_fp_2)])
+        run_case(base_text=base_snap, fresh_text=unrelated_snap, report=one_selected, inventory=str(inv),
+                 expect_calls=1, expect_tag="inventory=cached")
+        self.assertEqual(inv.read_bytes(), inv_data)
+        self.assertEqual(baseline.read_text(encoding="utf-8"), unrelated_snap)
+
+        # 2. Fail-closed sidecar validation falls back to --filter rerun (read-only PR mode leaves sidecar untouched).
+        bad_cases = (
+            ("missing_tsv", lambda: tsv_sidecar.unlink(), base_snap, base_snap),
+            ("missing_json", lambda: meta_sidecar.unlink(), base_snap, base_snap),
+            ("bad_format", lambda: meta_sidecar.write_text(json.dumps({
+                "format": "wrong-v0", "package": package, "env_fp": env_fp, "test_fp": inv_fp,
+                "inventory_sha256": hashlib.sha256(inv_data).hexdigest(),
+            }), encoding="utf-8"), base_snap, base_snap),
+            ("wrong_pkg", lambda: meta_sidecar.write_text(json.dumps({
+                "format": pion_reach_cache.INVENTORY_SIDECAR_FORMAT, "package": "shell_ui",
+                "env_fp": env_fp, "test_fp": inv_fp,
+                "inventory_sha256": hashlib.sha256(inv_data).hexdigest(),
+            }), encoding="utf-8"), base_snap, base_snap),
+            ("env_drift_sidecar", lambda: None, base_snap, make_snap(new_env_fp, [(inv_name, inv_fp), ("other", other_fp)])),
+            ("test_fp_drift_sidecar", lambda: None, base_snap, make_snap(env_fp, [(inv_name, new_inv_fp), ("other", other_fp)])),
+            ("bad_sha256", lambda: tsv_sidecar.write_bytes(b"corrupt\n"), base_snap, base_snap),
+            ("empty_tsv", lambda: tsv_sidecar.write_bytes(b""), base_snap, base_snap),
+            ("base_env_mismatch", lambda: pion_reach_cache.publish_inventory_sidecar(
+                self.root, package, new_env_fp, inv_fp, inv_data
+            ), base_snap, make_snap(new_env_fp, [(inv_name, inv_fp), ("other", other_fp)])),
+            ("base_test_fp_mismatch", lambda: pion_reach_cache.publish_inventory_sidecar(
+                self.root, package, env_fp, new_inv_fp, inv_data
+            ), base_snap, make_snap(env_fp, [(inv_name, new_inv_fp), ("other", other_fp)])),
+            ("deleted_inv_test", lambda: None, make_snap(env_fp, [("other", other_fp)]), make_snap(env_fp, [("other", other_fp)])),
+        )
+        for label, mutate, b_snap, f_snap in bad_cases:
+            with self.subTest(fallback=label):
+                reset_files()
+                pion_reach_cache.publish_inventory_sidecar(self.root, package, env_fp, inv_fp, inv_data)
+                mutate()
+                meta_before = meta_sidecar.read_bytes() if meta_sidecar.exists() else None
+                run_case(base_text=b_snap, fresh_text=f_snap,
+                         report=dict(skipped, total=0, passed=0, selection={"mode": "affected", "packages": [{
+                             "package": package, "selected": 0, "candidates": len(json.loads(f_snap)["packages"][0]["tests"]),
+                             "skipped": len(json.loads(f_snap)["packages"][0]["tests"]), "fallback_reason": None,
+                         }]}),
+                         inventory=str(inv), seed="0", expect_calls=2, expect_tag="inventory=rerun")
+                self.assertEqual(inv.read_bytes(), new_inv_data)
+                self.assertEqual(meta_sidecar.read_bytes() if meta_sidecar.exists() else None, meta_before)
+
+        if os.name != "nt":
+            reset_files()
+            real_target = self.root / "real-sidecar.tsv"
+            real_target.write_bytes(inv_data)
+            pion_reach_cache.publish_inventory_sidecar(self.root, package, env_fp, inv_fp, inv_data)
+            tsv_sidecar.unlink()
+            tsv_sidecar.symlink_to(real_target)
+            try:
+                run_case(base_text=base_snap, fresh_text=base_snap, report=skipped, inventory=str(inv),
+                         seed="0", expect_calls=2, expect_tag="inventory=rerun")
+                self.assertEqual(inv.read_bytes(), new_inv_data)
+            finally:
+                real_target.unlink(missing_ok=True)
+
+        # 3. ZAN_REACH_SEED_INVENTORY=1 with inv_path unset (push: main / schedule when browser=false).
+        # 3a. Missing sidecar -> seeds via 2nd call with temp inventory output.
+        reset_files()
+        run_case(base_text=base_snap, fresh_text=base_snap, report=skipped, seed="1",
+                 expect_calls=2, expect_tag="inventory=seeded", expect_seed_env=True)
+        self.assertEqual(pion_reach_cache.read_inventory_sidecar(self.root, package, env_fp, inv_fp), new_inv_data)
+
+        # 3b. Matching sidecar already present -> 0ms kept (1 call only).
+        run_case(base_text=base_snap, fresh_text=base_snap, report=skipped, seed="1",
+                 expect_calls=1, expect_tag="inventory=kept")
+        self.assertEqual(pion_reach_cache.read_inventory_sidecar(self.root, package, env_fp, inv_fp), new_inv_data)
+
+        # 3c. Inventory test fingerprint drifted -> re-seeds sidecar on main push immediately.
+        drifted_snap = make_snap(env_fp, [(inv_name, new_inv_fp), ("other", other_fp)])
+        run_case(base_text=base_snap, fresh_text=drifted_snap, report=one_selected, seed="1",
+                 inv_out=inv_data, expect_calls=2, expect_tag="inventory=seeded", expect_seed_env=True)
+        self.assertIsNone(pion_reach_cache.read_inventory_sidecar(self.root, package, env_fp, inv_fp))
+        self.assertEqual(pion_reach_cache.read_inventory_sidecar(self.root, package, env_fp, new_inv_fp), inv_data)
+
+        # 3d. Seed failure leaves prior baseline and sidecar untouched.
+        stale_snap = make_snap(env_fp, [(inv_name, other_fp_2), ("other", other_fp)])
+        run_case(base_text=drifted_snap, fresh_text=stale_snap, report=one_selected, seed="1",
+                 inv_rc=1, expect_rc=1, expect_calls=2, expect_seed_env=True)
+        self.assertEqual(baseline.read_text(encoding="utf-8"), drifted_snap)
+        self.assertEqual(pion_reach_cache.read_inventory_sidecar(self.root, package, env_fp, new_inv_fp), inv_data)
+
+        # 3e. Inventory test deleted -> clears stale sidecar without writing dirty metadata.
+        no_inv_snap = make_snap(env_fp, [("other", other_fp)])
+        run_case(base_text=drifted_snap, fresh_text=no_inv_snap,
+                 report=dict(skipped, selection={"mode": "affected", "packages": [
+                     {"package": package, "selected": 0, "candidates": 1, "skipped": 1, "fallback_reason": None},
+                 ]}),
+                 seed="1", expect_calls=1, expect_tag="inventory=missing")
+        self.assertFalse(tsv_sidecar.exists())
+        self.assertFalse(meta_sidecar.exists())
+        self.assertEqual(baseline.read_text(encoding="utf-8"), no_inv_snap)
+
+        # 4. ZAN_REACH_SEED_INVENTORY=1 with inv_path set publishes sidecar on main write and rerun,
+        #    and clears stale sidecar when inventory test disappears.
+        reset_files()
+        run_case(base_text=None, fresh_text=base_snap, report=full_passed, inventory=str(inv), seed="1",
+                 main_inv=inv_data, expect_calls=1)
+        self.assertEqual(pion_reach_cache.read_inventory_sidecar(self.root, package, env_fp, inv_fp), inv_data)
+
+        reset_files()
+        run_case(base_text=base_snap, fresh_text=base_snap, report=skipped, inventory=str(inv), seed="1",
+                 inv_out=new_inv_data, expect_calls=2, expect_tag="inventory=rerun")
+        self.assertEqual(pion_reach_cache.read_inventory_sidecar(self.root, package, env_fp, inv_fp), new_inv_data)
+
+        reset_files()
+        pion_reach_cache.publish_inventory_sidecar(self.root, package, env_fp, inv_fp, inv_data)
+        run_case(base_text=None, fresh_text=no_inv_snap,
+                 report={"ok": True, "packages": [package], "total": 1, "passed": 1, "failed": 0},
+                 inventory=str(inv), seed="1", main_inv=inv_data, expect_calls=1)
+        self.assertFalse(tsv_sidecar.exists())
+        self.assertFalse(meta_sidecar.exists())
+
+        # 5. ZAN_REACH_SEED_INVENTORY=0 with inv_path unset never creates a sidecar.
+        reset_files()
+        run_case(base_text=base_snap, fresh_text=base_snap, report=skipped, seed="0", expect_calls=1)
+        self.assertFalse(tsv_sidecar.exists())
+        self.assertFalse(meta_sidecar.exists())
+
+        # 6. Helper validation guards.
+        with self.assertRaises(ValueError):
+            pion_reach_cache.publish_inventory_sidecar(self.root, package, env_fp, inv_fp, b"")
+        with self.assertRaises(ValueError):
+            pion_reach_cache.publish_inventory_sidecar(self.root, package, "bad", inv_fp, inv_data)
+
     def _base_win_ci_env(self, *, browser_changed: bool = True):
         inv = self.root / "inventory.tsv"
         cdb = self.root / "cdb.exe"
