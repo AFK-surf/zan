@@ -77,6 +77,7 @@ class ZanArcImport;
 class ZanBoostManager;
 class ZanDownloadObserver;
 class ZanDragCardWidget;
+class ZanSpaceTipWidget;
 class ZanExtensionsBridge;
 class ZanFaviconFetcher;
 class ZanOmniboxSession;
@@ -828,6 +829,8 @@ class ZanInvarSidebar : public TabStripModelObserver,
   uint64_t split_drop_target_post_seq_ = 0;
   std::unique_ptr<ZanDragCardWidget> drag_card_;
   uint64_t drag_card_post_seq_ = 0;
+  std::unique_ptr<ZanSpaceTipWidget> space_tip_;
+  uint64_t space_tip_post_seq_ = 0;
   zan::TabDragMoveCoalescer drag_move_coalescer_;
   base::OneShotTimer drag_move_flush_timer_;
   base::DictValue last_drag_move_reply_;

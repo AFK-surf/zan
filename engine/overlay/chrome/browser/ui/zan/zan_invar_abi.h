@@ -59,6 +59,8 @@ extern "C" {
 #define ZAN_INVAR_CAP_LAZY_BOOST_CSS (1u << 16)
 // The library builds `kind = "split_header"` surfaces (Arc-style 32pt per-pane split headers).
 #define ZAN_INVAR_CAP_SPLIT_HEADER (1u << 17)
+// The library builds `kind = "space_tip"` surfaces (lightweight click-through glass Space tooltips).
+#define ZAN_INVAR_CAP_SPACE_TIP (1u << 18)
 
 typedef struct ZanInvarRect {
   float x;

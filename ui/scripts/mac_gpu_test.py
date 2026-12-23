@@ -32,7 +32,7 @@ class MacGpuContract(unittest.TestCase):
         mask = browser.split("constexpr uint32_t kRemoteSurfaces =")[1].split(";")[0]
         self.assertEqual({bit.strip() for bit in mask.split("|")},
                          {"ZAN_REMOTE_" + name for name in
-                          "SIDEBAR OVERLAY LITTLE_ZAN NTP PEEK_RAIL TOAST DRAG_CARD TOP_TOOLBAR SPLIT_HEADER".split()})
+                          "SIDEBAR OVERLAY LITTLE_ZAN NTP PEEK_RAIL TOAST DRAG_CARD TOP_TOOLBAR SPLIT_HEADER SPACE_TIP".split()})
         self.assertIn("debug_label == kZanUISharedImage", PATCH)
         branch = PATCH.split("Tag::kZanFrame:")[1].split("break;")[0]
         self.assertLess(branch.index("!ZanAllowed(channel_->client_type()"), branch.index("OnError();"))

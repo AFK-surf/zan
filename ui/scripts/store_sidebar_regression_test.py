@@ -166,6 +166,7 @@ bool IsCommandEnabled(BrowserWindowInterface* browser, int command) {
 """
     + take(SIDEBAR_SRC, "bool IsWindowCommandEnabled(", "int ResolveCommandId(")
     + r"""
+struct ZanSpaceTipWidget { static bool IsAvailable() { return true; } };
 D WindowCapabilities(BrowserWindowInterface* browser_,
                      BrowserWindowInterface* current,
                      zan::SidebarTransientDismissState transient_dismiss_ = {},

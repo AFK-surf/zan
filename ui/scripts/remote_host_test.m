@@ -777,9 +777,11 @@ static void test_set_paused(void) {
   many = 1;
   counts[1] = 0;
   counts[2] = 0;
-  assert(api->start(NULL, wake, enqueue, 10,
-                    ZAN_REMOTE_SIDEBAR | ZAN_REMOTE_OVERLAY |
-                        ZAN_REMOTE_DEVICE_REPORTS) == ZAN_REMOTE_WITH_PAUSED);
+  int paused_level = api->start(NULL, wake, enqueue, 10,
+                                ZAN_REMOTE_SIDEBAR | ZAN_REMOTE_OVERLAY |
+                                    ZAN_REMOTE_DEVICE_REPORTS);
+  assert(paused_level >= ZAN_REMOTE_WITH_PAUSED &&
+         paused_level == ZAN_REMOTE_WITH_SPACE_TIP);
   assert(api->set_paused != NULL);
   ZanInvarHostVtable host = {.struct_size = sizeof(host)};
   assert(api->attach("sidebar", 7, 0, &host, NULL) == 1);

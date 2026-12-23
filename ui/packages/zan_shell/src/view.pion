@@ -2699,6 +2699,33 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
     },
     external_card_shown=fn() { store.external_card_shown.get() },
     favorites_drag=fn() { store.snapshot.get().favorites_drag_capable },
+    space_tip_external=Some(shell_ui::SpaceTipExternal::{
+      enabled: fn() { store.snapshot.get().space_tip_popup_capable },
+      on_show: fn(name, profile, caps, rect, dark, key) {
+        let sb = StringBuilder()
+        jw_field(sb, "name", name)
+        jw_field(sb, "profile", profile)
+        jw_key(sb, "caps")
+        sb.write_char('[')
+        for i in 0..<caps.length() {
+          if i > 0 { sb.write_char(',') }
+          json::write(sb, caps[i])
+        }
+        sb.write_char(']')
+        jw_field(sb, "x", rect.0)
+        jw_field(sb, "y", rect.1)
+        jw_field(sb, "w", rect.2)
+        jw_field(sb, "h", rect.3)
+        jw_field(sb, "dark", dark)
+        jw_field(sb, "preferTop", true)
+        jw_field(sb, "maxCardW", shell_ui::SPACE_TIP_MAX_W.to_int())
+        jw_field(sb, "key", key)
+        (store.invoke)("spaceTipShow", jw_end(sb))
+      },
+      on_hide: fn() {
+        (store.invoke)("spaceTipHide", "{}")
+      },
+    }),
     rail=Some(shell_ui::ShellRail::{
       on: fn() { COLLAPSED_SIDEBAR_ENABLED && store.sidebar_mode.get() == SIDEBAR_MODE_ICON_RAIL },
       expand: fn() { (store.invoke)("setSidebarMode", json_obj_str("mode", SIDEBAR_MODE_ARC)) },
