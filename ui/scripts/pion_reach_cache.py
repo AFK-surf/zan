@@ -10,6 +10,11 @@ import subprocess
 import sys
 import tempfile
 
+_SCRIPT_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPT_DIR)
+from cpp_host_harness import run_capture_bytes
+
 INVENTORY_ENV = "ZAN_RUNTIME_INVENTORY_OUT"
 INVENTORY_TEST = "runtime native host entry inventory"
 
@@ -62,8 +67,12 @@ def run(pionc: str, package: str, directory: Path) -> int:
 
     with tempfile.TemporaryDirectory(dir=directory) as stage:
         fresh = Path(stage) / "reach.json"
-        result = subprocess.run([*args, "--write-reach", str(fresh), "ui/packages/" + package],
-                                stdout=subprocess.PIPE)
+        result = run_capture_bytes(
+            [*args, "--write-reach", str(fresh), "ui/packages/" + package],
+            capture_stderr=False,
+            prefix="zan_pion_reach_",
+            runner=subprocess.run,
+        )
         if result.returncode:
             sys.stdout.buffer.write(result.stdout)
             return result.returncode
@@ -99,9 +108,11 @@ def run(pionc: str, package: str, directory: Path) -> int:
                 print(f"{package}: refusing invalid {INVENTORY_ENV}: {inv_path}", file=sys.stderr)
                 return 1
             elif affected and not reason and total < count:
-                inv_result = subprocess.run(
+                inv_result = run_capture_bytes(
                     [pionc, "test", "--json", "--filter", INVENTORY_TEST, "ui/packages/" + package],
-                    stdout=subprocess.PIPE,
+                    capture_stderr=False,
+                    prefix="zan_pion_reach_",
+                    runner=subprocess.run,
                 )
                 if inv_result.returncode:
                     sys.stdout.buffer.write(inv_result.stdout)

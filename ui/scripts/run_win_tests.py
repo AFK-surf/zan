@@ -16,7 +16,7 @@ import sys
 import tempfile
 import time
 
-from cpp_host_harness import CAS_DIR_ENV, CAS_PRUNE_ENV, CAS_STATS_ENV, PCH_DIR_ENV, cas_build, cas_prune_unused, cas_summary, linker_flags
+from cpp_host_harness import CAS_DIR_ENV, CAS_PRUNE_ENV, CAS_STATS_ENV, PCH_DIR_ENV, cas_build, cas_prune_unused, cas_summary, linker_flags, run_capture
 
 EXTRA_CC_SRCS = {
     "profile_gate_test.cc": ["engine/overlay/chrome/browser/ui/zan/zan_profile_gate.cc"],
@@ -85,7 +85,7 @@ class CasBuild(list):
 
 
 def _capture(cmd: list[str]) -> tuple[int, str]:
-    proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, encoding="utf-8", errors="replace")
+    proc = run_capture(cmd, prefix="zan_win_test_out_", runner=subprocess.run)
     return proc.returncode, proc.stdout or ""
 
 

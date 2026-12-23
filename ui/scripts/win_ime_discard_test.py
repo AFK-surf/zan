@@ -5,11 +5,10 @@ pinned Invar's `mb_win_ime_can_cancel_composition` (`win_ime.h`)."""
 
 import os
 import pathlib
-import subprocess
 import sys
 import tempfile
 
-from cpp_host_harness import cas_build, exe_name
+from cpp_host_harness import cas_build, exe_name, run_capture
 
 
 def main() -> int:
@@ -103,7 +102,7 @@ int main(void) {
         bin_file = td_path / exe_name("harness")
         c_file.write_text(harness, encoding="utf-8")
         def _capture(cmd):
-            p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+            p = run_capture(cmd, prefix="zan_win_ime_cc_")
             return p.returncode, p.stdout or ""
         comp_rc, comp_out, _ = cas_build(
             [cc, "-Wall", "-Wextra", "-Werror", "-U__APPLE__", f"-I{win_ime_dir}", str(c_file), "-o", str(bin_file)],
@@ -114,7 +113,7 @@ int main(void) {
         if comp_rc != 0:
             print(comp_out, file=sys.stderr, end="")
             return comp_rc
-        run = subprocess.run([str(bin_file)], capture_output=True, text=True)
+        run = run_capture([str(bin_file)], merge_stderr=False, prefix="zan_win_ime_run_")
         print(run.stdout, end="")
         if run.returncode != 0:
             print(run.stderr, file=sys.stderr, end="")

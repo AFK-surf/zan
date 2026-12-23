@@ -10,6 +10,11 @@ import tempfile
 import mac_candidate
 from runtime_inventory import TABLE, check_tree, table
 
+_SCRIPTS_DIR = str(Path(__file__).resolve().parent.parent)
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+from win_subprocess import run_capture
+
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("--inventory", type=Path, help="inventory written by the full zan_shell test run")
 args = parser.parse_args()
@@ -27,9 +32,11 @@ with tempfile.TemporaryDirectory(prefix=".inventory-out-") as inv_dir:
         inv_out = Path(inv_dir) / "inventory.tsv"
         env = os.environ.copy()
         env["ZAN_RUNTIME_INVENTORY_OUT"] = str(inv_out)
-        run = subprocess.run([pion, "test", str(package), "--filter", "runtime native host entry inventory"],
-                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, encoding="utf8", errors="replace",
-                             env=env)
+        run = run_capture(
+            [pion, "test", str(package), "--filter", "runtime native host entry inventory"],
+            env=env,
+            prefix="zan_build_trace_",
+        )
         if run.returncode:
             sys.exit(run.stdout)
     if not inv_out.is_file():

@@ -3,10 +3,14 @@
 
 from __future__ import annotations
 
-import argparse, os, re, shutil, subprocess, sys, tempfile
+import argparse, os, re, shutil, sys, tempfile
 from pathlib import Path
 
 SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+from cpp_host_harness import run_capture
+
 REPO_ROOT = SCRIPT_DIR.parent.parent
 EXPECTED_REMOTE_EXPORTS = frozenset({"zan_remote_v1"})
 FORBIDDEN_REMOTE_IMPORTS = frozenset({
@@ -107,17 +111,15 @@ def stage_remote_package(root: Path, pkg_dir: Path) -> None:
     shutil.copy2(shell_dir / "pion.lock", pkg_dir / "pion.lock")
 
 
-def verify_remote_dll(dll_path: Path, *, dumpbin: str, run=subprocess.run) -> None:
-    exp = run([dumpbin, "/exports", str(dll_path)], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-              text=True, encoding="utf-8", errors="replace")
+def verify_remote_dll(dll_path: Path, *, dumpbin: str, run=run_capture) -> None:
+    exp = run([dumpbin, "/exports", str(dll_path)])
     if exp.returncode != 0:
         raise RuntimeError(f"{dumpbin} /exports failed (rc={exp.returncode}):\n{exp.stdout}")
     exports = parse_dumpbin_exports(exp.stdout or "")
     if exports != EXPECTED_REMOTE_EXPORTS:
         raise RuntimeError(f"Unexpected exports in {dll_path}: got {sorted(exports)}, expected {sorted(EXPECTED_REMOTE_EXPORTS)}")
 
-    imp = run([dumpbin, "/imports", str(dll_path)], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-              text=True, encoding="utf-8", errors="replace")
+    imp = run([dumpbin, "/imports", str(dll_path)])
     if imp.returncode != 0:
         raise RuntimeError(f"{dumpbin} /imports failed (rc={imp.returncode}):\n{imp.stdout}")
     imports = parse_dumpbin_imports(imp.stdout or "")
@@ -129,7 +131,7 @@ def verify_remote_dll(dll_path: Path, *, dumpbin: str, run=subprocess.run) -> No
 
 
 def build_win_remote(root: Path, out_path: Path, *, env: dict[str, str] | None = None,
-                     run=subprocess.run) -> Path:
+                     run=run_capture) -> Path:
     env_map = dict(os.environ if env is None else env)
     pionc = env_map.get("PIONC") or "pionc"
     dumpbin = env_map.get("ZAN_WIN_DUMPBIN") or "dumpbin"
@@ -140,8 +142,7 @@ def build_win_remote(root: Path, out_path: Path, *, env: dict[str, str] | None =
         stage_remote_package(root, pkg_dir)
         cmd = [pionc, "build", "--no-main", "--emit-cdylib",
                os.path.relpath(out_abs, root), os.path.relpath(pkg_dir, root)]
-        proc = run(cmd, cwd=str(root), env=env_map, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                   text=True, encoding="utf-8", errors="replace")
+        proc = run(cmd, cwd=str(root), env=env_map)
         if proc.stdout:
             sys.stdout.write(proc.stdout)
         if proc.returncode != 0:
